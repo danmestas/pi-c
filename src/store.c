@@ -19,21 +19,46 @@ static const char schema_sql[] =
     "  id INTEGER PRIMARY KEY,"
     "  request_key TEXT NOT NULL UNIQUE,"
     "  content TEXT NOT NULL,"
-    "  status TEXT NOT NULL CHECK(status IN ('admitted','answered')));"
+    "  status TEXT NOT NULL CHECK(status IN ('admitted','answered','failed')),"
+    "  error TEXT);"
+    /* user: the text; assistant and answer: the provider's content array,
+     * verbatim; tool_result: the tool's output. */
     "CREATE TABLE IF NOT EXISTS pic_entry("
     "  seq INTEGER PRIMARY KEY,"
     "  submission_id INTEGER NOT NULL,"
     "  kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer')),"
     "  body TEXT NOT NULL,"
     "  effect_id INTEGER);"
+    /* One row per tool call; an assistant entry may carry several. */
     "CREATE TABLE IF NOT EXISTS pic_effect("
     "  id INTEGER PRIMARY KEY,"
-    "  entry_seq INTEGER NOT NULL UNIQUE,"
+    "  entry_seq INTEGER NOT NULL,"
+    "  ordinal INTEGER NOT NULL,"
+    "  call_id TEXT NOT NULL,"
     "  tool TEXT NOT NULL,"
-    "  args TEXT NOT NULL,"
+    "  input TEXT NOT NULL,"
     "  replay_safe INTEGER NOT NULL CHECK(replay_safe IN (0,1)),"
-    "  state TEXT NOT NULL CHECK(state IN ('intent','started','done','unknown')),"
-    "  result TEXT);";
+    "  state TEXT NOT NULL CHECK(state IN ('intent','started','done','unknown','skipped')),"
+    "  result TEXT,"
+    "  is_error INTEGER NOT NULL DEFAULT 0 CHECK(is_error IN (0,1)),"
+    /* Bytes a replay-safe tool will write, journaled with "started" so a
+     * replay after a crash writes the same bytes. */
+    "  plan BLOB,"
+    "  UNIQUE(entry_seq, ordinal));"
+    /* One row per provider request. A request costs money but changes nothing
+     * outside pic, so an interrupted one is failed and asked again. */
+    "CREATE TABLE IF NOT EXISTS pic_generation("
+    "  id INTEGER PRIMARY KEY,"
+    "  submission_id INTEGER NOT NULL,"
+    "  turn INTEGER NOT NULL,"
+    "  attempt INTEGER NOT NULL,"
+    "  state TEXT NOT NULL CHECK(state IN ('started','done','failed')),"
+    "  entry_seq INTEGER,"
+    "  stop_reason TEXT,"
+    "  usage TEXT,"
+    "  request_id TEXT,"
+    "  error TEXT,"
+    "  UNIQUE(submission_id, turn, attempt));";
 
 static int fail(pic_store *s, const char *fmt, ...) {
     va_list ap;
@@ -154,6 +179,9 @@ void pic_close(pic_store *s) {
     }
 }
 
+#define STR_(x) #x
+#define STR(x) STR_(x)
+
 /* Each query returns a count of violating rows; any nonzero count is corruption. */
 static const struct {
     const char *name;
@@ -166,20 +194,38 @@ static const struct {
      " OR (SELECT kind FROM pic_entry e WHERE e.submission_id=s.id ORDER BY seq LIMIT 1) != 'user'"},
     {"effect not owned by an assistant entry",
      "SELECT count(*) FROM pic_effect f WHERE NOT EXISTS (SELECT 1 FROM pic_entry e WHERE e.seq=f.entry_seq AND e.kind='assistant')"},
-    {"assistant entry without effect", "SELECT count(*) FROM pic_entry e WHERE e.kind='assistant' AND NOT EXISTS (SELECT 1 FROM pic_effect f WHERE f.entry_seq=e.seq)"},
+    {"effect ordinals not 0..n-1 per assistant entry",
+     "SELECT count(*) FROM (SELECT entry_seq FROM pic_effect GROUP BY entry_seq HAVING min(ordinal) != 0 OR max(ordinal) != count(*) - 1)"},
     {"effect left started", "SELECT count(*) FROM pic_effect WHERE state='started'"},
+    {"generation left started", "SELECT count(*) FROM pic_generation WHERE state='started'"},
+    {"assistant or answer entry without exactly one done generation",
+     "SELECT count(*) FROM pic_entry e WHERE e.kind IN ('assistant','answer') AND"
+     " (SELECT count(*) FROM pic_generation g WHERE g.entry_seq=e.seq AND g.state='done' AND g.submission_id=e.submission_id) != 1"},
+    {"done generation without its entry",
+     "SELECT count(*) FROM pic_generation g WHERE g.state='done' AND NOT EXISTS"
+     " (SELECT 1 FROM pic_entry e WHERE e.seq=g.entry_seq AND e.kind IN ('assistant','answer'))"},
+    {"too many attempts for a turn",
+     "SELECT count(*) FROM pic_generation WHERE attempt < 1 OR attempt > " STR(PIC_GENERATION_ATTEMPTS)},
+    {"failed submission without its error, or with unfinished effects",
+     "SELECT count(*) FROM pic_submission s WHERE s.status='failed' AND (s.error IS NULL OR EXISTS"
+     " (SELECT 1 FROM pic_effect f JOIN pic_entry a ON a.seq=f.entry_seq WHERE a.submission_id=s.id AND f.state='intent'))"},
     {"terminal effect without exactly one result",
-     "SELECT count(*) FROM pic_effect f WHERE f.state IN ('done','unknown') AND (SELECT count(*) FROM pic_entry e WHERE e.kind='tool_result' AND e.effect_id=f.id) != 1"},
+     "SELECT count(*) FROM pic_effect f WHERE f.state IN ('done','unknown','skipped') AND (SELECT count(*) FROM pic_entry e WHERE e.kind='tool_result' AND e.effect_id=f.id) != 1"},
     {"result for a non-terminal effect",
-     "SELECT count(*) FROM pic_entry e WHERE e.kind='tool_result' AND NOT EXISTS (SELECT 1 FROM pic_effect f WHERE f.id=e.effect_id AND f.state IN ('done','unknown'))"},
+     "SELECT count(*) FROM pic_entry e WHERE e.kind='tool_result' AND NOT EXISTS (SELECT 1 FROM pic_effect f WHERE f.id=e.effect_id AND f.state IN ('done','unknown','skipped'))"},
     {"answer count disagrees with status",
      "SELECT count(*) FROM pic_submission s WHERE (SELECT count(*) FROM pic_entry e WHERE e.submission_id=s.id AND e.kind='answer') != (s.status='answered')"},
     {"tool result in the wrong submission or before its call",
      "SELECT count(*) FROM pic_entry r JOIN pic_effect f ON f.id=r.effect_id JOIN pic_entry a ON a.seq=f.entry_seq"
      " WHERE r.kind='tool_result' AND (r.submission_id != a.submission_id OR r.seq < a.seq)"},
-    {"more than one unfinished effect in a submission",
-     "SELECT count(*) FROM (SELECT a.submission_id FROM pic_effect f JOIN pic_entry a ON a.seq=f.entry_seq"
-     " WHERE f.state IN ('intent','started') GROUP BY a.submission_id HAVING count(*) > 1)"},
+    {"a later assistant turn while earlier tool calls are unfinished",
+     "SELECT count(*) FROM pic_effect f JOIN pic_entry a ON a.seq=f.entry_seq JOIN pic_entry b"
+     " ON b.submission_id=a.submission_id AND b.seq > a.seq AND b.kind IN ('assistant','answer')"
+     " WHERE f.state IN ('intent','started')"},
+    {"tool results out of call order",
+     "SELECT count(*) FROM pic_entry r1 JOIN pic_effect f1 ON f1.id=r1.effect_id JOIN pic_entry r2 ON r2.kind='tool_result'"
+     " JOIN pic_effect f2 ON f2.id=r2.effect_id WHERE r1.kind='tool_result' AND f1.entry_seq=f2.entry_seq"
+     " AND f1.ordinal < f2.ordinal AND r1.seq > r2.seq"},
     {"entry after answer",
      "SELECT count(*) FROM pic_entry a JOIN pic_entry b ON a.submission_id=b.submission_id WHERE a.kind='answer' AND b.seq > a.seq"},
 };

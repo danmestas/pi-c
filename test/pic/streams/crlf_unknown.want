@@ -1,0 +1,7 @@
+result: ok
+id: msg_01
+model: claude-opus-5-5
+stop: pause_turn
+usage: {"input_tokens":25,"output_tokens":5}
+error: -
+content: [{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"x"}}]

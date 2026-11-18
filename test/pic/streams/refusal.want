@@ -1,0 +1,7 @@
+result: ok
+id: msg_01
+model: claude-opus-5-5
+stop: refusal
+usage: {"input_tokens":25,"output_tokens":0}
+error: -
+content: []

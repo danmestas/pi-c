@@ -1,0 +1,7 @@
+result: fail: content_block_delta outside a block
+id: msg_02
+model: m
+stop: -
+usage: {}
+error: -
+content: -

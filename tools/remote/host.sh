@@ -8,7 +8,7 @@ nonce=$2
 mode=$3
 case "$nonce" in *[!0-9a-f]*|'') fail 'invalid nonce' ;; esac
 [ "${#nonce}" -eq 16 ] || fail 'invalid nonce length'
-case "$mode" in noop|disconnect|timeout|filc) ;; *) fail 'invalid mode' ;; esac
+case "$mode" in noop|disconnect|timeout|filc|pic) ;; *) fail 'invalid mode' ;; esac
 prefix="pi-c-s0-$nonce"
 owner="$prefix-owner.service"
 worker="$prefix-worker.service"
@@ -17,6 +17,20 @@ timer="$prefix-cleanup.timer"
 workspace="$home/.pi-c-s0-$nonce"
 worker_seconds=300
 [ "$mode" != timeout ] || worker_seconds=3
+# Must match run.sh's manifest for the mode.
+lease_seconds=600
+tasks_max=64
+memory_max=1G
+cpu_quota=100%
+upload_blocks=2048
+if [ "$mode" = pic ]; then
+    worker_seconds=3000
+    lease_seconds=3600
+    tasks_max=128
+    memory_max=2G
+    cpu_quota=200%
+    upload_blocks=65536
+fi
 [ "$(id -u)" = 1000 ] && [ "$(id -g)" = 1000 ] || fail 'requires UID/GID1000'
 [ "$(getent passwd 1000 | cut -d: -f6)" = "$home" ] || fail 'home differs from audit'
 [ ! -L "$home" ] || fail 'home symlink'
@@ -97,7 +111,7 @@ start() {
     # Arm before the first mkdir. This timer and both service commands live in PID1.
     # Transient exec arguments are already D-Bus values, not unit-file specifiers.
     timer_code=$cleanup_code
-    run_unit --quiet --collect --unit="$cleanup" --on-active=600s \
+    run_unit --quiet --collect --unit="$cleanup" --on-active="${lease_seconds}s" \
         --timer-property=AccuracySec=1s --timer-property=RemainAfterElapse=no \
         --property=Type=oneshot --property=User=1000 --property=Group=1000 \
         --property="Conflicts=$owner $worker" --property="After=$owner $worker" \
@@ -111,12 +125,12 @@ mkdir -m 700 -- "$1"; printf "%s\n" "$2" > "$1/.pi-c-owner"'
     create_exec="$create_exec $(exec_argument "$workspace") $(exec_argument "$nonce")"
     run_unit --quiet --collect --unit="$owner" --property=Type=exec \
         --property=User=1000 --property=Group=1000 --property=UMask=0077 \
-        --property=RuntimeMaxSec=600s --property=TimeoutStartSec=10s \
+        --property="RuntimeMaxSec=${lease_seconds}s" --property=TimeoutStartSec=10s \
         --property=TimeoutStopSec=5s --property=KillMode=control-group \
-        --property=TasksMax=64 --property=MemoryMax=1G --property=CPUQuota=100% \
+        --property="TasksMax=$tasks_max" --property="MemoryMax=$memory_max" --property="CPUQuota=$cpu_quota" \
         --property=LimitFSIZE=134217728 --property=NoNewPrivileges=yes \
         --property="ExecStartPre=$create_exec" --property="ExecStopPost=$stop_post" \
-        --expand-environment=no -- /bin/sleep 600
+        --expand-environment=no -- /bin/sleep "$lease_seconds"
     [ "$(property "$owner" ActiveState)" = active ] || fail 'owner not active'
     require_guard
     printf 'start: guarded lease active\n'
@@ -134,7 +148,7 @@ upload() {
     # shellcheck disable=SC2086
     set -- $source_names sources.sha256
     IFS=$old_ifs
-    (ulimit -f 2048; tar -xf - -C "$workspace" --keep-old-files \
+    (ulimit -f "$upload_blocks"; tar -xf - -C "$workspace" --keep-old-files \
         --no-same-owner --no-same-permissions -- "$@")
     (cd "$workspace"; sha256sum -c sources.sha256)
     fingerprints > "$workspace/toolchain-before.txt"
@@ -159,7 +173,7 @@ work() {
         --property=RemainAfterExit=yes --property="RuntimeMaxSec=${worker_seconds}s" \
         --property=TimeoutStartSec=10s --property=TimeoutStopSec=5s \
         --property=KillMode=control-group --property=SendSIGKILL=yes \
-        --property=TasksMax=64 --property=MemoryMax=1G --property=CPUQuota=100% \
+        --property="TasksMax=$tasks_max" --property="MemoryMax=$memory_max" --property="CPUQuota=$cpu_quota" \
         --property=LimitFSIZE=134217728 --property=NoNewPrivileges=yes \
         --property=ProtectSystem=strict --property=ProtectHome=read-only \
         --property=PrivateTmp=yes --property=PrivateNetwork=yes \

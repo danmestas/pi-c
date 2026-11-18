@@ -8,7 +8,7 @@ import re
 import tarfile
 
 MAX_BYTES = 256 * 1024 * 1024
-MAX_FILES = 128
+MAX_FILES = 1024  # pic mode uploads its sources (about 370 files) and returns them
 
 
 class InvalidEvidence(ValueError):
@@ -99,7 +99,7 @@ def worker_fields(body, nonce):
 def collect(archive, expected_sources, output, nonce, mode):
     if not re.fullmatch(r"[0-9a-f]{16}", nonce):
         raise InvalidEvidence("invalid nonce")
-    if mode not in ("noop", "disconnect", "timeout", "filc"):
+    if mode not in ("noop", "disconnect", "timeout", "filc", "pic"):
         raise InvalidEvidence("invalid mode")
     files = read_archive(archive)
     required = {"sources.sha256", "SHA256SUMS", "worker.log", "supervisor.txt",
@@ -137,6 +137,14 @@ def collect(archive, expected_sources, output, nonce, mode):
         for binary in ("test_qualification", "test_oracle_mutant", "replay"):
             if not files.get("run/" + binary) or not files.get("run/" + binary + ".argv"):
                 raise InvalidEvidence("binary/argv evidence absent")
+    if mode == "pic" and success:
+        log = files["worker.log"].splitlines()
+        required_lines = (b"sse: all cases pass, whole and byte by byte", b"decode: all recorded streams match",
+                          b"http: all cases pass, whole and byte by byte",
+                          b"PASS: parallel-after-result-2 (ledger=1 exec=done failed-generations=0)",
+                          b"PASS: the API key never reaches the journal or output")
+        if not all(line in log for line in required_lines):
+            raise InvalidEvidence("pic suite output absent")
     output = Path(output)
     output.mkdir(mode=0o700)
     for name, body in files.items():

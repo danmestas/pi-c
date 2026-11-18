@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic
+        pic pic-dev test-pic test-sse test-decode test-http test-provider fuzz-decode fuzz-http bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -80,42 +80,170 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/loop.c src/provider_fake.c src/tools.c src/main.c
-PIC_HDR := src/pic.h
+PIC_SRC := src/store.c src/loop.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c \
+	src/sse.c src/anthropic.c src/http.c src/net.c src/cred.c src/main.c
+PIC_HDR := src/pic.h src/sse.h src/anthropic.h src/http.h src/net.h src/cred.h
 PIC_VENDOR := vendor/libfossil
-PIC_SQLITE := -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_THREADSAFE=1
+# Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
+# links only libc, libm and pthread. No iconv, no -ldl, no system zlib.
+PIC_SQLITE := -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_THREADSAFE=1 \
+	-DSQLITE_OMIT_LOAD_EXTENSION
+PIC_VFLAGS := $(PIC_SQLITE) -DHAVE_LIBFOSSIL_CONFIG_H -DWITHOUT_ICONV -DZ_HAVE_UNISTD_H -w \
+	-I$(PIC_VENDOR) -Ivendor/zlib
 PIC_WARN := -std=c11 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion \
 	-Wstrict-prototypes -Wmissing-prototypes -Wvla -Wcast-qual -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE
 PIC_INC := -Isrc -isystem $(PIC_VENDOR) -DHAVE_LIBFOSSIL_CONFIG_H
 PIC_SAN := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
-ifeq ($(shell uname -s),Darwin)
-PIC_LIBS := -lz -lm -lpthread -liconv
-else
-PIC_LIBS := -lz -lm -lpthread -ldl
-endif
+PIC_LIBS := -lm -lpthread
+PIC_ZLIB := adler32 compress crc32 deflate inffast inflate inftrees trees uncompr zutil
 
 build/pic/release/vendor/%.o: $(PIC_VENDOR)/%.c
 	@mkdir -p $(@D)
-	$(CC) -O2 $(PIC_SQLITE) -DHAVE_LIBFOSSIL_CONFIG_H -w -I$(PIC_VENDOR) -c -o $@ $<
+	$(CC) -O2 $(PIC_VFLAGS) -c -o $@ $<
 
 build/pic/dev/vendor/%.o: $(PIC_VENDOR)/%.c
 	@mkdir -p $(@D)
-	$(CC) $(PIC_SAN) $(PIC_SQLITE) -DHAVE_LIBFOSSIL_CONFIG_H -w -I$(PIC_VENDOR) -c -o $@ $<
+	$(CC) $(PIC_SAN) $(PIC_VFLAGS) -c -o $@ $<
 
-PIC_REL_V := build/pic/release/vendor/sqlite3.o build/pic/release/vendor/libfossil.o
-PIC_DEV_V := build/pic/dev/vendor/sqlite3.o build/pic/dev/vendor/libfossil.o
-
-build/pic/release/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_REL_V)
+build/pic/release/vendor/zlib/%.o: vendor/zlib/%.c
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) -O2 $(PIC_INC) -o $@ $(PIC_SRC) $(PIC_REL_V) $(PIC_LIBS)
+	$(CC) -O2 $(PIC_VFLAGS) -c -o $@ $<
 
-build/pic/dev/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_DEV_V)
+build/pic/dev/vendor/zlib/%.o: vendor/zlib/%.c
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) $(PIC_SAN) -DPIC_FAULTS $(PIC_INC) -o $@ $(PIC_SRC) $(PIC_DEV_V) $(PIC_LIBS)
+	$(CC) $(PIC_SAN) $(PIC_VFLAGS) -c -o $@ $<
+
+PIC_REL_V := build/pic/release/vendor/sqlite3.o build/pic/release/vendor/libfossil.o \
+	$(PIC_ZLIB:%=build/pic/release/vendor/zlib/%.o)
+PIC_DEV_V := build/pic/dev/vendor/sqlite3.o build/pic/dev/vendor/libfossil.o \
+	$(PIC_ZLIB:%=build/pic/dev/vendor/zlib/%.o)
+
+# BearSSL makes no system call of its own: net.c seeds it and gives it the date.
+PIC_BRFLAGS := -w -Ivendor/bearssl/inc -Ivendor/bearssl/src -DBR_RDRAND=0 -DBR_USE_URANDOM=0 \
+	-DBR_USE_WIN32_RAND=0 -DBR_USE_UNIX_TIME=0 -DBR_USE_WIN32_TIME=0
+PIC_BR_SRC := $(sort $(wildcard vendor/bearssl/src/*.c vendor/bearssl/src/*/*.c))
+PIC_BR_REL := $(PIC_BR_SRC:vendor/bearssl/src/%.c=build/pic/release/vendor/bearssl/%.o)
+PIC_BR_DEV := $(PIC_BR_SRC:vendor/bearssl/src/%.c=build/pic/dev/vendor/bearssl/%.o)
+
+build/pic/release/vendor/bearssl/%.o: vendor/bearssl/src/%.c
+	@mkdir -p $(@D)
+	$(CC) -O2 $(PIC_BRFLAGS) -c -o $@ $<
+
+build/pic/dev/vendor/bearssl/%.o: vendor/bearssl/src/%.c
+	@mkdir -p $(@D)
+	$(CC) $(PIC_SAN) $(PIC_BRFLAGS) -c -o $@ $<
+
+build/pic/release/vendor/libbearssl.a: $(PIC_BR_REL)
+	ar rcs $@ $^
+
+build/pic/dev/vendor/libbearssl.a: $(PIC_BR_DEV)
+	ar rcs $@ $^
+
+PIC_NET := src/net.c src/http.c
+PIC_NET_INC := -isystem vendor/bearssl/inc
+
+build/pic/dev/test_http: test/pic/test_http.c $(PIC_NET) src/http.h src/net.h build/pic/dev/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc $(PIC_NET_INC) -o $@ test/pic/test_http.c $(PIC_NET) \
+		build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+
+# Installs the release binary for everyday use, only after the full suite
+# passes. Copy then rename, so a pic already running keeps its own binary.
+PIC_INSTALL_DIR ?= $(HOME)/.local/bin
+install-pic: test-pic
+	@mkdir -p $(PIC_INSTALL_DIR)
+	cp build/pic/release/pic $(PIC_INSTALL_DIR)/.pic.new
+	chmod 755 $(PIC_INSTALL_DIR)/.pic.new
+	mv -f $(PIC_INSTALL_DIR)/.pic.new $(PIC_INSTALL_DIR)/pic
+	@printf 'installed %s/pic\n' "$(PIC_INSTALL_DIR)"
+
+# Benchmarks run on release-flag objects, so they measure what users run.
+build/pic/pic_bench: bench/pic_bench.c $(PIC_SRC) $(PIC_HDR) $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) -O2 $(PIC_INC) $(PIC_NET_INC) -o $@ bench/pic_bench.c $(filter-out src/main.c,$(PIC_SRC)) \
+		$(PIC_REL_V) build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
+
+bench-pic: build/pic/pic_bench build/pic/release/pic
+	sh bench/pic-bench.sh build/pic/pic_bench build/pic/release/pic
+
+bench-pic-record: build/pic/pic_bench build/pic/release/pic
+	sh bench/pic-bench.sh build/pic/pic_bench build/pic/release/pic --record
+
+build/pic/fake_server: test/pic/fake_server.c
+	@mkdir -p $(@D)
+	$(CC) -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -O1 -o $@ test/pic/fake_server.c
+
+test-provider: build/pic/dev/pic build/pic/release/pic build/pic/fake_server
+	ASAN_OPTIONS=detect_leaks=0 PIC=$(CURDIR)/build/pic/dev/pic SERVER=$(CURDIR)/build/pic/fake_server \
+		sh test/pic/provider.sh
+	PIC=$(CURDIR)/build/pic/release/pic SERVER=$(CURDIR)/build/pic/fake_server sh test/pic/provider.sh
+
+test-http: build/pic/dev/test_http
+	build/pic/dev/test_http
+
+# The spike: one live streaming request over pic's own HTTPS stack.
+build/pic/dev/live_probe: test/pic/live_probe.c $(PIC_NET) src/net.h src/http.h src/anthropic.c src/sse.c \
+		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/live_probe.c $(PIC_NET) \
+		src/anthropic.c src/sse.c $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+
+build/pic/release/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) -O2 $(PIC_INC) $(PIC_NET_INC) -o $@ $(PIC_SRC) $(PIC_REL_V) \
+		build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
+
+build/pic/dev/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) -DPIC_FAULTS $(PIC_INC) $(PIC_NET_INC) -o $@ $(PIC_SRC) $(PIC_DEV_V) \
+		build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
 pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
-test-pic: build/pic/dev/pic build/pic/release/pic
+test-pic: test-sse test-decode test-http test-provider build/pic/dev/pic build/pic/release/pic
 	ASAN_OPTIONS=detect_leaks=0 PIC=$(CURDIR)/build/pic/dev/pic sh test/pic/crash.sh
 	PIC=$(CURDIR)/build/pic/release/pic sh test/pic/crash.sh --no-faults
+	ASAN_OPTIONS=detect_leaks=0 PIC=$(CURDIR)/build/pic/dev/pic sh test/pic/tools.sh
+	PIC=$(CURDIR)/build/pic/release/pic sh test/pic/tools.sh --no-faults
+
+build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc -o $@ test/pic/test_sse.c src/sse.c
+
+test-sse: build/pic/dev/test_sse
+	build/pic/dev/test_sse
+
+build/pic/dev/decode_stream: test/pic/decode_stream.c src/anthropic.c src/anthropic.h src/sse.c src/sse.h $(PIC_DEV_V)
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) -o $@ test/pic/decode_stream.c src/anthropic.c src/sse.c $(PIC_DEV_V) $(PIC_LIBS)
+
+test-decode: build/pic/dev/decode_stream
+	sh test/pic/decode.sh build/pic/dev/decode_stream
+
+# libFuzzer needs an LLVM clang (Apple's lacks it). SQLite is rebuilt with the
+# same compiler so one sanitizer runtime is linked. FUZZ_SECONDS bounds a run;
+# new findings land in build/pic/fuzz/ and become fixtures when fixed.
+FUZZ_CC ?= $(firstword $(wildcard /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang) clang)
+FUZZ_SECONDS ?= 60
+FUZZ_FLAGS := -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all
+
+build/pic/fuzz/sqlite3.o: $(PIC_VENDOR)/sqlite3.c
+	@mkdir -p $(@D)
+	$(FUZZ_CC) -O1 -g -fsanitize=fuzzer-no-link,address,undefined $(PIC_SQLITE) -w -c -o $@ $<
+
+build/pic/fuzz/fuzz_decode: test/fuzz/fuzz_decode.c src/anthropic.c src/anthropic.h src/sse.c src/sse.h build/pic/fuzz/sqlite3.o
+	$(FUZZ_CC) $(PIC_WARN) $(FUZZ_FLAGS) -Isrc -isystem $(PIC_VENDOR) -o $@ test/fuzz/fuzz_decode.c src/anthropic.c src/sse.c build/pic/fuzz/sqlite3.o -lm -lpthread
+
+fuzz-decode: build/pic/fuzz/fuzz_decode
+	@mkdir -p build/pic/fuzz/corpus build/pic/fuzz/findings
+	build/pic/fuzz/fuzz_decode -max_total_time=$(FUZZ_SECONDS) -max_len=8192 -timeout=10 -dict=test/fuzz/sse.dict \
+		-artifact_prefix=build/pic/fuzz/findings/ build/pic/fuzz/corpus test/fuzz/decode-seeds
+
+build/pic/fuzz/fuzz_http: test/fuzz/fuzz_http.c src/http.c src/http.h src/net.h
+	@mkdir -p $(@D)
+	$(FUZZ_CC) $(PIC_WARN) $(FUZZ_FLAGS) -Isrc -o $@ test/fuzz/fuzz_http.c src/http.c
+
+fuzz-http: build/pic/fuzz/fuzz_http
+	@mkdir -p build/pic/fuzz/http-corpus build/pic/fuzz/findings
+	build/pic/fuzz/fuzz_http -max_total_time=$(FUZZ_SECONDS) -max_len=4096 -timeout=10 -dict=test/fuzz/http.dict \
+		-artifact_prefix=build/pic/fuzz/findings/http- build/pic/fuzz/http-corpus test/fuzz/http-seeds

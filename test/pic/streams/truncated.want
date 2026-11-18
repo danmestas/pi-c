@@ -1,0 +1,7 @@
+result: fail: stream ended before message_stop
+id: msg_01
+model: claude-opus-5-5
+stop: -
+usage: {"input_tokens":25,"output_tokens":1}
+error: -
+content: -

@@ -1,22 +1,97 @@
-/* pic command line: submit work, run it durably, inspect the journal. */
+/* pic command line: ask for work, run it durably, inspect the journal. */
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "pic.h"
 
 static int usage(void) {
-    fputs("usage: pic --db PATH [--workspace DIR] submit KEY TEXT\n"
-          "       pic --db PATH --workspace DIR [--exec-timeout SECONDS] run --script FILE\n"
-          "       pic --db PATH dump | check\n",
+    fputs("usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask TEXT\n"
+          "           run TEXT in the workspace (default: the current directory) and print the answer;\n"
+          "           the journal defaults to WORKSPACE/.pic/journal.sqlite, the key to ANTHROPIC_API_KEY\n"
+          "       pic [options] submit KEY TEXT | cancel KEY\n"
+          "       pic [options] run --script FILE\n"
+          "       pic [options] run --provider anthropic [--api-url URL]\n"
+          "       pic [options] dump | check | result CALL_ID\n"
+          "options: --workspace DIR  --db PATH  --model MODEL  --exec-timeout SECONDS (bash default, 600)\n",
           stderr);
     return 2;
 }
 
+static const char default_model[] = "claude-opus-5-5";
+static const char default_url[] = "https://api.anthropic.com/v1/messages";
+
+/* WORKSPACE/.pic/journal.sqlite, creating .pic if needed. */
+static int default_db(const char *workspace, char *out, size_t cap) {
+    char dir[PATH_MAX];
+    if (snprintf(dir, sizeof dir, "%s/.pic", workspace) >= (int)sizeof dir ||
+        snprintf(out, cap, "%s/journal.sqlite", dir) >= (int)cap) {
+        return -1;
+    }
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+        return -1;
+    }
+    return 0;
+}
+
+static int print_result(pic_store *s, const char *id) {
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    if (sqlite3_prepare_v2(s->db, "SELECT is_error, result FROM pic_effect WHERE id=?", -1, &q, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_int64(q, 1, strtoll(id, NULL, 10));
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        printf("error=%d\n%s\n", sqlite3_column_int(q, 0),
+               sqlite3_column_text(q, 1) ? (const char *)sqlite3_column_text(q, 1) : "");
+        rc = 0;
+    } else {
+        (void)snprintf(s->err, sizeof s->err, "no tool call %s", id);
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
+/* submit under a fresh key, run with the Messages API provider, print the answer. */
+static int ask(pic_store *s, const char *workspace, const char *model, const char *url, int exec_seconds,
+               const char *text) {
+    char key[64];
+    pic_provider provider;
+    int duplicate = 0, rc;
+    struct timespec ts;
+    (void)clock_gettime(CLOCK_REALTIME, &ts);
+    (void)snprintf(key, sizeof key, "ask-%lld-%09ld-%ld", (long long)ts.tv_sec, ts.tv_nsec, (long)getpid());
+    memset(&provider, 0, sizeof provider);
+    if (pic_submit(s, key, text, &duplicate) != 0) {
+        return -1;
+    }
+    fprintf(stderr, "pic: %s (pic cancel %s to stop it)\n", key, key);
+    if (pic_provider_anthropic(&provider, url, model, workspace, s->err, sizeof s->err) != 0) {
+        if (provider.free) {
+            provider.free(&provider);
+        }
+        return -1;
+    }
+    s->progress = stderr;
+    rc = pic_run(s, workspace, &provider, exec_seconds);
+    provider.free(&provider);
+    if (rc == 0) {
+        char *answer = pic_answer_text(s, key);
+        puts(answer && *answer ? answer : "(no text in the answer)");
+        free(answer);
+    }
+    return rc;
+}
+
 int main(int argc, char **argv) {
-    const char *db = NULL, *workspace = NULL, *script = NULL;
-    int exec_seconds = 30;
+    const char *db = NULL, *workspace = NULL, *model = default_model;
+    char cwd[PATH_MAX], db_path[PATH_MAX];
+    int exec_seconds = 600;
     struct stat st;
     pic_store s;
     int i = 1, rc = 0;
@@ -25,10 +100,12 @@ int main(int argc, char **argv) {
             db = argv[i + 1];
         } else if (strcmp(argv[i], "--workspace") == 0) {
             workspace = argv[i + 1];
+        } else if (strcmp(argv[i], "--model") == 0) {
+            model = argv[i + 1];
         } else if (strcmp(argv[i], "--exec-timeout") == 0) {
             char *end = NULL;
             long v = strtol(argv[i + 1], &end, 10);
-            if (!end || *end || v < 1 || v > 3600) {
+            if (!end || *end || v < 1 || v > 86400) {
                 return usage();
             }
             exec_seconds = (int)v;
@@ -37,30 +114,86 @@ int main(int argc, char **argv) {
         }
         i += 2;
     }
-    if (!db || i >= argc) {
+    if (i >= argc) {
         return usage();
     }
+    if (!workspace) {
+        if (!getcwd(cwd, sizeof cwd)) {
+            fprintf(stderr, "pic: cannot read the current directory\n");
+            return 1;
+        }
+        workspace = cwd;
+    }
     /* A missing workspace would otherwise be recorded as a permanent tool error. */
-    if (workspace && (stat(workspace, &st) != 0 || !S_ISDIR(st.st_mode))) {
+    if (stat(workspace, &st) != 0 || !S_ISDIR(st.st_mode)) {
         fprintf(stderr, "pic: workspace is not a directory: %s\n", workspace);
         return 1;
+    }
+    if (!db) {
+        if (default_db(workspace, db_path, sizeof db_path) != 0) {
+            fprintf(stderr, "pic: cannot create %s/.pic\n", workspace);
+            return 1;
+        }
+        db = db_path;
     }
     if (pic_open(&s, db) != 0) {
         fprintf(stderr, "pic: %s\n", s.err);
         pic_close(&s);
         return 1;
     }
-    if (strcmp(argv[i], "submit") == 0 && argc - i == 3) {
+    if (strcmp(argv[i], "ask") == 0 && argc - i == 2) {
+        rc = ask(&s, workspace, model, default_url, exec_seconds, argv[i + 1]);
+    } else if (strcmp(argv[i], "submit") == 0 && argc - i == 3) {
         int duplicate = 0;
         rc = pic_submit(&s, argv[i + 1], argv[i + 2], &duplicate);
         if (rc == 0) {
             puts(duplicate ? "duplicate: already admitted" : "admitted");
         }
-    } else if (strcmp(argv[i], "run") == 0 && argc - i == 3 && strcmp(argv[i + 1], "--script") == 0 && workspace) {
-        script = argv[i + 2];
-        rc = pic_run(&s, workspace, script, exec_seconds);
+    } else if (strcmp(argv[i], "cancel") == 0 && argc - i == 2) {
+        rc = pic_cancel(&s, argv[i + 1]);
+        if (rc == 0) {
+            puts("cancelled");
+        }
+    } else if (strcmp(argv[i], "run") == 0) {
+        const char *provider_name = NULL, *script = NULL, *url = default_url;
+        pic_provider provider;
+        memset(&provider, 0, sizeof provider);
+        for (int j = i + 1; j < argc; j += 2) {
+            if (j + 1 >= argc) {
+                pic_close(&s);
+                return usage();
+            }
+            if (strcmp(argv[j], "--script") == 0) {
+                script = argv[j + 1];
+            } else if (strcmp(argv[j], "--provider") == 0) {
+                provider_name = argv[j + 1];
+            } else if (strcmp(argv[j], "--model") == 0) {
+                model = argv[j + 1];
+            } else if (strcmp(argv[j], "--api-url") == 0) {
+                url = argv[j + 1];
+            } else {
+                pic_close(&s);
+                return usage();
+            }
+        }
+        if (script && !provider_name) {
+            rc = pic_provider_script(&provider, script);
+        } else if (!script && provider_name && strcmp(provider_name, "anthropic") == 0) {
+            rc = pic_provider_anthropic(&provider, url, model, workspace, s.err, sizeof s.err);
+        } else {
+            pic_close(&s);
+            return usage();
+        }
+        if (rc == 0) {
+            rc = pic_run(&s, workspace, &provider, exec_seconds);
+        }
+        if (provider.free) {
+            provider.free(&provider);
+        }
     } else if (strcmp(argv[i], "dump") == 0 && argc - i == 1) {
         rc = pic_dump(&s);
+    } else if (strcmp(argv[i], "result") == 0 && argc - i == 2) {
+        rc = print_result(&s, argv[i + 1]);
     } else if (strcmp(argv[i], "check") == 0 && argc - i == 1) {
         rc = pic_check(&s);
         if (rc == 0) {
