@@ -160,7 +160,8 @@ int pic_recover(pic_store *s) {
     while (rc == 0 && sqlite3_step(q) == SQLITE_ROW) {
         sqlite3_int64 effect = sqlite3_column_int64(q, 0);
         sqlite3_int64 submission = sqlite3_column_int64(q, 1);
-        if (run_stmt(s, "UPDATE pic_effect SET state='unknown', result=? WHERE id=?", "ti", note, effect) != 0 ||
+        if (run_stmt(s, "UPDATE pic_effect SET state='unknown', result=?, is_error=1 WHERE id=?", "ti", note, effect) !=
+                0 ||
             append_result(s, submission, note, effect) != 0) {
             rc = -1;
         }
@@ -182,11 +183,31 @@ typedef struct {
     int started;
 } started_ctx;
 
-static int commit_started(void *p) {
+static int commit_started(void *p, const char *plan, size_t plan_len) {
     started_ctx *c = p;
-    if (pic_begin(c->s) != 0 ||
-        run_stmt(c->s, "UPDATE pic_effect SET state='started' WHERE id=? AND state='intent'", "i", c->effect) != 0 ||
-        sqlite3_changes(c->s->db) != 1 || pic_commit(c->s) != 0) {
+    sqlite3_stmt *q = NULL;
+    int step;
+    if (pic_begin(c->s) != 0) {
+        return -1;
+    }
+    /* A plan is kept once journaled: a replay passes the same bytes back. */
+    if (sqlite3_prepare_v2(c->s->db,
+                           "UPDATE pic_effect SET state='started', plan=coalesce(?, plan) WHERE id=? AND state='intent'",
+                           -1, &q, NULL) != SQLITE_OK) {
+        sql_fail(c->s);
+        pic_rollback(c->s);
+        return -1;
+    }
+    if (plan) {
+        sqlite3_bind_blob64(q, 1, plan, (sqlite3_uint64)plan_len, SQLITE_STATIC);
+    }
+    sqlite3_bind_int64(q, 2, c->effect);
+    step = sqlite3_step(q);
+    sqlite3_finalize(q);
+    if (step != SQLITE_DONE || sqlite3_changes(c->s->db) != 1 || pic_commit(c->s) != 0) {
+        if (step != SQLITE_DONE) {
+            sql_fail(c->s);
+        }
         pic_rollback(c->s);
         return -1;
     }
@@ -196,11 +217,18 @@ static int commit_started(void *p) {
 }
 
 static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 effect,
-                      sqlite3_int64 submission, const char *tool, const pic_tool_args *args) {
+                      sqlite3_int64 submission, const char *tool, const pic_tool_args *args, const char *plan,
+                      size_t plan_len) {
     started_ctx ctx = {s, effect, 0};
-    pic_tool_hooks hooks = {exec_seconds, commit_started, &ctx};
-    char *result = pic_tool_run(workspace, tool, args, &hooks);
-    int failed;
+    pic_tool_hooks hooks = {exec_seconds, commit_started, &ctx, plan, plan_len};
+    int is_error = 0, failed;
+    char *result;
+    if (s->progress) {
+        const char *what = args->command ? args->command : args->path ? args->path : "";
+        fprintf(s->progress, "-> %s %.*s%s\n", tool, 100, what, strlen(what) > 100 ? "..." : "");
+        fflush(s->progress);
+    }
+    result = pic_tool_run(workspace, tool, args, &hooks, &is_error);
     if (!result) {
         if (ctx.started) {
             (void)snprintf(s->err, sizeof s->err, "lost the result of %s; recovery will settle it", tool);
@@ -211,8 +239,8 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
     }
     pic_fault("after-exec");
     failed = pic_begin(s) != 0 ||
-             run_stmt(s, "UPDATE pic_effect SET state='done', result=? WHERE id=? AND state='started'", "ti",
-                      result, effect) != 0 ||
+             run_stmt(s, "UPDATE pic_effect SET state='done', result=?, is_error=? WHERE id=? AND state='started'",
+                      "tii", result, (sqlite3_int64)is_error, effect) != 0 ||
              sqlite3_changes(s->db) != 1 || append_result(s, submission, result, effect) != 0 ||
              pic_commit(s) != 0;
     free(result);
@@ -229,45 +257,206 @@ static char *dup_col(sqlite3_stmt *q, int col) {
     return t ? strdup(t) : NULL;
 }
 
+/* A call's edits, accepted the ways Pi accepts them: an array, a JSON string
+ * holding one, a single object, or legacy top-level oldText/newText. */
+static const char edits_sql[] =
+    "WITH e(v) AS (SELECT CASE json_type(?1,'$.edits')"
+    "  WHEN 'array' THEN json_extract(?1,'$.edits')"
+    "  WHEN 'object' THEN json_array(json_extract(?1,'$.edits'))"
+    "  WHEN 'text' THEN CASE WHEN json_valid(json_extract(?1,'$.edits'))"
+    "    AND json_type(json_extract(?1,'$.edits'))='array' THEN json_extract(?1,'$.edits') END END)"
+    " SELECT json_type(value,'$.oldText')='text' AND json_type(value,'$.newText')='text',"
+    "  json_extract(value,'$.oldText'), json_extract(value,'$.newText') FROM e, json_each(e.v)"
+    " UNION ALL SELECT json_type(?1,'$.newText')='text', json_extract(?1,'$.oldText'), json_extract(?1,'$.newText')"
+    "  WHERE json_type(?1,'$.oldText')='text'";
+
+static int fail_submission(pic_store *s, sqlite3_int64 submission, const char *error);
+
+typedef struct {
+    sqlite3_int64 effect;
+    char *tool, *path, *content, *command, *plan;
+    size_t plan_len, nedits;
+    char **old_text, **new_text;
+    pic_tool_args args;
+} pending;
+
+static void pending_free(pending *p) {
+    for (size_t i = 0; i < p->nedits; i++) {
+        free(p->old_text[i]);
+        free(p->new_text[i]);
+    }
+    free(p->old_text);
+    free(p->new_text);
+    free(p->tool);
+    free(p->path);
+    free(p->content);
+    free(p->command);
+    free(p->plan);
+}
+
+static int load_edits(pic_store *s, const char *input, pending *p) {
+    sqlite3_stmt *q = NULL;
+    size_t cap = 0;
+    int step;
+    if (sqlite3_prepare_v2(s->db, edits_sql, -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_text(q, 1, input, -1, SQLITE_STATIC);
+    while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+        if (!sqlite3_column_int(q, 0)) {
+            p->args.bad_input = "Edit tool input is invalid. Each edit needs string oldText and newText.";
+            continue;
+        }
+        if (p->nedits == cap) {
+            size_t ncap = cap ? cap * 2 : 4;
+            char **o = realloc(p->old_text, ncap * sizeof *o), **n;
+            if (!o) {
+                break;
+            }
+            p->old_text = o;
+            if (!(n = realloc(p->new_text, ncap * sizeof *n))) {
+                break;
+            }
+            p->new_text = n;
+            cap = ncap;
+        }
+        p->old_text[p->nedits] = dup_col(q, 1);
+        p->new_text[p->nedits] = dup_col(q, 2);
+        p->nedits++;
+    }
+    sqlite3_finalize(q);
+    return step == SQLITE_DONE ? 0 : sql_fail(s);
+}
+
 /* Runs the next unfinished tool call, in call order. Returns 1 when none is
  * pending, 0 after running one, -1 on error. */
 static int run_pending_effect(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 submission) {
     sqlite3_stmt *q = NULL;
-    sqlite3_int64 effect = 0;
-    char *tool = NULL, *path = NULL, *text = NULL, *command = NULL;
+    pending p;
+    char *input = NULL;
     int rc, step;
-    if (sqlite3_prepare_v2(s->db,
-                           "SELECT f.id, f.tool,"
-                           " CASE json_type(f.input,'$.path') WHEN 'text' THEN json_extract(f.input,'$.path') END,"
-                           " CASE json_type(f.input,'$.text') WHEN 'text' THEN json_extract(f.input,'$.text') END,"
-                           " CASE json_type(f.input,'$.command') WHEN 'text' THEN json_extract(f.input,'$.command') END"
-                           " FROM pic_effect f JOIN pic_entry e ON e.seq=f.entry_seq"
-                           " WHERE e.submission_id=? AND f.state='intent' ORDER BY f.entry_seq, f.ordinal LIMIT 1",
-                           -1, &q, NULL) != SQLITE_OK) {
+    memset(&p, 0, sizeof p);
+    if (sqlite3_prepare_v2(
+            s->db,
+            "SELECT f.id, f.tool, f.input, f.plan,"
+            " CASE json_type(f.input,'$.path') WHEN 'text' THEN json_extract(f.input,'$.path') END,"
+            " CASE json_type(f.input,'$.content') WHEN 'text' THEN json_extract(f.input,'$.content') END,"
+            " CASE json_type(f.input,'$.command') WHEN 'text' THEN json_extract(f.input,'$.command') END,"
+            " json_type(f.input,'$.offset') IN ('integer','real'), CAST(json_extract(f.input,'$.offset') AS INTEGER),"
+            " json_type(f.input,'$.limit') IN ('integer','real'), CAST(json_extract(f.input,'$.limit') AS INTEGER),"
+            " json_type(f.input,'$.timeout') IN ('integer','real'), CAST(json_extract(f.input,'$.timeout') AS INTEGER),"
+            " json_type(f.input)='object'"
+            " FROM pic_effect f JOIN pic_entry e ON e.seq=f.entry_seq"
+            " WHERE e.submission_id=? AND f.state='intent' ORDER BY f.entry_seq, f.ordinal LIMIT 1",
+            -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }
     sqlite3_bind_int64(q, 1, submission);
     step = sqlite3_step(q);
     if (step == SQLITE_ROW) {
-        effect = sqlite3_column_int64(q, 0);
-        tool = dup_col(q, 1);
-        path = dup_col(q, 2);
-        text = dup_col(q, 3);
-        command = dup_col(q, 4);
-        rc = tool ? 0 : -1;
+        p.effect = sqlite3_column_int64(q, 0);
+        p.tool = dup_col(q, 1);
+        input = dup_col(q, 2);
+        if (sqlite3_column_type(q, 3) != SQLITE_NULL) {
+            p.plan_len = (size_t)sqlite3_column_bytes(q, 3);
+            p.plan = malloc(p.plan_len + 1);
+            if (p.plan) {
+                memcpy(p.plan, sqlite3_column_blob(q, 3), p.plan_len);
+            }
+        }
+        p.path = dup_col(q, 4);
+        p.content = dup_col(q, 5);
+        p.command = dup_col(q, 6);
+        p.args.has_offset = sqlite3_column_int(q, 7);
+        p.args.offset = (long)sqlite3_column_int64(q, 8);
+        p.args.has_limit = sqlite3_column_int(q, 9);
+        p.args.limit = (long)sqlite3_column_int64(q, 10);
+        p.args.has_timeout = sqlite3_column_int(q, 11);
+        p.args.timeout = (long)sqlite3_column_int64(q, 12);
+        if (!sqlite3_column_int(q, 13)) {
+            p.args.bad_input = "Tool input is not a JSON object.";
+        }
+        rc = p.tool && input ? 0 : -1;
     } else {
         rc = step == SQLITE_DONE ? 1 : sql_fail(s); /* an error is never "nothing to do" */
     }
     sqlite3_finalize(q);
-    if (rc == 0) {
-        pic_tool_args args = {path, text, command};
-        rc = run_effect(s, workspace, exec_seconds, effect, submission, tool, &args);
+    if (rc == 0 && strcmp(p.tool, "edit") == 0) {
+        rc = load_edits(s, input, &p);
     }
-    free(tool);
-    free(path);
-    free(text);
-    free(command);
+    if (rc == 0) {
+        p.args.path = p.path;
+        p.args.content = p.content;
+        p.args.command = p.command;
+        p.args.nedits = p.nedits;
+        p.args.old_text = (const char *const *)p.old_text;
+        p.args.new_text = (const char *const *)p.new_text;
+        rc = run_effect(s, workspace, exec_seconds, p.effect, submission, p.tool, &p.args, p.plan, p.plan_len);
+    }
+    free(input);
+    pending_free(&p);
     return rc;
+}
+
+/* Fails an admitted submission on request. Calls that have not run are
+ * skipped, each with a result saying so, so the journal stays complete. */
+int pic_cancel(pic_store *s, const char *request_key) {
+    sqlite3_int64 submission = 0;
+    sqlite3_stmt *q = NULL;
+    int rc = 0;
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(s->db, "SELECT id FROM pic_submission WHERE request_key=? AND status='admitted'", -1, &q,
+                           NULL) != SQLITE_OK) {
+        rc = sql_fail(s);
+        pic_rollback(s);
+        return rc;
+    }
+    sqlite3_bind_text(q, 1, request_key, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        submission = sqlite3_column_int64(q, 0);
+    }
+    sqlite3_finalize(q);
+    if (submission == 0) {
+        pic_rollback(s);
+        (void)snprintf(s->err, sizeof s->err, "no admitted submission with key %s", request_key);
+        return -1;
+    }
+    if (run_stmt(s,
+                 "INSERT INTO pic_entry(submission_id,kind,body,effect_id) SELECT ?1,'tool_result',"
+                 "'error: cancelled before it ran',f.id FROM pic_effect f JOIN pic_entry e ON e.seq=f.entry_seq"
+                 " WHERE e.submission_id=?1 AND f.state='intent' ORDER BY f.entry_seq, f.ordinal",
+                 "i", submission) != 0 ||
+        run_stmt(s,
+                 "UPDATE pic_effect SET state='skipped', result='error: cancelled before it ran', is_error=1"
+                 " WHERE state='intent' AND entry_seq IN (SELECT seq FROM pic_entry WHERE submission_id=?)",
+                 "i", submission) != 0 ||
+        fail_submission(s, submission, "cancelled") != 0 || pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    return 0;
+}
+
+/* The answer's text blocks, joined, or NULL. */
+char *pic_answer_text(pic_store *s, const char *request_key) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT (SELECT group_concat(json_extract(j.value,'$.text'), '') FROM json_each(e.body) j"
+                           "  WHERE json_extract(j.value,'$.type')='text')"
+                           " FROM pic_entry e JOIN pic_submission u ON u.id=e.submission_id"
+                           " WHERE u.request_key=? AND e.kind='answer'",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    sqlite3_bind_text(q, 1, request_key, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        out = dup_col(q, 0);
+    }
+    sqlite3_finalize(q);
+    return out;
 }
 
 static int fail_submission(pic_store *s, sqlite3_int64 submission, const char *error) {
@@ -313,7 +502,7 @@ static int record_reply(pic_store *s, sqlite3_int64 submission, sqlite3_int64 ge
                      " SELECT ?1, row_number() OVER (ORDER BY key) - 1,"
                      " coalesce(json_extract(value,'$.id'),''), coalesce(json_extract(value,'$.name'),''),"
                      " coalesce(json(json_extract(value,'$.input')),'null'),"
-                     " json_extract(value,'$.name') IS 'write', 'intent'"
+                     " coalesce(json_extract(value,'$.name') IN ('read','write','edit'), 0), 'intent'"
                      " FROM json_each(?2) WHERE json_extract(value,'$.type')='tool_use'",
                      "it", entry, r->content) != 0) {
             return -1;

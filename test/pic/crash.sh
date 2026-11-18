@@ -35,7 +35,7 @@ verify() { # verify CASE EXPECTED_LEDGER_LINES EXPECTED_EXEC_STATE [FAILED_GENER
     [ "$(printf '%s\n' "$out" | grep -c ' answer | \[{"type":"text","text":"done"}\]$')" = 1 ] ||
         fail "$1: answer count"
     [ "$(cat "$WS/notes.txt")" = "hello from pic" ] || fail "$1: written file"
-    printf '%s\n' "$out" | grep -q "^effect 2 .* exec $3 safe=0 " || fail "$1: exec effect not $3"
+    printf '%s\n' "$out" | grep -q "^effect 2 .* bash $3 safe=0 " || fail "$1: exec effect not $3"
     [ "$(lines)" = "$2" ] || fail "$1: ledger has $(lines) lines, expected $2"
     failed=$(printf '%s\n' "$out" | grep -c '^generation .* failed' || true)
     [ "$failed" = "${4:-0}" ] || fail "$1: $failed failed generations, expected ${4:-0}"
@@ -76,13 +76,13 @@ run_one() { # run_one NAME SCRIPT_LINE [pic options]: fresh db, run one exec, th
 start=$(date +%s)
 run_one deadline 'tool exec sleep 30' --exec-timeout 1
 [ $(( $(date +%s) - start )) -lt 10 ] || fail "deadline: exec ran past its timeout"
-effect_result | grep -q '^timeout after 1s' || fail "deadline: result $(effect_result)"
+pic dump | grep -q '^Command timed out after 1 seconds$' || fail "deadline: result $(effect_result)"
 printf 'PASS: exec deadline enforced\n'
 
 # Closing or redirecting stdout must not end (or kill) the command early.
 run_one redirect 'tool exec exec >/dev/null 2>&1; sleep 1; touch finished'
 [ -f "$WS/finished" ] || fail "redirect: command was cut short"
-effect_result | grep -q '^exit=0' || fail "redirect: result $(effect_result)"
+[ "$(effect_result)" = '(no output)' ] || fail "redirect: result $(effect_result)"
 printf 'PASS: exec waits for the command, not its output\n'
 
 # A background child holding the output pipe neither hangs pic nor outlives it.
@@ -106,7 +106,7 @@ sleep 1
 kill -9 "$victim"
 wait "$victim" 2>/dev/null || true
 pic run --script "$T/orphan.script"
-pic dump | grep -q '^effect 1 .* exec unknown safe=0 ' || fail "orphan: effect not unknown"
+pic dump | grep -q '^effect 1 .* bash unknown safe=0 ' || fail "orphan: effect not unknown"
 sleep 3
 [ ! -f "$WS/late" ] || fail "orphan: command outlived a crashed pic"
 printf 'PASS: crashed pic takes its running command with it\n'
@@ -125,7 +125,7 @@ sleep 1
 kill -INT -"$leader"
 wait "$leader" 2>/dev/null || true
 pic run --script "$T/interrupt.script"
-pic dump | grep -q '^effect 1 .* exec unknown safe=0 ' || fail "interrupt: effect not unknown"
+pic dump | grep -q '^effect 1 .* bash unknown safe=0 ' || fail "interrupt: effect not unknown"
 sleep 3
 [ ! -f "$WS/late" ] || fail "interrupt: command outlived a Ctrl-C"
 printf 'PASS: Ctrl-C to the group takes the running command with it\n'
@@ -172,7 +172,7 @@ fresh parallel
 pic submit job-1 'make notes' > /dev/null
 pic run --script "$T/parallel.script"
 pic dump | grep -q '^effect 1 2\.0 write done' || fail "parallel: first call"
-pic dump | grep -q '^effect 2 2\.1 exec done' || fail "parallel: second call"
+pic dump | grep -q '^effect 2 2\.1 bash done' || fail "parallel: second call"
 verify parallel 1 done
 
 [ "$FAULTS" = yes ] || exit 0

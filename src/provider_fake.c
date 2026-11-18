@@ -5,8 +5,9 @@
  *
  * Script lines, one per turn:
  *   text ANSWER                    the final answer
- *   tool write NAME TEXT           one tool call; several calls in one turn
- *   tool exec COMMAND              are separated by TABs
+ *   tool write PATH CONTENT        one tool call; several calls in one turn
+ *   tool exec COMMAND              are separated by TABs (exec is bash);
+ *   tool raw NAME JSON             any tool with a JSON input
  *   flaky K LINE                   attempts 1..K fail (retryable), then LINE
  *   reject MESSAGE                 a non-retryable provider failure
  *   refuse                         stop_reason refusal */
@@ -45,26 +46,36 @@ static char *sql_text(pic_store *s, const char *sql, const char *a, const char *
     return out;
 }
 
-/* One "write NAME TEXT" or "exec COMMAND" call as a tool_use block. */
+/* One call as a tool_use block: "write PATH CONTENT", "exec COMMAND" or
+ * "bash COMMAND", or "raw NAME JSON" for any tool and input. */
 static char *tool_block(pic_store *s, char *call, const char *id) {
     char *space = strchr(call, ' ');
     if (!space) {
         return NULL;
     }
     *space = '\0';
-    if (strcmp(call, "write") == 0) {
-        char *name = space + 1, *text = strchr(name, ' ');
-        if (!text) {
+    if (strcmp(call, "write") == 0 || strcmp(call, "raw") == 0) {
+        char *name = space + 1, *rest = strchr(name, ' ');
+        if (!rest) {
             return NULL;
         }
-        *text++ = '\0';
+        *rest++ = '\0';
+        if (strcmp(call, "raw") == 0) {
+            return sql_text(s,
+                            "SELECT CASE WHEN json_valid(?3) THEN json_object('type','tool_use','id',?1,'name',?2,"
+                            "'input',json(?3)) END",
+                            id, name, rest, NULL);
+        }
         return sql_text(s,
                         "SELECT json_object('type','tool_use','id',?1,'name','write','input',"
-                        "json_object('path',?2,'text',?3))",
-                        id, name, text, NULL);
+                        "json_object('path',?2,'content',?3))",
+                        id, name, rest, NULL);
     }
-    return sql_text(s, "SELECT json_object('type','tool_use','id',?1,'name',?2,'input',json_object('command',?3))",
-                    id, call, space + 1, NULL);
+    if (strcmp(call, "exec") != 0 && strcmp(call, "bash") != 0) {
+        return NULL;
+    }
+    return sql_text(s, "SELECT json_object('type','tool_use','id',?1,'name','bash','input',json_object('command',?2))",
+                    id, space + 1, NULL, NULL);
 }
 
 static int reply_line(pic_store *s, char *line, int64_t turn, int64_t attempt, pic_reply *out, int *retryable,

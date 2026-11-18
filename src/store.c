@@ -38,8 +38,12 @@ static const char schema_sql[] =
     "  tool TEXT NOT NULL,"
     "  input TEXT NOT NULL,"
     "  replay_safe INTEGER NOT NULL CHECK(replay_safe IN (0,1)),"
-    "  state TEXT NOT NULL CHECK(state IN ('intent','started','done','unknown')),"
+    "  state TEXT NOT NULL CHECK(state IN ('intent','started','done','unknown','skipped')),"
     "  result TEXT,"
+    "  is_error INTEGER NOT NULL DEFAULT 0 CHECK(is_error IN (0,1)),"
+    /* Bytes a replay-safe tool will write, journaled with "started" so a
+     * replay after a crash writes the same bytes. */
+    "  plan BLOB,"
     "  UNIQUE(entry_seq, ordinal));"
     /* One row per provider request. A request costs money but changes nothing
      * outside pic, so an interrupted one is failed and asked again. */
@@ -206,9 +210,9 @@ static const struct {
      "SELECT count(*) FROM pic_submission s WHERE s.status='failed' AND (s.error IS NULL OR EXISTS"
      " (SELECT 1 FROM pic_effect f JOIN pic_entry a ON a.seq=f.entry_seq WHERE a.submission_id=s.id AND f.state='intent'))"},
     {"terminal effect without exactly one result",
-     "SELECT count(*) FROM pic_effect f WHERE f.state IN ('done','unknown') AND (SELECT count(*) FROM pic_entry e WHERE e.kind='tool_result' AND e.effect_id=f.id) != 1"},
+     "SELECT count(*) FROM pic_effect f WHERE f.state IN ('done','unknown','skipped') AND (SELECT count(*) FROM pic_entry e WHERE e.kind='tool_result' AND e.effect_id=f.id) != 1"},
     {"result for a non-terminal effect",
-     "SELECT count(*) FROM pic_entry e WHERE e.kind='tool_result' AND NOT EXISTS (SELECT 1 FROM pic_effect f WHERE f.id=e.effect_id AND f.state IN ('done','unknown'))"},
+     "SELECT count(*) FROM pic_entry e WHERE e.kind='tool_result' AND NOT EXISTS (SELECT 1 FROM pic_effect f WHERE f.id=e.effect_id AND f.state IN ('done','unknown','skipped'))"},
     {"answer count disagrees with status",
      "SELECT count(*) FROM pic_submission s WHERE (SELECT count(*) FROM pic_entry e WHERE e.submission_id=s.id AND e.kind='answer') != (s.status='answered')"},
     {"tool result in the wrong submission or before its call",

@@ -4,4 +4,4 @@ model: claude-opus-5-5
 stop: tool_use
 usage: {"input_tokens":25,"output_tokens":60}
 error: -
-content: [{"type":"tool_use","id":"toolu_a","name":"exec","input":{"command":"ls"}},{"type":"tool_use","id":"toolu_b","name":"exec","input":{"command":"pwd"}}]
+content: [{"type":"tool_use","id":"toolu_a","name":"bash","input":{"command":"ls"}},{"type":"tool_use","id":"toolu_b","name":"bash","input":{"command":"pwd"}}]

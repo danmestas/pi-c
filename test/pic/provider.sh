@@ -55,7 +55,7 @@ grep -q "^x-api-key: $SENTINEL" "$req" || fail "text: key not sent"
 grep -q '"model":"test-model"' "$req" || fail "text: model"
 grep -q '"stream":true' "$req" || fail "text: stream"
 grep -q '"messages":\[{"role":"user","content":"make notes"}\]' "$req" || fail "text: messages"
-grep -q '"name":"write"' "$req" && grep -q '"name":"exec"' "$req" || fail "text: tools"
+grep -q '"name":"write"' "$req" && grep -q '"name":"bash"' "$req" || fail "text: tools"
 pic dump | grep -q '^generation 1 1.0.1 done stop=end_turn' || fail "text: generation"
 printf 'PASS: text answer and request shape\n'
 
@@ -64,9 +64,9 @@ printf 'PASS: text answer and request shape\n'
 case_ tool "sse:$STREAMS/tool_use.sse" "sse:$STREAMS/text.sse"
 run || fail "tool: run failed"
 [ "$(cat "$WS/notes.txt")" = hi ] || fail "tool: file not written"
-grep -q '{"role":"assistant","content":\[{"type":"text","text":"Writing it."},{"type":"tool_use","id":"toolu_01","name":"write","input":{"path":"notes.txt","text":"hi"}}\]}' "$LOG/2.req" ||
+grep -q '{"role":"assistant","content":\[{"type":"text","text":"Writing it."},{"type":"tool_use","id":"toolu_01","name":"write","input":{"path":"notes.txt","content":"hi"}}\]}' "$LOG/2.req" ||
     fail "tool: assistant content not replayed verbatim"
-grep -q '{"role":"user","content":\[{"type":"tool_result","tool_use_id":"toolu_01","content":"wrote notes.txt (3 bytes)","is_error":false}\]}' "$LOG/2.req" ||
+grep -q '{"role":"user","content":\[{"type":"tool_result","tool_use_id":"toolu_01","content":"Successfully wrote to notes.txt","is_error":false}\]}' "$LOG/2.req" ||
     fail "tool: tool result not sent"
 printf 'PASS: tool call runs and its result is sent back under its id\n'
 
@@ -127,7 +127,7 @@ printf 'PASS: a refusal fails the submission\n'
 # Tool input cut by max_tokens reaches the tool as bad input and is reported.
 case_ max_tokens "sse:$STREAMS/max_tokens.sse" "sse:$STREAMS/text.sse"
 run || fail "max_tokens: run failed"
-grep -q '"content":"error: write needs string inputs path and text","is_error":true' "$LOG/2.req" ||
+grep -q '"content":"write needs string inputs path and content","is_error":true' "$LOG/2.req" ||
     fail "max_tokens: bad input not reported to the model"
 printf 'PASS: truncated tool input is rejected by the tool, not run\n'
 

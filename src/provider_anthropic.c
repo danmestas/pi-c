@@ -80,7 +80,7 @@ static char *build_messages(pic_store *s, int64_t submission, char *err, size_t 
             "SELECT e.kind, CASE e.kind"
             " WHEN 'user' THEN json_object('role','user','content',e.body)"
             " WHEN 'tool_result' THEN json_object('type','tool_result','tool_use_id',f.call_id,'content',e.body,"
-            "   'is_error',json(iif(e.body LIKE 'error:%','true','false')))"
+            "   'is_error',json(iif(f.is_error,'true','false')))"
             " ELSE json_object('role','assistant','content',json(e.body)) END"
             " FROM pic_entry e LEFT JOIN pic_effect f ON f.id=e.effect_id WHERE e.submission_id=? ORDER BY e.seq",
             -1, &q, NULL) != SQLITE_OK) {
