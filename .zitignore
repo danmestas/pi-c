@@ -1,0 +1,13 @@
+build/
+reference/pi/
+__pycache__/
+*.pyc
+*.o
+*.log
+*.sqlite
+*.sqlite-*
+.DS_Store
+crash-*
+leak-*
+timeout-*
+oom-*
