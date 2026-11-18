@@ -1,0 +1,7 @@
+result: ok
+id: msg_01
+model: claude-opus-5-5
+stop: end_turn
+usage: {"input_tokens":25,"output_tokens":30}
+error: -
+content: [{"type":"thinking","thinking":"Two plus two.","signature":"EqQBCgIYAhIM1gbcDa9GJwZA2b3h"},{"type":"redacted_thinking","data":"EmwKAhgBEgy3va3pzix/LafPsn4a"},{"type":"text","text":"4"}]

@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic
+        pic pic-dev test-pic test-sse test-decode fuzz-decode
 
 all: check
 
@@ -80,8 +80,8 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/loop.c src/provider_fake.c src/tools.c src/main.c
-PIC_HDR := src/pic.h
+PIC_SRC := src/store.c src/loop.c src/provider_fake.c src/tools.c src/sse.c src/anthropic.c src/main.c
+PIC_HDR := src/pic.h src/sse.h src/anthropic.h
 PIC_VENDOR := vendor/libfossil
 PIC_SQLITE := -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_THREADSAFE=1
 PIC_WARN := -std=c11 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion \
@@ -116,6 +116,39 @@ build/pic/dev/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_DEV_V)
 pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
-test-pic: build/pic/dev/pic build/pic/release/pic
+test-pic: test-sse test-decode build/pic/dev/pic build/pic/release/pic
 	ASAN_OPTIONS=detect_leaks=0 PIC=$(CURDIR)/build/pic/dev/pic sh test/pic/crash.sh
 	PIC=$(CURDIR)/build/pic/release/pic sh test/pic/crash.sh --no-faults
+
+build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc -o $@ test/pic/test_sse.c src/sse.c
+
+test-sse: build/pic/dev/test_sse
+	build/pic/dev/test_sse
+
+build/pic/dev/decode_stream: test/pic/decode_stream.c src/anthropic.c src/anthropic.h src/sse.c src/sse.h $(PIC_DEV_V)
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) -o $@ test/pic/decode_stream.c src/anthropic.c src/sse.c $(PIC_DEV_V) $(PIC_LIBS)
+
+test-decode: build/pic/dev/decode_stream
+	sh test/pic/decode.sh build/pic/dev/decode_stream
+
+# libFuzzer needs an LLVM clang (Apple's lacks it). SQLite is rebuilt with the
+# same compiler so one sanitizer runtime is linked. FUZZ_SECONDS bounds a run;
+# new findings land in build/pic/fuzz/ and become fixtures when fixed.
+FUZZ_CC ?= $(firstword $(wildcard /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang) clang)
+FUZZ_SECONDS ?= 60
+FUZZ_FLAGS := -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all
+
+build/pic/fuzz/sqlite3.o: $(PIC_VENDOR)/sqlite3.c
+	@mkdir -p $(@D)
+	$(FUZZ_CC) -O1 -g -fsanitize=fuzzer-no-link,address,undefined $(PIC_SQLITE) -w -c -o $@ $<
+
+build/pic/fuzz/fuzz_decode: test/fuzz/fuzz_decode.c src/anthropic.c src/anthropic.h src/sse.c src/sse.h build/pic/fuzz/sqlite3.o
+	$(FUZZ_CC) $(PIC_WARN) $(FUZZ_FLAGS) -Isrc -isystem $(PIC_VENDOR) -o $@ test/fuzz/fuzz_decode.c src/anthropic.c src/sse.c build/pic/fuzz/sqlite3.o -lm -lpthread
+
+fuzz-decode: build/pic/fuzz/fuzz_decode
+	@mkdir -p build/pic/fuzz/corpus build/pic/fuzz/findings
+	build/pic/fuzz/fuzz_decode -max_total_time=$(FUZZ_SECONDS) -max_len=8192 -timeout=10 -dict=test/fuzz/sse.dict \
+		-artifact_prefix=build/pic/fuzz/findings/ build/pic/fuzz/corpus test/fuzz/decode-seeds

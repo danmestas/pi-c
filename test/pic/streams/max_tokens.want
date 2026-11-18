@@ -1,0 +1,7 @@
+result: ok
+id: msg_01
+model: claude-opus-5-5
+stop: max_tokens
+usage: {"input_tokens":25,"output_tokens":64000}
+error: -
+content: [{"type":"tool_use","id":"toolu_c","name":"write","input":{"pic_invalid_input":"{\"path\": \"big.txt\", \"text\": \"aaa"}}]
