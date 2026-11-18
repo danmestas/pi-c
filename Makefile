@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-sse test-decode test-http test-provider fuzz-decode fuzz-http bench-pic bench-pic-record
+        pic pic-dev test-pic test-sse test-decode test-http test-provider fuzz-decode fuzz-http bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -146,6 +146,16 @@ build/pic/dev/test_http: test/pic/test_http.c $(PIC_NET) src/http.h src/net.h bu
 	@mkdir -p $(@D)
 	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc $(PIC_NET_INC) -o $@ test/pic/test_http.c $(PIC_NET) \
 		build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+
+# Installs the release binary for everyday use, only after the full suite
+# passes. Copy then rename, so a pic already running keeps its own binary.
+PIC_INSTALL_DIR ?= $(HOME)/.local/bin
+install-pic: test-pic
+	@mkdir -p $(PIC_INSTALL_DIR)
+	cp build/pic/release/pic $(PIC_INSTALL_DIR)/.pic.new
+	chmod 755 $(PIC_INSTALL_DIR)/.pic.new
+	mv -f $(PIC_INSTALL_DIR)/.pic.new $(PIC_INSTALL_DIR)/pic
+	@printf 'installed %s/pic\n' "$(PIC_INSTALL_DIR)"
 
 # Benchmarks run on release-flag objects, so they measure what users run.
 build/pic/pic_bench: bench/pic_bench.c $(PIC_SRC) $(PIC_HDR) $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
