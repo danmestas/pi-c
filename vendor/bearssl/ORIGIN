@@ -1,0 +1,8 @@
+BearSSL 0.6 by Thomas Pornin (https://www.bearssl.org/), MIT license
+(LICENSE.txt). Copied from suit's vendor/bearssl, which keeps only inc/,
+src/ and LICENSE.txt. Verified 2026-11-18 against the upstream release
+https://www.bearssl.org/bearssl-0.6.tar.gz, SHA-256
+6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14: every
+file listed in SHA256SUMS is byte-identical to the release's. Replace to
+update, never edit. Compiled so BearSSL makes no system call: pic seeds it
+and supplies the date (src/net.c).

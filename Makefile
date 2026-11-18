@@ -117,6 +117,36 @@ PIC_REL_V := build/pic/release/vendor/sqlite3.o build/pic/release/vendor/libfoss
 PIC_DEV_V := build/pic/dev/vendor/sqlite3.o build/pic/dev/vendor/libfossil.o \
 	$(PIC_ZLIB:%=build/pic/dev/vendor/zlib/%.o)
 
+# BearSSL makes no system call of its own: net.c seeds it and gives it the date.
+PIC_BRFLAGS := -w -Ivendor/bearssl/inc -Ivendor/bearssl/src -DBR_RDRAND=0 -DBR_USE_URANDOM=0 \
+	-DBR_USE_WIN32_RAND=0 -DBR_USE_UNIX_TIME=0 -DBR_USE_WIN32_TIME=0
+PIC_BR_SRC := $(sort $(wildcard vendor/bearssl/src/*.c vendor/bearssl/src/*/*.c))
+PIC_BR_REL := $(PIC_BR_SRC:vendor/bearssl/src/%.c=build/pic/release/vendor/bearssl/%.o)
+PIC_BR_DEV := $(PIC_BR_SRC:vendor/bearssl/src/%.c=build/pic/dev/vendor/bearssl/%.o)
+
+build/pic/release/vendor/bearssl/%.o: vendor/bearssl/src/%.c
+	@mkdir -p $(@D)
+	$(CC) -O2 $(PIC_BRFLAGS) -c -o $@ $<
+
+build/pic/dev/vendor/bearssl/%.o: vendor/bearssl/src/%.c
+	@mkdir -p $(@D)
+	$(CC) $(PIC_SAN) $(PIC_BRFLAGS) -c -o $@ $<
+
+build/pic/release/vendor/libbearssl.a: $(PIC_BR_REL)
+	ar rcs $@ $^
+
+build/pic/dev/vendor/libbearssl.a: $(PIC_BR_DEV)
+	ar rcs $@ $^
+
+PIC_NET := src/net.c src/http.c
+PIC_NET_INC := -isystem vendor/bearssl/inc
+
+# The spike: one live streaming request over pic's own HTTPS stack.
+build/pic/dev/live_probe: test/pic/live_probe.c $(PIC_NET) src/net.h src/http.h src/anthropic.c src/sse.c \
+		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/live_probe.c $(PIC_NET) \
+		src/anthropic.c src/sse.c $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+
 build/pic/release/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_REL_V)
 	@mkdir -p $(@D)
 	$(CC) $(PIC_WARN) -O2 $(PIC_INC) -o $@ $(PIC_SRC) $(PIC_REL_V) $(PIC_LIBS)
