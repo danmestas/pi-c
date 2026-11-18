@@ -83,27 +83,39 @@ help:
 PIC_SRC := src/store.c src/loop.c src/provider_fake.c src/tools.c src/sse.c src/anthropic.c src/main.c
 PIC_HDR := src/pic.h src/sse.h src/anthropic.h
 PIC_VENDOR := vendor/libfossil
-PIC_SQLITE := -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_THREADSAFE=1
+# Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
+# links only libc, libm and pthread. No iconv, no -ldl, no system zlib.
+PIC_SQLITE := -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_THREADSAFE=1 \
+	-DSQLITE_OMIT_LOAD_EXTENSION
+PIC_VFLAGS := $(PIC_SQLITE) -DHAVE_LIBFOSSIL_CONFIG_H -DWITHOUT_ICONV -DZ_HAVE_UNISTD_H -w \
+	-I$(PIC_VENDOR) -Ivendor/zlib
 PIC_WARN := -std=c11 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion \
 	-Wstrict-prototypes -Wmissing-prototypes -Wvla -Wcast-qual -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE
 PIC_INC := -Isrc -isystem $(PIC_VENDOR) -DHAVE_LIBFOSSIL_CONFIG_H
 PIC_SAN := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
-ifeq ($(shell uname -s),Darwin)
-PIC_LIBS := -lz -lm -lpthread -liconv
-else
-PIC_LIBS := -lz -lm -lpthread -ldl
-endif
+PIC_LIBS := -lm -lpthread
+PIC_ZLIB := adler32 compress crc32 deflate inffast inflate inftrees trees uncompr zutil
 
 build/pic/release/vendor/%.o: $(PIC_VENDOR)/%.c
 	@mkdir -p $(@D)
-	$(CC) -O2 $(PIC_SQLITE) -DHAVE_LIBFOSSIL_CONFIG_H -w -I$(PIC_VENDOR) -c -o $@ $<
+	$(CC) -O2 $(PIC_VFLAGS) -c -o $@ $<
 
 build/pic/dev/vendor/%.o: $(PIC_VENDOR)/%.c
 	@mkdir -p $(@D)
-	$(CC) $(PIC_SAN) $(PIC_SQLITE) -DHAVE_LIBFOSSIL_CONFIG_H -w -I$(PIC_VENDOR) -c -o $@ $<
+	$(CC) $(PIC_SAN) $(PIC_VFLAGS) -c -o $@ $<
 
-PIC_REL_V := build/pic/release/vendor/sqlite3.o build/pic/release/vendor/libfossil.o
-PIC_DEV_V := build/pic/dev/vendor/sqlite3.o build/pic/dev/vendor/libfossil.o
+build/pic/release/vendor/zlib/%.o: vendor/zlib/%.c
+	@mkdir -p $(@D)
+	$(CC) -O2 $(PIC_VFLAGS) -c -o $@ $<
+
+build/pic/dev/vendor/zlib/%.o: vendor/zlib/%.c
+	@mkdir -p $(@D)
+	$(CC) $(PIC_SAN) $(PIC_VFLAGS) -c -o $@ $<
+
+PIC_REL_V := build/pic/release/vendor/sqlite3.o build/pic/release/vendor/libfossil.o \
+	$(PIC_ZLIB:%=build/pic/release/vendor/zlib/%.o)
+PIC_DEV_V := build/pic/dev/vendor/sqlite3.o build/pic/dev/vendor/libfossil.o \
+	$(PIC_ZLIB:%=build/pic/dev/vendor/zlib/%.o)
 
 build/pic/release/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_REL_V)
 	@mkdir -p $(@D)
