@@ -7,14 +7,36 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 - Dependencies: vendored libfossil + SQLite, zlib and BearSSL only, each pinned file by file (`vendor/*/SHA256SUMS`). The binary links only libc, libm and pthread. No libcurl, no system TLS, no iconv, no `-ldl`.
 - Credentials: API keys and provider-sanctioned OAuth only, never subscription tokens; a separate credential project after stage 2 (`docs/credential-project.md`).
 - Every stage ends in a command you can run and a test that crashes it. Qualification extras (MC/DC, Fil-C, PGO, contract registry, remote lifecycle) come back only when a stage needs them.
+- Providers (2026-11-18): any model, not one vendor. Required: Anthropic, OpenAI, OpenRouter, and any OpenAI-compatible server (local or hosted); Gemini optional. Everything above the adapters (journal, tools, sessions, compaction) is provider-neutral; provider quirks stay inside their adapter.
+- Compaction (2026-11-18): pic's own, Pi's algorithm and prompts, identical for every model. Inside the Anthropic adapter, thinking blocks are stripped from turns kept verbatim after a compaction (current Claude models reject a changed history before a thinking block). Anthropic's server-side compaction may come later as a Claude-only optimisation, never the foundation.
 
 ## Stages
 
 1. **Durable loop: done.** Merged at `f4faaeff6422`. Journal, idempotent admission, replay-safe vs replay-unsafe effects, supervised exec, single-writer fencing, 26-case crash suite (`make test-pic`).
 2. **Real provider: done** (details below).
-3. **Usable tool set and context assembly: next, detailed below.** Exit: you complete a real task in it.
-4. **Sessions.** Resume, fork, compaction; the ctx outbox plus `ctx ingest` upstream (file the ctx issue with real sample records from stage 3 sessions).
-5. **Clients and release.** print/JSON mode, then TUI; release qualification with PGO, Fil-C, and MC/DC on the journal and parsers only.
+3. **Usable tool set and context assembly: done** (details below); landed at `6a67cdb25a60`. Exit test (you complete a real task) still open.
+4. **Any model: next, detailed below.** Provider-neutral journal, model registry, OpenAI Chat Completions (OpenAI, OpenRouter, OpenAI-compatible servers) and OpenAI Responses adapters.
+5. **Sessions.** Follow-ups, continue, list, name, fork; pic's own compaction (Pi's algorithm, any model); the ctx outbox plus `ctx ingest` upstream.
+6. **Clients and release.** print/JSON mode, then TUI; release qualification with PGO, Fil-C, and MC/DC on the journal and parsers only.
+
+## Stage 4: any model
+
+**Goal:** `pic --model openrouter/<any model> ask …`, `--model openai/<model>` and a local OpenAI-compatible server all work, and one conversation can move between providers turn by turn.
+
+**Journal (schema 4):** each assistant entry records its origin (`provider`, `api`, `model`) and keeps two forms: the provider's native content, verbatim, for replay to that same provider and model (so signatures and reasoning stay valid), and a neutral content array in Pi's shape (`text`, `thinking` with opaque `signature`/`redacted`, `toolCall` with `id`/`name`/`arguments`), produced by the adapter's decoder. Tool calls become effects from the neutral form, the same for every provider.
+
+**Cross-provider replay:** Pi's `transformMessages` rules, in one place: a turn from a different provider/api/model is sent from its neutral form; thinking from another model is dropped (signatures are model-bound); tool-call ids are rewritten to the target's limits (Anthropic `[A-Za-z0-9_-]` up to 64; OpenAI Chat up to 40; Responses `call_id|item_id` with `fc_` item ids), with results rewritten to match; errored or aborted turns are skipped; a call with no result gets `No result provided` as an error result.
+
+**Model registry:** built-in providers (anthropic, openai, openrouter, plus Pi's OpenAI-compatible hosts) with base URL, api, key variable and compat; models named `provider/model`, longest provider prefix first; unknown model ids on a known provider fall back to the provider's defaults (OpenRouter accepts any id). User additions in `~/.pic/models.json`, the subset of Pi's schema pic needs: `providers.{name}.{baseUrl, api, apiKey ("$VAR"), headers, compat, models[{id, contextWindow, maxTokens, reasoning}]}`, which is how a local server is added.
+
+**Adapters** (each its own decoder on the shared SSE framer and HTTP stack, fuzzed):
+- `openai-completions`: Chat Completions for OpenAI, OpenRouter and compatible servers. Request: system or developer role, assistant `tool_calls`, `tool` messages, `stream_options.include_usage`, `max_tokens` or `max_completion_tokens`, reasoning parameters by `thinkingFormat` (openai `reasoning_effort`, openrouter `reasoning:{effort}`, deepseek, qwen). Stream: `data:` chunks to `[DONE]`, text and reasoning deltas (`reasoning_content`, `reasoning`, `reasoning_text`, OpenRouter `reasoning_details` kept verbatim for replay), tool calls accumulated by index, usage chunk, `finish_reason` mapped as Pi maps it, in-stream error objects. Compat flags auto-detected from provider and base URL as Pi does (OpenRouter, DeepSeek, Moonshot, Cerebras, Together, xAI, Z.ai…), overridable per model. OpenRouter: Anthropic `cache_control` passthrough for `anthropic/*` models.
+- `openai-responses`: OpenAI's own models. Input items (`message`, `function_call`, `function_call_output`, `reasoning` items replayed whole with `encrypted_content`), `store:false`, `include:["reasoning.encrypted_content"]`, `reasoning:{effort, summary}`; stream events from `response.created` to `response.completed`/`incomplete`/`failed`.
+- `anthropic-messages`: the existing adapter, moved onto the neutral form for cross-provider input.
+
+**Credentials:** one variable per provider as Pi names them (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, …) or a models.json `apiKey` variable; read only for the request, never journaled. Your `pic` shell function passes the Doppler variables you choose.
+
+**Tests:** recorded streams per adapter (text, reasoning in each field style, split tool-call deltas, parallel calls, usage, `[DONE]`, errors, truncation), whole and bytewise; a fuzz target per decoder; the fake server driving each adapter end to end, crashes mid-stream included; a cross-provider conversation (Anthropic turn, then OpenAI Chat, then Responses) checked request by request; the key-leak test per provider; Fil-C; benchmarks per decoder. Live smoke runs per provider with your approval of keys and cost.
 
 ## Stage 3: usable tool set and context assembly
 
