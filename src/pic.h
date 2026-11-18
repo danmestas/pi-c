@@ -53,7 +53,10 @@ typedef struct pic_provider {
 /* Scripted provider: turn N of a submission is line N+1 of the script. */
 int pic_provider_script(pic_provider *p, const char *script);
 /* Messages API provider over pic's own HTTPS stack. */
-int pic_provider_anthropic(pic_provider *p, const char *url, const char *model, char *err, size_t errcap);
+int pic_provider_anthropic(pic_provider *p, const char *url, const char *model, const char *workspace, char *err,
+                           size_t errcap);
+/* The system prompt for a workspace, with its project instructions (malloc'd). */
+char *pic_system_prompt(const char *workspace);
 
 /* Tools run outside any transaction and return a malloc'd result string.
  * started() durably records that the effect has begun; tools call it exactly

@@ -80,8 +80,8 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/loop.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/sse.c \
-	src/anthropic.c src/http.c src/net.c src/cred.c src/main.c
+PIC_SRC := src/store.c src/loop.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c \
+	src/sse.c src/anthropic.c src/http.c src/net.c src/cred.c src/main.c
 PIC_HDR := src/pic.h src/sse.h src/anthropic.h src/http.h src/net.h src/cred.h
 PIC_VENDOR := vendor/libfossil
 # Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
@@ -181,6 +181,8 @@ pic-dev: build/pic/dev/pic
 test-pic: test-sse test-decode test-http test-provider build/pic/dev/pic build/pic/release/pic
 	ASAN_OPTIONS=detect_leaks=0 PIC=$(CURDIR)/build/pic/dev/pic sh test/pic/crash.sh
 	PIC=$(CURDIR)/build/pic/release/pic sh test/pic/crash.sh --no-faults
+	ASAN_OPTIONS=detect_leaks=0 PIC=$(CURDIR)/build/pic/dev/pic sh test/pic/tools.sh
+	PIC=$(CURDIR)/build/pic/release/pic sh test/pic/tools.sh --no-faults
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)

@@ -25,12 +25,8 @@
 #define ERROR_BODY_CAP 8192
 #define KEY_CAP 512
 
-static const char system_prompt[] =
-    "You are pic, a coding agent. You work in one workspace directory using the tools provided. "
-    "Make the requested change, check it when you can, then answer briefly with what you did.";
-
 typedef struct {
-    char *url, *model;
+    char *url, *model, *workspace;
     pic_net *net;
 } state;
 
@@ -124,11 +120,15 @@ static char *build_messages(pic_store *s, int64_t submission, char *err, size_t 
 
 static char *build_body(pic_store *s, const state *st, const char *messages) {
     sqlite3_stmt *q = NULL;
-    char *body = NULL;
+    char *body = NULL, *system_prompt = pic_system_prompt(st->workspace);
+    if (!system_prompt) {
+        return NULL;
+    }
     if (sqlite3_prepare_v2(s->db,
                            "SELECT json_object('model',?1,'max_tokens',?2,'stream',json('true'),'system',?3,"
                            "'tools',json(?4),'messages',json(?5))",
                            -1, &q, NULL) != SQLITE_OK) {
+        free(system_prompt);
         return NULL;
     }
     sqlite3_bind_text(q, 1, st->model, -1, SQLITE_STATIC);
@@ -140,6 +140,7 @@ static char *build_body(pic_store *s, const state *st, const char *messages) {
         body = dup_string((const char *)sqlite3_column_text(q, 0));
     }
     sqlite3_finalize(q);
+    free(system_prompt);
     return body;
 }
 
@@ -280,17 +281,20 @@ static void anthropic_free(pic_provider *p) {
         pic_net_free(st->net);
         free(st->url);
         free(st->model);
+        free(st->workspace);
         free(st);
     }
     p->state = NULL;
 }
 
-int pic_provider_anthropic(pic_provider *p, const char *url, const char *model, char *err, size_t errcap) {
+int pic_provider_anthropic(pic_provider *p, const char *url, const char *model, const char *workspace, char *err,
+                           size_t errcap) {
     state *st = calloc(1, sizeof *st);
     p->reply = anthropic_reply;
     p->free = anthropic_free;
     p->state = st;
-    if (!st || !(st->url = dup_string(url)) || !(st->model = dup_string(model))) {
+    if (!st || !(st->url = dup_string(url)) || !(st->model = dup_string(model)) ||
+        !(st->workspace = dup_string(workspace))) {
         (void)snprintf(err, errcap, "out of memory");
         return -1;
     }

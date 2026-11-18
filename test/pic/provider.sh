@@ -59,6 +59,19 @@ grep -q '"name":"write"' "$req" && grep -q '"name":"bash"' "$req" || fail "text:
 pic dump | grep -q '^generation 1 1.0.1 done stop=end_turn' || fail "text: generation"
 printf 'PASS: text answer and request shape\n'
 
+# Project instructions from the workspace and its ancestors reach the system
+# prompt, outermost first, with the working directory.
+case_ instructions "sse:$STREAMS/text.sse"
+mkdir "$WS/inner"
+printf 'outer rule\n' > "$WS/AGENTS.md"
+printf 'inner rule\n' > "$WS/inner/CLAUDE.md"
+"$PIC" --db "$DB" --workspace "$WS/inner" run --provider anthropic --model test-model --api-url "$URL" 2>> "$T/stderr" ||
+    fail "instructions: run failed"
+grep -q 'AGENTS.md\\">\\nouter rule\\n\\n</project_instructions>\\n\\n<project_instructions path=\\"[^"]*/inner/CLAUDE.md\\">\\ninner rule' "$LOG/1.req" ||
+    fail "instructions: not in the system prompt in order"
+grep -q '<cwd>\\n[^"]*/inner\\n</cwd>' "$LOG/1.req" || fail "instructions: cwd"
+printf 'PASS: project instructions and cwd in the system prompt\n'
+
 # A tool turn: the call runs, then the next request replays the assistant
 # content verbatim and returns the result under its call id.
 case_ tool "sse:$STREAMS/tool_use.sse" "sse:$STREAMS/text.sse"

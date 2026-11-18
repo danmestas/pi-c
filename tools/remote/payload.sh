@@ -72,7 +72,7 @@ case "$mode" in
         inc="-Isrc -isystem vendor/libfossil -DHAVE_LIBFOSSIL_CONFIG_H -isystem vendor/bearssl/inc"
         # shellcheck disable=SC2086
         "$compiler" $warn -DPIC_FAULTS $inc -o run/pic src/store.c src/loop.c src/provider_fake.c \
-            src/provider_anthropic.c src/tools.c src/sse.c src/anthropic.c src/http.c src/net.c src/cred.c \
+            src/provider_anthropic.c src/tools.c src/context.c src/sse.c src/anthropic.c src/http.c src/net.c src/cred.c \
             src/main.c run/obj/*.o -lm -lpthread
         # shellcheck disable=SC2086
         "$compiler" $warn -Isrc -o run/test_sse test/pic/test_sse.c src/sse.c
@@ -88,6 +88,7 @@ case "$mode" in
         sh test/pic/decode.sh run/decode_stream
         run/test_http
         PIC="$PWD/run/pic" sh test/pic/crash.sh
+        PIC="$PWD/run/pic" sh test/pic/tools.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/provider.sh
         ;;
     *) exit 1 ;;
