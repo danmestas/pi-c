@@ -67,24 +67,32 @@ static int write_all(int fd, const char *p, size_t n) {
     return 0;
 }
 
-/* "NAME TEXT": replaces NAME atomically and durably, so running it twice has
- * the effect of running it once. */
-static char *tool_write(const char *workspace, const char *args, const pic_tool_hooks *h) {
-    const char *space = strchr(args, ' ');
+const char pic_tool_schemas[] =
+    "[{\"name\":\"write\",\"description\":\"Replace a text file in the workspace with the given text plus a final "
+    "newline. Flat file names only (no directories).\",\"input_schema\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\",\"description\":\"File name in the workspace\"},"
+    "\"text\":{\"type\":\"string\",\"description\":\"Full new contents\"}},\"required\":[\"path\",\"text\"]}},"
+    "{\"name\":\"exec\",\"description\":\"Run a shell command in the workspace with /bin/sh -c. Returns its "
+    "combined output and exit status. It is never re-run automatically if interrupted.\",\"input_schema\":{"
+    "\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}]";
+
+/* Replaces NAME atomically and durably, so running it twice has the effect
+ * of running it once. */
+static char *tool_write(const char *workspace, const char *file, const char *text, const pic_tool_hooks *h) {
     char name[256], path[4096], tmp[4200];
     size_t len;
     int fd, dir;
     if (h->started(h->ctx) != 0) {
         return NULL;
     }
-    if (!space) {
-        return format("error: write expects NAME TEXT");
+    if (!file || !text) {
+        return format("error: write needs string inputs path and text");
     }
-    len = (size_t)(space - args);
-    if (!valid_name(args, len)) {
+    len = strlen(file);
+    if (!valid_name(file, len)) {
         return format("error: invalid file name");
     }
-    memcpy(name, args, len);
+    memcpy(name, file, len);
     name[len] = '\0';
     if (snprintf(path, sizeof path, "%s/%s", workspace, name) >= (int)sizeof path ||
         snprintf(tmp, sizeof tmp, "%s.pic-tmp", path) >= (int)sizeof tmp) {
@@ -94,7 +102,7 @@ static char *tool_write(const char *workspace, const char *args, const pic_tool_
     if (fd < 0) {
         return format("error: cannot create %s: %s", name, strerror(errno));
     }
-    if (write_all(fd, space + 1, strlen(space + 1)) != 0 || write_all(fd, "\n", 1) != 0 || durable_sync(fd) != 0) {
+    if (write_all(fd, text, strlen(text)) != 0 || write_all(fd, "\n", 1) != 0 || durable_sync(fd) != 0) {
         int e = errno;
         close(fd);
         unlink(tmp);
@@ -116,7 +124,7 @@ static char *tool_write(const char *workspace, const char *args, const pic_tool_
         return format("error: cannot sync workspace: %s", strerror(e));
     }
     close(dir);
-    return format("wrote %s (%zu bytes)", name, strlen(space + 1) + 1);
+    return format("wrote %s (%zu bytes)", name, strlen(text) + 1);
 }
 
 static long now_ms(void) {
@@ -327,12 +335,15 @@ static char *tool_exec(const char *workspace, const char *command, const pic_too
     return buf;
 }
 
-char *pic_tool_run(const char *workspace, const char *tool, const char *args, const pic_tool_hooks *hooks) {
+char *pic_tool_run(const char *workspace, const char *tool, const pic_tool_args *args, const pic_tool_hooks *hooks) {
     if (strcmp(tool, "write") == 0) {
-        return tool_write(workspace, args, hooks);
+        return tool_write(workspace, args->path, args->text, hooks);
     }
     if (strcmp(tool, "exec") == 0) {
-        return tool_exec(workspace, args, hooks);
+        if (!args->command) {
+            return hooks->started(hooks->ctx) == 0 ? format("error: exec needs a string input command") : NULL;
+        }
+        return tool_exec(workspace, args->command, hooks);
     }
     return hooks->started(hooks->ctx) == 0 ? format("error: unknown tool %s", tool) : NULL;
 }

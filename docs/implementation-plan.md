@@ -4,6 +4,8 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 
 - The harness owns its own libfossil-hosted SQLite database (`pic_*` tables). ctx is optional and later receives finished turns through an outbox and a `ctx ingest` command added upstream in ctx. Nothing in the harness waits on ctx.
 - C core and tests; Make/POSIX shell orchestration; Python frozen at its current helpers.
+- Dependencies: vendored libfossil + SQLite, zlib and BearSSL only, each pinned file by file (`vendor/*/SHA256SUMS`). The binary links only libc, libm and pthread. No libcurl, no system TLS, no iconv, no `-ldl`.
+- Credentials: API keys and provider-sanctioned OAuth only, never subscription tokens; a separate credential project after stage 2 (`docs/credential-project.md`).
 - Every stage ends in a command you can run and a test that crashes it. Qualification extras (MC/DC, Fil-C, PGO, contract registry, remote lifecycle) come back only when a stage needs them.
 
 ## Stages
@@ -18,10 +20,12 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 
 **Goal:** `pic run --provider anthropic` completes a small task against the live API with the existing write/exec tools, and survives a crash at any point, including mid-stream.
 
-**Protocol:** Anthropic Messages, streaming SSE, `anthropic-version: 2026-10-21`. Default model `claude-opus-5-5`, overridable with `--model`. That model always thinks: omit `thinking`; set `output_config.effort`. `max_tokens` 64000. Tools are sent with `eager_input_streaming: true`, so pic validates every tool input itself before running it. Server-side fallbacks are on by default (`anthropic-beta: server-side-fallback-2026-07-01`, `"fallbacks": "default"`). `stop_reason` `refusal` ends the turn with an error answer, never a tool run. `max_tokens` ends it as an incomplete answer.
+**Protocol:** Anthropic Messages, streaming SSE, `anthropic-version: 2026-10-21`. Default model `claude-opus-5-5`, overridable with `--model`. That model always thinks: `thinking` is omitted. `max_tokens` 64000. Tool inputs are validated by the tools themselves. `stop_reason` `refusal` fails the submission, never a tool run; `max_tokens` without tool calls ends as the answer; `pause_turn` continues. Deferred until needed: `eager_input_streaming`, server-side fallbacks, `output_config.effort`.
 
 **Modules:**
-- `transport_curl.c`: libcurl behind a three-function interface (start request, feed bytes to a callback, finish with status and headers). The only file that includes curl. Timeouts; retry 429/5xx/connection errors with `retry-after` and capped backoff. No retries after any byte of a successful stream.
+- `net.c`: TCP plus TLS 1.2 on vendored BearSSL (adapted from suit): trust anchors from `$SSL_CERT_FILE` or the system bundle, deadline-bounded name lookup and connect, plain HTTP to loopback only. The only file that includes BearSSL, so the TLS library can be swapped (mbedTLS is the fallback if the API drops TLS 1.2).
+- `http.c`: strict HTTP/1.1 response parser (fuzzed) and one-shot POST.
+- `provider_anthropic.c`: request from the journal; retries 429/5xx/529 and connection errors with `Retry-After` and capped backoff, only before a stream starts. No retries after any byte of a successful stream.
 - `sse.c`: provider-neutral SSE framer (event/data lines, multi-line data, comments, CR/LF variants, size caps). Pure function over bytes; no I/O.
 - `anthropic.c`: event decoder (message_start, content_block_start/delta/stop, message_delta, message_stop, ping, error) into an assistant message; request builder.
 - JSON uses the vendored SQLite JSON functions (`json_extract`, `json_object`, `json_valid`) on an in-memory connection, not a hand-written parser. SQLite's JSON is already in the binary and fuzzed upstream, and ctx uses the same approach. The hand-written trust boundary is the SSE framer and the event state machine.
@@ -33,7 +37,9 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 
 **Mid-stream crash semantics:** a provider request is a billed, replay-unsafe effect, but it has no outside-world side effect, so re-requesting is safe; it only costs money. Decision: the partial stream is never journaled. On recovery, a `started` generation is marked `failed (interrupted)` and the turn is re-requested, up to 3 attempts per turn, after which the submission stops with an error. Attempts and any usage seen are recorded, so the cost of a crash is visible. Incremental persistence of partial output is deferred to stage 5, where clients need it.
 
-**Credentials:** the API key comes from `ANTHROPIC_API_KEY` only (`ant` profiles later). It lives in memory for one request, is never journaled, logged, or put in error text, and request headers are never stored. A test runs with a sentinel key and fails if the bytes appear anywhere in the database, WAL, or output.
+**Status (2026-11-18):** everything above is built and tested against a local fake server (`make test-pic`: 37 crash cases, 14 provider cases including a crash mid-stream and the key-leak test, plus SSE/decoder/HTTP unit tests and two fuzz targets). TLS verified against api.anthropic.com up to authentication. Remaining: the live smoke run (needs a Console API key in Doppler) and the Fil-C run on hetzner-hel.
+
+**Credentials:** the API key comes from `ANTHROPIC_API_KEY` only, read by `src/cred.c` (the credential project's helper later). It lives in memory for one request, is never journaled, logged, or put in error text, and request headers are never stored. A test runs with a sentinel key and fails if the bytes appear anywhere in the database, WAL, or output.
 
 **Tests (exit criteria):**
 - A local fake server (C, test-only, plain HTTP on 127.0.0.1) replays recorded SSE fixtures: text answer; single and parallel tool calls; thinking blocks with signatures; `refusal`; `max_tokens`; error event; 429 then success; 5xx exhaustion; connection cut mid-stream; malformed frames.

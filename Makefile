@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-sse test-decode test-http fuzz-decode fuzz-http
+        pic pic-dev test-pic test-sse test-decode test-http test-provider fuzz-decode fuzz-http
 
 all: check
 
@@ -80,8 +80,9 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/loop.c src/provider_fake.c src/tools.c src/sse.c src/anthropic.c src/main.c
-PIC_HDR := src/pic.h src/sse.h src/anthropic.h
+PIC_SRC := src/store.c src/loop.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/sse.c \
+	src/anthropic.c src/http.c src/net.c src/cred.c src/main.c
+PIC_HDR := src/pic.h src/sse.h src/anthropic.h src/http.h src/net.h src/cred.h
 PIC_VENDOR := vendor/libfossil
 # Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
 # links only libc, libm and pthread. No iconv, no -ldl, no system zlib.
@@ -146,6 +147,15 @@ build/pic/dev/test_http: test/pic/test_http.c $(PIC_NET) src/http.h src/net.h bu
 	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc $(PIC_NET_INC) -o $@ test/pic/test_http.c $(PIC_NET) \
 		build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
+build/pic/fake_server: test/pic/fake_server.c
+	@mkdir -p $(@D)
+	$(CC) -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -O1 -o $@ test/pic/fake_server.c
+
+test-provider: build/pic/dev/pic build/pic/release/pic build/pic/fake_server
+	ASAN_OPTIONS=detect_leaks=0 PIC=$(CURDIR)/build/pic/dev/pic SERVER=$(CURDIR)/build/pic/fake_server \
+		sh test/pic/provider.sh
+	PIC=$(CURDIR)/build/pic/release/pic SERVER=$(CURDIR)/build/pic/fake_server sh test/pic/provider.sh
+
 test-http: build/pic/dev/test_http
 	build/pic/dev/test_http
 
@@ -155,18 +165,20 @@ build/pic/dev/live_probe: test/pic/live_probe.c $(PIC_NET) src/net.h src/http.h 
 	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/live_probe.c $(PIC_NET) \
 		src/anthropic.c src/sse.c $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
-build/pic/release/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_REL_V)
+build/pic/release/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) -O2 $(PIC_INC) -o $@ $(PIC_SRC) $(PIC_REL_V) $(PIC_LIBS)
+	$(CC) $(PIC_WARN) -O2 $(PIC_INC) $(PIC_NET_INC) -o $@ $(PIC_SRC) $(PIC_REL_V) \
+		build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
 
-build/pic/dev/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_DEV_V)
+build/pic/dev/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) $(PIC_SAN) -DPIC_FAULTS $(PIC_INC) -o $@ $(PIC_SRC) $(PIC_DEV_V) $(PIC_LIBS)
+	$(CC) $(PIC_WARN) $(PIC_SAN) -DPIC_FAULTS $(PIC_INC) $(PIC_NET_INC) -o $@ $(PIC_SRC) $(PIC_DEV_V) \
+		build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
 pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
-test-pic: test-sse test-decode test-http build/pic/dev/pic build/pic/release/pic
+test-pic: test-sse test-decode test-http test-provider build/pic/dev/pic build/pic/release/pic
 	ASAN_OPTIONS=detect_leaks=0 PIC=$(CURDIR)/build/pic/dev/pic sh test/pic/crash.sh
 	PIC=$(CURDIR)/build/pic/release/pic sh test/pic/crash.sh --no-faults
 
