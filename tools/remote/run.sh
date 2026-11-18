@@ -13,7 +13,7 @@ valid_nonce() {
 }
 set_names() {
     valid_nonce "$nonce" || fail 'nonce must be 16 lowercase hex characters'
-    case "$mode" in noop|disconnect|timeout|filc) ;; *) fail 'invalid mode' ;; esac
+    case "$mode" in noop|disconnect|timeout|filc|pic) ;; *) fail 'invalid mode' ;; esac
     prefix="pi-c-s0-$nonce"
     owner="$prefix-owner.service"
     worker="$prefix-worker.service"
@@ -21,8 +21,35 @@ set_names() {
     timer="$prefix-cleanup.timer"
     worker_seconds=300
     [ "$mode" != timeout ] || worker_seconds=3
+    # pic mode compiles SQLite, libfossil and BearSSL under Fil-C and runs the
+    # whole pic suite: a longer lease and more memory, still fully guarded.
+    lease_seconds=600
+    limits='TasksMax:64 MemoryMax:1G CPUQuota:100% LimitFSIZE:134217728'
+    source_max=262144
+    if [ "$mode" = pic ]; then
+        worker_seconds=3000
+        lease_seconds=3600
+        limits='TasksMax:128 MemoryMax:2G CPUQuota:200% LimitFSIZE:134217728'
+        source_max=16777216
+    fi
 }
+# The files a mode uploads. pic mode's list is fixed at prepare time by the
+# snapshot index, so later repository edits cannot change a run.
 source_list() {
+    if [ "$mode" = pic ]; then
+        sed 's/^[0-9a-f]*  //' "$run/snapshot/sources.sha256"
+    else
+        repo_sources
+    fi
+}
+repo_sources() {
+    if [ "$mode" = pic ]; then
+        (cd "$ROOT" && find src vendor/zlib vendor/bearssl/inc vendor/bearssl/src test/pic -type f \
+            \( -name '*.c' -o -name '*.h' -o -name '*.sh' -o -name '*.sse' -o -name '*.want' \) | LC_ALL=C sort)
+        printf '%s\n' vendor/libfossil/sqlite3.c vendor/libfossil/sqlite3.h vendor/libfossil/libfossil.c \
+            vendor/libfossil/libfossil.h vendor/libfossil/libfossil-config.h tools/remote/payload.sh
+        return
+    fi
     printf '%s\n' test/qualification/qual.h test/qualification/fixture.c \
         test/qualification/oracle.c test/qualification/test_qualification.c \
         test/qualification/test_oracle_mutant.c test/qualification/replay.c \
@@ -34,9 +61,9 @@ source_list() {
 manifest() {
     printf '%s\n' 'version=1' 'host=hetzner-hel' "nonce=$nonce" "mode=$mode" \
         "owner=$owner" "worker=$worker" "cleanup=$cleanup" "timer=$timer" \
-        "worker_seconds=$worker_seconds" 'lease_seconds=600' 'cleanup_seconds=600' \
+        "worker_seconds=$worker_seconds" "lease_seconds=$lease_seconds" "cleanup_seconds=$lease_seconds" \
         'stop_seconds=5' 'uid=1000' 'gid=1000' \
-        'limits=TasksMax:64 MemoryMax:1G CPUQuota:100% LimitFSIZE:134217728' \
+        "limits=$limits" \
         'scope=trusted qualification fixtures; no aggregate disk quota or security sandbox' \
         'teardown=collect then teardown then reconcile; guard stays armed until absence verified' \
         "workspace=$REMOTE_HOME/.pi-c-s0-$nonce" "toolchain=$TOOLCHAIN" \
@@ -50,9 +77,9 @@ prepare() {
     [ ! -e "$run" ] && [ ! -L "$run" ] || fail 'local run path already exists'
     mkdir -m 700 "$run"
     mkdir "$run/snapshot" "$run/control"
-    source_list | while IFS= read -r path; do
+    repo_sources | while IFS= read -r path; do
         [ -f "$ROOT/$path" ] && [ ! -L "$ROOT/$path" ] || fail "invalid source: $path"
-        [ "$(wc -c < "$ROOT/$path")" -le 262144 ] || fail "oversize source: $path"
+        [ "$(wc -c < "$ROOT/$path")" -le "$source_max" ] || fail "oversize source: $path"
         mkdir -p "$run/snapshot/$(dirname -- "$path")"
         cp "$ROOT/$path" "$run/snapshot/$path"
         (cd "$run/snapshot"; shasum -a 256 "$path")

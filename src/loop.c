@@ -25,6 +25,13 @@ static int run_stmt(pic_store *s, const char *sql, const char *types, ...) {
     if (sqlite3_prepare_v2(s->db, sql, -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }
+    /* One type per parameter, or the varargs below read past what was passed. */
+    if ((int)strlen(types) != sqlite3_bind_parameter_count(q)) {
+        int want = sqlite3_bind_parameter_count(q);
+        sqlite3_finalize(q);
+        (void)snprintf(s->err, sizeof s->err, "internal: %zu bind types for %d parameters", strlen(types), want);
+        return -1;
+    }
     va_start(ap, types);
     for (int i = 0; types[i]; i++) {
         if (types[i] == 'i') {
@@ -315,7 +322,7 @@ static int record_reply(pic_store *s, sqlite3_int64 submission, sqlite3_int64 ge
     if (run_stmt(s,
                  "UPDATE pic_generation SET state='done', entry_seq=?, stop_reason=?, usage=?, request_id=?"
                  " WHERE id=? AND state='started'",
-                 "itttit", entry, r->stop_reason, r->usage, r->request_id, generation) != 0) {
+                 "ittti", entry, r->stop_reason, r->usage, r->request_id, generation) != 0) {
         return -1;
     }
     if (strcmp(kind, "answer") == 0) {

@@ -8,6 +8,9 @@ compiler=$2
 failed() {
     status=$?
     [ "$status" -eq 0 ] || printf 'FAIL\n' > result.txt
+    # pic mode's objects and binaries are large and reproducible; the logs are
+    # the evidence, pass or fail.
+    [ "$mode" != pic ] || rm -rf run/obj run/pic run/test_sse run/decode_stream run/test_http run/fake_server
 }
 trap failed EXIT
 case "$mode" in
@@ -37,6 +40,55 @@ case "$mode" in
             test/fuzz/corpus/admit_commit.bin test/fuzz/corpus/effect_before_receipt.bin \
             test/fuzz/corpus/truncated.bin test/fuzz/corpus/unsafe_interrupt.bin \
             test/fuzz/corpus/retry-after-uncommitted-crash.bin
+        ;;
+    pic)
+        # pic and its suites under Fil-C: every memory error is a crash here.
+        [ -x "$compiler" ] || exit 1
+        mkdir run run/obj
+        "$compiler" --version > run/compiler-version.txt
+        vflags="-O1 -g -w -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_THREADSAFE=1
+            -DSQLITE_OMIT_LOAD_EXTENSION -DHAVE_LIBFOSSIL_CONFIG_H -DWITHOUT_ICONV -DZ_HAVE_UNISTD_H
+            -Ivendor/libfossil -Ivendor/zlib"
+        brflags="-O1 -g -w -Ivendor/bearssl/inc -Ivendor/bearssl/src -DBR_RDRAND=0 -DBR_USE_URANDOM=0
+            -DBR_USE_WIN32_RAND=0 -DBR_USE_UNIX_TIME=0 -DBR_USE_WIN32_TIME=0 -DBR_AES_X86NI=0 -DBR_SSE2=0
+            -DBR_POWER8=0"
+        warn="-std=c11 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion -Wstrict-prototypes
+            -Wmissing-prototypes -Wvla -Wcast-qual -D_DEFAULT_SOURCE -O1 -g"
+        # Two compiles at a time (the unit has two CPUs); any failure fails the run.
+        pids=
+        running=0
+        join() { for p in $pids; do wait "$p" || exit 1; done; pids=; running=0; }
+        bg() { "$@" & pids="$pids $!"; running=$((running + 1)); [ "$running" -lt 2 ] || join; }
+        for src in vendor/libfossil/sqlite3.c vendor/libfossil/libfossil.c vendor/zlib/*.c; do
+            # shellcheck disable=SC2086
+            bg "$compiler" $vflags -c -o "run/obj/$(printf '%s' "$src" | tr / _).o" "$src"
+        done
+        for src in vendor/bearssl/src/*.c vendor/bearssl/src/*/*.c; do
+            # shellcheck disable=SC2086
+            bg "$compiler" $brflags -c -o "run/obj/$(printf '%s' "$src" | tr / _).o" "$src"
+        done
+        join
+        printf 'compiled %s vendored objects\n' "$(ls run/obj | wc -l)"
+        inc="-Isrc -isystem vendor/libfossil -DHAVE_LIBFOSSIL_CONFIG_H -isystem vendor/bearssl/inc"
+        # shellcheck disable=SC2086
+        "$compiler" $warn -DPIC_FAULTS $inc -o run/pic src/store.c src/loop.c src/provider_fake.c \
+            src/provider_anthropic.c src/tools.c src/sse.c src/anthropic.c src/http.c src/net.c src/cred.c \
+            src/main.c run/obj/*.o -lm -lpthread
+        # shellcheck disable=SC2086
+        "$compiler" $warn -Isrc -o run/test_sse test/pic/test_sse.c src/sse.c
+        # shellcheck disable=SC2086
+        "$compiler" $warn $inc -o run/decode_stream test/pic/decode_stream.c src/anthropic.c src/sse.c \
+            run/obj/vendor_libfossil_sqlite3.c.o -lm -lpthread
+        # shellcheck disable=SC2086
+        "$compiler" $warn $inc -o run/test_http test/pic/test_http.c src/http.c src/net.c \
+            run/obj/vendor_bearssl_src_*.o -lm -lpthread
+        "$compiler" -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -O1 -o run/fake_server test/pic/fake_server.c
+        printf 'built pic and its tests\n'
+        run/test_sse
+        sh test/pic/decode.sh run/decode_stream
+        run/test_http
+        PIC="$PWD/run/pic" sh test/pic/crash.sh
+        PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/provider.sh
         ;;
     *) exit 1 ;;
 esac
