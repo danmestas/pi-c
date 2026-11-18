@@ -11,10 +11,29 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 ## Stages
 
 1. **Durable loop: done.** Merged at `f4faaeff6422`. Journal, idempotent admission, replay-safe vs replay-unsafe effects, supervised exec, single-writer fencing, 26-case crash suite (`make test-pic`).
-2. **Real provider: next, detailed below.**
-3. **Usable tool set and context assembly.** read/edit/grep/ls, output limits, cancellation, system prompt and project instructions. Exit: you complete a real task in it.
+2. **Real provider: done** (details below).
+3. **Usable tool set and context assembly: next, detailed below.** Exit: you complete a real task in it.
 4. **Sessions.** Resume, fork, compaction; the ctx outbox plus `ctx ingest` upstream (file the ctx issue with real sample records from stage 3 sessions).
 5. **Clients and release.** print/JSON mode, then TUI; release qualification with PGO, Fil-C, and MC/DC on the journal and parsers only.
+
+## Stage 3: usable tool set and context assembly
+
+**Goal:** you do real work with `pic ask "…"` in a project directory, using Pi's default tools, with every tool benchmarked.
+
+**Tools** match Pi's defaults (read, bash, edit, write) in name, input schema, description, truncation and messages (contracts pinned from `reference/pi/packages/coding-agent/src/core/tools`). Pi's grep/find/ls are opt-in there and need downloaded ripgrep/fd; bash covers them for now.
+- `read {path, offset?, limit?}`: head truncation at 2000 lines or 50KB with Pi's continuation notices. Text only; images later.
+- `write {path, content}`: creates parent directories; atomic and durable (temp file, sync, rename, directory sync). Replay-safe.
+- `edit {path, edits:[{oldText,newText}]}`: exact unique non-overlapping matches against the original, BOM and CRLF preserved, Pi's error messages. Pi's fuzzy normalisation is deferred. Replay-safe through a journaled plan: the new file content is computed first and stored with the effect when it commits "started", so a replay after a crash writes the same bytes instead of failing to re-match.
+- `bash {command, timeout?}`: the existing supervisor; tail truncation at 2000 lines or 50KB; Pi's status lines ("Command exited with code N", "Command timed out after N seconds"). Replay-unsafe, as before.
+- Paths resolve like Pi's (relative to the workspace, `~` expanded, absolute allowed). Results carry an explicit error flag, journaled, not inferred from the text.
+
+**Context:** system prompt in Pi's section order (preamble, tools, rules, project context, cwd). Project instructions: per directory the first of `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, from the filesystem root down to the workspace, wrapped in `<project_instructions path=…>`.
+
+**Use:** `pic ask TEXT` submits under a fresh key and runs it, with the workspace defaulting to the current directory and the journal to `.pic/journal.sqlite`; it prints each tool call as it starts and the answer at the end. `pic cancel KEY` fails an admitted submission. Multi-turn sessions are stage 4.
+
+**Benchmarks:** `make bench-pic` on the release build. Per tool: the tool alone (small, medium and large inputs), the durability cost (its two journal commits), and a scripted multi-turn run mixing every tool; median and p95 per call and per turn, plus process start-up. Results go to a per-machine baseline file; a run fails when a median regresses past an agreed tolerance. A tool is not done without its benchmark row.
+
+**Tests:** contract tests per tool (truncation boundaries, notices, edit errors, overlap, CRLF/BOM), crash cases for edit's plan replay and write's directory creation, the provider suite with the new tool names, Fil-C run.
 
 ## Stage 2: real provider
 
