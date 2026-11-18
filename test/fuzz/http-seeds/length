@@ -1,0 +1,7 @@
+HTTP/1.1 100 Continue
+
+HTTP/1.1 401 Unauthorized
+content-length: 4
+retry-after: 3
+
+nope

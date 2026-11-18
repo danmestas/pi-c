@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-sse test-decode fuzz-decode
+        pic pic-dev test-pic test-sse test-decode test-http fuzz-decode fuzz-http
 
 all: check
 
@@ -141,6 +141,14 @@ build/pic/dev/vendor/libbearssl.a: $(PIC_BR_DEV)
 PIC_NET := src/net.c src/http.c
 PIC_NET_INC := -isystem vendor/bearssl/inc
 
+build/pic/dev/test_http: test/pic/test_http.c $(PIC_NET) src/http.h src/net.h build/pic/dev/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc $(PIC_NET_INC) -o $@ test/pic/test_http.c $(PIC_NET) \
+		build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+
+test-http: build/pic/dev/test_http
+	build/pic/dev/test_http
+
 # The spike: one live streaming request over pic's own HTTPS stack.
 build/pic/dev/live_probe: test/pic/live_probe.c $(PIC_NET) src/net.h src/http.h src/anthropic.c src/sse.c \
 		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
@@ -158,7 +166,7 @@ build/pic/dev/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_DEV_V)
 pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
-test-pic: test-sse test-decode build/pic/dev/pic build/pic/release/pic
+test-pic: test-sse test-decode test-http build/pic/dev/pic build/pic/release/pic
 	ASAN_OPTIONS=detect_leaks=0 PIC=$(CURDIR)/build/pic/dev/pic sh test/pic/crash.sh
 	PIC=$(CURDIR)/build/pic/release/pic sh test/pic/crash.sh --no-faults
 
@@ -194,3 +202,12 @@ fuzz-decode: build/pic/fuzz/fuzz_decode
 	@mkdir -p build/pic/fuzz/corpus build/pic/fuzz/findings
 	build/pic/fuzz/fuzz_decode -max_total_time=$(FUZZ_SECONDS) -max_len=8192 -timeout=10 -dict=test/fuzz/sse.dict \
 		-artifact_prefix=build/pic/fuzz/findings/ build/pic/fuzz/corpus test/fuzz/decode-seeds
+
+build/pic/fuzz/fuzz_http: test/fuzz/fuzz_http.c src/http.c src/http.h src/net.h
+	@mkdir -p $(@D)
+	$(FUZZ_CC) $(PIC_WARN) $(FUZZ_FLAGS) -Isrc -o $@ test/fuzz/fuzz_http.c src/http.c
+
+fuzz-http: build/pic/fuzz/fuzz_http
+	@mkdir -p build/pic/fuzz/http-corpus build/pic/fuzz/findings
+	build/pic/fuzz/fuzz_http -max_total_time=$(FUZZ_SECONDS) -max_len=4096 -timeout=10 -dict=test/fuzz/http.dict \
+		-artifact_prefix=build/pic/fuzz/findings/http- build/pic/fuzz/http-corpus test/fuzz/http-seeds

@@ -1,0 +1,11 @@
+HTTP/1.1 200 OK
+Transfer-Encoding: chunked
+Content-Type: text/event-stream
+
+5
+hello
+A;e=1
+, world!!!
+0
+X-T: y
+
