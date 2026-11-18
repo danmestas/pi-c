@@ -35,6 +35,8 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 
 **Tests:** contract tests per tool (truncation boundaries, notices, edit errors, overlap, CRLF/BOM), crash cases for edit's plan replay and write's directory creation, the provider suite with the new tool names, Fil-C run.
 
+**Status (2026-11-18):** tools, context assembly, `pic ask`/`cancel`, contract tests (128 checks in `make test-pic`) and `make bench-pic` are in; a live `pic ask` fixed a bug in a scratch project end to end. First baseline (Darwin-arm64, medians): read 1KB 22µs, 10MB 2.4ms; write and edit about 9ms, almost all the durable sync; one journal commit 4.1ms (each tool call makes two); bash `true` 9ms, down from 60ms after the supervisor stopped sleeping 50ms between exit checks; a whole scripted turn 30-70ms; start-up and check 5ms. Remaining: the Fil-C run, then your real-task exit test.
+
 ## Stage 2: real provider
 
 **Goal:** `pic run --provider anthropic` completes a small task against the live API with the existing write/exec tools, and survives a crash at any point, including mid-stream.

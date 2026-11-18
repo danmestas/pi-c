@@ -743,7 +743,10 @@ static void supervise(const char *workspace, const char *command, int seconds, i
     (void)setpgid(child, child);
     close(pipefd[1]);
     (void)fcntl(pipefd[0], F_SETFL, fcntl(pipefd[0], F_GETFL) | O_NONBLOCK);
-    for (;;) {
+    /* The command's exit is noticed by waitpid between polls. Waits start at
+     * 1ms and double to 50ms, so a quick command returns almost at once and a
+     * long one costs little CPU. */
+    for (int wait_ms = 1;; wait_ms = wait_ms < 50 ? wait_ms * 2 : 50) {
         struct pollfd p[2] = {{gate_fd, POLLIN, 0}, {output_open ? pipefd[0] : -1, POLLIN, 0}};
         long left = deadline - now_ms();
         if (waitpid(child, &status, WNOHANG) == child) {
@@ -754,7 +757,7 @@ static void supervise(const char *workspace, const char *command, int seconds, i
             timed_out = 1;
             break;
         }
-        if (poll(p, 2, left < 50 ? (int)left : 50) < 0 && errno != EINTR) {
+        if (poll(p, 2, left < wait_ms ? (int)left : wait_ms) < 0 && errno != EINTR) {
             break;
         }
         if (p[0].revents) {

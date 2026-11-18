@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-sse test-decode test-http test-provider fuzz-decode fuzz-http
+        pic pic-dev test-pic test-sse test-decode test-http test-provider fuzz-decode fuzz-http bench-pic bench-pic-record
 
 all: check
 
@@ -146,6 +146,18 @@ build/pic/dev/test_http: test/pic/test_http.c $(PIC_NET) src/http.h src/net.h bu
 	@mkdir -p $(@D)
 	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc $(PIC_NET_INC) -o $@ test/pic/test_http.c $(PIC_NET) \
 		build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+
+# Benchmarks run on release-flag objects, so they measure what users run.
+build/pic/pic_bench: bench/pic_bench.c $(PIC_SRC) $(PIC_HDR) $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) -O2 $(PIC_INC) $(PIC_NET_INC) -o $@ bench/pic_bench.c $(filter-out src/main.c,$(PIC_SRC)) \
+		$(PIC_REL_V) build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
+
+bench-pic: build/pic/pic_bench build/pic/release/pic
+	sh bench/pic-bench.sh build/pic/pic_bench build/pic/release/pic
+
+bench-pic-record: build/pic/pic_bench build/pic/release/pic
+	sh bench/pic-bench.sh build/pic/pic_bench build/pic/release/pic --record
 
 build/pic/fake_server: test/pic/fake_server.c
 	@mkdir -p $(@D)
