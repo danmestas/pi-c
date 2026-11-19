@@ -297,6 +297,12 @@ static void history_add(tui_editor *e, const char *text)
     e->hist[e->nhist++] = c;
 }
 
+void tui_editor_history_add(tui_editor *e, const char *text)
+{
+    history_add(e, text);
+    e->hpos = e->nhist;
+}
+
 char *tui_editor_take(tui_editor *e)
 {
     char *out = malloc(e->len + 1);
