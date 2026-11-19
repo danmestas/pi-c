@@ -12,6 +12,7 @@
 #include "http.h"
 #include "net.h"
 #include "sqlite3.h"
+#include "userdb.h"
 
 #define REFRESH_MS (4LL * 3600 * 1000) /* Pi's REMOTE_CATALOG_REFRESH_INTERVAL_MS */
 #define BODY_CAP (8u << 20)
@@ -53,121 +54,84 @@ static long long http_date_ms(const char *s) {
     return (long long)timegm(&tm) * 1000;
 }
 
-/* Replaces the store entry of PROVIDER (store is updated in place). */
-static int put_entry(sqlite3 *db, char **store, const char *provider, const char *models, long long checked,
-                     long long modified, const char *etag) {
+/* Stores PROVIDER's list (sqlar rule) and when it was checked; MODELS NULL
+ * keeps the stored list and only records the check (a 304). */
+static int put_entry(sqlite3 *db, const char *provider, const char *models, long long checked, long long modified,
+                     const char *etag) {
     sqlite3_stmt *q = NULL;
     int rc = -1;
     if (sqlite3_prepare_v2(db,
-                           "SELECT json_set(CASE WHEN json_valid(?1) THEN ?1 ELSE '{}' END, '$.\"' || ?2 || '\"',"
-                           " json_object('models', json(coalesce(?3, json_extract(?1, '$.\"' || ?2 || '\".models'), '[]')),"
-                           " 'checkedAt', ?4, 'lastModified', ?5, 'etag', ?6))",
+                           models ? "INSERT INTO picu_catalog(provider, sz, models, checked_ms, last_modified_ms, etag)"
+                                    " VALUES(?1, length(CAST(?2 AS BLOB)), sqlar_compress(CAST(?2 AS BLOB)), ?3, ?4, ?5)"
+                                    " ON CONFLICT(provider) DO UPDATE SET sz = excluded.sz, models = excluded.models,"
+                                    " checked_ms = excluded.checked_ms, last_modified_ms = excluded.last_modified_ms, etag = excluded.etag"
+                                  : "UPDATE picu_catalog SET checked_ms = ?3, last_modified_ms = ?4, etag = coalesce(?5, etag)"
+                                    " WHERE provider = ?1 AND ?2 IS NULL",
                            -1, &q, NULL) != SQLITE_OK) {
         return -1;
     }
-    sqlite3_bind_text(q, 1, *store, -1, SQLITE_STATIC);
-    sqlite3_bind_text(q, 2, provider, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 1, provider, -1, SQLITE_STATIC);
     if (models) {
-        sqlite3_bind_text(q, 3, models, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, models, -1, SQLITE_STATIC);
     }
-    sqlite3_bind_int64(q, 4, checked);
-    sqlite3_bind_int64(q, 5, modified);
+    sqlite3_bind_int64(q, 3, checked);
+    sqlite3_bind_int64(q, 4, modified);
     if (etag && *etag) {
-        sqlite3_bind_text(q, 6, etag, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 5, etag, -1, SQLITE_STATIC);
     }
-    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
-        char *next = strdup((const char *)sqlite3_column_text(q, 0));
-        if (next) {
-            free(*store);
-            *store = next;
-            rc = 0;
-        }
-    }
+    rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
     sqlite3_finalize(q);
     return rc;
 }
 
-static long long entry_num(sqlite3 *db, const char *store, const char *provider, const char *field) {
+/* What is stored for PROVIDER: when checked, its Last-Modified, its ETag. */
+static void entry(sqlite3 *db, const char *provider, long long *checked, long long *modified, char *etag, size_t cap) {
     sqlite3_stmt *q = NULL;
-    long long v = 0;
-    char path[160];
-    (void)snprintf(path, sizeof path, "$.\"%s\".%s", provider, field);
-    if (sqlite3_prepare_v2(db, "SELECT coalesce(json_extract(?1, ?2), 0) WHERE json_valid(?1)", -1, &q, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(q, 1, store, -1, SQLITE_STATIC);
-        sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
+    *checked = *modified = 0;
+    etag[0] = '\0';
+    if (sqlite3_prepare_v2(db, "SELECT checked_ms, last_modified_ms, etag FROM picu_catalog WHERE provider = ?1", -1, &q,
+                           NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, provider, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW) {
-            v = sqlite3_column_int64(q, 0);
+            *checked = sqlite3_column_int64(q, 0);
+            *modified = sqlite3_column_int64(q, 1);
+            if (sqlite3_column_text(q, 2)) {
+                (void)snprintf(etag, cap, "%s", (const char *)sqlite3_column_text(q, 2));
+            }
         }
         sqlite3_finalize(q);
     }
-    return v;
-}
-
-static void entry_text(sqlite3 *db, const char *store, const char *provider, const char *field, char *out, size_t cap) {
-    sqlite3_stmt *q = NULL;
-    char path[160];
-    out[0] = '\0';
-    (void)snprintf(path, sizeof path, "$.\"%s\".%s", provider, field);
-    if (sqlite3_prepare_v2(db, "SELECT json_extract(?1, ?2) WHERE json_valid(?1)", -1, &q, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(q, 1, store, -1, SQLITE_STATIC);
-        sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
-        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
-            (void)snprintf(out, cap, "%s", (const char *)sqlite3_column_text(q, 0));
-        }
-        sqlite3_finalize(q);
-    }
-}
-
-/* Writes the store through a temporary file and a rename. */
-static int write_store(const char *store) {
-    char path[PATH_MAX], tmp[PATH_MAX + 16];
-    FILE *f;
-    int ok;
-    if (pic_catalog_store_path(path, sizeof path, 1) != 0 || snprintf(tmp, sizeof tmp, "%s.%ld", path, (long)getpid()) >= (int)sizeof tmp ||
-        !(f = fopen(tmp, "wb"))) {
-        return -1;
-    }
-    ok = fputs(store, f) >= 0;
-    ok = fclose(f) == 0 && ok;
-    if (!ok || rename(tmp, path) != 0) {
-        (void)unlink(tmp);
-        return -1;
-    }
-    return 0;
 }
 
 int pic_catalog_refresh(int force, char *err, size_t errcap) {
     const char *mode = getenv("PIC_MODEL_CATALOG");
-    sqlite3 *db = NULL;
+    sqlite3 *db;
     pic_net *net;
-    char *store, neterr[256];
-    int rc = 0, changed = 0;
+    char neterr[256];
+    int rc = 0;
     err[0] = '\0';
     if (mode && strcmp(mode, "offline") == 0) {
         return 0;
+    }
+    if (!(db = pic_userdb(err, errcap))) {
+        return -1;
     }
     if (!(net = pic_net_new(neterr, sizeof neterr))) {
         (void)snprintf(err, errcap, "%s", neterr);
         return -1;
     }
-    store = pic_catalog_read_store();
-    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
-        pic_net_free(net);
-        free(store);
-        return -1;
-    }
     for (size_t p = 0; p < PIC_CATALOG_NPROVIDERS; p++) {
         const char *prov = pic_catalog_providers[p];
-        long long checked = entry_num(db, store, prov, "checkedAt"), modified = entry_num(db, store, prov, "lastModified");
+        long long checked, modified;
         char url[256], etag[160], inm[200], herr[256];
         const char *headers[3];
         size_t nh = 0;
         body b = {NULL, 0, 0};
         pic_http_resp r;
+        entry(db, prov, &checked, &modified, etag, sizeof etag);
         if (!force && checked && modified && now_ms() - checked < REFRESH_MS) {
             continue;
         }
-        entry_text(db, store, prov, "etag", etag, sizeof etag);
         (void)snprintf(url, sizeof url, "https://pi.dev/api/models/providers/%s?types=chat", prov);
         headers[nh++] = "Accept: application/json";
         headers[nh++] = "User-Agent: pic";
@@ -189,16 +153,16 @@ int pic_catalog_refresh(int force, char *err, size_t errcap) {
                 valid = sqlite3_step(v) == SQLITE_ROW && sqlite3_column_int(v, 0);
                 sqlite3_finalize(v);
             }
-            if (valid && put_entry(db, &store, prov, b.buf, now_ms(), http_date_ms(r.last_modified), r.etag) == 0) {
-                changed = 1;
-            } else if (!err[0]) {
-                (void)snprintf(err, errcap, "%s: the catalog was not a list of models", prov);
+            if (!valid || put_entry(db, prov, b.buf, now_ms(), http_date_ms(r.last_modified), r.etag) != 0) {
+                if (!err[0]) {
+                    (void)snprintf(err, errcap, "%s: %s", prov, valid ? sqlite3_errmsg(db) : "the catalog was not a list of models");
+                }
                 rc = -1;
             }
         } else if (r.status == 304) {
-            changed |= put_entry(db, &store, prov, NULL, now_ms(), modified, etag) == 0;
+            (void)put_entry(db, prov, NULL, now_ms(), modified, etag);
         } else if (r.status == 404 || r.status == 501) {
-            changed |= put_entry(db, &store, prov, "[]", now_ms(), 0, NULL) == 0;
+            (void)put_entry(db, prov, "[]", now_ms(), 0, NULL);
         } else {
             if (!err[0]) {
                 (void)snprintf(err, errcap, "%s: HTTP %d", prov, r.status);
@@ -207,14 +171,6 @@ int pic_catalog_refresh(int force, char *err, size_t errcap) {
         }
         free(b.buf);
     }
-    if (changed && write_store(store) != 0) {
-        if (!err[0]) {
-            (void)snprintf(err, errcap, "cannot write ~/.pic/models-store.json");
-        }
-        rc = -1;
-    }
-    sqlite3_close(db);
     pic_net_free(net);
-    free(store);
     return rc;
 }

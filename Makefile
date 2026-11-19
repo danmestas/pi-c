@@ -80,11 +80,11 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/catalog.c src/catalog_fetch.c src/loop.c src/compact.c src/events.c src/export_pi.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c \
+PIC_SRC := src/store.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/compact.c src/events.c src/export_pi.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/http.c src/net.c src/cred.c \
 	src/models.c src/transform.c src/main.c
-PIC_HDR := src/pic.h src/compact.h src/events.h src/catalog.h src/models.h src/tui/fuzzy.h src/tui/tui.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/sse.h src/anthropic.h src/openai_chat.h src/openai_responses.h src/provider_http.h src/http.h \
+PIC_HDR := src/pic.h src/userdb.h src/sqlar.h src/compact.h src/events.h src/catalog.h src/models.h src/tui/fuzzy.h src/tui/tui.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/sse.h src/anthropic.h src/openai_chat.h src/openai_responses.h src/provider_http.h src/http.h \
 	src/net.h src/cred.h \
 	src/models.h
 PIC_VENDOR := vendor/libfossil
@@ -96,7 +96,7 @@ PIC_VFLAGS := $(PIC_SQLITE) -DHAVE_LIBFOSSIL_CONFIG_H -DWITHOUT_ICONV -DZ_HAVE_U
 	-I$(PIC_VENDOR) -Ivendor/zlib
 PIC_WARN := -std=c11 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion \
 	-Wstrict-prototypes -Wmissing-prototypes -Wvla -Wcast-qual -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE
-PIC_INC := -Isrc -isystem $(PIC_VENDOR) -DHAVE_LIBFOSSIL_CONFIG_H
+PIC_INC := -Isrc -isystem $(PIC_VENDOR) -isystem vendor/zlib -DHAVE_LIBFOSSIL_CONFIG_H
 PIC_SAN := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
 PIC_LIBS := -lm -lpthread
 PIC_ZLIB := adler32 compress crc32 deflate inffast inflate inftrees trees uncompr zutil
@@ -153,7 +153,7 @@ build/pic/dev/test_http: test/pic/test_http.c $(PIC_NET) src/http.h src/net.h bu
 
 # Installs the release binary for everyday use, only after the full suite
 # passes. Copy then rename, so a pic already running keeps its own binary.
-PIC_INSTALL_DIR ?= $(HOME)/.local/bin
+PIC_INSTALL_DIR ?= $(shell printf %s "$$HOME")/.local/bin
 install-pic: test-pic
 	@mkdir -p $(PIC_INSTALL_DIR)
 	cp build/pic/release/pic $(PIC_INSTALL_DIR)/.pic.new
@@ -185,9 +185,9 @@ test-provider: build/pic/dev/pic build/pic/release/pic build/pic/fake_server
 test-http: build/pic/dev/test_http
 	build/pic/dev/test_http
 
-build/pic/dev/test_models: test/pic/test_models.c src/models.c src/models.h src/catalog.c src/catalog.h src/model_catalog.inc $(PIC_DEV_V)
+build/pic/dev/test_models: test/pic/test_models.c src/models.c src/models.h src/userdb.c src/sqlar.c src/catalog.c src/catalog.h src/model_catalog.inc $(PIC_DEV_V)
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) -o $@ test/pic/test_models.c src/models.c src/catalog.c $(PIC_DEV_V) $(PIC_LIBS)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) -o $@ test/pic/test_models.c src/models.c src/catalog.c src/userdb.c src/sqlar.c $(PIC_DEV_V) $(PIC_LIBS)
 
 test-models: build/pic/dev/test_models
 	build/pic/dev/test_models
@@ -210,6 +210,10 @@ build/pic/dev/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_DEV_V) build/pic/dev/vendor/libbe
 
 pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
+
+# Tests and benchmarks never touch the real ~/.pic: a private HOME, no network catalog.
+test-pic test-sse test-tui test-decode test-http test-models test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
+test-pic test-sse test-tui test-decode test-http test-models test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
 
 test-pic: test-sse test-tui test-decode test-http test-models test-provider build/pic/dev/pic build/pic/release/pic build/pic/pty_drive
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/crash.sh

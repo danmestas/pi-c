@@ -11,6 +11,7 @@
 
 #include "net.h"
 #include "catalog.h"
+#include "userdb.h"
 #include "pic.h"
 #include "tui/tui.h"
 #ifdef __APPLE__
@@ -51,75 +52,16 @@ static void catch_interrupt(void) {
 
 static int usage(void);
 
-/* ~/.pic/settings.json's KEY, a plain name taken literally (malloc'd), or NULL. */
-static char *setting(const char *key) {
-    const char *home = getenv("HOME");
-    char path[PATH_MAX], *text = NULL, *out = NULL;
-    FILE *f;
-    sqlite3 *db = NULL;
-    sqlite3_stmt *q = NULL;
-    long n;
-    if (!home || snprintf(path, sizeof path, "%s/.pic/settings.json", home) >= (int)sizeof path || !(f = fopen(path, "rb"))) {
-        return NULL;
-    }
-    if (fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) > 0 && n < (1 << 20) && fseek(f, 0, SEEK_SET) == 0 &&
-        (text = malloc((size_t)n + 1)) && fread(text, 1, (size_t)n, f) == (size_t)n) {
-        text[n] = '\0';
-    } else {
-        free(text);
-        text = NULL;
-    }
-    fclose(f);
-    if (text && sqlite3_open(":memory:", &db) == SQLITE_OK &&
-        sqlite3_prepare_v2(db, "SELECT json_extract(?1, '$.\"' || ?2 || '\"') WHERE json_valid(?1)", -1, &q, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(q, 1, text, -1, SQLITE_STATIC);
-        sqlite3_bind_text(q, 2, key, -1, SQLITE_STATIC);
-        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
-            out = strdup((const char *)sqlite3_column_text(q, 0));
-        }
-    }
-    sqlite3_finalize(q);
-    sqlite3_close(db);
-    free(text);
-    return out;
-}
+/* A setting (malloc'd), or NULL: picu_setting in ~/.pic/pic.sqlite. */
+static char *setting(const char *key) { return pic_setting(key); }
 
-/* Sets KEY to VALUE in ~/.pic/settings.json (written through a rename). */
-static int set_setting(const char *key, const char *value) {
-    const char *home = getenv("HOME");
-    char path[PATH_MAX], tmp[PATH_MAX + 8], dir[PATH_MAX], *text = NULL;
-    FILE *f;
-    sqlite3 *db = NULL;
-    sqlite3_stmt *q = NULL;
-    int rc = -1;
-    long n;
-    if (!home || snprintf(dir, sizeof dir, "%s/.pic", home) >= (int)sizeof dir ||
-        snprintf(path, sizeof path, "%s/settings.json", dir) >= (int)sizeof path ||
-        snprintf(tmp, sizeof tmp, "%s.new", path) >= (int)sizeof tmp || (mkdir(dir, 0700) != 0 && errno != EEXIST)) {
-        return -1;
-    }
-    if ((f = fopen(path, "rb"))) {
-        if (fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) > 0 && n < (1 << 20) && fseek(f, 0, SEEK_SET) == 0 &&
-            (text = malloc((size_t)n + 1)) && fread(text, 1, (size_t)n, f) == (size_t)n) {
-            text[n] = '\0';
-        }
-        fclose(f);
-    }
-    if (sqlite3_open(":memory:", &db) == SQLITE_OK &&
-        sqlite3_prepare_v2(db, "SELECT json_set(CASE WHEN json_valid(?1) THEN ?1 ELSE '{}' END, '$.\"' || ?2 || '\"', ?3)", -1, &q, NULL) ==
-            SQLITE_OK) {
-        sqlite3_bind_text(q, 1, text ? text : "{}", -1, SQLITE_STATIC);
-        sqlite3_bind_text(q, 2, key, -1, SQLITE_STATIC);
-        sqlite3_bind_text(q, 3, value, -1, SQLITE_STATIC);
-        if (sqlite3_step(q) == SQLITE_ROW && (f = fopen(tmp, "wb"))) {
-            int ok = fprintf(f, "%s\n", (const char *)sqlite3_column_text(q, 0)) > 0;
-            rc = fclose(f) == 0 && ok && rename(tmp, path) == 0 ? 0 : -1;
-        }
-    }
-    sqlite3_finalize(q);
-    sqlite3_close(db);
-    free(text);
-    return rc;
+/* Sets KEY to VALUE in picu_setting. */
+static int set_setting(const char *key, const char *value) { return pic_setting_set(key, value); }
+
+static int print_setting(void *ctx, const char *key, const char *value) {
+    (void)ctx;
+    printf("%s=%s\n", key, value);
+    return 0;
 }
 
 static void level_names(char *out, size_t cap, const char *const *names, int n) {
@@ -257,6 +199,7 @@ static int usage(void) {
           "       pic [options] [tui [-c | --session ID]]   the terminal interface (plain pic in a terminal);\n"
           "           -c continues the latest conversation (the first in pic sessions), --session that one\n"
           "       pic [options] chat [-c | --session ID]   a plain line prompt for one conversation\n"
+          "       pic [options] settings [KEY [VALUE] | --unset KEY]   settings kept in ~/.pic/pic.sqlite\n"
           "       pic [options] models [--json] [--all] [--refresh] | models --default NAME | models --thinking-default LEVEL\n"
           "           models from Pi's catalog (and models.json) whose provider has a key; --all every one\n"
           "       pic [options] sessions [--json] | log [--json] [ID] | name ID NAME | fork ID [--at ENTRY]\n"
@@ -665,6 +608,26 @@ int main(int argc, char **argv) {
     if (i < argc && strcmp(argv[i], "models") == 0) {
         return models_command(argc - i - 1, argv + i + 1);
     }
+    if (i < argc && strcmp(argv[i], "settings") == 0) { /* stored in ~/.pic/pic.sqlite */
+        if (argc - i == 1) {
+            return pic_settings_each(print_setting, NULL) == 0 ? 0 : 1;
+        }
+        if (argc - i == 2 && argv[i + 1][0] != '-') {
+            char *v = setting(argv[i + 1]);
+            if (v) {
+                puts(v);
+            }
+            free(v);
+            return v ? 0 : 1;
+        }
+        if (argc - i == 3 && strcmp(argv[i + 1], "--unset") == 0) {
+            return set_setting(argv[i + 2], NULL) == 0 ? 0 : 1;
+        }
+        if (argc - i == 3) {
+            return set_setting(argv[i + 1], argv[i + 2]) == 0 ? 0 : 1;
+        }
+        return usage();
+    }
     /* No command: the line mode, when a person is at a terminal. */
     if (i >= argc && !(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))) {
         return usage();
@@ -723,6 +686,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "pic: %s\n", s.err);
         pic_close(&s);
         return 1;
+    }
+    {
+        char real[PATH_MAX];
+        (void)pic_workspace_touch(realpath(workspace, real) ? real : workspace, db);
     }
     if (strcmp(argv[i], "ask") == 0 && argc - i == 2) {
         rc = ask(&s, workspace, model, NULL, exec_seconds, NULL, argv[i + 1]);
