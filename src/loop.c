@@ -1245,3 +1245,39 @@ int pic_compact_request(pic_store *s, const char *session, const char *instructi
     }
     return 0;
 }
+
+/* pic export: finished conversation entries after SINCE as JSON lines, for
+ * ctx and other readers. The entry number is the cursor: export stops before
+ * the first entry of any unfinished request, so a reader that keeps the last
+ * number it saw never skips or repeats one. Thinking is left out. */
+int pic_export(pic_store *s, const char *workspace, sqlite3_int64 since, FILE *out) {
+    sqlite3_stmt *q = NULL;
+    int step;
+    if (sqlite3_prepare_v2(
+            s->db,
+            "SELECT json_patch('{}', json_object('conversation', u.session_id, 'seq', e.seq, 'parent', e.parent_seq, 'request', u.request_key,"
+            "  'role', CASE e.kind WHEN 'answer' THEN 'assistant' WHEN 'tool_result' THEN 'tool' ELSE e.kind END,"
+            "  'time', strftime('%Y-%m-%dT%H:%M:%fZ', e.created_ms / 1000.0, 'unixepoch'),"
+            "  'workspace', ?2, 'model', CASE WHEN e.model IS NOT NULL THEN e.provider || '/' || e.model END,"
+            "  'text', CASE WHEN e.kind IN ('assistant','answer') THEN (SELECT group_concat(json_extract(value,'$.text'), char(10))"
+            "    FROM json_each(e.body) WHERE json_extract(value,'$.type') = 'text') ELSE e.body END,"
+            "  'tool_calls', json(CASE WHEN e.kind IN ('assistant','answer') THEN (SELECT json(json_group_array(json_object('id',"
+            "    json_extract(value,'$.id'), 'name', json_extract(value,'$.name'), 'arguments', json(json_extract(value,'$.arguments')))))"
+            "    FROM json_each(e.body) WHERE json_extract(value,'$.type') = 'toolCall' HAVING count(*) > 0) END),"
+            "  'tool', f.tool, 'call_id', f.call_id, 'is_error', CASE WHEN f.id IS NOT NULL THEN json(iif(f.is_error,'true','false')) END,"
+            "  'final', CASE WHEN e.kind = 'answer' THEN json('true') END))"
+            " FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id LEFT JOIN pic_effect f ON f.id = e.effect_id"
+            " WHERE e.seq > ?1 AND e.seq < coalesce((SELECT min(x.seq) FROM pic_entry x JOIN pic_submission y"
+            "   ON y.id = x.submission_id WHERE y.status = 'admitted'), 9223372036854775807)"
+            " ORDER BY e.seq",
+            -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, since);
+    sqlite3_bind_text(q, 2, workspace, -1, SQLITE_STATIC);
+    while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+        fprintf(out, "%s\n", (const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    return step == SQLITE_DONE ? 0 : sql_fail(s);
+}
