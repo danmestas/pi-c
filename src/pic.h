@@ -147,6 +147,13 @@ int pic_export(pic_store *s, const char *workspace, sqlite3_int64 since, FILE *o
 /* Pi v3 session files (export_pi.c) for SESSION (NULL: every conversation),
  * appended in DIR (NULL: ~/.pic/sessions/--<workspace>--/). */
 int pic_export_pi(pic_store *s, const char *workspace, const char *dir, const char *session);
+/* SESSION as one self-contained HTML page (export_html.c). */
+int pic_export_html(pic_store *s, const char *session, FILE *out);
+/* The requests of SESSION's conversation tree as JSON lines (tree.c). */
+int pic_tree_json(pic_store *s, const char *session, FILE *out);
+/* A Pi v3 session JSONL from IN as a new conversation (import_pi.c); its id
+ * goes to session_out, the requests imported to *turns. */
+int pic_import_pi(pic_store *s, FILE *in, char *session_out, size_t cap, long *turns);
 /* The frozen system prompt or tools ("system_prompt" or "tools") of a
  * submission's session, as its first generation set them (malloc'd). */
 char *pic_session_text(pic_store *s, int64_t submission, const char *column);

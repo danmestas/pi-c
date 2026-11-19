@@ -25,4 +25,18 @@ int pic_settings_each(int (*fn)(void *ctx, const char *key, const char *value), 
 /* Records that WORKSPACE uses the journal at JOURNAL (now). */
 int pic_workspace_touch(const char *workspace, const char *journal);
 
+/* Ctrl+P's scope (picu_scoped_model): model patterns ("provider/model", or
+ * with * and ?), in cycling order. Replaces the whole list; N 0 clears it. */
+int pic_scoped_set(const char *const *patterns, size_t n);
+int pic_scoped_each(int (*fn)(void *ctx, const char *pattern), void *ctx);
+
+/* Whether PATH (a real path) is trusted (picu_trust): 1, 0, or -1 undecided. */
+int pic_trust_get(const char *path);
+int pic_trust_set(const char *path, int trusted);
+
+/* A bug report kept in picu_bug; nothing is sent anywhere. Returns its id, or -1. */
+long long pic_bug_add(const char *workspace, const char *conversation, const char *model, const char *description);
+int pic_bugs_each(int (*fn)(void *ctx, long long id, long long ms, const char *workspace, const char *description),
+                  void *ctx);
+
 #endif

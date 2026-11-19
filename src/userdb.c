@@ -25,6 +25,8 @@ static const char schema[] =
     "CREATE TABLE IF NOT EXISTS picu_trust(path TEXT PRIMARY KEY, trusted INTEGER NOT NULL CHECK(trusted IN (0,1)),"
     " decided_ms INTEGER NOT NULL);"
     "CREATE TABLE IF NOT EXISTS picu_scoped_model(position INTEGER PRIMARY KEY, pattern TEXT NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS picu_bug(id INTEGER PRIMARY KEY, created_ms INTEGER NOT NULL, workspace TEXT NOT NULL,"
+    " conversation TEXT, model TEXT, description TEXT NOT NULL);"
     "CREATE TABLE IF NOT EXISTS picu_workspace(path TEXT PRIMARY KEY, journal TEXT NOT NULL, last_used_ms INTEGER NOT NULL);"
     /* Pi v3 session lines of pic's conversations, for ctx: append-only per
      * conversation; line is the JSON line, deflated when smaller (sqlar rule).
@@ -243,4 +245,113 @@ int pic_workspace_touch(const char *workspace, const char *journal) {
     }
     sqlite3_finalize(q);
     return rc;
+}
+
+int pic_scoped_set(const char *const *patterns, size_t n) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    if (!db || sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    if (sqlite3_exec(db, "DELETE FROM picu_scoped_model", NULL, NULL, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "INSERT INTO picu_scoped_model(position, pattern) VALUES(?1, ?2)", -1, &q, NULL) == SQLITE_OK) {
+        rc = 0;
+        for (size_t i = 0; i < n && rc == 0; i++) {
+            sqlite3_bind_int64(q, 1, (sqlite3_int64)i);
+            sqlite3_bind_text(q, 2, patterns[i], -1, SQLITE_STATIC);
+            rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
+            sqlite3_reset(q);
+        }
+    }
+    sqlite3_finalize(q);
+    if (rc != 0 || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return -1;
+    }
+    return 0;
+}
+
+int pic_scoped_each(int (*fn)(void *ctx, const char *pattern), void *ctx) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    if (!db || sqlite3_prepare_v2(db, "SELECT pattern FROM picu_scoped_model ORDER BY position", -1, &q, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    while (sqlite3_step(q) == SQLITE_ROW && !fn(ctx, (const char *)sqlite3_column_text(q, 0))) {
+    }
+    sqlite3_finalize(q);
+    return 0;
+}
+
+int pic_trust_get(const char *path) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int out = -1;
+    if (db && sqlite3_prepare_v2(db, "SELECT trusted FROM picu_trust WHERE path = ?1", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, path, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            out = sqlite3_column_int(q, 0);
+        }
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
+int pic_trust_set(const char *path, int trusted) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    if (db && sqlite3_prepare_v2(db,
+                                 "INSERT INTO picu_trust(path, trusted, decided_ms) VALUES(?1, ?2, ?3)"
+                                 " ON CONFLICT(path) DO UPDATE SET trusted = excluded.trusted, decided_ms = excluded.decided_ms",
+                                 -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, path, -1, SQLITE_STATIC);
+        sqlite3_bind_int(q, 2, trusted ? 1 : 0);
+        sqlite3_bind_int64(q, 3, now_ms());
+        rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
+long long pic_bug_add(const char *workspace, const char *conversation, const char *model, const char *description) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    long long id = -1;
+    if (db && sqlite3_prepare_v2(db,
+                                 "INSERT INTO picu_bug(created_ms, workspace, conversation, model, description)"
+                                 " VALUES(?1, ?2, ?3, ?4, ?5)",
+                                 -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, now_ms());
+        sqlite3_bind_text(q, 2, workspace, -1, SQLITE_STATIC);
+        if (conversation && *conversation) {
+            sqlite3_bind_text(q, 3, conversation, -1, SQLITE_STATIC);
+        }
+        if (model && *model) {
+            sqlite3_bind_text(q, 4, model, -1, SQLITE_STATIC);
+        }
+        sqlite3_bind_text(q, 5, description, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_DONE) {
+            id = sqlite3_last_insert_rowid(db);
+        }
+    }
+    sqlite3_finalize(q);
+    return id;
+}
+
+int pic_bugs_each(int (*fn)(void *ctx, long long id, long long ms, const char *workspace, const char *description),
+                  void *ctx) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    if (!db || sqlite3_prepare_v2(db, "SELECT id, created_ms, workspace, description FROM picu_bug ORDER BY id", -1, &q,
+                                  NULL) != SQLITE_OK) {
+        return -1;
+    }
+    while (sqlite3_step(q) == SQLITE_ROW &&
+           !fn(ctx, sqlite3_column_int64(q, 0), sqlite3_column_int64(q, 1), (const char *)sqlite3_column_text(q, 2),
+               (const char *)sqlite3_column_text(q, 3))) {
+    }
+    sqlite3_finalize(q);
+    return 0;
 }

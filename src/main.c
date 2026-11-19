@@ -203,6 +203,11 @@ static int usage(void) {
           "       pic [options] models [--json] [--all] [--refresh] | models --default NAME | models --thinking-default LEVEL\n"
           "           models from Pi's catalog (and models.json) whose provider has a key; --all every one\n"
           "       pic [options] sessions [--json] | log [--json] [ID] | name ID NAME | fork ID [--at ENTRY]\n"
+          "       pic [options] tree --json [ID]   the requests of ID's conversation tree, branches included\n"
+          "       pic [options] export --html ID [PATH | -]   a conversation as one self-contained HTML page (default -)\n"
+          "       pic [options] import PATH | -   a Pi v3 session JSONL as a new conversation (the text of its messages)\n"
+          "       pic [options] trust [yes | no] | scoped-models [--clear | --set PATTERN...] | bug [--list | TEXT]\n"
+          "           the workspace's trust, the models Ctrl+P cycles, a bug report kept in ~/.pic/pic.sqlite (sent nowhere)\n"
           "       pic [options] compact [ID [INSTRUCTIONS]]   summarize the conversation before its next request\n"
           "       pic [options] export [--since ENTRY]   finished entries as JSON lines\n"
           "       pic [options] export --pi [DIR | -]   conversations as Pi session lines: rows in ~/.pic/pic.sqlite\n"
@@ -234,6 +239,69 @@ static int default_db(const char *workspace, char *out, size_t cap) {
         return -1;
     }
     return 0;
+}
+
+/* pic trust [yes|no] | scoped-models [--clear | --set PATTERN...] | bug [--list | TEXT]:
+ * the user-level state the terminal's /trust, /scoped-models and /bug keep
+ * in ~/.pic/pic.sqlite. */
+static int print_pattern(void *ctx, const char *pattern) {
+    (void)ctx;
+    puts(pattern);
+    return 0;
+}
+
+static int print_bug(void *ctx, long long id, long long ms, const char *workspace, const char *description) {
+    (void)ctx;
+    printf("%lld\t%lld\t%s\t%s\n", id, ms, workspace, description);
+    return 0;
+}
+
+static int user_command(int argc, char **argv, const char *workspace) {
+    char real[PATH_MAX];
+    const char *ws = realpath(workspace, real) ? real : workspace;
+    if (strcmp(argv[0], "trust") == 0 && argc <= 2) {
+        if (argc == 2) {
+            if (strcmp(argv[1], "yes") != 0 && strcmp(argv[1], "no") != 0) {
+                return usage();
+            }
+            if (pic_trust_set(ws, strcmp(argv[1], "yes") == 0) != 0) {
+                fputs("pic: cannot write ~/.pic/pic.sqlite\n", stderr);
+                return 1;
+            }
+        }
+        {
+            int t = pic_trust_get(ws);
+            puts(t < 0 ? "undecided" : t ? "trusted" : "untrusted");
+        }
+        return 0;
+    }
+    if (strcmp(argv[0], "scoped-models") == 0) {
+        if (argc == 1) {
+            return pic_scoped_each(print_pattern, NULL) == 0 ? 0 : 1;
+        }
+        if (argc == 2 && strcmp(argv[1], "--clear") == 0) {
+            return pic_scoped_set(NULL, 0) == 0 ? 0 : 1;
+        }
+        if (argc >= 3 && strcmp(argv[1], "--set") == 0) {
+            return pic_scoped_set((const char *const *)(void *)(argv + 2), (size_t)argc - 2) == 0 ? 0 : 1;
+        }
+        return usage();
+    }
+    if (strcmp(argv[0], "bug") == 0 && argc == 2) {
+        if (strcmp(argv[1], "--list") == 0) {
+            return pic_bugs_each(print_bug, NULL) == 0 ? 0 : 1;
+        }
+        {
+            long long id = pic_bug_add(ws, NULL, NULL, argv[1]);
+            if (id < 0) {
+                fputs("pic: cannot write ~/.pic/pic.sqlite\n", stderr);
+                return 1;
+            }
+            printf("bug %lld recorded in ~/.pic/pic.sqlite (table picu_bug); nothing was sent\n", id);
+        }
+        return 0;
+    }
+    return usage();
 }
 
 static int print_result(pic_store *s, const char *id) {
@@ -645,6 +713,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "pic: workspace is not a directory: %s\n", workspace);
         return 1;
     }
+    if (i < argc && (strcmp(argv[i], "trust") == 0 || strcmp(argv[i], "scoped-models") == 0 || strcmp(argv[i], "bug") == 0)) {
+        return user_command(argc - i, argv + i, workspace);
+    }
     if (!db) {
         if (default_db(workspace, db_path, sizeof db_path) != 0) {
             fprintf(stderr, "pic: cannot create %s/.pic\n", workspace);
@@ -712,6 +783,37 @@ int main(int argc, char **argv) {
                                  sizeof id);
         if (rc == 0) {
             printf("%s will be compacted before its next request\n", id);
+        }
+    } else if (strcmp(argv[i], "export") == 0 && argc - i >= 3 && argc - i <= 4 && strcmp(argv[i + 1], "--html") == 0) {
+        const char *path = argc - i == 4 ? argv[i + 3] : "-";
+        FILE *f = strcmp(path, "-") == 0 ? stdout : fopen(path, "w");
+        if (!f) {
+            (void)snprintf(s.err, sizeof s.err, "cannot write %s: %s", path, strerror(errno));
+            rc = -1;
+        } else {
+            rc = pic_export_html(&s, argv[i + 2], f);
+            if (f != stdout && fclose(f) != 0 && rc == 0) {
+                (void)snprintf(s.err, sizeof s.err, "cannot write %s: %s", path, strerror(errno));
+                rc = -1;
+            }
+        }
+    } else if (strcmp(argv[i], "tree") == 0 && argc - i >= 2 && argc - i <= 3 && strcmp(argv[i + 1], "--json") == 0) {
+        rc = pic_tree_json(&s, argc - i == 3 ? argv[i + 2] : "latest", stdout);
+    } else if (strcmp(argv[i], "import") == 0 && argc - i == 2) {
+        char made[64];
+        long turns = 0;
+        FILE *f = strcmp(argv[i + 1], "-") == 0 ? stdin : fopen(argv[i + 1], "r");
+        if (!f) {
+            (void)snprintf(s.err, sizeof s.err, "cannot read %s: %s", argv[i + 1], strerror(errno));
+            rc = -1;
+        } else {
+            rc = pic_import_pi(&s, f, made, sizeof made, &turns);
+            if (f != stdin) {
+                fclose(f);
+            }
+            if (rc == 0) {
+                printf("%s\n", made);
+            }
         }
     } else if (strcmp(argv[i], "export") == 0 && argc - i <= 3 && argc - i >= 2 && strcmp(argv[i + 1], "--pi") == 0) {
         rc = pic_export_pi(&s, workspace, argc - i == 3 ? argv[i + 2] : NULL, NULL);
