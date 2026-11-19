@@ -41,7 +41,7 @@ static int host_lock(const char *path) {
 static void host_unlock(int handle) { close(handle); }
 
 static const pic_platform host = {
-    host_wall_ns, host_mono_ns, host_entropy, host_lock, host_unlock, pic_input_read_host, NULL,
+    host_wall_ns, host_mono_ns, host_entropy, host_lock, host_unlock, pic_input_read_host, pic_input_list_host, NULL,
 };
 
 static const pic_platform *current = &host;

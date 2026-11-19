@@ -1,4 +1,5 @@
 /* Reading inputs that are files by nature (see input.h). */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -14,6 +15,21 @@ static int trusted(const struct stat *st) { return (st->st_uid == getuid() || st
 
 char *pic_input_read(const char *path, size_t max, int flags, size_t *len, int *truncated) {
     return pic_platform_get()->input_read(path, max, flags, len, truncated);
+}
+
+int pic_input_list_host(const char *dir, int (*fn)(void *ctx, const char *name), void *ctx) {
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    if (!d) {
+        return -1;
+    }
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0 && fn(ctx, e->d_name) != 0) {
+            break;
+        }
+    }
+    closedir(d);
+    return 0;
 }
 
 char *pic_input_read_host(const char *path, size_t max, int flags, size_t *len, int *truncated) {

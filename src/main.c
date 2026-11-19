@@ -12,6 +12,7 @@
 #include "catalog.h"
 #include "userdb.h"
 #include "pic.h"
+#include "prompts.h"
 #include "platform.h"
 #include "tui/tui.h"
 #ifdef __APPLE__
@@ -208,6 +209,8 @@ static int usage(void) {
           "       pic [options] import PATH | -   a Pi v3 session JSONL as a new conversation (the text of its messages)\n"
           "       pic [options] trust [yes | no] | scoped-models [--clear | --set PATTERN...] | bug [--list | TEXT]\n"
           "           the workspace's trust, the models Ctrl+P cycles, a bug report kept in ~/.pic/pic.sqlite (sent nowhere)\n"
+          "       pic [options] prompts [--json]   the prompt templates (~/.pic/prompts, and the trusted workspace's .pic/prompts):\n"
+          "           /NAME ARGS in a message sends the template with $1, $@, ${@:2} and the like filled in\n"
           "       pic [options] compact [ID [INSTRUCTIONS]]   summarize the conversation before its next request\n"
           "       pic [options] export [--since ENTRY]   finished entries as JSON lines\n"
           "       pic [options] export --pi [DIR | -]   conversations as Pi session lines: rows in ~/.pic/pic.sqlite\n"
@@ -256,9 +259,25 @@ static int print_bug(void *ctx, long long id, long long ms, const char *workspac
     return 0;
 }
 
+/* The user's templates, and the workspace's when it is trusted. */
+static int load_prompts(pic_prompts *p, const char *workspace) {
+    char real[PATH_MAX];
+    return pic_prompts_load(p, workspace, pic_trust_get(realpath(workspace, real) ? real : workspace) == 1);
+}
+
 static int user_command(int argc, char **argv, const char *workspace) {
     char real[PATH_MAX];
     const char *ws = realpath(workspace, real) ? real : workspace;
+    if (strcmp(argv[0], "prompts") == 0 && (argc == 1 || (argc == 2 && strcmp(argv[1], "--json") == 0))) {
+        pic_prompts p;
+        if (load_prompts(&p, workspace) != 0) {
+            fputs("pic: out of memory\n", stderr);
+            return 1;
+        }
+        pic_prompts_print(&p, stdout, argc == 2);
+        pic_prompts_free(&p);
+        return 0;
+    }
     if (strcmp(argv[0], "trust") == 0 && argc <= 2) {
         if (argc == 2) {
             if (strcmp(argv[1], "yes") != 0 && strcmp(argv[1], "no") != 0) {
@@ -373,12 +392,22 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
                const char *session, const char *text) {
     char key[64], joined[64] = "";
     pic_provider provider;
+    char *expanded = NULL;
     int duplicate = 0, rc;
     int64_t now = pic_platform_get()->wall_ns();
     (void)snprintf(key, sizeof key, "ask-%lld-%09ld-%ld", (long long)(now / 1000000000), (long)(now % 1000000000),
                    (long)getpid());
     memset(&provider, 0, sizeof provider);
-    if (pic_submit(s, key, text, session, &duplicate, joined, sizeof joined) != 0) {
+    if (text[0] == '/') { /* a prompt template: submit what it expands to */
+        pic_prompts templates;
+        if (load_prompts(&templates, workspace) == 0) {
+            expanded = pic_prompts_expand(&templates, text);
+            pic_prompts_free(&templates);
+        }
+    }
+    rc = pic_submit(s, key, expanded ? expanded : text, session, &duplicate, joined, sizeof joined);
+    free(expanded);
+    if (rc != 0) {
         return -1;
     }
     if (!quiet) {
@@ -420,6 +449,17 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     return rc;
 }
 
+/* Whether CMD ("/name") names a prompt template. */
+static int is_template(const char *workspace, const char *cmd) {
+    pic_prompts p;
+    int found = 0;
+    if (load_prompts(&p, workspace) == 0) {
+        found = pic_prompts_find(&p, cmd + 1) != NULL;
+        pic_prompts_free(&p);
+    }
+    return found;
+}
+
 static const char repl_help[] =
     "Type a message to continue the conversation (a line ending in \\ continues on the next).\n"
     "  /new                 start a new conversation\n"
@@ -430,6 +470,7 @@ static const char repl_help[] =
     "  /fork [ENTRY]        branch this conversation (from ENTRY, see /log)\n"
     "  /compact [FOCUS]     summarize the history before the next message\n"
     "  /model [NAME]        show or change the model (provider/model)\n"
+    "  /NAME [ARGS]         a prompt template (pic prompts lists them)\n"
     "  /help  /quit         Ctrl-C cancels a running reply; Ctrl-D quits\n";
 
 /* Reads one message: lines ending in a backslash continue it. NULL at EOF;
@@ -587,8 +628,20 @@ static int repl(const char *db, const char *workspace, const char *model, int ex
             }
         } else if (strcmp(cmd, "/sessions") != 0 && strcmp(cmd, "/log") != 0 && strcmp(cmd, "/resume") != 0 &&
                    strcmp(cmd, "/name") != 0 && strcmp(cmd, "/fork") != 0 && strcmp(cmd, "/compact") != 0) {
-            fprintf(stderr, "pic: unknown command %s (/help lists them)\n", cmd);
-            rc = 0;
+            size_t cap = strlen(cmd) + strlen(arg) + 2;
+            char *line = is_template(workspace, cmd) ? malloc(cap) : NULL;
+            if (line) { /* a prompt template: the model gets what it expands to */
+                (void)snprintf(line, cap, "%s %s", cmd, arg);
+                last_session[0] = '\0';
+                rc = ask(&s, workspace, modelbuf, NULL, exec_seconds, current[0] ? current : NULL, line);
+                if (last_session[0] && strcmp(last_session, current) != 0) {
+                    (void)snprintf(current, sizeof current, "%s", last_session);
+                }
+                free(line);
+            } else {
+                fprintf(stderr, "pic: unknown command %s (/help lists them)\n", cmd);
+                rc = 0;
+            }
         } else {
             fprintf(stderr, "pic: %s needs %s (/help)\n", cmd,
                     current[0] || strcmp(cmd, "/resume") == 0 || strcmp(cmd, "/name") == 0 ? "an argument"
@@ -713,7 +766,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "pic: workspace is not a directory: %s\n", workspace);
         return 1;
     }
-    if (i < argc && (strcmp(argv[i], "trust") == 0 || strcmp(argv[i], "scoped-models") == 0 || strcmp(argv[i], "bug") == 0)) {
+    if (i < argc && (strcmp(argv[i], "trust") == 0 || strcmp(argv[i], "scoped-models") == 0 || strcmp(argv[i], "bug") == 0 ||
+                       strcmp(argv[i], "prompts") == 0)) {
         return user_command(argc - i, argv + i, workspace);
     }
     if (!db) {

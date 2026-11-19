@@ -1,6 +1,6 @@
 /* Inputs that are files by nature (input.c): AGENTS.md and the other
- * instruction files, models.json, the certificate bundle, and later skills
- * and prompt templates. They are read through this one function so a build
+ * instruction files, models.json, the certificate bundle, and the prompt templates (prompts.c, which
+ * lists their directories through pic_platform's input_list). They are read through this one function so a build
  * without a filesystem can supply them another way. */
 #ifndef PIC_INPUT_H
 #define PIC_INPUT_H

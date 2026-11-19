@@ -25,6 +25,10 @@ typedef struct pic_platform {
     void (*unlock)(int handle);
     /* pic_input_read (input.h) dispatches here. */
     char *(*input_read)(const char *path, size_t max, int flags, size_t *len, int *truncated);
+    /* Calls fn(ctx, name) for each entry of the directory DIR (not . or ..)
+     * until it returns nonzero: 0, or -1 with errno when DIR cannot be
+     * opened. pic_input_read reads what it names. */
+    int (*input_list)(const char *dir, int (*fn)(void *ctx, const char *name), void *ctx);
     /* The VFS pic's journal and ~/.pic/pic.sqlite are opened with; NULL is
      * SQLite's default. */
     const char *vfs;
@@ -36,7 +40,8 @@ const pic_platform *pic_platform_host(void);
 const pic_platform *pic_platform_get(void);
 void pic_platform_set(const pic_platform *p);
 
-/* input.c's reader of host files, the host platform's input_read. */
+/* input.c's reader and lister of host files, the host platform's input_read and input_list. */
 char *pic_input_read_host(const char *path, size_t max, int flags, size_t *len, int *truncated);
+int pic_input_list_host(const char *dir, int (*fn)(void *ctx, const char *name), void *ctx);
 
 #endif
