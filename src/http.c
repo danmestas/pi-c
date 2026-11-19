@@ -116,6 +116,10 @@ static int parse_header(pic_http_resp *r, const char *l, size_t n) {
         copy_value(r->request_id, sizeof r->request_id, v, vn);
     } else if (IS("content-type")) {
         copy_value(r->content_type, sizeof r->content_type, v, vn);
+    } else if (IS("etag")) {
+        copy_value(r->etag, sizeof r->etag, v, vn);
+    } else if (IS("last-modified")) {
+        copy_value(r->last_modified, sizeof r->last_modified, v, vn);
     }
 #undef IS
     return 0;
@@ -305,8 +309,9 @@ static int parse_url(const char *url, int *tls, char *host, size_t hcap, int *po
     return 0;
 }
 
-int pic_http_post(pic_net *net, const char *url, const char *const *headers, size_t nheaders, const char *body_bytes,
-                  size_t body_len, pic_http_resp *r, int idle_seconds, int deadline_seconds, char *err, size_t errcap) {
+static int request(pic_net *net, const char *method, const char *url, const char *const *headers, size_t nheaders,
+                   const char *body_bytes, size_t body_len, pic_http_resp *r, int idle_seconds, int deadline_seconds,
+                   char *err, size_t errcap) {
     char host[256], *req, buf[16384];
     const char *path;
     int tls, port, rc = -1;
@@ -323,10 +328,13 @@ int pic_http_post(pic_net *net, const char *url, const char *const *headers, siz
         (void)snprintf(err, errcap, "out of memory");
         return -1;
     }
-    len = (size_t)snprintf(req, cap,
-                           "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n"
-                           "Content-Length: %zu\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-                           path, host, body_len);
+    len = body_bytes ? (size_t)snprintf(req, cap,
+                                        "%s %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n"
+                                        "Content-Length: %zu\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+                                        method, path, host, body_len)
+                     : (size_t)snprintf(req, cap,
+                                        "%s %s HTTP/1.1\r\nHost: %s\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+                                        method, path, host);
     for (size_t i = 0; i < nheaders; i++) {
         size_t hl = strlen(headers[i]);
         memcpy(req + len, headers[i], hl);
@@ -336,7 +344,7 @@ int pic_http_post(pic_net *net, const char *url, const char *const *headers, siz
     memcpy(req + len, "\r\n", 2);
     len += 2;
     if (pic_net_connect(net, host, port, tls, idle_seconds, deadline_seconds) != 0 ||
-        pic_net_write(net, req, len) != 0 || pic_net_write(net, body_bytes, body_len) != 0) {
+        pic_net_write(net, req, len) != 0 || (body_bytes && pic_net_write(net, body_bytes, body_len) != 0)) {
         (void)snprintf(err, errcap, "%s", pic_net_error(net));
         goto out;
     }
@@ -366,4 +374,15 @@ out:
     free(req);
     pic_net_close(net);
     return rc;
+}
+
+int pic_http_post(pic_net *net, const char *url, const char *const *headers, size_t nheaders, const char *body_bytes,
+                  size_t body_len, pic_http_resp *r, int idle_seconds, int deadline_seconds, char *err, size_t errcap) {
+    return request(net, "POST", url, headers, nheaders, body_bytes ? body_bytes : "", body_len, r, idle_seconds,
+                   deadline_seconds, err, errcap);
+}
+
+int pic_http_get(pic_net *net, const char *url, const char *const *headers, size_t nheaders, pic_http_resp *r,
+                 int idle_seconds, int deadline_seconds, char *err, size_t errcap) {
+    return request(net, "GET", url, headers, nheaders, NULL, 0, r, idle_seconds, deadline_seconds, err, errcap);
 }

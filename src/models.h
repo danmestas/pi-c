@@ -40,5 +40,10 @@ int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap
 const char *pic_api_name(pic_api api);
 /* The request URL for a model: base URL plus the API's path. */
 void pic_model_url(const pic_model *m, char *out, size_t cap);
+/* Whether PROVIDER has a key configured (its variable set, or a key in the
+ * models file), or needs none: Pi shows only these in its model picker. */
+int pic_model_available(const char *provider);
+/* Calls fn for each model the models file defines (providers.*.models[]). */
+int pic_models_each_user(int (*fn)(void *ctx, const char *provider, const char *json), void *ctx);
 
 #endif

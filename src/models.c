@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 
 #include "models.h"
+#include "catalog.h"
 #include "sqlite3.h"
 
 typedef struct {
@@ -255,6 +256,7 @@ static void apply_headers(sqlite3 *db, const char *headers, pic_model *m) {
 
 int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap) {
     char path[1024] = "", *file, *prov_obj = NULL, *model_obj = NULL, *s;
+    char *cat_obj = NULL;
     const provider_def *builtin = NULL;
     size_t best = 0;
     sqlite3 *db = NULL;
@@ -345,9 +347,11 @@ int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap
         (void)snprintf(err, errcap, "unknown provider %s", out->provider);
         goto done;
     }
-    /* Provider fields, then the model's own. */
-    for (int level = 0; level < 2; level++) {
-        const char *obj = level == 0 ? prov_obj : model_obj;
+    /* Pi's catalog entry for the model (its API, endpoint, limits, compat),
+     * then the models file: the provider's fields, then the model's own. */
+    cat_obj = pic_catalog_find(out->provider, out->id);
+    for (int level = 0; level < 3; level++) {
+        const char *obj = level == 0 ? cat_obj : level == 1 ? prov_obj : model_obj;
         if (!obj) {
             continue;
         }
@@ -366,7 +370,7 @@ int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap
                 goto done;
             }
         }
-        if ((s = field(db, obj, "$.apiKey"))) {
+        if (level > 0 && (s = field(db, obj, "$.apiKey"))) {
             int bad = apply_key(s, out, err, errcap) != 0;
             free(s);
             if (bad) {
@@ -398,8 +402,8 @@ int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap
         }
     }
     detect_compat(out);
-    for (int level = 0; level < 2; level++) {
-        const char *obj = level == 0 ? prov_obj : model_obj;
+    for (int level = 0; level < 3; level++) {
+        const char *obj = level == 0 ? cat_obj : level == 1 ? prov_obj : model_obj;
         if (obj && (s = sql_text(db, "SELECT json_extract(?1, '$.compat')", obj, NULL, NULL))) {
             apply_compat(db, s, &out->compat);
             free(s);
@@ -407,9 +411,51 @@ int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap
     }
     rc = 0;
 done:
+    free(cat_obj);
     free(prov_obj);
     free(model_obj);
     free(file);
     sqlite3_close(db);
     return rc;
+}
+
+int pic_model_available(const char *provider) {
+    char name[128], err[256];
+    pic_model m;
+    (void)snprintf(name, sizeof name, "%s/x", provider);
+    if (pic_model_resolve(name, &m, err, sizeof err) != 0) {
+        return 0;
+    }
+    if (m.key_literal[0] || !m.key_env[0]) {
+        return 1;
+    }
+    {
+        const char *v = getenv(m.key_env);
+        return v && *v;
+    }
+}
+
+int pic_models_each_user(int (*fn)(void *ctx, const char *provider, const char *json), void *ctx) {
+    char path[1024];
+    char *file = user_models(path, sizeof path);
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    int stop = 0;
+    if (!file) {
+        return 0;
+    }
+    if (sqlite3_open(":memory:", &db) == SQLITE_OK &&
+        sqlite3_prepare_v2(db,
+                           "SELECT p.key, m.value FROM json_each(?1, '$.providers') p, json_each(p.value, '$.models') m"
+                           " WHERE json_valid(?1) AND json_type(m.value, '$.id') = 'text'",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, file, -1, SQLITE_STATIC);
+        while (!stop && sqlite3_step(q) == SQLITE_ROW) {
+            stop = fn(ctx, (const char *)sqlite3_column_text(q, 0), (const char *)sqlite3_column_text(q, 1));
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    free(file);
+    return 0;
 }
