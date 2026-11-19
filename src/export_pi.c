@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "pic.h"
+#include "userdb.h"
 
 /* ~/.pic/sessions/--<cwd with / \ : as ->--, as Pi derives its folders. */
 static int default_dir(const char *cwd, char *out, size_t cap) {
@@ -158,43 +159,111 @@ static const char entries_sql[] =
     " LEFT JOIN pic_generation g ON g.entry_seq = e.seq AND g.state = 'done'"
     " WHERE e.seq > ?2 AND e.seq < (SELECT seq FROM cut) ORDER BY e.seq";
 
-static int export_one(pic_store *s, const char *dir, const char *cwd, const char *id) {
+/* Where the lines go: a file (appended), standard output, or rows of
+ * picu_pi_session_line in ~/.pic/pic.sqlite. Each knows what it already
+ * holds: the last entry number written and the last name recorded. */
+typedef struct sink {
+    int exists;              /* the header line is already there */
+    sqlite3_int64 last;      /* the last journal entry written */
+    char name[512];          /* the last session_info name written */
+    FILE *f;                 /* file and stdout sinks */
+    sqlite3 *udb;            /* row sink */
+    sqlite3_stmt *ins;
+    const char *conversation, *workspace;
+    sqlite3_int64 next_seq;  /* row sink: the next line number */
+} sink;
+
+/* One line: TYPE is the Pi entry type ("session" for the header), ENTRY the
+ * journal entry number (0 for the header and names). */
+static int put(sink *k, const char *type, sqlite3_int64 entry, const char *line) {
+    if (k->f) {
+        return fprintf(k->f, "%s\n", line) < 0 ? -1 : 0;
+    }
+    sqlite3_bind_text(k->ins, 1, k->conversation, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(k->ins, 2, k->next_seq++);
+    sqlite3_bind_text(k->ins, 3, k->workspace, -1, SQLITE_STATIC);
+    sqlite3_bind_text(k->ins, 4, type, -1, SQLITE_STATIC);
+    if (entry) {
+        sqlite3_bind_int64(k->ins, 5, entry);
+    } else {
+        sqlite3_bind_null(k->ins, 5);
+    }
+    sqlite3_bind_text(k->ins, 6, line, -1, SQLITE_STATIC);
+    {
+        int rc = sqlite3_step(k->ins) == SQLITE_DONE ? 0 : -1;
+        sqlite3_reset(k->ins);
+        sqlite3_clear_bindings(k->ins);
+        return rc;
+    }
+}
+
+/* A row sink for conversation ID: what the rows already hold, and the
+ * insert, inside a transaction the caller commits. */
+static int rows_open(sink *k, sqlite3 *udb, const char *id, const char *cwd) {
     sqlite3_stmt *q = NULL;
-    char path[PATH_MAX], parent[PATH_MAX] = "", name[512], *forked = NULL, *want_name = NULL, *created = NULL;
-    sqlite3_int64 last = 0, wrote = 0;
-    int exists = 0, step, rc = 0;
-    FILE *f;
-    file_for(s, dir, id, path, sizeof path);
-    if (!path[0]) {
-        (void)snprintf(s->err, sizeof s->err, "no conversation %s", id);
+    memset(k, 0, sizeof *k);
+    k->udb = udb;
+    k->conversation = id;
+    k->workspace = cwd;
+    if (sqlite3_exec(udb, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
         return -1;
     }
-    if (file_state(s, path, &exists, &last, name, sizeof name) != 0) {
-        (void)snprintf(s->err, sizeof s->err, "cannot read %s: %s", path, strerror(errno));
-        return -1;
-    }
-    if (sqlite3_prepare_v2(s->db,
-                           "SELECT forked_from, name, " ISO("created_ms") " FROM pic_session WHERE id = ?", -1, &q,
-                           NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(udb,
+                           "SELECT count(*), coalesce(max(entry), 0), coalesce(max(seq) + 1, 0),"
+                           " (SELECT json_extract(CAST(CASE WHEN l.sz = length(l.line) THEN l.line ELSE sqlar_uncompress(l.line, l.sz) END"
+                           "   AS TEXT), '$.name') FROM picu_pi_session_line l WHERE l.conversation = ?1 AND l.kind = 'session_info'"
+                           "   ORDER BY l.seq DESC LIMIT 1)"
+                           " FROM picu_pi_session_line WHERE conversation = ?1",
+                           -1, &q, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
     if (sqlite3_step(q) == SQLITE_ROW) {
-        forked = sqlite3_column_text(q, 0) ? strdup((const char *)sqlite3_column_text(q, 0)) : NULL;
-        want_name = sqlite3_column_text(q, 1) ? strdup((const char *)sqlite3_column_text(q, 1)) : NULL;
-        created = strdup((const char *)sqlite3_column_text(q, 2));
+        k->exists = sqlite3_column_int(q, 0) > 0;
+        k->last = sqlite3_column_int64(q, 1);
+        k->next_seq = sqlite3_column_int64(q, 2);
+        if (sqlite3_column_text(q, 3)) {
+            (void)snprintf(k->name, sizeof k->name, "%s", (const char *)sqlite3_column_text(q, 3));
+        }
     }
     sqlite3_finalize(q);
-    if (forked) {
-        file_for(s, dir, forked, parent, sizeof parent);
+    return sqlite3_prepare_v2(udb,
+                              "INSERT INTO picu_pi_session_line(conversation, seq, workspace, kind, entry, sz, line)"
+                              " VALUES(?1, ?2, ?3, ?4, ?5, length(CAST(?6 AS BLOB)), sqlar_compress(CAST(?6 AS BLOB)))",
+                              -1, &k->ins, NULL) == SQLITE_OK
+               ? 0
+               : -1;
+}
+
+static int rows_close(sink *k, int ok) {
+    sqlite3_finalize(k->ins);
+    k->ins = NULL;
+    if (ok && sqlite3_exec(k->udb, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) {
+        return 0;
     }
-    f = fopen(path, "a");
-    if (!f) {
-        (void)snprintf(s->err, sizeof s->err, "cannot write %s: %s", path, strerror(errno));
-        rc = -1;
-        goto done;
+    (void)sqlite3_exec(k->udb, "ROLLBACK", NULL, NULL, NULL);
+    return -1;
+}
+
+/* Writes what SINK lacks of conversation ID: the header, the finished path
+ * entries after the last one written, and a session_info line when the
+ * name changed. PARENT is the source file of a fork, or "". */
+static int export_lines(pic_store *s, sink *k, const char *cwd, const char *id, const char *parent) {
+    sqlite3_stmt *q = NULL;
+    char *want_name = NULL, *created = NULL;
+    sqlite3_int64 wrote = k->last;
+    int step, rc = 0;
+    if (sqlite3_prepare_v2(s->db, "SELECT name, " ISO("created_ms") " FROM pic_session WHERE id = ?", -1, &q, NULL) !=
+        SQLITE_OK) {
+        return -1;
     }
-    if (!exists) {
+    sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        want_name = sqlite3_column_text(q, 0) ? strdup((const char *)sqlite3_column_text(q, 0)) : NULL;
+        created = strdup((const char *)sqlite3_column_text(q, 1));
+    }
+    sqlite3_finalize(q);
+    if (!k->exists) {
         sqlite3_stmt *h = NULL;
         if (sqlite3_prepare_v2(s->db,
                                "SELECT json_object('type','session','version',3,'id',?1,'timestamp',?2,'cwd',?3,"
@@ -208,35 +277,38 @@ static int export_one(pic_store *s, const char *dir, const char *cwd, const char
                 /* json_object keeps a null parentSession; Pi omits it. */
                 const char *t = (const char *)sqlite3_column_text(h, 0);
                 const char *nul = strstr(t, ",\"parentSession\":null");
-                if (nul) {
-                    fprintf(f, "%.*s}\n", (int)(nul - t), t);
-                } else {
-                    fprintf(f, "%s\n", t);
-                }
+                char *line = nul ? sqlite3_mprintf("%.*s}", (int)(nul - t), t) : sqlite3_mprintf("%s", t);
+                rc = line ? put(k, "session", 0, line) : -1;
+                sqlite3_free(line);
             }
             sqlite3_finalize(h);
         }
     }
-    if (sqlite3_prepare_v2(s->db, entries_sql, -1, &q, NULL) != SQLITE_OK) {
-        (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
-        fclose(f);
-        rc = -1;
-        goto done;
-    }
-    sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
-    sqlite3_bind_int64(q, 2, last);
-    wrote = last;
-    while ((step = sqlite3_step(q)) == SQLITE_ROW) {
-        fprintf(f, "%s\n", (const char *)sqlite3_column_text(q, 1));
-        wrote = sqlite3_column_int64(q, 0);
-    }
-    sqlite3_finalize(q);
-    if (step != SQLITE_DONE) {
+    if (rc == 0 && sqlite3_prepare_v2(s->db, entries_sql, -1, &q, NULL) != SQLITE_OK) {
         (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
         rc = -1;
+    }
+    if (rc == 0) {
+        sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 2, k->last);
+        while (rc == 0 && (step = sqlite3_step(q)) == SQLITE_ROW) {
+            const char *line = (const char *)sqlite3_column_text(q, 1);
+            char type[32] = "message";
+            const char *t = strstr(line, "\"type\":\"");
+            if (t) {
+                (void)snprintf(type, sizeof type, "%.*s", (int)strcspn(t + 8, "\""), t + 8);
+            }
+            rc = put(k, type, sqlite3_column_int64(q, 0), line);
+            wrote = sqlite3_column_int64(q, 0);
+        }
+        if (rc == 0 && step != SQLITE_DONE) {
+            (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
+            rc = -1;
+        }
+        sqlite3_finalize(q);
     }
     /* A name given or changed since the last export, as Pi records one. */
-    if (rc == 0 && want_name && strcmp(want_name, name) != 0) {
+    if (rc == 0 && want_name && strcmp(want_name, k->name) != 0) {
         sqlite3_stmt *n = NULL;
         if (sqlite3_prepare_v2(s->db,
                                "SELECT json_object('type','session_info','id','name-' || ?1 || '-' || hex(randomblob(4)),"
@@ -248,40 +320,125 @@ static int export_one(pic_store *s, const char *dir, const char *cwd, const char
             sqlite3_bind_text(n, 1, at, -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(n, 2, want_name, -1, SQLITE_STATIC);
             if (sqlite3_step(n) == SQLITE_ROW) {
-                fprintf(f, "%s\n", (const char *)sqlite3_column_text(n, 0));
+                rc = put(k, "session_info", 0, (const char *)sqlite3_column_text(n, 0));
             }
             sqlite3_finalize(n);
         }
     }
-    if (fflush(f) != 0 || fsync(fileno(f)) != 0) {
-        rc = -1;
-    }
-    if (fclose(f) != 0 && rc == 0) {
-        (void)snprintf(s->err, sizeof s->err, "cannot write %s: %s", path, strerror(errno));
-        rc = -1;
-    }
-done:
-    free(forked);
     free(want_name);
     free(created);
     return rc;
 }
 
+/* The source file of a fork, named as its file in DIR would be. */
+static void parent_of(pic_store *s, const char *dir, const char *id, char *out, size_t cap) {
+    sqlite3_stmt *q = NULL;
+    out[0] = '\0';
+    if (sqlite3_prepare_v2(s->db, "SELECT forked_from FROM pic_session WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0) && dir) {
+            char forked[64];
+            (void)snprintf(forked, sizeof forked, "%s", (const char *)sqlite3_column_text(q, 0));
+            sqlite3_finalize(q);
+            file_for(s, dir, forked, out, cap);
+            return;
+        }
+        sqlite3_finalize(q);
+    }
+}
+
+static int export_file(pic_store *s, const char *dir, const char *cwd, const char *id) {
+    char path[PATH_MAX], parent[PATH_MAX];
+    sink k;
+    int rc;
+    memset(&k, 0, sizeof k);
+    file_for(s, dir, id, path, sizeof path);
+    if (!path[0]) {
+        (void)snprintf(s->err, sizeof s->err, "no conversation %s", id);
+        return -1;
+    }
+    if (file_state(s, path, &k.exists, &k.last, k.name, sizeof k.name) != 0 || !(k.f = fopen(path, "a"))) {
+        (void)snprintf(s->err, sizeof s->err, "cannot write %s: %s", path, strerror(errno));
+        return -1;
+    }
+    parent_of(s, dir, id, parent, sizeof parent);
+    rc = export_lines(s, &k, cwd, id, parent);
+    if (fflush(k.f) != 0 || fsync(fileno(k.f)) != 0) {
+        rc = -1;
+    }
+    if (fclose(k.f) != 0 && rc == 0) {
+        (void)snprintf(s->err, sizeof s->err, "cannot write %s: %s", path, strerror(errno));
+        rc = -1;
+    }
+    return rc;
+}
+
+static int export_stdout(pic_store *s, const char *cwd, const char *id) {
+    sink k;
+    memset(&k, 0, sizeof k);
+    k.f = stdout;
+    return export_lines(s, &k, cwd, id, "");
+}
+
+static int export_rows(pic_store *s, sqlite3 *udb, const char *dir, const char *cwd, const char *id) {
+    char parent[PATH_MAX];
+    sink k;
+    int rc;
+    parent_of(s, dir, id, parent, sizeof parent);
+    if (rows_open(&k, udb, id, cwd) != 0) {
+        (void)snprintf(s->err, sizeof s->err, "pic.sqlite: %s", sqlite3_errmsg(udb));
+        (void)rows_close(&k, 0);
+        return -1;
+    }
+    rc = export_lines(s, &k, cwd, id, parent);
+    if (rows_close(&k, rc == 0) != 0 && rc == 0) {
+        (void)snprintf(s->err, sizeof s->err, "pic.sqlite: %s", sqlite3_errmsg(udb));
+        rc = -1;
+    }
+    return rc;
+}
+
+/* DIR NULL: rows in ~/.pic/pic.sqlite, plus the ~/.pic/sessions files until
+ * ctx reads the rows (setting piSessionFiles=0 stops them); "-": standard
+ * output; otherwise files in DIR. */
+static int export_one(pic_store *s, const char *dir, const char *cwd, const char *id) {
+    char dbuf[PATH_MAX], err[256];
+    sqlite3 *udb;
+    int rc = 0;
+    if (dir && strcmp(dir, "-") == 0) {
+        return export_stdout(s, cwd, id);
+    }
+    if (dir) {
+        return export_file(s, dir, cwd, id);
+    }
+    if (default_dir(cwd, dbuf, sizeof dbuf) != 0) {
+        (void)snprintf(s->err, sizeof s->err, "no home directory for ~/.pic");
+        return -1;
+    }
+    if (!(udb = pic_userdb(err, sizeof err))) {
+        (void)snprintf(s->err, sizeof s->err, "%s", err);
+        return -1;
+    }
+    rc = export_rows(s, udb, dbuf, cwd, id);
+    {
+        char *files = pic_setting("piSessionFiles");
+        int write_files = !(files && strcmp(files, "0") == 0);
+        free(files);
+        if (rc == 0 && write_files) {
+            rc = mkdirs(dbuf) != 0 ? -1 : export_file(s, dbuf, cwd, id);
+        }
+    }
+    return rc;
+}
+
 int pic_export_pi(pic_store *s, const char *workspace, const char *dir, const char *session) {
-    char cwd[PATH_MAX], dbuf[PATH_MAX];
+    char cwd[PATH_MAX];
     sqlite3_stmt *q = NULL;
     int rc = 0;
     if (!realpath(workspace, cwd)) {
         (void)snprintf(cwd, sizeof cwd, "%s", workspace);
     }
-    if (!dir) {
-        if (default_dir(cwd, dbuf, sizeof dbuf) != 0) {
-            (void)snprintf(s->err, sizeof s->err, "no home directory for ~/.pic/sessions");
-            return -1;
-        }
-        dir = dbuf;
-    }
-    if (mkdirs(dir) != 0) {
+    if (dir && strcmp(dir, "-") != 0 && mkdirs(dir) != 0) {
         (void)snprintf(s->err, sizeof s->err, "cannot create %s: %s", dir, strerror(errno));
         return -1;
     }

@@ -26,6 +26,12 @@ static const char schema[] =
     " decided_ms INTEGER NOT NULL);"
     "CREATE TABLE IF NOT EXISTS picu_scoped_model(position INTEGER PRIMARY KEY, pattern TEXT NOT NULL);"
     "CREATE TABLE IF NOT EXISTS picu_workspace(path TEXT PRIMARY KEY, journal TEXT NOT NULL, last_used_ms INTEGER NOT NULL);"
+    /* Pi v3 session lines of pic's conversations, for ctx: append-only per
+     * conversation; line is the JSON line, deflated when smaller (sqlar rule).
+     * kind is the line's Pi type, entry the journal entry it came from. */
+    "CREATE TABLE IF NOT EXISTS picu_pi_session_line(conversation TEXT NOT NULL, seq INTEGER NOT NULL,"
+    " workspace TEXT NOT NULL, kind TEXT NOT NULL, entry INTEGER, sz INTEGER NOT NULL, line BLOB NOT NULL,"
+    " PRIMARY KEY(conversation, seq));"
     "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('schema_version', '" USERDB_VERSION "');";
 
 static int home_path(const char *name, char *out, size_t cap) {
