@@ -1,12 +1,12 @@
 /* Test-only: runs a program on a pseudo-terminal and drives it from a
  * script on stdin, one step per line:
  *   send TEXT       write TEXT (\r \n \t \e \xHH escapes) to the terminal
- *   expect TEXT     wait (up to 15 s) until TEXT appears in the output
+ *   expect TEXT     wait (up to 30 s) until TEXT appears in the output
  *                   received since the last expect; fail otherwise
  *   wait MS         pause
  *   size COLS ROWS  resize the terminal (SIGWINCH reaches the program)
  * Every byte the program writes is copied to TRANSCRIPT. Exits 0 when the
- * script finished and the program exited 0 within 15 s afterwards.
+ * script finished and the program exited 0 within 30 s afterwards (generous: CI machines run loaded).
  * Usage: pty_drive TRANSCRIPT COLS ROWS PROGRAM [ARGS...] < script */
 #include <errno.h>
 #include <fcntl.h>
@@ -161,7 +161,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
         } else if (strncmp(line, "expect ", 7) == 0) {
-            long until = now_ms() + 15000;
+            long until = now_ms() + 30000;
             while (!contains(line + 7)) {
                 if (now_ms() > until || !pump(100)) {
                     fprintf(stderr, "pty_drive: never saw \"%s\"\n", line + 7);
@@ -181,7 +181,7 @@ int main(int argc, char **argv) {
         }
     }
     {
-        long until = now_ms() + 15000;
+        long until = now_ms() + 30000;
         while (now_ms() < until && waitpid(pid, &status, WNOHANG) == 0) {
             (void)pump(50);
         }

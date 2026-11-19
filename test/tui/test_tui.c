@@ -312,7 +312,8 @@ static void test_decoder(void)
     DECODE("shift arrow is plain", "\x1b[1;2D", "LEFT");
     DECODE("alt backspace", "\x1b\x7f", "DELETE_WORD");
     DECODE("alt enter", "\x1b\r", "NEWLINE");
-    DECODE("alt unknown dropped", "\x1bx", "");
+    DECODE("esc then a key", "\x1bx", "ESC CHAR:x");
+    DECODE("esc then a command, one read", "\x1b/s\r", "ESC CHAR:/ CHAR:s ENTER");
     pass("decode word keys");
 
     DECODE("shift-enter kitty", "\x1b[13;2u", "NEWLINE");
