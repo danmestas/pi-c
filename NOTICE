@@ -1,0 +1,43 @@
+Third-party notices
+
+pic is BSD 2-Clause licensed (LICENSE). It includes or adapts the following,
+each under its own license.
+
+Vendored code (license files kept beside the code):
+  vendor/libfossil   libfossil and SQLite. libfossil: BSD 2-Clause,
+                     Copyright 2013-2021 Stephan Beal, the Libfossil authors
+                     and contributors (vendor/libfossil/LICENSE). SQLite: public
+                     domain.
+  vendor/zlib        zlib license, (C) 1995-2022 Jean-loup Gailly and Mark Adler
+                     (vendor/zlib/LICENSE).
+  vendor/bearssl     MIT, Copyright (c) 2016 Thomas Pornin
+                     (vendor/bearssl/LICENSE.txt).
+  src/ca_bundle.inc  Mozilla's root certificates as published by curl
+                     (https://curl.se/ca/cacert.pem), under the Mozilla Public
+                     License 2.0.
+
+Pi (https://github.com/earendil-works/pi): pic follows Pi's behaviour, adapts
+its compaction prompts and conversation serialization, and builds in a
+snapshot of its model catalog (src/model_catalog.inc). Pi's license:
+
+MIT License
+
+Copyright (c) 2025 Mario Zechner
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

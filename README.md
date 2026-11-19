@@ -1,65 +1,54 @@
-# Native durable coding harness
+# pic
 
-Source mapping for a prospective C coding-agent harness with Pi-like behavior, Pi Durable-like recovery contracts, and context-backed storage and knowledge retrieval. No harness has been implemented.
+A durable coding agent in C. pic does what the [Pi](https://github.com/earendil-works/pi) coding agent does (same tools, sessions, compaction, slash commands, JSON events and model catalog), and keeps every turn in a SQLite journal so a crash, a kill or a lost connection never loses work or runs a command twice.
 
-## Start here
+- **Durable.** Each request, model reply and tool call is committed to `WORKSPACE/.pic/journal.sqlite` before and after it happens. A run that dies is picked up by the next `pic`; a command that may have run is reported as such, never silently re-run.
+- **Any model.** Anthropic, OpenAI (Chat Completions and Responses), OpenRouter and any OpenAI-compatible server, with Pi's thinking levels. One conversation can move between providers.
+- **One binary, no runtime.** C11, built with Make. Its only dependencies are vendored: SQLite with libfossil, zlib and BearSSL. It links libc, libm and pthread, nothing else.
+- **No state in loose files.** pic's own state lives in SQLite: the journal per workspace and `~/.pic/pic.sqlite` for settings, the model catalog, trust decisions and the conversation lines that ctx archives.
 
-1. [Implementation and qualification plan](docs/implementation-plan.md)
-2. [Core acceptance catalog](docs/acceptance-catalog.md)
-3. [End-to-end and nightly conformance plan](docs/e2e-conformance.md)
-4. [Contract map and evidence guide](docs/README.md)
-5. [Coding harness feature map](docs/harness-features.md)
-6. [Durable execution contracts](docs/durability-contracts.md)
-7. [Provider and message contracts](docs/provider-contracts.md)
-8. [Context integration boundary and qualification requirements](docs/context-boundary.md)
-9. [Context API proposal](docs/context-api-proposal.md)
-10. [S1 transaction proof results](docs/s1-results.md)
-
-## Reference checkout
-
-`reference/pi` is a **depth-one, detached checkout** of the Pi monorepo, which contains both the coding harness and `packages/durable`.
-
-- Upstream: <https://github.com/earendil-works/pi>
-- Revision: `cead615b48b80d1c61eecab2f0b576d16eeaf4c5`
-- Machine-readable provenance: [reference/pi.lock.json](reference/pi.lock.json)
-- License: [upstream MIT license](reference/pi/LICENSE)
-
-This is design/test reference material, not a build or runtime dependency. No npm dependencies were installed and no upstream code or tests were executed for this mapping. Instructions within the reference checkout belong to that upstream project, not to this prospective harness.
-
-Verify the pin and shallow state:
+## Build and install
 
 ```sh
-git -C reference/pi rev-parse HEAD
-git -C reference/pi rev-parse --is-shallow-repository
-git -C reference/pi status --porcelain -uall
+make pic           # build/pic/release/pic
+make install-pic   # runs the test suite, then installs to ~/.local/bin/pic
 ```
 
-A reference update is deliberate: fetch the desired revision, keep history shallow, detach at it, update the lock, and revalidate affected source links and behavioral claims. Do not update silently to a moving branch.
+API keys come from the environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, ...), as in Pi. pic never stores a key.
 
-If source is copied or adapted rather than independently implemented, preserve applicable copyright and license notices.
-
-## Local S0 qualification
-
-The test infrastructure is under development; no production harness is implemented. See [actual results and open gates](docs/s0-results.md).
+## Use
 
 ```sh
-make local-evidence # all local gates + retained, hash-checked fixture evidence
-make check          # metadata, native fixtures/replay, and MC/DC probe
-make sanitize       # ASan + UBSan fixture checks; no leak claim
-make fuzz-smoke     # bounded C libFuzzer smoke
-make bench          # informational native fixture measurements
-make test-remote     # local-only supervisor/collection regressions
-make test-context    # real context/Fossil transaction substrate proof
-make test-context-sanitize # same proof under ASan/UBSan
-make filc-remote REMOTE_RUN=/absolute/completed/filc-run # verify remote receipt
-make qualify        # remains GATED; not a production release check yet
+pic                          # the terminal interface in the current directory
+pic tui -c                   # continue the latest conversation
+pic ask "fix the failing test"
+pic ask -c "now add a regression test"
+pic chat                     # a plain line prompt
+pic --model openrouter/deepseek/deepseek-v4-flash --thinking high ask "..."
+pic models                   # models whose provider has a key
+pic sessions                 # conversations in this workspace
+pic --json ask "..."         # Pi's JSON events on stdout
 ```
 
-C owns core tests and measurement, Make/shell owns orchestration, and small Python helpers validate metadata or parse reports. A narrow remote lifecycle and real Fil-C run have now passed with all run-owned units/workspaces removed. The context transaction probe also passes; see [S1 results](docs/s1-results.md) and [the API proposal](docs/context-api-proposal.md). No public context API or production harness has been implemented.
+In the terminal interface: `/` opens the command menu (`/model`, `/settings`, `/thinking`, `/tree`, `/fork`, `/compact`, `/export`, `/share`, `/resume` and the rest of Pi's commands); Ctrl+L picks a model, Ctrl+P cycles models, Shift+Tab cycles thinking levels, Esc stops a reply. `pic --help` lists every command.
 
-## Boundaries
+## Test
 
-- Searchable, redacted memory is not a lossless execution journal.
-- Native C capability parity does not imply TypeScript extension or SDK compatibility.
-- Local SQLite recovery does not imply external exactly-once effects or multi-machine execution failover.
-- The development plan includes DST, MC/DC, fuzzing, sanitizers, and Fil-C; production targets an optimized native build with correctness checks and durability intact.
+```sh
+make test-pic      # crash, tool, provider, session, TUI and unit suites; ASan/UBSan and release builds
+```
+
+CI runs the same suite on every check-in and gates trunk. Changes are also run under [Fil-C](https://fil-c.org), where any memory error is a crash (`tools/remote/`).
+
+## Documents
+
+- [Implementation plan](docs/implementation-plan.md): stages, decisions in force, what comes next
+- [CI](docs/ci.md) and [remote runs](docs/remote-lifecycle.md)
+- [Credential project](docs/credential-project.md)
+- Earlier design and qualification notes: [contracts and evidence](docs/README.md), [durability contracts](docs/durability-contracts.md), [provider contracts](docs/provider-contracts.md), [feature map](docs/harness-features.md)
+
+`reference/pi.lock.json` pins the Pi revision used as the behavioural reference. Pi's source is not part of this repository.
+
+## License
+
+BSD 2-Clause; see [LICENSE](LICENSE). Vendored code and adapted Pi material keep their own licenses; see [NOTICE](NOTICE).
