@@ -73,6 +73,11 @@ grep -q "\"messages\":\[{\"role\":\"user\",\"content\":\"first\"},$A,{\"role\":\
     fail "fork: branch does not continue from its point alone"
 if pic fork "$first" --at 1 2> "$T/fork.err"; then fail "fork: allowed at a user entry"; fi
 grep -q 'not a point to fork' "$T/fork.err" || fail "fork: $(cat "$T/fork.err")"
+grep -q 'the latest are [0-9]' "$T/fork.err" || fail "fork: valid points not named: $(cat "$T/fork.err")"
+if pic --bogus sessions 2> "$T/opt.err"; then fail "unknown option accepted"; fi
+grep -q 'unknown option --bogus' "$T/opt.err" || fail "unknown option: $(head -1 "$T/opt.err")"
+if pic submit k8 x --session nosuch 2> "$T/ns.err"; then fail "unknown conversation accepted"; fi
+grep -q 'no session nosuch (pic sessions lists them)' "$T/ns.err" || fail "unknown conversation: $(cat "$T/ns.err")"
 printf 'PASS: a fork branches from its point; bad fork points are refused\n'
 
 # Listing, naming and the log.

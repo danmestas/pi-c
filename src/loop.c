@@ -142,7 +142,7 @@ static int choose_session(pic_store *s, const char *session, char *out, size_t c
     if (found == 0) {
         (void)snprintf(s->err, sizeof s->err,
                        session && strcmp(session, "latest") == 0 ? "no session to continue in this journal"
-                                                                 : "no session %s",
+                                                                 : "no session %s (pic sessions lists them)",
                        session ? session : "");
         return -1;
     }
@@ -243,7 +243,7 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
     sqlite3_finalize(q);
     if (!source[0]) {
         pic_rollback(s);
-        (void)snprintf(s->err, sizeof s->err, rc ? "session prefix %s is not unique" : "no session %s", from);
+        (void)snprintf(s->err, sizeof s->err, rc ? "session prefix %s is not unique" : "no session %s (pic sessions lists them)", from);
         return -1;
     }
     if (at > 0) {
@@ -270,10 +270,29 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
         ok = sqlite3_step(v) == SQLITE_ROW && sqlite3_column_int(v, 0) == 1;
         sqlite3_finalize(v);
         if (!ok) {
+            /* Name the points that would work: the latest entries that end a turn. */
+            char points[160] = "";
+            if (sqlite3_prepare_v2(
+                    s->db,
+                    "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = ?1"
+                    " UNION ALL SELECT e.parent_seq FROM pic_entry e JOIN p ON e.seq = p.seq WHERE e.parent_seq IS NOT NULL)"
+                    " SELECT group_concat(seq, ', ') FROM (SELECT x.seq FROM pic_entry x JOIN p ON p.seq = x.seq"
+                    " WHERE x.kind != 'user' AND NOT EXISTS (SELECT 1 FROM pic_effect f JOIN pic_entry a ON a.seq = f.entry_seq"
+                    "   WHERE a.submission_id = x.submission_id AND a.seq <= x.seq"
+                    "   AND NOT EXISTS (SELECT 1 FROM pic_entry r WHERE r.effect_id = f.id AND r.seq <= x.seq))"
+                    " ORDER BY x.seq DESC LIMIT 8)",
+                    -1, &v, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(v, 1, source, -1, SQLITE_STATIC);
+                if (sqlite3_step(v) == SQLITE_ROW && sqlite3_column_text(v, 0)) {
+                    (void)snprintf(points, sizeof points, "%s", (const char *)sqlite3_column_text(v, 0));
+                }
+                sqlite3_finalize(v);
+            }
             pic_rollback(s);
             (void)snprintf(s->err, sizeof s->err,
-                           "entry %lld is not a point to fork %s from: it must be on the session and end a turn", (long long)at,
-                           source);
+                           "entry %lld is not a point to fork %s from: it must be on the conversation and end a turn"
+                           "%s%s (pic log shows them)",
+                           (long long)at, source, points[0] ? "; the latest are " : "", points);
             return -1;
         }
     }
@@ -1211,7 +1230,7 @@ static int resolve_session(pic_store *s, const char *session, char *out, size_t 
     }
     sqlite3_finalize(q);
     if (n != 1) {
-        (void)snprintf(s->err, sizeof s->err, n ? "session prefix %s is not unique" : "no session %s", session);
+        (void)snprintf(s->err, sizeof s->err, n ? "session prefix %s is not unique" : "no session %s (pic sessions lists them)", session);
         return -1;
     }
     return 0;
@@ -1273,8 +1292,9 @@ int pic_session_log(pic_store *s, const char *session, FILE *out) {
             "    WHEN 'toolCall' THEN '-> ' || json_extract(value,'$.name') || ' ' ||"
             "      substr(coalesce(json_extract(value,'$.arguments.command'), json_extract(value,'$.arguments.path'), ''), 1, 80)"
             "    END, char(10)) FROM json_each(e.body) WHERE json_extract(value,'$.type') IN ('text','toolCall')), '')"
-            "  END, coalesce(e.model, '')"
-            " FROM pic_entry e JOIN p ON p.seq = e.seq ORDER BY e.seq",
+            "  END, coalesce(e.model, ''), u.status, coalesce(u.error, ''),"
+            "  e.seq = (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id)"
+            " FROM pic_entry e JOIN p ON p.seq = e.seq JOIN pic_submission u ON u.id = e.submission_id ORDER BY e.seq",
             -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }
@@ -1292,6 +1312,16 @@ int pic_session_log(pic_store *s, const char *session, FILE *out) {
         } else if (*text) {
             fprintf(out, "[%lld] pic (%s): %s\n", (long long)sqlite3_column_int64(q, 0),
                     (const char *)sqlite3_column_text(q, 3), text);
+        }
+        /* How the request ended, after its last entry, unless it was answered. */
+        if (sqlite3_column_int(q, 6)) {
+            const char *status = (const char *)sqlite3_column_text(q, 4), *error = (const char *)sqlite3_column_text(q, 5);
+            if (strcmp(status, "admitted") == 0) {
+                fputs("       (request still running, or waiting for pic run)\n", out);
+            } else if (strcmp(status, "failed") == 0) {
+                fprintf(out, strcmp(error, "cancelled") == 0 ? "       (request cancelled)\n" : "       (request failed: %s)\n",
+                        error);
+            }
         }
     }
     sqlite3_finalize(q);

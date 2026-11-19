@@ -69,10 +69,17 @@ wait "$cpid" || fail "chat exit status"
 cpid=
 [ "$(grep -c 'Hello, "world"' "$T/out")" = 3 ] || fail "replies not shown once each: $(cat "$T/out")"
 grep -q 'the history is summarized before the next message' "$T/out" || fail "/compact"
-grep -q '/bogus' "$T/err" || fail "unknown command not reported"
+grep -q 'unknown command /bogus' "$T/err" || fail "unknown command not reported: $(cat "$T/err")"
 [ "$("$PIC" --db "$DB" --workspace "$WS" sessions | wc -l | tr -d ' ')" = 2 ] || fail "conversations"
 "$PIC" --db "$DB" --workspace "$WS" check > /dev/null || fail "integrity"
 [ "$(ls "$HOME"/.pic/sessions/*/*.jsonl | wc -l | tr -d ' ')" = 2 ] || fail "Pi session files: $(ls -R "$HOME/.pic" 2>&1)"
 grep -q '"type":"session_info".*"name":"main"' "$HOME"/.pic/sessions/*/*.jsonl || fail "Pi session file: name"
 printf 'PASS: pic chat continues a conversation, runs its commands, frees the journal while idle\n'
 printf 'PASS: each request leaves its conversation as a Pi session file\n'
+
+# chat -c continues the latest conversation.
+n=$(ls "$T/log" | wc -l | tr -d ' ')
+printf 'fourth\n/quit\n' | "$PIC" --db "$DB" --workspace "$WS" --model fake/m chat -c > "$T/out2" 2> "$T/err2" || fail "chat -c: $(cat "$T/err2")"
+grep -q 'continuing ' "$T/out2" || fail "chat -c: banner: $(head -1 "$T/out2")"
+grep -q '"content":"third"},{"role":"assistant",.*"content":"fourth"' "$T/log/$((n + 1)).req" || fail "chat -c: not continued"
+printf 'PASS: chat -c continues the latest conversation\n'
