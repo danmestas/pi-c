@@ -99,8 +99,9 @@ PIC_WARN := -std=c11 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion \
 # gcc's -Wformat-truncation (no clang equivalent) fires on snprintf into the
 # fixed error and display buffers, where a clipped message is the intended
 # outcome; its absence from the fatal set keeps gcc builds working. Both
-# compilers accept the flag silently.
-PIC_WARN += -Wno-format-truncation
+# compilers accept the flag silently. _GNU_SOURCE is what glibc needs to
+# declare strptime (Darwin ignores it; it has _DARWIN_C_SOURCE already).
+PIC_WARN += -Wno-format-truncation -D_GNU_SOURCE
 PIC_INC := -Isrc -isystem $(PIC_VENDOR) -DHAVE_LIBFOSSIL_CONFIG_H
 PIC_SAN := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
 PIC_LIBS := -lm -lpthread
