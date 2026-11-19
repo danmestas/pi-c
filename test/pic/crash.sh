@@ -9,6 +9,13 @@ FAULTS=yes
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-crash.XXXXXX")
 trap 'rm -rf -- "$T"' EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+# Timing is never assumed: a throttled machine (the CI runner is a launchd
+# agent) can stretch any fixed sleep. A test's command signals with a file
+# (`await` FILE, up to 60s), and holds until the test signals back: HOLD is a
+# command fragment that waits for "release" in the workspace, up to 120s so a
+# broken test cannot hang.
+await() { i=0; while [ ! -e "$1" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "timed out waiting for $1"; sleep 0.1; done; }
+HOLD='i=0; while [ ! -e release ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done'
 
 # The exec appends one line to a ledger OUTSIDE the workspace: the external
 # effect whose count proves whether a replay-unsafe tool ran twice.
@@ -53,11 +60,29 @@ verify clean 1 done
 # A concurrently running pic must be refused immediately, not queued.
 fresh fence
 pic submit job-1 'make notes' > /dev/null
-printf 'tool exec sleep 3\ntext done\n' > "$T/slow"
+printf 'tool exec touch holding; %s\ntext done\n' "$HOLD" > "$T/slow"
 pic run --script "$T/slow" &
 holder=$!
-sleep 1
-if pic run --script "$T/slow" 2> "$T/fence.err"; then fail "second writer was admitted"; fi
+await "$WS/holding"
+second=0
+pic run --script "$T/slow" > "$T/fence.out" 2> "$T/fence.err" || second=$?
+if [ "$second" -eq 0 ]; then
+    # Evidence for a failure seen only under the CI runner (2026-11-19).
+    {
+        echo "--- fence diagnostics"
+        if kill -0 "$holder" 2>/dev/null; then echo "first writer: alive (pid $holder)"; else echo "first writer: gone"; fi
+        ps -o pid,ppid,pgid,stat,command -ax | grep -F "$PIC" | grep -v grep || true
+        ls -la "$T" | grep -E 'fence' || true
+        echo "second writer stdout:"; cat "$T/fence.out"
+        echo "second writer stderr:"; cat "$T/fence.err"
+        ulimit -a
+    } >&2
+    touch "$WS/release"
+    wait "$holder" || true
+    pic dump >&2 || true
+    fail "second writer was admitted"
+fi
+touch "$WS/release"
 grep -q 'owned by another pic process' "$T/fence.err" || fail "second writer error: $(cat "$T/fence.err")"
 wait "$holder"
 printf 'PASS: second writer refused while the first runs\n'
@@ -86,28 +111,35 @@ run_one redirect 'tool exec exec >/dev/null 2>&1; sleep 1; touch finished'
 printf 'PASS: exec waits for the command, not its output\n'
 
 # A background child holding the output pipe neither hangs pic nor outlives it.
-start=$(date +%s)
-run_one background 'tool exec (sleep 2; touch bgdone) & echo started'
-[ $(( $(date +%s) - start )) -lt 2 ] || fail "background: pic waited for a background child"
-sleep 3
+# The child waits for "release", which comes only after pic has returned, so
+# pic returning at all proves it did not wait for the child (perl's alarm
+# bounds a regression to a minute); a surviving child would then touch bgdone.
+fresh background
+printf 'tool exec (%s; touch bgdone) & echo started\ntext done\n' "$HOLD" > "$T/background.script"
+pic submit job-1 'make notes' > /dev/null
+perl -e 'alarm 60; exec @ARGV or die' "$PIC" --db "$DB" --workspace "$WS" run --script "$T/background.script" ||
+    fail "background: pic waited for a background child"
+touch "$WS/release"
+sleep 2
 [ ! -f "$WS/bgdone" ] || fail "background: descendant outlived the command"
 printf 'PASS: background descendants are killed with the command\n'
 
 # If pic dies mid-command, the command dies too, before any restarted pic
 # records its outcome as unknown.
 fresh orphan
-printf 'tool exec sleep 2; touch late\ntext done\n' > "$T/orphan.script"
+printf 'tool exec touch running; %s; touch late\ntext done\n' "$HOLD" > "$T/orphan.script"
 pic submit job-1 'make notes' > /dev/null
 # The binary itself, not the pic() function: $! of a backgrounded function is a
 # subshell, and killing that would leave pic running.
 "$PIC" --db "$DB" --workspace "$WS" run --script "$T/orphan.script" &
 victim=$!
-sleep 1
+await "$WS/running"
 kill -9 "$victim"
 wait "$victim" 2>/dev/null || true
 pic run --script "$T/orphan.script"
 pic dump | grep -q '^effect 1 .* bash unknown safe=0 ' || fail "orphan: effect not unknown"
-sleep 3
+touch "$WS/release" # a command that survived would now touch late
+sleep 2
 [ ! -f "$WS/late" ] || fail "orphan: command outlived a crashed pic"
 printf 'PASS: crashed pic takes its running command with it\n'
 
@@ -116,31 +148,34 @@ printf 'PASS: crashed pic takes its running command with it\n'
 # signal does not also hit this script, and restores SIGINT: a non-interactive
 # shell starts background jobs with SIGINT ignored.
 fresh interrupt
-printf 'tool exec sleep 2; touch late\ntext done\n' > "$T/interrupt.script"
+printf 'tool exec touch running; %s; touch late\ntext done\n' "$HOLD" > "$T/interrupt.script"
 pic submit job-1 'make notes' > /dev/null
 perl -e '$SIG{INT} = "DEFAULT"; setpgrp(0, 0); exec @ARGV or die' "$PIC" --db "$DB" --workspace "$WS" \
     run --script "$T/interrupt.script" 2>/dev/null &
 leader=$!
-sleep 1
+await "$WS/running"
 kill -INT -"$leader"
 wait "$leader" 2>/dev/null || true
 pic run --script "$T/interrupt.script"
 pic dump | grep -q '^effect 1 .* bash unknown safe=0 ' || fail "interrupt: effect not unknown"
-sleep 3
+touch "$WS/release" # a command that survived would now touch late
+sleep 2
 [ ! -f "$WS/late" ] || fail "interrupt: command outlived a Ctrl-C"
 printf 'PASS: Ctrl-C to the group takes the running command with it\n'
 
 # A symlink to a running pic's database is the same database: refused at once.
-printf 'tool exec sleep 5\ntext done\n' > "$T/slower"
+printf 'tool exec touch holding; %s\ntext done\n' "$HOLD" > "$T/slower"
 fresh alias
 pic submit job-1 'make notes' > /dev/null
 ln -s "$DB" "$T/alias-link.sqlite"
 pic run --script "$T/slower" &
 holder=$!
-sleep 1
+await "$WS/holding"
 if "$PIC" --db "$T/alias-link.sqlite" --workspace "$WS" run --script "$T/slower" 2> "$T/alias.err"; then
+    touch "$WS/release"
     fail "alias: second writer through a symlink was admitted"
 fi
+touch "$WS/release"
 grep -q 'owned by another pic process' "$T/alias.err" || fail "alias error: $(cat "$T/alias.err")"
 wait "$holder"
 printf 'PASS: second writer refused through a symlinked path\n'

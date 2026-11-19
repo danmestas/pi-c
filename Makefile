@@ -174,9 +174,9 @@ build/pic/fake_server: test/pic/fake_server.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -O1 -o $@ test/pic/fake_server.c
 
 test-provider: build/pic/dev/pic build/pic/release/pic build/pic/fake_server
-	ASAN_OPTIONS=detect_leaks=0 PIC=$(CURDIR)/build/pic/dev/pic SERVER=$(CURDIR)/build/pic/fake_server \
+	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" \
 		sh test/pic/provider.sh
-	PIC=$(CURDIR)/build/pic/release/pic SERVER=$(CURDIR)/build/pic/fake_server sh test/pic/provider.sh
+	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/provider.sh
 
 test-http: build/pic/dev/test_http
 	build/pic/dev/test_http
@@ -201,10 +201,10 @@ pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
 test-pic: test-sse test-decode test-http test-provider build/pic/dev/pic build/pic/release/pic
-	ASAN_OPTIONS=detect_leaks=0 PIC=$(CURDIR)/build/pic/dev/pic sh test/pic/crash.sh
-	PIC=$(CURDIR)/build/pic/release/pic sh test/pic/crash.sh --no-faults
-	ASAN_OPTIONS=detect_leaks=0 PIC=$(CURDIR)/build/pic/dev/pic sh test/pic/tools.sh
-	PIC=$(CURDIR)/build/pic/release/pic sh test/pic/tools.sh --no-faults
+	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/crash.sh
+	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/crash.sh --no-faults
+	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/tools.sh
+	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/tools.sh --no-faults
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)
