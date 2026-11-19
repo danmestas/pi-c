@@ -46,10 +46,19 @@ void pic_ev_message_end(struct pic_store *s, const char *neutral, const char *st
 void pic_ev_message_error(struct pic_store *s, const char *error, int attempt, int max_attempts, int will_retry);
 void pic_ev_tool_start(struct pic_store *s, const char *call_id, const char *tool, const char *args_json,
                        const char *summary);
+void pic_ev_tool_update(struct pic_store *s, const char *call_id, const char *tool, const char *args_json,
+                        const char *text);
+void pic_ev_retry_wait(struct pic_store *s, int attempt, int max_attempts, long delay_ms, const char *error);
 void pic_ev_tool_end(struct pic_store *s, const char *call_id, const char *tool, const char *result, int is_error);
 void pic_ev_compaction_start(struct pic_store *s, const char *reason, long long tokens);
 void pic_ev_compaction_end(struct pic_store *s, const char *reason, const char *summary, long long first_kept,
                            long long tokens_before, const char *error);
 void pic_ev_note(struct pic_store *s, const char *text);
+/* A user message: a request's text, or steering or a follow-up delivered
+ * into one (message_start and message_end, as Pi). */
+void pic_ev_user_message(struct pic_store *s, const char *text);
+/* One JSON object as a line on out, in JSON mode (queue_update, command
+ * responses). */
+void pic_ev_line(struct pic_store *s, const char *json);
 
 #endif

@@ -1,12 +1,16 @@
 /* The streaming POST every adapter uses, and the choice of adapter for a
  * model. See provider_http.h for the retry rules. */
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 #include "cred.h"
+#include "events.h"
+#include "net.h"
+#include "platform.h"
 #include "http.h"
 #include "provider_http.h"
 
@@ -69,11 +73,17 @@ static void error_text(pic_store *s, int status, const char *body, char *err, si
     sqlite3_finalize(q);
 }
 
+/* Waits ms, serving the side descriptor meanwhile; Ctrl-C ends the wait. */
 static void pause_ms(long ms) {
-    struct timespec ts;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (ms % 1000) * 1000000L;
-    while (nanosleep(&ts, &ts) != 0 && !pic_interrupted) {
+    uint64_t end = pic_platform_get()->mono_ns() + (uint64_t)ms * 1000000u;
+    for (uint64_t now; !pic_interrupted && (now = pic_platform_get()->mono_ns()) < end;) {
+        long left = (long)((end - now) / 1000000u) + 1;
+        if (pic_side_fd >= 0 && pic_side_ready) {
+            pic_side_poll((int)(left < 1000 ? left : 1000));
+        } else {
+            struct timespec ts = {left / 1000, (left % 1000) * 1000000L};
+            (void)nanosleep(&ts, NULL);
+        }
     }
 }
 
@@ -177,7 +187,9 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
         }
         *retryable = 1;
         if (tryno < HTTP_TRIES) {
-            pause_ms(backoff_ms(post == 0 ? &resp : NULL, tryno));
+            long ms = backoff_ms(post == 0 ? &resp : NULL, tryno);
+            pic_ev_retry_wait(s, tryno + 1, HTTP_TRIES, ms, err);
+            pause_ms(ms);
         }
     }
     pic_cred_wipe(auth_line, sizeof auth_line);
