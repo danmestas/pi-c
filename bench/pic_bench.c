@@ -2,6 +2,7 @@
  *   tool/...     the tool alone (no journal), by input size
  *   journal/...  one durable commit, as each tool call makes two
  *   turn/...     one scripted turn with the tool, journal and all
+ *   decode/...   one streamed reply (500 text deltas, a 50-piece tool call) per API
  *   process/...  pic start-up: open, recover and check an existing journal
  * Prints "name<TAB>median_us<TAB>p95_us<TAB>runs" per measurement.
  * Usage: pic_bench PIC_BINARY [SCALE] (SCALE multiplies the run counts) */
@@ -13,7 +14,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "anthropic.h"
+#include "openai_chat.h"
+#include "openai_responses.h"
 #include "pic.h"
+#include "sse.h"
 
 static char dir[256];
 static int scale = 1;
@@ -218,6 +223,157 @@ static void bench_turns(char *pic) {
     }
 }
 
+/* ---- decoders: one realistic streamed reply, decoded end to end -------- */
+
+#define DELTAS 500
+#define ARG_PIECES 50
+
+static void put(sqlite3_str *s, const char *event, const char *data) {
+    if (event) {
+        sqlite3_str_appendf(s, "event: %s\n", event);
+    }
+    sqlite3_str_appendf(s, "data: %s\n\n", data);
+}
+
+/* 500 text deltas, then one tool call whose arguments arrive in 50 pieces. */
+static char *stream_anthropic(void) {
+    sqlite3_str *s = sqlite3_str_new(NULL);
+    put(s, "message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"x\",\"usage\":{\"input_tokens\":1}}}");
+    put(s, "content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}");
+    for (int i = 0; i < DELTAS; i++) {
+        put(s, "content_block_delta",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"word \"}}");
+    }
+    put(s, "content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}");
+    put(s, "content_block_start",
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"write\",\"input\":{}}}");
+    put(s, "content_block_delta",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a\\\",\\\"content\\\":\\\"\"}}");
+    for (int i = 0; i < ARG_PIECES; i++) {
+        put(s, "content_block_delta",
+            "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"abcdefgh\"}}");
+    }
+    put(s, "content_block_delta",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"}\"}}");
+    put(s, "content_block_stop", "{\"type\":\"content_block_stop\",\"index\":1}");
+    put(s, "message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}");
+    put(s, "message_stop", "{\"type\":\"message_stop\"}");
+    return sqlite3_str_finish(s);
+}
+
+static char *stream_chat(void) {
+    sqlite3_str *s = sqlite3_str_new(NULL);
+    for (int i = 0; i < DELTAS; i++) {
+        put(s, NULL, "{\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"word \"},\"finish_reason\":null}]}");
+    }
+    put(s, NULL,
+        "{\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
+        "\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"a\\\",\\\"content\\\":\\\"\"}}]},\"finish_reason\":null}]}");
+    for (int i = 0; i < ARG_PIECES; i++) {
+        put(s, NULL,
+            "{\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"abcdefgh\"}}]},"
+            "\"finish_reason\":null}]}");
+    }
+    put(s, NULL,
+        "{\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"}\"}}]},"
+        "\"finish_reason\":\"tool_calls\"}]}");
+    put(s, NULL, "[DONE]");
+    return sqlite3_str_finish(s);
+}
+
+static char *stream_responses(void) {
+    sqlite3_str *s = sqlite3_str_new(NULL);
+    sqlite3_str *text = sqlite3_str_new(NULL);
+    char *joined;
+    put(s, "response.created", "{\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":\"in_progress\",\"output\":[]}}");
+    for (int i = 0; i < DELTAS; i++) {
+        put(s, "response.output_text.delta", "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"word \"}");
+        sqlite3_str_appendall(text, "word ");
+    }
+    joined = sqlite3_str_finish(text);
+    sqlite3_str_appendf(s,
+                        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,"
+                        "\"item\":{\"type\":\"message\",\"id\":\"msg\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\","
+                        "\"text\":\"%s\"}]}}\n\n",
+                        joined);
+    for (int i = 0; i < ARG_PIECES; i++) {
+        put(s, "response.function_call_arguments.delta",
+            "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"abcdefgh\"}");
+    }
+    put(s, "response.output_item.done",
+        "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc\","
+        "\"call_id\":\"call_1\",\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}");
+    put(s, "response.completed", "{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\"}}");
+    sqlite3_free(joined);
+    return sqlite3_str_finish(s);
+}
+
+/* Decodes STREAM `runs` times, fed in 512-byte reads as a network would. */
+static void bench_decoder(sqlite3 *db, const char *name, const char *stream, int which, int runs) {
+    double *t = calloc((size_t)runs, sizeof *t);
+    size_t n = strlen(stream);
+    for (int i = 0; t && i < runs; i++) {
+        pic_anthropic a;
+        pic_chat c;
+        pic_responses r;
+        pic_sse p;
+        int rc = 0;
+        double t0 = now_us();
+        if (which == 0) {
+            rc = pic_anthropic_init(&a, db) || pic_sse_init(&p, 1u << 20, 16u << 20, pic_anthropic_event, &a);
+        } else if (which == 1) {
+            rc = pic_chat_init(&c, db) || pic_sse_init(&p, 1u << 20, 16u << 20, pic_chat_event, &c);
+        } else {
+            rc = pic_responses_init(&r, db) || pic_sse_init(&p, 1u << 20, 16u << 20, pic_responses_event, &r);
+        }
+        for (size_t off = 0; rc == 0 && off < n; off += 512) {
+            rc = pic_sse_feed(&p, stream + off, n - off < 512 ? n - off : 512);
+        }
+        if (rc == 0) {
+            char *x = NULL, *y = NULL;
+            if (which == 0) {
+                rc = pic_anthropic_finish(&a) || !(x = pic_neutral_from_anthropic(db, a.msg.content));
+            } else if (which == 1) {
+                rc = pic_chat_finish(&c) || !(x = pic_chat_native(&c)) || !(y = pic_chat_neutral(&c));
+            } else {
+                rc = pic_responses_finish(&r) || !(x = pic_responses_native(&r)) || !(y = pic_responses_neutral(&r));
+            }
+            free(x);
+            free(y);
+        }
+        t[i] = now_us() - t0;
+        pic_sse_free(&p);
+        if (which == 0) {
+            pic_anthropic_free(&a);
+        } else if (which == 1) {
+            pic_chat_free(&c);
+        } else {
+            pic_responses_free(&r);
+        }
+        if (rc != 0) {
+            fprintf(stderr, "%s failed\n", name);
+            exit(1);
+        }
+    }
+    report(name, t, runs);
+    free(t);
+}
+
+static void bench_decoders(void) {
+    sqlite3 *db;
+    char *a = stream_anthropic(), *c = stream_chat(), *r = stream_responses();
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK || pic_transform_register(db) != 0 || !a || !c || !r) {
+        exit(1);
+    }
+    bench_decoder(db, "decode/anthropic-550", a, 0, 50 * scale);
+    bench_decoder(db, "decode/chat-550", c, 1, 50 * scale);
+    bench_decoder(db, "decode/responses-550", r, 2, 50 * scale);
+    sqlite3_free(a);
+    sqlite3_free(c);
+    sqlite3_free(r);
+    sqlite3_close(db);
+}
+
 static void bench_process(char *pic) {
     char db[512];
     int runs = 50 * scale;
@@ -256,6 +412,7 @@ int main(int argc, char **argv) {
     bench_tools();
     bench_journal();
     bench_turns(argv[1]);
+    bench_decoders();
     bench_process(argv[1]);
     (void)snprintf(cmd, sizeof cmd, "rm -rf -- '%s'", dir);
     return system(cmd) == 0 ? 0 : 1;

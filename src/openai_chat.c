@@ -89,18 +89,55 @@ static int sql_text(pic_chat *c, sqlite3_stmt *cached, const char *sql, char **o
     return c->failed ? -1 : 0;
 }
 
-static int get(pic_chat *c, const char *data, size_t len, const char *path, char **out) {
-    return sql_text(c, c->get, NULL, out, 2, data, len, path, strlen(path));
+/* Every field a chunk can carry, in one cached query. Invalid JSON yields a
+ * row whose first column is 0 rather than an error. */
+static const char fields_sql[] =
+    "SELECT v, CASE WHEN v THEN json_extract(?1,'$.error') END,"
+    " CASE WHEN v AND json_type(?1,'$.usage')='object' THEN json_extract(?1,'$.usage') END,"
+    " CASE WHEN v AND json_type(?1,'$.choices[0].delta.reasoning_content')='text'"
+    "   THEN json_extract(?1,'$.choices[0].delta.reasoning_content') END,"
+    " CASE WHEN v AND json_type(?1,'$.choices[0].delta.reasoning')='text' THEN json_extract(?1,'$.choices[0].delta.reasoning') END,"
+    " CASE WHEN v AND json_type(?1,'$.choices[0].delta.reasoning_text')='text'"
+    "   THEN json_extract(?1,'$.choices[0].delta.reasoning_text') END,"
+    " CASE WHEN v AND json_type(?1,'$.choices[0].delta.content')='text' THEN json_extract(?1,'$.choices[0].delta.content') END,"
+    " CASE WHEN v AND json_type(?1,'$.choices[0].delta.tool_calls')='array'"
+    "   THEN json_extract(?1,'$.choices[0].delta.tool_calls') END,"
+    " CASE WHEN v AND json_type(?1,'$.choices[0].delta.reasoning_details')='array'"
+    "   THEN json_extract(?1,'$.choices[0].delta.reasoning_details') END,"
+    " CASE WHEN v THEN json_extract(?1,'$.choices[0].finish_reason') END"
+    " FROM (SELECT json_valid(?1) AND json_type(?1)='object' AS v)";
+
+/* Copies a text column (or NULL) of the cached statement. */
+static char *col(pic_chat *c, sqlite3_stmt *q, int i) {
+    char *s;
+    if (sqlite3_column_type(q, i) == SQLITE_NULL) {
+        return NULL;
+    }
+    s = dup_n((const char *)sqlite3_column_text(q, i), (size_t)sqlite3_column_bytes(q, i));
+    if (!s) {
+        fail(c, "out of memory");
+    }
+    return s;
 }
 
 int pic_chat_init(pic_chat *c, sqlite3 *db) {
     memset(c, 0, sizeof *c);
     c->db = db;
-    return sqlite3_prepare_v2(db, "SELECT json_extract(?1, ?2)", -1, &c->get, NULL) == SQLITE_OK ? 0 : -1;
+    if (sqlite3_prepare_v2(db, fields_sql, -1, &c->fields, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(db, "SELECT value FROM json_each(?1) ORDER BY key", -1, &c->each, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(db,
+                           "SELECT json_extract(?1,'$.index'), json_extract(?1,'$.id'),"
+                           " json_extract(?1,'$.function.name'), json_extract(?1,'$.function.arguments')",
+                           -1, &c->call, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    return 0;
 }
 
 void pic_chat_free(pic_chat *c) {
-    sqlite3_finalize(c->get);
+    sqlite3_finalize(c->fields);
+    sqlite3_finalize(c->each);
+    sqlite3_finalize(c->call);
     free(c->finish_reason);
     free(c->text.buf);
     free(c->reasoning.buf);
@@ -121,8 +158,19 @@ static int tool_delta(pic_chat *c, const char *call, size_t n) {
     pic_chat_call *slot = NULL;
     long ix = -1;
     int rc = 0;
-    if (get(c, call, n, "$.index", &index) != 0 || get(c, call, n, "$.id", &id) != 0 ||
-        get(c, call, n, "$.function.name", &name) != 0 || get(c, call, n, "$.function.arguments", &args) != 0) {
+    sqlite3_bind_text(c->call, 1, call, (int)n, SQLITE_STATIC);
+    if (sqlite3_step(c->call) != SQLITE_ROW) {
+        (void)sqlite3_reset(c->call);
+        rc = fail(c, "malformed tool call delta");
+        goto done;
+    }
+    index = col(c, c->call, 0);
+    id = col(c, c->call, 1);
+    name = col(c, c->call, 2);
+    args = col(c, c->call, 3);
+    (void)sqlite3_reset(c->call);
+    (void)sqlite3_clear_bindings(c->call);
+    if (c->failed) {
         rc = -1;
         goto done;
     }
@@ -163,108 +211,97 @@ done:
     return rc;
 }
 
+/* Runs fn on each element of a JSON array, in order. */
+static int each(pic_chat *c, const char *array, int (*fn)(pic_chat *, const char *, size_t)) {
+    int rc = 0, step;
+    sqlite3_bind_text(c->each, 1, array, -1, SQLITE_STATIC);
+    while (rc == 0 && (step = sqlite3_step(c->each)) == SQLITE_ROW) {
+        const char *item = (const char *)sqlite3_column_text(c->each, 0);
+        rc = fn(c, item, (size_t)sqlite3_column_bytes(c->each, 0));
+    }
+    (void)sqlite3_reset(c->each);
+    (void)sqlite3_clear_bindings(c->each);
+    return rc;
+}
+
+static int detail(pic_chat *c, const char *item, size_t n) {
+    return (c->details.len ? add(c, &c->details, ",", 1) : 0) || add(c, &c->details, item, n);
+}
+
 static int chunk(pic_chat *c, const char *data, size_t len) {
-    static const char *const fields[] = {"reasoning_content", "reasoning", "reasoning_text"};
-    char *s = NULL;
+    static const char *const names[] = {"reasoning_content", "reasoning", "reasoning_text"};
+    sqlite3_stmt *q = c->fields;
+    char *error = NULL, *usage = NULL, *text = NULL, *calls = NULL, *details = NULL, *finish = NULL;
     int rc = 0;
-    if (get(c, data, len, "$.error", &s) != 0) {
-        return -1;
+    sqlite3_bind_text(q, 1, data, (int)len, SQLITE_STATIC);
+    if (sqlite3_step(q) != SQLITE_ROW) {
+        (void)sqlite3_reset(q);
+        return fail(c, "malformed chunk JSON");
     }
-    if (s) {
-        char *msg = NULL;
-        (void)sql_text(c, NULL, "SELECT coalesce(json_extract(?1,'$.message'), ?1)", &msg, 1, s, strlen(s));
-        free(s);
-        c->error = msg ? msg : dup_n("error", 5);
-        return 0; /* finish() reports it: the stream failed */
+    if (!sqlite3_column_int(q, 0)) {
+        (void)sqlite3_reset(q);
+        return fail(c, "a chunk that is not a JSON object");
     }
-    if (get(c, data, len, "$.usage", &s) != 0) {
-        return -1;
-    }
-    if (s && strcmp(s, "null") != 0 && s[0] == '{') {
-        free(c->usage);
-        c->usage = s;
-    } else {
-        free(s);
-    }
-    /* Reasoning before content, as Pi handles them. */
-    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) {
-        char path[64];
-        (void)snprintf(path, sizeof path, "$.choices[0].delta.%s", fields[i]);
-        if (sql_text(c, NULL, "SELECT CASE json_type(?1, ?2) WHEN 'text' THEN json_extract(?1, ?2) END", &s, 2, data,
-                     len, path, strlen(path)) != 0) {
-            return -1;
-        }
-        if (s && *s) {
+    error = col(c, q, 1);
+    usage = col(c, q, 2);
+    /* Reasoning before content, as Pi handles them: the first non-empty field. */
+    for (int i = 0; i < 3 && rc == 0; i++) {
+        const char *r = (const char *)sqlite3_column_text(q, 3 + i);
+        if (r && *r) {
             if (!c->reasoning_field[0]) {
-                (void)snprintf(c->reasoning_field, sizeof c->reasoning_field, "%s", fields[i]);
+                (void)snprintf(c->reasoning_field, sizeof c->reasoning_field, "%s", names[i]);
             }
-            rc = add(c, &c->reasoning, s, strlen(s));
-            free(s);
+            rc = add(c, &c->reasoning, r, (size_t)sqlite3_column_bytes(q, 3 + i));
             break;
         }
-        free(s);
     }
-    if (rc != 0) {
-        return -1;
+    text = col(c, q, 6);
+    calls = col(c, q, 7);
+    details = col(c, q, 8);
+    finish = col(c, q, 9);
+    (void)sqlite3_reset(q);
+    (void)sqlite3_clear_bindings(q);
+    if (rc != 0 || c->failed) {
+        rc = -1;
+        goto done;
     }
-    {
-        sqlite3_stmt *q = NULL;
-        if (sqlite3_prepare_v2(c->db,
-                               "SELECT value FROM json_each(?1, '$.choices[0].delta.reasoning_details') ORDER BY key",
-                               -1, &q, NULL) != SQLITE_OK) {
-            return fail(c, "json: %s", sqlite3_errmsg(c->db));
-        }
-        sqlite3_bind_text(q, 1, data, (int)len, SQLITE_STATIC);
-        while (rc == 0 && sqlite3_step(q) == SQLITE_ROW) {
-            const char *item = (const char *)sqlite3_column_text(q, 0);
-            rc = (c->details.len ? add(c, &c->details, ",", 1) : 0) || add(c, &c->details, item, strlen(item));
-        }
-        sqlite3_finalize(q);
-        if (rc != 0) {
-            return -1;
-        }
+    if (error) {
+        char *msg = NULL;
+        (void)sql_text(c, NULL, "SELECT coalesce(json_extract(?1,'$.message'), ?1)", &msg, 1, error, strlen(error));
+        c->error = msg ? msg : dup_n("error", 5);
+        goto done; /* finish() reports it: the stream failed */
     }
-    if (sql_text(c, NULL, "SELECT CASE json_type(?1,'$.choices[0].delta.content') WHEN 'text'"
-                          " THEN json_extract(?1,'$.choices[0].delta.content') END",
-                 &s, 1, data, len) != 0) {
-        return -1;
+    if (usage) {
+        free(c->usage);
+        c->usage = usage;
+        usage = NULL;
     }
-    if (s) {
-        rc = add(c, &c->text, s, strlen(s));
-        free(s);
-        if (rc != 0) {
-            return -1;
-        }
+    if (details && (rc = each(c, details, detail)) != 0) {
+        goto done;
     }
-    {
-        sqlite3_stmt *q = NULL;
-        if (sqlite3_prepare_v2(c->db, "SELECT value FROM json_each(?1, '$.choices[0].delta.tool_calls') ORDER BY key", -1,
-                               &q, NULL) != SQLITE_OK) {
-            return fail(c, "json: %s", sqlite3_errmsg(c->db));
-        }
-        sqlite3_bind_text(q, 1, data, (int)len, SQLITE_STATIC);
-        while (rc == 0 && sqlite3_step(q) == SQLITE_ROW) {
-            const char *call = (const char *)sqlite3_column_text(q, 0);
-            rc = tool_delta(c, call, strlen(call));
-        }
-        sqlite3_finalize(q);
-        if (rc != 0) {
-            return -1;
-        }
+    if (text && (rc = add(c, &c->text, text, strlen(text))) != 0) {
+        goto done;
     }
-    if (get(c, data, len, "$.choices[0].finish_reason", &s) != 0) {
-        return -1;
+    if (calls && (rc = each(c, calls, tool_delta)) != 0) {
+        goto done;
     }
-    if (s) {
+    if (finish) {
         free(c->finish_reason);
-        c->finish_reason = s;
+        c->finish_reason = finish;
+        finish = NULL;
     }
-    return 0;
+done:
+    free(error);
+    free(usage);
+    free(text);
+    free(calls);
+    free(details);
+    free(finish);
+    return rc;
 }
 
 int pic_chat_event(void *ctx, const char *event, const char *data, size_t len) {
     pic_chat *c = ctx;
-    char *valid = NULL;
     (void)event;
     if (c->failed) {
         return -1;
@@ -276,14 +313,6 @@ int pic_chat_event(void *ctx, const char *event, const char *data, size_t len) {
         c->done = 1;
         return 0;
     }
-    if (sql_text(c, NULL, "SELECT json_valid(?1) AND json_type(?1)='object'", &valid, 1, data, len) != 0) {
-        return -1;
-    }
-    if (!valid || strcmp(valid, "1") != 0) {
-        free(valid);
-        return fail(c, "a chunk that is not a JSON object");
-    }
-    free(valid);
     return chunk(c, data, len);
 }
 

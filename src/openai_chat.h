@@ -25,7 +25,9 @@ typedef struct {
 
 typedef struct {
     sqlite3 *db;
-    sqlite3_stmt *get;          /* SELECT json_extract(?1, ?2) */
+    sqlite3_stmt *fields;       /* every field of a chunk, in one query */
+    sqlite3_stmt *each;         /* the elements of a JSON array */
+    sqlite3_stmt *call;         /* every field of one tool-call delta */
     int done;                   /* saw "[DONE]" */
     char *finish_reason;        /* the provider's, verbatim */
     pic_chat_buf text, reasoning;
