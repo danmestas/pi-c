@@ -18,6 +18,26 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 4. **Any model: done** (details below). Provider-neutral journal, model registry, OpenAI Chat Completions (OpenAI, OpenRouter, OpenAI-compatible servers) and OpenAI Responses adapters.
 5. **Sessions: next, detailed below.** Follow-ups, continue, list, name, fork; pic's own compaction (Pi's algorithm, any model); `pic export` plus `ctx ingest` upstream.
 6. **Clients and release.** No daemon: the process running a request is the client, and the journal lets any pic process pick up an unfinished run. In order: live events (`--json` with Pi's JSON-mode events on stdout; text streamed as it arrives), Ctrl-C cancelling only the current request, an interactive line mode (`pic` alone: prompt, streamed reply, /compact /fork /sessions /name; the journal lock held per request, not while idle), Pi v3 session files from `pic export --pi` (ctx archives those), then real daily use (the stage 3 exit test), then benchmarks and release qualification (PGO, Fil-C, MC/DC on the journal and parsers only). A full TUI follows (decided 2026-11-19): a module in the pic binary (`src/tui/`) that plain `pic` opens in a terminal; it runs each request as a child `pic --json` process and knows the run only through Pi's JSON events, so a TUI fault cannot touch a run. Units: width (UTF-8, display width, ANSI-aware wrap), term (raw mode, keys, bracketed paste, size), render (inline differential redraw with synchronized output), editor (multi-line, history, paste markers), app (event loop, transcript, footer, commands, /resume picker). First cut leaves out steering mid-request, @file completion, themes, images and a fullscreen mode. Models follow Pi: a built-in snapshot of Pi's catalog (tools/model-catalog.sh, from pi.dev/api/models) for pic's providers, fresher per-provider lists from pi.dev cached in ~/.pic/models-store.json (ETag, 4 h, used when newer than the snapshot), `pic models [--json] [--all] [--refresh]`, a saved default (`pic models --default`, ~/.pic/settings.json); in the TUI a picker showing models of providers with a key (Ctrl+L or /model; Enter uses, Ctrl+S also saves the default; Ctrl+P cycles) and a slash menu (Tab completes, Enter runs; /model completes model names).
+7. **Optional: running without an operating system. Later, not to be built yet.** pic normally runs on a machine with a workspace on disk and bash, and that stays the way it runs. As an option, pic can also be the only process in a microVM (ticket `ff1a4dc200`): a kernel with no userland, a raw block device holding one SQLite file, and the network, with the project kept as rows through libfossil's cowoco (working copy) and onefile (repository). Details below.
+
+## Option: running without an operating system
+
+**What changes:** the file tools (read, write, edit) work on cowoco rows through `pic_executor` (`src/pic.h`), so an edit, its journal record and a check-in can commit in one transaction. There is no bash: no programs, no userland, and no POSIX view of the rows.
+
+**A separate tool instead of bash** (ticket `d909e0fe55`): available only in that build, it runs a command on a runner machine, and a Fossil check-in is the only thing exchanged:
+
+1. pic checks in the working copy if it has changes, as a scratch check-in, and pushes it to the runner with Fossil sync.
+2. It sends the effect id, the check-in, the command and a time limit.
+3. The runner (an ordinary machine with fossil and the toolchain) moves its long-lived checkout to that check-in and runs the command. Build outputs stay there, so builds stay incremental.
+4. If tracked files changed (formatters, code generators), the runner checks them in as a child and returns the output and that check-in; pic pulls it and updates its rows.
+
+Rows are never shown as files and no disk is scanned. Because requests are keyed by effect id, after a crash pic asks the runner what happened instead of marking the call's outcome unknown.
+
+**Needs:** the database workspace and a BearSSL sync channel (ticket `ff1a4dc200`), the runner service, the check-in step before a call, and a rule for files added on either side.
+
+**Open decision:** where the scratch check-ins live. Proposed: private, pushed only to the runner, if libfossil can make private check-ins (to be verified); otherwise a clone only the runner holds. Ordinary branches would be simplest but keep every command in project history.
+
+**Rejected:** no command tool at all (the agent could not build or test); a userland inside the VM over the rows; serving the rows as a network filesystem; WASI toolchains inside pic; CI as the runner (minutes per call, and formatter edits cannot come back).
 
 ## Stage 5: sessions and compaction
 
