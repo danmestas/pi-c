@@ -5,6 +5,10 @@ umask 077
 [ "$#" -eq 2 ] || exit 1
 mode=$1
 compiler=$2
+# pic keeps user state under $HOME/.pic: keep it inside this run, never the
+# account's real home (teardown removes the workspace, not $HOME).
+mkdir -p home
+export HOME="$PWD/home" PIC_MODEL_CATALOG=offline
 failed() {
     status=$?
     [ "$status" -eq 0 ] || printf 'FAIL\n' > result.txt
