@@ -27,6 +27,7 @@ pic chat                     # a plain line prompt
 pic --model openrouter/deepseek/deepseek-v4-flash --thinking high ask "..."
 pic models                   # models whose provider has a key
 pic sessions                 # conversations in this workspace
+pic skills                   # skills in ~/.pic/skills (and the trusted workspace's); /skill:name runs one
 pic --json ask "..."         # Pi's JSON events on stdout
 ```
 
