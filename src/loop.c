@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "compact.h"
+#include "net.h"
 #include "pic.h"
 
 static int sql_fail(pic_store *s) {
@@ -570,6 +571,23 @@ static int run_pending_effect(pic_store *s, const char *workspace, int exec_seco
     return rc;
 }
 
+/* Inside a transaction: fails the submission, skipping calls that have not
+ * run, each with a result saying so, so the journal stays complete. */
+static int cancel_submission(pic_store *s, sqlite3_int64 submission) {
+    return run_stmt(s,
+                    "INSERT INTO pic_entry(submission_id,kind,body,effect_id) SELECT ?1,'tool_result',"
+                    "'error: cancelled before it ran',f.id FROM pic_effect f JOIN pic_entry e ON e.seq=f.entry_seq"
+                    " WHERE e.submission_id=?1 AND f.state='intent' ORDER BY f.entry_seq, f.ordinal",
+                    "i", submission) != 0 ||
+                   run_stmt(s,
+                            "UPDATE pic_effect SET state='skipped', result='error: cancelled before it ran', is_error=1"
+                            " WHERE state='intent' AND entry_seq IN (SELECT seq FROM pic_entry WHERE submission_id=?)",
+                            "i", submission) != 0 ||
+                   fail_submission(s, submission, "cancelled") != 0
+               ? -1
+               : 0;
+}
+
 /* Fails an admitted submission on request. Calls that have not run are
  * skipped, each with a result saying so, so the journal stays complete. */
 int pic_cancel(pic_store *s, const char *request_key) {
@@ -595,16 +613,7 @@ int pic_cancel(pic_store *s, const char *request_key) {
         (void)snprintf(s->err, sizeof s->err, "no admitted submission with key %s", request_key);
         return -1;
     }
-    if (run_stmt(s,
-                 "INSERT INTO pic_entry(submission_id,kind,body,effect_id) SELECT ?1,'tool_result',"
-                 "'error: cancelled before it ran',f.id FROM pic_effect f JOIN pic_entry e ON e.seq=f.entry_seq"
-                 " WHERE e.submission_id=?1 AND f.state='intent' ORDER BY f.entry_seq, f.ordinal",
-                 "i", submission) != 0 ||
-        run_stmt(s,
-                 "UPDATE pic_effect SET state='skipped', result='error: cancelled before it ran', is_error=1"
-                 " WHERE state='intent' AND entry_seq IN (SELECT seq FROM pic_entry WHERE submission_id=?)",
-                 "i", submission) != 0 ||
-        fail_submission(s, submission, "cancelled") != 0 || pic_commit(s) != 0) {
+    if (cancel_submission(s, submission) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
         return -1;
     }
@@ -892,6 +901,7 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
         if (!err[0]) {
             (void)snprintf(err, sizeof err, "the summary request failed");
         }
+        retryable = retryable || pic_interrupted; /* Ctrl-C: pic_run cancels the request */
         free(usage);
         pic_ev_compaction_end(s, requested ? "manual" : "threshold", NULL, 0, 0, err);
         free(usage2);
@@ -998,6 +1008,16 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
             (void)snprintf(err, sizeof err, "provider failed");
         }
         pic_reply_free(&reply);
+        if (pic_interrupted) { /* Ctrl-C: no retry; pic_run cancels the request */
+            pic_ev_message_error(s, "interrupted", (int)attempts + 1, PIC_GENERATION_ATTEMPTS, 0);
+            if (pic_begin(s) != 0 ||
+                run_stmt(s, "UPDATE pic_generation SET state='failed', error='interrupted' WHERE id=?", "i", generation) != 0 ||
+                pic_commit(s) != 0) {
+                pic_rollback(s);
+                return -1;
+            }
+            return 0;
+        }
         /* Too long for the model: compact once, then try again. */
         if (!retryable && context_overflow(err)) {
             sqlite3_int64 compacted = 0;
@@ -1090,6 +1110,18 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
             request_event(s, submission, 1);
         }
         open = submission;
+        if (pic_interrupted) { /* Ctrl-C: cancel this request, keep the rest for later */
+            pic_interrupted = 0;
+            if (submission) {
+                if (pic_begin(s) != 0 || cancel_submission(s, submission) != 0 || pic_commit(s) != 0) {
+                    pic_rollback(s);
+                    return -1;
+                }
+                request_event(s, submission, 0);
+                (void)snprintf(s->err, sizeof s->err, "cancelled");
+                return -1;
+            }
+        }
         if (submission == 0) {
             if (any_failed) {
                 (void)snprintf(s->err, sizeof s->err, "%s", failure);

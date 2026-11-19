@@ -157,11 +157,15 @@ await "$WS/running"
 kill -INT -"$leader"
 wait "$leader" 2>/dev/null || true
 pic run --script "$T/interrupt.script"
-pic dump | grep -q '^effect 1 .* bash unknown safe=0 ' || fail "interrupt: effect not unknown"
+# The first Ctrl-C cancels the request: the command is aborted and recorded.
+pic dump | grep -q '^effect 1 .* bash done safe=0 ' && pic dump | grep -q '^Command aborted$' ||
+    fail "interrupt: command not recorded as aborted"
+pic dump | grep -q '^submission 1 job-1 failed | .* error=cancelled' || fail "interrupt: request not cancelled"
+pic check > /dev/null || fail "interrupt: integrity"
 touch "$WS/release" # a command that survived would now touch late
 sleep 2
 [ ! -f "$WS/late" ] || fail "interrupt: command outlived a Ctrl-C"
-printf 'PASS: Ctrl-C to the group takes the running command with it\n'
+printf 'PASS: Ctrl-C to the group aborts the running command and cancels the request\n'
 
 # A symlink to a running pic's database is the same database: refused at once.
 printf 'tool exec touch holding; %s\ntext done\n' "$HOLD" > "$T/slower"

@@ -1,5 +1,6 @@
 /* pic command line: ask for work, run it durably, inspect the journal. */
 #include <errno.h>
+#include <signal.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,6 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "net.h"
 #include "pic.h"
 
 /* --context-window: replaces the model's window for automatic compaction (-1: keep). */
@@ -16,6 +18,24 @@ static long context_window = -1;
  * stdout is not a terminal. */
 static int json_events, force_stream;
 static pic_events events;
+
+/* Ctrl-C: the first cancels the running request (pic_run settles it in the
+ * journal), a second exits at once and the journal recovers on the next run. */
+static void on_interrupt(int sig) {
+    if (pic_interrupted) {
+        (void)signal(sig, SIG_DFL);
+        (void)raise(sig);
+    }
+    pic_interrupted = 1;
+}
+
+static void catch_interrupt(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_interrupt; /* no SA_RESTART: blocked waits return */
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGINT, &sa, NULL);
+}
 
 static int usage(void) {
     fputs("usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask [-c | --session ID] TEXT\n"
@@ -105,6 +125,7 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     if (context_window >= 0) {
         provider.context_window = context_window;
     }
+    catch_interrupt();
     rc = pic_run(s, workspace, &provider, exec_seconds);
     provider.free(&provider);
     /* Streamed or sent as events already; otherwise the answer now. */
@@ -123,6 +144,8 @@ int main(int argc, char **argv) {
     struct stat st;
     pic_store s;
     int i = 1, rc = 0;
+    /* A reader that goes away (a closed pipe) does not stop a run. */
+    (void)signal(SIGPIPE, SIG_IGN);
     while (i < argc && (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0)) {
         *(strcmp(argv[i], "--json") == 0 ? &json_events : &force_stream) = 1;
         i++;
@@ -268,6 +291,7 @@ int main(int argc, char **argv) {
                 pic_events_init(&events, stdout, stderr, json_events, !json_events);
                 s.events = &events;
             }
+            catch_interrupt();
             rc = pic_run(&s, workspace, &provider, exec_seconds);
         }
         if (provider.free) {

@@ -21,6 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "net.h"
 #include "pic.h"
 
 #define MAX_LINES 2000
@@ -697,7 +698,7 @@ static char *tail_text(tail_buf *t, char **notice) {
  * first. The result goes back to pic on report_fd: 'O' or 'E', then the text. */
 static void supervise(const char *workspace, const char *command, int seconds, int gate_fd, int report_fd) {
     char go = 0, *out, *notice, *result;
-    int pipefd[2], status = 0, exited = 0, timed_out = 0, output_open = 1, is_error;
+    int pipefd[2], status = 0, exited = 0, timed_out = 0, aborted = 0, output_open = 1, is_error;
     long deadline = now_ms() + (long)seconds * 1000;
     tail_buf *t = calloc(1, sizeof *t);
     const char *shell = access("/bin/bash", X_OK) == 0 ? "/bin/bash" : "/bin/sh";
@@ -761,7 +762,13 @@ static void supervise(const char *workspace, const char *command, int seconds, i
             break;
         }
         if (p[0].revents) {
-            /* pic sends nothing after "go": readable means pic exited. */
+            /* After "go" pic sends only "c" (Ctrl-C: abort the command and report);
+             * otherwise readable means pic exited. */
+            char cmd = 0;
+            if (read(gate_fd, &cmd, 1) == 1 && cmd == 'c') {
+                aborted = 1;
+                break;
+            }
             (void)kill(-child, SIGKILL);
             (void)waitpid(child, &status, 0);
             if (t->spill_fd >= 0) {
@@ -804,10 +811,12 @@ static void supervise(const char *workspace, const char *command, int seconds, i
     if (!notice && t->spill_fd >= 0) {
         unlink(t->spill); /* nothing was cut: the full output is all here */
     }
-    is_error = timed_out || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+    is_error = aborted || timed_out || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
     {
         char status_line[96] = "";
-        if (timed_out) {
+        if (aborted) {
+            (void)snprintf(status_line, sizeof status_line, "\n\nCommand aborted");
+        } else if (timed_out) {
             (void)snprintf(status_line, sizeof status_line, "\n\nCommand timed out after %d seconds", seconds);
         } else if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
             (void)snprintf(status_line, sizeof status_line, "\n\nCommand exited with code %d", WEXITSTATUS(status));
@@ -885,8 +894,17 @@ static char *tool_bash(const char *workspace, const char *command, int seconds, 
         }
         return fail(is_error, "error: cannot release command");
     }
-    for (;;) {
-        ssize_t n = read(report[0], buf + used, cap - used);
+    for (int told = 0;;) {
+        struct pollfd p = {report[0], POLLIN, 0};
+        ssize_t n;
+        /* Ctrl-C: the supervisor kills the command and still reports. */
+        if (pic_interrupted && !told) {
+            told = write_all(gate[1], "c", 1) == 0;
+        }
+        if (poll(&p, 1, 200) == 0 || (p.revents == 0)) {
+            continue;
+        }
+        n = read(report[0], buf + used, cap - used);
         if (n < 0 && errno == EINTR) {
             continue;
         }
