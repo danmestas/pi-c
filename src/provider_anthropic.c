@@ -96,7 +96,52 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     return sqlite3_str_finish(out);
 }
 
-static char *build_body(pic_store *s, const state *st, int64_t submission, const char *messages) {
+/* Pi's thinking budgets (simple-options.ts); xhigh and max take high's. */
+static long thinking_budget(const char *level) {
+    return strcmp(level, "minimal") == 0 ? 1024 : strcmp(level, "low") == 0 ? 2048 : strcmp(level, "medium") == 0 ? 8192 : 16384;
+}
+
+/* Pi's mapThinkingLevelToEffort for adaptive-thinking models. */
+static const char *adaptive_effort(const pic_model *m, const char *level) {
+    const char *mapped = NULL;
+    if (pic_model_thinking_map(m, level, &mapped) == 2) {
+        return mapped;
+    }
+    return strcmp(level, "minimal") == 0 || strcmp(level, "low") == 0 ? "low" : strcmp(level, "medium") == 0 ? "medium" : "high";
+}
+
+/* The thinking and output_config members of a request at LEVEL, as JSON
+ * (empty when none) and the max_tokens to send, as Pi's streamSimple does:
+ * off sends thinking disabled for a reasoning model that may be off, adaptive
+ * models an effort, others a token budget inside max_tokens. */
+static long thinking_request(const pic_model *m, const char *level, char *thinking, size_t tcap, char *config, size_t ccap) {
+    long max_tokens = m->max_tokens < MAX_TOKENS ? m->max_tokens : MAX_TOKENS;
+    thinking[0] = config[0] = '\0';
+    if (!m->reasoning) {
+        return max_tokens;
+    }
+    if (strcmp(level, "off") == 0) {
+        if (pic_model_thinking_map(m, "off", NULL) != 1) {
+            (void)snprintf(thinking, tcap, "{\"type\":\"disabled\"}");
+        }
+    } else if (m->compat.force_adaptive_thinking) {
+        (void)snprintf(thinking, tcap, "{\"type\":\"adaptive\",\"display\":\"summarized\"}");
+        (void)snprintf(config, ccap, "{\"effort\":\"%s\"}", adaptive_effort(m, level));
+    } else {
+        long budget = thinking_budget(level);
+        max_tokens = max_tokens + budget < m->max_tokens ? max_tokens + budget : m->max_tokens;
+        if (budget > max_tokens - 1024) { /* leave 1024 tokens for the answer */
+            budget = max_tokens > 1024 ? max_tokens - 1024 : 0;
+        }
+        (void)snprintf(thinking, tcap, "{\"type\":\"enabled\",\"budget_tokens\":%ld,\"display\":\"summarized\"}",
+                       budget ? budget : 1024);
+    }
+    return max_tokens;
+}
+
+static char *build_body(pic_store *s, const state *st, const char *level, int64_t submission, const char *messages) {
+    char thinking[128], config[64];
+    long max_tokens = thinking_request(&st->model, level, thinking, sizeof thinking, config, sizeof config);
     sqlite3_stmt *q = NULL;
     char *body = NULL, *system_prompt = pic_session_text(s, submission, "system_prompt"),
          *tools = pic_session_text(s, submission, "tools");
@@ -106,18 +151,21 @@ static char *build_body(pic_store *s, const state *st, int64_t submission, const
         return NULL;
     }
     if (sqlite3_prepare_v2(s->db,
-                           "SELECT json_object('model',?1,'max_tokens',?2,'stream',json('true'),'system',?3,"
-                           "'tools',json(?4),'messages',json(?5))",
+                           "SELECT json_patch(json_object('model',?1,'max_tokens',?2,'stream',json('true'),'system',?3,"
+                           "'tools',json(?4),'messages',json(?5)),"
+                           " json_object('thinking',json(nullif(?6,'')),'output_config',json(nullif(?7,''))))",
                            -1, &q, NULL) != SQLITE_OK) {
         free(system_prompt);
         free(tools);
         return NULL;
     }
     sqlite3_bind_text(q, 1, st->model.id, -1, SQLITE_STATIC);
-    sqlite3_bind_int64(q, 2, st->model.max_tokens < MAX_TOKENS ? st->model.max_tokens : MAX_TOKENS);
+    sqlite3_bind_int64(q, 2, max_tokens);
     sqlite3_bind_text(q, 3, system_prompt, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 4, tools, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 5, messages, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 6, thinking, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 7, config, -1, SQLITE_STATIC);
     if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
         body = pic_strdup((const char *)sqlite3_column_text(q, 0));
     }
@@ -188,7 +236,7 @@ static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, in
     d.db = s->db;
     d.stream = s;
     messages = build_messages(s, st, submission, err, errcap);
-    body = messages ? build_body(s, st, submission, messages) : NULL;
+    body = messages ? build_body(s, st, p->thinking, submission, messages) : NULL;
     sqlite3_free(messages);
     if (!body) {
         if (!err[0]) {

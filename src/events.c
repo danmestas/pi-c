@@ -64,7 +64,7 @@ static void turn_end(pic_events *e) {
 }
 
 void pic_ev_agent_start(pic_store *s, const char *request_key, const char *text, const char *conversation,
-                        const char *model, long context_window) {
+                        const char *model, long context_window, const char *thinking) {
     pic_events *e = s->events;
     if (!e) {
         return;
@@ -79,7 +79,12 @@ void pic_ev_agent_start(pic_store *s, const char *request_key, const char *text,
     js(e->out, conversation);
     fputs(",\"model\":", e->out);
     js(e->out, model);
-    fprintf(e->out, ",\"contextWindow\":%ld}", context_window);
+    fprintf(e->out, ",\"contextWindow\":%ld", context_window);
+    if (thinking && *thinking) {
+        fputs(",\"thinkingLevel\":", e->out);
+        js(e->out, thinking);
+    }
+    fputc('}', e->out);
     line_end(e);
     for (int i = 0; i < 2; i++) {
         fputs(i ? "{\"type\":\"message_end\"" : "{\"type\":\"message_start\"", e->out);

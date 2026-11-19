@@ -1129,7 +1129,7 @@ static void request_event(pic_store *s, const pic_provider *provider, sqlite3_in
         const char *key = (const char *)sqlite3_column_text(q, 0);
         if (start) {
             pic_ev_agent_start(s, key, (const char *)sqlite3_column_text(q, 1), (const char *)sqlite3_column_text(q, 4),
-                               provider->model, provider->context_window);
+                               provider->model, provider->context_window, provider->thinking);
         } else {
             pic_ev_agent_end(s, key, (const char *)sqlite3_column_text(q, 2), (const char *)sqlite3_column_text(q, 3));
         }

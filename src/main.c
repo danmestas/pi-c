@@ -19,6 +19,8 @@
 
 /* --context-window: replaces the model's window for automatic compaction (-1: keep). */
 static long context_window = -1;
+/* --thinking: the thinking level asked for on the command line (NULL: the settings). */
+static const char *thinking_opt;
 /* --json: Pi-style events on stdout; --stream: stream reply text even when
  * stdout is not a terminal. */
 static int json_events, force_stream;
@@ -49,7 +51,7 @@ static void catch_interrupt(void) {
 
 static int usage(void);
 
-/* ~/.pic/settings.json's KEY (malloc'd), or NULL. */
+/* ~/.pic/settings.json's KEY, a plain name taken literally (malloc'd), or NULL. */
 static char *setting(const char *key) {
     const char *home = getenv("HOME");
     char path[PATH_MAX], *text = NULL, *out = NULL;
@@ -69,7 +71,7 @@ static char *setting(const char *key) {
     }
     fclose(f);
     if (text && sqlite3_open(":memory:", &db) == SQLITE_OK &&
-        sqlite3_prepare_v2(db, "SELECT json_extract(?1, '$.' || ?2) WHERE json_valid(?1)", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_prepare_v2(db, "SELECT json_extract(?1, '$.\"' || ?2 || '\"') WHERE json_valid(?1)", -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, text, -1, SQLITE_STATIC);
         sqlite3_bind_text(q, 2, key, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
@@ -104,7 +106,7 @@ static int set_setting(const char *key, const char *value) {
         fclose(f);
     }
     if (sqlite3_open(":memory:", &db) == SQLITE_OK &&
-        sqlite3_prepare_v2(db, "SELECT json_set(CASE WHEN json_valid(?1) THEN ?1 ELSE '{}' END, '$.' || ?2, ?3)", -1, &q, NULL) ==
+        sqlite3_prepare_v2(db, "SELECT json_set(CASE WHEN json_valid(?1) THEN ?1 ELSE '{}' END, '$.\"' || ?2 || '\"', ?3)", -1, &q, NULL) ==
             SQLITE_OK) {
         sqlite3_bind_text(q, 1, text ? text : "{}", -1, SQLITE_STATIC);
         sqlite3_bind_text(q, 2, key, -1, SQLITE_STATIC);
@@ -120,6 +122,14 @@ static int set_setting(const char *key, const char *value) {
     return rc;
 }
 
+static void level_names(char *out, size_t cap, const char *const *names, int n) {
+    size_t used = 0;
+    out[0] = '\0';
+    for (int i = 0; i < n && used < cap; i++) {
+        used += (size_t)snprintf(out + used, cap - used, "%s%s", i ? ", " : "", names[i]);
+    }
+}
+
 typedef struct {
     sqlite3_stmt *q;
     int json, all, available;
@@ -128,6 +138,7 @@ typedef struct {
 
 static int list_model(void *ctx, const char *provider, const char *json) {
     listing *l = ctx;
+    char levels[96];
     if (strcmp(provider, l->provider) != 0) {
         (void)snprintf(l->provider, sizeof l->provider, "%s", provider);
         l->available = pic_model_available(provider);
@@ -138,6 +149,8 @@ static int list_model(void *ctx, const char *provider, const char *json) {
     sqlite3_bind_text(l->q, 1, json, -1, SQLITE_STATIC);
     sqlite3_bind_text(l->q, 2, provider, -1, SQLITE_STATIC);
     sqlite3_bind_int(l->q, 3, l->available);
+    pic_model_thinking_json(json, levels, sizeof levels);
+    sqlite3_bind_text(l->q, 4, levels, -1, SQLITE_STATIC);
     if (sqlite3_step(l->q) == SQLITE_ROW) {
         printf("%s\n", (const char *)sqlite3_column_text(l->q, l->json ? 0 : 1));
     }
@@ -172,6 +185,19 @@ static int models_command(int argc, char **argv) {
             }
             printf("default model: %s\n", argv[i + 1]);
             return 0;
+        } else if (strcmp(argv[i], "--thinking-default") == 0 && i + 1 < argc) {
+            if (pic_thinking_index(argv[i + 1]) < 0) {
+                char list[128];
+                level_names(list, sizeof list, pic_thinking_names, PIC_THINKING_LEVELS);
+                fprintf(stderr, "pic: unknown thinking level %s (%s)\n", argv[i + 1], list);
+                return 1;
+            }
+            if (set_setting("defaultThinkingLevel", argv[i + 1]) != 0) {
+                fprintf(stderr, "pic: cannot write ~/.pic/settings.json\n");
+                return 1;
+            }
+            printf("default thinking level: %s\n", argv[i + 1]);
+            return 0;
         } else {
             return usage();
         }
@@ -187,7 +213,7 @@ static int models_command(int argc, char **argv) {
                            "SELECT json_object('model', ?2 || '/' || json_extract(?1, '$.id'), 'provider', ?2,"
                            " 'id', json_extract(?1, '$.id'), 'name', coalesce(json_extract(?1, '$.name'), json_extract(?1, '$.id')),"
                            " 'contextWindow', json_extract(?1, '$.contextWindow'),"
-                           " 'reasoning', json(iif(json_extract(?1, '$.reasoning'), 'true', 'false')),"
+                           " 'reasoning', json(iif(json_extract(?1, '$.reasoning'), 'true', 'false')), 'thinkingLevels', json(?4),"
                            " 'available', json(iif(?3, 'true', 'false'))),"
                            " printf('%-48s %s', ?2 || '/' || json_extract(?1, '$.id'),"
                            "   coalesce(json_extract(?1, '$.name'), '') || CASE WHEN ?3 THEN '' ELSE '  (no key)' END)",
@@ -231,7 +257,7 @@ static int usage(void) {
           "       pic [options] [tui [-c | --session ID]]   the terminal interface (plain pic in a terminal);\n"
           "           -c continues the latest conversation (the first in pic sessions), --session that one\n"
           "       pic [options] chat [-c | --session ID]   a plain line prompt for one conversation\n"
-          "       pic [options] models [--json] [--all] [--refresh] | models --default NAME\n"
+          "       pic [options] models [--json] [--all] [--refresh] | models --default NAME | models --thinking-default LEVEL\n"
           "           models from Pi's catalog (and models.json) whose provider has a key; --all every one\n"
           "       pic [options] sessions [--json] | log [--json] [ID] | name ID NAME | fork ID [--at ENTRY]\n"
           "       pic [options] compact [ID [INSTRUCTIONS]]   summarize the conversation before its next request\n"
@@ -243,6 +269,8 @@ static int usage(void) {
           "       pic [options] run --provider anthropic [--api-url URL]\n"
           "       pic [options] dump | check | result CALL_ID\n"
           "options: --workspace DIR  --db PATH  --model MODEL  --exec-timeout SECONDS (bash default, 600)\n"
+          "         --thinking LEVEL (off, minimal, low, medium, high, xhigh, max; the model's supported ones;\n"
+          "           default: settings thinkingLevel:MODEL / defaultThinkingLevel, else medium)\n"
           "         --json (events on stdout, as Pi's JSON mode)  --stream (stream the reply even when piped)\n"
           "         --context-window TOKENS (compact past this minus 16384; default: the model's, 0 never)\n",
           stderr);
@@ -282,15 +310,50 @@ static int print_result(pic_store *s, const char *id) {
     return rc;
 }
 
+/* The thinking level for model M, as Pi picks it: --thinking (an unsupported
+ * level is an error naming the supported ones), else the model's saved level
+ * (setting thinkingLevel:provider/id), else defaultThinkingLevel,
+ * else medium; a saved level the model does not take is clamped. */
+static int thinking_level(const pic_model *m, char *out, size_t cap, char *err, size_t errcap) {
+    const char *levels[PIC_THINKING_LEVELS];
+    char key[320], list[128], *saved = NULL;
+    int n = pic_model_thinking_levels(m, levels);
+    if (thinking_opt) {
+        int ok = 0;
+        for (int i = 0; i < n; i++) {
+            ok |= strcmp(levels[i], thinking_opt) == 0;
+        }
+        if (!ok) {
+            level_names(list, sizeof list, levels, n);
+            (void)snprintf(err, errcap, "thinking level %s is not supported by %s/%s (supported: %s)", thinking_opt,
+                           m->provider, m->id, list);
+            return -1;
+        }
+        (void)snprintf(out, cap, "%s", thinking_opt);
+        return 0;
+    }
+    if (snprintf(key, sizeof key, "thinkingLevel:%s/%s", m->provider, m->id) < (int)sizeof key) {
+        saved = setting(key);
+    }
+    if (pic_thinking_index(saved) < 0) {
+        free(saved);
+        saved = setting("defaultThinkingLevel");
+    }
+    (void)snprintf(out, cap, "%s", pic_model_thinking_clamp(m, pic_thinking_index(saved) >= 0 ? saved : "medium"));
+    free(saved);
+    return 0;
+}
+
 /* A provider for a model name ("provider/model") from the registry; url,
  * when not NULL, replaces the model's endpoint. */
 static int model_provider(pic_provider *p, const char *name, const char *url, const char *workspace, char *err,
                           size_t errcap) {
     pic_model m;
-    if (pic_model_resolve(name, &m, err, errcap) != 0) {
+    char level[16];
+    if (pic_model_resolve(name, &m, err, errcap) != 0 || thinking_level(&m, level, sizeof level, err, errcap) != 0) {
         return -1;
     }
-    return pic_provider_for_model(p, &m, url, workspace, err, errcap);
+    return pic_provider_for_model(p, &m, level, url, workspace, err, errcap);
 }
 
 /* submit under a fresh key, run with the model's provider, print the answer. */
@@ -556,6 +619,14 @@ int main(int argc, char **argv) {
             workspace = argv[i + 1];
         } else if (strcmp(argv[i], "--model") == 0) {
             model = argv[i + 1];
+        } else if (strcmp(argv[i], "--thinking") == 0) {
+            if (pic_thinking_index(argv[i + 1]) < 0) {
+                char list[128];
+                level_names(list, sizeof list, pic_thinking_names, PIC_THINKING_LEVELS);
+                fprintf(stderr, "pic: unknown thinking level %s (%s)\n", argv[i + 1], list);
+                return 2;
+            }
+            thinking_opt = argv[i + 1];
         } else if (strcmp(argv[i], "--context-window") == 0) {
             char *end = NULL;
             long v = strtol(argv[i + 1], &end, 10);

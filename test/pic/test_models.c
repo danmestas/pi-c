@@ -101,6 +101,24 @@ int main(void) {
     write_file(path, "{not json");
     refused("local/x", "not valid JSON");
     remove(path);
+    /* Pi's getSupportedThinkingLevels and clampThinkingLevel. */
+    {
+        const char *lv[PIC_THINKING_LEVELS];
+        setenv("PIC_MODELS_FILE", "/nonexistent/models.json", 1);
+        m = resolve("anthropic/claude-fable-5-2"); /* off null, xhigh and max mapped */
+        assert(m.compat.force_adaptive_thinking && pic_model_thinking_levels(&m, lv) == 6);
+        assert(strcmp(lv[0], "minimal") == 0 && strcmp(lv[5], "max") == 0);
+        assert(strcmp(pic_model_thinking_clamp(&m, "off"), "minimal") == 0);
+        assert(strcmp(pic_model_thinking_clamp(&m, "medium"), "medium") == 0);
+        m = resolve("anthropic/claude-haiku-4-5"); /* no map: no xhigh or max */
+        assert(!m.compat.force_adaptive_thinking && pic_model_thinking_levels(&m, lv) == 5);
+        assert(strcmp(pic_model_thinking_clamp(&m, "max"), "high") == 0);
+        m = resolve("deepseek/deepseek-v4-pro"); /* minimal..medium null: medium goes up to high */
+        assert(strcmp(pic_model_thinking_clamp(&m, "medium"), "high") == 0);
+        assert(strcmp(pic_model_thinking_clamp(&m, "xhigh"), "max") == 0);
+        m = resolve("openai/not-a-reasoner");
+        assert(pic_model_thinking_levels(&m, lv) == 1 && strcmp(pic_model_thinking_clamp(&m, "high"), "off") == 0);
+    }
     puts("models: all cases pass");
     return 0;
 }

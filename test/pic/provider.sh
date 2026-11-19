@@ -25,7 +25,11 @@ expect_crash() {
     [ "$rc" = 77 ] || fail "expected a crash at $point, got exit $rc"
 }
 
+# Settings and the model catalog come from here, never the real ~/.pic.
+mkdir "$T/home"
+export HOME="$T/home" PIC_MODEL_CATALOG=offline
 SENTINEL="pic-sentinel-key-$$-7f3a9c"
+export DEEPSEEK_API_KEY="pic-sentinel-key-$$-7f3a9c"
 export ANTHROPIC_API_KEY="$SENTINEL" OPENROUTER_API_KEY="$SENTINEL" OPENAI_API_KEY="$SENTINEL"
 
 serve() { # serve NAME SPEC...: start a fake server for the next case
@@ -344,6 +348,109 @@ if [ "$FAULTS" = yes ]; then
     pic check > /dev/null || fail "responses cross: integrity"
     printf 'PASS: a conversation moves between Anthropic and Responses both ways\n'
 fi
+
+# ---- Thinking levels (Pi's streamSimple and the adapters' thinking options)
+printf '{"providers":{"anthropic":{"modelOverrides":{"test-budget":{"reasoning":true,"maxTokens":100000}}},"openrouter":{"modelOverrides":{"test/reasoner":{"reasoning":true}}},"openai":{"modelOverrides":{"test-reasoner":{"reasoning":true}}}}}' > "$T/models.json"
+export PIC_MODELS_FILE="$T/models.json"
+think() { # think NAME STREAM MODEL [pic options]: one request; the log is in $LOG
+    name=$1 stream=$2 model=$3
+    shift 3
+    case_ "think-$name" "sse:$stream"
+    pic "$@" run --model "$model" --api-url "$URL" 2>> "$T/stderr" || fail "thinking $name: run failed"
+}
+has() { grep -q "$2" "$LOG/1.req" || fail "thinking $1: missing $2"; }
+lacks() { if grep -q "$2" "$LOG/1.req"; then fail "thinking $1: unexpected $2"; fi; }
+
+# Adaptive models (forceAdaptiveThinking): thinking adaptive plus an effort.
+think adaptive-default "$STREAMS/text.sse" anthropic/claude-opus-5-5
+has adaptive-default '"thinking":{"type":"adaptive","display":"summarized"}'
+has adaptive-default '"output_config":{"effort":"medium"}'
+has adaptive-default '"max_tokens":64000'
+lacks adaptive-default '"budget_tokens"'
+think adaptive-high "$STREAMS/text.sse" anthropic/claude-opus-5-5 --thinking high
+has adaptive-high '"thinking":{"type":"adaptive","display":"summarized"}'
+has adaptive-high '"output_config":{"effort":"high"}'
+think adaptive-xhigh "$STREAMS/text.sse" anthropic/claude-fable-5-2 --thinking xhigh
+has adaptive-xhigh '"output_config":{"effort":"xhigh"}'
+printf 'PASS: thinking: adaptive models send adaptive thinking and an effort\n'
+
+# Budget models: a token budget inside max_tokens; off is thinking disabled.
+think budget-low "$STREAMS/text.sse" anthropic/claude-haiku-4-5 --thinking low
+has budget-low '"thinking":{"type":"enabled","budget_tokens":2048,"display":"summarized"}'
+has budget-low '"max_tokens":64000'
+lacks budget-low '"output_config"'
+think budget-default "$STREAMS/text.sse" anthropic/claude-haiku-4-5
+has budget-default '"budget_tokens":8192'
+think budget-xhigh "$STREAMS/text.sse" anthropic/claude-haiku-4-5 --thinking high
+has budget-xhigh '"budget_tokens":16384'
+think budget-raised "$STREAMS/text.sse" anthropic/test-budget --thinking low
+has budget-raised '"max_tokens":66048'
+has budget-raised '"budget_tokens":2048'
+think budget-off "$STREAMS/text.sse" anthropic/claude-haiku-4-5 --thinking off
+has budget-off '"thinking":{"type":"disabled"}'
+lacks budget-off '"budget_tokens"'
+think plain "$STREAMS/text.sse" anthropic/test-model
+lacks plain '"thinking"'
+printf 'PASS: thinking: budget models get a budget in max_tokens; off disables; plain models send none\n'
+
+# Unsupported levels are refused with the supported ones; none is sent.
+case_ think-refused "sse:$STREAMS/text.sse"
+if pic --thinking xhigh run --model anthropic/claude-haiku-4-5 --api-url "$URL" 2> "$T/refused.err"; then fail "thinking: unsupported level accepted"; fi
+grep -q 'supported: off, minimal, low, medium, high)' "$T/refused.err" || fail "thinking refused: $(cat "$T/refused.err")"
+if pic --thinking low run --model anthropic/test-model --api-url "$URL" 2> "$T/refused.err"; then fail "thinking: level accepted for a model without reasoning"; fi
+grep -q 'supported: off)' "$T/refused.err" || fail "thinking refused (plain): $(cat "$T/refused.err")"
+if pic --thinking loud run --model anthropic/test-model --api-url "$URL" 2> "$T/refused.err"; then fail "thinking: unknown level accepted"; fi
+grep -q 'unknown thinking level loud (off, minimal, low, medium, high, xhigh, max)' "$T/refused.err" || fail "thinking unknown: $(cat "$T/refused.err")"
+[ "$(requests)" = 0 ] || fail "thinking refused: a request was sent"
+printf 'PASS: thinking: an unsupported level is refused with the supported list\n'
+
+# Chat Completions by thinkingFormat.
+think chat-openrouter "$CHAT/text.sse" openrouter/test/reasoner
+has chat-openrouter '"reasoning":{"effort":"medium"}'
+lacks chat-openrouter '"reasoning_effort"'
+think chat-openrouter-off "$CHAT/text.sse" openrouter/test/reasoner --thinking off
+has chat-openrouter-off '"reasoning":{"effort":"none"}'
+think chat-deepseek "$CHAT/text.sse" deepseek/deepseek-v4-pro
+has chat-deepseek '"thinking":{"type":"enabled"}'
+has chat-deepseek '"reasoning_effort":"high"' # medium is not offered: clamped up
+think chat-deepseek-max "$CHAT/text.sse" deepseek/deepseek-v4-pro --thinking max
+has chat-deepseek-max '"reasoning_effort":"max"'
+think chat-deepseek-off "$CHAT/text.sse" deepseek/deepseek-v4-pro --thinking off
+has chat-deepseek-off '"thinking":{"type":"disabled"}'
+lacks chat-deepseek-off '"reasoning_effort"'
+printf 'PASS: thinking: chat formats send reasoning, thinking and reasoning_effort as Pi does\n'
+
+# Responses: reasoning.effort.
+think resp-default "$RESP/reasoning_text.sse" openai/test-reasoner
+has resp-default '"reasoning":{"effort":"medium","summary":"auto"}'
+think resp-high "$RESP/reasoning_text.sse" openai/test-reasoner --thinking high
+has resp-high '"reasoning":{"effort":"high","summary":"auto"}'
+think resp-off "$RESP/reasoning_text.sse" openai/test-reasoner --thinking off
+has resp-off '"reasoning":{"effort":"none"}'
+lacks resp-off '"include"'
+printf 'PASS: thinking: responses send reasoning.effort\n'
+
+# Settings: the model's saved level, then the default, clamped to the model.
+mkdir -p "$HOME/.pic"
+printf '{"defaultThinkingLevel":"high","thinkingLevel:anthropic/claude-haiku-4-5":"low"}' > "$HOME/.pic/settings.json"
+think set-model "$STREAMS/text.sse" anthropic/claude-haiku-4-5
+has set-model '"budget_tokens":2048'
+think set-default "$STREAMS/text.sse" anthropic/claude-opus-5-5
+has set-default '"output_config":{"effort":"high"}'
+think set-flag "$STREAMS/text.sse" anthropic/claude-haiku-4-5 --thinking medium
+has set-flag '"budget_tokens":8192'
+printf '{"defaultThinkingLevel":"off"}' > "$HOME/.pic/settings.json"
+think set-clamp "$STREAMS/text.sse" anthropic/claude-opus-5-5
+has set-clamp '"output_config":{"effort":"low"}' # off is not offered: the next level up
+rm "$HOME/.pic/settings.json"
+printf 'PASS: thinking: settings supply the level, clamped to the model, and --thinking wins\n'
+
+# The level in effect is in agent_start.
+case_ think-event "sse:$STREAMS/text.sse"
+pic --json --thinking high run --model anthropic/claude-opus-5-5 --api-url "$URL" > "$T/ev" 2>> "$T/stderr" || fail "thinking event: run failed"
+grep -q '"type":"agent_start",.*"thinkingLevel":"high"}' "$T/ev" || fail "thinking event: $(head -1 "$T/ev")"
+printf 'PASS: thinking: agent_start carries the level\n'
+
 unset PIC_MODELS_FILE
 
 # The key went to the server and nowhere else: not the database, its WAL, or

@@ -29,10 +29,11 @@ typedef struct pic_events {
 void pic_events_init(pic_events *e, FILE *out, FILE *notes, int json, int stream);
 
 struct pic_store;
-/* conversation, model ("provider/model") and context_window (tokens, 0
- * unknown) are pic's additions to Pi's event, for clients. */
+/* conversation, model ("provider/model"), context_window (tokens, 0
+ * unknown) and thinking (the level in effect, "" when none) are pic's
+ * additions to Pi's event, for clients. */
 void pic_ev_agent_start(struct pic_store *s, const char *request_key, const char *text, const char *conversation,
-                        const char *model, long context_window);
+                        const char *model, long context_window, const char *thinking);
 void pic_ev_agent_end(struct pic_store *s, const char *request_key, const char *status, const char *error);
 void pic_ev_turn_start(struct pic_store *s);
 /* A reply's text or thinking as it streams (decoders call it). */

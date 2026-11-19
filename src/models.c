@@ -46,6 +46,8 @@ static const struct {
     {"anthropic", "claude-haiku-4-5", 200000, 64000, 1},
 };
 
+const char *const pic_thinking_names[PIC_THINKING_LEVELS] = {"off", "minimal", "low", "medium", "high", "xhigh", "max"};
+
 static void copy(char *dst, size_t cap, const char *src) { (void)snprintf(dst, cap, "%s", src ? src : ""); }
 
 const char *pic_api_name(pic_api api) {
@@ -203,6 +205,9 @@ static void apply_compat(sqlite3 *db, const char *compat, pic_compat *c) {
     if (number(db, compat, "$.requiresReasoningContentOnAssistantMessages", &v)) {
         c->requires_reasoning_content = (int)v;
     }
+    if (number(db, compat, "$.forceAdaptiveThinking", &v)) {
+        c->force_adaptive_thinking = (int)v;
+    }
     if ((s = field(db, compat, "$.maxTokensField"))) {
         c->max_tokens_field_legacy = strcmp(s, "max_tokens") == 0;
         free(s);
@@ -210,6 +215,126 @@ static void apply_compat(sqlite3 *db, const char *compat, pic_compat *c) {
     if ((s = field(db, compat, "$.thinkingFormat"))) {
         copy(c->thinking_format, sizeof c->thinking_format, s);
         free(s);
+    }
+}
+
+int pic_thinking_index(const char *level) {
+    for (int i = 0; level && i < PIC_THINKING_LEVELS; i++) {
+        if (strcmp(level, pic_thinking_names[i]) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Lays an object's thinkingLevelMap over the model's, level by level. */
+static void apply_thinking_map(sqlite3 *db, const char *obj, pic_model *m) {
+    sqlite3_stmt *q = NULL;
+    if (!obj || sqlite3_prepare_v2(db, "SELECT key, type, value FROM json_each(?1, '$.thinkingLevelMap')"
+                                       " WHERE json_valid(?1) AND json_type(?1, '$.thinkingLevelMap') = 'object'",
+                                   -1, &q, NULL) != SQLITE_OK) {
+        return;
+    }
+    sqlite3_bind_text(q, 1, obj, -1, SQLITE_STATIC);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        int i = pic_thinking_index((const char *)sqlite3_column_text(q, 0));
+        const char *type = (const char *)sqlite3_column_text(q, 1);
+        if (i < 0) {
+            continue;
+        }
+        if (strcmp(type, "null") == 0) {
+            m->thinking_map.state[i] = 1;
+        } else if (strcmp(type, "text") == 0) {
+            m->thinking_map.state[i] = 2;
+            copy(m->thinking_map.value[i], sizeof m->thinking_map.value[i], (const char *)sqlite3_column_text(q, 2));
+        }
+    }
+    sqlite3_finalize(q);
+}
+
+int pic_model_thinking_map(const pic_model *m, const char *level, const char **value) {
+    int i = pic_thinking_index(level);
+    if (i < 0 || m->thinking_map.state[i] == 0) {
+        return 0;
+    }
+    if (m->thinking_map.state[i] == 2 && value) {
+        *value = m->thinking_map.value[i];
+    }
+    return m->thinking_map.state[i];
+}
+
+static int thinking_supported(const pic_model *m, int i) {
+    int state = m->thinking_map.state[i];
+    if (!m->reasoning) {
+        return i == 0;
+    }
+    if (state == 1) {
+        return 0;
+    }
+    return i < 5 || state != 0;
+}
+
+int pic_model_thinking_levels(const pic_model *m, const char *out[PIC_THINKING_LEVELS]) {
+    int n = 0;
+    for (int i = 0; i < PIC_THINKING_LEVELS; i++) {
+        if (thinking_supported(m, i)) {
+            out[n++] = pic_thinking_names[i];
+        }
+    }
+    return n;
+}
+
+const char *pic_model_thinking_clamp(const pic_model *m, const char *level) {
+    int want = pic_thinking_index(level), first = -1;
+    for (int i = 0; i < PIC_THINKING_LEVELS; i++) {
+        if (thinking_supported(m, i)) {
+            first = first < 0 ? i : first;
+            if (i == want) {
+                return pic_thinking_names[i];
+            }
+        }
+    }
+    if (want < 0) {
+        return pic_thinking_names[first < 0 ? 0 : first];
+    }
+    for (int i = want; i < PIC_THINKING_LEVELS; i++) {
+        if (thinking_supported(m, i)) {
+            return pic_thinking_names[i];
+        }
+    }
+    for (int i = want - 1; i >= 0; i--) {
+        if (thinking_supported(m, i)) {
+            return pic_thinking_names[i];
+        }
+    }
+    return pic_thinking_names[first < 0 ? 0 : first];
+}
+
+const char *pic_model_thinking_effort(const pic_model *m, const char *level) {
+    const char *mapped = NULL;
+    return pic_model_thinking_map(m, level, &mapped) == 2 ? mapped : level;
+}
+
+void pic_model_thinking_json(const char *model_json, char *out, size_t cap) {
+    pic_model m;
+    sqlite3 *db = NULL;
+    const char *levels[PIC_THINKING_LEVELS];
+    long v;
+    size_t used = 0;
+    int n;
+    memset(&m, 0, sizeof m);
+    if (sqlite3_open(":memory:", &db) == SQLITE_OK) {
+        m.reasoning = number(db, model_json, "$.reasoning", &v) && v;
+        apply_thinking_map(db, model_json, &m);
+    }
+    sqlite3_close(db);
+    n = pic_model_thinking_levels(&m, levels);
+    used += (size_t)snprintf(out, cap, "[");
+    for (int i = 0; i < n && used < cap; i++) {
+        used += (size_t)snprintf(out + used, cap - used, "%s\"%s\"", i ? "," : "", levels[i]);
+    }
+    if (used < cap) {
+        (void)snprintf(out + used, cap - used, "]");
     }
 }
 
@@ -386,6 +511,7 @@ int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap
         if (number(db, obj, "$.maxTokens", &v) && v > 0) {
             out->max_tokens = v;
         }
+        apply_thinking_map(db, obj, out);
         if ((s = sql_text(db, "SELECT json_extract(?1, '$.headers')", obj, NULL, NULL))) {
             apply_headers(db, s, out);
             free(s);

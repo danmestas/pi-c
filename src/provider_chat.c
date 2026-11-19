@@ -8,7 +8,6 @@
 #include "openai_chat.h"
 #include "provider_http.h"
 
-#define REASONING_EFFORT "medium" /* Pi's default thinking level */
 
 typedef struct {
     pic_model model;
@@ -98,12 +97,15 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     return sqlite3_str_finish(out);
 }
 
-static char *build_body(pic_store *s, const state *st, const char *messages, const char *tools) {
+/* The thinking fields by Pi's thinkingFormat, for a request at LEVEL. */
+static char *build_body(pic_store *s, const state *st, const char *level, const char *messages, const char *tools) {
     const pic_compat *c = &st->model.compat;
     sqlite3_stmt *q = NULL;
     char *body = NULL;
     const char *fmt = c->thinking_format;
-    int reasoning = st->model.reasoning;
+    int reasoning = st->model.reasoning, on = strcmp(level, "off") != 0;
+    const char *off_value = NULL;
+    int off_state = pic_model_thinking_map(&st->model, "off", &off_value);
     if (sqlite3_prepare_v2(
             s->db,
             "SELECT json_patch(json_object('model',?1,'messages',json(?2),'stream',json('true'),"
@@ -112,10 +114,16 @@ static char *build_body(pic_store *s, const state *st, const char *messages, con
             "    'parameters',json(json_extract(value,'$.input_schema'))))) FROM json_each(?3)))),"
             " json_object('stream_options',CASE WHEN ?4 THEN json_object('include_usage',json('true')) END,"
             "  'store',CASE WHEN ?5 THEN json('false') END,"
-            "  'reasoning_effort',CASE WHEN ?6 AND ?7 = 'openai' AND ?8 THEN ?9 END,"
-            "  'reasoning',CASE WHEN ?6 AND ?7 = 'openrouter' THEN json_object('effort',?9) END,"
-            "  'thinking',CASE WHEN ?6 AND ?7 IN ('deepseek','zai') THEN json_object('type','enabled') END,"
-            "  'enable_thinking',CASE WHEN ?6 AND ?7 = 'qwen' THEN json('true') END))",
+            "  'reasoning_effort',CASE WHEN ?6 AND ?8 AND ?10 AND ?7 IN ('openai','zai','qwen','deepseek','together') THEN ?9"
+            "    WHEN ?6 AND ?8 AND NOT ?10 AND ?7 = 'openai' AND ?11 = 2 THEN ?12 END,"
+            "  'reasoning',CASE WHEN ?6 AND ?7 = 'openrouter' THEN CASE WHEN ?10 THEN json_object('effort',?9)"
+            "      WHEN ?11 != 1 THEN json_object('effort',coalesce(?12,'none')) END"
+            "    WHEN ?6 AND ?7 = 'together' THEN json_object('enabled',json(iif(?10,'true','false'))) END,"
+            "  'thinking',CASE WHEN ?6 AND ?7 = 'deepseek' THEN CASE WHEN ?10 THEN json_object('type','enabled')"
+            "      WHEN ?11 != 1 THEN json_object('type','disabled') END"
+            "    WHEN ?6 AND ?7 = 'zai' THEN CASE WHEN ?10 THEN json_object('type','enabled','clear_thinking',json('false'))"
+            "      ELSE json_object('type','disabled') END END,"
+            "  'enable_thinking',CASE WHEN ?6 AND ?7 = 'qwen' THEN json(iif(?10,'true','false')) END))",
             -1, &q, NULL) != SQLITE_OK) {
         return NULL;
     }
@@ -127,7 +135,14 @@ static char *build_body(pic_store *s, const state *st, const char *messages, con
     sqlite3_bind_int(q, 6, reasoning);
     sqlite3_bind_text(q, 7, fmt, -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 8, c->supports_reasoning_effort);
-    sqlite3_bind_text(q, 9, REASONING_EFFORT, -1, SQLITE_STATIC);
+    if (on) {
+        sqlite3_bind_text(q, 9, pic_model_thinking_effort(&st->model, level), -1, SQLITE_STATIC);
+    }
+    sqlite3_bind_int(q, 10, on);
+    sqlite3_bind_int(q, 11, off_state);
+    if (off_state == 2) {
+        sqlite3_bind_text(q, 12, off_value, -1, SQLITE_STATIC);
+    }
     if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
         body = pic_strdup((const char *)sqlite3_column_text(q, 0));
     }
@@ -186,7 +201,7 @@ static int chat_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t
     if (system_prompt) {
         messages = build_messages(s, st, submission, system_prompt, err, errcap);
     }
-    body = messages && tools ? build_body(s, st, messages, tools) : NULL;
+    body = messages && tools ? build_body(s, st, p->thinking, messages, tools) : NULL;
     sqlite3_free(messages);
     free(system_prompt);
     free(tools);
