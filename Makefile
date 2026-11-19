@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-sse test-decode test-http test-provider fuzz-decode fuzz-http bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-sse test-decode test-http test-models test-provider fuzz-decode fuzz-http bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -81,8 +81,8 @@ help:
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
 PIC_SRC := src/store.c src/loop.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c \
-	src/sse.c src/anthropic.c src/http.c src/net.c src/cred.c src/main.c
-PIC_HDR := src/pic.h src/sse.h src/anthropic.h src/http.h src/net.h src/cred.h
+	src/sse.c src/anthropic.c src/http.c src/net.c src/cred.c src/models.c src/main.c
+PIC_HDR := src/pic.h src/sse.h src/anthropic.h src/http.h src/net.h src/cred.h src/models.h
 PIC_VENDOR := vendor/libfossil
 # Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
 # links only libc, libm and pthread. No iconv, no -ldl, no system zlib.
@@ -181,6 +181,13 @@ test-provider: build/pic/dev/pic build/pic/release/pic build/pic/fake_server
 test-http: build/pic/dev/test_http
 	build/pic/dev/test_http
 
+build/pic/dev/test_models: test/pic/test_models.c src/models.c src/models.h $(PIC_DEV_V)
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) -o $@ test/pic/test_models.c src/models.c $(PIC_DEV_V) $(PIC_LIBS)
+
+test-models: build/pic/dev/test_models
+	build/pic/dev/test_models
+
 # The spike: one live streaming request over pic's own HTTPS stack.
 build/pic/dev/live_probe: test/pic/live_probe.c $(PIC_NET) src/net.h src/http.h src/anthropic.c src/sse.c \
 		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
@@ -200,7 +207,7 @@ build/pic/dev/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_DEV_V) build/pic/dev/vendor/libbe
 pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
-test-pic: test-sse test-decode test-http test-provider build/pic/dev/pic build/pic/release/pic
+test-pic: test-sse test-decode test-http test-models test-provider build/pic/dev/pic build/pic/release/pic
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/crash.sh
 	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/crash.sh --no-faults
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/tools.sh
