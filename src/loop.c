@@ -508,6 +508,7 @@ static const char edits_sql[] =
     "  WHERE json_type(?1,'$.oldText')='text'";
 
 static int fail_submission(pic_store *s, sqlite3_int64 submission, const char *error);
+static int admit_next(pic_store *s, sqlite3_int64 from, sqlite3_int64 *next);
 
 typedef struct {
     sqlite3_int64 effect;
@@ -707,15 +708,20 @@ char *pic_answer_text(pic_store *s, const char *request_key) {
     return out;
 }
 
+/* A failed or cancelled request's queued messages are returned, never run. */
 static int fail_submission(pic_store *s, sqlite3_int64 submission, const char *error) {
-    return run_stmt(s, "UPDATE pic_submission SET status='failed', error=? WHERE id=?", "ti", error, submission);
+    return run_stmt(s, "UPDATE pic_submission SET status='failed', error=? WHERE id=?", "ti", error, submission) != 0 ||
+                   run_stmt(s, "UPDATE pic_queued SET state='returned' WHERE submission_id=? AND state='queued'", "i",
+                            submission) != 0
+               ? -1
+               : 0;
 }
 
 /* Records the provider's reply: the assistant entry, its tool calls, and the
  * generation, in one transaction. A reply without tool calls is the answer,
  * except pause_turn (the model continues) and refusal (the submission fails). */
 static int record_reply(pic_store *s, sqlite3_int64 submission, sqlite3_int64 generation, const pic_reply *r,
-                        const char **fault) {
+                        const char **fault, sqlite3_int64 *next) {
     sqlite3_int64 calls = 0, entry;
     const char *stop = r->stop_reason ? r->stop_reason : "";
     int refusal = strcmp(stop, "refusal") == 0;
@@ -771,7 +777,10 @@ static int record_reply(pic_store *s, sqlite3_int64 submission, sqlite3_int64 ge
     }
     if (strcmp(kind, "answer") == 0) {
         *fault = "after-answer";
-        return run_stmt(s, "UPDATE pic_submission SET status='answered' WHERE id=?", "i", submission);
+        return run_stmt(s, "UPDATE pic_submission SET status='answered' WHERE id=?", "i", submission) != 0 ||
+                       admit_next(s, submission, next) < 0
+                   ? -1
+                   : 0;
     }
     *fault = "after-assistant";
     return refusal ? fail_submission(s, submission, "the model refused to continue") : 0;
@@ -1021,8 +1030,261 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
     return 0;
 }
 
+/* ---- steering and follow-ups ------------------------------------------------ */
+
+/* A queued message belongs to one request, which is always admitted: it is
+ * delivered into it as steering, moves with the rest of its queue to the
+ * next request the conversation's answer admits, or is returned (never run)
+ * when the request fails or is cancelled. */
+
+int pic_queue_add(pic_store *s, const char *kind, const char *text) {
+    sqlite3_int64 owner = 0, answered = 0, next = 0;
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    /* The running conversation's admitted request; or, after its answer, the
+     * answered one, whose queue becomes the next request at once. */
+    if (query_int(s,
+                  "SELECT id FROM pic_submission WHERE status = 'admitted' AND session_id ="
+                  " (SELECT session_id FROM pic_submission WHERE id = ?)",
+                  (sqlite3_int64)s->running, &owner) != 0 ||
+        (!owner && query_int(s, "SELECT id FROM pic_submission WHERE id = ? AND status = 'answered'",
+                             (sqlite3_int64)s->running, &answered) != 0)) {
+        pic_rollback(s);
+        return -1;
+    }
+    if (!owner && !answered) {
+        pic_rollback(s);
+        (void)snprintf(s->err, sizeof s->err, "no request is running");
+        return -1;
+    }
+    if (run_stmt(s,
+                 "INSERT INTO pic_queued(session_id, submission_id, kind, text, state, created_ms)"
+                 " SELECT session_id, id, ?, ?, 'queued', CAST(unixepoch('subsec') * 1000 AS INTEGER)"
+                 " FROM pic_submission WHERE id = ?",
+                 "tti", kind, text, owner ? owner : answered) != 0 ||
+        (answered && admit_next(s, answered, &next) < 0) || pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    if (next) {
+        s->running = next;
+    }
+    pic_fault("after-enqueue");
+    return 0;
+}
+
+/* A request's queue in Pi's queue_update fields (SQL; ?1 is the request,
+ * state the rows shown). */
+#define QUEUES_SQL(state)                                                                                              \
+    "'steering', json((SELECT json_group_array(text) FROM (SELECT text FROM pic_queued WHERE submission_id = ?1"      \
+    " AND state = " state " AND kind = 'steer' ORDER BY id))),"                                                        \
+    " 'followUp', json((SELECT json_group_array(text) FROM (SELECT text FROM pic_queued WHERE submission_id = ?1"     \
+    " AND state = " state " AND kind = 'follow_up' ORDER BY id)))"
+
+/* The request whose queue commands see: the running conversation's admitted one. */
+#define OWNER_SQL                                                                                                      \
+    "(SELECT coalesce((SELECT id FROM pic_submission WHERE status = 'admitted' AND session_id ="                      \
+    " (SELECT session_id FROM pic_submission WHERE id = ?1)), ?1))"
+
+int pic_queue_clear(pic_store *s, char **cleared) {
+    sqlite3_stmt *q = NULL;
+    sqlite3_int64 owner = 0;
+    *cleared = NULL;
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    if (query_int(s, "SELECT " OWNER_SQL, (sqlite3_int64)s->running, &owner) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    if (sqlite3_prepare_v2(s->db, "SELECT json_object(" QUEUES_SQL("'queued'") ")", -1, &q, NULL) != SQLITE_OK) {
+        sql_fail(s);
+        pic_rollback(s);
+        return -1;
+    }
+    sqlite3_bind_int64(q, 1, owner);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        *cleared = dup_col(q, 0);
+    }
+    sqlite3_finalize(q);
+    if (!*cleared ||
+        run_stmt(s, "UPDATE pic_queued SET state = 'cleared' WHERE state = 'queued' AND submission_id = ?", "i", owner) != 0 ||
+        pic_commit(s) != 0) {
+        if (!s->err[0]) {
+            (void)snprintf(s->err, sizeof s->err, "out of memory");
+        }
+        free(*cleared);
+        *cleared = NULL;
+        pic_rollback(s);
+        return -1;
+    }
+    return 0;
+}
+
+/* One event line: TYPE with REQUEST's queue rows in STATE. */
+static void queue_line(pic_store *s, sqlite3_int64 request, const char *sql) {
+    sqlite3_stmt *q = NULL;
+    if (!s->events || !s->events->json || sqlite3_prepare_v2(s->db, sql, -1, &q, NULL) != SQLITE_OK) {
+        return;
+    }
+    sqlite3_bind_int64(q, 1, request);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        pic_ev_line(s, (const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+}
+
+void pic_queue_event(pic_store *s) {
+    sqlite3_int64 owner = 0;
+    if (s->events && s->events->json && query_int(s, "SELECT " OWNER_SQL, (sqlite3_int64)s->running, &owner) == 0) {
+        queue_line(s, owner, "SELECT json_object('type', 'queue_update', " QUEUES_SQL("'queued'") ")");
+    }
+}
+
+/* Inside a transaction: the oldest queued message of KIND that request OWNER
+ * holds becomes the next user entry of request INTO. 1 when one did, 0 when
+ * none is queued. */
+static int take_queued(pic_store *s, sqlite3_int64 owner, sqlite3_int64 into, const char *kind) {
+    sqlite3_stmt *q = NULL;
+    sqlite3_int64 id = 0;
+    char *text = NULL;
+    int rc;
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT id, text FROM pic_queued WHERE submission_id = ?1 AND state = 'queued' AND kind = ?2"
+                           " ORDER BY id LIMIT 1",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, owner);
+    sqlite3_bind_text(q, 2, kind, -1, SQLITE_STATIC);
+    rc = sqlite3_step(q);
+    if (rc == SQLITE_ROW) {
+        id = sqlite3_column_int64(q, 0);
+        text = dup_col(q, 1);
+    }
+    sqlite3_finalize(q);
+    if (rc == SQLITE_DONE) {
+        return 0;
+    }
+    if (rc != SQLITE_ROW || !text) {
+        return rc != SQLITE_ROW ? sql_fail(s) : -1;
+    }
+    rc = append_entry(s, into, "user", text) != 0 ||
+                 run_stmt(s, "UPDATE pic_queued SET state = 'delivered', entry_seq = ?, submission_id = ? WHERE id = ?",
+                          "iii", sqlite3_last_insert_rowid(s->db), into, id) != 0
+             ? -1
+             : 1;
+    free(text);
+    return rc;
+}
+
+/* Inside the transaction that answers request FROM: when it holds queued
+ * messages the conversation goes on, as Pi's loop does where it would stop.
+ * Its oldest steering, else its oldest follow-up (all of that kind with the
+ * mode set), becomes the next request, which takes over the rest of the
+ * queue. 1 with *next set when one was admitted, 0 when the queue is empty. */
+static int admit_next(pic_store *s, sqlite3_int64 from, sqlite3_int64 *next) {
+    sqlite3_int64 first = 0, steer = 0;
+    const char *kind;
+    int rc;
+    *next = 0;
+    if (query_int(s,
+                  "SELECT id FROM pic_queued WHERE submission_id = ? AND state = 'queued' ORDER BY kind != 'steer', id LIMIT 1",
+                  from, &first) != 0 ||
+        query_int(s, "SELECT kind = 'steer' FROM pic_queued WHERE id = ?", first, &steer) != 0) {
+        return -1;
+    }
+    if (!first) {
+        return 0;
+    }
+    kind = steer ? "steer" : "follow_up";
+    if (run_stmt(s,
+                 "INSERT INTO pic_submission(request_key, content, status, session_id)"
+                 " SELECT 'queued-' || id, text, 'admitted', session_id FROM pic_queued WHERE id = ?",
+                 "i", first) != 0) {
+        return -1;
+    }
+    *next = sqlite3_last_insert_rowid(s->db);
+    while ((rc = take_queued(s, from, *next, kind)) == 1 && (steer ? s->steer_all : s->follow_up_all)) {
+    }
+    if (rc < 0 ||
+        run_stmt(s, "UPDATE pic_queued SET submission_id = ? WHERE submission_id = ? AND state = 'queued'", "ii", *next,
+                 from) != 0) {
+        return -1;
+    }
+    return 1;
+}
+
+/* User message events for the messages delivered into SUBMISSION after entry
+ * AFTER; FIRST_TURN: those after its own text, before its first reply. */
+static void delivered_events(pic_store *s, sqlite3_int64 submission, sqlite3_int64 after, int first_turn) {
+    sqlite3_stmt *q = NULL;
+    if (!s->events ||
+        sqlite3_prepare_v2(s->db,
+                           "SELECT q.text FROM pic_queued q JOIN pic_entry e ON e.seq = q.entry_seq WHERE e.submission_id = ?1"
+                           " AND e.seq > max(?2, CASE WHEN ?3 THEN (SELECT min(x.seq) FROM pic_entry x WHERE x.submission_id = ?1)"
+                           "   ELSE 0 END)"
+                           " AND (NOT ?3 OR e.seq < coalesce((SELECT min(x.seq) FROM pic_entry x"
+                           "   WHERE x.submission_id = ?1 AND x.kind != 'user'), 9223372036854775807))"
+                           " ORDER BY e.seq",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return;
+    }
+    sqlite3_bind_int64(q, 1, submission);
+    sqlite3_bind_int64(q, 2, after);
+    sqlite3_bind_int(q, 3, first_turn);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        pic_ev_user_message(s, (const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+}
+
+/* Before a reply, after the turn's tool results: the request's queued
+ * steering becomes user entries (one, or all with steer_all), marked
+ * delivered in the same transaction. Once per turn: nothing when a message
+ * was delivered since the last reply. */
+static int deliver_steering(pic_store *s, sqlite3_int64 submission) {
+    sqlite3_int64 done = 0, before = 0;
+    int rc = 0, n = 0;
+    if (query_int(s,
+                  "SELECT count(*) FROM pic_queued q JOIN pic_entry e ON e.seq = q.entry_seq WHERE e.submission_id = ?1"
+                  " AND e.seq > coalesce((SELECT max(seq) FROM pic_entry WHERE submission_id = ?1"
+                  "   AND kind IN ('assistant','answer')), 0)",
+                  submission, &done) != 0 ||
+        query_int(s, "SELECT coalesce(max(seq), 0) FROM pic_entry", 0, &before) != 0) {
+        return -1;
+    }
+    if (done) {
+        return 0;
+    }
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    for (;;) {
+        rc = take_queued(s, submission, submission, "steer");
+        if (rc != 1) {
+            break;
+        }
+        n++;
+        if (!s->steer_all) {
+            break;
+        }
+    }
+    if (rc < 0 || pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    if (n > 0) {
+        pic_fault("after-steer");
+        delivered_events(s, submission, before, 0);
+        pic_queue_event(s);
+    }
+    return 0;
+}
+
 static int generate(pic_store *s, const char *workspace, pic_provider *provider, sqlite3_int64 submission) {
-    sqlite3_int64 turn = 0, attempts = 0, generation;
+    sqlite3_int64 turn = 0, attempts = 0, generation, next = 0;
     pic_reply reply;
     char err[PIC_ERR_CAP];
     int retryable = 0, rc;
@@ -1054,9 +1316,17 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         (void)snprintf(s->err, sizeof s->err, "submission %lld failed: %s", (long long)submission, err);
         return 1;
     }
+    /* Steering queued meanwhile goes before the reply; after a compaction,
+     * steering that arrived while it ran (Pi polls again there too). */
+    if (deliver_steering(s, submission) != 0) {
+        return -1;
+    }
     rc = compact_step(s, provider, submission, turn);
     if (rc != 0) {
         return rc == 2 ? 0 : rc;
+    }
+    if (deliver_steering(s, submission) != 0) {
+        return -1;
     }
     if (pic_begin(s) != 0 || sync_session(s, workspace, submission) != 0 ||
         run_stmt(s, "INSERT INTO pic_generation(submission_id,turn,attempt,state) VALUES(?,?,?,'started')", "iii",
@@ -1119,7 +1389,7 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         return 0;
     }
     pic_fault("after-reply");
-    if (pic_begin(s) != 0 || record_reply(s, submission, generation, &reply, &fault) != 0 || pic_commit(s) != 0) {
+    if (pic_begin(s) != 0 || record_reply(s, submission, generation, &reply, &fault, &next) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
         pic_reply_free(&reply);
         return -1;
@@ -1150,6 +1420,10 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         sqlite3_finalize(u);
     }
     pic_reply_free(&reply);
+    if (next) { /* the queue moved to the next request */
+        s->running = next;
+        pic_queue_event(s);
+    }
     pic_fault(fault);
     {
         sqlite3_int64 failed = 0;
@@ -1178,7 +1452,17 @@ static void request_event(pic_store *s, const pic_provider *provider, sqlite3_in
         if (start) {
             pic_ev_agent_start(s, key, (const char *)sqlite3_column_text(q, 1), (const char *)sqlite3_column_text(q, 4),
                                provider->model, provider->context_window, provider->thinking);
+            delivered_events(s, submission, 0, 1);
         } else {
+            sqlite3_int64 returned = 0;
+            /* What it still held comes back, for the client to restore (Pi puts
+             * queued messages back in the editor). */
+            if (query_int(s, "SELECT count(*) FROM pic_queued WHERE submission_id = ? AND state = 'returned'", submission,
+                          &returned) == 0 &&
+                returned) {
+                queue_line(s, submission, "SELECT json_object('type', 'queue_returned', " QUEUES_SQL("'returned'") ")");
+                queue_line(s, submission, "SELECT json_object('type', 'queue_update', " QUEUES_SQL("'queued'") ")");
+            }
             pic_ev_agent_end(s, key, (const char *)sqlite3_column_text(q, 2), (const char *)sqlite3_column_text(q, 3));
         }
     }
@@ -1192,8 +1476,30 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
     for (;;) {
         sqlite3_int64 submission = 0;
         int rc;
-        if (query_int(s, "SELECT min(id) FROM pic_submission WHERE status='admitted'", 0, &submission) != 0) {
+        /* Commands that arrived since the last wait, before looking for work:
+         * a follow-up taken here after the last answer is admitted at once and
+         * must be found below, not left for another process. */
+        pic_side_poll(0);
+        /* The oldest admitted request, the running conversation's first. */
+        if (query_int(s,
+                      "SELECT id FROM pic_submission WHERE status='admitted' ORDER BY session_id IS NOT"
+                      " (SELECT session_id FROM pic_submission WHERE id = ?), id LIMIT 1",
+                      (sqlite3_int64)s->running, &submission) != 0) {
             return -1;
+        }
+        /* Commands steer the conversation pic was asked to run; other
+         * requests left in the journal run after it without taking them. */
+        if (submission) {
+            sqlite3_int64 same = 0;
+            if (query_int2(s,
+                           "SELECT ?1 = 0 OR (SELECT session_id FROM pic_submission WHERE id = ?1) ="
+                           " (SELECT session_id FROM pic_submission WHERE id = ?2)",
+                           (sqlite3_int64)s->running, submission, &same) != 0) {
+                return -1;
+            }
+            if (same) {
+                s->running = submission;
+            }
         }
         if (open && open != submission) {
             request_event(s, provider, open, 0);
@@ -1210,6 +1516,9 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
                     return -1;
                 }
                 request_event(s, provider, submission, 0);
+                if (s->cancelled) {
+                    s->cancelled(s);
+                }
                 (void)snprintf(s->err, sizeof s->err, "cancelled");
                 return -1;
             }
@@ -1244,6 +1553,8 @@ int pic_dump(pic_store *s) {
         ("SELECT 'generation', id, submission_id || '.' || turn || '.' || attempt,"
          " state || coalesce(' stop=' || stop_reason, '') || CASE purpose WHEN 'compaction' THEN ' compaction' ELSE '' END,"
          " coalesce(error, '') FROM pic_generation ORDER BY id"),
+        ("SELECT 'queued', id, submission_id || '.' || kind, state || coalesce(' entry=' || entry_seq, ''), text"
+         " FROM pic_queued ORDER BY id"),
     };
     for (size_t i = 0; i < sizeof queries / sizeof queries[0]; i++) {
         sqlite3_stmt *q = NULL;
