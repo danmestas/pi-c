@@ -432,17 +432,17 @@ printf 'PASS: thinking: responses send reasoning.effort\n'
 
 # Settings: the model's saved level, then the default, clamped to the model.
 mkdir -p "$HOME/.pic"
-printf '{"defaultThinkingLevel":"high","thinkingLevel:anthropic/claude-haiku-4-5":"low"}' > "$HOME/.pic/settings.json"
+"$PIC" settings defaultThinkingLevel high && "$PIC" settings thinkingLevel:anthropic/claude-haiku-4-5 low || fail "settings: not saved"
 think set-model "$STREAMS/text.sse" anthropic/claude-haiku-4-5
 has set-model '"budget_tokens":2048'
 think set-default "$STREAMS/text.sse" anthropic/claude-opus-5-5
 has set-default '"output_config":{"effort":"high"}'
 think set-flag "$STREAMS/text.sse" anthropic/claude-haiku-4-5 --thinking medium
 has set-flag '"budget_tokens":8192'
-printf '{"defaultThinkingLevel":"off"}' > "$HOME/.pic/settings.json"
+"$PIC" settings --unset thinkingLevel:anthropic/claude-haiku-4-5 && "$PIC" settings defaultThinkingLevel off || fail "settings: not saved"
 think set-clamp "$STREAMS/text.sse" anthropic/claude-opus-5-5
 has set-clamp '"output_config":{"effort":"low"}' # off is not offered: the next level up
-rm "$HOME/.pic/settings.json"
+"$PIC" settings --unset defaultThinkingLevel || fail "settings: not removed"
 printf 'PASS: thinking: settings supply the level, clamped to the model, and --thinking wins\n'
 
 # The level in effect is in agent_start.

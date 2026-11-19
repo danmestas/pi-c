@@ -1,7 +1,7 @@
 /* The model catalog (catalog.c): Pi's catalog of models for pic's providers,
  * as Pi keeps it. A snapshot is built in (model_catalog.inc); fresher
- * per-provider lists from https://pi.dev/api/models/providers/<id> are kept in
- * ~/.pic/models-store.json and used when newer than the snapshot. Entries
+ * per-provider lists from https://pi.dev/api/models/providers/<id> are kept as
+ * rows of picu_catalog in ~/.pic/pic.sqlite and used when newer than the snapshot. Entries
  * are Pi model objects (JSON: id, name, api, baseUrl, reasoning,
  * contextWindow, maxTokens, compat). */
 #ifndef PIC_CATALOG_H
@@ -26,7 +26,5 @@ int pic_catalog_refresh(int force, char *err, size_t errcap);
 /* Shared by catalog.c and catalog_fetch.c. */
 #define PIC_CATALOG_NPROVIDERS 13
 extern const char *const pic_catalog_providers[PIC_CATALOG_NPROVIDERS];
-int pic_catalog_store_path(char *out, size_t cap, int make_dir);
-char *pic_catalog_read_store(void); /* the store, or "{}" (malloc'd) */
 
 #endif

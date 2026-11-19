@@ -125,5 +125,5 @@ send /copy\r
 expect no reply to copy yet
 send \x04
 EOF2
-grep -q '"defaultModel":"fake/m"' "$HOME/.pic/settings.json" || fail "models: default not saved: $(cat "$HOME/.pic/settings.json" 2>&1)"
+[ "$("$PIC" --db "$T/j" --workspace "$T/ws" settings defaultModel)" = fake/m ] || fail "models: default not saved"
 printf 'PASS: the slash menu completes commands and models; the picker filters, picks and saves a default\n'

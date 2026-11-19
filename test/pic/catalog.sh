@@ -44,6 +44,8 @@ printf 'PASS: the built-in catalog lists models of providers with a key\n'
 printf '{"deepseek":{"models":[{"id":"x-new","name":"New","api":"openai-completions","contextWindow":5000,"maxTokens":100,"type":"chat"},{"id":"img","api":"other-api","type":"chat"}],"checkedAt":1,"lastModified":9999999999999},"groq":{"models":[{"id":"y-old","api":"openai-completions","type":"chat"}],"checkedAt":1,"lastModified":1}}' \
     > "$HOME/.pic/models-store.json"
 DEEPSEEK_API_KEY=k pic models | grep -q '^deepseek/x-new ' || fail "overlay: new model missing"
+[ ! -e "$HOME/.pic/models-store.json" ] || fail "migration: models-store.json not removed"
+[ -s "$HOME/.pic/pic.sqlite" ] || fail "migration: no pic.sqlite"
 DEEPSEEK_API_KEY=k pic models | grep -q '^deepseek/img ' && fail "overlay: unsupported API listed"
 DEEPSEEK_API_KEY=k pic models | grep -q '^deepseek/deepseek-' || fail "overlay: snapshot models lost"
 GROQ_API_KEY=k pic models | grep -q 'groq/y-old' && fail "overlay: older list used"
@@ -64,12 +66,26 @@ printf 'PASS: a model'"'"'s limits come from the catalog\n'
 # The saved default.
 pic models --default nosuch 2> /dev/null && fail "default: unknown model saved"
 pic models --default deepseek/x-new > /dev/null || fail "default: not saved"
-grep -q '"defaultModel":"deepseek/x-new"' "$HOME/.pic/settings.json" || fail "default: $(cat "$HOME/.pic/settings.json")"
+[ "$(pic settings defaultModel)" = deepseek/x-new ] || fail "default: $(pic settings)"
+[ ! -e "$HOME/.pic/settings.json" ] || fail "default: a settings file was written"
 printf 'PASS: pic models --default saves the default model\n'
+
+# Legacy settings.json is imported into pic.sqlite once, then removed; pic
+# keeps nothing of its own in files under ~/.pic but pic.sqlite.
+printf '{"defaultModel":"anthropic/claude-haiku-5-5","defaultThinkingLevel":"low"}' > "$HOME/.pic/settings.json"
+rm -f "$HOME/.pic/pic.sqlite" "$HOME/.pic/pic.sqlite-wal" "$HOME/.pic/pic.sqlite-shm"
+[ "$(pic settings defaultModel)" = anthropic/claude-haiku-5-5 ] || fail "settings migration: $(pic settings)"
+[ "$(pic settings defaultThinkingLevel)" = low ] || fail "settings migration: thinking"
+[ ! -e "$HOME/.pic/settings.json" ] || fail "settings migration: file kept"
+pic settings someKey someValue && [ "$(pic settings someKey)" = someValue ] || fail "settings: set"
+pic settings --unset someKey && ! pic settings someKey > /dev/null || fail "settings: unset"
+left=$(ls -A "$HOME/.pic" | grep -v '^pic\.sqlite' || true)
+[ -z "$left" ] || fail "files under ~/.pic besides pic.sqlite: $left"
+printf 'PASS: settings live in pic.sqlite; the legacy JSON files are imported and removed\n'
 
 # The saved default thinking level.
 pic models --thinking-default loud 2> /dev/null && fail "thinking default: unknown level saved"
 pic models --thinking-default high > /dev/null || fail "thinking default: not saved"
-grep -q '"defaultThinkingLevel":"high"' "$HOME/.pic/settings.json" || fail "thinking default: $(cat "$HOME/.pic/settings.json")"
-grep -q '"defaultModel":"deepseek/x-new"' "$HOME/.pic/settings.json" || fail "thinking default: lost the default model"
+[ "$(pic settings defaultThinkingLevel)" = high ] || fail "thinking default: $(pic settings)"
+[ "$(pic settings defaultModel)" = anthropic/claude-haiku-5-5 ] || fail "thinking default: lost the default model"
 printf 'PASS: pic models --thinking-default saves the default thinking level\n'

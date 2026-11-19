@@ -2,77 +2,50 @@
  * per-provider lists from pi.dev laid over it as Pi does
  * (reference/pi/packages/coding-agent/src/core/remote-catalog-provider.ts):
  * a stored list counts when its Last-Modified is newer than the snapshot,
- * and its models replace the snapshot's of the same id. */
-#include <errno.h>
-#include <limits.h>
-#include <stdio.h>
+ * and its models replace the snapshot's of the same id. The stored lists
+ * are rows of picu_catalog in ~/.pic/pic.sqlite (userdb.h). */
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
 
 #include "catalog.h"
 #include "sqlite3.h"
+#include "userdb.h"
 
 #include "model_catalog.inc"
-
-#define BODY_CAP (8u << 20) /* the largest store read */
 
 const char *const pic_catalog_providers[PIC_CATALOG_NPROVIDERS] = {"anthropic", "openai",    "openrouter",  "xai",    "groq",       "cerebras", "deepseek",
                                         "together",  "fireworks", "huggingface", "nvidia", "moonshotai", "zai"};
 
-int pic_catalog_store_path(char *out, size_t cap, int make_dir) {
-    const char *home = getenv("HOME");
-    char dir[PATH_MAX];
-    if (!home || !*home || snprintf(dir, sizeof dir, "%s/.pic", home) >= (int)sizeof dir ||
-        snprintf(out, cap, "%s/models-store.json", dir) >= (int)cap) {
-        return -1;
+/* A connection for JSON work: the user database, or a private in-memory one
+ * when there is none (no home directory): then only the snapshot counts. */
+static sqlite3 *json_db(int *have_store) {
+    static sqlite3 *mem;
+    sqlite3 *db = pic_userdb(NULL, 0);
+    *have_store = db != NULL;
+    if (!db && !mem && sqlite3_open(":memory:", &mem) != SQLITE_OK) {
+        sqlite3_close(mem);
+        mem = NULL;
     }
-    if (make_dir && mkdir(dir, 0700) != 0 && errno != EEXIST) {
-        return -1;
-    }
-    return 0;
+    return db ? db : mem;
 }
 
-/* The store's text, or "{}" when there is none or it is unreadable. */
-char *pic_catalog_read_store(void) {
-    char path[PATH_MAX];
-    FILE *f;
-    char *buf = NULL;
-    long n;
-    if (pic_catalog_store_path(path, sizeof path, 0) == 0 && (f = fopen(path, "rb"))) {
-        if (fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) > 0 && n < (long)BODY_CAP * 16 && fseek(f, 0, SEEK_SET) == 0 &&
-            (buf = malloc((size_t)n + 1))) {
-            if (fread(buf, 1, (size_t)n, f) != (size_t)n) {
-                free(buf);
-                buf = NULL;
-            } else {
-                buf[n] = '\0';
-            }
-        }
-        fclose(f);
-    }
-    return buf ? buf : strdup("{}");
-}
-
-/* The stored models of PROVIDER when newer than the snapshot (malloc'd JSON
- * array), else NULL. */
-static char *overlay(sqlite3 *db, const char *store, const char *provider) {
+/* The stored models of PROVIDER when newer than the snapshot, only the
+ * chat models on APIs pic speaks (malloc'd JSON array), else NULL. */
+static char *overlay(sqlite3 *db, const char *provider) {
     sqlite3_stmt *q = NULL;
     char *out = NULL;
     if (sqlite3_prepare_v2(db,
-                           "SELECT (SELECT json_group_array(json(m.value)) FROM json_each(json_extract(?1, '$.\"' || ?2 || '\".models')) m"
+                           "SELECT (SELECT json_group_array(json(m.value)) FROM json_each(t.models) m"
                            "   WHERE json_extract(m.value, '$.api') IN ('anthropic-messages','openai-completions','openai-responses')"
-                           "   AND coalesce(json_extract(m.value, '$.type'), 'chat') = 'chat') WHERE json_valid(?1)"
-                           " AND coalesce(json_extract(?1, '$.\"' || ?2 || '\".lastModified'), 0) > ?3"
-                           " AND json_type(?1, '$.\"' || ?2 || '\".models') = 'array'",
+                           "   AND coalesce(json_extract(m.value, '$.type'), 'chat') = 'chat')"
+                           " FROM (SELECT CAST(CASE WHEN sz = length(models) THEN models ELSE sqlar_uncompress(models, sz) END AS TEXT)"
+                           "   AS models FROM picu_catalog WHERE provider = ?1 AND last_modified_ms > ?2) t"
+                           " WHERE json_valid(t.models) AND json_type(t.models) = 'array'",
                            -1, &q, NULL) != SQLITE_OK) {
         return NULL;
     }
-    sqlite3_bind_text(q, 1, store, -1, SQLITE_STATIC);
-    sqlite3_bind_text(q, 2, provider, -1, SQLITE_STATIC);
-    sqlite3_bind_int64(q, 3, PIC_CATALOG_GENERATED_MS);
+    sqlite3_bind_text(q, 1, provider, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 2, PIC_CATALOG_GENERATED_MS);
     if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
         out = strdup((const char *)sqlite3_column_text(q, 0));
     }
@@ -84,8 +57,9 @@ static char *overlay(sqlite3 *db, const char *store, const char *provider) {
 static char *in_array(sqlite3 *db, const char *array, const char *id) {
     sqlite3_stmt *q = NULL;
     char *out = NULL;
-    if (!array || sqlite3_prepare_v2(db, "SELECT value FROM json_each(?1) WHERE json_extract(value, '$.id') = ?2 LIMIT 1",
-                                     -1, &q, NULL) != SQLITE_OK) {
+    if (!array || !db ||
+        sqlite3_prepare_v2(db, "SELECT value FROM json_each(?1) WHERE json_extract(value, '$.id') = ?2 LIMIT 1", -1, &q,
+                           NULL) != SQLITE_OK) {
         return NULL;
     }
     sqlite3_bind_text(q, 1, array, -1, SQLITE_STATIC);
@@ -98,15 +72,10 @@ static char *in_array(sqlite3 *db, const char *array, const char *id) {
 }
 
 char *pic_catalog_find(const char *provider, const char *id) {
-    sqlite3 *db = NULL;
-    char *store = pic_catalog_read_store(), *list, *out = NULL;
-    if (sqlite3_open(":memory:", &db) == SQLITE_OK) {
-        list = overlay(db, store, provider);
-        out = in_array(db, list, id);
-        free(list);
-    }
-    sqlite3_close(db);
-    free(store);
+    int have_store;
+    sqlite3 *db = json_db(&have_store);
+    char *list = have_store ? overlay(db, provider) : NULL, *out = in_array(db, list, id);
+    free(list);
     for (size_t i = 0; !out && i < sizeof catalog_snapshot / sizeof catalog_snapshot[0]; i++) {
         if (strcmp(catalog_snapshot[i].provider, provider) == 0 && strcmp(catalog_snapshot[i].id, id) == 0) {
             out = strdup(catalog_snapshot[i].json);
@@ -116,15 +85,10 @@ char *pic_catalog_find(const char *provider, const char *id) {
 }
 
 int pic_catalog_each(int (*fn)(void *ctx, const char *provider, const char *json), void *ctx) {
-    sqlite3 *db = NULL;
-    char *store = pic_catalog_read_store();
-    int stop = 0;
-    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
-        free(store);
-        return -1;
-    }
+    int have_store, stop = 0;
+    sqlite3 *db = json_db(&have_store);
     for (size_t p = 0; !stop && p < PIC_CATALOG_NPROVIDERS; p++) {
-        char *list = overlay(db, store, pic_catalog_providers[p]);
+        char *list = have_store ? overlay(db, pic_catalog_providers[p]) : NULL;
         sqlite3_stmt *q = NULL;
         /* The stored models first; the snapshot's for ids they lack. */
         if (list && sqlite3_prepare_v2(db, "SELECT value FROM json_each(?1)", -1, &q, NULL) == SQLITE_OK) {
@@ -147,8 +111,5 @@ int pic_catalog_each(int (*fn)(void *ctx, const char *provider, const char *json
         }
         free(list);
     }
-    sqlite3_close(db);
-    free(store);
     return 0;
 }
-
