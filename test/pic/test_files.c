@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "pic.h"
@@ -35,14 +36,17 @@ int main(void) {
     (void)snprintf(sub, sizeof sub, "%s/sub", dir);
     (void)snprintf(file, sizeof file, "%s/sub/f.txt", dir);
 
+    /* Files are created as POSIX does: the process umask applies. */
+    mode_t um = umask(0);
+    (void)umask(um);
     assert(ex->mkdir(ex->state, sub) == 0);
     assert(ex->mkdir(ex->state, sub) == EEXIST);
     assert(ex->stat(ex->state, file, &st) == ENOENT);
     assert(ex->write(ex->state, file, "hello", 5, 0600) == 0);
-    assert(ex->stat(ex->state, file, &st) == 0 && !st.is_dir && st.size == 5 && st.mode == 0600);
+    assert(ex->stat(ex->state, file, &st) == 0 && !st.is_dir && st.size == 5 && st.mode == (0600 & ~(unsigned)um));
     assert(ex->stat(ex->state, sub, &st) == 0 && st.is_dir);
     assert(ex->write(ex->state, file, "bye", 3, 0644) == 0); /* replaced, with the new mode */
-    assert(ex->stat(ex->state, file, &st) == 0 && st.size == 3 && st.mode == 0644);
+    assert(ex->stat(ex->state, file, &st) == 0 && st.size == 3 && st.mode == (0644 & ~(unsigned)um));
 
     assert(ex->read(ex->state, file, 1024, PIC_FILE_WRITABLE, &buf, &len) == 0);
     assert(len == 3 && strcmp(buf, "bye") == 0);
