@@ -1,9 +1,11 @@
 /* HTTP/1.1 response parser tests. Every case is also fed byte by byte. */
 #include <assert.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "http.h"
+#include "net.h"
 
 typedef struct {
     char body[1024];
@@ -102,6 +104,22 @@ int main(void) {
             n += 20;
         }
         check(big, n, -1, 0, "", "exceed");
+    }
+    /* The built-in roots load: PIC_CA=builtin skips the system bundles, and a
+     * TLS connection then fails at the network (nothing listens on port 9),
+     * not at the certificates. */
+    {
+        char err[256];
+        pic_net *n;
+        (void)setenv("PIC_CA", "builtin", 1);
+        n = pic_net_new(err, sizeof err);
+        if (!n || pic_net_connect(n, "127.0.0.1", 9, 1, 2, 2) == 0 || strstr(pic_net_error(n), "certificate") ||
+            strstr(pic_net_error(n), "bundle")) {
+            fprintf(stderr, "builtin roots: %s\n", n ? pic_net_error(n) : err);
+            return 1;
+        }
+        pic_net_free(n);
+        (void)unsetenv("PIC_CA");
     }
     puts("http: all cases pass, whole and byte by byte");
     return 0;

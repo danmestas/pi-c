@@ -21,6 +21,9 @@
 
 #include "bearssl.h"
 #include "net.h"
+#include "input.h"
+
+#include "ca_bundle.inc"
 
 #define ANCHORS_FILE_MAX (1u << 20) /* bytes of PEM */
 #define ANCHORS_MAX 512             /* certificates kept */
@@ -210,71 +213,58 @@ static int parse_pem(pic_net *n, const unsigned char *data, size_t len, const ch
 }
 
 /* Only you or root may have written the file or its folder. */
-static int trusted(const struct stat *st) { return (st->st_uid == getuid() || st->st_uid == 0) && (st->st_mode & 022) == 0; }
-
 static int load_anchors(pic_net *n) {
     const char *list[1 + sizeof system_bundles / sizeof system_bundles[0]];
     const char *env = getenv("SSL_CERT_FILE");
     size_t count = 0;
+    const char *ca = getenv("PIC_CA"); /* "builtin": skip the system bundles */
     if (env && env[0] == '/') {
         list[count++] = env;
     }
-    for (size_t i = 0; i < sizeof system_bundles / sizeof system_bundles[0]; i++) {
+    for (size_t i = 0; !(ca && strcmp(ca, "builtin") == 0) && i < sizeof system_bundles / sizeof system_bundles[0]; i++) {
         list[count++] = system_bundles[i];
     }
     for (size_t i = 0; i < count; i++) {
-        struct stat st, dst;
-        char dir[1100];
         size_t len = 0;
-        ssize_t got = 1;
-        int fd = open(list[i], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-        if (fd < 0) {
+        int rc;
+        char *pem = pic_input_read(list[i], ANCHORS_FILE_MAX, PIC_INPUT_TRUSTED, &len, NULL);
+        if (!pem) {
             if (errno == ENOENT) {
                 continue;
             }
-            return why(n, "cannot read %s: %s", list[i], strerror(errno));
+            return errno == EPERM ? why(n, "%s is not trusted: not a regular file owned by you or root and writable only by its owner", list[i])
+                   : errno == EFBIG ? why(n, "%s is over %u bytes", list[i], ANCHORS_FILE_MAX)
+                                    : why(n, "cannot read %s: %s", list[i], strerror(errno));
         }
-        (void)snprintf(dir, sizeof dir, "%.*s", (int)(strrchr(list[i], '/') - list[i]) + 1, list[i]);
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || !trusted(&st) || stat(dir, &dst) != 0 || !trusted(&dst)) {
-            close(fd);
-            return why(n, "%s is not trusted: not a regular file owned by you or root and writable only by its owner",
-                       list[i]);
-        }
-        n->arena = malloc(ANCHORS_FILE_MAX + 1);
-        if (!n->arena) {
-            close(fd);
+        if (!(n->arena = malloc(ANCHORS_FILE_MAX + 1))) {
+            free(pem);
             return why(n, "out of memory");
         }
-        {
-            unsigned char *pem = malloc(ANCHORS_FILE_MAX + 1);
-            int rc;
-            if (!pem) {
-                close(fd);
-                return why(n, "out of memory");
-            }
-            while (len <= ANCHORS_FILE_MAX && got > 0) {
-                got = read(fd, pem + len, ANCHORS_FILE_MAX + 1 - len);
-                if (got < 0 && errno == EINTR) {
-                    got = 1;
-                    continue;
-                }
-                len += got > 0 ? (size_t)got : 0;
-            }
-            close(fd);
-            if (got < 0) {
-                free(pem);
-                return why(n, "cannot read %s: %s", list[i], strerror(errno));
-            }
-            if (len > ANCHORS_FILE_MAX) {
-                free(pem);
-                return why(n, "%s is over %u bytes", list[i], ANCHORS_FILE_MAX);
-            }
-            rc = parse_pem(n, pem, len, list[i]);
-            free(pem);
-            return rc;
-        }
+        rc = parse_pem(n, (unsigned char *)pem, len, list[i]);
+        free(pem);
+        return rc;
     }
-    return why(n, "no certificate file found; set SSL_CERT_FILE to the system's bundle");
+    /* No system bundle (a minimal host, or a VM with no userland): Mozilla's
+     * roots as compiled in (tools/ca-bundle.sh). */
+    {
+        size_t total = 0, at = 0;
+        unsigned char *pem;
+        int rc;
+        for (size_t i = 0; i < sizeof builtin_anchors / sizeof builtin_anchors[0]; i++) {
+            total += strlen(builtin_anchors[i]);
+        }
+        if (total > ANCHORS_FILE_MAX || !(pem = malloc(total + 1)) || !(n->arena = malloc(ANCHORS_FILE_MAX + 1))) {
+            return why(n, "no certificate file found and the built-in bundle does not fit");
+        }
+        for (size_t i = 0; i < sizeof builtin_anchors / sizeof builtin_anchors[0]; i++) {
+            size_t l = strlen(builtin_anchors[i]);
+            memcpy(pem + at, builtin_anchors[i], l);
+            at += l;
+        }
+        rc = parse_pem(n, pem, total, "the built-in bundle");
+        free(pem);
+        return rc;
+    }
 }
 
 /* ---- setup ------------------------------------------------------------------ */
