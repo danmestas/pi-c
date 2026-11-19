@@ -45,17 +45,89 @@ static void respond(const char *line, const char *command, int ok, const char *d
     sqlite3_finalize(q);
 }
 
-/* steer or follow_up: journaled, then answered, then the queues reported. */
+/* The command's images (Pi's ImageContent: type "image", base64 data,
+ * mimeType) decoded into *list (bytes in one malloc'd *buf). -1 with
+ * *error set when one is not an image block or not base64. */
+static int decode_images(const char *line, pic_image **list, size_t *n, unsigned char **buf, const char **error) {
+    sqlite3_stmt *q = NULL;
+    size_t cap = 0, used = 0;
+    int step, rc = 0;
+    *list = NULL;
+    *buf = NULL;
+    *n = 0;
+    if (sqlite3_prepare_v2(cmd.s->db,
+                           "SELECT json_extract(value, '$.type') = 'image' AND json_type(value, '$.data') = 'text'"
+                           " AND json_type(value, '$.mimeType') = 'text',"
+                           " json_extract(value, '$.data'), json_extract(value, '$.mimeType') FROM json_each(?1, '$.images')",
+                           -1, &q, NULL) != SQLITE_OK) {
+        *error = "out of memory";
+        return -1;
+    }
+    sqlite3_bind_text(q, 1, line, -1, SQLITE_STATIC);
+    /* First pass: check each and count the room the bytes need. */
+    while ((step = sqlite3_step(q)) == SQLITE_ROW && rc == 0) {
+        if (!sqlite3_column_int(q, 0)) {
+            *error = "each image must be {\"type\":\"image\",\"data\":BASE64,\"mimeType\":TYPE}";
+            rc = -1;
+        } else {
+            cap += (size_t)sqlite3_column_bytes(q, 1) / 4 * 3 + 3 + (size_t)sqlite3_column_bytes(q, 2) + 1;
+            (*n)++;
+        }
+    }
+    if (rc == 0 && *n > 0 && (!(*list = calloc(*n, sizeof **list)) || !(*buf = malloc(cap)))) {
+        *error = "out of memory";
+        rc = -1;
+    }
+    sqlite3_reset(q);
+    for (size_t i = 0; rc == 0 && i < *n && sqlite3_step(q) == SQLITE_ROW; i++) {
+        const char *data = (const char *)sqlite3_column_text(q, 1), *mime = (const char *)sqlite3_column_text(q, 2);
+        size_t got = pic_base64_decode(data, (size_t)sqlite3_column_bytes(q, 1), *buf + used);
+        if (got == (size_t)-1) {
+            *error = "image data is not base64";
+            rc = -1;
+            break;
+        }
+        (*list)[i].data = *buf + used;
+        (*list)[i].len = got;
+        used += got;
+        memcpy(*buf + used, mime, strlen(mime) + 1);
+        (*list)[i].mime = (const char *)(*buf + used);
+        used += strlen(mime) + 1;
+    }
+    sqlite3_finalize(q);
+    if (rc != 0) {
+        free(*list);
+        free(*buf);
+        *list = NULL;
+        *buf = NULL;
+        *n = 0;
+    }
+    return rc;
+}
+
+/* steer or follow_up: journaled, then answered, then the queues reported.
+ * Images that cannot go inline become notes after the text, as Pi's. */
 static void enqueue(const char *line, const char *type, const char *message) {
     pic_store *s = cmd.s;
-    char *expanded = message[0] == '/' && cmd.expand ? cmd.expand(cmd.ctx, message) : NULL;
+    char *expanded = message[0] == '/' && cmd.expand ? cmd.expand(cmd.ctx, message) : NULL, *text = NULL;
+    const char *error = NULL;
+    pic_image *images = NULL;
+    unsigned char *bytes = NULL;
+    size_t n = 0;
     s->err[0] = '\0';
-    if (pic_queue_add(s, type, expanded ? expanded : message) != 0) {
+    if (decode_images(line, &images, &n, &bytes, &error) != 0) {
+        respond(line, type, 0, NULL, error);
+    } else if (!(text = pic_image_prepare(expanded ? expanded : message, images, &n))) {
+        respond(line, type, 0, NULL, "out of memory");
+    } else if (pic_queue_add_images(s, type, text, images, n) != 0) {
         respond(line, type, 0, NULL, s->err);
     } else {
         respond(line, type, 1, "{\"disposition\":\"queued\"}", NULL);
         pic_queue_event(s);
     }
+    free(text);
+    free(images);
+    free(bytes);
     free(expanded);
 }
 
@@ -73,12 +145,13 @@ static void handle(const char *line) {
     sqlite3_stmt *q = NULL;
     char saved[PIC_ERR_CAP];
     char *type = NULL, *message = NULL, *mode = NULL;
-    int valid = 0;
+    int valid = 0, bad_images = 0;
     if (sqlite3_prepare_v2(s->db,
                            "SELECT json_valid(?1) AND json_type(?1) = 'object',"
                            " CASE WHEN json_valid(?1) AND json_type(?1, '$.type') = 'text' THEN json_extract(?1, '$.type') END,"
                            " CASE WHEN json_valid(?1) AND json_type(?1, '$.message') = 'text' THEN json_extract(?1, '$.message') END,"
-                           " CASE WHEN json_valid(?1) AND json_type(?1, '$.mode') = 'text' THEN json_extract(?1, '$.mode') END",
+                           " CASE WHEN json_valid(?1) AND json_type(?1, '$.mode') = 'text' THEN json_extract(?1, '$.mode') END,"
+                           " json_valid(?1) AND json_type(?1, '$.images') NOT IN ('array', 'null')",
                            -1, &q, NULL) != SQLITE_OK) {
         return;
     }
@@ -88,6 +161,7 @@ static void handle(const char *line) {
         type = sqlite3_column_text(q, 1) ? strdup((const char *)sqlite3_column_text(q, 1)) : NULL;
         message = sqlite3_column_text(q, 2) ? strdup((const char *)sqlite3_column_text(q, 2)) : NULL;
         mode = sqlite3_column_text(q, 3) ? strdup((const char *)sqlite3_column_text(q, 3)) : NULL;
+        bad_images = sqlite3_column_int(q, 4);
     }
     sqlite3_finalize(q);
     /* The run's own error message survives a command. */
@@ -97,7 +171,9 @@ static void handle(const char *line) {
     } else if (!type) {
         respond(line, "", 0, NULL, "Unknown command: ");
     } else if (strcmp(type, "steer") == 0 || strcmp(type, "follow_up") == 0) {
-        if (message) {
+        if (bad_images) {
+            respond(line, type, 0, NULL, "images must be an array");
+        } else if (message) {
             enqueue(line, type, message);
         } else {
             respond(line, type, 0, NULL, "message must be a string");

@@ -7,10 +7,11 @@
 #include <stdio.h>
 
 #include "events.h"
+#include "image.h"
 #include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "8"
+#define PIC_SCHEMA_VERSION "9"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -112,6 +113,13 @@ typedef struct {
     /* read: the content of a journaled output by name (malloc'd, NUL after
      * len bytes), or NULL when there is none. NULL fetch: names are files. */
     char *(*fetch)(void *ctx, const char *name, size_t *len);
+    /* read: an image file's bytes (data malloc'd) and inline type, which the
+     * caller journals with the result. NULL: images are not kept. */
+    struct pic_tool_image {
+        const char *mime;
+        unsigned char *data;
+        size_t len;
+    } *image;
 } pic_tool_hooks;
 /* Tool arguments from the call's JSON input. Strings are NULL when absent or
  * not strings; bad_input, when set, is reported instead of running. */
@@ -173,6 +181,10 @@ extern const char pic_tool_schemas[];
  * an id or unique prefix. The session joined is copied to session_out. */
 int pic_submit(pic_store *s, const char *request_key, const char *content, const char *session, int *duplicate,
                char *session_out, size_t session_cap);
+/* pic_submit with images after the text (pic_image_prepare'd: inline types
+ * within the limit), journaled in the same transaction as its entry. */
+int pic_submit_images(pic_store *s, const char *request_key, const char *content, const pic_image *images,
+                      size_t nimages, const char *session, int *duplicate, char *session_out, size_t session_cap);
 /* A new session continuing from entry AT (0: the head) of session FROM. */
 int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t cap);
 int pic_sessions(pic_store *s, FILE *out);
@@ -217,6 +229,9 @@ char *pic_session_text(pic_store *s, int64_t submission, const char *column);
 #define PIC_SUMMARY_SQL(col) \
     "('The conversation history before this point was compacted into the following summary:' || char(10) ||" \
     " char(10) || '<summary>' || char(10) || " col " || char(10) || '</summary>')"
+/* pic_content(seq, body, shape, vision) (transform.c): a user or tool_result
+ * entry's text and images as JSON in an adapter's or Pi's shape, NULL when
+ * it has none. */
 int pic_recover(pic_store *s);
 /* Steering and follow-ups (Pi's steer and follow_up) for the running
  * request, each journaled in its own transaction as it arrives (kind "steer"
@@ -227,6 +242,8 @@ int pic_recover(pic_store *s);
  * request that fails or is cancelled returns what it held: never run, and
  * reported as a queue_returned event. */
 int pic_queue_add(pic_store *s, const char *kind, const char *text);
+/* pic_queue_add with images (pic_image_prepare'd), journaled with it. */
+int pic_queue_add_images(pic_store *s, const char *kind, const char *text, const pic_image *images, size_t nimages);
 /* Clears the running conversation's queue; what it held as Pi's
  * {"steering":[...],"followUp":[...]} (malloc'd) in *cleared. */
 int pic_queue_clear(pic_store *s, char **cleared);

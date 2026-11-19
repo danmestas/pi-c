@@ -32,8 +32,8 @@ struct pic_store;
 /* conversation, model ("provider/model"), context_window (tokens, 0
  * unknown) and thinking (the level in effect, "" when none) are pic's
  * additions to Pi's event, for clients. */
-void pic_ev_agent_start(struct pic_store *s, const char *request_key, const char *text, const char *conversation,
-                        const char *model, long context_window, const char *thinking);
+void pic_ev_agent_start(struct pic_store *s, const char *request_key, const char *text, const char *images,
+                        const char *conversation, const char *model, long context_window, const char *thinking);
 void pic_ev_agent_end(struct pic_store *s, const char *request_key, const char *status, const char *error);
 void pic_ev_turn_start(struct pic_store *s);
 /* A reply's text or thinking as it streams (decoders call it). */
@@ -46,14 +46,17 @@ void pic_ev_message_end(struct pic_store *s, const char *neutral, const char *st
 void pic_ev_message_error(struct pic_store *s, const char *error, int attempt, int max_attempts, int will_retry);
 void pic_ev_tool_start(struct pic_store *s, const char *call_id, const char *tool, const char *args_json,
                        const char *summary);
-void pic_ev_tool_end(struct pic_store *s, const char *call_id, const char *tool, const char *result, int is_error);
+/* images: a JSON array of Pi image blocks after the text, or NULL. */
+void pic_ev_tool_end(struct pic_store *s, const char *call_id, const char *tool, const char *result, const char *images,
+                     int is_error);
 void pic_ev_compaction_start(struct pic_store *s, const char *reason, long long tokens);
 void pic_ev_compaction_end(struct pic_store *s, const char *reason, const char *summary, long long first_kept,
                            long long tokens_before, const char *error);
 void pic_ev_note(struct pic_store *s, const char *text);
 /* A user message: a request's text, or steering or a follow-up delivered
- * into one (message_start and message_end, as Pi). */
-void pic_ev_user_message(struct pic_store *s, const char *text);
+ * into one (message_start and message_end, as Pi); images, when not NULL,
+ * a JSON array of Pi image blocks that follow the text. */
+void pic_ev_user_message(struct pic_store *s, const char *text, const char *images);
 /* One JSON object as a line on out, in JSON mode (queue_update, command
  * responses). */
 void pic_ev_line(struct pic_store *s, const char *json);

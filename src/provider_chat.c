@@ -15,6 +15,21 @@ typedef struct {
     pic_net *net;
 } state;
 
+/* Images from a run of tool results (a "tool" message carries text only) go
+ * after it in one user message, as Pi sends them. */
+static void flush_tool_images(sqlite3_str *out, sqlite3_str *pending, int *first) {
+    if (sqlite3_str_length(pending) == 0) {
+        return;
+    }
+    sqlite3_str_appendall(out, *first ? "" : ",");
+    sqlite3_str_appendall(out, "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":"
+                               "\"Attached image(s) from tool result:\"},");
+    sqlite3_str_appendall(out, sqlite3_str_value(pending));
+    sqlite3_str_appendall(out, "]}");
+    sqlite3_str_reset(pending);
+    *first = 0;
+}
+
 /* One element per message: the system prompt, the user's text, each
  * assistant turn (verbatim to its own model, else rebuilt from the neutral
  * form: text joined, tool calls with normalised ids and arguments as a JSON
@@ -22,19 +37,21 @@ typedef struct {
 static char *build_messages(pic_store *s, const state *st, int64_t submission, const char *system_prompt, char *err,
                             size_t errcap) {
     sqlite3_stmt *q = NULL;
-    sqlite3_str *out = sqlite3_str_new(s->db);
+    sqlite3_str *out = sqlite3_str_new(s->db), *pending = sqlite3_str_new(s->db);
     const pic_compat *c = &st->model.compat;
     int step, first = 1;
     if (sqlite3_prepare_v2(
             s->db,
             PIC_CONTEXT_CTE "SELECT CASE e.kind"
-            " WHEN 'user' THEN json_object('role','user','content',e.body)"
+            " WHEN 'user' THEN json_object('role','user','content',"
+            "   coalesce(json(pic_content(e.seq,e.body,'chat-user',?6)),e.body))"
             " WHEN 'compaction' THEN json_object('role','user','content'," PIC_SUMMARY_SQL("e.body") ")"
             " WHEN 'instructions' THEN json_object('role','user','content',"
             "   '<project_instructions_update>' || char(10) || e.body || char(10) || '</project_instructions_update>')"
             " WHEN 'tool_result' THEN json_object('role','tool','tool_call_id',"
             "   CASE WHEN a.seq > kk.cseq AND a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4 THEN f.call_id"
-            "   ELSE pic_norm_id(f.call_id,'openai-completions',?2) END,'content',e.body)"
+            "   ELSE pic_norm_id(f.call_id,'openai-completions',?2) END,"
+            "   'content',coalesce(json(pic_content(e.seq,e.body,'chat-tool',?6)),e.body))"
             " ELSE CASE WHEN v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4 THEN json(e.native)"
             "   ELSE (SELECT CASE WHEN t IS NULL AND n = 0 THEN NULL ELSE json_patch("
             "       json_object('role','assistant','content',t),"
@@ -46,12 +63,14 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
             "           (SELECT json_group_array(json_object('id',pic_norm_id(json_extract(value,'$.id'),"
             "               'openai-completions',?2),'type','function','function',json_object('name',"
             "               json_extract(value,'$.name'),'arguments',json_extract(value,'$.arguments') || '')))"
-            "             FROM json_each(e.body) WHERE json_extract(value,'$.type')='toolCall') AS calls)) END END"
+            "             FROM json_each(e.body) WHERE json_extract(value,'$.type')='toolCall') AS calls)) END END,"
+            " e.kind = 'tool_result', CASE e.kind WHEN 'tool_result' THEN pic_content(e.seq,e.body,'chat-tool-images',?6) END"
             " FROM pic_entry e JOIN v ON v.seq = e.seq CROSS JOIN kk LEFT JOIN pic_effect f ON f.id=e.effect_id"
             " LEFT JOIN pic_entry a ON a.seq=f.entry_seq ORDER BY e.kind != 'compaction', e.seq",
             -1, &q, NULL) != SQLITE_OK) {
         (void)snprintf(err, errcap, "sql: %s", sqlite3_errmsg(s->db));
         sqlite3_free(sqlite3_str_finish(out));
+        sqlite3_free(sqlite3_str_finish(pending));
         return NULL;
     }
     sqlite3_bind_int64(q, 1, submission);
@@ -59,6 +78,7 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     sqlite3_bind_text(q, 3, pic_api_name(st->model.api), -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 4, st->model.id, -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 5, c->requires_reasoning_content);
+    sqlite3_bind_int(q, 6, st->model.image_input);
     {
         /* The system prompt: developer role for reasoning models where the
          * server takes it, as Pi does. */
@@ -80,6 +100,14 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     }
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {
         const char *item = (const char *)sqlite3_column_text(q, 0);
+        const char *images = (const char *)sqlite3_column_text(q, 2);
+        if (!sqlite3_column_int(q, 1)) {
+            flush_tool_images(out, pending, &first);
+        }
+        if (images) { /* a JSON array of image parts */
+            sqlite3_str_appendall(pending, sqlite3_str_length(pending) ? "," : "");
+            sqlite3_str_append(pending, images + 1, (int)strlen(images) - 2);
+        }
         if (!item) {
             continue; /* a foreign turn with nothing this API can take */
         }
@@ -88,6 +116,11 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
         first = 0;
     }
     sqlite3_finalize(q);
+    flush_tool_images(out, pending, &first);
+    if (sqlite3_str_errcode(pending) != SQLITE_OK) {
+        step = SQLITE_NOMEM;
+    }
+    sqlite3_free(sqlite3_str_finish(pending));
     sqlite3_str_appendall(out, "]");
     if (step != SQLITE_DONE || sqlite3_str_errcode(out) != SQLITE_OK) {
         (void)snprintf(err, errcap, "could not build the request: %s", sqlite3_errmsg(s->db));

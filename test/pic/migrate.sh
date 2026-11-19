@@ -22,9 +22,12 @@ printf '%s\n' "$out" | grep -qF 'entry 2 1 assistant | [{"type":"thinking","thin
     fail "reply not converted to the neutral form"
 printf '%s\n' "$out" | grep -q '^entry 4 1 answer | \[{"type":"text","text":"done"}\]$' || fail "answer"
 printf '%s\n' "$out" | grep -q '^generation 1 1.0.1 done stop=toolUse' || fail "stop reasons not renamed"
-[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 8 ] || fail "version not 8"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 9 ] || fail "version not 9"
 # Version 8 adds the queue of steering and follow-up messages, empty.
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_queued")" = 0 ] || fail "no empty pic_queued"
+# Version 9 adds images and their attachments, empty.
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_image") $(sqlite3 "$DB" "SELECT count(*) FROM pic_attachment")" = "0 0" ] ||
+    fail "no empty pic_image and pic_attachment"
 # Times older journals never wrote come from the ask key (054 ms, leading zero kept).
 [ "$(sqlite3 "$DB" "SELECT group_concat(DISTINCT created_ms) FROM pic_entry WHERE submission_id = 1")" = 1795035064054 ] ||
     fail "entry times: $(sqlite3 "$DB" "SELECT group_concat(coalesce(created_ms, 'null')) FROM pic_entry")"
@@ -40,3 +43,18 @@ pic run --script "$T/script"
 pic check > /dev/null || fail "journal broken after new work"
 [ "$(cat "$T/ws/new.txt")" = again ] || fail "new work did not run"
 printf 'PASS: a schema-3 journal migrates and keeps working\n'
+
+# A version-8 journal (the last without images) steps to 9 alone, keeps its
+# rows, and takes new work.
+DB="$T/v8.sqlite"
+sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
+pic check > /dev/null || fail "v8: setup"
+sqlite3 "$DB" "DROP TABLE pic_attachment; DROP TABLE pic_image; UPDATE pic_meta SET value='8' WHERE key='schema_version'"
+pic check > /dev/null || fail "v8: migrated journal fails pic check"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 9 ] || fail "v8: version not 9"
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_entry")" = 4 ] || fail "v8: entries lost"
+printf 'text done\n' > "$T/script"
+pic submit job-3 'more' > /dev/null
+pic run --script "$T/script" > /dev/null
+pic check > /dev/null || fail "v8: journal broken after new work"
+printf 'PASS: a schema-8 journal migrates to 9 and keeps working\n'

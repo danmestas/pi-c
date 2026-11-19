@@ -104,7 +104,27 @@ static const char schema_sql[] =
     "  text TEXT NOT NULL,"
     "  state TEXT NOT NULL CHECK(state IN ('queued','delivered','cleared','returned')),"
     "  entry_seq INTEGER UNIQUE,"
-    "  created_ms INTEGER NOT NULL);";
+    "  created_ms INTEGER NOT NULL);"
+    /* Image bytes, once per distinct content (hash: SHA3-256, hex); sqlar
+     * rule: data is deflated only when that is smaller, raw when sz is its
+     * length. mime is the inline type it is sent as. */
+    "CREATE TABLE IF NOT EXISTS pic_image("
+    "  hash TEXT PRIMARY KEY,"
+    "  mime TEXT NOT NULL,"
+    "  sz INTEGER NOT NULL,"
+    "  data BLOB NOT NULL);"
+    /* The images of a user or tool_result entry, or of a queued message, in
+     * order after its text (Pi's content: the text, then each image). A
+     * delivered message's images are copied to its entry. */
+    "CREATE TABLE IF NOT EXISTS pic_attachment("
+    "  id INTEGER PRIMARY KEY,"
+    "  entry_seq INTEGER,"
+    "  queued_id INTEGER,"
+    "  ordinal INTEGER NOT NULL,"
+    "  image TEXT NOT NULL,"
+    "  CHECK((entry_seq IS NULL) != (queued_id IS NULL)),"
+    "  UNIQUE(entry_seq, ordinal),"
+    "  UNIQUE(queued_id, ordinal));";
 
 /* Links every new entry into its conversation: its parent is the session's
  * head, and the head moves to it. Run inside the inserting transaction, so
@@ -294,6 +314,10 @@ static int migrate_from_6(pic_store *s) {
  * above has just created it, empty. */
 static int migrate_from_7(pic_store *s) { return pic_exec(s, "UPDATE pic_meta SET value='8' WHERE key='schema_version'"); }
 
+/* Version 8 had no images; the schema above has just created their tables,
+ * empty. */
+static int migrate_from_8(pic_store *s) { return pic_exec(s, "UPDATE pic_meta SET value='9' WHERE key='schema_version'"); }
+
 /* Steps an older journal up to the current version, one version at a time. */
 static int migrate(pic_store *s) {
     for (;;) {
@@ -317,6 +341,8 @@ static int migrate(pic_store *s) {
             rc = migrate_from_6(s);
         } else if (strcmp(version, "7") == 0) {
             rc = migrate_from_7(s);
+        } else if (strcmp(version, "8") == 0) {
+            rc = migrate_from_8(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }
@@ -482,6 +508,21 @@ static const struct {
      "SELECT count(*) FROM pic_entry r1 JOIN pic_effect f1 ON f1.id=r1.effect_id JOIN pic_entry r2 ON r2.kind='tool_result'"
      " JOIN pic_effect f2 ON f2.id=r2.effect_id WHERE r1.kind='tool_result' AND f1.entry_seq=f2.entry_seq"
      " AND f1.ordinal < f2.ordinal AND r1.seq > r2.seq"},
+    {"attachment without its image",
+     "SELECT count(*) FROM pic_attachment a WHERE NOT EXISTS (SELECT 1 FROM pic_image i WHERE i.hash=a.image)"},
+    {"attachment on something other than a user entry, tool result or queued message",
+     "SELECT count(*) FROM pic_attachment a WHERE CASE WHEN a.entry_seq IS NOT NULL THEN NOT EXISTS"
+     " (SELECT 1 FROM pic_entry e WHERE e.seq=a.entry_seq AND e.kind IN ('user','tool_result'))"
+     " ELSE NOT EXISTS (SELECT 1 FROM pic_queued q WHERE q.id=a.queued_id) END"},
+    {"attachment ordinals not 0..n-1",
+     "SELECT count(*) FROM (SELECT 1 FROM pic_attachment GROUP BY entry_seq, queued_id"
+     " HAVING min(ordinal) != 0 OR max(ordinal) != count(*) - 1)"},
+    {"delivered message without its images",
+     "SELECT count(*) FROM pic_queued q WHERE q.state='delivered' AND"
+     " (SELECT group_concat(image) FROM (SELECT image FROM pic_attachment WHERE queued_id=q.id ORDER BY ordinal)) IS NOT"
+     " (SELECT group_concat(image) FROM (SELECT image FROM pic_attachment WHERE entry_seq=q.entry_seq ORDER BY ordinal))"},
+    {"image stored larger than its content",
+     "SELECT count(*) FROM pic_image WHERE sz < 0 OR length(data) > sz OR typeof(data) != 'blob'"},
     {"entry after answer",
      "SELECT count(*) FROM pic_entry a JOIN pic_entry b ON a.submission_id=b.submission_id WHERE a.kind='answer' AND b.seq > a.seq"},
 };

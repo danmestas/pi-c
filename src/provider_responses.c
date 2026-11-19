@@ -49,13 +49,15 @@ static char *build_input(pic_store *s, const state *st, int64_t submission, cons
             " CASE e.kind"
             " WHEN 'instructions' THEN json_object('role',?5,'content',"
             "   '<project_instructions_update>' || char(10) || e.body || char(10) || '</project_instructions_update>')"
-            " WHEN 'user' THEN json_object('role','user','content',json_array(json_object('type','input_text','text',e.body)))"
+            " WHEN 'user' THEN json_object('role','user','content',coalesce(json(pic_content(e.seq,e.body,'responses-user',?6)),"
+            "   json_array(json_object('type','input_text','text',e.body))))"
             " WHEN 'compaction' THEN json_object('role','user','content',json_array(json_object('type','input_text','text',"
             PIC_SUMMARY_SQL("e.body") ")))"
             " WHEN 'tool_result' THEN json_object('type','function_call_output','call_id',"
             "   CASE WHEN a.seq > kk.cseq AND a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4"
             "   THEN CASE WHEN instr(f.call_id,'|') > 0 THEN substr(f.call_id,1,instr(f.call_id,'|')-1) ELSE f.call_id END"
-            "   ELSE pic_norm_id(f.call_id,'openai-responses',?2) END,'output',e.body)"
+            "   ELSE pic_norm_id(f.call_id,'openai-responses',?2) END,"
+            "   'output',coalesce(json(pic_content(e.seq,e.body,'responses-tool',?6)),e.body))"
             " ELSE CASE WHEN v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4 THEN e.native"
             "   ELSE (SELECT coalesce(json_group_array(json(y)),'[]') FROM (SELECT 0 AS o, json_object('role','assistant',"
             "       'content',(SELECT group_concat(json_extract(value,'$.text'),'') FROM json_each(e.body)"
@@ -79,6 +81,7 @@ static char *build_input(pic_store *s, const state *st, int64_t submission, cons
     sqlite3_bind_text(q, 4, st->model.id, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 5, st->model.reasoning && st->model.compat.supports_developer_role ? "developer" : "system", -1,
                       SQLITE_STATIC);
+    sqlite3_bind_int(q, 6, st->model.image_input);
     sqlite3_str_appendall(out, "[");
     {
         sqlite3_stmt *sp = NULL;

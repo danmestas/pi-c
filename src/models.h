@@ -42,6 +42,7 @@ typedef struct {
     char key_literal[256]; /* a key written into models.json, if that is how it was given */
     char headers[1024]; /* extra "Name: value" lines, '\n' separated */
     int reasoning;
+    int image_input; /* Pi's input includes "image" (models.json default: text only) */
     long context_window, max_tokens;
     pic_compat compat;
     pic_thinking_map thinking_map;

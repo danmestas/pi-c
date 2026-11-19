@@ -63,8 +63,8 @@ static void turn_end(pic_events *e) {
     e->turn_open = 0;
 }
 
-void pic_ev_agent_start(pic_store *s, const char *request_key, const char *text, const char *conversation,
-                        const char *model, long context_window, const char *thinking) {
+void pic_ev_agent_start(pic_store *s, const char *request_key, const char *text, const char *images,
+                        const char *conversation, const char *model, long context_window, const char *thinking) {
     pic_events *e = s->events;
     if (!e) {
         return;
@@ -86,10 +86,19 @@ void pic_ev_agent_start(pic_store *s, const char *request_key, const char *text,
     }
     fputc('}', e->out);
     line_end(e);
-    pic_ev_user_message(s, text);
+    pic_ev_user_message(s, text, images);
 }
 
-void pic_ev_user_message(pic_store *s, const char *text) {
+/* ",block..." for a JSON array of blocks, nothing for NULL or []. */
+static void more_blocks(FILE *out, const char *images) {
+    size_t n = images ? strlen(images) : 0;
+    if (n > 2 && images[0] == '[' && images[n - 1] == ']') {
+        fputc(',', out);
+        fwrite(images + 1, 1, n - 2, out);
+    }
+}
+
+void pic_ev_user_message(pic_store *s, const char *text, const char *images) {
     pic_events *e = s->events;
     if (!e) {
         return;
@@ -106,7 +115,9 @@ void pic_ev_user_message(pic_store *s, const char *text) {
         fputs(i ? "{\"type\":\"message_end\"" : "{\"type\":\"message_start\"", e->out);
         fputs(",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":", e->out);
         js(e->out, text);
-        fputs("}]}}", e->out);
+        fputc('}', e->out);
+        more_blocks(e->out, images);
+        fputs("]}}", e->out);
         line_end(e);
     }
 }
@@ -274,7 +285,8 @@ void pic_ev_tool_start(pic_store *s, const char *call_id, const char *tool, cons
     }
 }
 
-void pic_ev_tool_end(pic_store *s, const char *call_id, const char *tool, const char *result, int is_error) {
+void pic_ev_tool_end(pic_store *s, const char *call_id, const char *tool, const char *result, const char *images,
+                     int is_error) {
     pic_events *e = s->events;
     if (!e || !e->json) {
         return;
@@ -285,7 +297,9 @@ void pic_ev_tool_end(pic_store *s, const char *call_id, const char *tool, const 
     js(e->out, tool);
     fputs(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":", e->out);
     js(e->out, result);
-    fprintf(e->out, "}]},\"isError\":%s}", is_error ? "true" : "false");
+    fputc('}', e->out);
+    more_blocks(e->out, images);
+    fprintf(e->out, "]},\"isError\":%s}", is_error ? "true" : "false");
     line_end(e);
 }
 

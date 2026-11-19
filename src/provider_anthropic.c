@@ -16,7 +16,7 @@ typedef struct {
     pic_net *net;
 } state;
 
-/* The messages array: the user's text; each assistant turn verbatim if this
+/* The messages array: the user's text (and its images); each assistant turn verbatim if this
  * provider, API and model produced it, else rebuilt from its neutral form
  * (thinking dropped, tool-call ids normalised); each run of tool results as
  * one user message, with ids normalised exactly as their calls were. */
@@ -27,7 +27,8 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     if (sqlite3_prepare_v2(
             s->db,
             PIC_CONTEXT_CTE "SELECT e.kind, CASE e.kind"
-            " WHEN 'user' THEN json_object('role','user','content',e.body)"
+            " WHEN 'user' THEN json_object('role','user','content',"
+            "   coalesce(json(pic_content(e.seq,e.body,'anthropic-user',?5)),e.body))"
             " WHEN 'compaction' THEN json_object('role','user','content',json_array(json_object('type','text','text',"
             PIC_SUMMARY_SQL("e.body") ")))"
             " WHEN 'instructions' THEN json_object('type','text','text',"
@@ -35,7 +36,8 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
             " WHEN 'tool_result' THEN json_object('type','tool_result','tool_use_id',"
             "   CASE WHEN a.seq > kk.cseq AND a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4 THEN f.call_id"
             "   ELSE pic_norm_id(f.call_id,'anthropic-messages',?2) END,"
-            "   'content',e.body,'is_error',json(iif(f.is_error,'true','false')))"
+            "   'content',coalesce(json(pic_content(e.seq,e.body,'anthropic-tool',?5)),e.body),"
+            "   'is_error',json(iif(f.is_error,'true','false')))"
             " ELSE CASE WHEN v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4"
             "   THEN json_object('role','assistant','content',json(e.native))"
             "   ELSE json_object('role','assistant','content',json((SELECT coalesce(json_group_array(json(y)),'[]') FROM"
@@ -56,6 +58,7 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     sqlite3_bind_text(q, 2, st->model.provider, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 3, pic_api_name(st->model.api), -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 4, st->model.id, -1, SQLITE_STATIC);
+    sqlite3_bind_int(q, 5, st->model.image_input);
     sqlite3_str_appendall(out, "[");
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {
         /* Tool results and instruction updates are blocks of one user message. */

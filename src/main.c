@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "commands.h"
+#include "input.h"
 #include "net.h"
 #include "catalog.h"
 #include "userdb.h"
@@ -198,9 +199,10 @@ static void self_path(const char *argv0, char *out, size_t cap) {
 }
 
 static void print_usage(FILE *out) {
-    fputs("usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask [-c | --session ID] TEXT\n"
+    fputs("usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask [-c | --session ID] [--image PATH]... TEXT\n"
           "           run TEXT in the workspace (default: the current directory) and print the answer;\n"
           "           a new session, or -c to continue the latest, --session to continue that one;\n"
+          "           --image attaches an image file (png, jpeg, gif, webp) after the text\n"
           "           the journal defaults to WORKSPACE/.pic/journal.sqlite\n"
           "       pic [options] [tui [-c | --session ID]]   the terminal interface (plain pic in a terminal);\n"
           "           -c continues the latest conversation (the first in pic sessions), --session that one\n"
@@ -457,7 +459,7 @@ static int run_with_commands(pic_store *s, const char *workspace, pic_provider *
 
 /* submit under a fresh key, run with the model's provider, print the answer. */
 static int ask(pic_store *s, const char *workspace, const char *model, const char *url, int exec_seconds,
-               const char *session, const char *text) {
+               const char *session, const char *text, pic_image *images, size_t nimages) {
     char key[64], joined[64] = "";
     pic_provider provider;
     char *expanded = NULL;
@@ -479,7 +481,15 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     } else {
         expanded = expand_template((void *)(uintptr_t)workspace, text); /* a prompt template */
     }
-    rc = pic_submit(s, key, expanded ? expanded : text, session, &duplicate, joined, sizeof joined);
+    { /* images that cannot go inline become notes after the text, as Pi's */
+        char *with_notes = pic_image_prepare(expanded ? expanded : text, images, &nimages);
+        rc = with_notes ? pic_submit_images(s, key, with_notes, images, nimages, session, &duplicate, joined, sizeof joined)
+                        : -1;
+        if (!with_notes) {
+            (void)snprintf(s->err, sizeof s->err, "out of memory");
+        }
+        free(with_notes);
+    }
     free(expanded);
     if (rc != 0) {
         return -1;
@@ -530,6 +540,53 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
         puts(answer && *answer ? answer : "(no text in the answer)");
         free(answer);
     }
+    return rc;
+}
+
+/* ask [-c | --session ID] [--image PATH]... TEXT: each image read through
+ * the input reader and sniffed as Pi's read does. 2 for a usage error. */
+static int ask_command(pic_store *s, const char *workspace, const char *model, int exec_seconds, int argc, char **argv) {
+    const char *session = NULL;
+    pic_image *images = NULL;
+    char **bytes = NULL;
+    size_t n = 0;
+    int rc = -1, i;
+    if (argc < 1 || !(images = calloc((size_t)argc, sizeof *images)) || !(bytes = calloc((size_t)argc, sizeof *bytes))) {
+        free(images);
+        return argc < 1 ? 2 : -1;
+    }
+    for (i = 0; i < argc - 1; i++) {
+        if (strcmp(argv[i], "-c") == 0 && !session) {
+            session = "latest";
+        } else if (strcmp(argv[i], "--session") == 0 && !session && i + 2 < argc) {
+            session = argv[++i];
+        } else if (strcmp(argv[i], "--image") == 0 && i + 2 < argc) {
+            const char *path = argv[++i];
+            size_t len = 0;
+            if (!(bytes[n] = pic_input_read(path, 256u << 20, 0, &len, NULL))) {
+                (void)snprintf(s->err, sizeof s->err, "cannot read image %s: %s", path, strerror(errno));
+                goto done;
+            }
+            images[n].data = (const unsigned char *)bytes[n];
+            images[n].len = len;
+            if (!(images[n].mime = pic_image_sniff(images[n].data, len < 4100 ? len : 4100))) {
+                (void)snprintf(s->err, sizeof s->err, "%s is not an image (png, jpeg, gif, webp or bmp)", path);
+                n++;
+                goto done;
+            }
+            n++;
+        } else {
+            rc = 2;
+            goto done;
+        }
+    }
+    rc = ask(s, workspace, model, NULL, exec_seconds, session, argv[argc - 1], images, n);
+done:
+    for (size_t k = 0; k < n; k++) {
+        free(bytes[k]);
+    }
+    free(bytes);
+    free(images);
     return rc;
 }
 
@@ -689,7 +746,7 @@ static int repl(const char *db, const char *workspace, const char *model, int ex
         }
         if (!arg) {
             last_session[0] = '\0';
-            rc = ask(&s, workspace, modelbuf, NULL, exec_seconds, current[0] ? current : NULL, in);
+            rc = ask(&s, workspace, modelbuf, NULL, exec_seconds, current[0] ? current : NULL, in, NULL, 0);
             if (last_session[0] && strcmp(last_session, current) != 0) {
                 (void)snprintf(current, sizeof current, "%s", last_session);
             }
@@ -726,7 +783,7 @@ static int repl(const char *db, const char *workspace, const char *model, int ex
             if (line) { /* a prompt template: the model gets what it expands to */
                 (void)snprintf(line, cap, "%s %s", cmd, arg);
                 last_session[0] = '\0';
-                rc = ask(&s, workspace, modelbuf, NULL, exec_seconds, current[0] ? current : NULL, line);
+                rc = ask(&s, workspace, modelbuf, NULL, exec_seconds, current[0] ? current : NULL, line, NULL, 0);
                 if (last_session[0] && strcmp(last_session, current) != 0) {
                     (void)snprintf(current, sizeof current, "%s", last_session);
                 }
@@ -930,12 +987,12 @@ int main(int argc, char **argv) {
         char real[PATH_MAX];
         (void)pic_workspace_touch(realpath(workspace, real) ? real : workspace, db);
     }
-    if (strcmp(argv[i], "ask") == 0 && argc - i == 2) {
-        rc = ask(&s, workspace, model, NULL, exec_seconds, NULL, argv[i + 1]);
-    } else if (strcmp(argv[i], "ask") == 0 && argc - i == 3 && strcmp(argv[i + 1], "-c") == 0) {
-        rc = ask(&s, workspace, model, NULL, exec_seconds, "latest", argv[i + 2]);
-    } else if (strcmp(argv[i], "ask") == 0 && argc - i == 4 && strcmp(argv[i + 1], "--session") == 0) {
-        rc = ask(&s, workspace, model, NULL, exec_seconds, argv[i + 2], argv[i + 3]);
+    if (strcmp(argv[i], "ask") == 0) {
+        rc = ask_command(&s, workspace, model, exec_seconds, argc - i - 1, argv + i + 1);
+        if (rc == 2) {
+            pic_close(&s);
+            return usage();
+        }
     } else if (strcmp(argv[i], "submit") == 0 && (argc - i == 3 || (argc - i == 5 && strcmp(argv[i + 3], "--session") == 0))) {
         int duplicate = 0;
         char joined[64];

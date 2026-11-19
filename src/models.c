@@ -441,6 +441,7 @@ int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap
             out->context_window = known_models[i].context_window;
             out->max_tokens = known_models[i].max_tokens;
             out->reasoning = known_models[i].reasoning;
+            out->image_input = 1; /* every one takes text and images */
         }
     }
     if (file) {
@@ -491,6 +492,11 @@ int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap
         }
         if (number(db, obj, "$.contextWindow", &v) && v > 0) {
             out->context_window = v;
+        }
+        if ((s = sql_text(db, "SELECT CASE json_type(?1, '$.input') WHEN 'array' THEN EXISTS (SELECT 1 FROM"
+                              " json_each(?1, '$.input') WHERE value = 'image') END", obj, NULL, NULL))) {
+            out->image_input = strcmp(s, "1") == 0;
+            free(s);
         }
         if (number(db, obj, "$.maxTokens", &v) && v > 0) {
             out->max_tokens = v;
