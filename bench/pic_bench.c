@@ -3,17 +3,24 @@
  *   journal/...  one durable commit, as each tool call makes two
  *   turn/...     one scripted turn with the tool, journal and all
  *   decode/...   one streamed reply (500 text deltas, a 50-piece tool call) per API
+ *   context/...  Pi's context estimate on a long conversation (~200 entries, 400 KB)
+ *   request/...  one full request on that conversation, per API, at a local server
  *   process/...  pic start-up: open, recover and check an existing journal
  * Prints "name<TAB>median_us<TAB>p95_us<TAB>runs" per measurement.
  * Usage: pic_bench PIC_BINARY [SCALE] (SCALE multiplies the run counts) */
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "compact.h"
 #include "anthropic.h"
 #include "openai_chat.h"
 #include "openai_responses.h"
@@ -374,6 +381,190 @@ static void bench_decoders(void) {
     sqlite3_close(db);
 }
 
+/* ---- long conversations: what grows with the history ---------------- */
+
+/* A short text answer per API, so a run makes exactly one request. */
+static const char long_anthropic[] =
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"x\",\"usage\":{\"input_tokens\":1}}}\n\n"
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n"
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+static const char long_chat[] =
+    "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\n"
+    "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+    "data: [DONE]\n\n";
+static const char long_responses[] =
+    "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\","
+    "\"id\":\"m\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\",\"annotations\":[]}]}}\n\n"
+    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":"
+    "[{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\","
+    "\"annotations\":[]}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n";
+
+/* A local HTTP server answering every request with BODY as an event stream;
+ * it exits on its own after ten minutes. Returns its pid; *port is set. */
+static pid_t serve(const char *body, int *port) {
+    struct sockaddr_in a;
+    socklen_t len = sizeof a;
+    int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    pid_t pid;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(fd, 16) != 0 ||
+        getsockname(fd, (struct sockaddr *)&a, &len) != 0) {
+        perror("serve");
+        exit(1);
+    }
+    *port = ntohs(a.sin_port);
+    pid = fork();
+    if (pid != 0) {
+        close(fd);
+        return pid;
+    }
+    (void)alarm(600);
+    for (;;) {
+        int c = accept(fd, NULL, NULL);
+        char *req = NULL, head[256];
+        size_t used = 0, cap = 0, want = 0;
+        if (c < 0) {
+            continue;
+        }
+        for (;;) { /* the headers, then Content-Length bytes of body */
+            char *end;
+            ssize_t n;
+            if (used + 65536 > cap) {
+                char *grown = realloc(req, cap = cap ? cap * 2 : 1 << 20);
+                if (!grown) {
+                    _exit(1);
+                }
+                req = grown;
+            }
+            n = read(c, req + used, cap - used - 1);
+            if (n <= 0) {
+                break;
+            }
+            used += (size_t)n;
+            req[used] = '\0';
+            end = strstr(req, "\r\n\r\n");
+            if (end && !want) {
+                char *cl = strcasestr(req, "content-length:");
+                want = (size_t)(end + 4 - req) + (cl && cl < end ? strtoul(cl + 15, NULL, 10) : 0);
+            }
+            if (want && used >= want) {
+                break;
+            }
+        }
+        (void)snprintf(head, sizeof head,
+                       "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                       strlen(body));
+        if (write(c, head, strlen(head)) < 0 || write(c, body, strlen(body)) < 0) {
+            /* the client went away; nothing to do */
+        }
+        close(c);
+        free(req);
+    }
+}
+
+/* A conversation of 100 read calls on a 4 KB file (about 200 entries,
+ * 400 KB of tool output), then: Pi's context estimate in-process, and one
+ * full request (path, request body, stream, commit) per API. */
+static void bench_long(char *pic) {
+    char db[512], script[512], file[512], url[128], cw[] = "--context-window", zero[] = "0";
+    static const struct {
+        const char *name, *model, *body, *path;
+    } apis[] = {
+        {"request/anthropic-long", "anthropic/bench", long_anthropic, "/v1/messages"},
+        {"request/chat-long", "openrouter/bench/model", long_chat, "/v1/chat/completions"},
+        {"request/responses-long", "openai/bench-model", long_responses, "/v1/responses"},
+    };
+    FILE *f;
+    (void)snprintf(db, sizeof db, "%s/long.sqlite", dir);
+    (void)snprintf(script, sizeof script, "%s/long.script", dir);
+    (void)snprintf(file, sizeof file, "%s/r.txt", dir);
+    make_file("r.txt", 4096);
+    f = fopen(script, "w");
+    if (!f) {
+        exit(1);
+    }
+    for (int i = 0; i < 100; i++) {
+        fputs("tool raw read {\"path\":\"r.txt\"}\n", f);
+    }
+    fputs("text done\n", f);
+    fclose(f);
+    {
+        char *submit[] = {pic, "--workspace", dir, "--db", db, "submit", "k0", "start", NULL};
+        char *run[] = {pic, "--workspace", dir, "--db", db, "run", "--script", script, NULL};
+        if (run_pic(submit) < 0 || run_pic(run) < 0) {
+            fprintf(stderr, "long: could not build the conversation\n");
+            exit(1);
+        }
+    }
+    {
+        pic_store s;
+        sqlite3_int64 sub = 0;
+        sqlite3_stmt *q = NULL;
+        int runs = 30 * scale;
+        double *t = calloc((size_t)runs, sizeof *t);
+        char *submit[] = {pic, "--workspace", dir, "--db", db, "submit", "k1", "go", "--session", "latest", NULL};
+        if (!t || run_pic(submit) < 0 || pic_open(&s, db) != 0 ||
+            sqlite3_prepare_v2(s.db, "SELECT max(id) FROM pic_submission", -1, &q, NULL) != SQLITE_OK ||
+            sqlite3_step(q) != SQLITE_ROW) {
+            fprintf(stderr, "long: estimate setup\n");
+            exit(1);
+        }
+        sub = sqlite3_column_int64(q, 0);
+        sqlite3_finalize(q);
+        for (int i = 0; i < runs; i++) {
+            long tokens = 0;
+            double t0 = now_us();
+            if (pic_context_tokens(s.db, sub, &tokens) != 0 || tokens < 100000) {
+                fprintf(stderr, "long: estimate %ld\n", tokens);
+                exit(1);
+            }
+            t[i] = now_us() - t0;
+        }
+        report("context/estimate-long", t, runs);
+        pic_close(&s);
+        free(t);
+        {
+            char *cancel[] = {pic, "--workspace", dir, "--db", db, "cancel", "k1", NULL};
+            if (run_pic(cancel) < 0) {
+                exit(1);
+            }
+        }
+    }
+    (void)setenv("ANTHROPIC_API_KEY", "bench", 1);
+    (void)setenv("OPENROUTER_API_KEY", "bench", 1);
+    (void)setenv("OPENAI_API_KEY", "bench", 1);
+    (void)setenv("PIC_PI_EXPORT", "0", 1);
+    for (size_t k = 0; k < sizeof apis / sizeof apis[0]; k++) {
+        int port = 0, runs = 20 * scale;
+        double *t = calloc((size_t)runs, sizeof *t);
+        pid_t server = serve(apis[k].body, &port);
+        char model[64];
+        (void)snprintf(url, sizeof url, "http://127.0.0.1:%d%s", port, apis[k].path);
+        (void)snprintf(model, sizeof model, "%s", apis[k].model);
+        for (int i = 0; t && i < runs; i++) {
+            char key[32];
+            char *submit[] = {pic, "--workspace", dir, "--db", db, "submit", key, "go", "--session", "latest", NULL};
+            char *run[] = {pic, "--workspace", dir, "--db", db, cw, zero, "run", "--model", model, "--api-url", url, NULL};
+            (void)snprintf(key, sizeof key, "%s-%d", apis[k].name, i);
+            if (run_pic(submit) < 0 || (t[i] = run_pic(run)) < 0) {
+                fprintf(stderr, "%s failed\n", apis[k].name);
+                kill(server, SIGKILL);
+                exit(1);
+            }
+        }
+        kill(server, SIGKILL);
+        (void)waitpid(server, NULL, 0);
+        report(apis[k].name, t, runs);
+        free(t);
+    }
+}
+
 static void bench_process(char *pic) {
     char db[512];
     int runs = 50 * scale;
@@ -413,6 +604,7 @@ int main(int argc, char **argv) {
     bench_journal();
     bench_turns(argv[1]);
     bench_decoders();
+    bench_long(argv[1]);
     bench_process(argv[1]);
     (void)snprintf(cmd, sizeof cmd, "rm -rf -- '%s'", dir);
     return system(cmd) == 0 ? 0 : 1;
