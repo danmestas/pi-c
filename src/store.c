@@ -20,20 +20,36 @@ static const char schema_sql[] =
     "  request_key TEXT NOT NULL UNIQUE,"
     "  content TEXT NOT NULL,"
     "  status TEXT NOT NULL CHECK(status IN ('admitted','answered','failed')),"
-    "  error TEXT);"
+    "  error TEXT,"
+    "  session_id TEXT);"
+    /* A conversation: a path through the tree of entries, ending at its head.
+     * Its opening system prompt and tools are frozen at its first request;
+     * instructions_hash fingerprints the project instructions it last saw. */
+    "CREATE TABLE IF NOT EXISTS pic_session("
+    "  id TEXT PRIMARY KEY,"
+    "  name TEXT,"
+    "  created_ms INTEGER NOT NULL,"
+    "  updated_ms INTEGER NOT NULL,"
+    "  head_seq INTEGER,"
+    "  forked_from TEXT,"
+    "  system_prompt TEXT,"
+    "  tools TEXT,"
+    "  instructions_hash TEXT);"
     /* user: the text; tool_result: the tool's output; assistant and answer:
      * Pi's neutral content array in body, the provider's content verbatim in
      * native, and the reply's origin (provider, api, model). */
     "CREATE TABLE IF NOT EXISTS pic_entry("
     "  seq INTEGER PRIMARY KEY,"
     "  submission_id INTEGER NOT NULL,"
-    "  kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer')),"
+    "  kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer','instructions')),"
     "  body TEXT NOT NULL,"
     "  effect_id INTEGER,"
     "  native TEXT,"
     "  provider TEXT,"
     "  api TEXT,"
-    "  model TEXT);"
+    "  model TEXT,"
+    "  parent_seq INTEGER,"
+    "  created_ms INTEGER);"
     /* One row per tool call; an assistant entry may carry several. */
     "CREATE TABLE IF NOT EXISTS pic_effect("
     "  id INTEGER PRIMARY KEY,"
@@ -64,6 +80,18 @@ static const char schema_sql[] =
     "  request_id TEXT,"
     "  error TEXT,"
     "  UNIQUE(submission_id, turn, attempt));";
+
+/* Links every new entry into its conversation: its parent is the session's
+ * head, and the head moves to it. Run inside the inserting transaction, so
+ * the tree is consistent on every path, recovery and cancel included. */
+static const char link_sql[] =
+    "CREATE TRIGGER IF NOT EXISTS pic_entry_link AFTER INSERT ON pic_entry WHEN NEW.parent_seq IS NULL BEGIN"
+    "  UPDATE pic_entry SET parent_seq = (SELECT s.head_seq FROM pic_session s JOIN pic_submission u"
+    "    ON u.session_id = s.id WHERE u.id = NEW.submission_id),"
+    "    created_ms = coalesce(NEW.created_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER)) WHERE seq = NEW.seq;"
+    "  UPDATE pic_session SET head_seq = NEW.seq, updated_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)"
+    "    WHERE id = (SELECT session_id FROM pic_submission WHERE id = NEW.submission_id);"
+    "END;";
 
 static int fail(pic_store *s, const char *fmt, ...) {
     va_list ap;
@@ -121,19 +149,8 @@ static int take_lock(pic_store *s, const char *db_path) {
  * Version 3 kept only the Anthropic content of each reply: it becomes the
  * native form, its neutral form is derived, and its origin is anthropic with
  * the model unknown, so any model is sent it converted, never verbatim. */
-static int migrate(pic_store *s) {
+static int migrate_from_3(pic_store *s) {
     sqlite3_stmt *q = NULL;
-    char version[16] = "";
-    if (sqlite3_prepare_v2(s->db, "SELECT value FROM pic_meta WHERE key='schema_version'", -1, &q, NULL) != SQLITE_OK) {
-        return fail(s, "sql: %s", sqlite3_errmsg(s->db));
-    }
-    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
-        (void)snprintf(version, sizeof version, "%s", (const char *)sqlite3_column_text(q, 0));
-    }
-    sqlite3_finalize(q);
-    if (strcmp(version, "3") != 0) {
-        return 0; /* new, current, or a version schema_version_ok refuses */
-    }
     if (pic_exec(s, "ALTER TABLE pic_entry ADD COLUMN native TEXT;"
                     "ALTER TABLE pic_entry ADD COLUMN provider TEXT;"
                     "ALTER TABLE pic_entry ADD COLUMN api TEXT;"
@@ -168,7 +185,57 @@ static int migrate(pic_store *s) {
     return pic_exec(s, "UPDATE pic_generation SET stop_reason=CASE stop_reason WHEN 'end_turn' THEN 'stop'"
                        " WHEN 'stop_sequence' THEN 'stop' WHEN 'max_tokens' THEN 'length' WHEN 'tool_use' THEN 'toolUse'"
                        " WHEN 'pause_turn' THEN 'pause' ELSE stop_reason END;"
-                       "UPDATE pic_meta SET value='" PIC_SCHEMA_VERSION "' WHERE key='schema_version'");
+                       "UPDATE pic_meta SET value='4' WHERE key='schema_version'");
+}
+
+/* Version 4 had no conversations: each submission becomes its own session,
+ * its entries chained in order; pic_entry is rebuilt for the new kind and
+ * columns (a CHECK constraint cannot be altered). The frozen system prompt
+ * is taken at the session's next request. */
+static int migrate_from_4(pic_store *s) {
+    return pic_exec(
+        s, "CREATE TABLE pic_entry_v5(seq INTEGER PRIMARY KEY, submission_id INTEGER NOT NULL,"
+           " kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer','instructions')),"
+           " body TEXT NOT NULL, effect_id INTEGER, native TEXT, provider TEXT, api TEXT, model TEXT,"
+           " parent_seq INTEGER, created_ms INTEGER);"
+           "INSERT INTO pic_entry_v5 SELECT seq, submission_id, kind, body, effect_id, native, provider, api, model,"
+           " (SELECT max(p.seq) FROM pic_entry p WHERE p.submission_id = e.submission_id AND p.seq < e.seq), NULL"
+           " FROM pic_entry e;"
+           "DROP TABLE pic_entry;"
+           "ALTER TABLE pic_entry_v5 RENAME TO pic_entry;"
+           "ALTER TABLE pic_submission ADD COLUMN session_id TEXT;"
+           "INSERT INTO pic_session(id, created_ms, updated_ms, head_seq)"
+           " SELECT printf('s%07d', id), CAST(unixepoch('subsec') * 1000 AS INTEGER),"
+           " CAST(unixepoch('subsec') * 1000 AS INTEGER),"
+           " (SELECT max(seq) FROM pic_entry e WHERE e.submission_id = u.id) FROM pic_submission u;"
+           "UPDATE pic_submission SET session_id = printf('s%07d', id);"
+           "UPDATE pic_meta SET value='5' WHERE key='schema_version'");
+}
+
+/* Steps an older journal up to the current version, one version at a time. */
+static int migrate(pic_store *s) {
+    for (;;) {
+        sqlite3_stmt *q = NULL;
+        char version[16] = "";
+        int rc;
+        if (sqlite3_prepare_v2(s->db, "SELECT value FROM pic_meta WHERE key='schema_version'", -1, &q, NULL) != SQLITE_OK) {
+            return fail(s, "sql: %s", sqlite3_errmsg(s->db));
+        }
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            (void)snprintf(version, sizeof version, "%s", (const char *)sqlite3_column_text(q, 0));
+        }
+        sqlite3_finalize(q);
+        if (strcmp(version, "3") == 0) {
+            rc = migrate_from_3(s);
+        } else if (strcmp(version, "4") == 0) {
+            rc = migrate_from_4(s);
+        } else {
+            return 0; /* new, current, or a version schema_version_ok refuses */
+        }
+        if (rc != 0) {
+            return -1;
+        }
+    }
 }
 
 static int schema_version_ok(pic_store *s) {
@@ -219,7 +286,7 @@ int pic_open(pic_store *s, const char *db_path) {
         }
         return -1;
     }
-    if (pic_exec(s, schema_sql) != 0 || migrate(s) != 0 ||
+    if (pic_exec(s, schema_sql) != 0 || migrate(s) != 0 || pic_exec(s, link_sql) != 0 ||
         pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('schema_version','" PIC_SCHEMA_VERSION "')") != 0 ||
         schema_version_ok(s) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
@@ -260,6 +327,18 @@ static const struct {
     {"effect ordinals not 0..n-1 per assistant entry",
      "SELECT count(*) FROM (SELECT entry_seq FROM pic_effect GROUP BY entry_seq HAVING min(ordinal) != 0 OR max(ordinal) != count(*) - 1)"},
     {"effect left started", "SELECT count(*) FROM pic_effect WHERE state='started'"},
+    {"submission without a session",
+     "SELECT count(*) FROM pic_submission u WHERE NOT EXISTS (SELECT 1 FROM pic_session s WHERE s.id = u.session_id)"},
+    {"session head missing",
+     "SELECT count(*) FROM pic_session s WHERE s.head_seq IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pic_entry e WHERE e.seq = s.head_seq)"},
+    {"entry parent missing or not earlier",
+     "SELECT count(*) FROM pic_entry e WHERE e.parent_seq IS NOT NULL AND (e.parent_seq >= e.seq OR NOT EXISTS"
+     " (SELECT 1 FROM pic_entry p WHERE p.seq = e.parent_seq))"},
+    {"a submission's entries are not one chain",
+     "SELECT count(*) FROM pic_entry e WHERE e.kind != 'user' AND e.parent_seq IS NOT"
+     " (SELECT max(p.seq) FROM pic_entry p WHERE p.submission_id = e.submission_id AND p.seq < e.seq)"},
+    {"more than one unfinished submission in a session",
+     "SELECT count(*) FROM (SELECT session_id FROM pic_submission WHERE status = 'admitted' GROUP BY session_id HAVING count(*) > 1)"},
     {"assistant or answer entry without its origin or both forms",
      "SELECT count(*) FROM pic_entry WHERE kind IN ('assistant','answer') AND (native IS NULL OR provider IS NULL"
      " OR api IS NULL OR model IS NULL OR NOT json_valid(body) OR json_type(body) != 'array')"},

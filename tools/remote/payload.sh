@@ -95,6 +95,7 @@ case "$mode" in
         PIC="$PWD/run/pic" sh test/pic/crash.sh
         PIC="$PWD/run/pic" sh test/pic/tools.sh
         PIC="$PWD/run/pic" sh test/pic/migrate.sh
+        PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/sessions.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/provider.sh
         ;;
     *) exit 1 ;;

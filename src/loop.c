@@ -100,14 +100,82 @@ void pic_reply_free(pic_reply *r) {
     memset(r, 0, sizeof *r);
 }
 
-/* Admission is idempotent per request key: a retry finds the original. */
-int pic_submit(pic_store *s, const char *request_key, const char *content, int *duplicate) {
+/* The session a submission joins: SESSION is NULL for a new one, "latest"
+ * for the most recently used, or an id (a unique prefix will do). Inside the
+ * caller's transaction; the id goes to out. */
+static int choose_session(pic_store *s, const char *session, char *out, size_t cap) {
     sqlite3_stmt *q = NULL;
+    sqlite3_int64 busy = 0;
+    int found = 0, step;
+    if (!session) {
+        if (sqlite3_prepare_v2(s->db,
+                               "INSERT INTO pic_session(id, created_ms, updated_ms) VALUES(lower(hex(randomblob(4))),"
+                               " CAST(unixepoch('subsec') * 1000 AS INTEGER), CAST(unixepoch('subsec') * 1000 AS INTEGER))"
+                               " RETURNING id",
+                               -1, &q, NULL) != SQLITE_OK) {
+            return sql_fail(s);
+        }
+    } else if (strcmp(session, "latest") == 0) {
+        if (sqlite3_prepare_v2(s->db, "SELECT id FROM pic_session ORDER BY updated_ms DESC, rowid DESC LIMIT 1", -1, &q,
+                               NULL) != SQLITE_OK) {
+            return sql_fail(s);
+        }
+    } else {
+        if (sqlite3_prepare_v2(s->db, "SELECT id FROM pic_session WHERE id = ?1 OR id LIKE ?1 || '%' LIMIT 2", -1, &q,
+                               NULL) != SQLITE_OK) {
+            return sql_fail(s);
+        }
+        sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
+    }
+    while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+        if (found++ == 0) {
+            (void)snprintf(out, cap, "%s", (const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    if (step != SQLITE_DONE) {
+        return sql_fail(s);
+    }
+    if (found == 0) {
+        (void)snprintf(s->err, sizeof s->err,
+                       session && strcmp(session, "latest") == 0 ? "no session to continue in this journal"
+                                                                 : "no session %s",
+                       session ? session : "");
+        return -1;
+    }
+    if (found > 1) {
+        (void)snprintf(s->err, sizeof s->err, "session prefix %s is not unique", session);
+        return -1;
+    }
+    if (session) {
+        if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM pic_submission WHERE session_id = ? AND status = 'admitted'",
+                               -1, &q, NULL) != SQLITE_OK) {
+            return sql_fail(s);
+        }
+        sqlite3_bind_text(q, 1, out, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            busy = sqlite3_column_int64(q, 0);
+        }
+        sqlite3_finalize(q);
+        if (busy) {
+            (void)snprintf(s->err, sizeof s->err, "session %s is still working on a request (pic run finishes it)", out);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Admission is idempotent per request key: a retry finds the original. The
+ * user entry becomes a child of the session's head (the trigger links it). */
+int pic_submit(pic_store *s, const char *request_key, const char *content, const char *session, int *duplicate,
+               char *session_out, size_t session_cap) {
+    sqlite3_stmt *q = NULL;
+    char chosen[64] = "";
     *duplicate = 0;
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (sqlite3_prepare_v2(s->db, "SELECT content FROM pic_submission WHERE request_key=?", -1, &q, NULL) !=
+    if (sqlite3_prepare_v2(s->db, "SELECT content, session_id FROM pic_submission WHERE request_key=?", -1, &q, NULL) !=
         SQLITE_OK) {
         int rc = sql_fail(s);
         pic_rollback(s);
@@ -117,6 +185,10 @@ int pic_submit(pic_store *s, const char *request_key, const char *content, int *
     if (sqlite3_step(q) == SQLITE_ROW) {
         const char *existing = (const char *)sqlite3_column_text(q, 0);
         int same = existing && strcmp(existing, content) == 0;
+        if (session_cap) {
+            (void)snprintf(session_out, session_cap, "%s",
+                           sqlite3_column_text(q, 1) ? (const char *)sqlite3_column_text(q, 1) : "");
+        }
         sqlite3_finalize(q);
         pic_rollback(s);
         if (!same) {
@@ -127,15 +199,107 @@ int pic_submit(pic_store *s, const char *request_key, const char *content, int *
         return 0;
     }
     sqlite3_finalize(q);
-    if (run_stmt(s, "INSERT INTO pic_submission(request_key,content,status) VALUES(?,?,'admitted')", "tt",
-                 request_key, content) != 0 ||
+    if (choose_session(s, session, chosen, sizeof chosen) != 0 ||
+        run_stmt(s, "INSERT INTO pic_submission(request_key,content,status,session_id) VALUES(?,?,'admitted',?)", "ttt",
+                 request_key, content, chosen) != 0 ||
         append_entry(s, sqlite3_last_insert_rowid(s->db), "user", content) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
         return -1;
     }
+    if (session_cap) {
+        (void)snprintf(session_out, session_cap, "%s", chosen);
+    }
     pic_fault("after-admit");
     return 0;
 }
+
+/* A new session that continues from entry AT of session FROM (default: its
+ * head). Entries are shared, not copied: the new session's head is AT. */
+int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t cap) {
+    char source[64] = "";
+    sqlite3_stmt *q = NULL;
+    int rc = 0;
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(s->db, "SELECT id FROM pic_session WHERE id = ?1 OR id LIKE ?1 || '%' LIMIT 2", -1, &q, NULL) !=
+        SQLITE_OK) {
+        rc = sql_fail(s);
+        pic_rollback(s);
+        return rc;
+    }
+    sqlite3_bind_text(q, 1, from, -1, SQLITE_STATIC);
+    for (int n = 0; sqlite3_step(q) == SQLITE_ROW; n++) {
+        if (n == 0) {
+            (void)snprintf(source, sizeof source, "%s", (const char *)sqlite3_column_text(q, 0));
+        } else {
+            source[0] = '\0';
+            rc = -1;
+        }
+    }
+    sqlite3_finalize(q);
+    if (!source[0]) {
+        pic_rollback(s);
+        (void)snprintf(s->err, sizeof s->err, rc ? "session prefix %s is not unique" : "no session %s", from);
+        return -1;
+    }
+    if (at > 0) {
+        /* AT must be on the source session's path and end a turn: not a user
+         * entry, and no tool call at or before it still waiting for its result. */
+        sqlite3_stmt *v = NULL;
+        int ok = 0;
+        if (sqlite3_prepare_v2(
+                s->db,
+                "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = ?1"
+                " UNION ALL SELECT e.parent_seq FROM pic_entry e JOIN p ON e.seq = p.seq WHERE e.parent_seq IS NOT NULL)"
+                " SELECT EXISTS (SELECT 1 FROM p WHERE seq = ?2)"
+                " AND (SELECT kind FROM pic_entry WHERE seq = ?2) != 'user'"
+                " AND NOT EXISTS (SELECT 1 FROM pic_effect f JOIN pic_entry a ON a.seq = f.entry_seq"
+                "   WHERE a.submission_id = (SELECT submission_id FROM pic_entry WHERE seq = ?2) AND a.seq <= ?2"
+                "   AND NOT EXISTS (SELECT 1 FROM pic_entry r WHERE r.effect_id = f.id AND r.seq <= ?2))",
+                -1, &v, NULL) != SQLITE_OK) {
+            rc = sql_fail(s);
+            pic_rollback(s);
+            return rc;
+        }
+        sqlite3_bind_text(v, 1, source, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(v, 2, at);
+        ok = sqlite3_step(v) == SQLITE_ROW && sqlite3_column_int(v, 0) == 1;
+        sqlite3_finalize(v);
+        if (!ok) {
+            pic_rollback(s);
+            (void)snprintf(s->err, sizeof s->err,
+                           "entry %lld is not a point to fork %s from: it must be on the session and end a turn", (long long)at,
+                           source);
+            return -1;
+        }
+    }
+    if (sqlite3_prepare_v2(
+            s->db,
+            "INSERT INTO pic_session(id, created_ms, updated_ms, head_seq, forked_from, system_prompt, tools, instructions_hash)"
+            " SELECT lower(hex(randomblob(4))), CAST(unixepoch('subsec') * 1000 AS INTEGER),"
+            " CAST(unixepoch('subsec') * 1000 AS INTEGER), CASE WHEN ?2 > 0 THEN ?2 ELSE head_seq END, id,"
+            " system_prompt, tools, instructions_hash FROM pic_session WHERE id = ?1 RETURNING id",
+            -1, &q, NULL) != SQLITE_OK) {
+        rc = sql_fail(s);
+        pic_rollback(s);
+        return rc;
+    }
+    sqlite3_bind_text(q, 1, source, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 2, at);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        (void)snprintf(out, cap, "%s", (const char *)sqlite3_column_text(q, 0));
+    } else {
+        rc = sql_fail(s);
+    }
+    sqlite3_finalize(q);
+    if (rc != 0 || pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    return 0;
+}
+
 
 /* A started replay-unsafe effect may or may not have happened: record that and
  * never run it again. A started replay-safe effect is simply run again. A
@@ -536,7 +700,59 @@ static int record_reply(pic_store *s, sqlite3_int64 submission, sqlite3_int64 ge
 /* Asks the provider for the next turn and records its reply durably. Returns
  * 0 when the turn advanced or failed one attempt, 1 when the submission
  * failed for good (s->err says why), -1 on a store error. */
-static int generate(pic_store *s, pic_provider *provider, sqlite3_int64 submission) {
+/* 16 hex digits of FNV-1a 64: a fingerprint of the project instructions. */
+static void fingerprint(const char *s, char out[17]) {
+    unsigned long long h = 1469598103934665603ull;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 1099511628211ull;
+    }
+    (void)snprintf(out, 17, "%016llx", h);
+}
+
+/* Inside the generation's transaction: freezes the session's system prompt
+ * and tools at its first request; later, appends an instructions entry when
+ * the project instructions changed since the session last saw them. */
+static int sync_session(pic_store *s, const char *workspace, sqlite3_int64 submission) {
+    sqlite3_stmt *q = NULL;
+    char *prompt = NULL, *instructions = pic_project_instructions(workspace), hash[17], seen[17] = "";
+    int frozen = 0, rc = 0;
+    if (!instructions) {
+        (void)snprintf(s->err, sizeof s->err, "cannot read the project instructions");
+        return -1;
+    }
+    fingerprint(instructions, hash);
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT s.system_prompt IS NOT NULL, coalesce(s.instructions_hash, '') FROM pic_session s"
+                           " JOIN pic_submission u ON u.session_id = s.id WHERE u.id = ?",
+                           -1, &q, NULL) != SQLITE_OK) {
+        free(instructions);
+        return sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, submission);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        frozen = sqlite3_column_int(q, 0);
+        (void)snprintf(seen, sizeof seen, "%s", (const char *)sqlite3_column_text(q, 1));
+    }
+    sqlite3_finalize(q);
+    if (!frozen) {
+        prompt = pic_system_prompt(workspace);
+        rc = prompt ? run_stmt(s,
+                               "UPDATE pic_session SET system_prompt = ?, tools = ?, instructions_hash = ?"
+                               " WHERE id = (SELECT session_id FROM pic_submission WHERE id = ?)",
+                               "ttti", prompt, pic_tool_schemas, hash, submission)
+                    : -1;
+    } else if (strcmp(seen, hash) != 0) {
+        rc = append_entry(s, submission, "instructions", *instructions ? instructions : "(no project instructions now)") ||
+             run_stmt(s, "UPDATE pic_session SET instructions_hash = ? WHERE id = (SELECT session_id FROM pic_submission WHERE id = ?)",
+                      "ti", hash, submission);
+    }
+    free(prompt);
+    free(instructions);
+    return rc;
+}
+
+static int generate(pic_store *s, const char *workspace, pic_provider *provider, sqlite3_int64 submission) {
     sqlite3_int64 turn = 0, attempts = 0, generation;
     pic_reply reply;
     char err[PIC_ERR_CAP];
@@ -569,7 +785,7 @@ static int generate(pic_store *s, pic_provider *provider, sqlite3_int64 submissi
         (void)snprintf(s->err, sizeof s->err, "submission %lld failed: %s", (long long)submission, err);
         return 1;
     }
-    if (pic_begin(s) != 0 ||
+    if (pic_begin(s) != 0 || sync_session(s, workspace, submission) != 0 ||
         run_stmt(s, "INSERT INTO pic_generation(submission_id,turn,attempt,state) VALUES(?,?,?,'started')", "iii",
                  submission, turn, attempts + 1) != 0 ||
         pic_commit(s) != 0) {
@@ -636,7 +852,7 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
         }
         rc = run_pending_effect(s, workspace, exec_seconds, submission);
         if (rc == 1) {
-            rc = generate(s, provider, submission);
+            rc = generate(s, workspace, provider, submission);
             if (rc == 1) {
                 any_failed = 1;
                 (void)snprintf(failure, sizeof failure, "%s", s->err);
@@ -670,5 +886,132 @@ int pic_dump(pic_store *s) {
         }
         sqlite3_finalize(q);
     }
+    return 0;
+}
+
+/* The frozen system prompt or tools of a submission's session (malloc'd).
+ * column is "system_prompt" or "tools"; set by the first generation. */
+char *pic_session_text(pic_store *s, int64_t submission, const char *column) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    char sql[200];
+    if (strcmp(column, "system_prompt") != 0 && strcmp(column, "tools") != 0) {
+        return NULL;
+    }
+    (void)snprintf(sql, sizeof sql,
+                   "SELECT s.%s FROM pic_session s JOIN pic_submission u ON u.session_id = s.id WHERE u.id = ?", column);
+    if (sqlite3_prepare_v2(s->db, sql, -1, &q, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    sqlite3_bind_int64(q, 1, submission);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        out = dup_col(q, 0);
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
+/* Resolves a session id or unique prefix ("latest": the most recent). */
+static int resolve_session(pic_store *s, const char *session, char *out, size_t cap) {
+    sqlite3_stmt *q = NULL;
+    int n = 0;
+    if (sqlite3_prepare_v2(s->db,
+                           strcmp(session, "latest") == 0
+                               ? "SELECT id FROM pic_session ORDER BY updated_ms DESC, rowid DESC LIMIT 1"
+                               : "SELECT id FROM pic_session WHERE id = ?1 OR id LIKE ?1 || '%' LIMIT 2",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    if (strcmp(session, "latest") != 0) {
+        sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
+    }
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        if (n++ == 0) {
+            (void)snprintf(out, cap, "%s", (const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    if (n != 1) {
+        (void)snprintf(s->err, sizeof s->err, n ? "session prefix %s is not unique" : "no session %s", session);
+        return -1;
+    }
+    return 0;
+}
+
+int pic_sessions(pic_store *s, FILE *out) {
+    sqlite3_stmt *q = NULL;
+    if (sqlite3_prepare_v2(
+            s->db,
+            "SELECT s.id, coalesce(s.name, '-'), strftime('%Y-%m-%d %H:%M', s.updated_ms / 1000, 'unixepoch', 'localtime'),"
+            " (SELECT count(*) FROM pic_submission u WHERE u.session_id = s.id),"
+            " coalesce(replace(substr((SELECT u.content FROM pic_submission u WHERE u.session_id = s.id ORDER BY u.id LIMIT 1),"
+            "   1, 60), char(10), ' '), '(forked from ' || s.forked_from || ')', '')"
+            " FROM pic_session s ORDER BY s.updated_ms DESC, s.rowid DESC",
+            -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        fprintf(out, "%s  %-16s %s  %3lld  %s\n", (const char *)sqlite3_column_text(q, 0),
+                (const char *)sqlite3_column_text(q, 1), (const char *)sqlite3_column_text(q, 2),
+                (long long)sqlite3_column_int64(q, 3), (const char *)sqlite3_column_text(q, 4));
+    }
+    sqlite3_finalize(q);
+    return 0;
+}
+
+int pic_session_name(pic_store *s, const char *session, const char *name) {
+    char id[64];
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    if (resolve_session(s, session, id, sizeof id) != 0 ||
+        run_stmt(s, "UPDATE pic_session SET name = ? WHERE id = ?", "tt", name, id) != 0 || pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    return 0;
+}
+
+/* The conversation along a session's path: your messages, the replies'
+ * text, tool calls with their first result line, instruction updates. */
+int pic_session_log(pic_store *s, const char *session, FILE *out) {
+    sqlite3_stmt *q = NULL;
+    char id[64];
+    if (resolve_session(s, session, id, sizeof id) != 0) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(
+            s->db,
+            "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = ?1"
+            " UNION ALL SELECT x.parent_seq FROM pic_entry x JOIN p ON x.seq = p.seq WHERE x.parent_seq IS NOT NULL)"
+            " SELECT e.seq, e.kind, CASE e.kind"
+            "  WHEN 'user' THEN e.body"
+            "  WHEN 'tool_result' THEN substr(replace(e.body, char(10), ' '), 1, 100)"
+            "  WHEN 'instructions' THEN 'project instructions updated'"
+            "  ELSE coalesce((SELECT group_concat(CASE json_extract(value,'$.type')"
+            "    WHEN 'text' THEN json_extract(value,'$.text')"
+            "    WHEN 'toolCall' THEN '-> ' || json_extract(value,'$.name') || ' ' ||"
+            "      substr(coalesce(json_extract(value,'$.arguments.command'), json_extract(value,'$.arguments.path'), ''), 1, 80)"
+            "    END, char(10)) FROM json_each(e.body) WHERE json_extract(value,'$.type') IN ('text','toolCall')), '')"
+            "  END, coalesce(e.model, '')"
+            " FROM pic_entry e JOIN p ON p.seq = e.seq ORDER BY e.seq",
+            -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *kind = (const char *)sqlite3_column_text(q, 1), *text = (const char *)sqlite3_column_text(q, 2);
+        if (strcmp(kind, "user") == 0) {
+            fprintf(out, "\n[%lld] you: %s\n", (long long)sqlite3_column_int64(q, 0), text);
+        } else if (strcmp(kind, "tool_result") == 0) {
+            fprintf(out, "[%lld]    = %s\n", (long long)sqlite3_column_int64(q, 0), text);
+        } else if (strcmp(kind, "instructions") == 0) {
+            fprintf(out, "[%lld] (%s)\n", (long long)sqlite3_column_int64(q, 0), text);
+        } else if (*text) {
+            fprintf(out, "[%lld] pic (%s): %s\n", (long long)sqlite3_column_int64(q, 0),
+                    (const char *)sqlite3_column_text(q, 3), text);
+        }
+    }
+    sqlite3_finalize(q);
     return 0;
 }
