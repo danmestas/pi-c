@@ -16,8 +16,22 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 2. **Real provider: done** (details below).
 3. **Usable tool set and context assembly: done** (details below); landed at `6a67cdb25a60`. Exit test (you complete a real task) still open.
 4. **Any model: done** (details below). Provider-neutral journal, model registry, OpenAI Chat Completions (OpenAI, OpenRouter, OpenAI-compatible servers) and OpenAI Responses adapters.
-5. **Sessions.** Follow-ups, continue, list, name, fork; pic's own compaction (Pi's algorithm, any model); the ctx outbox plus `ctx ingest` upstream.
+5. **Sessions: next, detailed below.** Follow-ups, continue, list, name, fork; pic's own compaction (Pi's algorithm, any model); the ctx outbox plus `ctx ingest` upstream.
 6. **Clients and release.** print/JSON mode, then TUI; release qualification with PGO, Fil-C, and MC/DC on the journal and parsers only.
+
+## Stage 5: sessions and compaction
+
+**Goal:** you keep working in one conversation across `pic ask` calls, branch it, and run it as long as you like on any model, with the journal never losing a turn.
+
+**Sessions (Pi's model, in the journal):** a session is a path through a tree of entries. Each entry gains `parent_seq`; a session has a head (its leaf). A new submission's user entry is a child of its session's head, so follow-ups continue the conversation and a request is built from the path from the head back to the root. One admitted submission per session at a time. The session's system prompt and tool list are frozen when it starts and reused for every request (append-only histories keep thinking valid and prompt caches warm; editing `AGENTS.md` mid-session therefore applies to new sessions).
+
+**Commands:** `pic ask TEXT` starts a session (Pi's default); `pic ask -c TEXT` continues the most recent session in the workspace; `pic ask --session ID TEXT` continues that one; `pic sessions` lists them (id, name, created, last used, turns, first message); `pic name ID NAME`; `pic fork ID [--at SEQ]` starts a new session from a point in another (Pi's `/fork`; entries are shared, not copied); `pic log [ID]` prints the conversation.
+
+**Compaction (Pi's algorithm, any model):** after each reply, when the context estimate (the last reply's usage plus chars/4 for what followed) exceeds the model's context window minus 16384 reserve tokens, pic compacts before the next request; `pic compact [ID] [INSTRUCTIONS]` does it on demand. The cut keeps about 20000 recent tokens, never separates a tool call from its result, and handles a split turn as Pi does. The summary is a provider request (journaled and retried like any generation) using Pi's summarization and update prompts and conversation serialization, with read and modified files tracked. The compaction entry records the summary, the first kept entry and the tokens before. Requests then send the summary as a user message (Pi's wording), the kept entries, and what followed. Kept entries from before the compaction go out without their thinking, for every provider: current models bind thinking to the full history before it. A context-length error from the provider compacts and retries once.
+
+**ctx:** finished turns go to an outbox table; `pic export [--since SEQ]` writes them as neutral records (session, seq, role, timestamp, workspace, text). With real records in hand, file the `ctx ingest` feature request in ctx (your repo) and wire `pic` to hand records to it when ctx is installed.
+
+**Tests:** crash cases for admission into a session, fork, and every compaction commit point; follow-up, continue, fork and frozen-prompt cases per adapter against the fake server; compaction on a long scripted session (cut points, split turn, update of a previous summary, thinking stripped from kept turns, overflow retry); migration of schema-4 journals; benchmarks for path building and compaction; Fil-C.
 
 ## Stage 4: any model
 
