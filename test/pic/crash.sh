@@ -288,3 +288,85 @@ if command -v sqlite3 > /dev/null 2>&1; then
     [ "$(sqlite3 "$DB" 'SELECT count(*) FROM pic_output')" = 0 ] || fail 'trunc: output journaled without its result'
 fi
 printf 'PASS: trunc: crash after a truncated exec leaves it unknown and no temp file\n'
+
+# Steering and follow-ups (--commands) are journaled as they arrive and
+# delivered exactly once: a crash after one is queued, after a steer becomes
+# a user entry, or after a follow-up becomes the next request loses nothing
+# and repeats nothing when the run resumes (without --commands).
+printf 'tool exec touch started; %s\ntext done\n' "$HOLD" > "$T/steer.script"
+steer_crash() { # steer_crash POINT SUBMISSIONS
+    fresh "steer-$(printf '%s' "$1" | tr ':' '-')"
+    pic submit job-1 'make notes' > /dev/null
+    rm -f "$T/in"
+    mkfifo "$T/in"
+    env PIC_CRASH_AT="$1" "$PIC" --db "$DB" --workspace "$WS" --json --commands run --script "$T/steer.script" \
+        < "$T/in" > "$T/steer.ev" 2>/dev/null &
+    spid=$!
+    exec 3> "$T/in"
+    await "$WS/started"
+    printf '%s\n' '{"type":"steer","message":"steer now"}' >&3
+    if [ "$1" != after-enqueue:1 ]; then
+        i=0
+        until grep -q '"command":"steer","success":true' "$T/steer.ev"; do
+            i=$((i + 1)); [ "$i" -lt 600 ] || fail "$1: no steer response"; sleep 0.1
+        done
+        printf '%s\n' '{"type":"follow_up","message":"and then"}' >&3
+        if [ "$1" != after-enqueue:2 ]; then
+            i=0
+            until grep -q '"command":"follow_up","success":true' "$T/steer.ev"; do
+                i=$((i + 1)); [ "$i" -lt 600 ] || fail "$1: no follow_up response"; sleep 0.1
+            done
+            touch "$WS/release"
+        fi
+    fi
+    rc=0
+    wait "$spid" || rc=$?
+    exec 3>&-
+    [ "$rc" = 77 ] || fail "$1: expected a crash, got $rc"
+    touch "$WS/release"
+    pic run --script "$T/steer.script" > /dev/null
+    pic check > /dev/null || fail "$1: integrity check"
+    out=$(pic dump)
+    [ "$(printf '%s\n' "$out" | grep -c ' user | steer now$')" = 1 ] || fail "$1: steer entries: $(printf '%s\n' "$out" | grep '^entry')"
+    [ "$(printf '%s\n' "$out" | grep -c '^submission .* answered ')" = "$2" ] || fail "$1: submissions: $(printf '%s\n' "$out" | grep '^submission')"
+    [ "$(printf '%s\n' "$out" | grep -c '^queued .* delivered entry=')" = "$2" ] || fail "$1: queued: $(printf '%s\n' "$out" | grep '^queued')"
+    [ "$(printf '%s\n' "$out" | grep -c '^queued .* queued |')" = 0 ] || fail "$1: left queued"
+    if [ "$2" = 2 ]; then
+        [ "$(printf '%s\n' "$out" | grep -c ' user | and then$')" = 1 ] || fail "$1: follow-up entries"
+    fi
+    printf 'PASS: steer: crash at %s, resumed: delivered once (%s requests)\n' "$1" "$2"
+}
+steer_crash after-enqueue:1 1
+steer_crash after-enqueue:2 2
+steer_crash after-steer:1 2
+steer_crash after-answer:1 2
+
+# Steer mode all, crashing right after both steers became entries together:
+# the resumed run delivers neither again.
+fresh steer-all
+pic submit job-1 'make notes' > /dev/null
+rm -f "$T/in"
+mkfifo "$T/in"
+env PIC_CRASH_AT=after-steer:1 "$PIC" --db "$DB" --workspace "$WS" --json --commands run --script "$T/steer.script" \
+    < "$T/in" > "$T/steer.ev" 2>/dev/null &
+spid=$!
+exec 3> "$T/in"
+await "$WS/started"
+printf '%s\n' '{"type":"set_steering_mode","mode":"all"}' '{"type":"steer","message":"one"}' '{"type":"steer","message":"two"}' >&3
+i=0
+until grep -q '"steering":\["one","two"\]' "$T/steer.ev"; do
+    i=$((i + 1)); [ "$i" -lt 600 ] || fail "steer-all: not queued"; sleep 0.1
+done
+touch "$WS/release"
+rc=0
+wait "$spid" || rc=$?
+exec 3>&-
+[ "$rc" = 77 ] || fail "steer-all: expected a crash, got $rc"
+pic run --script "$T/steer.script" > /dev/null
+pic check > /dev/null || fail "steer-all: integrity check"
+pic dump > "$T/steer.dump"
+[ "$(grep -c '^entry .* 1 user | one$' "$T/steer.dump")" = 1 ] && [ "$(grep -c '^entry .* 1 user | two$' "$T/steer.dump")" = 1 ] ||
+    fail "steer-all: $(grep '^entry' "$T/steer.dump")"
+[ "$(grep -c '^submission ' "$T/steer.dump")" = 1 ] || fail "steer-all: an extra request"
+grep -q '^submission 1 job-1 answered' "$T/steer.dump" || fail "steer-all: not answered"
+printf 'PASS: steer: mode all, crash after delivery, resumed: each delivered once\n'

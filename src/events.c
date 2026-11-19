@@ -86,6 +86,22 @@ void pic_ev_agent_start(pic_store *s, const char *request_key, const char *text,
     }
     fputc('}', e->out);
     line_end(e);
+    pic_ev_user_message(s, text);
+}
+
+void pic_ev_user_message(pic_store *s, const char *text) {
+    pic_events *e = s->events;
+    if (!e) {
+        return;
+    }
+    if (!e->json) {
+        if (e->notes) {
+            settle(e);
+            fprintf(e->notes, "pic: delivered: %s\n", text);
+            fflush(e->notes);
+        }
+        return;
+    }
     for (int i = 0; i < 2; i++) {
         fputs(i ? "{\"type\":\"message_end\"" : "{\"type\":\"message_start\"", e->out);
         fputs(",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":", e->out);
@@ -93,6 +109,15 @@ void pic_ev_agent_start(pic_store *s, const char *request_key, const char *text,
         fputs("}]}}", e->out);
         line_end(e);
     }
+}
+
+void pic_ev_line(pic_store *s, const char *json) {
+    pic_events *e = s->events;
+    if (!e || !e->json || !json) {
+        return;
+    }
+    fputs(json, e->out);
+    line_end(e);
 }
 
 void pic_ev_agent_end(pic_store *s, const char *request_key, const char *status, const char *error) {

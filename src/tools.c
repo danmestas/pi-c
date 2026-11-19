@@ -832,6 +832,14 @@ static void supervise(const char *workspace, const char *command, int seconds, i
         if (chdir(workspace) != 0) {
             _exit(126);
         }
+        {
+            /* No input, as in Pi: stdin may be pic's command channel. */
+            int null_fd = open("/dev/null", O_RDONLY);
+            if (null_fd >= 0) {
+                (void)dup2(null_fd, STDIN_FILENO);
+                close(null_fd);
+            }
+        }
         (void)dup2(pipefd[1], STDOUT_FILENO);
         (void)dup2(pipefd[1], STDERR_FILENO);
         close(pipefd[0]);
@@ -945,12 +953,18 @@ static void supervise(const char *workspace, const char *command, int seconds, i
  * the supervisor to kill the command; it still reports. -1 on EOF or error. */
 static int pull(int report_fd, int gate_fd, int *told, char *dst, size_t n) {
     for (size_t got = 0; got < n;) {
-        struct pollfd p = {report_fd, POLLIN, 0};
+        struct pollfd p[2] = {{report_fd, POLLIN, 0}, {pic_side_ready ? pic_side_fd : -1, POLLIN, 0}};
         ssize_t r;
         if (pic_interrupted && !*told) {
             *told = write_all(gate_fd, "c", 1) == 0;
         }
-        if (poll(&p, 1, 200) <= 0 || p.revents == 0) {
+        if (poll(p, 2, 200) <= 0) {
+            continue;
+        }
+        if (p[1].revents) {
+            pic_side_ready();
+        }
+        if (p[0].revents == 0) {
             continue;
         }
         r = read(report_fd, dst + got, n - got);

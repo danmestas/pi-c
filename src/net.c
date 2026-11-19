@@ -69,30 +69,48 @@ static int why(pic_net *n, const char *fmt, ...) {
 static uint64_t now_ns(void) { return pic_platform_get()->mono_ns(); }
 
 volatile sig_atomic_t pic_interrupted;
+int pic_side_fd = -1;
+void (*pic_side_ready)(void);
 
-/* Waits until fd is ready for ev, within the idle limit and the deadline. */
+void pic_side_poll(int ms) {
+    struct pollfd p = {pic_side_fd, POLLIN, 0};
+    if (pic_side_fd >= 0 && pic_side_ready && poll(&p, 1, ms) > 0 && p.revents) {
+        pic_side_ready();
+    }
+}
+
+/* Waits until fd is ready for ev, within the idle limit and the deadline;
+ * the side descriptor is served meanwhile without counting as progress. */
 static int wait_fd(pic_net *n, int fd, short ev, const char *what) {
+    uint64_t idle_end = now_ns() + (uint64_t)n->idle_ms * 1000000u;
     for (;;) {
-        uint64_t now = now_ns(), left;
+        uint64_t now = now_ns(), left, idle_left;
         int ms, r;
-        struct pollfd p;
+        struct pollfd p[2];
         if (pic_interrupted) {
             return why(n, "%s: interrupted", what);
         }
         if (now >= n->deadline) {
             return why(n, "%s: the request ran past its deadline", what);
         }
-        left = (n->deadline - now) / 1000000u + 1;
-        ms = left < (uint64_t)n->idle_ms ? (int)left : n->idle_ms;
-        p.fd = fd;
-        p.events = ev;
-        p.revents = 0;
-        r = poll(&p, 1, ms);
-        if (r > 0) {
-            return 0;
-        }
-        if (r == 0 && ms == n->idle_ms) {
+        if (now >= idle_end) {
             return why(n, "%s sent nothing for %d seconds", what, n->idle_ms / 1000);
+        }
+        left = (n->deadline - now) / 1000000u + 1;
+        idle_left = (idle_end - now) / 1000000u + 1;
+        ms = (int)(left < idle_left ? left : idle_left);
+        p[0].fd = fd;
+        p[0].events = ev;
+        p[0].revents = 0;
+        p[1].fd = pic_side_ready ? pic_side_fd : -1;
+        p[1].events = POLLIN;
+        p[1].revents = 0;
+        r = poll(p, 2, ms);
+        if (r > 0 && p[1].revents) {
+            pic_side_ready();
+        }
+        if (r > 0 && p[0].revents) {
+            return 0;
         }
         if (r < 0 && errno != EINTR) {
             return why(n, "poll: %s", strerror(errno));
