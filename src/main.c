@@ -672,6 +672,12 @@ int main(int argc, char **argv) {
         }
         i += 2;
     }
+    /* A leftover option (an unknown one, or one missing its value) is an error
+     * before anything is opened: a typo must not create a journal here. */
+    if (i < argc && argv[i][0] == '-') {
+        fprintf(stderr, "pic: unknown option %s\n", argv[i]);
+        return usage();
+    }
     /* The model: --model, else the default saved with pic models --default (or
      * Ctrl+S in the model picker), else pic's own. */
     static char default_saved[256];
