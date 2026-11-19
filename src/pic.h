@@ -63,14 +63,17 @@ typedef struct pic_provider {
     void *state;
     long context_window; /* tokens; 0 means never compact automatically */
     char model[160]; /* "provider/model", for clients (events); "" when unknown */
+    char thinking[16]; /* the thinking level in effect (models.h names); "" when none applies */
 } pic_provider;
 
 /* Scripted provider: turn N of a submission is line N+1 of the script. */
 int pic_provider_script(pic_provider *p, const char *script);
 /* A provider for a resolved model (models.h), over pic's own HTTPS stack;
- * url, when not NULL, replaces the model's endpoint (tests). */
-int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *url, const char *workspace,
-                           char *err, size_t errcap);
+ * url, when not NULL, replaces the model's endpoint (tests). thinking is the
+ * requested level (NULL or "": Pi's default, medium), clamped to what the
+ * model supports. */
+int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *thinking, const char *url,
+                           const char *workspace, char *err, size_t errcap);
 
 /* Cross-provider conversion (transform.c), on a connection where
  * pic_transform_register has run. */

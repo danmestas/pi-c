@@ -2,7 +2,7 @@
 # Regenerates src/model_catalog.inc, pic's built-in snapshot of Pi's model
 # catalog (https://pi.dev/api/models), for the providers and APIs pic has:
 # one row per chat model with its Pi model object (id, name, api, baseUrl,
-# reasoning, contextWindow, maxTokens, compat). At run time pic lays
+# reasoning, contextWindow, maxTokens, compat, thinkingLevelMap). At run time pic lays
 # fresher per-provider data from the same service over it
 # (~/.pic/models-store.json), as Pi does. Needs curl and sqlite3.
 # Usage: sh tools/model-catalog.sh [CATALOG_JSON]   (fetches when not given)
@@ -30,12 +30,15 @@ out=src/model_catalog.inc
                 AND json_extract(x.value,'\$.type') = 'chat'
                 AND json_extract(x.value,'\$.api') IN ('anthropic-messages','openai-completions','openai-responses'))
         SELECT '    {\"' || provider || '\", \"' || replace(json_extract(v,'\$.id'), '\"', '\\\"') || '\", \"' ||
-               replace(replace(json_object('id', json_extract(v,'\$.id'), 'name', json_extract(v,'\$.name'),
+               replace(replace(CASE WHEN json_type(v,'\$.thinkingLevelMap') IS NULL THEN obj
+                                    ELSE json_insert(obj, '\$.thinkingLevelMap', json(json_extract(v,'\$.thinkingLevelMap'))) END,
+                       '\\', '\\\\'), '\"', '\\\"') || '\"},'
+        FROM (SELECT provider, v, json_object('id', json_extract(v,'\$.id'), 'name', json_extract(v,'\$.name'),
                  'api', json_extract(v,'\$.api'), 'baseUrl', json_extract(v,'\$.baseUrl'),
                  'reasoning', json(CASE WHEN json_extract(v,'\$.reasoning') THEN 'true' ELSE 'false' END),
                  'contextWindow', json_extract(v,'\$.contextWindow'), 'maxTokens', json_extract(v,'\$.maxTokens'),
-                 'compat', json(coalesce(json_extract(v,'\$.compat'), '{}'))), '\\', '\\\\'), '\"', '\\\"') || '\"},'
-        FROM m ORDER BY provider, json_extract(v,'\$.id')"
+                 'compat', json(coalesce(json_extract(v,'\$.compat'), '{}'))) AS obj FROM m)
+        ORDER BY provider, json_extract(v,'\$.id')"
     printf '};\n'
 } > "$tmp/out"
 n=$(grep -c '^    {"' "$tmp/out")

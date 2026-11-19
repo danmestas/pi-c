@@ -27,8 +27,16 @@ n=$(pic models --all | wc -l | tr -d ' ')
 DEEPSEEK_API_KEY=k pic models --json > "$T/ds"
 [ "$(wc -l < "$T/ds" | tr -d ' ')" -ge 1 ] || fail "deepseek models with a key"
 grep -qv '"provider":"deepseek"' "$T/ds" && fail "other providers listed: $(grep -v deepseek "$T/ds" | head -1)"
-grep -q '^{"model":"deepseek/[^"]*","provider":"deepseek","id":"[^"]*","name":"[^"]*","contextWindow":[0-9]*,"reasoning":\(true\|false\),"available":true}$' "$T/ds" ||
+grep -q '^{"model":"deepseek/[^"]*","provider":"deepseek","id":"[^"]*","name":"[^"]*","contextWindow":[0-9]*,"reasoning":\(true\|false\),"thinkingLevels":\[\("[a-z]*"\(,"[a-z]*"\)*\)\],"available":true}$' "$T/ds" ||
     fail "json shape: $(head -1 "$T/ds")"
+# Supported levels follow Pi's rules: off unless mapped to null, xhigh and max only
+# when mapped, and only off for a model without reasoning.
+grep -q '"id":"deepseek-v4-pro".*"thinkingLevels":\["off","high","max"\]' "$T/ds" || fail "levels deepseek-v4-pro: $(grep deepseek-v4-pro "$T/ds")"
+ANTHROPIC_API_KEY=k pic models --json > "$T/an"
+grep -q '"id":"claude-fable-5-2".*"thinkingLevels":\["minimal","low","medium","high","xhigh","max"\]' "$T/an" || fail "levels fable: $(grep fable-5-2 "$T/an")"
+grep -q '"id":"claude-haiku-4-5".*"thinkingLevels":\["off","minimal","low","medium","high"\]' "$T/an" || fail "levels haiku: $(grep haiku-4-5 "$T/an")"
+OPENAI_API_KEY=k pic models --json > "$T/oa"
+grep -q '"reasoning":false,"thinkingLevels":\["off"\]' "$T/oa" || fail "levels: no model without reasoning takes only off"
 printf 'PASS: the built-in catalog lists models of providers with a key\n'
 
 # A stored list newer than the snapshot adds and replaces models; one older
@@ -58,3 +66,10 @@ pic models --default nosuch 2> /dev/null && fail "default: unknown model saved"
 pic models --default deepseek/x-new > /dev/null || fail "default: not saved"
 grep -q '"defaultModel":"deepseek/x-new"' "$HOME/.pic/settings.json" || fail "default: $(cat "$HOME/.pic/settings.json")"
 printf 'PASS: pic models --default saves the default model\n'
+
+# The saved default thinking level.
+pic models --thinking-default loud 2> /dev/null && fail "thinking default: unknown level saved"
+pic models --thinking-default high > /dev/null || fail "thinking default: not saved"
+grep -q '"defaultThinkingLevel":"high"' "$HOME/.pic/settings.json" || fail "thinking default: $(cat "$HOME/.pic/settings.json")"
+grep -q '"defaultModel":"deepseek/x-new"' "$HOME/.pic/settings.json" || fail "thinking default: lost the default model"
+printf 'PASS: pic models --thinking-default saves the default thinking level\n'

@@ -18,8 +18,20 @@ typedef struct {
     int max_tokens_field_legacy;     /* max_tokens instead of max_completion_tokens */
     int requires_reasoning_content;  /* empty reasoning_content on replayed turns (DeepSeek) */
     int anthropic_cache_control;     /* OpenRouter anthropic/... models take cache_control */
+    int force_adaptive_thinking;     /* Anthropic: thinking adaptive plus an effort, not a token budget */
     char thinking_format[24];        /* openai, openrouter, deepseek, zai, qwen, together */
 } pic_compat;
+
+/* Pi's thinking levels, lowest first. */
+#define PIC_THINKING_LEVELS 7
+extern const char *const pic_thinking_names[PIC_THINKING_LEVELS];
+
+/* A model's thinkingLevelMap: per level absent, null (unsupported) or the
+ * string the provider takes for it. */
+typedef struct {
+    signed char state[PIC_THINKING_LEVELS]; /* 0 absent, 1 null, 2 string */
+    char value[PIC_THINKING_LEVELS][24];
+} pic_thinking_map;
 
 typedef struct {
     char provider[64];
@@ -32,7 +44,27 @@ typedef struct {
     int reasoning;
     long context_window, max_tokens;
     pic_compat compat;
+    pic_thinking_map thinking_map;
 } pic_model;
+
+/* Pi's getSupportedThinkingLevels: the level names (into out, lowest first)
+ * MODEL takes, and how many. Models without reasoning take only "off"; xhigh
+ * and max only when the map defines them; levels mapped to null are out. */
+int pic_model_thinking_levels(const pic_model *m, const char *out[PIC_THINKING_LEVELS]);
+/* Pi's clampThinkingLevel: LEVEL if supported, else the nearest supported
+ * level above it, else below (a name from pic_thinking_names). */
+const char *pic_model_thinking_clamp(const pic_model *m, const char *level);
+/* What the provider takes for LEVEL: 0 when the map has no entry, 1 when it
+ * maps to null, 2 with *value set to the mapped string. */
+int pic_model_thinking_map(const pic_model *m, const char *level, const char **value);
+/* The effort string sent for LEVEL (not "off"): the map's string, else the
+ * level's own name (Pi's thinkingLevelMap?.[level] ?? level). */
+const char *pic_model_thinking_effort(const pic_model *m, const char *level);
+/* The index of LEVEL in pic_thinking_names, or -1. */
+int pic_thinking_index(const char *level);
+/* The supported levels of a Pi model object (a catalog or models-file entry)
+ * as a JSON array of names, for listings. */
+void pic_model_thinking_json(const char *model_json, char *out, size_t cap);
 
 /* Resolves NAME ("provider/model", or a bare built-in model id) using the
  * built-in table and the user's models file. 0, or -1 with err. */

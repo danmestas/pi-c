@@ -9,7 +9,6 @@
 #include "openai_responses.h"
 #include "provider_http.h"
 
-#define REASONING_EFFORT "medium" /* Pi's default thinking level */
 
 typedef struct {
     pic_model model;
@@ -118,17 +117,20 @@ static char *build_input(pic_store *s, const state *st, int64_t submission, cons
     return sqlite3_str_finish(out);
 }
 
-static char *build_body(pic_store *s, const state *st, const char *input, const char *tools) {
+static char *build_body(pic_store *s, const state *st, const char *level, const char *input, const char *tools) {
     sqlite3_stmt *q = NULL;
     char *body = NULL;
+    const char *off_value = NULL;
+    int on = strcmp(level, "off") != 0, off_state = pic_model_thinking_map(&st->model, "off", &off_value);
     if (sqlite3_prepare_v2(
             s->db,
             "SELECT json_patch(json_object('model',?1,'input',json(?2),'stream',json('true'),'store',json('false'),"
             "  'tools',json((SELECT json_group_array(json_object('type','function','name',json_extract(value,'$.name'),"
             "    'description',json_extract(value,'$.description'),'parameters',json(json_extract(value,'$.input_schema'))))"
             "    FROM json_each(?3)))),"
-            " json_object('include',CASE WHEN ?4 THEN json_array('reasoning.encrypted_content') END,"
-            "  'reasoning',CASE WHEN ?4 THEN json_object('effort',?5,'summary','auto') END))",
+            " json_object('include',CASE WHEN ?4 AND (?6 OR ?9 = 'xai') THEN json_array('reasoning.encrypted_content') END,"
+            "  'reasoning',CASE WHEN ?4 AND ?6 THEN json_object('effort',?5,'summary','auto')"
+            "    WHEN ?4 AND ?7 != 1 THEN json_object('effort',coalesce(?8,'none')) END))",
             -1, &q, NULL) != SQLITE_OK) {
         return NULL;
     }
@@ -136,7 +138,15 @@ static char *build_body(pic_store *s, const state *st, const char *input, const 
     sqlite3_bind_text(q, 2, input, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 3, tools, -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 4, st->model.reasoning);
-    sqlite3_bind_text(q, 5, REASONING_EFFORT, -1, SQLITE_STATIC);
+    if (on) {
+        sqlite3_bind_text(q, 5, pic_model_thinking_effort(&st->model, level), -1, SQLITE_STATIC);
+    }
+    sqlite3_bind_int(q, 6, on);
+    sqlite3_bind_int(q, 7, off_state);
+    if (off_state == 2) {
+        sqlite3_bind_text(q, 8, off_value, -1, SQLITE_STATIC);
+    }
+    sqlite3_bind_text(q, 9, st->model.provider, -1, SQLITE_STATIC);
     if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
         body = pic_strdup((const char *)sqlite3_column_text(q, 0));
     }
@@ -204,7 +214,7 @@ static int responses_reply(pic_provider *p, pic_store *s, int64_t submission, in
     if (system_prompt) {
         input = build_input(s, st, submission, system_prompt, err, errcap);
     }
-    body = input && tools ? build_body(s, st, input, tools) : NULL;
+    body = input && tools ? build_body(s, st, p->thinking, input, tools) : NULL;
     sqlite3_free(input);
     free(system_prompt);
     free(tools);
