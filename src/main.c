@@ -17,6 +17,9 @@ static long context_window = -1;
 /* --json: Pi-style events on stdout; --stream: stream reply text even when
  * stdout is not a terminal. */
 static int json_events, force_stream;
+/* The line mode: ask prints the conversation it joined only when it changes. */
+static int quiet;
+static char last_session[64]; /* the line mode's conversation, set by ask */
 static pic_events events;
 
 /* Ctrl-C: the first cancels the running request (pic_run settles it in the
@@ -42,6 +45,7 @@ static int usage(void) {
           "           run TEXT in the workspace (default: the current directory) and print the answer;\n"
           "           a new session, or -c to continue the latest, --session to continue that one;\n"
           "           the journal defaults to WORKSPACE/.pic/journal.sqlite\n"
+          "       pic [options] [chat]   a prompt that continues one conversation (plain pic in a terminal)\n"
           "       pic [options] sessions | log [ID] | name ID NAME | fork ID [--at ENTRY]\n"
           "       pic [options] compact [ID [INSTRUCTIONS]]   summarize the conversation before its next request\n"
           "       pic [options] export [--since ENTRY]   finished entries as JSON lines, for ctx\n"
@@ -113,7 +117,12 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     if (pic_submit(s, key, text, session, &duplicate, joined, sizeof joined) != 0) {
         return -1;
     }
-    fprintf(stderr, "pic: session %s, request %s (pic cancel %s to stop it)\n", joined, key, key);
+    if (!quiet) {
+        fprintf(stderr, "pic: session %s, request %s (pic cancel %s to stop it)\n", joined, key, key);
+    }
+    if (session != joined && joined[0] && quiet) {
+        (void)snprintf(last_session, sizeof last_session, "%s", joined);
+    }
     if (model_provider(&provider, model, url, workspace, s->err, sizeof s->err) != 0) {
         if (provider.free) {
             provider.free(&provider);
@@ -135,6 +144,176 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
         free(answer);
     }
     return rc;
+}
+
+static const char repl_help[] =
+    "Type a message to continue the conversation (a line ending in \\ continues on the next).\n"
+    "  /new                 start a new conversation\n"
+    "  /resume ID           continue another conversation (/sessions lists them)\n"
+    "  /sessions            list conversations\n"
+    "  /log                 this conversation so far\n"
+    "  /name NAME           name this conversation\n"
+    "  /fork [ENTRY]        branch this conversation (from ENTRY, see /log)\n"
+    "  /compact [FOCUS]     summarize the history before the next message\n"
+    "  /model [NAME]        show or change the model (provider/model)\n"
+    "  /help  /quit         Ctrl-C cancels a running reply; Ctrl-D quits\n";
+
+/* Reads one message: lines ending in a backslash continue it. NULL at EOF;
+ * an empty string after a Ctrl-C at the prompt. */
+static char *read_input(void) {
+    char line[8192], *all = NULL;
+    size_t len = 0;
+    for (;;) {
+        size_t n;
+        char *grown;
+        fputs(all ? ". " : "> ", stdout);
+        fflush(stdout);
+        if (!fgets(line, sizeof line, stdin)) {
+            if (ferror(stdin) && errno == EINTR) {
+                clearerr(stdin);
+                pic_interrupted = 0;
+                fputc('\n', stdout);
+                free(all);
+                all = malloc(1);
+                if (all) {
+                    all[0] = '\0';
+                }
+                return all;
+            }
+            if (all) {
+                return all; /* EOF after a continued line: send what there is */
+            }
+            return NULL;
+        }
+        n = strcspn(line, "\n");
+        line[n] = '\0';
+        grown = realloc(all, len + n + 2);
+        if (!grown) {
+            free(all);
+            return NULL;
+        }
+        all = grown;
+        memcpy(all + len, line, n + 1);
+        len += n;
+        if (n > 0 && line[n - 1] == '\\') {
+            all[len - 1] = '\n';
+            all[len] = '\0';
+            continue;
+        }
+        return all;
+    }
+}
+
+/* pic with no command, in a terminal: a prompt that continues one
+ * conversation. The journal is open only while an input is handled, so
+ * other pic commands can use it between messages. */
+static int repl(const char *db, const char *workspace, const char *model, int exec_seconds) {
+    char current[64] = "", modelbuf[128];
+    char *in;
+    (void)snprintf(modelbuf, sizeof modelbuf, "%s", model);
+    quiet = 1;
+    catch_interrupt();
+    printf("pic: %s in %s (/help for commands)\n", modelbuf, workspace);
+    while ((in = read_input()) != NULL) {
+        char *cmd = in, *arg;
+        pic_store s;
+        int rc = 0;
+        while (*cmd == ' ' || *cmd == '\t') {
+            cmd++;
+        }
+        if (!*cmd) {
+            free(in);
+            continue;
+        }
+        arg = cmd[0] == '/' ? cmd + strcspn(cmd, " \t") : NULL;
+        if (arg) {
+            if (*arg) {
+                *arg++ = '\0';
+            }
+            while (*arg == ' ' || *arg == '\t') {
+                arg++;
+            }
+        }
+        if (arg && (strcmp(cmd, "/quit") == 0 || strcmp(cmd, "/exit") == 0)) {
+            free(in);
+            break;
+        }
+        if (arg && strcmp(cmd, "/help") == 0) {
+            fputs(repl_help, stdout);
+            free(in);
+            continue;
+        }
+        if (arg && strcmp(cmd, "/new") == 0) {
+            current[0] = '\0';
+            puts("pic: the next message starts a new conversation");
+            free(in);
+            continue;
+        }
+        if (arg && strcmp(cmd, "/model") == 0) {
+            pic_model m;
+            char err[PIC_ERR_CAP];
+            if (*arg && pic_model_resolve(arg, &m, err, sizeof err) != 0) {
+                fprintf(stderr, "pic: %s\n", err);
+            } else if (*arg) {
+                (void)snprintf(modelbuf, sizeof modelbuf, "%s", arg);
+            }
+            printf("pic: model %s\n", modelbuf);
+            free(in);
+            continue;
+        }
+        if (pic_open(&s, db) != 0) {
+            fprintf(stderr, "pic: %s\n", s.err);
+            pic_close(&s);
+            free(in);
+            continue;
+        }
+        if (!arg) {
+            last_session[0] = '\0';
+            rc = ask(&s, workspace, modelbuf, NULL, exec_seconds, current[0] ? current : NULL, in);
+            if (last_session[0] && strcmp(last_session, current) != 0) {
+                (void)snprintf(current, sizeof current, "%s", last_session);
+            }
+        } else if (strcmp(cmd, "/sessions") == 0) {
+            rc = pic_sessions(&s, stdout);
+        } else if (strcmp(cmd, "/log") == 0) {
+            rc = pic_session_log(&s, *arg ? arg : current[0] ? current : "latest", stdout);
+        } else if (strcmp(cmd, "/resume") == 0 && *arg) {
+            char id[64];
+            rc = pic_session_resolve(&s, arg, id, sizeof id);
+            if (rc == 0) {
+                (void)snprintf(current, sizeof current, "%s", id);
+                printf("pic: now in %s\n", id);
+            }
+        } else if (strcmp(cmd, "/name") == 0 && *arg && current[0]) {
+            rc = pic_session_name(&s, current, arg);
+        } else if (strcmp(cmd, "/fork") == 0 && current[0]) {
+            char made[64];
+            rc = pic_fork(&s, current, *arg ? strtoll(arg, NULL, 10) : 0, made, sizeof made);
+            if (rc == 0) {
+                (void)snprintf(current, sizeof current, "%s", made);
+                printf("pic: now in %s, a fork\n", made);
+            }
+        } else if (strcmp(cmd, "/compact") == 0 && current[0]) {
+            char id[64];
+            rc = pic_compact_request(&s, current, *arg ? arg : NULL, id, sizeof id);
+            if (rc == 0) {
+                puts("pic: the history is summarized before the next message");
+            }
+        } else {
+            fprintf(stderr, "pic: %s needs %s (/help)\n", cmd,
+                    current[0] || strcmp(cmd, "/resume") == 0 || strcmp(cmd, "/name") == 0 ? "an argument"
+                                                                                           : "a conversation first");
+        }
+        if (rc != 0) {
+            fprintf(stderr, "pic: %s\n", s.err);
+        }
+        pic_close(&s);
+        free(in);
+    }
+    if (!in) {
+        fputc('\n', stdout);
+    }
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -181,7 +360,8 @@ int main(int argc, char **argv) {
         }
         i += 2;
     }
-    if (i >= argc) {
+    /* No command: the line mode, when a person is at a terminal. */
+    if (i >= argc && !(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))) {
         return usage();
     }
     if (!workspace) {
@@ -202,6 +382,9 @@ int main(int argc, char **argv) {
             return 1;
         }
         db = db_path;
+    }
+    if (i >= argc || (strcmp(argv[i], "chat") == 0 && argc - i == 1)) {
+        return repl(db, workspace, model, exec_seconds);
     }
     if (pic_open(&s, db) != 0) {
         fprintf(stderr, "pic: %s\n", s.err);

@@ -119,6 +119,8 @@ int pic_submit(pic_store *s, const char *request_key, const char *content, const
 int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t cap);
 int pic_sessions(pic_store *s, FILE *out);
 int pic_session_name(pic_store *s, const char *session, const char *name);
+/* A conversation id from an id, a unique prefix or "latest". */
+int pic_session_resolve(pic_store *s, const char *session, char *out, size_t cap);
 int pic_session_log(pic_store *s, const char *session, FILE *out);
 /* Asks for SESSION to be compacted before its next request (the id joined in out). */
 int pic_compact_request(pic_store *s, const char *session, const char *instructions, char *out, size_t cap);

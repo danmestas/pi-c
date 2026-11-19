@@ -1349,3 +1349,7 @@ int pic_export(pic_store *s, const char *workspace, sqlite3_int64 since, FILE *o
     sqlite3_finalize(q);
     return step == SQLITE_DONE ? 0 : sql_fail(s);
 }
+
+int pic_session_resolve(pic_store *s, const char *session, char *out, size_t cap) {
+    return resolve_session(s, session, out, cap);
+}

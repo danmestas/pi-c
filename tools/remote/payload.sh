@@ -99,6 +99,7 @@ case "$mode" in
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/compact.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/events.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/interrupt.sh
+        PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/chat.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/provider.sh
         ;;
     *) exit 1 ;;
