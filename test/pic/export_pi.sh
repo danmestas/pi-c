@@ -85,3 +85,37 @@ if command -v ctx > /dev/null && ctx extract "$f" > "$T/ctx.txt" 2>&1; then
     grep -q 'make notes' "$T/ctx.txt" && grep -q 'Session name: renamed\|renamed' "$T/ctx.txt" || fail "ctx: $(head -20 "$T/ctx.txt")"
     printf 'PASS: ctx reads the exported file\n'
 fi
+
+# Rows: pic export --pi with no DIR writes the conversation to
+# picu_pi_session_line in ~/.pic/pic.sqlite (compressed when smaller), the
+# same lines as the file, once; piSessionFiles=0 stops the files.
+export HOME="$T/home"
+mkdir -p "$HOME"
+DB="$T/r.sqlite"
+pic submit r1 'make notes' > /dev/null
+pic run --script "$T/s1"
+pic export --pi
+f=$(ls "$HOME"/.pic/sessions/*/*.jsonl)
+pic export --pi - > "$T/stdout.jsonl"
+cmp -s "$f" "$T/stdout.jsonl" || fail "stdout: differs from the file"
+if command -v sqlite3 > /dev/null; then
+    rows() {
+        sqlite3 "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_pi_session_line"
+    }
+    [ "$(rows)" = "$(wc -l < "$f" | tr -d ' ')" ] || fail "rows: $(rows) rows for $(wc -l < "$f") lines"
+    sqlite3 "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_pi_session_line WHERE sz > length(line)" | grep -qv '^0$' ||
+        fail "rows: nothing compressed"
+    pic export --pi
+    [ "$(rows)" = "$(wc -l < "$f" | tr -d ' ')" ] || fail "rows: exporting again added rows"
+fi
+pic settings piSessionFiles 0
+pic submit r2 'again' --session latest > /dev/null
+printf 'text Again.\n' > "$T/s4"
+pic run --script "$T/s4"
+before=$(wc -l < "$f" | tr -d ' ')
+pic export --pi
+[ "$(wc -l < "$f" | tr -d ' ')" = "$before" ] || fail "piSessionFiles=0: the file still grew"
+if command -v sqlite3 > /dev/null; then
+    [ "$(sqlite3 "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_pi_session_line")" -gt "$before" ] || fail "rows: new entries missing"
+fi
+printf 'PASS: conversations are rows in pic.sqlite, compressed, once; the files can be turned off\n'
