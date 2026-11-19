@@ -323,3 +323,42 @@ grep -q 'It is 6.' "$T/out.html" || fail "export: page lacks the answer"
 [ "$(cat "$T/gh.args")" = "gist create -" ] || fail "share: gh got $(cat "$T/gh.args")"
 grep -q '<!doctype html>' "$T/gh.stdin" || fail "share: gh was not given the page"
 printf 'PASS: /import, /export, /tree (branching) and /share (only after a yes) work\n'
+
+# Prompt templates: the slash menu lists them with their hint and description,
+# /name ARGS sends the expansion, a built-in command is never shadowed, and
+# /reload picks up the project's templates once the workspace is trusted.
+mkdir -p "$HOME/.pic/prompts" "$T/ws/.pic/prompts"
+printf -- '---\ndescription: Say hello\nargument-hint: <who>\n---\nSay hello to $1.\n' > "$HOME/.pic/prompts/greet.md"
+printf 'shadowed body\n' > "$HOME/.pic/prompts/bug.md"
+printf 'Project late body\n' > "$T/ws/.pic/prompts/late.md"
+pic trust no > /dev/null
+reqs=$(ls "$T/log" | wc -l | tr -d ' ')
+drive prompts <<'EOF2'
+expect pic fake/m
+send /gre
+expect <who> — Say hello
+send \r
+send Ada\r
+expect > /greet Ada
+expect Hello, "world"
+send /bug shadow check\r
+expect nothing was sent
+send /reload\r
+expect 2 prompt templates
+send /trust yes\r
+expect saved trust decision: trusted
+send /reload\r
+expect 3 prompt templates
+send /late\r
+expect > /late
+expect Hello, "world"
+send /nosuch\r
+expect unknown command /nosuch
+send \x04
+EOF2
+[ "$(ls "$T/log" | wc -l | tr -d ' ')" = $((reqs + 2)) ] || fail "prompts: $(ls "$T/log" | wc -l) requests, want $((reqs + 2))"
+grep -q '"content":"Say hello to Ada."' "$T/log/$((reqs + 1)).req" || fail "prompts: /greet Ada not expanded: $(grep -o '"messages".*' "$T/log/$((reqs + 1)).req" | cut -c1-200)"
+grep -q '"content":"Project late body"' "$T/log/$((reqs + 2)).req" || fail "prompts: /late not expanded: $(grep -o '"messages".*' "$T/log/$((reqs + 2)).req" | cut -c1-200)"
+pic bug --list | grep -q 'shadow check' || fail "prompts: /bug was shadowed by a template"
+pic trust no > /dev/null
+printf 'PASS: the slash menu lists prompt templates; /name ARGS sends the expansion; built-ins win; /reload re-reads them\n'

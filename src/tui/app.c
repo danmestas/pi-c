@@ -26,6 +26,7 @@
 #include "models.h"
 #include "pic.h"
 #include "platform.h"
+#include "prompts.h"
 #include "sqlite3.h"
 #include "tui/editor.h"
 #include "tui/fuzzy.h"
@@ -122,6 +123,7 @@ typedef struct {
     char mp_filter[128], default_model[160];
     child refresh; /* the background catalog refresh */
     int refreshing;
+    pic_prompts tpl; /* prompt templates: /name ARGS goes to the request as typed */
     /* the slash menu */
     int menu_sel;
     char menu_dismissed[512];
@@ -467,6 +469,7 @@ static void overlay_lines(app *a, tui_lines *tail);
 static void overlay_key(app *a, const tui_key *k);
 static void ov_free(app *a);
 static void submit(app *a, char *msg);
+static const pic_prompt *template_for(const app *a, const char *line);
 static void pump_refresh(app *a);
 static void models_free(app *a);
 static void menu_lines(app *a, tui_lines *tail);
@@ -937,7 +940,7 @@ static void pump(app *a) {
             char *next = a->queue[0];
             memmove(a->queue, a->queue + 1, (size_t)(a->nqueue - 1) * sizeof *a->queue);
             a->nqueue--;
-            if (next[0] == '/') {
+            if (next[0] == '/' && !template_for(a, next)) {
                 command(a, next);
             } else {
                 start_request(a, next);
@@ -1947,12 +1950,51 @@ static const struct {
 #define NCOMMANDS (sizeof commands / sizeof commands[0])
 #define MENU_ROWS 5
 
+static int is_builtin(const char *name, size_t len) {
+    if (len == 4 && strncmp(name, "exit", 4) == 0) {
+        return 1;
+    }
+    for (size_t i = 0; i < NCOMMANDS; i++) {
+        if (strlen(commands[i].name) == len && strncmp(commands[i].name, name, len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The template LINE ("/name ARGS") calls, unless a built-in command has the name. */
+static const pic_prompt *template_for(const app *a, const char *line) {
+    size_t len;
+    if (line[0] != '/') {
+        return NULL;
+    }
+    len = strcspn(line + 1, " \t\r\n");
+    if (!len || is_builtin(line + 1, len)) {
+        return NULL;
+    }
+    for (size_t i = 0; i < a->tpl.n; i++) {
+        if (strlen(a->tpl.v[i].name) == len && strncmp(a->tpl.v[i].name, line + 1, len) == 0) {
+            return &a->tpl.v[i];
+        }
+    }
+    return NULL;
+}
+
+/* (Re)reads the templates: the user's, and the workspace's when it is trusted. */
+static void load_templates(app *a) {
+    char real[PATH_MAX];
+    pic_prompts_free(&a->tpl);
+    if (pic_prompts_load(&a->tpl, a->o->workspace, pic_trust_get(trust_path(a, real)) == 1) != 0) {
+        notice(a, RED, "could not read the prompt templates");
+    }
+}
+
 /* The menu for what is typed: commands while the first word is typed after
  * "/", model names after "/model ". Fills labels (display) and values (what
  * is inserted); returns how many, and whether they are commands. */
 static size_t menu_items(app *a, char labels[][256], char values[][256], size_t cap, int *is_command) {
     const char *t = tui_editor_text(a->ed), *s = t;
-    size_t cur = tui_editor_cursor(a->ed), n = 0, order[NCOMMANDS];
+    size_t cur = tui_editor_cursor(a->ed), n = 0;
     while (*s == ' ') {
         s++;
     }
@@ -1961,21 +2003,41 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
         return 0;
     }
     if (!strpbrk(s, " \t")) {
-        const char *names[NCOMMANDS];
+        const char **names = malloc((NCOMMANDS + a->tpl.n) * sizeof *names);
+        size_t *ord = malloc((NCOMMANDS + a->tpl.n) * sizeof *ord);
         char query[128];
+        size_t shown = 0;
+        if (!names || !ord) {
+            free(names);
+            free(ord);
+            return 0;
+        }
         (void)snprintf(query, sizeof query, "%s", s + 1);
         for (size_t i = 0; i < NCOMMANDS; i++) {
             names[i] = commands[i].name;
         }
-        n = tui_fuzzy_filter(query, names, NCOMMANDS, order);
-        for (size_t i = 0; i < n && i < cap; i++) {
-            const char *hint = commands[order[i]].hint;
-            (void)snprintf(labels[i], 256, "/%-13s %s%s%s", commands[order[i]].name, hint, *hint ? " \xe2\x80\x94 " : "",
-                           commands[order[i]].what);
-            (void)snprintf(values[i], 256, "/%s", commands[order[i]].name);
+        for (size_t i = 0; i < a->tpl.n; i++) { /* a built-in of the same name hides the template */
+            names[NCOMMANDS + i] = is_builtin(a->tpl.v[i].name, strlen(a->tpl.v[i].name)) ? "" : a->tpl.v[i].name;
         }
+        n = tui_fuzzy_filter(query, names, NCOMMANDS + a->tpl.n, ord);
+        for (size_t i = 0; i < n && shown < cap; i++) {
+            const char *name, *hint, *what;
+            if (ord[i] < NCOMMANDS) {
+                name = commands[ord[i]].name, hint = commands[ord[i]].hint, what = commands[ord[i]].what;
+            } else if (*names[ord[i]]) {
+                const pic_prompt *tp = &a->tpl.v[ord[i] - NCOMMANDS];
+                name = tp->name, hint = tp->hint, what = tp->description;
+            } else {
+                continue;
+            }
+            (void)snprintf(labels[shown], 256, "/%-13s %s%s%s", name, hint, *hint && *what ? " \xe2\x80\x94 " : "", what);
+            (void)snprintf(values[shown], 256, "/%s", name);
+            shown++;
+        }
+        free(names);
+        free(ord);
         *is_command = 1;
-        return n < cap ? n : cap;
+        return shown;
     }
     if (strncmp(s, "/model ", 7) == 0) {
         const char *q = s + 7;
@@ -2058,7 +2120,12 @@ static int menu_key(app *a, const tui_key *k) {
         return 1;
     }
     default: /* ENTER */
-        if (is_command) {
+        if (is_command && template_for(a, values[a->menu_sel]) && *template_for(a, values[a->menu_sel])->hint) {
+            char v[260]; /* a template that takes arguments: complete it, the next Enter sends */
+            (void)snprintf(v, sizeof v, "%s ", values[a->menu_sel]);
+            tui_editor_set(a->ed, v);
+            a->menu_sel = 0;
+        } else if (is_command) {
             char *v = strdup(values[a->menu_sel]);
             tui_editor_clear(a->ed);
             a->menu_sel = 0;
@@ -2218,9 +2285,10 @@ static void command(app *a, char *line) {
         a->hide_thinking = hide && strcmp(hide, "true") == 0;
         a->lvl_for[0] = '\0';
         load_models(a);
-        notice(a, DIM, "reloaded: %s; %d models with a key%s",
+        load_templates(a);
+        notice(a, DIM, "reloaded: %s; %zu prompt templates; %d models with a key%s",
                ins && *ins ? "project instructions found (every request reads them afresh)" : "no project instructions (AGENTS.md, CLAUDE.md)",
-               a->nmodels, refresh_catalog(a) ? " (the catalog is refreshing in the background)" : "");
+               a->tpl.n, a->nmodels, refresh_catalog(a) ? " (the catalog is refreshing in the background)" : "");
         free(ins);
         free(def);
         free(hide);
@@ -2332,7 +2400,7 @@ static void command(app *a, char *line) {
 static void submit(app *a, char *msg) {
     /* While a reply runs, messages and commands queue (commands need the
      * journal, which the running request holds). */
-    if (msg[0] == '/' && !a->working) {
+    if (msg[0] == '/' && !a->working && !template_for(a, msg)) {
         command(a, msg);
     } else if (a->working) {
         if (a->nqueue < MAX_QUEUED) {
@@ -2476,6 +2544,7 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)fcntl(wake_pipe[0], F_SETFD, FD_CLOEXEC);
     (void)fcntl(wake_pipe[1], F_SETFD, FD_CLOEXEC);
     (void)atexit(tui_term_restore);
+    load_templates(&a);
     (void)signal(SIGSEGV, on_stop);
     (void)signal(SIGABRT, on_stop);
     (void)signal(SIGBUS, on_stop);
@@ -2509,7 +2578,7 @@ int pic_tui_main(const pic_tui_options *o) {
         }
     }
     while (!a.quit) {
-        struct pollfd p[4];
+        struct pollfd p[5]; /* stdin, wake, the request's two pipes, the catalog refresh */
         int n = 0, timeout = -1;
         tui_key k;
         if (resized) {
@@ -2613,6 +2682,7 @@ done:
     ov_free(&a);
     models_free(&a);
     free(a.last_reply);
+    pic_prompts_free(&a.tpl);
     for (int i = 0; i < a.nqueue; i++) {
         free(a.queue[i]);
     }
