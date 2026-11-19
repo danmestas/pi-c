@@ -15,7 +15,7 @@ CREATE TABLE pic_generation(id INTEGER PRIMARY KEY, submission_id INTEGER NOT NU
   attempt INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('started','done','failed')), entry_seq INTEGER,
   stop_reason TEXT, usage TEXT, request_id TEXT, error TEXT, UNIQUE(submission_id, turn, attempt));
 INSERT INTO pic_meta VALUES('schema_version','3');
-INSERT INTO pic_submission VALUES(1,'old-1','make notes','answered',NULL);
+INSERT INTO pic_submission VALUES(1,'ask-1795035064-054753000-24954','make notes','answered',NULL);
 INSERT INTO pic_entry VALUES(1,1,'user','make notes',NULL);
 INSERT INTO pic_entry VALUES(2,1,'assistant','[{"type":"thinking","thinking":"Write it.","signature":"SIG-OLD"},{"type":"tool_use","id":"toolu_old","name":"write","input":{"path":"notes.txt","content":"hi"}}]',NULL);
 INSERT INTO pic_entry VALUES(3,1,'tool_result','Successfully wrote to notes.txt',1);

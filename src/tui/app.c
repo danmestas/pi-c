@@ -1426,7 +1426,7 @@ static void settings_open(app *a, int sel) {
     free(v);
     ov_add(a, label, "defaultThinkingLevel", 0);
     v = pic_setting("piSessionFiles");
-    (void)snprintf(label, sizeof label, "%-26s %s", "Pi session files", v && strcmp(v, "0") == 0 ? "off" : "on");
+    (void)snprintf(label, sizeof label, "%-26s %s", "Pi session files", v && strcmp(v, "1") == 0 ? "on" : "off");
     free(v);
     ov_add(a, label, "piSessionFiles", 0);
     (void)snprintf(label, sizeof label, "%-26s %s", "Hide thinking", a->hide_thinking ? "on" : "off");
@@ -1737,7 +1737,7 @@ static void ov_enter(app *a) {
             (void)pic_setting_set("defaultThinkingLevel", pic_thinking_names[(at + 1) % PIC_THINKING_LEVELS]);
         } else if (strcmp(id, "piSessionFiles") == 0) {
             char *v = pic_setting("piSessionFiles");
-            (void)pic_setting_set("piSessionFiles", v && strcmp(v, "0") == 0 ? "1" : "0");
+            (void)pic_setting_set("piSessionFiles", v && strcmp(v, "1") == 0 ? "0" : "1");
             free(v);
         } else if (strcmp(id, "hideThinking") == 0) {
             a->hide_thinking = !a->hide_thinking;
@@ -2308,8 +2308,8 @@ static void command(app *a, char *line) {
         fmt_tokens(a->context, a5, sizeof a5);
         notice(a, DIM,
                "conversation %s%s%s%s\nmodel        %s\ntokens       in %s, out %s, cache read %s, cache write %s "
-               "(this window)\ncontext      %s of %ld\njournal      %s\nPi file      ~/.pic/sessions/ (written after each "
-               "request)",
+               "(this window)\ncontext      %s of %ld\njournal      %s\nPi rows      ~/.pic/pic.sqlite (written after each "
+               "request, for ctx)",
                a->conversation, a->name[0] ? " (" : "", a->name, a->name[0] ? ")" : "", a->model, a1, a2, a3, a4, a5,
                a->window, a->o->db);
     } else if (strcmp(line, "/name") == 0) {

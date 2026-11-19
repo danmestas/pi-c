@@ -10,6 +10,9 @@ FAULTS=yes
 [ "${1:-}" = --no-faults ] && FAULTS=no
 STREAMS=$(cd "$(dirname "$0")/streams" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-sessions.XXXXXX")
+# pic keeps user state under HOME: never the real one.
+export HOME="$T/home"
+mkdir -p "$HOME"
 spid=
 cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM

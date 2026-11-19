@@ -10,7 +10,7 @@
 #include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "6"
+#define PIC_SCHEMA_VERSION "7"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */

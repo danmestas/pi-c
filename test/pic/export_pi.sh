@@ -7,6 +7,10 @@
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-export-pi.XXXXXX")
+# pic keeps user state under HOME: never the real one (the rows part below
+# starts a fresh one).
+export HOME="$T/home0"
+mkdir -p "$HOME"
 trap 'rm -rf -- "$T"' EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 WS="$T/ws"
@@ -88,12 +92,16 @@ fi
 
 # Rows: pic export --pi with no DIR writes the conversation to
 # picu_pi_session_line in ~/.pic/pic.sqlite (compressed when smaller), the
-# same lines as the file, once; piSessionFiles=0 stops the files.
+# same lines as the file, once. The ~/.pic/sessions files are written only
+# with piSessionFiles=1.
 export HOME="$T/home"
 mkdir -p "$HOME"
 DB="$T/r.sqlite"
 pic submit r1 'make notes' > /dev/null
 pic run --script "$T/s1"
+pic export --pi
+[ ! -e "$HOME/.pic/sessions" ] || fail "files written by default: $(ls -R "$HOME/.pic/sessions")"
+pic settings piSessionFiles 1
 pic export --pi
 f=$(ls "$HOME"/.pic/sessions/*/*.jsonl)
 pic export --pi - > "$T/stdout.jsonl"
@@ -118,4 +126,4 @@ pic export --pi
 if command -v sqlite3 > /dev/null; then
     [ "$(sqlite3 "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_pi_session_line")" -gt "$before" ] || fail "rows: new entries missing"
 fi
-printf 'PASS: conversations are rows in pic.sqlite, compressed, once; the files can be turned off\n'
+printf 'PASS: conversations are rows in pic.sqlite, compressed, once; files only when asked for\n'

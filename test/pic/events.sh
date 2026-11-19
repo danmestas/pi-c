@@ -9,6 +9,9 @@ SERVER=${SERVER:?set SERVER to the fake_server binary}
 here=$(cd "$(dirname "$0")" && pwd)
 S=$here/streams
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-events.XXXXXX")
+# pic keeps user state under HOME: never the real one.
+export HOME="$T/home"
+mkdir -p "$HOME"
 spid=
 cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM

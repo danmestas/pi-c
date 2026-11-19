@@ -7,6 +7,9 @@ PIC=${PIC:?set PIC to the pic binary}
 FAULTS=yes
 [ "${1:-}" = --no-faults ] && FAULTS=no
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-tools.XXXXXX")
+# pic keeps user state under HOME: never the real one.
+export HOME="$T/home"
+mkdir -p "$HOME"
 trap 'rm -rf -- "$T"' EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 n=0

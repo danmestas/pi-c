@@ -257,6 +257,24 @@ static int migrate_from_5(pic_store *s) {
            "UPDATE pic_meta SET value='6' WHERE key='schema_version'");
 }
 
+/* Version 6 is unchanged in shape; it fills in the times older versions
+ * never wrote. An entry without a time takes its request's start, which an
+ * ask key records (ask-SECONDS-NANOSECONDS-PID); a session takes its first
+ * entry's time when that is earlier (version 4's migration stamped sessions
+ * with the time it ran). */
+static int migrate_from_6(pic_store *s) {
+    return pic_exec(
+        s, "UPDATE pic_entry SET created_ms = (SELECT"
+           " CAST(substr(u.request_key, 5, instr(substr(u.request_key, 5), '-') - 1) AS INTEGER) * 1000"
+           " + CAST(substr(u.request_key, 5 + instr(substr(u.request_key, 5), '-'), 3) AS INTEGER)"
+           " FROM pic_submission u WHERE u.id = pic_entry.submission_id"
+           " AND u.request_key GLOB 'ask-[0-9]*-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-*')"
+           " WHERE created_ms IS NULL;"
+           "UPDATE pic_session SET created_ms = min(created_ms, coalesce((SELECT min(e.created_ms) FROM pic_entry e"
+           " JOIN pic_submission u ON u.id = e.submission_id WHERE u.session_id = pic_session.id), created_ms));"
+           "UPDATE pic_meta SET value='7' WHERE key='schema_version'");
+}
+
 /* Steps an older journal up to the current version, one version at a time. */
 static int migrate(pic_store *s) {
     for (;;) {
@@ -276,6 +294,8 @@ static int migrate(pic_store *s) {
             rc = migrate_from_4(s);
         } else if (strcmp(version, "5") == 0) {
             rc = migrate_from_5(s);
+        } else if (strcmp(version, "6") == 0) {
+            rc = migrate_from_6(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }

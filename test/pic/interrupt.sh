@@ -8,6 +8,9 @@ PIC=${PIC:?set PIC to the pic binary}
 SERVER=${SERVER:?set SERVER to the fake_server binary}
 S=$(cd "$(dirname "$0")/streams" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-interrupt.XXXXXX")
+# pic keeps user state under HOME: never the real one.
+export HOME="$T/home"
+mkdir -p "$HOME"
 spid=
 pid=
 cleanup() {

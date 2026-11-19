@@ -18,8 +18,9 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 export ANTHROPIC_API_KEY=pic-chat-test-key
-export HOME="$T/home" # each request writes a Pi session file under HOME
+export HOME="$T/home" # each request writes its Pi lines under HOME
 mkdir -p "$HOME"
+"$PIC" settings piSessionFiles 1 # and, asked for here, the files too
 WS="$T/ws"
 DB="$T/j.sqlite"
 mkdir "$WS" "$T/log"

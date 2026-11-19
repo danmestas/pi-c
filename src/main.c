@@ -212,7 +212,7 @@ static int usage(void) {
           "       pic [options] export [--since ENTRY]   finished entries as JSON lines\n"
           "       pic [options] export --pi [DIR | -]   conversations as Pi session lines: rows in ~/.pic/pic.sqlite\n"
           "           (for ctx; ask, chat and the terminal write them after each request unless PIC_PI_EXPORT=0),\n"
-          "           also ~/.pic/sessions files until piSessionFiles=0; DIR writes files there, - to stdout\n"
+          "           and ~/.pic/sessions files only with piSessionFiles=1; DIR writes files there, - to stdout\n"
           "       pic [options] submit KEY TEXT [--session ID] | cancel KEY\n"
           "       pic [options] run --script FILE\n"
           "       pic [options] run --provider anthropic [--api-url URL]\n"
