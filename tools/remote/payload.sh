@@ -90,7 +90,7 @@ case "$mode" in
             run/obj/vendor_bearssl_src_*.o -lm -lpthread
         # shellcheck disable=SC2086
         "$compiler" $warn $inc -o run/test_models test/pic/test_models.c src/models.c src/catalog.c src/userdb.c src/sqlar.c \
-            run/obj/vendor_libfossil_sqlite3.c.o -lm -lpthread
+            run/obj/vendor_libfossil_sqlite3.c.o run/obj/vendor_zlib_*.o -lm -lpthread
         "$compiler" -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -O1 -o run/fake_server test/pic/fake_server.c
         printf 'built pic and its tests\n'
         run/test_sse
