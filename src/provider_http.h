@@ -44,5 +44,7 @@ int pic_provider_anthropic_new(pic_provider *p, const pic_model *m, const char *
                                size_t errcap);
 int pic_provider_chat_new(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
                           size_t errcap);
+int pic_provider_responses_new(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
+                               size_t errcap);
 
 #endif

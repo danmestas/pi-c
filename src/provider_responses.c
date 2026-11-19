@@ -1,0 +1,243 @@
+/* OpenAI Responses adapter: input items built from the journal as Pi's
+ * openai-responses adapter builds them, streamed through the shared POST and
+ * the item decoder. Reasoning items go back whole, encrypted_content
+ * included, so a reasoning model keeps its reasoning with store:false. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "openai_responses.h"
+#include "provider_http.h"
+
+#define REASONING_EFFORT "medium" /* Pi's default thinking level */
+
+typedef struct {
+    pic_model model;
+    char *url, *workspace;
+    pic_net *net;
+} state;
+
+/* Appends the elements of a JSON array (its text between the brackets). */
+static void splice(sqlite3_str *out, const char *array, int *first) {
+    size_t n = strlen(array);
+    if (n < 2 || array[0] != '[') {
+        return;
+    }
+    while (n > 0 && array[n - 1] != ']') {
+        n--;
+    }
+    if (n <= 2) {
+        return; /* empty */
+    }
+    sqlite3_str_appendall(out, *first ? "" : ",");
+    sqlite3_str_append(out, array + 1, (int)(n - 2));
+    *first = 0;
+}
+
+/* The input items: the system prompt; the user's text; each assistant turn
+ * (its own items verbatim to its own model, else rebuilt from the neutral
+ * form: an assistant message for its text and a function_call per tool call,
+ * no reasoning); each tool result as a function_call_output. Rows that hold
+ * several items come back as a JSON array with splice = 1. */
+static char *build_input(pic_store *s, const state *st, int64_t submission, const char *system_prompt, char *err,
+                         size_t errcap) {
+    sqlite3_stmt *q = NULL;
+    sqlite3_str *out = sqlite3_str_new(s->db);
+    int step, first = 1;
+    if (sqlite3_prepare_v2(
+            s->db,
+            "SELECT CASE e.kind WHEN 'user' THEN 0 WHEN 'tool_result' THEN 0 ELSE 1 END, CASE e.kind"
+            " WHEN 'user' THEN json_object('role','user','content',json_array(json_object('type','input_text','text',e.body)))"
+            " WHEN 'tool_result' THEN json_object('type','function_call_output','call_id',"
+            "   CASE WHEN a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4"
+            "   THEN CASE WHEN instr(f.call_id,'|') > 0 THEN substr(f.call_id,1,instr(f.call_id,'|')-1) ELSE f.call_id END"
+            "   ELSE pic_norm_id(f.call_id,'openai-responses',?2) END,'output',e.body)"
+            " ELSE CASE WHEN e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4 THEN e.native"
+            "   ELSE (SELECT coalesce(json_group_array(json(y)),'[]') FROM (SELECT 0 AS o, json_object('role','assistant',"
+            "       'content',(SELECT group_concat(json_extract(value,'$.text'),'') FROM json_each(e.body)"
+            "       WHERE json_extract(value,'$.type')='text')) AS y"
+            "     WHERE EXISTS (SELECT 1 FROM json_each(e.body) WHERE json_extract(value,'$.type')='text'"
+            "       AND json_extract(value,'$.text') != '')"
+            "     UNION ALL SELECT 1 + key, json_object('type','function_call','call_id',"
+            "       pic_norm_id(json_extract(value,'$.id'),'openai-responses',?2),'name',json_extract(value,'$.name'),"
+            "       'arguments',json_extract(value,'$.arguments') || '')"
+            "     FROM json_each(e.body) WHERE json_extract(value,'$.type')='toolCall' ORDER BY o)) END END"
+            " FROM pic_entry e LEFT JOIN pic_effect f ON f.id=e.effect_id LEFT JOIN pic_entry a ON a.seq=f.entry_seq"
+            " WHERE e.submission_id=?1 ORDER BY e.seq",
+            -1, &q, NULL) != SQLITE_OK) {
+        (void)snprintf(err, errcap, "sql: %s", sqlite3_errmsg(s->db));
+        sqlite3_free(sqlite3_str_finish(out));
+        return NULL;
+    }
+    sqlite3_bind_int64(q, 1, submission);
+    sqlite3_bind_text(q, 2, st->model.provider, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, pic_api_name(st->model.api), -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 4, st->model.id, -1, SQLITE_STATIC);
+    sqlite3_str_appendall(out, "[");
+    {
+        sqlite3_stmt *sp = NULL;
+        if (sqlite3_prepare_v2(s->db, "SELECT json_object('role',?1,'content',?2)", -1, &sp, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(sp, 1,
+                              st->model.reasoning && st->model.compat.supports_developer_role ? "developer" : "system", -1,
+                              SQLITE_STATIC);
+            sqlite3_bind_text(sp, 2, system_prompt, -1, SQLITE_STATIC);
+            if (sqlite3_step(sp) == SQLITE_ROW) {
+                sqlite3_str_appendall(out, (const char *)sqlite3_column_text(sp, 0));
+                first = 0;
+            }
+            sqlite3_finalize(sp);
+        }
+    }
+    while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+        const char *item = (const char *)sqlite3_column_text(q, 1);
+        if (!item) {
+            continue;
+        }
+        if (sqlite3_column_int(q, 0)) {
+            splice(out, item, &first);
+        } else {
+            sqlite3_str_appendall(out, first ? "" : ",");
+            sqlite3_str_appendall(out, item);
+            first = 0;
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_str_appendall(out, "]");
+    if (step != SQLITE_DONE || sqlite3_str_errcode(out) != SQLITE_OK) {
+        (void)snprintf(err, errcap, "could not build the request: %s", sqlite3_errmsg(s->db));
+        sqlite3_free(sqlite3_str_finish(out));
+        return NULL;
+    }
+    return sqlite3_str_finish(out);
+}
+
+static char *build_body(pic_store *s, const state *st, const char *input) {
+    sqlite3_stmt *q = NULL;
+    char *body = NULL;
+    if (sqlite3_prepare_v2(
+            s->db,
+            "SELECT json_patch(json_object('model',?1,'input',json(?2),'stream',json('true'),'store',json('false'),"
+            "  'tools',json((SELECT json_group_array(json_object('type','function','name',json_extract(value,'$.name'),"
+            "    'description',json_extract(value,'$.description'),'parameters',json(json_extract(value,'$.input_schema'))))"
+            "    FROM json_each(?3)))),"
+            " json_object('include',CASE WHEN ?4 THEN json_array('reasoning.encrypted_content') END,"
+            "  'reasoning',CASE WHEN ?4 THEN json_object('effort',?5,'summary','auto') END))",
+            -1, &q, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    sqlite3_bind_text(q, 1, st->model.id, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 2, input, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, pic_tool_schemas, -1, SQLITE_STATIC);
+    sqlite3_bind_int(q, 4, st->model.reasoning);
+    sqlite3_bind_text(q, 5, REASONING_EFFORT, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+        body = pic_strdup((const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    return body;
+}
+
+typedef struct {
+    sqlite3 *db;
+    pic_responses dec;
+} decoding;
+
+static int dec_begin(void *ctx) {
+    decoding *d = ctx;
+    return pic_responses_init(&d->dec, d->db);
+}
+
+static int dec_event(void *ctx, const char *event, const char *data, size_t len) {
+    return pic_responses_event(&((decoding *)ctx)->dec, event, data, len);
+}
+
+static int dec_finish(void *ctx, char *why, size_t cap) {
+    decoding *d = ctx;
+    if (pic_responses_finish(&d->dec) == 0) {
+        return 0;
+    }
+    (void)snprintf(why, cap, "%s", d->dec.err);
+    return -1;
+}
+
+static void dec_end(void *ctx) { pic_responses_free(&((decoding *)ctx)->dec); }
+
+static int responses_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t turn, pic_reply *out,
+                           int *retryable, char *err, size_t errcap) {
+    state *st = p->state;
+    static const char *const extra[] = {"Accept: text/event-stream"};
+    decoding d;
+    pic_stream_decoder dec = {dec_begin, dec_event, dec_finish, dec_end, &d};
+    char *input = NULL, *body = NULL, request_id[128], *system_prompt = pic_system_prompt(st->workspace);
+    int rc;
+    (void)turn;
+    *retryable = 0;
+    memset(out, 0, sizeof *out);
+    memset(&d, 0, sizeof d);
+    d.db = s->db;
+    if (system_prompt) {
+        input = build_input(s, st, submission, system_prompt, err, errcap);
+    }
+    body = input ? build_body(s, st, input) : NULL;
+    sqlite3_free(input);
+    free(system_prompt);
+    if (!body) {
+        if (!err[0]) {
+            (void)snprintf(err, errcap, "could not build the request body");
+        }
+        return -1;
+    }
+    rc = pic_stream_post(st->net, s, &st->model, st->url, PIC_AUTH_BEARER, extra, 1, body, &dec, request_id,
+                         sizeof request_id, retryable, err, errcap);
+    free(body);
+    if (rc != 0) {
+        return -1;
+    }
+    out->native = pic_responses_native(&d.dec);
+    out->neutral = pic_responses_neutral(&d.dec);
+    out->stop_reason = pic_strdup(pic_responses_stop(&d.dec));
+    out->usage = d.dec.usage ? pic_strdup(d.dec.usage) : NULL;
+    out->request_id = request_id[0] ? pic_strdup(request_id) : d.dec.response_id ? pic_strdup(d.dec.response_id) : NULL;
+    out->provider = pic_strdup(st->model.provider);
+    out->api = pic_strdup(pic_api_name(st->model.api));
+    out->model = pic_strdup(st->model.id);
+    dec_end(&d);
+    if (!out->native || !out->neutral || !out->stop_reason || !out->provider || !out->api || !out->model) {
+        pic_reply_free(out);
+        (void)snprintf(err, errcap, "could not assemble the reply");
+        return -1;
+    }
+    return 0;
+}
+
+static void responses_free(pic_provider *p) {
+    state *st = p->state;
+    if (st) {
+        pic_net_free(st->net);
+        free(st->url);
+        free(st->workspace);
+        free(st);
+    }
+    p->state = NULL;
+}
+
+int pic_provider_responses_new(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
+                               size_t errcap) {
+    char endpoint[512];
+    state *st = calloc(1, sizeof *st);
+    p->reply = responses_reply;
+    p->free = responses_free;
+    p->state = st;
+    if (!st) {
+        (void)snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    st->model = *m;
+    pic_model_url(m, endpoint, sizeof endpoint);
+    if (!(st->url = pic_strdup(url ? url : endpoint)) || !(st->workspace = pic_strdup(workspace))) {
+        (void)snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    st->net = pic_net_new(err, errcap);
+    return st->net ? 0 : -1;
+}

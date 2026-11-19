@@ -1,0 +1,5 @@
+result: ok
+stop: stop
+usage: {"input_tokens":30,"input_tokens_details":{"cached_tokens":0},"output_tokens":12,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":42}
+native: [{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Plan the fix."}],"encrypted_content":"ENC-RS-1"},{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Hello, \"world\"\n","annotations":[]}]}]
+neutral: [{"type":"thinking","thinking":"Plan the fix.","signature":"{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Plan the fix.\"}],\"encrypted_content\":\"ENC-RS-1\"}"},{"type":"text","text":"Hello, \"world\"\n"}]

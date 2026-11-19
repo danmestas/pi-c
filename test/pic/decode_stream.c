@@ -1,15 +1,52 @@
 /* Decodes recorded SSE streams and prints a canonical summary. Each stream is
  * decoded whole, byte by byte and in 7-byte chunks; the three must agree.
- * Usage: decode_stream [--chat] FILE...   (--chat: Chat Completions streams) */
+ * Usage: decode_stream [--chat | --responses] FILE... */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "anthropic.h"
 #include "openai_chat.h"
+#include "openai_responses.h"
 #include "sse.h"
 
-static int chat_mode;
+static int chat_mode, responses_mode;
+
+static char *summarize_responses(sqlite3 *db, const char *bytes, size_t n, size_t chunk) {
+    pic_responses r;
+    pic_sse p;
+    char *out, *native = NULL, *neutral = NULL;
+    size_t cap = 1u << 16;
+    int rc = 0;
+    if (pic_responses_init(&r, db) != 0 || pic_sse_init(&p, 1u << 20, 1u << 20, pic_responses_event, &r) != 0) {
+        exit(2);
+    }
+    for (size_t i = 0; i < n && rc == 0; i += chunk) {
+        rc = pic_sse_feed(&p, bytes + i, n - i < chunk ? n - i : chunk);
+    }
+    if (rc == 0 && pic_sse_pending(&p)) {
+        rc = -1;
+        (void)snprintf(r.err, sizeof r.err, "stream ended inside an event");
+    } else if (rc == 0) {
+        rc = pic_responses_finish(&r);
+    }
+    if (rc == 0) {
+        native = pic_responses_native(&r);
+        neutral = pic_responses_neutral(&r);
+    }
+    out = malloc(cap);
+    if (!out) {
+        exit(2);
+    }
+    (void)snprintf(out, cap, "result: %s%s\nstop: %s\nusage: %s\nnative: %s\nneutral: %s\n", rc == 0 ? "ok" : "fail: ",
+                   rc == 0 ? "" : r.err, rc == 0 ? pic_responses_stop(&r) : "-", r.usage ? r.usage : "-",
+                   native ? native : "-", neutral ? neutral : "-");
+    free(native);
+    free(neutral);
+    pic_sse_free(&p);
+    pic_responses_free(&r);
+    return out;
+}
 
 static char *summarize_chat(sqlite3 *db, const char *bytes, size_t n, size_t chunk) {
     pic_chat c;
@@ -53,6 +90,9 @@ static char *summarize(sqlite3 *db, const char *bytes, size_t n, size_t chunk) {
     if (chat_mode) {
         return summarize_chat(db, bytes, n, chunk);
     }
+    if (responses_mode) {
+        return summarize_responses(db, bytes, n, chunk);
+    }
     pic_anthropic d;
     pic_sse p;
     char *out;
@@ -92,6 +132,10 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && strcmp(argv[1], "--chat") == 0) {
         chat_mode = 1;
+        first = 2;
+    }
+    if (argc > 1 && strcmp(argv[1], "--responses") == 0) {
+        responses_mode = 1;
         first = 2;
     }
     for (int i = first; i < argc; i++) {

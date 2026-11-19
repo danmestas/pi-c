@@ -193,6 +193,8 @@ int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *
         return pic_provider_anthropic_new(p, model, url, workspace, err, errcap);
     case PIC_API_CHAT:
         return pic_provider_chat_new(p, model, url, workspace, err, errcap);
+    case PIC_API_RESPONSES:
+        return pic_provider_responses_new(p, model, url, workspace, err, errcap);
     default:
         (void)snprintf(err, errcap, "%s models are not supported yet (provider %s)", pic_api_name(model->api),
                        model->provider);

@@ -5,9 +5,10 @@
 set -eu
 decoder=$1
 here=$(dirname "$0")
-for dir in streams chat-streams; do
+for dir in streams chat-streams responses-streams; do
     mode=
     [ "$dir" = chat-streams ] && mode=--chat
+    [ "$dir" = responses-streams ] && mode=--responses
     for stream in "$here/$dir"/*.sse; do
         want=${stream%.sse}.want
         if [ "${2:-}" = --update ]; then
