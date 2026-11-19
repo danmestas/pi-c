@@ -123,7 +123,7 @@ static int models_command(int argc, char **argv) {
                 return 1;
             }
             if (set_setting("defaultModel", argv[i + 1]) != 0) {
-                fprintf(stderr, "pic: cannot write ~/.pic/settings.json\n");
+                fprintf(stderr, "pic: cannot save the setting in ~/.pic/pic.sqlite\n");
                 return 1;
             }
             printf("default model: %s\n", argv[i + 1]);
@@ -136,7 +136,7 @@ static int models_command(int argc, char **argv) {
                 return 1;
             }
             if (set_setting("defaultThinkingLevel", argv[i + 1]) != 0) {
-                fprintf(stderr, "pic: cannot write ~/.pic/settings.json\n");
+                fprintf(stderr, "pic: cannot save the setting in ~/.pic/pic.sqlite\n");
                 return 1;
             }
             printf("default thinking level: %s\n", argv[i + 1]);
@@ -192,7 +192,7 @@ static void self_path(const char *argv0, char *out, size_t cap) {
     }
 }
 
-static int usage(void) {
+static void print_usage(FILE *out) {
     fputs("usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask [-c | --session ID] TEXT\n"
           "           run TEXT in the workspace (default: the current directory) and print the answer;\n"
           "           a new session, or -c to continue the latest, --session to continue that one;\n"
@@ -225,7 +225,11 @@ static int usage(void) {
           "           default: settings thinkingLevel:MODEL / defaultThinkingLevel, else medium)\n"
           "         --json (events on stdout, as Pi's JSON mode)  --stream (stream the reply even when piped)\n"
           "         --context-window TOKENS (compact past this minus 16384; default: the model's, 0 never)\n",
-          stderr);
+          out);
+}
+
+static int usage(void) {
+    print_usage(stderr);
     return 2;
 }
 
@@ -668,6 +672,15 @@ int main(int argc, char **argv) {
     int i = 1, rc = 0;
     /* A reader that goes away (a closed pipe) does not stop a run. */
     (void)signal(SIGPIPE, SIG_IGN);
+    for (int h = 1; h < argc; h++) { /* --help anywhere among the options */
+        if (strcmp(argv[h], "--help") == 0 || strcmp(argv[h], "-h") == 0) {
+            print_usage(stdout);
+            return 0;
+        }
+        if (argv[h][0] != '-') {
+            break;
+        }
+    }
     while (i < argc && (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0)) {
         *(strcmp(argv[i], "--json") == 0 ? &json_events : &force_stream) = 1;
         i++;
@@ -711,6 +724,12 @@ int main(int argc, char **argv) {
             return usage();
         }
         i += 2;
+    }
+    /* A leftover option (an unknown one, or one missing its value) is an error
+     * before anything is opened: a typo must not create a journal here. */
+    if (i < argc && argv[i][0] == '-') {
+        fprintf(stderr, "pic: unknown option %s\n", argv[i]);
+        return usage();
     }
     /* The model: --model, else the default saved with pic models --default (or
      * Ctrl+S in the model picker), else pic's own. */
