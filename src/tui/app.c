@@ -31,9 +31,11 @@
 #include "sqlite3.h"
 #include "tui/editor.h"
 #include "tui/fuzzy.h"
+#include "tui/markdown.h"
 #include "tui/render.h"
 #include "tui/term.h"
 #include "tui/tui.h"
+#include "tui/view.h"
 #include "tui/width.h"
 #include "userdb.h"
 
@@ -44,7 +46,7 @@
 #define RED "\x1b[31m"
 #define YELLOW "\x1b[33m"
 #define RESET "\x1b[0m"
-#define TOOL_PREVIEW_LINES 6
+#define THINK_STYLE "\x1b[2;3m" /* dim italic: Pi's thinking text */
 #define MAX_QUEUED 16
 
 typedef struct {
@@ -78,6 +80,14 @@ static void text_clear(text *t) {
     }
 }
 
+/* A tool call: shown as a block from its start until it is committed. */
+typedef struct {
+    char id[96], name[32];
+    char *title, *diff, *output;
+    int state;
+    long start_ms, took_ms;
+} toolblk;
+
 /* A child pic process: a request (events) or a short command (output). */
 typedef struct {
     pid_t pid;
@@ -105,7 +115,14 @@ typedef struct {
     long stop_at;         /* the request was interrupted at this time (ms), 0: not */
     int stop_level;       /* signals sent so far: 1 SIGINT, 2 SIGTERM, 3 SIGKILL */
     char status[256];     /* retry / compaction notices */
-    char tool[512];       /* the running tool call's header */
+    /* Tool calls of this reply, in order. A finished block stays here (live,
+     * so ctrl+o can still expand it) until the next reply text or the end of
+     * the request commits it; scrollback already printed cannot change. */
+    toolblk *blocks;
+    int nblocks;
+    int retry_n, retry_max, retried; /* the running retry (attempt, of), and the last attempt run */
+    long retry_delay, retry_at;      /* its delay (ms) and when it started */
+    char branch[128];                /* the workspace's git branch, "" when none */
     int spin;
     /* tokens over this session of the UI */
     long long in, out, cache_read, cache_write, context;
@@ -129,8 +146,20 @@ typedef struct {
     /* the slash menu */
     int menu_sel;
     char menu_dismissed[512];
-    char *last_reply; /* for /copy */
+    char *last_reply; /* for /copy and ctrl+x */
     int quit;
+    int links;        /* the terminal draws OSC 8 hyperlinks */
+    char title[320];  /* the terminal title last written */
+    long esc_at;      /* an Escape on an empty editor was pressed at this time (ms): a second one opens /tree */
+    /* a "!" or "!!" command the user ran: its output is drawn live, then committed */
+    struct {
+        child c;
+        pid_t pid;
+        int running, cancelled, no_context, kill_level;
+        char *cmd;
+        long kill_at;
+    } bash;
+    text bash_ctx;    /* "!" output waiting to go in front of the next message, as Pi's context has it */
     /* the thinking level: "" means the saved default (see effective_level) */
     char think_level[16];
     char lvl_for[160];                       /* the model lvls was worked out for */
@@ -244,113 +273,83 @@ static void notice(app *a, const char *style, const char *fmt, ...) {
     commit_text(a, style, msg);
 }
 
-/* Light markdown for one logical line: headings bold, fences and code dim
- * cyan, `code` cyan, **bold** bold, "- " bullets as "• ". */
-static void md_line(const char *line, int *fence, text *out) {
-    const char *p = line;
-    if (strncmp(line, "```", 3) == 0) {
-        *fence = !*fence;
-        (void)text_add(out, DIM, strlen(DIM));
-        (void)text_add(out, line, strlen(line));
-        (void)text_add(out, RESET, strlen(RESET));
-        return;
-    }
-    if (*fence) {
-        (void)text_add(out, CYAN, strlen(CYAN));
-        (void)text_add(out, line, strlen(line));
-        (void)text_add(out, RESET, strlen(RESET));
-        return;
-    }
-    if (*p == '#') {
-        while (*p == '#') {
-            p++;
-        }
-        while (*p == ' ') {
-            p++;
-        }
-        (void)text_add(out, BOLD, strlen(BOLD));
-        (void)text_add(out, p, strlen(p));
-        (void)text_add(out, RESET, strlen(RESET));
-        return;
-    }
-    {
-        size_t lead = strspn(p, " ");
-        if ((p[lead] == '-' || p[lead] == '*') && p[lead + 1] == ' ') {
-            (void)text_add(out, p, lead);
-            (void)text_add(out, "\xe2\x80\xa2 ", 4);
-            p += lead + 2;
-        }
-    }
-    for (int code = 0, bold = 0; *p; p++) {
-        if (*p == '`') {
-            code = !code;
-            (void)text_add(out, code ? CYAN : RESET, strlen(code ? CYAN : RESET));
-            if (!code && bold) {
-                (void)text_add(out, BOLD, strlen(BOLD));
-            }
-        } else if (!code && p[0] == '*' && p[1] == '*') {
-            bold = !bold;
-            (void)text_add(out, bold ? BOLD : RESET, strlen(bold ? BOLD : RESET));
-            p++;
-        } else {
-            (void)text_add(out, p, 1);
-        }
-        if (!p[1] && (code || bold)) {
-            (void)text_add(out, RESET, strlen(RESET));
-        }
-    }
+/* A message the user sent, on Pi's user-message background. */
+static void commit_user(app *a, const char *msg) {
+    tui_lines l = {NULL, 0, 0};
+    (void)tui_user_message_lines(msg, a->cols > 2 ? (size_t)a->cols : 2, a->links, &l);
+    (void)tui_lines_add(&l, "", 0);
+    commit_lines(a, &l);
+}
+
+static void md_opts(const app *a, tui_md_opts *o) {
+    o->base = NULL;
+    o->links = a->links;
+    o->preserve = 0;
 }
 
 /* The uncommitted part of the streamed reply as styled, wrapped lines. */
 static void stream_lines(app *a, tui_lines *out) {
-    int fence = a->stream_fence;
+    tui_md_opts o;
     const char *s = a->stream.buf ? a->stream.buf + a->stream_off : "";
-    size_t cols = a->cols > 1 ? (size_t)a->cols : 1;
-    while (*s) {
-        size_t n = strcspn(s, "\n");
-        char *line = strndup(s, n);
-        text styled = {NULL, 0, 0};
-        if (line) {
-            md_line(line, &fence, &styled);
-            (void)tui_wrap(styled.buf ? styled.buf : "", styled.len, cols, out);
-        }
-        free(line);
-        free(styled.buf);
-        s += n;
-        if (*s == '\n') {
-            s++;
-            if (!*s) {
-                (void)tui_lines_add(out, "", 0);
-            }
-        }
-    }
+    md_opts(a, &o);
+    (void)tui_markdown(s, strlen(s), a->cols > 1 ? (size_t)a->cols : 1, &o, out);
 }
 
-/* Commits the first uncommitted logical line of the reply (a finished one:
- * it ends in a newline). 0 when there is none yet. */
+/* Commits the first finished block of the reply: up to its blank line. A block
+ * too long to wait for (no blank line yet) goes a line at a time. 0 when there
+ * is nothing finished. */
 static int commit_head_line(app *a) {
-    const char *s = a->stream.buf ? a->stream.buf + a->stream_off : "", *nl = strchr(s, '\n');
-    char *line;
-    text styled = {NULL, 0, 0};
+    const char *s = a->stream.buf ? a->stream.buf + a->stream_off : "", *nl;
+    size_t cols = a->cols > 1 ? (size_t)a->cols : 1, n = tui_markdown_block_len(s);
+    tui_md_opts o;
     tui_lines l = {NULL, 0, 0};
-    if (!nl) {
+    md_opts(a, &o);
+    if (n) {
+        (void)tui_markdown(s, n, cols, &o, &l);
+        (void)tui_lines_add(&l, "", 0); /* the blank line between blocks */
+        commit_lines(a, &l);
+        a->stream_off += n;
+        return 1;
+    }
+    if (!(nl = strchr(s, '\n'))) {
         return 0;
     }
-    line = strndup(s, (size_t)(nl - s));
-    if (line) {
-        md_line(line, &a->stream_fence, &styled);
-        (void)tui_wrap(styled.buf ? styled.buf : "", styled.len, a->cols > 1 ? (size_t)a->cols : 1, &l);
-        commit_lines(a, &l);
-    }
-    free(line);
-    free(styled.buf);
+    (void)tui_markdown_line(s, (size_t)(nl - s), &a->stream_fence, cols, &o, &l);
+    commit_lines(a, &l);
     a->stream_off += (size_t)(nl - s) + 1;
     return 1;
+}
+
+/* Whether thinking is hidden, read from the saved setting (the settings
+ * menu, Ctrl+T and other pics may change it at any time). */
+static int thinking_hidden(app *a) {
+    char *hide = pic_setting("hideThinking");
+    a->hide_thinking = hide && strcmp(hide, "true") == 0;
+    free(hide);
+    return a->hide_thinking;
+}
+
+/* Commits the reply's thinking: dim italic text, or Pi's one-line marker when hidden. */
+static void commit_thinking(app *a) {
+    if (a->thinking.len) {
+        if (thinking_hidden(a)) {
+            commit_text(a, THINK_STYLE, "Thinking...");
+        } else {
+            size_t n = a->thinking.len;
+            while (n > 0 && (a->thinking.buf[n - 1] == '\n' || a->thinking.buf[n - 1] == ' ')) {
+                n--;
+            }
+            a->thinking.buf[n] = '\0';
+            commit_text(a, THINK_STYLE, a->thinking.buf);
+        }
+    }
+    text_clear(&a->thinking);
 }
 
 /* Commits what is left of the streamed reply and starts the next one. */
 static void commit_stream(app *a) {
     tui_lines l = {NULL, 0, 0};
+    commit_thinking(a);
     if (a->stream.len) { /* kept for /copy */
         free(a->last_reply);
         a->last_reply = strdup(a->stream.buf);
@@ -421,7 +420,12 @@ static void refresh_level(app *a) {
     pic_model m;
     char err[PIC_ERR_CAP], key[320], *saved = NULL;
     (void)snprintf(a->lvl_for, sizeof a->lvl_for, "%s", a->model);
-    a->nlvl = pic_model_resolve(a->model, &m, err, sizeof err) == 0 ? pic_model_thinking_levels(&m, a->lvls) : 0;
+    if (pic_model_resolve(a->model, &m, err, sizeof err) == 0) {
+        a->nlvl = pic_model_thinking_levels(&m, a->lvls);
+        a->window = a->o->context_window >= 0 ? a->o->context_window : m.context_window; /* the footer's percentage before the first request */
+    } else {
+        a->nlvl = 0;
+    }
     a->level[0] = '\0';
     if (a->nlvl == 0) {
         return;
@@ -476,13 +480,14 @@ static int skill_for(const app *a, const char *line);
 static void pump_refresh(app *a);
 static void models_free(app *a);
 static void menu_lines(app *a, tui_lines *tail);
+static void block_lines(const toolblk *b, int expanded, size_t cols, tui_lines *out);
 
 static void draw(app *a) {
     static const char *const frames[] = {"\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9", "\xe2\xa0\xb8", "\xe2\xa0\xbc",
                                          "\xe2\xa0\xb4", "\xe2\xa0\xa6", "\xe2\xa0\xa7", "\xe2\xa0\x87", "\xe2\xa0\x8f"};
     tui_lines live = {NULL, 0, 0}, tail = {NULL, 0, 0};
     int crow = -1, ccol = 0, budget;
-    char line[1024], a1[16], a2[16], a3[16], a4[16], mdl[320];
+    char line[1024], mdl[1024];
     const char *home = getenv("HOME");
     const char *ws = a->o->workspace;
     /* Below the reply: status, queue, editor and its menu (or a picker), footer. */
@@ -502,15 +507,23 @@ static void draw(app *a) {
         }
     } else {
         if (a->working) {
+            char retry[160];
+            if (a->retry_n > 0) {
+                tui_retry_status(a->retry_n, a->retry_max, a->retry_delay, now_ms() - a->retry_at, retry, sizeof retry);
+            }
             (void)snprintf(line, sizeof line, "%s %s", frames[a->spin % 10],
-                           a->interrupted ? "Stopping\xe2\x80\xa6" : a->status[0] ? a->status : "Working\xe2\x80\xa6 (esc to interrupt)");
-            add_fit(&tail, a->status[0] ? YELLOW : DIM, line, a->cols);
+                           a->interrupted ? "Stopping\xe2\x80\xa6" : a->retry_n > 0 ? retry : a->status[0] ? a->status : "Working\xe2\x80\xa6 (esc to interrupt)");
+            add_fit(&tail, a->retry_n > 0 || a->status[0] ? YELLOW : DIM, line, a->cols);
         } else if (a->status[0]) {
             add_fit(&tail, YELLOW, a->status, a->cols);
         }
-        for (int i = 0; i < a->nqueue; i++) {
-            (void)snprintf(line, sizeof line, "queued: %s", a->queue[i]);
-            add_fit(&tail, DIM, line, a->cols);
+        if (a->nqueue) { /* Pi's pending-messages rows */
+            (void)tui_lines_add(&tail, "", 0);
+            for (int i = 0; i < a->nqueue; i++) {
+                (void)snprintf(line, sizeof line, " Follow-up: %s", a->queue[i]);
+                add_fit(&tail, DIM, line, a->cols);
+            }
+            add_fit(&tail, DIM, " \xe2\x86\xb3 alt+up to edit all queued messages", a->cols);
         }
         {
             size_t before = tail.n;
@@ -522,36 +535,24 @@ static void draw(app *a) {
         }
         menu_lines(a, &tail);
     }
-    /* footer: where, which conversation; tokens, context, model */
-    if (home && *home && strncmp(ws, home, strlen(home)) == 0 && (ws[strlen(home)] == '/' || !ws[strlen(home)])) {
-        (void)snprintf(line, sizeof line, "~%s  %s", ws + strlen(home),
-                       a->name[0] ? a->name : a->conversation[0] ? a->conversation : "new conversation");
-    } else {
-        (void)snprintf(line, sizeof line, "%s  %s", ws, a->name[0] ? a->name : a->conversation[0] ? a->conversation : "new conversation");
-    }
+    /* footer: where (cwd, branch, conversation); then tokens, context, model */
+    tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conversation[0] ? a->conversation : "new conversation",
+                     line, sizeof line);
     add_fit(&tail, DIM, line, a->cols);
     ensure_level(a);
-    (void)snprintf(mdl, sizeof mdl, "%s%s%s", a->model, a->nlvl > 1 ? "  \xe2\x80\xa2 " : "", a->nlvl > 1 ? a->level : "");
-    fmt_tokens(a->in, a1, sizeof a1);
-    fmt_tokens(a->out, a2, sizeof a2);
-    fmt_tokens(a->context, a3, sizeof a3);
-    fmt_tokens(a->window, a4, sizeof a4);
-    if (a->window > 0) {
-        (void)snprintf(line, sizeof line, "\xe2\x86\x91%s \xe2\x86\x93%s  %.1f%%/%s  %s%s", a1, a2,
-                       100.0 * (double)a->context / (double)a->window, a4, mdl,
-                       a->expand_tools ? "  (tool output expanded)" : "");
-    } else {
-        (void)snprintf(line, sizeof line, "\xe2\x86\x91%s \xe2\x86\x93%s  %s  %s%s", a1, a2, a3, mdl,
-                       a->expand_tools ? "  (tool output expanded)" : "");
+    {
+        tui_footer f = {a->in, a->out, a->cache_read, a->cache_write, a->context, a->window, a->model,
+                        a->nlvl > 1 ? a->level : "", a->expand_tools};
+        tui_footer_stats(&f, a->cols > 0 ? (size_t)a->cols : 1, mdl, sizeof mdl);
+        (void)tui_lines_add(&tail, mdl, strlen(mdl));
     }
-    add_fit(&tail, DIM, line, a->cols);
     /* Above: the reply being written. When it no longer fits, its finished
      * lines (ending in a newline) go to the scrollback for good. */
     budget = a->rows - 1 - (int)tail.n - 1;
     if (budget < 2) {
         budget = 2;
     }
-    if (a->stream.len || a->thinking.len || a->tool[0]) {
+    if (a->stream.len || a->thinking.len || a->nblocks) {
         tui_lines s = {NULL, 0, 0};
         if (a->stream.len) {
             stream_lines(a, &s);
@@ -561,16 +562,24 @@ static void draw(app *a) {
             }
         } else if (a->thinking.len) {
             const char *t = a->thinking.buf, *last = strrchr(t, '\n');
-            add_fit(&s, DIM, last && last[1] ? last + 1 : t, a->cols);
+            if (a->hide_thinking) {
+                add_fit(&s, THINK_STYLE, "Thinking...", a->cols);
+            } else {
+                add_fit(&s, THINK_STYLE, last && last[1] ? last + 1 : t, a->cols);
+            }
         }
         for (size_t i = 0; i < s.n; i++) {
             (void)tui_lines_add(&live, s.lines[i], strlen(s.lines[i]));
         }
         tui_lines_clear(&s);
-        if (a->tool[0]) {
-            add_fit(&live, CYAN, a->tool, a->cols);
+        for (int i = 0; i < a->nblocks; i++) {
+            block_lines(&a->blocks[i], a->expand_tools, a->cols > 2 ? (size_t)a->cols : 2, &live);
         }
         (void)tui_lines_add(&live, "", 0);
+    }
+    if (a->bash.running) {
+        tui_bash b = {a->bash.cmd, a->bash.c.outbuf.buf ? a->bash.c.outbuf.buf : "", TUI_BASH_RUNNING, 0, a->bash.no_context};
+        (void)tui_bash_lines(&b, a->expand_tools, a->cols > 2 ? (size_t)a->cols : 2, &live);
     }
     if (crow >= 0) {
         crow += (int)live.n;
@@ -710,64 +719,333 @@ static int run_sync(app *a, const char *const *args, char **out) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+/* ---- "!" and "!!": a command the user runs ------------------------------ */
+
+#define BASH_KEEP (1024u * 1024u) /* the tail of a command's output kept */
+
+static void bash_settle(app *a) {
+    free(a->bash.cmd);
+    free(a->bash.c.outbuf.buf);
+    free(a->bash.c.errbuf.buf);
+    memset(&a->bash, 0, sizeof a->bash);
+    a->bash.c.out = a->bash.c.err = -1;
+}
+
+/* Runs CMD in the workspace through bash, its own session, stdin from
+ * /dev/null and stdout and stderr in one pipe. 0, or -1. */
+static int bash_start(app *a, const char *cmd, int no_context) {
+    int fds[2];
+    const char *shell = access("/bin/bash", X_OK) == 0 ? "/bin/bash" : "/bin/sh";
+    if (pipe(fds) != 0) {
+        return -1;
+    }
+    (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    bash_settle(a);
+    a->bash.pid = fork();
+    if (a->bash.pid == 0) {
+        int null = open("/dev/null", O_RDONLY);
+        (void)setsid();
+        if (chdir(a->o->workspace) != 0) {
+            _exit(126);
+        }
+        if (null >= 0) {
+            (void)dup2(null, STDIN_FILENO);
+        }
+        (void)dup2(fds[1], STDOUT_FILENO);
+        (void)dup2(fds[1], STDERR_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        (void)signal(SIGINT, SIG_DFL);
+        (void)signal(SIGPIPE, SIG_DFL);
+        (void)signal(SIGTERM, SIG_DFL);
+        execl(shell, shell, "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    if (a->bash.pid < 0) {
+        close(fds[0]);
+        a->bash.c.out = a->bash.c.err = -1;
+        return -1;
+    }
+    (void)fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+    a->bash.c.out = fds[0];
+    a->bash.c.err = -1;
+    a->bash.running = 1;
+    a->bash.no_context = no_context;
+    a->bash.cmd = strdup(cmd);
+    return 0;
+}
+
+/* Esc on a running command: SIGTERM to its group, SIGKILL if it lingers. */
+static void bash_cancel(app *a) {
+    if (!a->bash.running || a->bash.cancelled) {
+        return;
+    }
+    a->bash.cancelled = 1;
+    a->bash.kill_at = now_ms() + 2000;
+    (void)kill(-a->bash.pid, SIGTERM);
+}
+
+/* Reads the output so far and, when the command has exited, commits its block
+ * and (for "!") queues what Pi puts in the context. */
+static void bash_pump(app *a) {
+    int status = 0, code;
+    pid_t w;
+    tui_bash b;
+    tui_lines l = {NULL, 0, 0};
+    if (!a->bash.running) {
+        return;
+    }
+    (void)drain(&a->bash.c);
+    if (a->bash.c.outbuf.len > 2 * BASH_KEEP) {
+        size_t cut = a->bash.c.outbuf.len - BASH_KEEP;
+        memmove(a->bash.c.outbuf.buf, a->bash.c.outbuf.buf + cut, BASH_KEEP);
+        a->bash.c.outbuf.len = BASH_KEEP;
+        a->bash.c.outbuf.buf[BASH_KEEP] = '\0';
+    }
+    w = waitpid(a->bash.pid, &status, WNOHANG);
+    if (w != a->bash.pid) {
+        if (a->bash.cancelled && a->bash.kill_level == 0 && now_ms() > a->bash.kill_at) {
+            a->bash.kill_level = 1;
+            (void)kill(-a->bash.pid, SIGKILL);
+        }
+        return;
+    }
+    (void)drain(&a->bash.c);
+    if (a->bash.c.out >= 0) {
+        close(a->bash.c.out);
+        a->bash.c.out = -1;
+    }
+    code = WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 0;
+    b = (tui_bash){a->bash.cmd, a->bash.c.outbuf.buf ? a->bash.c.outbuf.buf : "",
+                   a->bash.cancelled ? TUI_BASH_CANCELLED : TUI_BASH_DONE, code, a->bash.no_context};
+    (void)tui_bash_lines(&b, a->expand_tools, a->cols > 2 ? (size_t)a->cols : 2, &l);
+    commit_lines(a, &l);
+    if (!a->bash.no_context) {
+        char *ctx = tui_bash_context(b.command, b.output, a->bash.cancelled, code);
+        if (ctx) {
+            if (a->bash_ctx.len) {
+                (void)text_add(&a->bash_ctx, "\n\n", 2);
+            }
+            (void)text_add(&a->bash_ctx, ctx, strlen(ctx));
+            free(ctx);
+        }
+    }
+    bash_settle(a);
+}
+
+/* A message starting with "!" or "!!": run the rest as a command (Pi's handler
+ * in interactive-mode.ts). 1 when it was handled. */
+static int run_bang(app *a, const char *msg) {
+    int excluded = msg[0] == '!' && msg[1] == '!';
+    const char *cmd = msg + (excluded ? 2 : 1);
+    size_t n;
+    char *copy;
+    if (msg[0] != '!') {
+        return 0;
+    }
+    cmd += strspn(cmd, " \t\n");
+    n = strlen(cmd);
+    while (n > 0 && strchr(" \t\n", cmd[n - 1])) {
+        n--;
+    }
+    if (n == 0) {
+        return 0; /* a lone "!" is an ordinary message */
+    }
+    if (a->working || a->bash.running) {
+        notice(a, YELLOW, "Warning: %s", a->working ? "a reply is running: stop it (esc) before running a bash command"
+                                                      : "A bash command is already running. Press Esc to cancel it first.");
+        tui_editor_set(a->ed, msg);
+        return 1;
+    }
+    copy = strndup(cmd, n);
+    if (!copy || bash_start(a, copy, excluded) != 0) {
+        notice(a, RED, "pic: could not run the command: %s", strerror(errno));
+    }
+    free(copy);
+    return 1;
+}
+
 /* ---- requests and their events ----------------------------------------- */
 
 static void start_request(app *a, const char *msg) {
     const char *args[6];
+    char *sent = NULL;
     int n = 0;
+    /* "!" output goes to the model in front of the next message (not a
+     * /command: those expand on their own). */
+    if (a->bash_ctx.len && msg[0] != '/') {
+        text t = {NULL, 0, 0};
+        (void)text_add(&t, a->bash_ctx.buf, a->bash_ctx.len);
+        (void)text_add(&t, "\n\n", 2);
+        (void)text_add(&t, msg, strlen(msg));
+        sent = t.buf;
+        text_clear(&a->bash_ctx);
+    }
     args[n++] = "--json";
     args[n++] = "ask";
     if (a->conversation[0]) {
         args[n++] = "--session";
         args[n++] = a->conversation;
     }
-    args[n++] = msg;
+    args[n++] = sent ? sent : msg;
     args[n] = NULL;
-    notice(a, BOLD, "> %s", msg);
+    commit_user(a, msg);
     if (spawn(a, &a->run, args) != 0) {
         notice(a, RED, "pic: could not start the request: %s", strerror(errno));
+        free(sent);
         return;
     }
+    free(sent);
     child_pid = a->run.pid;
     a->working = 1;
     a->interrupted = a->seen_end = 0;
-    a->status[0] = a->tool[0] = '\0';
+    a->status[0] = '\0';
+    a->retried = a->retry_n = 0;
+    (void)thinking_hidden(a);
 }
 
-static void show_tool_end(app *a, const char *ev) {
-    char *name = jget(a, ev, "$.toolName"), *result = jget(a, ev, "$.result.content[0].text");
-    int err = (int)jnum(a, ev, "$.isError");
-    const char *r = result ? result : "";
-    size_t lines = 0;
-    text preview = {NULL, 0, 0};
-    for (const char *p = r; *p; p++) {
-        lines += *p == '\n';
+static void block_free(toolblk *b) {
+    free(b->title);
+    free(b->diff);
+    free(b->output);
+    memset(b, 0, sizeof *b);
+}
+
+static void block_lines(const toolblk *b, int expanded, size_t cols, tui_lines *out) {
+    tui_tool t = {b->name, b->title ? b->title : "", b->diff, b->output, b->state,
+                  b->state == TUI_TOOL_PENDING ? now_ms() - b->start_ms : b->took_ms};
+    (void)tui_tool_lines(&t, expanded, cols > 2 ? cols : 2, out);
+}
+
+/* Commits the finished blocks at the front, in the state ctrl+o has now; a
+ * pending one holds back the rest so the order is kept. force: all of them
+ * (the request is over: a pending one never finished and is dropped). */
+static void blocks_flush(app *a, int force) {
+    int n = 0;
+    while (n < a->nblocks && (a->blocks[n].state != TUI_TOOL_PENDING || force)) {
+        if (a->blocks[n].state != TUI_TOOL_PENDING) {
+            tui_lines l = {NULL, 0, 0};
+            block_lines(&a->blocks[n], a->expand_tools, a->cols > 2 ? (size_t)a->cols : 2, &l);
+            commit_lines(a, &l);
+        }
+        block_free(&a->blocks[n]);
+        n++;
     }
-    lines += *r && r[strlen(r) - 1] != '\n';
-    notice(a, err ? RED : GREEN, "%s %s", err ? "\xe2\x9c\x97" : "\xe2\x9c\x93", a->tool[0] ? a->tool : name ? name : "tool");
-    if (a->expand_tools || lines <= TOOL_PREVIEW_LINES) {
-        (void)text_add(&preview, r, strlen(r));
+    memmove(a->blocks, a->blocks + n, (size_t)(a->nblocks - n) * sizeof *a->blocks);
+    a->nblocks -= n;
+}
+
+/* What a call acts on, from its arguments: bash's command, read's path and
+ * range, write's path and size, edit's path, the pattern of find and grep. */
+static void tool_title(app *a, const char *ev, const char *name, char *out, size_t cap) {
+    char *cmd = jget(a, ev, "$.args.command"), *path = jget(a, ev, "$.args.path"),
+         *pattern = jget(a, ev, "$.args.pattern"), *content = jget(a, ev, "$.args.content");
+    long long offset = jnum(a, ev, "$.args.offset"), limit = jnum(a, ev, "$.args.limit"),
+              timeout = jnum(a, ev, "$.args.timeout");
+    size_t n = 0;
+    out[0] = '\0';
+    if (strcmp(name, "bash") == 0) {
+        n = (size_t)snprintf(out, cap, "$ %s", cmd ? cmd : "...");
+        if (timeout > 0 && n < cap) {
+            (void)snprintf(out + n, cap - n, " (timeout %llds)", timeout);
+        }
+    } else if (strcmp(name, "read") == 0) {
+        n = (size_t)snprintf(out, cap, "%s", path ? path : "");
+        if ((offset > 0 || limit > 0) && n < cap) {
+            if (limit > 0) {
+                (void)snprintf(out + n, cap - n, ":%lld-%lld", offset > 0 ? offset : 1, (offset > 0 ? offset : 1) + limit - 1);
+            } else {
+                (void)snprintf(out + n, cap - n, ":%lld", offset);
+            }
+        }
+    } else if (strcmp(name, "write") == 0) {
+        size_t len = content ? strlen(content) : 0, lines = 0;
+        char size[24];
+        for (size_t i = 0; i < len; i++) {
+            lines += content[i] == '\n';
+        }
+        lines += len > 0 && content[len - 1] != '\n';
+        tui_fmt_size(len, size, sizeof size);
+        (void)snprintf(out, cap, "%s (%zu %s, %s)", path ? path : "", lines, lines == 1 ? "line" : "lines", size);
+    } else if (pattern) {
+        (void)snprintf(out, cap, "%s%s%s", pattern, path ? " in " : "", path ? path : "");
     } else {
-        const char *p = r;
-        for (int i = 0; i < TOOL_PREVIEW_LINES && *p; i++) {
-            size_t n = strcspn(p, "\n");
-            (void)text_add(&preview, p, n + (p[n] == '\n'));
-            p += n + (p[n] == '\n');
+        (void)snprintf(out, cap, "%s", cmd ? cmd : path ? path : "");
+    }
+    free(cmd);
+    free(path);
+    free(pattern);
+    free(content);
+}
+
+/* An edit's diff, one hunk per replacement ({oldText,newText} in edits[], or at the top level). */
+static char *edit_diff(app *a, const char *ev) {
+    text all = {NULL, 0, 0};
+    for (int i = 0; i < 64; i++) {
+        char key[2][48], *old, *new_;
+        (void)snprintf(key[0], sizeof key[0], "$.args.edits[%d].oldText", i);
+        (void)snprintf(key[1], sizeof key[1], "$.args.edits[%d].newText", i);
+        old = jget(a, ev, key[0]);
+        new_ = jget(a, ev, key[1]);
+        if (i == 0 && !old && !new_) {
+            old = jget(a, ev, "$.args.oldText");
+            new_ = jget(a, ev, "$.args.newText");
         }
-        {
-            char more[96];
-            (void)snprintf(more, sizeof more, "\xe2\x80\xa6 +%zu lines (ctrl+o expands later results)",
-                           lines - TOOL_PREVIEW_LINES);
-            (void)text_add(&preview, more, strlen(more));
+        if (old || new_) {
+            char *d = tui_diff_text(old ? old : "", new_ ? new_ : "");
+            if (d && *d) {
+                if (all.len) {
+                    (void)text_add(&all, "\n \xe2\x80\xa6\n", 6);
+                }
+                (void)text_add(&all, d, strlen(d));
+            }
+            free(d);
+        }
+        free(old);
+        free(new_);
+        if (!old && !new_) {
+            break;
         }
     }
-    if (preview.len) {
-        commit_text(a, DIM, preview.buf);
+    return all.buf;
+}
+
+static void tool_start(app *a, const char *ev) {
+    char *name = jget(a, ev, "$.toolName"), *id = jget(a, ev, "$.toolCallId"), title[1024];
+    toolblk *grown = realloc(a->blocks, (size_t)(a->nblocks + 1) * sizeof *grown), *b;
+    if (grown) {
+        a->blocks = grown;
+        b = &a->blocks[a->nblocks++];
+        memset(b, 0, sizeof *b);
+        (void)snprintf(b->name, sizeof b->name, "%s", name ? name : "tool");
+        (void)snprintf(b->id, sizeof b->id, "%s", id ? id : "");
+        tool_title(a, ev, b->name, title, sizeof title);
+        b->title = strdup(title);
+        b->diff = strcmp(b->name, "edit") == 0 ? edit_diff(a, ev) : NULL;
+        b->start_ms = now_ms();
     }
-    free(preview.buf);
     free(name);
+    free(id);
+}
+
+static void tool_end(app *a, const char *ev) {
+    char *id = jget(a, ev, "$.toolCallId"), *result = jget(a, ev, "$.result.content[0].text");
+    toolblk *b = NULL;
+    for (int i = 0; i < a->nblocks; i++) {
+        if (a->blocks[i].state == TUI_TOOL_PENDING && (!id || !a->blocks[i].id[0] || strcmp(a->blocks[i].id, id) == 0)) {
+            b = &a->blocks[i];
+            break;
+        }
+    }
+    if (b) {
+        b->state = jnum(a, ev, "$.isError") ? TUI_TOOL_ERROR : TUI_TOOL_OK;
+        b->took_ms = now_ms() - b->start_ms;
+        b->output = result ? result : strdup("");
+        result = NULL;
+    }
+    free(id);
     free(result);
-    a->tool[0] = '\0';
 }
 
 static void on_event(app *a, const char *ev) {
@@ -788,10 +1066,11 @@ static void on_event(app *a, const char *ev) {
         free(model);
     } else if (strcmp(type, "message_update") == 0) {
         char *kind = jget(a, ev, "$.assistantMessageEvent.type"), *delta = jget(a, ev, "$.assistantMessageEvent.delta");
-        if (kind && delta && strcmp(kind, "text_delta") == 0) {
-            (void)text_add(&a->stream, delta, strlen(delta));
-        } else if (kind && delta && !a->hide_thinking && strcmp(kind, "thinking_delta") == 0) {
-            (void)text_add(&a->thinking, delta, strlen(delta));
+        if (kind && delta && (strcmp(kind, "text_delta") == 0 || strcmp(kind, "thinking_delta") == 0)) {
+            blocks_flush(a, 0); /* the reply goes below the tool calls before it */
+            a->retry_n = 0;
+            /* Thinking is always kept; whether it is shown is decided when it is committed. */
+            (void)text_add(strcmp(kind, "text_delta") == 0 ? &a->stream : &a->thinking, delta, strlen(delta));
         }
         free(kind);
         free(delta);
@@ -823,24 +1102,26 @@ static void on_event(app *a, const char *ev) {
                 }
                 commit_stream(a);
                 a->status[0] = '\0';
+                a->retry_n = 0;
+                if (stop && (strcmp(stop, "length") == 0 || strcmp(stop, "max_tokens") == 0)) {
+                    notice(a, RED, "Response was truncated before completion.");
+                }
             }
         }
         free(role);
         free(stop);
     } else if (strcmp(type, "auto_retry_start") == 0) {
-        char *err = jget(a, ev, "$.errorMessage");
-        (void)snprintf(a->status, sizeof a->status, "Retrying (%lld/%lld): %s", jnum(a, ev, "$.attempt"),
-                       jnum(a, ev, "$.maxAttempts"), err ? err : "");
-        free(err);
+        a->retry_n = (int)jnum(a, ev, "$.attempt");
+        a->retry_max = (int)jnum(a, ev, "$.maxAttempts");
+        a->retry_delay = (long)jnum(a, ev, "$.delayMs");
+        a->retry_at = now_ms();
+        a->retried = a->retry_n;
+        a->status[0] = '\0'; /* draw shows the live countdown instead */
     } else if (strcmp(type, "tool_execution_start") == 0) {
-        char *name = jget(a, ev, "$.toolName"), *cmd = jget(a, ev, "$.args.command"), *path = jget(a, ev, "$.args.path");
         commit_stream(a);
-        (void)snprintf(a->tool, sizeof a->tool, "%s %s", name ? name : "tool", cmd ? cmd : path ? path : "");
-        free(name);
-        free(cmd);
-        free(path);
+        tool_start(a, ev);
     } else if (strcmp(type, "tool_execution_end") == 0) {
-        show_tool_end(a, ev);
+        tool_end(a, ev);
     } else if (strcmp(type, "compaction_start") == 0) {
         (void)snprintf(a->status, sizeof a->status, "Compacting the conversation\xe2\x80\xa6");
     } else if (strcmp(type, "compaction_end") == 0) {
@@ -855,12 +1136,21 @@ static void on_event(app *a, const char *ev) {
         free(err);
     } else if (strcmp(type, "agent_end") == 0) {
         char *status = jget(a, ev, "$.status"), *err = jget(a, ev, "$.errorMessage");
+        blocks_flush(a, 1);
         commit_stream(a);
         a->seen_end = 1;
         if (status && strcmp(status, "failed") == 0) {
-            notice(a, RED, err && strcmp(err, "cancelled") == 0 ? "request cancelled" : "request failed: %s", err ? err : "");
+            if (err && strcmp(err, "cancelled") == 0) {
+                notice(a, RED, "request cancelled");
+            } else if (a->retried > 0) {
+                notice(a, RED, "Retry failed after %d attempts: %s", a->retried, err ? err : "Unknown error");
+            } else {
+                notice(a, RED, "request failed: %s", err ? err : "");
+            }
         }
         a->status[0] = '\0';
+        a->retry_n = 0;
+        (void)tui_git_branch(a->o->workspace, a->branch, sizeof a->branch); /* the agent may have switched it */
         free(status);
         free(err);
     }
@@ -937,7 +1227,7 @@ static void pump(app *a) {
         memset(&a->run, 0, sizeof a->run);
         a->run.out = a->run.err = -1;
         a->working = 0;
-        a->tool[0] = '\0';
+        blocks_flush(a, 1);
         a->status[0] = '\0';
         while (a->nqueue && !a->working && !a->quit) { /* queued commands, then the next message */
             char *next = a->queue[0];
@@ -968,7 +1258,10 @@ static void show_history(app *a) {
             kind = jget(a, line, "$.kind");
             t = jget(a, line, "$.text");
             if (kind && strcmp(kind, "user") == 0) {
-                notice(a, BOLD, "> %s", t ? t : "");
+                commit_user(a, t ? t : "");
+                if (t && *t) { /* Up/Down recalls the conversation's messages, oldest first */
+                    tui_editor_history_add(a->ed, t);
+                }
             } else if (kind && (strcmp(kind, "assistant") == 0 || strcmp(kind, "answer") == 0) && t && *t) {
                 text_clear(&a->stream);
                 (void)text_add(&a->stream, t, strlen(t));
@@ -1882,7 +2175,7 @@ static void overlay_key(app *a, const tui_key *k) {
  * one of it, in its patterns' order (a wildcard's matches alphabetically);
  * otherwise the next model with a key, in the picker's order (Pi cycles its
  * available models when no scope is set). */
-static void cycle_model(app *a) {
+static void cycle_model(app *a, int dir) {
     patterns pl = {NULL, 0};
     int *list = NULL, n = 0, at = -1;
     load_models(a);
@@ -1914,7 +2207,7 @@ static void cycle_model(app *a) {
     if (n < 2) {
         notice(a, DIM, pl.n ? "only one model in the scope (/scoped-models changes it)" : "only one model available");
     } else {
-        use_model(a, list[(at + 1) % n], 0);
+        use_model(a, list[at < 0 ? (dir < 0 ? n - 1 : 0) : (at + (dir < 0 ? n - 1 : 1)) % n], 0);
     }
     free(list);
     patterns_free(&pl);
@@ -2195,7 +2488,7 @@ static void copy_text(app *a, const char *t) {
     }
     free(osc.buf);
     {
-        const char *tool = access("/usr/bin/pbcopy", X_OK) == 0 ? "/usr/bin/pbcopy" : NULL;
+        const char *tool = !getenv("PIC_NO_NATIVE_CLIPBOARD") && access("/usr/bin/pbcopy", X_OK) == 0 ? "/usr/bin/pbcopy" : NULL;
         if (tool) {
             int p[2];
             pid_t pid = -1;
@@ -2215,14 +2508,29 @@ static void copy_text(app *a, const char *t) {
             }
         }
     }
-    notice(a, DIM, "copied the last reply (%zu characters)", n);
+    notice(a, DIM, "Copied last agent message to clipboard");
+}
+
+static void copy_last(app *a) {
+    if (a->last_reply && *a->last_reply) {
+        copy_text(a, a->last_reply);
+    } else {
+        notice(a, RED, "Error: No agent messages to copy yet.");
+    }
 }
 
 static const char hotkeys[] =
     "Enter  send (while a reply runs: queue it)      Ctrl+J / Alt+Enter  new line\n"
     "Esc    interrupt the reply (again: stop it harder; restores queued messages)\n"
-    "Ctrl+L model picker      Ctrl+P  next model      Ctrl+O  expand later tool output\n"
+    "Esc Esc on an empty editor  open /tree           Alt+Up  restore queued messages\n"
+    "!cmd   run a bash command, output goes to the model with your next message\n"
+    "!!cmd  run a bash command, output stays out of the context       Esc  cancel it\n"
+    "Ctrl+L model picker      Ctrl+P / Shift+Ctrl+P  next / previous model\n"
+    "Ctrl+O expand tool output (calls still in view and later ones)   Ctrl+T  show/hide thinking\n"
     "Ctrl+C clear the editor (twice: quit)            Ctrl+D  quit on an empty editor\n"
+    "Ctrl+K / Ctrl+U / Ctrl+W / Alt+D  kill (delete into the kill ring)   Ctrl+Y  yank   Alt+Y  yank-pop\n"
+    "Ctrl+-  undo             Ctrl+]  jump to a character (Ctrl+Alt+] backward)\n"
+    "Ctrl+G edit in $VISUAL / $EDITOR     Ctrl+X  copy the last reply     Ctrl+Z  suspend\n"
     "Up/Down history          Tab  complete a /command or a model name";
 
 static void command(app *a, char *line) {
@@ -2277,11 +2585,7 @@ static void command(app *a, char *line) {
             open_models(a, arg);
         }
     } else if (strcmp(line, "/copy") == 0) {
-        if (a->last_reply && *a->last_reply) {
-            copy_text(a, a->last_reply);
-        } else {
-            notice(a, DIM, "no reply to copy yet");
-        }
+        copy_last(a);
     } else if (strcmp(line, "/settings") == 0) {
         settings_open(a, 0);
     } else if (strcmp(line, "/scoped-models") == 0) {
@@ -2430,6 +2734,9 @@ static void command(app *a, char *line) {
 }
 
 static void submit(app *a, char *msg) {
+    if (run_bang(a, msg)) {
+        return;
+    }
     /* While a reply runs, messages and commands queue (commands need the
      * journal, which the running request holds). */
     if (msg[0] == '/' && !a->working && !template_for(a, msg) && !skill_for(a, msg)) {
@@ -2438,8 +2745,165 @@ static void submit(app *a, char *msg) {
         if (a->nqueue < MAX_QUEUED) {
             a->queue[a->nqueue++] = strdup(msg);
         }
+    } else if (a->bash.running) { /* Pi lets them overlap; here the request would not see the output */
+        notice(a, YELLOW, "Warning: a bash command is running: wait for it, or cancel it (esc)");
+        tui_editor_set(a->ed, msg);
     } else {
         start_request(a, msg);
+    }
+}
+
+/* Alt+Up (and Esc while a reply runs): the queued messages come back to the
+ * editor, in front of what is typed there, blank-line separated as in Pi.
+ * Returns how many. */
+static int restore_queue(app *a) {
+    text t = {NULL, 0, 0};
+    char *cur;
+    int n = a->nqueue;
+    if (n == 0) {
+        return 0;
+    }
+    for (int i = 0; i < n; i++) {
+        (void)text_add(&t, a->queue[i], strlen(a->queue[i]));
+        if (i + 1 < n) {
+            (void)text_add(&t, "\n\n", 2);
+        }
+        free(a->queue[i]);
+    }
+    a->nqueue = 0;
+    cur = tui_editor_expanded(a->ed);
+    if (cur && cur[strspn(cur, " \t\n")]) {
+        (void)text_add(&t, "\n\n", 2);
+        (void)text_add(&t, cur, strlen(cur));
+    }
+    free(cur);
+    tui_editor_set(a->ed, t.buf ? t.buf : "");
+    free(t.buf);
+    return n;
+}
+
+/* A fresh renderer over the live area: after the terminal was handed to
+ * another program and given back. */
+static void reset_screen(app *a) {
+    (void)tui_term_raw(STDIN_FILENO);
+    tui_render_free(a->r);
+    a->r = tui_render_new(STDOUT_FILENO);
+    tui_term_size(STDOUT_FILENO, &a->cols, &a->rows);
+    a->title[0] = '\0';
+}
+
+/* Ctrl+Z: put the terminal back, stop, and come back on SIGCONT. */
+static void suspend_ui(app *a) {
+    (void)tui_render_finish(a->r);
+    tui_term_restore();
+    (void)signal(SIGTSTP, SIG_DFL);
+    (void)raise(SIGTSTP);
+    reset_screen(a);
+}
+
+/* Ctrl+G: the editor's text in a temporary file for $VISUAL / $EDITOR; what
+ * it holds afterwards replaces the text (Pi's external-editor.ts). */
+static void external_editor(app *a) {
+    const char *cmd = getenv("VISUAL");
+    char dir[PATH_MAX], file[PATH_MAX + 16], *content, *argv[16], *copy;
+    const char *tmp = getenv("TMPDIR");
+    int n = 0, status = 0;
+    pid_t pid;
+    FILE *f;
+    if (!cmd || !*cmd) {
+        cmd = getenv("EDITOR");
+    }
+    if (!cmd || !*cmd) {
+        notice(a, YELLOW, "No editor configured. Set $VISUAL or $EDITOR environment variable.");
+        return;
+    }
+    (void)snprintf(dir, sizeof dir, "%s/pic-editor-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) {
+        notice(a, RED, "could not create a temporary file: %s", strerror(errno));
+        return;
+    }
+    (void)snprintf(file, sizeof file, "%s/prompt.md", dir);
+    content = tui_editor_expanded(a->ed);
+    f = fopen(file, "w");
+    if (!f || !content || fputs(content, f) == EOF) {
+        notice(a, RED, "could not write %s", file);
+        if (f) {
+            (void)fclose(f);
+        }
+        free(content);
+        (void)unlink(file);
+        (void)rmdir(dir);
+        return;
+    }
+    (void)fclose(f);
+    free(content);
+    copy = strdup(cmd);
+    for (char *w = copy ? strtok(copy, " ") : NULL; w && n < 14; w = strtok(NULL, " ")) {
+        argv[n++] = w;
+    }
+    argv[n++] = file;
+    argv[n] = NULL;
+    (void)tui_render_finish(a->r);
+    tui_term_restore();
+    printf("Launching external editor: %s\npic will resume when the editor exits.\n", cmd);
+    (void)fflush(stdout);
+    pid = n > 1 ? fork() : -1;
+    if (pid == 0) {
+        (void)signal(SIGINT, SIG_DFL);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    reset_screen(a);
+    if (pid < 0 || (WIFEXITED(status) && WEXITSTATUS(status) == 127)) {
+        notice(a, YELLOW, "Failed to launch external editor: %s", cmd);
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        notice(a, YELLOW, "External editor exited with %s %d; prompt unchanged", WIFEXITED(status) ? "code" : "signal",
+               WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status));
+    } else {
+        char *got = NULL;
+        size_t len = 0;
+        f = fopen(file, "r");
+        if (f) {
+            char buf[4096];
+            size_t k;
+            text t = {NULL, 0, 0};
+            while ((k = fread(buf, 1, sizeof buf, f)) > 0) {
+                (void)text_add(&t, buf, k);
+            }
+            (void)fclose(f);
+            got = t.buf ? t.buf : strdup("");
+            len = t.len;
+        }
+        if (got) {
+            const char *body = len >= 3 && memcmp(got, "\xEF\xBB\xBF", 3) == 0 ? got + 3 : got;
+            size_t bl = strlen(body);
+            char *clean;
+            if (bl > 0 && body[bl - 1] == '\n') {
+                bl--;
+            }
+            clean = strndup(body, bl);
+            if (clean) {
+                tui_editor_set(a->ed, clean);
+            }
+            free(clean);
+            free(got);
+        }
+    }
+    free(copy);
+    (void)unlink(file);
+    (void)rmdir(dir);
+}
+
+/* Writes the terminal title when it changed: "pic - NAME - DIR". */
+static void sync_title(app *a) {
+    char t[320];
+    tui_title(a->o->workspace, a->name, t, sizeof t);
+    if (strcmp(t, a->title) != 0) {
+        ssize_t w = write(STDOUT_FILENO, t, strlen(t));
+        (void)w;
+        (void)snprintf(a->title, sizeof a->title, "%s", t);
     }
 }
 
@@ -2474,6 +2938,9 @@ static void on_key(app *a, tui_key *k) {
     if (k->kind != TUI_KEY_CTRL_C) {
         a->ctrl_c_armed = 0;
     }
+    if (k->kind != TUI_KEY_ESC) {
+        a->esc_at = 0;
+    }
     if (menu_key(a, k)) {
         return;
     }
@@ -2491,41 +2958,71 @@ static void on_key(app *a, tui_key *k) {
     case TUI_KEY_CTRL_D:
         if (tui_editor_empty(a->ed)) {
             a->quit = 1;
+        } else { /* Pi: delete the character under the cursor */
+            tui_key del = {TUI_KEY_DELETE, "", NULL, 0};
+            (void)tui_editor_key(a->ed, &del);
         }
         return;
-    case TUI_KEY_ESC:
-        if (a->working && !a->interrupted) {
-            a->interrupted = 1;
-            a->stop_at = now_ms();
-            a->stop_level = 1;
-            (void)kill(a->run.pid, SIGINT);
-        } else if (a->working && a->stop_level < 3) { /* Esc again: stop it harder */
-            a->stop_level++;
-            (void)kill(a->run.pid, a->stop_level == 2 ? SIGTERM : SIGKILL);
-        }
-        if (a->nqueue) { /* queued messages come back to the editor, as Pi does */
-            text t = {NULL, 0, 0};
-            for (int i = 0; i < a->nqueue; i++) {
-                (void)text_add(&t, a->queue[i], strlen(a->queue[i]));
-                if (i + 1 < a->nqueue) {
-                    (void)text_add(&t, "\n", 1);
-                }
-                free(a->queue[i]);
+    case TUI_KEY_ESC: {
+        const char *cur = tui_editor_text(a->ed);
+        if (a->working) { /* interrupt: queued messages come back to the editor, as Pi does */
+            if (!a->interrupted) {
+                a->interrupted = 1;
+                a->stop_at = now_ms();
+                a->stop_level = 1;
+                (void)kill(a->run.pid, SIGINT);
+            } else if (a->stop_level < 3) { /* Esc again: stop it harder */
+                a->stop_level++;
+                (void)kill(a->run.pid, a->stop_level == 2 ? SIGTERM : SIGKILL);
             }
-            a->nqueue = 0;
-            tui_editor_set(a->ed, t.buf ? t.buf : "");
-            free(t.buf);
+            (void)restore_queue(a);
+        } else if (a->bash.running) {
+            bash_cancel(a);
+        } else if (cur[strspn(cur, " \t")] == '!') { /* bash mode: Esc clears the line */
+            tui_editor_clear(a->ed);
+        } else if (!cur[strspn(cur, " \t\n")]) { /* Esc Esc on an empty editor: /tree */
+            long now = now_ms();
+            if (a->esc_at && now - a->esc_at < 500) {
+                char tree[] = "/tree";
+                a->esc_at = 0;
+                command(a, tree);
+            } else {
+                a->esc_at = now;
+            }
         }
         return;
-    case TUI_KEY_CTRL_L: /* Pi's model picker key */
-        if (!a->working) {
-            open_models(a, NULL);
+    }
+    case TUI_KEY_ALT_UP: { /* Pi's app.message.dequeue */
+        int n = restore_queue(a);
+        if (n) {
+            notice(a, DIM, "Restored %d queued message%s to editor", n, n > 1 ? "s" : "");
+        } else {
+            notice(a, DIM, "No queued messages to restore");
         }
+        return;
+    }
+    case TUI_KEY_CTRL_G:
+        external_editor(a);
+        return;
+    case TUI_KEY_CTRL_Z:
+        suspend_ui(a);
+        return;
+    case TUI_KEY_CTRL_X:
+        copy_last(a);
+        return;
+    case TUI_KEY_CTRL_L: /* Pi's model picker key; while a reply runs it applies from the next request */
+        open_models(a, NULL);
         return;
     case TUI_KEY_CTRL_P:
-        if (!a->working) {
-            cycle_model(a);
-        }
+        cycle_model(a, 1);
+        return;
+    case TUI_KEY_CTRL_P_BACK: /* Shift+Ctrl+P: the previous model */
+        cycle_model(a, -1);
+        return;
+    case TUI_KEY_CTRL_T: /* Pi's toggle for thinking blocks, saved as hideThinking */
+        a->hide_thinking = !thinking_hidden(a);
+        (void)pic_setting_set("hideThinking", a->hide_thinking ? "true" : "false");
+        notice(a, DIM, "thinking blocks: %s", a->hide_thinking ? "hidden" : "visible");
         return;
     case TUI_KEY_BACKTAB: /* Pi's thinking level key */
         cycle_level(a);
@@ -2546,6 +3043,92 @@ static void on_key(app *a, tui_key *k) {
         }
         free(msg);
     }
+}
+
+/* ---- the startup header --------------------------------------------------- */
+
+/* A path as Pi lists it: relative to the workspace when inside it, else with
+ * the home directory as "~". */
+static void short_path(const char *real_ws, const char *p, char *out, size_t cap) {
+    const char *home = getenv("HOME");
+    size_t wl = strlen(real_ws), hl = home ? strlen(home) : 0;
+    if (strncmp(p, real_ws, wl) == 0 && p[wl] == '/') {
+        (void)snprintf(out, cap, "%s", p + wl + 1);
+    } else if (hl > 1 && strncmp(p, home, hl) == 0 && p[hl] == '/') {
+        (void)snprintf(out, cap, "~%s", p + hl);
+    } else {
+        (void)snprintf(out, cap, "%s", p);
+    }
+}
+
+static void add_section(app *a, const char *name, char **items, size_t n, int sort) {
+    tui_lines l = {NULL, 0, 0};
+    if (n == 0) {
+        return;
+    }
+    (void)tui_loaded_section(name, (const char *const *)items, n, sort, a->cols > 2 ? (size_t)a->cols : 2, &l);
+    (void)tui_lines_add(&l, "", 0);
+    commit_lines(a, &l);
+}
+
+/* Pi's header: the name and model, the key hints, then what was loaded: the
+ * instruction files, skills and prompt templates. */
+static void startup_header(app *a) {
+    char hints[512], real[PATH_MAX], **items;
+    tui_lines l = {NULL, 0, 0};
+    char *ctx = pic_project_instructions(a->o->workspace);
+    size_t n = 0, cap;
+    notice(a, BOLD, "pic %s", a->model);
+    tui_startup_hints(hints, sizeof hints);
+    (void)tui_wrap(hints, strlen(hints), a->cols > 2 ? (size_t)a->cols : 2, &l);
+    commit_lines(a, &l);
+    notice(a, DIM, "%s  \xe2\x80\x94  /help for all keys and commands", a->o->workspace);
+    (void)tui_lines_add(&l, "", 0);
+    commit_lines(a, &l);
+    if (!realpath(a->o->workspace, real)) {
+        (void)snprintf(real, sizeof real, "%s", a->o->workspace);
+    }
+    cap = 16 + a->skl.n + a->tpl.n;
+    for (const char *at = ctx; at && (at = strstr(at, "<project_instructions path=\"")); at++) {
+        cap++;
+    }
+    items = calloc(cap, sizeof *items);
+    if (!items) {
+        free(ctx);
+        return;
+    }
+    for (const char *at = ctx; at && (at = strstr(at, "<project_instructions path=\"")) && n < cap;) {
+        const char *from = at + strlen("<project_instructions path=\""), *end = strchr(from, '"');
+        char path[PATH_MAX], shown[PATH_MAX];
+        at = from;
+        if (!end || (size_t)(end - from) >= sizeof path) {
+            break;
+        }
+        (void)snprintf(path, sizeof path, "%.*s", (int)(end - from), from);
+        short_path(real, path, shown, sizeof shown);
+        items[n++] = strdup(shown);
+    }
+    add_section(a, "Context", items, n, 0);
+    for (size_t i = 0; i < n; i++) {
+        free(items[i]);
+    }
+    n = 0;
+    for (size_t i = 0; i < a->skl.n; i++) {
+        items[n++] = a->skl.v[i].name;
+    }
+    add_section(a, "Skills", items, n, 1);
+    n = 0;
+    for (size_t i = 0; i < a->tpl.n; i++) {
+        char name[160];
+        (void)snprintf(name, sizeof name, "/%s", a->tpl.v[i].name);
+        items[n++] = strdup(name);
+    }
+    add_section(a, "Prompts", items, n, 1);
+    for (size_t i = 0; i < n; i++) {
+        free(items[i]);
+    }
+    free(items);
+    free(ctx);
 }
 
 /* ---- main loop -------------------------------------------------------- */
@@ -2587,8 +3170,9 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)signal(SIGPIPE, SIG_IGN);
     (void)signal(SIGINT, SIG_IGN); /* raw mode sends Ctrl+C as a key; a stray SIGINT is ignored */
     tui_term_size(STDOUT_FILENO, &a.cols, &a.rows);
-    notice(&a, BOLD, "pic %s", a.model);
-    notice(&a, DIM, "%s  \xe2\x80\x94  /help for keys and commands", o->workspace);
+    (void)tui_git_branch(o->workspace, a.branch, sizeof a.branch);
+    a.links = tui_hyperlinks_supported();
+    startup_header(&a);
     if (o->resume) {
         const char *args[] = {"sessions", "--json", NULL};
         char *out = NULL;
@@ -2610,7 +3194,7 @@ int pic_tui_main(const pic_tui_options *o) {
         }
     }
     while (!a.quit) {
-        struct pollfd p[5]; /* stdin, wake, the request's two pipes, the catalog refresh */
+        struct pollfd p[6]; /* stdin, wake, the request's two pipes, the catalog refresh, a "!" command */
         int n = 0, timeout = -1;
         tui_key k;
         if (resized) {
@@ -2618,6 +3202,7 @@ int pic_tui_main(const pic_tui_options *o) {
             tui_term_size(STDOUT_FILENO, &a.cols, &a.rows);
             tui_render_invalidate(a.r);
         }
+        sync_title(&a);
         draw(&a);
         p[n++] = (struct pollfd){STDIN_FILENO, POLLIN, 0};
         p[n++] = (struct pollfd){wake_pipe[0], POLLIN, 0};
@@ -2630,11 +3215,17 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.refreshing && a.refresh.out >= 0) {
             p[n++] = (struct pollfd){a.refresh.out, POLLIN, 0};
         }
+        if (a.bash.running && a.bash.c.out >= 0) {
+            p[n++] = (struct pollfd){a.bash.c.out, POLLIN, 0};
+        }
         if (a.refreshing && timeout < 0) {
             timeout = 250; /* notice the refresh ending */
         }
         if (a.working) {
             timeout = 80; /* the spinner */
+        }
+        if (a.bash.running) {
+            timeout = 50; /* the command may exit without closing its pipe (a background child) */
         }
         if (tui_keys_waiting(a.keys)) {
             timeout = 50; /* a lone Esc, or the start of a sequence */
@@ -2668,9 +3259,16 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.working && a.run.pid > 0) {
             pump(&a);
         }
+        if (a.bash.running) {
+            bash_pump(&a);
+        }
         if (a.refreshing) {
             pump_refresh(&a);
         }
+    }
+    if (a.bash.running) { /* quitting under a "!" command: it does not outlive pic */
+        (void)kill(-a.bash.pid, SIGKILL);
+        (void)waitpid(a.bash.pid, NULL, 0);
     }
     if (a.working && a.run.pid > 0) { /* quitting mid-reply: cancel it, firmly if it must be */
         long t0 = now_ms();
@@ -2714,6 +3312,8 @@ done:
     ov_free(&a);
     models_free(&a);
     free(a.last_reply);
+    bash_settle(&a);
+    free(a.bash_ctx.buf);
     pic_prompts_free(&a.tpl);
     pic_skills_free(&a.skl);
     for (int i = 0; i < a.nqueue; i++) {
@@ -2721,6 +3321,10 @@ done:
     }
     free(a.stream.buf);
     free(a.thinking.buf);
+    for (int i = 0; i < a.nblocks; i++) {
+        block_free(&a.blocks[i]);
+    }
+    free(a.blocks);
     if (a.keys) {
         tui_keys_free(a.keys);
     }

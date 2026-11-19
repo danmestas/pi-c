@@ -24,17 +24,28 @@ void tui_editor_free(tui_editor *e);
  *   line, keeping the column, and on the first/last line recall the
  *   previous/next history entry (the unsent text is kept and restored past
  *   the newest); HOME/END go to the start/end of the line; WORD_LEFT/RIGHT
- *   by word; DELETE_WORD deletes the word before the cursor; KILL_LINE and
- *   KILL_START delete to the end/start of the line; PASTE inserts the text,
+ *   by word; DELETE_WORD deletes the word before the cursor and
+ *   DELETE_WORD_FWD the one after it; KILL_LINE and KILL_START delete to the
+ *   end/start of the line. Every deletion of a word or line goes into a kill
+ *   ring (consecutive ones merge into one entry, as in Pi): YANK inserts the
+ *   newest entry and, right after it, YANK_POP swaps it for the next older one.
+ *   UNDO steps back one edit (a run of typed word characters is one step, each
+ *   space another). JUMP / JUMP_BACK wait for a character and move to its next
+ *   / previous occurrence (the same key again cancels). PASTE inserts the text,
  *   except that a paste over 10 lines or 1000 characters is shown as one
  *   atomic marker "[paste #N +L lines]" (or "[paste #N C chars]") and
  *   expanded on submit. Other keys: TUI_EDIT_NONE (the caller handles them). */
 int tui_editor_key(tui_editor *e, const tui_key *k);
 
+/* The text with paste markers expanded (malloc'd); the editor is unchanged. */
+char *tui_editor_expanded(const tui_editor *e);
 /* The submitted text with markers expanded (malloc'd); the editor is left
  * empty and the text is added to the history (no repeat of the last entry,
  * at most 200 entries). */
 char *tui_editor_take(tui_editor *e);
+/* Adds an entry to the history as if it had been submitted (no repeat of
+ * the last entry): the way a resumed conversation's messages are recalled. */
+void tui_editor_history_add(tui_editor *e, const char *text);
 int tui_editor_empty(const tui_editor *e);
 void tui_editor_clear(tui_editor *e);
 /* Replaces the text (e.g. queued messages restored), cursor at the end. */

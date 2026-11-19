@@ -16,6 +16,7 @@ trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/ws" "$T/log" "$T/home"
 export HOME="$T/home" ANTHROPIC_API_KEY=pic-tui-test-key PIC_MODELS_FILE="$T/models.json" PIC_MODEL_CATALOG=offline
+export PIC_NO_NATIVE_CLIPBOARD=1 # never the real clipboard
 # 1 text, 2 tool call, 3 text, 4 hang (cancelled), 5 hang (quit), then text
 "$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/thinking_tool.sse" "sse:$S/text.sse" "hang:$S/text.sse:200" \
     "hang:$S/text.sse:200" "sse:$S/text.sse" &
@@ -66,15 +67,15 @@ printf 'PASS: Esc cancels the running request\n'
 
 drive resume tui -c <<'EOF'
 expect continuing
-expect > wait for me
+expect wait for me
 send /resume\r
 expect Resume a conversation
 send \e[B
 wait 200
 send \r
 expect continuing
-expect > hello
-expect > write it
+expect hello
+expect write it
 send \x04
 EOF
 printf 'PASS: pic tui -c shows the history; /resume picks a conversation\n'
@@ -122,7 +123,7 @@ expect ✓ m [fake]
 send \x13
 expect saved as the default
 send /copy\r
-expect no reply to copy yet
+expect Error: No agent messages to copy yet.
 send \x04
 EOF2
 [ "$("$PIC" --db "$T/j" --workspace "$T/ws" settings defaultModel)" = fake/m ] || fail "models: default not saved"
@@ -287,7 +288,7 @@ drive import <<EOF
 expect pic fake/m
 send /import $T/pi.jsonl\r
 expect imported
-expect > What is 2 + 2?
+expect What is 2 + 2?
 expect It is 6.
 send /export $T/out.html\r
 expect written to
@@ -313,7 +314,7 @@ send \e[A
 wait 100
 send \r
 expect branched: now in
-expect > What is 2 + 2?
+expect What is 2 + 2?
 send \x04
 expect pic: conversation
 EOF
@@ -339,7 +340,7 @@ send /gre
 expect <who> — Say hello
 send \r
 send Ada\r
-expect > /greet Ada
+expect /greet Ada
 expect Hello, "world"
 send /bug shadow check\r
 expect nothing was sent
@@ -350,7 +351,7 @@ expect saved trust decision: trusted
 send /reload\r
 expect 3 prompt templates
 send /late\r
-expect > /late
+expect /late
 expect Hello, "world"
 send /nosuch\r
 expect unknown command /nosuch
@@ -362,3 +363,336 @@ grep -q '"content":"Project late body"' "$T/log/$((reqs + 2)).req" || fail "prom
 pic bug --list | grep -q 'shadow check' || fail "prompts: /bug was shadowed by a template"
 pic trust no > /dev/null
 printf 'PASS: the slash menu lists prompt templates; /name ARGS sends the expansion; built-ins win; /reload re-reads them\n'
+
+# Pi parity, round 1: tool blocks, thinking, history, footer, retries, model keys.
+# A second fake server with its own script; the connection order is the test order.
+V=$(cd "$(dirname "$0")/streams" && pwd)
+mkdir "$T/log2" "$T/ws2" "$T/ws2/.git"
+printf 'ref: refs/heads/feature\n' > "$T/ws2/.git/HEAD"
+printf 'alpha\nbeta\ngamma\n' > "$T/ws2/e.txt"
+"$SERVER" "$T/port2" "$T/log2" 240 "sse:$V/edit.sse" "sse:$V/done.sse" "sse:$V/bash.sse" "hang:$V/done.sse:200" \
+    "sse:$V/thinking_text.sse" "sse:$V/thinking_text.sse" "sse:$V/length.sse" "cut:$V/done.sse:420" "hang:$V/done.sse:200" \
+    "cut:$V/done.sse:420" "cut:$V/done.sse:420" "cut:$V/done.sse:420" "hang:$V/done.sse:200" "sse:$V/done.sse" &
+spid2=$!
+trap 'kill "$spid2" 2>/dev/null; cleanup' EXIT HUP INT TERM
+i=0
+while [ ! -s "$T/port2" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 2"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"r","contextWindow":200000,"reasoning":true}]}}}' \
+    "$(cat "$T/port2")" > "$T/models2.json"
+export PIC_MODELS_FILE="$T/models2.json"
+drive2() { # NAME [pic args]: the second journal and workspace
+    name=$1
+    shift
+    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --db "$T/j2" --workspace "$T/ws2" --model fake/r "$@" ||
+        fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
+}
+pic2() { "$PIC" --db "$T/j2" --workspace "$T/ws2" "$@"; }
+
+# An edit is a coloured diff; the block says it took time; the footer has the
+# branch, the conversation name and the token counts.
+drive2 edit <<'EOF2'
+expect pic fake/r
+send fix beta\r
+expect ✓ edit e.txt
+expect -beta
+expect +BETA
+expect +beta two
+expect Took
+expect All done.
+expect ↑60 ↓40
+size 200 24
+wait 300
+send /name tester\r
+expect named tester
+expect (feature) • tester
+send \x04
+EOF2
+grep -q '^BETA$' "$T/ws2/e.txt" && grep -q '^beta two$' "$T/ws2/e.txt" || fail "edit: file not edited"
+perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/edit.tx" | grep -q 'ctrl+o to expand' && fail "edit: a short diff was collapsed"
+grep -aq $'\e\[31m-beta' "$T/edit.tx" || fail "edit: removed line not red"
+grep -aq $'\e\[32m+BETA' "$T/edit.tx" || fail "edit: added line not green"
+printf 'PASS: an edit shows as a coloured diff with its duration; the footer shows branch, name and tokens\n'
+
+# Long output is collapsed with a hint; Ctrl+O expands the block while it is
+# still in the live area, and the block is committed in that state.
+drive2 collapse <<'EOF2'
+expect pic fake/r
+send list\r
+expect 7 earlier lines, ctrl+o to expand
+expect Took
+wait 700
+send \x0f
+expect 101
+expect tools expanded
+send \e
+expect request cancelled
+send \x04
+EOF2
+printf 'PASS: tool output is collapsed with a hint, and Ctrl+O expands blocks still live\n'
+
+# Thinking stays in the transcript; Ctrl+T hides it behind a one-line marker
+# and saves the setting; the setting is read when a reply is committed.
+drive2 thinking <<'EOF2'
+expect pic fake/r
+send ponder\r
+expect pondering the answer carefully
+expect Done thinking.
+expect ↑30 ↓20
+wait 400
+send \x14
+expect thinking blocks: hidden
+send again\r
+expect Thinking...
+expect ↑60 ↓40
+wait 400
+send \x14
+expect thinking blocks: visible
+send \x04
+EOF2
+[ -z "$(pic2 settings hideThinking)" ] || [ "$(pic2 settings hideThinking)" = false ] || fail "thinking: Ctrl+T did not save the setting"
+grep -a 'pondering the answer carefully' "$T/thinking.tx" | grep -aq $'\e\[2;3m' || fail "thinking: not dim italic"
+printf 'PASS: thinking is kept dim italic in the transcript; Ctrl+T hides it behind a marker and saves hideThinking\n'
+
+# A reply cut at the length limit says so; a failed attempt shows the retry
+# status; a request that fails on every attempt says how many were made.
+drive2 stops <<'EOF2'
+expect pic fake/r
+send long\r
+expect The long answer starts
+expect Response was truncated before completion.
+send retry\r
+expect Retrying (2/3)
+expect (esc to cancel)
+wait 300
+send \e
+expect request cancelled
+wait 1500
+send fail\r
+expect Retry failed after 3 attempts
+send \x04
+EOF2
+printf 'PASS: a length stop is reported; retries show their status and the final failure counts attempts\n'
+
+# Ctrl+L and Ctrl+P work while a reply runs and apply from the next request.
+drive2 keys <<'EOF2'
+expect pic fake/r
+send hold\r
+expect Working
+wait 300
+send \x10
+expect model
+send \x0c
+expect Select a model
+send fake/m
+expect m [fake]
+send \r
+expect model fake/m
+expect fake/m
+send \e
+expect request cancelled
+send next\r
+expect All done.
+send \x04
+EOF2
+grep -q '"model":"m"' "$(ls "$T/log2"/*.req | sort -V | tail -1)" || fail "keys: the next request did not use fake/m"
+printf 'PASS: Ctrl+L and Ctrl+P work while a reply runs and take effect from the next request\n'
+
+# Up/Down recall the messages of the conversation being continued, oldest
+# first, after a restart.
+drive2 hist1 <<'EOF2'
+expect pic fake/r
+send first question\r
+expect ↑30 ↓20
+wait 300
+send second question\r
+expect ↑60 ↓40
+wait 300
+send \x04
+EOF2
+drive2 hist2 tui -c <<'EOF2'
+expect continuing
+expect second question
+wait 300
+send \e[A
+wait 200
+send \e[A
+expect first question
+wait 100
+send \r
+expect All done.
+send \x04
+EOF2
+[ "$(grep -o '"first question"' "$(ls "$T/log2"/*.req | sort -V | tail -1)" | wc -l | tr -d ' ')" = 2 ] || fail "history: the recalled message was not sent again"
+printf 'PASS: Up recalls the earlier messages of a continued conversation\n'
+
+# Pi parity, round 2: markdown, "!" commands, editor keys, queue, startup. A
+# third fake server and workspace; the connection order is the test order.
+mkdir "$T/log3" "$T/ws3" "$T/ws3/.pic" "$T/home/.pic/skills" "$T/home/.pic/skills/tui2demo"
+printf 'Be kind.\n' > "$T/ws3/AGENTS.md"
+printf -- '---\nname: tui2demo\ndescription: A demo skill\n---\nDo the demo.\n' > "$T/home/.pic/skills/tui2demo/SKILL.md"
+"$SERVER" "$T/port3" "$T/log3" 240 "sse:$V/markdown.sse" "sse:$V/done.sse" "sse:$V/done.sse" "hang:$V/done.sse:461" \
+    "sse:$V/markdown.sse" &
+spid3=$!
+trap 'kill "$spid2" "$spid3" 2>/dev/null; cleanup' EXIT HUP INT TERM
+i=0
+while [ ! -s "$T/port3" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 3"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"q","contextWindow":200000},{"id":"r","contextWindow":200000}]}}}' \
+    "$(cat "$T/port3")" > "$T/models3.json"
+export PIC_MODELS_FILE="$T/models3.json" PIC_NO_NATIVE_CLIPBOARD=1
+# A terminal that is known to draw no hyperlinks, whatever the developer's own is.
+unset TMUX STY KITTY_WINDOW_ID WEZTERM_PANE ITERM_SESSION_ID WT_SESSION ALACRITTY_WINDOW_ID GHOSTTY_RESOURCES_DIR WARP_SESSION_ID TERM_PROGRAM
+export TERM=xterm-256color
+drive3() { # NAME [pic args]: the third journal and workspace
+    name=$1
+    shift
+    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --db "$T/j3" --workspace "$T/ws3" --model fake/m "$@" ||
+        fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
+}
+pic3() { "$PIC" --db "$T/j3" --workspace "$T/ws3" "$@"; }
+
+# The startup header lists the key hints and what was loaded; the terminal
+# title names the directory. A reply renders as markdown: headings, italics,
+# a link with its url, a numbered list, a quote, a table, a labelled fence;
+# the user's message is on a background.
+drive3 markdown <<'EOF2'
+expect pic fake/m
+expect esc interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more
+expect [Context]
+expect AGENTS.md
+expect [Skills]
+expect tui2demo
+expect [Prompts]
+expect /greet
+send show markdown\r
+expect Heading
+expect Some italic and bold with a link (https://example.com/page).
+expect 1. first
+expect 2. second
+expect │ quoted words
+expect │ apple
+expect ┌
+expect ```python
+expect   print('hi')
+wait 200
+send \x04
+EOF2
+grep -aq "$(printf '\033]0;pic - ws3\007')" "$T/markdown.tx" || fail "markdown: terminal title not set"
+grep -aqE "$(printf '\033')\[48;(5;17|2;33;39;85)m" "$T/markdown.tx" || fail "markdown: the user message has no background"
+grep -aq "$(printf '\033')\[3mitalic" "$T/markdown.tx" || fail "markdown: italic not styled"
+printf 'PASS: the header lists keys and loaded resources, the title names the directory, a reply renders as markdown, the user message has a background\n'
+
+# "!!cmd" runs in the workspace and stays out of the context; "!cmd" goes to
+# the model in front of the next message; a failing command shows its exit
+# code; Esc cancels a running one; none run while a reply does. Alt+Up
+# restores queued messages without stopping the reply.
+printf 'in-workspace\n' > "$T/ws3/marker.txt"
+drive3 bang tui -c <<'EOF2'
+expect continuing
+send !!cat marker.txt\r
+expect $ cat marker.txt
+expect in-workspace
+wait 400
+send ok\r
+expect All done.
+wait 400
+send !printf ctx-out\r
+expect ctx-out
+wait 400
+send next\r
+expect All done.
+wait 400
+send !exit 3\r
+expect (exit 3)
+wait 400
+send !sleep 30\r
+expect Running... (esc to cancel)
+send \e
+expect (cancelled)
+wait 400
+send hold on\r
+expect All done.
+send !echo nope\r
+expect a reply is running
+send \x03
+send queued one\r
+expect Follow-up: queued one
+expect alt+up to edit all queued messages
+send \e[1;3A
+expect Restored 1 queued message to editor
+expect > queued one
+wait 200
+send \e
+expect request cancelled
+send \x03
+send \x04
+EOF2
+grep -q 'Ran `printf ctx-out`' "$T/log3/3.req" || fail "bang: ! output did not go with the next message"
+! grep -q 'Ran `printf ctx-out`' "$T/log3/2.req" || fail "bang: ! output went early"
+! grep -q 'cat marker.txt' "$T/log3"/*.req || fail "bang: !! output went to the model"
+printf 'PASS: !cmd goes to the model with the next message, !!cmd does not; exit codes, Esc, no commands during a reply, Alt+Up restores the queue\n'
+
+# Editor keys: kill ring and yank, undo, the external editor, suspend; Esc
+# Esc opens /tree; Shift+Ctrl+P cycles the models backwards; Ctrl+X copies.
+printf 'printf "edited by script\\n" > "$1"\n' > "$T/ed.sh"
+export VISUAL= EDITOR="sh $T/ed.sh"
+pic3 scoped-models --set fake/m fake/q fake/r
+drive3 editor tui -c <<'EOF2'
+expect continuing
+send one two
+expect > one two
+send \x15
+wait 150
+send \x19
+expect > one two
+send \x03
+send alpha beta
+expect > alpha beta
+send \x1f
+expect > alpha
+send \x03
+send draft
+expect > draft
+send \x07
+expect Launching external editor
+expect > edited by script
+send \x03
+send keep
+expect > keep
+send \x1a
+wait 300
+send x
+expect > keepx
+send \x03
+send \x10
+expect model fake/q
+send \e[112;6u
+expect model fake/m
+send \e[112;6u
+expect model fake/r
+send \x18
+expect Copied last agent message to clipboard
+send \e
+wait 100
+send \e
+expect Conversation tree
+send \e
+send \x04
+EOF2
+unset VISUAL EDITOR
+pic3 scoped-models --clear
+[ "$(grep -ac "$(printf '\033')\[?2004h" "$T/editor.tx")" -ge 2 ] || fail "editor: the terminal was not set up again after Ctrl+Z"
+grep -aq "$(printf '\033')\]52;c;" "$T/editor.tx" || fail "editor: no OSC 52 copy"
+printf 'PASS: kill ring, undo, Ctrl+G, Ctrl+Z, Shift+Ctrl+P, Ctrl+X and Esc Esc work in the terminal\n'
+
+# Links are OSC 8 hyperlinks on a terminal that draws them: the url is not printed.
+export TERM_PROGRAM=ghostty
+drive3 links <<'EOF2'
+expect pic fake/m
+send links please\r
+expect Some italic and bold with a
+wait 200
+send \x04
+EOF2
+unset TERM_PROGRAM
+grep -aq "$(printf '\033')\]8;;https://example.com/page" "$T/links.tx" || fail "links: no OSC 8 hyperlink"
+printf 'PASS: links are OSC 8 hyperlinks where the terminal draws them\n'

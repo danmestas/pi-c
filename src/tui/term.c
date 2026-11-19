@@ -115,7 +115,7 @@ static void on_csi(tui_keys *k, const char *p, size_t n, char fin)
     long v[3];
     csi_params(p, n, v);
     switch (fin) {
-    case 'A': emit(k, TUI_KEY_UP); break;
+    case 'A': emit(k, v[1] == 3 ? TUI_KEY_ALT_UP : TUI_KEY_UP); break;
     case 'B': emit(k, TUI_KEY_DOWN); break;
     case 'C': emit(k, mod_word(v[1]) ? TUI_KEY_WORD_RIGHT : TUI_KEY_RIGHT); break;
     case 'D': emit(k, mod_word(v[1]) ? TUI_KEY_WORD_LEFT : TUI_KEY_LEFT); break;
@@ -126,13 +126,15 @@ static void on_csi(tui_keys *k, const char *p, size_t n, char fin)
         switch (v[0]) {
         case 1: case 7: emit(k, TUI_KEY_HOME); break;
         case 4: case 8: emit(k, TUI_KEY_END); break;
-        case 3: emit(k, TUI_KEY_DELETE); break;
+        case 3: emit(k, v[1] == 3 ? TUI_KEY_DELETE_WORD_FWD : TUI_KEY_DELETE); break;
         case 5: emit(k, TUI_KEY_PAGEUP); break;
         case 6: emit(k, TUI_KEY_PAGEDOWN); break;
         case 200: k->in_paste = 1, k->paste_n = 0; break;
         case 27: /* xterm modifyOtherKeys: CSI 27 ; mod ; code ~ */
             if (v[2] == 13)
                 emit(k, v[1] > 1 ? TUI_KEY_NEWLINE : TUI_KEY_ENTER);
+            else if ((v[2] == 112 || v[2] == 80) && v[1] == 6)
+                emit(k, TUI_KEY_CTRL_P_BACK);
             break;
         default: break; /* includes a stray 201~ */
         }
@@ -140,6 +142,14 @@ static void on_csi(tui_keys *k, const char *p, size_t n, char fin)
     case 'u': /* kitty: CSI code ; mod u. Only Enter matters here; Shift+Enter is NEWLINE. */
         if (v[0] == 13)
             emit(k, v[1] > 1 ? TUI_KEY_NEWLINE : TUI_KEY_ENTER);
+        else if (v[0] == 45 && v[1] == 5)
+            emit(k, TUI_KEY_UNDO);
+        else if (v[0] == 93 && v[1] == 5)
+            emit(k, TUI_KEY_JUMP);
+        else if (v[0] == 93 && v[1] == 7)
+            emit(k, TUI_KEY_JUMP_BACK);
+        else if ((v[0] == 112 || v[0] == 80) && v[1] == 6)
+            emit(k, TUI_KEY_CTRL_P_BACK);
         break;
     default: break; /* unknown: dropped */
     }
@@ -158,11 +168,14 @@ static void on_ctrl(tui_keys *k, unsigned char c)
 {
     switch (c) {
     case 0x01: emit(k, TUI_KEY_HOME); break;
+    case 0x02: emit(k, TUI_KEY_LEFT); break;
     case 0x03: emit(k, TUI_KEY_CTRL_C); break;
     case 0x04: emit(k, TUI_KEY_CTRL_D); break;
     case 0x05: emit(k, TUI_KEY_END); break;
     case 0x08: case 0x7f: emit(k, TUI_KEY_BACKSPACE); break;
     case 0x09: emit(k, TUI_KEY_TAB); break;
+    case 0x06: emit(k, TUI_KEY_RIGHT); break;
+    case 0x07: emit(k, TUI_KEY_CTRL_G); break;
     case 0x0a: emit(k, TUI_KEY_NEWLINE); break;
     case 0x0b: emit(k, TUI_KEY_KILL_LINE); break;
     case 0x0c: emit(k, TUI_KEY_CTRL_L); break;
@@ -170,8 +183,14 @@ static void on_ctrl(tui_keys *k, unsigned char c)
     case 0x0f: emit(k, TUI_KEY_CTRL_O); break;
     case 0x10: emit(k, TUI_KEY_CTRL_P); break;
     case 0x13: emit(k, TUI_KEY_CTRL_S); break;
+    case 0x14: emit(k, TUI_KEY_CTRL_T); break;
     case 0x15: emit(k, TUI_KEY_KILL_START); break;
     case 0x17: emit(k, TUI_KEY_DELETE_WORD); break;
+    case 0x18: emit(k, TUI_KEY_CTRL_X); break;
+    case 0x19: emit(k, TUI_KEY_YANK); break;
+    case 0x1a: emit(k, TUI_KEY_CTRL_Z); break;
+    case 0x1d: emit(k, TUI_KEY_JUMP); break;
+    case 0x1f: emit(k, TUI_KEY_UNDO); break;
     default: break;
     }
 }
@@ -271,6 +290,9 @@ static void decode(tui_keys *k)
                 switch (d) {
                 case 'b': emit(k, TUI_KEY_WORD_LEFT); pos += 2; break;
                 case 'f': emit(k, TUI_KEY_WORD_RIGHT); pos += 2; break;
+                case 'd': emit(k, TUI_KEY_DELETE_WORD_FWD); pos += 2; break;
+                case 'y': emit(k, TUI_KEY_YANK_POP); pos += 2; break;
+                case 0x1d: emit(k, TUI_KEY_JUMP_BACK); pos += 2; break;
                 case 0x7f: emit(k, TUI_KEY_DELETE_WORD); pos += 2; break;
                 case '\r': emit(k, TUI_KEY_NEWLINE); pos += 2; break;
                 default: emit(k, TUI_KEY_ESC); pos += 1; break;

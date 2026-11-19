@@ -25,6 +25,18 @@ typedef enum {
     TUI_KEY_PASTE,       /* bracketed paste: paste/paste_len, CR and CRLF turned into LF */
     TUI_KEY_CTRL_S, TUI_KEY_CTRL_P,
     TUI_KEY_BACKTAB,     /* Shift+Tab: CSI Z */
+    TUI_KEY_CTRL_T,
+    TUI_KEY_DELETE_WORD_FWD, /* Alt+D, Alt+Delete */
+    TUI_KEY_YANK,        /* Ctrl+Y */
+    TUI_KEY_YANK_POP,    /* Alt+Y */
+    TUI_KEY_UNDO,        /* Ctrl+- (0x1F), kitty CSI 45;5u */
+    TUI_KEY_JUMP,        /* Ctrl+]: jump forward to the next typed character */
+    TUI_KEY_JUMP_BACK,   /* Ctrl+Alt+]: backward */
+    TUI_KEY_CTRL_G,      /* external editor */
+    TUI_KEY_CTRL_X,      /* copy the last reply */
+    TUI_KEY_CTRL_Z,      /* suspend */
+    TUI_KEY_ALT_UP,      /* CSI 1;3A: restore queued messages */
+    TUI_KEY_CTRL_P_BACK, /* Shift+Ctrl+P: CSI 112;6u or CSI 27;6;112~ (needs a terminal that reports modifiers) */
 } tui_key_kind;
 
 typedef struct {

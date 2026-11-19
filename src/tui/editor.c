@@ -22,6 +22,17 @@ typedef struct {
     size_t marker_len;
 } paste;
 
+typedef struct {
+    char *text;
+    size_t cur;
+} snap;
+
+/* What the last key did, for kill accumulation, yank-pop and typing undo units. */
+enum { ACT_NONE, ACT_KILL, ACT_YANK, ACT_TYPE };
+
+#define UNDO_MAX 200
+#define RING_MAX 60
+
 struct tui_editor {
     char *buf;
     size_t len, cap, cur;
@@ -33,6 +44,12 @@ struct tui_editor {
     size_t npaste;
     int next_paste;
     long want_col; /* column kept across UP/DOWN; -1: none */
+    char **ring;   /* kill ring, newest last */
+    size_t nring;
+    int last;      /* what the previous key did: ACT_* */
+    int jump;      /* waiting for the character to jump to: 1 forward, -1 backward, 0 none */
+    snap *undo;    /* undo snapshots, newest last */
+    size_t nundo;
 };
 
 tui_editor *tui_editor_new(void)
@@ -55,6 +72,15 @@ static void pastes_clear(tui_editor *e)
     e->next_paste = 1;
 }
 
+static void undo_clear(tui_editor *e)
+{
+    for (size_t i = 0; i < e->nundo; i++)
+        free(e->undo[i].text);
+    free(e->undo);
+    e->undo = NULL;
+    e->nundo = 0;
+}
+
 void tui_editor_free(tui_editor *e)
 {
     if (!e)
@@ -64,6 +90,10 @@ void tui_editor_free(tui_editor *e)
     free(e->hist);
     free(e->saved);
     pastes_clear(e);
+    undo_clear(e);
+    for (size_t i = 0; i < e->nring; i++)
+        free(e->ring[i]);
+    free(e->ring);
     free(e->buf);
     free(e);
 }
@@ -258,6 +288,9 @@ static void set_text(tui_editor *e, const char *text)
 void tui_editor_set(tui_editor *e, const char *text)
 {
     pastes_clear(e);
+    undo_clear(e);
+    e->last = ACT_NONE;
+    e->jump = 0;
     set_text(e, text);
     e->hpos = e->nhist;
     e->want_col = -1;
@@ -297,7 +330,13 @@ static void history_add(tui_editor *e, const char *text)
     e->hist[e->nhist++] = c;
 }
 
-char *tui_editor_take(tui_editor *e)
+void tui_editor_history_add(tui_editor *e, const char *text)
+{
+    history_add(e, text);
+    e->hpos = e->nhist;
+}
+
+char *tui_editor_expanded(const tui_editor *e)
 {
     char *out = malloc(e->len + 1);
     size_t cap = e->len + 1, n = 0;
@@ -322,6 +361,14 @@ char *tui_editor_take(tui_editor *e)
         i += m ? m : 1;
     }
     out[n] = 0;
+    return out;
+}
+
+char *tui_editor_take(tui_editor *e)
+{
+    char *out = tui_editor_expanded(e);
+    if (!out)
+        return NULL;
     history_add(e, out);
     tui_editor_clear(e);
     return out;
@@ -399,6 +446,121 @@ size_t tui_editor_cursor(const tui_editor *e)
     return e->cur;
 }
 
+/* ---- undo, kill ring, jump --------------------------------------------- */
+
+/* Saves the text and cursor so a later undo returns to them. */
+static void snapshot(tui_editor *e)
+{
+    char *t = strdup(e->buf ? e->buf : "");
+    snap *u;
+    if (!t)
+        return;
+    if (e->nundo == UNDO_MAX) {
+        free(e->undo[0].text);
+        memmove(e->undo, e->undo + 1, (UNDO_MAX - 1) * sizeof *e->undo);
+        e->nundo--;
+    }
+    if (!(u = realloc(e->undo, (e->nundo + 1) * sizeof *u))) {
+        free(t);
+        return;
+    }
+    e->undo = u;
+    e->undo[e->nundo].text = t;
+    e->undo[e->nundo++].cur = e->cur;
+}
+
+static void undo(tui_editor *e)
+{
+    if (e->nundo == 0)
+        return;
+    snap *u = &e->undo[--e->nundo];
+    set_text(e, u->text);
+    e->cur = u->cur <= e->len ? u->cur : e->len;
+    free(u->text);
+    e->hpos = e->nhist;
+}
+
+/* Adds killed text to the ring; consecutive kills merge into one entry,
+ * prepended for backward deletion and appended for forward (Pi's KillRing). */
+static void ring_push(tui_editor *e, const char *s, size_t n, int prepend, int accumulate)
+{
+    if (n == 0)
+        return;
+    if (accumulate && e->nring > 0) {
+        char *last = e->ring[e->nring - 1], *m = malloc(strlen(last) + n + 1);
+        if (!m)
+            return;
+        if (prepend) {
+            memcpy(m, s, n);
+            strcpy(m + n, last);
+        } else {
+            strcpy(m, last);
+            memcpy(m + strlen(last), s, n);
+            m[strlen(last) + n] = 0;
+        }
+        free(last);
+        e->ring[e->nring - 1] = m;
+        return;
+    }
+    char *c = malloc(n + 1);
+    char **r;
+    if (!c)
+        return;
+    memcpy(c, s, n);
+    c[n] = 0;
+    if (e->nring == RING_MAX) {
+        free(e->ring[0]);
+        memmove(e->ring, e->ring + 1, (RING_MAX - 1) * sizeof *e->ring);
+        e->nring--;
+    }
+    if (!(r = realloc(e->ring, (e->nring + 1) * sizeof *r))) {
+        free(c);
+        return;
+    }
+    e->ring = r;
+    e->ring[e->nring++] = c;
+}
+
+/* Deletes [from, to), keeping it in the kill ring. */
+static void kill_range(tui_editor *e, size_t from, size_t to, int prepend)
+{
+    if (to <= from)
+        return;
+    snapshot(e);
+    ring_push(e, e->buf + from, to - from, prepend, e->last == ACT_KILL);
+    del(e, from, to);
+}
+
+static void yank_insert(tui_editor *e)
+{
+    const char *t = e->ring[e->nring - 1];
+    size_t n = strlen(t);
+    if (ins(e, e->cur, t, n) == 0)
+        e->cur += n;
+}
+
+/* Moves to the first c after the cursor (forward) or before it (backward),
+ * searching across lines. */
+static void jump_to(tui_editor *e, const char *c, int dir)
+{
+    size_t n = strlen(c);
+    if (dir > 0) {
+        for (size_t i = next_char(e, e->cur); i + n <= e->len && i < e->len; i = next_char(e, i))
+            if (memcmp(e->buf + i, c, n) == 0 && (e->buf[i] & 0xC0) != 0x80) {
+                e->cur = i;
+                return;
+            }
+    } else {
+        for (size_t i = e->cur; i > 0;) {
+            i = prev_char(e, i);
+            if (i + n <= e->len && memcmp(e->buf + i, c, n) == 0) {
+                e->cur = i;
+                return;
+            }
+        }
+    }
+}
+
 /* ---- keys -------------------------------------------------------------- */
 
 static int only_space(const tui_editor *e)
@@ -412,58 +574,127 @@ static int only_space(const tui_editor *e)
 int tui_editor_key(tui_editor *e, const tui_key *k)
 {
     size_t old_cur = e->cur, old_len = e->len;
-    int keep_col = 0, snap = 0;
+    int keep_col = 0, snap_dir = 0, act = ACT_NONE;
+
+    if (e->jump) {
+        int dir = e->jump;
+        e->jump = 0;
+        if (k->kind == TUI_KEY_JUMP || k->kind == TUI_KEY_JUMP_BACK)
+            return TUI_EDIT_NONE; /* the key again cancels */
+        if (k->kind == TUI_KEY_CHAR) {
+            jump_to(e, k->text, dir);
+            e->last = ACT_NONE;
+            e->want_col = -1;
+            return e->cur != old_cur ? TUI_EDIT_CHANGED : TUI_EDIT_NONE;
+        }
+    }
 
     switch (k->kind) {
     case TUI_KEY_CHAR: {
         size_t n = strlen(k->text);
+        /* Typing: a run of word characters is one undo unit, and each space
+         * starts a new one (Pi's fish-style coalescing). */
+        if (k->text[0] == ' ' || k->text[0] == '\t' || e->last != ACT_TYPE)
+            snapshot(e);
+        act = ACT_TYPE;
         if (ins(e, e->cur, k->text, n) == 0)
             e->cur += n;
         break;
     }
     case TUI_KEY_NEWLINE:
+        snapshot(e);
         if (ins(e, e->cur, "\n", 1) == 0)
             e->cur++;
         break;
     case TUI_KEY_ENTER:
         return only_space(e) ? TUI_EDIT_NONE : TUI_EDIT_SUBMIT;
     case TUI_KEY_PASTE:
-        if (k->paste_len)
+        if (k->paste_len) {
+            snapshot(e);
             (void)insert_paste(e, k->paste, k->paste_len);
+        }
         break;
     case TUI_KEY_BACKSPACE:
         if (e->cur > 0) {
             size_t from = marker_before(e, e->cur);
+            snapshot(e);
             del(e, from != e->cur ? from : prev_char(e, e->cur), e->cur);
         }
         break;
     case TUI_KEY_DELETE:
         if (e->cur < e->len) {
             size_t m = marker_at(e, e->cur, NULL);
+            snapshot(e);
             del(e, e->cur, m ? e->cur + m : next_char(e, e->cur));
         }
         break;
-    case TUI_KEY_LEFT: e->cur = prev_char(e, e->cur); snap = -1; break;
-    case TUI_KEY_RIGHT: e->cur = next_char(e, e->cur); snap = 1; break;
+    case TUI_KEY_LEFT: e->cur = prev_char(e, e->cur); snap_dir = -1; break;
+    case TUI_KEY_RIGHT: e->cur = next_char(e, e->cur); snap_dir = 1; break;
     case TUI_KEY_HOME: e->cur = line_start(e, e->cur); break;
     case TUI_KEY_END: e->cur = line_end(e, e->cur); break;
-    case TUI_KEY_WORD_LEFT: e->cur = word_left(e, e->cur); snap = -1; break;
-    case TUI_KEY_WORD_RIGHT: e->cur = word_right(e, e->cur); snap = 1; break;
-    case TUI_KEY_DELETE_WORD: del(e, word_left(e, e->cur), e->cur); break;
+    case TUI_KEY_WORD_LEFT: e->cur = word_left(e, e->cur); snap_dir = -1; break;
+    case TUI_KEY_WORD_RIGHT: e->cur = word_right(e, e->cur); snap_dir = 1; break;
+    case TUI_KEY_DELETE_WORD:
+        kill_range(e, word_left(e, e->cur), e->cur, 1);
+        act = ACT_KILL;
+        break;
+    case TUI_KEY_DELETE_WORD_FWD: {
+        size_t end = line_end(e, e->cur), to = word_right(e, e->cur);
+        if (e->cur == end && end < e->len)
+            to = end + 1; /* at the end of a line: join the next one */
+        else if (to > end)
+            to = end;
+        kill_range(e, e->cur, to, 0);
+        act = ACT_KILL;
+        break;
+    }
     case TUI_KEY_KILL_LINE: {
         size_t end = line_end(e, e->cur);
         if (end == e->cur && end < e->len)
             end++; /* at the end of a line: join the next one */
-        del(e, e->cur, end);
+        kill_range(e, e->cur, end, 0);
+        act = ACT_KILL;
         break;
     }
     case TUI_KEY_KILL_START: {
         size_t s = line_start(e, e->cur);
         if (s == e->cur && s > 0)
             s--; /* at the start of a line: join it to the previous one */
-        del(e, s, e->cur);
+        kill_range(e, s, e->cur, 1);
+        act = ACT_KILL;
         break;
     }
+    case TUI_KEY_YANK:
+        if (e->nring) {
+            snapshot(e);
+            yank_insert(e);
+            act = ACT_YANK;
+        }
+        break;
+    case TUI_KEY_YANK_POP:
+        /* Only right after a yank: swap the yanked text for the previous entry. */
+        if (e->last == ACT_YANK && e->nring > 1) {
+            size_t n = strlen(e->ring[e->nring - 1]);
+            char *first;
+            snapshot(e);
+            if (n <= e->cur)
+                del(e, e->cur - n, e->cur);
+            first = e->ring[e->nring - 1];
+            memmove(e->ring + 1, e->ring, (e->nring - 1) * sizeof *e->ring);
+            e->ring[0] = first;
+            yank_insert(e);
+            act = ACT_YANK;
+        }
+        break;
+    case TUI_KEY_UNDO:
+        undo(e);
+        break;
+    case TUI_KEY_JUMP:
+        e->jump = 1;
+        return TUI_EDIT_NONE;
+    case TUI_KEY_JUMP_BACK:
+        e->jump = -1;
+        return TUI_EDIT_NONE;
     case TUI_KEY_UP:
     case TUI_KEY_DOWN: {
         int up = k->kind == TUI_KEY_UP;
@@ -477,10 +708,11 @@ int tui_editor_key(tui_editor *e, const tui_key *k)
                 e->saved = strdup(e->buf ? e->buf : "");
             }
             show_history(e, e->hpos - 1);
-            keep_col = 0;
+            e->last = ACT_NONE;
             return TUI_EDIT_CHANGED;
         } else if (!up && e->hpos < e->nhist) {
             show_history(e, e->hpos + 1);
+            e->last = ACT_NONE;
             return TUI_EDIT_CHANGED;
         }
         break;
@@ -488,11 +720,12 @@ int tui_editor_key(tui_editor *e, const tui_key *k)
     default:
         return TUI_EDIT_NONE;
     }
-    if (snap)
-        snap_out(e, snap);
+    e->last = act;
+    if (snap_dir)
+        snap_out(e, snap_dir);
     if (!keep_col)
         e->want_col = -1;
-    return e->cur != old_cur || e->len != old_len ? TUI_EDIT_CHANGED : TUI_EDIT_NONE;
+    return e->cur != old_cur || e->len != old_len || k->kind == TUI_KEY_UNDO ? TUI_EDIT_CHANGED : TUI_EDIT_NONE;
 }
 
 /* ---- rendering --------------------------------------------------------- */

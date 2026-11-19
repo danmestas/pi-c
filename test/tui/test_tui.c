@@ -1,8 +1,10 @@
 /* Unit tests for the terminal UI modules (width, term decoder, render, editor). */
 #include "tui/editor.h"
 #include "tui/fuzzy.h"
+#include "tui/markdown.h"
 #include "tui/render.h"
 #include "tui/term.h"
+#include "tui/view.h"
 #include "tui/width.h"
 
 #include <fcntl.h>
@@ -10,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define SYNC_ON "\x1b[?2026h"
@@ -212,7 +215,10 @@ static void test_wrap(void)
     pass("wrap sgr");
 
     wrap_check("wrap drops non-SGR csi", "a\x1b[2Jb\x1b[?25lc", 10, 1, "abc");
-    wrap_check("wrap drops osc", "a\x1b]0;title\ab\x1b]8;;u\x1b\\c", 10, 1, "abc");
+    wrap_check("wrap drops osc (title) but keeps OSC 8 hyperlinks", "a\x1b]0;title\ab\x1b]8;;u\x1b\\c", 10, 1,
+               "ab\x1b]8;;u\x1b\\c");
+    wrap_check("wrap closes a hyperlink at a break and reopens it", "\x1b]8;;u\x1b\\abcdef\x1b]8;;\x1b\\", 3, 2,
+               "\x1b]8;;u\x1b\\abc\x1b]8;;\x1b\\", "\x1b]8;;u\x1b\\def\x1b]8;;\x1b\\");
     wrap_check("wrap drops ESC x", "a\x1b" "7b", 10, 1, "ab");
     wrap_check("wrap drops C0 controls", "a\rb\bc\ad\x01" "e\x7f", 10, 1, "abcde");
     wrap_check("wrap drops C1 controls", "a\xC2\x85" "b\xC2\x9F", 10, 1, "ab");
@@ -229,7 +235,7 @@ static const char *key_name(tui_key_kind k)
         "CHAR", "ENTER", "NEWLINE", "TAB", "BACKSPACE", "DELETE", "LEFT", "RIGHT", "UP", "DOWN",
         "HOME", "END", "PAGEUP", "PAGEDOWN", "WORD_LEFT", "WORD_RIGHT", "DELETE_WORD", "KILL_LINE",
         "KILL_START", "ESC", "CTRL_C", "CTRL_D", "CTRL_L", "CTRL_O", "PASTE", "CTRL_S", "CTRL_P",
-        "BACKTAB",
+        "BACKTAB", "CTRL_T",
     };
     return (size_t)k < sizeof names / sizeof names[0] ? names[k] : "?";
 }
@@ -292,10 +298,11 @@ static void test_decoder(void)
     DECODE("ctrl-o", "\x0f", "CTRL_O");
     DECODE("ctrl-s", "\x13", "CTRL_S");
     DECODE("ctrl-p", "\x10", "CTRL_P");
+    DECODE("ctrl-t", "\x14", "CTRL_T");
     DECODE("shift-tab (CSI Z)", "\x1b[Z", "BACKTAB");
     DECODE("ctrl-u", "\x15", "KILL_START");
     DECODE("ctrl-w", "\x17", "DELETE_WORD");
-    DECODE("other control dropped", "\x02\x1a", "");
+    DECODE("other control dropped", "\x00\x1c", "");
     pass("decode control keys");
 
     DECODE("csi arrows", "\x1b[A\x1b[B\x1b[C\x1b[D", "UP DOWN RIGHT LEFT");
@@ -932,6 +939,657 @@ static void test_fuzzy(void)
     pass("fuzzy filter");
 }
 
+/* ---- view: tool blocks, diffs, footer ---------------------------------- */
+
+/* SGR sequences removed, for comparing text. */
+static void plain(const char *s, char *out, size_t cap)
+{
+    size_t o = 0;
+    for (; *s && o + 1 < cap; s++) {
+        if (*s == 0x1b && s[1] == '[') {
+            s += 2;
+            while (*s && !(*s >= '@' && *s <= '~'))
+                s++;
+            if (!*s)
+                break;
+        } else {
+            out[o++] = *s;
+        }
+    }
+    out[o] = '\0';
+}
+
+static void plain_line_is(const char *what, const tui_lines *l, size_t i, const char *want)
+{
+    char p[512];
+    if (i >= l->n)
+        fail(what, "no line %zu (%zu lines)", i, l->n);
+    plain(l->lines[i], p, sizeof p);
+    check_str(what, p, want);
+}
+
+static void test_view(void)
+{
+    char buf[512];
+    char *d;
+    tui_lines l = {NULL, 0, 0};
+
+    tui_fmt_duration(4200, buf, sizeof buf);
+    check_str("duration seconds", buf, "4.2s");
+    tui_fmt_duration(0, buf, sizeof buf);
+    check_str("duration zero", buf, "0.0s");
+    tui_fmt_duration(65000, buf, sizeof buf);
+    check_str("duration minutes", buf, "1m 5s");
+    tui_fmt_duration(3723000, buf, sizeof buf);
+    check_str("duration hours", buf, "1h 2m 3s");
+    tui_fmt_tokens(999, buf, sizeof buf);
+    check_str("tokens small", buf, "999");
+    tui_fmt_tokens(1500, buf, sizeof buf);
+    check_str("tokens k", buf, "1.5k");
+    tui_fmt_tokens(15400, buf, sizeof buf);
+    check_str("tokens rounded k", buf, "15k");
+    tui_fmt_tokens(2500000, buf, sizeof buf);
+    check_str("tokens M", buf, "2.5M");
+    tui_fmt_size(12, buf, sizeof buf);
+    check_str("size bytes", buf, "12B");
+    tui_fmt_size(1536, buf, sizeof buf);
+    check_str("size KB", buf, "1.5KB");
+    pass("view: durations, tokens, sizes");
+
+    d = tui_diff_text("a\nb\nc\nd\ne\n", "a\nb\nX\nY\nd\ne\n");
+    check_str("diff", d, " a\n b\n-c\n+X\n+Y\n d\n e");
+    free(d);
+    d = tui_diff_text("one\ntwo", "one\ntwo");
+    check_str("equal texts: no diff", d, "");
+    free(d);
+    d = tui_diff_text("x", "y");
+    check_str("diff of one line", d, "-x\n+y");
+    free(d);
+    d = tui_diff_text("", "new\n");
+    check_str("diff from nothing", d, "+new");
+    free(d);
+    pass("view: edit diff");
+
+    {
+        tui_tool t = {"edit", "t.txt", "-x\n+y", "Successfully replaced 1 block(s) in t.txt.", TUI_TOOL_OK, 4200};
+        tui_tool_lines(&t, 0, 40, &l);
+        plain_line_is("edit header", &l, 0, "\xe2\x9c\x93 edit t.txt");
+        plain_line_is("diff removed", &l, 1, "  -x");
+        plain_line_is("diff added", &l, 2, "  +y");
+        plain_line_is("took", &l, 3, "  Took 4.2s");
+        check_int("edit success hides the result text", (long)l.n, 4);
+        if (!strstr(l.lines[1], "\x1b[31m") || !strstr(l.lines[2], "\x1b[32m"))
+            fail("diff colours", "removed %s added %s", l.lines[1], l.lines[2]);
+        tui_lines_clear(&l);
+    }
+    {
+        tui_tool t = {"bash", "$ seq 1 12", NULL, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n", TUI_TOOL_OK, 300};
+        tui_tool_lines(&t, 0, 60, &l);
+        plain_line_is("bash header", &l, 0, "\xe2\x9c\x93 $ seq 1 12");
+        plain_line_is("bash hint", &l, 1, "  ... (7 earlier lines, ctrl+o to expand)");
+        plain_line_is("bash keeps the last lines", &l, 2, "  8");
+        plain_line_is("bash last", &l, 6, "  12");
+        plain_line_is("bash took", &l, 7, "  Took 0.3s");
+        tui_lines_clear(&l);
+        tui_tool_lines(&t, 1, 60, &l);
+        check_int("expanded shows everything", (long)l.n, 1 + 12 + 1);
+        plain_line_is("expanded first", &l, 1, "  1");
+        tui_lines_clear(&l);
+    }
+    {
+        tui_tool t = {"read", "f.c", NULL, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n", TUI_TOOL_OK, -1};
+        tui_tool_lines(&t, 0, 60, &l);
+        plain_line_is("read keeps the first lines", &l, 1, "  1");
+        plain_line_is("read hint", &l, 11, "  ... (3 more lines, ctrl+o to expand)");
+        check_int("no duration, no line", (long)l.n, 12);
+        tui_lines_clear(&l);
+    }
+    {
+        tui_tool t = {"bash", "$ false", NULL, "boom", TUI_TOOL_ERROR, 10};
+        tui_tool_lines(&t, 0, 60, &l);
+        plain_line_is("error header", &l, 0, "\xe2\x9c\x97 $ false");
+        if (!strstr(l.lines[0], "\x1b[31m") || !strstr(l.lines[1], "\x1b[31m"))
+            fail("error colour", "%s | %s", l.lines[0], l.lines[1]);
+        tui_tool_lines(&(tui_tool){"bash", "$ sleep 5", NULL, NULL, TUI_TOOL_PENDING, 1200}, 0, 60, &l);
+        plain_line_is("pending header", &l, 3, "\xe2\x97\x8f $ sleep 5");
+        plain_line_is("pending elapsed", &l, 4, "  Elapsed 1.2s");
+        tui_lines_clear(&l);
+    }
+    pass("view: tool blocks");
+
+    {
+        tui_footer f = {1500, 200, 300, 40, 140000, 200000, "m", "high", 0};
+        tui_footer_stats(&f, 60, buf, sizeof buf);
+        {
+            char p[512];
+            plain(buf, p, sizeof p);
+            check_str("footer", p, "\xe2\x86\x91" "1.5k \xe2\x86\x93" "200 R300 W40 70.0%/200k                      m \xe2\x80\xa2 high");
+            if (strstr(buf, "\x1b[33m") || strstr(buf, "\x1b[31m"))
+                fail("footer at 70%", "coloured: %s", buf);
+        }
+        f.context = 140001;
+        tui_footer_stats(&f, 60, buf, sizeof buf);
+        if (!strstr(buf, "\x1b[33m70.0%/200k"))
+            fail("footer past 70%", "not yellow: %s", buf);
+        f.context = 190000;
+        f.level = "off";
+        f.in = f.out = f.cache_read = f.cache_write = 0;
+        tui_footer_stats(&f, 60, buf, sizeof buf);
+        if (!strstr(buf, "\x1b[31m95.0%/200k"))
+            fail("footer past 90%", "not red: %s", buf);
+        {
+            char p[512];
+            plain(buf, p, sizeof p);
+            check_str("footer: only the percentage, thinking off", p, "95.0%/200k                                  m \xe2\x80\xa2 thinking off");
+        }
+        f.level = NULL;
+        tui_footer_stats(&f, 12, buf, sizeof buf);
+        {
+            char p[512];
+            plain(buf, p, sizeof p);
+            if (tui_width(p, strlen(p)) > 12)
+                fail("footer fits", "%zu columns: %s", tui_width(p, strlen(p)), p);
+        }
+    }
+    tui_footer_where("/home/u/proj", "/home/u", "main", "work", buf, sizeof buf);
+    check_str("where", buf, "~/proj (main) \xe2\x80\xa2 work");
+    tui_footer_where("/srv/x", "/home/u", NULL, "", buf, sizeof buf);
+    check_str("where without branch or name", buf, "/srv/x");
+    tui_footer_where("/home/user2", "/home/user", NULL, "", buf, sizeof buf);
+    check_str("home is a whole path component", buf, "/home/user2");
+    pass("view: footer");
+
+    {
+        char dir[] = "/tmp/pic-view.XXXXXX", p[600];
+        FILE *f;
+        if (!mkdtemp(dir))
+            fail("git branch", "mkdtemp");
+        snprintf(p, sizeof p, "%s/.git", dir);
+        mkdir(p, 0700);
+        snprintf(p, sizeof p, "%s/sub", dir);
+        mkdir(p, 0700);
+        snprintf(p, sizeof p, "%s/.git/HEAD", dir);
+        f = fopen(p, "w");
+        fputs("ref: refs/heads/feature/x\n", f);
+        fclose(f);
+        snprintf(p, sizeof p, "%s/sub", dir);
+        check_int("branch found from a subdirectory", tui_git_branch(p, buf, sizeof buf), 1);
+        check_str("branch name", buf, "feature/x");
+        snprintf(p, sizeof p, "%s/.git/HEAD", dir);
+        f = fopen(p, "w");
+        fputs("0123456789abcdef0123456789abcdef01234567\n", f);
+        fclose(f);
+        check_int("detached", tui_git_branch(dir, buf, sizeof buf), 1);
+        check_str("detached name", buf, "detached");
+        snprintf(p, sizeof p, "%s/.git/HEAD", dir);
+        unlink(p);
+        snprintf(p, sizeof p, "%s/.git", dir);
+        rmdir(p);
+        snprintf(p, sizeof p, "%s/sub", dir);
+        rmdir(p);
+        rmdir(dir);
+    }
+    pass("view: git branch");
+
+    tui_retry_status(2, 5, 8000, 1500, buf, sizeof buf);
+    check_str("retry countdown", buf, "Retrying (2/5) in 7s\xe2\x80\xa6 (esc to cancel)");
+    tui_retry_status(2, 5, 8000, 9000, buf, sizeof buf);
+    check_str("retry countdown ends", buf, "Retrying (2/5) in 0s\xe2\x80\xa6 (esc to cancel)");
+    tui_retry_status(3, 3, 0, 0, buf, sizeof buf);
+    check_str("retry without a delay", buf, "Retrying (3/3)\xe2\x80\xa6 (esc to cancel)");
+    pass("view: retry status");
+
+    {
+        tui_editor *e = tui_editor_new();
+        tui_editor_history_add(e, "first");
+        tui_editor_history_add(e, "second");
+        tui_editor_history_add(e, "second");
+        check_int("up into seeded history", press(e, TUI_KEY_UP), TUI_EDIT_CHANGED);
+        text_is("newest seeded entry", e, "second");
+        press(e, TUI_KEY_UP);
+        text_is("older seeded entry", e, "first");
+        press(e, TUI_KEY_DOWN);
+        press(e, TUI_KEY_DOWN);
+        text_is("back to the unsent text", e, "");
+        tui_editor_free(e);
+    }
+    pass("editor: seeded history");
+}
+
+/* ---- round 2: keys, kill ring, undo, markdown, bash blocks ---------------- */
+
+static void keys_are(const char *what, const char *bytes, size_t n, const tui_key_kind *want, size_t nwant)
+{
+    tui_keys *k = tui_keys_new();
+    tui_key key;
+    size_t got = 0;
+    tui_keys_feed(k, bytes, n);
+    while (tui_keys_next(k, &key)) {
+        if (got < nwant && key.kind != want[got])
+            fail(what, "key %zu is %d want %d", got, (int)key.kind, (int)want[got]);
+        got++;
+    }
+    if (got != nwant)
+        fail(what, "%zu keys want %zu", got, nwant);
+    tui_keys_free(k);
+}
+
+static void test_keys2(void)
+{
+    tui_key_kind one;
+    struct {
+        const char *bytes;
+        tui_key_kind kind;
+        const char *what;
+    } t[] = {
+        {"\x19", TUI_KEY_YANK, "ctrl+y"},
+        {"\x1b" "y", TUI_KEY_YANK_POP, "alt+y"},
+        {"\x1b" "d", TUI_KEY_DELETE_WORD_FWD, "alt+d"},
+        {"\x1b[3;3~", TUI_KEY_DELETE_WORD_FWD, "alt+delete"},
+        {"\x1f", TUI_KEY_UNDO, "ctrl+- (0x1f)"},
+        {"\x1b[45;5u", TUI_KEY_UNDO, "ctrl+- (kitty)"},
+        {"\x1d", TUI_KEY_JUMP, "ctrl+]"},
+        {"\x1b\x1d", TUI_KEY_JUMP_BACK, "ctrl+alt+]"},
+        {"\x07", TUI_KEY_CTRL_G, "ctrl+g"},
+        {"\x18", TUI_KEY_CTRL_X, "ctrl+x"},
+        {"\x1a", TUI_KEY_CTRL_Z, "ctrl+z"},
+        {"\x1b[1;3A", TUI_KEY_ALT_UP, "alt+up"},
+        {"\x1b[A", TUI_KEY_UP, "plain up"},
+        {"\x1b[112;6u", TUI_KEY_CTRL_P_BACK, "shift+ctrl+p (kitty)"},
+        {"\x1b[27;6;112~", TUI_KEY_CTRL_P_BACK, "shift+ctrl+p (modifyOtherKeys)"},
+        {"\x02", TUI_KEY_LEFT, "ctrl+b"},
+        {"\x06", TUI_KEY_RIGHT, "ctrl+f"},
+    };
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
+        one = t[i].kind;
+        keys_are(t[i].what, t[i].bytes, strlen(t[i].bytes), &one, 1);
+    }
+    pass("term: Pi's editor and app keys decode");
+}
+
+static void test_editor2(void)
+{
+    tui_editor *e = tui_editor_new();
+    type(e, "alpha beta gamma");
+    press(e, TUI_KEY_DELETE_WORD);
+    text_is("ctrl+w kills the word", e, "alpha beta ");
+    press(e, TUI_KEY_DELETE_WORD);
+    text_is("ctrl+w again", e, "alpha ");
+    press(e, TUI_KEY_YANK);
+    text_is("yank restores both words (consecutive kills merged, prepended)", e, "alpha beta gamma");
+    tui_editor_free(e);
+
+    e = tui_editor_new();
+    type(e, "one two");
+    press(e, TUI_KEY_KILL_START);
+    text_is("ctrl+u kills to the line start", e, "");
+    type(e, "x");
+    press(e, TUI_KEY_YANK);
+    text_is("yank inserts the killed text", e, "xone two");
+    press(e, TUI_KEY_YANK_POP);
+    text_is("yank-pop with one entry does nothing", e, "xone two");
+    tui_editor_free(e);
+
+    e = tui_editor_new();
+    type(e, "first");
+    press(e, TUI_KEY_KILL_START);
+    type(e, "second");
+    press(e, TUI_KEY_KILL_START);
+    press(e, TUI_KEY_YANK);
+    text_is("yank gives the newest kill", e, "second");
+    press(e, TUI_KEY_YANK_POP);
+    text_is("yank-pop swaps in the older kill", e, "first");
+    press(e, TUI_KEY_YANK_POP);
+    text_is("yank-pop cycles back", e, "second");
+    type(e, "!");
+    press(e, TUI_KEY_YANK_POP);
+    text_is("yank-pop only works right after a yank", e, "second!");
+    tui_editor_free(e);
+
+    e = tui_editor_new();
+    type(e, "ab cd ef");
+    press(e, TUI_KEY_HOME);
+    press(e, TUI_KEY_DELETE_WORD_FWD);
+    text_is("alt+d kills the next word", e, " cd ef");
+    press(e, TUI_KEY_DELETE_WORD_FWD);
+    press(e, TUI_KEY_YANK);
+    text_is("alt+d kills append: yank returns both", e, "ab cd ef");
+    tui_editor_free(e);
+
+    e = tui_editor_new();
+    type(e, "hello world");
+    press(e, TUI_KEY_UNDO);
+    text_is("undo removes the last typed word", e, "hello");
+    press(e, TUI_KEY_UNDO);
+    text_is("undo removes the first word", e, "");
+    press(e, TUI_KEY_UNDO);
+    text_is("undo on an empty stack does nothing", e, "");
+    type(e, "keep");
+    press(e, TUI_KEY_KILL_START);
+    text_is("killed", e, "");
+    press(e, TUI_KEY_UNDO);
+    text_is("undo restores a kill", e, "keep");
+    cursor_is("undo restores the cursor", e, 40, 0, 6);
+    tui_editor_free(e);
+
+    e = tui_editor_new();
+    type(e, "a.b.c d");
+    press(e, TUI_KEY_HOME);
+    press(e, TUI_KEY_JUMP);
+    type(e, ".");
+    cursor_is("ctrl+] then . jumps to the next .", e, 40, 0, 3);
+    press(e, TUI_KEY_JUMP);
+    type(e, "d");
+    cursor_is("jumps to d", e, 40, 0, 8);
+    press(e, TUI_KEY_JUMP_BACK);
+    type(e, "a");
+    cursor_is("ctrl+alt+] jumps back to a", e, 40, 0, 2);
+    press(e, TUI_KEY_JUMP);
+    press(e, TUI_KEY_JUMP);
+    type(e, "z");
+    text_is("pressing the jump key again cancels it: z is typed", e, "za.b.c d");
+    tui_editor_free(e);
+    pass("editor: kill ring, yank, yank-pop, alt+d, undo, jump to character");
+}
+
+/* The lines joined with '\n', escape sequences removed. */
+static char *plain_lines(const tui_lines *l)
+{
+    size_t cap = 1, n = 0;
+    char *out;
+    for (size_t i = 0; i < l->n; i++)
+        cap += strlen(l->lines[i]) + 1;
+    out = malloc(cap);
+    for (size_t i = 0; i < l->n; i++) {
+        const char *p = l->lines[i];
+        while (*p) {
+            if (*p == 0x1b) {
+                p++;
+                if (*p == '[') {
+                    p++;
+                    while (*p && !(*p >= 0x40 && *p <= 0x7e))
+                        p++;
+                    p += *p != 0;
+                } else if (*p == ']') {
+                    while (*p && *p != 0x07 && !(*p == 0x1b && p[1] == '\\'))
+                        p++;
+                    p += *p == 0x1b ? 2 : *p ? 1 : 0;
+                }
+            } else {
+                out[n++] = *p++;
+            }
+        }
+        out[n++] = '\n';
+    }
+    if (n)
+        n--;
+    out[n] = 0;
+    return out;
+}
+
+static char *md_plain(const char *text, size_t cols, int links)
+{
+    tui_md_opts o = {NULL, links, 0};
+    tui_lines l = {0};
+    char *p;
+    if (tui_markdown(text, strlen(text), cols, &o, &l) != 0)
+        fail("markdown", "render failed");
+    p = plain_lines(&l);
+    tui_lines_clear(&l);
+    return p;
+}
+
+static void md_is(const char *what, const char *text, size_t cols, const char *want)
+{
+    char *got = md_plain(text, cols, 0);
+    check_str(what, got, want);
+    free(got);
+}
+
+static void md_has(const char *what, const char *text, size_t cols, int links, const char *needle)
+{
+    tui_md_opts o = {NULL, links, 0};
+    tui_lines l = {0};
+    size_t total = 0;
+    char *all;
+    tui_markdown(text, strlen(text), cols, &o, &l);
+    for (size_t i = 0; i < l.n; i++)
+        total += strlen(l.lines[i]) + 1;
+    all = calloc(total + 1, 1);
+    for (size_t i = 0; i < l.n; i++) {
+        strcat(all, l.lines[i]);
+        strcat(all, "\n");
+    }
+    if (!strstr(all, needle)) {
+        char shown[2048];
+        show(all, strlen(all), shown, sizeof shown);
+        fail(what, "no \"%s\" in \"%s\"", needle, shown);
+    }
+    free(all);
+    tui_lines_clear(&l);
+}
+
+static void test_markdown(void)
+{
+    md_is("paragraph and heading", "# Title\n\nSome text.", 40, "Title\n\nSome text.");
+    md_is("h3 keeps its hashes", "### Deep", 40, "### Deep");
+    md_is("soft line breaks stay", "a\nb", 40, "a\nb");
+    md_is("bullets are dashes (Pi)", "- one\n- two\n  - nested\n- three", 40, "- one\n- two\n    - nested\n- three");
+    md_is("numbered lists count from their start", "3. c\n4. d", 40, "3. c\n4. d");
+    md_is("a long item wraps under its text", "1. aaa bbb ccc ddd", 12, "1. aaa bbb\n   ccc ddd");
+    md_is("a loose list has blank lines", "- a\n\n- b", 40, "- a\n\n- b");
+    md_is("task items", "- [x] done\n- [ ] todo", 40, "- [x] done\n- [ ] todo");
+    md_is("quote", "> quoted *text*\n> more", 40, "\xe2\x94\x82 quoted text\n\xe2\x94\x82 more");
+    md_is("nested block in a quote", "> - a\n> - b", 40, "\xe2\x94\x82 - a\n\xe2\x94\x82 - b");
+    {
+        tui_lines l = {0};
+        tui_md_opts o = {NULL, 0, 0};
+        size_t worst = 0;
+        tui_markdown("2) a very long item", 19, 3, &o, &l);
+        for (size_t i = 0; i < l.n; i++) {
+            size_t w = tui_width(l.lines[i], strlen(l.lines[i]));
+            worst = w > worst ? w : worst;
+        }
+        if (worst > 3)
+            fail("markdown: lines always fit", "a %zu-column line in 3", worst);
+        tui_lines_clear(&l);
+    }
+    md_is("rule", "a\n\n---\n\nb", 10, "a\n\n\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\n\nb");
+    md_is("code fence shows its language", "```c\nint x;\n```", 40, "```c\n  int x;\n```");
+    md_is("code fence without a language, followed by text", "```\nx\n```\ntext", 40, "```\n  x\n```\n\ntext");
+    md_is("an unterminated fence (streaming)", "```py\nprint(1)", 40, "```py\n  print(1)\n```");
+    md_is("a partial closing fence is not code", "```py\nx\n``", 40, "```py\n  x\n```");
+    md_is("table", "| a | bb |\n|---|---|\n| 1 | 2 |\n| 33 | 4 |", 40,
+          "\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xac\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x90\n"
+          "\xe2\x94\x82 a  \xe2\x94\x82 bb \xe2\x94\x82\n"
+          "\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xa4\n"
+          "\xe2\x94\x82 1  \xe2\x94\x82 2  \xe2\x94\x82\n"
+          "\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xa4\n"
+          "\xe2\x94\x82 33 \xe2\x94\x82 4  \xe2\x94\x82\n"
+          "\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xb4\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x98");
+    pass("markdown: blocks (headings, lists, quotes, rules, fences, tables)");
+
+    md_is("inline markers are consumed", "a **b** *c* ~~d~~ `e` f", 40, "a b c d e f");
+    md_is("intraword underscores stay", "snake_case_name and 2 * 3 * 4", 40, "snake_case_name and 2 * 3 * 4");
+    md_is("backslash escapes", "\\*not italic\\*", 40, "*not italic*");
+    md_is("unmatched markers are literal", "a *b", 40, "a *b");
+    md_is("a link shows its url when the text differs", "[docs](https://x.dev/a)", 60, "docs (https://x.dev/a)");
+    md_is("a bare url is not repeated", "see https://x.dev/a.", 60, "see https://x.dev/a.");
+    md_is("an autolink", "<https://x.dev>", 60, "https://x.dev");
+    md_has("bold is SGR 1", "**b**", 40, 0, "\x1b[1m" "b");
+    md_has("italic is SGR 3", "*i*", 40, 0, "\x1b[3m" "i");
+    md_has("inline code is cyan", "`c`", 40, 0, "\x1b[36m" "c");
+    md_has("a link is blue and underlined", "[t](http://u)", 40, 0, "\x1b[34m" "\x1b[4m");
+    md_has("a link becomes an OSC 8 hyperlink", "[docs](https://x.dev/a)", 60, 1, "\x1b]8;;https://x.dev/a\x1b\\");
+    {
+        char *with = md_plain("[docs](https://x.dev/a)", 60, 1);
+        check_str("OSC 8: the url is not printed", with, "docs");
+        free(with);
+    }
+    {
+        tui_md_opts o = {NULL, 1, 0};
+        tui_lines l = {0};
+        tui_markdown("[aaa bbb ccc](https://x.dev/a)", 30, 8, &o, &l);
+        check_int("a hyperlink wrapped over two lines", (long)l.n, 2);
+        if (!strstr(l.lines[0], "\x1b]8;;\x1b\\") || strncmp(l.lines[1], "\x1b[", 2) != 0 || !strstr(l.lines[1], "\x1b]8;;https://x.dev/a"))
+            fail("hyperlink across a wrap", "line 0 closes it and line 1 reopens it");
+        tui_lines_clear(&l);
+    }
+    pass("markdown: italics, links (OSC 8), code spans, escapes");
+
+    check_int("block len: open paragraph", (long)tui_markdown_block_len("abc\ndef\n"), 0);
+    check_int("block len: finished paragraph", (long)tui_markdown_block_len("abc\n\ndef"), 5);
+    check_int("block len: blank lines inside a fence do not end it", (long)tui_markdown_block_len("```\na\n\nb\n```\n\nx"), 14);
+    check_int("block len: leading blank lines", (long)tui_markdown_block_len("\n\nabc\n\nx"), 7);
+    {
+        int fence = 0;
+        tui_lines l = {0};
+        tui_markdown_line("```sh", 6, &fence, 40, NULL, &l);
+        check_int("line: fence opens", fence, 1);
+        tui_markdown_line("ls -l", 5, &fence, 40, NULL, &l);
+        tui_markdown_line("```", 3, &fence, 40, NULL, &l);
+        check_int("line: fence closes", fence, 0);
+        {
+            char *p = plain_lines(&l);
+            check_str("line: rendered as code", p, "```sh\n  ls -l\n```");
+            free(p);
+        }
+        tui_lines_clear(&l);
+    }
+    pass("markdown: streaming block boundaries");
+
+    {
+        tui_lines l = {0};
+        char *p;
+        tui_user_message_lines("hello **you**", 20, 0, &l);
+        check_int("user message: blank row, text, blank row", (long)l.n, 3);
+        p = plain_lines(&l);
+        check_str("user message text is padded to the width", p, "                    \n hello you          \n                    ");
+        free(p);
+        if (strncmp(l.lines[1], "\x1b[48;", 5) != 0)
+            fail("user message", "rows start with a background colour");
+        tui_lines_clear(&l);
+        tui_user_message_lines("1) a\n2) b", 20, 0, &l);
+        p = plain_lines(&l);
+        if (!strstr(p, "1) a") || !strstr(p, "2) b"))
+            fail("user message keeps its list markers", "%s", p);
+        free(p);
+        tui_lines_clear(&l);
+    }
+    pass("markdown: user messages on a background");
+}
+
+static void test_view2(void)
+{
+    tui_lines l = {0};
+    char *p;
+    tui_bash b = {"echo hi", "hi\n", TUI_BASH_DONE, 0, 0};
+    tui_bash_lines(&b, 0, 20, &l);
+    p = plain_lines(&l);
+    check_str("bash block: rule, command, output, rule",
+              p, "\n\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\n$ echo hi\nhi\n\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80");
+    free(p);
+    tui_lines_clear(&l);
+
+    {
+        char out[4096] = "";
+        for (int i = 1; i <= 30; i++)
+            snprintf(out + strlen(out), sizeof out - strlen(out), "line%d\n", i);
+        b = (tui_bash){"seq", out, TUI_BASH_DONE, 3, 0};
+        tui_bash_lines(&b, 0, 30, &l);
+        p = plain_lines(&l);
+        if (strstr(p, "line10\n") || !strstr(p, "line11\n") || !strstr(p, "line30") || !strstr(p, "... 10 more lines (ctrl+o to expand)") ||
+            !strstr(p, "(exit 3)"))
+            fail("bash block: the last 20 lines, a hint, the exit code", "%s", p);
+        free(p);
+        tui_lines_clear(&l);
+        tui_bash_lines(&b, 1, 30, &l);
+        p = plain_lines(&l);
+        if (!strstr(p, "line1\n") || strstr(p, "more lines") || !strstr(p, "(ctrl+o to collapse)"))
+            fail("bash block expanded", "%s", p);
+        free(p);
+        tui_lines_clear(&l);
+    }
+    b = (tui_bash){"sleep 9", "\x1b[31mred\x1b[0m\r\nx\r", TUI_BASH_RUNNING, 0, 1};
+    tui_bash_lines(&b, 0, 40, &l);
+    p = plain_lines(&l);
+    if (!strstr(p, "red\nx") || strstr(p, "[31m") || !strstr(p, "Running... (esc to cancel)"))
+        fail("bash block running: output cleaned, status shown", "%s", p);
+    if (!strstr(l.lines[1], "\x1b[2m"))
+        fail("bash block: !! is dim", "%s", l.lines[1]);
+    free(p);
+    tui_lines_clear(&l);
+    b = (tui_bash){"x", "", TUI_BASH_CANCELLED, 0, 0};
+    tui_bash_lines(&b, 0, 40, &l);
+    p = plain_lines(&l);
+    if (!strstr(p, "(cancelled)"))
+        fail("bash block cancelled", "%s", p);
+    free(p);
+    tui_lines_clear(&l);
+    pass("view: user bash blocks");
+
+    {
+        char *c = tui_bash_context("ls", "a\nb\n", 0, 0);
+        check_str("bash context", c, "Ran `ls`\n```\na\nb\n```");
+        free(c);
+        c = tui_bash_context("false", "", 0, 1);
+        check_str("bash context: no output, exit code", c, "Ran `false`\n(no output)\n\nCommand exited with code 1");
+        free(c);
+        c = tui_bash_context("sleep 9", "\x1b[1mx\x1b[0m", 1, 130);
+        check_str("bash context: cancelled, escapes removed", c, "Ran `sleep 9`\n```\nx\n```\n\n(command cancelled)");
+        free(c);
+        {
+            char big[20000];
+            size_t n = 0;
+            for (int i = 1; i <= 3000; i++)
+                n += (size_t)snprintf(big + n, sizeof big - n, "l%d\n", i);
+            c = tui_bash_context("seq", big, 0, 0);
+            if (strstr(c, "l1\n") || !strstr(c, "l3000\n```") || !strstr(c, "[Output truncated]"))
+                fail("bash context: the last 2000 lines", "%.80s", c);
+            free(c);
+        }
+    }
+    pass("view: bash context for the model");
+
+    {
+        char buf[512];
+        const char *items[] = {"zeta", "alpha", "mid"};
+        tui_startup_hints(buf, sizeof buf);
+        p = (char *)"esc interrupt \xc2\xb7 ctrl+c/ctrl+d clear/exit \xc2\xb7 / commands \xc2\xb7 ! bash \xc2\xb7 ctrl+o more";
+        {
+            tui_lines one = {0};
+            char *got;
+            tui_lines_add(&one, buf, strlen(buf));
+            got = plain_lines(&one);
+            check_str("startup key hints", got, p);
+            free(got);
+            tui_lines_clear(&one);
+        }
+        tui_loaded_section("Skills", items, 3, 1, 40, &l);
+        p = plain_lines(&l);
+        check_str("loaded section sorted", p, "[Skills]\n  alpha, mid, zeta");
+        free(p);
+        tui_lines_clear(&l);
+        tui_loaded_section("Context", items, 3, 0, 40, &l);
+        p = plain_lines(&l);
+        check_str("loaded section keeps load order", p, "[Context]\n  zeta, alpha, mid");
+        free(p);
+        tui_lines_clear(&l);
+        check_int("an empty section prints nothing", tui_loaded_section("X", items, 0, 1, 40, &l), 0);
+        check_int("and adds no lines", (long)l.n, 0);
+    }
+    {
+        char t[256];
+        tui_title("/home/me/work/proj/", NULL, t, sizeof t);
+        check_str("terminal title", t, "\x1b]0;pic - proj\x07");
+        tui_title("/home/me/work/proj", "my\x1b chat", t, sizeof t);
+        check_str("terminal title with a name, controls dropped", t, "\x1b]0;pic - my chat - proj\x07");
+        tui_title("/", NULL, t, sizeof t);
+        check_str("terminal title at the root", t, "\x1b]0;pic - /\x07");
+    }
+    pass("view: startup hints, loaded sections, terminal title");
+}
+
 int main(void)
 {
     test_width();
@@ -940,5 +1598,10 @@ int main(void)
     test_render();
     test_fuzzy();
     test_editor();
+    test_view();
+    test_keys2();
+    test_editor2();
+    test_markdown();
+    test_view2();
     return 0;
 }
