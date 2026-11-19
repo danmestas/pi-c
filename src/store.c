@@ -34,14 +34,15 @@ static const char schema_sql[] =
     "  forked_from TEXT,"
     "  system_prompt TEXT,"
     "  tools TEXT,"
-    "  instructions_hash TEXT);"
+    "  instructions_hash TEXT,"
+    "  compact_requested TEXT);" /* pic compact: NULL, or its instructions ("" for none) */
     /* user: the text; tool_result: the tool's output; assistant and answer:
      * Pi's neutral content array in body, the provider's content verbatim in
      * native, and the reply's origin (provider, api, model). */
     "CREATE TABLE IF NOT EXISTS pic_entry("
     "  seq INTEGER PRIMARY KEY,"
     "  submission_id INTEGER NOT NULL,"
-    "  kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer','instructions')),"
+    "  kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer','instructions','compaction')),"
     "  body TEXT NOT NULL,"
     "  effect_id INTEGER,"
     "  native TEXT,"
@@ -49,7 +50,11 @@ static const char schema_sql[] =
     "  api TEXT,"
     "  model TEXT,"
     "  parent_seq INTEGER,"
-    "  created_ms INTEGER);"
+    "  created_ms INTEGER,"
+    /* compaction: body is the summary, native the files read and modified;
+     * first_kept_seq is the first entry still sent verbatim after it. */
+    "  first_kept_seq INTEGER,"
+    "  tokens_before INTEGER);"
     /* One row per tool call; an assistant entry may carry several. */
     "CREATE TABLE IF NOT EXISTS pic_effect("
     "  id INTEGER PRIMARY KEY,"
@@ -79,7 +84,9 @@ static const char schema_sql[] =
     "  usage TEXT,"
     "  request_id TEXT,"
     "  error TEXT,"
-    "  UNIQUE(submission_id, turn, attempt));";
+    /* compaction: a summary request made before the reply of that turn */
+    "  purpose TEXT NOT NULL DEFAULT 'reply' CHECK(purpose IN ('reply','compaction')),"
+    "  UNIQUE(submission_id, purpose, turn, attempt));";
 
 /* Links every new entry into its conversation: its parent is the session's
  * head, and the head moves to it. Run inside the inserting transaction, so
@@ -212,6 +219,42 @@ static int migrate_from_4(pic_store *s) {
            "UPDATE pic_meta SET value='5' WHERE key='schema_version'");
 }
 
+/* Version 5 had no compaction: pic_entry is rebuilt for the new kind and
+ * columns, and sessions gain the on-demand flag. */
+static int migrate_from_5(pic_store *s) {
+    sqlite3_stmt *q = NULL;
+    int has = 0;
+    /* A journal older than version 4 got pic_session from the current schema. */
+    if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM pragma_table_info('pic_session') WHERE name = 'compact_requested'",
+                           -1, &q, NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW) {
+        has = sqlite3_column_int(q, 0);
+    }
+    sqlite3_finalize(q);
+    if (!has && pic_exec(s, "ALTER TABLE pic_session ADD COLUMN compact_requested TEXT") != 0) {
+        return -1;
+    }
+    return pic_exec(
+        s, "CREATE TABLE pic_entry_v6(seq INTEGER PRIMARY KEY, submission_id INTEGER NOT NULL,"
+           " kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer','instructions','compaction')),"
+           " body TEXT NOT NULL, effect_id INTEGER, native TEXT, provider TEXT, api TEXT, model TEXT,"
+           " parent_seq INTEGER, created_ms INTEGER, first_kept_seq INTEGER, tokens_before INTEGER);"
+           "INSERT INTO pic_entry_v6 SELECT seq, submission_id, kind, body, effect_id, native, provider, api, model,"
+           " parent_seq, created_ms, NULL, NULL FROM pic_entry;"
+           "DROP TABLE pic_entry;"
+           "ALTER TABLE pic_entry_v6 RENAME TO pic_entry;"
+           "CREATE TABLE pic_generation_v6(id INTEGER PRIMARY KEY, submission_id INTEGER NOT NULL, turn INTEGER NOT NULL,"
+           " attempt INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('started','done','failed')),"
+           " entry_seq INTEGER, stop_reason TEXT, usage TEXT, request_id TEXT, error TEXT,"
+           " purpose TEXT NOT NULL DEFAULT 'reply' CHECK(purpose IN ('reply','compaction')),"
+           " UNIQUE(submission_id, purpose, turn, attempt));"
+           "INSERT INTO pic_generation_v6 SELECT id, submission_id, turn, attempt, state, entry_seq, stop_reason, usage,"
+           " request_id, error, 'reply' FROM pic_generation;"
+           "DROP TABLE pic_generation;"
+           "ALTER TABLE pic_generation_v6 RENAME TO pic_generation;"
+           "UPDATE pic_meta SET value='6' WHERE key='schema_version'");
+}
+
 /* Steps an older journal up to the current version, one version at a time. */
 static int migrate(pic_store *s) {
     for (;;) {
@@ -229,6 +272,8 @@ static int migrate(pic_store *s) {
             rc = migrate_from_3(s);
         } else if (strcmp(version, "4") == 0) {
             rc = migrate_from_4(s);
+        } else if (strcmp(version, "5") == 0) {
+            rc = migrate_from_5(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }
@@ -347,12 +392,12 @@ static const struct {
      " AND (SELECT count(*) FROM pic_effect f WHERE f.entry_seq=e.seq) !="
      " (SELECT count(*) FROM json_each(e.body) WHERE json_extract(value,'$.type')='toolCall')"},
     {"generation left started", "SELECT count(*) FROM pic_generation WHERE state='started'"},
-    {"assistant or answer entry without exactly one done generation",
-     "SELECT count(*) FROM pic_entry e WHERE e.kind IN ('assistant','answer') AND"
+    {"reply or compaction entry without exactly one done generation",
+     "SELECT count(*) FROM pic_entry e WHERE e.kind IN ('assistant','answer','compaction') AND"
      " (SELECT count(*) FROM pic_generation g WHERE g.entry_seq=e.seq AND g.state='done' AND g.submission_id=e.submission_id) != 1"},
     {"done generation without its entry",
      "SELECT count(*) FROM pic_generation g WHERE g.state='done' AND NOT EXISTS"
-     " (SELECT 1 FROM pic_entry e WHERE e.seq=g.entry_seq AND e.kind IN ('assistant','answer'))"},
+     " (SELECT 1 FROM pic_entry e WHERE e.seq=g.entry_seq AND e.kind IN ('assistant','answer','compaction'))"},
     {"too many attempts for a turn",
      "SELECT count(*) FROM pic_generation WHERE attempt < 1 OR attempt > " STR(PIC_GENERATION_ATTEMPTS)},
     {"failed submission without its error, or with unfinished effects",

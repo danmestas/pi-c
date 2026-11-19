@@ -37,6 +37,10 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
                     char *request_id, size_t request_id_cap, int *retryable, char *err, size_t errcap);
 
 char *pic_strdup(const char *s);
+/* The text blocks of a neutral content array, joined (malloc'd). */
+char *pic_neutral_text(sqlite3 *db, const char *neutral);
+/* A JSON request body from one SQL statement with text parameters. */
+char *pic_json_body(sqlite3 *db, const char *sql, int nargs, ...);
 
 /* The adapter for a resolved model; url, when not NULL, replaces the
  * model's endpoint (tests). Defined per adapter, chosen in provider_http.c. */

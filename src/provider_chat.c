@@ -28,14 +28,15 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     int step, first = 1;
     if (sqlite3_prepare_v2(
             s->db,
-            PIC_PATH_CTE "SELECT CASE e.kind"
+            PIC_CONTEXT_CTE "SELECT CASE e.kind"
             " WHEN 'user' THEN json_object('role','user','content',e.body)"
+            " WHEN 'compaction' THEN json_object('role','user','content'," PIC_SUMMARY_SQL("e.body") ")"
             " WHEN 'instructions' THEN json_object('role','user','content',"
             "   '<project_instructions_update>' || char(10) || e.body || char(10) || '</project_instructions_update>')"
             " WHEN 'tool_result' THEN json_object('role','tool','tool_call_id',"
-            "   CASE WHEN a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4 THEN f.call_id"
+            "   CASE WHEN a.seq > kk.cseq AND a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4 THEN f.call_id"
             "   ELSE pic_norm_id(f.call_id,'openai-completions',?2) END,'content',e.body)"
-            " ELSE CASE WHEN e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4 THEN json(e.native)"
+            " ELSE CASE WHEN v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4 THEN json(e.native)"
             "   ELSE (SELECT CASE WHEN t IS NULL AND n = 0 THEN NULL ELSE json_patch("
             "       json_object('role','assistant','content',t),"
             "       json_object('tool_calls',CASE WHEN n = 0 THEN NULL ELSE json(calls) END,"
@@ -47,8 +48,8 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
             "               'openai-completions',?2),'type','function','function',json_object('name',"
             "               json_extract(value,'$.name'),'arguments',json_extract(value,'$.arguments') || '')))"
             "             FROM json_each(e.body) WHERE json_extract(value,'$.type')='toolCall') AS calls)) END END"
-            " FROM pic_entry e JOIN p ON p.seq = e.seq LEFT JOIN pic_effect f ON f.id=e.effect_id"
-            " LEFT JOIN pic_entry a ON a.seq=f.entry_seq ORDER BY e.seq",
+            " FROM pic_entry e JOIN v ON v.seq = e.seq CROSS JOIN kk LEFT JOIN pic_effect f ON f.id=e.effect_id"
+            " LEFT JOIN pic_entry a ON a.seq=f.entry_seq ORDER BY e.kind != 'compaction', e.seq",
             -1, &q, NULL) != SQLITE_OK) {
         (void)snprintf(err, errcap, "sql: %s", sqlite3_errmsg(s->db));
         sqlite3_free(sqlite3_str_finish(out));
@@ -209,6 +210,46 @@ static int chat_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t
     return 0;
 }
 
+/* A plain request for compaction: SYSTEM and one USER message, no tools. */
+static int chat_summarize(pic_provider *p, pic_store *s, const char *system, const char *user, char **text,
+                             char **usage, int *retryable, char *err, size_t errcap) {
+    state *st = p->state;
+    static const char *const extra[] = {"Accept: text/event-stream"};
+    decoding d;
+    pic_stream_decoder dec = {dec_begin, dec_event, dec_finish, dec_end, &d};
+    char *body, *neutral;
+    int rc;
+    *text = *usage = NULL;
+    memset(&d, 0, sizeof d);
+    d.db = s->db;
+    body = pic_json_body(s->db, "SELECT json_object('model',?1,'messages',json_array(json_object('role','system','content',?2),json_object('role','user','content',?3)),'stream',json('true'))", 3, st->model.id, system, user);
+    if (!body) {
+        (void)snprintf(err, errcap, "could not build the summary request");
+        return -1;
+    }
+    rc = pic_stream_post(st->net, s, &st->model, st->url, PIC_AUTH_BEARER, extra, 1, body, &dec, NULL, 0, retryable, err, errcap);
+    free(body);
+    if (rc != 0) {
+        return -1;
+    }
+    /* A summary cut off at the token cap is incomplete: never a checkpoint. */
+    if (pic_chat_stop(&d.dec) && strcmp(pic_chat_stop(&d.dec), "length") == 0) {
+        dec_end(&d);
+        (void)snprintf(err, errcap, "the summary hit the token cap and is incomplete");
+        return -1;
+    }
+    neutral = pic_chat_neutral(&d.dec);
+    *text = neutral ? pic_neutral_text(s->db, neutral) : NULL;
+    *usage = d.dec.usage ? pic_strdup(d.dec.usage) : NULL;
+    free(neutral);
+    dec_end(&d);
+    if (!*text) {
+        (void)snprintf(err, errcap, "the summary reply had no text");
+        return -1;
+    }
+    return 0;
+}
+
 static void chat_free(pic_provider *p) {
     state *st = p->state;
     if (st) {
@@ -225,6 +266,8 @@ int pic_provider_chat_new(pic_provider *p, const pic_model *m, const char *url, 
     char endpoint[512];
     state *st = calloc(1, sizeof *st);
     p->reply = chat_reply;
+    p->summarize = chat_summarize;
+    p->context_window = m->context_window;
     p->free = chat_free;
     p->state = st;
     if (!st) {

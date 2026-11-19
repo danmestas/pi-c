@@ -10,17 +10,22 @@
 
 #include "pic.h"
 
+/* --context-window: replaces the model's window for automatic compaction (-1: keep). */
+static long context_window = -1;
+
 static int usage(void) {
     fputs("usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask [-c | --session ID] TEXT\n"
           "           run TEXT in the workspace (default: the current directory) and print the answer;\n"
           "           a new session, or -c to continue the latest, --session to continue that one;\n"
           "           the journal defaults to WORKSPACE/.pic/journal.sqlite\n"
           "       pic [options] sessions | log [ID] | name ID NAME | fork ID [--at ENTRY]\n"
+          "       pic [options] compact [ID [INSTRUCTIONS]]   summarize the conversation before its next request\n"
           "       pic [options] submit KEY TEXT [--session ID] | cancel KEY\n"
           "       pic [options] run --script FILE\n"
           "       pic [options] run --provider anthropic [--api-url URL]\n"
           "       pic [options] dump | check | result CALL_ID\n"
-          "options: --workspace DIR  --db PATH  --model MODEL  --exec-timeout SECONDS (bash default, 600)\n",
+          "options: --workspace DIR  --db PATH  --model MODEL  --exec-timeout SECONDS (bash default, 600)\n"
+          "         --context-window TOKENS (compact past this minus 16384; default: the model's, 0 never)\n",
           stderr);
     return 2;
 }
@@ -90,6 +95,9 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
         return -1;
     }
     s->progress = stderr;
+    if (context_window >= 0) {
+        provider.context_window = context_window;
+    }
     rc = pic_run(s, workspace, &provider, exec_seconds);
     provider.free(&provider);
     if (rc == 0) {
@@ -114,6 +122,13 @@ int main(int argc, char **argv) {
             workspace = argv[i + 1];
         } else if (strcmp(argv[i], "--model") == 0) {
             model = argv[i + 1];
+        } else if (strcmp(argv[i], "--context-window") == 0) {
+            char *end = NULL;
+            long v = strtol(argv[i + 1], &end, 10);
+            if (!end || *end || v < 0) {
+                return usage();
+            }
+            context_window = v;
         } else if (strcmp(argv[i], "--exec-timeout") == 0) {
             char *end = NULL;
             long v = strtol(argv[i + 1], &end, 10);
@@ -167,6 +182,13 @@ int main(int argc, char **argv) {
         if (rc == 0) {
             puts(duplicate ? "duplicate: already admitted" : "admitted");
         }
+    } else if (strcmp(argv[i], "compact") == 0 && argc - i <= 3) {
+        char id[64];
+        rc = pic_compact_request(&s, argc - i >= 2 ? argv[i + 1] : "latest", argc - i == 3 ? argv[i + 2] : NULL, id,
+                                 sizeof id);
+        if (rc == 0) {
+            printf("%s will be compacted before its next request\n", id);
+        }
     } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 1) {
         rc = pic_sessions(&s, stdout);
     } else if (strcmp(argv[i], "log") == 0 && argc - i <= 2) {
@@ -218,6 +240,9 @@ int main(int argc, char **argv) {
             return usage();
         }
         if (rc == 0) {
+            if (context_window >= 0) {
+                provider.context_window = context_window;
+            }
             rc = pic_run(&s, workspace, &provider, exec_seconds);
         }
         if (provider.free) {

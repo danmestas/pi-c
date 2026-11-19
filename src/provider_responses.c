@@ -46,16 +46,18 @@ static char *build_input(pic_store *s, const state *st, int64_t submission, cons
     int step, first = 1;
     if (sqlite3_prepare_v2(
             s->db,
-            PIC_PATH_CTE "SELECT CASE e.kind WHEN 'user' THEN 0 WHEN 'tool_result' THEN 0 WHEN 'instructions' THEN 0 ELSE 1 END,"
+            PIC_CONTEXT_CTE "SELECT CASE e.kind WHEN 'user' THEN 0 WHEN 'tool_result' THEN 0 WHEN 'instructions' THEN 0 WHEN 'compaction' THEN 0 ELSE 1 END,"
             " CASE e.kind"
             " WHEN 'instructions' THEN json_object('role',?5,'content',"
             "   '<project_instructions_update>' || char(10) || e.body || char(10) || '</project_instructions_update>')"
             " WHEN 'user' THEN json_object('role','user','content',json_array(json_object('type','input_text','text',e.body)))"
+            " WHEN 'compaction' THEN json_object('role','user','content',json_array(json_object('type','input_text','text',"
+            PIC_SUMMARY_SQL("e.body") ")))"
             " WHEN 'tool_result' THEN json_object('type','function_call_output','call_id',"
-            "   CASE WHEN a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4"
+            "   CASE WHEN a.seq > kk.cseq AND a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4"
             "   THEN CASE WHEN instr(f.call_id,'|') > 0 THEN substr(f.call_id,1,instr(f.call_id,'|')-1) ELSE f.call_id END"
             "   ELSE pic_norm_id(f.call_id,'openai-responses',?2) END,'output',e.body)"
-            " ELSE CASE WHEN e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4 THEN e.native"
+            " ELSE CASE WHEN v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4 THEN e.native"
             "   ELSE (SELECT coalesce(json_group_array(json(y)),'[]') FROM (SELECT 0 AS o, json_object('role','assistant',"
             "       'content',(SELECT group_concat(json_extract(value,'$.text'),'') FROM json_each(e.body)"
             "       WHERE json_extract(value,'$.type')='text')) AS y"
@@ -65,8 +67,8 @@ static char *build_input(pic_store *s, const state *st, int64_t submission, cons
             "       pic_norm_id(json_extract(value,'$.id'),'openai-responses',?2),'name',json_extract(value,'$.name'),"
             "       'arguments',json_extract(value,'$.arguments') || '')"
             "     FROM json_each(e.body) WHERE json_extract(value,'$.type')='toolCall' ORDER BY o)) END END"
-            " FROM pic_entry e JOIN p ON p.seq = e.seq LEFT JOIN pic_effect f ON f.id=e.effect_id"
-            " LEFT JOIN pic_entry a ON a.seq=f.entry_seq ORDER BY e.seq",
+            " FROM pic_entry e JOIN v ON v.seq = e.seq CROSS JOIN kk LEFT JOIN pic_effect f ON f.id=e.effect_id"
+            " LEFT JOIN pic_entry a ON a.seq=f.entry_seq ORDER BY e.kind != 'compaction', e.seq",
             -1, &q, NULL) != SQLITE_OK) {
         (void)snprintf(err, errcap, "sql: %s", sqlite3_errmsg(s->db));
         sqlite3_free(sqlite3_str_finish(out));
@@ -217,6 +219,46 @@ static int responses_reply(pic_provider *p, pic_store *s, int64_t submission, in
     return 0;
 }
 
+/* A plain request for compaction: SYSTEM and one USER message, no tools. */
+static int responses_summarize(pic_provider *p, pic_store *s, const char *system, const char *user, char **text,
+                             char **usage, int *retryable, char *err, size_t errcap) {
+    state *st = p->state;
+    static const char *const extra[] = {"Accept: text/event-stream"};
+    decoding d;
+    pic_stream_decoder dec = {dec_begin, dec_event, dec_finish, dec_end, &d};
+    char *body, *neutral;
+    int rc;
+    *text = *usage = NULL;
+    memset(&d, 0, sizeof d);
+    d.db = s->db;
+    body = pic_json_body(s->db, "SELECT json_object('model',?1,'input',json_array(json_object('role','system','content',?2),json_object('role','user','content',json_array(json_object('type','input_text','text',?3)))),'stream',json('true'),'store',json('false'))", 3, st->model.id, system, user);
+    if (!body) {
+        (void)snprintf(err, errcap, "could not build the summary request");
+        return -1;
+    }
+    rc = pic_stream_post(st->net, s, &st->model, st->url, PIC_AUTH_BEARER, extra, 1, body, &dec, NULL, 0, retryable, err, errcap);
+    free(body);
+    if (rc != 0) {
+        return -1;
+    }
+    /* A summary cut off at the token cap is incomplete: never a checkpoint. */
+    if (pic_responses_stop(&d.dec) && strcmp(pic_responses_stop(&d.dec), "length") == 0) {
+        dec_end(&d);
+        (void)snprintf(err, errcap, "the summary hit the token cap and is incomplete");
+        return -1;
+    }
+    neutral = pic_responses_neutral(&d.dec);
+    *text = neutral ? pic_neutral_text(s->db, neutral) : NULL;
+    *usage = d.dec.usage ? pic_strdup(d.dec.usage) : NULL;
+    free(neutral);
+    dec_end(&d);
+    if (!*text) {
+        (void)snprintf(err, errcap, "the summary reply had no text");
+        return -1;
+    }
+    return 0;
+}
+
 static void responses_free(pic_provider *p) {
     state *st = p->state;
     if (st) {
@@ -233,6 +275,8 @@ int pic_provider_responses_new(pic_provider *p, const pic_model *m, const char *
     char endpoint[512];
     state *st = calloc(1, sizeof *st);
     p->reply = responses_reply;
+    p->summarize = responses_summarize;
+    p->context_window = m->context_window;
     p->free = responses_free;
     p->state = st;
     if (!st) {

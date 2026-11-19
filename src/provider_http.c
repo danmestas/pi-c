@@ -1,5 +1,6 @@
 /* The streaming POST every adapter uses, and the choice of adapter for a
  * model. See provider_http.h for the retry rules. */
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -200,4 +201,42 @@ int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *
                        model->provider);
         return -1;
     }
+}
+
+/* The text blocks of a neutral content array, joined (malloc'd). */
+char *pic_neutral_text(sqlite3 *db, const char *neutral) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT coalesce(group_concat(json_extract(value,'$.text'), ''), '') FROM json_each(?1)"
+                           " WHERE json_extract(value,'$.type') = 'text'",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    sqlite3_bind_text(q, 1, neutral, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        out = pic_strdup((const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
+/* A request body built by one SQL statement with text parameters. */
+char *pic_json_body(sqlite3 *db, const char *sql, int nargs, ...) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    va_list ap;
+    if (sqlite3_prepare_v2(db, sql, -1, &q, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    va_start(ap, nargs);
+    for (int i = 1; i <= nargs; i++) {
+        sqlite3_bind_text(q, i, va_arg(ap, const char *), -1, SQLITE_TRANSIENT);
+    }
+    va_end(ap);
+    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+        out = pic_strdup((const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    return out;
 }
