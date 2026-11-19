@@ -112,13 +112,27 @@ printf 'hi\n\nCommand exited with code 3\n' | expect 'bash: exit status' 1
 setup
 call bash '{"command":"true"}'
 printf '(no output)\n' | expect 'bash: no output' 0
+# A cut result keeps the full output in the journal, named pic:output/N; no
+# temp file is made, and read opens the name like a file.
 setup
-call bash '{"command":"seq 1 3000"}'
-contains 'bash: keeps the last 2000 lines' '[Showing lines 1001-3000 of 3000. Full output: '
-full=$(sed -n 's/.*Full output: \(.*\)]$/\1/p' "$T/result")
-[ "$(wc -l < "$full" | tr -d ' ')" = 3000 ] || fail 'bash: full output file'
-rm -f -- "$full"
-printf 'PASS: bash: full output saved when cut\n'
+mkdir "$T/tmp$n"
+TMPDIR="$T/tmp$n" call bash '{"command":"seq 1 3000"}'
+contains 'bash: keeps the last 2000 lines' '[Showing lines 1001-3000 of 3000. Full output: pic:output/1 (read it with the read tool'
+[ -z "$(ls -A "$T/tmp$n")" ] || fail "bash: temp files made: $(ls "$T/tmp$n")"
+printf 'tool raw read {"path":"pic:output/1","offset":2998,"limit":2}\ntool raw read {"path":"pic:output/9"}\ntext done\n' > "$T/script"
+"$PIC" --db "$DB" --workspace "$WS" submit job2 'go' > /dev/null
+"$PIC" --db "$DB" --workspace "$WS" run --script "$T/script" 2> "$T/stderr" || fail "run: $(cat "$T/stderr")"
+"$PIC" --db "$DB" result 2 > "$T/result"
+printf 'error=0\n2998\n2999\n\n[2 more lines in file. Use offset=3000 to continue.]\n' | cmp -s - "$T/result" || { cat "$T/result" >&2; fail 'bash: read of the output slice'; }
+"$PIC" --db "$DB" result 3 > "$T/result"
+contains 'bash: missing output id' 'ENOENT: No such file or directory, read '"'"'pic:output/9'"'"
+printf 'PASS: bash: full output journaled when cut\n'
+if command -v sqlite3 > /dev/null 2>&1; then
+    row=$(sqlite3 "$DB" 'SELECT sz, length(data) FROM pic_output')
+    sz=${row%%|*}; stored=${row##*|}
+    [ "$sz" = 13893 ] && [ "$stored" -lt "$sz" ] || fail "bash: output not stored compressed ($row)"
+    printf 'PASS: bash: output stored compressed\n'
+fi
 setup
 start=$(date +%s)
 call bash '{"command":"sleep 30","timeout":1}'

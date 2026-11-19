@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,7 +76,7 @@ const char pic_tool_schemas[] =
     "\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of lines to read\"}},\"required\":[\"path\"]}},"
     "{\"name\":\"bash\",\"description\":\"Execute a bash command in the current working directory. Returns stdout and "
     "stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is "
-    "saved to a temp file. Optionally provide a timeout in seconds.\",\"input_schema\":{\"type\":\"object\","
+    "kept in the journal and named in the truncation notice; read it by that name. Optionally provide a timeout in seconds.\",\"input_schema\":{\"type\":\"object\","
     "\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Bash command to execute\"},"
     "\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (optional)\"}},\"required\":[\"command\"]}},"
     "{\"name\":\"edit\",\"description\":\"Edit a single file using exact text replacement. Every edits[].oldText must "
@@ -287,12 +288,19 @@ static char *tool_read(const char *workspace, const pic_tool_args *a, const pic_
     if (!a->path) {
         return fail(is_error, "read needs a string input path");
     }
-    if (!(path = resolve(workspace, a->path))) {
-        return NULL;
+    if (h->fetch && strncmp(a->path, "pic:output/", 11) == 0) {
+        /* A command's full output, kept in the journal. */
+        path = strdup(a->path);
+        data = path ? h->fetch(h->ctx, a->path, &len) : NULL;
+        err = ENOENT;
+    } else {
+        if (!(path = resolve(workspace, a->path))) {
+            return NULL;
+        }
+        data = slurp(path, &len, &err);
     }
-    data = slurp(path, &len, &err);
     if (!data) {
-        out = fail(is_error, "%s: %s, read '%s'", errno_name(err), strerror(err), path);
+        out = fail(is_error, "%s: %s, read '%s'", errno_name(err), strerror(err), path ? path : a->path);
         free(path);
         return out;
     }
@@ -621,20 +629,52 @@ static long now_ms(void) {
     return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-/* The last MAX_BYTES of output, plus totals, and the full output in a temp
- * file in case it has to be truncated. */
+/* The most of a command's output pic keeps in the journal: its last 16MB. */
+#define FULL_KEEP (16u * 1024 * 1024)
+
+/* The last MAX_BYTES of output, plus totals, and the last FULL_KEEP bytes of
+ * it, which go to pic in case the result has to be truncated. */
 typedef struct {
     char ring[MAX_BYTES];
     size_t head, filled, total_bytes, newlines;
     char last;
-    int spill_fd;
-    char spill[256];
+    char *full;
+    size_t full_len, full_cap;
+    int full_failed;
 } tail_buf;
 
-static void tail_add(tail_buf *t, const char *p, size_t n) {
-    if (t->spill_fd >= 0) {
-        (void)write_all(t->spill_fd, p, n);
+static void full_add(tail_buf *t, const char *p, size_t n) {
+    if (t->full_failed) {
+        return;
     }
+    if (n > FULL_KEEP) {
+        p += n - FULL_KEEP;
+        n = FULL_KEEP;
+        t->full_len = 0;
+    }
+    if (t->full_len + n > 2 * (size_t)FULL_KEEP) {
+        memmove(t->full, t->full + t->full_len - (FULL_KEEP - n), FULL_KEEP - n);
+        t->full_len = FULL_KEEP - n;
+    }
+    if (t->full_len + n > t->full_cap) {
+        size_t cap = t->full_cap ? t->full_cap : 65536;
+        char *grown;
+        while (cap < t->full_len + n) {
+            cap *= 2;
+        }
+        if (!(grown = realloc(t->full, cap))) {
+            t->full_failed = 1;
+            return;
+        }
+        t->full = grown;
+        t->full_cap = cap;
+    }
+    memcpy(t->full + t->full_len, p, n);
+    t->full_len += n;
+}
+
+static void tail_add(tail_buf *t, const char *p, size_t n) {
+    full_add(t, p, n);
     for (size_t i = 0; i < n; i++) {
         char c = p[i] == '\0' ? ' ' : p[i]; /* results are text; a NUL would cut them */
         t->ring[t->head] = c;
@@ -647,7 +687,7 @@ static void tail_add(tail_buf *t, const char *p, size_t n) {
 }
 
 /* Pi's tail truncation: the last whole lines within 2000 lines and 50KB. */
-static char *tail_text(tail_buf *t, char **notice) {
+static char *tail_text(tail_buf *t, const char *where, char **notice) {
     char *all = malloc(t->filled + 1);
     size_t len = t->filled, total_lines, kept_lines = 0, s = 0;
     int by_bytes = t->total_bytes > t->filled;
@@ -669,8 +709,7 @@ static char *tail_text(tail_buf *t, char **notice) {
             char size[32], whole[32];
             format_size(len, size, sizeof size);
             format_size(t->total_bytes, whole, sizeof whole);
-            *notice = format("[Showing last %s of line %zu (line is %s). Full output: %s]", size, total_lines, whole,
-                             t->spill);
+            *notice = format("[Showing last %s of line %zu (line is %s)%s]", size, total_lines, whole, where);
             return all;
         }
         s = (size_t)(nl - all) + 1; /* drop the partial first line */
@@ -685,8 +724,8 @@ static char *tail_text(tail_buf *t, char **notice) {
         kept_lines--;
     }
     if (kept_lines < total_lines) {
-        *notice = format("[Showing lines %zu-%zu of %zu%s. Full output: %s]", total_lines - kept_lines + 1, total_lines,
-                         total_lines, t->total_bytes > t->filled ? " (50KB limit)" : "", t->spill);
+        *notice = format("[Showing lines %zu-%zu of %zu%s%s]", total_lines - kept_lines + 1, total_lines, total_lines,
+                         t->total_bytes > t->filled ? " (50KB limit)" : "", where);
     }
     memmove(all, all + s, len - s + 1);
     return all;
@@ -695,8 +734,21 @@ static char *tail_text(tail_buf *t, char **notice) {
 /* Runs inside the supervisor process. Starts the command in its own process
  * group only after pic says go, ends when the command itself exits (not when
  * its output closes) or at the deadline, and kills the whole group if pic dies
- * first. The result goes back to pic on report_fd: 'O' or 'E', then the text. */
-static void supervise(const char *workspace, const char *command, int seconds, int gate_fd, int report_fd) {
+ * first. The report goes back to pic on report_fd: 'O' or 'E', the result's
+ * length (uint64, native) and text, then the length of the full output and its
+ * last FULL_KEEP bytes (length 0 when the result was not cut). */
+static int send_report(int report_fd, char status, const char *result, const char *full, size_t full_len) {
+    uint64_t n = strlen(result);
+    if (write_all(report_fd, &status, 1) != 0 || write_all(report_fd, (const char *)&n, sizeof n) != 0 ||
+        write_all(report_fd, result, (size_t)n) != 0) {
+        return -1;
+    }
+    n = full_len;
+    return write_all(report_fd, (const char *)&n, sizeof n) == 0 && write_all(report_fd, full, full_len) == 0 ? 0 : -1;
+}
+
+static void supervise(const char *workspace, const char *command, int seconds, int gate_fd, int report_fd,
+                      const char *output_name) {
     char go = 0, *out, *notice, *result;
     int pipefd[2], status = 0, exited = 0, timed_out = 0, aborted = 0, output_open = 1, is_error;
     long deadline = now_ms() + (long)seconds * 1000;
@@ -707,16 +759,11 @@ static void supervise(const char *workspace, const char *command, int seconds, i
     if (read(gate_fd, &go, 1) != 1 || go != 'g' || !t || pipe(pipefd) != 0) {
         _exit(0); /* pic died before committing "started", or no resources: nothing ran */
     }
-    {
-        const char *tmpdir = getenv("TMPDIR");
-        (void)snprintf(t->spill, sizeof t->spill, "%s/pic-bash-XXXXXX", tmpdir && *tmpdir ? tmpdir : "/tmp");
-        t->spill_fd = mkstemp(t->spill);
-    }
     child = fork();
     if (child < 0) {
-        result = format("Eerror: fork failed: %s", strerror(errno));
+        result = format("error: fork failed: %s", strerror(errno));
         if (result) {
-            (void)write_all(report_fd, result, strlen(result));
+            (void)send_report(report_fd, 'E', result, "", 0);
         }
         _exit(0);
     }
@@ -731,9 +778,6 @@ static void supervise(const char *workspace, const char *command, int seconds, i
         close(pipefd[1]);
         close(gate_fd);
         close(report_fd);
-        if (t->spill_fd >= 0) {
-            close(t->spill_fd);
-        }
         (void)signal(SIGPIPE, SIG_DFL);
         (void)signal(SIGINT, SIG_DFL);
         (void)signal(SIGTERM, SIG_DFL);
@@ -771,9 +815,6 @@ static void supervise(const char *workspace, const char *command, int seconds, i
             }
             (void)kill(-child, SIGKILL);
             (void)waitpid(child, &status, 0);
-            if (t->spill_fd >= 0) {
-                unlink(t->spill);
-            }
             _exit(0);
         }
         while (output_open) {
@@ -804,12 +845,17 @@ static void supervise(const char *workspace, const char *command, int seconds, i
         }
     }
     close(pipefd[0]);
-    if (t->spill_fd >= 0) {
-        close(t->spill_fd);
+    {
+        char *where = output_name && !t->full_failed
+                          ? format(". Full output: %s (read it with the read tool; to search it, rerun the command "
+                                   "with a filter)%s",
+                                   output_name, t->total_bytes > FULL_KEEP ? " (only the last 16MB was kept)" : "")
+                          : strdup("");
+        out = tail_text(t, where ? where : "", &notice);
+        free(where);
     }
-    out = tail_text(t, &notice);
-    if (!notice && t->spill_fd >= 0) {
-        unlink(t->spill); /* nothing was cut: the full output is all here */
+    if (t->full_failed || !output_name) {
+        t->full_len = 0; /* nothing to name, so nothing to send */
     }
     is_error = aborted || timed_out || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
     {
@@ -824,13 +870,39 @@ static void supervise(const char *workspace, const char *command, int seconds, i
             (void)snprintf(status_line, sizeof status_line, "\n\nCommand terminated by signal %d",
                            WIFSIGNALED(status) ? WTERMSIG(status) : 0);
         }
-        result = format("%c%s%s%s%s", is_error ? 'E' : 'O', out && *out ? out : "(no output)", notice ? "\n\n" : "",
-                        notice ? notice : "", status_line);
+        result = format("%s%s%s%s", out && *out ? out : "(no output)", notice ? "\n\n" : "", notice ? notice : "",
+                        status_line);
     }
     if (result) {
-        (void)write_all(report_fd, result, strlen(result));
+        size_t keep = t->full_len < FULL_KEEP ? t->full_len : FULL_KEEP;
+        (void)send_report(report_fd, is_error ? 'E' : 'O', result, notice ? t->full + (t->full_len - keep) : "",
+                          notice ? keep : 0);
     }
     _exit(0);
+}
+
+/* Reads exactly n bytes of the supervisor's report. Ctrl-C meanwhile tells
+ * the supervisor to kill the command; it still reports. -1 on EOF or error. */
+static int pull(int report_fd, int gate_fd, int *told, char *dst, size_t n) {
+    for (size_t got = 0; got < n;) {
+        struct pollfd p = {report_fd, POLLIN, 0};
+        ssize_t r;
+        if (pic_interrupted && !*told) {
+            *told = write_all(gate_fd, "c", 1) == 0;
+        }
+        if (poll(&p, 1, 200) <= 0 || p.revents == 0) {
+            continue;
+        }
+        r = read(report_fd, dst + got, n - got);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            return -1;
+        }
+        got += (size_t)r;
+    }
+    return 0;
 }
 
 /* pic forks a supervisor before committing "started"; the supervisor only
@@ -842,8 +914,10 @@ static char *tool_bash(const char *workspace, const char *command, int seconds, 
     int gate[2], report[2];
     sigset_t stop, saved;
     pid_t sup;
-    char *buf;
-    size_t used = 0, cap = 2 * MAX_BYTES + 1024;
+    char *buf = NULL, *full = NULL;
+    char head[1 + sizeof(uint64_t)];
+    uint64_t rlen = 0, flen = 0;
+    int told = 0;
     if (pipe(gate) != 0) {
         return h->started(h->ctx, NULL, 0) == 0 ? fail(is_error, "error: cannot start command") : NULL;
     }
@@ -869,7 +943,7 @@ static char *tool_bash(const char *workspace, const char *command, int seconds, 
         (void)sigprocmask(SIG_SETMASK, &saved, NULL);
         close(gate[1]);
         close(report[0]);
-        supervise(workspace, command, seconds, gate[0], report[1]);
+        supervise(workspace, command, seconds, gate[0], report[1], h->output_name);
     }
     (void)sigprocmask(SIG_SETMASK, &saved, NULL);
     close(gate[0]);
@@ -886,47 +960,42 @@ static char *tool_bash(const char *workspace, const char *command, int seconds, 
     }
     /* Allocate before releasing: once "g" is sent the command may run, and its
      * outcome must not then be reported as a failure to start. */
-    if (!(buf = malloc(cap + 1)) || write_all(gate[1], "g", 1) != 0) {
-        free(buf);
+    if (write_all(gate[1], "g", 1) != 0) {
         close(gate[1]);
         close(report[0]);
         while (waitpid(sup, NULL, 0) < 0 && errno == EINTR) {
         }
         return fail(is_error, "error: cannot release command");
     }
-    for (int told = 0;;) {
-        struct pollfd p = {report[0], POLLIN, 0};
-        ssize_t n;
-        /* Ctrl-C: the supervisor kills the command and still reports. */
-        if (pic_interrupted && !told) {
-            told = write_all(gate[1], "c", 1) == 0;
-        }
-        if (poll(&p, 1, 200) == 0 || (p.revents == 0)) {
-            continue;
-        }
-        n = read(report[0], buf + used, cap - used);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            break;
-        }
-        used += (size_t)n;
-        if (used == cap) {
-            break;
+    /* A dead or short-writing supervisor leaves a frame that does not parse:
+     * the outcome is lost, as when nothing came back at all. */
+    if (pull(report[0], gate[1], &told, head, sizeof head) == 0) {
+        memcpy(&rlen, head + 1, sizeof rlen);
+        if (rlen <= 2 * MAX_BYTES + 1024 && (buf = malloc((size_t)rlen + 1)) &&
+            pull(report[0], gate[1], &told, buf, (size_t)rlen) == 0 &&
+            pull(report[0], gate[1], &told, (char *)&flen, sizeof flen) == 0 && flen <= FULL_KEEP &&
+            (flen == 0 || ((full = malloc((size_t)flen)) && pull(report[0], gate[1], &told, full, (size_t)flen) == 0))) {
+            buf[rlen] = '\0';
+        } else {
+            free(buf);
+            free(full);
+            buf = full = NULL;
         }
     }
-    buf[used] = '\0';
     close(report[0]);
     while (waitpid(sup, NULL, 0) < 0 && errno == EINTR) {
     }
     close(gate[1]);
-    if (used == 0) {
-        free(buf);
+    if (!buf) {
         return fail(is_error, "error: command supervisor produced no result");
     }
-    *is_error = buf[0] == 'E';
-    memmove(buf, buf + 1, used);
+    *is_error = head[0] == 'E';
+    if (full && h->output) {
+        h->output->data = full;
+        h->output->len = (size_t)flen;
+    } else {
+        free(full);
+    }
     return buf;
 }
 

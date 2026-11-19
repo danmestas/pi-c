@@ -266,3 +266,22 @@ after-exec:2 1 unknown 0
 after-result:1 1 done 0
 after-result:2 1 done 0
 EOF
+
+# A truncated command that crashes after it ran, before its result commits:
+# its outcome is unknown, nothing of its output is journaled, and no temp file
+# is left (the full output lives only in the journal).
+fresh trunc
+mkdir "$T/trunc-tmp"
+printf 'tool bash seq 1 3000\ntext done\n' > "$T/trunc.script"
+pic submit job-1 'make notes' > /dev/null
+if TMPDIR="$T/trunc-tmp" PIC_CRASH_AT=after-exec:1 "$PIC" --db "$DB" --workspace "$WS" run --script "$T/trunc.script" 2>/dev/null; then
+    fail 'trunc: no crash'
+fi
+TMPDIR="$T/trunc-tmp" pic run --script "$T/trunc.script"
+pic check > /dev/null || fail 'trunc: integrity check'
+pic dump | grep -q '^effect 1 .* bash unknown ' || fail 'trunc: effect not unknown'
+[ -z "$(ls -A "$T/trunc-tmp")" ] || fail "trunc: temp files left: $(ls "$T/trunc-tmp")"
+if command -v sqlite3 > /dev/null 2>&1; then
+    [ "$(sqlite3 "$DB" 'SELECT count(*) FROM pic_output')" = 0 ] || fail 'trunc: output journaled without its result'
+fi
+printf 'PASS: trunc: crash after a truncated exec leaves it unknown and no temp file\n'

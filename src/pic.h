@@ -89,6 +89,10 @@ char *pic_project_instructions(const char *workspace);
  * started() durably records that the effect has begun; tools call it exactly
  * once, before any external effect. If it fails the tool returns NULL and
  * nothing ran. NULL after a successful started() means the outcome is lost. */
+typedef struct pic_tool_output {
+    char *data;
+    size_t len;
+} pic_tool_output;
 typedef struct {
     int exec_seconds; /* bash's default timeout */
     /* plan: bytes the tool will write, journaled with "started" so a replay
@@ -97,6 +101,14 @@ typedef struct {
     void *ctx;
     const char *plan; /* a plan an earlier attempt journaled, or NULL */
     size_t plan_len;
+    /* bash: the name ("pic:output/N") its truncation notice gives the full
+     * output, which it hands back in *output (malloc'd) for the caller to
+     * journal. NULL name or output: the full output is not kept. */
+    const char *output_name;
+    struct pic_tool_output *output;
+    /* read: the content of a journaled output by name (malloc'd, NUL after
+     * len bytes), or NULL when there is none. NULL fetch: names are files. */
+    char *(*fetch)(void *ctx, const char *name, size_t *len);
 } pic_tool_hooks;
 /* Tool arguments from the call's JSON input. Strings are NULL when absent or
  * not strings; bad_input, when set, is reported instead of running. */
