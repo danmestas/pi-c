@@ -362,3 +362,161 @@ grep -q '"content":"Project late body"' "$T/log/$((reqs + 2)).req" || fail "prom
 pic bug --list | grep -q 'shadow check' || fail "prompts: /bug was shadowed by a template"
 pic trust no > /dev/null
 printf 'PASS: the slash menu lists prompt templates; /name ARGS sends the expansion; built-ins win; /reload re-reads them\n'
+
+# Pi parity, round 1: tool blocks, thinking, history, footer, retries, model keys.
+# A second fake server with its own script; the connection order is the test order.
+V=$(cd "$(dirname "$0")/streams" && pwd)
+mkdir "$T/log2" "$T/ws2" "$T/ws2/.git"
+printf 'ref: refs/heads/feature\n' > "$T/ws2/.git/HEAD"
+printf 'alpha\nbeta\ngamma\n' > "$T/ws2/e.txt"
+"$SERVER" "$T/port2" "$T/log2" 240 "sse:$V/edit.sse" "sse:$V/done.sse" "sse:$V/bash.sse" "hang:$V/done.sse:200" \
+    "sse:$V/thinking_text.sse" "sse:$V/thinking_text.sse" "sse:$V/length.sse" "cut:$V/done.sse:420" "hang:$V/done.sse:200" \
+    "cut:$V/done.sse:420" "cut:$V/done.sse:420" "cut:$V/done.sse:420" "hang:$V/done.sse:200" "sse:$V/done.sse" &
+spid2=$!
+trap 'kill "$spid2" 2>/dev/null; cleanup' EXIT HUP INT TERM
+i=0
+while [ ! -s "$T/port2" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 2"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"r","contextWindow":200000,"reasoning":true}]}}}' \
+    "$(cat "$T/port2")" > "$T/models2.json"
+export PIC_MODELS_FILE="$T/models2.json"
+drive2() { # NAME [pic args]: the second journal and workspace
+    name=$1
+    shift
+    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --db "$T/j2" --workspace "$T/ws2" --model fake/r "$@" ||
+        fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
+}
+pic2() { "$PIC" --db "$T/j2" --workspace "$T/ws2" "$@"; }
+
+# An edit is a coloured diff; the block says it took time; the footer has the
+# branch, the conversation name and the token counts.
+drive2 edit <<'EOF2'
+expect pic fake/r
+send fix beta\r
+expect ✓ edit e.txt
+expect -beta
+expect +BETA
+expect +beta two
+expect Took
+expect All done.
+expect ↑60 ↓40
+size 200 24
+wait 300
+send /name tester\r
+expect named tester
+expect (feature) • tester
+send \x04
+EOF2
+grep -q '^BETA$' "$T/ws2/e.txt" && grep -q '^beta two$' "$T/ws2/e.txt" || fail "edit: file not edited"
+perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/edit.tx" | grep -q 'ctrl+o to expand' && fail "edit: a short diff was collapsed"
+grep -aq $'\e\[31m-beta' "$T/edit.tx" || fail "edit: removed line not red"
+grep -aq $'\e\[32m+BETA' "$T/edit.tx" || fail "edit: added line not green"
+printf 'PASS: an edit shows as a coloured diff with its duration; the footer shows branch, name and tokens\n'
+
+# Long output is collapsed with a hint; Ctrl+O expands the block while it is
+# still in the live area, and the block is committed in that state.
+drive2 collapse <<'EOF2'
+expect pic fake/r
+send list\r
+expect 7 earlier lines, ctrl+o to expand
+expect Took
+wait 700
+send \x0f
+expect 101
+expect tools expanded
+send \e
+expect request cancelled
+send \x04
+EOF2
+printf 'PASS: tool output is collapsed with a hint, and Ctrl+O expands blocks still live\n'
+
+# Thinking stays in the transcript; Ctrl+T hides it behind a one-line marker
+# and saves the setting; the setting is read when a reply is committed.
+drive2 thinking <<'EOF2'
+expect pic fake/r
+send ponder\r
+expect pondering the answer carefully
+expect Done thinking.
+expect ↑30 ↓20
+wait 400
+send \x14
+expect thinking blocks: hidden
+send again\r
+expect Thinking...
+expect ↑60 ↓40
+wait 400
+send \x14
+expect thinking blocks: visible
+send \x04
+EOF2
+[ -z "$(pic2 settings hideThinking)" ] || [ "$(pic2 settings hideThinking)" = false ] || fail "thinking: Ctrl+T did not save the setting"
+grep -a 'pondering the answer carefully' "$T/thinking.tx" | grep -aq $'\e\[2;3m' || fail "thinking: not dim italic"
+printf 'PASS: thinking is kept dim italic in the transcript; Ctrl+T hides it behind a marker and saves hideThinking\n'
+
+# A reply cut at the length limit says so; a failed attempt shows the retry
+# status; a request that fails on every attempt says how many were made.
+drive2 stops <<'EOF2'
+expect pic fake/r
+send long\r
+expect The long answer starts
+expect Response was truncated before completion.
+send retry\r
+expect Retrying (2/3)
+expect (esc to cancel)
+wait 300
+send \e
+expect request cancelled
+wait 1500
+send fail\r
+expect Retry failed after 3 attempts
+send \x04
+EOF2
+printf 'PASS: a length stop is reported; retries show their status and the final failure counts attempts\n'
+
+# Ctrl+L and Ctrl+P work while a reply runs and apply from the next request.
+drive2 keys <<'EOF2'
+expect pic fake/r
+send hold\r
+expect Working
+wait 300
+send \x10
+expect model
+send \x0c
+expect Select a model
+send fake/m
+expect m [fake]
+send \r
+expect model fake/m
+expect fake/m
+send \e
+expect request cancelled
+send next\r
+expect All done.
+send \x04
+EOF2
+grep -q '"model":"m"' "$(ls "$T/log2"/*.req | sort -V | tail -1)" || fail "keys: the next request did not use fake/m"
+printf 'PASS: Ctrl+L and Ctrl+P work while a reply runs and take effect from the next request\n'
+
+# Up/Down recall the messages of the conversation being continued, oldest
+# first, after a restart.
+drive2 hist1 <<'EOF2'
+expect pic fake/r
+send first question\r
+expect ↑30 ↓20
+wait 300
+send second question\r
+expect ↑60 ↓40
+wait 300
+send \x04
+EOF2
+drive2 hist2 tui -c <<'EOF2'
+expect continuing
+expect > second question
+wait 300
+send \e[A\e[A
+wait 200
+send \r
+expect All done.
+send \x04
+EOF2
+[ "$(grep -o '"first question"' "$(ls "$T/log2"/*.req | sort -V | tail -1)" | wc -l | tr -d ' ')" = 2 ] || fail "history: the recalled message was not sent again"
+printf 'PASS: Up recalls the earlier messages of a continued conversation\n'

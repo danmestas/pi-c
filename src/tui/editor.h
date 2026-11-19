@@ -35,6 +35,9 @@ int tui_editor_key(tui_editor *e, const tui_key *k);
  * empty and the text is added to the history (no repeat of the last entry,
  * at most 200 entries). */
 char *tui_editor_take(tui_editor *e);
+/* Adds an entry to the history as if it had been submitted (no repeat of
+ * the last entry): the way a resumed conversation's messages are recalled. */
+void tui_editor_history_add(tui_editor *e, const char *text);
 int tui_editor_empty(const tui_editor *e);
 void tui_editor_clear(tui_editor *e);
 /* Replaces the text (e.g. queued messages restored), cursor at the end. */
