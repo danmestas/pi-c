@@ -19,6 +19,7 @@ struct tui_keys {
     tui_key *q; /* decoded keys waiting for tui_keys_next */
     size_t q_head, q_n, q_cap;
     int in_paste;
+    int stale; /* consecutive flushes that found the same incomplete input */
     char *paste; /* paste content so far */
     size_t paste_n, paste_cap;
 };
@@ -175,14 +176,18 @@ static void on_ctrl(tui_keys *k, unsigned char c)
 /* Finishes a bracketed paste: CRLF and CR become LF. */
 static void paste_done(tui_keys *k)
 {
-    char *out = malloc(k->paste_n + 1);
+    /* Always leave paste mode, even when the paste has to be dropped. */
+    k->in_paste = 0;
+    size_t len = k->paste_n;
+    k->paste_n = 0;
+    char *out = malloc(len + 1);
     if (!out)
         return;
     size_t o = 0;
-    for (size_t i = 0; i < k->paste_n; i++) {
+    for (size_t i = 0; i < len; i++) {
         if (k->paste[i] == '\r') {
             out[o++] = '\n';
-            if (i + 1 < k->paste_n && k->paste[i + 1] == '\n')
+            if (i + 1 < len && k->paste[i + 1] == '\n')
                 i++;
         } else {
             out[o++] = k->paste[i];
@@ -196,8 +201,6 @@ static void paste_done(tui_keys *k)
     }
     e->paste = out;
     e->paste_len = o;
-    k->in_paste = 0;
-    k->paste_n = 0;
 }
 
 /* Decodes what it can from k->in; leaves an incomplete tail at the front. */
@@ -300,6 +303,7 @@ static void decode(tui_keys *k)
 
 void tui_keys_feed(tui_keys *k, const char *buf, size_t n)
 {
+    k->stale = 0;
     if (bytes_add(&k->in, &k->in_n, &k->in_cap, buf, n) == 0)
         decode(k);
 }
@@ -322,9 +326,14 @@ void tui_keys_flush(tui_keys *k)
 {
     if (k->in_paste)
         return; /* the paste end is still to come */
-    if (k->in_n == 1 && k->in[0] == 0x1b)
+    if (k->in_n == 1 && k->in[0] == 0x1b) {
         emit(k, TUI_KEY_ESC);
-    k->in_n = 0;
+        k->in_n = 0;
+        k->stale = 0;
+    } else if (k->in_n > 0 && ++k->stale >= 3) {
+        k->in_n = 0; /* an unfinished sequence that never completed */
+        k->stale = 0;
+    }
 }
 
 /* ---- raw mode ---------------------------------------------------------- */

@@ -209,6 +209,15 @@ static void test_wrap(void)
     wrap_check("wrap sgr two styles", "\x1b[1m\x1b[31mab cd", 2, 2,
                "\x1b[1m\x1b[31mab\x1b[0m", "\x1b[1m\x1b[31mcd");
     pass("wrap sgr");
+
+    wrap_check("wrap drops non-SGR csi", "a\x1b[2Jb\x1b[?25lc", 10, 1, "abc");
+    wrap_check("wrap drops osc", "a\x1b]0;title\ab\x1b]8;;u\x1b\\c", 10, 1, "abc");
+    wrap_check("wrap drops ESC x", "a\x1b" "7b", 10, 1, "ab");
+    wrap_check("wrap drops C0 controls", "a\rb\bc\ad\x01" "e\x7f", 10, 1, "abcde");
+    wrap_check("wrap drops C1 controls", "a\xC2\x85" "b\xC2\x9F", 10, 1, "ab");
+    wrap_check("wrap keeps sgr among dropped", "\x1b[1ma\x1b[Kb", 10, 1, "\x1b[1mab");
+    check_int("fit stops at newline", (long)tui_fit("ab\ncd", 5, 10), 2);
+    pass("wrap sanitizes");
 }
 
 /* ---- key decoder ------------------------------------------------------- */
@@ -353,10 +362,24 @@ static void test_decoder(void)
 
         tui_keys_feed(k, "\x1b[", 2);
         check_int("unfinished csi waiting", tui_keys_waiting(k), 1);
-        tui_keys_flush(k);
+        for (int i = 0; i < 2; i++) {
+            tui_keys_flush(k);
+            check_int("unfinished csi kept through flush", tui_keys_waiting(k), 1);
+        }
+        tui_keys_feed(k, "A", 1);
         drain(k, got, sizeof got);
-        check_str("unfinished csi dropped", got, "");
+        check_str("late rest completes the csi", got, "UP");
+        tui_keys_feed(k, "\x1b[", 2);
+        for (int i = 0; i < 3; i++)
+            tui_keys_flush(k);
+        drain(k, got, sizeof got);
+        check_str("unfinished csi dropped after 3 flushes", got, "");
         check_int("unfinished csi done", tui_keys_waiting(k), 0);
+        tui_keys_feed(k, "\xE4\xB8", 2);
+        tui_keys_flush(k);
+        tui_keys_feed(k, "\xAD", 1);
+        drain(k, got, sizeof got);
+        check_str("utf8 split across a flush", got, "CHAR:\xE4\xB8\xAD");
 
         tui_keys_feed(k, "\x1b", 1);
         tui_keys_feed(k, "[A", 2);
@@ -458,6 +481,16 @@ static void test_render(void)
                   SYNC_ON HIDE "\x1b[2A" "\r\x1b[J" "l7\r\nl8\r\nl9" "\r\x1b[2G" SHOW SYNC_OFF);
     tui_render_draw(r, many, 10, -1, 0, 4);
     render_expect("hidden cursor stays hidden", SYNC_ON HIDE SYNC_OFF);
+
+    tui_render_draw(r, aXc, 3, 2, 1, 24);
+    render_expect("redraw after clip", SYNC_ON HIDE "\x1b[2A" "\r\x1b[J" "a\r\nX\r\nc" "\r\x1b[2G" SHOW SYNC_OFF);
+    tui_render_invalidate(r);
+    tui_render_commit(r, done, 1);
+    render_expect("commit while invalid does not redraw old lines",
+                  SYNC_ON HIDE "\x1b[2A" "\r\x1b[J" "done\r\n" SHOW SYNC_OFF);
+    tui_render_draw(r, aXc, 3, 2, 1, 24);
+    render_expect("draw after invalid commit rewrites fully",
+                  SYNC_ON HIDE "a\r\nX\r\nc" "\r\x1b[2G" SHOW SYNC_OFF);
 
     tui_render_finish(r);
     render_expect("finish", "\r\n" SHOW);

@@ -16,9 +16,9 @@ trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/ws" "$T/log" "$T/home"
 export HOME="$T/home" ANTHROPIC_API_KEY=pic-tui-test-key PIC_MODELS_FILE="$T/models.json"
-# 1 text, 2 tool call, 3 text, 4 hang (cancelled), then text
+# 1 text, 2 tool call, 3 text, 4 hang (cancelled), 5 hang (quit), then text
 "$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/thinking_tool.sse" "sse:$S/text.sse" "hang:$S/text.sse:200" \
-    "sse:$S/text.sse" &
+    "hang:$S/text.sse:200" "sse:$S/text.sse" &
 spid=$!
 i=0
 while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server"; sleep 0.05; done
@@ -78,3 +78,19 @@ expect > write it
 send \x04
 EOF
 printf 'PASS: pic tui -c shows the history; /resume picks a conversation\n'
+
+# Quitting while a request is stuck: Ctrl-C twice leaves promptly, the
+# request is cancelled and the journal is whole.
+drive quit <<'EOF2'
+expect pic fake/m
+send stuck\r
+expect Working
+wait 300
+send \x03
+wait 100
+send \x03
+expect pic: conversation
+EOF2
+"$PIC" --db "$T/j" --workspace "$T/ws" log | grep -q '(request cancelled)' || fail "quit: request not cancelled"
+"$PIC" --db "$T/j" --workspace "$T/ws" check > /dev/null || fail "quit: integrity"
+printf 'PASS: quitting during a stuck request cancels it and exits\n'

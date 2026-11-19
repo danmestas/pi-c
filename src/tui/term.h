@@ -42,7 +42,9 @@ void tui_keys_feed(tui_keys *k, const char *buf, size_t n);
 int tui_keys_next(tui_keys *k, tui_key *out);
 /* A lone ESC (or an unfinished sequence) is waiting for more bytes; the
  * caller waits ~50 ms for more input, then calls tui_keys_flush, which
- * turns a lone ESC into TUI_KEY_ESC (and drops an unfinished sequence). */
+ * turns a lone ESC into TUI_KEY_ESC. An unfinished CSI/SS3 or UTF-8
+ * sequence stays pending (a slow link may deliver the rest later) and is
+ * dropped only after 3 consecutive flushes with no new input. */
 int tui_keys_waiting(const tui_keys *k);
 void tui_keys_flush(tui_keys *k);
 

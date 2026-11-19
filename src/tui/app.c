@@ -90,7 +90,10 @@ typedef struct {
     int working, interrupted, seen_end;
     text stream;          /* assistant text being streamed */
     text thinking;        /* its thinking, shown dimmed while it streams */
-    size_t stream_done;   /* wrapped stream lines already committed */
+    size_t stream_off;    /* bytes of it already committed: always whole lines */
+    int stream_fence;     /* inside a ``` block at stream_off */
+    long stop_at;         /* the request was interrupted at this time (ms), 0: not */
+    int stop_level;       /* signals sent so far: 1 SIGINT, 2 SIGTERM, 3 SIGKILL */
     char status[256];     /* retry / compaction notices */
     char tool[512];       /* the running tool call's header */
     int spin;
@@ -107,7 +110,14 @@ typedef struct {
 } app;
 
 static volatile sig_atomic_t resized;
+static volatile pid_t child_pid; /* the running request, for on_stop */
 static int wake_pipe[2] = {-1, -1};
+
+static long now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
 
 static void on_winch(int sig) {
     (void)sig;
@@ -118,7 +128,13 @@ static void on_winch(int sig) {
     }
 }
 
+/* Terminated, hung up or crashed: the terminal is put back, and a running
+ * request is cancelled (pic finishes the cancel on its own; it ignores a
+ * reader that went away). */
 static void on_stop(int sig) {
+    if (child_pid > 0) {
+        (void)kill(child_pid, SIGINT);
+    }
     tui_term_restore();
     (void)signal(sig, SIG_DFL);
     (void)raise(sig);
@@ -242,10 +258,10 @@ static void md_line(const char *line, int *fence, text *out) {
     }
 }
 
-/* The streamed reply as styled, wrapped lines. */
+/* The uncommitted part of the streamed reply as styled, wrapped lines. */
 static void stream_lines(app *a, tui_lines *out) {
-    int fence = 0;
-    const char *s = a->stream.buf ? a->stream.buf : "";
+    int fence = a->stream_fence;
+    const char *s = a->stream.buf ? a->stream.buf + a->stream_off : "";
     size_t cols = a->cols > 1 ? (size_t)a->cols : 1;
     while (*s) {
         size_t n = strcspn(s, "\n");
@@ -267,20 +283,40 @@ static void stream_lines(app *a, tui_lines *out) {
     }
 }
 
+/* Commits the first uncommitted logical line of the reply (a finished one:
+ * it ends in a newline). 0 when there is none yet. */
+static int commit_head_line(app *a) {
+    const char *s = a->stream.buf ? a->stream.buf + a->stream_off : "", *nl = strchr(s, '\n');
+    char *line;
+    text styled = {NULL, 0, 0};
+    tui_lines l = {NULL, 0, 0};
+    if (!nl) {
+        return 0;
+    }
+    line = strndup(s, (size_t)(nl - s));
+    if (line) {
+        md_line(line, &a->stream_fence, &styled);
+        (void)tui_wrap(styled.buf ? styled.buf : "", styled.len, a->cols > 1 ? (size_t)a->cols : 1, &l);
+        commit_lines(a, &l);
+    }
+    free(line);
+    free(styled.buf);
+    a->stream_off += (size_t)(nl - s) + 1;
+    return 1;
+}
+
 /* Commits what is left of the streamed reply and starts the next one. */
 static void commit_stream(app *a) {
-    tui_lines l = {NULL, 0, 0}, rest = {NULL, 0, 0};
+    tui_lines l = {NULL, 0, 0};
     stream_lines(a, &l);
-    for (size_t i = a->stream_done; i < l.n; i++) {
-        (void)tui_lines_add(&rest, l.lines[i], strlen(l.lines[i]));
-    }
-    if (rest.n) {
-        commit_lines(a, &rest);
+    if (l.n) {
+        commit_lines(a, &l);
     }
     tui_lines_clear(&l);
     text_clear(&a->stream);
     text_clear(&a->thinking);
-    a->stream_done = 0;
+    a->stream_off = 0;
+    a->stream_fence = 0;
 }
 
 /* ---- the live area ---------------------------------------------------- */
@@ -346,7 +382,7 @@ static void draw(app *a) {
         }
     }
     /* footer: where, which conversation; tokens, context, model */
-    if (home && *home && strncmp(ws, home, strlen(home)) == 0) {
+    if (home && *home && strncmp(ws, home, strlen(home)) == 0 && (ws[strlen(home)] == '/' || !ws[strlen(home)])) {
         (void)snprintf(line, sizeof line, "~%s  %s", ws + strlen(home),
                        a->name[0] ? a->name : a->conversation[0] ? a->conversation : "new conversation");
     } else {
@@ -366,27 +402,25 @@ static void draw(app *a) {
                        a->expand_tools ? "  (tool output expanded)" : "");
     }
     add_fit(&tail, DIM, line, a->cols);
-    /* Above: the reply being written; lines that no longer fit go to the
-     * scrollback for good (only the last wrapped line can still change). */
+    /* Above: the reply being written. When it no longer fits, its finished
+     * lines (ending in a newline) go to the scrollback for good. */
     budget = a->rows - 1 - (int)tail.n - 1;
+    if (budget < 2) {
+        budget = 2;
+    }
     if (a->stream.len || a->thinking.len || a->tool[0]) {
         tui_lines s = {NULL, 0, 0};
         if (a->stream.len) {
             stream_lines(a, &s);
+            while ((int)s.n > budget && commit_head_line(a)) {
+                tui_lines_clear(&s);
+                stream_lines(a, &s);
+            }
         } else if (a->thinking.len) {
             const char *t = a->thinking.buf, *last = strrchr(t, '\n');
             add_fit(&s, DIM, last && last[1] ? last + 1 : t, a->cols);
         }
-        if (a->stream.len && s.n > a->stream_done + 1 && (int)(s.n - a->stream_done) > (budget > 2 ? budget : 2)) {
-            size_t keep = budget > 2 ? (size_t)budget : 2, upto = s.n - keep;
-            tui_lines c = {NULL, 0, 0};
-            for (size_t i = a->stream_done; i < upto; i++) {
-                (void)tui_lines_add(&c, s.lines[i], strlen(s.lines[i]));
-            }
-            commit_lines(a, &c);
-            a->stream_done = upto;
-        }
-        for (size_t i = a->stream.len ? a->stream_done : 0; i < s.n; i++) {
+        for (size_t i = 0; i < s.n; i++) {
             (void)tui_lines_add(&live, s.lines[i], strlen(s.lines[i]));
         }
         tui_lines_clear(&s);
@@ -434,12 +468,23 @@ static int spawn(app *a, child *c, const char *const *args) {
     argv[n] = NULL;
     memset(c, 0, sizeof *c);
     c->out = c->err = -1;
-    if (pipe(out) != 0 || pipe(err) != 0) {
+    if (pipe(out) != 0) {
         return -1;
     }
+    if (pipe(err) != 0) {
+        close(out[0]);
+        close(out[1]);
+        return -1;
+    }
+    /* Our ends must not leak into later children. */
+    (void)fcntl(out[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(err[0], F_SETFD, FD_CLOEXEC);
     c->pid = fork();
     if (c->pid == 0) {
         int null = open("/dev/null", O_RDONLY);
+        /* Its own session: no controlling terminal, so nothing it runs can
+         * read the keyboard from under the interface. */
+        (void)setsid();
         if (null >= 0) {
             (void)dup2(null, STDIN_FILENO);
         }
@@ -535,6 +580,7 @@ static void start_request(app *a, const char *msg) {
         notice(a, RED, "pic: could not start the request: %s", strerror(errno));
         return;
     }
+    child_pid = a->run.pid;
     a->working = 1;
     a->interrupted = a->seen_end = 0;
     a->status[0] = a->tool[0] = '\0';
@@ -606,10 +652,15 @@ static void on_event(app *a, const char *ev) {
         if (role && strcmp(role, "assistant") == 0) {
             if (stop && strcmp(stop, "error") == 0) {
                 char *err = jget(a, ev, "$.message.errorMessage");
-                /* The partial reply was only ever in the live area: drop it. */
+                /* The partial reply is dropped. A long one may have had finished
+                 * lines committed already; say so rather than leave them unexplained. */
+                if (a->stream_off > 0) {
+                    notice(a, YELLOW, "(the reply above was cut off; it is requested again)");
+                }
                 text_clear(&a->stream);
                 text_clear(&a->thinking);
-                a->stream_done = 0;
+                a->stream_off = 0;
+                a->stream_fence = 0;
                 (void)snprintf(a->status, sizeof a->status, "reply failed: %s", err ? err : "error");
                 free(err);
             } else {
@@ -689,13 +740,49 @@ static void pump(app *a) {
         a->run.outbuf.len -= used;
         s[a->run.outbuf.len] = '\0';
     }
-    if (done) {
+    /* Settled when the child has exited (not at end of output: a command it
+     * started in the background may hold the pipes open). Then read what is
+     * left and stop listening. */
+    {
         int status = 0;
-        while (waitpid(a->run.pid, &status, 0) < 0 && errno == EINTR) {
+        pid_t w = waitpid(a->run.pid, &status, WNOHANG);
+        (void)done;
+        if (w != a->run.pid) {
+            if (a->stop_at && now_ms() - a->stop_at > 3000 * a->stop_level && a->stop_level < 3) {
+                /* Not stopping on SIGINT: SIGTERM, then SIGKILL (the journal recovers). */
+                a->stop_level++;
+                (void)kill(a->run.pid, a->stop_level == 2 ? SIGTERM : SIGKILL);
+            }
+            return;
         }
+        (void)drain(&a->run);
+        if (a->run.outbuf.len) {
+            (void)text_add(&a->run.outbuf, "\n", 1);
+            for (char *line = a->run.outbuf.buf, *nl; line && *line; line = nl + 1) {
+                nl = strchr(line, '\n');
+                *nl = '\0';
+                on_event(a, line);
+            }
+        }
+        if (a->run.out >= 0) {
+            close(a->run.out);
+        }
+        if (a->run.err >= 0) {
+            close(a->run.err);
+        }
+        child_pid = 0;
+        a->stop_at = 0;
+        a->stop_level = 0;
         commit_stream(a);
-        if (!a->seen_end && a->run.errbuf.len) {
-            notice(a, RED, "%s", a->run.errbuf.buf);
+        if (!a->seen_end) {
+            if (a->run.errbuf.len) {
+                notice(a, RED, "%s", a->run.errbuf.buf);
+            }
+            if (WIFSIGNALED(status)) {
+                notice(a, RED, "the request stopped (signal %d)", WTERMSIG(status));
+            } else if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+                notice(a, RED, "the request failed (exit %d)", WEXITSTATUS(status));
+            }
         }
         free(a->run.outbuf.buf);
         free(a->run.errbuf.buf);
@@ -786,7 +873,7 @@ static void open_picker(app *a) {
                 a->pick_rows = rows;
             }
             if (id && ids && rows) {
-                (void)snprintf(row, sizeof row, "%s  %-16s %lld requests  %.60s", id, name ? name : "-",
+                (void)snprintf(row, sizeof row, "%s  %-16s %lld requests  %s", id, name ? name : "-",
                                jnum(a, line, "$.requests"), first ? first : "");
                 for (char *c = row; *c; c++) {
                     *c = *c == '\n' ? ' ' : *c;
@@ -952,7 +1039,12 @@ static void on_key(app *a, tui_key *k) {
     case TUI_KEY_ESC:
         if (a->working && !a->interrupted) {
             a->interrupted = 1;
+            a->stop_at = now_ms();
+            a->stop_level = 1;
             (void)kill(a->run.pid, SIGINT);
+        } else if (a->working && a->stop_level < 3) { /* Esc again: stop it harder */
+            a->stop_level++;
+            (void)kill(a->run.pid, a->stop_level == 2 ? SIGTERM : SIGKILL);
         }
         if (a->nqueue) { /* queued messages come back to the editor, as Pi does */
             text t = {NULL, 0, 0};
@@ -1007,6 +1099,12 @@ int pic_tui_main(const pic_tui_options *o) {
         goto done;
     }
     (void)fcntl(wake_pipe[0], F_SETFL, fcntl(wake_pipe[0], F_GETFL) | O_NONBLOCK);
+    (void)fcntl(wake_pipe[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(wake_pipe[1], F_SETFD, FD_CLOEXEC);
+    (void)atexit(tui_term_restore);
+    (void)signal(SIGSEGV, on_stop);
+    (void)signal(SIGABRT, on_stop);
+    (void)signal(SIGBUS, on_stop);
     (void)signal(SIGWINCH, on_winch);
     (void)signal(SIGTERM, on_stop);
     (void)signal(SIGHUP, on_stop);
@@ -1090,13 +1188,20 @@ int pic_tui_main(const pic_tui_options *o) {
             pump(&a);
         }
     }
-    if (a.working && a.run.pid > 0) { /* quitting mid-reply: cancel it cleanly */
+    if (a.working && a.run.pid > 0) { /* quitting mid-reply: cancel it, firmly if it must be */
+        long t0 = now_ms();
+        int level = 1;
         (void)kill(a.run.pid, SIGINT);
-        while (!drain(&a.run)) {
+        while (waitpid(a.run.pid, NULL, WNOHANG) == 0) {
             struct pollfd p[2] = {{a.run.out, POLLIN, 0}, {a.run.err, POLLIN, 0}};
             (void)poll(p, 2, 100);
+            (void)drain(&a.run);
+            if (now_ms() - t0 > 3000 * level && level < 3) {
+                level++;
+                (void)kill(a.run.pid, level == 2 ? SIGTERM : SIGKILL);
+            }
         }
-        (void)waitpid(a.run.pid, NULL, 0);
+        child_pid = 0;
         free(a.run.outbuf.buf);
         free(a.run.errbuf.buf);
     }

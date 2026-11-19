@@ -22,7 +22,7 @@ int tui_cp_width(uint32_t cp);
 size_t tui_width(const char *s, size_t len);
 
 /* The longest prefix of s[0..len) (in bytes) that fits in cols columns,
- * never splitting a code point or an escape sequence. */
+ * never splitting a code point or an escape sequence; it stops before a "\n". */
 size_t tui_fit(const char *s, size_t len, size_t cols);
 
 /* A growable list of malloc'd, NUL-terminated lines. */
@@ -38,6 +38,9 @@ void tui_lines_clear(tui_lines *l);                          /* frees the lines,
  * than cols. Tabs become 4 spaces. Trailing spaces at a break are dropped.
  * SGR state (ESC [ ... m) carries across breaks: a broken line ends with
  * ESC [0m when a style is active and the next line starts by re-opening it.
+ * The output is sanitized: only SGR escapes are kept (every other CSI, OSC
+ * and ESC x sequence is dropped), as are the controls \r, \b, BEL and the
+ * other C0/C1 controls (U+0000-001F and U+007F-009F, except "\n" and tab).
  * Every produced line has tui_width(line) <= cols. 0 or -1 (out of memory). */
 int tui_wrap(const char *text, size_t len, size_t cols, tui_lines *out);
 

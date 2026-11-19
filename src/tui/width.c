@@ -151,6 +151,8 @@ size_t tui_fit(const char *s, size_t len, size_t cols)
     size_t w = 0, i = 0;
     while (i < len) {
         size_t n, cw;
+        if (s[i] == '\n')
+            break;
         if (s[i] == 0x1b) {
             n = esc_len(s + i, len - i), cw = 0;
         } else if (s[i] == '\t') {
@@ -338,11 +340,13 @@ int tui_wrap(const char *text, size_t len, size_t cols, tui_lines *out)
     while (i < len && rc == 0) {
         unsigned char c = (unsigned char)text[i];
         if (c == 0x1b) {
+            /* Only SGR (ESC [ params m) is kept; any other escape is dropped. */
             size_t n = esc_len(text + i, len - i);
-            if (n >= 3 && text[i + 1] == '[' && text[i + n - 1] == 'm')
+            if (n >= 3 && text[i + 1] == '[' && text[i + n - 1] == 'm') {
                 rc = sgr_update(&w, text + i, n);
-            if (rc == 0)
-                rc = buf_add(&w.cur, text + i, n);
+                if (rc == 0)
+                    rc = buf_add(&w.cur, text + i, n);
+            }
             i += n;
         } else if (c == '\n') {
             rc = emit(&w, w.cur.p, w.cur.n, &w.sgr);
@@ -355,9 +359,15 @@ int tui_wrap(const char *text, size_t len, size_t cols, tui_lines *out)
             for (int k = 0; k < (c == '\t' ? 4 : 1) && rc == 0; k++)
                 rc = add_space(&w);
             i++;
+        } else if (c < 0x20 || c == 0x7f) {
+            i++; /* other C0 controls would corrupt the screen */
         } else {
             uint32_t cp;
             size_t n = tui_utf8_decode(text + i, len - i, &cp);
+            if (cp >= 0x80 && cp <= 0x9F) { /* C1 controls */
+                i += n;
+                continue;
+            }
             rc = add_char(&w, text + i, n, (size_t)tui_cp_width(cp));
             i += n;
         }

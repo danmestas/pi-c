@@ -229,12 +229,19 @@ int tui_render_commit(tui_render *r, const char *const *lines, size_t n)
         out_str(r, lines[i]);
         out_str(r, "\r\n");
     }
+    if (r->invalid) {
+        /* The old lines were laid out for another width: leave them off
+         * screen; the next draw rewrites the live area from scratch. */
+        free_prev(r);
+        r->at_row = 0;
+        out_str(r, CURSOR_SHOW SYNC_OFF);
+        return out_flush(r);
+    }
     size_t end_row = 0;
     if (r->nprev > 0) {
         write_lines(r, (const char *const *)r->prev, 0, r->nprev);
         end_row = r->nprev - 1;
     }
-    r->invalid = 0;
     finish_frame(r, end_row);
     return out_flush(r);
 }
