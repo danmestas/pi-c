@@ -10,6 +10,7 @@ FAULTS=yes # --no-faults: skip cases that need crash hooks (the release build ha
 STREAMS=$(cd "$(dirname "$0")/streams" && pwd)
 CHAT=$(cd "$(dirname "$0")/chat-streams" && pwd)
 RESP=$(cd "$(dirname "$0")/responses-streams" && pwd)
+GEM=$(cd "$(dirname "$0")/gemini-streams" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-provider.XXXXXX")
 spid=
 cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null; rm -rf -- "$T"; }
@@ -30,7 +31,7 @@ mkdir "$T/home"
 export HOME="$T/home" PIC_MODEL_CATALOG=offline
 SENTINEL="pic-sentinel-key-$$-7f3a9c"
 export DEEPSEEK_API_KEY="pic-sentinel-key-$$-7f3a9c"
-export ANTHROPIC_API_KEY="$SENTINEL" OPENROUTER_API_KEY="$SENTINEL" OPENAI_API_KEY="$SENTINEL"
+export ANTHROPIC_API_KEY="$SENTINEL" OPENROUTER_API_KEY="$SENTINEL" OPENAI_API_KEY="$SENTINEL" GEMINI_API_KEY="$SENTINEL"
 
 serve() { # serve NAME SPEC...: start a fake server for the next case
     [ -n "$spid" ] && kill "$spid" 2>/dev/null && wait "$spid" 2>/dev/null || true
@@ -349,6 +350,94 @@ if [ "$FAULTS" = yes ]; then
     printf 'PASS: a conversation moves between Anthropic and Responses both ways\n'
 fi
 
+# ---- Gemini (google-generative-ai)
+gem() { pic run --model "google/${1:-test-model}" --api-url "$URL" 2>> "$T/stderr"; }
+
+case_ gem-text "sse:$GEM/thinking_text.sse"
+gem > "$T/out" || fail "gemini text: run failed"
+[ "$(status)" = answered ] || fail "gemini text: $(status)"
+req="$LOG/1.req"
+grep -q "^x-goog-api-key: $SENTINEL" "$req" || fail "gemini text: key header"
+if grep -qi "^Authorization\|^x-api-key" "$req"; then fail "gemini text: wrong auth header"; fi
+grep -q '"systemInstruction":{"parts":\[{"text":"You are a coding assistant' "$req" || fail "gemini text: system instruction"
+grep -q '"contents":\[{"role":"user","parts":\[{"text":"make notes"}\]}\]' "$req" || fail "gemini text: user content"
+grep -q '"tools":\[{"functionDeclarations":\[{"name":"read","description":.*"parametersJsonSchema":{"type":"object"' "$req" ||
+    fail "gemini text: function declarations"
+grep -q '"generationConfig":{"maxOutputTokens":16384}' "$req" || fail "gemini text: generationConfig"
+pic dump | grep -q 'answer | \[{"type":"thinking","thinking":"\*\*Plan\*\*\\nCheck the file.","signature":"c2lnLXRob3VnaHQ="}' ||
+    fail "gemini text: neutral thinking"
+printf 'PASS: gemini: text answer and request shape\n'
+
+# Tool calls: thought parts and signatures go back to the model that made
+# them; results are functionResponse parts of one user turn, named by tool.
+case_ gem-tools "sse:$GEM/agent_tools.sse" "sse:$GEM/text.sse"
+gem gemini-2.5-flash || fail "gemini tools: run failed"
+[ "$(cat "$WS/notes.txt")" = hi ] || fail "gemini tools: call did not run"
+grep -q '"thinkingConfig":{"includeThoughts":true,"thinkingBudget":8192}' "$LOG/1.req" || fail "gemini tools: thinking not requested"
+grep -q '{"role":"model","parts":\[{"thought":true,"text":"Plan the write.","thoughtSignature":"c2lnLXRob3VnaDE="},{"functionCall":{"name":"write","args":{"path":"notes.txt","content":"hi"}},"thoughtSignature":"c2lnLWNhbGwx"},{"functionCall":{"name":"bash","args":{"command":"true"}}}\]}' "$LOG/2.req" ||
+    fail "gemini tools: parts not replayed with signatures"
+grep -q '{"role":"user","parts":\[{"functionResponse":{"name":"write","response":{"output":"Successfully wrote to notes.txt"}}},{"functionResponse":{"name":"bash"' "$LOG/2.req" ||
+    fail "gemini tools: results not one user turn named by tool"
+if grep -q '"id"' "$LOG/2.req"; then fail "gemini tools: ids sent to a model that takes none"; fi
+printf 'PASS: gemini: thoughts and signatures replayed, results grouped under the tool names\n'
+
+# Gemini 3 and later take ids on calls and responses, and a level not a budget.
+case_ gem-ids "sse:$GEM/agent_tools.sse" "sse:$GEM/text.sse"
+gem gemini-3-flash-preview || fail "gemini ids: run failed"
+grep -q '"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MEDIUM"}' "$LOG/1.req" || fail "gemini ids: thinking level"
+grep -q '"functionCall":{"name":"write","args":{"path":"notes.txt","content":"hi"},"id":"write_1"}' "$LOG/2.req" || fail "gemini ids: call id"
+grep -q '"functionResponse":{"name":"write","response":{"output":"Successfully wrote to notes.txt"},"id":"write_1"}' "$LOG/2.req" ||
+    fail "gemini ids: response id"
+printf 'PASS: gemini: ids and thinking level for Gemini 3\n'
+
+case_ gem-error "sse:$GEM/error.sse" "sse:$GEM/truncated.sse" "sse:$GEM/text.sse"
+gem || fail "gemini error: run failed"
+[ "$(status) $(failed_generations)" = "answered 2" ] || fail "gemini error: $(status) $(failed_generations)"
+pic dump | grep -q 'failed | stream failed: The model is overloaded' || fail "gemini error: message"
+pic dump | grep -q 'failed | stream failed: stream ended without a finish reason' || fail "gemini error: no finish reason"
+case_ gem-safety "sse:$GEM/safety.sse"
+if gem; then fail "gemini safety: succeeded"; fi
+pic dump | grep -q 'Provider stopped with: SAFETY' || fail "gemini safety: message"
+printf '{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}' > "$T/gem400.json"
+case_ gem-400 "status:400:$T/gem400.json"
+if gem; then fail "gemini 400: succeeded"; fi
+[ "$(status) $(failed_generations) $(requests)" = "failed 1 1" ] || fail "gemini 400: $(status) $(failed_generations) $(requests)"
+pic dump | grep -q 'error=HTTP 400: API key not valid' || fail "gemini 400: message"
+case_ gem-429 "status:429:$T/gem400.json" "sse:$GEM/text.sse"
+gem || fail "gemini 429: run failed"
+[ "$(status) $(requests)" = "answered 2" ] || fail "gemini 429: $(status) $(requests)"
+printf 'PASS: gemini: broken streams retried, a block or a bad key fails, 429 is retried\n'
+
+case_ gem-length "sse:$GEM/max_tokens.sse"
+gem || fail "gemini length: run failed"
+pic dump | grep -q 'length' || fail "gemini length: stop reason"
+printf 'PASS: gemini: MAX_TOKENS is a length stop\n'
+
+# Across providers, both ways: an Anthropic turn continued by Gemini, and a
+# Gemini turn continued by an Anthropic model.
+if [ "$FAULTS" = yes ]; then
+    case_ cross-a2g "sse:$STREAMS/thinking_tool.sse" "sse:$GEM/text.sse"
+    expect_crash after-result:1 run --model anthropic/model-a --api-url "$URL"
+    gem gemini-2.5-flash || fail "a2g: run failed"
+    [ "$(status)" = answered ] || { pic dump >&2; fail "a2g: $(status)"; }
+    if grep -q 'SIG-A\|Write it\|"thought"' "$LOG/2.req"; then fail "a2g: Anthropic thinking sent to Gemini"; fi
+    grep -q '{"role":"model","parts":\[{"functionCall":{"name":"write","args":{"path":"t.txt","content":"x"}}}\]}' "$LOG/2.req" ||
+        fail "a2g: call not rebuilt as a functionCall"
+    grep -q '{"role":"user","parts":\[{"functionResponse":{"name":"write","response":{"output":"Successfully wrote to t.txt"}}}\]}' "$LOG/2.req" ||
+        fail "a2g: result not a functionResponse"
+
+    case_ cross-g2a "sse:$GEM/agent_tools.sse" "sse:$STREAMS/text.sse"
+    expect_crash after-result:1 run --model google/gemini-2.5-flash --api-url "$URL"
+    pic run --model anthropic/model-x --api-url "$URL" 2>> "$T/stderr" || fail "g2a: run failed"
+    [ "$(status)" = answered ] || fail "g2a: $(status)"
+    if grep -q 'c2lnLXRob3VnaDE\|Plan the write\|thoughtSignature' "$LOG/2.req"; then fail "g2a: Gemini thinking sent to Anthropic"; fi
+    grep -q '{"type":"tool_use","id":"write_1","name":"write","input":{"path":"notes.txt","content":"hi"}},{"type":"tool_use","id":"bash_2"' "$LOG/2.req" ||
+        fail "g2a: calls not rebuilt for the Messages API"
+    grep -q '"tool_use_id":"write_1"' "$LOG/2.req" || fail "g2a: result id"
+    pic check > /dev/null || fail "gemini cross: integrity"
+    printf 'PASS: a conversation moves between Anthropic and Gemini both ways\n'
+fi
+
 # ---- Thinking levels (Pi's streamSimple and the adapters' thinking options)
 printf '{"providers":{"anthropic":{"modelOverrides":{"test-budget":{"reasoning":true,"maxTokens":100000}}},"openrouter":{"modelOverrides":{"test/reasoner":{"reasoning":true}}},"openai":{"modelOverrides":{"test-reasoner":{"reasoning":true}}}}}' > "$T/models.json"
 export PIC_MODELS_FILE="$T/models.json"
@@ -429,6 +518,24 @@ think resp-off "$RESP/reasoning_text.sse" openai/test-reasoner --thinking off
 has resp-off '"reasoning":{"effort":"none"}'
 lacks resp-off '"include"'
 printf 'PASS: thinking: responses send reasoning.effort\n'
+
+# Thinking levels (Pi's streamSimple and the Google adapter).
+think gem-budget-default "$GEM/text.sse" google/gemini-2.5-flash
+has gem-budget-default '"thinkingConfig":{"includeThoughts":true,"thinkingBudget":8192}'
+think gem-budget-high "$GEM/text.sse" google/gemini-2.5-pro --thinking high
+has gem-budget-high '"thinkingBudget":32768'
+think gem-budget-lite "$GEM/text.sse" google/gemini-2.5-flash-lite --thinking minimal
+has gem-budget-lite '"thinkingBudget":512'
+think gem-off "$GEM/text.sse" google/gemini-2.5-flash --thinking off
+has gem-off '"thinkingConfig":{"thinkingBudget":0}'
+lacks gem-off 'includeThoughts'
+think gem-level-low "$GEM/text.sse" google/gemini-3.1-pro-preview --thinking low
+has gem-level-low '"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"LOW"}'
+think gem-level-high "$GEM/text.sse" google/gemini-3-flash-preview --thinking high
+has gem-level-high '"thinkingLevel":"HIGH"'
+think gem-plain "$GEM/text.sse" google/test-model
+lacks gem-plain 'thinkingConfig'
+printf 'PASS: thinking: gemini sends a budget or a level as Pi does, off sends a zero budget\n'
 
 # Settings: the model's saved level, then the default, clamped to the model.
 mkdir -p "$HOME/.pic"

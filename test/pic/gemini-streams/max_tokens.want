@@ -1,0 +1,6 @@
+result: ok
+stop: length
+usage: {"input_tokens":9,"output_tokens":64000,"cache_read_input_tokens":0,"reasoning_tokens":0,"total_tokens":64009}
+id: resp-max
+native: [{"text":"A long answ"}]
+neutral: [{"type":"text","text":"A long answ"}]

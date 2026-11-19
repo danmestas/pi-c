@@ -37,7 +37,8 @@ static void sanitize(char *s) {
  *   anthropic-messages  [A-Za-z0-9_-], at most 64
  *   openai-completions  "call|item" ids become call_item; over 40 characters
  *                       becomes prefix_hash; OpenAI itself caps at 40
- *   openai-responses    [A-Za-z0-9_-], at most 64, no trailing '_' */
+ *   openai-responses    [A-Za-z0-9_-], at most 64, no trailing '_'
+ *   google-generative-ai [A-Za-z0-9_-], at most 64 (the default rule) */
 static void norm_id(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     const char *id = (const char *)sqlite3_value_text(argv[0]);
     const char *api = (const char *)sqlite3_value_text(argv[1]);

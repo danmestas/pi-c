@@ -32,6 +32,7 @@ static const provider_def providers[] = {
     {"nvidia", "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY", PIC_API_CHAT},
     {"moonshotai", "https://api.moonshot.ai/v1", "MOONSHOT_API_KEY", PIC_API_CHAT},
     {"zai", "https://api.z.ai/api/coding/paas/v4", "ZAI_API_KEY", PIC_API_CHAT},
+    {"google", "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY", PIC_API_GEMINI},
 };
 
 /* Models whose limits pic knows; everything else takes Pi's defaults
@@ -45,6 +46,9 @@ static const struct {
     {"anthropic", "claude-opus-5", 1000000, 128000, 1},     {"anthropic", "claude-sonnet-5-5", 1000000, 128000, 1},
     {"anthropic", "claude-sonnet-5", 1000000, 128000, 1},   {"anthropic", "claude-haiku-5-5", 1000000, 128000, 1},
     {"anthropic", "claude-haiku-4-5", 200000, 64000, 1},
+    {"google", "gemini-3.1-pro-preview", 1048576, 65536, 1}, {"google", "gemini-3-flash-preview", 1048576, 65536, 1},
+    {"google", "gemini-2.5-pro", 1048576, 65536, 1},         {"google", "gemini-2.5-flash", 1048576, 65536, 1},
+    {"google", "gemini-2.5-flash-lite", 1048576, 65536, 1},
 };
 
 const char *const pic_thinking_names[PIC_THINKING_LEVELS] = {"off", "minimal", "low", "medium", "high", "xhigh", "max"};
@@ -52,7 +56,10 @@ const char *const pic_thinking_names[PIC_THINKING_LEVELS] = {"off", "minimal", "
 static void copy(char *dst, size_t cap, const char *src) { (void)snprintf(dst, cap, "%s", src ? src : ""); }
 
 const char *pic_api_name(pic_api api) {
-    return api == PIC_API_ANTHROPIC ? "anthropic-messages" : api == PIC_API_CHAT ? "openai-completions" : "openai-responses";
+    return api == PIC_API_ANTHROPIC ? "anthropic-messages"
+           : api == PIC_API_CHAT    ? "openai-completions"
+           : api == PIC_API_GEMINI  ? "google-generative-ai"
+                                    : "openai-responses";
 }
 
 static int api_from_name(const char *s, pic_api *out) {
@@ -62,6 +69,8 @@ static int api_from_name(const char *s, pic_api *out) {
         *out = PIC_API_CHAT;
     } else if (strcmp(s, "openai-responses") == 0) {
         *out = PIC_API_RESPONSES;
+    } else if (strcmp(s, "google-generative-ai") == 0) {
+        *out = PIC_API_GEMINI;
     } else {
         return -1;
     }
@@ -69,6 +78,10 @@ static int api_from_name(const char *s, pic_api *out) {
 }
 
 void pic_model_url(const pic_model *m, char *out, size_t cap) {
+    if (m->api == PIC_API_GEMINI) {
+        (void)snprintf(out, cap, "%s/models/%s:streamGenerateContent?alt=sse", m->base_url, m->id);
+        return;
+    }
     (void)snprintf(out, cap, "%s%s", m->base_url,
                    m->api == PIC_API_ANTHROPIC ? "/v1/messages" : m->api == PIC_API_CHAT ? "/chat/completions" : "/responses");
 }
@@ -472,7 +485,7 @@ int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap
             int bad = api_from_name(s, &out->api) != 0;
             if (bad) {
                 (void)snprintf(err, errcap, "%s: api %s is not supported (anthropic-messages, openai-completions, "
-                                            "openai-responses)", path, s);
+                                            "openai-responses, google-generative-ai)", path, s);
             }
             free(s);
             if (bad) {
