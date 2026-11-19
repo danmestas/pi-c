@@ -22,7 +22,9 @@ printf '%s\n' "$out" | grep -qF 'entry 2 1 assistant | [{"type":"thinking","thin
     fail "reply not converted to the neutral form"
 printf '%s\n' "$out" | grep -q '^entry 4 1 answer | \[{"type":"text","text":"done"}\]$' || fail "answer"
 printf '%s\n' "$out" | grep -q '^generation 1 1.0.1 done stop=toolUse' || fail "stop reasons not renamed"
-[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 7 ] || fail "version not 7"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 8 ] || fail "version not 8"
+# Version 8 adds the queue of steering and follow-up messages, empty.
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_queued")" = 0 ] || fail "no empty pic_queued"
 # Times older journals never wrote come from the ask key (054 ms, leading zero kept).
 [ "$(sqlite3 "$DB" "SELECT group_concat(DISTINCT created_ms) FROM pic_entry WHERE submission_id = 1")" = 1795035064054 ] ||
     fail "entry times: $(sqlite3 "$DB" "SELECT group_concat(coalesce(created_ms, 'null')) FROM pic_entry")"

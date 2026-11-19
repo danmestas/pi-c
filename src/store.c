@@ -89,7 +89,22 @@ static const char schema_sql[] =
     "  error TEXT,"
     /* compaction: a summary request made before the reply of that turn */
     "  purpose TEXT NOT NULL DEFAULT 'reply' CHECK(purpose IN ('reply','compaction')),"
-    "  UNIQUE(submission_id, purpose, turn, attempt));";
+    "  UNIQUE(submission_id, purpose, turn, attempt));"
+    /* Steering and follow-up messages (Pi's steer and follow_up), journaled
+     * as they arrive. submission_id is the request that holds it (always an
+     * admitted one while queued); a delivered message became the user entry
+     * entry_seq of that request: after a turn's tool results (steer), or its
+     * first entries (the queue of the answered request before it). returned:
+     * its request failed or was cancelled, so it was never run. */
+    "CREATE TABLE IF NOT EXISTS pic_queued("
+    "  id INTEGER PRIMARY KEY,"
+    "  session_id TEXT NOT NULL,"
+    "  submission_id INTEGER NOT NULL,"
+    "  kind TEXT NOT NULL CHECK(kind IN ('steer','follow_up')),"
+    "  text TEXT NOT NULL,"
+    "  state TEXT NOT NULL CHECK(state IN ('queued','delivered','cleared','returned')),"
+    "  entry_seq INTEGER UNIQUE,"
+    "  created_ms INTEGER NOT NULL);";
 
 /* Links every new entry into its conversation: its parent is the session's
  * head, and the head moves to it. Run inside the inserting transaction, so
@@ -275,6 +290,10 @@ static int migrate_from_6(pic_store *s) {
            "UPDATE pic_meta SET value='7' WHERE key='schema_version'");
 }
 
+/* Version 7 had no queue of steering and follow-up messages; the schema
+ * above has just created it, empty. */
+static int migrate_from_7(pic_store *s) { return pic_exec(s, "UPDATE pic_meta SET value='8' WHERE key='schema_version'"); }
+
 /* Steps an older journal up to the current version, one version at a time. */
 static int migrate(pic_store *s) {
     for (;;) {
@@ -296,6 +315,8 @@ static int migrate(pic_store *s) {
             rc = migrate_from_5(s);
         } else if (strcmp(version, "6") == 0) {
             rc = migrate_from_6(s);
+        } else if (strcmp(version, "7") == 0) {
+            rc = migrate_from_7(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }
@@ -389,9 +410,25 @@ static const struct {
 } invariants[] = {
     {"entry sequence has gaps", "SELECT (SELECT count(*) FROM pic_entry) != coalesce((SELECT max(seq) FROM pic_entry), 0)"},
     {"entry without submission", "SELECT count(*) FROM pic_entry e WHERE NOT EXISTS (SELECT 1 FROM pic_submission s WHERE s.id=e.submission_id)"},
-    {"submission without exactly one first user entry",
-     "SELECT count(*) FROM pic_submission s WHERE (SELECT count(*) FROM pic_entry e WHERE e.submission_id=s.id AND e.kind='user') != 1"
-     " OR (SELECT kind FROM pic_entry e WHERE e.submission_id=s.id ORDER BY seq LIMIT 1) != 'user'"},
+    {"submission whose first entry is not its user entry",
+     "SELECT count(*) FROM pic_submission s WHERE coalesce((SELECT kind FROM pic_entry e WHERE e.submission_id=s.id ORDER BY seq LIMIT 1), '') != 'user'"},
+    /* A request's later user entries are steering or follow-ups delivered into it. */
+    {"user entry after the first that is not a delivered message",
+     "SELECT count(*) FROM pic_entry e WHERE e.kind='user' AND e.seq != (SELECT min(x.seq) FROM pic_entry x WHERE x.submission_id=e.submission_id)"
+     " AND NOT EXISTS (SELECT 1 FROM pic_queued q WHERE q.entry_seq=e.seq)"},
+    {"queued message without its session or request",
+     "SELECT count(*) FROM pic_queued q WHERE NOT EXISTS (SELECT 1 FROM pic_submission u WHERE u.id=q.submission_id AND u.session_id=q.session_id)"},
+    {"delivered message without its user entry, or another with one",
+     "SELECT count(*) FROM pic_queued q WHERE (q.state='delivered') != (q.entry_seq IS NOT NULL) OR (q.entry_seq IS NOT NULL AND NOT EXISTS"
+     " (SELECT 1 FROM pic_entry e JOIN pic_submission u ON u.id=e.submission_id WHERE e.seq=q.entry_seq AND e.kind='user'"
+     " AND e.body=q.text AND u.session_id=q.session_id))"},
+    {"queued message held by a finished request",
+     "SELECT count(*) FROM pic_queued q JOIN pic_submission u ON u.id=q.submission_id WHERE q.state='queued' AND u.status != 'admitted'"},
+    {"delivered message not in the request that holds it",
+     "SELECT count(*) FROM pic_queued q JOIN pic_entry e ON e.seq=q.entry_seq WHERE e.submission_id != q.submission_id"},
+    {"delivered message before a tool result of its turn",
+     "SELECT count(*) FROM pic_queued q JOIN pic_entry m ON m.seq=q.entry_seq JOIN pic_entry r ON r.submission_id=m.submission_id"
+     " AND r.kind='tool_result' AND r.seq > m.seq JOIN pic_effect f ON f.id=r.effect_id WHERE f.entry_seq < m.seq"},
     {"effect not owned by an assistant entry",
      "SELECT count(*) FROM pic_effect f WHERE NOT EXISTS (SELECT 1 FROM pic_entry e WHERE e.seq=f.entry_seq AND e.kind='assistant')"},
     {"effect ordinals not 0..n-1 per assistant entry",
@@ -405,7 +442,7 @@ static const struct {
      "SELECT count(*) FROM pic_entry e WHERE e.parent_seq IS NOT NULL AND (e.parent_seq >= e.seq OR NOT EXISTS"
      " (SELECT 1 FROM pic_entry p WHERE p.seq = e.parent_seq))"},
     {"a submission's entries are not one chain",
-     "SELECT count(*) FROM pic_entry e WHERE e.kind != 'user' AND e.parent_seq IS NOT"
+     "SELECT count(*) FROM pic_entry e WHERE e.seq != (SELECT min(x.seq) FROM pic_entry x WHERE x.submission_id=e.submission_id) AND e.parent_seq IS NOT"
      " (SELECT max(p.seq) FROM pic_entry p WHERE p.submission_id = e.submission_id AND p.seq < e.seq)"},
     {"more than one unfinished submission in a session",
      "SELECT count(*) FROM (SELECT session_id FROM pic_submission WHERE status = 'admitted' GROUP BY session_id HAVING count(*) > 1)"},

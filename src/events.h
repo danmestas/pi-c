@@ -51,5 +51,11 @@ void pic_ev_compaction_start(struct pic_store *s, const char *reason, long long 
 void pic_ev_compaction_end(struct pic_store *s, const char *reason, const char *summary, long long first_kept,
                            long long tokens_before, const char *error);
 void pic_ev_note(struct pic_store *s, const char *text);
+/* A user message: a request's text, or steering or a follow-up delivered
+ * into one (message_start and message_end, as Pi). */
+void pic_ev_user_message(struct pic_store *s, const char *text);
+/* One JSON object as a line on out, in JSON mode (queue_update, command
+ * responses). */
+void pic_ev_line(struct pic_store *s, const char *json);
 
 #endif
