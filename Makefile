@@ -80,11 +80,11 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/loop.c src/compact.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c \
+PIC_SRC := src/store.c src/loop.c src/compact.c src/events.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/http.c src/net.c src/cred.c \
 	src/models.c src/transform.c src/main.c
-PIC_HDR := src/pic.h src/compact.h src/sse.h src/anthropic.h src/openai_chat.h src/openai_responses.h src/provider_http.h src/http.h \
+PIC_HDR := src/pic.h src/compact.h src/events.h src/sse.h src/anthropic.h src/openai_chat.h src/openai_responses.h src/provider_http.h src/http.h \
 	src/net.h src/cred.h \
 	src/models.h
 PIC_VENDOR := vendor/libfossil
@@ -222,6 +222,12 @@ test-pic: test-sse test-decode test-http test-models test-provider build/pic/dev
 	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/sessions.sh --no-faults
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/compact.sh
 	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/compact.sh --no-faults
+	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/events.sh
+	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/events.sh
+	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/interrupt.sh
+	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/interrupt.sh
+	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/chat.sh
+	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/chat.sh
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)

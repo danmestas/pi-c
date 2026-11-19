@@ -38,6 +38,9 @@ typedef struct {
     char *usage;                /* the usage object, verbatim */
     char *error;                /* an in-stream error object's message */
     size_t total;
+    /* Optional: each text or reasoning delta as it arrives (set after init). */
+    void (*on_delta)(void *ctx, int thinking, const char *text, size_t len);
+    void *delta_ctx;
     int failed;
     char err[256];
 } pic_chat;

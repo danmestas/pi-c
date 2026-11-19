@@ -138,11 +138,19 @@ static char *build_body(pic_store *s, const state *st, const char *messages, con
 typedef struct {
     sqlite3 *db;
     pic_chat dec;
+    pic_store *stream; /* replies only: deltas go to its events */
 } decoding;
 
 static int dec_begin(void *ctx) {
     decoding *d = ctx;
-    return pic_chat_init(&d->dec, d->db);
+    if (pic_chat_init(&d->dec, d->db) != 0) {
+        return -1;
+    }
+    if (d->stream) {
+        d->dec.on_delta = pic_ev_delta;
+        d->dec.delta_ctx = d->stream;
+    }
+    return 0;
 }
 
 static int dec_finish(void *ctx, char *why, size_t cap) {
@@ -174,6 +182,7 @@ static int chat_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t
     memset(out, 0, sizeof *out);
     memset(&d, 0, sizeof d);
     d.db = s->db;
+    d.stream = s;
     if (system_prompt) {
         messages = build_messages(s, st, submission, system_prompt, err, errcap);
     }

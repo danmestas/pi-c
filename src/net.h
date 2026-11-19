@@ -6,6 +6,11 @@
 #define PIC_NET_H
 
 #include <stddef.h>
+#include <signal.h>
+
+/* Set by pic's SIGINT handler (Ctrl-C): network waits give up with
+ * "interrupted" and a running command is aborted. */
+extern volatile sig_atomic_t pic_interrupted;
 
 typedef struct pic_net pic_net;
 

@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "compact.h"
+#include "net.h"
 #include "pic.h"
 
 static int sql_fail(pic_store *s) {
@@ -388,16 +389,12 @@ static int commit_started(void *p, const char *plan, size_t plan_len) {
 
 static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 effect,
                       sqlite3_int64 submission, const char *tool, const pic_tool_args *args, const char *plan,
-                      size_t plan_len) {
+                      size_t plan_len, const char *call_id, const char *input) {
     started_ctx ctx = {s, effect, 0};
     pic_tool_hooks hooks = {exec_seconds, commit_started, &ctx, plan, plan_len};
     int is_error = 0, failed;
     char *result;
-    if (s->progress) {
-        const char *what = args->command ? args->command : args->path ? args->path : "";
-        fprintf(s->progress, "-> %s %.*s%s\n", tool, 100, what, strlen(what) > 100 ? "..." : "");
-        fflush(s->progress);
-    }
+    pic_ev_tool_start(s, call_id, tool, input, args->command ? args->command : args->path);
     result = pic_tool_run(workspace, tool, args, &hooks, &is_error);
     if (!result) {
         if (ctx.started) {
@@ -413,6 +410,9 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
                       "tii", result, (sqlite3_int64)is_error, effect) != 0 ||
              sqlite3_changes(s->db) != 1 || append_result(s, submission, result, effect) != 0 ||
              pic_commit(s) != 0;
+    if (!failed) {
+        pic_ev_tool_end(s, call_id, tool, result, is_error);
+    }
     free(result);
     if (failed) {
         pic_rollback(s);
@@ -444,7 +444,7 @@ static int fail_submission(pic_store *s, sqlite3_int64 submission, const char *e
 
 typedef struct {
     sqlite3_int64 effect;
-    char *tool, *path, *content, *command, *plan;
+    char *tool, *path, *content, *command, *plan, *call_id;
     size_t plan_len, nedits;
     char **old_text, **new_text;
     pic_tool_args args;
@@ -461,6 +461,7 @@ static void pending_free(pending *p) {
     free(p->path);
     free(p->content);
     free(p->command);
+    free(p->call_id);
     free(p->plan);
 }
 
@@ -515,7 +516,7 @@ static int run_pending_effect(pic_store *s, const char *workspace, int exec_seco
             " json_type(f.input,'$.offset') IN ('integer','real'), CAST(json_extract(f.input,'$.offset') AS INTEGER),"
             " json_type(f.input,'$.limit') IN ('integer','real'), CAST(json_extract(f.input,'$.limit') AS INTEGER),"
             " json_type(f.input,'$.timeout') IN ('integer','real'), CAST(json_extract(f.input,'$.timeout') AS INTEGER),"
-            " json_type(f.input)='object'"
+            " json_type(f.input)='object', f.call_id"
             " FROM pic_effect f JOIN pic_entry e ON e.seq=f.entry_seq"
             " WHERE e.submission_id=? AND f.state='intent' ORDER BY f.entry_seq, f.ordinal LIMIT 1",
             -1, &q, NULL) != SQLITE_OK) {
@@ -543,6 +544,7 @@ static int run_pending_effect(pic_store *s, const char *workspace, int exec_seco
         p.args.limit = (long)sqlite3_column_int64(q, 10);
         p.args.has_timeout = sqlite3_column_int(q, 11);
         p.args.timeout = (long)sqlite3_column_int64(q, 12);
+        p.call_id = dup_col(q, 14);
         if (!sqlite3_column_int(q, 13)) {
             p.args.bad_input = "Tool input is not a JSON object.";
         }
@@ -561,11 +563,29 @@ static int run_pending_effect(pic_store *s, const char *workspace, int exec_seco
         p.args.nedits = p.nedits;
         p.args.old_text = (const char *const *)p.old_text;
         p.args.new_text = (const char *const *)p.new_text;
-        rc = run_effect(s, workspace, exec_seconds, p.effect, submission, p.tool, &p.args, p.plan, p.plan_len);
+        rc = run_effect(s, workspace, exec_seconds, p.effect, submission, p.tool, &p.args, p.plan, p.plan_len, p.call_id,
+                        input);
     }
     free(input);
     pending_free(&p);
     return rc;
+}
+
+/* Inside a transaction: fails the submission, skipping calls that have not
+ * run, each with a result saying so, so the journal stays complete. */
+static int cancel_submission(pic_store *s, sqlite3_int64 submission) {
+    return run_stmt(s,
+                    "INSERT INTO pic_entry(submission_id,kind,body,effect_id) SELECT ?1,'tool_result',"
+                    "'error: cancelled before it ran',f.id FROM pic_effect f JOIN pic_entry e ON e.seq=f.entry_seq"
+                    " WHERE e.submission_id=?1 AND f.state='intent' ORDER BY f.entry_seq, f.ordinal",
+                    "i", submission) != 0 ||
+                   run_stmt(s,
+                            "UPDATE pic_effect SET state='skipped', result='error: cancelled before it ran', is_error=1"
+                            " WHERE state='intent' AND entry_seq IN (SELECT seq FROM pic_entry WHERE submission_id=?)",
+                            "i", submission) != 0 ||
+                   fail_submission(s, submission, "cancelled") != 0
+               ? -1
+               : 0;
 }
 
 /* Fails an admitted submission on request. Calls that have not run are
@@ -593,16 +613,7 @@ int pic_cancel(pic_store *s, const char *request_key) {
         (void)snprintf(s->err, sizeof s->err, "no admitted submission with key %s", request_key);
         return -1;
     }
-    if (run_stmt(s,
-                 "INSERT INTO pic_entry(submission_id,kind,body,effect_id) SELECT ?1,'tool_result',"
-                 "'error: cancelled before it ran',f.id FROM pic_effect f JOIN pic_entry e ON e.seq=f.entry_seq"
-                 " WHERE e.submission_id=?1 AND f.state='intent' ORDER BY f.entry_seq, f.ordinal",
-                 "i", submission) != 0 ||
-        run_stmt(s,
-                 "UPDATE pic_effect SET state='skipped', result='error: cancelled before it ran', is_error=1"
-                 " WHERE state='intent' AND entry_seq IN (SELECT seq FROM pic_entry WHERE submission_id=?)",
-                 "i", submission) != 0 ||
-        fail_submission(s, submission, "cancelled") != 0 || pic_commit(s) != 0) {
+    if (cancel_submission(s, submission) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
         return -1;
     }
@@ -614,7 +625,7 @@ char *pic_answer_text(pic_store *s, const char *request_key) {
     sqlite3_stmt *q = NULL;
     char *out = NULL;
     if (sqlite3_prepare_v2(s->db,
-                           "SELECT (SELECT group_concat(json_extract(j.value,'$.text'), '') FROM json_each(e.body) j"
+                           "SELECT (SELECT group_concat(json_extract(j.value,'$.text'), char(10)) FROM json_each(e.body) j"
                            "  WHERE json_extract(j.value,'$.type')='text')"
                            " FROM pic_entry e JOIN pic_submission u ON u.id=e.submission_id"
                            " WHERE u.request_key=? AND e.kind='answer'",
@@ -821,8 +832,8 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
         return sql_fail(s);
     }
     if (rc == 1) { /* nothing old enough to summarize: the request is done */
-        if (requested && s->progress) {
-            fprintf(s->progress, "pic: nothing old enough to compact\n");
+        if (requested) {
+            pic_ev_note(s, "nothing old enough to compact");
         }
         if (requested &&
             (pic_begin(s) != 0 ||
@@ -859,9 +870,7 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
     }
     generation = sqlite3_last_insert_rowid(s->db);
     pic_fault("after-compaction-started");
-    if (s->progress) {
-        fprintf(s->progress, "pic: compacting the conversation (%lld tokens)\n", (long long)c.tokens_before);
-    }
+    pic_ev_compaction_start(s, requested ? "manual" : "threshold", (long long)c.tokens_before);
     rc = 0;
     if (c.history_prompt) {
         rc = provider->summarize(provider, s, pic_summary_system_prompt, c.history_prompt, &history, &usage, &retryable,
@@ -892,7 +901,9 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
         if (!err[0]) {
             (void)snprintf(err, sizeof err, "the summary request failed");
         }
+        retryable = retryable || pic_interrupted; /* Ctrl-C: pic_run cancels the request */
         free(usage);
+        pic_ev_compaction_end(s, requested ? "manual" : "threshold", NULL, 0, 0, err);
         free(usage2);
         pic_compaction_free(&c);
         if (pic_begin(s) != 0 ||
@@ -927,6 +938,10 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
                                   " ORDER BY x.seq DESC LIMIT 1) WHERE seq < ?2",
                   "ii", submission, c.first_kept_seq) != 0 ||
          pic_commit(s) != 0;
+    if (!rc) {
+        pic_ev_compaction_end(s, requested ? "manual" : "threshold", summary, (long long)c.first_kept_seq,
+                              (long long)c.tokens_before, NULL);
+    }
     sqlite3_free(summary);
     free(usage);
     free(usage2);
@@ -985,6 +1000,7 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
     }
     generation = sqlite3_last_insert_rowid(s->db);
     pic_fault("after-generation-started");
+    pic_ev_turn_start(s);
     memset(&reply, 0, sizeof reply);
     err[0] = '\0';
     if (provider->reply(provider, s, submission, turn, &reply, &retryable, err, sizeof err) != 0) {
@@ -992,6 +1008,16 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
             (void)snprintf(err, sizeof err, "provider failed");
         }
         pic_reply_free(&reply);
+        if (pic_interrupted) { /* Ctrl-C: no retry; pic_run cancels the request */
+            pic_ev_message_error(s, "interrupted", (int)attempts + 1, PIC_GENERATION_ATTEMPTS, 0);
+            if (pic_begin(s) != 0 ||
+                run_stmt(s, "UPDATE pic_generation SET state='failed', error='interrupted' WHERE id=?", "i", generation) != 0 ||
+                pic_commit(s) != 0) {
+                pic_rollback(s);
+                return -1;
+            }
+            return 0;
+        }
         /* Too long for the model: compact once, then try again. */
         if (!retryable && context_overflow(err)) {
             sqlite3_int64 compacted = 0;
@@ -1011,6 +1037,8 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
             }
             retryable = !compacted;
         }
+        pic_ev_message_error(s, err, (int)attempts + 1, PIC_GENERATION_ATTEMPTS,
+                             retryable && attempts + 1 < PIC_GENERATION_ATTEMPTS);
         if (pic_begin(s) != 0 ||
             run_stmt(s, "UPDATE pic_generation SET state='failed', error=? WHERE id=?", "ti", err, generation) != 0 ||
             (!retryable && fail_submission(s, submission, err) != 0) || pic_commit(s) != 0) {
@@ -1029,6 +1057,7 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         pic_reply_free(&reply);
         return -1;
     }
+    pic_ev_message_end(s, reply.neutral, reply.stop_reason, reply.provider, reply.api, reply.model);
     pic_reply_free(&reply);
     pic_fault(fault);
     {
@@ -1045,14 +1074,53 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
 
 /* Drives every admitted submission, oldest first, until each is answered or
  * failed. Returns -1 if any failed (s->err names the last) or on error. */
+/* agent_start or agent_end for a request, with what clients show of it. */
+static void request_event(pic_store *s, sqlite3_int64 submission, int start) {
+    sqlite3_stmt *q = NULL;
+    if (!s->events || sqlite3_prepare_v2(s->db, "SELECT request_key, content, status, error FROM pic_submission WHERE id = ?",
+                                         -1, &q, NULL) != SQLITE_OK) {
+        return;
+    }
+    sqlite3_bind_int64(q, 1, submission);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        const char *key = (const char *)sqlite3_column_text(q, 0);
+        if (start) {
+            pic_ev_agent_start(s, key, (const char *)sqlite3_column_text(q, 1));
+        } else {
+            pic_ev_agent_end(s, key, (const char *)sqlite3_column_text(q, 2), (const char *)sqlite3_column_text(q, 3));
+        }
+    }
+    sqlite3_finalize(q);
+}
+
 int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds) {
     int any_failed = 0;
+    sqlite3_int64 open = 0; /* the request events are being sent for */
     char failure[PIC_ERR_CAP] = "";
     for (;;) {
         sqlite3_int64 submission = 0;
         int rc;
         if (query_int(s, "SELECT min(id) FROM pic_submission WHERE status='admitted'", 0, &submission) != 0) {
             return -1;
+        }
+        if (open && open != submission) {
+            request_event(s, open, 0);
+        }
+        if (submission && open != submission) {
+            request_event(s, submission, 1);
+        }
+        open = submission;
+        if (pic_interrupted) { /* Ctrl-C: cancel this request, keep the rest for later */
+            pic_interrupted = 0;
+            if (submission) {
+                if (pic_begin(s) != 0 || cancel_submission(s, submission) != 0 || pic_commit(s) != 0) {
+                    pic_rollback(s);
+                    return -1;
+                }
+                request_event(s, submission, 0);
+                (void)snprintf(s->err, sizeof s->err, "cancelled");
+                return -1;
+            }
         }
         if (submission == 0) {
             if (any_failed) {
@@ -1280,4 +1348,8 @@ int pic_export(pic_store *s, const char *workspace, sqlite3_int64 since, FILE *o
     }
     sqlite3_finalize(q);
     return step == SQLITE_DONE ? 0 : sql_fail(s);
+}
+
+int pic_session_resolve(pic_store *s, const char *session, char *out, size_t cap) {
+    return resolve_session(s, session, out, cap);
 }

@@ -17,7 +17,7 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 3. **Usable tool set and context assembly: done** (details below); landed at `6a67cdb25a60`. Exit test (you complete a real task) still open.
 4. **Any model: done** (details below). Provider-neutral journal, model registry, OpenAI Chat Completions (OpenAI, OpenRouter, OpenAI-compatible servers) and OpenAI Responses adapters.
 5. **Sessions: next, detailed below.** Follow-ups, continue, list, name, fork; pic's own compaction (Pi's algorithm, any model); `pic export` plus `ctx ingest` upstream.
-6. **Clients and release.** print/JSON mode, then TUI; release qualification with PGO, Fil-C, and MC/DC on the journal and parsers only.
+6. **Clients and release.** No daemon: the process running a request is the client, and the journal lets any pic process pick up an unfinished run. In order: live events (`--json` with Pi's JSON-mode events on stdout; text streamed as it arrives), Ctrl-C cancelling only the current request, an interactive line mode (`pic` alone: prompt, streamed reply, /compact /fork /sessions /name; the journal lock held per request, not while idle), Pi v3 session files from `pic export --pi` (ctx archives those), then real daily use (the stage 3 exit test), then benchmarks and release qualification (PGO, Fil-C, MC/DC on the journal and parsers only). A full TUI is optional and would be a separate program driving `pic --json`.
 
 ## Stage 5: sessions and compaction
 

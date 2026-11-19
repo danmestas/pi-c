@@ -69,12 +69,17 @@ static uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
 }
 
+volatile sig_atomic_t pic_interrupted;
+
 /* Waits until fd is ready for ev, within the idle limit and the deadline. */
 static int wait_fd(pic_net *n, int fd, short ev, const char *what) {
     for (;;) {
         uint64_t now = now_ns(), left;
         int ms, r;
         struct pollfd p;
+        if (pic_interrupted) {
+            return why(n, "%s: interrupted", what);
+        }
         if (now >= n->deadline) {
             return why(n, "%s: the request ran past its deadline", what);
         }
