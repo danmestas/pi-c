@@ -11,28 +11,28 @@ void pic_cred_wipe(void *p, size_t n) {
     }
 }
 
-int pic_cred_get(const char *name, char *buf, size_t cap, char *err, size_t errcap) {
-    const char *var, *value;
+int pic_cred_get(const char *env, const char *literal, char *buf, size_t cap, char *err, size_t errcap) {
+    const char *value = literal && *literal ? literal : NULL;
+    const char *what = value ? "the models file's apiKey" : env;
     size_t n;
-    if (strcmp(name, "anthropic") == 0) {
-        var = "ANTHROPIC_API_KEY";
-    } else {
-        (void)snprintf(err, errcap, "no credential source for %s", name);
-        return -1;
-    }
-    value = getenv(var);
-    if (!value || !*value) {
-        (void)snprintf(err, errcap, "%s is not set (run pic under `doppler run --`)", var);
-        return -1;
+    if (!value) {
+        if (!env || !*env) {
+            return 1; /* nothing configured: a server that needs no key */
+        }
+        value = getenv(env);
+        if (!value || !*value) {
+            (void)snprintf(err, errcap, "%s is not set (run pic under `doppler run --`)", env);
+            return -1;
+        }
     }
     n = strlen(value);
     if (n >= cap) {
-        (void)snprintf(err, errcap, "%s is longer than %zu bytes", var, cap - 1);
+        (void)snprintf(err, errcap, "%s is longer than %zu bytes", what, cap - 1);
         return -1;
     }
     for (size_t i = 0; i < n; i++) {
         if ((unsigned char)value[i] < 0x21 || (unsigned char)value[i] > 0x7e) {
-            (void)snprintf(err, errcap, "%s has a character that cannot go in a header", var);
+            (void)snprintf(err, errcap, "%s has a character that cannot go in a header", what);
             return -1;
         }
     }

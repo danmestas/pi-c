@@ -5,6 +5,8 @@
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
 SERVER=${SERVER:?set SERVER to the fake_server binary}
+FAULTS=yes # --no-faults: skip cases that need crash hooks (the release build has none)
+[ "${1:-}" = --no-faults ] && FAULTS=no
 STREAMS=$(cd "$(dirname "$0")/streams" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-provider.XXXXXX")
 spid=
@@ -33,7 +35,7 @@ serve() { # serve NAME SPEC...: start a fake server for the next case
 }
 fresh() { DB="$T/$1.sqlite"; WS="$T/$1-ws"; mkdir "$WS"; }
 pic() { "$PIC" --db "$DB" --workspace "$WS" "$@"; }
-run() { pic run --provider anthropic --model test-model --api-url "$URL" 2>> "$T/stderr"; }
+run() { pic run --provider anthropic --model anthropic/test-model --api-url "$URL" 2>> "$T/stderr"; }
 case_() { # case_ NAME SPEC...: fresh journal, fake server, one submission
     fresh "$1"
     serve "$@"
@@ -56,7 +58,7 @@ grep -q '"model":"test-model"' "$req" || fail "text: model"
 grep -q '"stream":true' "$req" || fail "text: stream"
 grep -q '"messages":\[{"role":"user","content":"make notes"}\]' "$req" || fail "text: messages"
 grep -q '"name":"write"' "$req" && grep -q '"name":"bash"' "$req" || fail "text: tools"
-pic dump | grep -q '^generation 1 1.0.1 done stop=end_turn' || fail "text: generation"
+pic dump | grep -q '^generation 1 1.0.1 done stop=stop' || fail "text: generation"
 printf 'PASS: text answer and request shape\n'
 
 # Project instructions from the workspace and its ancestors reach the system
@@ -65,7 +67,7 @@ case_ instructions "sse:$STREAMS/text.sse"
 mkdir "$WS/inner"
 printf 'outer rule\n' > "$WS/AGENTS.md"
 printf 'inner rule\n' > "$WS/inner/CLAUDE.md"
-"$PIC" --db "$DB" --workspace "$WS/inner" run --provider anthropic --model test-model --api-url "$URL" 2>> "$T/stderr" ||
+"$PIC" --db "$DB" --workspace "$WS/inner" run --provider anthropic --model anthropic/test-model --api-url "$URL" 2>> "$T/stderr" ||
     fail "instructions: run failed"
 grep -q 'AGENTS.md\\">\\nouter rule\\n\\n</project_instructions>\\n\\n<project_instructions path=\\"[^"]*/inner/CLAUDE.md\\">\\ninner rule' "$LOG/1.req" ||
     fail "instructions: not in the system prompt in order"
@@ -83,6 +85,36 @@ grep -q '{"role":"user","content":\[{"type":"tool_result","tool_use_id":"toolu_0
     fail "tool: tool result not sent"
 printf 'PASS: tool call runs and its result is sent back under its id\n'
 
+# Switching models mid-conversation (Pi's cross-provider rules). Turn 1 comes
+# from model-a with thinking and a tool call whose id Anthropic would refuse;
+# pic stops after the call's result (a crash hook, so dev builds only).
+# Turn 2 to the same model replays turn 1 verbatim, thinking and all; turn 2
+# to model-b gets it rebuilt from the neutral form: no thinking, and the id
+# normalised the same way in the call and in its result.
+if [ "$FAULTS" = yes ]; then
+    for target in model-a model-b; do
+        case_ "switch-$target" "sse:$STREAMS/thinking_tool.sse" "sse:$STREAMS/text.sse"
+        if env PIC_CRASH_AT=after-result:1 "$PIC" --db "$DB" --workspace "$WS" run --model anthropic/model-a \
+            --api-url "$URL" 2>/dev/null; then fail "switch: no crash"; fi
+        "$PIC" --db "$DB" --workspace "$WS" run --model "anthropic/$target" --api-url "$URL" 2>> "$T/stderr" ||
+            fail "switch to $target: run failed"
+        [ "$(status)" = answered ] || fail "switch to $target: $(status)"
+        if [ "$target" = model-a ]; then
+            grep -q '{"role":"assistant","content":\[{"type":"thinking","thinking":"Write it.","signature":"SIG-A-123"},{"type":"tool_use","id":"call|item.1"' "$LOG/2.req" ||
+                fail "switch: same model did not get the turn verbatim"
+            grep -q '"tool_use_id":"call|item.1"' "$LOG/2.req" || fail "switch: same model result id"
+        else
+            if grep -q '"type":"thinking"' "$LOG/2.req"; then fail "switch: another model got the thinking"; fi
+            grep -q '{"role":"assistant","content":\[{"type":"tool_use","id":"call_item_1","name":"write","input":{"path":"t.txt","content":"x"}}\]}' "$LOG/2.req" ||
+                fail "switch: call not rebuilt with a normalised id"
+            grep -q '"tool_use_id":"call_item_1"' "$LOG/2.req" || fail "switch: result id not normalised to match"
+        fi
+        pic dump | grep -q "^entry 2 1 assistant | .*\"toolCall\",\"id\":\"call|item.1\"" || fail "switch: neutral form"
+        pic check > /dev/null || fail "switch: integrity"
+    done
+    printf 'PASS: a turn goes verbatim to its own model and converted to another\n'
+fi
+
 # Two calls in one turn go back as one user message with two results.
 case_ parallel "sse:$STREAMS/parallel_tools.sse" "sse:$STREAMS/text.sse"
 run || fail "parallel: run failed"
@@ -93,7 +125,7 @@ printf 'PASS: parallel calls answered in one message, in order\n'
 # Thinking blocks and their signatures go back byte for byte.
 case_ thinking "sse:$STREAMS/thinking.sse"
 run || fail "thinking: run failed"
-pic dump | grep -q '"signature":"EqQBCgIYAhIM1gbcDa9GJwZA2b3h"},{"type":"redacted_thinking"' || fail "thinking: blocks"
+pic dump | grep -q '{"type":"thinking","thinking":"Two plus two.","signature":"EqQBCgIYAhIM1gbcDa9GJwZA2b3h"},{"type":"thinking","thinking":"","signature":"EmwKAhgBEgy3va3pzix/LafPsn4a","redacted":true}' || fail "thinking: neutral form"
 printf 'PASS: thinking blocks journaled verbatim\n'
 
 # 429 and 503 are retried within the generation, honouring Retry-After.
@@ -147,7 +179,7 @@ printf 'PASS: truncated tool input is rejected by the tool, not run\n'
 # pic killed while the stream is in flight: the attempt is failed on restart
 # and the turn is asked again.
 case_ midstream "hang:$STREAMS/tool_use.sse:400" "sse:$STREAMS/text.sse"
-"$PIC" --db "$DB" --workspace "$WS" run --provider anthropic --model test-model --api-url "$URL" 2>/dev/null &
+"$PIC" --db "$DB" --workspace "$WS" run --provider anthropic --model anthropic/test-model --api-url "$URL" 2>/dev/null &
 victim=$!
 i=0
 while [ ! -s "$LOG/1.req" ]; do

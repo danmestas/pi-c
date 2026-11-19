@@ -99,14 +99,14 @@ static int reply_line(pic_store *s, char *line, int64_t turn, int64_t attempt, p
         return -1;
     }
     if (strcmp(line, "refuse") == 0) {
-        out->content = dup_string("[]");
+        out->native = dup_string("[]");
         out->stop_reason = dup_string("refusal");
-        return out->content && out->stop_reason ? 0 : -1;
+        return out->native && out->stop_reason ? 0 : -1;
     }
     if (strncmp(line, "text ", 5) == 0) {
-        out->content = sql_text(s, "SELECT json_array(json_object('type','text','text',?1))", line + 5, NULL, NULL, NULL);
-        out->stop_reason = dup_string("end_turn");
-        return out->content && out->stop_reason ? 0 : -1;
+        out->native = sql_text(s, "SELECT json_array(json_object('type','text','text',?1))", line + 5, NULL, NULL, NULL);
+        out->stop_reason = dup_string("stop");
+        return out->native && out->stop_reason ? 0 : -1;
     }
     if (strncmp(line, "tool ", 5) == 0) {
         char *content = dup_string("[]"), *call = line + 5;
@@ -128,9 +128,9 @@ static int reply_line(pic_store *s, char *line, int64_t turn, int64_t attempt, p
             content = grown;
             call = next;
         }
-        out->content = content;
-        out->stop_reason = dup_string("tool_use");
-        return out->content && out->stop_reason ? 0 : -1;
+        out->native = content;
+        out->stop_reason = dup_string("toolUse");
+        return out->native && out->stop_reason ? 0 : -1;
     }
     (void)snprintf(err, errcap, "unrecognized script line: %.60s", line);
     return -1;
@@ -161,6 +161,14 @@ static int script_reply(pic_provider *p, pic_store *s, int64_t submission, int64
         if (index++ == turn) {
             line[strcspn(line, "\n")] = '\0';
             rc = reply_line(s, line, turn, attempt, out, retryable, err, errcap);
+            /* Script replies are Anthropic-shaped; their origin is the script. */
+            if (rc == 0) {
+                out->neutral = pic_neutral_from_anthropic(s->db, out->native);
+                out->provider = dup_string("script");
+                out->api = dup_string("anthropic-messages");
+                out->model = dup_string("script");
+                rc = out->neutral && out->provider && out->api && out->model ? 0 : -1;
+            }
             break;
         }
     }

@@ -26,7 +26,8 @@
 #define KEY_CAP 512
 
 typedef struct {
-    char *url, *model, *workspace;
+    pic_model model; /* provider, id, key and headers from the registry */
+    char *url, *workspace;
     pic_net *net;
 } state;
 
@@ -67,7 +68,11 @@ static int on_body(void *ctx, const char *bytes, size_t n) {
 
 /* The messages array: the user's text, each assistant content array as it was
  * received, and each run of tool results as one user message. */
-static char *build_messages(pic_store *s, int64_t submission, char *err, size_t errcap) {
+/* The messages array: the user's text; each assistant turn verbatim if this
+ * provider, API and model produced it, else rebuilt from its neutral form
+ * (thinking dropped, tool-call ids normalised); each run of tool results as
+ * one user message, with ids normalised exactly as their calls were. */
+static char *build_messages(pic_store *s, const state *st, int64_t submission, char *err, size_t errcap) {
     sqlite3_stmt *q = NULL;
     sqlite3_str *out = sqlite3_str_new(s->db);
     int in_results = 0, first = 1, step;
@@ -75,20 +80,39 @@ static char *build_messages(pic_store *s, int64_t submission, char *err, size_t 
             s->db,
             "SELECT e.kind, CASE e.kind"
             " WHEN 'user' THEN json_object('role','user','content',e.body)"
-            " WHEN 'tool_result' THEN json_object('type','tool_result','tool_use_id',f.call_id,'content',e.body,"
-            "   'is_error',json(iif(f.is_error,'true','false')))"
-            " ELSE json_object('role','assistant','content',json(e.body)) END"
-            " FROM pic_entry e LEFT JOIN pic_effect f ON f.id=e.effect_id WHERE e.submission_id=? ORDER BY e.seq",
+            " WHEN 'tool_result' THEN json_object('type','tool_result','tool_use_id',"
+            "   CASE WHEN a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4 THEN f.call_id"
+            "   ELSE pic_norm_id(f.call_id,'anthropic-messages',?2) END,"
+            "   'content',e.body,'is_error',json(iif(f.is_error,'true','false')))"
+            " ELSE CASE WHEN e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4"
+            "   THEN json_object('role','assistant','content',json(e.native))"
+            "   ELSE json_object('role','assistant','content',json((SELECT coalesce(json_group_array(json(y)),'[]') FROM"
+            "     (SELECT CASE json_extract(value,'$.type')"
+            "       WHEN 'text' THEN json_object('type','text','text',json_extract(value,'$.text'))"
+            "       WHEN 'toolCall' THEN json_object('type','tool_use','id',"
+            "         pic_norm_id(json_extract(value,'$.id'),'anthropic-messages',?2),"
+            "         'name',json_extract(value,'$.name'),'input',json(json_extract(value,'$.arguments')))"
+            "       END AS y FROM json_each(e.body) ORDER BY key) WHERE y IS NOT NULL))) END END"
+            " FROM pic_entry e LEFT JOIN pic_effect f ON f.id=e.effect_id LEFT JOIN pic_entry a ON a.seq=f.entry_seq"
+            " WHERE e.submission_id=?1 ORDER BY e.seq",
             -1, &q, NULL) != SQLITE_OK) {
         (void)snprintf(err, errcap, "sql: %s", sqlite3_errmsg(s->db));
         sqlite3_free(sqlite3_str_finish(out));
         return NULL;
     }
     sqlite3_bind_int64(q, 1, submission);
+    sqlite3_bind_text(q, 2, st->model.provider, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, pic_api_name(st->model.api), -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 4, st->model.id, -1, SQLITE_STATIC);
     sqlite3_str_appendall(out, "[");
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {
         int result = strcmp((const char *)sqlite3_column_text(q, 0), "tool_result") == 0;
         const char *item = (const char *)sqlite3_column_text(q, 1);
+        /* A foreign turn with nothing this API can take (only thinking) is
+         * left out; the API refuses an empty assistant message. */
+        if (item && strcmp(item, "{\"role\":\"assistant\",\"content\":[]}") == 0) {
+            continue;
+        }
         if (in_results && !result) {
             sqlite3_str_appendall(out, "]}");
             in_results = 0;
@@ -131,8 +155,8 @@ static char *build_body(pic_store *s, const state *st, const char *messages) {
         free(system_prompt);
         return NULL;
     }
-    sqlite3_bind_text(q, 1, st->model, -1, SQLITE_STATIC);
-    sqlite3_bind_int(q, 2, MAX_TOKENS);
+    sqlite3_bind_text(q, 1, st->model.id, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 2, st->model.max_tokens < MAX_TOKENS ? st->model.max_tokens : MAX_TOKENS);
     sqlite3_bind_text(q, 3, system_prompt, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 4, pic_tool_schemas, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 5, messages, -1, SQLITE_STATIC);
@@ -180,16 +204,31 @@ static long backoff_ms(const pic_http_resp *r, int tryno) {
     return ms > 30000 ? 30000 : ms;
 }
 
+/* Pi's stop reasons from the Messages API's. */
+static char *stop_reason(const char *s) {
+    if (!s) {
+        return NULL;
+    }
+    return dup_string(strcmp(s, "end_turn") == 0 || strcmp(s, "stop_sequence") == 0 ? "stop"
+                      : strcmp(s, "max_tokens") == 0                                  ? "length"
+                      : strcmp(s, "tool_use") == 0                                    ? "toolUse"
+                      : strcmp(s, "pause_turn") == 0                                  ? "pause"
+                                                                                      : s);
+}
+
+#define EXTRA_HEADERS 16
+
 static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t turn, pic_reply *out,
                            int *retryable, char *err, size_t errcap) {
     state *st = p->state;
-    char key[KEY_CAP], auth[KEY_CAP + 16], *messages, *body;
-    const char *headers[3];
-    int rc = -1;
+    char key[KEY_CAP], auth[KEY_CAP + 16], *messages, *body, extra[sizeof st->model.headers];
+    const char *headers[3 + EXTRA_HEADERS];
+    size_t nheaders = 0;
+    int rc = -1, keyed;
     (void)turn;
     *retryable = 0;
     memset(out, 0, sizeof *out);
-    messages = build_messages(s, submission, err, errcap);
+    messages = build_messages(s, st, submission, err, errcap);
     body = messages ? build_body(s, st, messages) : NULL;
     sqlite3_free(messages);
     if (!body) {
@@ -198,15 +237,32 @@ static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, in
         }
         return -1;
     }
-    if (pic_cred_get("anthropic", key, sizeof key, err, errcap) != 0) {
+    keyed = pic_cred_get(st->model.key_env, st->model.key_literal, key, sizeof key, err, errcap);
+    if (keyed < 0) {
         free(body);
         return -1;
     }
-    (void)snprintf(auth, sizeof auth, "x-api-key: %s", key);
+    auth[0] = '\0';
+    if (keyed == 0) {
+        (void)snprintf(auth, sizeof auth, "x-api-key: %s", key);
+        headers[nheaders++] = auth;
+    }
     pic_cred_wipe(key, sizeof key);
-    headers[0] = auth;
-    headers[1] = "anthropic-version: " API_VERSION;
-    headers[2] = "Accept: text/event-stream";
+    headers[nheaders++] = "anthropic-version: " API_VERSION;
+    headers[nheaders++] = "Accept: text/event-stream";
+    /* Headers from the models file, one per line. */
+    (void)snprintf(extra, sizeof extra, "%s", st->model.headers);
+    for (char *line = extra; *line && nheaders < sizeof headers / sizeof headers[0];) {
+        char *nl = strchr(line, '\n');
+        if (nl) {
+            *nl = '\0';
+        }
+        headers[nheaders++] = line;
+        if (!nl) {
+            break;
+        }
+        line = nl + 1;
+    }
     for (int tryno = 1; tryno <= HTTP_TRIES; tryno++) {
         pic_http_resp resp;
         pic_anthropic dec;
@@ -223,18 +279,22 @@ static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, in
         k.resp = &resp;
         k.sse = &sse;
         pic_http_resp_init(&resp, on_body, &k);
-        post = pic_http_post(st->net, st->url, headers, 3, body, strlen(body), &resp, IDLE_SECONDS, DEADLINE_SECONDS,
-                             err, errcap);
+        post = pic_http_post(st->net, st->url, headers, nheaders, body, strlen(body), &resp, IDLE_SECONDS,
+                             DEADLINE_SECONDS, err, errcap);
         pic_fault("after-response");
         if (resp.status == 200) {
             if (post == 0 && !k.stream_failed && pic_sse_pending(&sse) == 0 && pic_anthropic_finish(&dec) == 0 &&
                 !dec.msg.error) {
-                out->content = dec.msg.content;
+                out->native = dec.msg.content;
                 dec.msg.content = NULL;
-                out->stop_reason = dec.msg.stop_reason ? dup_string(dec.msg.stop_reason) : NULL;
+                out->neutral = out->native ? pic_neutral_from_anthropic(s->db, out->native) : NULL;
+                out->stop_reason = stop_reason(dec.msg.stop_reason);
                 out->usage = dec.msg.usage ? dup_string(dec.msg.usage) : NULL;
                 out->request_id = resp.request_id[0] ? dup_string(resp.request_id) : NULL;
-                rc = out->content ? 0 : -1;
+                out->provider = dup_string(st->model.provider);
+                out->api = dup_string(pic_api_name(st->model.api));
+                out->model = dup_string(st->model.id);
+                rc = out->native && out->neutral && out->provider && out->api && out->model ? 0 : -1;
             } else {
                 /* The stream broke after it began: no retry here. */
                 char why[320];
@@ -280,21 +340,32 @@ static void anthropic_free(pic_provider *p) {
     if (st) {
         pic_net_free(st->net);
         free(st->url);
-        free(st->model);
         free(st->workspace);
         free(st);
     }
     p->state = NULL;
 }
 
-int pic_provider_anthropic(pic_provider *p, const char *url, const char *model, const char *workspace, char *err,
-                           size_t errcap) {
-    state *st = calloc(1, sizeof *st);
+int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *url, const char *workspace,
+                           char *err, size_t errcap) {
+    char endpoint[512];
+    state *st;
+    if (model->api != PIC_API_ANTHROPIC) {
+        (void)snprintf(err, errcap, "%s models are not supported yet (provider %s)", pic_api_name(model->api),
+                       model->provider);
+        return -1;
+    }
+    st = calloc(1, sizeof *st);
     p->reply = anthropic_reply;
     p->free = anthropic_free;
     p->state = st;
-    if (!st || !(st->url = dup_string(url)) || !(st->model = dup_string(model)) ||
-        !(st->workspace = dup_string(workspace))) {
+    if (!st) {
+        (void)snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    st->model = *model;
+    pic_model_url(model, endpoint, sizeof endpoint);
+    if (!(st->url = dup_string(url ? url : endpoint)) || !(st->workspace = dup_string(workspace))) {
         (void)snprintf(err, errcap, "out of memory");
         return -1;
     }

@@ -21,14 +21,19 @@ static const char schema_sql[] =
     "  content TEXT NOT NULL,"
     "  status TEXT NOT NULL CHECK(status IN ('admitted','answered','failed')),"
     "  error TEXT);"
-    /* user: the text; assistant and answer: the provider's content array,
-     * verbatim; tool_result: the tool's output. */
+    /* user: the text; tool_result: the tool's output; assistant and answer:
+     * Pi's neutral content array in body, the provider's content verbatim in
+     * native, and the reply's origin (provider, api, model). */
     "CREATE TABLE IF NOT EXISTS pic_entry("
     "  seq INTEGER PRIMARY KEY,"
     "  submission_id INTEGER NOT NULL,"
     "  kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer')),"
     "  body TEXT NOT NULL,"
-    "  effect_id INTEGER);"
+    "  effect_id INTEGER,"
+    "  native TEXT,"
+    "  provider TEXT,"
+    "  api TEXT,"
+    "  model TEXT);"
     /* One row per tool call; an assistant entry may carry several. */
     "CREATE TABLE IF NOT EXISTS pic_effect("
     "  id INTEGER PRIMARY KEY,"
@@ -111,6 +116,61 @@ static int take_lock(pic_store *s, const char *db_path) {
     return 0;
 }
 
+/* Brings an older journal up to the current schema inside the open
+ * transaction, so a crash leaves it either untouched or fully migrated.
+ * Version 3 kept only the Anthropic content of each reply: it becomes the
+ * native form, its neutral form is derived, and its origin is anthropic with
+ * the model unknown, so any model is sent it converted, never verbatim. */
+static int migrate(pic_store *s) {
+    sqlite3_stmt *q = NULL;
+    char version[16] = "";
+    if (sqlite3_prepare_v2(s->db, "SELECT value FROM pic_meta WHERE key='schema_version'", -1, &q, NULL) != SQLITE_OK) {
+        return fail(s, "sql: %s", sqlite3_errmsg(s->db));
+    }
+    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+        (void)snprintf(version, sizeof version, "%s", (const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    if (strcmp(version, "3") != 0) {
+        return 0; /* new, current, or a version schema_version_ok refuses */
+    }
+    if (pic_exec(s, "ALTER TABLE pic_entry ADD COLUMN native TEXT;"
+                    "ALTER TABLE pic_entry ADD COLUMN provider TEXT;"
+                    "ALTER TABLE pic_entry ADD COLUMN api TEXT;"
+                    "ALTER TABLE pic_entry ADD COLUMN model TEXT;"
+                    "UPDATE pic_entry SET native=body, provider='anthropic', api='anthropic-messages', model='unknown'"
+                    " WHERE kind IN ('assistant','answer');") != 0) {
+        return -1;
+    }
+    /* The neutral form, derived as the Anthropic adapter derives it now. */
+    if (sqlite3_prepare_v2(s->db, "SELECT seq, native FROM pic_entry WHERE kind IN ('assistant','answer')", -1, &q,
+                           NULL) != SQLITE_OK) {
+        return fail(s, "sql: %s", sqlite3_errmsg(s->db));
+    }
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        sqlite3_int64 seq = sqlite3_column_int64(q, 0);
+        char *neutral = pic_neutral_from_anthropic(s->db, (const char *)sqlite3_column_text(q, 1));
+        sqlite3_stmt *u = NULL;
+        int ok = neutral && sqlite3_prepare_v2(s->db, "UPDATE pic_entry SET body=? WHERE seq=?", -1, &u, NULL) == SQLITE_OK;
+        if (ok) {
+            sqlite3_bind_text(u, 1, neutral, -1, SQLITE_STATIC);
+            sqlite3_bind_int64(u, 2, seq);
+            ok = sqlite3_step(u) == SQLITE_DONE;
+        }
+        sqlite3_finalize(u);
+        free(neutral);
+        if (!ok) {
+            sqlite3_finalize(q);
+            return fail(s, "migrating entry %lld: %s", (long long)seq, sqlite3_errmsg(s->db));
+        }
+    }
+    sqlite3_finalize(q);
+    return pic_exec(s, "UPDATE pic_generation SET stop_reason=CASE stop_reason WHEN 'end_turn' THEN 'stop'"
+                       " WHEN 'stop_sequence' THEN 'stop' WHEN 'max_tokens' THEN 'length' WHEN 'tool_use' THEN 'toolUse'"
+                       " WHEN 'pause_turn' THEN 'pause' ELSE stop_reason END;"
+                       "UPDATE pic_meta SET value='" PIC_SCHEMA_VERSION "' WHERE key='schema_version'");
+}
+
 static int schema_version_ok(pic_store *s) {
     sqlite3_stmt *q = NULL;
     int rc = 0;
@@ -145,6 +205,9 @@ int pic_open(pic_store *s, const char *db_path) {
         sqlite3_free(msg);
         return rc;
     }
+    if (pic_transform_register(s->db) != 0) {
+        return fail(s, "cannot register pic_norm_id: %s", sqlite3_errmsg(s->db));
+    }
     /* Exclusive locking means the only possible busy holder is another owner;
      * waiting would only turn "refused" into "queued". */
     sqlite3_busy_timeout(s->db, 0);
@@ -156,7 +219,7 @@ int pic_open(pic_store *s, const char *db_path) {
         }
         return -1;
     }
-    if (pic_exec(s, schema_sql) != 0 ||
+    if (pic_exec(s, schema_sql) != 0 || migrate(s) != 0 ||
         pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('schema_version','" PIC_SCHEMA_VERSION "')") != 0 ||
         schema_version_ok(s) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
@@ -197,6 +260,13 @@ static const struct {
     {"effect ordinals not 0..n-1 per assistant entry",
      "SELECT count(*) FROM (SELECT entry_seq FROM pic_effect GROUP BY entry_seq HAVING min(ordinal) != 0 OR max(ordinal) != count(*) - 1)"},
     {"effect left started", "SELECT count(*) FROM pic_effect WHERE state='started'"},
+    {"assistant or answer entry without its origin or both forms",
+     "SELECT count(*) FROM pic_entry WHERE kind IN ('assistant','answer') AND (native IS NULL OR provider IS NULL"
+     " OR api IS NULL OR model IS NULL OR NOT json_valid(body) OR json_type(body) != 'array')"},
+    {"tool calls and effects disagree",
+     "SELECT count(*) FROM pic_entry e WHERE e.kind='assistant' AND e.seq IN (SELECT entry_seq FROM pic_effect)"
+     " AND (SELECT count(*) FROM pic_effect f WHERE f.entry_seq=e.seq) !="
+     " (SELECT count(*) FROM json_each(e.body) WHERE json_extract(value,'$.type')='toolCall')"},
     {"generation left started", "SELECT count(*) FROM pic_generation WHERE state='started'"},
     {"assistant or answer entry without exactly one done generation",
      "SELECT count(*) FROM pic_entry e WHERE e.kind IN ('assistant','answer') AND"

@@ -81,7 +81,7 @@ help:
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
 PIC_SRC := src/store.c src/loop.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c \
-	src/sse.c src/anthropic.c src/http.c src/net.c src/cred.c src/models.c src/main.c
+	src/sse.c src/anthropic.c src/http.c src/net.c src/cred.c src/models.c src/transform.c src/main.c
 PIC_HDR := src/pic.h src/sse.h src/anthropic.h src/http.h src/net.h src/cred.h src/models.h
 PIC_VENDOR := vendor/libfossil
 # Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
@@ -176,7 +176,7 @@ build/pic/fake_server: test/pic/fake_server.c
 test-provider: build/pic/dev/pic build/pic/release/pic build/pic/fake_server
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" \
 		sh test/pic/provider.sh
-	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/provider.sh
+	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/provider.sh --no-faults
 
 test-http: build/pic/dev/test_http
 	build/pic/dev/test_http
@@ -212,6 +212,8 @@ test-pic: test-sse test-decode test-http test-models test-provider build/pic/dev
 	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/crash.sh --no-faults
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/tools.sh
 	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/tools.sh --no-faults
+	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/migrate.sh
+	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/migrate.sh
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)
