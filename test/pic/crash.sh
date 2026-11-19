@@ -9,6 +9,10 @@ FAULTS=yes
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-crash.XXXXXX")
 trap 'rm -rf -- "$T"' EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+# Waits (up to 60s) until FILE exists: proof that a backgrounded pic holds
+# the journal and is inside its tool call. A fixed sleep is not proof on a
+# loaded machine (CI runs two jobs at once).
+await() { i=0; while [ ! -e "$1" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "timed out waiting for $1"; sleep 0.1; done; }
 
 # The exec appends one line to a ledger OUTSIDE the workspace: the external
 # effect whose count proves whether a replay-unsafe tool ran twice.
@@ -53,10 +57,10 @@ verify clean 1 done
 # A concurrently running pic must be refused immediately, not queued.
 fresh fence
 pic submit job-1 'make notes' > /dev/null
-printf 'tool exec sleep 3\ntext done\n' > "$T/slow"
+printf 'tool exec touch holding; sleep 3\ntext done\n' > "$T/slow"
 pic run --script "$T/slow" &
 holder=$!
-sleep 1
+await "$WS/holding"
 if pic run --script "$T/slow" 2> "$T/fence.err"; then fail "second writer was admitted"; fi
 grep -q 'owned by another pic process' "$T/fence.err" || fail "second writer error: $(cat "$T/fence.err")"
 wait "$holder"
@@ -96,13 +100,13 @@ printf 'PASS: background descendants are killed with the command\n'
 # If pic dies mid-command, the command dies too, before any restarted pic
 # records its outcome as unknown.
 fresh orphan
-printf 'tool exec sleep 2; touch late\ntext done\n' > "$T/orphan.script"
+printf 'tool exec touch running; sleep 2; touch late\ntext done\n' > "$T/orphan.script"
 pic submit job-1 'make notes' > /dev/null
 # The binary itself, not the pic() function: $! of a backgrounded function is a
 # subshell, and killing that would leave pic running.
 "$PIC" --db "$DB" --workspace "$WS" run --script "$T/orphan.script" &
 victim=$!
-sleep 1
+await "$WS/running"
 kill -9 "$victim"
 wait "$victim" 2>/dev/null || true
 pic run --script "$T/orphan.script"
@@ -116,12 +120,12 @@ printf 'PASS: crashed pic takes its running command with it\n'
 # signal does not also hit this script, and restores SIGINT: a non-interactive
 # shell starts background jobs with SIGINT ignored.
 fresh interrupt
-printf 'tool exec sleep 2; touch late\ntext done\n' > "$T/interrupt.script"
+printf 'tool exec touch running; sleep 2; touch late\ntext done\n' > "$T/interrupt.script"
 pic submit job-1 'make notes' > /dev/null
 perl -e '$SIG{INT} = "DEFAULT"; setpgrp(0, 0); exec @ARGV or die' "$PIC" --db "$DB" --workspace "$WS" \
     run --script "$T/interrupt.script" 2>/dev/null &
 leader=$!
-sleep 1
+await "$WS/running"
 kill -INT -"$leader"
 wait "$leader" 2>/dev/null || true
 pic run --script "$T/interrupt.script"
@@ -131,13 +135,13 @@ sleep 3
 printf 'PASS: Ctrl-C to the group takes the running command with it\n'
 
 # A symlink to a running pic's database is the same database: refused at once.
-printf 'tool exec sleep 5\ntext done\n' > "$T/slower"
+printf 'tool exec touch holding; sleep 5\ntext done\n' > "$T/slower"
 fresh alias
 pic submit job-1 'make notes' > /dev/null
 ln -s "$DB" "$T/alias-link.sqlite"
 pic run --script "$T/slower" &
 holder=$!
-sleep 1
+await "$WS/holding"
 if "$PIC" --db "$T/alias-link.sqlite" --workspace "$WS" run --script "$T/slower" 2> "$T/alias.err"; then
     fail "alias: second writer through a symlink was admitted"
 fi
