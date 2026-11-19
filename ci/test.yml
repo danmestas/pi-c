@@ -6,6 +6,9 @@ jobs:
   test:
     timeout-minutes: 45
     steps:
+      - name: environment (limits differ under launchd)
+        run: |
+          id; echo "TMPDIR=$TMPDIR"; ulimit -a; launchctl limit 2>/dev/null || true
       - name: suite (sanitizer and release builds)
         run: make test-pic
       - name: fuzz smoke (LLVM clang only)

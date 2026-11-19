@@ -61,7 +61,21 @@ printf 'tool exec touch holding; sleep 3\ntext done\n' > "$T/slow"
 pic run --script "$T/slow" &
 holder=$!
 await "$WS/holding"
-if pic run --script "$T/slow" 2> "$T/fence.err"; then fail "second writer was admitted"; fi
+if pic run --script "$T/slow" > "$T/fence.out" 2> "$T/fence.err"; then
+    # Evidence for a failure seen only under the CI runner (2026-11-19).
+    {
+        echo "--- fence diagnostics"
+        if kill -0 "$holder" 2>/dev/null; then echo "first writer: alive (pid $holder)"; else echo "first writer: gone"; fi
+        ps -o pid,ppid,pgid,stat,command -ax | grep -F "$PIC" | grep -v grep || true
+        ls -la "$T" | grep -E 'fence' || true
+        echo "second writer stdout:"; cat "$T/fence.out"
+        echo "second writer stderr:"; cat "$T/fence.err"
+        ulimit -a
+    } >&2
+    wait "$holder" || true
+    pic dump >&2 || true
+    fail "second writer was admitted"
+fi
 grep -q 'owned by another pic process' "$T/fence.err" || fail "second writer error: $(cat "$T/fence.err")"
 wait "$holder"
 printf 'PASS: second writer refused while the first runs\n'
