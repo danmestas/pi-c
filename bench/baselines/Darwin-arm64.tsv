@@ -17,3 +17,7 @@ decode/anthropic-550	1297	1394	50
 decode/chat-550	1184	1269	50
 decode/responses-550	1491	1584	50
 process/check	4199	5001	50
+context/estimate-long	1871	2137	30
+request/anthropic-long	51136	57207	20
+request/chat-long	53174	57695	20
+request/responses-long	53415	59103	20
