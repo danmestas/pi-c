@@ -9,7 +9,7 @@
 #include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "5"
+#define PIC_SCHEMA_VERSION "6"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -54,8 +54,13 @@ void pic_reply_free(pic_reply *r);
 typedef struct pic_provider {
     int (*reply)(struct pic_provider *p, pic_store *s, int64_t submission, int64_t turn, pic_reply *out,
                  int *retryable, char *err, size_t errcap);
+    /* A plain request for compaction: SYSTEM and one USER message, no tools;
+     * the reply's text in *text, usage in *usage (both malloc'd). */
+    int (*summarize)(struct pic_provider *p, pic_store *s, const char *system, const char *user, char **text,
+                     char **usage, int *retryable, char *err, size_t errcap);
     void (*free)(struct pic_provider *p);
     void *state;
+    long context_window; /* tokens; 0 means never compact automatically */
 } pic_provider;
 
 /* Scripted provider: turn N of a submission is line N+1 of the script. */
@@ -114,14 +119,29 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
 int pic_sessions(pic_store *s, FILE *out);
 int pic_session_name(pic_store *s, const char *session, const char *name);
 int pic_session_log(pic_store *s, const char *session, FILE *out);
+/* Asks for SESSION to be compacted before its next request (the id joined in out). */
+int pic_compact_request(pic_store *s, const char *session, const char *instructions, char *out, size_t cap);
 /* The frozen system prompt or tools ("system_prompt" or "tools") of a
  * submission's session, as its first generation set them (malloc'd). */
 char *pic_session_text(pic_store *s, int64_t submission, const char *column);
-/* The path of a submission's conversation, for adapters: prefix a query with
- * PIC_PATH_CTE and join pic_entry e ON p.seq = e.seq; ?1 is the submission. */
-#define PIC_PATH_CTE \
+/* The context a submission's next request sends, for adapters: prefix a query
+ * with PIC_CONTEXT_CTE, select FROM pic_entry e JOIN v ON v.seq = e.seq CROSS
+ * JOIN kk, ORDER BY e.kind != 'compaction', e.seq; ?1 is the submission. v is
+ * the latest compaction on the conversation's path (its summary goes first),
+ * the entries it kept and everything after; v.fresh is 0 for kept entries from
+ * before it, which go out rebuilt without thinking (thinking is bound to the
+ * whole history before it). kk.cseq is that compaction (0: none). */
+#define PIC_CONTEXT_CTE \
     "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = (SELECT session_id FROM pic_submission" \
-    " WHERE id = ?1) UNION ALL SELECT x.parent_seq FROM pic_entry x JOIN p ON x.seq = p.seq WHERE x.parent_seq IS NOT NULL) "
+    " WHERE id = ?1) UNION ALL SELECT x.parent_seq FROM pic_entry x JOIN p ON x.seq = p.seq WHERE x.parent_seq IS NOT NULL)," \
+    " k(cseq) AS (SELECT coalesce(max(x.seq), 0) FROM pic_entry x JOIN p ON p.seq = x.seq WHERE x.kind = 'compaction')," \
+    " kk(cseq, kept) AS (SELECT cseq, coalesce((SELECT first_kept_seq FROM pic_entry WHERE seq = cseq), 0) FROM k)," \
+    " v(seq, fresh) AS (SELECT x.seq, x.seq > kk.cseq FROM pic_entry x JOIN p ON p.seq = x.seq, kk" \
+    "   WHERE x.seq = kk.cseq OR (x.kind != 'compaction' AND x.seq >= kk.kept)) "
+/* Pi's wording for a compaction summary sent as a user message (SQL text). */
+#define PIC_SUMMARY_SQL(col) \
+    "('The conversation history before this point was compacted into the following summary:' || char(10) ||" \
+    " char(10) || '<summary>' || char(10) || " col " || char(10) || '</summary>')"
 int pic_recover(pic_store *s);
 int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds);
 int pic_cancel(pic_store *s, const char *request_key);

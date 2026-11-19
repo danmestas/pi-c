@@ -26,15 +26,17 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     int in_results = 0, first = 1, step;
     if (sqlite3_prepare_v2(
             s->db,
-            PIC_PATH_CTE "SELECT e.kind, CASE e.kind"
+            PIC_CONTEXT_CTE "SELECT e.kind, CASE e.kind"
             " WHEN 'user' THEN json_object('role','user','content',e.body)"
+            " WHEN 'compaction' THEN json_object('role','user','content',json_array(json_object('type','text','text',"
+            PIC_SUMMARY_SQL("e.body") ")))"
             " WHEN 'instructions' THEN json_object('type','text','text',"
             "   '<project_instructions_update>' || char(10) || e.body || char(10) || '</project_instructions_update>')"
             " WHEN 'tool_result' THEN json_object('type','tool_result','tool_use_id',"
-            "   CASE WHEN a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4 THEN f.call_id"
+            "   CASE WHEN a.seq > kk.cseq AND a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4 THEN f.call_id"
             "   ELSE pic_norm_id(f.call_id,'anthropic-messages',?2) END,"
             "   'content',e.body,'is_error',json(iif(f.is_error,'true','false')))"
-            " ELSE CASE WHEN e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4"
+            " ELSE CASE WHEN v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4"
             "   THEN json_object('role','assistant','content',json(e.native))"
             "   ELSE json_object('role','assistant','content',json((SELECT coalesce(json_group_array(json(y)),'[]') FROM"
             "     (SELECT CASE json_extract(value,'$.type')"
@@ -43,8 +45,8 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
             "         pic_norm_id(json_extract(value,'$.id'),'anthropic-messages',?2),"
             "         'name',json_extract(value,'$.name'),'input',json(json_extract(value,'$.arguments')))"
             "       END AS y FROM json_each(e.body) ORDER BY key) WHERE y IS NOT NULL))) END END"
-            " FROM pic_entry e JOIN p ON p.seq = e.seq LEFT JOIN pic_effect f ON f.id=e.effect_id"
-            " LEFT JOIN pic_entry a ON a.seq=f.entry_seq ORDER BY e.seq",
+            " FROM pic_entry e JOIN v ON v.seq = e.seq CROSS JOIN kk LEFT JOIN pic_effect f ON f.id=e.effect_id"
+            " LEFT JOIN pic_entry a ON a.seq=f.entry_seq ORDER BY e.kind != 'compaction', e.seq",
             -1, &q, NULL) != SQLITE_OK) {
         (void)snprintf(err, errcap, "sql: %s", sqlite3_errmsg(s->db));
         sqlite3_free(sqlite3_str_finish(out));
@@ -209,6 +211,48 @@ static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, in
     return 0;
 }
 
+/* A plain request for compaction: SYSTEM and one USER message, no tools. */
+static int anthropic_summarize(pic_provider *p, pic_store *s, const char *system, const char *user, char **text,
+                             char **usage, int *retryable, char *err, size_t errcap) {
+    state *st = p->state;
+    static const char *const extra[] = {"anthropic-version: " API_VERSION, "Accept: text/event-stream"};
+    decoding d;
+    pic_stream_decoder dec = {dec_begin, dec_event, dec_finish, dec_end, &d};
+    char *body, *neutral;
+    int rc;
+    *text = *usage = NULL;
+    memset(&d, 0, sizeof d);
+    d.db = s->db;
+    char max_tokens[24];
+    (void)snprintf(max_tokens, sizeof max_tokens, "%ld", st->model.max_tokens > 0 && st->model.max_tokens < MAX_TOKENS ? st->model.max_tokens : (long)MAX_TOKENS);
+    body = pic_json_body(s->db, "SELECT json_object('model',?1,'max_tokens',CAST(?4 AS INTEGER),'stream',json('true'),'system',?2,'messages',json_array(json_object('role','user','content',?3)))", 4, st->model.id, system, user, max_tokens);
+    if (!body) {
+        (void)snprintf(err, errcap, "could not build the summary request");
+        return -1;
+    }
+    rc = pic_stream_post(st->net, s, &st->model, st->url, PIC_AUTH_X_API_KEY, extra, 2, body, &dec, NULL, 0, retryable, err, errcap);
+    free(body);
+    if (rc != 0) {
+        return -1;
+    }
+    /* A summary cut off at the token cap is incomplete: never a checkpoint. */
+    if (d.dec.msg.stop_reason && strcmp(d.dec.msg.stop_reason, "max_tokens") == 0) {
+        dec_end(&d);
+        (void)snprintf(err, errcap, "the summary hit the token cap and is incomplete");
+        return -1;
+    }
+    neutral = pic_neutral_from_anthropic(s->db, d.dec.msg.content);
+    *text = neutral ? pic_neutral_text(s->db, neutral) : NULL;
+    *usage = d.dec.msg.usage ? pic_strdup(d.dec.msg.usage) : NULL;
+    free(neutral);
+    dec_end(&d);
+    if (!*text) {
+        (void)snprintf(err, errcap, "the summary reply had no text");
+        return -1;
+    }
+    return 0;
+}
+
 static void anthropic_free(pic_provider *p) {
     state *st = p->state;
     if (st) {
@@ -225,6 +269,8 @@ int pic_provider_anthropic_new(pic_provider *p, const pic_model *m, const char *
     char endpoint[512];
     state *st = calloc(1, sizeof *st);
     p->reply = anthropic_reply;
+    p->summarize = anthropic_summarize;
+    p->context_window = m->context_window;
     p->free = anthropic_free;
     p->state = st;
     if (!st) {

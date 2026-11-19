@@ -148,7 +148,7 @@ static int script_reply(pic_provider *p, pic_store *s, int64_t submission, int64
         (void)snprintf(err, errcap, "cannot open script %s", (const char *)p->state);
         return -1;
     }
-    if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM pic_generation WHERE submission_id=? AND turn=?", -1, &q,
+    if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM pic_generation WHERE submission_id=? AND turn=? AND purpose='reply'", -1, &q,
                            NULL) == SQLITE_OK) {
         sqlite3_bind_int64(q, 1, submission);
         sqlite3_bind_int64(q, 2, turn);
@@ -182,6 +182,20 @@ static int script_reply(pic_provider *p, pic_store *s, int64_t submission, int64
     return rc;
 }
 
+/* A fixed summary, so scripted runs compact without a network. */
+static int script_summarize(pic_provider *p, pic_store *s, const char *system, const char *user, char **text,
+                            char **usage, int *retryable, char *err, size_t errcap) {
+    (void)p;
+    (void)s;
+    (void)system;
+    (void)err;
+    (void)errcap;
+    *retryable = 0;
+    *usage = NULL;
+    *text = dup_string(strstr(user, "<previous-summary>") ? "scripted summary, updated" : "scripted summary");
+    return *text ? 0 : -1;
+}
+
 static void script_free(pic_provider *p) {
     free(p->state);
     p->state = NULL;
@@ -189,6 +203,7 @@ static void script_free(pic_provider *p) {
 
 int pic_provider_script(pic_provider *p, const char *script) {
     p->reply = script_reply;
+    p->summarize = script_summarize;
     p->free = script_free;
     p->state = dup_string(script);
     return p->state ? 0 : -1;
