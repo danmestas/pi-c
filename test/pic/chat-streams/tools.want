@@ -1,0 +1,5 @@
+result: ok
+stop: toolUse
+usage: {"prompt_tokens":20,"completion_tokens":5,"total_tokens":25,"prompt_tokens_details":{"cached_tokens":4}}
+native: {"role":"assistant","content":null,"tool_calls":[{"id":"call_a","type":"function","function":{"name":"write","arguments":"{\"path\":\"notes.txt\",\"content\":\"hi\"}"}},{"id":"call_b","type":"function","function":{"name":"bash","arguments":"{\"command\":\"pwd\"}"}}]}
+neutral: [{"type":"toolCall","id":"call_a","name":"write","arguments":{"path":"notes.txt","content":"hi"}},{"type":"toolCall","id":"call_b","name":"bash","arguments":{"command":"pwd"}}]

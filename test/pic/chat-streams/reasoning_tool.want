@@ -1,0 +1,5 @@
+result: ok
+stop: toolUse
+usage: -
+native: {"role":"assistant","content":null,"tool_calls":[{"id":"call_r","type":"function","function":{"name":"bash","arguments":"{\"command\":\"true\"}"}}],"reasoning_content":"Check it."}
+neutral: [{"type":"thinking","thinking":"Check it.","signature":"reasoning_content"},{"type":"toolCall","id":"call_r","name":"bash","arguments":{"command":"true"}}]

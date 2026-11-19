@@ -1,0 +1,12 @@
+data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"Hello, "},"finish_reason":null}]}
+
+data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"\"world\"\n"},"finish_reason":null}]}
+
+data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25,"prompt_tokens_details":{"cached_tokens":4}}}
+
+data: [DONE]
+

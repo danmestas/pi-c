@@ -1,29 +1,14 @@
-/* Messages API provider: request built from the journal, sent over pic's own
- * HTTPS stack, streamed through the SSE framer and the event decoder.
- *
- * Retries inside one generation happen only before any byte of a successful
- * stream: connection failures, 429, 5xx and 529, honouring Retry-After. A
- * stream that breaks after it started fails this generation (retryable); the
- * loop journals that attempt and asks again. Other statuses fail for good. */
+/* Messages API adapter: the request built from the journal, streamed through
+ * the shared POST (provider_http.c) and the event decoder (anthropic.c). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #include "anthropic.h"
-#include "cred.h"
-#include "http.h"
-#include "net.h"
-#include "pic.h"
-#include "sse.h"
+#include "provider_http.h"
 
 #define API_VERSION "2026-10-21"
 #define MAX_TOKENS 64000
-#define HTTP_TRIES 4
-#define IDLE_SECONDS 120     /* a stream may pause while the model thinks */
-#define DEADLINE_SECONDS 900 /* one whole request */
-#define ERROR_BODY_CAP 8192
-#define KEY_CAP 512
 
 typedef struct {
     pic_model model; /* provider, id, key and headers from the registry */
@@ -31,43 +16,6 @@ typedef struct {
     pic_net *net;
 } state;
 
-typedef struct {
-    pic_http_resp *resp;
-    pic_sse *sse;
-    char error_body[ERROR_BODY_CAP];
-    size_t error_len;
-    int stream_failed;
-} sink;
-
-static char *dup_string(const char *s) {
-    size_t n = strlen(s) + 1;
-    char *p = malloc(n);
-    if (p) {
-        memcpy(p, s, n);
-    }
-    return p;
-}
-
-static int on_body(void *ctx, const char *bytes, size_t n) {
-    sink *k = ctx;
-    if (k->resp->status == 200) {
-        int rc = pic_sse_feed(k->sse, bytes, n);
-        if (rc != 0) {
-            k->stream_failed = 1;
-        }
-        return rc;
-    }
-    if (n > sizeof k->error_body - 1 - k->error_len) {
-        n = sizeof k->error_body - 1 - k->error_len;
-    }
-    memcpy(k->error_body + k->error_len, bytes, n);
-    k->error_len += n;
-    k->error_body[k->error_len] = '\0';
-    return 0;
-}
-
-/* The messages array: the user's text, each assistant content array as it was
- * received, and each run of tool results as one user message. */
 /* The messages array: the user's text; each assistant turn verbatim if this
  * provider, API and model produced it, else rebuilt from its neutral form
  * (thinking dropped, tool-call ids normalised); each run of tool results as
@@ -161,47 +109,11 @@ static char *build_body(pic_store *s, const state *st, const char *messages) {
     sqlite3_bind_text(q, 4, pic_tool_schemas, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 5, messages, -1, SQLITE_STATIC);
     if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
-        body = dup_string((const char *)sqlite3_column_text(q, 0));
+        body = pic_strdup((const char *)sqlite3_column_text(q, 0));
     }
     sqlite3_finalize(q);
     free(system_prompt);
     return body;
-}
-
-/* error.message from an error response body, or the status alone. */
-static void error_text(pic_store *s, int status, const char *body, char *err, size_t errcap) {
-    sqlite3_stmt *q = NULL;
-    const char *msg = NULL;
-    if (sqlite3_prepare_v2(s->db, "SELECT CASE WHEN json_valid(?1) THEN json_extract(?1,'$.error.message') END", -1, &q,
-                           NULL) == SQLITE_OK) {
-        sqlite3_bind_text(q, 1, body, -1, SQLITE_STATIC);
-        if (sqlite3_step(q) == SQLITE_ROW) {
-            msg = (const char *)sqlite3_column_text(q, 0);
-        }
-    }
-    (void)snprintf(err, errcap, "HTTP %d%s%.300s", status, msg ? ": " : "", msg ? msg : "");
-    sqlite3_finalize(q);
-}
-
-static void pause_ms(long ms) {
-    struct timespec ts;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (ms % 1000) * 1000000L;
-    while (nanosleep(&ts, &ts) != 0) {
-    }
-}
-
-/* Milliseconds to wait before try number `tryno` (1-based) after a failure. */
-static long backoff_ms(const pic_http_resp *r, int tryno) {
-    long ms = 500L << (tryno - 1);
-    if (r && r->retry_after[0]) {
-        char *end;
-        long secs = strtol(r->retry_after, &end, 10);
-        if (*end == '\0' && secs >= 0) {
-            ms = secs * 1000;
-        }
-    }
-    return ms > 30000 ? 30000 : ms;
 }
 
 /* Pi's stop reasons from the Messages API's. */
@@ -209,25 +121,52 @@ static char *stop_reason(const char *s) {
     if (!s) {
         return NULL;
     }
-    return dup_string(strcmp(s, "end_turn") == 0 || strcmp(s, "stop_sequence") == 0 ? "stop"
+    return pic_strdup(strcmp(s, "end_turn") == 0 || strcmp(s, "stop_sequence") == 0 ? "stop"
                       : strcmp(s, "max_tokens") == 0                                  ? "length"
                       : strcmp(s, "tool_use") == 0                                    ? "toolUse"
                       : strcmp(s, "pause_turn") == 0                                  ? "pause"
                                                                                       : s);
 }
 
-#define EXTRA_HEADERS 16
+/* The event decoder, wrapped for pic_stream_post. */
+typedef struct {
+    sqlite3 *db;
+    pic_anthropic dec;
+} decoding;
+
+static int dec_begin(void *ctx) {
+    decoding *d = ctx;
+    return pic_anthropic_init(&d->dec, d->db);
+}
+
+static int dec_finish(void *ctx, char *why, size_t cap) {
+    decoding *d = ctx;
+    if (pic_anthropic_finish(&d->dec) == 0 && !d->dec.msg.error) {
+        return 0;
+    }
+    (void)snprintf(why, cap, "%s", d->dec.msg.error ? d->dec.msg.error : d->dec.err);
+    return -1;
+}
+
+static int dec_event(void *ctx, const char *event, const char *data, size_t len) {
+    return pic_anthropic_event(&((decoding *)ctx)->dec, event, data, len);
+}
+
+static void dec_end(void *ctx) { pic_anthropic_free(&((decoding *)ctx)->dec); }
 
 static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t turn, pic_reply *out,
                            int *retryable, char *err, size_t errcap) {
     state *st = p->state;
-    char key[KEY_CAP], auth[KEY_CAP + 16], *messages, *body, extra[sizeof st->model.headers];
-    const char *headers[3 + EXTRA_HEADERS];
-    size_t nheaders = 0;
-    int rc = -1, keyed;
+    static const char *const extra[] = {"anthropic-version: " API_VERSION, "Accept: text/event-stream"};
+    decoding d;
+    pic_stream_decoder dec = {dec_begin, dec_event, dec_finish, dec_end, &d};
+    char *messages, *body, request_id[128];
+    int rc;
     (void)turn;
     *retryable = 0;
     memset(out, 0, sizeof *out);
+    memset(&d, 0, sizeof d);
+    d.db = s->db;
     messages = build_messages(s, st, submission, err, errcap);
     body = messages ? build_body(s, st, messages) : NULL;
     sqlite3_free(messages);
@@ -237,102 +176,28 @@ static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, in
         }
         return -1;
     }
-    keyed = pic_cred_get(st->model.key_env, st->model.key_literal, key, sizeof key, err, errcap);
-    if (keyed < 0) {
-        free(body);
-        return -1;
-    }
-    auth[0] = '\0';
-    if (keyed == 0) {
-        (void)snprintf(auth, sizeof auth, "x-api-key: %s", key);
-        headers[nheaders++] = auth;
-    }
-    pic_cred_wipe(key, sizeof key);
-    headers[nheaders++] = "anthropic-version: " API_VERSION;
-    headers[nheaders++] = "Accept: text/event-stream";
-    /* Headers from the models file, one per line. */
-    (void)snprintf(extra, sizeof extra, "%s", st->model.headers);
-    for (char *line = extra; *line && nheaders < sizeof headers / sizeof headers[0];) {
-        char *nl = strchr(line, '\n');
-        if (nl) {
-            *nl = '\0';
-        }
-        headers[nheaders++] = line;
-        if (!nl) {
-            break;
-        }
-        line = nl + 1;
-    }
-    for (int tryno = 1; tryno <= HTTP_TRIES; tryno++) {
-        pic_http_resp resp;
-        pic_anthropic dec;
-        pic_sse sse;
-        sink k;
-        int post, transient;
-        memset(&k, 0, sizeof k);
-        if (pic_anthropic_init(&dec, s->db) != 0 ||
-            pic_sse_init(&sse, 1u << 20, PIC_MESSAGE_CAP, pic_anthropic_event, &dec) != 0) {
-            pic_anthropic_free(&dec);
-            (void)snprintf(err, errcap, "out of memory");
-            break;
-        }
-        k.resp = &resp;
-        k.sse = &sse;
-        pic_http_resp_init(&resp, on_body, &k);
-        post = pic_http_post(st->net, st->url, headers, nheaders, body, strlen(body), &resp, IDLE_SECONDS,
-                             DEADLINE_SECONDS, err, errcap);
-        pic_fault("after-response");
-        if (resp.status == 200) {
-            if (post == 0 && !k.stream_failed && pic_sse_pending(&sse) == 0 && pic_anthropic_finish(&dec) == 0 &&
-                !dec.msg.error) {
-                out->native = dec.msg.content;
-                dec.msg.content = NULL;
-                out->neutral = out->native ? pic_neutral_from_anthropic(s->db, out->native) : NULL;
-                out->stop_reason = stop_reason(dec.msg.stop_reason);
-                out->usage = dec.msg.usage ? dup_string(dec.msg.usage) : NULL;
-                out->request_id = resp.request_id[0] ? dup_string(resp.request_id) : NULL;
-                out->provider = dup_string(st->model.provider);
-                out->api = dup_string(pic_api_name(st->model.api));
-                out->model = dup_string(st->model.id);
-                rc = out->native && out->neutral && out->provider && out->api && out->model ? 0 : -1;
-            } else {
-                /* The stream broke after it began: no retry here. */
-                char why[320];
-                (void)snprintf(why, sizeof why, "%s",
-                               dec.msg.error ? dec.msg.error
-                               : dec.err[0] ? dec.err
-                               : post != 0  ? err
-                                            : "incomplete stream");
-                *retryable = 1;
-                (void)snprintf(err, errcap, "stream failed: %.300s", why);
-            }
-            pic_sse_free(&sse);
-            pic_anthropic_free(&dec);
-            break;
-        }
-        pic_sse_free(&sse);
-        pic_anthropic_free(&dec);
-        transient = post != 0 ? !pic_net_tls_failed(st->net)
-                              : resp.status == 429 || resp.status == 529 || resp.status >= 500;
-        if (post == 0) {
-            error_text(s, resp.status, k.error_body, err, errcap);
-        }
-        if (!transient) {
-            break;
-        }
-        *retryable = 1;
-        if (tryno < HTTP_TRIES) {
-            pause_ms(backoff_ms(post == 0 ? &resp : NULL, tryno));
-        }
-    }
-    pic_cred_wipe(auth, sizeof auth);
+    rc = pic_stream_post(st->net, s, &st->model, st->url, PIC_AUTH_X_API_KEY, extra, 2, body, &dec, request_id,
+                         sizeof request_id, retryable, err, errcap);
     free(body);
     if (rc != 0) {
-        pic_reply_free(out);
-    } else {
-        *retryable = 0;
+        return -1;
     }
-    return rc;
+    out->native = d.dec.msg.content;
+    d.dec.msg.content = NULL;
+    out->neutral = out->native ? pic_neutral_from_anthropic(s->db, out->native) : NULL;
+    out->stop_reason = stop_reason(d.dec.msg.stop_reason);
+    out->usage = d.dec.msg.usage ? pic_strdup(d.dec.msg.usage) : NULL;
+    out->request_id = request_id[0] ? pic_strdup(request_id) : NULL;
+    out->provider = pic_strdup(st->model.provider);
+    out->api = pic_strdup(pic_api_name(st->model.api));
+    out->model = pic_strdup(st->model.id);
+    dec_end(&d);
+    if (!out->native || !out->neutral || !out->provider || !out->api || !out->model) {
+        pic_reply_free(out);
+        (void)snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    return 0;
 }
 
 static void anthropic_free(pic_provider *p) {
@@ -346,16 +211,10 @@ static void anthropic_free(pic_provider *p) {
     p->state = NULL;
 }
 
-int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *url, const char *workspace,
-                           char *err, size_t errcap) {
+int pic_provider_anthropic_new(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
+                               size_t errcap) {
     char endpoint[512];
-    state *st;
-    if (model->api != PIC_API_ANTHROPIC) {
-        (void)snprintf(err, errcap, "%s models are not supported yet (provider %s)", pic_api_name(model->api),
-                       model->provider);
-        return -1;
-    }
-    st = calloc(1, sizeof *st);
+    state *st = calloc(1, sizeof *st);
     p->reply = anthropic_reply;
     p->free = anthropic_free;
     p->state = st;
@@ -363,9 +222,9 @@ int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *
         (void)snprintf(err, errcap, "out of memory");
         return -1;
     }
-    st->model = *model;
-    pic_model_url(model, endpoint, sizeof endpoint);
-    if (!(st->url = dup_string(url ? url : endpoint)) || !(st->workspace = dup_string(workspace))) {
+    st->model = *m;
+    pic_model_url(m, endpoint, sizeof endpoint);
+    if (!(st->url = pic_strdup(url ? url : endpoint)) || !(st->workspace = pic_strdup(workspace))) {
         (void)snprintf(err, errcap, "out of memory");
         return -1;
     }

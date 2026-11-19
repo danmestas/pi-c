@@ -1,0 +1,5 @@
+result: ok
+stop: stop
+usage: -
+native: {"role":"assistant","content":"4","reasoning_content":"Two plus two."}
+neutral: [{"type":"thinking","thinking":"Two plus two.","signature":"reasoning_content"},{"type":"text","text":"4"}]

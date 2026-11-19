@@ -1,0 +1,8 @@
+data: {"id":"c5","choices":[{"index":0,"delta":{"role":"assistant","reasoning":"Plan.","reasoning_details":[{"type":"reasoning.text","text":"Plan.","signature":"SIG-OR","format":"anthropic-claude-v1","index":0}]},"finish_reason":null}]}
+
+data: {"id":"c5","choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.encrypted","data":"ENC==","format":"anthropic-claude-v1","index":1}]},"finish_reason":null}]}
+
+data: {"id":"c5","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}
+
+data: [DONE]
+

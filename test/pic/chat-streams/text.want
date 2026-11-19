@@ -1,0 +1,5 @@
+result: ok
+stop: stop
+usage: {"prompt_tokens":20,"completion_tokens":5,"total_tokens":25,"prompt_tokens_details":{"cached_tokens":4}}
+native: {"role":"assistant","content":"Hello, \"world\"\n"}
+neutral: [{"type":"text","text":"Hello, \"world\"\n"}]

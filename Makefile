@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-sse test-decode test-http test-models test-provider fuzz-decode fuzz-http bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-sse test-decode test-http test-models test-provider fuzz-decode fuzz-http fuzz-chat bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -81,8 +81,10 @@ help:
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
 PIC_SRC := src/store.c src/loop.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c \
-	src/sse.c src/anthropic.c src/http.c src/net.c src/cred.c src/models.c src/transform.c src/main.c
-PIC_HDR := src/pic.h src/sse.h src/anthropic.h src/http.h src/net.h src/cred.h src/models.h
+	src/sse.c src/anthropic.c src/openai_chat.c src/provider_http.c src/provider_chat.c src/http.c src/net.c src/cred.c \
+	src/models.c src/transform.c src/main.c
+PIC_HDR := src/pic.h src/sse.h src/anthropic.h src/openai_chat.h src/provider_http.h src/http.h src/net.h src/cred.h \
+	src/models.h
 PIC_VENDOR := vendor/libfossil
 # Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
 # links only libc, libm and pthread. No iconv, no -ldl, no system zlib.
@@ -222,9 +224,10 @@ build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 test-sse: build/pic/dev/test_sse
 	build/pic/dev/test_sse
 
-build/pic/dev/decode_stream: test/pic/decode_stream.c src/anthropic.c src/anthropic.h src/sse.c src/sse.h $(PIC_DEV_V)
+build/pic/dev/decode_stream: test/pic/decode_stream.c src/anthropic.c src/anthropic.h src/openai_chat.c src/openai_chat.h \
+		src/sse.c src/sse.h $(PIC_DEV_V)
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) -o $@ test/pic/decode_stream.c src/anthropic.c src/sse.c $(PIC_DEV_V) $(PIC_LIBS)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) -o $@ test/pic/decode_stream.c src/anthropic.c src/openai_chat.c src/sse.c $(PIC_DEV_V) $(PIC_LIBS)
 
 test-decode: build/pic/dev/decode_stream
 	sh test/pic/decode.sh build/pic/dev/decode_stream
@@ -256,3 +259,12 @@ fuzz-http: build/pic/fuzz/fuzz_http
 	@mkdir -p build/pic/fuzz/http-corpus build/pic/fuzz/findings
 	build/pic/fuzz/fuzz_http -max_total_time=$(FUZZ_SECONDS) -max_len=4096 -timeout=10 -dict=test/fuzz/http.dict \
 		-artifact_prefix=build/pic/fuzz/findings/http- build/pic/fuzz/http-corpus test/fuzz/http-seeds
+
+build/pic/fuzz/fuzz_chat: test/fuzz/fuzz_chat.c src/openai_chat.c src/openai_chat.h src/sse.c src/sse.h build/pic/fuzz/sqlite3.o
+	$(FUZZ_CC) $(PIC_WARN) $(FUZZ_FLAGS) -Isrc -isystem $(PIC_VENDOR) -o $@ test/fuzz/fuzz_chat.c src/openai_chat.c src/sse.c \
+		build/pic/fuzz/sqlite3.o -lm -lpthread
+
+fuzz-chat: build/pic/fuzz/fuzz_chat
+	@mkdir -p build/pic/fuzz/chat-corpus build/pic/fuzz/findings
+	build/pic/fuzz/fuzz_chat -max_total_time=$(FUZZ_SECONDS) -max_len=8192 -timeout=10 -dict=test/fuzz/sse.dict \
+		-artifact_prefix=build/pic/fuzz/findings/chat- build/pic/fuzz/chat-corpus test/fuzz/chat-seeds

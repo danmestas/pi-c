@@ -1,0 +1,5 @@
+result: ok
+stop: stop
+usage: -
+native: {"role":"assistant","content":"crlf"}
+neutral: [{"type":"text","text":"crlf"}]

@@ -1,0 +1,5 @@
+result: ok
+stop: stop
+usage: -
+native: {"role":"assistant","content":"ok","reasoning":"Thinking."}
+neutral: [{"type":"thinking","thinking":"Thinking.","signature":"reasoning"},{"type":"text","text":"ok"}]

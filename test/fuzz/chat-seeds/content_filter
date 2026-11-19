@@ -1,0 +1,6 @@
+data: {"id":"c6","choices":[{"index":0,"delta":{"role":"assistant","content":"I cannot"},"finish_reason":null}]}
+
+data: {"id":"c6","choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}
+
+data: [DONE]
+

@@ -8,14 +8,24 @@ SERVER=${SERVER:?set SERVER to the fake_server binary}
 FAULTS=yes # --no-faults: skip cases that need crash hooks (the release build has none)
 [ "${1:-}" = --no-faults ] && FAULTS=no
 STREAMS=$(cd "$(dirname "$0")/streams" && pwd)
+CHAT=$(cd "$(dirname "$0")/chat-streams" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-provider.XXXXXX")
 spid=
 cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+# Runs pic with a crash hook and requires the hook's own exit status (77), so
+# an unrelated failure cannot pass for the crash.
+expect_crash() {
+    point=$1
+    shift
+    rc=0
+    env PIC_CRASH_AT="$point" "$PIC" --db "$DB" --workspace "$WS" "$@" 2>/dev/null || rc=$?
+    [ "$rc" = 77 ] || fail "expected a crash at $point, got exit $rc"
+}
 
 SENTINEL="pic-sentinel-key-$$-7f3a9c"
-export ANTHROPIC_API_KEY="$SENTINEL"
+export ANTHROPIC_API_KEY="$SENTINEL" OPENROUTER_API_KEY="$SENTINEL"
 
 serve() { # serve NAME SPEC...: start a fake server for the next case
     [ -n "$spid" ] && kill "$spid" 2>/dev/null && wait "$spid" 2>/dev/null || true
@@ -94,8 +104,7 @@ printf 'PASS: tool call runs and its result is sent back under its id\n'
 if [ "$FAULTS" = yes ]; then
     for target in model-a model-b; do
         case_ "switch-$target" "sse:$STREAMS/thinking_tool.sse" "sse:$STREAMS/text.sse"
-        if env PIC_CRASH_AT=after-result:1 "$PIC" --db "$DB" --workspace "$WS" run --model anthropic/model-a \
-            --api-url "$URL" 2>/dev/null; then fail "switch: no crash"; fi
+        expect_crash after-result:1 run --model anthropic/model-a --api-url "$URL"
         "$PIC" --db "$DB" --workspace "$WS" run --model "anthropic/$target" --api-url "$URL" 2>> "$T/stderr" ||
             fail "switch to $target: run failed"
         [ "$(status)" = answered ] || fail "switch to $target: $(status)"
@@ -199,10 +208,82 @@ printf 'PASS: a crash mid-stream is recovered as a failed attempt\n'
 
 # Without a key nothing is sent and the error says what to set.
 case_ nokey "sse:$STREAMS/text.sse"
-if ANTHROPIC_API_KEY= pic run --provider anthropic --api-url "$URL" 2> "$T/nokey.err"; then fail "nokey: succeeded"; fi
+# env, not a prefix on the pic function: POSIX sh lets such an assignment persist.
+if env ANTHROPIC_API_KEY= "$PIC" --db "$DB" --workspace "$WS" run --api-url "$URL" 2> "$T/nokey.err"; then
+    fail "nokey: succeeded"
+fi
 grep -q 'ANTHROPIC_API_KEY is not set' "$T/nokey.err" || fail "nokey: $(cat "$T/nokey.err")"
 [ "$(requests)" = 0 ] || fail "nokey: a request was sent"
 printf 'PASS: a missing key sends nothing\n'
+
+# ---- Chat Completions (OpenRouter, OpenAI, compatible servers)
+chat() { pic run --model openrouter/test/model --api-url "$URL" 2>> "$T/stderr"; }
+
+case_ chat-text "sse:$CHAT/text.sse"
+chat > "$T/out" || fail "chat text: run failed"
+[ "$(status)" = answered ] || fail "chat text: $(status)"
+pic dump | grep -q 'answer | \[{"type":"text","text":"Hello, \\"world\\"\\n"}\]$' || fail "chat text: answer"
+req="$LOG/1.req"
+grep -q "^Authorization: Bearer $SENTINEL" "$req" || fail "chat text: key not sent as a bearer token"
+grep -q '"model":"test/model"' "$req" || fail "chat text: model"
+grep -q '"messages":\[{"role":"system","content":"You are a coding assistant' "$req" || fail "chat text: system message"
+grep -q '{"role":"user","content":"make notes"}' "$req" || fail "chat text: user message"
+grep -q '"tools":\[{"type":"function","function":{"name":"read"' "$req" || fail "chat text: tools"
+grep -q '"stream_options":{"include_usage":true}' "$req" || fail "chat text: usage requested"
+pic dump | grep -q '^generation 1 1.0.1 done stop=stop' || fail "chat text: generation"
+printf 'PASS: chat: text answer and request shape\n'
+
+case_ chat-tools "sse:$CHAT/tools.sse" "sse:$CHAT/text.sse"
+chat || fail "chat tools: run failed"
+[ "$(cat "$WS/notes.txt")" = hi ] || fail "chat tools: first call did not run"
+grep -q '{"role":"assistant","content":null,"tool_calls":\[{"id":"call_a","type":"function","function":{"name":"write","arguments":"{\\"path\\":\\"notes.txt\\",\\"content\\":\\"hi\\"}"}},{"id":"call_b"' "$LOG/2.req" ||
+    fail "chat tools: turn not replayed verbatim"
+grep -q '{"role":"tool","tool_call_id":"call_a","content":"Successfully wrote to notes.txt"},{"role":"tool","tool_call_id":"call_b","content":"' "$LOG/2.req" ||
+    fail "chat tools: results not sent as tool messages in order"
+printf 'PASS: chat: parallel calls run and go back as tool messages\n'
+
+case_ chat-reasoning "sse:$CHAT/reasoning_tool.sse" "sse:$CHAT/text.sse"
+chat || fail "chat reasoning: run failed"
+grep -q '"tool_calls":\[{"id":"call_r".*\],"reasoning_content":"Check it."}' "$LOG/2.req" ||
+    fail "chat reasoning: reasoning not replayed under its own field"
+printf 'PASS: chat: reasoning goes back under the field it came in\n'
+
+case_ chat-nofinish "sse:$CHAT/no_finish.sse" "sse:$CHAT/text.sse"
+chat || fail "chat no finish: run failed"
+[ "$(status) $(failed_generations)" = "answered 1" ] || fail "chat no finish: $(status) $(failed_generations)"
+case_ chat-error "sse:$CHAT/error.sse" "sse:$CHAT/text.sse"
+chat || fail "chat error: run failed"
+[ "$(status) $(failed_generations)" = "answered 1" ] || fail "chat error: $(status) $(failed_generations)"
+pic dump | grep -q '^generation 1 1.0.1 failed | stream failed: Upstream overloaded$' || fail "chat error: message"
+case_ chat-filter "sse:$CHAT/content_filter.sse"
+if chat; then fail "chat filter: succeeded"; fi
+[ "$(status)" = failed ] || fail "chat filter: $(status)"
+printf 'PASS: chat: broken streams retried, a content filter fails the submission\n'
+
+# Across providers, both ways: an Anthropic turn continued by a Chat model,
+# and a Chat turn continued by an Anthropic model.
+if [ "$FAULTS" = yes ]; then
+    case_ cross-a2c "sse:$STREAMS/thinking_tool.sse" "sse:$CHAT/text.sse"
+    expect_crash after-result:1 run --model anthropic/model-a --api-url "$URL"
+    chat || fail "a2c: run failed"
+    [ "$(status)" = answered ] || { pic dump >&2; ls "$LOG" >&2; fail "a2c: $(status)"; }
+    if grep -qi 'thinking\|SIG-A' "$LOG/2.req"; then fail "a2c: Anthropic thinking sent to a Chat model"; fi
+    grep -q '{"role":"assistant","content":null,"tool_calls":\[{"id":"call_item_1","type":"function","function":{"name":"write","arguments":"{\\"path\\":\\"t.txt\\",\\"content\\":\\"x\\"}"}}\]}' "$LOG/2.req" ||
+        fail "a2c: call not rebuilt for Chat Completions"
+    grep -q '{"role":"tool","tool_call_id":"call_item_1","content":"Successfully wrote to t.txt"}' "$LOG/2.req" ||
+        fail "a2c: result id not normalised to match"
+
+    case_ cross-c2a "sse:$CHAT/reasoning_tool.sse" "sse:$STREAMS/text.sse"
+    expect_crash after-result:1 run --model openrouter/test/model --api-url "$URL"
+    pic run --model anthropic/model-x --api-url "$URL" 2>> "$T/stderr" || fail "c2a: run failed"
+    [ "$(status)" = answered ] || fail "c2a: $(status)"
+    if grep -q 'reasoning_content\|Check it' "$LOG/2.req"; then fail "c2a: Chat reasoning sent to Anthropic"; fi
+    grep -q '{"role":"assistant","content":\[{"type":"tool_use","id":"call_r","name":"bash","input":{"command":"true"}}\]}' "$LOG/2.req" ||
+        fail "c2a: call not rebuilt for the Messages API"
+    grep -q '"tool_use_id":"call_r"' "$LOG/2.req" || fail "c2a: result id"
+    pic check > /dev/null || fail "cross: integrity"
+    printf 'PASS: a conversation moves between Anthropic and Chat Completions both ways\n'
+fi
 
 # The key went to the server and nowhere else: not the database, its WAL, or
 # anything pic printed.

@@ -1,0 +1,5 @@
+result: ok
+stop: stop
+usage: -
+native: {"role":"assistant","content":"done","reasoning":"Plan.","reasoning_details":[{"type":"reasoning.text","text":"Plan.","signature":"SIG-OR","format":"anthropic-claude-v1","index":0},{"type":"reasoning.encrypted","data":"ENC==","format":"anthropic-claude-v1","index":1}]}
+neutral: [{"type":"thinking","thinking":"Plan.","signature":"[{\"type\":\"reasoning.text\",\"text\":\"Plan.\",\"signature\":\"SIG-OR\",\"format\":\"anthropic-claude-v1\",\"index\":0},{\"type\":\"reasoning.encrypted\",\"data\":\"ENC==\",\"format\":\"anthropic-claude-v1\",\"index\":1}]"},{"type":"text","text":"done"}]
