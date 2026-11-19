@@ -1,0 +1,30 @@
+#!/bin/sh
+# Journals written by earlier pic versions open with the current one: the
+# schema-3 fixture is migrated in place, passes pic check, keeps its history,
+# and takes new work. Needs the sqlite3 command to build the fixture.
+set -eu
+PIC=${PIC:?set PIC to the pic binary}
+command -v sqlite3 > /dev/null || { echo "migrate: skipped, no sqlite3 command"; exit 0; }
+T=$(mktemp -d "${TMPDIR:-/tmp}/pic-migrate.XXXXXX")
+trap 'rm -rf -- "$T"' EXIT HUP INT TERM
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+DB="$T/journal.sqlite"
+mkdir "$T/ws"
+sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
+pic() { "$PIC" --db "$DB" --workspace "$T/ws" "$@"; }
+
+pic check > /dev/null || fail "migrated journal fails pic check"
+out=$(pic dump)
+printf '%s\n' "$out" | grep -qF 'entry 2 1 assistant | [{"type":"thinking","thinking":"Write it.","signature":"SIG-OLD"},{"type":"toolCall","id":"toolu_old","name":"write","arguments":{"path":"notes.txt","content":"hi"}}]' ||
+    fail "reply not converted to the neutral form"
+printf '%s\n' "$out" | grep -q '^entry 4 1 answer | \[{"type":"text","text":"done"}\]$' || fail "answer"
+printf '%s\n' "$out" | grep -q '^generation 1 1.0.1 done stop=toolUse' || fail "stop reasons not renamed"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 4 ] || fail "version not 4"
+[ "$(sqlite3 "$DB" "SELECT provider || '/' || model || ' ' || (native LIKE '%tool_use%') FROM pic_entry WHERE seq=2")" = \
+    "anthropic/unknown 1" ] || fail "origin or native form"
+printf 'tool write new.txt again\ntext done again\n' > "$T/script"
+pic submit job-2 'more' > /dev/null
+pic run --script "$T/script"
+pic check > /dev/null || fail "journal broken after new work"
+[ "$(cat "$T/ws/new.txt")" = again ] || fail "new work did not run"
+printf 'PASS: a schema-3 journal migrates and keeps working\n'

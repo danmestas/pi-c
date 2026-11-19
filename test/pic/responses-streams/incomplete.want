@@ -1,0 +1,5 @@
+result: ok
+stop: length
+usage: -
+native: [{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Hello, \"world\"\n","annotations":[]}]}]
+neutral: [{"type":"text","text":"Hello, \"world\"\n"}]

@@ -1,0 +1,7 @@
+result: ok
+id: msg_tt
+model: model-a
+stop: tool_use
+usage: {"input_tokens":30,"output_tokens":20}
+error: -
+content: [{"type":"thinking","thinking":"Write it.","signature":"SIG-A-123"},{"type":"tool_use","id":"call|item.1","name":"write","input":{"path":"t.txt","content":"x"}}]

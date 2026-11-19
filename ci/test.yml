@@ -14,7 +14,7 @@ jobs:
       - name: fuzz smoke (LLVM clang only)
         run: |
           if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
-            make fuzz-decode FUZZ_SECONDS=30 && make fuzz-http FUZZ_SECONDS=30
+            make fuzz-decode FUZZ_SECONDS=30 && make fuzz-http FUZZ_SECONDS=30 && make fuzz-chat FUZZ_SECONDS=30 && make fuzz-responses FUZZ_SECONDS=30
           else
             echo "fuzz: skipped, no LLVM clang with libFuzzer on this runner"
           fi

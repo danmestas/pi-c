@@ -1,0 +1,5 @@
+result: ok
+stop: toolUse
+usage: {"input_tokens":30,"input_tokens_details":{"cached_tokens":0},"output_tokens":12,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":42}
+native: [{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Plan the fix."}],"encrypted_content":"ENC-RS-1"},{"type":"function_call","id":"fc_1","call_id":"call_1","name":"write","arguments":"{\"path\":\"notes.txt\",\"content\":\"hi\"}","status":"completed"},{"type":"function_call","id":"fc_2","call_id":"call_2","name":"bash","arguments":"{\"command\":\"pwd\"}","status":"completed"}]
+neutral: [{"type":"thinking","thinking":"Plan the fix.","signature":"{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Plan the fix.\"}],\"encrypted_content\":\"ENC-RS-1\"}"},{"type":"toolCall","id":"call_1|fc_1","name":"write","arguments":{"path":"notes.txt","content":"hi"}},{"type":"toolCall","id":"call_2|fc_2","name":"bash","arguments":{"command":"pwd"}}]

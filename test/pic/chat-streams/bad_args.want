@@ -1,0 +1,5 @@
+result: ok
+stop: length
+usage: -
+native: {"role":"assistant","content":null,"tool_calls":[{"id":"call_x","type":"function","function":{"name":"write","arguments":"{\"path\": \"big.txt\", \"content\": \"aa"}}]}
+neutral: [{"type":"toolCall","id":"call_x","name":"write","arguments":{"pic_invalid_input":"{\"path\": \"big.txt\", \"content\": \"aa"}}]

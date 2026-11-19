@@ -1,0 +1,8 @@
+data: {"id":"c3","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Two plus "},"finish_reason":null}]}
+
+data: {"id":"c3","choices":[{"index":0,"delta":{"reasoning_content":"two."},"finish_reason":null}]}
+
+data: {"id":"c3","choices":[{"index":0,"delta":{"content":"4"},"finish_reason":"stop"}]}
+
+data: [DONE]
+

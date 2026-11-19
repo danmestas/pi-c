@@ -89,10 +89,14 @@ static int append_result(pic_store *s, sqlite3_int64 submission, const char *bod
 }
 
 void pic_reply_free(pic_reply *r) {
-    free(r->content);
+    free(r->native);
+    free(r->neutral);
     free(r->stop_reason);
     free(r->usage);
     free(r->request_id);
+    free(r->provider);
+    free(r->api);
+    free(r->model);
     memset(r, 0, sizeof *r);
 }
 
@@ -472,39 +476,46 @@ static int record_reply(pic_store *s, sqlite3_int64 submission, sqlite3_int64 ge
     const char *stop = r->stop_reason ? r->stop_reason : "";
     int refusal = strcmp(stop, "refusal") == 0;
     const char *kind;
+    if (!r->native || !r->neutral || !r->provider || !r->api || !r->model) {
+        (void)snprintf(s->err, sizeof s->err, "provider reply is missing its content or origin");
+        return -1;
+    }
     {
         sqlite3_stmt *q = NULL;
         if (sqlite3_prepare_v2(s->db,
-                               "SELECT json_valid(?1) AND json_type(?1)='array',"
-                               " (SELECT count(*) FROM json_each(?1) WHERE json_extract(value,'$.type')='tool_use')",
+                               "SELECT json_valid(?1) AND json_type(?1)='array' AND json_valid(?2),"
+                               " (SELECT count(*) FROM json_each(?1) WHERE json_extract(value,'$.type')='toolCall')",
                                -1, &q, NULL) != SQLITE_OK) {
             return sql_fail(s);
         }
-        sqlite3_bind_text(q, 1, r->content, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 1, r->neutral, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, r->native, -1, SQLITE_STATIC);
         if (sqlite3_step(q) != SQLITE_ROW || sqlite3_column_int(q, 0) != 1) {
             sqlite3_finalize(q);
-            (void)snprintf(s->err, sizeof s->err, "provider content is not a JSON array");
+            (void)snprintf(s->err, sizeof s->err, "provider content is not valid JSON");
             return -1;
         }
         calls = sqlite3_column_int64(q, 1);
         sqlite3_finalize(q);
     }
-    kind = refusal || calls > 0 || strcmp(stop, "pause_turn") == 0 ? "assistant" : "answer";
-    if (append_entry(s, submission, kind, r->content) != 0) {
+    kind = refusal || calls > 0 || strcmp(stop, "pause") == 0 ? "assistant" : "answer";
+    if (run_stmt(s, "INSERT INTO pic_entry(submission_id,kind,body,native,provider,api,model) VALUES(?,?,?,?,?,?,?)",
+                 "itttttt", submission, kind, r->neutral, r->native, r->provider, r->api, r->model) != 0) {
         return -1;
     }
     entry = sqlite3_last_insert_rowid(s->db);
     if (!refusal && calls > 0) {
-        /* Tool calls in content order. A call with input that is not an
-         * object still becomes an effect; the tool reports the bad input. */
+        /* Tool calls in content order, from the neutral form, the same for
+         * every provider. Arguments that are not an object still make an
+         * effect; the tool reports the bad input. */
         if (run_stmt(s,
                      "INSERT INTO pic_effect(entry_seq,ordinal,call_id,tool,input,replay_safe,state)"
                      " SELECT ?1, row_number() OVER (ORDER BY key) - 1,"
                      " coalesce(json_extract(value,'$.id'),''), coalesce(json_extract(value,'$.name'),''),"
-                     " coalesce(json(json_extract(value,'$.input')),'null'),"
+                     " coalesce(json(json_extract(value,'$.arguments')),'null'),"
                      " coalesce(json_extract(value,'$.name') IN ('read','write','edit'), 0), 'intent'"
-                     " FROM json_each(?2) WHERE json_extract(value,'$.type')='tool_use'",
-                     "it", entry, r->content) != 0) {
+                     " FROM json_each(?2) WHERE json_extract(value,'$.type')='toolCall'",
+                     "it", entry, r->neutral) != 0) {
             return -1;
         }
     }

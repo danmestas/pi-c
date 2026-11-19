@@ -23,8 +23,7 @@ static int usage(void) {
     return 2;
 }
 
-static const char default_model[] = "claude-opus-5-5";
-static const char default_url[] = "https://api.anthropic.com/v1/messages";
+static const char default_model[] = "anthropic/claude-opus-5-5";
 
 /* WORKSPACE/.pic/journal.sqlite, creating .pic if needed. */
 static int default_db(const char *workspace, char *out, size_t cap) {
@@ -57,7 +56,18 @@ static int print_result(pic_store *s, const char *id) {
     return rc;
 }
 
-/* submit under a fresh key, run with the Messages API provider, print the answer. */
+/* A provider for a model name ("provider/model") from the registry; url,
+ * when not NULL, replaces the model's endpoint. */
+static int model_provider(pic_provider *p, const char *name, const char *url, const char *workspace, char *err,
+                          size_t errcap) {
+    pic_model m;
+    if (pic_model_resolve(name, &m, err, errcap) != 0) {
+        return -1;
+    }
+    return pic_provider_for_model(p, &m, url, workspace, err, errcap);
+}
+
+/* submit under a fresh key, run with the model's provider, print the answer. */
 static int ask(pic_store *s, const char *workspace, const char *model, const char *url, int exec_seconds,
                const char *text) {
     char key[64];
@@ -71,7 +81,7 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
         return -1;
     }
     fprintf(stderr, "pic: %s (pic cancel %s to stop it)\n", key, key);
-    if (pic_provider_anthropic(&provider, url, model, workspace, s->err, sizeof s->err) != 0) {
+    if (model_provider(&provider, model, url, workspace, s->err, sizeof s->err) != 0) {
         if (provider.free) {
             provider.free(&provider);
         }
@@ -142,7 +152,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (strcmp(argv[i], "ask") == 0 && argc - i == 2) {
-        rc = ask(&s, workspace, model, default_url, exec_seconds, argv[i + 1]);
+        rc = ask(&s, workspace, model, NULL, exec_seconds, argv[i + 1]);
     } else if (strcmp(argv[i], "submit") == 0 && argc - i == 3) {
         int duplicate = 0;
         rc = pic_submit(&s, argv[i + 1], argv[i + 2], &duplicate);
@@ -155,7 +165,7 @@ int main(int argc, char **argv) {
             puts("cancelled");
         }
     } else if (strcmp(argv[i], "run") == 0) {
-        const char *provider_name = NULL, *script = NULL, *url = default_url;
+        const char *provider_name = NULL, *script = NULL, *url = NULL;
         pic_provider provider;
         memset(&provider, 0, sizeof provider);
         for (int j = i + 1; j < argc; j += 2) {
@@ -176,10 +186,13 @@ int main(int argc, char **argv) {
                 return usage();
             }
         }
-        if (script && !provider_name) {
+        if (script && provider_name) {
+            pic_close(&s);
+            return usage();
+        } else if (script) {
             rc = pic_provider_script(&provider, script);
-        } else if (!script && provider_name && strcmp(provider_name, "anthropic") == 0) {
-            rc = pic_provider_anthropic(&provider, url, model, workspace, s.err, sizeof s.err);
+        } else if (!script) {
+            rc = model_provider(&provider, model, url, workspace, s.err, sizeof s.err);
         } else {
             pic_close(&s);
             return usage();

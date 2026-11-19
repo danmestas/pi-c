@@ -6,9 +6,10 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "3"
+#define PIC_SCHEMA_VERSION "4"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -29,14 +30,21 @@ int pic_commit(pic_store *s);
 void pic_rollback(pic_store *s);
 int pic_check(pic_store *s); /* hand-enforced integrity: foreign_keys is OFF */
 
-/* One assistant message from a provider. content is the provider's JSON array
- * of content blocks, journaled verbatim and replayed byte for byte; tool calls
- * are its tool_use blocks. */
+/* One assistant message from a provider, in two forms. native is what the
+ * provider sent, journaled verbatim and replayed byte for byte to the same
+ * provider, API and model (signatures and reasoning stay valid). neutral is
+ * Pi's provider-neutral content array, which tool calls are taken from and
+ * which other providers are sent:
+ *   {"type":"text","text"}  {"type":"thinking","thinking","signature"?,"redacted"?}
+ *   {"type":"toolCall","id","name","arguments":{...}}
+ * stop_reason is normalised to Pi's: stop, length, toolUse, refusal, pause. */
 typedef struct {
-    char *content;     /* JSON array */
-    char *stop_reason; /* end_turn, tool_use, max_tokens, refusal, pause_turn, ... */
+    char *native;      /* provider's content, JSON */
+    char *neutral;     /* JSON array */
+    char *stop_reason; /* stop, length, toolUse, refusal, pause */
     char *usage;       /* JSON object or NULL */
     char *request_id;  /* provider request id or NULL */
+    char *provider, *api, *model; /* origin of the reply */
 } pic_reply;
 void pic_reply_free(pic_reply *r);
 
@@ -52,9 +60,16 @@ typedef struct pic_provider {
 
 /* Scripted provider: turn N of a submission is line N+1 of the script. */
 int pic_provider_script(pic_provider *p, const char *script);
-/* Messages API provider over pic's own HTTPS stack. */
-int pic_provider_anthropic(pic_provider *p, const char *url, const char *model, const char *workspace, char *err,
-                           size_t errcap);
+/* A provider for a resolved model (models.h), over pic's own HTTPS stack;
+ * url, when not NULL, replaces the model's endpoint (tests). */
+int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *url, const char *workspace,
+                           char *err, size_t errcap);
+
+/* Cross-provider conversion (transform.c), on a connection where
+ * pic_transform_register has run. */
+int pic_transform_register(sqlite3 *db);
+/* Pi's neutral content from an Anthropic content array (malloc'd, or NULL). */
+char *pic_neutral_from_anthropic(sqlite3 *db, const char *native);
 /* The system prompt for a workspace, with its project instructions (malloc'd). */
 char *pic_system_prompt(const char *workspace);
 

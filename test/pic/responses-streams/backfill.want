@@ -1,0 +1,5 @@
+result: ok
+stop: stop
+usage: -
+native: [{"type":"reasoning","id":"rs_9","summary":[{"type":"summary_text","text":"Backfill."}],"encrypted_content":"ENC-LATE"},{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Hello, \"world\"\n","annotations":[]}]}]
+neutral: [{"type":"thinking","thinking":"Backfill.","signature":"{\"type\":\"reasoning\",\"id\":\"rs_9\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Backfill.\"}],\"encrypted_content\":\"ENC-LATE\"}"},{"type":"text","text":"Hello, \"world\"\n"}]

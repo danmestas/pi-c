@@ -1,0 +1,5 @@
+result: ok
+stop: refusal
+usage: -
+native: {"role":"assistant","content":"I cannot"}
+neutral: [{"type":"text","text":"I cannot"}]

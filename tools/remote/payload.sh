@@ -10,7 +10,7 @@ failed() {
     [ "$status" -eq 0 ] || printf 'FAIL\n' > result.txt
     # pic mode's objects and binaries are large and reproducible; the logs are
     # the evidence, pass or fail.
-    [ "$mode" != pic ] || rm -rf run/obj run/pic run/test_sse run/decode_stream run/test_http run/fake_server
+    [ "$mode" != pic ] || rm -rf run/obj run/pic run/test_sse run/decode_stream run/test_http run/test_models run/fake_server
 }
 trap failed EXIT
 case "$mode" in
@@ -72,23 +72,29 @@ case "$mode" in
         inc="-Isrc -isystem vendor/libfossil -DHAVE_LIBFOSSIL_CONFIG_H -isystem vendor/bearssl/inc"
         # shellcheck disable=SC2086
         "$compiler" $warn -DPIC_FAULTS $inc -o run/pic src/store.c src/loop.c src/provider_fake.c \
-            src/provider_anthropic.c src/tools.c src/context.c src/sse.c src/anthropic.c src/http.c src/net.c src/cred.c \
+            src/provider_anthropic.c src/tools.c src/context.c src/sse.c src/anthropic.c src/http.c src/net.c src/cred.c src/models.c src/transform.c src/openai_chat.c src/provider_http.c src/provider_chat.c src/openai_responses.c src/provider_responses.c \
             src/main.c run/obj/*.o -lm -lpthread
         # shellcheck disable=SC2086
         "$compiler" $warn -Isrc -o run/test_sse test/pic/test_sse.c src/sse.c
         # shellcheck disable=SC2086
-        "$compiler" $warn $inc -o run/decode_stream test/pic/decode_stream.c src/anthropic.c src/sse.c \
+        "$compiler" $warn $inc -o run/decode_stream test/pic/decode_stream.c src/anthropic.c src/openai_chat.c \
+            src/openai_responses.c src/sse.c \
             run/obj/vendor_libfossil_sqlite3.c.o -lm -lpthread
         # shellcheck disable=SC2086
         "$compiler" $warn $inc -o run/test_http test/pic/test_http.c src/http.c src/net.c \
             run/obj/vendor_bearssl_src_*.o -lm -lpthread
+        # shellcheck disable=SC2086
+        "$compiler" $warn $inc -o run/test_models test/pic/test_models.c src/models.c \
+            run/obj/vendor_libfossil_sqlite3.c.o -lm -lpthread
         "$compiler" -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -O1 -o run/fake_server test/pic/fake_server.c
         printf 'built pic and its tests\n'
         run/test_sse
         sh test/pic/decode.sh run/decode_stream
         run/test_http
+        run/test_models
         PIC="$PWD/run/pic" sh test/pic/crash.sh
         PIC="$PWD/run/pic" sh test/pic/tools.sh
+        PIC="$PWD/run/pic" sh test/pic/migrate.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/provider.sh
         ;;
     *) exit 1 ;;
