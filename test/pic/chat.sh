@@ -18,6 +18,8 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 export ANTHROPIC_API_KEY=pic-chat-test-key
+export HOME="$T/home" # each request writes a Pi session file under HOME
+mkdir -p "$HOME"
 WS="$T/ws"
 DB="$T/j.sqlite"
 mkdir "$WS" "$T/log"
@@ -70,4 +72,7 @@ grep -q 'the history is summarized before the next message' "$T/out" || fail "/c
 grep -q '/bogus' "$T/err" || fail "unknown command not reported"
 [ "$("$PIC" --db "$DB" --workspace "$WS" sessions | wc -l | tr -d ' ')" = 2 ] || fail "conversations"
 "$PIC" --db "$DB" --workspace "$WS" check > /dev/null || fail "integrity"
+[ "$(ls "$HOME"/.pic/sessions/*/*.jsonl | wc -l | tr -d ' ')" = 2 ] || fail "Pi session files: $(ls -R "$HOME/.pic" 2>&1)"
+grep -q '"type":"session_info".*"name":"main"' "$HOME"/.pic/sessions/*/*.jsonl || fail "Pi session file: name"
 printf 'PASS: pic chat continues a conversation, runs its commands, frees the journal while idle\n'
+printf 'PASS: each request leaves its conversation as a Pi session file\n'

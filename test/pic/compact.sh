@@ -114,6 +114,8 @@ pic submit s2 "$(big F)" --session "$s2" > /dev/null
 pic --context-window 0 run --script "$T/split.txt" 2>> "$T/stderr" || fail "compact: $(tail -2 "$T/stderr")"
 [ "$(pic dump | grep -c '^entry .* compaction ')" = 2 ] || fail "compact: not compacted on request"
 pic log "$s2" | grep -q 'scripted summary, updated' || fail "compact: not an update"
+pic log "$s2" | awk '/compacted [0-9]* tokens/{n++} n == 2' | grep -q '^notes.txt$' ||
+    fail "compact: files from the first compaction not carried forward"
 pic check > /dev/null || fail "compact: integrity"
 printf 'PASS: pic compact summarizes before the next request\n'
 
