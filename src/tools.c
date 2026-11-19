@@ -7,6 +7,7 @@
  * read, write and edit are replay-safe: write's bytes come from its input,
  * and edit computes the new file content first and journals it as the plan
  * when it commits "started", so a replay writes the same bytes. bash is not. */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -19,11 +20,11 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "net.h"
 #include "pic.h"
+#include "platform.h"
 
 #define MAX_LINES 2000
 #define MAX_BYTES 51200
@@ -158,20 +159,17 @@ static void sync_dir_of(const char *path) {
     free(dir);
 }
 
-/* mkdir -p for path's parent; each new directory's entry is made durable. */
-static int make_parents(const char *path) {
+/* mkdir -p for path's parent: 0 or an errno value. */
+static int make_parents(const pic_executor *ex, const char *path) {
     char *p = format("%s", path);
     int rc = 0;
     if (!p) {
-        return -1;
+        return ENOMEM;
     }
     for (char *s = strchr(p + 1, '/'); s && rc == 0; s = strchr(s + 1, '/')) {
         *s = '\0';
-        if (mkdir(p, 0755) == 0) {
-            sync_dir_of(p);
-        } else if (errno != EEXIST) {
-            rc = -1;
-        }
+        rc = ex->mkdir(ex->state, p);
+        rc = rc == EEXIST ? 0 : rc;
         *s = '/';
     }
     free(p);
@@ -211,8 +209,9 @@ static int replace_file(const char *path, const char *bytes, size_t len, mode_t 
     return 0;
 }
 
-/* Reads a whole regular file. NULL with *err set to an errno value. */
-static char *slurp(const char *path, size_t *len, int *err) {
+/* Reads a whole regular file of at most max bytes. NULL with *err set to an
+ * errno value. */
+static char *slurp(const char *path, size_t max, size_t *len, int *err) {
     struct stat st;
     char *buf;
     size_t used = 0;
@@ -221,7 +220,7 @@ static char *slurp(const char *path, size_t *len, int *err) {
         *err = errno;
         return NULL;
     }
-    if (fstat(fd, &st) != 0 || S_ISDIR(st.st_mode) || (size_t)st.st_size > READ_FILE_CAP) {
+    if (fstat(fd, &st) != 0 || S_ISDIR(st.st_mode) || (size_t)st.st_size > max) {
         *err = S_ISDIR(st.st_mode) ? EISDIR : EFBIG;
         close(fd);
         return NULL;
@@ -250,6 +249,70 @@ static char *slurp(const char *path, size_t *len, int *err) {
     return buf;
 }
 
+/* ---- the host executor's files ---------------------------------------------- */
+
+static int host_stat(void *state, const char *name, pic_file_stat *st) {
+    struct stat sb;
+    (void)state;
+    if (stat(name, &sb) != 0) {
+        return errno;
+    }
+    st->is_dir = S_ISDIR(sb.st_mode);
+    st->size = (uint64_t)sb.st_size;
+    st->mode = (unsigned)(sb.st_mode & 07777);
+    return 0;
+}
+
+static int host_read(void *state, const char *name, size_t max, int flags, char **buf, size_t *len) {
+    int err = 0;
+    (void)state;
+    if ((flags & PIC_FILE_WRITABLE) && access(name, R_OK | W_OK) != 0) {
+        return errno;
+    }
+    *buf = slurp(name, max, len, &err);
+    return *buf ? 0 : err;
+}
+
+static int host_write(void *state, const char *name, const char *src, size_t n, unsigned mode) {
+    (void)state;
+    return replace_file(name, src, n, (mode_t)mode);
+}
+
+static int host_remove(void *state, const char *name) {
+    (void)state;
+    return unlink(name) == 0 ? 0 : errno;
+}
+
+/* The new directory's entry is made durable. */
+static int host_mkdir(void *state, const char *name) {
+    (void)state;
+    if (mkdir(name, 0755) != 0) {
+        return errno;
+    }
+    sync_dir_of(name);
+    return 0;
+}
+
+static int host_list(void *state, const char *name, int (*cb)(void *cb_state, const char *entry), void *cb_state) {
+    DIR *d;
+    struct dirent *e;
+    int rc = 0;
+    (void)state;
+    if (!(d = opendir(name))) {
+        return errno;
+    }
+    while (rc == 0 && (errno = 0, e = readdir(d))) {
+        if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0) {
+            rc = cb(cb_state, e->d_name);
+        }
+    }
+    if (rc == 0 && errno != 0) {
+        rc = errno;
+    }
+    closedir(d);
+    return rc;
+}
+
 static const char *errno_name(int e) {
     switch (e) {
     case ENOENT: return "ENOENT";
@@ -276,6 +339,7 @@ static void format_size(size_t n, char *out, size_t cap) {
 /* ---- read ------------------------------------------------------------------- */
 
 static char *tool_read(const char *workspace, const pic_tool_args *a, const pic_tool_hooks *h, int *is_error) {
+    const pic_executor *ex = pic_executor_get();
     char *path, *data, *out = NULL, size[32];
     size_t len = 0, total = 1, start, line, pos, sel_start, bytes = 0, kept = 0, i, line_start, end_line;
     int err = 0, by_bytes = 0;
@@ -297,7 +361,7 @@ static char *tool_read(const char *workspace, const pic_tool_args *a, const pic_
         if (!(path = resolve(workspace, a->path))) {
             return NULL;
         }
-        data = slurp(path, &len, &err);
+        err = ex->read(ex->state, path, READ_FILE_CAP, 0, &data, &len);
     }
     if (!data) {
         out = fail(is_error, "%s: %s, read '%s'", errno_name(err), strerror(err), path ? path : a->path);
@@ -372,6 +436,7 @@ done:
 /* ---- write ------------------------------------------------------------------ */
 
 static char *tool_write(const char *workspace, const pic_tool_args *a, const pic_tool_hooks *h, int *is_error) {
+    const pic_executor *ex = pic_executor_get();
     char *path;
     int e;
     if (h->started(h->ctx, NULL, 0) != 0) {
@@ -386,12 +451,11 @@ static char *tool_write(const char *workspace, const pic_tool_args *a, const pic
     if (!(path = resolve(workspace, a->path))) {
         return NULL;
     }
-    if (make_parents(path) != 0) {
-        e = errno;
+    if ((e = make_parents(ex, path)) != 0) {
         free(path);
         return fail(is_error, "Could not create directories for %s: %s", a->path, strerror(e));
     }
-    e = replace_file(path, a->content, strlen(a->content), 0644);
+    e = ex->write(ex->state, path, a->content, strlen(a->content), 0644);
     free(path);
     if (e != 0) {
         return fail(is_error, "Could not write %s: %s", a->path, strerror(e));
@@ -564,10 +628,11 @@ done:
 }
 
 static char *tool_edit(const char *workspace, const pic_tool_args *a, const pic_tool_hooks *h, int *is_error) {
-    char *path, *orig, *plan, *error = NULL, *out;
+    const pic_executor *ex = pic_executor_get();
+    char *path, *orig = NULL, *plan, *error = NULL, *out;
     size_t len = 0, plan_len = 0;
-    struct stat st;
-    int err = 0, e;
+    pic_file_stat st;
+    int e;
     if (h->plan) {
         /* An earlier attempt computed and journaled the result: write it. */
         if (h->started(h->ctx, h->plan, h->plan_len) != 0) {
@@ -576,7 +641,7 @@ static char *tool_edit(const char *workspace, const pic_tool_args *a, const pic_
         if (!a->path || !(path = resolve(workspace, a->path))) {
             return fail(is_error, "edit replay lost its path");
         }
-        e = replace_file(path, h->plan, h->plan_len, stat(path, &st) == 0 ? st.st_mode & 07777 : 0644);
+        e = ex->write(ex->state, path, h->plan, h->plan_len, ex->stat(ex->state, path, &st) == 0 ? st.mode : 0644);
         free(path);
         return e != 0 ? fail(is_error, "Could not write %s: %s", a->path, strerror(e))
                       : format("Successfully replaced %zu block(s) in %s.", a->nedits, a->path);
@@ -592,8 +657,7 @@ static char *tool_edit(const char *workspace, const pic_tool_args *a, const pic_
     if (!(path = resolve(workspace, a->path))) {
         return NULL;
     }
-    if (access(path, R_OK | W_OK) != 0 || !(orig = slurp(path, &len, &err))) {
-        e = err ? err : errno;
+    if ((e = ex->read(ex->state, path, READ_FILE_CAP, PIC_FILE_WRITABLE, &orig, &len)) != 0) {
         free(path);
         if (h->started(h->ctx, NULL, 0) != 0) {
             return NULL;
@@ -613,7 +677,7 @@ static char *tool_edit(const char *workspace, const pic_tool_args *a, const pic_
         *is_error = 1;
         return error;
     }
-    e = replace_file(path, plan, plan_len, stat(path, &st) == 0 ? st.st_mode & 07777 : 0644);
+    e = ex->write(ex->state, path, plan, plan_len, ex->stat(ex->state, path, &st) == 0 ? st.mode : 0644);
     free(plan);
     free(path);
     out = e != 0 ? fail(is_error, "Could not write %s: %s", a->path, strerror(e))
@@ -623,11 +687,7 @@ static char *tool_edit(const char *workspace, const pic_tool_args *a, const pic_
 
 /* ---- bash ------------------------------------------------------------------- */
 
-static long now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
+static long now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000); }
 
 /* The most of a command's output pic keeps in the journal: its last 16MB. */
 #define FULL_KEEP (16u * 1024 * 1024)
@@ -909,11 +969,12 @@ static int pull(int report_fd, int gate_fd, int *told, char *dst, size_t n) {
  * starts the command after the commit. The supervisor also keeps pic's
  * single-writer lock open until it exits, so a restarted pic cannot recover
  * while a killed command's group is still being torn down. */
-static char *tool_bash(const char *workspace, const char *command, int seconds, const pic_tool_hooks *h,
-                       int *is_error) {
+static char *host_run(void *state, const char *workspace, const char *command, int seconds, const pic_tool_hooks *h,
+                      int *is_error) {
     int gate[2], report[2];
     sigset_t stop, saved;
     pid_t sup;
+    (void)state;
     char *buf = NULL, *full = NULL;
     char head[1 + sizeof(uint64_t)];
     uint64_t rlen = 0, flen = 0;
@@ -999,6 +1060,14 @@ static char *tool_bash(const char *workspace, const char *command, int seconds, 
     return buf;
 }
 
+static const pic_executor host = {host_stat, host_read, host_write, host_remove, host_mkdir, host_list,
+                                   host_run, NULL};
+static const pic_executor *current = &host;
+
+const pic_executor *pic_executor_host(void) { return &host; }
+const pic_executor *pic_executor_get(void) { return current; }
+void pic_executor_set(const pic_executor *e) { current = e ? e : &host; }
+
 char *pic_tool_run(const char *workspace, const char *tool, const pic_tool_args *args, const pic_tool_hooks *hooks,
                    int *is_error) {
     *is_error = 0;
@@ -1029,7 +1098,8 @@ char *pic_tool_run(const char *workspace, const char *tool, const pic_tool_args 
             }
             seconds = (int)args->timeout;
         }
-        return tool_bash(workspace, args->command, seconds, hooks, is_error);
+        const pic_executor *ex = pic_executor_get();
+        return ex->run(ex->state, workspace, args->command, seconds, hooks, is_error);
     }
     return hooks->started(hooks->ctx, NULL, 0) == 0 ? fail(is_error, "Tool %s not found", tool) : NULL;
 }

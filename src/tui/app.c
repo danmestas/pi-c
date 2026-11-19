@@ -21,11 +21,11 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "models.h"
 #include "pic.h"
+#include "platform.h"
 #include "sqlite3.h"
 #include "tui/editor.h"
 #include "tui/fuzzy.h"
@@ -150,11 +150,7 @@ static volatile sig_atomic_t resized;
 static volatile pid_t child_pid; /* the running request, for on_stop */
 static int wake_pipe[2] = {-1, -1};
 
-static long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
+static long now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000); }
 
 static void on_winch(int sig) {
     (void)sig;

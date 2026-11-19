@@ -5,11 +5,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
 #include <unistd.h>
 
 #include "libfossil.h"
 #include "pic.h"
+#include "platform.h"
 #include "sqlar.h"
 
 /* Application tables and Fossil repositories share this file; libfossil
@@ -141,11 +141,10 @@ static int take_lock(pic_store *s, const char *db_path) {
     if (n < 0 || (size_t)n >= sizeof path) {
         return fail(s, "database path too long");
     }
-    s->lock_fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (s->lock_fd < 0) {
-        return fail(s, "cannot open lock %s: %s", path, strerror(errno));
-    }
-    for (int tries = 0; flock(s->lock_fd, LOCK_EX | LOCK_NB) != 0; tries++) {
+    for (int tries = 0; (s->lock_fd = pic_platform_get()->lock(path)) < 0; tries++) {
+        if (s->lock_fd == -1) {
+            return fail(s, "cannot open lock %s: %s", path, strerror(errno));
+        }
         if (errno != EWOULDBLOCK || tries >= 20) {
             return fail(s, "database is owned by another pic process");
         }
@@ -310,7 +309,7 @@ int pic_open(pic_store *s, const char *db_path) {
     if (take_lock(s, db_path) != 0) {
         return -1;
     }
-    if (sqlite3_open_v2(db_path, &s->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) !=
+    if (sqlite3_open_v2(db_path, &s->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, pic_platform_get()->vfs) !=
         SQLITE_OK) {
         return fail(s, "cannot open %s: %s", db_path, s->db ? sqlite3_errmsg(s->db) : "no memory");
     }
@@ -355,7 +354,7 @@ void pic_close(pic_store *s) {
         s->db = NULL;
     }
     if (s->lock_fd >= 0) {
-        close(s->lock_fd);
+        pic_platform_get()->unlock(s->lock_fd);
         s->lock_fd = -1;
     }
 }

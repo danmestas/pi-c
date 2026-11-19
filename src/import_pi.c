@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "pic.h"
+#include "platform.h"
 
 typedef struct {
     char *buf;
@@ -142,8 +143,7 @@ int pic_import_pi(pic_store *s, FILE *in, char *session_out, size_t cap, long *t
     long n = 0;
     ssize_t got;
     int rc = -1;
-    struct timespec ts;
-    (void)clock_gettime(CLOCK_REALTIME, &ts);
+    long long now_ns = (long long)pic_platform_get()->wall_ns();
     if (pic_begin(s) != 0) {
         return -1;
     }
@@ -188,7 +188,7 @@ int pic_import_pi(pic_store *s, FILE *in, char *session_out, size_t cap, long *t
             }
         }
         if ((end || u) && user) { /* the turn that was open is finished */
-            (void)snprintf(key, sizeof key, "import-%s-%lld%09ld-%ld", session, (long long)ts.tv_sec, ts.tv_nsec, n);
+            (void)snprintf(key, sizeof key, "import-%s-%lld-%ld", session, now_ns, n);
             if (add_turn(s, session, key, user, answer.buf) != 0) {
                 free(u);
                 goto out;
