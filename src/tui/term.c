@@ -170,6 +170,7 @@ static void on_ctrl(tui_keys *k, unsigned char c)
     case 0x0f: emit(k, TUI_KEY_CTRL_O); break;
     case 0x10: emit(k, TUI_KEY_CTRL_P); break;
     case 0x13: emit(k, TUI_KEY_CTRL_S); break;
+    case 0x14: emit(k, TUI_KEY_CTRL_T); break;
     case 0x15: emit(k, TUI_KEY_KILL_START); break;
     case 0x17: emit(k, TUI_KEY_DELETE_WORD); break;
     default: break;

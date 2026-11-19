@@ -3,6 +3,7 @@
 #include "tui/fuzzy.h"
 #include "tui/render.h"
 #include "tui/term.h"
+#include "tui/view.h"
 #include "tui/width.h"
 
 #include <fcntl.h>
@@ -10,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define SYNC_ON "\x1b[?2026h"
@@ -229,7 +231,7 @@ static const char *key_name(tui_key_kind k)
         "CHAR", "ENTER", "NEWLINE", "TAB", "BACKSPACE", "DELETE", "LEFT", "RIGHT", "UP", "DOWN",
         "HOME", "END", "PAGEUP", "PAGEDOWN", "WORD_LEFT", "WORD_RIGHT", "DELETE_WORD", "KILL_LINE",
         "KILL_START", "ESC", "CTRL_C", "CTRL_D", "CTRL_L", "CTRL_O", "PASTE", "CTRL_S", "CTRL_P",
-        "BACKTAB",
+        "BACKTAB", "CTRL_T",
     };
     return (size_t)k < sizeof names / sizeof names[0] ? names[k] : "?";
 }
@@ -292,6 +294,7 @@ static void test_decoder(void)
     DECODE("ctrl-o", "\x0f", "CTRL_O");
     DECODE("ctrl-s", "\x13", "CTRL_S");
     DECODE("ctrl-p", "\x10", "CTRL_P");
+    DECODE("ctrl-t", "\x14", "CTRL_T");
     DECODE("shift-tab (CSI Z)", "\x1b[Z", "BACKTAB");
     DECODE("ctrl-u", "\x15", "KILL_START");
     DECODE("ctrl-w", "\x17", "DELETE_WORD");
@@ -932,6 +935,223 @@ static void test_fuzzy(void)
     pass("fuzzy filter");
 }
 
+/* ---- view: tool blocks, diffs, footer ---------------------------------- */
+
+/* SGR sequences removed, for comparing text. */
+static void plain(const char *s, char *out, size_t cap)
+{
+    size_t o = 0;
+    for (; *s && o + 1 < cap; s++) {
+        if (*s == 0x1b && s[1] == '[') {
+            s += 2;
+            while (*s && !(*s >= '@' && *s <= '~'))
+                s++;
+            if (!*s)
+                break;
+        } else {
+            out[o++] = *s;
+        }
+    }
+    out[o] = '\0';
+}
+
+static void plain_line_is(const char *what, const tui_lines *l, size_t i, const char *want)
+{
+    char p[512];
+    if (i >= l->n)
+        fail(what, "no line %zu (%zu lines)", i, l->n);
+    plain(l->lines[i], p, sizeof p);
+    check_str(what, p, want);
+}
+
+static void test_view(void)
+{
+    char buf[512];
+    char *d;
+    tui_lines l = {NULL, 0, 0};
+
+    tui_fmt_duration(4200, buf, sizeof buf);
+    check_str("duration seconds", buf, "4.2s");
+    tui_fmt_duration(0, buf, sizeof buf);
+    check_str("duration zero", buf, "0.0s");
+    tui_fmt_duration(65000, buf, sizeof buf);
+    check_str("duration minutes", buf, "1m 5s");
+    tui_fmt_duration(3723000, buf, sizeof buf);
+    check_str("duration hours", buf, "1h 2m 3s");
+    tui_fmt_tokens(999, buf, sizeof buf);
+    check_str("tokens small", buf, "999");
+    tui_fmt_tokens(1500, buf, sizeof buf);
+    check_str("tokens k", buf, "1.5k");
+    tui_fmt_tokens(15400, buf, sizeof buf);
+    check_str("tokens rounded k", buf, "15k");
+    tui_fmt_tokens(2500000, buf, sizeof buf);
+    check_str("tokens M", buf, "2.5M");
+    tui_fmt_size(12, buf, sizeof buf);
+    check_str("size bytes", buf, "12B");
+    tui_fmt_size(1536, buf, sizeof buf);
+    check_str("size KB", buf, "1.5KB");
+    pass("view: durations, tokens, sizes");
+
+    d = tui_diff_text("a\nb\nc\nd\ne\n", "a\nb\nX\nY\nd\ne\n");
+    check_str("diff", d, " a\n b\n-c\n+X\n+Y\n d\n e");
+    free(d);
+    d = tui_diff_text("one\ntwo", "one\ntwo");
+    check_str("equal texts: no diff", d, "");
+    free(d);
+    d = tui_diff_text("x", "y");
+    check_str("diff of one line", d, "-x\n+y");
+    free(d);
+    d = tui_diff_text("", "new\n");
+    check_str("diff from nothing", d, "+new");
+    free(d);
+    pass("view: edit diff");
+
+    {
+        tui_tool t = {"edit", "t.txt", "-x\n+y", "Successfully replaced 1 block(s) in t.txt.", TUI_TOOL_OK, 4200};
+        tui_tool_lines(&t, 0, 40, &l);
+        plain_line_is("edit header", &l, 0, "\xe2\x9c\x93 edit t.txt");
+        plain_line_is("diff removed", &l, 1, "  -x");
+        plain_line_is("diff added", &l, 2, "  +y");
+        plain_line_is("took", &l, 3, "  Took 4.2s");
+        check_int("edit success hides the result text", (long)l.n, 4);
+        if (!strstr(l.lines[1], "\x1b[31m") || !strstr(l.lines[2], "\x1b[32m"))
+            fail("diff colours", "removed %s added %s", l.lines[1], l.lines[2]);
+        tui_lines_clear(&l);
+    }
+    {
+        tui_tool t = {"bash", "$ seq 1 12", NULL, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n", TUI_TOOL_OK, 300};
+        tui_tool_lines(&t, 0, 60, &l);
+        plain_line_is("bash header", &l, 0, "\xe2\x9c\x93 $ seq 1 12");
+        plain_line_is("bash hint", &l, 1, "  ... (7 earlier lines, ctrl+o to expand)");
+        plain_line_is("bash keeps the last lines", &l, 2, "  8");
+        plain_line_is("bash last", &l, 6, "  12");
+        plain_line_is("bash took", &l, 7, "  Took 0.3s");
+        tui_lines_clear(&l);
+        tui_tool_lines(&t, 1, 60, &l);
+        check_int("expanded shows everything", (long)l.n, 1 + 12 + 1);
+        plain_line_is("expanded first", &l, 1, "  1");
+        tui_lines_clear(&l);
+    }
+    {
+        tui_tool t = {"read", "f.c", NULL, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n", TUI_TOOL_OK, -1};
+        tui_tool_lines(&t, 0, 60, &l);
+        plain_line_is("read keeps the first lines", &l, 1, "  1");
+        plain_line_is("read hint", &l, 11, "  ... (3 more lines, ctrl+o to expand)");
+        check_int("no duration, no line", (long)l.n, 12);
+        tui_lines_clear(&l);
+    }
+    {
+        tui_tool t = {"bash", "$ false", NULL, "boom", TUI_TOOL_ERROR, 10};
+        tui_tool_lines(&t, 0, 60, &l);
+        plain_line_is("error header", &l, 0, "\xe2\x9c\x97 $ false");
+        if (!strstr(l.lines[0], "\x1b[31m") || !strstr(l.lines[1], "\x1b[31m"))
+            fail("error colour", "%s | %s", l.lines[0], l.lines[1]);
+        tui_tool_lines(&(tui_tool){"bash", "$ sleep 5", NULL, NULL, TUI_TOOL_PENDING, 1200}, 0, 60, &l);
+        plain_line_is("pending header", &l, 3, "\xe2\x97\x8f $ sleep 5");
+        plain_line_is("pending elapsed", &l, 4, "  Elapsed 1.2s");
+        tui_lines_clear(&l);
+    }
+    pass("view: tool blocks");
+
+    {
+        tui_footer f = {1500, 200, 300, 40, 140000, 200000, "m", "high", 0};
+        tui_footer_stats(&f, 60, buf, sizeof buf);
+        {
+            char p[512];
+            plain(buf, p, sizeof p);
+            check_str("footer", p, "\xe2\x86\x91" "1.5k \xe2\x86\x93" "200 R300 W40 70.0%/200k                      m \xe2\x80\xa2 high");
+            if (strstr(buf, "\x1b[33m") || strstr(buf, "\x1b[31m"))
+                fail("footer at 70%", "coloured: %s", buf);
+        }
+        f.context = 140001;
+        tui_footer_stats(&f, 60, buf, sizeof buf);
+        if (!strstr(buf, "\x1b[33m70.0%/200k"))
+            fail("footer past 70%", "not yellow: %s", buf);
+        f.context = 190000;
+        f.level = "off";
+        f.in = f.out = f.cache_read = f.cache_write = 0;
+        tui_footer_stats(&f, 60, buf, sizeof buf);
+        if (!strstr(buf, "\x1b[31m95.0%/200k"))
+            fail("footer past 90%", "not red: %s", buf);
+        {
+            char p[512];
+            plain(buf, p, sizeof p);
+            check_str("footer: only the percentage, thinking off", p, "95.0%/200k                                  m \xe2\x80\xa2 thinking off");
+        }
+        f.level = NULL;
+        tui_footer_stats(&f, 12, buf, sizeof buf);
+        {
+            char p[512];
+            plain(buf, p, sizeof p);
+            if (tui_width(p, strlen(p)) > 12)
+                fail("footer fits", "%zu columns: %s", tui_width(p, strlen(p)), p);
+        }
+    }
+    tui_footer_where("/home/u/proj", "/home/u", "main", "work", buf, sizeof buf);
+    check_str("where", buf, "~/proj (main) \xe2\x80\xa2 work");
+    tui_footer_where("/srv/x", "/home/u", NULL, "", buf, sizeof buf);
+    check_str("where without branch or name", buf, "/srv/x");
+    tui_footer_where("/home/user2", "/home/user", NULL, "", buf, sizeof buf);
+    check_str("home is a whole path component", buf, "/home/user2");
+    pass("view: footer");
+
+    {
+        char dir[] = "/tmp/pic-view.XXXXXX", p[600];
+        FILE *f;
+        if (!mkdtemp(dir))
+            fail("git branch", "mkdtemp");
+        snprintf(p, sizeof p, "%s/.git", dir);
+        mkdir(p, 0700);
+        snprintf(p, sizeof p, "%s/sub", dir);
+        mkdir(p, 0700);
+        snprintf(p, sizeof p, "%s/.git/HEAD", dir);
+        f = fopen(p, "w");
+        fputs("ref: refs/heads/feature/x\n", f);
+        fclose(f);
+        snprintf(p, sizeof p, "%s/sub", dir);
+        check_int("branch found from a subdirectory", tui_git_branch(p, buf, sizeof buf), 1);
+        check_str("branch name", buf, "feature/x");
+        snprintf(p, sizeof p, "%s/.git/HEAD", dir);
+        f = fopen(p, "w");
+        fputs("0123456789abcdef0123456789abcdef01234567\n", f);
+        fclose(f);
+        check_int("detached", tui_git_branch(dir, buf, sizeof buf), 1);
+        check_str("detached name", buf, "detached");
+        snprintf(p, sizeof p, "%s/.git/HEAD", dir);
+        unlink(p);
+        snprintf(p, sizeof p, "%s/.git", dir);
+        rmdir(p);
+        snprintf(p, sizeof p, "%s/sub", dir);
+        rmdir(p);
+        rmdir(dir);
+    }
+    pass("view: git branch");
+
+    tui_retry_status(2, 5, 8000, 1500, buf, sizeof buf);
+    check_str("retry countdown", buf, "Retrying (2/5) in 7s\xe2\x80\xa6 (esc to cancel)");
+    tui_retry_status(2, 5, 8000, 9000, buf, sizeof buf);
+    check_str("retry countdown ends", buf, "Retrying (2/5) in 0s\xe2\x80\xa6 (esc to cancel)");
+    tui_retry_status(3, 3, 0, 0, buf, sizeof buf);
+    check_str("retry without a delay", buf, "Retrying (3/3)\xe2\x80\xa6 (esc to cancel)");
+    pass("view: retry status");
+
+    {
+        tui_editor *e = tui_editor_new();
+        tui_editor_history_add(e, "first");
+        tui_editor_history_add(e, "second");
+        tui_editor_history_add(e, "second");
+        check_int("up into seeded history", press(e, TUI_KEY_UP), TUI_EDIT_CHANGED);
+        text_is("newest seeded entry", e, "second");
+        press(e, TUI_KEY_UP);
+        text_is("older seeded entry", e, "first");
+        press(e, TUI_KEY_DOWN);
+        press(e, TUI_KEY_DOWN);
+        text_is("back to the unsent text", e, "");
+        tui_editor_free(e);
+    }
+    pass("editor: seeded history");
+}
+
 int main(void)
 {
     test_width();
@@ -940,5 +1160,6 @@ int main(void)
     test_render();
     test_fuzzy();
     test_editor();
+    test_view();
     return 0;
 }
