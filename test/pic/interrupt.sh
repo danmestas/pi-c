@@ -60,6 +60,7 @@ pic dump | grep -q '^effect .* write skipped' && fail "command: a later call was
 [ ! -e "$WS/never.txt" ] || fail "command: a later call ran"
 pic dump | grep -q '^submission 2 k2 admitted' || fail "command: the queued request was touched"
 pic check > /dev/null || fail "command: integrity"
+pic log | grep -q '(request cancelled)' || fail "command: log does not show the cancel: $(pic log | tail -3)"
 printf 'PASS: Ctrl-C aborts the running command and cancels only that request\n'
 
 # A provider request that hangs: Ctrl-C stops waiting and cancels.

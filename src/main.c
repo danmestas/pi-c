@@ -45,7 +45,8 @@ static int usage(void) {
           "           run TEXT in the workspace (default: the current directory) and print the answer;\n"
           "           a new session, or -c to continue the latest, --session to continue that one;\n"
           "           the journal defaults to WORKSPACE/.pic/journal.sqlite\n"
-          "       pic [options] [chat]   a prompt that continues one conversation (plain pic in a terminal)\n"
+          "       pic [options] [chat [-c | --session ID]]   a prompt for one conversation (plain pic in a terminal);\n"
+          "           -c continues the latest (the first in pic sessions), --session that one\n"
           "       pic [options] sessions | log [ID] | name ID NAME | fork ID [--at ENTRY]\n"
           "       pic [options] compact [ID [INSTRUCTIONS]]   summarize the conversation before its next request\n"
           "       pic [options] export [--since ENTRY]   finished entries as JSON lines\n"
@@ -219,13 +220,25 @@ static char *read_input(void) {
 /* pic with no command, in a terminal: a prompt that continues one
  * conversation. The journal is open only while an input is handled, so
  * other pic commands can use it between messages. */
-static int repl(const char *db, const char *workspace, const char *model, int exec_seconds) {
+static int repl(const char *db, const char *workspace, const char *model, int exec_seconds, const char *resume) {
     char current[64] = "", modelbuf[128];
     char *in;
     (void)snprintf(modelbuf, sizeof modelbuf, "%s", model);
     quiet = 1;
     catch_interrupt();
-    printf("pic: %s in %s (/help for commands)\n", modelbuf, workspace);
+    if (resume) { /* -c: the latest conversation; --session ID: that one */
+        pic_store s;
+        int rc = pic_open(&s, db) != 0 ? -1 : pic_session_resolve(&s, resume, current, sizeof current);
+        if (rc != 0) {
+            fprintf(stderr, "pic: %s\n", s.err);
+        }
+        pic_close(&s);
+        if (rc != 0) {
+            return 1;
+        }
+    }
+    printf("pic: %s in %s, %s%s (/help for commands)\n", modelbuf, workspace, current[0] ? "continuing " : "a new conversation",
+           current);
     while ((in = read_input()) != NULL) {
         char *cmd = in, *arg;
         pic_store s;
@@ -311,6 +324,10 @@ static int repl(const char *db, const char *workspace, const char *model, int ex
             if (rc == 0) {
                 puts("pic: the history is summarized before the next message");
             }
+        } else if (strcmp(cmd, "/sessions") != 0 && strcmp(cmd, "/log") != 0 && strcmp(cmd, "/resume") != 0 &&
+                   strcmp(cmd, "/name") != 0 && strcmp(cmd, "/fork") != 0 && strcmp(cmd, "/compact") != 0) {
+            fprintf(stderr, "pic: unknown command %s (/help lists them)\n", cmd);
+            rc = 0;
         } else {
             fprintf(stderr, "pic: %s needs %s (/help)\n", cmd,
                     current[0] || strcmp(cmd, "/resume") == 0 || strcmp(cmd, "/name") == 0 ? "an argument"
@@ -368,6 +385,7 @@ int main(int argc, char **argv) {
             }
             exec_seconds = (int)v;
         } else {
+            fprintf(stderr, "pic: unknown option %s\n", argv[i]);
             return usage();
         }
         i += 2;
@@ -396,7 +414,13 @@ int main(int argc, char **argv) {
         db = db_path;
     }
     if (i >= argc || (strcmp(argv[i], "chat") == 0 && argc - i == 1)) {
-        return repl(db, workspace, model, exec_seconds);
+        return repl(db, workspace, model, exec_seconds, NULL);
+    }
+    if (strcmp(argv[i], "chat") == 0 && argc - i == 2 && strcmp(argv[i + 1], "-c") == 0) {
+        return repl(db, workspace, model, exec_seconds, "latest");
+    }
+    if (strcmp(argv[i], "chat") == 0 && argc - i == 3 && strcmp(argv[i + 1], "--session") == 0) {
+        return repl(db, workspace, model, exec_seconds, argv[i + 2]);
     }
     if (pic_open(&s, db) != 0) {
         fprintf(stderr, "pic: %s\n", s.err);
@@ -505,6 +529,7 @@ int main(int argc, char **argv) {
         }
     } else {
         pic_close(&s);
+        fprintf(stderr, "pic: unknown %s %s\n", strncmp(argv[i], "-", 1) == 0 ? "option" : "command or arguments:", argv[i]);
         return usage();
     }
     if (rc != 0) {
