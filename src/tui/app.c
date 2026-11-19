@@ -144,6 +144,12 @@ typedef struct {
     char *ov_data; /* /share: the page waiting for a yes */
 } app;
 
+/* How long a stopping request gets after SIGINT before SIGTERM, and after
+ * that before SIGKILL. It normally exits at once; the margin is for a slow
+ * disk or a loaded machine, where recording the cancellation can take
+ * seconds and is worth waiting for. */
+#define STOP_GRACE_MS 10000
+
 enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE };
 
 static volatile sig_atomic_t resized;
@@ -884,7 +890,7 @@ static void pump(app *a) {
         pid_t w = waitpid(a->run.pid, &status, WNOHANG);
         (void)done;
         if (w != a->run.pid) {
-            if (a->stop_at && now_ms() - a->stop_at > 3000 * a->stop_level && a->stop_level < 3) {
+            if (a->stop_at && now_ms() - a->stop_at > STOP_GRACE_MS * a->stop_level && a->stop_level < 3) {
                 /* Not stopping on SIGINT: SIGTERM, then SIGKILL (the journal recovers). */
                 a->stop_level++;
                 (void)kill(a->run.pid, a->stop_level == 2 ? SIGTERM : SIGKILL);
@@ -1182,17 +1188,26 @@ static void use_model(app *a, int i, int save) {
 
 /* Opens the picker; a fresher catalog is fetched in the background, as Pi
  * does when its selector opens. */
-static void open_models(app *a, const char *filter) {
-    load_models(a);
-    (void)snprintf(a->mp_filter, sizeof a->mp_filter, "%s", filter ? filter : "");
-    filter_models(a);
-    a->mp_open = 1;
-    if (!a->refreshing) {
+/* Starts the background catalog refresh unless one runs or the catalog is
+ * offline (PIC_MODEL_CATALOG=offline, where the child would do nothing).
+ * 1 when one is running now. */
+static int refresh_catalog(app *a) {
+    const char *mode = getenv("PIC_MODEL_CATALOG");
+    if (!a->refreshing && !(mode && strcmp(mode, "offline") == 0)) {
         const char *args[] = {"models", "--refresh", "--json", NULL};
         if (spawn(a, &a->refresh, args) == 0) {
             a->refreshing = 1;
         }
     }
+    return a->refreshing;
+}
+
+static void open_models(app *a, const char *filter) {
+    load_models(a);
+    (void)snprintf(a->mp_filter, sizeof a->mp_filter, "%s", filter ? filter : "");
+    filter_models(a);
+    a->mp_open = 1;
+    (void)refresh_catalog(a);
 }
 
 /* The background catalog refresh: when it ends, the open picker reloads. */
@@ -2203,15 +2218,9 @@ static void command(app *a, char *line) {
         a->hide_thinking = hide && strcmp(hide, "true") == 0;
         a->lvl_for[0] = '\0';
         load_models(a);
-        if (!a->refreshing) {
-            const char *args[] = {"models", "--refresh", "--json", NULL};
-            if (spawn(a, &a->refresh, args) == 0) {
-                a->refreshing = 1;
-            }
-        }
-        notice(a, DIM, "reloaded: %s; %d models with a key (the catalog is refreshing in the background)",
+        notice(a, DIM, "reloaded: %s; %d models with a key%s",
                ins && *ins ? "project instructions found (every request reads them afresh)" : "no project instructions (AGENTS.md, CLAUDE.md)",
-               a->nmodels);
+               a->nmodels, refresh_catalog(a) ? " (the catalog is refreshing in the background)" : "");
         free(ins);
         free(def);
         free(hide);
@@ -2570,7 +2579,7 @@ int pic_tui_main(const pic_tui_options *o) {
             struct pollfd p[2] = {{a.run.out, POLLIN, 0}, {a.run.err, POLLIN, 0}};
             (void)poll(p, 2, 100);
             (void)drain(&a.run);
-            if (now_ms() - t0 > 3000 * level && level < 3) {
+            if (now_ms() - t0 > STOP_GRACE_MS * level && level < 3) {
                 level++;
                 (void)kill(a.run.pid, level == 2 ? SIGTERM : SIGKILL);
             }
@@ -2579,15 +2588,27 @@ int pic_tui_main(const pic_tui_options *o) {
         free(a.run.outbuf.buf);
         free(a.run.errbuf.buf);
     }
-    if (a.refreshing && a.refresh.pid > 0) {
+    if (a.refreshing && a.refresh.pid > 0) { /* the catalog refresh: not worth waiting long for */
+        long t0 = now_ms();
         (void)kill(a.refresh.pid, SIGTERM);
-        (void)waitpid(a.refresh.pid, NULL, 0);
+        while (waitpid(a.refresh.pid, NULL, WNOHANG) == 0) {
+            if (now_ms() - t0 > 2000) {
+                (void)kill(a.refresh.pid, SIGKILL);
+                (void)waitpid(a.refresh.pid, NULL, 0);
+                break;
+            }
+            (void)poll(NULL, 0, 20);
+        }
         free(a.refresh.outbuf.buf);
         free(a.refresh.errbuf.buf);
     }
     (void)tui_render_finish(a.r);
 done:
     tui_term_restore();
+    if (a.conversation[0] && rc == 0) { /* first, and flushed: what follows may be slow on a busy machine */
+        printf("pic: conversation %s (pic chat --session %s, or pic tui -c)\n", a.conversation, a.conversation);
+        (void)fflush(stdout);
+    }
     pick_free(&a);
     ov_free(&a);
     models_free(&a);
@@ -2608,8 +2629,5 @@ done:
     }
     sqlite3_finalize(a.get);
     sqlite3_close(a.db);
-    if (a.conversation[0] && rc == 0) {
-        printf("pic: conversation %s (pic chat --session %s, or pic tui -c)\n", a.conversation, a.conversation);
-    }
     return rc;
 }

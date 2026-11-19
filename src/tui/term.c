@@ -264,15 +264,17 @@ static void decode(tui_keys *k)
                 emit(k, TUI_KEY_ESC); /* ESC ESC: the first one is a lone Escape */
                 pos++;
             } else {
-                /* Alt+key. Unknown combinations are dropped. */
+                /* Alt+key. Any other key after ESC is a lone Escape and then
+                 * that key: on a slow link, or a busy machine, Escape and what
+                 * is typed next arrive in one read, and dropping them as an
+                 * unknown Alt+key loses both. */
                 switch (d) {
-                case 'b': emit(k, TUI_KEY_WORD_LEFT); break;
-                case 'f': emit(k, TUI_KEY_WORD_RIGHT); break;
-                case 0x7f: emit(k, TUI_KEY_DELETE_WORD); break;
-                case '\r': emit(k, TUI_KEY_NEWLINE); break;
-                default: break;
+                case 'b': emit(k, TUI_KEY_WORD_LEFT); pos += 2; break;
+                case 'f': emit(k, TUI_KEY_WORD_RIGHT); pos += 2; break;
+                case 0x7f: emit(k, TUI_KEY_DELETE_WORD); pos += 2; break;
+                case '\r': emit(k, TUI_KEY_NEWLINE); pos += 2; break;
+                default: emit(k, TUI_KEY_ESC); pos += 1; break;
                 }
-                pos += 2;
             }
         } else if (c < 0x20 || c == 0x7f) {
             on_ctrl(k, c);
