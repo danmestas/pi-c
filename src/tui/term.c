@@ -167,6 +167,8 @@ static void on_ctrl(tui_keys *k, unsigned char c)
     case 0x0c: emit(k, TUI_KEY_CTRL_L); break;
     case 0x0d: emit(k, TUI_KEY_ENTER); break;
     case 0x0f: emit(k, TUI_KEY_CTRL_O); break;
+    case 0x10: emit(k, TUI_KEY_CTRL_P); break;
+    case 0x13: emit(k, TUI_KEY_CTRL_S); break;
     case 0x15: emit(k, TUI_KEY_KILL_START); break;
     case 0x17: emit(k, TUI_KEY_DELETE_WORD); break;
     default: break;
@@ -350,7 +352,7 @@ int tui_term_raw(int fd)
         saved_termios = t;
         saved_fd = fd;
     }
-    t.c_iflag &= (tcflag_t) ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+    t.c_iflag &= (tcflag_t) ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON | IXOFF);
     /* Output processing stays on so "\n" still returns the carriage. */
     t.c_lflag &= (tcflag_t) ~(ECHO | ICANON | IEXTEN | ISIG);
     t.c_cflag |= CS8;

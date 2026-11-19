@@ -16,12 +16,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "sqlite3.h"
 #include "tui/editor.h"
+#include "tui/fuzzy.h"
 #include "tui/render.h"
 #include "tui/term.h"
 #include "tui/tui.h"
@@ -106,6 +108,18 @@ typedef struct {
     /* /resume picker */
     char **pick_ids, **pick_rows;
     int npick, pick_at, picking;
+    /* the model picker */
+    char **mp_models, **mp_names, **mp_search;
+    long *mp_window;
+    size_t *mp_order, mp_n;
+    int nmodels, mp_open, mp_sel;
+    char mp_filter[128], default_model[160];
+    child refresh; /* the background catalog refresh */
+    int refreshing;
+    /* the slash menu */
+    int menu_sel;
+    char menu_dismissed[512];
+    char *last_reply; /* for /copy */
     int quit;
 } app;
 
@@ -308,6 +322,10 @@ static int commit_head_line(app *a) {
 /* Commits what is left of the streamed reply and starts the next one. */
 static void commit_stream(app *a) {
     tui_lines l = {NULL, 0, 0};
+    if (a->stream.len) { /* kept for /copy */
+        free(a->last_reply);
+        a->last_reply = strdup(a->stream.buf);
+    }
     stream_lines(a, &l);
     if (l.n) {
         commit_lines(a, &l);
@@ -341,6 +359,12 @@ static void add_fit(tui_lines *l, const char *style, const char *s, int cols) {
     free(t.buf);
 }
 
+static void picker_lines(app *a, tui_lines *tail);
+static void submit(app *a, char *msg);
+static void pump_refresh(app *a);
+static void models_free(app *a);
+static void menu_lines(app *a, tui_lines *tail);
+
 static void draw(app *a) {
     static const char *const frames[] = {"\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9", "\xe2\xa0\xb8", "\xe2\xa0\xbc",
                                          "\xe2\xa0\xb4", "\xe2\xa0\xa6", "\xe2\xa0\xa7", "\xe2\xa0\x87", "\xe2\xa0\x8f"};
@@ -349,8 +373,10 @@ static void draw(app *a) {
     char line[1024], a1[16], a2[16], a3[16], a4[16];
     const char *home = getenv("HOME");
     const char *ws = a->o->workspace;
-    /* Below the reply: status, queue, editor (or picker), footer. */
-    if (a->picking) {
+    /* Below the reply: status, queue, editor and its menu (or a picker), footer. */
+    if (a->mp_open) {
+        picker_lines(a, &tail);
+    } else if (a->picking) {
         add_fit(&tail, BOLD, "Resume a conversation (up/down, enter, esc):", a->cols);
         for (int i = 0; i < a->npick && i < 12; i++) {
             int at = a->pick_at < 12 ? i : a->pick_at - 11 + i;
@@ -380,6 +406,7 @@ static void draw(app *a) {
                 ccol = ec;
             }
         }
+        menu_lines(a, &tail);
     }
     /* footer: where, which conversation; tokens, context, model */
     if (home && *home && strncmp(ws, home, strlen(home)) == 0 && (ws[strlen(home)] == '/' || !ws[strlen(home)])) {
@@ -922,11 +949,467 @@ static void resume(app *a, const char *id) {
     show_history(a);
 }
 
-static const char help[] =
-    "Enter sends; Ctrl+J or Alt+Enter adds a line. While a reply runs, Enter queues the message and Esc interrupts.\n"
-    "Ctrl+C clears the editor (twice quits), Ctrl+D quits on an empty editor, Ctrl+O expands later tool output,\n"
-    "Ctrl+L redraws.\n"
-    "/new  /resume [ID]  /name NAME  /fork [ENTRY]  /compact [FOCUS]  /model [NAME]  /help  /quit";
+/* ---- the model picker (Pi's, see model-selector.ts) ---------------------- */
+
+static void models_free(app *a) {
+    for (int i = 0; i < a->nmodels; i++) {
+        free(a->mp_models[i]);
+        free(a->mp_names[i]);
+        free(a->mp_search[i]);
+    }
+    free(a->mp_models);
+    free(a->mp_names);
+    free(a->mp_search);
+    free(a->mp_window);
+    free(a->mp_order);
+    a->mp_models = a->mp_names = a->mp_search = NULL;
+    a->mp_window = NULL;
+    a->mp_order = NULL;
+    a->nmodels = 0;
+    a->mp_n = 0;
+}
+
+/* Rank for Pi's order: the current model, then the default, then the rest. */
+static int model_rank(const app *a, const char *m) {
+    return strcmp(m, a->model) == 0 ? 0 : strcmp(m, a->default_model) == 0 ? 1 : 2;
+}
+
+/* The models of providers with a key (pic models --json), in Pi's order:
+ * current, default, then by provider (stable). */
+static void load_models(app *a) {
+    const char *args[] = {"models", "--json", NULL};
+    char *out = NULL;
+    int cap = 0;
+    models_free(a);
+    if (run_sync(a, args, &out) != 0 || !out) {
+        free(out);
+        return;
+    }
+    for (char *line = out, *nl; *line; line = nl + 1) {
+        char *m, *name, *provider, *id;
+        nl = strchr(line, '\n');
+        if (!nl) {
+            break;
+        }
+        *nl = '\0';
+        if (a->nmodels == cap) {
+            int c = cap ? cap * 2 : 128;
+            char **m1 = realloc(a->mp_models, (size_t)c * sizeof *m1), **m2, **m3;
+            long *w;
+            if (m1) {
+                a->mp_models = m1;
+            }
+            m2 = realloc(a->mp_names, (size_t)c * sizeof *m2);
+            if (m2) {
+                a->mp_names = m2;
+            }
+            m3 = realloc(a->mp_search, (size_t)c * sizeof *m3);
+            if (m3) {
+                a->mp_search = m3;
+            }
+            w = realloc(a->mp_window, (size_t)c * sizeof *w);
+            if (w) {
+                a->mp_window = w;
+            }
+            if (!m1 || !m2 || !m3 || !w) {
+                break;
+            }
+            cap = c;
+        }
+        m = jget(a, line, "$.model");
+        name = jget(a, line, "$.name");
+        provider = jget(a, line, "$.provider");
+        id = jget(a, line, "$.id");
+        if (m && name && provider && id) {
+            char search[1024];
+            (void)snprintf(search, sizeof search, "%s %s %s %s", id, provider, m, name);
+            a->mp_models[a->nmodels] = m;
+            a->mp_names[a->nmodels] = name;
+            a->mp_search[a->nmodels] = strdup(search);
+            a->mp_window[a->nmodels] = jnum(a, line, "$.contextWindow");
+            a->nmodels++;
+            m = name = NULL;
+        }
+        free(m);
+        free(name);
+        free(provider);
+        free(id);
+    }
+    free(out);
+    /* Stable insertion sort by rank (the list is already by provider). */
+    for (int i = 1; i < a->nmodels; i++) {
+        for (int j = i; j > 0 && model_rank(a, a->mp_models[j]) < model_rank(a, a->mp_models[j - 1]); j--) {
+            char *t;
+            long w;
+            t = a->mp_models[j], a->mp_models[j] = a->mp_models[j - 1], a->mp_models[j - 1] = t;
+            t = a->mp_names[j], a->mp_names[j] = a->mp_names[j - 1], a->mp_names[j - 1] = t;
+            t = a->mp_search[j], a->mp_search[j] = a->mp_search[j - 1], a->mp_search[j - 1] = t;
+            w = a->mp_window[j], a->mp_window[j] = a->mp_window[j - 1], a->mp_window[j - 1] = w;
+        }
+    }
+    a->mp_order = malloc(((size_t)a->nmodels + 1) * sizeof *a->mp_order);
+}
+
+static void filter_models(app *a) {
+    a->mp_n = a->mp_order ? tui_fuzzy_filter(a->mp_filter, (const char *const *)a->mp_search, (size_t)a->nmodels, a->mp_order) : 0;
+    a->mp_sel = 0;
+}
+
+static void use_model(app *a, int i, int save) {
+    (void)snprintf(a->model, sizeof a->model, "%s", a->mp_models[i]);
+    a->window = a->mp_window[i];
+    if (save) {
+        const char *args[] = {"models", "--default", a->model, NULL};
+        char *out = NULL;
+        if (run_sync(a, args, &out) == 0) {
+            (void)snprintf(a->default_model, sizeof a->default_model, "%s", a->model);
+            notice(a, DIM, "model %s, saved as the default", a->model);
+        }
+        free(out);
+    } else {
+        notice(a, DIM, "model %s", a->model);
+    }
+}
+
+/* Opens the picker; a fresher catalog is fetched in the background, as Pi
+ * does when its selector opens. */
+static void open_models(app *a, const char *filter) {
+    load_models(a);
+    (void)snprintf(a->mp_filter, sizeof a->mp_filter, "%s", filter ? filter : "");
+    filter_models(a);
+    a->mp_open = 1;
+    if (!a->refreshing) {
+        const char *args[] = {"models", "--refresh", "--json", NULL};
+        if (spawn(a, &a->refresh, args) == 0) {
+            a->refreshing = 1;
+        }
+    }
+}
+
+/* The background catalog refresh: when it ends, the open picker reloads. */
+static void pump_refresh(app *a) {
+    int status;
+    (void)drain(&a->refresh);
+    if (waitpid(a->refresh.pid, &status, WNOHANG) != a->refresh.pid) {
+        return;
+    }
+    (void)drain(&a->refresh);
+    if (a->refresh.out >= 0) {
+        close(a->refresh.out);
+    }
+    if (a->refresh.err >= 0) {
+        close(a->refresh.err);
+    }
+    free(a->refresh.outbuf.buf);
+    free(a->refresh.errbuf.buf);
+    memset(&a->refresh, 0, sizeof a->refresh);
+    a->refresh.out = a->refresh.err = -1;
+    a->refreshing = 0;
+    if (a->mp_open) {
+        char *selected = a->mp_n ? strdup(a->mp_models[a->mp_order[a->mp_sel]]) : NULL;
+        load_models(a);
+        filter_models(a);
+        for (size_t i = 0; selected && i < a->mp_n; i++) {
+            if (strcmp(a->mp_models[a->mp_order[i]], selected) == 0) {
+                a->mp_sel = (int)i;
+            }
+        }
+        free(selected);
+    }
+}
+
+static void picker_lines(app *a, tui_lines *tail) {
+    char line[1024];
+    int first = a->mp_sel < 10 ? 0 : a->mp_sel - 9;
+    add_fit(tail, BOLD, "Select a model  (type to filter \xc2\xb7 enter: use \xc2\xb7 ctrl+s: use and save as default \xc2\xb7 esc)", a->cols);
+    (void)snprintf(line, sizeof line, "> %s", a->mp_filter);
+    add_fit(tail, "", line, a->cols);
+    for (int r = 0; r < 10 && first + r < (int)a->mp_n; r++) {
+        int i = (int)a->mp_order[first + r];
+        const char *m = a->mp_models[i], *slash = strchr(m, '/');
+        char provider[64];
+        int sel = first + r == a->mp_sel;
+        (void)snprintf(provider, sizeof provider, "%.*s", slash ? (int)(slash - m) : 0, m);
+        (void)snprintf(line, sizeof line, "%s %s %s%s%s%s [%s]%s", sel ? "\xe2\x86\x92" : " ",
+                       strcmp(m, a->model) == 0 ? "\xe2\x9c\x93" : " ", slash ? slash + 1 : m,
+                       strcmp(a->mp_names[i], slash ? slash + 1 : m) != 0 ? " (" : "",
+                       strcmp(a->mp_names[i], slash ? slash + 1 : m) != 0 ? a->mp_names[i] : "",
+                       strcmp(a->mp_names[i], slash ? slash + 1 : m) != 0 ? ")" : "", provider,
+                       strcmp(m, a->default_model) == 0 ? " \xc2\xb7 default" : "");
+        add_fit(tail, sel ? CYAN : "", line, a->cols);
+    }
+    if (a->mp_n == 0) {
+        add_fit(tail, DIM, a->nmodels ? "  no model matches" : "  no models: no provider has a key (pic models --all lists them)", a->cols);
+    } else {
+        (void)snprintf(line, sizeof line, "  (%d/%zu)%s", a->mp_sel + 1, a->mp_n,
+                       a->refreshing ? "  refreshing the catalog\xe2\x80\xa6" : "");
+        add_fit(tail, DIM, line, a->cols);
+    }
+    add_fit(tail, DIM, "Only models from providers with a key are shown (pic models --all lists every one).", a->cols);
+}
+
+static void picker_key(app *a, const tui_key *k) {
+    size_t len = strlen(a->mp_filter);
+    switch (k->kind) {
+    case TUI_KEY_UP:
+        a->mp_sel = a->mp_n ? (a->mp_sel + (int)a->mp_n - 1) % (int)a->mp_n : 0;
+        break;
+    case TUI_KEY_DOWN:
+        a->mp_sel = a->mp_n ? (a->mp_sel + 1) % (int)a->mp_n : 0;
+        break;
+    case TUI_KEY_PAGEUP:
+        a->mp_sel = a->mp_sel > 10 ? a->mp_sel - 10 : 0;
+        break;
+    case TUI_KEY_PAGEDOWN:
+        a->mp_sel = a->mp_n ? (a->mp_sel + 10 < (int)a->mp_n ? a->mp_sel + 10 : (int)a->mp_n - 1) : 0;
+        break;
+    case TUI_KEY_ENTER:
+    case TUI_KEY_CTRL_S:
+        if (a->mp_n) {
+            use_model(a, (int)a->mp_order[a->mp_sel], k->kind == TUI_KEY_CTRL_S);
+        }
+        a->mp_open = 0;
+        break;
+    case TUI_KEY_ESC:
+    case TUI_KEY_CTRL_C:
+        a->mp_open = 0;
+        break;
+    case TUI_KEY_BACKSPACE:
+        while (len > 0 && ((unsigned char)a->mp_filter[len - 1] & 0xC0) == 0x80) {
+            len--;
+        }
+        if (len > 0) {
+            a->mp_filter[len - 1] = '\0';
+        }
+        filter_models(a);
+        break;
+    case TUI_KEY_CHAR:
+        if (len + strlen(k->text) < sizeof a->mp_filter) {
+            memcpy(a->mp_filter + len, k->text, strlen(k->text) + 1);
+        }
+        filter_models(a);
+        break;
+    default:
+        break;
+    }
+}
+
+/* Ctrl+P: the next model with a key, in the picker's order (Pi cycles its
+ * available models when no scope is set). */
+static void cycle_model(app *a) {
+    int at = 0;
+    load_models(a);
+    if (a->nmodels < 2) {
+        notice(a, DIM, "only one model available");
+        return;
+    }
+    for (int i = 0; i < a->nmodels; i++) {
+        if (strcmp(a->mp_models[i], a->model) == 0) {
+            at = i;
+        }
+    }
+    use_model(a, (at + 1) % a->nmodels, 0);
+}
+
+/* ---- slash commands ------------------------------------------------------ */
+
+static const struct {
+    const char *name, *hint, *what;
+} commands[] = {
+    {"model", "[provider/model]", "select a model"},
+    {"new", "", "start a new conversation"},
+    {"resume", "[ID]", "resume another conversation"},
+    {"name", "NAME", "name this conversation"},
+    {"session", "", "show this conversation's info and stats"},
+    {"fork", "[ENTRY]", "branch this conversation (from ENTRY, see /log)"},
+    {"clone", "", "duplicate this conversation at its current point"},
+    {"compact", "[FOCUS]", "summarize the history before the next message"},
+    {"copy", "", "copy the last reply"},
+    {"export", "[DIR]", "write this conversation as a Pi session file"},
+    {"hotkeys", "", "show keyboard shortcuts"},
+    {"quit", "", "quit pic"},
+};
+#define NCOMMANDS (sizeof commands / sizeof commands[0])
+#define MENU_ROWS 5
+
+/* The menu for what is typed: commands while the first word is typed after
+ * "/", model names after "/model ". Fills labels (display) and values (what
+ * is inserted); returns how many, and whether they are commands. */
+static size_t menu_items(app *a, char labels[][256], char values[][256], size_t cap, int *is_command) {
+    const char *t = tui_editor_text(a->ed), *s = t;
+    size_t cur = tui_editor_cursor(a->ed), n = 0, order[NCOMMANDS];
+    while (*s == ' ') {
+        s++;
+    }
+    *is_command = 0;
+    if (*s != '/' || memchr(t, '\n', cur) || cur < (size_t)(s - t) + 1 || strcmp(t, a->menu_dismissed) == 0) {
+        return 0;
+    }
+    if (!strpbrk(s, " \t")) {
+        const char *names[NCOMMANDS];
+        char query[128];
+        (void)snprintf(query, sizeof query, "%s", s + 1);
+        for (size_t i = 0; i < NCOMMANDS; i++) {
+            names[i] = commands[i].name;
+        }
+        n = tui_fuzzy_filter(query, names, NCOMMANDS, order);
+        for (size_t i = 0; i < n && i < cap; i++) {
+            const char *hint = commands[order[i]].hint;
+            (void)snprintf(labels[i], 256, "/%-9s %s%s%s", commands[order[i]].name, hint, *hint ? " \xe2\x80\x94 " : "",
+                           commands[order[i]].what);
+            (void)snprintf(values[i], 256, "/%s", commands[order[i]].name);
+        }
+        *is_command = 1;
+        return n < cap ? n : cap;
+    }
+    if (strncmp(s, "/model ", 7) == 0) {
+        const char *q = s + 7;
+        size_t *ord;
+        while (*q == ' ') {
+            q++;
+        }
+        if (!a->nmodels) {
+            load_models(a);
+        }
+        ord = malloc(((size_t)a->nmodels + 1) * sizeof *ord);
+        if (!ord) {
+            return 0;
+        }
+        {
+            const char **texts = malloc(((size_t)a->nmodels + 1) * sizeof *texts);
+            if (texts) {
+                for (int i = 0; i < a->nmodels; i++) {
+                    texts[i] = a->mp_models[i];
+                }
+                n = tui_fuzzy_filter(q, texts, (size_t)a->nmodels, ord);
+                free(texts);
+            }
+        }
+        for (size_t i = 0; i < n && i < cap; i++) {
+            const char *m = a->mp_models[ord[i]], *slash = strchr(m, '/');
+            (void)snprintf(labels[i], 256, "%s  [%.*s]", slash ? slash + 1 : m, slash ? (int)(slash - m) : 0, m);
+            (void)snprintf(values[i], 256, "/model %s", m);
+        }
+        free(ord);
+        return n < cap ? n : cap;
+    }
+    return 0;
+}
+
+static void menu_lines(app *a, tui_lines *tail) {
+    char labels[MENU_ROWS][256], values[MENU_ROWS][256];
+    int is_command;
+    size_t n = menu_items(a, labels, values, MENU_ROWS, &is_command);
+    if (a->menu_sel >= (int)n) {
+        a->menu_sel = 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        add_fit(tail, (int)i == a->menu_sel ? CYAN : DIM, labels[i], a->cols);
+    }
+}
+
+/* Keys the menu takes while it shows: up/down choose, tab completes, enter
+ * completes and (for a command) runs it, esc hides it. 1 when taken. */
+static int menu_key(app *a, const tui_key *k) {
+    char labels[MENU_ROWS][256], values[MENU_ROWS][256];
+    int is_command;
+    size_t n;
+    if (k->kind != TUI_KEY_UP && k->kind != TUI_KEY_DOWN && k->kind != TUI_KEY_TAB && k->kind != TUI_KEY_ENTER &&
+        k->kind != TUI_KEY_ESC) {
+        return 0;
+    }
+    n = menu_items(a, labels, values, MENU_ROWS, &is_command);
+    if (n == 0) {
+        return 0;
+    }
+    if (a->menu_sel >= (int)n) {
+        a->menu_sel = 0;
+    }
+    switch (k->kind) {
+    case TUI_KEY_UP:
+        a->menu_sel = (a->menu_sel + (int)n - 1) % (int)n;
+        return 1;
+    case TUI_KEY_DOWN:
+        a->menu_sel = (a->menu_sel + 1) % (int)n;
+        return 1;
+    case TUI_KEY_ESC:
+        (void)snprintf(a->menu_dismissed, sizeof a->menu_dismissed, "%s", tui_editor_text(a->ed));
+        return 1;
+    case TUI_KEY_TAB: {
+        char v[260];
+        (void)snprintf(v, sizeof v, "%s ", values[a->menu_sel]);
+        tui_editor_set(a->ed, is_command ? v : values[a->menu_sel]);
+        a->menu_sel = 0;
+        return 1;
+    }
+    default: /* ENTER */
+        if (is_command) {
+            char *v = strdup(values[a->menu_sel]);
+            tui_editor_clear(a->ed);
+            a->menu_sel = 0;
+            if (v) {
+                submit(a, v);
+            }
+            free(v);
+        } else {
+            tui_editor_set(a->ed, values[a->menu_sel]);
+            /* the argument is in place; the next Enter runs it, as in Pi */
+            (void)snprintf(a->menu_dismissed, sizeof a->menu_dismissed, "%s", tui_editor_text(a->ed));
+            a->menu_sel = 0;
+        }
+        return 1;
+    }
+}
+
+/* Copies TEXT: OSC 52 (works over ssh, in most terminals) and, where there
+ * is one, the system's own clipboard command. */
+static void copy_text(app *a, const char *t) {
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t n = strlen(t);
+    text osc = {NULL, 0, 0};
+    (void)text_add(&osc, "\x1b]52;c;", 7);
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned v = (unsigned)(unsigned char)t[i] << 16 | (i + 1 < n ? (unsigned)(unsigned char)t[i + 1] << 8 : 0) |
+                     (i + 2 < n ? (unsigned char)t[i + 2] : 0);
+        char q[4] = {b64[v >> 18 & 63], b64[v >> 12 & 63], i + 1 < n ? b64[v >> 6 & 63] : '=', i + 2 < n ? b64[v & 63] : '='};
+        (void)text_add(&osc, q, 4);
+    }
+    (void)text_add(&osc, "\x07", 1);
+    if (osc.buf) {
+        ssize_t w = write(STDOUT_FILENO, osc.buf, osc.len);
+        (void)w;
+    }
+    free(osc.buf);
+    {
+        const char *tool = access("/usr/bin/pbcopy", X_OK) == 0 ? "/usr/bin/pbcopy" : NULL;
+        if (tool) {
+            int p[2];
+            pid_t pid = -1;
+            if (pipe(p) == 0 && (pid = fork()) == 0) {
+                (void)dup2(p[0], STDIN_FILENO);
+                close(p[0]);
+                close(p[1]);
+                execl(tool, tool, (char *)NULL);
+                _exit(127);
+            } else if (pid > 0) {
+                ssize_t w;
+                close(p[0]);
+                w = write(p[1], t, n);
+                (void)w;
+                close(p[1]);
+                (void)waitpid(pid, NULL, 0);
+            }
+        }
+    }
+    notice(a, DIM, "copied the last reply (%zu characters)", n);
+}
+
+static const char hotkeys[] =
+    "Enter  send (while a reply runs: queue it)      Ctrl+J / Alt+Enter  new line\n"
+    "Esc    interrupt the reply (again: stop it harder; restores queued messages)\n"
+    "Ctrl+L model picker      Ctrl+P  next model      Ctrl+O  expand later tool output\n"
+    "Ctrl+C clear the editor (twice: quit)            Ctrl+D  quit on an empty editor\n"
+    "Up/Down history          Tab  complete a /command or a model name";
 
 static void command(app *a, char *line) {
     char *arg = line + strcspn(line, " \t");
@@ -937,8 +1420,20 @@ static void command(app *a, char *line) {
     }
     if (strcmp(line, "/quit") == 0 || strcmp(line, "/exit") == 0) {
         a->quit = 1;
-    } else if (strcmp(line, "/help") == 0) {
-        notice(a, DIM, "%s", help);
+    } else if (strcmp(line, "/help") == 0 || strcmp(line, "/hotkeys") == 0) {
+        notice(a, DIM, "%s", hotkeys);
+        if (strcmp(line, "/help") == 0) {
+            text t = {NULL, 0, 0};
+            for (size_t i = 0; i < NCOMMANDS; i++) {
+                char row[256];
+                (void)snprintf(row, sizeof row, "/%-9s %-18s %s\n", commands[i].name, commands[i].hint, commands[i].what);
+                (void)text_add(&t, row, strlen(row));
+            }
+            if (t.buf) {
+                notice(a, DIM, "%s", t.buf);
+            }
+            free(t.buf);
+        }
     } else if (strcmp(line, "/new") == 0) {
         a->conversation[0] = a->name[0] = '\0';
         a->in = a->out = a->context = 0;
@@ -950,25 +1445,48 @@ static void command(app *a, char *line) {
             open_picker(a);
         }
     } else if (strcmp(line, "/model") == 0) {
+        /* An exact provider/model or bare id switches; otherwise the picker
+         * opens with what was typed as its filter (Pi's /model ARG). */
+        int found = -1;
         if (*arg) {
-            (void)snprintf(a->model, sizeof a->model, "%s", arg);
-            a->window = 0;
+            load_models(a);
+            for (int i = 0; i < a->nmodels && found < 0; i++) {
+                const char *m = a->mp_models[i], *slash = strchr(m, '/');
+                if (strcasecmp(m, arg) == 0 || (slash && strcasecmp(slash + 1, arg) == 0)) {
+                    found = i;
+                }
+            }
         }
-        notice(a, DIM, "model %s%s", a->model, *arg ? " (from the next message)" : "");
-    } else if (!a->conversation[0] &&
-               (strcmp(line, "/name") == 0 || strcmp(line, "/fork") == 0 || strcmp(line, "/compact") == 0)) {
-        notice(a, RED, "%s needs a conversation: send a message first", line);
+        if (found >= 0) {
+            use_model(a, found, 0);
+        } else {
+            open_models(a, arg);
+        }
+    } else if (strcmp(line, "/copy") == 0) {
+        if (a->last_reply && *a->last_reply) {
+            copy_text(a, a->last_reply);
+        } else {
+            notice(a, DIM, "no reply to copy yet");
+        }
+    } else if (!a->conversation[0]) {
+        if (strcmp(line, "/name") == 0 || strcmp(line, "/fork") == 0 || strcmp(line, "/compact") == 0 ||
+            strcmp(line, "/session") == 0 || strcmp(line, "/clone") == 0 || strcmp(line, "/export") == 0) {
+            notice(a, RED, "%s needs a conversation: send a message first", line);
+        } else {
+            notice(a, RED, "unknown command %s (/help lists them)", line);
+        }
     } else if (strcmp(line, "/name") == 0 && *arg) {
         const char *args[] = {"name", a->conversation, arg, NULL};
         if (run_sync(a, args, &out) == 0) {
             (void)snprintf(a->name, sizeof a->name, "%s", arg);
             notice(a, DIM, "named %s", arg);
         }
-    } else if (strcmp(line, "/fork") == 0) {
-        const char *args[] = {"fork", a->conversation, *arg ? "--at" : NULL, *arg ? arg : NULL, NULL};
+    } else if (strcmp(line, "/fork") == 0 || strcmp(line, "/clone") == 0) {
+        int at = strcmp(line, "/fork") == 0 && *arg;
+        const char *args[] = {"fork", a->conversation, at ? "--at" : NULL, at ? arg : NULL, NULL};
         if (run_sync(a, args, &out) == 0 && out) {
             out[strcspn(out, "\n")] = '\0';
-            notice(a, DIM, "\xe2\x94\x80 forked: now in %s \xe2\x94\x80", out);
+            notice(a, DIM, "\xe2\x94\x80 %s: now in %s \xe2\x94\x80", strcmp(line, "/clone") == 0 ? "cloned" : "forked", out);
             (void)snprintf(a->conversation, sizeof a->conversation, "%s", out);
             a->name[0] = '\0';
         }
@@ -977,6 +1495,26 @@ static void command(app *a, char *line) {
         if (run_sync(a, args, &out) == 0) {
             notice(a, DIM, "the history is summarized before the next message");
         }
+    } else if (strcmp(line, "/export") == 0) {
+        const char *args[] = {"export", "--pi", *arg ? arg : NULL, NULL};
+        if (run_sync(a, args, &out) == 0) {
+            notice(a, DIM, "written to %s as Pi session files (one per conversation)", *arg ? arg : "~/.pic/sessions");
+        }
+    } else if (strcmp(line, "/session") == 0) {
+        char a1[16], a2[16], a3[16], a4[16], a5[16];
+        fmt_tokens(a->in, a1, sizeof a1);
+        fmt_tokens(a->out, a2, sizeof a2);
+        fmt_tokens(a->cache_read, a3, sizeof a3);
+        fmt_tokens(a->cache_write, a4, sizeof a4);
+        fmt_tokens(a->context, a5, sizeof a5);
+        notice(a, DIM,
+               "conversation %s%s%s%s\nmodel        %s\ntokens       in %s, out %s, cache read %s, cache write %s "
+               "(this window)\ncontext      %s of %ld\njournal      %s\nPi file      ~/.pic/sessions/ (written after each "
+               "request)",
+               a->conversation, a->name[0] ? " (" : "", a->name, a->name[0] ? ")" : "", a->model, a1, a2, a3, a4, a5,
+               a->window, a->o->db);
+    } else if (strcmp(line, "/name") == 0) {
+        notice(a, RED, "/name needs a NAME");
     } else {
         notice(a, RED, "unknown command %s (/help lists them)", line);
     }
@@ -1000,6 +1538,10 @@ static void submit(app *a, char *msg) {
 /* ---- keys -------------------------------------------------------------- */
 
 static void on_key(app *a, tui_key *k) {
+    if (a->mp_open) {
+        picker_key(a, k);
+        return;
+    }
     if (a->picking) {
         if (k->kind == TUI_KEY_UP && a->pick_at > 0) {
             a->pick_at--;
@@ -1019,6 +1561,9 @@ static void on_key(app *a, tui_key *k) {
     }
     if (k->kind != TUI_KEY_CTRL_C) {
         a->ctrl_c_armed = 0;
+    }
+    if (menu_key(a, k)) {
+        return;
     }
     switch (k->kind) {
     case TUI_KEY_CTRL_C:
@@ -1060,8 +1605,15 @@ static void on_key(app *a, tui_key *k) {
             free(t.buf);
         }
         return;
-    case TUI_KEY_CTRL_L:
-        tui_render_invalidate(a->r);
+    case TUI_KEY_CTRL_L: /* Pi's model picker key */
+        if (!a->working) {
+            open_models(a, NULL);
+        }
+        return;
+    case TUI_KEY_CTRL_P:
+        if (!a->working) {
+            cycle_model(a);
+        }
         return;
     case TUI_KEY_CTRL_O:
         a->expand_tools = !a->expand_tools;
@@ -1090,6 +1642,8 @@ int pic_tui_main(const pic_tui_options *o) {
     a.o = o;
     a.run.out = a.run.err = -1;
     (void)snprintf(a.model, sizeof a.model, "%s", o->model);
+    (void)snprintf(a.default_model, sizeof a.default_model, "%s", o->default_model ? o->default_model : o->model);
+    a.refresh.out = a.refresh.err = -1;
     if (sqlite3_open(":memory:", &a.db) != SQLITE_OK ||
         sqlite3_prepare_v2(a.db, "SELECT json_extract(?1, ?2) WHERE json_valid(?1)", -1, &a.get, NULL) != SQLITE_OK ||
         !(a.r = tui_render_new(STDOUT_FILENO)) || !(a.ed = tui_editor_new()) || !(a.keys = tui_keys_new()) ||
@@ -1152,6 +1706,12 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.run.err >= 0) {
             p[n++] = (struct pollfd){a.run.err, POLLIN, 0};
         }
+        if (a.refreshing && a.refresh.out >= 0) {
+            p[n++] = (struct pollfd){a.refresh.out, POLLIN, 0};
+        }
+        if (a.refreshing && timeout < 0) {
+            timeout = 250; /* notice the refresh ending */
+        }
         if (a.working) {
             timeout = 80; /* the spinner */
         }
@@ -1187,6 +1747,9 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.working && a.run.pid > 0) {
             pump(&a);
         }
+        if (a.refreshing) {
+            pump_refresh(&a);
+        }
     }
     if (a.working && a.run.pid > 0) { /* quitting mid-reply: cancel it, firmly if it must be */
         long t0 = now_ms();
@@ -1205,10 +1768,18 @@ int pic_tui_main(const pic_tui_options *o) {
         free(a.run.outbuf.buf);
         free(a.run.errbuf.buf);
     }
+    if (a.refreshing && a.refresh.pid > 0) {
+        (void)kill(a.refresh.pid, SIGTERM);
+        (void)waitpid(a.refresh.pid, NULL, 0);
+        free(a.refresh.outbuf.buf);
+        free(a.refresh.errbuf.buf);
+    }
     (void)tui_render_finish(a.r);
 done:
     tui_term_restore();
     pick_free(&a);
+    models_free(&a);
+    free(a.last_reply);
     for (int i = 0; i < a.nqueue; i++) {
         free(a.queue[i]);
     }

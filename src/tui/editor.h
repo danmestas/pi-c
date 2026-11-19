@@ -46,4 +46,9 @@ void tui_editor_set(tui_editor *e, const char *text);
  * column in *crow, *ccol. 0 or -1. */
 int tui_editor_render(const tui_editor *e, size_t cols, tui_lines *out, int *crow, int *ccol);
 
+/* The current text as shown (paste markers included), NUL-terminated, valid
+ * until the next edit; and the cursor's byte offset into it. */
+const char *tui_editor_text(const tui_editor *e);
+size_t tui_editor_cursor(const tui_editor *e);
+
 #endif

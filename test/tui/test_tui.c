@@ -1,5 +1,6 @@
 /* Unit tests for the terminal UI modules (width, term decoder, render, editor). */
 #include "tui/editor.h"
+#include "tui/fuzzy.h"
 #include "tui/render.h"
 #include "tui/term.h"
 #include "tui/width.h"
@@ -227,7 +228,7 @@ static const char *key_name(tui_key_kind k)
     static const char *names[] = {
         "CHAR", "ENTER", "NEWLINE", "TAB", "BACKSPACE", "DELETE", "LEFT", "RIGHT", "UP", "DOWN",
         "HOME", "END", "PAGEUP", "PAGEDOWN", "WORD_LEFT", "WORD_RIGHT", "DELETE_WORD", "KILL_LINE",
-        "KILL_START", "ESC", "CTRL_C", "CTRL_D", "CTRL_L", "CTRL_O", "PASTE",
+        "KILL_START", "ESC", "CTRL_C", "CTRL_D", "CTRL_L", "CTRL_O", "PASTE", "CTRL_S", "CTRL_P",
     };
     return (size_t)k < sizeof names / sizeof names[0] ? names[k] : "?";
 }
@@ -288,6 +289,8 @@ static void test_decoder(void)
     DECODE("ctrl-k", "\x0b", "KILL_LINE");
     DECODE("ctrl-l", "\x0c", "CTRL_L");
     DECODE("ctrl-o", "\x0f", "CTRL_O");
+    DECODE("ctrl-s", "\x13", "CTRL_S");
+    DECODE("ctrl-p", "\x10", "CTRL_P");
     DECODE("ctrl-u", "\x15", "KILL_START");
     DECODE("ctrl-w", "\x17", "DELETE_WORD");
     DECODE("other control dropped", "\x02\x1a", "");
@@ -856,6 +859,17 @@ static void test_editor(void)
     tui_editor_set(e, "abcde");
     cursor_is("cursor at end of a full line stays on screen", e, 8, 0, 7);
 
+    tui_editor_set(e, "ab\ncd");
+    press(e, TUI_KEY_LEFT);
+    check_str("text accessor", tui_editor_text(e), "ab\ncd");
+    check_int("cursor accessor", (long)tui_editor_cursor(e), 4);
+    tui_editor_clear(e);
+    check_str("text accessor empty", tui_editor_text(e), "");
+    check_int("cursor accessor empty", (long)tui_editor_cursor(e), 0);
+    paste_text(e, big);
+    check_str("text accessor shows the marker", tui_editor_text(e), "[paste #1 +20 lines]");
+    check_int("cursor after marker", (long)tui_editor_cursor(e), 20);
+
     tui_editor_set(e, "ab\n");
     cursor_is("cursor on trailing empty line", e, 80, 1, 2);
     tui_editor_set(e, "");
@@ -864,12 +878,65 @@ static void test_editor(void)
     pass("editor render");
 }
 
+static void near(const char *what, double got, double want)
+{
+    if (got < want - 0.001 || got > want + 0.001)
+        fail(what, "got %f want %f", got, want);
+}
+
+static void order_is(const char *what, const char *query, const char *const *items, size_t n, size_t want_n, ...)
+{
+    size_t order[16];
+    size_t got = tui_fuzzy_filter(query, items, n, order);
+    va_list ap;
+    va_start(ap, want_n);
+    if (got != want_n)
+        fail(what, "got %zu matches want %zu", got, want_n);
+    for (size_t i = 0; i < want_n; i++) {
+        size_t w = va_arg(ap, size_t);
+        if (order[i] != w)
+            fail(what, "rank %zu is item %zu want %zu", i, order[i], w);
+    }
+    va_end(ap);
+}
+
+static void test_fuzzy(void)
+{
+    double s;
+    check_int("match yes", tui_fuzzy_match("son", "claude-sonnet-5-5", &s), 1);
+    near("score at a word boundary", s, -22.6); /* -10+.7, -5+.8, -10+.9 */
+    check_int("match no", tui_fuzzy_match("son", "gpt-5-nano", &s), 0);
+    check_int("empty query matches", tui_fuzzy_match("", "abc", &s), 1);
+    near("empty query scores 0", s, 0);
+    check_int("query longer than text", tui_fuzzy_match("abcd", "abc", &s), 0);
+    check_int("case folded", tui_fuzzy_match("SON", "Claude-Sonnet", &s), 1);
+    near("exact match bonus", (tui_fuzzy_match("sonnet", "sonnet", &s), s), -213.5);
+    check_int("digits and letters swapped", tui_fuzzy_match("nano5", "gpt-5-nano", &s), 1);
+    near("swapped match costs 5", s, -39.6); /* "5nano" scores -44.6 there */
+    near("first character at index 0 also counts as consecutive (as in Pi)",
+         (tui_fuzzy_match("son", "sonnet", &s), s), -39.7);
+    pass("fuzzy match");
+
+    const char *models[] = {"gpt-5-nano", "claude-sonnet-5-5", "sonnet", "deepseek/deepseek-v4-flash", "xsonx"};
+    order_is("son ranking", "son", models, 5, 3, (size_t)2, (size_t)1, (size_t)4);
+    const char *anth[] = {"anthropic/claude-haiku-4-5", "claude-haiku", "anthropic/claude-sonnet", "anth-haiku"};
+    order_is("multi-token query", "anth haiku", anth, 4, 2, (size_t)3, (size_t)0);
+    order_is("slash separates tokens", "anth/haiku", anth, 4, 2, (size_t)3, (size_t)0);
+    order_is("no match", "zzz", models, 5, 0);
+    order_is("empty query keeps order", "", models, 5, 5, (size_t)0, (size_t)1, (size_t)2, (size_t)3, (size_t)4);
+    order_is("blank query keeps order", "  \t ", models, 5, 5, (size_t)0, (size_t)1, (size_t)2, (size_t)3, (size_t)4);
+    const char *ties[] = {"axb", "azb", "a-b"};
+    order_is("ties keep input order", "ab", ties, 3, 3, (size_t)2, (size_t)0, (size_t)1);
+    pass("fuzzy filter");
+}
+
 int main(void)
 {
     test_width();
     test_wrap();
     test_decoder();
     test_render();
+    test_fuzzy();
     test_editor();
     return 0;
 }

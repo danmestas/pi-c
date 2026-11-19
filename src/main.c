@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "net.h"
+#include "catalog.h"
 #include "pic.h"
 #include "tui/tui.h"
 #ifdef __APPLE__
@@ -44,6 +45,164 @@ static void catch_interrupt(void) {
     (void)sigaction(SIGINT, &sa, NULL);
 }
 
+/* ---- models and settings ------------------------------------------------ */
+
+static int usage(void);
+
+/* ~/.pic/settings.json's KEY (malloc'd), or NULL. */
+static char *setting(const char *key) {
+    const char *home = getenv("HOME");
+    char path[PATH_MAX], *text = NULL, *out = NULL;
+    FILE *f;
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    long n;
+    if (!home || snprintf(path, sizeof path, "%s/.pic/settings.json", home) >= (int)sizeof path || !(f = fopen(path, "rb"))) {
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) > 0 && n < (1 << 20) && fseek(f, 0, SEEK_SET) == 0 &&
+        (text = malloc((size_t)n + 1)) && fread(text, 1, (size_t)n, f) == (size_t)n) {
+        text[n] = '\0';
+    } else {
+        free(text);
+        text = NULL;
+    }
+    fclose(f);
+    if (text && sqlite3_open(":memory:", &db) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT json_extract(?1, '$.' || ?2) WHERE json_valid(?1)", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, text, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, key, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            out = strdup((const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    free(text);
+    return out;
+}
+
+/* Sets KEY to VALUE in ~/.pic/settings.json (written through a rename). */
+static int set_setting(const char *key, const char *value) {
+    const char *home = getenv("HOME");
+    char path[PATH_MAX], tmp[PATH_MAX + 8], dir[PATH_MAX], *text = NULL;
+    FILE *f;
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    long n;
+    if (!home || snprintf(dir, sizeof dir, "%s/.pic", home) >= (int)sizeof dir ||
+        snprintf(path, sizeof path, "%s/settings.json", dir) >= (int)sizeof path ||
+        snprintf(tmp, sizeof tmp, "%s.new", path) >= (int)sizeof tmp || (mkdir(dir, 0700) != 0 && errno != EEXIST)) {
+        return -1;
+    }
+    if ((f = fopen(path, "rb"))) {
+        if (fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) > 0 && n < (1 << 20) && fseek(f, 0, SEEK_SET) == 0 &&
+            (text = malloc((size_t)n + 1)) && fread(text, 1, (size_t)n, f) == (size_t)n) {
+            text[n] = '\0';
+        }
+        fclose(f);
+    }
+    if (sqlite3_open(":memory:", &db) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT json_set(CASE WHEN json_valid(?1) THEN ?1 ELSE '{}' END, '$.' || ?2, ?3)", -1, &q, NULL) ==
+            SQLITE_OK) {
+        sqlite3_bind_text(q, 1, text ? text : "{}", -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, key, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 3, value, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && (f = fopen(tmp, "wb"))) {
+            int ok = fprintf(f, "%s\n", (const char *)sqlite3_column_text(q, 0)) > 0;
+            rc = fclose(f) == 0 && ok && rename(tmp, path) == 0 ? 0 : -1;
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    free(text);
+    return rc;
+}
+
+typedef struct {
+    sqlite3_stmt *q;
+    int json, all, available;
+    char provider[64];
+} listing;
+
+static int list_model(void *ctx, const char *provider, const char *json) {
+    listing *l = ctx;
+    if (strcmp(provider, l->provider) != 0) {
+        (void)snprintf(l->provider, sizeof l->provider, "%s", provider);
+        l->available = pic_model_available(provider);
+    }
+    if (!l->all && !l->available) {
+        return 0;
+    }
+    sqlite3_bind_text(l->q, 1, json, -1, SQLITE_STATIC);
+    sqlite3_bind_text(l->q, 2, provider, -1, SQLITE_STATIC);
+    sqlite3_bind_int(l->q, 3, l->available);
+    if (sqlite3_step(l->q) == SQLITE_ROW) {
+        printf("%s\n", (const char *)sqlite3_column_text(l->q, l->json ? 0 : 1));
+    }
+    sqlite3_reset(l->q);
+    return 0;
+}
+
+/* pic models: the catalog (Pi's) plus the models file, for providers with a
+ * key unless --all; --refresh fetches fresher lists first. */
+static int models_command(int argc, char **argv) {
+    listing l;
+    sqlite3 *db = NULL;
+    int refresh = 0;
+    memset(&l, 0, sizeof l);
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--json") == 0) {
+            l.json = 1;
+        } else if (strcmp(argv[i], "--all") == 0) {
+            l.all = 1;
+        } else if (strcmp(argv[i], "--refresh") == 0) {
+            refresh = 1;
+        } else if (strcmp(argv[i], "--default") == 0 && i + 1 < argc) {
+            pic_model m;
+            char err[PIC_ERR_CAP];
+            if (pic_model_resolve(argv[i + 1], &m, err, sizeof err) != 0) {
+                fprintf(stderr, "pic: %s\n", err);
+                return 1;
+            }
+            if (set_setting("defaultModel", argv[i + 1]) != 0) {
+                fprintf(stderr, "pic: cannot write ~/.pic/settings.json\n");
+                return 1;
+            }
+            printf("default model: %s\n", argv[i + 1]);
+            return 0;
+        } else {
+            return usage();
+        }
+    }
+    if (refresh) {
+        char err[PIC_ERR_CAP];
+        if (pic_catalog_refresh(1, err, sizeof err) != 0) {
+            fprintf(stderr, "pic: model catalog: %s (showing what is stored)\n", err);
+        }
+    }
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK ||
+        sqlite3_prepare_v2(db,
+                           "SELECT json_object('model', ?2 || '/' || json_extract(?1, '$.id'), 'provider', ?2,"
+                           " 'id', json_extract(?1, '$.id'), 'name', coalesce(json_extract(?1, '$.name'), json_extract(?1, '$.id')),"
+                           " 'contextWindow', json_extract(?1, '$.contextWindow'),"
+                           " 'reasoning', json(iif(json_extract(?1, '$.reasoning'), 'true', 'false')),"
+                           " 'available', json(iif(?3, 'true', 'false'))),"
+                           " printf('%-48s %s', ?2 || '/' || json_extract(?1, '$.id'),"
+                           "   coalesce(json_extract(?1, '$.name'), '') || CASE WHEN ?3 THEN '' ELSE '  (no key)' END)",
+                           -1, &l.q, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return 1;
+    }
+    (void)pic_catalog_each(list_model, &l);
+    l.provider[0] = '\0';
+    (void)pic_models_each_user(list_model, &l);
+    sqlite3_finalize(l.q);
+    sqlite3_close(db);
+    return 0;
+}
+
 /* This executable's path, for the TUI's child processes. */
 static void self_path(const char *argv0, char *out, size_t cap) {
 #ifdef __APPLE__
@@ -72,6 +231,8 @@ static int usage(void) {
           "       pic [options] [tui [-c | --session ID]]   the terminal interface (plain pic in a terminal);\n"
           "           -c continues the latest conversation (the first in pic sessions), --session that one\n"
           "       pic [options] chat [-c | --session ID]   a plain line prompt for one conversation\n"
+          "       pic [options] models [--json] [--all] [--refresh] | models --default NAME\n"
+          "           models from Pi's catalog (and models.json) whose provider has a key; --all every one\n"
           "       pic [options] sessions [--json] | log [--json] [ID] | name ID NAME | fork ID [--at ENTRY]\n"
           "       pic [options] compact [ID [INSTRUCTIONS]]   summarize the conversation before its next request\n"
           "       pic [options] export [--since ENTRY]   finished entries as JSON lines\n"
@@ -371,7 +532,7 @@ static int repl(const char *db, const char *workspace, const char *model, int ex
 }
 
 int main(int argc, char **argv) {
-    const char *db = NULL, *workspace = NULL, *model = default_model;
+    const char *db = NULL, *workspace = NULL, *model = NULL;
     char cwd[PATH_MAX], db_path[PATH_MAX];
     int exec_seconds = 600;
     struct stat st;
@@ -415,6 +576,24 @@ int main(int argc, char **argv) {
         }
         i += 2;
     }
+    /* The model: --model, else the default saved with pic models --default (or
+     * Ctrl+S in the model picker), else pic's own. */
+    static char default_saved[256];
+    {
+        char *def = setting("defaultModel");
+        (void)snprintf(default_saved, sizeof default_saved, "%s", def && *def ? def : default_model);
+        free(def);
+    }
+    if (!model) {
+        static char saved[256];
+        char *def = setting("defaultModel");
+        (void)snprintf(saved, sizeof saved, "%s", def && *def ? def : default_model);
+        free(def);
+        model = saved;
+    }
+    if (i < argc && strcmp(argv[i], "models") == 0) {
+        return models_command(argc - i - 1, argv + i + 1);
+    }
     /* No command: the line mode, when a person is at a terminal. */
     if (i >= argc && !(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))) {
         return usage();
@@ -454,6 +633,7 @@ int main(int argc, char **argv) {
         t.db = db;
         t.workspace = workspace;
         t.model = model;
+        t.default_model = default_saved;
         t.exec_seconds = exec_seconds;
         t.context_window = context_window;
         t.resume = resume;

@@ -15,7 +15,7 @@ cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/ws" "$T/log" "$T/home"
-export HOME="$T/home" ANTHROPIC_API_KEY=pic-tui-test-key PIC_MODELS_FILE="$T/models.json"
+export HOME="$T/home" ANTHROPIC_API_KEY=pic-tui-test-key PIC_MODELS_FILE="$T/models.json" PIC_MODEL_CATALOG=offline
 # 1 text, 2 tool call, 3 text, 4 hang (cancelled), 5 hang (quit), then text
 "$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/thinking_tool.sse" "sse:$S/text.sse" "hang:$S/text.sse:200" \
     "hang:$S/text.sse:200" "sse:$S/text.sse" &
@@ -94,3 +94,36 @@ EOF2
 "$PIC" --db "$T/j" --workspace "$T/ws" log | grep -q '(request cancelled)' || fail "quit: request not cancelled"
 "$PIC" --db "$T/j" --workspace "$T/ws" check > /dev/null || fail "quit: integrity"
 printf 'PASS: quitting during a stuck request cancels it and exits\n'
+
+# Slash menu and model picker: /mod completes with Tab; /model completes a
+# model name; Ctrl+L opens the picker, typing filters, Enter picks, Ctrl+S
+# also saves the default; /copy copies the last reply.
+drive models <<'EOF2'
+expect pic fake/m
+send /mod
+expect select a model
+send \t
+send haiku-5-5
+expect claude-haiku-5-5  [anthropic]
+send \r
+wait 200
+send \r
+expect model anthropic/claude-haiku-5-5
+send \x0c
+expect Select a model
+send fake
+expect m [fake]
+send \r
+expect model fake/m
+send \x0c
+expect Select a model
+send fake
+expect ✓ m [fake]
+send \x13
+expect saved as the default
+send /copy\r
+expect no reply to copy yet
+send \x04
+EOF2
+grep -q '"defaultModel":"fake/m"' "$HOME/.pic/settings.json" || fail "models: default not saved: $(cat "$HOME/.pic/settings.json" 2>&1)"
+printf 'PASS: the slash menu completes commands and models; the picker filters, picks and saves a default\n'

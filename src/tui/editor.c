@@ -389,6 +389,16 @@ static int on_last_line(const tui_editor *e)
     return line_end(e, e->cur) >= e->len;
 }
 
+const char *tui_editor_text(const tui_editor *e)
+{
+    return e->buf ? e->buf : "";
+}
+
+size_t tui_editor_cursor(const tui_editor *e)
+{
+    return e->cur;
+}
+
 /* ---- keys -------------------------------------------------------------- */
 
 static int only_space(const tui_editor *e)

@@ -18,6 +18,8 @@ typedef struct {
     char retry_after[32];    /* Retry-After value, if any */
     char request_id[128];    /* request-id header, if any */
     char content_type[128];  /* Content-Type, if any */
+    char etag[128];          /* ETag, if any */
+    char last_modified[64];  /* Last-Modified, if any */
     pic_http_body_fn on_body;
     void *ctx;
     char line[8192];
@@ -43,5 +45,9 @@ int pic_http_end(pic_http_resp *r);
  * err set. pic_net_tls_failed(net) then tells a TLS failure from others. */
 int pic_http_post(pic_net *net, const char *url, const char *const *headers, size_t nheaders, const char *body,
                   size_t body_len, pic_http_resp *r, int idle_seconds, int deadline_seconds, char *err, size_t errcap);
+
+/* GETs url, as pic_http_post does otherwise (no body). */
+int pic_http_get(pic_net *net, const char *url, const char *const *headers, size_t nheaders, pic_http_resp *r,
+                 int idle_seconds, int deadline_seconds, char *err, size_t errcap);
 
 #endif

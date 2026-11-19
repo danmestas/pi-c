@@ -9,6 +9,7 @@ typedef struct {
     const char *db;        /* journal path */
     const char *workspace;
     const char *model;     /* provider/model */
+    const char *default_model; /* the saved default (or pic's own), marked in the picker */
     int exec_seconds;
     long context_window;   /* -1: the model's */
     const char *resume;    /* NULL: a new conversation; "latest" or an id */
