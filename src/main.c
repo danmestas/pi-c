@@ -48,7 +48,9 @@ static int usage(void) {
           "       pic [options] [chat]   a prompt that continues one conversation (plain pic in a terminal)\n"
           "       pic [options] sessions | log [ID] | name ID NAME | fork ID [--at ENTRY]\n"
           "       pic [options] compact [ID [INSTRUCTIONS]]   summarize the conversation before its next request\n"
-          "       pic [options] export [--since ENTRY]   finished entries as JSON lines, for ctx\n"
+          "       pic [options] export [--since ENTRY]   finished entries as JSON lines\n"
+          "       pic [options] export --pi [DIR]   Pi session files (default ~/.pic/sessions; ask and chat\n"
+          "           write their conversation there after each request unless PIC_PI_EXPORT=0)\n"
           "       pic [options] submit KEY TEXT [--session ID] | cancel KEY\n"
           "       pic [options] run --script FILE\n"
           "       pic [options] run --provider anthropic [--api-url URL]\n"
@@ -137,6 +139,16 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     catch_interrupt();
     rc = pic_run(s, workspace, &provider, exec_seconds);
     provider.free(&provider);
+    /* The conversation as a Pi session file, for ctx (PIC_PI_EXPORT=0: off). */
+    {
+        const char *pi = getenv("PIC_PI_EXPORT");
+        char saved[PIC_ERR_CAP];
+        (void)snprintf(saved, sizeof saved, "%s", s->err);
+        if (!(pi && strcmp(pi, "0") == 0) && joined[0] && pic_export_pi(s, workspace, NULL, joined) != 0) {
+            fprintf(stderr, "pic: warning: Pi session file: %s\n", s->err);
+        }
+        (void)snprintf(s->err, sizeof s->err, "%s", saved);
+    }
     /* Streamed or sent as events already; otherwise the answer now. */
     if (rc == 0 && !json_events && !events.streamed) {
         char *answer = pic_answer_text(s, key);
@@ -412,6 +424,8 @@ int main(int argc, char **argv) {
         if (rc == 0) {
             printf("%s will be compacted before its next request\n", id);
         }
+    } else if (strcmp(argv[i], "export") == 0 && argc - i <= 3 && argc - i >= 2 && strcmp(argv[i + 1], "--pi") == 0) {
+        rc = pic_export_pi(&s, workspace, argc - i == 3 ? argv[i + 2] : NULL, NULL);
     } else if (strcmp(argv[i], "export") == 0 && (argc - i == 1 || (argc - i == 3 && strcmp(argv[i + 1], "--since") == 0))) {
         char real[PATH_MAX];
         rc = pic_export(&s, realpath(workspace, real) ? real : workspace, argc - i == 3 ? strtoll(argv[i + 2], NULL, 10) : 0,

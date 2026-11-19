@@ -126,6 +126,9 @@ int pic_session_log(pic_store *s, const char *session, FILE *out);
 int pic_compact_request(pic_store *s, const char *session, const char *instructions, char *out, size_t cap);
 /* Finished entries after SINCE as JSON lines (the cursor is the entry number). */
 int pic_export(pic_store *s, const char *workspace, sqlite3_int64 since, FILE *out);
+/* Pi v3 session files (export_pi.c) for SESSION (NULL: every conversation),
+ * appended in DIR (NULL: ~/.pic/sessions/--<workspace>--/). */
+int pic_export_pi(pic_store *s, const char *workspace, const char *dir, const char *session);
 /* The frozen system prompt or tools ("system_prompt" or "tools") of a
  * submission's session, as its first generation set them (malloc'd). */
 char *pic_session_text(pic_store *s, int64_t submission, const char *column);

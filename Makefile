@@ -80,7 +80,7 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/loop.c src/compact.c src/events.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c \
+PIC_SRC := src/store.c src/loop.c src/compact.c src/events.c src/export_pi.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/http.c src/net.c src/cred.c \
 	src/models.c src/transform.c src/main.c
@@ -228,6 +228,8 @@ test-pic: test-sse test-decode test-http test-models test-provider build/pic/dev
 	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/interrupt.sh
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/chat.sh
 	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/chat.sh
+	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/export_pi.sh
+	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/export_pi.sh
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)

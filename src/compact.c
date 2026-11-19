@@ -272,12 +272,14 @@ static int file_lists(sqlite3 *db, int64_t submission, sqlite3_int64 first_kept,
             "  WHERE e.kind IN ('assistant','answer') AND e.seq < ?2 AND json_extract(c.value,'$.type') = 'toolCall'"
             "   AND json_extract(c.value,'$.name') IN ('read','write','edit')"
             "   AND json_type(c.value,'$.arguments.path') = 'text'"
-            "  UNION ALL SELECT value, 0 FROM json_each(coalesce(?3, '{}'), '$.readFiles')"
-            "  UNION ALL SELECT value, 1 FROM json_each(coalesce(?3, '{}'), '$.modifiedFiles')),"
+            "  UNION ALL SELECT value, 0 FROM json_each(coalesce(json_extract(?3, '$.readFiles'), '[]'))"
+            "  UNION ALL SELECT value, 1 FROM json_each(coalesce(json_extract(?3, '$.modifiedFiles'), '[]'))),"
+            /* Lists from before 2026-11-19 were stored as JSON text inside the
+             * object; json_extract gives the array text either way. */
             " r(path) AS (SELECT DISTINCT path FROM ops WHERE path NOT IN (SELECT path FROM ops WHERE w) ORDER BY path),"
             " m(path) AS (SELECT DISTINCT path FROM ops WHERE w ORDER BY path)"
-            " SELECT json_object('readFiles', (SELECT json_group_array(path) FROM r),"
-            "   'modifiedFiles', (SELECT json_group_array(path) FROM m)),"
+            " SELECT json_object('readFiles', json((SELECT json_group_array(path) FROM r)),"
+            "   'modifiedFiles', json((SELECT json_group_array(path) FROM m))),"
             " (SELECT '<read-files>' || char(10) || group_concat(path, char(10)) || char(10) || '</read-files>'"
             "   FROM r HAVING count(*) > 0),"
             " (SELECT '<modified-files>' || char(10) || group_concat(path, char(10)) || char(10) || '</modified-files>'"
