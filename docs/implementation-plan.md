@@ -15,7 +15,7 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 1. **Durable loop: done.** Merged at `f4faaeff6422`. Journal, idempotent admission, replay-safe vs replay-unsafe effects, supervised exec, single-writer fencing, 26-case crash suite (`make test-pic`).
 2. **Real provider: done** (details below).
 3. **Usable tool set and context assembly: done** (details below); landed at `6a67cdb25a60`. Exit test (you complete a real task) still open.
-4. **Any model: next, detailed below.** Provider-neutral journal, model registry, OpenAI Chat Completions (OpenAI, OpenRouter, OpenAI-compatible servers) and OpenAI Responses adapters.
+4. **Any model: done** (details below). Provider-neutral journal, model registry, OpenAI Chat Completions (OpenAI, OpenRouter, OpenAI-compatible servers) and OpenAI Responses adapters.
 5. **Sessions.** Follow-ups, continue, list, name, fork; pic's own compaction (Pi's algorithm, any model); the ctx outbox plus `ctx ingest` upstream.
 6. **Clients and release.** print/JSON mode, then TUI; release qualification with PGO, Fil-C, and MC/DC on the journal and parsers only.
 
@@ -37,6 +37,8 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 **Credentials:** one variable per provider as Pi names them (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, …) or a models.json `apiKey` variable; read only for the request, never journaled. Your `pic` shell function passes the Doppler variables you choose.
 
 **Tests:** recorded streams per adapter (text, reasoning in each field style, split tool-call deltas, parallel calls, usage, `[DONE]`, errors, truncation), whole and bytewise; a fuzz target per decoder; the fake server driving each adapter end to end, crashes mid-stream included; a cross-provider conversation (Anthropic turn, then OpenAI Chat, then Responses) checked request by request; the key-leak test per provider; Fil-C; benchmarks per decoder. Live smoke runs per provider with your approval of keys and cost.
+
+**Status (2026-11-19):** done. Registry (13 built-in providers, Pi compat, models.json incl. Pi's own), neutral journal with schema-3 migration, shared HTTP layer, and three adapters (Messages API, Chat Completions, Responses), each with recorded streams, a fuzz target, fake-server cases, crashes mid-stream and the key-leak test; conversations move between every pair of APIs with thinking dropped and tool-call ids normalised identically in calls and results. 147 checks; CI green on every stage-4 check-in; Fil-C passed. Decoder benchmarks found the Chat decoder compiling ten statements per chunk (9.8ms per reply); one cached query brought it to 1.9ms. Live: Anthropic; OpenRouter Chat with DeepSeek, reasoning round-tripped; OpenRouter Responses with gpt-5-nano, encrypted reasoning round-tripped. Still to do outside the code: a direct OpenAI run once its key is in Doppler.
 
 ## Stage 3: usable tool set and context assembly
 
