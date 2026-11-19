@@ -8,10 +8,15 @@
 #include <unistd.h>
 
 #include "input.h"
+#include "platform.h"
 
 static int trusted(const struct stat *st) { return (st->st_uid == getuid() || st->st_uid == 0) && (st->st_mode & 022) == 0; }
 
 char *pic_input_read(const char *path, size_t max, int flags, size_t *len, int *truncated) {
+    return pic_platform_get()->input_read(path, max, flags, len, truncated);
+}
+
+char *pic_input_read_host(const char *path, size_t max, int flags, size_t *len, int *truncated) {
     struct stat st, dst;
     char *buf;
     size_t got = 0;

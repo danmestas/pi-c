@@ -7,20 +7,25 @@
  * live area, so dropping it leaves no trace. Requests run as a child
  * `pic --json ... ask` (stdin /dev/null, events on its stdout, notices on its
  * stderr); Esc sends it SIGINT, which pic turns into a clean cancel. */
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
+#include "models.h"
+#include "pic.h"
+#include "platform.h"
 #include "sqlite3.h"
 #include "tui/editor.h"
 #include "tui/fuzzy.h"
@@ -28,6 +33,7 @@
 #include "tui/term.h"
 #include "tui/tui.h"
 #include "tui/width.h"
+#include "userdb.h"
 
 #define DIM "\x1b[2m"
 #define BOLD "\x1b[1m"
@@ -121,17 +127,30 @@ typedef struct {
     char menu_dismissed[512];
     char *last_reply; /* for /copy */
     int quit;
+    /* the thinking level: "" means the saved default (see effective_level) */
+    char think_level[16];
+    char lvl_for[160];                       /* the model lvls was worked out for */
+    const char *lvls[PIC_THINKING_LEVELS];   /* its supported levels, lowest first */
+    int nlvl;
+    char level[16];                          /* the level requests use ('' when the model has none) */
+    int hide_thinking;
+    /* an overlay: /settings, /scoped-models, /thinking, /tree, /trust, /share */
+    int ov;
+    char ov_title[160], ov_hint[200], ov_filter[128];
+    char **ov_label, **ov_id;
+    unsigned char *ov_on;
+    size_t *ov_order, ov_m;
+    int ov_n, ov_sel;
+    char *ov_data; /* /share: the page waiting for a yes */
 } app;
+
+enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE };
 
 static volatile sig_atomic_t resized;
 static volatile pid_t child_pid; /* the running request, for on_stop */
 static int wake_pipe[2] = {-1, -1};
 
-static long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
+static long now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000); }
 
 static void on_winch(int sig) {
     (void)sig;
@@ -359,7 +378,88 @@ static void add_fit(tui_lines *l, const char *style, const char *s, int cols) {
     free(t.buf);
 }
 
+/* ---- the thinking level ------------------------------------------------- */
+
+/* Pi's clampThinkingLevel over the model's supported levels: WANT if
+ * supported, else the nearest supported level above it, else below. */
+static const char *clamp_level(const app *a, const char *want) {
+    int w = pic_thinking_index(want);
+    if (a->nlvl == 0) {
+        return "";
+    }
+    for (int d = 0; w >= 0 && d < PIC_THINKING_LEVELS; d++) {
+        for (int i = 0; i < a->nlvl; i++) {
+            if (pic_thinking_index(a->lvls[i]) == w + d) {
+                return a->lvls[i];
+            }
+        }
+    }
+    for (int d = 1; w >= 0 && d < PIC_THINKING_LEVELS; d++) {
+        for (int i = 0; i < a->nlvl; i++) {
+            if (pic_thinking_index(a->lvls[i]) == w - d) {
+                return a->lvls[i];
+            }
+        }
+    }
+    return a->lvls[a->nlvl - 1];
+}
+
+/* The level a request will use, as pic ask works it out (the session's,
+ * else the model's saved one, else the default, else medium), clamped to what
+ * the model supports; the levels themselves are cached per model. */
+static void refresh_level(app *a) {
+    pic_model m;
+    char err[PIC_ERR_CAP], key[320], *saved = NULL;
+    (void)snprintf(a->lvl_for, sizeof a->lvl_for, "%s", a->model);
+    a->nlvl = pic_model_resolve(a->model, &m, err, sizeof err) == 0 ? pic_model_thinking_levels(&m, a->lvls) : 0;
+    a->level[0] = '\0';
+    if (a->nlvl == 0) {
+        return;
+    }
+    if (a->think_level[0]) {
+        (void)snprintf(a->level, sizeof a->level, "%s", clamp_level(a, a->think_level));
+        return;
+    }
+    (void)snprintf(key, sizeof key, "thinkingLevel:%s", a->model);
+    saved = pic_setting(key);
+    if (pic_thinking_index(saved) < 0) {
+        free(saved);
+        saved = pic_setting("defaultThinkingLevel");
+    }
+    (void)snprintf(a->level, sizeof a->level, "%s", clamp_level(a, pic_thinking_index(saved) >= 0 ? saved : "medium"));
+    free(saved);
+}
+
+static void ensure_level(app *a) {
+    if (strcmp(a->lvl_for, a->model) != 0 || !a->lvl_for[0]) {
+        refresh_level(a);
+    }
+}
+
+static void set_level(app *a, const char *level) {
+    (void)snprintf(a->think_level, sizeof a->think_level, "%s", level);
+    refresh_level(a);
+    notice(a, DIM, "thinking level: %s", a->level);
+}
+
+/* Shift+Tab: the next level the model supports, wrapping (Pi's cycleThinkingLevel). */
+static void cycle_level(app *a) {
+    int at = 0;
+    ensure_level(a);
+    if (a->nlvl <= 1) {
+        notice(a, DIM, "%s does not support thinking levels", a->model);
+        return;
+    }
+    for (int i = 0; i < a->nlvl; i++) {
+        at = strcmp(a->lvls[i], a->level) == 0 ? i : at;
+    }
+    set_level(a, a->lvls[(at + 1) % a->nlvl]);
+}
+
 static void picker_lines(app *a, tui_lines *tail);
+static void overlay_lines(app *a, tui_lines *tail);
+static void overlay_key(app *a, const tui_key *k);
+static void ov_free(app *a);
 static void submit(app *a, char *msg);
 static void pump_refresh(app *a);
 static void models_free(app *a);
@@ -370,12 +470,14 @@ static void draw(app *a) {
                                          "\xe2\xa0\xb4", "\xe2\xa0\xa6", "\xe2\xa0\xa7", "\xe2\xa0\x87", "\xe2\xa0\x8f"};
     tui_lines live = {NULL, 0, 0}, tail = {NULL, 0, 0};
     int crow = -1, ccol = 0, budget;
-    char line[1024], a1[16], a2[16], a3[16], a4[16];
+    char line[1024], a1[16], a2[16], a3[16], a4[16], mdl[320];
     const char *home = getenv("HOME");
     const char *ws = a->o->workspace;
     /* Below the reply: status, queue, editor and its menu (or a picker), footer. */
     if (a->mp_open) {
         picker_lines(a, &tail);
+    } else if (a->ov) {
+        overlay_lines(a, &tail);
     } else if (a->picking) {
         add_fit(&tail, BOLD, "Resume a conversation (up/down, enter, esc):", a->cols);
         for (int i = 0; i < a->npick && i < 12; i++) {
@@ -416,16 +518,18 @@ static void draw(app *a) {
         (void)snprintf(line, sizeof line, "%s  %s", ws, a->name[0] ? a->name : a->conversation[0] ? a->conversation : "new conversation");
     }
     add_fit(&tail, DIM, line, a->cols);
+    ensure_level(a);
+    (void)snprintf(mdl, sizeof mdl, "%s%s%s", a->model, a->nlvl > 1 ? "  \xe2\x80\xa2 " : "", a->nlvl > 1 ? a->level : "");
     fmt_tokens(a->in, a1, sizeof a1);
     fmt_tokens(a->out, a2, sizeof a2);
     fmt_tokens(a->context, a3, sizeof a3);
     fmt_tokens(a->window, a4, sizeof a4);
     if (a->window > 0) {
         (void)snprintf(line, sizeof line, "\xe2\x86\x91%s \xe2\x86\x93%s  %.1f%%/%s  %s%s", a1, a2,
-                       100.0 * (double)a->context / (double)a->window, a4, a->model,
+                       100.0 * (double)a->context / (double)a->window, a4, mdl,
                        a->expand_tools ? "  (tool output expanded)" : "");
     } else {
-        (void)snprintf(line, sizeof line, "\xe2\x86\x91%s \xe2\x86\x93%s  %s  %s%s", a1, a2, a3, a->model,
+        (void)snprintf(line, sizeof line, "\xe2\x86\x91%s \xe2\x86\x93%s  %s  %s%s", a1, a2, a3, mdl,
                        a->expand_tools ? "  (tool output expanded)" : "");
     }
     add_fit(&tail, DIM, line, a->cols);
@@ -471,7 +575,7 @@ static void draw(app *a) {
 
 /* argv for this pic with the journal, workspace and model, then ARGS. */
 static int spawn(app *a, child *c, const char *const *args) {
-    const char *argv[32];
+    const char *argv[34];
     char exec_s[16], window_s[24];
     int n = 0, out[2], err[2];
     argv[n++] = a->o->self;
@@ -489,7 +593,12 @@ static int spawn(app *a, child *c, const char *const *args) {
         argv[n++] = "--context-window";
         argv[n++] = window_s;
     }
-    for (; *args && n < 31; args++) {
+    ensure_level(a);
+    if (a->think_level[0] && a->level[0]) { /* the session's choice, clamped to this model */
+        argv[n++] = "--thinking";
+        argv[n++] = a->level;
+    }
+    for (; *args && n < 33; args++) {
         argv[n++] = *args;
     }
     argv[n] = NULL;
@@ -669,7 +778,7 @@ static void on_event(app *a, const char *ev) {
         char *kind = jget(a, ev, "$.assistantMessageEvent.type"), *delta = jget(a, ev, "$.assistantMessageEvent.delta");
         if (kind && delta && strcmp(kind, "text_delta") == 0) {
             (void)text_add(&a->stream, delta, strlen(delta));
-        } else if (kind && delta && strcmp(kind, "thinking_delta") == 0) {
+        } else if (kind && delta && !a->hide_thinking && strcmp(kind, "thinking_delta") == 0) {
             (void)text_add(&a->thinking, delta, strlen(delta));
         }
         free(kind);
@@ -1194,21 +1303,600 @@ static void picker_key(app *a, const tui_key *k) {
     }
 }
 
-/* Ctrl+P: the next model with a key, in the picker's order (Pi cycles its
- * available models when no scope is set). */
-static void cycle_model(app *a) {
-    int at = 0;
-    load_models(a);
-    if (a->nmodels < 2) {
-        notice(a, DIM, "only one model available");
+/* ---- overlays: lists that take the keys until chosen or closed ------------- */
+
+static void ov_free(app *a) {
+    for (int i = 0; i < a->ov_n; i++) {
+        free(a->ov_label[i]);
+        free(a->ov_id[i]);
+    }
+    free(a->ov_label);
+    free(a->ov_id);
+    free(a->ov_on);
+    free(a->ov_order);
+    free(a->ov_data);
+    a->ov_label = a->ov_id = NULL;
+    a->ov_on = NULL;
+    a->ov_order = NULL;
+    a->ov_data = NULL;
+    a->ov_n = a->ov_sel = a->ov = 0;
+    a->ov_m = 0;
+    a->ov_filter[0] = '\0';
+}
+
+static void ov_open(app *a, int kind, const char *title, const char *hint) {
+    ov_free(a);
+    a->ov = kind;
+    (void)snprintf(a->ov_title, sizeof a->ov_title, "%s", title);
+    (void)snprintf(a->ov_hint, sizeof a->ov_hint, "%s", hint);
+}
+
+static void ov_add(app *a, const char *label, const char *id, int on) {
+    char **l = realloc(a->ov_label, ((size_t)a->ov_n + 1) * sizeof *l), **d;
+    unsigned char *o;
+    if (l) {
+        a->ov_label = l;
+    }
+    d = realloc(a->ov_id, ((size_t)a->ov_n + 1) * sizeof *d);
+    if (d) {
+        a->ov_id = d;
+    }
+    o = realloc(a->ov_on, (size_t)a->ov_n + 1);
+    if (o) {
+        a->ov_on = o;
+    }
+    if (!l || !d || !o) {
         return;
     }
+    a->ov_label[a->ov_n] = strdup(label);
+    a->ov_id[a->ov_n] = strdup(id);
+    a->ov_on[a->ov_n] = (unsigned char)(on != 0);
+    a->ov_n++;
+}
+
+static int ov_filterable(const app *a) { return a->ov == OV_SCOPED || a->ov == OV_TREE; }
+
+/* The rows that match the filter, best first (all, in order, with none). */
+static void ov_refilter(app *a) {
+    free(a->ov_order);
+    a->ov_order = malloc(((size_t)a->ov_n + 1) * sizeof *a->ov_order);
+    a->ov_m = a->ov_order ? tui_fuzzy_filter(a->ov_filter, (const char *const *)a->ov_label, (size_t)a->ov_n, a->ov_order) : 0;
+    a->ov_sel = a->ov_m && (size_t)a->ov_sel < a->ov_m ? a->ov_sel : 0;
+}
+
+/* The workspace as trust keys it: its real path. */
+static const char *trust_path(const app *a, char *out) {
+    return realpath(a->o->workspace, out) ? out : a->o->workspace;
+}
+
+typedef struct {
+    char **p;
+    size_t n;
+} patterns;
+
+static int add_pattern(void *ctx, const char *pattern) {
+    patterns *l = ctx;
+    char **g = realloc(l->p, (l->n + 1) * sizeof *g);
+    if (g) {
+        l->p = g;
+        l->p[l->n++] = strdup(pattern);
+    }
+    return 0;
+}
+
+static void patterns_free(patterns *l) {
+    for (size_t i = 0; i < l->n; i++) {
+        free(l->p[i]);
+    }
+    free(l->p);
+}
+
+/* Whether PATTERN (a model, or with * and ?) names MODEL ("provider/id"); a
+ * bare id matches in any provider. Case does not matter. */
+static int scope_matches(const char *pattern, const char *model) {
+    char p[256], m[256];
+    const char *slash = strchr(model, '/');
+    size_t i;
+    for (i = 0; pattern[i] && i + 1 < sizeof p; i++) {
+        p[i] = (char)tolower((unsigned char)pattern[i]);
+    }
+    p[i] = '\0';
+    for (i = 0; model[i] && i + 1 < sizeof m; i++) {
+        m[i] = (char)tolower((unsigned char)model[i]);
+    }
+    m[i] = '\0';
+    return fnmatch(p, m, 0) == 0 || (slash && !strchr(p, '/') && fnmatch(p, m + (slash - model) + 1, 0) == 0);
+}
+
+static int count_pattern(void *ctx, const char *pattern) {
+    (void)pattern;
+    ++*(int *)ctx;
+    return 0;
+}
+
+static void settings_open(app *a, int sel) {
+    char label[320], *v;
+    int scoped = 0;
+    ov_open(a, OV_SETTINGS, "Settings  (up/down \xc2\xb7 enter: change \xc2\xb7 esc: close)",
+            "Kept in ~/.pic/pic.sqlite; a new request picks them up.");
+    (void)snprintf(label, sizeof label, "%-26s %s", "Default model", a->default_model);
+    ov_add(a, label, "defaultModel", 0);
+    v = pic_setting("defaultThinkingLevel");
+    (void)snprintf(label, sizeof label, "%-26s %s", "Default thinking level", pic_thinking_index(v) >= 0 ? v : "medium");
+    free(v);
+    ov_add(a, label, "defaultThinkingLevel", 0);
+    v = pic_setting("piSessionFiles");
+    (void)snprintf(label, sizeof label, "%-26s %s", "Pi session files", v && strcmp(v, "0") == 0 ? "off" : "on");
+    free(v);
+    ov_add(a, label, "piSessionFiles", 0);
+    (void)snprintf(label, sizeof label, "%-26s %s", "Hide thinking", a->hide_thinking ? "on" : "off");
+    ov_add(a, label, "hideThinking", 0);
+    (void)pic_scoped_each(count_pattern, &scoped);
+    if (scoped) {
+        (void)snprintf(label, sizeof label, "%-26s %d patterns", "Scoped models (Ctrl+P)", scoped);
+    } else {
+        (void)snprintf(label, sizeof label, "%-26s every model with a key", "Scoped models (Ctrl+P)");
+    }
+    ov_add(a, label, "scopedModels", 0);
+    ov_refilter(a);
+    a->ov_sel = sel;
+}
+
+static void scoped_open(app *a) {
+    patterns pl = {NULL, 0};
+    load_models(a);
+    ov_open(a, OV_SCOPED, "Scoped models for Ctrl+P  (type to filter \xc2\xb7 enter: toggle \xc2\xb7 ctrl+s: save \xc2\xb7 esc)",
+            "With none chosen, Ctrl+P cycles every model that has a key.");
+    (void)pic_scoped_each(add_pattern, &pl);
     for (int i = 0; i < a->nmodels; i++) {
-        if (strcmp(a->mp_models[i], a->model) == 0) {
-            at = i;
+        const char *m = a->mp_models[i], *slash = strchr(m, '/');
+        char label[320], provider[64];
+        int on = 0;
+        for (size_t j = 0; j < pl.n; j++) {
+            on |= scope_matches(pl.p[j], m);
+        }
+        (void)snprintf(provider, sizeof provider, "%.*s", slash ? (int)(slash - m) : 0, m);
+        (void)snprintf(label, sizeof label, "%s  [%s]", slash ? slash + 1 : m, provider);
+        ov_add(a, label, m, on);
+    }
+    patterns_free(&pl);
+    ov_refilter(a);
+}
+
+static void scoped_save(app *a) {
+    const char **list = malloc(((size_t)a->ov_n + 1) * sizeof *list);
+    size_t n = 0;
+    for (int i = 0; list && i < a->ov_n; i++) {
+        if (a->ov_on[i]) {
+            list[n++] = a->ov_id[i];
         }
     }
-    use_model(a, (at + 1) % a->nmodels, 0);
+    /* Everything or nothing chosen is no scope at all. */
+    if (list && pic_scoped_set(list, n == (size_t)a->ov_n ? 0 : n) == 0) {
+        if (n == 0 || n == (size_t)a->ov_n) {
+            notice(a, DIM, "no scope: Ctrl+P cycles every model with a key");
+        } else {
+            notice(a, DIM, "Ctrl+P cycles %zu models", n);
+        }
+    } else {
+        notice(a, RED, "could not save the scoped models");
+    }
+    free(list);
+    ov_free(a);
+}
+
+static void thinking_open(app *a) {
+    ensure_level(a);
+    if (a->nlvl <= 1) {
+        notice(a, DIM, "%s does not support thinking levels", a->model);
+        return;
+    }
+    ov_open(a, OV_THINKING, "Thinking level  (up/down \xc2\xb7 enter: use \xc2\xb7 esc)", "For this session; /settings sets the default.");
+    for (int i = 0; i < a->nlvl; i++) {
+        ov_add(a, a->lvls[i], a->lvls[i], strcmp(a->lvls[i], a->level) == 0);
+    }
+    ov_refilter(a);
+    for (int i = 0; i < a->nlvl; i++) {
+        a->ov_sel = a->ov_on[i] ? i : a->ov_sel;
+    }
+}
+
+static void tree_open(app *a) {
+    const char *args[] = {"tree", "--json", a->conversation, NULL};
+    char *out = NULL;
+    int active = 0;
+    if (run_sync(a, args, &out) != 0 || !out || !*out) {
+        free(out);
+        notice(a, DIM, "no conversation tree yet");
+        return;
+    }
+    ov_open(a, OV_TREE, "Conversation tree  (type to filter \xc2\xb7 enter: continue from there \xc2\xb7 esc)",
+            "\xe2\x80\xa2 is the path you are on; indented rows are branches; [id] is a conversation that ends there.");
+    for (char *line = out, *nl; *line; line = nl ? nl + 1 : line + strlen(line)) {
+        char *end, *indent, *act, *text, *sessions, label[512], id[160];
+        int n;
+        nl = strchr(line, '\n');
+        if (nl) {
+            *nl = '\0';
+        }
+        end = jget(a, line, "$.end");
+        indent = jget(a, line, "$.indent");
+        act = jget(a, line, "$.active");
+        text = jget(a, line, "$.text");
+        sessions = jget(a, line, "$.sessions");
+        if (end && text) {
+            int depth = indent ? atoi(indent) : 0;
+            size_t first = strcspn(text, "\n");
+            n = snprintf(label, sizeof label, "%*s%s %.*s", depth * 2 > 20 ? 20 : depth * 2, "",
+                         act && strcmp(act, "1") == 0 ? "\xe2\x80\xa2" : " ", (int)(first > 100 ? 100 : first), text);
+            if (sessions && n > 0 && (size_t)n < sizeof label) {
+                (void)snprintf(label + n, sizeof label - (size_t)n, "  [%s]", sessions);
+            }
+            (void)snprintf(id, sizeof id, "%s %s", end, sessions ? sessions : "");
+            ov_add(a, label, id, 0);
+            if (act && strcmp(act, "1") == 0) {
+                active = a->ov_n - 1;
+            }
+        }
+        free(end);
+        free(indent);
+        free(act);
+        free(text);
+        free(sessions);
+        if (!nl) {
+            break;
+        }
+    }
+    free(out);
+    ov_refilter(a);
+    a->ov_sel = active < (int)a->ov_m ? active : 0;
+}
+
+/* Enter on a request: continue from the end of it, in the conversation that
+ * already ends there, or in a new fork of this one (Pi's /tree switches the
+ * leaf; pic's conversations are paths, so the fork is the new leaf). */
+static void tree_enter(app *a) {
+    char *id = strdup(a->ov_id[a->ov_order[a->ov_sel]]), *space;
+    const char *args[5];
+    char *out = NULL;
+    ov_free(a);
+    if (!id) {
+        return;
+    }
+    space = strchr(id, ' ');
+    *space = '\0';
+    if (space[1]) {
+        char *sess = strdup(space + 1), *comma = strchr(sess, ',');
+        if (comma) {
+            *comma = '\0';
+        }
+        if (strcmp(sess, a->conversation) == 0) {
+            notice(a, DIM, "already on %s", sess);
+        } else {
+            resume(a, sess);
+        }
+        free(sess);
+    } else {
+        args[0] = "fork";
+        args[1] = a->conversation;
+        args[2] = "--at";
+        args[3] = id;
+        args[4] = NULL;
+        if (run_sync(a, args, &out) == 0 && out) {
+            out[strcspn(out, "\n")] = '\0';
+            notice(a, DIM, "\xe2\x94\x80 branched: now in %s \xe2\x94\x80", out);
+            resume(a, out);
+        }
+        free(out);
+    }
+    free(id);
+}
+
+static void trust_open(app *a) {
+    char real[PATH_MAX], hint[PATH_MAX + 64];
+    int saved = pic_trust_get(trust_path(a, real));
+    (void)snprintf(hint, sizeof hint, "%s \xe2\x80\x94 saved decision: %s", real, saved < 0 ? "none" : saved ? "trusted" : "untrusted");
+    ov_open(a, OV_TRUST, "Workspace trust  (up/down \xc2\xb7 enter: save \xc2\xb7 esc)", hint);
+    ov_add(a, "Trust this workspace", "yes", saved == 1);
+    ov_add(a, "Do not trust this workspace", "no", saved == 0);
+    ov_refilter(a);
+    a->ov_sel = saved == 0;
+}
+
+static void trust_save(app *a, int trusted) {
+    char real[PATH_MAX];
+    if (pic_trust_set(trust_path(a, real), trusted) == 0) {
+        notice(a, DIM, "saved trust decision: %s (%s)", trusted ? "trusted" : "untrusted", real);
+    } else {
+        notice(a, RED, "could not save the trust decision");
+    }
+}
+
+/* Pipes INPUT to the command ARGV (found on PATH); its stdout in *out. 0 when
+ * it ran and exited 0. */
+static int run_piped(const char *const *argv, const char *input, char **out) {
+    int in[2], o[2];
+    pid_t pid;
+    text got = {NULL, 0, 0};
+    size_t sent = 0, total = strlen(input);
+    int status = 0;
+    *out = NULL;
+    if (pipe(in) != 0) {
+        return -1;
+    }
+    if (pipe(o) != 0) {
+        close(in[0]);
+        close(in[1]);
+        return -1;
+    }
+    pid = fork();
+    if (pid == 0) {
+        int null = open("/dev/null", O_WRONLY);
+        (void)dup2(in[0], STDIN_FILENO);
+        (void)dup2(o[1], STDOUT_FILENO);
+        if (null >= 0) {
+            (void)dup2(null, STDERR_FILENO);
+        }
+        close(in[0]);
+        close(in[1]);
+        close(o[0]);
+        close(o[1]);
+        (void)signal(SIGPIPE, SIG_DFL);
+        execvp(argv[0], (char *const *)(void *)(uintptr_t)argv);
+        _exit(127);
+    }
+    close(in[0]);
+    close(o[1]);
+    if (pid < 0) {
+        close(in[1]);
+        close(o[0]);
+        return -1;
+    }
+    (void)fcntl(in[1], F_SETFL, fcntl(in[1], F_GETFL) | O_NONBLOCK);
+    for (int in_open = 1, out_open = 1; in_open || out_open;) {
+        struct pollfd p[2] = {{in_open ? in[1] : -1, POLLOUT, 0}, {out_open ? o[0] : -1, POLLIN, 0}};
+        (void)poll(p, 2, 200);
+        if (in_open && (p[0].revents & (POLLOUT | POLLERR | POLLHUP))) {
+            ssize_t w = sent < total ? write(in[1], input + sent, total - sent) : 0;
+            if (w > 0) {
+                sent += (size_t)w;
+            }
+            if (sent >= total || (w < 0 && errno != EAGAIN && errno != EINTR)) {
+                close(in[1]);
+                in_open = 0;
+            }
+        }
+        if (out_open && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char b[4096];
+            ssize_t r = read(o[0], b, sizeof b);
+            if (r > 0) {
+                (void)text_add(&got, b, (size_t)r);
+            } else if (r == 0 || (errno != EAGAIN && errno != EINTR)) {
+                close(o[0]);
+                out_open = 0;
+            }
+        }
+    }
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    *out = got.buf ? got.buf : strdup("");
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+/* /share: the page goes to a secret gist, after a yes. */
+static void share_confirm(app *a) {
+    const char *args[] = {"export", "--html", a->conversation, "-", NULL};
+    char *html = NULL;
+    if (run_sync(a, args, &html) != 0 || !html || !*html) {
+        free(html);
+        notice(a, RED, "could not build the page to share");
+        return;
+    }
+    ov_open(a, OV_SHARE, "Share this conversation as a secret GitHub gist?  (y/N)",
+            "The whole conversation leaves this machine, as one HTML page, through the gh command. Nothing is sent unless you say yes.");
+    ov_add(a, "No, keep it here", "no", 0);
+    ov_add(a, "Yes, create the gist", "yes", 0);
+    ov_refilter(a);
+    a->ov_data = html;
+}
+
+static void share_run(app *a) {
+    const char *argv[] = {"gh", "gist", "create", "-", NULL};
+    char *html = a->ov_data, *out = NULL;
+    a->ov_data = NULL;
+    ov_free(a);
+    if (run_piped(argv, html, &out) == 0 && out && *out) {
+        out[strcspn(out, "\n")] = '\0';
+        notice(a, DIM, "shared as a secret gist (only people with the link can open it): %s", out);
+    } else {
+        notice(a, RED, "gh could not create the gist (is gh installed and logged in?)");
+    }
+    free(out);
+    free(html);
+}
+
+/* Enter on the chosen row. */
+static void ov_enter(app *a) {
+    int row = a->ov_m ? (int)a->ov_order[a->ov_sel] : -1, sel = a->ov_sel;
+    char id[200];
+    if (row < 0) {
+        return;
+    }
+    (void)snprintf(id, sizeof id, "%s", a->ov_id[row]);
+    switch (a->ov) {
+    case OV_SETTINGS:
+        if (strcmp(id, "defaultModel") == 0) {
+            ov_free(a);
+            notice(a, DIM, "pick a model; ctrl+s in the picker saves it as the default");
+            open_models(a, NULL);
+            return;
+        } else if (strcmp(id, "defaultThinkingLevel") == 0) {
+            char *v = pic_setting("defaultThinkingLevel");
+            int at = pic_thinking_index(v) >= 0 ? pic_thinking_index(v) : pic_thinking_index("medium");
+            free(v);
+            (void)pic_setting_set("defaultThinkingLevel", pic_thinking_names[(at + 1) % PIC_THINKING_LEVELS]);
+        } else if (strcmp(id, "piSessionFiles") == 0) {
+            char *v = pic_setting("piSessionFiles");
+            (void)pic_setting_set("piSessionFiles", v && strcmp(v, "0") == 0 ? "1" : "0");
+            free(v);
+        } else if (strcmp(id, "hideThinking") == 0) {
+            a->hide_thinking = !a->hide_thinking;
+            (void)pic_setting_set("hideThinking", a->hide_thinking ? "true" : "false");
+        } else if (strcmp(id, "scopedModels") == 0) {
+            scoped_open(a);
+            return;
+        }
+        a->lvl_for[0] = '\0';
+        settings_open(a, sel);
+        break;
+    case OV_SCOPED:
+        a->ov_on[row] = (unsigned char)!a->ov_on[row];
+        break;
+    case OV_THINKING:
+        ov_free(a);
+        set_level(a, id);
+        break;
+    case OV_TREE:
+        tree_enter(a);
+        break;
+    case OV_TRUST:
+        ov_free(a);
+        trust_save(a, strcmp(id, "yes") == 0);
+        break;
+    default: /* OV_SHARE */
+        if (strcmp(id, "yes") == 0) {
+            share_run(a);
+        } else {
+            ov_free(a);
+            notice(a, DIM, "not shared");
+        }
+        break;
+    }
+}
+
+static void overlay_lines(app *a, tui_lines *tail) {
+    char line[1024];
+    int first = a->ov_sel < 10 ? 0 : a->ov_sel - 9;
+    add_fit(tail, BOLD, a->ov_title, a->cols);
+    if (ov_filterable(a)) {
+        (void)snprintf(line, sizeof line, "> %s", a->ov_filter);
+        add_fit(tail, "", line, a->cols);
+    }
+    for (int r = 0; r < 10 && first + r < (int)a->ov_m; r++) {
+        int i = (int)a->ov_order[first + r], sel = first + r == a->ov_sel;
+        const char *mark = a->ov == OV_SCOPED ? (a->ov_on[i] ? "[x] " : "[ ] ")
+                           : (a->ov == OV_THINKING || a->ov == OV_TRUST) ? (a->ov_on[i] ? "\xe2\x9c\x93 " : "  ")
+                                                                         : "";
+        (void)snprintf(line, sizeof line, "%s %s%s", sel ? "\xe2\x86\x92" : " ", mark, a->ov_label[i]);
+        add_fit(tail, sel ? CYAN : "", line, a->cols);
+    }
+    if (a->ov_m == 0) {
+        add_fit(tail, DIM, a->ov_n ? "  nothing matches" : "  nothing to show", a->cols);
+    } else if (a->ov_m > 10) {
+        (void)snprintf(line, sizeof line, "  (%d/%zu)", a->ov_sel + 1, a->ov_m);
+        add_fit(tail, DIM, line, a->cols);
+    }
+    add_fit(tail, DIM, a->ov_hint, a->cols);
+}
+
+static void overlay_key(app *a, const tui_key *k) {
+    size_t len = strlen(a->ov_filter);
+    switch (k->kind) {
+    case TUI_KEY_UP:
+        a->ov_sel = a->ov_m ? (a->ov_sel + (int)a->ov_m - 1) % (int)a->ov_m : 0;
+        break;
+    case TUI_KEY_DOWN:
+        a->ov_sel = a->ov_m ? (a->ov_sel + 1) % (int)a->ov_m : 0;
+        break;
+    case TUI_KEY_PAGEUP:
+        a->ov_sel = a->ov_sel > 10 ? a->ov_sel - 10 : 0;
+        break;
+    case TUI_KEY_PAGEDOWN:
+        a->ov_sel = a->ov_m ? (a->ov_sel + 10 < (int)a->ov_m ? a->ov_sel + 10 : (int)a->ov_m - 1) : 0;
+        break;
+    case TUI_KEY_ENTER:
+        ov_enter(a);
+        break;
+    case TUI_KEY_CTRL_S:
+        if (a->ov == OV_SCOPED) {
+            scoped_save(a);
+        }
+        break;
+    case TUI_KEY_ESC:
+    case TUI_KEY_CTRL_C:
+        ov_free(a);
+        break;
+    case TUI_KEY_BACKSPACE:
+        if (ov_filterable(a)) {
+            while (len > 0 && ((unsigned char)a->ov_filter[len - 1] & 0xC0) == 0x80) {
+                len--;
+            }
+            if (len > 0) {
+                a->ov_filter[len - 1] = '\0';
+            }
+            ov_refilter(a);
+        }
+        break;
+    case TUI_KEY_CHAR:
+        if (a->ov == OV_SHARE) { /* y / N */
+            if (k->text[0] == 'y' || k->text[0] == 'Y') {
+                share_run(a);
+            } else if (k->text[0] == 'n' || k->text[0] == 'N') {
+                ov_free(a);
+                notice(a, DIM, "not shared");
+            }
+        } else if (a->ov == OV_SCOPED && k->text[0] == ' ' && a->ov_m) {
+            a->ov_on[a->ov_order[a->ov_sel]] = (unsigned char)!a->ov_on[a->ov_order[a->ov_sel]];
+        } else if (ov_filterable(a) && len + strlen(k->text) < sizeof a->ov_filter) {
+            memcpy(a->ov_filter + len, k->text, strlen(k->text) + 1);
+            ov_refilter(a);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* Ctrl+P: the next model. With a scope (/scoped-models) that is the next
+ * one of it, in its patterns' order (a wildcard's matches alphabetically);
+ * otherwise the next model with a key, in the picker's order (Pi cycles its
+ * available models when no scope is set). */
+static void cycle_model(app *a) {
+    patterns pl = {NULL, 0};
+    int *list = NULL, n = 0, at = -1;
+    load_models(a);
+    (void)pic_scoped_each(add_pattern, &pl);
+    list = malloc(((size_t)a->nmodels + 1) * sizeof *list);
+    for (int i = 0; list && pl.n == 0 && i < a->nmodels; i++) {
+        list[n++] = i;
+    }
+    for (size_t j = 0; list && j < pl.n; j++) {
+        int from = n;
+        for (int i = 0; i < a->nmodels; i++) {
+            int seen = 0;
+            for (int k = 0; k < n; k++) {
+                seen |= list[k] == i;
+            }
+            if (!seen && scope_matches(pl.p[j], a->mp_models[i])) {
+                int p = n++;
+                while (p > from && strcmp(a->mp_models[list[p - 1]], a->mp_models[i]) > 0) {
+                    list[p] = list[p - 1];
+                    p--;
+                }
+                list[p] = i;
+            }
+        }
+    }
+    for (int k = 0; k < n; k++) {
+        at = strcmp(a->mp_models[list[k]], a->model) == 0 ? k : at;
+    }
+    if (n < 2) {
+        notice(a, DIM, pl.n ? "only one model in the scope (/scoped-models changes it)" : "only one model available");
+    } else {
+        use_model(a, list[(at + 1) % n], 0);
+    }
+    free(list);
+    patterns_free(&pl);
 }
 
 /* ---- slash commands ------------------------------------------------------ */
@@ -1216,7 +1904,11 @@ static void cycle_model(app *a) {
 static const struct {
     const char *name, *hint, *what;
 } commands[] = {
+    {"settings", "", "open the settings menu"},
     {"model", "[provider/model]", "select a model"},
+    {"scoped-models", "", "choose the models Ctrl+P cycles"},
+    {"thinking", "[level]", "set the thinking level"},
+    {"tree", "", "navigate the conversation tree (switch branches)"},
     {"new", "", "start a new conversation"},
     {"resume", "[ID]", "resume another conversation"},
     {"name", "NAME", "name this conversation"},
@@ -1225,7 +1917,15 @@ static const struct {
     {"clone", "", "duplicate this conversation at its current point"},
     {"compact", "[FOCUS]", "summarize the history before the next message"},
     {"copy", "", "copy the last reply"},
-    {"export", "[DIR]", "write this conversation as a Pi session file"},
+    {"export", "[FILE.html | DIR]", "write this conversation as a web page (or Pi session files into DIR)"},
+    {"import", "FILE", "import a Pi session file as a conversation"},
+    {"share", "", "share this conversation as a secret gist"},
+    {"reload", "", "reload project instructions and the model catalog"},
+    {"trust", "[yes|no]", "save the workspace trust decision"},
+    {"changelog", "", "show what changed"},
+    {"bug", "TEXT", "record a bug report (kept locally, sent nowhere)"},
+    {"login", "", "configure provider authentication"},
+    {"logout", "", "remove provider authentication"},
     {"hotkeys", "", "show keyboard shortcuts"},
     {"quit", "", "quit pic"},
 };
@@ -1255,7 +1955,7 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
         n = tui_fuzzy_filter(query, names, NCOMMANDS, order);
         for (size_t i = 0; i < n && i < cap; i++) {
             const char *hint = commands[order[i]].hint;
-            (void)snprintf(labels[i], 256, "/%-9s %s%s%s", commands[order[i]].name, hint, *hint ? " \xe2\x80\x94 " : "",
+            (void)snprintf(labels[i], 256, "/%-13s %s%s%s", commands[order[i]].name, hint, *hint ? " \xe2\x80\x94 " : "",
                            commands[order[i]].what);
             (void)snprintf(values[i], 256, "/%s", commands[order[i]].name);
         }
@@ -1426,7 +2126,7 @@ static void command(app *a, char *line) {
             text t = {NULL, 0, 0};
             for (size_t i = 0; i < NCOMMANDS; i++) {
                 char row[256];
-                (void)snprintf(row, sizeof row, "/%-9s %-18s %s\n", commands[i].name, commands[i].hint, commands[i].what);
+                (void)snprintf(row, sizeof row, "/%-13s %-18s %s\n", commands[i].name, commands[i].hint, commands[i].what);
                 (void)text_add(&t, row, strlen(row));
             }
             if (t.buf) {
@@ -1468,9 +2168,92 @@ static void command(app *a, char *line) {
         } else {
             notice(a, DIM, "no reply to copy yet");
         }
+    } else if (strcmp(line, "/settings") == 0) {
+        settings_open(a, 0);
+    } else if (strcmp(line, "/scoped-models") == 0) {
+        scoped_open(a);
+    } else if (strcmp(line, "/thinking") == 0) {
+        ensure_level(a);
+        if (!*arg) {
+            thinking_open(a);
+        } else if (a->nlvl <= 1) {
+            notice(a, DIM, "%s does not support thinking levels", a->model);
+        } else {
+            int ok = 0;
+            for (int i = 0; i < a->nlvl; i++) {
+                ok |= strcmp(a->lvls[i], arg) == 0;
+            }
+            if (ok) {
+                set_level(a, arg);
+            } else {
+                text t = {NULL, 0, 0};
+                for (int i = 0; i < a->nlvl; i++) {
+                    (void)text_add(&t, i ? ", " : "", i ? 2 : 0);
+                    (void)text_add(&t, a->lvls[i], strlen(a->lvls[i]));
+                }
+                notice(a, RED, "%s does not take thinking level %s (it takes: %s)", a->model, arg, t.buf ? t.buf : "");
+                free(t.buf);
+            }
+        }
+    } else if (strcmp(line, "/reload") == 0) {
+        char *ins = pic_project_instructions(a->o->workspace), *def = pic_setting("defaultModel"), *hide = pic_setting("hideThinking");
+        if (def && *def) {
+            (void)snprintf(a->default_model, sizeof a->default_model, "%s", def);
+        }
+        a->hide_thinking = hide && strcmp(hide, "true") == 0;
+        a->lvl_for[0] = '\0';
+        load_models(a);
+        if (!a->refreshing) {
+            const char *args[] = {"models", "--refresh", "--json", NULL};
+            if (spawn(a, &a->refresh, args) == 0) {
+                a->refreshing = 1;
+            }
+        }
+        notice(a, DIM, "reloaded: %s; %d models with a key (the catalog is refreshing in the background)",
+               ins && *ins ? "project instructions found (every request reads them afresh)" : "no project instructions (AGENTS.md, CLAUDE.md)",
+               a->nmodels);
+        free(ins);
+        free(def);
+        free(hide);
+    } else if (strcmp(line, "/trust") == 0) {
+        if (*arg && strcmp(arg, "yes") != 0 && strcmp(arg, "no") != 0) {
+            notice(a, RED, "/trust takes yes or no, or nothing to choose");
+        } else if (*arg) {
+            trust_save(a, strcmp(arg, "yes") == 0);
+        } else {
+            trust_open(a);
+        }
+    } else if (strcmp(line, "/import") == 0) {
+        if (!*arg) {
+            notice(a, RED, "/import needs the path of a Pi session file (.jsonl)");
+        } else if (strcmp(arg, "-") == 0) {
+            notice(a, RED, "the terminal interface reads the keyboard on stdin; run: pic import - < FILE");
+        } else {
+            const char *args[] = {"import", arg, NULL};
+            if (run_sync(a, args, &out) == 0 && out) {
+                out[strcspn(out, "\n")] = '\0';
+                notice(a, DIM, "\xe2\x94\x80 imported %s as conversation %s (the text of its messages) \xe2\x94\x80", arg, out);
+                resume(a, out);
+            }
+        }
+    } else if (strcmp(line, "/changelog") == 0) {
+        notice(a, DIM, "no changelog yet: pic does not ship one");
+    } else if (strcmp(line, "/bug") == 0) {
+        char real[PATH_MAX];
+        long long id = *arg ? pic_bug_add(trust_path(a, real), a->conversation, a->model, arg) : -1;
+        if (!*arg) {
+            notice(a, RED, "/bug needs a description");
+        } else if (id < 0) {
+            notice(a, RED, "could not record the bug report");
+        } else {
+            notice(a, DIM, "bug %lld recorded in ~/.pic/pic.sqlite (table picu_bug); nothing was sent", id);
+        }
+    } else if (strcmp(line, "/login") == 0 || strcmp(line, "/logout") == 0) {
+        notice(a, DIM, "%s is not available yet", line);
     } else if (!a->conversation[0]) {
         if (strcmp(line, "/name") == 0 || strcmp(line, "/fork") == 0 || strcmp(line, "/compact") == 0 ||
-            strcmp(line, "/session") == 0 || strcmp(line, "/clone") == 0 || strcmp(line, "/export") == 0) {
+            strcmp(line, "/session") == 0 || strcmp(line, "/clone") == 0 || strcmp(line, "/export") == 0 ||
+            strcmp(line, "/tree") == 0 || strcmp(line, "/share") == 0) {
             notice(a, RED, "%s needs a conversation: send a message first", line);
         } else {
             notice(a, RED, "unknown command %s (/help lists them)", line);
@@ -1496,10 +2279,26 @@ static void command(app *a, char *line) {
             notice(a, DIM, "the history is summarized before the next message");
         }
     } else if (strcmp(line, "/export") == 0) {
-        const char *args[] = {"export", "--pi", *arg ? arg : NULL, NULL};
-        if (run_sync(a, args, &out) == 0) {
-            notice(a, DIM, "written to %s as Pi session files (one per conversation)", *arg ? arg : "~/.pic/sessions");
+        size_t n = strlen(arg);
+        if (strcmp(arg, "-") == 0) {
+            notice(a, RED, "the page would land in this terminal; run: pic export --html %s -", a->conversation);
+        } else if (!*arg || (n > 5 && strcmp(arg + n - 5, ".html") == 0)) {
+            char dflt[96];
+            (void)snprintf(dflt, sizeof dflt, "pic-session-%s.html", a->conversation);
+            const char *args[] = {"export", "--html", a->conversation, *arg ? arg : dflt, NULL};
+            if (run_sync(a, args, &out) == 0) {
+                notice(a, DIM, "written to %s as one self-contained web page", args[3]);
+            }
+        } else {
+            const char *args[] = {"export", "--pi", arg, NULL};
+            if (run_sync(a, args, &out) == 0) {
+                notice(a, DIM, "written to %s as Pi session files (one per conversation)", arg);
+            }
         }
+    } else if (strcmp(line, "/tree") == 0) {
+        tree_open(a);
+    } else if (strcmp(line, "/share") == 0) {
+        share_confirm(a);
     } else if (strcmp(line, "/session") == 0) {
         char a1[16], a2[16], a3[16], a4[16], a5[16];
         fmt_tokens(a->in, a1, sizeof a1);
@@ -1538,6 +2337,10 @@ static void submit(app *a, char *msg) {
 /* ---- keys -------------------------------------------------------------- */
 
 static void on_key(app *a, tui_key *k) {
+    if (a->ov) {
+        overlay_key(a, k);
+        return;
+    }
     if (a->mp_open) {
         picker_key(a, k);
         return;
@@ -1615,6 +2418,9 @@ static void on_key(app *a, tui_key *k) {
             cycle_model(a);
         }
         return;
+    case TUI_KEY_BACKTAB: /* Pi's thinking level key */
+        cycle_level(a);
+        return;
     case TUI_KEY_CTRL_O:
         a->expand_tools = !a->expand_tools;
         return;
@@ -1644,6 +2450,11 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)snprintf(a.model, sizeof a.model, "%s", o->model);
     (void)snprintf(a.default_model, sizeof a.default_model, "%s", o->default_model ? o->default_model : o->model);
     a.refresh.out = a.refresh.err = -1;
+    {
+        char *hide = pic_setting("hideThinking");
+        a.hide_thinking = hide && strcmp(hide, "true") == 0;
+        free(hide);
+    }
     if (sqlite3_open(":memory:", &a.db) != SQLITE_OK ||
         sqlite3_prepare_v2(a.db, "SELECT json_extract(?1, ?2) WHERE json_valid(?1)", -1, &a.get, NULL) != SQLITE_OK ||
         !(a.r = tui_render_new(STDOUT_FILENO)) || !(a.ed = tui_editor_new()) || !(a.keys = tui_keys_new()) ||
@@ -1778,6 +2589,7 @@ int pic_tui_main(const pic_tui_options *o) {
 done:
     tui_term_restore();
     pick_free(&a);
+    ov_free(&a);
     models_free(&a);
     free(a.last_reply);
     for (int i = 0; i < a.nqueue; i++) {

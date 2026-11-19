@@ -24,6 +24,7 @@ typedef enum {
     TUI_KEY_CTRL_C, TUI_KEY_CTRL_D, TUI_KEY_CTRL_L, TUI_KEY_CTRL_O,
     TUI_KEY_PASTE,       /* bracketed paste: paste/paste_len, CR and CRLF turned into LF */
     TUI_KEY_CTRL_S, TUI_KEY_CTRL_P,
+    TUI_KEY_BACKTAB,     /* Shift+Tab: CSI Z */
 } tui_key_kind;
 
 typedef struct {

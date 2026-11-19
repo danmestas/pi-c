@@ -120,6 +120,45 @@ typedef struct {
     const char *const *old_text, *const *new_text;
     const char *bad_input;
 } pic_tool_args;
+/* Where tools act: the files read, write and edit touch, and the commands
+ * bash runs. The file half has the shape of libfossil's fsl_ckout_fs (an
+ * operation set a cowoco checkout also implements): names are absolute,
+ * already resolved against the workspace by Pi's path rules, and every
+ * operation returns 0 or an errno value. The process half runs a command as
+ * bash does, calling hooks->started() exactly once before it starts. */
+typedef struct {
+    int is_dir;
+    uint64_t size;
+    unsigned mode; /* permission bits, 07777 */
+} pic_file_stat;
+enum { PIC_FILE_WRITABLE = 1 }; /* read: also fail unless it may be written */
+typedef struct pic_executor {
+    /* Describes name, following symlinks. */
+    int (*stat)(void *state, const char *name, pic_file_stat *st);
+    /* The whole regular file (malloc'd, NUL after *len bytes); EISDIR for a
+     * directory, EFBIG over max. */
+    int (*read)(void *state, const char *name, size_t max, int flags, char **buf, size_t *len);
+    /* Replaces name with the n bytes at src, permission bits mode,
+     * atomically and durably. Its directory exists. */
+    int (*write)(void *state, const char *name, const char *src, size_t n, unsigned mode);
+    int (*remove)(void *state, const char *name);
+    /* Creates directory name, whose parent exists (EEXIST if it is there). */
+    int (*mkdir)(void *state, const char *name);
+    /* Calls cb for each entry of directory name but "." and ".."; a nonzero
+     * return from cb stops the listing and is returned. */
+    int (*list)(void *state, const char *name, int (*cb)(void *cb_state, const char *entry), void *cb_state);
+    /* Runs command with the shell in directory cwd for at most seconds; the
+     * result is bash's (malloc'd), as pic_tool_run documents. */
+    char *(*run)(void *state, const char *cwd, const char *command, int seconds, const pic_tool_hooks *h,
+                 int *is_error);
+    void *state;
+} pic_executor;
+/* This machine's filesystem and fork/exec, and the one tools use (the host's
+ * unless another was set). */
+const pic_executor *pic_executor_host(void);
+const pic_executor *pic_executor_get(void);
+void pic_executor_set(const pic_executor *e);
+
 int pic_tool_replay_safe(const char *tool);
 char *pic_tool_run(const char *workspace, const char *tool, const pic_tool_args *args, const pic_tool_hooks *hooks,
                    int *is_error);
@@ -147,6 +186,13 @@ int pic_export(pic_store *s, const char *workspace, sqlite3_int64 since, FILE *o
 /* Pi v3 session files (export_pi.c) for SESSION (NULL: every conversation),
  * appended in DIR (NULL: ~/.pic/sessions/--<workspace>--/). */
 int pic_export_pi(pic_store *s, const char *workspace, const char *dir, const char *session);
+/* SESSION as one self-contained HTML page (export_html.c). */
+int pic_export_html(pic_store *s, const char *session, FILE *out);
+/* The requests of SESSION's conversation tree as JSON lines (tree.c). */
+int pic_tree_json(pic_store *s, const char *session, FILE *out);
+/* A Pi v3 session JSONL from IN as a new conversation (import_pi.c); its id
+ * goes to session_out, the requests imported to *turns. */
+int pic_import_pi(pic_store *s, FILE *in, char *session_out, size_t cap, long *turns);
 /* The frozen system prompt or tools ("system_prompt" or "tools") of a
  * submission's session, as its first generation set them (malloc'd). */
 char *pic_session_text(pic_store *s, int64_t submission, const char *column);

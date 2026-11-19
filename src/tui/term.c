@@ -121,6 +121,7 @@ static void on_csi(tui_keys *k, const char *p, size_t n, char fin)
     case 'D': emit(k, mod_word(v[1]) ? TUI_KEY_WORD_LEFT : TUI_KEY_LEFT); break;
     case 'H': emit(k, TUI_KEY_HOME); break;
     case 'F': emit(k, TUI_KEY_END); break;
+    case 'Z': emit(k, TUI_KEY_BACKTAB); break;
     case '~':
         switch (v[0]) {
         case 1: case 7: emit(k, TUI_KEY_HOME); break;

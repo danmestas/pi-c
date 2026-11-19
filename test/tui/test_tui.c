@@ -229,6 +229,7 @@ static const char *key_name(tui_key_kind k)
         "CHAR", "ENTER", "NEWLINE", "TAB", "BACKSPACE", "DELETE", "LEFT", "RIGHT", "UP", "DOWN",
         "HOME", "END", "PAGEUP", "PAGEDOWN", "WORD_LEFT", "WORD_RIGHT", "DELETE_WORD", "KILL_LINE",
         "KILL_START", "ESC", "CTRL_C", "CTRL_D", "CTRL_L", "CTRL_O", "PASTE", "CTRL_S", "CTRL_P",
+        "BACKTAB",
     };
     return (size_t)k < sizeof names / sizeof names[0] ? names[k] : "?";
 }
@@ -291,6 +292,7 @@ static void test_decoder(void)
     DECODE("ctrl-o", "\x0f", "CTRL_O");
     DECODE("ctrl-s", "\x13", "CTRL_S");
     DECODE("ctrl-p", "\x10", "CTRL_P");
+    DECODE("shift-tab (CSI Z)", "\x1b[Z", "BACKTAB");
     DECODE("ctrl-u", "\x15", "KILL_START");
     DECODE("ctrl-w", "\x17", "DELETE_WORD");
     DECODE("other control dropped", "\x02\x1a", "");
@@ -321,7 +323,6 @@ static void test_decoder(void)
 
     DECODE("unknown csi dropped", "\x1b[99;1Xa", "CHAR:a");
     DECODE("unknown csi with intermediate", "\x1b[?25$pb", "CHAR:b");
-    DECODE("backtab dropped", "\x1b[Z", "");
     DECODE("esc then csi", "\x1b\x1b[A", "ESC UP");
     pass("decode unknown sequences");
 

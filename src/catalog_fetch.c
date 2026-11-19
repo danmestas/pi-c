@@ -11,13 +11,14 @@
 #include "catalog.h"
 #include "http.h"
 #include "net.h"
+#include "platform.h"
 #include "sqlite3.h"
 #include "userdb.h"
 
 #define REFRESH_MS (4LL * 3600 * 1000) /* Pi's REMOTE_CATALOG_REFRESH_INTERVAL_MS */
 #define BODY_CAP (8u << 20)
 
-static long long now_ms(void) { return (long long)time(NULL) * 1000; }
+static long long now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000000) * 1000; }
 
 /* ---- refreshing from pi.dev -------------------------------------------- */
 
