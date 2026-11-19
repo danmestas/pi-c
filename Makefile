@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-sse test-decode test-http test-files test-models test-prompts test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-sse test-decode test-http test-files test-models test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -80,13 +80,13 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/tree.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c src/prompts.c \
+PIC_SRC := src/store.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/tree.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c src/prompts.c src/skills.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/http.c src/net.c src/cred.c \
 	src/models.c src/transform.c src/main.c
 PIC_HDR := src/pic.h src/platform.h src/input.h src/ca_bundle.inc src/userdb.h src/sqlar.h src/compact.h src/events.h src/catalog.h src/models.h src/tui/fuzzy.h src/tui/tui.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/sse.h src/anthropic.h src/openai_chat.h src/openai_responses.h src/provider_http.h src/http.h \
 	src/net.h src/cred.h \
-	src/models.h src/prompts.h
+	src/models.h src/prompts.h src/skills.h
 PIC_VENDOR := vendor/libfossil
 # Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
 # links only libc, libm and pthread. No iconv, no -ldl, no system zlib.
@@ -200,6 +200,13 @@ build/pic/dev/test_prompts: test/pic/test_prompts.c src/prompts.c src/prompts.h 
 test-prompts: build/pic/dev/test_prompts
 	build/pic/dev/test_prompts
 
+build/pic/dev/test_skills: test/pic/test_skills.c src/skills.c src/skills.h src/prompts.c src/prompts.h src/input.c src/platform.c src/platform.h
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc -o $@ test/pic/test_skills.c src/skills.c src/prompts.c src/input.c src/platform.c
+
+test-skills: build/pic/dev/test_skills
+	build/pic/dev/test_skills
+
 build/pic/dev/test_models: test/pic/test_models.c src/models.c src/models.h src/userdb.c src/sqlar.c src/catalog.c src/catalog.h src/model_catalog.inc $(PIC_DEV_V)
 	@mkdir -p $(@D)
 	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) -o $@ test/pic/test_models.c src/models.c src/input.c src/platform.c src/catalog.c src/userdb.c src/sqlar.c $(PIC_DEV_V) $(PIC_LIBS)
@@ -227,10 +234,10 @@ pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
 # Tests and benchmarks never touch the real ~/.pic: a private HOME, no network catalog.
-test-pic test-sse test-tui test-decode test-http test-files test-models test-prompts test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
-test-pic test-sse test-tui test-decode test-http test-files test-models test-prompts test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
+test-pic test-sse test-tui test-decode test-http test-files test-models test-prompts test-skills test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
+test-pic test-sse test-tui test-decode test-http test-files test-models test-prompts test-skills test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
 
-test-pic: test-sse test-tui test-decode test-http test-files test-models test-prompts test-provider build/pic/dev/pic build/pic/release/pic build/pic/pty_drive
+test-pic: test-sse test-tui test-decode test-http test-files test-models test-prompts test-skills test-provider build/pic/dev/pic build/pic/release/pic build/pic/pty_drive
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/crash.sh
 	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/crash.sh --no-faults
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/tools.sh
@@ -255,6 +262,8 @@ test-pic: test-sse test-tui test-decode test-http test-files test-models test-pr
 	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/slash.sh
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/prompts.sh
 	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/prompts.sh
+	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/skills.sh
+	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/skills.sh
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" sh test/tui/tui.sh
 	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" sh test/tui/tui.sh
 

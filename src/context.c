@@ -1,5 +1,5 @@
 /* The system prompt, in Pi's section order: preamble, tools, rules, project
- * context, working directory. Project instructions are found as Pi finds
+ * context, skills, working directory. Project instructions are found as Pi finds
  * them: in each directory the first of AGENTS.override.md, AGENTS.md,
  * AGENTS.MD, CLAUDE.md, CLAUDE.MD, from the filesystem root down to the
  * workspace, after an optional global file ~/.pic/AGENTS.md. */
@@ -14,6 +14,8 @@
 
 #include "input.h"
 #include "pic.h"
+#include "skills.h"
+#include "userdb.h"
 
 #define INSTRUCTIONS_CAP (256u * 1024u) /* bytes kept from one instructions file */
 
@@ -178,6 +180,19 @@ char *pic_system_prompt(const char *workspace) {
         adds(&t, instructions);
     }
     free(instructions);
+    {
+        pic_skills skills;
+        char *listing;
+        if (pic_skills_load(&skills, real, pic_trust_get(real) == 1, NULL) == 0) {
+            listing = pic_skills_prompt(&skills);
+            if (listing && *listing) {
+                adds(&t, "\n\n");
+                adds(&t, listing);
+            }
+            free(listing);
+            pic_skills_free(&skills);
+        }
+    }
     adds(&t, "\n\n<cwd>\n");
     adds(&t, real);
     adds(&t, "\n</cwd>");

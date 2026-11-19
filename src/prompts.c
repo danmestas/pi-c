@@ -13,13 +13,7 @@
 
 /* ---- a growing string ---------------------------------------------------- */
 
-typedef struct {
-    char *buf;
-    size_t len, cap;
-    int oom;
-} sbuf;
-
-static void sb_add(sbuf *b, const char *s, size_t n) {
+void pic_sb_add(pic_sbuf *b, const char *s, size_t n) {
     if (b->oom) {
         return;
     }
@@ -44,13 +38,13 @@ static void sb_add(sbuf *b, const char *s, size_t n) {
 }
 
 /* The text so far (malloc'd, "" when nothing was added), or NULL when out of memory. */
-static char *sb_take(sbuf *b) {
+char *pic_sb_take(pic_sbuf *b) {
     if (b->oom) {
         free(b->buf);
         return NULL;
     }
     if (!b->buf) {
-        sb_add(b, "", 0);
+        pic_sb_add(b, "", 0);
         if (b->oom) {
             return NULL;
         }
@@ -69,8 +63,8 @@ void pic_prompt_args_free(char **args, size_t n) {
     free(args);
 }
 
-static int args_push(char ***v, size_t *n, size_t *cap, sbuf *cur) {
-    char *s = sb_take(cur);
+static int args_push(char ***v, size_t *n, size_t *cap, pic_sbuf *cur) {
+    char *s = pic_sb_take(cur);
     if (!s) {
         return -1;
     }
@@ -91,7 +85,7 @@ static int args_push(char ***v, size_t *n, size_t *cap, sbuf *cur) {
 char **pic_prompt_args(const char *s, size_t *n) {
     char **v = NULL;
     size_t cap = 0, len = strlen(s), quote_start = 0;
-    sbuf cur = {0};
+    pic_sbuf cur = {0};
     int has_token = 0;
     char in_quote = 0;
     *n = 0;
@@ -99,12 +93,12 @@ char **pic_prompt_args(const char *s, size_t *n) {
         char c = s[i];
         if (in_quote) {
             if (c == '\\' && s[i + 1] == in_quote) {
-                sb_add(&cur, &in_quote, 1);
+                pic_sb_add(&cur, &in_quote, 1);
                 i++;
             } else if (c == in_quote) {
                 in_quote = 0;
             } else {
-                sb_add(&cur, &c, 1);
+                pic_sb_add(&cur, &c, 1);
             }
         } else if ((c == '"' || c == '\'') && !has_token) {
             in_quote = c;
@@ -118,13 +112,13 @@ char **pic_prompt_args(const char *s, size_t *n) {
                 has_token = 0;
             }
         } else {
-            sb_add(&cur, &c, 1);
+            pic_sb_add(&cur, &c, 1);
             has_token = 1;
         }
         if (in_quote && i == len - 1) { /* unclosed: the quote is text, the rest parses normally */
             in_quote = 0;
             cur.len = 0;
-            sb_add(&cur, &s[quote_start], 1);
+            pic_sb_add(&cur, &s[quote_start], 1);
             i = quote_start;
         }
     }
@@ -157,17 +151,17 @@ static size_t digits(const char *s, size_t *value) {
 }
 
 /* COUNT arguments from index FROM (FROM < n), space separated, as many as there are. */
-static void add_args(sbuf *out, char *const *args, size_t n, size_t from, size_t count) {
+static void add_args(pic_sbuf *out, char *const *args, size_t n, size_t from, size_t count) {
     for (size_t i = from; i < n && i - from < count; i++) {
         if (i > from) {
-            sb_add(out, " ", 1);
+            pic_sb_add(out, " ", 1);
         }
-        sb_add(out, args[i], strlen(args[i]));
+        pic_sb_add(out, args[i], strlen(args[i]));
     }
 }
 
 /* ${...} with a default: s is just past "${". Returns the length consumed, or 0. */
-static size_t subst_default(sbuf *out, const char *s, char *const *args, size_t n) {
+static size_t subst_default(pic_sbuf *out, const char *s, char *const *args, size_t n) {
     size_t k, num = 0, len = 0, d;
     const char *close;
     int all = 0;
@@ -189,18 +183,18 @@ static size_t subst_default(sbuf *out, const char *s, char *const *args, size_t 
         size_t before = out->len;
         add_args(out, args, n, 0, SIZE_MAX);
         if (out->len == before) {
-            sb_add(out, s + k, d);
+            pic_sb_add(out, s + k, d);
         }
     } else if (num >= 1 && num <= n && args[num - 1][0]) {
-        sb_add(out, args[num - 1], strlen(args[num - 1]));
+        pic_sb_add(out, args[num - 1], strlen(args[num - 1]));
     } else {
-        sb_add(out, s + k, d);
+        pic_sb_add(out, s + k, d);
     }
     return k + d + 1;
 }
 
 /* ${@:N} / ${@:N:L}: s is just past "${". Returns the length consumed, or 0. */
-static size_t subst_slice(sbuf *out, const char *s, char *const *args, size_t n) {
+static size_t subst_slice(pic_sbuf *out, const char *s, char *const *args, size_t n) {
     size_t start, length = SIZE_MAX, k, v;
     if (strncmp(s, "@:", 2) != 0) {
         return 0;
@@ -227,12 +221,12 @@ static size_t subst_slice(sbuf *out, const char *s, char *const *args, size_t n)
 }
 
 char *pic_prompt_substitute(const char *content, char *const *args, size_t n) {
-    sbuf out = {0};
+    pic_sbuf out = {0};
     for (const char *p = content; *p;) {
         size_t used = 0, num;
         if (*p != '$') {
             size_t run = strcspn(p, "$");
-            sb_add(&out, p, run);
+            pic_sb_add(&out, p, run);
             p += run;
             continue;
         }
@@ -249,22 +243,22 @@ char *pic_prompt_substitute(const char *content, char *const *args, size_t n) {
             used = 1 + (p[1] == '@' ? 1 : 9);
         } else if ((used = digits(p + 1, &num)) != 0) {
             if (num >= 1 && num <= n) {
-                sb_add(&out, args[num - 1], strlen(args[num - 1]));
+                pic_sb_add(&out, args[num - 1], strlen(args[num - 1]));
             }
             used += 1;
         }
         if (used) {
             p += used;
         } else {
-            sb_add(&out, p++, 1);
+            pic_sb_add(&out, p++, 1);
         }
     }
-    return sb_take(&out);
+    return pic_sb_take(&out);
 }
 
 /* ---- loading ------------------------------------------------------------- */
 
-static char *dup_n(const char *s, size_t n) {
+char *pic_dup_n(const char *s, size_t n) {
     char *d = malloc(n + 1);
     if (d) {
         memcpy(d, s, n);
@@ -275,7 +269,7 @@ static char *dup_n(const char *s, size_t n) {
 
 /* The value of a top-level "key: value" line in the frontmatter y (malloc'd),
  * or NULL. Plain, 'single' and "double" quoted scalars, and | and > blocks. */
-static char *front_value(const char *y, const char *key) {
+char *pic_front_value(const char *y, const char *key) {
     size_t klen = strlen(key);
     const char *line = y;
     while (*line) {
@@ -288,22 +282,22 @@ static char *front_value(const char *y, const char *key) {
             }
             n = (size_t)(eol - v);
             if (n && (v[0] == '|' || v[0] == '>')) { /* a block: the indented lines after it */
-                sbuf b = {0};
+                pic_sbuf b = {0};
                 const char *l = *eol ? eol + 1 : eol;
                 int first = 1;
                 while (*l == ' ' || *l == '\t') {
                     const char *e = l + strcspn(l, "\n"), *t = l + strspn(l, " \t");
                     if (!first) {
-                        sb_add(&b, v[0] == '|' ? "\n" : " ", 1);
+                        pic_sb_add(&b, v[0] == '|' ? "\n" : " ", 1);
                     }
-                    sb_add(&b, t, (size_t)(e - t));
+                    pic_sb_add(&b, t, (size_t)(e - t));
                     first = 0;
                     l = *e ? e + 1 : e;
                 }
-                return sb_take(&b);
+                return pic_sb_take(&b);
             }
             if (n >= 2 && (v[0] == '"' || v[0] == '\'') && v[n - 1] == v[0]) {
-                return dup_n(v + 1, n - 2);
+                return pic_dup_n(v + 1, n - 2);
             }
             if (n && (v[0] == '"' || v[0] == '\'')) {
                 return NULL; /* not a string YAML would accept */
@@ -317,7 +311,7 @@ static char *front_value(const char *y, const char *key) {
             while (n && is_space(v[n - 1])) {
                 n--;
             }
-            return dup_n(v, n);
+            return pic_dup_n(v, n);
         }
         line = *eol ? eol + 1 : eol;
     }
@@ -326,7 +320,7 @@ static char *front_value(const char *y, const char *key) {
 
 /* Pi's parseFrontmatter: the yaml between "---" and "\n---" (NULL when there is
  * none) and the trimmed body. text is normalised to \n and BOM-free, in place. */
-static void split_front(char *text, char **yaml, char **body) {
+void pic_front_split(char *text, char **yaml, char **body) {
     char *w = text, *r = text, *end, *b;
     size_t blen;
     if (strncmp(r, "\xEF\xBB\xBF", 3) == 0) {
@@ -379,14 +373,14 @@ static char *first_line_description(const char *body) {
             }
         }
         if (cut) {
-            sbuf b = {0};
-            sb_add(&b, l, cut);
-            sb_add(&b, "...", 3);
-            return sb_take(&b);
+            pic_sbuf b = {0};
+            pic_sb_add(&b, l, cut);
+            pic_sb_add(&b, "...", 3);
+            return pic_sb_take(&b);
         }
-        return dup_n(l, (size_t)(eol - l));
+        return pic_dup_n(l, (size_t)(eol - l));
     }
-    return dup_n("", 0);
+    return pic_dup_n("", 0);
 }
 
 static int add_prompt(pic_prompts *p, const char *dir, const char *file, int project) {
@@ -397,16 +391,16 @@ static int add_prompt(pic_prompts *p, const char *dir, const char *file, int pro
         !(raw = pic_input_read(path, TEMPLATE_MAX, 0, &len, NULL))) {
         return 0;
     }
-    split_front(raw, &yaml, &body);
-    name = dup_n(file, nlen);
-    desc = yaml ? front_value(yaml, "description") : NULL;
+    pic_front_split(raw, &yaml, &body);
+    name = pic_dup_n(file, nlen);
+    desc = yaml ? pic_front_value(yaml, "description") : NULL;
     if (!desc || !*desc) {
         free(desc);
         desc = first_line_description(body);
     }
-    hint = yaml ? front_value(yaml, "argument-hint") : NULL;
+    hint = yaml ? pic_front_value(yaml, "argument-hint") : NULL;
     if (!hint) {
-        hint = dup_n("", 0);
+        hint = pic_dup_n("", 0);
     }
     grown = realloc(p->v, (p->n + 1) * sizeof *p->v);
     if (!name || !desc || !hint || !grown) {
@@ -423,8 +417,8 @@ static int add_prompt(pic_prompts *p, const char *dir, const char *file, int pro
     p->v[p->n].name = name;
     p->v[p->n].description = desc;
     p->v[p->n].hint = hint;
-    p->v[p->n].body = dup_n(body, strlen(body));
-    p->v[p->n].path = dup_n(path, strlen(path));
+    p->v[p->n].body = pic_dup_n(body, strlen(body));
+    p->v[p->n].path = pic_dup_n(path, strlen(path));
     p->v[p->n].project = project;
     free(raw);
     if (!p->v[p->n].body || !p->v[p->n].path) {
@@ -460,7 +454,7 @@ static int collect(void *ctx, const char *name) {
         l->names = grown;
         l->cap = l->cap ? l->cap * 2 : 16;
     }
-    if (!(l->names[l->n] = dup_n(name, len))) {
+    if (!(l->names[l->n] = pic_dup_n(name, len))) {
         l->oom = 1;
         return 1;
     }
@@ -537,7 +531,7 @@ char *pic_prompts_expand(const pic_prompts *p, const char *text) {
     }
     for (nlen = 0; text[1 + nlen] && !is_space(text[1 + nlen]); nlen++) {
     }
-    if (!nlen || !(name = dup_n(text + 1, nlen))) {
+    if (!nlen || !(name = pic_dup_n(text + 1, nlen))) {
         return NULL;
     }
     t = pic_prompts_find(p, name);
@@ -559,7 +553,7 @@ char *pic_prompts_expand(const pic_prompts *p, const char *text) {
 
 /* ---- listing ------------------------------------------------------------- */
 
-static void json_str(FILE *out, const char *s) {
+void pic_json_str(FILE *out, const char *s) {
     fputc('"', out);
     for (; *s; s++) {
         unsigned char c = (unsigned char)*s;
@@ -574,7 +568,7 @@ static void json_str(FILE *out, const char *s) {
     fputc('"', out);
 }
 
-static void flat(FILE *out, const char *s) {
+void pic_flat(FILE *out, const char *s) {
     for (; *s; s++) {
         fputc(*s == '\t' || *s == '\n' ? ' ' : *s, out);
     }
@@ -589,19 +583,19 @@ void pic_prompts_print(const pic_prompts *p, FILE *out, int json) {
         const char *scope = t->project ? "project" : "user";
         if (json) {
             fputs(i ? ",\n{\"name\":" : "\n{\"name\":", out);
-            json_str(out, t->name);
+            pic_json_str(out, t->name);
             fprintf(out, ",\"scope\":\"%s\",\"argumentHint\":", scope);
-            json_str(out, t->hint);
+            pic_json_str(out, t->hint);
             fputs(",\"description\":", out);
-            json_str(out, t->description);
+            pic_json_str(out, t->description);
             fputs(",\"path\":", out);
-            json_str(out, t->path);
+            pic_json_str(out, t->path);
             fputc('}', out);
         } else {
             fprintf(out, "%s\t%s\t", t->name, scope);
-            flat(out, t->hint);
+            pic_flat(out, t->hint);
             fputc('\t', out);
-            flat(out, t->description);
+            pic_flat(out, t->description);
             fprintf(out, "\t%s\n", t->path);
         }
     }

@@ -76,7 +76,7 @@ case "$mode" in
         inc="-Isrc -isystem vendor/libfossil -isystem vendor/zlib -DHAVE_LIBFOSSIL_CONFIG_H -isystem vendor/bearssl/inc"
         # shellcheck disable=SC2086
         "$compiler" $warn -DPIC_FAULTS $inc -o run/pic src/store.c src/loop.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/tree.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/provider_fake.c \
-            src/provider_anthropic.c src/tools.c src/context.c src/prompts.c src/sse.c src/anthropic.c src/http.c src/net.c src/input.c src/platform.c src/cred.c src/models.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/transform.c src/openai_chat.c src/provider_http.c src/provider_chat.c src/openai_responses.c src/provider_responses.c \
+            src/provider_anthropic.c src/tools.c src/context.c src/prompts.c src/skills.c src/sse.c src/anthropic.c src/http.c src/net.c src/input.c src/platform.c src/cred.c src/models.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/transform.c src/openai_chat.c src/provider_http.c src/provider_chat.c src/openai_responses.c src/provider_responses.c \
             src/main.c run/obj/*.o -lm -lpthread
         # shellcheck disable=SC2086
         "$compiler" $warn -Isrc -o run/test_sse test/pic/test_sse.c src/sse.c
@@ -96,6 +96,8 @@ case "$mode" in
             run/obj/vendor_libfossil_sqlite3.c.o run/obj/vendor_zlib_*.o -lm -lpthread
         # shellcheck disable=SC2086
         "$compiler" $warn -Isrc -o run/test_prompts test/pic/test_prompts.c src/prompts.c src/input.c src/platform.c
+        # shellcheck disable=SC2086
+        "$compiler" $warn -Isrc -o run/test_skills test/pic/test_skills.c src/skills.c src/prompts.c src/input.c src/platform.c
         "$compiler" -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -O1 -o run/fake_server test/pic/fake_server.c
         printf 'built pic and its tests\n'
         run/test_sse
@@ -105,6 +107,7 @@ case "$mode" in
         run/test_files
         run/test_models
         run/test_prompts
+        run/test_skills
         PIC="$PWD/run/pic" sh test/pic/crash.sh
         PIC="$PWD/run/pic" sh test/pic/tools.sh
         PIC="$PWD/run/pic" sh test/pic/migrate.sh
@@ -116,6 +119,7 @@ case "$mode" in
         PIC="$PWD/run/pic" sh test/pic/export_pi.sh
         PIC="$PWD/run/pic" sh test/pic/slash.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/prompts.sh
+        PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/skills.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/catalog.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/provider.sh
         ;;
