@@ -27,6 +27,7 @@
 #include "pic.h"
 #include "platform.h"
 #include "prompts.h"
+#include "skills.h"
 #include "sqlite3.h"
 #include "tui/editor.h"
 #include "tui/fuzzy.h"
@@ -139,6 +140,7 @@ typedef struct {
     char mp_filter[128], default_model[160];
     child refresh; /* the background catalog refresh */
     int refreshing;
+    pic_skills skl;  /* skills: /skill:name ARGS goes to the request as typed */
     pic_prompts tpl; /* prompt templates: /name ARGS goes to the request as typed */
     /* the slash menu */
     int menu_sel;
@@ -518,6 +520,7 @@ static void overlay_key(app *a, const tui_key *k);
 static void ov_free(app *a);
 static void submit(app *a, char *msg);
 static const pic_prompt *template_for(const app *a, const char *line);
+static int skill_for(const app *a, const char *line);
 static void pump_refresh(app *a);
 static void models_free(app *a);
 static void menu_lines(app *a, tui_lines *tail);
@@ -1106,7 +1109,7 @@ static void pump(app *a) {
             char *next = a->queue[0];
             memmove(a->queue, a->queue + 1, (size_t)(a->nqueue - 1) * sizeof *a->queue);
             a->nqueue--;
-            if (next[0] == '/' && !template_for(a, next)) {
+            if (next[0] == '/' && !template_for(a, next) && !skill_for(a, next)) {
                 command(a, next);
             } else {
                 start_request(a, next);
@@ -2149,9 +2152,28 @@ static const pic_prompt *template_for(const app *a, const char *line) {
     return NULL;
 }
 
-/* (Re)reads the templates: the user's, and the workspace's when it is trusted. */
+/* Whether LINE ("/skill:name ARGS") names a skill. */
+static int skill_for(const app *a, const char *line) {
+    size_t len;
+    if (strncmp(line, "/skill:", 7) != 0) {
+        return 0;
+    }
+    len = strcspn(line + 7, " \t\r\n");
+    for (size_t i = 0; i < a->skl.n; i++) {
+        if (strlen(a->skl.v[i].name) == len && strncmp(a->skl.v[i].name, line + 7, len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* (Re)reads the templates and skills: the user's, and the workspace's when it is trusted. */
 static void load_templates(app *a) {
     char real[PATH_MAX];
+    pic_skills_free(&a->skl);
+    if (pic_skills_load(&a->skl, a->o->workspace, pic_trust_get(trust_path(a, real)) == 1, NULL) != 0) {
+        notice(a, RED, "could not read the skills");
+    }
     pic_prompts_free(&a->tpl);
     if (pic_prompts_load(&a->tpl, a->o->workspace, pic_trust_get(trust_path(a, real)) == 1) != 0) {
         notice(a, RED, "could not read the prompt templates");
@@ -2172,13 +2194,16 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
         return 0;
     }
     if (!strpbrk(s, " \t")) {
-        const char **names = malloc((NCOMMANDS + a->tpl.n) * sizeof *names);
-        size_t *ord = malloc((NCOMMANDS + a->tpl.n) * sizeof *ord);
+        size_t total = NCOMMANDS + a->tpl.n + a->skl.n;
+        const char **names = malloc(total * sizeof *names);
+        size_t *ord = malloc(total * sizeof *ord);
+        char (*skill_names)[80] = malloc((a->skl.n + 1) * sizeof *skill_names);
         char query[128];
         size_t shown = 0;
-        if (!names || !ord) {
+        if (!names || !ord || !skill_names) {
             free(names);
             free(ord);
+            free(skill_names);
             return 0;
         }
         (void)snprintf(query, sizeof query, "%s", s + 1);
@@ -2188,11 +2213,17 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
         for (size_t i = 0; i < a->tpl.n; i++) { /* a built-in of the same name hides the template */
             names[NCOMMANDS + i] = is_builtin(a->tpl.v[i].name, strlen(a->tpl.v[i].name)) ? "" : a->tpl.v[i].name;
         }
-        n = tui_fuzzy_filter(query, names, NCOMMANDS + a->tpl.n, ord);
+        for (size_t i = 0; i < a->skl.n; i++) {
+            (void)snprintf(skill_names[i], sizeof skill_names[i], "skill:%s", a->skl.v[i].name);
+            names[NCOMMANDS + a->tpl.n + i] = skill_names[i];
+        }
+        n = tui_fuzzy_filter(query, names, total, ord);
         for (size_t i = 0; i < n && shown < cap; i++) {
             const char *name, *hint, *what;
             if (ord[i] < NCOMMANDS) {
                 name = commands[ord[i]].name, hint = commands[ord[i]].hint, what = commands[ord[i]].what;
+            } else if (ord[i] >= NCOMMANDS + a->tpl.n) {
+                name = names[ord[i]], hint = "", what = a->skl.v[ord[i] - NCOMMANDS - a->tpl.n].description;
             } else if (*names[ord[i]]) {
                 const pic_prompt *tp = &a->tpl.v[ord[i] - NCOMMANDS];
                 name = tp->name, hint = tp->hint, what = tp->description;
@@ -2205,6 +2236,7 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
         }
         free(names);
         free(ord);
+        free(skill_names);
         *is_command = 1;
         return shown;
     }
@@ -2570,7 +2602,7 @@ static void command(app *a, char *line) {
 static void submit(app *a, char *msg) {
     /* While a reply runs, messages and commands queue (commands need the
      * journal, which the running request holds). */
-    if (msg[0] == '/' && !a->working && !template_for(a, msg)) {
+    if (msg[0] == '/' && !a->working && !template_for(a, msg) && !skill_for(a, msg)) {
         command(a, msg);
     } else if (a->working) {
         if (a->nqueue < MAX_QUEUED) {
@@ -2855,6 +2887,7 @@ done:
     models_free(&a);
     free(a.last_reply);
     pic_prompts_free(&a.tpl);
+    pic_skills_free(&a.skl);
     for (int i = 0; i < a.nqueue; i++) {
         free(a.queue[i]);
     }

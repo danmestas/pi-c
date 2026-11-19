@@ -512,8 +512,11 @@ drive2 hist2 tui -c <<'EOF2'
 expect continuing
 expect > second question
 wait 300
-send \e[A\e[A
+send \e[A
 wait 200
+send \e[A
+expect first question
+wait 100
 send \r
 expect All done.
 send \x04
