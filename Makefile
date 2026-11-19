@@ -80,11 +80,11 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/loop.c src/compact.c src/events.c src/export_pi.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c \
+PIC_SRC := src/store.c src/loop.c src/compact.c src/events.c src/export_pi.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/http.c src/net.c src/cred.c \
 	src/models.c src/transform.c src/main.c
-PIC_HDR := src/pic.h src/compact.h src/events.h src/sse.h src/anthropic.h src/openai_chat.h src/openai_responses.h src/provider_http.h src/http.h \
+PIC_HDR := src/pic.h src/compact.h src/events.h src/tui/tui.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/sse.h src/anthropic.h src/openai_chat.h src/openai_responses.h src/provider_http.h src/http.h \
 	src/net.h src/cred.h \
 	src/models.h
 PIC_VENDOR := vendor/libfossil
@@ -211,7 +211,7 @@ build/pic/dev/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_DEV_V) build/pic/dev/vendor/libbe
 pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
-test-pic: test-sse test-decode test-http test-models test-provider build/pic/dev/pic build/pic/release/pic
+test-pic: test-sse test-tui test-decode test-http test-models test-provider build/pic/dev/pic build/pic/release/pic build/pic/pty_drive
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/crash.sh
 	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/crash.sh --no-faults
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/tools.sh
@@ -230,6 +230,8 @@ test-pic: test-sse test-decode test-http test-models test-provider build/pic/dev
 	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/chat.sh
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/export_pi.sh
 	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/export_pi.sh
+	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" sh test/tui/tui.sh
+	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" sh test/tui/tui.sh
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)
@@ -237,6 +239,18 @@ build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 
 test-sse: build/pic/dev/test_sse
 	build/pic/dev/test_sse
+
+PIC_TUI_UNITS := src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c
+build/pic/dev/test_tui: test/tui/test_tui.c $(PIC_TUI_UNITS) src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc -o $@ test/tui/test_tui.c $(PIC_TUI_UNITS)
+
+test-tui: build/pic/dev/test_tui
+	build/pic/dev/test_tui
+
+build/pic/pty_drive: test/tui/pty_drive.c
+	@mkdir -p $(@D)
+	$(CC) -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -D_XOPEN_SOURCE=600 -O1 -o $@ test/tui/pty_drive.c
 
 build/pic/dev/decode_stream: test/pic/decode_stream.c src/anthropic.c src/anthropic.h src/openai_chat.c src/openai_chat.h src/openai_responses.c src/openai_responses.h \
 		src/sse.c src/sse.h $(PIC_DEV_V)

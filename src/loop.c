@@ -1076,7 +1076,31 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         pic_reply_free(&reply);
         return -1;
     }
-    pic_ev_message_end(s, reply.neutral, reply.stop_reason, reply.provider, reply.api, reply.model);
+    if (s->events) {
+        /* The reply's usage in Pi's shape, for clients' token and context counts. */
+        sqlite3_stmt *u = NULL;
+        const char *usage = NULL;
+        if (reply.usage &&
+            sqlite3_prepare_v2(
+                s->db,
+                "SELECT json_object('input', coalesce(json_extract(?1,'$.input_tokens'), json_extract(?1,'$.prompt_tokens'), 0),"
+                " 'output', coalesce(json_extract(?1,'$.output_tokens'), json_extract(?1,'$.completion_tokens'), 0),"
+                " 'cacheRead', coalesce(json_extract(?1,'$.cache_read_input_tokens'),"
+                "   json_extract(?1,'$.prompt_tokens_details.cached_tokens'), json_extract(?1,'$.input_tokens_details.cached_tokens'), 0),"
+                " 'cacheWrite', coalesce(json_extract(?1,'$.cache_creation_input_tokens'), 0),"
+                " 'totalTokens', coalesce(json_extract(?1,'$.total_tokens'),"
+                "   coalesce(json_extract(?1,'$.input_tokens'), 0) + coalesce(json_extract(?1,'$.output_tokens'), 0)"
+                "   + coalesce(json_extract(?1,'$.cache_read_input_tokens'), 0) + coalesce(json_extract(?1,'$.cache_creation_input_tokens'), 0)))"
+                " WHERE json_valid(?1)",
+                -1, &u, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(u, 1, reply.usage, -1, SQLITE_STATIC);
+            if (sqlite3_step(u) == SQLITE_ROW) {
+                usage = (const char *)sqlite3_column_text(u, 0);
+            }
+        }
+            pic_ev_message_end(s, reply.neutral, reply.stop_reason, reply.provider, reply.api, reply.model, usage);
+        sqlite3_finalize(u);
+    }
     pic_reply_free(&reply);
     pic_fault(fault);
     {
@@ -1094,9 +1118,9 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
 /* Drives every admitted submission, oldest first, until each is answered or
  * failed. Returns -1 if any failed (s->err names the last) or on error. */
 /* agent_start or agent_end for a request, with what clients show of it. */
-static void request_event(pic_store *s, sqlite3_int64 submission, int start) {
+static void request_event(pic_store *s, const pic_provider *provider, sqlite3_int64 submission, int start) {
     sqlite3_stmt *q = NULL;
-    if (!s->events || sqlite3_prepare_v2(s->db, "SELECT request_key, content, status, error FROM pic_submission WHERE id = ?",
+    if (!s->events || sqlite3_prepare_v2(s->db, "SELECT request_key, content, status, error, session_id FROM pic_submission WHERE id = ?",
                                          -1, &q, NULL) != SQLITE_OK) {
         return;
     }
@@ -1104,7 +1128,8 @@ static void request_event(pic_store *s, sqlite3_int64 submission, int start) {
     if (sqlite3_step(q) == SQLITE_ROW) {
         const char *key = (const char *)sqlite3_column_text(q, 0);
         if (start) {
-            pic_ev_agent_start(s, key, (const char *)sqlite3_column_text(q, 1));
+            pic_ev_agent_start(s, key, (const char *)sqlite3_column_text(q, 1), (const char *)sqlite3_column_text(q, 4),
+                               provider->model, provider->context_window);
         } else {
             pic_ev_agent_end(s, key, (const char *)sqlite3_column_text(q, 2), (const char *)sqlite3_column_text(q, 3));
         }
@@ -1123,10 +1148,10 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
             return -1;
         }
         if (open && open != submission) {
-            request_event(s, open, 0);
+            request_event(s, provider, open, 0);
         }
         if (submission && open != submission) {
-            request_event(s, submission, 1);
+            request_event(s, provider, submission, 1);
         }
         open = submission;
         if (pic_interrupted) { /* Ctrl-C: cancel this request, keep the rest for later */
@@ -1136,7 +1161,7 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
                     pic_rollback(s);
                     return -1;
                 }
-                request_event(s, submission, 0);
+                request_event(s, provider, submission, 0);
                 (void)snprintf(s->err, sizeof s->err, "cancelled");
                 return -1;
             }
@@ -1382,4 +1407,64 @@ int pic_export(pic_store *s, const char *workspace, sqlite3_int64 since, FILE *o
 
 int pic_session_resolve(pic_store *s, const char *session, char *out, size_t cap) {
     return resolve_session(s, session, out, cap);
+}
+
+/* pic sessions --json: one object per conversation, most recent first. */
+int pic_sessions_json(pic_store *s, FILE *out) {
+    sqlite3_stmt *q = NULL;
+    if (sqlite3_prepare_v2(
+            s->db,
+            "SELECT json_object('id', s.id, 'name', s.name, 'updatedMs', s.updated_ms, 'createdMs', s.created_ms,"
+            " 'requests', (SELECT count(*) FROM pic_submission u WHERE u.session_id = s.id),"
+            " 'running', json(iif(EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'),"
+            "   'true', 'false')),"
+            " 'first', (SELECT u.content FROM pic_submission u WHERE u.session_id = s.id ORDER BY u.id LIMIT 1),"
+            " 'forkedFrom', s.forked_from)"
+            " FROM pic_session s ORDER BY s.updated_ms DESC, s.rowid DESC",
+            -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        fprintf(out, "%s\n", (const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    return 0;
+}
+
+/* pic log --json: the conversation's path, one object per entry, for a
+ * client to show a resumed conversation. Thinking is left out. */
+int pic_session_log_json(pic_store *s, const char *session, FILE *out) {
+    sqlite3_stmt *q = NULL;
+    char id[64];
+    if (resolve_session(s, session, id, sizeof id) != 0) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(
+            s->db,
+            "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = ?1"
+            " UNION ALL SELECT x.parent_seq FROM pic_entry x JOIN p ON x.seq = p.seq WHERE x.parent_seq IS NOT NULL)"
+            " SELECT json_patch('{}', json_object('seq', e.seq, 'kind', e.kind, 'request', u.request_key,"
+            "  'status', CASE WHEN e.seq = (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id)"
+            "    THEN u.status END, 'error', CASE WHEN u.status = 'failed' THEN u.error END,"
+            "  'model', CASE WHEN e.model IS NOT NULL THEN e.provider || '/' || e.model END,"
+            "  'text', CASE WHEN e.kind IN ('assistant','answer') THEN (SELECT group_concat(json_extract(value,'$.text'), char(10))"
+            "    FROM json_each(e.body) WHERE json_extract(value,'$.type') = 'text') ELSE e.body END,"
+            "  'toolCalls', json(CASE WHEN e.kind IN ('assistant','answer') THEN (SELECT json(json_group_array(json_object("
+            "    'id', json_extract(value,'$.id'), 'name', json_extract(value,'$.name'),"
+            "    'arguments', json(json_extract(value,'$.arguments'))))) FROM json_each(e.body)"
+            "    WHERE json_extract(value,'$.type') = 'toolCall' HAVING count(*) > 0) END),"
+            "  'tool', f.tool, 'callId', f.call_id,"
+            "  'isError', CASE WHEN f.id IS NOT NULL THEN json(iif(f.is_error,'true','false')) END,"
+            "  'tokensBefore', e.tokens_before))"
+            " FROM pic_entry e JOIN p ON p.seq = e.seq JOIN pic_submission u ON u.id = e.submission_id"
+            " LEFT JOIN pic_effect f ON f.id = e.effect_id ORDER BY e.seq",
+            -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        fprintf(out, "%s\n", (const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    return 0;
 }

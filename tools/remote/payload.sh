@@ -71,7 +71,7 @@ case "$mode" in
         printf 'compiled %s vendored objects\n' "$(ls run/obj | wc -l)"
         inc="-Isrc -isystem vendor/libfossil -DHAVE_LIBFOSSIL_CONFIG_H -isystem vendor/bearssl/inc"
         # shellcheck disable=SC2086
-        "$compiler" $warn -DPIC_FAULTS $inc -o run/pic src/store.c src/loop.c src/compact.c src/events.c src/export_pi.c src/provider_fake.c \
+        "$compiler" $warn -DPIC_FAULTS $inc -o run/pic src/store.c src/loop.c src/compact.c src/events.c src/export_pi.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/provider_fake.c \
             src/provider_anthropic.c src/tools.c src/context.c src/sse.c src/anthropic.c src/http.c src/net.c src/cred.c src/models.c src/transform.c src/openai_chat.c src/provider_http.c src/provider_chat.c src/openai_responses.c src/provider_responses.c \
             src/main.c run/obj/*.o -lm -lpthread
         # shellcheck disable=SC2086

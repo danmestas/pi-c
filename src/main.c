@@ -11,6 +11,10 @@
 
 #include "net.h"
 #include "pic.h"
+#include "tui/tui.h"
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 /* --context-window: replaces the model's window for automatic compaction (-1: keep). */
 static long context_window = -1;
@@ -40,14 +44,35 @@ static void catch_interrupt(void) {
     (void)sigaction(SIGINT, &sa, NULL);
 }
 
+/* This executable's path, for the TUI's child processes. */
+static void self_path(const char *argv0, char *out, size_t cap) {
+#ifdef __APPLE__
+    uint32_t size = (uint32_t)cap;
+    char raw[PATH_MAX];
+    if (_NSGetExecutablePath(raw, &size) == 0 && realpath(raw, out)) {
+        return;
+    }
+#else
+    ssize_t n = readlink("/proc/self/exe", out, cap - 1);
+    if (n > 0) {
+        out[n] = '\0';
+        return;
+    }
+#endif
+    if (!realpath(argv0, out)) {
+        (void)snprintf(out, cap, "%s", argv0);
+    }
+}
+
 static int usage(void) {
     fputs("usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask [-c | --session ID] TEXT\n"
           "           run TEXT in the workspace (default: the current directory) and print the answer;\n"
           "           a new session, or -c to continue the latest, --session to continue that one;\n"
           "           the journal defaults to WORKSPACE/.pic/journal.sqlite\n"
-          "       pic [options] [chat [-c | --session ID]]   a prompt for one conversation (plain pic in a terminal);\n"
-          "           -c continues the latest (the first in pic sessions), --session that one\n"
-          "       pic [options] sessions | log [ID] | name ID NAME | fork ID [--at ENTRY]\n"
+          "       pic [options] [tui [-c | --session ID]]   the terminal interface (plain pic in a terminal);\n"
+          "           -c continues the latest conversation (the first in pic sessions), --session that one\n"
+          "       pic [options] chat [-c | --session ID]   a plain line prompt for one conversation\n"
+          "       pic [options] sessions [--json] | log [--json] [ID] | name ID NAME | fork ID [--at ENTRY]\n"
           "       pic [options] compact [ID [INSTRUCTIONS]]   summarize the conversation before its next request\n"
           "       pic [options] export [--since ENTRY]   finished entries as JSON lines\n"
           "       pic [options] export --pi [DIR]   Pi session files (default ~/.pic/sessions; ask and chat\n"
@@ -413,7 +438,28 @@ int main(int argc, char **argv) {
         }
         db = db_path;
     }
-    if (i >= argc || (strcmp(argv[i], "chat") == 0 && argc - i == 1)) {
+    if (i >= argc || (strcmp(argv[i], "tui") == 0 && argc - i <= 3)) {
+        char self[PATH_MAX];
+        pic_tui_options t;
+        const char *resume = NULL;
+        if (i < argc && argc - i == 2 && strcmp(argv[i + 1], "-c") == 0) {
+            resume = "latest";
+        } else if (i < argc && argc - i == 3 && strcmp(argv[i + 1], "--session") == 0) {
+            resume = argv[i + 2];
+        } else if (i < argc && argc - i != 1) {
+            return usage();
+        }
+        self_path(argv[0], self, sizeof self);
+        t.self = self;
+        t.db = db;
+        t.workspace = workspace;
+        t.model = model;
+        t.exec_seconds = exec_seconds;
+        t.context_window = context_window;
+        t.resume = resume;
+        return pic_tui_main(&t);
+    }
+    if (strcmp(argv[i], "chat") == 0 && argc - i == 1) {
         return repl(db, workspace, model, exec_seconds, NULL);
     }
     if (strcmp(argv[i], "chat") == 0 && argc - i == 2 && strcmp(argv[i + 1], "-c") == 0) {
@@ -454,6 +500,10 @@ int main(int argc, char **argv) {
         char real[PATH_MAX];
         rc = pic_export(&s, realpath(workspace, real) ? real : workspace, argc - i == 3 ? strtoll(argv[i + 2], NULL, 10) : 0,
                         stdout);
+    } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 2 && strcmp(argv[i + 1], "--json") == 0) {
+        rc = pic_sessions_json(&s, stdout);
+    } else if (strcmp(argv[i], "log") == 0 && argc - i >= 2 && argc - i <= 3 && strcmp(argv[i + 1], "--json") == 0) {
+        rc = pic_session_log_json(&s, argc - i == 3 ? argv[i + 2] : "latest", stdout);
     } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 1) {
         rc = pic_sessions(&s, stdout);
     } else if (strcmp(argv[i], "log") == 0 && argc - i <= 2) {
