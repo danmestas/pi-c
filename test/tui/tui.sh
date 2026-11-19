@@ -153,7 +153,7 @@ expect high
 send \e[B
 wait 100
 send \r
-expect off
+expect Pi session files           on
 send \e[B
 wait 100
 send \r
@@ -163,7 +163,7 @@ wait 400
 send \x04
 EOF
 [ "$(pic settings defaultThinkingLevel)" = high ] || fail "settings: thinking level not saved"
-[ "$(pic settings piSessionFiles)" = 0 ] || fail "settings: piSessionFiles not saved"
+[ "$(pic settings piSessionFiles)" = 1 ] || fail "settings: piSessionFiles not saved"
 [ "$(pic settings hideThinking)" = true ] || fail "settings: hideThinking not saved"
 pic settings --unset piSessionFiles
 pic settings --unset hideThinking

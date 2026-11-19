@@ -398,9 +398,8 @@ static int export_rows(pic_store *s, sqlite3 *udb, const char *dir, const char *
     return rc;
 }
 
-/* DIR NULL: rows in ~/.pic/pic.sqlite, plus the ~/.pic/sessions files until
- * ctx reads the rows (setting piSessionFiles=0 stops them); "-": standard
- * output; otherwise files in DIR. */
+/* DIR NULL: rows in ~/.pic/pic.sqlite (ctx reads them), plus the ~/.pic/sessions
+ * files only with piSessionFiles=1; "-": standard output; otherwise files in DIR. */
 static int export_one(pic_store *s, const char *dir, const char *cwd, const char *id) {
     char dbuf[PATH_MAX], err[256];
     sqlite3 *udb;
@@ -422,7 +421,7 @@ static int export_one(pic_store *s, const char *dir, const char *cwd, const char
     rc = export_rows(s, udb, dbuf, cwd, id);
     {
         char *files = pic_setting("piSessionFiles");
-        int write_files = !(files && strcmp(files, "0") == 0);
+        int write_files = files && strcmp(files, "1") == 0;
         free(files);
         if (rc == 0 && write_files) {
             rc = mkdirs(dbuf) != 0 ? -1 : export_file(s, dbuf, cwd, id);
