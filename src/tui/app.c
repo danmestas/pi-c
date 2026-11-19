@@ -546,7 +546,7 @@ static int drain(child *c) {
     text *bufs[2] = {&c->outbuf, &c->errbuf};
     for (int i = 0; i < 2; i++) {
         char buf[8192];
-        ssize_t n;
+        ssize_t n = -1; /* read() assigns it whenever the loop condition is reached */
         while (fds[i] >= 0 && (n = read(fds[i], buf, sizeof buf)) != 0) {
             if (n < 0) {
                 if (errno == EINTR) {

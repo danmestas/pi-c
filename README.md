@@ -38,6 +38,16 @@ A reference update is deliberate: fetch the desired revision, keep history shall
 
 If source is copied or adapted rather than independently implemented, preserve applicable copyright and license notices.
 
+## Building
+
+```sh
+make            # build/pic/release/pic
+make test-pic   # build it and run every suite
+make bench-pic  # compare timings with bench/baselines/<OS>-<arch>.tsv
+```
+
+The build uses `CC` (default `cc`) and compiles with `-Werror`. It is warning-clean under clang and under gcc; gcc's `-Wformat-truncation` (which clang does not have) is turned off in the Makefile because a clipped error or display string is the intended outcome there.
+
 ## Local S0 qualification
 
 The test infrastructure is under development; no production harness is implemented. See [actual results and open gates](docs/s0-results.md).

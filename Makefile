@@ -96,6 +96,11 @@ PIC_VFLAGS := $(PIC_SQLITE) -DHAVE_LIBFOSSIL_CONFIG_H -DWITHOUT_ICONV -DZ_HAVE_U
 	-I$(PIC_VENDOR) -Ivendor/zlib
 PIC_WARN := -std=c11 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion \
 	-Wstrict-prototypes -Wmissing-prototypes -Wvla -Wcast-qual -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE
+# gcc's -Wformat-truncation (no clang equivalent) fires on snprintf into the
+# fixed error and display buffers, where a clipped message is the intended
+# outcome; its absence from the fatal set keeps gcc builds working. Both
+# compilers accept the flag silently.
+PIC_WARN += -Wno-format-truncation
 PIC_INC := -Isrc -isystem $(PIC_VENDOR) -DHAVE_LIBFOSSIL_CONFIG_H
 PIC_SAN := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
 PIC_LIBS := -lm -lpthread

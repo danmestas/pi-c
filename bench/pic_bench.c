@@ -176,7 +176,11 @@ static double run_pic(char *const argv[]) {
     int status = 0;
     pid_t pid = fork();
     if (pid == 0) {
-        (void)freopen("/dev/null", "w", stdout);
+        /* A failed redirect would let the child's output into the benchmark's
+         * own, so fail the child instead of running it unredirected. */
+        if (freopen("/dev/null", "w", stdout) == NULL) {
+            _exit(127);
+        }
         execv(argv[0], argv);
         _exit(127);
     }
