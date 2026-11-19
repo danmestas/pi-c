@@ -20,6 +20,7 @@ static int usage(void) {
           "           the journal defaults to WORKSPACE/.pic/journal.sqlite\n"
           "       pic [options] sessions | log [ID] | name ID NAME | fork ID [--at ENTRY]\n"
           "       pic [options] compact [ID [INSTRUCTIONS]]   summarize the conversation before its next request\n"
+          "       pic [options] export [--since ENTRY]   finished entries as JSON lines, for ctx\n"
           "       pic [options] submit KEY TEXT [--session ID] | cancel KEY\n"
           "       pic [options] run --script FILE\n"
           "       pic [options] run --provider anthropic [--api-url URL]\n"
@@ -189,6 +190,10 @@ int main(int argc, char **argv) {
         if (rc == 0) {
             printf("%s will be compacted before its next request\n", id);
         }
+    } else if (strcmp(argv[i], "export") == 0 && (argc - i == 1 || (argc - i == 3 && strcmp(argv[i + 1], "--since") == 0))) {
+        char real[PATH_MAX];
+        rc = pic_export(&s, realpath(workspace, real) ? real : workspace, argc - i == 3 ? strtoll(argv[i + 2], NULL, 10) : 0,
+                        stdout);
     } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 1) {
         rc = pic_sessions(&s, stdout);
     } else if (strcmp(argv[i], "log") == 0 && argc - i <= 2) {

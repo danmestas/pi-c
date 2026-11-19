@@ -96,3 +96,23 @@ if [ "$FAULTS" = yes ]; then
     grep -q '"content":"fourth"},.*{"role":"user","content":"after crash"}' "$(req)" || fail "crash: conversation"
     printf 'PASS: a crash after joining a session recovers into it\n'
 fi
+
+# Export: finished entries as JSON lines; the entry number is the cursor and
+# an unfinished request holds back everything from its first entry on.
+pic export > "$T/all.jsonl"
+n=$(wc -l < "$T/all.jsonl" | tr -d ' ')
+[ "$n" = "$(pic dump | grep -c '^entry ')" ] || fail "export: $n lines for $(pic dump | grep -c '^entry ') entries"
+while IFS= read -r line; do
+    printf '%s' "$line" | grep -q '^{"conversation":"[0-9a-f]*","seq":[0-9]*,' || fail "export: record shape: $line"
+done < "$T/all.jsonl"
+grep -q '"role":"user","time":"20[0-9-]*T[0-9:.]*Z","workspace":"/[^"]*/ws","text":"first"}' "$T/all.jsonl" ||
+    fail "export: user record"
+grep -q '"role":"assistant",.*"model":"anthropic/m","text":"Hello, \\"world\\"\\n","final":true}' "$T/all.jsonl" ||
+    fail "export: answer record"
+last=$(tail -1 "$T/all.jsonl" | sed 's/^{"conversation":"[0-9a-f]*","seq":\([0-9]*\),.*/\1/')
+[ -z "$(pic export --since "$last")" ] || fail "export: cursor repeats"
+pic submit k9 'pending' --session "$fork" > /dev/null
+[ -z "$(pic export --since "$last")" ] || fail "export: unfinished request exported"
+run
+[ "$(pic export --since "$last" | wc -l | tr -d ' ')" = 2 ] || fail "export: finished request not exported"
+printf 'PASS: export hands out finished entries once, by entry number\n'

@@ -2,7 +2,7 @@
 
 Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde20`), which assumed an embedded context core and front-loaded qualification work. Decisions in force:
 
-- The harness owns its own libfossil-hosted SQLite database (`pic_*` tables). ctx is optional and later receives finished turns through an outbox and a `ctx ingest` command added upstream in ctx. Nothing in the harness waits on ctx.
+- The harness owns its own libfossil-hosted SQLite database (`pic_*` tables). ctx is optional and later receives finished turns through `pic export` and a `ctx ingest` command added upstream in ctx. Nothing in the harness waits on ctx.
 - C core and tests; Make/POSIX shell orchestration; Python frozen at its current helpers.
 - Dependencies: vendored libfossil + SQLite, zlib and BearSSL only, each pinned file by file (`vendor/*/SHA256SUMS`). The binary links only libc, libm and pthread. No libcurl, no system TLS, no iconv, no `-ldl`.
 - Credentials: API keys and provider-sanctioned OAuth only, never subscription tokens; a separate credential project after stage 2 (`docs/credential-project.md`).
@@ -16,7 +16,7 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 2. **Real provider: done** (details below).
 3. **Usable tool set and context assembly: done** (details below); landed at `6a67cdb25a60`. Exit test (you complete a real task) still open.
 4. **Any model: done** (details below). Provider-neutral journal, model registry, OpenAI Chat Completions (OpenAI, OpenRouter, OpenAI-compatible servers) and OpenAI Responses adapters.
-5. **Sessions: next, detailed below.** Follow-ups, continue, list, name, fork; pic's own compaction (Pi's algorithm, any model); the ctx outbox plus `ctx ingest` upstream.
+5. **Sessions: next, detailed below.** Follow-ups, continue, list, name, fork; pic's own compaction (Pi's algorithm, any model); `pic export` plus `ctx ingest` upstream.
 6. **Clients and release.** print/JSON mode, then TUI; release qualification with PGO, Fil-C, and MC/DC on the journal and parsers only.
 
 ## Stage 5: sessions and compaction
@@ -31,7 +31,7 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 
 **Landing:** trunk now requires the `test` check; stages land through `zit landing open`, accepted once CI on the merge is green.
 
-**ctx:** finished turns go to an outbox table; `pic export [--since SEQ]` writes them as neutral records (session, seq, role, timestamp, workspace, text). With real records in hand, file the `ctx ingest` feature request in ctx (your repo) and wire `pic` to hand records to it when ctx is installed.
+**ctx:** `pic export [--since ENTRY]` writes finished entries as JSON lines (conversation, seq, parent, request, role, time, workspace, model, text, tool_calls, tool, call_id, is_error, final; thinking left out). The entry number is the cursor, so no outbox table: export stops before the first entry of any unfinished request, and a reader that keeps the last number it saw never skips or repeats one. With real records in hand, file the `ctx ingest` feature request in ctx (your repo) and wire `pic` to hand records to it when ctx is installed.
 
 **Tests:** crash cases for admission into a session, fork, and every compaction commit point; follow-up, continue, fork and frozen-prompt cases per adapter against the fake server; compaction on a long scripted session (cut points, split turn, update of a previous summary, thinking stripped from kept turns, overflow retry); migration of schema-4 journals; benchmarks for path building and compaction; Fil-C.
 
