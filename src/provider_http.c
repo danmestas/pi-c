@@ -208,7 +208,7 @@ char *pic_neutral_text(sqlite3 *db, const char *neutral) {
     sqlite3_stmt *q = NULL;
     char *out = NULL;
     if (sqlite3_prepare_v2(db,
-                           "SELECT coalesce(group_concat(json_extract(value,'$.text'), ''), '') FROM json_each(?1)"
+                           "SELECT coalesce(group_concat(json_extract(value,'$.text'), char(10)), '') FROM json_each(?1)"
                            " WHERE json_extract(value,'$.type') = 'text'",
                            -1, &q, NULL) != SQLITE_OK) {
         return NULL;
