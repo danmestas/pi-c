@@ -13,6 +13,7 @@
 #include "userdb.h"
 #include "pic.h"
 #include "prompts.h"
+#include "skills.h"
 #include "platform.h"
 #include "tui/tui.h"
 #ifdef __APPLE__
@@ -211,6 +212,8 @@ static void print_usage(FILE *out) {
           "           the workspace's trust, the models Ctrl+P cycles, a bug report kept in ~/.pic/pic.sqlite (sent nowhere)\n"
           "       pic [options] prompts [--json]   the prompt templates (~/.pic/prompts, and the trusted workspace's .pic/prompts):\n"
           "           /NAME ARGS in a message sends the template with $1, $@, ${@:2} and the like filled in\n"
+          "       pic [options] skills [--json]   the skills (~/.pic/skills, and the trusted workspace's .pic/skills; symlinks followed):\n"
+          "           listed in the system prompt; /skill:NAME ARGS in a message sends the skill's instructions and ARGS\n"
           "       pic [options] compact [ID [INSTRUCTIONS]]   summarize the conversation before its next request\n"
           "       pic [options] export [--since ENTRY]   finished entries as JSON lines\n"
           "       pic [options] export --pi [DIR | -]   conversations as Pi session lines: rows in ~/.pic/pic.sqlite\n"
@@ -269,6 +272,12 @@ static int load_prompts(pic_prompts *p, const char *workspace) {
     return pic_prompts_load(p, workspace, pic_trust_get(realpath(workspace, real) ? real : workspace) == 1);
 }
 
+/* The user's skills, and the workspace's when it is trusted. */
+static int load_skills(pic_skills *s, const char *workspace, FILE *warn) {
+    char real[PATH_MAX];
+    return pic_skills_load(s, workspace, pic_trust_get(realpath(workspace, real) ? real : workspace) == 1, warn);
+}
+
 static int user_command(int argc, char **argv, const char *workspace) {
     char real[PATH_MAX];
     const char *ws = realpath(workspace, real) ? real : workspace;
@@ -280,6 +289,16 @@ static int user_command(int argc, char **argv, const char *workspace) {
         }
         pic_prompts_print(&p, stdout, argc == 2);
         pic_prompts_free(&p);
+        return 0;
+    }
+    if (strcmp(argv[0], "skills") == 0 && (argc == 1 || (argc == 2 && strcmp(argv[1], "--json") == 0))) {
+        pic_skills k;
+        if (load_skills(&k, workspace, stderr) != 0) {
+            fputs("pic: out of memory\n", stderr);
+            return 1;
+        }
+        pic_skills_print(&k, stdout, argc == 2);
+        pic_skills_free(&k);
         return 0;
     }
     if (strcmp(argv[0], "trust") == 0 && argc <= 2) {
@@ -402,7 +421,17 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     (void)snprintf(key, sizeof key, "ask-%lld-%09ld-%ld", (long long)(now / 1000000000), (long)(now % 1000000000),
                    (long)getpid());
     memset(&provider, 0, sizeof provider);
-    if (text[0] == '/') { /* a prompt template: submit what it expands to */
+    if (strncmp(text, "/skill:", 7) == 0) { /* a skill: submit its instructions and the arguments */
+        pic_skills skills;
+        int found = 0;
+        if (load_skills(&skills, workspace, NULL) == 0) {
+            found = pic_skills_expand(&skills, text, &expanded, s->err, sizeof s->err);
+            pic_skills_free(&skills);
+        }
+        if (found < 0) {
+            return -1;
+        }
+    } else if (text[0] == '/') { /* a prompt template: submit what it expands to */
         pic_prompts templates;
         if (load_prompts(&templates, workspace) == 0) {
             expanded = pic_prompts_expand(&templates, text);
@@ -453,10 +482,18 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     return rc;
 }
 
-/* Whether CMD ("/name") names a prompt template. */
+/* Whether CMD ("/name") names a prompt template, or ("/skill:name") a skill. */
 static int is_template(const char *workspace, const char *cmd) {
     pic_prompts p;
     int found = 0;
+    if (strncmp(cmd, "/skill:", 7) == 0) {
+        pic_skills k;
+        if (load_skills(&k, workspace, NULL) == 0) {
+            found = pic_skills_find(&k, cmd + 7) != NULL;
+            pic_skills_free(&k);
+        }
+        return found;
+    }
     if (load_prompts(&p, workspace) == 0) {
         found = pic_prompts_find(&p, cmd + 1) != NULL;
         pic_prompts_free(&p);
@@ -475,6 +512,7 @@ static const char repl_help[] =
     "  /compact [FOCUS]     summarize the history before the next message\n"
     "  /model [NAME]        show or change the model (provider/model)\n"
     "  /NAME [ARGS]         a prompt template (pic prompts lists them)\n"
+    "  /skill:NAME [ARGS]   a skill (pic skills lists them)\n"
     "  /help  /quit         Ctrl-C cancels a running reply; Ctrl-D quits\n";
 
 /* Reads one message: lines ending in a backslash continue it. NULL at EOF;
@@ -786,7 +824,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (i < argc && (strcmp(argv[i], "trust") == 0 || strcmp(argv[i], "scoped-models") == 0 || strcmp(argv[i], "bug") == 0 ||
-                       strcmp(argv[i], "prompts") == 0)) {
+                       strcmp(argv[i], "prompts") == 0 || strcmp(argv[i], "skills") == 0)) {
         return user_command(argc - i, argv + i, workspace);
     }
     if (!db) {

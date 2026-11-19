@@ -43,4 +43,21 @@ char *pic_prompt_substitute(const char *content, char *const *args, size_t n);
 /* name, scope, hint, description, path per line (tab separated), or JSON. */
 void pic_prompts_print(const pic_prompts *p, FILE *out, int json);
 
+/* Helpers skills.c shares: a growing string (sb_take: the text, "" when empty, NULL
+ * after out of memory), a copy of N bytes, the frontmatter split (TEXT is
+ * normalised in place; yaml is NULL when there is none, body trimmed), a
+ * top-level frontmatter scalar (malloc'd or NULL), and output escapers. */
+typedef struct {
+    char *buf;
+    size_t len, cap;
+    int oom;
+} pic_sbuf;
+void pic_sb_add(pic_sbuf *b, const char *s, size_t n);
+char *pic_sb_take(pic_sbuf *b);
+char *pic_dup_n(const char *s, size_t n);
+char *pic_front_value(const char *y, const char *key);
+void pic_front_split(char *text, char **yaml, char **body);
+void pic_json_str(FILE *out, const char *s);
+void pic_flat(FILE *out, const char *s);
+
 #endif
