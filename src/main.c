@@ -6,13 +6,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "net.h"
 #include "catalog.h"
 #include "userdb.h"
 #include "pic.h"
+#include "platform.h"
 #include "tui/tui.h"
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -306,9 +306,9 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     char key[64], joined[64] = "";
     pic_provider provider;
     int duplicate = 0, rc;
-    struct timespec ts;
-    (void)clock_gettime(CLOCK_REALTIME, &ts);
-    (void)snprintf(key, sizeof key, "ask-%lld-%09ld-%ld", (long long)ts.tv_sec, ts.tv_nsec, (long)getpid());
+    int64_t now = pic_platform_get()->wall_ns();
+    (void)snprintf(key, sizeof key, "ask-%lld-%09ld-%ld", (long long)(now / 1000000000), (long)(now % 1000000000),
+                   (long)getpid());
     memset(&provider, 0, sizeof provider);
     if (pic_submit(s, key, text, session, &duplicate, joined, sizeof joined) != 0) {
         return -1;

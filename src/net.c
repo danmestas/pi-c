@@ -11,7 +11,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -22,6 +21,7 @@
 #include "bearssl.h"
 #include "net.h"
 #include "input.h"
+#include "platform.h"
 
 #include "ca_bundle.inc"
 
@@ -66,11 +66,7 @@ static int why(pic_net *n, const char *fmt, ...) {
     return -1;
 }
 
-static uint64_t now_ns(void) {
-    struct timespec ts;
-    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
-}
+static uint64_t now_ns(void) { return pic_platform_get()->mono_ns(); }
 
 volatile sig_atomic_t pic_interrupted;
 
@@ -285,7 +281,8 @@ pic_net *pic_net_new(char *err, size_t cap) {
         {br_sha512_ID, &br_sha512_vtable},
     };
     unsigned char seed[32];
-    time_t now = time(NULL);
+    int64_t wall = pic_platform_get()->wall_ns();
+    time_t now = wall < 0 ? (time_t)-1 : (time_t)(wall / 1000000000);
     br_ssl_engine_context *eng;
     pic_net *n = calloc(1, sizeof *n);
     if (!n) {
@@ -298,7 +295,7 @@ pic_net *pic_net_new(char *err, size_t cap) {
         pic_net_free(n);
         return NULL;
     }
-    if (getentropy(seed, sizeof seed) != 0 || now == (time_t)-1) {
+    if (pic_platform_get()->entropy(seed, sizeof seed) != 0 || now == (time_t)-1) {
         (void)snprintf(err, cap, "cannot get random bytes or the date for TLS: %s", strerror(errno));
         pic_net_free(n);
         return NULL;

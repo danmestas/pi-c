@@ -76,7 +76,7 @@ case "$mode" in
         inc="-Isrc -isystem vendor/libfossil -isystem vendor/zlib -DHAVE_LIBFOSSIL_CONFIG_H -isystem vendor/bearssl/inc"
         # shellcheck disable=SC2086
         "$compiler" $warn -DPIC_FAULTS $inc -o run/pic src/store.c src/loop.c src/compact.c src/events.c src/export_pi.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/provider_fake.c \
-            src/provider_anthropic.c src/tools.c src/context.c src/sse.c src/anthropic.c src/http.c src/net.c src/input.c src/cred.c src/models.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/transform.c src/openai_chat.c src/provider_http.c src/provider_chat.c src/openai_responses.c src/provider_responses.c \
+            src/provider_anthropic.c src/tools.c src/context.c src/sse.c src/anthropic.c src/http.c src/net.c src/input.c src/platform.c src/cred.c src/models.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/transform.c src/openai_chat.c src/provider_http.c src/provider_chat.c src/openai_responses.c src/provider_responses.c \
             src/main.c run/obj/*.o -lm -lpthread
         # shellcheck disable=SC2086
         "$compiler" $warn -Isrc -o run/test_sse test/pic/test_sse.c src/sse.c
@@ -86,10 +86,13 @@ case "$mode" in
             src/openai_responses.c src/sse.c \
             run/obj/vendor_libfossil_sqlite3.c.o -lm -lpthread
         # shellcheck disable=SC2086
-        "$compiler" $warn $inc -o run/test_http test/pic/test_http.c src/http.c src/net.c src/input.c \
+        "$compiler" $warn $inc -o run/test_http test/pic/test_http.c src/http.c src/net.c src/input.c src/platform.c \
             run/obj/vendor_bearssl_src_*.o -lm -lpthread
         # shellcheck disable=SC2086
-        "$compiler" $warn $inc -o run/test_models test/pic/test_models.c src/models.c src/input.c src/catalog.c src/userdb.c src/sqlar.c \
+        "$compiler" $warn $inc -o run/test_files test/pic/test_files.c src/tools.c src/net.c src/input.c src/platform.c \
+            run/obj/vendor_bearssl_src_*.o -lm -lpthread
+        # shellcheck disable=SC2086
+        "$compiler" $warn $inc -o run/test_models test/pic/test_models.c src/models.c src/input.c src/platform.c src/catalog.c src/userdb.c src/sqlar.c \
             run/obj/vendor_libfossil_sqlite3.c.o run/obj/vendor_zlib_*.o -lm -lpthread
         "$compiler" -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -O1 -o run/fake_server test/pic/fake_server.c
         printf 'built pic and its tests\n'
@@ -97,6 +100,7 @@ case "$mode" in
         run/test_tui
         sh test/pic/decode.sh run/decode_stream
         run/test_http
+        run/test_files
         run/test_models
         PIC="$PWD/run/pic" sh test/pic/crash.sh
         PIC="$PWD/run/pic" sh test/pic/tools.sh
