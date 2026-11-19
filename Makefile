@@ -218,6 +218,8 @@ test-pic: test-sse test-decode test-http test-models test-provider build/pic/dev
 	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/tools.sh --no-faults
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/migrate.sh
 	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/migrate.sh
+	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/sessions.sh
+	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/sessions.sh --no-faults
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)

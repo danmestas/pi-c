@@ -28,8 +28,10 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     int step, first = 1;
     if (sqlite3_prepare_v2(
             s->db,
-            "SELECT CASE e.kind"
+            PIC_PATH_CTE "SELECT CASE e.kind"
             " WHEN 'user' THEN json_object('role','user','content',e.body)"
+            " WHEN 'instructions' THEN json_object('role','user','content',"
+            "   '<project_instructions_update>' || char(10) || e.body || char(10) || '</project_instructions_update>')"
             " WHEN 'tool_result' THEN json_object('role','tool','tool_call_id',"
             "   CASE WHEN a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4 THEN f.call_id"
             "   ELSE pic_norm_id(f.call_id,'openai-completions',?2) END,'content',e.body)"
@@ -45,8 +47,8 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
             "               'openai-completions',?2),'type','function','function',json_object('name',"
             "               json_extract(value,'$.name'),'arguments',json_extract(value,'$.arguments') || '')))"
             "             FROM json_each(e.body) WHERE json_extract(value,'$.type')='toolCall') AS calls)) END END"
-            " FROM pic_entry e LEFT JOIN pic_effect f ON f.id=e.effect_id LEFT JOIN pic_entry a ON a.seq=f.entry_seq"
-            " WHERE e.submission_id=?1 ORDER BY e.seq",
+            " FROM pic_entry e JOIN p ON p.seq = e.seq LEFT JOIN pic_effect f ON f.id=e.effect_id"
+            " LEFT JOIN pic_entry a ON a.seq=f.entry_seq ORDER BY e.seq",
             -1, &q, NULL) != SQLITE_OK) {
         (void)snprintf(err, errcap, "sql: %s", sqlite3_errmsg(s->db));
         sqlite3_free(sqlite3_str_finish(out));
@@ -95,7 +97,7 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     return sqlite3_str_finish(out);
 }
 
-static char *build_body(pic_store *s, const state *st, const char *messages) {
+static char *build_body(pic_store *s, const state *st, const char *messages, const char *tools) {
     const pic_compat *c = &st->model.compat;
     sqlite3_stmt *q = NULL;
     char *body = NULL;
@@ -118,7 +120,7 @@ static char *build_body(pic_store *s, const state *st, const char *messages) {
     }
     sqlite3_bind_text(q, 1, st->model.id, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 2, messages, -1, SQLITE_STATIC);
-    sqlite3_bind_text(q, 3, pic_tool_schemas, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, tools, -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 4, c->supports_usage_in_streaming);
     sqlite3_bind_int(q, 5, c->supports_store);
     sqlite3_bind_int(q, 6, reasoning);
@@ -163,7 +165,8 @@ static int chat_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t
     static const char *const extra[] = {"Accept: text/event-stream"};
     decoding d;
     pic_stream_decoder dec = {dec_begin, dec_event, dec_finish, dec_end, &d};
-    char *messages = NULL, *body = NULL, request_id[128], *system_prompt = pic_system_prompt(st->workspace);
+    char *messages = NULL, *body = NULL, request_id[128], *system_prompt = pic_session_text(s, submission, "system_prompt"),
+         *tools = pic_session_text(s, submission, "tools");
     int rc;
     (void)turn;
     *retryable = 0;
@@ -173,9 +176,10 @@ static int chat_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t
     if (system_prompt) {
         messages = build_messages(s, st, submission, system_prompt, err, errcap);
     }
-    body = messages ? build_body(s, st, messages) : NULL;
+    body = messages && tools ? build_body(s, st, messages, tools) : NULL;
     sqlite3_free(messages);
     free(system_prompt);
+    free(tools);
     if (!body) {
         if (!err[0]) {
             (void)snprintf(err, errcap, "could not build the request body");

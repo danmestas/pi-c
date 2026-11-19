@@ -9,7 +9,7 @@
 #include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "4"
+#define PIC_SCHEMA_VERSION "5"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -72,6 +72,8 @@ int pic_transform_register(sqlite3 *db);
 char *pic_neutral_from_anthropic(sqlite3 *db, const char *native);
 /* The system prompt for a workspace, with its project instructions (malloc'd). */
 char *pic_system_prompt(const char *workspace);
+/* Only the project instructions block (malloc'd; empty when there are none). */
+char *pic_project_instructions(const char *workspace);
 
 /* Tools run outside any transaction and return a malloc'd result string.
  * started() durably records that the effect has begun; tools call it exactly
@@ -103,7 +105,23 @@ char *pic_tool_run(const char *workspace, const char *tool, const pic_tool_args 
 extern const char pic_tool_schemas[];
 
 /* Loop. */
-int pic_submit(pic_store *s, const char *request_key, const char *content, int *duplicate);
+/* SESSION: NULL starts a new session, "latest" continues the most recent, else
+ * an id or unique prefix. The session joined is copied to session_out. */
+int pic_submit(pic_store *s, const char *request_key, const char *content, const char *session, int *duplicate,
+               char *session_out, size_t session_cap);
+/* A new session continuing from entry AT (0: the head) of session FROM. */
+int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t cap);
+int pic_sessions(pic_store *s, FILE *out);
+int pic_session_name(pic_store *s, const char *session, const char *name);
+int pic_session_log(pic_store *s, const char *session, FILE *out);
+/* The frozen system prompt or tools ("system_prompt" or "tools") of a
+ * submission's session, as its first generation set them (malloc'd). */
+char *pic_session_text(pic_store *s, int64_t submission, const char *column);
+/* The path of a submission's conversation, for adapters: prefix a query with
+ * PIC_PATH_CTE and join pic_entry e ON p.seq = e.seq; ?1 is the submission. */
+#define PIC_PATH_CTE \
+    "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = (SELECT session_id FROM pic_submission" \
+    " WHERE id = ?1) UNION ALL SELECT x.parent_seq FROM pic_entry x JOIN p ON x.seq = p.seq WHERE x.parent_seq IS NOT NULL) "
 int pic_recover(pic_store *s);
 int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds);
 int pic_cancel(pic_store *s, const char *request_key);

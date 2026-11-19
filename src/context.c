@@ -126,10 +126,55 @@ static void add_dir(text *t, const char *dir, int *any) {
     }
 }
 
+/* The project instructions block for a workspace (resolved path in real),
+ * appended to t; nothing when there are no instruction files. */
+static void project_context(text *t, char *real) {
+    char *home = getenv("HOME");
+    int any = 0;
+    if (home && *home) {
+        char global[PATH_MAX];
+        if (snprintf(global, sizeof global, "%s/.pic/AGENTS.md", home) < (int)sizeof global) {
+            (void)add_file(t, global, &any);
+        }
+    }
+    /* Outermost directory first, the workspace last. */
+    add_dir(t, "/", &any);
+    for (size_t i = 1; real[0] == '/' && real[i]; i++) {
+        if (real[i] == '/') {
+            real[i] = '\0';
+            add_dir(t, real, &any);
+            real[i] = '/';
+        }
+    }
+    if (strcmp(real, "/") != 0) {
+        add_dir(t, real, &any);
+    }
+    if (any) {
+        adds(t, "</project_context>");
+    }
+}
+
+char *pic_project_instructions(const char *workspace) {
+    text t = {NULL, 0, 0, 0};
+    char real[PATH_MAX];
+    if (!realpath(workspace, real)) {
+        (void)snprintf(real, sizeof real, "%s", workspace);
+    }
+    adds(&t, "");
+    project_context(&t, real);
+    if (t.failed) {
+        free(t.buf);
+        return NULL;
+    }
+    return t.buf;
+}
+
 char *pic_system_prompt(const char *workspace) {
     text t = {NULL, 0, 0, 0};
-    char real[PATH_MAX], *home = getenv("HOME");
-    int any = 0;
+    char real[PATH_MAX], *instructions = pic_project_instructions(workspace);
+    if (!instructions) {
+        return NULL;
+    }
     if (!realpath(workspace, real)) {
         (void)snprintf(real, sizeof real, "%s", workspace);
     }
@@ -138,27 +183,11 @@ char *pic_system_prompt(const char *workspace) {
     adds(&t, tools_section);
     adds(&t, "\n\n");
     adds(&t, rules_section);
-    if (home && *home) {
-        char global[PATH_MAX];
-        if (snprintf(global, sizeof global, "%s/.pic/AGENTS.md", home) < (int)sizeof global) {
-            (void)add_file(&t, global, &any);
-        }
+    if (*instructions) {
+        adds(&t, "\n\n");
+        adds(&t, instructions);
     }
-    /* Outermost directory first, the workspace last. */
-    add_dir(&t, "/", &any);
-    for (size_t i = 1; real[0] == '/' && real[i]; i++) {
-        if (real[i] == '/') {
-            real[i] = '\0';
-            add_dir(&t, real, &any);
-            real[i] = '/';
-        }
-    }
-    if (strcmp(real, "/") != 0) {
-        add_dir(&t, real, &any);
-    }
-    if (any) {
-        adds(&t, "</project_context>");
-    }
+    free(instructions);
     adds(&t, "\n\n<cwd>\n");
     adds(&t, real);
     adds(&t, "\n</cwd>");

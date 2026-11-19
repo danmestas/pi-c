@@ -11,10 +11,12 @@
 #include "pic.h"
 
 static int usage(void) {
-    fputs("usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask TEXT\n"
+    fputs("usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask [-c | --session ID] TEXT\n"
           "           run TEXT in the workspace (default: the current directory) and print the answer;\n"
-          "           the journal defaults to WORKSPACE/.pic/journal.sqlite, the key to ANTHROPIC_API_KEY\n"
-          "       pic [options] submit KEY TEXT | cancel KEY\n"
+          "           a new session, or -c to continue the latest, --session to continue that one;\n"
+          "           the journal defaults to WORKSPACE/.pic/journal.sqlite\n"
+          "       pic [options] sessions | log [ID] | name ID NAME | fork ID [--at ENTRY]\n"
+          "       pic [options] submit KEY TEXT [--session ID] | cancel KEY\n"
           "       pic [options] run --script FILE\n"
           "       pic [options] run --provider anthropic [--api-url URL]\n"
           "       pic [options] dump | check | result CALL_ID\n"
@@ -69,18 +71,18 @@ static int model_provider(pic_provider *p, const char *name, const char *url, co
 
 /* submit under a fresh key, run with the model's provider, print the answer. */
 static int ask(pic_store *s, const char *workspace, const char *model, const char *url, int exec_seconds,
-               const char *text) {
-    char key[64];
+               const char *session, const char *text) {
+    char key[64], joined[64] = "";
     pic_provider provider;
     int duplicate = 0, rc;
     struct timespec ts;
     (void)clock_gettime(CLOCK_REALTIME, &ts);
     (void)snprintf(key, sizeof key, "ask-%lld-%09ld-%ld", (long long)ts.tv_sec, ts.tv_nsec, (long)getpid());
     memset(&provider, 0, sizeof provider);
-    if (pic_submit(s, key, text, &duplicate) != 0) {
+    if (pic_submit(s, key, text, session, &duplicate, joined, sizeof joined) != 0) {
         return -1;
     }
-    fprintf(stderr, "pic: %s (pic cancel %s to stop it)\n", key, key);
+    fprintf(stderr, "pic: session %s, request %s (pic cancel %s to stop it)\n", joined, key, key);
     if (model_provider(&provider, model, url, workspace, s->err, sizeof s->err) != 0) {
         if (provider.free) {
             provider.free(&provider);
@@ -152,12 +154,30 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (strcmp(argv[i], "ask") == 0 && argc - i == 2) {
-        rc = ask(&s, workspace, model, NULL, exec_seconds, argv[i + 1]);
-    } else if (strcmp(argv[i], "submit") == 0 && argc - i == 3) {
+        rc = ask(&s, workspace, model, NULL, exec_seconds, NULL, argv[i + 1]);
+    } else if (strcmp(argv[i], "ask") == 0 && argc - i == 3 && strcmp(argv[i + 1], "-c") == 0) {
+        rc = ask(&s, workspace, model, NULL, exec_seconds, "latest", argv[i + 2]);
+    } else if (strcmp(argv[i], "ask") == 0 && argc - i == 4 && strcmp(argv[i + 1], "--session") == 0) {
+        rc = ask(&s, workspace, model, NULL, exec_seconds, argv[i + 2], argv[i + 3]);
+    } else if (strcmp(argv[i], "submit") == 0 && (argc - i == 3 || (argc - i == 5 && strcmp(argv[i + 3], "--session") == 0))) {
         int duplicate = 0;
-        rc = pic_submit(&s, argv[i + 1], argv[i + 2], &duplicate);
+        char joined[64];
+        rc = pic_submit(&s, argv[i + 1], argv[i + 2], argc - i == 5 ? argv[i + 4] : NULL, &duplicate, joined,
+                        sizeof joined);
         if (rc == 0) {
             puts(duplicate ? "duplicate: already admitted" : "admitted");
+        }
+    } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 1) {
+        rc = pic_sessions(&s, stdout);
+    } else if (strcmp(argv[i], "log") == 0 && argc - i <= 2) {
+        rc = pic_session_log(&s, argc - i == 2 ? argv[i + 1] : "latest", stdout);
+    } else if (strcmp(argv[i], "name") == 0 && argc - i == 3) {
+        rc = pic_session_name(&s, argv[i + 1], argv[i + 2]);
+    } else if (strcmp(argv[i], "fork") == 0 && (argc - i == 2 || (argc - i == 4 && strcmp(argv[i + 2], "--at") == 0))) {
+        char made[64];
+        rc = pic_fork(&s, argv[i + 1], argc - i == 4 ? strtoll(argv[i + 3], NULL, 10) : 0, made, sizeof made);
+        if (rc == 0) {
+            puts(made);
         }
     } else if (strcmp(argv[i], "cancel") == 0 && argc - i == 2) {
         rc = pic_cancel(&s, argv[i + 1]);

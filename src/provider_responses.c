@@ -46,7 +46,10 @@ static char *build_input(pic_store *s, const state *st, int64_t submission, cons
     int step, first = 1;
     if (sqlite3_prepare_v2(
             s->db,
-            "SELECT CASE e.kind WHEN 'user' THEN 0 WHEN 'tool_result' THEN 0 ELSE 1 END, CASE e.kind"
+            PIC_PATH_CTE "SELECT CASE e.kind WHEN 'user' THEN 0 WHEN 'tool_result' THEN 0 WHEN 'instructions' THEN 0 ELSE 1 END,"
+            " CASE e.kind"
+            " WHEN 'instructions' THEN json_object('role',?5,'content',"
+            "   '<project_instructions_update>' || char(10) || e.body || char(10) || '</project_instructions_update>')"
             " WHEN 'user' THEN json_object('role','user','content',json_array(json_object('type','input_text','text',e.body)))"
             " WHEN 'tool_result' THEN json_object('type','function_call_output','call_id',"
             "   CASE WHEN a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4"
@@ -62,8 +65,8 @@ static char *build_input(pic_store *s, const state *st, int64_t submission, cons
             "       pic_norm_id(json_extract(value,'$.id'),'openai-responses',?2),'name',json_extract(value,'$.name'),"
             "       'arguments',json_extract(value,'$.arguments') || '')"
             "     FROM json_each(e.body) WHERE json_extract(value,'$.type')='toolCall' ORDER BY o)) END END"
-            " FROM pic_entry e LEFT JOIN pic_effect f ON f.id=e.effect_id LEFT JOIN pic_entry a ON a.seq=f.entry_seq"
-            " WHERE e.submission_id=?1 ORDER BY e.seq",
+            " FROM pic_entry e JOIN p ON p.seq = e.seq LEFT JOIN pic_effect f ON f.id=e.effect_id"
+            " LEFT JOIN pic_entry a ON a.seq=f.entry_seq ORDER BY e.seq",
             -1, &q, NULL) != SQLITE_OK) {
         (void)snprintf(err, errcap, "sql: %s", sqlite3_errmsg(s->db));
         sqlite3_free(sqlite3_str_finish(out));
@@ -73,6 +76,8 @@ static char *build_input(pic_store *s, const state *st, int64_t submission, cons
     sqlite3_bind_text(q, 2, st->model.provider, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 3, pic_api_name(st->model.api), -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 4, st->model.id, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 5, st->model.reasoning && st->model.compat.supports_developer_role ? "developer" : "system", -1,
+                      SQLITE_STATIC);
     sqlite3_str_appendall(out, "[");
     {
         sqlite3_stmt *sp = NULL;
@@ -111,7 +116,7 @@ static char *build_input(pic_store *s, const state *st, int64_t submission, cons
     return sqlite3_str_finish(out);
 }
 
-static char *build_body(pic_store *s, const state *st, const char *input) {
+static char *build_body(pic_store *s, const state *st, const char *input, const char *tools) {
     sqlite3_stmt *q = NULL;
     char *body = NULL;
     if (sqlite3_prepare_v2(
@@ -127,7 +132,7 @@ static char *build_body(pic_store *s, const state *st, const char *input) {
     }
     sqlite3_bind_text(q, 1, st->model.id, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 2, input, -1, SQLITE_STATIC);
-    sqlite3_bind_text(q, 3, pic_tool_schemas, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, tools, -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 4, st->model.reasoning);
     sqlite3_bind_text(q, 5, REASONING_EFFORT, -1, SQLITE_STATIC);
     if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
@@ -168,7 +173,8 @@ static int responses_reply(pic_provider *p, pic_store *s, int64_t submission, in
     static const char *const extra[] = {"Accept: text/event-stream"};
     decoding d;
     pic_stream_decoder dec = {dec_begin, dec_event, dec_finish, dec_end, &d};
-    char *input = NULL, *body = NULL, request_id[128], *system_prompt = pic_system_prompt(st->workspace);
+    char *input = NULL, *body = NULL, request_id[128], *system_prompt = pic_session_text(s, submission, "system_prompt"),
+         *tools = pic_session_text(s, submission, "tools");
     int rc;
     (void)turn;
     *retryable = 0;
@@ -178,9 +184,10 @@ static int responses_reply(pic_provider *p, pic_store *s, int64_t submission, in
     if (system_prompt) {
         input = build_input(s, st, submission, system_prompt, err, errcap);
     }
-    body = input ? build_body(s, st, input) : NULL;
+    body = input && tools ? build_body(s, st, input, tools) : NULL;
     sqlite3_free(input);
     free(system_prompt);
+    free(tools);
     if (!body) {
         if (!err[0]) {
             (void)snprintf(err, errcap, "could not build the request body");

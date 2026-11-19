@@ -26,8 +26,10 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     int in_results = 0, first = 1, step;
     if (sqlite3_prepare_v2(
             s->db,
-            "SELECT e.kind, CASE e.kind"
+            PIC_PATH_CTE "SELECT e.kind, CASE e.kind"
             " WHEN 'user' THEN json_object('role','user','content',e.body)"
+            " WHEN 'instructions' THEN json_object('type','text','text',"
+            "   '<project_instructions_update>' || char(10) || e.body || char(10) || '</project_instructions_update>')"
             " WHEN 'tool_result' THEN json_object('type','tool_result','tool_use_id',"
             "   CASE WHEN a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4 THEN f.call_id"
             "   ELSE pic_norm_id(f.call_id,'anthropic-messages',?2) END,"
@@ -41,8 +43,8 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
             "         pic_norm_id(json_extract(value,'$.id'),'anthropic-messages',?2),"
             "         'name',json_extract(value,'$.name'),'input',json(json_extract(value,'$.arguments')))"
             "       END AS y FROM json_each(e.body) ORDER BY key) WHERE y IS NOT NULL))) END END"
-            " FROM pic_entry e LEFT JOIN pic_effect f ON f.id=e.effect_id LEFT JOIN pic_entry a ON a.seq=f.entry_seq"
-            " WHERE e.submission_id=?1 ORDER BY e.seq",
+            " FROM pic_entry e JOIN p ON p.seq = e.seq LEFT JOIN pic_effect f ON f.id=e.effect_id"
+            " LEFT JOIN pic_entry a ON a.seq=f.entry_seq ORDER BY e.seq",
             -1, &q, NULL) != SQLITE_OK) {
         (void)snprintf(err, errcap, "sql: %s", sqlite3_errmsg(s->db));
         sqlite3_free(sqlite3_str_finish(out));
@@ -54,7 +56,9 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     sqlite3_bind_text(q, 4, st->model.id, -1, SQLITE_STATIC);
     sqlite3_str_appendall(out, "[");
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {
-        int result = strcmp((const char *)sqlite3_column_text(q, 0), "tool_result") == 0;
+        /* Tool results and instruction updates are blocks of one user message. */
+        const char *kind = (const char *)sqlite3_column_text(q, 0);
+        int result = strcmp(kind, "tool_result") == 0 || strcmp(kind, "instructions") == 0;
         const char *item = (const char *)sqlite3_column_text(q, 1);
         /* A foreign turn with nothing this API can take (only thinking) is
          * left out; the API refuses an empty assistant message. */
@@ -90,10 +94,13 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     return sqlite3_str_finish(out);
 }
 
-static char *build_body(pic_store *s, const state *st, const char *messages) {
+static char *build_body(pic_store *s, const state *st, int64_t submission, const char *messages) {
     sqlite3_stmt *q = NULL;
-    char *body = NULL, *system_prompt = pic_system_prompt(st->workspace);
-    if (!system_prompt) {
+    char *body = NULL, *system_prompt = pic_session_text(s, submission, "system_prompt"),
+         *tools = pic_session_text(s, submission, "tools");
+    if (!system_prompt || !tools) {
+        free(system_prompt);
+        free(tools);
         return NULL;
     }
     if (sqlite3_prepare_v2(s->db,
@@ -101,18 +108,20 @@ static char *build_body(pic_store *s, const state *st, const char *messages) {
                            "'tools',json(?4),'messages',json(?5))",
                            -1, &q, NULL) != SQLITE_OK) {
         free(system_prompt);
+        free(tools);
         return NULL;
     }
     sqlite3_bind_text(q, 1, st->model.id, -1, SQLITE_STATIC);
     sqlite3_bind_int64(q, 2, st->model.max_tokens < MAX_TOKENS ? st->model.max_tokens : MAX_TOKENS);
     sqlite3_bind_text(q, 3, system_prompt, -1, SQLITE_STATIC);
-    sqlite3_bind_text(q, 4, pic_tool_schemas, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 4, tools, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 5, messages, -1, SQLITE_STATIC);
     if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
         body = pic_strdup((const char *)sqlite3_column_text(q, 0));
     }
     sqlite3_finalize(q);
     free(system_prompt);
+    free(tools);
     return body;
 }
 
@@ -168,7 +177,7 @@ static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, in
     memset(&d, 0, sizeof d);
     d.db = s->db;
     messages = build_messages(s, st, submission, err, errcap);
-    body = messages ? build_body(s, st, messages) : NULL;
+    body = messages ? build_body(s, st, submission, messages) : NULL;
     sqlite3_free(messages);
     if (!body) {
         if (!err[0]) {
