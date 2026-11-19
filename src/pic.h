@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "events.h"
 #include "models.h"
 #include "sqlite3.h"
 
@@ -17,7 +18,7 @@
 typedef struct pic_store {
     sqlite3 *db;
     int lock_fd;
-    FILE *progress; /* when set, each tool call is announced here as it starts */
+    struct pic_events *events; /* live events while running (events.h), or NULL */
     char err[PIC_ERR_CAP];
 } pic_store;
 

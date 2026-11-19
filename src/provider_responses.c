@@ -147,6 +147,7 @@ static char *build_body(pic_store *s, const state *st, const char *input, const 
 typedef struct {
     sqlite3 *db;
     pic_responses dec;
+    pic_store *stream; /* replies only: deltas go to its events */
 } decoding;
 
 static int dec_begin(void *ctx) {
@@ -155,6 +156,22 @@ static int dec_begin(void *ctx) {
 }
 
 static int dec_event(void *ctx, const char *event, const char *data, size_t len) {
+    decoding *d = ctx;
+    /* Text and reasoning deltas, for live events; the reply is built from
+     * whole output items. */
+    if (d->stream && d->stream->events && event &&
+        (strcmp(event, "response.output_text.delta") == 0 || strcmp(event, "response.reasoning_summary_text.delta") == 0 ||
+         strcmp(event, "response.reasoning_text.delta") == 0)) {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(d->db, "SELECT json_extract(?1, '$.delta') WHERE json_valid(?1)", -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, data, (int)len, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) == SQLITE_TEXT) {
+                pic_ev_delta(d->stream, strcmp(event, "response.output_text.delta") != 0,
+                             (const char *)sqlite3_column_text(q, 0), (size_t)sqlite3_column_bytes(q, 0));
+            }
+            sqlite3_finalize(q);
+        }
+    }
     return pic_responses_event(&((decoding *)ctx)->dec, event, data, len);
 }
 
@@ -183,6 +200,7 @@ static int responses_reply(pic_provider *p, pic_store *s, int64_t submission, in
     memset(out, 0, sizeof *out);
     memset(&d, 0, sizeof d);
     d.db = s->db;
+    d.stream = s;
     if (system_prompt) {
         input = build_input(s, st, submission, system_prompt, err, errcap);
     }

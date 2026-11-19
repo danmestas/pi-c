@@ -252,6 +252,9 @@ static int chunk(pic_chat *c, const char *data, size_t len) {
                 (void)snprintf(c->reasoning_field, sizeof c->reasoning_field, "%s", names[i]);
             }
             rc = add(c, &c->reasoning, r, (size_t)sqlite3_column_bytes(q, 3 + i));
+            if (rc == 0 && c->on_delta) {
+                c->on_delta(c->delta_ctx, 1, r, (size_t)sqlite3_column_bytes(q, 3 + i));
+            }
             break;
         }
     }
@@ -278,6 +281,9 @@ static int chunk(pic_chat *c, const char *data, size_t len) {
     }
     if (details && (rc = each(c, details, detail)) != 0) {
         goto done;
+    }
+    if (text && c->on_delta) {
+        c->on_delta(c->delta_ctx, 0, text, strlen(text));
     }
     if (text && (rc = add(c, &c->text, text, strlen(text))) != 0) {
         goto done;

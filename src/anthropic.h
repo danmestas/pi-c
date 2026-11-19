@@ -37,6 +37,9 @@ typedef struct {
     int extra_is_input; /* the open block received input_json_delta */
     pic_buf content;   /* "[" block "," block ... */
     size_t total;      /* bytes buffered for this message */
+    /* Optional: each text or thinking delta as it arrives (set after init). */
+    void (*on_delta)(void *ctx, int thinking, const char *text, size_t len);
+    void *delta_ctx;
     pic_message msg;
     char err[256];
 } pic_anthropic;

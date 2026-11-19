@@ -237,6 +237,9 @@ static int block_delta(pic_anthropic *d, const char *data, size_t len) {
     if (need(d, data, len, field, &piece) != 0) {
         return -1;
     }
+    if (d->on_delta && into == &d->text) {
+        d->on_delta(d->delta_ctx, strcmp(d->block_type, "thinking") == 0, piece, strlen(piece));
+    }
     rc = buf_add(d, into, piece, strlen(piece));
     free(piece);
     return rc;

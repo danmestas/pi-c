@@ -12,6 +12,10 @@
 
 /* --context-window: replaces the model's window for automatic compaction (-1: keep). */
 static long context_window = -1;
+/* --json: Pi-style events on stdout; --stream: stream reply text even when
+ * stdout is not a terminal. */
+static int json_events, force_stream;
+static pic_events events;
 
 static int usage(void) {
     fputs("usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask [-c | --session ID] TEXT\n"
@@ -26,6 +30,7 @@ static int usage(void) {
           "       pic [options] run --provider anthropic [--api-url URL]\n"
           "       pic [options] dump | check | result CALL_ID\n"
           "options: --workspace DIR  --db PATH  --model MODEL  --exec-timeout SECONDS (bash default, 600)\n"
+          "         --json (events on stdout, as Pi's JSON mode)  --stream (stream the reply even when piped)\n"
           "         --context-window TOKENS (compact past this minus 16384; default: the model's, 0 never)\n",
           stderr);
     return 2;
@@ -95,13 +100,15 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
         }
         return -1;
     }
-    s->progress = stderr;
+    pic_events_init(&events, stdout, stderr, json_events, !json_events && (force_stream || isatty(STDOUT_FILENO)));
+    s->events = &events;
     if (context_window >= 0) {
         provider.context_window = context_window;
     }
     rc = pic_run(s, workspace, &provider, exec_seconds);
     provider.free(&provider);
-    if (rc == 0) {
+    /* Streamed or sent as events already; otherwise the answer now. */
+    if (rc == 0 && !json_events && !events.streamed) {
         char *answer = pic_answer_text(s, key);
         puts(answer && *answer ? answer : "(no text in the answer)");
         free(answer);
@@ -116,7 +123,16 @@ int main(int argc, char **argv) {
     struct stat st;
     pic_store s;
     int i = 1, rc = 0;
+    while (i < argc && (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0)) {
+        *(strcmp(argv[i], "--json") == 0 ? &json_events : &force_stream) = 1;
+        i++;
+    }
     while (i + 1 < argc && strncmp(argv[i], "--", 2) == 0) {
+        if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0) {
+            *(strcmp(argv[i], "--json") == 0 ? &json_events : &force_stream) = 1;
+            i++;
+            continue;
+        }
         if (strcmp(argv[i], "--db") == 0) {
             db = argv[i + 1];
         } else if (strcmp(argv[i], "--workspace") == 0) {
@@ -247,6 +263,10 @@ int main(int argc, char **argv) {
         if (rc == 0) {
             if (context_window >= 0) {
                 provider.context_window = context_window;
+            }
+            if (json_events || force_stream) {
+                pic_events_init(&events, stdout, stderr, json_events, !json_events);
+                s.events = &events;
             }
             rc = pic_run(&s, workspace, &provider, exec_seconds);
         }
