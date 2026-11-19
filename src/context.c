@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "input.h"
 #include "pic.h"
 
 #define INSTRUCTIONS_CAP (256u * 1024u) /* bytes kept from one instructions file */
@@ -74,12 +75,17 @@ static void adds(text *t, const char *s) { add(t, s, strlen(s)); }
 
 /* Appends one instructions block if path is a readable regular file. */
 static int add_file(text *t, const char *path, int *any) {
-    struct stat st;
-    char buf[8192];
-    size_t kept = 0;
-    int fd;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || (fd = open(path, O_RDONLY | O_CLOEXEC)) < 0) {
+    size_t len = 0;
+    int cut = 0;
+    char *buf = pic_input_read(path, INSTRUCTIONS_CAP + 3, PIC_INPUT_TRUNCATE, &len, &cut), *body;
+    if (!buf) {
         return 0;
+    }
+    body = len >= 3 && memcmp(buf, "\xEF\xBB\xBF", 3) == 0 ? buf + 3 : buf; /* drop a byte-order mark */
+    len -= (size_t)(body - buf);
+    if (len > INSTRUCTIONS_CAP) {
+        len = INSTRUCTIONS_CAP;
+        cut = 1;
     }
     if (!*any) {
         adds(t, "<project_context>\nProject-specific instructions and guidelines:\n");
@@ -88,27 +94,11 @@ static int add_file(text *t, const char *path, int *any) {
     adds(t, "\n<project_instructions path=\"");
     adds(t, path);
     adds(t, "\">\n");
-    for (int first = 1;; first = 0) {
-        ssize_t n = read(fd, buf, sizeof buf);
-        size_t off = 0;
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            break;
-        }
-        if (first && n >= 3 && memcmp(buf, "\xEF\xBB\xBF", 3) == 0) {
-            off = 3; /* drop a byte-order mark */
-        }
-        if (kept + (size_t)n - off > INSTRUCTIONS_CAP) {
-            add(t, buf + off, INSTRUCTIONS_CAP - kept);
-            adds(t, "\n[pic: instructions truncated at 256KB]");
-            break;
-        }
-        add(t, buf + off, (size_t)n - off);
-        kept += (size_t)n - off;
+    add(t, body, len);
+    if (cut) {
+        adds(t, "\n[pic: instructions truncated at 256KB]");
     }
-    close(fd);
+    free(buf);
     adds(t, "\n</project_instructions>\n");
     return 1;
 }

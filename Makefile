@@ -80,11 +80,11 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/compact.c src/events.c src/export_pi.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c \
+PIC_SRC := src/store.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/compact.c src/events.c src/export_pi.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/http.c src/net.c src/cred.c \
 	src/models.c src/transform.c src/main.c
-PIC_HDR := src/pic.h src/userdb.h src/sqlar.h src/compact.h src/events.h src/catalog.h src/models.h src/tui/fuzzy.h src/tui/tui.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/sse.h src/anthropic.h src/openai_chat.h src/openai_responses.h src/provider_http.h src/http.h \
+PIC_HDR := src/pic.h src/input.h src/ca_bundle.inc src/userdb.h src/sqlar.h src/compact.h src/events.h src/catalog.h src/models.h src/tui/fuzzy.h src/tui/tui.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/sse.h src/anthropic.h src/openai_chat.h src/openai_responses.h src/provider_http.h src/http.h \
 	src/net.h src/cred.h \
 	src/models.h
 PIC_VENDOR := vendor/libfossil
@@ -143,7 +143,7 @@ build/pic/release/vendor/libbearssl.a: $(PIC_BR_REL)
 build/pic/dev/vendor/libbearssl.a: $(PIC_BR_DEV)
 	ar rcs $@ $^
 
-PIC_NET := src/net.c src/http.c
+PIC_NET := src/net.c src/input.c src/http.c
 PIC_NET_INC := -isystem vendor/bearssl/inc
 
 build/pic/dev/test_http: test/pic/test_http.c $(PIC_NET) src/http.h src/net.h build/pic/dev/vendor/libbearssl.a
@@ -187,7 +187,7 @@ test-http: build/pic/dev/test_http
 
 build/pic/dev/test_models: test/pic/test_models.c src/models.c src/models.h src/userdb.c src/sqlar.c src/catalog.c src/catalog.h src/model_catalog.inc $(PIC_DEV_V)
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) -o $@ test/pic/test_models.c src/models.c src/catalog.c src/userdb.c src/sqlar.c $(PIC_DEV_V) $(PIC_LIBS)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) -o $@ test/pic/test_models.c src/models.c src/input.c src/catalog.c src/userdb.c src/sqlar.c $(PIC_DEV_V) $(PIC_LIBS)
 
 test-models: build/pic/dev/test_models
 	build/pic/dev/test_models
