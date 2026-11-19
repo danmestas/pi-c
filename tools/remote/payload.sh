@@ -14,7 +14,7 @@ failed() {
     [ "$status" -eq 0 ] || printf 'FAIL\n' > result.txt
     # pic mode's objects and binaries are large and reproducible; the logs are
     # the evidence, pass or fail.
-    [ "$mode" != pic ] || rm -rf run/obj run/pic run/test_sse run/test_tui run/decode_stream run/test_http run/test_models run/fake_server
+    [ "$mode" != pic ] || rm -rf run/obj run/pic run/test_sse run/test_tui run/test_highlight run/decode_stream run/test_http run/test_models run/fake_server
 }
 trap failed EXIT
 case "$mode" in
@@ -80,6 +80,7 @@ case "$mode" in
             src/main.c run/obj/*.o -lm -lpthread
         # shellcheck disable=SC2086
         "$compiler" $warn -Isrc -o run/test_sse test/pic/test_sse.c src/sse.c
+        "$compiler" $warn -Isrc -o run/test_highlight test/tui/test_highlight.c src/tui/highlight.c src/tui/width.c
         "$compiler" $warn -Isrc -o run/test_tui test/tui/test_tui.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/view.c
         # shellcheck disable=SC2086
         "$compiler" $warn $inc -o run/decode_stream test/pic/decode_stream.c src/anthropic.c src/openai_chat.c \
@@ -102,6 +103,7 @@ case "$mode" in
         printf 'built pic and its tests\n'
         run/test_sse
         run/test_tui
+        run/test_highlight
         sh test/pic/decode.sh run/decode_stream
         run/test_http
         run/test_files
