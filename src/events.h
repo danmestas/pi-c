@@ -29,14 +29,18 @@ typedef struct pic_events {
 void pic_events_init(pic_events *e, FILE *out, FILE *notes, int json, int stream);
 
 struct pic_store;
-void pic_ev_agent_start(struct pic_store *s, const char *request_key, const char *text);
+/* conversation, model ("provider/model") and context_window (tokens, 0
+ * unknown) are pic's additions to Pi's event, for clients. */
+void pic_ev_agent_start(struct pic_store *s, const char *request_key, const char *text, const char *conversation,
+                        const char *model, long context_window);
 void pic_ev_agent_end(struct pic_store *s, const char *request_key, const char *status, const char *error);
 void pic_ev_turn_start(struct pic_store *s);
 /* A reply's text or thinking as it streams (decoders call it). */
 void pic_ev_delta(void *store, int thinking, const char *text, size_t len);
-/* The reply as journaled: neutral content (JSON), Pi stop reason, origin. */
+/* The reply as journaled: neutral content (JSON), Pi stop reason, origin. usage is
+ * Pi's usage object (JSON) or NULL. */
 void pic_ev_message_end(struct pic_store *s, const char *neutral, const char *stop_reason, const char *provider,
-                        const char *api, const char *model);
+                        const char *api, const char *model, const char *usage);
 /* A provider request failed; attempt is the one that failed (1-based). */
 void pic_ev_message_error(struct pic_store *s, const char *error, int attempt, int max_attempts, int will_retry);
 void pic_ev_tool_start(struct pic_store *s, const char *call_id, const char *tool, const char *args_json,

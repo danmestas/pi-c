@@ -189,6 +189,7 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
 
 int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *url, const char *workspace,
                            char *err, size_t errcap) {
+    (void)snprintf(p->model, sizeof p->model, "%s/%s", model->provider, model->id);
     switch (model->api) {
     case PIC_API_ANTHROPIC:
         return pic_provider_anthropic_new(p, model, url, workspace, err, errcap);

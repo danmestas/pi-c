@@ -1,0 +1,20 @@
+/* pic's terminal UI (app.c): plain pic in a terminal. Each request runs as a
+ * child `pic --json ask` process and is known only through its JSON events;
+ * the journal stays the record, so a UI fault cannot touch a run. */
+#ifndef PIC_TUI_H
+#define PIC_TUI_H
+
+typedef struct {
+    const char *self;      /* this executable, for the child processes */
+    const char *db;        /* journal path */
+    const char *workspace;
+    const char *model;     /* provider/model */
+    int exec_seconds;
+    long context_window;   /* -1: the model's */
+    const char *resume;    /* NULL: a new conversation; "latest" or an id */
+} pic_tui_options;
+
+/* Runs until the person quits; 0, or 1 when the terminal could not be used. */
+int pic_tui_main(const pic_tui_options *o);
+
+#endif

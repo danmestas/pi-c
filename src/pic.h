@@ -62,6 +62,7 @@ typedef struct pic_provider {
     void (*free)(struct pic_provider *p);
     void *state;
     long context_window; /* tokens; 0 means never compact automatically */
+    char model[160]; /* "provider/model", for clients (events); "" when unknown */
 } pic_provider;
 
 /* Scripted provider: turn N of a submission is line N+1 of the script. */
@@ -118,6 +119,8 @@ int pic_submit(pic_store *s, const char *request_key, const char *content, const
 /* A new session continuing from entry AT (0: the head) of session FROM. */
 int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t cap);
 int pic_sessions(pic_store *s, FILE *out);
+int pic_sessions_json(pic_store *s, FILE *out);
+int pic_session_log_json(pic_store *s, const char *session, FILE *out);
 int pic_session_name(pic_store *s, const char *session, const char *name);
 /* A conversation id from an id, a unique prefix or "latest". */
 int pic_session_resolve(pic_store *s, const char *session, char *out, size_t cap);

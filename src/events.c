@@ -63,7 +63,8 @@ static void turn_end(pic_events *e) {
     e->turn_open = 0;
 }
 
-void pic_ev_agent_start(pic_store *s, const char *request_key, const char *text) {
+void pic_ev_agent_start(pic_store *s, const char *request_key, const char *text, const char *conversation,
+                        const char *model, long context_window) {
     pic_events *e = s->events;
     if (!e) {
         return;
@@ -74,7 +75,11 @@ void pic_ev_agent_start(pic_store *s, const char *request_key, const char *text)
     }
     fputs("{\"type\":\"agent_start\",\"request\":", e->out);
     js(e->out, request_key);
-    fputc('}', e->out);
+    fputs(",\"conversation\":", e->out);
+    js(e->out, conversation);
+    fputs(",\"model\":", e->out);
+    js(e->out, model);
+    fprintf(e->out, ",\"contextWindow\":%ld}", context_window);
     line_end(e);
     for (int i = 0; i < 2; i++) {
         fputs(i ? "{\"type\":\"message_end\"" : "{\"type\":\"message_start\"", e->out);
@@ -159,7 +164,7 @@ void pic_ev_delta(void *store, int thinking, const char *text, size_t len) {
 }
 
 void pic_ev_message_end(pic_store *s, const char *neutral, const char *stop_reason, const char *provider,
-                        const char *api, const char *model) {
+                        const char *api, const char *model, const char *usage) {
     pic_events *e = s->events;
     if (!e) {
         return;
@@ -177,6 +182,10 @@ void pic_ev_message_end(pic_store *s, const char *neutral, const char *stop_reas
         js(e->out, api);
         fputs(",\"model\":", e->out);
         js(e->out, model);
+        if (usage && *usage) {
+            fputs(",\"usage\":", e->out);
+            fputs(usage, e->out);
+        }
         fputs("}}", e->out);
         line_end(e);
     }
