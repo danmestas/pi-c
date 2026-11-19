@@ -10,6 +10,7 @@
 
 #include "libfossil.h"
 #include "pic.h"
+#include "sqlar.h"
 
 /* Application tables and Fossil repositories share this file; libfossil
  * requires foreign_keys OFF, so pic_check() enforces references by hand. */
@@ -73,6 +74,8 @@ static const char schema_sql[] =
     "  UNIQUE(entry_seq, ordinal));"
     /* One row per provider request. A request costs money but changes nothing
      * outside pic, so an interrupted one is failed and asked again. */
+    /* The full output of a truncated bash result, by effect; sqlar rule. */
+    "CREATE TABLE IF NOT EXISTS pic_output(effect_id INTEGER PRIMARY KEY, sz INTEGER NOT NULL, data BLOB NOT NULL);"
     "CREATE TABLE IF NOT EXISTS pic_generation("
     "  id INTEGER PRIMARY KEY,"
     "  submission_id INTEGER NOT NULL,"
@@ -316,6 +319,9 @@ int pic_open(pic_store *s, const char *db_path) {
         int rc = fail(s, "libfossil extension: %s", msg ? msg : "failed");
         sqlite3_free(msg);
         return rc;
+    }
+    if (pic_sqlar_register(s->db) != 0) {
+        return fail(s, "cannot register sqlar functions: %s", sqlite3_errmsg(s->db));
     }
     if (pic_transform_register(s->db) != 0) {
         return fail(s, "cannot register pic_norm_id: %s", sqlite3_errmsg(s->db));

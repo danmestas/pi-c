@@ -406,16 +406,63 @@ static int commit_started(void *p, const char *plan, size_t plan_len) {
     return 0;
 }
 
+/* A journaled bash output by name, for read; only this journal's effects. */
+static char *fetch_output(void *p, const char *name, size_t *len) {
+    started_ctx *c = p;
+    sqlite3_stmt *q = NULL;
+    char *end, *out = NULL;
+    long long id;
+    if (strncmp(name, "pic:output/", 11) != 0 || name[11] < '0' || name[11] > '9') {
+        return NULL;
+    }
+    id = strtoll(name + 11, &end, 10);
+    if (*end || sqlite3_prepare_v2(c->s->db, "SELECT sqlar_uncompress(data, sz) FROM pic_output WHERE effect_id=?", -1,
+                                   &q, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    sqlite3_bind_int64(q, 1, id);
+    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) == SQLITE_BLOB) {
+        size_t n = (size_t)sqlite3_column_bytes(q, 0);
+        if ((out = malloc(n + 1))) {
+            memcpy(out, sqlite3_column_blob(q, 0), n);
+            out[n] = '\0';
+            *len = n;
+        }
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
+/* Stores a command's full output in the effect's result transaction. */
+static int store_output(pic_store *s, sqlite3_int64 effect, const pic_tool_output *o) {
+    sqlite3_stmt *q = NULL;
+    int step;
+    if (sqlite3_prepare_v2(s->db,
+                           "INSERT INTO pic_output(effect_id, sz, data) VALUES(?1, length(?2), sqlar_compress(?2))", -1,
+                           &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, effect);
+    sqlite3_bind_blob64(q, 2, o->data, (sqlite3_uint64)o->len, SQLITE_STATIC);
+    step = sqlite3_step(q);
+    sqlite3_finalize(q);
+    return step == SQLITE_DONE ? 0 : sql_fail(s);
+}
+
 static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 effect,
                       sqlite3_int64 submission, const char *tool, const pic_tool_args *args, const char *plan,
                       size_t plan_len, const char *call_id, const char *input) {
     started_ctx ctx = {s, effect, 0};
-    pic_tool_hooks hooks = {exec_seconds, commit_started, &ctx, plan, plan_len};
+    pic_tool_output output = {NULL, 0};
+    char name[48];
+    pic_tool_hooks hooks = {exec_seconds, commit_started, &ctx, plan, plan_len, name, &output, fetch_output};
     int is_error = 0, failed;
     char *result;
+    (void)snprintf(name, sizeof name, "pic:output/%lld", (long long)effect);
     pic_ev_tool_start(s, call_id, tool, input, args->command ? args->command : args->path);
     result = pic_tool_run(workspace, tool, args, &hooks, &is_error);
     if (!result) {
+        free(output.data);
         if (ctx.started) {
             (void)snprintf(s->err, sizeof s->err, "lost the result of %s; recovery will settle it", tool);
         } else if (!s->err[0]) {
@@ -428,7 +475,8 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
              run_stmt(s, "UPDATE pic_effect SET state='done', result=?, is_error=? WHERE id=? AND state='started'",
                       "tii", result, (sqlite3_int64)is_error, effect) != 0 ||
              sqlite3_changes(s->db) != 1 || append_result(s, submission, result, effect) != 0 ||
-             pic_commit(s) != 0;
+             (output.data && store_output(s, effect, &output) != 0) || pic_commit(s) != 0;
+    free(output.data);
     if (!failed) {
         pic_ev_tool_end(s, call_id, tool, result, is_error);
     }
