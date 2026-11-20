@@ -12,6 +12,7 @@
  * "interrupted" and a running command is aborted. */
 extern volatile sig_atomic_t pic_interrupted;
 
+
 /* A second descriptor pic watches whenever it waits (the --commands lines on
  * stdin), and what runs when it is readable; -1 when there is none. Waits
  * happen outside any transaction, so pic_side_ready may journal. */

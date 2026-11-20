@@ -150,6 +150,8 @@ static int migrate(sqlite3 *db) {
     return 0;
 }
 
+int pic_userdb_path(char *out, size_t cap) { return home_path("pic.sqlite", out, cap); }
+
 /* SQLite's own busy handler backs off up to 100 ms per sleep, so a waiter
  * that started late can win the lock first. This one polls every 1-2 ms
  * (fixed plus jitter, so waiters do not move in step) until a 5 s deadline

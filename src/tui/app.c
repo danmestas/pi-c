@@ -23,8 +23,10 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
+#include "hooks.h"
 #include "models.h"
 #include "pic.h"
 #include "platform.h"
@@ -225,14 +227,22 @@ static void on_winch(int sig) {
     }
 }
 
+/* With hooks configured: `pic hooks end other` with this interface's
+ * PIC_HOOK_OWNER, made ready at start so on_stop runs it with
+ * async-signal-safe calls alone. */
+static pic_host_exec stop_exec;
+
 /* Terminated, hung up or crashed: the terminal is put back, and a running
  * request is cancelled (pic finishes the cancel on its own; it ignores a
- * reader that went away). */
+ * reader that went away). With hooks, a detached process ends the
+ * conversations (SessionEnd) once that request has let the journal go. */
 static void on_stop(int sig) {
-    if (child_pid > 0) {
-        (void)kill(child_pid, SIGINT);
+    pid_t run = child_pid;
+    if (run > 0) {
+        (void)kill(run, SIGINT);
     }
     tui_term_restore();
+    pic_host_exec_start(&stop_exec, run);
     (void)signal(sig, SIG_DFL);
     (void)raise(sig);
 }
@@ -631,6 +641,11 @@ static void draw(app *a) {
 
 /* ---- child processes -------------------------------------------------- */
 
+/* The token that makes this interface the owner of its children's
+ * conversations for hooks (PIC_HOOK_OWNER): each child fires SessionStart
+ * once per conversation, and the interface ends them (hook_end). */
+static char hook_owner[64];
+
 /* argv for this pic with the journal, workspace and model, then ARGS. commands:
  * its stdin is a pipe (c->in) for Pi's RPC lines, else /dev/null. */
 static int spawn_in(app *a, child *c, const char *const *args, int commands) {
@@ -704,6 +719,7 @@ static int spawn_in(app *a, child *c, const char *const *args, int commands) {
         close(err[1]);
         (void)signal(SIGINT, SIG_DFL);
         (void)signal(SIGPIPE, SIG_DFL);
+        (void)setenv("PIC_HOOK_OWNER", hook_owner, 1);
         execv(a->o->self, (char *const *)(void *)argv);
         _exit(127);
     }
@@ -777,6 +793,19 @@ static int run_sync(app *a, const char *const *args, char **out) {
     free(c.errbuf.buf);
     *out = c.outbuf.buf ? c.outbuf.buf : strdup("");
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* SessionEnd for the conversations this interface's children began, when
+ * hooks are configured: on leaving them (/new, /resume) and on exit. */
+static void hook_end(app *a, const char *reason) {
+    pic_hooks *h = pic_hooks_load(a->o->workspace, NULL, NULL);
+    if (h) {
+        const char *args[] = {"hooks", "end", reason, NULL};
+        char *out = NULL;
+        (void)run_sync(a, args, &out);
+        free(out);
+        pic_hooks_free(h);
+    }
 }
 
 /* ---- "!" and "!!": a command the user runs ------------------------------ */
@@ -1630,6 +1659,9 @@ static void open_picker(app *a) {
 static void resume(app *a, const char *id) {
     const char *args[] = {"sessions", "--json", NULL};
     char *out = NULL;
+    if (a->conversation[0] && strcmp(a->conversation, id) != 0 && !a->working) {
+        hook_end(a, "other");
+    }
     (void)snprintf(a->conversation, sizeof a->conversation, "%s", id);
     a->name[0] = '\0';
     if (run_sync(a, args, &out) == 0) {
@@ -3018,6 +3050,9 @@ static void command(app *a, char *line) {
             free(t.buf);
         }
     } else if (strcmp(line, "/new") == 0) {
+        if (a->conversation[0] && !a->working) {
+            hook_end(a, "clear");
+        }
         a->conversation[0] = a->name[0] = '\0';
         a->in = a->out = a->context = 0;
         a->cost = 0;
@@ -3145,6 +3180,9 @@ static void command(app *a, char *line) {
         if (run_sync(a, args, &out) == 0 && out) {
             out[strcspn(out, "\n")] = '\0';
             notice(a, DIM, "\xe2\x94\x80 %s: now in %s \xe2\x94\x80", strcmp(line, "/clone") == 0 ? "cloned" : "forked", out);
+            if (!a->working) {
+                hook_end(a, "other");
+            }
             (void)snprintf(a->conversation, sizeof a->conversation, "%s", out);
             a->name[0] = '\0';
         }
@@ -3682,6 +3720,17 @@ int pic_tui_main(const pic_tui_options *o) {
     int rc = 0;
     memset(&a, 0, sizeof a);
     a.o = o;
+    (void)snprintf(hook_owner, sizeof hook_owner, "tui-%ld-%lld", (long)getpid(), (long long)pic_platform_get()->wall_ns());
+    { /* what on_stop runs, when there are hooks to end conversations for */
+        pic_hooks *h = pic_hooks_load(o->workspace, NULL, NULL);
+        if (h) {
+            const char *argv[] = {o->self, "--db", o->db, "--workspace", o->workspace, "hooks", "end", "other", NULL};
+            char owner[96];
+            (void)snprintf(owner, sizeof owner, "PIC_HOOK_OWNER=%s", hook_owner);
+            (void)pic_host_exec_prepare(&stop_exec, argv, owner);
+        }
+        pic_hooks_free(h);
+    }
     a.run.out = a.run.err = -1;
     (void)snprintf(a.model, sizeof a.model, "%s", o->model);
     (void)snprintf(a.default_model, sizeof a.default_model, "%s", o->default_model ? o->default_model : o->model);
@@ -3871,6 +3920,9 @@ int pic_tui_main(const pic_tui_options *o) {
         }
         free(a.refresh.outbuf.buf);
         free(a.refresh.errbuf.buf);
+    }
+    if (a.r) {
+        hook_end(&a, "prompt_input_exit");
     }
     (void)tui_render_finish(a.r);
 done:

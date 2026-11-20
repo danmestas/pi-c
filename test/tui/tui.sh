@@ -1098,3 +1098,61 @@ EOF2
 [ "$(last_at "$T/setreg.tx" '\e[?1049h')" -lt 0 ] || fail "tuiMode regular entered the alternate screen"
 pic5 settings --unset tuiMode
 printf 'PASS: regular mode by --tui-mode and by setting; /settings has the fullscreen entries\n'
+
+# ---- hooks: the interface owns its conversations' lifecycle -------------
+# In both modes: SessionStart once per conversation (the children share the
+# interface's PIC_HOOK_OWNER), SessionEnd on /new and on quit, and on SIGTERM.
+mkdir -p "$T/log6" "$T/ws6" "$HOME/.pic"
+"$SERVER" "$T/port6" "$T/log6" 300 "sse:$S/text.sse" &
+spid6=$!
+trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$spid6" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
+i=0
+while [ ! -s "$T/port6" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 6"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
+    "$(cat "$T/port6")" > "$T/models6.json"
+export PIC_MODELS_FILE="$T/models6.json"
+# The hook appends "EVENT CONVERSATION SOURCE-OR-REASON" to $T/hooks.log.
+cat > "$T/hook.sh" <<'SH'
+in=$(cat)
+field() { printf '%s' "$in" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+printf '%s %s %s%s\n' "$1" "$(field session_id)" "$(field source)" "$(field reason)" >> "$(dirname "$0")/hooks.log"
+SH
+printf '{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "sh %s/hook.sh SessionStart"}]}],
+ "SessionEnd": [{"hooks": [{"type": "command", "command": "sh %s/hook.sh SessionEnd"}]}]}}\n' "$T" "$T" > "$HOME/.pic/hooks.json"
+for mode in regular fullscreen; do
+    rm -f "$T/hooks.log"
+    "$DRIVE" "$T/hooks-$mode.tx" 80 24 "$PIC" --tui-mode "$mode" --db "$T/j6" --workspace "$T/ws6" --model fake/m <<'EOF2' ||
+expect pic fake/m
+send one\r
+expect ↑25 ↓12
+send two\r
+expect ↑50 ↓24
+send /new\r
+expect new conversation
+send three\r
+expect ↑25 ↓12
+send \x04
+expect pic: conversation
+EOF2
+        fail "hooks $mode: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/hooks-$mode.tx" | grep -v '^\s*$' | tail -8)"
+    awk '{print $1, $3}' "$T/hooks.log" | tr '\n' ',' > "$T/hooks.seq"
+    [ "$(cat "$T/hooks.seq")" = 'SessionStart startup,SessionEnd clear,SessionStart startup,SessionEnd prompt_input_exit,' ] ||
+        fail "hooks $mode: $(cat "$T/hooks.log")"
+    a=$(awk 'NR == 1 {print $2}' "$T/hooks.log")
+    b=$(awk 'NR == 3 {print $2}' "$T/hooks.log")
+    [ -n "$a" ] && [ "$a" != "$b" ] && [ "$(awk 'NR == 2 {print $2}' "$T/hooks.log")" = "$a" ] &&
+        [ "$(awk 'NR == 4 {print $2}' "$T/hooks.log")" = "$b" ] || fail "hooks $mode: conversations: $(cat "$T/hooks.log")"
+done
+rm -f "$T/hooks.log"
+"$DRIVE" "$T/hooks-term.tx" 80 24 "$PIC" --tui-mode fullscreen --db "$T/j6" --workspace "$T/ws6" --model fake/m <<'EOF2' ||
+expect pic fake/m
+send four\r
+expect ↑25 ↓12
+signal 15
+EOF2
+    fail "hooks SIGTERM: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/hooks-term.tx" | grep -v '^\s*$' | tail -8)"
+i=0
+until grep -q '^SessionEnd ' "$T/hooks.log" 2>/dev/null; do i=$((i + 1)); [ "$i" -lt 300 ] || fail "hooks SIGTERM: no SessionEnd: $(cat "$T/hooks.log" 2>/dev/null)"; sleep 0.05; done
+[ "$(awk '{print $1, $3}' "$T/hooks.log" | tr '\n' ',')" = 'SessionStart startup,SessionEnd other,' ] || fail "hooks SIGTERM: $(cat "$T/hooks.log")"
+rm -f "$HOME/.pic/hooks.json"
+printf 'PASS: with hooks, both modes start each conversation once and end it on /new, on quit and on SIGTERM\n'

@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include "commands.h"
+#include "hooks.h"
 #include "net.h"
 
 #define LINE_CAP (16u << 20) /* a longer line is answered with an error and dropped */
@@ -45,8 +46,14 @@ static void respond(const char *line, const char *command, int ok, const char *d
     sqlite3_finalize(q);
 }
 
-/* steer or follow_up: journaled, then answered, then the queues reported.
- * Images that cannot go inline become notes after the text, as Pi's. */
+/* UserPromptSubmit for a steer or follow-up (with SessionStart first, when
+ * this process has not started the conversation): 0 to queue it, with the
+ * first run in *first; 1 when a hook rejects it, or on an error (s->err). */
+/* steer or follow_up: journaled (with its prompt hooks pending, when there
+ * are any: the loop runs them at its next step, never inside a network or
+ * tool wait, and before the message can be delivered), then answered, then
+ * the queues reported. Images that cannot go inline become notes after the
+ * text, as Pi's. */
 static void enqueue(const char *line, const char *type, const char *message) {
     pic_store *s = cmd.s;
     char *expanded = message[0] == '/' && cmd.expand ? cmd.expand(cmd.ctx, message) : NULL, *text = NULL;
