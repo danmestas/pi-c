@@ -210,6 +210,7 @@ static void print_usage(FILE *out) {
           "           -c continues the latest conversation (the first in pic sessions), --session that one\n"
           "       pic [options] chat [-c | --session ID]   a plain line prompt for one conversation\n"
           "       pic [options] settings [KEY [VALUE] | --unset KEY]   settings kept in ~/.pic/pic.sqlite\n"
+          "           cacheRetention: short (default), long (1 hour; OpenAI 24h) or none, as Pi's (PI_CACHE_RETENTION=long too)\n"
           "       pic [options] models [--json] [--all] [--refresh] | models --default NAME | models --thinking-default LEVEL\n"
           "           models from Pi's catalog (and models.json) whose provider has a key; --all every one\n"
           "       pic [options] sessions [--json] | log [--json] [ID] | name ID NAME | fork ID [--at ENTRY]\n"

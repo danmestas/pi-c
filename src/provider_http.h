@@ -14,7 +14,7 @@
 #include "pic.h"
 #include "sse.h"
 
-typedef enum { PIC_AUTH_X_API_KEY, PIC_AUTH_BEARER } pic_auth_style;
+typedef enum { PIC_AUTH_X_API_KEY, PIC_AUTH_BEARER, PIC_AUTH_X_GOOG_API_KEY } pic_auth_style;
 
 /* A stream decoder for one API. begin() starts a fresh decode for one try;
  * event() takes each SSE event; finish() is called after the stream ended
@@ -36,6 +36,16 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
                     const char *const *extra, size_t nextra, const char *body, const pic_stream_decoder *dec,
                     char *request_id, size_t request_id_cap, int *retryable, char *err, size_t errcap);
 
+/* Pi's cacheRetention: the cacheRetention setting (short, long, none), else
+ * PI_CACHE_RETENTION=long, else short. */
+typedef enum { PIC_CACHE_SHORT, PIC_CACHE_LONG, PIC_CACHE_NONE } pic_cache;
+pic_cache pic_cache_retention(void);
+/* The cache_control object for RETENTION as JSON, or NULL for none:
+ * {"type":"ephemeral"}, with "ttl":"1h" for long when LONG_OK. */
+const char *pic_cache_control(pic_cache retention, int long_ok);
+/* The session id of a submission (malloc'd): Pi's sessionId, the prompt cache key. */
+char *pic_session_id(pic_store *s, int64_t submission);
+
 char *pic_strdup(const char *s);
 /* The text blocks of a neutral content array, joined (malloc'd). */
 char *pic_neutral_text(sqlite3 *db, const char *neutral);
@@ -50,5 +60,7 @@ int pic_provider_chat_new(pic_provider *p, const pic_model *m, const char *url, 
                           size_t errcap);
 int pic_provider_responses_new(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
                                size_t errcap);
+int pic_provider_gemini_new(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
+                            size_t errcap);
 
 #endif
