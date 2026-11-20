@@ -530,6 +530,16 @@ static char *image_blocks(pic_store *s, const char *mime, const unsigned char *d
     return out;
 }
 
+typedef struct {
+    pic_store *s;
+    const char *call_id, *tool, *input;
+} partial_ctx;
+
+static void emit_partial(void *p, const char *text) {
+    partial_ctx *c = p;
+    pic_ev_tool_update(c->s, c->call_id, c->tool, c->input, text);
+}
+
 static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 effect,
                       sqlite3_int64 submission, const char *tool, const pic_tool_args *args, const char *plan,
                       size_t plan_len, const char *call_id, const char *input) {
@@ -537,7 +547,9 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
     pic_tool_output output = {NULL, 0};
     struct pic_tool_image image = {NULL, NULL, 0, 0, 0};
     char name[48], *images = NULL;
-    pic_tool_hooks hooks = {exec_seconds, commit_started, &ctx, plan, plan_len, name, &output, fetch_output, &image};
+    partial_ctx pctx = {s, call_id, tool, input};
+    pic_tool_hooks hooks = {exec_seconds, commit_started, &ctx, plan, plan_len, name, &output, fetch_output, &image,
+                            emit_partial, &pctx};
     pic_image attached;
     int is_error = 0, failed;
     char *result;

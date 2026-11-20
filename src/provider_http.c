@@ -8,6 +8,7 @@
 #include <time.h>
 
 #include "cred.h"
+#include "events.h"
 #include "net.h"
 #include "platform.h"
 #include "http.h"
@@ -186,7 +187,9 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
         }
         *retryable = 1;
         if (tryno < HTTP_TRIES) {
-            pause_ms(backoff_ms(post == 0 ? &resp : NULL, tryno));
+            long ms = backoff_ms(post == 0 ? &resp : NULL, tryno);
+            pic_ev_retry_wait(s, tryno + 1, HTTP_TRIES, ms, err);
+            pause_ms(ms);
         }
     }
     pic_cred_wipe(auth_line, sizeof auth_line);

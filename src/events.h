@@ -46,6 +46,9 @@ void pic_ev_message_end(struct pic_store *s, const char *neutral, const char *st
 void pic_ev_message_error(struct pic_store *s, const char *error, int attempt, int max_attempts, int will_retry);
 void pic_ev_tool_start(struct pic_store *s, const char *call_id, const char *tool, const char *args_json,
                        const char *summary);
+void pic_ev_tool_update(struct pic_store *s, const char *call_id, const char *tool, const char *args_json,
+                        const char *text);
+void pic_ev_retry_wait(struct pic_store *s, int attempt, int max_attempts, long delay_ms, const char *error);
 /* images: a JSON array of Pi image blocks after the text, or NULL. */
 void pic_ev_tool_end(struct pic_store *s, const char *call_id, const char *tool, const char *result, const char *images,
                      int is_error);

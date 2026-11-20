@@ -281,6 +281,279 @@ int tui_tool_lines(const tui_tool *t, int expanded, size_t cols, tui_lines *out)
     return rc ? -1 : 0;
 }
 
+/* ---- user bash blocks --------------------------------------------------------- */
+
+#define BASH_USER_PREVIEW 20
+#define BASH_USER_MAX_LINES 2000
+
+/* The output without escape sequences, CRLF and CR as LF. */
+static char *clean_output(const char *s) {
+    size_t n = strlen(s), o = 0;
+    char *out = malloc(n + 1);
+    if (!out) {
+        return NULL;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == 0x1b) {
+            if (i + 1 < n && s[i + 1] == '[') {
+                i += 2;
+                while (i < n && !((unsigned char)s[i] >= 0x40 && (unsigned char)s[i] <= 0x7e)) {
+                    i++;
+                }
+            } else if (i + 1 < n && s[i + 1] == ']') {
+                i += 2;
+                while (i < n && s[i] != '\a' && !(s[i] == 0x1b && i + 1 < n && s[i + 1] == '\\')) {
+                    i++;
+                }
+                i += i < n && s[i] == 0x1b;
+            } else {
+                i++;
+            }
+        } else if (c == '\r') {
+            out[o++] = '\n';
+            if (i + 1 < n && s[i + 1] == '\n') {
+                i++;
+            }
+        } else if (c >= 0x20 || c == '\n' || c == '\t') {
+            out[o++] = (char)c;
+        }
+    }
+    out[o] = '\0';
+    return out;
+}
+
+int tui_bash_lines(const tui_bash *b, int expanded, size_t cols, tui_lines *out) {
+    const char *color = b->no_context ? DIM : GREEN;
+    char *text = clean_output(b->output ? b->output : ""), *first;
+    size_t len, nl = 0, avail, shown, hidden, rows_from = 0;
+    str rule = {NULL, 0, 0}, head = {NULL, 0, 0}, status = {NULL, 0, 0};
+    tui_lines body = {NULL, 0, 0};
+    int rc = 0;
+    if (!text) {
+        return -1;
+    }
+    len = strlen(text);
+    while (len > 0 && text[len - 1] == '\n') {
+        text[--len] = '\0';
+    }
+    first = text;
+    if (len > 0) { /* the last 2000 lines at most */
+        for (size_t i = 0; i < len; i++) {
+            nl += text[i] == '\n';
+        }
+        avail = nl + 1;
+        while (avail > BASH_USER_MAX_LINES) {
+            first = strchr(first, '\n') + 1;
+            avail--;
+        }
+    } else {
+        avail = 0;
+    }
+    hidden = !expanded && avail > BASH_USER_PREVIEW ? avail - BASH_USER_PREVIEW : 0;
+    for (size_t i = 0; i < hidden; i++) {
+        first = strchr(first, '\n') + 1;
+    }
+    shown = avail - hidden;
+    for (size_t i = 0; i < cols; i++) {
+        rc |= str_add(&rule, "\xe2\x94\x80", 3);
+    }
+    rc |= str_add(&head, BOLD, strlen(BOLD)) || str_add(&head, color, strlen(color)) || str_add(&head, "$ ", 2) ||
+          str_add(&head, b->command, strlen(b->command)) || str_add(&head, RESET, strlen(RESET));
+    rc |= tui_lines_add(out, "", 0);
+    if (rule.buf) {
+        str colored = {NULL, 0, 0};
+        rc |= str_add(&colored, color, strlen(color)) || str_add(&colored, rule.buf, rule.len) ||
+              str_add(&colored, RESET, strlen(RESET)) || tui_lines_add(out, colored.buf, colored.len);
+        free(colored.buf);
+    }
+    {
+        tui_lines h = {NULL, 0, 0};
+        rc |= tui_wrap(head.buf, head.len, cols ? cols : 1, &h);
+        for (size_t i = 0; i < h.n; i++) {
+            rc |= tui_lines_add(out, h.lines[i], strlen(h.lines[i]));
+        }
+        tui_lines_clear(&h);
+    }
+    if (shown > 0) {
+        const char *p = first;
+        for (size_t i = 0; i < shown; i++) {
+            size_t k = strcspn(p, "\n");
+            rc |= add_wrapped(&body, DIM, p, k, cols, "") != 0;
+            p += k + (p[k] == '\n');
+        }
+        if (!expanded && body.n > BASH_USER_PREVIEW) {
+            rows_from = body.n - BASH_USER_PREVIEW;
+        }
+        for (size_t i = rows_from; i < body.n; i++) {
+            rc |= tui_lines_add(out, body.lines[i], strlen(body.lines[i]));
+        }
+    }
+    if (b->state == TUI_BASH_RUNNING) {
+        rc |= tui_lines_add(out, DIM "Running... (esc to cancel)" RESET, strlen(DIM "Running... (esc to cancel)" RESET));
+    } else {
+        char line[96];
+        if (hidden) {
+            (void)snprintf(line, sizeof line, DIM "... %zu more lines (ctrl+o to expand)" RESET, hidden);
+            rc |= tui_lines_add(out, line, strlen(line));
+        } else if (expanded && avail > BASH_USER_PREVIEW) {
+            rc |= tui_lines_add(out, DIM "(ctrl+o to collapse)" RESET, strlen(DIM "(ctrl+o to collapse)" RESET));
+        }
+        if (b->state == TUI_BASH_CANCELLED) {
+            rc |= tui_lines_add(out, YELLOW "(cancelled)" RESET, strlen(YELLOW "(cancelled)" RESET));
+        } else if (b->exit_code != 0) {
+            (void)snprintf(line, sizeof line, RED "(exit %d)" RESET, b->exit_code);
+            rc |= tui_lines_add(out, line, strlen(line));
+        }
+    }
+    if (rule.buf) {
+        str colored = {NULL, 0, 0};
+        rc |= str_add(&colored, color, strlen(color)) || str_add(&colored, rule.buf, rule.len) ||
+              str_add(&colored, RESET, strlen(RESET)) || tui_lines_add(out, colored.buf, colored.len);
+        free(colored.buf);
+    }
+    tui_lines_clear(&body);
+    free(rule.buf);
+    free(head.buf);
+    free(status.buf);
+    free(text);
+    return rc ? -1 : 0;
+}
+
+char *tui_bash_context(const char *command, const char *output, int cancelled, int exit_code) {
+    char *text = clean_output(output ? output : ""), *first, *out;
+    size_t len, lines = 1, cut = 0;
+    str t = {NULL, 0, 0};
+    int rc = 0;
+    if (!text) {
+        return NULL;
+    }
+    len = strlen(text);
+    while (len > 0 && text[len - 1] == '\n') {
+        text[--len] = '\0';
+    }
+    first = text;
+    for (size_t i = 0; i < len; i++) {
+        lines += text[i] == '\n';
+    }
+    while (len > 0 && lines > BASH_USER_MAX_LINES) {
+        first = strchr(first, '\n') + 1;
+        lines--;
+        cut = 1;
+    }
+    if (strlen(first) > 50u * 1024u) { /* by bytes: from the start of a line when there is one */
+        char *p = first + strlen(first) - 50u * 1024u, *nl = strchr(p, '\n');
+        first = nl ? nl + 1 : p;
+        cut = 1;
+    }
+    rc |= str_add(&t, "Ran `", 5) || str_add(&t, command, strlen(command)) || str_add(&t, "`\n", 2);
+    if (*first) {
+        rc |= str_add(&t, "```\n", 4) || str_add(&t, first, strlen(first)) || str_add(&t, "\n```", 4);
+    } else {
+        rc |= str_add(&t, "(no output)", 11);
+    }
+    if (cancelled) {
+        rc |= str_add(&t, "\n\n(command cancelled)", 22);
+    } else if (exit_code != 0) {
+        char line[64];
+        (void)snprintf(line, sizeof line, "\n\nCommand exited with code %d", exit_code);
+        rc |= str_add(&t, line, strlen(line));
+    }
+    if (cut) {
+        rc |= str_add(&t, "\n\n[Output truncated]", 20);
+    }
+    free(text);
+    out = rc ? NULL : t.buf;
+    if (rc) {
+        free(t.buf);
+    }
+    return out;
+}
+
+/* ---- startup ------------------------------------------------------------------- */
+
+void tui_startup_hints(char *out, size_t cap) {
+    static const char *const hints[][2] = {{"esc", "interrupt"}, {"ctrl+c/ctrl+d", "clear/exit"}, {"/", "commands"},
+                                           {"!", "bash"},       {"ctrl+o", "more"}};
+    size_t n = 0;
+    out[0] = '\0';
+    for (size_t i = 0; i < sizeof hints / sizeof hints[0] && n < cap; i++) {
+        n += (size_t)snprintf(out + n, cap - n, "%s" DIM "%s" RESET " %s", i ? DIM " \xc2\xb7 " RESET : "", hints[i][0], hints[i][1]);
+    }
+}
+
+static int cmp_name(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
+
+int tui_loaded_section(const char *name, const char *const *items, size_t n, int sort, size_t cols, tui_lines *out) {
+    const char **v;
+    str line = {NULL, 0, 0};
+    tui_lines w = {NULL, 0, 0};
+    int rc = 0;
+    if (n == 0) {
+        return 0;
+    }
+    v = malloc(n * sizeof *v);
+    if (!v) {
+        return -1;
+    }
+    memcpy((void *)v, items, n * sizeof *v);
+    if (sort) {
+        qsort((void *)v, n, sizeof *v, cmp_name);
+    }
+    rc |= str_add(&line, "  ", 2);
+    for (size_t i = 0; i < n; i++) {
+        rc |= (i ? str_add(&line, ", ", 2) : 0) || str_add(&line, v[i], strlen(v[i]));
+    }
+    {
+        char head[160];
+        (void)snprintf(head, sizeof head, BOLD YELLOW "[%s]" RESET, name);
+        rc |= tui_lines_add(out, head, strlen(head));
+    }
+    rc |= add_wrapped(&w, DIM, line.buf, line.len, cols, "") != 0;
+    for (size_t i = 0; i < w.n; i++) {
+        rc |= tui_lines_add(out, w.lines[i], strlen(w.lines[i]));
+    }
+    tui_lines_clear(&w);
+    free(line.buf);
+    free(v);
+    return rc ? -1 : 0;
+}
+
+void tui_title(const char *workspace, const char *name, char *out, size_t cap) {
+    const char *base = workspace;
+    char dir[256], nm[256];
+    size_t o = 0;
+    size_t wl = strlen(workspace);
+    while (wl > 1 && workspace[wl - 1] == '/') {
+        wl--;
+    }
+    for (size_t i = 0; i + 1 < wl; i++) { /* after the last slash that is not the whole path */
+        if (workspace[i] == '/') {
+            base = workspace + i + 1;
+        }
+    }
+    (void)snprintf(dir, sizeof dir, "%.*s", (int)(wl - (size_t)(base - workspace)), base);
+    for (size_t i = 0; name && name[i] && o + 1 < sizeof nm; i++) {
+        if ((unsigned char)name[i] >= 0x20 && name[i] != 0x7f) {
+            nm[o++] = name[i];
+        }
+    }
+    nm[o] = '\0';
+    for (size_t i = 0, k = 0; ; i++) { /* the directory too: drop control bytes in place */
+        if ((unsigned char)dir[i] >= 0x20 && dir[i] != 0x7f) {
+            dir[k++] = dir[i];
+        }
+        if (!dir[i]) {
+            break;
+        }
+    }
+    if (nm[0]) {
+        (void)snprintf(out, cap, "\x1b]0;pic - %s - %s\x07", nm, dir);
+    } else {
+        (void)snprintf(out, cap, "\x1b]0;pic - %s\x07", dir);
+    }
+}
+
 /* ---- footer ------------------------------------------------------------------ */
 
 void tui_footer_where(const char *ws, const char *home, const char *branch, const char *name, char *out, size_t cap) {

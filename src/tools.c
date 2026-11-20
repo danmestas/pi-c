@@ -714,6 +714,8 @@ static long now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000
 
 /* The most of a command's output pic keeps in the journal: its last 16MB. */
 #define FULL_KEEP (16u * 1024 * 1024)
+/* Pi's BASH_UPDATE_THROTTLE_MS: the least between two live-output updates. */
+#define PARTIAL_MS 100
 
 /* The last MAX_BYTES of output, plus totals, and the last FULL_KEEP bytes of
  * it, which go to pic in case the result has to be truncated. */
@@ -830,11 +832,26 @@ static int send_report(int report_fd, char status, const char *result, const cha
     return write_all(report_fd, (const char *)&n, sizeof n) == 0 && write_all(report_fd, full, full_len) == 0 ? 0 : -1;
 }
 
+/* A 'P' frame: the output so far (Pi's tail truncation, no notice). */
+static void send_partial(int report_fd, tail_buf *t) {
+    char *notice, *text = tail_text(t, "", &notice);
+    if (text) {
+        uint64_t n = strlen(text);
+        char status = 'P';
+        if (write_all(report_fd, &status, 1) == 0 && write_all(report_fd, (const char *)&n, sizeof n) == 0) {
+            (void)write_all(report_fd, text, (size_t)n);
+        }
+    }
+    free(text);
+    free(notice);
+}
+
 static void supervise(const char *workspace, const char *command, int seconds, int gate_fd, int report_fd,
                       const char *output_name) {
     char go = 0, *out, *notice, *result;
     int pipefd[2], status = 0, exited = 0, timed_out = 0, aborted = 0, output_open = 1, is_error;
-    long deadline = now_ms() + (long)seconds * 1000;
+    long deadline = now_ms() + (long)seconds * 1000, last_partial = 0;
+    int dirty = 0;
     tail_buf *t = calloc(1, sizeof *t);
     const char *shell = access("/bin/bash", X_OK) == 0 ? "/bin/bash" : "/bin/sh";
     pid_t child;
@@ -913,10 +930,16 @@ static void supervise(const char *workspace, const char *command, int seconds, i
             ssize_t n = read(pipefd[0], buf, sizeof buf);
             if (n > 0) {
                 tail_add(t, buf, (size_t)n);
+                dirty = 1;
             } else if (n == 0 || errno != EINTR) {
                 output_open = n != 0; /* EOF closes; EAGAIN waits for more */
                 break;
             }
+        }
+        if (dirty && now_ms() - last_partial >= PARTIAL_MS) {
+            dirty = 0;
+            last_partial = now_ms();
+            send_partial(report_fd, t);
         }
     }
     /* Descendants do not outlive the command, whatever they did with the pipe. */
@@ -1067,8 +1090,24 @@ static char *host_run(void *state, const char *workspace, const char *command, i
     }
     /* A dead or short-writing supervisor leaves a frame that does not parse:
      * the outcome is lost, as when nothing came back at all. */
-    if (pull(report[0], gate[1], &told, head, sizeof head) == 0) {
+    if (h->partial) {
+        h->partial(h->partial_ctx, "");
+    }
+    while (pull(report[0], gate[1], &told, head, sizeof head) == 0) {
         memcpy(&rlen, head + 1, sizeof rlen);
+        if (head[0] == 'P') { /* live output: emit it and keep waiting */
+            char *text = rlen <= MAX_BYTES + 1024 ? malloc((size_t)rlen + 1) : NULL;
+            if (!text || pull(report[0], gate[1], &told, text, (size_t)rlen) != 0) {
+                free(text);
+                break;
+            }
+            text[rlen] = '\0';
+            if (h->partial) {
+                h->partial(h->partial_ctx, text);
+            }
+            free(text);
+            continue;
+        }
         if (rlen <= 2 * MAX_BYTES + 1024 && (buf = malloc((size_t)rlen + 1)) &&
             pull(report[0], gate[1], &told, buf, (size_t)rlen) == 0 &&
             pull(report[0], gate[1], &told, (char *)&flen, sizeof flen) == 0 && flen <= FULL_KEEP &&
@@ -1079,6 +1118,7 @@ static char *host_run(void *state, const char *workspace, const char *command, i
             free(full);
             buf = full = NULL;
         }
+        break;
     }
     close(report[0]);
     while (waitpid(sup, NULL, 0) < 0 && errno == EINTR) {

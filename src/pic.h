@@ -131,6 +131,10 @@ typedef struct {
         size_t len;
         long width, height;
     } *image;
+    /* bash: the output so far, at most every 100ms while the command runs
+     * (first call: empty). NULL: no live updates. */
+    void (*partial)(void *ctx, const char *text);
+    void *partial_ctx;
 } pic_tool_hooks;
 /* Tool arguments from the call's JSON input. Strings are NULL when absent or
  * not strings; bad_input, when set, is reported instead of running. */
