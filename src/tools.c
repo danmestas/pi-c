@@ -69,7 +69,8 @@ int pic_tool_replay_safe(const char *tool) {
 }
 
 const char pic_tool_schemas[] =
-    "[{\"name\":\"read\",\"description\":\"Read the contents of a file. For text files, output is truncated to 2000 "
+    "[{\"name\":\"read\",\"description\":\"Read the contents of a file. Supports text files and images (jpg, png, gif, "
+    "webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 "
     "lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue "
     "with offset until complete.\",\"input_schema\":{\"type\":\"object\",\"properties\":{"
     "\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read (relative or absolute)\"},"
@@ -367,6 +368,28 @@ static char *tool_read(const char *workspace, const pic_tool_args *a, const pic_
         out = fail(is_error, "%s: %s, read '%s'", errno_name(err), strerror(err), path ? path : a->path);
         free(path);
         return out;
+    }
+    if (!h->fetch || strncmp(a->path, "pic:output/", 11) != 0) {
+        /* An image goes back as an attachment after a note, as Pi's read
+         * sends it; Pi sniffs the first 4100 bytes. */
+        const char *mime = pic_image_sniff((const unsigned char *)data, len < 4100 ? len : 4100);
+        if (mime) {
+            pic_image img = {NULL, (const unsigned char *)data, len, 0, 0};
+            int rc = pic_image_check(&img, NULL, NULL, 0);
+            if (rc != PIC_IMAGE_OK) { /* broken, BMP or too large: Pi's note, no image */
+                out = format("Read image file [%s]\n%s", mime, pic_image_note(rc));
+            } else if (!h->image) { /* a caller that keeps no images */
+                out = format("Read image file [%s]", mime);
+            } else if ((out = format("Read image file [%s]", mime))) {
+                h->image->mime = img.mime;
+                h->image->data = (unsigned char *)data;
+                h->image->len = len;
+                h->image->width = img.width;
+                h->image->height = img.height;
+                data = NULL;
+            }
+            goto done;
+        }
     }
     for (i = 0; i < len; i++) {
         total += data[i] == '\n';

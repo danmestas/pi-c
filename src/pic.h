@@ -7,10 +7,11 @@
 #include <stdio.h>
 
 #include "events.h"
+#include "image.h"
 #include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "8"
+#define PIC_SCHEMA_VERSION "10"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -33,6 +34,16 @@ int pic_begin(pic_store *s);
 int pic_commit(pic_store *s);
 void pic_rollback(pic_store *s);
 int pic_check(pic_store *s); /* hand-enforced integrity: foreign_keys is OFF */
+/* pic_check, then what is too slow for every open: each stored image's
+ * content hashes to its name (pic check). */
+int pic_check_deep(pic_store *s);
+/* Image retention (prune.c): drops the bytes of images no request sends any
+ * more (every entry holding them compacted away on every conversation that
+ * reaches it, and no queued message holds them) or not used for
+ * imageRetentionDays (a setting; default 30, 0 never), keeping hash, type
+ * and size; they show as "[image removed]". DRY_RUN only counts. The images
+ * and bytes, in *count and *bytes. Its own transaction; never during a run. */
+int pic_prune(pic_store *s, int dry_run, long long *count, long long *bytes);
 
 /* One assistant message from a provider, in two forms. native is what the
  * provider sent, journaled verbatim and replayed byte for byte to the same
@@ -112,6 +123,14 @@ typedef struct {
     /* read: the content of a journaled output by name (malloc'd, NUL after
      * len bytes), or NULL when there is none. NULL fetch: names are files. */
     char *(*fetch)(void *ctx, const char *name, size_t *len);
+    /* read: an image file's bytes (data malloc'd) and inline type, which the
+     * caller journals with the result. NULL: images are not kept. */
+    struct pic_tool_image {
+        const char *mime;
+        unsigned char *data;
+        size_t len;
+        long width, height;
+    } *image;
     /* bash: the output so far, at most every 100ms while the command runs
      * (first call: empty). NULL: no live updates. */
     void (*partial)(void *ctx, const char *text);
@@ -177,6 +196,10 @@ extern const char pic_tool_schemas[];
  * an id or unique prefix. The session joined is copied to session_out. */
 int pic_submit(pic_store *s, const char *request_key, const char *content, const char *session, int *duplicate,
                char *session_out, size_t session_cap);
+/* pic_submit with images after the text (pic_image_prepare'd: inline types
+ * within the limit), journaled in the same transaction as its entry. */
+int pic_submit_images(pic_store *s, const char *request_key, const char *content, const pic_image *images,
+                      size_t nimages, const char *session, int *duplicate, char *session_out, size_t session_cap);
 /* A new session continuing from entry AT (0: the head) of session FROM. */
 int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t cap);
 int pic_sessions(pic_store *s, FILE *out);
@@ -221,6 +244,28 @@ char *pic_session_text(pic_store *s, int64_t submission, const char *column);
 #define PIC_SUMMARY_SQL(col) \
     "('The conversation history before this point was compacted into the following summary:' || char(10) ||" \
     " char(10) || '<summary>' || char(10) || " col " || char(10) || '</summary>')"
+/* pic_content(seq, body, shape, vision, first) (transform.c): a user or
+ * tool_result entry's text and images as JSON in an adapter's or Pi's shape,
+ * NULL when it has none; images before attachment FIRST go as text. */
+/* A request's image budget: the newest images in its context, at most
+ * PIC_REQUEST_IMAGES of them and PIC_REQUEST_IMAGE_BYTES of base64, go as
+ * images, older ones as Pi's placeholder. Anthropic takes 32MB a request and
+ * asks for 2000px images past 20 of them (pic does not resize); OpenAI
+ * takes 50MB. 20MB leaves the rest of the request room. */
+#define PIC_REQUEST_IMAGES 20
+#define PIC_REQUEST_IMAGE_BYTES (20u << 20)
+/* Pi's ImageContent blocks ({"type":"image","data":BASE64,"mimeType"}) at
+ * PATH in JSON, decoded into *list (*n of them, bytes and declared types in
+ * one malloc'd *buf). ALL: every element must be one (RPC images), else
+ * other elements are passed over (a message's content). -1 with *error set
+ * when one is malformed or not base64. */
+int pic_images_from_json(sqlite3 *db, const char *json, const char *path, int all, pic_image **list, size_t *n,
+                         unsigned char **buf, const char **error);
+/* Inside a transaction: IMAGES (checked) become the attachments of entry
+ * SEQ, or of queued message QUEUED (SEQ 0). */
+int pic_attach_images(pic_store *s, sqlite3_int64 seq, sqlite3_int64 queued, const pic_image *images, size_t n);
+/* The first attachment id within SUBMISSION's budget, for pic_content. */
+sqlite3_int64 pic_image_budget(pic_store *s, int64_t submission);
 int pic_recover(pic_store *s);
 /* Steering and follow-ups (Pi's steer and follow_up) for the running
  * request, each journaled in its own transaction as it arrives (kind "steer"
@@ -231,6 +276,8 @@ int pic_recover(pic_store *s);
  * request that fails or is cancelled returns what it held: never run, and
  * reported as a queue_returned event. */
 int pic_queue_add(pic_store *s, const char *kind, const char *text);
+/* pic_queue_add with images (pic_image_prepare'd), journaled with it. */
+int pic_queue_add_images(pic_store *s, const char *kind, const char *text, const pic_image *images, size_t nimages);
 /* Clears the running conversation's queue; what it held as Pi's
  * {"steering":[...],"followUp":[...]} (malloc'd) in *cleared. */
 int pic_queue_clear(pic_store *s, char **cleared);

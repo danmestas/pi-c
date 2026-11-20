@@ -45,17 +45,30 @@ static void respond(const char *line, const char *command, int ok, const char *d
     sqlite3_finalize(q);
 }
 
-/* steer or follow_up: journaled, then answered, then the queues reported. */
+/* steer or follow_up: journaled, then answered, then the queues reported.
+ * Images that cannot go inline become notes after the text, as Pi's. */
 static void enqueue(const char *line, const char *type, const char *message) {
     pic_store *s = cmd.s;
-    char *expanded = message[0] == '/' && cmd.expand ? cmd.expand(cmd.ctx, message) : NULL;
+    char *expanded = message[0] == '/' && cmd.expand ? cmd.expand(cmd.ctx, message) : NULL, *text = NULL;
+    const char *error = NULL;
+    char why[PIC_ERR_CAP];
+    pic_image *images = NULL;
+    unsigned char *bytes = NULL;
+    size_t n = 0;
     s->err[0] = '\0';
-    if (pic_queue_add(s, type, expanded ? expanded : message) != 0) {
+    if (pic_images_from_json(s->db, line, "$.images", 1, &images, &n, &bytes, &error) != 0) {
+        respond(line, type, 0, NULL, error);
+    } else if (!(text = pic_image_prepare(expanded ? expanded : message, images, &n, why, sizeof why))) {
+        respond(line, type, 0, NULL, why);
+    } else if (pic_queue_add_images(s, type, text, images, n) != 0) {
         respond(line, type, 0, NULL, s->err);
     } else {
         respond(line, type, 1, "{\"disposition\":\"queued\"}", NULL);
         pic_queue_event(s);
     }
+    free(text);
+    free(images);
+    free(bytes);
     free(expanded);
 }
 
@@ -73,12 +86,13 @@ static void handle(const char *line) {
     sqlite3_stmt *q = NULL;
     char saved[PIC_ERR_CAP];
     char *type = NULL, *message = NULL, *mode = NULL;
-    int valid = 0;
+    int valid = 0, bad_images = 0;
     if (sqlite3_prepare_v2(s->db,
                            "SELECT json_valid(?1) AND json_type(?1) = 'object',"
                            " CASE WHEN json_valid(?1) AND json_type(?1, '$.type') = 'text' THEN json_extract(?1, '$.type') END,"
                            " CASE WHEN json_valid(?1) AND json_type(?1, '$.message') = 'text' THEN json_extract(?1, '$.message') END,"
-                           " CASE WHEN json_valid(?1) AND json_type(?1, '$.mode') = 'text' THEN json_extract(?1, '$.mode') END",
+                           " CASE WHEN json_valid(?1) AND json_type(?1, '$.mode') = 'text' THEN json_extract(?1, '$.mode') END,"
+                           " json_valid(?1) AND json_type(?1, '$.images') NOT IN ('array', 'null')",
                            -1, &q, NULL) != SQLITE_OK) {
         return;
     }
@@ -88,6 +102,7 @@ static void handle(const char *line) {
         type = sqlite3_column_text(q, 1) ? strdup((const char *)sqlite3_column_text(q, 1)) : NULL;
         message = sqlite3_column_text(q, 2) ? strdup((const char *)sqlite3_column_text(q, 2)) : NULL;
         mode = sqlite3_column_text(q, 3) ? strdup((const char *)sqlite3_column_text(q, 3)) : NULL;
+        bad_images = sqlite3_column_int(q, 4);
     }
     sqlite3_finalize(q);
     /* The run's own error message survives a command. */
@@ -97,7 +112,9 @@ static void handle(const char *line) {
     } else if (!type) {
         respond(line, "", 0, NULL, "Unknown command: ");
     } else if (strcmp(type, "steer") == 0 || strcmp(type, "follow_up") == 0) {
-        if (message) {
+        if (bad_images) {
+            respond(line, type, 0, NULL, "images must be an array");
+        } else if (message) {
             enqueue(line, type, message);
         } else {
             respond(line, type, 0, NULL, "message must be a string");

@@ -17,6 +17,30 @@ static void esc(FILE *out, const char *s) {
     }
 }
 
+/* Entry SEQ's images inline, as data URIs (Pi's message-image and tool-image). */
+static void images(pic_store *s, sqlite3_int64 seq, const char *class, FILE *out) {
+    sqlite3_stmt *q = NULL;
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT i.mime, pic_base64(sqlar_uncompress(i.data, i.sz)) FROM pic_attachment r"
+                           " JOIN pic_image i ON i.hash = r.image WHERE r.entry_seq = ?1 ORDER BY r.ordinal",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return;
+    }
+    sqlite3_bind_int64(q, 1, seq);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        if (sqlite3_column_type(q, 1) == SQLITE_NULL) { /* pruned */
+            fputs("<div class=\"meta\">" PIC_IMAGE_REMOVED "</div>", out);
+            continue;
+        }
+        fputs("<img src=\"data:", out);
+        esc(out, (const char *)sqlite3_column_text(q, 0));
+        fputs(";base64,", out);
+        fputs((const char *)sqlite3_column_text(q, 1), out);
+        fprintf(out, "\" class=\"%s\" alt=\"\">", class);
+    }
+    sqlite3_finalize(q);
+}
+
 static const char page_head[] =
     "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n"
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>";
@@ -30,6 +54,7 @@ static const char page_style[] =
     ".m{margin:.8rem 0;padding:.6rem .9rem;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere}\n"
     ".user{background:var(--user)}.tool{background:var(--tool);color:var(--dim)}.err{color:var(--err)}\n"
     ".role{font-weight:bold;display:block;margin-bottom:.2rem}\n"
+    ".message-image,.tool-image{display:block;max-width:100%;margin-top:.4rem;border-radius:4px}\n"
     "</style></head><body>\n";
 
 int pic_export_html(pic_store *s, const char *session, FILE *out) {
@@ -65,7 +90,7 @@ int pic_export_html(pic_store *s, const char *session, FILE *out) {
             "  CASE WHEN e.kind IN ('assistant','answer') THEN (SELECT group_concat(json_extract(value,'$.name') || '('"
             "    || json_extract(value,'$.arguments') || ')', char(10)) FROM json_each(e.body)"
             "    WHERE json_extract(value,'$.type') = 'toolCall') END,"
-            "  f.tool, coalesce(f.is_error, 0), e.model"
+            "  f.tool, coalesce(f.is_error, 0), e.model, e.seq"
             " FROM pic_entry e JOIN p ON p.seq = e.seq LEFT JOIN pic_effect f ON f.id = e.effect_id ORDER BY e.seq",
             -1, &q, NULL) != SQLITE_OK) {
         (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
@@ -103,6 +128,7 @@ int pic_export_html(pic_store *s, const char *session, FILE *out) {
             esc(out, calls);
             fputs("</span>", out);
         }
+        images(s, sqlite3_column_int64(q, 6), strcmp(kind, "tool_result") == 0 ? "tool-image" : "message-image", out);
         fputs("</div>\n", out);
     }
     sqlite3_finalize(q);
