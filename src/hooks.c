@@ -1106,3 +1106,144 @@ int pic_hooks_claim_queued(pic_store *s, int64_t queued, int64_t submission) {
     sqlite3_finalize(q);
     return ok ? 0 : sql_fail(s);
 }
+
+int pic_hooks_mark_pending(pic_store *s, int64_t queued) {
+    sqlite3_stmt *q = NULL;
+    int ok;
+    if (!pic_hooks_has(s->hooks, "UserPromptSubmit") && !pic_hooks_has(s->hooks, "SessionStart")) {
+        return 0;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "INSERT INTO pic_hook_run(event, session_id, ref, owner, duration_ms, state, created_ms)"
+                           " SELECT 'UserPromptSubmit', session_id, id, ?2, 0, 'pending',"
+                           " CAST(unixepoch('subsec') * 1000 AS INTEGER) FROM pic_queued WHERE id = ?1",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, queued);
+    sqlite3_bind_text(q, 2, s->hooks->owner, -1, SQLITE_STATIC);
+    ok = sqlite3_step(q) == SQLITE_DONE;
+    sqlite3_finalize(q);
+    return ok ? 0 : sql_fail(s);
+}
+
+/* The prompt hooks of pending row ROW, for queued message QUEUED. */
+static int run_one_pending(pic_store *s, int64_t row, int64_t queued) {
+    sqlite3_stmt *q = NULL;
+    char session[64] = "", kind[16] = "", saved[PIC_ERR_CAP], *message = NULL, *reason = NULL;
+    int64_t first = 0, delivered = 0;
+    int state = 0, rc = 0, blocked = 0;
+    (void)snprintf(saved, sizeof saved, "%s", s->err);
+    /* 1: queued; 2: delivered (an answer admits a follow-up at once: its
+     * context still goes to the request it became); 0: gone, nothing to run. */
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT session_id, kind, text, CASE state WHEN 'queued' THEN 1 WHEN 'delivered' THEN 2 ELSE 0 END,"
+                           " CASE WHEN state = 'delivered' THEN submission_id ELSE 0 END FROM pic_queued WHERE id = ?",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, queued);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        (void)snprintf(session, sizeof session, "%s", (const char *)sqlite3_column_text(q, 0));
+        (void)snprintf(kind, sizeof kind, "%s", (const char *)sqlite3_column_text(q, 1));
+        message = dup_str((const char *)sqlite3_column_text(q, 2));
+        state = sqlite3_column_int(q, 3);
+        delivered = sqlite3_column_int64(q, 4);
+    }
+    sqlite3_finalize(q);
+    if (state && message && s->hooks) {
+        rc = pic_hooks_session_start(s, session, "resume");
+        if (rc == 0) {
+            rc = pic_hooks_prompt(s, session, message, &first);
+        }
+        if (rc == 1) {
+            if (pic_interrupted) {
+                free(message);
+                (void)snprintf(s->err, sizeof s->err, "%s", saved);
+                return 0; /* Ctrl-C: still pending; the request is cancelled, the queue returned */
+            }
+            blocked = state == 1;
+            reason = dup_str(s->err);
+            rc = 0;
+        }
+    }
+    if (rc != 0) {
+        free(message);
+        return -1;
+    }
+    /* The outcome and its effect commit with the pending row's end. */
+    if (pic_begin(s) != 0 ||
+        (!blocked && pic_hooks_claim(s, first, delivered, delivered ? 0 : queued) != 0)) {
+        pic_rollback(s);
+        free(message);
+        free(reason);
+        return -1;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "UPDATE pic_queued SET state = CASE WHEN ?2 THEN 'cleared' ELSE state END WHERE id = ?1", -1, &q,
+                           NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, queued);
+        sqlite3_bind_int(q, 2, blocked);
+        rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
+        sqlite3_finalize(q);
+    } else {
+        rc = -1;
+    }
+    if (rc == 0 && sqlite3_prepare_v2(s->db, "UPDATE pic_hook_run SET state = 'done', error = ?2 WHERE id = ?1", -1, &q, NULL) ==
+                       SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, row);
+        bind_opt_text(q, 2, blocked ? "its message was blocked and taken out of the queue" : NULL);
+        rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
+        sqlite3_finalize(q);
+    }
+    if (rc != 0 || pic_commit(s) != 0) {
+        (void)sql_fail(s);
+        pic_rollback(s);
+        free(message);
+        free(reason);
+        return -1;
+    }
+    if (blocked && sqlite3_prepare_v2(s->db,
+                                      "SELECT json_object('type', 'queue_returned',"
+                                      " 'steering', json(CASE WHEN ?1 = 'steer' THEN json_array(?2) ELSE '[]' END),"
+                                      " 'followUp', json(CASE WHEN ?1 = 'follow_up' THEN json_array(?2) ELSE '[]' END),"
+                                      " 'reason', ?3)",
+                                      -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, kind, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, message, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 3, reason ? reason : "", -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            pic_ev_line(s, (const char *)sqlite3_column_text(q, 0));
+        }
+        sqlite3_finalize(q);
+        pic_queue_event(s);
+    }
+    free(message);
+    free(reason);
+    (void)snprintf(s->err, sizeof s->err, "%s", saved);
+    pic_fault("after-pending-hooks");
+    return 0;
+}
+
+int pic_hooks_run_pending(pic_store *s) {
+    for (;;) {
+        sqlite3_stmt *q = NULL;
+        int64_t row = 0, queued = 0;
+        if (sqlite3_prepare_v2(s->db,
+                               "SELECT id, ref FROM pic_hook_run WHERE state = 'pending' ORDER BY id LIMIT 1", -1, &q, NULL) !=
+            SQLITE_OK) {
+            return sql_fail(s);
+        }
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            row = sqlite3_column_int64(q, 0);
+            queued = sqlite3_column_int64(q, 1);
+        }
+        sqlite3_finalize(q);
+        if (!row || pic_interrupted) {
+            return 0;
+        }
+        if (run_one_pending(s, row, queued) != 0) {
+            return -1;
+        }
+    }
+}

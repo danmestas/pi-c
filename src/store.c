@@ -153,7 +153,10 @@ static const char schema_sql[] =
      * follow-up). owner is the pic process (or terminal) whose conversation
      * it is. A UserPromptSubmit context belongs to the request its prompt
      * became (submission_id; none while it is not admitted); context and
-     * PostToolUse feedback are pending until they become hook entry entry_seq. */
+     * PostToolUse feedback are pending until they become hook entry entry_seq.
+     * A row in state pending (no command; ref the queued message) is a steer
+     * or follow-up queued before its prompt hooks ran: they run before it can
+     * be delivered, after a crash too (pic_hooks_run_pending). */
     "CREATE TABLE IF NOT EXISTS pic_hook_run("
     "  id INTEGER PRIMARY KEY,"
     "  event TEXT NOT NULL,"
@@ -170,7 +173,7 @@ static const char schema_sql[] =
     "  context TEXT,"
     "  entry_seq INTEGER,"
     "  created_ms INTEGER NOT NULL,"
-    "  state TEXT NOT NULL DEFAULT 'done' CHECK(state IN ('started','done','interrupted')));";
+    "  state TEXT NOT NULL DEFAULT 'done' CHECK(state IN ('started','done','interrupted','pending')));";
 
 /* Links every new entry into its conversation: its parent is the session's
  * head, and the head moves to it. Run inside the inserting transaction, so

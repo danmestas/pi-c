@@ -91,6 +91,16 @@ int pic_hooks_prompt(struct pic_store *s, const char *session, const char *promp
  * become SUBMISSION's, or (SUBMISSION 0) queued message QUEUED's, whose
  * delivery hands them on (pic_hooks_claim_queued). */
 int pic_hooks_claim(struct pic_store *s, int64_t first, int64_t submission, int64_t queued);
+/* Inside the transaction that queues message QUEUED: when prompt hooks are
+ * configured, they are journaled as pending for it. */
+int pic_hooks_mark_pending(struct pic_store *s, int64_t queued);
+/* Runs the prompt hooks (SessionStart, then UserPromptSubmit) of every
+ * message pending them, oldest first, outside any transaction. A block
+ * takes a still-queued message out of the queue, unrun (queue_returned with
+ * the reason, then queue_update); a message an answer already admitted gets
+ * their context but can no longer be blocked. Driven by the journal, so a
+ * message queued before a crash is hooked before it is delivered. */
+int pic_hooks_run_pending(struct pic_store *s);
 /* Inside a transaction: queued message QUEUED, delivered into SUBMISSION,
  * brings its UserPromptSubmit context. */
 int pic_hooks_claim_queued(struct pic_store *s, int64_t queued, int64_t submission);

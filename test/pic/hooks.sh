@@ -555,4 +555,31 @@ if [ "$FAULTS" = yes ]; then
     grep -q 'compact-crash' "$T/cdump" && fail "PreCompact: an interrupted run's context was used"
     "$PIC" --db "$T/cj" --workspace "$WS" check > /dev/null || fail "PreCompact: check"
     printf 'PASS: a crash during a Stop, PostToolUse or PreCompact hook leaves it interrupted, never run again or used\n'
+
+    # A steer queued, then a crash before its prompt hooks ran: the recovery
+    # runs them first, and a block takes it out of the queue unrun.
+    calm
+    write_hooks
+    behave UserPromptSubmit blockon:forbidden
+    serve "sse:$S/bash_hold.sse" "$text" "$text"
+    rm -f "$WS/started" "$WS/release" "$T/in" "$T/pj" "$T/pj-wal" "$T/pj-shm"
+    mkfifo "$T/in"
+    PIC_CRASH_AT=after-enqueue:1 "$PIC" --db "$T/pj" --workspace "$WS" --model fake/m --json --commands ask 'hold on' \
+        < "$T/in" > "$T/ev" 2> "$T/everr" &
+    rpid=$!
+    exec 3> "$T/in"
+    i=0; while [ ! -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "pending: never started"; sleep 0.05; done
+    printf '%s\n' '{"type":"steer","message":"forbidden after a crash"}' >&3
+    if wait "$rpid"; then fail "pending: no crash"; fi
+    exec 3>&-
+    touch "$WS/release"
+    "$PIC" --db "$T/pj" --workspace "$WS" dump | grep -q "^hook .* UserPromptSubmit .*ref=1 " ||
+        fail "pending: not journaled as pending: $("$PIC" --db "$T/pj" --workspace "$WS" dump | grep '^hook')"
+    "$PIC" --db "$T/pj" --workspace "$WS" --model fake/m run > /dev/null 2> "$T/everr" || fail "pending: recovery: $(cat "$T/everr")"
+    grep -q 'forbidden after a crash' "$T"/log/*.req && fail "pending: a blocked steer was delivered after the crash"
+    grep -q 'forbidden after a crash' "$T/h/log"/UserPromptSubmit.*.json || fail "pending: its hooks never ran"
+    "$PIC" --db "$T/pj" --workspace "$WS" dump | grep -q '^queued 1 .* cleared | forbidden after a crash' ||
+        fail "pending: $("$PIC" --db "$T/pj" --workspace "$WS" dump | grep '^queued')"
+    "$PIC" --db "$T/pj" --workspace "$WS" check > /dev/null || fail "pending: check"
+    printf 'PASS: a steer queued before a crash has its prompt hooks run before it can be delivered; a block keeps it out\n'
 fi

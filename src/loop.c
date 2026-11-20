@@ -1409,6 +1409,7 @@ int pic_queue_add_hooked(pic_store *s, const char *kind, const char *text, const
                  " FROM pic_submission WHERE id = ?",
                  "tti", kind, text, owner ? owner : answered) != 0 ||
         pic_hooks_claim(s, prompt_hooks, 0, sqlite3_last_insert_rowid(s->db)) != 0 ||
+        (!prompt_hooks && pic_hooks_mark_pending(s, sqlite3_last_insert_rowid(s->db)) != 0) ||
         pic_attach_images(s, 0, sqlite3_last_insert_rowid(s->db), images, nimages) != 0 ||
         (answered && admit_next(s, answered, &next) < 0) || pic_commit(s) != 0) {
         pic_rollback(s);
@@ -1637,16 +1638,6 @@ static int deliver_steering(pic_store *s, sqlite3_int64 submission) {
     return 0;
 }
 
-/* Prompt hooks for messages queued during a wait (commands.c) run before
- * anything can deliver the queue: a step of pic's own, outside any wait. */
-static void side_step(void) {
-    int was = pic_side_safe;
-    pic_side_safe = 1;
-    if (pic_side_idle) {
-        pic_side_idle();
-    }
-    pic_side_safe = was;
-}
 
 static int generate(pic_store *s, const char *workspace, pic_provider *provider, sqlite3_int64 submission) {
     sqlite3_int64 turn = 0, attempts = 0, generation, next = 0;
@@ -1682,16 +1673,16 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         return 1;
     }
     /* Steering queued meanwhile goes before the reply; after a compaction,
-     * steering that arrived while it ran (Pi polls again there too). */
-    if (deliver_steering(s, submission) != 0) {
+     * steering that arrived while it ran (Pi polls again there too). Each
+     * message's prompt hooks have run first. */
+    if (pic_hooks_run_pending(s) != 0 || deliver_steering(s, submission) != 0) {
         return -1;
     }
     rc = compact_step(s, provider, submission, turn);
     if (rc != 0) {
         return rc == 2 ? 0 : rc;
     }
-    side_step();
-    if (deliver_steering(s, submission) != 0 || pic_hooks_compact_start(s, submission) != 0) {
+    if (pic_hooks_run_pending(s) != 0 || deliver_steering(s, submission) != 0 || pic_hooks_compact_start(s, submission) != 0) {
         return -1;
     }
     /* Hook context journaled since the last request goes with this one. */
@@ -1756,7 +1747,10 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         return 0;
     }
     pic_fault("after-reply");
-    side_step(); /* an answer may admit the queue */
+    if (pic_hooks_run_pending(s) != 0) { /* an answer may admit the queue */
+        pic_reply_free(&reply);
+        return -1;
+    }
     price_reply(&reply);
     if (pic_begin(s) != 0 || record_reply(s, submission, generation, &reply, &fault, &next) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
@@ -1955,12 +1949,11 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
         /* Commands that arrived since the last wait, before looking for work:
          * a follow-up taken here after the last answer is admitted at once and
          * must be found below, not left for another process. */
-        pic_side_safe = 1;
         pic_side_poll(0);
-        if (pic_side_idle) {
-            pic_side_idle();
+        /* Prompt hooks of messages queued meanwhile (or before a crash). */
+        if (pic_hooks_run_pending(s) != 0) {
+            return -1;
         }
-        pic_side_safe = 0;
         /* The oldest admitted request, the running conversation's first. */
         if (query_int(s,
                       "SELECT id FROM pic_submission WHERE status='admitted' ORDER BY session_id IS NOT"
