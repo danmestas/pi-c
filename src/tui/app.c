@@ -36,6 +36,7 @@
 #include "sqlite3.h"
 #include "tui/editor.h"
 #include "tui/atfile.h"
+#include "tui/clipboard.h"
 #include "tui/fuzzy.h"
 #include "tui/markdown.h"
 #include "tui/render.h"
@@ -667,7 +668,7 @@ static char hook_owner[64];
 /* argv for this pic with the journal, workspace and model, then ARGS. commands:
  * its stdin is a pipe (c->in) for Pi's RPC lines, else /dev/null. */
 static int spawn_in(app *a, child *c, const char *const *args, int commands) {
-    const char *argv[34];
+    const char *argv[80];
     char exec_s[16], window_s[24];
     int n = 0, out[2], err[2], in[2] = {-1, -1};
     argv[n++] = a->o->self;
@@ -690,7 +691,7 @@ static int spawn_in(app *a, child *c, const char *const *args, int commands) {
         argv[n++] = "--thinking";
         argv[n++] = a->level;
     }
-    for (; *args && n < 33; args++) {
+    for (; *args && n < 79; args++) {
         argv[n++] = *args;
     }
     argv[n] = NULL;
@@ -1001,9 +1002,28 @@ static int run_bang(app *a, const char *msg) {
 
 /* ---- requests and their events ----------------------------------------- */
 
-static void start_request(app *a, const char *msg) {
-    const char *args[7];
-    int n = 0;
+/* A file descriptor holding IM's bytes, at offset 0: an unlinked temporary
+ * file, so ask's --image reads it as /dev/fd/N and nothing stays on disk. -1
+ * when it cannot be made. */
+static int image_fd(const tui_attachment *im) {
+    FILE *f = tmpfile();
+    int fd = -1;
+    if (!f) {
+        return -1;
+    }
+    if (fwrite(im->data, 1, im->len, f) == im->len && fflush(f) == 0 && (fd = dup(fileno(f))) >= 0 &&
+        lseek(fd, 0, SEEK_SET) != 0) {
+        close(fd);
+        fd = -1;
+    }
+    (void)fclose(f);
+    return fd;
+}
+
+static void start_request(app *a, const char *msg, const tui_attachment *images, size_t nimages) {
+    const char *args[4 + 2 * PIC_REQUEST_IMAGES + 2];
+    char paths[PIC_REQUEST_IMAGES][24];
+    int fds[PIC_REQUEST_IMAGES], n = 0, nfd = 0, bad = 0;
     args[n++] = "--json";
     args[n++] = "--commands";
     args[n++] = "ask";
@@ -1011,10 +1031,30 @@ static void start_request(app *a, const char *msg) {
         args[n++] = "--session";
         args[n++] = a->conversation;
     }
+    for (size_t i = 0; i < nimages && nfd < PIC_REQUEST_IMAGES; i++) {
+        if ((fds[nfd] = image_fd(&images[i])) < 0) {
+            bad = 1;
+            break;
+        }
+        (void)snprintf(paths[nfd], sizeof paths[nfd], "/dev/fd/%d", fds[nfd]);
+        args[n++] = "--image";
+        args[n++] = paths[nfd++];
+    }
     args[n++] = msg;
     args[n] = NULL;
+    if (bad) {
+        for (int i = 0; i < nfd; i++) {
+            close(fds[i]);
+        }
+        notice(a, RED, "pic: could not hold the attached images: %s", strerror(errno));
+        return;
+    }
     commit_user(a, msg);
-    if (spawn_in(a, &a->run, args, 1) != 0) {
+    n = spawn_in(a, &a->run, args, 1);
+    for (int i = 0; i < nfd; i++) {
+        close(fds[i]);
+    }
+    if (n != 0) {
         notice(a, RED, "pic: could not start the request: %s", strerror(errno));
         return;
     }
@@ -1037,14 +1077,17 @@ static void start_request(app *a, const char *msg) {
 
 /* A line of Pi's RPC commands to the running request: 0 when it was written. */
 static int send_command(app *a, const char *json) {
-    size_t n = strlen(json);
-    ssize_t w;
+    size_t n = strlen(json), at = 0;
+    ssize_t w = 0;
     if (a->run.in < 0) {
         return -1;
     }
-    /* Whole lines are far below the pipe's atomic size; a full pipe is a stuck child. */
-    w = write(a->run.in, json, n);
-    if (w == (ssize_t)n) {
+    /* A line with an image is megabytes: the child reads while this writes. A
+     * full pipe is a stuck child. */
+    while (at < n && (w = write(a->run.in, json + at, n - at)) > 0) {
+        at += (size_t)w;
+    }
+    if (at == n) {
         w = write(a->run.in, "\n", 1);
     }
     if (w < 0) {
@@ -1056,19 +1099,45 @@ static int send_command(app *a, const char *json) {
 }
 
 /* {"type":TYPE,"message":MSG} as a line, MSG JSON-escaped through SQLite. */
-static int send_message(app *a, const char *type, const char *msg) {
+static int send_message(app *a, const char *type, const char *msg, const tui_attachment *images, size_t nimages) {
     sqlite3_stmt *q = NULL;
+    text arr = {NULL, 0, 0};
     int rc = -1;
     if (a->run.in < 0 ||
-        sqlite3_prepare_v2(a->db, "SELECT json_object('type', ?1, 'message', ?2)", -1, &q, NULL) != SQLITE_OK) {
+        sqlite3_prepare_v2(a->db, "SELECT json_object('type', ?1, 'message', ?2, 'images', json(?3))", -1, &q, NULL) !=
+            SQLITE_OK) {
         return -1;
     }
+    /* Pi's ImageContent blocks: {"type":"image","data":BASE64,"mimeType":TYPE}; both are plain. */
+    (void)text_add(&arr, "[", 1);
+    for (size_t i = 0; i < nimages; i++) {
+        const char *mime = pic_image_sniff(images[i].data, images[i].len);
+        char *b64 = malloc(4 * ((images[i].len + 2) / 3) + 1);
+        if (!b64 || !mime) {
+            free(b64);
+            free(arr.buf);
+            sqlite3_finalize(q);
+            return -1;
+        }
+        (void)pic_base64_encode(images[i].data, images[i].len, b64);
+        const char *head = i ? ",{\"type\":\"image\",\"data\":\"" : "{\"type\":\"image\",\"data\":\"",
+                   *mid = "\",\"mimeType\":\"", *tail = "\"}";
+        (void)text_add(&arr, head, strlen(head));
+        (void)text_add(&arr, b64, strlen(b64));
+        (void)text_add(&arr, mid, strlen(mid));
+        (void)text_add(&arr, mime, strlen(mime));
+        (void)text_add(&arr, tail, strlen(tail));
+        free(b64);
+    }
+    (void)text_add(&arr, "]", 1);
     sqlite3_bind_text(q, 1, type, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 2, msg, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, arr.buf ? arr.buf : "[]", -1, SQLITE_STATIC);
     if (sqlite3_step(q) == SQLITE_ROW) {
         rc = send_command(a, (const char *)sqlite3_column_text(q, 0));
     }
     sqlite3_finalize(q);
+    free(arr.buf);
     return rc;
 }
 
@@ -1493,7 +1562,7 @@ static void run_queued(app *a) {
         if (next[0] == '/' && !template_for(a, next) && !skill_for(a, next)) {
             command(a, next);
         } else {
-            start_request(a, next);
+            start_request(a, next, NULL, 0);
         }
         free(next);
     }
@@ -3051,6 +3120,7 @@ static const char hotkeys[] =
     "Ctrl+K / Ctrl+U / Ctrl+W / Alt+D  kill (delete into the kill ring)   Ctrl+Y  yank   Alt+Y  yank-pop\n"
     "Ctrl+-  undo             Ctrl+]  jump to a character (Ctrl+Alt+] backward)\n"
     "Ctrl+G edit in $VISUAL / $EDITOR     Ctrl+X  copy the last reply     Ctrl+Z  suspend\n"
+    "Ctrl+V paste an image ([image #N], sent with the message), copied files (their paths) or text\n"
     "Up/Down history          Tab  complete a /command or a model name\n"
     "Fullscreen: PageUp/PageDown scroll the transcript, Ctrl+Home/Ctrl+End its top/bottom, the wheel scrolls,\n"
     "  dragging selects (copied at once, or with Ctrl+X when fullscreenCopyOnSelect is false)";
@@ -3265,7 +3335,7 @@ static void command(app *a, char *line) {
 /* Enter, or (follow) Alt+Enter. While a reply runs the message goes to it as
  * Pi's steer (Enter) or follow_up; /commands wait for it to end (they need the
  * journal it holds), as does everything when it takes no commands. */
-static void submit_mode(app *a, char *msg, int follow) {
+static void submit_mode(app *a, char *msg, int follow, const tui_attachment *images, size_t nimages) {
     if (run_bang(a, msg)) {
         return;
     }
@@ -3274,7 +3344,7 @@ static void submit_mode(app *a, char *msg, int follow) {
     } else if (a->working) {
         int plain = msg[0] != '/' || template_for(a, msg) || skill_for(a, msg);
         if (plain && !a->interrupted && !a->finishing && a->nsent + a->nsteer + a->nfollow < MAX_QUEUED &&
-            send_message(a, follow ? "follow_up" : "steer", msg) == 0) {
+            send_message(a, follow ? "follow_up" : "steer", msg, images, nimages) == 0) {
             a->sent_q[a->nsent++] = strdup(msg);
         } else if (a->nqueue < MAX_QUEUED) {
             a->queue[a->nqueue++] = strdup(msg);
@@ -3284,11 +3354,11 @@ static void submit_mode(app *a, char *msg, int follow) {
             a->queue[a->nqueue++] = strdup(msg);
         }
     } else {
-        start_request(a, msg);
+        start_request(a, msg, images, nimages);
     }
 }
 
-static void submit(app *a, char *msg) { submit_mode(a, msg, 0); }
+static void submit(app *a, char *msg) { submit_mode(a, msg, 0, NULL, 0); }
 
 /* The texts come back to the editor in front of what is typed there,
  * blank-line separated, as Pi's restoreQueuedMessagesToEditor does. */
@@ -3501,6 +3571,58 @@ static int scroll_key(app *a, const tui_key *k) {
     }
 }
 
+/* Text at the editor's cursor as a bracketed paste would put it. */
+static void paste_into_editor(app *a, char *t, size_t n) {
+    tui_key k = {.kind = TUI_KEY_PASTE, .paste = t, .paste_len = n};
+    (void)tui_editor_key(a->ed, &k);
+}
+
+/* Ctrl+V, Pi's handleClipboardPaste: files copied in Finder go in as their
+ * paths (with a space where they would touch a word), an image is attached
+ * and shown as "[image #N]", else the clipboard's text is pasted. */
+static void clipboard_paste(app *a) {
+    tui_clip c;
+    switch (tui_clipboard_read(&c)) {
+    case TUI_CLIP_FILES: {
+        const char *cur = tui_editor_text(a->ed);
+        size_t at = tui_editor_cursor(a->ed), n = strlen(c.text);
+        char *t;
+        int lead = at > 0 && !isspace((unsigned char)cur[at - 1]), trail = cur[at] && !isspace((unsigned char)cur[at]);
+        for (const char *q = c.text; *q; q++) {
+            if (*q != '\n' && iscntrl((unsigned char)*q)) {
+                notice(a, RED, "Failed to paste from clipboard: Clipboard file path contains control characters");
+                tui_clip_free(&c);
+                return;
+            }
+        }
+        if ((t = malloc(n + 3)) != NULL) {
+            (void)snprintf(t, n + 3, "%s%s%s", lead ? " " : "", c.text, trail ? " " : "");
+            paste_into_editor(a, t, strlen(t));
+            free(t);
+        }
+        break;
+    }
+    case TUI_CLIP_IMAGE: {
+        pic_image im = {.mime = NULL, .data = c.image, .len = c.image_len};
+        char why[160];
+        if (tui_editor_attached(a->ed) >= PIC_REQUEST_IMAGES) {
+            notice(a, RED, "Failed to paste from clipboard: at most %d images go with a message", PIC_REQUEST_IMAGES);
+        } else if (pic_image_check(&im, NULL, why, sizeof why) != PIC_IMAGE_OK) {
+            notice(a, RED, "Failed to paste from clipboard: %s", why);
+        } else if (tui_editor_attach(a->ed, c.image, c.image_len) > 0) {
+            c.image = NULL; /* the editor has it */
+        }
+        break;
+    }
+    case TUI_CLIP_TEXT:
+        paste_into_editor(a, c.text, strlen(c.text));
+        break;
+    default:
+        break;
+    }
+    tui_clip_free(&c);
+}
+
 static void on_key(app *a, tui_key *k) {
     int follow_next = 0;
     tui_key enter = {.kind = TUI_KEY_ENTER};
@@ -3637,6 +3759,9 @@ static void on_key(app *a, tui_key *k) {
     case TUI_KEY_CTRL_O:
         a->expand_tools = !a->expand_tools;
         return;
+    case TUI_KEY_CTRL_V:
+        clipboard_paste(a);
+        return;
     default:
         break;
     }
@@ -3645,13 +3770,28 @@ static void on_key(app *a, tui_key *k) {
         k = &enter;
     }
     if (tui_editor_key(a->ed, k) == TUI_EDIT_SUBMIT) {
-        char *msg = tui_editor_take(a->ed);
+        tui_attachment *images = NULL;
+        size_t nimages = 0;
+        char *msg;
+        /* Images go with the message, to a request or to the running one as a steer or follow-up;
+         * the queues keep only text, so they wait (the editor is left as it is). */
+        if (tui_editor_attached(a->ed) > 0 &&
+            (a->bash.running ||
+             (a->working && (a->interrupted || a->finishing || a->nsent + a->nsteer + a->nfollow >= MAX_QUEUED)))) {
+            notice(a, RED, "images cannot be queued: send this once the reply has ended");
+            return;
+        }
+        msg = tui_editor_take_attached(a->ed, &images, &nimages);
         if (msg) {
             if (a->status[0] && !a->working) {
                 a->status[0] = '\0';
             }
-            submit_mode(a, msg, follow_next);
+            submit_mode(a, msg, follow_next, images, nimages);
         }
+        for (size_t i = 0; i < nimages; i++) {
+            free(images[i].data);
+        }
+        free(images);
         free(msg);
     }
 }

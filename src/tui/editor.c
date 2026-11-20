@@ -6,6 +6,7 @@
  * table exactly. Paste numbering restarts after each submit/clear. */
 #include "tui/editor.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,8 @@
 typedef struct {
     char *marker, *content;
     size_t marker_len;
+    unsigned char *img; /* an attached image's bytes (content is then the marker itself) */
+    size_t img_len;
 } paste;
 
 typedef struct {
@@ -42,7 +45,7 @@ struct tui_editor {
     char *saved;  /* the unsent text while browsing history */
     paste *pastes;
     size_t npaste;
-    int next_paste;
+    int next_paste, next_image;
     long want_col; /* column kept across UP/DOWN; -1: none */
     char **ring;   /* kill ring, newest last */
     size_t nring;
@@ -56,7 +59,7 @@ tui_editor *tui_editor_new(void)
 {
     tui_editor *e = calloc(1, sizeof *e);
     if (e)
-        e->next_paste = 1, e->want_col = -1;
+        e->next_paste = e->next_image = 1, e->want_col = -1;
     return e;
 }
 
@@ -65,11 +68,12 @@ static void pastes_clear(tui_editor *e)
     for (size_t i = 0; i < e->npaste; i++) {
         free(e->pastes[i].marker);
         free(e->pastes[i].content);
+        free(e->pastes[i].img);
     }
     free(e->pastes);
     e->pastes = NULL;
     e->npaste = 0;
-    e->next_paste = 1;
+    e->next_paste = e->next_image = 1;
 }
 
 static void undo_clear(tui_editor *e)
@@ -184,6 +188,8 @@ static size_t word_right(const tui_editor *e, size_t pos)
     return pos;
 }
 
+static void snapshot(tui_editor *e);
+
 /* ---- paste markers ----------------------------------------------------- */
 
 /* Length of the known paste marker that starts at pos (0: none). */
@@ -258,6 +264,8 @@ static int insert_paste(tui_editor *e, const char *s, size_t n)
     }
     memcpy(p->marker, marker, (size_t)ml + 1);
     p->marker_len = (size_t)ml;
+    p->img = NULL;
+    p->img_len = 0;
     memcpy(p->content, s, n);
     p->content[n] = 0;
     if (ins(e, e->cur, marker, (size_t)ml) != 0) {
@@ -269,6 +277,73 @@ static int insert_paste(tui_editor *e, const char *s, size_t n)
     e->next_paste++;
     e->cur += (size_t)ml;
     return 0;
+}
+
+int tui_editor_attach(tui_editor *e, unsigned char *data, size_t len)
+{
+    char marker[32];
+    int id = e->next_image;
+    int ml = snprintf(marker, sizeof marker, "[image #%d]", id);
+    paste *np = realloc(e->pastes, (e->npaste + 1) * sizeof *np);
+    if (!np)
+        return -1;
+    e->pastes = np;
+    paste *p = &np[e->npaste];
+    p->marker = strdup(marker);
+    p->content = strdup(marker);
+    if (!p->marker || !p->content) {
+        free(p->marker);
+        free(p->content);
+        return -1;
+    }
+    p->marker_len = (size_t)ml;
+    p->img = data;
+    p->img_len = len;
+    snapshot(e);
+    if (ins(e, e->cur, marker, (size_t)ml) != 0) {
+        free(p->marker);
+        free(p->content);
+        return -1;
+    }
+    e->npaste++;
+    e->next_image++;
+    e->cur += (size_t)ml;
+    e->last = ACT_NONE;
+    e->want_col = -1;
+    return id;
+}
+
+/* The table entries of the image markers in the text, in text order, each once. */
+static size_t attached_entries(const tui_editor *e, const paste **out, size_t cap)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < e->len;) {
+        const paste *p = NULL;
+        size_t m = marker_at(e, i, &p);
+        if (m && p->img) {
+            size_t k = 0;
+            while (k < n && out && out[k] != p)
+                k++;
+            if (!out || k == n) {
+                if (out && n < cap)
+                    out[n] = p;
+                n++;
+            }
+        }
+        i += m ? m : 1;
+    }
+    return n;
+}
+
+size_t tui_editor_attached(const tui_editor *e)
+{
+    const paste **seen = calloc(e->npaste + 1, sizeof *seen);
+    size_t n;
+    if (!seen)
+        return 0;
+    n = attached_entries(e, seen, e->npaste);
+    free(seen);
+    return n;
 }
 
 /* ---- text replacement and history -------------------------------------- */
@@ -364,13 +439,42 @@ char *tui_editor_expanded(const tui_editor *e)
     return out;
 }
 
-char *tui_editor_take(tui_editor *e)
+char *tui_editor_take_attached(tui_editor *e, tui_attachment **list, size_t *n)
 {
     char *out = tui_editor_expanded(e);
+    const paste **seen = NULL;
     if (!out)
         return NULL;
+    *list = NULL;
+    *n = 0;
+    if (e->npaste && (seen = calloc(e->npaste, sizeof *seen))) {
+        size_t got = attached_entries(e, seen, e->npaste);
+        tui_attachment *l = got ? calloc(got, sizeof *l) : NULL;
+        if (l) {
+            for (size_t i = 0; i < got; i++) {
+                paste *p = (paste *)(uintptr_t)seen[i];
+                l[i].data = p->img;
+                l[i].len = p->img_len;
+                p->img = NULL; /* moved out: clear frees only what is left */
+            }
+            *list = l;
+            *n = got;
+        }
+        free(seen);
+    }
     history_add(e, out);
     tui_editor_clear(e);
+    return out;
+}
+
+char *tui_editor_take(tui_editor *e)
+{
+    tui_attachment *list = NULL;
+    size_t n = 0;
+    char *out = tui_editor_take_attached(e, &list, &n);
+    for (size_t i = 0; i < n; i++)
+        free(list[i].data);
+    free(list);
     return out;
 }
 
