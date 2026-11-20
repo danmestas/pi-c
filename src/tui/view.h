@@ -8,6 +8,19 @@
 
 #include "width.h"
 
+/* Pi's theme colours (dark.json / light.json, okhsl converted with Pi's own
+ * okhslToRgb), as SGR strings valid for the life of the process: truecolor
+ * when COLORTERM says so, else the nearest 256-colour. Light when
+ * COLORFGBG names a light background (7 or 15), else dark. */
+const char *tui_color_user_bg(void);   /* userMessageBg: blueBg */
+const char *tui_color_user_fg(void);   /* userMessageText */
+const char *tui_color_border(void);    /* border */
+
+/* One editor border row of exactly cols columns in the border colour: "─"
+ * all the way, or "── " then status (wrapped in status_sgr, shortened to fit)
+ * then "─" to the edge. status NULL or "": no status. 0 or -1. */
+int tui_border_line(const char *status_sgr, const char *status, size_t cols, tui_lines *out);
+
 /* Pi's formatToolDuration: "4.2s", "1m 5s", "1h 2m 3s". */
 void tui_fmt_duration(long ms, char *out, size_t cap);
 /* Pi's formatTokens: "999", "1.5k", "15k", "1.5M". */

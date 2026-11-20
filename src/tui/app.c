@@ -301,6 +301,7 @@ static void notice(app *a, const char *style, const char *fmt, ...) {
 /* A message the user sent, on Pi's user-message background. */
 static void commit_user(app *a, const char *msg) {
     tui_lines l = {NULL, 0, 0};
+    (void)tui_lines_add(&l, "", 0);
     (void)tui_user_message_lines(msg, a->cols > 2 ? (size_t)a->cols : 2, a->links, &l);
     (void)tui_lines_add(&l, "", 0);
     commit_lines(a, &l);
@@ -532,18 +533,22 @@ static void draw(app *a) {
             add_fit(&tail, at == a->pick_at ? CYAN : "", line, a->cols);
         }
     } else {
+        const char *bsgr = DIM, *bst = "";
+        char bbuf[1024];
         if (a->working) {
             char retry[160];
             if (a->retry_n > 0) {
                 tui_retry_status(a->retry_n, a->retry_max, a->retry_delay, now_ms() - a->retry_at, retry, sizeof retry);
             }
-            (void)snprintf(line, sizeof line, "%s %s", frames[a->spin % 10],
+            (void)snprintf(bbuf, sizeof bbuf, "%s %s", frames[a->spin % 10],
                            a->interrupted ? "Stopping\xe2\x80\xa6" : a->retry_n > 0 ? retry : a->status[0] ? a->status : "Working\xe2\x80\xa6 (esc to interrupt)");
-            add_fit(&tail, a->retry_n > 0 || a->status[0] ? YELLOW : DIM, line, a->cols);
+            bst = bbuf;
+            bsgr = a->retry_n > 0 || a->status[0] ? YELLOW : DIM;
         } else if (a->flash[0] && now_ms() < a->flash_until) {
-            add_fit(&tail, DIM, a->flash, a->cols);
+            bst = a->flash;
         } else if (a->status[0]) {
-            add_fit(&tail, YELLOW, a->status, a->cols);
+            bst = a->status;
+            bsgr = YELLOW;
         }
         if (a->nsteer + a->nfollow + a->nqueue > 0) { /* Pi's pending-messages rows */
             (void)tui_lines_add(&tail, "", 0);
@@ -562,12 +567,15 @@ static void draw(app *a) {
             add_fit(&tail, DIM, " \xe2\x86\xb3 alt+up to edit all queued messages", a->cols);
         }
         {
-            size_t before = tail.n;
+            size_t before, cols = a->cols > 2 ? (size_t)a->cols : 2;
             int er = 0, ec = 0;
-            if (tui_editor_render(a->ed, a->cols > 2 ? (size_t)a->cols : 2, &tail, &er, &ec) == 0) {
+            (void)tui_border_line(bsgr, bst, cols, &tail); /* Pi's editor: status in the top border */
+            before = tail.n;
+            if (tui_editor_render(a->ed, cols, &tail, &er, &ec) == 0) {
                 crow = (int)before + er;
                 ccol = ec;
             }
+            (void)tui_border_line(NULL, "", cols, &tail);
         }
         menu_lines(a, &tail);
     }
