@@ -1,0 +1,8 @@
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"**Plan**\n","thought":true}]}}],"usageMetadata":{"promptTokenCount":30,"totalTokenCount":30},"modelVersion":"gemini-2.5-flash","responseId":"resp-aaa"}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Check the file.","thought":true,"thoughtSignature":"c2lnLXRob3VnaHQ="}]}}],"usageMetadata":{"promptTokenCount":30,"totalTokenCount":30},"modelVersion":"gemini-2.5-flash","responseId":"resp-aaa"}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hello, "}]}}],"usageMetadata":{"promptTokenCount":30,"totalTokenCount":30},"modelVersion":"gemini-2.5-flash","responseId":"resp-aaa"}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"\"world\"\n"},{"text":"","thoughtSignature":"c2lnLXRleHQ="}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":30,"candidatesTokenCount":5,"totalTokenCount":47,"cachedContentTokenCount":10,"thoughtsTokenCount":12},"modelVersion":"gemini-2.5-flash","responseId":"resp-aaa"}
+

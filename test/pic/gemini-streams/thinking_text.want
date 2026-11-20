@@ -1,0 +1,6 @@
+result: ok
+stop: stop
+usage: {"input_tokens":20,"output_tokens":17,"cache_read_input_tokens":10,"reasoning_tokens":12,"total_tokens":47}
+id: resp-aaa
+native: [{"text":"**Plan**\nCheck the file.","thought":true,"thoughtSignature":"c2lnLXRob3VnaHQ="},{"text":"Hello, \"world\"\n","thoughtSignature":"c2lnLXRleHQ="}]
+neutral: [{"type":"thinking","thinking":"**Plan**\nCheck the file.","signature":"c2lnLXRob3VnaHQ="},{"type":"text","text":"Hello, \"world\"\n","textSignature":"c2lnLXRleHQ="}]
