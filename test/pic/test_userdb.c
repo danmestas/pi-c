@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "platform.h"
+#include "procs.h"
 #include "userdb.h"
 
 #define WRITERS 8
@@ -222,11 +223,128 @@ static void test_contention(void) {
     assert(failed == 0);
 }
 
+typedef struct {
+    int n, running;
+    long long last_id;
+    pic_proc last;
+    char kind[32], command[64];
+} proc_seen;
+
+static int proc_count(void *ctx, const pic_proc *p) {
+    proc_seen *s = ctx;
+    s->n++;
+    s->running += p->ended_ms == 0;
+    s->last_id = p->id;
+    s->last = *p;
+    snprintf(s->kind, sizeof s->kind, "%s", p->kind);
+    snprintf(s->command, sizeof s->command, "%s", p->command);
+    s->last.kind = s->kind;
+    s->last.command = s->command;
+    s->last.workspace = s->last.conversation = NULL;
+    return 0;
+}
+
+static void test_proc_table(void) {
+    pic_proc p = {0, "bash", "echo hi", "/w", "c1", 4242, 4242, 4000, 77, 0, 0, -1, 0};
+    proc_seen seen;
+    long long a, b, old;
+    a = pic_proc_add(&p);
+    assert(a > 0);
+    p.kind = "async-hook";
+    p.workspace = p.conversation = NULL;
+    b = pic_proc_add(&p);
+    assert(b > a);
+    memset(&seen, 0, sizeof seen);
+    assert(pic_procs_each(0, proc_count, &seen) == 0 && seen.n == 2 && seen.running == 2);
+    assert(seen.last.id == b && strcmp(seen.kind, "async-hook") == 0 && seen.last.pid == 4242 && seen.last.pgid == 4242 &&
+           seen.last.start_token == 77 && seen.last.owner_pid == 4000 && seen.last.started_ms > 0 &&
+           seen.last.exit_code == -1 && seen.last.signal == 0);
+    /* A row ends once: the first end stands. */
+    assert(pic_proc_finish(a, 3, 0) == 0);
+    assert(pic_proc_finish(a, 9, 9) == 0);
+    memset(&seen, 0, sizeof seen);
+    assert(pic_procs_each(0, proc_count, &seen) == 0 && seen.n == 1 && seen.last.id == b);
+    memset(&seen, 0, sizeof seen);
+    assert(pic_procs_each(1, proc_count, &seen) == 0 && seen.n == 2 && seen.running == 1);
+    assert(pic_proc_finish(b, -1, 15) == 0);
+    memset(&seen, 0, sizeof seen);
+    assert(pic_procs_each(1, proc_count, &seen) == 0 && seen.n == 2 && seen.running == 0 && seen.last.exit_code == -1 &&
+           seen.last.signal == 15 && seen.last.ended_ms > 0);
+    /* Prune: a row that ended or started before the cutoff goes, a later one stays. */
+    p.started_ms = 1;
+    old = pic_proc_add(&p);
+    assert(old > 0);
+    assert(pic_procs_prune(pic_platform_get()->wall_ns() / 1000000 - 1000) == 0);
+    memset(&seen, 0, sizeof seen);
+    assert(pic_procs_each(1, proc_count, &seen) == 0 && seen.n == 2 && seen.last_id == b);
+    assert(pic_procs_prune(pic_platform_get()->wall_ns() / 1000000 + 60000) == 0);
+    memset(&seen, 0, sizeof seen);
+    assert(pic_procs_each(1, proc_count, &seen) == 0 && seen.n == 0);
+    puts("procs: table add, end once, list, prune");
+}
+
+/* A process in a group of its own, whose parent (a middle process that
+ * reaps it, as a hook's watchdog does) is not the test: so a kill leaves no
+ * zombie behind for pid-liveness to see. Every process has its own deadline. */
+static pid_t sleeper(void) {
+    int fds[2];
+    pid_t pid = -1, middle;
+    assert(pipe(fds) == 0);
+    middle = fork();
+    if (middle == 0) {
+        pid_t s = fork();
+        if (s == 0) {
+            alarm(30);
+            setpgid(0, 0);
+            for (;;) {
+                pause();
+            }
+        }
+        alarm(30);
+        setpgid(s, s);
+        assert(write(fds[1], &s, sizeof s) == (ssize_t)sizeof s);
+        (void)waitpid(s, NULL, 0);
+        _exit(0);
+    }
+    assert(read(fds[0], &pid, sizeof pid) == (ssize_t)sizeof pid);
+    close(fds[0]);
+    close(fds[1]);
+    (void)waitpid(middle, NULL, WNOHANG);
+    return pid;
+}
+
+static void test_liveness(void) {
+    long long self = pic_proc_start_token((long)getpid());
+    pid_t child = sleeper();
+    long long tok = pic_proc_start_token((long)child);
+    pic_proc row = {0, "bash", "sleep", NULL, NULL, child, child, getpid(), tok, 0, 0, -1, 0};
+    pic_proc reused = row;
+    assert(pic_proc_alive((long)getpid(), self));
+    assert(pic_proc_alive((long)child, tok) && pic_proc_running(&row));
+    if (self != 0) {
+        /* The pid is alive but belongs to another process than the one recorded. */
+        assert(tok != 0);
+        reused.start_token = tok + 12345;
+        assert(!pic_proc_alive((long)child, reused.start_token) && !pic_proc_running(&reused));
+        assert(pic_proc_kill(&reused, 100) == -1 && pic_proc_alive((long)child, tok)); /* nothing signaled */
+    }
+    /* An unknown token (0) falls back to the pid alone. */
+    assert(pic_proc_alive((long)child, 0));
+    /* Killed by group: SIGTERM ends it. */
+    assert(pic_proc_kill(&row, 3000) == 0);
+    assert(!pic_proc_alive((long)child, tok));
+    assert(pic_proc_kill(&row, 100) == -1 && !pic_proc_running(&row));
+    assert(!pic_proc_alive(0, 0) && !pic_proc_alive(-5, 0));
+    puts("procs: liveness, pid reuse by start token, kill");
+}
+
 int main(void) {
     test_settings();
     test_project_table();
     test_busy();
     test_contention();
+    test_proc_table();
+    test_liveness();
     puts("test_userdb: all passed");
     return 0;
 }

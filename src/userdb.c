@@ -15,6 +15,7 @@
 #define USERDB_VERSION "1"
 
 static sqlite3 *conn;
+static pid_t conn_pid;
 
 static const char schema[] =
     "CREATE TABLE IF NOT EXISTS picu_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
@@ -43,6 +44,14 @@ static const char schema[] =
     "   instr(substr(remote, instr(remote, '://') + 3) || '/', '/') - 1), '@') = 0),"
     " cred TEXT, kind TEXT NOT NULL CHECK(kind IN ('fossil', 'zit')),"
     " state TEXT NOT NULL CHECK(state IN ('cloning', 'ready')), created_ms INTEGER NOT NULL);"
+    /* A process pic started (procs.c): kind, the command (truncated), the
+     * conversation and workspace that started it, pid and process group, the
+     * OS's start token for pid (so a reused pid is not mistaken for it), the
+     * pic process that recorded it (owner_pid), and, once it ends, when and
+     * how (exit_code, signal; NULL when not known). ended_ms NULL: running. */
+    "CREATE TABLE IF NOT EXISTS picu_proc(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, command TEXT NOT NULL,"
+    " workspace TEXT, conversation TEXT, pid INTEGER NOT NULL, pgid INTEGER NOT NULL, start_token INTEGER NOT NULL,"
+    " owner_pid INTEGER NOT NULL, started_ms INTEGER NOT NULL, ended_ms INTEGER, exit_code INTEGER, signal INTEGER);"
     "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('schema_version', '" USERDB_VERSION "');";
 
 static int home_path(const char *name, char *out, size_t cap) {
@@ -211,9 +220,12 @@ sqlite3 *pic_userdb(char *err, size_t errcap) {
     char path[PATH_MAX], dir[PATH_MAX];
     const char *home = getenv("HOME");
     sqlite3 *db = NULL;
-    if (conn) {
+    if (conn && conn_pid == getpid()) {
         return conn;
     }
+    /* A connection inherited across fork is not this process's to use or
+     * close (its locks and WAL state belong to the parent): left alone. */
+    conn = NULL;
     if (!home || !*home || snprintf(dir, sizeof dir, "%s/.pic", home) >= (int)sizeof dir ||
         home_path("pic.sqlite", path, sizeof path) != 0) {
         if (err) {
@@ -238,11 +250,14 @@ sqlite3 *pic_userdb(char *err, size_t errcap) {
     }
     (void)chmod(path, 0600);
     conn = db;
+    conn_pid = getpid();
     return conn;
 }
 
 void pic_userdb_close(void) {
-    sqlite3_close(conn);
+    if (conn && conn_pid == getpid()) {
+        sqlite3_close(conn);
+    }
     conn = NULL;
 }
 
@@ -444,4 +459,120 @@ int pic_projects_each(int (*fn)(void *ctx, const pic_project *p), void *ctx) {
             return 0;
         }
     }
+}
+
+/* ---- picu_proc: the processes pic started ---------------------------------- */
+
+/* One short write that does not wait for the disk: these rows are a
+ * convenience, and a full fsync per command start would cost more than the
+ * command's bookkeeping is worth. The connection's setting is put back. */
+static int proc_write(sqlite3 *db, sqlite3_stmt *q) {
+    int rc;
+    (void)sqlite3_exec(db, "PRAGMA synchronous=OFF", NULL, NULL, NULL);
+    rc = sqlite3_step(q);
+    (void)sqlite3_exec(db, "PRAGMA synchronous=FULL", NULL, NULL, NULL);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
+static void bind_opt(sqlite3_stmt *q, int i, const char *text) {
+    if (text && *text) {
+        sqlite3_bind_text(q, i, text, -1, SQLITE_STATIC);
+    }
+}
+
+long long pic_proc_add(const pic_proc *p) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    long long id = -1;
+    if (db && sqlite3_prepare_v2(db,
+                                 "INSERT INTO picu_proc(kind, command, workspace, conversation, pid, pgid, start_token,"
+                                 " owner_pid, started_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                 -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, p->kind, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, p->command, -1, SQLITE_STATIC);
+        bind_opt(q, 3, p->workspace);
+        bind_opt(q, 4, p->conversation);
+        sqlite3_bind_int64(q, 5, p->pid);
+        sqlite3_bind_int64(q, 6, p->pgid);
+        sqlite3_bind_int64(q, 7, p->start_token);
+        sqlite3_bind_int64(q, 8, p->owner_pid);
+        sqlite3_bind_int64(q, 9, p->started_ms ? p->started_ms : now_ms());
+        if (proc_write(db, q) == 0) {
+            id = sqlite3_last_insert_rowid(db);
+        }
+    }
+    sqlite3_finalize(q);
+    return id;
+}
+
+int pic_proc_finish(long long id, int exit_code, int sig) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    if (db && sqlite3_prepare_v2(db,
+                                 "UPDATE picu_proc SET ended_ms = ?2, exit_code = ?3, signal = ?4"
+                                 " WHERE id = ?1 AND ended_ms IS NULL",
+                                 -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, id);
+        sqlite3_bind_int64(q, 2, now_ms());
+        if (exit_code >= 0) {
+            sqlite3_bind_int(q, 3, exit_code);
+        }
+        if (sig > 0) {
+            sqlite3_bind_int(q, 4, sig);
+        }
+        rc = proc_write(db, q);
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
+int pic_procs_each(int all, int (*fn)(void *ctx, const pic_proc *p), void *ctx) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    if (!db || sqlite3_prepare_v2(db,
+                                  "SELECT id, kind, command, workspace, conversation, pid, pgid, start_token, owner_pid,"
+                                  " started_ms, ended_ms, exit_code, signal FROM picu_proc"
+                                  " WHERE ?1 OR ended_ms IS NULL ORDER BY id",
+                                  -1, &q, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_int(q, 1, all ? 1 : 0);
+    for (;;) {
+        pic_proc p;
+        int rc = sqlite3_step(q);
+        if (rc != SQLITE_ROW) {
+            sqlite3_finalize(q);
+            return rc == SQLITE_DONE ? 0 : -1;
+        }
+        p.id = sqlite3_column_int64(q, 0);
+        p.kind = (const char *)sqlite3_column_text(q, 1);
+        p.command = (const char *)sqlite3_column_text(q, 2);
+        p.workspace = (const char *)sqlite3_column_text(q, 3);
+        p.conversation = (const char *)sqlite3_column_text(q, 4);
+        p.pid = sqlite3_column_int64(q, 5);
+        p.pgid = sqlite3_column_int64(q, 6);
+        p.start_token = sqlite3_column_int64(q, 7);
+        p.owner_pid = sqlite3_column_int64(q, 8);
+        p.started_ms = sqlite3_column_int64(q, 9);
+        p.ended_ms = sqlite3_column_int64(q, 10);
+        p.exit_code = sqlite3_column_type(q, 11) == SQLITE_NULL ? -1 : sqlite3_column_int(q, 11);
+        p.signal = sqlite3_column_int(q, 12);
+        if (fn(ctx, &p)) {
+            sqlite3_finalize(q);
+            return 0;
+        }
+    }
+}
+
+int pic_procs_prune(long long before_ms) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    if (db && sqlite3_prepare_v2(db, "DELETE FROM picu_proc WHERE coalesce(ended_ms, started_ms) < ?1", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, before_ms);
+        rc = proc_write(db, q);
+    }
+    sqlite3_finalize(q);
+    return rc;
 }

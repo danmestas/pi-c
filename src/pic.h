@@ -151,7 +151,19 @@ typedef struct {
      * (first call: empty). NULL: no live updates. */
     void (*partial)(void *ctx, const char *text);
     void *partial_ctx;
+    /* bash: what `pic ps` calls the command ("bash" when NULL). */
+    const char *proc_kind;
 } pic_tool_hooks;
+/* Where the host executor reports the processes it starts, for `pic ps`
+ * (procs.c has the implementation; a build or test without it reports
+ * nothing). start returns a handle for end (-1: not recorded); both are
+ * best-effort and are called only in pic itself (a forked child reports to
+ * it over its pipe and never touches the database). */
+typedef struct {
+    long long (*start)(const char *kind, const char *command, long pid, long pgid);
+    void (*end)(long long id, int exit_code, int sig);
+} pic_proc_sink;
+void pic_proc_sink_set(const pic_proc_sink *sink);
 /* Tool arguments from the call's JSON input. Strings are NULL when absent or
  * not strings; bad_input, when set, is reported instead of running. */
 typedef struct {

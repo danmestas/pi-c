@@ -16,6 +16,7 @@
 #include "catalog.h"
 #include "userdb.h"
 #include "pic.h"
+#include "procs.h"
 #include "prompts.h"
 #include "skills.h"
 #include "platform.h"
@@ -336,6 +337,10 @@ static void print_usage(FILE *out) {
           "       pic [options] skills [--json]   the skills (~/.pic/skills, and the trusted workspace's .pic/skills; symlinks followed):\n"
           "           listed in the system prompt; /skill:NAME ARGS in a message sends the skill's instructions and ARGS\n"
           ,
+          out);
+    fputs("       pic ps [--all] [--json] | ps --kill ID|--all   the processes pic started that are still running (hooks,\n"
+          "           bash and \"!\" commands, the terminal's request children); --all adds recent finished ones; --kill\n"
+          "           stops one (or all) by process group. Processes a hook script starts on its own are not tracked.\n",
           out);
     fputs("       pic [options] hooks   the command hooks of ~/.pic/hooks.json (and the trusted workspace's .pic/hooks.json),\n"
           "           Claude Code's shape and events (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PreCompact,\n"
@@ -1265,6 +1270,11 @@ int main(int argc, char **argv) {
         free(def);
         model = saved;
     }
+    if (i < argc && strcmp(argv[i], "ps") == 0) { /* picu_proc in ~/.pic/pic.sqlite */
+        return pic_ps_command(argc - i - 1, argv + i + 1);
+    }
+    pic_proc_sink_set(&pic_procs_sink);
+    pic_procs_init(!json_events);
     if (i < argc && strcmp(argv[i], "models") == 0) {
         return models_command(argc - i - 1, argv + i + 1);
     }
@@ -1384,7 +1394,9 @@ int main(int argc, char **argv) {
     }
     {
         char real[PATH_MAX];
-        (void)pic_workspace_touch(realpath(workspace, real) ? real : workspace, db);
+        const char *ws = realpath(workspace, real) ? real : workspace;
+        (void)pic_workspace_touch(ws, db);
+        pic_proc_scope(ws, NULL);
     }
     if (strcmp(argv[i], "ask") == 0) {
         rc = ask_command(&s, workspace, model, exec_seconds, argc - i - 1, argv + i + 1);
