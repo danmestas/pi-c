@@ -23,6 +23,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "hooks.h"
@@ -40,6 +41,7 @@
 #include "tui/term.h"
 #include "tui/tui.h"
 #include "tui/view.h"
+#include "tui/viewport.h"
 #include "tui/width.h"
 #include "userdb.h"
 
@@ -195,6 +197,11 @@ typedef struct {
     size_t *ov_order, ov_m;
     int ov_n, ov_sel;
     char *ov_data; /* /share: the page waiting for a yes */
+    /* fullscreen (Pi's tuiMode and fullscreen* settings) */
+    int copy_on_select;
+    tui_wheel wheel;
+    char flash[64];   /* a short confirmation in the status row ("Copied!") */
+    long flash_until;
 } app;
 
 /* How long a stopping request gets after SIGINT before SIGTERM, and after
@@ -207,6 +214,7 @@ enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE
 
 static volatile sig_atomic_t resized;
 static volatile pid_t child_pid; /* the running request, for on_stop */
+extern char **environ;
 static int wake_pipe[2] = {-1, -1};
 
 static long now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000); }
@@ -220,14 +228,38 @@ static void on_winch(int sig) {
     }
 }
 
+/* With hooks configured: `pic hooks end other` with this interface's
+ * PIC_HOOK_OWNER, made ready at start so on_stop runs it with
+ * async-signal-safe calls alone. */
+static char *stop_argv[10];
+static char **stop_envp;
+static char stop_owner[96];
+
 /* Terminated, hung up or crashed: the terminal is put back, and a running
  * request is cancelled (pic finishes the cancel on its own; it ignores a
- * reader that went away). */
+ * reader that went away). With hooks, a detached process ends the
+ * conversations (SessionEnd) once that request has let the journal go. */
 static void on_stop(int sig) {
-    if (child_pid > 0) {
-        (void)kill(child_pid, SIGINT);
+    pid_t run = child_pid;
+    if (run > 0) {
+        (void)kill(run, SIGINT);
     }
     tui_term_restore();
+    if (stop_envp && fork() == 0) {
+        int null = open("/dev/null", O_RDWR);
+        if (null >= 0) {
+            (void)dup2(null, STDIN_FILENO);
+            (void)dup2(null, STDOUT_FILENO);
+            (void)dup2(null, STDERR_FILENO);
+        }
+        (void)setsid();
+        for (int i = 0; run > 0 && kill(run, 0) == 0 && i < 200; i++) { /* at most 10 s */
+            struct timespec pause = {0, 50000000};
+            (void)nanosleep(&pause, NULL);
+        }
+        execve(stop_argv[0], stop_argv, stop_envp);
+        _exit(127);
+    }
     (void)signal(sig, SIG_DFL);
     (void)raise(sig);
 }
@@ -535,6 +567,8 @@ static void draw(app *a) {
             (void)snprintf(line, sizeof line, "%s %s", frames[a->spin % 10],
                            a->interrupted ? "Stopping\xe2\x80\xa6" : a->retry_n > 0 ? retry : a->status[0] ? a->status : "Working\xe2\x80\xa6 (esc to interrupt)");
             add_fit(&tail, a->retry_n > 0 || a->status[0] ? YELLOW : DIM, line, a->cols);
+        } else if (a->flash[0] && now_ms() < a->flash_until) {
+            add_fit(&tail, DIM, a->flash, a->cols);
         } else if (a->status[0]) {
             add_fit(&tail, YELLOW, a->status, a->cols);
         }
@@ -610,13 +644,14 @@ static void draw(app *a) {
         tui_bash b = {a->bash.cmd, a->bash.live ? a->bash.live : "", TUI_BASH_RUNNING, 0, a->bash.no_context};
         (void)tui_bash_lines(&b, a->expand_tools, a->cols > 2 ? (size_t)a->cols : 2, &live);
     }
+    size_t split = live.n; /* fullscreen: the transcript's live end, then the dock */
     if (crow >= 0) {
         crow += (int)live.n;
     }
     for (size_t i = 0; i < tail.n; i++) {
         (void)tui_lines_add(&live, tail.lines[i], strlen(tail.lines[i]));
     }
-    (void)tui_render_draw(a->r, (const char *const *)live.lines, live.n, crow, ccol, a->rows);
+    (void)tui_render_draw_split(a->r, (const char *const *)live.lines, live.n, split, crow, ccol, a->rows);
     tui_lines_clear(&live);
     tui_lines_clear(&tail);
 }
@@ -2032,6 +2067,92 @@ static int count_pattern(void *ctx, const char *pattern) {
     return 0;
 }
 
+/* Pi's fullscreen settings, as its /settings lists them: the values Enter
+ * cycles through, the first the default. */
+static const struct {
+    const char *key, *label;
+    const char *values[8];
+} fs_settings[] = {
+    {"tuiMode", "TUI mode", {"fullscreen", "regular"}},
+    {"fullscreenExitOutput", "Fullscreen exit output", {"transcript", "resume-hint"}},
+    {"fullscreenScrollbar", "Fullscreen scrollbar", {"auto", "always", "hidden"}},
+    {"fullscreenCopyOnSelect", "Fullscreen copy on select", {"true", "false"}},
+    {"fullscreenWheelScrollLines", "Fullscreen wheel scrolling", {"auto", "1", "2", "3", "5", "10"}},
+};
+
+/* A fullscreen setting's value as Pi reads it (settings-manager.ts): an
+ * unknown or missing value is the default. malloc'd. */
+static char *fs_setting(const char *key) {
+    char *v = pic_setting(key), buf[16];
+    for (size_t i = 0; i < sizeof fs_settings / sizeof fs_settings[0]; i++) {
+        if (strcmp(fs_settings[i].key, key) != 0) {
+            continue;
+        }
+        if (strcmp(key, "fullscreenWheelScrollLines") == 0) {
+            int n = tui_wheel_lines(v);
+            free(v);
+            if (n == 0) {
+                return strdup("auto");
+            }
+            (void)snprintf(buf, sizeof buf, "%d", n);
+            return strdup(buf);
+        }
+        for (size_t j = 1; fs_settings[i].values[j]; j++) {
+            if (v && strcmp(v, fs_settings[i].values[j]) == 0) {
+                return v;
+            }
+        }
+        free(v);
+        return strdup(fs_settings[i].values[0]);
+    }
+    return v;
+}
+
+/* Applies the fullscreen settings to the renderer and the input. */
+static void fs_apply(app *a) {
+    char *bar = fs_setting("fullscreenScrollbar"), *out = fs_setting("fullscreenExitOutput"),
+         *copy = fs_setting("fullscreenCopyOnSelect"), *wheel = fs_setting("fullscreenWheelScrollLines");
+    int accelerate = 1;
+#ifdef __APPLE__
+    /* Pi's terminalAcceleratesWheel: local macOS terminals already do it */
+    accelerate = getenv("SSH_CONNECTION") || getenv("SSH_CLIENT") || getenv("SSH_TTY");
+#endif
+    tui_render_options(a->r, tui_scrollbar_mode(bar), !out || strcmp(out, "transcript") == 0);
+    a->copy_on_select = !copy || strcmp(copy, "false") != 0;
+    tui_wheel_init(&a->wheel, tui_wheel_lines(wheel), accelerate);
+    free(bar);
+    free(out);
+    free(copy);
+    free(wheel);
+}
+
+/* Enter on a fullscreen setting: its next value, saved; the mode switches at once. */
+static void fs_cycle(app *a, const char *key) {
+    for (size_t i = 0; i < sizeof fs_settings / sizeof fs_settings[0]; i++) {
+        char *cur;
+        size_t j = 0, n = 0;
+        if (strcmp(fs_settings[i].key, key) != 0) {
+            continue;
+        }
+        cur = fs_setting(key);
+        while (fs_settings[i].values[n]) {
+            n++;
+        }
+        while (j < n && cur && strcmp(cur, fs_settings[i].values[j]) != 0) {
+            j++;
+        }
+        free(cur);
+        (void)pic_setting_set(key, fs_settings[i].values[(j + 1) % n]);
+        if (strcmp(key, "tuiMode") == 0) {
+            int full = strcmp(fs_settings[i].values[(j + 1) % n], "fullscreen") == 0;
+            (void)tui_render_fullscreen(a->r, full, a->cols, a->rows);
+            (void)snprintf(a->status, sizeof a->status, "TUI mode: %s", full ? "fullscreen" : "regular");
+        }
+        fs_apply(a);
+        return;
+    }
+}
+
 static void settings_open(app *a, int sel) {
     char label[320], *v;
     int scoped = 0;
@@ -2049,6 +2170,12 @@ static void settings_open(app *a, int sel) {
     ov_add(a, label, "piSessionFiles", 0);
     (void)snprintf(label, sizeof label, "%-26s %s", "Hide thinking", a->hide_thinking ? "on" : "off");
     ov_add(a, label, "hideThinking", 0);
+    for (size_t i = 0; i < sizeof fs_settings / sizeof fs_settings[0]; i++) {
+        char *val = fs_setting(fs_settings[i].key);
+        (void)snprintf(label, sizeof label, "%-26s %s", fs_settings[i].label, val ? val : "");
+        free(val);
+        ov_add(a, label, fs_settings[i].key, 0);
+    }
     (void)pic_scoped_each(count_pattern, &scoped);
     if (scoped) {
         (void)snprintf(label, sizeof label, "%-26s %d patterns", "Scoped models (Ctrl+P)", scoped);
@@ -2363,6 +2490,8 @@ static void ov_enter(app *a) {
         } else if (strcmp(id, "scopedModels") == 0) {
             scoped_open(a);
             return;
+        } else {
+            fs_cycle(a, id);
         }
         a->lvl_for[0] = '\0';
         settings_open(a, sel);
@@ -2830,7 +2959,7 @@ static int menu_key(app *a, const tui_key *k) {
 
 /* Copies TEXT: OSC 52 (works over ssh, in most terminals) and, where there
  * is one, the system's own clipboard command. */
-static void copy_text(app *a, const char *t) {
+static void copy_text(const char *t) {
     static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     size_t n = strlen(t);
     text osc = {NULL, 0, 0};
@@ -2868,12 +2997,30 @@ static void copy_text(app *a, const char *t) {
             }
         }
     }
-    notice(a, DIM, "Copied last agent message to clipboard");
+}
+
+static void flash(app *a, const char *msg) {
+    (void)snprintf(a->flash, sizeof a->flash, "%s", msg);
+    a->flash_until = now_ms() + 1500;
+}
+
+/* Fullscreen: the transcript selection to the clipboard (Pi's
+ * copySelectionToClipboard), with its "Copied!" flash. 0 when nothing is selected. */
+static int copy_selection(app *a) {
+    char *t = tui_render_selection(a->r);
+    if (!t) {
+        return 0;
+    }
+    copy_text(t);
+    free(t);
+    flash(a, "Copied!");
+    return 1;
 }
 
 static void copy_last(app *a) {
     if (a->last_reply && *a->last_reply) {
-        copy_text(a, a->last_reply);
+        copy_text(a->last_reply);
+        notice(a, DIM, "Copied last agent message to clipboard");
     } else {
         notice(a, RED, "Error: No agent messages to copy yet.");
     }
@@ -2892,7 +3039,9 @@ static const char hotkeys[] =
     "Ctrl+K / Ctrl+U / Ctrl+W / Alt+D  kill (delete into the kill ring)   Ctrl+Y  yank   Alt+Y  yank-pop\n"
     "Ctrl+-  undo             Ctrl+]  jump to a character (Ctrl+Alt+] backward)\n"
     "Ctrl+G edit in $VISUAL / $EDITOR     Ctrl+X  copy the last reply     Ctrl+Z  suspend\n"
-    "Up/Down history          Tab  complete a /command or a model name";
+    "Up/Down history          Tab  complete a /command or a model name\n"
+    "Fullscreen: PageUp/PageDown scroll the transcript, Ctrl+Home/Ctrl+End its top/bottom, the wheel scrolls,\n"
+    "  dragging selects (copied at once, or with Ctrl+X when fullscreenCopyOnSelect is false)";
 
 static void command(app *a, char *line) {
     char *arg = line + strcspn(line, " \t");
@@ -3191,15 +3340,15 @@ static void dequeue(app *a, int notify) {
  * another program and given back. */
 static void reset_screen(app *a) {
     (void)tui_term_raw(STDIN_FILENO);
-    tui_render_free(a->r);
-    a->r = tui_render_new(STDOUT_FILENO);
     tui_term_size(STDOUT_FILENO, &a->cols, &a->rows);
+    tui_render_size(a->r, a->cols, a->rows);
+    (void)tui_render_resume(a->r);
     a->title[0] = '\0';
 }
 
 /* Ctrl+Z: put the terminal back, stop, and come back on SIGCONT. */
 static void suspend_ui(app *a) {
-    (void)tui_render_finish(a->r);
+    (void)tui_render_pause(a->r);
     tui_term_restore();
     (void)signal(SIGTSTP, SIG_DFL);
     (void)raise(SIGTSTP);
@@ -3248,7 +3397,7 @@ static void external_editor(app *a) {
     }
     argv[n++] = file;
     argv[n] = NULL;
-    (void)tui_render_finish(a->r);
+    (void)tui_render_pause(a->r);
     tui_term_restore();
     printf("Launching external editor: %s\npic will resume when the editor exits.\n", cmd);
     (void)fflush(stdout);
@@ -3314,9 +3463,39 @@ static void sync_title(app *a) {
 
 /* ---- keys -------------------------------------------------------------- */
 
+/* Fullscreen mouse input: the wheel scrolls the transcript (Alt: five times
+ * as far, as Pi's), the left button selects in it. */
+static void on_mouse(app *a, const tui_key *k) {
+    if (k->mouse == TUI_MOUSE_WHEEL) {
+        int lines = tui_wheel_next(&a->wheel, k->button, (double)now_ms());
+        (void)tui_render_scroll(a->r, (long)k->button * lines * (k->alt ? 5 : 1));
+    } else if (k->button == 0 && tui_render_mouse(a->r, k->mouse, k->mx, k->my) && a->copy_on_select) {
+        (void)copy_selection(a);
+    }
+}
+
+/* Pi's tui.altScreen keys: PageUp/PageDown and Ctrl+Home/Ctrl+End move the
+ * transcript in fullscreen. 1 when the key was one of them. */
+static int scroll_key(app *a, const tui_key *k) {
+    if (!tui_render_is_fullscreen(a->r)) {
+        return 0;
+    }
+    switch (k->kind) {
+    case TUI_KEY_PAGEUP: (void)tui_render_page(a->r, -1); return 1;
+    case TUI_KEY_PAGEDOWN: (void)tui_render_page(a->r, 1); return 1;
+    case TUI_KEY_CTRL_HOME: (void)tui_render_edge(a->r, 0); return 1;
+    case TUI_KEY_CTRL_END: (void)tui_render_edge(a->r, 1); return 1;
+    default: return 0;
+    }
+}
+
 static void on_key(app *a, tui_key *k) {
     int follow_next = 0;
-    tui_key enter = {TUI_KEY_ENTER, "", NULL, 0};
+    tui_key enter = {.kind = TUI_KEY_ENTER};
+    if (k->kind == TUI_KEY_MOUSE) {
+        on_mouse(a, k);
+        return;
+    }
     if (a->ov) {
         overlay_key(a, k);
         return;
@@ -3348,8 +3527,11 @@ static void on_key(app *a, tui_key *k) {
     if (k->kind != TUI_KEY_ESC) {
         a->esc_at = 0;
     }
-    if (menu_key(a, k)) {
+    if (menu_key(a, k) || scroll_key(a, k)) {
         return;
+    }
+    if (k->kind == TUI_KEY_CTRL_HOME || k->kind == TUI_KEY_CTRL_END) { /* regular mode: Home and End, as before */
+        k->kind = k->kind == TUI_KEY_CTRL_HOME ? TUI_KEY_HOME : TUI_KEY_END;
     }
     switch (k->kind) {
     case TUI_KEY_CTRL_C:
@@ -3366,7 +3548,7 @@ static void on_key(app *a, tui_key *k) {
         if (tui_editor_empty(a->ed)) {
             a->quit = 1;
         } else { /* Pi: delete the character under the cursor */
-            tui_key del = {TUI_KEY_DELETE, "", NULL, 0};
+            tui_key del = {.kind = TUI_KEY_DELETE};
             (void)tui_editor_key(a->ed, &del);
         }
         return;
@@ -3417,7 +3599,10 @@ static void on_key(app *a, tui_key *k) {
     case TUI_KEY_CTRL_Z:
         suspend_ui(a);
         return;
-    case TUI_KEY_CTRL_X:
+    case TUI_KEY_CTRL_X: /* Pi's app.message.copy: the selection when it is not copied on select */
+        if (tui_render_is_fullscreen(a->r) && !a->copy_on_select && copy_selection(a)) {
+            return;
+        }
         copy_last(a);
         return;
     case TUI_KEY_CTRL_L: /* Pi's model picker key; while a reply runs it applies from the next request */
@@ -3553,6 +3738,23 @@ int pic_tui_main(const pic_tui_options *o) {
     memset(&a, 0, sizeof a);
     a.o = o;
     (void)snprintf(hook_owner, sizeof hook_owner, "tui-%ld-%lld", (long)getpid(), (long long)pic_platform_get()->wall_ns());
+    { /* what on_stop runs, when there are hooks to end conversations for */
+        pic_hooks *h = pic_hooks_load(o->workspace, NULL, NULL);
+        size_t n = 0;
+        while (h && environ[n]) {
+            n++;
+        }
+        if (h && (stop_envp = calloc(n + 2, sizeof *stop_envp)) != NULL) {
+            const char *argv[] = {o->self, "--db", o->db, "--workspace", o->workspace, "hooks", "end", "other", NULL};
+            memcpy(stop_envp, environ, n * sizeof *stop_envp);
+            (void)snprintf(stop_owner, sizeof stop_owner, "PIC_HOOK_OWNER=%s", hook_owner);
+            stop_envp[n] = stop_owner;
+            for (size_t i = 0; i < sizeof argv / sizeof argv[0]; i++) {
+                stop_argv[i] = (char *)(uintptr_t)argv[i];
+            }
+        }
+        pic_hooks_free(h);
+    }
     a.run.out = a.run.err = -1;
     (void)snprintf(a.model, sizeof a.model, "%s", o->model);
     (void)snprintf(a.default_model, sizeof a.default_model, "%s", o->default_model ? o->default_model : o->model);
@@ -3585,6 +3787,12 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)signal(SIGPIPE, SIG_IGN);
     (void)signal(SIGINT, SIG_IGN); /* raw mode sends Ctrl+C as a key; a stray SIGINT is ignored */
     tui_term_size(STDOUT_FILENO, &a.cols, &a.rows);
+    fs_apply(&a);
+    {
+        char *mode = o->tui_mode ? strdup(o->tui_mode) : fs_setting("tuiMode");
+        (void)tui_render_fullscreen(a.r, !mode || strcmp(mode, "regular") != 0, a.cols, a.rows);
+        free(mode);
+    }
     (void)tui_git_branch(o->workspace, a.branch, sizeof a.branch);
     a.links = tui_hyperlinks_supported();
     startup_header(&a);
@@ -3615,6 +3823,7 @@ int pic_tui_main(const pic_tui_options *o) {
         if (resized) {
             resized = 0;
             tui_term_size(STDOUT_FILENO, &a.cols, &a.rows);
+            tui_render_size(a.r, a.cols, a.rows);
             tui_render_invalidate(a.r);
         }
         sync_title(&a);
@@ -3644,6 +3853,15 @@ int pic_tui_main(const pic_tui_options *o) {
         }
         if (tui_keys_waiting(a.keys)) {
             timeout = 50; /* a lone Esc, or the start of a sequence */
+        }
+        {
+            long wake = tui_render_wake(a.r); /* the scrollbar hiding again */
+            if (a.flash[0] && a.flash_until - now_ms() > 0 && (wake < 0 || a.flash_until - now_ms() < wake)) {
+                wake = a.flash_until - now_ms() + 1;
+            }
+            if (wake >= 0 && (timeout < 0 || wake < timeout)) {
+                timeout = (int)wake;
+            }
         }
         if (poll(p, (nfds_t)n, timeout) < 0 && errno != EINTR) {
             rc = 1;

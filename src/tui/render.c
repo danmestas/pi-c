@@ -6,10 +6,15 @@
  * memory and writes it once, wrapped in synchronized output. */
 #include "tui/render.h"
 
+#include "tui/term.h"
+#include "tui/viewport.h"
+#include "tui/width.h"
+
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define SYNC_ON "\x1b[?2026h"
@@ -28,6 +33,25 @@ struct tui_render {
     char *out;       /* output being built */
     size_t out_n, out_cap;
     int oom;
+    tui_lines hist;  /* every committed line, as given */
+    /* fullscreen */
+    int full;
+    int cols, rows;
+    int bar, exit_transcript;
+    long bar_until;      /* auto: the scrollbar shows until then (ms) */
+    tui_lines view;      /* hist laid out for view_cols */
+    size_t view_cols;    /* 0: lay everything out again */
+    size_t view_from;    /* hist lines laid out so far */
+    tui_lines body;      /* the live end of the transcript, laid out */
+    tui_lines dock;      /* as last drawn */
+    int dcrow, dccol;    /* the cursor in the dock (dcrow < 0: hidden) */
+    size_t vh;           /* viewport rows as last drawn */
+    tui_scroll sc;
+    tui_selection sel;
+    int selecting;       /* the button is down */
+    char **screen;       /* each row as last written */
+    size_t nscreen;
+    int repaint;         /* clear and write every row next time */
 };
 
 static void out_add(tui_render *r, const char *s, size_t n)
@@ -126,11 +150,18 @@ tui_render *tui_render_new(int fd)
     return r;
 }
 
+static void free_screen(tui_render *r);
+
 void tui_render_free(tui_render *r)
 {
     if (!r)
         return;
     free_prev(r);
+    free_screen(r);
+    tui_lines_clear(&r->hist);
+    tui_lines_clear(&r->view);
+    tui_lines_clear(&r->body);
+    tui_lines_clear(&r->dock);
     free(r->out);
     free(r);
 }
@@ -219,6 +250,11 @@ int tui_render_draw(tui_render *r, const char *const *lines, size_t n, int crow,
 
 int tui_render_commit(tui_render *r, const char *const *lines, size_t n)
 {
+    for (size_t i = 0; i < n; i++)
+        if (tui_lines_add(&r->hist, lines[i], strlen(lines[i])) != 0)
+            return -1;
+    if (r->full)
+        return 0; /* the next draw shows them */
     out_str(r, SYNC_ON);
     out_str(r, CURSOR_HIDE);
     if (r->nprev > 0) {
@@ -249,10 +285,15 @@ int tui_render_commit(tui_render *r, const char *const *lines, size_t n)
 void tui_render_invalidate(tui_render *r)
 {
     r->invalid = 1;
+    r->repaint = 1;
 }
+
+static int leave(tui_render *r, int print, int with_dock);
 
 int tui_render_finish(tui_render *r)
 {
+    if (r->full)
+        return leave(r, r->exit_transcript, 1);
     if (r->nprev > 0) {
         move_rows(r, r->at_row, r->nprev - 1);
         out_str(r, "\r\n");
@@ -262,4 +303,362 @@ int tui_render_finish(tui_render *r)
     r->at_row = 0;
     r->crow = -1;
     return out_flush(r);
+}
+
+/* ---- fullscreen ---------------------------------------------------------- */
+
+#define ROW_END "\x1b[0m\x1b[K"
+/* Pi's scrollbar: a dim track, a lighter thumb (ScrollView's default styles). */
+#define BAR_TRACK "\x1b[90m\xe2\x94\x82\x1b[39m"
+#define BAR_THUMB "\x1b[37m\xe2\x94\x83\x1b[39m"
+/* Pi's scrollToEndIndicator, on its selected-row background. */
+#define JUMP_LABEL " \xe2\x86\x93 Jump to latest message \xc2\xb7 ctrl+end "
+#define JUMP_STYLE "\x1b[7m"
+/* ScrollView's scrollbarHideDelayMs. */
+#define BAR_SHOW_MS 1000
+
+static long clock_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void free_screen(tui_render *r)
+{
+    for (size_t i = 0; i < r->nscreen; i++)
+        free(r->screen[i]);
+    free(r->screen);
+    r->screen = NULL;
+    r->nscreen = 0;
+}
+
+/* The transcript's width: a column less while the scrollbar always shows
+ * (Pi's ScrollView renders its child narrower then). */
+static size_t content_cols(const tui_render *r)
+{
+    size_t c = r->cols > 0 ? (size_t)r->cols : 1;
+    return r->bar == TUI_BAR_ALWAYS && c > 1 ? c - 1 : c;
+}
+
+/* Lays out the lines committed since, or all of them again at a new width. */
+static int sync_view(tui_render *r)
+{
+    size_t cols = content_cols(r);
+    if (r->view_cols != cols) {
+        tui_lines_clear(&r->view);
+        r->view_cols = cols;
+        r->view_from = 0;
+        r->sel.on = 0;
+        r->selecting = 0;
+    }
+    for (; r->view_from < r->hist.n; r->view_from++)
+        if (tui_line_layout(r->hist.lines[r->view_from], cols, &r->view) != 0)
+            return -1;
+    return 0;
+}
+
+static const char *content_at(void *ctx, size_t i)
+{
+    const tui_render *r = ctx;
+    if (i < r->view.n)
+        return r->view.lines[i];
+    i -= r->view.n;
+    return i < r->body.n ? r->body.lines[i] : "";
+}
+
+/* Rows of the dock shown, and how many of its first lines are cut off: the
+ * viewport keeps at least one row. */
+static size_t dock_rows(const tui_render *r, size_t *skip)
+{
+    size_t rows = r->rows > 0 ? (size_t)r->rows : 1, shown = r->dock.n < rows ? r->dock.n : rows - 1;
+    *skip = r->dock.n - shown;
+    return shown;
+}
+
+static int bar_visible(const tui_render *r)
+{
+    if (r->bar == TUI_BAR_ALWAYS)
+        return 1;
+    return r->bar == TUI_BAR_AUTO && r->sc.content > r->sc.height && clock_ms() < r->bar_until;
+}
+
+/* Row y of the viewport as it is to be shown; malloc'd. */
+static char *viewport_row(tui_render *r, size_t y, int bar, const tui_scrollbar *g)
+{
+    size_t i = r->sc.top + y, c0, c1;
+    const char *line = i < r->sc.content ? content_at(r, i) : "";
+    char *s;
+    if (!r->sc.follow && r->sc.top < tui_scroll_max(&r->sc) && y + 1 == r->sc.height) {
+        /* Pi's jump-to-latest label, centered on the last row */
+        size_t cols = content_cols(r), w = tui_width(JUMP_LABEL, strlen(JUMP_LABEL)), fit, pad;
+        char buf[512];
+        fit = tui_fit(JUMP_LABEL, strlen(JUMP_LABEL), cols);
+        w = tui_width(JUMP_LABEL, fit);
+        pad = (cols - w) / 2;
+        (void)snprintf(buf, sizeof buf, "%*s" JUMP_STYLE "%.*s\x1b[0m", (int)pad, "", (int)fit, JUMP_LABEL);
+        s = strdup(buf);
+    } else if (tui_selection_cols(&r->sel, i, tui_width(line, strlen(line)), &c0, &c1)) {
+        s = tui_line_highlight(line, c0, c1);
+    } else {
+        s = strdup(line);
+    }
+    if (s && bar) {
+        int thumb = y >= g->thumb_top && y < g->thumb_top + g->thumb_height;
+        char *b = tui_line_bar(s, r->cols > 0 ? (size_t)r->cols : 1, thumb ? BAR_THUMB : BAR_TRACK);
+        free(s);
+        s = b;
+    }
+    return s;
+}
+
+/* Draws the frame: each row that changed, at its place. */
+static int paint(tui_render *r)
+{
+    size_t rows = r->rows > 0 ? (size_t)r->rows : 1, skip, nd, h;
+    char **next;
+    tui_scrollbar g = {0, 0};
+    int bar;
+    if (sync_view(r) != 0)
+        return -1;
+    nd = dock_rows(r, &skip);
+    h = rows - nd;
+    tui_scroll_layout(&r->sc, r->view.n + r->body.n, h);
+    r->vh = h;
+    bar = bar_visible(r) && tui_scrollbar_geometry(&r->sc, &g);
+    next = calloc(rows, sizeof *next);
+    if (!next)
+        return -1;
+    for (size_t y = 0; y < rows; y++) {
+        next[y] = y < h ? viewport_row(r, y, bar, &g) : strdup(r->dock.lines[skip + y - h]);
+        if (!next[y]) {
+            for (size_t j = 0; j < y; j++)
+                free(next[j]);
+            free(next);
+            return -1;
+        }
+    }
+    out_str(r, SYNC_ON);
+    out_str(r, CURSOR_HIDE);
+    if (r->repaint || r->nscreen != rows)
+        out_str(r, "\x1b[2J");
+    for (size_t y = 0; y < rows; y++) {
+        if (!r->repaint && r->nscreen == rows && strcmp(r->screen[y], next[y]) == 0)
+            continue;
+        char pos[32];
+        (void)snprintf(pos, sizeof pos, "\x1b[%zu;1H", y + 1);
+        out_str(r, pos);
+        out_str(r, next[y]);
+        out_str(r, ROW_END);
+    }
+    free_screen(r);
+    r->screen = next;
+    r->nscreen = rows;
+    r->repaint = 0;
+    if (r->dcrow >= 0 && (size_t)r->dcrow >= skip && (size_t)r->dcrow - skip < nd) {
+        char pos[48];
+        (void)snprintf(pos, sizeof pos, "\x1b[%zu;%dH", h + (size_t)r->dcrow - skip + 1, r->dccol + 1);
+        out_str(r, pos);
+        out_str(r, CURSOR_SHOW);
+    }
+    out_str(r, SYNC_OFF);
+    return out_flush(r);
+}
+
+static int set_lines(tui_lines *l, const char *const *lines, size_t n, size_t cols)
+{
+    tui_lines_clear(l);
+    for (size_t i = 0; i < n; i++) {
+        int rc = cols ? tui_line_layout(lines[i], cols, l) : tui_lines_add(l, lines[i], strlen(lines[i]));
+        if (rc != 0)
+            return -1;
+    }
+    return 0;
+}
+
+int tui_render_draw_split(tui_render *r, const char *const *lines, size_t n, size_t split, int crow, int ccol, int rows)
+{
+    if (!r->full)
+        return tui_render_draw(r, lines, n, crow, ccol, rows);
+    if (split > n)
+        split = n;
+    r->rows = rows;
+    if (set_lines(&r->body, lines, split, content_cols(r)) != 0 || set_lines(&r->dock, lines + split, n - split, 0) != 0)
+        return -1;
+    r->dcrow = crow >= 0 && (size_t)crow >= split ? crow - (int)split : -1;
+    r->dccol = ccol;
+    return paint(r);
+}
+
+/* Writes lines to the normal screen, each on its own row, then a new line. */
+static void print_lines(tui_render *r, const tui_lines *l)
+{
+    for (size_t i = 0; i < l->n; i++) {
+        out_str(r, "\r\x1b[2K");
+        out_str(r, l->lines[i]);
+        out_str(r, "\x1b[0m\r\n");
+    }
+}
+
+/* Leaves the alternate screen; print: the transcript follows on the normal
+ * screen (and the dock, with_dock). */
+static int leave(tui_render *r, int print, int with_dock)
+{
+    tui_term_alt(r->fd, 0);
+    r->full = 0;
+    free_screen(r);
+    if (print) {
+        (void)sync_view(r);
+        out_str(r, SYNC_ON);
+        print_lines(r, &r->view);
+        print_lines(r, &r->body);
+        if (with_dock)
+            print_lines(r, &r->dock);
+        out_str(r, CURSOR_SHOW SYNC_OFF);
+    }
+    tui_lines_clear(&r->body);
+    free_prev(r);
+    r->at_row = 0;
+    r->crow = -1;
+    return out_flush(r);
+}
+
+static void enter(tui_render *r)
+{
+    tui_term_alt(r->fd, 1);
+    r->full = 1;
+    r->repaint = 1;
+    free_screen(r);
+}
+
+int tui_render_fullscreen(tui_render *r, int on, int cols, int rows)
+{
+    tui_render_size(r, cols, rows);
+    if (on && !r->full) {
+        if (r->nprev > 0 && tui_render_finish(r) != 0)
+            return -1;
+        tui_scroll_init(&r->sc);
+        r->sel.on = 0;
+        enter(r);
+        return 0;
+    }
+    if (!on && r->full)
+        return leave(r, 1, 0);
+    return 0;
+}
+
+int tui_render_is_fullscreen(const tui_render *r)
+{
+    return r->full;
+}
+
+void tui_render_size(tui_render *r, int cols, int rows)
+{
+    if (cols != r->cols)
+        r->repaint = 1;
+    r->cols = cols;
+    r->rows = rows;
+}
+
+void tui_render_options(tui_render *r, int bar, int exit_transcript)
+{
+    if (bar != r->bar)
+        r->repaint = 1;
+    r->bar = bar;
+    r->exit_transcript = exit_transcript;
+}
+
+/* After the view moved: the auto scrollbar shows for a while. */
+static int moved(tui_render *r, int did)
+{
+    if (did)
+        r->bar_until = clock_ms() + BAR_SHOW_MS;
+    return did;
+}
+
+int tui_render_scroll(tui_render *r, long lines)
+{
+    return r->full && lines ? moved(r, tui_scroll_by(&r->sc, lines)) : 0;
+}
+
+int tui_render_page(tui_render *r, int dir)
+{
+    return r->full ? tui_render_scroll(r, tui_scroll_page(&r->sc, dir)) : 0;
+}
+
+int tui_render_edge(tui_render *r, int end)
+{
+    size_t top = r->sc.top;
+    int follow = r->sc.follow;
+    if (!r->full)
+        return 0;
+    if (end)
+        tui_scroll_end(&r->sc);
+    else
+        tui_scroll_start(&r->sc);
+    return moved(r, r->sc.top != top || r->sc.follow != follow);
+}
+
+int tui_render_mouse(tui_render *r, int what, int x, int y)
+{
+    size_t row = y > 0 ? (size_t)y : 0, col = x > 0 ? (size_t)x : 0;
+    tui_point p, a, b;
+    if (!r->full)
+        return 0;
+    if (what == TUI_MOUSE_PRESS) {
+        r->selecting = row < r->vh;
+        r->sel.on = r->selecting;
+        r->sel.anchor = r->sel.focus = (tui_point){r->sc.top + row, col};
+        return 0;
+    }
+    if (!r->selecting)
+        return 0;
+    if (r->vh > 0 && row >= r->vh)
+        row = r->vh - 1;
+    p = (tui_point){r->sc.top + row, col};
+    r->sel.focus = p;
+    if (what != TUI_MOUSE_RELEASE)
+        return 0;
+    r->selecting = 0;
+    if (!tui_selection_bounds(&r->sel, &a, &b)) {
+        r->sel.on = 0;
+        return 0;
+    }
+    return 1;
+}
+
+char *tui_render_selection(tui_render *r)
+{
+    return r->sel.on ? tui_selection_text(&r->sel, content_at, r) : NULL;
+}
+
+long tui_render_wake(const tui_render *r)
+{
+    long left;
+    if (!r->full || r->bar != TUI_BAR_AUTO || r->bar_until == 0)
+        return -1;
+    left = r->bar_until - clock_ms();
+    return left >= 0 ? left + 1 : -1;
+}
+
+int tui_render_pause(tui_render *r)
+{
+    if (!r->full)
+        return tui_render_finish(r);
+    tui_term_alt(r->fd, 0);
+    free_screen(r);
+    return 0;
+}
+
+int tui_render_resume(tui_render *r)
+{
+    if (r->full) {
+        enter(r);
+        return 0;
+    }
+    free_prev(r);
+    r->at_row = 0;
+    r->crow = -1;
+    r->invalid = 0;
+    return 0;
 }

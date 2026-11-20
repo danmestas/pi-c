@@ -258,6 +258,7 @@ static void print_usage(FILE *out) {
           "       pic [options] prune [--dry-run]   drop the bytes of images no request sends any more (compacted\n"
           "           away) or older than imageRetentionDays (setting, default 30, 0 never); also at open, hourly\n"
           "options: --workspace DIR  --db PATH  --model MODEL  --exec-timeout SECONDS (bash default, 600)\n"
+          "         --tui-mode MODE (the terminal interface: fullscreen, the default, or regular; setting tuiMode)\n"
           "         --thinking LEVEL (off, minimal, low, medium, high, xhigh, max; the model's supported ones;\n"
           "           default: settings thinkingLevel:MODEL / defaultThinkingLevel, else medium)\n"
           "         --json (events on stdout, as Pi's JSON mode)  --stream (stream the reply even when piped)\n"
@@ -1037,7 +1038,7 @@ usage_err:
 }
 
 int main(int argc, char **argv) {
-    const char *db = NULL, *workspace = NULL, *model = NULL;
+    const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL;
     char cwd[PATH_MAX], db_path[PATH_MAX];
     int exec_seconds = 600;
     struct stat st;
@@ -1091,6 +1092,12 @@ int main(int argc, char **argv) {
                 return usage();
             }
             context_window = v;
+        } else if (strcmp(argv[i], "--tui-mode") == 0) {
+            if (strcmp(argv[i + 1], "regular") != 0 && strcmp(argv[i + 1], "fullscreen") != 0) {
+                fprintf(stderr, "pic: Invalid TUI mode \"%s\". Valid values: regular, fullscreen\n", argv[i + 1]);
+                return 2;
+            }
+            tui_mode = argv[i + 1];
         } else if (strcmp(argv[i], "--exec-timeout") == 0) {
             char *end = NULL;
             long v = strtol(argv[i + 1], &end, 10);
@@ -1206,6 +1213,7 @@ int main(int argc, char **argv) {
         t.exec_seconds = exec_seconds;
         t.context_window = context_window;
         t.resume = resume;
+        t.tui_mode = tui_mode;
         return pic_tui_main(&t);
     }
     if (strcmp(argv[i], "chat") == 0 && argc - i == 1) {
