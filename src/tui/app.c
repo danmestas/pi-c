@@ -674,7 +674,7 @@ static char hook_owner[64];
 /* argv for this pic with the journal, workspace and model, then ARGS. commands:
  * its stdin is a pipe (c->in) for Pi's RPC lines, else /dev/null. */
 static int spawn_in(app *a, child *c, const char *const *args, int commands) {
-    const char *argv[80];
+    const char *argv[200];
     char exec_s[16], window_s[24];
     int n = 0, out[2], err[2], in[2] = {-1, -1};
     argv[n++] = a->o->self;
@@ -692,12 +692,34 @@ static int spawn_in(app *a, child *c, const char *const *args, int commands) {
         argv[n++] = "--context-window";
         argv[n++] = window_s;
     }
+    if (a->o->system_replace) {
+        argv[n++] = "--system-prompt";
+        argv[n++] = a->o->system_replace;
+    }
+    for (size_t k = 0; k < a->o->system_nappend && n < 150; k++) {
+        argv[n++] = "--append-system-prompt";
+        argv[n++] = a->o->system_append[k];
+    }
+    if (a->o->tools) {
+        argv[n++] = "--tools";
+        argv[n++] = a->o->tools;
+    }
+    if (a->o->exclude_tools) {
+        argv[n++] = "--exclude-tools";
+        argv[n++] = a->o->exclude_tools;
+    }
+    if (a->o->no_tools) {
+        argv[n++] = "--no-tools";
+    }
+    if (a->o->no_builtin_tools) {
+        argv[n++] = "--no-builtin-tools";
+    }
     ensure_level(a);
     if (a->think_level[0] && a->level[0]) { /* the session's choice, clamped to this model */
         argv[n++] = "--thinking";
         argv[n++] = a->level;
     }
-    for (; *args && n < 79; args++) {
+    for (; *args && n < 199; args++) {
         argv[n++] = *args;
     }
     argv[n] = NULL;
