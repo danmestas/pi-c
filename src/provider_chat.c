@@ -44,14 +44,14 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
             s->db,
             PIC_CONTEXT_CTE "SELECT CASE e.kind"
             " WHEN 'user' THEN json_object('role','user','content',"
-            "   coalesce(json(pic_content(e.seq,e.body,'chat-user',?6)),e.body))"
+            "   coalesce(json(pic_content(e.seq,e.body,'chat-user',?6,?9)),e.body))"
             " WHEN 'compaction' THEN json_object('role','user','content'," PIC_SUMMARY_SQL("e.body") ")"
             " WHEN 'instructions' THEN json_object('role','user','content',"
             "   '<project_instructions_update>' || char(10) || e.body || char(10) || '</project_instructions_update>')"
             " WHEN 'tool_result' THEN json_object('role','tool','tool_call_id',"
             "   CASE WHEN a.seq > kk.cseq AND a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4 THEN f.call_id"
             "   ELSE pic_norm_id(f.call_id,'openai-completions',?2) END,"
-            "   'content',coalesce(json(pic_content(e.seq,e.body,'chat-tool',?6)),e.body))"
+            "   'content',coalesce(json(pic_content(e.seq,e.body,'chat-tool',?6,?9)),e.body))"
             " ELSE CASE WHEN v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4 THEN json(e.native)"
             "   ELSE (SELECT CASE WHEN t IS NULL AND n = 0 THEN NULL ELSE json_patch("
             "       json_object('role','assistant','content',t),"
@@ -64,7 +64,7 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
             "               'openai-completions',?2),'type','function','function',json_object('name',"
             "               json_extract(value,'$.name'),'arguments',json_extract(value,'$.arguments') || '')))"
             "             FROM json_each(e.body) WHERE json_extract(value,'$.type')='toolCall') AS calls)) END END,"
-            " e.kind = 'tool_result', CASE e.kind WHEN 'tool_result' THEN pic_content(e.seq,e.body,'chat-tool-images',?6) END"
+            " e.kind = 'tool_result', CASE e.kind WHEN 'tool_result' THEN pic_content(e.seq,e.body,'chat-tool-images',?6,?9) END"
             " FROM pic_entry e JOIN v ON v.seq = e.seq CROSS JOIN kk LEFT JOIN pic_effect f ON f.id=e.effect_id"
             " LEFT JOIN pic_entry a ON a.seq=f.entry_seq ORDER BY e.kind != 'compaction', e.seq",
             -1, &q, NULL) != SQLITE_OK) {
@@ -79,6 +79,7 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     sqlite3_bind_text(q, 4, st->model.id, -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 5, c->requires_reasoning_content);
     sqlite3_bind_int(q, 6, st->model.image_input);
+    sqlite3_bind_int64(q, 9, pic_image_budget(s, submission));
     {
         /* The system prompt: developer role for reasoning models where the
          * server takes it, as Pi does. */

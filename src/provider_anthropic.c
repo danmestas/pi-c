@@ -28,7 +28,7 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
             s->db,
             PIC_CONTEXT_CTE "SELECT e.kind, CASE e.kind"
             " WHEN 'user' THEN json_object('role','user','content',"
-            "   coalesce(json(pic_content(e.seq,e.body,'anthropic-user',?5)),e.body))"
+            "   coalesce(json(pic_content(e.seq,e.body,'anthropic-user',?5,?9)),e.body))"
             " WHEN 'compaction' THEN json_object('role','user','content',json_array(json_object('type','text','text',"
             PIC_SUMMARY_SQL("e.body") ")))"
             " WHEN 'instructions' THEN json_object('type','text','text',"
@@ -36,7 +36,7 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
             " WHEN 'tool_result' THEN json_object('type','tool_result','tool_use_id',"
             "   CASE WHEN a.seq > kk.cseq AND a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4 THEN f.call_id"
             "   ELSE pic_norm_id(f.call_id,'anthropic-messages',?2) END,"
-            "   'content',coalesce(json(pic_content(e.seq,e.body,'anthropic-tool',?5)),e.body),"
+            "   'content',coalesce(json(pic_content(e.seq,e.body,'anthropic-tool',?5,?9)),e.body),"
             "   'is_error',json(iif(f.is_error,'true','false')))"
             " ELSE CASE WHEN v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4"
             "   THEN json_object('role','assistant','content',json(e.native))"
@@ -59,6 +59,7 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     sqlite3_bind_text(q, 3, pic_api_name(st->model.api), -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 4, st->model.id, -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 5, st->model.image_input);
+    sqlite3_bind_int64(q, 9, pic_image_budget(s, submission));
     sqlite3_str_appendall(out, "[");
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {
         /* Tool results and instruction updates are blocks of one user message. */

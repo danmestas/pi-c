@@ -44,6 +44,10 @@ static void sqlar_uncompress(sqlite3_context *ctx, int argc, sqlite3_value **arg
     uLongf out_n;
     Bytef *out;
     (void)argc;
+    if (sqlite3_value_type(argv[0]) == SQLITE_NULL) { /* pruned content */
+        sqlite3_result_null(ctx);
+        return;
+    }
     if (sz == n || sz < 0 || sz > INT_MAX) {
         sqlite3_result_value(ctx, argv[0]);
         return;
