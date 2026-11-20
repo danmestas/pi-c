@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-sse test-tui test-highlight test-decode test-http test-files test-models test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -82,10 +82,10 @@ help:
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
 PIC_SRC := src/store.c src/prune.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/tree.c src/commands.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/view.c src/tui/markdown.c src/tui/highlight.c src/skills.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/bash.c src/context.c src/prompts.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/gemini.c src/provider_http.c src/provider_chat.c \
-	src/provider_responses.c src/provider_gemini.c src/http.c src/net.c src/cred.c \
+	src/provider_responses.c src/provider_gemini.c src/http.c src/net.c src/xfer.c src/cred.c \
 	src/models.c src/transform.c src/main.c
 PIC_HDR := src/pic.h src/tui/highlight.h src/gemini.h src/image.h src/platform.h src/input.h src/ca_bundle.inc src/userdb.h src/sqlar.h src/compact.h src/events.h src/catalog.h src/models.h src/tui/fuzzy.h src/tui/atfile.h src/tui/view.h src/tui/markdown.h src/tui/tui.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/sse.h src/anthropic.h src/openai_chat.h src/openai_responses.h src/provider_http.h src/http.h \
-	src/net.h src/cred.h src/commands.h \
+	src/net.h src/xfer.h src/cred.h src/commands.h \
 	src/models.h src/prompts.h src/skills.h src/ignore.h
 PIC_VENDOR := vendor/libfossil
 # Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
@@ -220,6 +220,26 @@ build/pic/dev/test_models: test/pic/test_models.c src/models.c src/models.h src/
 test-models: build/pic/dev/test_models
 	build/pic/dev/test_models
 
+build/pic/dev/test_userdb: test/pic/test_userdb.c src/userdb.c src/userdb.h src/sqlar.c src/platform.c src/input.c $(PIC_DEV_V)
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) -o $@ test/pic/test_userdb.c src/userdb.c src/sqlar.c src/input.c src/platform.c $(PIC_DEV_V) $(PIC_LIBS)
+
+build/pic/dev/test_xfer: test/pic/test_xfer.c src/xfer.c src/xfer.h src/net.c src/net.h src/input.c src/platform.c $(PIC_DEV_V) \
+		build/pic/dev/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_xfer.c src/xfer.c src/net.c src/input.c \
+		src/platform.c $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+
+# A fresh HOME: the test checks that no password reached ~/.fossil.
+test-xfer: build/pic/dev/test_xfer
+	rm -rf build/pic/xfer-home && mkdir -p build/pic/xfer-home
+	HOME="$(CURDIR)/build/pic/xfer-home" build/pic/dev/test_xfer
+
+# A HOME of its own: the busy and contention cases need a fresh pic.sqlite.
+test-userdb: build/pic/dev/test_userdb
+	rm -rf build/pic/userdb-home && mkdir -p build/pic/userdb-home
+	HOME="$(CURDIR)/build/pic/userdb-home" build/pic/dev/test_userdb
+
 # The spike: one live streaming request over pic's own HTTPS stack.
 build/pic/dev/live_probe: test/pic/live_probe.c $(PIC_NET) src/net.h src/http.h src/anthropic.c src/sse.c \
 		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
@@ -240,10 +260,10 @@ pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
 # Tests and benchmarks never touch the real ~/.pic: a private HOME, no network catalog.
-test-pic test-sse test-tui test-highlight test-decode test-http test-files test-models test-prompts test-skills test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
-test-pic test-sse test-tui test-highlight test-decode test-http test-files test-models test-prompts test-skills test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
+test-pic test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
+test-pic test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
 
-test-pic: test-sse test-tui test-highlight test-decode test-http test-files test-models test-prompts test-skills test-provider build/pic/dev/pic build/pic/release/pic build/pic/pty_drive
+test-pic: test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-provider build/pic/dev/pic build/pic/release/pic build/pic/pty_drive
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/crash.sh
 	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/crash.sh --no-faults
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/tools.sh
@@ -274,6 +294,8 @@ test-pic: test-sse test-tui test-highlight test-decode test-http test-files test
 	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/cost.sh
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/slash.sh
 	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/slash.sh
+	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/projects.sh
+	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/projects.sh
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/prompts.sh
 	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/prompts.sh
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/skills.sh

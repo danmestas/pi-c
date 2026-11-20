@@ -6,6 +6,7 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 - C core and tests; Make/POSIX shell orchestration; Python frozen at its current helpers.
 - Dependencies: vendored libfossil + SQLite, zlib and BearSSL only, each pinned file by file (`vendor/*/SHA256SUMS`). The binary links only libc, libm and pthread. No libcurl, no system TLS, no iconv, no `-ldl`.
 - Credentials: API keys and provider-sanctioned OAuth only, never subscription tokens; a separate credential project after stage 2 (`docs/credential-project.md`).
+- No-OS reachability (2026-11-20): every feature is designed so the optional build without an operating system stays reachable. Anything that touches the OS (files, processes, clocks, entropy, locks, the network, the terminal) goes through `pic_platform` or `pic_executor`, never around them; a seam an implementation lacks degrades the feature with a recorded error, not a crash. New plans say how their feature behaves in that build (works, routes to the runner, or is unavailable).
 - Every stage ends in a command you can run and a test that crashes it. Qualification extras (MC/DC, Fil-C, PGO, contract registry, remote lifecycle) come back only when a stage needs them.
 - Providers (2026-11-18): any model, not one vendor. Required: Anthropic, OpenAI, OpenRouter, and any OpenAI-compatible server (local or hosted); Gemini optional. Everything above the adapters (journal, tools, sessions, compaction) is provider-neutral; provider quirks stay inside their adapter.
 - Compaction (2026-11-18): pic's own, Pi's algorithm and prompts, identical for every model. Inside the Anthropic adapter, thinking blocks are stripped from turns kept verbatim after a compaction (current Claude models reject a changed history before a thinking block). Anthropic's server-side compaction may come later as a Claude-only optimisation, never the foundation.
@@ -19,12 +20,13 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 5. **Sessions: done** (details below). Follow-ups, continue, list, name, fork; pic's own compaction (Pi's algorithm, any model); `pic export` plus `ctx ingest` upstream.
 6. **Clients and release: mostly done.** Done: live events, Ctrl-C, line mode, Pi session lines for ctx (now rows in `~/.pic/pic.sqlite`), the TUI with Pi's slash commands, the model catalog, user state in SQLite (tickets 2ad667b78b, 467ff3edef), bash output in the journal, the input reader and built-in CA roots, and the platform and executor seams. Open: prompt templates, then skills, then a TUI parity and UX pass; benchmarks and release qualification. The original stage text follows. No daemon: the process running a request is the client, and the journal lets any pic process pick up an unfinished run. In order: live events (`--json` with Pi's JSON-mode events on stdout; text streamed as it arrives), Ctrl-C cancelling only the current request, an interactive line mode (`pic` alone: prompt, streamed reply, /compact /fork /sessions /name; the journal lock held per request, not while idle), Pi v3 session files from `pic export --pi` (ctx archives those), then real daily use (the stage 3 exit test), then benchmarks and release qualification (PGO, Fil-C, MC/DC on the journal and parsers only). A full TUI follows (decided 2026-11-19): a module in the pic binary (`src/tui/`) that plain `pic` opens in a terminal; it runs each request as a child `pic --json` process and knows the run only through Pi's JSON events, so a TUI fault cannot touch a run. Units: width (UTF-8, display width, ANSI-aware wrap), term (raw mode, keys, bracketed paste, size), render (inline differential redraw with synchronized output), editor (multi-line, history, paste markers), app (event loop, transcript, footer, commands, /resume picker). First cut leaves out steering mid-request, @file completion, themes, images and a fullscreen mode. Models follow Pi: a built-in snapshot of Pi's catalog (tools/model-catalog.sh, from pi.dev/api/models) for pic's providers, fresher per-provider lists from pi.dev cached in ~/.pic/models-store.json (ETag, 4 h, used when newer than the snapshot), `pic models [--json] [--all] [--refresh]`, a saved default (`pic models --default`, ~/.pic/settings.json); in the TUI a picker showing models of providers with a key (Ctrl+L or /model; Enter uses, Ctrl+S also saves the default; Ctrl+P cycles) and a slash menu (Tab completes, Enter runs; /model completes model names).
 7. **Optional: running without an operating system. Later, not to be built yet.** pic normally runs on a machine with a workspace on disk and bash, and that stays the way it runs. As an option, pic can also be the only process in a microVM (ticket `ff1a4dc200`): a kernel with no userland, a raw block device holding one SQLite file, and the network, with the project kept as rows through libfossil's cowoco (working copy) and onefile (repository). Details below.
+8. **Projects in libfossil: planned** (ticket `01e8ad6714`, details below). A project's repository and working copy live in `~/.pic/pic.sqlite` through onefile and cowoco, with no checkout on disk; bash runs through a local runner.
 
 ## Option: running without an operating system
 
-**What changes:** the file tools (read, write, edit) work on cowoco rows through `pic_executor` (`src/pic.h`), so an edit, its journal record and a check-in can commit in one transaction. There is no bash: no programs, no userland, and no POSIX view of the rows.
+**What changes:** the same as stage 8 (read, write and edit on cowoco rows through `pic_executor`), minus bash: no programs, no userland, and no POSIX view of the rows. The command tool below replaces bash and is stage 8's local runner pointed at a remote machine.
 
-**A separate tool instead of bash** (ticket `d909e0fe55`): available only in that build, it runs a command on a runner machine, and a Fossil check-in is the only thing exchanged:
+**A separate tool instead of bash** (ticket `d909e0fe55`): in this build it runs a command on a runner machine, and a Fossil check-in is the only thing exchanged (stage 8 uses the same exchange with a local runner):
 
 1. pic checks in the working copy if it has changes, as a scratch check-in, and pushes it to the runner with Fossil sync.
 2. It sends the effect id, the check-in, the command and a time limit.
@@ -33,11 +35,30 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 
 Rows are never shown as files and no disk is scanned. Because requests are keyed by effect id, after a crash pic asks the runner what happened instead of marking the call's outcome unknown.
 
-**Needs:** the database workspace and a BearSSL sync channel (ticket `ff1a4dc200`), the runner service, the check-in step before a call, and a rule for files added on either side.
+**Needs:** stage 8 (database workspace, check-in step, local runner), a BearSSL sync channel (ticket `ff1a4dc200`) and a remote runner service.
 
-**Open decision:** where the scratch check-ins live. Proposed: private, pushed only to the runner, if libfossil can make private check-ins (to be verified); otherwise a clone only the runner holds. Ordinary branches would be simplest but keep every command in project history.
+**Open decision** (shared with stage 8): where the scratch check-ins live. Proposed: private, pushed only to the runner, if libfossil can make private check-ins (to be verified in stage 8 slice 5); otherwise a clone only the runner holds. Ordinary branches would be simplest but keep every command in project history.
 
 **Rejected:** no command tool at all (the agent could not build or test); a userland inside the VM over the rows; serving the rows as a network filesystem; WASI toolchains inside pic; CI as the runner (minutes per call, and formatter edits cannot come back).
+
+## Stage 8: projects in libfossil
+
+**Goal:** pic works on a project held in libfossil: clone it, edit it, build it, commit and sync it, with no checkout on disk. Full plan and rationale: https://artifacts.craftdesign.group/v/iGdQUWYgEKFg11HdXfWub#588a107d220bc2385892b353d055a98dd62f35a8bc7bdaaaeaf88896ca5ad414
+
+**Decided (2026-11-20):**
+- Checkouts live entirely in the database: onefile (repository) and cowoco (working copy) in `~/.pic/pic.sqlite`. There is no checkout directory and no `.fslckout`. read, write and edit operate on cowoco rows through `pic_executor`, so an edit, its journal record and a check-in can commit in one transaction. A project is named by `--project NAME|ID` or `PIC_PROJECT`, not by a disk realpath; without either, pic works on the current directory as today.
+- bash runs through a local runner (the design in the no-OS section above). pic checks in the working copy as a scratch check-in; the runner moves its long-lived disk copy to it and runs the command, so builds stay incremental; changed tracked files come back to the rows as a check-in. The runner's copy is a disposable cache with no checkout file. Requests are keyed by effect id, so after a crash pic asks the runner what happened.
+
+**Slices** (each ends in a command and a test that kills it):
+1. Store and clone: `pic clone`, resumable, rows populated, nothing written outside `~/.pic`.
+2. cowoco executor and project mapping: read/write/edit on rows, `pic projects`, `pic status`, `pic diff`; the existing crash suite runs against it.
+3. Commit: `pic commit` and `/commit`, exactly-once through a `pic-effect` tag.
+4. Sync and update: `pic sync`, `pic update`; kills mid-push and mid-pull resume.
+5. Local runner and bash: incremental builds, changed files returned as a check-in, a kill after the scratch check-in runs the command once.
+6. zit bridge: `pic clone zit:PATH` through a local `zit serve`, never orphaned.
+7. Landings and dogfood: `pic land`, then work on pi-c from the store for a week (exit test).
+
+**Open:** where scratch check-ins live (private if libfossil supports it, else a runner-only clone); whether user state needs its own file if contention p99 exceeds 100 ms; the zit pipe transport; whether the agent may commit on its own (default no); the rule for untracked files a command creates.
 
 ## Stage 5: sessions and compaction
 
