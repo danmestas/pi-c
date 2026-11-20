@@ -195,7 +195,7 @@ static char *build_body(pic_store *s, const state *st, const char *level, const 
     }
     if (sqlite3_prepare_v2(
             s->db,
-            "SELECT json_patch(json_object('model',?1,'messages',json(?2),'stream',json('true'),"
+            "SELECT CASE WHEN json_array_length(?3) = 0 THEN json_remove(b,'$.tools') ELSE b END FROM (SELECT json_patch(json_object('model',?1,'messages',json(?2),'stream',json('true'),"
             "  'tools',json((SELECT json_group_array(json_object('type','function','function',json_object("
             "    'name',json_extract(value,'$.name'),'description',json_extract(value,'$.description'),"
             "    'parameters',json(json_extract(value,'$.input_schema'))))) FROM json_each(?3)))),"
@@ -212,7 +212,7 @@ static char *build_body(pic_store *s, const state *st, const char *level, const 
             "      WHEN ?11 != 1 THEN json_object('type','disabled') END"
             "    WHEN ?6 AND ?7 = 'zai' THEN CASE WHEN ?10 THEN json_object('type','enabled','clear_thinking',json('false'))"
             "      ELSE json_object('type','disabled') END END,"
-            "  'enable_thinking',CASE WHEN ?6 AND ?7 = 'qwen' THEN json(iif(?10,'true','false')) END))",
+            "  'enable_thinking',CASE WHEN ?6 AND ?7 = 'qwen' THEN json(iif(?10,'true','false')) END)) AS b)",
             -1, &q, NULL) != SQLITE_OK) {
         sqlite3_free(marked);
         return NULL;

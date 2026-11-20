@@ -23,26 +23,6 @@ static const char preamble[] =
     "You are a coding assistant running inside pic, a durable coding agent harness. Help users inspect files, run "
     "commands, and modify code.";
 
-static const char tools_section[] =
-    "<tools>\n"
-    "- read: Read file contents\n"
-    "- bash: Execute bash commands (ls, grep, find, etc.)\n"
-    "- edit: Make precise file edits with exact text replacement, including multiple disjoint edits in one call\n"
-    "- write: Create or overwrite files\n"
-    "</tools>";
-
-static const char rules_section[] =
-    "<rules>\n"
-    "- Use bash for file operations like ls, rg, find\n"
-    "- Use read to examine files instead of cat or sed.\n"
-    "- Use edit for targeted changes. Batch changes to one file in a single call.\n"
-    "- Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and "
-    "non-overlapping; merge nearby changes without including large unchanged regions.\n"
-    "- Use write only for new files or complete rewrites.\n"
-    "- Be concise in your responses\n"
-    "- Show file paths clearly when working with files\n"
-    "</rules>";
-
 static const char *const names[] = {"AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"};
 
 typedef struct {
@@ -74,6 +54,61 @@ static void add(text *t, const char *s, size_t n) {
 }
 
 static void adds(text *t, const char *s) { add(t, s, strlen(s)); }
+
+/* Pi's per-tool prompt snippet and guideline rules, for the tools in play. */
+static const struct {
+    const char *name, *snippet, *guidelines[3];
+} tool_prompts[] = {
+    {"read", "Read file contents", {"Use read to examine files instead of cat or sed."}},
+    {"bash", "Execute bash commands (ls, grep, find, etc.)", {NULL}},
+    {"edit",
+     "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
+     {"Use edit for targeted changes. Batch changes to one file in a single call.",
+      "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and "
+      "non-overlapping; merge nearby changes without including large unchanged regions."}},
+    {"write", "Create or overwrite files", {"Use write only for new files or complete rewrites."}},
+    {"grep", "Search file contents for patterns (respects .gitignore)", {NULL}},
+    {"find", "Find files by glob pattern (respects .gitignore)", {NULL}},
+    {"ls", "List directory contents", {NULL}},
+};
+
+static void add_tools_and_rules(text *t) {
+    const char *on[8];
+    size_t n = pic_toolset_names(on, 8);
+    adds(t, "<tools>\n");
+    if (n == 0) {
+        adds(t, "(none)\n");
+    }
+    for (size_t i = 0; i < n; i++) {
+        for (size_t k = 0; k < sizeof tool_prompts / sizeof tool_prompts[0]; k++) {
+            if (strcmp(on[i], tool_prompts[k].name) == 0) {
+                adds(t, "- ");
+                adds(t, on[i]);
+                adds(t, ": ");
+                adds(t, tool_prompts[k].snippet);
+                adds(t, "\n");
+            }
+        }
+    }
+    adds(t, "</tools>\n\n<rules>\n");
+    if (pic_toolset_on("bash") && !pic_toolset_on("grep") && !pic_toolset_on("find") && !pic_toolset_on("ls")) {
+        adds(t, "- Use bash for file operations like ls, rg, find\n");
+    }
+    for (size_t i = 0; i < n; i++) {
+        for (size_t k = 0; k < sizeof tool_prompts / sizeof tool_prompts[0]; k++) {
+            if (strcmp(on[i], tool_prompts[k].name) == 0) {
+                for (size_t g = 0; g < 3 && tool_prompts[k].guidelines[g]; g++) {
+                    adds(t, "- ");
+                    adds(t, tool_prompts[k].guidelines[g]);
+                    adds(t, "\n");
+                }
+            }
+        }
+    }
+    adds(t, "- Be concise in your responses\n"
+            "- Show file paths clearly when working with files\n"
+            "</rules>");
+}
 
 /* Appends one instructions block if path is a readable regular file. */
 static int add_file(text *t, const char *path, int *any) {
@@ -172,9 +207,7 @@ char *pic_system_prompt(const char *workspace) {
     }
     adds(&t, preamble);
     adds(&t, "\n\n");
-    adds(&t, tools_section);
-    adds(&t, "\n\n");
-    adds(&t, rules_section);
+    add_tools_and_rules(&t);
     if (*instructions) {
         adds(&t, "\n\n");
         adds(&t, instructions);

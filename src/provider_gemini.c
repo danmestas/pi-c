@@ -210,11 +210,11 @@ static char *build_body(pic_store *s, const state *st, const char *level, int64_
     }
     if (sqlite3_prepare_v2(
             s->db,
-            "SELECT json_object('contents',json(?1),'systemInstruction',json_object('parts',json_array(json_object('text',?2))),"
+            "SELECT CASE WHEN json_array_length(?3) = 0 THEN json_remove(b,'$.tools') ELSE b END FROM (SELECT json_object('contents',json(?1),'systemInstruction',json_object('parts',json_array(json_object('text',?2))),"
             "'tools',json_array(json_object('functionDeclarations',json((SELECT json_group_array(json_object('name',"
             "json_extract(value,'$.name'),'description',json_extract(value,'$.description'),'parametersJsonSchema',"
             "json(json_extract(value,'$.input_schema')))) FROM json_each(?3))))),"
-            "'generationConfig',json_patch(json_object('maxOutputTokens',?4),json_object('thinkingConfig',json(nullif(?5,'')))))",
+            "'generationConfig',json_patch(json_object('maxOutputTokens',?4),json_object('thinkingConfig',json(nullif(?5,''))))) AS b)",
             -1, &q, NULL) != SQLITE_OK) {
         free(system_prompt);
         free(tools);
