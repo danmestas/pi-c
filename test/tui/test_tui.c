@@ -1,4 +1,5 @@
 /* Unit tests for the terminal UI modules (width, term decoder, render, editor). */
+#include "tui/atfile.h"
 #include "tui/editor.h"
 #include "tui/fuzzy.h"
 #include "tui/markdown.h"
@@ -1603,6 +1604,86 @@ static void test_view2(void)
     pass("view: startup hints, loaded sections, terminal title");
 }
 
+static void touch(const char *dir, const char *rel)
+{
+    char p[512];
+    int fd;
+    snprintf(p, sizeof p, "%s/%s", dir, rel);
+    fd = open(p, O_WRONLY | O_CREAT, 0600);
+    if (fd < 0)
+        fail("atfile setup", "%s", p);
+    close(fd);
+}
+
+static void test_atfile(void)
+{
+    char root[] = "/tmp/pic-atfile.XXXXXX", p[512], q[256];
+    atfile_item it[8];
+    size_t start, n;
+    int quoted;
+    const char *txt = "see @src/ma and more";
+    tui_editor *e = tui_editor_new();
+
+    if (!mkdtemp(root))
+        fail("atfile", "mkdtemp");
+    snprintf(p, sizeof p, "%s/src", root), mkdir(p, 0700);
+    snprintf(p, sizeof p, "%s/src/deep", root), mkdir(p, 0700);
+    snprintf(p, sizeof p, "%s/.git", root), mkdir(p, 0700);
+    snprintf(p, sizeof p, "%s/node_modules", root), mkdir(p, 0700);
+    touch(root, "src/main.c");
+    touch(root, "src/deep/main.h");
+    touch(root, "README.md");
+    touch(root, "a b.txt");
+    touch(root, ".git/config");
+    touch(root, "node_modules/x.js");
+
+    if (!atfile_token(txt, 11, &start, q, sizeof q, &quoted) || start != 4 || strcmp(q, "src/ma") != 0 || quoted)
+        fail("atfile token", "start %zu query '%s'", start, q);
+    if (atfile_token("mail a@b", 8, &start, q, sizeof q, &quoted) || atfile_token("plain", 5, &start, q, sizeof q, &quoted))
+        fail("atfile token", "a mid-word @ or no @ must not open the menu");
+    if (!atfile_token("go @\"my f", 10, &start, q, sizeof q, &quoted) || !quoted || start != 3 || strcmp(q, "my f") != 0)
+        fail("atfile token", "quoted: %zu '%s'", start, q);
+    if (!atfile_token("(@a", 3, &start, q, sizeof q, &quoted) || start != 1 || strcmp(q, "a") != 0)
+        fail("atfile token", "wrapper: %zu '%s'", start, q);
+
+    n = atfile_candidates(root, "", 0, it, 8);
+    if (n != 6 || strcmp(it[0].value, "@src/") != 0 || !it[0].is_dir || strcmp(it[1].value, "@\"a b.txt\"") != 0 ||
+        strcmp(it[2].value, "@README.md") != 0 || strcmp(it[3].value, "@src/deep/") != 0 ||
+        strcmp(it[4].value, "@src/main.c") != 0 || strcmp(it[5].value, "@src/deep/main.h") != 0)
+        fail("atfile empty query", "n %zu: %s %s %s", n, it[0].value, n > 1 ? it[1].value : "", n > 2 ? it[2].value : "");
+    for (size_t i = 0; i < n; i++)
+        if (strstr(it[i].value, ".git") || strstr(it[i].value, "node_modules"))
+            fail("atfile skip", "%s", it[i].value);
+
+    n = atfile_candidates(root, "main", 0, it, 8);
+    if (n != 2 || strcmp(it[0].value, "@src/main.c") != 0 || strcmp(it[1].value, "@src/deep/main.h") != 0)
+        fail("atfile filter", "n %zu first %s", n, n ? it[0].value : "");
+    n = atfile_candidates(root, "mnc", 0, it, 8);
+    if (n != 1 || strcmp(it[0].value, "@src/main.c") != 0)
+        fail("atfile fuzzy", "n %zu", n);
+    n = atfile_candidates(root, "src/de", 0, it, 8);
+    if (n != 1 || strcmp(it[0].value, "@src/deep/") != 0 || !it[0].is_dir)
+        fail("atfile scoped", "n %zu %s", n, n ? it[0].value : "");
+    n = atfile_candidates(root, "src/deep/", 0, it, 8);
+    if (n != 1 || strcmp(it[0].value, "@src/deep/main.h") != 0)
+        fail("atfile scoped folder", "n %zu", n);
+    if (atfile_candidates(root, "nope/", 0, it, 8) != 0 || atfile_candidates(root, "zzzz", 0, it, 8) != 0)
+        fail("atfile none", "expected nothing");
+    pass("@file token, candidates, filtering, skips");
+
+    tui_editor_set(e, "see @sr and more");
+    tui_editor_replace(e, 4, 7, "@src/", 5);
+    text_is("replace", e, "see @src/ and more");
+    if (tui_editor_cursor(e) != 9)
+        fail("replace cursor", "%zu", tui_editor_cursor(e));
+    pass("editor replace");
+    tui_editor_free(e);
+
+    snprintf(p, sizeof p, "rm -rf '%s'", root);
+    if (system(p) != 0)
+        fail("atfile cleanup", "rm");
+}
+
 int main(void)
 {
     test_width();
@@ -1610,6 +1691,7 @@ int main(void)
     test_decoder();
     test_render();
     test_fuzzy();
+    test_atfile();
     test_editor();
     test_view();
     test_keys2();

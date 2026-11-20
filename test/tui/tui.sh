@@ -873,3 +873,32 @@ send \x04
 EOF2
 pic4 check > /dev/null || fail "failq: integrity"
 printf 'PASS: a request that fails returns the queued follow-up to the editor\n'
+
+# @file completion: "@" plus part of a path lists workspace files and folders; Tab accepts, a folder
+# continues into it, a file ends with a space; Esc dismisses the menu; .git is not offered.
+mkdir -p "$T/ws/docs/sub" "$T/ws/.git"
+: > "$T/ws/docs/guide.md"
+: > "$T/ws/.git/guide.cfg"
+drive atfile <<'EOF2'
+expect pic fake/m
+send look @do
+expect docs/
+send \t
+expect > look @docs/
+send gu
+expect guide.md
+send \t
+expect > look @docs/guide.md
+send \x03
+send @gu
+expect guide.md
+send \e
+send \x03
+send @docs/su
+expect sub/
+send \r
+expect > @docs/sub/
+send \x03
+send \x04
+EOF2
+printf 'PASS: @file completion lists workspace paths, Tab accepts, folders continue, Esc dismisses\n'
