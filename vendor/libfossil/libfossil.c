@@ -16,9 +16,9 @@
 #define FSL_AMALGAMATION_BUILD 1
 #define FSL_PACKAGE_NAME "libfossil"
 #define FSL_LIBRARY_VERSION "0.6.1"
-#define FSL_LIB_VERSION_HASH "a88df0d5949c8f65fae8cf233583404b866d9f7991619fdb9250664004f5b132"
-#define FSL_LIB_VERSION_TIMESTAMP "2026-11-19 20:20:29.560 UTC"
-#define FSL_LIB_CONFIG_TIMESTAMP "2026-11-19 21:54 GMT"
+#define FSL_LIB_VERSION_HASH "b176dffe8cfe36843b87d961a7afb7115c17f9271ccdcdef8efe42685ff5ac6f"
+#define FSL_LIB_VERSION_TIMESTAMP "2026-11-20 03:54:30.421 UTC"
+#define FSL_LIB_CONFIG_TIMESTAMP "2026-11-20 11:36 GMT"
 #define FSL_AUX_SCHEMA "2015-01-24"
 #define FSL_CONTENT_SCHEMA "2"
 #define FOSSIL_RELEASE_VERSION_NUMBER 22700
@@ -99738,6 +99738,37 @@ static int fsl__xfer_send_private_igots(fsl_xfer * const xf){
 }
 
 /**
+   Lists the unclustered inventory as "igot HASH" cards, as fossil(1)'s
+   send_unclustered() does in every request which carries push. The
+   peer asks with gimme for any it lacks. Without this, an artifact
+   whose unsent entry a push to one peer cleared is never offered to
+   another. Shunned, phantom and private artifacts are not listed.
+*/
+static int fsl__xfer_send_unclustered(fsl_xfer * const xf){
+  char const * const zRepo = fsl__db_schema(xf->f->dbMain, FSL_DBROLE_REPO);
+  fsl_stmt q = fsl_stmt_empty;
+  int stepRc = 0;
+  int rc = fsl_cx_prepare(
+    xf->f, &q,
+    "SELECT b.uuid FROM %!Q.unclustered u JOIN %!Q.blob b USING(rid)"
+    " WHERE b.size>=0"
+    " AND NOT EXISTS(SELECT 1 FROM %!Q.shun s WHERE s.uuid=b.uuid)"
+    " AND NOT EXISTS(SELECT 1 FROM %!Q.private p WHERE p.rid=b.rid)"
+    " ORDER BY b.rid",
+    zRepo, zRepo, zRepo, zRepo);
+  while( 0==rc && FSL_RC_STEP_ROW==(stepRc=fsl_stmt_step(&q)) ){
+    rc = fsl__xfer_appendcard(xf, fsl_xfcard_e_igot, "%s",
+                              fsl_stmt_g_text(&q, 0, NULL));
+  }
+  if( 0==rc && FSL_RC_STEP_DONE!=stepRc
+      && FSL_RC_STEP_ROW!=stepRc ){
+    rc = fsl_cx_uplift_db_error2(xf->f, q.db, stepRc);
+  }
+  fsl_stmt_finalize(&q);
+  return rc;
+}
+
+/**
    To be called when fsl__xfer_submit() fails with a reply error (see
    xf->flag.peerError). Sync draft section 10.1: such an error ends
    only the reply-card loop. What the reply delivered before it is
@@ -99914,6 +99945,7 @@ again:
     /* After a reply error, push no more batches: the peer may be
        refusing them, and each one sent leaves the unsent table. */
     rc = xf->rc = fsl__xfer_send_unsent(xf);
+    if( 0==rc ) rc = xf->rc = fsl__xfer_send_unclustered(xf);
   }
   if( rc ) return rc;
   fsl_id_bag_reuse(&xf->gimmePending);
