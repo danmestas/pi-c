@@ -32,6 +32,16 @@ typedef struct pic_platform {
     /* The VFS pic's journal and ~/.pic/pic.sqlite are opened with; NULL is
      * SQLite's default. */
     const char *vfs;
+    /* The credential store's master key source (cred.c), asked only when a
+     * stored key is needed. Writes the secret into buf (at most cap bytes)
+     * and its length into *len; *stretch 1 when it is a passphrase cred.c
+     * must stretch with the store's KDF, 0 when it is a 32-byte key already.
+     * FRESH: the store has no key yet (a passphrase source asks twice). 0, or
+     * -1 with err. NULL: this build has no source, and stored keys cannot be
+     * used. The host's asks on the controlling terminal; a no-OS build
+     * supplies its boot key here; a Keychain/libsecret source would go here
+     * too. */
+    int (*secret_key)(int fresh, unsigned char *buf, size_t cap, size_t *len, int *stretch, char *err, size_t errcap);
 } pic_platform;
 
 /* This machine's: POSIX clocks, getentropy, flock, the filesystem. */
@@ -39,6 +49,11 @@ const pic_platform *pic_platform_host(void);
 /* The one in use, the host's unless another was set. */
 const pic_platform *pic_platform_get(void);
 void pic_platform_set(const pic_platform *p);
+
+/* Host only: reads a line from the controlling terminal with echo off,
+ * after writing PROMPT to it; the newline is dropped. Its length, or -1 with
+ * err (no terminal, too long, or interrupted). */
+long pic_tty_secret(const char *prompt, char *buf, size_t cap, char *err, size_t errcap);
 
 /* input.c's reader and lister of host files, the host platform's input_read and input_list. */
 char *pic_input_read_host(const char *path, size_t max, int flags, size_t *len, int *truncated);

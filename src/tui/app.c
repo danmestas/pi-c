@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "compact.h"
+#include "cred.h"
 #include "hooks.h"
 #include "input.h"
 #include "models.h"
@@ -704,7 +705,7 @@ static char hook_owner[64];
 static int spawn_in(app *a, child *c, const char *const *args, int commands) {
     const char *argv[200];
     char exec_s[16], window_s[24];
-    int n = 0, out[2], err[2], in[2] = {-1, -1};
+    int n = 0, out[2], err[2], in[2] = {-1, -1}, keyfd;
     argv[n++] = a->o->self;
     argv[n++] = "--db";
     argv[n++] = a->o->db;
@@ -774,9 +775,22 @@ static int spawn_in(app *a, child *c, const char *const *args, int commands) {
     if (commands) {
         (void)fcntl(in[1], F_SETFD, FD_CLOEXEC);
     }
+    /* The credential store's master key, when this process has unlocked it,
+     * goes to the child in a pipe it inherits (cred.h, pic_cred_handoff):
+     * the child has no terminal to ask on, and argv, the environment's
+     * values, the journal and files must never hold a key. Only this child
+     * gets the fd (it is close-on-exec until the child clears that), and the
+     * child closes it before it can start anything of its own. */
+    keyfd = pic_cred_handoff();
     c->pid = fork();
     if (c->pid == 0) {
         int null = open("/dev/null", O_RDONLY);
+        if (keyfd >= 0) {
+            char num[16];
+            (void)fcntl(keyfd, F_SETFD, 0);
+            (void)snprintf(num, sizeof num, "%d", keyfd);
+            (void)setenv("PIC_KEY_FD", num, 1);
+        }
         /* Its own session: no controlling terminal, so nothing it runs can
          * read the keyboard from under the interface. */
         (void)setsid();
@@ -797,6 +811,9 @@ static int spawn_in(app *a, child *c, const char *const *args, int commands) {
         (void)setenv("PIC_HOOK_OWNER", hook_owner, 1);
         execv(a->o->self, (char *const *)(void *)argv);
         _exit(127);
+    }
+    if (keyfd >= 0) {
+        close(keyfd);
     }
     close(out[1]);
     close(err[1]);
@@ -1076,10 +1093,40 @@ static int image_fd(const tui_attachment *im) {
     return fd;
 }
 
+static void reset_screen(app *a);
+
+/* The request's key is in the credential store and this process has not
+ * unlocked it: ask for the passphrase here, on the terminal (the request
+ * child has none), so the child gets the key by pic_cred_handoff. 0 to go
+ * on, -1 when it stays locked (the error is shown). */
+static int unlock_for(app *a) {
+    pic_model m;
+    char err[256];
+    int rc;
+    if (pic_model_resolve(a->model, &m, err, sizeof err) != 0 || !pic_cred_needs_unlock(m.provider, m.key_env, m.key_literal)) {
+        return 0;
+    }
+    (void)tui_render_pause(a->r);
+    tui_term_restore();
+    printf("The API key for %s is in pic's credential store.\n", m.provider);
+    (void)fflush(stdout);
+    rc = pic_cred_unlock(err, sizeof err);
+    reset_screen(a);
+    if (rc != 0) {
+        notice(a, RED, "pic: %s", err);
+        return -1;
+    }
+    return 0;
+}
+
 static void start_request(app *a, const char *msg, const tui_attachment *images, size_t nimages) {
     const char *args[4 + 2 * PIC_REQUEST_IMAGES + 2];
     char paths[PIC_REQUEST_IMAGES][24];
     int fds[PIC_REQUEST_IMAGES], n = 0, nfd = 0, bad = 0;
+    if (unlock_for(a) != 0) {
+        tui_editor_set(a->ed, msg);
+        return;
+    }
     args[n++] = "--json";
     args[n++] = "--commands";
     args[n++] = "ask";
@@ -3021,8 +3068,8 @@ static const struct {
     {"trust", "[yes|no]", "save the workspace trust decision"},
     {"changelog", "", "show what changed"},
     {"bug", "TEXT", "record a bug report (kept locally, sent nowhere)"},
-    {"login", "", "configure provider authentication"},
-    {"logout", "", "remove provider authentication"},
+    {"login", "[PROVIDER]", "store a provider's API key, sealed (default: the model's provider)"},
+    {"logout", "[PROVIDER]", "remove a stored API key"},
     {"hotkeys", "", "show keyboard shortcuts"},
     {"quit", "", "quit pic"},
 };
@@ -3389,6 +3436,80 @@ static const char hotkeys_extra[] =
     "Defaults that differ from Pi are in the README (Mac Terminal and iTerm2 send these without Option as Meta).\n"
     "Rebind any action in ~/.pic/keybindings.json (Pi's format); /reload applies it.";
 
+/* /login [PROVIDER]: pic login in this process, on the terminal (key and
+ * passphrase with echo off), so the unlocked store serves this session's
+ * requests without asking again. */
+static void login(app *a, const char *arg) {
+    pic_model m;
+    char provider[64], name[128], key[2 * PIC_CRED_KEY_CAP], prompt[128], err[256] = "";
+    long n;
+    int rc = -1;
+    if (*arg) {
+        (void)snprintf(provider, sizeof provider, "%s", arg);
+    } else {
+        (void)snprintf(provider, sizeof provider, "%.*s", (int)strcspn(a->model, "/"), a->model);
+    }
+    (void)snprintf(name, sizeof name, "%s/x", provider);
+    if (pic_model_resolve(name, &m, err, sizeof err) != 0 || strcmp(m.provider, provider) != 0) {
+        notice(a, RED, "unknown provider %s (/login PROVIDER; pic models --all lists them)", provider);
+        return;
+    }
+    (void)tui_render_pause(a->r);
+    tui_term_restore();
+    (void)snprintf(prompt, sizeof prompt, "API key for %s: ", provider);
+    n = pic_tty_secret(prompt, key, sizeof key, err, sizeof err);
+    if (n >= 0) {
+        rc = pic_cred_login(provider, key, err, sizeof err);
+    }
+    pic_cred_wipe(key, sizeof key);
+    reset_screen(a);
+    if (rc != 0) {
+        notice(a, RED, "pic: %s", err);
+    } else if (m.key_env[0] && getenv(m.key_env) && *getenv(m.key_env)) {
+        notice(a, DIM, "Saved the API key for %s, sealed, in ~/.pic/pic.sqlite; %s is set and takes precedence.", provider,
+               m.key_env);
+    } else {
+        notice(a, DIM, "Saved the API key for %s, sealed, in ~/.pic/pic.sqlite.", provider);
+    }
+}
+
+static int add_key_name(void *ctx, const char *name, long long created_ms, long long used_ms) {
+    text *t = ctx;
+    (void)created_ms;
+    (void)used_ms;
+    if (t->len) {
+        (void)text_add(t, ", ", 2);
+    }
+    (void)text_add(t, name, strlen(name));
+    return 0;
+}
+
+/* /logout [PROVIDER]: without one, the stored names (Pi lists them). */
+static void logout(app *a, const char *arg) {
+    if (!*arg) {
+        text t = {NULL, 0, 0};
+        (void)pic_cred_each(add_key_name, &t);
+        if (t.len) {
+            notice(a, DIM, "Stored keys: %s. /logout PROVIDER removes one.", t.buf);
+        } else {
+            notice(a, DIM, "No stored credentials to remove. /logout only removes credentials saved by /login; environment "
+                           "variables and models.json config are unchanged.");
+        }
+        free(t.buf);
+        return;
+    }
+    switch (pic_cred_logout(arg)) {
+    case 1:
+        notice(a, DIM, "Removed the stored API key for %s. Environment variables and models.json config are unchanged.", arg);
+        break;
+    case 0:
+        notice(a, DIM, "No stored credentials for %s. Environment variables and models.json config are unchanged.", arg);
+        break;
+    default:
+        notice(a, RED, "could not write ~/.pic/pic.sqlite");
+    }
+}
+
 static void command(app *a, char *line) {
     char *arg = line + strcspn(line, " \t");
     char *out = NULL;
@@ -3528,8 +3649,10 @@ static void command(app *a, char *line) {
         } else {
             notice(a, DIM, "bug %lld recorded in ~/.pic/pic.sqlite (table picu_bug); nothing was sent", id);
         }
-    } else if (strcmp(line, "/login") == 0 || strcmp(line, "/logout") == 0) {
-        notice(a, DIM, "%s is not available yet", line);
+    } else if (strcmp(line, "/login") == 0) {
+        login(a, arg);
+    } else if (strcmp(line, "/logout") == 0) {
+        logout(a, arg);
     } else if (!a->conversation[0]) {
         if (strcmp(line, "/name") == 0 || strcmp(line, "/fork") == 0 || strcmp(line, "/compact") == 0 ||
             strcmp(line, "/session") == 0 || strcmp(line, "/clone") == 0 || strcmp(line, "/export") == 0 ||

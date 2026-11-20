@@ -14,7 +14,7 @@ failed() {
     [ "$status" -eq 0 ] || printf 'FAIL\n' > result.txt
     # pic mode's objects and binaries are large and reproducible; the logs are
     # the evidence, pass or fail.
-    [ "$mode" != pic ] || rm -rf run/obj run/sqlite3 run/vendor_shell.o run/pic run/test_sse run/test_tui run/test_highlight run/decode_stream run/test_http run/test_models run/fake_server
+    [ "$mode" != pic ] || rm -rf run/obj run/sqlite3 run/vendor_shell.o run/pic run/test_sse run/test_tui run/test_highlight run/decode_stream run/test_http run/test_models run/test_cred run/fake_server run/pty_drive
 }
 trap failed EXIT
 case "$mode" in
@@ -106,7 +106,11 @@ case "$mode" in
             run/obj/vendor_bearssl_src_*.o -lm -lpthread
         # shellcheck disable=SC2086
         "$compiler" $warn $inc -o run/test_models test/pic/test_models.c src/models.c src/input.c src/platform.c src/catalog.c src/userdb.c src/sqlar.c \
-            run/obj/vendor_libfossil_sqlite3.c.o run/obj/vendor_zlib_*.o -lm -lpthread
+            src/cred.c run/obj/vendor_libfossil_sqlite3.c.o run/obj/vendor_zlib_*.o run/obj/vendor_bearssl_src_*.o -lm -lpthread
+        # shellcheck disable=SC2086
+        "$compiler" $warn $inc -o run/test_cred test/pic/test_cred.c src/cred.c src/userdb.c src/sqlar.c src/input.c src/platform.c \
+            run/obj/vendor_libfossil_sqlite3.c.o run/obj/vendor_libfossil_libfossil.c.o run/obj/vendor_zlib_*.o \
+            run/obj/vendor_bearssl_src_*.o -lm -lpthread
         # shellcheck disable=SC2086
         "$compiler" $warn $inc -o run/test_userdb test/pic/test_userdb.c src/userdb.c src/procs.c src/sqlar.c src/input.c src/platform.c \
             run/obj/vendor_libfossil_sqlite3.c.o run/obj/vendor_libfossil_libfossil.c.o run/obj/vendor_zlib_*.o -lm -lpthread
@@ -119,6 +123,7 @@ case "$mode" in
         # shellcheck disable=SC2086
         "$compiler" $warn -Isrc -isystem vendor/libfossil -o run/test_skills test/pic/test_skills.c src/skills.c src/ignore.c src/prompts.c src/input.c src/platform.c run/obj/vendor_libfossil_sqlite3.c.o -lm -lpthread
         "$compiler" -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -O1 -o run/fake_server test/pic/fake_server.c
+        "$compiler" -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=600 -O1 -o run/pty_drive test/tui/pty_drive.c
         printf 'built pic and its tests\n'
         run/test_sse
         run/test_tui
@@ -127,8 +132,9 @@ case "$mode" in
         run/test_http
         run/test_files
         run/test_models
-        mkdir run/userdb-home run/xfer-home
+        mkdir run/userdb-home run/xfer-home run/cred-home
         HOME="$PWD/run/userdb-home" run/test_userdb
+        HOME="$PWD/run/cred-home" run/test_cred
         HOME="$PWD/run/xfer-home" run/test_xfer
         run/test_prompts
         run/test_skills
@@ -159,6 +165,7 @@ case "$mode" in
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/cost.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/bench.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/print.sh
+        PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" DRIVE="$PWD/run/pty_drive" sh test/pic/creds.sh
         ;;
     *) exit 1 ;;
 esac

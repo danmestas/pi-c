@@ -8,9 +8,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "commands.h"
+#include "cred.h"
 #include "hooks.h"
 #include "input.h"
 #include "net.h"
@@ -333,6 +335,10 @@ static void print_usage(FILE *out) {
           "           events on stdout; the journal is held only while a command, request, compaction or bash runs\n"
           "       pic [options] settings [KEY [VALUE] | --unset KEY]   settings kept in ~/.pic/pic.sqlite\n"
           "       pic projects   the projects kept in ~/.pic/pic.sqlite: name, kind, state, remote\n"
+          "       pic login PROVIDER   store PROVIDER's API key (typed with echo off, or piped on stdin) in ~/.pic/pic.sqlite,\n"
+          "           sealed with ChaCha20-Poly1305 under a key from a passphrase (asked once per process, when a stored key\n"
+          "           is needed); PROVIDER's variable (ANTHROPIC_API_KEY and the like) still wins when set\n"
+          "       pic logout PROVIDER   remove the stored key       pic keys   the stored keys' names and dates, never values\n"
           "           cacheRetention: short (default), long (1 hour; OpenAI 24h) or none, as Pi's (PI_CACHE_RETENTION=long too)\n"
           "       pic [options] models [--json] [--all] [--refresh] | models --default NAME | models --thinking-default LEVEL\n"
           "           models from Pi's catalog (and models.json) whose provider has a key; --all every one\n"
@@ -450,9 +456,110 @@ static int load_skills(pic_skills *s, const char *workspace, FILE *warn) {
     return pic_skills_load(s, workspace, pic_trust_get(realpath(workspace, real) ? real : workspace) == 1, warn);
 }
 
+/* pic login PROVIDER: the key from the terminal with echo off, or from
+ * stdin when it is not a terminal, sealed into the credential store (asking
+ * for the store's passphrase, or a new one the first time). Pi's
+ * `pi auth login PROVIDER --api-key`, without OAuth. */
+static int login_command(const char *provider) {
+    char key[2 * PIC_CRED_KEY_CAP], err[256], name[128];
+    pic_model m;
+    long n;
+    int rc;
+    (void)snprintf(name, sizeof name, "%s/x", provider);
+    if (pic_model_resolve(name, &m, err, sizeof err) != 0 || strcmp(m.provider, provider) != 0) {
+        fprintf(stderr, "pic: unknown provider %s (pic models --all lists them)\n", provider);
+        return 1;
+    }
+    if (isatty(STDIN_FILENO)) {
+        char prompt[160];
+        (void)snprintf(prompt, sizeof prompt, "API key for %s: ", provider);
+        n = pic_tty_secret(prompt, key, sizeof key, err, sizeof err);
+    } else {
+        /* read(2), not stdio: no copy of the key is left in a FILE buffer. */
+        size_t got = 0;
+        char c;
+        ssize_t r;
+        while (got < sizeof key && ((r = read(STDIN_FILENO, &c, 1)) > 0 || (r < 0 && errno == EINTR))) {
+            if (r < 0) {
+                continue;
+            }
+            if (c == '\n') {
+                break;
+            }
+            key[got++] = c;
+        }
+        c = 0;
+        n = got < sizeof key ? (long)got : -1;
+        if (n < 0) {
+            (void)snprintf(err, sizeof err, "the key is longer than %zu bytes", sizeof key - 1);
+        } else {
+            while (n > 0 && (key[n - 1] == '\r' || key[n - 1] == ' ' || key[n - 1] == '\t')) {
+                n--;
+            }
+            key[n] = '\0';
+        }
+    }
+    if (n < 0) {
+        pic_cred_wipe(key, sizeof key);
+        fprintf(stderr, "pic: %s\n", err);
+        return 1;
+    }
+    rc = pic_cred_login(provider, key, err, sizeof err);
+    pic_cred_wipe(key, sizeof key);
+    if (rc != 0) {
+        fprintf(stderr, "pic: %s\n", err);
+        return 1;
+    }
+    printf("Saved the API key for %s, sealed, in ~/.pic/pic.sqlite.\n", provider);
+    if (m.key_env[0] && getenv(m.key_env) && *getenv(m.key_env)) {
+        printf("%s is set in this environment and takes precedence over the stored key.\n", m.key_env);
+    }
+    return 0;
+}
+
+static int print_key(void *ctx, const char *name, long long created_ms, long long used_ms) {
+    char added[32], used[32];
+    time_t t = (time_t)(created_ms / 1000);
+    struct tm tm;
+    int *n = ctx;
+    (void)strftime(added, sizeof added, "%Y-%m-%d %H:%M", localtime_r(&t, &tm));
+    t = (time_t)(used_ms / 1000);
+    if (used_ms) {
+        (void)strftime(used, sizeof used, "%Y-%m-%d %H:%M", localtime_r(&t, &tm));
+    }
+    printf("%-20s added %s  %s%s\n", name, added, used_ms ? "last used " : "never used", used_ms ? used : "");
+    (*n)++;
+    return 0;
+}
+
 static int user_command(int argc, char **argv, const char *workspace) {
     char real[PATH_MAX];
     const char *ws = realpath(workspace, real) ? real : workspace;
+    if (strcmp(argv[0], "login") == 0 && argc == 2) {
+        return login_command(argv[1]);
+    }
+    if (strcmp(argv[0], "logout") == 0 && argc == 2) {
+        int rc = pic_cred_logout(argv[1]);
+        if (rc < 0) {
+            fputs("pic: cannot write ~/.pic/pic.sqlite\n", stderr);
+            return 1;
+        }
+        printf(rc ? "Removed the stored API key for %s. Environment variables and models.json config are unchanged.\n"
+                  : "No stored credentials for %s. Environment variables and models.json config are unchanged.\n",
+               argv[1]);
+        return 0;
+    }
+    if (strcmp(argv[0], "keys") == 0 && argc == 1) {
+        int n = 0;
+        if (pic_cred_each(print_key, &n) != 0) {
+            fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
+            return 1;
+        }
+        if (n == 0) {
+            puts("No stored keys (pic login PROVIDER stores one).");
+        }
+        return 0;
+    }
     if (strcmp(argv[0], "prompts") == 0 && (argc == 1 || (argc == 2 && strcmp(argv[1], "--json") == 0))) {
         pic_prompts p;
         if (load_prompts(&p, workspace) != 0) {
@@ -1437,6 +1544,7 @@ int main(int argc, char **argv) {
         (void)snprintf(hook_owner, sizeof hook_owner, "%s", owner ? owner : "");
         (void)unsetenv("PIC_HOOK_OWNER");
     }
+    pic_cred_adopt(); /* the master key a parent pic handed over, before anything can spawn */
     for (int h = 1; h < argc; h++) { /* --help anywhere among the options */
         if (strcmp(argv[h], "--help") == 0 || strcmp(argv[h], "-h") == 0) {
             print_usage(stdout);
@@ -1716,7 +1824,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (i < argc && (strcmp(argv[i], "trust") == 0 || strcmp(argv[i], "scoped-models") == 0 || strcmp(argv[i], "bug") == 0 ||
-                       strcmp(argv[i], "prompts") == 0 || strcmp(argv[i], "skills") == 0)) {
+                       strcmp(argv[i], "prompts") == 0 || strcmp(argv[i], "skills") == 0 || strcmp(argv[i], "login") == 0 ||
+                       strcmp(argv[i], "logout") == 0 || strcmp(argv[i], "keys") == 0)) {
         return user_command(argc - i, argv + i, workspace);
     }
     if (!db) {

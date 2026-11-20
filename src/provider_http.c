@@ -26,7 +26,7 @@ static int idle_seconds(void) {
 }
 #define DEADLINE_SECONDS 900 /* one whole request */
 #define ERROR_BODY_CAP 8192
-#define KEY_CAP 512
+#define KEY_CAP PIC_CRED_KEY_CAP
 #define MAX_HEADERS 32
 
 char *pic_strdup(const char *s) {
@@ -116,7 +116,7 @@ static int request_headers(const pic_model *m, pic_auth_style auth, const char *
                            size_t *count, char *err, size_t errcap) {
     char key[KEY_CAP];
     size_t nheaders = 0;
-    int keyed = pic_cred_get(m->key_env, m->key_literal, key, sizeof key, err, errcap);
+    int keyed = pic_cred_get(m->provider, m->key_env, m->key_literal, key, sizeof key, err, errcap);
     if (keyed < 0) {
         return -1;
     }

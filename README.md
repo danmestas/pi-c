@@ -17,7 +17,15 @@ make bench-pic     # compare timings with bench/baselines/<OS>-<arch>.tsv
 
 The build uses `CC` (default `cc`) and compiles with `-Werror`; it is warning-clean under clang and gcc (`make CC=gcc-16 pic`). gcc's `-Wformat-truncation`, which clang does not have, is off: a clipped error or display string is the intended outcome there.
 
-API keys come from the environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, ...), as in Pi. pic never stores a key.
+API keys come from the environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, ...), as in Pi, or from pic's credential store:
+
+```sh
+pic login anthropic          # the key, typed with echo off (or piped on stdin), sealed into ~/.pic/pic.sqlite
+pic keys                     # stored keys: names and dates, never values
+pic logout anthropic         # remove it
+```
+
+Each stored key is sealed with ChaCha20-Poly1305 (the provider's name bound as associated data), so no plaintext key reaches the database, its WAL, a backup or a log. The sealing key comes from a passphrase, stretched with PBKDF2-HMAC-SHA256 (600,000 iterations, a random salt; both kept in `picu_credential_key` with a verifier, so a wrong passphrase is refused cleanly). pic asks for the passphrase on the terminal the first time a stored key is needed, and keeps the key only for the life of the process; the terminal interface asks once and hands the key to its request processes through an inherited pipe, never argv, the environment's values or a file. The lookup order is a key written in `models.json`, then the provider's variable, then the store, then an error naming `pic login`. `/login [PROVIDER]` and `/logout [PROVIDER]` do the same in the terminal interface. The store protects against a stolen disk, backup or database copy; not against a weak passphrase or malware running as you.
 
 ## Use
 

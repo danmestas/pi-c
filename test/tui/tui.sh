@@ -293,10 +293,10 @@ send /bug\r
 expect /bug needs a description
 send /changelog\r
 expect no changelog yet
-send /login\r
-expect /login is not available yet
+send /login nosuch\r
+expect unknown provider nosuch
 send /logout\r
-expect /logout is not available yet
+expect No stored credentials to remove
 send /reload\r
 expect project instructions found
 send \x04
