@@ -312,6 +312,20 @@ int pic_tree_json(pic_store *s, const char *session, FILE *out);
 /* A Pi v3 session JSONL from IN as a new conversation (import_pi.c); its id
  * goes to session_out, the requests imported to *turns. */
 int pic_import_pi(pic_store *s, FILE *in, char *session_out, size_t cap, long *turns);
+/* What pic_import_claude made: requests, tool calls journaled as pic's tools
+ * and rendered as text, Pi's estimate of the next request's context, and the
+ * transcript's own usage at the cut (-1: none recorded). */
+typedef struct {
+    long requests, calls, text_calls, context_tokens;
+    long long usage;
+} pic_claude_import;
+/* A Claude Code transcript (JSONL) as a new conversation (import_claude.c):
+ * its main thread before the record UNTIL (NULL: all of it), from its latest
+ * compact summary; its id goes to session_out. */
+int pic_import_claude(pic_store *s, FILE *in, const char *until, char *session_out, size_t cap, pic_claude_import *out);
+/* The cwd of PATH's last record before UNTIL, into out; -1 with err set when
+ * there is none. */
+int pic_claude_cwd(const char *path, const char *until, char *out, size_t cap, char *err, size_t errcap);
 /* The frozen system prompt or tools ("system_prompt" or "tools") of a
  * submission's session, as its first generation set them (malloc'd). */
 char *pic_session_text(pic_store *s, int64_t submission, const char *column);
