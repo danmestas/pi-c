@@ -1,0 +1,4 @@
+Response shapes from Pi's RPC reference (reference/pi/packages/coding-agent/docs/rpc-commands.md
+and src/modes/rpc/rpc-types.ts), copied as the docs give them. rpc.sh compares pic's responses
+to them: the keys of the response and of its data (and of nested objects it names), and for
+error.json and abort.json the whole line.

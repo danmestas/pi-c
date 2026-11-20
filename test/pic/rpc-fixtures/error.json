@@ -1,0 +1,1 @@
+{"id":"req-3","type":"response","command":"set_model","success":false,"error":"Model not found: invalid/model"}

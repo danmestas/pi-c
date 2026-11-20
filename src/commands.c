@@ -19,12 +19,18 @@ static struct {
     size_t len, cap;
     int overlong; /* the line being read is past LINE_CAP */
     char *abort_line; /* an abort answered once its cancel is journaled */
+    int own_fd;       /* the descriptor is ours to read (not the caller's) */
+    int (*other)(void *ctx, const char *line, const char *type);
+    void *other_ctx;
 } cmd;
 
 /* Pi's response line: id echoed when the command had one; data (JSON) on
  * success, error (text) on failure. */
 static void respond(const char *line, const char *command, int ok, const char *data, const char *error) {
     sqlite3_stmt *q = NULL;
+    if (!command) { /* queued for the caller, who answered it already */
+        return;
+    }
     if (sqlite3_prepare_v2(cmd.s->db,
                            "SELECT json_patch('{}', json_object('id', CASE WHEN json_valid(?1) AND json_type(?1) = 'object'"
                            " THEN json_extract(?1, '$.id') END, 'type', 'response', 'command', ?2,"
@@ -55,29 +61,32 @@ static void respond(const char *line, const char *command, int ok, const char *d
  * tool wait, and before the message can be delivered), then answered, then
  * the queues reported. Images that cannot go inline become notes after the
  * text, as Pi's. */
-static void enqueue(const char *line, const char *type, const char *message) {
+static int enqueue(const char *line, const char *command, const char *type, const char *message) {
     pic_store *s = cmd.s;
     char *expanded = message[0] == '/' && cmd.expand ? cmd.expand(cmd.ctx, message) : NULL, *text = NULL;
     const char *error = NULL;
     char why[PIC_ERR_CAP];
+    int rc = -1;
     pic_image *images = NULL;
     unsigned char *bytes = NULL;
     size_t n = 0;
     s->err[0] = '\0';
     if (pic_images_from_json(s->db, line, "$.images", 1, &images, &n, &bytes, &error) != 0) {
-        respond(line, type, 0, NULL, error);
+        respond(line, command, 0, NULL, error);
     } else if (!(text = pic_image_prepare(expanded ? expanded : message, images, &n, why, sizeof why))) {
-        respond(line, type, 0, NULL, why);
+        respond(line, command, 0, NULL, why);
     } else if (pic_queue_add_images(s, type, text, images, n) != 0) {
-        respond(line, type, 0, NULL, s->err);
+        respond(line, command, 0, NULL, s->err);
     } else {
-        respond(line, type, 1, "{\"disposition\":\"queued\"}", NULL);
+        respond(line, command, 1, "{\"disposition\":\"queued\"}", NULL);
         pic_queue_event(s);
+        rc = 0;
     }
     free(text);
     free(images);
     free(bytes);
     free(expanded);
+    return rc;
 }
 
 static void set_mode(const char *line, const char *type, const char *mode, int *all) {
@@ -125,7 +134,7 @@ static void handle(const char *line) {
         if (bad_images) {
             respond(line, type, 0, NULL, "images must be an array");
         } else if (message) {
-            enqueue(line, type, message);
+            (void)enqueue(line, type, type, message);
         } else {
             respond(line, type, 0, NULL, "message must be a string");
         }
@@ -164,7 +173,7 @@ static void handle(const char *line) {
         } else {
             respond(line, type, 1, NULL, NULL);
         }
-    } else {
+    } else if (!cmd.other || !cmd.other(cmd.other_ctx, line, type)) {
         char error[160];
         (void)snprintf(error, sizeof error, "Unknown command: %.100s", type);
         respond(line, type, 0, NULL, error);
@@ -247,8 +256,34 @@ void pic_commands_start(pic_store *s, int fd, char *(*expand)(void *ctx, const c
     cmd.s = s;
     cmd.expand = expand;
     cmd.ctx = ctx;
-    pic_side_ready = ready;
-    pic_side_fd = fd;
+    if (fd >= 0) {
+        cmd.own_fd = 1;
+        pic_side_ready = ready;
+        pic_side_fd = fd;
+    }
+}
+
+void pic_commands_other(int (*other)(void *ctx, const char *line, const char *type), void *ctx) {
+    cmd.other = other;
+    cmd.other_ctx = ctx;
+}
+
+void pic_commands_line(const char *line) {
+    if (cmd.s && line[0]) {
+        handle(line);
+    }
+}
+
+int pic_commands_enqueue(const char *line, const char *command, const char *type, const char *message) {
+    char saved[PIC_ERR_CAP];
+    int rc;
+    if (!cmd.s) {
+        return -1;
+    }
+    (void)snprintf(saved, sizeof saved, "%s", cmd.s->err);
+    rc = enqueue(line, command, type, message);
+    (void)snprintf(cmd.s->err, sizeof cmd.s->err, "%s", saved);
+    return rc;
 }
 
 void pic_commands_stop(void) {
@@ -256,8 +291,10 @@ void pic_commands_stop(void) {
         settle_abort(cmd.s);
         cmd.s->cancelled = NULL;
     }
-    pic_side_fd = -1;
-    pic_side_ready = NULL;
+    if (cmd.own_fd) {
+        pic_side_fd = -1;
+        pic_side_ready = NULL;
+    }
     free(cmd.buf);
     memset(&cmd, 0, sizeof cmd);
 }
