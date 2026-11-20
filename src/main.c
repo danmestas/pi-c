@@ -19,6 +19,7 @@
 #include "pic.h"
 #include "procs.h"
 #include "prompts.h"
+#include "rpc.h"
 #include "skills.h"
 #include "platform.h"
 #include "tui/tui.h"
@@ -39,6 +40,11 @@ static int commands;
 static int quiet;
 static char last_session[64]; /* the line mode's conversation, set by ask */
 static pic_events events;
+/* --mode rpc (rpc.c): a new conversation's id, chosen before its first
+ * prompt, and what runs once ask has admitted a prompt. */
+static const char *ask_new_id;
+static void (*ask_admitted)(void *ctx);
+static void *ask_admitted_ctx;
 /* The command hooks (hooks.h), loaded once the workspace and journal are known. */
 static pic_hooks *hooks;
 /* PIC_HOOK_OWNER, taken from the environment so tools and hooks never see it. */
@@ -322,6 +328,9 @@ static void print_usage(FILE *out) {
           "       pic [options] [tui [-c | --session ID]]   the terminal interface (plain pic in a terminal);\n"
           "           -c continues the latest conversation (the first in pic sessions), --session that one\n"
           "       pic [options] chat [-c | --session ID]   a plain line prompt for one conversation\n"
+          "       pic [options] --mode rpc [-c | --continue | --session ID]   Pi's RPC mode: Pi's JSONL commands on stdin\n"
+          "           (prompt, steer, follow_up, abort, compact, bash, fork, get_state and the rest), responses and Pi's\n"
+          "           events on stdout; the journal is held only while a command, request, compaction or bash runs\n"
           "       pic [options] settings [KEY [VALUE] | --unset KEY]   settings kept in ~/.pic/pic.sqlite\n"
           "       pic projects   the projects kept in ~/.pic/pic.sqlite: name, kind, state, remote\n"
           "           cacheRetention: short (default), long (1 hour; OpenAI 24h) or none, as Pi's (PI_CACHE_RETENTION=long too)\n"
@@ -638,6 +647,8 @@ static int hook_conversation(pic_store *s, const char *session, char sid[64], in
             sid[0] = '\0';
             return -1;
         }
+    } else if (ask_new_id) {
+        (void)snprintf(sid, 64, "%s", ask_new_id);
     } else {
         for (;;) { /* a fresh id, as the journal makes them */
             unsigned char r[4];
@@ -712,7 +723,8 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     { /* images that cannot go inline become notes after the text, as Pi's */
         char *with_notes = pic_image_prepare(expanded ? expanded : text, images, &nimages, s->err, sizeof s->err);
         rc = with_notes ? pic_submit_hooked(s, key, with_notes, images, nimages, fresh ? NULL : sid[0] ? sid : session,
-                                            fresh ? sid : NULL, first, &duplicate, joined, sizeof joined)
+                                            fresh ? sid : !session ? ask_new_id : NULL, first, &duplicate, joined,
+                                            sizeof joined)
                         : -1;
         free(with_notes);
     }
@@ -730,6 +742,9 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
             }
         }
         sqlite3_finalize(q);
+    }
+    if (ask_admitted) {
+        ask_admitted(ask_admitted_ctx);
     }
     if (!quiet) {
         fprintf(stderr, "pic: session %s, request %s (pic cancel %s to stop it)\n", joined, key, key);
@@ -785,6 +800,47 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
         free(answer);
     }
     return rc;
+}
+
+/* --mode rpc: the host side of rpc.c, over ask and the model registry. */
+static const char *rpc_workspace;
+static int rpc_exec_seconds;
+
+static int rpc_prompt(pic_store *s, const char *model, const char *thinking, const char *session, const char *new_id,
+                      const char *text, pic_image *images, size_t n, void (*admitted)(void *ctx), void *ctx) {
+    const char *saved = thinking_opt;
+    int rc;
+    thinking_opt = thinking;
+    ask_new_id = new_id;
+    ask_admitted = admitted;
+    ask_admitted_ctx = ctx;
+    rc = ask(s, rpc_workspace, model, NULL, rpc_exec_seconds, session, text, images, n);
+    thinking_opt = saved;
+    ask_new_id = NULL;
+    ask_admitted = NULL;
+    ask_admitted_ctx = NULL;
+    return rc;
+}
+
+static int rpc_provider(pic_provider *p, const char *model, const char *thinking, char *err, size_t errcap) {
+    const char *saved = thinking_opt;
+    int rc;
+    thinking_opt = thinking;
+    rc = model_provider(p, model, NULL, rpc_workspace, err, errcap);
+    thinking_opt = saved;
+    if (rc == 0 && context_window >= 0) {
+        p->context_window = context_window;
+    }
+    return rc;
+}
+
+static int rpc_level(const char *model, char *out, size_t cap, char *err, size_t errcap) {
+    pic_model m;
+    if (pic_model_resolve(model, &m, err, errcap) != 0) { /* the first prompt reports it */
+        (void)snprintf(out, cap, "%s", thinking_opt ? thinking_opt : "medium");
+        return 0;
+    }
+    return thinking_level(&m, out, cap, err, errcap);
 }
 
 /* ask [-c | --session ID] [--image PATH]... TEXT: each image read through
@@ -1367,7 +1423,8 @@ int main(int argc, char **argv) {
     int exec_seconds = 600;
     struct stat st;
     pic_store s;
-    int i = 1, rc = 0, dashdash = 0;
+    int i = 1, rc = 0, dashdash = 0, rpc_mode = 0;
+    const char *rpc_session = NULL;
     const char *system_replace = NULL, *system_append[PIC_SYSTEM_APPEND_MAX];
     size_t system_nappend = 0;
     char *print_argv[] = {"ask", NULL};
@@ -1477,6 +1534,14 @@ int main(int argc, char **argv) {
                 return 2;
             }
             system_append[system_nappend++] = argv[i + 1];
+        } else if (strcmp(argv[i], "--mode") == 0) {
+            if (strcmp(argv[i + 1], "rpc") != 0) {
+                fprintf(stderr, "pic: unknown mode %s (rpc is the only one; text is the default)\n", argv[i + 1]);
+                return 2;
+            }
+            rpc_mode = 1;
+        } else if (strcmp(argv[i], "--session") == 0) {
+            rpc_session = argv[i + 1];
         } else if (strcmp(argv[i], "--tui-mode") == 0) {
             if (strcmp(argv[i + 1], "regular") != 0 && strcmp(argv[i + 1], "fullscreen") != 0) {
                 fprintf(stderr, "pic: Invalid TUI mode \"%s\". Valid values: regular, fullscreen\n", argv[i + 1]);
@@ -1519,6 +1584,19 @@ int main(int argc, char **argv) {
         argv = print_argv; /* from here on it is the ask command */
         argc = 1;
         i = 0;
+    } else if (rpc_mode) { /* pic --mode rpc [-c | --continue] */
+        if (i < argc && (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--continue") == 0) && !rpc_session) {
+            rpc_session = "latest";
+            i++;
+        }
+        if (i < argc || commands) {
+            fputs("pic: --mode rpc takes no command: Pi's RPC commands come on stdin\n", stderr);
+            return usage();
+        }
+        json_events = 1;
+    } else if (rpc_session) {
+        fputs("pic: --session before a command is for --mode rpc (ask --session ID continues one)\n", stderr);
+        return usage();
     } else if (i < argc && argv[i][0] == '-') {
         fprintf(stderr, "pic: unknown option %s\n", argv[i]);
         return usage();
@@ -1594,7 +1672,7 @@ int main(int argc, char **argv) {
         return usage();
     }
     /* No command: the line mode, when a person is at a terminal. */
-    if (i >= argc && !(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))) {
+    if (i >= argc && !rpc_mode && !(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))) {
         return usage();
     }
     /* import --claude: the transcript's cwd is the workspace unless one is named. */
@@ -1654,6 +1732,25 @@ int main(int argc, char **argv) {
     hooks = pic_hooks_load(workspace, hook_owner[0] ? hook_owner : NULL, stderr);
     if (i < argc && strcmp(argv[i], "hooks") == 0 && argc - i == 3 && strcmp(argv[i + 1], "end") == 0 && !hooks) {
         return 0; /* nothing configured: nothing to end */
+    }
+    if (rpc_mode) {
+        pic_rpc_host h;
+        memset(&h, 0, sizeof h);
+        quiet = 1; /* conversations end when the process does */
+        rpc_workspace = workspace;
+        rpc_exec_seconds = exec_seconds;
+        h.db = db;
+        h.workspace = workspace;
+        h.exec_seconds = exec_seconds;
+        h.open = open_store;
+        h.prompt = rpc_prompt;
+        h.provider = rpc_provider;
+        h.level = rpc_level;
+        h.expand = expand_template;
+        h.end = end_conversations;
+        rc = pic_rpc_main(&h, model, rpc_session);
+        pic_hooks_free(hooks);
+        return rc;
     }
     if (i >= argc || (strcmp(argv[i], "tui") == 0 && argc - i <= 3)) {
         char self[PATH_MAX];

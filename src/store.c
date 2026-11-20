@@ -67,7 +67,11 @@ static const char schema_sql[] =
      * summary, native the files read and modified; it follows the entry it
      * was made at (parent_seq) and belongs to that entry's request, though
      * only the conversation it starts has it on its path. from_seq is the
-     * head of the conversation it summarized (Pi's fromId). */
+     * head of the conversation it summarized (Pi's fromId). A compaction
+     * made outside a turn (Pi's compact command over RPC), and the
+     * instructions it carries over, also name the head they followed in
+     * from_seq: they belong to the conversation's latest request, after its
+     * end, as a branch summary does. */
     "  from_seq INTEGER);"
     /* One row per tool call; an assistant entry may carry several. */
     "CREATE TABLE IF NOT EXISTS pic_effect("
@@ -693,9 +697,14 @@ static const struct {
      "SELECT count(*) FROM pic_entry e WHERE e.parent_seq IS NOT NULL AND (e.parent_seq >= e.seq OR NOT EXISTS"
      " (SELECT 1 FROM pic_entry p WHERE p.seq = e.parent_seq))"},
     {"a submission's entries are not one chain",
-     "SELECT count(*) FROM pic_entry e WHERE e.kind != 'branch_summary' AND e.seq != (SELECT min(x.seq) FROM pic_entry x"
+     "SELECT count(*) FROM pic_entry e WHERE e.from_seq IS NULL AND e.seq != (SELECT min(x.seq) FROM pic_entry x"
      " WHERE x.submission_id=e.submission_id) AND e.parent_seq IS NOT (SELECT max(p.seq) FROM pic_entry p"
-     " WHERE p.submission_id = e.submission_id AND p.seq < e.seq AND p.kind != 'branch_summary')"},
+     " WHERE p.submission_id = e.submission_id AND p.seq < e.seq AND p.from_seq IS NULL)"},
+    /* Made outside a turn (Pi's compact command): a compaction, and the
+     * instructions it carries over, after the head they name. */
+    {"entry made outside a turn that is not a compaction or its instructions, or not after the head it names",
+     "SELECT count(*) FROM pic_entry e WHERE e.from_seq IS NOT NULL AND e.kind != 'branch_summary' AND (e.kind NOT IN"
+     " ('compaction','instructions') OR e.parent_seq IS NULL OR e.parent_seq < e.from_seq)"},
     {"branch summary not after an entry of its request, or without where it came from",
      "SELECT count(*) FROM pic_entry e WHERE e.kind = 'branch_summary' AND (e.from_seq IS NULL OR NOT EXISTS"
      " (SELECT 1 FROM pic_entry p WHERE p.seq = e.parent_seq AND p.submission_id = e.submission_id AND p.kind != 'branch_summary'))"},
@@ -735,7 +744,7 @@ static const struct {
     {"bash message that is not the only user entry of an answered request",
      "SELECT count(*) FROM pic_bash b WHERE NOT EXISTS (SELECT 1 FROM pic_entry e JOIN pic_submission u ON u.id=e.submission_id"
      " WHERE e.seq=b.entry_seq AND e.kind='user' AND u.status='answered'"
-     " AND (SELECT count(*) FROM pic_entry x WHERE x.submission_id=u.id)=1)"},
+     " AND (SELECT count(*) FROM pic_entry x WHERE x.submission_id=u.id AND x.from_seq IS NULL)=1)"},
     {"tool result in the wrong submission or before its call",
      "SELECT count(*) FROM pic_entry r JOIN pic_effect f ON f.id=r.effect_id JOIN pic_entry a ON a.seq=f.entry_seq"
      " WHERE r.kind='tool_result' AND (r.submission_id != a.submission_id OR r.seq < a.seq)"},
@@ -773,7 +782,7 @@ static const struct {
      " (SELECT 1 FROM pic_entry e WHERE e.seq=r.entry_seq AND e.kind='hook')"},
     {"entry after answer",
      "SELECT count(*) FROM pic_entry a JOIN pic_entry b ON a.submission_id=b.submission_id WHERE a.kind='answer' AND b.seq > a.seq"
-     " AND b.kind != 'branch_summary'"},
+     " AND b.from_seq IS NULL"},
 };
 
 int pic_check(pic_store *s) {
