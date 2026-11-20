@@ -118,17 +118,31 @@ static int file_state(pic_store *s, const char *path, int *exists, sqlite3_int64
 #define ISO(ms) "strftime('%Y-%m-%dT%H:%M:%fZ', " ms " / 1000.0, 'unixepoch')"
 #define USAGE_FIELD(a, b) "coalesce(json_extract(g.usage,'$." a "'), json_extract(g.usage,'$." b "'), 0)"
 
-/* The conversation's finished path entries after LAST, as Pi entries. */
-static const char entries_sql[] =
+/* A command the user ran, as Pi's bashExecution message. */
+static const char bash_cte[] =
+    " bm(seq, message) AS (SELECT b.entry_seq, json_patch('{}', json_object('role','bashExecution',"
+    "  'command',b.command,'output',b.output,'exitCode',b.exit_code,'cancelled',json(iif(b.cancelled,'true','false')),"
+    "  'truncated',json(iif(b.truncated,'true','false')),"
+    "  'fullOutputPath',CASE WHEN b.full_sz IS NOT NULL THEN 'pic:bash/' || b.entry_seq END,"
+    "  'excludeFromContext',json(iif(b.exclude,'true','false')),'timestamp',e.created_ms))"
+    "  FROM pic_bash b JOIN pic_entry e ON e.seq = b.entry_seq)";
+
+/* The conversation's finished path entries after LAST, as Pi entries: the SQL
+ * is entries_head, bash_cte, entries_tail (a string literal has a size limit). */
+static const char entries_head[] =
     "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = ?1"
     " UNION ALL SELECT x.parent_seq FROM pic_entry x JOIN p ON x.seq = p.seq WHERE x.parent_seq IS NOT NULL),"
     " cut(seq) AS (SELECT coalesce((SELECT min(x.seq) FROM pic_entry x JOIN pic_submission y ON y.id = x.submission_id"
-    "   WHERE y.status = 'admitted'), 9223372036854775807))"
+    "   WHERE y.status = 'admitted'), 9223372036854775807)),";
+
+static const char entries_tail[] =
     " SELECT e.seq, CASE e.kind"
-    " WHEN 'user' THEN json_object('type','message','id',CAST(e.seq AS TEXT),'parentId',CAST(e.parent_seq AS TEXT),"
+    " WHEN 'user' THEN CASE WHEN b.seq IS NOT NULL THEN json_object('type','message','id',CAST(e.seq AS TEXT),"
+    "   'parentId',CAST(e.parent_seq AS TEXT),'timestamp'," ISO("e.created_ms") ",'message',json(b.message))"
+    "   ELSE json_object('type','message','id',CAST(e.seq AS TEXT),'parentId',CAST(e.parent_seq AS TEXT),"
     "   'timestamp'," ISO("e.created_ms") ",'message',json_object('role','user','content',"
     "   coalesce(json(pic_content(e.seq,e.body,'pi',1,0)),json_array(json_object('type','text','text',e.body))),"
-    "   'timestamp',e.created_ms))"
+    "   'timestamp',e.created_ms)) END"
     " WHEN 'tool_result' THEN json_object('type','message','id',CAST(e.seq AS TEXT),'parentId',CAST(e.parent_seq AS TEXT),"
     "   'timestamp'," ISO("e.created_ms") ",'message',json_object('role','toolResult','toolCallId',f.call_id,"
     "   'toolName',f.tool,'content',coalesce(json(pic_content(e.seq,e.body,'pi',1,0)),"
@@ -160,8 +174,11 @@ static const char entries_sql[] =
     "   'stopReason',coalesce(g.stop_reason,'stop'),'timestamp',e.created_ms))"
     " END"
     " FROM pic_entry e JOIN p ON p.seq = e.seq LEFT JOIN pic_effect f ON f.id = e.effect_id"
+    " LEFT JOIN bm b ON b.seq = e.seq"
     " LEFT JOIN pic_generation g ON g.entry_seq = e.seq AND g.state = 'done'"
     " WHERE e.seq > ?2 AND e.seq < (SELECT seq FROM cut) ORDER BY e.seq";
+
+static char entries_sql[sizeof entries_head + sizeof bash_cte + sizeof entries_tail];
 
 /* Where the lines go: a file (appended), standard output, or rows of
  * picu_pi_session_line in ~/.pic/pic.sqlite. Each knows what it already
@@ -288,6 +305,7 @@ static int export_lines(pic_store *s, sink *k, const char *cwd, const char *id, 
             sqlite3_finalize(h);
         }
     }
+    (void)snprintf(entries_sql, sizeof entries_sql, "%s%s%s", entries_head, bash_cte, entries_tail);
     if (rc == 0 && sqlite3_prepare_v2(s->db, entries_sql, -1, &q, NULL) != SQLITE_OK) {
         (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
         rc = -1;

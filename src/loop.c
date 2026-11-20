@@ -9,12 +9,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "compact.h"
 #include "libfossil.h"
 #include "models.h"
 #include "net.h"
 #include "pic.h"
+#include "platform.h"
 
 static int sql_fail(pic_store *s) {
     (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
@@ -282,6 +284,85 @@ int pic_submit_images(pic_store *s, const char *request_key, const char *content
     return 0;
 }
 
+sqlite3_int64 pic_next_entry_seq(pic_store *s) {
+    sqlite3_int64 n = 0;
+    return query_int(s, "SELECT coalesce(max(seq), 0) + 1 FROM pic_entry", 0, &n) == 0 ? n : 0;
+}
+
+int pic_bash_record(pic_store *s, const char *session, const pic_bash_msg *m, char *session_out, size_t cap,
+                    sqlite3_int64 *seq_out) {
+    sqlite3_stmt *q = NULL;
+    char chosen[64] = "", key[96], *text = pic_bash_text(m);
+    sqlite3_int64 sub, seq, want = pic_next_entry_seq(s);
+    int64_t now = pic_platform_get()->wall_ns();
+    int rc;
+    if (!text) {
+        return -1;
+    }
+    (void)snprintf(key, sizeof key, "bash-%lld-%09ld-%ld", (long long)(now / 1000000000), (long)(now % 1000000000),
+                   (long)getpid());
+    if (pic_begin(s) != 0) {
+        free(text);
+        return -1;
+    }
+    if (choose_session(s, session, chosen, sizeof chosen) != 0 ||
+        run_stmt(s, "INSERT INTO pic_submission(request_key,content,status,session_id) VALUES(?,?,'answered',?)", "ttt", key,
+                 m->command, chosen) != 0) {
+        free(text);
+        pic_rollback(s);
+        return -1;
+    }
+    sub = sqlite3_last_insert_rowid(s->db);
+    rc = append_entry(s, sub, "user", text);
+    free(text);
+    seq = sqlite3_last_insert_rowid(s->db);
+    if (rc == 0 && seq != want && want) { /* the output was named for another entry */
+        (void)snprintf(s->err, sizeof s->err, "internal: bash entry %lld, expected %lld", (long long)seq, (long long)want);
+        rc = -1;
+    }
+    if (rc == 0) {
+        if (sqlite3_prepare_v2(s->db,
+                               "INSERT INTO pic_bash(entry_seq, command, output, exit_code, cancelled, truncated, exclude,"
+                               " full_sz, full) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CASE WHEN ?8 IS NULL THEN NULL"
+                               " ELSE sqlar_compress(?9) END)",
+                               -1, &q, NULL) != SQLITE_OK) {
+            rc = sql_fail(s);
+        } else {
+            sqlite3_bind_int64(q, 1, seq);
+            sqlite3_bind_text(q, 2, m->command, -1, SQLITE_STATIC);
+            sqlite3_bind_text(q, 3, m->output, -1, SQLITE_STATIC);
+            if (m->has_exit) {
+                sqlite3_bind_int(q, 4, m->exit_code);
+            } else {
+                sqlite3_bind_null(q, 4);
+            }
+            sqlite3_bind_int(q, 5, m->cancelled != 0);
+            sqlite3_bind_int(q, 6, m->truncated != 0);
+            sqlite3_bind_int(q, 7, m->exclude != 0);
+            if (m->full && m->full_len) {
+                sqlite3_bind_int64(q, 8, (sqlite3_int64)m->full_len);
+                sqlite3_bind_blob64(q, 9, m->full, (sqlite3_uint64)m->full_len, SQLITE_STATIC);
+            } else {
+                sqlite3_bind_null(q, 8);
+                sqlite3_bind_null(q, 9);
+            }
+            rc = sqlite3_step(q) == SQLITE_DONE ? 0 : sql_fail(s);
+            sqlite3_finalize(q);
+        }
+    }
+    if (rc != 0 || pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    if (session_out && cap) {
+        (void)snprintf(session_out, cap, "%s", chosen);
+    }
+    if (seq_out) {
+        *seq_out = seq;
+    }
+    return 0;
+}
+
 /* A new session that continues from entry AT of session FROM (default: its
  * head). Entries are shared, not copied: the new session's head is AT. */
 int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t cap) {
@@ -478,12 +559,15 @@ static char *fetch_output(void *p, const char *name, size_t *len) {
     sqlite3_stmt *q = NULL;
     char *end, *out = NULL;
     long long id;
-    if (strncmp(name, "pic:output/", 11) != 0 || name[11] < '0' || name[11] > '9') {
+    int bash = strncmp(name, "pic:bash/", 9) == 0, skip = bash ? 9 : 11;
+    if ((!bash && strncmp(name, "pic:output/", 11) != 0) || name[skip] < '0' || name[skip] > '9') {
         return NULL;
     }
-    id = strtoll(name + 11, &end, 10);
-    if (*end || sqlite3_prepare_v2(c->s->db, "SELECT sqlar_uncompress(data, sz) FROM pic_output WHERE effect_id=?", -1,
-                                   &q, NULL) != SQLITE_OK) {
+    id = strtoll(name + skip, &end, 10);
+    if (*end || sqlite3_prepare_v2(c->s->db,
+                                   bash ? "SELECT sqlar_uncompress(full, full_sz) FROM pic_bash WHERE entry_seq=?"
+                                        : "SELECT sqlar_uncompress(data, sz) FROM pic_output WHERE effect_id=?",
+                                   -1, &q, NULL) != SQLITE_OK) {
         return NULL;
     }
     sqlite3_bind_int64(q, 1, id);
@@ -1594,6 +1678,7 @@ static void request_event(pic_store *s, const pic_provider *provider, sqlite3_in
                                (const char *)sqlite3_column_text(q, 4), provider->model, provider->context_window,
                                provider->thinking);
             delivered_events(s, submission, 0, 1);
+            delivered_events(s, submission, 0, 1);
         } else {
             sqlite3_int64 returned = 0;
             /* What it still held comes back, for the client to restore (Pi puts
@@ -1811,7 +1896,10 @@ int pic_session_log(pic_store *s, const char *session, FILE *out) {
             "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = ?1"
             " UNION ALL SELECT x.parent_seq FROM pic_entry x JOIN p ON x.seq = p.seq WHERE x.parent_seq IS NOT NULL)"
             " SELECT e.seq, e.kind, CASE e.kind"
-            "  WHEN 'user' THEN e.body"
+            "  WHEN 'user' THEN CASE WHEN b.entry_seq IS NOT NULL THEN '$ ' || b.command ||"
+            "    CASE WHEN b.exclude THEN ' (not sent to the model)' ELSE '' END ||"
+            "    CASE WHEN b.cancelled THEN ' (cancelled)' WHEN b.exit_code IS NOT NULL AND b.exit_code != 0"
+            "      THEN ' (exit ' || b.exit_code || ')' ELSE '' END || char(10) || b.output ELSE e.body END"
             "  WHEN 'tool_result' THEN substr(replace(e.body, char(10), ' '), 1, 100)"
             "  WHEN 'instructions' THEN 'project instructions updated'"
             "  WHEN 'compaction' THEN 'compacted ' || coalesce(e.tokens_before, 0) || ' tokens; the summary:' || char(10) || e.body"
@@ -1824,8 +1912,10 @@ int pic_session_log(pic_store *s, const char *session, FILE *out) {
             "  e.seq = (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id),"
             "  coalesce((SELECT group_concat(CASE WHEN i.data IS NULL THEN '" PIC_IMAGE_REMOVED "'"
             "    ELSE '[image ' || i.width || 'x' || i.height || ']' END, ' ') FROM (SELECT i.data, i.width, i.height"
-            "    FROM pic_attachment r JOIN pic_image i ON i.hash = r.image WHERE r.entry_seq = e.seq ORDER BY r.ordinal) i), '')"
-            " FROM pic_entry e JOIN p ON p.seq = e.seq JOIN pic_submission u ON u.id = e.submission_id ORDER BY e.seq",
+            "    FROM pic_attachment r JOIN pic_image i ON i.hash = r.image WHERE r.entry_seq = e.seq ORDER BY r.ordinal) i), ''),"
+            "  b.entry_seq IS NOT NULL"
+            " FROM pic_entry e JOIN p ON p.seq = e.seq JOIN pic_submission u ON u.id = e.submission_id"
+            " LEFT JOIN pic_bash b ON b.entry_seq = e.seq ORDER BY e.seq",
             -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }
@@ -1833,7 +1923,9 @@ int pic_session_log(pic_store *s, const char *session, FILE *out) {
     while (sqlite3_step(q) == SQLITE_ROW) {
         const char *kind = (const char *)sqlite3_column_text(q, 1), *text = (const char *)sqlite3_column_text(q, 2);
         const char *images = (const char *)sqlite3_column_text(q, 7);
-        if (strcmp(kind, "user") == 0) {
+        if (strcmp(kind, "user") == 0 && sqlite3_column_int(q, 8)) {
+            fprintf(out, "\n[%lld] bash %s\n", (long long)sqlite3_column_int64(q, 0), text);
+        } else if (strcmp(kind, "user") == 0) {
             fprintf(out, "\n[%lld] you: %s%s%s\n", (long long)sqlite3_column_int64(q, 0), text, *images ? " " : "", images);
         } else if (strcmp(kind, "tool_result") == 0) {
             fprintf(out, "[%lld]    = %s%s%s\n", (long long)sqlite3_column_int64(q, 0), text, *images ? " " : "", images);
@@ -1969,9 +2061,12 @@ int pic_session_log_json(pic_store *s, const char *session, FILE *out) {
             "    WHERE json_extract(value,'$.type') = 'toolCall' HAVING count(*) > 0) END),"
             "  'tool', f.tool, 'callId', f.call_id,"
             "  'isError', CASE WHEN f.id IS NOT NULL THEN json(iif(f.is_error,'true','false')) END,"
-            "  'tokensBefore', e.tokens_before))"
+            "  'tokensBefore', e.tokens_before,"
+            "  'bash', CASE WHEN b.entry_seq IS NOT NULL THEN json_object('command', b.command, 'output', b.output,"
+            "    'exitCode', b.exit_code, 'cancelled', json(iif(b.cancelled,'true','false')),"
+            "    'truncated', json(iif(b.truncated,'true','false')), 'excludeFromContext', json(iif(b.exclude,'true','false'))) END))"
             " FROM pic_entry e JOIN p ON p.seq = e.seq JOIN pic_submission u ON u.id = e.submission_id"
-            " LEFT JOIN pic_effect f ON f.id = e.effect_id ORDER BY e.seq",
+            " LEFT JOIN pic_effect f ON f.id = e.effect_id LEFT JOIN pic_bash b ON b.entry_seq = e.seq ORDER BY e.seq",
             -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }
