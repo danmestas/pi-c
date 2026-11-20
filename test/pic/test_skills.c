@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "ignore.h"
 #include "skills.h"
 
 static char root[512], home[600], ws[600];
@@ -184,7 +185,37 @@ static int remove_one(const char *path, const struct stat *st, int flag, struct 
     return remove(path);
 }
 
+static int ign(const char *rules, const char *prefix, const char *path, int isdir) {
+    pic_ignore ig = {0};
+    int r;
+    assert(pic_ignore_add(&ig, rules, strlen(rules), prefix) == 0);
+    r = pic_ignore_ignored(&ig, path, isdir);
+    pic_ignore_free(&ig);
+    return r;
+}
+
+static void test_ignore(void) {
+    assert(ign("foo\n", "", "foo", 1) && ign("foo\n", "", "a/b/foo", 1));
+    assert(!ign("# foo\n\n", "", "foo", 0) && ign("\\#foo\n", "", "#foo", 0));
+    assert(ign("build/\n", "", "build", 1) && !ign("build/\n", "", "build", 0));
+    assert(ign("build/\n", "", "build/x/SKILL.md", 0));
+    assert(ign("*.md\n!keep.md\n", "", "a.md", 0) && !ign("*.md\n!keep.md\n", "", "keep.md", 0));
+    assert(ign("a/*\n!a/keep\n", "", "a/x", 1) && !ign("a/*\n!a/keep\n", "", "a/keep", 1));
+    assert(ign("/foo\n", "", "foo", 1)); /* Pi drops the leading slash */
+    assert(ign("a/**/z\n", "", "a/z", 0) && ign("a/**/z\n", "", "a/b/c/z", 0) && !ign("a/**/z\n", "", "b/a/z", 0));
+    assert(ign("**/x\n", "", "p/q/x", 0) && ign("a/**\n", "", "a/b", 0) && !ign("a/**\n", "", "a", 0));
+    assert(ign("s?.md\n", "", "s1.md", 0) && !ign("s?.md\n", "", "s/.md", 0));
+    assert(ign("[a-c]x\n", "", "bx", 0) && !ign("[a-c]x\n", "", "dx", 0) && ign("[!a]x\n", "", "bx", 0));
+    assert(ign("a*b\n", "", "axxb", 0) && !ign("a*b\n", "", "a/b", 0));
+    assert(ign("x \r\ny\r\n", "", "x", 0) && ign("x \r\ny\r\n", "", "y", 0));
+    assert(ign("\\!x\n", "", "!x", 0));
+    /* a nested file's rules are prefixed by its folder: anchored there */
+    assert(ign("tmp\n", "pkg/", "pkg/tmp", 1) && !ign("tmp\n", "pkg/", "tmp", 1) && !ign("tmp\n", "pkg/", "pkg/a/tmp", 1));
+    assert(ign("*.md\n", "pkg/", "pkg/r.md", 0) && !ign("*.md\n", "pkg/", "other/r.md", 0));
+}
+
 int main(void) {
+    test_ignore();
     test_load();
     assert(nftw(root, remove_one, 16, FTW_DEPTH | FTW_PHYS) == 0); /* symlinks removed, not followed */
     puts("PASS: skills: discovery, symlinks, validation, prompt listing, /skill:name expansion");

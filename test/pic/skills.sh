@@ -75,3 +75,19 @@ pic ask '/skill:alpha later' > /dev/null 2>&1 || fail "ask vanished"
 has 6 '/skill:alpha later'
 lacks 6 '<name>alpha</name>'
 printf 'PASS: a vanished skill is skipped, and its command passes through\n'
+
+# Ignore files, as Pi: .gitignore/.ignore/.fdignore in the skills folder (and
+# nested ones) hide skill folders; negation brings one back.
+mkdir -p "$T/store/hidden" "$T/store/shown" "$T/store/loud"
+printf -- '---\ndescription: Hidden\n---\nx\n' > "$T/store/hidden/SKILL.md"
+printf -- '---\ndescription: Shown\n---\nx\n' > "$T/store/shown/SKILL.md"
+printf -- '---\ndescription: Loud\n---\nx\n' > "$T/store/loud/SKILL.md"
+ln -s "$T/store/hidden" "$HOME/.pic/skills/hidden"
+ln -s "$T/store/shown" "$HOME/.pic/skills/shown"
+ln -s "$T/store/loud" "$HOME/.pic/skills/loud"
+printf '# a comment\nhid*/\nloud\n!loud\n' > "$HOME/.pic/skills/.gitignore"
+pic skills > "$T/list" 2>&1 || fail "skills with ignore"
+! grep -q '^hidden' "$T/list" || fail "an ignored skill is listed: $(cat "$T/list")"
+grep -q '^shown	' "$T/list" || fail "a skill not ignored is missing"
+grep -q '^loud	' "$T/list" || fail "a negated skill is missing"
+printf 'PASS: an ignored skill folder is not listed, negation restores one\n'

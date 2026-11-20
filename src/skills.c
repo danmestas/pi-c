@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ignore.h"
 #include "input.h"
 #include "platform.h"
 #include "prompts.h"
@@ -180,13 +181,17 @@ static int collect(void *ctx, const char *name) {
 
 static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
+static const char *const ignore_files[] = {".gitignore", ".ignore", ".fdignore"};
+
 /* Pi's loadSkillsFromDirInternal: SKILL.md here makes this folder a skill and
  * ends the search; otherwise root .md files (ROOT only) and subfolders. A
  * name that is not a folder (or a broken symlink) fails to list and is skipped. */
-static int load_dir(pic_skills *s, const char *dir, int project, int root, int depth, FILE *warn) {
+static int load_dir(pic_skills *s, const char *dir, const char *rel, pic_ignore *ig, int project, int root, int depth,
+                    FILE *warn) {
     names_list l = {0};
-    char path[PATH_MAX];
+    char path[PATH_MAX], relp[PATH_MAX];
     int rc = 0, skill_md = 0;
+    size_t mark = ig->n;
     if (depth > DEPTH_MAX) {
         return 0;
     }
@@ -197,9 +202,25 @@ static int load_dir(pic_skills *s, const char *dir, int project, int root, int d
     if (l.oom) {
         rc = -1;
     }
+    /* Pi: the folder's own ignore files join the rules, prefixed by its path. */
+    for (size_t f = 0; f < sizeof ignore_files / sizeof *ignore_files && rc == 0; f++) {
+        size_t len = 0;
+        char *txt;
+        char pre[PATH_MAX];
+        if (snprintf(path, sizeof path, "%s/%s", dir, ignore_files[f]) >= (int)sizeof path ||
+            snprintf(pre, sizeof pre, "%s%s", rel, *rel ? "/" : "") >= (int)sizeof pre) {
+            continue;
+        }
+        if ((txt = pic_input_read(path, SKILL_MAX, 0, &len, NULL))) {
+            rc = pic_ignore_add(ig, txt, len, pre);
+            free(txt);
+        }
+    }
     qsort(l.names, l.n, sizeof *l.names, by_name);
     for (size_t i = 0; i < l.n && rc == 0; i++) {
-        if (strcmp(l.names[i], "SKILL.md") == 0 && snprintf(path, sizeof path, "%s/SKILL.md", dir) < (int)sizeof path) {
+        if (strcmp(l.names[i], "SKILL.md") == 0 && snprintf(path, sizeof path, "%s/SKILL.md", dir) < (int)sizeof path &&
+            snprintf(relp, sizeof relp, "%s%sSKILL.md", rel, *rel ? "/" : "") < (int)sizeof relp &&
+            !pic_ignore_ignored(ig, relp, 0)) {
             char *probe = pic_input_read(path, SKILL_MAX, 0, &(size_t){0}, NULL);
             if (probe) {
                 free(probe);
@@ -214,20 +235,36 @@ static int load_dir(pic_skills *s, const char *dir, int project, int root, int d
         if (nm[0] == '.' || strcmp(nm, "node_modules") == 0 || snprintf(path, sizeof path, "%s/%s", dir, nm) >= (int)sizeof path) {
             continue;
         }
+        if (snprintf(relp, sizeof relp, "%s%s%s", rel, *rel ? "/" : "", nm) >= (int)sizeof relp) {
+            continue;
+        }
         if (root && len > 3 && strcmp(nm + len - 3, ".md") == 0) {
             char *probe = pic_input_read(path, SKILL_MAX, 0, &(size_t){0}, NULL);
             if (probe) {
                 free(probe);
-                rc = load_file(s, path, 0, project, warn);
+                if (!pic_ignore_ignored(ig, relp, 0)) {
+                    rc = load_file(s, path, 0, project, warn);
+                }
                 continue;
             }
         }
-        rc = load_dir(s, path, project, 0, depth + 1, warn);
+        if (!pic_ignore_ignored(ig, relp, 1)) {
+            rc = load_dir(s, path, relp, ig, project, 0, depth + 1, warn);
+        }
     }
     for (size_t i = 0; i < l.n; i++) {
         free(l.names[i]);
     }
     free(l.names);
+    pic_ignore_truncate(ig, mark);
+    return rc;
+}
+
+/* A walk's root: a fresh rule set, paths relative to DIR. */
+static int load_root(pic_skills *s, const char *dir, int project, FILE *warn) {
+    pic_ignore ig = {0};
+    int rc = load_dir(s, dir, "", &ig, project, 1, 0, warn);
+    pic_ignore_free(&ig);
     return rc;
 }
 
@@ -237,11 +274,11 @@ int pic_skills_load(pic_skills *s, const char *workspace, int project, FILE *war
     s->v = NULL;
     s->n = 0;
     if (home && *home && snprintf(dir, sizeof dir, "%s/.pic/skills", home) < (int)sizeof dir &&
-        load_dir(s, dir, 0, 1, 0, warn) != 0) {
+        load_root(s, dir, 0, warn) != 0) {
         goto fail;
     }
     if (project && snprintf(dir, sizeof dir, "%s/.pic/skills", workspace) < (int)sizeof dir &&
-        load_dir(s, dir, 1, 1, 0, warn) != 0) {
+        load_root(s, dir, 1, warn) != 0) {
         goto fail;
     }
     return 0;
