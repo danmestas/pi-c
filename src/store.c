@@ -49,7 +49,8 @@ static const char schema_sql[] =
     "CREATE TABLE IF NOT EXISTS pic_entry("
     "  seq INTEGER PRIMARY KEY,"
     "  submission_id INTEGER NOT NULL,"
-    "  kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer','instructions','compaction','hook')),"
+    "  kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer','instructions','compaction','hook',"
+    "   'branch_summary')),"
     "  body TEXT NOT NULL,"
     "  effect_id INTEGER,"
     "  native TEXT,"
@@ -61,7 +62,13 @@ static const char schema_sql[] =
     /* compaction: body is the summary, native the files read and modified;
      * first_kept_seq is the first entry still sent verbatim after it. */
     "  first_kept_seq INTEGER,"
-    "  tokens_before INTEGER);"
+    "  tokens_before INTEGER,"
+    /* branch_summary (Pi's, made when /tree leaves a branch): body is the
+     * summary, native the files read and modified; it follows the entry it
+     * was made at (parent_seq) and belongs to that entry's request, though
+     * only the conversation it starts has it on its path. from_seq is the
+     * head of the conversation it summarized (Pi's fromId). */
+    "  from_seq INTEGER);"
     /* One row per tool call; an assistant entry may carry several. */
     "CREATE TABLE IF NOT EXISTS pic_effect("
     "  id INTEGER PRIMARY KEY,"
@@ -93,8 +100,11 @@ static const char schema_sql[] =
     "  usage TEXT,"
     "  request_id TEXT,"
     "  error TEXT,"
-    /* compaction: a summary request made before the reply of that turn */
-    "  purpose TEXT NOT NULL DEFAULT 'reply' CHECK(purpose IN ('reply','compaction')),"
+    /* compaction: a summary request made before the reply of that turn;
+     * branch_summary: one made when /tree left a branch, by the request of
+     * the entry it was made at, turn numbering that request's branch
+     * summaries (1, 2, ...) and attempt its tries at one. */
+    "  purpose TEXT NOT NULL DEFAULT 'reply' CHECK(purpose IN ('reply','compaction','branch_summary')),"
     /* compaction: why (manual, threshold, lapse) and the context's tokens
      * then; lapse: the seconds since the conversation's last reply. */
     "  reason TEXT,"
@@ -477,6 +487,34 @@ static int migrate_from_11(pic_store *s) {
     return pic_exec(s, "UPDATE pic_meta SET value='12' WHERE key='schema_version'");
 }
 
+/* Version 12 had no branch summaries: pic_entry and pic_generation are
+ * rebuilt for the new kind, column and purpose (a CHECK constraint cannot be
+ * altered). The link trigger names pic_entry; open makes it again. */
+static int migrate_from_12(pic_store *s) {
+    return pic_exec(
+        s, "DROP TRIGGER IF EXISTS pic_entry_link;"
+           "CREATE TABLE pic_entry_v13(seq INTEGER PRIMARY KEY, submission_id INTEGER NOT NULL,"
+           " kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer','instructions','compaction','hook',"
+           " 'branch_summary')),"
+           " body TEXT NOT NULL, effect_id INTEGER, native TEXT, provider TEXT, api TEXT, model TEXT,"
+           " parent_seq INTEGER, created_ms INTEGER, first_kept_seq INTEGER, tokens_before INTEGER, from_seq INTEGER);"
+           "INSERT INTO pic_entry_v13 SELECT seq, submission_id, kind, body, effect_id, native, provider, api, model,"
+           " parent_seq, created_ms, first_kept_seq, tokens_before, NULL FROM pic_entry;"
+           "DROP TABLE pic_entry;"
+           "ALTER TABLE pic_entry_v13 RENAME TO pic_entry;"
+           "CREATE TABLE pic_generation_v13(id INTEGER PRIMARY KEY, submission_id INTEGER NOT NULL, turn INTEGER NOT NULL,"
+           " attempt INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('started','done','failed')),"
+           " entry_seq INTEGER, stop_reason TEXT, usage TEXT, request_id TEXT, error TEXT,"
+           " purpose TEXT NOT NULL DEFAULT 'reply' CHECK(purpose IN ('reply','compaction','branch_summary')),"
+           " reason TEXT, idle_seconds INTEGER, context_tokens INTEGER,"
+           " UNIQUE(submission_id, purpose, turn, attempt));"
+           "INSERT INTO pic_generation_v13 SELECT id, submission_id, turn, attempt, state, entry_seq, stop_reason, usage,"
+           " request_id, error, purpose, reason, idle_seconds, context_tokens FROM pic_generation;"
+           "DROP TABLE pic_generation;"
+           "ALTER TABLE pic_generation_v13 RENAME TO pic_generation;"
+           "UPDATE pic_meta SET value='13' WHERE key='schema_version'");
+}
+
 /* Steps an older journal up to the current version, one version at a time. */
 static int migrate(pic_store *s) {
     for (;;) {
@@ -508,6 +546,8 @@ static int migrate(pic_store *s) {
             rc = migrate_from_10(s);
         } else if (strcmp(version, "11") == 0) {
             rc = migrate_from_11(s);
+        } else if (strcmp(version, "12") == 0) {
+            rc = migrate_from_12(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }
@@ -653,8 +693,12 @@ static const struct {
      "SELECT count(*) FROM pic_entry e WHERE e.parent_seq IS NOT NULL AND (e.parent_seq >= e.seq OR NOT EXISTS"
      " (SELECT 1 FROM pic_entry p WHERE p.seq = e.parent_seq))"},
     {"a submission's entries are not one chain",
-     "SELECT count(*) FROM pic_entry e WHERE e.seq != (SELECT min(x.seq) FROM pic_entry x WHERE x.submission_id=e.submission_id) AND e.parent_seq IS NOT"
-     " (SELECT max(p.seq) FROM pic_entry p WHERE p.submission_id = e.submission_id AND p.seq < e.seq)"},
+     "SELECT count(*) FROM pic_entry e WHERE e.kind != 'branch_summary' AND e.seq != (SELECT min(x.seq) FROM pic_entry x"
+     " WHERE x.submission_id=e.submission_id) AND e.parent_seq IS NOT (SELECT max(p.seq) FROM pic_entry p"
+     " WHERE p.submission_id = e.submission_id AND p.seq < e.seq AND p.kind != 'branch_summary')"},
+    {"branch summary not after an entry of its request, or without where it came from",
+     "SELECT count(*) FROM pic_entry e WHERE e.kind = 'branch_summary' AND (e.from_seq IS NULL OR NOT EXISTS"
+     " (SELECT 1 FROM pic_entry p WHERE p.seq = e.parent_seq AND p.submission_id = e.submission_id AND p.kind != 'branch_summary'))"},
     {"more than one unfinished submission in a session",
      "SELECT count(*) FROM (SELECT session_id FROM pic_submission WHERE status = 'admitted' GROUP BY session_id HAVING count(*) > 1)"},
     {"assistant or answer entry without its origin or both forms",
@@ -665,12 +709,14 @@ static const struct {
      " AND (SELECT count(*) FROM pic_effect f WHERE f.entry_seq=e.seq) !="
      " (SELECT count(*) FROM json_each(e.body) WHERE json_extract(value,'$.type')='toolCall')"},
     {"generation left started", "SELECT count(*) FROM pic_generation WHERE state='started'"},
-    {"reply or compaction entry without exactly one done generation",
-     "SELECT count(*) FROM pic_entry e WHERE e.kind IN ('assistant','answer','compaction') AND"
-     " (SELECT count(*) FROM pic_generation g WHERE g.entry_seq=e.seq AND g.state='done' AND g.submission_id=e.submission_id) != 1"},
+    /* A branch summary with nothing that fit its budget made no request. */
+    {"reply or compaction entry without exactly one done generation, or branch summary with more",
+     "SELECT count(*) FROM pic_entry e WHERE e.kind IN ('assistant','answer','compaction','branch_summary') AND"
+     " (SELECT count(*) FROM pic_generation g WHERE g.entry_seq=e.seq AND g.state='done' AND g.submission_id=e.submission_id)"
+     " NOT IN (1, iif(e.kind = 'branch_summary', 0, 1))"},
     {"done generation without its entry",
      "SELECT count(*) FROM pic_generation g WHERE g.state='done' AND NOT EXISTS"
-     " (SELECT 1 FROM pic_entry e WHERE e.seq=g.entry_seq AND e.kind IN ('assistant','answer','compaction'))"},
+     " (SELECT 1 FROM pic_entry e WHERE e.seq=g.entry_seq AND e.kind IN ('assistant','answer','compaction','branch_summary'))"},
     {"too many attempts for a turn",
      "SELECT count(*) FROM pic_generation WHERE attempt < 1 OR attempt > " STR(PIC_GENERATION_ATTEMPTS)},
     {"stopped submission without its reason, or another with one, or with unfinished effects",
@@ -726,7 +772,8 @@ static const struct {
      "SELECT count(*) FROM pic_hook_run r WHERE r.entry_seq IS NOT NULL AND NOT EXISTS"
      " (SELECT 1 FROM pic_entry e WHERE e.seq=r.entry_seq AND e.kind='hook')"},
     {"entry after answer",
-     "SELECT count(*) FROM pic_entry a JOIN pic_entry b ON a.submission_id=b.submission_id WHERE a.kind='answer' AND b.seq > a.seq"},
+     "SELECT count(*) FROM pic_entry a JOIN pic_entry b ON a.submission_id=b.submission_id WHERE a.kind='answer' AND b.seq > a.seq"
+     " AND b.kind != 'branch_summary'"},
 };
 
 int pic_check(pic_store *s) {

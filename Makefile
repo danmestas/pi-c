@@ -311,6 +311,7 @@ PIC_REL_ENV := PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic
 # name:script, with a "!" suffix on the name when the release run takes --no-faults.
 PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pic/migrate.sh \
 	sessions!:test/pic/sessions.sh compact!:test/pic/compact.sh images!:test/pic/images.sh \
+	branch!:test/pic/branch.sh compact_settings:test/pic/compact_settings.sh \
 	events:test/pic/events.sh interrupt:test/pic/interrupt.sh steer:test/pic/steer.sh \
 	bash:test/pic/bash.sh chat:test/pic/chat.sh export_pi:test/pic/export_pi.sh import_claude:test/pic/import_claude.sh \
 	catalog:test/pic/catalog.sh cost:test/pic/cost.sh slash:test/pic/slash.sh projects:test/pic/projects.sh \

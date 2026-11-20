@@ -11,7 +11,7 @@
 #include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "12"
+#define PIC_SCHEMA_VERSION "13"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -310,6 +310,12 @@ int pic_submit_hooked(pic_store *s, const char *request_key, const char *content
                       char *session_out, size_t session_cap);
 /* A new session continuing from entry AT (0: the head) of session FROM. */
 int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t cap);
+/* Pi's /tree with a summary: a new session continuing from entry AT (any
+ * that ends a turn) with a summary of what conversation FROM leaves behind,
+ * asked of PROVIDER with INSTRUCTIONS (may be NULL) as its additional focus
+ * (compact.h's pic_branch_plan). */
+int pic_branch_summarize(pic_store *s, pic_provider *provider, const char *from, sqlite3_int64 at,
+                         const char *instructions, char *out, size_t cap);
 int pic_sessions(pic_store *s, FILE *out);
 int pic_sessions_json(pic_store *s, FILE *out);
 int pic_session_log_json(pic_store *s, const char *session, FILE *out);
@@ -372,6 +378,10 @@ char *pic_session_text(pic_store *s, int64_t submission, const char *column);
 #define PIC_SUMMARY_SQL(col) \
     "('The conversation history before this point was compacted into the following summary:' || char(10) ||" \
     " char(10) || '<summary>' || char(10) || " col " || char(10) || '</summary>')"
+/* Pi's wording for a branch summary sent as a user message (SQL text). */
+#define PIC_BRANCH_SUMMARY_SQL(col) \
+    "('The following is a summary of a branch that this conversation came back from:' || char(10) ||" \
+    " char(10) || '<summary>' || char(10) || " col " || '</summary>')"
 /* pic_content(seq, body, shape, vision, first) (transform.c): a user or
  * tool_result entry's text and images as JSON in an adapter's or Pi's shape,
  * NULL when it has none; images before attachment FIRST go as text. */

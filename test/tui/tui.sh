@@ -162,16 +162,22 @@ send \e[B
 wait 100
 send \r
 expect Hide thinking              on
+send \e[B\e[B\e[B\e[B\e[B\e[B
+wait 100
+send \r
+expect Auto-compact               false
 send \e
 wait 400
 send \x04
 EOF
 [ "$(pic settings defaultThinkingLevel)" = high ] || fail "settings: thinking level not saved"
+[ "$(pic settings compaction)" = '{"enabled":false}' ] || fail "settings: Auto-compact not saved: $(pic settings compaction)"
+pic settings --unset compaction
 [ "$(pic settings piSessionFiles)" = 1 ] || fail "settings: piSessionFiles not saved"
 [ "$(pic settings hideThinking)" = true ] || fail "settings: hideThinking not saved"
 pic settings --unset piSessionFiles
 pic settings --unset hideThinking
-printf 'PASS: /settings changes the default thinking level and toggles, stored in the user database\n'
+printf 'PASS: /settings changes the default thinking level, toggles and Auto-compact, stored in the user database\n'
 
 # /thinking and Shift+Tab: the session's level, only the model's levels.
 drive thinking --model fake/r <<'EOF'
@@ -316,17 +322,51 @@ expect And 3 + 3?
 send \e[A
 wait 100
 send \r
+expect Summarize branch?
+expect Summarize with custom prompt
+send \r
 expect branched: now in
 expect What is 2 + 2?
+send /tree\r
+expect Conversation tree
+expect is the path you are on
+send \e[B
+wait 100
+send \r
+expect Summarize branch?
+send \r
+expect It is 6.
+send /tree\r
+expect Conversation tree
+expect is the path you are on
+send \e[A
+wait 100
+send \r
+expect Summarize branch?
+send \e
+expect Conversation tree
+expect is the path you are on
+wait 100
+send \r
+expect Summarize branch?
+send \e[B
+wait 100
+send \r
+expect branched: now in
+expect [branch]
+expect Branch summary
 send \x04
 expect pic: conversation
 EOF
-[ "$(pic sessions | wc -l | tr -d ' ')" = $((before + 2)) ] || fail "import: expected the import and its fork"
+[ "$(pic sessions | wc -l | tr -d ' ')" = $((before + 3)) ] || fail "import: expected the import, its fork and the summarized one"
+pic dump | grep -q '^entry .* branch_summary | The user explored a different conversation branch' || fail "tree: no branch summary"
+grep -q 'Create a structured summary of this conversation branch' "$(ls "$T/log"/*.req | sort -V | tail -1)" ||
+    fail "tree: the summary request did not use Pi's branch prompt"
 grep -q 'It is 6.' "$T/out.html" || fail "export: page lacks the answer"
 [ "$(wc -l < "$T/gh.args" | tr -d ' ')" = 1 ] || fail "share: gh ran $(wc -l < "$T/gh.args") times, want 1 (only after the yes)"
 [ "$(cat "$T/gh.args")" = "gist create -" ] || fail "share: gh got $(cat "$T/gh.args")"
 grep -q '<!doctype html>' "$T/gh.stdin" || fail "share: gh was not given the page"
-printf 'PASS: /import, /export, /tree (branching) and /share (only after a yes) work\n'
+printf 'PASS: /import, /export, /tree (branching, with and without a summary) and /share (only after a yes) work\n'
 
 # Prompt templates: the slash menu lists them with their hint and description,
 # /name ARGS sends the expansion, a built-in command is never shadowed, and

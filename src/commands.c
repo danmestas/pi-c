@@ -7,6 +7,7 @@
 #include "commands.h"
 #include "hooks.h"
 #include "net.h"
+#include "userdb.h"
 
 #define LINE_CAP (16u << 20) /* a longer line is answered with an error and dropped */
 
@@ -93,13 +94,14 @@ static void handle(const char *line) {
     sqlite3_stmt *q = NULL;
     char saved[PIC_ERR_CAP];
     char *type = NULL, *message = NULL, *mode = NULL;
-    int valid = 0, bad_images = 0;
+    int valid = 0, bad_images = 0, enabled = -1;
     if (sqlite3_prepare_v2(s->db,
                            "SELECT json_valid(?1) AND json_type(?1) = 'object',"
                            " CASE WHEN json_valid(?1) AND json_type(?1, '$.type') = 'text' THEN json_extract(?1, '$.type') END,"
                            " CASE WHEN json_valid(?1) AND json_type(?1, '$.message') = 'text' THEN json_extract(?1, '$.message') END,"
                            " CASE WHEN json_valid(?1) AND json_type(?1, '$.mode') = 'text' THEN json_extract(?1, '$.mode') END,"
-                           " json_valid(?1) AND json_type(?1, '$.images') NOT IN ('array', 'null')",
+                           " json_valid(?1) AND json_type(?1, '$.images') NOT IN ('array', 'null'),"
+                           " CASE WHEN json_valid(?1) THEN CASE json_type(?1, '$.enabled') WHEN 'true' THEN 1 WHEN 'false' THEN 0 END END",
                            -1, &q, NULL) != SQLITE_OK) {
         return;
     }
@@ -110,6 +112,7 @@ static void handle(const char *line) {
         message = sqlite3_column_text(q, 2) ? strdup((const char *)sqlite3_column_text(q, 2)) : NULL;
         mode = sqlite3_column_text(q, 3) ? strdup((const char *)sqlite3_column_text(q, 3)) : NULL;
         bad_images = sqlite3_column_int(q, 4);
+        enabled = sqlite3_column_type(q, 5) == SQLITE_NULL ? -1 : sqlite3_column_int(q, 5);
     }
     sqlite3_finalize(q);
     /* The run's own error message survives a command. */
@@ -151,6 +154,16 @@ static void handle(const char *line) {
         set_mode(line, type, mode, &s->steer_all);
     } else if (strcmp(type, "set_follow_up_mode") == 0) {
         set_mode(line, type, mode, &s->follow_up_all);
+    } else if (strcmp(type, "set_auto_compaction") == 0) {
+        /* Pi's setCompactionEnabled: compaction.enabled in the user's
+         * settings, which every later request reads (this run's next one too). */
+        if (enabled < 0) {
+            respond(line, type, 0, NULL, "enabled must be a boolean");
+        } else if (pic_setting_set_json("compaction", "$.enabled", enabled ? "true" : "false") != 0) {
+            respond(line, type, 0, NULL, "cannot write ~/.pic/pic.sqlite");
+        } else {
+            respond(line, type, 1, NULL, NULL);
+        }
     } else {
         char error[160];
         (void)snprintf(error, sizeof error, "Unknown command: %.100s", type);

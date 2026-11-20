@@ -122,6 +122,8 @@ static char *build_contents(pic_store *s, const state *st, int64_t submission, c
             " WHEN 'user' THEN json_object('role','user','parts',json_array(json_object('text',e.body)))"
             " WHEN 'compaction' THEN json_object('role','user','parts',json_array(json_object('text',"
             PIC_SUMMARY_SQL("e.body") ")))"
+            " WHEN 'branch_summary' THEN json_object('role','user','parts',json_array(json_object('text',"
+            PIC_BRANCH_SUMMARY_SQL("e.body") ")))"
             " WHEN 'instructions' THEN json_object('text',"
             "   '<project_instructions_update>' || char(10) || e.body || char(10) || '</project_instructions_update>')"
             " WHEN 'tool_result' THEN json_object('functionResponse',json_patch(json_object('name',f.tool,'response',"

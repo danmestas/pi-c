@@ -46,6 +46,7 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
             " WHEN 'user' THEN json_object('role','user','content',"
             "   coalesce(json(pic_content(e.seq,e.body,'chat-user',?6,?9)),e.body))"
             " WHEN 'compaction' THEN json_object('role','user','content'," PIC_SUMMARY_SQL("e.body") ")"
+            " WHEN 'branch_summary' THEN json_object('role','user','content'," PIC_BRANCH_SUMMARY_SQL("e.body") ")"
             " WHEN 'instructions' THEN json_object('role','user','content',"
             "   '<project_instructions_update>' || char(10) || e.body || char(10) || '</project_instructions_update>')"
             " WHEN 'hook' THEN json_object('role','user','content',e.body)"

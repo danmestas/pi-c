@@ -42,6 +42,8 @@ In the terminal interface: `/` opens the command menu (`/model`, `/settings`, `/
 
 Print mode follows Pi's: `-p` (or `--print`) takes the prompt as its next argument unless that starts with `@` or `-` (`---` excepted), and runs it as `pic ask` does; exit 0 on an answer, 1 on a failed or cut-short request or an unreadable `@file`. Piped stdin (when stdin is not a terminal) is trimmed and put first, then the `@file` blocks, then the first message, with nothing between them; further messages continue the conversation. `--` ends the options. `--system-prompt` replaces the system prompt and `--append-system-prompt` (repeatable) adds an `<addendum>` after it; each takes text or the path of a file. Without them pic reads `.pic/SYSTEM.md` and `.pic/APPEND_SYSTEM.md` from a trusted workspace, else from `~/.pic/`.
 
+Compaction and branch summaries take Pi's settings, in Pi's `settings.json` shape (`pic settings compaction '{"reserveTokens":16384,"keepRecentTokens":20000}'`): `compaction.enabled` (default true; off stops automatic compaction, overflow recovery included, as in Pi, but not `pic compact`; `/settings` Auto-compact and the RPC command `set_auto_compaction` set it), `compaction.reserveTokens`, `compaction.keepRecentTokens`, `compaction.modelOverrides["provider/model"]`, `branchSummary.reserveTokens` and `branchSummary.skipPrompt`. Leaving a branch in `/tree` asks Pi's "Summarize branch?"; a summary (`pic fork ID --at ENTRY --summarize`) is a journaled, priced request, and the new conversation starts with Pi's `branch_summary` entry.
+
 ## Benchmarks
 
 Three switches help compare runs of pic against each other:

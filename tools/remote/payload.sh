@@ -138,6 +138,8 @@ case "$mode" in
         PIC="$PWD/run/pic" sh test/pic/migrate.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/sessions.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/compact.sh
+        PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/branch.sh
+        PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/compact_settings.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/events.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/interrupt.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/steer.sh
