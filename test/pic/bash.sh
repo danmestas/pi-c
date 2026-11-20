@@ -20,6 +20,9 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+# Row-level checks need the sqlite3 command (absent on the Fil-C host); pic check still runs.
+nosql=0
+command -v sqlite3 > /dev/null || nosql=1
 export ANTHROPIC_API_KEY=pic-bash-test-key PIC_PI_EXPORT=0
 "$SERVER" "$T/port" "$T/log" 60 "sse:$S/text.sse" "sse:$here/bash-streams/read_bash.sse" "sse:$S/text.sse" &
 spid=$!
@@ -83,7 +86,7 @@ pic bash 'seq 1 5000' > "$T/seq" || fail "seq"
 grep -q 'Full output: pic:bash/' "$T/seq" || fail "no full-output name: $(tail -3 "$T/seq")"
 name=$(sed -n 's/.*Full output: \(pic:bash\/[0-9]*\).*/\1/p' "$T/seq" | head -1)
 seqno=${name#pic:bash/}
-[ "$(sqlite3 "$DB" "SELECT truncated, full_sz > 20000 FROM pic_bash WHERE entry_seq = $seqno")" = "1|1" ] || fail "pic_bash row for $name"
+[ "$nosql" = 1 ] || [ "$(sqlite3 "$DB" "SELECT truncated, full_sz > 20000 FROM pic_bash WHERE entry_seq = $seqno")" = "1|1" ] || fail "pic_bash row for $name"
 pic check > /dev/null || fail "integrity after seq"
 printf 'PASS: a long output is truncated and kept whole under pic:bash/N\n'
 
@@ -91,7 +94,7 @@ printf 'PASS: a long output is truncated and kept whole under pic:bash/N\n'
 DB2="$T/j2.sqlite"
 "$PIC" --db "$DB2" --workspace "$T/ws" bash 'seq 1 5000' > /dev/null 2>&1 || fail "seq in a second journal"
 "$PIC" --db "$DB2" --workspace "$T/ws" --model fake/m ask -c 'read the output back' > /dev/null 2>&1 || fail "ask with read"
-[ "$(sqlite3 "$DB2" "SELECT is_error, substr(result, 1, 9) FROM pic_effect WHERE tool = 'read'" | tr '\n' ' ')" = "0|4000 4001 " ] ||
+[ "$nosql" = 1 ] || [ "$(sqlite3 "$DB2" "SELECT is_error, substr(result, 1, 9) FROM pic_effect WHERE tool = 'read'" | tr '\n' ' ')" = "0|4000 4001 " ] ||
     fail "read pic:bash/1: $(sqlite3 "$DB2" "SELECT is_error, substr(result, 1, 120) FROM pic_effect")"
 printf 'PASS: the read tool reads a user command'"'"'s full output by name\n'
 
@@ -105,7 +108,7 @@ rc=0
 wait "$bpid" || rc=$?
 bpid=
 [ "$rc" = 130 ] || fail "cancel: exit $rc: $(cat "$T/sleep.out")"
-[ "$(sqlite3 "$DB" "SELECT cancelled, exit_code IS NULL FROM pic_bash WHERE command = 'touch started; sleep 30'")" = "1|1" ] || fail "cancel: not journaled as cancelled"
+[ "$nosql" = 1 ] || [ "$(sqlite3 "$DB" "SELECT cancelled, exit_code IS NULL FROM pic_bash WHERE command = 'touch started; sleep 30'")" = "1|1" ] || fail "cancel: not journaled as cancelled"
 pic check > /dev/null || fail "integrity after cancel"
 printf 'PASS: Ctrl-C cancels a running command and the journal says so\n'
 
