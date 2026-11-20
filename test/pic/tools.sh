@@ -17,10 +17,13 @@ n=0
 # call NAME JSON: a fresh journal and workspace (WS), one call to tool NAME
 # with input JSON, then an answer. The result lands in $T/result.
 setup() { n=$((n + 1)); DB="$T/$n.sqlite"; WS="$T/ws$n"; mkdir "$WS"; }
+k=0
 call() {
+    k=$((k + 1)); DB="$T/$n.$k.sqlite" # a journal per call; several calls may share one workspace
     printf 'tool raw %s %s\ntext done\n' "$1" "$2" > "$T/script"
     "$PIC" --db "$DB" --workspace "$WS" submit job 'go' > /dev/null
-    "$PIC" --db "$DB" --workspace "$WS" run --script "$T/script" 2> "$T/stderr" || fail "run: $(cat "$T/stderr")"
+    # shellcheck disable=SC2086
+    "$PIC" ${TOOLFLAGS:-} --db "$DB" --workspace "$WS" run --script "$T/script" 2> "$T/stderr" || fail "run: $(cat "$T/stderr")"
     "$PIC" --db "$DB" result 1 > "$T/result"
 }
 expect() { # expect LABEL ERROR_FLAG: the result must equal stdin exactly
@@ -142,6 +145,146 @@ printf '(no output)\n\nCommand timed out after 1 seconds\n' | expect 'bash: time
 setup
 call bash '{"command":"true","timeout":-1}'
 printf 'Invalid timeout: must be a finite number of seconds\n' | expect 'bash: invalid timeout' 1
+
+# ---- grep, find, ls (opt-in: Pi's --tools names them)
+TOOLFLAGS='--tools read,bash,edit,write,grep,find,ls'
+setup; printf 'one\ntwo\n' > "$WS/f.txt"
+TOOLFLAGS=
+call grep '{"pattern":"one"}'
+printf 'Tool grep not found\n' | expect 'grep: not in play by default' 1
+setup
+call find '{"pattern":"*"}'
+printf 'Tool find not found\n' | expect 'find: not in play by default' 1
+setup
+call ls '{}'
+printf 'Tool ls not found\n' | expect 'ls: not in play by default' 1
+TOOLFLAGS='--tools read,bash,edit,write,grep,find,ls'
+
+setup; mkdir "$WS/sub" "$WS/skip" "$WS/.git"
+printf 'hello World\nfoo\nhello again\nbar\n' > "$WS/a.txt"
+printf 'x hello\n' > "$WS/sub/b.ts"
+printf 'hello\n' > "$WS/sub/c.md"
+printf 'hello\n' > "$WS/skip/d.txt"
+printf 'hello\n' > "$WS/.git/e"
+printf 'hello\n' > "$WS/.hidden"
+printf 'a\0b hello\n' > "$WS/bin.dat"
+printf 'skip/\n' > "$WS/.gitignore"
+call grep '{"pattern":"hello"}'
+printf '.hidden:1: hello\na.txt:1: hello World\na.txt:3: hello again\nsub/b.ts:1: x hello\nsub/c.md:1: hello\n' |
+    expect 'grep: sorted, relative, dotfiles in, .git, ignored and binary files out' 0
+call grep '{"pattern":"nomatch"}'
+printf 'No matches found\n' | expect 'grep: no match' 0
+call grep '{"pattern":"hello","path":"a.txt"}'
+printf 'a.txt:1: hello World\na.txt:3: hello again\n' | expect 'grep: one file shows its base name' 0
+call grep '{"pattern":"hello","path":"sub","glob":"*.ts"}'
+printf 'b.ts:1: x hello\n' | expect 'grep: glob without a slash matches names at any depth' 0
+call grep '{"pattern":"hello","glob":"sub/*.md"}'
+printf 'sub/c.md:1: hello\n' | expect 'grep: glob with a slash is relative to the path' 0
+call grep '{"pattern":"hello","glob":"**/*.{ts,md}"}'
+printf 'sub/b.ts:1: x hello\nsub/c.md:1: hello\n' | expect 'grep: ** and braces in a glob' 0
+call grep '{"pattern":"hello","glob":"!*.txt"}'
+printf '.hidden:1: hello\nsub/b.ts:1: x hello\nsub/c.md:1: hello\n' | expect 'grep: a negated glob' 0
+call grep '{"pattern":"HELLO","ignoreCase":true,"path":"a.txt"}'
+printf 'a.txt:1: hello World\na.txt:3: hello again\n' | expect 'grep: ignoreCase' 0
+call grep '{"pattern":"HELLO","path":"a.txt"}'
+printf 'No matches found\n' | expect 'grep: case sensitive by default' 0
+call grep '{"pattern":"hello","path":"nope"}'
+contains 'grep: missing path' "Path not found: $(printf '%s' "$WS/nope" | tr -s /)"
+call grep '{"pattern":"(","path":"a.txt"}'
+contains 'grep: invalid regex' 'regex parse error:'
+call grep '{}'
+printf 'grep needs a string input pattern\n' | expect 'grep: missing pattern' 1
+
+setup; printf 'a.c\nabc\nA.C\nx9y\nfoo  bar\n' > "$WS/r.txt"
+call grep '{"pattern":"a.c","literal":true}'
+printf 'r.txt:1: a.c\n' | expect 'grep: literal' 0
+call grep '{"pattern":"a.c"}'
+printf 'r.txt:1: a.c\nr.txt:2: abc\n' | expect 'grep: regex' 0
+call grep '{"pattern":"a.c","literal":true,"ignoreCase":true}'
+printf 'r.txt:1: a.c\nr.txt:3: A.C\n' | expect 'grep: literal with ignoreCase' 0
+call grep '{"pattern":"x\\d+y"}'
+printf 'r.txt:4: x9y\n' | expect 'grep: \d' 0
+call grep '{"pattern":"foo\\s+bar"}'
+printf 'r.txt:5: foo  bar\n' | expect 'grep: \s' 0
+call grep '{"pattern":"(?i)A\\.C"}'
+printf 'r.txt:1: a.c\nr.txt:3: A.C\n' | expect 'grep: leading (?i)' 0
+call grep '{"pattern":"(?:a|x)\\w*?9"}'
+printf 'r.txt:4: x9y\n' | expect 'grep: (?: and lazy quantifiers' 0
+
+setup; printf 'm1\nl2\nl3\nl4\nm5\nl6\nl7\nl8\nl9\nm10\nl11\n' > "$WS/c.txt"
+call grep '{"pattern":"^m","context":1}'
+printf 'c.txt:1: m1\nc.txt-2- l2\nc.txt-4- l4\nc.txt:5: m5\nc.txt-6- l6\nc.txt-9- l9\nc.txt:10: m10\nc.txt-11- l11\n' |
+    expect 'grep: context lines, "-" after the name, no group separators' 0
+call grep '{"pattern":"^m","limit":2}'
+printf 'c.txt:1: m1\nc.txt:5: m5\n\n[2 matches limit reached. Use limit=4 for more, or refine pattern]\n' |
+    expect 'grep: match limit notice' 0
+call grep '{"pattern":"^m","limit":3}'
+printf 'c.txt:1: m1\nc.txt:5: m5\nc.txt:10: m10\n' | expect 'grep: exactly the limit is no notice' 0
+call grep '{"pattern":"^m","limit":1,"context":1}'
+printf 'c.txt:1: m1\nc.txt-2- l2\n\n[1 matches limit reached. Use limit=2 for more, or refine pattern]\n' |
+    expect 'grep: the limit match keeps its trailing context' 0
+
+setup; awk 'BEGIN { s = ""; for (j = 0; j < 600; j++) s = s "x"; print s }' > "$WS/long.txt"
+call grep '{"pattern":"x"}'
+{ printf 'long.txt:1: '; awk 'BEGIN { s = ""; for (j = 0; j < 500; j++) s = s "x"; printf "%s", s }'
+  printf '... [truncated]\n\n[Some lines truncated to 500 chars. Use read tool to see full lines]\n'; } | expect 'grep: a long line is cut at 500 characters' 0
+setup; awk 'BEGIN { s = ""; for (j = 0; j < 400; j++) s = s "y"; for (i = 0; i < 200; i++) print s }' > "$WS/big.txt"
+call grep '{"pattern":"y","limit":1000}'
+contains 'grep: 50KB cap' '[50.0KB limit reached]'
+[ "$(wc -c < "$T/result")" -lt 52000 ] || fail 'grep: result over the cap'
+
+# ---- find
+setup; mkdir -p "$WS/src/deep" "$WS/node_modules/p" "$WS/.git"
+: > "$WS/src/a.ts"; : > "$WS/src/deep/b.ts"; : > "$WS/top.ts"; : > "$WS/README.md"; : > "$WS/readme.txt"
+: > "$WS/node_modules/p/i.ts"; : > "$WS/.git/h.ts"; : > "$WS/.dot.ts"
+printf 'node_modules\n' > "$WS/.gitignore"
+call find '{"pattern":"*.ts"}'
+printf '.dot.ts\nsrc/a.ts\nsrc/deep/b.ts\ntop.ts\n' | expect 'find: a name pattern matches at any depth; ignored folders and .git out' 0
+call find '{"pattern":"src/**/*.ts"}'
+printf 'src/a.ts\nsrc/deep/b.ts\n' | expect 'find: a path pattern is relative to the search folder' 0
+call find '{"pattern":"*.ts","path":"src"}'
+printf 'a.ts\ndeep/b.ts\n' | expect 'find: results are relative to path' 0
+call find '{"pattern":"deep"}'
+printf 'src/deep/\n' | expect 'find: folders carry a trailing slash' 0
+call find '{"pattern":"readme*"}'
+printf 'README.md\nreadme.txt\n' | expect 'find: an all-lowercase pattern ignores case' 0
+call find '{"pattern":"README*"}'
+printf 'README.md\n' | expect 'find: a pattern with a capital is case sensitive' 0
+call find '{"pattern":"./*.txt"}'
+printf 'readme.txt\n' | expect 'find: a leading ./ is dropped' 0
+call find '{"pattern":"*.zzz"}'
+printf 'No files found matching pattern\n' | expect 'find: no match' 0
+call find '{"pattern":"*.ts","limit":2}'
+printf '.dot.ts\nsrc/a.ts\n\n[2 results limit reached. Use limit=4 for more, or refine pattern]\n' | expect 'find: limit notice' 0
+call find '{"pattern":"*.ts","path":"nope"}'
+contains 'find: missing path' "Path not found: $(printf '%s' "$WS/nope" | tr -s /)"
+call find '{}'
+printf 'find needs a string input pattern\n' | expect 'find: missing pattern' 1
+printf 'src/\n' > "$WS/.fdignore"
+call find '{"pattern":"*.ts"}'
+printf '.dot.ts\ntop.ts\n' | expect 'find: .fdignore' 0
+setup; : > "$WS/keep.log"; : > "$WS/drop.log"; printf 'drop.log\n' > "$WS/.ignore"
+call find '{"pattern":"*.log"}'
+printf 'keep.log\n' | expect 'find: .ignore' 0
+setup; : > "$WS/keep.log"; : > "$WS/drop.log"; printf 'keep.log\n' > "$WS/.fslignore"
+call find '{"pattern":"*.log"}'
+printf 'drop.log\n' | expect 'find: .fslignore' 0
+
+# ---- ls
+setup; mkdir "$WS/Zdir" "$WS/adir"; : > "$WS/b.txt"; : > "$WS/.dot"; : > "$WS/A.txt"
+call ls '{}'
+printf '.dot\nA.txt\nadir/\nb.txt\nZdir/\n' | expect 'ls: case-insensitive order, "/" on folders, dotfiles in' 0
+call ls '{"path":"adir"}'
+printf '(empty directory)\n' | expect 'ls: empty folder' 0
+call ls '{"limit":2}'
+printf '.dot\nA.txt\n\n[2 entries limit reached. Use limit=4 for more]\n' | expect 'ls: limit notice' 0
+call ls '{"path":"b.txt"}'
+contains 'ls: not a folder' "Not a directory: $(printf '%s' "$WS/b.txt" | tr -s /)"
+call ls '{"path":"nope"}'
+contains 'ls: missing folder' "Path not found: $(printf '%s' "$WS/nope" | tr -s /)"
+setup; i=0; while [ "$i" -lt 600 ]; do : > "$WS/f$(printf '%04d' "$i").txt"; i=$((i + 1)); done
+call ls '{}'
+contains 'ls: 500-entry default limit' '[500 entries limit reached. Use limit=1000 for more]'
 
 # ---- other
 setup

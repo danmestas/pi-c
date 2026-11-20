@@ -66,36 +66,46 @@ static char *fail(int *is_error, const char *fmt, ...) {
 }
 
 int pic_tool_replay_safe(const char *tool) {
-    return strcmp(tool, "read") == 0 || strcmp(tool, "write") == 0 || strcmp(tool, "edit") == 0;
+    return strcmp(tool, "read") == 0 || strcmp(tool, "write") == 0 || strcmp(tool, "edit") == 0 ||
+           strcmp(tool, "grep") == 0 || strcmp(tool, "find") == 0 || strcmp(tool, "ls") == 0;
 }
 
-const char pic_tool_schemas[] =
-    "[{\"name\":\"read\",\"description\":\"Read the contents of a file. Supports text files and images (jpg, png, gif, "
-    "webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 "
-    "lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue "
-    "with offset until complete.\",\"input_schema\":{\"type\":\"object\",\"properties\":{"
-    "\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read (relative or absolute)\"},"
-    "\"offset\":{\"type\":\"number\",\"description\":\"Line number to start reading from (1-indexed)\"},"
-    "\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of lines to read\"}},\"required\":[\"path\"]}},"
-    "{\"name\":\"bash\",\"description\":\"Execute a bash command in the current working directory. Returns stdout and "
-    "stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is "
-    "kept in the journal and named in the truncation notice; read it by that name. Optionally provide a timeout in seconds.\",\"input_schema\":{\"type\":\"object\","
-    "\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Bash command to execute\"},"
-    "\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (optional)\"}},\"required\":[\"command\"]}},"
-    "{\"name\":\"edit\",\"description\":\"Edit a single file using exact text replacement. Every edits[].oldText must "
-    "match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby "
-    "lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions "
-    "just to connect distant changes.\",\"input_schema\":{\"type\":\"object\",\"properties\":{"
-    "\"path\":{\"type\":\"string\",\"description\":\"Path to the file to edit (relative or absolute)\"},"
-    "\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{"
-    "\"oldText\":{\"type\":\"string\",\"description\":\"Exact text to find; must be unique in the original file\"},"
-    "\"newText\":{\"type\":\"string\",\"description\":\"Replacement text\"}},\"required\":[\"oldText\",\"newText\"]}}},"
-    "\"required\":[\"path\",\"edits\"]}},"
-    "{\"name\":\"write\",\"description\":\"Write content to a file. Creates the file if it doesn't exist, overwrites "
-    "if it does. Automatically creates parent directories.\",\"input_schema\":{\"type\":\"object\",\"properties\":{"
-    "\"path\":{\"type\":\"string\",\"description\":\"Path to the file to write (relative or absolute)\"},"
-    "\"content\":{\"type\":\"string\",\"description\":\"Content to write to the file\"}},"
-    "\"required\":[\"path\",\"content\"]}}]";
+#define SCHEMA_READ \
+    "{\"name\":\"read\",\"description\":\"Read the contents of a file. Supports text files and images (jpg, png, gif, " \
+    "webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 " \
+    "lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue " \
+    "with offset until complete.\",\"input_schema\":{\"type\":\"object\",\"properties\":{" \
+    "\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read (relative or absolute)\"}," \
+    "\"offset\":{\"type\":\"number\",\"description\":\"Line number to start reading from (1-indexed)\"}," \
+    "\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of lines to read\"}},\"required\":[\"path\"]}}"
+#define SCHEMA_BASH \
+    "{\"name\":\"bash\",\"description\":\"Execute a bash command in the current working directory. Returns stdout and " \
+    "stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is " \
+    "kept in the journal and named in the truncation notice; read it by that name. Optionally provide a timeout in seconds.\",\"input_schema\":{\"type\":\"object\"," \
+    "\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Bash command to execute\"}," \
+    "\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (optional)\"}},\"required\":[\"command\"]}}"
+#define SCHEMA_EDIT \
+    "{\"name\":\"edit\",\"description\":\"Edit a single file using exact text replacement. Every edits[].oldText must " \
+    "match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby " \
+    "lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions " \
+    "just to connect distant changes.\",\"input_schema\":{\"type\":\"object\",\"properties\":{" \
+    "\"path\":{\"type\":\"string\",\"description\":\"Path to the file to edit (relative or absolute)\"}," \
+    "\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{" \
+    "\"oldText\":{\"type\":\"string\",\"description\":\"Exact text to find; must be unique in the original file\"}," \
+    "\"newText\":{\"type\":\"string\",\"description\":\"Replacement text\"}},\"required\":[\"oldText\",\"newText\"]}}}," \
+    "\"required\":[\"path\",\"edits\"]}}"
+#define SCHEMA_WRITE \
+    "{\"name\":\"write\",\"description\":\"Write content to a file. Creates the file if it doesn't exist, overwrites " \
+    "if it does. Automatically creates parent directories.\",\"input_schema\":{\"type\":\"object\",\"properties\":{" \
+    "\"path\":{\"type\":\"string\",\"description\":\"Path to the file to write (relative or absolute)\"}," \
+    "\"content\":{\"type\":\"string\",\"description\":\"Content to write to the file\"}}," \
+    "\"required\":[\"path\",\"content\"]}}"
+
+const char pic_tool_schema_read[] = SCHEMA_READ;
+const char pic_tool_schema_bash[] = SCHEMA_BASH;
+const char pic_tool_schema_edit[] = SCHEMA_EDIT;
+const char pic_tool_schema_write[] = SCHEMA_WRITE;
+const char pic_tool_schemas[] = "[" SCHEMA_READ "," SCHEMA_BASH "," SCHEMA_EDIT "," SCHEMA_WRITE "]";
 
 /* ---- files ------------------------------------------------------------------ */
 
@@ -315,7 +325,7 @@ static int host_list(void *state, const char *name, int (*cb)(void *cb_state, co
     return rc;
 }
 
-static const char *errno_name(int e) {
+const char *pic_errno_name(int e) {
     switch (e) {
     case ENOENT: return "ENOENT";
     case EACCES: return "EACCES";
@@ -366,7 +376,7 @@ static char *tool_read(const char *workspace, const pic_tool_args *a, const pic_
         err = ex->read(ex->state, path, READ_FILE_CAP, 0, &data, &len);
     }
     if (!data) {
-        out = fail(is_error, "%s: %s, read '%s'", errno_name(err), strerror(err), path ? path : a->path);
+        out = fail(is_error, "%s: %s, read '%s'", pic_errno_name(err), strerror(err), path ? path : a->path);
         free(path);
         return out;
     }
@@ -686,7 +696,7 @@ static char *tool_edit(const char *workspace, const pic_tool_args *a, const pic_
         if (h->started(h->ctx, NULL, 0) != 0) {
             return NULL;
         }
-        return fail(is_error, "Could not edit file: %s. Error code: %s.", a->path, errno_name(e));
+        return fail(is_error, "Could not edit file: %s. Error code: %s.", a->path, pic_errno_name(e));
     }
     plan = plan_edit(a->path, orig, len, a, &plan_len, &error);
     free(orig);
