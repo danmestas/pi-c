@@ -114,7 +114,7 @@ static char *dup_text(const unsigned char *s) {
 #define TOKENS_SQL                                                                                                 \
     "(CASE WHEN e.kind IN ('user','tool_result') THEN length(e.body)"                                              \
     "   + 4800 * (SELECT count(*) FROM pic_attachment r WHERE r.entry_seq = e.seq)"                               \
-    " WHEN e.kind = 'instructions' THEN length(e.body)"                                                              \
+    " WHEN e.kind IN ('instructions','hook') THEN length(e.body)"                                                              \
     " ELSE (SELECT coalesce(sum(CASE json_extract(value,'$.type') WHEN 'text' THEN length(json_extract(value,'$.text'))" \
     "   WHEN 'thinking' THEN length(coalesce(json_extract(value,'$.thinking'),''))"                                 \
     "   WHEN 'toolCall' THEN length(json_extract(value,'$.name')) + length(json(json_extract(value,'$.arguments')))" \
@@ -133,6 +133,7 @@ static char *dup_text(const unsigned char *s) {
     " WHEN 'user' THEN CASE WHEN e.body != '' THEN '[User]: ' || e.body END"                                       \
     " WHEN 'instructions' THEN '[User]: <project_instructions_update>' || char(10) || e.body || char(10) ||"       \
     "   '</project_instructions_update>'"                                                                          \
+    " WHEN 'hook' THEN '[User]: ' || e.body"                                                                         \
     " WHEN 'tool_result' THEN CASE WHEN e.body != '' THEN '[Tool result]: ' || CASE WHEN length(e.body) <= 2000"   \
     "   THEN e.body ELSE substr(e.body, 1, 2000) || char(10) || char(10) || '[... ' || (length(e.body) - 2000) ||" \
     "   ' more characters truncated]' END END"                                                                     \

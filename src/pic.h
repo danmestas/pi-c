@@ -11,7 +11,7 @@
 #include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "10"
+#define PIC_SCHEMA_VERSION "11"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -23,6 +23,7 @@ typedef struct pic_store {
     int64_t running;           /* the request pic_run drives, or last drove (0: none yet) */
     int steer_all, follow_up_all; /* deliver every queued message at once, not one at a time */
     void (*cancelled)(struct pic_store *s); /* after pic_run journals a cancel (Ctrl-C or abort) */
+    struct pic_hooks *hooks; /* the configured command hooks (hooks.h), or NULL */
     char err[PIC_ERR_CAP];
 } pic_store;
 
@@ -158,6 +159,31 @@ typedef struct {
     unsigned mode; /* permission bits, 07777 */
 } pic_file_stat;
 enum { PIC_FILE_WRITABLE = 1 }; /* read: also fail unless it may be written */
+/* A hook command for an executor's spawn: /bin/sh -c COMMAND in CWD, the
+ * INPUT_LEN bytes at INPUT on its stdin, ENV ("NAME=VALUE" strings,
+ * NULL-terminated) added to pic's environment. It runs in a process group
+ * of its own, which is killed at SECONDS, when pic dies, or once
+ * CANCELLED(CTX) returns nonzero (Ctrl-C); once the command returns, what it
+ * left running in the background is its author's. Its stdout and stderr are
+ * kept apart, each up to OUT_CAP bytes. DETACHED: started and left to run,
+ * timeout and all, holding none of pic's files; nothing is kept but that it
+ * started. */
+typedef struct {
+    const char *command, *cwd, *input;
+    size_t input_len;
+    const char *const *env;
+    int seconds, detached;
+    size_t out_cap;
+    int (*cancelled)(void *ctx);
+    void *ctx;
+} pic_spawn_req;
+typedef struct {
+    int started, exited, code, timed_out, cancelled;
+    long ms;
+    char *out, *err; /* malloc'd and NUL-terminated (NULL when nothing came) */
+    size_t out_len, err_len;
+    char why[160];   /* why it did not run to an exit, when it did not */
+} pic_spawn_result;
 typedef struct pic_executor {
     /* Describes name, following symlinks. */
     int (*stat)(void *state, const char *name, pic_file_stat *st);
@@ -177,8 +203,26 @@ typedef struct pic_executor {
      * result is bash's (malloc'd), as pic_tool_run documents. */
     char *(*run)(void *state, const char *cwd, const char *command, int seconds, const pic_tool_hooks *h,
                  int *is_error);
+    /* Runs a hook command (pic_spawn_req); 0, or -1 when it could not
+     * start (res->why). NULL: this executor runs no hooks. */
+    int (*spawn)(void *state, const pic_spawn_req *req, pic_spawn_result *res);
     void *state;
 } pic_executor;
+/* Host only (tools.c, beside the host's spawn): a pic command made ready
+ * now and started later from a signal handler, with async-signal-safe calls
+ * alone: detached, its output discarded, once process WAIT_FOR (when > 0)
+ * has exited or 10 s have passed. The terminal interface ends its
+ * conversations' hooks this way when it is killed. */
+typedef struct {
+    char *argv[12];
+    char **envp; /* NULL: nothing prepared, start does nothing */
+    char extra[160];
+} pic_host_exec;
+/* ARGV (NULL-terminated, at most 11, kept by pointer) with pic's environment
+ * plus EXTRA ("NAME=VALUE"). 0, or -1 (nothing prepared). */
+int pic_host_exec_prepare(pic_host_exec *x, const char *const *argv, const char *extra);
+void pic_host_exec_start(const pic_host_exec *x, int wait_for);
+
 /* This machine's filesystem and fork/exec, and the one tools use (the host's
  * unless another was set). */
 const pic_executor *pic_executor_host(void);
@@ -192,14 +236,21 @@ char *pic_tool_run(const char *workspace, const char *tool, const pic_tool_args 
 extern const char pic_tool_schemas[];
 
 /* Loop. */
-/* SESSION: NULL starts a new session, "latest" continues the most recent, else
- * an id or unique prefix. The session joined is copied to session_out. */
+/* SESSION: NULL starts a new session, "latest" continues the most recent,
+ * else an id or unique prefix. The session joined is copied to session_out. */
 int pic_submit(pic_store *s, const char *request_key, const char *content, const char *session, int *duplicate,
                char *session_out, size_t session_cap);
 /* pic_submit with images after the text (pic_image_prepare'd: inline types
  * within the limit), journaled in the same transaction as its entry. */
 int pic_submit_images(pic_store *s, const char *request_key, const char *content, const pic_image *images,
                       size_t nimages, const char *session, int *duplicate, char *session_out, size_t session_cap);
+/* pic_submit_images for a prompt hooks have seen: NEW_ID (with SESSION
+ * NULL) is the new conversation's id they were given, and the prompt's
+ * UserPromptSubmit runs from PROMPT_HOOKS on (0: none) become this request's
+ * in the admitting transaction (hooks.h). */
+int pic_submit_hooked(pic_store *s, const char *request_key, const char *content, const pic_image *images,
+                      size_t nimages, const char *session, const char *new_id, int64_t prompt_hooks, int *duplicate,
+                      char *session_out, size_t session_cap);
 /* A new session continuing from entry AT (0: the head) of session FROM. */
 int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t cap);
 int pic_sessions(pic_store *s, FILE *out);
@@ -216,6 +267,10 @@ int pic_export(pic_store *s, const char *workspace, sqlite3_int64 since, FILE *o
 /* Pi v3 session files (export_pi.c) for SESSION (NULL: every conversation),
  * appended in DIR (NULL: ~/.pic/sessions/--<workspace>--/). */
 int pic_export_pi(pic_store *s, const char *workspace, const char *dir, const char *session);
+/* pic_export_pi of SESSION to ~/.pic/pic.sqlite (and its file, with
+ * piSessionFiles=1) through its latest entry, a running request's included:
+ * what a hook reads (hooks.h). */
+int pic_export_pi_head(pic_store *s, const char *workspace, const char *session);
 /* SESSION as one self-contained HTML page (export_html.c). */
 int pic_export_html(pic_store *s, const char *session, FILE *out);
 /* The requests of SESSION's conversation tree as JSON lines (tree.c). */
@@ -302,6 +357,10 @@ char *pic_bash_text(const pic_bash_msg *m);
 int pic_queue_add(pic_store *s, const char *kind, const char *text);
 /* pic_queue_add with images (pic_image_prepare'd), journaled with it. */
 int pic_queue_add_images(pic_store *s, const char *kind, const char *text, const pic_image *images, size_t nimages);
+/* pic_queue_add_images for a message hooks have seen: its UserPromptSubmit
+ * runs from PROMPT_HOOKS on (0: none) go with it to the request that takes it. */
+int pic_queue_add_hooked(pic_store *s, const char *kind, const char *text, const pic_image *images, size_t nimages,
+                         int64_t prompt_hooks);
 /* Clears the running conversation's queue; what it held as Pi's
  * {"steering":[...],"followUp":[...]} (malloc'd) in *cleared. */
 int pic_queue_clear(pic_store *s, char **cleared);

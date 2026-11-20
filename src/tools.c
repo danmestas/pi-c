@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "net.h"
@@ -1137,8 +1138,378 @@ static char *host_run(void *state, const char *workspace, const char *command, i
     return buf;
 }
 
+/* ---- hook commands: the host's spawn ---------------------------------------- */
+/* Host only: every process hooks start is started here (spawn, below, and
+ * pic_host_exec_start for the terminal's signal-time SessionEnd). A build
+ * without processes leaves spawn NULL and drops this section. */
+
+typedef struct {
+    char *p;
+    size_t n, cap, max;
+} sp_buf;
+
+static void sp_add(sp_buf *b, const char *src, size_t n) {
+    if (b->n + n > b->max) {
+        n = b->max - b->n;
+    }
+    if (n == 0) {
+        return;
+    }
+    if (b->n + n + 1 > b->cap) {
+        size_t cap = (b->n + n + 1) * 2;
+        char *grown = realloc(b->p, cap);
+        if (!grown) {
+            return;
+        }
+        b->p = grown;
+        b->cap = cap;
+    }
+    memcpy(b->p + b->n, src, n);
+    b->n += n;
+    b->p[b->n] = '\0';
+}
+
+/* Closes every descriptor above stderr but KEEP and KEEP2: the journal's
+ * lock and files must not outlive pic in a hook's process. The open ones
+ * are listed from /dev/fd, so only they are closed. */
+static void sp_close_inherited(int keep, int keep2) {
+    int fds[1024];
+    size_t n = 0;
+    DIR *d = opendir("/dev/fd");
+    if (d) {
+        struct dirent *e;
+        int self = dirfd(d);
+        while ((e = readdir(d)) != NULL && n < sizeof fds / sizeof fds[0]) {
+            char *end;
+            long fd = strtol(e->d_name, &end, 10);
+            if (*end == '\0' && end != e->d_name && fd > 2 && fd != self && fd != keep && fd != keep2) {
+                fds[n++] = (int)fd;
+            }
+        }
+        closedir(d);
+        for (size_t i = 0; i < n; i++) {
+            (void)close(fds[i]);
+        }
+        return;
+    }
+    for (int fd = 3; fd < 1024; fd++) {
+        if (fd != keep && fd != keep2) {
+            (void)close(fd);
+        }
+    }
+}
+
+/* Reads what FD has, at most BUDGET bytes (a background child may write
+ * without end); closes it at EOF or on an error. */
+static void sp_pump(int *fd, sp_buf *b, size_t budget) {
+    while (*fd >= 0 && budget > 0) {
+        char buf[4096];
+        ssize_t n = read(*fd, buf, budget < sizeof buf ? budget : sizeof buf);
+        if (n > 0) {
+            sp_add(b, buf, (size_t)n);
+            budget -= (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            if (n == 0 || errno != EAGAIN) {
+                close(*fd);
+                *fd = -1;
+            }
+            return;
+        }
+    }
+}
+
+static void sp_close(int *fd) {
+    if (*fd >= 0) {
+        close(*fd);
+        *fd = -1;
+    }
+}
+
+static void sp_write(int fd, const void *p, size_t n) {
+    const char *c = p;
+    while (n > 0) {
+        ssize_t w = write(fd, c, n);
+        if (w < 0 && errno == EINTR) {
+            continue;
+        }
+        if (w <= 0) {
+            return;
+        }
+        c += w;
+        n -= (size_t)w;
+    }
+}
+
+/* The watchdog: a process of its own (stdin, stdout and stderr already the
+ * hook's) that starts the command in a process group of its own. It kills
+ * that whole group at the deadline, or when LIFE closes or is written to
+ * (pic died, or Ctrl-C), and at no other time: once the command returns,
+ * anything it left running in the background is its author's. It reports
+ * on REPORT: 'X' and the wait status, 'T' (timed out), 'D' (pic gone or
+ * interrupted) or 'F' (no fork), then exits. */
+static void sp_watchdog(const pic_spawn_req *q, int life, int report) {
+    long deadline = now_ms() + q->seconds * 1000L;
+    int status = 0, null;
+    char tag = 'X';
+    pid_t g;
+    (void)signal(SIGINT, SIG_IGN); /* a terminal's Ctrl-C reaches pic, which says so on LIFE */
+    (void)signal(SIGTERM, SIG_IGN);
+    (void)signal(SIGHUP, SIG_IGN);
+    (void)signal(SIGPIPE, SIG_IGN);
+    g = fork();
+    if (g == 0) {
+        sigset_t none;
+        (void)setpgid(0, 0);
+        close(life);
+        close(report);
+        (void)signal(SIGPIPE, SIG_DFL);
+        (void)signal(SIGINT, SIG_DFL);
+        (void)signal(SIGTERM, SIG_DFL);
+        (void)signal(SIGHUP, SIG_DFL);
+        (void)signal(SIGQUIT, SIG_DFL);
+        sigemptyset(&none);
+        (void)sigprocmask(SIG_SETMASK, &none, NULL);
+        if (chdir(q->cwd) != 0) {
+            _exit(126);
+        }
+        for (const char *const *e = q->env; e && *e; e++) {
+            const char *eq = strchr(*e, '=');
+            char name[128];
+            if (eq && (size_t)(eq - *e) < sizeof name) {
+                memcpy(name, *e, (size_t)(eq - *e));
+                name[eq - *e] = '\0';
+                (void)setenv(name, eq + 1, 1);
+            }
+        }
+        execl("/bin/sh", "sh", "-c", q->command, (char *)NULL);
+        _exit(127);
+    }
+    if (g < 0) {
+        tag = 'F';
+        sp_write(report, &tag, 1);
+        _exit(0);
+    }
+    (void)setpgid(g, g);
+    /* pic sees the end of the output from the command alone. */
+    if ((null = open("/dev/null", O_RDWR)) >= 0) {
+        (void)dup2(null, STDIN_FILENO);
+        (void)dup2(null, STDOUT_FILENO);
+        (void)dup2(null, STDERR_FILENO);
+        close(null);
+    }
+    for (int wait_ms = 1;; wait_ms = wait_ms < 50 ? wait_ms * 2 : 50) {
+        struct pollfd p = {life, POLLIN, 0};
+        long left;
+        if (waitpid(g, &status, WNOHANG) == g) {
+            break;
+        }
+        if ((left = deadline - now_ms()) <= 0) {
+            tag = 'T';
+            break;
+        }
+        if (poll(&p, 1, (int)(left < wait_ms ? left : wait_ms)) > 0 && p.revents) {
+            tag = 'D';
+            break;
+        }
+    }
+    if (tag != 'X') {
+        (void)kill(-g, SIGKILL);
+        while (waitpid(g, &status, 0) < 0 && errno == EINTR) {
+        }
+    }
+    sp_write(report, &tag, 1);
+    sp_write(report, &status, sizeof status);
+    _exit(0);
+}
+
+static void sp_run(const pic_spawn_req *q, pic_spawn_result *r) {
+    int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1}, life[2] = {-1, -1}, report[2] = {-1, -1};
+    size_t sent = 0, len = q->input ? q->input_len : 0;
+    long start = now_ms(), backstop = start + q->seconds * 1000L + 5000;
+    sp_buf ob = {NULL, 0, 0, q->out_cap}, eb = {NULL, 0, 0, q->out_cap};
+    pid_t pid;
+    if (pipe(in) != 0 || pipe(out) != 0 || pipe(err) != 0 || pipe(life) != 0 || pipe(report) != 0) {
+        (void)snprintf(r->why, sizeof r->why, "cannot start: %s", strerror(errno));
+        sp_close(&in[0]), sp_close(&in[1]), sp_close(&out[0]), sp_close(&out[1]), sp_close(&err[0]), sp_close(&err[1]);
+        sp_close(&life[0]), sp_close(&life[1]), sp_close(&report[0]), sp_close(&report[1]);
+        return;
+    }
+    pid = fork();
+    if (pid == 0) {
+        (void)dup2(in[0], STDIN_FILENO);
+        (void)dup2(out[1], STDOUT_FILENO);
+        (void)dup2(err[1], STDERR_FILENO);
+        sp_close_inherited(life[0], report[1]);
+        sp_watchdog(q, life[0], report[1]);
+    }
+    sp_close(&in[0]), sp_close(&out[1]), sp_close(&err[1]), sp_close(&life[0]), sp_close(&report[1]);
+    if (pid < 0) {
+        (void)snprintf(r->why, sizeof r->why, "cannot start: %s", strerror(errno));
+        sp_close(&in[1]), sp_close(&out[0]), sp_close(&err[0]), sp_close(&life[1]), sp_close(&report[0]);
+        return;
+    }
+    r->started = 1;
+    (void)fcntl(in[1], F_SETFL, fcntl(in[1], F_GETFL) | O_NONBLOCK);
+    (void)fcntl(out[0], F_SETFL, fcntl(out[0], F_GETFL) | O_NONBLOCK);
+    (void)fcntl(err[0], F_SETFL, fcntl(err[0], F_GETFL) | O_NONBLOCK);
+    if (len == 0) {
+        sp_close(&in[1]);
+    }
+    for (int wait_ms = 1;; wait_ms = wait_ms < 50 ? wait_ms * 2 : 50) {
+        struct pollfd p[3] = {{in[1], POLLOUT, 0}, {out[0], POLLIN, 0}, {err[0], POLLIN, 0}};
+        if (waitpid(pid, NULL, WNOHANG) == pid) {
+            break;
+        }
+        if (life[1] >= 0 && q->cancelled && q->cancelled(q->ctx)) { /* Ctrl-C: the watchdog ends the hook */
+            sp_write(life[1], "c", 1);
+            sp_close(&life[1]);
+        }
+        if (now_ms() > backstop) { /* the watchdog itself is stuck */
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+            }
+            break;
+        }
+        if (poll(p, 3, wait_ms) < 0 && errno != EINTR) {
+            (void)snprintf(r->why, sizeof r->why, "poll: %s", strerror(errno));
+        }
+        if (in[1] >= 0 && p[0].revents) {
+            ssize_t w = write(in[1], q->input + sent, len - sent);
+            if (w > 0) {
+                sent += (size_t)w;
+            }
+            if (sent == len || (w < 0 && errno != EAGAIN && errno != EINTR)) {
+                sp_close(&in[1]); /* all of it, or the hook stopped reading */
+            }
+        }
+        sp_pump(&out[0], &ob, q->out_cap);
+        sp_pump(&err[0], &eb, q->out_cap);
+    }
+    /* What it wrote before it exited; a background child holding the pipes
+     * is neither waited for nor read without end. */
+    sp_pump(&out[0], &ob, q->out_cap);
+    sp_pump(&err[0], &eb, q->out_cap);
+    {
+        char tag = 0;
+        int status = 0;
+        ssize_t got;
+        while ((got = read(report[0], &tag, 1)) < 0 && errno == EINTR) {
+        }
+        if (got == 1 && tag == 'X' && read(report[0], &status, sizeof status) == (ssize_t)sizeof status) {
+            if (WIFEXITED(status)) {
+                r->exited = 1;
+                r->code = WEXITSTATUS(status);
+            } else {
+                (void)snprintf(r->why, sizeof r->why, "terminated by signal %d", WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+            }
+        } else if (got == 1 && tag == 'T') {
+            r->timed_out = 1;
+        } else if (got == 1 && tag == 'D') {
+            r->cancelled = 1;
+            (void)snprintf(r->why, sizeof r->why, "interrupted (Ctrl-C); its process group was killed");
+        } else {
+            (void)snprintf(r->why, sizeof r->why, got == 1 && tag == 'F' ? "cannot start: fork failed" : "its watchdog died");
+        }
+    }
+    sp_close(&in[1]), sp_close(&out[0]), sp_close(&err[0]), sp_close(&life[1]), sp_close(&report[0]);
+    r->out = ob.p;
+    r->out_len = ob.n;
+    r->err = eb.p;
+    r->err_len = eb.n;
+    r->ms = now_ms() - start;
+}
+
+/* A detached command runs on its own, watchdog and all, in a process that
+ * holds neither pic's files nor its output: pic goes on at once. */
+static void sp_detach(const pic_spawn_req *q, pic_spawn_result *r) {
+    pid_t a = fork();
+    if (a == 0) {
+        pic_spawn_req own = *q;
+        pic_spawn_result ignored;
+        int null = open("/dev/null", O_RDWR);
+        if (null >= 0) {
+            (void)dup2(null, STDIN_FILENO);
+            (void)dup2(null, STDOUT_FILENO);
+            (void)dup2(null, STDERR_FILENO);
+        }
+        sp_close_inherited(-1, -1);
+        (void)setsid();
+        (void)signal(SIGINT, SIG_IGN);
+        (void)signal(SIGHUP, SIG_IGN);
+        own.cancelled = NULL;
+        if (fork() != 0) {
+            _exit(0);
+        }
+        memset(&ignored, 0, sizeof ignored);
+        sp_run(&own, &ignored);
+        _exit(0);
+    }
+    if (a < 0) {
+        (void)snprintf(r->why, sizeof r->why, "cannot start: %s", strerror(errno));
+        return;
+    }
+    while (waitpid(a, NULL, 0) < 0 && errno == EINTR) {
+    }
+    r->started = 1;
+}
+
+extern char **environ;
+
+int pic_host_exec_prepare(pic_host_exec *x, const char *const *argv, const char *extra) {
+    size_t n = 0, k = 0;
+    memset(x, 0, sizeof *x);
+    while (environ[n]) {
+        n++;
+    }
+    for (; argv[k] && k + 1 < sizeof x->argv / sizeof x->argv[0]; k++) {
+        x->argv[k] = (char *)(uintptr_t)argv[k];
+    }
+    if (argv[k] || !(x->envp = calloc(n + 2, sizeof *x->envp))) {
+        memset(x, 0, sizeof *x);
+        return -1;
+    }
+    memcpy(x->envp, environ, n * sizeof *x->envp);
+    (void)snprintf(x->extra, sizeof x->extra, "%s", extra);
+    x->envp[n] = x->extra;
+    return 0;
+}
+
+void pic_host_exec_start(const pic_host_exec *x, int wait_for) {
+    if (!x->envp || fork() != 0) {
+        return;
+    }
+    {
+        int null = open("/dev/null", O_RDWR);
+        if (null >= 0) {
+            (void)dup2(null, STDIN_FILENO);
+            (void)dup2(null, STDOUT_FILENO);
+            (void)dup2(null, STDERR_FILENO);
+        }
+        (void)setsid();
+        for (int i = 0; wait_for > 0 && kill(wait_for, 0) == 0 && i < 200; i++) { /* at most 10 s */
+            struct timespec pause = {0, 50000000};
+            (void)nanosleep(&pause, NULL);
+        }
+        execve(x->argv[0], x->argv, x->envp);
+        _exit(127);
+    }
+}
+
+static int host_spawn(void *state, const pic_spawn_req *req, pic_spawn_result *res) {
+    (void)state;
+    memset(res, 0, sizeof *res);
+    if (req->detached) {
+        sp_detach(req, res);
+    } else {
+        sp_run(req, res);
+    }
+    return res->started ? 0 : -1;
+}
+
 static const pic_executor host = {host_stat, host_read, host_write, host_remove, host_mkdir, host_list,
-                                   host_run, NULL};
+                                   host_run, host_spawn, NULL};
 static const pic_executor *current = &host;
 
 const pic_executor *pic_executor_host(void) { return &host; }

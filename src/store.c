@@ -43,7 +43,7 @@ static const char schema_sql[] =
     "CREATE TABLE IF NOT EXISTS pic_entry("
     "  seq INTEGER PRIMARY KEY,"
     "  submission_id INTEGER NOT NULL,"
-    "  kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer','instructions','compaction')),"
+    "  kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer','instructions','compaction','hook')),"
     "  body TEXT NOT NULL,"
     "  effect_id INTEGER,"
     "  native TEXT,"
@@ -142,7 +142,38 @@ static const char schema_sql[] =
     "  truncated INTEGER NOT NULL CHECK(truncated IN (0,1)),"
     "  exclude INTEGER NOT NULL CHECK(exclude IN (0,1)),"
     "  full_sz INTEGER,"
-    "  full BLOB);";
+    "  full BLOB);"
+    /* One row per hook command run (hooks.h), journaled as started before
+     * the command runs and done after, as an unsafe effect is: a run a crash
+     * interrupted is never run again, and its event's safe default applies.
+     * A row with no command marks a firing where none matched. ref is what
+     * it ran for: the effect (PreToolUse, PostToolUse), the reply entry
+     * (Stop), the compaction entry (SessionStart after one), the turn
+     * (PreCompact) or the queued message (UserPromptSubmit for a steer or
+     * follow-up). owner is the pic process (or terminal) whose conversation
+     * it is. A UserPromptSubmit context belongs to the request its prompt
+     * became (submission_id; none while it is not admitted); context and
+     * PostToolUse feedback are pending until they become hook entry entry_seq.
+     * A row in state pending (no command; ref the queued message) is a steer
+     * or follow-up queued before its prompt hooks ran: they run before it can
+     * be delivered, after a crash too (pic_hooks_run_pending). */
+    "CREATE TABLE IF NOT EXISTS pic_hook_run("
+    "  id INTEGER PRIMARY KEY,"
+    "  event TEXT NOT NULL,"
+    "  session_id TEXT,"
+    "  submission_id INTEGER,"
+    "  ref INTEGER,"
+    "  owner TEXT,"
+    "  command TEXT,"
+    "  exit_code INTEGER,"
+    "  duration_ms INTEGER,"
+    "  error TEXT,"
+    "  outcome TEXT CHECK(outcome IN ('allow','ask','deny','block')),"
+    "  reason TEXT,"
+    "  context TEXT,"
+    "  entry_seq INTEGER,"
+    "  created_ms INTEGER NOT NULL,"
+    "  state TEXT NOT NULL DEFAULT 'done' CHECK(state IN ('started','done','interrupted','pending')));";
 
 /* Links every new entry into its conversation: its parent is the session's
  * head, and the head moves to it. Run inside the inserting transaction, so
@@ -381,6 +412,21 @@ static int migrate_from_9(pic_store *s) {
                                  "UPDATE pic_meta SET value='10' WHERE key='schema_version'");
 }
 
+/* Version 10 had no hooks: pic_entry is rebuilt for the hook kind; the
+ * schema above has just created pic_hook_run, empty. */
+static int migrate_from_10(pic_store *s) {
+    return pic_exec(
+        s, "CREATE TABLE pic_entry_v11(seq INTEGER PRIMARY KEY, submission_id INTEGER NOT NULL,"
+           " kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer','instructions','compaction','hook')),"
+           " body TEXT NOT NULL, effect_id INTEGER, native TEXT, provider TEXT, api TEXT, model TEXT,"
+           " parent_seq INTEGER, created_ms INTEGER, first_kept_seq INTEGER, tokens_before INTEGER);"
+           "INSERT INTO pic_entry_v11 SELECT seq, submission_id, kind, body, effect_id, native, provider, api, model,"
+           " parent_seq, created_ms, first_kept_seq, tokens_before FROM pic_entry;"
+           "DROP TABLE pic_entry;"
+           "ALTER TABLE pic_entry_v11 RENAME TO pic_entry;"
+           "UPDATE pic_meta SET value='11' WHERE key='schema_version'");
+}
+
 /* Steps an older journal up to the current version, one version at a time. */
 static int migrate(pic_store *s) {
     for (;;) {
@@ -408,6 +454,8 @@ static int migrate(pic_store *s) {
             rc = migrate_from_8(s);
         } else if (strcmp(version, "9") == 0) {
             rc = migrate_from_9(s);
+        } else if (strcmp(version, "10") == 0) {
+            rc = migrate_from_10(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }
@@ -616,6 +664,12 @@ static const struct {
     {"image not of an inline type, or without its size",
      "SELECT count(*) FROM pic_image WHERE mime NOT IN ('image/png','image/jpeg','image/gif','image/webp')"
      " OR NOT ((width > 0 AND height > 0) OR (data IS NULL AND width = 0 AND height = 0))"},
+    {"hook entry without the hook run it came from",
+     "SELECT count(*) FROM pic_entry e WHERE e.kind='hook' AND NOT EXISTS (SELECT 1 FROM pic_hook_run r WHERE r.entry_seq=e.seq)"},
+    {"hook run left started", "SELECT count(*) FROM pic_hook_run WHERE state='started'"},
+    {"hook run naming a missing hook entry",
+     "SELECT count(*) FROM pic_hook_run r WHERE r.entry_seq IS NOT NULL AND NOT EXISTS"
+     " (SELECT 1 FROM pic_entry e WHERE e.seq=r.entry_seq AND e.kind='hook')"},
     {"entry after answer",
      "SELECT count(*) FROM pic_entry a JOIN pic_entry b ON a.submission_id=b.submission_id WHERE a.kind='answer' AND b.seq > a.seq"},
 };

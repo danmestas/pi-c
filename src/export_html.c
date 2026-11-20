@@ -110,7 +110,7 @@ int pic_export_html(pic_store *s, const char *session, FILE *out) {
             fputs(" result</span>", out);
         } else if (strcmp(kind, "compaction") == 0) {
             fputs("<div class=\"m tool\"><span class=\"role\">compacted history</span>", out);
-        } else if (strcmp(kind, "instructions") == 0) {
+        } else if (strcmp(kind, "instructions") == 0 || strcmp(kind, "hook") == 0) {
             continue;
         } else {
             fputs("<div class=\"m\"><span class=\"role\">assistant", out);

@@ -8,6 +8,7 @@
  *   retry:CODE:SECS     CODE with no body, Retry-After: SECS
  *   cut:FILE:N          200, chunked, the first N bytes of FILE, then close
  *   hang:FILE:N         200, chunked, the first N bytes of FILE, then hold
+ *   slow:FILE:MS        200, chunked, FILE in 97-byte chunks MS apart
  * Connection k gets SPEC k; the last SPEC repeats. Requests are saved as
  * LOG_DIR/k.req (headers and body). */
 #include <arpa/inet.h>
@@ -60,10 +61,14 @@ static int send_all(int fd, const char *p, size_t n) {
     return 0;
 }
 
-static int send_chunks(int fd, const char *p, size_t n) {
+static int send_chunks(int fd, const char *p, size_t n, int gap_ms) {
     char head[32];
     for (size_t off = 0; off < n; off += 97) {
         size_t k = n - off < 97 ? n - off : 97;
+        if (gap_ms > 0 && off > 0) {
+            struct timespec t = {gap_ms / 1000, (long)(gap_ms % 1000) * 1000000L};
+            nanosleep(&t, NULL);
+        }
         int h = snprintf(head, sizeof head, "%zx\r\n", k);
         if (send_all(fd, head, (size_t)h) != 0 || send_all(fd, p + off, k) != 0 || send_all(fd, "\r\n", 2) != 0) {
             return -1;
@@ -148,6 +153,7 @@ static void respond(int fd, const char *spec) {
     }
     {
         size_t limit = (size_t)-1;
+        int gap_ms = 0;
         const char *last = strrchr(rest, ':');
         static const char head[] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nrequest-id: req_fake\r\n"
                                    "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
@@ -158,18 +164,22 @@ static void respond(int fd, const char *spec) {
                 die("bad spec");
             }
             (void)snprintf(file, sizeof file, "%.*s", (int)(last - rest), rest);
-            limit = strtoul(last + 1, NULL, 10);
+            if (strcmp(kind, "slow") == 0) {
+                gap_ms = atoi(last + 1);
+            } else {
+                limit = strtoul(last + 1, NULL, 10);
+            }
         }
         body = slurp(file, &len);
         if (limit < len) {
             len = limit;
         }
-        if (send_all(fd, head, sizeof head - 1) != 0 || send_chunks(fd, body, len) != 0) {
+        if (send_all(fd, head, sizeof head - 1) != 0 || send_chunks(fd, body, len, gap_ms) != 0) {
             free(body);
             return;
         }
         free(body);
-        if (strcmp(kind, "sse") == 0) {
+        if (strcmp(kind, "sse") == 0 || strcmp(kind, "slow") == 0) {
             (void)send_all(fd, "0\r\n\r\n", 5);
         } else if (strcmp(kind, "hang") == 0) {
             while (time(NULL) < deadline) {

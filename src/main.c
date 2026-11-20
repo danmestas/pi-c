@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "commands.h"
+#include "hooks.h"
 #include "input.h"
 #include "net.h"
 #include "catalog.h"
@@ -36,6 +37,17 @@ static int commands;
 static int quiet;
 static char last_session[64]; /* the line mode's conversation, set by ask */
 static pic_events events;
+/* The command hooks (hooks.h), loaded once the workspace and journal are known. */
+static pic_hooks *hooks;
+/* PIC_HOOK_OWNER, taken from the environment so tools and hooks never see it. */
+static char hook_owner[96];
+
+/* Opens the journal with the hooks attached. */
+static int open_store(pic_store *s, const char *db) {
+    int rc = pic_open(s, db);
+    s->hooks = hooks;
+    return rc;
+}
 
 /* Ctrl-C: the first cancels the running request (pic_run settles it in the
  * journal), a second exits at once and the journal recovers on the next run. */
@@ -236,6 +248,11 @@ static void print_usage(FILE *out) {
           "           /NAME ARGS in a message sends the template with $1, $@, ${@:2} and the like filled in\n"
           "       pic [options] skills [--json]   the skills (~/.pic/skills, and the trusted workspace's .pic/skills; symlinks followed):\n"
           "           listed in the system prompt; /skill:NAME ARGS in a message sends the skill's instructions and ARGS\n"
+          ,
+          out);
+    fputs("       pic [options] hooks   the command hooks of ~/.pic/hooks.json (and the trusted workspace's .pic/hooks.json),\n"
+          "           Claude Code's shape and events (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PreCompact,\n"
+          "           Stop, SessionEnd); pic dump lists their runs. hooks end REASON: SessionEnd for what PIC_HOOK_OWNER began\n"
           "       pic [options] compact [ID [INSTRUCTIONS]]   summarize the conversation before its next request\n"
           "       pic [options] export [--since ENTRY]   finished entries as JSON lines\n"
           "       pic [options] export --pi [DIR | -]   conversations as Pi session lines: rows in ~/.pic/pic.sqlite\n"
@@ -477,9 +494,77 @@ static int run_with_commands(pic_store *s, const char *workspace, pic_provider *
 }
 
 /* submit under a fresh key, run with the model's provider, print the answer. */
+/* SessionStart and UserPromptSubmit for a prompt to SESSION (NULL: a new
+ * conversation, whose id is chosen now, so hooks see it, and *fresh set).
+ * The conversation's id goes to sid; the prompt's first UserPromptSubmit
+ * run to *first, for its admission to claim. A conversation still busy
+ * with a request is refused before any hook runs. 0 to go on; -1 when the
+ * prompt is rejected or on an error (s->err). */
+static int hook_conversation(pic_store *s, const char *session, char sid[64], int *fresh, const char *text, int64_t *first) {
+    *fresh = !session;
+    *first = 0;
+    if (session) {
+        sqlite3_stmt *q = NULL;
+        int busy = 0;
+        if (pic_session_resolve(s, session, sid, 64) != 0) {
+            sid[0] = '\0';
+            return -1;
+        }
+        if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM pic_submission WHERE session_id = ? AND status = 'admitted'", -1, &q,
+                               NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, sid, -1, SQLITE_STATIC);
+            busy = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0) > 0;
+        }
+        sqlite3_finalize(q);
+        if (busy) {
+            (void)snprintf(s->err, sizeof s->err, "session %s is still working on a request (pic run finishes it)", sid);
+            sid[0] = '\0';
+            return -1;
+        }
+    } else {
+        for (;;) { /* a fresh id, as the journal makes them */
+            unsigned char r[4];
+            sqlite3_stmt *q = NULL;
+            int taken = 1;
+            if (pic_platform_get()->entropy(r, sizeof r) != 0) {
+                (void)snprintf(s->err, sizeof s->err, "no randomness for a conversation id");
+                return -1;
+            }
+            (void)snprintf(sid, 64, "%02x%02x%02x%02x", r[0], r[1], r[2], r[3]);
+            if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM pic_session WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(q, 1, sid, -1, SQLITE_STATIC);
+                taken = sqlite3_step(q) != SQLITE_ROW || sqlite3_column_int(q, 0) != 0;
+            }
+            sqlite3_finalize(q);
+            if (!taken) {
+                break;
+            }
+        }
+    }
+    if (pic_hooks_session_start(s, sid, session ? "resume" : "startup") != 0) {
+        return -1;
+    }
+    return pic_hooks_prompt(s, sid, text, first) == 0 ? 0 : -1;
+}
+
+/* A standalone process (not the line mode, not a terminal's child) ends the
+ * conversation it started on its way out. */
+static void end_own(pic_store *s, const char *sid) {
+    if (s->hooks && sid[0] && !quiet && !pic_hooks_owned(s->hooks)) {
+        char saved[PIC_ERR_CAP];
+        (void)snprintf(saved, sizeof saved, "%s", s->err);
+        if (pic_hooks_session_end(s, sid, "other") != 0) {
+            fprintf(stderr, "pic: warning: SessionEnd hooks: %s\n", s->err);
+        }
+        (void)snprintf(s->err, sizeof s->err, "%s", saved);
+    }
+}
+
 static int ask(pic_store *s, const char *workspace, const char *model, const char *url, int exec_seconds,
                const char *session, const char *text, pic_image *images, size_t nimages) {
-    char key[64], joined[64] = "";
+    char key[64], joined[64] = "", sid[64] = "";
+    int fresh = 0;
+    int64_t first = 0;
     pic_provider provider;
     char *expanded = NULL;
     int duplicate = 0, rc;
@@ -500,14 +585,23 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     } else {
         expanded = expand_template((void *)(uintptr_t)workspace, text); /* a prompt template */
     }
+    /* Hooks see the conversation before the prompt is admitted, so a new one
+     * gets its id now; UserPromptSubmit may reject the prompt. */
+    if (s->hooks && hook_conversation(s, session, sid, &fresh, text, &first) != 0) {
+        free(expanded);
+        end_own(s, sid);
+        return -1;
+    }
     { /* images that cannot go inline become notes after the text, as Pi's */
         char *with_notes = pic_image_prepare(expanded ? expanded : text, images, &nimages, s->err, sizeof s->err);
-        rc = with_notes ? pic_submit_images(s, key, with_notes, images, nimages, session, &duplicate, joined, sizeof joined)
+        rc = with_notes ? pic_submit_hooked(s, key, with_notes, images, nimages, fresh ? NULL : sid[0] ? sid : session,
+                                            fresh ? sid : NULL, first, &duplicate, joined, sizeof joined)
                         : -1;
         free(with_notes);
     }
     free(expanded);
     if (rc != 0) {
+        end_own(s, sid);
         return -1;
     }
     { /* this request runs first, and commands steer it, whatever else the journal holds */
@@ -540,6 +634,9 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     catch_interrupt();
     rc = run_with_commands(s, workspace, &provider, exec_seconds);
     provider.free(&provider);
+    /* A pic ask on its own ends the conversation it started; the line mode
+     * and the terminal (which owns its children's) end theirs on exit. */
+    end_own(s, sid);
     /* The conversation as a Pi session file, for ctx (PIC_PI_EXPORT=0: off). */
     {
         const char *pi = getenv("PIC_PI_EXPORT");
@@ -689,6 +786,19 @@ static char *read_input(void) {
     }
 }
 
+/* SessionEnd for the conversations this process started (the line mode,
+ * which opens the journal only while it handles an input). */
+static void end_conversations(const char *db, const char *reason) {
+    pic_store s;
+    if (!hooks) {
+        return;
+    }
+    if (open_store(&s, db) != 0 || pic_hooks_end_owned(&s, reason) != 0) {
+        fprintf(stderr, "pic: warning: SessionEnd hooks: %s\n", s.err);
+    }
+    pic_close(&s);
+}
+
 /* pic with no command, in a terminal: a prompt that continues one
  * conversation. The journal is open only while an input is handled, so
  * other pic commands can use it between messages. */
@@ -700,7 +810,7 @@ static int repl(const char *db, const char *workspace, const char *model, int ex
     catch_interrupt();
     if (resume) { /* -c: the latest conversation; --session ID: that one */
         pic_store s;
-        int rc = pic_open(&s, db) != 0 ? -1 : pic_session_resolve(&s, resume, current, sizeof current);
+        int rc = open_store(&s, db) != 0 ? -1 : pic_session_resolve(&s, resume, current, sizeof current);
         if (rc != 0) {
             fprintf(stderr, "pic: %s\n", s.err);
         }
@@ -741,6 +851,7 @@ static int repl(const char *db, const char *workspace, const char *model, int ex
             continue;
         }
         if (arg && strcmp(cmd, "/new") == 0) {
+            end_conversations(db, "clear");
             current[0] = '\0';
             puts("pic: the next message starts a new conversation");
             free(in);
@@ -758,7 +869,7 @@ static int repl(const char *db, const char *workspace, const char *model, int ex
             free(in);
             continue;
         }
-        if (pic_open(&s, db) != 0) {
+        if (open_store(&s, db) != 0) {
             fprintf(stderr, "pic: %s\n", s.err);
             pic_close(&s);
             free(in);
@@ -777,6 +888,9 @@ static int repl(const char *db, const char *workspace, const char *model, int ex
         } else if (strcmp(cmd, "/resume") == 0 && *arg) {
             char id[64];
             rc = pic_session_resolve(&s, arg, id, sizeof id);
+            if (rc == 0 && strcmp(id, current) != 0 && hooks) {
+                rc = pic_hooks_end_owned(&s, "other");
+            }
             if (rc == 0) {
                 (void)snprintf(current, sizeof current, "%s", id);
                 printf("pic: now in %s\n", id);
@@ -786,6 +900,9 @@ static int repl(const char *db, const char *workspace, const char *model, int ex
         } else if (strcmp(cmd, "/fork") == 0 && current[0]) {
             char made[64];
             rc = pic_fork(&s, current, *arg ? strtoll(arg, NULL, 10) : 0, made, sizeof made);
+            if (rc == 0 && hooks) {
+                rc = pic_hooks_end_owned(&s, "other");
+            }
             if (rc == 0) {
                 (void)snprintf(current, sizeof current, "%s", made);
                 printf("pic: now in %s, a fork\n", made);
@@ -826,6 +943,7 @@ static int repl(const char *db, const char *workspace, const char *model, int ex
     if (!in) {
         fputc('\n', stdout);
     }
+    end_conversations(db, "prompt_input_exit");
     return 0;
 }
 
@@ -935,6 +1053,11 @@ int main(int argc, char **argv) {
     int i = 1, rc = 0;
     /* A reader that goes away (a closed pipe) does not stop a run. */
     (void)signal(SIGPIPE, SIG_IGN);
+    { /* the terminal's token for its children: theirs alone, not their tools' */
+        const char *owner = getenv("PIC_HOOK_OWNER");
+        (void)snprintf(hook_owner, sizeof hook_owner, "%s", owner ? owner : "");
+        (void)unsetenv("PIC_HOOK_OWNER");
+    }
     for (int h = 1; h < argc; h++) { /* --help anywhere among the options */
         if (strcmp(argv[h], "--help") == 0 || strcmp(argv[h], "-h") == 0) {
             print_usage(stdout);
@@ -1080,6 +1203,13 @@ int main(int argc, char **argv) {
         }
         db = db_path;
     }
+    if (i < argc && strcmp(argv[i], "hooks") == 0 && argc - i == 1) {
+        return pic_hooks_list(workspace, stdout) == 0 ? 0 : 1;
+    }
+    hooks = pic_hooks_load(workspace, hook_owner[0] ? hook_owner : NULL, stderr);
+    if (i < argc && strcmp(argv[i], "hooks") == 0 && argc - i == 3 && strcmp(argv[i + 1], "end") == 0 && !hooks) {
+        return 0; /* nothing configured: nothing to end */
+    }
     if (i >= argc || (strcmp(argv[i], "tui") == 0 && argc - i <= 3)) {
         char self[PATH_MAX];
         pic_tui_options t;
@@ -1112,7 +1242,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "chat") == 0 && argc - i == 3 && strcmp(argv[i + 1], "--session") == 0) {
         return repl(db, workspace, model, exec_seconds, argv[i + 2]);
     }
-    if (pic_open(&s, db) != 0) {
+    if (open_store(&s, db) != 0) {
         fprintf(stderr, "pic: %s\n", s.err);
         pic_close(&s);
         return 1;
@@ -1128,13 +1258,18 @@ int main(int argc, char **argv) {
             return usage();
         }
     } else if (strcmp(argv[i], "submit") == 0 && (argc - i == 3 || (argc - i == 5 && strcmp(argv[i + 3], "--session") == 0))) {
-        int duplicate = 0;
-        char joined[64];
-        rc = pic_submit(&s, argv[i + 1], argv[i + 2], argc - i == 5 ? argv[i + 4] : NULL, &duplicate, joined,
-                        sizeof joined);
+        int duplicate = 0, fresh = 0;
+        int64_t first = 0;
+        char joined[64], sid[64] = "";
+        const char *session = argc - i == 5 ? argv[i + 4] : NULL;
+        rc = s.hooks && hook_conversation(&s, session, sid, &fresh, argv[i + 2], &first) != 0
+                 ? -1
+                 : pic_submit_hooked(&s, argv[i + 1], argv[i + 2], NULL, 0, fresh ? NULL : sid[0] ? sid : session,
+                                     fresh ? sid : NULL, first, &duplicate, joined, sizeof joined);
         if (rc == 0) {
             puts(duplicate ? "duplicate: already admitted" : "admitted");
         }
+        end_own(&s, sid);
     } else if (strcmp(argv[i], "compact") == 0 && argc - i <= 3) {
         char id[64];
         rc = pic_compact_request(&s, argc - i >= 2 ? argv[i + 1] : "latest", argc - i == 3 ? argv[i + 2] : NULL, id,
@@ -1254,6 +1389,8 @@ int main(int argc, char **argv) {
         if (provider.free) {
             provider.free(&provider);
         }
+    } else if (strcmp(argv[i], "hooks") == 0 && argc - i == 3 && strcmp(argv[i + 1], "end") == 0) {
+        rc = pic_hooks_end_owned(&s, argv[i + 2]); /* the terminal, on exit: PIC_HOOK_OWNER names it */
     } else if (strcmp(argv[i], "dump") == 0 && argc - i == 1) {
         rc = pic_dump(&s);
     } else if (strcmp(argv[i], "result") == 0 && argc - i == 2) {
@@ -1279,5 +1416,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "pic: %s\n", s.err);
     }
     pic_close(&s);
+    pic_hooks_free(hooks);
     return rc == 0 ? 0 : 1;
 }
