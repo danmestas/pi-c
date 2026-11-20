@@ -124,6 +124,7 @@ case "$mode" in
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/skills.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/catalog.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/provider.sh
+        PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/cost.sh
         ;;
     *) exit 1 ;;
 esac

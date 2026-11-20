@@ -3,6 +3,7 @@
  * URL as Pi's detectCompat does; the user's models file adds providers (a
  * local server, say) and models, and overrides any field. JSON is read with
  * SQLite's JSON functions on a private in-memory connection. */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -361,6 +362,197 @@ static void apply_headers(sqlite3 *db, const char *headers, pic_model *m) {
     sqlite3_finalize(q);
 }
 
+
+/* ---- prices and cost ---------------------------------------------------- */
+
+/* A numeric field: 1 found (value in *v), 0 absent or not a number. */
+static int real(sqlite3 *db, const char *obj, const char *path, double *v) {
+    char *t = obj ? sql_text(db, "SELECT CASE WHEN json_type(?1, ?2) IN ('integer','real') THEN json_extract(?1, ?2) END", obj,
+                             path, NULL)
+                  : NULL;
+    if (!t) {
+        return 0;
+    }
+    *v = strtod(t, NULL);
+    free(t);
+    return 1;
+}
+
+static void read_rates(sqlite3 *db, const char *obj, const char *prefix, pic_rates *r) {
+    static const char *const names[4] = {"input", "output", "cacheRead", "cacheWrite"};
+    double *dst[4] = {&r->input, &r->output, &r->cache_read, &r->cache_write};
+    char path[96];
+    for (int i = 0; i < 4; i++) {
+        (void)snprintf(path, sizeof path, "%s.%s", prefix, names[i]);
+        *dst[i] = 0;
+        (void)real(db, obj, path, dst[i]);
+    }
+}
+
+/* Replaces the model's price with OBJ's "cost" object, if it has one. */
+static void apply_price(sqlite3 *db, const char *obj, pic_price *p) {
+    sqlite3_stmt *q = NULL;
+    if (!obj || !sql_text(db, "SELECT 1 WHERE json_type(?1, '$.cost') = 'object'", obj, NULL, NULL)) {
+        return;
+    }
+    memset(p, 0, sizeof *p);
+    read_rates(db, obj, "$.cost", &p->base);
+    if (sqlite3_prepare_v2(db, "SELECT key FROM json_each(?1, '$.cost.tiers') WHERE json_valid(?1)", -1, &q, NULL) != SQLITE_OK) {
+        return;
+    }
+    sqlite3_bind_text(q, 1, obj, -1, SQLITE_STATIC);
+    while (p->ntiers < PIC_COST_TIERS && sqlite3_step(q) == SQLITE_ROW) {
+        char path[64];
+        double above;
+        (void)snprintf(path, sizeof path, "$.cost.tiers[%d].inputTokensAbove", sqlite3_column_int(q, 0));
+        if (real(db, obj, path, &above)) {
+            (void)snprintf(path, sizeof path, "$.cost.tiers[%d]", sqlite3_column_int(q, 0));
+            p->tier[p->ntiers].above = above;
+            read_rates(db, obj, path, &p->tier[p->ntiers].rates);
+            p->ntiers++;
+        }
+    }
+    sqlite3_finalize(q);
+}
+
+void pic_cost_calc(const pic_price *price, const pic_tokens *t, pic_cost *out) {
+    double request = t->input + t->cache_read + t->cache_write, matched = -1, short_write = t->cache_write - t->cache_write_1h;
+    pic_rates r = price->base;
+    for (int i = 0; i < price->ntiers; i++) {
+        if (request > price->tier[i].above && price->tier[i].above > matched) {
+            r = price->tier[i].rates;
+            matched = price->tier[i].above;
+        }
+    }
+    out->input = r.input / 1000000 * t->input;
+    out->output = r.output / 1000000 * t->output;
+    out->cache_read = r.cache_read / 1000000 * t->cache_read;
+    out->cache_write = (r.cache_write * short_write + r.input * 2 * t->cache_write_1h) / 1000000;
+    out->total = out->input + out->output + out->cache_read + out->cache_write;
+    out->total_from_provider = 0;
+}
+
+static double positive(double v) {
+    return v > 0 ? v : 0;
+}
+
+/* A valid billed amount: a finite number, not negative. */
+static int valid_cost(sqlite3_stmt *q, int col) {
+    int type = sqlite3_column_type(q, col);
+    double v = sqlite3_column_double(q, col);
+    return (type == SQLITE_INTEGER || type == SQLITE_FLOAT) && isfinite(v) && v >= 0;
+}
+
+int pic_usage_cost(const pic_model *m, const char *raw_usage, pic_cost *out, pic_tokens *tokens) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    pic_tokens t;
+    int rc = -1;
+    memset(&t, 0, sizeof t);
+    memset(out, 0, sizeof *out);
+    if (!raw_usage || sqlite3_open(":memory:", &db) != SQLITE_OK) {
+        sqlite3_close(db);
+        return -1;
+    }
+#define X(path) "json_extract(?1,'$." path "')"
+    if (sqlite3_prepare_v2(db,
+                           "SELECT coalesce(" X("input_tokens") ",0), coalesce(" X("output_tokens") ",0),"
+                           " coalesce(" X("cache_read_input_tokens") ",0), coalesce(" X("cache_creation_input_tokens") ",0),"
+                           " coalesce(" X("cache_creation.ephemeral_1h_input_tokens") ",0),"
+                           " coalesce(" X("prompt_tokens") ",0), coalesce(" X("completion_tokens") ",0),"
+                           " coalesce(" X("prompt_tokens_details.cached_tokens") "," X("prompt_cache_hit_tokens") ","
+                           "   " X("cached_tokens") ",0),"
+                           " coalesce(" X("prompt_tokens_details.cache_write_tokens") ",0),"
+                           " coalesce(" X("input_tokens_details.cached_tokens") ",0),"
+                           " coalesce(" X("input_tokens_details.cache_write_tokens") ",0),"
+                           " " X("cost") ", " X("is_byok") ", " X("cost_details.upstream_inference_cost") ","
+                           " " X("cost_details.upstream_inference_prompt_cost") ","
+                           " " X("cost_details.upstream_inference_completions_cost") ","
+                           " json_type(?1,'$.cost_details') = 'object',"
+                           " coalesce(" X("total_tokens") ",0)"
+                           " WHERE json_valid(?1) AND json_type(?1) = 'object'",
+                           -1, &q, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return -1;
+    }
+#undef X
+    sqlite3_bind_text(q, 1, raw_usage, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        double prompt = sqlite3_column_double(q, 5);
+        rc = 0;
+        if (m->api == PIC_API_ANTHROPIC) {
+            t.input = sqlite3_column_double(q, 0);
+            t.output = sqlite3_column_double(q, 1);
+            t.cache_read = sqlite3_column_double(q, 2);
+            t.cache_write = sqlite3_column_double(q, 3);
+            t.cache_write_1h = sqlite3_column_double(q, 4);
+            t.total = t.input + t.output + t.cache_read + t.cache_write;
+        } else if (m->api == PIC_API_CHAT) {
+            t.cache_read = sqlite3_column_double(q, 7);
+            t.cache_write = sqlite3_column_double(q, 8);
+            t.input = positive(prompt - t.cache_read - t.cache_write);
+            t.output = sqlite3_column_double(q, 6);
+            t.total = t.input + t.output + t.cache_read + t.cache_write;
+        } else {
+            t.cache_read = sqlite3_column_double(q, 9);
+            t.cache_write = sqlite3_column_double(q, 10);
+            t.input = positive(sqlite3_column_double(q, 0) - t.cache_read - t.cache_write);
+            t.output = sqlite3_column_double(q, 1);
+            t.total = sqlite3_column_double(q, 17); /* Pi takes the provider's total here */
+        }
+        pic_cost_calc(&m->price, &t, out);
+        if (tokens) {
+            *tokens = t;
+        }
+        /* OpenRouter's billed cost, when its accounting is complete. */
+        if (m->api == PIC_API_CHAT && (strcmp(m->provider, "openrouter") == 0 || strstr(m->base_url, "openrouter.ai")) &&
+            valid_cost(q, 11)) {
+            int byok = sqlite3_column_type(q, 12) != SQLITE_NULL ? (int)sqlite3_column_int(q, 12) : -1;
+            if (byok == 0) {
+                out->total = sqlite3_column_double(q, 11);
+                out->total_from_provider = 1;
+            } else if (byok == 1 && sqlite3_column_int(q, 16)) {
+                int have_upstream = sqlite3_column_type(q, 13) != SQLITE_NULL;
+                double upstream = sqlite3_column_double(q, 13);
+                if (!have_upstream && valid_cost(q, 14) && valid_cost(q, 15)) {
+                    upstream = sqlite3_column_double(q, 14) + sqlite3_column_double(q, 15);
+                    have_upstream = 1;
+                }
+                if (have_upstream && upstream >= 0 && isfinite(upstream)) {
+                    out->total = sqlite3_column_double(q, 11) + upstream;
+                    out->total_from_provider = 1;
+                }
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    return rc;
+}
+
+void pic_cost_json(const pic_cost *c, char *out, size_t cap) {
+    (void)snprintf(out, cap, "{\"input\":%.15g,\"output\":%.15g,\"cacheRead\":%.15g,\"cacheWrite\":%.15g,\"total\":%.15g%s}",
+                   c->input, c->output, c->cache_read, c->cache_write, c->total,
+                   c->total_from_provider ? ",\"totalFromProvider\":true" : "");
+}
+
+char *pic_usage_priced(const pic_model *m, const char *raw_usage) {
+    pic_cost c;
+    pic_tokens t;
+    char cost[256], tok[256], *out;
+    sqlite3 *db = NULL;
+    if (pic_usage_cost(m, raw_usage, &c, &t) != 0 || sqlite3_open(":memory:", &db) != SQLITE_OK) {
+        sqlite3_close(db);
+        return NULL;
+    }
+    pic_cost_json(&c, cost, sizeof cost);
+    (void)snprintf(tok, sizeof tok, "{\"input\":%.0f,\"output\":%.0f,\"cacheRead\":%.0f,\"cacheWrite\":%.0f,\"totalTokens\":%.0f}",
+                   t.input, t.output, t.cache_read, t.cache_write, t.total);
+    out = sql_text(db, "SELECT json_set(?1, '$.pic_cost', json(?2), '$.pic_tokens', json(?3))", raw_usage, cost, tok);
+    sqlite3_close(db);
+    return out;
+}
+
 /* ---- resolution ------------------------------------------------------- */
 
 int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap) {
@@ -502,6 +694,7 @@ int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap
             out->max_tokens = v;
         }
         apply_thinking_map(db, obj, out);
+        apply_price(db, obj, &out->price);
         if ((s = sql_text(db, "SELECT json_extract(?1, '$.headers')", obj, NULL, NULL))) {
             apply_headers(db, s, out);
             free(s);
