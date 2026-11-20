@@ -2639,7 +2639,15 @@ int pic_export(pic_store *s, const char *workspace, sqlite3_int64 since, FILE *o
     int step;
     if (sqlite3_prepare_v2(
             s->db,
-            "SELECT json_patch('{}', json_object('conversation', u.session_id, 'seq', e.seq, 'parent', e.parent_seq, 'request', u.request_key,"
+            /* A branch summary belongs to the request it was made at, but to
+             * the conversation it starts: the first made of those whose path
+             * holds it (later ones are forks of that one). */
+            "WITH RECURSIVE w(sid, r, seq, target) AS (SELECT s.id, s.rowid, s.head_seq, b.seq FROM pic_session s"
+            "   JOIN pic_entry b ON b.kind = 'branch_summary' AND b.seq > ?1 AND s.head_seq >= b.seq"
+            "  UNION ALL SELECT w.sid, w.r, x.parent_seq, w.target FROM w JOIN pic_entry x ON x.seq = w.seq"
+            "   WHERE x.seq > w.target AND x.parent_seq IS NOT NULL),"
+            " owner(seq, sid, r) AS (SELECT target, sid, min(r) FROM w WHERE seq = target GROUP BY target)"
+            " SELECT json_patch('{}', json_object('conversation', coalesce(o.sid, u.session_id), 'seq', e.seq, 'parent', e.parent_seq, 'request', u.request_key,"
             "  'role', CASE e.kind WHEN 'answer' THEN 'assistant' WHEN 'tool_result' THEN 'tool' ELSE e.kind END,"
             "  'time', strftime('%Y-%m-%dT%H:%M:%fZ', e.created_ms / 1000.0, 'unixepoch'),"
             "  'workspace', ?2, 'model', CASE WHEN e.model IS NOT NULL THEN e.provider || '/' || e.model END,"
@@ -2651,6 +2659,7 @@ int pic_export(pic_store *s, const char *workspace, sqlite3_int64 since, FILE *o
             "  'tool', f.tool, 'call_id', f.call_id, 'is_error', CASE WHEN f.id IS NOT NULL THEN json(iif(f.is_error,'true','false')) END,"
             "  'final', CASE WHEN e.kind = 'answer' THEN json('true') END))"
             " FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id LEFT JOIN pic_effect f ON f.id = e.effect_id"
+            " LEFT JOIN owner o ON o.seq = e.seq"
             " WHERE e.seq > ?1 AND e.seq < coalesce((SELECT min(x.seq) FROM pic_entry x JOIN pic_submission y"
             "   ON y.id = x.submission_id WHERE y.status = 'admitted'), 9223372036854775807)"
             " ORDER BY e.seq",
