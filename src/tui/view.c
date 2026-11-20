@@ -12,6 +12,62 @@
 #define YELLOW "\x1b[33m"
 #define RESET "\x1b[0m"
 
+static int theme_light(void) {
+    const char *v = getenv("COLORFGBG"), *semi = v ? strrchr(v, ';') : NULL;
+    return semi && (strcmp(semi + 1, "7") == 0 || strcmp(semi + 1, "15") == 0);
+}
+
+static int truecolor(void) {
+    const char *c = getenv("COLORTERM");
+    return c && (strstr(c, "truecolor") || strstr(c, "24bit"));
+}
+
+/* dark: Pi dark.json; light: light.json. */
+static const char *theme_pick(const char *dark_true, const char *dark_256, const char *light_true, const char *light_256) {
+    if (theme_light()) {
+        return truecolor() ? light_true : light_256;
+    }
+    return truecolor() ? dark_true : dark_256;
+}
+
+const char *tui_color_user_bg(void) {
+    return theme_pick("\x1b[48;2;33;59;73m", "\x1b[48;5;237m", "\x1b[48;2;223;231;236m", "\x1b[48;5;254m");
+}
+
+const char *tui_color_user_fg(void) {
+    return theme_pick("\x1b[38;2;222;224;225m", "\x1b[38;5;188m", "\x1b[38;2;59;63;65m", "\x1b[38;5;238m");
+}
+
+const char *tui_color_border(void) {
+    return theme_pick("\x1b[38;2;95;168;204m", "\x1b[38;5;74m", "\x1b[38;2;61;142;179m", "\x1b[38;5;67m");
+}
+
+int tui_border_line(const char *status_sgr, const char *status, size_t cols, tui_lines *out) {
+    size_t cap = cols * 3 + (status ? strlen(status) : 0) + 64, n = 0, sw = 0, fit = 0;
+    char *b = malloc(cap);
+    const char *bc = tui_color_border();
+    int rc;
+    if (!b) {
+        return -1;
+    }
+    if (status && *status && cols >= 6) {
+        fit = tui_fit(status, strlen(status), cols - 5);
+        sw = tui_width(status, fit);
+    }
+    n += (size_t)snprintf(b + n, cap - n, "%s", bc);
+    if (sw > 0) {
+        n += (size_t)snprintf(b + n, cap - n, "\xe2\x94\x80\xe2\x94\x80 %s%.*s" RESET "%s ", status_sgr ? status_sgr : "", (int)fit, status, bc);
+    }
+    for (size_t i = sw > 0 ? sw + 4 : 0; i < cols; i++) {
+        memcpy(b + n, "\xe2\x94\x80", 3);
+        n += 3;
+    }
+    n += (size_t)snprintf(b + n, cap - n, RESET);
+    rc = tui_lines_add(out, b, n);
+    free(b);
+    return rc;
+}
+
 #define BASH_PREVIEW_LINES 5  /* Pi: BASH_PREVIEW_LINES */
 #define OUTPUT_PREVIEW_LINES 10
 #define DIFF_PREVIEW_LINES 24

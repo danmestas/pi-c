@@ -580,7 +580,7 @@ wait 200
 send \x04
 EOF2
 grep -aq "$(printf '\033]0;pic - ws3\007')" "$T/markdown.tx" || fail "markdown: terminal title not set"
-grep -aqE "$(printf '\033')\[48;(5;17|2;33;39;85)m" "$T/markdown.tx" || fail "markdown: the user message has no background"
+grep -aqE "$(printf '\033')\[48;(5;237|2;33;59;73)m" "$T/markdown.tx" || fail "markdown: the user message has no background"
 grep -aq "$(printf '\033')\[3mitalic" "$T/markdown.tx" || fail "markdown: italic not styled"
 printf 'PASS: the header lists keys and loaded resources, the title names the directory, a reply renders as markdown, the user message has a background\n'
 
@@ -779,7 +779,7 @@ expect All done.
 send \x04
 EOF2
 wait "$rpid" 2>/dev/null || :
-grep -aqE "$(printf '\033')\[48;(5;17|2;33;39;85)msteer this" "$T/steer.tx" || fail "steer: the delivered message is not shown as a user message"
+grep -aqE "$(printf '\033')\[48;(5;237|2;33;59;73)m[^m]*m?[^m]*msteer this" "$T/steer.tx" || fail "steer: the delivered message is not shown as a user message"
 grep -qF 'steer this' "$T/log4/4.req" || fail "steer: request 2 lacks the steer: $(tail -c 600 "$T/log4/4.req")"
 ! grep -qF 'steer this' "$T/log4/3.req" || fail "steer: sent with the first request"
 [ "$(pic4 log | grep -c 'you: steer this')" = 1 ] || fail "steer: not in the journal once: $(pic4 log | tail -8)"
