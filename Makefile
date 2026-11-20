@@ -223,6 +223,15 @@ build/pic/dev/test_skills: test/pic/test_skills.c src/skills.c src/skills.h src/
 	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc -isystem $(PIC_VENDOR) -o $@ test/pic/test_skills.c src/skills.c src/ignore.c src/prompts.c src/input.c src/platform.c build/pic/dev/vendor/sqlite3.o $(PIC_LIBS)
 
 test-skills: build/pic/dev/test_skills
+
+# Hooks under an executor without spawn (the no-OS build's shape).
+build/pic/dev/test_hooks: test/pic/test_hooks.c $(filter-out build/pic/dev/obj/main.o,$(PIC_DEV_OBJ)) $(PIC_HDR) $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_hooks.c $(filter-out build/pic/dev/obj/main.o,$(PIC_DEV_OBJ)) \
+		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+
+test-hooks: build/pic/dev/test_hooks
+	ASAN_OPTIONS=detect_leaks=0 build/pic/dev/test_hooks
 	build/pic/dev/test_skills
 
 build/pic/dev/test_models: test/pic/test_models.c src/models.c src/models.h src/userdb.c src/sqlar.c src/catalog.c src/catalog.h src/model_catalog.inc $(PIC_DEV_V)
@@ -250,8 +259,8 @@ pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
 # Tests and benchmarks never touch the real ~/.pic: a private HOME, no network catalog.
-test-pic test-pic-run test-sse test-tui test-highlight test-decode test-http test-files test-models test-prompts test-skills test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
-test-pic test-pic-run test-sse test-tui test-highlight test-decode test-http test-files test-models test-prompts test-skills test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
+test-pic test-pic-run test-sse test-tui test-highlight test-decode test-http test-files test-models test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
+test-pic test-pic-run test-sse test-tui test-highlight test-decode test-http test-files test-models test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
 
 # test-pic builds everything and runs every suite in parallel, one job per
 # core by default (JOBS=1 restores the serial order). Each script owns a
@@ -290,7 +299,7 @@ test-pic:
 
 test-provider: run-provider-dev run-provider-rel
 
-test-pic-run: test-sse test-tui test-highlight test-decode test-http test-files test-models test-prompts test-skills $(PIC_RUN_TARGETS)
+test-pic-run: test-sse test-tui test-highlight test-decode test-http test-files test-models test-prompts test-skills test-hooks $(PIC_RUN_TARGETS)
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)

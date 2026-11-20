@@ -831,8 +831,8 @@ static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const pending *
     {
         sqlite3_stmt *q = NULL;
         if (sqlite3_prepare_v2(s->db,
-                               "SELECT count(*) FILTER (WHERE state != 'done'),"
-                               " group_concat(CASE WHEN outcome = 'deny' THEN reason END, char(10))"
+                               "SELECT count(*) FILTER (WHERE state != 'done') + (count(*) > 0 AND count(*) FILTER"
+                               " (WHERE command IS NULL) = 0), group_concat(CASE WHEN outcome = 'deny' THEN reason END, char(10))"
                                " FROM (SELECT * FROM pic_hook_run WHERE event = 'PreToolUse' AND ref = ? ORDER BY id)",
                                -1, &q, NULL) != SQLITE_OK) {
             return sql_fail(s);
@@ -846,7 +846,7 @@ static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const pending *
     }
     if (interrupted) {
         free(reason);
-        reason = strdup("error: a PreToolUse hook was interrupted before it decided; the call was not run");
+        reason = strdup("error: the PreToolUse hooks were interrupted before they decided; the call was not run");
     }
     if (reason) {
         if (pic_begin(s) != 0 ||
@@ -1942,7 +1942,12 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
         /* Commands that arrived since the last wait, before looking for work:
          * a follow-up taken here after the last answer is admitted at once and
          * must be found below, not left for another process. */
+        pic_side_safe = 1;
         pic_side_poll(0);
+        if (pic_side_idle) {
+            pic_side_idle();
+        }
+        pic_side_safe = 0;
         /* The oldest admitted request, the running conversation's first. */
         if (query_int(s,
                       "SELECT id FROM pic_submission WHERE status='admitted' ORDER BY session_id IS NOT"
@@ -2031,7 +2036,7 @@ int pic_dump(pic_store *s) {
         ("SELECT 'hook', id, event || coalesce(' ' || session_id, '') || ' ref=' || coalesce(ref, 0),"
          " 'exit=' || coalesce(exit_code, '-') || ' ms=' || coalesce(duration_ms, 0) || coalesce(' ' || outcome, '')"
          " || coalesce(' entry=' || entry_seq, ''),"
-         " coalesce(command, '(no hook matched)') || coalesce(' error=' || error, '') || coalesce(' reason=' || reason, '')"
+         " coalesce(command, '(end of firing)') || coalesce(' error=' || error, '') || coalesce(' reason=' || reason, '')"
          " || coalesce(' context=' || context, '') FROM pic_hook_run ORDER BY id"),
     };
     for (size_t i = 0; i < sizeof queries / sizeof queries[0]; i++) {

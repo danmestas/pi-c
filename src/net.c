@@ -70,6 +70,8 @@ static uint64_t now_ns(void) { return pic_platform_get()->mono_ns(); }
 
 volatile sig_atomic_t pic_interrupted;
 int pic_side_fd = -1;
+int pic_side_safe;
+void (*pic_side_idle)(void);
 void (*pic_side_ready)(void);
 
 void pic_side_poll(int ms) {

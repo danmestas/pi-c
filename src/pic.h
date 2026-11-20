@@ -159,6 +159,31 @@ typedef struct {
     unsigned mode; /* permission bits, 07777 */
 } pic_file_stat;
 enum { PIC_FILE_WRITABLE = 1 }; /* read: also fail unless it may be written */
+/* A hook command for an executor's spawn: /bin/sh -c COMMAND in CWD, the
+ * INPUT_LEN bytes at INPUT on its stdin, ENV ("NAME=VALUE" strings,
+ * NULL-terminated) added to pic's environment. It runs in a process group
+ * of its own, which is killed at SECONDS, when pic dies, or once
+ * CANCELLED(CTX) returns nonzero (Ctrl-C); once the command returns, what it
+ * left running in the background is its author's. Its stdout and stderr are
+ * kept apart, each up to OUT_CAP bytes. DETACHED: started and left to run,
+ * timeout and all, holding none of pic's files; nothing is kept but that it
+ * started. */
+typedef struct {
+    const char *command, *cwd, *input;
+    size_t input_len;
+    const char *const *env;
+    int seconds, detached;
+    size_t out_cap;
+    int (*cancelled)(void *ctx);
+    void *ctx;
+} pic_spawn_req;
+typedef struct {
+    int started, exited, code, timed_out, cancelled;
+    long ms;
+    char *out, *err; /* malloc'd and NUL-terminated (NULL when nothing came) */
+    size_t out_len, err_len;
+    char why[160];   /* why it did not run to an exit, when it did not */
+} pic_spawn_result;
 typedef struct pic_executor {
     /* Describes name, following symlinks. */
     int (*stat)(void *state, const char *name, pic_file_stat *st);
@@ -178,6 +203,9 @@ typedef struct pic_executor {
      * result is bash's (malloc'd), as pic_tool_run documents. */
     char *(*run)(void *state, const char *cwd, const char *command, int seconds, const pic_tool_hooks *h,
                  int *is_error);
+    /* Runs a hook command (pic_spawn_req); 0, or -1 when it could not
+     * start (res->why). NULL: this executor runs no hooks. */
+    int (*spawn)(void *state, const pic_spawn_req *req, pic_spawn_result *res);
     void *state;
 } pic_executor;
 /* This machine's filesystem and fork/exec, and the one tools use (the host's

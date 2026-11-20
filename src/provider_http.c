@@ -17,6 +17,13 @@
 
 #define HTTP_TRIES 4
 #define IDLE_SECONDS 120     /* a stream may pause while the model thinks */
+
+/* IDLE_SECONDS, or PIC_IDLE_SECONDS when it is a positive number (tests). */
+static int idle_seconds(void) {
+    const char *v = getenv("PIC_IDLE_SECONDS");
+    int n = v ? atoi(v) : 0;
+    return n > 0 ? n : IDLE_SECONDS;
+}
 #define DEADLINE_SECONDS 900 /* one whole request */
 #define ERROR_BODY_CAP 8192
 #define KEY_CAP 512
@@ -156,7 +163,7 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
         k.resp = &resp;
         k.sse = &sse;
         pic_http_resp_init(&resp, on_body, &k);
-        post = pic_http_post(net, url, headers, nheaders, body, strlen(body), &resp, IDLE_SECONDS, DEADLINE_SECONDS,
+        post = pic_http_post(net, url, headers, nheaders, body, strlen(body), &resp, idle_seconds(), DEADLINE_SECONDS,
                              err, errcap);
         pic_fault("after-response");
         if (resp.status == 200) {

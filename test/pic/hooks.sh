@@ -87,6 +87,7 @@ block:*) printf '{"decision":"block","reason":"%s"}\n' "${b#block:}" ;;
 blockonce:*) grep -q '"stop_hook_active":true' "$d/log/$ev.$n.json" || { printf '{"decision":"block","reason":"%s"}\n' "${b#blockonce:}"; } ;;
 sleep) sleep 31.25; touch "$d/slept" ;;
 hold) touch "$d/holding"; sleep 7.123; touch "$d/survived" ;;
+nap) sleep 3; printf '{"hookSpecificOutput":{"hookEventName":"%s","additionalContext":"napped"}}\n' "$ev" ;;
 readdb) tp=$(sed 's/.*"transcript_path":"\([^"]*\)".*/\1/' "$d/log/$ev.$n.json")
     sid=$(sed 's/.*"session_id":"\([^"]*\)".*/\1/' "$d/log/$ev.$n.json")
     sqlite3 "$tp" "SELECT CAST(sqlar_uncompress(line, sz) AS TEXT) FROM picu_pi_session_line WHERE conversation = '$sid' ORDER BY seq DESC LIMIT 1" > "$d/lastline.$ev" 2>&1 ;;
@@ -147,7 +148,7 @@ has "$(hooklog Stop)" '"stop_hook_active":false'
 has "$(hooklog SessionEnd)" '"reason":"other"'
 [ "$(fired PreGlob)$(fired PreWrite)" = 00 ] || fail "a matcher fired for another tool"
 pic dump > "$T/dump"
-[ "$(grep -c '^hook ' "$T/dump")" = 6 ] || fail "dump: hook runs $(grep '^hook ' "$T/dump")"
+[ "$(grep '^hook ' "$T/dump" | grep -vc '(end of firing)')" = 6 ] || fail "dump: hook runs $(grep '^hook ' "$T/dump")"
 grep -q '^hook [0-9]* PreToolUse.* exit=0 ' "$T/dump" || fail "dump: $(grep '^hook ' "$T/dump")"
 pic check > /dev/null || fail "check"
 printf 'PASS: each event fires in order with session_id, cwd, transcript_path, harness, PIC_HOOK and the file_path alias\n'
@@ -246,11 +247,13 @@ rpid=$!
 exec 3> "$T/in"
 i=0; while [ ! -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "rpc: never started"; sleep 0.05; done
 printf '%s\n' '{"id":"f1","type":"follow_up","message":"then this"}' '{"id":"s1","type":"steer","message":"forbidden steer"}' >&3
+# With prompt hooks they are answered at the loop's next step, after the tool.
+sleep 0.3
+touch "$WS/release"
 i=0; until grep -q '"id":"s1"' "$T/ev"; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "rpc: no answer to the steer"; sleep 0.05; done
 grep -q '"id":"f1","type":"response","command":"follow_up","success":true' "$T/ev" || fail "rpc: follow_up: $(grep f1 "$T/ev")"
 grep -q '"id":"s1","type":"response","command":"steer","success":false,"error":"prompt blocked by a UserPromptSubmit hook: no forbidden here"' "$T/ev" ||
     fail "rpc: blocked steer: $(grep s1 "$T/ev")"
-touch "$WS/release"
 exec 3>&-
 wait "$rpid" || fail "rpc: $(cat "$T/everr")"
 f=$(grep -l 'then this' "$T"/log/*.req | head -1)
@@ -260,6 +263,29 @@ grep -q 'forbidden steer' "$T"/log/*.req && fail "rpc: the blocked steer reached
 has "$(hooklog UserPromptSubmit 2)" '"prompt":"then this"'
 pic check > /dev/null || fail "check"
 printf 'PASS: steer and follow_up fire UserPromptSubmit on arrival; a block rejects the command; context goes with the message\n'
+
+# A slow prompt hook for a steer that arrives while a reply streams runs at
+# the loop's next step, not inside the network wait: a 2 s idle limit holds.
+calm
+behave UserPromptSubmit nap
+serve "slow:$S/text.sse:400" "$text"
+rm -f "$T/in"
+mkfifo "$T/in"
+PIC_IDLE_SECONDS=2 "$PIC" --db "$DB" --workspace "$WS" --model fake/m --json --commands ask 'slow one' < "$T/in" > "$T/ev" 2> "$T/everr" &
+rpid=$!
+exec 3> "$T/in"
+i=0; while [ ! -e "$T/log/1.req" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "idle: no request"; sleep 0.05; done
+printf '%s\n' '{"id":"s9","type":"steer","message":"while it streams"}' >&3
+i=0; until grep -q '"id":"s9"' "$T/ev"; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "idle: the steer was never answered"; sleep 0.05; done
+exec 3>&-
+wait "$rpid" || fail "idle: $(cat "$T/everr")"
+pic dump | grep -q '^generation .* failed' && fail "idle: an attempt failed: $(pic dump | grep '^generation .* failed')"
+grep -q 'sent nothing' "$T/ev" "$T/everr" && fail "idle: the stream timed out"
+grep -q '"id":"s9","type":"response","command":"steer","success":true' "$T/ev" || fail "idle: steer: $(grep s9 "$T/ev")"
+f=$(grep -l 'while it streams' "$T"/log/*.req | head -1)
+[ -n "$f" ] || fail "idle: the steer never reached the model"
+has "$f" 'while it streams.*UserPromptSubmit hook additional context: napped'
+printf 'PASS: a slow prompt hook for a steer runs outside the network wait, within its idle limit\n'
 
 calm
 behave PostToolUse 'exit2:post says no'
@@ -466,9 +492,25 @@ if [ "$FAULTS" = yes ]; then
     crash_case deny-decided after-hook-decision 'deny:nope' 1 0
     "$PIC" --db "$T/cj" --workspace "$WS" dump | grep -q '^effect 1 .* skipped .*| nope$' || fail "deny-decided: effect not skipped with the reason"
     crash_case undecided after-hook-run '' 1 0
-    "$PIC" --db "$T/cj" --workspace "$WS" dump | grep -q '^effect 1 .* skipped .*| error: a PreToolUse hook was interrupted' ||
+    "$PIC" --db "$T/cj" --workspace "$WS" dump | grep -q '^effect 1 .* skipped .*| error: the PreToolUse hooks were interrupted' ||
         fail "undecided: $("$PIC" --db "$T/cj" --workspace "$WS" dump | grep '^effect')"
-    printf 'PASS: a crash around a PreToolUse decision never runs its hook again, nor a denied or undecided call\n'
+    # Two PreToolUse hooks, a crash after the first: the firing has no end,
+    # so the call is undecided and does not run; the second hook never runs.
+    calm
+    printf '{"hooks": {"PreToolUse": [{"hooks": [%s, %s]}]}}\n' "$(hk PreToolUse)" "$(hk PreB)" > "$HOME/.pic/hooks.json"
+    rm -f "$WS/ran" "$WS/ledger" "$T/cj" "$T/cj-wal" "$T/cj-shm"
+    "$PIC" --db "$T/cj" --workspace "$WS" submit job 'go' > /dev/null
+    if PIC_CRASH_AT=after-hook-row:1 "$PIC" --db "$T/cj" --workspace "$WS" run --script "$T/crash.script" > /dev/null 2>&1; then
+        fail "between hooks: no crash"
+    fi
+    "$PIC" --db "$T/cj" --workspace "$WS" run --script "$T/crash.script" > /dev/null 2>&1 || fail "between hooks: recovery run"
+    [ "$(fired PreToolUse)$(fired PreB)" = 10 ] || fail "between hooks: runs $(fired PreToolUse) $(fired PreB)"
+    [ ! -e "$WS/ledger" ] || fail "between hooks: the call ran"
+    "$PIC" --db "$T/cj" --workspace "$WS" dump | grep -q '^effect 1 .* skipped .*| error: the PreToolUse hooks were interrupted' ||
+        fail "between hooks: $("$PIC" --db "$T/cj" --workspace "$WS" dump | grep '^effect')"
+    "$PIC" --db "$T/cj" --workspace "$WS" check > /dev/null || fail "between hooks: check"
+    write_hooks
+    printf 'PASS: a crash around a PreToolUse decision, or between two of its hooks, never runs a hook again nor an undecided call\n'
 
     # one_hook EVENT: only that event's hook configured.
     one_hook() { printf '{"hooks": {"%s": [{"hooks": [%s]}]}}\n' "$1" "$(hk "$1")" > "$HOME/.pic/hooks.json"; }

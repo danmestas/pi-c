@@ -18,6 +18,8 @@ static struct {
     size_t len, cap;
     int overlong; /* the line being read is past LINE_CAP */
     char *abort_line; /* an abort answered once its cancel is journaled */
+    char **deferred;  /* lines held for a step of the loop (pic_side_safe) */
+    size_t ndeferred;
 } cmd;
 
 /* Pi's response line: id echoed when the command had one; data (JSON) on
@@ -135,6 +137,25 @@ static void handle(const char *line) {
     sqlite3_finalize(q);
     /* The run's own error message survives a command. */
     (void)snprintf(saved, sizeof saved, "%s", s->err);
+    /* A steer or follow-up whose prompt hooks run (and whatever comes after
+     * it, but an abort) waits for a step of the loop: a hook run inside a
+     * network or tool wait would eat into that wait's idle limit. */
+    if (valid && type && !pic_side_safe && strcmp(type, "abort") != 0 &&
+        (cmd.ndeferred || ((strcmp(type, "steer") == 0 || strcmp(type, "follow_up") == 0) &&
+                           (pic_hooks_has(s->hooks, "UserPromptSubmit") || pic_hooks_has(s->hooks, "SessionStart"))))) {
+        char **grown = realloc(cmd.deferred, (cmd.ndeferred + 1) * sizeof *grown);
+        if (grown && (grown[cmd.ndeferred] = strdup(line)) != NULL) {
+            cmd.deferred = grown;
+            cmd.ndeferred++;
+        } else {
+            cmd.deferred = grown ? grown : cmd.deferred;
+            respond(line, type, 0, NULL, "out of memory");
+        }
+        free(type);
+        free(message);
+        free(mode);
+        return;
+    }
     if (!valid) {
         respond(line, "parse", 0, NULL, "Failed to parse command: not a JSON object");
     } else if (!type) {
@@ -239,6 +260,22 @@ static void ready(void) {
     drain_lines(0);
 }
 
+/* The held lines, in order, now that pic is at a step of its loop. */
+static void flush_deferred(void) {
+    size_t n = cmd.ndeferred;
+    char **lines = cmd.deferred;
+    int safe = pic_side_safe;
+    cmd.deferred = NULL;
+    cmd.ndeferred = 0;
+    pic_side_safe = 1;
+    for (size_t i = 0; i < n; i++) {
+        handle(lines[i]);
+        free(lines[i]);
+    }
+    free(lines);
+    pic_side_safe = safe;
+}
+
 /* Answers an abort waiting for its cancel (or for the run to end). */
 static void settle_abort(pic_store *s) {
     (void)s;
@@ -257,15 +294,18 @@ void pic_commands_start(pic_store *s, int fd, char *(*expand)(void *ctx, const c
     cmd.ctx = ctx;
     pic_side_ready = ready;
     pic_side_fd = fd;
+    pic_side_idle = flush_deferred;
 }
 
 void pic_commands_stop(void) {
     if (cmd.s) {
+        flush_deferred(); /* answered: queued for what follows, or refused */
         settle_abort(cmd.s);
         cmd.s->cancelled = NULL;
     }
     pic_side_fd = -1;
     pic_side_ready = NULL;
+    pic_side_idle = NULL;
     free(cmd.buf);
     memset(&cmd, 0, sizeof cmd);
 }

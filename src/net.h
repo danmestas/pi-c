@@ -11,6 +11,11 @@
 /* Set by pic's SIGINT handler (Ctrl-C): network waits give up with
  * "interrupted" and a running command is aborted. */
 extern volatile sig_atomic_t pic_interrupted;
+/* 1 while pic_run is at a step of its own, between requests and tool calls
+ * (not inside a network or tool wait, whose idle limits a slow command
+ * handler would eat into); pic_side_idle, when set, is called there. */
+extern int pic_side_safe;
+extern void (*pic_side_idle)(void);
 
 /* A second descriptor pic watches whenever it waits (the --commands lines on
  * stdin), and what runs when it is readable; -1 when there is none. Waits
