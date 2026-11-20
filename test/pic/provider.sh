@@ -633,10 +633,8 @@ data: {"type":"message_stop"}
 
 EOS
 cached usage "$T/cw.sse" anthropic/test-model
-if command -v sqlite3 > /dev/null; then
-    u=$(sqlite3 "$DB" 'SELECT usage FROM pic_generation')
-    case "$u" in *'"cache_creation_input_tokens":300'*'"ephemeral_1h_input_tokens":200'*) ;; *) fail "cache usage: 1h writes not kept: $u" ;; esac
-fi
+u=$(sqlite3 "$DB" 'SELECT usage FROM pic_generation')
+case "$u" in *'"cache_creation_input_tokens":300'*'"ephemeral_1h_input_tokens":200'*) ;; *) fail "cache usage: 1h writes not kept: $u" ;; esac
 printf 'PASS: cache: usage keeps cache_creation.ephemeral_1h_input_tokens\n'
 
 # OpenRouter's anthropic/... models take Pi's markers in Chat Completions form.

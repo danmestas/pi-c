@@ -44,12 +44,10 @@ pic submit k1 'write it' > /dev/null
 pic --json run --model anthropic/m --api-url "$URL" > "$T/a.jsonl" 2> "$T/err" || fail "json run: $(cat "$T/err")"
 want="agent_start message_start message_end turn_start message_start message_update message_end tool_execution_start tool_execution_end turn_end turn_start message_start message_update message_update message_end turn_end agent_end "
 [ "$(types "$T/a.jsonl")" = "$want" ] || fail "json: event order: $(types "$T/a.jsonl")"
-# Each line is JSON (checked with the sqlite3 command where there is one).
-if command -v sqlite3 > /dev/null; then
-    while IFS= read -r line; do
-        [ "$(sqlite3 :memory: "SELECT json_valid('$(printf '%s' "$line" | sed "s/'/''/g")')")" = 1 ] || fail "json: invalid line: $line"
-    done < "$T/a.jsonl"
-fi
+# Each line is JSON.
+while IFS= read -r line; do
+    [ "$(sqlite3 :memory: "SELECT json_valid('$(printf '%s' "$line" | sed "s/'/''/g")')")" = 1 ] || fail "json: invalid line: $line"
+done < "$T/a.jsonl"
 grep -q '"assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Write it."}' "$T/a.jsonl" || fail "json: thinking delta"
 grep -q '"type":"tool_execution_start","toolCallId":"[^"]*","toolName":"write","args":{"path":"t.txt","content":"x"}}' "$T/a.jsonl" ||
     fail "json: tool start"

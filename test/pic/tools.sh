@@ -130,12 +130,10 @@ printf 'error=0\n2998\n2999\n\n[2 more lines in file. Use offset=3000 to continu
 "$PIC" --db "$DB" result 3 > "$T/result"
 contains 'bash: missing output id' 'ENOENT: No such file or directory, read '"'"'pic:output/9'"'"
 printf 'PASS: bash: full output journaled when cut\n'
-if command -v sqlite3 > /dev/null 2>&1; then
-    row=$(sqlite3 "$DB" 'SELECT sz, length(data) FROM pic_output')
-    sz=${row%%|*}; stored=${row##*|}
-    [ "$sz" = 13893 ] && [ "$stored" -lt "$sz" ] || fail "bash: output not stored compressed ($row)"
-    printf 'PASS: bash: output stored compressed\n'
-fi
+row=$(sqlite3 "$DB" 'SELECT sz, length(data) FROM pic_output')
+sz=${row%%|*}; stored=${row##*|}
+[ "$sz" = 13893 ] && [ "$stored" -lt "$sz" ] || fail "bash: output not stored compressed ($row)"
+printf 'PASS: bash: output stored compressed\n'
 setup
 start=$(date +%s)
 call bash '{"command":"sleep 30","timeout":1}'

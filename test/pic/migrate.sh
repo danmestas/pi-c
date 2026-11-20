@@ -4,7 +4,6 @@
 # and takes new work. Needs the sqlite3 command to build the fixture.
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
-command -v sqlite3 > /dev/null || { echo "migrate: skipped, no sqlite3 command"; exit 0; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-migrate.XXXXXX")
 # pic keeps user state under HOME: never the real one.
 export HOME="$T/home"

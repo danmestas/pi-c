@@ -284,9 +284,7 @@ TMPDIR="$T/trunc-tmp" pic run --script "$T/trunc.script"
 pic check > /dev/null || fail 'trunc: integrity check'
 pic dump | grep -q '^effect 1 .* bash unknown ' || fail 'trunc: effect not unknown'
 [ -z "$(ls -A "$T/trunc-tmp")" ] || fail "trunc: temp files left: $(ls "$T/trunc-tmp")"
-if command -v sqlite3 > /dev/null 2>&1; then
-    [ "$(sqlite3 "$DB" 'SELECT count(*) FROM pic_output')" = 0 ] || fail 'trunc: output journaled without its result'
-fi
+[ "$(sqlite3 "$DB" 'SELECT count(*) FROM pic_output')" = 0 ] || fail 'trunc: output journaled without its result'
 printf 'PASS: trunc: crash after a truncated exec leaves it unknown and no temp file\n'
 
 # Steering and follow-ups (--commands) are journaled as they arrive and
