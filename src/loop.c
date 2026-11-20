@@ -667,7 +667,7 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
     char *result;
     (void)snprintf(name, sizeof name, "pic:output/%lld", (long long)effect);
     pic_ev_tool_start(s, call_id, tool, input, args->command ? args->command : args->path);
-    result = pic_tool_run(workspace, tool, args, &hooks, &is_error);
+    result = pic_toolset_run(workspace, tool, args, &hooks, &is_error);
     if (!result) {
         free(output.data);
         free(image.data);
@@ -727,7 +727,7 @@ static int admit_next(pic_store *s, sqlite3_int64 from, sqlite3_int64 *next);
 
 typedef struct {
     sqlite3_int64 effect;
-    char *tool, *path, *content, *command, *plan, *call_id;
+    char *tool, *path, *content, *command, *plan, *call_id, *pattern, *glob;
     size_t plan_len, nedits;
     char **old_text, **new_text;
     pic_tool_args args;
@@ -745,6 +745,8 @@ static void pending_free(pending *p) {
     free(p->content);
     free(p->command);
     free(p->call_id);
+    free(p->pattern);
+    free(p->glob);
     free(p->plan);
 }
 
@@ -886,7 +888,11 @@ static int run_pending_effect(pic_store *s, const char *workspace, int exec_seco
             " json_type(f.input,'$.offset') IN ('integer','real'), CAST(json_extract(f.input,'$.offset') AS INTEGER),"
             " json_type(f.input,'$.limit') IN ('integer','real'), CAST(json_extract(f.input,'$.limit') AS INTEGER),"
             " json_type(f.input,'$.timeout') IN ('integer','real'), CAST(json_extract(f.input,'$.timeout') AS INTEGER),"
-            " json_type(f.input)='object', f.call_id"
+            " json_type(f.input)='object', f.call_id,"
+            " CASE json_type(f.input,'$.pattern') WHEN 'text' THEN json_extract(f.input,'$.pattern') END,"
+            " CASE json_type(f.input,'$.glob') WHEN 'text' THEN json_extract(f.input,'$.glob') END,"
+            " json_type(f.input,'$.ignoreCase')='true', json_type(f.input,'$.literal')='true',"
+            " json_type(f.input,'$.context') IN ('integer','real'), CAST(json_extract(f.input,'$.context') AS INTEGER)"
             " FROM pic_effect f JOIN pic_entry e ON e.seq=f.entry_seq"
             " WHERE e.submission_id=? AND f.state='intent' ORDER BY f.entry_seq, f.ordinal LIMIT 1",
             -1, &q, NULL) != SQLITE_OK) {
@@ -915,6 +921,12 @@ static int run_pending_effect(pic_store *s, const char *workspace, int exec_seco
         p.args.has_timeout = sqlite3_column_int(q, 11);
         p.args.timeout = (long)sqlite3_column_int64(q, 12);
         p.call_id = dup_col(q, 14);
+        p.pattern = dup_col(q, 15);
+        p.glob = dup_col(q, 16);
+        p.args.ignore_case = sqlite3_column_int(q, 17);
+        p.args.literal = sqlite3_column_int(q, 18);
+        p.args.has_context = sqlite3_column_int(q, 19);
+        p.args.context = (long)sqlite3_column_int64(q, 20);
         if (!sqlite3_column_int(q, 13)) {
             p.args.bad_input = "Tool input is not a JSON object.";
         }
@@ -932,6 +944,8 @@ static int run_pending_effect(pic_store *s, const char *workspace, int exec_seco
         p.args.path = p.path;
         p.args.content = p.content;
         p.args.command = p.command;
+        p.args.pattern = p.pattern;
+        p.args.glob = p.glob;
         p.args.nedits = p.nedits;
         p.args.old_text = (const char *const *)p.old_text;
         p.args.new_text = (const char *const *)p.new_text;
@@ -1079,7 +1093,7 @@ static int record_reply(pic_store *s, sqlite3_int64 submission, sqlite3_int64 ge
                      " SELECT ?1, row_number() OVER (ORDER BY key) - 1,"
                      " coalesce(json_extract(value,'$.id'),''), coalesce(json_extract(value,'$.name'),''),"
                      " coalesce(json(json_extract(value,'$.arguments')),'null'),"
-                     " coalesce(json_extract(value,'$.name') IN ('read','write','edit'), 0), 'intent'"
+                     " coalesce(json_extract(value,'$.name') IN ('read','write','edit','grep','find','ls'), 0), 'intent'"
                      " FROM json_each(?2) WHERE json_extract(value,'$.type')='toolCall'",
                      "it", entry, r->neutral) != 0) {
             return -1;
@@ -1138,7 +1152,7 @@ static void fingerprint(const char *s, char out[17]) {
  * the project instructions changed since the session last saw them. */
 static int sync_session(pic_store *s, const char *workspace, sqlite3_int64 submission) {
     sqlite3_stmt *q = NULL;
-    char *prompt = NULL, *instructions = pic_project_instructions(workspace), hash[17], seen[17] = "";
+    char *prompt = NULL, *tools_json = NULL, *instructions = pic_project_instructions(workspace), hash[17], seen[17] = "";
     int frozen = 0, rc = 0;
     if (!instructions) {
         (void)snprintf(s->err, sizeof s->err, "cannot read the project instructions");
@@ -1160,10 +1174,11 @@ static int sync_session(pic_store *s, const char *workspace, sqlite3_int64 submi
     sqlite3_finalize(q);
     if (!frozen) {
         prompt = pic_system_prompt(workspace);
-        rc = prompt ? run_stmt(s,
+        tools_json = pic_toolset_schemas();
+        rc = prompt && tools_json ? run_stmt(s,
                                "UPDATE pic_session SET system_prompt = ?, tools = ?, instructions_hash = ?"
                                " WHERE id = (SELECT session_id FROM pic_submission WHERE id = ?)",
-                               "ttti", prompt, pic_tool_schemas, hash, submission)
+                               "ttti", prompt, tools_json, hash, submission)
                     : -1;
     } else if (strcmp(seen, hash) != 0) {
         rc = append_entry(s, submission, "instructions", *instructions ? instructions : "(no project instructions now)") ||
@@ -1171,6 +1186,7 @@ static int sync_session(pic_store *s, const char *workspace, sqlite3_int64 submi
                       "ti", hash, submission);
     }
     free(prompt);
+    free(tools_json);
     free(instructions);
     return rc;
 }

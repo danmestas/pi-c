@@ -133,7 +133,7 @@ static char *build_body(pic_store *s, const state *st, const char *level, const 
     int on = strcmp(level, "off") != 0, off_state = pic_model_thinking_map(&st->model, "off", &off_value);
     if (sqlite3_prepare_v2(
             s->db,
-            "SELECT json_patch(json_object('model',?1,'input',json(?2),'stream',json('true'),'store',json('false'),"
+            "SELECT CASE WHEN json_array_length(?3) = 0 THEN json_remove(b,'$.tools') ELSE b END FROM (SELECT json_patch(json_object('model',?1,'input',json(?2),'stream',json('true'),'store',json('false'),"
             "  'tools',json((SELECT json_group_array(json_object('type','function','name',json_extract(value,'$.name'),"
             "    'description',json_extract(value,'$.description'),'parameters',json(json_extract(value,'$.input_schema'))))"
             "    FROM json_each(?3)))),"
@@ -141,7 +141,7 @@ static char *build_body(pic_store *s, const state *st, const char *level, const 
             "  'prompt_cache_retention',CASE WHEN ?12 THEN '24h' END,"
             "  'include',CASE WHEN ?4 AND (?6 OR ?9 = 'xai') THEN json_array('reasoning.encrypted_content') END,"
             "  'reasoning',CASE WHEN ?4 AND ?6 THEN json_object('effort',?5,'summary','auto')"
-            "    WHEN ?4 AND ?7 != 1 THEN json_object('effort',coalesce(?8,'none')) END))",
+            "    WHEN ?4 AND ?7 != 1 THEN json_object('effort',coalesce(?8,'none')) END)) AS b)",
             -1, &q, NULL) != SQLITE_OK) {
         return NULL;
     }

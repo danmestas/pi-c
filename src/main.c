@@ -368,6 +368,9 @@ static void print_usage(FILE *out) {
           "       pic [options] prune [--dry-run]   drop the bytes of images no request sends any more (compacted\n"
           "           away) or older than imageRetentionDays (setting, default 30, 0 never); also at open, hourly\n"
           "options: --workspace DIR  --db PATH  --model MODEL  --exec-timeout SECONDS (bash default, 600)\n"
+          "         --tools, -t LIST (comma list of read, bash, edit, write, grep, find, ls: only these; * patterns; or only\n"
+          "           +name/-name entries to change the default four)  --exclude-tools, -xt LIST  --no-tools, -nt\n"
+          "           --no-builtin-tools, -nbt  (setting defaultTools: a comma list, same entries; default read,bash,edit,write)\n"
           "         --tui-mode MODE (the terminal interface: fullscreen, the default, or regular; setting tuiMode)\n"
           "         --thinking LEVEL (off, minimal, low, medium, high, xhigh, max; the model's supported ones;\n"
           "           default: settings thinkingLevel:MODEL / defaultThinkingLevel, else medium)\n"
@@ -1340,6 +1343,18 @@ usage_err:
     return -1;
 }
 
+/* Pi's tool selection options: --no-tools (-nt) 1, --no-builtin-tools (-nbt) 2 take no value;
+ * --tools (-t) 1 and --exclude-tools (-xt) 2 take a comma list. */
+static int tool_switch(const char *a) {
+    return strcmp(a, "--no-tools") == 0 || strcmp(a, "-nt") == 0 ? 1
+           : strcmp(a, "--no-builtin-tools") == 0 || strcmp(a, "-nbt") == 0 ? 2
+                                                                             : 0;
+}
+
+static int tool_option(const char *a) {
+    return strcmp(a, "--tools") == 0 || strcmp(a, "-t") == 0 ? 1 : strcmp(a, "--exclude-tools") == 0 || strcmp(a, "-xt") == 0 ? 2 : 0;
+}
+
 int main(int argc, char **argv) {
     const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL;
     char cwd[PATH_MAX], db_path[PATH_MAX], claude_cwd[PATH_MAX];
@@ -1351,6 +1366,8 @@ int main(int argc, char **argv) {
     const char *system_replace = NULL, *system_append[PIC_SYSTEM_APPEND_MAX];
     size_t system_nappend = 0;
     char *print_argv[] = {"ask", NULL};
+    const char *tools_opt = NULL, *exclude_opt = NULL;
+    int no_tools_opt = 0, no_builtin_opt = 0;
     /* A reader that goes away (a closed pipe) does not stop a run. */
     (void)signal(SIGPIPE, SIG_IGN);
     { /* the terminal's token for its children: theirs alone, not their tools' */
@@ -1368,12 +1385,19 @@ int main(int argc, char **argv) {
         }
     }
     while (i < argc && (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 ||
-                        strcmp(argv[i], "--commands") == 0)) {
-        *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &commands) = 1;
+                        strcmp(argv[i], "--commands") == 0 || tool_switch(argv[i]))) {
+        if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 || strcmp(argv[i], "--commands") == 0) {
+            *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &commands) = 1;
+        } else if (tool_switch(argv[i]) == 1) {
+            no_tools_opt = 1;
+        } else {
+            no_builtin_opt = 1;
+        }
         i++;
     }
-    while (i < argc && (strcmp(argv[i], "-p") == 0 || strncmp(argv[i], "--", 2) == 0) &&
-           (i + 1 < argc || strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--print") == 0 || strcmp(argv[i], "--") == 0)) {
+    while (i < argc && (strcmp(argv[i], "-p") == 0 || strncmp(argv[i], "--", 2) == 0 || tool_option(argv[i]) || tool_switch(argv[i])) &&
+           (i + 1 < argc || strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--print") == 0 || strcmp(argv[i], "--") == 0 ||
+            tool_switch(argv[i]))) {
         if (strcmp(argv[i], "--") == 0) { /* what follows is messages and files, whatever it looks like */
             i++;
             dashdash = 1;
@@ -1392,6 +1416,21 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 || strcmp(argv[i], "--commands") == 0) {
             *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &commands) = 1;
             i++;
+            continue;
+        }
+        if (tool_switch(argv[i])) {
+            *(tool_switch(argv[i]) == 1 ? &no_tools_opt : &no_builtin_opt) = 1;
+            i++;
+            continue;
+        }
+        if (tool_option(argv[i]) == 1) {
+            tools_opt = argv[i + 1];
+            i += 2;
+            continue;
+        }
+        if (tool_option(argv[i]) == 2) {
+            exclude_opt = argv[i + 1];
+            i += 2;
             continue;
         }
         if (strcmp(argv[i], "--db") == 0) {
@@ -1480,6 +1519,15 @@ int main(int argc, char **argv) {
     pic_system_prompt_args(system_replace, system_append, system_nappend);
     if (bench_options() != 0) {
         return 2;
+    }
+    { /* Pi's tool selection: --tools, --exclude-tools, --no-tools, --no-builtin-tools, the defaultTools setting */
+        char *saved = setting("defaultTools"), err[256];
+        int bad = pic_toolset_configure(tools_opt, exclude_opt, no_tools_opt, no_builtin_opt, saved, err, sizeof err);
+        free(saved);
+        if (bad) {
+            fprintf(stderr, "pic: %s\n", err);
+            return 2;
+        }
     }
     if (commands && (!json_events || i >= argc || (strcmp(argv[i], "ask") != 0 && strcmp(argv[i], "run") != 0))) {
         fputs("pic: --commands takes Pi's command lines on stdin for ask or run, with --json\n", stderr);

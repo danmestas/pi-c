@@ -179,6 +179,9 @@ typedef struct {
     size_t nedits;
     const char *const *old_text, *const *new_text;
     const char *bad_input;
+    const char *pattern, *glob; /* grep, find */
+    int ignore_case, literal, has_context;
+    long context;
 } pic_tool_args;
 /* Where tools act: the files read, write and edit touch, and the commands
  * bash runs. The file half has the shape of libfossil's fsl_ckout_fs (an
@@ -266,8 +269,25 @@ void pic_executor_set(const pic_executor *e);
 int pic_tool_replay_safe(const char *tool);
 char *pic_tool_run(const char *workspace, const char *tool, const pic_tool_args *args, const pic_tool_hooks *hooks,
                    int *is_error);
-/* The tool definitions sent to providers, as a JSON array. */
+/* The tool definitions sent to providers, as a JSON array (Pi's default four),
+ * and each of the four alone. */
 extern const char pic_tool_schemas[];
+extern const char pic_tool_schema_read[], pic_tool_schema_bash[], pic_tool_schema_edit[], pic_tool_schema_write[];
+/* "ENOENT" and the like for an errno, as Node names them in its messages. */
+const char *pic_errno_name(int e);
+
+/* The tools in play (search.c): Pi's four by default; --tools, --exclude-tools,
+ * --no-tools, --no-builtin-tools and the defaultTools setting (SAVED, a comma
+ * list, or NULL) change them. Configure once before the first run; 0, or -1
+ * with ERR set. pic_toolset_run is pic_tool_run for the tools in play plus
+ * grep, find and ls; a tool not in play is "Tool X not found". */
+int pic_toolset_configure(const char *tools, const char *exclude, int no_tools, int no_builtin, const char *saved,
+                          char *err, size_t errcap);
+int pic_toolset_on(const char *name);
+size_t pic_toolset_names(const char **out, size_t cap); /* in declaration order */
+char *pic_toolset_schemas(void);                        /* malloc'd JSON array */
+char *pic_toolset_run(const char *workspace, const char *tool, const pic_tool_args *args, const pic_tool_hooks *hooks,
+                      int *is_error);
 
 /* Loop. */
 /* SESSION: NULL starts a new session, "latest" continues the most recent,
