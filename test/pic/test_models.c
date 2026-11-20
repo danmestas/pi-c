@@ -1,6 +1,7 @@
 /* Model registry tests: built-in providers, provider/model resolution, Pi's
  * compat detection, and a user models file (via PIC_MODELS_FILE). */
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -118,6 +119,78 @@ int main(void) {
         assert(strcmp(pic_model_thinking_clamp(&m, "xhigh"), "max") == 0);
         m = resolve("openai/not-a-reasoner");
         assert(pic_model_thinking_levels(&m, lv) == 1 && strcmp(pic_model_thinking_clamp(&m, "high"), "off") == 0);
+    }
+    /* Pi's calculateCost: catalog prices, request-wide tiers, 1h cache writes. */
+    {
+        pic_cost c;
+        pic_tokens t = {0, 0, 0, 0, 0, 0};
+        char *priced;
+        setenv("PIC_MODELS_FILE", "/nonexistent/models.json", 1);
+        m = resolve("anthropic/claude-opus-4-8"); /* input 5, output 25, cacheRead 0.5, cacheWrite 6.25 per Mtok */
+        assert(m.price.base.input == 5 && m.price.base.output == 25 && m.price.base.cache_read == 0.5 &&
+               m.price.base.cache_write == 6.25);
+        /* Pi's anthropic-cache-write-1h-cost test: 100 input, 1M cache writes, 5 output. */
+        t.input = 100;
+        t.output = 5;
+        t.cache_write = 1000000;
+        pic_cost_calc(&m.price, &t, &c);
+        assert(fabs(c.cache_write - 6.25) < 1e-9 && fabs(c.input - 0.0005) < 1e-12 && fabs(c.output - 0.000125) < 1e-12);
+        t.cache_write_1h = 1000000; /* 2x input: 10 */
+        pic_cost_calc(&m.price, &t, &c);
+        assert(fabs(c.cache_write - 10) < 1e-9 && fabs(c.total - (c.input + c.output + c.cache_read + c.cache_write)) < 1e-12);
+        /* Tiers: the highest threshold the request's input exceeds replaces every rate. */
+        write_file(path, "{\"providers\":{\"local\":{\"baseUrl\":\"http://x\",\"api\":\"openai-completions\",\"apiKey\":\"k\","
+                         "\"models\":[{\"id\":\"t\",\"cost\":{\"input\":1,\"output\":2,\"cacheRead\":0.1,\"cacheWrite\":0.5,"
+                         "\"tiers\":[{\"inputTokensAbove\":200000,\"input\":4,\"output\":18,\"cacheRead\":0.4,\"cacheWrite\":2},"
+                         "{\"inputTokensAbove\":100000,\"input\":2,\"output\":9,\"cacheRead\":0.2,\"cacheWrite\":1}]}}]}}}");
+        setenv("PIC_MODELS_FILE", path, 1);
+        m = resolve("local/t");
+        assert(m.price.ntiers == 2);
+        memset(&t, 0, sizeof t);
+        t.input = 100000; /* not above 100000: base */
+        t.output = 1000000;
+        pic_cost_calc(&m.price, &t, &c);
+        assert(fabs(c.output - 2) < 1e-9 && fabs(c.input - 0.1) < 1e-9);
+        t.input = 50000;
+        t.cache_read = 60000; /* 110000 in all: the 100000 tier */
+        pic_cost_calc(&m.price, &t, &c);
+        assert(fabs(c.output - 9) < 1e-9 && fabs(c.input - 0.1) < 1e-9 && fabs(c.cache_read - 0.012) < 1e-9);
+        t.input = 250000; /* the 200000 tier, though 100000 matches too */
+        t.cache_read = 0;
+        pic_cost_calc(&m.price, &t, &c);
+        assert(fabs(c.output - 18) < 1e-9 && fabs(c.input - 1) < 1e-9);
+        /* Raw usage by wire API: openai-completions input excludes cached tokens. */
+        write_file(path, "{\"providers\":{\"local\":{\"baseUrl\":\"http://x\",\"api\":\"openai-completions\",\"apiKey\":\"k\","
+                         "\"models\":[{\"id\":\"c\",\"cost\":{\"input\":1,\"output\":2,\"cacheRead\":0.5,\"cacheWrite\":0}}]}}}");
+        m = resolve("local/c");
+        assert(pic_usage_cost(&m, "{\"prompt_tokens\":1000000,\"completion_tokens\":500000,"
+                                  "\"prompt_tokens_details\":{\"cached_tokens\":400000}}", &c, NULL) == 0);
+        {
+            pic_tokens k;
+            pic_cost c2;
+            assert(pic_usage_cost(&m, "{\"prompt_tokens\":1000000,\"completion_tokens\":500000,"
+                                      "\"prompt_tokens_details\":{\"cached_tokens\":400000,\"cache_write_tokens\":100000}}", &c2, &k) == 0);
+            assert(k.input == 500000 && k.cache_read == 400000 && k.cache_write == 100000 && k.output == 500000 &&
+                   k.total == 1500000);
+        }
+        assert(fabs(c.input - 0.6) < 1e-9 && fabs(c.output - 1) < 1e-9 && fabs(c.cache_read - 0.2) < 1e-9 &&
+               fabs(c.total - 1.8) < 1e-9);
+        priced = pic_usage_priced(&m, "{\"prompt_tokens\":1000000,\"completion_tokens\":0}");
+        assert(priced && strstr(priced, "\"pic_cost\":{\"input\":1,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":1}"));
+        assert(strstr(priced, "\"pic_tokens\":{\"input\":1000000,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":1000000}"));
+        free(priced);
+        /* OpenRouter's billed cost replaces the total only when its accounting says so. */
+        m = resolve("openrouter/some/model");
+        m.price.base.input = 1;
+        assert(pic_usage_cost(&m, "{\"prompt_tokens\":1000000,\"completion_tokens\":0,\"cost\":0.25,\"is_byok\":false}", &c, NULL) == 0);
+        assert(c.total == 0.25 && c.total_from_provider && fabs(c.input - 1) < 1e-9);
+        assert(pic_usage_cost(&m, "{\"prompt_tokens\":1000000,\"cost\":0.25,\"is_byok\":true,"
+                                  "\"cost_details\":{\"upstream_inference_cost\":null,\"upstream_inference_prompt_cost\":0.5,"
+                                  "\"upstream_inference_completions_cost\":0.25}}", &c, NULL) == 0);
+        assert(fabs(c.total - 1) < 1e-9 && c.total_from_provider);
+        assert(pic_usage_cost(&m, "{\"prompt_tokens\":1000000,\"cost\":-1,\"is_byok\":false}", &c, NULL) == 0);
+        assert(!c.total_from_provider && fabs(c.total - 1) < 1e-9);
+        remove(path);
     }
     puts("models: all cases pass");
     return 0;

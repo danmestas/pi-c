@@ -262,6 +262,8 @@ test-pic: test-sse test-tui test-decode test-http test-files test-models test-pr
 	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/export_pi.sh
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/catalog.sh
 	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/catalog.sh
+	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/cost.sh
+	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/cost.sh
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/slash.sh
 	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/slash.sh
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/prompts.sh

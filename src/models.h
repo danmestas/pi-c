@@ -34,6 +34,33 @@ typedef struct {
     char value[PIC_THINKING_LEVELS][24];
 } pic_thinking_map;
 
+/* Pi's ModelCost: USD per million tokens, with request-wide tiers that
+ * replace the rates when the request's input exceeds a threshold. */
+typedef struct {
+    double input, output, cache_read, cache_write;
+} pic_rates;
+#define PIC_COST_TIERS 8
+typedef struct {
+    pic_rates base;
+    int ntiers;
+    struct {
+        double above; /* inputTokensAbove */
+        pic_rates rates;
+    } tier[PIC_COST_TIERS];
+} pic_price;
+
+/* A request's usage as Pi's calculateCost takes it: input excludes cached tokens. */
+typedef struct {
+    double input, output, cache_read, cache_write, cache_write_1h;
+    double total; /* Pi's totalTokens (filled by pic_usage_cost) */
+} pic_tokens;
+
+/* A request's cost in USD; total is the provider's billed cost when reported. */
+typedef struct {
+    double input, output, cache_read, cache_write, total;
+    int total_from_provider;
+} pic_cost;
+
 typedef struct {
     char provider[64];
     char id[192];       /* the model id sent on the wire */
@@ -47,7 +74,23 @@ typedef struct {
     long context_window, max_tokens;
     pic_compat compat;
     pic_thinking_map thinking_map;
+    pic_price price;
 } pic_model;
+
+/* Pi's calculateCost (packages/ai/src/models.ts): the rates of the highest
+ * tier whose threshold the request's input (input + cache read + cache write)
+ * exceeds, else the base rates; 1h cache writes cost twice the input rate. */
+void pic_cost_calc(const pic_price *price, const pic_tokens *t, pic_cost *out);
+/* Pi's usage normalisation for the model's wire API from a provider's raw
+ * usage object, then pic_cost_calc; for OpenRouter models the billed cost
+ * replaces the total as Pi's applyOpenRouterReportedCost does. 0, or -1. */
+int pic_usage_cost(const pic_model *m, const char *raw_usage, pic_cost *out, pic_tokens *tokens);
+/* RAW_USAGE with a "pic_cost" object ({input,output,cacheRead,cacheWrite,
+ * total}) and a "pic_tokens" object ({input,output,cacheRead,cacheWrite,
+ * totalTokens}, Pi's normalised usage) added (malloc'd), or NULL. */
+char *pic_usage_priced(const pic_model *m, const char *raw_usage);
+/* The cost as a Pi usage.cost JSON object, into out. */
+void pic_cost_json(const pic_cost *c, char *out, size_t cap);
 
 /* Pi's getSupportedThinkingLevels: the level names (into out, lowest first)
  * MODEL takes, and how many. Models without reasoning take only "off"; xhigh

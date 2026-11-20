@@ -163,6 +163,8 @@ static int models_command(int argc, char **argv) {
                            " 'id', json_extract(?1, '$.id'), 'name', coalesce(json_extract(?1, '$.name'), json_extract(?1, '$.id')),"
                            " 'contextWindow', json_extract(?1, '$.contextWindow'),"
                            " 'reasoning', json(iif(json_extract(?1, '$.reasoning'), 'true', 'false')), 'thinkingLevels', json(?4),"
+                           " 'cost', json(coalesce(json_extract(?1, '$.cost'),"
+                           "   '{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0}')),"
                            " 'available', json(iif(?3, 'true', 'false'))),"
                            " printf('%-48s %s', ?2 || '/' || json_extract(?1, '$.id'),"
                            "   coalesce(json_extract(?1, '$.name'), '') || CASE WHEN ?3 THEN '' ELSE '  (no key)' END)",
