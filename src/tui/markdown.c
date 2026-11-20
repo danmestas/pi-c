@@ -9,6 +9,7 @@
  * The spacing rules, markers and table layout follow Pi's markdown.ts. */
 #include "tui/markdown.h"
 #include "tui/highlight.h"
+#include "tui/view.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -1462,9 +1463,10 @@ int tui_markdown_line(const char *line, size_t len, int *fence, size_t cols, con
 }
 
 int tui_user_message_lines(const char *text, size_t cols, int links, tui_lines *out) {
-    const char *cterm = getenv("COLORTERM");
-    const char *bg = cterm && (strstr(cterm, "truecolor") || strstr(cterm, "24bit")) ? ESC "[48;2;33;39;85m" : ESC "[48;5;17m";
-    tui_md_opts o = {bg, links, 1};
+    const char *bg = tui_color_user_bg();
+    char base[64];
+    tui_md_opts o = {base, links, 1};
+    (void)snprintf(base, sizeof base, "%s%s", bg, tui_color_user_fg());
     tui_lines tmp = {NULL, 0, 0};
     size_t inner = cols > 2 ? cols - 2 : 1;
     int rc = tui_markdown(text, strlen(text), inner, &o, &tmp);
@@ -1480,10 +1482,10 @@ int tui_user_message_lines(const char *text, size_t cols, int links, tui_lines *
     for (size_t i = 0; rc == 0 && i < tmp.n; i++) {
         size_t w = tui_width(tmp.lines[i], strlen(tmp.lines[i]));
         sb line = {0};
-        sb_puts(&line, bg);
+        sb_puts(&line, base);
         sb_puts(&line, " ");
         sb_puts(&line, tmp.lines[i]);
-        sb_puts(&line, bg);
+        sb_puts(&line, base);
         for (size_t q = w; q < inner; q++) {
             sb_puts(&line, " ");
         }
