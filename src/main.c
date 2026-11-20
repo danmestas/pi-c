@@ -1,6 +1,7 @@
 /* pic command line: ask for work, run it durably, inspect the journal. */
 #include <errno.h>
 #include <signal.h>
+#include <stdint.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,6 +9,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "commands.h"
+#include "input.h"
 #include "net.h"
 #include "catalog.h"
 #include "userdb.h"
@@ -27,6 +30,8 @@ static const char *thinking_opt;
 /* --json: Pi-style events on stdout; --stream: stream reply text even when
  * stdout is not a terminal. */
 static int json_events, force_stream;
+/* --commands: Pi's RPC command lines on stdin steer ask and run (with --json). */
+static int commands;
 /* The line mode: ask prints the conversation it joined only when it changes. */
 static int quiet;
 static char last_session[64]; /* the line mode's conversation, set by ask */
@@ -35,7 +40,7 @@ static pic_events events;
 /* Ctrl-C: the first cancels the running request (pic_run settles it in the
  * journal), a second exits at once and the journal recovers on the next run. */
 static void on_interrupt(int sig) {
-    if (pic_interrupted) {
+    if (pic_interrupted == 1) { /* 2 is an abort command's: this is still the first Ctrl-C */
         (void)signal(sig, SIG_DFL);
         (void)raise(sig);
     }
@@ -158,6 +163,8 @@ static int models_command(int argc, char **argv) {
                            " 'id', json_extract(?1, '$.id'), 'name', coalesce(json_extract(?1, '$.name'), json_extract(?1, '$.id')),"
                            " 'contextWindow', json_extract(?1, '$.contextWindow'),"
                            " 'reasoning', json(iif(json_extract(?1, '$.reasoning'), 'true', 'false')), 'thinkingLevels', json(?4),"
+                           " 'cost', json(coalesce(json_extract(?1, '$.cost'),"
+                           "   '{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0}')),"
                            " 'available', json(iif(?3, 'true', 'false'))),"
                            " printf('%-48s %s', ?2 || '/' || json_extract(?1, '$.id'),"
                            "   coalesce(json_extract(?1, '$.name'), '') || CASE WHEN ?3 THEN '' ELSE '  (no key)' END)",
@@ -194,9 +201,10 @@ static void self_path(const char *argv0, char *out, size_t cap) {
 }
 
 static void print_usage(FILE *out) {
-    fputs("usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask [-c | --session ID] TEXT\n"
+    fputs("usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask [-c | --session ID] [--image PATH]... TEXT\n"
           "           run TEXT in the workspace (default: the current directory) and print the answer;\n"
           "           a new session, or -c to continue the latest, --session to continue that one;\n"
+          "           --image attaches an image file (png, jpeg, gif, webp) after the text\n"
           "           the journal defaults to WORKSPACE/.pic/journal.sqlite\n"
           "       pic [options] [tui [-c | --session ID]]   the terminal interface (plain pic in a terminal);\n"
           "           -c continues the latest conversation (the first in pic sessions), --session that one\n"
@@ -223,11 +231,17 @@ static void print_usage(FILE *out) {
           "       pic [options] run --script FILE\n"
           "       pic [options] run --provider anthropic [--api-url URL]\n"
           "       pic [options] dump | check | result CALL_ID\n"
+          "       pic [options] prune [--dry-run]   drop the bytes of images no request sends any more (compacted\n"
+          "           away) or older than imageRetentionDays (setting, default 30, 0 never); also at open, hourly\n"
           "options: --workspace DIR  --db PATH  --model MODEL  --exec-timeout SECONDS (bash default, 600)\n"
           "         --thinking LEVEL (off, minimal, low, medium, high, xhigh, max; the model's supported ones;\n"
           "           default: settings thinkingLevel:MODEL / defaultThinkingLevel, else medium)\n"
           "         --json (events on stdout, as Pi's JSON mode)  --stream (stream the reply even when piped)\n"
-          "         --context-window TOKENS (compact past this minus 16384; default: the model's, 0 never)\n",
+          "         --context-window TOKENS (compact past this minus 16384; default: the model's, 0 never)\n"
+          "         --commands (with --json, for ask and run: Pi's RPC command lines on stdin steer the running\n"
+          "           request: steer, follow_up, clear_queue, abort, set_steering_mode, set_follow_up_mode;\n"
+          "           each is journaled as it arrives. While a request runs its process owns the journal, so\n"
+          "           this is the only way to steer it: there is no separate steer command)\n",
           out);
 }
 
@@ -410,9 +424,46 @@ static int model_provider(pic_provider *p, const char *name, const char *url, co
     return pic_provider_for_model(p, &m, level, url, workspace, err, errcap);
 }
 
+/* What TEXT expands to: a skill (/skill:name ARGS) or a prompt template
+ * (/name ARGS), or NULL. For steering and follow-ups, where a skill that
+ * has gone simply leaves the text as typed. */
+static char *expand_template(void *workspace, const char *text) {
+    pic_prompts templates;
+    char *expanded = NULL;
+    if (strncmp(text, "/skill:", 7) == 0) {
+        pic_skills skills;
+        char err[256];
+        if (load_skills(&skills, workspace, NULL) == 0) {
+            if (pic_skills_expand(&skills, text, &expanded, err, sizeof err) < 0) {
+                expanded = NULL;
+            }
+            pic_skills_free(&skills);
+        }
+        return expanded;
+    }
+    if (text[0] == '/' && load_prompts(&templates, workspace) == 0) {
+        expanded = pic_prompts_expand(&templates, text);
+        pic_prompts_free(&templates);
+    }
+    return expanded;
+}
+
+/* pic_run, reading --commands from stdin meanwhile when asked to. */
+static int run_with_commands(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds) {
+    int rc;
+    if (commands) {
+        pic_commands_start(s, STDIN_FILENO, expand_template, (void *)(uintptr_t)workspace);
+    }
+    rc = pic_run(s, workspace, provider, exec_seconds);
+    if (commands) {
+        pic_commands_stop();
+    }
+    return rc;
+}
+
 /* submit under a fresh key, run with the model's provider, print the answer. */
 static int ask(pic_store *s, const char *workspace, const char *model, const char *url, int exec_seconds,
-               const char *session, const char *text) {
+               const char *session, const char *text, pic_image *images, size_t nimages) {
     char key[64], joined[64] = "";
     pic_provider provider;
     char *expanded = NULL;
@@ -431,17 +482,28 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
         if (found < 0) {
             return -1;
         }
-    } else if (text[0] == '/') { /* a prompt template: submit what it expands to */
-        pic_prompts templates;
-        if (load_prompts(&templates, workspace) == 0) {
-            expanded = pic_prompts_expand(&templates, text);
-            pic_prompts_free(&templates);
-        }
+    } else {
+        expanded = expand_template((void *)(uintptr_t)workspace, text); /* a prompt template */
     }
-    rc = pic_submit(s, key, expanded ? expanded : text, session, &duplicate, joined, sizeof joined);
+    { /* images that cannot go inline become notes after the text, as Pi's */
+        char *with_notes = pic_image_prepare(expanded ? expanded : text, images, &nimages, s->err, sizeof s->err);
+        rc = with_notes ? pic_submit_images(s, key, with_notes, images, nimages, session, &duplicate, joined, sizeof joined)
+                        : -1;
+        free(with_notes);
+    }
     free(expanded);
     if (rc != 0) {
         return -1;
+    }
+    { /* this request runs first, and commands steer it, whatever else the journal holds */
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(s->db, "SELECT id FROM pic_submission WHERE request_key = ?", -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                s->running = sqlite3_column_int64(q, 0);
+            }
+        }
+        sqlite3_finalize(q);
     }
     if (!quiet) {
         fprintf(stderr, "pic: session %s, request %s (pic cancel %s to stop it)\n", joined, key, key);
@@ -461,7 +523,7 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
         provider.context_window = context_window;
     }
     catch_interrupt();
-    rc = pic_run(s, workspace, &provider, exec_seconds);
+    rc = run_with_commands(s, workspace, &provider, exec_seconds);
     provider.free(&provider);
     /* The conversation as a Pi session file, for ctx (PIC_PI_EXPORT=0: off). */
     {
@@ -479,6 +541,57 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
         puts(answer && *answer ? answer : "(no text in the answer)");
         free(answer);
     }
+    return rc;
+}
+
+/* ask [-c | --session ID] [--image PATH]... TEXT: each image read through
+ * the input reader and sniffed as Pi's read does. 2 for a usage error. */
+static int ask_command(pic_store *s, const char *workspace, const char *model, int exec_seconds, int argc, char **argv) {
+    const char *session = NULL;
+    pic_image *images = NULL;
+    char **bytes = NULL;
+    size_t n = 0;
+    int rc = -1, i;
+    if (argc < 1 || !(images = calloc((size_t)argc, sizeof *images)) || !(bytes = calloc((size_t)argc, sizeof *bytes))) {
+        free(images);
+        return argc < 1 ? 2 : -1;
+    }
+    for (i = 0; i < argc - 1; i++) {
+        if (strcmp(argv[i], "-c") == 0 && !session) {
+            session = "latest";
+        } else if (strcmp(argv[i], "--session") == 0 && !session && i + 2 < argc) {
+            session = argv[++i];
+        } else if (strcmp(argv[i], "--image") == 0 && i + 2 < argc) {
+            const char *path = argv[++i];
+            size_t len = 0;
+            if (!(bytes[n] = pic_input_read(path, 256u << 20, 0, &len, NULL))) {
+                (void)snprintf(s->err, sizeof s->err, "cannot read image %s: %s", path, strerror(errno));
+                goto done;
+            }
+            images[n].data = (const unsigned char *)bytes[n];
+            images[n].len = len;
+            images[n].mime = NULL; /* whatever the data is */
+            n++;
+            {
+                char why[160];
+                int bad = pic_image_check(&images[n - 1], NULL, why, sizeof why);
+                if (bad != PIC_IMAGE_OK && bad != PIC_IMAGE_UNSUPPORTED) {
+                    (void)snprintf(s->err, sizeof s->err, "image %s: %s", path, why);
+                    goto done;
+                }
+            }
+        } else {
+            rc = 2;
+            goto done;
+        }
+    }
+    rc = ask(s, workspace, model, NULL, exec_seconds, session, argv[argc - 1], images, n);
+done:
+    for (size_t k = 0; k < n; k++) {
+        free(bytes[k]);
+    }
+    free(bytes);
+    free(images);
     return rc;
 }
 
@@ -638,7 +751,7 @@ static int repl(const char *db, const char *workspace, const char *model, int ex
         }
         if (!arg) {
             last_session[0] = '\0';
-            rc = ask(&s, workspace, modelbuf, NULL, exec_seconds, current[0] ? current : NULL, in);
+            rc = ask(&s, workspace, modelbuf, NULL, exec_seconds, current[0] ? current : NULL, in, NULL, 0);
             if (last_session[0] && strcmp(last_session, current) != 0) {
                 (void)snprintf(current, sizeof current, "%s", last_session);
             }
@@ -675,7 +788,7 @@ static int repl(const char *db, const char *workspace, const char *model, int ex
             if (line) { /* a prompt template: the model gets what it expands to */
                 (void)snprintf(line, cap, "%s %s", cmd, arg);
                 last_session[0] = '\0';
-                rc = ask(&s, workspace, modelbuf, NULL, exec_seconds, current[0] ? current : NULL, line);
+                rc = ask(&s, workspace, modelbuf, NULL, exec_seconds, current[0] ? current : NULL, line, NULL, 0);
                 if (last_session[0] && strcmp(last_session, current) != 0) {
                     (void)snprintf(current, sizeof current, "%s", last_session);
                 }
@@ -719,13 +832,14 @@ int main(int argc, char **argv) {
             break;
         }
     }
-    while (i < argc && (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0)) {
-        *(strcmp(argv[i], "--json") == 0 ? &json_events : &force_stream) = 1;
+    while (i < argc && (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 ||
+                        strcmp(argv[i], "--commands") == 0)) {
+        *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &commands) = 1;
         i++;
     }
     while (i + 1 < argc && strncmp(argv[i], "--", 2) == 0) {
-        if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0) {
-            *(strcmp(argv[i], "--json") == 0 ? &json_events : &force_stream) = 1;
+        if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 || strcmp(argv[i], "--commands") == 0) {
+            *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &commands) = 1;
             i++;
             continue;
         }
@@ -767,6 +881,10 @@ int main(int argc, char **argv) {
      * before anything is opened: a typo must not create a journal here. */
     if (i < argc && argv[i][0] == '-') {
         fprintf(stderr, "pic: unknown option %s\n", argv[i]);
+        return usage();
+    }
+    if (commands && (!json_events || i >= argc || (strcmp(argv[i], "ask") != 0 && strcmp(argv[i], "run") != 0))) {
+        fputs("pic: --commands takes Pi's command lines on stdin for ask or run, with --json\n", stderr);
         return usage();
     }
     /* The model: --model, else the default saved with pic models --default (or
@@ -874,12 +992,12 @@ int main(int argc, char **argv) {
         char real[PATH_MAX];
         (void)pic_workspace_touch(realpath(workspace, real) ? real : workspace, db);
     }
-    if (strcmp(argv[i], "ask") == 0 && argc - i == 2) {
-        rc = ask(&s, workspace, model, NULL, exec_seconds, NULL, argv[i + 1]);
-    } else if (strcmp(argv[i], "ask") == 0 && argc - i == 3 && strcmp(argv[i + 1], "-c") == 0) {
-        rc = ask(&s, workspace, model, NULL, exec_seconds, "latest", argv[i + 2]);
-    } else if (strcmp(argv[i], "ask") == 0 && argc - i == 4 && strcmp(argv[i + 1], "--session") == 0) {
-        rc = ask(&s, workspace, model, NULL, exec_seconds, argv[i + 2], argv[i + 3]);
+    if (strcmp(argv[i], "ask") == 0) {
+        rc = ask_command(&s, workspace, model, exec_seconds, argc - i - 1, argv + i + 1);
+        if (rc == 2) {
+            pic_close(&s);
+            return usage();
+        }
     } else if (strcmp(argv[i], "submit") == 0 && (argc - i == 3 || (argc - i == 5 && strcmp(argv[i + 3], "--session") == 0))) {
         int duplicate = 0;
         char joined[64];
@@ -995,7 +1113,7 @@ int main(int argc, char **argv) {
                 s.events = &events;
             }
             catch_interrupt();
-            rc = pic_run(&s, workspace, &provider, exec_seconds);
+            rc = run_with_commands(&s, workspace, &provider, exec_seconds);
         }
         if (provider.free) {
             provider.free(&provider);
@@ -1005,9 +1123,16 @@ int main(int argc, char **argv) {
     } else if (strcmp(argv[i], "result") == 0 && argc - i == 2) {
         rc = print_result(&s, argv[i + 1]);
     } else if (strcmp(argv[i], "check") == 0 && argc - i == 1) {
-        rc = pic_check(&s);
+        rc = pic_check_deep(&s);
         if (rc == 0) {
             puts("check: ok");
+        }
+    } else if (strcmp(argv[i], "prune") == 0 && (argc - i == 1 || (argc - i == 2 && strcmp(argv[i + 1], "--dry-run") == 0))) {
+        long long count = 0, bytes = 0;
+        int dry = argc - i == 2;
+        rc = pic_prune(&s, dry, &count, &bytes);
+        if (rc == 0) {
+            printf("%s %lld image%s, %lld bytes\n", dry ? "would prune" : "pruned", count, count == 1 ? "" : "s", bytes);
         }
     } else {
         pic_close(&s);

@@ -1,0 +1,7 @@
+result: ok
+id: msg_01
+model: claude-opus-5-5
+stop: tool_use
+usage: {"input_tokens":25,"output_tokens":40}
+error: -
+content: [{"type":"tool_use","id":"toolu_out","name":"bash","input":{"command":"echo first; sleep 0.5; echo second"}}]

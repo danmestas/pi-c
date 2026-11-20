@@ -64,4 +64,40 @@ int tui_git_branch(const char *dir, char *out, size_t cap);
  * is > 0, counted down by elapsed_ms. */
 void tui_retry_status(int attempt, int max_attempts, long delay_ms, long elapsed_ms, char *out, size_t cap);
 
+
+enum { TUI_BASH_RUNNING, TUI_BASH_DONE, TUI_BASH_CANCELLED };
+
+typedef struct {
+    const char *command;
+    const char *output; /* as the command wrote it: ANSI sequences and CRs are cleaned here */
+    int state;          /* TUI_BASH_* */
+    int exit_code;      /* DONE: a nonzero code is shown */
+    int no_context;     /* "!!": drawn dim; "!" is drawn green */
+} tui_bash;
+
+/* A command the user ran with "!" or "!!", as Pi's BashExecutionComponent shows
+ * it: a blank row, a rule, "$ command" in bold, the last 20 lines of output
+ * (all, expanded; the last 2000 at most), "... N more lines (ctrl+o to
+ * expand)", "(cancelled)" or "(exit N)", or "Running... (esc to cancel)", and a
+ * rule. 0, or -1 (out of memory). */
+int tui_bash_lines(const tui_bash *b, int expanded, size_t cols, tui_lines *out);
+
+/* What Pi puts in the model's context for a "!" command (bashExecutionToText):
+ * "Ran `cmd`", the output in a fence (its last 2000 lines / 50KB, escape
+ * sequences removed), "(command cancelled)" or "Command exited with code N".
+ * malloc'd; NULL when out of memory. */
+char *tui_bash_context(const char *command, const char *output, int cancelled, int exit_code);
+
+/* Pi's compact startup key hints: "esc interrupt · ctrl+c/ctrl+d clear/exit ..." (dim keys). */
+void tui_startup_hints(char *out, size_t cap);
+
+/* One startup list, as Pi's loaded-resources section: "[Name]" and the items on
+ * one dim line indented two columns, comma-separated and wrapped. sort: by name
+ * (not for context files, which keep their load order). Nothing when n is 0. */
+int tui_loaded_section(const char *name, const char *const *items, size_t n, int sort, size_t cols, tui_lines *out);
+
+/* The terminal title escape (OSC 0): "pic - NAME - DIR" or "pic - DIR", DIR the
+ * workspace's last component; control characters are dropped. */
+void tui_title(const char *workspace, const char *name, char *out, size_t cap);
+
 #endif
