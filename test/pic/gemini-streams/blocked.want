@@ -1,0 +1,6 @@
+result: fail: prompt blocked: PROHIBITED_CONTENT
+stop: -
+usage: {"input_tokens":9,"output_tokens":0,"cache_read_input_tokens":0,"reasoning_tokens":0,"total_tokens":9}
+id: -
+native: -
+neutral: -

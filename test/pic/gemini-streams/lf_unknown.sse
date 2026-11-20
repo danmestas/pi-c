@@ -1,0 +1,2 @@
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"x","executableCode":{"code":"1"}},{"inlineData":{"mimeType":"image/png","data":"AA=="}}]},"finishReason":"STOP","groundingMetadata":{}}],"unknownField":1,"responseId":"resp-lf"}
+

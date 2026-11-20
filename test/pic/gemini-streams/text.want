@@ -1,0 +1,6 @@
+result: ok
+stop: stop
+usage: {"input_tokens":12,"output_tokens":4,"cache_read_input_tokens":0,"reasoning_tokens":0,"total_tokens":16}
+id: resp-text
+native: [{"text":"Done. All set."}]
+neutral: [{"type":"text","text":"Done. All set."}]

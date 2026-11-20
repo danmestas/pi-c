@@ -26,9 +26,9 @@ out=src/model_catalog.inc
         WITH d(j) AS (SELECT readfile('$tmp/all.json')),
         m AS (SELECT p.key AS provider, x.value AS v FROM d, json_each(d.j) p, json_each(p.value) x
               WHERE p.key IN ('anthropic','openai','openrouter','xai','groq','cerebras','deepseek','together',
-                              'fireworks','huggingface','nvidia','moonshotai','zai')
+                              'fireworks','huggingface','nvidia','moonshotai','zai','google')
                 AND json_extract(x.value,'\$.type') = 'chat'
-                AND json_extract(x.value,'\$.api') IN ('anthropic-messages','openai-completions','openai-responses'))
+                AND json_extract(x.value,'\$.api') IN ('anthropic-messages','openai-completions','openai-responses','google-generative-ai'))
         SELECT '    {\"' || provider || '\", \"' || replace(json_extract(v,'\$.id'), '\"', '\\\"') || '\", \"' ||
                replace(replace(CASE WHEN json_type(v,'\$.thinkingLevelMap') IS NULL THEN obj
                                     ELSE json_insert(obj, '\$.thinkingLevelMap', json(json_extract(v,'\$.thinkingLevelMap'))) END,

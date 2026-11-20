@@ -18,6 +18,8 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/pic-images.XXXXXX")
 # pic keeps user state under HOME: never the real one.
 export HOME="$T/home"
 mkdir -p "$HOME"
+# Exact request shapes below: prompt caching (provider.sh) is off here.
+"$PIC" settings cacheRetention none > /dev/null
 spid=
 pid=
 cleanup() {
