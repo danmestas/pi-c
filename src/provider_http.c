@@ -115,7 +115,7 @@ static int request_headers(const pic_model *m, pic_auth_style auth, const char *
                            size_t *count, char *err, size_t errcap) {
     char key[KEY_CAP];
     size_t nheaders = 0;
-    int keyed = pic_cred_get(m->key_env, m->key_literal, key, sizeof key, err, errcap);
+    int keyed = pic_cred_get(m->provider, m->key_env, m->key_literal, key, sizeof key, err, errcap);
     if (keyed < 0) {
         return -1;
     }

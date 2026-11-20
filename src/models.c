@@ -11,6 +11,7 @@
 
 #include "models.h"
 #include "catalog.h"
+#include "cred.h"
 #include "input.h"
 #include "sqlite3.h"
 
@@ -761,7 +762,7 @@ int pic_model_available(const char *provider) {
     }
     {
         const char *v = getenv(m.key_env);
-        return v && *v;
+        return (v && *v) || pic_cred_stored(provider); /* a row: nothing is unlocked to ask */
     }
 }
 

@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -234,9 +234,11 @@ test-hooks: build/pic/dev/test_hooks
 	ASAN_OPTIONS=detect_leaks=0 build/pic/dev/test_hooks
 	build/pic/dev/test_skills
 
-build/pic/dev/test_models: test/pic/test_models.c src/models.c src/models.h src/userdb.c src/sqlar.c src/catalog.c src/catalog.h src/model_catalog.inc $(PIC_DEV_V)
+build/pic/dev/test_models: test/pic/test_models.c src/models.c src/models.h src/userdb.c src/sqlar.c src/catalog.c src/catalog.h src/model_catalog.inc src/cred.c src/cred.h $(PIC_DEV_V) \
+		build/pic/dev/vendor/libbearssl.a
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) -o $@ test/pic/test_models.c src/models.c src/input.c src/platform.c src/catalog.c src/userdb.c src/sqlar.c $(PIC_DEV_V) $(PIC_LIBS)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_models.c src/models.c src/input.c src/platform.c src/catalog.c src/userdb.c src/sqlar.c \
+		src/cred.c $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
 test-models: build/pic/dev/test_models
 	build/pic/dev/test_models
@@ -244,6 +246,17 @@ test-models: build/pic/dev/test_models
 build/pic/dev/test_userdb: test/pic/test_userdb.c src/userdb.c src/userdb.h src/procs.c src/procs.h src/sqlar.c src/platform.c src/input.c $(PIC_DEV_V)
 	@mkdir -p $(@D)
 	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) -o $@ test/pic/test_userdb.c src/userdb.c src/procs.c src/sqlar.c src/input.c src/platform.c $(PIC_DEV_V) $(PIC_LIBS)
+
+build/pic/dev/test_cred: test/pic/test_cred.c src/cred.c src/cred.h src/userdb.c src/userdb.h src/sqlar.c src/platform.c src/platform.h src/input.c \
+		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_cred.c src/cred.c src/userdb.c src/sqlar.c \
+		src/input.c src/platform.c $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+
+# A HOME of its own: the store test needs a pic.sqlite with no credentials.
+test-cred: build/pic/dev/test_cred
+	rm -rf build/pic/cred-home && mkdir -p build/pic/cred-home
+	HOME="$(CURDIR)/build/pic/cred-home" build/pic/dev/test_cred
 
 build/pic/dev/test_xfer: test/pic/test_xfer.c src/xfer.c src/xfer.h src/net.c src/net.h src/input.c src/platform.c $(PIC_DEV_V) \
 		build/pic/dev/vendor/libbearssl.a
@@ -292,10 +305,10 @@ pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
 # Tests and benchmarks never touch the real ~/.pic: a private HOME, no network catalog.
-test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
-test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
-test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-hooks test-provider test-sqlite3 bench-pic bench-pic-record: export SQLITE3 := $(CURDIR)/build/pic/sqlite3
-test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PATH := $(CURDIR)/build/pic:$(PATH)
+test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
+test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
+test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider test-sqlite3 bench-pic bench-pic-record: export SQLITE3 := $(CURDIR)/build/pic/sqlite3
+test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PATH := $(CURDIR)/build/pic:$(PATH)
 
 # test-pic builds everything and runs every suite in parallel, one job per
 # core by default (JOBS=1 restores the serial order). Each script owns a
@@ -316,7 +329,8 @@ PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pi
 	bash:test/pic/bash.sh chat:test/pic/chat.sh export_pi:test/pic/export_pi.sh import_claude:test/pic/import_claude.sh \
 	catalog:test/pic/catalog.sh cost:test/pic/cost.sh slash:test/pic/slash.sh projects:test/pic/projects.sh \
 	prompts:test/pic/prompts.sh skills:test/pic/skills.sh hooks!:test/pic/hooks.sh tui:test/tui/tui.sh paste:test/tui/paste.sh \
-	provider!:test/pic/provider.sh bench!:test/pic/bench.sh ps:test/pic/ps.sh print:test/pic/print.sh toolset:test/pic/toolset.sh
+	provider!:test/pic/provider.sh bench!:test/pic/bench.sh ps:test/pic/ps.sh print:test/pic/print.sh toolset:test/pic/toolset.sh \
+	creds!:test/pic/creds.sh
 PIC_SCRIPT_NAMES := $(foreach e,$(PIC_SCRIPTS),$(subst !,,$(firstword $(subst :, ,$(e)))))
 PIC_RUN_TARGETS := $(foreach n,$(PIC_SCRIPT_NAMES),run-$(n)-dev run-$(n)-rel)
 
@@ -335,7 +349,7 @@ test-pic:
 
 test-provider: run-provider-dev run-provider-rel
 
-test-pic-run: test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-hooks test-sqlite3 $(PIC_RUN_TARGETS)
+test-pic-run: test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-sqlite3 $(PIC_RUN_TARGETS)
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)

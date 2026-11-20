@@ -52,6 +52,18 @@ static const char schema[] =
     "CREATE TABLE IF NOT EXISTS picu_proc(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, command TEXT NOT NULL,"
     " workspace TEXT, conversation TEXT, pid INTEGER NOT NULL, pgid INTEGER NOT NULL, start_token INTEGER NOT NULL,"
     " owner_pid INTEGER NOT NULL, started_ms INTEGER NOT NULL, ended_ms INTEGER, exit_code INTEGER, signal INTEGER);"
+    /* The credential store (cred.c). picu_credential_key: the one master
+     * key's parameters, never the key: where it comes from (source), how a
+     * passphrase is stretched (kdf, iterations, salt), and a verifier (a
+     * known text sealed under it) that tells a wrong passphrase from a right
+     * one. picu_credential: a provider's key, sealed (nonce, ciphertext and
+     * Poly1305 tag; the name is bound as AAD), so plaintext never reaches
+     * this file, its WAL or a backup. */
+    "CREATE TABLE IF NOT EXISTS picu_credential_key(id INTEGER PRIMARY KEY CHECK(id = 1), source TEXT NOT NULL,"
+    " kdf TEXT NOT NULL, iterations INTEGER NOT NULL, salt BLOB NOT NULL, verifier BLOB NOT NULL,"
+    " created_ms INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS picu_credential(name TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('api_key')),"
+    " sealed BLOB NOT NULL, created_ms INTEGER NOT NULL, used_ms INTEGER);"
     "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('schema_version', '" USERDB_VERSION "');";
 
 static int home_path(const char *name, char *out, size_t cap) {
