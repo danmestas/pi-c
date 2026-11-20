@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-pic-run test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -275,12 +275,27 @@ build/pic/dev/pic: $(PIC_DEV_OBJ) $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
 	@mkdir -p $(@D)
 	$(CC) $(PIC_SAN) -o $@ $(PIC_DEV_OBJ) $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
+# The sqlite3 command the tests use, built from the vendored shell.c and
+# sqlite3.c (the release object, same flags) with zlib for sqlar_uncompress.
+# Tests put build/pic first on PATH, so no host sqlite3 is ever needed.
+build/pic/vendor-shell.o: $(PIC_VENDOR)/shell.c
+	@mkdir -p $(@D)
+	$(CC) -O2 $(PIC_VFLAGS) -DSQLITE_HAVE_ZLIB -c -o $@ $<
+
+build/pic/sqlite3: build/pic/vendor-shell.o build/pic/release/vendor/sqlite3.o $(PIC_ZLIB:%=build/pic/release/vendor/zlib/%.o)
+	$(CC) -O2 -o $@ $^ $(PIC_LIBS)
+
+test-sqlite3: build/pic/sqlite3
+	sh test/pic/sqlite3.sh build/pic/sqlite3 $(PIC_VENDOR)/sqlite3.h
+
 pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
 # Tests and benchmarks never touch the real ~/.pic: a private HOME, no network catalog.
-test-pic test-pic-run test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
-test-pic test-pic-run test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
+test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
+test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
+test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-hooks test-provider test-sqlite3 bench-pic bench-pic-record: export SQLITE3 := $(CURDIR)/build/pic/sqlite3
+test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PATH := $(CURDIR)/build/pic:$(PATH)
 
 # test-pic builds everything and runs every suite in parallel, one job per
 # core by default (JOBS=1 restores the serial order). Each script owns a
@@ -305,9 +320,9 @@ PIC_SCRIPT_NAMES := $(foreach e,$(PIC_SCRIPTS),$(subst !,,$(firstword $(subst :,
 PIC_RUN_TARGETS := $(foreach n,$(PIC_SCRIPT_NAMES),run-$(n)-dev run-$(n)-rel)
 
 define pic_script_rules
-run-$(1)-dev: build/pic/dev/pic build/pic/fake_server build/pic/pty_drive
+run-$(1)-dev: build/pic/dev/pic build/pic/fake_server build/pic/pty_drive build/pic/sqlite3
 	@$$(PIC_RUN) $(1)-dev $$(PIC_DEV_ENV) sh $(2)
-run-$(1)-rel: build/pic/release/pic build/pic/fake_server build/pic/pty_drive
+run-$(1)-rel: build/pic/release/pic build/pic/fake_server build/pic/pty_drive build/pic/sqlite3
 	@$$(PIC_RUN) $(1)-rel $$(PIC_REL_ENV) sh $(2) $(3)
 endef
 $(foreach e,$(PIC_SCRIPTS),$(eval $(call pic_script_rules,$(subst !,,$(firstword $(subst :, ,$(e)))),$(lastword $(subst :, ,$(e))),$(if $(findstring !,$(firstword $(subst :, ,$(e)))),--no-faults))))
@@ -319,7 +334,7 @@ test-pic:
 
 test-provider: run-provider-dev run-provider-rel
 
-test-pic-run: test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-hooks $(PIC_RUN_TARGETS)
+test-pic-run: test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-hooks test-sqlite3 $(PIC_RUN_TARGETS)
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)

@@ -106,16 +106,14 @@ pic export --pi
 f=$(ls "$HOME"/.pic/sessions/*/*.jsonl)
 pic export --pi - > "$T/stdout.jsonl"
 cmp -s "$f" "$T/stdout.jsonl" || fail "stdout: differs from the file"
-if command -v sqlite3 > /dev/null; then
-    rows() {
-        sqlite3 "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_pi_session_line"
-    }
-    [ "$(rows)" = "$(wc -l < "$f" | tr -d ' ')" ] || fail "rows: $(rows) rows for $(wc -l < "$f") lines"
-    sqlite3 "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_pi_session_line WHERE sz > length(line)" | grep -qv '^0$' ||
-        fail "rows: nothing compressed"
-    pic export --pi
-    [ "$(rows)" = "$(wc -l < "$f" | tr -d ' ')" ] || fail "rows: exporting again added rows"
-fi
+rows() {
+    sqlite3 "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_pi_session_line"
+}
+[ "$(rows)" = "$(wc -l < "$f" | tr -d ' ')" ] || fail "rows: $(rows) rows for $(wc -l < "$f") lines"
+sqlite3 "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_pi_session_line WHERE sz > length(line)" | grep -qv '^0$' ||
+    fail "rows: nothing compressed"
+pic export --pi
+[ "$(rows)" = "$(wc -l < "$f" | tr -d ' ')" ] || fail "rows: exporting again added rows"
 pic settings piSessionFiles 0
 pic submit r2 'again' --session latest > /dev/null
 printf 'text Again.\n' > "$T/s4"
@@ -123,7 +121,5 @@ pic run --script "$T/s4"
 before=$(wc -l < "$f" | tr -d ' ')
 pic export --pi
 [ "$(wc -l < "$f" | tr -d ' ')" = "$before" ] || fail "piSessionFiles=0: the file still grew"
-if command -v sqlite3 > /dev/null; then
-    [ "$(sqlite3 "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_pi_session_line")" -gt "$before" ] || fail "rows: new entries missing"
-fi
+[ "$(sqlite3 "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_pi_session_line")" -gt "$before" ] || fail "rows: new entries missing"
 printf 'PASS: conversations are rows in pic.sqlite, compressed, once; files only when asked for\n'

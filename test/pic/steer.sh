@@ -152,17 +152,15 @@ printf 'PASS: fork and tree after a steer inside a request\n'
 
 # pic check holds steering to the journal's rules: a later user entry is a
 # delivered message, and it comes after its turn's tool results.
-if command -v sqlite3 > /dev/null; then
-    cp "$DB" "$T/bad.sqlite"
-    sqlite3 "$T/bad.sqlite" "UPDATE pic_queued SET state = 'queued', entry_seq = NULL WHERE text = 'steer one'"
-    "$PIC" --db "$T/bad.sqlite" --workspace "$WS" check 2>&1 | grep -q 'user entry after the first that is not a delivered message' ||
-        fail "check: an undelivered steer entry passed"
-    cp "$DB" "$T/bad.sqlite"
-    sqlite3 "$T/bad.sqlite" "UPDATE pic_entry SET body = 'other' WHERE body = 'steer one'"
-    "$PIC" --db "$T/bad.sqlite" --workspace "$WS" check 2>&1 | grep -q 'delivered message without its user entry' ||
-        fail "check: a steer entry with other text passed"
-    printf 'PASS: pic check rejects steering entries the queue does not account for\n'
-fi
+cp "$DB" "$T/bad.sqlite"
+sqlite3 "$T/bad.sqlite" "UPDATE pic_queued SET state = 'queued', entry_seq = NULL WHERE text = 'steer one'"
+"$PIC" --db "$T/bad.sqlite" --workspace "$WS" check 2>&1 | grep -q 'user entry after the first that is not a delivered message' ||
+    fail "check: an undelivered steer entry passed"
+cp "$DB" "$T/bad.sqlite"
+sqlite3 "$T/bad.sqlite" "UPDATE pic_entry SET body = 'other' WHERE body = 'steer one'"
+"$PIC" --db "$T/bad.sqlite" --workspace "$WS" check 2>&1 | grep -q 'delivered message without its user entry' ||
+    fail "check: a steer entry with other text passed"
+printf 'PASS: pic check rejects steering entries the queue does not account for\n'
 
 # set_steering_mode all: every queued steer at the next turn; templates expanded.
 printf 'Check $1 carefully\n' > "$HOME/.pic/prompts/chk.md"

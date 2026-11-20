@@ -14,7 +14,7 @@ failed() {
     [ "$status" -eq 0 ] || printf 'FAIL\n' > result.txt
     # pic mode's objects and binaries are large and reproducible; the logs are
     # the evidence, pass or fail.
-    [ "$mode" != pic ] || rm -rf run/obj run/pic run/test_sse run/test_tui run/test_highlight run/decode_stream run/test_http run/test_models run/fake_server
+    [ "$mode" != pic ] || rm -rf run/obj run/sqlite3 run/vendor_shell.o run/pic run/test_sse run/test_tui run/test_highlight run/decode_stream run/test_http run/test_models run/fake_server
 }
 trap failed EXIT
 case "$mode" in
@@ -71,7 +71,15 @@ case "$mode" in
             # shellcheck disable=SC2086
             bg "$compiler" $brflags -c -o "run/obj/$(printf '%s' "$src" | tr / _).o" "$src"
         done
+        # shellcheck disable=SC2086
+        bg "$compiler" $vflags -DSQLITE_HAVE_ZLIB -c -o run/vendor_shell.o vendor/libfossil/shell.c
         join
+        # shellcheck disable=SC2086
+        "$compiler" -O1 -o run/sqlite3 run/vendor_shell.o run/obj/vendor_libfossil_sqlite3.c.o run/obj/vendor_zlib_*.o -lm -lpthread
+        sh test/pic/sqlite3.sh run/sqlite3 vendor/libfossil/sqlite3.h
+        PATH="$PWD/run:$PATH"
+        SQLITE3="$PWD/run/sqlite3"
+        export PATH SQLITE3
         printf 'compiled %s vendored objects\n' "$(ls run/obj | wc -l)"
         inc="-Isrc -isystem vendor/libfossil -isystem vendor/zlib -DHAVE_LIBFOSSIL_CONFIG_H -isystem vendor/bearssl/inc"
         # shellcheck disable=SC2086

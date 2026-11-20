@@ -4,7 +4,6 @@
 # and takes new work. Needs the sqlite3 command to build the fixture.
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
-command -v sqlite3 > /dev/null || { echo "migrate: skipped, no sqlite3 command"; exit 0; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-migrate.XXXXXX")
 # pic keeps user state under HOME: never the real one.
 export HOME="$T/home"
@@ -117,7 +116,8 @@ printf 'PASS: a schema-10 journal with queued messages and images migrates to ho
 DB="$T/v11.sqlite"
 sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
 pic check > /dev/null || fail "v11: setup"
-sqlite3 "$DB" "INSERT INTO pic_submission(request_key, content, status, error, session_id)
+sqlite3 "$DB" "PRAGMA legacy_alter_table=ON;
+  INSERT INTO pic_submission(request_key, content, status, error, session_id)
     SELECT 'job-broke', 'broke', 'failed', 'provider failed', session_id FROM pic_submission WHERE id = 1;
   INSERT INTO pic_entry(submission_id, kind, body) VALUES(last_insert_rowid(), 'user', 'broke');
   CREATE TABLE pic_submission_v11(id INTEGER PRIMARY KEY, request_key TEXT NOT NULL UNIQUE, content TEXT NOT NULL,

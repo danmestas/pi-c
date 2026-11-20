@@ -6,7 +6,6 @@
 # carry them; a crash around the image write leaves a consistent journal.
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
-command -v sqlite3 > /dev/null || { echo "images: skipped, no sqlite3 command"; exit 0; }
 SERVER=${SERVER:?set SERVER to the fake_server binary}
 FAULTS=yes # --no-faults: skip cases that need crash hooks (the release build has none)
 [ "${1:-}" = --no-faults ] && FAULTS=no

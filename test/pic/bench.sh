@@ -8,7 +8,6 @@ PIC=${PIC:?set PIC to the pic binary}
 SERVER=${SERVER:?set SERVER to the fake_server binary}
 FAULTS=yes
 [ "${1:-}" = --no-faults ] && FAULTS=no
-command -v sqlite3 > /dev/null || { echo "bench: skipped, no sqlite3 command"; exit 0; }
 here=$(cd "$(dirname "$0")" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-bench.XXXXXX")
 export HOME="$T/home"
