@@ -159,15 +159,6 @@ int main(void)
         pass("null theme is plain text");
     }
     {
-        char *d = hl("c", "int x = 1;", &tui_hl_theme_dark);
-        char *l = hl("c", "int x = 1;", &tui_hl_theme_light);
-        if (!strstr(d, "\x1b[38;2;") || !strstr(l, "\x1b[38;2;") || strcmp(l, d) == 0)
-            fail("themes", d);
-        free(d);
-        free(l);
-        pass("dark and light default themes");
-    }
-    {
         char *out = hl("c", "/* a\n b */ x", &T);
         tui_lines ls = {0};
         if (tui_wrap(out, strlen(out), 4, &ls) != 0)

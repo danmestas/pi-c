@@ -384,6 +384,7 @@ static void print_usage(FILE *out) {
           "           +name/-name entries to change the default four)  --exclude-tools, -xt LIST  --no-tools, -nt\n"
           "           --no-builtin-tools, -nbt  (setting defaultTools: a comma list, same entries; default read,bash,edit,write)\n"
           "         --tui-mode MODE (the terminal interface: fullscreen, the default, or regular; setting tuiMode)\n"
+          "         --theme NAME (the colour theme for this run: dark, light, a file in ~/.pic/themes, or light/dark; setting theme)\n"
           "         --thinking LEVEL (off, minimal, low, medium, high, xhigh, max; the model's supported ones;\n"
           "           default: settings thinkingLevel:MODEL / defaultThinkingLevel, else medium)\n"
           "         --json (events on stdout, as Pi's JSON mode)  --stream (stream the reply even when piped)\n"
@@ -1415,7 +1416,7 @@ static int tool_option(const char *a) {
 }
 
 int main(int argc, char **argv) {
-    const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL;
+    const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL, *theme = NULL;
     char cwd[PATH_MAX], db_path[PATH_MAX], claude_cwd[PATH_MAX];
     const char *claude_path = NULL, *claude_until = NULL, *claude_url = NULL;
     int claude_count = 0;
@@ -1547,6 +1548,8 @@ int main(int argc, char **argv) {
                 return 2;
             }
             tui_mode = argv[i + 1];
+        } else if (strcmp(argv[i], "--theme") == 0 || strcmp(argv[i], "--use-theme") == 0) {
+            theme = argv[i + 1]; /* a name, or light/dark; a theme nobody defines is reported and system is used */
         } else if (strcmp(argv[i], "--exec-timeout") == 0) {
             char *end = NULL;
             long v = strtol(argv[i + 1], &end, 10);
@@ -1770,6 +1773,7 @@ int main(int argc, char **argv) {
         t.context_window = context_window;
         t.resume = resume;
         t.tui_mode = tui_mode;
+        t.theme = theme;
         t.system_replace = system_replace;
         t.system_append = system_append;
         t.system_nappend = system_nappend;

@@ -7,39 +7,6 @@
 #include <string.h>
 #include <strings.h>
 
-#define RGB(r, g, b) "\x1b[38;2;" #r ";" #g ";" #b "m"
-
-/* Pi's dark/light vars (okhsl in the theme files) rendered as sRGB. */
-const tui_hl_theme tui_hl_theme_dark = {{
-    [TUI_HL_COMMENT] = RGB(168, 170, 184),
-    [TUI_HL_KEYWORD] = RGB(138, 149, 224),
-    [TUI_HL_FUNCTION] = RGB(184, 217, 80),
-    [TUI_HL_VARIABLE] = RGB(111, 180, 216),
-    [TUI_HL_STRING] = RGB(214, 196, 95),
-    [TUI_HL_NUMBER] = RGB(95, 209, 165),
-    [TUI_HL_TYPE] = RGB(199, 138, 214),
-    [TUI_HL_OPERATOR] = RGB(168, 170, 184),
-    [TUI_HL_PUNCT] = RGB(168, 170, 184),
-    [TUI_HL_ADD] = RGB(95, 209, 165),
-    [TUI_HL_DEL] = RGB(224, 133, 100),
-    [TUI_HL_META] = RGB(168, 170, 184),
-}};
-
-const tui_hl_theme tui_hl_theme_light = {{
-    [TUI_HL_COMMENT] = RGB(122, 125, 140),
-    [TUI_HL_KEYWORD] = RGB(74, 95, 196),
-    [TUI_HL_FUNCTION] = RGB(110, 143, 10),
-    [TUI_HL_VARIABLE] = RGB(31, 127, 181),
-    [TUI_HL_STRING] = RGB(163, 141, 15),
-    [TUI_HL_NUMBER] = RGB(30, 154, 108),
-    [TUI_HL_TYPE] = RGB(160, 76, 181),
-    [TUI_HL_OPERATOR] = RGB(122, 125, 140),
-    [TUI_HL_PUNCT] = RGB(122, 125, 140),
-    [TUI_HL_ADD] = RGB(30, 154, 108),
-    [TUI_HL_DEL] = RGB(196, 80, 40),
-    [TUI_HL_META] = RGB(122, 125, 140),
-}};
-
 #define NONE TUI_HL_N
 
 typedef struct {

@@ -7,6 +7,7 @@
 #include "tui/render.h"
 
 #include "tui/term.h"
+#include "tui/theme.h"
 #include "tui/viewport.h"
 #include "tui/width.h"
 
@@ -309,10 +310,15 @@ int tui_render_finish(tui_render *r)
 
 #define ROW_END "\x1b[0m\x1b[K"
 /* Pi's scrollbar: a dim track, a lighter thumb (ScrollView's default styles). */
-#define BAR_TRACK "\x1b[90m\xe2\x94\x82\x1b[39m"
-#define BAR_THUMB "\x1b[37m\xe2\x94\x83\x1b[39m"
 /* Pi's scrollToEndIndicator, on its selected-row background. */
-#define JUMP_LABEL " \xe2\x86\x93 Jump to latest message \xc2\xb7 ctrl+end "
+/* The jump hint names the key bound to scrolling to the end (tui_render_jump_key). */
+static char jump_label[96] = " \xe2\x86\x93 Jump to latest message \xc2\xb7 ctrl+end ";
+#define JUMP_LABEL jump_label
+
+void tui_render_jump_key(const char *keys)
+{
+    (void)snprintf(jump_label, sizeof jump_label, " \xe2\x86\x93 Jump to latest message \xc2\xb7 %.50s ", keys && *keys ? keys : "ctrl+end");
+}
 #define JUMP_STYLE "\x1b[7m"
 /* ScrollView's scrollbarHideDelayMs. */
 #define BAR_SHOW_MS 1000
@@ -405,7 +411,10 @@ static char *viewport_row(tui_render *r, size_t y, int bar, const tui_scrollbar 
     }
     if (s && bar) {
         int thumb = y >= g->thumb_top && y < g->thumb_top + g->thumb_height;
-        char *b = tui_line_bar(s, r->cols > 0 ? (size_t)r->cols : 1, thumb ? BAR_THUMB : BAR_TRACK);
+        char cell[48], *b;
+        (void)snprintf(cell, sizeof cell, "%s%s\x1b[39m", tui_fg(thumb ? TUI_T_SCROLLBAR_THUMB : TUI_T_SCROLLBAR_TRACK),
+                       thumb ? "\xe2\x94\x83" : "\xe2\x94\x82");
+        b = tui_line_bar(s, r->cols > 0 ? (size_t)r->cols : 1, cell);
         free(s);
         s = b;
     }

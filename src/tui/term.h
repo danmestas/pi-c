@@ -42,7 +42,13 @@ typedef enum {
     TUI_KEY_CTRL_END,    /* CSI 1;5F: fullscreen, the bottom */
     TUI_KEY_CTRL_V,      /* paste from the system clipboard: an image, else text (Pi's app.clipboard.pasteImage) */
     TUI_KEY_MOUSE,       /* SGR mouse report (CSI < b;x;y M or m): the fields below */
+    TUI_KEY_OTHER,       /* a key with no meaning of its own: only its modifiers and base (keymap.h may bind it) */
+    TUI_KEY_ACTION,      /* what a keybinding asks for beyond the kinds above: tui_key.action (keymap.h) */
+    TUI_KEY_HISTORY_PREV, TUI_KEY_HISTORY_NEXT, /* Pi's tui.editor.historyPrevious / historyNext */
 } tui_key_kind;
+
+/* Modifier bits of tui_key.mods, as the Kitty and xterm protocols number them. */
+enum { TUI_MOD_SHIFT = 1, TUI_MOD_ALT = 2, TUI_MOD_CTRL = 4, TUI_MOD_SUPER = 8 };
 
 /* What a TUI_KEY_MOUSE reports. */
 enum { TUI_MOUSE_PRESS, TUI_MOUSE_DRAG, TUI_MOUSE_RELEASE, TUI_MOUSE_WHEEL };
@@ -55,6 +61,11 @@ typedef struct {
     /* TUI_KEY_MOUSE: TUI_MOUSE_*, the button (0 left, 1 middle, 2 right; wheel:
      * -1 up, 1 down), 0-based column and row, and Alt held. */
     int mouse, button, mx, my, alt;
+    /* The key as Pi names it, for keybindings (keymap.h): TUI_MOD_* and the base key ("up", "pageUp", "enter",
+     * "a", "]"); empty for text, pastes and mouse reports. */
+    unsigned mods;
+    char base[12];
+    int action; /* TUI_KEY_ACTION: TUI_ACT_* */
 } tui_key;
 
 /* An incremental decoder: bytes in, keys out. Unknown escape sequences are
@@ -65,6 +76,9 @@ void tui_keys_free(tui_keys *k);
 void tui_keys_feed(tui_keys *k, const char *buf, size_t n);
 /* 1 with the next decoded key in *out, 0 when none is complete yet. */
 int tui_keys_next(tui_keys *k, tui_key *out);
+/* Alt plus one of these characters is a key (tui_key.mods/base) instead of Escape followed by the character;
+ * Alt+B, F, D and Y always are. Replaces the earlier set. */
+void tui_keys_alt_letters(tui_keys *k, const char *letters);
 /* A lone ESC (or an unfinished sequence) is waiting for more bytes; the
  * caller waits ~50 ms for more input, then calls tui_keys_flush, which
  * turns a lone ESC into TUI_KEY_ESC. An unfinished CSI/SS3 or UTF-8

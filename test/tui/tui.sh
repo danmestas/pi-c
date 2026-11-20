@@ -100,7 +100,7 @@ EOF2
 printf 'PASS: quitting during a stuck request cancels it and exits\n'
 
 # Slash menu and model picker: /mod completes with Tab; /model completes a
-# model name; Ctrl+L opens the picker, typing filters, Enter picks, Ctrl+S
+# model name; Alt+P opens the picker (Ctrl+L redraws, as in Claude Code), typing filters, Enter picks, Ctrl+S
 # also saves the default; /copy copies the last reply.
 drive models <<'EOF2'
 expect pic fake/m
@@ -113,13 +113,13 @@ send \r
 wait 200
 send \r
 expect model anthropic/claude-haiku-5-5
-send \x0c
+send \ep
 expect Select a model
 send fake
 expect m [fake]
 send \r
 expect model fake/m
-send \x0c
+send \ep
 expect Select a model
 send fake
 expect ✓ m [fake]
@@ -474,8 +474,9 @@ send \x04
 EOF2
 grep -q '^BETA$' "$T/ws2/e.txt" && grep -q '^beta two$' "$T/ws2/e.txt" || fail "edit: file not edited"
 perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/edit.tx" | grep -q 'ctrl+o to expand' && fail "edit: a short diff was collapsed"
-grep -aq $'\e\[31m-beta' "$T/edit.tx" || fail "edit: removed line not red"
-grep -aq $'\e\[32m+BETA' "$T/edit.tx" || fail "edit: added line not green"
+# Pi's toolDiffRemoved and toolDiffAdded (the red and green of its dark theme), in 256 colours or truecolor by COLORTERM
+grep -aqE $'\e\\[38;(5;174|2;234;127;129)m-beta' "$T/edit.tx" || fail "edit: removed line not Pi's toolDiffRemoved"
+grep -aqE $'\e\\[38;(5;72|2;104;183;141)m[+]BETA' "$T/edit.tx" || fail "edit: added line not Pi's toolDiffAdded"
 printf 'PASS: an edit shows as a coloured diff with its duration; the footer shows branch, name and tokens\n'
 
 # Long output is collapsed with a hint; Ctrl+O expands the block while it is
@@ -515,7 +516,8 @@ expect thinking blocks: visible
 send \x04
 EOF2
 [ -z "$(pic2 settings hideThinking)" ] || [ "$(pic2 settings hideThinking)" = false ] || fail "thinking: Ctrl+T did not save the setting"
-grep -a 'pondering the answer carefully' "$T/thinking.tx" | grep -aq $'\e\[2;3m' || fail "thinking: not dim italic"
+# Pi's thinking text: the thinkingText colour (256 or truecolor by COLORTERM), then italic
+grep -a 'pondering the answer carefully' "$T/thinking.tx" | grep -aqE $'\e\\[38;(5;[0-9]+|2;[0-9]+;[0-9]+;[0-9]+)m\e\\[3m' || fail "thinking: not thinkingText italic"
 printf 'PASS: thinking is kept dim italic in the transcript; Ctrl+T hides it behind a marker and saves hideThinking\n'
 
 # A reply cut at the length limit says so; a failed attempt shows the retry
@@ -538,7 +540,7 @@ send \x04
 EOF2
 printf 'PASS: a length stop is reported; retries show their status and the final failure counts attempts\n'
 
-# Ctrl+L and Ctrl+P work while a reply runs and apply from the next request.
+# Alt+P and Ctrl+P work while a reply runs and apply from the next request.
 drive2 keys <<'EOF2'
 expect pic fake/r
 send hold\r
@@ -546,7 +548,7 @@ expect Working
 waitfile $T/log2/13.req
 send \x10
 expect model
-send \x0c
+send \ep
 expect Select a model
 send fake/m
 expect m [fake]
@@ -560,7 +562,7 @@ expect All done.
 send \x04
 EOF2
 grep -q '"model":"m"' "$(ls "$T/log2"/*.req | sort -V | tail -1)" || fail "keys: the next request did not use fake/m"
-printf 'PASS: Ctrl+L and Ctrl+P work while a reply runs and take effect from the next request\n'
+printf 'PASS: Alt+P and Ctrl+P work while a reply runs and take effect from the next request\n'
 
 # Up/Down recall the messages of the conversation being continued, oldest
 # first, after a restart.
@@ -642,7 +644,7 @@ wait 200
 send \x04
 EOF2
 grep -aq "$(printf '\033]0;pic - ws3\007')" "$T/markdown.tx" || fail "markdown: terminal title not set"
-grep -aqE "$(printf '\033')\[48;(5;237|2;33;59;73)m" "$T/markdown.tx" || fail "markdown: the user message has no background"
+grep -aqE "$(printf '\033')\[48;(5;23|2;33;59;73)m" "$T/markdown.tx" || fail "markdown: the user message has no background"
 grep -aq "$(printf '\033')\[3mitalic" "$T/markdown.tx" || fail "markdown: italic not styled"
 printf 'PASS: the header lists keys and loaded resources, the title names the directory, a reply renders as markdown, the user message has a background\n'
 
@@ -678,7 +680,7 @@ send hold on\r
 expect All done.
 send !echo nope\r
 expect a reply is running
-send \x03
+send \x15
 send queued one\r
 expect Steering: queued one
 expect alt+up to edit all queued messages
@@ -841,7 +843,7 @@ expect All done.
 send \x04
 EOF2
 wait "$rpid" 2>/dev/null || :
-grep -aqE "$(printf '\033')\[48;(5;237|2;33;59;73)m[^m]*m?[^m]*msteer this" "$T/steer.tx" || fail "steer: the delivered message is not shown as a user message"
+grep -aqE "$(printf '\033')\[48;(5;23|2;33;59;73)m[^m]*m?[^m]*msteer this" "$T/steer.tx" || fail "steer: the delivered message is not shown as a user message"
 grep -qF 'steer this' "$T/log4/4.req" || fail "steer: request 2 lacks the steer: $(tail -c 600 "$T/log4/4.req")"
 ! grep -qF 'steer this' "$T/log4/3.req" || fail "steer: sent with the first request"
 [ "$(pic4 log | grep -c 'you: steer this')" = 1 ] || fail "steer: not in the journal once: $(pic4 log | tail -8)"
@@ -933,7 +935,7 @@ send never ran\e\r
 expect Follow-up: never ran
 expect Retry failed after
 expect > never ran
-send \x03
+send \x15
 send \x04
 EOF2
 pic4 check > /dev/null || fail "failq: integrity"

@@ -25,14 +25,13 @@ typedef enum {
     TUI_HL_N
 } tui_hl_class;
 
-/* One SGR opening sequence per class (e.g. "\x1b[38;2;138;149;224m"), or
+/* One SGR opening sequence per class (e.g. "\x1b[38;2;143;152;211m"), or
  * NULL to leave that class unstyled. Strings must outlive the call. */
 typedef struct {
     const char *sgr[TUI_HL_N];
 } tui_hl_theme;
 
-extern const tui_hl_theme tui_hl_theme_dark;  /* Pi's dark theme colours */
-extern const tui_hl_theme tui_hl_theme_light; /* Pi's light theme colours */
+/* The colours come from the current theme (tui_hl_theme_current in theme.h). */
 
 /* Whether lang (a fence info string) names a language tui_highlight lexes
  * specifically; 0 for NULL, empty or unknown. */

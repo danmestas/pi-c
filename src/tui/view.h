@@ -1,6 +1,7 @@
 /* What the transcript and footer look like (view.c): tool-call blocks, edit
  * diffs, durations, the footer lines, the retry status. Pure functions
- * (the git branch reads one file): no terminal, no events, no globals. */
+ * (the git branch reads one file): no terminal, no events; the colours are
+ * the current theme's (theme.h). */
 #ifndef PIC_TUI_VIEW_H
 #define PIC_TUI_VIEW_H
 
@@ -8,18 +9,13 @@
 
 #include "width.h"
 
-/* Pi's theme colours (dark.json / light.json, okhsl converted with Pi's own
- * okhslToRgb), as SGR strings valid for the life of the process: truecolor
- * when COLORTERM says so, else the nearest 256-colour. Light when
- * COLORFGBG names a light background (7 or 15), else dark. */
-const char *tui_color_user_bg(void);   /* userMessageBg: blueBg */
-const char *tui_color_user_fg(void);   /* userMessageText */
-const char *tui_color_border(void);    /* border */
-
 /* One editor border row of exactly cols columns in the border colour: "─"
  * all the way, or "── " then status (wrapped in status_sgr, shortened to fit)
  * then "─" to the edge. status NULL or "": no status. 0 or -1. */
 int tui_border_line(const char *status_sgr, const char *status, size_t cols, tui_lines *out);
+/* tui_border_line in another colour (an SGR sequence): Pi colours the editor's border by thinking level, or
+ * as bash mode. */
+int tui_border_line_in(const char *color_sgr, const char *status_sgr, const char *status, size_t cols, tui_lines *out);
 
 /* Pi's formatToolDuration: "4.2s", "1m 5s", "1h 2m 3s". */
 void tui_fmt_duration(long ms, char *out, size_t cap);
