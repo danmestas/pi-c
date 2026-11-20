@@ -40,6 +40,7 @@ typedef enum {
     TUI_KEY_ALT_ENTER,   /* ESC CR, CSI 13;3u, CSI 27;3;13~: queue a follow-up (Pi's app.message.followUp) */
     TUI_KEY_CTRL_HOME,   /* CSI 1;5H: fullscreen, the top of the transcript */
     TUI_KEY_CTRL_END,    /* CSI 1;5F: fullscreen, the bottom */
+    TUI_KEY_CTRL_V,      /* paste from the system clipboard: an image, else text (Pi's app.clipboard.pasteImage) */
     TUI_KEY_MOUSE,       /* SGR mouse report (CSI < b;x;y M or m): the fields below */
 } tui_key_kind;
 
