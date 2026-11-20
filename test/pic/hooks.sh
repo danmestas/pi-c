@@ -85,8 +85,8 @@ deny:*) printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionD
 exit2:*) printf '%s\n' "${b#exit2:}" >&2; exit 2 ;;
 block:*) printf '{"decision":"block","reason":"%s"}\n' "${b#block:}" ;;
 blockonce:*) grep -q '"stop_hook_active":true' "$d/log/$ev.$n.json" || { printf '{"decision":"block","reason":"%s"}\n' "${b#blockonce:}"; } ;;
-sleep) sleep 31.25; touch "$d/slept" ;;
-hold) touch "$d/holding"; sleep 7.123; touch "$d/survived" ;;
+sleep) sleep 31.25 & echo $! > "$d/sleep.pid"; wait $!; touch "$d/slept" ;;
+hold) sleep 7.123 & echo $! > "$d/hold.pid"; touch "$d/holding"; wait $!; touch "$d/survived" ;;
 nap) sleep 3; printf '{"hookSpecificOutput":{"hookEventName":"%s","additionalContext":"napped"}}\n' "$ev" ;;
 readdb) tp=$(sed 's/.*"transcript_path":"\([^"]*\)".*/\1/' "$d/log/$ev.$n.json")
     sid=$(sed 's/.*"session_id":"\([^"]*\)".*/\1/' "$d/log/$ev.$n.json")
@@ -333,7 +333,8 @@ start=$(date +%s)
 pic ask 'go' > /dev/null 2> "$T/err" || fail "ask: $(cat "$T/err")"
 [ $(( $(date +%s) - start )) -lt 10 ] || fail "timeout not enforced"
 sleep 1
-pgrep -f 'sleep 31.25' > /dev/null && fail "timed-out hook left running"
+[ -s "$T/h/sleep.pid" ] || fail "timeout: the hook never recorded its pid"
+kill -0 "$(cat "$T/h/sleep.pid")" 2>/dev/null && fail "timed-out hook left running"
 [ ! -e "$T/h/slept" ] || fail "timed-out hook finished"
 pic dump > "$T/dump"
 grep -q '^hook .* SessionStart .*timed out' "$T/dump" || fail "timeout not recorded: $(grep '^hook ' "$T/dump")"
@@ -354,7 +355,7 @@ i=0; while [ ! -e "$T/h/holding" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "d
 kill -9 "$p"
 wait "$p" 2>/dev/null || :
 sleep 1
-pgrep -f 'sleep 7.123' > /dev/null && fail "die: the hook outlived pic"
+kill -0 "$(cat "$T/h/hold.pid")" 2>/dev/null && fail "die: the hook outlived pic"
 pic run > /dev/null 2>&1 || fail "die: recovery"
 [ "$(fired Stop)" = 1 ] || fail "die: Stop ran again on recovery"
 pic dump | grep -q '^hook .* Stop .*interrupted' || fail "die: the run is not marked interrupted: $(pic dump | grep '^hook ' | tail -2)"
@@ -370,7 +371,7 @@ kill -INT "$p"
 wait "$p" 2>/dev/null || :
 [ $(( $(date +%s) - start )) -lt 4 ] || fail "ctrl-c: pic waited for the hook"
 sleep 0.5
-pgrep -f 'sleep 7.123' > /dev/null && fail "ctrl-c: the hook kept running"
+kill -0 "$(cat "$T/h/hold.pid")" 2>/dev/null && fail "ctrl-c: the hook kept running"
 pic dump | grep -q "^submission .* failed | interrupt error=cancelled" || fail "ctrl-c: $(pic dump | grep '^submission' | tail -1)"
 pic check > /dev/null || fail "check"
 write_hooks
