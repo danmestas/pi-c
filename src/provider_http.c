@@ -10,6 +10,7 @@
 #include "cred.h"
 #include "events.h"
 #include "net.h"
+#include "userdb.h"
 #include "platform.h"
 #include "http.h"
 #include "provider_http.h"
@@ -197,6 +198,41 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
         *retryable = 0;
     }
     return rc;
+}
+
+pic_cache pic_cache_retention(void) {
+    char *v = pic_setting("cacheRetention");
+    const char *env = getenv("PI_CACHE_RETENTION");
+    pic_cache r = PIC_CACHE_SHORT;
+    if (v && strcmp(v, "long") == 0) {
+        r = PIC_CACHE_LONG;
+    } else if (v && strcmp(v, "none") == 0) {
+        r = PIC_CACHE_NONE;
+    } else if (!(v && strcmp(v, "short") == 0) && env && strcmp(env, "long") == 0) {
+        r = PIC_CACHE_LONG;
+    }
+    free(v);
+    return r;
+}
+
+const char *pic_cache_control(pic_cache retention, int long_ok) {
+    return retention == PIC_CACHE_NONE ? NULL
+           : retention == PIC_CACHE_LONG && long_ok ? "{\"type\":\"ephemeral\",\"ttl\":\"1h\"}"
+                                                     : "{\"type\":\"ephemeral\"}";
+}
+
+char *pic_session_id(pic_store *s, int64_t submission) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (sqlite3_prepare_v2(s->db, "SELECT session_id FROM pic_submission WHERE id = ?", -1, &q, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    sqlite3_bind_int64(q, 1, submission);
+    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+        out = pic_strdup((const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    return out;
 }
 
 int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *thinking, const char *url,

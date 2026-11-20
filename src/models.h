@@ -18,6 +18,7 @@ typedef struct {
     int max_tokens_field_legacy;     /* max_tokens instead of max_completion_tokens */
     int requires_reasoning_content;  /* empty reasoning_content on replayed turns (DeepSeek) */
     int anthropic_cache_control;     /* OpenRouter anthropic/... models take cache_control */
+    int supports_long_cache;         /* Pi's supportsLongCacheRetention (default 1) */
     int force_adaptive_thinking;     /* Anthropic: thinking adaptive plus an effort, not a token budget */
     char thinking_format[24];        /* openai, openrouter, deepseek, zai, qwen, together */
 } pic_compat;

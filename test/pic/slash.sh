@@ -10,6 +10,8 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/ws" "$T/home"
 export HOME="$T/home"
 pic() { "$PIC" --db "$T/j" --workspace "$T/ws" "$@"; }
+# Exact request shapes below: prompt caching (provider.sh) is off here.
+"$PIC" settings cacheRetention none > /dev/null
 
 [ "$(pic trust)" = undecided ] || fail "trust: not undecided at first"
 [ "$(pic trust yes)" = trusted ] || fail "trust yes"
