@@ -132,7 +132,7 @@ static void on_csi(tui_keys *k, const char *p, size_t n, char fin)
         case 200: k->in_paste = 1, k->paste_n = 0; break;
         case 27: /* xterm modifyOtherKeys: CSI 27 ; mod ; code ~ */
             if (v[2] == 13)
-                emit(k, v[1] > 1 ? TUI_KEY_NEWLINE : TUI_KEY_ENTER);
+                emit(k, v[1] > 1 && ((v[1] - 1) & 2) ? TUI_KEY_ALT_ENTER : v[1] > 1 ? TUI_KEY_NEWLINE : TUI_KEY_ENTER);
             else if ((v[2] == 112 || v[2] == 80) && v[1] == 6)
                 emit(k, TUI_KEY_CTRL_P_BACK);
             break;
@@ -141,7 +141,7 @@ static void on_csi(tui_keys *k, const char *p, size_t n, char fin)
         break;
     case 'u': /* kitty: CSI code ; mod u. Only Enter matters here; Shift+Enter is NEWLINE. */
         if (v[0] == 13)
-            emit(k, v[1] > 1 ? TUI_KEY_NEWLINE : TUI_KEY_ENTER);
+            emit(k, v[1] > 1 && ((v[1] - 1) & 2) ? TUI_KEY_ALT_ENTER : v[1] > 1 ? TUI_KEY_NEWLINE : TUI_KEY_ENTER);
         else if (v[0] == 45 && v[1] == 5)
             emit(k, TUI_KEY_UNDO);
         else if (v[0] == 93 && v[1] == 5)
@@ -294,7 +294,7 @@ static void decode(tui_keys *k)
                 case 'y': emit(k, TUI_KEY_YANK_POP); pos += 2; break;
                 case 0x1d: emit(k, TUI_KEY_JUMP_BACK); pos += 2; break;
                 case 0x7f: emit(k, TUI_KEY_DELETE_WORD); pos += 2; break;
-                case '\r': emit(k, TUI_KEY_NEWLINE); pos += 2; break;
+                case '\r': emit(k, TUI_KEY_ALT_ENTER); pos += 2; break;
                 default: emit(k, TUI_KEY_ESC); pos += 1; break;
                 }
             }

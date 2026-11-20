@@ -7,7 +7,7 @@
 typedef enum {
     TUI_KEY_CHAR,        /* text: one UTF-8 character */
     TUI_KEY_ENTER,       /* CR */
-    TUI_KEY_NEWLINE,     /* Ctrl+J (LF), Alt+Enter (ESC CR), Shift+Enter (CSI 13;2u or CSI 27;2;13~) */
+    TUI_KEY_NEWLINE,     /* Ctrl+J (LF), Shift+Enter (CSI 13;2u or CSI 27;2;13~) */
     TUI_KEY_TAB,
     TUI_KEY_BACKSPACE,   /* DEL or Ctrl+H */
     TUI_KEY_DELETE,      /* CSI 3~ */
@@ -37,6 +37,7 @@ typedef enum {
     TUI_KEY_CTRL_Z,      /* suspend */
     TUI_KEY_ALT_UP,      /* CSI 1;3A: restore queued messages */
     TUI_KEY_CTRL_P_BACK, /* Shift+Ctrl+P: CSI 112;6u or CSI 27;6;112~ (needs a terminal that reports modifiers) */
+    TUI_KEY_ALT_ENTER,   /* ESC CR, CSI 13;3u, CSI 27;3;13~: queue a follow-up (Pi's app.message.followUp) */
 } tui_key_kind;
 
 typedef struct {

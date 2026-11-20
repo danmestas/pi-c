@@ -235,7 +235,8 @@ static const char *key_name(tui_key_kind k)
         "CHAR", "ENTER", "NEWLINE", "TAB", "BACKSPACE", "DELETE", "LEFT", "RIGHT", "UP", "DOWN",
         "HOME", "END", "PAGEUP", "PAGEDOWN", "WORD_LEFT", "WORD_RIGHT", "DELETE_WORD", "KILL_LINE",
         "KILL_START", "ESC", "CTRL_C", "CTRL_D", "CTRL_L", "CTRL_O", "PASTE", "CTRL_S", "CTRL_P",
-        "BACKTAB", "CTRL_T",
+        "BACKTAB", "CTRL_T", "DELETE_WORD_FWD", "YANK", "YANK_POP", "UNDO", "JUMP", "JUMP_BACK", "CTRL_G",
+        "CTRL_X", "CTRL_Z", "ALT_UP", "CTRL_P_BACK", "ALT_ENTER",
     };
     return (size_t)k < sizeof names / sizeof names[0] ? names[k] : "?";
 }
@@ -318,7 +319,10 @@ static void test_decoder(void)
     DECODE("ctrl arrows", "\x1b[1;5D\x1b[1;5C", "WORD_LEFT WORD_RIGHT");
     DECODE("shift arrow is plain", "\x1b[1;2D", "LEFT");
     DECODE("alt backspace", "\x1b\x7f", "DELETE_WORD");
-    DECODE("alt enter", "\x1b\r", "NEWLINE");
+    DECODE("alt enter", "\x1b\r", "ALT_ENTER");
+    DECODE("alt enter kitty", "\x1b[13;3u", "ALT_ENTER");
+    DECODE("alt enter modifyOtherKeys", "\x1b[27;3;13~", "ALT_ENTER");
+    DECODE("ctrl+alt enter kitty", "\x1b[13;7u", "ALT_ENTER");
     DECODE("esc then a key", "\x1bx", "ESC CHAR:x");
     DECODE("esc then a command, one read", "\x1b/s\r", "ESC CHAR:/ CHAR:s ENTER");
     pass("decode word keys");
@@ -1058,7 +1062,7 @@ static void test_view(void)
     pass("view: tool blocks");
 
     {
-        tui_footer f = {1500, 200, 300, 40, 140000, 200000, "m", "high", 0};
+        tui_footer f = {1500, 200, 300, 40, 140000, 200000, "m", "high", 0, 0};
         tui_footer_stats(&f, 60, buf, sizeof buf);
         {
             char p[512];
@@ -1067,6 +1071,15 @@ static void test_view(void)
             if (strstr(buf, "\x1b[33m") || strstr(buf, "\x1b[31m"))
                 fail("footer at 70%", "coloured: %s", buf);
         }
+        f.cost = 0.0123;
+        tui_footer_stats(&f, 60, buf, sizeof buf);
+        {
+            char p[512];
+            plain(buf, p, sizeof p);
+            if (!strstr(p, "W40 $0.012 70.0%/200k"))
+                fail("footer cost", "not after the cache counts: %s", p);
+        }
+        f.cost = 0;
         f.context = 140001;
         tui_footer_stats(&f, 60, buf, sizeof buf);
         if (!strstr(buf, "\x1b[33m70.0%/200k"))
