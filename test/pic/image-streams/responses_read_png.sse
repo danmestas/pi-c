@@ -1,0 +1,9 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_r","status":"in_progress","output":[]}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_r","call_id":"call_r","name":"read","arguments":"{\"path\":\"dot.png\"}","status":"completed"}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_r","status":"completed","output":[{"type":"function_call","id":"fc_r","call_id":"call_r","name":"read","arguments":"{\"path\":\"dot.png\"}","status":"completed"}],"usage":{"input_tokens":30,"output_tokens":12,"total_tokens":42}}}
+

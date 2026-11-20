@@ -721,7 +721,7 @@ static int drain(child *c) {
     text *bufs[2] = {&c->outbuf, &c->errbuf};
     for (int i = 0; i < 2; i++) {
         char buf[8192];
-        ssize_t n;
+        ssize_t n = -1; /* read() assigns it whenever the loop condition is reached */
         while (fds[i] >= 0 && (n = read(fds[i], buf, sizeof buf)) != 0) {
             if (n < 0) {
                 if (errno == EINTR) {
@@ -2102,7 +2102,7 @@ static void tree_open(app *a) {
     ov_open(a, OV_TREE, "Conversation tree  (type to filter \xc2\xb7 enter: continue from there \xc2\xb7 esc)",
             "\xe2\x80\xa2 is the path you are on; indented rows are branches; [id] is a conversation that ends there.");
     for (char *line = out, *nl; *line; line = nl ? nl + 1 : line + strlen(line)) {
-        char *end, *indent, *act, *text, *sessions, label[512], id[160];
+        char *end, *indent, *act, *said, *sessions, label[512], id[160];
         int n;
         nl = strchr(line, '\n');
         if (nl) {
@@ -2111,13 +2111,13 @@ static void tree_open(app *a) {
         end = jget(a, line, "$.end");
         indent = jget(a, line, "$.indent");
         act = jget(a, line, "$.active");
-        text = jget(a, line, "$.text");
+        said = jget(a, line, "$.text");
         sessions = jget(a, line, "$.sessions");
-        if (end && text) {
+        if (end && said) {
             int depth = indent ? atoi(indent) : 0;
-            size_t first = strcspn(text, "\n");
+            size_t first = strcspn(said, "\n");
             n = snprintf(label, sizeof label, "%*s%s %.*s", depth * 2 > 20 ? 20 : depth * 2, "",
-                         act && strcmp(act, "1") == 0 ? "\xe2\x80\xa2" : " ", (int)(first > 100 ? 100 : first), text);
+                         act && strcmp(act, "1") == 0 ? "\xe2\x80\xa2" : " ", (int)(first > 100 ? 100 : first), said);
             if (sessions && n > 0 && (size_t)n < sizeof label) {
                 (void)snprintf(label + n, sizeof label - (size_t)n, "  [%s]", sessions);
             }
@@ -2130,7 +2130,7 @@ static void tree_open(app *a) {
         free(end);
         free(indent);
         free(act);
-        free(text);
+        free(said);
         free(sessions);
         if (!nl) {
             break;

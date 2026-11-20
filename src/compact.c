@@ -108,11 +108,13 @@ static char *dup_text(const unsigned char *s) {
     return out;
 }
 
-/* chars/4 rounded up, as Pi estimates; a reply's usage normalised across the
- * APIs (Anthropic leaves cache tokens out of input_tokens). */
+/* chars/4 rounded up, as Pi estimates, an image counting 4800 chars; a
+ * reply's usage normalised across the APIs (Anthropic leaves cache tokens
+ * out of input_tokens). */
 #define TOKENS_SQL                                                                                                 \
-    "(CASE e.kind WHEN 'user' THEN length(e.body) WHEN 'tool_result' THEN length(e.body)"                          \
-    " WHEN 'instructions' THEN length(e.body)"                                                                     \
+    "(CASE WHEN e.kind IN ('user','tool_result') THEN length(e.body)"                                              \
+    "   + 4800 * (SELECT count(*) FROM pic_attachment r WHERE r.entry_seq = e.seq)"                               \
+    " WHEN e.kind = 'instructions' THEN length(e.body)"                                                              \
     " ELSE (SELECT coalesce(sum(CASE json_extract(value,'$.type') WHEN 'text' THEN length(json_extract(value,'$.text'))" \
     "   WHEN 'thinking' THEN length(coalesce(json_extract(value,'$.thinking'),''))"                                 \
     "   WHEN 'toolCall' THEN length(json_extract(value,'$.name')) + length(json(json_extract(value,'$.arguments')))" \

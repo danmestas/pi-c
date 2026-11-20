@@ -2,7 +2,7 @@
 # Regenerates src/model_catalog.inc, pic's built-in snapshot of Pi's model
 # catalog (https://pi.dev/api/models), for the providers and APIs pic has:
 # one row per chat model with its Pi model object (id, name, api, baseUrl,
-# reasoning, contextWindow, maxTokens, compat, thinkingLevelMap). At run time pic lays
+# reasoning, input, contextWindow, maxTokens, cost, compat, thinkingLevelMap). At run time pic lays
 # fresher per-provider data from the same service over it
 # (~/.pic/models-store.json), as Pi does. Needs curl and sqlite3.
 # Usage: sh tools/model-catalog.sh [CATALOG_JSON]   (fetches when not given)
@@ -36,7 +36,9 @@ out=src/model_catalog.inc
         FROM (SELECT provider, v, json_object('id', json_extract(v,'\$.id'), 'name', json_extract(v,'\$.name'),
                  'api', json_extract(v,'\$.api'), 'baseUrl', json_extract(v,'\$.baseUrl'),
                  'reasoning', json(CASE WHEN json_extract(v,'\$.reasoning') THEN 'true' ELSE 'false' END),
+                 'input', json(coalesce(json_extract(v,'\$.input'), '["text"]')),
                  'contextWindow', json_extract(v,'\$.contextWindow'), 'maxTokens', json_extract(v,'\$.maxTokens'),
+                 'cost', json(coalesce(json_extract(v,'\$.cost'), '{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0}')),
                  'compat', json(coalesce(json_extract(v,'\$.compat'), '{}'))) AS obj FROM m)
         ORDER BY provider, json_extract(v,'\$.id')"
     printf '};\n'
