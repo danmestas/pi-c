@@ -124,7 +124,8 @@ static const char entries_sql[] =
     " UNION ALL SELECT x.parent_seq FROM pic_entry x JOIN p ON x.seq = p.seq WHERE x.parent_seq IS NOT NULL),"
     " cut(seq) AS (SELECT coalesce((SELECT min(x.seq) FROM pic_entry x JOIN pic_submission y ON y.id = x.submission_id"
     "   WHERE y.status = 'admitted'), 9223372036854775807))"
-    " SELECT e.seq, CASE e.kind"
+    /* Hook context goes as instructions do: a custom message (pic.hook). */
+    " SELECT e.seq, CASE iif(e.kind = 'hook', 'instructions', e.kind)"
     " WHEN 'user' THEN json_object('type','message','id',CAST(e.seq AS TEXT),'parentId',CAST(e.parent_seq AS TEXT),"
     "   'timestamp'," ISO("e.created_ms") ",'message',json_object('role','user','content',"
     "   coalesce(json(pic_content(e.seq,e.body,'pi',1,0)),json_array(json_object('type','text','text',e.body))),"
@@ -135,7 +136,7 @@ static const char entries_sql[] =
     "   json_array(json_object('type','text','text',e.body))),"
     "   'isError',json(iif(f.is_error,'true','false')),'timestamp',e.created_ms))"
     " WHEN 'instructions' THEN json_object('type','custom_message','id',CAST(e.seq AS TEXT),"
-    "   'parentId',CAST(e.parent_seq AS TEXT),'timestamp'," ISO("e.created_ms") ",'customType','pic.instructions',"
+    "   'parentId',CAST(e.parent_seq AS TEXT),'timestamp'," ISO("e.created_ms") ",'customType','pic.' || e.kind,"
     "   'content',e.body,'display',json('false'))"
     " WHEN 'compaction' THEN json_object('type','compaction','id',CAST(e.seq AS TEXT),"
     "   'parentId',CAST(e.parent_seq AS TEXT),'timestamp'," ISO("e.created_ms") ",'summary',e.body,"

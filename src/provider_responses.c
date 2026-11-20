@@ -45,10 +45,11 @@ static char *build_input(pic_store *s, const state *st, int64_t submission, cons
     int step, first = 1;
     if (sqlite3_prepare_v2(
             s->db,
-            PIC_CONTEXT_CTE "SELECT CASE e.kind WHEN 'user' THEN 0 WHEN 'tool_result' THEN 0 WHEN 'instructions' THEN 0 WHEN 'compaction' THEN 0 ELSE 1 END,"
+            PIC_CONTEXT_CTE "SELECT CASE e.kind WHEN 'user' THEN 0 WHEN 'tool_result' THEN 0 WHEN 'instructions' THEN 0 WHEN 'hook' THEN 0 WHEN 'compaction' THEN 0 ELSE 1 END,"
             " CASE e.kind"
             " WHEN 'instructions' THEN json_object('role',?5,'content',"
             "   '<project_instructions_update>' || char(10) || e.body || char(10) || '</project_instructions_update>')"
+            " WHEN 'hook' THEN json_object('role','user','content',json_array(json_object('type','input_text','text',e.body)))"
             " WHEN 'user' THEN json_object('role','user','content',coalesce(json(pic_content(e.seq,e.body,'responses-user',?6,?9)),"
             "   json_array(json_object('type','input_text','text',e.body))))"
             " WHEN 'compaction' THEN json_object('role','user','content',json_array(json_object('type','input_text','text',"

@@ -11,7 +11,7 @@
 #include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "10"
+#define PIC_SCHEMA_VERSION "11"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -23,6 +23,7 @@ typedef struct pic_store {
     int64_t running;           /* the request pic_run drives, or last drove (0: none yet) */
     int steer_all, follow_up_all; /* deliver every queued message at once, not one at a time */
     void (*cancelled)(struct pic_store *s); /* after pic_run journals a cancel (Ctrl-C or abort) */
+    struct pic_hooks *hooks; /* the configured command hooks (hooks.h), or NULL */
     char err[PIC_ERR_CAP];
 } pic_store;
 
@@ -192,8 +193,9 @@ char *pic_tool_run(const char *workspace, const char *tool, const pic_tool_args 
 extern const char pic_tool_schemas[];
 
 /* Loop. */
-/* SESSION: NULL starts a new session, "latest" continues the most recent, else
- * an id or unique prefix. The session joined is copied to session_out. */
+/* SESSION: NULL starts a new session, "new:ID" a new one with that id (hooks
+ * have been given it), "latest" continues the most recent, else an id or
+ * unique prefix. The session joined is copied to session_out. */
 int pic_submit(pic_store *s, const char *request_key, const char *content, const char *session, int *duplicate,
                char *session_out, size_t session_cap);
 /* pic_submit with images after the text (pic_image_prepare'd: inline types

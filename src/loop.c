@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "compact.h"
+#include "hooks.h"
 #include "libfossil.h"
 #include "models.h"
 #include "net.h"
@@ -170,14 +171,18 @@ static int choose_session(pic_store *s, const char *session, char *out, size_t c
     sqlite3_stmt *q = NULL;
     sqlite3_int64 busy = 0;
     int found = 0, step;
-    if (!session) {
+    if (!session || strncmp(session, "new:", 4) == 0) {
         if (sqlite3_prepare_v2(s->db,
-                               "INSERT INTO pic_session(id, created_ms, updated_ms) VALUES(lower(hex(randomblob(4))),"
+                               "INSERT INTO pic_session(id, created_ms, updated_ms) VALUES(coalesce(?1, lower(hex(randomblob(4)))),"
                                " CAST(unixepoch('subsec') * 1000 AS INTEGER), CAST(unixepoch('subsec') * 1000 AS INTEGER))"
                                " RETURNING id",
                                -1, &q, NULL) != SQLITE_OK) {
             return sql_fail(s);
         }
+        if (session) {
+            sqlite3_bind_text(q, 1, session + 4, -1, SQLITE_STATIC);
+        }
+        session = NULL; /* a new one: nothing can be busy in it */
     } else if (strcmp(session, "latest") == 0) {
         if (sqlite3_prepare_v2(s->db, "SELECT id FROM pic_session ORDER BY updated_ms DESC, rowid DESC LIMIT 1", -1, &q,
                                NULL) != SQLITE_OK) {
@@ -671,6 +676,72 @@ static int load_edits(pic_store *s, const char *input, pending *p) {
     return step == SQLITE_DONE ? 0 : sql_fail(s);
 }
 
+/* PreToolUse for a call about to run. The decision is journaled before the
+ * call can start, a deny together with the call's skipped result, so a
+ * recovery after a crash neither asks the hooks again nor runs a denied call.
+ * 0: run it; 1: denied (journaled); -1 on error. */
+static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const pending *p, const char *input) {
+    pic_hook_fire f;
+    sqlite3_int64 decided = 0;
+    char *extra, *session;
+    int rc = 0;
+    if (!s->hooks || !pic_hooks_has(s->hooks, "PreToolUse")) {
+        return 0;
+    }
+    if (query_int(s, "SELECT count(*) FROM pic_hook_run WHERE event = 'PreToolUse' AND ref = ?", p->effect, &decided) != 0) {
+        return -1;
+    }
+    if (decided) {
+        return 0;
+    }
+    memset(&f, 0, sizeof f);
+    f.event = "PreToolUse";
+    f.submission = submission;
+    f.ref = p->effect;
+    {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(s->db, "SELECT session_id FROM pic_submission WHERE id = ?", -1, &q, NULL) != SQLITE_OK) {
+            return sql_fail(s);
+        }
+        sqlite3_bind_int64(q, 1, submission);
+        session = sqlite3_step(q) == SQLITE_ROW ? dup_col(q, 0) : NULL;
+        sqlite3_finalize(q);
+        (void)snprintf(f.session, sizeof f.session, "%s", session ? session : "");
+        free(session);
+    }
+    extra = pic_hooks_tool_extra(s, p->tool, input, p->call_id ? p->call_id : "", NULL, 0);
+    if (!extra || pic_hook_fire_run(s, &f, p->tool, pic_hooks_cc_name(p->tool), extra) != 0) {
+        free(extra);
+        pic_hook_fire_free(&f);
+        if (!s->err[0]) {
+            (void)snprintf(s->err, sizeof s->err, "out of memory");
+        }
+        return -1;
+    }
+    free(extra);
+    pic_fault("after-hook-run");
+    if (f.n > 0) {
+        if (pic_begin(s) != 0 || pic_hook_fire_record(s, &f, 0, 0) != 0 ||
+            (f.blocked &&
+             (run_stmt(s, "UPDATE pic_effect SET state='skipped', result=?, is_error=1 WHERE id=? AND state='intent'", "ti",
+                       f.reason, p->effect) != 0 ||
+              sqlite3_changes(s->db) != 1 || append_result(s, submission, f.reason, p->effect) != 0)) ||
+            pic_commit(s) != 0) {
+            pic_rollback(s);
+            pic_hook_fire_free(&f);
+            return -1;
+        }
+        pic_fault("after-hook-decision");
+    }
+    if (f.blocked) {
+        pic_ev_tool_start(s, p->call_id ? p->call_id : "", p->tool, input, p->command ? p->command : p->path);
+        pic_ev_tool_end(s, p->call_id ? p->call_id : "", p->tool, f.reason, NULL, 1);
+        rc = 1;
+    }
+    pic_hook_fire_free(&f);
+    return rc;
+}
+
 /* Runs the next unfinished tool call, in call order. Returns 1 when none is
  * pending, 0 after running one, -1 on error. */
 static int run_pending_effect(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 submission) {
@@ -728,7 +799,9 @@ static int run_pending_effect(pic_store *s, const char *workspace, int exec_seco
     if (rc == 0 && strcmp(p.tool, "edit") == 0) {
         rc = load_edits(s, input, &p);
     }
-    if (rc == 0) {
+    if (rc == 0 && (rc = pre_tool_gate(s, submission, &p, input)) == 1) {
+        rc = 0; /* denied: its result is journaled, the next call is up */
+    } else if (rc == 0) {
         p.args.path = p.path;
         p.args.content = p.content;
         p.args.command = p.command;
@@ -852,7 +925,9 @@ static int record_reply(pic_store *s, sqlite3_int64 submission, sqlite3_int64 ge
         calls = sqlite3_column_int64(q, 1);
         sqlite3_finalize(q);
     }
-    kind = refusal || calls > 0 || strcmp(stop, "pause") == 0 ? "assistant" : "answer";
+    /* With Stop hooks, a finished reply stays an assistant turn until they
+     * have had their say (stop_gate). */
+    kind = refusal || calls > 0 || strcmp(stop, "pause") == 0 || pic_hooks_has(s->hooks, "Stop") ? "assistant" : "answer";
     if (run_stmt(s, "INSERT INTO pic_entry(submission_id,kind,body,native,provider,api,model) VALUES(?,?,?,?,?,?,?)",
                  "itttttt", submission, kind, r->neutral, r->native, r->provider, r->api, r->model) != 0) {
         return -1;
@@ -1022,6 +1097,21 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
         }
         if (tokens <= provider->context_window - PIC_RESERVE_TOKENS) {
             return 0;
+        }
+    }
+    {
+        char *extra = NULL;
+        if (pic_hooks_pre_compact(s, submission, turn, requested ? "manual" : "auto", instructions, &extra) != 0) {
+            free(instructions);
+            return -1;
+        }
+        if (extra) { /* what PreCompact hooks add joins the summary instructions */
+            char *joined = sqlite3_mprintf("%s%s%s", instructions && *instructions ? instructions : "",
+                                           instructions && *instructions ? "\n\n" : "", extra);
+            free(instructions);
+            free(extra);
+            instructions = joined ? strdup(joined) : NULL;
+            sqlite3_free(joined);
         }
     }
     rc = pic_compaction_plan(s->db, submission, instructions, &c);
@@ -1459,10 +1549,11 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
     if (rc != 0) {
         return rc == 2 ? 0 : rc;
     }
-    if (deliver_steering(s, submission) != 0) {
+    if (deliver_steering(s, submission) != 0 || pic_hooks_compact_start(s, submission) != 0) {
         return -1;
     }
-    if (pic_begin(s) != 0 || sync_session(s, workspace, submission) != 0 ||
+    /* Hook context journaled since the last request goes with this one. */
+    if (pic_begin(s) != 0 || sync_session(s, workspace, submission) != 0 || pic_hooks_deliver(s, submission) != 0 ||
         run_stmt(s, "INSERT INTO pic_generation(submission_id,turn,attempt,state) VALUES(?,?,?,'started')", "iii",
                  submission, turn, attempts + 1) != 0 ||
         pic_commit(s) != 0) {
@@ -1610,6 +1701,93 @@ static void request_event(pic_store *s, const pic_provider *provider, sqlite3_in
     sqlite3_finalize(q);
 }
 
+/* Continuations a request's Stop hooks get before a block is ignored. */
+#define PIC_STOP_BLOCKS 5
+
+/* A finished reply waiting for its Stop hooks (record_reply left it an
+ * assistant turn): the hooks run, then their decision and its effect commit
+ * together: the reply becomes the answer, or a block's reason goes to the
+ * model as a hook entry and the request goes on. Driven by the journal, so
+ * it settles a reply left waiting by a crash, hooks configured or not.
+ * 1: nothing waiting; 0: settled; -1 on error. */
+static int stop_gate(pic_store *s, sqlite3_int64 submission) {
+    sqlite3_int64 seq = 0, blocks = 0, entry = 0, next = 0;
+    pic_hook_fire f;
+    int rc = 0;
+    if (query_int(s,
+                  "SELECT e.seq FROM pic_entry e JOIN pic_generation g ON g.entry_seq = e.seq AND g.state = 'done'"
+                  " WHERE e.submission_id = ?1 AND e.kind = 'assistant'"
+                  " AND e.seq = (SELECT max(seq) FROM pic_entry WHERE submission_id = ?1)"
+                  " AND coalesce(g.stop_reason, '') NOT IN ('pause', 'refusal')"
+                  " AND NOT EXISTS (SELECT 1 FROM pic_effect x WHERE x.entry_seq = e.seq)",
+                  submission, &seq) != 0 ||
+        query_int(s, "SELECT count(*) FROM pic_hook_run WHERE event = 'Stop' AND submission_id = ? AND outcome = 'block'",
+                  submission, &blocks) != 0) {
+        return -1;
+    }
+    if (!seq) {
+        return 1;
+    }
+    memset(&f, 0, sizeof f);
+    f.event = "Stop";
+    f.submission = submission;
+    f.ref = seq;
+    if (s->hooks) {
+        sqlite3_stmt *q = NULL;
+        char *session = NULL;
+        if (sqlite3_prepare_v2(s->db, "SELECT session_id FROM pic_submission WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(q, 1, submission);
+            session = sqlite3_step(q) == SQLITE_ROW ? dup_col(q, 0) : NULL;
+        }
+        sqlite3_finalize(q);
+        (void)snprintf(f.session, sizeof f.session, "%s", session ? session : "");
+        free(session);
+        rc = pic_hook_fire_run(s, &f, NULL, NULL, blocks ? "{\"stop_hook_active\":true}" : "{\"stop_hook_active\":false}");
+    }
+    if (rc == 0 && f.blocked && blocks >= PIC_STOP_BLOCKS) { /* a hook that never lets go: the reply stands */
+        for (size_t i = 0; i < f.n; i++) {
+            if (f.runs[i].outcome && strcmp(f.runs[i].outcome, "block") == 0) {
+                char *why = sqlite3_mprintf("loop guard: ignored after %d Stop hook continuations", PIC_STOP_BLOCKS);
+                free(f.runs[i].error);
+                f.runs[i].error = why ? strdup(why) : NULL;
+                sqlite3_free(why);
+                f.runs[i].outcome = NULL;
+            }
+        }
+        f.blocked = 0;
+    }
+    if (rc == 0 && pic_begin(s) == 0) {
+        if (f.blocked) {
+            char *feedback = pic_hooks_stop_feedback(f.reason);
+            rc = !feedback || append_entry(s, submission, "hook", feedback) != 0 ? -1 : 0;
+            entry = sqlite3_last_insert_rowid(s->db);
+            free(feedback);
+        } else {
+            rc = run_stmt(s, "UPDATE pic_entry SET kind = 'answer' WHERE seq = ?", "i", seq) != 0 ||
+                         run_stmt(s, "UPDATE pic_submission SET status = 'answered' WHERE id = ?", "i", submission) != 0 ||
+                         admit_next(s, submission, &next) < 0
+                     ? -1
+                     : 0;
+        }
+        if (rc != 0 || pic_hook_fire_record(s, &f, 0, entry) != 0 || pic_commit(s) != 0) {
+            rc = -1;
+        }
+    } else {
+        rc = -1;
+    }
+    pic_hook_fire_free(&f);
+    if (rc != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    pic_fault("after-stop-hook");
+    if (next) {
+        s->running = next;
+        pic_queue_event(s);
+    }
+    return 0;
+}
+
 int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds) {
     int any_failed = 0;
     sqlite3_int64 open = 0; /* the request events are being sent for */
@@ -1671,6 +1849,13 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
             return any_failed ? -1 : 0;
         }
         rc = run_pending_effect(s, workspace, exec_seconds, submission);
+        /* PostToolUse after each call; again before the next reply, for a
+         * call whose hooks a crash cut off. */
+        if (rc == 0) {
+            rc = pic_hooks_post_tools(s, submission);
+        } else if (rc == 1 && (rc = pic_hooks_post_tools(s, submission)) == 0) {
+            rc = stop_gate(s, submission);
+        }
         if (rc == 1) {
             rc = generate(s, workspace, provider, submission);
             if (rc == 1) {
@@ -1699,6 +1884,11 @@ int pic_dump(pic_store *s) {
         ("SELECT 'image', a.id, coalesce('entry=' || a.entry_seq, 'queued=' || a.queued_id) || '.' || a.ordinal,"
          " i.mime || ' ' || i.sz || CASE WHEN length(i.data) < i.sz THEN ' deflated' ELSE ' raw' END, i.hash"
          " FROM pic_attachment a JOIN pic_image i ON i.hash = a.image ORDER BY a.id"),
+        ("SELECT 'hook', id, event || coalesce(' ' || session_id, '') || ' ref=' || coalesce(ref, 0),"
+         " 'exit=' || coalesce(exit_code, '-') || ' ms=' || coalesce(duration_ms, 0) || coalesce(' ' || outcome, '')"
+         " || coalesce(' entry=' || entry_seq, ''),"
+         " coalesce(command, '(no hook matched)') || coalesce(' error=' || error, '') || coalesce(' reason=' || reason, '')"
+         " || coalesce(' context=' || context, '') FROM pic_hook_run ORDER BY id"),
     };
     for (size_t i = 0; i < sizeof queries / sizeof queries[0]; i++) {
         sqlite3_stmt *q = NULL;
@@ -1814,6 +2004,8 @@ int pic_session_log(pic_store *s, const char *session, FILE *out) {
             "  WHEN 'user' THEN e.body"
             "  WHEN 'tool_result' THEN substr(replace(e.body, char(10), ' '), 1, 100)"
             "  WHEN 'instructions' THEN 'project instructions updated'"
+            "  WHEN 'hook' THEN 'hook: ' || replace(replace(replace(e.body, '<system-reminder>' || char(10), ''),"
+            "    char(10) || '</system-reminder>', ''), char(10), ' ')"
             "  WHEN 'compaction' THEN 'compacted ' || coalesce(e.tokens_before, 0) || ' tokens; the summary:' || char(10) || e.body"
             "  ELSE coalesce((SELECT group_concat(CASE json_extract(value,'$.type')"
             "    WHEN 'text' THEN json_extract(value,'$.text')"
@@ -1839,7 +2031,7 @@ int pic_session_log(pic_store *s, const char *session, FILE *out) {
             fprintf(out, "[%lld]    = %s%s%s\n", (long long)sqlite3_column_int64(q, 0), text, *images ? " " : "", images);
         } else if (strcmp(kind, "compaction") == 0) {
             fprintf(out, "[%lld] (%s)\n", (long long)sqlite3_column_int64(q, 0), text);
-        } else if (strcmp(kind, "instructions") == 0) {
+        } else if (strcmp(kind, "instructions") == 0 || strcmp(kind, "hook") == 0) {
             fprintf(out, "[%lld] (%s)\n", (long long)sqlite3_column_int64(q, 0), text);
         } else if (*text) {
             fprintf(out, "[%lld] pic (%s): %s\n", (long long)sqlite3_column_int64(q, 0),

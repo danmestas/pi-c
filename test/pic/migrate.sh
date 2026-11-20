@@ -22,7 +22,7 @@ printf '%s\n' "$out" | grep -qF 'entry 2 1 assistant | [{"type":"thinking","thin
     fail "reply not converted to the neutral form"
 printf '%s\n' "$out" | grep -q '^entry 4 1 answer | \[{"type":"text","text":"done"}\]$' || fail "answer"
 printf '%s\n' "$out" | grep -q '^generation 1 1.0.1 done stop=toolUse' || fail "stop reasons not renamed"
-[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 10 ] || fail "version not 10"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 11 ] || fail "version not 11"
 # Version 8 adds the queue of steering and follow-up messages, empty.
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_queued")" = 0 ] || fail "no empty pic_queued"
 # Version 9 adds images and their attachments, empty.
@@ -51,7 +51,7 @@ sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
 pic check > /dev/null || fail "v8: setup"
 sqlite3 "$DB" "DROP TABLE pic_attachment; DROP TABLE pic_image; UPDATE pic_meta SET value='8' WHERE key='schema_version'"
 pic check > /dev/null || fail "v8: migrated journal fails pic check"
-[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 10 ] || fail "v8: version not 10"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 11 ] || fail "v8: version not 11"
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_entry")" = 4 ] || fail "v8: entries lost"
 printf 'text done\n' > "$T/script"
 pic submit job-3 'more' > /dev/null
@@ -72,7 +72,7 @@ sqlite3 "$DB" "DROP TABLE pic_image; CREATE TABLE pic_image(hash TEXT PRIMARY KE
   INSERT INTO pic_attachment(entry_seq, ordinal, image) VALUES(1, 0, 'a'), (1, 1, 'b');
   UPDATE pic_meta SET value='9' WHERE key='schema_version'"
 pic dump > /dev/null || fail "v9: migrated journal does not open"
-[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 10 ] || fail "v9: version not 10"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 11 ] || fail "v9: version not 11"
 [ "$(sqlite3 "$DB" "SELECT group_concat(hash || ' ' || mime || ' ' || width || 'x' || height || ' ' || (data IS NULL), ', ') FROM pic_image")" = \
     'a image/png 1x1 0, b image/png 0x0 1' ] || fail "v9: images: $(sqlite3 "$DB" 'SELECT * FROM pic_image')"
 printf 'PASS: a schema-9 journal gets image sizes and sniffed types\n'

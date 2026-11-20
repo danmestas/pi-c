@@ -23,6 +23,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "hooks.h"
 #include "models.h"
 #include "pic.h"
 #include "platform.h"
@@ -594,6 +595,11 @@ static void draw(app *a) {
 
 /* ---- child processes -------------------------------------------------- */
 
+/* The token that makes this interface the owner of its children's
+ * conversations for hooks (PIC_HOOK_OWNER): each child fires SessionStart
+ * once per conversation, and the interface ends them (hook_end). */
+static char hook_owner[64];
+
 /* argv for this pic with the journal, workspace and model, then ARGS. */
 static int spawn(app *a, child *c, const char *const *args) {
     const char *argv[34];
@@ -653,6 +659,7 @@ static int spawn(app *a, child *c, const char *const *args) {
         close(err[1]);
         (void)signal(SIGINT, SIG_DFL);
         (void)signal(SIGPIPE, SIG_DFL);
+        (void)setenv("PIC_HOOK_OWNER", hook_owner, 1);
         execv(a->o->self, (char *const *)(void *)argv);
         _exit(127);
     }
@@ -717,6 +724,19 @@ static int run_sync(app *a, const char *const *args, char **out) {
     free(c.errbuf.buf);
     *out = c.outbuf.buf ? c.outbuf.buf : strdup("");
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* SessionEnd for the conversations this interface's children began, when
+ * hooks are configured: on leaving them (/new, /resume) and on exit. */
+static void hook_end(app *a, const char *reason) {
+    pic_hooks *h = pic_hooks_load(a->o->workspace, a->o->db, NULL, NULL);
+    if (h) {
+        const char *args[] = {"hooks", "end", reason, NULL};
+        char *out = NULL;
+        (void)run_sync(a, args, &out);
+        free(out);
+        pic_hooks_free(h);
+    }
 }
 
 /* ---- "!" and "!!": a command the user runs ------------------------------ */
@@ -1340,6 +1360,9 @@ static void open_picker(app *a) {
 static void resume(app *a, const char *id) {
     const char *args[] = {"sessions", "--json", NULL};
     char *out = NULL;
+    if (a->conversation[0] && strcmp(a->conversation, id) != 0 && !a->working) {
+        hook_end(a, "other");
+    }
     (void)snprintf(a->conversation, sizeof a->conversation, "%s", id);
     a->name[0] = '\0';
     if (run_sync(a, args, &out) == 0) {
@@ -2557,6 +2580,9 @@ static void command(app *a, char *line) {
             free(t.buf);
         }
     } else if (strcmp(line, "/new") == 0) {
+        if (a->conversation[0] && !a->working) {
+            hook_end(a, "clear");
+        }
         a->conversation[0] = a->name[0] = '\0';
         a->in = a->out = a->context = 0;
         notice(a, DIM, "\xe2\x94\x80 new conversation \xe2\x94\x80");
@@ -3138,6 +3164,7 @@ int pic_tui_main(const pic_tui_options *o) {
     int rc = 0;
     memset(&a, 0, sizeof a);
     a.o = o;
+    (void)snprintf(hook_owner, sizeof hook_owner, "tui-%ld-%lld", (long)getpid(), (long long)pic_platform_get()->wall_ns());
     a.run.out = a.run.err = -1;
     (void)snprintf(a.model, sizeof a.model, "%s", o->model);
     (void)snprintf(a.default_model, sizeof a.default_model, "%s", o->default_model ? o->default_model : o->model);
@@ -3300,6 +3327,9 @@ int pic_tui_main(const pic_tui_options *o) {
         }
         free(a.refresh.outbuf.buf);
         free(a.refresh.errbuf.buf);
+    }
+    if (a.r) {
+        hook_end(&a, "prompt_input_exit");
     }
     (void)tui_render_finish(a.r);
 done:

@@ -36,6 +36,18 @@ pic --json ask "..."         # Pi's JSON events on stdout
 
 In the terminal interface: `/` opens the command menu (`/model`, `/settings`, `/thinking`, `/tree`, `/fork`, `/compact`, `/export`, `/share`, `/resume` and the rest of Pi's commands); Ctrl+L picks a model, Ctrl+P cycles models, Shift+Tab cycles thinking levels, Esc stops a reply. `pic --help` lists every command.
 
+## Hooks
+
+pic runs command hooks written for Claude Code. They live in `~/.pic/hooks.json`, and in the workspace's `.pic/hooks.json` once you trust it (`pic trust yes`). Both files use Claude Code's `hooks` object, and pic never writes them:
+
+```json
+{"hooks": {"PreToolUse": [{"matcher": "Bash|Read", "hooks": [{"type": "command", "command": "ctx gate", "timeout": 5}]}]}}
+```
+
+The events are SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PreCompact, Stop and SessionEnd, with Claude Code's input on stdin plus `"harness":"pic"`. `transcript_path` is the journal. `session_id` is the conversation's id. `PIC_HOOK=1` is set in the hook's environment. A matcher accepts pic's tool names and Claude Code's (`Bash`, `Read`, `Edit`, `Write`, `Grep`, `Glob`, `LS`), and `tool_input` carries `file_path` as well as `path`.
+
+pic reads exit 2, `additionalContext`, `permissionDecision` and `decision: block` the way Claude Code does. A PreToolUse `ask` runs the call, because pic has no permission prompts. Context a hook adds is journaled, so a resumed conversation sends it again without running the hook again. A hook that times out (default 10 s, at most 60), crashes or prints bad JSON is ignored and recorded. `pic hooks` lists the configured hooks, and `pic dump` lists every run.
+
 ## Test
 
 ```sh

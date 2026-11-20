@@ -43,7 +43,7 @@ static const char schema_sql[] =
     "CREATE TABLE IF NOT EXISTS pic_entry("
     "  seq INTEGER PRIMARY KEY,"
     "  submission_id INTEGER NOT NULL,"
-    "  kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer','instructions','compaction')),"
+    "  kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer','instructions','compaction','hook')),"
     "  body TEXT NOT NULL,"
     "  effect_id INTEGER,"
     "  native TEXT,"
@@ -128,7 +128,30 @@ static const char schema_sql[] =
     "  image TEXT NOT NULL,"
     "  CHECK((entry_seq IS NULL) != (queued_id IS NULL)),"
     "  UNIQUE(entry_seq, ordinal),"
-    "  UNIQUE(queued_id, ordinal));";
+    "  UNIQUE(queued_id, ordinal));"
+    /* One row per hook command run (hooks.h), with what it decided; a row
+     * with no command marks a firing where none matched. ref is what it ran
+     * for: the effect (PreToolUse, PostToolUse), the reply entry (Stop), the
+     * compaction entry (SessionStart after one) or the turn (PreCompact).
+     * owner is the pic process (or terminal) whose conversation it is. A
+     * SessionStart, UserPromptSubmit or PostToolUse context (or PostToolUse
+     * feedback) is pending until it becomes the hook entry entry_seq. */
+    "CREATE TABLE IF NOT EXISTS pic_hook_run("
+    "  id INTEGER PRIMARY KEY,"
+    "  event TEXT NOT NULL,"
+    "  session_id TEXT,"
+    "  submission_id INTEGER,"
+    "  ref INTEGER,"
+    "  owner TEXT,"
+    "  command TEXT,"
+    "  exit_code INTEGER,"
+    "  duration_ms INTEGER,"
+    "  error TEXT,"
+    "  outcome TEXT CHECK(outcome IN ('allow','ask','deny','block')),"
+    "  reason TEXT,"
+    "  context TEXT,"
+    "  entry_seq INTEGER,"
+    "  created_ms INTEGER NOT NULL);";
 
 /* Links every new entry into its conversation: its parent is the session's
  * head, and the head moves to it. Run inside the inserting transaction, so
@@ -367,6 +390,21 @@ static int migrate_from_9(pic_store *s) {
                                  "UPDATE pic_meta SET value='10' WHERE key='schema_version'");
 }
 
+/* Version 10 had no hooks: pic_entry is rebuilt for the hook kind; the
+ * schema above has just created pic_hook_run, empty. */
+static int migrate_from_10(pic_store *s) {
+    return pic_exec(
+        s, "CREATE TABLE pic_entry_v11(seq INTEGER PRIMARY KEY, submission_id INTEGER NOT NULL,"
+           " kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer','instructions','compaction','hook')),"
+           " body TEXT NOT NULL, effect_id INTEGER, native TEXT, provider TEXT, api TEXT, model TEXT,"
+           " parent_seq INTEGER, created_ms INTEGER, first_kept_seq INTEGER, tokens_before INTEGER);"
+           "INSERT INTO pic_entry_v11 SELECT seq, submission_id, kind, body, effect_id, native, provider, api, model,"
+           " parent_seq, created_ms, first_kept_seq, tokens_before FROM pic_entry;"
+           "DROP TABLE pic_entry;"
+           "ALTER TABLE pic_entry_v11 RENAME TO pic_entry;"
+           "UPDATE pic_meta SET value='11' WHERE key='schema_version'");
+}
+
 /* Steps an older journal up to the current version, one version at a time. */
 static int migrate(pic_store *s) {
     for (;;) {
@@ -394,6 +432,8 @@ static int migrate(pic_store *s) {
             rc = migrate_from_8(s);
         } else if (strcmp(version, "9") == 0) {
             rc = migrate_from_9(s);
+        } else if (strcmp(version, "10") == 0) {
+            rc = migrate_from_10(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }
@@ -597,6 +637,11 @@ static const struct {
     {"image not of an inline type, or without its size",
      "SELECT count(*) FROM pic_image WHERE mime NOT IN ('image/png','image/jpeg','image/gif','image/webp')"
      " OR NOT ((width > 0 AND height > 0) OR (data IS NULL AND width = 0 AND height = 0))"},
+    {"hook entry without the hook run it came from",
+     "SELECT count(*) FROM pic_entry e WHERE e.kind='hook' AND NOT EXISTS (SELECT 1 FROM pic_hook_run r WHERE r.entry_seq=e.seq)"},
+    {"hook run naming a missing hook entry",
+     "SELECT count(*) FROM pic_hook_run r WHERE r.entry_seq IS NOT NULL AND NOT EXISTS"
+     " (SELECT 1 FROM pic_entry e WHERE e.seq=r.entry_seq AND e.kind='hook')"},
     {"entry after answer",
      "SELECT count(*) FROM pic_entry a JOIN pic_entry b ON a.submission_id=b.submission_id WHERE a.kind='answer' AND b.seq > a.seq"},
 };

@@ -33,6 +33,7 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
             PIC_SUMMARY_SQL("e.body") ")))"
             " WHEN 'instructions' THEN json_object('type','text','text',"
             "   '<project_instructions_update>' || char(10) || e.body || char(10) || '</project_instructions_update>')"
+            " WHEN 'hook' THEN json_object('type','text','text',e.body)"
             " WHEN 'tool_result' THEN json_object('type','tool_result','tool_use_id',"
             "   CASE WHEN a.seq > kk.cseq AND a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4 THEN f.call_id"
             "   ELSE pic_norm_id(f.call_id,'anthropic-messages',?2) END,"
@@ -62,9 +63,9 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     sqlite3_bind_int64(q, 9, pic_image_budget(s, submission));
     sqlite3_str_appendall(out, "[");
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {
-        /* Tool results and instruction updates are blocks of one user message. */
+        /* Tool results, instruction updates and hook context are blocks of one user message. */
         const char *kind = (const char *)sqlite3_column_text(q, 0);
-        int result = strcmp(kind, "tool_result") == 0 || strcmp(kind, "instructions") == 0;
+        int result = strcmp(kind, "tool_result") == 0 || strcmp(kind, "instructions") == 0 || strcmp(kind, "hook") == 0;
         const char *item = (const char *)sqlite3_column_text(q, 1);
         /* A foreign turn with nothing this API can take (only thinking) is
          * left out; the API refuses an empty assistant message. */

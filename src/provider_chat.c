@@ -48,6 +48,7 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
             " WHEN 'compaction' THEN json_object('role','user','content'," PIC_SUMMARY_SQL("e.body") ")"
             " WHEN 'instructions' THEN json_object('role','user','content',"
             "   '<project_instructions_update>' || char(10) || e.body || char(10) || '</project_instructions_update>')"
+            " WHEN 'hook' THEN json_object('role','user','content',e.body)"
             " WHEN 'tool_result' THEN json_object('role','tool','tool_call_id',"
             "   CASE WHEN a.seq > kk.cseq AND a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4 THEN f.call_id"
             "   ELSE pic_norm_id(f.call_id,'openai-completions',?2) END,"
