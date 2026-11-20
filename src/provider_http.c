@@ -118,7 +118,10 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
     }
     auth_line[0] = '\0';
     if (keyed == 0) {
-        (void)snprintf(auth_line, sizeof auth_line, auth == PIC_AUTH_BEARER ? "Authorization: Bearer %s" : "x-api-key: %s",
+        (void)snprintf(auth_line, sizeof auth_line,
+                       auth == PIC_AUTH_BEARER ? "Authorization: Bearer %s"
+                       : auth == PIC_AUTH_X_GOOG_API_KEY ? "x-goog-api-key: %s"
+                                                         : "x-api-key: %s",
                        key);
         headers[nheaders++] = auth_line;
     }
@@ -247,6 +250,8 @@ int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *
         return pic_provider_chat_new(p, model, url, workspace, err, errcap);
     case PIC_API_RESPONSES:
         return pic_provider_responses_new(p, model, url, workspace, err, errcap);
+    case PIC_API_GEMINI:
+        return pic_provider_gemini_new(p, model, url, workspace, err, errcap);
     default:
         (void)snprintf(err, errcap, "%s models are not supported yet (provider %s)", pic_api_name(model->api),
                        model->provider);

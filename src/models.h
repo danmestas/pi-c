@@ -7,7 +7,7 @@
 
 #include <stddef.h>
 
-typedef enum { PIC_API_ANTHROPIC, PIC_API_CHAT, PIC_API_RESPONSES } pic_api;
+typedef enum { PIC_API_ANTHROPIC, PIC_API_CHAT, PIC_API_RESPONSES, PIC_API_GEMINI } pic_api;
 
 /* openai-completions dialect switches, named after Pi's compat flags. */
 typedef struct {

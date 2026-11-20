@@ -14,7 +14,7 @@
 #include "pic.h"
 #include "sse.h"
 
-typedef enum { PIC_AUTH_X_API_KEY, PIC_AUTH_BEARER } pic_auth_style;
+typedef enum { PIC_AUTH_X_API_KEY, PIC_AUTH_BEARER, PIC_AUTH_X_GOOG_API_KEY } pic_auth_style;
 
 /* A stream decoder for one API. begin() starts a fresh decode for one try;
  * event() takes each SSE event; finish() is called after the stream ended
@@ -60,5 +60,7 @@ int pic_provider_chat_new(pic_provider *p, const pic_model *m, const char *url, 
                           size_t errcap);
 int pic_provider_responses_new(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
                                size_t errcap);
+int pic_provider_gemini_new(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
+                            size_t errcap);
 
 #endif

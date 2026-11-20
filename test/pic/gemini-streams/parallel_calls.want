@@ -1,0 +1,6 @@
+result: ok
+stop: toolUse
+usage: {"input_tokens":40,"output_tokens":30,"cache_read_input_tokens":0,"reasoning_tokens":0,"total_tokens":70}
+id: resp-par
+native: [{"functionCall":{"name":"read","args":{"path":"a.txt"},"id":"call-a"}},{"functionCall":{"name":"read","args":{"path":"b.txt"}}},{"functionCall":{"name":"read","args":{"path":"c.txt"},"id":"call-a"}}]
+neutral: [{"type":"toolCall","id":"call-a","name":"read","arguments":{"path":"a.txt"}},{"type":"toolCall","id":"read_2","name":"read","arguments":{"path":"b.txt"}},{"type":"toolCall","id":"read_3","name":"read","arguments":{"path":"c.txt"}}]
