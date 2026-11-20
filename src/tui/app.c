@@ -32,6 +32,7 @@
 #include "skills.h"
 #include "sqlite3.h"
 #include "tui/editor.h"
+#include "tui/atfile.h"
 #include "tui/fuzzy.h"
 #include "tui/markdown.h"
 #include "tui/render.h"
@@ -161,6 +162,11 @@ typedef struct {
     /* the slash menu */
     int menu_sel;
     char menu_dismissed[512];
+    /* the @file menu: the typed token it was listed for, and the list */
+    char at_key[520];
+    atfile_item at_items[5];
+    size_t at_n;
+    int at_valid;
     char *last_reply; /* for /copy and ctrl+x */
     int quit;
     int links;        /* the terminal draws OSC 8 hyperlinks */
@@ -2579,6 +2585,54 @@ static void load_templates(app *a) {
     }
 }
 
+/* The @file menu (Pi: files and folders under the workspace for "@" + a
+ * partial path). Fills labels/values; the list is kept while the token is
+ * unchanged so a redraw does not walk the tree again. */
+static size_t at_items_for(app *a, char labels[][256], char values[][256], size_t cap) {
+    const char *t = tui_editor_text(a->ed);
+    char query[512], key[520];
+    size_t start, n;
+    int quoted;
+    if (!atfile_token(t, tui_editor_cursor(a->ed), &start, query, sizeof query, &quoted)) {
+        a->at_valid = 0;
+        return 0;
+    }
+    (void)snprintf(key, sizeof key, "%d%s", quoted, query);
+    if (!a->at_valid || strcmp(key, a->at_key) != 0) {
+        a->at_n = atfile_candidates(a->o->workspace, query, quoted, a->at_items, sizeof a->at_items / sizeof *a->at_items);
+        (void)snprintf(a->at_key, sizeof a->at_key, "%s", key);
+        a->at_valid = 1;
+    }
+    n = a->at_n < cap ? a->at_n : cap;
+    for (size_t i = 0; i < n; i++) {
+        (void)snprintf(labels[i], 256, "%s", a->at_items[i].label);
+        (void)snprintf(values[i], 256, "%s", a->at_items[i].value);
+    }
+    return n;
+}
+
+/* Puts the chosen completion in place of the token; a folder keeps the
+ * cursor inside it so the next level completes, a file adds a space (Pi's
+ * applyCompletion). */
+static void at_accept(app *a, size_t sel) {
+    const char *t = tui_editor_text(a->ed);
+    char query[512], v[ATFILE_VALUE_MAX + 2];
+    size_t start, cur = tui_editor_cursor(a->ed), len, end = cur;
+    int quoted;
+    const atfile_item *it = &a->at_items[sel];
+    if (!atfile_token(t, cur, &start, query, sizeof query, &quoted)) {
+        return;
+    }
+    len = strlen(it->value);
+    if (it->value[len - 1] == '"' && t[end] == '"') {
+        end++; /* the closing quote is already there */
+    }
+    (void)snprintf(v, sizeof v, "%s%s", it->value, it->is_dir ? "" : " ");
+    tui_editor_replace(a->ed, start, end, v, it->is_dir && it->value[len - 1] == '"' ? len - 1 : strlen(v));
+    a->at_valid = 0;
+    a->menu_sel = 0;
+}
+
 /* The menu for what is typed: commands while the first word is typed after
  * "/", model names after "/model ". Fills labels (display) and values (what
  * is inserted); returns how many, and whether they are commands. */
@@ -2589,6 +2643,10 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
         s++;
     }
     *is_command = 0;
+    if (strcmp(t, a->menu_dismissed) != 0 && (n = at_items_for(a, labels, values, cap)) > 0) {
+        *is_command = 2;
+        return n;
+    }
     if (*s != '/' || memchr(t, '\n', cur) || cur < (size_t)(s - t) + 1 || strcmp(t, a->menu_dismissed) == 0) {
         return 0;
     }
@@ -2701,6 +2759,10 @@ static int menu_key(app *a, const tui_key *k) {
     }
     if (a->menu_sel >= (int)n) {
         a->menu_sel = 0;
+    }
+    if (is_command == 2 && (k->kind == TUI_KEY_TAB || k->kind == TUI_KEY_ENTER)) {
+        at_accept(a, (size_t)a->menu_sel);
+        return 1;
     }
     switch (k->kind) {
     case TUI_KEY_UP:

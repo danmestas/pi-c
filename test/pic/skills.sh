@@ -91,3 +91,21 @@ pic skills > "$T/list" 2>&1 || fail "skills with ignore"
 grep -q '^shown	' "$T/list" || fail "a skill not ignored is missing"
 grep -q '^loud	' "$T/list" || fail "a negated skill is missing"
 printf 'PASS: an ignored skill folder is not listed, negation restores one\n'
+
+# Fossil/zit ignore files: .zitignore (gitignore dialect), .fslignore (Fossil globs, relative to
+# its folder) and the root's .fossil-settings/ignore-glob.
+for n in zitgone fslgone settgone; do
+    mkdir -p "$T/store/$n"
+    printf -- '---\ndescription: Gone\n---\nx\n' > "$T/store/$n/SKILL.md"
+    ln -s "$T/store/$n" "$HOME/.pic/skills/$n"
+done
+printf 'zitgone/\n' > "$HOME/.pic/skills/.zitignore"
+printf 'x, "fslgone"\n' > "$HOME/.pic/skills/.fslignore"
+mkdir -p "$HOME/.pic/skills/.fossil-settings"
+printf 'settgone\n' > "$HOME/.pic/skills/.fossil-settings/ignore-glob"
+pic skills > "$T/list" 2>&1 || fail "skills with fossil ignore"
+for n in zitgone fslgone settgone; do
+    ! grep -q "^$n" "$T/list" || fail "$n is listed despite its ignore file: $(cat "$T/list")"
+done
+grep -q '^shown	' "$T/list" || fail "a skill not ignored went missing"
+printf 'PASS: .zitignore, .fslignore and the ignore-glob setting hide skill folders\n'

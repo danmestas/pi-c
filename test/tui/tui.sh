@@ -873,3 +873,46 @@ send \x04
 EOF2
 pic4 check > /dev/null || fail "failq: integrity"
 printf 'PASS: a request that fails returns the queued follow-up to the editor\n'
+
+# @file completion: "@" plus part of a path lists workspace files and folders; Tab accepts, a folder
+# continues into it, a file ends with a space; Esc dismisses the menu; .git is not offered.
+mkdir -p "$T/ws/docs/sub" "$T/ws/.git"
+: > "$T/ws/docs/guide.md"
+: > "$T/ws/.git/guide.cfg"
+drive atfile <<'EOF2'
+expect pic fake/m
+send look @do
+expect docs/
+send \t
+expect > look @docs/
+send gu
+expect guide.md
+send \t
+expect > look @docs/guide.md
+send \x03
+send @gu
+expect guide.md
+send \e
+send \x03
+send @docs/su
+expect sub/
+send \r
+expect > @docs/sub/
+send \x03
+send \x04
+EOF2
+printf 'PASS: @file completion lists workspace paths, Tab accepts, folders continue, Esc dismisses\n'
+
+# An ignored file is not offered: .fslignore hides zzh-hidden.md, zzh-shown.md still completes.
+: > "$T/ws/zzh-hidden.md"
+: > "$T/ws/zzh-shown.md"
+printf 'zzh-hid*\n' > "$T/ws/.fslignore"
+drive atignore <<'EOF2'
+expect pic fake/m
+send @zzh
+expect zzh-shown.md
+send \x03
+send \x04
+EOF2
+if grep -q 'zzh-hidden' "$T/atignore.tx"; then fail "an ignored file was offered by @file completion"; fi
+printf 'PASS: @file completion omits files named by .fslignore\n'
