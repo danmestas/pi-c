@@ -1,0 +1,6 @@
+result: ok
+stop: toolUse
+usage: {"input_tokens":50,"output_tokens":30,"cache_read_input_tokens":0,"reasoning_tokens":15,"total_tokens":80}
+id: resp-agent
+native: [{"text":"Plan the write.","thought":true,"thoughtSignature":"c2lnLXRob3VnaDE="},{"functionCall":{"name":"write","args":{"path":"notes.txt","content":"hi"}},"thoughtSignature":"c2lnLWNhbGwx"},{"functionCall":{"name":"bash","args":{"command":"true"}}}]
+neutral: [{"type":"thinking","thinking":"Plan the write.","signature":"c2lnLXRob3VnaDE="},{"type":"toolCall","id":"write_1","name":"write","arguments":{"path":"notes.txt","content":"hi"},"thoughtSignature":"c2lnLWNhbGwx"},{"type":"toolCall","id":"bash_2","name":"bash","arguments":{"command":"true"}}]

@@ -14,6 +14,8 @@ trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 export HOME="$T/home" ANTHROPIC_API_KEY=pic-skills-test-key PIC_PI_EXPORT=0 PIC_MODEL_CATALOG=offline
 mkdir -p "$T/ws/.pic/skills" "$T/log" "$HOME/.pic/skills" "$T/store/alpha" "$T/store/beta" "$T/store/proj"
+# Exact request shapes below: prompt caching (provider.sh) is off here.
+"$PIC" settings cacheRetention none > /dev/null
 "$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" \
     "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" &
 spid=$!
