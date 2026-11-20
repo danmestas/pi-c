@@ -3,7 +3,9 @@
 # reply streams and lands in the transcript, tool calls show a header and
 # result, the footer counts tokens, Esc cancels a request, commands work
 # (/name, /resume with its picker, unknown ones), pic tui -c shows the
-# history, a resize is survived, Ctrl-D quits.
+# history, a resize is survived, Ctrl-D quits. These run in regular mode (the
+# inline renderer, whose redraws they read); fullscreen has its own cases at
+# the end.
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
 SERVER=${SERVER:?set SERVER to the fake_server binary}
@@ -16,19 +18,20 @@ trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/ws" "$T/log" "$T/home"
 export HOME="$T/home" ANTHROPIC_API_KEY=pic-tui-test-key PIC_MODELS_FILE="$T/models.json" PIC_MODEL_CATALOG=offline
+export T # pty_drive scripts name files as $T/...
 export PIC_NO_NATIVE_CLIPBOARD=1 # never the real clipboard
 # 1 text, 2 tool call, 3 text, 4 hang (cancelled), 5 hang (quit), then text
 "$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/thinking_tool.sse" "sse:$S/text.sse" "hang:$S/text.sse:200" \
     "hang:$S/text.sse:200" "sse:$S/text.sse" &
 spid=$!
 i=0
-while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server"; sleep 0.05; done
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"r","contextWindow":200000,"reasoning":true}]}}}' \
     "$(cat "$T/port")" > "$T/models.json"
 drive() { # NAME: run pic with the script on stdin
     name=$1
     shift
-    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --db "$T/j" --workspace "$T/ws" --model fake/m "$@" ||
+    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --tui-mode regular --db "$T/j" --workspace "$T/ws" --model fake/m "$@" ||
         fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
 }
 
@@ -57,7 +60,7 @@ drive cancel <<'EOF'
 expect pic fake/m
 send wait for me\r
 expect Working
-wait 500
+waitfile $T/log/4.req
 send \e
 expect request cancelled
 send \x04
@@ -86,7 +89,7 @@ drive quit <<'EOF2'
 expect pic fake/m
 send stuck\r
 expect Working
-wait 300
+waitfile $T/log/5.req
 send \x03
 wait 100
 send \x03
@@ -376,14 +379,14 @@ printf 'alpha\nbeta\ngamma\n' > "$T/ws2/e.txt"
 spid2=$!
 trap 'kill "$spid2" 2>/dev/null; cleanup' EXIT HUP INT TERM
 i=0
-while [ ! -s "$T/port2" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 2"; sleep 0.05; done
+while [ ! -s "$T/port2" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server 2"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"r","contextWindow":200000,"reasoning":true}]}}}' \
     "$(cat "$T/port2")" > "$T/models2.json"
 export PIC_MODELS_FILE="$T/models2.json"
 drive2() { # NAME [pic args]: the second journal and workspace
     name=$1
     shift
-    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --db "$T/j2" --workspace "$T/ws2" --model fake/r "$@" ||
+    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --tui-mode regular --db "$T/j2" --workspace "$T/ws2" --model fake/r "$@" ||
         fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
 }
 pic2() { "$PIC" --db "$T/j2" --workspace "$T/ws2" "$@"; }
@@ -463,7 +466,7 @@ expect Response was truncated before completion.
 send retry\r
 expect Retrying (2/3)
 expect (esc to cancel)
-wait 300
+waitfile $T/log2/9.req
 send \e
 expect request cancelled
 wait 1500
@@ -478,7 +481,7 @@ drive2 keys <<'EOF2'
 expect pic fake/r
 send hold\r
 expect Working
-wait 300
+waitfile $T/log2/13.req
 send \x10
 expect model
 send \x0c
@@ -535,7 +538,7 @@ printf -- '---\nname: tui2demo\ndescription: A demo skill\n---\nDo the demo.\n' 
 spid3=$!
 trap 'kill "$spid2" "$spid3" 2>/dev/null; cleanup' EXIT HUP INT TERM
 i=0
-while [ ! -s "$T/port3" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 3"; sleep 0.05; done
+while [ ! -s "$T/port3" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server 3"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"q","contextWindow":200000},{"id":"r","contextWindow":200000}]}}}' \
     "$(cat "$T/port3")" > "$T/models3.json"
 export PIC_MODELS_FILE="$T/models3.json" PIC_NO_NATIVE_CLIPBOARD=1
@@ -545,7 +548,7 @@ export TERM=xterm-256color
 drive3() { # NAME [pic args]: the third journal and workspace
     name=$1
     shift
-    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --db "$T/j3" --workspace "$T/ws3" --model fake/m "$@" ||
+    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --tui-mode regular --db "$T/j3" --workspace "$T/ws3" --model fake/m "$@" ||
         fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
 }
 pic3() { "$PIC" --db "$T/j3" --workspace "$T/ws3" "$@"; }
@@ -720,14 +723,14 @@ H=$S/bash_hold.sse
 spid4=$!
 trap 'kill "$spid2" "$spid3" "$spid4" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
 i=0
-while [ ! -s "$T/port4" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 4"; sleep 0.05; done
+while [ ! -s "$T/port4" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server 4"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
     "$(cat "$T/port4")" > "$T/models4.json"
 export PIC_MODELS_FILE="$T/models4.json"
 drive4() { # NAME [pic args]: the fourth journal and workspace
     name=$1
     shift
-    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --db "$T/j4" --workspace "$T/ws4" --model fake/m "$@" ||
+    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --tui-mode regular --db "$T/j4" --workspace "$T/ws4" --model fake/m "$@" ||
         fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
 }
 pic4() { "$PIC" --db "$T/j4" --workspace "$T/ws4" "$@"; }
@@ -916,3 +919,182 @@ send \x04
 EOF2
 if grep -q 'zzh-hidden' "$T/atignore.tx"; then fail "an ignored file was offered by @file completion"; fi
 printf 'PASS: @file completion omits files named by .fslignore\n'
+
+# ---- fullscreen, Pi's default tuiMode ------------------------------------
+# The alternate screen: a transcript viewport over a pinned editor and footer.
+mkdir "$T/log5" "$T/ws5"
+# 1 text, 2 "Hello" and then nothing (quit while it streams)
+"$SERVER" "$T/port5" "$T/log5" 300 "sse:$S/text.sse" "hang:$S/text.sse:492" &
+spid5=$!
+trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
+i=0
+while [ ! -s "$T/port5" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 5"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
+    "$(cat "$T/port5")" > "$T/models5.json"
+export PIC_MODELS_FILE="$T/models5.json"
+drive5() { # NAME ROWS [pic args]: the fifth journal, no --tui-mode (the default)
+    name=$1
+    rows=$2
+    shift 2
+    "$DRIVE" "$T/$name.tx" 80 "$rows" "$PIC" --db "$T/j5" --workspace "$T/ws5" --model fake/m "$@" ||
+        fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
+}
+pic5() { "$PIC" --db "$T/j5" --workspace "$T/ws5" "$@"; }
+# FILE SEQ: the byte offset of the last SEQ in FILE (-1: none)
+last_at() { perl -0777 -ne 'BEGIN { $s = shift; $s =~ s/\\e/\e/g } print rindex($_, $s), "\n"' "$2" "$1"; }
+# FILE: the text written after the alternate screen was last left, escapes removed
+after_leave() {
+    perl -0777 -ne '$i = rindex($_, "\e[?1049l"); $_ = $i < 0 ? "" : substr($_, $i + 8);
+        s/\e\][^\a]*\a//g; s/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g; print' "$1"
+}
+
+# Enter and leave: the alternate screen and mouse reporting go on and off; on
+# exit the transcript is printed to the normal screen (fullscreenExitOutput).
+drive5 fs 24 <<'EOF2'
+expect pic fake/m
+send hello\r
+expect Hello, "world"
+send \x04
+expect pic: conversation
+EOF2
+on=$(last_at "$T/fs.tx" '\e[?1049h')
+off=$(last_at "$T/fs.tx" '\e[?1049l')
+[ "$on" -ge 0 ] || fail "fullscreen: the alternate screen was not entered"
+[ "$off" -gt "$on" ] || fail "fullscreen: the alternate screen was not left"
+[ "$(last_at "$T/fs.tx" '\e[?1006h')" -ge 0 ] || fail "fullscreen: no mouse reporting"
+[ "$(last_at "$T/fs.tx" '\e[?1000l')" -gt "$on" ] || fail "fullscreen: mouse reporting left on"
+after_leave "$T/fs.tx" > "$T/fs.out"
+grep -q 'pic fake/m' "$T/fs.out" && grep -q '^ hello' "$T/fs.out" && grep -q 'Hello, "world"' "$T/fs.out" &&
+    grep -q 'pic: conversation' "$T/fs.out" || fail "fullscreen: the transcript was not printed on exit: $(cat "$T/fs.out")"
+printf 'PASS: fullscreen enters and leaves the alternate screen; the transcript is printed on exit\n'
+
+# Scrolling: PageUp shows earlier lines and Pi's jump-to-latest label, Ctrl+End
+# follows again, the wheel scrolls, Ctrl+Home reaches the top; a drag selects
+# and copies (OSC 52; PIC_NO_NATIVE_CLIPBOARD keeps the real clipboard out).
+drive5 scroll 12 tui -c <<'EOF2'
+expect Hello, "world"
+send \e[5~
+expect Jump to latest message
+send \e[1;5F
+wait 300
+send \e[<64;10;2M
+expect Jump to latest message
+send \e[6~
+send \e[6~
+send \e[1;5H
+expect pic fake/m
+send \e[<0;1;1M
+send \e[<32;10;1M
+send \e[<0;10;1m
+expect Copied!
+send \x04
+expect pic: conversation
+EOF2
+grep -aqF "$(printf '\033]52;c;cGljIGZha2UvbQ==')" "$T/scroll.tx" || fail "fullscreen: the selection was not copied"
+printf 'PASS: fullscreen PageUp/PageDown, Ctrl+Home/End and the wheel scroll the transcript; a drag copies\n'
+
+# The transcript scrolls while a reply streams: PageUp during the request
+# holds the view while the dock below keeps drawing; Ctrl+End follows again.
+drive5 stream 12 tui -c <<'EOF2'
+expect Hello, "world"
+send again\r
+expect Hello
+send \e[5~
+expect Jump to latest message
+expect Working
+send \e[1;5F
+expect Hello
+send \x04
+expect pic: conversation
+EOF2
+printf 'PASS: fullscreen scrolls while a reply streams\n'
+
+# fullscreenCopyOnSelect false: a selection waits for Ctrl+X.
+pic5 settings fullscreenCopyOnSelect false
+drive5 ctrlx 12 tui -c <<'EOF2'
+expect Hello, "world"
+send \e[1;5H
+expect pic fake/m
+send \e[<0;1;1M
+send \e[<32;10;1M
+send \e[<0;10;1m
+wait 300
+send \x18
+expect Copied!
+send \x04
+expect pic: conversation
+EOF2
+pic5 settings --unset fullscreenCopyOnSelect
+[ "$(grep -ac 'Copied!' "$T/ctrlx.tx")" -ge 1 ] || fail "fullscreen: Ctrl+X did not copy the selection"
+printf 'PASS: fullscreenCopyOnSelect false copies the selection with Ctrl+X\n'
+
+# fullscreenExitOutput resume-hint: leaving prints only the conversation line.
+pic5 settings fullscreenExitOutput resume-hint
+drive5 hint 24 <<'EOF2'
+expect pic fake/m
+send \x04
+EOF2
+pic5 settings --unset fullscreenExitOutput
+after_leave "$T/hint.tx" > "$T/hint.out"
+grep -q 'pic fake/m' "$T/hint.out" && fail "resume-hint: the transcript was printed"
+printf 'PASS: fullscreenExitOutput resume-hint prints no transcript\n'
+
+# A resize redraws the frame at the new size.
+drive5 resize 24 tui -c <<'EOF2'
+expect Hello, "world"
+size 60 16
+expect Hello, "world"
+send \x04
+expect pic: conversation
+EOF2
+printf 'PASS: fullscreen redraws on resize\n'
+
+# SIGTERM and a crash signal put the screen back.
+for sig in 15 11; do
+    drive5 "sig$sig" 24 <<EOF2
+expect pic fake/m
+signal $sig
+EOF2
+    on=$(last_at "$T/sig$sig.tx" '\e[?1049h')
+    [ "$on" -ge 0 ] || fail "signal $sig: fullscreen was not on"
+    [ "$(last_at "$T/sig$sig.tx" '\e[?1049l')" -gt "$on" ] || fail "signal $sig: the alternate screen was not left"
+    [ "$(last_at "$T/sig$sig.tx" '\e[?1000l')" -gt "$on" ] || fail "signal $sig: mouse reporting left on"
+    [ "$(last_at "$T/sig$sig.tx" '\e[?2004l')" -gt "$on" ] || fail "signal $sig: bracketed paste left on"
+done
+printf 'PASS: SIGTERM and SIGSEGV leave the alternate screen and restore the terminal\n'
+
+# Regular mode, by flag and by setting: no alternate screen.
+drive5 regular 24 --tui-mode regular <<'EOF2'
+expect pic fake/m
+send \x04
+EOF2
+[ "$(last_at "$T/regular.tx" '\e[?1049h')" -lt 0 ] || fail "--tui-mode regular entered the alternate screen"
+if "$PIC" --tui-mode wide tui > "$T/badmode.out" 2>&1; then fail "--tui-mode wide was accepted"; fi
+grep -q 'Valid values: regular, fullscreen' "$T/badmode.out" || fail "--tui-mode: $(cat "$T/badmode.out")"
+# /settings lists Pi's entries; Enter on TUI mode switches to regular at once and saves it.
+drive5 settings 24 <<'EOF2'
+expect pic fake/m
+send /settings\r
+expect TUI mode                   fullscreen
+expect Fullscreen exit output     transcript
+expect Fullscreen scrollbar       auto
+expect Fullscreen copy on select  true
+expect Fullscreen wheel scrolling auto
+send \e[B\e[B\e[B\e[B
+wait 200
+send \r
+wait 300
+send \e
+expect TUI mode: regular
+send \x04
+EOF2
+[ "$(last_at "$T/settings.tx" '\e[?1049l')" -gt "$(last_at "$T/settings.tx" '\e[?1049h')" ] ||
+    fail "settings: switching to regular did not leave the alternate screen"
+[ "$(pic5 settings tuiMode)" = regular ] || fail "settings: tuiMode not saved"
+drive5 setreg 24 <<'EOF2'
+expect pic fake/m
+send \x04
+EOF2
+[ "$(last_at "$T/setreg.tx" '\e[?1049h')" -lt 0 ] || fail "tuiMode regular entered the alternate screen"
+pic5 settings --unset tuiMode
+printf 'PASS: regular mode by --tui-mode and by setting; /settings has the fullscreen entries\n'

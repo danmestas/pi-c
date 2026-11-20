@@ -6,7 +6,7 @@ Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde
 - C core and tests; Make/POSIX shell orchestration; Python frozen at its current helpers.
 - Dependencies: vendored libfossil + SQLite, zlib and BearSSL only, each pinned file by file (`vendor/*/SHA256SUMS`). The binary links only libc, libm and pthread. No libcurl, no system TLS, no iconv, no `-ldl`.
 - Credentials: API keys and provider-sanctioned OAuth only, never subscription tokens; a separate credential project after stage 2 (`docs/credential-project.md`).
-- No-OS reachability (2026-11-20): every feature is designed so the optional build without an operating system stays reachable. Anything that touches the OS (files, processes, clocks, entropy, locks, the network, the terminal) goes through `pic_platform` or `pic_executor`, never around them; a seam an implementation lacks degrades the feature with a recorded error, not a crash. New plans say how their feature behaves in that build (works, routes to the runner, or is unavailable).
+- No-OS stays possible (2026-11-20): running without an operating system is one optional build path, not a constraint on every design. Keep it reachable: prefer the existing `pic_platform` and `pic_executor` seams when new code touches the OS and doing so is cheap, and keep host-only code (processes, sockets, the terminal) in a few clearly marked places a no-OS build could leave out. Don't refactor working code for it ahead of that build.
 - Every stage ends in a command you can run and a test that crashes it. Qualification extras (MC/DC, Fil-C, PGO, contract registry, remote lifecycle) come back only when a stage needs them.
 - Providers (2026-11-18): any model, not one vendor. Required: Anthropic, OpenAI, OpenRouter, and any OpenAI-compatible server (local or hosted); Gemini optional. Everything above the adapters (journal, tools, sessions, compaction) is provider-neutral; provider quirks stay inside their adapter.
 - Compaction (2026-11-18): pic's own, Pi's algorithm and prompts, identical for every model. Inside the Anthropic adapter, thinking blocks are stripped from turns kept verbatim after a compaction (current Claude models reject a changed history before a thinking block). Anthropic's server-side compaction may come later as a Claude-only optimisation, never the foundation.
@@ -58,7 +58,9 @@ Rows are never shown as files and no disk is scanned. Because requests are keyed
 6. zit bridge: `pic clone zit:PATH` through a local `zit serve`, never orphaned.
 7. Landings and dogfood: `pic land`, then work on pi-c from the store for a week (exit test).
 
-**Open:** where scratch check-ins live (private if libfossil supports it, else a runner-only clone); whether user state needs its own file if contention p99 exceeds 100 ms; the zit pipe transport; whether the agent may commit on its own (default no); the rule for untracked files a command creates.
+**Decided (2026-11-20):** user state stays in the one store file. A synthetic worst case (8 writers beside back-to-back 100 ms write transactions) measured user-state writes at p50 113 ms, p99 425 ms, max 789 ms, none failing; a real clone holds the lock about 85 ms per round. Instead of splitting, libfossil keeps its write transactions short, and the measurement is repeated with a real clone before revisiting.
+
+**Open:** where scratch check-ins live (private if libfossil supports it, else a runner-only clone); the zit pipe transport; whether the agent may commit on its own (default no); the rule for untracked files a command creates.
 
 ## Stage 5: sessions and compaction
 

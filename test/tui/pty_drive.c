@@ -4,9 +4,13 @@
  *   expect TEXT     wait (up to 30 s) until TEXT appears in the output
  *                   received since the last expect; fail otherwise
  *   wait MS         pause
+ *   waitfile PATH   wait (up to 30 s) until PATH exists; a leading $NAME/
+ *                   is that environment variable (a condition, not a pause)
  *   size COLS ROWS  resize the terminal (SIGWINCH reaches the program)
+ *   signal NUM      send the program signal NUM; it is then expected to die of it
  * Every byte the program writes is copied to TRANSCRIPT. Exits 0 when the
- * script finished and the program exited 0 within 30 s afterwards (generous: CI machines run loaded).
+ * script finished and the program exited 0 (or died of the signal sent)
+ * within 30 s afterwards (generous: CI machines run loaded).
  * Usage: pty_drive TRANSCRIPT COLS ROWS PROGRAM [ARGS...] < script */
 #include <errno.h>
 #include <fcntl.h>
@@ -119,7 +123,7 @@ int main(int argc, char **argv) {
     struct winsize ws;
     char line[4096], out[4096];
     pid_t pid;
-    int status = 0;
+    int status = 0, sig = 0;
     if (argc < 5) {
         fprintf(stderr, "usage: pty_drive TRANSCRIPT COLS ROWS PROGRAM [ARGS...] < script\n");
         return 2;
@@ -143,6 +147,7 @@ int main(int argc, char **argv) {
             _exit(126);
         }
         (void)ioctl(slave, TIOCSCTTY, 0);
+        (void)ioctl(slave, TIOCSWINSZ, &ws); /* macOS: the size set on the master before the open is not kept */
         (void)dup2(slave, 0);
         (void)dup2(slave, 1);
         (void)dup2(slave, 2);
@@ -169,6 +174,23 @@ int main(int argc, char **argv) {
                     return 1;
                 }
             }
+        } else if (strncmp(line, "waitfile ", 9) == 0) {
+            char path[4096];
+            const char *want = line + 9, *slash = strchr(want, '/');
+            const char *val = want[0] == '$' && slash ? getenv(strndup(want + 1, (size_t)(slash - want - 1))) : NULL;
+            long until = now_ms() + 30000;
+            if (val) {
+                (void)snprintf(path, sizeof path, "%s%s", val, slash);
+            } else {
+                (void)snprintf(path, sizeof path, "%s", want);
+            }
+            while (access(path, F_OK) != 0) {
+                if (now_ms() > until || !pump(50)) {
+                    fprintf(stderr, "pty_drive: never saw file \"%s\"\n", path);
+                    kill(pid, SIGKILL);
+                    return 1;
+                }
+            }
         } else if (strncmp(line, "wait ", 5) == 0) {
             long until = now_ms() + atol(line + 5);
             while (now_ms() < until) {
@@ -178,6 +200,9 @@ int main(int argc, char **argv) {
             ws.ws_col = (unsigned short)atoi(line + 5);
             ws.ws_row = (unsigned short)atoi(strchr(line + 5, ' ') ? strchr(line + 5, ' ') + 1 : "24");
             (void)ioctl(master, TIOCSWINSZ, &ws);
+        } else if (strncmp(line, "signal ", 7) == 0) {
+            sig = atoi(line + 7);
+            (void)kill(pid, sig);
         }
     }
     {
@@ -198,6 +223,9 @@ int main(int argc, char **argv) {
             kill(pid, SIGKILL);
             return 1;
         }
+    }
+    if (sig) {
+        return WIFSIGNALED(status) && WTERMSIG(status) == sig ? 0 : 1;
     }
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 1;
 }

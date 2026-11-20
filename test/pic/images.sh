@@ -51,7 +51,7 @@ serve() { # SPEC...: a fresh server, journal and workspace (with dot.png)
     i=0
     while [ ! -s "$T/port$n" ]; do
         i=$((i + 1))
-        [ "$i" -lt 100 ] || fail "server did not start"
+        [ "$i" -lt 600 ] || fail "server did not start"
         sleep 0.05
     done
     # One provider per API at the fake server; "see" takes images, "blind" does not (Pi's default).

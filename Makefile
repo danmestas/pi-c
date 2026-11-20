@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-pic-run test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -80,11 +80,11 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/prune.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/tree.c src/commands.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/view.c src/tui/markdown.c src/tui/highlight.c src/skills.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/bash.c src/context.c src/prompts.c \
+PIC_SRC := src/store.c src/prune.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/tree.c src/commands.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/view.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/skills.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/bash.c src/context.c src/prompts.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/gemini.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/provider_gemini.c src/http.c src/net.c src/xfer.c src/cred.c \
 	src/models.c src/transform.c src/main.c
-PIC_HDR := src/pic.h src/tui/highlight.h src/gemini.h src/image.h src/platform.h src/input.h src/ca_bundle.inc src/userdb.h src/sqlar.h src/compact.h src/events.h src/catalog.h src/models.h src/tui/fuzzy.h src/tui/atfile.h src/tui/view.h src/tui/markdown.h src/tui/tui.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/sse.h src/anthropic.h src/openai_chat.h src/openai_responses.h src/provider_http.h src/http.h \
+PIC_HDR := src/pic.h src/tui/highlight.h src/gemini.h src/image.h src/platform.h src/input.h src/ca_bundle.inc src/userdb.h src/sqlar.h src/compact.h src/events.h src/catalog.h src/models.h src/tui/fuzzy.h src/tui/atfile.h src/tui/view.h src/tui/viewport.h src/tui/markdown.h src/tui/tui.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/sse.h src/anthropic.h src/openai_chat.h src/openai_responses.h src/provider_http.h src/http.h \
 	src/net.h src/xfer.h src/cred.h src/commands.h \
 	src/models.h src/prompts.h src/skills.h src/ignore.h
 PIC_VENDOR := vendor/libfossil
@@ -167,10 +167,27 @@ install-pic: test-pic
 	mv -f $(PIC_INSTALL_DIR)/.pic.new $(PIC_INSTALL_DIR)/pic
 	@printf 'installed %s/pic\n' "$(PIC_INSTALL_DIR)"
 
-# Benchmarks run on release-flag objects, so they measure what users run.
-build/pic/pic_bench: bench/pic_bench.c $(PIC_SRC) $(PIC_HDR) $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
+# pic's own sources compile once each into per-flavor objects (header
+# dependencies via -MMD), so a parallel make spreads them over every core.
+# Dev adds the sanitizers and crash points; release has neither.
+PIC_OBJ := $(PIC_SRC:src/%.c=%.o)
+PIC_DEV_OBJ := $(PIC_OBJ:%=build/pic/dev/obj/%)
+PIC_REL_OBJ := $(PIC_OBJ:%=build/pic/release/obj/%)
+
+build/pic/dev/obj/%.o: src/%.c
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) -O2 $(PIC_INC) $(PIC_NET_INC) -o $@ bench/pic_bench.c $(filter-out src/main.c,$(PIC_SRC)) \
+	$(CC) $(PIC_WARN) $(PIC_SAN) -DPIC_FAULTS $(PIC_INC) $(PIC_NET_INC) -MMD -MP -c -o $@ $<
+
+build/pic/release/obj/%.o: src/%.c
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) -O2 $(PIC_INC) $(PIC_NET_INC) -MMD -MP -c -o $@ $<
+
+-include $(PIC_DEV_OBJ:.o=.d) $(PIC_REL_OBJ:.o=.d)
+
+# Benchmarks run on release-flag objects, so they measure what users run.
+build/pic/pic_bench: bench/pic_bench.c $(filter-out build/pic/release/obj/main.o,$(PIC_REL_OBJ)) $(PIC_HDR) $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) -O2 $(PIC_INC) $(PIC_NET_INC) -o $@ bench/pic_bench.c $(filter-out build/pic/release/obj/main.o,$(PIC_REL_OBJ)) \
 		$(PIC_REL_V) build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
 
 bench-pic: build/pic/pic_bench build/pic/release/pic
@@ -182,11 +199,6 @@ bench-pic-record: build/pic/pic_bench build/pic/release/pic
 build/pic/fake_server: test/pic/fake_server.c
 	@mkdir -p $(@D)
 	$(CC) -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -O1 -o $@ test/pic/fake_server.c
-
-test-provider: build/pic/dev/pic build/pic/release/pic build/pic/fake_server
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" \
-		sh test/pic/provider.sh
-	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/provider.sh --no-faults
 
 test-http: build/pic/dev/test_http
 	build/pic/dev/test_http
@@ -246,62 +258,59 @@ build/pic/dev/live_probe: test/pic/live_probe.c $(PIC_NET) src/net.h src/http.h 
 	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/live_probe.c $(PIC_NET) \
 		src/anthropic.c src/sse.c $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
-build/pic/release/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
+build/pic/release/pic: $(PIC_REL_OBJ) $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) -O2 $(PIC_INC) $(PIC_NET_INC) -o $@ $(PIC_SRC) $(PIC_REL_V) \
-		build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
+	$(CC) -O2 -o $@ $(PIC_REL_OBJ) $(PIC_REL_V) build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
 
-build/pic/dev/pic: $(PIC_SRC) $(PIC_HDR) $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
+build/pic/dev/pic: $(PIC_DEV_OBJ) $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) $(PIC_SAN) -DPIC_FAULTS $(PIC_INC) $(PIC_NET_INC) -o $@ $(PIC_SRC) $(PIC_DEV_V) \
-		build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+	$(CC) $(PIC_SAN) -o $@ $(PIC_DEV_OBJ) $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
 pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
 # Tests and benchmarks never touch the real ~/.pic: a private HOME, no network catalog.
-test-pic test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
-test-pic test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
+test-pic test-pic-run test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
+test-pic test-pic-run test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
 
-test-pic: test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills test-provider build/pic/dev/pic build/pic/release/pic build/pic/pty_drive
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/crash.sh
-	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/crash.sh --no-faults
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/tools.sh
-	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/tools.sh --no-faults
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/migrate.sh
-	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/migrate.sh
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/sessions.sh
-	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/sessions.sh --no-faults
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/compact.sh
-	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/compact.sh --no-faults
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/images.sh
-	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/images.sh --no-faults
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/events.sh
-	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/events.sh
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/interrupt.sh
-	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/interrupt.sh
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/steer.sh
-	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/steer.sh
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/bash.sh
-	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/bash.sh
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/chat.sh
-	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/chat.sh
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/export_pi.sh
-	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/export_pi.sh
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/catalog.sh
-	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/catalog.sh
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/cost.sh
-	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/cost.sh
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/slash.sh
-	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/slash.sh
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/projects.sh
-	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/projects.sh
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/prompts.sh
-	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/prompts.sh
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/skills.sh
-	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/skills.sh
-	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" sh test/tui/tui.sh
-	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" sh test/tui/tui.sh
+# test-pic builds everything and runs every suite in parallel, one job per
+# core by default (JOBS=1 restores the serial order). Each script owns a
+# private temp dir, HOME and server port, so they do not share state; each
+# runs under test/run-logged.sh, which keeps its output in build/pic/logs and
+# prints the log only when the script fails.
+JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+PIC_LOGDIR := build/pic/logs
+PIC_RUN := sh test/run-logged.sh $(PIC_LOGDIR)
+PIC_DEV_ENV := ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive"
+PIC_REL_ENV := PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive"
+
+# name:script, with a "!" suffix on the name when the release run takes --no-faults.
+PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pic/migrate.sh \
+	sessions!:test/pic/sessions.sh compact!:test/pic/compact.sh images!:test/pic/images.sh \
+	events:test/pic/events.sh interrupt:test/pic/interrupt.sh steer:test/pic/steer.sh \
+	bash:test/pic/bash.sh chat:test/pic/chat.sh export_pi:test/pic/export_pi.sh \
+	catalog:test/pic/catalog.sh cost:test/pic/cost.sh slash:test/pic/slash.sh projects:test/pic/projects.sh \
+	prompts:test/pic/prompts.sh skills:test/pic/skills.sh tui:test/tui/tui.sh \
+	provider!:test/pic/provider.sh
+PIC_SCRIPT_NAMES := $(foreach e,$(PIC_SCRIPTS),$(subst !,,$(firstword $(subst :, ,$(e)))))
+PIC_RUN_TARGETS := $(foreach n,$(PIC_SCRIPT_NAMES),run-$(n)-dev run-$(n)-rel)
+
+define pic_script_rules
+run-$(1)-dev: build/pic/dev/pic build/pic/fake_server build/pic/pty_drive
+	@$$(PIC_RUN) $(1)-dev $$(PIC_DEV_ENV) sh $(2)
+run-$(1)-rel: build/pic/release/pic build/pic/fake_server build/pic/pty_drive
+	@$$(PIC_RUN) $(1)-rel $$(PIC_REL_ENV) sh $(2) $(3)
+endef
+$(foreach e,$(PIC_SCRIPTS),$(eval $(call pic_script_rules,$(subst !,,$(firstword $(subst :, ,$(e)))),$(lastword $(subst :, ,$(e))),$(if $(findstring !,$(firstword $(subst :, ,$(e)))),--no-faults))))
+
+.PHONY: $(PIC_RUN_TARGETS) test-pic-run
+test-pic:
+	@rm -rf $(PIC_LOGDIR) && mkdir -p $(PIC_LOGDIR)
+	$(MAKE) -k -j$(JOBS) test-pic-run
+
+test-provider: run-provider-dev run-provider-rel
+
+test-pic-run: test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-xfer test-prompts test-skills $(PIC_RUN_TARGETS)
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)
@@ -310,8 +319,8 @@ build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 test-sse: build/pic/dev/test_sse
 	build/pic/dev/test_sse
 
-PIC_TUI_UNITS := src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/view.c src/tui/markdown.c src/tui/highlight.c src/ignore.c src/input.c src/platform.c
-build/pic/dev/test_tui: test/tui/test_tui.c $(PIC_TUI_UNITS) build/pic/dev/vendor/sqlite3.o src/ignore.h src/tui/highlight.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/tui/view.h src/tui/markdown.h
+PIC_TUI_UNITS := src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/view.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/ignore.c src/input.c src/platform.c
+build/pic/dev/test_tui: test/tui/test_tui.c $(PIC_TUI_UNITS) build/pic/dev/vendor/sqlite3.o src/ignore.h src/tui/highlight.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/tui/view.h src/tui/viewport.h src/tui/markdown.h
 	@mkdir -p $(@D)
 	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc -isystem $(PIC_VENDOR) -o $@ test/tui/test_tui.c $(PIC_TUI_UNITS) build/pic/dev/vendor/sqlite3.o $(PIC_LIBS)
 

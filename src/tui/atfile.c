@@ -153,6 +153,16 @@ static int cmp(const void *pa, const void *pb)
     return strcmp(a->path, b->path);
 }
 
+/* Case-insensitive substring test (ASCII); strcasestr is not standard C. */
+static int contains_nocase(const char *hay, const char *needle)
+{
+    size_t n = strlen(needle);
+    for (; *hay; hay++)
+        if (strncasecmp(hay, needle, n) == 0)
+            return 1;
+    return n == 0;
+}
+
 /* Pi's scoreEntry on the name; the extra 20 is a fuzzy-only match. */
 static int rank_of(const char *name, const char *q, int is_dir)
 {
@@ -163,7 +173,7 @@ static int rank_of(const char *name, const char *q, int is_dir)
         s = 100;
     else if (strncasecmp(name, q, strlen(q)) == 0)
         s = 80;
-    else if (strcasestr(name, q))
+    else if (contains_nocase(name, q))
         s = 50;
     else
         s = 20;

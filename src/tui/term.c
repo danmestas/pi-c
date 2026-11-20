@@ -110,17 +110,43 @@ static int mod_word(long m)
     return m > 1 && ((m - 1) & 6) != 0;
 }
 
+/* An SGR mouse report: CSI < b ; x ; y M (press, drag, wheel) or m (release).
+ * b: low bits the button (3: none), +4 shift, +8 alt, +16 ctrl, +32 motion,
+ * +64 wheel (button 0 up, 1 down). x and y count from 1. */
+static void on_mouse(tui_keys *k, long v[3], char fin)
+{
+    tui_key *e = push(k, TUI_KEY_MOUSE);
+    if (!e)
+        return;
+    long b = v[0];
+    e->mx = v[1] > 0 ? (int)v[1] - 1 : 0;
+    e->my = v[2] > 0 ? (int)v[2] - 1 : 0;
+    e->alt = (b & 8) != 0;
+    if (b & 64) {
+        e->mouse = TUI_MOUSE_WHEEL;
+        e->button = (b & 1) ? 1 : -1;
+    } else {
+        e->button = (int)(b & 3);
+        e->mouse = fin == 'm' ? TUI_MOUSE_RELEASE : (b & 32) ? TUI_MOUSE_DRAG : TUI_MOUSE_PRESS;
+    }
+}
+
 static void on_csi(tui_keys *k, const char *p, size_t n, char fin)
 {
     long v[3];
     csi_params(p, n, v);
+    if (n > 0 && p[0] == '<') {
+        if (fin == 'M' || fin == 'm')
+            on_mouse(k, v, fin);
+        return;
+    }
     switch (fin) {
     case 'A': emit(k, v[1] == 3 ? TUI_KEY_ALT_UP : TUI_KEY_UP); break;
     case 'B': emit(k, TUI_KEY_DOWN); break;
     case 'C': emit(k, mod_word(v[1]) ? TUI_KEY_WORD_RIGHT : TUI_KEY_RIGHT); break;
     case 'D': emit(k, mod_word(v[1]) ? TUI_KEY_WORD_LEFT : TUI_KEY_LEFT); break;
-    case 'H': emit(k, TUI_KEY_HOME); break;
-    case 'F': emit(k, TUI_KEY_END); break;
+    case 'H': emit(k, v[1] == 5 ? TUI_KEY_CTRL_HOME : TUI_KEY_HOME); break;
+    case 'F': emit(k, v[1] == 5 ? TUI_KEY_CTRL_END : TUI_KEY_END); break;
     case 'Z': emit(k, TUI_KEY_BACKTAB); break;
     case '~':
         switch (v[0]) {
@@ -367,6 +393,27 @@ void tui_keys_flush(tui_keys *k)
 
 static struct termios saved_termios;
 static volatile sig_atomic_t saved_fd = -1;
+static volatile sig_atomic_t alt_fd = -1; /* fullscreen is on, on this fd */
+
+#define ALT_ON "\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[H"
+/* Ends a synchronized update a crash may have left open, too. */
+#define ALT_OFF "\x1b[?2026l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?7h\x1b[?1049l\x1b[?25h"
+
+void tui_term_alt(int fd, int on)
+{
+    static const char seq_on[] = ALT_ON, seq_off[] = ALT_OFF;
+    if (on && alt_fd < 0) {
+        if (write(fd, seq_on, sizeof seq_on - 1) < 0) {
+            /* the next frame is drawn anyway */
+        }
+        alt_fd = fd;
+    } else if (!on && alt_fd >= 0) {
+        alt_fd = -1;
+        if (write(fd, seq_off, sizeof seq_off - 1) < 0) {
+            /* nothing more to do */
+        }
+    }
+}
 
 int tui_term_raw(int fd)
 {
@@ -393,6 +440,8 @@ int tui_term_raw(int fd)
 
 void tui_term_restore(void)
 {
+    if (alt_fd >= 0)
+        tui_term_alt(alt_fd, 0);
     int fd = saved_fd;
     if (fd < 0)
         return;
