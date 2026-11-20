@@ -146,6 +146,53 @@ static void project_context(text *t, char *real) {
     }
 }
 
+static const char *replace_arg;
+static const char *append_arg[PIC_SYSTEM_APPEND_MAX];
+static size_t append_n;
+
+void pic_system_prompt_args(const char *replace, const char *const *append, size_t n) {
+    replace_arg = replace;
+    append_n = n < PIC_SYSTEM_APPEND_MAX ? n : PIC_SYSTEM_APPEND_MAX;
+    for (size_t i = 0; i < append_n; i++) {
+        append_arg[i] = append[i];
+    }
+}
+
+/* The contents of the regular file at path (a byte-order mark dropped), or NULL. */
+static char *read_text(const char *path) {
+    size_t len = 0;
+    int cut = 0;
+    char *buf = pic_input_read(path, INSTRUCTIONS_CAP, PIC_INPUT_TRUNCATE, &len, &cut);
+    if (buf && len >= 3 && memcmp(buf, "\xEF\xBB\xBF", 3) == 0) {
+        memmove(buf, buf + 3, len - 2);
+    }
+    return buf;
+}
+
+/* Pi's resolvePromptInput: the file's contents when input names a readable
+ * file, else input itself. NULL for an empty input. */
+static char *prompt_input(const char *input) {
+    char *text;
+    if (!*input) {
+        return NULL;
+    }
+    text = read_text(input);
+    return text ? text : strdup(input);
+}
+
+/* Pi's discoverSystemPromptFile: WORKSPACE/.pic/NAME when the workspace is
+ * trusted, else ~/.pic/NAME. */
+static char *discovered(const char *real, const char *name) {
+    char path[PATH_MAX], *home = getenv("HOME"), *text = NULL;
+    if (pic_trust_get(real) == 1 && snprintf(path, sizeof path, "%s/.pic/%s", real, name) < (int)sizeof path) {
+        text = read_text(path);
+    }
+    if (!text && home && *home && snprintf(path, sizeof path, "%s/.pic/%s", home, name) < (int)sizeof path) {
+        text = read_text(path);
+    }
+    return text;
+}
+
 char *pic_project_instructions(const char *workspace) {
     text t = {NULL, 0, 0, 0};
     char real[PATH_MAX];
@@ -170,11 +217,44 @@ char *pic_system_prompt(const char *workspace) {
     if (!realpath(workspace, real)) {
         (void)snprintf(real, sizeof real, "%s", workspace);
     }
-    adds(&t, preamble);
-    adds(&t, "\n\n");
-    adds(&t, tools_section);
-    adds(&t, "\n\n");
-    adds(&t, rules_section);
+    {
+        char *custom = replace_arg ? prompt_input(replace_arg) : discovered(real, "SYSTEM.md");
+        if (custom) { /* Pi's custom prompt replaces the preamble, the tools and the rules */
+            adds(&t, custom);
+            free(custom);
+        } else {
+            adds(&t, preamble);
+            adds(&t, "\n\n");
+            adds(&t, tools_section);
+            adds(&t, "\n\n");
+            adds(&t, rules_section);
+        }
+    }
+    {
+        text extra = {NULL, 0, 0, 0};
+        if (append_n == 0) {
+            char *found = discovered(real, "APPEND_SYSTEM.md");
+            if (found) {
+                adds(&extra, found);
+                free(found);
+            }
+        }
+        for (size_t i = 0; i < append_n; i++) {
+            char *one = prompt_input(append_arg[i]);
+            if (one) {
+                adds(&extra, extra.len ? "\n\n" : "");
+                adds(&extra, one);
+                free(one);
+            }
+        }
+        if (extra.len) {
+            adds(&t, "\n\n<addendum>\n");
+            adds(&t, extra.buf);
+            adds(&t, "\n</addendum>");
+        }
+        t.failed |= extra.failed;
+        free(extra.buf);
+    }
     if (*instructions) {
         adds(&t, "\n\n");
         adds(&t, instructions);
