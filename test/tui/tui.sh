@@ -615,7 +615,7 @@ send !echo nope\r
 expect a reply is running
 send \x03
 send queued one\r
-expect Follow-up: queued one
+expect Steering: queued one
 expect alt+up to edit all queued messages
 send \e[1;3A
 expect Restored 1 queued message to editor
@@ -629,6 +629,17 @@ EOF2
 grep -q 'Ran `printf ctx-out`' "$T/log3/3.req" || fail "bang: ! output did not go with the next message"
 ! grep -q 'Ran `printf ctx-out`' "$T/log3/2.req" || fail "bang: ! output went early"
 ! grep -q 'cat marker.txt' "$T/log3"/*.req || fail "bang: !! output went to the model"
+# The commands are journaled as Pi's bashExecution messages: in the log, the
+# Pi export and the model's next request; Alt+Up made the child forget the steer.
+pic3 log | grep -q 'bash \$ printf ctx-out' || fail "bang: the command is not in the log: $(pic3 log | tail -5)"
+pic3 log --json | grep -qF '"bash":{"command":"exit 3","output":"","exitCode":3,' || fail "bang: no exit code in the journal"
+pic3 log --json | grep -qF '"excludeFromContext":true' || fail "bang: no !! in the journal"
+mkdir "$T/pi3"
+pic3 export --pi "$T/pi3" > /dev/null || fail "bang: export --pi"
+cat "$T"/pi3/* | grep -qF '"role":"bashExecution","command":"printf ctx-out"' || fail "bang: the Pi export lacks the command"
+cat "$T"/pi3/* | grep -qF '"excludeFromContext":true' || fail "bang: the Pi export lacks the !! flag"
+[ "$(sqlite3 "$T/j3" "SELECT state FROM pic_queued WHERE text = 'queued one'")" = cleared ] || fail "queue: Alt+Up left the steer queued in the child"
+pic3 check > /dev/null || fail "bang: integrity"
 printf 'PASS: !cmd goes to the model with the next message, !!cmd does not; exit codes, Esc, no commands during a reply, Alt+Up restores the queue\n'
 
 # Editor keys: kill ring and yank, undo, the external editor, suspend; Esc
@@ -696,3 +707,169 @@ EOF2
 unset TERM_PROGRAM
 grep -aq "$(printf '\033')\]8;;https://example.com/page" "$T/links.tx" || fail "links: no OSC 8 hyperlink"
 printf 'PASS: links are OSC 8 hyperlinks where the terminal draws them\n'
+
+# Pi parity, round 3: steering over the child's command pipe, live tool output,
+# the retry countdown, queued messages handed back. A fourth server; connection
+# order is test order:
+#  1-2 live output   3-4 steer   5-7 follow-up   8 Alt+Up   9 Esc with a queue
+#  10-11 retry countdown   12 Esc in the wait   13-15 a request that fails
+mkdir "$T/log4" "$T/ws4"
+H=$S/bash_hold.sse
+"$SERVER" "$T/port4" "$T/log4" 300 "sse:$V/bash_live.sse" "sse:$V/done.sse" "sse:$H" "sse:$V/done.sse" "sse:$H" "sse:$V/done.sse" \
+    "sse:$V/done.sse" "sse:$H" "sse:$H" "retry:503:3" "sse:$V/done.sse" "retry:503:30" "retry:503:1" &
+spid4=$!
+trap 'kill "$spid2" "$spid3" "$spid4" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
+i=0
+while [ ! -s "$T/port4" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 4"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
+    "$(cat "$T/port4")" > "$T/models4.json"
+export PIC_MODELS_FILE="$T/models4.json"
+drive4() { # NAME [pic args]: the fourth journal and workspace
+    name=$1
+    shift
+    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --db "$T/j4" --workspace "$T/ws4" --model fake/m "$@" ||
+        fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
+}
+pic4() { "$PIC" --db "$T/j4" --workspace "$T/ws4" "$@"; }
+rpid=
+touch_when() { # FILE PATTERN TARGET: create TARGET once PATTERN is in FILE (waits up to 30s, then gives up)
+    (
+        n=0
+        until grep -aqF -- "$2" "$1" 2>/dev/null; do
+            n=$((n + 1))
+            [ "$n" -lt 600 ] || exit 0
+            sleep 0.05
+        done
+        : > "$3"
+    ) &
+    rpid=$!
+}
+
+# A bash call's output is shown while it runs, not only when it ends.
+touch_when "$T/live.tx" out-alpha "$T/ws4/live-release"
+drive4 live <<'EOF2'
+expect pic fake/m
+send live\r
+expect $ printf out-%s alpha
+expect out-alpha
+expect Elapsed
+expect out-beta
+expect Took
+expect All done.
+send \x04
+EOF2
+wait "$rpid" 2>/dev/null || :
+printf 'PASS: a running bash call shows its output as it arrives\n'
+
+# Enter while a reply runs steers it: the message is shown as queued, then as a
+# user message where it lands; the model sees it after the tool result.
+rm -f "$T/ws4/release" "$T/ws4/started"
+touch_when "$T/steer.tx" "Steering: steer this" "$T/ws4/release"
+drive4 steer <<'EOF2'
+expect pic fake/m
+send go\r
+expect $ touch started
+send steer this\r
+expect Steering: steer this
+expect alt+up to edit all queued messages
+expect All done.
+send \x04
+EOF2
+wait "$rpid" 2>/dev/null || :
+grep -aqE "$(printf '\033')\[48;(5;17|2;33;39;85)msteer this" "$T/steer.tx" || fail "steer: the delivered message is not shown as a user message"
+grep -qF 'steer this' "$T/log4/4.req" || fail "steer: request 2 lacks the steer: $(tail -c 600 "$T/log4/4.req")"
+! grep -qF 'steer this' "$T/log4/3.req" || fail "steer: sent with the first request"
+[ "$(pic4 log | grep -c 'you: steer this')" = 1 ] || fail "steer: not in the journal once: $(pic4 log | tail -8)"
+pic4 check > /dev/null || fail "steer: integrity"
+printf 'PASS: Enter steers a running reply: queued as Steering, then shown as a user message and sent after the tool result\n'
+
+# Alt+Enter (ESC CR) queues a follow-up that runs after the reply.
+rm -f "$T/ws4/release" "$T/ws4/started"
+touch_when "$T/follow.tx" "Follow-up: then this" "$T/ws4/release"
+drive4 follow <<'EOF2'
+expect pic fake/m
+send go\r
+expect $ touch started
+send then this\e\r
+expect Follow-up: then this
+expect ↑55 ↓60
+expect ↑85 ↓80
+send \x04
+EOF2
+wait "$rpid" 2>/dev/null || :
+grep -qF 'then this' "$T/log4/7.req" || fail "follow-up: the third request lacks it: $(tail -c 500 "$T/log4/7.req")"
+! grep -qF 'then this' "$T/log4/6.req" || fail "follow-up: delivered before the answer"
+printf 'PASS: Alt+Enter queues a follow-up that runs after the answer\n'
+
+# Alt+Up asks the child to forget its queue (clear_queue) and puts the text back; Esc aborts.
+rm -f "$T/ws4/release" "$T/ws4/started"
+drive4 dequeue <<'EOF2'
+expect pic fake/m
+send go\r
+expect $ touch started
+send to be restored\r
+expect Steering: to be restored
+send \e[1;3A
+expect Restored 1 queued message to editor
+expect > to be restored
+send \e
+expect request cancelled
+send \x03
+send \x04
+EOF2
+[ "$(sqlite3 "$T/j4" "SELECT state FROM pic_queued WHERE text = 'to be restored'")" = cleared ] || fail "dequeue: the child still holds the steer"
+printf 'PASS: Alt+Up clears the child'"'"'s queue and restores it to the editor; Esc aborts over the pipe\n'
+
+# Esc with messages queued: they come back to the editor, as Pi's restoreQueuedMessagesToEditor with abort.
+rm -f "$T/ws4/release" "$T/ws4/started"
+drive4 escq <<'EOF2'
+expect pic fake/m
+send go\r
+expect $ touch started
+send first queued\r
+expect Steering: first queued
+send \e
+expect request cancelled
+expect > first queued
+send \x03
+send \x04
+EOF2
+[ "$(sqlite3 "$T/j4" "SELECT state FROM pic_queued WHERE text = 'first queued'")" = cleared ] || fail "escq: the steer was not cleared"
+pic4 check > /dev/null || fail "escq: integrity"
+printf 'PASS: Esc on a running reply hands the queued messages back to the editor\n'
+
+# A retry with a delay counts down; Esc during the wait cancels it.
+drive4 retry <<'EOF2'
+expect pic fake/m
+send slow\r
+expect Retrying (2/4) in 3s
+expect (esc to cancel)
+expect in 2s
+expect All done.
+send \x04
+EOF2
+drive4 retrycancel <<'EOF2'
+expect pic fake/m
+send slower\r
+expect Retrying (2/4) in 30s
+expect in 29s
+send \e
+expect request cancelled
+send \x04
+EOF2
+printf 'PASS: a retry delay counts down in the status line and Esc during it cancels the request\n'
+
+# A request that fails hands back the follow-up it still held (a steer would have been delivered to it).
+drive4 failq <<'EOF2'
+expect pic fake/m
+send doomed\r
+expect Retrying (2/4) in 1s
+send never ran\e\r
+expect Follow-up: never ran
+expect Retry failed after
+expect > never ran
+send \x03
+send \x04
+EOF2
+pic4 check > /dev/null || fail "failq: integrity"
+printf 'PASS: a request that fails returns the queued follow-up to the editor\n'

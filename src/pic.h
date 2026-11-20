@@ -216,12 +216,36 @@ char *pic_session_text(pic_store *s, int64_t submission, const char *column);
     " k(cseq) AS (SELECT coalesce(max(x.seq), 0) FROM pic_entry x JOIN p ON p.seq = x.seq WHERE x.kind = 'compaction')," \
     " kk(cseq, kept) AS (SELECT cseq, coalesce((SELECT first_kept_seq FROM pic_entry WHERE seq = cseq), 0) FROM k)," \
     " v(seq, fresh) AS (SELECT x.seq, x.seq > kk.cseq FROM pic_entry x JOIN p ON p.seq = x.seq, kk" \
-    "   WHERE x.seq = kk.cseq OR (x.kind != 'compaction' AND x.seq >= kk.kept)) "
+    "   WHERE x.seq = kk.cseq OR (x.kind != 'compaction' AND x.seq >= kk.kept AND NOT EXISTS" \
+    "   (SELECT 1 FROM pic_bash b WHERE b.entry_seq = x.seq AND b.exclude))) "
 /* Pi's wording for a compaction summary sent as a user message (SQL text). */
 #define PIC_SUMMARY_SQL(col) \
     "('The conversation history before this point was compacted into the following summary:' || char(10) ||" \
     " char(10) || '<summary>' || char(10) || " col " || char(10) || '</summary>')"
 int pic_recover(pic_store *s);
+/* A command the user ran, journaled as Pi's bashExecution message: its own
+ * answered request in SESSION (NULL: a new conversation, "latest", or an id;
+ * the one used goes to session_out). output is the text as shown (ANSI
+ * sequences and CRs already removed); exit_code is ignored unless has_exit.
+ * exclude ("!!"): kept, but never sent to the model. full: the whole output
+ * of a truncated one, read back as pic:bash/SEQ; seq_out gets the entry. */
+typedef struct {
+    const char *command, *output;
+    int has_exit, exit_code, cancelled, truncated, exclude;
+    const char *full;
+    size_t full_len;
+} pic_bash_msg;
+int pic_bash_record(pic_store *s, const char *session, const pic_bash_msg *m, char *session_out, size_t cap,
+                    sqlite3_int64 *seq_out);
+/* The entry number the next journaled entry will have (names pic:bash/SEQ before it exists). */
+sqlite3_int64 pic_next_entry_seq(pic_store *s);
+/* pic bash: runs COMMAND in the workspace through the bash tool's supervisor and
+ * journals it with pic_bash_record; see bash.c. live: output so far, when set. */
+int pic_bash_run(pic_store *s, const char *workspace, const char *session, const char *command, int exclude,
+                 int exec_seconds, void (*live)(void *ctx, const char *text), void *ctx, pic_bash_msg *out,
+                 char *session_out, size_t cap);
+/* Wording of the message in the model's context (Pi's bashExecutionToText); malloc'd. */
+char *pic_bash_text(const pic_bash_msg *m);
 /* Steering and follow-ups (Pi's steer and follow_up) for the running
  * request, each journaled in its own transaction as it arrives (kind "steer"
  * or "follow_up"); the request owns them. pic_run delivers them: queued

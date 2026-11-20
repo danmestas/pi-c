@@ -104,7 +104,21 @@ static const char schema_sql[] =
     "  text TEXT NOT NULL,"
     "  state TEXT NOT NULL CHECK(state IN ('queued','delivered','cleared','returned')),"
     "  entry_seq INTEGER UNIQUE,"
-    "  created_ms INTEGER NOT NULL);";
+    "  created_ms INTEGER NOT NULL);"
+    /* A command the user ran (Pi's bashExecution message): the user entry
+     * entry_seq of its own already-answered request carries Pi's text for the
+     * model in body; this row keeps the parts. exclude: "!!", never sent to
+     * the model. full: the whole output when it was cut (read pic:bash/SEQ). */
+    "CREATE TABLE IF NOT EXISTS pic_bash("
+    "  entry_seq INTEGER PRIMARY KEY,"
+    "  command TEXT NOT NULL,"
+    "  output TEXT NOT NULL,"
+    "  exit_code INTEGER,"
+    "  cancelled INTEGER NOT NULL CHECK(cancelled IN (0,1)),"
+    "  truncated INTEGER NOT NULL CHECK(truncated IN (0,1)),"
+    "  exclude INTEGER NOT NULL CHECK(exclude IN (0,1)),"
+    "  full_sz INTEGER,"
+    "  full BLOB);";
 
 /* Links every new entry into its conversation: its parent is the session's
  * head, and the head moves to it. Run inside the inserting transaction, so
@@ -470,7 +484,12 @@ static const struct {
     {"result for a non-terminal effect",
      "SELECT count(*) FROM pic_entry e WHERE e.kind='tool_result' AND NOT EXISTS (SELECT 1 FROM pic_effect f WHERE f.id=e.effect_id AND f.state IN ('done','unknown','skipped'))"},
     {"answer count disagrees with status",
-     "SELECT count(*) FROM pic_submission s WHERE (SELECT count(*) FROM pic_entry e WHERE e.submission_id=s.id AND e.kind='answer') != (s.status='answered')"},
+     "SELECT count(*) FROM pic_submission s WHERE (SELECT count(*) FROM pic_entry e WHERE e.submission_id=s.id AND e.kind='answer') != (s.status='answered')"
+     " AND NOT EXISTS (SELECT 1 FROM pic_bash b JOIN pic_entry x ON x.seq=b.entry_seq WHERE x.submission_id=s.id)"},
+    {"bash message that is not the only user entry of an answered request",
+     "SELECT count(*) FROM pic_bash b WHERE NOT EXISTS (SELECT 1 FROM pic_entry e JOIN pic_submission u ON u.id=e.submission_id"
+     " WHERE e.seq=b.entry_seq AND e.kind='user' AND u.status='answered'"
+     " AND (SELECT count(*) FROM pic_entry x WHERE x.submission_id=u.id)=1)"},
     {"tool result in the wrong submission or before its call",
      "SELECT count(*) FROM pic_entry r JOIN pic_effect f ON f.id=r.effect_id JOIN pic_entry a ON a.seq=f.entry_seq"
      " WHERE r.kind='tool_result' AND (r.submission_id != a.submission_id OR r.seq < a.seq)"},

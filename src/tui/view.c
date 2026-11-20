@@ -591,6 +591,9 @@ void tui_footer_stats(const tui_footer *f, size_t cols, char *out, size_t cap) {
         tui_fmt_tokens(f->cache_write, num, sizeof num);
         n += (size_t)snprintf(left + n, sizeof left - n, "%sW%s", n ? " " : "", num);
     }
+    if (f->cost > 0) {
+        n += (size_t)snprintf(left + n, sizeof left - n, "%s$%.3f", n ? " " : "", f->cost);
+    }
     if (n) {
         (void)strncat(left, " ", sizeof left - strlen(left) - 1);
     }

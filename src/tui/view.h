@@ -47,11 +47,12 @@ typedef struct {
     const char *model;
     const char *level; /* thinking level; NULL or "": the model has none */
     int expanded;      /* tool output is expanded */
+    double cost;       /* the session's cost in dollars; <= 0: not shown */
 } tui_footer;
 
 /* Footer line 1: "~/dir (branch) • name"; ws is shortened to ~ under home. */
 void tui_footer_where(const char *ws, const char *home, const char *branch, const char *name, char *out, size_t cap);
-/* Footer line 2, dimmed and fitted to cols: "↑in ↓out Rcache Wcache pct%/window",
+/* Footer line 2, dimmed and fitted to cols: "↑in ↓out Rcache Wcache $cost pct%/window",
  * the percentage yellow past 70 and red past 90, the model right-aligned with
  * " • level" (" • thinking off" for "off"). */
 void tui_footer_stats(const tui_footer *f, size_t cols, char *out, size_t cap);

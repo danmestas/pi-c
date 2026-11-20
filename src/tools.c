@@ -352,7 +352,7 @@ static char *tool_read(const char *workspace, const pic_tool_args *a, const pic_
     if (!a->path) {
         return fail(is_error, "read needs a string input path");
     }
-    if (h->fetch && strncmp(a->path, "pic:output/", 11) == 0) {
+    if (h->fetch && (strncmp(a->path, "pic:output/", 11) == 0 || strncmp(a->path, "pic:bash/", 9) == 0)) {
         /* A command's full output, kept in the journal. */
         path = strdup(a->path);
         data = path ? h->fetch(h->ctx, a->path, &len) : NULL;
