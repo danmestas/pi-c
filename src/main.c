@@ -1,6 +1,7 @@
 /* pic command line: ask for work, run it durably, inspect the journal. */
 #include <errno.h>
 #include <signal.h>
+#include <stdint.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "commands.h"
 #include "net.h"
 #include "catalog.h"
 #include "userdb.h"
@@ -27,6 +29,8 @@ static const char *thinking_opt;
 /* --json: Pi-style events on stdout; --stream: stream reply text even when
  * stdout is not a terminal. */
 static int json_events, force_stream;
+/* --commands: Pi's RPC command lines on stdin steer ask and run (with --json). */
+static int commands;
 /* The line mode: ask prints the conversation it joined only when it changes. */
 static int quiet;
 static char last_session[64]; /* the line mode's conversation, set by ask */
@@ -35,7 +39,7 @@ static pic_events events;
 /* Ctrl-C: the first cancels the running request (pic_run settles it in the
  * journal), a second exits at once and the journal recovers on the next run. */
 static void on_interrupt(int sig) {
-    if (pic_interrupted) {
+    if (pic_interrupted == 1) { /* 2 is an abort command's: this is still the first Ctrl-C */
         (void)signal(sig, SIG_DFL);
         (void)raise(sig);
     }
@@ -229,7 +233,11 @@ static void print_usage(FILE *out) {
           "         --thinking LEVEL (off, minimal, low, medium, high, xhigh, max; the model's supported ones;\n"
           "           default: settings thinkingLevel:MODEL / defaultThinkingLevel, else medium)\n"
           "         --json (events on stdout, as Pi's JSON mode)  --stream (stream the reply even when piped)\n"
-          "         --context-window TOKENS (compact past this minus 16384; default: the model's, 0 never)\n",
+          "         --context-window TOKENS (compact past this minus 16384; default: the model's, 0 never)\n"
+          "         --commands (with --json, for ask and run: Pi's RPC command lines on stdin steer the running\n"
+          "           request: steer, follow_up, clear_queue, abort, set_steering_mode, set_follow_up_mode;\n"
+          "           each is journaled as it arrives. While a request runs its process owns the journal, so\n"
+          "           this is the only way to steer it: there is no separate steer command)\n",
           out);
 }
 
@@ -412,6 +420,43 @@ static int model_provider(pic_provider *p, const char *name, const char *url, co
     return pic_provider_for_model(p, &m, level, url, workspace, err, errcap);
 }
 
+/* What TEXT expands to: a skill (/skill:name ARGS) or a prompt template
+ * (/name ARGS), or NULL. For steering and follow-ups, where a skill that
+ * has gone simply leaves the text as typed. */
+static char *expand_template(void *workspace, const char *text) {
+    pic_prompts templates;
+    char *expanded = NULL;
+    if (strncmp(text, "/skill:", 7) == 0) {
+        pic_skills skills;
+        char err[256];
+        if (load_skills(&skills, workspace, NULL) == 0) {
+            if (pic_skills_expand(&skills, text, &expanded, err, sizeof err) < 0) {
+                expanded = NULL;
+            }
+            pic_skills_free(&skills);
+        }
+        return expanded;
+    }
+    if (text[0] == '/' && load_prompts(&templates, workspace) == 0) {
+        expanded = pic_prompts_expand(&templates, text);
+        pic_prompts_free(&templates);
+    }
+    return expanded;
+}
+
+/* pic_run, reading --commands from stdin meanwhile when asked to. */
+static int run_with_commands(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds) {
+    int rc;
+    if (commands) {
+        pic_commands_start(s, STDIN_FILENO, expand_template, (void *)(uintptr_t)workspace);
+    }
+    rc = pic_run(s, workspace, provider, exec_seconds);
+    if (commands) {
+        pic_commands_stop();
+    }
+    return rc;
+}
+
 /* submit under a fresh key, run with the model's provider, print the answer. */
 static int ask(pic_store *s, const char *workspace, const char *model, const char *url, int exec_seconds,
                const char *session, const char *text) {
@@ -433,17 +478,23 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
         if (found < 0) {
             return -1;
         }
-    } else if (text[0] == '/') { /* a prompt template: submit what it expands to */
-        pic_prompts templates;
-        if (load_prompts(&templates, workspace) == 0) {
-            expanded = pic_prompts_expand(&templates, text);
-            pic_prompts_free(&templates);
-        }
+    } else {
+        expanded = expand_template((void *)(uintptr_t)workspace, text); /* a prompt template */
     }
     rc = pic_submit(s, key, expanded ? expanded : text, session, &duplicate, joined, sizeof joined);
     free(expanded);
     if (rc != 0) {
         return -1;
+    }
+    { /* this request runs first, and commands steer it, whatever else the journal holds */
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(s->db, "SELECT id FROM pic_submission WHERE request_key = ?", -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                s->running = sqlite3_column_int64(q, 0);
+            }
+        }
+        sqlite3_finalize(q);
     }
     if (!quiet) {
         fprintf(stderr, "pic: session %s, request %s (pic cancel %s to stop it)\n", joined, key, key);
@@ -463,7 +514,7 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
         provider.context_window = context_window;
     }
     catch_interrupt();
-    rc = pic_run(s, workspace, &provider, exec_seconds);
+    rc = run_with_commands(s, workspace, &provider, exec_seconds);
     provider.free(&provider);
     /* The conversation as a Pi session file, for ctx (PIC_PI_EXPORT=0: off). */
     {
@@ -721,13 +772,14 @@ int main(int argc, char **argv) {
             break;
         }
     }
-    while (i < argc && (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0)) {
-        *(strcmp(argv[i], "--json") == 0 ? &json_events : &force_stream) = 1;
+    while (i < argc && (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 ||
+                        strcmp(argv[i], "--commands") == 0)) {
+        *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &commands) = 1;
         i++;
     }
     while (i + 1 < argc && strncmp(argv[i], "--", 2) == 0) {
-        if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0) {
-            *(strcmp(argv[i], "--json") == 0 ? &json_events : &force_stream) = 1;
+        if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 || strcmp(argv[i], "--commands") == 0) {
+            *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &commands) = 1;
             i++;
             continue;
         }
@@ -769,6 +821,10 @@ int main(int argc, char **argv) {
      * before anything is opened: a typo must not create a journal here. */
     if (i < argc && argv[i][0] == '-') {
         fprintf(stderr, "pic: unknown option %s\n", argv[i]);
+        return usage();
+    }
+    if (commands && (!json_events || i >= argc || (strcmp(argv[i], "ask") != 0 && strcmp(argv[i], "run") != 0))) {
+        fputs("pic: --commands takes Pi's command lines on stdin for ask or run, with --json\n", stderr);
         return usage();
     }
     /* The model: --model, else the default saved with pic models --default (or
@@ -997,7 +1053,7 @@ int main(int argc, char **argv) {
                 s.events = &events;
             }
             catch_interrupt();
-            rc = pic_run(&s, workspace, &provider, exec_seconds);
+            rc = run_with_commands(&s, workspace, &provider, exec_seconds);
         }
         if (provider.free) {
             provider.free(&provider);

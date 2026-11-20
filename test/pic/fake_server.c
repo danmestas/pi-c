@@ -5,6 +5,7 @@
  * Usage: fake_server PORT_FILE LOG_DIR DEADLINE_SECONDS SPEC...
  *   sse:FILE            200, chunked, FILE in 97-byte chunks
  *   status:CODE:FILE    CODE with FILE as the body (- for none), Retry-After: 0
+ *   retry:CODE:SECS     CODE with no body, Retry-After: SECS
  *   cut:FILE:N          200, chunked, the first N bytes of FILE, then close
  *   hang:FILE:N         200, chunked, the first N bytes of FILE, then hold
  * Connection k gets SPEC k; the last SPEC repeats. Requests are saved as
@@ -121,6 +122,17 @@ static void respond(int fd, const char *spec) {
     memcpy(kind, spec, (size_t)(colon - spec));
     kind[colon - spec] = '\0';
     rest = colon + 1;
+    if (strcmp(kind, "retry") == 0) {
+        char head[256];
+        int code = atoi(rest), h;
+        const char *secs = strchr(rest, ':');
+        h = snprintf(head, sizeof head,
+                     "HTTP/1.1 %d Scripted\r\nContent-Type: application/json\r\nRetry-After: %d\r\n"
+                     "request-id: req_fake\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                     code, secs ? atoi(secs + 1) : 0);
+        (void)send_all(fd, head, (size_t)h);
+        return;
+    }
     if (strcmp(kind, "status") == 0) {
         char head[256];
         int code = atoi(rest), h;

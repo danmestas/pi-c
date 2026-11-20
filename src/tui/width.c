@@ -230,18 +230,21 @@ typedef struct {
     tui_lines *out;
     size_t cols;
     buf cur, sgr, sgr_brk;
+    buf link, link_brk; /* the open OSC 8 hyperlink: its opening sequence */
     size_t curw;
     long brk;
     int prev_space, has_text;
     int dropping; /* just broke a line: spaces up to the next word are dropped */
 } wrap;
 
-static int emit(wrap *w, const char *s, size_t n, const buf *style)
+static int emit(wrap *w, const char *s, size_t n, const buf *style, const buf *link)
 {
     buf line = {0};
     int rc = buf_add(&line, s, n);
     if (rc == 0 && style->n)
         rc = buf_add(&line, ESC "[0m", 4);
+    if (rc == 0 && link->n)
+        rc = buf_add(&line, ESC "]8;;" ESC "\\", 7);
     if (rc == 0)
         rc = tui_lines_add(w->out, line.p ? line.p : "", line.n);
     free(line.p);
@@ -252,6 +255,7 @@ static int emit(wrap *w, const char *s, size_t n, const buf *style)
  * line, minus the spaces at its front); style is the SGR state at pos. */
 static int break_at(wrap *w, size_t pos, buf style)
 {
+    const buf *link = pos == w->cur.n ? &w->link : &w->link_brk;
     buf rest = {0};
     size_t i = pos;
     int skipping = 1, rc = 0;
@@ -269,10 +273,12 @@ static int break_at(wrap *w, size_t pos, buf style)
         }
     }
     if (rc == 0)
-        rc = emit(w, w->cur.p, pos, &style);
+        rc = emit(w, w->cur.p, pos, &style, link);
     if (rc == 0) {
         w->cur.n = 0;
         rc = buf_add(&w->cur, style.p, style.n);
+        if (rc == 0)
+            rc = buf_add(&w->cur, link->p, link->n);
         if (rc == 0)
             rc = buf_add(&w->cur, rest.p, rest.n);
         w->curw = tui_width(rest.p ? rest.p : "", rest.n);
@@ -310,7 +316,8 @@ static int add_space(wrap *w)
     if (!w->prev_space && w->has_text) {
         w->brk = (long)w->cur.n;
         w->sgr_brk.n = 0;
-        if (buf_add(&w->sgr_brk, w->sgr.p, w->sgr.n))
+        w->link_brk.n = 0;
+        if (buf_add(&w->sgr_brk, w->sgr.p, w->sgr.n) || buf_add(&w->link_brk, w->link.p, w->link.n))
             return -1;
     }
     w->prev_space = w->has_text;
@@ -346,13 +353,27 @@ int tui_wrap(const char *text, size_t len, size_t cols, tui_lines *out)
                 rc = sgr_update(&w, text + i, n);
                 if (rc == 0)
                     rc = buf_add(&w.cur, text + i, n);
+            } else if (n >= 5 && text[i + 1] == ']' && memcmp(text + i + 2, "8;", 2) == 0) {
+                /* OSC 8 hyperlink: kept; an empty destination closes it. */
+                const char *semi = memchr(text + i + 4, ';', n - 4);
+                if (semi) {
+                    size_t term = text[i + n - 1] == '\\' ? 2 : 1;
+                    int closing = (size_t)(semi - (text + i)) + 1 >= n - term;
+                    w.link.n = 0;
+                    if (!closing && n < SGR_MAX)
+                        rc = buf_add(&w.link, text + i, n);
+                    if (rc == 0)
+                        rc = buf_add(&w.cur, text + i, n);
+                }
             }
             i += n;
         } else if (c == '\n') {
-            rc = emit(&w, w.cur.p, w.cur.n, &w.sgr);
+            rc = emit(&w, w.cur.p, w.cur.n, &w.sgr, &w.link);
             w.cur.n = 0;
             if (rc == 0)
                 rc = buf_add(&w.cur, w.sgr.p, w.sgr.n);
+            if (rc == 0)
+                rc = buf_add(&w.cur, w.link.p, w.link.n);
             w.curw = 0, w.brk = -1, w.prev_space = w.has_text = w.dropping = 0;
             i++;
         } else if (c == ' ' || c == '\t') {
@@ -377,5 +398,7 @@ int tui_wrap(const char *text, size_t len, size_t cols, tui_lines *out)
     free(w.cur.p);
     free(w.sgr.p);
     free(w.sgr_brk.p);
+    free(w.link.p);
+    free(w.link_brk.p);
     return rc;
 }

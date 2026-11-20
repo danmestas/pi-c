@@ -10,7 +10,7 @@
 #include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "7"
+#define PIC_SCHEMA_VERSION "8"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -19,6 +19,9 @@ typedef struct pic_store {
     sqlite3 *db;
     int lock_fd;
     struct pic_events *events; /* live events while running (events.h), or NULL */
+    int64_t running;           /* the request pic_run drives, or last drove (0: none yet) */
+    int steer_all, follow_up_all; /* deliver every queued message at once, not one at a time */
+    void (*cancelled)(struct pic_store *s); /* after pic_run journals a cancel (Ctrl-C or abort) */
     char err[PIC_ERR_CAP];
 } pic_store;
 
@@ -109,6 +112,10 @@ typedef struct {
     /* read: the content of a journaled output by name (malloc'd, NUL after
      * len bytes), or NULL when there is none. NULL fetch: names are files. */
     char *(*fetch)(void *ctx, const char *name, size_t *len);
+    /* bash: the output so far, at most every 100ms while the command runs
+     * (first call: empty). NULL: no live updates. */
+    void (*partial)(void *ctx, const char *text);
+    void *partial_ctx;
 } pic_tool_hooks;
 /* Tool arguments from the call's JSON input. Strings are NULL when absent or
  * not strings; bad_input, when set, is reported instead of running. */
@@ -215,6 +222,20 @@ char *pic_session_text(pic_store *s, int64_t submission, const char *column);
     "('The conversation history before this point was compacted into the following summary:' || char(10) ||" \
     " char(10) || '<summary>' || char(10) || " col " || char(10) || '</summary>')"
 int pic_recover(pic_store *s);
+/* Steering and follow-ups (Pi's steer and follow_up) for the running
+ * request, each journaled in its own transaction as it arrives (kind "steer"
+ * or "follow_up"); the request owns them. pic_run delivers them: queued
+ * steering at each turn boundary as user entries, after the turn's tool
+ * results; with its answer, the next queued message (steering first, then
+ * follow-ups) becomes the conversation's next request, holding the rest. A
+ * request that fails or is cancelled returns what it held: never run, and
+ * reported as a queue_returned event. */
+int pic_queue_add(pic_store *s, const char *kind, const char *text);
+/* Clears the running conversation's queue; what it held as Pi's
+ * {"steering":[...],"followUp":[...]} (malloc'd) in *cleared. */
+int pic_queue_clear(pic_store *s, char **cleared);
+/* A queue_update event for the running conversation's queue. */
+void pic_queue_event(pic_store *s);
 int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds);
 int pic_cancel(pic_store *s, const char *request_key);
 char *pic_answer_text(pic_store *s, const char *request_key); /* malloc'd, or NULL */

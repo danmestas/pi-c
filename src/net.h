@@ -12,6 +12,14 @@
  * "interrupted" and a running command is aborted. */
 extern volatile sig_atomic_t pic_interrupted;
 
+/* A second descriptor pic watches whenever it waits (the --commands lines on
+ * stdin), and what runs when it is readable; -1 when there is none. Waits
+ * happen outside any transaction, so pic_side_ready may journal. */
+extern int pic_side_fd;
+extern void (*pic_side_ready)(void);
+/* Waits up to ms (0: only looks) for the side descriptor and serves it. */
+void pic_side_poll(int ms);
+
 typedef struct pic_net pic_net;
 
 /* Loads the trust anchors ($SSL_CERT_FILE, else the system bundle), seeds

@@ -5,7 +5,8 @@
 
 #include "pic.h"
 
-/* seq: the request's user entry; end: its last entry (where a branch from it
+/* A request starts at its first user entry; steering delivered into it is
+ * not a request of its own. seq: the request's user entry; end: its last entry (where a branch from it
  * continues); parent: the request before it; indent: how many branch points
  * lie above; active: on SESSION's path; sessions: ids whose head is in it. */
 int pic_tree_json(pic_store *s, const char *session, FILE *out) {
@@ -23,9 +24,11 @@ int pic_tree_json(pic_store *s, const char *session, FILE *out) {
             "  UNION ALL"
             "  SELECT c.seq, t.seq, t.path || printf('%09d', c.seq),"
             "   t.indent + ((SELECT count(*) FROM pic_entry k WHERE k.kind = 'user' AND k.parent_seq IN"
-            "     (SELECT seq FROM pic_entry WHERE submission_id = (SELECT submission_id FROM pic_entry WHERE seq = t.seq))) > 1)"
+            "     (SELECT seq FROM pic_entry WHERE submission_id = (SELECT submission_id FROM pic_entry WHERE seq = t.seq))"
+            "     AND k.submission_id != (SELECT submission_id FROM pic_entry WHERE seq = t.seq)) > 1)"
             "  FROM turn t JOIN pic_entry c ON c.kind = 'user' AND c.parent_seq IN"
-            "   (SELECT seq FROM pic_entry WHERE submission_id = (SELECT submission_id FROM pic_entry WHERE seq = t.seq)))"
+            "   (SELECT seq FROM pic_entry WHERE submission_id = (SELECT submission_id FROM pic_entry WHERE seq = t.seq))"
+            "   AND c.submission_id != (SELECT submission_id FROM pic_entry WHERE seq = t.seq))"
             " SELECT json_object('seq', t.seq, 'parent', t.parent,"
             "  'end', (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id),"
             "  'indent', t.indent, 'active', json(iif(t.seq IN (SELECT seq FROM cur), 'true', 'false')),"

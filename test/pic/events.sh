@@ -87,3 +87,24 @@ grep -q '"type":"auto_retry_start","attempt":2,"maxAttempts":3' "$T/x.jsonl" || 
 tail -1 "$T/x.jsonl" | grep -q '"status":"answered"' || fail "cut: not answered"
 pic check > /dev/null || fail "cut: integrity"
 printf 'PASS: a cut stream ends in an error message and is retried\n'
+
+# A transport retry reports the real wait before it.
+serve "retry:503:1" "sse:$S/text.sse"
+pic submit w1 'hello' > /dev/null
+pic --json run --model anthropic/m --api-url "$URL" > "$T/w.jsonl" 2> "$T/err" || fail "backoff: $(cat "$T/err")"
+grep -q '"type":"auto_retry_start","attempt":2,"maxAttempts":4,"delayMs":1000,"errorMessage":"HTTP 503' "$T/w.jsonl" ||
+    fail "backoff: $(grep auto_retry "$T/w.jsonl")"
+printf 'PASS: auto_retry_start carries the backoff it is about to wait\n'
+
+# A running command reports its output so far.
+serve "sse:$S/bash_out.sse" "sse:$S/text.sse"
+pic submit u1 'run it' > /dev/null
+pic --json run --model anthropic/m --api-url "$URL" > "$T/u.jsonl" 2> "$T/err" || fail "update: $(cat "$T/err")"
+grep -q '"type":"tool_execution_update","toolCallId":"toolu_out","toolName":"bash","args":{[^}]*},"partialResult":{"content":\[{"type":"text","text":""}\],"details":{}}}' "$T/u.jsonl" ||
+    fail "update: no initial update: $(types "$T/u.jsonl")"
+grep -qF '"text":"first"}' "$T/u.jsonl" || fail "update: no partial: $(grep tool_execution "$T/u.jsonl")"
+[ "$(types "$T/u.jsonl" | grep -o 'tool_execution_update' | head -1)" = tool_execution_update ] || fail "update: order"
+u=$(grep -n tool_execution_update "$T/u.jsonl" | tail -1 | cut -d: -f1)
+e=$(grep -n tool_execution_end "$T/u.jsonl" | cut -d: -f1)
+[ "$u" -lt "$e" ] || fail "update: after end"
+printf 'PASS: a running bash command emits tool_execution_update with its output so far\n'

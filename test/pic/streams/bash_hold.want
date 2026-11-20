@@ -1,0 +1,7 @@
+result: ok
+id: msg_01
+model: claude-opus-5-5
+stop: tool_use
+usage: {"input_tokens":25,"output_tokens":40}
+error: -
+content: [{"type":"tool_use","id":"toolu_hold","name":"bash","input":{"command":"touch started; i=0; while [ ! -e release ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; echo held"}}]
