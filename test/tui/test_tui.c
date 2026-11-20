@@ -1504,6 +1504,26 @@ static void test_markdown(void)
         if (strncmp(l.lines[1], "\x1b[48;", 5) != 0)
             fail("user message", "rows start with a background colour");
         tui_lines_clear(&l);
+        for (size_t i = 0; i < l.n; i++)
+            if (strncmp(l.lines[i], "\x1b[48;", 5) != 0)
+                fail("user message", "row %zu starts with the background", i);
+        tui_lines_clear(&l);
+        setenv("COLORTERM", "truecolor", 1);
+        unsetenv("COLORFGBG");
+        tui_user_message_lines("a long message that has to wrap onto lines", 14, 0, &l);
+        check_int("user message: wrapped, with padding rows", (long)l.n >= 5, 1);
+        for (size_t i = 0; i < l.n; i++) {
+            if (strncmp(l.lines[i], "\x1b[48;2;33;59;73m", 16) != 0)
+                fail("user message", "dark truecolor bg on row %zu", i);
+            check_int("user message: row width is exactly cols", (long)tui_width(l.lines[i], strlen(l.lines[i])), 14);
+        }
+        tui_lines_clear(&l);
+        setenv("COLORFGBG", "0;15", 1);
+        tui_user_message_lines("hi", 10, 0, &l);
+        if (strncmp(l.lines[0], "\x1b[48;2;223;231;236m", 19) != 0)
+            fail("user message", "light bg when COLORFGBG says light");
+        tui_lines_clear(&l);
+        unsetenv("COLORFGBG");
         tui_user_message_lines("1) a\n2) b", 20, 0, &l);
         p = plain_lines(&l);
         if (!strstr(p, "1) a") || !strstr(p, "2) b"))
@@ -1512,6 +1532,34 @@ static void test_markdown(void)
         tui_lines_clear(&l);
     }
     pass("markdown: user messages on a background");
+}
+
+static void test_border(void)
+{
+    static const size_t widths[] = {2, 6, 10, 40};
+    tui_lines l = {0};
+    char *p;
+    setenv("COLORTERM", "truecolor", 1);
+    unsetenv("COLORFGBG");
+    for (size_t k = 0; k < 4; k++) {
+        tui_border_line(NULL, "", widths[k], &l);
+        check_int("border: plain row width", (long)tui_width(l.lines[0], strlen(l.lines[0])), (long)widths[k]);
+        tui_lines_clear(&l);
+        tui_border_line("\x1b[2m", "Working", widths[k], &l);
+        check_int("border: status row width", (long)tui_width(l.lines[0], strlen(l.lines[0])), (long)widths[k]);
+        tui_lines_clear(&l);
+    }
+    tui_border_line("\x1b[2m", "Working", 20, &l);
+    if (strncmp(l.lines[0], "\x1b[38;2;95;168;204m", 18) != 0)
+        fail("border", "starts with the dark border colour");
+    p = plain_lines(&l);
+    check_str("border: status inside", p, "\xe2\x94\x80\xe2\x94\x80 Working \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80");
+    free(p);
+    tui_lines_clear(&l);
+    tui_border_line(NULL, "a very long status that cannot fit", 12, &l);
+    check_int("border: long status is cut to fit", (long)tui_width(l.lines[0], strlen(l.lines[0])), 12);
+    tui_lines_clear(&l);
+    pass("border: editor border rows");
 }
 
 static void test_view2(void)
@@ -2203,6 +2251,7 @@ int main(void)
     test_editor2();
     test_markdown();
     test_view2();
+    test_border();
     test_viewport();
     test_keys_fullscreen();
     test_render_fullscreen();
