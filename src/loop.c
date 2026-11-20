@@ -101,8 +101,12 @@ int pic_attach_images(pic_store *s, sqlite3_int64 seq, sqlite3_int64 queued, con
         return 0;
     }
     if (sqlite3_prepare_v2(s->db,
-                           "INSERT OR IGNORE INTO pic_image(hash, mime, width, height, sz, data)"
-                           " VALUES(?1, ?2, ?4, ?5, length(?3), sqlar_compress(?3))",
+                           /* The same content again: nothing to do, unless its bytes were
+                            * pruned, in which case they are stored again. */
+                           "INSERT INTO pic_image(hash, mime, width, height, sz, data)"
+                           " VALUES(?1, ?2, ?4, ?5, length(?3), sqlar_compress(?3))"
+                           " ON CONFLICT(hash) DO UPDATE SET data = excluded.data, sz = excluded.sz,"
+                           " width = excluded.width, height = excluded.height WHERE pic_image.data IS NULL",
                            -1, &put, NULL) != SQLITE_OK ||
         sqlite3_prepare_v2(s->db, "INSERT INTO pic_attachment(entry_seq, queued_id, ordinal, image) VALUES(?1, ?2, ?3, ?4)",
                            -1, &link, NULL) != SQLITE_OK) {

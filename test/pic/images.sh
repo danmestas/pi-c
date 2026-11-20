@@ -263,11 +263,15 @@ pic export --pi - | grep -qF '"content":[{"type":"text","text":"old picture"},{"
 pic export --html latest - | grep -qF '[image removed]' || fail "retention: export --html"
 pic --model va/see ask -c 'next' > /dev/null 2>> "$T/err" || fail "retention: next: $(cat "$T/err")"
 has "$LOG/2.req" '{"role":"user","content":[{"type":"text","text":"old picture"},{"type":"text","text":"[image removed]"}]}' "retention: request"
+# The same image attached again after its bytes were pruned is stored again.
+pic --model va/see ask -c --image "$T/dot.png" 'same picture again' > /dev/null 2>> "$T/err" || fail "retention: again: $(cat "$T/err")"
+[ "$(sqlite3 "$DB" 'SELECT count(*) FROM pic_image WHERE data IS NULL')" = 0 ] || fail "retention: re-attached image still pruned"
+grep -qF "$PNG_B64" "$LOG/3.req" || fail "retention: the re-attached image was not sent"
 # It also runs at open, at most hourly.
 pic --model va/see ask -c --image "$T/flat.gif" 'another' > /dev/null 2>> "$T/err" || fail "retention: another: $(cat "$T/err")"
 sqlite3 "$DB" "UPDATE pic_entry SET created_ms = created_ms - 2 * 86400000"
 pic dump > /dev/null
-[ "$(sqlite3 "$DB" 'SELECT count(*) FROM pic_image WHERE data IS NULL')" = 1 ] || fail "retention: open pruned within the hour"
+[ "$(sqlite3 "$DB" 'SELECT count(*) FROM pic_image WHERE data IS NULL')" = 0 ] || fail "retention: open pruned within the hour"
 sqlite3 "$DB" "DELETE FROM pic_meta WHERE key = 'last_prune_ms'"
 pic dump > /dev/null
 [ "$(sqlite3 "$DB" 'SELECT count(*) FROM pic_image WHERE data IS NULL')" = 2 ] || fail "retention: open did not prune"
