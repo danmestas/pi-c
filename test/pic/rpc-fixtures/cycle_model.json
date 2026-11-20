@@ -1,0 +1,10 @@
+{
+  "type": "response",
+  "command": "cycle_model",
+  "success": true,
+  "data": {
+    "model": {},
+    "thinkingLevel": "medium",
+    "isScoped": false
+  }
+}
