@@ -115,6 +115,20 @@ printf '%s\n' "$line" | grep -q '"fromHook":false}$' || fail "export: fromHook: 
 grep -q '"content":\[{"type":"text","text":"third"}\]' "$f" || fail "export: the next message"
 printf 'PASS: the Pi export writes Pi'"'"'s branch_summary entry\n'
 
+# pic export (ctx's feed) puts the summary in the conversation it starts,
+# also once that conversation has forks of its own.
+pic fork "$s2" > /dev/null
+pic export | grep '"role":"branch_summary"' > "$T/feed"
+[ "$(wc -l < "$T/feed" | tr -d ' ')" = 1 ] || fail "feed: $(cat "$T/feed")"
+grep -q "^{\"conversation\":\"$s2\",\"seq\":$sum,\"parent\":$at," "$T/feed" || fail "feed: not in $s2: $(cat "$T/feed")"
+[ "$(pic export --since "$((sum - 1))" | head -1 | sed 's/^{"conversation":"\([^"]*\)".*/\1/')" = "$s2" ] ||
+    fail "feed: --since"
+# The Pi session lines in ~/.pic/pic.sqlite (ctx reads them) likewise.
+PIC_PI_EXPORT=1 pic ask --session "$s2" 'fourth' > /dev/null 2>> "$T/stderr" || fail "rows: $(tail -2 "$T/stderr")"
+[ "$(sqlite3 "$HOME/.pic/pic.sqlite" "SELECT group_concat(conversation) FROM picu_pi_session_line WHERE kind = 'branch_summary'")" = "$s2" ] ||
+    fail "rows: $(sqlite3 "$HOME/.pic/pic.sqlite" "SELECT conversation, kind FROM picu_pi_session_line")"
+printf 'PASS: pic export and the Pi session lines put a branch summary in the conversation it starts\n'
+
 # Custom instructions are Pi's additional focus.
 n=$(nreq)
 pic fork "$s1" --at "$at" --summarize --instructions 'focus on notes' > /dev/null 2>> "$T/stderr" || fail "focus: $(tail -2 "$T/stderr")"
