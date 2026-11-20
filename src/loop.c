@@ -291,8 +291,10 @@ int pic_submit_hooked(pic_store *s, const char *request_key, const char *content
     }
     sqlite3_finalize(q);
     if (choose_session(s, session, new_id, chosen, sizeof chosen) != 0 ||
-        run_stmt(s, "INSERT INTO pic_submission(request_key,content,status,session_id) VALUES(?,?,'admitted',?)", "ttt",
-                 request_key, content, chosen) != 0 ||
+        run_stmt(s,
+                 "INSERT INTO pic_submission(request_key,content,status,session_id,trial,max_requests)"
+                 " VALUES(?,?,'admitted',?,?,nullif(?,0))",
+                 "tttti", request_key, content, chosen, s->trial, (sqlite3_int64)s->max_requests) != 0 ||
         /* an UPDATE leaves the submission's rowid the last inserted */
         pic_hooks_claim(s, prompt_hooks, sqlite3_last_insert_rowid(s->db), 0) != 0 ||
         append_entry(s, sqlite3_last_insert_rowid(s->db), "user", content) != 0 ||
@@ -1019,6 +1021,16 @@ static int fail_submission(pic_store *s, sqlite3_int64 submission, const char *e
                : 0;
 }
 
+/* A request ended cleanly before its answer (REASON: request_cap): its
+ * conversation stays usable; queued messages are returned, never run. */
+static int stop_submission(pic_store *s, sqlite3_int64 submission, const char *reason) {
+    return run_stmt(s, "UPDATE pic_submission SET status='stopped', stop_reason=? WHERE id=?", "ti", reason, submission) != 0 ||
+                   run_stmt(s, "UPDATE pic_queued SET state='returned' WHERE submission_id=? AND state='queued'", "i",
+                            submission) != 0
+               ? -1
+               : 0;
+}
+
 /* Records the provider's reply: the assistant entry, its tool calls, and the
  * generation, in one transaction. A reply without tool calls is the answer,
  * except pause_turn (the model continues) and refusal (the submission fails). */
@@ -1183,19 +1195,110 @@ static int context_overflow(const char *err) {
     return 0;
 }
 
+/* The usage of a compaction's summary requests, priced at MODEL's catalog
+ * price as a reply's is; a split turn's two requests summed into one, so
+ * what a compaction cost is counted whole (pic usage). Takes both; NULL
+ * when there was none. */
+#define SUM2(path) "'" path "', coalesce(json_extract(?1,'" path "'),0) + coalesce(json_extract(?2,'" path "'),0)"
+static char *summary_usage(pic_store *s, const char *model, char *usage, char *usage2) {
+    pic_model m;
+    char err[PIC_ERR_CAP];
+    char *out = NULL;
+    if (pic_model_resolve(model, &m, err, sizeof err) == 0) {
+        char *priced = usage ? pic_usage_priced(&m, usage) : NULL, *priced2 = usage2 ? pic_usage_priced(&m, usage2) : NULL;
+        if (priced) {
+            free(usage);
+            usage = priced;
+        }
+        if (priced2) {
+            free(usage2);
+            usage2 = priced2;
+        }
+    }
+    if (usage && usage2) {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(s->db,
+                               "SELECT CASE WHEN json_type(?1,'$.pic_tokens') IS NULL OR json_type(?2,'$.pic_tokens') IS NULL"
+                               " THEN ?1 ELSE json_set(?1, " SUM2("$.pic_tokens.input") ", " SUM2("$.pic_tokens.output") ","
+                               " " SUM2("$.pic_tokens.cacheRead") ", " SUM2("$.pic_tokens.cacheWrite") ","
+                               " " SUM2("$.pic_tokens.totalTokens") ", " SUM2("$.pic_cost.input") ", " SUM2("$.pic_cost.output") ","
+                               " " SUM2("$.pic_cost.cacheRead") ", " SUM2("$.pic_cost.cacheWrite") ", " SUM2("$.pic_cost.total") ")"
+                               " END",
+                               -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, usage, -1, SQLITE_STATIC);
+            sqlite3_bind_text(q, 2, usage2, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                out = dup_col(q, 0);
+            }
+        }
+        sqlite3_finalize(q);
+    }
+    if (!out) { /* only one, or they could not be summed: the first */
+        if (usage) {
+            free(usage2);
+            return usage;
+        }
+        return usage2;
+    }
+    free(usage);
+    free(usage2);
+    return out;
+}
+#undef SUM2
+
+/* Lapse: whether the conversation has been idle past the prompt cache's
+ * lifetime, its context above the floor, so the next request finds the
+ * cache cold anyway. Idle is the journal's clock now less the end of the
+ * conversation's last reply. Once a lapse is decided (journaled with its
+ * first summary attempt) it stands, whatever later runs are set to; and it
+ * fires at most once a turn. 1 with *idle set when it is due, 0 when not. */
+static int lapse_due(pic_store *s, const pic_provider *provider, sqlite3_int64 submission, sqlite3_int64 turn,
+                     long tokens, sqlite3_int64 *idle) {
+    sqlite3_int64 decided = 0, done = 0, lifetime = s->lapse_seconds >= 0 ? s->lapse_seconds : provider->cache_seconds;
+    if (query_int2(s, "SELECT count(*) FROM pic_generation WHERE submission_id=? AND turn=? AND reason='lapse'", submission,
+                   turn, &decided) != 0 ||
+        query_int2(s, "SELECT count(*) FROM pic_generation WHERE submission_id=? AND turn=? AND purpose='compaction' AND state='done'",
+                   submission, turn, &done) != 0) {
+        return -1;
+    }
+    if (done) {
+        return 0;
+    }
+    if (decided) {
+        return query_int2(s,
+                          "SELECT idle_seconds FROM pic_generation WHERE submission_id=? AND turn=? AND reason='lapse'"
+                          " ORDER BY attempt DESC LIMIT 1",
+                          submission, turn, idle) != 0
+                   ? -1
+                   : 1;
+    }
+    if (!s->lapse || lifetime <= 0 || tokens <= s->lapse_floor) {
+        return 0;
+    }
+    if (query_int(s,
+                  PIC_CONTEXT_CTE "SELECT (CAST(unixepoch('subsec') * 1000 AS INTEGER) - max(e.created_ms)) / 1000"
+                                  " FROM pic_entry e JOIN p ON p.seq = e.seq WHERE e.kind IN ('assistant','answer')",
+                  submission, idle) != 0) {
+        return -1;
+    }
+    return *idle > lifetime;
+}
+
 /* Before a reply: compacts the conversation when asked to (pic compact, or a
- * context overflow) or when Pi's estimate passes the window minus the
- * reserve. The summary requests are journaled as a generation of purpose
- * compaction and retried like replies; the entry, the generation's end and
- * the cleared request commit together. Returns 0 to go on to the reply, 1
- * when the submission failed, 2 to come back (a retryable attempt failed). */
+ * context overflow), when Pi's estimate passes the window minus the reserve
+ * (threshold), or when the prompt cache has lapsed (lapse_due). The summary
+ * requests are journaled as a generation of purpose compaction, with the
+ * reason, and retried like replies; the entry, the generation's end and the
+ * cleared request commit together. Returns 0 to go on to the reply, 1 when
+ * the submission failed, 2 to come back (a retryable attempt failed). */
 static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 submission, sqlite3_int64 turn) {
     sqlite3_stmt *q = NULL;
     char *instructions = NULL, *history = NULL, *prefix = NULL, *usage = NULL, *usage2 = NULL, *summary = NULL;
     char err[PIC_ERR_CAP] = "";
     int requested = 0, retryable = 0, rc;
     long tokens = 0;
-    sqlite3_int64 attempts = 0, generation, seq;
+    sqlite3_int64 attempts = 0, generation, seq, idle = 0;
+    const char *reason = "manual";
     pic_compaction c;
     if (sqlite3_prepare_v2(s->db,
                            "SELECT s.compact_requested FROM pic_session s JOIN pic_submission u ON u.session_id = s.id"
@@ -1214,14 +1317,15 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
         return 0;
     }
     if (!requested) {
-        if (provider->context_window <= 0) {
-            return 0;
-        }
         if (pic_context_tokens(s->db, submission, &tokens) != 0) {
             return sql_fail(s);
         }
-        if (tokens <= provider->context_window - PIC_RESERVE_TOKENS) {
-            return 0;
+        if (provider->context_window > 0 && tokens > provider->context_window - PIC_RESERVE_TOKENS) {
+            reason = "threshold";
+        } else if ((rc = lapse_due(s, provider, submission, turn, tokens, &idle)) != 1) {
+            return rc;
+        } else {
+            reason = "lapse";
         }
     }
     {
@@ -1274,16 +1378,22 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
         return 1;
     }
     if (pic_begin(s) != 0 ||
-        run_stmt(s, "INSERT INTO pic_generation(submission_id,turn,attempt,state,purpose) VALUES(?,?,?,'started','compaction')",
-                 "iii", submission, turn, attempts + 1) != 0 ||
+        run_stmt(s,
+                 "INSERT INTO pic_generation(submission_id,turn,attempt,state,purpose,reason,idle_seconds,context_tokens)"
+                 " VALUES(?,?,?,'started','compaction',?,nullif(?,-1),?)",
+                 "iiitii", submission, turn, attempts + 1, reason, strcmp(reason, "lapse") == 0 ? idle : (sqlite3_int64)-1,
+                 c.tokens_before) != 0 ||
         pic_commit(s) != 0) {
         pic_rollback(s);
         pic_compaction_free(&c);
         return -1;
     }
     generation = sqlite3_last_insert_rowid(s->db);
+    if (strcmp(reason, "lapse") == 0) {
+        pic_fault("after-lapse");
+    }
     pic_fault("after-compaction-started");
-    pic_ev_compaction_start(s, requested ? "manual" : "threshold", (long long)c.tokens_before);
+    pic_ev_compaction_start(s, reason, (long long)c.tokens_before);
     rc = 0;
     if (c.history_prompt) {
         rc = provider->summarize(provider, s, pic_summary_system_prompt, c.history_prompt, &history, &usage, &retryable,
@@ -1316,7 +1426,7 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
         }
         retryable = retryable || pic_interrupted; /* Ctrl-C: pic_run cancels the request */
         free(usage);
-        pic_ev_compaction_end(s, requested ? "manual" : "threshold", NULL, 0, 0, err);
+        pic_ev_compaction_end(s, reason, NULL, 0, 0, err);
         free(usage2);
         pic_compaction_free(&c);
         if (pic_begin(s) != 0 ||
@@ -1332,6 +1442,8 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
         return 2;
     }
     pic_fault("after-summary");
+    usage = summary_usage(s, provider->model, usage, usage2);
+    usage2 = NULL;
     rc = pic_begin(s) != 0 ||
          run_stmt(s,
                   "INSERT INTO pic_entry(submission_id,kind,body,native,first_kept_seq,tokens_before)"
@@ -1341,8 +1453,8 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
     /* Instructions updates summarized away go out again after the summary:
      * the latest project instructions stay in the conversation verbatim. */
     rc = rc ||
-         run_stmt(s, "UPDATE pic_generation SET state='done', entry_seq=?, usage=? WHERE id=?", "iti", seq,
-                  usage ? usage : usage2, generation) != 0 ||
+         run_stmt(s, "UPDATE pic_generation SET state='done', entry_seq=?, usage=? WHERE id=?", "iti", seq, usage,
+                  generation) != 0 ||
          run_stmt(s, "UPDATE pic_session SET compact_requested = NULL WHERE id = (SELECT session_id FROM pic_submission WHERE id = ?)",
                   "i", submission) != 0 ||
          run_stmt(s,
@@ -1352,7 +1464,7 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
                   "ii", submission, c.first_kept_seq) != 0 ||
          pic_commit(s) != 0;
     if (!rc) {
-        pic_ev_compaction_end(s, requested ? "manual" : "threshold", summary, (long long)c.first_kept_seq,
+        pic_ev_compaction_end(s, reason, summary, (long long)c.first_kept_seq,
                               (long long)c.tokens_before, NULL);
     }
     sqlite3_free(summary);
@@ -1555,9 +1667,10 @@ static int admit_next(pic_store *s, sqlite3_int64 from, sqlite3_int64 *next) {
     }
     kind = steer ? "steer" : "follow_up";
     if (run_stmt(s,
-                 "INSERT INTO pic_submission(request_key, content, status, session_id)"
-                 " SELECT 'queued-' || id, text, 'admitted', session_id FROM pic_queued WHERE id = ?",
-                 "i", first) != 0) {
+                 "INSERT INTO pic_submission(request_key, content, status, session_id, trial, max_requests)"
+                 " SELECT 'queued-' || q.id, q.text, 'admitted', q.session_id, u.trial, u.max_requests"
+                 " FROM pic_queued q JOIN pic_submission u ON u.id = ?2 WHERE q.id = ?1",
+                 "ii", first, from) != 0) {
         return -1;
     }
     *next = sqlite3_last_insert_rowid(s->db);
@@ -1672,6 +1785,25 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         }
         (void)snprintf(s->err, sizeof s->err, "submission %lld failed: %s", (long long)submission, err);
         return 1;
+    }
+    /* The request cap: a request that would send its (N+1)th reply request
+     * stops instead. Counted from the journal, a turn's retries as one, so
+     * recovery after a crash goes on counting. */
+    if (attempts == 0) {
+        sqlite3_int64 cap = 0, sent = 0;
+        if (query_int(s, "SELECT coalesce(max_requests, 0) FROM pic_submission WHERE id=?", submission, &cap) != 0 ||
+            (cap > 0 && query_int(s, "SELECT count(DISTINCT turn) FROM pic_generation WHERE submission_id=? AND purpose='reply'",
+                                  submission, &sent) != 0)) {
+            return -1;
+        }
+        if (cap > 0 && sent >= cap) {
+            if (pic_begin(s) != 0 || stop_submission(s, submission, "request_cap") != 0 || pic_commit(s) != 0) {
+                pic_rollback(s);
+                return -1;
+            }
+            pic_fault("after-request-cap");
+            return 0;
+        }
     }
     /* Steering queued meanwhile goes before the reply; after a compaction,
      * steering that arrived while it ran (Pi polls again there too). Each
@@ -1811,7 +1943,8 @@ static void request_event(pic_store *s, const pic_provider *provider, sqlite3_in
     if (!s->events ||
         sqlite3_prepare_v2(s->db,
                            "SELECT request_key, content, status, error, session_id, pic_content((SELECT min(seq)"
-                           " FROM pic_entry WHERE submission_id = u.id), content, 'pi-images', 1, 0) FROM pic_submission u WHERE id = ?",
+                           " FROM pic_entry WHERE submission_id = u.id), content, 'pi-images', 1, 0), stop_reason"
+                           " FROM pic_submission u WHERE id = ?",
                            -1, &q, NULL) != SQLITE_OK) {
         return;
     }
@@ -1834,7 +1967,8 @@ static void request_event(pic_store *s, const pic_provider *provider, sqlite3_in
                 queue_line(s, submission, "SELECT json_object('type', 'queue_returned', " QUEUES_SQL("'returned'") ")");
                 queue_line(s, submission, "SELECT json_object('type', 'queue_update', " QUEUES_SQL("'queued'") ")");
             }
-            pic_ev_agent_end(s, key, (const char *)sqlite3_column_text(q, 2), (const char *)sqlite3_column_text(q, 3));
+            pic_ev_agent_end(s, key, (const char *)sqlite3_column_text(q, 2), (const char *)sqlite3_column_text(q, 3),
+                             (const char *)sqlite3_column_text(q, 6));
         }
     }
     sqlite3_finalize(q);
@@ -2046,11 +2180,13 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
 /* Canonical journal listing for tests and inspection. */
 int pic_dump(pic_store *s) {
     static const char *const queries[] = {
-        "SELECT 'submission', id, request_key, status, content || coalesce(' error=' || error, '') FROM pic_submission ORDER BY id",
+        ("SELECT 'submission', id, request_key, status || coalesce(' stop=' || stop_reason, '') || coalesce(' trial=' || trial, '')"
+         " || coalesce(' max=' || max_requests, ''), content || coalesce(' error=' || error, '') FROM pic_submission ORDER BY id"),
         "SELECT 'entry', seq, submission_id, kind || coalesce(' effect=' || effect_id, ''), body FROM pic_entry ORDER BY seq",
         "SELECT 'effect', id, entry_seq || '.' || ordinal, tool || ' ' || state || ' safe=' || replay_safe, coalesce(result,'') FROM pic_effect ORDER BY id",
         ("SELECT 'generation', id, submission_id || '.' || turn || '.' || attempt,"
-         " state || coalesce(' stop=' || stop_reason, '') || CASE purpose WHEN 'compaction' THEN ' compaction' ELSE '' END,"
+         " state || coalesce(' stop=' || stop_reason, '') || CASE purpose WHEN 'compaction' THEN ' compaction' ELSE '' END"
+         " || coalesce(' reason=' || reason, '') || coalesce(' idle=' || idle_seconds, '') || coalesce(' tokens=' || context_tokens, ''),"
          " coalesce(error, '') FROM pic_generation ORDER BY id"),
         ("SELECT 'queued', id, submission_id || '.' || kind, state || coalesce(' entry=' || entry_seq, ''), text"
          " FROM pic_queued ORDER BY id"),
@@ -2076,6 +2212,51 @@ int pic_dump(pic_store *s) {
         sqlite3_finalize(q);
     }
     return 0;
+}
+
+/* pic usage --by-trial: each arm's requests and what their provider
+ * requests used and cost (summary requests included), from the usage each
+ * done generation journaled with its price (pic_tokens, pic_cost). */
+int pic_usage_by_trial(pic_store *s, int json, FILE *out) {
+    sqlite3_stmt *q = NULL;
+    int step;
+    if (sqlite3_prepare_v2(
+            s->db,
+            "SELECT trial, submissions, requests, input, output, cache_read, cache_write, cost,"
+            " json_object('trial', trial, 'submissions', submissions, 'requests', requests, 'input', input, 'output', output,"
+            "   'cacheRead', cache_read, 'cacheWrite', cache_write, 'cost', cost)"
+            " FROM (SELECT u.trial AS trial, count(DISTINCT u.id) AS submissions, count(g.id) AS requests,"
+            "  sum(coalesce(json_extract(g.usage,'$.pic_tokens.input'), json_extract(g.usage,'$.input_tokens'),"
+            "    json_extract(g.usage,'$.prompt_tokens'), 0)) AS input,"
+            "  sum(coalesce(json_extract(g.usage,'$.pic_tokens.output'), json_extract(g.usage,'$.output_tokens'),"
+            "    json_extract(g.usage,'$.completion_tokens'), 0)) AS output,"
+            "  sum(coalesce(json_extract(g.usage,'$.pic_tokens.cacheRead'), json_extract(g.usage,'$.cache_read_input_tokens'), 0))"
+            "    AS cache_read,"
+            "  sum(coalesce(json_extract(g.usage,'$.pic_tokens.cacheWrite'), json_extract(g.usage,'$.cache_creation_input_tokens'), 0))"
+            "    AS cache_write,"
+            "  coalesce(sum(json_extract(g.usage,'$.pic_cost.total')), 0) AS cost"
+            "  FROM pic_submission u JOIN pic_generation g ON g.submission_id = u.id AND g.state = 'done' AND json_valid(g.usage)"
+            "  GROUP BY u.trial) ORDER BY trial IS NULL, trial",
+            -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    if (!json) {
+        fprintf(out, "%-24s %11s %8s %12s %12s %12s %12s %12s\n", "trial", "submissions", "requests", "input", "output",
+                "cacheRead", "cacheWrite", "cost");
+    }
+    while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+        if (json) {
+            fprintf(out, "%s\n", (const char *)sqlite3_column_text(q, 8));
+        } else {
+            fprintf(out, "%-24s %11lld %8lld %12lld %12lld %12lld %12lld %12.6f\n",
+                    sqlite3_column_text(q, 0) ? (const char *)sqlite3_column_text(q, 0) : "(none)",
+                    (long long)sqlite3_column_int64(q, 1), (long long)sqlite3_column_int64(q, 2),
+                    (long long)sqlite3_column_int64(q, 3), (long long)sqlite3_column_int64(q, 4),
+                    (long long)sqlite3_column_int64(q, 5), (long long)sqlite3_column_int64(q, 6), sqlite3_column_double(q, 7));
+        }
+    }
+    sqlite3_finalize(q);
+    return step == SQLITE_DONE ? 0 : sql_fail(s);
 }
 
 /* The frozen system prompt or tools of a submission's session (malloc'd).
@@ -2188,7 +2369,7 @@ int pic_session_log(pic_store *s, const char *session, FILE *out) {
             "    WHEN 'toolCall' THEN '-> ' || json_extract(value,'$.name') || ' ' ||"
             "      substr(coalesce(json_extract(value,'$.arguments.command'), json_extract(value,'$.arguments.path'), ''), 1, 80)"
             "    END, char(10)) FROM json_each(e.body) WHERE json_extract(value,'$.type') IN ('text','toolCall')), '')"
-            "  END, coalesce(e.model, ''), u.status, coalesce(u.error, ''),"
+            "  END, coalesce(e.model, ''), u.status, coalesce(u.error, u.stop_reason, ''),"
             "  e.seq = (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id),"
             "  coalesce((SELECT group_concat(CASE WHEN i.data IS NULL THEN '" PIC_IMAGE_REMOVED "'"
             "    ELSE '[image ' || i.width || 'x' || i.height || ']' END, ' ') FROM (SELECT i.data, i.width, i.height"
@@ -2225,6 +2406,8 @@ int pic_session_log(pic_store *s, const char *session, FILE *out) {
             } else if (strcmp(status, "failed") == 0) {
                 fprintf(out, strcmp(error, "cancelled") == 0 ? "       (request cancelled)\n" : "       (request failed: %s)\n",
                         error);
+            } else if (strcmp(status, "stopped") == 0) {
+                fprintf(out, "       (request stopped: %s; it can be continued)\n", error);
             }
         }
     }
@@ -2332,6 +2515,8 @@ int pic_session_log_json(pic_store *s, const char *session, FILE *out) {
             " SELECT json_patch('{}', json_object('seq', e.seq, 'kind', e.kind, 'request', u.request_key,"
             "  'status', CASE WHEN e.seq = (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id)"
             "    THEN u.status END, 'error', CASE WHEN u.status = 'failed' THEN u.error END,"
+            "  'stopReason', CASE WHEN e.seq = (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id)"
+            "    THEN u.stop_reason END,"
             "  'model', CASE WHEN e.model IS NOT NULL THEN e.provider || '/' || e.model END,"
             "  'text', CASE WHEN e.kind IN ('assistant','answer') THEN (SELECT group_concat(json_extract(value,'$.text'), char(10))"
             "    FROM json_each(e.body) WHERE json_extract(value,'$.type') = 'text') ELSE e.body END,"
