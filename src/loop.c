@@ -1191,6 +1191,10 @@ static int sync_session(pic_store *s, const char *workspace, sqlite3_int64 submi
     return rc;
 }
 
+int pic_sync_session(pic_store *s, const char *workspace, int64_t submission) {
+    return sync_session(s, workspace, submission);
+}
+
 /* A provider's refusal because the request is longer than the model's
  * context, in the words the APIs use. */
 static int context_overflow(const char *err) {

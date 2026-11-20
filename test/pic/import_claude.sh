@@ -201,3 +201,28 @@ pairs=$(sqlite3 :memory: "WITH i AS (SELECT json_extract(value, '\$.type') t, js
 [ "$pairs" = '2 0 0' ] || fail "responses: function_call pairs: $pairs"
 pic check > /dev/null || fail "check after the replies"
 printf 'PASS: and at the Responses API\n'
+
+# --count: the first request pic would send on the conversation (its system
+# prompt with the project instructions, its tools, the messages), counted
+# by the Messages API's counter; the key is sent and never printed.
+mkdir "$T/cws"
+printf 'COUNT-RULE for this project\n' > "$T/cws/AGENTS.md"
+ANTHROPIC_API_KEY=pic-count-secret-key "$PIC" --db "$DB" --model anthropic/m import --claude "$T/basic.jsonl" --workspace "$T/cws" \
+    --count --api-url "$base/v1/messages" > "$T/cout" 2> "$T/err" || fail "count: $(cat "$T/err")"
+grep -q pic-count-secret-key "$T/cout" "$T/err" && fail "count: the key was printed"
+creq=$(grep -l '^POST /v1/messages/count_tokens ' "$T/log/"*.req) || fail "count: no count_tokens request"
+[ "$(printf '%s\n' "$creq" | wc -l | tr -d ' ')" = 1 ] || fail "count: more than one count_tokens request"
+grep -qi '^x-api-key: pic-count-secret-key' "$creq" || fail "count: the key was not sent"
+sed '1,/^\r*$/d' "$creq" > "$T/cbody.json"
+got=$(sqlite3 :memory: "SELECT json_extract(b, '\$.model') || ' ' || (json_extract(b, '\$.system[0].text') LIKE '%COUNT-RULE for this project%') || ' ' ||
+    (SELECT group_concat(json_extract(value, '\$.name'), ',') FROM json_each(b, '\$.tools')) || ' ' || json_array_length(b, '\$.messages') || ' ' ||
+    (json_type(b, '\$.stream') IS NULL AND json_type(b, '\$.max_tokens') IS NULL) FROM (SELECT readfile('$T/cbody.json') b)")
+case "$got" in 'm 1 read,bash,edit,write'*' 1'|'m 1 '*read*bash*edit*write*' 1') ;; *) fail "count: request body: $got" ;; esac
+n=$(wc -c < "$T/cbody.json" | tr -d ' ')
+grep -q "^counted $n tokens (anthropic count_tokens: system prompt, tools and messages)\$" "$T/cout" || fail "count: $(cat "$T/cout")"
+grep -q '^context [0-9]* tokens (pic estimate' "$T/cout" && grep -q '^transcript usage 6 tokens' "$T/cout" || fail "count: the other figures: $(cat "$T/cout")"
+"$PIC" --db "$DB" check > /dev/null || fail "count: pic check"
+"$PIC" --db "$DB" --model openrouter/test/model import --claude "$T/basic.jsonl" --workspace "$T/cws" --count > "$T/cout" 2> "$T/err" ||
+    fail "count elsewhere: $(cat "$T/err")"
+grep -q '^counted: openrouter has no token-counting endpoint; the estimate stands$' "$T/cout" || fail "count elsewhere: $(cat "$T/cout")"
+printf 'PASS: --count counts pic'"'"'s own first request at the Messages API and says when a provider cannot\n'

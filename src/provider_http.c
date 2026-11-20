@@ -108,24 +108,20 @@ static long backoff_ms(const pic_http_resp *r, int tryno) {
     return ms > 30000 ? 30000 : ms;
 }
 
-int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *url, pic_auth_style auth,
-                    const char *const *extra, size_t nextra, const char *body, const pic_stream_decoder *dec,
-                    char *request_id, size_t request_id_cap, int *retryable, char *err, size_t errcap) {
-    char key[KEY_CAP], auth_line[KEY_CAP + 32], model_headers[sizeof m->headers];
-    const char *headers[MAX_HEADERS];
+/* A request's headers: the key in AUTH's style (into auth_line, which the
+ * caller wipes), EXTRA, then the model's own (copied into model_headers). */
+static int request_headers(const pic_model *m, pic_auth_style auth, const char *const *extra, size_t nextra,
+                           char *auth_line, size_t auth_cap, char *model_headers, size_t model_cap, const char **headers,
+                           size_t *count, char *err, size_t errcap) {
+    char key[KEY_CAP];
     size_t nheaders = 0;
-    int keyed, rc = -1;
-    *retryable = 0;
-    if (request_id_cap) {
-        request_id[0] = '\0';
-    }
-    keyed = pic_cred_get(m->key_env, m->key_literal, key, sizeof key, err, errcap);
+    int keyed = pic_cred_get(m->key_env, m->key_literal, key, sizeof key, err, errcap);
     if (keyed < 0) {
         return -1;
     }
     auth_line[0] = '\0';
     if (keyed == 0) {
-        (void)snprintf(auth_line, sizeof auth_line,
+        (void)snprintf(auth_line, auth_cap,
                        auth == PIC_AUTH_BEARER ? "Authorization: Bearer %s"
                        : auth == PIC_AUTH_X_GOOG_API_KEY ? "x-goog-api-key: %s"
                                                          : "x-api-key: %s",
@@ -137,7 +133,7 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
         headers[nheaders++] = extra[i];
     }
     /* Headers from the models file, one per line. */
-    (void)snprintf(model_headers, sizeof model_headers, "%s", m->headers);
+    (void)snprintf(model_headers, model_cap, "%s", m->headers);
     for (char *line = model_headers; *line && nheaders < MAX_HEADERS;) {
         char *nl = strchr(line, '\n');
         if (nl) {
@@ -148,6 +144,25 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
             break;
         }
         line = nl + 1;
+    }
+    *count = nheaders;
+    return 0;
+}
+
+int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *url, pic_auth_style auth,
+                    const char *const *extra, size_t nextra, const char *body, const pic_stream_decoder *dec,
+                    char *request_id, size_t request_id_cap, int *retryable, char *err, size_t errcap) {
+    char auth_line[KEY_CAP + 32], model_headers[sizeof m->headers];
+    const char *headers[MAX_HEADERS];
+    size_t nheaders = 0;
+    int rc = -1;
+    *retryable = 0;
+    if (request_id_cap) {
+        request_id[0] = '\0';
+    }
+    if (request_headers(m, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers, headers,
+                        &nheaders, err, errcap) != 0) {
+        return -1;
     }
     for (int tryno = 1; tryno <= HTTP_TRIES; tryno++) {
         pic_http_resp resp;
@@ -210,6 +225,77 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
     return rc;
 }
 
+/* A plain JSON reply's body, gathered whatever the status. */
+typedef struct {
+    pic_http_resp *resp;
+    char *buf;
+    size_t len, cap;
+    int full;
+} gather;
+
+static int on_json(void *ctx, const char *bytes, size_t n) {
+    gather *g = ctx;
+    if (g->len + n + 1 > g->cap) {
+        size_t cap = g->cap ? g->cap : 4096;
+        char *grown;
+        while (cap < g->len + n + 1) {
+            cap *= 2;
+        }
+        if (cap > (16u << 20) || !(grown = realloc(g->buf, cap))) {
+            g->full = 1;
+            return -1;
+        }
+        g->buf = grown;
+        g->cap = cap;
+    }
+    memcpy(g->buf + g->len, bytes, n);
+    g->len += n;
+    g->buf[g->len] = '\0';
+    return 0;
+}
+
+int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *url, pic_auth_style auth,
+                  const char *const *extra, size_t nextra, const char *body, char **out, char *err, size_t errcap) {
+    char auth_line[KEY_CAP + 32], model_headers[sizeof m->headers];
+    const char *headers[MAX_HEADERS];
+    size_t nheaders = 0;
+    int rc = -1;
+    *out = NULL;
+    if (request_headers(m, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers, headers,
+                        &nheaders, err, errcap) != 0) {
+        return -1;
+    }
+    for (int tryno = 1; tryno <= HTTP_TRIES; tryno++) {
+        pic_http_resp resp;
+        gather g;
+        int post, transient;
+        memset(&g, 0, sizeof g);
+        g.resp = &resp;
+        pic_http_resp_init(&resp, on_json, &g);
+        post = pic_http_post(net, url, headers, nheaders, body, strlen(body), &resp, idle_seconds(), DEADLINE_SECONDS,
+                             err, errcap);
+        if (post == 0 && resp.status == 200 && g.buf) {
+            *out = g.buf;
+            rc = 0;
+            break;
+        }
+        transient = post != 0 ? !pic_net_tls_failed(net) && !g.full
+                              : resp.status == 429 || resp.status == 529 || resp.status >= 500;
+        if (post == 0) {
+            error_text(s, resp.status, g.buf ? g.buf : "", err, errcap);
+        }
+        free(g.buf);
+        if (!transient) {
+            break;
+        }
+        if (tryno < HTTP_TRIES) {
+            pause_ms(backoff_ms(post == 0 ? &resp : NULL, tryno));
+        }
+    }
+    pic_cred_wipe(auth_line, sizeof auth_line);
+    return rc;
+}
+
 pic_cache pic_cache_retention(void) {
     char *v = pic_setting("cacheRetention");
     const char *env = getenv("PI_CACHE_RETENTION");
@@ -264,6 +350,7 @@ long pic_cache_seconds(const pic_model *model) {
 int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *thinking, const char *url,
                            const char *workspace, char *err, size_t errcap) {
     p->cache_seconds = pic_cache_seconds(model);
+    p->count = NULL;
     (void)snprintf(p->model, sizeof p->model, "%s/%s", model->provider, model->id);
     (void)snprintf(p->thinking, sizeof p->thinking, "%s",
                    pic_model_thinking_clamp(model, thinking && *thinking ? thinking : "medium"));

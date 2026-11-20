@@ -204,6 +204,7 @@ static void script_free(pic_provider *p) {
 int pic_provider_script(pic_provider *p, const char *script) {
     p->reply = script_reply;
     p->summarize = script_summarize;
+    p->count = NULL;
     (void)snprintf(p->model, sizeof p->model, "script");
     p->cache_seconds = pic_cache_seconds(NULL);
     p->free = script_free;

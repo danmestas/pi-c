@@ -329,6 +329,43 @@ static int anthropic_summarize(pic_provider *p, pic_store *s, const char *system
     return 0;
 }
 
+/* The next request's input tokens by POST /v1/messages/count_tokens: the
+ * request reply() would send, less what the counter does not take. */
+static int anthropic_count(pic_provider *p, pic_store *s, int64_t submission, long *tokens, char *err, size_t errcap) {
+    state *st = p->state;
+    static const char *const extra[] = {"anthropic-version: " API_VERSION};
+    char *messages, *body, *count_body = NULL, *reply = NULL, *n = NULL, url[600];
+    int rc = -1;
+    messages = build_messages(s, st, submission, err, errcap);
+    body = messages ? build_body(s, st, p->thinking, submission, messages) : NULL;
+    sqlite3_free(messages);
+    if (body) {
+        count_body = pic_json_body(s->db, "SELECT json_remove(?1,'$.stream','$.max_tokens','$.output_config','$.thinking')", 1,
+                                   body);
+    }
+    free(body);
+    if (!count_body) {
+        if (!err[0]) {
+            (void)snprintf(err, errcap, "could not build the request body");
+        }
+        return -1;
+    }
+    (void)snprintf(url, sizeof url, "%s/count_tokens", st->url);
+    if (pic_json_post(st->net, s, &st->model, url, PIC_AUTH_X_API_KEY, extra, 1, count_body, &reply, err, errcap) == 0) {
+        n = pic_json_body(s->db, "SELECT CASE WHEN json_valid(?1) THEN json_extract(?1,'$.input_tokens') END", 1, reply);
+        if (n) {
+            *tokens = strtol(n, NULL, 10);
+            rc = 0;
+        } else {
+            (void)snprintf(err, errcap, "the counter's reply had no input_tokens");
+        }
+    }
+    free(count_body);
+    free(reply);
+    free(n);
+    return rc;
+}
+
 static void anthropic_free(pic_provider *p) {
     state *st = p->state;
     if (st) {
@@ -346,6 +383,7 @@ int pic_provider_anthropic_new(pic_provider *p, const pic_model *m, const char *
     state *st = calloc(1, sizeof *st);
     p->reply = anthropic_reply;
     p->summarize = anthropic_summarize;
+    p->count = anthropic_count;
     p->context_window = m->context_window;
     p->free = anthropic_free;
     p->state = st;

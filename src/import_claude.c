@@ -754,6 +754,7 @@ int pic_import_claude(pic_store *s, FILE *in, const char *until, char *session_o
         goto out;
     }
     (void)snprintf(session_out, cap, "%s", im.session);
+    out->last = im.last;
     rc = 0;
 out:
     if (rc != 0) {
