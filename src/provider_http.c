@@ -245,8 +245,25 @@ char *pic_session_id(pic_store *s, int64_t submission) {
     return out;
 }
 
+long pic_cache_seconds(const pic_model *model) {
+    pic_cache r = pic_cache_retention();
+    if (r == PIC_CACHE_NONE) {
+        return 0;
+    }
+    if (r == PIC_CACHE_SHORT || (model && !model->compat.supports_long_cache)) {
+        return 300;
+    }
+    /* long: Anthropic's ttl (also Chat Completions with cache_control), or
+     * OpenAI's prompt_cache_retention of 24h. */
+    if (model && (model->api == PIC_API_RESPONSES || (model->api == PIC_API_CHAT && !model->compat.anthropic_cache_control))) {
+        return 86400;
+    }
+    return model && model->api == PIC_API_GEMINI ? 300 : 3600;
+}
+
 int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *thinking, const char *url,
                            const char *workspace, char *err, size_t errcap) {
+    p->cache_seconds = pic_cache_seconds(model);
     (void)snprintf(p->model, sizeof p->model, "%s/%s", model->provider, model->id);
     (void)snprintf(p->thinking, sizeof p->thinking, "%s",
                    pic_model_thinking_clamp(model, thinking && *thinking ? thinking : "medium"));

@@ -11,7 +11,7 @@
 #include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "11"
+#define PIC_SCHEMA_VERSION "12"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -24,6 +24,14 @@ typedef struct pic_store {
     int steer_all, follow_up_all; /* deliver every queued message at once, not one at a time */
     void (*cancelled)(struct pic_store *s); /* after pic_run journals a cancel (Ctrl-C or abort) */
     struct pic_hooks *hooks; /* the configured command hooks (hooks.h), or NULL */
+    /* Kept on each request this process admits: its benchmark arm (NULL:
+     * none) and its cap on provider requests (0: none). */
+    const char *trial;
+    long max_requests;
+    /* Lapse compaction: on, the idle seconds past which the prompt cache is
+     * cold (-1: the provider's cache lifetime), and the context floor. */
+    int lapse;
+    long lapse_seconds, lapse_floor;
     char err[PIC_ERR_CAP];
 } pic_store;
 
@@ -77,10 +85,17 @@ typedef struct pic_provider {
     void (*free)(struct pic_provider *p);
     void *state;
     long context_window; /* tokens; 0 means never compact automatically */
+    long cache_seconds;  /* how long the prompt cache outlives a request (cacheRetention); 0: none */
     char model[160]; /* "provider/model", for clients (events); "" when unknown */
     char thinking[16]; /* the thinking level in effect (models.h names); "" when none applies */
 } pic_provider;
 
+/* How long, in seconds, a prompt cache written for MODEL (NULL: any model,
+ * the scripted provider) lives under cacheRetention, as the providers ask
+ * for it: 300 for short; long is an hour where cache_control carries a ttl
+ * (Anthropic) and 24 hours where prompt_cache_retention does (OpenAI), and
+ * stays 300 for a model without long retention; 0 for none. */
+long pic_cache_seconds(const pic_model *model);
 /* Scripted provider: turn N of a submission is line N+1 of the script. */
 int pic_provider_script(pic_provider *p, const char *script);
 /* A provider for a resolved model (models.h), over pic's own HTTPS stack;
@@ -370,6 +385,8 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
 int pic_cancel(pic_store *s, const char *request_key);
 char *pic_answer_text(pic_store *s, const char *request_key); /* malloc'd, or NULL */
 int pic_dump(pic_store *s);
+/* pic usage --by-trial: cost and tokens summed by trial arm. */
+int pic_usage_by_trial(pic_store *s, int json, FILE *out);
 
 /* Crash-injection hooks exist only in development builds. */
 #ifdef PIC_FAULTS

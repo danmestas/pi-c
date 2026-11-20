@@ -205,6 +205,7 @@ int pic_provider_script(pic_provider *p, const char *script) {
     p->reply = script_reply;
     p->summarize = script_summarize;
     (void)snprintf(p->model, sizeof p->model, "script");
+    p->cache_seconds = pic_cache_seconds(NULL);
     p->free = script_free;
     p->state = dup_string(script);
     return p->state ? 0 : -1;

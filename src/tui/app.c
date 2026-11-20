@@ -1444,6 +1444,10 @@ static void on_event(app *a, const char *ev) {
             } else {
                 notice(a, RED, "request failed: %s", err ? err : "");
             }
+        } else if (status && strcmp(status, "stopped") == 0) {
+            char *why = jget(a, ev, "$.stopReason");
+            notice(a, YELLOW, "request stopped (%s); send a message to continue", why ? why : "");
+            free(why);
         }
         a->status[0] = '\0';
         a->retry_n = 0;

@@ -20,9 +20,15 @@ static const char schema_sql[] =
     "  id INTEGER PRIMARY KEY,"
     "  request_key TEXT NOT NULL UNIQUE,"
     "  content TEXT NOT NULL,"
-    "  status TEXT NOT NULL CHECK(status IN ('admitted','answered','failed')),"
+    "  status TEXT NOT NULL CHECK(status IN ('admitted','answered','failed','stopped')),"
     "  error TEXT,"
-    "  session_id TEXT);"
+    "  session_id TEXT,"
+    /* stopped: ended cleanly before its answer, for stop_reason (request_cap:
+     * it would have sent more than max_requests provider requests). trial:
+     * the benchmark arm it ran under (pic --trial), NULL when unset. */
+    "  stop_reason TEXT,"
+    "  trial TEXT,"
+    "  max_requests INTEGER);"
     /* A conversation: a path through the tree of entries, ending at its head.
      * Its opening system prompt and tools are frozen at its first request;
      * instructions_hash fingerprints the project instructions it last saw. */
@@ -89,6 +95,11 @@ static const char schema_sql[] =
     "  error TEXT,"
     /* compaction: a summary request made before the reply of that turn */
     "  purpose TEXT NOT NULL DEFAULT 'reply' CHECK(purpose IN ('reply','compaction')),"
+    /* compaction: why (manual, threshold, lapse) and the context's tokens
+     * then; lapse: the seconds since the conversation's last reply. */
+    "  reason TEXT,"
+    "  idle_seconds INTEGER,"
+    "  context_tokens INTEGER,"
     "  UNIQUE(submission_id, purpose, turn, attempt));"
     /* Steering and follow-up messages (Pi's steer and follow_up), journaled
      * as they arrive. submission_id is the request that holds it (always an
@@ -427,6 +438,45 @@ static int migrate_from_10(pic_store *s) {
            "UPDATE pic_meta SET value='11' WHERE key='schema_version'");
 }
 
+static int has_column(pic_store *s, const char *table, const char *column) {
+    sqlite3_stmt *q = NULL;
+    int has = 0;
+    if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM pragma_table_info(?1) WHERE name = ?2", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, table, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, column, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            has = sqlite3_column_int(q, 0);
+        }
+    }
+    sqlite3_finalize(q);
+    return has;
+}
+
+/* Version 11 had no stopped requests, trial labels, request caps or
+ * compaction reasons: pic_submission is rebuilt for the new status (a CHECK
+ * constraint cannot be altered); the rest are new columns, NULL in old rows.
+ * A table the schema above created has them already. */
+static int migrate_from_11(pic_store *s) {
+    if (!has_column(s, "pic_submission", "trial") &&
+        pic_exec(s, "DROP TRIGGER IF EXISTS pic_entry_link;" /* it names pic_submission; open makes it again */
+                    "CREATE TABLE pic_submission_v12(id INTEGER PRIMARY KEY, request_key TEXT NOT NULL UNIQUE,"
+                    " content TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('admitted','answered','failed','stopped')),"
+                    " error TEXT, session_id TEXT, stop_reason TEXT, trial TEXT, max_requests INTEGER);"
+                    "INSERT INTO pic_submission_v12(id, request_key, content, status, error, session_id)"
+                    " SELECT id, request_key, content, status, error, session_id FROM pic_submission;"
+                    "DROP TABLE pic_submission;"
+                    "ALTER TABLE pic_submission_v12 RENAME TO pic_submission") != 0) {
+        return -1;
+    }
+    if (!has_column(s, "pic_generation", "reason") &&
+        pic_exec(s, "ALTER TABLE pic_generation ADD COLUMN reason TEXT;"
+                    "ALTER TABLE pic_generation ADD COLUMN idle_seconds INTEGER;"
+                    "ALTER TABLE pic_generation ADD COLUMN context_tokens INTEGER") != 0) {
+        return -1;
+    }
+    return pic_exec(s, "UPDATE pic_meta SET value='12' WHERE key='schema_version'");
+}
+
 /* Steps an older journal up to the current version, one version at a time. */
 static int migrate(pic_store *s) {
     for (;;) {
@@ -456,6 +506,8 @@ static int migrate(pic_store *s) {
             rc = migrate_from_9(s);
         } else if (strcmp(version, "10") == 0) {
             rc = migrate_from_10(s);
+        } else if (strcmp(version, "11") == 0) {
+            rc = migrate_from_11(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }
@@ -621,6 +673,9 @@ static const struct {
      " (SELECT 1 FROM pic_entry e WHERE e.seq=g.entry_seq AND e.kind IN ('assistant','answer','compaction'))"},
     {"too many attempts for a turn",
      "SELECT count(*) FROM pic_generation WHERE attempt < 1 OR attempt > " STR(PIC_GENERATION_ATTEMPTS)},
+    {"stopped submission without its reason, or another with one, or with unfinished effects",
+     "SELECT count(*) FROM pic_submission s WHERE (s.status='stopped') != (s.stop_reason IS NOT NULL) OR (s.status='stopped' AND EXISTS"
+     " (SELECT 1 FROM pic_effect f JOIN pic_entry a ON a.seq=f.entry_seq WHERE a.submission_id=s.id AND f.state='intent'))"},
     {"failed submission without its error, or with unfinished effects",
      "SELECT count(*) FROM pic_submission s WHERE s.status='failed' AND (s.error IS NULL OR EXISTS"
      " (SELECT 1 FROM pic_effect f JOIN pic_entry a ON a.seq=f.entry_seq WHERE a.submission_id=s.id AND f.state='intent'))"},

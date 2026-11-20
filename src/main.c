@@ -42,11 +42,98 @@ static pic_hooks *hooks;
 /* PIC_HOOK_OWNER, taken from the environment so tools and hooks never see it. */
 static char hook_owner[96];
 
+/* For benchmarks: the trial arm and request cap kept on each request this
+ * process admits, and lapse compaction (--trial, --max-requests, --lapse,
+ * --lapse-seconds, --lapse-floor; else PIC_TRIAL, PIC_MAX_REQUESTS,
+ * PIC_LAPSE, PIC_LAPSE_SECONDS, PIC_LAPSE_FLOOR; else the settings
+ * lapseCompaction, lapseSeconds, lapseFloorTokens). */
+static const char *trial_opt, *max_requests_opt, *lapse_opt, *lapse_seconds_opt, *lapse_floor_opt;
+static struct {
+    const char *trial;
+    long max_requests, lapse_seconds, lapse_floor;
+    int lapse;
+} bench = {NULL, 0, -1, 20000, 0};
+
 /* Opens the journal with the hooks attached. */
 static int open_store(pic_store *s, const char *db) {
     int rc = pic_open(s, db);
     s->hooks = hooks;
+    s->trial = bench.trial;
+    s->max_requests = bench.max_requests;
+    s->lapse = bench.lapse;
+    s->lapse_seconds = bench.lapse_seconds;
+    s->lapse_floor = bench.lapse_floor;
     return rc;
+}
+
+/* The flag, else the environment variable, else the setting (*owned is the
+ * malloc'd setting, for the caller to free), else NULL. */
+static const char *bench_value(const char *flag, const char *env, const char *key, char **owned) {
+    const char *e = getenv(env);
+    *owned = NULL;
+    if (flag) {
+        return flag;
+    }
+    if (e && *e) {
+        return e;
+    }
+    return key ? (*owned = pic_setting(key)) : NULL;
+}
+
+/* A whole number from MIN up, or -1. */
+static long whole(const char *v, long min) {
+    char *end = NULL;
+    long n;
+    errno = 0;
+    n = v && *v ? strtol(v, &end, 10) : -1;
+    return errno || !end || *end || n < min ? -1 : n;
+}
+
+/* Resolves the benchmark options; -1 with a message for a bad value. */
+static int bench_options(void) {
+    char *owned;
+    const char *v = bench_value(trial_opt, "PIC_TRIAL", NULL, &owned);
+    if (v) {
+        size_t n = strlen(v);
+        for (size_t k = 0; k < n; k++) {
+            if (v[k] < 0x20 || v[k] > 0x7e) {
+                n = 0;
+            }
+        }
+        if (n == 0 || n > 64) {
+            fputs("pic: a trial label is 1 to 64 printable characters (--trial, PIC_TRIAL)\n", stderr);
+            return -1;
+        }
+        bench.trial = v;
+    }
+    if ((v = bench_value(max_requests_opt, "PIC_MAX_REQUESTS", NULL, &owned)) &&
+        (bench.max_requests = whole(v, 1)) < 0) {
+        fprintf(stderr, "pic: --max-requests takes a number of requests from 1 up, not %s\n", v);
+        return -1;
+    }
+    v = bench_value(lapse_opt, "PIC_LAPSE", "lapseCompaction", &owned);
+    if (v && strcmp(v, "on") != 0 && strcmp(v, "off") != 0) {
+        fprintf(stderr, "pic: lapse compaction is on or off, not %s (--lapse, PIC_LAPSE, lapseCompaction)\n", v);
+        free(owned);
+        return -1;
+    }
+    bench.lapse = v && strcmp(v, "on") == 0;
+    free(owned);
+    v = bench_value(lapse_seconds_opt, "PIC_LAPSE_SECONDS", "lapseSeconds", &owned);
+    if (v && (bench.lapse_seconds = whole(v, 1)) < 0) {
+        fprintf(stderr, "pic: the lapse lifetime is seconds from 1 up, not %s (--lapse-seconds, PIC_LAPSE_SECONDS, lapseSeconds)\n", v);
+        free(owned);
+        return -1;
+    }
+    free(owned);
+    v = bench_value(lapse_floor_opt, "PIC_LAPSE_FLOOR", "lapseFloorTokens", &owned);
+    if (v && (bench.lapse_floor = whole(v, 0)) < 0) {
+        fprintf(stderr, "pic: the lapse floor is tokens from 0 up, not %s (--lapse-floor, PIC_LAPSE_FLOOR, lapseFloorTokens)\n", v);
+        free(owned);
+        return -1;
+    }
+    free(owned);
+    return 0;
 }
 
 /* Ctrl-C: the first cancels the running request (pic_run settles it in the
@@ -262,6 +349,7 @@ static void print_usage(FILE *out) {
           "       pic [options] run --script FILE\n"
           "       pic [options] run --provider anthropic [--api-url URL]\n"
           "       pic [options] dump | check | result CALL_ID\n"
+          "       pic [options] usage --by-trial [--json]   requests, tokens (cache reads and writes too) and cost by trial\n"
           "       pic [options] prune [--dry-run]   drop the bytes of images no request sends any more (compacted\n"
           "           away) or older than imageRetentionDays (setting, default 30, 0 never); also at open, hourly\n"
           "options: --workspace DIR  --db PATH  --model MODEL  --exec-timeout SECONDS (bash default, 600)\n"
@@ -270,6 +358,13 @@ static void print_usage(FILE *out) {
           "           default: settings thinkingLevel:MODEL / defaultThinkingLevel, else medium)\n"
           "         --json (events on stdout, as Pi's JSON mode)  --stream (stream the reply even when piped)\n"
           "         --context-window TOKENS (compact past this minus 16384; default: the model's, 0 never)\n"
+          "         --lapse on|off (PIC_LAPSE; setting lapseCompaction, default off): compact before a request when the\n"
+          "           conversation has been idle past the prompt cache's lifetime and its context is above the floor\n"
+          "         --lapse-seconds N (PIC_LAPSE_SECONDS; setting lapseSeconds; default the cache's: 300, 3600 with\n"
+          "           cacheRetention long, OpenAI 86400)  --lapse-floor TOKENS (PIC_LAPSE_FLOOR; lapseFloorTokens; 20000)\n"
+          "         --trial LABEL (PIC_TRIAL): a benchmark arm (1-64 printable bytes) kept on each request admitted\n"
+          "         --max-requests N (PIC_MAX_REQUESTS): a request stops cleanly (request_cap) before its (N+1)th\n"
+          "           reply request, retries not counted; pic ask -c continues it\n"
           "         --commands (with --json, for ask and run: Pi's RPC command lines on stdin steer the running\n"
           "           request: steer, follow_up, clear_queue, abort, set_steering_mode, set_follow_up_mode;\n"
           "           each is journaled as it arrives. While a request runs its process owns the journal, so\n"
@@ -646,6 +741,20 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
             fprintf(stderr, "pic: warning: Pi session file: %s\n", s->err);
         }
         (void)snprintf(s->err, sizeof s->err, "%s", saved);
+    }
+    { /* a request that stopped short of its answer says why, on stderr */
+        sqlite3_stmt *q = NULL;
+        if (rc == 0 && sqlite3_prepare_v2(s->db, "SELECT stop_reason, max_requests FROM pic_submission WHERE request_key = ?"
+                                                 " AND status = 'stopped'", -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                fprintf(stderr, "pic: stopped (%s: %lld provider requests); pic ask -c continues the conversation\n",
+                        (const char *)sqlite3_column_text(q, 0), (long long)sqlite3_column_int64(q, 1));
+                sqlite3_finalize(q);
+                return 0;
+            }
+        }
+        sqlite3_finalize(q);
     }
     /* Streamed or sent as events already; otherwise the answer now. */
     if (rc == 0 && !json_events && !events.streamed) {
@@ -1099,6 +1208,16 @@ int main(int argc, char **argv) {
                 return usage();
             }
             context_window = v;
+        } else if (strcmp(argv[i], "--trial") == 0) {
+            trial_opt = argv[i + 1];
+        } else if (strcmp(argv[i], "--max-requests") == 0) {
+            max_requests_opt = argv[i + 1];
+        } else if (strcmp(argv[i], "--lapse") == 0) {
+            lapse_opt = argv[i + 1];
+        } else if (strcmp(argv[i], "--lapse-seconds") == 0) {
+            lapse_seconds_opt = argv[i + 1];
+        } else if (strcmp(argv[i], "--lapse-floor") == 0) {
+            lapse_floor_opt = argv[i + 1];
         } else if (strcmp(argv[i], "--tui-mode") == 0) {
             if (strcmp(argv[i + 1], "regular") != 0 && strcmp(argv[i + 1], "fullscreen") != 0) {
                 fprintf(stderr, "pic: Invalid TUI mode \"%s\". Valid values: regular, fullscreen\n", argv[i + 1]);
@@ -1123,6 +1242,9 @@ int main(int argc, char **argv) {
     if (i < argc && argv[i][0] == '-') {
         fprintf(stderr, "pic: unknown option %s\n", argv[i]);
         return usage();
+    }
+    if (bench_options() != 0) {
+        return 2;
     }
     if (commands && (!json_events || i >= argc || (strcmp(argv[i], "ask") != 0 && strcmp(argv[i], "run") != 0))) {
         fputs("pic: --commands takes Pi's command lines on stdin for ask or run, with --json\n", stderr);
@@ -1393,6 +1515,9 @@ int main(int argc, char **argv) {
         rc = pic_hooks_end_owned(&s, argv[i + 2]); /* the terminal, on exit: PIC_HOOK_OWNER names it */
     } else if (strcmp(argv[i], "dump") == 0 && argc - i == 1) {
         rc = pic_dump(&s);
+    } else if (strcmp(argv[i], "usage") == 0 && argc - i >= 2 && strcmp(argv[i + 1], "--by-trial") == 0 &&
+               (argc - i == 2 || (argc - i == 3 && strcmp(argv[i + 2], "--json") == 0))) {
+        rc = pic_usage_by_trial(&s, argc - i == 3, stdout);
     } else if (strcmp(argv[i], "result") == 0 && argc - i == 2) {
         rc = print_result(&s, argv[i + 1]);
     } else if (strcmp(argv[i], "check") == 0 && argc - i == 1) {
