@@ -46,5 +46,8 @@ void pic_net_close(pic_net *n);
 const char *pic_net_error(const pic_net *n);
 /* The failure was in TLS: handshake, certificate, host name or protocol. */
 int pic_net_tls_failed(const pic_net *n);
+/* The last read failed because the server closed TLS without ending it
+ * (no close_notify): a sized reply may still be whole. */
+int pic_net_unclean_close(const pic_net *n);
 
 #endif

@@ -18,8 +18,8 @@ static struct {
     size_t len, cap;
     int overlong; /* the line being read is past LINE_CAP */
     char *abort_line; /* an abort answered once its cancel is journaled */
-    char **deferred;  /* lines held for a step of the loop (pic_side_safe) */
-    size_t ndeferred;
+    struct unhooked *unhooked; /* queued messages whose prompt hooks are still to run */
+    size_t nunhooked;
 } cmd;
 
 /* Pi's response line: id echoed when the command had one; data (JSON) on
@@ -51,29 +51,106 @@ static void respond(const char *line, const char *command, int ok, const char *d
 /* UserPromptSubmit for a steer or follow-up (with SessionStart first, when
  * this process has not started the conversation): 0 to queue it, with the
  * first run in *first; 1 when a hook rejects it, or on an error (s->err). */
-static int prompt_hooks(pic_store *s, const char *message, int64_t *first) {
+/* A steer or follow-up queued before its prompt hooks ran (they run at the
+ * loop's next step: never inside a network or tool wait, whose idle limit
+ * they would eat into, and always before the queue is delivered). */
+typedef struct unhooked {
+    int64_t queued;
+    char *message;
+} unhooked;
+
+static int prompt_hooks_wanted(pic_store *s) {
+    return pic_hooks_has(s->hooks, "UserPromptSubmit") || pic_hooks_has(s->hooks, "SessionStart");
+}
+
+/* SessionStart (when this process has not started the conversation) and
+ * UserPromptSubmit for queued message QUEUED. A block takes the message
+ * back out of the queue, unrun, reported as Pi reports returned messages
+ * (queue_returned, with the hook's reason) and a queue_update. */
+static void run_prompt_hooks(pic_store *s, int64_t queued, const char *message) {
     sqlite3_stmt *q = NULL;
-    char session[64] = "";
-    *first = 0;
-    if (!s->hooks) {
-        return 0;
-    }
-    if (sqlite3_prepare_v2(s->db, "SELECT session_id FROM pic_submission WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
-        sqlite3_bind_int64(q, 1, (sqlite3_int64)s->running);
-        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+    char session[64] = "", kind[16] = "", saved[PIC_ERR_CAP];
+    int64_t first = 0, delivered = 0;
+    int rc;
+    (void)snprintf(saved, sizeof saved, "%s", s->err);
+    /* Queued, or already delivered (a follow-up to an answered request is
+     * admitted at once): then its hooks still run and their context goes to
+     * the request it became, but it can no longer be taken back. */
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT session_id, kind, CASE WHEN state = 'delivered' THEN submission_id ELSE 0 END FROM pic_queued"
+                           " WHERE id = ? AND state IN ('queued', 'delivered')",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, queued);
+        if (sqlite3_step(q) == SQLITE_ROW) {
             (void)snprintf(session, sizeof session, "%s", (const char *)sqlite3_column_text(q, 0));
+            (void)snprintf(kind, sizeof kind, "%s", (const char *)sqlite3_column_text(q, 1));
+            delivered = sqlite3_column_int64(q, 2);
         }
     }
     sqlite3_finalize(q);
     if (!session[0]) {
-        (void)snprintf(s->err, sizeof s->err, "no request is running");
-        return 1;
+        return; /* cleared or returned meanwhile */
     }
-    return pic_hooks_session_start(s, session, "resume") != 0 || pic_hooks_prompt(s, session, message, first) != 0;
+    rc = pic_hooks_session_start(s, session, "resume");
+    if (rc == 0) {
+        rc = pic_hooks_prompt(s, session, message, &first);
+    }
+    if (rc == 0 || (rc == 1 && delivered)) {
+        if (pic_begin(s) != 0 || pic_hooks_claim(s, first, delivered, delivered ? 0 : queued) != 0 || pic_commit(s) != 0) {
+            pic_rollback(s);
+        }
+    } else if (rc == 1 && !pic_interrupted) {
+        char *reason = strdup(s->err);
+        int cleared = 0;
+        if (pic_begin(s) == 0 && sqlite3_prepare_v2(s->db, "UPDATE pic_queued SET state = 'cleared' WHERE id = ? AND state = 'queued'",
+                                                    -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(q, 1, queued);
+            cleared = sqlite3_step(q) == SQLITE_DONE && sqlite3_changes(s->db) == 1;
+            sqlite3_finalize(q);
+            q = NULL;
+        }
+        if (!cleared || pic_commit(s) != 0) {
+            pic_rollback(s);
+            cleared = 0;
+        }
+        if (cleared && sqlite3_prepare_v2(s->db,
+                                          "SELECT json_object('type', 'queue_returned',"
+                                          " 'steering', json(CASE WHEN ?1 = 'steer' THEN json_array(?2) ELSE '[]' END),"
+                                          " 'followUp', json(CASE WHEN ?1 = 'follow_up' THEN json_array(?2) ELSE '[]' END),"
+                                          " 'reason', ?3)",
+                                          -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, kind, -1, SQLITE_STATIC);
+            sqlite3_bind_text(q, 2, message, -1, SQLITE_STATIC);
+            sqlite3_bind_text(q, 3, reason ? reason : "", -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                pic_ev_line(s, (const char *)sqlite3_column_text(q, 0));
+            }
+            sqlite3_finalize(q);
+            pic_queue_event(s);
+        }
+        free(reason);
+    }
+    (void)snprintf(s->err, sizeof s->err, "%s", saved);
 }
 
-/* steer or follow_up: journaled, then answered, then the queues reported.
- * Images that cannot go inline become notes after the text, as Pi's. */
+/* The prompt hooks of every message queued before they ran, in order. */
+static void flush_unhooked(void) {
+    size_t n = cmd.nunhooked;
+    unhooked *list = cmd.unhooked;
+    cmd.unhooked = NULL;
+    cmd.nunhooked = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (cmd.s) {
+            run_prompt_hooks(cmd.s, list[i].queued, list[i].message);
+        }
+        free(list[i].message);
+    }
+    free(list);
+}
+
+/* steer or follow_up: journaled, then answered, then the queues reported;
+ * its prompt hooks run at the loop's next step (or now, when pic is at
+ * one). Images that cannot go inline become notes after the text, as Pi's. */
 static void enqueue(const char *line, const char *type, const char *message) {
     pic_store *s = cmd.s;
     char *expanded = message[0] == '/' && cmd.expand ? cmd.expand(cmd.ctx, message) : NULL, *text = NULL;
@@ -82,19 +159,32 @@ static void enqueue(const char *line, const char *type, const char *message) {
     pic_image *images = NULL;
     unsigned char *bytes = NULL;
     size_t n = 0;
-    int64_t first = 0;
     s->err[0] = '\0';
-    if (prompt_hooks(s, message, &first) != 0) {
-        respond(line, type, 0, NULL, s->err);
-    } else if (pic_images_from_json(s->db, line, "$.images", 1, &images, &n, &bytes, &error) != 0) {
+    if (pic_images_from_json(s->db, line, "$.images", 1, &images, &n, &bytes, &error) != 0) {
         respond(line, type, 0, NULL, error);
     } else if (!(text = pic_image_prepare(expanded ? expanded : message, images, &n, why, sizeof why))) {
         respond(line, type, 0, NULL, why);
-    } else if (pic_queue_add_hooked(s, type, text, images, n, first) != 0) {
+    } else if (pic_queue_add_images(s, type, text, images, n) != 0) {
         respond(line, type, 0, NULL, s->err);
     } else {
+        int64_t queued = 0;
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(s->db, "SELECT max(id) FROM pic_queued", -1, &q, NULL) == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW) {
+            queued = sqlite3_column_int64(q, 0);
+        }
+        sqlite3_finalize(q);
         respond(line, type, 1, "{\"disposition\":\"queued\"}", NULL);
         pic_queue_event(s);
+        if (queued && prompt_hooks_wanted(s)) {
+            unhooked *grown = realloc(cmd.unhooked, (cmd.nunhooked + 1) * sizeof *grown);
+            if (grown && (grown[cmd.nunhooked].message = strdup(message)) != NULL) {
+                grown[cmd.nunhooked++].queued = queued;
+            }
+            cmd.unhooked = grown ? grown : cmd.unhooked;
+            if (pic_side_safe) {
+                flush_unhooked();
+            }
+        }
     }
     free(text);
     free(images);
@@ -137,25 +227,6 @@ static void handle(const char *line) {
     sqlite3_finalize(q);
     /* The run's own error message survives a command. */
     (void)snprintf(saved, sizeof saved, "%s", s->err);
-    /* A steer or follow-up whose prompt hooks run (and whatever comes after
-     * it, but an abort) waits for a step of the loop: a hook run inside a
-     * network or tool wait would eat into that wait's idle limit. */
-    if (valid && type && !pic_side_safe && strcmp(type, "abort") != 0 &&
-        (cmd.ndeferred || ((strcmp(type, "steer") == 0 || strcmp(type, "follow_up") == 0) &&
-                           (pic_hooks_has(s->hooks, "UserPromptSubmit") || pic_hooks_has(s->hooks, "SessionStart"))))) {
-        char **grown = realloc(cmd.deferred, (cmd.ndeferred + 1) * sizeof *grown);
-        if (grown && (grown[cmd.ndeferred] = strdup(line)) != NULL) {
-            cmd.deferred = grown;
-            cmd.ndeferred++;
-        } else {
-            cmd.deferred = grown ? grown : cmd.deferred;
-            respond(line, type, 0, NULL, "out of memory");
-        }
-        free(type);
-        free(message);
-        free(mode);
-        return;
-    }
     if (!valid) {
         respond(line, "parse", 0, NULL, "Failed to parse command: not a JSON object");
     } else if (!type) {
@@ -260,22 +331,6 @@ static void ready(void) {
     drain_lines(0);
 }
 
-/* The held lines, in order, now that pic is at a step of its loop. */
-static void flush_deferred(void) {
-    size_t n = cmd.ndeferred;
-    char **lines = cmd.deferred;
-    int safe = pic_side_safe;
-    cmd.deferred = NULL;
-    cmd.ndeferred = 0;
-    pic_side_safe = 1;
-    for (size_t i = 0; i < n; i++) {
-        handle(lines[i]);
-        free(lines[i]);
-    }
-    free(lines);
-    pic_side_safe = safe;
-}
-
 /* Answers an abort waiting for its cancel (or for the run to end). */
 static void settle_abort(pic_store *s) {
     (void)s;
@@ -294,12 +349,12 @@ void pic_commands_start(pic_store *s, int fd, char *(*expand)(void *ctx, const c
     cmd.ctx = ctx;
     pic_side_ready = ready;
     pic_side_fd = fd;
-    pic_side_idle = flush_deferred;
+    pic_side_idle = flush_unhooked;
 }
 
 void pic_commands_stop(void) {
     if (cmd.s) {
-        flush_deferred(); /* answered: queued for what follows, or refused */
+        flush_unhooked(); /* what is still queued has its prompt hooks run */
         settle_abort(cmd.s);
         cmd.s->cancelled = NULL;
     }

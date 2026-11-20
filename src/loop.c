@@ -1637,6 +1637,17 @@ static int deliver_steering(pic_store *s, sqlite3_int64 submission) {
     return 0;
 }
 
+/* Prompt hooks for messages queued during a wait (commands.c) run before
+ * anything can deliver the queue: a step of pic's own, outside any wait. */
+static void side_step(void) {
+    int was = pic_side_safe;
+    pic_side_safe = 1;
+    if (pic_side_idle) {
+        pic_side_idle();
+    }
+    pic_side_safe = was;
+}
+
 static int generate(pic_store *s, const char *workspace, pic_provider *provider, sqlite3_int64 submission) {
     sqlite3_int64 turn = 0, attempts = 0, generation, next = 0;
     pic_reply reply;
@@ -1679,6 +1690,7 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
     if (rc != 0) {
         return rc == 2 ? 0 : rc;
     }
+    side_step();
     if (deliver_steering(s, submission) != 0 || pic_hooks_compact_start(s, submission) != 0) {
         return -1;
     }
@@ -1744,6 +1756,7 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         return 0;
     }
     pic_fault("after-reply");
+    side_step(); /* an answer may admit the queue */
     price_reply(&reply);
     if (pic_begin(s) != 0 || record_reply(s, submission, generation, &reply, &fault, &next) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);

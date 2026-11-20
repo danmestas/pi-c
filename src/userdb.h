@@ -17,6 +17,24 @@ sqlite3 *pic_userdb(char *err, size_t errcap);
 int pic_userdb_path(char *out, size_t cap);
 void pic_userdb_close(void);
 
+/* How long a writer waits for another's write lock before giving up. */
+#define PIC_USERDB_BUSY_MS 5000
+
+/* The settings every opener of ~/.pic/pic.sqlite applies (pic_userdb does):
+ * synchronous=FULL, fullfsync on macOS, foreign_keys off (libfossil's host
+ * tables need it), and a fair busy handler, which waits in short jittered
+ * sleeps up to PIC_USERDB_BUSY_MS (it replaces sqlite3_busy_timeout, so
+ * PRAGMA busy_timeout reads 0). 0 or -1. */
+int pic_userdb_settings(sqlite3 *db);
+
+/* A project held in the store (picu_project). cred is NULL when none. */
+typedef struct {
+    const char *name, *prefix, *remote, *cred, *kind, *state;
+    long long created_ms;
+} pic_project;
+/* Calls fn for each project, by name, until it returns nonzero. 0 or -1. */
+int pic_projects_each(int (*fn)(void *ctx, const pic_project *p), void *ctx);
+
 /* A setting's value (malloc'd), or NULL when unset. */
 char *pic_setting(const char *key);
 /* Sets KEY (VALUE NULL removes it). 0 or -1. */

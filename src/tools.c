@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "net.h"
@@ -1138,6 +1139,9 @@ static char *host_run(void *state, const char *workspace, const char *command, i
 }
 
 /* ---- hook commands: the host's spawn ---------------------------------------- */
+/* Host only: every process hooks start is started here (spawn, below, and
+ * pic_host_exec_start for the terminal's signal-time SessionEnd). A build
+ * without processes leaves spawn NULL and drops this section. */
 
 typedef struct {
     char *p;
@@ -1449,6 +1453,48 @@ static void sp_detach(const pic_spawn_req *q, pic_spawn_result *r) {
     while (waitpid(a, NULL, 0) < 0 && errno == EINTR) {
     }
     r->started = 1;
+}
+
+extern char **environ;
+
+int pic_host_exec_prepare(pic_host_exec *x, const char *const *argv, const char *extra) {
+    size_t n = 0, k = 0;
+    memset(x, 0, sizeof *x);
+    while (environ[n]) {
+        n++;
+    }
+    for (; argv[k] && k + 1 < sizeof x->argv / sizeof x->argv[0]; k++) {
+        x->argv[k] = (char *)(uintptr_t)argv[k];
+    }
+    if (argv[k] || !(x->envp = calloc(n + 2, sizeof *x->envp))) {
+        memset(x, 0, sizeof *x);
+        return -1;
+    }
+    memcpy(x->envp, environ, n * sizeof *x->envp);
+    (void)snprintf(x->extra, sizeof x->extra, "%s", extra);
+    x->envp[n] = x->extra;
+    return 0;
+}
+
+void pic_host_exec_start(const pic_host_exec *x, int wait_for) {
+    if (!x->envp || fork() != 0) {
+        return;
+    }
+    {
+        int null = open("/dev/null", O_RDWR);
+        if (null >= 0) {
+            (void)dup2(null, STDIN_FILENO);
+            (void)dup2(null, STDOUT_FILENO);
+            (void)dup2(null, STDERR_FILENO);
+        }
+        (void)setsid();
+        for (int i = 0; wait_for > 0 && kill(wait_for, 0) == 0 && i < 200; i++) { /* at most 10 s */
+            struct timespec pause = {0, 50000000};
+            (void)nanosleep(&pause, NULL);
+        }
+        execve(x->argv[0], x->argv, x->envp);
+        _exit(127);
+    }
 }
 
 static int host_spawn(void *state, const pic_spawn_req *req, pic_spawn_result *res) {

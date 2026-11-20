@@ -214,7 +214,6 @@ enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE
 
 static volatile sig_atomic_t resized;
 static volatile pid_t child_pid; /* the running request, for on_stop */
-extern char **environ;
 static int wake_pipe[2] = {-1, -1};
 
 static long now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000); }
@@ -231,9 +230,7 @@ static void on_winch(int sig) {
 /* With hooks configured: `pic hooks end other` with this interface's
  * PIC_HOOK_OWNER, made ready at start so on_stop runs it with
  * async-signal-safe calls alone. */
-static char *stop_argv[10];
-static char **stop_envp;
-static char stop_owner[96];
+static pic_host_exec stop_exec;
 
 /* Terminated, hung up or crashed: the terminal is put back, and a running
  * request is cancelled (pic finishes the cancel on its own; it ignores a
@@ -245,21 +242,7 @@ static void on_stop(int sig) {
         (void)kill(run, SIGINT);
     }
     tui_term_restore();
-    if (stop_envp && fork() == 0) {
-        int null = open("/dev/null", O_RDWR);
-        if (null >= 0) {
-            (void)dup2(null, STDIN_FILENO);
-            (void)dup2(null, STDOUT_FILENO);
-            (void)dup2(null, STDERR_FILENO);
-        }
-        (void)setsid();
-        for (int i = 0; run > 0 && kill(run, 0) == 0 && i < 200; i++) { /* at most 10 s */
-            struct timespec pause = {0, 50000000};
-            (void)nanosleep(&pause, NULL);
-        }
-        execve(stop_argv[0], stop_argv, stop_envp);
-        _exit(127);
-    }
+    pic_host_exec_start(&stop_exec, run);
     (void)signal(sig, SIG_DFL);
     (void)raise(sig);
 }
@@ -3740,18 +3723,11 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)snprintf(hook_owner, sizeof hook_owner, "tui-%ld-%lld", (long)getpid(), (long long)pic_platform_get()->wall_ns());
     { /* what on_stop runs, when there are hooks to end conversations for */
         pic_hooks *h = pic_hooks_load(o->workspace, NULL, NULL);
-        size_t n = 0;
-        while (h && environ[n]) {
-            n++;
-        }
-        if (h && (stop_envp = calloc(n + 2, sizeof *stop_envp)) != NULL) {
+        if (h) {
             const char *argv[] = {o->self, "--db", o->db, "--workspace", o->workspace, "hooks", "end", "other", NULL};
-            memcpy(stop_envp, environ, n * sizeof *stop_envp);
-            (void)snprintf(stop_owner, sizeof stop_owner, "PIC_HOOK_OWNER=%s", hook_owner);
-            stop_envp[n] = stop_owner;
-            for (size_t i = 0; i < sizeof argv / sizeof argv[0]; i++) {
-                stop_argv[i] = (char *)(uintptr_t)argv[i];
-            }
+            char owner[96];
+            (void)snprintf(owner, sizeof owner, "PIC_HOOK_OWNER=%s", hook_owner);
+            (void)pic_host_exec_prepare(&stop_exec, argv, owner);
         }
         pic_hooks_free(h);
     }

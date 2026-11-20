@@ -619,3 +619,4 @@ void pic_net_close(pic_net *n) {
 
 const char *pic_net_error(const pic_net *n) { return n->err; }
 int pic_net_tls_failed(const pic_net *n) { return n->failed_tls; }
+int pic_net_unclean_close(const pic_net *n) { return n->tls && n->eof; }

@@ -247,13 +247,16 @@ rpid=$!
 exec 3> "$T/in"
 i=0; while [ ! -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "rpc: never started"; sleep 0.05; done
 printf '%s\n' '{"id":"f1","type":"follow_up","message":"then this"}' '{"id":"s1","type":"steer","message":"forbidden steer"}' >&3
-# With prompt hooks they are answered at the loop's next step, after the tool.
-sleep 0.3
-touch "$WS/release"
+# Answered at once, while the tool still runs; the hooks run at the next step.
 i=0; until grep -q '"id":"s1"' "$T/ev"; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "rpc: no answer to the steer"; sleep 0.05; done
+[ ! -e "$WS/release" ] || fail "rpc: setup"
 grep -q '"id":"f1","type":"response","command":"follow_up","success":true' "$T/ev" || fail "rpc: follow_up: $(grep f1 "$T/ev")"
-grep -q '"id":"s1","type":"response","command":"steer","success":false,"error":"prompt blocked by a UserPromptSubmit hook: no forbidden here"' "$T/ev" ||
-    fail "rpc: blocked steer: $(grep s1 "$T/ev")"
+grep -q '"id":"s1","type":"response","command":"steer","success":true,"data":{"disposition":"queued"}' "$T/ev" ||
+    fail "rpc: steer response: $(grep s1 "$T/ev")"
+touch "$WS/release"
+i=0; until grep -q '"type":"queue_returned"' "$T/ev"; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "rpc: the blocked steer was not returned"; sleep 0.05; done
+grep -q '{"type":"queue_returned","steering":\["forbidden steer"\],"followUp":\[\],"reason":"prompt blocked by a UserPromptSubmit hook: no forbidden here"}' "$T/ev" ||
+    fail "rpc: queue_returned: $(grep queue_returned "$T/ev")"
 exec 3>&-
 wait "$rpid" || fail "rpc: $(cat "$T/everr")"
 f=$(grep -l 'then this' "$T"/log/*.req | head -1)
@@ -262,7 +265,7 @@ has "$f" 'then this.*UserPromptSubmit hook additional context: ups-q'
 grep -q 'forbidden steer' "$T"/log/*.req && fail "rpc: the blocked steer reached the model"
 has "$(hooklog UserPromptSubmit 2)" '"prompt":"then this"'
 pic check > /dev/null || fail "check"
-printf 'PASS: steer and follow_up fire UserPromptSubmit on arrival; a block rejects the command; context goes with the message\n'
+printf 'PASS: steer and follow_up are answered at once; their prompt hooks run at the next step; a block returns the message (queue_returned, with the reason)\n'
 
 # A slow prompt hook for a steer that arrives while a reply streams runs at
 # the loop's next step, not inside the network wait: a 2 s idle limit holds.

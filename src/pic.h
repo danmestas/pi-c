@@ -208,6 +208,21 @@ typedef struct pic_executor {
     int (*spawn)(void *state, const pic_spawn_req *req, pic_spawn_result *res);
     void *state;
 } pic_executor;
+/* Host only (tools.c, beside the host's spawn): a pic command made ready
+ * now and started later from a signal handler, with async-signal-safe calls
+ * alone: detached, its output discarded, once process WAIT_FOR (when > 0)
+ * has exited or 10 s have passed. The terminal interface ends its
+ * conversations' hooks this way when it is killed. */
+typedef struct {
+    char *argv[12];
+    char **envp; /* NULL: nothing prepared, start does nothing */
+    char extra[160];
+} pic_host_exec;
+/* ARGV (NULL-terminated, at most 11, kept by pointer) with pic's environment
+ * plus EXTRA ("NAME=VALUE"). 0, or -1 (nothing prepared). */
+int pic_host_exec_prepare(pic_host_exec *x, const char *const *argv, const char *extra);
+void pic_host_exec_start(const pic_host_exec *x, int wait_for);
+
 /* This machine's filesystem and fork/exec, and the one tools use (the host's
  * unless another was set). */
 const pic_executor *pic_executor_host(void);
