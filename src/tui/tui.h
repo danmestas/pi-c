@@ -13,6 +13,7 @@ typedef struct {
     int exec_seconds;
     long context_window;   /* -1: the model's */
     const char *resume;    /* NULL: a new conversation; "latest" or an id */
+    const char *tui_mode;  /* --tui-mode: "fullscreen" or "regular"; NULL: the tuiMode setting */
 } pic_tui_options;
 
 /* Runs until the person quits; 0, or 1 when the terminal could not be used. */

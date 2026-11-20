@@ -6,6 +6,7 @@
 #include "tui/render.h"
 #include "tui/term.h"
 #include "tui/view.h"
+#include "tui/viewport.h"
 #include "tui/width.h"
 
 #include <fcntl.h>
@@ -1784,6 +1785,409 @@ static void test_atfile(void)
         fail("atfile cleanup", "rm");
 }
 
+/* ---- the fullscreen viewport ------------------------------------------ */
+
+static void scroll_is(const char *what, const tui_scroll *s, size_t top, int follow)
+{
+    if (s->top != top || s->follow != follow)
+        fail(what, "top %zu follow %d, want top %zu follow %d", s->top, s->follow, top, follow);
+}
+
+static const char *vp_lines[] = {"hello world", "\x1b[1mbold\x1b[0m  ", "xyz"};
+
+static const char *vp_line_at(void *ctx, size_t i)
+{
+    (void)ctx;
+    return i < 3 ? vp_lines[i] : "";
+}
+
+static void test_viewport(void)
+{
+    tui_scroll s;
+    tui_scrollbar g;
+    tui_wheel w;
+    tui_selection sel;
+    tui_point a, b;
+    size_t c0, c1;
+    char *t;
+
+    /* follow: new content keeps the end in view */
+    tui_scroll_init(&s);
+    tui_scroll_layout(&s, 10, 4);
+    scroll_is("follow layout", &s, 6, 1);
+    tui_scroll_layout(&s, 12, 4);
+    scroll_is("follow grows", &s, 8, 1);
+    /* scrolling up stops following; growth keeps the top */
+    if (!tui_scroll_by(&s, -3))
+        fail("scroll up", "did not move");
+    scroll_is("scroll up", &s, 5, 0);
+    tui_scroll_layout(&s, 20, 4);
+    scroll_is("no follow grows", &s, 5, 0);
+    /* reaching the end follows again */
+    (void)tui_scroll_by(&s, 100);
+    scroll_is("scroll to end", &s, 16, 1);
+    tui_scroll_layout(&s, 25, 4);
+    scroll_is("follow again", &s, 21, 1);
+    if (tui_scroll_by(&s, 1))
+        fail("scroll past end", "moved");
+    (void)tui_scroll_by(&s, -100);
+    scroll_is("scroll past start", &s, 0, 0);
+    /* a taller viewport clamps the top; content that fits follows */
+    (void)tui_scroll_by(&s, 10);
+    tui_scroll_layout(&s, 25, 20);
+    scroll_is("taller clamps", &s, 5, 1);
+    tui_scroll_layout(&s, 3, 20);
+    scroll_is("fits", &s, 0, 1);
+    tui_scroll_layout(&s, 50, 10);
+    tui_scroll_start(&s);
+    scroll_is("start", &s, 0, 0);
+    tui_scroll_end(&s);
+    scroll_is("end", &s, 40, 1);
+    /* PageUp/PageDown: the height less 4 lines of overlap, at least 1 */
+    if (tui_scroll_page(&s, -1) != -6 || tui_scroll_page(&s, 1) != 6)
+        fail("page", "%ld %ld", tui_scroll_page(&s, -1), tui_scroll_page(&s, 1));
+    tui_scroll_layout(&s, 50, 3);
+    if (tui_scroll_page(&s, -1) != -1)
+        fail("page short", "%ld", tui_scroll_page(&s, -1));
+    pass("viewport scrolling follows the end, PageUp/PageDown overlap 4 lines");
+
+    /* Pi's scrollbar geometry */
+    tui_scroll_init(&s);
+    tui_scroll_layout(&s, 100, 10);
+    s.top = 0, s.follow = 0;
+    if (!tui_scrollbar_geometry(&s, &g) || g.thumb_top != 0 || g.thumb_height != 2)
+        fail("bar top", "%zu+%zu", g.thumb_top, g.thumb_height);
+    s.top = 45;
+    if (!tui_scrollbar_geometry(&s, &g) || g.thumb_top != 4 || g.thumb_height != 2)
+        fail("bar middle", "%zu+%zu", g.thumb_top, g.thumb_height);
+    s.top = 90;
+    if (!tui_scrollbar_geometry(&s, &g) || g.thumb_top != 8)
+        fail("bar end", "%zu+%zu", g.thumb_top, g.thumb_height);
+    tui_scroll_layout(&s, 20, 10);
+    s.top = 0;
+    if (!tui_scrollbar_geometry(&s, &g) || g.thumb_height != 5 || g.thumb_top != 0)
+        fail("bar half", "%zu+%zu", g.thumb_top, g.thumb_height);
+    tui_scroll_layout(&s, 4, 10);
+    if (!tui_scrollbar_geometry(&s, &g) || g.thumb_height != 10)
+        fail("bar fits", "%zu+%zu", g.thumb_top, g.thumb_height);
+    tui_scroll_layout(&s, 4, 0);
+    if (tui_scrollbar_geometry(&s, &g))
+        fail("bar no rows", "drawn");
+    if (tui_scrollbar_mode("always") != TUI_BAR_ALWAYS || tui_scrollbar_mode("hidden") != TUI_BAR_HIDDEN ||
+        tui_scrollbar_mode("auto") != TUI_BAR_AUTO || tui_scrollbar_mode(NULL) != TUI_BAR_AUTO ||
+        tui_scrollbar_mode("bogus") != TUI_BAR_AUTO)
+        fail("bar mode", "parse");
+    pass("viewport scrollbar geometry");
+
+    /* the wheel: fixed counts, auto without acceleration, auto with it */
+    tui_wheel_init(&w, 3, 1);
+    if (tui_wheel_next(&w, 1, 0) != 3)
+        fail("wheel fixed", "not 3");
+    tui_wheel_init(&w, 0, 0);
+    if (tui_wheel_next(&w, 1, 0) != 1 || tui_wheel_next(&w, 1, 10) != 1)
+        fail("wheel auto macOS", "not 1");
+    tui_wheel_init(&w, 0, 1);
+    if (tui_wheel_next(&w, 1, 1000) != 1)
+        fail("wheel first", "not 1");
+    if (tui_wheel_next(&w, 1, 1020) != 5)
+        fail("wheel fast", "20 ms apart is not 5");
+    if (tui_wheel_next(&w, 1, 1022) != 1)
+        fail("wheel burst", "2 ms apart is not 1");
+    if (tui_wheel_next(&w, -1, 1030) != 1)
+        fail("wheel reverse", "a new direction is not 1");
+    if (tui_wheel_next(&w, -1, 1035) != 6)
+        fail("wheel max", "5 ms apart is not 6");
+    if (tui_wheel_next(&w, -1, 2000) != 1)
+        fail("wheel pause", "a new gesture is not 1");
+    tui_wheel_init(&w, 0, 1);
+    (void)tui_wheel_next(&w, 1, 0);
+    if (tui_wheel_next(&w, 1, 100) != 1 || tui_wheel_next(&w, 1, 150) != 1 || tui_wheel_next(&w, 1, 200) != 1 ||
+        tui_wheel_next(&w, 1, 250) != 2)
+        fail("wheel carry", "the fraction is not carried");
+    if (tui_wheel_lines("auto") != 0 || tui_wheel_lines(NULL) != 0 || tui_wheel_lines("3") != 3 ||
+        tui_wheel_lines("0") != 1 || tui_wheel_lines("500") != 100 || tui_wheel_lines("x") != 0)
+        fail("wheel lines", "parse");
+    pass("viewport wheel lines follow Pi's accelerator");
+
+    /* selection: ordered bounds, columns per line, the text */
+    memset(&sel, 0, sizeof sel);
+    sel.on = 1;
+    sel.anchor = (tui_point){2, 1};
+    sel.focus = sel.anchor;
+    if (tui_selection_bounds(&sel, &a, &b))
+        fail("selection click", "a click selected");
+    sel.focus = (tui_point){0, 6};
+    if (!tui_selection_bounds(&sel, &a, &b) || a.line != 0 || a.col != 6 || b.line != 2 || b.col != 1)
+        fail("selection bounds", "%zu:%zu-%zu:%zu", a.line, a.col, b.line, b.col);
+    if (!tui_selection_cols(&sel, 0, 11, &c0, &c1) || c0 != 6 || c1 != 11)
+        fail("selection first", "%zu-%zu", c0, c1);
+    if (!tui_selection_cols(&sel, 1, 6, &c0, &c1) || c0 != 0 || c1 != 6)
+        fail("selection middle", "%zu-%zu", c0, c1);
+    if (!tui_selection_cols(&sel, 2, 3, &c0, &c1) || c0 != 0 || c1 != 2)
+        fail("selection last", "%zu-%zu", c0, c1);
+    if (tui_selection_cols(&sel, 3, 3, &c0, &c1))
+        fail("selection after", "selected");
+    t = tui_selection_text(&sel, vp_line_at, NULL);
+    check_str("selection text", t ? t : "(null)", "world\nbold\nxy");
+    free(t);
+    sel.on = 0;
+    if (tui_selection_text(&sel, vp_line_at, NULL))
+        fail("selection off", "text");
+    pass("viewport selection bounds and text");
+
+    t = tui_line_plain("a\xe7\x95\x8c" "b", 1, 3);
+    check_str("plain wide", t, "\xe7\x95\x8c");
+    free(t);
+    t = tui_line_plain("a\xe7\x95\x8c" "b", 2, 4);
+    check_str("plain wide start", t, "b");
+    free(t);
+    t = tui_line_plain("\x1b]8;;http://x\x07link\x1b]8;;\x07!", 0, 100);
+    check_str("plain osc", t, "link!");
+    free(t);
+    t = tui_line_highlight("ab\x1b[1mcd\x1b[0mef", 1, 5);
+    check_str("highlight", t, "a\x1b[7mb\x1b[1m\x1b[7mcd\x1b[0m\x1b[7me\x1b[27mf");
+    free(t);
+    t = tui_line_highlight("abc", 1, 9);
+    check_str("highlight to end", t, "a\x1b[7mbc\x1b[27m");
+    free(t);
+    t = tui_line_bar("abcdef", 5, "|");
+    check_str("bar cut", t, "abcd\x1b[0m|");
+    free(t);
+    t = tui_line_bar("ab", 5, "|");
+    check_str("bar pad", t, "ab\x1b[0m  |");
+    free(t);
+    {
+        tui_lines l = {NULL, 0, 0};
+        if (tui_line_layout("hello", 10, &l) != 0 || l.n != 1)
+            fail("layout fits", "%zu", l.n);
+        check_str("layout fits", l.lines[0], "hello");
+        tui_lines_clear(&l);
+        (void)tui_line_layout("\x1b[44mabc      \x1b[0m", 5, &l);
+        if (l.n != 1)
+            fail("layout padded", "%zu lines", l.n);
+        check_str("layout padded", l.lines[0], "\x1b[44mabc  \x1b[0m");
+        tui_lines_clear(&l);
+        (void)tui_line_layout("hello world", 5, &l);
+        if (l.n != 2)
+            fail("layout wraps", "%zu lines", l.n);
+        check_str("layout wraps 1", l.lines[0], "hello");
+        check_str("layout wraps 2", l.lines[1], "world");
+        tui_lines_clear(&l);
+    }
+    pass("viewport line plain text, highlight, scrollbar cell, layout");
+}
+
+static void mouse_is(const char *what, const char *bytes, int mouse, int button, int x, int y, int alt)
+{
+    tui_keys *k = tui_keys_new();
+    tui_key key;
+    tui_keys_feed(k, bytes, strlen(bytes));
+    if (!tui_keys_next(k, &key) || key.kind != TUI_KEY_MOUSE)
+        fail(what, "not a mouse event");
+    if (key.mouse != mouse || key.button != button || key.mx != x || key.my != y || key.alt != alt)
+        fail(what, "got %d %d %d,%d alt %d", key.mouse, key.button, key.mx, key.my, key.alt);
+    if (tui_keys_next(k, &key))
+        fail(what, "more than one key");
+    tui_keys_free(k);
+}
+
+static void test_keys_fullscreen(void)
+{
+    tui_key_kind one = TUI_KEY_CTRL_HOME;
+    keys_are("ctrl+home", "\x1b[1;5H", 7, &one, 1);
+    one = TUI_KEY_CTRL_END;
+    keys_are("ctrl+end", "\x1b[1;5F", 7, &one, 1);
+    one = TUI_KEY_HOME;
+    keys_are("plain home", "\x1b[H", 3, &one, 1);
+    mouse_is("left press", "\x1b[<0;10;5M", TUI_MOUSE_PRESS, 0, 9, 4, 0);
+    mouse_is("left drag", "\x1b[<32;12;6M", TUI_MOUSE_DRAG, 0, 11, 5, 0);
+    mouse_is("left release", "\x1b[<0;12;6m", TUI_MOUSE_RELEASE, 0, 11, 5, 0);
+    mouse_is("wheel up", "\x1b[<64;1;1M", TUI_MOUSE_WHEEL, -1, 0, 0, 0);
+    mouse_is("wheel down", "\x1b[<65;3;2M", TUI_MOUSE_WHEEL, 1, 2, 1, 0);
+    mouse_is("alt wheel", "\x1b[<72;3;2M", TUI_MOUSE_WHEEL, -1, 2, 1, 1);
+    mouse_is("right press", "\x1b[<2;3;2M", TUI_MOUSE_PRESS, 2, 2, 1, 0);
+    pass("term: ctrl+home/end and SGR mouse reports decode");
+}
+
+/* ---- render: fullscreen --------------------------------------------- */
+
+#define ROW(n, s) "\x1b[" #n ";1H" s "\x1b[0m\x1b[K"
+
+static char fs_got[65536];
+
+/* Everything written since the last call. */
+static const char *fs_read(void)
+{
+    size_t o = 0;
+    ssize_t n;
+    while (o < sizeof fs_got - 1 && (n = read(rfd[0], fs_got + o, sizeof fs_got - 1 - o)) > 0)
+        o += (size_t)n;
+    fs_got[o] = 0;
+    return fs_got;
+}
+
+static void fs_has(const char *what, const char *got, const char *want)
+{
+    char a[2048], b[512];
+    if (!strstr(got, want)) {
+        show(got, strlen(got), a, sizeof a);
+        show(want, strlen(want), b, sizeof b);
+        fail(what, "no \"%s\" in \"%s\"", b, a);
+    }
+}
+
+static void fs_lacks(const char *what, const char *got, const char *want)
+{
+    char a[2048];
+    if (strstr(got, want)) {
+        show(got, strlen(got), a, sizeof a);
+        fail(what, "unexpected \"%s\" in \"%s\"", want, a);
+    }
+}
+
+static void test_render_fullscreen(void)
+{
+    const char *t123[] = {"t1", "t2", "t3"}, *dock[] = {"ed", "ft"}, *body[] = {"b1", "ed", "ft"};
+    const char *got;
+    char *sel;
+    if (pipe(rfd) != 0)
+        fail("render fullscreen", "pipe");
+    fcntl(rfd[0], F_SETFL, fcntl(rfd[0], F_GETFL) | O_NONBLOCK);
+    tui_render *r = tui_render_new(rfd[1]);
+
+    /* Lines committed before fullscreen are part of the transcript. */
+    tui_render_commit(r, t123, 1);
+    (void)fs_read();
+    tui_render_options(r, TUI_BAR_HIDDEN, 1);
+    check_int("fullscreen on", tui_render_fullscreen(r, 1, 40, 4), 0);
+    check_int("is fullscreen", tui_render_is_fullscreen(r), 1);
+    got = fs_read();
+    fs_has("enter", got, "\x1b[?1049h");
+    fs_has("mouse on", got, "\x1b[?1006h");
+    tui_render_commit(r, t123 + 1, 2);
+    check_str("commit draws nothing", fs_read(), "");
+
+    /* the viewport (2 rows) shows the end; the dock is pinned below */
+    tui_render_draw_split(r, dock, 2, 0, 0, 2, 4);
+    check_str("first frame", fs_read(),
+              SYNC_ON HIDE "\x1b[2J" ROW(1, "t2") ROW(2, "t3") ROW(3, "ed") ROW(4, "ft") "\x1b[3;3H" SHOW SYNC_OFF);
+    tui_render_draw_split(r, dock, 2, 0, 0, 2, 4);
+    check_str("same frame", fs_read(), SYNC_ON HIDE "\x1b[3;3H" SHOW SYNC_OFF);
+    /* live lines before split end the transcript */
+    tui_render_draw_split(r, body, 3, 1, 1, 0, 4);
+    check_str("live line", fs_read(), SYNC_ON HIDE ROW(1, "t3") ROW(2, "b1") "\x1b[3;1H" SHOW SYNC_OFF);
+
+    /* PageUp: Pi's height - 4, at least a line; the view stops following */
+    check_int("page up", tui_render_page(r, -1), 1);
+    tui_render_draw_split(r, body, 3, 1, -1, 0, 4);
+    got = fs_read();
+    fs_has("page up row 1", got, ROW(1, "t2"));
+    fs_has("jump indicator", got, "Jump to latest message");
+    fs_lacks("cursor hidden", got, SHOW);
+    /* a commit does not move a view that was scrolled up */
+    tui_render_commit(r, t123, 1);
+    tui_render_draw_split(r, body, 3, 1, -1, 0, 4);
+    check_str("scrolled view stays", fs_read(), SYNC_ON HIDE SYNC_OFF);
+    check_int("to the top", tui_render_edge(r, 0), 1);
+    tui_render_draw_split(r, body, 3, 1, -1, 0, 4);
+    fs_has("top row", fs_read(), ROW(1, "t1"));
+    check_int("to the end", tui_render_edge(r, 1), 1);
+    tui_render_draw_split(r, body, 3, 1, -1, 0, 4);
+    got = fs_read();
+    fs_has("end rows 2", got, ROW(2, "b1"));
+    check_int("scroll past end", tui_render_scroll(r, 5), 0);
+    check_int("scroll up", tui_render_scroll(r, -1), 1);
+    check_int("scroll down", tui_render_scroll(r, 1), 1);
+
+    /* selection: press, drag, release; the text and the highlight */
+    check_int("press", tui_render_mouse(r, TUI_MOUSE_PRESS, 0, 0), 0);
+    check_int("drag", tui_render_mouse(r, TUI_MOUSE_DRAG, 0, 1), 0);
+    check_int("release", tui_render_mouse(r, TUI_MOUSE_RELEASE, 1, 1), 1);
+    sel = tui_render_selection(r);
+    check_str("selection", sel ? sel : "(null)", "t1\nb1");
+    free(sel);
+    tui_render_draw_split(r, body, 3, 1, -1, 0, 4);
+    fs_has("highlight", fs_read(), "\x1b[7mt1");
+    check_int("click in the dock", tui_render_mouse(r, TUI_MOUSE_PRESS, 0, 3), 0);
+    check_int("click release", tui_render_mouse(r, TUI_MOUSE_RELEASE, 0, 3), 0);
+    if (tui_render_selection(r))
+        fail("click clears", "still selected");
+
+    /* the scrollbar: always, in the last column */
+    tui_render_options(r, TUI_BAR_ALWAYS, 1);
+    tui_render_draw_split(r, body, 3, 1, -1, 0, 4);
+    fs_has("scrollbar", fs_read(), "\xe2\x94\x83"); /* the thumb */
+
+    /* resize: wide lines are laid out again */
+    tui_render_options(r, TUI_BAR_HIDDEN, 1);
+    {
+        const char *wide[] = {"hello world"};
+        tui_render_commit(r, wide, 1);
+    }
+    tui_render_size(r, 5, 6);
+    tui_render_invalidate(r);
+    tui_render_draw_split(r, dock, 2, 0, -1, 0, 6);
+    got = fs_read();
+    fs_has("resize clears", got, "\x1b[2J");
+    fs_has("resize wraps 1", got, ROW(3, "hello"));
+    fs_has("resize wraps 2", got, ROW(4, "world"));
+
+    /* pause and resume keep the transcript, print nothing */
+    check_int("pause", tui_render_pause(r), 0);
+    got = fs_read();
+    fs_has("pause leaves", got, "\x1b[?1049l");
+    fs_lacks("pause prints nothing", got, "t1");
+    check_int("resume", tui_render_resume(r), 0);
+    fs_has("resume enters", fs_read(), "\x1b[?1049h");
+    tui_render_draw_split(r, dock, 2, 0, -1, 0, 6);
+    fs_has("resume redraws", fs_read(), ROW(3, "hello"));
+
+    /* finish: leave, then the transcript and the dock on the normal screen */
+    tui_render_size(r, 40, 6);
+    check_int("finish", tui_render_finish(r), 0);
+    got = fs_read();
+    fs_has("finish leaves", got, "\x1b[?1049l");
+#define PR(s) "\r\x1b[2K" s "\x1b[0m\r\n"
+    fs_has("finish prints", got, PR("t1") PR("t2") PR("t3") PR("t1") PR("hello world") PR("ed") PR("ft"));
+    if (strstr(got, "\x1b[?1049l") > strstr(got, PR("t1")))
+        fail("finish order", "printed before leaving");
+    check_int("finished", tui_render_is_fullscreen(r), 0);
+    tui_render_free(r);
+
+    /* resume-hint: finish only leaves */
+    r = tui_render_new(rfd[1]);
+    tui_render_commit(r, t123, 3);
+    tui_render_options(r, TUI_BAR_AUTO, 0);
+    (void)tui_render_fullscreen(r, 1, 40, 4);
+    tui_render_draw_split(r, dock, 2, 0, -1, 0, 4);
+    (void)fs_read();
+    (void)tui_render_finish(r);
+    got = fs_read();
+    fs_has("hint leaves", got, "\x1b[?1049l");
+    fs_lacks("hint prints nothing", got, "t1");
+    tui_render_free(r);
+
+    /* switching off prints the transcript; regular drawing goes on */
+    r = tui_render_new(rfd[1]);
+    tui_render_commit(r, t123, 3);
+    (void)tui_render_fullscreen(r, 1, 40, 4);
+    tui_render_draw_split(r, dock, 2, 0, -1, 0, 4);
+    (void)fs_read();
+    check_int("switch off", tui_render_fullscreen(r, 0, 40, 4), 0);
+    got = fs_read();
+    fs_has("switch off leaves", got, "\x1b[?1049l");
+    fs_has("switch off prints", got, PR("t1") PR("t2") PR("t3"));
+    fs_lacks("switch off: no dock", got, "ed");
+    tui_render_draw_split(r, dock, 2, 0, 1, 1, 24);
+    check_str("regular after switch", fs_read(), SYNC_ON HIDE "ed\r\nft" "\r" "\x1b[2G" SHOW SYNC_OFF);
+    check_int("regular scroll is a no-op", tui_render_scroll(r, -1), 0);
+    tui_render_free(r);
+    tui_term_restore();
+    close(rfd[0]);
+    close(rfd[1]);
+    pass("render: fullscreen viewport, dock, scrolling, selection, resize, exit output");
+}
+
 int main(void)
 {
     test_width();
@@ -1799,5 +2203,8 @@ int main(void)
     test_editor2();
     test_markdown();
     test_view2();
+    test_viewport();
+    test_keys_fullscreen();
+    test_render_fullscreen();
     return 0;
 }
