@@ -1473,22 +1473,55 @@ int pic_host_exec_prepare(pic_host_exec *x, const char *const *argv, const char 
     memcpy(x->envp, environ, n * sizeof *x->envp);
     (void)snprintf(x->extra, sizeof x->extra, "%s", extra);
     x->envp[n] = x->extra;
+#ifdef PIC_FAULTS
+    x->delay_ms = getenv("PIC_LAUNCH_DELAY_MS") ? atol(getenv("PIC_LAUNCH_DELAY_MS")) : 0;
+#endif
     return 0;
 }
 
+/* Called from a signal handler (the terminal's on_stop), so only
+ * async-signal-safe calls. The terminal dies right after: as the pty's
+ * session leader, its death sends SIGHUP to its process group, which the
+ * child is in until setsid(). So every signal is blocked across fork(); the
+ * child drops the handlers it inherited, ignores SIGHUP, leaves the session,
+ * and only then unblocks, discarding a SIGHUP already pending. */
 void pic_host_exec_start(const pic_host_exec *x, int wait_for) {
-    if (!x->envp || fork() != 0) {
+    sigset_t all, saved;
+    pid_t child;
+    if (!x->envp) {
+        return;
+    }
+    sigfillset(&all);
+    (void)sigprocmask(SIG_BLOCK, &all, &saved);
+    child = fork();
+    if (child != 0) {
+        (void)sigprocmask(SIG_SETMASK, &saved, NULL);
         return;
     }
     {
+        static const int reset[] = {SIGINT, SIGTERM, SIGQUIT, SIGSEGV, SIGABRT, SIGBUS, SIGWINCH, SIGPIPE};
+        sigset_t none;
         int null = open("/dev/null", O_RDWR);
+        (void)signal(SIGHUP, SIG_IGN);
+        for (size_t i = 0; i < sizeof reset / sizeof reset[0]; i++) {
+            (void)signal(reset[i], SIG_DFL);
+        }
+        if (x->delay_ms > 0) { /* tests: the terminal is dead and its pty hung up by now */
+            struct timespec pause = {x->delay_ms / 1000, (x->delay_ms % 1000) * 1000000L};
+            (void)nanosleep(&pause, NULL);
+        }
+        (void)setsid();
+        sigemptyset(&none);
+        (void)sigprocmask(SIG_SETMASK, &none, NULL);
         if (null >= 0) {
             (void)dup2(null, STDIN_FILENO);
             (void)dup2(null, STDOUT_FILENO);
             (void)dup2(null, STDERR_FILENO);
         }
-        (void)setsid();
-        for (int i = 0; wait_for > 0 && kill(wait_for, 0) == 0 && i < 200; i++) { /* at most 10 s */
+        /* The cancelled request holds the journal until it exits: wait for
+         * it (at most a minute), then end the conversations either way; pic
+         * hooks end waits for the journal itself, too. */
+        for (int i = 0; wait_for > 0 && kill(wait_for, 0) == 0 && i < 1200; i++) {
             struct timespec pause = {0, 50000000};
             (void)nanosleep(&pause, NULL);
         }

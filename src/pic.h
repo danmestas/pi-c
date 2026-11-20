@@ -217,6 +217,7 @@ typedef struct {
     char *argv[12];
     char **envp; /* NULL: nothing prepared, start does nothing */
     char extra[160];
+    long delay_ms; /* development builds: PIC_LAUNCH_DELAY_MS, a pause before it leaves the session (tests) */
 } pic_host_exec;
 /* ARGV (NULL-terminated, at most 11, kept by pointer) with pic's environment
  * plus EXTRA ("NAME=VALUE"). 0, or -1 (nothing prepared). */
