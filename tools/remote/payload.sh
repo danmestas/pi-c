@@ -76,7 +76,7 @@ case "$mode" in
         inc="-Isrc -isystem vendor/libfossil -isystem vendor/zlib -DHAVE_LIBFOSSIL_CONFIG_H -isystem vendor/bearssl/inc"
         # shellcheck disable=SC2086
         "$compiler" $warn -DPIC_FAULTS $inc -o run/pic src/store.c src/prune.c src/image.c src/loop.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/tree.c src/commands.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/view.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/provider_fake.c \
-            src/provider_anthropic.c src/tools.c src/bash.c src/context.c src/prompts.c src/skills.c src/ignore.c src/sse.c src/anthropic.c src/http.c src/net.c src/input.c src/platform.c src/cred.c src/models.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/transform.c src/openai_chat.c src/provider_http.c src/provider_chat.c src/openai_responses.c src/provider_responses.c src/gemini.c src/provider_gemini.c \
+            src/provider_anthropic.c src/tools.c src/bash.c src/context.c src/prompts.c src/skills.c src/ignore.c src/sse.c src/anthropic.c src/http.c src/net.c src/xfer.c src/input.c src/platform.c src/cred.c src/models.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/transform.c src/openai_chat.c src/provider_http.c src/provider_chat.c src/openai_responses.c src/provider_responses.c src/gemini.c src/provider_gemini.c \
             src/main.c run/obj/*.o -lm -lpthread
         # shellcheck disable=SC2086
         "$compiler" $warn -Isrc -o run/test_sse test/pic/test_sse.c src/sse.c
@@ -96,6 +96,13 @@ case "$mode" in
         "$compiler" $warn $inc -o run/test_models test/pic/test_models.c src/models.c src/input.c src/platform.c src/catalog.c src/userdb.c src/sqlar.c \
             run/obj/vendor_libfossil_sqlite3.c.o run/obj/vendor_zlib_*.o -lm -lpthread
         # shellcheck disable=SC2086
+        "$compiler" $warn $inc -o run/test_userdb test/pic/test_userdb.c src/userdb.c src/sqlar.c src/input.c src/platform.c \
+            run/obj/vendor_libfossil_sqlite3.c.o run/obj/vendor_libfossil_libfossil.c.o run/obj/vendor_zlib_*.o -lm -lpthread
+        # shellcheck disable=SC2086
+        "$compiler" $warn $inc -o run/test_xfer test/pic/test_xfer.c src/xfer.c src/net.c src/input.c src/platform.c \
+            run/obj/vendor_libfossil_sqlite3.c.o run/obj/vendor_libfossil_libfossil.c.o run/obj/vendor_zlib_*.o \
+            run/obj/vendor_bearssl_src_*.o -lm -lpthread
+        # shellcheck disable=SC2086
         "$compiler" $warn -Isrc -o run/test_prompts test/pic/test_prompts.c src/prompts.c src/input.c src/platform.c
         # shellcheck disable=SC2086
         "$compiler" $warn -Isrc -isystem vendor/libfossil -o run/test_skills test/pic/test_skills.c src/skills.c src/ignore.c src/prompts.c src/input.c src/platform.c run/obj/vendor_libfossil_sqlite3.c.o -lm -lpthread
@@ -108,6 +115,9 @@ case "$mode" in
         run/test_http
         run/test_files
         run/test_models
+        mkdir run/userdb-home run/xfer-home
+        HOME="$PWD/run/userdb-home" run/test_userdb
+        HOME="$PWD/run/xfer-home" run/test_xfer
         run/test_prompts
         run/test_skills
         PIC="$PWD/run/pic" sh test/pic/crash.sh
@@ -123,6 +133,7 @@ case "$mode" in
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/chat.sh
         PIC="$PWD/run/pic" sh test/pic/export_pi.sh
         PIC="$PWD/run/pic" sh test/pic/slash.sh
+        PIC="$PWD/run/pic" sh test/pic/projects.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/prompts.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/skills.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/catalog.sh

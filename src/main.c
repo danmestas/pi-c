@@ -65,6 +65,12 @@ static char *setting(const char *key) { return pic_setting(key); }
 /* Sets KEY to VALUE in picu_setting. */
 static int set_setting(const char *key, const char *value) { return pic_setting_set(key, value); }
 
+static int print_project(void *ctx, const pic_project *p) {
+    (void)ctx;
+    printf("%s\t%s\t%s\t%s\n", p->name, p->kind, p->state, p->remote);
+    return 0;
+}
+
 static int print_setting(void *ctx, const char *key, const char *value) {
     (void)ctx;
     printf("%s=%s\n", key, value);
@@ -210,6 +216,7 @@ static void print_usage(FILE *out) {
           "           -c continues the latest conversation (the first in pic sessions), --session that one\n"
           "       pic [options] chat [-c | --session ID]   a plain line prompt for one conversation\n"
           "       pic [options] settings [KEY [VALUE] | --unset KEY]   settings kept in ~/.pic/pic.sqlite\n"
+          "       pic projects   the projects kept in ~/.pic/pic.sqlite: name, kind, state, remote\n"
           "           cacheRetention: short (default), long (1 hour; OpenAI 24h) or none, as Pi's (PI_CACHE_RETENTION=long too)\n"
           "       pic [options] models [--json] [--all] [--refresh] | models --default NAME | models --thinking-default LEVEL\n"
           "           models from Pi's catalog (and models.json) whose provider has a key; --all every one\n"
@@ -1015,6 +1022,16 @@ int main(int argc, char **argv) {
     }
     if (i < argc && strcmp(argv[i], "models") == 0) {
         return models_command(argc - i - 1, argv + i + 1);
+    }
+    if (i < argc && strcmp(argv[i], "projects") == 0) { /* picu_project in ~/.pic/pic.sqlite */
+        if (argc - i != 1) {
+            return usage();
+        }
+        if (pic_projects_each(print_project, NULL) != 0) {
+            fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
+            return 1;
+        }
+        return 0;
     }
     if (i < argc && strcmp(argv[i], "settings") == 0) { /* stored in ~/.pic/pic.sqlite */
         if (argc - i == 1) {

@@ -34,6 +34,15 @@ static const char schema[] =
     "CREATE TABLE IF NOT EXISTS picu_pi_session_line(conversation TEXT NOT NULL, seq INTEGER NOT NULL,"
     " workspace TEXT NOT NULL, kind TEXT NOT NULL, entry INTEGER, sz INTEGER NOT NULL, line BLOB NOT NULL,"
     " PRIMARY KEY(conversation, seq));"
+    /* A project held in this file: its repository is libfossil's tables
+     * PREFIX* (fsl_repo_open_host). remote never carries userinfo (the
+     * CHECK refuses an @ before the path), and the password is never kept:
+     * cred names where it comes from (keychain or environment). */
+    "CREATE TABLE IF NOT EXISTS picu_project(name TEXT PRIMARY KEY, prefix TEXT NOT NULL UNIQUE,"
+    " remote TEXT NOT NULL CHECK(instr(substr(substr(remote, instr(remote, '://') + 3), 1,"
+    "   instr(substr(remote, instr(remote, '://') + 3) || '/', '/') - 1), '@') = 0),"
+    " cred TEXT, kind TEXT NOT NULL CHECK(kind IN ('fossil', 'zit')),"
+    " state TEXT NOT NULL CHECK(state IN ('cloning', 'ready')), created_ms INTEGER NOT NULL);"
     "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('schema_version', '" USERDB_VERSION "');";
 
 static int home_path(const char *name, char *out, size_t cap) {
@@ -141,6 +150,61 @@ static int migrate(sqlite3 *db) {
     return 0;
 }
 
+/* SQLite's own busy handler backs off up to 100 ms per sleep, so a waiter
+ * that started late can win the lock first. This one polls every 1-2 ms
+ * (fixed plus jitter, so waiters do not move in step) until a 5 s deadline
+ * from the first refusal. */
+typedef struct {
+    uint64_t start_ns;
+    uint64_t rng;
+} busy_state;
+
+static int fair_busy(void *ctx, int count) {
+    busy_state *b = ctx;
+    uint64_t now = pic_platform_get()->mono_ns();
+    sqlite3_vfs *vfs = sqlite3_vfs_find(pic_platform_get()->vfs);
+    if (count == 0) {
+        b->start_ns = now;
+    }
+    if (now - b->start_ns >= PIC_USERDB_BUSY_MS * 1000000ull || !vfs) {
+        return 0;
+    }
+    b->rng ^= b->rng << 13; /* xorshift64 */
+    b->rng ^= b->rng >> 7;
+    b->rng ^= b->rng << 17;
+    (void)vfs->xSleep(vfs, 1000 + (int)(b->rng % 1000));
+    return 1;
+}
+
+int pic_userdb_settings(sqlite3 *db) {
+    busy_state *b = sqlite3_malloc(sizeof *b);
+    if (!b) {
+        return -1;
+    }
+    b->start_ns = 0;
+    if (pic_platform_get()->entropy(&b->rng, sizeof b->rng) != 0 || b->rng == 0) {
+        b->rng = pic_platform_get()->mono_ns() | 1;
+    }
+    /* The handler replaces sqlite3_busy_timeout (one or the other); the
+     * client data frees its state with the connection. */
+    if (sqlite3_set_clientdata(db, "pic_busy", b, sqlite3_free) != SQLITE_OK) {
+        sqlite3_free(b);
+        return -1;
+    }
+    if (sqlite3_busy_handler(db, fair_busy, b) != SQLITE_OK) {
+        return -1;
+    }
+    return sqlite3_exec(db,
+                        "PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF;"
+#ifdef __APPLE__
+                        " PRAGMA fullfsync=ON;"
+#endif
+                        ,
+                        NULL, NULL, NULL) == SQLITE_OK
+               ? 0
+               : -1;
+}
+
 sqlite3 *pic_userdb(char *err, size_t errcap) {
     char path[PATH_MAX], dir[PATH_MAX];
     const char *home = getenv("HOME");
@@ -162,9 +226,7 @@ sqlite3 *pic_userdb(char *err, size_t errcap) {
         return NULL;
     }
     if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, pic_platform_get()->vfs) != SQLITE_OK ||
-        sqlite3_busy_timeout(db, 5000) != SQLITE_OK ||
-        sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF", NULL, NULL, NULL) !=
-            SQLITE_OK ||
+        pic_userdb_settings(db) != 0 || sqlite3_exec(db, "PRAGMA journal_mode=WAL", NULL, NULL, NULL) != SQLITE_OK ||
         pic_sqlar_register(db) != 0 || sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK || migrate(db) != 0) {
         if (err) {
             (void)snprintf(err, errcap, "%s: %s", path, db ? sqlite3_errmsg(db) : "cannot open");
@@ -352,4 +414,32 @@ int pic_bugs_each(int (*fn)(void *ctx, long long id, long long ms, const char *w
     }
     sqlite3_finalize(q);
     return 0;
+}
+
+int pic_projects_each(int (*fn)(void *ctx, const pic_project *p), void *ctx) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    if (!db || sqlite3_prepare_v2(db, "SELECT name, prefix, remote, cred, kind, state, created_ms FROM picu_project ORDER BY name",
+                                  -1, &q, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    for (;;) {
+        pic_project p;
+        int rc = sqlite3_step(q);
+        if (rc != SQLITE_ROW) {
+            sqlite3_finalize(q);
+            return rc == SQLITE_DONE ? 0 : -1;
+        }
+        p.name = (const char *)sqlite3_column_text(q, 0);
+        p.prefix = (const char *)sqlite3_column_text(q, 1);
+        p.remote = (const char *)sqlite3_column_text(q, 2);
+        p.cred = (const char *)sqlite3_column_text(q, 3);
+        p.kind = (const char *)sqlite3_column_text(q, 4);
+        p.state = (const char *)sqlite3_column_text(q, 5);
+        p.created_ms = sqlite3_column_int64(q, 6);
+        if (fn(ctx, &p)) {
+            sqlite3_finalize(q);
+            return 0;
+        }
+    }
 }
