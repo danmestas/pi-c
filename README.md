@@ -26,6 +26,10 @@ pic                          # the terminal interface in the current directory
 pic tui -c                   # continue the latest conversation
 pic ask "fix the failing test"
 pic ask -c "now add a regression test"
+pic -p "list the TODOs"      # Pi's print mode: one prompt, the answer on stdout
+git diff | pic -p "review this"   # piped stdin comes first in the prompt
+pic -p @notes.md @shot.png "summarize"   # @files: text as <file name="...">, images attached
+pic --system-prompt "Be terse." -p "..."   # TEXT or a file; --append-system-prompt adds to the default
 pic chat                     # a plain line prompt
 pic --model openrouter/deepseek/deepseek-v4-flash --thinking high ask "..."
 pic models                   # models whose provider has a key
@@ -35,6 +39,8 @@ pic --json ask "..."         # Pi's JSON events on stdout
 ```
 
 In the terminal interface: `/` opens the command menu (`/model`, `/settings`, `/thinking`, `/tree`, `/fork`, `/compact`, `/export`, `/share`, `/resume` and the rest of Pi's commands); Ctrl+L picks a model, Ctrl+P cycles models, Shift+Tab cycles thinking levels, Esc stops a reply. `pic --help` lists every command.
+
+Print mode follows Pi's: `-p` (or `--print`) takes the prompt as its next argument unless that starts with `@` or `-` (`---` excepted), and runs it as `pic ask` does; exit 0 on an answer, 1 on a failed or cut-short request or an unreadable `@file`. Piped stdin (when stdin is not a terminal) is trimmed and put first, then the `@file` blocks, then the first message, with nothing between them; further messages continue the conversation. `--` ends the options. `--system-prompt` replaces the system prompt and `--append-system-prompt` (repeatable) adds an `<addendum>` after it; each takes text or the path of a file. Without them pic reads `.pic/SYSTEM.md` and `.pic/APPEND_SYSTEM.md` from a trusted workspace, else from `~/.pic/`.
 
 ## Benchmarks
 

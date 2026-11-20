@@ -112,6 +112,12 @@ int pic_transform_register(sqlite3 *db);
 char *pic_neutral_from_anthropic(sqlite3 *db, const char *native);
 /* The system prompt for a workspace, with its project instructions (malloc'd). */
 char *pic_system_prompt(const char *workspace);
+/* Pi's --system-prompt and --append-system-prompt: each argument is a file
+ * path or literal text. REPLACE (or NULL) replaces the default prompt; the
+ * APPEND arguments (N, at most PIC_SYSTEM_APPEND_MAX) follow it. The arguments
+ * must outlive the process's prompts. */
+#define PIC_SYSTEM_APPEND_MAX 32
+void pic_system_prompt_args(const char *replace, const char *const *append, size_t n);
 /* Only the project instructions block (malloc'd; empty when there are none). */
 char *pic_project_instructions(const char *workspace);
 
