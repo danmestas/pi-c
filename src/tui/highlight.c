@@ -506,25 +506,32 @@ static const char *const LANGS[][8] = {
 static const lang_t *const LEXERS[] = {&L_C, &L_SH, &L_PY, &L_JS, &L_JSON, &L_GO, &L_RUST, NULL, NULL, &L_YAML, &L_SQL};
 enum { K_DIFF = 7, K_MD = 8 };
 
+static int lang_kind(const char *lang)
+{
+    size_t ln = 0;
+    if (!lang)
+        return -1;
+    while (*lang == ' ' || *lang == '.')
+        lang++;
+    while (lang[ln] && lang[ln] != ' ' && lang[ln] != '\t' && lang[ln] != '{' && lang[ln] != ',' && lang[ln] != ':')
+        ln++;
+    for (size_t k = 0; k < sizeof LANGS / sizeof LANGS[0]; k++)
+        for (size_t a = 0; a < 8 && LANGS[k][a]; a++)
+            if (lang_eq(lang, ln, LANGS[k][a]))
+                return (int)k;
+    return -1;
+}
+
+int tui_highlight_known(const char *lang)
+{
+    return lang_kind(lang) >= 0;
+}
+
 int tui_highlight(const char *lang, const char *code, size_t len, const tui_hl_theme *theme, char **out,
                   size_t *out_len)
 {
     out_t o = {.th = theme};
-    size_t ln = 0;
-    int kind = -1;
-    if (lang) {
-        while (*lang == ' ' || *lang == '.')
-            lang++;
-        while (lang[ln] && lang[ln] != ' ' && lang[ln] != '\t' && lang[ln] != '{' && lang[ln] != ',' &&
-               lang[ln] != ':')
-            ln++;
-        for (size_t k = 0; k < sizeof LANGS / sizeof LANGS[0] && kind < 0; k++)
-            for (size_t a = 0; a < 8 && LANGS[k][a]; a++)
-                if (lang_eq(lang, ln, LANGS[k][a])) {
-                    kind = (int)k;
-                    break;
-                }
-    }
+    int kind = lang_kind(lang);
     if (len == 0)
         code = "";
     if (kind == K_DIFF) {

@@ -34,6 +34,10 @@ typedef struct {
 extern const tui_hl_theme tui_hl_theme_dark;  /* Pi's dark theme colours */
 extern const tui_hl_theme tui_hl_theme_light; /* Pi's light theme colours */
 
+/* Whether lang (a fence info string) names a language tui_highlight lexes
+ * specifically; 0 for NULL, empty or unknown. */
+int tui_highlight_known(const char *lang);
+
 /* Highlights code[0..len) as language lang (a fence info string such as
  * "c", "ts" or "python title=x"; NULL or unknown uses a generic lexer for
  * strings, numbers and comments). On success *out is a malloc'd NUL-terminated

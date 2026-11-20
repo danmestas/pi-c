@@ -8,6 +8,7 @@
  * style (a heading's, a quote's, the user-message background) survives them.
  * The spacing rules, markers and table layout follow Pi's markdown.ts. */
 #include "tui/markdown.h"
+#include "tui/highlight.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -885,6 +886,46 @@ static int render_code(const span *L, size_t a, size_t b, size_t w, tui_lines *o
     sb_puts(&h, RESET);
     rc |= add_text(out, &h, w) != 0;
     free(h.p);
+    if (last > first && lang_e > lang_s) {
+        char *lang = malloc(lang_e - lang_s + 1);
+        if (!lang) {
+            return -1;
+        }
+        memcpy(lang, L[a].p + lang_s, lang_e - lang_s);
+        lang[lang_e - lang_s] = '\0';
+        if (tui_highlight_known(lang)) {
+            sb body = {0};
+            char *hl = NULL;
+            size_t hn = 0, s = 0;
+            for (size_t i = first; i < last; i++) {
+                if (i > first) {
+                    sb_puts(&body, "\n");
+                }
+                sb_add(&body, L[i].p, L[i].n);
+            }
+            if (body.err || tui_highlight(lang, body.p ? body.p : "", body.n, &tui_hl_theme_dark, &hl, &hn) != 0) {
+                free(body.p);
+                free(lang);
+                return -1;
+            }
+            while (s <= hn) { /* each highlighted line is self-contained */
+                size_t e = s;
+                sb t = {0};
+                while (e < hn && hl[e] != '\n') {
+                    e++;
+                }
+                sb_puts(&t, "  ");
+                sb_add(&t, hl + s, e - s);
+                rc |= add_text(out, &t, w) != 0;
+                free(t.p);
+                s = e + 1;
+            }
+            first = last;
+            free(hl);
+            free(body.p);
+        }
+        free(lang);
+    }
     for (size_t i = first; i < last; i++) {
         sb t = {0};
         sb_puts(&t, "  " CYAN);
