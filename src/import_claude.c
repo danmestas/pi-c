@@ -15,7 +15,10 @@
  * result is not in the transcript) is text in the reply, "[tool NAME:
  * INPUT]", and its result text after the batch's last result, or the next
  * request when the batch has none: "[result: TEXT]". Images are a
- * placeholder. The replies are marked as from an unknown model, so they are
+ * placeholder. Four kinds of attachment record are user text in their
+ * place: hook context, @-mentioned files, file-change notices and queued
+ * prompts; text that arrives during a reply or its tool calls goes after the
+ * batch's results, never between a call and its result. The replies are marked as from an unknown model, so they are
  * always rebuilt from the neutral form. Nothing is logged of the content. */
 #include <stdarg.h>
 #include <stdlib.h>
@@ -72,6 +75,8 @@ typedef struct {
     int answered;        /* it ended with its answer */
     buf user;            /* user text for the next request */
     buf reply;           /* the reply being gathered: its JSON items, comma-separated */
+    char *reply_mid;     /* its message id (NULL: none) */
+    buf after;           /* attachment text that arrived during it */
     long reply_calls;    /* its tool calls (rows of claude_call) */
     sqlite3_int64 batch; /* the written reply whose results are gathering (0: none) */
     buf extra;           /* text for after the batch's last result */
@@ -128,6 +133,7 @@ static const char tables_sql[] =
     " kept INTEGER NOT NULL DEFAULT 0);"
     "CREATE INDEX temp.claude_rec_uuid ON claude_rec(uuid);"
     "CREATE INDEX temp.claude_rec_mid ON claude_rec(mid);"
+    "CREATE INDEX temp.claude_rec_parent ON claude_rec(parent);"
     "CREATE TEMP TABLE claude_use(id TEXT PRIMARY KEY);"  /* tool_use ids on the path */
     "CREATE TEMP TABLE claude_res(id TEXT PRIMARY KEY);"  /* tool_result ids on the path */
     "CREATE TEMP TABLE claude_seen(id TEXT PRIMARY KEY);" /* call ids journaled */
@@ -275,6 +281,18 @@ static int choose(pic_store *s) {
             return -1;
         }
     }
+    /* A record off the path whose own children are not kept begins an
+     * abandoned branch (a queued prompt, say): latest first, so a chain of
+     * them goes. */
+    for (size_t i = n; i-- > 0;) {
+        if (run(s,
+                "UPDATE claude_rec SET kept = 0 WHERE n = ?1 AND kept AND type NOT IN ('user', 'assistant')"
+                " AND EXISTS (SELECT 1 FROM claude_rec c WHERE c.parent = claude_rec.uuid AND NOT c.kept)",
+                "i", NULL, rest[i]) != 0) {
+            free(rest);
+            return -1;
+        }
+    }
     free(rest);
     return run(s,
                "INSERT OR IGNORE INTO claude_res SELECT json_extract(x.value, '$.tool_use_id') FROM claude_rec r, " CONTENT("r.line")
@@ -356,6 +374,14 @@ static int write_reply(importer *im) {
     }
     buf_clear(&im->reply);
     im->reply_calls = 0;
+    free(im->reply_mid);
+    im->reply_mid = NULL;
+    if (im->after.len) {
+        if (buf_join(im->batch ? &im->extra : &im->user, "\n\n", im->after.buf) != 0) {
+            return oom(im->s);
+        }
+        buf_clear(&im->after);
+    }
     return 0;
 }
 
@@ -476,14 +502,26 @@ out:
 
 /* An assistant record: its text and tool calls join the reply being
  * gathered, which a pending user text first makes a request for. */
-static int assistant_record(importer *im, const char *line) {
+static int assistant_record(importer *im, const char *line, const char *mid) {
     sqlite3_stmt *q = NULL;
     int step, rc = 0;
+    /* Attachment text since the reply began ends it, unless this record is
+     * more of the same message. */
+    if (im->reply.len && im->after.len && !(mid && im->reply_mid && strcmp(mid, im->reply_mid) == 0) &&
+        write_reply(im) != 0) {
+        return -1;
+    }
     if (close_batch(im) != 0 || (im->user.len && open_request(im) != 0)) {
         return -1;
     }
     if (!im->sub || im->answered) {
         return 0; /* no request to reply to: before the first user text */
+    }
+    if (!im->reply.len && mid) {
+        free(im->reply_mid);
+        if (!(im->reply_mid = strdup(mid))) {
+            return oom(im->s);
+        }
     }
     if (sqlite3_prepare_v2(im->s->db, "SELECT " BLOCK_TYPE("x") ", x.value FROM " CONTENT("?1") " x ORDER BY x.key", -1, &q,
                            NULL) != SQLITE_OK) {
@@ -585,12 +623,56 @@ static int user_record(importer *im, const char *line) {
     return rc;
 }
 
+/* An attachment's text for the model: hook context as pic's hooks give it,
+ * an @-mentioned file as pic's @file blocks, a file-change notice, a queued
+ * prompt; NULL for the kinds left out. ?1 is the record. */
+static const char attachment_sql[] =
+    "SELECT CASE json_extract(?1, '$.attachment.type')"
+    " WHEN 'queued_command' THEN CASE json_type(?1, '$.attachment.prompt')"
+    "   WHEN 'text' THEN json_extract(?1, '$.attachment.prompt')"
+    "   WHEN 'array' THEN (SELECT group_concat(CASE WHEN c.type = 'text' THEN c.value WHEN c.type != 'object' THEN NULL"
+    "     WHEN json_extract(c.value, '$.type') = 'text' THEN json_extract(c.value, '$.text')"
+    "     ELSE '[' || coalesce(json_extract(c.value, '$.type'), 'content') || ' omitted]' END, char(10))"
+    "     FROM json_each(?1, '$.attachment.prompt') c) END"
+    " WHEN 'file' THEN '<file name=\"' || coalesce(json_extract(?1, '$.attachment.filename'),"
+    "   json_extract(?1, '$.attachment.content.file.filePath'), json_extract(?1, '$.attachment.displayPath'), '') || '\">' ||"
+    "   char(10) || CASE WHEN json_type(?1, '$.attachment.content') = 'text' THEN json_extract(?1, '$.attachment.content')"
+    "   WHEN json_type(?1, '$.attachment.content.file.content') = 'text' THEN json_extract(?1, '$.attachment.content.file.content')"
+    "   ELSE '[' || coalesce(json_extract(?1, '$.attachment.content.type'), 'content') || ' omitted]' END ||"
+    "   char(10) || '</file>'"
+    " WHEN 'edited_text_file' THEN '<system-reminder>' || char(10) || 'Note: ' || coalesce(json_extract(?1, '$.attachment.filename'), '')"
+    "   || ' was modified, either by the user or by a linter. Its changes:' || char(10) ||"
+    "   coalesce(json_extract(?1, '$.attachment.snippet'), '') || char(10) || '</system-reminder>'"
+    " WHEN 'hook_additional_context' THEN '<system-reminder>' || char(10) ||"
+    "   coalesce(json_extract(?1, '$.attachment.hookEvent'), '') || ' hook additional context: ' ||"
+    "   CASE json_type(?1, '$.attachment.content') WHEN 'text' THEN json_extract(?1, '$.attachment.content')"
+    "   WHEN 'array' THEN (SELECT group_concat(CASE WHEN c.type = 'text' THEN c.value END, char(10))"
+    "     FROM json_each(?1, '$.attachment.content') c) ELSE '' END || char(10) || '</system-reminder>'"
+    " END";
+
+/* An attachment record: user text, after the reply or the batch's results
+ * when one is under way. */
+static int attachment_record(importer *im, const char *line) {
+    char *text = NULL;
+    int rc;
+    if (run(im->s, attachment_sql, "t", &text, line) != 0) {
+        return -1;
+    }
+    rc = !text || !*text ? 0
+         : buf_join(im->reply.len ? &im->after : im->batch ? &im->extra : &im->user, "\n\n", text) != 0 ? oom(im->s)
+                                                                                                             : 0;
+    free(text);
+    return rc;
+}
+
 /* The kept messages, in file order, into the conversation. */
 static int replay(importer *im) {
     sqlite3_stmt *q = NULL;
     int step, rc = 0;
     if (sqlite3_prepare_v2(im->s->db,
-                           "SELECT type, line FROM claude_rec WHERE kept AND type IN ('user', 'assistant')"
+                           "SELECT type, line, mid FROM claude_rec WHERE kept AND (type IN ('user', 'assistant')"
+                           "   OR (type = 'attachment' AND json_extract(line, '$.attachment.type') IN ('queued_command', 'file',"
+                           "   'edited_text_file', 'hook_additional_context')))"
                            " AND NOT coalesce(json_extract(line, '$.isMeta'), 0)"
                            " AND NOT (type = 'assistant' AND (coalesce(json_extract(line, '$.isApiErrorMessage'), 0)"
                            "   OR json_extract(line, '$.message.model') IS '<synthetic>')) ORDER BY n",
@@ -600,7 +682,10 @@ static int replay(importer *im) {
     while (rc == 0 && (step = sqlite3_step(q)) == SQLITE_ROW) {
         const char *type = (const char *)sqlite3_column_text(q, 0);
         const char *line = (const char *)sqlite3_column_text(q, 1);
-        rc = strcmp(type, "user") == 0 ? user_record(im, line) : assistant_record(im, line);
+        const char *mid = (const char *)sqlite3_column_text(q, 2);
+        rc = strcmp(type, "user") == 0        ? user_record(im, line)
+             : strcmp(type, "attachment") == 0 ? attachment_record(im, line)
+                                               : assistant_record(im, line, mid);
     }
     if (rc == 0 && step != SQLITE_DONE) {
         rc = sql_fail(im->s);
@@ -680,6 +765,8 @@ out:
     free(im.user.buf);
     free(im.reply.buf);
     free(im.extra.buf);
+    free(im.after.buf);
+    free(im.reply_mid);
     return rc;
 }
 
