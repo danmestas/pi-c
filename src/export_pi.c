@@ -87,7 +87,7 @@ static int file_state(pic_store *s, const char *path, int *exists, sqlite3_int64
     *exists = 1;
     if (sqlite3_prepare_v2(s->db,
                            "SELECT json_extract(?1, '$.type'), CASE WHEN json_extract(?1, '$.type') IN"
-                           " ('message','compaction','custom_message') THEN CAST(json_extract(?1, '$.id') AS INTEGER) END,"
+                           " ('message','compaction','branch_summary','custom_message') THEN CAST(json_extract(?1, '$.id') AS INTEGER) END,"
                            " json_extract(?1, '$.name') WHERE json_valid(?1)",
                            -1, &q, NULL) != SQLITE_OK) {
         fclose(f);
@@ -122,6 +122,21 @@ static int file_state(pic_store *s, const char *path, int *exists, sqlite3_int64
 
 #define ISO(ms) "strftime('%Y-%m-%dT%H:%M:%fZ', " ms " / 1000.0, 'unixepoch')"
 #define USAGE_FIELD(a, b) "coalesce(json_extract(g.usage,'$." a "'), json_extract(g.usage,'$." b "'), 0)"
+/* Pi's Usage of the generation g (SQL). */
+#define PI_USAGE                                                                                                   \
+    "json_object("                                                                                                 \
+    "     'input',coalesce(json_extract(g.usage,'$.pic_tokens.input')," USAGE_FIELD("input_tokens", "prompt_tokens") "),"   \
+    "     'output',coalesce(json_extract(g.usage,'$.pic_tokens.output')," USAGE_FIELD("output_tokens", "completion_tokens") "),"\
+    "     'cacheRead',coalesce(json_extract(g.usage,'$.pic_tokens.cacheRead'),json_extract(g.usage,'$.cache_read_input_tokens'),"\
+    "       json_extract(g.usage,'$.prompt_tokens_details.cached_tokens'),"                                       \
+    "       json_extract(g.usage,'$.input_tokens_details.cached_tokens'),0),"                                     \
+    "     'cacheWrite',coalesce(json_extract(g.usage,'$.pic_tokens.cacheWrite'),json_extract(g.usage,'$.cache_creation_input_tokens'),0),"\
+    "     'totalTokens',coalesce(json_extract(g.usage,'$.pic_tokens.totalTokens'),json_extract(g.usage,'$.total_tokens'),"\
+    "       " USAGE_FIELD("input_tokens", "prompt_tokens") " + " USAGE_FIELD("output_tokens", "completion_tokens") ""  \
+    "       + coalesce(json_extract(g.usage,'$.cache_read_input_tokens'),0)"                                     \
+    "       + coalesce(json_extract(g.usage,'$.cache_creation_input_tokens'),0)),"                               \
+    "     'cost',json(coalesce(json_extract(g.usage,'$.pic_cost'),"                                            \
+    "       '{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}')))"
 
 /* A command the user ran, as Pi's bashExecution message. */
 static const char bash_cte[] =
@@ -134,7 +149,7 @@ static const char bash_cte[] =
 
 /* The conversation's finished path entries after LAST, as Pi entries (with
  * ?3, every entry on its path: pic_export_pi_head): the SQL is entries_head,
- * bash_cte, entries_tail (a string literal has a size limit). */
+ * bash_cte, entries_tail, entries_tail2 (a string literal has a size limit). */
 static const char entries_head[] =
     "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = ?1"
     " UNION ALL SELECT x.parent_seq FROM pic_entry x JOIN p ON x.seq = p.seq WHERE x.parent_seq IS NOT NULL),"
@@ -163,21 +178,19 @@ static const char entries_tail[] =
     "   'firstKeptEntryId',CAST(e.first_kept_seq AS TEXT),'tokensBefore',coalesce(e.tokens_before,0),"
     "   'details',json_object('readFiles',json(coalesce(json_extract(e.native,'$.readFiles'),'[]')),"
     "     'modifiedFiles',json(coalesce(json_extract(e.native,'$.modifiedFiles'),'[]'))))"
+    " WHEN 'branch_summary' THEN";
+
+/* Pi's BranchSummaryEntry: usage when a request made it, fromHook false;
+ * then a reply. */
+static const char entries_tail2[] =
+    "   json_patch('{}', json_object('type','branch_summary','id',CAST(e.seq AS TEXT),"
+    "   'parentId',CAST(e.parent_seq AS TEXT),'timestamp'," ISO("e.created_ms") ",'fromId',CAST(e.from_seq AS TEXT),"
+    "   'summary',e.body,'details',json_object('readFiles',json(coalesce(json_extract(e.native,'$.readFiles'),'[]')),"
+    "     'modifiedFiles',json(coalesce(json_extract(e.native,'$.modifiedFiles'),'[]'))),"
+    "   'usage',CASE WHEN g.id IS NOT NULL THEN " PI_USAGE " END,'fromHook',json('false')))"
     " ELSE json_object('type','message','id',CAST(e.seq AS TEXT),'parentId',CAST(e.parent_seq AS TEXT),"
     "   'timestamp'," ISO("e.created_ms") ",'message',json_object('role','assistant','content',json(e.body),"
-    "   'api',e.api,'provider',e.provider,'model',e.model,'usage',json_object("
-    "     'input',coalesce(json_extract(g.usage,'$.pic_tokens.input')," USAGE_FIELD("input_tokens", "prompt_tokens") "),"
-    "     'output',coalesce(json_extract(g.usage,'$.pic_tokens.output')," USAGE_FIELD("output_tokens", "completion_tokens") "),"
-    "     'cacheRead',coalesce(json_extract(g.usage,'$.pic_tokens.cacheRead'),json_extract(g.usage,'$.cache_read_input_tokens'),"
-    "       json_extract(g.usage,'$.prompt_tokens_details.cached_tokens'),"
-    "       json_extract(g.usage,'$.input_tokens_details.cached_tokens'),0),"
-    "     'cacheWrite',coalesce(json_extract(g.usage,'$.pic_tokens.cacheWrite'),json_extract(g.usage,'$.cache_creation_input_tokens'),0),"
-    "     'totalTokens',coalesce(json_extract(g.usage,'$.pic_tokens.totalTokens'),json_extract(g.usage,'$.total_tokens'),"
-    "       " USAGE_FIELD("input_tokens", "prompt_tokens") " + " USAGE_FIELD("output_tokens", "completion_tokens") ""
-    "       + coalesce(json_extract(g.usage,'$.cache_read_input_tokens'),0)"
-    "       + coalesce(json_extract(g.usage,'$.cache_creation_input_tokens'),0)),"
-    "     'cost',json(coalesce(json_extract(g.usage,'$.pic_cost'),"
-    "       '{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}'))),"
+    "   'api',e.api,'provider',e.provider,'model',e.model,'usage'," PI_USAGE ","
     "   'stopReason',coalesce(g.stop_reason,'stop'),'timestamp',e.created_ms))"
     " END"
     " FROM pic_entry e JOIN p ON p.seq = e.seq LEFT JOIN pic_effect f ON f.id = e.effect_id"
@@ -185,7 +198,7 @@ static const char entries_tail[] =
     " LEFT JOIN pic_generation g ON g.entry_seq = e.seq AND g.state = 'done'"
     " WHERE e.seq > ?2 AND e.seq < (SELECT seq FROM cut) ORDER BY e.seq";
 
-static char entries_sql[sizeof entries_head + sizeof bash_cte + sizeof entries_tail];
+static char entries_sql[sizeof entries_head + sizeof bash_cte + sizeof entries_tail + sizeof entries_tail2];
 
 /* Where the lines go: a file (appended), standard output, or rows of
  * picu_pi_session_line in ~/.pic/pic.sqlite. Each knows what it already
@@ -312,7 +325,7 @@ static int export_lines(pic_store *s, sink *k, const char *cwd, const char *id, 
             sqlite3_finalize(h);
         }
     }
-    (void)snprintf(entries_sql, sizeof entries_sql, "%s%s%s", entries_head, bash_cte, entries_tail);
+    (void)snprintf(entries_sql, sizeof entries_sql, "%s%s%s%s", entries_head, bash_cte, entries_tail, entries_tail2);
     if (rc == 0 && sqlite3_prepare_v2(s->db, entries_sql, -1, &q, NULL) != SQLITE_OK) {
         (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
         rc = -1;

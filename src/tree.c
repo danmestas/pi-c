@@ -7,7 +7,7 @@
 
 /* A request starts at its first user entry; steering delivered into it is
  * not a request of its own. seq: the request's user entry; end: its last entry (where a branch from it
- * continues); parent: the request before it; indent: how many branch points
+ * continues; a branch summary made there belongs to the request but is not its end); parent: the request before it; indent: how many branch points
  * lie above; active: on SESSION's path; sessions: ids whose head is in it. */
 int pic_tree_json(pic_store *s, const char *session, FILE *out) {
     sqlite3_stmt *q = NULL;
@@ -30,7 +30,7 @@ int pic_tree_json(pic_store *s, const char *session, FILE *out) {
             "   (SELECT seq FROM pic_entry WHERE submission_id = (SELECT submission_id FROM pic_entry WHERE seq = t.seq))"
             "   AND c.submission_id != (SELECT submission_id FROM pic_entry WHERE seq = t.seq))"
             " SELECT json_object('seq', t.seq, 'parent', t.parent,"
-            "  'end', (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id),"
+            "  'end', (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id AND x.kind != 'branch_summary'),"
             "  'indent', t.indent, 'active', json(iif(t.seq IN (SELECT seq FROM cur), 'true', 'false')),"
             "  'text', e.body,"
             "  'sessions', (SELECT group_concat(s2.id, ',') FROM pic_session s2 WHERE s2.head_seq IN"

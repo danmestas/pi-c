@@ -388,6 +388,31 @@ int pic_bash_record(pic_store *s, const char *session, const pic_bash_msg *m, ch
     return 0;
 }
 
+/* Inside a transaction: a new session forked from session SOURCE, its head
+ * AT (0: SOURCE's head), its id in OUT. */
+static int fork_session(pic_store *s, const char *source, sqlite3_int64 at, char *out, size_t cap) {
+    sqlite3_stmt *q = NULL;
+    int rc = 0;
+    if (sqlite3_prepare_v2(
+            s->db,
+            "INSERT INTO pic_session(id, created_ms, updated_ms, head_seq, forked_from, system_prompt, tools, instructions_hash)"
+            " SELECT lower(hex(randomblob(4))), CAST(unixepoch('subsec') * 1000 AS INTEGER),"
+            " CAST(unixepoch('subsec') * 1000 AS INTEGER), CASE WHEN ?2 > 0 THEN ?2 ELSE head_seq END, id,"
+            " system_prompt, tools, instructions_hash FROM pic_session WHERE id = ?1 RETURNING id",
+            -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_text(q, 1, source, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 2, at);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        (void)snprintf(out, cap, "%s", (const char *)sqlite3_column_text(q, 0));
+    } else {
+        rc = sql_fail(s);
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
 /* A new session that continues from entry AT of session FROM (default: its
  * head). Entries are shared, not copied: the new session's head is AT. */
 int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t cap) {
@@ -468,26 +493,7 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
             return -1;
         }
     }
-    if (sqlite3_prepare_v2(
-            s->db,
-            "INSERT INTO pic_session(id, created_ms, updated_ms, head_seq, forked_from, system_prompt, tools, instructions_hash)"
-            " SELECT lower(hex(randomblob(4))), CAST(unixepoch('subsec') * 1000 AS INTEGER),"
-            " CAST(unixepoch('subsec') * 1000 AS INTEGER), CASE WHEN ?2 > 0 THEN ?2 ELSE head_seq END, id,"
-            " system_prompt, tools, instructions_hash FROM pic_session WHERE id = ?1 RETURNING id",
-            -1, &q, NULL) != SQLITE_OK) {
-        rc = sql_fail(s);
-        pic_rollback(s);
-        return rc;
-    }
-    sqlite3_bind_text(q, 1, source, -1, SQLITE_STATIC);
-    sqlite3_bind_int64(q, 2, at);
-    if (sqlite3_step(q) == SQLITE_ROW) {
-        (void)snprintf(out, cap, "%s", (const char *)sqlite3_column_text(q, 0));
-    } else {
-        rc = sql_fail(s);
-    }
-    sqlite3_finalize(q);
-    if (rc != 0 || pic_commit(s) != 0) {
+    if (fork_session(s, source, at, out, cap) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
         return -1;
     }
@@ -1266,6 +1272,13 @@ static char *summary_usage(pic_store *s, const char *model, char *usage, char *u
 }
 #undef SUM2
 
+/* Whether Pi's automatic compaction is on for PROVIDER's model. */
+static int auto_compaction(const pic_provider *provider) {
+    pic_compaction_settings cs;
+    pic_compaction_settings_get(provider->model, &cs);
+    return cs.enabled;
+}
+
 /* Lapse: whether the conversation has been idle past the prompt cache's
  * lifetime, its context above the floor, so the next request finds the
  * cache cold anyway. Idle is the journal's clock now less the end of the
@@ -1306,7 +1319,8 @@ static int lapse_due(pic_store *s, const pic_provider *provider, sqlite3_int64 s
 
 /* Before a reply: compacts the conversation when asked to (pic compact, or a
  * context overflow), when Pi's estimate passes the window minus the reserve
- * (threshold), or when the prompt cache has lapsed (lapse_due). The summary
+ * (threshold; not with Pi's compaction.enabled off), or when the prompt cache
+ * has lapsed (lapse_due, its own switch). The summary
  * requests are journaled as a generation of purpose compaction, with the
  * reason, and retried like replies; the entry, the generation's end and the
  * cleared request commit together. Returns 0 to go on to the reply, 1 when
@@ -1320,6 +1334,8 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
     sqlite3_int64 attempts = 0, generation, seq, idle = 0;
     const char *reason = "manual";
     pic_compaction c;
+    pic_compaction_settings cs;
+    pic_compaction_settings_get(provider->model, &cs);
     if (sqlite3_prepare_v2(s->db,
                            "SELECT s.compact_requested FROM pic_session s JOIN pic_submission u ON u.session_id = s.id"
                            " WHERE u.id = ?",
@@ -1340,7 +1356,7 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
         if (pic_context_tokens(s->db, submission, &tokens) != 0) {
             return sql_fail(s);
         }
-        if (provider->context_window > 0 && tokens > provider->context_window - PIC_RESERVE_TOKENS) {
+        if (cs.enabled && provider->context_window > 0 && tokens > provider->context_window - cs.reserve_tokens) {
             reason = "threshold";
         } else if ((rc = lapse_due(s, provider, submission, turn, tokens, &idle)) != 1) {
             return rc;
@@ -1363,7 +1379,7 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
             sqlite3_free(joined);
         }
     }
-    rc = pic_compaction_plan(s->db, submission, instructions, &c);
+    rc = pic_compaction_plan(s->db, submission, instructions, cs.keep_recent_tokens, &c);
     free(instructions);
     if (rc < 0) {
         return sql_fail(s);
@@ -1497,6 +1513,167 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
     }
     pic_fault("after-compaction");
     return 0;
+}
+
+/* ---- branch summaries ------------------------------------------------------- */
+
+/* Inside a transaction: the new conversation that starts with SUMMARY,
+ * made at entry AT for the conversation ending at FROM, its id in OUT; the
+ * entry belongs to AT's request and the done generation GENERATION (0 for
+ * none) to it. */
+static int branch_commit(pic_store *s, const char *source, sqlite3_int64 from, sqlite3_int64 at, sqlite3_int64 owner,
+                         const char *summary, const char *details, sqlite3_int64 generation, const char *usage,
+                         char *out, size_t cap) {
+    sqlite3_int64 seq;
+    if (fork_session(s, source, at, out, cap) != 0 ||
+        run_stmt(s,
+                 "INSERT INTO pic_entry(submission_id,kind,body,native,parent_seq,from_seq,created_ms)"
+                 " VALUES(?,'branch_summary',?,?,?,?,CAST(unixepoch('subsec') * 1000 AS INTEGER))",
+                 "ittii", owner, summary, details, at, from) != 0) {
+        return -1;
+    }
+    seq = sqlite3_last_insert_rowid(s->db);
+    return run_stmt(s, "UPDATE pic_session SET head_seq = ?, updated_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER) WHERE id = ?",
+                    "it", seq, out) != 0 ||
+                   (generation && run_stmt(s, "UPDATE pic_generation SET state='done', entry_seq=?, usage=? WHERE id=?", "iti", seq,
+                                           usage, generation) != 0)
+               ? -1
+               : 0;
+}
+
+/* Pi's navigateTree with a summary: the request made, journaled as a
+ * generation of purpose branch_summary (by AT's request) and retried like a
+ * reply's; the new conversation, its summary entry and the generation's end
+ * commit together, so a crash leaves either nothing or all of it, and the
+ * interrupted attempt is failed at the next open. With nothing below the
+ * common ancestor (AT is FROM's head or past it) the new conversation simply
+ * starts at AT, as Pi navigates without a summary. */
+int pic_branch_summarize(pic_store *s, pic_provider *provider, const char *from, sqlite3_int64 at,
+                         const char *instructions, char *out, size_t cap) {
+    char source[64], err[PIC_ERR_CAP] = "";
+    sqlite3_int64 head = 0, owner = 0, ok = 0, turn = 0;
+    pic_branch_settings bs;
+    pic_branch b;
+    long window = provider->context_window > 0 ? provider->context_window : PIC_BRANCH_WINDOW;
+    int rc;
+    if (pic_session_resolve(s, from, source, sizeof source) != 0) {
+        return -1;
+    }
+    {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(s->db, "SELECT coalesce(head_seq, 0) FROM pic_session WHERE id = ?", -1, &q, NULL) != SQLITE_OK) {
+            return sql_fail(s);
+        }
+        sqlite3_bind_text(q, 1, source, -1, SQLITE_STATIC);
+        head = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int64(q, 0) : 0;
+        sqlite3_finalize(q);
+    }
+    /* AT ends a turn, as a fork point must: not a user entry or a summary of
+     * a branch, and no tool call of its request still waiting at it. */
+    if (query_int(s,
+                  "SELECT coalesce((SELECT submission_id FROM pic_entry WHERE seq = ?1), 0)", at, &owner) != 0 ||
+        query_int(s,
+                  "SELECT EXISTS (SELECT 1 FROM pic_entry e WHERE e.seq = ?1 AND e.kind NOT IN ('user','branch_summary'))"
+                  " AND NOT EXISTS (SELECT 1 FROM pic_effect f JOIN pic_entry a ON a.seq = f.entry_seq"
+                  "   WHERE a.submission_id = (SELECT submission_id FROM pic_entry WHERE seq = ?1) AND a.seq <= ?1"
+                  "   AND NOT EXISTS (SELECT 1 FROM pic_entry r WHERE r.effect_id = f.id AND r.seq <= ?1))",
+                  at, &ok) != 0) {
+        return -1;
+    }
+    if (!ok || !owner) {
+        (void)snprintf(s->err, sizeof s->err, "entry %lld is not a point to continue from: it must end a turn (pic log shows them)",
+                       (long long)at);
+        return -1;
+    }
+    if (at == head) {
+        (void)snprintf(s->err, sizeof s->err, "%s is already at entry %lld", source, (long long)at);
+        return -1;
+    }
+    pic_branch_settings_get(&bs);
+    rc = pic_branch_plan(s->db, head, at, window - bs.reserve_tokens, instructions, &b);
+    if (rc < 0) {
+        return sql_fail(s);
+    }
+    if (rc == 1) { /* nothing left behind: no summary */
+        if (pic_begin(s) != 0 || fork_session(s, source, at, out, cap) != 0 || pic_commit(s) != 0) {
+            pic_rollback(s);
+            return -1;
+        }
+        return 0;
+    }
+    if (!b.prompt) { /* nothing fit the budget: Pi's text, no request */
+        rc = pic_begin(s) != 0 ||
+             branch_commit(s, source, head, at, owner, "No content to summarize", b.details, 0, NULL, out, cap) != 0 ||
+             pic_commit(s) != 0;
+        pic_branch_free(&b);
+        if (rc) {
+            pic_rollback(s);
+            return -1;
+        }
+        return 0;
+    }
+    if (query_int(s, "SELECT coalesce(max(turn), 0) + 1 FROM pic_generation WHERE submission_id = ? AND purpose = 'branch_summary'",
+                  owner, &turn) != 0) {
+        pic_branch_free(&b);
+        return -1;
+    }
+    for (int attempt = 1;; attempt++) {
+        char *text = NULL, *usage = NULL, *summary;
+        int retryable = 0;
+        sqlite3_int64 generation;
+        if (pic_begin(s) != 0 ||
+            run_stmt(s,
+                     "INSERT INTO pic_generation(submission_id,turn,attempt,state,purpose) VALUES(?,?,?,'started','branch_summary')",
+                     "iii", owner, turn, (sqlite3_int64)attempt) != 0 ||
+            pic_commit(s) != 0) {
+            pic_rollback(s);
+            pic_branch_free(&b);
+            return -1;
+        }
+        generation = sqlite3_last_insert_rowid(s->db);
+        pic_fault("after-branch-summary-started");
+        err[0] = '\0';
+        rc = provider->summarize(provider, s, pic_summary_system_prompt, b.prompt, &text, &usage, &retryable, err, sizeof err);
+        if (rc != 0) {
+            if (!err[0]) {
+                (void)snprintf(err, sizeof err, "the summary request failed");
+            }
+            if (pic_interrupted) {
+                (void)snprintf(err, sizeof err, "Branch summarization cancelled");
+            }
+            free(text);
+            free(usage);
+            if (pic_begin(s) != 0 ||
+                run_stmt(s, "UPDATE pic_generation SET state='failed', error=? WHERE id=?", "ti", err, generation) != 0 ||
+                pic_commit(s) != 0) {
+                pic_rollback(s);
+                pic_branch_free(&b);
+                return -1;
+            }
+            if (retryable && !pic_interrupted && attempt < PIC_GENERATION_ATTEMPTS) {
+                continue;
+            }
+            pic_branch_free(&b);
+            (void)snprintf(s->err, sizeof s->err, "branch summary: %s", err);
+            return -1;
+        }
+        pic_fault("after-branch-summary");
+        summary = sqlite3_mprintf("%s%s%s", pic_branch_summary_preamble, text ? text : "", b.files);
+        free(text);
+        usage = summary_usage(s, provider->model, usage, NULL);
+        rc = !summary || pic_begin(s) != 0 ||
+             branch_commit(s, source, head, at, owner, summary, b.details, generation, usage, out, cap) != 0 ||
+             pic_commit(s) != 0;
+        sqlite3_free(summary);
+        free(usage);
+        pic_branch_free(&b);
+        if (rc) {
+            pic_rollback(s);
+            return -1;
+        }
+        pic_fault("after-branch-summary-entry");
+        return 0;
+    }
 }
 
 /* ---- steering and follow-ups ------------------------------------------------ */
@@ -1866,8 +2043,9 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
             }
             return 0;
         }
-        /* Too long for the model: compact once, then try again. */
-        if (!retryable && context_overflow(err)) {
+        /* Too long for the model: compact once, then try again (Pi's
+         * overflow recovery, off with its automatic compaction). */
+        if (!retryable && context_overflow(err) && auto_compaction(provider)) {
             sqlite3_int64 compacted = 0;
             if (query_int2(s,
                            "SELECT count(*) FROM pic_generation WHERE submission_id=? AND turn=? AND purpose='compaction'"
@@ -2205,7 +2383,7 @@ int pic_dump(pic_store *s) {
         "SELECT 'entry', seq, submission_id, kind || coalesce(' effect=' || effect_id, ''), body FROM pic_entry ORDER BY seq",
         "SELECT 'effect', id, entry_seq || '.' || ordinal, tool || ' ' || state || ' safe=' || replay_safe, coalesce(result,'') FROM pic_effect ORDER BY id",
         ("SELECT 'generation', id, submission_id || '.' || turn || '.' || attempt,"
-         " state || coalesce(' stop=' || stop_reason, '') || CASE purpose WHEN 'compaction' THEN ' compaction' ELSE '' END"
+         " state || coalesce(' stop=' || stop_reason, '') || CASE WHEN purpose != 'reply' THEN ' ' || purpose ELSE '' END"
          " || coalesce(' reason=' || reason, '') || coalesce(' idle=' || idle_seconds, '') || coalesce(' tokens=' || context_tokens, ''),"
          " coalesce(error, '') FROM pic_generation ORDER BY id"),
         ("SELECT 'queued', id, submission_id || '.' || kind, state || coalesce(' entry=' || entry_seq, ''), text"
@@ -2384,13 +2562,14 @@ int pic_session_log(pic_store *s, const char *session, FILE *out) {
             "  WHEN 'hook' THEN 'hook: ' || replace(replace(replace(e.body, '<system-reminder>' || char(10), ''),"
             "    char(10) || '</system-reminder>', ''), char(10), ' ')"
             "  WHEN 'compaction' THEN 'compacted ' || coalesce(e.tokens_before, 0) || ' tokens; the summary:' || char(10) || e.body"
+            "  WHEN 'branch_summary' THEN 'branch summary (of the branch ending at ' || e.from_seq || '):' || char(10) || e.body"
             "  ELSE coalesce((SELECT group_concat(CASE json_extract(value,'$.type')"
             "    WHEN 'text' THEN json_extract(value,'$.text')"
             "    WHEN 'toolCall' THEN '-> ' || json_extract(value,'$.name') || ' ' ||"
             "      substr(coalesce(json_extract(value,'$.arguments.command'), json_extract(value,'$.arguments.path'), ''), 1, 80)"
             "    END, char(10)) FROM json_each(e.body) WHERE json_extract(value,'$.type') IN ('text','toolCall')), '')"
             "  END, coalesce(e.model, ''), u.status, coalesce(u.error, u.stop_reason, ''),"
-            "  e.seq = (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id),"
+            "  e.seq = (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id AND x.kind != 'branch_summary'),"
             "  coalesce((SELECT group_concat(CASE WHEN i.data IS NULL THEN '" PIC_IMAGE_REMOVED "'"
             "    ELSE '[image ' || i.width || 'x' || i.height || ']' END, ' ') FROM (SELECT i.data, i.width, i.height"
             "    FROM pic_attachment r JOIN pic_image i ON i.hash = r.image WHERE r.entry_seq = e.seq ORDER BY r.ordinal) i), ''),"
@@ -2410,7 +2589,7 @@ int pic_session_log(pic_store *s, const char *session, FILE *out) {
             fprintf(out, "\n[%lld] you: %s%s%s\n", (long long)sqlite3_column_int64(q, 0), text, *images ? " " : "", images);
         } else if (strcmp(kind, "tool_result") == 0) {
             fprintf(out, "[%lld]    = %s%s%s\n", (long long)sqlite3_column_int64(q, 0), text, *images ? " " : "", images);
-        } else if (strcmp(kind, "compaction") == 0) {
+        } else if (strcmp(kind, "compaction") == 0 || strcmp(kind, "branch_summary") == 0) {
             fprintf(out, "[%lld] (%s)\n", (long long)sqlite3_column_int64(q, 0), text);
         } else if (strcmp(kind, "instructions") == 0 || strcmp(kind, "hook") == 0) {
             fprintf(out, "[%lld] (%s)\n", (long long)sqlite3_column_int64(q, 0), text);
@@ -2533,9 +2712,11 @@ int pic_session_log_json(pic_store *s, const char *session, FILE *out) {
             "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = ?1"
             " UNION ALL SELECT x.parent_seq FROM pic_entry x JOIN p ON x.seq = p.seq WHERE x.parent_seq IS NOT NULL)"
             " SELECT json_patch('{}', json_object('seq', e.seq, 'kind', e.kind, 'request', u.request_key,"
-            "  'status', CASE WHEN e.seq = (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id)"
+            "  'status', CASE WHEN e.seq = (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id"
+            "    AND x.kind != 'branch_summary')"
             "    THEN u.status END, 'error', CASE WHEN u.status = 'failed' THEN u.error END,"
-            "  'stopReason', CASE WHEN e.seq = (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id)"
+            "  'stopReason', CASE WHEN e.seq = (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id"
+            "    AND x.kind != 'branch_summary')"
             "    THEN u.stop_reason END,"
             "  'model', CASE WHEN e.model IS NOT NULL THEN e.provider || '/' || e.model END,"
             "  'text', CASE WHEN e.kind IN ('assistant','answer') THEN (SELECT group_concat(json_extract(value,'$.text'), char(10))"

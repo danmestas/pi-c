@@ -335,7 +335,9 @@ static void print_usage(FILE *out) {
           "       pic [options] tree --json [ID]   the requests of ID's conversation tree, branches included\n",
           out);
     /* Two literals: one would pass the length C11 compilers must accept. */
-    fputs("       pic [options] export --html ID [PATH | -]   a conversation as one self-contained HTML page (default -)\n"
+    fputs("       pic [options] fork ID --at ENTRY --summarize [--instructions TEXT] [--script FILE | --api-url URL]\n"
+          "           Pi's /tree with a summary: a new conversation from ENTRY with a summary of what ID leaves behind\n"
+          "       pic [options] export --html ID [PATH | -]   a conversation as one self-contained HTML page (default -)\n"
           "       pic [options] import PATH | -   a Pi v3 session JSONL as a new conversation (the text of its messages)\n"
           "       pic [options] import --claude PATH [--until UUID] [--workspace DIR] [--count]   a Claude Code transcript as a new\n"
           "           conversation in its cwd's workspace (or DIR), its main thread before the record UUID; prints its id,\n"
@@ -1832,6 +1834,44 @@ int main(int argc, char **argv) {
         rc = pic_session_log(&s, argc - i == 2 ? argv[i + 1] : "latest", stdout);
     } else if (strcmp(argv[i], "name") == 0 && argc - i == 3) {
         rc = pic_session_name(&s, argv[i + 1], argv[i + 2]);
+    } else if (strcmp(argv[i], "fork") == 0 && argc - i >= 5 && strcmp(argv[i + 2], "--at") == 0 &&
+               strcmp(argv[i + 4], "--summarize") == 0) {
+        /* Pi's /tree with a summary of the branch left behind: its request
+         * goes to the model, or to --script / --api-url as pic run's would. */
+        const char *instructions = NULL, *script = NULL, *url = NULL;
+        pic_provider provider;
+        char made[64];
+        memset(&provider, 0, sizeof provider);
+        for (int j = i + 5; j < argc; j += 2) {
+            if (j + 1 >= argc) {
+                pic_close(&s);
+                return usage();
+            }
+            if (strcmp(argv[j], "--instructions") == 0) {
+                instructions = argv[j + 1];
+            } else if (strcmp(argv[j], "--script") == 0) {
+                script = argv[j + 1];
+            } else if (strcmp(argv[j], "--api-url") == 0) {
+                url = argv[j + 1];
+            } else {
+                pic_close(&s);
+                return usage();
+            }
+        }
+        rc = script ? pic_provider_script(&provider, script) : model_provider(&provider, model, url, workspace, s.err, sizeof s.err);
+        if (rc == 0) {
+            if (context_window >= 0) {
+                provider.context_window = context_window;
+            }
+            catch_interrupt();
+            rc = pic_branch_summarize(&s, &provider, argv[i + 1], strtoll(argv[i + 3], NULL, 10), instructions, made, sizeof made);
+            if (rc == 0) {
+                puts(made);
+            }
+        }
+        if (provider.free) {
+            provider.free(&provider);
+        }
     } else if (strcmp(argv[i], "fork") == 0 && (argc - i == 2 || (argc - i == 4 && strcmp(argv[i + 2], "--at") == 0))) {
         char made[64];
         rc = pic_fork(&s, argv[i + 1], argc - i == 4 ? strtoll(argv[i + 3], NULL, 10) : 0, made, sizeof made);

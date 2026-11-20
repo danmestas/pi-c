@@ -26,6 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "compact.h"
 #include "hooks.h"
 #include "models.h"
 #include "pic.h"
@@ -208,6 +209,11 @@ typedef struct {
     size_t *ov_order, ov_m;
     int ov_n, ov_sel;
     char *ov_data; /* /share: the page waiting for a yes */
+    /* /tree: the entry chosen (and a conversation that ends there) while Pi's
+     * "Summarize branch?" is asked; custom: the editor's next line is the
+     * summary's instructions */
+    char branch_at[32], branch_sess[64];
+    int branch_custom;
     /* fullscreen (Pi's tuiMode and fullscreen* settings) */
     int copy_on_select;
     tui_wheel wheel;
@@ -221,7 +227,7 @@ typedef struct {
  * seconds and is worth waiting for. */
 #define STOP_GRACE_MS 10000
 
-enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE };
+enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY };
 
 static volatile sig_atomic_t resized;
 static volatile pid_t child_pid; /* the running request, for on_stop */
@@ -1688,6 +1694,9 @@ static void show_history(app *a) {
                 free(tool);
             } else if (kind && strcmp(kind, "compaction") == 0) {
                 notice(a, DIM, "\xe2\x94\x80 compacted history \xe2\x94\x80");
+            } else if (kind && strcmp(kind, "branch_summary") == 0) { /* Pi's collapsed BranchSummaryMessageComponent */
+                notice(a, BOLD, "[branch]");
+                notice(a, "", "Branch summary");
             }
             free(bash_cmd);
             free(kind);
@@ -2257,6 +2266,12 @@ static void settings_open(app *a, int sel) {
         free(val);
         ov_add(a, label, fs_settings[i].key, 0);
     }
+    {
+        pic_compaction_settings cs;
+        pic_compaction_settings_get(a->model, &cs);
+        (void)snprintf(label, sizeof label, "%-26s %s", "Auto-compact", cs.enabled ? "true" : "false");
+        ov_add(a, label, "autocompact", 0);
+    }
     (void)pic_scoped_each(count_pattern, &scoped);
     if (scoped) {
         (void)snprintf(label, sizeof label, "%-26s %d patterns", "Scoped models (Ctrl+P)", scoped);
@@ -2327,7 +2342,9 @@ static void thinking_open(app *a) {
     }
 }
 
-static void tree_open(app *a) {
+/* /tree, the request ending at entry SELECT chosen (NULL: the newest on
+ * the path), as Pi re-shows it after "Summarize branch?" is left. */
+static void tree_open(app *a, const char *select) {
     const char *args[] = {"tree", "--json", a->conversation, NULL};
     char *out = NULL;
     int active = 0;
@@ -2360,7 +2377,7 @@ static void tree_open(app *a) {
             }
             (void)snprintf(id, sizeof id, "%s %s", end, sessions ? sessions : "");
             ov_add(a, label, id, 0);
-            if (act && strcmp(act, "1") == 0) {
+            if (select ? strcmp(end, select) == 0 : act && strcmp(act, "1") == 0) {
                 active = a->ov_n - 1;
             }
         }
@@ -2378,44 +2395,79 @@ static void tree_open(app *a) {
     a->ov_sel = active < (int)a->ov_m ? active : 0;
 }
 
-/* Enter on a request: continue from the end of it, in the conversation that
- * already ends there, or in a new fork of this one (Pi's /tree switches the
- * leaf; pic's conversations are paths, so the fork is the new leaf). */
+/* Pi's "Summarize branch?" after a /tree choice. */
+static void summary_open(app *a) {
+    ov_open(a, OV_SUMMARY, "Summarize branch?  (up/down \xc2\xb7 enter \xc2\xb7 esc: back to the tree)",
+            "A summary of the branch you leave goes into the conversation you continue.");
+    ov_add(a, "No summary", "none", 0);
+    ov_add(a, "Summarize", "summarize", 0);
+    ov_add(a, "Summarize with custom prompt", "custom", 0);
+    ov_refilter(a);
+    a->ov_sel = 0;
+}
+
+/* Continues from the chosen request: without a summary, in the conversation
+ * that already ends there or a new fork of this one (Pi's /tree switches the
+ * leaf; pic's conversations are paths, so the fork is the new leaf); with
+ * one, in a new conversation that starts with the summary of the branch
+ * left (pic fork --summarize, Pi's branchWithSummary). */
+static void tree_go(app *a, int summarize, const char *instructions) {
+    const char *args[10];
+    char *out = NULL;
+    int n = 0;
+    if (!summarize && a->branch_sess[0]) {
+        resume(a, a->branch_sess);
+        return;
+    }
+    args[n++] = "fork";
+    args[n++] = a->conversation;
+    args[n++] = "--at";
+    args[n++] = a->branch_at;
+    if (summarize) {
+        args[n++] = "--summarize";
+        if (instructions && *instructions) {
+            args[n++] = "--instructions";
+            args[n++] = instructions;
+        }
+        notice(a, DIM, "Summarizing branch...");
+        draw(a);
+    }
+    args[n] = NULL;
+    if (run_sync(a, args, &out) == 0 && out) {
+        out[strcspn(out, "\n")] = '\0';
+        notice(a, DIM, "\xe2\x94\x80 branched: now in %s \xe2\x94\x80", out);
+        resume(a, out);
+    }
+    free(out);
+}
+
+/* Enter on a request: Pi asks whether to summarize the branch left behind
+ * (unless branchSummary.skipPrompt), then continues from there. */
 static void tree_enter(app *a) {
     char *id = strdup(a->ov_id[a->ov_order[a->ov_sel]]), *space;
-    const char *args[5];
-    char *out = NULL;
+    pic_branch_settings bs;
     ov_free(a);
     if (!id) {
         return;
     }
     space = strchr(id, ' ');
     *space = '\0';
+    (void)snprintf(a->branch_at, sizeof a->branch_at, "%s", id);
+    a->branch_sess[0] = '\0';
     if (space[1]) {
-        char *sess = strdup(space + 1), *comma = strchr(sess, ',');
-        if (comma) {
-            *comma = '\0';
-        }
-        if (strcmp(sess, a->conversation) == 0) {
-            notice(a, DIM, "already on %s", sess);
-        } else {
-            resume(a, sess);
-        }
-        free(sess);
-    } else {
-        args[0] = "fork";
-        args[1] = a->conversation;
-        args[2] = "--at";
-        args[3] = id;
-        args[4] = NULL;
-        if (run_sync(a, args, &out) == 0 && out) {
-            out[strcspn(out, "\n")] = '\0';
-            notice(a, DIM, "\xe2\x94\x80 branched: now in %s \xe2\x94\x80", out);
-            resume(a, out);
-        }
-        free(out);
+        (void)snprintf(a->branch_sess, sizeof a->branch_sess, "%.*s", (int)strcspn(space + 1, ","), space + 1);
     }
     free(id);
+    if (strcmp(a->branch_sess, a->conversation) == 0) {
+        notice(a, DIM, "already on %s", a->branch_sess);
+        return;
+    }
+    pic_branch_settings_get(&bs);
+    if (bs.skip_prompt) {
+        tree_go(a, 0, NULL);
+    } else {
+        summary_open(a);
+    }
 }
 
 static void trust_open(app *a) {
@@ -2568,6 +2620,10 @@ static void ov_enter(app *a) {
         } else if (strcmp(id, "hideThinking") == 0) {
             a->hide_thinking = !a->hide_thinking;
             (void)pic_setting_set("hideThinking", a->hide_thinking ? "true" : "false");
+        } else if (strcmp(id, "autocompact") == 0) { /* Pi's compaction.enabled */
+            pic_compaction_settings cs;
+            pic_compaction_settings_get(a->model, &cs);
+            (void)pic_setting_set_json("compaction", "$.enabled", cs.enabled ? "false" : "true");
         } else if (strcmp(id, "scopedModels") == 0) {
             scoped_open(a);
             return;
@@ -2586,6 +2642,15 @@ static void ov_enter(app *a) {
         break;
     case OV_TREE:
         tree_enter(a);
+        break;
+    case OV_SUMMARY:
+        ov_free(a);
+        if (strcmp(id, "custom") == 0) {
+            a->branch_custom = 1;
+            notice(a, DIM, "Custom summarization instructions: type them and press enter (esc goes back)");
+        } else {
+            tree_go(a, strcmp(id, "summarize") == 0, NULL);
+        }
         break;
     case OV_TRUST:
         ov_free(a);
@@ -2652,6 +2717,11 @@ static void overlay_key(app *a, const tui_key *k) {
         break;
     case TUI_KEY_ESC:
     case TUI_KEY_CTRL_C:
+        if (a->ov == OV_SUMMARY) { /* Pi: back to the tree */
+            ov_free(a);
+            tree_open(a, a->branch_at);
+            break;
+        }
         ov_free(a);
         break;
     case TUI_KEY_BACKSPACE:
@@ -3308,7 +3378,7 @@ static void command(app *a, char *line) {
             }
         }
     } else if (strcmp(line, "/tree") == 0) {
-        tree_open(a);
+        tree_open(a, NULL);
     } else if (strcmp(line, "/share") == 0) {
         share_confirm(a);
     } else if (strcmp(line, "/session") == 0) {
@@ -3336,6 +3406,11 @@ static void command(app *a, char *line) {
  * Pi's steer (Enter) or follow_up; /commands wait for it to end (they need the
  * journal it holds), as does everything when it takes no commands. */
 static void submit_mode(app *a, char *msg, int follow, const tui_attachment *images, size_t nimages) {
+    if (a->branch_custom) { /* the custom prompt for a branch summary */
+        a->branch_custom = 0;
+        tree_go(a, 1, msg);
+        return;
+    }
     if (run_bang(a, msg)) {
         return;
     }
@@ -3632,6 +3707,11 @@ static void on_key(app *a, tui_key *k) {
     }
     if (a->ov) {
         overlay_key(a, k);
+        return;
+    }
+    if (a->branch_custom && k->kind == TUI_KEY_ESC) { /* Pi: back to "Summarize branch?" */
+        a->branch_custom = 0;
+        summary_open(a);
         return;
     }
     if (a->mp_open) {

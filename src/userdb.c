@@ -295,6 +295,26 @@ int pic_setting_set(const char *key, const char *value) {
     return rc;
 }
 
+int pic_setting_set_json(const char *key, const char *path, const char *json) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    if (db && sqlite3_prepare_v2(db,
+                                 "INSERT INTO picu_setting(key, value, updated_ms) VALUES(?1, json_set('{}', ?2, json(?3)), ?4)"
+                                 " ON CONFLICT(key) DO UPDATE SET value = json_set(CASE WHEN json_valid(value)"
+                                 " AND json_type(value) = 'object' THEN value ELSE '{}' END, ?2, json(?3)),"
+                                 " updated_ms = excluded.updated_ms",
+                                 -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 3, json, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 4, now_ms());
+        rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
 int pic_settings_each(int (*fn)(void *ctx, const char *key, const char *value), void *ctx) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;
