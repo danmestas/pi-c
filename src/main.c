@@ -1,4 +1,5 @@
 /* pic command line: ask for work, run it durably, inspect the journal. */
+#include <ctype.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdint.h>
@@ -312,6 +313,12 @@ static void print_usage(FILE *out) {
           "           a new session, or -c to continue the latest, --session to continue that one;\n"
           "           --image attaches an image file (png, jpeg, gif, webp) after the text\n"
           "           the journal defaults to WORKSPACE/.pic/journal.sqlite\n"
+          "       pic [options] -p [TEXT] [@FILE]... [TEXT]...   Pi's print mode: run one prompt and print the answer;\n"
+          "           --print too; piped stdin comes first in the prompt, then the @files (text as <file name=\"PATH\">,\n"
+          "           images attached), then the first TEXT; each further TEXT continues the conversation;\n"
+          "           -- ends the options (what follows is TEXT and @FILE, even with a leading - or @)\n"
+          "       options: --system-prompt TEXT|FILE replaces the system prompt; --append-system-prompt TEXT|FILE adds to it\n"
+          "           (repeat it), as ~/.pic/SYSTEM.md and APPEND_SYSTEM.md do, and the trusted workspace's .pic/ ones\n"
           "       pic [options] [tui [-c | --session ID]]   the terminal interface (plain pic in a terminal);\n"
           "           -c continues the latest conversation (the first in pic sessions), --session that one\n"
           "       pic [options] chat [-c | --session ID]   a plain line prompt for one conversation\n"
@@ -824,6 +831,178 @@ done:
     return rc;
 }
 
+/* -p / --print, Pi's print mode: the messages and @files from the command
+ * line, then run them as ask does. */
+static int print_mode;
+static char *print_messages[256];
+static size_t print_nmessages;
+static char *print_files[256];
+static size_t print_nfiles;
+
+static int print_add(char **list, size_t *n, char *arg) {
+    if (*n >= 256) {
+        fputs("pic: too many arguments\n", stderr);
+        return -1;
+    }
+    list[(*n)++] = arg;
+    return 0;
+}
+
+/* Piped stdin, trimmed as Pi's readPipedStdin does; NULL when stdin is a
+ * terminal or holds only whitespace. */
+static char *read_piped_stdin(void) {
+    size_t len = 0, cap = 4096, start = 0;
+    char *buf = malloc(cap);
+    if (!buf || isatty(STDIN_FILENO)) {
+        free(buf);
+        return NULL;
+    }
+    for (;;) {
+        ssize_t n;
+        if (len + 1 >= cap) {
+            char *bigger = realloc(buf, cap * 2);
+            if (!bigger) {
+                free(buf);
+                return NULL;
+            }
+            buf = bigger;
+            cap *= 2;
+        }
+        n = read(STDIN_FILENO, buf + len, cap - len - 1);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        len += (size_t)n;
+    }
+    while (len > 0 && isspace((unsigned char)buf[len - 1])) {
+        len--;
+    }
+    while (start < len && isspace((unsigned char)buf[start])) {
+        start++;
+    }
+    if (start == len) {
+        free(buf);
+        return NULL;
+    }
+    memmove(buf, buf + start, len - start);
+    buf[len - start] = '\0';
+    return buf;
+}
+
+static int grow_text(char **buf, size_t *len, size_t *cap, const char *s, size_t n) {
+    if (*len + n + 1 > *cap) {
+        size_t c = *cap ? *cap : 4096;
+        char *p;
+        while (c < *len + n + 1) {
+            c *= 2;
+        }
+        if (!(p = realloc(*buf, c))) {
+            return -1;
+        }
+        *buf = p;
+        *cap = c;
+    }
+    memcpy(*buf + *len, s, n);
+    *len += n;
+    (*buf)[*len] = '\0';
+    return 0;
+}
+
+/* Pi's processFileArguments: each file as <file name="PATH">, its text
+ * between newlines, or for an image the empty tag and the image attached.
+ * Empty files are skipped; a file that cannot be read ends the run. */
+static int attach_files(const char *workspace, char **text, size_t *len, size_t *cap, pic_image *images, char **bytes,
+                        size_t *nimages) {
+    char real[PATH_MAX];
+    const char *base = realpath(workspace, real) ? real : workspace;
+    for (size_t k = 0; k < print_nfiles; k++) {
+        const char *arg = print_files[k], *home = getenv("HOME");
+        char path[PATH_MAX], *data;
+        size_t n = 0;
+        int ok;
+        if (arg[0] == '/') {
+            ok = snprintf(path, sizeof path, "%s", arg) < (int)sizeof path;
+        } else if (arg[0] == '~' && (arg[1] == '/' || !arg[1]) && home) {
+            ok = snprintf(path, sizeof path, "%s%s", home, arg + 1) < (int)sizeof path;
+        } else {
+            ok = snprintf(path, sizeof path, "%s/%s", base, arg) < (int)sizeof path;
+        }
+        if (!ok) {
+            fprintf(stderr, "pic: Error: File not found: %s\n", arg);
+            return -1;
+        }
+        if (!(data = pic_input_read(path, 256u << 20, 0, &n, NULL))) {
+            if (errno == ENOENT) {
+                fprintf(stderr, "pic: Error: File not found: %s\n", path);
+            } else {
+                fprintf(stderr, "pic: Error: Could not read file %s: %s\n", path, strerror(errno));
+            }
+            return -1;
+        }
+        if (n == 0) {
+            free(data);
+            continue;
+        }
+        if (pic_image_sniff((const unsigned char *)data, n)) {
+            bytes[*nimages] = data;
+            images[*nimages].data = (const unsigned char *)data;
+            images[*nimages].len = n;
+            images[*nimages].mime = NULL;
+            (*nimages)++;
+            ok = grow_text(text, len, cap, "<file name=\"", 12) == 0 && grow_text(text, len, cap, path, strlen(path)) == 0 &&
+                 grow_text(text, len, cap, "\"></file>\n", 10) == 0;
+        } else {
+            const char *body = n >= 3 && memcmp(data, "\xEF\xBB\xBF", 3) == 0 ? data + 3 : data;
+            ok = grow_text(text, len, cap, "<file name=\"", 12) == 0 && grow_text(text, len, cap, path, strlen(path)) == 0 &&
+                 grow_text(text, len, cap, "\">\n", 3) == 0 && grow_text(text, len, cap, body, strlen(body)) == 0 &&
+                 grow_text(text, len, cap, "\n</file>\n", 9) == 0;
+            free(data);
+        }
+        if (!ok) {
+            fputs("pic: out of memory\n", stderr);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* pic -p: stdin, the @files and the first message make one prompt, joined as
+ * Pi's buildInitialMessage joins them (no separator); each further message
+ * continues the conversation. Nothing to send is not an error, as in Pi. */
+static int print_command(pic_store *s, const char *workspace, const char *model, int exec_seconds) {
+    pic_image images[256];
+    char *bytes[256], *text = NULL, *stdin_text = commands ? NULL : read_piped_stdin();
+    size_t len = 0, cap = 0, nimages = 0, first = 0;
+    int rc = 0;
+    memset(images, 0, sizeof images);
+    memset(bytes, 0, sizeof bytes);
+    if (stdin_text && grow_text(&text, &len, &cap, stdin_text, strlen(stdin_text)) != 0) {
+        rc = -1;
+    }
+    free(stdin_text);
+    if (rc == 0 && attach_files(workspace, &text, &len, &cap, images, bytes, &nimages) != 0) {
+        rc = 125; /* already reported on stderr: exit 1 without the journal's message */
+    }
+    if (rc == 0 && print_nmessages > 0) {
+        first = 1;
+        rc = grow_text(&text, &len, &cap, print_messages[0], strlen(print_messages[0]));
+    }
+    if (rc == 0 && text) {
+        rc = ask(s, workspace, model, NULL, exec_seconds, NULL, text, images, nimages);
+    }
+    for (size_t k = first; rc == 0 && k < print_nmessages; k++) {
+        rc = ask(s, workspace, model, NULL, exec_seconds, "latest", print_messages[k], NULL, 0);
+    }
+    for (size_t k = 0; k < nimages; k++) {
+        free(bytes[k]);
+    }
+    free(text);
+    return rc;
+}
+
 /* Whether CMD ("/name") names a prompt template, or ("/skill:name") a skill. */
 static int is_template(const char *workspace, const char *cmd) {
     pic_prompts p;
@@ -1179,7 +1358,10 @@ int main(int argc, char **argv) {
     int exec_seconds = 600;
     struct stat st;
     pic_store s;
-    int i = 1, rc = 0;
+    int i = 1, rc = 0, dashdash = 0;
+    const char *system_replace = NULL, *system_append[PIC_SYSTEM_APPEND_MAX];
+    size_t system_nappend = 0;
+    char *print_argv[] = {"ask", NULL};
     const char *tools_opt = NULL, *exclude_opt = NULL;
     int no_tools_opt = 0, no_builtin_opt = 0;
     /* A reader that goes away (a closed pipe) does not stop a run. */
@@ -1209,7 +1391,24 @@ int main(int argc, char **argv) {
         }
         i++;
     }
-    while (i + 1 < argc && (strncmp(argv[i], "--", 2) == 0 || tool_option(argv[i]))) {
+    while (i < argc && (strcmp(argv[i], "-p") == 0 || strncmp(argv[i], "--", 2) == 0 || tool_option(argv[i]) || tool_switch(argv[i])) &&
+           (i + 1 < argc || strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--print") == 0 || strcmp(argv[i], "--") == 0 ||
+            tool_switch(argv[i]))) {
+        if (strcmp(argv[i], "--") == 0) { /* what follows is messages and files, whatever it looks like */
+            i++;
+            dashdash = 1;
+            break;
+        }
+        if (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--print") == 0) { /* Pi: a message may follow */
+            print_mode = 1;
+            i++;
+            if (i < argc && argv[i][0] != '@' && (argv[i][0] != '-' || strncmp(argv[i], "---", 3) == 0)) {
+                if (print_add(print_messages, &print_nmessages, argv[i++]) != 0) {
+                    return 2;
+                }
+            }
+            continue;
+        }
         if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 || strcmp(argv[i], "--commands") == 0) {
             *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &commands) = 1;
             i++;
@@ -1261,6 +1460,14 @@ int main(int argc, char **argv) {
             lapse_seconds_opt = argv[i + 1];
         } else if (strcmp(argv[i], "--lapse-floor") == 0) {
             lapse_floor_opt = argv[i + 1];
+        } else if (strcmp(argv[i], "--system-prompt") == 0) {
+            system_replace = argv[i + 1];
+        } else if (strcmp(argv[i], "--append-system-prompt") == 0) {
+            if (system_nappend >= PIC_SYSTEM_APPEND_MAX) {
+                fputs("pic: too many --append-system-prompt\n", stderr);
+                return 2;
+            }
+            system_append[system_nappend++] = argv[i + 1];
         } else if (strcmp(argv[i], "--tui-mode") == 0) {
             if (strcmp(argv[i + 1], "regular") != 0 && strcmp(argv[i + 1], "fullscreen") != 0) {
                 fprintf(stderr, "pic: Invalid TUI mode \"%s\". Valid values: regular, fullscreen\n", argv[i + 1]);
@@ -1282,10 +1489,30 @@ int main(int argc, char **argv) {
     }
     /* A leftover option (an unknown one, or one missing its value) is an error
      * before anything is opened: a typo must not create a journal here. */
-    if (i < argc && argv[i][0] == '-') {
+    if (print_mode) { /* the rest are messages and @files (and the output flags), in any order */
+        for (; i < argc; i++) {
+            if (!dashdash && (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0)) {
+                *(argv[i][2] == 'j' ? &json_events : &force_stream) = 1;
+            } else if (!dashdash && argv[i][0] == '-' && argv[i][1]) {
+                fprintf(stderr, "pic: unknown option %s\n", argv[i]);
+                return usage();
+            } else if (print_add(argv[i][0] == '@' ? print_files : print_messages, argv[i][0] == '@' ? &print_nfiles : &print_nmessages,
+                                 argv[i][0] == '@' ? argv[i] + 1 : argv[i]) != 0) {
+                return 2;
+            }
+        }
+        if (commands) {
+            fputs("pic: --commands takes Pi's command lines on stdin for ask or run, with --json\n", stderr);
+            return usage();
+        }
+        argv = print_argv; /* from here on it is the ask command */
+        argc = 1;
+        i = 0;
+    } else if (i < argc && argv[i][0] == '-') {
         fprintf(stderr, "pic: unknown option %s\n", argv[i]);
         return usage();
     }
+    pic_system_prompt_args(system_replace, system_append, system_nappend);
     if (bench_options() != 0) {
         return 2;
     }
@@ -1445,7 +1672,13 @@ int main(int argc, char **argv) {
         (void)pic_workspace_touch(ws, db);
         pic_proc_scope(ws, NULL);
     }
-    if (strcmp(argv[i], "ask") == 0) {
+    if (print_mode) {
+        rc = print_command(&s, workspace, model, exec_seconds);
+        if (rc == 125) { /* the message is out already */
+            pic_close(&s);
+            return 1;
+        }
+    } else if (strcmp(argv[i], "ask") == 0) {
         rc = ask_command(&s, workspace, model, exec_seconds, argc - i - 1, argv + i + 1);
         if (rc == 2) {
             pic_close(&s);
