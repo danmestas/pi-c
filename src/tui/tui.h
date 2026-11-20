@@ -16,6 +16,7 @@ typedef struct {
     long context_window;   /* -1: the model's */
     const char *resume;    /* NULL: a new conversation; "latest" or an id */
     const char *tui_mode;  /* --tui-mode: "fullscreen" or "regular"; NULL: the tuiMode setting */
+    const char *theme;     /* --theme: a theme name or "light/dark", for this run; NULL: the theme setting */
     /* Options every child request takes too, as Pi applies them to the whole session. */
     const char *system_replace;       /* --system-prompt; NULL: none */
     const char *const *system_append; /* --append-system-prompt arguments */

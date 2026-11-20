@@ -5,47 +5,24 @@
 
 #include "view.h"
 
-#define DIM "\x1b[2m"
+#include "theme.h"
+
 #define BOLD "\x1b[1m"
-#define GREEN "\x1b[32m"
-#define RED "\x1b[31m"
-#define YELLOW "\x1b[33m"
 #define RESET "\x1b[0m"
-
-static int theme_light(void) {
-    const char *v = getenv("COLORFGBG"), *semi = v ? strrchr(v, ';') : NULL;
-    return semi && (strcmp(semi + 1, "7") == 0 || strcmp(semi + 1, "15") == 0);
-}
-
-static int truecolor(void) {
-    const char *c = getenv("COLORTERM");
-    return c && (strstr(c, "truecolor") || strstr(c, "24bit"));
-}
-
-/* dark: Pi dark.json; light: light.json. */
-static const char *theme_pick(const char *dark_true, const char *dark_256, const char *light_true, const char *light_256) {
-    if (theme_light()) {
-        return truecolor() ? light_true : light_256;
-    }
-    return truecolor() ? dark_true : dark_256;
-}
-
-const char *tui_color_user_bg(void) {
-    return theme_pick("\x1b[48;2;33;59;73m", "\x1b[48;5;237m", "\x1b[48;2;223;231;236m", "\x1b[48;5;254m");
-}
-
-const char *tui_color_user_fg(void) {
-    return theme_pick("\x1b[38;2;222;224;225m", "\x1b[38;5;188m", "\x1b[38;2;59;63;65m", "\x1b[38;5;238m");
-}
-
-const char *tui_color_border(void) {
-    return theme_pick("\x1b[38;2;95;168;204m", "\x1b[38;5;74m", "\x1b[38;2;61;142;179m", "\x1b[38;5;67m");
-}
+/* Pi's theme tokens (theme.h) where the colours used to be hard-coded. */
+#define DIM tui_fg(TUI_T_DIM)
+#define GREEN tui_fg(TUI_T_SUCCESS)
+#define RED tui_fg(TUI_T_ERROR)
+#define YELLOW tui_fg(TUI_T_WARNING)
 
 int tui_border_line(const char *status_sgr, const char *status, size_t cols, tui_lines *out) {
+    return tui_border_line_in(tui_fg(TUI_T_BORDER), status_sgr, status, cols, out);
+}
+
+int tui_border_line_in(const char *color_sgr, const char *status_sgr, const char *status, size_t cols, tui_lines *out) {
     size_t cap = cols * 3 + (status ? strlen(status) : 0) + 64, n = 0, sw = 0, fit = 0;
     char *b = malloc(cap);
-    const char *bc = tui_color_border();
+    const char *bc = color_sgr;
     int rc;
     if (!b) {
         return -1;
@@ -242,7 +219,7 @@ static int add_wrapped(tui_lines *out, const char *style, const char *s, size_t 
 static int body_lines(const tui_tool *t, size_t cols, tui_lines *body) {
     int is_diff = t->diff && *t->diff && !(t->state == TUI_TOOL_ERROR && t->output);
     const char *s = is_diff ? t->diff : t->output;
-    const char *plain_style = t->state == TUI_TOOL_ERROR ? RED : DIM;
+    const char *plain_style = t->state == TUI_TOOL_ERROR ? tui_fg(TUI_T_ERROR) : tui_fg(TUI_T_TOOL_OUTPUT);
     if (!s) {
         return 0;
     }
@@ -261,7 +238,7 @@ static int body_lines(const tui_tool *t, size_t cols, tui_lines *body) {
                 k++;
             }
             if (is_diff) {
-                style = s[0] == '-' ? RED : s[0] == '+' ? GREEN : DIM;
+                style = s[0] == '-' ? tui_fg(TUI_T_TOOL_DIFF_REMOVED) : s[0] == '+' ? tui_fg(TUI_T_TOOL_DIFF_ADDED) : tui_fg(TUI_T_TOOL_DIFF_CONTEXT);
             }
             if (add_wrapped(body, style, s, k, cols, "  ") != 0) {
                 return -1;
@@ -380,7 +357,7 @@ static char *clean_output(const char *s) {
 }
 
 int tui_bash_lines(const tui_bash *b, int expanded, size_t cols, tui_lines *out) {
-    const char *color = b->no_context ? DIM : GREEN;
+    const char *color = b->no_context ? DIM : tui_fg(TUI_T_BASH_MODE);
     char *text = clean_output(b->output ? b->output : ""), *first;
     size_t len, nl = 0, avail, shown, hidden, rows_from = 0;
     str rule = {NULL, 0, 0}, head = {NULL, 0, 0}, status = {NULL, 0, 0};
@@ -446,19 +423,23 @@ int tui_bash_lines(const tui_bash *b, int expanded, size_t cols, tui_lines *out)
         }
     }
     if (b->state == TUI_BASH_RUNNING) {
-        rc |= tui_lines_add(out, DIM "Running... (esc to cancel)" RESET, strlen(DIM "Running... (esc to cancel)" RESET));
+        char line[96];
+        (void)snprintf(line, sizeof line, "%sRunning... (esc to cancel)" RESET, DIM);
+        rc |= tui_lines_add(out, line, strlen(line));
     } else {
         char line[96];
         if (hidden) {
-            (void)snprintf(line, sizeof line, DIM "... %zu more lines (ctrl+o to expand)" RESET, hidden);
+            (void)snprintf(line, sizeof line, "%s... %zu more lines (ctrl+o to expand)" RESET, DIM, hidden);
             rc |= tui_lines_add(out, line, strlen(line));
         } else if (expanded && avail > BASH_USER_PREVIEW) {
-            rc |= tui_lines_add(out, DIM "(ctrl+o to collapse)" RESET, strlen(DIM "(ctrl+o to collapse)" RESET));
+            (void)snprintf(line, sizeof line, "%s(ctrl+o to collapse)" RESET, DIM);
+            rc |= tui_lines_add(out, line, strlen(line));
         }
         if (b->state == TUI_BASH_CANCELLED) {
-            rc |= tui_lines_add(out, YELLOW "(cancelled)" RESET, strlen(YELLOW "(cancelled)" RESET));
+            (void)snprintf(line, sizeof line, "%s(cancelled)" RESET, YELLOW);
+            rc |= tui_lines_add(out, line, strlen(line));
         } else if (b->exit_code != 0) {
-            (void)snprintf(line, sizeof line, RED "(exit %d)" RESET, b->exit_code);
+            (void)snprintf(line, sizeof line, "%s(exit %d)" RESET, RED, b->exit_code);
             rc |= tui_lines_add(out, line, strlen(line));
         }
     }
@@ -534,7 +515,10 @@ void tui_startup_hints(char *out, size_t cap) {
     size_t n = 0;
     out[0] = '\0';
     for (size_t i = 0; i < sizeof hints / sizeof hints[0] && n < cap; i++) {
-        n += (size_t)snprintf(out + n, cap - n, "%s" DIM "%s" RESET " %s", i ? DIM " \xc2\xb7 " RESET : "", hints[i][0], hints[i][1]);
+        if (i) {
+            n += (size_t)snprintf(out + n, cap - n, "%s \xc2\xb7 " RESET, DIM);
+        }
+        n += (size_t)snprintf(out + n, cap - n, "%s%s" RESET " %s", DIM, hints[i][0], hints[i][1]);
     }
 }
 
@@ -562,7 +546,7 @@ int tui_loaded_section(const char *name, const char *const *items, size_t n, int
     }
     {
         char head[160];
-        (void)snprintf(head, sizeof head, BOLD YELLOW "[%s]" RESET, name);
+        (void)snprintf(head, sizeof head, BOLD "%s[%s]" RESET, tui_fg(TUI_T_MD_HEADING), name);
         rc |= tui_lines_add(out, head, strlen(head));
     }
     rc |= add_wrapped(&w, DIM, line.buf, line.len, cols, "") != 0;
@@ -695,7 +679,8 @@ void tui_footer_stats(const tui_footer *f, size_t cols, char *out, size_t cap) {
             (void)str_add(&line, pct, fit);
             room -= tui_width(pct, fit);
             if (hot) {
-                (void)str_add(&line, RESET DIM, strlen(RESET DIM));
+                (void)str_add(&line, RESET, strlen(RESET));
+                (void)str_add(&line, DIM, strlen(DIM));
             }
             if (fit == strlen(pct)) {
                 fit = tui_fit(tail, strlen(tail), room);

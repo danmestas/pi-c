@@ -8,6 +8,7 @@
  * style (a heading's, a quote's, the user-message background) survives them.
  * The spacing rules, markers and table layout follow Pi's markdown.ts. */
 #include "tui/markdown.h"
+#include "tui/theme.h"
 #include "tui/highlight.h"
 #include "tui/view.h"
 
@@ -18,9 +19,7 @@
 
 #define ESC "\x1b"
 #define RESET ESC "[0m"
-#define DIM ESC "[2m"
 #define BOLD ESC "[1m"
-#define CYAN ESC "[36m"
 #define MAX_COLS 32
 #define MAX_DEPTH 12
 
@@ -78,10 +77,11 @@ static void st_emit(sb *o, const char *base, istate s) {
         sb_puts(o, ESC "[9m");
     }
     if (s.link) {
-        sb_puts(o, ESC "[34m" ESC "[4m");
+        sb_puts(o, tui_fg(TUI_T_MD_LINK));
+        sb_puts(o, ESC "[4m");
     }
     if (s.code) {
-        sb_puts(o, CYAN);
+        sb_puts(o, tui_fg(TUI_T_MD_CODE));
     }
 }
 
@@ -247,7 +247,8 @@ static void emit_link(sb *o, const char *txt, size_t tn, const char *url, size_t
         const char *cmp = strncmp(clean, "mailto:", 7) == 0 ? clean + 7 : clean;
         same = (tn == cn && memcmp(txt, clean, cn) == 0) || (tn == strlen(cmp) && memcmp(txt, cmp, tn) == 0);
         if (!same && cn > 0) {
-            sb_puts(o, DIM " (");
+            sb_puts(o, tui_fg(TUI_T_MD_LINK_URL));
+            sb_puts(o, " (");
             sb_add(o, clean, cn);
             sb_puts(o, ")");
             st_emit(o, base, st);
@@ -823,7 +824,7 @@ static int render_heading(span l, size_t w, const tui_md_opts *c, const char *ba
     char style[320];
     sb o = {0};
     istate st = {0};
-    (void)snprintf(style, sizeof style, "%s%s%s" ESC "[33m", base, h == 1 ? ESC "[1m" ESC "[4m" : ESC "[1m", "");
+    (void)snprintf(style, sizeof style, "%s%s%s", base, h == 1 ? ESC "[1m" ESC "[4m" : ESC "[1m", tui_fg(TUI_T_MD_HEADING));
     while (e > at && l.p[e - 1] == ' ') {
         e--;
     }
@@ -882,7 +883,8 @@ static int render_code(const span *L, size_t a, size_t b, size_t w, tui_lines *o
             last--;
         }
     }
-    sb_puts(&h, DIM "```");
+    sb_puts(&h, tui_fg(TUI_T_MD_CODE_BLOCK_BORDER));
+    sb_puts(&h, "```");
     sb_add(&h, L[a].p + lang_s, lang_e - lang_s);
     sb_puts(&h, RESET);
     rc |= add_text(out, &h, w) != 0;
@@ -898,13 +900,15 @@ static int render_code(const span *L, size_t a, size_t b, size_t w, tui_lines *o
             sb body = {0};
             char *hl = NULL;
             size_t hn = 0, s = 0;
+            tui_hl_theme hlt;
+            tui_hl_theme_current(&hlt);
             for (size_t i = first; i < last; i++) {
                 if (i > first) {
                     sb_puts(&body, "\n");
                 }
                 sb_add(&body, L[i].p, L[i].n);
             }
-            if (body.err || tui_highlight(lang, body.p ? body.p : "", body.n, &tui_hl_theme_dark, &hl, &hn) != 0) {
+            if (body.err || tui_highlight(lang, body.p ? body.p : "", body.n, &hlt, &hl, &hn) != 0) {
                 free(body.p);
                 free(lang);
                 return -1;
@@ -929,13 +933,19 @@ static int render_code(const span *L, size_t a, size_t b, size_t w, tui_lines *o
     }
     for (size_t i = first; i < last; i++) {
         sb t = {0};
-        sb_puts(&t, "  " CYAN);
+        sb_puts(&t, "  ");
+        sb_puts(&t, tui_fg(TUI_T_MD_CODE_BLOCK));
         sb_add(&t, L[i].p, L[i].n);
         sb_puts(&t, RESET);
         rc |= add_text(out, &t, w) != 0;
         free(t.p);
     }
-    return (rc | (tui_lines_add(out, DIM "```" RESET, strlen(DIM "```" RESET)) != 0)) ? -1 : 0;
+    {
+        char fence[64];
+        (void)snprintf(fence, sizeof fence, "%s```" RESET, tui_fg(TUI_T_MD_CODE_BLOCK_BORDER));
+        rc |= tui_lines_add(out, fence, strlen(fence)) != 0;
+    }
+    return rc ? -1 : 0;
 }
 
 static int render_quote(const span *L, size_t a, size_t b, size_t w, const tui_md_opts *c, const char *base, int depth,
@@ -959,7 +969,7 @@ static int render_quote(const span *L, size_t a, size_t b, size_t w, const tui_m
             in[i - a] = L[i];
         }
     }
-    (void)snprintf(qbase, sizeof qbase, "%s" DIM ESC "[3m", base);
+    (void)snprintf(qbase, sizeof qbase, "%s%s" ESC "[3m", base, tui_fg(TUI_T_MD_QUOTE));
     if (w < 3) {
         rc = render_blocks(in, b - a, w, c, qbase, 0, depth + 1, out);
     } else {
@@ -969,7 +979,8 @@ static int render_quote(const span *L, size_t a, size_t b, size_t w, const tui_m
         }
         for (size_t i = 0; rc == 0 && i < tmp.n; i++) {
             sb l = {0};
-            sb_puts(&l, DIM "\xe2\x94\x82 " RESET);
+            sb_puts(&l, tui_fg(TUI_T_MD_QUOTE_BORDER));
+            sb_puts(&l, "\xe2\x94\x82 " RESET);
             sb_puts(&l, tmp.lines[i]);
             rc = l.err || tui_lines_add(out, l.p, l.n) != 0 ? -1 : 0;
             free(l.p);
@@ -1040,7 +1051,8 @@ static int render_list(const span *L, size_t a, size_t b, size_t w, const tui_md
         } else {
             (void)snprintf(marker_s, sizeof marker_s, "%c ", c->preserve ? it->m.mark : '-');
         }
-        (void)snprintf(prefix, sizeof prefix, "%*s%s%s", (int)(ind > 100 ? 100 : ind), "", marker_s, task);
+        (void)snprintf(prefix, sizeof prefix, "%*s" RESET "%s%s%s" RESET "%s%s", (int)(ind > 100 ? 100 : ind), "", base,
+                       tui_fg(TUI_T_MD_LIST_BULLET), marker_s, base, task);
         mw = tui_width(prefix, strlen(prefix));
         (void)snprintf(cont, sizeof cont, "%*s", (int)(mw > 120 ? 120 : mw), "");
         iw = w > mw ? w - mw : 1;
@@ -1298,7 +1310,7 @@ static int render_blocks(const span *L, size_t n, size_t w, const tui_md_opts *c
         case T_QUOTE: rc = render_quote(L, a, b, w, c, base, depth, out); break;
         case T_HR: {
             sb h = {0};
-            sb_puts(&h, DIM);
+            sb_puts(&h, tui_fg(TUI_T_MD_HR));
             for (size_t i = 0; i < (w < 80 ? w : 80); i++) {
                 sb_puts(&h, "\xe2\x94\x80");
             }
@@ -1436,9 +1448,11 @@ int tui_markdown_line(const char *line, size_t len, int *fence, size_t cols, con
     if (*fence) {
         if (fence_close(l, '`', 3) || fence_close(l, '~', 3)) {
             *fence = 0;
-            sb_puts(&t, DIM "```" RESET);
+            sb_puts(&t, tui_fg(TUI_T_MD_CODE_BLOCK_BORDER));
+            sb_puts(&t, "```" RESET);
         } else {
-            sb_puts(&t, "  " CYAN);
+            sb_puts(&t, "  ");
+            sb_puts(&t, tui_fg(TUI_T_MD_CODE_BLOCK));
             sb_add(&t, line, len);
             sb_puts(&t, RESET);
         }
@@ -1452,7 +1466,8 @@ int tui_markdown_line(const char *line, size_t len, int *fence, size_t cols, con
         while (s < len && line[s] == ' ') {
             s++;
         }
-        sb_puts(&t, DIM "```");
+        sb_puts(&t, tui_fg(TUI_T_MD_CODE_BLOCK_BORDER));
+        sb_puts(&t, "```");
         sb_add(&t, line + s, len - s);
         sb_puts(&t, RESET);
         rc = add_text(out, &t, cols);
@@ -1463,10 +1478,10 @@ int tui_markdown_line(const char *line, size_t len, int *fence, size_t cols, con
 }
 
 int tui_user_message_lines(const char *text, size_t cols, int links, tui_lines *out) {
-    const char *bg = tui_color_user_bg();
-    char base[64];
+    const char *bg = tui_bg(TUI_T_USER_MESSAGE_BG);
+    char base[96];
     tui_md_opts o = {base, links, 1};
-    (void)snprintf(base, sizeof base, "%s%s", bg, tui_color_user_fg());
+    (void)snprintf(base, sizeof base, "%s%s", bg, tui_fg(TUI_T_USER_MESSAGE_TEXT));
     tui_lines tmp = {NULL, 0, 0};
     size_t inner = cols > 2 ? cols - 2 : 1;
     int rc = tui_markdown(text, strlen(text), inner, &o, &tmp);

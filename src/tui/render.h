@@ -68,6 +68,8 @@ int tui_render_draw_split(tui_render *r, const char *const *lines, size_t n, siz
  * draw: by lines (negative: up), a page (dir -1 PageUp, 1 PageDown; Pi's
  * height less 4 lines), or to the start (end 0) or the end (end 1, which
  * follows again). 1 when the view moved. */
+/* Names KEYS (as keybindings write them) in the "Jump to latest message" hint. */
+void tui_render_jump_key(const char *keys);
 int tui_render_scroll(tui_render *r, long lines);
 int tui_render_page(tui_render *r, int dir);
 int tui_render_edge(tui_render *r, int end);

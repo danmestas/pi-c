@@ -4,6 +4,7 @@
 #include "tui/width.h"
 
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -22,6 +23,7 @@ struct tui_keys {
     int stale; /* consecutive flushes that found the same incomplete input */
     char *paste; /* paste content so far */
     size_t paste_n, paste_cap;
+    unsigned char alt[16]; /* bit per ASCII character: Alt+it is a key (tui_keys_alt_letters) */
 };
 
 tui_keys *tui_keys_new(void)
@@ -79,9 +81,27 @@ static tui_key *push(tui_keys *k, tui_key_kind kind)
     return e;
 }
 
-static void emit(tui_keys *k, tui_key_kind kind)
+/* A key with the name Pi gives it: modifiers (TUI_MOD_*) and the base key. */
+static void key(tui_keys *k, tui_key_kind kind, unsigned mods, const char *base)
 {
-    (void)push(k, kind);
+    tui_key *e = push(k, kind);
+    if (e) {
+        e->mods = mods;
+        (void)snprintf(e->base, sizeof e->base, "%s", base);
+    }
+}
+
+void tui_keys_alt_letters(tui_keys *k, const char *letters)
+{
+    memset(k->alt, 0, sizeof k->alt);
+    for (; letters && *letters; letters++)
+        if ((unsigned char)*letters < 128)
+            k->alt[(unsigned char)*letters >> 3] |= (unsigned char)(1u << ((unsigned char)*letters & 7));
+}
+
+static int alt_letter(const tui_keys *k, unsigned char c)
+{
+    return c < 128 && (k->alt[c >> 3] & (1u << (c & 7)));
 }
 
 /* Up to three numeric parameters of a CSI, split on ';' (a ':' sub-parameter
@@ -104,10 +124,37 @@ static void csi_params(const char *p, size_t n, long v[3])
     }
 }
 
-/* Modifier parameter m (1 + shift 1, alt 2, ctrl 4): is alt or ctrl held? */
+/* Modifier parameter m (1 + shift 1, alt 2, ctrl 4, super 8): is alt or ctrl held? */
 static int mod_word(long m)
 {
     return m > 1 && ((m - 1) & 6) != 0;
+}
+
+/* The modifier bits of parameter m. */
+static unsigned mods_of(long m)
+{
+    return m > 1 ? (unsigned)(m - 1) & 15u : 0;
+}
+
+/* The base key Pi names a Kitty / modifyOtherKeys code point; "" for one it has no name for. */
+static const char *code_base(long code, char buf[2])
+{
+    switch (code) {
+    case 9: return "tab";
+    case 13: return "enter";
+    case 27: return "escape";
+    case 32: return "space";
+    case 127: return "backspace";
+    default: break;
+    }
+    if (code >= 'A' && code <= 'Z')
+        code += 'a' - 'A';
+    if (code > 32 && code < 127) {
+        buf[0] = (char)code;
+        buf[1] = '\0';
+        return buf;
+    }
+    return "";
 }
 
 /* An SGR mouse report: CSI < b ; x ; y M (press, drag, wheel) or m (release).
@@ -131,56 +178,76 @@ static void on_mouse(tui_keys *k, long v[3], char fin)
     }
 }
 
+/* A code-point key (Kitty CSI code;mod u, xterm CSI 27;mod;code ~). */
+static void on_code_key(tui_keys *k, long code, long m)
+{
+    char buf[2];
+    unsigned mods = mods_of(m);
+    const char *base = code_base(code, buf);
+    int alt = (mods & TUI_MOD_ALT) != 0;
+    tui_key_kind kind = TUI_KEY_OTHER;
+    if (!*base)
+        return;
+    if (code == 13)
+        kind = mods && alt ? TUI_KEY_ALT_ENTER : mods ? TUI_KEY_NEWLINE : TUI_KEY_ENTER;
+    else if (code == 45 && m == 5)
+        kind = TUI_KEY_UNDO;
+    else if ((code == 118 || code == 86) && m == 5)
+        kind = TUI_KEY_CTRL_V;
+    else if (code == 93 && m == 5)
+        kind = TUI_KEY_JUMP;
+    else if (code == 93 && m == 7)
+        kind = TUI_KEY_JUMP_BACK;
+    else if ((code == 112 || code == 80) && m == 6)
+        kind = TUI_KEY_CTRL_P_BACK;
+    key(k, kind, mods, base);
+}
+
 static void on_csi(tui_keys *k, const char *p, size_t n, char fin)
 {
     long v[3];
+    unsigned mods;
     csi_params(p, n, v);
     if (n > 0 && p[0] == '<') {
         if (fin == 'M' || fin == 'm')
             on_mouse(k, v, fin);
         return;
     }
+    mods = mods_of(v[1]);
     switch (fin) {
-    case 'A': emit(k, v[1] == 3 ? TUI_KEY_ALT_UP : TUI_KEY_UP); break;
-    case 'B': emit(k, TUI_KEY_DOWN); break;
-    case 'C': emit(k, mod_word(v[1]) ? TUI_KEY_WORD_RIGHT : TUI_KEY_RIGHT); break;
-    case 'D': emit(k, mod_word(v[1]) ? TUI_KEY_WORD_LEFT : TUI_KEY_LEFT); break;
-    case 'H': emit(k, v[1] == 5 ? TUI_KEY_CTRL_HOME : TUI_KEY_HOME); break;
-    case 'F': emit(k, v[1] == 5 ? TUI_KEY_CTRL_END : TUI_KEY_END); break;
-    case 'Z': emit(k, TUI_KEY_BACKTAB); break;
+    case 'A': key(k, v[1] == 3 ? TUI_KEY_ALT_UP : TUI_KEY_UP, mods, "up"); break;
+    case 'B': key(k, TUI_KEY_DOWN, mods, "down"); break;
+    case 'C': key(k, mod_word(v[1]) ? TUI_KEY_WORD_RIGHT : TUI_KEY_RIGHT, mods, "right"); break;
+    case 'D': key(k, mod_word(v[1]) ? TUI_KEY_WORD_LEFT : TUI_KEY_LEFT, mods, "left"); break;
+    case 'H': key(k, v[1] == 5 ? TUI_KEY_CTRL_HOME : TUI_KEY_HOME, mods, "home"); break;
+    case 'F': key(k, v[1] == 5 ? TUI_KEY_CTRL_END : TUI_KEY_END, mods, "end"); break;
+    case 'Z': key(k, TUI_KEY_BACKTAB, TUI_MOD_SHIFT, "tab"); break;
     case '~':
         switch (v[0]) {
-        case 1: case 7: emit(k, TUI_KEY_HOME); break;
-        case 4: case 8: emit(k, TUI_KEY_END); break;
-        case 3: emit(k, v[1] == 3 ? TUI_KEY_DELETE_WORD_FWD : TUI_KEY_DELETE); break;
-        case 5: emit(k, TUI_KEY_PAGEUP); break;
-        case 6: emit(k, TUI_KEY_PAGEDOWN); break;
-        case 200: k->in_paste = 1, k->paste_n = 0; break;
-        case 27: /* xterm modifyOtherKeys: CSI 27 ; mod ; code ~ */
-            if (v[2] == 13)
-                emit(k, v[1] > 1 && ((v[1] - 1) & 2) ? TUI_KEY_ALT_ENTER : v[1] > 1 ? TUI_KEY_NEWLINE : TUI_KEY_ENTER);
-            else if ((v[2] == 112 || v[2] == 80) && v[1] == 6)
-                emit(k, TUI_KEY_CTRL_P_BACK);
-            else if ((v[2] == 118 || v[2] == 86) && v[1] == 5)
-                emit(k, TUI_KEY_CTRL_V);
+        case 1: case 7: key(k, TUI_KEY_HOME, mods, "home"); break;
+        case 2: key(k, TUI_KEY_OTHER, mods, "insert"); break;
+        case 4: case 8: key(k, TUI_KEY_END, mods, "end"); break;
+        case 3: key(k, v[1] == 3 ? TUI_KEY_DELETE_WORD_FWD : TUI_KEY_DELETE, mods, "delete"); break;
+        case 5: key(k, TUI_KEY_PAGEUP, mods, "pageUp"); break;
+        case 6: key(k, TUI_KEY_PAGEDOWN, mods, "pageDown"); break;
+        case 11: case 12: case 13: case 14: case 15: {
+            char f[4] = {'f', (char)('0' + (v[0] - 10)), 0, 0};
+            key(k, TUI_KEY_OTHER, mods, f);
             break;
+        }
+        case 17: case 18: case 19: case 20: case 21: {
+            char f[4] = {'f', (char)('0' + (v[0] - 11)), 0, 0};
+            key(k, TUI_KEY_OTHER, mods, f);
+            break;
+        }
+        case 23: key(k, TUI_KEY_OTHER, mods, "f11"); break;
+        case 24: key(k, TUI_KEY_OTHER, mods, "f12"); break;
+        case 200: k->in_paste = 1, k->paste_n = 0; break;
+        case 27: on_code_key(k, v[2], v[1]); break; /* xterm modifyOtherKeys: CSI 27 ; mod ; code ~ */
         default: break; /* includes a stray 201~ */
         }
         break;
-    case 'u': /* kitty: CSI code ; mod u. Only Enter matters here; Shift+Enter is NEWLINE. */
-        if (v[0] == 13)
-            emit(k, v[1] > 1 && ((v[1] - 1) & 2) ? TUI_KEY_ALT_ENTER : v[1] > 1 ? TUI_KEY_NEWLINE : TUI_KEY_ENTER);
-        else if (v[0] == 45 && v[1] == 5)
-            emit(k, TUI_KEY_UNDO);
-        else if ((v[0] == 118 || v[0] == 86) && v[1] == 5)
-            emit(k, TUI_KEY_CTRL_V);
-        else if (v[0] == 93 && v[1] == 5)
-            emit(k, TUI_KEY_JUMP);
-        else if (v[0] == 93 && v[1] == 7)
-            emit(k, TUI_KEY_JUMP_BACK);
-        else if ((v[0] == 112 || v[0] == 80) && v[1] == 6)
-            emit(k, TUI_KEY_CTRL_P_BACK);
-        break;
+    case 'u': on_code_key(k, v[0], v[1]); break; /* kitty: CSI code ; mod u */
     default: break; /* unknown: dropped */
     }
 }
@@ -196,34 +263,38 @@ static size_t utf8_need(unsigned char c)
 
 static void on_ctrl(tui_keys *k, unsigned char c)
 {
+    char name[2] = {(char)('a' + c - 1), 0};
+    tui_key_kind kind = TUI_KEY_OTHER;
     switch (c) {
-    case 0x01: emit(k, TUI_KEY_HOME); break;
-    case 0x02: emit(k, TUI_KEY_LEFT); break;
-    case 0x03: emit(k, TUI_KEY_CTRL_C); break;
-    case 0x04: emit(k, TUI_KEY_CTRL_D); break;
-    case 0x05: emit(k, TUI_KEY_END); break;
-    case 0x08: case 0x7f: emit(k, TUI_KEY_BACKSPACE); break;
-    case 0x09: emit(k, TUI_KEY_TAB); break;
-    case 0x06: emit(k, TUI_KEY_RIGHT); break;
-    case 0x07: emit(k, TUI_KEY_CTRL_G); break;
-    case 0x0a: emit(k, TUI_KEY_NEWLINE); break;
-    case 0x0b: emit(k, TUI_KEY_KILL_LINE); break;
-    case 0x0c: emit(k, TUI_KEY_CTRL_L); break;
-    case 0x0d: emit(k, TUI_KEY_ENTER); break;
-    case 0x0f: emit(k, TUI_KEY_CTRL_O); break;
-    case 0x10: emit(k, TUI_KEY_CTRL_P); break;
-    case 0x13: emit(k, TUI_KEY_CTRL_S); break;
-    case 0x14: emit(k, TUI_KEY_CTRL_T); break;
-    case 0x15: emit(k, TUI_KEY_KILL_START); break;
-    case 0x17: emit(k, TUI_KEY_DELETE_WORD); break;
-    case 0x16: emit(k, TUI_KEY_CTRL_V); break;
-    case 0x18: emit(k, TUI_KEY_CTRL_X); break;
-    case 0x19: emit(k, TUI_KEY_YANK); break;
-    case 0x1a: emit(k, TUI_KEY_CTRL_Z); break;
-    case 0x1d: emit(k, TUI_KEY_JUMP); break;
-    case 0x1f: emit(k, TUI_KEY_UNDO); break;
-    default: break;
+    case 0x08: case 0x7f: key(k, TUI_KEY_BACKSPACE, 0, "backspace"); return;
+    case 0x09: key(k, TUI_KEY_TAB, 0, "tab"); return;
+    case 0x0d: key(k, TUI_KEY_ENTER, 0, "enter"); return;
+    case 0x1c: key(k, TUI_KEY_OTHER, TUI_MOD_CTRL, "\\"); return;
+    case 0x1d: key(k, TUI_KEY_JUMP, TUI_MOD_CTRL, "]"); return;
+    case 0x1f: key(k, TUI_KEY_UNDO, TUI_MOD_CTRL, "-"); return;
+    case 0x01: kind = TUI_KEY_HOME; break;
+    case 0x02: kind = TUI_KEY_LEFT; break;
+    case 0x03: kind = TUI_KEY_CTRL_C; break;
+    case 0x04: kind = TUI_KEY_CTRL_D; break;
+    case 0x05: kind = TUI_KEY_END; break;
+    case 0x06: kind = TUI_KEY_RIGHT; break;
+    case 0x07: kind = TUI_KEY_CTRL_G; break;
+    case 0x0a: kind = TUI_KEY_NEWLINE; break;
+    case 0x0b: kind = TUI_KEY_KILL_LINE; break;
+    case 0x0c: kind = TUI_KEY_CTRL_L; break;
+    case 0x0f: kind = TUI_KEY_CTRL_O; break;
+    case 0x10: kind = TUI_KEY_CTRL_P; break;
+    case 0x13: kind = TUI_KEY_CTRL_S; break;
+    case 0x14: kind = TUI_KEY_CTRL_T; break;
+    case 0x15: kind = TUI_KEY_KILL_START; break;
+    case 0x16: kind = TUI_KEY_CTRL_V; break;
+    case 0x17: kind = TUI_KEY_DELETE_WORD; break;
+    case 0x18: kind = TUI_KEY_CTRL_X; break;
+    case 0x19: kind = TUI_KEY_YANK; break;
+    case 0x1a: kind = TUI_KEY_CTRL_Z; break;
+    default: if (c < 1 || c > 26) return; break;
     }
+    key(k, kind, TUI_MOD_CTRL, name);
 }
 
 /* Finishes a bracketed paste: CRLF and CR become LF. */
@@ -301,17 +372,21 @@ static void decode(tui_keys *k)
                 if (pos + 2 >= n)
                     break;
                 switch (in[pos + 2]) {
-                case 'A': emit(k, TUI_KEY_UP); break;
-                case 'B': emit(k, TUI_KEY_DOWN); break;
-                case 'C': emit(k, TUI_KEY_RIGHT); break;
-                case 'D': emit(k, TUI_KEY_LEFT); break;
-                case 'H': emit(k, TUI_KEY_HOME); break;
-                case 'F': emit(k, TUI_KEY_END); break;
+                case 'A': key(k, TUI_KEY_UP, 0, "up"); break;
+                case 'B': key(k, TUI_KEY_DOWN, 0, "down"); break;
+                case 'C': key(k, TUI_KEY_RIGHT, 0, "right"); break;
+                case 'D': key(k, TUI_KEY_LEFT, 0, "left"); break;
+                case 'H': key(k, TUI_KEY_HOME, 0, "home"); break;
+                case 'F': key(k, TUI_KEY_END, 0, "end"); break;
+                case 'P': key(k, TUI_KEY_OTHER, 0, "f1"); break;
+                case 'Q': key(k, TUI_KEY_OTHER, 0, "f2"); break;
+                case 'R': key(k, TUI_KEY_OTHER, 0, "f3"); break;
+                case 'S': key(k, TUI_KEY_OTHER, 0, "f4"); break;
                 default: break;
                 }
                 pos += 3;
             } else if (d == 0x1b) {
-                emit(k, TUI_KEY_ESC); /* ESC ESC: the first one is a lone Escape */
+                key(k, TUI_KEY_ESC, 0, "escape"); /* ESC ESC: the first one is a lone Escape */
                 pos++;
             } else {
                 /* Alt+key. Any other key after ESC is a lone Escape and then
@@ -319,14 +394,23 @@ static void decode(tui_keys *k)
                  * is typed next arrive in one read, and dropping them as an
                  * unknown Alt+key loses both. */
                 switch (d) {
-                case 'b': emit(k, TUI_KEY_WORD_LEFT); pos += 2; break;
-                case 'f': emit(k, TUI_KEY_WORD_RIGHT); pos += 2; break;
-                case 'd': emit(k, TUI_KEY_DELETE_WORD_FWD); pos += 2; break;
-                case 'y': emit(k, TUI_KEY_YANK_POP); pos += 2; break;
-                case 0x1d: emit(k, TUI_KEY_JUMP_BACK); pos += 2; break;
-                case 0x7f: emit(k, TUI_KEY_DELETE_WORD); pos += 2; break;
-                case '\r': emit(k, TUI_KEY_ALT_ENTER); pos += 2; break;
-                default: emit(k, TUI_KEY_ESC); pos += 1; break;
+                case 'b': key(k, TUI_KEY_WORD_LEFT, TUI_MOD_ALT, "b"); pos += 2; break;
+                case 'f': key(k, TUI_KEY_WORD_RIGHT, TUI_MOD_ALT, "f"); pos += 2; break;
+                case 'd': key(k, TUI_KEY_DELETE_WORD_FWD, TUI_MOD_ALT, "d"); pos += 2; break;
+                case 'y': key(k, TUI_KEY_YANK_POP, TUI_MOD_ALT, "y"); pos += 2; break;
+                case 0x1d: key(k, TUI_KEY_JUMP_BACK, TUI_MOD_CTRL | TUI_MOD_ALT, "]"); pos += 2; break;
+                case 0x7f: key(k, TUI_KEY_DELETE_WORD, TUI_MOD_ALT, "backspace"); pos += 2; break;
+                case '\r': key(k, TUI_KEY_ALT_ENTER, TUI_MOD_ALT, "enter"); pos += 2; break;
+                default:
+                    if (alt_letter(k, d)) {
+                        char base[2] = {(char)d, 0};
+                        key(k, TUI_KEY_OTHER, TUI_MOD_ALT, base);
+                        pos += 2;
+                    } else {
+                        key(k, TUI_KEY_ESC, 0, "escape");
+                        pos += 1;
+                    }
+                    break;
                 }
             }
         } else if (c < 0x20 || c == 0x7f) {
@@ -385,7 +469,7 @@ void tui_keys_flush(tui_keys *k)
     if (k->in_paste)
         return; /* the paste end is still to come */
     if (k->in_n == 1 && k->in[0] == 0x1b) {
-        emit(k, TUI_KEY_ESC);
+        key(k, TUI_KEY_ESC, 0, "escape");
         k->in_n = 0;
         k->stale = 0;
     } else if (k->in_n > 0 && ++k->stale >= 3) {

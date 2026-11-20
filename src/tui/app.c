@@ -28,6 +28,7 @@
 
 #include "compact.h"
 #include "hooks.h"
+#include "input.h"
 #include "models.h"
 #include "pic.h"
 #include "platform.h"
@@ -42,20 +43,30 @@
 #include "tui/markdown.h"
 #include "tui/render.h"
 #include "tui/term.h"
+#include "tui/theme.h"
+#include "tui/themes.h"
+#include "tui/keymap.h"
 #include "tui/tui.h"
 #include "tui/view.h"
 #include "tui/viewport.h"
 #include "tui/width.h"
 #include "userdb.h"
 
-#define DIM "\x1b[2m"
 #define BOLD "\x1b[1m"
-#define CYAN "\x1b[36m"
-#define GREEN "\x1b[32m"
-#define RED "\x1b[31m"
-#define YELLOW "\x1b[33m"
 #define RESET "\x1b[0m"
-#define THINK_STYLE "\x1b[2;3m" /* dim italic: Pi's thinking text */
+/* Pi's theme tokens (tui/theme.h) where the colours used to be hard-coded. */
+#define DIM tui_fg(TUI_T_DIM)
+#define CYAN tui_fg(TUI_T_ACCENT)
+#define GREEN tui_fg(TUI_T_SUCCESS)
+#define RED tui_fg(TUI_T_ERROR)
+#define YELLOW tui_fg(TUI_T_WARNING)
+#define THINK_STYLE think_style() /* Pi's thinking text: thinkingText, italic */
+
+static const char *think_style(void) {
+    static char b[48];
+    (void)snprintf(b, sizeof b, "%s\x1b[3m", tui_fg(TUI_T_THINKING_TEXT));
+    return b;
+}
 #define MAX_QUEUED 16
 
 typedef struct {
@@ -201,7 +212,7 @@ typedef struct {
     int nlvl;
     char level[16];                          /* the level requests use ('' when the model has none) */
     int hide_thinking;
-    /* an overlay: /settings, /scoped-models, /thinking, /tree, /trust, /share */
+    /* an overlay: /settings, /scoped-models, /thinking, /tree, /trust, /share, the theme picker */
     int ov;
     char ov_title[160], ov_hint[200], ov_filter[128];
     char **ov_label, **ov_id;
@@ -219,6 +230,12 @@ typedef struct {
     tui_wheel wheel;
     char flash[64];   /* a short confirmation in the status row ("Copied!") */
     long flash_until;
+    /* Pi's themes and keybindings (tui/theme.h, tui/keymap.h) */
+    tui_themeset themes;
+    char theme_cli[64];  /* --theme: for this run, until a theme is chosen in /settings */
+    char theme_prev[64]; /* the theme before the picker previewed others */
+    tui_keymap *km;
+    char *startup_warn;  /* problems found loading them at start, shown once the header is */
 } app;
 
 /* How long a stopping request gets after SIGINT before SIGTERM, and after
@@ -227,7 +244,7 @@ typedef struct {
  * seconds and is worth waiting for. */
 #define STOP_GRACE_MS 10000
 
-enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY };
+enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME };
 
 static volatile sig_atomic_t resized;
 static volatile pid_t child_pid; /* the running request, for on_stop */
@@ -536,6 +553,16 @@ static void models_free(app *a);
 static void menu_lines(app *a, tui_lines *tail);
 static void block_lines(const toolblk *b, int expanded, size_t cols, tui_lines *out);
 
+/* Pi colours the editor's border by thinking level, and as bash mode while the line starts with "!". */
+static const char *editor_border(app *a) {
+    const char *cur = tui_editor_text(a->ed);
+    if (cur[strspn(cur, " \t")] == '!') {
+        return tui_fg(TUI_T_BASH_MODE);
+    }
+    ensure_level(a);
+    return tui_fg(tui_thinking_token(a->nlvl > 1 ? a->level : "off"));
+}
+
 static void draw(app *a) {
     static const char *const frames[] = {"\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9", "\xe2\xa0\xb8", "\xe2\xa0\xbc",
                                          "\xe2\xa0\xb4", "\xe2\xa0\xa6", "\xe2\xa0\xa7", "\xe2\xa0\x87", "\xe2\xa0\x8f"};
@@ -596,13 +623,14 @@ static void draw(app *a) {
         {
             size_t before, cols = a->cols > 2 ? (size_t)a->cols : 2;
             int er = 0, ec = 0;
-            (void)tui_border_line(bsgr, bst, cols, &tail); /* Pi's editor: status in the top border */
+            const char *bc = editor_border(a);
+            (void)tui_border_line_in(bc, bsgr, bst, cols, &tail); /* Pi's editor: status in the top border */
             before = tail.n;
             if (tui_editor_render(a->ed, cols, &tail, &er, &ec) == 0) {
                 crow = (int)before + er;
                 ccol = ec;
             }
-            (void)tui_border_line(NULL, "", cols, &tail);
+            (void)tui_border_line_in(bc, NULL, "", cols, &tail);
         }
         menu_lines(a, &tail);
     }
@@ -2134,6 +2162,105 @@ static const char *trust_path(const app *a, char *out) {
     return realpath(a->o->workspace, out) ? out : a->o->workspace;
 }
 
+/* ---- Pi's themes and keybindings -------------------------------------- */
+
+static const char *home_dir(void) {
+    const char *h = getenv("HOME");
+    return h && *h ? h : NULL;
+}
+
+/* Problems found loading themes or keybindings: kept as lines of text, shown by warn_flush (at start, once
+ * the header is; on /reload, at once). */
+static void warn_add(app *a, const char *lines) {
+    size_t old = a->startup_warn ? strlen(a->startup_warn) : 0, add = lines ? strlen(lines) : 0;
+    char *g;
+    if (!add) {
+        return;
+    }
+    if ((g = realloc(a->startup_warn, old + add + 1))) {
+        memcpy(g + old, lines, add + 1);
+        a->startup_warn = g;
+    }
+}
+
+static void warn_flush(app *a) {
+    char *w = a->startup_warn, *nl;
+    a->startup_warn = NULL;
+    for (char *line = w; line && *line; line = nl ? nl + 1 : NULL) {
+        nl = strchr(line, '\n');
+        if (nl) {
+            *nl = '\0';
+        }
+        notice(a, YELLOW, "%s", line);
+    }
+    free(w);
+}
+
+/* The theme setting in effect: --theme for this run, else the saved one; malloc'd, NULL when unset. */
+static char *theme_setting(const app *a) {
+    return a->theme_cli[0] ? strdup(a->theme_cli) : pic_setting("theme");
+}
+
+/* Makes the theme a setting names (see tui_theme_setting_name) the current one. A name nobody defines falls
+ * back to the system theme, with a warning. */
+static void theme_use(app *a, const char *setting) {
+    char name[64];
+    const tui_theme *t;
+    (void)tui_theme_setting_name(setting, tui_terminal_light(NULL), name, sizeof name);
+    if (!(t = tui_themeset_find(&a->themes, name))) {
+        char msg[160];
+        (void)snprintf(msg, sizeof msg, "Theme \"%s\" not found; using the system theme\n", name);
+        warn_add(a, msg);
+        (void)tui_theme_setting_name("system", tui_terminal_light(NULL), name, sizeof name);
+        t = tui_themeset_find(&a->themes, name);
+    }
+    if (t) {
+        tui_theme_use(t, tui_terminal_truecolor());
+    }
+}
+
+/* (Re)reads the theme files (the user's, and the workspace's when it is trusted) and applies the setting. */
+static void themes_load(app *a) {
+    char real[PATH_MAX], *w = NULL, *set;
+    tui_themeset_free(&a->themes);
+    if (tui_themeset_load(&a->themes, home_dir(), a->o->workspace, pic_trust_get(trust_path(a, real)) == 1, &w) != 0) {
+        warn_add(a, "could not read the themes\n");
+    }
+    warn_add(a, w);
+    free(w);
+    set = theme_setting(a);
+    theme_use(a, set);
+    free(set);
+}
+
+/* (Re)reads ~/.pic/keybindings.json over Pi's defaults. */
+static void keys_load(app *a) {
+    char path[1024], *text = NULL, *w = NULL, letters[40];
+    size_t len = 0;
+    const char *h = home_dir();
+    if (!a->km && !(a->km = tui_keymap_new())) {
+        return;
+    }
+    if (h && snprintf(path, sizeof path, "%s/.pic/keybindings.json", h) < (int)sizeof path) {
+        errno = 0;
+        text = pic_input_read(path, 1u << 20, 0, &len, NULL);
+        if (!text && errno != ENOENT) {
+            warn_add(a, "~/.pic/keybindings.json could not be read; using the default keybindings\n");
+        }
+    }
+    (void)tui_keymap_load(a->km, text, len, "~/.pic/keybindings.json", &w);
+    warn_add(a, w);
+    free(text);
+    free(w);
+    tui_keymap_alt_letters(a->km, letters);
+    tui_keys_alt_letters(a->keys, letters);
+    {
+        char bottom[120];
+        tui_keymap_keys(a->km, (size_t)tui_keymap_find("tui.altScreen.bottom"), bottom, sizeof bottom);
+        tui_render_jump_key(bottom);
+    }
+}
+
 typedef struct {
     char **p;
     size_t n;
@@ -2301,8 +2428,41 @@ static void settings_open(app *a, int sel) {
         (void)snprintf(label, sizeof label, "%-26s every model with a key", "Scoped models (Ctrl+P)");
     }
     ov_add(a, label, "scopedModels", 0);
+    v = theme_setting(a);
+    (void)snprintf(label, sizeof label, "%-26s %s", "Theme", v && *v ? v : "system");
+    free(v);
+    ov_add(a, label, "theme", 0);
     ov_refilter(a);
     a->ov_sel = sel;
+}
+
+/* The theme picker: moving over a row previews that theme at once; enter keeps it (saved as the `theme`
+ * setting), esc puts the earlier one back. */
+static void theme_open(app *a) {
+    char *cur = theme_setting(a);
+    ov_open(a, OV_THEME, "Theme  (up/down: preview \xc2\xb7 enter: choose \xc2\xb7 esc: cancel)",
+            "system and light/dark follow the terminal (COLORFGBG); themes are read from ~/.pic/themes (and, in a trusted workspace, .pic/themes).");
+    (void)snprintf(a->theme_prev, sizeof a->theme_prev, "%s", cur && *cur ? cur : "system");
+    ov_add(a, "system (dark or light, by the terminal)", "system", 0);
+    ov_add(a, "light/dark (automatic)", "light/dark", 0);
+    for (size_t i = 0; i < a->themes.n; i++) {
+        char label[160];
+        (void)snprintf(label, sizeof label, "%s%s", a->themes.t[i].name, a->themes.t[i].path[0] ? "  (custom)" : "");
+        ov_add(a, label, a->themes.t[i].name, 0);
+    }
+    ov_refilter(a);
+    for (int i = 0; i < a->ov_n; i++) {
+        if (strcmp(a->ov_id[i], a->theme_prev) == 0) {
+            a->ov_sel = i;
+        }
+    }
+    free(cur);
+}
+
+static void theme_preview(app *a) {
+    if (a->ov == OV_THEME && a->ov_m) {
+        theme_use(a, a->ov_id[a->ov_order[a->ov_sel]]);
+    }
 }
 
 static void scoped_open(app *a) {
@@ -2649,6 +2809,9 @@ static void ov_enter(app *a) {
         } else if (strcmp(id, "scopedModels") == 0) {
             scoped_open(a);
             return;
+        } else if (strcmp(id, "theme") == 0) {
+            theme_open(a);
+            return;
         } else {
             fs_cycle(a, id);
         }
@@ -2661,6 +2824,13 @@ static void ov_enter(app *a) {
     case OV_THINKING:
         ov_free(a);
         set_level(a, id);
+        break;
+    case OV_THEME:
+        a->theme_cli[0] = '\0';
+        (void)pic_setting_set("theme", id);
+        theme_use(a, id);
+        ov_free(a);
+        notice(a, DIM, "theme: %s", id);
         break;
     case OV_TREE:
         tree_enter(a);
@@ -2716,6 +2886,7 @@ static void overlay_lines(app *a, tui_lines *tail) {
 
 static void overlay_key(app *a, const tui_key *k) {
     size_t len = strlen(a->ov_filter);
+    int moved = k->kind == TUI_KEY_UP || k->kind == TUI_KEY_DOWN || k->kind == TUI_KEY_PAGEUP || k->kind == TUI_KEY_PAGEDOWN;
     switch (k->kind) {
     case TUI_KEY_UP:
         a->ov_sel = a->ov_m ? (a->ov_sel + (int)a->ov_m - 1) % (int)a->ov_m : 0;
@@ -2739,6 +2910,9 @@ static void overlay_key(app *a, const tui_key *k) {
         break;
     case TUI_KEY_ESC:
     case TUI_KEY_CTRL_C:
+        if (a->ov == OV_THEME) { /* the earlier theme comes back */
+            theme_use(a, a->theme_prev);
+        }
         if (a->ov == OV_SUMMARY) { /* Pi: back to the tree */
             ov_free(a);
             tree_open(a, a->branch_at);
@@ -2774,6 +2948,9 @@ static void overlay_key(app *a, const tui_key *k) {
         break;
     default:
         break;
+    }
+    if (moved) {
+        theme_preview(a);
     }
 }
 
@@ -2840,7 +3017,7 @@ static const struct {
     {"export", "[FILE.html | DIR]", "write this conversation as a web page (or Pi session files into DIR)"},
     {"import", "FILE", "import a Pi session file as a conversation"},
     {"share", "", "share this conversation as a secret gist"},
-    {"reload", "", "reload project instructions and the model catalog"},
+    {"reload", "", "reload project instructions, the model catalog, keybindings and themes"},
     {"trust", "[yes|no]", "save the workspace trust decision"},
     {"changelog", "", "show what changed"},
     {"bug", "TEXT", "record a bug report (kept locally, sent nowhere)"},
@@ -3199,23 +3376,18 @@ static void copy_last(app *a) {
     }
 }
 
-static const char hotkeys[] =
-    "Enter  send (while a reply runs: steer it)      Ctrl+J / Shift+Enter  new line\n"
-    "Alt+Enter  queue a follow-up for after the reply\n"
-    "Esc    interrupt the reply (again: stop it harder; restores queued messages)\n"
-    "Esc Esc on an empty editor  open /tree           Alt+Up  restore queued messages\n"
-    "!cmd   run a bash command, recorded in the conversation (the model sees it with your next message)\n"
-    "!!cmd  run a bash command, output stays out of the context       Esc  cancel it\n"
-    "Ctrl+L model picker      Ctrl+P / Shift+Ctrl+P  next / previous model\n"
-    "Ctrl+O expand tool output (calls still in view and later ones)   Ctrl+T  show/hide thinking\n"
-    "Ctrl+C clear the editor (twice: quit)            Ctrl+D  quit on an empty editor\n"
-    "Ctrl+K / Ctrl+U / Ctrl+W / Alt+D  kill (delete into the kill ring)   Ctrl+Y  yank   Alt+Y  yank-pop\n"
-    "Ctrl+-  undo             Ctrl+]  jump to a character (Ctrl+Alt+] backward)\n"
-    "Ctrl+G edit in $VISUAL / $EDITOR     Ctrl+X  copy the last reply     Ctrl+Z  suspend\n"
-    "Ctrl+V paste an image ([image #N], sent with the message), copied files (their paths) or text\n"
-    "Up/Down history          Tab  complete a /command or a model name\n"
-    "Fullscreen: PageUp/PageDown scroll the transcript, Ctrl+Home/Ctrl+End its top/bottom, the wheel scrolls,\n"
-    "  dragging selects (copied at once, or with Ctrl+X when fullscreenCopyOnSelect is false)";
+/* What /hotkeys adds to the bindings of keybindings.json: input that is not an action. */
+static const char hotkeys_extra[] =
+    "\nOther:\n"
+    "  Esc Esc on an empty editor  open /tree\n"
+    "  !cmd   run a bash command, recorded in the conversation (the model sees it with your next message)\n"
+    "  !!cmd  run a bash command, output stays out of the context       Esc  cancel it\n"
+    "  Fullscreen: the wheel scrolls the transcript, dragging selects (copied at once, or with the copy key when\n"
+    "  fullscreenCopyOnSelect is false)\n"
+    "  Enter while a reply runs: steer it (Claude Code); Up on the first line pulls queued messages back; Esc Esc clears a draft\n"
+    "  \\ then Enter: a newline (Claude Code)    Ctrl+L redraws the screen (Claude Code); the model picker is /model, Alt+P\n"
+    "Defaults that differ from Pi are in the README (Mac Terminal and iTerm2 send these without Option as Meta).\n"
+    "Rebind any action in ~/.pic/keybindings.json (Pi's format); /reload applies it.";
 
 static void command(app *a, char *line) {
     char *arg = line + strcspn(line, " \t");
@@ -3227,7 +3399,11 @@ static void command(app *a, char *line) {
     if (strcmp(line, "/quit") == 0 || strcmp(line, "/exit") == 0) {
         a->quit = 1;
     } else if (strcmp(line, "/help") == 0 || strcmp(line, "/hotkeys") == 0) {
-        notice(a, DIM, "%s", hotkeys);
+        {
+            char *keys = a->km ? tui_keymap_hotkeys(a->km) : NULL;
+            notice(a, DIM, "%s%s", keys ? keys : "", hotkeys_extra);
+            free(keys);
+        }
         if (strcmp(line, "/help") == 0) {
             text t = {NULL, 0, 0};
             for (size_t i = 0; i < NCOMMANDS; i++) {
@@ -3310,9 +3486,12 @@ static void command(app *a, char *line) {
         a->lvl_for[0] = '\0';
         load_models(a);
         load_templates(a);
-        notice(a, DIM, "reloaded: %s; %zu prompt templates; %d models with a key%s",
+        keys_load(a);
+        themes_load(a);
+        notice(a, DIM, "reloaded: %s; %zu prompt templates; %d models with a key; keybindings; %zu themes%s",
                ins && *ins ? "project instructions found (every request reads them afresh)" : "no project instructions (AGENTS.md, CLAUDE.md)",
-               a->tpl.n, a->nmodels, refresh_catalog(a) ? " (the catalog is refreshing in the background)" : "");
+               a->tpl.n, a->nmodels, a->themes.n, refresh_catalog(a) ? " (the catalog is refreshing in the background)" : "");
+        warn_flush(a);
         free(ins);
         free(def);
         free(hide);
@@ -3664,6 +3843,16 @@ static int scroll_key(app *a, const tui_key *k) {
     case TUI_KEY_PAGEDOWN: (void)tui_render_page(a->r, 1); return 1;
     case TUI_KEY_CTRL_HOME: (void)tui_render_edge(a->r, 0); return 1;
     case TUI_KEY_CTRL_END: (void)tui_render_edge(a->r, 1); return 1;
+    case TUI_KEY_ACTION: { /* Pi's tui.altScreen half-page and line actions */
+        long half = (a->rows > 4 ? a->rows - 4 : 1) / 2 > 0 ? (a->rows > 4 ? a->rows - 4 : 1) / 2 : 1;
+        switch (k->action) {
+        case TUI_ACT_SCROLL_HALF_UP: (void)tui_render_scroll(a->r, -half); return 1;
+        case TUI_ACT_SCROLL_HALF_DOWN: (void)tui_render_scroll(a->r, half); return 1;
+        case TUI_ACT_SCROLL_LINE_UP: (void)tui_render_scroll(a->r, -1); return 1;
+        case TUI_ACT_SCROLL_LINE_DOWN: (void)tui_render_scroll(a->r, 1); return 1;
+        default: return 0;
+        }
+    }
     default: return 0;
     }
 }
@@ -3771,6 +3960,12 @@ static void on_key(app *a, tui_key *k) {
     }
     switch (k->kind) {
     case TUI_KEY_CTRL_C:
+        if (a->working && !a->interrupted) { /* Claude Code: Ctrl+C interrupts a running reply; again, it exits */
+            tui_key esc = {.kind = TUI_KEY_ESC};
+            on_key(a, &esc);
+            a->ctrl_c_armed = 1;
+            return;
+        }
         if (!tui_editor_empty(a->ed)) {
             tui_editor_clear(a->ed);
         } else if (a->ctrl_c_armed) {
@@ -3814,7 +4009,15 @@ static void on_key(app *a, tui_key *k) {
             bash_cancel(a);
         } else if (cur[strspn(cur, " \t")] == '!') { /* bash mode: Esc clears the line */
             tui_editor_clear(a->ed);
-        } else if (!cur[strspn(cur, " \t\n")]) { /* Esc Esc on an empty editor: /tree */
+        } else if (cur[strspn(cur, " \t\n")]) { /* Claude Code: Esc Esc clears the draft */
+            long now = now_ms();
+            if (a->esc_at && now - a->esc_at < 500) {
+                a->esc_at = 0;
+                tui_editor_clear(a->ed);
+            } else {
+                a->esc_at = now;
+            }
+        } else { /* Esc Esc on an empty editor: /tree */
             long now = now_ms();
             if (a->esc_at && now - a->esc_at < 500) {
                 char tree[] = "/tree";
@@ -3825,6 +4028,15 @@ static void on_key(app *a, tui_key *k) {
             }
         }
         return;
+    }
+    case TUI_KEY_UP: { /* Claude Code: Up from the first line pulls queued messages back into the editor */
+        const char *t = tui_editor_text(a->ed);
+        size_t c = tui_editor_cursor(a->ed);
+        if (a->working && a->nsteer + a->nfollow + a->nqueue + a->nsent > 0 && !memchr(t, '\n', c)) {
+            dequeue(a, 1);
+            return;
+        }
+        break;
     }
     case TUI_KEY_ALT_UP: /* Pi's app.message.dequeue */
         dequeue(a, 1);
@@ -3861,11 +4073,40 @@ static void on_key(app *a, tui_key *k) {
     case TUI_KEY_CTRL_O:
         a->expand_tools = !a->expand_tools;
         return;
+    case TUI_KEY_CTRL_S: /* Pi's app.thinking.save */
+        ensure_level(a);
+        if (a->nlvl > 1 && pic_setting_set("defaultThinkingLevel", a->level) == 0) {
+            notice(a, DIM, "saved thinking level: %s", a->level);
+        }
+        return;
+    case TUI_KEY_ACTION: { /* Pi's app.session.* actions run their slash commands */
+        static const char *const cmds[] = {NULL, "/new", "/tree", "/fork", "/resume"};
+        if (k->action == TUI_ACT_REDRAW) {
+            tui_render_invalidate(a->r);
+            return;
+        }
+        if (k->action >= TUI_ACT_SESSION_NEW && k->action <= TUI_ACT_SESSION_RESUME) {
+            char cmd[16];
+            (void)snprintf(cmd, sizeof cmd, "%s", cmds[k->action]);
+            command(a, cmd);
+        }
+        return;
+    }
     case TUI_KEY_CTRL_V:
         clipboard_paste(a);
         return;
     default:
         break;
+    }
+    if (k->kind == TUI_KEY_ENTER) { /* Claude Code: a backslash then Enter is a newline */
+        const char *t = tui_editor_text(a->ed);
+        size_t c = tui_editor_cursor(a->ed);
+        if (c > 0 && t[c - 1] == '\\' && c == strlen(t)) {
+            tui_key bs = {.kind = TUI_KEY_BACKSPACE}, nl = {.kind = TUI_KEY_NEWLINE};
+            (void)tui_editor_key(a->ed, &bs);
+            (void)tui_editor_key(a->ed, &nl);
+            return;
+        }
     }
     if (k->kind == TUI_KEY_ALT_ENTER) { /* Pi's app.message.followUp: Enter's twin that queues a follow-up */
         follow_next = 1;
@@ -3888,6 +4129,7 @@ static void on_key(app *a, tui_key *k) {
             if (a->status[0] && !a->working) {
                 a->status[0] = '\0';
             }
+            (void)tui_render_edge(a->r, 1); /* sending a message follows the end again */
             submit_mode(a, msg, follow_next, images, nimages);
         }
         for (size_t i = 0; i < nimages; i++) {
@@ -4024,6 +4266,11 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)fcntl(wake_pipe[1], F_SETFD, FD_CLOEXEC);
     (void)atexit(tui_term_restore);
     load_templates(&a);
+    if (o->theme) {
+        (void)snprintf(a.theme_cli, sizeof a.theme_cli, "%s", o->theme);
+    }
+    keys_load(&a);
+    themes_load(&a);
     (void)signal(SIGSEGV, on_stop);
     (void)signal(SIGABRT, on_stop);
     (void)signal(SIGBUS, on_stop);
@@ -4043,6 +4290,7 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)tui_git_branch(o->workspace, a.branch, sizeof a.branch);
     a.links = tui_hyperlinks_supported();
     startup_header(&a);
+    warn_flush(&a);
     if (o->resume) {
         const char *args[] = {"sessions", "--json", NULL};
         char *out = NULL;
@@ -4133,7 +4381,9 @@ int pic_tui_main(const pic_tui_options *o) {
             tui_keys_flush(a.keys);
         }
         while (tui_keys_next(a.keys, &k)) {
-            on_key(&a, &k);
+            if (!a.km || tui_keymap_apply(a.km, &k)) { /* Pi's keybindings: a key bound to nothing is dropped */
+                on_key(&a, &k);
+            }
             free(k.paste);
         }
         if (a.working && a.run.pid > 0) {
@@ -4225,6 +4475,9 @@ done:
     if (a.keys) {
         tui_keys_free(a.keys);
     }
+    tui_keymap_free(a.km);
+    tui_themeset_free(&a.themes);
+    free(a.startup_warn);
     if (a.ed) {
         tui_editor_free(a.ed);
     }

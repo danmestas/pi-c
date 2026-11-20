@@ -815,6 +815,18 @@ int tui_editor_key(tui_editor *e, const tui_key *k)
     case TUI_KEY_JUMP_BACK:
         e->jump = -1;
         return TUI_EDIT_NONE;
+    case TUI_KEY_HISTORY_PREV: /* Pi's tui.editor.historyPrevious: from any line */
+    case TUI_KEY_HISTORY_NEXT:
+        if (k->kind == TUI_KEY_HISTORY_PREV ? e->hpos > 0 : e->hpos < e->nhist) {
+            if (k->kind == TUI_KEY_HISTORY_PREV && e->hpos == e->nhist) {
+                free(e->saved);
+                e->saved = strdup(e->buf ? e->buf : "");
+            }
+            show_history(e, k->kind == TUI_KEY_HISTORY_PREV ? e->hpos - 1 : e->hpos + 1);
+            e->last = ACT_NONE;
+            return TUI_EDIT_CHANGED;
+        }
+        return TUI_EDIT_NONE;
     case TUI_KEY_UP:
     case TUI_KEY_DOWN: {
         int up = k->kind == TUI_KEY_UP;

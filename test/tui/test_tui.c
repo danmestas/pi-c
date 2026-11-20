@@ -5,7 +5,13 @@
 #include "tui/markdown.h"
 #include "tui/render.h"
 #include "tui/term.h"
+#include "tui/theme.h"
+#include "tui/themes.h"
+#include "tui/keymap.h"
 #include "tui/view.h"
+#include "tui/theme.h"
+#include "tui/themes.h"
+#include "tui/keymap.h"
 #include "tui/viewport.h"
 #include "tui/width.h"
 
@@ -229,6 +235,14 @@ static void test_wrap(void)
     pass("wrap sanitizes");
 }
 
+/* 1 when HAY has the foreground/background sequence SGR immediately followed by AFTER. */
+static int has_after(const char *hay, const char *sgr, const char *after)
+{
+    char n[256];
+    (void)snprintf(n, sizeof n, "%s%s", sgr, after);
+    return strstr(hay, n) != NULL;
+}
+
 /* ---- key decoder ------------------------------------------------------- */
 
 static const char *key_name(tui_key_kind k)
@@ -238,7 +252,8 @@ static const char *key_name(tui_key_kind k)
         "HOME", "END", "PAGEUP", "PAGEDOWN", "WORD_LEFT", "WORD_RIGHT", "DELETE_WORD", "KILL_LINE",
         "KILL_START", "ESC", "CTRL_C", "CTRL_D", "CTRL_L", "CTRL_O", "PASTE", "CTRL_S", "CTRL_P",
         "BACKTAB", "CTRL_T", "DELETE_WORD_FWD", "YANK", "YANK_POP", "UNDO", "JUMP", "JUMP_BACK", "CTRL_G",
-        "CTRL_X", "CTRL_Z", "ALT_UP", "CTRL_P_BACK", "ALT_ENTER",
+        "CTRL_X", "CTRL_Z", "ALT_UP", "CTRL_P_BACK", "ALT_ENTER", "CTRL_HOME", "CTRL_END", "CTRL_V", "MOUSE",
+        "OTHER", "ACTION", "HISTORY_PREV", "HISTORY_NEXT",
     };
     return (size_t)k < sizeof names / sizeof names[0] ? names[k] : "?";
 }
@@ -305,7 +320,7 @@ static void test_decoder(void)
     DECODE("shift-tab (CSI Z)", "\x1b[Z", "BACKTAB");
     DECODE("ctrl-u", "\x15", "KILL_START");
     DECODE("ctrl-w", "\x17", "DELETE_WORD");
-    DECODE("other control dropped", "\x00\x1c", "");
+    DECODE("other control keys have no kind of their own", "\x00\x1c", "OTHER");
     pass("decode control keys");
 
     DECODE("csi arrows", "\x1b[A\x1b[B\x1b[C\x1b[D", "UP DOWN RIGHT LEFT");
@@ -1024,7 +1039,7 @@ static void test_view(void)
         plain_line_is("diff added", &l, 2, "  +y");
         plain_line_is("took", &l, 3, "  Took 4.2s");
         check_int("edit success hides the result text", (long)l.n, 4);
-        if (!strstr(l.lines[1], "\x1b[31m") || !strstr(l.lines[2], "\x1b[32m"))
+        if (!strstr(l.lines[1], tui_fg(TUI_T_TOOL_DIFF_REMOVED)) || !strstr(l.lines[2], tui_fg(TUI_T_TOOL_DIFF_ADDED)))
             fail("diff colours", "removed %s added %s", l.lines[1], l.lines[2]);
         tui_lines_clear(&l);
     }
@@ -1054,7 +1069,7 @@ static void test_view(void)
         tui_tool t = {"bash", "$ false", NULL, "boom", TUI_TOOL_ERROR, 10};
         tui_tool_lines(&t, 0, 60, &l);
         plain_line_is("error header", &l, 0, "\xe2\x9c\x97 $ false");
-        if (!strstr(l.lines[0], "\x1b[31m") || !strstr(l.lines[1], "\x1b[31m"))
+        if (!strstr(l.lines[0], tui_fg(TUI_T_ERROR)) || !strstr(l.lines[1], tui_fg(TUI_T_ERROR)))
             fail("error colour", "%s | %s", l.lines[0], l.lines[1]);
         tui_tool_lines(&(tui_tool){"bash", "$ sleep 5", NULL, NULL, TUI_TOOL_PENDING, 1200}, 0, 60, &l);
         plain_line_is("pending header", &l, 3, "\xe2\x97\x8f $ sleep 5");
@@ -1070,7 +1085,7 @@ static void test_view(void)
             char p[512];
             plain(buf, p, sizeof p);
             check_str("footer", p, "\xe2\x86\x91" "1.5k \xe2\x86\x93" "200 R300 W40 70.0%/200k                      m \xe2\x80\xa2 high");
-            if (strstr(buf, "\x1b[33m") || strstr(buf, "\x1b[31m"))
+            if (strstr(buf, tui_fg(TUI_T_WARNING)) || strstr(buf, tui_fg(TUI_T_ERROR)))
                 fail("footer at 70%", "coloured: %s", buf);
         }
         f.cost = 0.0123;
@@ -1084,14 +1099,14 @@ static void test_view(void)
         f.cost = 0;
         f.context = 140001;
         tui_footer_stats(&f, 60, buf, sizeof buf);
-        if (!strstr(buf, "\x1b[33m70.0%/200k"))
-            fail("footer past 70%", "not yellow: %s", buf);
+        if (!has_after(buf, tui_fg(TUI_T_WARNING), "70.0%/200k"))
+            fail("footer past 70%", "not the warning colour: %s", buf);
         f.context = 190000;
         f.level = "off";
         f.in = f.out = f.cache_read = f.cache_write = 0;
         tui_footer_stats(&f, 60, buf, sizeof buf);
-        if (!strstr(buf, "\x1b[31m95.0%/200k"))
-            fail("footer past 90%", "not red: %s", buf);
+        if (!has_after(buf, tui_fg(TUI_T_ERROR), "95.0%/200k"))
+            fail("footer past 90%", "not the error colour: %s", buf);
         {
             char p[512];
             plain(buf, p, sizeof p);
@@ -1451,6 +1466,9 @@ static void md_is(const char *what, const char *text, size_t cols, const char *w
     free(got);
 }
 
+/* md_has for a token's foreground sequence followed by TEXT (the sequence is rebuilt per call: tui_fg's buffer). */
+static void md_has_tok(const char *what, const char *text, size_t cols, tui_token t, const char *after);
+
 static void md_has(const char *what, const char *text, size_t cols, int links, const char *needle)
 {
     tui_md_opts o = {NULL, links, 0};
@@ -1472,6 +1490,13 @@ static void md_has(const char *what, const char *text, size_t cols, int links, c
     }
     free(all);
     tui_lines_clear(&l);
+}
+
+static void md_has_tok(const char *what, const char *text, size_t cols, tui_token t, const char *after)
+{
+    char n[256];
+    (void)snprintf(n, sizeof n, "%s%s", tui_fg(t), after);
+    md_has(what, text, cols, 0, n);
 }
 
 static void test_markdown(void)
@@ -1504,10 +1529,10 @@ static void test_markdown(void)
     md_is("code fence without a language, followed by text", "```\nx\n```\ntext", 40, "```\n  x\n```\n\ntext");
     md_is("an unterminated fence (streaming)", "```py\nprint(1)", 40, "```py\n  print(1)\n```");
     md_is("a partial closing fence is not code", "```py\nx\n``", 40, "```py\n  x\n```");
-    md_has("highlighted C block: keyword coloured", "```c\nreturn 1;\n```", 40, 0, "\x1b[38;2;138;149;224mreturn");
+    md_has_tok("highlighted C block: keyword coloured", "```c\nreturn 1;\n```", 40, TUI_T_SYNTAX_KEYWORD, "return");
     md_is("highlighted C block: text unchanged", "```c\nreturn 1; // done\n```", 40, "```c\n  return 1; // done\n```");
-    md_has("unknown language stays plain", "```zzz\nreturn 1;\n```", 40, 0, "\x1b[36mreturn 1;");
-    md_has("no language stays plain", "```\nreturn 1;\n```", 40, 0, "\x1b[36mreturn 1;");
+    md_has_tok("unknown language stays plain", "```zzz\nreturn 1;\n```", 40, TUI_T_MD_CODE_BLOCK, "return 1;");
+    md_has_tok("no language stays plain", "```\nreturn 1;\n```", 40, TUI_T_MD_CODE_BLOCK, "return 1;");
     {
         tui_md_opts o = {NULL, 0, 0};
         tui_lines l = {0};
@@ -1517,7 +1542,7 @@ static void test_markdown(void)
         for (size_t i = 1; i + 1 < l.n; i++) {
             if (tui_width(l.lines[i], strlen(l.lines[i])) > 20)
                 fail("highlighted wrap", "line %zu is wider than 20 columns", i);
-            if (strstr(l.lines[i], "\x1b[38;2;168;170;184m"))
+            if (strstr(l.lines[i], tui_fg(TUI_T_SYNTAX_COMMENT)))
                 colored++;
         }
         if (l.n < 5 || colored != l.n - 2)
@@ -1543,8 +1568,8 @@ static void test_markdown(void)
     md_is("an autolink", "<https://x.dev>", 60, "https://x.dev");
     md_has("bold is SGR 1", "**b**", 40, 0, "\x1b[1m" "b");
     md_has("italic is SGR 3", "*i*", 40, 0, "\x1b[3m" "i");
-    md_has("inline code is cyan", "`c`", 40, 0, "\x1b[36m" "c");
-    md_has("a link is blue and underlined", "[t](http://u)", 40, 0, "\x1b[34m" "\x1b[4m");
+    md_has_tok("inline code is the mdCode colour", "`c`", 40, TUI_T_MD_CODE, "c");
+    md_has_tok("a link is the mdLink colour, underlined", "[t](http://u)", 40, TUI_T_MD_LINK, "\x1b[4m");
     md_has("a link becomes an OSC 8 hyperlink", "[docs](https://x.dev/a)", 60, 1, "\x1b]8;;https://x.dev/a\x1b\\");
     {
         char *with = md_plain("[docs](https://x.dev/a)", 60, 1);
@@ -1688,7 +1713,7 @@ static void test_view2(void)
     p = plain_lines(&l);
     if (!strstr(p, "red\nx") || strstr(p, "[31m") || !strstr(p, "Running... (esc to cancel)"))
         fail("bash block running: output cleaned, status shown", "%s", p);
-    if (!strstr(l.lines[1], "\x1b[2m"))
+    if (!strstr(l.lines[1], tui_fg(TUI_T_DIM)))
         fail("bash block: !! is dim", "%s", l.lines[1]);
     free(p);
     tui_lines_clear(&l);
@@ -2326,6 +2351,557 @@ static void test_render_fullscreen(void)
     pass("render: fullscreen viewport, dock, scrolling, selection, resize, exit output");
 }
 
+
+/* ---- themes (Pi's theme model) ----------------------------------------- */
+
+static void rgb_is(const char *what, const tui_theme *t, tui_token tok, int r, int g, int b)
+{
+    const tui_color *c = &t->c[tok];
+    if (c->kind != TUI_COLOR_RGB || c->r != r || c->g != g || c->b != b)
+        fail(what, "%s is %d,%d,%d (kind %d), want %d,%d,%d", tui_token_name(tok), c->r, c->g, c->b, c->kind, r, g, b);
+}
+
+static void parse_fails(const char *what, const char *json, const char *needle)
+{
+    tui_theme t;
+    char err[2048];
+    if (tui_theme_parse(json, strlen(json), "t.json", &t, err, sizeof err) == 0)
+        fail(what, "parsed");
+    if (!strstr(err, needle))
+        fail(what, "message \"%s\" lacks \"%s\"", err, needle);
+}
+
+/* A minimal valid theme: every required token set to the variable "c" (a colour), plus EXTRA inside "colors". */
+static char *theme_json(const char *top, const char *vars, const char *extra_colors, const char *skip)
+{
+    char *out = malloc(8192);
+    size_t o = (size_t)snprintf(out, 8192, "{%s\"vars\":{%s},\"colors\":{%s", top, vars, extra_colors);
+    for (int t = 0; t < TUI_T_N; t++) {
+        const char *n = tui_token_name((tui_token)t);
+        if (t == TUI_T_SCROLLBAR_TRACK || t == TUI_T_SCROLLBAR_THUMB || t == TUI_T_SEARCH_MATCH_BG ||
+            t == TUI_T_SEARCH_MATCH_TEXT || t == TUI_T_THINKING_MAX || (skip && strcmp(skip, n) == 0) ||
+            strstr(extra_colors, n))
+            continue;
+        o += (size_t)snprintf(out + o, 8192 - o, "%s\"%s\":\"c\"", out[o - 1] == '{' || out[o - 1] == ',' ? "" : ",", n);
+    }
+    snprintf(out + o, 8192 - o, "}}");
+    return out;
+}
+
+static void test_theme(void)
+{
+    tui_theme dark, light, t;
+    char err[2048];
+    int r, g, b;
+
+    /* the conversion against Pi's own okhslToRgb (packages/tui/src/oklab.ts) */
+    tui_okhsl_to_rgb(233, 0.41, 0.24, &r, &g, &b);
+    check_int("okhsl(233 41% 24%) r", r, 33);
+    check_int("okhsl(233 41% 24%) g", g, 59);
+    check_int("okhsl(233 41% 24%) b", b, 73);
+    tui_okhsl_to_rgb(0, 0, 0.5, &r, &g, &b);
+    check_int("okhsl gray r=g", r == g && g == b, 1);
+    pass("theme: okhsl conversion");
+
+    if (tui_theme_builtin("dark", &dark) != 0 || tui_theme_builtin("light", &light) != 0)
+        fail("builtin themes", "do not parse");
+    check_str("dark name", dark.name, "dark");
+    check_int("dark appearance", dark.appearance, 0);
+    check_int("light appearance", light.appearance, 1);
+    check_int("no other built-in", tui_theme_builtin("solarized", &t), -1);
+    /* five tokens each, exact sRGB (the values Pi's own conversion gives for dark.json and light.json) */
+    rgb_is("dark userMessageBg", &dark, TUI_T_USER_MESSAGE_BG, 33, 59, 73);
+    rgb_is("dark border", &dark, TUI_T_BORDER, 95, 168, 204);
+    rgb_is("dark mdHeading", &dark, TUI_T_MD_HEADING, 205, 154, 34);
+    rgb_is("dark syntaxKeyword", &dark, TUI_T_SYNTAX_KEYWORD, 105, 173, 208);
+    rgb_is("dark toolSuccessBg", &dark, TUI_T_TOOL_SUCCESS_BG, 37, 65, 49);
+    rgb_is("light userMessageBg", &light, TUI_T_USER_MESSAGE_BG, 223, 231, 236);
+    rgb_is("light border", &light, TUI_T_BORDER, 61, 142, 179);
+    rgb_is("light mdHeading", &light, TUI_T_MD_HEADING, 143, 104, 2);
+    rgb_is("light syntaxKeyword", &light, TUI_T_SYNTAX_KEYWORD, 47, 120, 153);
+    rgb_is("light toolSuccessBg", &light, TUI_T_TOOL_SUCCESS_BG, 222, 233, 225);
+    /* a variable reference resolves to the variable's colour; the optional tokens inherit */
+    rgb_is("dark accent is violet", &dark, TUI_T_ACCENT, 167, 152, 215);
+    rgb_is("dark mdListBullet is violet", &dark, TUI_T_MD_LIST_BULLET, 167, 152, 215);
+    check_int("dark scrollbarTrack is its own", dark.c[TUI_T_SCROLLBAR_TRACK].kind, TUI_COLOR_RGB);
+    pass("theme: built-in dark and light, exact RGB");
+
+    {
+        char *j = theme_json("\"name\":\"mine\",", "\"c\":\"#102030\"", "\"muted\":\"#0af\",\"text\":\"\",\"accent\":39,", NULL);
+        if (tui_theme_parse(j, strlen(j), "mine.json", &t, err, sizeof err) != 0)
+            fail("custom theme", "%s", err);
+        check_str("custom name", t.name, "mine");
+        check_int("appearance not declared", t.appearance, -1);
+        rgb_is("hex #102030", &t, TUI_T_BORDER, 0x10, 0x20, 0x30);
+        rgb_is("hex #0af", &t, TUI_T_MUTED, 0x00, 0xaa, 0xff);
+        check_int("\"\" is the terminal default", t.c[TUI_T_TEXT].kind, TUI_COLOR_DEFAULT);
+        check_int("an integer is a 256-colour index", t.c[TUI_T_ACCENT].kind, TUI_COLOR_INDEX);
+        check_int("the index", t.c[TUI_T_ACCENT].index, 39);
+        rgb_is("scrollbarTrack falls back to muted", &t, TUI_T_SCROLLBAR_TRACK, 0x00, 0xaa, 0xff);
+        check_int("scrollbarThumb falls back to text (the default)", t.c[TUI_T_SCROLLBAR_THUMB].kind, TUI_COLOR_DEFAULT);
+        rgb_is("searchMatchBg falls back to selectedBg", &t, TUI_T_SEARCH_MATCH_BG, 0x10, 0x20, 0x30);
+        rgb_is("thinkingMax falls back to thinkingXhigh", &t, TUI_T_THINKING_MAX, 0x10, 0x20, 0x30);
+        free(j);
+        j = theme_json("\"name\":\"m\",\"appearance\":\"light\",\"$schema\":\"x\",\"export\":{\"pageBg\":\"#fff\"},",
+                       "\"c\":\"b\",\"b\":\"oklch(62% 0.1 200)\"", "", NULL);
+        if (tui_theme_parse(j, strlen(j), "m.json", &t, err, sizeof err) != 0)
+            fail("chained variables, oklch, appearance, $schema, export", "%s", err);
+        check_int("declared appearance", t.appearance, 1);
+        check_int("oklch resolves through two variables", t.c[TUI_T_BORDER].kind, TUI_COLOR_RGB);
+        free(j);
+    }
+    pass("theme: custom theme files, every colour form, fallbacks");
+
+    {
+        char *j = theme_json("\"name\":\"m\",", "\"c\":\"#000\"", "", "bashMode");
+        parse_fails("a missing token", j, "Missing required color tokens:\n  - bashMode");
+        free(j);
+        j = theme_json("\"name\":\"m\",", "\"c\":\"#000\"", "\"nonsense\":\"c\",", NULL);
+        parse_fails("an unknown token", j, "nonsense");
+        free(j);
+        j = theme_json("\"name\":\"m\",", "\"c\":\"nowhere\"", "", NULL);
+        parse_fails("a missing variable", j, "Variable reference not found: nowhere");
+        free(j);
+        j = theme_json("\"name\":\"m\",", "\"c\":\"d\",\"d\":\"c\"", "", NULL);
+        parse_fails("a circular variable", j, "Circular variable reference detected");
+        free(j);
+        j = theme_json("\"name\":\"a/b\",", "\"c\":\"#000\"", "", NULL);
+        parse_fails("a name with a slash", j, "cannot contain \"/\"");
+        free(j);
+        j = theme_json("\"name\":\"m\",\"extra\":1,", "\"c\":\"#000\"", "", NULL);
+        parse_fails("an unknown top-level key", j, "extra");
+        free(j);
+        j = theme_json("\"name\":\"m\",", "\"c\":\"okhsl(10 200% 50%)\"", "", NULL);
+        parse_fails("an out-of-range okhsl", j, "s must be between 0 and 1");
+        free(j);
+        j = theme_json("\"name\":\"m\",", "\"c\":\"red\"", "", NULL);
+        parse_fails("a bare colour name is a variable", j, "Variable reference not found: red");
+        free(j);
+        j = theme_json("\"name\":\"m\",", "\"c\":300", "", NULL);
+        parse_fails("an index over 255", j, "0 to 255");
+        free(j);
+    }
+    parse_fails("not JSON", "{\"name\":", "Failed to parse theme t.json");
+    parse_fails("not an object", "[1]", "expected an object");
+    if (tui_theme_parse("\xEF\xBB\xBF{}", 5, "bom.json", &t, err, sizeof err) == 0 || !strstr(err, "Invalid theme \"bom.json\""))
+        fail("a BOM is skipped", "%s", err);
+    pass("theme: Pi's validation messages");
+
+    /* the SGR sequences: truecolor, the 256-colour fallback as Pi's rgbToAnsi256, and the terminal default */
+    tui_theme_use(&dark, 1);
+    check_str("truecolor foreground", tui_fg(TUI_T_MD_HEADING), "\x1b[38;2;205;154;34m");
+    check_str("truecolor background", tui_bg(TUI_T_USER_MESSAGE_BG), "\x1b[48;2;33;59;73m");
+    tui_theme_use(&dark, 0);
+    check_str("256-colour foreground", tui_fg(TUI_T_MD_HEADING), "\x1b[38;5;172m");
+    check_str("256-colour background", tui_bg(TUI_T_USER_MESSAGE_BG), "\x1b[48;5;23m");
+    check_str("256-colour border", tui_fg(TUI_T_BORDER), "\x1b[38;5;74m");
+    check_str("256-colour thinkingHigh", tui_fg(TUI_T_THINKING_HIGH), "\x1b[38;5;104m");
+    tui_theme_use(&light, 0);
+    check_str("light 256-colour userMessageBg", tui_bg(TUI_T_USER_MESSAGE_BG), "\x1b[48;5;189m");
+    check_str("light 256-colour syntaxKeyword", tui_fg(TUI_T_SYNTAX_KEYWORD), "\x1b[38;5;30m");
+    {
+        char *j = theme_json("\"name\":\"m\",", "\"c\":\"#000\"", "\"text\":\"\",\"accent\":39,", NULL);
+        (void)tui_theme_parse(j, strlen(j), "m", &t, err, sizeof err);
+        tui_theme_use(&t, 1);
+        check_str("terminal-default foreground", tui_fg(TUI_T_TEXT), "\x1b[39m");
+        check_str("terminal-default background", tui_bg(TUI_T_TEXT), "\x1b[49m");
+        check_str("an index is the same in truecolor", tui_fg(TUI_T_ACCENT), "\x1b[38;5;39m");
+        free(j);
+    }
+    check_int("rgbToAnsi256: gray ramp", tui_rgb_to_256(128, 128, 128), 244);
+    check_int("rgbToAnsi256: cube", tui_rgb_to_256(255, 0, 0), 196);
+    {
+        tui_hl_theme h;
+        tui_theme_use(&dark, 1);
+        tui_hl_theme_current(&h);
+        check_str("highlight keyword is syntaxKeyword", h.sgr[TUI_HL_KEYWORD], "\x1b[38;2;105;173;208m");
+        check_str("highlight add is toolDiffAdded", h.sgr[TUI_HL_ADD], tui_fg(TUI_T_TOOL_DIFF_ADDED));
+    }
+    pass("theme: SGR sequences, 256-colour fallback, terminal default");
+
+    /* until a theme is chosen the current one follows the environment */
+    tui_theme_follow_env();
+    setenv("COLORTERM", "truecolor", 1);
+    unsetenv("COLORFGBG");
+    check_str("env: dark by default", tui_bg(TUI_T_USER_MESSAGE_BG), "\x1b[48;2;33;59;73m");
+    setenv("COLORFGBG", "0;15", 1);
+    check_str("env: COLORFGBG 15 is light", tui_bg(TUI_T_USER_MESSAGE_BG), "\x1b[48;2;223;231;236m");
+    setenv("COLORFGBG", "15;7", 1);
+    check_int("Pi: bg 7 is light", tui_terminal_light(NULL), 1);
+    check_int("Pi: bg 8 is dark", tui_terminal_light("7;8"), 0);
+    check_int("Pi: bg 6 is dark", tui_terminal_light("7;6"), 0);
+    check_int("Pi: bg 9 is light", tui_terminal_light("0;9"), 1);
+    check_int("Pi: rxvt fg;xpm;bg", tui_terminal_light("0;default;15"), 1);
+    check_int("Pi: default is dark", tui_terminal_light("0;default"), 0);
+    check_int("Pi: an index over 15 says nothing", tui_terminal_light("0;100"), 0);
+    setenv("COLORTERM", "", 1);
+    setenv("COLORFGBG", "0;15", 1);
+    check_str("env: 256 colours without COLORTERM", tui_bg(TUI_T_USER_MESSAGE_BG), "\x1b[48;5;189m");
+    unsetenv("COLORFGBG");
+    unsetenv("COLORTERM");
+    tui_theme_use(&dark, 1);
+    tui_theme_follow_env();
+    pass("theme: dark/light by COLORFGBG as Pi decides");
+
+    {
+        char buf[64];
+        check_str("setting: a name", tui_theme_setting_name("solarized", 0, buf, sizeof buf), "solarized");
+        check_str("setting: none is system, dark", tui_theme_setting_name(NULL, 0, buf, sizeof buf), "dark");
+        check_str("setting: system, light", tui_theme_setting_name("system", 1, buf, sizeof buf), "light");
+        check_str("setting: light/dark in a light terminal", tui_theme_setting_name("sol-light/sol-dark", 1, buf, sizeof buf), "sol-light");
+        check_str("setting: light/dark in a dark terminal", tui_theme_setting_name("sol-light / sol-dark", 0, buf, sizeof buf), "sol-dark");
+        check_str("setting: a/b/c is invalid", tui_theme_setting_name("a/b/c", 1, buf, sizeof buf), "light");
+        check_str("setting: /b is invalid", tui_theme_setting_name("/b", 0, buf, sizeof buf), "dark");
+    }
+    pass("theme: the theme setting's forms");
+}
+
+static void write_file(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "w");
+    if (!f)
+        fail("write_file", "%s", path);
+    fputs(text, f);
+    fclose(f);
+}
+
+static void test_themeset(void)
+{
+    char dir[256], home[320], ws[320], p[400], *warn = NULL;
+    tui_themeset s;
+    char *good, *proj, *dup;
+    (void)snprintf(dir, sizeof dir, "%s/pic-themes.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    if (!mkdtemp(dir))
+        fail("mkdtemp", "%s", dir);
+    (void)snprintf(home, sizeof home, "%s/home", dir);
+    (void)snprintf(ws, sizeof ws, "%s/ws", dir);
+    (void)snprintf(p, sizeof p, "%s/home/.pic", dir);
+    mkdir(home, 0700), mkdir(p, 0700);
+    (void)snprintf(p, sizeof p, "%s/home/.pic/themes", dir);
+    mkdir(p, 0700);
+    mkdir(ws, 0700);
+    (void)snprintf(p, sizeof p, "%s/ws/.pic", dir);
+    mkdir(p, 0700);
+    (void)snprintf(p, sizeof p, "%s/ws/.pic/themes", dir);
+    mkdir(p, 0700);
+    good = theme_json("\"name\":\"mine\",", "\"c\":\"#102030\"", "", NULL);
+    proj = theme_json("\"name\":\"projonly\",", "\"c\":\"#405060\"", "", NULL);
+    dup = theme_json("\"name\":\"mine\",", "\"c\":\"#ffffff\"", "", NULL);
+    (void)snprintf(p, sizeof p, "%s/home/.pic/themes/mine.json", dir);
+    write_file(p, good);
+    (void)snprintf(p, sizeof p, "%s/home/.pic/themes/broken.json", dir);
+    write_file(p, "{\"name\":\"broken\",\"colors\":{}}");
+    (void)snprintf(p, sizeof p, "%s/home/.pic/themes/notes.txt", dir);
+    write_file(p, "not a theme");
+    (void)snprintf(p, sizeof p, "%s/home/.pic/themes/sys.json", dir);
+    {
+        char *sysj = theme_json("\"name\":\"system\",", "\"c\":\"#000\"", "", NULL);
+        write_file(p, sysj);
+        free(sysj);
+    }
+    (void)snprintf(p, sizeof p, "%s/ws/.pic/themes/proj.json", dir);
+    write_file(p, proj);
+    (void)snprintf(p, sizeof p, "%s/ws/.pic/themes/dup.json", dir);
+    write_file(p, dup);
+
+    if (tui_themeset_load(&s, home, ws, 0, &warn) != 0)
+        fail("themeset", "load");
+    check_int("untrusted workspace: dark, light, mine", (long)s.n, 3);
+    check_str("sorted: dark first", s.t[0].name, "dark");
+    check_str("then light", s.t[1].name, "light");
+    check_str("then the custom one", s.t[2].name, "mine");
+    check_int("custom themes remember their file", s.t[2].path[0] != 0, 1);
+    check_int("built-in themes have no file", s.t[0].path[0], 0);
+    if (!strstr(warn, "broken.json") || !strstr(warn, "Missing required color tokens"))
+        fail("themeset warnings", "no report of the invalid file: %s", warn);
+    if (!strstr(warn, "\"system\" is a reserved name"))
+        fail("themeset warnings", "no report of the reserved name: %s", warn);
+    if (strstr(warn, "projonly") || strstr(warn, "dup.json"))
+        fail("themeset warnings", "the untrusted project's themes were read: %s", warn);
+    check_int("find", tui_themeset_find(&s, "mine") != NULL, 1);
+    check_int("find: not there", tui_themeset_find(&s, "projonly") == NULL, 1);
+    free(warn);
+    tui_themeset_free(&s);
+
+    if (tui_themeset_load(&s, home, ws, 1, &warn) != 0)
+        fail("themeset", "load trusted");
+    check_int("trusted workspace adds its themes", (long)s.n, 4);
+    check_int("the project's theme is found", tui_themeset_find(&s, "projonly") != NULL, 1);
+    {
+        const tui_theme *m = tui_themeset_find(&s, "mine");
+        check_int("the user's theme wins a name two files claim", m && m->c[TUI_T_BORDER].r == 0x10, 1);
+    }
+    if (!strstr(warn, "Theme name \"mine\" collision"))
+        fail("themeset warnings", "no collision report: %s", warn);
+    free(warn);
+    tui_themeset_free(&s);
+    free(good);
+    free(proj);
+    free(dup);
+    {
+        char cmd[400];
+        (void)snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
+        if (system(cmd) != 0)
+            fail("cleanup", "%s", dir);
+    }
+    pass("themeset: user themes, project themes only when trusted, invalid files and collisions reported");
+}
+
+/* ---- keybindings ------------------------------------------------------- */
+
+static tui_key mkkey(unsigned mods, const char *base, tui_key_kind kind)
+{
+    tui_key k;
+    memset(&k, 0, sizeof k);
+    k.kind = kind;
+    k.mods = mods;
+    snprintf(k.base, sizeof k.base, "%s", base);
+    return k;
+}
+
+/* What the key becomes under the map: the kind's name, or "dropped". */
+static const char *resolved(const tui_keymap *m, unsigned mods, const char *base, tui_key_kind kind)
+{
+    tui_key k = mkkey(mods, base, kind);
+    return tui_keymap_apply(m, &k) ? key_name(k.kind) : "dropped";
+}
+
+static char *keys_warn(tui_keymap *m, const char *json)
+{
+    char *w = NULL;
+    if (tui_keymap_load(m, json, strlen(json), "kb.json", &w) != 0)
+        fail("keymap load", "oom");
+    return w;
+}
+
+static void test_keymap(void)
+{
+    tui_keymap *m = tui_keymap_new();
+    tui_keyid id;
+    char keys[200], *w;
+    int i;
+
+    check_int("ctrl+x", tui_keyid_parse("ctrl+x", &id), 0);
+    check_int("its modifiers", (long)id.mods, TUI_MOD_CTRL);
+    check_str("its base", id.base, "x");
+    check_int("shift+ctrl+p", tui_keyid_parse("shift+ctrl+p", &id), 0);
+    check_int("modifiers in any order", (long)id.mods, TUI_MOD_CTRL | TUI_MOD_SHIFT);
+    check_int("esc is escape", tui_keyid_parse("esc", &id) == 0 && strcmp(id.base, "escape") == 0, 1);
+    check_int("return is enter", tui_keyid_parse("return", &id) == 0 && strcmp(id.base, "enter") == 0, 1);
+    check_int("pageUp", tui_keyid_parse("ctrl+pageUp", &id), 0);
+    check_int("ctrl+-", tui_keyid_parse("ctrl+-", &id), 0);
+    check_int("ctrl+]", tui_keyid_parse("ctrl+]", &id), 0);
+    check_int("ctrl++", tui_keyid_parse("ctrl++", &id), 0);
+    check_int("super+k", tui_keyid_parse("super+k", &id), 0);
+    check_int("four modifiers", tui_keyid_parse("ctrl+shift+alt+super+k", &id), 0);
+    check_int("f12", tui_keyid_parse("alt+f12", &id), 0);
+    check_int("a repeated modifier is invalid", tui_keyid_parse("ctrl+ctrl+x", &id), -1);
+    check_int("a modifier alone is invalid", tui_keyid_parse("ctrl+", &id), -1);
+    check_int("upper case is invalid", tui_keyid_parse("Ctrl+x", &id), -1);
+    check_int("an unknown key name is invalid", tui_keyid_parse("ctrl+pagedown", &id), -1);
+    check_int("an empty string is invalid", tui_keyid_parse("", &id), -1);
+    check_int("two keys are invalid", tui_keyid_parse("ctrl+x+y", &id), -1);
+    check_int("f13 is invalid", tui_keyid_parse("f13", &id), -1);
+    pass("keymap: Pi's key syntax");
+
+    /* Pi's action names and defaults */
+    check_int("every action Pi defines, and pic's redraw", (long)tui_keymap_count(), 91);
+    i = tui_keymap_find("app.exit");
+    tui_keymap_keys(m, (size_t)i, keys, sizeof keys);
+    check_str("app.exit default", keys, "ctrl+d");
+    tui_keymap_keys(m, (size_t)tui_keymap_find("tui.input.newLine"), keys, sizeof keys);
+    check_str("tui.input.newLine defaults", keys, "shift+enter, ctrl+j");
+    tui_keymap_keys(m, (size_t)tui_keymap_find("app.model.cycleBackward"), keys, sizeof keys);
+    check_str("app.model.cycleBackward defaults", keys, "shift+ctrl+p, ctrl+n");
+    tui_keymap_keys(m, (size_t)tui_keymap_find("app.session.new"), keys, sizeof keys);
+    check_str("app.session.new has none", keys, "");
+    tui_keymap_keys(m, (size_t)tui_keymap_find("tui.editor.cursorWordLeft"), keys, sizeof keys);
+    check_str("tui.editor.cursorWordLeft defaults", keys, "alt+left, ctrl+left, alt+b");
+    check_str("a description", tui_keymap_desc((size_t)tui_keymap_find("app.tools.expand")), "Toggle tool output");
+    check_int("an unknown action", tui_keymap_find("app.nothing"), -1);
+    pass("keymap: action names and defaults");
+
+    /* the defaults translate every key pic decodes to what it did */
+    check_str("default ctrl+d", resolved(m, TUI_MOD_CTRL, "d", TUI_KEY_CTRL_D), "CTRL_D");
+    check_str("default ctrl+a is line start", resolved(m, TUI_MOD_CTRL, "a", TUI_KEY_HOME), "HOME");
+    check_str("default escape", resolved(m, 0, "escape", TUI_KEY_ESC), "ESC");
+    check_str("default shift+tab", resolved(m, TUI_MOD_SHIFT, "tab", TUI_KEY_BACKTAB), "BACKTAB");
+    check_str("default alt+enter", resolved(m, TUI_MOD_ALT, "enter", TUI_KEY_ALT_ENTER), "ALT_ENTER");
+    check_str("default alt+up", resolved(m, TUI_MOD_ALT, "up", TUI_KEY_ALT_UP), "ALT_UP");
+    check_str("default pageUp", resolved(m, 0, "pageUp", TUI_KEY_PAGEUP), "PAGEUP");
+    check_str("default ctrl+home", resolved(m, TUI_MOD_CTRL, "home", TUI_KEY_CTRL_HOME), "CTRL_HOME");
+    check_str("default ctrl+left is word left", resolved(m, TUI_MOD_CTRL, "left", TUI_KEY_WORD_LEFT), "WORD_LEFT");
+    check_str("default shift+ctrl+p", resolved(m, TUI_MOD_CTRL | TUI_MOD_SHIFT, "p", TUI_KEY_CTRL_P_BACK), "CTRL_P_BACK");
+    check_str("default ctrl+-", resolved(m, TUI_MOD_CTRL, "-", TUI_KEY_UNDO), "UNDO");
+    check_str("default ctrl+] jump", resolved(m, TUI_MOD_CTRL, "]", TUI_KEY_JUMP), "JUMP");
+    check_str("default ctrl+alt+] jump back", resolved(m, TUI_MOD_CTRL | TUI_MOD_ALT, "]", TUI_KEY_JUMP_BACK), "JUMP_BACK");
+    check_str("text passes", resolved(m, 0, "", TUI_KEY_CHAR), "CHAR");
+    check_str("a key bound to nothing is dropped", resolved(m, TUI_MOD_CTRL, "r", TUI_KEY_OTHER), "dropped");
+    check_str("shift+up pages the transcript (a Mac-reachable PageUp)", resolved(m, TUI_MOD_SHIFT, "up", TUI_KEY_UP), "PAGEUP");
+    check_str("shift+down pages down", resolved(m, TUI_MOD_SHIFT, "down", TUI_KEY_DOWN), "PAGEDOWN");
+    check_str("shift+pageDown jumps to the end", resolved(m, TUI_MOD_SHIFT, "pageDown", TUI_KEY_PAGEDOWN), "CTRL_END");
+    check_str("shift+pageUp jumps to the top", resolved(m, TUI_MOD_SHIFT, "pageUp", TUI_KEY_PAGEUP), "CTRL_HOME");
+    check_str("ctrl+q queues a follow-up (Alt+Enter needs Option as Meta)", resolved(m, TUI_MOD_CTRL, "q", TUI_KEY_OTHER), "ALT_ENTER");
+    check_str("alt+enter still does", resolved(m, TUI_MOD_ALT, "enter", TUI_KEY_ALT_ENTER), "ALT_ENTER");
+    check_str("alt+p opens the model picker", resolved(m, TUI_MOD_ALT, "p", TUI_KEY_OTHER), "CTRL_L");
+    check_str("alt+t cycles thinking", resolved(m, TUI_MOD_ALT, "t", TUI_KEY_OTHER), "BACKTAB");
+    check_str("ctrl+n is the previous model", resolved(m, TUI_MOD_CTRL, "n", TUI_KEY_OTHER), "CTRL_P_BACK");
+    check_str("ctrl+l redraws (Claude Code), not the model picker", resolved(m, TUI_MOD_CTRL, "l", TUI_KEY_CTRL_L), "ACTION");
+    {
+        tui_key k = mkkey(TUI_MOD_CTRL, "l", TUI_KEY_CTRL_L);
+        (void)tui_keymap_apply(m, &k);
+        check_int("the redraw action", k.action, TUI_ACT_REDRAW);
+    }
+    pass("keymap: defaults give the keys' usual kinds");
+
+    /* user overrides in Pi's format */
+    w = keys_warn(m, "{\"$schema\":\"https://pi.dev/schemas/keybindings.schema.json\","
+                     "\"app.exit\":\"ctrl+q\",\"app.suspend\":[],\"app.session.new\":[\"ctrl+shift+n\",\"alt+n\"],"
+                     "\"tui.editor.cursorLineStart\":\"ctrl+shift+a\"}");
+    check_str("no warnings for a good file", w, "");
+    free(w);
+    check_str("app.exit moved: ctrl+q", resolved(m, TUI_MOD_CTRL, "q", TUI_KEY_OTHER), "CTRL_D");
+    check_str("ctrl+d is now delete (the editor's own binding)", resolved(m, TUI_MOD_CTRL, "d", TUI_KEY_CTRL_D), "DELETE");
+    check_str("a disabled action: ctrl+z is dropped", resolved(m, TUI_MOD_CTRL, "z", TUI_KEY_CTRL_Z), "dropped");
+    check_str("cursorLineStart replaced: ctrl+a is dropped", resolved(m, TUI_MOD_CTRL, "a", TUI_KEY_HOME), "dropped");
+    check_str("home is dropped too (a value replaces the defaults)", resolved(m, 0, "home", TUI_KEY_HOME), "dropped");
+    check_str("the new key works", resolved(m, TUI_MOD_CTRL | TUI_MOD_SHIFT, "a", TUI_KEY_OTHER), "HOME");
+    check_str("an unassigned action gets a key: ctrl+shift+n", resolved(m, TUI_MOD_CTRL | TUI_MOD_SHIFT, "n", TUI_KEY_OTHER), "ACTION");
+    {
+        tui_key k = mkkey(TUI_MOD_ALT, "n", TUI_KEY_OTHER);
+        check_int("the action key applies", tui_keymap_apply(m, &k), 1);
+        check_int("and says which action", k.action, TUI_ACT_SESSION_NEW);
+    }
+    tui_keymap_keys(m, (size_t)tui_keymap_find("app.session.new"), keys, sizeof keys);
+    check_str("effective keys as written", keys, "ctrl+shift+n, alt+n");
+    {
+        char letters[40];
+        tui_keymap_alt_letters(m, letters);
+        if (!strchr(letters, 'n') || !strchr(letters, 'b') || !strchr(letters, 'y'))
+            fail("alt letters", "\"%s\"", letters);
+    }
+    pass("keymap: overrides replace defaults, [] disables, unassigned actions bind");
+
+    /* a file's problems */
+    w = keys_warn(m, "{\"app.exit\":\"ctrl+ctrl+q\",\"nope.action\":\"ctrl+q\",\"app.clear\":[\"ctrl+x\",\"bogus key\"],\"app.interrupt\":5}");
+    if (!strstr(w, "kb.json: ctrl+ctrl+q is not a valid key for app.exit") && !strstr(w, "\"ctrl+ctrl+q\" is not a valid key for app.exit"))
+        fail("invalid key warning", "%s", w);
+    if (!strstr(w, "unknown action \"nope.action\" is ignored"))
+        fail("unknown action warning", "%s", w);
+    if (!strstr(w, "bogus key is not a valid key for app.clear"))
+        fail("invalid list entry warning", "%s", w);
+    if (!strstr(w, "app.interrupt needs a key or a list of keys"))
+        fail("invalid value warning", "%s", w);
+    free(w);
+    check_str("an invalid value keeps the default (app.exit)", resolved(m, TUI_MOD_CTRL, "d", TUI_KEY_CTRL_D), "CTRL_D");
+    check_str("an invalid list keeps the default (app.clear)", resolved(m, TUI_MOD_CTRL, "c", TUI_KEY_CTRL_C), "CTRL_C");
+    check_str("and does not take its good entries", resolved(m, TUI_MOD_CTRL, "x", TUI_KEY_CTRL_X), "CTRL_X");
+    w = keys_warn(m, "{\"app.exit\":\"ctrl+q\",\"app.suspend\":\"ctrl+q\",\"app.tools.expand\":\"ctrl+o\"}");
+    if (!strstr(w, "ctrl+q is bound to more than one action (app.exit, app.suspend)"))
+        fail("conflict warning", "%s", w);
+    if (strstr(w, "ctrl+o"))
+        fail("conflict warning", "a lone binding is no conflict: %s", w);
+    free(w);
+    check_str("a conflict resolves to the first action: ctrl+q", resolved(m, TUI_MOD_CTRL, "q", TUI_KEY_OTHER), "CTRL_D");
+    w = keys_warn(m, "{\"app.exit\":\"ctrl+q\",\"app.suspend\":\"shift+ctrl+q\",\"app.model.select\":\"ctrl+shift+q\"}");
+    if (!strstr(w, "shift+ctrl+q is bound to more than one action (app.suspend, app.model.select)"))
+        fail("conflict warning, modifiers in another order", "%s", w);
+    free(w);
+    w = keys_warn(m, "{not json");
+    if (!strstr(w, "kb.json:") || !strstr(w, "using the default keybindings"))
+        fail("malformed file", "%s", w);
+    free(w);
+    check_str("a malformed file leaves the defaults", resolved(m, TUI_MOD_CTRL, "d", TUI_KEY_CTRL_D), "CTRL_D");
+    w = keys_warn(m, "[1]");
+    if (!strstr(w, "expected an object"))
+        fail("array file", "%s", w);
+    free(w);
+    w = keys_warn(m, "{\"cursorUp\":\"ctrl+p\",\"submit\":\"ctrl+s\",\"tui.input.submit\":\"enter\"}");
+    check_str("legacy names are migrated without a warning", w, "");
+    free(w);
+    check_str("legacy cursorUp: ctrl+p", resolved(m, TUI_MOD_CTRL, "p", TUI_KEY_OTHER), "CTRL_P"); /* app.model.cycleForward still first */
+    check_str("legacy submit loses to the new name", resolved(m, TUI_MOD_CTRL, "s", TUI_KEY_CTRL_S), "CTRL_S");
+    pass("keymap: invalid entries, unknown actions, conflicts, malformed files, legacy names");
+
+    {
+        char *h;
+        w = keys_warn(m, "{\"app.exit\":\"ctrl+q\",\"app.suspend\":[]}");
+        free(w);
+        h = tui_keymap_hotkeys(m);
+        if (!strstr(h, "ctrl+q") || !strstr(h, "app.exit") || !strstr(h, "Exit when editor is empty"))
+            fail("hotkeys", "app.exit missing: %s", h);
+        if (strstr(h, "app.suspend"))
+            fail("hotkeys", "a disabled action is listed: %s", h);
+        if (!strstr(h, "tui.editor.cursorLeft") || !strstr(h, "left, ctrl+b"))
+            fail("hotkeys", "defaults missing: %s", h);
+        if (strstr(h, "app.tree.foldOrUp"))
+            fail("hotkeys", "an action pic does nothing for is listed: %s", h);
+        free(h);
+    }
+    pass("keymap: /hotkeys shows the effective bindings");
+    tui_keymap_free(m);
+}
+
+/* The decoder gives keys the names keybindings use. */
+static void test_key_ids(void)
+{
+    static const struct {
+        const char *bytes;
+        unsigned mods;
+        const char *base;
+    } cases[] = {
+        {"\x01", TUI_MOD_CTRL, "a"},
+        {"\x11", TUI_MOD_CTRL, "q"},
+        {"\x7f", 0, "backspace"},
+        {"\r", 0, "enter"},
+        {"\x1b[Z", TUI_MOD_SHIFT, "tab"},
+        {"\x1b[1;3A", TUI_MOD_ALT, "up"},
+        {"\x1b[1;5D", TUI_MOD_CTRL, "left"},
+        {"\x1b[1;6A", TUI_MOD_CTRL | TUI_MOD_SHIFT, "up"},
+        {"\x1b[5~", 0, "pageUp"},
+        {"\x1b[6;5~", TUI_MOD_CTRL, "pageDown"},
+        {"\x1b[3;3~", TUI_MOD_ALT, "delete"},
+        {"\x1b[2~", 0, "insert"},
+        {"\x1b[15~", 0, "f5"},
+        {"\x1b[24~", 0, "f12"},
+        {"\x1bOP", 0, "f1"},
+        {"\x1b[112;6u", TUI_MOD_CTRL | TUI_MOD_SHIFT, "p"},
+        {"\x1b[13;2u", TUI_MOD_SHIFT, "enter"},
+        {"\x1b[27;5;118~", TUI_MOD_CTRL, "v"},
+        {"\x1b[113;9u", TUI_MOD_SUPER, "q"},
+        {"\x1b[27u", 0, "escape"},
+        {"\x1b" "b", TUI_MOD_ALT, "b"},
+        {"\x1b\x1d", TUI_MOD_CTRL | TUI_MOD_ALT, "]"},
+        {"\x1f", TUI_MOD_CTRL, "-"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        tui_keys *k = tui_keys_new();
+        tui_key key;
+        size_t n = strlen(cases[i].bytes);
+        if (cases[i].bytes[0] == '\x1b' && n == 2 && cases[i].bytes[1] == '[')
+            n = 2;
+        tui_keys_feed(k, cases[i].bytes, n);
+        if (!tui_keys_next(k, &key))
+            fail("key ids", "case %zu decoded nothing", i);
+        if (key.mods != cases[i].mods || strcmp(key.base, cases[i].base) != 0)
+            fail("key ids", "case %zu: mods %u base \"%s\", want %u \"%s\"", i, key.mods, key.base, cases[i].mods, cases[i].base);
+        tui_keys_free(k);
+    }
+    {
+        tui_keys *k = tui_keys_new();
+        tui_key key;
+        tui_keys_feed(k, "\x1bq", 2);
+        check_int("alt+q is Escape then q by default", tui_keys_next(k, &key) && key.kind == TUI_KEY_ESC && tui_keys_next(k, &key) && key.kind == TUI_KEY_CHAR, 1);
+        tui_keys_alt_letters(k, "q");
+        tui_keys_feed(k, "\x1bq\x1bw", 4);
+        if (!tui_keys_next(k, &key) || key.kind != TUI_KEY_OTHER || key.mods != TUI_MOD_ALT || strcmp(key.base, "q") != 0)
+            fail("alt letters", "alt+q is not a key once asked for");
+        check_int("other alt+letters stay Escape and the letter", tui_keys_next(k, &key) && key.kind == TUI_KEY_ESC, 1);
+        tui_keys_free(k);
+    }
+    pass("keymap: the decoder names keys as keybindings do; alt letters on request");
+}
+
 int main(void)
 {
     test_width();
@@ -2347,5 +2923,9 @@ int main(void)
     test_viewport();
     test_keys_fullscreen();
     test_render_fullscreen();
+    test_theme();
+    test_themeset();
+    test_keymap();
+    test_key_ids();
     return 0;
 }
