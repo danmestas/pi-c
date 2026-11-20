@@ -127,129 +127,321 @@ static int blank(const char *t, size_t n) {
     return 1;
 }
 
-/* pic_content(seq, body, shape, vision): the content of user or tool_result
- * entry SEQ, whose text is BODY, with its images, as JSON in SHAPE; NULL when
- * it has no images (callers send BODY as they always have). VISION is
- * whether the model takes images; when it does not, Pi's transformMessages
- * puts one placeholder where they were. Shapes, as Pi's adapters build them:
- *   pi              [text, image...] in Pi's own blocks (sessions, export)
- *   pi-images       [image...] alone (events add them after the text)
- *   anthropic-user  [text unless blank, image... | placeholder]
- *   anthropic-tool  [text, image...], or the text and placeholder as a string
- *   chat-user       [text unless empty, image_url... | placeholder]
- *   chat-tool       the text (with the placeholder) as a string
- *   chat-tool-images image_url parts alone, NULL without vision (they go
- *                   after the run of tool results in a user message)
- *   responses-user  [input_text, input_image... | placeholder]
- *   responses-tool  [input_text unless blank, input_image...], or a string */
+/* One block of an entry's content as it goes out: text (owned) or an image
+ * (mime and base64 data, owned). */
+typedef struct {
+    char *text, *mime, *data;
+} block;
+
+static char *dup_text(const char *t) {
+    size_t n = strlen(t);
+    char *p = sqlite3_malloc64(n + 1);
+    if (p) {
+        memcpy(p, t, n + 1);
+    }
+    return p;
+}
+
+static void text_block(sqlite3_str *out, const char *type, const char *text) {
+    sqlite3_str_appendf(out, "{\"type\":\"%s\",\"text\":", type);
+    json_string(out, text, strlen(text));
+    sqlite3_str_appendchar(out, 1, '}');
+}
+
+static void image_block(sqlite3_str *out, const char *shape, const block *b) {
+    if (strncmp(shape, "pi", 2) == 0) {
+        sqlite3_str_appendf(out, "{\"type\":\"image\",\"data\":\"%s\",\"mimeType\":\"%s\"}", b->data, b->mime);
+    } else if (strncmp(shape, "anthropic", 9) == 0) {
+        sqlite3_str_appendf(out, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"%s\",\"data\":\"%s\"}}",
+                            b->mime, b->data);
+    } else if (strncmp(shape, "chat", 4) == 0) {
+        sqlite3_str_appendf(out, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:%s;base64,%s\"}}", b->mime, b->data);
+    } else {
+        sqlite3_str_appendf(out, "{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":\"data:%s;base64,%s\"}", b->mime,
+                            b->data);
+    }
+}
+
+/* The text blocks joined by newlines, as Pi joins a tool result's text. */
+static void joined_text(sqlite3_str *t, const block *v, int n) {
+    int first = 1;
+    for (int i = 0; i < n; i++) {
+        if (v[i].text) {
+            sqlite3_str_appendall(t, first ? "" : "\n");
+            sqlite3_str_appendall(t, v[i].text);
+            first = 0;
+        }
+    }
+}
+
+/* pic_content(seq, body, shape, vision, first): the content of user or
+ * tool_result entry SEQ, whose text is BODY, with its images, as JSON text
+ * in SHAPE (wrap it in json()); NULL when it has no images, so callers send
+ * BODY as they always have. Each image goes out as itself, or as text: Pi's
+ * placeholder when the model takes no images (VISION 0) or the image is
+ * older than attachment FIRST (the request's image budget, provider_http.c),
+ * consecutive ones as one, as Pi's transformMessages does; "[image removed]"
+ * once its bytes are pruned. Shapes, as Pi's adapters build them:
+ *   pi               every block in Pi's own form (sessions, export)
+ *   pi-images        the blocks after the text (events add them to it)
+ *   anthropic-user   the blocks, blank text left out
+ *   anthropic-tool   the blocks while an image is left, else the text joined
+ *   chat-user        the blocks, empty text left out
+ *   chat-tool        the text joined, as a string
+ *   chat-tool-images the image parts alone, NULL when none is left (they go
+ *                    after the run of tool results in a user message)
+ *   responses-user   the blocks
+ *   responses-tool   the text and the images while an image is left, else
+ *                    the text joined */
 static void content(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     sqlite3 *db = sqlite3_context_db_handle(ctx);
-    sqlite3_int64 seq = sqlite3_value_int64(argv[0]);
+    sqlite3_int64 seq = sqlite3_value_int64(argv[0]), first = sqlite3_value_int64(argv[4]);
     const char *body = (const char *)sqlite3_value_text(argv[1]);
-    size_t blen = (size_t)sqlite3_value_bytes(argv[1]);
     const char *shape = (const char *)sqlite3_value_text(argv[2]);
-    int vision = sqlite3_value_int(argv[3]), n = 0, first = 1, step;
-    const char *text_type = "text", *placeholder = PIC_IMAGE_USER_PLACEHOLDER;
-    int keep_text = 1, as_string = 0, images_only = 0;
+    int vision = sqlite3_value_int(argv[3]), n = 0, cap = 0, images = 0, step, oom = 0, failed = 0;
+    int pi, tool;
+    const char *ttype, *placeholder;
+    block *v = NULL;
     sqlite3_stmt *q = NULL;
     sqlite3_str *out;
     (void)argc;
-    if (!body) {
-        body = "";
-    }
     if (!shape) {
         sqlite3_result_error(ctx, "pic_content: no shape", -1);
         return;
     }
+    pi = strncmp(shape, "pi", 2) == 0;
+    tool = strstr(shape, "-tool") != NULL;
+    ttype = strncmp(shape, "responses", 9) == 0 ? "input_text" : "text";
+    placeholder = tool ? PIC_IMAGE_TOOL_PLACEHOLDER : PIC_IMAGE_USER_PLACEHOLDER;
+    if (pi) {
+        vision = 1;
+        first = 0;
+    }
     if (sqlite3_prepare_v2(db,
-                           "SELECT i.mime, pic_base64(sqlar_uncompress(i.data, i.sz)) FROM pic_attachment r"
+                           "SELECT r.id, i.mime, pic_base64(sqlar_uncompress(i.data, i.sz)) FROM pic_attachment r"
                            " JOIN pic_image i ON i.hash = r.image WHERE r.entry_seq = ?1 ORDER BY r.ordinal",
                            -1, &q, NULL) != SQLITE_OK) {
         sqlite3_result_error(ctx, sqlite3_errmsg(db), -1);
         return;
     }
     sqlite3_bind_int64(q, 1, seq);
-    if (strcmp(shape, "pi") == 0) {
-        vision = 1;
-    } else if (strcmp(shape, "pi-images") == 0) {
-        vision = 1;
-        images_only = 1;
-    } else if (strcmp(shape, "anthropic-user") == 0 || strcmp(shape, "responses-tool") == 0) {
-        keep_text = !blank(body, blen);
-    } else if (strcmp(shape, "chat-user") == 0) {
-        keep_text = blen > 0;
-    } else if (strcmp(shape, "chat-tool-images") == 0) {
-        images_only = 1;
+    if (!(v = sqlite3_malloc64(4 * sizeof *v)) || !(v[0].text = dup_text(body ? body : ""))) {
+        sqlite3_free(v);
+        sqlite3_finalize(q);
+        sqlite3_result_error_nomem(ctx);
+        return;
     }
-    if (strncmp(shape, "responses", 9) == 0) {
-        text_type = "input_text";
-    }
-    if (strcmp(shape, "chat-tool") == 0 || (!vision && strstr(shape, "-tool"))) {
-        as_string = 1;
-        placeholder = PIC_IMAGE_TOOL_PLACEHOLDER;
-    }
-    out = sqlite3_str_new(db);
-    if (!as_string) {
-        sqlite3_str_appendchar(out, 1, '[');
-    }
-    if (as_string || (keep_text && !images_only)) {
-        if (!as_string) {
-            sqlite3_str_appendf(out, "{\"type\":\"%s\",\"text\":", text_type);
-        }
-        if (as_string && vision) {
-            json_string(out, body, blen);
-        } else if (as_string) {
-            char *joined = sqlite3_mprintf("%s\n%s", body, placeholder);
-            json_string(out, joined ? joined : "", joined ? strlen(joined) : 0);
-            sqlite3_free(joined);
-        } else {
-            json_string(out, body, blen);
-            sqlite3_str_appendchar(out, 1, '}');
-        }
-        first = 0;
-    }
+    v[0].mime = v[0].data = NULL;
+    n = 1;
+    cap = 4;
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {
-        const char *mime = (const char *)sqlite3_column_text(q, 0), *data = (const char *)sqlite3_column_text(q, 1);
-        n++;
-        if (as_string || (!vision && n > 1)) {
-            continue;
-        }
-        sqlite3_str_appendall(out, first ? "" : ",");
-        first = 0;
-        if (!vision) {
-            sqlite3_str_appendf(out, "{\"type\":\"%s\",\"text\":", text_type);
-            json_string(out, placeholder, strlen(placeholder));
-            sqlite3_str_appendchar(out, 1, '}');
-        } else if (strncmp(shape, "pi", 2) == 0) {
-            sqlite3_str_appendf(out, "{\"type\":\"image\",\"data\":\"%s\",\"mimeType\":\"%s\"}", data, mime);
-        } else if (strncmp(shape, "anthropic", 9) == 0) {
-            sqlite3_str_appendf(out,
-                                "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"%s\",\"data\":\"%s\"}}",
-                                mime, data);
-        } else if (strncmp(shape, "chat", 4) == 0) {
-            sqlite3_str_appendf(out, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:%s;base64,%s\"}}", mime, data);
+        block b = {NULL, NULL, NULL};
+        if (sqlite3_column_type(q, 2) == SQLITE_NULL) {
+            b.text = dup_text(PIC_IMAGE_REMOVED);
+        } else if (!vision || sqlite3_column_int64(q, 0) < first) {
+            if (v[n - 1].text && n > 1 && strcmp(v[n - 1].text, placeholder) == 0) {
+                continue; /* one placeholder for a run of images */
+            }
+            b.text = dup_text(placeholder);
         } else {
-            sqlite3_str_appendf(out, "{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":\"data:%s;base64,%s\"}",
-                                mime, data);
+            b.mime = dup_text((const char *)sqlite3_column_text(q, 1));
+            b.data = dup_text((const char *)sqlite3_column_text(q, 2));
+            images++;
+        }
+        if (n == cap) {
+            block *grown = sqlite3_realloc64(v, (sqlite3_uint64)cap * 2 * sizeof *v);
+            if (!grown) {
+                sqlite3_free(b.text);
+                sqlite3_free(b.mime);
+                sqlite3_free(b.data);
+                oom = 1;
+                break;
+            }
+            v = grown;
+            cap *= 2;
+        }
+        v[n++] = b;
+        oom |= !(b.text || (b.mime && b.data));
+    }
+    failed = !oom && step != SQLITE_DONE;
+    sqlite3_finalize(q);
+    out = sqlite3_str_new(db);
+    if (n <= 1 || failed || oom) {
+        /* no images: NULL */
+    } else if (strcmp(shape, "chat-tool") == 0 || (!images && (strcmp(shape, "anthropic-tool") == 0 || strcmp(shape, "responses-tool") == 0))) {
+        sqlite3_str *t = sqlite3_str_new(db);
+        char *joined;
+        joined_text(t, v, n);
+        joined = sqlite3_str_finish(t);
+        json_string(out, joined && !blank(joined, strlen(joined)) ? joined : images ? "(see attached image)" : "(no tool output)",
+                    joined && !blank(joined, strlen(joined)) ? strlen(joined) : images ? 20 : 16);
+        sqlite3_free(joined);
+    } else if (strcmp(shape, "chat-tool-images") == 0 || strcmp(shape, "pi-images") == 0) {
+        int any = 0;
+        sqlite3_str_appendchar(out, 1, '[');
+        for (int i = 1; i < n; i++) {
+            if (v[i].text && strcmp(shape, "pi-images") != 0) {
+                continue;
+            }
+            sqlite3_str_appendall(out, any++ ? "," : "");
+            if (v[i].text) {
+                text_block(out, ttype, v[i].text);
+            } else {
+                image_block(out, shape, &v[i]);
+            }
+        }
+        sqlite3_str_appendchar(out, 1, ']');
+        if (!any) {
+            sqlite3_str_reset(out);
+        }
+    } else if (strcmp(shape, "responses-tool") == 0) {
+        sqlite3_str *t = sqlite3_str_new(db);
+        char *joined;
+        int any = 0;
+        joined_text(t, v, n);
+        joined = sqlite3_str_finish(t);
+        sqlite3_str_appendchar(out, 1, '[');
+        if (joined && !blank(joined, strlen(joined))) {
+            text_block(out, ttype, joined);
+            any = 1;
+        }
+        sqlite3_free(joined);
+        for (int i = 1; i < n; i++) {
+            if (!v[i].text) {
+                sqlite3_str_appendall(out, any++ ? "," : "");
+                image_block(out, shape, &v[i]);
+            }
+        }
+        sqlite3_str_appendchar(out, 1, ']');
+    } else {
+        int any = 0;
+        sqlite3_str_appendchar(out, 1, '[');
+        for (int i = 0; i < n; i++) {
+            if (v[i].text && ((strcmp(shape, "anthropic-user") == 0 && blank(v[i].text, strlen(v[i].text))) ||
+                              (strcmp(shape, "chat-user") == 0 && !*v[i].text))) {
+                continue;
+            }
+            sqlite3_str_appendall(out, any++ ? "," : "");
+            if (v[i].text) {
+                text_block(out, ttype, v[i].text);
+            } else {
+                image_block(out, shape, &v[i]);
+            }
+        }
+        sqlite3_str_appendchar(out, 1, ']');
+    }
+    for (int i = 0; i < n; i++) {
+        sqlite3_free(v[i].text);
+        sqlite3_free(v[i].mime);
+        sqlite3_free(v[i].data);
+    }
+    sqlite3_free(v);
+    if (failed) {
+        sqlite3_free(sqlite3_str_finish(out));
+        sqlite3_result_error(ctx, "pic_content: cannot read the images", -1);
+    } else if (oom || sqlite3_str_errcode(out) != SQLITE_OK) {
+        sqlite3_free(sqlite3_str_finish(out));
+        sqlite3_result_error_nomem(ctx);
+    } else if (sqlite3_str_length(out) == 0) {
+        sqlite3_free(sqlite3_str_finish(out));
+        sqlite3_result_null(ctx);
+    } else {
+        int len = sqlite3_str_length(out);
+        sqlite3_result_text(ctx, sqlite3_str_finish(out), len, sqlite3_free);
+    }
+}
+
+sqlite3_int64 pic_image_budget(pic_store *s, int64_t submission) {
+    sqlite3_stmt *q = NULL;
+    sqlite3_int64 first = INT64_MAX;
+    if (sqlite3_prepare_v2(s->db,
+                           PIC_CONTEXT_CTE "SELECT min(id) FROM (SELECT r.id, sum((i.sz + 2) / 3 * 4) OVER w AS total,"
+                           " row_number() OVER w AS k FROM pic_attachment r JOIN pic_image i ON i.hash = r.image"
+                           " JOIN v ON v.seq = r.entry_seq WHERE i.data IS NOT NULL WINDOW w AS (ORDER BY r.id DESC))"
+                           " WHERE total <= ?2 AND k <= ?3",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, submission);
+        sqlite3_bind_int64(q, 2, PIC_REQUEST_IMAGE_BYTES);
+        sqlite3_bind_int64(q, 3, PIC_REQUEST_IMAGES);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) != SQLITE_NULL) {
+            first = sqlite3_column_int64(q, 0);
         }
     }
     sqlite3_finalize(q);
-    if (!as_string) {
-        sqlite3_str_appendchar(out, 1, ']');
+    return first;
+}
+
+int pic_images_from_json(sqlite3 *db, const char *json, const char *path, int all, pic_image **list, size_t *n,
+                         unsigned char **buf, const char **error) {
+    sqlite3_stmt *q = NULL;
+    size_t cap = 0, used = 0;
+    int step, rc = 0;
+    *list = NULL;
+    *buf = NULL;
+    *n = 0;
+    /* Each element must be an object (json_extract on a string element
+     * would fail the whole statement, not just the row). */
+    if (sqlite3_prepare_v2(db,
+                           "SELECT CASE type WHEN 'object' THEN json_extract(value, '$.type') IS 'image'"
+                           " AND json_type(value, '$.data') IS 'text' AND json_type(value, '$.mimeType') IS 'text' ELSE 0 END,"
+                           " CASE type WHEN 'object' THEN json_extract(value, '$.data') END,"
+                           " CASE type WHEN 'object' THEN json_extract(value, '$.mimeType') END"
+                           " FROM json_each(?1, ?2) WHERE ?3 OR CASE type WHEN 'object' THEN json_extract(value, '$.type') IS 'image' ELSE 0 END",
+                           -1, &q, NULL) != SQLITE_OK) {
+        *error = "out of memory";
+        return -1;
     }
-    if (step != SQLITE_DONE) {
-        sqlite3_free(sqlite3_str_finish(out));
-        sqlite3_result_error(ctx, "pic_content: cannot read the images", -1);
-    } else if (n == 0 || (images_only && !vision)) {
-        sqlite3_free(sqlite3_str_finish(out));
-        sqlite3_result_null(ctx);
-    } else if (sqlite3_str_errcode(out) != SQLITE_OK) {
-        sqlite3_free(sqlite3_str_finish(out));
-        sqlite3_result_error_nomem(ctx);
-    } else {
-        int len = sqlite3_str_length(out);
-        sqlite3_result_text(ctx, sqlite3_str_finish(out), len, sqlite3_free); /* JSON text: wrap it in json() */
+    sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
+    sqlite3_bind_int(q, 3, all);
+    /* First pass: check each and count the room the bytes need. */
+    while ((step = sqlite3_step(q)) == SQLITE_ROW && rc == 0) {
+        if (!sqlite3_column_int(q, 0)) {
+            *error = "each image must be {\"type\":\"image\",\"data\":BASE64,\"mimeType\":TYPE}";
+            rc = -1;
+        } else {
+            cap += (size_t)sqlite3_column_bytes(q, 1) / 4 * 3 + 3 + (size_t)sqlite3_column_bytes(q, 2) + 1;
+            (*n)++;
+        }
     }
+    if (rc == 0 && step != SQLITE_DONE) {
+        *error = "images could not be read";
+        rc = -1;
+    }
+    if (rc == 0 && *n > 0 && (!(*list = calloc(*n, sizeof **list)) || !(*buf = malloc(cap)))) {
+        *error = "out of memory";
+        rc = -1;
+    }
+    sqlite3_reset(q);
+    for (size_t i = 0; rc == 0 && i < *n; i++) {
+        if (sqlite3_step(q) != SQLITE_ROW) {
+            *error = "images could not be read";
+            rc = -1;
+            break;
+        }
+        const char *data = (const char *)sqlite3_column_text(q, 1), *mime = (const char *)sqlite3_column_text(q, 2);
+        size_t got = pic_base64_decode(data, (size_t)sqlite3_column_bytes(q, 1), *buf + used);
+        if (got == (size_t)-1) {
+            *error = "image data is not base64";
+            rc = -1;
+            break;
+        }
+        (*list)[i].data = *buf + used;
+        (*list)[i].len = got;
+        used += got;
+        memcpy(*buf + used, mime, strlen(mime) + 1);
+        (*list)[i].mime = (const char *)(*buf + used);
+        used += strlen(mime) + 1;
+    }
+    sqlite3_finalize(q);
+    if (rc != 0) {
+        free(*list);
+        free(*buf);
+        *list = NULL;
+        *buf = NULL;
+        *n = 0;
+    }
+    return rc;
 }
 
 int pic_transform_register(sqlite3 *db) {
@@ -257,7 +449,7 @@ int pic_transform_register(sqlite3 *db) {
                                    NULL) == SQLITE_OK &&
                    sqlite3_create_function(db, "pic_base64", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, base64, NULL,
                                            NULL) == SQLITE_OK &&
-                   sqlite3_create_function(db, "pic_content", 4, SQLITE_UTF8, NULL, content, NULL,
+                   sqlite3_create_function(db, "pic_content", 5, SQLITE_UTF8, NULL, content, NULL,
                                            NULL) == SQLITE_OK
                ? 0
                : -1;

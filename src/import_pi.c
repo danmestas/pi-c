@@ -1,5 +1,7 @@
 /* Pi v3 session JSONL into a new pic conversation (Pi's /import). Only the
- * text survives: each user message becomes a request, and the assistant
+ * text and the user's images survive: each user message becomes a request
+ * (its images checked as any input's; one that fails becomes Pi's note
+ * after the text), and the assistant
  * text that followed it (before the next user message) its answer. Tool
  * calls and results, thinking and the branch structure of the file are not
  * carried over: the messages are taken in file order as one path. The
@@ -92,20 +94,70 @@ static char *message_text(pic_store *s, const char *line, const char *role) {
     return out;
 }
 
-/* One finished request: the user text and, when there was any, the answer. */
-static int add_turn(pic_store *s, const char *session, const char *key, const char *user, const char *answer) {
+/* The user message's text with a note for each image that fails its check
+ * (malloc'd), its good images moved to the front of *list (*n of them). */
+static char *with_images(pic_store *s, const char *user, const char *line, pic_image **list, size_t *n,
+                         unsigned char **bytes) {
+    const char *error = NULL;
+    size_t kept = 0;
+    buf text = {NULL, 0, 0};
+    if (pic_images_from_json(s->db, line, "$.message.content", 0, list, n, bytes, &error) != 0) {
+        *n = 0; /* malformed blocks: the text alone, noted */
+        if (buf_add(&text, user, strlen(user)) != 0 || buf_add(&text, "\n\n" PIC_IMAGE_UNCONVERTIBLE, 2 + strlen(PIC_IMAGE_UNCONVERTIBLE)) != 0) {
+            free(text.buf);
+            return NULL;
+        }
+        return text.buf;
+    }
+    if (buf_add(&text, user, strlen(user)) != 0) {
+        return NULL;
+    }
+    for (size_t i = 0, noted = 0; i < *n; i++) {
+        int rc = pic_image_check(&(*list)[i], (*list)[i].mime, NULL, 0);
+        if (rc == PIC_IMAGE_OK) {
+            (*list)[kept++] = (*list)[i];
+        } else if (buf_add(&text, "\n\n", noted++ ? 1 : 2) != 0 ||
+                   buf_add(&text, pic_image_note(rc), strlen(pic_image_note(rc))) != 0) {
+            free(text.buf);
+            return NULL;
+        }
+    }
+    *n = kept;
+    return text.buf;
+}
+
+/* One finished request: the user text (and images) and, when there was any,
+ * the answer. */
+static int add_turn(pic_store *s, const char *session, const char *key, const char *user_text, const char *line,
+                    const char *answer) {
     sqlite3_int64 sub, seq;
     sqlite3_stmt *q = NULL;
-    char *body = NULL;
+    char *body = NULL, *user;
+    pic_image *images = NULL;
+    unsigned char *bytes = NULL;
+    size_t n = 0;
     int rc;
-    if (run(s, "INSERT INTO pic_submission(request_key, content, status, session_id) VALUES(?, ?, 'admitted', ?)", "ttt",
-            key, user, session) != 0) {
+    if (!(user = with_images(s, user_text, line, &images, &n, &bytes))) {
+        (void)snprintf(s->err, sizeof s->err, "out of memory");
         return -1;
     }
-    sub = sqlite3_last_insert_rowid(s->db);
-    if (run(s, "INSERT INTO pic_entry(submission_id, kind, body) VALUES(?, 'user', ?)", "it", sub, user) != 0) {
+    rc = run(s, "INSERT INTO pic_submission(request_key, content, status, session_id) VALUES(?, ?, 'admitted', ?)", "ttt",
+             key, user, session) != 0 ||
+         run(s, "INSERT INTO pic_entry(submission_id, kind, body) SELECT max(id), 'user', ? FROM pic_submission", "t", user) != 0 ||
+         pic_attach_images(s, sqlite3_last_insert_rowid(s->db), 0, images, n) != 0;
+    free(user);
+    free(images);
+    free(bytes);
+    if (rc != 0) {
         return -1;
     }
+    sub = 0;
+    if (sqlite3_prepare_v2(s->db, "SELECT max(id) FROM pic_submission", -1, &q, NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW) {
+        sub = sqlite3_column_int64(q, 0);
+    }
+    sqlite3_finalize(q);
+    q = NULL;
     if (!answer || !*answer) {
         return run(s, "UPDATE pic_submission SET status = 'failed', error = 'imported without a reply' WHERE id = ?", "i", sub);
     }
@@ -137,7 +189,7 @@ static int add_turn(pic_store *s, const char *session, const char *key, const ch
 }
 
 int pic_import_pi(pic_store *s, FILE *in, char *session_out, size_t cap, long *turns) {
-    char *line = NULL, *user = NULL, *name = NULL, session[16], key[96];
+    char *line = NULL, *user = NULL, *user_line = NULL, *name = NULL, session[16], key[96];
     size_t linecap = 0;
     buf answer = {NULL, 0, 0};
     long n = 0;
@@ -189,13 +241,14 @@ int pic_import_pi(pic_store *s, FILE *in, char *session_out, size_t cap, long *t
         }
         if ((end || u) && user) { /* the turn that was open is finished */
             (void)snprintf(key, sizeof key, "import-%s-%lld-%ld", session, now_ns, n);
-            if (add_turn(s, session, key, user, answer.buf) != 0) {
+            if (add_turn(s, session, key, user, user_line, answer.buf) != 0) {
                 free(u);
                 goto out;
             }
             n++;
             free(user);
-            user = NULL;
+            free(user_line);
+            user = user_line = NULL;
             answer.len = 0;
             if (answer.buf) {
                 answer.buf[0] = '\0';
@@ -203,6 +256,9 @@ int pic_import_pi(pic_store *s, FILE *in, char *session_out, size_t cap, long *t
         }
         if (u) {
             user = u;
+            if (!(user_line = strdup(line))) {
+                goto out;
+            }
         } else if (a && user && *a) {
             if ((answer.len && buf_add(&answer, "\n\n", 2) != 0) || buf_add(&answer, a, strlen(a)) != 0) {
                 free(a);
@@ -235,6 +291,7 @@ out:
     }
     free(line);
     free(user);
+    free(user_line);
     free(name);
     free(answer.buf);
     return rc;

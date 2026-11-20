@@ -230,6 +230,8 @@ static void print_usage(FILE *out) {
           "       pic [options] run --script FILE\n"
           "       pic [options] run --provider anthropic [--api-url URL]\n"
           "       pic [options] dump | check | result CALL_ID\n"
+          "       pic [options] prune [--dry-run]   drop the bytes of images no request sends any more (compacted\n"
+          "           away) or older than imageRetentionDays (setting, default 30, 0 never); also at open, hourly\n"
           "options: --workspace DIR  --db PATH  --model MODEL  --exec-timeout SECONDS (bash default, 600)\n"
           "         --thinking LEVEL (off, minimal, low, medium, high, xhigh, max; the model's supported ones;\n"
           "           default: settings thinkingLevel:MODEL / defaultThinkingLevel, else medium)\n"
@@ -483,12 +485,9 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
         expanded = expand_template((void *)(uintptr_t)workspace, text); /* a prompt template */
     }
     { /* images that cannot go inline become notes after the text, as Pi's */
-        char *with_notes = pic_image_prepare(expanded ? expanded : text, images, &nimages);
+        char *with_notes = pic_image_prepare(expanded ? expanded : text, images, &nimages, s->err, sizeof s->err);
         rc = with_notes ? pic_submit_images(s, key, with_notes, images, nimages, session, &duplicate, joined, sizeof joined)
                         : -1;
-        if (!with_notes) {
-            (void)snprintf(s->err, sizeof s->err, "out of memory");
-        }
         free(with_notes);
     }
     free(expanded);
@@ -570,12 +569,16 @@ static int ask_command(pic_store *s, const char *workspace, const char *model, i
             }
             images[n].data = (const unsigned char *)bytes[n];
             images[n].len = len;
-            if (!(images[n].mime = pic_image_sniff(images[n].data, len < 4100 ? len : 4100))) {
-                (void)snprintf(s->err, sizeof s->err, "%s is not an image (png, jpeg, gif, webp or bmp)", path);
-                n++;
-                goto done;
-            }
+            images[n].mime = NULL; /* whatever the data is */
             n++;
+            {
+                char why[160];
+                int bad = pic_image_check(&images[n - 1], NULL, why, sizeof why);
+                if (bad != PIC_IMAGE_OK && bad != PIC_IMAGE_UNSUPPORTED) {
+                    (void)snprintf(s->err, sizeof s->err, "image %s: %s", path, why);
+                    goto done;
+                }
+            }
         } else {
             rc = 2;
             goto done;
@@ -1119,9 +1122,16 @@ int main(int argc, char **argv) {
     } else if (strcmp(argv[i], "result") == 0 && argc - i == 2) {
         rc = print_result(&s, argv[i + 1]);
     } else if (strcmp(argv[i], "check") == 0 && argc - i == 1) {
-        rc = pic_check(&s);
+        rc = pic_check_deep(&s);
         if (rc == 0) {
             puts("check: ok");
+        }
+    } else if (strcmp(argv[i], "prune") == 0 && (argc - i == 1 || (argc - i == 2 && strcmp(argv[i + 1], "--dry-run") == 0))) {
+        long long count = 0, bytes = 0;
+        int dry = argc - i == 2;
+        rc = pic_prune(&s, dry, &count, &bytes);
+        if (rc == 0) {
+            printf("%s %lld image%s, %lld bytes\n", dry ? "would prune" : "pruned", count, count == 1 ? "" : "s", bytes);
         }
     } else {
         pic_close(&s);

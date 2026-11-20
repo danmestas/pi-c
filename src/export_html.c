@@ -28,6 +28,10 @@ static void images(pic_store *s, sqlite3_int64 seq, const char *class, FILE *out
     }
     sqlite3_bind_int64(q, 1, seq);
     while (sqlite3_step(q) == SQLITE_ROW) {
+        if (sqlite3_column_type(q, 1) == SQLITE_NULL) { /* pruned */
+            fputs("<div class=\"meta\">" PIC_IMAGE_REMOVED "</div>", out);
+            continue;
+        }
         fputs("<img src=\"data:", out);
         esc(out, (const char *)sqlite3_column_text(q, 0));
         fputs(";base64,", out);

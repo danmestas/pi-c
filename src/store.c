@@ -105,14 +105,18 @@ static const char schema_sql[] =
     "  state TEXT NOT NULL CHECK(state IN ('queued','delivered','cleared','returned')),"
     "  entry_seq INTEGER UNIQUE,"
     "  created_ms INTEGER NOT NULL);"
-    /* Image bytes, once per distinct content (hash: SHA3-256, hex); sqlar
-     * rule: data is deflated only when that is smaller, raw when sz is its
-     * length. mime is the inline type it is sent as. */
+    /* Image bytes, once per distinct content (hash: SHA3-256 of the bytes,
+     * hex); sqlar rule: data is deflated only when that is smaller, raw when
+     * sz is its length. mime is the type sniffed from the bytes (never a
+     * declared one), width and height its header's. data is NULL once
+     * pruned (pic_prune); the rest stays. */
     "CREATE TABLE IF NOT EXISTS pic_image("
     "  hash TEXT PRIMARY KEY,"
     "  mime TEXT NOT NULL,"
+    "  width INTEGER NOT NULL,"
+    "  height INTEGER NOT NULL,"
     "  sz INTEGER NOT NULL,"
-    "  data BLOB NOT NULL);"
+    "  data BLOB);"
     /* The images of a user or tool_result entry, or of a queued message, in
      * order after its text (Pi's content: the text, then each image). A
      * delivered message's images are copied to its entry. */
@@ -137,6 +141,8 @@ static const char link_sql[] =
     "  UPDATE pic_session SET head_seq = NEW.seq, updated_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)"
     "    WHERE id = (SELECT session_id FROM pic_submission WHERE id = NEW.submission_id);"
     "END;";
+
+static void sha3_fn(sqlite3_context *ctx, int argc, sqlite3_value **argv);
 
 static int fail(pic_store *s, const char *fmt, ...) {
     va_list ap;
@@ -318,6 +324,49 @@ static int migrate_from_7(pic_store *s) { return pic_exec(s, "UPDATE pic_meta SE
  * empty. */
 static int migrate_from_8(pic_store *s) { return pic_exec(s, "UPDATE pic_meta SET value='9' WHERE key='schema_version'"); }
 
+/* Version 9 kept no image sizes and could not prune: pic_image is rebuilt
+ * with each image's header read again (one that no longer passes is
+ * pruned) and its type the sniffed one. */
+static int migrate_from_9(pic_store *s) {
+    sqlite3_stmt *q = NULL, *put = NULL;
+    int rc = 0;
+    if (pic_exec(s, "CREATE TABLE pic_image_v10(hash TEXT PRIMARY KEY, mime TEXT NOT NULL, width INTEGER NOT NULL,"
+                    " height INTEGER NOT NULL, sz INTEGER NOT NULL, data BLOB)") != 0) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(s->db, "SELECT hash, mime, sz, data, sqlar_uncompress(data, sz) FROM pic_image", -1, &q, NULL) !=
+            SQLITE_OK ||
+        sqlite3_prepare_v2(s->db, "INSERT INTO pic_image_v10 VALUES(?1, ?2, ?3, ?4, ?5, ?6)", -1, &put, NULL) != SQLITE_OK) {
+        sqlite3_finalize(q);
+        return fail(s, "sql: %s", sqlite3_errmsg(s->db));
+    }
+    while (rc == 0 && sqlite3_step(q) == SQLITE_ROW) {
+        pic_image img = {NULL, sqlite3_column_blob(q, 4), (size_t)sqlite3_column_bytes(q, 4), 0, 0};
+        int ok = img.data && pic_image_inspect(&img, NULL, NULL, 0) == PIC_IMAGE_OK && pic_image_inline_mime(img.mime);
+        sqlite3_bind_value(put, 1, sqlite3_column_value(q, 0));
+        if (ok) {
+            sqlite3_bind_text(put, 2, img.mime, -1, SQLITE_STATIC);
+        } else {
+            sqlite3_bind_value(put, 2, sqlite3_column_value(q, 1));
+        }
+        sqlite3_bind_int64(put, 3, ok ? img.width : 0);
+        sqlite3_bind_int64(put, 4, ok ? img.height : 0);
+        sqlite3_bind_value(put, 5, sqlite3_column_value(q, 2));
+        if (ok) {
+            sqlite3_bind_value(put, 6, sqlite3_column_value(q, 3));
+        } else {
+            sqlite3_bind_null(put, 6);
+        }
+        rc = sqlite3_step(put) == SQLITE_DONE ? 0 : fail(s, "migrating images: %s", sqlite3_errmsg(s->db));
+        sqlite3_reset(put);
+    }
+    sqlite3_finalize(q);
+    sqlite3_finalize(put);
+    return rc != 0 ? -1
+                   : pic_exec(s, "DROP TABLE pic_image; ALTER TABLE pic_image_v10 RENAME TO pic_image;"
+                                 "UPDATE pic_meta SET value='10' WHERE key='schema_version'");
+}
+
 /* Steps an older journal up to the current version, one version at a time. */
 static int migrate(pic_store *s) {
     for (;;) {
@@ -343,6 +392,8 @@ static int migrate(pic_store *s) {
             rc = migrate_from_7(s);
         } else if (strcmp(version, "8") == 0) {
             rc = migrate_from_8(s);
+        } else if (strcmp(version, "9") == 0) {
+            rc = migrate_from_9(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }
@@ -389,6 +440,10 @@ int pic_open(pic_store *s, const char *db_path) {
     if (pic_sqlar_register(s->db) != 0) {
         return fail(s, "cannot register sqlar functions: %s", sqlite3_errmsg(s->db));
     }
+    if (sqlite3_create_function(s->db, "pic_sha3", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, sha3_fn, NULL, NULL) !=
+        SQLITE_OK) {
+        return fail(s, "cannot register pic_sha3: %s", sqlite3_errmsg(s->db));
+    }
     if (pic_transform_register(s->db) != 0) {
         return fail(s, "cannot register pic_norm_id: %s", sqlite3_errmsg(s->db));
     }
@@ -409,10 +464,26 @@ int pic_open(pic_store *s, const char *db_path) {
         pic_rollback(s);
         return -1;
     }
-    if (pic_recover(s) != 0) {
+    if (pic_recover(s) != 0 || pic_check(s) != 0) {
         return -1;
     }
-    return pic_check(s);
+    /* Image retention, at most hourly, in its own transaction; a failure
+     * here leaves the journal as it was and is not one of open's. */
+    {
+        sqlite3_stmt *q = NULL;
+        long long last = 0, now = (long long)(pic_platform_get()->wall_ns() / 1000000), count, bytes;
+        if (sqlite3_prepare_v2(s->db, "SELECT CAST(value AS INTEGER) FROM pic_meta WHERE key = 'last_prune_ms'", -1, &q, NULL) ==
+                SQLITE_OK &&
+            sqlite3_step(q) == SQLITE_ROW) {
+            last = sqlite3_column_int64(q, 0);
+        }
+        sqlite3_finalize(q);
+        if (now - last >= 3600000LL || now < last) {
+            (void)pic_prune(s, 0, &count, &bytes);
+            s->err[0] = '\0';
+        }
+    }
+    return 0;
 }
 
 void pic_close(pic_store *s) {
@@ -522,7 +593,10 @@ static const struct {
      " (SELECT group_concat(image) FROM (SELECT image FROM pic_attachment WHERE queued_id=q.id ORDER BY ordinal)) IS NOT"
      " (SELECT group_concat(image) FROM (SELECT image FROM pic_attachment WHERE entry_seq=q.entry_seq ORDER BY ordinal))"},
     {"image stored larger than its content",
-     "SELECT count(*) FROM pic_image WHERE sz < 0 OR length(data) > sz OR typeof(data) != 'blob'"},
+     "SELECT count(*) FROM pic_image WHERE sz < 0 OR (data IS NOT NULL AND (length(data) > sz OR typeof(data) != 'blob'))"},
+    {"image not of an inline type, or without its size",
+     "SELECT count(*) FROM pic_image WHERE mime NOT IN ('image/png','image/jpeg','image/gif','image/webp')"
+     " OR NOT ((width > 0 AND height > 0) OR (data IS NULL AND width = 0 AND height = 0))"},
     {"entry after answer",
      "SELECT count(*) FROM pic_entry a JOIN pic_entry b ON a.submission_id=b.submission_id WHERE a.kind='answer' AND b.seq > a.seq"},
 };
@@ -543,6 +617,45 @@ int pic_check(pic_store *s) {
         }
     }
     return 0;
+}
+
+int pic_check_deep(pic_store *s) {
+    sqlite3_stmt *q = NULL;
+    sqlite3_int64 bad = 0;
+    if (pic_check(s) != 0) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT count(*) FROM pic_image WHERE data IS NOT NULL AND hash IS NOT pic_sha3(sqlar_uncompress(data, sz))",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return fail(s, "check images: %s", sqlite3_errmsg(s->db));
+    }
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        bad = sqlite3_column_int64(q, 0);
+    } else {
+        bad = -1;
+    }
+    sqlite3_finalize(q);
+    return bad == 0 ? 0 : bad < 0 ? fail(s, "check images: %s", sqlite3_errmsg(s->db))
+                                  : fail(s, "integrity violation: image content does not match its hash");
+}
+
+/* pic_sha3(blob): its SHA3-256, hex, as images are named. */
+static void sha3_fn(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    const unsigned char *in = sqlite3_value_blob(argv[0]);
+    size_t n = (size_t)sqlite3_value_bytes(argv[0]);
+    fsl_sha3_cx cx;
+    (void)argc;
+    if (sqlite3_value_type(argv[0]) == SQLITE_NULL) {
+        sqlite3_result_null(ctx);
+        return;
+    }
+    fsl_sha3_init2(&cx, FSL_SHA3_256);
+    for (size_t at = 0; at < n; at += 1u << 30) {
+        fsl_sha3_update(&cx, in + at, (unsigned)(n - at < (1u << 30) ? n - at : 1u << 30));
+    }
+    fsl_sha3_end(&cx);
+    sqlite3_result_text(ctx, (const char *)cx.hex, -1, SQLITE_TRANSIENT);
 }
 
 #ifdef PIC_FAULTS

@@ -94,14 +94,19 @@ static int append_result(pic_store *s, sqlite3_int64 submission, const char *bod
 
 /* Inside a transaction: IMAGES become the attachments of entry SEQ, or of
  * queued message QUEUED; each content is stored once, by its SHA3-256. */
-static int attach_images(pic_store *s, sqlite3_int64 seq, sqlite3_int64 queued, const pic_image *images, size_t n) {
+int pic_attach_images(pic_store *s, sqlite3_int64 seq, sqlite3_int64 queued, const pic_image *images, size_t n) {
     sqlite3_stmt *put = NULL, *link = NULL;
     int rc = 0;
     if (n == 0) {
         return 0;
     }
     if (sqlite3_prepare_v2(s->db,
-                           "INSERT OR IGNORE INTO pic_image(hash, mime, sz, data) VALUES(?1, ?2, length(?3), sqlar_compress(?3))",
+                           /* The same content again: nothing to do, unless its bytes were
+                            * pruned, in which case they are stored again. */
+                           "INSERT INTO pic_image(hash, mime, width, height, sz, data)"
+                           " VALUES(?1, ?2, ?4, ?5, length(?3), sqlar_compress(?3))"
+                           " ON CONFLICT(hash) DO UPDATE SET data = excluded.data, sz = excluded.sz,"
+                           " width = excluded.width, height = excluded.height WHERE pic_image.data IS NULL",
                            -1, &put, NULL) != SQLITE_OK ||
         sqlite3_prepare_v2(s->db, "INSERT INTO pic_attachment(entry_seq, queued_id, ordinal, image) VALUES(?1, ?2, ?3, ?4)",
                            -1, &link, NULL) != SQLITE_OK) {
@@ -120,6 +125,8 @@ static int attach_images(pic_store *s, sqlite3_int64 seq, sqlite3_int64 queued, 
         sqlite3_bind_text(put, 1, (const char *)cx.hex, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(put, 2, images[i].mime, -1, SQLITE_STATIC);
         sqlite3_bind_blob64(put, 3, images[i].data, (sqlite3_uint64)images[i].len, SQLITE_STATIC);
+        sqlite3_bind_int64(put, 4, images[i].width);
+        sqlite3_bind_int64(put, 5, images[i].height);
         if (seq) {
             sqlite3_bind_int64(link, 1, seq);
             sqlite3_bind_null(link, 2);
@@ -263,7 +270,7 @@ int pic_submit_images(pic_store *s, const char *request_key, const char *content
         run_stmt(s, "INSERT INTO pic_submission(request_key,content,status,session_id) VALUES(?,?,'admitted',?)", "ttt",
                  request_key, content, chosen) != 0 ||
         append_entry(s, sqlite3_last_insert_rowid(s->db), "user", content) != 0 ||
-        attach_images(s, sqlite3_last_insert_rowid(s->db), 0, images, nimages) != 0 || pic_commit(s) != 0) {
+        pic_attach_images(s, sqlite3_last_insert_rowid(s->db), 0, images, nimages) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
         return -1;
     }
@@ -523,14 +530,26 @@ static char *image_blocks(pic_store *s, const char *mime, const unsigned char *d
     return out;
 }
 
+typedef struct {
+    pic_store *s;
+    const char *call_id, *tool, *input;
+} partial_ctx;
+
+static void emit_partial(void *p, const char *text) {
+    partial_ctx *c = p;
+    pic_ev_tool_update(c->s, c->call_id, c->tool, c->input, text);
+}
+
 static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 effect,
                       sqlite3_int64 submission, const char *tool, const pic_tool_args *args, const char *plan,
                       size_t plan_len, const char *call_id, const char *input) {
     started_ctx ctx = {s, effect, 0};
     pic_tool_output output = {NULL, 0};
-    struct pic_tool_image image = {NULL, NULL, 0};
+    struct pic_tool_image image = {NULL, NULL, 0, 0, 0};
     char name[48], *images = NULL;
-    pic_tool_hooks hooks = {exec_seconds, commit_started, &ctx, plan, plan_len, name, &output, fetch_output, &image};
+    partial_ctx pctx = {s, call_id, tool, input};
+    pic_tool_hooks hooks = {exec_seconds, commit_started, &ctx, plan, plan_len, name, &output, fetch_output, &image,
+                            emit_partial, &pctx};
     pic_image attached;
     int is_error = 0, failed;
     char *result;
@@ -548,12 +567,12 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
         return -1;
     }
     pic_fault("after-exec");
-    attached = (pic_image){image.mime, image.data, image.len};
+    attached = (pic_image){image.mime, image.data, image.len, image.width, image.height};
     failed = pic_begin(s) != 0 ||
              run_stmt(s, "UPDATE pic_effect SET state='done', result=?, is_error=? WHERE id=? AND state='started'",
                       "tii", result, (sqlite3_int64)is_error, effect) != 0 ||
              sqlite3_changes(s->db) != 1 || append_result(s, submission, result, effect) != 0 ||
-             attach_images(s, sqlite3_last_insert_rowid(s->db), 0, &attached, image.data ? 1 : 0) != 0 ||
+             pic_attach_images(s, sqlite3_last_insert_rowid(s->db), 0, &attached, image.data ? 1 : 0) != 0 ||
              (output.data && store_output(s, effect, &output) != 0) || pic_commit(s) != 0;
     free(output.data);
     if (!failed && image.data && s->events && s->events->json) {
@@ -1151,7 +1170,7 @@ int pic_queue_add_images(pic_store *s, const char *kind, const char *text, const
                  " SELECT session_id, id, ?, ?, 'queued', CAST(unixepoch('subsec') * 1000 AS INTEGER)"
                  " FROM pic_submission WHERE id = ?",
                  "tti", kind, text, owner ? owner : answered) != 0 ||
-        attach_images(s, 0, sqlite3_last_insert_rowid(s->db), images, nimages) != 0 ||
+        pic_attach_images(s, 0, sqlite3_last_insert_rowid(s->db), images, nimages) != 0 ||
         (answered && admit_next(s, answered, &next) < 0) || pic_commit(s) != 0) {
         pic_rollback(s);
         return -1;
@@ -1317,7 +1336,7 @@ static void delivered_events(pic_store *s, sqlite3_int64 submission, sqlite3_int
     sqlite3_stmt *q = NULL;
     if (!s->events ||
         sqlite3_prepare_v2(s->db,
-                           "SELECT q.text, pic_content(e.seq, q.text, 'pi-images', 1) FROM pic_queued q JOIN pic_entry e ON e.seq = q.entry_seq"
+                           "SELECT q.text, pic_content(e.seq, q.text, 'pi-images', 1, 0) FROM pic_queued q JOIN pic_entry e ON e.seq = q.entry_seq"
                            " WHERE e.submission_id = ?1"
                            " AND e.seq > max(?2, CASE WHEN ?3 THEN (SELECT min(x.seq) FROM pic_entry x WHERE x.submission_id = ?1)"
                            "   ELSE 0 END)"
@@ -1541,7 +1560,7 @@ static void request_event(pic_store *s, const pic_provider *provider, sqlite3_in
     if (!s->events ||
         sqlite3_prepare_v2(s->db,
                            "SELECT request_key, content, status, error, session_id, pic_content((SELECT min(seq)"
-                           " FROM pic_entry WHERE submission_id = u.id), content, 'pi-images', 1) FROM pic_submission u WHERE id = ?",
+                           " FROM pic_entry WHERE submission_id = u.id), content, 'pi-images', 1, 0) FROM pic_submission u WHERE id = ?",
                            -1, &q, NULL) != SQLITE_OK) {
         return;
     }
@@ -1780,7 +1799,10 @@ int pic_session_log(pic_store *s, const char *session, FILE *out) {
             "      substr(coalesce(json_extract(value,'$.arguments.command'), json_extract(value,'$.arguments.path'), ''), 1, 80)"
             "    END, char(10)) FROM json_each(e.body) WHERE json_extract(value,'$.type') IN ('text','toolCall')), '')"
             "  END, coalesce(e.model, ''), u.status, coalesce(u.error, ''),"
-            "  e.seq = (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id)"
+            "  e.seq = (SELECT max(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id),"
+            "  coalesce((SELECT group_concat(CASE WHEN i.data IS NULL THEN '" PIC_IMAGE_REMOVED "'"
+            "    ELSE '[image ' || i.width || 'x' || i.height || ']' END, ' ') FROM (SELECT i.data, i.width, i.height"
+            "    FROM pic_attachment r JOIN pic_image i ON i.hash = r.image WHERE r.entry_seq = e.seq ORDER BY r.ordinal) i), '')"
             " FROM pic_entry e JOIN p ON p.seq = e.seq JOIN pic_submission u ON u.id = e.submission_id ORDER BY e.seq",
             -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
@@ -1788,10 +1810,11 @@ int pic_session_log(pic_store *s, const char *session, FILE *out) {
     sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
     while (sqlite3_step(q) == SQLITE_ROW) {
         const char *kind = (const char *)sqlite3_column_text(q, 1), *text = (const char *)sqlite3_column_text(q, 2);
+        const char *images = (const char *)sqlite3_column_text(q, 7);
         if (strcmp(kind, "user") == 0) {
-            fprintf(out, "\n[%lld] you: %s\n", (long long)sqlite3_column_int64(q, 0), text);
+            fprintf(out, "\n[%lld] you: %s%s%s\n", (long long)sqlite3_column_int64(q, 0), text, *images ? " " : "", images);
         } else if (strcmp(kind, "tool_result") == 0) {
-            fprintf(out, "[%lld]    = %s\n", (long long)sqlite3_column_int64(q, 0), text);
+            fprintf(out, "[%lld]    = %s%s%s\n", (long long)sqlite3_column_int64(q, 0), text, *images ? " " : "", images);
         } else if (strcmp(kind, "compaction") == 0) {
             fprintf(out, "[%lld] (%s)\n", (long long)sqlite3_column_int64(q, 0), text);
         } else if (strcmp(kind, "instructions") == 0) {

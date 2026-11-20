@@ -285,6 +285,37 @@ void pic_ev_tool_start(pic_store *s, const char *call_id, const char *tool, cons
     }
 }
 
+void pic_ev_tool_update(pic_store *s, const char *call_id, const char *tool, const char *args_json,
+                        const char *text) {
+    pic_events *e = s->events;
+    if (!e || !e->json) {
+        return;
+    }
+    fputs("{\"type\":\"tool_execution_update\",\"toolCallId\":", e->out);
+    js(e->out, call_id);
+    fputs(",\"toolName\":", e->out);
+    js(e->out, tool);
+    fputs(",\"args\":", e->out);
+    fputs(args_json && *args_json ? args_json : "{}", e->out);
+    fputs(",\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":", e->out);
+    js(e->out, text);
+    fputs("}],\"details\":{}}}", e->out);
+    line_end(e);
+}
+
+/* A transport retry about to wait delay_ms. */
+void pic_ev_retry_wait(pic_store *s, int attempt, int max_attempts, long delay_ms, const char *error) {
+    pic_events *e = s->events;
+    if (!e || !e->json) {
+        return;
+    }
+    fprintf(e->out, "{\"type\":\"auto_retry_start\",\"attempt\":%d,\"maxAttempts\":%d,\"delayMs\":%ld,\"errorMessage\":",
+            attempt, max_attempts, delay_ms);
+    js(e->out, error);
+    fputc('}', e->out);
+    line_end(e);
+}
+
 void pic_ev_tool_end(pic_store *s, const char *call_id, const char *tool, const char *result, const char *images,
                      int is_error) {
     pic_events *e = s->events;

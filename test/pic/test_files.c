@@ -52,25 +52,78 @@ static void images(void) {
     assert(!pic_image_sniff((const unsigned char *)"hello", 5));
     assert(strcmp(pic_image_inline_mime(" IMAGE/JPG; q=1"), "image/jpeg") == 0);
     assert(!pic_image_inline_mime("image/bmp") && !pic_image_inline_mime("image/svg+xml"));
-    assert(!pic_image_refusal("image/png", 70));
-    assert(strcmp(pic_image_refusal("image/bmp", 70), PIC_IMAGE_UNCONVERTIBLE) == 0);
-    /* Under 4.5MB of base64 goes inline: 3538942 bytes encode to exactly that. */
-    assert(!pic_image_refusal("image/png", 3538941));
-    assert(strcmp(pic_image_refusal("image/png", 3538942), PIC_IMAGE_TOO_BIG) == 0);
     n = pic_base64_encode(png, sizeof png, enc);
     assert(n == strlen(png_b64) && strcmp(enc, png_b64) == 0);
     assert(pic_base64_decode(png_b64, strlen(png_b64), raw) == sizeof png && memcmp(raw, png, sizeof png) == 0);
     assert(pic_base64_decode("aGk", 3, raw) == 2 && memcmp(raw, "hi", 2) == 0); /* padding optional */
     assert(pic_base64_decode("a-_\nw", 5, raw) == 3);                           /* URL-safe, whitespace */
     assert(pic_base64_decode("a*bc", 4, raw) == (size_t)-1 && pic_base64_decode("ab=c", 4, raw) == (size_t)-1);
-    /* Kept images move to the front with their inline type; the others
-     * become notes after a blank line, as Pi's prompt normalization does. */
-    list[0] = (pic_image){"image/bmp", png, sizeof png};
-    list[1] = (pic_image){"image/jpg", png, sizeof png};
-    list[2] = (pic_image){"text/plain", png, sizeof png};
+    /* Headers: the type from the bytes, and the size. */
+    {
+        static const unsigned char wide[] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49,
+                                             0x48, 0x44, 0x52, 0x00, 0x00, 0x23, 0x28, 0x00, 0x00, 0x00, 0x0a, 0x08, 0x06,
+                                             0x00, 0x00, 0x00, 0xd9, 0xe4, 0xf5, 0x86}; /* 9000x10, CRC right */
+        static const unsigned char jpeg[] = {0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1, 0, 1,
+                                             0, 0, 0xff, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x03, 0x03, 1,
+                                             0x22, 0, 2, 0x11, 1, 3, 0x11, 1, 0xff, 0xd9};
+        static const unsigned char jpeg_noframe[] = {0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0,
+                                                     1, 0, 1, 0, 0, 0xff, 0xda, 0x00, 0x02, 0xff, 0xd9};
+        static const unsigned char gif[] = {'G', 'I', 'F', '8', '9', 'a', 5, 0, 7, 0, 0, 0, 0};
+        static const unsigned char vp8[] = {'R', 'I', 'F', 'F', 22, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' ',
+                                            10, 0, 0, 0, 0x10, 0, 0, 0x9d, 0x01, 0x2a, 40, 0, 30, 0};
+        static const unsigned char vp8l[] = {'R', 'I', 'F', 'F', 22, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', 'L',
+                                             10, 0, 0, 0, 0x2f, 9, 0x40, 1, 0, 0, 0, 0, 0, 0};
+        static const unsigned char vp8x[] = {'R', 'I', 'F', 'F', 22, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', 'X',
+                                             10, 0, 0, 0, 0, 0, 0, 0, 99, 0, 0, 49, 0, 0};
+        unsigned char bad[sizeof png];
+        char why[160];
+        pic_image img = {NULL, png, sizeof png, 0, 0};
+        assert(pic_image_check(&img, NULL, why, sizeof why) == PIC_IMAGE_OK && strcmp(img.mime, "image/png") == 0 &&
+               img.width == 1 && img.height == 1);
+        img = (pic_image){NULL, png, sizeof png, 0, 0};
+        assert(pic_image_check(&img, "image/jpeg", why, sizeof why) == PIC_IMAGE_MISMATCH &&
+               strcmp(why, "declared image/jpeg but the data is image/png") == 0);
+        memcpy(bad, png, sizeof png);
+        bad[20] ^= 1; /* the height, under a CRC that no longer matches */
+        img = (pic_image){NULL, bad, sizeof bad, 0, 0};
+        assert(pic_image_check(&img, "image/png", why, sizeof why) == PIC_IMAGE_INVALID && strstr(why, "header is invalid"));
+        img = (pic_image){NULL, wide, sizeof wide, 0, 0};
+        assert(pic_image_inspect(&img, NULL, NULL, 0) == PIC_IMAGE_OK && img.width == 9000 && img.height == 10);
+        assert(pic_image_check(&img, NULL, why, sizeof why) == PIC_IMAGE_TOO_LARGE && strstr(why, "9000x10"));
+        img = (pic_image){NULL, jpeg, sizeof jpeg, 0, 0};
+        assert(pic_image_check(&img, "image/jpg", NULL, 0) == PIC_IMAGE_OK && img.width == 3 && img.height == 2);
+        img = (pic_image){NULL, jpeg_noframe, sizeof jpeg_noframe, 0, 0};
+        assert(pic_image_check(&img, NULL, NULL, 0) == PIC_IMAGE_INVALID);
+        img = (pic_image){NULL, gif, sizeof gif, 0, 0};
+        assert(pic_image_check(&img, NULL, NULL, 0) == PIC_IMAGE_OK && img.width == 5 && img.height == 7);
+        img = (pic_image){NULL, vp8, sizeof vp8, 0, 0};
+        assert(pic_image_check(&img, "image/webp", NULL, 0) == PIC_IMAGE_OK && img.width == 40 && img.height == 30);
+        img = (pic_image){NULL, vp8l, sizeof vp8l, 0, 0};
+        assert(pic_image_check(&img, NULL, NULL, 0) == PIC_IMAGE_OK && img.width == 10 && img.height == 6);
+        img = (pic_image){NULL, vp8x, sizeof vp8x, 0, 0};
+        assert(pic_image_check(&img, NULL, NULL, 0) == PIC_IMAGE_OK && img.width == 100 && img.height == 50);
+        img = (pic_image){NULL, bmp, sizeof bmp, 0, 0};
+        assert(pic_image_check(&img, NULL, NULL, 0) == PIC_IMAGE_UNSUPPORTED && strcmp(img.mime, "image/bmp") == 0);
+        assert(strcmp(pic_image_note(PIC_IMAGE_TOO_LARGE), PIC_IMAGE_TOO_BIG) == 0);
+        assert(strcmp(pic_image_note(PIC_IMAGE_INVALID), PIC_IMAGE_UNCONVERTIBLE) == 0);
+        /* Under 4.5MB of base64 fits: 3538942 bytes encode to exactly that. */
+        img = (pic_image){"image/png", png, 3538941, 1, 1};
+        assert(pic_image_fit(&img, NULL, 0) == PIC_IMAGE_OK);
+        img.len = 3538942;
+        assert(pic_image_fit(&img, why, sizeof why) == PIC_IMAGE_TOO_LARGE && strstr(why, "4.5MB"));
+    }
+    /* A BMP becomes Pi's note after a blank line; good images keep their
+     * sniffed type; anything else fails the message, naming the image. */
+    list[0] = (pic_image){"image/bmp", bmp, sizeof bmp, 0, 0};
+    list[1] = (pic_image){"image/jpg", png, sizeof png, 0, 0};
+    n = 2;
+    text = pic_image_prepare("look", list, &n, enc, sizeof enc);
+    assert(!text && strcmp(enc, "image 2: declared image/jpg but the data is image/png") == 0);
+    list[1] = (pic_image){NULL, png, sizeof png, 0, 0};
+    list[2] = (pic_image){"image/bmp", bmp, sizeof bmp, 0, 0};
     n = 3;
-    text = pic_image_prepare("look", list, &n);
-    assert(text && n == 1 && strcmp(list[0].mime, "image/jpeg") == 0);
+    text = pic_image_prepare("look", list, &n, enc, sizeof enc);
+    assert(text && n == 1 && strcmp(list[0].mime, "image/png") == 0 && list[0].width == 1);
     assert(strcmp(text, "look\n\n" PIC_IMAGE_UNCONVERTIBLE "\n" PIC_IMAGE_UNCONVERTIBLE) == 0);
     free(text);
     puts("PASS: images: detection, limit, notes and base64 as Pi's");
@@ -79,8 +132,8 @@ static void images(void) {
 /* read on an image file: Pi's note, and the bytes handed back to journal. */
 static void read_image(const char *dir) {
     char path[600], *out;
-    struct pic_tool_image image = {NULL, NULL, 0};
-    pic_tool_hooks h = {30, no_journal, NULL, NULL, 0, NULL, NULL, NULL, &image};
+    struct pic_tool_image image = {NULL, NULL, 0, 0, 0};
+    pic_tool_hooks h = {30, no_journal, NULL, NULL, 0, NULL, NULL, NULL, &image, NULL, NULL};
     pic_tool_args a;
     int is_error = 0;
     FILE *f;
@@ -91,8 +144,21 @@ static void read_image(const char *dir) {
     out = pic_tool_run(dir, "read", &a, &h, &is_error);
     assert(out && !is_error && strcmp(out, "Read image file [image/png]") == 0);
     assert(image.len == sizeof png && memcmp(image.data, png, sizeof png) == 0 && strcmp(image.mime, "image/png") == 0);
+    assert(image.width == 1 && image.height == 1);
     free(out);
     free(image.data);
+    /* A broken header: Pi's note, no image. */
+    {
+        unsigned char bad[sizeof png];
+        memcpy(bad, png, sizeof png);
+        bad[16] = 0x7f; /* width, under the old CRC */
+        assert((f = fopen(path, "wb")) && fwrite(bad, 1, sizeof bad, f) == sizeof bad && fclose(f) == 0);
+        memset(&image, 0, sizeof image);
+        out = pic_tool_run(dir, "read", &a, &h, &is_error);
+        assert(out && !is_error && strcmp(out, "Read image file [image/png]\n" PIC_IMAGE_UNCONVERTIBLE) == 0 && !image.data);
+        free(out);
+        assert((f = fopen(path, "wb")) && fwrite(png, 1, sizeof png, f) == sizeof png && fclose(f) == 0);
+    }
     /* Over the inline limit: the note only, nothing attached. */
     assert((f = fopen(path, "ab")));
     for (int i = 0; i < 3600; i++) {
