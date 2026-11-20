@@ -51,6 +51,10 @@ void tui_editor_clear(tui_editor *e);
 /* Replaces the text (e.g. queued messages restored), cursor at the end. */
 void tui_editor_set(tui_editor *e, const char *text);
 
+/* Replaces the bytes [FROM, TO) with TEXT as one undoable edit and puts the
+ * cursor CURSOR_OFF bytes into the new text (clamped): how a completion lands. */
+void tui_editor_replace(tui_editor *e, size_t from, size_t to, const char *text, size_t cursor_off);
+
 /* The text as lines for cols columns, appended to out: the first line
  * starts with "> ", later ones with "  ", wrapped (tui_wrap rules) within
  * cols; the cursor's row (counted in out from the first line appended) and

@@ -181,8 +181,6 @@ static int collect(void *ctx, const char *name) {
 
 static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
-static const char *const ignore_files[] = {".gitignore", ".ignore", ".fdignore"};
-
 /* Pi's loadSkillsFromDirInternal: SKILL.md here makes this folder a skill and
  * ends the search; otherwise root .md files (ROOT only) and subfolders. A
  * name that is not a folder (or a broken symlink) fails to list and is skipped. */
@@ -203,16 +201,18 @@ static int load_dir(pic_skills *s, const char *dir, const char *rel, pic_ignore 
         rc = -1;
     }
     /* Pi: the folder's own ignore files join the rules, prefixed by its path. */
-    for (size_t f = 0; f < sizeof ignore_files / sizeof *ignore_files && rc == 0; f++) {
+    for (size_t f = 0; f < PIC_IGNORE_NAMES + (root ? PIC_IGNORE_SETTINGS : 0) && rc == 0; f++) {
         size_t len = 0;
         char *txt;
         char pre[PATH_MAX];
-        if (snprintf(path, sizeof path, "%s/%s", dir, ignore_files[f]) >= (int)sizeof path ||
+        int settings = f >= PIC_IGNORE_NAMES;
+        const char *name = settings ? pic_ignore_settings[f - PIC_IGNORE_NAMES] : pic_ignore_names[f];
+        if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path ||
             snprintf(pre, sizeof pre, "%s%s", rel, *rel ? "/" : "") >= (int)sizeof pre) {
             continue;
         }
         if ((txt = pic_input_read(path, SKILL_MAX, 0, &len, NULL))) {
-            rc = pic_ignore_add(ig, txt, len, pre);
+            rc = settings ? pic_ignore_add_glob(ig, txt, len, "") : pic_ignore_add_named(ig, name, txt, len, pre);
             free(txt);
         }
     }
