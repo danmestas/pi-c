@@ -94,6 +94,7 @@ static void detect_compat(pic_model *m) {
     c->supports_reasoning_effort = !(grok || zai || moonshot || together || nvidia);
     c->max_tokens_field_legacy = deepseek || moonshot || together || nvidia || zai || strstr(u, "chutes.ai") != NULL;
     c->requires_reasoning_content = deepseek;
+    c->supports_long_cache = !(together || nvidia);
     c->anthropic_cache_control = openrouter && strncmp(m->id, "anthropic/", 10) == 0;
     copy(c->thinking_format, sizeof c->thinking_format,
          deepseek ? "deepseek" : zai ? "zai" : together ? "together" : openrouter ? "openrouter" : "openai");
@@ -182,6 +183,9 @@ static void apply_compat(sqlite3 *db, const char *compat, pic_compat *c) {
     }
     if (number(db, compat, "$.supportsUsageInStreaming", &v)) {
         c->supports_usage_in_streaming = (int)v;
+    }
+    if (number(db, compat, "$.supportsLongCacheRetention", &v)) {
+        c->supports_long_cache = (int)v;
     }
     if (number(db, compat, "$.supportsReasoningEffort", &v)) {
         c->supports_reasoning_effort = (int)v;

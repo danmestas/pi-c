@@ -44,7 +44,7 @@ first=$(pic sessions | awk '{print $1}')
 [ -n "$first" ] || fail "no session listed"
 pic submit k2 'second' --session "$first" > /dev/null
 run
-grep -q "\"messages\":\[{\"role\":\"user\",\"content\":\"first\"},$A,{\"role\":\"user\",\"content\":\"second\"}\]" "$(req)" ||
+grep -q "\"messages\":\[{\"role\":\"user\",\"content\":\"first\"},$A,{\"role\":\"user\",\"content\":\[{\"type\":\"text\",\"text\":\"second\",\"cache_control\":{\"type\":\"ephemeral\"}}\]}\]" "$(req)" ||
     fail "follow-up: earlier turns not sent"
 printf 'PASS: a follow-up carries the conversation so far\n'
 
@@ -72,7 +72,7 @@ fork=$(pic fork "$first" --at "$answer1")
 [ -n "$fork" ] && [ "$fork" != "$first" ] || fail "fork: no new session"
 pic submit k5 'alternative' --session "$fork" > /dev/null
 run
-grep -q "\"messages\":\[{\"role\":\"user\",\"content\":\"first\"},$A,{\"role\":\"user\",\"content\":\"alternative\"}\]" "$(req)" ||
+grep -q "\"messages\":\[{\"role\":\"user\",\"content\":\"first\"},$A,{\"role\":\"user\",\"content\":\[{\"type\":\"text\",\"text\":\"alternative\",\"cache_control\":{\"type\":\"ephemeral\"}}\]}\]" "$(req)" ||
     fail "fork: branch does not continue from its point alone"
 if pic fork "$first" --at 1 2> "$T/fork.err"; then fail "fork: allowed at a user entry"; fi
 grep -q 'not a point to fork' "$T/fork.err" || fail "fork: $(cat "$T/fork.err")"
@@ -101,7 +101,7 @@ if [ "$FAULTS" = yes ]; then
     [ "$(pic submit k6 'after crash' --session "$first")" = "duplicate: already admitted" ] || fail "crash: resubmit"
     run
     pic check > /dev/null || fail "crash: integrity"
-    grep -q '"content":"fourth"},.*{"role":"user","content":"after crash"}' "$(req)" || fail "crash: conversation"
+    grep -q '"content":"fourth"},.*{"role":"user","content":\[{"type":"text","text":"after crash"' "$(req)" || fail "crash: conversation"
     printf 'PASS: a crash after joining a session recovers into it\n'
 fi
 

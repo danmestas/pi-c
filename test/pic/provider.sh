@@ -71,7 +71,7 @@ grep -q '^anthropic-version: 2026-10-21' "$req" || fail "text: version header"
 grep -q "^x-api-key: $SENTINEL" "$req" || fail "text: key not sent"
 grep -q '"model":"test-model"' "$req" || fail "text: model"
 grep -q '"stream":true' "$req" || fail "text: stream"
-grep -q '"messages":\[{"role":"user","content":"make notes"}\]' "$req" || fail "text: messages"
+grep -q '"messages":\[{"role":"user","content":\[{"type":"text","text":"make notes","cache_control":{"type":"ephemeral"}}\]}\]' "$req" || fail "text: messages"
 grep -q '"name":"write"' "$req" && grep -q '"name":"bash"' "$req" || fail "text: tools"
 pic dump | grep -q '^generation 1 1.0.1 done stop=stop' || fail "text: generation"
 printf 'PASS: text answer and request shape\n'
@@ -96,7 +96,7 @@ run || fail "tool: run failed"
 [ "$(cat "$WS/notes.txt")" = hi ] || fail "tool: file not written"
 grep -q '{"role":"assistant","content":\[{"type":"text","text":"Writing it."},{"type":"tool_use","id":"toolu_01","name":"write","input":{"path":"notes.txt","content":"hi"}}\]}' "$LOG/2.req" ||
     fail "tool: assistant content not replayed verbatim"
-grep -q '{"role":"user","content":\[{"type":"tool_result","tool_use_id":"toolu_01","content":"Successfully wrote to notes.txt","is_error":false}\]}' "$LOG/2.req" ||
+grep -q '{"role":"user","content":\[{"type":"tool_result","tool_use_id":"toolu_01","content":"Successfully wrote to notes.txt","is_error":false,"cache_control":{"type":"ephemeral"}}\]}' "$LOG/2.req" ||
     fail "tool: tool result not sent"
 printf 'PASS: tool call runs and its result is sent back under its id\n'
 
@@ -452,6 +452,132 @@ grep -q '"type":"agent_start",.*"thinkingLevel":"high"}' "$T/ev" || fail "thinki
 printf 'PASS: thinking: agent_start carries the level\n'
 
 unset PIC_MODELS_FILE
+
+# ---- Prompt caching (Pi's cacheRetention): breakpoints, lifetimes, stable prefix
+cc='"cache_control":{"type":"ephemeral"}'
+cc1h='"cache_control":{"type":"ephemeral","ttl":"1h"}'
+count() { grep -o "$2" "$LOG/$1.req" | wc -l | tr -d ' '; }
+cached() { # cached NAME STREAM MODEL [settings value]: one request, retention from the setting
+    name=$1 stream=$2 model=$3
+    case_ "cache-$name" "sse:$stream"
+    pic run --model "$model" --api-url "$URL" 2>> "$T/stderr" || fail "cache $name: run failed"
+}
+# Short (the default): three breakpoints, none with a ttl, and no beta header.
+cached short "$STREAMS/text.sse" anthropic/test-model
+req="$LOG/1.req"
+grep -q '"system":\[{"type":"text","text":"You are a coding assistant[^}]*'"$cc"'}\]' "$req" || fail "cache short: system breakpoint"
+grep -q "\"input_schema\":{[^}]*}[^]]*$cc}\\]" "$req" || grep -q "$cc}\\],\"messages\"" "$req" || fail "cache short: last tool breakpoint"
+[ "$(count 1 '"cache_control"')" = 3 ] || fail "cache short: want 3 breakpoints, got $(count 1 '"cache_control"')"
+[ "$(count 1 '"ttl"')" = 0 ] || fail "cache short: ttl sent"
+grep -q '"text":"make notes",'"$cc"'}' "$req" || fail "cache short: user message breakpoint"
+if grep -qi '^anthropic-beta' "$req"; then fail "cache short: beta header sent"; fi
+# Long: the same three, each with ttl 1h, from the setting.
+"$PIC" settings cacheRetention long || fail "cache: setting not saved"
+cached long "$STREAMS/text.sse" anthropic/test-model
+[ "$(count 1 "$cc1h")" = 3 ] || fail "cache long: want 3 one-hour breakpoints"
+# The environment variable is Pi's PI_CACHE_RETENTION; the setting wins over it.
+"$PIC" settings --unset cacheRetention
+export PI_CACHE_RETENTION=long
+cached env "$STREAMS/text.sse" anthropic/test-model
+[ "$(count 1 "$cc1h")" = 3 ] || fail "cache env: PI_CACHE_RETENTION=long ignored"
+"$PIC" settings cacheRetention short
+cached envshort "$STREAMS/text.sse" anthropic/test-model
+[ "$(count 1 '"ttl"')" = 0 ] || fail "cache: setting short did not win over the environment"
+unset PI_CACHE_RETENTION
+# none: no breakpoints at all.
+"$PIC" settings cacheRetention none
+cached none "$STREAMS/text.sse" anthropic/test-model
+[ "$(count 1 '"cache_control"')" = 0 ] || fail "cache none: breakpoints sent"
+"$PIC" settings --unset cacheRetention
+printf 'PASS: cache: Messages breakpoints on system, last tool and last message; short, long (1h), none\n'
+
+# Two turns: the system prompt and tools are byte-identical, the earlier
+# messages are replayed unchanged, and the breakpoint moves to the last message.
+case_ cache-prefix "sse:$STREAMS/text.sse" "sse:$STREAMS/text.sse"
+run > /dev/null || fail "cache prefix: turn 1"
+pic submit job-2 'and more' --session latest > /dev/null
+run > /dev/null || fail "cache prefix: turn 2"
+sys_tools() { sed -n 's/.*\("system":.*"messages":\).*/\1/p' "$LOG/$1.req"; }
+[ -n "$(sys_tools 1)" ] && [ "$(sys_tools 1)" = "$(sys_tools 2)" ] || fail "cache prefix: system and tools differ between turns"
+grep -q '{"role":"user","content":"make notes"},{"role":"assistant","content":\[{"type":"text","text":"Hello' "$LOG/2.req" || fail "cache prefix: turn 2 does not extend turn 1's messages"
+grep -q '"text":"and more","cache_control":{"type":"ephemeral"}' "$LOG/2.req" || fail "cache prefix: breakpoint not on the last message"
+[ "$(count 2 '"cache_control"')" = 3 ] || fail "cache prefix: turn 2 breakpoints moved wrongly"
+printf 'PASS: cache: system, tools and earlier messages are byte-identical across turns\n'
+
+# 1-hour cache writes are reported the way Pi reads them and kept in usage.
+cat > "$T/cw.sse" <<'EOS'
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_02","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":5,"cache_creation_input_tokens":300,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":200},"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":4}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+EOS
+cached usage "$T/cw.sse" anthropic/test-model
+if command -v sqlite3 > /dev/null; then
+    u=$(sqlite3 "$DB" 'SELECT usage FROM pic_generation')
+    case "$u" in *'"cache_creation_input_tokens":300'*'"ephemeral_1h_input_tokens":200'*) ;; *) fail "cache usage: 1h writes not kept: $u" ;; esac
+fi
+printf 'PASS: cache: usage keeps cache_creation.ephemeral_1h_input_tokens\n'
+
+# OpenRouter's anthropic/... models take Pi's markers in Chat Completions form.
+cached or-short "$CHAT/text.sse" openrouter/anthropic/test-model
+req="$LOG/1.req"
+grep -q '"role":"system","content":\[{"type":"text","text":"You are a coding assistant[^}]*'"$cc"'}\]' "$req" || grep -q '"role":"developer","content":\[{"type":"text","text":"You are' "$req" || fail "cache or: system marker"
+grep -q '"content":\[{"type":"text","text":"make notes",'"$cc"'}\]' "$req" || fail "cache or: last message marker"
+grep -q "\"parameters\":{[^]]*$cc}\\]" "$req" || grep -q "$cc}\\],\"stream_options\"\\|$cc}\\]}\$" "$req" || fail "cache or: last tool marker"
+[ "$(count 1 '"cache_control"')" = 3 ] || fail "cache or: want 3 markers, got $(count 1 '"cache_control"')"
+if grep -q '"prompt_cache_key"' "$req"; then fail "cache or: prompt_cache_key sent to OpenRouter on short"; fi
+"$PIC" settings cacheRetention long
+cached or-long "$CHAT/text.sse" openrouter/anthropic/test-model
+[ "$(count 1 "$cc1h")" = 3 ] || fail "cache or long: want 3 one-hour markers"
+grep -q '"prompt_cache_key":"[0-9a-f]\{8\}"' "$LOG/1.req" && grep -q '"prompt_cache_retention":"24h"' "$LOG/1.req" || fail "cache or long: key and 24h retention"
+"$PIC" settings cacheRetention none
+cached or-none "$CHAT/text.sse" openrouter/anthropic/test-model
+[ "$(count 1 '"cache_control"')" = 0 ] || fail "cache or none: markers sent"
+"$PIC" settings --unset cacheRetention
+# Other Chat Completions servers get no markers; long adds the key and 24h.
+cached chat-plain "$CHAT/text.sse" deepseek/deepseek-v4-pro
+[ "$(count 1 '"cache_control"')" = 0 ] || fail "cache chat: markers sent to a plain server"
+lacks_req() { if grep -q "$2" "$LOG/1.req"; then fail "cache $1: unexpected $2"; fi; }
+lacks_req chat-plain '"prompt_cache'
+"$PIC" settings cacheRetention long
+cached chat-long "$CHAT/text.sse" deepseek/deepseek-v4-pro
+grep -q '"prompt_cache_key":"[0-9a-f]\{8\}"' "$LOG/1.req" && grep -q '"prompt_cache_retention":"24h"' "$LOG/1.req" || fail "cache chat long: key and 24h retention"
+"$PIC" settings --unset cacheRetention
+# api.openai.com over Chat Completions: the key even on short, 24h only on long.
+printf '{"providers":{"oai":{"baseUrl":"https://api.openai.com/v1","api":"openai-completions","apiKey":"$OPENAI_API_KEY","models":[{"id":"m"}]}}}' > "$T/oai.json"
+PIC_MODELS_FILE="$T/oai.json" cached chat-openai "$CHAT/text.sse" oai/m
+grep -q '"prompt_cache_key":"[0-9a-f]\{8\}"' "$LOG/1.req" || fail "cache chat openai: no prompt_cache_key"
+lacks_req chat-openai '"prompt_cache_retention"'
+unset PIC_MODELS_FILE
+printf 'PASS: cache: Chat Completions on api.openai.com sends prompt_cache_key on short\n'
+printf 'PASS: cache: Chat Completions markers (OpenRouter anthropic), prompt_cache_key and 24h retention\n'
+
+# Responses: the key always, 24h retention on long, neither on none.
+cached resp-short "$RESP/reasoning_text.sse" openai/test-model
+grep -q '"prompt_cache_key":"[0-9a-f]\{8\}"' "$LOG/1.req" || fail "cache resp: no prompt_cache_key"
+lacks_req resp-short '"prompt_cache_retention"'
+"$PIC" settings cacheRetention long
+cached resp-long "$RESP/reasoning_text.sse" openai/test-model
+grep -q '"prompt_cache_key":"[0-9a-f]\{8\}"' "$LOG/1.req" && grep -q '"prompt_cache_retention":"24h"' "$LOG/1.req" || fail "cache resp long: key and 24h"
+"$PIC" settings cacheRetention none
+cached resp-none "$RESP/reasoning_text.sse" openai/test-model
+lacks_req resp-none '"prompt_cache'
+"$PIC" settings --unset cacheRetention
+printf 'PASS: cache: Responses prompt_cache_key and prompt_cache_retention\n'
 
 # The key went to the server and nowhere else: not the database, its WAL, or
 # anything pic printed.
