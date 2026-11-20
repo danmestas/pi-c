@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/resource.h>
 
 #include "cred.h"
 #include "platform.h"
@@ -122,6 +124,20 @@ static void test_store(void) {
     assert(pic_cred_login("anthropic", "sk-store-sentinel-1", err, sizeof err) == 0);
     assert(asked == 1 && pic_cred_stored("anthropic") == 1);
     assert(pic_cred_login("anthropic", "bad key", err, sizeof err) == -1 && strstr(err, "header"));
+    {
+        /* One limit for login and use: a key a request could not send is refused at login. */
+        char big[PIC_CRED_KEY_CAP + 1];
+        memset(big, 'k', sizeof big - 1);
+        big[sizeof big - 1] = '\0';
+        assert(pic_cred_login("anthropic", big, err, sizeof err) == -1 && strstr(err, "longer than"));
+        big[PIC_CRED_KEY_CAP - 1] = '\0'; /* the longest that fits */
+        assert(pic_cred_check("the key", big, err, sizeof err) == 0);
+    }
+    {
+        /* A master key in memory: no core dump can carry it. */
+        struct rlimit rl;
+        assert(getrlimit(RLIMIT_CORE, &rl) == 0 && rl.rlim_cur == 0);
+    }
     db = pic_userdb(err, sizeof err);
     assert(db);
     {
@@ -180,6 +196,7 @@ static void test_store(void) {
         setenv("PIC_KEY_FD", num, 1);
         pic_cred_adopt();
         assert(getenv("PIC_KEY_FD") == NULL);
+        assert(fcntl(fd, F_GETFD) == -1); /* closed: nothing the child starts inherits it */
         asked = 0;
         assert(pic_cred_get("anthropic", "PIC_TEST_ENV_KEY", "", key, sizeof key, err, sizeof err) == 0);
         assert(strcmp(key, "sk-store-sentinel-1") == 0 && asked == 0);
@@ -187,6 +204,44 @@ static void test_store(void) {
 
     assert(pic_cred_login("openai", "sk-second", err, sizeof err) == 0);
     assert(pic_cred_each(list_names, names) == 0 && strcmp(names, "anthropic,openai,") == 0);
+    {
+        /* The verifier's AAD and a provider's are apart: a provider named like
+         * the verifier's AAD cannot pass for it, and the verifier's box does
+         * not open as a key. */
+        sqlite3_stmt *q = NULL;
+        unsigned char box[64];
+        char out[64];
+        int n = 0;
+        assert(sqlite3_prepare_v2(db, "SELECT verifier FROM picu_credential_key", -1, &q, NULL) == SQLITE_OK);
+        assert(sqlite3_step(q) == SQLITE_ROW);
+        n = sqlite3_column_bytes(q, 0);
+        assert(n > 0 && (size_t)n <= sizeof box);
+        memcpy(box, sqlite3_column_blob(q, 0), (size_t)n);
+        sqlite3_finalize(q);
+        assert(sqlite3_exec(db, "DELETE FROM picu_credential WHERE name = 'picu_credential_key'", NULL, NULL, NULL) ==
+               SQLITE_OK);
+        q = NULL;
+        assert(sqlite3_prepare_v2(db, "INSERT INTO picu_credential(name, kind, sealed, created_ms) VALUES"
+                                      " ('picu_credential_key', 'api_key', ?1, 1)",
+                                  -1, &q, NULL) == SQLITE_OK);
+        sqlite3_bind_blob(q, 1, box, n, SQLITE_STATIC);
+        assert(sqlite3_step(q) == SQLITE_DONE);
+        sqlite3_finalize(q);
+        assert(pic_cred_get("picu_credential_key", "", "", out, sizeof out, err, sizeof err) == -1);
+        assert(strstr(err, "does not open"));
+        assert(pic_cred_logout("picu_credential_key") == 1);
+    }
+    /* Keys stored but the master key's record gone: a clear error, not a bare failure. */
+    pic_cred_lock();
+    assert(sqlite3_exec(db, "CREATE TABLE saved_key AS SELECT * FROM picu_credential_key;"
+                            " DELETE FROM picu_credential_key",
+                        NULL, NULL, NULL) == SQLITE_OK);
+    err[0] = '\0';
+    assert(pic_cred_get("anthropic", "PIC_TEST_ENV_KEY", "", key, sizeof key, err, sizeof err) == -1);
+    assert(strstr(err, "picu_credential_key") && strstr(err, "pic login anthropic"));
+    assert(sqlite3_exec(db, "INSERT INTO picu_credential_key SELECT * FROM saved_key; DROP TABLE saved_key", NULL, NULL,
+                        NULL) == SQLITE_OK);
+    assert(pic_cred_unlock(err, sizeof err) == 0);
     assert(pic_cred_logout("anthropic") == 1 && pic_cred_logout("anthropic") == 0);
     assert(pic_cred_stored("anthropic") == 0);
     pic_cred_wipe(key, sizeof key);

@@ -80,6 +80,18 @@ expect Saved the API key for fake
 EOF
 printf 'PASS: pic login on a terminal, key and passphrase typed with echo off\n'
 
+# Ctrl-C at an echo-off prompt ends pic with the terminal's echo back on (the
+# shell around it ignores SIGINT so it can report the terminal afterwards).
+export PIC
+"$DRIVE" "$T/out/ctrlc.tx" 80 24 sh -c 'trap "" INT; "$PIC" login fake; if stty -a | grep -q -- "-echo "; then echo ECHO-IS-OFF; else echo ECHO-IS-ON; fi' <<EOF ||
+expect API key for fake:
+send \x03
+expect ECHO-IS-
+EOF
+    fail "ctrl-c: $(screen "$T/out/ctrlc.tx")"
+grep -q ECHO-IS-ON "$T/out/ctrlc.tx" || fail "ctrl-c: echo was left off"
+printf 'PASS: Ctrl-C at a prompt leaves the terminal echoing\n'
+
 # The terminal interface: the first message asks for the passphrase (on the
 # terminal, before the request child starts); the child has no terminal and
 # no passphrase in its environment, so the key reaches the server only by
@@ -152,11 +164,24 @@ pic keys1 keys || fail "keys1: $(cat "$T/out/keys1.err")"
 grep -q '^fake  *added [0-9-]* [0-9:]*  last used ' "$T/out/keys1.out" || fail "keys1: $(cat "$T/out/keys1.out")"
 printf 'PASS: pic keys lists names and dates\n'
 
-# Everything that could hold a copy, before logout removes the row.
-pic export export < /dev/null || fail "export: $(cat "$T/out/export.err")"
-pic exportpi export --pi - < /dev/null || fail "export --pi: $(cat "$T/out/exportpi.err")"
-pic dump dump < /dev/null || fail "dump: $(cat "$T/out/dump.err")"
-[ -s "$T/out/export.out" ] || fail "export: empty"
+# The sentinel was sent (the test is live) and is nowhere but the server's
+# log: everything that could hold a copy, scanned while the row is still
+# there and again after logout removed it (freed pages keep old bytes).
+grep -rqF -- "$SENTINEL" "$T/log" || fail "leak: the sentinel never reached the server (test is broken)"
+scan() { # WHEN
+    pic "export-$1" export < /dev/null || fail "export: $(cat "$T/out/export-$1.err")"
+    pic "exportpi-$1" export --pi - < /dev/null || fail "export --pi: $(cat "$T/out/exportpi-$1.err")"
+    pic "dump-$1" dump < /dev/null || fail "dump: $(cat "$T/out/dump-$1.err")"
+    [ -s "$T/out/export-$1.out" ] || fail "export: empty"
+    [ -f "$HOME/.pic/pic.sqlite" ] || fail "leak check: no pic.sqlite"
+    find "$HOME" "$T"/j* "$T/ws" "$T/out" -type f > "$T/files"
+    while IFS= read -r f; do
+        if grep -aqF -- "$SENTINEL" "$f"; then fail "leak ($1): the key is in $f"; fi
+        if grep -aqF -- "$PASS" "$f"; then fail "leak ($1): the passphrase is in $f"; fi
+    done < "$T/files"
+}
+scan stored
+printf 'PASS: with the key stored, it appears nowhere but the request\n'
 
 pic logout logout fake || fail "logout: $(cat "$T/out/logout.err")"
 grep -q 'Removed the stored API key for fake' "$T/out/logout.out" || fail "logout: $(cat "$T/out/logout.out")"
@@ -166,12 +191,5 @@ pic gone -p 'after logout' < /dev/null && fail "gone: a request ran after logout
 grep -q 'run `pic login fake`' "$T/out/gone.err" || fail "gone: $(cat "$T/out/gone.err")"
 printf 'PASS: logout removes the key\n'
 
-# The sentinel was sent (the test is live) and is nowhere but the server's log.
-grep -rqF -- "$SENTINEL" "$T/log" || fail "leak: the sentinel never reached the server (test is broken)"
-for f in "$HOME"/.pic/* "$T"/j* "$T"/ws/.pic/* "$T"/out/*; do
-    [ -f "$f" ] || continue
-    if grep -aqF -- "$SENTINEL" "$f"; then fail "leak: the key is in $f"; fi
-    if grep -aqF -- "$PASS" "$f"; then fail "leak: the passphrase is in $f"; fi
-done
-ls "$HOME"/.pic/pic.sqlite > /dev/null || fail "leak check: no pic.sqlite"
-printf 'PASS: the key appears nowhere but the request\n'
+scan removed
+printf 'PASS: after logout too, the key appears nowhere but the request\n'

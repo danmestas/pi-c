@@ -26,7 +26,7 @@ static int idle_seconds(void) {
 }
 #define DEADLINE_SECONDS 900 /* one whole request */
 #define ERROR_BODY_CAP 8192
-#define KEY_CAP 512
+#define KEY_CAP PIC_CRED_KEY_CAP
 #define MAX_HEADERS 32
 
 char *pic_strdup(const char *s) {

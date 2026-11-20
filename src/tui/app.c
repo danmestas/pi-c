@@ -3269,7 +3269,7 @@ static const char hotkeys[] =
  * requests without asking again. */
 static void login(app *a, const char *arg) {
     pic_model m;
-    char provider[64], name[128], key[1024], prompt[128], err[256] = "";
+    char provider[64], name[128], key[2 * PIC_CRED_KEY_CAP], prompt[128], err[256] = "";
     long n;
     int rc = -1;
     if (*arg) {

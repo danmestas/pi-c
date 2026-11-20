@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include "bearssl.h"
@@ -17,7 +18,11 @@
 #define KDF_ITERATIONS 600000u
 #define SALT_BYTES 16
 #define VERIFIER_TEXT "pic credential store"
-#define VERIFIER_AAD "picu_credential_key"
+/* AADs: the verifier's and a provider key's live in separate namespaces
+ * (a provider is bound as "key:NAME"), so no provider name can make one
+ * pass for the other. */
+#define VERIFIER_AAD "verifier:picu_credential_key"
+#define KEY_AAD "key:"
 #define SECRET_CAP 512
 
 static unsigned char master[PIC_CRED_KEY];
@@ -41,7 +46,18 @@ static void wipe_all(void) {
 
 void pic_cred_lock(void) { wipe_all(); }
 
+/* Host only: once a master key or a plaintext key is in memory, no core
+ * dump may carry it. */
+static void no_core(void) {
+    struct rlimit rl = {0, 0};
+    (void)setrlimit(RLIMIT_CORE, &rl);
+}
+
+/* The AAD a provider's key is sealed under. */
+static void key_aad(const char *provider, char *out, size_t cap) { (void)snprintf(out, cap, KEY_AAD "%s", provider); }
+
 static void remember(const unsigned char key[PIC_CRED_KEY]) {
+    no_core();
     memcpy(master, key, PIC_CRED_KEY);
     unlocked = 1;
     if (!wipe_registered) {
@@ -200,7 +216,11 @@ static int unlock(int create_if_new, char *err, size_t errcap) {
     step = sqlite3_step(q);
     if (step == SQLITE_DONE) {
         sqlite3_finalize(q);
-        return create_if_new ? create(db, err, errcap) : 1;
+        if (create_if_new) {
+            return create(db, err, errcap);
+        }
+        (void)snprintf(err, errcap, "the credential store has no master key record (picu_credential_key)");
+        return 1;
     }
     if (step != SQLITE_ROW) {
         (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
@@ -254,8 +274,8 @@ int pic_cred_check(const char *what, const char *key, char *err, size_t errcap) 
         (void)snprintf(err, errcap, "%s is empty", what);
         return -1;
     }
-    if (n >= 1024) {
-        (void)snprintf(err, errcap, "%s is longer than 1023 bytes", what);
+    if (n >= PIC_CRED_KEY_CAP) {
+        (void)snprintf(err, errcap, "%s is longer than %d bytes", what, PIC_CRED_KEY_CAP - 1);
         return -1;
     }
     for (size_t i = 0; i < n; i++) {
@@ -282,6 +302,7 @@ int pic_cred_stored(const char *provider) {
 int pic_cred_login(const char *provider, const char *key, char *err, size_t errcap) {
     sqlite3 *db;
     sqlite3_stmt *q = NULL;
+    char aad[sizeof KEY_AAD + 128];
     unsigned char *box;
     size_t n = strlen(key);
     int rc = -1;
@@ -297,7 +318,9 @@ int pic_cred_login(const char *provider, const char *key, char *err, size_t errc
         (void)snprintf(err, errcap, "out of memory");
         return -1;
     }
-    if (pic_cred_seal(master, provider, key, n, box) != 0) {
+    no_core();
+    key_aad(provider, aad, sizeof aad);
+    if (pic_cred_seal(master, aad, key, n, box) != 0) {
         (void)snprintf(err, errcap, "no entropy for a nonce");
     } else if (sqlite3_prepare_v2(db,
                                   "INSERT INTO picu_credential(name, kind, sealed, created_ms) VALUES(?1, 'api_key', ?2, ?3)"
@@ -351,11 +374,18 @@ int pic_cred_each(int (*fn)(void *ctx, const char *name, long long created_ms, l
 static int stored_key(const char *provider, char *buf, size_t cap, char *err, size_t errcap) {
     sqlite3 *db;
     sqlite3_stmt *q = NULL;
-    int rc = -1;
+    char aad[sizeof KEY_AAD + 128];
+    int rc = -1, locked;
     if (!pic_cred_stored(provider)) {
         return 1;
     }
-    if (unlock(0, err, errcap) != 0 || !(db = pic_userdb(err, errcap))) {
+    if ((locked = unlock(0, err, errcap)) != 0 || !(db = pic_userdb(err, errcap))) {
+        if (locked == 1) { /* rows, but nothing to open them with */
+            (void)snprintf(err, errcap,
+                           "the credential store has a key for %s but no master key record (picu_credential_key), so it"
+                           " cannot be opened: run `pic logout %s`, then `pic login %s`",
+                           provider, provider, provider);
+        }
         return -1;
     }
     if (sqlite3_prepare_v2(db, "SELECT sealed FROM picu_credential WHERE name = ?1", -1, &q, NULL) != SQLITE_OK) {
@@ -369,7 +399,7 @@ static int stored_key(const char *provider, char *buf, size_t cap, char *err, si
         size_t n = (size_t)sqlite3_column_bytes(q, 0);
         if (n < PIC_CRED_OVERHEAD || n - PIC_CRED_OVERHEAD >= cap) {
             (void)snprintf(err, errcap, "the stored key for %s is damaged: run `pic login %s` again", provider, provider);
-        } else if (pic_cred_open(master, provider, sqlite3_column_blob(q, 0), n, buf) != 0) {
+        } else if ((key_aad(provider, aad, sizeof aad), no_core(), pic_cred_open(master, aad, sqlite3_column_blob(q, 0), n, buf)) != 0) {
             (void)snprintf(err, errcap, "the stored key for %s does not open: run `pic login %s` again", provider,
                            provider);
         } else {

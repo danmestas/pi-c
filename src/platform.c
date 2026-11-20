@@ -1,6 +1,7 @@
 /* The host platform (see platform.h). */
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,9 +47,49 @@ static void host_unlock(int handle) { close(handle); }
 
 /* ---- host only: the terminal ---------------------------------------- */
 
+/* While echo is off: the terminal's settings, so a signal can put them back.
+ * SIGINT and SIGTERM restore and re-raise (the default then ends pic);
+ * SIGTSTP restores and stops, and on the way back (or on a SIGCONT after an
+ * outside stop) echo goes off again. */
+static volatile sig_atomic_t tty_fd = -1;
+static struct termios tty_old, tty_quiet;
+static const int tty_signals[4] = {SIGINT, SIGTERM, SIGTSTP, SIGCONT};
+static struct sigaction tty_saved[4];
+
+static void tty_on_signal(int sig) {
+    int e = errno;
+    if (tty_fd >= 0) {
+        if (sig == SIGCONT) {
+            (void)tcsetattr(tty_fd, TCSANOW, &tty_quiet);
+        } else {
+            sigset_t one;
+            struct sigaction dfl;
+            (void)tcsetattr(tty_fd, TCSANOW, &tty_old);
+            memset(&dfl, 0, sizeof dfl);
+            dfl.sa_handler = SIG_DFL;
+            sigemptyset(&dfl.sa_mask);
+            (void)sigaction(sig, &dfl, NULL);
+            sigemptyset(&one);
+            sigaddset(&one, sig);
+            (void)raise(sig);
+            (void)sigprocmask(SIG_UNBLOCK, &one, NULL); /* delivered here: dies, or stops until SIGCONT */
+            if (sig == SIGTSTP) { /* continued: back to the read, echo off again */
+                struct sigaction mine;
+                memset(&mine, 0, sizeof mine);
+                mine.sa_handler = tty_on_signal;
+                sigemptyset(&mine.sa_mask);
+                (void)sigaction(SIGTSTP, &mine, NULL);
+                (void)tcsetattr(tty_fd, TCSANOW, &tty_quiet);
+            }
+        }
+    }
+    errno = e;
+}
+
 long pic_tty_secret(const char *prompt, char *buf, size_t cap, char *err, size_t errcap) {
     int fd = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
     struct termios old, quiet;
+    struct sigaction mine;
     size_t n = 0;
     long rc = -1;
     if (fd < 0) {
@@ -63,10 +104,23 @@ long pic_tty_secret(const char *prompt, char *buf, size_t cap, char *err, size_t
     quiet = old;
     quiet.c_lflag &= ~(tcflag_t)(ECHO | ECHOE | ECHOK | ECHONL);
     quiet.c_lflag |= ICANON;
+    tty_old = old;
+    tty_quiet = quiet;
+    tty_fd = fd;
+    memset(&mine, 0, sizeof mine);
+    mine.sa_handler = tty_on_signal; /* no SA_RESTART: the read sees EINTR and goes on */
+    sigemptyset(&mine.sa_mask);
+    for (int i = 0; i < 4; i++) {
+        (void)sigaction(tty_signals[i], &mine, &tty_saved[i]);
+    }
     /* Echo off before the prompt shows, so nothing typed after it can echo;
      * input typed before it is dropped. */
     if (tcsetattr(fd, TCSAFLUSH, &quiet) != 0) {
         (void)snprintf(err, errcap, "cannot turn the terminal's echo off");
+        tty_fd = -1;
+        for (int i = 0; i < 4; i++) {
+            (void)sigaction(tty_signals[i], &tty_saved[i], NULL);
+        }
         close(fd);
         return -1;
     }
@@ -93,6 +147,10 @@ long pic_tty_secret(const char *prompt, char *buf, size_t cap, char *err, size_t
         buf[n++] = c;
     }
     (void)tcsetattr(fd, TCSAFLUSH, &old);
+    tty_fd = -1;
+    for (int i = 0; i < 4; i++) {
+        (void)sigaction(tty_signals[i], &tty_saved[i], NULL);
+    }
     (void)write(fd, "\n", 1);
     close(fd);
     if (rc < 0) {

@@ -13,6 +13,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* The size of a buffer that holds any key pic accepts, its NUL included: a
+ * key is at most PIC_CRED_KEY_CAP - 1 bytes, at login and at use alike. */
+#define PIC_CRED_KEY_CAP 512
+
 /* Fetches PROVIDER's key: LITERAL (the models file's) if given, else the
  * variable ENV, else the store's key for PROVIDER, unlocking the store
  * (which may ask for the passphrase). 0 with the key in buf; 1 when nothing

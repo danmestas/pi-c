@@ -451,7 +451,7 @@ static int load_skills(pic_skills *s, const char *workspace, FILE *warn) {
  * for the store's passphrase, or a new one the first time). Pi's
  * `pi auth login PROVIDER --api-key`, without OAuth. */
 static int login_command(const char *provider) {
-    char key[1024], err[256], name[128];
+    char key[2 * PIC_CRED_KEY_CAP], err[256], name[128];
     pic_model m;
     long n;
     int rc;
@@ -465,11 +465,20 @@ static int login_command(const char *provider) {
         (void)snprintf(prompt, sizeof prompt, "API key for %s: ", provider);
         n = pic_tty_secret(prompt, key, sizeof key, err, sizeof err);
     } else {
+        /* read(2), not stdio: no copy of the key is left in a FILE buffer. */
         size_t got = 0;
-        int c;
-        while (got < sizeof key && (c = getchar()) != EOF && c != '\n') {
-            key[got++] = (char)c;
+        char c;
+        ssize_t r;
+        while (got < sizeof key && ((r = read(STDIN_FILENO, &c, 1)) > 0 || (r < 0 && errno == EINTR))) {
+            if (r < 0) {
+                continue;
+            }
+            if (c == '\n') {
+                break;
+            }
+            key[got++] = c;
         }
+        c = 0;
         n = got < sizeof key ? (long)got : -1;
         if (n < 0) {
             (void)snprintf(err, sizeof err, "the key is longer than %zu bytes", sizeof key - 1);
