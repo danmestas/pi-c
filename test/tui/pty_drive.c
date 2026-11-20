@@ -4,6 +4,8 @@
  *   expect TEXT     wait (up to 30 s) until TEXT appears in the output
  *                   received since the last expect; fail otherwise
  *   wait MS         pause
+ *   waitfile PATH   wait (up to 30 s) until PATH exists; a leading $NAME/
+ *                   is that environment variable (a condition, not a pause)
  *   size COLS ROWS  resize the terminal (SIGWINCH reaches the program)
  *   signal NUM      send the program signal NUM; it is then expected to die of it
  * Every byte the program writes is copied to TRANSCRIPT. Exits 0 when the
@@ -168,6 +170,23 @@ int main(int argc, char **argv) {
             while (!contains(line + 7)) {
                 if (now_ms() > until || !pump(100)) {
                     fprintf(stderr, "pty_drive: never saw \"%s\"\n", line + 7);
+                    kill(pid, SIGKILL);
+                    return 1;
+                }
+            }
+        } else if (strncmp(line, "waitfile ", 9) == 0) {
+            char path[4096];
+            const char *want = line + 9, *slash = strchr(want, '/');
+            const char *val = want[0] == '$' && slash ? getenv(strndup(want + 1, (size_t)(slash - want - 1))) : NULL;
+            long until = now_ms() + 30000;
+            if (val) {
+                (void)snprintf(path, sizeof path, "%s%s", val, slash);
+            } else {
+                (void)snprintf(path, sizeof path, "%s", want);
+            }
+            while (access(path, F_OK) != 0) {
+                if (now_ms() > until || !pump(50)) {
+                    fprintf(stderr, "pty_drive: never saw file \"%s\"\n", path);
                     kill(pid, SIGKILL);
                     return 1;
                 }

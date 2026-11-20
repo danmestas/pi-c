@@ -56,7 +56,7 @@ mkdir "$T/log"
 "$SERVER" "$T/port" "$T/log" 60 "sse:$here/chat-streams/text.sse" &
 spid=$!
 i=0
-while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server"; sleep 0.05; done
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
 pic submit k1 hi > /dev/null
 DEEPSEEK_API_KEY=k pic --json --model deepseek/x-new run --model deepseek/x-new \
     --api-url "http://127.0.0.1:$(cat "$T/port")/v1/chat/completions" > "$T/ev" 2> "$T/err" || fail "run: $(cat "$T/err")"

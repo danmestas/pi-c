@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "models.h"
 
@@ -37,7 +38,7 @@ int main(void) {
     char path[512], url[512];
     pic_model m;
     const char *tmp = getenv("TMPDIR");
-    (void)snprintf(path, sizeof path, "%s/pic-models-test.json", tmp && *tmp ? tmp : "/tmp");
+    (void)snprintf(path, sizeof path, "%s/pic-models-test-%ld.json", tmp && *tmp ? tmp : "/tmp", (long)getpid());
     setenv("PIC_MODELS_FILE", "/nonexistent/models.json", 1); /* no user file */
 
     /* Built-ins and naming. */
