@@ -574,9 +574,13 @@ int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap
         free(file);
         return -1;
     }
-    if (file && !sql_text(db, "SELECT 1 WHERE json_valid(?1)", file, NULL, NULL)) {
-        (void)snprintf(err, errcap, "%s is not valid JSON", path);
-        goto done;
+    if (file) {
+        char *valid = sql_text(db, "SELECT 1 WHERE json_valid(?1)", file, NULL, NULL);
+        if (!valid) {
+            (void)snprintf(err, errcap, "%s is not valid JSON", path);
+            goto done;
+        }
+        free(valid);
     }
     /* The longest provider name that prefixes NAME followed by '/'. Provider
      * names may themselves contain '/', so user providers are checked too. */

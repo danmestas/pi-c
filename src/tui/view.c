@@ -693,7 +693,7 @@ int tui_git_branch(const char *dir, char *out, size_t cap) {
                 head[0] = '\0';
             }
         }
-        if (strncmp(head, "ref: refs/heads/", 16) == 0) {
+        if (strlen(head) > 16 && memcmp(head, "ref: refs/heads/", 16) == 0) {
             (void)snprintf(out, cap, "%s", head + 16);
             return 1;
         }

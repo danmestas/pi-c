@@ -67,7 +67,7 @@ static void make_file(const char *name, size_t bytes) {
 
 /* Runs one tool call `runs` times with no journal and reports it. */
 static void bench_tool(const char *name, const char *tool, const pic_tool_args *a, int runs, void (*before)(void)) {
-    pic_tool_hooks h = {30, no_journal, NULL, NULL, 0};
+    pic_tool_hooks h = {.exec_seconds = 30, .started = no_journal}; /* designated: new hook fields default to off */
     double *t = calloc((size_t)runs, sizeof *t);
     for (int i = 0; t && i < runs; i++) {
         int is_error = 0;
@@ -176,7 +176,11 @@ static double run_pic(char *const argv[]) {
     int status = 0;
     pid_t pid = fork();
     if (pid == 0) {
-        (void)freopen("/dev/null", "w", stdout);
+        /* A failed redirect would let the child's output into the benchmark's
+         * own, so fail the child instead of running it unredirected. */
+        if (freopen("/dev/null", "w", stdout) == NULL) {
+            _exit(127);
+        }
         execv(argv[0], argv);
         _exit(127);
     }
