@@ -337,6 +337,9 @@ static void print_usage(FILE *out) {
     /* Two literals: one would pass the length C11 compilers must accept. */
     fputs("       pic [options] export --html ID [PATH | -]   a conversation as one self-contained HTML page (default -)\n"
           "       pic [options] import PATH | -   a Pi v3 session JSONL as a new conversation (the text of its messages)\n"
+          "       pic [options] import --claude PATH [--until UUID] [--workspace DIR]   a Claude Code transcript as a new\n"
+          "           conversation in its cwd's workspace (or DIR), its main thread before the record UUID; prints its id,\n"
+          "           counts, pic's estimate of the next request's context and the transcript's own at the cut\n"
           "       pic [options] trust [yes | no] | scoped-models [--clear | --set PATTERN...] | bug [--list | TEXT]\n"
           "           the workspace's trust, the models Ctrl+P cycles, a bug report kept in ~/.pic/pic.sqlite (sent nowhere)\n"
           "       pic [options] prompts [--json]   the prompt templates (~/.pic/prompts, and the trusted workspace's .pic/prompts):\n"
@@ -1354,7 +1357,8 @@ static int tool_option(const char *a) {
 
 int main(int argc, char **argv) {
     const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL;
-    char cwd[PATH_MAX], db_path[PATH_MAX];
+    char cwd[PATH_MAX], db_path[PATH_MAX], claude_cwd[PATH_MAX];
+    const char *claude_path = NULL, *claude_until = NULL;
     int exec_seconds = 600;
     struct stat st;
     pic_store s;
@@ -1586,6 +1590,29 @@ int main(int argc, char **argv) {
     if (i >= argc && !(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))) {
         return usage();
     }
+    /* import --claude: the transcript's cwd is the workspace unless one is named. */
+    if (i < argc && strcmp(argv[i], "import") == 0 && argc - i >= 3 && strcmp(argv[i + 1], "--claude") == 0) {
+        claude_path = argv[i + 2];
+        for (int k = i + 3; k < argc; k += 2) {
+            if (k + 1 >= argc) {
+                return usage();
+            } else if (strcmp(argv[k], "--until") == 0) {
+                claude_until = argv[k + 1];
+            } else if (strcmp(argv[k], "--workspace") == 0) {
+                workspace = argv[k + 1];
+            } else {
+                return usage();
+            }
+        }
+        if (!workspace) {
+            char err[PATH_MAX + 64];
+            if (pic_claude_cwd(claude_path, claude_until, claude_cwd, sizeof claude_cwd, err, sizeof err) != 0) {
+                fprintf(stderr, "pic: %s\n", err);
+                return 1;
+            }
+            workspace = claude_cwd;
+        }
+    }
     if (!workspace) {
         if (!getcwd(cwd, sizeof cwd)) {
             fprintf(stderr, "pic: cannot read the current directory\n");
@@ -1719,6 +1746,27 @@ int main(int argc, char **argv) {
         }
     } else if (strcmp(argv[i], "tree") == 0 && argc - i >= 2 && argc - i <= 3 && strcmp(argv[i + 1], "--json") == 0) {
         rc = pic_tree_json(&s, argc - i == 3 ? argv[i + 2] : "latest", stdout);
+    } else if (claude_path) {
+        pic_claude_import made_by;
+        char made[64];
+        FILE *f = fopen(claude_path, "r");
+        if (!f) {
+            (void)snprintf(s.err, sizeof s.err, "cannot read %s: %s", claude_path, strerror(errno));
+            rc = -1;
+        } else {
+            rc = pic_import_claude(&s, f, claude_until, made, sizeof made, &made_by);
+            fclose(f);
+        }
+        if (rc == 0) {
+            printf("%s\nrequests %ld, tool calls %ld structured, %ld as text\n"
+                   "context %ld tokens (pic estimate: chars/4 of the messages)\n",
+                   made, made_by.requests, made_by.calls, made_by.text_calls, made_by.context_tokens);
+            if (made_by.usage >= 0) {
+                printf("transcript usage %lld tokens (input + cache read + cache write of the last reply)\n", made_by.usage);
+            } else {
+                puts("transcript usage none recorded");
+            }
+        }
     } else if (strcmp(argv[i], "import") == 0 && argc - i == 2) {
         char made[64];
         long turns = 0;
