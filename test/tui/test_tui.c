@@ -1,4 +1,5 @@
 /* Unit tests for the terminal UI modules (width, term decoder, render, editor). */
+#include "tui/atfile.h"
 #include "tui/editor.h"
 #include "tui/fuzzy.h"
 #include "tui/markdown.h"
@@ -235,7 +236,8 @@ static const char *key_name(tui_key_kind k)
         "CHAR", "ENTER", "NEWLINE", "TAB", "BACKSPACE", "DELETE", "LEFT", "RIGHT", "UP", "DOWN",
         "HOME", "END", "PAGEUP", "PAGEDOWN", "WORD_LEFT", "WORD_RIGHT", "DELETE_WORD", "KILL_LINE",
         "KILL_START", "ESC", "CTRL_C", "CTRL_D", "CTRL_L", "CTRL_O", "PASTE", "CTRL_S", "CTRL_P",
-        "BACKTAB", "CTRL_T",
+        "BACKTAB", "CTRL_T", "DELETE_WORD_FWD", "YANK", "YANK_POP", "UNDO", "JUMP", "JUMP_BACK", "CTRL_G",
+        "CTRL_X", "CTRL_Z", "ALT_UP", "CTRL_P_BACK", "ALT_ENTER",
     };
     return (size_t)k < sizeof names / sizeof names[0] ? names[k] : "?";
 }
@@ -318,7 +320,10 @@ static void test_decoder(void)
     DECODE("ctrl arrows", "\x1b[1;5D\x1b[1;5C", "WORD_LEFT WORD_RIGHT");
     DECODE("shift arrow is plain", "\x1b[1;2D", "LEFT");
     DECODE("alt backspace", "\x1b\x7f", "DELETE_WORD");
-    DECODE("alt enter", "\x1b\r", "NEWLINE");
+    DECODE("alt enter", "\x1b\r", "ALT_ENTER");
+    DECODE("alt enter kitty", "\x1b[13;3u", "ALT_ENTER");
+    DECODE("alt enter modifyOtherKeys", "\x1b[27;3;13~", "ALT_ENTER");
+    DECODE("ctrl+alt enter kitty", "\x1b[13;7u", "ALT_ENTER");
     DECODE("esc then a key", "\x1bx", "ESC CHAR:x");
     DECODE("esc then a command, one read", "\x1b/s\r", "ESC CHAR:/ CHAR:s ENTER");
     pass("decode word keys");
@@ -1058,7 +1063,7 @@ static void test_view(void)
     pass("view: tool blocks");
 
     {
-        tui_footer f = {1500, 200, 300, 40, 140000, 200000, "m", "high", 0};
+        tui_footer f = {1500, 200, 300, 40, 140000, 200000, "m", "high", 0, 0};
         tui_footer_stats(&f, 60, buf, sizeof buf);
         {
             char p[512];
@@ -1067,6 +1072,15 @@ static void test_view(void)
             if (strstr(buf, "\x1b[33m") || strstr(buf, "\x1b[31m"))
                 fail("footer at 70%", "coloured: %s", buf);
         }
+        f.cost = 0.0123;
+        tui_footer_stats(&f, 60, buf, sizeof buf);
+        {
+            char p[512];
+            plain(buf, p, sizeof p);
+            if (!strstr(p, "W40 $0.012 70.0%/200k"))
+                fail("footer cost", "not after the cache counts: %s", p);
+        }
+        f.cost = 0;
         f.context = 140001;
         tui_footer_stats(&f, 60, buf, sizeof buf);
         if (!strstr(buf, "\x1b[33m70.0%/200k"))
@@ -1399,6 +1413,26 @@ static void test_markdown(void)
     md_is("code fence without a language, followed by text", "```\nx\n```\ntext", 40, "```\n  x\n```\n\ntext");
     md_is("an unterminated fence (streaming)", "```py\nprint(1)", 40, "```py\n  print(1)\n```");
     md_is("a partial closing fence is not code", "```py\nx\n``", 40, "```py\n  x\n```");
+    md_has("highlighted C block: keyword coloured", "```c\nreturn 1;\n```", 40, 0, "\x1b[38;2;138;149;224mreturn");
+    md_is("highlighted C block: text unchanged", "```c\nreturn 1; // done\n```", 40, "```c\n  return 1; // done\n```");
+    md_has("unknown language stays plain", "```zzz\nreturn 1;\n```", 40, 0, "\x1b[36mreturn 1;");
+    md_has("no language stays plain", "```\nreturn 1;\n```", 40, 0, "\x1b[36mreturn 1;");
+    {
+        tui_md_opts o = {NULL, 0, 0};
+        tui_lines l = {0};
+        const char *src = "```c\n// aaaa bbbb cccc dddd eeee ffff gggg hhhh\n```";
+        size_t colored = 0;
+        tui_markdown(src, strlen(src), 20, &o, &l);
+        for (size_t i = 1; i + 1 < l.n; i++) {
+            if (tui_width(l.lines[i], strlen(l.lines[i])) > 20)
+                fail("highlighted wrap", "line %zu is wider than 20 columns", i);
+            if (strstr(l.lines[i], "\x1b[38;2;168;170;184m"))
+                colored++;
+        }
+        if (l.n < 5 || colored != l.n - 2)
+            fail("highlighted wrap", "%zu lines, %zu carrying the comment colour", l.n, colored);
+        tui_lines_clear(&l);
+    }
     md_is("table", "| a | bb |\n|---|---|\n| 1 | 2 |\n| 33 | 4 |", 40,
           "\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xac\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x90\n"
           "\xe2\x94\x82 a  \xe2\x94\x82 bb \xe2\x94\x82\n"
@@ -1590,6 +1624,166 @@ static void test_view2(void)
     pass("view: startup hints, loaded sections, terminal title");
 }
 
+static void touch(const char *dir, const char *rel)
+{
+    char p[512];
+    int fd;
+    snprintf(p, sizeof p, "%s/%s", dir, rel);
+    fd = open(p, O_WRONLY | O_CREAT, 0600);
+    if (fd < 0)
+        fail("atfile setup", "%s", p);
+    close(fd);
+}
+
+static void put(const char *dir, const char *rel, const char *text)
+{
+    char p[512];
+    FILE *f;
+    snprintf(p, sizeof p, "%s/%s", dir, rel);
+    if (!(f = fopen(p, "w")))
+        fail("atfile setup", "%s", p);
+    fputs(text, f);
+    fclose(f);
+}
+
+static int offers(const char *root, const char *query, const char *value)
+{
+    atfile_item it[64];
+    size_t n = atfile_candidates(root, query, 0, it, 64);
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(it[i].value, value) == 0)
+            return 1;
+    return 0;
+}
+
+static void test_atfile_ignore(void)
+{
+    char root[] = "/tmp/pic-atign.XXXXXX", p[512];
+    if (!mkdtemp(root))
+        fail("atfile ignore", "mkdtemp");
+    snprintf(p, sizeof p, "%s/sub", root), mkdir(p, 0700);
+    snprintf(p, sizeof p, "%s/gi", root), mkdir(p, 0700);
+    snprintf(p, sizeof p, "%s/zi", root), mkdir(p, 0700);
+    snprintf(p, sizeof p, "%s/.fossil-settings", root), mkdir(p, 0700);
+    snprintf(p, sizeof p, "%s/.zit-settings", root), mkdir(p, 0700);
+    snprintf(p, sizeof p, "%s/.zit", root), mkdir(p, 0700);
+    snprintf(p, sizeof p, "%s/sub/deep", root), mkdir(p, 0700);
+    for (const char *f = "keepme.txt gitgone.txt zitgone.txt fslgone.txt quoted one.txt comma1.txt comma2.txt wsp.txt "
+                         "settgone.txt zsettgone.txt sub/keepme.txt sub/subgone.txt sub/deep/subgone.txt sub/rel.o "
+                         "gi/inner.txt zi/inner.txt .zit/x .fslckout _FOSSIL_ .fossil-settings/ignore-glob "
+                         ".zit-settings/ignore-glob";
+         *f;) {
+        char name[128];
+        size_t k = strcspn(f, " ");
+        snprintf(name, sizeof name, "%.*s", (int)k, f);
+        if (strcmp(name, ".fossil-settings/ignore-glob") && strcmp(name, ".zit-settings/ignore-glob"))
+            touch(root, name);
+        f += k + (f[k] != 0);
+    }
+    put(root, ".gitignore", "gitgone.txt\ngi/\n");
+    put(root, ".zitignore", "zitgone.txt\nzi/\n");
+    put(root, ".fslignore", "fslgone.txt \"quoted one.txt\",comma1.txt\ncomma2.txt\twsp.txt");
+    put(root, ".fossil-settings/ignore-glob", "settgone.txt\n");
+    put(root, ".zit-settings/ignore-glob", "zsettgone.txt");
+    put(root, "sub/.fslignore", "subgone.txt *.o");
+    /* the "quoted one.txt" pattern names a file that does not exist: assert it again below */
+    touch(root, "quoted one.txt");
+    if (!offers(root, "keepme", "@keepme.txt") || !offers(root, "keepme", "@sub/keepme.txt"))
+        fail("atfile ignore", "kept files missing");
+    if (offers(root, "gitgone", "@gitgone.txt") || offers(root, "inner", "@gi/inner.txt") || offers(root, "gi", "@gi/"))
+        fail("atfile ignore", ".gitignore not applied");
+    if (offers(root, "zitgone", "@zitgone.txt") || offers(root, "inner", "@zi/inner.txt"))
+        fail("atfile ignore", ".zitignore not applied");
+    if (offers(root, "fslgone", "@fslgone.txt") || offers(root, "quoted", "@\"quoted one.txt\"") ||
+        offers(root, "comma1", "@comma1.txt") || offers(root, "comma2", "@comma2.txt") || offers(root, "wsp", "@wsp.txt"))
+        fail("atfile ignore", ".fslignore (quotes, commas, white space) not applied");
+    if (!offers(root, "one", "@one.txt"))
+        fail("atfile ignore", "a quoted pattern must not split at its space");
+    if (offers(root, "subgone", "@sub/subgone.txt") ||
+        offers(root, "rel", "@sub/rel.o"))
+        fail("atfile ignore", "sub/.fslignore not applied under sub/");
+    if (!offers(root, "subgone", "@sub/deep/subgone.txt")) /* Fossil globs match the whole relative path */
+        fail("atfile ignore", "a bare glob must not match in nested folders");
+    if (offers(root, "settgone", "@settgone.txt") || offers(root, "zsettgone", "@zsettgone.txt"))
+        fail("atfile ignore", "settings ignore-glob not applied at the root");
+    if (offers(root, "", "@.zit/") || offers(root, "", "@.fossil-settings/") || offers(root, "", "@.zit-settings/") ||
+        offers(root, "fslckout", "@.fslckout") || offers(root, "FOSSIL", "@_FOSSIL_") || offers(root, "x", "@.zit/x"))
+        fail("atfile ignore", "version-control metadata offered");
+    snprintf(p, sizeof p, "rm -rf '%s'", root);
+    if (system(p) != 0)
+        fail("atfile ignore cleanup", "rm");
+    pass("@file completion honours .gitignore, .zitignore, .fslignore, ignore-glob settings");
+}
+
+static void test_atfile(void)
+{
+    char root[] = "/tmp/pic-atfile.XXXXXX", p[512], q[256];
+    atfile_item it[8];
+    size_t start, n;
+    int quoted;
+    const char *txt = "see @src/ma and more";
+    tui_editor *e = tui_editor_new();
+
+    if (!mkdtemp(root))
+        fail("atfile", "mkdtemp");
+    snprintf(p, sizeof p, "%s/src", root), mkdir(p, 0700);
+    snprintf(p, sizeof p, "%s/src/deep", root), mkdir(p, 0700);
+    snprintf(p, sizeof p, "%s/.git", root), mkdir(p, 0700);
+    snprintf(p, sizeof p, "%s/node_modules", root), mkdir(p, 0700);
+    touch(root, "src/main.c");
+    touch(root, "src/deep/main.h");
+    touch(root, "README.md");
+    touch(root, "a b.txt");
+    touch(root, ".git/config");
+    touch(root, "node_modules/x.js");
+
+    if (!atfile_token(txt, 11, &start, q, sizeof q, &quoted) || start != 4 || strcmp(q, "src/ma") != 0 || quoted)
+        fail("atfile token", "start %zu query '%s'", start, q);
+    if (atfile_token("mail a@b", 8, &start, q, sizeof q, &quoted) || atfile_token("plain", 5, &start, q, sizeof q, &quoted))
+        fail("atfile token", "a mid-word @ or no @ must not open the menu");
+    if (!atfile_token("go @\"my f", 10, &start, q, sizeof q, &quoted) || !quoted || start != 3 || strcmp(q, "my f") != 0)
+        fail("atfile token", "quoted: %zu '%s'", start, q);
+    if (!atfile_token("(@a", 3, &start, q, sizeof q, &quoted) || start != 1 || strcmp(q, "a") != 0)
+        fail("atfile token", "wrapper: %zu '%s'", start, q);
+
+    n = atfile_candidates(root, "", 0, it, 8);
+    if (n != 6 || strcmp(it[0].value, "@src/") != 0 || !it[0].is_dir || strcmp(it[1].value, "@\"a b.txt\"") != 0 ||
+        strcmp(it[2].value, "@README.md") != 0 || strcmp(it[3].value, "@src/deep/") != 0 ||
+        strcmp(it[4].value, "@src/main.c") != 0 || strcmp(it[5].value, "@src/deep/main.h") != 0)
+        fail("atfile empty query", "n %zu: %s %s %s", n, it[0].value, n > 1 ? it[1].value : "", n > 2 ? it[2].value : "");
+    for (size_t i = 0; i < n; i++)
+        if (strstr(it[i].value, ".git") || strstr(it[i].value, "node_modules"))
+            fail("atfile skip", "%s", it[i].value);
+
+    n = atfile_candidates(root, "main", 0, it, 8);
+    if (n != 2 || strcmp(it[0].value, "@src/main.c") != 0 || strcmp(it[1].value, "@src/deep/main.h") != 0)
+        fail("atfile filter", "n %zu first %s", n, n ? it[0].value : "");
+    n = atfile_candidates(root, "mnc", 0, it, 8);
+    if (n != 1 || strcmp(it[0].value, "@src/main.c") != 0)
+        fail("atfile fuzzy", "n %zu", n);
+    n = atfile_candidates(root, "src/de", 0, it, 8);
+    if (n != 1 || strcmp(it[0].value, "@src/deep/") != 0 || !it[0].is_dir)
+        fail("atfile scoped", "n %zu %s", n, n ? it[0].value : "");
+    n = atfile_candidates(root, "src/deep/", 0, it, 8);
+    if (n != 1 || strcmp(it[0].value, "@src/deep/main.h") != 0)
+        fail("atfile scoped folder", "n %zu", n);
+    if (atfile_candidates(root, "nope/", 0, it, 8) != 0 || atfile_candidates(root, "zzzz", 0, it, 8) != 0)
+        fail("atfile none", "expected nothing");
+    pass("@file token, candidates, filtering, skips");
+
+    tui_editor_set(e, "see @sr and more");
+    tui_editor_replace(e, 4, 7, "@src/", 5);
+    text_is("replace", e, "see @src/ and more");
+    if (tui_editor_cursor(e) != 9)
+        fail("replace cursor", "%zu", tui_editor_cursor(e));
+    pass("editor replace");
+    tui_editor_free(e);
+
+    snprintf(p, sizeof p, "rm -rf '%s'", root);
+    if (system(p) != 0)
+        fail("atfile cleanup", "rm");
+}
+
 int main(void)
 {
     test_width();
@@ -1597,6 +1791,8 @@ int main(void)
     test_decoder();
     test_render();
     test_fuzzy();
+    test_atfile();
+    test_atfile_ignore();
     test_editor();
     test_view();
     test_keys2();

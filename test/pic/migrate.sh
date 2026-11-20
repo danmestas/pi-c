@@ -28,6 +28,8 @@ printf '%s\n' "$out" | grep -q '^generation 1 1.0.1 done stop=toolUse' || fail "
 # Version 9 adds images and their attachments, empty.
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_image") $(sqlite3 "$DB" "SELECT count(*) FROM pic_attachment")" = "0 0" ] ||
     fail "no empty pic_image and pic_attachment"
+# Every journal has the table of commands the user ran (pic bash), empty.
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_bash")" = 0 ] || fail "no empty pic_bash"
 # Times older journals never wrote come from the ask key (054 ms, leading zero kept).
 [ "$(sqlite3 "$DB" "SELECT group_concat(DISTINCT created_ms) FROM pic_entry WHERE submission_id = 1")" = 1795035064054 ] ||
     fail "entry times: $(sqlite3 "$DB" "SELECT group_concat(coalesce(created_ms, 'null')) FROM pic_entry")"

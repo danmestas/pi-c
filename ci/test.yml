@@ -1,7 +1,10 @@
-# pic CI on the Mac mini runner (macOS arm64): the full suite on every push
-# and landing. Fuzzing runs briefly when an LLVM clang with libFuzzer is
-# installed; Fil-C runs separately on hetzner-hel (tools/remote/run.sh).
-on: [push, landing]
+# pic CI on the Mac mini runner (macOS arm64): the full suite on every landing
+# (stacked rungs included) and on pushes to trunk, not on every branch push.
+# Fuzzing runs briefly when an LLVM clang with libFuzzer is installed; Fil-C runs separately on hetzner-hel (tools/remote/run.sh).
+on:
+  landing: {}
+  push:
+    branches: [trunk]
 jobs:
   test:
     timeout-minutes: 45

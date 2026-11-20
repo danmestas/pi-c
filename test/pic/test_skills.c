@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "ignore.h"
 #include "skills.h"
 
 static char root[512], home[600], ws[600];
@@ -184,7 +185,86 @@ static int remove_one(const char *path, const struct stat *st, int flag, struct 
     return remove(path);
 }
 
+static int ign(const char *rules, const char *prefix, const char *path, int isdir) {
+    pic_ignore ig = {0};
+    int r;
+    assert(pic_ignore_add(&ig, rules, strlen(rules), prefix) == 0);
+    r = pic_ignore_ignored(&ig, path, isdir);
+    pic_ignore_free(&ig);
+    return r;
+}
+
+static void test_ignore(void) {
+    assert(ign("foo\n", "", "foo", 1) && ign("foo\n", "", "a/b/foo", 1));
+    assert(!ign("# foo\n\n", "", "foo", 0) && ign("\\#foo\n", "", "#foo", 0));
+    assert(ign("build/\n", "", "build", 1) && !ign("build/\n", "", "build", 0));
+    assert(ign("build/\n", "", "build/x/SKILL.md", 0));
+    assert(ign("*.md\n!keep.md\n", "", "a.md", 0) && !ign("*.md\n!keep.md\n", "", "keep.md", 0));
+    assert(ign("a/*\n!a/keep\n", "", "a/x", 1) && !ign("a/*\n!a/keep\n", "", "a/keep", 1));
+    assert(ign("/foo\n", "", "foo", 1)); /* Pi drops the leading slash */
+    assert(ign("a/**/z\n", "", "a/z", 0) && ign("a/**/z\n", "", "a/b/c/z", 0) && !ign("a/**/z\n", "", "b/a/z", 0));
+    assert(ign("**/x\n", "", "p/q/x", 0) && ign("a/**\n", "", "a/b", 0) && !ign("a/**\n", "", "a", 0));
+    assert(ign("s?.md\n", "", "s1.md", 0) && !ign("s?.md\n", "", "s/.md", 0));
+    assert(ign("[a-c]x\n", "", "bx", 0) && !ign("[a-c]x\n", "", "dx", 0) && ign("[!a]x\n", "", "bx", 0));
+    assert(ign("a*b\n", "", "axxb", 0) && !ign("a*b\n", "", "a/b", 0));
+    assert(ign("x \r\ny\r\n", "", "x", 0) && ign("x \r\ny\r\n", "", "y", 0));
+    assert(ign("\\!x\n", "", "!x", 0));
+    /* a nested file's rules are prefixed by its folder: anchored there */
+    assert(ign("tmp\n", "pkg/", "pkg/tmp", 1) && !ign("tmp\n", "pkg/", "tmp", 1) && !ign("tmp\n", "pkg/", "pkg/a/tmp", 1));
+    assert(ign("*.md\n", "pkg/", "pkg/r.md", 0) && !ign("*.md\n", "pkg/", "other/r.md", 0));
+}
+
+static int fig(const char *rules, const char *prefix, const char *path, int isdir) {
+    pic_ignore ig = {0};
+    int r;
+    assert(pic_ignore_add_glob(&ig, rules, strlen(rules), prefix) == 0);
+    r = pic_ignore_ignored(&ig, path, isdir);
+    pic_ignore_free(&ig);
+    return r;
+}
+
+static void test_fossil_glob(void) {
+    /* separators: commas, spaces, tabs, newlines, in any mix */
+    assert(fig("a,b c\td\ne", "", "a", 0) && fig("a,b c\td\ne", "", "b", 0) && fig("a,b c\td\ne", "", "d", 0) &&
+           fig("a,b c\td\ne", "", "e", 0) && !fig("a,b c\td\ne", "", "c d", 0));
+    assert(fig(" ,\n a,,\r\n", "", "a", 0) && !fig(" ,\n", "", "x", 0));
+    /* quotes keep spaces and commas inside one pattern */
+    assert(fig("\"my file.txt\" other", "", "my file.txt", 0) && fig("\"my file.txt\" other", "", "other", 0) &&
+           !fig("\"my file.txt\" other", "", "my", 0));
+    assert(fig("\"a,b\"", "", "a,b", 0) && !fig("\"a,b\"", "", "a", 0));
+    /* '*' crosses '/'; unlike gitignore a bare name is matched against the whole path */
+    assert(fig("*.o", "", "src/deep/x.o", 0) && fig("src/*.c", "", "src/a/b.c", 0));
+    assert(!fig("x.o", "", "src/x.o", 0) && fig("x.o", "", "x.o", 0));
+    assert(fig("a?c,[xy]z", "", "abc", 0) && fig("a?c,[xy]z", "", "yz", 0) && !fig("a?c", "", "ac", 0));
+    /* a pattern naming a folder hides what is under it; a dir star pattern matches files there */
+    assert(fig("build", "", "build/out/x.o", 0) && fig("dir/*", "", "dir/f", 0) && fig("dir/*", "", "dir/s/f", 0));
+    assert(fig("build/", "", "build", 1) && !fig("build/", "", "build", 0));
+    /* no negation, no last-match-wins: any match ignores */
+    assert(fig("!x", "", "!x", 0) && !fig("!x", "", "x", 0));
+    {
+        pic_ignore ig = {0};
+        assert(pic_ignore_add(&ig, "!k.md\n", 6, "") == 0 && pic_ignore_add_glob(&ig, "*.md", 4, "") == 0);
+        assert(pic_ignore_ignored(&ig, "k.md", 0));
+        pic_ignore_free(&ig);
+    }
+    /* a subfolder's .fslignore is relative to that folder */
+    assert(fig("tmp *.o", "pkg/", "pkg/tmp", 1) && fig("tmp *.o", "pkg/", "pkg/a/b.o", 0));
+    assert(!fig("tmp", "pkg/", "tmp", 1) && !fig("tmp", "pkg/", "pkg/a/tmp", 1) && !fig("*.o", "pkg/", "other/x.o", 0));
+    /* dispatch by file name */
+    {
+        pic_ignore ig = {0};
+        assert(pic_ignore_add_named(&ig, ".fslignore", "a b", 3, "") == 0);
+        assert(pic_ignore_ignored(&ig, "b", 0) && !pic_ignore_ignored(&ig, "x/b", 0));
+        pic_ignore_free(&ig);
+        assert(pic_ignore_add_named(&ig, ".zitignore", "b/\n", 3, "") == 0);
+        assert(pic_ignore_ignored(&ig, "x/b", 1));
+        pic_ignore_free(&ig);
+    }
+}
+
 int main(void) {
+    test_ignore();
+    test_fossil_glob();
     test_load();
     assert(nftw(root, remove_one, 16, FTW_DEPTH | FTW_PHYS) == 0); /* symlinks removed, not followed */
     puts("PASS: skills: discovery, symlinks, validation, prompt listing, /skill:name expansion");

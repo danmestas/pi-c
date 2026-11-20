@@ -16,7 +16,7 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir -p "$T/home/.pic" "$T/ws"
 export HOME="$T/home" PIC_MODEL_CATALOG=offline
 for v in ANTHROPIC_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY DEEPSEEK_API_KEY XAI_API_KEY GROQ_API_KEY CEREBRAS_API_KEY \
-    TOGETHER_API_KEY FIREWORKS_API_KEY HF_TOKEN NVIDIA_API_KEY MOONSHOT_API_KEY ZAI_API_KEY; do
+    TOGETHER_API_KEY FIREWORKS_API_KEY HF_TOKEN NVIDIA_API_KEY MOONSHOT_API_KEY ZAI_API_KEY GEMINI_API_KEY; do
     unset "$v"
 done
 pic() { "$PIC" --db "$T/j" --workspace "$T/ws" "$@"; }
@@ -56,7 +56,7 @@ mkdir "$T/log"
 "$SERVER" "$T/port" "$T/log" 60 "sse:$here/chat-streams/text.sse" &
 spid=$!
 i=0
-while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server"; sleep 0.05; done
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
 pic submit k1 hi > /dev/null
 DEEPSEEK_API_KEY=k pic --json --model deepseek/x-new run --model deepseek/x-new \
     --api-url "http://127.0.0.1:$(cat "$T/port")/v1/chat/completions" > "$T/ev" 2> "$T/err" || fail "run: $(cat "$T/err")"

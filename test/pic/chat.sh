@@ -27,7 +27,7 @@ mkdir "$WS" "$T/log"
 "$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" &
 spid=$!
 i=0
-while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server"; sleep 0.05; done
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m"}]}}}' \
     "$(cat "$T/port")" > "$T/models.json"
 export PIC_MODELS_FILE="$T/models.json"
@@ -53,7 +53,7 @@ i=0
 until [ "$(ls "$T/log" | wc -l | tr -d ' ')" = 2 ]; do i=$((i + 1)); [ "$i" -lt 200 ] || fail "second message"; sleep 0.05; done
 await 'Hello, "world".*' 
 sleep 0.3
-grep -q '"messages":\[{"role":"user","content":"first"},{"role":"assistant",.*{"role":"user","content":"second \\nline two"}\]' "$T/log/2.req" ||
+grep -q '"messages":\[{"role":"user","content":"first"},{"role":"assistant",.*{"role":"user","content":\[{"type":"text","text":"second \\nline two"' "$T/log/2.req" ||
     fail "follow-up: $(grep -o '"messages".*' "$T/log/2.req" | cut -c1-300)"
 printf '/sessions\n' >&3
 await ' main '
@@ -61,7 +61,7 @@ printf '/compact focus\n/new\nthird\n' >&3
 i=0
 until [ "$(ls "$T/log" | wc -l | tr -d ' ')" = 3 ]; do i=$((i + 1)); [ "$i" -lt 200 ] || fail "third message"; sleep 0.05; done
 sleep 0.3
-grep -q '"messages":\[{"role":"user","content":"third"}\]' "$T/log/3.req" || fail "/new: not a new conversation"
+grep -q '"messages":\[{"role":"user","content":\[{"type":"text","text":"third"' "$T/log/3.req" || fail "/new: not a new conversation"
 printf '/bogus\n/quit\n' >&3
 exec 3>&-
 i=0
@@ -82,5 +82,5 @@ printf 'PASS: each request leaves its conversation as a Pi session file\n'
 n=$(ls "$T/log" | wc -l | tr -d ' ')
 printf 'fourth\n/quit\n' | "$PIC" --db "$DB" --workspace "$WS" --model fake/m chat -c > "$T/out2" 2> "$T/err2" || fail "chat -c: $(cat "$T/err2")"
 grep -q 'continuing ' "$T/out2" || fail "chat -c: banner: $(head -1 "$T/out2")"
-grep -q '"content":"third"},{"role":"assistant",.*"content":"fourth"' "$T/log/$((n + 1)).req" || fail "chat -c: not continued"
+grep -q '"content":"third"},{"role":"assistant",.*"text":"fourth"' "$T/log/$((n + 1)).req" || fail "chat -c: not continued"
 printf 'PASS: chat -c continues the latest conversation\n'

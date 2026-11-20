@@ -14,11 +14,13 @@ trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 export HOME="$T/home" ANTHROPIC_API_KEY=pic-prompts-test-key PIC_PI_EXPORT=0 PIC_MODEL_CATALOG=offline
 mkdir -p "$T/ws/.pic/prompts" "$T/log" "$HOME/.pic/prompts"
+# Exact request shapes below: prompt caching (provider.sh) is off here.
+"$PIC" settings cacheRetention none > /dev/null
 "$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" \
     "sse:$S/text.sse" "sse:$S/text.sse" &
 spid=$!
 i=0
-while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server"; sleep 0.05; done
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m"}]}}}' \
     "$(cat "$T/port")" > "$T/models.json"
 export PIC_MODELS_FILE="$T/models.json"

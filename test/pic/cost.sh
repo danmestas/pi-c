@@ -25,7 +25,7 @@ printf '%s\n\n%s\n\n%s\n\n' \
 "$SERVER" "$T/port" "$T/log" 60 "sse:$here/streams/text.sse" "sse:$here/streams/text.sse" "sse:$T/chat.sse" &
 spid=$!
 i=0
-while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server did not start"; sleep 0.05; done
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server did not start"; sleep 0.05; done
 # text.sse reports input 25, output 12: 25*3/1e6 + 12*15/1e6 = 0.000255 USD.
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[
 {"id":"priced","cost":{"input":3,"output":15,"cacheRead":0.3,"cacheWrite":3.75}},

@@ -222,11 +222,18 @@ static void print_usage(FILE *out) {
           "           -c continues the latest conversation (the first in pic sessions), --session that one\n"
           "       pic [options] chat [-c | --session ID]   a plain line prompt for one conversation\n"
           "       pic [options] settings [KEY [VALUE] | --unset KEY]   settings kept in ~/.pic/pic.sqlite\n"
+          "           cacheRetention: short (default), long (1 hour; OpenAI 24h) or none, as Pi's (PI_CACHE_RETENTION=long too)\n"
           "       pic [options] models [--json] [--all] [--refresh] | models --default NAME | models --thinking-default LEVEL\n"
           "           models from Pi's catalog (and models.json) whose provider has a key; --all every one\n"
           "       pic [options] sessions [--json] | log [--json] [ID] | name ID NAME | fork ID [--at ENTRY]\n"
-          "       pic [options] tree --json [ID]   the requests of ID's conversation tree, branches included\n"
-          "       pic [options] export --html ID [PATH | -]   a conversation as one self-contained HTML page (default -)\n"
+          "       pic [options] bash [--no-context] [-c | --session ID] COMMAND   run COMMAND in the workspace and journal it as\n"
+          "           Pi's bashExecution message (what \"!COMMAND\" does in the terminal): it reaches the model with the\n"
+          "           conversation's next request, unless --no-context (\"!!\"); exits with the command's status; with --json,\n"
+          "           bash_execution_update events and Pi's bash response (output, exitCode, cancelled, truncated, conversation)\n"
+          "       pic [options] tree --json [ID]   the requests of ID's conversation tree, branches included\n",
+          out);
+    /* Two literals: one would pass the length C11 compilers must accept. */
+    fputs("       pic [options] export --html ID [PATH | -]   a conversation as one self-contained HTML page (default -)\n"
           "       pic [options] import PATH | -   a Pi v3 session JSONL as a new conversation (the text of its messages)\n"
           "       pic [options] trust [yes | no] | scoped-models [--clear | --set PATTERN...] | bug [--list | TEXT]\n"
           "           the workspace's trust, the models Ctrl+P cycles, a bug report kept in ~/.pic/pic.sqlite (sent nowhere)\n"
@@ -932,6 +939,103 @@ static int repl(const char *db, const char *workspace, const char *model, int ex
     return 0;
 }
 
+/* pic bash: see bash.c. */
+static int bash_live_json(pic_store *s, const char *text) {
+    sqlite3_stmt *q = NULL;
+    if (sqlite3_prepare_v2(s->db, "SELECT json_object('type', 'bash_execution_update', 'output', ?1)", -1, &q, NULL) ==
+        SQLITE_OK) {
+        sqlite3_bind_text(q, 1, text, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            pic_ev_line(s, (const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    return 0;
+}
+
+static pic_store *bash_store;
+static void bash_live(void *ctx, const char *text) {
+    (void)ctx;
+    (void)bash_live_json(bash_store, text);
+}
+
+static int bash_command(pic_store *s, const char *workspace, int exec_seconds, int argc, char **argv, int *status) {
+    const char *session = NULL, *command = NULL;
+    int exclude = 0;
+    char joined[64] = "";
+    pic_bash_msg m;
+    int rc;
+    for (int j = 0; j < argc; j++) {
+        if (strcmp(argv[j], "--no-context") == 0) {
+            exclude = 1;
+        } else if (strcmp(argv[j], "-c") == 0) {
+            session = "latest";
+        } else if (strcmp(argv[j], "--session") == 0 && j + 1 < argc) {
+            session = argv[++j];
+        } else if (!command) {
+            command = argv[j];
+        } else {
+            goto usage_err;
+        }
+    }
+    if (!command || !command[0]) {
+        goto usage_err;
+    }
+    if (json_events) {
+        pic_events_init(&events, stdout, stderr, 1, 0);
+        s->events = &events;
+    }
+    bash_store = s;
+    catch_interrupt();
+    rc = pic_bash_run(s, workspace, session, command, exclude, exec_seconds, json_events ? bash_live : NULL, NULL, &m,
+                      joined, sizeof joined);
+    if (rc != 0) {
+        return rc;
+    }
+    {
+        const char *pi = getenv("PIC_PI_EXPORT");
+        char saved[PIC_ERR_CAP];
+        (void)snprintf(saved, sizeof saved, "%s", s->err);
+        if (!(pi && strcmp(pi, "0") == 0) && pic_export_pi(s, workspace, NULL, joined) != 0) {
+            fprintf(stderr, "pic: warning: Pi session file: %s\n", s->err);
+        }
+        (void)snprintf(s->err, sizeof s->err, "%s", saved);
+    }
+    if (json_events) {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(s->db,
+                               "SELECT json_patch('{}', json_object('type', 'response', 'command', 'bash', 'success', json('true'),"
+                               " 'data', json_object('output', ?1, 'exitCode', CASE WHEN ?2 THEN ?3 END,"
+                               " 'cancelled', json(iif(?4, 'true', 'false')), 'truncated', json(iif(?5, 'true', 'false')),"
+                               " 'conversation', ?6)))",
+                               -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, m.output, -1, SQLITE_STATIC);
+            sqlite3_bind_int(q, 2, m.has_exit);
+            sqlite3_bind_int(q, 3, m.exit_code);
+            sqlite3_bind_int(q, 4, m.cancelled);
+            sqlite3_bind_int(q, 5, m.truncated);
+            sqlite3_bind_text(q, 6, joined, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                pic_ev_line(s, (const char *)sqlite3_column_text(q, 0));
+            }
+        }
+        sqlite3_finalize(q);
+    } else {
+        if (m.output[0]) {
+            puts(m.output);
+        }
+        if (!session) {
+            fprintf(stderr, "pic: conversation %s\n", joined);
+        }
+    }
+    *status = m.cancelled ? 130 : m.has_exit ? m.exit_code & 0xff : 1;
+    free((void *)(uintptr_t)m.output);
+    return 0;
+usage_err:
+    (void)snprintf(s->err, sizeof s->err, "usage: pic bash [--no-context] [-c | --session ID] COMMAND");
+    return -1;
+}
+
 int main(int argc, char **argv) {
     const char *db = NULL, *workspace = NULL, *model = NULL;
     char cwd[PATH_MAX], db_path[PATH_MAX];
@@ -1200,6 +1304,13 @@ int main(int argc, char **argv) {
         rc = pic_fork(&s, argv[i + 1], argc - i == 4 ? strtoll(argv[i + 3], NULL, 10) : 0, made, sizeof made);
         if (rc == 0) {
             puts(made);
+        }
+    } else if (strcmp(argv[i], "bash") == 0) {
+        int status = 0;
+        rc = bash_command(&s, workspace, exec_seconds, argc - i - 1, argv + i + 1, &status);
+        if (rc == 0) {
+            pic_close(&s);
+            return json_events ? 0 : status;
         }
     } else if (strcmp(argv[i], "cancel") == 0 && argc - i == 2) {
         rc = pic_cancel(&s, argv[i + 1]);

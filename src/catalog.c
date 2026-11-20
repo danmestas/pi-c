@@ -14,7 +14,7 @@
 #include "model_catalog.inc"
 
 const char *const pic_catalog_providers[PIC_CATALOG_NPROVIDERS] = {"anthropic", "openai",    "openrouter",  "xai",    "groq",       "cerebras", "deepseek",
-                                        "together",  "fireworks", "huggingface", "nvidia", "moonshotai", "zai"};
+                                        "together",  "fireworks", "huggingface", "nvidia", "moonshotai", "zai", "google"};
 
 /* A connection for JSON work: the user database, or a private in-memory one
  * when there is none (no home directory): then only the snapshot counts. */
@@ -36,7 +36,7 @@ static char *overlay(sqlite3 *db, const char *provider) {
     char *out = NULL;
     if (sqlite3_prepare_v2(db,
                            "SELECT (SELECT json_group_array(json(m.value)) FROM json_each(t.models) m"
-                           "   WHERE json_extract(m.value, '$.api') IN ('anthropic-messages','openai-completions','openai-responses')"
+                           "   WHERE json_extract(m.value, '$.api') IN ('anthropic-messages','openai-completions','openai-responses','google-generative-ai')"
                            "   AND coalesce(json_extract(m.value, '$.type'), 'chat') = 'chat')"
                            " FROM (SELECT CAST(CASE WHEN sz = length(models) THEN models ELSE sqlar_uncompress(models, sz) END AS TEXT)"
                            "   AS models FROM picu_catalog WHERE provider = ?1 AND last_modified_ms > ?2) t"

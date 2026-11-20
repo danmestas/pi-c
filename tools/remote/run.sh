@@ -27,8 +27,9 @@ set_names() {
     limits='TasksMax:64 MemoryMax:1G CPUQuota:100% LimitFSIZE:134217728'
     source_max=262144
     if [ "$mode" = pic ]; then
-        worker_seconds=3000
-        lease_seconds=3600
+        # The suite under Fil-C passed 50 minutes once the TUI rounds landed.
+        worker_seconds=6600
+        lease_seconds=7200
         limits='TasksMax:128 MemoryMax:2G CPUQuota:200% LimitFSIZE:134217728'
         source_max=16777216
     fi

@@ -148,6 +148,7 @@ static char *build_body(pic_store *s, const state *st, const char *level, int64_
     char thinking[128], config[64];
     long max_tokens = thinking_request(&st->model, level, thinking, sizeof thinking, config, sizeof config);
     sqlite3_stmt *q = NULL;
+    const char *cc = pic_cache_control(pic_cache_retention(), st->model.compat.supports_long_cache);
     char *body = NULL, *system_prompt = pic_session_text(s, submission, "system_prompt"),
          *tools = pic_session_text(s, submission, "tools");
     if (!system_prompt || !tools) {
@@ -155,11 +156,21 @@ static char *build_body(pic_store *s, const state *st, const char *level, int64_
         free(tools);
         return NULL;
     }
-    if (sqlite3_prepare_v2(s->db,
-                           "SELECT json_patch(json_object('model',?1,'max_tokens',?2,'stream',json('true'),'system',?3,"
-                           "'tools',json(?4),'messages',json(?5)),"
-                           " json_object('thinking',json(nullif(?6,'')),'output_config',json(nullif(?7,''))))",
-                           -1, &q, NULL) != SQLITE_OK) {
+    /* Pi's breakpoints, when ?8 (the cache_control object) is set: the system
+     * prompt, the last tool, and the last block of a final user message. */
+    if (sqlite3_prepare_v2(
+            s->db,
+            "SELECT json_patch(json_object('model',?1,'max_tokens',?2,'stream',json('true'),"
+            "'system',json_array(json_patch(json_object('type','text','text',?3),json_object('cache_control',json(?8)))),"
+            "'tools',json(CASE WHEN ?8 IS NOT NULL AND json_array_length(?4) > 0"
+            "   THEN json_set(?4,'$[#-1].cache_control',json(?8)) ELSE ?4 END),"
+            "'messages',json(CASE WHEN ?8 IS NULL OR json_array_length(?5) = 0 OR json_extract(?5,'$[#-1].role') != 'user' THEN ?5"
+            "   WHEN json_type(?5,'$[#-1].content') = 'text' THEN json_set(?5,'$[#-1].content',"
+            "     json_array(json_object('type','text','text',json_extract(?5,'$[#-1].content'),'cache_control',json(?8))))"
+            "   WHEN json_extract(?5,'$[#-1].content[#-1].type') IN ('text','image','tool_result')"
+            "     THEN json_set(?5,'$[#-1].content[#-1].cache_control',json(?8)) ELSE ?5 END)),"
+            " json_object('thinking',json(nullif(?6,'')),'output_config',json(nullif(?7,''))))",
+            -1, &q, NULL) != SQLITE_OK) {
         free(system_prompt);
         free(tools);
         return NULL;
@@ -171,6 +182,9 @@ static char *build_body(pic_store *s, const state *st, const char *level, int64_
     sqlite3_bind_text(q, 5, messages, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 6, thinking, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 7, config, -1, SQLITE_STATIC);
+    if (cc) {
+        sqlite3_bind_text(q, 8, cc, -1, SQLITE_STATIC);
+    }
     if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
         body = pic_strdup((const char *)sqlite3_column_text(q, 0));
     }

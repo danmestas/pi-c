@@ -24,7 +24,7 @@ int pic_catalog_each(int (*fn)(void *ctx, const char *provider, const char *json
 int pic_catalog_refresh(int force, char *err, size_t errcap);
 
 /* Shared by catalog.c and catalog_fetch.c. */
-#define PIC_CATALOG_NPROVIDERS 13
+#define PIC_CATALOG_NPROVIDERS 14
 extern const char *const pic_catalog_providers[PIC_CATALOG_NPROVIDERS];
 
 #endif

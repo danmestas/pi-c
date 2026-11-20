@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "models.h"
 
@@ -37,7 +38,7 @@ int main(void) {
     char path[512], url[512];
     pic_model m;
     const char *tmp = getenv("TMPDIR");
-    (void)snprintf(path, sizeof path, "%s/pic-models-test.json", tmp && *tmp ? tmp : "/tmp");
+    (void)snprintf(path, sizeof path, "%s/pic-models-test-%ld.json", tmp && *tmp ? tmp : "/tmp", (long)getpid());
     setenv("PIC_MODELS_FILE", "/nonexistent/models.json", 1); /* no user file */
 
     /* Built-ins and naming. */
@@ -53,6 +54,11 @@ int main(void) {
     assert(m.context_window == 128000 && m.max_tokens == 16384); /* Pi's defaults */
     pic_model_url(&m, url, sizeof url);
     assert(strcmp(url, "https://api.openai.com/v1/responses") == 0);
+    m = resolve("google/gemini-2.5-flash");
+    assert(m.api == PIC_API_GEMINI && strcmp(m.key_env, "GEMINI_API_KEY") == 0 && m.reasoning);
+    assert(strcmp(pic_api_name(m.api), "google-generative-ai") == 0);
+    pic_model_url(&m, url, sizeof url);
+    assert(strcmp(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse") == 0);
     m = resolve("openrouter/qwen/qwen3-coder"); /* model ids keep their own slashes */
     assert(m.api == PIC_API_CHAT && strcmp(m.id, "qwen/qwen3-coder") == 0);
     pic_model_url(&m, url, sizeof url);
@@ -82,7 +88,7 @@ int main(void) {
                "\"compat\":{\"supportsStore\":false}}]},"
                "\"openai\":{\"baseUrl\":\"https://proxy.example/v1\","
                "\"modelOverrides\":{\"gpt-5\":{\"contextWindow\":400000}}},"
-               "\"bad\":{\"baseUrl\":\"http://x\",\"api\":\"google-generative-ai\"},"
+               "\"bad\":{\"baseUrl\":\"http://x\",\"api\":\"bedrock-converse-stream\"},"
                "\"cmd\":{\"baseUrl\":\"http://x\",\"api\":\"openai-completions\",\"apiKey\":\"!pass show key\"}"
                "}}");
     setenv("PIC_MODELS_FILE", path, 1);

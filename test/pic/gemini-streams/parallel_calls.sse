@@ -1,0 +1,4 @@
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"a.txt"},"id":"call-a"}},{"functionCall":{"name":"read","args":{"path":"b.txt"}}}]}}],"responseId":"resp-par"}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"c.txt"},"id":"call-a"}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":30,"totalTokenCount":70},"responseId":"resp-par"}
+

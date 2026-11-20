@@ -132,22 +132,76 @@ static char *build_messages(pic_store *s, const state *st, int64_t submission, c
     return sqlite3_str_finish(out);
 }
 
+/* Pi's cache_control marks for OpenRouter's anthropic/... models: the text of
+ * the first system or developer message (WHICH 0) or of the last user,
+ * assistant or tool message that has text (WHICH 1). A string becomes a text
+ * part carrying the mark; in an array the last text part takes it. Returns
+ * the new array (sqlite3_malloc'd), or NULL. */
+static char *mark_text(sqlite3 *db, const char *messages, int which, const char *cc) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "WITH m(k, r, c) AS (SELECT key, json_extract(value,'$.role'), value FROM json_each(?1)"
+            "  WHERE json_type(value,'$.content') = 'text' AND json_extract(value,'$.content') != ''"
+            "     OR json_type(value,'$.content') = 'array'"
+            "        AND EXISTS (SELECT 1 FROM json_each(value,'$.content') WHERE json_extract(value,'$.type') = 'text')),"
+            " t(i) AS (SELECT CASE ?3 WHEN 0 THEN (SELECT min(k) FROM m WHERE r IN ('system','developer'))"
+            "   ELSE (SELECT max(k) FROM m WHERE r IN ('user','assistant','tool')) END)"
+            "SELECT CASE WHEN i IS NULL THEN ?1"
+            " WHEN json_type(?1, printf('$[%d].content', i)) = 'text' THEN json_set(?1, printf('$[%d].content', i),"
+            "   json_array(json_object('type','text','text',json_extract(?1, printf('$[%d].content', i)),'cache_control',json(?2))))"
+            " ELSE json_set(?1, printf('$[%d].content[%d].cache_control', i,"
+            "   (SELECT max(key) FROM json_each(?1, printf('$[%d].content', i)) WHERE json_extract(value,'$.type') = 'text')),"
+            "   json(?2)) END FROM t",
+            -1, &q, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    sqlite3_bind_text(q, 1, messages, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 2, cc, -1, SQLITE_STATIC);
+    sqlite3_bind_int(q, 3, which);
+    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+        out = sqlite3_mprintf("%s", (const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
 /* The thinking fields by Pi's thinkingFormat, for a request at LEVEL. */
-static char *build_body(pic_store *s, const state *st, const char *level, const char *messages, const char *tools) {
+static char *build_body(pic_store *s, const state *st, const char *level, const char *messages, const char *tools,
+                        const char *session) {
     const pic_compat *c = &st->model.compat;
+    pic_cache retention = pic_cache_retention();
+    const char *cc = c->anthropic_cache_control ? pic_cache_control(retention, c->supports_long_cache) : NULL;
+    /* Pi's prompt_cache_key: OpenAI itself, or any server that takes long retention when it is asked for. */
+    int key = retention != PIC_CACHE_NONE && session &&
+              (strstr(st->model.base_url, "api.openai.com") || (retention == PIC_CACHE_LONG && c->supports_long_cache));
+    int ttl24 = retention == PIC_CACHE_LONG && c->supports_long_cache;
+    char *marked = NULL, *sys = NULL;
     sqlite3_stmt *q = NULL;
     char *body = NULL;
     const char *fmt = c->thinking_format;
     int reasoning = st->model.reasoning, on = strcmp(level, "off") != 0;
     const char *off_value = NULL;
     int off_state = pic_model_thinking_map(&st->model, "off", &off_value);
+    if (cc) {
+        sys = mark_text(s->db, messages, 0, cc);
+        marked = sys ? mark_text(s->db, sys, 1, cc) : NULL;
+        if (!marked) {
+            sqlite3_free(sys);
+            return NULL;
+        }
+        messages = marked;
+    }
     if (sqlite3_prepare_v2(
             s->db,
             "SELECT json_patch(json_object('model',?1,'messages',json(?2),'stream',json('true'),"
             "  'tools',json((SELECT json_group_array(json_object('type','function','function',json_object("
             "    'name',json_extract(value,'$.name'),'description',json_extract(value,'$.description'),"
             "    'parameters',json(json_extract(value,'$.input_schema'))))) FROM json_each(?3)))),"
-            " json_object('stream_options',CASE WHEN ?4 THEN json_object('include_usage',json('true')) END,"
+            " json_object('prompt_cache_key',CASE WHEN ?13 THEN substr(?14,1,64) END,"
+            "  'prompt_cache_retention',CASE WHEN ?15 THEN '24h' END,"
+            "  'stream_options',CASE WHEN ?4 THEN json_object('include_usage',json('true')) END,"
             "  'store',CASE WHEN ?5 THEN json('false') END,"
             "  'reasoning_effort',CASE WHEN ?6 AND ?8 AND ?10 AND ?7 IN ('openai','zai','qwen','deepseek','together') THEN ?9"
             "    WHEN ?6 AND ?8 AND NOT ?10 AND ?7 = 'openai' AND ?11 = 2 THEN ?12 END,"
@@ -160,10 +214,14 @@ static char *build_body(pic_store *s, const state *st, const char *level, const 
             "      ELSE json_object('type','disabled') END END,"
             "  'enable_thinking',CASE WHEN ?6 AND ?7 = 'qwen' THEN json(iif(?10,'true','false')) END))",
             -1, &q, NULL) != SQLITE_OK) {
+        sqlite3_free(marked);
         return NULL;
     }
-    sqlite3_bind_text(q, 1, st->model.id, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 2, messages, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 1, st->model.id, -1, SQLITE_STATIC);
+    sqlite3_bind_int(q, 13, key);
+    sqlite3_bind_text(q, 14, session ? session : "", -1, SQLITE_STATIC);
+    sqlite3_bind_int(q, 15, ttl24);
     sqlite3_bind_text(q, 3, tools, -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 4, c->supports_usage_in_streaming);
     sqlite3_bind_int(q, 5, c->supports_store);
@@ -182,6 +240,15 @@ static char *build_body(pic_store *s, const state *st, const char *level, const 
         body = pic_strdup((const char *)sqlite3_column_text(q, 0));
     }
     sqlite3_finalize(q);
+    sqlite3_free(marked);
+    if (body && cc) { /* the last tool takes the mark too */
+        char *with = pic_json_body(s->db,
+                                   "SELECT CASE WHEN json_array_length(?1,'$.tools') > 0"
+                                   " THEN json_set(?1,'$.tools[#-1].cache_control',json(?2)) ELSE ?1 END",
+                                   2, body, cc);
+        free(body);
+        body = with;
+    }
     return body;
 }
 
@@ -225,7 +292,7 @@ static int chat_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t
     decoding d;
     pic_stream_decoder dec = {dec_begin, dec_event, dec_finish, dec_end, &d};
     char *messages = NULL, *body = NULL, request_id[128], *system_prompt = pic_session_text(s, submission, "system_prompt"),
-         *tools = pic_session_text(s, submission, "tools");
+         *tools = pic_session_text(s, submission, "tools"), *session = pic_session_id(s, submission);
     int rc;
     (void)turn;
     *retryable = 0;
@@ -236,8 +303,9 @@ static int chat_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t
     if (system_prompt) {
         messages = build_messages(s, st, submission, system_prompt, err, errcap);
     }
-    body = messages && tools ? build_body(s, st, p->thinking, messages, tools) : NULL;
+    body = messages && tools ? build_body(s, st, p->thinking, messages, tools, session) : NULL;
     sqlite3_free(messages);
+    free(session);
     free(system_prompt);
     free(tools);
     if (!body) {

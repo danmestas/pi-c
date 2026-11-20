@@ -1,0 +1,6 @@
+result: ok
+stop: stop
+usage: -
+id: resp-lf
+native: [{"text":"x"}]
+neutral: [{"type":"text","text":"x"}]

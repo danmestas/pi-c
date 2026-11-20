@@ -13,6 +13,8 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/pic-steer.XXXXXX")
 # pic keeps user state under HOME: never the real one.
 export HOME="$T/home"
 mkdir -p "$HOME/.pic/prompts"
+# Exact request shapes below: prompt caching (provider.sh) is off here.
+"$PIC" settings cacheRetention none > /dev/null
 spid=
 pid=
 cleanup() {
@@ -37,7 +39,7 @@ serve() { # SPEC...: a fresh server, journal and workspace
     i=0
     while [ ! -s "$T/port$n" ]; do
         i=$((i + 1))
-        [ "$i" -lt 100 ] || fail "server did not start"
+        [ "$i" -lt 600 ] || fail "server did not start"
         sleep 0.05
     done
     # ask takes its endpoint from the model: a models.json provider at the fake server.

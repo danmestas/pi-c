@@ -122,8 +122,12 @@ static char *build_input(pic_store *s, const state *st, int64_t submission, cons
     return sqlite3_str_finish(out);
 }
 
-static char *build_body(pic_store *s, const state *st, const char *level, const char *input, const char *tools) {
+static char *build_body(pic_store *s, const state *st, const char *level, const char *input, const char *tools,
+                        const char *session) {
     sqlite3_stmt *q = NULL;
+    pic_cache retention = pic_cache_retention();
+    int key = retention != PIC_CACHE_NONE && session,
+        ttl24 = retention == PIC_CACHE_LONG && st->model.compat.supports_long_cache;
     char *body = NULL;
     const char *off_value = NULL;
     int on = strcmp(level, "off") != 0, off_state = pic_model_thinking_map(&st->model, "off", &off_value);
@@ -133,7 +137,9 @@ static char *build_body(pic_store *s, const state *st, const char *level, const 
             "  'tools',json((SELECT json_group_array(json_object('type','function','name',json_extract(value,'$.name'),"
             "    'description',json_extract(value,'$.description'),'parameters',json(json_extract(value,'$.input_schema'))))"
             "    FROM json_each(?3)))),"
-            " json_object('include',CASE WHEN ?4 AND (?6 OR ?9 = 'xai') THEN json_array('reasoning.encrypted_content') END,"
+            " json_object('prompt_cache_key',CASE WHEN ?10 THEN substr(?11,1,64) END,"
+            "  'prompt_cache_retention',CASE WHEN ?12 THEN '24h' END,"
+            "  'include',CASE WHEN ?4 AND (?6 OR ?9 = 'xai') THEN json_array('reasoning.encrypted_content') END,"
             "  'reasoning',CASE WHEN ?4 AND ?6 THEN json_object('effort',?5,'summary','auto')"
             "    WHEN ?4 AND ?7 != 1 THEN json_object('effort',coalesce(?8,'none')) END))",
             -1, &q, NULL) != SQLITE_OK) {
@@ -148,6 +154,9 @@ static char *build_body(pic_store *s, const state *st, const char *level, const 
     }
     sqlite3_bind_int(q, 6, on);
     sqlite3_bind_int(q, 7, off_state);
+    sqlite3_bind_int(q, 10, key);
+    sqlite3_bind_text(q, 11, session ? session : "", -1, SQLITE_STATIC);
+    sqlite3_bind_int(q, 12, ttl24);
     if (off_state == 2) {
         sqlite3_bind_text(q, 8, off_value, -1, SQLITE_STATIC);
     }
@@ -208,7 +217,7 @@ static int responses_reply(pic_provider *p, pic_store *s, int64_t submission, in
     decoding d;
     pic_stream_decoder dec = {dec_begin, dec_event, dec_finish, dec_end, &d};
     char *input = NULL, *body = NULL, request_id[128], *system_prompt = pic_session_text(s, submission, "system_prompt"),
-         *tools = pic_session_text(s, submission, "tools");
+         *tools = pic_session_text(s, submission, "tools"), *session = pic_session_id(s, submission);
     int rc;
     (void)turn;
     *retryable = 0;
@@ -219,8 +228,9 @@ static int responses_reply(pic_provider *p, pic_store *s, int64_t submission, in
     if (system_prompt) {
         input = build_input(s, st, submission, system_prompt, err, errcap);
     }
-    body = input && tools ? build_body(s, st, p->thinking, input, tools) : NULL;
+    body = input && tools ? build_body(s, st, p->thinking, input, tools, session) : NULL;
     sqlite3_free(input);
+    free(session);
     free(system_prompt);
     free(tools);
     if (!body) {
