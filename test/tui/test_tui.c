@@ -1412,6 +1412,26 @@ static void test_markdown(void)
     md_is("code fence without a language, followed by text", "```\nx\n```\ntext", 40, "```\n  x\n```\n\ntext");
     md_is("an unterminated fence (streaming)", "```py\nprint(1)", 40, "```py\n  print(1)\n```");
     md_is("a partial closing fence is not code", "```py\nx\n``", 40, "```py\n  x\n```");
+    md_has("highlighted C block: keyword coloured", "```c\nreturn 1;\n```", 40, 0, "\x1b[38;2;138;149;224mreturn");
+    md_is("highlighted C block: text unchanged", "```c\nreturn 1; // done\n```", 40, "```c\n  return 1; // done\n```");
+    md_has("unknown language stays plain", "```zzz\nreturn 1;\n```", 40, 0, "\x1b[36mreturn 1;");
+    md_has("no language stays plain", "```\nreturn 1;\n```", 40, 0, "\x1b[36mreturn 1;");
+    {
+        tui_md_opts o = {NULL, 0, 0};
+        tui_lines l = {0};
+        const char *src = "```c\n// aaaa bbbb cccc dddd eeee ffff gggg hhhh\n```";
+        size_t colored = 0;
+        tui_markdown(src, strlen(src), 20, &o, &l);
+        for (size_t i = 1; i + 1 < l.n; i++) {
+            if (tui_width(l.lines[i], strlen(l.lines[i])) > 20)
+                fail("highlighted wrap", "line %zu is wider than 20 columns", i);
+            if (strstr(l.lines[i], "\x1b[38;2;168;170;184m"))
+                colored++;
+        }
+        if (l.n < 5 || colored != l.n - 2)
+            fail("highlighted wrap", "%zu lines, %zu carrying the comment colour", l.n, colored);
+        tui_lines_clear(&l);
+    }
     md_is("table", "| a | bb |\n|---|---|\n| 1 | 2 |\n| 33 | 4 |", 40,
           "\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xac\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x90\n"
           "\xe2\x94\x82 a  \xe2\x94\x82 bb \xe2\x94\x82\n"
