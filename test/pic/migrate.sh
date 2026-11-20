@@ -21,7 +21,7 @@ printf '%s\n' "$out" | grep -qF 'entry 2 1 assistant | [{"type":"thinking","thin
     fail "reply not converted to the neutral form"
 printf '%s\n' "$out" | grep -q '^entry 4 1 answer | \[{"type":"text","text":"done"}\]$' || fail "answer"
 printf '%s\n' "$out" | grep -q '^generation 1 1.0.1 done stop=toolUse' || fail "stop reasons not renamed"
-[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 11 ] || fail "version not 11"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 12 ] || fail "version not 12"
 # Version 8 adds the queue of steering and follow-up messages, empty.
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_queued")" = 0 ] || fail "no empty pic_queued"
 # Version 9 adds images and their attachments, empty.
@@ -52,7 +52,7 @@ sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
 pic check > /dev/null || fail "v8: setup"
 sqlite3 "$DB" "DROP TABLE pic_attachment; DROP TABLE pic_image; UPDATE pic_meta SET value='8' WHERE key='schema_version'"
 pic check > /dev/null || fail "v8: migrated journal fails pic check"
-[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 11 ] || fail "v8: version not 11"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 12 ] || fail "v8: version not 12"
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_entry")" = 4 ] || fail "v8: entries lost"
 printf 'text done\n' > "$T/script"
 pic submit job-3 'more' > /dev/null
@@ -73,7 +73,7 @@ sqlite3 "$DB" "DROP TABLE pic_image; CREATE TABLE pic_image(hash TEXT PRIMARY KE
   INSERT INTO pic_attachment(entry_seq, ordinal, image) VALUES(1, 0, 'a'), (1, 1, 'b');
   UPDATE pic_meta SET value='9' WHERE key='schema_version'"
 pic dump > /dev/null || fail "v9: migrated journal does not open"
-[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 11 ] || fail "v9: version not 11"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 12 ] || fail "v9: version not 12"
 [ "$(sqlite3 "$DB" "SELECT group_concat(hash || ' ' || mime || ' ' || width || 'x' || height || ' ' || (data IS NULL), ', ') FROM pic_image")" = \
     'a image/png 1x1 0, b image/png 0x0 1' ] || fail "v9: images: $(sqlite3 "$DB" 'SELECT * FROM pic_image')"
 printf 'PASS: a schema-9 journal gets image sizes and sniffed types\n'
@@ -99,7 +99,7 @@ sqlite3 "$DB" "INSERT INTO pic_image VALUES('$HASH', 'image/png', 1, 1, 70, X'$P
   UPDATE pic_meta SET value='10' WHERE key='schema_version'"
 before=$(sqlite3 "$DB" "SELECT group_concat(seq || kind || parent_seq || body, '|') FROM pic_entry")
 pic check > /dev/null || fail "v10: migrated journal fails pic check"
-[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 11 ] || fail "v10: version not 11"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 12 ] || fail "v10: version not 12"
 [ "$(sqlite3 "$DB" "SELECT group_concat(seq || kind || parent_seq || body, '|') FROM pic_entry")" = "$before" ] || fail "v10: entries changed"
 [ "$(sqlite3 "$DB" "SELECT text || ' ' || state FROM pic_queued")" = 'later, please cleared' ] || fail "v10: queue lost"
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_attachment a JOIN pic_image i ON i.hash = a.image")" = 2 ] || fail "v10: images lost"
@@ -109,3 +109,39 @@ pic submit job-10 'after the migration' > /dev/null
 pic run --script "$T/script" > /dev/null
 pic check > /dev/null || fail "v10: journal broken after new work"
 printf 'PASS: a schema-10 journal with queued messages and images migrates to hooks and keeps working\n'
+
+# A version-11 journal (no stopped status, trial labels, request caps or
+# compaction reasons) with answered and failed requests: pic_submission is
+# rebuilt with every row kept, the new columns NULL, and new work takes them.
+DB="$T/v11.sqlite"
+sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
+pic check > /dev/null || fail "v11: setup"
+sqlite3 "$DB" "PRAGMA legacy_alter_table=ON;
+  INSERT INTO pic_submission(request_key, content, status, error, session_id)
+    SELECT 'job-broke', 'broke', 'failed', 'provider failed', session_id FROM pic_submission WHERE id = 1;
+  INSERT INTO pic_entry(submission_id, kind, body) VALUES(last_insert_rowid(), 'user', 'broke');
+  CREATE TABLE pic_submission_v11(id INTEGER PRIMARY KEY, request_key TEXT NOT NULL UNIQUE, content TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('admitted','answered','failed')), error TEXT, session_id TEXT);
+  INSERT INTO pic_submission_v11 SELECT id, request_key, content, status, error, session_id FROM pic_submission;
+  DROP TABLE pic_submission; ALTER TABLE pic_submission_v11 RENAME TO pic_submission;
+  ALTER TABLE pic_generation DROP COLUMN reason;
+  ALTER TABLE pic_generation DROP COLUMN idle_seconds;
+  ALTER TABLE pic_generation DROP COLUMN context_tokens;
+  UPDATE pic_meta SET value='11' WHERE key='schema_version'"
+before=$(sqlite3 "$DB" "SELECT group_concat(id || request_key || status || coalesce(error, '-') || session_id, '|') FROM pic_submission")
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_submission")" = 2 ] || fail "v11: setup rows"
+pic check > /dev/null || fail "v11: migrated journal fails pic check"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 12 ] || fail "v11: version not 12"
+[ "$(sqlite3 "$DB" "SELECT group_concat(id || request_key || status || coalesce(error, '-') || session_id, '|') FROM pic_submission")" = "$before" ] ||
+    fail "v11: requests changed"
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_submission WHERE trial IS NULL AND max_requests IS NULL AND stop_reason IS NULL")" = 2 ] ||
+    fail "v11: new columns not NULL"
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_generation WHERE reason IS NULL AND idle_seconds IS NULL AND context_tokens IS NULL")" = \
+    "$(sqlite3 "$DB" "SELECT count(*) FROM pic_generation")" ] || fail "v11: generations"
+sqlite3 "$DB" "SELECT sql FROM sqlite_master WHERE name = 'pic_submission'" | grep -q "'stopped'" || fail "v11: no stopped status"
+"$PIC" --db "$DB" --workspace "$T/ws" --trial arm --max-requests 5 submit job-11 'after the migration' > /dev/null
+pic run --script "$T/script" > /dev/null
+[ "$(sqlite3 "$DB" "SELECT trial || ' ' || max_requests || ' ' || status FROM pic_submission WHERE request_key = 'job-11'")" = 'arm 5 answered' ] ||
+    fail "v11: new work: $(sqlite3 "$DB" 'SELECT * FROM pic_submission')"
+pic check > /dev/null || fail "v11: journal broken after new work"
+printf 'PASS: a schema-11 journal migrates to trials, caps and compaction reasons and keeps working\n'

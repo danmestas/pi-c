@@ -1144,7 +1144,10 @@ EOF2
         [ "$(awk 'NR == 4 {print $2}' "$T/hooks.log")" = "$b" ] || fail "hooks $mode: conversations: $(cat "$T/hooks.log")"
 done
 rm -f "$T/hooks.log"
-"$DRIVE" "$T/hooks-term.tx" 80 24 "$PIC" --tui-mode fullscreen --db "$T/j6" --workspace "$T/ws6" --model fake/m <<'EOF2' ||
+# PIC_LAUNCH_DELAY_MS (development builds) holds the SessionEnd launcher in
+# the terminal's session until it has died and the pty has hung up: the
+# SIGHUP that brings must not kill it.
+PIC_LAUNCH_DELAY_MS=300 "$DRIVE" "$T/hooks-term.tx" 80 24 "$PIC" --tui-mode fullscreen --db "$T/j6" --workspace "$T/ws6" --model fake/m <<'EOF2' ||
 expect pic fake/m
 send four\r
 expect ↑25 ↓12
