@@ -729,7 +729,7 @@ static int run_sync(app *a, const char *const *args, char **out) {
 /* SessionEnd for the conversations this interface's children began, when
  * hooks are configured: on leaving them (/new, /resume) and on exit. */
 static void hook_end(app *a, const char *reason) {
-    pic_hooks *h = pic_hooks_load(a->o->workspace, a->o->db, NULL, NULL);
+    pic_hooks *h = pic_hooks_load(a->o->workspace, NULL, NULL);
     if (h) {
         const char *args[] = {"hooks", "end", reason, NULL};
         char *out = NULL;

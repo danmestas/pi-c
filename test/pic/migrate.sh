@@ -76,3 +76,35 @@ pic dump > /dev/null || fail "v9: migrated journal does not open"
 [ "$(sqlite3 "$DB" "SELECT group_concat(hash || ' ' || mime || ' ' || width || 'x' || height || ' ' || (data IS NULL), ', ') FROM pic_image")" = \
     'a image/png 1x1 0, b image/png 0x0 1' ] || fail "v9: images: $(sqlite3 "$DB" 'SELECT * FROM pic_image')"
 printf 'PASS: a schema-9 journal gets image sizes and sniffed types\n'
+
+# A version-10 journal (no hooks) with queued messages and images: pic_entry
+# is rebuilt for the hook kind with every row, the queue and the images kept.
+DB="$T/v10.sqlite"
+sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
+pic check > /dev/null || fail "v10: setup"
+HASH=$(sqlite3 :memory: "SELECT lower(hex(sha3(X'$PNG', 256)))")
+sqlite3 "$DB" "INSERT INTO pic_image VALUES('$HASH', 'image/png', 1, 1, 70, X'$PNG');
+  INSERT INTO pic_attachment(entry_seq, ordinal, image) VALUES(1, 0, '$HASH');
+  INSERT INTO pic_queued(session_id, submission_id, kind, text, state, created_ms)
+    SELECT session_id, id, 'follow_up', 'later, please', 'cleared', 0 FROM pic_submission WHERE id = 1;
+  INSERT INTO pic_attachment(queued_id, ordinal, image) VALUES(last_insert_rowid(), 0, '$HASH');
+  CREATE TABLE pic_entry_v10(seq INTEGER PRIMARY KEY, submission_id INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer','instructions','compaction')),
+    body TEXT NOT NULL, effect_id INTEGER, native TEXT, provider TEXT, api TEXT, model TEXT,
+    parent_seq INTEGER, created_ms INTEGER, first_kept_seq INTEGER, tokens_before INTEGER);
+  INSERT INTO pic_entry_v10 SELECT * FROM pic_entry;
+  DROP TABLE pic_entry; ALTER TABLE pic_entry_v10 RENAME TO pic_entry;
+  DROP TABLE pic_hook_run;
+  UPDATE pic_meta SET value='10' WHERE key='schema_version'"
+before=$(sqlite3 "$DB" "SELECT group_concat(seq || kind || parent_seq || body, '|') FROM pic_entry")
+pic check > /dev/null || fail "v10: migrated journal fails pic check"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 11 ] || fail "v10: version not 11"
+[ "$(sqlite3 "$DB" "SELECT group_concat(seq || kind || parent_seq || body, '|') FROM pic_entry")" = "$before" ] || fail "v10: entries changed"
+[ "$(sqlite3 "$DB" "SELECT text || ' ' || state FROM pic_queued")" = 'later, please cleared' ] || fail "v10: queue lost"
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_attachment a JOIN pic_image i ON i.hash = a.image")" = 2 ] || fail "v10: images lost"
+sqlite3 "$DB" "SELECT sql FROM sqlite_master WHERE name = 'pic_entry'" | grep -q "'hook'" || fail "v10: no hook kind"
+sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name = 'pic_entry_link'" | grep -q 1 || fail "v10: link trigger lost"
+pic submit job-10 'after the migration' > /dev/null
+pic run --script "$T/script" > /dev/null
+pic check > /dev/null || fail "v10: journal broken after new work"
+printf 'PASS: a schema-10 journal with queued messages and images migrates to hooks and keeps working\n'

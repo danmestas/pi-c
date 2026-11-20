@@ -2,6 +2,7 @@
  * A hook's command runs outside any transaction; what it decided is then
  * journaled, with its effect where it has one, so a resumed run acts on the
  * journal and never runs a hook a second time for the same thing. */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -17,6 +18,7 @@
 
 #include "hooks.h"
 #include "input.h"
+#include "net.h"
 #include "pic.h"
 #include "platform.h"
 #include "userdb.h"
@@ -39,7 +41,7 @@ struct pic_hooks {
     hook *list;
     size_t n, cap;
     char workspace[PATH_MAX]; /* real path: cwd */
-    char journal[PATH_MAX];   /* transcript_path */
+    char userdb[PATH_MAX];    /* transcript_path: ~/.pic/pic.sqlite, where the conversation's Pi lines are */
     char owner[96];
     int owned;
 };
@@ -244,17 +246,14 @@ static pic_hooks *hooks_new(const char *workspace) {
     return h;
 }
 
-pic_hooks *pic_hooks_load(const char *workspace, const char *journal, const char *owner, FILE *warn) {
+pic_hooks *pic_hooks_load(const char *workspace, const char *owner, FILE *warn) {
     pic_hooks *h = hooks_new(workspace);
-    char cwd[PATH_MAX];
     if (!h || load_all(h, workspace, warn) != 0 || h->n == 0) {
         pic_hooks_free(h);
         return NULL;
     }
-    if (journal[0] != '/' && getcwd(cwd, sizeof cwd)) {
-        (void)snprintf(h->journal, sizeof h->journal, "%s/%s", cwd, journal);
-    } else {
-        (void)snprintf(h->journal, sizeof h->journal, "%s", journal);
+    if (pic_userdb_path(h->userdb, sizeof h->userdb) != 0) {
+        h->userdb[0] = '\0';
     }
     if (owner && *owner) {
         (void)snprintf(h->owner, sizeof h->owner, "%s", owner);
@@ -320,7 +319,7 @@ static void obuf_add(obuf *b, const char *src, size_t n) {
 }
 
 typedef struct {
-    int started, exited, code, timed_out;
+    int started, exited, code, timed_out, interrupted;
     long ms;
     obuf out, err;
     char why[160];
@@ -328,24 +327,45 @@ typedef struct {
 
 static long now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000u); }
 
-/* The journal's lock and files must not outlive pic in a hook's process. */
-static void close_inherited(void) {
-    long max = sysconf(_SC_OPEN_MAX);
-    if (max < 0 || max > 4096) {
-        max = 4096;
+/* Closes every descriptor above stderr but KEEP and KEEP2: the journal's
+ * lock and files must not outlive pic in a hook's process. The open ones
+ * are listed from /dev/fd, so only they are closed. */
+static void close_inherited(int keep, int keep2) {
+    int fds[1024];
+    size_t n = 0;
+    DIR *d = opendir("/dev/fd");
+    if (d) {
+        struct dirent *e;
+        int self = dirfd(d);
+        while ((e = readdir(d)) != NULL && n < sizeof fds / sizeof fds[0]) {
+            char *end;
+            long fd = strtol(e->d_name, &end, 10);
+            if (*end == '\0' && end != e->d_name && fd > 2 && fd != self && fd != keep && fd != keep2) {
+                fds[n++] = (int)fd;
+            }
+        }
+        closedir(d);
+        for (size_t i = 0; i < n; i++) {
+            (void)close(fds[i]);
+        }
+        return;
     }
-    for (int fd = 3; fd < (int)max; fd++) {
-        (void)close(fd);
+    for (int fd = 3; fd < 1024; fd++) {
+        if (fd != keep && fd != keep2) {
+            (void)close(fd);
+        }
     }
 }
 
-/* Reads what FD has; closes it at EOF or on an error. */
-static void pump(int *fd, obuf *b) {
-    while (*fd >= 0) {
+/* Reads what FD has, at most BUDGET bytes (a background child may write
+ * without end); closes it at EOF or on an error. */
+static void pump(int *fd, obuf *b, size_t budget) {
+    while (*fd >= 0 && budget > 0) {
         char buf[4096];
-        ssize_t n = read(*fd, buf, sizeof buf);
+        ssize_t n = read(*fd, buf, budget < sizeof buf ? budget : sizeof buf);
         if (n > 0) {
             obuf_add(b, buf, (size_t)n);
+            budget -= (size_t)n;
         } else if (n < 0 && errno == EINTR) {
             continue;
         } else {
@@ -365,25 +385,42 @@ static void close_fd(int *fd) {
     }
 }
 
-static void run_command(const char *command, const char *cwd, const char *input, int seconds, proc *r) {
-    int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1}, status = 0;
-    size_t sent = 0, len = strlen(input);
-    long start = now_ms(), deadline = start + seconds * 1000L;
-    pid_t pid;
-    memset(r, 0, sizeof *r);
-    if (pipe(in) != 0 || pipe(out) != 0 || pipe(err) != 0) {
-        (void)snprintf(r->why, sizeof r->why, "cannot start: %s", strerror(errno));
-        close_fd(&in[0]), close_fd(&in[1]), close_fd(&out[0]), close_fd(&out[1]), close_fd(&err[0]), close_fd(&err[1]);
-        return;
+static void write_all(int fd, const void *p, size_t n) {
+    const char *c = p;
+    while (n > 0) {
+        ssize_t w = write(fd, c, n);
+        if (w < 0 && errno == EINTR) {
+            continue;
+        }
+        if (w <= 0) {
+            return;
+        }
+        c += w;
+        n -= (size_t)w;
     }
-    pid = fork();
-    if (pid == 0) {
+}
+
+/* The watchdog: a process of its own (stdin, stdout and stderr already the
+ * hook's) that starts the command in a process group of its own and kills
+ * that group at the deadline, or when LIFE closes or is written to (pic
+ * died, or Ctrl-C), so no hook outlives its timeout or pic. It reports on
+ * REPORT: 'X' and the wait status, 'T' (timed out), 'D' (pic gone or
+ * interrupted) or 'F' (no fork), then exits. */
+static void watchdog(const char *command, const char *cwd, int seconds, int life, int report) {
+    long deadline = now_ms() + seconds * 1000L;
+    int status = 0, null;
+    char tag = 'X';
+    pid_t g;
+    (void)signal(SIGINT, SIG_IGN); /* a terminal's Ctrl-C reaches pic, which says so on LIFE */
+    (void)signal(SIGTERM, SIG_IGN);
+    (void)signal(SIGHUP, SIG_IGN);
+    (void)signal(SIGPIPE, SIG_IGN);
+    g = fork();
+    if (g == 0) {
         sigset_t none;
         (void)setpgid(0, 0);
-        (void)dup2(in[0], STDIN_FILENO);
-        (void)dup2(out[1], STDOUT_FILENO);
-        (void)dup2(err[1], STDERR_FILENO);
-        close_inherited();
+        close(life);
+        close(report);
         (void)signal(SIGPIPE, SIG_DFL);
         (void)signal(SIGINT, SIG_DFL);
         (void)signal(SIGTERM, SIG_DFL);
@@ -398,15 +435,70 @@ static void run_command(const char *command, const char *cwd, const char *input,
         execl("/bin/sh", "sh", "-c", command, (char *)NULL);
         _exit(127);
     }
-    close_fd(&in[0]);
-    close_fd(&out[1]);
-    close_fd(&err[1]);
-    if (pid < 0) {
+    if (g < 0) {
+        tag = 'F';
+        write_all(report, &tag, 1);
+        _exit(0);
+    }
+    (void)setpgid(g, g);
+    /* pic sees the end of the output from the command alone. */
+    if ((null = open("/dev/null", O_RDWR)) >= 0) {
+        (void)dup2(null, STDIN_FILENO);
+        (void)dup2(null, STDOUT_FILENO);
+        (void)dup2(null, STDERR_FILENO);
+        close(null);
+    }
+    for (int wait_ms = 1;; wait_ms = wait_ms < 50 ? wait_ms * 2 : 50) {
+        struct pollfd p = {life, POLLIN, 0};
+        long left;
+        if (waitpid(g, &status, WNOHANG) == g) {
+            break;
+        }
+        if ((left = deadline - now_ms()) <= 0) {
+            tag = 'T';
+            break;
+        }
+        if (poll(&p, 1, (int)(left < wait_ms ? left : wait_ms)) > 0 && p.revents) {
+            tag = 'D';
+            break;
+        }
+    }
+    if (tag != 'X') {
+        (void)kill(-g, SIGKILL);
+        while (waitpid(g, &status, 0) < 0 && errno == EINTR) {
+        }
+    }
+    write_all(report, &tag, 1);
+    write_all(report, &status, sizeof status);
+    _exit(0);
+}
+
+static void run_command(const char *command, const char *cwd, const char *input, int seconds, proc *r) {
+    int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1}, life[2] = {-1, -1}, report[2] = {-1, -1};
+    size_t sent = 0, len = strlen(input);
+    long start = now_ms(), backstop = start + seconds * 1000L + 5000;
+    pid_t pid;
+    memset(r, 0, sizeof *r);
+    if (pipe(in) != 0 || pipe(out) != 0 || pipe(err) != 0 || pipe(life) != 0 || pipe(report) != 0) {
         (void)snprintf(r->why, sizeof r->why, "cannot start: %s", strerror(errno));
-        close_fd(&in[1]), close_fd(&out[0]), close_fd(&err[0]);
+        close_fd(&in[0]), close_fd(&in[1]), close_fd(&out[0]), close_fd(&out[1]), close_fd(&err[0]), close_fd(&err[1]);
+        close_fd(&life[0]), close_fd(&life[1]), close_fd(&report[0]), close_fd(&report[1]);
         return;
     }
-    (void)setpgid(pid, pid);
+    pid = fork();
+    if (pid == 0) {
+        (void)dup2(in[0], STDIN_FILENO);
+        (void)dup2(out[1], STDOUT_FILENO);
+        (void)dup2(err[1], STDERR_FILENO);
+        close_inherited(life[0], report[1]);
+        watchdog(command, cwd, seconds, life[0], report[1]);
+    }
+    close_fd(&in[0]), close_fd(&out[1]), close_fd(&err[1]), close_fd(&life[0]), close_fd(&report[1]);
+    if (pid < 0) {
+        (void)snprintf(r->why, sizeof r->why, "cannot start: %s", strerror(errno));
+        close_fd(&in[1]), close_fd(&out[0]), close_fd(&err[0]), close_fd(&life[1]), close_fd(&report[0]);
+        return;
+    }
     r->started = 1;
     (void)fcntl(in[1], F_SETFL, fcntl(in[1], F_GETFL) | O_NONBLOCK);
     (void)fcntl(out[0], F_SETFL, fcntl(out[0], F_GETFL) | O_NONBLOCK);
@@ -414,21 +506,23 @@ static void run_command(const char *command, const char *cwd, const char *input,
     if (len == 0) {
         close_fd(&in[1]);
     }
-    /* Waits start at 1ms and double to 50ms, as bash's supervisor's do. */
     for (int wait_ms = 1;; wait_ms = wait_ms < 50 ? wait_ms * 2 : 50) {
         struct pollfd p[3] = {{in[1], POLLOUT, 0}, {out[0], POLLIN, 0}, {err[0], POLLIN, 0}};
-        long left;
-        if (waitpid(pid, &status, WNOHANG) == pid) {
-            r->exited = 1;
+        if (waitpid(pid, NULL, WNOHANG) == pid) {
             break;
         }
-        if ((left = deadline - now_ms()) <= 0) {
-            r->timed_out = 1;
+        if (pic_interrupted && life[1] >= 0) { /* Ctrl-C: the watchdog ends the hook */
+            write_all(life[1], "c", 1);
+            close_fd(&life[1]);
+        }
+        if (now_ms() > backstop) { /* the watchdog itself is stuck */
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+            }
             break;
         }
-        if (poll(p, 3, (int)(left < wait_ms ? left : wait_ms)) < 0 && errno != EINTR) {
+        if (poll(p, 3, wait_ms) < 0 && errno != EINTR) {
             (void)snprintf(r->why, sizeof r->why, "poll: %s", strerror(errno));
-            break;
         }
         if (in[1] >= 0 && p[0].revents) {
             ssize_t w = write(in[1], input + sent, len - sent);
@@ -439,30 +533,41 @@ static void run_command(const char *command, const char *cwd, const char *input,
                 close_fd(&in[1]); /* all of it, or the hook stopped reading */
             }
         }
-        pump(&out[0], &r->out);
-        pump(&err[0], &r->err);
-    }
-    if (!r->exited) { /* its whole process group, whatever it started */
-        (void)kill(-pid, SIGKILL);
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-        }
+        pump(&out[0], &r->out, HOOK_OUT_MAX);
+        pump(&err[0], &r->err, HOOK_OUT_MAX);
     }
     /* What it wrote before it exited; a background child holding the pipes
-     * is not waited for. */
-    pump(&out[0], &r->out);
-    pump(&err[0], &r->err);
-    close_fd(&in[1]), close_fd(&out[0]), close_fd(&err[0]);
-    r->ms = now_ms() - start;
-    if (r->exited && !WIFEXITED(status)) {
-        r->exited = 0;
-        (void)snprintf(r->why, sizeof r->why, "terminated by signal %d", WIFSIGNALED(status) ? WTERMSIG(status) : 0);
-    } else if (r->exited) {
-        r->code = WEXITSTATUS(status);
+     * is neither waited for nor read without end. */
+    pump(&out[0], &r->out, HOOK_OUT_MAX);
+    pump(&err[0], &r->err, HOOK_OUT_MAX);
+    {
+        char tag = 0;
+        int status = 0;
+        ssize_t got;
+        while ((got = read(report[0], &tag, 1)) < 0 && errno == EINTR) {
+        }
+        if (got == 1 && tag == 'X' && read(report[0], &status, sizeof status) == (ssize_t)sizeof status) {
+            if (WIFEXITED(status)) {
+                r->exited = 1;
+                r->code = WEXITSTATUS(status);
+            } else {
+                (void)snprintf(r->why, sizeof r->why, "terminated by signal %d", WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+            }
+        } else if (got == 1 && tag == 'T') {
+            r->timed_out = 1;
+        } else if (got == 1 && tag == 'D') {
+            r->interrupted = 1;
+            (void)snprintf(r->why, sizeof r->why, "interrupted (Ctrl-C); its process group was killed");
+        } else {
+            (void)snprintf(r->why, sizeof r->why, got == 1 && tag == 'F' ? "cannot start: fork failed" : "its watchdog died");
+        }
     }
+    close_fd(&in[1]), close_fd(&out[0]), close_fd(&err[0]), close_fd(&life[1]), close_fd(&report[0]);
+    r->ms = now_ms() - start;
 }
 
-/* An async hook runs on its own, timeout and all, in a process that does not
- * hold pic's journal or output: pic goes on at once. */
+/* An async hook runs on its own, watchdog and all, in a process that holds
+ * neither pic's journal nor its output: pic goes on at once. */
 static void run_async(const char *command, const char *cwd, const char *input, int seconds) {
     pid_t a = fork();
     if (a == 0) {
@@ -473,10 +578,11 @@ static void run_async(const char *command, const char *cwd, const char *input, i
             (void)dup2(null, STDOUT_FILENO);
             (void)dup2(null, STDERR_FILENO);
         }
-        close_inherited();
+        close_inherited(-1, -1);
         (void)setsid();
         (void)signal(SIGINT, SIG_IGN);
         (void)signal(SIGHUP, SIG_IGN);
+        pic_interrupted = 0;
         if (fork() != 0) {
             _exit(0);
         }
@@ -528,6 +634,7 @@ static void judge(pic_store *s, const char *event, const proc *p, int seconds, p
     r->ms = p->ms;
     r->exited = p->exited;
     r->code = p->code;
+    r->interrupted = p->interrupted;
     if (!p->started || (!p->exited && !p->timed_out)) {
         r->error = dup_str(p->why);
     } else if (p->timed_out) {
@@ -607,7 +714,7 @@ static char *input_json(pic_store *s, const pic_hook_fire *f, const char *extra)
         return NULL;
     }
     sqlite3_bind_text(q, 1, f->session, -1, SQLITE_STATIC);
-    sqlite3_bind_text(q, 2, s->hooks->journal, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 2, s->hooks->userdb, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 3, s->hooks->workspace, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 4, f->event, -1, SQLITE_STATIC);
     if (sqlite3_step(q) == SQLITE_ROW) {
@@ -623,15 +730,121 @@ static char *input_json(pic_store *s, const pic_hook_fire *f, const char *extra)
     return out;
 }
 
-int pic_hook_fire_run(pic_store *s, pic_hook_fire *f, const char *name, const char *alt, const char *extra) {
+static void bind_opt_text(sqlite3_stmt *q, int i, const char *t) {
+    if (t) {
+        sqlite3_bind_text(q, i, t, -1, SQLITE_STATIC);
+    } else {
+        sqlite3_bind_null(q, i);
+    }
+}
+
+/* Journals a run of COMMAND as started (a marker, done, when COMMAND is
+ * NULL), in its own transaction; its row id, or -1. */
+static int64_t row_start(pic_store *s, const pic_hook_fire *f, const char *command) {
+    sqlite3_stmt *q = NULL;
+    int64_t id = -1;
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "INSERT INTO pic_hook_run(event, session_id, submission_id, ref, owner, command, duration_ms, state,"
+                           " created_ms) VALUES(?1, nullif(?2, ''), nullif(?3, 0), ?4, ?5, ?6, 0,"
+                           " CASE WHEN ?6 IS NULL THEN 'done' ELSE 'started' END, CAST(unixepoch('subsec') * 1000 AS INTEGER))",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, f->event, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, f->session, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 3, f->submission);
+        sqlite3_bind_int64(q, 4, f->ref);
+        bind_opt_text(q, 5, s->hooks ? s->hooks->owner : NULL);
+        bind_opt_text(q, 6, command);
+        if (sqlite3_step(q) == SQLITE_DONE) {
+            id = sqlite3_last_insert_rowid(s->db);
+        }
+    }
+    if (id < 0) {
+        (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
+    }
+    sqlite3_finalize(q);
+    if (id < 0 || pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    return id;
+}
+
+/* Journals how run ID ended, in its own transaction. */
+static int row_finish(pic_store *s, int64_t id, const pic_hook_run *r) {
+    sqlite3_stmt *q = NULL;
+    int ok = 0;
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "UPDATE pic_hook_run SET exit_code = ?2, duration_ms = ?3, error = ?4, outcome = ?5, reason = ?6,"
+                           " context = ?7, state = CASE WHEN ?8 THEN 'interrupted' ELSE 'done' END WHERE id = ?1 AND state = 'started'",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, id);
+        if (r->exited) {
+            sqlite3_bind_int(q, 2, r->code);
+        } else {
+            sqlite3_bind_null(q, 2);
+        }
+        sqlite3_bind_int64(q, 3, r->ms);
+        bind_opt_text(q, 4, r->error);
+        bind_opt_text(q, 5, r->outcome);
+        bind_opt_text(q, 6, r->reason);
+        bind_opt_text(q, 7, r->context);
+        sqlite3_bind_int(q, 8, r->interrupted);
+        ok = sqlite3_step(q) == SQLITE_DONE && sqlite3_changes(s->db) == 1;
+    }
+    if (!ok) {
+        (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
+    }
+    sqlite3_finalize(q);
+    if (!ok || pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    return 0;
+}
+
+/* SESSION's Pi lines exported through its latest entry, when it exists yet
+ * (a new conversation's first prompt has no entries to read). */
+static int exported(pic_store *s, const char *session) {
+    sqlite3_stmt *q = NULL;
+    int exists = 0;
+    if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM pic_session WHERE id = ? AND head_seq IS NOT NULL", -1, &q, NULL) ==
+        SQLITE_OK) {
+        sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
+        exists = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0) > 0;
+    }
+    sqlite3_finalize(q);
+    return exists ? pic_export_pi_head(s, s->hooks->workspace, session) : 0;
+}
+
+static int matches_any(const hook *k, const char *const *names) {
+    if (!names || !names[0]) {
+        return matches(k, NULL, NULL);
+    }
+    for (; *names; names++) {
+        if (matches(k, *names, NULL)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int pic_hook_fire_run(pic_store *s, pic_hook_fire *f, const char *const *names, const char *extra) {
     pic_hooks *h = s->hooks;
     char *input = NULL;
-    for (size_t i = 0; h && i < h->n; i++) {
+    int rc = 0;
+    for (size_t i = 0; h && i < h->n && rc == 0 && !pic_interrupted; i++) {
         const hook *k = &h->list[i];
         int seen = 0;
+        int64_t id;
         pic_hook_run *r;
         proc p;
-        if (!is(k->event, f->event) || !matches(k, name, alt)) {
+        if (!is(k->event, f->event) || !matches_any(k, names)) {
             continue;
         }
         for (size_t j = 0; j < f->n; j++) { /* the same command twice runs once, as in Claude Code */
@@ -640,9 +853,19 @@ int pic_hook_fire_run(pic_store *s, pic_hook_fire *f, const char *name, const ch
         if (seen) {
             continue;
         }
-        if ((!input && !(input = input_json(s, f, extra)))) {
-            (void)snprintf(s->err, sizeof s->err, "out of memory");
-            return -1;
+        if (!input) {
+            /* What the hook may read of the conversation is committed first:
+             * its Pi lines in ~/.pic/pic.sqlite, through its latest entry. */
+            if (f->session[0] && exported(s, f->session) != 0) {
+                char why[PIC_ERR_CAP];
+                (void)snprintf(why, sizeof why, "conversation lines not written for the hook: %s", s->err);
+                note(s, f->event, why);
+                s->err[0] = '\0';
+            }
+            if (!(input = input_json(s, f, extra))) {
+                (void)snprintf(s->err, sizeof s->err, "out of memory");
+                return -1;
+            }
         }
         {
             pic_hook_run *grown = realloc(f->runs, (f->n + 1) * sizeof *grown);
@@ -656,15 +879,24 @@ int pic_hook_fire_run(pic_store *s, pic_hook_fire *f, const char *name, const ch
         r = &f->runs[f->n++];
         memset(r, 0, sizeof *r);
         r->command = dup_str(k->command);
+        if ((id = row_start(s, f, k->command)) < 0) {
+            rc = -1;
+            break;
+        }
+        if (!f->first) {
+            f->first = id;
+        }
         if (k->async) {
             run_async(k->command, h->workspace, input, k->seconds);
             r->error = dup_str("async: not waited for");
-            continue;
+        } else {
+            run_command(k->command, h->workspace, input, k->seconds, &p);
+            pic_fault("after-hook-run");
+            judge(s, f->event, &p, k->seconds, r);
+            free(p.out.p);
+            free(p.err.p);
         }
-        run_command(k->command, h->workspace, input, k->seconds, &p);
-        judge(s, f->event, &p, k->seconds, r);
-        free(p.out.p);
-        free(p.err.p);
+        rc = row_finish(s, id, r);
         if (r->outcome && (is(r->outcome, "deny") || is(r->outcome, "block"))) {
             char *joined = f->reason ? fmt("%s\n%s", f->reason, r->reason) : dup_str(r->reason);
             free(f->reason);
@@ -673,59 +905,11 @@ int pic_hook_fire_run(pic_store *s, pic_hook_fire *f, const char *name, const ch
         }
     }
     free(input);
-    return 0;
-}
-
-static void bind_opt_text(sqlite3_stmt *q, int i, const char *t) {
-    if (t) {
-        sqlite3_bind_text(q, i, t, -1, SQLITE_STATIC);
-    } else {
-        sqlite3_bind_null(q, i);
+    if (rc == 0 && f->marker && f->n == 0) {
+        int64_t id = row_start(s, f, NULL);
+        rc = id < 0 ? -1 : 0;
+        f->first = id > 0 ? id : f->first;
     }
-}
-
-int pic_hook_fire_record(pic_store *s, const pic_hook_fire *f, int marker, int64_t entry) {
-    sqlite3_stmt *q = NULL;
-    int rc = 0;
-    size_t n = f->n ? f->n : marker ? 1 : 0;
-    if (n == 0) {
-        return 0;
-    }
-    if (sqlite3_prepare_v2(s->db,
-                           "INSERT INTO pic_hook_run(event, session_id, submission_id, ref, owner, command, exit_code,"
-                           " duration_ms, error, outcome, reason, context, entry_seq, created_ms)"
-                           " VALUES(?1, nullif(?2, ''), nullif(?3, 0), ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, nullif(?13, 0),"
-                           " CAST(unixepoch('subsec') * 1000 AS INTEGER))",
-                           -1, &q, NULL) != SQLITE_OK) {
-        (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
-        return -1;
-    }
-    for (size_t i = 0; i < n && rc == 0; i++) {
-        const pic_hook_run *r = f->n ? &f->runs[i] : NULL;
-        sqlite3_bind_text(q, 1, f->event, -1, SQLITE_STATIC);
-        sqlite3_bind_text(q, 2, f->session, -1, SQLITE_STATIC);
-        sqlite3_bind_int64(q, 3, f->submission);
-        sqlite3_bind_int64(q, 4, f->ref);
-        bind_opt_text(q, 5, s->hooks ? s->hooks->owner : NULL);
-        bind_opt_text(q, 6, r ? r->command : NULL);
-        if (r && r->exited) {
-            sqlite3_bind_int(q, 7, r->code);
-        } else {
-            sqlite3_bind_null(q, 7);
-        }
-        sqlite3_bind_int64(q, 8, r ? r->ms : 0);
-        bind_opt_text(q, 9, r ? r->error : NULL);
-        bind_opt_text(q, 10, r ? r->outcome : NULL);
-        bind_opt_text(q, 11, r ? r->reason : NULL);
-        bind_opt_text(q, 12, r ? r->context : NULL);
-        sqlite3_bind_int64(q, 13, entry);
-        if (sqlite3_step(q) != SQLITE_DONE) {
-            (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
-            rc = -1;
-        }
-        sqlite3_reset(q);
-    }
-    sqlite3_finalize(q);
     return rc;
 }
 
@@ -800,14 +984,8 @@ static void fire_init(pic_hook_fire *f, const char *event, const char *session, 
     f->ref = ref;
 }
 
-/* Journals F in a transaction of its own. */
-static int record_alone(pic_store *s, const pic_hook_fire *f, int marker) {
-    if (pic_begin(s) != 0 || pic_hook_fire_record(s, f, marker, 0) != 0 || pic_commit(s) != 0) {
-        pic_rollback(s);
-        return -1;
-    }
-    return 0;
-}
+/* One-name list for a matcher. */
+#define NAMES(name) ((const char *const[]){(name), NULL})
 
 static void session_of(pic_store *s, int64_t submission, char out[64]) {
     char *id = sql_text(s, "SELECT session_id FROM pic_submission WHERE id = ?4", NULL, NULL, NULL, submission);
@@ -832,34 +1010,31 @@ int pic_hooks_session_start(pic_store *s, const char *session, const char *sourc
         return 0;
     }
     fire_init(&f, "SessionStart", session, 0, 0);
+    f.marker = 1;
     extra = sql_text(s, "SELECT json_object('source', ?1)", source, NULL, NULL, 0);
-    rc = extra && pic_hook_fire_run(s, &f, source, NULL, extra) == 0 ? record_alone(s, &f, 1) : -1;
+    rc = extra ? pic_hook_fire_run(s, &f, NAMES(source), extra) : -1;
     free(extra);
     pic_hook_fire_free(&f);
     return rc;
 }
 
-int pic_hooks_prompt(pic_store *s, const char *session, const char *prompt) {
+int pic_hooks_prompt(pic_store *s, const char *session, const char *prompt, int64_t *first) {
     pic_hook_fire f;
     char *extra;
     int rc;
+    *first = 0;
     if (!s->hooks || !pic_hooks_has(s->hooks, "UserPromptSubmit")) {
         return 0;
     }
     fire_init(&f, "UserPromptSubmit", session, 0, 0);
     extra = sql_text(s, "SELECT json_object('prompt', ?1)", prompt, NULL, NULL, 0);
-    rc = extra && pic_hook_fire_run(s, &f, NULL, NULL, extra) == 0 ? 0 : -1;
+    rc = extra ? pic_hook_fire_run(s, &f, NULL, extra) : -1;
     free(extra);
-    if (rc == 0 && f.blocked) { /* the prompt is erased, and what was added for it */
-        for (size_t i = 0; i < f.n; i++) {
-            free(f.runs[i].context);
-            f.runs[i].context = NULL;
-        }
-    }
-    if (rc == 0) {
-        rc = record_alone(s, &f, 0);
-    }
-    if (rc == 0 && f.blocked) {
+    *first = f.first;
+    if (rc == 0 && pic_interrupted) {
+        (void)snprintf(s->err, sizeof s->err, "interrupted");
+        rc = 1;
+    } else if (rc == 0 && f.blocked) { /* the prompt is never admitted, so its context is never claimed */
         (void)snprintf(s->err, sizeof s->err, "prompt blocked by a UserPromptSubmit hook: %s", f.reason);
         rc = 1;
     }
@@ -875,8 +1050,9 @@ int pic_hooks_session_end(pic_store *s, const char *session, const char *reason)
         return 0;
     }
     fire_init(&f, "SessionEnd", session, 0, 0);
+    f.marker = 1;
     extra = sql_text(s, "SELECT json_object('reason', ?1)", reason, NULL, NULL, 0);
-    rc = extra && pic_hook_fire_run(s, &f, reason, NULL, extra) == 0 ? record_alone(s, &f, 1) : -1;
+    rc = extra ? pic_hook_fire_run(s, &f, NAMES(reason), extra) : -1;
     free(extra);
     pic_hook_fire_free(&f);
     return rc;
@@ -921,6 +1097,18 @@ int pic_hooks_end_owned(pic_store *s, const char *reason) {
 
 static const char *const cc_names[][2] = {{"bash", "Bash"}, {"read", "Read"}, {"edit", "Edit"}, {"write", "Write"},
                                           {"grep", "Grep"}, {"find", "Glob"},  {"ls", "LS"}};
+
+void pic_hooks_tool_names(const char *tool, const char *names[4]) {
+    size_t n = 0;
+    names[n++] = tool;
+    if ((names[n] = pic_hooks_cc_name(tool)) != NULL) {
+        n++;
+    }
+    if (is(tool, "edit")) { /* pic's edit takes several edits: Claude Code's MultiEdit too */
+        names[n++] = "MultiEdit";
+    }
+    names[n] = NULL;
+}
 
 const char *pic_hooks_cc_name(const char *tool) {
     for (size_t i = 0; i < sizeof cc_names / sizeof cc_names[0]; i++) {
@@ -1003,8 +1191,10 @@ int pic_hooks_post_tools(pic_store *s, int64_t submission) {
         if (rc == 0 && c->tool && c->input && c->call_id && c->result) {
             pic_hook_fire f;
             char *extra = pic_hooks_tool_extra(s, c->tool, c->input, c->call_id, c->result, c->is_error);
+            const char *names[4];
+            pic_hooks_tool_names(c->tool, names);
             fire_init(&f, "PostToolUse", session, submission, c->effect);
-            rc = extra && pic_hook_fire_run(s, &f, c->tool, pic_hooks_cc_name(c->tool), extra) == 0 ? record_alone(s, &f, 0) : -1;
+            rc = extra ? pic_hook_fire_run(s, &f, names, extra) : -1;
             free(extra);
             pic_hook_fire_free(&f);
         }
@@ -1036,7 +1226,8 @@ int pic_hooks_compact_start(pic_store *s, int64_t submission) {
     }
     session_of(s, submission, session);
     fire_init(&f, "SessionStart", session, submission, seq);
-    rc = pic_hook_fire_run(s, &f, "compact", NULL, "{\"source\":\"compact\"}") == 0 ? record_alone(s, &f, 1) : -1;
+    f.marker = 1;
+    rc = pic_hook_fire_run(s, &f, NAMES("compact"), "{\"source\":\"compact\"}");
     pic_hook_fire_free(&f);
     return rc;
 }
@@ -1071,8 +1262,9 @@ int pic_hooks_pre_compact(pic_store *s, int64_t submission, int64_t turn, const 
     }
     session_of(s, submission, session);
     fire_init(&f, "PreCompact", session, submission, turn);
+    f.marker = 1;
     fields = sql_text(s, "SELECT json_object('trigger', ?1, 'custom_instructions', coalesce(?2, ''))", trigger, instructions, NULL, 0);
-    rc = fields && pic_hook_fire_run(s, &f, trigger, NULL, fields) == 0 ? record_alone(s, &f, 1) : -1;
+    rc = fields ? pic_hook_fire_run(s, &f, NAMES(trigger), fields) : -1;
     free(fields);
     if (rc == 0) {
         for (size_t i = 0; i < f.n; i++) {
@@ -1099,9 +1291,11 @@ int pic_hooks_deliver(pic_store *s, int64_t submission) {
     int rc = 0, step;
     if (sqlite3_prepare_v2(s->db,
                            "SELECT id, event, context, CASE WHEN outcome = 'block' THEN reason END FROM pic_hook_run"
-                           " WHERE entry_seq IS NULL AND session_id = (SELECT session_id FROM pic_submission WHERE id = ?1)"
-                           " AND event IN ('SessionStart','UserPromptSubmit','PostToolUse')"
-                           " AND (context IS NOT NULL OR (event = 'PostToolUse' AND outcome = 'block')) ORDER BY id",
+                           " WHERE entry_seq IS NULL AND state = 'done'"
+                           " AND (context IS NOT NULL OR (event = 'PostToolUse' AND outcome = 'block'))"
+                           " AND (submission_id = ?1 AND event IN ('UserPromptSubmit','PostToolUse')"
+                           "   OR event = 'SessionStart' AND session_id = (SELECT session_id FROM pic_submission WHERE id = ?1))"
+                           " ORDER BY id",
                            -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }
@@ -1159,4 +1353,40 @@ int pic_hooks_deliver(pic_store *s, int64_t submission) {
     }
     free(rows);
     return rc;
+}
+
+int pic_hooks_claim(pic_store *s, int64_t first, int64_t submission, int64_t queued) {
+    sqlite3_stmt *q = NULL;
+    int ok;
+    if (first <= 0) {
+        return 0;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "UPDATE pic_hook_run SET submission_id = nullif(?2, 0), ref = ?3 WHERE event = 'UserPromptSubmit'"
+                           " AND id >= ?1 AND submission_id IS NULL AND ref = 0",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, first);
+    sqlite3_bind_int64(q, 2, submission);
+    sqlite3_bind_int64(q, 3, queued);
+    ok = sqlite3_step(q) == SQLITE_DONE;
+    sqlite3_finalize(q);
+    return ok ? 0 : sql_fail(s);
+}
+
+int pic_hooks_claim_queued(pic_store *s, int64_t queued, int64_t submission) {
+    sqlite3_stmt *q = NULL;
+    int ok;
+    if (sqlite3_prepare_v2(s->db,
+                           "UPDATE pic_hook_run SET submission_id = ?2 WHERE event = 'UserPromptSubmit' AND ref = ?1"
+                           " AND submission_id IS NULL",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, queued);
+    sqlite3_bind_int64(q, 2, submission);
+    ok = sqlite3_step(q) == SQLITE_DONE;
+    sqlite3_finalize(q);
+    return ok ? 0 : sql_fail(s);
 }

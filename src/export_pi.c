@@ -16,6 +16,11 @@
 #include "pic.h"
 #include "userdb.h"
 
+/* pic_export_pi_head is exporting: a running request's entries go too.
+ * Entries are only ever appended to a conversation's path, so a line
+ * written early is the line a later export would write. */
+static int through_head;
+
 /* ~/.pic/sessions/--<cwd with / \ : as ->--, as Pi derives its folders. */
 static int default_dir(const char *cwd, char *out, size_t cap) {
     const char *home = getenv("HOME");
@@ -118,12 +123,13 @@ static int file_state(pic_store *s, const char *path, int *exists, sqlite3_int64
 #define ISO(ms) "strftime('%Y-%m-%dT%H:%M:%fZ', " ms " / 1000.0, 'unixepoch')"
 #define USAGE_FIELD(a, b) "coalesce(json_extract(g.usage,'$." a "'), json_extract(g.usage,'$." b "'), 0)"
 
-/* The conversation's finished path entries after LAST, as Pi entries. */
+/* The conversation's finished path entries after LAST, as Pi entries; with
+ * ?3, every entry on its path (pic_export_pi_head). */
 static const char entries_sql[] =
     "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = ?1"
     " UNION ALL SELECT x.parent_seq FROM pic_entry x JOIN p ON x.seq = p.seq WHERE x.parent_seq IS NOT NULL),"
-    " cut(seq) AS (SELECT coalesce((SELECT min(x.seq) FROM pic_entry x JOIN pic_submission y ON y.id = x.submission_id"
-    "   WHERE y.status = 'admitted'), 9223372036854775807))"
+    " cut(seq) AS (SELECT CASE WHEN ?3 THEN 9223372036854775807 ELSE coalesce((SELECT min(x.seq) FROM pic_entry x"
+    "   JOIN pic_submission y ON y.id = x.submission_id WHERE y.status = 'admitted'), 9223372036854775807) END)"
     /* Hook context goes as instructions do: a custom message (pic.hook). */
     " SELECT e.seq, CASE iif(e.kind = 'hook', 'instructions', e.kind)"
     " WHEN 'user' THEN json_object('type','message','id',CAST(e.seq AS TEXT),'parentId',CAST(e.parent_seq AS TEXT),"
@@ -296,6 +302,7 @@ static int export_lines(pic_store *s, sink *k, const char *cwd, const char *id, 
     if (rc == 0) {
         sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
         sqlite3_bind_int64(q, 2, k->last);
+        sqlite3_bind_int(q, 3, through_head);
         while (rc == 0 && (step = sqlite3_step(q)) == SQLITE_ROW) {
             const char *line = (const char *)sqlite3_column_text(q, 1);
             char type[32] = "message";
@@ -460,5 +467,13 @@ int pic_export_pi(pic_store *s, const char *workspace, const char *dir, const ch
         rc = export_one(s, dir, cwd, id);
     }
     sqlite3_finalize(q);
+    return rc;
+}
+
+int pic_export_pi_head(pic_store *s, const char *workspace, const char *session) {
+    int rc;
+    through_head = 1;
+    rc = pic_export_pi(s, workspace, NULL, session);
+    through_head = 0;
     return rc;
 }

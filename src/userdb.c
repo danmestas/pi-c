@@ -141,6 +141,8 @@ static int migrate(sqlite3 *db) {
     return 0;
 }
 
+int pic_userdb_path(char *out, size_t cap) { return home_path("pic.sqlite", out, cap); }
+
 sqlite3 *pic_userdb(char *err, size_t errcap) {
     char path[PATH_MAX], dir[PATH_MAX];
     const char *home = getenv("HOME");

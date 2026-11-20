@@ -193,15 +193,21 @@ char *pic_tool_run(const char *workspace, const char *tool, const pic_tool_args 
 extern const char pic_tool_schemas[];
 
 /* Loop. */
-/* SESSION: NULL starts a new session, "new:ID" a new one with that id (hooks
- * have been given it), "latest" continues the most recent, else an id or
- * unique prefix. The session joined is copied to session_out. */
+/* SESSION: NULL starts a new session, "latest" continues the most recent,
+ * else an id or unique prefix. The session joined is copied to session_out. */
 int pic_submit(pic_store *s, const char *request_key, const char *content, const char *session, int *duplicate,
                char *session_out, size_t session_cap);
 /* pic_submit with images after the text (pic_image_prepare'd: inline types
  * within the limit), journaled in the same transaction as its entry. */
 int pic_submit_images(pic_store *s, const char *request_key, const char *content, const pic_image *images,
                       size_t nimages, const char *session, int *duplicate, char *session_out, size_t session_cap);
+/* pic_submit_images for a prompt hooks have seen: NEW_ID (with SESSION
+ * NULL) is the new conversation's id they were given, and the prompt's
+ * UserPromptSubmit runs from PROMPT_HOOKS on (0: none) become this request's
+ * in the admitting transaction (hooks.h). */
+int pic_submit_hooked(pic_store *s, const char *request_key, const char *content, const pic_image *images,
+                      size_t nimages, const char *session, const char *new_id, int64_t prompt_hooks, int *duplicate,
+                      char *session_out, size_t session_cap);
 /* A new session continuing from entry AT (0: the head) of session FROM. */
 int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t cap);
 int pic_sessions(pic_store *s, FILE *out);
@@ -218,6 +224,10 @@ int pic_export(pic_store *s, const char *workspace, sqlite3_int64 since, FILE *o
 /* Pi v3 session files (export_pi.c) for SESSION (NULL: every conversation),
  * appended in DIR (NULL: ~/.pic/sessions/--<workspace>--/). */
 int pic_export_pi(pic_store *s, const char *workspace, const char *dir, const char *session);
+/* pic_export_pi of SESSION to ~/.pic/pic.sqlite (and its file, with
+ * piSessionFiles=1) through its latest entry, a running request's included:
+ * what a hook reads (hooks.h). */
+int pic_export_pi_head(pic_store *s, const char *workspace, const char *session);
 /* SESSION as one self-contained HTML page (export_html.c). */
 int pic_export_html(pic_store *s, const char *session, FILE *out);
 /* The requests of SESSION's conversation tree as JSON lines (tree.c). */
@@ -280,6 +290,10 @@ int pic_recover(pic_store *s);
 int pic_queue_add(pic_store *s, const char *kind, const char *text);
 /* pic_queue_add with images (pic_image_prepare'd), journaled with it. */
 int pic_queue_add_images(pic_store *s, const char *kind, const char *text, const pic_image *images, size_t nimages);
+/* pic_queue_add_images for a message hooks have seen: its UserPromptSubmit
+ * runs from PROMPT_HOOKS on (0: none) go with it to the request that takes it. */
+int pic_queue_add_hooked(pic_store *s, const char *kind, const char *text, const pic_image *images, size_t nimages,
+                         int64_t prompt_hooks);
 /* Clears the running conversation's queue; what it held as Pi's
  * {"steering":[...],"followUp":[...]} (malloc'd) in *cleared. */
 int pic_queue_clear(pic_store *s, char **cleared);

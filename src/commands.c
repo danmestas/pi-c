@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include "commands.h"
+#include "hooks.h"
 #include "net.h"
 
 #define LINE_CAP (16u << 20) /* a longer line is answered with an error and dropped */
@@ -45,6 +46,30 @@ static void respond(const char *line, const char *command, int ok, const char *d
     sqlite3_finalize(q);
 }
 
+/* UserPromptSubmit for a steer or follow-up (with SessionStart first, when
+ * this process has not started the conversation): 0 to queue it, with the
+ * first run in *first; 1 when a hook rejects it, or on an error (s->err). */
+static int prompt_hooks(pic_store *s, const char *message, int64_t *first) {
+    sqlite3_stmt *q = NULL;
+    char session[64] = "";
+    *first = 0;
+    if (!s->hooks) {
+        return 0;
+    }
+    if (sqlite3_prepare_v2(s->db, "SELECT session_id FROM pic_submission WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, (sqlite3_int64)s->running);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            (void)snprintf(session, sizeof session, "%s", (const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    if (!session[0]) {
+        (void)snprintf(s->err, sizeof s->err, "no request is running");
+        return 1;
+    }
+    return pic_hooks_session_start(s, session, "resume") != 0 || pic_hooks_prompt(s, session, message, first) != 0;
+}
+
 /* steer or follow_up: journaled, then answered, then the queues reported.
  * Images that cannot go inline become notes after the text, as Pi's. */
 static void enqueue(const char *line, const char *type, const char *message) {
@@ -55,12 +80,15 @@ static void enqueue(const char *line, const char *type, const char *message) {
     pic_image *images = NULL;
     unsigned char *bytes = NULL;
     size_t n = 0;
+    int64_t first = 0;
     s->err[0] = '\0';
-    if (pic_images_from_json(s->db, line, "$.images", 1, &images, &n, &bytes, &error) != 0) {
+    if (prompt_hooks(s, message, &first) != 0) {
+        respond(line, type, 0, NULL, s->err);
+    } else if (pic_images_from_json(s->db, line, "$.images", 1, &images, &n, &bytes, &error) != 0) {
         respond(line, type, 0, NULL, error);
     } else if (!(text = pic_image_prepare(expanded ? expanded : message, images, &n, why, sizeof why))) {
         respond(line, type, 0, NULL, why);
-    } else if (pic_queue_add_images(s, type, text, images, n) != 0) {
+    } else if (pic_queue_add_hooked(s, type, text, images, n, first) != 0) {
         respond(line, type, 0, NULL, s->err);
     } else {
         respond(line, type, 1, "{\"disposition\":\"queued\"}", NULL);

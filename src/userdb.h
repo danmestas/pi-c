@@ -13,6 +13,8 @@
  * done; sqlar functions registered), or NULL with err when there is no
  * home directory or the database cannot be opened. */
 sqlite3 *pic_userdb(char *err, size_t errcap);
+/* The path pic_userdb opens (~/.pic/pic.sqlite): 0, or -1 without a home. */
+int pic_userdb_path(char *out, size_t cap);
 void pic_userdb_close(void);
 
 /* A setting's value (malloc'd), or NULL when unset. */

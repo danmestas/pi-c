@@ -6,10 +6,14 @@
  *     "hooks": [{"type": "command", "command": "ctx gate", "timeout": 5}]}]}}
  * Events: SessionStart, UserPromptSubmit, PreToolUse, PostToolUse,
  * PreCompact, Stop, SessionEnd. A command gets the event's JSON on stdin and
- * runs with /bin/sh -c in the workspace, PIC_HOOK=1 in its environment, in
- * its own process group, killed at its timeout (seconds, default 10, at most
- * 60). A hook that fails in any other way than its event's blocking exit 2
- * is ignored for the run and recorded (pic_hook_run; pic dump lists them). */
+ * runs with /bin/sh -c in the workspace, pic's environment plus PIC_HOOK=1,
+ * in its own process group, which a watchdog kills at its timeout (seconds,
+ * default 10, at most 60), on Ctrl-C, or when pic dies. Each run is
+ * journaled as started before the command runs and done after (pic_hook_run;
+ * pic dump lists them); one a crash interrupted is never run again, and its
+ * event's safe default applies (a PreToolUse call does not run). A hook that
+ * fails in any other way than its event's blocking exit 2 is ignored for the
+ * run and recorded. */
 #ifndef PIC_HOOKS_H
 #define PIC_HOOKS_H
 
@@ -19,13 +23,16 @@
 struct pic_store;
 typedef struct pic_hooks pic_hooks;
 
-/* The configured hooks, or NULL when no file configures any. JOURNAL is
- * the transcript_path hooks are given. OWNER, when not NULL, is the token of
+/* The configured hooks, or NULL when no file configures any. A hook's
+ * transcript_path is ~/.pic/pic.sqlite (pic_userdb_path), whose
+ * picu_pi_session_line rows hold the conversation as Pi lines, written
+ * through its latest entry before every firing; the journal itself is
+ * locked while pic runs. OWNER, when not NULL, is the token of
  * a parent process that owns the conversation's lifecycle (the terminal
  * interface, through PIC_HOOK_OWNER): this process fires SessionStart only
  * once per conversation for it and never SessionEnd. A file that does not
  * parse is skipped with a warning on WARN. */
-pic_hooks *pic_hooks_load(const char *workspace, const char *journal, const char *owner, FILE *warn);
+pic_hooks *pic_hooks_load(const char *workspace, const char *owner, FILE *warn);
 void pic_hooks_free(pic_hooks *h);
 /* pic hooks: one line per configured command (event, matcher, timeout,
  * command, file), tab-separated. */
@@ -37,13 +44,14 @@ int pic_hooks_owned(const pic_hooks *h);
 
 /* One command's run: how it ended and what it said. */
 typedef struct {
-    char *command;      /* NULL in a marker (no hook matched) */
+    char *command;
     int exited, code;   /* exited: the command exited with code */
     long ms;
     char *error;        /* why it was ignored, or NULL */
     const char *outcome; /* "allow", "ask", "deny", "block" or NULL */
     char *reason;       /* a deny's or block's reason */
     char *context;      /* additionalContext (or plain stdout where it counts) */
+    int interrupted;    /* cut off by Ctrl-C: journaled as interrupted */
 } pic_hook_run;
 
 /* A firing: every matching command of one event, run in order. */
@@ -53,27 +61,39 @@ typedef struct {
     int64_t submission, ref;
     pic_hook_run *runs;
     size_t n;
+    int marker;   /* journal a row even when no hook matched */
     int blocked;  /* a deny (PreToolUse) or block (UserPromptSubmit, PostToolUse, Stop) */
     char *reason; /* the reasons, one per line */
+    int64_t first; /* the firing's first pic_hook_run row (0: none) */
 } pic_hook_fire;
 
-/* Runs EVENT's hooks whose matcher takes NAME or ALT (either may be NULL;
- * events without a matcher take every hook) with the common fields and the
- * members of EXTRA (a JSON object) on stdin. Nothing is journaled. 0, or -1
- * when out of memory (s->err). */
-int pic_hook_fire_run(struct pic_store *s, pic_hook_fire *f, const char *name, const char *alt, const char *extra);
-/* Inside a transaction: journals F's runs, or a marker row when MARKER and
- * none ran; ENTRY (0: none) is the hook entry their output became. */
-int pic_hook_fire_record(struct pic_store *s, const pic_hook_fire *f, int marker, int64_t entry);
+/* Runs EVENT's hooks whose matcher takes one of NAMES (NULL-terminated; NULL
+ * for events without a matcher, which take every hook) with the common
+ * fields and the members of EXTRA (a JSON object) on stdin, each journaled
+ * in transactions of its own: never call it inside one. 0, or -1 on a store
+ * error (s->err). */
+int pic_hook_fire_run(struct pic_store *s, pic_hook_fire *f, const char *const *names, const char *extra);
 void pic_hook_fire_free(pic_hook_fire *f);
+/* The names a matcher may give TOOL by: pic's, then Claude Code's (Edit
+ * also as MultiEdit), NULL-terminated. */
+void pic_hooks_tool_names(const char *tool, const char *names[4]);
 
 /* The firings pic makes, each journaled in its own transaction. 0, or -1 on
  * a store error (s->err). */
 /* SessionStart for SESSION (source "startup" or "resume"), once per
  * conversation and owner. */
 int pic_hooks_session_start(struct pic_store *s, const char *session, const char *source);
-/* UserPromptSubmit: 1 when a hook rejects the prompt (s->err says why). */
-int pic_hooks_prompt(struct pic_store *s, const char *session, const char *prompt);
+/* UserPromptSubmit: 1 when a hook rejects the prompt (s->err says why).
+ * *first is the firing's first row: the admission that takes the prompt
+ * claims its context (pic_hooks_claim); unclaimed, it is never sent. */
+int pic_hooks_prompt(struct pic_store *s, const char *session, const char *prompt, int64_t *first);
+/* Inside a transaction: the unclaimed UserPromptSubmit runs from FIRST on
+ * become SUBMISSION's, or (SUBMISSION 0) queued message QUEUED's, whose
+ * delivery hands them on (pic_hooks_claim_queued). */
+int pic_hooks_claim(struct pic_store *s, int64_t first, int64_t submission, int64_t queued);
+/* Inside a transaction: queued message QUEUED, delivered into SUBMISSION,
+ * brings its UserPromptSubmit context. */
+int pic_hooks_claim_queued(struct pic_store *s, int64_t queued, int64_t submission);
 /* SessionEnd for SESSION, when this owner started it and has not ended it. */
 int pic_hooks_session_end(struct pic_store *s, const char *session, const char *reason);
 /* SessionEnd for every conversation this owner started and has not ended. */

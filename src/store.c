@@ -129,13 +129,17 @@ static const char schema_sql[] =
     "  CHECK((entry_seq IS NULL) != (queued_id IS NULL)),"
     "  UNIQUE(entry_seq, ordinal),"
     "  UNIQUE(queued_id, ordinal));"
-    /* One row per hook command run (hooks.h), with what it decided; a row
-     * with no command marks a firing where none matched. ref is what it ran
-     * for: the effect (PreToolUse, PostToolUse), the reply entry (Stop), the
-     * compaction entry (SessionStart after one) or the turn (PreCompact).
-     * owner is the pic process (or terminal) whose conversation it is. A
-     * SessionStart, UserPromptSubmit or PostToolUse context (or PostToolUse
-     * feedback) is pending until it becomes the hook entry entry_seq. */
+    /* One row per hook command run (hooks.h), journaled as started before
+     * the command runs and done after, as an unsafe effect is: a run a crash
+     * interrupted is never run again, and its event's safe default applies.
+     * A row with no command marks a firing where none matched. ref is what
+     * it ran for: the effect (PreToolUse, PostToolUse), the reply entry
+     * (Stop), the compaction entry (SessionStart after one), the turn
+     * (PreCompact) or the queued message (UserPromptSubmit for a steer or
+     * follow-up). owner is the pic process (or terminal) whose conversation
+     * it is. A UserPromptSubmit context belongs to the request its prompt
+     * became (submission_id; none while it is not admitted); context and
+     * PostToolUse feedback are pending until they become hook entry entry_seq. */
     "CREATE TABLE IF NOT EXISTS pic_hook_run("
     "  id INTEGER PRIMARY KEY,"
     "  event TEXT NOT NULL,"
@@ -151,7 +155,8 @@ static const char schema_sql[] =
     "  reason TEXT,"
     "  context TEXT,"
     "  entry_seq INTEGER,"
-    "  created_ms INTEGER NOT NULL);";
+    "  created_ms INTEGER NOT NULL,"
+    "  state TEXT NOT NULL DEFAULT 'done' CHECK(state IN ('started','done','interrupted')));";
 
 /* Links every new entry into its conversation: its parent is the session's
  * head, and the head moves to it. Run inside the inserting transaction, so
@@ -639,6 +644,7 @@ static const struct {
      " OR NOT ((width > 0 AND height > 0) OR (data IS NULL AND width = 0 AND height = 0))"},
     {"hook entry without the hook run it came from",
      "SELECT count(*) FROM pic_entry e WHERE e.kind='hook' AND NOT EXISTS (SELECT 1 FROM pic_hook_run r WHERE r.entry_seq=e.seq)"},
+    {"hook run left started", "SELECT count(*) FROM pic_hook_run WHERE state='started'"},
     {"hook run naming a missing hook entry",
      "SELECT count(*) FROM pic_hook_run r WHERE r.entry_seq IS NOT NULL AND NOT EXISTS"
      " (SELECT 1 FROM pic_entry e WHERE e.seq=r.entry_seq AND e.kind='hook')"},

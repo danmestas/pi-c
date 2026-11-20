@@ -86,12 +86,18 @@ exit2:*) printf '%s\n' "${b#exit2:}" >&2; exit 2 ;;
 block:*) printf '{"decision":"block","reason":"%s"}\n' "${b#block:}" ;;
 blockonce:*) grep -q '"stop_hook_active":true' "$d/log/$ev.$n.json" || { printf '{"decision":"block","reason":"%s"}\n' "${b#blockonce:}"; } ;;
 sleep) sleep 31.25; touch "$d/slept" ;;
+hold) touch "$d/holding"; sleep 7.123; touch "$d/survived" ;;
+readdb) tp=$(sed 's/.*"transcript_path":"\([^"]*\)".*/\1/' "$d/log/$ev.$n.json")
+    sid=$(sed 's/.*"session_id":"\([^"]*\)".*/\1/' "$d/log/$ev.$n.json")
+    sqlite3 "$tp" "SELECT CAST(sqlar_uncompress(line, sz) AS TEXT) FROM picu_pi_session_line WHERE conversation = '$sid' ORDER BY seq DESC LIMIT 1" > "$d/lastline.$ev" 2>&1 ;;
+blockon:*) w=${b#blockon:}; if grep -q "$w" "$d/log/$ev.$n.json"; then echo "no $w here" >&2; exit 2; fi
+    printf '{"hookSpecificOutput":{"hookEventName":"%s","additionalContext":"ups-q"}}\n' "$ev" ;;
 badjson) printf '{"hookSpecificOutput": nope\n' ;;
 esac
 exit 0
 SH
 behave() { mkdir -p "$T/h/behave"; printf '%s\n' "$2" > "$T/h/behave/$1"; }
-calm() { rm -rf "$T/h/behave" "$T/h/log" "$T/h/order" "$T/h/slept"; }
+calm() { rm -rf "$T/h/behave" "$T/h/log" "$T/h/order" "$T/h/slept" "$T/h/holding" "$T/h/survived"; }
 hooklog() { printf '%s/h/log/%s.%s.json' "$T" "$1" "${2:-1}"; }
 fired() { ls "$T/h/log" 2>/dev/null | grep -c "^$1\..*\.json\$" || :; }
 has() { grep -q -- "$2" "$1" || fail "$1 lacks $2: $(cat "$1")"; }
@@ -127,7 +133,7 @@ for ev in SessionStart UserPromptSubmit PreToolUse PostToolUse Stop SessionEnd; 
     has "$f" "\"session_id\":\"$sid\""
     has "$f" '"harness":"pic"'
     has "$f" "\"cwd\":\"$REAL_WS\""
-    has "$f" "\"transcript_path\":\"$DB\""
+    has "$f" "\"transcript_path\":\"$HOME/.pic/pic.sqlite\""
     [ "$(cat "$T/h/log/$ev.1.env")" = "1|$REAL_WS" ] || fail "$ev: env/cwd $(cat "$T/h/log/$ev.1.env")"
 done
 has "$(hooklog SessionStart)" '"source":"startup"'
@@ -145,6 +151,18 @@ pic dump > "$T/dump"
 grep -q '^hook [0-9]* PreToolUse.* exit=0 ' "$T/dump" || fail "dump: $(grep '^hook ' "$T/dump")"
 pic check > /dev/null || fail "check"
 printf 'PASS: each event fires in order with session_id, cwd, transcript_path, harness, PIC_HOOK and the file_path alias\n'
+
+# transcript_path is ~/.pic/pic.sqlite: from inside a hook, the
+# conversation's Pi lines are there through its latest entry, unlocked.
+calm
+behave Stop readdb
+behave SessionEnd readdb
+serve "$text"
+pic ask 'read me back' > /dev/null 2> "$T/err" || fail "ask: $(cat "$T/err")"
+has "$T/h/lastline.Stop" '"role":"assistant".*Hello'
+has "$T/h/lastline.SessionEnd" '"role":"assistant".*Hello'
+grep -q 'locked' "$T/h/lastline.Stop" && fail "the user database was locked during the hook"
+printf 'PASS: a Stop or SessionEnd hook reads the conversation through its last reply from transcript_path (~/.pic/pic.sqlite)\n'
 
 # ---- additionalContext reaches the requests, and a replay sends it again --
 calm
@@ -198,6 +216,52 @@ grep -q 'json block' "$T/err" || fail "JSON block: stderr $(cat "$T/err")"
 printf 'PASS: UserPromptSubmit exit 2 or decision block rejects the prompt, shown to the user, nothing journaled\n'
 
 calm
+behave UserPromptSubmit plain:leaked-context
+serve "$text"
+pic ask 'first' > /dev/null 2>&1 || fail "ask first"
+sid=$(pic sessions | awk 'NR == 1 {print $1}')
+pic submit k-busy 'queued work' --session "$sid" > /dev/null || fail "submit"
+[ "$(fired UserPromptSubmit)" = 2 ] || fail "pic submit did not fire UserPromptSubmit"
+if pic ask --session "$sid" 'rejected prompt' > /dev/null 2> "$T/err"; then fail "ask on a busy conversation succeeded"; fi
+grep -q 'still working' "$T/err" || fail "busy: $(cat "$T/err")"
+[ "$(fired UserPromptSubmit)" = 2 ] || fail "busy: hooks ran for a prompt that could not be admitted"
+pic run > /dev/null 2>&1 || fail "run the queued work"
+[ "$(grep -o 'leaked-context' "$T/log/2.req" | wc -l | tr -d ' ')" = 2 ] ||
+    fail "busy: the second request carries other context: $(grep -o 'leaked-context' "$T/log/2.req" | wc -l)"
+grep -q 'rejected prompt' "$T"/log/*.req && fail "busy: the rejected prompt reached the model"
+for bad in 'new:abc' 'new:' "new:$(printf '%0100d' 0)"; do
+    if pic ask --session "$bad" 'x' > /dev/null 2> "$T/err"; then fail "--session $bad accepted"; fi
+    if pic submit "k-$bad" 'x' --session "$bad" > /dev/null 2>&1; then fail "submit --session $bad accepted"; fi
+done
+pic check > /dev/null || fail "check after new: sessions"
+printf 'PASS: pic submit fires the prompt hooks; a prompt to a busy conversation runs none and leaks nothing; new: is no session name\n'
+
+calm
+behave UserPromptSubmit blockon:forbidden
+serve "sse:$S/bash_hold.sse" "$text" "$text"
+rm -f "$WS/started" "$WS/release" "$T/in"
+mkfifo "$T/in"
+"$PIC" --db "$DB" --workspace "$WS" --model fake/m --json --commands ask 'hold on' < "$T/in" > "$T/ev" 2> "$T/everr" &
+rpid=$!
+exec 3> "$T/in"
+i=0; while [ ! -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "rpc: never started"; sleep 0.05; done
+printf '%s\n' '{"id":"f1","type":"follow_up","message":"then this"}' '{"id":"s1","type":"steer","message":"forbidden steer"}' >&3
+i=0; until grep -q '"id":"s1"' "$T/ev"; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "rpc: no answer to the steer"; sleep 0.05; done
+grep -q '"id":"f1","type":"response","command":"follow_up","success":true' "$T/ev" || fail "rpc: follow_up: $(grep f1 "$T/ev")"
+grep -q '"id":"s1","type":"response","command":"steer","success":false,"error":"prompt blocked by a UserPromptSubmit hook: no forbidden here"' "$T/ev" ||
+    fail "rpc: blocked steer: $(grep s1 "$T/ev")"
+touch "$WS/release"
+exec 3>&-
+wait "$rpid" || fail "rpc: $(cat "$T/everr")"
+f=$(grep -l 'then this' "$T"/log/*.req | head -1)
+[ -n "$f" ] || fail "rpc: the follow-up never reached the model"
+has "$f" 'then this.*UserPromptSubmit hook additional context: ups-q'
+grep -q 'forbidden steer' "$T"/log/*.req && fail "rpc: the blocked steer reached the model"
+has "$(hooklog UserPromptSubmit 2)" '"prompt":"then this"'
+pic check > /dev/null || fail "check"
+printf 'PASS: steer and follow_up fire UserPromptSubmit on arrival; a block rejects the command; context goes with the message\n'
+
+calm
 behave PostToolUse 'exit2:post says no'
 behave SessionStart 'exit2:ignored'
 serve "sse:$T/read.sse" "$text"
@@ -249,6 +313,40 @@ grep -q '^hook .* Stop .*exit=127' "$T/dump" || fail "missing command not record
 pic dump | grep -q "^submission .* answered | go" || fail "a failed hook failed the run"
 printf 'PASS: a timeout (process group killed), bad JSON and a missing command are ignored and recorded\n'
 
+# A hook dies with pic (kill -9) and recovery does not run it again; Ctrl-C
+# ends a running hook at once and cancels the request.
+calm
+printf '{"hooks": {"Stop": [{"hooks": [%s]}]}}\n' "$(hk Stop ',"timeout":30')" > "$HOME/.pic/hooks.json"
+behave Stop hold
+serve "$text"
+"$PIC" --db "$DB" --workspace "$WS" --model fake/m ask 'die' > /dev/null 2>&1 &
+p=$!
+i=0; while [ ! -e "$T/h/holding" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "die: hook never started"; sleep 0.05; done
+kill -9 "$p"
+wait "$p" 2>/dev/null || :
+sleep 1
+pgrep -f 'sleep 7.123' > /dev/null && fail "die: the hook outlived pic"
+pic run > /dev/null 2>&1 || fail "die: recovery"
+[ "$(fired Stop)" = 1 ] || fail "die: Stop ran again on recovery"
+pic dump | grep -q '^hook .* Stop .*interrupted' || fail "die: the run is not marked interrupted: $(pic dump | grep '^hook ' | tail -2)"
+pic dump | grep -q "^submission .* answered | die" || fail "die: not answered"
+pic check > /dev/null || fail "check"
+calm
+behave Stop hold
+"$PIC" --db "$DB" --workspace "$WS" --model fake/m ask 'interrupt' > /dev/null 2>&1 &
+p=$!
+i=0; while [ ! -e "$T/h/holding" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "ctrl-c: hook never started"; sleep 0.05; done
+start=$(date +%s)
+kill -INT "$p"
+wait "$p" 2>/dev/null || :
+[ $(( $(date +%s) - start )) -lt 4 ] || fail "ctrl-c: pic waited for the hook"
+sleep 0.5
+pgrep -f 'sleep 7.123' > /dev/null && fail "ctrl-c: the hook kept running"
+pic dump | grep -q "^submission .* failed | interrupt error=cancelled" || fail "ctrl-c: $(pic dump | grep '^submission' | tail -1)"
+pic check > /dev/null || fail "check"
+write_hooks
+printf 'PASS: a hook dies with pic and is not run again on recovery; Ctrl-C ends it at once\n'
+
 # ---- async hooks do not hold the run --------------------------------------
 calm
 cat > "$HOME/.pic/hooks.json" <<EOF
@@ -286,7 +384,14 @@ pic ask 'find' > /dev/null 2> "$T/err" || fail "ask: $(cat "$T/err")"
 [ "$(fired PreGlob)" = 1 ] || fail "Glob did not match find"
 has "$(hooklog PreGlob)" '"tool_name":"Glob"'
 [ "$(fired PreToolUse)" = 0 ] || fail "Bash|Read matched find"
-printf 'PASS: matchers take Claude Code names (Glob for find) as well as pic names\n'
+printf '{"hooks": {"PreToolUse": [{"matcher": "MultiEdit", "hooks": [%s]}]}}\n' "$(hk PreMulti)" > "$HOME/.pic/hooks.json"
+tool_sse "$T/edit.sse" edit edit '{\"path\": \"notes.txt\", \"edits\": [{\"oldText\": \"the\", \"newText\": \"our\"}]}'
+serve "sse:$T/edit.sse" "$text"
+pic ask 'edit' > /dev/null 2> "$T/err" || fail "ask: $(cat "$T/err")"
+[ "$(fired PreMulti)" = 1 ] || fail "MultiEdit did not match edit"
+has "$(hooklog PreMulti)" '"tool_name":"Edit"'
+write_hooks
+printf 'PASS: matchers take Claude Code names (Glob for find, Edit or MultiEdit for edit) as well as pic names\n'
 
 # ---- the session lifecycle: chat, and a parent that owns it ----------------
 calm
@@ -296,16 +401,16 @@ printf 'one\ntwo\n' | pic chat > /dev/null 2> "$T/err" || fail "chat: $(cat "$T/
     fail "chat: SessionStart $(fired SessionStart) UserPromptSubmit $(fired UserPromptSubmit) SessionEnd $(fired SessionEnd)"
 has "$(hooklog SessionEnd)" '"reason":"prompt_input_exit"'
 calm
-PIC_HOOK_OWNER=tui-test pic --json ask 'first' > /dev/null 2>&1 || fail "owned ask 1"
+PIC_HOOK_OWNER=tui-test "$PIC" --db "$DB" --workspace "$WS" --model fake/m --json ask 'first' > /dev/null 2>&1 || fail "owned ask 1"
 sid=$(pic sessions | awk 'NR == 1 {print $1}')
-PIC_HOOK_OWNER=tui-test pic --json ask --session "$sid" 'second' > /dev/null 2>&1 || fail "owned ask 2"
+PIC_HOOK_OWNER=tui-test "$PIC" --db "$DB" --workspace "$WS" --model fake/m --json ask --session "$sid" 'second' > /dev/null 2>&1 || fail "owned ask 2"
 [ "$(fired SessionStart)$(fired SessionEnd)" = 10 ] || fail "owned: SessionStart $(fired SessionStart) SessionEnd $(fired SessionEnd)"
-PIC_HOOK_OWNER=tui-test pic hooks end prompt_input_exit || fail "hooks end"
+PIC_HOOK_OWNER=tui-test "$PIC" --db "$DB" --workspace "$WS" --model fake/m hooks end prompt_input_exit || fail "hooks end"
 [ "$(fired SessionEnd)" = 1 ] || fail "hooks end: SessionEnd $(fired SessionEnd)"
 has "$(hooklog SessionEnd)" "\"session_id\":\"$sid\""
-PIC_HOOK_OWNER=tui-test pic hooks end prompt_input_exit || fail "hooks end again"
+PIC_HOOK_OWNER=tui-test "$PIC" --db "$DB" --workspace "$WS" --model fake/m hooks end prompt_input_exit || fail "hooks end again"
 [ "$(fired SessionEnd)" = 1 ] || fail "hooks end ran twice"
-PIC_HOOK_OWNER=tui-test pic --json ask --session "$sid" 'back again' > /dev/null 2>&1 || fail "owned ask 3"
+PIC_HOOK_OWNER=tui-test "$PIC" --db "$DB" --workspace "$WS" --model fake/m --json ask --session "$sid" 'back again' > /dev/null 2>&1 || fail "owned ask 3"
 [ "$(fired SessionStart)" = 2 ] || fail "a conversation ended and resumed did not start again"
 has "$(hooklog SessionStart 2)" '"source":"resume"'
 pic hooks > "$T/list"
@@ -360,6 +465,49 @@ if [ "$FAULTS" = yes ]; then
     crash_case allow-decided after-hook-decision '' 1 1
     crash_case deny-decided after-hook-decision 'deny:nope' 1 0
     "$PIC" --db "$T/cj" --workspace "$WS" dump | grep -q '^effect 1 .* skipped .*| nope$' || fail "deny-decided: effect not skipped with the reason"
-    crash_case undecided after-hook-run '' 2 1
-    printf 'PASS: a crash after a PreToolUse decision neither re-runs the hook nor runs a denied tool; before it, the hook runs again\n'
+    crash_case undecided after-hook-run '' 1 0
+    "$PIC" --db "$T/cj" --workspace "$WS" dump | grep -q '^effect 1 .* skipped .*| error: a PreToolUse hook was interrupted' ||
+        fail "undecided: $("$PIC" --db "$T/cj" --workspace "$WS" dump | grep '^effect')"
+    printf 'PASS: a crash around a PreToolUse decision never runs its hook again, nor a denied or undecided call\n'
+
+    # one_hook EVENT: only that event's hook configured.
+    one_hook() { printf '{"hooks": {"%s": [{"hooks": [%s]}]}}\n' "$1" "$(hk "$1")" > "$HOME/.pic/hooks.json"; }
+    for ev in Stop PostToolUse; do
+        calm
+        one_hook $ev
+        if [ $ev = Stop ]; then behave Stop 'block:go on'; else behave PostToolUse ctx:post-crash; fi
+        rm -f "$WS/ran" "$WS/ledger" "$T/cj" "$T/cj-wal" "$T/cj-shm"
+        "$PIC" --db "$T/cj" --workspace "$WS" submit job 'go' > /dev/null
+        if PIC_CRASH_AT=after-hook-run:1 "$PIC" --db "$T/cj" --workspace "$WS" run --script "$T/crash.script" > /dev/null 2>&1; then
+            fail "$ev: no crash"
+        fi
+        "$PIC" --db "$T/cj" --workspace "$WS" run --script "$T/crash.script" > /dev/null 2>&1 || fail "$ev: recovery run"
+        [ "$(fired $ev)" = 1 ] || fail "$ev: ran $(fired $ev) times"
+        "$PIC" --db "$T/cj" --workspace "$WS" dump > "$T/cdump"
+        grep -q "^hook .* $ev .*interrupted" "$T/cdump" || fail "$ev: not interrupted: $(grep '^hook' "$T/cdump")"
+        grep -q '^submission .* answered' "$T/cdump" || fail "$ev: not answered: $(grep '^submission' "$T/cdump")"
+        grep -q 'post-crash\|Stop hook feedback' "$T/cdump" && fail "$ev: an interrupted run's output was used"
+        "$PIC" --db "$T/cj" --workspace "$WS" check > /dev/null || fail "$ev: check"
+    done
+    calm
+    one_hook PreCompact
+    behave PreCompact ctx:compact-crash
+    {
+        printf 'tool bash head -c 40000 /dev/zero | tr "\\0" x\n'
+        printf 'tool bash head -c 40000 /dev/zero | tr "\\0" y\n'
+        printf 'text done\n'
+    } > "$T/split.script"
+    rm -f "$T/cj" "$T/cj-wal" "$T/cj-shm"
+    "$PIC" --db "$T/cj" --workspace "$WS" submit job 'go' > /dev/null
+    if PIC_CRASH_AT=after-hook-run:1 "$PIC" --db "$T/cj" --workspace "$WS" --context-window 30000 run --script "$T/split.script" > /dev/null 2>&1; then
+        fail "PreCompact: no crash"
+    fi
+    "$PIC" --db "$T/cj" --workspace "$WS" --context-window 30000 run --script "$T/split.script" > /dev/null 2>&1 || fail "PreCompact: recovery"
+    [ "$(fired PreCompact)" = 1 ] || fail "PreCompact ran $(fired PreCompact) times"
+    "$PIC" --db "$T/cj" --workspace "$WS" dump > "$T/cdump"
+    grep -q '^entry .* compaction ' "$T/cdump" || fail "PreCompact: no compaction after recovery"
+    grep -q '^hook .* PreCompact .*interrupted' "$T/cdump" || fail "PreCompact: not interrupted"
+    grep -q 'compact-crash' "$T/cdump" && fail "PreCompact: an interrupted run's context was used"
+    "$PIC" --db "$T/cj" --workspace "$WS" check > /dev/null || fail "PreCompact: check"
+    printf 'PASS: a crash during a Stop, PostToolUse or PreCompact hook leaves it interrupted, never run again or used\n'
 fi
