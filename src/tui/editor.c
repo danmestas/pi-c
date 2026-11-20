@@ -469,6 +469,22 @@ static void snapshot(tui_editor *e)
     e->undo[e->nundo++].cur = e->cur;
 }
 
+void tui_editor_replace(tui_editor *e, size_t from, size_t to, const char *text, size_t cursor_off)
+{
+    size_t n = strlen(text);
+    if (to > e->len)
+        to = e->len;
+    if (from > to)
+        return;
+    snapshot(e);
+    del(e, from, to);
+    if (ins(e, from, text, n) != 0)
+        n = 0;
+    e->cur = from + (cursor_off < n ? cursor_off : n);
+    e->last = ACT_NONE;
+    e->want_col = -1;
+}
+
 static void undo(tui_editor *e)
 {
     if (e->nundo == 0)

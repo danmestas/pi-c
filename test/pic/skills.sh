@@ -75,3 +75,37 @@ pic ask '/skill:alpha later' > /dev/null 2>&1 || fail "ask vanished"
 has 6 '/skill:alpha later'
 lacks 6 '<name>alpha</name>'
 printf 'PASS: a vanished skill is skipped, and its command passes through\n'
+
+# Ignore files, as Pi: .gitignore/.ignore/.fdignore in the skills folder (and
+# nested ones) hide skill folders; negation brings one back.
+mkdir -p "$T/store/hidden" "$T/store/shown" "$T/store/loud"
+printf -- '---\ndescription: Hidden\n---\nx\n' > "$T/store/hidden/SKILL.md"
+printf -- '---\ndescription: Shown\n---\nx\n' > "$T/store/shown/SKILL.md"
+printf -- '---\ndescription: Loud\n---\nx\n' > "$T/store/loud/SKILL.md"
+ln -s "$T/store/hidden" "$HOME/.pic/skills/hidden"
+ln -s "$T/store/shown" "$HOME/.pic/skills/shown"
+ln -s "$T/store/loud" "$HOME/.pic/skills/loud"
+printf '# a comment\nhid*/\nloud\n!loud\n' > "$HOME/.pic/skills/.gitignore"
+pic skills > "$T/list" 2>&1 || fail "skills with ignore"
+! grep -q '^hidden' "$T/list" || fail "an ignored skill is listed: $(cat "$T/list")"
+grep -q '^shown	' "$T/list" || fail "a skill not ignored is missing"
+grep -q '^loud	' "$T/list" || fail "a negated skill is missing"
+printf 'PASS: an ignored skill folder is not listed, negation restores one\n'
+
+# Fossil/zit ignore files: .zitignore (gitignore dialect), .fslignore (Fossil globs, relative to
+# its folder) and the root's .fossil-settings/ignore-glob.
+for n in zitgone fslgone settgone; do
+    mkdir -p "$T/store/$n"
+    printf -- '---\ndescription: Gone\n---\nx\n' > "$T/store/$n/SKILL.md"
+    ln -s "$T/store/$n" "$HOME/.pic/skills/$n"
+done
+printf 'zitgone/\n' > "$HOME/.pic/skills/.zitignore"
+printf 'x, "fslgone"\n' > "$HOME/.pic/skills/.fslignore"
+mkdir -p "$HOME/.pic/skills/.fossil-settings"
+printf 'settgone\n' > "$HOME/.pic/skills/.fossil-settings/ignore-glob"
+pic skills > "$T/list" 2>&1 || fail "skills with fossil ignore"
+for n in zitgone fslgone settgone; do
+    ! grep -q "^$n" "$T/list" || fail "$n is listed despite its ignore file: $(cat "$T/list")"
+done
+grep -q '^shown	' "$T/list" || fail "a skill not ignored went missing"
+printf 'PASS: .zitignore, .fslignore and the ignore-glob setting hide skill folders\n'
