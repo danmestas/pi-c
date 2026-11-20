@@ -1,7 +1,8 @@
-Amalgamations from libfossil check-in b176dffe8c (branch `sql-ext-int`, full hash
-in CHECKIN of the source build), with the SQLite 3.55.0 they are built against.
-Vendored 2026-11-20 (suit vendored the earlier a88df0d594). Replace these files to
-update; do not edit them. libfossil is BSD-2-Clause (see LICENSE); SQLite is public
+Amalgamations from libfossil check-in b176dffe8c (full hash b176dffe8cfe36843b87d961a7afb7115c17f9271ccdcdef8efe42685ff5ac6f), with the SQLite
+3.55.0 (7b0be56e725023da0bb065c89175949b4aba32e768e2a8d5ceaa006371aa8a51) they are built against and its shell.c from the same check-in.
+Vendored 2026-11-20 (suit vendored the earlier a88df0d594). Update them only with
+`sh tools/vendor-libfossil.sh [CUT_DIR]` (each new libfossil cut, then the suite and Fil-C);
+do not edit them. libfossil is BSD-2-Clause (see LICENSE); SQLite is public
 domain.
 
 sql-ext-int merges onto trunk (through 7408b4185c): cowoco, onefile, backlinks,
