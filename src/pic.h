@@ -83,6 +83,9 @@ typedef struct pic_provider {
     int (*summarize)(struct pic_provider *p, pic_store *s, const char *system, const char *user, char **text,
                      char **usage, int *retryable, char *err, size_t errcap);
     void (*free)(struct pic_provider *p);
+    /* The input tokens of the submission's next request, by the provider's
+     * own counter; NULL where the API has none. */
+    int (*count)(struct pic_provider *p, pic_store *s, int64_t submission, long *tokens, char *err, size_t errcap);
     void *state;
     long context_window; /* tokens; 0 means never compact automatically */
     long cache_seconds;  /* how long the prompt cache outlives a request (cacheRetention); 0: none */
@@ -338,6 +341,7 @@ int pic_import_pi(pic_store *s, FILE *in, char *session_out, size_t cap, long *t
 typedef struct {
     long requests, calls, text_calls, context_tokens;
     long long usage;
+    int64_t last; /* the conversation's latest request */
 } pic_claude_import;
 /* A Claude Code transcript (JSONL) as a new conversation (import_claude.c):
  * its main thread before the record UNTIL (NULL: all of it), from its latest
@@ -435,6 +439,9 @@ int pic_queue_clear(pic_store *s, char **cleared);
 /* A queue_update event for the running conversation's queue. */
 void pic_queue_event(pic_store *s);
 int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds);
+/* Inside a transaction: freezes the session's system prompt and tools for
+ * WORKSPACE as its first request does (or notes changed instructions). */
+int pic_sync_session(pic_store *s, const char *workspace, int64_t submission);
 int pic_cancel(pic_store *s, const char *request_key);
 char *pic_answer_text(pic_store *s, const char *request_key); /* malloc'd, or NULL */
 int pic_dump(pic_store *s);

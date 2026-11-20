@@ -337,9 +337,10 @@ static void print_usage(FILE *out) {
     /* Two literals: one would pass the length C11 compilers must accept. */
     fputs("       pic [options] export --html ID [PATH | -]   a conversation as one self-contained HTML page (default -)\n"
           "       pic [options] import PATH | -   a Pi v3 session JSONL as a new conversation (the text of its messages)\n"
-          "       pic [options] import --claude PATH [--until UUID] [--workspace DIR]   a Claude Code transcript as a new\n"
+          "       pic [options] import --claude PATH [--until UUID] [--workspace DIR] [--count]   a Claude Code transcript as a new\n"
           "           conversation in its cwd's workspace (or DIR), its main thread before the record UUID; prints its id,\n"
-          "           counts, pic's estimate of the next request's context and the transcript's own at the cut\n"
+          "           counts, pic's estimate of the next request's context and the transcript's own at the cut; --count\n"
+          "           also counts pic's first request on it (system prompt, tools, messages) by the provider's counter\n"
           "       pic [options] trust [yes | no] | scoped-models [--clear | --set PATTERN...] | bug [--list | TEXT]\n"
           "           the workspace's trust, the models Ctrl+P cycles, a bug report kept in ~/.pic/pic.sqlite (sent nowhere)\n"
           "       pic [options] prompts [--json]   the prompt templates (~/.pic/prompts, and the trusted workspace's .pic/prompts):\n"
@@ -1358,7 +1359,8 @@ static int tool_option(const char *a) {
 int main(int argc, char **argv) {
     const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL;
     char cwd[PATH_MAX], db_path[PATH_MAX], claude_cwd[PATH_MAX];
-    const char *claude_path = NULL, *claude_until = NULL;
+    const char *claude_path = NULL, *claude_until = NULL, *claude_url = NULL;
+    int claude_count = 0;
     int exec_seconds = 600;
     struct stat st;
     pic_store s;
@@ -1594,8 +1596,13 @@ int main(int argc, char **argv) {
     if (i < argc && strcmp(argv[i], "import") == 0 && argc - i >= 3 && strcmp(argv[i + 1], "--claude") == 0) {
         claude_path = argv[i + 2];
         for (int k = i + 3; k < argc; k += 2) {
-            if (k + 1 >= argc) {
+            if (strcmp(argv[k], "--count") == 0) {
+                claude_count = 1;
+                k--;
+            } else if (k + 1 >= argc) {
                 return usage();
+            } else if (strcmp(argv[k], "--api-url") == 0) {
+                claude_url = argv[k + 1];
             } else if (strcmp(argv[k], "--until") == 0) {
                 claude_until = argv[k + 1];
             } else if (strcmp(argv[k], "--workspace") == 0) {
@@ -1765,6 +1772,32 @@ int main(int argc, char **argv) {
                 printf("transcript usage %lld tokens (input + cache read + cache write of the last reply)\n", made_by.usage);
             } else {
                 puts("transcript usage none recorded");
+            }
+        }
+        /* --count: the first request pic would send, its system prompt and
+         * tools frozen as that request freezes them, by the provider's counter. */
+        if (rc == 0 && claude_count) {
+            pic_provider provider;
+            long counted = 0;
+            if (pic_begin(&s) != 0) {
+                rc = -1;
+            } else if (pic_sync_session(&s, workspace, made_by.last) != 0 || pic_commit(&s) != 0) {
+                pic_rollback(&s);
+                rc = -1;
+            } else if (model_provider(&provider, model, claude_url, workspace, s.err, sizeof s.err) != 0) {
+                rc = -1;
+            } else {
+                if (!provider.count) {
+                    printf("counted: %.*s has no token-counting endpoint; the estimate stands\n",
+                           (int)strcspn(provider.model, "/"), provider.model);
+                } else {
+                    s.err[0] = '\0';
+                    rc = provider.count(&provider, &s, made_by.last, &counted, s.err, sizeof s.err);
+                    if (rc == 0) {
+                        printf("counted %ld tokens (anthropic count_tokens: system prompt, tools and messages)\n", counted);
+                    }
+                }
+                provider.free(&provider);
             }
         }
     } else if (strcmp(argv[i], "import") == 0 && argc - i == 2) {

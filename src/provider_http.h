@@ -36,6 +36,12 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
                     const char *const *extra, size_t nextra, const char *body, const pic_stream_decoder *dec,
                     char *request_id, size_t request_id_cap, int *retryable, char *err, size_t errcap);
 
+/* POSTs body (JSON) to url for model m, as pic_stream_post does (key,
+ * headers, retries), for a plain JSON reply: 0 with its body in *out
+ * (malloc'd); -1 with err. */
+int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *url, pic_auth_style auth,
+                  const char *const *extra, size_t nextra, const char *body, char **out, char *err, size_t errcap);
+
 /* Pi's cacheRetention: the cacheRetention setting (short, long, none), else
  * PI_CACHE_RETENTION=long, else short. */
 typedef enum { PIC_CACHE_SHORT, PIC_CACHE_LONG, PIC_CACHE_NONE } pic_cache;

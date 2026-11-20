@@ -10,7 +10,9 @@
  *   hang:FILE:N         200, chunked, the first N bytes of FILE, then hold
  *   slow:FILE:MS        200, chunked, FILE in 97-byte chunks MS apart
  * Connection k gets SPEC k; the last SPEC repeats. Requests are saved as
- * LOG_DIR/k.req (headers and body). */
+ * LOG_DIR/k.req (headers and body). A POST to a path ending in /count_tokens
+ * (the Messages API's counter) takes no SPEC: it is answered 200 with
+ * {"input_tokens":N}, N the request body's length in bytes. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -78,7 +80,9 @@ static int send_chunks(int fd, const char *p, size_t n, int gap_ms) {
 }
 
 /* Reads one request (headers, then Content-Length bytes) and saves it. */
-static void read_request(int fd, const char *log_path) {
+/* Saves the request; its body length when it is a count_tokens POST, else -1. */
+static long read_request(int fd, const char *log_path) {
+    long counted = -1;
     size_t cap = 1 << 20, used = 0, want = 0;
     char *buf = malloc(cap + 1), *end = NULL;
     FILE *f;
@@ -112,7 +116,14 @@ static void read_request(int fd, const char *log_path) {
     if (!f || fwrite(buf, 1, used, f) != used || fclose(f) != 0) {
         die(log_path);
     }
+    if (end && strncmp(buf, "POST ", 5) == 0) {
+        const char *sp = strchr(buf + 5, ' ');
+        if (sp && sp - (buf + 5) >= 13 && strncmp(sp - 13, "/count_tokens", 13) == 0) {
+            counted = (long)(used - (size_t)(end + 4 - buf));
+        }
+    }
     free(buf);
+    return counted;
 }
 
 static void respond(int fd, const char *spec) {
@@ -223,9 +234,10 @@ int main(int argc, char **argv) {
             die(argv[1]);
         }
     }
-    for (int k = 1; time(NULL) < deadline; k++) {
+    for (int k = 1, spec = 0; time(NULL) < deadline; k++) {
         struct pollfd p = {lfd, POLLIN, 0};
         char log_path[1100];
+        long counted;
         int fd;
         if (poll(&p, 1, 200) <= 0) {
             k--;
@@ -237,8 +249,20 @@ int main(int argc, char **argv) {
             continue;
         }
         (void)snprintf(log_path, sizeof log_path, "%s/%d.req", argv[2], k);
-        read_request(fd, log_path);
-        respond(fd, argv[4 + (k - 1 < argc - 5 ? k - 1 : argc - 5)]);
+        counted = read_request(fd, log_path);
+        if (counted >= 0) {
+            char reply[160];
+            int n = snprintf(reply, sizeof reply, "{\"input_tokens\":%ld}", counted);
+            char head[160];
+            int h = snprintf(head, sizeof head,
+                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nrequest-id: req_fake\r\n"
+                             "Content-Length: %d\r\nConnection: close\r\n\r\n",
+                             n);
+            (void)(send_all(fd, head, (size_t)h) || send_all(fd, reply, (size_t)n));
+        } else {
+            respond(fd, argv[4 + (spec < argc - 5 ? spec : argc - 5)]);
+            spec++;
+        }
         close(fd);
     }
     return 0;
