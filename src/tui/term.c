@@ -161,6 +161,8 @@ static void on_csi(tui_keys *k, const char *p, size_t n, char fin)
                 emit(k, v[1] > 1 && ((v[1] - 1) & 2) ? TUI_KEY_ALT_ENTER : v[1] > 1 ? TUI_KEY_NEWLINE : TUI_KEY_ENTER);
             else if ((v[2] == 112 || v[2] == 80) && v[1] == 6)
                 emit(k, TUI_KEY_CTRL_P_BACK);
+            else if ((v[2] == 118 || v[2] == 86) && v[1] == 5)
+                emit(k, TUI_KEY_CTRL_V);
             break;
         default: break; /* includes a stray 201~ */
         }
@@ -170,6 +172,8 @@ static void on_csi(tui_keys *k, const char *p, size_t n, char fin)
             emit(k, v[1] > 1 && ((v[1] - 1) & 2) ? TUI_KEY_ALT_ENTER : v[1] > 1 ? TUI_KEY_NEWLINE : TUI_KEY_ENTER);
         else if (v[0] == 45 && v[1] == 5)
             emit(k, TUI_KEY_UNDO);
+        else if ((v[0] == 118 || v[0] == 86) && v[1] == 5)
+            emit(k, TUI_KEY_CTRL_V);
         else if (v[0] == 93 && v[1] == 5)
             emit(k, TUI_KEY_JUMP);
         else if (v[0] == 93 && v[1] == 7)
@@ -212,6 +216,7 @@ static void on_ctrl(tui_keys *k, unsigned char c)
     case 0x14: emit(k, TUI_KEY_CTRL_T); break;
     case 0x15: emit(k, TUI_KEY_KILL_START); break;
     case 0x17: emit(k, TUI_KEY_DELETE_WORD); break;
+    case 0x16: emit(k, TUI_KEY_CTRL_V); break;
     case 0x18: emit(k, TUI_KEY_CTRL_X); break;
     case 0x19: emit(k, TUI_KEY_YANK); break;
     case 0x1a: emit(k, TUI_KEY_CTRL_Z); break;

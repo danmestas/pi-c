@@ -1207,6 +1207,9 @@ static void test_keys2(void)
         {"\x1b\x1d", TUI_KEY_JUMP_BACK, "ctrl+alt+]"},
         {"\x07", TUI_KEY_CTRL_G, "ctrl+g"},
         {"\x18", TUI_KEY_CTRL_X, "ctrl+x"},
+        {"\x16", TUI_KEY_CTRL_V, "ctrl+v"},
+        {"\x1b[118;5u", TUI_KEY_CTRL_V, "ctrl+v (kitty)"},
+        {"\x1b[27;5;118~", TUI_KEY_CTRL_V, "ctrl+v (modifyOtherKeys)"},
         {"\x1a", TUI_KEY_CTRL_Z, "ctrl+z"},
         {"\x1b[1;3A", TUI_KEY_ALT_UP, "alt+up"},
         {"\x1b[A", TUI_KEY_UP, "plain up"},
@@ -1220,6 +1223,93 @@ static void test_keys2(void)
         keys_are(t[i].what, t[i].bytes, strlen(t[i].bytes), &one, 1);
     }
     pass("term: Pi's editor and app keys decode");
+}
+
+static unsigned char *bytes_of(const char *s, size_t *n)
+{
+    *n = strlen(s);
+    unsigned char *b = malloc(*n + 1);
+    memcpy(b, s, *n + 1);
+    return b;
+}
+
+static void test_editor_images(void)
+{
+    tui_editor *e = tui_editor_new();
+    tui_attachment *list = NULL;
+    size_t n = 0, len;
+    unsigned char *b;
+    char *out;
+    type(e, "look ");
+    b = bytes_of("AAAA", &len);
+    check_int("first image is #1", tui_editor_attach(e, b, len), 1);
+    text_is("marker at the cursor", e, "look [image #1]");
+    type(e, " and ");
+    b = bytes_of("BBBBBB", &len);
+    check_int("second image is #2", tui_editor_attach(e, b, len), 2);
+    text_is("two markers", e, "look [image #1] and [image #2]");
+    check_int("two attached", (long)tui_editor_attached(e), 2);
+    press(e, TUI_KEY_BACKSPACE);
+    text_is("backspace removes the marker whole", e, "look [image #1] and ");
+    check_int("one attached after the delete", (long)tui_editor_attached(e), 1);
+    press(e, TUI_KEY_UNDO);
+    text_is("undo brings the marker back", e, "look [image #1] and [image #2]");
+    check_int("and its attachment", (long)tui_editor_attached(e), 2);
+    press(e, TUI_KEY_BACKSPACE);
+    press(e, TUI_KEY_HOME);
+    for (int i = 0; i < 5; i++)
+        press(e, TUI_KEY_RIGHT);
+    press(e, TUI_KEY_DELETE);
+    text_is("delete removes the marker under the cursor", e, "look  and ");
+    check_int("no attachment left", (long)tui_editor_attached(e), 0);
+    tui_editor_free(e);
+
+    e = tui_editor_new();
+    type(e, "x");
+    b = bytes_of("one", &len);
+    (void)tui_editor_attach(e, b, len);
+    b = bytes_of("two!", &len);
+    (void)tui_editor_attach(e, b, len);
+    out = tui_editor_take_attached(e, &list, &n);
+    check_str("the marker text stays in the sent message", out, "x[image #1][image #2]");
+    check_int("both images come out", (long)n, 2);
+    check_int("first length", (long)list[0].len, 3);
+    check_int("first bytes", memcmp(list[0].data, "one", 3), 0);
+    check_int("second length", (long)list[1].len, 4);
+    check_int("the editor is empty", tui_editor_empty(e), 1);
+    check_int("nothing attached after the take", (long)tui_editor_attached(e), 0);
+    for (size_t i = 0; i < n; i++)
+        free(list[i].data);
+    free(list);
+    free(out);
+    b = bytes_of("again", &len);
+    check_int("numbering restarts after a submit", tui_editor_attach(e, b, len), 1);
+    tui_editor_clear(e);
+    check_int("clear drops the attachment", (long)tui_editor_attached(e), 0);
+    b = bytes_of("gone", &len);
+    (void)tui_editor_attach(e, b, len);
+    b = bytes_of("kept", &len);
+    (void)tui_editor_attach(e, b, len);
+    press(e, TUI_KEY_BACKSPACE);
+    out = tui_editor_take_attached(e, &list, &n);
+    check_str("only the remaining marker is sent", out, "[image #1]");
+    check_int("one image out", (long)n, 1);
+    check_int("it is the one still in the text", memcmp(list[0].data, "gone", 4), 0);
+    free(list[0].data);
+    free(list);
+    free(out);
+    tui_editor_free(e);
+    pass("editor: image markers are atomic, deleting one drops its attachment, numbering restarts");
+}
+
+static void test_editor_paste_unchanged(void)
+{
+    tui_editor *e = tui_editor_new();
+    paste_text(e, "plain pasted text");
+    text_is("a short bracketed paste is inserted as typed", e, "plain pasted text");
+    check_int("it attaches nothing", (long)tui_editor_attached(e), 0);
+    tui_editor_free(e);
+    pass("editor: plain text paste is unchanged");
 }
 
 static void test_editor2(void)
@@ -2249,6 +2339,8 @@ int main(void)
     test_view();
     test_keys2();
     test_editor2();
+    test_editor_images();
+    test_editor_paste_unchanged();
     test_markdown();
     test_view2();
     test_border();

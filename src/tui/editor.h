@@ -37,6 +37,23 @@ void tui_editor_free(tui_editor *e);
  *   expanded on submit. Other keys: TUI_EDIT_NONE (the caller handles them). */
 int tui_editor_key(tui_editor *e, const tui_key *k);
 
+/* An image attached to the message: its bytes, malloc'd, owned by the holder. */
+typedef struct {
+    unsigned char *data;
+    size_t len;
+} tui_attachment;
+
+/* Attaches an image at the cursor as one atomic marker "[image #N]" (numbered
+ * from 1, restarting after each submit/clear), deleted like a paste marker.
+ * Takes DATA (malloc'd) on success and returns N; -1 (DATA not taken) on
+ * failure. The marker stays in the sent text. */
+int tui_editor_attach(tui_editor *e, unsigned char *data, size_t len);
+/* How many attachments have their marker in the text now. */
+size_t tui_editor_attached(const tui_editor *e);
+/* tui_editor_take, also moving the attachments whose marker is still in the
+ * text, in text order, into *LIST (malloc'd; each data too; *N of them). */
+char *tui_editor_take_attached(tui_editor *e, tui_attachment **list, size_t *n);
+
 /* The text with paste markers expanded (malloc'd); the editor is unchanged. */
 char *tui_editor_expanded(const tui_editor *e);
 /* The submitted text with markers expanded (malloc'd); the editor is left
