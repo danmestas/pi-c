@@ -119,6 +119,30 @@ case "$body" in *OLD-*|*SUMMARY-TWO*) fail "compact cut: $body" ;; esac
 case "$body" in *'SUMMARY-ONE of the work so far'*'after the first compaction'*MIDDLE-ANSWER*) ;; *) fail "compact cut: $body" ;; esac
 printf 'PASS: a compacted transcript starts from its latest summary before the cut\n'
 
+# Attachments: hook context, @-mentioned files, file-change notices and
+# queued prompts are user text in record order, merged with the user text
+# beside them and after a batch's results, never between a call and its
+# result; other attachment kinds and an abandoned queued prompt are not.
+sed "s|@WS@|$WS|g" "$F/attachments.jsonl" > "$T/attachments.jsonl"
+ida=$(import "$T/attachments.jsonl")
+for secret in HOOK-OUTPUT-SECRET SKILL-SECRET DEFERRED-SECRET REMINDER-SECRET ABANDONED-SECRET; do
+    if sqlite3 "$DB" .dump | grep -q "$secret"; then fail "attachments: imported $secret"; fi
+done
+grep -q '^requests 3, tool calls 1 structured, 0 as text$' "$T/out" || fail "attachments: counts $(cat "$T/out")"
+inses="FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id WHERE u.session_id = '$ida'"
+got=$(q "SELECT e.body $inses AND e.kind = 'user' ORDER BY e.seq LIMIT 1")
+want=$(printf '<system-reminder>\nSessionStart hook additional context: CTX-START\nCTX-MORE\n</system-reminder>\n\nfirst question\n\n<file name="/w/notes.txt">\nFILE-BODY\n</file>\n\n<file name="/w/plain.txt">\nPLAIN-BODY\n</file>')
+[ "$got" = "$want" ] || fail "attachments: first request: $got"
+got=$(q "SELECT e.body $inses AND e.kind = 'tool_result'")
+want=$(printf 'out1\n\n<system-reminder>\nPreToolUse hook additional context: PRE-CTX\n</system-reminder>\n\n<system-reminder>\nNote: /w/a.c was modified, either by the user or by a linter. Its changes:\n1\tEDIT-SNIP\n</system-reminder>\n\nQUEUED-PROMPT')
+[ "$got" = "$want" ] || fail "attachments: after the result: $got"
+got=$(q "SELECT group_concat(e.kind || ':' || replace(CASE WHEN e.kind IN ('user','tool_result') THEN substr(e.body, 1, 11)
+    ELSE (SELECT group_concat(coalesce(json_extract(value, '\$.text'), json_extract(value, '\$.name')), '+') FROM json_each(e.body)) END,
+    char(10), '/'), ' | ') $inses")
+[ "$got" = 'user:<system-rem | assistant:Running it.+bash | tool_result:out1//<syst | answer:Done. | user:NEXT-PROMPT | answer:Next done. | user:last questi | answer:Last answer.' ] ||
+    fail "attachments: order: $got"
+printf 'PASS: hook context, files, change notices and queued prompts are user text in place\n'
+
 # The workspace: the transcript's cwd, or --workspace.
 (cd "$T" && "$PIC" import --claude "$T/basic.jsonl" > "$T/out2") || fail "cwd: import"
 "$PIC" --workspace "$WS" sessions | grep -q "^$(head -1 "$T/out2")" || fail "cwd: not in the transcript's workspace"
