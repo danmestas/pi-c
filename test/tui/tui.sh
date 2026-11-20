@@ -16,13 +16,14 @@ trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/ws" "$T/log" "$T/home"
 export HOME="$T/home" ANTHROPIC_API_KEY=pic-tui-test-key PIC_MODELS_FILE="$T/models.json" PIC_MODEL_CATALOG=offline
+export T # pty_drive scripts name files as $T/...
 export PIC_NO_NATIVE_CLIPBOARD=1 # never the real clipboard
 # 1 text, 2 tool call, 3 text, 4 hang (cancelled), 5 hang (quit), then text
 "$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/thinking_tool.sse" "sse:$S/text.sse" "hang:$S/text.sse:200" \
     "hang:$S/text.sse:200" "sse:$S/text.sse" &
 spid=$!
 i=0
-while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server"; sleep 0.05; done
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"r","contextWindow":200000,"reasoning":true}]}}}' \
     "$(cat "$T/port")" > "$T/models.json"
 drive() { # NAME: run pic with the script on stdin
@@ -57,7 +58,7 @@ drive cancel <<'EOF'
 expect pic fake/m
 send wait for me\r
 expect Working
-wait 500
+waitfile $T/log/4.req
 send \e
 expect request cancelled
 send \x04
@@ -86,7 +87,7 @@ drive quit <<'EOF2'
 expect pic fake/m
 send stuck\r
 expect Working
-wait 300
+waitfile $T/log/5.req
 send \x03
 wait 100
 send \x03
@@ -376,7 +377,7 @@ printf 'alpha\nbeta\ngamma\n' > "$T/ws2/e.txt"
 spid2=$!
 trap 'kill "$spid2" 2>/dev/null; cleanup' EXIT HUP INT TERM
 i=0
-while [ ! -s "$T/port2" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 2"; sleep 0.05; done
+while [ ! -s "$T/port2" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server 2"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"r","contextWindow":200000,"reasoning":true}]}}}' \
     "$(cat "$T/port2")" > "$T/models2.json"
 export PIC_MODELS_FILE="$T/models2.json"
@@ -463,7 +464,7 @@ expect Response was truncated before completion.
 send retry\r
 expect Retrying (2/3)
 expect (esc to cancel)
-wait 300
+waitfile $T/log2/9.req
 send \e
 expect request cancelled
 wait 1500
@@ -478,7 +479,7 @@ drive2 keys <<'EOF2'
 expect pic fake/r
 send hold\r
 expect Working
-wait 300
+waitfile $T/log2/13.req
 send \x10
 expect model
 send \x0c
@@ -535,7 +536,7 @@ printf -- '---\nname: tui2demo\ndescription: A demo skill\n---\nDo the demo.\n' 
 spid3=$!
 trap 'kill "$spid2" "$spid3" 2>/dev/null; cleanup' EXIT HUP INT TERM
 i=0
-while [ ! -s "$T/port3" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 3"; sleep 0.05; done
+while [ ! -s "$T/port3" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server 3"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"q","contextWindow":200000},{"id":"r","contextWindow":200000}]}}}' \
     "$(cat "$T/port3")" > "$T/models3.json"
 export PIC_MODELS_FILE="$T/models3.json" PIC_NO_NATIVE_CLIPBOARD=1
@@ -720,7 +721,7 @@ H=$S/bash_hold.sse
 spid4=$!
 trap 'kill "$spid2" "$spid3" "$spid4" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
 i=0
-while [ ! -s "$T/port4" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 4"; sleep 0.05; done
+while [ ! -s "$T/port4" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server 4"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
     "$(cat "$T/port4")" > "$T/models4.json"
 export PIC_MODELS_FILE="$T/models4.json"

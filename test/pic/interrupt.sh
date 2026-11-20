@@ -71,7 +71,7 @@ printf 'PASS: Ctrl-C aborts the running command and cancels only that request\n'
 spid=$!
 mkdir -p "$T/log"
 i=0
-while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server"; sleep 0.05; done
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
 URL="http://127.0.0.1:$(cat "$T/port")/v1/messages"
 "$PIC" --db "$DB" --workspace "$WS" --json run --model anthropic/m --api-url "$URL" > "$T/ev" 2> "$T/err" &
 pid=$!
