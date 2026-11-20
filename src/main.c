@@ -1673,6 +1673,13 @@ int main(int argc, char **argv) {
         t.context_window = context_window;
         t.resume = resume;
         t.tui_mode = tui_mode;
+        t.system_replace = system_replace;
+        t.system_append = system_append;
+        t.system_nappend = system_nappend;
+        t.tools = tools_opt;
+        t.exclude_tools = exclude_opt;
+        t.no_tools = no_tools_opt;
+        t.no_builtin_tools = no_builtin_opt;
         return pic_tui_main(&t);
     }
     if (strcmp(argv[i], "chat") == 0 && argc - i == 1) {

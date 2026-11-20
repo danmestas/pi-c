@@ -4,6 +4,8 @@
 #ifndef PIC_TUI_H
 #define PIC_TUI_H
 
+#include <stddef.h>
+
 typedef struct {
     const char *self;      /* this executable, for the child processes */
     const char *db;        /* journal path */
@@ -14,6 +16,12 @@ typedef struct {
     long context_window;   /* -1: the model's */
     const char *resume;    /* NULL: a new conversation; "latest" or an id */
     const char *tui_mode;  /* --tui-mode: "fullscreen" or "regular"; NULL: the tuiMode setting */
+    /* Options every child request takes too, as Pi applies them to the whole session. */
+    const char *system_replace;       /* --system-prompt; NULL: none */
+    const char *const *system_append; /* --append-system-prompt arguments */
+    size_t system_nappend;
+    const char *tools, *exclude_tools; /* --tools, --exclude-tools; NULL: none */
+    int no_tools, no_builtin_tools;    /* --no-tools, --no-builtin-tools */
 } pic_tui_options;
 
 /* Runs until the person quits; 0, or 1 when the terminal could not be used. */

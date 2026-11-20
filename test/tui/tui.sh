@@ -216,6 +216,28 @@ EOF
 pic settings --unset defaultThinkingLevel
 printf 'PASS: /thinking and Shift+Tab pick the session level among the model levels, and requests carry it\n'
 
+# The prompt and tool options given to the terminal reach every request child.
+drive flags --system-prompt 'TUI system only' --append-system-prompt 'TUI extra words' --tools read,write --exclude-tools read <<'EOF'
+expect pic fake/m
+send flagged\r
+expect Hello, "world"
+send \x04
+EOF
+last=$(ls "$T/log"/*.req | sort -V | tail -1)
+grep -qF '"system":[{"type":"text","text":"TUI system only' "$last" || fail "flags: system prompt not replaced: $(grep -o '"system".*' "$last" | cut -c1-200)"
+grep -qF '<addendum>\nTUI extra words\n</addendum>' "$last" || fail "flags: no addendum"
+grep -qF '"name":"write"' "$last" || fail "flags: --tools write not sent"
+if grep -qF '"name":"read"' "$last" || grep -qF '"name":"bash"' "$last"; then fail "flags: unselected tools were sent"; fi
+drive flags-none --no-tools <<'EOF'
+expect pic fake/m
+send flagged again\r
+expect Hello, "world"
+send \x04
+EOF
+last=$(ls "$T/log"/*.req | sort -V | tail -1)
+if grep -qF '"name":"read"' "$last"; then fail "flags: --no-tools still sent tools"; fi
+printf 'PASS: --system-prompt, --append-system-prompt and the tool options reach the terminal requests\n'
+
 # /scoped-models: the models Ctrl+P cycles.
 drive scoped <<'EOF'
 expect pic fake/m
