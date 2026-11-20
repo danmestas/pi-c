@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "compact.h"
+#include "models.h"
 #include "net.h"
 #include "pic.h"
 
@@ -798,6 +799,24 @@ static int record_reply(pic_store *s, sqlite3_int64 submission, sqlite3_int64 ge
     return refusal ? fail_submission(s, submission, "the model refused to continue") : 0;
 }
 
+/* Adds the reply's cost at the model's catalog price to its usage ("pic_cost"),
+ * as Pi's calculateCost does when the message is made; a model pic cannot
+ * resolve, or a reply without usage, costs nothing recorded. */
+static void price_reply(pic_reply *r) {
+    pic_model m;
+    char name[300], err[PIC_ERR_CAP];
+    char *priced;
+    if (!r->usage || !r->provider || !r->model) {
+        return;
+    }
+    (void)snprintf(name, sizeof name, "%s/%s", r->provider, r->model);
+    if (pic_model_resolve(name, &m, err, sizeof err) != 0 || !(priced = pic_usage_priced(&m, r->usage))) {
+        return;
+    }
+    free(r->usage);
+    r->usage = priced;
+}
+
 /* Asks the provider for the next turn and records its reply durably. Returns
  * 0 when the turn advanced or failed one attempt, 1 when the submission
  * failed for good (s->err says why), -1 on a store error. */
@@ -1401,6 +1420,7 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         return 0;
     }
     pic_fault("after-reply");
+    price_reply(&reply);
     if (pic_begin(s) != 0 || record_reply(s, submission, generation, &reply, &fault, &next) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
         pic_reply_free(&reply);
@@ -1413,14 +1433,16 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         if (reply.usage &&
             sqlite3_prepare_v2(
                 s->db,
-                "SELECT json_object('input', coalesce(json_extract(?1,'$.input_tokens'), json_extract(?1,'$.prompt_tokens'), 0),"
-                " 'output', coalesce(json_extract(?1,'$.output_tokens'), json_extract(?1,'$.completion_tokens'), 0),"
-                " 'cacheRead', coalesce(json_extract(?1,'$.cache_read_input_tokens'),"
+                "SELECT json_object('input', coalesce(json_extract(?1,'$.pic_tokens.input'), json_extract(?1,'$.input_tokens'), json_extract(?1,'$.prompt_tokens'), 0),"
+                " 'output', coalesce(json_extract(?1,'$.pic_tokens.output'), json_extract(?1,'$.output_tokens'), json_extract(?1,'$.completion_tokens'), 0),"
+                " 'cacheRead', coalesce(json_extract(?1,'$.pic_tokens.cacheRead'), json_extract(?1,'$.cache_read_input_tokens'),"
                 "   json_extract(?1,'$.prompt_tokens_details.cached_tokens'), json_extract(?1,'$.input_tokens_details.cached_tokens'), 0),"
-                " 'cacheWrite', coalesce(json_extract(?1,'$.cache_creation_input_tokens'), 0),"
-                " 'totalTokens', coalesce(json_extract(?1,'$.total_tokens'),"
+                " 'cacheWrite', coalesce(json_extract(?1,'$.pic_tokens.cacheWrite'), json_extract(?1,'$.cache_creation_input_tokens'), 0),"
+                " 'totalTokens', coalesce(json_extract(?1,'$.pic_tokens.totalTokens'), json_extract(?1,'$.total_tokens'),"
                 "   coalesce(json_extract(?1,'$.input_tokens'), 0) + coalesce(json_extract(?1,'$.output_tokens'), 0)"
-                "   + coalesce(json_extract(?1,'$.cache_read_input_tokens'), 0) + coalesce(json_extract(?1,'$.cache_creation_input_tokens'), 0)))"
+                "   + coalesce(json_extract(?1,'$.cache_read_input_tokens'), 0) + coalesce(json_extract(?1,'$.cache_creation_input_tokens'), 0)),"
+" 'cost', json(coalesce(json_extract(?1,'$.pic_cost'),"
+                "   '{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}')))"
                 " WHERE json_valid(?1)",
                 -1, &u, NULL) == SQLITE_OK) {
             sqlite3_bind_text(u, 1, reply.usage, -1, SQLITE_STATIC);
@@ -1790,7 +1812,14 @@ int pic_sessions_json(pic_store *s, FILE *out) {
             " 'running', json(iif(EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'),"
             "   'true', 'false')),"
             " 'first', (SELECT u.content FROM pic_submission u WHERE u.session_id = s.id ORDER BY u.id LIMIT 1),"
-            " 'forkedFrom', s.forked_from)"
+            " 'forkedFrom', s.forked_from,"
+            " 'cost', json((SELECT json_object('input', coalesce(sum(json_extract(g.usage,'$.pic_cost.input')), 0),"
+            "   'output', coalesce(sum(json_extract(g.usage,'$.pic_cost.output')), 0),"
+            "   'cacheRead', coalesce(sum(json_extract(g.usage,'$.pic_cost.cacheRead')), 0),"
+            "   'cacheWrite', coalesce(sum(json_extract(g.usage,'$.pic_cost.cacheWrite')), 0),"
+            "   'total', coalesce(sum(json_extract(g.usage,'$.pic_cost.total')), 0))"
+            "   FROM pic_generation g JOIN pic_submission u ON u.id = g.submission_id"
+            "   WHERE u.session_id = s.id AND g.state = 'done' AND json_valid(g.usage))))"
             " FROM pic_session s ORDER BY s.updated_ms DESC, s.rowid DESC",
             -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
