@@ -5,8 +5,10 @@
  *                   received since the last expect; fail otherwise
  *   wait MS         pause
  *   size COLS ROWS  resize the terminal (SIGWINCH reaches the program)
+ *   signal NUM      send the program signal NUM; it is then expected to die of it
  * Every byte the program writes is copied to TRANSCRIPT. Exits 0 when the
- * script finished and the program exited 0 within 30 s afterwards (generous: CI machines run loaded).
+ * script finished and the program exited 0 (or died of the signal sent)
+ * within 30 s afterwards (generous: CI machines run loaded).
  * Usage: pty_drive TRANSCRIPT COLS ROWS PROGRAM [ARGS...] < script */
 #include <errno.h>
 #include <fcntl.h>
@@ -119,7 +121,7 @@ int main(int argc, char **argv) {
     struct winsize ws;
     char line[4096], out[4096];
     pid_t pid;
-    int status = 0;
+    int status = 0, sig = 0;
     if (argc < 5) {
         fprintf(stderr, "usage: pty_drive TRANSCRIPT COLS ROWS PROGRAM [ARGS...] < script\n");
         return 2;
@@ -143,6 +145,7 @@ int main(int argc, char **argv) {
             _exit(126);
         }
         (void)ioctl(slave, TIOCSCTTY, 0);
+        (void)ioctl(slave, TIOCSWINSZ, &ws); /* macOS: the size set on the master before the open is not kept */
         (void)dup2(slave, 0);
         (void)dup2(slave, 1);
         (void)dup2(slave, 2);
@@ -178,6 +181,9 @@ int main(int argc, char **argv) {
             ws.ws_col = (unsigned short)atoi(line + 5);
             ws.ws_row = (unsigned short)atoi(strchr(line + 5, ' ') ? strchr(line + 5, ' ') + 1 : "24");
             (void)ioctl(master, TIOCSWINSZ, &ws);
+        } else if (strncmp(line, "signal ", 7) == 0) {
+            sig = atoi(line + 7);
+            (void)kill(pid, sig);
         }
     }
     {
@@ -198,6 +204,9 @@ int main(int argc, char **argv) {
             kill(pid, SIGKILL);
             return 1;
         }
+    }
+    if (sig) {
+        return WIFSIGNALED(status) && WTERMSIG(status) == sig ? 0 : 1;
     }
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 1;
 }

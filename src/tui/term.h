@@ -38,13 +38,22 @@ typedef enum {
     TUI_KEY_ALT_UP,      /* CSI 1;3A: restore queued messages */
     TUI_KEY_CTRL_P_BACK, /* Shift+Ctrl+P: CSI 112;6u or CSI 27;6;112~ (needs a terminal that reports modifiers) */
     TUI_KEY_ALT_ENTER,   /* ESC CR, CSI 13;3u, CSI 27;3;13~: queue a follow-up (Pi's app.message.followUp) */
+    TUI_KEY_CTRL_HOME,   /* CSI 1;5H: fullscreen, the top of the transcript */
+    TUI_KEY_CTRL_END,    /* CSI 1;5F: fullscreen, the bottom */
+    TUI_KEY_MOUSE,       /* SGR mouse report (CSI < b;x;y M or m): the fields below */
 } tui_key_kind;
+
+/* What a TUI_KEY_MOUSE reports. */
+enum { TUI_MOUSE_PRESS, TUI_MOUSE_DRAG, TUI_MOUSE_RELEASE, TUI_MOUSE_WHEEL };
 
 typedef struct {
     tui_key_kind kind;
     char text[8];     /* TUI_KEY_CHAR: the character, NUL-terminated */
     char *paste;      /* TUI_KEY_PASTE: malloc'd; the caller frees it */
     size_t paste_len;
+    /* TUI_KEY_MOUSE: TUI_MOUSE_*, the button (0 left, 1 middle, 2 right; wheel:
+     * -1 up, 1 down), 0-based column and row, and Alt held. */
+    int mouse, button, mx, my, alt;
 } tui_key;
 
 /* An incremental decoder: bytes in, keys out. Unknown escape sequences are
@@ -65,10 +74,16 @@ void tui_keys_flush(tui_keys *k);
 
 /* Raw mode on fd (no echo, no canonical input, no signals from keys, no
  * CR translation) plus bracketed paste; the previous state is saved.
- * tui_term_restore puts it back and turns bracketed paste off; it is safe
+ * tui_term_restore puts it back, turns bracketed paste off and leaves
+ * fullscreen (tui_term_alt); it is safe
  * to call more than once and from a signal handler. */
 int tui_term_raw(int fd);
 void tui_term_restore(void);
+/* Fullscreen on fd: the alternate screen, autowrap off, SGR mouse reporting
+ * (buttons and drags), the screen cleared; off puts all of that back and
+ * shows the cursor. tui_term_restore leaves it too, so an exit or a fatal
+ * signal never strands the terminal on the alternate screen. */
+void tui_term_alt(int fd, int on);
 /* Columns and rows of the terminal on fd; 80x24 when unknown. */
 void tui_term_size(int fd, int *cols, int *rows);
 
