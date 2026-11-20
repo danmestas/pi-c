@@ -12,7 +12,10 @@ A durable coding agent in C. pic does what the [Pi](https://github.com/earendil-
 ```sh
 make pic           # build/pic/release/pic
 make install-pic   # runs the test suite, then installs to ~/.local/bin/pic
+make bench-pic     # compare timings with bench/baselines/<OS>-<arch>.tsv
 ```
+
+The build uses `CC` (default `cc`) and compiles with `-Werror`; it is warning-clean under clang and gcc (`make CC=gcc-16 pic`). gcc's `-Wformat-truncation`, which clang does not have, is off: a clipped error or display string is the intended outcome there.
 
 API keys come from the environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, ...), as in Pi. pic never stores a key.
 

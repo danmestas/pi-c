@@ -1,0 +1,6 @@
+data: {"id":"c3","choices":[{"index":0,"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_r","type":"function","function":{"name":"read","arguments":"{\"path\":\"dot.png\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"c3","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+

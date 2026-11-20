@@ -69,7 +69,8 @@ int pic_tool_replay_safe(const char *tool) {
 }
 
 const char pic_tool_schemas[] =
-    "[{\"name\":\"read\",\"description\":\"Read the contents of a file. For text files, output is truncated to 2000 "
+    "[{\"name\":\"read\",\"description\":\"Read the contents of a file. Supports text files and images (jpg, png, gif, "
+    "webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 "
     "lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue "
     "with offset until complete.\",\"input_schema\":{\"type\":\"object\",\"properties\":{"
     "\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read (relative or absolute)\"},"
@@ -367,6 +368,28 @@ static char *tool_read(const char *workspace, const pic_tool_args *a, const pic_
         out = fail(is_error, "%s: %s, read '%s'", errno_name(err), strerror(err), path ? path : a->path);
         free(path);
         return out;
+    }
+    if (!h->fetch || strncmp(a->path, "pic:output/", 11) != 0) {
+        /* An image goes back as an attachment after a note, as Pi's read
+         * sends it; Pi sniffs the first 4100 bytes. */
+        const char *mime = pic_image_sniff((const unsigned char *)data, len < 4100 ? len : 4100);
+        if (mime) {
+            pic_image img = {NULL, (const unsigned char *)data, len, 0, 0};
+            int rc = pic_image_check(&img, NULL, NULL, 0);
+            if (rc != PIC_IMAGE_OK) { /* broken, BMP or too large: Pi's note, no image */
+                out = format("Read image file [%s]\n%s", mime, pic_image_note(rc));
+            } else if (!h->image) { /* a caller that keeps no images */
+                out = format("Read image file [%s]", mime);
+            } else if ((out = format("Read image file [%s]", mime))) {
+                h->image->mime = img.mime;
+                h->image->data = (unsigned char *)data;
+                h->image->len = len;
+                h->image->width = img.width;
+                h->image->height = img.height;
+                data = NULL;
+            }
+            goto done;
+        }
     }
     for (i = 0; i < len; i++) {
         total += data[i] == '\n';
@@ -691,6 +714,8 @@ static long now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000
 
 /* The most of a command's output pic keeps in the journal: its last 16MB. */
 #define FULL_KEEP (16u * 1024 * 1024)
+/* Pi's BASH_UPDATE_THROTTLE_MS: the least between two live-output updates. */
+#define PARTIAL_MS 100
 
 /* The last MAX_BYTES of output, plus totals, and the last FULL_KEEP bytes of
  * it, which go to pic in case the result has to be truncated. */
@@ -807,11 +832,26 @@ static int send_report(int report_fd, char status, const char *result, const cha
     return write_all(report_fd, (const char *)&n, sizeof n) == 0 && write_all(report_fd, full, full_len) == 0 ? 0 : -1;
 }
 
+/* A 'P' frame: the output so far (Pi's tail truncation, no notice). */
+static void send_partial(int report_fd, tail_buf *t) {
+    char *notice, *text = tail_text(t, "", &notice);
+    if (text) {
+        uint64_t n = strlen(text);
+        char status = 'P';
+        if (write_all(report_fd, &status, 1) == 0 && write_all(report_fd, (const char *)&n, sizeof n) == 0) {
+            (void)write_all(report_fd, text, (size_t)n);
+        }
+    }
+    free(text);
+    free(notice);
+}
+
 static void supervise(const char *workspace, const char *command, int seconds, int gate_fd, int report_fd,
                       const char *output_name) {
     char go = 0, *out, *notice, *result;
     int pipefd[2], status = 0, exited = 0, timed_out = 0, aborted = 0, output_open = 1, is_error;
-    long deadline = now_ms() + (long)seconds * 1000;
+    long deadline = now_ms() + (long)seconds * 1000, last_partial = 0;
+    int dirty = 0;
     tail_buf *t = calloc(1, sizeof *t);
     const char *shell = access("/bin/bash", X_OK) == 0 ? "/bin/bash" : "/bin/sh";
     pid_t child;
@@ -831,6 +871,14 @@ static void supervise(const char *workspace, const char *command, int seconds, i
         (void)setpgid(0, 0);
         if (chdir(workspace) != 0) {
             _exit(126);
+        }
+        {
+            /* No input, as in Pi: stdin may be pic's command channel. */
+            int null_fd = open("/dev/null", O_RDONLY);
+            if (null_fd >= 0) {
+                (void)dup2(null_fd, STDIN_FILENO);
+                close(null_fd);
+            }
         }
         (void)dup2(pipefd[1], STDOUT_FILENO);
         (void)dup2(pipefd[1], STDERR_FILENO);
@@ -882,10 +930,16 @@ static void supervise(const char *workspace, const char *command, int seconds, i
             ssize_t n = read(pipefd[0], buf, sizeof buf);
             if (n > 0) {
                 tail_add(t, buf, (size_t)n);
+                dirty = 1;
             } else if (n == 0 || errno != EINTR) {
                 output_open = n != 0; /* EOF closes; EAGAIN waits for more */
                 break;
             }
+        }
+        if (dirty && now_ms() - last_partial >= PARTIAL_MS) {
+            dirty = 0;
+            last_partial = now_ms();
+            send_partial(report_fd, t);
         }
     }
     /* Descendants do not outlive the command, whatever they did with the pipe. */
@@ -945,12 +999,18 @@ static void supervise(const char *workspace, const char *command, int seconds, i
  * the supervisor to kill the command; it still reports. -1 on EOF or error. */
 static int pull(int report_fd, int gate_fd, int *told, char *dst, size_t n) {
     for (size_t got = 0; got < n;) {
-        struct pollfd p = {report_fd, POLLIN, 0};
+        struct pollfd p[2] = {{report_fd, POLLIN, 0}, {pic_side_ready ? pic_side_fd : -1, POLLIN, 0}};
         ssize_t r;
         if (pic_interrupted && !*told) {
             *told = write_all(gate_fd, "c", 1) == 0;
         }
-        if (poll(&p, 1, 200) <= 0 || p.revents == 0) {
+        if (poll(p, 2, 200) <= 0) {
+            continue;
+        }
+        if (p[1].revents) {
+            pic_side_ready();
+        }
+        if (p[0].revents == 0) {
             continue;
         }
         r = read(report_fd, dst + got, n - got);
@@ -1030,8 +1090,24 @@ static char *host_run(void *state, const char *workspace, const char *command, i
     }
     /* A dead or short-writing supervisor leaves a frame that does not parse:
      * the outcome is lost, as when nothing came back at all. */
-    if (pull(report[0], gate[1], &told, head, sizeof head) == 0) {
+    if (h->partial) {
+        h->partial(h->partial_ctx, "");
+    }
+    while (pull(report[0], gate[1], &told, head, sizeof head) == 0) {
         memcpy(&rlen, head + 1, sizeof rlen);
+        if (head[0] == 'P') { /* live output: emit it and keep waiting */
+            char *text = rlen <= MAX_BYTES + 1024 ? malloc((size_t)rlen + 1) : NULL;
+            if (!text || pull(report[0], gate[1], &told, text, (size_t)rlen) != 0) {
+                free(text);
+                break;
+            }
+            text[rlen] = '\0';
+            if (h->partial) {
+                h->partial(h->partial_ctx, text);
+            }
+            free(text);
+            continue;
+        }
         if (rlen <= 2 * MAX_BYTES + 1024 && (buf = malloc((size_t)rlen + 1)) &&
             pull(report[0], gate[1], &told, buf, (size_t)rlen) == 0 &&
             pull(report[0], gate[1], &told, (char *)&flen, sizeof flen) == 0 && flen <= FULL_KEEP &&
@@ -1042,6 +1118,7 @@ static char *host_run(void *state, const char *workspace, const char *command, i
             free(full);
             buf = full = NULL;
         }
+        break;
     }
     close(report[0]);
     while (waitpid(sup, NULL, 0) < 0 && errno == EINTR) {

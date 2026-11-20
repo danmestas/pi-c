@@ -63,8 +63,8 @@ static void turn_end(pic_events *e) {
     e->turn_open = 0;
 }
 
-void pic_ev_agent_start(pic_store *s, const char *request_key, const char *text, const char *conversation,
-                        const char *model, long context_window, const char *thinking) {
+void pic_ev_agent_start(pic_store *s, const char *request_key, const char *text, const char *images,
+                        const char *conversation, const char *model, long context_window, const char *thinking) {
     pic_events *e = s->events;
     if (!e) {
         return;
@@ -86,13 +86,49 @@ void pic_ev_agent_start(pic_store *s, const char *request_key, const char *text,
     }
     fputc('}', e->out);
     line_end(e);
+    pic_ev_user_message(s, text, images);
+}
+
+/* ",block..." for a JSON array of blocks, nothing for NULL or []. */
+static void more_blocks(FILE *out, const char *images) {
+    size_t n = images ? strlen(images) : 0;
+    if (n > 2 && images[0] == '[' && images[n - 1] == ']') {
+        fputc(',', out);
+        fwrite(images + 1, 1, n - 2, out);
+    }
+}
+
+void pic_ev_user_message(pic_store *s, const char *text, const char *images) {
+    pic_events *e = s->events;
+    if (!e) {
+        return;
+    }
+    if (!e->json) {
+        if (e->notes) {
+            settle(e);
+            fprintf(e->notes, "pic: delivered: %s\n", text);
+            fflush(e->notes);
+        }
+        return;
+    }
     for (int i = 0; i < 2; i++) {
         fputs(i ? "{\"type\":\"message_end\"" : "{\"type\":\"message_start\"", e->out);
         fputs(",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":", e->out);
         js(e->out, text);
-        fputs("}]}}", e->out);
+        fputc('}', e->out);
+        more_blocks(e->out, images);
+        fputs("]}}", e->out);
         line_end(e);
     }
+}
+
+void pic_ev_line(pic_store *s, const char *json) {
+    pic_events *e = s->events;
+    if (!e || !e->json || !json) {
+        return;
+    }
+    fputs(json, e->out);
+    line_end(e);
 }
 
 void pic_ev_agent_end(pic_store *s, const char *request_key, const char *status, const char *error) {
@@ -249,7 +285,39 @@ void pic_ev_tool_start(pic_store *s, const char *call_id, const char *tool, cons
     }
 }
 
-void pic_ev_tool_end(pic_store *s, const char *call_id, const char *tool, const char *result, int is_error) {
+void pic_ev_tool_update(pic_store *s, const char *call_id, const char *tool, const char *args_json,
+                        const char *text) {
+    pic_events *e = s->events;
+    if (!e || !e->json) {
+        return;
+    }
+    fputs("{\"type\":\"tool_execution_update\",\"toolCallId\":", e->out);
+    js(e->out, call_id);
+    fputs(",\"toolName\":", e->out);
+    js(e->out, tool);
+    fputs(",\"args\":", e->out);
+    fputs(args_json && *args_json ? args_json : "{}", e->out);
+    fputs(",\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":", e->out);
+    js(e->out, text);
+    fputs("}],\"details\":{}}}", e->out);
+    line_end(e);
+}
+
+/* A transport retry about to wait delay_ms. */
+void pic_ev_retry_wait(pic_store *s, int attempt, int max_attempts, long delay_ms, const char *error) {
+    pic_events *e = s->events;
+    if (!e || !e->json) {
+        return;
+    }
+    fprintf(e->out, "{\"type\":\"auto_retry_start\",\"attempt\":%d,\"maxAttempts\":%d,\"delayMs\":%ld,\"errorMessage\":",
+            attempt, max_attempts, delay_ms);
+    js(e->out, error);
+    fputc('}', e->out);
+    line_end(e);
+}
+
+void pic_ev_tool_end(pic_store *s, const char *call_id, const char *tool, const char *result, const char *images,
+                     int is_error) {
     pic_events *e = s->events;
     if (!e || !e->json) {
         return;
@@ -260,7 +328,9 @@ void pic_ev_tool_end(pic_store *s, const char *call_id, const char *tool, const 
     js(e->out, tool);
     fputs(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":", e->out);
     js(e->out, result);
-    fprintf(e->out, "}]},\"isError\":%s}", is_error ? "true" : "false");
+    fputc('}', e->out);
+    more_blocks(e->out, images);
+    fprintf(e->out, "]},\"isError\":%s}", is_error ? "true" : "false");
     line_end(e);
 }
 

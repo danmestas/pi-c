@@ -80,12 +80,12 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/tree.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/view.c src/skills.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c src/prompts.c \
+PIC_SRC := src/store.c src/prune.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/tree.c src/commands.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/view.c src/tui/markdown.c src/skills.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/context.c src/prompts.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/gemini.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/provider_gemini.c src/http.c src/net.c src/cred.c \
 	src/models.c src/transform.c src/main.c
-PIC_HDR := src/pic.h src/platform.h src/input.h src/ca_bundle.inc src/userdb.h src/sqlar.h src/compact.h src/events.h src/catalog.h src/models.h src/tui/fuzzy.h src/tui/view.h src/tui/tui.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/sse.h src/anthropic.h src/openai_chat.h src/openai_responses.h src/gemini.h src/provider_http.h src/http.h \
-	src/net.h src/cred.h \
+PIC_HDR := src/pic.h src/gemini.h src/image.h src/platform.h src/input.h src/ca_bundle.inc src/userdb.h src/sqlar.h src/compact.h src/events.h src/catalog.h src/models.h src/tui/fuzzy.h src/tui/view.h src/tui/markdown.h src/tui/tui.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/sse.h src/anthropic.h src/openai_chat.h src/openai_responses.h src/provider_http.h src/http.h \
+	src/net.h src/cred.h src/commands.h \
 	src/models.h src/prompts.h src/skills.h
 PIC_VENDOR := vendor/libfossil
 # Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
@@ -96,6 +96,12 @@ PIC_VFLAGS := $(PIC_SQLITE) -DHAVE_LIBFOSSIL_CONFIG_H -DWITHOUT_ICONV -DZ_HAVE_U
 	-I$(PIC_VENDOR) -Ivendor/zlib
 PIC_WARN := -std=c11 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion \
 	-Wstrict-prototypes -Wmissing-prototypes -Wvla -Wcast-qual -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE
+# gcc's -Wformat-truncation (no clang equivalent) fires on snprintf into the
+# fixed error and display buffers, where a clipped message is the intended
+# outcome; its absence from the fatal set keeps gcc builds working. Both
+# compilers accept the flag silently. _GNU_SOURCE is what glibc needs to
+# declare strptime (Darwin ignores it; it has _DARWIN_C_SOURCE already).
+PIC_WARN += -Wno-format-truncation -D_GNU_SOURCE
 PIC_INC := -Isrc -isystem $(PIC_VENDOR) -isystem vendor/zlib -DHAVE_LIBFOSSIL_CONFIG_H
 PIC_SAN := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
 PIC_LIBS := -lm -lpthread
@@ -185,9 +191,9 @@ test-provider: build/pic/dev/pic build/pic/release/pic build/pic/fake_server
 test-http: build/pic/dev/test_http
 	build/pic/dev/test_http
 
-build/pic/dev/test_files: test/pic/test_files.c src/tools.c src/pic.h $(PIC_NET) build/pic/dev/vendor/libbearssl.a
+build/pic/dev/test_files: test/pic/test_files.c src/tools.c src/image.c src/image.h src/pic.h $(PIC_NET) build/pic/dev/vendor/libbearssl.a
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_files.c src/tools.c $(PIC_NET) \
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_files.c src/tools.c src/image.c $(PIC_NET) \
 		build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
 test-files: build/pic/dev/test_files
@@ -248,16 +254,22 @@ test-pic: test-sse test-tui test-decode test-http test-files test-models test-pr
 	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/sessions.sh --no-faults
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/compact.sh
 	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/compact.sh --no-faults
+	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/images.sh
+	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/images.sh --no-faults
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/events.sh
 	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/events.sh
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/interrupt.sh
 	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/interrupt.sh
+	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/steer.sh
+	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/steer.sh
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/chat.sh
 	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/chat.sh
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/export_pi.sh
 	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/export_pi.sh
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/catalog.sh
 	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/catalog.sh
+	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/cost.sh
+	PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/cost.sh
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" sh test/pic/slash.sh
 	PIC="$(CURDIR)/build/pic/release/pic" sh test/pic/slash.sh
 	ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" sh test/pic/prompts.sh
@@ -274,8 +286,8 @@ build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 test-sse: build/pic/dev/test_sse
 	build/pic/dev/test_sse
 
-PIC_TUI_UNITS := src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/view.c
-build/pic/dev/test_tui: test/tui/test_tui.c $(PIC_TUI_UNITS) src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/tui/view.h
+PIC_TUI_UNITS := src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/view.c src/tui/markdown.c
+build/pic/dev/test_tui: test/tui/test_tui.c $(PIC_TUI_UNITS) src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/tui/view.h src/tui/markdown.h
 	@mkdir -p $(@D)
 	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc -o $@ test/tui/test_tui.c $(PIC_TUI_UNITS)
 

@@ -1,6 +1,7 @@
 /* Skills: discovery, Pi's validation and fallbacks, symlinks, the prompt
  * listing and /skill:name expansion. */
 #include <assert.h>
+#include <ftw.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -176,8 +177,16 @@ static void test_load(void) {
     pic_skills_free(&s);
 }
 
+static int remove_one(const char *path, const struct stat *st, int flag, struct FTW *ftw) {
+    (void)st;
+    (void)flag;
+    (void)ftw;
+    return remove(path);
+}
+
 int main(void) {
     test_load();
+    assert(nftw(root, remove_one, 16, FTW_DEPTH | FTW_PHYS) == 0); /* symlinks removed, not followed */
     puts("PASS: skills: discovery, symlinks, validation, prompt listing, /skill:name expansion");
     return 0;
 }
