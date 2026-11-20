@@ -39,7 +39,7 @@ serve() { # SPEC...: a fresh server, journal and workspace
     i=0
     while [ ! -s "$T/port$n" ]; do
         i=$((i + 1))
-        [ "$i" -lt 100 ] || fail "server did not start"
+        [ "$i" -lt 600 ] || fail "server did not start"
         sleep 0.05
     done
     # ask takes its endpoint from the model: a models.json provider at the fake server.

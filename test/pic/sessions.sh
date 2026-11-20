@@ -28,7 +28,7 @@ spid=$!
 i=0
 while [ ! -s "$T/port" ]; do
     i=$((i + 1))
-    [ "$i" -lt 100 ] || fail "server did not start"
+    [ "$i" -lt 600 ] || fail "server did not start"
     sleep 0.05
 done
 URL="http://127.0.0.1:$(cat "$T/port")/v1/messages"
