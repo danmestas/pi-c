@@ -30,6 +30,7 @@
 #include "models.h"
 #include "pic.h"
 #include "platform.h"
+#include "procs.h"
 #include "prompts.h"
 #include "skills.h"
 #include "sqlite3.h"
@@ -100,7 +101,16 @@ typedef struct {
     int in;       /* a request's command pipe (Pi's RPC lines); -1 when it takes none */
     int out, err; /* read ends; -1 once closed */
     text outbuf, errbuf;
+    long long proc; /* its pic ps row; 0 when none */
 } child;
+
+/* A request child's row ends with it (pic ps). */
+static void run_ended(child *c, int status) {
+    if (c->proc > 0) {
+        pic_proc_end(c->proc, WIFEXITED(status) ? WEXITSTATUS(status) : -1, WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+        c->proc = 0;
+    }
+}
 
 typedef struct {
     const pic_tui_options *o;
@@ -1001,6 +1011,12 @@ static void start_request(app *a, const char *msg) {
         return;
     }
     child_pid = a->run.pid;
+    {
+        char what[PATH_MAX + 8];
+        (void)snprintf(what, sizeof what, "pic --json ask %.200s", msg);
+        pic_proc_scope(a->o->workspace, a->conversation);
+        a->run.proc = pic_proc_start("tui-request", what, (long)a->run.pid, (long)a->run.pid);
+    }
     a->working = 1;
     a->interrupted = a->seen_end = 0;
     a->abort_sent = a->clear_sent = a->clear_notice = 0;
@@ -1505,6 +1521,7 @@ static void pump(app *a) {
             }
             return;
         }
+        run_ended(&a->run, status);
         (void)drain(&a->run);
         if (a->run.outbuf.len) {
             (void)text_add(&a->run.outbuf, "\n", 1);
@@ -3889,9 +3906,9 @@ int pic_tui_main(const pic_tui_options *o) {
     }
     if (a.working && a.run.pid > 0) { /* quitting mid-reply: cancel it, firmly if it must be */
         long t0 = now_ms();
-        int level = 1;
+        int level = 1, status = 0;
         (void)kill(a.run.pid, SIGINT);
-        while (waitpid(a.run.pid, NULL, WNOHANG) == 0) {
+        while (waitpid(a.run.pid, &status, WNOHANG) == 0) {
             struct pollfd p[2] = {{a.run.out, POLLIN, 0}, {a.run.err, POLLIN, 0}};
             (void)poll(p, 2, 100);
             (void)drain(&a.run);
@@ -3900,6 +3917,7 @@ int pic_tui_main(const pic_tui_options *o) {
                 (void)kill(a.run.pid, level == 2 ? SIGTERM : SIGKILL);
             }
         }
+        run_ended(&a.run, status);
         child_pid = 0;
         free(a.run.outbuf.buf);
         free(a.run.errbuf.buf);

@@ -847,6 +847,30 @@ static void send_partial(int report_fd, tail_buf *t) {
     free(notice);
 }
 
+/* Reports to `pic ps` when a sink is set; never fails what it reports. */
+static const pic_proc_sink *proc_sink;
+
+void pic_proc_sink_set(const pic_proc_sink *sink) { proc_sink = sink; }
+
+static long long proc_started(const char *kind, const char *command, pid_t pid) {
+    return proc_sink ? proc_sink->start(kind, command, (long)pid, (long)pid) : -1;
+}
+
+/* The wait status of a process, as an exit code or a signal. */
+static void proc_ended(long long id, int status, int killed) {
+    if (proc_sink && id >= 0) {
+        proc_sink->end(id, !killed && WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+                       killed ? SIGKILL : WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    }
+}
+
+/* A frame with no text: STATUS and a number, for `pic ps`. */
+static void send_note(int report_fd, char status, uint64_t n) {
+    if (write_all(report_fd, &status, 1) == 0) {
+        (void)write_all(report_fd, (const char *)&n, sizeof n);
+    }
+}
+
 static void supervise(const char *workspace, const char *command, int seconds, int gate_fd, int report_fd,
                       const char *output_name) {
     char go = 0, *out, *notice, *result;
@@ -895,6 +919,7 @@ static void supervise(const char *workspace, const char *command, int seconds, i
         _exit(127);
     }
     (void)setpgid(child, child);
+    send_note(report_fd, 'S', (uint64_t)child); /* pic records it: no database after a fork */
     close(pipefd[1]);
     (void)fcntl(pipefd[0], F_SETFL, fcntl(pipefd[0], F_GETFL) | O_NONBLOCK);
     /* The command's exit is noticed by waitpid between polls. Waits start at
@@ -949,6 +974,7 @@ static void supervise(const char *workspace, const char *command, int seconds, i
         while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
         }
     }
+    send_note(report_fd, 'X', (uint64_t)(unsigned)status | (uint64_t)!exited << 32);
     /* Keep what the command wrote after the last poll. */
     while (output_open) {
         char buf[4096];
@@ -1038,6 +1064,7 @@ static char *host_run(void *state, const char *workspace, const char *command, i
     (void)state;
     char *buf = NULL, *full = NULL;
     char head[1 + sizeof(uint64_t)];
+    long long proc_h = -1;
     uint64_t rlen = 0, flen = 0;
     int told = 0;
     if (pipe(gate) != 0) {
@@ -1096,6 +1123,14 @@ static char *host_run(void *state, const char *workspace, const char *command, i
     }
     while (pull(report[0], gate[1], &told, head, sizeof head) == 0) {
         memcpy(&rlen, head + 1, sizeof rlen);
+        if (head[0] == 'S') { /* the command started: its pid */
+            proc_h = proc_started(h->proc_kind ? h->proc_kind : "bash", command, (pid_t)rlen);
+            continue;
+        }
+        if (head[0] == 'X') { /* it ended: the wait status, and whether it was killed */
+            proc_ended(proc_h, (int)(unsigned)rlen, (int)(rlen >> 32));
+            continue;
+        }
         if (head[0] == 'P') { /* live output: emit it and keep waiting */
             char *text = rlen <= MAX_BYTES + 1024 ? malloc((size_t)rlen + 1) : NULL;
             if (!text || pull(report[0], gate[1], &told, text, (size_t)rlen) != 0) {
@@ -1292,6 +1327,11 @@ static void sp_watchdog(const pic_spawn_req *q, int life, int report) {
         _exit(0);
     }
     (void)setpgid(g, g);
+    {
+        char note[1 + sizeof g] = {'G'}; /* pic records it: no database after a fork */
+        memcpy(note + 1, &g, sizeof g);
+        sp_write(report, note, sizeof note);
+    }
     /* pic sees the end of the output from the command alone. */
     if ((null = open("/dev/null", O_RDWR)) >= 0) {
         (void)dup2(null, STDIN_FILENO);
@@ -1324,12 +1364,60 @@ static void sp_watchdog(const pic_spawn_req *q, int life, int report) {
     _exit(0);
 }
 
+/* The watchdog tells its parent the hook's pid ('G' and the pid, first on
+ * the report pipe). A sync hook's parent is pic, which records it; a detached
+ * one's is the process running it on its own, which passes the pid to pic on
+ * detach_fd (pic is the only process that writes the database). */
+static int detach_fd = -1;
+
+typedef struct {
+    int seen;
+    long long handle;
+} sp_note;
+
+static void sp_noted(const pic_spawn_req *q, sp_note *n, pid_t g) {
+    if (n->seen) {
+        return;
+    }
+    n->seen = 1;
+    if (q->detached) {
+        if (detach_fd >= 0) {
+            sp_write(detach_fd, &g, sizeof g);
+        }
+    } else {
+        n->handle = proc_started("sync-hook", q->command, g);
+    }
+}
+
+/* The next tag on the report pipe, taking a 'G' on the way; 0 at its end. */
+static char sp_next_tag(int report, const pic_spawn_req *q, sp_note *n) {
+    for (;;) {
+        char tag;
+        ssize_t got;
+        pid_t g;
+        while ((got = read(report, &tag, 1)) < 0 && errno == EINTR) {
+        }
+        if (got != 1) {
+            return 0;
+        }
+        if (tag != 'G') {
+            return tag;
+        }
+        if (read(report, &g, sizeof g) != (ssize_t)sizeof g) {
+            return 0;
+        }
+        sp_noted(q, n, g);
+    }
+}
+
 static void sp_run(const pic_spawn_req *q, pic_spawn_result *r) {
     int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1}, life[2] = {-1, -1}, report[2] = {-1, -1};
     size_t sent = 0, len = q->input ? q->input_len : 0;
     long start = now_ms(), backstop = start + q->seconds * 1000L + 5000;
     sp_buf ob = {NULL, 0, 0, q->out_cap}, eb = {NULL, 0, 0, q->out_cap};
     pid_t pid;
+    sp_note note = {0, -1};
+    char pending = 0; /* a tag read early, in place of the hook's pid */
     if (pipe(in) != 0 || pipe(out) != 0 || pipe(err) != 0 || pipe(life) != 0 || pipe(report) != 0) {
         (void)snprintf(r->why, sizeof r->why, "cannot start: %s", strerror(errno));
         sp_close(&in[0]), sp_close(&in[1]), sp_close(&out[0]), sp_close(&out[1]), sp_close(&err[0]), sp_close(&err[1]);
@@ -1358,7 +1446,8 @@ static void sp_run(const pic_spawn_req *q, pic_spawn_result *r) {
         sp_close(&in[1]);
     }
     for (int wait_ms = 1;; wait_ms = wait_ms < 50 ? wait_ms * 2 : 50) {
-        struct pollfd p[3] = {{in[1], POLLOUT, 0}, {out[0], POLLIN, 0}, {err[0], POLLIN, 0}};
+        struct pollfd p[4] = {{in[1], POLLOUT, 0}, {out[0], POLLIN, 0}, {err[0], POLLIN, 0},
+                              {note.seen || pending ? -1 : report[0], POLLIN, 0}};
         if (waitpid(pid, NULL, WNOHANG) == pid) {
             break;
         }
@@ -1372,8 +1461,17 @@ static void sp_run(const pic_spawn_req *q, pic_spawn_result *r) {
             }
             break;
         }
-        if (poll(p, 3, wait_ms) < 0 && errno != EINTR) {
+        if (poll(p, 4, wait_ms) < 0 && errno != EINTR) {
             (void)snprintf(r->why, sizeof r->why, "poll: %s", strerror(errno));
+        }
+        if (p[3].revents & POLLIN) {
+            char tag = 0;
+            pid_t g;
+            if (read(report[0], &tag, 1) == 1 && tag == 'G' && read(report[0], &g, sizeof g) == (ssize_t)sizeof g) {
+                sp_noted(q, &note, g);
+            } else {
+                pending = tag ? tag : 'F';
+            }
         }
         if (in[1] >= 0 && p[0].revents) {
             ssize_t w = write(in[1], q->input + sent, len - sent);
@@ -1392,12 +1490,11 @@ static void sp_run(const pic_spawn_req *q, pic_spawn_result *r) {
     sp_pump(&out[0], &ob, q->out_cap);
     sp_pump(&err[0], &eb, q->out_cap);
     {
-        char tag = 0;
+        char tag = pending ? pending : sp_next_tag(report[0], q, &note);
         int status = 0;
-        ssize_t got;
-        while ((got = read(report[0], &tag, 1)) < 0 && errno == EINTR) {
-        }
+        ssize_t got = tag ? 1 : 0;
         if (got == 1 && tag == 'X' && read(report[0], &status, sizeof status) == (ssize_t)sizeof status) {
+            proc_ended(note.handle, status, 0);
             if (WIFEXITED(status)) {
                 r->exited = 1;
                 r->code = WEXITSTATUS(status);
@@ -1406,8 +1503,10 @@ static void sp_run(const pic_spawn_req *q, pic_spawn_result *r) {
             }
         } else if (got == 1 && tag == 'T') {
             r->timed_out = 1;
+            proc_ended(note.handle, 0, 1);
         } else if (got == 1 && tag == 'D') {
             r->cancelled = 1;
+            proc_ended(note.handle, 0, 1);
             (void)snprintf(r->why, sizeof r->why, "interrupted (Ctrl-C); its process group was killed");
         } else {
             (void)snprintf(r->why, sizeof r->why, got == 1 && tag == 'F' ? "cannot start: fork failed" : "its watchdog died");
@@ -1424,7 +1523,12 @@ static void sp_run(const pic_spawn_req *q, pic_spawn_result *r) {
 /* A detached command runs on its own, watchdog and all, in a process that
  * holds neither pic's files nor its output: pic goes on at once. */
 static void sp_detach(const pic_spawn_req *q, pic_spawn_result *r) {
-    pid_t a = fork();
+    int pf[2] = {-1, -1};
+    pid_t a, g = 0;
+    if (pipe(pf) != 0) {
+        pf[0] = pf[1] = -1;
+    }
+    a = fork();
     if (a == 0) {
         pic_spawn_req own = *q;
         pic_spawn_result ignored;
@@ -1434,7 +1538,8 @@ static void sp_detach(const pic_spawn_req *q, pic_spawn_result *r) {
             (void)dup2(null, STDOUT_FILENO);
             (void)dup2(null, STDERR_FILENO);
         }
-        sp_close_inherited(-1, -1);
+        sp_close_inherited(pf[1], -1);
+        detach_fd = pf[1];
         (void)setsid();
         (void)signal(SIGINT, SIG_IGN);
         (void)signal(SIGHUP, SIG_IGN);
@@ -1450,9 +1555,21 @@ static void sp_detach(const pic_spawn_req *q, pic_spawn_result *r) {
         (void)snprintf(r->why, sizeof r->why, "cannot start: %s", strerror(errno));
         return;
     }
+    if (pf[1] >= 0) {
+        close(pf[1]);
+    }
     while (waitpid(a, NULL, 0) < 0 && errno == EINTR) {
     }
     r->started = 1;
+    /* The hook's pid, once its watchdog has forked it (a moment); the end of a
+     * detached hook is not seen, `pic ps` finds it by the pid's liveness. */
+    if (pf[0] >= 0) {
+        struct pollfd p = {pf[0], POLLIN, 0};
+        if (poll(&p, 1, 2000) > 0 && read(pf[0], &g, sizeof g) == (ssize_t)sizeof g) {
+            (void)proc_started("async-hook", q->command, g);
+        }
+        close(pf[0]);
+    }
 }
 
 extern char **environ;

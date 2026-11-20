@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "pic.h"
+#include "procs.h"
 
 /* Pi's bashExecutionToText. */
 char *pic_bash_text(const pic_bash_msg *m) {
@@ -99,6 +100,8 @@ int pic_bash_run(pic_store *s, const char *workspace, const char *session, const
     hooks.started = started;
     hooks.output_name = name;
     hooks.output = &full;
+    hooks.proc_kind = "user-bash";
+    pic_proc_scope(workspace, session && strcmp(session, "latest") != 0 ? session : NULL);
     if (live) {
         hooks.partial = on_partial;
         hooks.partial_ctx = &l;

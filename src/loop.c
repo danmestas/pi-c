@@ -17,6 +17,7 @@
 #include "models.h"
 #include "net.h"
 #include "pic.h"
+#include "procs.h"
 #include "platform.h"
 
 static int sql_fail(pic_store *s) {
@@ -658,7 +659,7 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
     char name[48], *images = NULL;
     partial_ctx pctx = {s, call_id, tool, input};
     pic_tool_hooks hooks = {exec_seconds, commit_started, &ctx, plan, plan_len, name, &output, fetch_output, &image,
-                            emit_partial, &pctx};
+                            emit_partial, &pctx, NULL};
     pic_image attached;
     int is_error = 0, failed;
     char *result;
@@ -1939,6 +1940,20 @@ static int stop_gate(pic_store *s, sqlite3_int64 submission) {
     return 0;
 }
 
+/* What `pic ps` records with the processes started for SUBMISSION. */
+static void scope_processes(pic_store *s, const char *workspace, sqlite3_int64 submission) {
+    sqlite3_stmt *q = NULL;
+    const char *session = NULL;
+    if (sqlite3_prepare_v2(s->db, "SELECT session_id FROM pic_submission WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, submission);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            session = (const char *)sqlite3_column_text(q, 0);
+        }
+    }
+    pic_proc_scope(workspace, session);
+    sqlite3_finalize(q);
+}
+
 int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds) {
     int any_failed = 0;
     sqlite3_int64 open = 0; /* the request events are being sent for */
@@ -1982,6 +1997,9 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
             request_event(s, provider, submission, 1);
         }
         open = submission;
+        if (submission) {
+            scope_processes(s, workspace, submission);
+        }
         if (pic_interrupted) { /* Ctrl-C: cancel this request, keep the rest for later */
             pic_interrupted = 0;
             if (submission) {

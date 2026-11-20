@@ -59,4 +59,22 @@ long long pic_bug_add(const char *workspace, const char *conversation, const cha
 int pic_bugs_each(int (*fn)(void *ctx, long long id, long long ms, const char *workspace, const char *description),
                   void *ctx);
 
+/* A process pic started (picu_proc). ended_ms 0: still running as far as the
+ * row says; exit_code -1: not known; signal 0: none. Text may be NULL. */
+typedef struct {
+    long long id;
+    const char *kind, *command, *workspace, *conversation;
+    long long pid, pgid, owner_pid, start_token, started_ms, ended_ms;
+    int exit_code, signal;
+} pic_proc;
+/* Adds a row (id, owner_pid and started_ms as given; started_ms 0: now); its
+ * id, or -1. Short, and without a full sync. */
+long long pic_proc_add(const pic_proc *p);
+/* Marks a row ended now (once: a row already ended is left as it was). 0 or -1. */
+int pic_proc_finish(long long id, int exit_code, int sig);
+/* Calls fn for each row by id (ALL: finished ones too) until it returns nonzero. 0 or -1. */
+int pic_procs_each(int all, int (*fn)(void *ctx, const pic_proc *p), void *ctx);
+/* Deletes rows that ended (or, never ended, started) before BEFORE_MS. */
+int pic_procs_prune(long long before_ms);
+
 #endif
