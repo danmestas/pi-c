@@ -81,10 +81,11 @@ static void error_text(pic_store *s, int status, const char *body, char *err, si
     sqlite3_finalize(q);
 }
 
-/* Waits ms, serving the side descriptor meanwhile; Ctrl-C ends the wait. */
-static void pause_ms(long ms) {
+/* Waits ms, serving the side descriptor meanwhile; Ctrl-C (or Pi's
+ * abort_retry) ends the wait. */
+static void pause_ms(const pic_store *s, long ms) {
     uint64_t end = pic_platform_get()->mono_ns() + (uint64_t)ms * 1000000u;
-    for (uint64_t now; !pic_interrupted && (now = pic_platform_get()->mono_ns()) < end;) {
+    for (uint64_t now; !pic_interrupted && !(s && s->abort_retry) && (now = pic_platform_get()->mono_ns()) < end;) {
         long left = (long)((end - now) / 1000000u) + 1;
         if (pic_side_fd >= 0 && pic_side_ready) {
             pic_side_poll((int)(left < 1000 ? left : 1000));
@@ -212,10 +213,16 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
             break;
         }
         *retryable = 1;
+        if (s->no_retry || s->abort_retry) {
+            break;
+        }
         if (tryno < HTTP_TRIES) {
             long ms = backoff_ms(post == 0 ? &resp : NULL, tryno);
             pic_ev_retry_wait(s, tryno + 1, HTTP_TRIES, ms, err);
-            pause_ms(ms);
+            pause_ms(s, ms);
+            if (s->abort_retry) {
+                break;
+            }
         }
     }
     pic_cred_wipe(auth_line, sizeof auth_line);
@@ -289,7 +296,7 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
             break;
         }
         if (tryno < HTTP_TRIES) {
-            pause_ms(backoff_ms(post == 0 ? &resp : NULL, tryno));
+            pause_ms(s, backoff_ms(post == 0 ? &resp : NULL, tryno));
         }
     }
     pic_cred_wipe(auth_line, sizeof auth_line);

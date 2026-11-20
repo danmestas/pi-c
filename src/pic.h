@@ -22,6 +22,10 @@ typedef struct pic_store {
     struct pic_events *events; /* live events while running (events.h), or NULL */
     int64_t running;           /* the request pic_run drives, or last drove (0: none yet) */
     int steer_all, follow_up_all; /* deliver every queued message at once, not one at a time */
+    /* Pi's auto retry off (set_auto_retry false): a failed provider request is
+     * not tried again; abort_retry (Pi's abort_retry): the retry under way is
+     * dropped and the request fails with its error. */
+    int no_retry, abort_retry;
     void (*cancelled)(struct pic_store *s); /* after pic_run journals a cancel (Ctrl-C or abort) */
     struct pic_hooks *hooks; /* the configured command hooks (hooks.h), or NULL */
     /* Kept on each request this process admits: its benchmark arm (NULL:
@@ -325,6 +329,11 @@ int pic_session_resolve(pic_store *s, const char *session, char *out, size_t cap
 int pic_session_log(pic_store *s, const char *session, FILE *out);
 /* Asks for SESSION to be compacted before its next request (the id joined in out). */
 int pic_compact_request(pic_store *s, const char *session, const char *instructions, char *out, size_t cap);
+/* Pi's compact: SESSION compacted now, outside any request (loop.c); the
+ * compaction entry in *entry. Errors as Pi's: "Already compacted", "Nothing
+ * to compact (session too small)", "Compaction cancelled" (pic_interrupted). */
+int pic_compact_now(pic_store *s, pic_provider *provider, const char *session, const char *instructions,
+                    sqlite3_int64 *entry);
 /* Finished entries after SINCE as JSON lines (the cursor is the entry number). */
 int pic_export(pic_store *s, const char *workspace, sqlite3_int64 since, FILE *out);
 /* Pi v3 session files (export_pi.c) for SESSION (NULL: every conversation),
@@ -334,6 +343,9 @@ int pic_export_pi(pic_store *s, const char *workspace, const char *dir, const ch
  * piSessionFiles=1) through its latest entry, a running request's included:
  * what a hook reads (hooks.h). */
 int pic_export_pi_head(pic_store *s, const char *workspace, const char *session);
+/* SESSION's path, every entry through its head (a running request's too),
+ * as a JSON array of Pi session entries (malloc'd), or NULL (s->err). */
+char *pic_pi_entries(pic_store *s, const char *session);
 /* SESSION as one self-contained HTML page (export_html.c). */
 int pic_export_html(pic_store *s, const char *session, FILE *out);
 /* The requests of SESSION's conversation tree as JSON lines (tree.c). */

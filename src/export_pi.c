@@ -508,3 +508,39 @@ int pic_export_pi_head(pic_store *s, const char *workspace, const char *session)
     through_head = 0;
     return rc;
 }
+
+char *pic_pi_entries(pic_store *s, const char *session) {
+    sqlite3_stmt *q = NULL;
+    sqlite3_str *out;
+    int step, first = 1;
+    (void)snprintf(entries_sql, sizeof entries_sql, "%s%s%s%s", entries_head, bash_cte, entries_tail, entries_tail2);
+    if (sqlite3_prepare_v2(s->db, entries_sql, -1, &q, NULL) != SQLITE_OK) {
+        (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
+        return NULL;
+    }
+    sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 2, 0);
+    sqlite3_bind_int(q, 3, 1);
+    out = sqlite3_str_new(s->db);
+    sqlite3_str_appendchar(out, 1, '[');
+    while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+        if (!first) {
+            sqlite3_str_appendchar(out, 1, ',');
+        }
+        first = 0;
+        sqlite3_str_appendall(out, (const char *)sqlite3_column_text(q, 1));
+    }
+    sqlite3_str_appendchar(out, 1, ']');
+    if (step != SQLITE_DONE) {
+        (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
+        sqlite3_finalize(q);
+        sqlite3_free(sqlite3_str_finish(out));
+        return NULL;
+    }
+    sqlite3_finalize(q);
+    {
+        char *t = sqlite3_str_finish(out), *copy = t ? strdup(t) : NULL;
+        sqlite3_free(t);
+        return copy;
+    }
+}

@@ -12,8 +12,16 @@
 
 #include "pic.h"
 
-/* expand returns a template's expansion of TEXT (malloc'd), or NULL to keep it. */
+/* expand returns a template's expansion of TEXT (malloc'd), or NULL to keep it.
+ * FD < 0: the caller reads the lines itself and hands each to pic_commands_line. */
 void pic_commands_start(pic_store *s, int fd, char *(*expand)(void *ctx, const char *text), void *ctx);
+/* A command of another type goes to OTHER (rpc.c), which returns 1 when it
+ * answered it; 0 makes it an unknown command. */
+void pic_commands_other(int (*other)(void *ctx, const char *line, const char *type), void *ctx);
+void pic_commands_line(const char *line);
+/* LINE's message and images queued as TYPE ("steer" or "follow_up") for the
+ * running request, answered as COMMAND's response; 0, or -1 when refused. */
+int pic_commands_enqueue(const char *line, const char *command, const char *type, const char *message);
 void pic_commands_stop(void);
 
 #endif
