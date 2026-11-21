@@ -88,6 +88,38 @@ cp -R "$ROOT/test" "$TEST_ROOT/payload/test"
 )
 printf 'remote lifecycle: payload fixture interface passed (native stand-in only)\n'
 
+# The bounded-step helper: a hang records a timeout FAIL and the run moves on.
+if ! command -v timeout > /dev/null 2>&1; then
+    # Minimal stand-in for coreutils `timeout -k K N CMD` where it is absent (macOS).
+    cat > "$TEST_ROOT/bin/timeout" <<'SHIM'
+#!/bin/sh
+shift 2
+n=$1
+shift
+exec perl -e '$n = shift; $p = fork; if (!$p) { exec @ARGV or exit 127 }
+$SIG{ALRM} = sub { kill 9, $p; waitpid $p, 0; exit 124 }; alarm $n; waitpid $p, 0; exit $? >> 8' "$n" "$@"
+SHIM
+    chmod +x "$TEST_ROOT/bin/timeout"
+fi
+{
+    sed -n '/^STEP_SECONDS=/,/^}$/p' "$ROOT/tools/remote/payload.sh" > "$TEST_ROOT/step.sh"
+    cat >> "$TEST_ROOT/step.sh" <<'STEPS'
+step ok 5 true
+step hang 1 sleep 30
+step bad 5 sh -c 'exit 3'
+PIC_BUDGET_SECONDS=10
+step late 5 true
+printf 'fails=%s\n' "$fails"
+STEPS
+    sh "$TEST_ROOT/step.sh" > "$TEST_ROOT/step.out"
+    grep -F 'FAIL: hang timed out after 1s' "$TEST_ROOT/step.out"
+    grep -F 'FAIL: bad exited 3' "$TEST_ROOT/step.out"
+    grep -F 'FAIL: late skipped: overall budget' "$TEST_ROOT/step.out"
+    grep -E 'STEP END ok rc=0 secs=[0-9]+$' "$TEST_ROOT/step.out"
+    grep -Fx 'fails=3' "$TEST_ROOT/step.out"
+    printf 'remote lifecycle: step timeout, budget and timestamps passed\n'
+}
+
 rm -rf "$workspace"
 FAKE_STATE="$TEST_ROOT/supervisor"
 FAKE_HOME=$home
@@ -150,6 +182,11 @@ if sh "$TEST_ROOT/host-entry.sh" start "$nonce" noop; then exit 1; fi
 printf '%s\n' "$nonce" > "$workspace/.upload-complete"
 sh "$TEST_ROOT/host-entry.sh" work "$nonce" noop
 [ "$(/usr/bin/stat -f '%Lp' "$workspace/worker.log")" = 600 ]
+printf 'line one\nline two\n' >> "$workspace/worker.log"
+sh "$TEST_ROOT/host-entry.sh" tail "$nonce" noop > "$TEST_ROOT/tail.out"
+grep -Fx 'line two' "$TEST_ROOT/tail.out"
+grep -F 'worker: ' "$TEST_ROOT/tail.out"
+[ -f "$workspace/worker.log" ]
 sh "$TEST_ROOT/host-entry.sh" teardown "$nonce" noop
 [ ! -e "$workspace" ]
 sh "$TEST_ROOT/host-entry.sh" teardown "$nonce" noop

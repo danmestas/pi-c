@@ -100,6 +100,7 @@ preflight() {
         no_unit "$unit" || fail "unit collision: $unit"
     done
     [ ! -e "$workspace" ] && [ ! -L "$workspace" ] || fail 'workspace collision'
+    [ "$mode" != pic ] || [ -x /usr/bin/timeout ] || fail 'coreutils timeout required'
     fingerprints
     "$compiler" --version
     df -Pk "$home"
@@ -191,6 +192,18 @@ ControlGroup,RuntimeMaxUSec,TimeoutStopUSec,User,Group,NextElapseUSecMonotonic
     done
     if [ ! -e "$workspace" ]; then fail 'EVIDENCE_LOST: workspace absent'; fi
 }
+# Read-only progress: worker state plus the log's last lines. Guard and
+# workspace identity are checked, nothing is written or stopped.
+tail_log() {
+    require_guard
+    require_workspace
+    printf 'worker: %s/%s\n' "$(property "$worker" ActiveState)" "$(property "$worker" SubState)"
+    [ -f "$workspace/worker.log" ] && [ ! -L "$workspace/worker.log" ] || fail 'worker log absent'
+    printf 'log bytes: %s\n' "$(wc -c < "$workspace/worker.log")"
+    # Failures and step timings first: they scroll out of the last lines.
+    grep -E '^FAIL|STEP END|PHASE' -- "$workspace/worker.log" | tail -n 12 | sed 's/^/summary: /' || :
+    tail -n 40 -- "$workspace/worker.log"
+}
 collect() {
     require_guard
     require_workspace
@@ -238,6 +251,7 @@ reconcile() {
     printf 'reconcile: clean\n'
 }
 case "$action" in
+    tail) tail_log ;;
     preflight|start|upload|work|observe|collect|teardown|reconcile) "$action" ;;
     *) fail 'invalid action' ;;
 esac
