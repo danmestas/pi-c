@@ -163,6 +163,20 @@ pic check > /dev/null || fail "same path: integrity"
 [ "$(result_order)" = "0 1 2 3" ] || fail "same path: results in order $(result_order)"
 printf 'PASS: calls on the same file run in call order\n'
 
+# Two spellings of one new file are one file: the edit waits for the write.
+for round in 1 2 3; do
+    fresh
+    mkdir "$WS/sub"
+    printf 'tool write ./n.txt one%sraw edit {"path":"n.txt","edits":[{"oldText":"one","newText":"two"}]}%sraw edit {"path":"sub/../n.txt","edits":[{"oldText":"two","newText":"three"}]}\ntext done\n' \
+        "$TAB" "$TAB" > "$T/spell.script"
+    pic submit k1 'spellings' > /dev/null
+    pic run --script "$T/spell.script" || fail "spellings: run"
+    pic check > /dev/null || fail "spellings: integrity"
+    [ "$(cat "$WS/n.txt")" = three ] || fail "spellings round $round: content $(cat "$WS/n.txt"): $(q "SELECT ordinal, result FROM pic_effect")"
+    [ "$(q "SELECT count(*) FROM pic_effect WHERE is_error = 1")" = 0 ] || fail "spellings round $round: $(q "SELECT ordinal, result FROM pic_effect")"
+done
+printf 'PASS: ./n.txt, n.txt and sub/../n.txt are one file\n'
+
 # An image read that finishes before an earlier call waits for its turn,
 # then lands with its image attached to its own result.
 fresh
@@ -199,6 +213,29 @@ q "SELECT status, error FROM pic_submission" | grep -q '^failed|cancelled$' || f
 [ "$(result_order)" = "0 1 2" ] || fail "abort: results in order $(result_order)"
 printf 'PASS: Ctrl-C aborts every running call\n'
 
+# Every tool_execution_start has its end: Ctrl-C ends a read stuck in open,
+# and a write waiting for it on the same file, which never runs, ends as
+# cancelled, as Pi ends calls an abort kept from running.
+fresh
+mkfifo "$WS/pipe"
+printf 'tool raw read {"path":"pipe"}%swrite pipe never%sexec touch running; sleep 30\ntext done\n' "$TAB" "$TAB" > "$T/pair.script"
+pic submit k1 'pairs' > /dev/null
+perl -e '$SIG{INT} = "DEFAULT"; setpgrp(0, 0); exec @ARGV or die' "$PIC" --db "$DB" --workspace "$WS" --json \
+    run --script "$T/pair.script" > "$T/pair.jsonl" 2> "$T/pair.err" &
+leader=$!
+await "$WS/running"
+sleep 0.3
+kill -INT -"$leader"
+wait "$leader" 2>/dev/null && fail "pairs: exit status 0 after a cancel"
+pic check > /dev/null || fail "pairs: integrity"
+[ "$(grep -c '^{"type":"tool_execution_start"' "$T/pair.jsonl")" = 3 ] && [ "$(grep -c '^{"type":"tool_execution_end"' "$T/pair.jsonl")" = 3 ] ||
+    fail "pairs: $(types "$T/pair.jsonl")"
+grep '^{"type":"tool_execution_end","toolCallId":"toolu_fake_0_1"' "$T/pair.jsonl" | grep -q 'cancelled before it ran' ||
+    fail "pairs: waiting write's end: $(grep toolu_fake_0_1 "$T/pair.jsonl")"
+[ "$(q "SELECT state FROM pic_effect WHERE ordinal = 1")" = skipped ] || fail "pairs: write $(q "SELECT state FROM pic_effect WHERE ordinal = 1")"
+[ -p "$WS/pipe" ] || fail "pairs: the write ran"
+printf 'PASS: every start has its end when Ctrl-C keeps a call from running\n'
+
 # An abort command (Pi's RPC abort, here on --commands) does the same.
 fresh
 pic submit k1 'abort' > /dev/null
@@ -217,6 +254,28 @@ pic check > /dev/null || fail "abort command: integrity"
     fail "abort command: $(q "SELECT ordinal, state, result FROM pic_effect")"
 grep -q '"command":"abort","success":true' "$T/abort.ev" || fail "abort command: no response"
 printf 'PASS: an abort command aborts every running call\n'
+
+# Calls die with pic: kill -9 it while a read is stuck (opening a FIFO with
+# no writer) and a command runs, and a pic started at once gets the journal;
+# the read, a replay-safe call, runs again, the command is unknown.
+fresh
+mkfifo "$WS/stuck"
+printf 'tool raw read {"path":"stuck"}%sexec touch running; sleep 30\ntext done\n' "$TAB" > "$T/orphan.script"
+pic submit k1 'orphan' > /dev/null
+"$PIC" --db "$DB" --workspace "$WS" run --script "$T/orphan.script" 2>/dev/null &
+victim=$!
+await "$WS/running"
+sleep 0.5 # the read, started alongside, is blocked in open by now (the journal is pic's while it runs)
+kill -9 "$victim"
+wait "$victim" 2>/dev/null || true
+rm "$WS/stuck"
+printf 'unstuck\n' > "$WS/stuck"
+pic run --script "$T/orphan.script" 2> "$T/orphan.err" || fail "orphan: restart: $(cat "$T/orphan.err")"
+pic check > /dev/null || fail "orphan: integrity"
+[ "$(q "SELECT state FROM pic_effect WHERE ordinal = 0")" = done ] && q "SELECT result FROM pic_effect WHERE ordinal = 0" | grep -q unstuck ||
+    fail "orphan: read $(q "SELECT state, result FROM pic_effect WHERE ordinal = 0")"
+[ "$(q "SELECT state FROM pic_effect WHERE ordinal = 1")" = unknown ] || fail "orphan: command $(q "SELECT state FROM pic_effect WHERE ordinal = 1")"
+printf 'PASS: calls die with a killed pic, and a restart gets the journal at once\n'
 
 # Hooks still fire per call: every PreToolUse before any call runs, in call
 # order (Pi prepares calls before running them), a deny skipping only its
@@ -263,7 +322,7 @@ text done
 EOF
 lines() { if [ -f "$T/ledger-$1" ]; then wc -l < "$T/ledger-$1" | tr -d ' '; else echo 0; fi; }
 state() { q "SELECT state FROM pic_effect WHERE ordinal = $1"; }
-crashed=0
+crashed=0 deferred=0
 for point in after-started:1 after-started:2 after-started:3 after-started:4 after-exec:1 after-exec:2 after-exec:3 \
     after-exec:4 after-result:1 after-result:2 after-result:3 after-result:4; do
     fresh
@@ -282,6 +341,9 @@ for point in after-started:1 after-started:2 after-started:3 after-started:4 aft
     # What the journal holds now decides what recovery may do.
     before=""
     for o in 0 1 2 3; do before="$before $(state $o):$(lines $o)"; done
+    # A call done before an earlier one, its result held back for its turn.
+    [ "$(q "SELECT count(*) FROM pic_effect f WHERE f.state = 'done' AND NOT EXISTS (SELECT 1 FROM pic_entry e WHERE e.effect_id = f.id)")" = 0 ] ||
+        deferred=1
     pic run --script "$T/crash.script" 2> "$T/rerun.err" || fail "$point: rerun: $(cat "$T/rerun.err")"
     pic check > /dev/null || fail "$point: integrity"
     q "SELECT status FROM pic_submission" | grep -q '^answered$' || fail "$point: not answered"
@@ -314,3 +376,58 @@ for point in after-started:1 after-started:2 after-started:3 after-started:4 aft
     printf 'PASS: crash at %s (%s ) recovered\n' "$point" "$before"
 done
 [ "$crashed" = 1 ] || fail "no crash left an unsafe call started"
+[ "$deferred" = 1 ] || fail "no crash left a done call waiting for its entry"
+
+recover_wait() { # the orphans of a crashed run gone
+    i=0
+    while ps -ax -o command | grep -F -- "$DB" | grep -v grep > /dev/null; do
+        i=$((i + 1)); [ "$i" -lt 200 ] || fail "$1: orphaned calls still running"; sleep 0.05
+    done
+}
+
+# A crash while an image result waits in memory for an earlier call: the
+# read (replay-safe) runs again and keeps its image; the command is unknown.
+fresh
+printf '%s' "$PNG_B64" | base64 -d > "$WS/dot.png" 2>/dev/null || printf '%s' "$PNG_B64" | base64 -D > "$WS/dot.png"
+printf 'tool exec sleep 0.5; printf x >> "%s/ledger-img"%sraw read {"path":"dot.png"}\ntext done\n' "$T" "$TAB" > "$T/heldimg.script"
+pic submit k1 'held image' > /dev/null
+# after-exec:1 is the read's result arriving; :2 the command's, the image held meanwhile.
+if env PIC_CRASH_AT=after-exec:2 "$PIC" --db "$DB" --workspace "$WS" run --script "$T/heldimg.script" 2> "$T/crash.err"; then
+    fail "held image: no crash"
+fi
+recover_wait "held image"
+[ "$(state 0) $(state 1)" = "started started" ] || fail "held image: before recovery $(state 0) $(state 1)"
+pic run --script "$T/heldimg.script" 2> "$T/rerun.err" || fail "held image: rerun: $(cat "$T/rerun.err")"
+pic check > /dev/null || fail "held image: integrity"
+[ "$(state 0) $(state 1)" = "unknown done" ] || fail "held image: after recovery $(state 0) $(state 1)"
+[ "$(result_order)" = "0 1" ] || fail "held image: results in order $(result_order)"
+[ "$(q "SELECT count(*) FROM pic_attachment a JOIN pic_entry e ON e.seq = a.entry_seq JOIN pic_effect f ON f.id = e.effect_id WHERE f.ordinal = 1")" = 1 ] ||
+    fail "held image: attachment lost"
+[ "$(wc -c < "$T/ledger-img" | tr -d ' ')" = 1 ] || fail "held image: command ran again"
+printf 'PASS: a crash with an image result held in memory recovers
+'
+
+# An earlier call left to run again (a read stuck in open, replay-safe)
+# while a later command finished: recovery leaves the done call waiting
+# behind the intent, and both results land in call order once it runs.
+fresh
+mkfifo "$WS/slow"
+printf 'tool raw read {"path":"slow"}%sexec printf y >> "%s/ledger-late"\ntext done\n' "$TAB" "$T" > "$T/late.script"
+pic submit k1 'late' > /dev/null
+if env PIC_CRASH_AT=after-result:1 "$PIC" --db "$DB" --workspace "$WS" run --script "$T/late.script" 2> "$T/crash.err"; then
+    fail "intent first: no crash"
+fi
+recover_wait "intent first"
+[ "$(state 0) $(state 1)" = "started done" ] || fail "intent first: before recovery $(state 0) $(state 1)"
+rm "$WS/slow"
+printf 'arrived\n' > "$WS/slow"
+pic check > /dev/null || fail "intent first: recovered journal fails pic check" # opens, recovers, checks
+[ "$(state 0) $(state 1)" = "intent done" ] || fail "intent first: after recovery $(state 0) $(state 1)"
+[ "$(q "SELECT count(*) FROM pic_entry WHERE kind = 'tool_result'")" = 0 ] || fail "intent first: an entry jumped the queue"
+pic run --script "$T/late.script" 2> "$T/rerun.err" || fail "intent first: rerun: $(cat "$T/rerun.err")"
+pic check > /dev/null || fail "intent first: integrity"
+[ "$(state 0) $(state 1)" = "done done" ] || fail "intent first: $(state 0) $(state 1)"
+[ "$(result_order)" = "0 1" ] || fail "intent first: results in order $(result_order)"
+q "SELECT result FROM pic_effect WHERE ordinal = 0" | grep -q arrived || fail "intent first: read $(q "SELECT result FROM pic_effect WHERE ordinal = 0")"
+[ "$(wc -c < "$T/ledger-late" | tr -d ' ')" = 1 ] || fail "intent first: command ran again"
+printf 'PASS: an earlier intent and a later done call recover in call order\n'

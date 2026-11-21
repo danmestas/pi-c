@@ -22,6 +22,9 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 #include "net.h"
 
@@ -148,6 +151,37 @@ static void child_on_signal(int sig) {
     pic_interrupted = 1;
 }
 
+/* pic gone (its end of the socket closed): a call dies with it, whatever it
+ * is doing, so it holds no lock a restarted pic needs; a command it started
+ * is killed by its supervisor, which sees the call gone. SIGIO comes on
+ * every arrival; only EOF ends the call. */
+static void child_on_io(int sig) {
+    char c;
+    int saved = errno;
+    (void)sig;
+    if (recv(child_fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
+        _exit(0);
+    }
+    errno = saved;
+}
+
+static void child_watch_parent(pid_t parent) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = child_on_io;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGIO, &sa, NULL);
+#ifdef __linux__
+    (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
+    (void)fcntl(child_fd, F_SETOWN, getpid());
+    (void)fcntl(child_fd, F_SETFL, fcntl(child_fd, F_GETFL) | O_ASYNC);
+    if (getppid() != parent) {
+        _exit(0); /* pic died before the watch was set */
+    }
+}
+
 /* While a command runs, the only thing pic sends is 'c'; EOF is pic gone. */
 static void child_side_ready(void) {
     char c = 0;
@@ -224,7 +258,7 @@ static void child_proc_end(long long id, int exit_code, int sig) {
 
 static const pic_proc_sink child_sink = {child_proc_start, child_proc_end};
 
-static void child_main(const char *workspace, const pic_par_call *c, int fd) {
+static void child_main(const char *workspace, const pic_par_call *c, int fd, pid_t parent, const sigset_t *mask) {
     struct sigaction sa;
     pic_tool_output output = {NULL, 0};
     struct pic_tool_image image = {NULL, NULL, 0, 0, 0};
@@ -236,6 +270,7 @@ static void child_main(const char *workspace, const pic_par_call *c, int fd) {
     int is_error = 0;
     char *result, flag;
     child_fd = fd;
+    child_watch_parent(parent);
     /* Ctrl-C to the terminal's group, or a TERM or HUP to it, aborts what
      * runs here and still reports, as pic's own Ctrl-C does; a second one
      * is pic's to act on. */
@@ -246,6 +281,7 @@ static void child_main(const char *workspace, const pic_par_call *c, int fd) {
     (void)sigaction(SIGTERM, &sa, NULL);
     (void)sigaction(SIGHUP, &sa, NULL);
     (void)signal(SIGPIPE, SIG_IGN);
+    (void)sigprocmask(SIG_SETMASK, mask, NULL);
     pic_side_fd = fd;
     pic_side_ready = child_side_ready;
     pic_proc_sink_set(&child_sink);
@@ -299,6 +335,14 @@ static void finish(slot *sl, pic_par_call *c, char *result, int is_error) {
         }
         sl->pid = 0;
     }
+    /* A call that ended without reporting its processes' ends (killed, or
+     * dead): its supervisor kills a command when the call is gone. */
+    for (size_t k = 0; k < sl->nprocs; k++) {
+        const pic_proc_sink *sink = pic_proc_sink_get();
+        if (sink && sl->procs[k] >= 0) {
+            sink->end(sl->procs[k], -1, SIGKILL);
+        }
+    }
     free(sl->procs);
     sl->procs = NULL;
     sl->nprocs = 0;
@@ -320,7 +364,8 @@ static void run_here(const char *workspace, slot *sl, pic_par_call *c) {
 
 static void start(const char *workspace, slot *slots, pic_par_call *calls, size_t n, size_t i) {
     int sv[2];
-    pid_t pid;
+    pid_t pid, self = getpid();
+    sigset_t stop, saved;
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
         run_here(workspace, &slots[i], &calls[i]);
         return;
@@ -328,6 +373,13 @@ static void start(const char *workspace, slot *slots, pic_par_call *calls, size_
     /* Neither end reaches a command the child execs. */
     (void)fcntl(sv[0], F_SETFD, FD_CLOEXEC);
     (void)fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+    /* Blocked across fork: an abort cannot kill the child before it has its
+     * handlers (child_main unblocks them). */
+    sigemptyset(&stop);
+    sigaddset(&stop, SIGINT);
+    sigaddset(&stop, SIGTERM);
+    sigaddset(&stop, SIGHUP);
+    (void)sigprocmask(SIG_BLOCK, &stop, &saved);
     pid = fork();
     if (pid == 0) {
         /* pic's ends of the other calls: only pic may hold them, so each
@@ -338,8 +390,9 @@ static void start(const char *workspace, slot *slots, pic_par_call *calls, size_
             }
         }
         close(sv[0]);
-        child_main(workspace, &calls[i], sv[1]);
+        child_main(workspace, &calls[i], sv[1], self, &saved);
     }
+    (void)sigprocmask(SIG_SETMASK, &saved, NULL);
     close(sv[1]);
     if (pid < 0) {
         close(sv[0]);
@@ -402,6 +455,7 @@ static int serve(slot *sl, pic_par_call *c) {
         uint64_t id = get_u64(&r), code = get_u64(&r), sig = get_u64(&r);
         if (!r.bad && sink && id >= 1 && id <= sl->nprocs && sl->procs[id - 1] >= 0) {
             sink->end(sl->procs[id - 1], (int)(int64_t)code, (int)(int64_t)sig);
+            sl->procs[id - 1] = -1;
         }
         break;
     }
@@ -499,7 +553,10 @@ void pic_par_run(const char *workspace, pic_par_call *calls, size_t n) {
             }
             running++;
             if (pic_interrupted && !slots[i].told) {
+                /* 'c' for a command's supervisor to kill it and report;
+                 * SIGINT ends a wait a tool is blocked in (EINTR). */
                 slots[i].told = write_all(slots[i].fd, "c", 1) == 0;
+                (void)kill(slots[i].pid, SIGINT);
             }
             p[np++] = (struct pollfd){slots[i].fd, POLLIN, 0};
         }

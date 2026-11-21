@@ -40,7 +40,7 @@ sgr() { printf '\033[%sm' "$1"; }
 has() { grep -aqF "$(sgr "$2")" "$T/$1.tx"; } # TRANSCRIPT SGR-PARAMS
 dark_bg='48;2;33;59;73'
 light_bg='48;2;223;231;236'
-say() { printf 'expect pic fake/m\nsend hello\\r\nexpect Hello, "world"\nsend \\x04\nexpect pic: conversation\n'; } # one message, then quit
+say() { printf 'expect pic fake/m\nsend hello\\r\nexpect Hello, "world"\nsend \\x04\\x04\nexpect pic: conversation\n'; } # one message, then quit
 
 say | drive dark truecolor
 has dark "$dark_bg" || fail "dark: the user message is not on Pi's dark userMessageBg"
@@ -89,7 +89,7 @@ expect pic fake/m
 expect Invalid theme
 expect Missing required color tokens
 expect Theme "nosuch" not found; using the system theme
-send \x04
+send \x04\x04
 EOF2
 printf 'PASS: an unknown theme and an invalid theme file are reported, and the system theme is used\n'
 rm -f "$T/home/.pic/themes/broken.json"
@@ -105,7 +105,7 @@ send /reload\r
 expect reloaded
 send hello\r
 expect Hello, "world"
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF2
 has project '48;2;101;67;33' || fail "project: the trusted workspace's theme (#654321) was not used after /reload"
@@ -127,7 +127,7 @@ send \r
 expect theme: light
 send hello\r
 expect Hello, "world"
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF2
 has settings "$light_bg" || fail "settings: choosing light in the theme picker did not switch to it"
@@ -141,10 +141,10 @@ cat > "$T/home/.pic/keybindings.json" <<'EOF2'
 EOF2
 drive keys truecolor <<'EOF2'
 expect pic fake/m
-send \x04
+send \x04\x04
 send /hotkeys\r
 expect (app.exit)
-send \x11
+send \x11\x11
 EOF2
 printf 'PASS: a keybindings.json rebinding takes effect (ctrl+q exits; ctrl+d no longer does)\n'
 
@@ -156,7 +156,7 @@ expect pic fake/m
 expect "ctrl+ctrl+q" is not a valid key for app.exit
 expect unknown action "nonsense.action" is ignored
 expect ctrl+r is bound to more than one action
-send \x04
+send \x04\x04
 EOF2
 printf 'PASS: invalid keys, unknown actions and conflicts are reported\n'
 
@@ -164,7 +164,7 @@ printf 'PASS: invalid keys, unknown actions and conflicts are reported\n'
 rm -f "$T/home/.pic/keybindings.json"
 drive reload truecolor <<'EOF2'
 expect pic fake/m
-send \x11
+send \x11\x11
 send /hotkeys\r
 expect (app.exit)
 send !!printf '{"app.exit":"ctrl+q"}' > "$HOME/.pic/keybindings.json"\r
@@ -173,10 +173,10 @@ send /reload\r
 expect reloaded
 send /hotkeys\r
 expect ctrl+q
-send \x04
+send \x04\x04
 send /hotkeys\r
 expect (app.exit)
-send \x11
+send \x11\x11
 EOF2
 printf 'PASS: /hotkeys lists the bindings and /reload applies a changed keybindings.json\n'
 
@@ -191,7 +191,7 @@ send /reload\r
 expect reloaded
 send hello\r
 expect Hello, "world"
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF2
 has reloadtheme '48;2;18;52;86' || fail "/reload did not pick up the theme file added while pic ran"
@@ -205,7 +205,7 @@ send abc\\\r
 send def
 expect def
 send \x0c
-send \x11
+send \x11\x11
 send \e
 wait 100
 send \e
@@ -213,6 +213,6 @@ wait 200
 send /hotkeys\r
 expect (app.exit)
 expect (app.screen.redraw)
-send \x04
+send \x04\x04
 EOF2
 printf 'PASS: backslash-Enter, Ctrl+L redraw, Esc Esc and Ctrl+Q behave as Claude Code'"'"'s defaults do\n'

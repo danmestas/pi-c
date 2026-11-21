@@ -104,17 +104,20 @@ static int append_result(pic_store *s, sqlite3_int64 submission, const char *bod
 /* Inside a transaction: the tool_result entries of settled calls, in call
  * order. A call's entry waits while an earlier call of its turn is unsettled,
  * so calls that finish out of order still reach the model in the order it
- * made them (Pi's message order). SUBMISSION 0: every submission. */
-static int flush_results(pic_store *s, sqlite3_int64 submission) {
-    return run_stmt(s,
-                    "INSERT INTO pic_entry(submission_id,kind,body,effect_id)"
-                    " SELECT a.submission_id,'tool_result',f.result,f.id FROM pic_effect f JOIN pic_entry a ON a.seq=f.entry_seq"
-                    " WHERE (?1 = 0 OR a.submission_id = ?1) AND f.state IN ('done','unknown','skipped')"
-                    " AND NOT EXISTS (SELECT 1 FROM pic_entry r WHERE r.kind='tool_result' AND r.effect_id=f.id)"
-                    " AND NOT EXISTS (SELECT 1 FROM pic_effect g WHERE g.entry_seq=f.entry_seq AND g.ordinal<f.ordinal"
-                    "  AND g.state IN ('intent','started'))"
-                    " ORDER BY f.entry_seq, f.ordinal",
-                    "i", submission);
+ * made them (Pi's message order). EFFECT: the turn of that call alone (its
+ * calls by the effect index, their results by pic_entry_effect), as each
+ * call settles; 0: every turn, for recovery and cancel. */
+#define FLUSH_SQL(where)                                                                                               \
+    "INSERT INTO pic_entry(submission_id,kind,body,effect_id)"                                                         \
+    " SELECT a.submission_id,'tool_result',f.result,f.id FROM pic_effect f JOIN pic_entry a ON a.seq=f.entry_seq"      \
+    " WHERE " where " f.state IN ('done','unknown','skipped')"                                                         \
+    " AND NOT EXISTS (SELECT 1 FROM pic_entry r WHERE r.effect_id=f.id AND r.kind='tool_result')"                      \
+    " AND NOT EXISTS (SELECT 1 FROM pic_effect g WHERE g.entry_seq=f.entry_seq AND g.ordinal<f.ordinal"                \
+    "  AND g.state IN ('intent','started'))"                                                                           \
+    " ORDER BY f.entry_seq, f.ordinal"
+static int flush_results(pic_store *s, sqlite3_int64 effect) {
+    return effect ? run_stmt(s, FLUSH_SQL("f.entry_seq = (SELECT entry_seq FROM pic_effect WHERE id = ?1) AND"), "i", effect)
+                  : pic_exec(s, FLUSH_SQL(""));
 }
 
 /* Inside a transaction: IMAGES become the attachments of entry SEQ, or of
@@ -692,7 +695,7 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
                       "tii", result, (sqlite3_int64)is_error, effect) != 0 ||
              sqlite3_changes(s->db) != 1 || append_result(s, submission, result, effect) != 0 ||
              pic_attach_images(s, sqlite3_last_insert_rowid(s->db), 0, &attached, image.data ? 1 : 0) != 0 ||
-             (output.data && store_output(s, effect, &output) != 0) || flush_results(s, submission) != 0 ||
+             (output.data && store_output(s, effect, &output) != 0) || flush_results(s, effect) != 0 ||
              pic_commit(s) != 0;
     free(output.data);
     if (!failed && image.data && s->events && s->events->json) {
@@ -865,7 +868,7 @@ static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const pending *
         if (pic_begin(s) != 0 ||
             run_stmt(s, "UPDATE pic_effect SET state='skipped', result=?, is_error=1 WHERE id=? AND state='intent'", "ti", reason,
                      p->effect) != 0 ||
-            sqlite3_changes(s->db) != 1 || flush_results(s, submission) != 0 || pic_commit(s) != 0) {
+            sqlite3_changes(s->db) != 1 || flush_results(s, p->effect) != 0 || pic_commit(s) != 0) {
             pic_rollback(s);
             free(reason);
             return -1;
@@ -1023,6 +1026,8 @@ typedef struct {
      * turn; report: journaled in the transaction under way, its end event due. */
     char *result;
     int is_error, report;
+    int ran; /* given to pic_par_run; ended: pic_par_run's done came */
+    int ended;
 } par_item;
 
 struct par_batch {
@@ -1053,7 +1058,7 @@ static int par_settle(par_batch *b) {
     for (;;) {
         sqlite3_int64 next = 0;
         par_item *it = NULL;
-        if (flush_results(b->s, b->submission) != 0 ||
+        if (flush_results(b->s, b->items[0].p.effect) != 0 ||
             query_int(b->s,
                       "SELECT f.id FROM pic_effect f WHERE f.entry_seq = ? AND NOT EXISTS (SELECT 1 FROM pic_entry r"
                       " WHERE r.kind='tool_result' AND r.effect_id=f.id) ORDER BY f.ordinal LIMIT 1",
@@ -1092,6 +1097,7 @@ static void par_done(void *ctx, char *result, int is_error) {
     par_batch *b = it->batch;
     pic_store *s = b->s;
     int failed;
+    it->ended = 1;
     if (!result) {
         par_free_result(it);
         if (it->started.started) {
@@ -1196,12 +1202,21 @@ static int run_parallel(pic_store *s, const char *workspace, int exec_seconds, s
         }
         calls[ncalls++] = (pic_par_call){p->tool, &p->args, &it->hooks, it->key,
                                          strcmp(p->tool, "read") != 0, par_done, it};
+        it->ran = 1;
         pic_ev_tool_start(s, p->call_id ? p->call_id : "", p->tool, it->input, p->command ? p->command : p->path);
     }
     if (rc == 0 && ncalls) {
         s->err[0] = '\0';
         pic_par_run(workspace, calls, ncalls);
         rc = b.failed ? -1 : 0;
+    }
+    /* Every start has its end, as in Pi: a call an abort kept from running
+     * ends as pic_run's cancel journals it. */
+    for (size_t i = 0; i < b.n; i++) {
+        if (b.items[i].ran && !b.items[i].ended) {
+            pic_ev_tool_end(s, b.items[i].p.call_id ? b.items[i].p.call_id : "", b.items[i].p.tool,
+                            "error: cancelled before it ran", NULL, 1);
+        }
     }
     for (size_t i = 0; i < b.n; i++) {
         par_free_result(&b.items[i]);
@@ -1228,7 +1243,7 @@ static int cancel_submission(pic_store *s, sqlite3_int64 submission) {
                     "UPDATE pic_effect SET state='skipped', result='error: cancelled before it ran', is_error=1"
                     " WHERE state='intent' AND entry_seq IN (SELECT seq FROM pic_entry WHERE submission_id=?)",
                     "i", submission) != 0 ||
-                   flush_results(s, submission) != 0 || fail_submission(s, submission, "cancelled") != 0
+                   flush_results(s, 0) != 0 || fail_submission(s, submission, "cancelled") != 0
                ? -1
                : 0;
 }
@@ -3148,7 +3163,8 @@ int pic_sessions_json(pic_store *s, FILE *out) {
 }
 
 /* pic log --json: the conversation's path, one object per entry, for a
- * client to show a resumed conversation. Thinking is left out. */
+ * client to show a resumed conversation: a reply's content blocks in order
+ * (thinking, text, tool calls) and the usage of the request that made it. */
 int pic_session_log_json(pic_store *s, const char *session, FILE *out) {
     sqlite3_stmt *q = NULL;
     char id[64];
@@ -3176,6 +3192,9 @@ int pic_session_log_json(pic_store *s, const char *session, FILE *out) {
             "  'tool', f.tool, 'callId', f.call_id,"
             "  'isError', CASE WHEN f.id IS NOT NULL THEN json(iif(f.is_error,'true','false')) END,"
             "  'tokensBefore', e.tokens_before,"
+            "  'content', CASE WHEN e.kind IN ('assistant','answer') AND json_valid(e.body) THEN json(e.body) END,"
+            "  'usage', json((SELECT g.usage FROM pic_generation g WHERE g.entry_seq = e.seq AND g.state = 'done'"
+            "    AND json_valid(g.usage) ORDER BY g.id DESC LIMIT 1)),"
             "  'bash', CASE WHEN b.entry_seq IS NOT NULL THEN json_object('command', b.command, 'output', b.output,"
             "    'exitCode', b.exit_code, 'cancelled', json(iif(b.cancelled,'true','false')),"
             "    'truncated', json(iif(b.truncated,'true','false')), 'excludeFromContext', json(iif(b.exclude,'true','false'))) END))"
