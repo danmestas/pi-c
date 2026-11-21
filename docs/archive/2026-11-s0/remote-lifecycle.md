@@ -4,7 +4,7 @@ This is one explicit, bounded qualification procedure for trusted C fixtures on 
 
 ## Resources and authority
 
-`tools/remote/run.sh prepare DIR NONCE MODE` first creates a private off-host manifest and source/control snapshots. NONCE is 16 lowercase hexadecimal characters; MODE is noop, disconnect, timeout, or filc. The exact workspace is `$REMOTE_HOME/.pi-c-s0-NONCE`.
+`tools/remote/run.sh prepare DIR NONCE MODE` first creates a private off-host manifest and source/control snapshots. NONCE is 16 lowercase hexadecimal characters; MODE is noop, disconnect, timeout, filc, or pic. The exact workspace is `$REMOTE_HOME/.pi-c-s0-NONCE`.
 
 Each run lists four transient SYSTEM-manager units:
 
@@ -39,6 +39,16 @@ make filc-remote REMOTE_RUN="$run"
 `filc-remote` verifies an already executed, explicitly supplied run; it does not silently launch host jobs. Starting a new run remains the explicit operator procedure above. There is no nightly job.
 
 The source payload is an allowlist: existing qualification C files/header, saved corpus, and payload shell. It does not include a user's databases, credentials, the whole repository, or the third-party Pi checkout. Snapshots and manifest collisions are refused. Collection is bounded to256MiB/128 entries and rejects links, traversal, duplicate files, forged source hashes, and injected local validation metadata.
+
+## pic mode: bounded steps, budget, progress
+
+`payload.sh pic` runs every test script and binary as `timeout -k 10 N env ...` (coreutils, required at preflight): `STEP_SECONDS` 900 per test, `BUILD_SECONDS` 1200 per compile. A timeout prints `FAIL: NAME timed out after Ns`, a non-zero exit prints `FAIL: NAME exited RC`, the step is counted and the run continues; any counted failure makes `result.txt` FAIL. `worker.log` gets `STEP START` / `STEP END name rc= secs=` lines and `PHASE START/END` lines, UTC-timestamped.
+
+Worst case: `PIC_BUDGET_SECONDS` (6000) caps the whole run. Each step's limit is clamped to the remaining budget; once under 30 s remain, later steps are recorded as `FAIL: NAME skipped: overall budget exhausted` without running. The worker therefore ends by about 6000 + 10 s kill grace, against `worker_seconds` 6600 and a 7200 s lease: at least about 1100 s remain to collect before the guard cleans. Collect promptly after the worker exits; teardown refuses without verified collection.
+
+Progress: `run.sh tail DIR` is read-only (guard and workspace identity checked, nothing stopped or written on the host). It prints the worker state, log size and the last 40 log lines, and appends each sample to `DIR/worker-tail.log` locally, so the last observed lines survive even if the host later loses the workspace. Poll it during the run.
+
+An empty `evidence.partial.tar` means `collect` failed before `tar` started (workspace already cleaned, `EVIDENCE_LOST`, or the worker still running); the host `fail` messages go to stderr only. `worker.log` is precreated by the run owner and appended unbuffered by systemd, so a partial log is on disk as long as the workspace is.
 
 ## Completion, failure, and teardown
 
