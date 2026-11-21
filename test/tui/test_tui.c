@@ -1030,6 +1030,9 @@ static void test_view(void)
     d = tui_diff_text("", "new\n");
     check_str("diff from nothing", d, "+new");
     free(d);
+    d = tui_diff_numbered("b\nc\n", "b\nX\nY\n", 9, 9, 2);
+    check_str("numbered diff", d, "  9 b\n-10 c\n+10 X\n+11 Y");
+    free(d);
     pass("view: edit diff");
 
     {

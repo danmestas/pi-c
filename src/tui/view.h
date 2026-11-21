@@ -30,6 +30,7 @@ void tui_fmt_size(size_t bytes, char *out, size_t cap);
  * show as one removed block and one added block. "" when the texts are
  * equal; NULL when out of memory. */
 char *tui_diff_text(const char *old_text, const char *new_text);
+char *tui_diff_numbered(const char *old_text, const char *new_text, long old_line, long new_line, int width);
 
 enum { TUI_TOOL_PENDING, TUI_TOOL_OK, TUI_TOOL_ERROR };
 

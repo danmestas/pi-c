@@ -653,6 +653,10 @@ static void draw(app *a) {
             (void)snprintf(line, sizeof line, "%s %s", at == a->pick_at ? ">" : " ", a->pick_rows[at]);
             add_fit(&tail, at == a->pick_at ? CYAN : "", line, a->cols);
         }
+        if (a->npick > 12) { /* Pi's "(selected/total)" under a long list */
+            (void)snprintf(line, sizeof line, "  (%d/%d)", a->pick_at + 1, a->npick);
+            add_fit(&tail, DIM, line, a->cols);
+        }
     } else {
         const char *bsgr = DIM, *bst = "";
         char bbuf[1024];
@@ -1469,35 +1473,115 @@ static void tool_title(app *a, const char *ev, const char *name, char *out, size
     free(content);
 }
 
-/* An edit's diff, one hunk per replacement ({oldText,newText} in edits[], or at the top level). */
-static char *edit_diff(app *a, const char *ev) {
-    text all = {NULL, 0, 0};
-    for (int i = 0; i < 64; i++) {
-        char key[2][48], *old, *new_;
-        (void)snprintf(key[0], sizeof key[0], "$.args.edits[%d].oldText", i);
-        (void)snprintf(key[1], sizeof key[1], "$.args.edits[%d].newText", i);
-        old = jget(a, ev, key[0]);
-        new_ = jget(a, ev, key[1]);
-        if (i == 0 && !old && !new_) {
-            old = jget(a, ev, "$.args.oldText");
-            new_ = jget(a, ev, "$.args.newText");
-        }
-        if (old || new_) {
-            char *d = tui_diff_text(old ? old : "", new_ ? new_ : "");
-            if (d && *d) {
-                if (all.len) {
-                    (void)text_add(&all, "\n \xe2\x80\xa6\n", 6);
-                }
-                (void)text_add(&all, d, strlen(d));
-            }
-            free(d);
-        }
-        free(old);
-        free(new_);
-        if (!old && !new_) {
-            break;
+/* The file an edit touches (workspace-relative paths resolved), up to 8 MB; NULL when unreadable. */
+static char *edit_file(app *a, const char *ev) {
+    char *path = jget(a, ev, "$.args.path"), full[PATH_MAX * 2], *buf = NULL;
+    FILE *f;
+    long n;
+    if (!path) {
+        return NULL;
+    }
+    (void)snprintf(full, sizeof full, "%s%s%s", path[0] == '/' ? "" : a->o->workspace, path[0] == '/' ? "" : "/", path);
+    free(path);
+    f = fopen(full, "rb");
+    if (!f) {
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) >= 0 && n <= 8L << 20 && fseek(f, 0, SEEK_SET) == 0 &&
+        (buf = malloc((size_t)n + 1)) != NULL) {
+        if (fread(buf, 1, (size_t)n, f) != (size_t)n) {
+            free(buf);
+            buf = NULL;
+        } else {
+            buf[n] = '\0';
         }
     }
+    (void)fclose(f);
+    return buf;
+}
+
+static long count_lines(const char *s) {
+    long n = 1;
+    for (; *s; s++) {
+        n += *s == '\n';
+    }
+    return n;
+}
+
+/* The 1-based line of the first occurrence of needle in hay; 0 when absent or empty. */
+static long line_of(const char *hay, const char *needle) {
+    const char *at = *needle ? strstr(hay, needle) : NULL;
+    long n = 1;
+    if (!at) {
+        return 0;
+    }
+    for (; hay < at; hay++) {
+        n += *hay == '\n';
+    }
+    return n;
+}
+
+/* An edit's diff, one hunk per replacement ({oldText,newText} in edits[], or at the top level),
+ * with Pi's line numbers when the file can be read: old lines by the file as it was, new lines
+ * shifted by the earlier replacements. The tool has usually not run yet; when it has, the
+ * replacement is found by its new text instead. */
+static char *edit_diff(app *a, const char *ev) {
+    text all = {NULL, 0, 0};
+    char *file = edit_file(a, ev);
+    long delta = 0, total = 0;
+    int width = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        delta = 0;
+        for (int i = 0; i < 64; i++) {
+            char key[2][48], *old, *new_;
+            (void)snprintf(key[0], sizeof key[0], "$.args.edits[%d].oldText", i);
+            (void)snprintf(key[1], sizeof key[1], "$.args.edits[%d].newText", i);
+            old = jget(a, ev, key[0]);
+            new_ = jget(a, ev, key[1]);
+            if (i == 0 && !old && !new_) {
+                old = jget(a, ev, "$.args.oldText");
+                new_ = jget(a, ev, "$.args.newText");
+            }
+            if (old || new_) {
+                const char *o = old ? old : "", *n = new_ ? new_ : "";
+                if (pass == 0) {
+                    total += count_lines(n) - count_lines(o);
+                } else {
+                    long ol = file ? line_of(file, o) : 0, nl;
+                    char *d;
+                    if (file && !ol) { /* already applied: the new text is in the file */
+                        long at = line_of(file, n);
+                        nl = at;
+                        ol = at ? at - delta : 0;
+                    } else {
+                        nl = ol + delta;
+                    }
+                    d = tui_diff_numbered(o, n, ol ? ol : 1, nl ? nl : 1, ol ? width : 0);
+                    if (d && *d) {
+                        if (all.len) {
+                            (void)text_add(&all, "\n \xe2\x80\xa6\n", 6);
+                        }
+                        (void)text_add(&all, d, strlen(d));
+                    }
+                    free(d);
+                }
+                delta += count_lines(n) - count_lines(o);
+            }
+            free(old);
+            free(new_);
+            if (!old && !new_) {
+                break;
+            }
+        }
+        if (pass == 0) {
+            long fl = file ? count_lines(file) : 0, big = fl + (total > 0 ? total : 0);
+            for (width = 1; big >= 10; big /= 10) {
+                width++;
+            }
+            total = 0;
+        }
+    }
+    free(file);
     return all.buf;
 }
 
@@ -2132,13 +2216,124 @@ static void pick_free(app *a) {
     a->npick = a->pick_at = a->picking = 0;
 }
 
+/* Pi's session selector shows forks under the conversation they came from
+ * (session-selector.ts: flattenSessionTree, buildTreePrefix): siblings ordered by
+ * their subtree's latest activity, "\xe2\x94\x9c\xe2\x94\x80 " / "\xe2\x94\x94\xe2\x94\x80 " branches, a "\xe2\x94\x82  " where an ancestor continues.
+ * ids and rows arrive most recent first, parents[i] is row i's forkedFrom (or NULL);
+ * both arrays are reordered in place and the prefixes put in front of the rows. */
+typedef struct {
+    int *first, *next, *key, *order, n, out;
+    char **ids, **rows, **parents;
+    char **nids, **nrows;
+} pick_tree_ctx;
+
+static void pick_walk(pick_tree_ctx *c, int node, int depth, const char *anc, int last) {
+    char prefix[256] = "", row[1024];
+    if (depth > 0 && strlen(anc) + 8 < sizeof prefix) {
+        (void)snprintf(prefix, sizeof prefix, "%s%s", anc, last ? "\xe2\x94\x94\xe2\x94\x80 " : "\xe2\x94\x9c\xe2\x94\x80 ");
+    }
+    (void)snprintf(row, sizeof row, "%s%s", prefix, c->rows[node]);
+    c->nids[c->out] = c->ids[node];
+    c->nrows[c->out++] = strdup(row);
+    for (int ch = c->first[node]; ch >= 0; ch = c->next[ch]) {
+        char sub[256];
+        /* an ancestor below the root that is not the last child lets its line run down */
+        (void)snprintf(sub, sizeof sub, "%s%s", anc, depth > 0 && !last ? "\xe2\x94\x82  " : "   ");
+        if (depth < 40) {
+            pick_walk(c, ch, depth + 1, sub, c->next[ch] < 0);
+        }
+    }
+}
+
+static void pick_tree(app *a, char **parents) {
+    int n = a->npick;
+    pick_tree_ctx c = {0};
+    int *par = n ? malloc((size_t)n * sizeof *par) : NULL, *tail = n ? malloc((size_t)n * sizeof *tail) : NULL;
+    int *ord = n ? malloc((size_t)n * sizeof *ord) : NULL;
+    int roots_first = -1, roots_tail = -1;
+    c.n = n;
+    c.first = n ? malloc((size_t)n * sizeof *c.first) : NULL;
+    c.next = n ? malloc((size_t)n * sizeof *c.next) : NULL;
+    c.key = n ? malloc((size_t)n * sizeof *c.key) : NULL;
+    c.nids = n ? malloc((size_t)n * sizeof *c.nids) : NULL;
+    c.nrows = n ? malloc((size_t)n * sizeof *c.nrows) : NULL;
+    c.ids = a->pick_ids;
+    c.rows = a->pick_rows;
+    if (n && par && tail && ord && c.first && c.next && c.key && c.nids && c.nrows) {
+        for (int i = 0; i < n; i++) {
+            par[i] = -1;
+            for (int j = 0; j < n && parents[i]; j++) {
+                par[i] = j != i && strcmp(a->pick_ids[j], parents[i]) == 0 ? j : par[i];
+            }
+            c.first[i] = c.next[i] = tail[i] = -1;
+            c.key[i] = i;
+        }
+        for (int i = 0; i < n; i++) { /* a subtree sorts by its most recent member (the smallest index) */
+            int guard = 0;
+            for (int p = par[i]; p >= 0 && guard++ < n; p = par[p]) {
+                c.key[p] = c.key[p] < i ? c.key[p] : i;
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            ord[i] = i;
+        }
+        for (int i = 1; i < n; i++) { /* insertion sort by key: stable and cheap for a picker's size */
+            int v = ord[i], j = i - 1;
+            for (; j >= 0 && c.key[ord[j]] > c.key[v]; j--) {
+                ord[j + 1] = ord[j];
+            }
+            ord[j + 1] = v;
+        }
+        for (int k = 0; k < n; k++) {
+            int i = ord[k], p = par[i];
+            if (p < 0) {
+                if (roots_tail >= 0) {
+                    c.next[roots_tail] = i;
+                } else {
+                    roots_first = i;
+                }
+                roots_tail = i;
+            } else {
+                if (tail[p] >= 0) {
+                    c.next[tail[p]] = i;
+                } else {
+                    c.first[p] = i;
+                }
+                tail[p] = i;
+            }
+        }
+        for (int r = roots_first; r >= 0; r = c.next[r]) {
+            pick_walk(&c, r, 0, "", c.next[r] < 0);
+        }
+        if (c.out == n) {
+            for (int i = 0; i < n; i++) {
+                free(a->pick_rows[i]);
+            }
+            memcpy(a->pick_ids, c.nids, (size_t)n * sizeof *c.nids);
+            memcpy(a->pick_rows, c.nrows, (size_t)n * sizeof *c.nrows);
+        } else { /* a cycle left rows out: keep the flat list */
+            for (int i = 0; i < c.out; i++) {
+                free(c.nrows[i]);
+            }
+        }
+    }
+    free(par);
+    free(tail);
+    free(ord);
+    free(c.first);
+    free(c.next);
+    free(c.key);
+    free(c.nids);
+    free(c.nrows);
+}
+
 static void open_picker(app *a) {
     const char *args[] = {"sessions", "--json", NULL};
-    char *out = NULL;
+    char *out = NULL, **parents = NULL;
     pick_free(a);
     if (run_sync(a, args, &out) == 0) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
-            char *id, *name, *first, row[512], **ids, **rows;
+            char *id, *name, *first, *forked, row[512], **ids, **rows, **pp;
             nl = strchr(line, '\n');
             if (nl) {
                 *nl = '\0';
@@ -2146,6 +2341,7 @@ static void open_picker(app *a) {
             id = jget(a, line, "$.id");
             name = jget(a, line, "$.name");
             first = jget(a, line, "$.first");
+            forked = jget(a, line, "$.forkedFrom");
             ids = realloc(a->pick_ids, (size_t)(a->npick + 1) * sizeof *ids);
             if (ids) {
                 a->pick_ids = ids;
@@ -2154,7 +2350,11 @@ static void open_picker(app *a) {
             if (rows) {
                 a->pick_rows = rows;
             }
-            if (id && ids && rows) {
+            pp = realloc(parents, (size_t)(a->npick + 1) * sizeof *pp);
+            if (pp) {
+                parents = pp;
+            }
+            if (id && ids && rows && pp) {
                 (void)snprintf(row, sizeof row, "%s  %-16s %lld requests  %s", id, name ? name : "-",
                                jnum(a, line, "$.requests"), first ? first : "");
                 for (char *c = row; *c; c++) {
@@ -2162,15 +2362,22 @@ static void open_picker(app *a) {
                 }
                 a->pick_ids[a->npick] = id;
                 a->pick_rows[a->npick] = strdup(row);
+                parents[a->npick] = forked;
                 a->npick++;
-                id = NULL;
+                id = forked = NULL;
             }
             free(id);
             free(name);
             free(first);
+            free(forked);
         }
     }
     free(out);
+    pick_tree(a, parents);
+    for (int i = 0; i < a->npick; i++) {
+        free(parents[i]);
+    }
+    free(parents);
     if (a->npick == 0) {
         notice(a, DIM, "no conversations yet");
         return;
@@ -3556,7 +3763,8 @@ static const struct {
     {"quit", "", "quit pic"},
 };
 #define NCOMMANDS (sizeof commands / sizeof commands[0])
-#define MENU_ROWS 5
+#define MENU_ROWS 5 /* rows shown at once (Pi's autocompleteMaxVisible) */
+#define MENU_MAX 128 /* items kept, scrolled through */
 
 static int is_builtin(const char *name, size_t len) {
     if (len == 4 && strncmp(name, "exit", 4) == 0) {
@@ -3763,28 +3971,41 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
 }
 
 static void menu_lines(app *a, tui_lines *tail) {
-    char labels[MENU_ROWS][256], values[MENU_ROWS][256];
+    char labels[MENU_MAX][256], values[MENU_MAX][256];
     int is_command;
-    size_t n = menu_items(a, labels, values, MENU_ROWS, &is_command);
+    size_t n = menu_items(a, labels, values, MENU_MAX, &is_command);
     if (a->menu_sel >= (int)n) {
         a->menu_sel = 0;
     }
-    for (size_t i = 0; i < n; i++) {
+    /* Pi's SelectList: a window of MENU_ROWS centred on the selection, and
+     * "  (selected/total)" under it when the list is longer. */
+    size_t from = 0, to = n;
+    if (n > MENU_ROWS) {
+        long f = (long)a->menu_sel - MENU_ROWS / 2;
+        from = f < 0 ? 0 : (size_t)f > n - MENU_ROWS ? n - MENU_ROWS : (size_t)f;
+        to = from + MENU_ROWS;
+    }
+    for (size_t i = from; i < to; i++) {
         add_fit(tail, (int)i == a->menu_sel ? CYAN : DIM, labels[i], a->cols);
+    }
+    if (n > MENU_ROWS) {
+        char info[48];
+        (void)snprintf(info, sizeof info, "  (%d/%zu)", a->menu_sel + 1, n);
+        add_fit(tail, DIM, info, a->cols);
     }
 }
 
 /* Keys the menu takes while it shows: up/down choose, tab completes, enter
  * completes and (for a command) runs it, esc hides it. 1 when taken. */
 static int menu_key(app *a, const tui_key *k) {
-    char labels[MENU_ROWS][256], values[MENU_ROWS][256];
+    char labels[MENU_MAX][256], values[MENU_MAX][256];
     int is_command;
     size_t n;
     if (k->kind != TUI_KEY_UP && k->kind != TUI_KEY_DOWN && k->kind != TUI_KEY_TAB && k->kind != TUI_KEY_ENTER &&
         k->kind != TUI_KEY_ESC) {
         return 0;
     }
-    n = menu_items(a, labels, values, MENU_ROWS, &is_command);
+    n = menu_items(a, labels, values, MENU_MAX, &is_command);
     if (n == 0) {
         return 0;
     }
