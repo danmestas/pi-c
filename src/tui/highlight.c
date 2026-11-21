@@ -355,7 +355,7 @@ static void lex(out_t *o, const lang_t *L, const char *s, size_t n)
 }
 
 /* Runs fn on each line (without its '\n'), re-emitting the newline. */
-static void lines(out_t *o, const char *s, size_t n, void (*fn)(out_t *, const char *, size_t, int *), int *state)
+static void hl_lines(out_t *o, const char *s, size_t n, void (*fn)(out_t *, const char *, size_t, int *), int *state)
 {
     size_t i = 0;
     while (i < n) {
@@ -369,7 +369,7 @@ static void lines(out_t *o, const char *s, size_t n, void (*fn)(out_t *, const c
     }
 }
 
-static void diff_line(out_t *o, const char *s, size_t n, int *state)
+static void hl_diff_line(out_t *o, const char *s, size_t n, int *state)
 {
     (void)state;
     int cls = NONE;
@@ -502,10 +502,10 @@ int tui_highlight(const char *lang, const char *code, size_t len, const tui_hl_t
     if (len == 0)
         code = "";
     if (kind == K_DIFF) {
-        lines(&o, code, len, diff_line, NULL);
+        hl_lines(&o, code, len, hl_diff_line, NULL);
     } else if (kind == K_MD) {
         int fence = 0;
-        lines(&o, code, len, md_line, &fence);
+        hl_lines(&o, code, len, md_line, &fence);
     } else {
         lex(&o, kind >= 0 ? LEXERS[kind] : &L_GENERIC, code, len);
     }

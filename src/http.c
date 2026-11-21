@@ -15,7 +15,7 @@
 
 enum { S_STATUS, S_HEADER, S_BODY_LEN, S_BODY_CLOSE, S_CHUNK_SIZE, S_CHUNK_DATA, S_CHUNK_END, S_TRAILER, S_DONE, S_FAILED };
 
-static int fail(pic_http_resp *r, const char *fmt, ...) {
+static int http_fail(pic_http_resp *r, const char *fmt, ...) {
     va_list ap;
     if (r->state != S_FAILED) {
         va_start(ap, fmt);
@@ -47,11 +47,11 @@ static int parse_status(pic_http_resp *r, const char *l, size_t n) {
     if (n < 12 || memcmp(l, "HTTP/1.", 7) != 0 || (l[7] != '0' && l[7] != '1') || l[8] != ' ' ||
         !isdigit((unsigned char)l[9]) || !isdigit((unsigned char)l[10]) || !isdigit((unsigned char)l[11]) ||
         (n > 12 && l[12] != ' ')) {
-        return fail(r, "malformed status line");
+        return http_fail(r, "malformed status line");
     }
     r->status = (l[9] - '0') * 100 + (l[10] - '0') * 10 + (l[11] - '0');
     if (r->status < 100) {
-        return fail(r, "malformed status line");
+        return http_fail(r, "malformed status line");
     }
     r->chunked = r->has_length = 0;
     r->remaining = 0;
@@ -65,15 +65,15 @@ static int parse_header(pic_http_resp *r, const char *l, size_t n) {
     const char *colon = memchr(l, ':', n), *v;
     size_t name_len, vn;
     if (l[0] == ' ' || l[0] == '\t') {
-        return fail(r, "folded header line");
+        return http_fail(r, "folded header line");
     }
     if (!colon || colon == l) {
-        return fail(r, "malformed header line");
+        return http_fail(r, "malformed header line");
     }
     name_len = (size_t)(colon - l);
     for (size_t i = 0; i < name_len; i++) {
         if (!is_tchar(l[i])) {
-            return fail(r, "malformed header name");
+            return http_fail(r, "malformed header name");
         }
     }
     v = colon + 1;
@@ -87,28 +87,28 @@ static int parse_header(pic_http_resp *r, const char *l, size_t n) {
 #define IS(name) (name_len == sizeof(name) - 1 && strncasecmp(l, name, name_len) == 0)
     if (IS("transfer-encoding")) {
         if (vn != 7 || strncasecmp(v, "chunked", 7) != 0) {
-            return fail(r, "unsupported transfer encoding");
+            return http_fail(r, "unsupported transfer encoding");
         }
         r->chunked = 1;
     } else if (IS("content-length")) {
         unsigned long long len = 0;
         if (vn == 0) {
-            return fail(r, "malformed content length");
+            return http_fail(r, "malformed content length");
         }
         for (size_t i = 0; i < vn; i++) {
             if (!isdigit((unsigned char)v[i]) || len > (~0ull - 9) / 10) {
-                return fail(r, "malformed content length");
+                return http_fail(r, "malformed content length");
             }
             len = len * 10 + (unsigned)(v[i] - '0');
         }
         if (r->has_length && len != r->remaining) {
-            return fail(r, "conflicting content lengths");
+            return http_fail(r, "conflicting content lengths");
         }
         r->has_length = 1;
         r->remaining = len;
     } else if (IS("content-encoding")) {
         if (vn != 8 || strncasecmp(v, "identity", 8) != 0) {
-            return fail(r, "compressed response bodies are not supported");
+            return http_fail(r, "compressed response bodies are not supported");
         }
     } else if (IS("retry-after")) {
         copy_value(r->retry_after, sizeof r->retry_after, v, vn);
@@ -128,13 +128,13 @@ static int parse_header(pic_http_resp *r, const char *l, size_t n) {
 static int headers_done(pic_http_resp *r) {
     if (r->status >= 100 && r->status < 200) {
         if (r->status == 101) {
-            return fail(r, "unexpected protocol switch");
+            return http_fail(r, "unexpected protocol switch");
         }
         r->state = S_STATUS; /* an interim response; the real one follows */
         return 0;
     }
     if (r->chunked && r->has_length) {
-        return fail(r, "both chunked encoding and a content length");
+        return http_fail(r, "both chunked encoding and a content length");
     }
     if (r->status == 204 || r->status == 304) {
         r->state = S_DONE;
@@ -154,12 +154,12 @@ static int parse_chunk_size(pic_http_resp *r, const char *l, size_t n) {
     for (; i < n && isxdigit((unsigned char)l[i]); i++) {
         int d = isdigit((unsigned char)l[i]) ? l[i] - '0' : (tolower((unsigned char)l[i]) - 'a' + 10);
         if (size > (~0ull >> 4)) {
-            return fail(r, "chunk size overflows");
+            return http_fail(r, "chunk size overflows");
         }
         size = size * 16 + (unsigned)d;
     }
     if (i == 0 || (i < n && l[i] != ';' && l[i] != ' ' && l[i] != '\t')) {
-        return fail(r, "malformed chunk size");
+        return http_fail(r, "malformed chunk size");
     }
     r->remaining = size;
     r->state = size == 0 ? S_TRAILER : S_CHUNK_DATA;
@@ -179,7 +179,7 @@ static int line_done(pic_http_resp *r) {
         return parse_chunk_size(r, l, n);
     case S_CHUNK_END:
         if (n != 0) {
-            return fail(r, "chunk data is longer than its size");
+            return http_fail(r, "chunk data is longer than its size");
         }
         r->state = S_CHUNK_SIZE;
         return 0;
@@ -189,7 +189,7 @@ static int line_done(pic_http_resp *r) {
         }
         return 0;
     default:
-        return fail(r, "internal parser state");
+        return http_fail(r, "internal parser state");
     }
 }
 
@@ -206,7 +206,7 @@ int pic_http_feed(pic_http_resp *r, const char *bytes, size_t n) {
         case S_FAILED:
             return -1;
         case S_DONE:
-            return fail(r, "bytes after the end of the response");
+            return http_fail(r, "bytes after the end of the response");
         case S_BODY_CLOSE:
             return body(r, bytes + i, n - i);
         case S_BODY_LEN:
@@ -242,11 +242,11 @@ int pic_http_feed(pic_http_resp *r, const char *bytes, size_t n) {
             }
         } else {
             if (r->line_len + 1 >= sizeof r->line) {
-                return fail(r, "response line is too long");
+                return http_fail(r, "response line is too long");
             }
             if (r->state == S_STATUS || r->state == S_HEADER || r->state == S_TRAILER) {
                 if (++r->header_bytes > HEADERS_MAX) {
-                    return fail(r, "response headers exceed %u bytes", HEADERS_MAX);
+                    return http_fail(r, "response headers exceed %u bytes", HEADERS_MAX);
                 }
             }
             r->line[r->line_len++] = bytes[i];
@@ -263,7 +263,7 @@ int pic_http_end(pic_http_resp *r) {
     if (r->state == S_DONE) {
         return 0;
     }
-    return r->state == S_FAILED ? -1 : fail(r, "the connection ended before the response was complete");
+    return r->state == S_FAILED ? -1 : http_fail(r, "the connection ended before the response was complete");
 }
 
 /* ---- the request ------------------------------------------------------------- */

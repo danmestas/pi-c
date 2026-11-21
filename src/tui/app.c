@@ -617,7 +617,7 @@ static void restore_texts(app *a, char *const *texts, int n);
 static const pic_prompt *template_for(const app *a, const char *line);
 static int skill_for(const app *a, const char *line);
 static void pump_refresh(app *a);
-static void models_free(app *a);
+static void app_models_free(app *a);
 static void menu_lines(app *a, tui_lines *tail);
 static void block_lines(const toolblk *b, int expanded, size_t cols, tui_lines *out);
 
@@ -1903,7 +1903,7 @@ static void on_event(app *a, const char *ev) {
     free(type);
 }
 
-static void command(app *a, char *line);
+static void app_command(app *a, char *line);
 
 /* Queued commands, then the next message, once nothing holds the journal. */
 static void run_queued(app *a) {
@@ -1912,7 +1912,7 @@ static void run_queued(app *a) {
         memmove(a->queue, a->queue + 1, (size_t)(a->nqueue - 1) * sizeof *a->queue);
         a->nqueue--;
         if (next[0] == '/' && !template_for(a, next) && !skill_for(a, next)) {
-            command(a, next);
+            app_command(a, next);
         } else {
             start_request(a, next, NULL, 0);
         }
@@ -1921,7 +1921,7 @@ static void run_queued(app *a) {
 }
 
 /* Handles complete event lines; at the end of the child, settles the run. */
-static void pump(app *a) {
+static void app_pump(app *a) {
     int done = drain(&a->run);
     char *s = a->run.outbuf.buf;
     size_t used = 0;
@@ -2115,7 +2115,7 @@ static void history_result(app *a, const char *line) {
     free(ev);
 }
 
-static void show_history(app *a) {
+static void app_show_history(app *a) {
     const char *args[] = {"log", "--json", a->conversation, NULL};
     char *out = NULL;
     /* the footer counts the conversation's requests, as Pi's counts its session's */
@@ -2420,7 +2420,7 @@ static void resume(app *a, const char *id) {
     }
     free(out);
     notice(a, DIM, "\xe2\x94\x80 continuing %s \xe2\x94\x80", id);
-    show_history(a);
+    app_show_history(a);
     if (a->unfinished[0]) { /* a crash cut it off: "a run that dies is picked up by the next pic" */
         notice(a, YELLOW, "the last request was interrupted: Enter to resume, Esc to drop it");
     }
@@ -2428,7 +2428,7 @@ static void resume(app *a, const char *id) {
 
 /* ---- the model picker (Pi's, see model-selector.ts) ---------------------- */
 
-static void models_free(app *a) {
+static void app_models_free(app *a) {
     for (int i = 0; i < a->nmodels; i++) {
         free(a->mp_models[i]);
         free(a->mp_names[i]);
@@ -2463,7 +2463,7 @@ static void load_models_in(app *a, int ranked) {
     const char *args[] = {"models", "--json", NULL};
     char *out = NULL;
     int cap = 0;
-    models_free(a);
+    app_models_free(a);
     if (run_sync(a, args, &out) != 0 || !out) {
         free(out);
         return;
@@ -4274,7 +4274,7 @@ static void help_topic(app *a, const char *name) {
     }
 }
 
-static void command(app *a, char *line) {
+static void app_command(app *a, char *line) {
     char *arg = line + strcspn(line, " \t");
     char *out = NULL;
     if (*arg) {
@@ -4545,7 +4545,7 @@ static void submit_mode(app *a, char *msg, int follow, const tui_attachment *ima
         return;
     }
     if (msg[0] == '/' && !a->working && !template_for(a, msg) && !skill_for(a, msg)) {
-        command(a, msg);
+        app_command(a, msg);
     } else if (a->working) {
         int plain = msg[0] != '/' || template_for(a, msg) || skill_for(a, msg);
         if (plain && !a->interrupted && !a->finishing && a->nsent + a->nsteer + a->nfollow < MAX_QUEUED &&
@@ -4752,7 +4752,7 @@ static void sync_title(app *a) {
 
 /* Fullscreen mouse input: the wheel scrolls the transcript (Alt: five times
  * as far, as Pi's), the left button selects in it. */
-static void on_mouse(app *a, const tui_key *k) {
+static void app_on_mouse(app *a, const tui_key *k) {
     if (k->mouse == TUI_MOUSE_WHEEL) {
         int lines = tui_wheel_next(&a->wheel, k->button, (double)now_ms());
         (void)tui_render_scroll(a->r, (long)k->button * lines * (k->alt ? 5 : 1));
@@ -5004,7 +5004,7 @@ static void on_key(app *a, tui_key *k) {
     int follow_next = 0;
     tui_key enter = {.kind = TUI_KEY_ENTER};
     if (k->kind == TUI_KEY_MOUSE) {
-        on_mouse(a, k);
+        app_on_mouse(a, k);
         return;
     }
     if (a->hs.on && hs_key(a, k)) {
@@ -5134,7 +5134,7 @@ static void on_key(app *a, tui_key *k) {
             if (a->esc_at && now - a->esc_at < 500) {
                 char tree[] = "/tree";
                 a->esc_at = 0;
-                command(a, tree);
+                app_command(a, tree);
             } else {
                 a->esc_at = now;
             }
@@ -5218,7 +5218,7 @@ static void on_key(app *a, tui_key *k) {
         if (k->action >= TUI_ACT_SESSION_NEW && k->action <= TUI_ACT_SESSION_RESUME) {
             char cmd[16];
             (void)snprintf(cmd, sizeof cmd, "%s", cmds[k->action]);
-            command(a, cmd);
+            app_command(a, cmd);
         }
         return;
     }
@@ -5536,7 +5536,7 @@ int pic_tui_main(const pic_tui_options *o) {
             free(k.paste);
         }
         if (a.working && a.run.pid > 0) {
-            pump(&a);
+            app_pump(&a);
         }
         if (a.bash.running) {
             bash_pump(&a);
@@ -5604,7 +5604,7 @@ done:
     }
     pick_free(&a);
     ov_free(&a);
-    models_free(&a);
+    app_models_free(&a);
     free(a.last_reply);
     bash_settle(&a);
     qfree(a.steer_q, &a.nsteer);

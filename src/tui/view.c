@@ -122,18 +122,18 @@ static int str_add(str *s, const char *p, size_t n) {
 typedef struct {
     const char *p;
     size_t n;
-} span;
+} vw_span;
 
 /* The lines of s (a final newline ends the last line instead of starting an
  * empty one). Returns the count; *out is malloc'd. */
-static size_t split_lines(const char *s, span **out) {
+static size_t split_lines(const char *s, vw_span **out) {
     size_t n = 0, cap = 0;
-    span *v = NULL;
+    vw_span *v = NULL;
     *out = NULL;
     while (*s) {
         size_t k = strcspn(s, "\n");
         if (n == cap) {
-            span *grown = realloc(v, (cap ? cap * 2 : 16) * sizeof *v);
+            vw_span *grown = realloc(v, (cap ? cap * 2 : 16) * sizeof *v);
             if (!grown) {
                 free(v);
                 return (size_t)-1;
@@ -149,10 +149,10 @@ static size_t split_lines(const char *s, span **out) {
     return n;
 }
 
-static int same(span a, span b) { return a.n == b.n && memcmp(a.p, b.p, a.n) == 0; }
+static int same(vw_span a, vw_span b) { return a.n == b.n && memcmp(a.p, b.p, a.n) == 0; }
 
 /* One diff line: the mark, then (width > 0) Pi's right-aligned line number and a space. */
-static int diff_line(str *out, char mark, span l, long num, int width) {
+static int diff_line(str *out, char mark, vw_span l, long num, int width) {
     char pre[40];
     int k = 0;
     if (width > 0) {
@@ -168,7 +168,7 @@ char *tui_diff_text(const char *old_text, const char *new_text) { return tui_dif
  * by the old file), N right-aligned to width. old_line and new_line are the 1-based
  * lines where the texts start in the old and new file; width 0 leaves numbers off. */
 char *tui_diff_numbered(const char *old_text, const char *new_text, long old_line, long new_line, int width) {
-    span *o, *n;
+    vw_span *o, *n;
     size_t no = split_lines(old_text, &o), nn = split_lines(new_text, &n), pre = 0, suf = 0;
     str out = {NULL, 0, 0};
     if (no == (size_t)-1 || nn == (size_t)-1) {

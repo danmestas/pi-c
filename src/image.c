@@ -7,7 +7,7 @@
 
 #include "image.h"
 
-static int starts(const unsigned char *b, size_t n, size_t at, const char *text) {
+static int img_starts(const unsigned char *b, size_t n, size_t at, const char *text) {
     size_t k = strlen(text);
     return n >= at + k && memcmp(b + at, text, k) == 0;
 }
@@ -28,10 +28,10 @@ static int animated_png(const unsigned char *b, size_t n) {
     size_t at = 8;
     while (at + 8 <= n) {
         unsigned long len = be32(b, at);
-        if (starts(b, n, at + 4, "acTL")) {
+        if (img_starts(b, n, at + 4, "acTL")) {
             return 1;
         }
-        if (starts(b, n, at + 4, "IDAT")) {
+        if (img_starts(b, n, at + 4, "IDAT")) {
             return 0;
         }
         if (len > n || at + 12 + len > n) {
@@ -75,15 +75,15 @@ const char *pic_image_sniff(const unsigned char *b, size_t n) {
         return n > 3 && b[3] == 0xf7 ? NULL : "image/jpeg";
     }
     if (n >= 8 && memcmp(b, png, 8) == 0) {
-        return n >= 16 && be32(b, 8) == 13 && starts(b, n, 12, "IHDR") && !animated_png(b, n) ? "image/png" : NULL;
+        return n >= 16 && be32(b, 8) == 13 && img_starts(b, n, 12, "IHDR") && !animated_png(b, n) ? "image/png" : NULL;
     }
-    if (starts(b, n, 0, "GIF87a") || starts(b, n, 0, "GIF89a")) {
+    if (img_starts(b, n, 0, "GIF87a") || img_starts(b, n, 0, "GIF89a")) {
         return "image/gif";
     }
-    if (starts(b, n, 0, "RIFF") && starts(b, n, 8, "WEBP")) {
+    if (img_starts(b, n, 0, "RIFF") && img_starts(b, n, 8, "WEBP")) {
         return "image/webp";
     }
-    if (starts(b, n, 0, "BM") && bmp(b, n)) {
+    if (img_starts(b, n, 0, "BM") && bmp(b, n)) {
         return "image/bmp";
     }
     return NULL;
@@ -135,7 +135,7 @@ static unsigned long crc32_of(const unsigned char *b, size_t n) {
  * type, no animation. */
 static int png_size(const unsigned char *b, size_t n, long *w, long *h) {
     unsigned depth, color;
-    if (n < 33 || be32(b, 8) != 13 || !starts(b, n, 12, "IHDR") || crc32_of(b + 12, 17) != be32(b, 29) ||
+    if (n < 33 || be32(b, 8) != 13 || !img_starts(b, n, 12, "IHDR") || crc32_of(b + 12, 17) != be32(b, 29) ||
         animated_png(b, n)) {
         return 0;
     }
@@ -203,7 +203,7 @@ static int webp_size(const unsigned char *b, size_t n, long *w, long *h) {
     if (n < 30 || le32(b, 4) < 4 || le32(b, 4) > n - 8 || le32(b, 16) > n - 20) {
         return 0;
     }
-    if (starts(b, n, 12, "VP8 ")) {
+    if (img_starts(b, n, 12, "VP8 ")) {
         if ((b[20] & 1) != 0 || b[23] != 0x9d || b[24] != 0x01 || b[25] != 0x2a) {
             return 0; /* not a key frame */
         }
@@ -211,7 +211,7 @@ static int webp_size(const unsigned char *b, size_t n, long *w, long *h) {
         *h = (long)(le16(b, 28) & 0x3fff);
         return 1;
     }
-    if (starts(b, n, 12, "VP8L")) {
+    if (img_starts(b, n, 12, "VP8L")) {
         unsigned long bits = le32(b, 21);
         if (b[20] != 0x2f || (bits >> 29) != 0) {
             return 0; /* signature, version 0 */
@@ -220,7 +220,7 @@ static int webp_size(const unsigned char *b, size_t n, long *w, long *h) {
         *h = (long)(bits >> 14 & 0x3fff) + 1;
         return 1;
     }
-    if (starts(b, n, 12, "VP8X")) {
+    if (img_starts(b, n, 12, "VP8X")) {
         *w = (long)(b[24] | (unsigned long)b[25] << 8 | (unsigned long)b[26] << 16) + 1;
         *h = (long)(b[27] | (unsigned long)b[28] << 8 | (unsigned long)b[29] << 16) + 1;
         return 1;
@@ -324,22 +324,22 @@ char *pic_image_prepare(const char *text, pic_image *images, size_t *n, char *er
     return out;
 }
 
-static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static const char img_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 size_t pic_base64_encode(const unsigned char *in, size_t n, char *out) {
     size_t o = 0, i = 0;
     for (; i + 3 <= n; i += 3) {
         unsigned long v = (unsigned long)in[i] << 16 | (unsigned long)in[i + 1] << 8 | in[i + 2];
-        out[o++] = b64[v >> 18 & 63];
-        out[o++] = b64[v >> 12 & 63];
-        out[o++] = b64[v >> 6 & 63];
-        out[o++] = b64[v & 63];
+        out[o++] = img_b64[v >> 18 & 63];
+        out[o++] = img_b64[v >> 12 & 63];
+        out[o++] = img_b64[v >> 6 & 63];
+        out[o++] = img_b64[v & 63];
     }
     if (i < n) {
         unsigned long v = (unsigned long)in[i] << 16 | (i + 1 < n ? (unsigned long)in[i + 1] << 8 : 0);
-        out[o++] = b64[v >> 18 & 63];
-        out[o++] = b64[v >> 12 & 63];
-        out[o++] = i + 1 < n ? b64[v >> 6 & 63] : '=';
+        out[o++] = img_b64[v >> 18 & 63];
+        out[o++] = img_b64[v >> 12 & 63];
+        out[o++] = i + 1 < n ? img_b64[v >> 6 & 63] : '=';
         out[o++] = '=';
     }
     out[o] = '\0';

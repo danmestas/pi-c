@@ -140,7 +140,7 @@ static int matches(const hook *k, const char *name, const char *alt) {
 
 /* The command hooks of one file, in its order. A file that is missing adds
  * nothing; one that does not parse is skipped with a warning. */
-static int load_file(pic_hooks *h, const char *path, FILE *warn) {
+static int hk_load_file(pic_hooks *h, const char *path, FILE *warn) {
     sqlite3 *db = NULL;
     sqlite3_stmt *q = NULL;
     size_t len = 0;
@@ -228,11 +228,11 @@ static int load_all(pic_hooks *h, const char *workspace, FILE *warn) {
     const char *home = getenv("HOME");
     char path[PATH_MAX];
     if (home && *home && snprintf(path, sizeof path, "%s/.pic/hooks.json", home) < (int)sizeof path &&
-        load_file(h, path, warn) != 0) {
+        hk_load_file(h, path, warn) != 0) {
         return -1;
     }
     if (pic_trust_get(h->workspace) == 1 && snprintf(path, sizeof path, "%s/.pic/hooks.json", workspace) < (int)sizeof path &&
-        load_file(h, path, warn) != 0) {
+        hk_load_file(h, path, warn) != 0) {
         return -1;
     }
     return 0;
@@ -655,14 +655,14 @@ void pic_hook_fire_free(pic_hook_fire *f) {
 
 /* ---- journal helpers -------------------------------------------------------------- */
 
-static int sql_fail(pic_store *s) {
+static int hk_sql_fail(pic_store *s) {
     (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
     return -1;
 }
 
 /* One text value from SQL with up to three text parameters and one integer
  * (?4), malloc'd; NULL when it is NULL or there is no row. */
-static char *sql_text(pic_store *s, const char *sql, const char *a, const char *b, const char *c, int64_t i) {
+static char *hk_sql_text(pic_store *s, const char *sql, const char *a, const char *b, const char *c, int64_t i) {
     sqlite3_stmt *q = NULL;
     char *out = NULL;
     if (sqlite3_prepare_v2(s->db, sql, -1, &q, NULL) != SQLITE_OK) {
@@ -714,7 +714,7 @@ static void fire_init(pic_hook_fire *f, const char *event, const char *session, 
 #define NAMES(name) ((const char *const[]){(name), NULL})
 
 static void session_of(pic_store *s, int64_t submission, char out[64]) {
-    char *id = sql_text(s, "SELECT session_id FROM pic_submission WHERE id = ?4", NULL, NULL, NULL, submission);
+    char *id = hk_sql_text(s, "SELECT session_id FROM pic_submission WHERE id = ?4", NULL, NULL, NULL, submission);
     (void)snprintf(out, 64, "%s", id ? id : "");
     free(id);
 }
@@ -737,7 +737,7 @@ int pic_hooks_session_start(pic_store *s, const char *session, const char *sourc
     }
     fire_init(&f, "SessionStart", session, 0, 0);
     f.marker = 1;
-    extra = sql_text(s, "SELECT json_object('source', ?1)", source, NULL, NULL, 0);
+    extra = hk_sql_text(s, "SELECT json_object('source', ?1)", source, NULL, NULL, 0);
     rc = extra ? pic_hook_fire_run(s, &f, NAMES(source), extra) : -1;
     free(extra);
     pic_hook_fire_free(&f);
@@ -753,7 +753,7 @@ int pic_hooks_prompt(pic_store *s, const char *session, const char *prompt, int6
         return 0;
     }
     fire_init(&f, "UserPromptSubmit", session, 0, 0);
-    extra = sql_text(s, "SELECT json_object('prompt', ?1)", prompt, NULL, NULL, 0);
+    extra = hk_sql_text(s, "SELECT json_object('prompt', ?1)", prompt, NULL, NULL, 0);
     rc = extra ? pic_hook_fire_run(s, &f, NULL, extra) : -1;
     free(extra);
     *first = f.first;
@@ -777,7 +777,7 @@ int pic_hooks_session_end(pic_store *s, const char *session, const char *reason)
     }
     fire_init(&f, "SessionEnd", session, 0, 0);
     f.marker = 1;
-    extra = sql_text(s, "SELECT json_object('reason', ?1)", reason, NULL, NULL, 0);
+    extra = hk_sql_text(s, "SELECT json_object('reason', ?1)", reason, NULL, NULL, 0);
     rc = extra ? pic_hook_fire_run(s, &f, NAMES(reason), extra) : -1;
     free(extra);
     pic_hook_fire_free(&f);
@@ -797,7 +797,7 @@ int pic_hooks_end_owned(pic_store *s, const char *reason) {
                            " AND EXISTS (SELECT 1 FROM pic_session WHERE id = r.session_id)"
                            " GROUP BY session_id ORDER BY min(id)",
                            -1, &q, NULL) != SQLITE_OK) {
-        return sql_fail(s);
+        return hk_sql_fail(s);
     }
     sqlite3_bind_text(q, 1, s->hooks->owner, -1, SQLITE_STATIC);
     while (sqlite3_step(q) == SQLITE_ROW) {
@@ -895,7 +895,7 @@ int pic_hooks_post_tools(pic_store *s, int64_t submission) {
                            " AND NOT EXISTS (SELECT 1 FROM pic_hook_run r WHERE r.event = 'PostToolUse' AND r.ref = f.id)"
                            " ORDER BY f.ordinal",
                            -1, &q, NULL) != SQLITE_OK) {
-        return sql_fail(s);
+        return hk_sql_fail(s);
     }
     sqlite3_bind_int64(q, 1, submission);
     while (sqlite3_step(q) == SQLITE_ROW) {
@@ -950,7 +950,7 @@ int pic_hooks_compact_start(pic_store *s, int64_t submission) {
                   "   AND r.submission_id = ?3)",
                   NULL, NULL, submission, 0);
     if (seq <= 0) {
-        return seq < 0 ? sql_fail(s) : 0;
+        return seq < 0 ? hk_sql_fail(s) : 0;
     }
     session_of(s, submission, session);
     fire_init(&f, "SessionStart", session, submission, seq);
@@ -974,7 +974,7 @@ int pic_hooks_pre_compact(pic_store *s, int64_t submission, int64_t turn, const 
                                    "SELECT group_concat(context, char(10) || char(10)) FROM (SELECT context FROM pic_hook_run"
                                    " WHERE event = 'PreCompact' AND submission_id = ?1 AND ref = ?2 AND context IS NOT NULL ORDER BY id)",
                                    -1, &q, NULL) != SQLITE_OK) {
-                return sql_fail(s);
+                return hk_sql_fail(s);
             }
             sqlite3_bind_int64(q, 1, submission);
             sqlite3_bind_int64(q, 2, turn);
@@ -991,7 +991,7 @@ int pic_hooks_pre_compact(pic_store *s, int64_t submission, int64_t turn, const 
     session_of(s, submission, session);
     fire_init(&f, "PreCompact", session, submission, turn);
     f.marker = 1;
-    fields = sql_text(s, "SELECT json_object('trigger', ?1, 'custom_instructions', coalesce(?2, ''))", trigger, instructions, NULL, 0);
+    fields = hk_sql_text(s, "SELECT json_object('trigger', ?1, 'custom_instructions', coalesce(?2, ''))", trigger, instructions, NULL, 0);
     rc = fields ? pic_hook_fire_run(s, &f, NAMES(trigger), fields) : -1;
     free(fields);
     if (rc == 0) {
@@ -1025,7 +1025,7 @@ int pic_hooks_deliver(pic_store *s, int64_t submission) {
                            "   OR event = 'SessionStart' AND session_id = (SELECT session_id FROM pic_submission WHERE id = ?1))"
                            " ORDER BY id",
                            -1, &q, NULL) != SQLITE_OK) {
-        return sql_fail(s);
+        return hk_sql_fail(s);
     }
     sqlite3_bind_int64(q, 1, submission);
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {
@@ -1050,7 +1050,7 @@ int pic_hooks_deliver(pic_store *s, int64_t submission) {
     }
     sqlite3_finalize(q);
     if (rc == 0 && step != SQLITE_DONE) {
-        rc = sql_fail(s);
+        rc = hk_sql_fail(s);
     } else if (rc != 0) {
         (void)snprintf(s->err, sizeof s->err, "out of memory");
     }
@@ -1060,17 +1060,17 @@ int pic_hooks_deliver(pic_store *s, int64_t submission) {
             if (sqlite3_prepare_v2(s->db, "INSERT INTO pic_entry(submission_id, kind, body) VALUES(?1, 'hook', ?2)", -1, &ins, NULL) !=
                     SQLITE_OK ||
                 sqlite3_prepare_v2(s->db, "UPDATE pic_hook_run SET entry_seq = ?1 WHERE id = ?2", -1, &up, NULL) != SQLITE_OK) {
-                rc = sql_fail(s);
+                rc = hk_sql_fail(s);
             } else {
                 sqlite3_bind_int64(ins, 1, submission);
                 sqlite3_bind_text(ins, 2, rows[i].body, -1, SQLITE_STATIC);
                 if (sqlite3_step(ins) != SQLITE_DONE) {
-                    rc = sql_fail(s);
+                    rc = hk_sql_fail(s);
                 } else {
                     sqlite3_bind_int64(up, 1, sqlite3_last_insert_rowid(s->db));
                     sqlite3_bind_int64(up, 2, rows[i].id);
                     if (sqlite3_step(up) != SQLITE_DONE) {
-                        rc = sql_fail(s);
+                        rc = hk_sql_fail(s);
                     }
                 }
             }
@@ -1093,14 +1093,14 @@ int pic_hooks_claim(pic_store *s, int64_t first, int64_t submission, int64_t que
                            "UPDATE pic_hook_run SET submission_id = nullif(?2, 0), ref = ?3 WHERE event = 'UserPromptSubmit'"
                            " AND id >= ?1 AND submission_id IS NULL AND ref = 0",
                            -1, &q, NULL) != SQLITE_OK) {
-        return sql_fail(s);
+        return hk_sql_fail(s);
     }
     sqlite3_bind_int64(q, 1, first);
     sqlite3_bind_int64(q, 2, submission);
     sqlite3_bind_int64(q, 3, queued);
     ok = sqlite3_step(q) == SQLITE_DONE;
     sqlite3_finalize(q);
-    return ok ? 0 : sql_fail(s);
+    return ok ? 0 : hk_sql_fail(s);
 }
 
 int pic_hooks_claim_queued(pic_store *s, int64_t queued, int64_t submission) {
@@ -1110,13 +1110,13 @@ int pic_hooks_claim_queued(pic_store *s, int64_t queued, int64_t submission) {
                            "UPDATE pic_hook_run SET submission_id = ?2 WHERE event = 'UserPromptSubmit' AND ref = ?1"
                            " AND submission_id IS NULL",
                            -1, &q, NULL) != SQLITE_OK) {
-        return sql_fail(s);
+        return hk_sql_fail(s);
     }
     sqlite3_bind_int64(q, 1, queued);
     sqlite3_bind_int64(q, 2, submission);
     ok = sqlite3_step(q) == SQLITE_DONE;
     sqlite3_finalize(q);
-    return ok ? 0 : sql_fail(s);
+    return ok ? 0 : hk_sql_fail(s);
 }
 
 int pic_hooks_mark_pending(pic_store *s, int64_t queued) {
@@ -1130,13 +1130,13 @@ int pic_hooks_mark_pending(pic_store *s, int64_t queued) {
                            " SELECT 'UserPromptSubmit', session_id, id, ?2, 0, 'pending',"
                            " CAST(unixepoch('subsec') * 1000 AS INTEGER) FROM pic_queued WHERE id = ?1",
                            -1, &q, NULL) != SQLITE_OK) {
-        return sql_fail(s);
+        return hk_sql_fail(s);
     }
     sqlite3_bind_int64(q, 1, queued);
     sqlite3_bind_text(q, 2, s->hooks->owner, -1, SQLITE_STATIC);
     ok = sqlite3_step(q) == SQLITE_DONE;
     sqlite3_finalize(q);
-    return ok ? 0 : sql_fail(s);
+    return ok ? 0 : hk_sql_fail(s);
 }
 
 /* The prompt hooks of pending row ROW, for queued message QUEUED. */
@@ -1152,7 +1152,7 @@ static int run_one_pending(pic_store *s, int64_t row, int64_t queued) {
                            "SELECT session_id, kind, text, CASE state WHEN 'queued' THEN 1 WHEN 'delivered' THEN 2 ELSE 0 END,"
                            " CASE WHEN state = 'delivered' THEN submission_id ELSE 0 END FROM pic_queued WHERE id = ?",
                            -1, &q, NULL) != SQLITE_OK) {
-        return sql_fail(s);
+        return hk_sql_fail(s);
     }
     sqlite3_bind_int64(q, 1, queued);
     if (sqlite3_step(q) == SQLITE_ROW) {
@@ -1209,7 +1209,7 @@ static int run_one_pending(pic_store *s, int64_t row, int64_t queued) {
         sqlite3_finalize(q);
     }
     if (rc != 0 || pic_commit(s) != 0) {
-        (void)sql_fail(s);
+        (void)hk_sql_fail(s);
         pic_rollback(s);
         free(message);
         free(reason);
@@ -1244,7 +1244,7 @@ int pic_hooks_run_pending(pic_store *s) {
         if (sqlite3_prepare_v2(s->db,
                                "SELECT id, ref FROM pic_hook_run WHERE state = 'pending' AND pic_leased(session_id) ORDER BY id LIMIT 1", -1, &q, NULL) !=
             SQLITE_OK) {
-            return sql_fail(s);
+            return hk_sql_fail(s);
         }
         if (sqlite3_step(q) == SQLITE_ROW) {
             row = sqlite3_column_int64(q, 0);

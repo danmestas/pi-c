@@ -119,7 +119,7 @@ static void json_string(sqlite3_str *out, const char *t, size_t n) {
     sqlite3_str_appendchar(out, 1, '"');
 }
 
-static int blank(const char *t, size_t n) {
+static int tf_blank(const char *t, size_t n) {
     for (size_t i = 0; i < n; i++) {
         if (t[i] != ' ' && t[i] != '\t' && t[i] != '\n' && t[i] != '\r') {
             return 0;
@@ -134,7 +134,7 @@ typedef struct {
     char *text, *mime, *data;
 } block;
 
-static char *dup_text(const char *t) {
+static char *tf_dup_text(const char *t) {
     size_t n = strlen(t);
     char *p = sqlite3_malloc64(n + 1);
     if (p) {
@@ -226,7 +226,7 @@ static void content(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
         return;
     }
     sqlite3_bind_int64(q, 1, seq);
-    if (!(v = sqlite3_malloc64(4 * sizeof *v)) || !(v[0].text = dup_text(body ? body : ""))) {
+    if (!(v = sqlite3_malloc64(4 * sizeof *v)) || !(v[0].text = tf_dup_text(body ? body : ""))) {
         sqlite3_free(v);
         sqlite3_finalize(q);
         sqlite3_result_error_nomem(ctx);
@@ -238,15 +238,15 @@ static void content(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {
         block b = {NULL, NULL, NULL};
         if (sqlite3_column_type(q, 2) == SQLITE_NULL) {
-            b.text = dup_text(PIC_IMAGE_REMOVED);
+            b.text = tf_dup_text(PIC_IMAGE_REMOVED);
         } else if (!vision || sqlite3_column_int64(q, 0) < first) {
             if (v[n - 1].text && n > 1 && strcmp(v[n - 1].text, placeholder) == 0) {
                 continue; /* one placeholder for a run of images */
             }
-            b.text = dup_text(placeholder);
+            b.text = tf_dup_text(placeholder);
         } else {
-            b.mime = dup_text((const char *)sqlite3_column_text(q, 1));
-            b.data = dup_text((const char *)sqlite3_column_text(q, 2));
+            b.mime = tf_dup_text((const char *)sqlite3_column_text(q, 1));
+            b.data = tf_dup_text((const char *)sqlite3_column_text(q, 2));
             images++;
         }
         if (n == cap) {
@@ -274,8 +274,8 @@ static void content(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
         char *joined;
         joined_text(t, v, n);
         joined = sqlite3_str_finish(t);
-        json_string(out, joined && !blank(joined, strlen(joined)) ? joined : images ? "(see attached image)" : "(no tool output)",
-                    joined && !blank(joined, strlen(joined)) ? strlen(joined) : images ? 20 : 16);
+        json_string(out, joined && !tf_blank(joined, strlen(joined)) ? joined : images ? "(see attached image)" : "(no tool output)",
+                    joined && !tf_blank(joined, strlen(joined)) ? strlen(joined) : images ? 20 : 16);
         sqlite3_free(joined);
     } else if (strcmp(shape, "chat-tool-images") == 0 || strcmp(shape, "pi-images") == 0) {
         int any = 0;
@@ -302,7 +302,7 @@ static void content(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
         joined_text(t, v, n);
         joined = sqlite3_str_finish(t);
         sqlite3_str_appendchar(out, 1, '[');
-        if (joined && !blank(joined, strlen(joined))) {
+        if (joined && !tf_blank(joined, strlen(joined))) {
             text_block(out, ttype, joined);
             any = 1;
         }
@@ -318,7 +318,7 @@ static void content(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
         int any = 0;
         sqlite3_str_appendchar(out, 1, '[');
         for (int i = 0; i < n; i++) {
-            if (v[i].text && ((strcmp(shape, "anthropic-user") == 0 && blank(v[i].text, strlen(v[i].text))) ||
+            if (v[i].text && ((strcmp(shape, "anthropic-user") == 0 && tf_blank(v[i].text, strlen(v[i].text))) ||
                               (strcmp(shape, "chat-user") == 0 && !*v[i].text))) {
                 continue;
             }

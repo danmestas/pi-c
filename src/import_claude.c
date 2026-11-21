@@ -34,7 +34,7 @@ typedef struct {
     size_t len, cap;
 } buf;
 
-static int buf_add(buf *b, const char *s, size_t n) {
+static int icl_buf_add(buf *b, const char *s, size_t n) {
     if (b->len + n + 1 > b->cap) {
         size_t cap = b->cap ? b->cap : 256;
         char *grown;
@@ -55,7 +55,7 @@ static int buf_add(buf *b, const char *s, size_t n) {
 
 /* S after SEP when B already holds something. */
 static int buf_join(buf *b, const char *sep, const char *s) {
-    return (b->len && buf_add(b, sep, strlen(sep)) != 0) || buf_add(b, s, strlen(s)) != 0 ? -1 : 0;
+    return (b->len && icl_buf_add(b, sep, strlen(sep)) != 0) || icl_buf_add(b, s, strlen(s)) != 0 ? -1 : 0;
 }
 
 static void buf_clear(buf *b) {
@@ -83,7 +83,7 @@ typedef struct {
     pic_claude_import *out;
 } importer;
 
-static int sql_fail(pic_store *s) {
+static int icl_sql_fail(pic_store *s) {
     (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
     return -1;
 }
@@ -98,7 +98,7 @@ static int run(pic_store *s, const char *sql, const char *fmt, char **row, ...) 
         *row = NULL;
     }
     if (sqlite3_prepare_v2(s->db, sql, -1, &q, NULL) != SQLITE_OK) {
-        return sql_fail(s);
+        return icl_sql_fail(s);
     }
     va_start(ap, row);
     for (int i = 1; *fmt; fmt++, i++) {
@@ -118,7 +118,7 @@ static int run(pic_store *s, const char *sql, const char *fmt, char **row, ...) 
     }
     sqlite3_finalize(q);
     if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
-        return sql_fail(s);
+        return icl_sql_fail(s);
     }
     return 0;
 }
@@ -170,7 +170,7 @@ static int load(pic_store *s, FILE *in, const char *until) {
                            "INSERT INTO claude_rec(uuid, parent, type, mid, line) VALUES(json_extract(?1, '$.uuid'),"
                            " json_extract(?1, '$.parentUuid'), json_extract(?1, '$.type'), json_extract(?1, '$.message.id'), ?1)",
                            -1, &add, NULL) != SQLITE_OK) {
-        sql_fail(s);
+        icl_sql_fail(s);
         goto out;
     }
     while (getline(&line, &cap, in) >= 0) {
@@ -193,7 +193,7 @@ static int load(pic_store *s, FILE *in, const char *until) {
         sqlite3_reset(add);
         sqlite3_bind_text(add, 1, line, -1, SQLITE_STATIC);
         if (sqlite3_step(add) != SQLITE_DONE) {
-            sql_fail(s);
+            icl_sql_fail(s);
             goto out;
         }
     }
@@ -244,7 +244,7 @@ static int choose(pic_store *s) {
     if (sqlite3_prepare_v2(s->db,
                            "SELECT n FROM claude_rec WHERE NOT kept AND n > (SELECT min(n) FROM claude_rec WHERE kept) ORDER BY n",
                            -1, &q, NULL) != SQLITE_OK) {
-        return sql_fail(s);
+        return icl_sql_fail(s);
     }
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {
         if (n == cap) {
@@ -261,7 +261,7 @@ static int choose(pic_store *s) {
     sqlite3_finalize(q);
     if (step != SQLITE_DONE) {
         free(rest);
-        return sql_fail(s);
+        return icl_sql_fail(s);
     }
     /* In file order, so a sibling's own siblings follow it in. */
     for (size_t i = 0; i < n; i++) {
@@ -349,7 +349,7 @@ static int write_reply(importer *im) {
     if (!im->reply.len) {
         return 0; /* only thinking */
     }
-    if (buf_add(&body, "[", 1) != 0 || buf_add(&body, im->reply.buf, im->reply.len) != 0 || buf_add(&body, "]", 1) != 0) {
+    if (icl_buf_add(&body, "[", 1) != 0 || icl_buf_add(&body, im->reply.buf, im->reply.len) != 0 || icl_buf_add(&body, "]", 1) != 0) {
         free(body.buf);
         return oom(im->s);
     }
@@ -526,7 +526,7 @@ static int assistant_record(importer *im, const char *line, const char *mid) {
     }
     if (sqlite3_prepare_v2(im->s->db, "SELECT " BLOCK_TYPE("x") ", x.value FROM " CONTENT("?1") " x ORDER BY x.key", -1, &q,
                            NULL) != SQLITE_OK) {
-        return sql_fail(im->s);
+        return icl_sql_fail(im->s);
     }
     sqlite3_bind_text(q, 1, line, -1, SQLITE_STATIC);
     while (rc == 0 && (step = sqlite3_step(q)) == SQLITE_ROW) {
@@ -550,7 +550,7 @@ static int assistant_record(importer *im, const char *line, const char *mid) {
         }
     }
     if (rc == 0 && step != SQLITE_DONE) {
-        rc = sql_fail(im->s);
+        rc = icl_sql_fail(im->s);
     }
     sqlite3_finalize(q);
     return rc;
@@ -579,7 +579,7 @@ static int user_record(importer *im, const char *line) {
             " CASE WHEN x.type = 'object' THEN coalesce(json_extract(x.value, '$.is_error'), 0) END"
             " FROM " CONTENT("?1") " x ORDER BY x.key",
             -1, &q, NULL) != SQLITE_OK) {
-        return sql_fail(im->s);
+        return icl_sql_fail(im->s);
     }
     sqlite3_bind_text(q, 1, line, -1, SQLITE_STATIC);
     while (rc == 0 && (step = sqlite3_step(q)) == SQLITE_ROW) {
@@ -599,7 +599,7 @@ static int user_record(importer *im, const char *line) {
                 continue;
             }
             if (buf_join(&parts, "\n", is_error ? "[result (error): " : "[result: ") != 0 ||
-                buf_add(&parts, text ? text : "", text ? strlen(text) : 0) != 0 || buf_add(&parts, "]", 1) != 0) {
+                icl_buf_add(&parts, text ? text : "", text ? strlen(text) : 0) != 0 || icl_buf_add(&parts, "]", 1) != 0) {
                 rc = oom(im->s);
             }
         } else if (text && *text && buf_join(&parts, "\n", text) != 0) {
@@ -607,7 +607,7 @@ static int user_record(importer *im, const char *line) {
         }
     }
     if (rc == 0 && step != SQLITE_DONE) {
-        rc = sql_fail(im->s);
+        rc = icl_sql_fail(im->s);
     }
     sqlite3_finalize(q);
     if (rc == 0 && (matched || parts.len)) {
@@ -678,7 +678,7 @@ static int replay(importer *im) {
                            " AND NOT (type = 'assistant' AND (coalesce(json_extract(line, '$.isApiErrorMessage'), 0)"
                            "   OR json_extract(line, '$.message.model') IS '<synthetic>')) ORDER BY n",
                            -1, &q, NULL) != SQLITE_OK) {
-        return sql_fail(im->s);
+        return icl_sql_fail(im->s);
     }
     while (rc == 0 && (step = sqlite3_step(q)) == SQLITE_ROW) {
         const char *type = (const char *)sqlite3_column_text(q, 0);
@@ -689,7 +689,7 @@ static int replay(importer *im) {
                                                : assistant_record(im, line, mid);
     }
     if (rc == 0 && step != SQLITE_DONE) {
-        rc = sql_fail(im->s);
+        rc = icl_sql_fail(im->s);
     }
     sqlite3_finalize(q);
     if (rc == 0 && im->reply.len && im->sub && !im->answered) {
@@ -751,7 +751,7 @@ int pic_import_claude(pic_store *s, FILE *in, const char *until, char *session_o
         out->usage = strtoll(usage, NULL, 10);
     }
     if (pic_context_tokens(s->db, im.last, &out->context_tokens) != 0) {
-        sql_fail(s);
+        icl_sql_fail(s);
         goto out;
     }
     if (pic_commit(s) != 0) {

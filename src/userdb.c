@@ -72,7 +72,7 @@ static int home_path(const char *name, char *out, size_t cap) {
 }
 
 /* A whole small file (malloc'd), or NULL. */
-static char *slurp(const char *path) {
+static char *udb_slurp(const char *path) {
     FILE *f = fopen(path, "rb");
     char *buf = NULL;
     long n;
@@ -92,11 +92,11 @@ static char *slurp(const char *path) {
     return buf;
 }
 
-static long long now_ms(void) {
+static long long udb_now_ms(void) {
     return (long long)(pic_platform_get()->wall_ns() / 1000000);
 }
 
-static int run(sqlite3 *db, const char *sql, const char *text) {
+static int udb_run(sqlite3 *db, const char *sql, const char *text) {
     sqlite3_stmt *q = NULL;
     int rc;
     if (sqlite3_prepare_v2(db, sql, -1, &q, NULL) != SQLITE_OK) {
@@ -105,7 +105,7 @@ static int run(sqlite3 *db, const char *sql, const char *text) {
     if (text) {
         sqlite3_bind_text(q, 1, text, -1, SQLITE_STATIC);
     }
-    sqlite3_bind_int64(q, sqlite3_bind_parameter_count(q), now_ms());
+    sqlite3_bind_int64(q, sqlite3_bind_parameter_count(q), udb_now_ms());
     rc = sqlite3_step(q);
     sqlite3_finalize(q);
     return rc == SQLITE_DONE || rc == SQLITE_ROW ? 0 : -1;
@@ -126,8 +126,8 @@ static int valid_json(sqlite3 *db, const char *text) {
  * that is not valid JSON is left in place. */
 static int migrate(sqlite3 *db) {
     char spath[PATH_MAX], mpath[PATH_MAX];
-    char *settings = home_path("settings.json", spath, sizeof spath) == 0 ? slurp(spath) : NULL;
-    char *store = home_path("models-store.json", mpath, sizeof mpath) == 0 ? slurp(mpath) : NULL;
+    char *settings = home_path("settings.json", spath, sizeof spath) == 0 ? udb_slurp(spath) : NULL;
+    char *store = home_path("models-store.json", mpath, sizeof mpath) == 0 ? udb_slurp(mpath) : NULL;
     int rc = 0;
     if (!settings && !store) {
         return 0;
@@ -138,13 +138,13 @@ static int migrate(sqlite3 *db) {
         return -1;
     }
     if (settings) {
-        rc |= run(db,
+        rc |= udb_run(db,
                   "INSERT OR IGNORE INTO picu_setting(key, value, updated_ms)"
                   " SELECT key, CAST(value AS TEXT), ?2 FROM json_each(?1) WHERE json_valid(?1) AND value IS NOT NULL",
                   settings);
     }
     if (store) {
-        rc |= run(db,
+        rc |= udb_run(db,
                   "INSERT OR IGNORE INTO picu_catalog(provider, sz, models, checked_ms, last_modified_ms, etag)"
                   " SELECT key, length(CAST(json_extract(value, '$.models') AS BLOB)),"
                   "   sqlar_compress(CAST(json_extract(value, '$.models') AS BLOB)),"
@@ -305,7 +305,7 @@ int pic_setting_set(const char *key, const char *value) {
         sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
         if (value) {
             sqlite3_bind_text(q, 2, value, -1, SQLITE_STATIC);
-            sqlite3_bind_int64(q, 3, now_ms());
+            sqlite3_bind_int64(q, 3, udb_now_ms());
         }
         rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
     }
@@ -326,7 +326,7 @@ int pic_setting_set_json(const char *key, const char *path, const char *json) {
         sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
         sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
         sqlite3_bind_text(q, 3, json, -1, SQLITE_STATIC);
-        sqlite3_bind_int64(q, 4, now_ms());
+        sqlite3_bind_int64(q, 4, udb_now_ms());
         rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
     }
     sqlite3_finalize(q);
@@ -355,7 +355,7 @@ int pic_workspace_touch(const char *workspace, const char *journal) {
                                  -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, workspace, -1, SQLITE_STATIC);
         sqlite3_bind_text(q, 2, journal, -1, SQLITE_STATIC);
-        sqlite3_bind_int64(q, 3, now_ms());
+        sqlite3_bind_int64(q, 3, udb_now_ms());
         rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
     }
     sqlite3_finalize(q);
@@ -423,7 +423,7 @@ int pic_trust_set(const char *path, int trusted) {
                                  -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, path, -1, SQLITE_STATIC);
         sqlite3_bind_int(q, 2, trusted ? 1 : 0);
-        sqlite3_bind_int64(q, 3, now_ms());
+        sqlite3_bind_int64(q, 3, udb_now_ms());
         rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
     }
     sqlite3_finalize(q);
@@ -438,7 +438,7 @@ long long pic_bug_add(const char *workspace, const char *conversation, const cha
                                  "INSERT INTO picu_bug(created_ms, workspace, conversation, model, description)"
                                  " VALUES(?1, ?2, ?3, ?4, ?5)",
                                  -1, &q, NULL) == SQLITE_OK) {
-        sqlite3_bind_int64(q, 1, now_ms());
+        sqlite3_bind_int64(q, 1, udb_now_ms());
         sqlite3_bind_text(q, 2, workspace, -1, SQLITE_STATIC);
         if (conversation && *conversation) {
             sqlite3_bind_text(q, 3, conversation, -1, SQLITE_STATIC);
@@ -534,7 +534,7 @@ long long pic_proc_add(const pic_proc *p) {
         sqlite3_bind_int64(q, 6, p->pgid);
         sqlite3_bind_int64(q, 7, p->start_token);
         sqlite3_bind_int64(q, 8, p->owner_pid);
-        sqlite3_bind_int64(q, 9, p->started_ms ? p->started_ms : now_ms());
+        sqlite3_bind_int64(q, 9, p->started_ms ? p->started_ms : udb_now_ms());
         if (proc_write(db, q) == 0) {
             id = sqlite3_last_insert_rowid(db);
         }
@@ -552,7 +552,7 @@ int pic_proc_finish(long long id, int exit_code, int sig) {
                                  " WHERE id = ?1 AND ended_ms IS NULL",
                                  -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(q, 1, id);
-        sqlite3_bind_int64(q, 2, now_ms());
+        sqlite3_bind_int64(q, 2, udb_now_ms());
         if (exit_code >= 0) {
             sqlite3_bind_int(q, 3, exit_code);
         }

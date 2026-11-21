@@ -42,7 +42,7 @@
 /* ---- the tool selection ------------------------------------------------------ */
 
 #define NTOOLS 7
-static const char *const builtin[NTOOLS] = {"read", "bash", "edit", "write", "grep", "find", "ls"};
+static const char *const sr_builtin[NTOOLS] = {"read", "bash", "edit", "write", "grep", "find", "ls"};
 static const char *const default_tools[] = {"read", "bash", "edit", "write"};
 
 static int configured;
@@ -51,7 +51,7 @@ static int active[NTOOLS]; /* indexes into builtin, in the order tools are decla
 
 static int builtin_index(const char *name) {
     for (int i = 0; i < NTOOLS; i++) {
-        if (strcmp(builtin[i], name) == 0) {
+        if (strcmp(sr_builtin[i], name) == 0) {
             return i;
         }
     }
@@ -189,7 +189,7 @@ int pic_toolset_configure(const char *tools, const char *exclude, int no_tools, 
          * the order the tools are declared in. */
         for (size_t i = 0; i < t.n; i++) {
             for (int b = 0; b < NTOOLS; b++) {
-                if (entry_matches(t.v[i], builtin[b]) && !seen[b]) {
+                if (entry_matches(t.v[i], sr_builtin[b]) && !seen[b]) {
                     seen[b] = 1;
                     sel[nsel++] = b;
                 }
@@ -229,7 +229,7 @@ int pic_toolset_configure(const char *tools, const char *exclude, int no_tools, 
     for (size_t i = 0; i < nsel; i++) {
         int drop = 0;
         for (size_t k = 0; k < x.n; k++) {
-            drop |= entry_matches(x.v[k], builtin[sel[i]]);
+            drop |= entry_matches(x.v[k], sr_builtin[sel[i]]);
         }
         if (!drop) {
             active[nactive++] = sel[i];
@@ -252,7 +252,7 @@ static void ensure_default(void) {
 int pic_toolset_on(const char *name) {
     ensure_default();
     for (size_t i = 0; i < nactive; i++) {
-        if (strcmp(builtin[active[i]], name) == 0) {
+        if (strcmp(sr_builtin[active[i]], name) == 0) {
             return 1;
         }
     }
@@ -273,7 +273,7 @@ size_t pic_toolset_names(const char **out, size_t cap) {
     size_t n;
     ensure_default();
     for (n = 0; n < nactive && n < cap; n++) {
-        out[n] = builtin[active[n]];
+        out[n] = sr_builtin[active[n]];
     }
     return n;
 }
@@ -343,9 +343,9 @@ typedef struct {
     char *p;
     size_t len, cap;
     int oom;
-} sbuf;
+} sr_sbuf;
 
-static void sb_add(sbuf *b, const char *s, size_t n) {
+static void sr_sb_add(sr_sbuf *b, const char *s, size_t n) {
     if (b->oom) {
         return;
     }
@@ -367,9 +367,9 @@ static void sb_add(sbuf *b, const char *s, size_t n) {
     b->p[b->len] = '\0';
 }
 
-static void sb_adds(sbuf *b, const char *s) { sb_add(b, s, strlen(s)); }
+static void sb_adds(sr_sbuf *b, const char *s) { sr_sb_add(b, s, strlen(s)); }
 
-static void sb_addf(sbuf *b, const char *fmt, ...) {
+static void sb_addf(sr_sbuf *b, const char *fmt, ...) {
     char tmp[512];
     va_list ap;
     int n;
@@ -379,7 +379,7 @@ static void sb_addf(sbuf *b, const char *fmt, ...) {
     if (n < 0) {
         b->oom = 1;
     } else if ((size_t)n < sizeof tmp) {
-        sb_add(b, tmp, (size_t)n);
+        sr_sb_add(b, tmp, (size_t)n);
     } else {
         char *big = malloc((size_t)n + 1);
         if (!big) {
@@ -389,7 +389,7 @@ static void sb_addf(sbuf *b, const char *fmt, ...) {
         va_start(ap, fmt);
         (void)vsnprintf(big, (size_t)n + 1, fmt, ap);
         va_end(ap);
-        sb_add(b, big, (size_t)n);
+        sr_sb_add(b, big, (size_t)n);
         free(big);
     }
 }
@@ -519,8 +519,8 @@ static int truncate_head(const char *p, size_t stored, size_t total, size_t *len
 
 /* The result text: TEXT (TOTAL bytes it would have kept in full) cut to 50KB,
  * then the "[notice. notice]" Pi appends. EXTRA is the notices before the size one. */
-static char *finish_text(const sbuf *text, size_t total, const char *extra1, const char *extra2, int *is_error) {
-    sbuf out = {0};
+static char *finish_text(const sr_sbuf *text, size_t total, const char *extra1, const char *extra2, int *is_error) {
+    sr_sbuf out = {0};
     size_t kept = 0;
     char size[32];
     int cut = truncate_head(text->p ? text->p : "", text->len, total, &kept), notices = 0;
@@ -528,7 +528,7 @@ static char *finish_text(const sbuf *text, size_t total, const char *extra1, con
     if (kept > text->len) {
         kept = text->len;
     }
-    sb_add(&out, text->p ? text->p : "", kept);
+    sr_sb_add(&out, text->p ? text->p : "", kept);
     if (extra1 || cut || extra2) {
         sb_adds(&out, "\n\n[");
         if (extra1) {
@@ -819,7 +819,7 @@ static int collect(void *state, const char *entry) {
     return 0;
 }
 
-static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static int sr_by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
 static void load_ignores(walker *w, const char *dir, const char *rel, int root) {
     char path[4096], prefix[4096];
@@ -852,7 +852,7 @@ static int walk_dir(walker *w, const char *absdir, const char *rel, int depth, v
     if (w->ex->list(w->ex->state, absdir, collect, &list) != 0 && list.n == 0) {
         return 0;
     }
-    qsort(list.v, list.n, sizeof *list.v, by_name);
+    qsort(list.v, list.n, sizeof *list.v, sr_by_name);
     load_ignores(w, absdir, rel, depth == 0);
     for (size_t i = 0; i < list.n && rc == 0; i++) {
         char child_rel[4096], child_abs[4096];
@@ -909,7 +909,7 @@ static char *tool_ls(const char *workspace, const pic_tool_args *a, int *is_erro
     char *dir = resolve_path(workspace, a->path), *res;
     pic_file_stat st;
     entries list = {0};
-    sbuf text = {0};
+    sr_sbuf text = {0};
     long limit = a->has_limit && a->limit > 1 ? a->limit : (a->has_limit ? 1 : 500), found = 0;
     int err, reached = 0;
     char note[96];
@@ -979,7 +979,7 @@ typedef struct {
     int absolute, path_mode;
     long limit, found;
     int reached;
-    sbuf out;
+    sr_sbuf out;
 } find_st;
 
 static int find_visit(void *ctx, const char *rel, const char *abs, int is_dir) {
@@ -1154,7 +1154,7 @@ typedef struct {
     long limit, ctx, matches, trailing_end;
     int hit_limit, reached, lines_cut, oom;
     char win_file[4096];
-    sbuf out;
+    sr_sbuf out;
     size_t total;
     char *line;
     size_t line_cap;
@@ -1220,9 +1220,9 @@ static void push_line(grep_st *g, const char *file, long lineno, int match, cons
         size_t fl = strlen(file), cut = keep < n ? 15 : 0;
         g->total += fl + (size_t)hn + keep + cut;
         if (g->out.len <= MAX_BYTES || g->out.len == 0) {
-            sb_add(&g->out, file, fl);
-            sb_add(&g->out, head, (size_t)hn);
-            sb_add(&g->out, s, keep);
+            sr_sb_add(&g->out, file, fl);
+            sr_sb_add(&g->out, head, (size_t)hn);
+            sr_sb_add(&g->out, s, keep);
             if (keep < n) {
                 sb_adds(&g->out, "... [truncated]");
             }
@@ -1233,7 +1233,7 @@ static void push_line(grep_st *g, const char *file, long lineno, int match, cons
     }
 }
 
-static size_t line_end(const char *data, size_t len, size_t from) {
+static size_t sr_line_end(const char *data, size_t len, size_t from) {
     const char *nl = memchr(data + from, '\n', len - from);
     return nl ? (size_t)(nl - data) : len;
 }
@@ -1243,7 +1243,7 @@ static int grep_file(grep_st *g, const char *shown, char *data, size_t len) {
     size_t *start = NULL, nl = 0, cap = 0;
     long after = 0, lastp = -1;
     int rc = 0;
-    for (size_t i = 0; i < len; i = line_end(data, len, i) + 1) { /* no empty line after a final newline */
+    for (size_t i = 0; i < len; i = sr_line_end(data, len, i) + 1) { /* no empty line after a final newline */
         if (nl == cap) {
             size_t *p = realloc(start, (cap ? cap * 2 : 256) * sizeof *p);
             if (!p) {
@@ -1258,7 +1258,7 @@ static int grep_file(grep_st *g, const char *shown, char *data, size_t len) {
     }
     for (size_t L = 0; L < nl && rc == 0; L++) {
         const char *s = data + start[L];
-        size_t n = line_end(data, len, start[L]) - start[L];
+        size_t n = sr_line_end(data, len, start[L]) - start[L];
         int m = line_matches(g, s, n);
         if (g->oom) {
             rc = 2;
@@ -1272,7 +1272,7 @@ static int grep_file(grep_st *g, const char *shown, char *data, size_t len) {
                     from = 0;
                 }
                 for (long k = from; k < (long)L; k++) {
-                    push_line(g, shown, k + 1, 0, data + start[k], line_end(data, len, start[k]) - start[k]);
+                    push_line(g, shown, k + 1, 0, data + start[k], sr_line_end(data, len, start[k]) - start[k]);
                 }
                 push_line(g, shown, (long)L + 1, 1, s, n);
                 lastp = (long)L;

@@ -213,10 +213,10 @@ typedef struct {
     sqlite3 *db;
     pic_anthropic dec;
     pic_store *stream; /* replies only: deltas go to its events */
-} decoding;
+} pan_decoding;
 
-static int dec_begin(void *ctx) {
-    decoding *d = ctx;
+static int pan_dec_begin(void *ctx) {
+    pan_decoding *d = ctx;
     if (pic_anthropic_init(&d->dec, d->db) != 0) {
         return -1;
     }
@@ -227,8 +227,8 @@ static int dec_begin(void *ctx) {
     return 0;
 }
 
-static int dec_finish(void *ctx, char *why, size_t cap) {
-    decoding *d = ctx;
+static int pan_dec_finish(void *ctx, char *why, size_t cap) {
+    pan_decoding *d = ctx;
     if (pic_anthropic_finish(&d->dec) == 0 && !d->dec.msg.error) {
         return 0;
     }
@@ -236,18 +236,18 @@ static int dec_finish(void *ctx, char *why, size_t cap) {
     return -1;
 }
 
-static int dec_event(void *ctx, const char *event, const char *data, size_t len) {
-    return pic_anthropic_event(&((decoding *)ctx)->dec, event, data, len);
+static int pan_dec_event(void *ctx, const char *event, const char *data, size_t len) {
+    return pic_anthropic_event(&((pan_decoding *)ctx)->dec, event, data, len);
 }
 
-static void dec_end(void *ctx) { pic_anthropic_free(&((decoding *)ctx)->dec); }
+static void pan_dec_end(void *ctx) { pic_anthropic_free(&((pan_decoding *)ctx)->dec); }
 
 static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t turn, pic_reply *out,
                            int *retryable, char *err, size_t errcap) {
     state *st = p->state;
     static const char *const extra[] = {"anthropic-version: " API_VERSION, "Accept: text/event-stream"};
-    decoding d;
-    pic_stream_decoder dec = {dec_begin, dec_event, dec_finish, dec_end, &d};
+    pan_decoding d;
+    pic_stream_decoder dec = {pan_dec_begin, pan_dec_event, pan_dec_finish, pan_dec_end, &d};
     char *messages, *body, request_id[128];
     int rc;
     (void)turn;
@@ -280,7 +280,7 @@ static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, in
     out->provider = pic_strdup(st->model.provider);
     out->api = pic_strdup(pic_api_name(st->model.api));
     out->model = pic_strdup(st->model.id);
-    dec_end(&d);
+    pan_dec_end(&d);
     if (!out->native || !out->neutral || !out->provider || !out->api || !out->model) {
         pic_reply_free(out);
         (void)snprintf(err, errcap, "out of memory");
@@ -294,8 +294,8 @@ static int anthropic_summarize(pic_provider *p, pic_store *s, const char *system
                              char **usage, int *retryable, char *err, size_t errcap) {
     state *st = p->state;
     static const char *const extra[] = {"anthropic-version: " API_VERSION, "Accept: text/event-stream"};
-    decoding d;
-    pic_stream_decoder dec = {dec_begin, dec_event, dec_finish, dec_end, &d};
+    pan_decoding d;
+    pic_stream_decoder dec = {pan_dec_begin, pan_dec_event, pan_dec_finish, pan_dec_end, &d};
     char *body, *neutral;
     int rc;
     *text = *usage = NULL;
@@ -315,7 +315,7 @@ static int anthropic_summarize(pic_provider *p, pic_store *s, const char *system
     }
     /* A summary cut off at the token cap is incomplete: never a checkpoint. */
     if (d.dec.msg.stop_reason && strcmp(d.dec.msg.stop_reason, "max_tokens") == 0) {
-        dec_end(&d);
+        pan_dec_end(&d);
         (void)snprintf(err, errcap, "the summary hit the token cap and is incomplete");
         return -1;
     }
@@ -323,7 +323,7 @@ static int anthropic_summarize(pic_provider *p, pic_store *s, const char *system
     *text = neutral ? pic_neutral_text(s->db, neutral) : NULL;
     *usage = d.dec.msg.usage ? pic_strdup(d.dec.msg.usage) : NULL;
     free(neutral);
-    dec_end(&d);
+    pan_dec_end(&d);
     if (!*text) {
         (void)snprintf(err, errcap, "the summary reply had no text");
         return -1;

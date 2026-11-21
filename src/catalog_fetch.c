@@ -18,7 +18,7 @@
 #define REFRESH_MS (4LL * 3600 * 1000) /* Pi's REMOTE_CATALOG_REFRESH_INTERVAL_MS */
 #define BODY_CAP (8u << 20)
 
-static long long now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000000) * 1000; }
+static long long cf_now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000000) * 1000; }
 
 /* ---- refreshing from pi.dev -------------------------------------------- */
 
@@ -26,10 +26,10 @@ typedef struct {
     char *buf;
     size_t len;
     int too_big;
-} body;
+} cf_body;
 
-static int on_body(void *ctx, const char *bytes, size_t n) {
-    body *b = ctx;
+static int cf_on_body(void *ctx, const char *bytes, size_t n) {
+    cf_body *b = ctx;
     char *grown;
     if (b->len + n > BODY_CAP) {
         b->too_big = 1;
@@ -86,7 +86,7 @@ static int put_entry(sqlite3 *db, const char *provider, const char *models, long
 }
 
 /* What is stored for PROVIDER: when checked, its Last-Modified, its ETag. */
-static void entry(sqlite3 *db, const char *provider, long long *checked, long long *modified, char *etag, size_t cap) {
+static void cf_entry(sqlite3 *db, const char *provider, long long *checked, long long *modified, char *etag, size_t cap) {
     sqlite3_stmt *q = NULL;
     *checked = *modified = 0;
     etag[0] = '\0';
@@ -127,10 +127,10 @@ int pic_catalog_refresh(int force, char *err, size_t errcap) {
         char url[256], etag[160], inm[200], herr[256];
         const char *headers[3];
         size_t nh = 0;
-        body b = {NULL, 0, 0};
+        cf_body b = {NULL, 0, 0};
         pic_http_resp r;
-        entry(db, prov, &checked, &modified, etag, sizeof etag);
-        if (!force && checked && modified && now_ms() - checked < REFRESH_MS) {
+        cf_entry(db, prov, &checked, &modified, etag, sizeof etag);
+        if (!force && checked && modified && cf_now_ms() - checked < REFRESH_MS) {
             continue;
         }
         (void)snprintf(url, sizeof url, "https://pi.dev/api/models/providers/%s?types=chat", prov);
@@ -140,7 +140,7 @@ int pic_catalog_refresh(int force, char *err, size_t errcap) {
             (void)snprintf(inm, sizeof inm, "If-None-Match: %s", etag);
             headers[nh++] = inm;
         }
-        pic_http_resp_init(&r, on_body, &b);
+        pic_http_resp_init(&r, cf_on_body, &b);
         if (pic_http_get(net, url, headers, nh, &r, 4, 15, herr, sizeof herr) != 0) {
             if (!err[0]) {
                 (void)snprintf(err, errcap, "%s: %s", prov, herr);
@@ -154,16 +154,16 @@ int pic_catalog_refresh(int force, char *err, size_t errcap) {
                 valid = sqlite3_step(v) == SQLITE_ROW && sqlite3_column_int(v, 0);
                 sqlite3_finalize(v);
             }
-            if (!valid || put_entry(db, prov, b.buf, now_ms(), http_date_ms(r.last_modified), r.etag) != 0) {
+            if (!valid || put_entry(db, prov, b.buf, cf_now_ms(), http_date_ms(r.last_modified), r.etag) != 0) {
                 if (!err[0]) {
                     (void)snprintf(err, errcap, "%s: %s", prov, valid ? sqlite3_errmsg(db) : "the catalog was not a list of models");
                 }
                 rc = -1;
             }
         } else if (r.status == 304) {
-            (void)put_entry(db, prov, NULL, now_ms(), modified, etag);
+            (void)put_entry(db, prov, NULL, cf_now_ms(), modified, etag);
         } else if (r.status == 404 || r.status == 501) {
-            (void)put_entry(db, prov, "[]", now_ms(), 0, NULL);
+            (void)put_entry(db, prov, "[]", cf_now_ms(), 0, NULL);
         } else {
             if (!err[0]) {
                 (void)snprintf(err, errcap, "%s: HTTP %d", prov, r.status);

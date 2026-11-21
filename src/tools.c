@@ -48,7 +48,7 @@ static char *format(const char *fmt, ...) {
 }
 
 /* An error result: is_error set, text formatted. */
-static char *fail(int *is_error, const char *fmt, ...) {
+static char *tl_fail(int *is_error, const char *fmt, ...) {
     va_list ap;
     char *out;
     int n;
@@ -282,7 +282,7 @@ static int replace_file(const char *path, const char *bytes, size_t len, mode_t 
 
 /* Reads a whole regular file of at most max bytes. NULL with *err set to an
  * errno value. */
-static char *slurp(const char *path, size_t max, size_t *len, int *err) {
+static char *tl_slurp(const char *path, size_t max, size_t *len, int *err) {
     struct stat st;
     char *buf;
     size_t used = 0;
@@ -340,7 +340,7 @@ static int host_read(void *state, const char *name, size_t max, int flags, char 
     if ((flags & PIC_FILE_WRITABLE) && access(name, R_OK | W_OK) != 0) {
         return errno;
     }
-    *buf = slurp(name, max, len, &err);
+    *buf = tl_slurp(name, max, len, &err);
     return *buf ? 0 : err;
 }
 
@@ -418,10 +418,10 @@ static char *tool_read(const char *workspace, const pic_tool_args *a, const pic_
         return NULL;
     }
     if (a->bad_input) {
-        return fail(is_error, "%s", a->bad_input);
+        return tl_fail(is_error, "%s", a->bad_input);
     }
     if (!a->path) {
-        return fail(is_error, "read needs a string input path");
+        return tl_fail(is_error, "read needs a string input path");
     }
     if (h->fetch && (strncmp(a->path, "pic:output/", 11) == 0 || strncmp(a->path, "pic:bash/", 9) == 0)) {
         /* A command's full output, kept in the journal. */
@@ -435,7 +435,7 @@ static char *tool_read(const char *workspace, const pic_tool_args *a, const pic_
         err = ex->read(ex->state, path, READ_FILE_CAP, 0, &data, &len);
     }
     if (!data) {
-        out = fail(is_error, "%s: %s, read '%s'", pic_errno_name(err), strerror(err), path ? path : a->path);
+        out = tl_fail(is_error, "%s: %s, read '%s'", pic_errno_name(err), strerror(err), path ? path : a->path);
         free(path);
         return out;
     }
@@ -465,12 +465,12 @@ static char *tool_read(const char *workspace, const pic_tool_args *a, const pic_
         total += data[i] == '\n';
     }
     if (a->has_offset && a->offset < 1) {
-        out = fail(is_error, "Offset must be at least 1");
+        out = tl_fail(is_error, "Offset must be at least 1");
         goto done;
     }
     start = a->has_offset ? (size_t)a->offset - 1 : 0;
     if (start >= total) {
-        out = fail(is_error, "Offset %ld is beyond end of file (%zu lines total)", a->offset, total);
+        out = tl_fail(is_error, "Offset %ld is beyond end of file (%zu lines total)", a->offset, total);
         goto done;
     }
     /* Find the byte where line `start` begins. */
@@ -536,22 +536,22 @@ static char *tool_write(const char *workspace, const pic_tool_args *a, const pic
         return NULL;
     }
     if (a->bad_input) {
-        return fail(is_error, "%s", a->bad_input);
+        return tl_fail(is_error, "%s", a->bad_input);
     }
     if (!a->path || !a->content) {
-        return fail(is_error, "write needs string inputs path and content");
+        return tl_fail(is_error, "write needs string inputs path and content");
     }
     if (!(path = resolve(workspace, a->path))) {
         return NULL;
     }
     if ((e = make_parents(ex, path)) != 0) {
         free(path);
-        return fail(is_error, "Could not create directories for %s: %s", a->path, strerror(e));
+        return tl_fail(is_error, "Could not create directories for %s: %s", a->path, strerror(e));
     }
     e = ex->write(ex->state, path, a->content, strlen(a->content), 0644);
     free(path);
     if (e != 0) {
-        return fail(is_error, "Could not write %s: %s", a->path, strerror(e));
+        return tl_fail(is_error, "Could not write %s: %s", a->path, strerror(e));
     }
     return format("Successfully wrote to %s", a->path);
 }
@@ -732,18 +732,18 @@ static char *tool_edit(const char *workspace, const pic_tool_args *a, const pic_
             return NULL;
         }
         if (!a->path || !(path = resolve(workspace, a->path))) {
-            return fail(is_error, "edit replay lost its path");
+            return tl_fail(is_error, "edit replay lost its path");
         }
         e = ex->write(ex->state, path, h->plan, h->plan_len, ex->stat(ex->state, path, &st) == 0 ? st.mode : 0644);
         free(path);
-        return e != 0 ? fail(is_error, "Could not write %s: %s", a->path, strerror(e))
+        return e != 0 ? tl_fail(is_error, "Could not write %s: %s", a->path, strerror(e))
                       : format("Successfully replaced %zu block(s) in %s.", a->nedits, a->path);
     }
     if (a->bad_input || !a->path || a->nedits == 0) {
         if (h->started(h->ctx, NULL, 0) != 0) {
             return NULL;
         }
-        return fail(is_error, "%s", a->bad_input  ? a->bad_input
+        return tl_fail(is_error, "%s", a->bad_input  ? a->bad_input
                                     : !a->path ? "edit needs a string input path"
                                                : "Edit tool input is invalid. edits must contain at least one replacement.");
     }
@@ -755,7 +755,7 @@ static char *tool_edit(const char *workspace, const pic_tool_args *a, const pic_
         if (h->started(h->ctx, NULL, 0) != 0) {
             return NULL;
         }
-        return fail(is_error, "Could not edit file: %s. Error code: %s.", a->path, pic_errno_name(e));
+        return tl_fail(is_error, "Could not edit file: %s. Error code: %s.", a->path, pic_errno_name(e));
     }
     plan = plan_edit(a->path, orig, len, a, &plan_len, &error);
     free(orig);
@@ -773,14 +773,14 @@ static char *tool_edit(const char *workspace, const pic_tool_args *a, const pic_
     e = ex->write(ex->state, path, plan, plan_len, ex->stat(ex->state, path, &st) == 0 ? st.mode : 0644);
     free(plan);
     free(path);
-    out = e != 0 ? fail(is_error, "Could not write %s: %s", a->path, strerror(e))
+    out = e != 0 ? tl_fail(is_error, "Could not write %s: %s", a->path, strerror(e))
                  : format("Successfully replaced %zu block(s) in %s.", a->nedits, a->path);
     return out;
 }
 
 /* ---- bash ------------------------------------------------------------------- */
 
-static long now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000); }
+static long tl_now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000); }
 
 /* The most of a command's output pic keeps in the journal: its last 16MB. */
 #define FULL_KEEP (16u * 1024 * 1024)
@@ -945,7 +945,7 @@ static void supervise(const char *workspace, const char *command, int seconds, i
                       const char *output_name) {
     char go = 0, *out, *notice, *result;
     int pipefd[2], status = 0, exited = 0, timed_out = 0, aborted = 0, output_open = 1, is_error;
-    long deadline = now_ms() + (long)seconds * 1000, last_partial = 0;
+    long deadline = tl_now_ms() + (long)seconds * 1000, last_partial = 0;
     int dirty = 0;
     tail_buf *t = calloc(1, sizeof *t);
     const char *shell = access("/bin/bash", X_OK) == 0 ? "/bin/bash" : "/bin/sh";
@@ -997,7 +997,7 @@ static void supervise(const char *workspace, const char *command, int seconds, i
      * long one costs little CPU. */
     for (int wait_ms = 1;; wait_ms = wait_ms < 50 ? wait_ms * 2 : 50) {
         struct pollfd p[2] = {{gate_fd, POLLIN, 0}, {output_open ? pipefd[0] : -1, POLLIN, 0}};
-        long left = deadline - now_ms();
+        long left = deadline - tl_now_ms();
         if (waitpid(child, &status, WNOHANG) == child) {
             exited = 1;
             break;
@@ -1032,9 +1032,9 @@ static void supervise(const char *workspace, const char *command, int seconds, i
                 break;
             }
         }
-        if (dirty && now_ms() - last_partial >= PARTIAL_MS) {
+        if (dirty && tl_now_ms() - last_partial >= PARTIAL_MS) {
             dirty = 0;
-            last_partial = now_ms();
+            last_partial = tl_now_ms();
             send_partial(report_fd, t);
         }
     }
@@ -1138,12 +1138,12 @@ static char *host_run(void *state, const char *workspace, const char *command, i
     uint64_t rlen = 0, flen = 0;
     int told = 0;
     if (pipe(gate) != 0) {
-        return h->started(h->ctx, NULL, 0) == 0 ? fail(is_error, "error: cannot start command") : NULL;
+        return h->started(h->ctx, NULL, 0) == 0 ? tl_fail(is_error, "error: cannot start command") : NULL;
     }
     if (pipe(report) != 0) {
         close(gate[0]);
         close(gate[1]);
-        return h->started(h->ctx, NULL, 0) == 0 ? fail(is_error, "error: cannot start command") : NULL;
+        return h->started(h->ctx, NULL, 0) == 0 ? tl_fail(is_error, "error: cannot start command") : NULL;
     }
     /* The supervisor shares pic's process group, so a terminal Ctrl-C or a
      * group-wide TERM/HUP reaches it too. It must outlive pic long enough to
@@ -1175,7 +1175,7 @@ static char *host_run(void *state, const char *workspace, const char *command, i
             }
             return NULL;
         }
-        return h->started(h->ctx, NULL, 0) == 0 ? fail(is_error, "error: fork failed") : NULL;
+        return h->started(h->ctx, NULL, 0) == 0 ? tl_fail(is_error, "error: fork failed") : NULL;
     }
     /* Allocate before releasing: once "g" is sent the command may run, and its
      * outcome must not then be reported as a failure to start. */
@@ -1184,7 +1184,7 @@ static char *host_run(void *state, const char *workspace, const char *command, i
         close(report[0]);
         while (waitpid(sup, NULL, 0) < 0 && errno == EINTR) {
         }
-        return fail(is_error, "error: cannot release command");
+        return tl_fail(is_error, "error: cannot release command");
     }
     /* A dead or short-writing supervisor leaves a frame that does not parse:
      * the outcome is lost, as when nothing came back at all. */
@@ -1231,7 +1231,7 @@ static char *host_run(void *state, const char *workspace, const char *command, i
     }
     close(gate[1]);
     if (!buf) {
-        return fail(is_error, "error: command supervisor produced no result");
+        return tl_fail(is_error, "error: command supervisor produced no result");
     }
     *is_error = head[0] == 'E';
     if (full && h->output) {
@@ -1355,7 +1355,7 @@ static void sp_write(int fd, const void *p, size_t n) {
  * on REPORT: 'X' and the wait status, 'T' (timed out), 'D' (pic gone or
  * interrupted) or 'F' (no fork), then exits. */
 static void sp_watchdog(const pic_spawn_req *q, int life, int report) {
-    long deadline = now_ms() + q->seconds * 1000L;
+    long deadline = tl_now_ms() + q->seconds * 1000L;
     int status = 0, null;
     char tag = 'X';
     pid_t g;
@@ -1415,7 +1415,7 @@ static void sp_watchdog(const pic_spawn_req *q, int life, int report) {
         if (waitpid(g, &status, WNOHANG) == g) {
             break;
         }
-        if ((left = deadline - now_ms()) <= 0) {
+        if ((left = deadline - tl_now_ms()) <= 0) {
             tag = 'T';
             break;
         }
@@ -1483,7 +1483,7 @@ static char sp_next_tag(int report, const pic_spawn_req *q, sp_note *n) {
 static void sp_run(const pic_spawn_req *q, pic_spawn_result *r) {
     int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1}, life[2] = {-1, -1}, report[2] = {-1, -1};
     size_t sent = 0, len = q->input ? q->input_len : 0;
-    long start = now_ms(), backstop = start + q->seconds * 1000L + 5000;
+    long start = tl_now_ms(), backstop = start + q->seconds * 1000L + 5000;
     sp_buf ob = {NULL, 0, 0, q->out_cap}, eb = {NULL, 0, 0, q->out_cap};
     pid_t pid;
     sp_note note = {0, -1};
@@ -1525,7 +1525,7 @@ static void sp_run(const pic_spawn_req *q, pic_spawn_result *r) {
             sp_write(life[1], "c", 1);
             sp_close(&life[1]);
         }
-        if (now_ms() > backstop) { /* the watchdog itself is stuck */
+        if (tl_now_ms() > backstop) { /* the watchdog itself is stuck */
             (void)kill(pid, SIGKILL);
             while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
             }
@@ -1587,7 +1587,7 @@ static void sp_run(const pic_spawn_req *q, pic_spawn_result *r) {
     r->out_len = ob.n;
     r->err = eb.p;
     r->err_len = eb.n;
-    r->ms = now_ms() - start;
+    r->ms = tl_now_ms() - start;
 }
 
 /* A detached command runs on its own, watchdog and all, in a process that
@@ -1728,13 +1728,13 @@ static int host_spawn(void *state, const pic_spawn_req *req, pic_spawn_result *r
     return res->started ? 0 : -1;
 }
 
-static const pic_executor host = {host_stat, host_read, host_write, host_remove, host_mkdir, host_list,
+static const pic_executor tl_host = {host_stat, host_read, host_write, host_remove, host_mkdir, host_list,
                                    host_run, host_spawn, NULL};
-static const pic_executor *current = &host;
+static const pic_executor *tl_current = &tl_host;
 
-const pic_executor *pic_executor_host(void) { return &host; }
-const pic_executor *pic_executor_get(void) { return current; }
-void pic_executor_set(const pic_executor *e) { current = e ? e : &host; }
+const pic_executor *pic_executor_host(void) { return &tl_host; }
+const pic_executor *pic_executor_get(void) { return tl_current; }
+void pic_executor_set(const pic_executor *e) { tl_current = e ? e : &tl_host; }
 
 char *pic_tool_run(const char *workspace, const char *tool, const pic_tool_args *args, const pic_tool_hooks *hooks,
                    int *is_error) {
@@ -1755,13 +1755,13 @@ char *pic_tool_run(const char *workspace, const char *tool, const pic_tool_args 
         }
         if (args->bad_input || !args->command) {
             return hooks->started(hooks->ctx, NULL, 0) == 0
-                       ? fail(is_error, "%s", args->bad_input ? args->bad_input : "bash needs a string input command")
+                       ? tl_fail(is_error, "%s", args->bad_input ? args->bad_input : "bash needs a string input command")
                        : NULL;
         }
         if (args->has_timeout) {
             if (args->timeout <= 0 || args->timeout > 86400) {
                 return hooks->started(hooks->ctx, NULL, 0) == 0
-                           ? fail(is_error, "Invalid timeout: must be a finite number of seconds")
+                           ? tl_fail(is_error, "Invalid timeout: must be a finite number of seconds")
                            : NULL;
             }
             seconds = (int)args->timeout;
@@ -1769,5 +1769,5 @@ char *pic_tool_run(const char *workspace, const char *tool, const pic_tool_args 
         const pic_executor *ex = pic_executor_get();
         return ex->run(ex->state, workspace, args->command, seconds, hooks, is_error);
     }
-    return hooks->started(hooks->ctx, NULL, 0) == 0 ? fail(is_error, "Tool %s not found", tool) : NULL;
+    return hooks->started(hooks->ctx, NULL, 0) == 0 ? tl_fail(is_error, "Tool %s not found", tool) : NULL;
 }

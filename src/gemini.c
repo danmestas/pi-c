@@ -10,7 +10,7 @@
 
 #include "gemini.h"
 
-static int fail(pic_gemini *g, const char *fmt, ...) {
+static int gem_fail(pic_gemini *g, const char *fmt, ...) {
     va_list ap;
     if (!g->failed) {
         va_start(ap, fmt);
@@ -21,7 +21,7 @@ static int fail(pic_gemini *g, const char *fmt, ...) {
     return -1;
 }
 
-static char *dup_n(const char *s, size_t n) {
+static char *gem_dup_n(const char *s, size_t n) {
     char *p = malloc(n + 1);
     if (p) {
         memcpy(p, s, n);
@@ -31,13 +31,13 @@ static char *dup_n(const char *s, size_t n) {
 }
 
 /* SELECT with text arguments; *out gets column 0 as text or NULL. */
-static int sql_text(pic_gemini *g, const char *sql, char **out, int nargs, ...) {
+static int gem_sql_text(pic_gemini *g, const char *sql, char **out, int nargs, ...) {
     sqlite3_stmt *st = NULL;
     va_list ap;
     int rc;
     *out = NULL;
     if (sqlite3_prepare_v2(g->db, sql, -1, &st, NULL) != SQLITE_OK) {
-        return fail(g, "json: %s", sqlite3_errmsg(g->db));
+        return gem_fail(g, "json: %s", sqlite3_errmsg(g->db));
     }
     va_start(ap, nargs);
     for (int i = 1; i <= nargs; i++) {
@@ -50,23 +50,23 @@ static int sql_text(pic_gemini *g, const char *sql, char **out, int nargs, ...) 
     va_end(ap);
     rc = sqlite3_step(st);
     if (rc == SQLITE_ROW && sqlite3_column_type(st, 0) != SQLITE_NULL) {
-        *out = dup_n((const char *)sqlite3_column_text(st, 0), (size_t)sqlite3_column_bytes(st, 0));
+        *out = gem_dup_n((const char *)sqlite3_column_text(st, 0), (size_t)sqlite3_column_bytes(st, 0));
         if (!*out) {
             rc = SQLITE_NOMEM;
         }
     }
     sqlite3_finalize(st);
     if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
-        return fail(g, "malformed event JSON");
+        return gem_fail(g, "malformed event JSON");
     }
     return 0;
 }
 
-static int keep(pic_gemini *g, char **slot, char *value) {
+static int gem_keep(pic_gemini *g, char **slot, char *value) {
     size_t n = value ? strlen(value) : 0;
     if (n > PIC_GEMINI_CAP - g->total) {
         free(value);
-        return fail(g, "reply exceeds %u bytes", PIC_GEMINI_CAP);
+        return gem_fail(g, "reply exceeds %u bytes", PIC_GEMINI_CAP);
     }
     g->total += n;
     free(*slot);
@@ -80,7 +80,7 @@ int pic_gemini_init(pic_gemini *g, sqlite3 *db) {
     g->native = sqlite3_str_new(db);
     g->neutral = sqlite3_str_new(db);
     g->text = sqlite3_str_new(db);
-    g->ids = dup_n("\n", 1);
+    g->ids = gem_dup_n("\n", 1);
     sqlite3_str_appendall(g->native, "[");
     sqlite3_str_appendall(g->neutral, "[");
     return g->native && g->neutral && g->text && g->ids ? 0 : -1;
@@ -100,13 +100,13 @@ void pic_gemini_free(pic_gemini *g) {
 }
 
 /* Appends one element (JSON text) to a block list. */
-static int add(pic_gemini *g, sqlite3_str *list, int *n, const char *json) {
+static int gem_add(pic_gemini *g, sqlite3_str *list, int *n, const char *json) {
     size_t len = json ? strlen(json) : 0;
     if (!json) {
-        return fail(g, "could not build a reply block");
+        return gem_fail(g, "could not build a reply block");
     }
     if (len > PIC_GEMINI_CAP - g->total) {
-        return fail(g, "reply exceeds %u bytes", PIC_GEMINI_CAP);
+        return gem_fail(g, "reply exceeds %u bytes", PIC_GEMINI_CAP);
     }
     g->total += len;
     sqlite3_str_appendall(list, *n ? "," : "");
@@ -127,14 +127,14 @@ static int flush(pic_gemini *g) {
     g->kind = 0;
     if (!text || !g->text) {
         sqlite3_free(text);
-        return fail(g, "out of memory");
+        return gem_fail(g, "out of memory");
     }
-    rc = sql_text(g,
+    rc = gem_sql_text(g,
                   thinking ? "SELECT json_patch(json_object('type','thinking','thinking',?1),json_object('signature',?2))"
                            : "SELECT json_patch(json_object('type','text','text',?1),json_object('textSignature',?2))",
                   &neutral, 2, text, strlen(text), g->sig, g->sig ? strlen(g->sig) : (size_t)0);
     if (rc == 0) {
-        rc = sql_text(g,
+        rc = gem_sql_text(g,
                       "SELECT json_patch(json_object('text',?1),json_object('thought',CASE WHEN ?3 THEN json('true') END,"
                       "'thoughtSignature',?2))",
                       &native, 3, text, strlen(text), g->sig, g->sig ? strlen(g->sig) : (size_t)0,
@@ -144,7 +144,7 @@ static int flush(pic_gemini *g) {
     free(g->sig);
     g->sig = NULL;
     if (rc == 0) {
-        rc = add(g, g->neutral, &g->nneutral, neutral) == 0 ? add(g, g->native, &g->nnative, native) : -1;
+        rc = gem_add(g, g->neutral, &g->nneutral, neutral) == 0 ? gem_add(g, g->native, &g->nnative, native) : -1;
     }
     free(neutral);
     free(native);
@@ -157,14 +157,14 @@ static int text_part(pic_gemini *g, const char *text, size_t n, int thought, con
         return -1;
     }
     if (n > PIC_GEMINI_CAP - g->total) {
-        return fail(g, "reply exceeds %u bytes", PIC_GEMINI_CAP);
+        return gem_fail(g, "reply exceeds %u bytes", PIC_GEMINI_CAP);
     }
     g->total += n;
     sqlite3_str_append(g->text, text, (int)n);
     if (sig && *sig) {
-        char *copy = dup_n(sig, strlen(sig));
+        char *copy = gem_dup_n(sig, strlen(sig));
         if (!copy) {
-            return fail(g, "out of memory");
+            return gem_fail(g, "out of memory");
         }
         free(g->sig);
         g->sig = copy;
@@ -202,22 +202,22 @@ static int call_part(pic_gemini *g, const char *call, const char *name, const ch
     n = strlen(g->ids) + strlen(use) + 2;
     grown = realloc(g->ids, n);
     if (!grown) {
-        return fail(g, "out of memory");
+        return gem_fail(g, "out of memory");
     }
     g->ids = grown;
     (void)snprintf(g->ids + strlen(g->ids), n - strlen(g->ids), "%s\n", use);
-    rc = sql_text(g,
+    rc = gem_sql_text(g,
                   "SELECT json_patch(json_object('type','toolCall','id',?1,'name',coalesce(?2,''),'arguments',"
                   "json(CASE WHEN json_type(?3,'$.args')='object' THEN json_extract(?3,'$.args') ELSE '{}' END)),"
                   "json_object('thoughtSignature',?4))",
                   &neutral, 4, use, strlen(use), name, name ? strlen(name) : (size_t)0, call, strlen(call), sig,
                   sig ? strlen(sig) : (size_t)0);
     if (rc == 0) {
-        rc = sql_text(g, "SELECT json_patch(json_object('functionCall',json(?1)),json_object('thoughtSignature',?2))",
+        rc = gem_sql_text(g, "SELECT json_patch(json_object('functionCall',json(?1)),json_object('thoughtSignature',?2))",
                       &native, 2, call, strlen(call), sig, sig ? strlen(sig) : (size_t)0);
     }
     if (rc == 0) {
-        rc = add(g, g->neutral, &g->nneutral, neutral) == 0 ? add(g, g->native, &g->nnative, native) : -1;
+        rc = gem_add(g, g->neutral, &g->nneutral, neutral) == 0 ? gem_add(g, g->native, &g->nnative, native) : -1;
     }
     free(neutral);
     free(native);
@@ -235,7 +235,7 @@ static int parts(pic_gemini *g, const char *data, size_t len) {
                            " json_extract(p.value,'$.functionCall.name'), json_extract(p.value,'$.functionCall.id')"
                            " FROM json_each(?1,'$.candidates[0].content.parts') p ORDER BY p.key",
                            -1, &q, NULL) != SQLITE_OK) {
-        return fail(g, "json: %s", sqlite3_errmsg(g->db));
+        return gem_fail(g, "json: %s", sqlite3_errmsg(g->db));
     }
     sqlite3_bind_text(q, 1, data, (int)len, SQLITE_STATIC);
     while (rc == 0 && (step = sqlite3_step(q)) == SQLITE_ROW) {
@@ -250,7 +250,7 @@ static int parts(pic_gemini *g, const char *data, size_t len) {
         }
     }
     if (rc == 0 && step != SQLITE_DONE) {
-        rc = fail(g, "malformed event JSON");
+        rc = gem_fail(g, "malformed event JSON");
     }
     sqlite3_finalize(q);
     return rc;
@@ -263,46 +263,46 @@ int pic_gemini_event(void *ctx, const char *event, const char *data, size_t len)
     if (g->failed) {
         return -1;
     }
-    if (sql_text(g, "SELECT CASE WHEN json_valid(?1) AND json_type(?1)='object' THEN 'ok' END", &s, 1, data, len) != 0) {
+    if (gem_sql_text(g, "SELECT CASE WHEN json_valid(?1) AND json_type(?1)='object' THEN 'ok' END", &s, 1, data, len) != 0) {
         return -1;
     }
     if (!s) {
-        return fail(g, "an event that is not a JSON object");
+        return gem_fail(g, "an event that is not a JSON object");
     }
     free(s);
-    if (sql_text(g,
+    if (gem_sql_text(g,
                  "SELECT CASE WHEN json_type(?1,'$.error')='object' THEN coalesce(json_extract(?1,'$.error.message'),"
                  " json_extract(?1,'$.error.status'), 'error') END",
                  &s, 1, data, len) != 0) {
         return -1;
     }
     if (s) {
-        return keep(g, &g->error, s);
+        return gem_keep(g, &g->error, s);
     }
-    if (sql_text(g, "SELECT 'prompt blocked: ' || json_extract(?1,'$.promptFeedback.blockReason')", &s, 1, data, len) != 0 ||
-        keep(g, &g->error, s) != 0) {
+    if (gem_sql_text(g, "SELECT 'prompt blocked: ' || json_extract(?1,'$.promptFeedback.blockReason')", &s, 1, data, len) != 0 ||
+        gem_keep(g, &g->error, s) != 0) {
         return -1;
     }
     if (!g->response_id) {
-        if (sql_text(g, "SELECT nullif(json_extract(?1,'$.responseId'),'')", &s, 1, data, len) != 0 ||
-            keep(g, &g->response_id, s) != 0) {
+        if (gem_sql_text(g, "SELECT nullif(json_extract(?1,'$.responseId'),'')", &s, 1, data, len) != 0 ||
+            gem_keep(g, &g->response_id, s) != 0) {
             return -1;
         }
     }
     if (parts(g, data, len) != 0) {
         return -1;
     }
-    if (sql_text(g, "SELECT json_extract(?1,'$.candidates[0].finishReason')", &s, 1, data, len) != 0) {
+    if (gem_sql_text(g, "SELECT json_extract(?1,'$.candidates[0].finishReason')", &s, 1, data, len) != 0) {
         return -1;
     }
     if (s) {
-        if (keep(g, &g->finish_reason, s) != 0) {
+        if (gem_keep(g, &g->finish_reason, s) != 0) {
             return -1;
         }
     }
     /* Pi's usage: input is the prompt less cached tokens, output adds the
      * thinking tokens. */
-    if (sql_text(g,
+    if (gem_sql_text(g,
                  "SELECT CASE json_type(?1,'$.usageMetadata') WHEN 'object' THEN json_object("
                  "'input_tokens', coalesce(json_extract(?1,'$.usageMetadata.promptTokenCount'),0)"
                  "   - coalesce(json_extract(?1,'$.usageMetadata.cachedContentTokenCount'),0),"
@@ -315,7 +315,7 @@ int pic_gemini_event(void *ctx, const char *event, const char *data, size_t len)
         return -1;
     }
     if (s) {
-        return keep(g, &g->usage, s);
+        return gem_keep(g, &g->usage, s);
     }
     return 0;
 }
@@ -326,13 +326,13 @@ int pic_gemini_finish(pic_gemini *g) {
         return -1;
     }
     if (g->error) {
-        return fail(g, "%.200s", g->error);
+        return gem_fail(g, "%.200s", g->error);
     }
     if (!why) {
-        return fail(g, "stream ended without a finish reason");
+        return gem_fail(g, "stream ended without a finish reason");
     }
     if (strcmp(why, "STOP") != 0 && strcmp(why, "MAX_TOKENS") != 0 && strcmp(why, "CONTINUATION") != 0) {
-        return fail(g, "Provider stopped with: %.60s", why);
+        return gem_fail(g, "Provider stopped with: %.60s", why);
     }
     if (!g->flushed) {
         if (flush(g) != 0) {

@@ -388,27 +388,27 @@ static int is_color_literal(const char *s)
 /* A token value: a string (literal or variable) or an integer index, resolved through vars. 0 or -1 (err). */
 static int resolve_value(const mj *vars, const mj *val, tui_color *out, char *err, size_t errcap)
 {
-    const mj *cur = val;
+    const mj *th_cur = val;
     int depth = 0;
-    while (cur->kind == MJ_STR && !is_color_literal(cur->str)) {
-        const mj *next = mj_get(vars, cur->str);
+    while (th_cur->kind == MJ_STR && !is_color_literal(th_cur->str)) {
+        const mj *next = mj_get(vars, th_cur->str);
         if (!next) {
-            (void)snprintf(err, errcap, "Variable reference not found: %s", cur->str);
+            (void)snprintf(err, errcap, "Variable reference not found: %s", th_cur->str);
             return -1;
         }
         if (++depth > 64) {
-            (void)snprintf(err, errcap, "Circular variable reference detected: %s", cur->str);
+            (void)snprintf(err, errcap, "Circular variable reference detected: %s", th_cur->str);
             return -1;
         }
-        cur = next;
+        th_cur = next;
     }
-    if (cur->kind == MJ_NUM) {
+    if (th_cur->kind == MJ_NUM) {
         memset(out, 0, sizeof *out);
         out->kind = TUI_COLOR_INDEX;
-        out->index = (int)cur->num;
+        out->index = (int)th_cur->num;
         return 0;
     }
-    return tui_color_parse(cur->str, out, err, errcap);
+    return tui_color_parse(th_cur->str, out, err, errcap);
 }
 
 static int value_ok(const mj *v)
@@ -559,7 +559,7 @@ int tui_theme_builtin(const char *name, tui_theme *out)
 
 /* ---- the current theme and its escape sequences --------------------------- */
 
-static tui_theme cur;
+static tui_theme th_cur;
 static int explicit_theme, cur_valid, cur_true;
 static char fg_sgr[TUI_T_N][24], bg_sgr[TUI_T_N][24];
 static int built_for = -1; /* the (light, truecolor) key an implicit theme was built for */
@@ -617,8 +617,8 @@ static void sgr(char *out, size_t cap, const tui_color *c, int truecolor, int bg
 static void rebuild(int truecolor)
 {
     for (int i = 0; i < TUI_T_N; i++) {
-        sgr(fg_sgr[i], sizeof fg_sgr[i], &cur.c[i], truecolor, 0);
-        sgr(bg_sgr[i], sizeof bg_sgr[i], &cur.c[i], truecolor, 1);
+        sgr(fg_sgr[i], sizeof fg_sgr[i], &th_cur.c[i], truecolor, 0);
+        sgr(bg_sgr[i], sizeof bg_sgr[i], &th_cur.c[i], truecolor, 1);
     }
     cur_true = truecolor;
     cur_valid = 1;
@@ -652,7 +652,7 @@ int tui_terminal_truecolor(void)
 
 void tui_theme_use(const tui_theme *t, int truecolor)
 {
-    cur = *t;
+    th_cur = *t;
     explicit_theme = 1;
     rebuild(truecolor);
 }
@@ -669,8 +669,8 @@ static void ensure(void)
         return;
     int key = tui_terminal_light(NULL) * 2 + tui_terminal_truecolor();
     if (key != built_for) {
-        if (tui_theme_builtin(key & 2 ? "light" : "dark", &cur) != 0)
-            memset(&cur, 0, sizeof cur);
+        if (tui_theme_builtin(key & 2 ? "light" : "dark", &th_cur) != 0)
+            memset(&th_cur, 0, sizeof th_cur);
         rebuild(key & 1);
         built_for = key;
     }
@@ -679,7 +679,7 @@ static void ensure(void)
 const tui_theme *tui_theme_current(void)
 {
     ensure();
-    return &cur;
+    return &th_cur;
 }
 
 const char *tui_fg(tui_token t)

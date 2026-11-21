@@ -44,10 +44,10 @@ typedef struct {
     char error_body[ERROR_BODY_CAP];
     size_t error_len;
     int stream_failed;
-} sink;
+} phttp_sink;
 
 static int on_body(void *ctx, const char *bytes, size_t n) {
-    sink *k = ctx;
+    phttp_sink *k = ctx;
     if (k->resp->status == 200) {
         int rc = pic_sse_feed(k->sse, bytes, n);
         if (rc != 0) {
@@ -168,7 +168,7 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
     for (int tryno = 1; tryno <= HTTP_TRIES; tryno++) {
         pic_http_resp resp;
         pic_sse sse;
-        sink k;
+        phttp_sink k;
         int post, transient;
         memset(&k, 0, sizeof k);
         if (dec->begin(dec->ctx) != 0 || pic_sse_init(&sse, 1u << 20, 16u << 20, dec->event, dec->ctx) != 0) {

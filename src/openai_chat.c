@@ -12,7 +12,7 @@
 
 #include "openai_chat.h"
 
-static int fail(pic_chat *c, const char *fmt, ...) {
+static int oc_fail(pic_chat *c, const char *fmt, ...) {
     va_list ap;
     if (!c->failed) {
         va_start(ap, fmt);
@@ -25,7 +25,7 @@ static int fail(pic_chat *c, const char *fmt, ...) {
 
 static int add(pic_chat *c, pic_chat_buf *b, const char *s, size_t n) {
     if (n > PIC_CHAT_CAP - c->total) {
-        return fail(c, "assistant message exceeds %u bytes", PIC_CHAT_CAP);
+        return oc_fail(c, "assistant message exceeds %u bytes", PIC_CHAT_CAP);
     }
     if (b->len + n + 1 > b->cap) {
         size_t cap = b->cap ? b->cap : 256;
@@ -34,7 +34,7 @@ static int add(pic_chat *c, pic_chat_buf *b, const char *s, size_t n) {
             cap *= 2;
         }
         if (!(p = realloc(b->buf, cap))) {
-            return fail(c, "out of memory");
+            return oc_fail(c, "out of memory");
         }
         b->buf = p;
         b->cap = cap;
@@ -56,13 +56,13 @@ static char *dup_n(const char *s, size_t n) {
 }
 
 /* SELECT with text arguments; *out gets column 0 or NULL. -1 on bad JSON. */
-static int sql_text(pic_chat *c, sqlite3_stmt *cached, const char *sql, char **out, int nargs, ...) {
+static int oc_sql_text(pic_chat *c, sqlite3_stmt *cached, const char *sql, char **out, int nargs, ...) {
     sqlite3_stmt *st = cached;
     va_list ap;
     int rc;
     *out = NULL;
     if (!st && sqlite3_prepare_v2(c->db, sql, -1, &st, NULL) != SQLITE_OK) {
-        return fail(c, "json: %s", sqlite3_errmsg(c->db));
+        return oc_fail(c, "json: %s", sqlite3_errmsg(c->db));
     }
     va_start(ap, nargs);
     for (int i = 1; i <= nargs; i++) {
@@ -79,7 +79,7 @@ static int sql_text(pic_chat *c, sqlite3_stmt *cached, const char *sql, char **o
         }
     }
     if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
-        fail(c, "malformed chunk JSON");
+        oc_fail(c, "malformed chunk JSON");
     }
     (void)sqlite3_reset(st);
     (void)sqlite3_clear_bindings(st);
@@ -115,7 +115,7 @@ static char *col(pic_chat *c, sqlite3_stmt *q, int i) {
     }
     s = dup_n((const char *)sqlite3_column_text(q, i), (size_t)sqlite3_column_bytes(q, i));
     if (!s) {
-        fail(c, "out of memory");
+        oc_fail(c, "out of memory");
     }
     return s;
 }
@@ -161,7 +161,7 @@ static int tool_delta(pic_chat *c, const char *call, size_t n) {
     sqlite3_bind_text(c->call, 1, call, (int)n, SQLITE_STATIC);
     if (sqlite3_step(c->call) != SQLITE_ROW) {
         (void)sqlite3_reset(c->call);
-        rc = fail(c, "malformed tool call delta");
+        rc = oc_fail(c, "malformed tool call delta");
         goto done;
     }
     index = col(c, c->call, 0);
@@ -183,11 +183,11 @@ static int tool_delta(pic_chat *c, const char *call, size_t n) {
     }
     if (!slot) {
         if (ix >= 0 && ix != c->ncalls) {
-            rc = fail(c, "tool call index %ld out of order", ix);
+            rc = oc_fail(c, "tool call index %ld out of order", ix);
             goto done;
         }
         if (c->ncalls == PIC_CHAT_CALLS) {
-            rc = fail(c, "more than %d tool calls", PIC_CHAT_CALLS);
+            rc = oc_fail(c, "more than %d tool calls", PIC_CHAT_CALLS);
             goto done;
         }
         slot = &c->calls[c->ncalls++];
@@ -236,11 +236,11 @@ static int chunk(pic_chat *c, const char *data, size_t len) {
     sqlite3_bind_text(q, 1, data, (int)len, SQLITE_STATIC);
     if (sqlite3_step(q) != SQLITE_ROW) {
         (void)sqlite3_reset(q);
-        return fail(c, "malformed chunk JSON");
+        return oc_fail(c, "malformed chunk JSON");
     }
     if (!sqlite3_column_int(q, 0)) {
         (void)sqlite3_reset(q);
-        return fail(c, "a chunk that is not a JSON object");
+        return oc_fail(c, "a chunk that is not a JSON object");
     }
     error = col(c, q, 1);
     usage = col(c, q, 2);
@@ -270,7 +270,7 @@ static int chunk(pic_chat *c, const char *data, size_t len) {
     }
     if (error) {
         char *msg = NULL;
-        (void)sql_text(c, NULL, "SELECT coalesce(json_extract(?1,'$.message'), ?1)", &msg, 1, error, strlen(error));
+        (void)oc_sql_text(c, NULL, "SELECT coalesce(json_extract(?1,'$.message'), ?1)", &msg, 1, error, strlen(error));
         c->error = msg ? msg : dup_n("error", 5);
         goto done; /* finish() reports it: the stream failed */
     }
@@ -327,21 +327,21 @@ int pic_chat_finish(pic_chat *c) {
         return -1;
     }
     if (c->error) {
-        return fail(c, "%.200s", c->error);
+        return oc_fail(c, "%.200s", c->error);
     }
     if (!c->finish_reason) {
-        return fail(c, "stream ended without finish_reason");
+        return oc_fail(c, "stream ended without finish_reason");
     }
     {
         const char *f = c->finish_reason;
         if (strcmp(f, "stop") != 0 && strcmp(f, "end") != 0 && strcmp(f, "length") != 0 && strcmp(f, "tool_calls") != 0 &&
             strcmp(f, "function_call") != 0 && strcmp(f, "content_filter") != 0) {
-            return fail(c, "provider finish_reason: %.60s", f);
+            return oc_fail(c, "provider finish_reason: %.60s", f);
         }
     }
     for (int i = 0; i < c->ncalls; i++) {
         if (!c->calls[i].id || !c->calls[i].name) {
-            return fail(c, "tool call %d has no id or name", i);
+            return oc_fail(c, "tool call %d has no id or name", i);
         }
     }
     return 0;
@@ -370,14 +370,14 @@ static char *calls_json(pic_chat *c, int neutral) {
         if (neutral) {
             /* Arguments that are not a JSON object are kept as a string under a
              * marker key: the tool rejects them, the history stays valid. */
-            (void)sql_text(c, NULL,
+            (void)oc_sql_text(c, NULL,
                            "SELECT json_object('type','toolCall','id',?1,'name',?2,'arguments',"
                            " CASE WHEN ?3 = '' THEN json('{}') WHEN json_valid(?3) AND json_type(?3)='object' THEN json(?3)"
                            " ELSE json_object('pic_invalid_input', ?3) END)",
                            &item, 3, c->calls[i].id, strlen(c->calls[i].id), c->calls[i].name, strlen(c->calls[i].name),
                            args, strlen(args));
         } else {
-            (void)sql_text(c, NULL,
+            (void)oc_sql_text(c, NULL,
                            "SELECT json_object('id',?1,'type','function','function',json_object('name',?2,'arguments',?3))",
                            &item, 3, c->calls[i].id, strlen(c->calls[i].id), c->calls[i].name, strlen(c->calls[i].name),
                            args, strlen(args));
@@ -415,7 +415,7 @@ char *pic_chat_native(pic_chat *c) {
             (void)snprintf(details, c->details.len + 3, "[%s]", c->details.buf);
         }
     }
-    (void)sql_text(c, NULL,
+    (void)oc_sql_text(c, NULL,
                    "SELECT json_patch(json_object('role','assistant','content',CASE WHEN ?1 = '' THEN NULL ELSE ?1 END),"
                    " json_object('tool_calls', CASE WHEN ?2 = '[]' THEN NULL ELSE json(?2) END,"
                    "  ?3, CASE WHEN ?3 = '' OR ?4 = '' THEN NULL ELSE ?4 END,"
@@ -444,7 +444,7 @@ char *pic_chat_neutral(pic_chat *c) {
     } else {
         signature = dup_n(c->reasoning_field, strlen(c->reasoning_field));
     }
-    (void)sql_text(c, NULL,
+    (void)oc_sql_text(c, NULL,
                    "SELECT json_group_array(json(x)) FROM ("
                    " SELECT 1 AS o, json_object('type','thinking','thinking',?1,'signature',?2) AS x"
                    "  WHERE ?1 != '' OR ?3 = '1'"

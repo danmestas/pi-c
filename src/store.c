@@ -224,7 +224,7 @@ static const char link_sql[] =
 
 static void sha3_fn(sqlite3_context *ctx, int argc, sqlite3_value **argv);
 
-static int fail(pic_store *s, const char *fmt, ...) {
+static int st_fail(pic_store *s, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     (void)vsnprintf(s->err, sizeof s->err, fmt, ap);
@@ -235,7 +235,7 @@ static int fail(pic_store *s, const char *fmt, ...) {
 int pic_exec(pic_store *s, const char *sql) {
     char *msg = NULL;
     if (sqlite3_exec(s->db, sql, NULL, NULL, &msg) != SQLITE_OK) {
-        int rc = fail(s, "sql: %s", msg ? msg : sqlite3_errmsg(s->db));
+        int rc = st_fail(s, "sql: %s", msg ? msg : sqlite3_errmsg(s->db));
         sqlite3_free(msg);
         return rc;
     }
@@ -305,11 +305,11 @@ static int journal_lock(pic_store *s, int shared, int wait_ms) {
             return 0;
         }
         if (s->lock_fd == -1) {
-            return fail(s, "cannot open lock %s: %s", s->lock_path, strerror(errno));
+            return st_fail(s, "cannot open lock %s: %s", s->lock_path, strerror(errno));
         }
         s->lock_fd = -1;
         if (errno != EWOULDBLOCK) {
-            return fail(s, "cannot lock %s: %s", s->lock_path, strerror(errno));
+            return st_fail(s, "cannot lock %s: %s", s->lock_path, strerror(errno));
         }
         if (waited >= wait_ms) {
             return 1;
@@ -350,7 +350,7 @@ static int lock_paths(pic_store *s, const char *db_path) {
     s->lock_path = malloc(n);
     s->lease_dir = malloc(n);
     if (!s->lock_path || !s->lease_dir) {
-        return fail(s, "out of memory");
+        return st_fail(s, "out of memory");
     }
     (void)snprintf(s->lock_path, n, "%s.pic-lock", db_path);
     (void)snprintf(s->lease_dir, n, "%s.pic-leases", db_path);
@@ -373,7 +373,7 @@ static int lease_path(pic_store *s, const char *session, char *out, size_t cap) 
         (void)snprintf(name, sizeof name, "%s", session);
     } else {
         if (n >= 64) {
-            return fail(s, "conversation id too long");
+            return st_fail(s, "conversation id too long");
         }
         name[0] = '%';
         for (size_t i = 0; i < n; i++) {
@@ -381,7 +381,7 @@ static int lease_path(pic_store *s, const char *session, char *out, size_t cap) 
         }
         name[1 + 2 * n] = '\0';
     }
-    return snprintf(out, cap, "%s/%s", s->lease_dir, name) < (int)cap ? 0 : fail(s, "database path too long");
+    return snprintf(out, cap, "%s/%s", s->lease_dir, name) < (int)cap ? 0 : st_fail(s, "database path too long");
 }
 
 static struct pic_lease *lease_find(pic_store *s, const char *session) {
@@ -437,7 +437,7 @@ void pic_lease_err(pic_store *s, const char *what, const char *session) {
     if (pid > 0) {
         (void)snprintf(who, sizeof who, " (pid %ld)", pid);
     }
-    (void)fail(s, "%s %s is in use by another pic process%s", what, session, who);
+    (void)st_fail(s, "%s %s is in use by another pic process%s", what, session, who);
 }
 
 int pic_lease(pic_store *s, const char *session, int wait_ms) {
@@ -451,7 +451,7 @@ int pic_lease(pic_store *s, const char *session, int wait_ms) {
         return -1;
     }
     if (host() && mkdir(s->lease_dir, 0700) != 0 && errno != EEXIST) {
-        return fail(s, "cannot create %s: %s", s->lease_dir, strerror(errno));
+        return st_fail(s, "cannot create %s: %s", s->lease_dir, strerror(errno));
     }
     /* Even with no wait asked, a few tries a millisecond apart: another
      * process looking at who holds it (pic_lease_holder) has it for an
@@ -462,7 +462,7 @@ int pic_lease(pic_store *s, const char *session, int wait_ms) {
             break;
         }
         if (h == -1 || errno != EWOULDBLOCK) {
-            return fail(s, "cannot lock %s: %s", path, strerror(errno));
+            return st_fail(s, "cannot lock %s: %s", path, strerror(errno));
         }
         if (waited >= wait_ms) {
             pic_lease_err(s, "conversation", session);
@@ -484,7 +484,7 @@ int pic_lease(pic_store *s, const char *session, int wait_ms) {
     grown = realloc(s->leases, (s->nleases + 1) * sizeof *grown);
     if (!grown) {
         pic_platform_get()->unlock(h);
-        return fail(s, "out of memory");
+        return st_fail(s, "out of memory");
     }
     s->leases = grown;
     (void)snprintf(grown[s->nleases].session, sizeof grown[s->nleases].session, "%s", session);
@@ -531,7 +531,7 @@ static int recover_abandoned(pic_store *s) {
                            " WHERE g.state = 'started'"
                            " UNION SELECT coalesce(session_id, '') FROM pic_hook_run WHERE state = 'started'",
                            -1, &q, NULL) != SQLITE_OK) {
-        return fail(s, "sql: %s", sqlite3_errmsg(s->db));
+        return st_fail(s, "sql: %s", sqlite3_errmsg(s->db));
     }
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {
         const char *id = (const char *)sqlite3_column_text(q, 0);
@@ -539,13 +539,13 @@ static int recover_abandoned(pic_store *s) {
         if (!grown || !id || strlen(id) >= 64) {
             free(grown ? grown : ids);
             sqlite3_finalize(q);
-            return fail(s, grown ? "conversation id too long" : "out of memory");
+            return st_fail(s, grown ? "conversation id too long" : "out of memory");
         }
         ids = grown;
         (void)snprintf(ids[n++], 64, "%s", id);
     }
     if (step != SQLITE_DONE) { /* an error is never "nothing abandoned" */
-        rc = fail(s, "sql: %s", sqlite3_errmsg(s->db));
+        rc = st_fail(s, "sql: %s", sqlite3_errmsg(s->db));
     }
     sqlite3_finalize(q);
     for (size_t i = 0; i < n && rc == 0; i++) {
@@ -581,7 +581,7 @@ static int migrate_from_3(pic_store *s) {
     /* The neutral form, derived as the Anthropic adapter derives it now. */
     if (sqlite3_prepare_v2(s->db, "SELECT seq, native FROM pic_entry WHERE kind IN ('assistant','answer')", -1, &q,
                            NULL) != SQLITE_OK) {
-        return fail(s, "sql: %s", sqlite3_errmsg(s->db));
+        return st_fail(s, "sql: %s", sqlite3_errmsg(s->db));
     }
     while (sqlite3_step(q) == SQLITE_ROW) {
         sqlite3_int64 seq = sqlite3_column_int64(q, 0);
@@ -597,7 +597,7 @@ static int migrate_from_3(pic_store *s) {
         free(neutral);
         if (!ok) {
             sqlite3_finalize(q);
-            return fail(s, "migrating entry %lld: %s", (long long)seq, sqlite3_errmsg(s->db));
+            return st_fail(s, "migrating entry %lld: %s", (long long)seq, sqlite3_errmsg(s->db));
         }
     }
     sqlite3_finalize(q);
@@ -707,7 +707,7 @@ static int migrate_from_9(pic_store *s) {
             SQLITE_OK ||
         sqlite3_prepare_v2(s->db, "INSERT INTO pic_image_v10 VALUES(?1, ?2, ?3, ?4, ?5, ?6)", -1, &put, NULL) != SQLITE_OK) {
         sqlite3_finalize(q);
-        return fail(s, "sql: %s", sqlite3_errmsg(s->db));
+        return st_fail(s, "sql: %s", sqlite3_errmsg(s->db));
     }
     while (rc == 0 && sqlite3_step(q) == SQLITE_ROW) {
         pic_image img = {NULL, sqlite3_column_blob(q, 4), (size_t)sqlite3_column_bytes(q, 4), 0, 0};
@@ -726,7 +726,7 @@ static int migrate_from_9(pic_store *s) {
         } else {
             sqlite3_bind_null(put, 6);
         }
-        rc = sqlite3_step(put) == SQLITE_DONE ? 0 : fail(s, "migrating images: %s", sqlite3_errmsg(s->db));
+        rc = sqlite3_step(put) == SQLITE_DONE ? 0 : st_fail(s, "migrating images: %s", sqlite3_errmsg(s->db));
         sqlite3_reset(put);
     }
     sqlite3_finalize(q);
@@ -838,13 +838,13 @@ static int migrate_from_14(pic_store *s) {
 }
 
 /* Steps an older journal up to the current version, one version at a time. */
-static int migrate(pic_store *s) {
+static int st_migrate(pic_store *s) {
     for (;;) {
         sqlite3_stmt *q = NULL;
         char version[16] = "";
         int rc;
         if (sqlite3_prepare_v2(s->db, "SELECT value FROM pic_meta WHERE key='schema_version'", -1, &q, NULL) != SQLITE_OK) {
-            return fail(s, "sql: %s", sqlite3_errmsg(s->db));
+            return st_fail(s, "sql: %s", sqlite3_errmsg(s->db));
         }
         if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
             (void)snprintf(version, sizeof version, "%s", (const char *)sqlite3_column_text(q, 0));
@@ -888,12 +888,12 @@ static int schema_version_ok(pic_store *s) {
     int rc = 0;
     if (sqlite3_prepare_v2(s->db, "SELECT value FROM pic_meta WHERE key='schema_version'", -1, &q,
                            NULL) != SQLITE_OK) {
-        return fail(s, "sql: %s", sqlite3_errmsg(s->db));
+        return st_fail(s, "sql: %s", sqlite3_errmsg(s->db));
     }
     if (sqlite3_step(q) == SQLITE_ROW) {
         const char *v = (const char *)sqlite3_column_text(q, 0);
         if (!v || strcmp(v, PIC_SCHEMA_VERSION) != 0) {
-            rc = fail(s, "unsupported schema version %s", v ? v : "(null)");
+            rc = st_fail(s, "unsupported schema version %s", v ? v : "(null)");
         }
     }
     sqlite3_finalize(q);
@@ -925,28 +925,28 @@ int pic_open(pic_store *s, const char *db_path) {
         return -1;
     }
     if ((rc = journal_lock(s, 1, LOCK_WAIT_MS)) != 0) {
-        return rc < 0 ? -1 : fail(s, "database is owned by another pic process");
+        return rc < 0 ? -1 : st_fail(s, "database is owned by another pic process");
     }
     if (sqlite3_open_v2(db_path, &s->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, pic_platform_get()->vfs) !=
         SQLITE_OK) {
-        return fail(s, "cannot open %s: %s", db_path, s->db ? sqlite3_errmsg(s->db) : "no memory");
+        return st_fail(s, "cannot open %s: %s", db_path, s->db ? sqlite3_errmsg(s->db) : "no memory");
     }
     /* Per connection, not process-global, so other SQLite users are unaffected. */
     if (fsl_sqlext_init(s->db, &msg, NULL) != SQLITE_OK) {
-        rc = fail(s, "libfossil extension: %s", msg ? msg : "failed");
+        rc = st_fail(s, "libfossil extension: %s", msg ? msg : "failed");
         sqlite3_free(msg);
         return rc;
     }
     if (pic_sqlar_register(s->db) != 0) {
-        return fail(s, "cannot register sqlar functions: %s", sqlite3_errmsg(s->db));
+        return st_fail(s, "cannot register sqlar functions: %s", sqlite3_errmsg(s->db));
     }
     if (sqlite3_create_function(s->db, "pic_sha3", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, sha3_fn, NULL, NULL) !=
             SQLITE_OK ||
         sqlite3_create_function(s->db, "pic_leased", 1, SQLITE_UTF8, s, leased_fn, NULL, NULL) != SQLITE_OK) {
-        return fail(s, "cannot register pic_sha3: %s", sqlite3_errmsg(s->db));
+        return st_fail(s, "cannot register pic_sha3: %s", sqlite3_errmsg(s->db));
     }
     if (pic_transform_register(s->db) != 0) {
-        return fail(s, "cannot register pic_norm_id: %s", sqlite3_errmsg(s->db));
+        return st_fail(s, "cannot register pic_norm_id: %s", sqlite3_errmsg(s->db));
     }
     /* Other pic processes write this journal too: a write waits its turn. A
      * platform with its own VFS is the only process there is, and keeps the
@@ -955,7 +955,7 @@ int pic_open(pic_store *s, const char *db_path) {
     (void)sqlite3_update_hook(s->db, on_row_written, s->db);
 #endif
     if (pic_busy_wait(s->db, JOURNAL_BUSY_MS) != 0) {
-        return fail(s, "cannot set the busy handler: %s", sqlite3_errmsg(s->db));
+        return st_fail(s, "cannot set the busy handler: %s", sqlite3_errmsg(s->db));
     }
     if ((pic_platform_get()->vfs && pic_exec(s, "PRAGMA locking_mode=EXCLUSIVE") != 0) ||
         pic_exec(s, "PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA foreign_keys=OFF") != 0) {
@@ -974,12 +974,12 @@ int pic_open(pic_store *s, const char *db_path) {
             break;
         }
         if (waited >= 2 * LOCK_WAIT_MS) {
-            return fail(s, "this journal needs migrating to schema " PIC_SCHEMA_VERSION
+            return st_fail(s, "this journal needs migrating to schema " PIC_SCHEMA_VERSION
                            " and another pic process has it open; let it finish, then run pic again");
         }
         (void)usleep(20000);
         if ((rc = journal_lock(s, 1, LOCK_WAIT_MS)) != 0) {
-            return rc < 0 ? -1 : fail(s, "database is owned by another pic process");
+            return rc < 0 ? -1 : st_fail(s, "database is owned by another pic process");
         }
     }
     /* A new journal becomes a WAL one here, alone: SQLite does not wait for
@@ -991,7 +991,7 @@ int pic_open(pic_store *s, const char *db_path) {
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (pic_exec(s, schema_sql) != 0 || migrate(s) != 0 || pic_exec(s, link_sql) != 0 ||
+    if (pic_exec(s, schema_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 ||
         pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('schema_version','" PIC_SCHEMA_VERSION "')") != 0 ||
         schema_version_ok(s) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
@@ -1000,7 +1000,7 @@ int pic_open(pic_store *s, const char *db_path) {
     if (alone) {
         journal_unlock(s);
         if ((rc = journal_lock(s, 1, 2 * LOCK_WAIT_MS)) != 0) {
-            return rc < 0 ? -1 : fail(s, "database is owned by another pic process");
+            return rc < 0 ? -1 : st_fail(s, "database is owned by another pic process");
         }
     }
     if (recover_abandoned(s) != 0 || pic_check(s) != 0) {
@@ -1197,7 +1197,7 @@ int pic_check(pic_store *s) {
         sqlite3_stmt *q = NULL;
         sqlite3_int64 bad = 0;
         if (sqlite3_prepare_v2(s->db, invariants[i].sql, -1, &q, NULL) != SQLITE_OK) {
-            rc = fail(s, "check %s: %s", invariants[i].name, sqlite3_errmsg(s->db));
+            rc = st_fail(s, "check %s: %s", invariants[i].name, sqlite3_errmsg(s->db));
             break;
         }
         if (sqlite3_step(q) == SQLITE_ROW) {
@@ -1205,7 +1205,7 @@ int pic_check(pic_store *s) {
         }
         sqlite3_finalize(q);
         if (bad != 0) {
-            rc = fail(s, "integrity violation: %s", invariants[i].name);
+            rc = st_fail(s, "integrity violation: %s", invariants[i].name);
         }
     }
     if (own) {
@@ -1223,7 +1223,7 @@ int pic_check_deep(pic_store *s) {
     if (sqlite3_prepare_v2(s->db,
                            "SELECT count(*) FROM pic_image WHERE data IS NOT NULL AND hash IS NOT pic_sha3(sqlar_uncompress(data, sz))",
                            -1, &q, NULL) != SQLITE_OK) {
-        return fail(s, "check images: %s", sqlite3_errmsg(s->db));
+        return st_fail(s, "check images: %s", sqlite3_errmsg(s->db));
     }
     if (sqlite3_step(q) == SQLITE_ROW) {
         bad = sqlite3_column_int64(q, 0);
@@ -1231,8 +1231,8 @@ int pic_check_deep(pic_store *s) {
         bad = -1;
     }
     sqlite3_finalize(q);
-    return bad == 0 ? 0 : bad < 0 ? fail(s, "check images: %s", sqlite3_errmsg(s->db))
-                                  : fail(s, "integrity violation: image content does not match its hash");
+    return bad == 0 ? 0 : bad < 0 ? st_fail(s, "check images: %s", sqlite3_errmsg(s->db))
+                                  : st_fail(s, "integrity violation: image content does not match its hash");
 }
 
 /* pic_sha3(blob): its SHA3-256, hex, as images are named. */

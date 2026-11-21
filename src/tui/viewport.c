@@ -435,7 +435,7 @@ static uint32_t fold(uint32_t c)
     return c == 0x178 ? 0xFF : c;
 }
 
-static int is_space(uint32_t c)
+static int vp_is_space(uint32_t c)
 {
     return c == ' ' || c == '\t' || c == 0xA0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200A);
 }
@@ -497,7 +497,7 @@ static int corpus_build(corpus *c, size_t nlines, const char *(*line_at)(void *,
             if (cp != '\t' && cp < 0x20)
                 continue;
             w = cp == '\t' ? 4 : tui_cp_width(cp);
-            if (is_space(cp)) {
+            if (vp_is_space(cp)) {
                 if (c->n > 0)
                     pending = 1;
                 col += (size_t)w;
@@ -527,7 +527,7 @@ static size_t query_cps(const char *q, uint32_t **out)
     while (i < n) {
         uint32_t cp;
         i += tui_utf8_decode(q + i, n - i, &cp);
-        if (is_space(cp)) {
+        if (vp_is_space(cp)) {
             pending = m > 0;
             continue;
         }

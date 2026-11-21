@@ -20,7 +20,7 @@
 
 #define CLIP_MAX ((size_t)32 << 20) /* far above what an image may be (4.5MB of base64) */
 
-static long now_ms(void)
+static long cb_now_ms(void)
 {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -36,7 +36,7 @@ static unsigned char *capture(char *const *argv, int ms, size_t *len)
     pid_t pid;
     unsigned char *buf = NULL;
     size_t n = 0, cap = 0;
-    long end = now_ms() + ms;
+    long end = cb_now_ms() + ms;
     int status, ok = 1;
     *len = 0;
     if (pipe(p) != 0)
@@ -62,7 +62,7 @@ static unsigned char *capture(char *const *argv, int ms, size_t *len)
     close(p[1]);
     for (;;) {
         struct pollfd pf = {p[0], POLLIN, 0};
-        long left = end - now_ms();
+        long left = end - cb_now_ms();
         ssize_t r;
         if (left <= 0) {
             ok = 0;

@@ -13,7 +13,7 @@ typedef struct {
     pic_model model;
     char *url, *workspace;
     pic_net *net;
-} state;
+} pch_state;
 
 /* Images from a run of tool results (a "tool" message carries text only) go
  * after it in one user message, as Pi sends them. */
@@ -34,7 +34,7 @@ static void flush_tool_images(sqlite3_str *out, sqlite3_str *pending, int *first
  * assistant turn (verbatim to its own model, else rebuilt from the neutral
  * form: text joined, tool calls with normalised ids and arguments as a JSON
  * string, no reasoning), and each tool result as a "tool" message. */
-static char *build_messages(pic_store *s, const state *st, int64_t submission, const char *system_prompt, char *err,
+static char *pch_build_messages(pic_store *s, const pch_state *st, int64_t submission, const char *system_prompt, char *err,
                             size_t errcap) {
     sqlite3_stmt *q = NULL;
     sqlite3_str *out = sqlite3_str_new(s->db), *pending = sqlite3_str_new(s->db);
@@ -169,7 +169,7 @@ static char *mark_text(sqlite3 *db, const char *messages, int which, const char 
 }
 
 /* The thinking fields by Pi's thinkingFormat, for a request at LEVEL. */
-static char *build_body(pic_store *s, const state *st, const char *level, const char *messages, const char *tools,
+static char *pch_build_body(pic_store *s, const pch_state *st, const char *level, const char *messages, const char *tools,
                         const char *session) {
     const pic_compat *c = &st->model.compat;
     pic_cache retention = pic_cache_retention();
@@ -257,10 +257,10 @@ typedef struct {
     sqlite3 *db;
     pic_chat dec;
     pic_store *stream; /* replies only: deltas go to its events */
-} decoding;
+} pch_decoding;
 
-static int dec_begin(void *ctx) {
-    decoding *d = ctx;
+static int pch_dec_begin(void *ctx) {
+    pch_decoding *d = ctx;
     if (pic_chat_init(&d->dec, d->db) != 0) {
         return -1;
     }
@@ -271,8 +271,8 @@ static int dec_begin(void *ctx) {
     return 0;
 }
 
-static int dec_finish(void *ctx, char *why, size_t cap) {
-    decoding *d = ctx;
+static int pch_dec_finish(void *ctx, char *why, size_t cap) {
+    pch_decoding *d = ctx;
     if (pic_chat_finish(&d->dec) == 0) {
         return 0;
     }
@@ -280,18 +280,18 @@ static int dec_finish(void *ctx, char *why, size_t cap) {
     return -1;
 }
 
-static int dec_event(void *ctx, const char *event, const char *data, size_t len) {
-    return pic_chat_event(&((decoding *)ctx)->dec, event, data, len);
+static int pch_dec_event(void *ctx, const char *event, const char *data, size_t len) {
+    return pic_chat_event(&((pch_decoding *)ctx)->dec, event, data, len);
 }
 
-static void dec_end(void *ctx) { pic_chat_free(&((decoding *)ctx)->dec); }
+static void pch_dec_end(void *ctx) { pic_chat_free(&((pch_decoding *)ctx)->dec); }
 
 static int chat_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t turn, pic_reply *out, int *retryable,
                       char *err, size_t errcap) {
-    state *st = p->state;
+    pch_state *st = p->state;
     static const char *const extra[] = {"Accept: text/event-stream"};
-    decoding d;
-    pic_stream_decoder dec = {dec_begin, dec_event, dec_finish, dec_end, &d};
+    pch_decoding d;
+    pic_stream_decoder dec = {pch_dec_begin, pch_dec_event, pch_dec_finish, pch_dec_end, &d};
     char *messages = NULL, *body = NULL, request_id[128], *system_prompt = pic_session_text(s, submission, "system_prompt"),
          *tools = pic_session_text(s, submission, "tools"), *session = pic_session_id(s, submission);
     int rc;
@@ -302,9 +302,9 @@ static int chat_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t
     d.db = s->db;
     d.stream = s;
     if (system_prompt) {
-        messages = build_messages(s, st, submission, system_prompt, err, errcap);
+        messages = pch_build_messages(s, st, submission, system_prompt, err, errcap);
     }
-    body = messages && tools ? build_body(s, st, p->thinking, messages, tools, session) : NULL;
+    body = messages && tools ? pch_build_body(s, st, p->thinking, messages, tools, session) : NULL;
     sqlite3_free(messages);
     free(session);
     free(system_prompt);
@@ -329,7 +329,7 @@ static int chat_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t
     out->provider = pic_strdup(st->model.provider);
     out->api = pic_strdup(pic_api_name(st->model.api));
     out->model = pic_strdup(st->model.id);
-    dec_end(&d);
+    pch_dec_end(&d);
     if (!out->native || !out->neutral || !out->stop_reason || !out->provider || !out->api || !out->model) {
         pic_reply_free(out);
         (void)snprintf(err, errcap, "could not assemble the reply");
@@ -341,10 +341,10 @@ static int chat_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t
 /* A plain request for compaction: SYSTEM and one USER message, no tools. */
 static int chat_summarize(pic_provider *p, pic_store *s, const char *system, const char *user, char **text,
                              char **usage, int *retryable, char *err, size_t errcap) {
-    state *st = p->state;
+    pch_state *st = p->state;
     static const char *const extra[] = {"Accept: text/event-stream"};
-    decoding d;
-    pic_stream_decoder dec = {dec_begin, dec_event, dec_finish, dec_end, &d};
+    pch_decoding d;
+    pic_stream_decoder dec = {pch_dec_begin, pch_dec_event, pch_dec_finish, pch_dec_end, &d};
     char *body, *neutral;
     int rc;
     *text = *usage = NULL;
@@ -362,7 +362,7 @@ static int chat_summarize(pic_provider *p, pic_store *s, const char *system, con
     }
     /* A summary cut off at the token cap is incomplete: never a checkpoint. */
     if (pic_chat_stop(&d.dec) && strcmp(pic_chat_stop(&d.dec), "length") == 0) {
-        dec_end(&d);
+        pch_dec_end(&d);
         (void)snprintf(err, errcap, "the summary hit the token cap and is incomplete");
         return -1;
     }
@@ -370,7 +370,7 @@ static int chat_summarize(pic_provider *p, pic_store *s, const char *system, con
     *text = neutral ? pic_neutral_text(s->db, neutral) : NULL;
     *usage = d.dec.usage ? pic_strdup(d.dec.usage) : NULL;
     free(neutral);
-    dec_end(&d);
+    pch_dec_end(&d);
     if (!*text) {
         (void)snprintf(err, errcap, "the summary reply had no text");
         return -1;
@@ -379,7 +379,7 @@ static int chat_summarize(pic_provider *p, pic_store *s, const char *system, con
 }
 
 static void chat_free(pic_provider *p) {
-    state *st = p->state;
+    pch_state *st = p->state;
     if (st) {
         pic_net_free(st->net);
         free(st->url);
@@ -392,7 +392,7 @@ static void chat_free(pic_provider *p) {
 int pic_provider_chat_new(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
                           size_t errcap) {
     char endpoint[512];
-    state *st = calloc(1, sizeof *st);
+    pch_state *st = calloc(1, sizeof *st);
     p->reply = chat_reply;
     p->summarize = chat_summarize;
     p->context_window = m->context_window;

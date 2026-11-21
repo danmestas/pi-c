@@ -11,7 +11,7 @@
 
 #include "openai_responses.h"
 
-static int fail(pic_responses *r, const char *fmt, ...) {
+static int ors_fail(pic_responses *r, const char *fmt, ...) {
     va_list ap;
     if (!r->failed) {
         va_start(ap, fmt);
@@ -22,7 +22,7 @@ static int fail(pic_responses *r, const char *fmt, ...) {
     return -1;
 }
 
-static char *dup_n(const char *s, size_t n) {
+static char *ors_dup_n(const char *s, size_t n) {
     char *p = malloc(n + 1);
     if (p) {
         memcpy(p, s, n);
@@ -32,13 +32,13 @@ static char *dup_n(const char *s, size_t n) {
 }
 
 /* SELECT with text arguments; *out gets column 0 or NULL. */
-static int sql_text(pic_responses *r, const char *sql, char **out, int nargs, ...) {
+static int ors_sql_text(pic_responses *r, const char *sql, char **out, int nargs, ...) {
     sqlite3_stmt *st = NULL;
     va_list ap;
     int rc;
     *out = NULL;
     if (sqlite3_prepare_v2(r->db, sql, -1, &st, NULL) != SQLITE_OK) {
-        return fail(r, "json: %s", sqlite3_errmsg(r->db));
+        return ors_fail(r, "json: %s", sqlite3_errmsg(r->db));
     }
     va_start(ap, nargs);
     for (int i = 1; i <= nargs; i++) {
@@ -49,27 +49,27 @@ static int sql_text(pic_responses *r, const char *sql, char **out, int nargs, ..
     va_end(ap);
     rc = sqlite3_step(st);
     if (rc == SQLITE_ROW && sqlite3_column_type(st, 0) != SQLITE_NULL) {
-        *out = dup_n((const char *)sqlite3_column_text(st, 0), (size_t)sqlite3_column_bytes(st, 0));
+        *out = ors_dup_n((const char *)sqlite3_column_text(st, 0), (size_t)sqlite3_column_bytes(st, 0));
         if (!*out) {
             rc = SQLITE_NOMEM;
         }
     }
     sqlite3_finalize(st);
     if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
-        return fail(r, "malformed event JSON");
+        return ors_fail(r, "malformed event JSON");
     }
     return 0;
 }
 
-static int get(pic_responses *r, const char *data, size_t len, const char *path, char **out) {
-    return sql_text(r, "SELECT json_extract(?1, ?2)", out, 2, data, len, path, strlen(path));
+static int ors_get(pic_responses *r, const char *data, size_t len, const char *path, char **out) {
+    return ors_sql_text(r, "SELECT json_extract(?1, ?2)", out, 2, data, len, path, strlen(path));
 }
 
 static int keep(pic_responses *r, char **slot, char *value) {
     size_t n = value ? strlen(value) : 0;
     if (n > PIC_RESPONSES_CAP - r->total) {
         free(value);
-        return fail(r, "reply exceeds %u bytes", PIC_RESPONSES_CAP);
+        return ors_fail(r, "reply exceeds %u bytes", PIC_RESPONSES_CAP);
     }
     r->total += n;
     free(*slot);
@@ -100,23 +100,23 @@ void pic_responses_free(pic_responses *r) {
 static int terminal(pic_responses *r, const char *data, size_t len) {
     char *s = NULL;
     r->terminal = 1;
-    if (get(r, data, len, "$.response.status", &s) != 0 || keep(r, &r->status, s) != 0) {
+    if (ors_get(r, data, len, "$.response.status", &s) != 0 || keep(r, &r->status, s) != 0) {
         return -1;
     }
-    if (get(r, data, len, "$.response.incomplete_details.reason", &s) != 0 || keep(r, &r->incomplete, s) != 0) {
+    if (ors_get(r, data, len, "$.response.incomplete_details.reason", &s) != 0 || keep(r, &r->incomplete, s) != 0) {
         return -1;
     }
-    if (sql_text(r, "SELECT CASE json_type(?1,'$.response.output') WHEN 'array' THEN json_extract(?1,'$.response.output') END",
+    if (ors_sql_text(r, "SELECT CASE json_type(?1,'$.response.output') WHEN 'array' THEN json_extract(?1,'$.response.output') END",
                  &s, 1, data, len) != 0 ||
         keep(r, &r->final_output, s) != 0) {
         return -1;
     }
-    if (sql_text(r, "SELECT CASE json_type(?1,'$.response.usage') WHEN 'object' THEN json_extract(?1,'$.response.usage') END",
+    if (ors_sql_text(r, "SELECT CASE json_type(?1,'$.response.usage') WHEN 'object' THEN json_extract(?1,'$.response.usage') END",
                  &s, 1, data, len) != 0 ||
         keep(r, &r->usage, s) != 0) {
         return -1;
     }
-    if (get(r, data, len, "$.response.error.message", &s) != 0) {
+    if (ors_get(r, data, len, "$.response.error.message", &s) != 0) {
         return -1;
     }
     if (s) {
@@ -136,20 +136,20 @@ int pic_responses_event(void *ctx, const char *event, const char *data, size_t l
     if (r->terminal) {
         return 0; /* nothing after the terminal event matters */
     }
-    if (sql_text(r, "SELECT CASE WHEN json_valid(?1) AND json_type(?1)='object' THEN json_extract(?1,'$.type') END", &type,
+    if (ors_sql_text(r, "SELECT CASE WHEN json_valid(?1) AND json_type(?1)='object' THEN json_extract(?1,'$.type') END", &type,
                  1, data, len) != 0) {
         return -1;
     }
     if (!type) {
-        return fail(r, "an event that is not a typed JSON object");
+        return ors_fail(r, "an event that is not a typed JSON object");
     }
     if (strcmp(type, "response.created") == 0) {
-        rc = get(r, data, len, "$.response.id", &s) == 0 ? keep(r, &r->response_id, s) : -1;
+        rc = ors_get(r, data, len, "$.response.id", &s) == 0 ? keep(r, &r->response_id, s) : -1;
     } else if (strcmp(type, "response.output_item.done") == 0) {
         char *ix = NULL;
         long i;
-        if (get(r, data, len, "$.output_index", &ix) != 0 ||
-            sql_text(r, "SELECT CASE json_type(?1,'$.item') WHEN 'object' THEN json_extract(?1,'$.item') END", &s, 1, data,
+        if (ors_get(r, data, len, "$.output_index", &ix) != 0 ||
+            ors_sql_text(r, "SELECT CASE json_type(?1,'$.item') WHEN 'object' THEN json_extract(?1,'$.item') END", &s, 1, data,
                      len) != 0) {
             free(ix);
             free(type);
@@ -159,7 +159,7 @@ int pic_responses_event(void *ctx, const char *event, const char *data, size_t l
         free(ix);
         if (!s || i < 0 || i >= PIC_RESPONSES_ITEMS) {
             free(s);
-            rc = fail(r, "output item without an object or a usable index");
+            rc = ors_fail(r, "output item without an object or a usable index");
         } else {
             while (r->nitems <= i) {
                 r->items[r->nitems++] = NULL;
@@ -170,7 +170,7 @@ int pic_responses_event(void *ctx, const char *event, const char *data, size_t l
                strcmp(type, "response.failed") == 0) {
         rc = terminal(r, data, len);
     } else if (strcmp(type, "error") == 0) {
-        if (sql_text(r, "SELECT coalesce(json_extract(?1,'$.message'), json_extract(?1,'$.error.message'), 'error')", &s, 1,
+        if (ors_sql_text(r, "SELECT coalesce(json_extract(?1,'$.message'), json_extract(?1,'$.error.message'), 'error')", &s, 1,
                      data, len) == 0) {
             rc = keep(r, &r->error, s);
             r->terminal = 1;
@@ -188,17 +188,17 @@ int pic_responses_finish(pic_responses *r) {
         return -1;
     }
     if (r->error) {
-        return fail(r, "%.200s", r->error);
+        return ors_fail(r, "%.200s", r->error);
     }
     if (!r->terminal) {
-        return fail(r, "stream ended without response.completed");
+        return ors_fail(r, "stream ended without response.completed");
     }
     if (!r->status) {
-        return fail(r, "terminal event without a status");
+        return ors_fail(r, "terminal event without a status");
     }
     if (strcmp(r->status, "completed") != 0 &&
         !(strcmp(r->status, "incomplete") == 0 && r->incomplete && strcmp(r->incomplete, "max_output_tokens") == 0)) {
-        return fail(r, "response %s%s%.60s", r->status, r->incomplete ? ": " : "", r->incomplete ? r->incomplete : "");
+        return ors_fail(r, "response %s%s%.60s", r->status, r->incomplete ? ": " : "", r->incomplete ? r->incomplete : "");
     }
     return 0;
 }
@@ -208,7 +208,7 @@ int pic_responses_finish(pic_responses *r) {
 char *pic_responses_native(pic_responses *r) {
     sqlite3_str *out;
     if (r->final_output) {
-        return dup_n(r->final_output, strlen(r->final_output));
+        return ors_dup_n(r->final_output, strlen(r->final_output));
     }
     out = sqlite3_str_new(r->db);
     sqlite3_str_appendall(out, "[");
@@ -221,7 +221,7 @@ char *pic_responses_native(pic_responses *r) {
     }
     sqlite3_str_appendall(out, "]");
     {
-        char *t = sqlite3_str_finish(out), *res = t ? dup_n(t, strlen(t)) : NULL;
+        char *t = sqlite3_str_finish(out), *res = t ? ors_dup_n(t, strlen(t)) : NULL;
         sqlite3_free(t);
         return res;
     }
@@ -236,7 +236,7 @@ char *pic_responses_neutral(pic_responses *r) {
      * line, else content texts; the whole item is the signature); message
      * -> text (output_text or refusal parts); function_call -> toolCall
      * with id "call_id|item_id" and its arguments parsed. */
-    (void)sql_text(
+    (void)ors_sql_text(
         r,
         "SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT CASE json_extract(o.value,'$.type')"
         " WHEN 'reasoning' THEN json_object('type','thinking','thinking',coalesce("
@@ -266,7 +266,7 @@ const char *pic_responses_stop(pic_responses *r) {
     }
     native = pic_responses_native(r);
     if (native) {
-        (void)sql_text(r, "SELECT count(*) FROM json_each(?1) WHERE json_extract(value,'$.type')='function_call'", &n, 1,
+        (void)ors_sql_text(r, "SELECT count(*) FROM json_each(?1) WHERE json_extract(value,'$.type')='function_call'", &n, 1,
                        native, strlen(native));
         calls = n && strcmp(n, "0") != 0;
         free(n);

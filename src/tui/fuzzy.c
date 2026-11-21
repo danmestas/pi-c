@@ -167,7 +167,7 @@ static int by_score(const void *a, const void *b)
     return x->idx < y->idx ? -1 : x->idx > y->idx;
 }
 
-static int is_ws(char c)
+static int fz_is_ws(char c)
 {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
@@ -186,11 +186,11 @@ size_t tui_fuzzy_filter(const char *query, const char *const *texts, size_t n, s
     size_t nres = 0;
     int any = 0;
     for (size_t i = 0; i < qn; i++)
-        if (!is_ws(query[i]) && query[i] != '/')
+        if (!fz_is_ws(query[i]) && query[i] != '/')
             any = 1;
     int blank = 1;
     for (size_t i = 0; i < qn; i++)
-        if (!is_ws(query[i]))
+        if (!fz_is_ws(query[i]))
             blank = 0;
     if (blank || !any) {
         for (size_t i = 0; i < n; i++)
@@ -204,10 +204,10 @@ size_t tui_fuzzy_filter(const char *query, const char *const *texts, size_t n, s
         int all = 1;
         size_t p = 0;
         while (all && p < qn) {
-            while (p < qn && (is_ws(query[p]) || query[p] == '/'))
+            while (p < qn && (fz_is_ws(query[p]) || query[p] == '/'))
                 p++;
             size_t e = p;
-            while (e < qn && !is_ws(query[e]) && query[e] != '/')
+            while (e < qn && !fz_is_ws(query[e]) && query[e] != '/')
                 e++;
             if (e > p) {
                 memcpy(q, query + p, e - p);

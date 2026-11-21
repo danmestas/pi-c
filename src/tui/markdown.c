@@ -29,7 +29,7 @@ typedef struct {
     int err;
 } sb;
 
-static void sb_add(sb *b, const char *s, size_t n) {
+static void md_sb_add(sb *b, const char *s, size_t n) {
     if (b->err || n == 0) {
         return;
     }
@@ -51,7 +51,7 @@ static void sb_add(sb *b, const char *s, size_t n) {
     b->p[b->n] = '\0';
 }
 
-static void sb_puts(sb *b, const char *s) { sb_add(b, s, strlen(s)); }
+static void sb_puts(sb *b, const char *s) { md_sb_add(b, s, strlen(s)); }
 
 typedef struct {
     const char *p;
@@ -235,7 +235,7 @@ static void emit_link(sb *o, const char *txt, size_t tn, const char *url, size_t
     ls.link = 1;
     if (c->links) {
         sb_puts(o, ESC "]8;;");
-        sb_add(o, clean, cn);
+        md_sb_add(o, clean, cn);
         sb_puts(o, ESC "\\");
     }
     st_emit(o, base, ls);
@@ -249,7 +249,7 @@ static void emit_link(sb *o, const char *txt, size_t tn, const char *url, size_t
         if (!same && cn > 0) {
             sb_puts(o, tui_fg(TUI_T_MD_LINK_URL));
             sb_puts(o, " (");
-            sb_add(o, clean, cn);
+            md_sb_add(o, clean, cn);
             sb_puts(o, ")");
             st_emit(o, base, st);
         }
@@ -260,13 +260,13 @@ static void emit_link(sb *o, const char *txt, size_t tn, const char *url, size_t
 static void inl(sb *o, const char *s, size_t n, const tui_md_opts *c, const char *base, istate st, int depth) {
     size_t i = 0;
     if (depth > MAX_DEPTH) {
-        sb_add(o, s, n);
+        md_sb_add(o, s, n);
         return;
     }
     while (i < n && !o->err) {
         char ch = s[i];
         if (ch == '\\' && i + 1 < n && is_punct(s[i + 1])) {
-            sb_add(o, c->preserve ? s + i : s + i + 1, c->preserve ? 2 : 1);
+            md_sb_add(o, c->preserve ? s + i : s + i + 1, c->preserve ? 2 : 1);
             i += 2;
         } else if (ch == '`') {
             size_t r = 1, cs, ce;
@@ -276,7 +276,7 @@ static void inl(sb *o, const char *s, size_t n, const tui_md_opts *c, const char
             }
             k = code_close(s, n, i + r, r);
             if (k < 0) {
-                sb_add(o, s + i, r);
+                md_sb_add(o, s + i, r);
                 i += r;
                 continue;
             }
@@ -291,7 +291,7 @@ static void inl(sb *o, const char *s, size_t n, const tui_md_opts *c, const char
                 cstate.code = 1;
                 st_emit(o, base, cstate);
                 for (size_t q = cs; q < ce; q++) {
-                    sb_add(o, s[q] == '\n' ? " " : s + q, 1);
+                    md_sb_add(o, s[q] == '\n' ? " " : s + q, 1);
                 }
                 st_emit(o, base, st);
             }
@@ -309,11 +309,11 @@ static void inl(sb *o, const char *s, size_t n, const tui_md_opts *c, const char
             lit = r - d;
             k = open ? find_closer(s, n, i + r, ch, d, &rl) : -1;
             if (k < 0) {
-                sb_add(o, s + i, r);
+                md_sb_add(o, s + i, r);
                 i += r;
                 continue;
             }
-            sb_add(o, s + i, lit);
+            md_sb_add(o, s + i, lit);
             {
                 istate ns = st;
                 size_t cs = i + r, ce = (size_t)k + (rl - d);
@@ -341,7 +341,7 @@ static void inl(sb *o, const char *s, size_t n, const tui_md_opts *c, const char
                 }
                 i = after;
             } else {
-                sb_add(o, s + i, 1);
+                md_sb_add(o, s + i, 1);
                 i++;
             }
         } else if (ch == '<') {
@@ -354,7 +354,7 @@ static void inl(sb *o, const char *s, size_t n, const tui_md_opts *c, const char
                 emit_link(o, s + i + 1, j - i - 1, s + i + 1, j - i - 1, c, base, st, depth);
                 i = j + 1;
             } else {
-                sb_add(o, s + i, 1);
+                md_sb_add(o, s + i, 1);
                 i++;
             }
         } else if (ch == 'h' && (i == 0 || !isalnum((unsigned char)s[i - 1])) && n - i > 8 &&
@@ -375,7 +375,7 @@ static void inl(sb *o, const char *s, size_t n, const tui_md_opts *c, const char
             emit_link(o, s + i, j - i, s + i, j - i, c, base, st, depth);
             i = j;
         } else {
-            sb_add(o, s + i, 1);
+            md_sb_add(o, s + i, 1);
             i++;
         }
     }
@@ -620,14 +620,14 @@ typedef struct {
 typedef struct {
     size_t a, b; /* lines of the item */
     marker m;
-} item;
+} md_item;
 
 /* The items of the list that starts at line i; returns its end line. *loose:
  * a blank line separates two items. */
-static size_t list_scan(const span *L, size_t n, size_t i, item **items, size_t *nitems, int *loose) {
+static size_t list_scan(const span *L, size_t n, size_t i, md_item **items, size_t *nitems, int *loose) {
     marker first, m;
     size_t j = i, cnt = 0, cap = 0;
-    item *v = NULL;
+    md_item *v = NULL;
     *loose = 0;
     (void)list_marker(L[i], &first);
     while (j < n) {
@@ -677,7 +677,7 @@ static size_t list_scan(const span *L, size_t n, size_t i, item **items, size_t 
             j++; /* a lazy continuation of the item's paragraph */
         }
         if (cnt == cap) {
-            item *g = realloc(v, (cap ? cap * 2 : 8) * sizeof *v);
+            md_item *g = realloc(v, (cap ? cap * 2 : 8) * sizeof *v);
             if (!g) {
                 free(v);
                 *items = NULL;
@@ -743,7 +743,7 @@ static size_t tokenize(const span *L, size_t n, tok **out) {
             t.b = j;
             i = j;
         } else if (list_marker(L[i], &lm)) {
-            item *items;
+            md_item *items;
             size_t nitems, e;
             int loose;
             e = list_scan(L, n, i, &items, &nitems, &loose);
@@ -808,7 +808,7 @@ static int render_para(const span *L, size_t a, size_t b, size_t w, const tui_md
         if (i > a) {
             sb_puts(&t, "\n");
         }
-        sb_add(&t, L[i].p + k, e - k);
+        md_sb_add(&t, L[i].p + k, e - k);
     }
     sb_puts(&o, base);
     inl(&o, t.p ? t.p : "", t.n, c, base, st, 0);
@@ -885,7 +885,7 @@ static int render_code(const span *L, size_t a, size_t b, size_t w, tui_lines *o
     }
     sb_puts(&h, tui_fg(TUI_T_MD_CODE_BLOCK_BORDER));
     sb_puts(&h, "```");
-    sb_add(&h, L[a].p + lang_s, lang_e - lang_s);
+    md_sb_add(&h, L[a].p + lang_s, lang_e - lang_s);
     sb_puts(&h, RESET);
     rc |= add_text(out, &h, w) != 0;
     free(h.p);
@@ -906,7 +906,7 @@ static int render_code(const span *L, size_t a, size_t b, size_t w, tui_lines *o
                 if (i > first) {
                     sb_puts(&body, "\n");
                 }
-                sb_add(&body, L[i].p, L[i].n);
+                md_sb_add(&body, L[i].p, L[i].n);
             }
             if (body.err || tui_highlight(lang, body.p ? body.p : "", body.n, &hlt, &hl, &hn) != 0) {
                 free(body.p);
@@ -920,7 +920,7 @@ static int render_code(const span *L, size_t a, size_t b, size_t w, tui_lines *o
                     e++;
                 }
                 sb_puts(&t, "  ");
-                sb_add(&t, hl + s, e - s);
+                md_sb_add(&t, hl + s, e - s);
                 rc |= add_text(out, &t, w) != 0;
                 free(t.p);
                 s = e + 1;
@@ -935,7 +935,7 @@ static int render_code(const span *L, size_t a, size_t b, size_t w, tui_lines *o
         sb t = {0};
         sb_puts(&t, "  ");
         sb_puts(&t, tui_fg(TUI_T_MD_CODE_BLOCK));
-        sb_add(&t, L[i].p, L[i].n);
+        md_sb_add(&t, L[i].p, L[i].n);
         sb_puts(&t, RESET);
         rc |= add_text(out, &t, w) != 0;
         free(t.p);
@@ -1003,7 +1003,7 @@ static int add_item_line(tui_lines *out, const char *prefix, const char *line) {
 
 static int render_list(const span *L, size_t a, size_t b, size_t w, const tui_md_opts *c, const char *base, int depth,
                        tui_lines *out) {
-    item *items;
+    md_item *items;
     size_t nitems;
     int loose, rc = 0;
     long start;
@@ -1014,7 +1014,7 @@ static int render_list(const span *L, size_t a, size_t b, size_t w, const tui_md
     }
     start = items[0].m.ordered ? items[0].m.num : 0;
     for (size_t x = 0; x < nitems && rc == 0; x++) {
-        const item *it = &items[x];
+        const md_item *it = &items[x];
         size_t nb = it->b - it->a;
         span *body = calloc(nb ? nb : 1, sizeof *body);
         char marker_s[40], task[8] = "", prefix[128], cont[128];
@@ -1125,7 +1125,7 @@ static int render_table(const span *L, size_t a, size_t b, size_t w, const tui_m
     if (w < border + ncols || ncols == 0) { /* too narrow for a stable table: the raw lines */
         for (size_t i = a; i < b && rc == 0; i++) {
             sb t = {0};
-            sb_add(&t, L[i].p, L[i].n);
+            md_sb_add(&t, L[i].p, L[i].n);
             rc = add_text(out, &t, w);
             free(t.p);
         }
@@ -1453,7 +1453,7 @@ int tui_markdown_line(const char *line, size_t len, int *fence, size_t cols, con
         } else {
             sb_puts(&t, "  ");
             sb_puts(&t, tui_fg(TUI_T_MD_CODE_BLOCK));
-            sb_add(&t, line, len);
+            md_sb_add(&t, line, len);
             sb_puts(&t, RESET);
         }
         rc = add_text(out, &t, cols);
@@ -1468,7 +1468,7 @@ int tui_markdown_line(const char *line, size_t len, int *fence, size_t cols, con
         }
         sb_puts(&t, tui_fg(TUI_T_MD_CODE_BLOCK_BORDER));
         sb_puts(&t, "```");
-        sb_add(&t, line + s, len - s);
+        md_sb_add(&t, line + s, len - s);
         sb_puts(&t, RESET);
         rc = add_text(out, &t, cols);
         free(t.p);

@@ -105,7 +105,7 @@ int tui_cp_width(uint32_t cp)
 /* Bytes of the escape sequence at s[0] == ESC. CSI ends at a final byte
  * 0x40..0x7E, OSC at BEL or ESC \; any other ESC x is two bytes. A
  * truncated sequence takes the rest of the text. */
-static size_t esc_len(const char *s, size_t len)
+static size_t wd_esc_len(const char *s, size_t len)
 {
     if (len < 2)
         return len;
@@ -134,7 +134,7 @@ size_t tui_width(const char *s, size_t len)
     size_t w = 0, i = 0;
     while (i < len) {
         if (s[i] == 0x1b) {
-            i += esc_len(s + i, len - i);
+            i += wd_esc_len(s + i, len - i);
         } else if (s[i] == '\t') {
             w += 4, i++;
         } else {
@@ -154,7 +154,7 @@ size_t tui_fit(const char *s, size_t len, size_t cols)
         if (s[i] == '\n')
             break;
         if (s[i] == 0x1b) {
-            n = esc_len(s + i, len - i), cw = 0;
+            n = wd_esc_len(s + i, len - i), cw = 0;
         } else if (s[i] == '\t') {
             n = 1, cw = 4;
         } else {
@@ -201,9 +201,9 @@ void tui_lines_clear(tui_lines *l)
 typedef struct {
     char *p;
     size_t n, cap;
-} buf;
+} wd_buf;
 
-static int buf_add(buf *b, const char *s, size_t n)
+static int buf_add(wd_buf *b, const char *s, size_t n)
 {
     if (b->n + n > b->cap) {
         size_t cap = b->cap ? b->cap : 64;
@@ -229,17 +229,17 @@ static int buf_add(buf *b, const char *s, size_t n)
 typedef struct {
     tui_lines *out;
     size_t cols;
-    buf cur, sgr, sgr_brk;
-    buf link, link_brk; /* the open OSC 8 hyperlink: its opening sequence */
+    wd_buf cur, sgr, sgr_brk;
+    wd_buf link, link_brk; /* the open OSC 8 hyperlink: its opening sequence */
     size_t curw;
     long brk;
     int prev_space, has_text;
     int dropping; /* just broke a line: spaces up to the next word are dropped */
 } wrap;
 
-static int emit(wrap *w, const char *s, size_t n, const buf *style, const buf *link)
+static int wd_emit(wrap *w, const char *s, size_t n, const wd_buf *style, const wd_buf *link)
 {
-    buf line = {0};
+    wd_buf line = {0};
     int rc = buf_add(&line, s, n);
     if (rc == 0 && style->n)
         rc = buf_add(&line, ESC "[0m", 4);
@@ -253,15 +253,15 @@ static int emit(wrap *w, const char *s, size_t n, const buf *style, const buf *l
 
 /* Ends the current line at byte pos (everything after it moves to the next
  * line, minus the spaces at its front); style is the SGR state at pos. */
-static int break_at(wrap *w, size_t pos, buf style)
+static int break_at(wrap *w, size_t pos, wd_buf style)
 {
-    const buf *link = pos == w->cur.n ? &w->link : &w->link_brk;
-    buf rest = {0};
+    const wd_buf *link = pos == w->cur.n ? &w->link : &w->link_brk;
+    wd_buf rest = {0};
     size_t i = pos;
     int skipping = 1, rc = 0;
     while (i < w->cur.n && rc == 0) {
         if (w->cur.p[i] == 0x1b) {
-            size_t n = esc_len(w->cur.p + i, w->cur.n - i);
+            size_t n = wd_esc_len(w->cur.p + i, w->cur.n - i);
             rc = buf_add(&rest, w->cur.p + i, n);
             i += n;
         } else if (skipping && w->cur.p[i] == ' ') {
@@ -273,7 +273,7 @@ static int break_at(wrap *w, size_t pos, buf style)
         }
     }
     if (rc == 0)
-        rc = emit(w, w->cur.p, pos, &style, link);
+        rc = wd_emit(w, w->cur.p, pos, &style, link);
     if (rc == 0) {
         w->cur.n = 0;
         rc = buf_add(&w->cur, style.p, style.n);
@@ -348,7 +348,7 @@ int tui_wrap(const char *text, size_t len, size_t cols, tui_lines *out)
         unsigned char c = (unsigned char)text[i];
         if (c == 0x1b) {
             /* Only SGR (ESC [ params m) is kept; any other escape is dropped. */
-            size_t n = esc_len(text + i, len - i);
+            size_t n = wd_esc_len(text + i, len - i);
             if (n >= 3 && text[i + 1] == '[' && text[i + n - 1] == 'm') {
                 rc = sgr_update(&w, text + i, n);
                 if (rc == 0)
@@ -368,7 +368,7 @@ int tui_wrap(const char *text, size_t len, size_t cols, tui_lines *out)
             }
             i += n;
         } else if (c == '\n') {
-            rc = emit(&w, w.cur.p, w.cur.n, &w.sgr, &w.link);
+            rc = wd_emit(&w, w.cur.p, w.cur.n, &w.sgr, &w.link);
             w.cur.n = 0;
             if (rc == 0)
                 rc = buf_add(&w.cur, w.sgr.p, w.sgr.n);
