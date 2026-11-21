@@ -1358,7 +1358,7 @@ expect the last request was interrupted: Enter to resume, Esc to drop it
 send \r
 expect Hello, "world"
 expect ↑25 ↓12
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF2
 grep -q '"model":"r"' "$T/log8/2.req" || fail "tui resume: not the admitted model: $(grep -o '"model":"[^"]*"' "$T/log8/2.req")"
@@ -1382,7 +1382,7 @@ send \e
 expect interrupted request dropped
 send third ask\r
 expect Hello, "world"
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF2
 "$PIC" --db "$T/j8" --workspace "$T/ws8" dump | grep -q '^submission 2 .* failed | second ask error=cancelled' ||
@@ -1416,7 +1416,7 @@ send \e[112;6u
 expect model $next1
 send \e[112;6u
 expect model fake/m
-send \x04
+send \x04\x04
 EOF2
 printf 'PASS: Ctrl+P and Shift+Ctrl+P walk one stable list of models\n'
 
@@ -1454,7 +1454,7 @@ send \r
 expect branched: now in
 send next one\r
 expect Hello, "world"
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF2
 perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/forkpoints.tx" | grep -q 'not a point to' && fail "forkpoints: a row was refused"
@@ -1470,7 +1470,7 @@ printf 'PASS: /fork and /tree rows after a cancel and a ! command can be chosen\
 env -u ANTHROPIC_API_KEY OPENROUTER_API_KEY=pic-tui-test-key "$DRIVE" "$T/firstrun.tx" 80 24 "$PIC" --tui-mode regular \
     --db "$T/j8" --workspace "$T/ws8" <<'EOF2' ||
 expect pic openrouter/moonshotai/kimi-k2.7-code
-send \x04
+send \x04\x04
 EOF2
     fail "firstrun: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/firstrun.tx" | grep -v '^\s*$' | tail -8)"
 printf 'PASS: with only an OpenRouter key, pic starts on a model it can use\n'
@@ -1481,7 +1481,7 @@ drive8 compactsmall <<'EOF2'
 expect pic fake/m
 send /compact\r
 expect Nothing to compact (session too small)
-send \x04
+send \x04\x04
 EOF2
 "$PIC" settings compaction '{"keepRecentTokens":1}' > /dev/null
 before=$(ls "$T/log8" | wc -l | tr -d ' ')
@@ -1493,7 +1493,7 @@ send two\r
 expect ↑50 ↓24
 send /compact keep the names\r
 expect compacted
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF2
 "$PIC" settings compaction '{}' > /dev/null
