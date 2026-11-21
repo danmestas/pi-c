@@ -464,9 +464,9 @@ drive2 edit <<'EOF2'
 expect pic fake/r
 send fix beta\r
 expect ✓ edit e.txt
-expect -beta
-expect +BETA
-expect +beta two
+expect -2 beta
+expect +2 BETA
+expect +3 beta two
 expect Took
 expect All done.
 expect ↑60 ↓40
@@ -480,8 +480,8 @@ EOF2
 grep -q '^BETA$' "$T/ws2/e.txt" && grep -q '^beta two$' "$T/ws2/e.txt" || fail "edit: file not edited"
 perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/edit.tx" | grep -q 'ctrl+o to expand' && fail "edit: a short diff was collapsed"
 # Pi's toolDiffRemoved and toolDiffAdded (the red and green of its dark theme), in 256 colours or truecolor by COLORTERM
-grep -aqE $'\e\\[38;(5;174|2;234;127;129)m-beta' "$T/edit.tx" || fail "edit: removed line not Pi's toolDiffRemoved"
-grep -aqE $'\e\\[38;(5;72|2;104;183;141)m[+]BETA' "$T/edit.tx" || fail "edit: added line not Pi's toolDiffAdded"
+grep -aqE $'\e\\[38;(5;174|2;234;127;129)m-2 beta' "$T/edit.tx" || fail "edit: removed line not Pi's toolDiffRemoved"
+grep -aqE $'\e\\[38;(5;72|2;104;183;141)m[+]2 BETA' "$T/edit.tx" || fail "edit: added line not Pi's toolDiffAdded"
 printf 'PASS: an edit shows as a coloured diff with its duration; the footer shows branch, name and tokens\n'
 
 # Long output is collapsed with a hint; Ctrl+O expands the block while it is
@@ -1769,3 +1769,49 @@ EOF2
     fail "nokey9: $("$PIC" --db "$T/j20" --workspace "$T/ws10" dump | grep '^submission')"
 "$PIC" --db "$T/j20" --workspace "$T/ws10" check > /dev/null || fail "nokey9: integrity"
 printf 'PASS: a resume that cannot have its model keeps the offer; Esc then drops it\n'
+
+# Pi's SelectList scrolls the slash menu and counts "(selected/total)" under it;
+# Pi's session selector shows a fork under the conversation it came from.
+mkdir -p "$T/log11" "$T/ws11"
+"$SERVER" "$T/port11" "$T/log11" 60 "sse:$S/text.sse" &
+spid11=$!
+trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$spid6" "$spid8" "$spid9" "$spid10" "$spid11" "$rpid" 2>/dev/null || :; cleanup' EXIT HUP INT TERM
+i=0
+while [ ! -s "$T/port11" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 11"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
+    "$(cat "$T/port11")" > "$T/models11.json"
+export PIC_MODELS_FILE="$T/models11.json"
+drive11() { # NAME [pic args]: the eleventh journal and workspace
+    name=$1
+    shift
+    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --tui-mode regular --db "$T/j21" --workspace "$T/ws11" --model fake/m "$@" ||
+        fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
+}
+drive11 forkseed <<'EOF2'
+expect pic fake/m
+send root question\r
+expect Working
+expect Hello
+send \x04\x04
+EOF2
+root=$("$PIC" --db "$T/j21" --workspace "$T/ws11" sessions --json | perl -ne 'print $1 if /"id":"([^"]+)"/' | head -n 1)
+[ -n "$root" ] || fail "forks: no conversation"
+"$PIC" --db "$T/j21" --workspace "$T/ws11" fork "$root" > /dev/null || fail "forks: fork"
+"$PIC" --db "$T/j21" --workspace "$T/ws11" fork "$root" > /dev/null || fail "forks: second fork"
+drive11 forkpick <<'EOF2'
+expect pic fake/m
+send /
+expect (1/
+send \e[B
+expect (2/
+send \e
+send \x15
+send /resume\r
+expect Resume a conversation
+expect ├─ 
+expect └─ 
+send \e
+send \x04\x04
+EOF2
+"$PIC" --db "$T/j21" --workspace "$T/ws11" check > /dev/null || fail "forks: integrity"
+printf 'PASS: the slash menu counts and scrolls; /resume shows forks under their parent\n'

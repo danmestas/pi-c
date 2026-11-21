@@ -151,11 +151,23 @@ static size_t split_lines(const char *s, span **out) {
 
 static int same(span a, span b) { return a.n == b.n && memcmp(a.p, b.p, a.n) == 0; }
 
-static int diff_line(str *out, char mark, span l) {
-    return (out->len ? str_add(out, "\n", 1) : 0) || str_add(out, &mark, 1) || str_add(out, l.p, l.n);
+/* One diff line: the mark, then (width > 0) Pi's right-aligned line number and a space. */
+static int diff_line(str *out, char mark, span l, long num, int width) {
+    char pre[40];
+    int k = 0;
+    if (width > 0) {
+        k = snprintf(pre, sizeof pre, "%*ld ", width, num);
+    }
+    return (out->len ? str_add(out, "\n", 1) : 0) || str_add(out, &mark, 1) || (k > 0 && str_add(out, pre, (size_t)k)) ||
+           str_add(out, l.p, l.n);
 }
 
-char *tui_diff_text(const char *old_text, const char *new_text) {
+char *tui_diff_text(const char *old_text, const char *new_text) { return tui_diff_numbered(old_text, new_text, 1, 1, 0); }
+
+/* Pi's generateDiffString lines: "-N old", "+N new", " N context" (context numbered
+ * by the old file), N right-aligned to width. old_line and new_line are the 1-based
+ * lines where the texts start in the old and new file; width 0 leaves numbers off. */
+char *tui_diff_numbered(const char *old_text, const char *new_text, long old_line, long new_line, int width) {
     span *o, *n;
     size_t no = split_lines(old_text, &o), nn = split_lines(new_text, &n), pre = 0, suf = 0;
     str out = {NULL, 0, 0};
@@ -176,16 +188,16 @@ char *tui_diff_text(const char *old_text, const char *new_text) {
         return strdup("");
     }
     for (size_t i = pre > DIFF_CONTEXT ? pre - DIFF_CONTEXT : 0; i < pre; i++) {
-        (void)diff_line(&out, ' ', o[i]);
+        (void)diff_line(&out, ' ', o[i], old_line + (long)i, width);
     }
     for (size_t i = pre; i < no - suf; i++) {
-        (void)diff_line(&out, '-', o[i]);
+        (void)diff_line(&out, '-', o[i], old_line + (long)i, width);
     }
     for (size_t i = pre; i < nn - suf; i++) {
-        (void)diff_line(&out, '+', n[i]);
+        (void)diff_line(&out, '+', n[i], new_line + (long)(i), width);
     }
     for (size_t i = 0; i < suf && i < DIFF_CONTEXT; i++) {
-        (void)diff_line(&out, ' ', o[no - suf + i]);
+        (void)diff_line(&out, ' ', o[no - suf + i], old_line + (long)(no - suf + i), width);
     }
     free(o);
     free(n);

@@ -14,6 +14,13 @@ as an aborted one does in Pi), and a new message drops it too. A request always 
 model and thinking level it was admitted with, whoever runs it (`pic run [--session ID]` from a
 shell does the same).
 
+The command menu shows five rows at a time, scrolling with the selection, and `(selected/total)`
+under them when more commands match, as Pi's does. `/resume` lists conversations most recent first
+with a fork under the conversation it came from (`├─` and `└─` branches, as in Pi's session
+selector), and `(selected/total)` under a list longer than twelve. An edit's diff in the transcript
+carries Pi's line numbers: `-12 old line`, `+12 new line`, taken from the file as it was before the
+edit.
+
 Every slash command is in [the slash command reference](../reference/slash.md) and every key in [the
 key reference](../reference/keys.md). Colours are covered in [themes](themes.md).
 
