@@ -57,7 +57,7 @@ send what is \x16
 expect [image #1]
 send this\r
 expect Hello, "world"
-send \x04
+send \x04\x04
 expect pic: conversation
 EOS
 done
@@ -76,7 +76,7 @@ expect [image #1]
 send \x7f
 send no picture\r
 expect Hello, "world"
-send \x04
+send \x04\x04
 expect pic: conversation
 EOS
 has "$T/log/3.req" '"content":"no picture"' "deleted marker: the text"
@@ -91,7 +91,7 @@ send \x16
 expect [image #1][image #2]
 send \e[200~pasted text\e[201~\r
 expect Hello, "world"
-send \x04
+send \x04\x04
 expect pic: conversation
 EOS
 has "$T/log/4.req" '"text":"[image #1][image #2]pasted text"' "two markers and a bracketed paste"
@@ -105,7 +105,7 @@ drive bad regular <<'EOS'
 expect pic fake/m
 send \x16
 expect Failed to paste from clipboard
-send \x04
+send \x04\x04
 EOS
 unset PIC_CLIPBOARD_IMAGE_FILE
 export PIC_CLIPBOARD_FILES_FILE="$T/clip.files"
@@ -116,7 +116,7 @@ send see\x16
 expect ws/b.txt
 send \r
 expect Hello, "world"
-send \x04
+send \x04\x04
 expect pic: conversation
 EOS
 has "$T/log/5.req" "$T/ws/a.txt" "copied files: their paths"
@@ -129,7 +129,7 @@ send \x16
 expect text from the clipboard
 send \r
 expect Hello, "world"
-send \x04
+send \x04\x04
 expect pic: conversation
 EOS
 has "$T/log/6.req" '"content":"text from the clipboard"' "text: pasted and sent"
@@ -156,7 +156,7 @@ expect [image #1]
 send \r
 expect Steering: look
 expect All done.
-send \x04
+send \x04\x04
 EOS
 wait "$rpid" 2>/dev/null || :
 has "$T/log/8.req" "$IMG_BLOCK" "steer: the image reached the model"

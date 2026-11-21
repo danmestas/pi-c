@@ -163,7 +163,7 @@ expect pic fake/m
 send hello psturn\r
 expect Hello, "world"
 wait 300
-send \x04
+send \x04\x04
 expect pic: conversation
 SCRIPT
         fail "tui: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/tui.tx" | grep -v '^\s*$' | tail -8)"

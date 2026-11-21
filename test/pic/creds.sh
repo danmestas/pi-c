@@ -102,7 +102,7 @@ send hello\r
 expect Passphrase for pic's credential store:
 send $PASS\r
 expect Hello, "world"
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF
 [ "$(requests)" = 1 ] || fail "tui: $(requests) requests"
@@ -151,7 +151,7 @@ send $PASS\r
 expect Saved the API key for fake
 send hi\r
 expect Hello, "world"
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF
 [ "$(grep -c "Passphrase for pic's credential store" "$T/out/tuilogin.tx")" = 1 ] || fail "tui /login: asked twice"
