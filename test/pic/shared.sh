@@ -45,7 +45,9 @@ SQL=${SQLITE3:-sqlite3}
 # conversation) up to a command that appends to the ledger and then waits for
 # release-NAME; its pid in $holder.
 holder() {
-    printf 'tool exec touch holding-%s; echo %s >> "%s"; %s; touch late-%s\ntext done\n' "$2" "$2" "$T/ledger" "$(hold "release-$2")" "$2" \
+    # The ledger line before the signal: whoever saw the signal may count (or
+    # clear) the ledger at once.
+    printf 'tool exec echo %s >> "%s"; touch holding-%s; %s; touch late-%s\ntext done\n' "$2" "$T/ledger" "$2" "$(hold "release-$2")" "$2" \
         > "$T/hold-$2.script"
     pic submit "$1" "work $2" > /dev/null || fail "submit $1"
     "$PIC" --db "$DB" --workspace "$WS" run --script "$T/hold-$2.script" 2> "$T/hold-$2.err" &

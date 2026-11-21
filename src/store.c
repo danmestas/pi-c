@@ -905,6 +905,8 @@ static int schema_version_ok(pic_store *s) {
 static int schema_current(pic_store *s) {
     sqlite3_stmt *q = NULL;
     int current = 0;
+    /* Anything but a plain yes (no table yet, a journal being made right
+     * now) is a no: the caller then waits its turn for the lock alone. */
     if (sqlite3_prepare_v2(s->db, "SELECT value = '" PIC_SCHEMA_VERSION "' FROM pic_meta WHERE key='schema_version'", -1,
                            &q, NULL) == SQLITE_OK &&
         sqlite3_step(q) == SQLITE_ROW) {
@@ -956,7 +958,7 @@ int pic_open(pic_store *s, const char *db_path) {
         return fail(s, "cannot set the busy handler: %s", sqlite3_errmsg(s->db));
     }
     if ((pic_platform_get()->vfs && pic_exec(s, "PRAGMA locking_mode=EXCLUSIVE") != 0) ||
-        pic_exec(s, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA foreign_keys=OFF") != 0) {
+        pic_exec(s, "PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA foreign_keys=OFF") != 0) {
         return -1;
     }
     /* A journal to create or migrate: with no other pic in it. Another pic
@@ -979,6 +981,12 @@ int pic_open(pic_store *s, const char *db_path) {
         if ((rc = journal_lock(s, 1, LOCK_WAIT_MS)) != 0) {
             return rc < 0 ? -1 : fail(s, "database is owned by another pic process");
         }
+    }
+    /* A new journal becomes a WAL one here, alone: SQLite does not wait for
+     * other connections when it changes the journal mode, it fails. One
+     * with the schema is in WAL mode already (a mode kept in the file). */
+    if (alone && pic_exec(s, "PRAGMA journal_mode=WAL") != 0) {
+        return -1;
     }
     if (pic_begin(s) != 0) {
         return -1;

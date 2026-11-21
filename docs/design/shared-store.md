@@ -311,6 +311,12 @@ before the loser tries, the loser takes the lease, re-reads the request
 them; behind it, the admission transaction still refuses a second
 unfinished request.
 
+**A new journal becomes a WAL one only under the exclusive journal lock.**
+SQLite does not wait for other connections when it changes the journal
+mode; it fails with `database is locked`. Four pics creating one journal
+at once hit that about once in 160 tries under load, until the change of
+mode moved inside the exclusive section.
+
 **Two processes create or migrate the journal at once.** One gets the
 journal lock exclusive; the other waits up to a second, retakes it shared
 and finds the schema current, or is refused.
