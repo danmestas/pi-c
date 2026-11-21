@@ -215,7 +215,7 @@ printf 'PASS: a crash mid-stream is recovered as a failed attempt\n'
 # Without a key nothing is sent and the error says what to set.
 case_ nokey "sse:$STREAMS/text.sse"
 # env, not a prefix on the pic function: POSIX sh lets such an assignment persist.
-if env ANTHROPIC_API_KEY= "$PIC" --db "$DB" --workspace "$WS" run --api-url "$URL" 2> "$T/nokey.err"; then
+if env ANTHROPIC_API_KEY= "$PIC" --db "$DB" --workspace "$WS" run --model anthropic/test-model --api-url "$URL" 2> "$T/nokey.err"; then
     fail "nokey: succeeded"
 fi
 grep -q 'ANTHROPIC_API_KEY is not set' "$T/nokey.err" || fail "nokey: $(cat "$T/nokey.err")"

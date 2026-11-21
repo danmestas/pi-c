@@ -11,10 +11,12 @@
 #include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "13"
+#define PIC_SCHEMA_VERSION "14"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
+
+struct pic_provider;
 
 typedef struct pic_store {
     sqlite3 *db;
@@ -32,6 +34,16 @@ typedef struct pic_store {
      * none) and its cap on provider requests (0: none). */
     const char *trial;
     long max_requests;
+    /* Also kept on each request this process admits: the model
+     * ("provider/id") and thinking level it is to run with (NULL: whatever
+     * runs it). A request always finishes with its own: pic_run hands them to
+     * provider_for, which makes *p the provider for them (0) or fails (-1,
+     * s->err); NULL keeps the provider pic_run was given. */
+    const char *model, *thinking;
+    int (*provider_for)(struct pic_store *s, struct pic_provider *p, const char *model, const char *thinking);
+    /* pic_run takes only requests of the conversation of the request in
+     * running (pic run --session), not others left in the journal. */
+    int session_only;
     /* Lapse compaction: on, the idle seconds past which the prompt cache is
      * cold (-1: the provider's cache lifetime), and the context floor. */
     int lapse;

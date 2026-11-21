@@ -47,7 +47,7 @@ pic --json ask "..."         # Pi's JSON events on stdout
 pic --mode rpc               # Pi's RPC mode: JSONL commands on stdin, responses and events on stdout
 ```
 
-In the terminal interface: `/` opens the command menu (`/model`, `/settings`, `/thinking`, `/tree`, `/fork`, `/compact`, `/export`, `/share`, `/resume` and the rest of Pi's commands); Ctrl+L picks a model, Ctrl+P cycles models, Shift+Tab cycles thinking levels, Esc stops a reply. `pic --help` lists every command.
+In the terminal interface: `/` opens the command menu (`/model`, `/settings`, `/thinking`, `/tree`, `/fork`, `/compact`, `/export`, `/share`, `/resume` and the rest of Pi's commands); Ctrl+L picks a model, Ctrl+P cycles models, Shift+Tab cycles thinking levels, Esc stops a reply. When the conversation `pic tui -c` (or `/resume`) continues has a request a crash cut off, it says so: Enter finishes it there, Esc drops it (journaled as a cancel; its prompt stays in the context, as an aborted one does in Pi), and a new message drops it too. A request always finishes with the model and thinking level it was admitted with, whoever runs it (`pic run [--session ID]` from a shell does the same). `pic --help` lists every command.
 
 ### Themes and keybindings
 

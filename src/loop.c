@@ -292,9 +292,10 @@ int pic_submit_hooked(pic_store *s, const char *request_key, const char *content
     sqlite3_finalize(q);
     if (choose_session(s, session, new_id, chosen, sizeof chosen) != 0 ||
         run_stmt(s,
-                 "INSERT INTO pic_submission(request_key,content,status,session_id,trial,max_requests)"
-                 " VALUES(?,?,'admitted',?,?,nullif(?,0))",
-                 "tttti", request_key, content, chosen, s->trial, (sqlite3_int64)s->max_requests) != 0 ||
+                 "INSERT INTO pic_submission(request_key,content,status,session_id,trial,max_requests,model,thinking)"
+                 " VALUES(?,?,'admitted',?,?,nullif(?,0),?,?)",
+                 "ttttitt", request_key, content, chosen, s->trial, (sqlite3_int64)s->max_requests, s->model,
+                 s->thinking) != 0 ||
         /* an UPDATE leaves the submission's rowid the last inserted */
         pic_hooks_claim(s, prompt_hooks, sqlite3_last_insert_rowid(s->db), 0) != 0 ||
         append_entry(s, sqlite3_last_insert_rowid(s->db), "user", content) != 0 ||
@@ -388,6 +389,18 @@ int pic_bash_record(pic_store *s, const char *session, const pic_bash_msg *m, ch
     return 0;
 }
 
+/* SQL: entry E (a pic_entry alias) ends a turn, so a conversation can go on
+ * from it: no tool call of its request still waits for a result at it, and
+ * it is not a prompt its request's reply follows. A user entry that is the
+ * last of its finished request is one: a prompt cancelled before its reply,
+ * a "!" command (Pi's /fork and /tree offer those points). */
+#define ENDS_TURN_SQL(e)                                                                                                  \
+    "((" e ".kind != 'user' OR (NOT EXISTS (SELECT 1 FROM pic_entry n WHERE n.submission_id = " e ".submission_id"         \
+    "   AND n.seq > " e ".seq) AND (SELECT status FROM pic_submission WHERE id = " e ".submission_id) != 'admitted'))"     \
+    " AND NOT EXISTS (SELECT 1 FROM pic_effect f JOIN pic_entry a ON a.seq = f.entry_seq"                                 \
+    "   WHERE a.submission_id = " e ".submission_id AND a.seq <= " e ".seq"                                                \
+    "   AND NOT EXISTS (SELECT 1 FROM pic_entry r WHERE r.effect_id = f.id AND r.seq <= " e ".seq)))"
+
 /* Inside a transaction: a new session forked from session SOURCE, its head
  * AT (0: SOURCE's head), its id in OUT. */
 static int fork_session(pic_store *s, const char *source, sqlite3_int64 at, char *out, size_t cap) {
@@ -444,8 +457,7 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
         return -1;
     }
     if (at > 0) {
-        /* AT must be on the source session's path and end a turn: not a user
-         * entry, and no tool call at or before it still waiting for its result. */
+        /* AT must be on the source session's path and end a turn. */
         sqlite3_stmt *v = NULL;
         int ok = 0;
         if (sqlite3_prepare_v2(
@@ -453,10 +465,7 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
                 "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = ?1"
                 " UNION ALL SELECT e.parent_seq FROM pic_entry e JOIN p ON e.seq = p.seq WHERE e.parent_seq IS NOT NULL)"
                 " SELECT EXISTS (SELECT 1 FROM p WHERE seq = ?2)"
-                " AND (SELECT kind FROM pic_entry WHERE seq = ?2) != 'user'"
-                " AND NOT EXISTS (SELECT 1 FROM pic_effect f JOIN pic_entry a ON a.seq = f.entry_seq"
-                "   WHERE a.submission_id = (SELECT submission_id FROM pic_entry WHERE seq = ?2) AND a.seq <= ?2"
-                "   AND NOT EXISTS (SELECT 1 FROM pic_entry r WHERE r.effect_id = f.id AND r.seq <= ?2))",
+                " AND EXISTS (SELECT 1 FROM pic_entry x WHERE x.seq = ?2 AND " ENDS_TURN_SQL("x") ")",
                 -1, &v, NULL) != SQLITE_OK) {
             rc = sql_fail(s);
             pic_rollback(s);
@@ -474,10 +483,7 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
                     "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = ?1"
                     " UNION ALL SELECT e.parent_seq FROM pic_entry e JOIN p ON e.seq = p.seq WHERE e.parent_seq IS NOT NULL)"
                     " SELECT group_concat(seq, ', ') FROM (SELECT x.seq FROM pic_entry x JOIN p ON p.seq = x.seq"
-                    " WHERE x.kind != 'user' AND NOT EXISTS (SELECT 1 FROM pic_effect f JOIN pic_entry a ON a.seq = f.entry_seq"
-                    "   WHERE a.submission_id = x.submission_id AND a.seq <= x.seq"
-                    "   AND NOT EXISTS (SELECT 1 FROM pic_entry r WHERE r.effect_id = f.id AND r.seq <= x.seq))"
-                    " ORDER BY x.seq DESC LIMIT 8)",
+                    " WHERE " ENDS_TURN_SQL("x") " ORDER BY x.seq DESC LIMIT 8)",
                     -1, &v, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(v, 1, source, -1, SQLITE_STATIC);
                 if (sqlite3_step(v) == SQLITE_ROW && sqlite3_column_text(v, 0)) {
@@ -1749,15 +1755,12 @@ int pic_branch_summarize(pic_store *s, pic_provider *provider, const char *from,
         head = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int64(q, 0) : 0;
         sqlite3_finalize(q);
     }
-    /* AT ends a turn, as a fork point must: not a user entry or a summary of
-     * a branch, and no tool call of its request still waiting at it. */
+    /* AT ends a turn, as a fork point must, and is not a summary of a branch. */
     if (query_int(s,
                   "SELECT coalesce((SELECT submission_id FROM pic_entry WHERE seq = ?1), 0)", at, &owner) != 0 ||
         query_int(s,
-                  "SELECT EXISTS (SELECT 1 FROM pic_entry e WHERE e.seq = ?1 AND e.kind NOT IN ('user','branch_summary'))"
-                  " AND NOT EXISTS (SELECT 1 FROM pic_effect f JOIN pic_entry a ON a.seq = f.entry_seq"
-                  "   WHERE a.submission_id = (SELECT submission_id FROM pic_entry WHERE seq = ?1) AND a.seq <= ?1"
-                  "   AND NOT EXISTS (SELECT 1 FROM pic_entry r WHERE r.effect_id = f.id AND r.seq <= ?1))",
+                  "SELECT EXISTS (SELECT 1 FROM pic_entry e WHERE e.seq = ?1 AND e.kind != 'branch_summary'"
+                  " AND " ENDS_TURN_SQL("e") ")",
                   at, &ok) != 0) {
         return -1;
     }
@@ -2045,8 +2048,8 @@ static int admit_next(pic_store *s, sqlite3_int64 from, sqlite3_int64 *next) {
     }
     kind = steer ? "steer" : "follow_up";
     if (run_stmt(s,
-                 "INSERT INTO pic_submission(request_key, content, status, session_id, trial, max_requests)"
-                 " SELECT 'queued-' || q.id, q.text, 'admitted', q.session_id, u.trial, u.max_requests"
+                 "INSERT INTO pic_submission(request_key, content, status, session_id, trial, max_requests, model, thinking)"
+                 " SELECT 'queued-' || q.id, q.text, 'admitted', q.session_id, u.trial, u.max_requests, u.model, u.thinking"
                  " FROM pic_queued q JOIN pic_submission u ON u.id = ?2 WHERE q.id = ?1",
                  "ii", first, from) != 0) {
         return -1;
@@ -2216,7 +2219,7 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         }
         pic_reply_free(&reply);
         if (pic_interrupted) { /* Ctrl-C: no retry; pic_run cancels the request */
-            pic_ev_message_error(s, "interrupted", (int)attempts + 1, PIC_GENERATION_ATTEMPTS, 0);
+            pic_ev_message_aborted(s);
             if (pic_begin(s) != 0 ||
                 run_stmt(s, "UPDATE pic_generation SET state='failed', error='interrupted' WHERE id=?", "i", generation) != 0 ||
                 pic_commit(s) != 0) {
@@ -2472,6 +2475,26 @@ static void scope_processes(pic_store *s, const char *workspace, sqlite3_int64 s
     sqlite3_finalize(q);
 }
 
+/* The provider for SUBMISSION's own model and thinking level, as it was
+ * admitted (s->provider_for makes it); one admitted without keeps PROVIDER. */
+static int switch_provider(pic_store *s, pic_provider *provider, sqlite3_int64 submission) {
+    sqlite3_stmt *q = NULL;
+    int rc = 0;
+    if (!s->provider_for) {
+        return 0;
+    }
+    if (sqlite3_prepare_v2(s->db, "SELECT model, thinking FROM pic_submission WHERE id = ? AND model IS NOT NULL", -1, &q,
+                           NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, submission);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        rc = s->provider_for(s, provider, (const char *)sqlite3_column_text(q, 0), (const char *)sqlite3_column_text(q, 1));
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
 int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds) {
     int any_failed = 0;
     sqlite3_int64 open = 0; /* the request events are being sent for */
@@ -2488,10 +2511,11 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
             return -1;
         }
         /* The oldest admitted request, the running conversation's first. */
-        if (query_int(s,
-                      "SELECT id FROM pic_submission WHERE status='admitted' ORDER BY session_id IS NOT"
-                      " (SELECT session_id FROM pic_submission WHERE id = ?), id LIMIT 1",
-                      (sqlite3_int64)s->running, &submission) != 0) {
+        if (query_int2(s,
+                       "SELECT id FROM pic_submission WHERE status='admitted' AND (?2 = 0 OR session_id IS"
+                       " (SELECT session_id FROM pic_submission WHERE id = ?1)) ORDER BY session_id IS NOT"
+                       " (SELECT session_id FROM pic_submission WHERE id = ?1), id LIMIT 1",
+                       (sqlite3_int64)s->running, (sqlite3_int64)s->session_only, &submission) != 0) {
             return -1;
         }
         /* Commands steer the conversation pic was asked to run; other
@@ -2510,6 +2534,21 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
         }
         if (open && open != submission) {
             request_event(s, provider, open, 0);
+        }
+        if (submission && open != submission && switch_provider(s, provider, submission) != 0) {
+            /* Its model cannot be had (no key, gone from the registry): it
+             * fails with why, rather than run with another or block its
+             * conversation. */
+            (void)snprintf(failure, sizeof failure, "%s", s->err);
+            if (pic_begin(s) != 0 || fail_submission(s, submission, failure) != 0 || pic_commit(s) != 0) {
+                pic_rollback(s);
+                return -1;
+            }
+            request_event(s, provider, submission, 1);
+            request_event(s, provider, submission, 0);
+            any_failed = 1;
+            open = 0;
+            continue;
         }
         if (submission && open != submission) {
             request_event(s, provider, submission, 1);
@@ -2874,6 +2913,8 @@ int pic_sessions_json(pic_store *s, FILE *out) {
             " 'requests', (SELECT count(*) FROM pic_submission u WHERE u.session_id = s.id),"
             " 'running', json(iif(EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'),"
             "   'true', 'false')),"
+            " 'pending', (SELECT u.request_key FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'"
+            "   ORDER BY u.id LIMIT 1),"
             " 'first', (SELECT u.content FROM pic_submission u WHERE u.session_id = s.id ORDER BY u.id LIMIT 1),"
             " 'forkedFrom', s.forked_from,"
             " 'cost', json((SELECT json_object('input', coalesce(sum(json_extract(g.usage,'$.pic_cost.input')), 0),"

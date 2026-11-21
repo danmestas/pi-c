@@ -368,3 +368,35 @@ pic dump > "$T/steer.dump"
 [ "$(grep -c '^submission ' "$T/steer.dump")" = 1 ] || fail "steer-all: an extra request"
 grep -q '^submission 1 job-1 answered' "$T/steer.dump" || fail "steer-all: not answered"
 printf 'PASS: steer: mode all, crash after delivery, resumed: each delivered once\n'
+
+# A request killed mid-reply finishes with the model, provider and thinking
+# level it was admitted with, whatever the next pic run is started with
+# (field test #3: pic run resumed with the default model).
+if [ -n "${SERVER:-}" ]; then
+    S=$(cd "$(dirname "$0")/streams" && pwd)
+    fresh admitted-model
+    export PIC_MODELS_FILE="$T/models.json" ANTHROPIC_API_KEY=pic-crash-test-key PIC_MODEL_CATALOG=offline
+    mkdir "$T/mlog"
+    # 1: the reply pic is killed in; 2: the resumed reply.
+    "$SERVER" "$T/mport" "$T/mlog" 60 "hang:$S/text.sse:200" "sse:$S/text.sse" &
+    mspid=$!
+    i=0
+    while [ ! -s "$T/mport" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "admitted-model: server"; sleep 0.05; done
+    printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"a","contextWindow":200000,"reasoning":true},{"id":"b","contextWindow":200000,"reasoning":true}]}}}' \
+        "$(cat "$T/mport")" > "$T/models.json"
+    "$PIC" --db "$DB" --workspace "$WS" --model fake/a --thinking high ask 'which model?' > /dev/null 2>&1 &
+    victim=$!
+    await "$T/mlog/1.req"
+    kill -9 "$victim"
+    wait "$victim" 2>/dev/null || true
+    pic --model fake/b --thinking low run > "$T/admitted.out" 2>&1 || fail "admitted-model: run: $(cat "$T/admitted.out")"
+    kill "$mspid" 2>/dev/null || true
+    wait "$mspid" 2>/dev/null || true
+    pic dump | grep -q '^submission 1 .* answered ' || fail "admitted-model: not answered: $(pic dump | grep '^submission')"
+    grep -q '"model":"a"' "$T/mlog/2.req" || fail "admitted-model: resumed with another model: $(grep -o '"model":"[^"]*"' "$T/mlog/2.req")"
+    t1=$(grep -o '"thinking":{[^}]*}' "$T/mlog/1.req" || true)
+    t2=$(grep -o '"thinking":{[^}]*}' "$T/mlog/2.req" || true)
+    [ -n "$t1" ] && [ "$t1" = "$t2" ] || fail "admitted-model: thinking was '$t1', resumed with '$t2'"
+    pic check > /dev/null || fail "admitted-model: integrity"
+    printf 'PASS: a killed request resumes with its own model and thinking level\n'
+fi

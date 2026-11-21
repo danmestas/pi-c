@@ -124,3 +124,17 @@ pic submit k9 'pending' --session "$fork" > /dev/null
 run
 [ "$(pic export --since "$last" | wc -l | tr -d ' ')" = 2 ] || fail "export: finished request not exported"
 printf 'PASS: export hands out finished entries once, by entry number\n'
+
+# A prompt cancelled before its reply and a "!" command each end their
+# request, so each is a point to fork from, as Pi's /fork and /tree offer
+# them (field test #6); a prompt its reply follows is still not one.
+pic submit k10 'cancel me' --session "$fork" > /dev/null
+pic cancel k10 > /dev/null
+cancelled=$(pic dump | awk '/^entry [0-9]+ [0-9]+ user \| cancel me$/{print $2}')
+pic fork "$fork" --at "$cancelled" > /dev/null 2> "$T/fork2.err" || fail "fork: refused at a cancelled prompt: $(cat "$T/fork2.err")"
+pic bash --session "$fork" "echo from-bang" > /dev/null
+bashed=$(pic dump | awk '/^entry [0-9]+ [0-9]+ user \| /{s=$2} END{print s}')
+pic fork "$fork" --at "$bashed" > /dev/null 2> "$T/fork3.err" || fail "fork: refused at a ! command: $(cat "$T/fork3.err")"
+if pic fork "$first" --at 1 2> /dev/null; then fail "fork: allowed at a prompt its reply follows"; fi
+pic check > /dev/null || fail "fork points: integrity"
+printf 'PASS: a cancelled prompt and a ! command are points to fork from\n'

@@ -46,6 +46,9 @@ void pic_ev_message_end(struct pic_store *s, const char *neutral, const char *st
                         const char *api, const char *model, const char *usage);
 /* A provider request failed; attempt is the one that failed (1-based). */
 void pic_ev_message_error(struct pic_store *s, const char *error, int attempt, int max_attempts, int will_retry);
+/* The provider request was aborted (Ctrl-C, Pi's abort): Pi's stopReason
+ * "aborted", never retried; the partial reply is not kept. */
+void pic_ev_message_aborted(struct pic_store *s);
 void pic_ev_tool_start(struct pic_store *s, const char *call_id, const char *tool, const char *args_json,
                        const char *summary);
 void pic_ev_tool_update(struct pic_store *s, const char *call_id, const char *tool, const char *args_json,

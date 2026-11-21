@@ -168,6 +168,10 @@ typedef struct {
     char *queue[MAX_QUEUED];
     int nqueue;
     int skip_user;    /* the next user message event is the request's own, already shown */
+    /* The continued conversation's request a crash left unfinished (its key),
+     * offered to resume (Enter) or drop (Esc); "" when none. */
+    char unfinished[96];
+    int compacting; /* the child is /compact's: it ends with no agent_end, its refusal on stderr */
     int finishing;    /* its last reply is in: the child is about to settle, so new messages wait for the next request */
     int clear_sent, clear_notice; /* a clear_queue is out; say what was restored when it answers */
     int abort_sent;   /* Esc sent abort over the pipe: SIGINT is the next rung */
@@ -925,10 +929,15 @@ static void bash_settle(app *a) {
     a->bash.c.in = a->bash.c.out = a->bash.c.err = -1;
 }
 
+static int drop_unfinished(app *a);
+
 static int bash_start(app *a, const char *cmd, int no_context) {
     const char *args[10];
     int n = 0;
     bash_settle(a);
+    if (a->unfinished[0] && drop_unfinished(a) != 0) {
+        return -1;
+    }
     args[n++] = "--json";
     args[n++] = "bash";
     if (no_context) {
@@ -1119,6 +1128,8 @@ static int unlock_for(app *a) {
     return 0;
 }
 
+static void request_started(app *a, const char *what);
+
 static void start_request(app *a, const char *msg, const tui_attachment *images, size_t nimages) {
     const char *args[4 + 2 * PIC_REQUEST_IMAGES + 2];
     char paths[PIC_REQUEST_IMAGES][24];
@@ -1152,6 +1163,13 @@ static void start_request(app *a, const char *msg, const tui_attachment *images,
         notice(a, RED, "pic: could not hold the attached images: %s", strerror(errno));
         return;
     }
+    if (a->unfinished[0] && drop_unfinished(a) != 0) { /* a new message leaves the interrupted one, as Pi's does */
+        for (int i = 0; i < nfd; i++) {
+            close(fds[i]);
+        }
+        tui_editor_set(a->ed, msg);
+        return;
+    }
     commit_user(a, msg);
     n = spawn_in(a, &a->run, args, 1);
     for (int i = 0; i < nfd; i++) {
@@ -1161,13 +1179,70 @@ static void start_request(app *a, const char *msg, const tui_attachment *images,
         notice(a, RED, "pic: could not start the request: %s", strerror(errno));
         return;
     }
-    child_pid = a->run.pid;
     {
         char what[PATH_MAX + 8];
         (void)snprintf(what, sizeof what, "pic --json ask %.200s", msg);
-        pic_proc_scope(a->o->workspace, a->conversation);
-        a->run.proc = pic_proc_start("tui-request", what, (long)a->run.pid, (long)a->run.pid);
+        request_started(a, what);
     }
+}
+
+/* Drops the interrupted request (pic cancel journals it, as Esc's abort
+ * would have): its prompt stays in the conversation, its reply never comes.
+ * 0 when dropped. */
+static int drop_unfinished(app *a) {
+    const char *args[] = {"cancel", a->unfinished, NULL};
+    char *out = NULL;
+    int rc = run_sync(a, args, &out);
+    free(out);
+    if (rc != 0) {
+        notice(a, RED, "pic: could not drop the interrupted request");
+        return -1;
+    }
+    a->unfinished[0] = '\0';
+    notice(a, DIM, "interrupted request dropped");
+    return 0;
+}
+
+/* Finishes the interrupted request here, as `pic run --session` does: with
+ * the model and thinking level it was admitted with, its events shown as a
+ * request's. */
+static void resume_unfinished(app *a) {
+    const char *args[] = {"--json", "--commands", "run", "--session", a->conversation, NULL};
+    if (unlock_for(a) != 0) {
+        return;
+    }
+    if (spawn_in(a, &a->run, args, 1) != 0) {
+        notice(a, RED, "pic: could not resume the request: %s", strerror(errno));
+        return;
+    }
+    a->unfinished[0] = '\0';
+    request_started(a, "pic --json run --session");
+}
+
+/* Pi's /compact: at once, in a child whose events (compaction_start and
+ * _end) show it running and its result; Esc stops it as it does a reply. */
+static void compact_start(app *a, const char *focus) {
+    const char *args[] = {"--json", "compact", "--now", a->conversation, *focus ? focus : NULL, NULL};
+    if (!a->conversation[0]) {
+        notice(a, RED, "Nothing to compact (session too small)");
+        return;
+    }
+    if (unlock_for(a) != 0) {
+        return;
+    }
+    if (spawn_in(a, &a->run, args, 0) != 0) {
+        notice(a, RED, "pic: could not start the compaction: %s", strerror(errno));
+        return;
+    }
+    request_started(a, "pic --json compact --now");
+    a->compacting = 1;
+}
+
+/* The bookkeeping of a request child just started (a->run). */
+static void request_started(app *a, const char *what) {
+    child_pid = a->run.pid;
+    pic_proc_scope(a->o->workspace, a->conversation);
+    a->run.proc = pic_proc_start("tui-request", what, (long)a->run.pid, (long)a->run.pid);
     a->working = 1;
     a->interrupted = a->seen_end = 0;
     a->abort_sent = a->clear_sent = a->clear_notice = 0;
@@ -1464,12 +1539,16 @@ static void on_event(app *a, const char *ev) {
     } else if (strcmp(type, "message_end") == 0) {
         char *role = jget(a, ev, "$.message.role"), *stop = jget(a, ev, "$.message.stopReason");
         if (role && strcmp(role, "assistant") == 0) {
-            if (stop && strcmp(stop, "error") == 0) {
+            if (stop && strcmp(stop, "aborted") == 0) {
+                /* Pi's abort: what streamed stays on screen (agent_end commits it);
+                 * it is not in the context, and nothing is asked again. */
+            } else if (stop && strcmp(stop, "error") == 0) {
                 char *err = jget(a, ev, "$.message.errorMessage");
                 /* The partial reply is dropped. A long one may have had finished
-                 * lines committed already; say so rather than leave them unexplained. */
+                 * lines committed already; say so rather than leave them
+                 * unexplained (auto_retry_start says whether it is asked again). */
                 if (a->stream_off > 0) {
-                    notice(a, YELLOW, "(the reply above was cut off; it is requested again)");
+                    notice(a, YELLOW, "(the reply above was cut off)");
                 }
                 text_clear(&a->stream);
                 text_clear(&a->thinking);
@@ -1619,7 +1698,12 @@ static void on_event(app *a, const char *ev) {
         (void)snprintf(a->status, sizeof a->status, "Compacting the conversation\xe2\x80\xa6");
     } else if (strcmp(type, "compaction_end") == 0) {
         char *err = jget(a, ev, "$.errorMessage");
-        if (err) {
+        if (a->compacting) {
+            a->seen_end = 1; /* /compact's result is this */
+        }
+        if (err && strcmp(err, "Compaction cancelled") == 0) {
+            notice(a, RED, "%s", err);
+        } else if (err) {
             notice(a, RED, "compaction failed: %s", err);
         } else {
             notice(a, DIM, "\xe2\x94\x80 compacted %lld tokens of history into a summary \xe2\x94\x80",
@@ -1634,7 +1718,7 @@ static void on_event(app *a, const char *ev) {
         a->seen_end = 1;
         if (status && strcmp(status, "failed") == 0) {
             if (err && strcmp(err, "cancelled") == 0) {
-                notice(a, RED, "request cancelled");
+                notice(a, RED, "Operation aborted"); /* Pi's words for an abort */
             } else if (a->retried > 0) {
                 notice(a, RED, "Retry failed after %d attempts: %s", a->retried, err ? err : "Unknown error");
             } else {
@@ -1729,6 +1813,18 @@ static void pump(app *a) {
         a->stop_at = 0;
         a->stop_level = 0;
         commit_stream(a);
+        if (a->compacting) { /* Pi's showError: "Nothing to compact (session too small)", "Already compacted" */
+            const char *e = a->run.errbuf.buf ? a->run.errbuf.buf : "";
+            size_t n = strlen(e);
+            while (n && (e[n - 1] == '\n' || e[n - 1] == '\r')) {
+                n--;
+            }
+            if (!a->seen_end && WIFEXITED(status) && WEXITSTATUS(status) != 0 && n) {
+                notice(a, RED, "%.*s", (int)(strncmp(e, "pic: ", 5) == 0 ? n - 5 : n), strncmp(e, "pic: ", 5) == 0 ? e + 5 : e);
+            }
+            a->seen_end = 1;
+            a->compacting = 0;
+        }
         if (!a->seen_end) {
             if (a->run.errbuf.len) {
                 notice(a, RED, "%s", a->run.errbuf.buf);
@@ -1867,26 +1963,34 @@ static void resume(app *a, const char *id) {
         hook_end(a, "other");
     }
     (void)snprintf(a->conversation, sizeof a->conversation, "%s", id);
-    a->name[0] = '\0';
+    a->name[0] = a->unfinished[0] = '\0';
     if (run_sync(a, args, &out) == 0) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
-            char *lid, *name;
+            char *lid, *name, *pending;
             nl = strchr(line, '\n');
             if (nl) {
                 *nl = '\0';
             }
             lid = jget(a, line, "$.id");
             name = jget(a, line, "$.name");
+            pending = jget(a, line, "$.pending");
             if (lid && strcmp(lid, id) == 0 && name) {
                 (void)snprintf(a->name, sizeof a->name, "%s", name);
             }
+            if (lid && strcmp(lid, id) == 0 && pending && !a->working) {
+                (void)snprintf(a->unfinished, sizeof a->unfinished, "%s", pending);
+            }
             free(lid);
             free(name);
+            free(pending);
         }
     }
     free(out);
     notice(a, DIM, "\xe2\x94\x80 continuing %s \xe2\x94\x80", id);
     show_history(a);
+    if (a->unfinished[0]) { /* a crash cut it off: "a run that dies is picked up by the next pic" */
+        notice(a, YELLOW, "the last request was interrupted: Enter to resume, Esc to drop it");
+    }
 }
 
 /* ---- the model picker (Pi's, see model-selector.ts) ---------------------- */
@@ -1916,7 +2020,13 @@ static int model_rank(const app *a, const char *m) {
 
 /* The models of providers with a key (pic models --json), in Pi's order:
  * current, default, then by provider (stable). */
-static void load_models(app *a) {
+static void load_models_in(app *a, int ranked);
+
+static void load_models(app *a) { load_models_in(a, 1); }
+
+/* RANKED: the picker's order (model_rank); otherwise pic models' own, Pi's
+ * registry order, which Ctrl+P cycles through. */
+static void load_models_in(app *a, int ranked) {
     const char *args[] = {"models", "--json", NULL};
     char *out = NULL;
     int cap = 0;
@@ -1977,7 +2087,7 @@ static void load_models(app *a) {
     }
     free(out);
     /* Stable insertion sort by rank (the list is already by provider). */
-    for (int i = 1; i < a->nmodels; i++) {
+    for (int i = 1; ranked && i < a->nmodels; i++) {
         for (int j = i; j > 0 && model_rank(a, a->mp_models[j]) < model_rank(a, a->mp_models[j - 1]); j--) {
             char *t;
             long w;
@@ -2741,7 +2851,7 @@ static void fork_go(app *a) {
         if (!a->working) {
             hook_end(a, "other");
         }
-        a->conversation[0] = a->name[0] = '\0';
+        a->conversation[0] = a->name[0] = a->unfinished[0] = '\0';
         notice(a, DIM, "\xe2\x94\x80 forked: a new conversation \xe2\x94\x80");
     } else {
         const char *args[] = {"fork", a->conversation, "--at", row, NULL};
@@ -3105,7 +3215,7 @@ static void overlay_key(app *a, const tui_key *k) {
 static void cycle_model(app *a, int dir) {
     patterns pl = {NULL, 0};
     int *list = NULL, n = 0, at = -1;
-    load_models(a);
+    load_models_in(a, 0); /* one stable order: ranked, the current model would always come first (Pi's _cycleAvailableModel) */
     (void)pic_scoped_each(add_pattern, &pl);
     list = malloc(((size_t)a->nmodels + 1) * sizeof *list);
     for (int i = 0; list && pl.n == 0 && i < a->nmodels; i++) {
@@ -3156,7 +3266,7 @@ static const struct {
     {"session", "", "show this conversation's info and stats"},
     {"fork", "[ENTRY]", "pick an earlier message to branch from (or give an ENTRY, see /log)"},
     {"clone", "", "duplicate this conversation at its current point"},
-    {"compact", "[FOCUS]", "summarize the history before the next message"},
+    {"compact", "[FOCUS]", "summarize the history now"},
     {"copy", "", "copy the last reply"},
     {"export", "[FILE.html | DIR]", "write this conversation as a web page (or Pi session files into DIR)"},
     {"import", "FILE", "import a Pi session file as a conversation"},
@@ -3643,7 +3753,7 @@ static void command(app *a, char *line) {
         if (a->conversation[0] && !a->working) {
             hook_end(a, "clear");
         }
-        a->conversation[0] = a->name[0] = '\0';
+        a->conversation[0] = a->name[0] = a->unfinished[0] = '\0';
         a->in = a->out = a->context = 0;
         a->cost = 0;
         notice(a, DIM, "\xe2\x94\x80 new conversation \xe2\x94\x80");
@@ -3758,7 +3868,9 @@ static void command(app *a, char *line) {
     } else if (strcmp(line, "/logout") == 0) {
         logout(a, arg);
     } else if (!a->conversation[0]) {
-        if (strcmp(line, "/name") == 0 || strcmp(line, "/fork") == 0 || strcmp(line, "/compact") == 0 ||
+        if (strcmp(line, "/compact") == 0) {
+            compact_start(a, arg); /* Pi's "Nothing to compact (session too small)" */
+        } else if (strcmp(line, "/name") == 0 || strcmp(line, "/fork") == 0 ||
             strcmp(line, "/session") == 0 || strcmp(line, "/clone") == 0 || strcmp(line, "/export") == 0 ||
             strcmp(line, "/tree") == 0 || strcmp(line, "/share") == 0) {
             notice(a, RED, "%s needs a conversation: send a message first", line);
@@ -3786,10 +3898,7 @@ static void command(app *a, char *line) {
             a->name[0] = '\0';
         }
     } else if (strcmp(line, "/compact") == 0) {
-        const char *args[] = {"compact", a->conversation, *arg ? arg : NULL, NULL};
-        if (run_sync(a, args, &out) == 0) {
-            notice(a, DIM, "the history is summarized before the next message");
-        }
+        compact_start(a, arg);
     } else if (strcmp(line, "/export") == 0) {
         size_t n = strlen(arg);
         if (strcmp(arg, "-") == 0) {
@@ -4182,6 +4291,15 @@ static void on_key(app *a, tui_key *k) {
         a->esc_at = 0;
     }
     if (menu_key(a, k) || scroll_key(a, k)) {
+        return;
+    }
+    if (a->unfinished[0] && !a->working && !a->bash.running && tui_editor_empty(a->ed) &&
+        (k->kind == TUI_KEY_ENTER || k->kind == TUI_KEY_ESC)) {
+        if (k->kind == TUI_KEY_ENTER) {
+            resume_unfinished(a);
+        } else {
+            (void)drop_unfinished(a);
+        }
         return;
     }
     if (k->kind == TUI_KEY_CTRL_HOME || k->kind == TUI_KEY_CTRL_END) { /* regular mode: Home and End, as before */

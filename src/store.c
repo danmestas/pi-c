@@ -28,7 +28,11 @@ static const char schema_sql[] =
      * the benchmark arm it ran under (pic --trial), NULL when unset. */
     "  stop_reason TEXT,"
     "  trial TEXT,"
-    "  max_requests INTEGER);"
+    "  max_requests INTEGER,"
+    /* The model ("provider/id") and thinking level it was admitted with,
+     * which it finishes with whoever runs it; NULL: the runner's. */
+    "  model TEXT,"
+    "  thinking TEXT);"
     /* A conversation: a path through the tree of entries, ending at its head.
      * Its opening system prompt and tools are frozen at its first request;
      * instructions_hash fingerprints the project instructions it last saw. */
@@ -519,6 +523,16 @@ static int migrate_from_12(pic_store *s) {
            "UPDATE pic_meta SET value='13' WHERE key='schema_version'");
 }
 
+/* Version 13 did not keep the model a request was admitted with. */
+static int migrate_from_13(pic_store *s) {
+    if (!has_column(s, "pic_submission", "model") &&
+        pic_exec(s, "ALTER TABLE pic_submission ADD COLUMN model TEXT;"
+                    "ALTER TABLE pic_submission ADD COLUMN thinking TEXT") != 0) {
+        return -1;
+    }
+    return pic_exec(s, "UPDATE pic_meta SET value='14' WHERE key='schema_version'");
+}
+
 /* Steps an older journal up to the current version, one version at a time. */
 static int migrate(pic_store *s) {
     for (;;) {
@@ -552,6 +566,8 @@ static int migrate(pic_store *s) {
             rc = migrate_from_11(s);
         } else if (strcmp(version, "12") == 0) {
             rc = migrate_from_12(s);
+        } else if (strcmp(version, "13") == 0) {
+            rc = migrate_from_13(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }

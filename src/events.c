@@ -238,7 +238,8 @@ void pic_ev_message_end(pic_store *s, const char *neutral, const char *stop_reas
     e->msg_open = 0;
 }
 
-void pic_ev_message_error(pic_store *s, const char *error, int attempt, int max_attempts, int will_retry) {
+static void message_failed(pic_store *s, const char *stop, const char *error, int attempt, int max_attempts,
+                           int will_retry) {
     pic_events *e = s->events;
     if (!e) {
         return;
@@ -246,9 +247,9 @@ void pic_ev_message_error(pic_store *s, const char *error, int attempt, int max_
     settle(e);
     if (e->json) {
         message_start(e);
-        fputs("{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[],\"stopReason\":\"error\","
-              "\"errorMessage\":",
-              e->out);
+        fprintf(e->out, "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[],\"stopReason\":\"%s\","
+                        "\"errorMessage\":",
+                stop);
         js(e->out, error);
         fputs("}}", e->out);
         line_end(e);
@@ -266,6 +267,12 @@ void pic_ev_message_error(pic_store *s, const char *error, int attempt, int max_
     }
     e->msg_open = 0;
 }
+
+void pic_ev_message_error(pic_store *s, const char *error, int attempt, int max_attempts, int will_retry) {
+    message_failed(s, "error", error, attempt, max_attempts, will_retry);
+}
+
+void pic_ev_message_aborted(pic_store *s) { message_failed(s, "aborted", "interrupted", 0, 0, 0); }
 
 void pic_ev_tool_start(pic_store *s, const char *call_id, const char *tool, const char *args_json,
                        const char *summary) {
