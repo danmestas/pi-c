@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-21
 
+- A long CHANGELOG no longer stops pic from building (/changelog's text is compiled in chunks), and the parallel tools test no longer fails on a busy machine.
 - The slash menu scrolls and counts "(selected/total)" as Pi's does; /resume shows forks under their parent conversation; an edit's diff in the transcript carries line numbers.
 - `pic -p` now honours `-c`/`--continue` (the latest conversation) and `--session ID`, as Pi's print mode does; an unknown ID is an error instead of a new conversation.
 - `pic help` lists the topics of pic's manual and reference, and `pic help TOPIC` prints one; `/help TOPIC` shows it in the terminal interface. The manual is compiled in, so it matches the binary you run.
