@@ -245,7 +245,7 @@ typedef struct {
  * seconds and is worth waiting for. */
 #define STOP_GRACE_MS 10000
 
-enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME };
+enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK };
 
 static volatile sig_atomic_t resized;
 static volatile pid_t child_pid; /* the running request, for on_stop */
@@ -2672,6 +2672,95 @@ static void tree_go(app *a, int summarize, const char *instructions) {
     free(out);
 }
 
+/* /fork with no argument: Pi's "Fork from Message" (user-message-selector.ts):
+ * the earlier user messages, oldest first, the newest selected, two lines
+ * each. Each row's id is the entry before that message ("0": none) and the
+ * message's text, which goes back into the editor after the fork. */
+static void fork_open(app *a) {
+    const char *args[] = {"log", "--json", a->conversation, NULL};
+    char *out = NULL, prev[32] = "0";
+    if (run_sync(a, args, &out) != 0 || !out) {
+        free(out);
+        return;
+    }
+    ov_open(a, OV_FORK, "Fork from Message  (up/down \xc2\xb7 enter: fork \xc2\xb7 esc)",
+            "Select a user message to copy the active path up to that point into a new session");
+    for (char *line = out, *nl; *line; line = nl ? nl + 1 : line + strlen(line)) {
+        char *kind, *seq, *text, *cmd;
+        nl = strchr(line, '\n');
+        if (nl) {
+            *nl = '\0';
+        }
+        kind = jget(a, line, "$.kind");
+        seq = jget(a, line, "$.seq");
+        text = jget(a, line, "$.text");
+        cmd = jget(a, line, "$.bash.command");
+        if (kind && strcmp(kind, "user") == 0 && !cmd && text) {
+            size_t n = strlen(text), plen = strlen(prev);
+            char *row = malloc(plen + n + 2), *one = strdup(text);
+            if (row && one) {
+                for (char *c = one; *c; c++) {
+                    *c = *c == '\n' ? ' ' : *c;
+                }
+                (void)snprintf(row, plen + n + 2, "%s %s", prev, text);
+                ov_add(a, one, row, 0);
+            }
+            free(row);
+            free(one);
+        }
+        if (seq) {
+            (void)snprintf(prev, sizeof prev, "%s", seq);
+        }
+        free(kind);
+        free(seq);
+        free(text);
+        free(cmd);
+        if (!nl) {
+            break;
+        }
+    }
+    free(out);
+    if (!a->ov_n) {
+        ov_free(a);
+        notice(a, DIM, "No messages to fork from");
+        return;
+    }
+    ov_refilter(a);
+    a->ov_sel = (int)a->ov_m - 1;
+}
+
+/* Enter in the picker: a new conversation with the path before that message
+ * (none: an empty one), its text in the editor (Pi: runtimeHost.fork). */
+static void fork_go(app *a) {
+    char *row = strdup(a->ov_id[a->ov_order[a->ov_sel]]), *text, *out = NULL;
+    if (!row) {
+        return;
+    }
+    ov_free(a);
+    text = strchr(row, ' ');
+    *text++ = '\0';
+    if (strcmp(row, "0") == 0) {
+        if (!a->working) {
+            hook_end(a, "other");
+        }
+        a->conversation[0] = a->name[0] = '\0';
+        notice(a, DIM, "\xe2\x94\x80 forked: a new conversation \xe2\x94\x80");
+    } else {
+        const char *args[] = {"fork", a->conversation, "--at", row, NULL};
+        if (run_sync(a, args, &out) != 0 || !out) {
+            free(out);
+            free(row);
+            return;
+        }
+        out[strcspn(out, "\n")] = '\0';
+        notice(a, DIM, "\xe2\x94\x80 forked: now in %s \xe2\x94\x80", out);
+        resume(a, out);
+        free(out);
+    }
+    tui_editor_set(a->ed, text);
+    free(row);
+}
+
 /* Enter on a request: Pi asks whether to summarize the branch left behind
  * (unless branchSummary.skipPrompt), then continues from there. */
 static void tree_enter(app *a) {
@@ -2831,6 +2920,10 @@ static void ov_enter(app *a) {
     if (row < 0) {
         return;
     }
+    if (a->ov == OV_FORK) {
+        fork_go(a);
+        return;
+    }
     (void)snprintf(id, sizeof id, "%s", a->ov_id[row]);
     switch (a->ov) {
     case OV_SETTINGS:
@@ -2923,6 +3016,10 @@ static void overlay_lines(app *a, tui_lines *tail) {
                                                                          : "";
         (void)snprintf(line, sizeof line, "%s %s%s", sel ? "\xe2\x86\x92" : " ", mark, a->ov_label[i]);
         add_fit(tail, sel ? CYAN : "", line, a->cols);
+        if (a->ov == OV_FORK) {
+            (void)snprintf(line, sizeof line, "  Message %d of %d", i + 1, a->ov_n);
+            add_fit(tail, DIM, line, a->cols);
+        }
     }
     if (a->ov_m == 0) {
         add_fit(tail, DIM, a->ov_n ? "  nothing matches" : "  nothing to show", a->cols);
@@ -3059,14 +3156,14 @@ static const struct {
     {"resume", "[ID]", "resume another conversation"},
     {"name", "NAME", "name this conversation"},
     {"session", "", "show this conversation's info and stats"},
-    {"fork", "[ENTRY]", "branch this conversation (from ENTRY, see /log)"},
+    {"fork", "[ENTRY]", "pick an earlier message to branch from (or give an ENTRY, see /log)"},
     {"clone", "", "duplicate this conversation at its current point"},
     {"compact", "[FOCUS]", "summarize the history before the next message"},
     {"copy", "", "copy the last reply"},
     {"export", "[FILE.html | DIR]", "write this conversation as a web page (or Pi session files into DIR)"},
     {"import", "FILE", "import a Pi session file as a conversation"},
     {"share", "", "share this conversation as a secret gist"},
-    {"reload", "", "reload project instructions, the model catalog, keybindings and themes"},
+    {"reload", "", "reload project instructions, skills, prompt templates, the model catalog, keybindings and themes"},
     {"trust", "[yes|no]", "save the workspace trust decision"},
     {"changelog", "", "show what changed"},
     {"bug", "TEXT", "record a bug report (kept locally, sent nowhere)"},
@@ -3512,6 +3609,11 @@ static void logout(app *a, const char *arg) {
     }
 }
 
+/* CHANGELOG.md, compiled in (src/changelog.inc, made by the Makefile). */
+static const char changelog_text[] =
+#include "changelog.inc"
+    ;
+
 static void command(app *a, char *line) {
     char *arg = line + strcspn(line, " \t");
     char *out = NULL;
@@ -3611,9 +3713,9 @@ static void command(app *a, char *line) {
         load_templates(a);
         keys_load(a);
         themes_load(a);
-        notice(a, DIM, "reloaded: %s; %zu prompt templates; %d models with a key; keybindings; %zu themes%s",
+        notice(a, DIM, "reloaded: %s; %zu prompt templates; %zu skills; %d models with a key; keybindings; %zu themes%s",
                ins && *ins ? "project instructions found (every request reads them afresh)" : "no project instructions (AGENTS.md, CLAUDE.md)",
-               a->tpl.n, a->nmodels, a->themes.n, refresh_catalog(a) ? " (the catalog is refreshing in the background)" : "");
+               a->tpl.n, a->skl.n, a->nmodels, a->themes.n, refresh_catalog(a) ? " (the catalog is refreshing in the background)" : "");
         warn_flush(a);
         free(ins);
         free(def);
@@ -3640,7 +3742,9 @@ static void command(app *a, char *line) {
             }
         }
     } else if (strcmp(line, "/changelog") == 0) {
-        notice(a, DIM, "no changelog yet: pic does not ship one");
+        const char *top = strstr(changelog_text, "## ");
+        notice(a, BOLD, "What's New");
+        commit_text(a, DIM, top ? top : "No changelog entries found.");
     } else if (strcmp(line, "/bug") == 0) {
         char real[PATH_MAX];
         long long id = *arg ? pic_bug_add(trust_path(a, real), a->conversation, a->model, arg) : -1;
@@ -3669,6 +3773,8 @@ static void command(app *a, char *line) {
             (void)snprintf(a->name, sizeof a->name, "%s", arg);
             notice(a, DIM, "named %s", arg);
         }
+    } else if (strcmp(line, "/fork") == 0 && !*arg) {
+        fork_open(a);
     } else if (strcmp(line, "/fork") == 0 || strcmp(line, "/clone") == 0) {
         int at = strcmp(line, "/fork") == 0 && *arg;
         const char *args[] = {"fork", a->conversation, at ? "--at" : NULL, at ? arg : NULL, NULL};
