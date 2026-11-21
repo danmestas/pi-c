@@ -42,7 +42,6 @@ expect Hello, "world"
 expect ↑25 ↓12
 send write it\r
 expect ✓ write t.txt
-expect Successfully wrote to t.txt
 expect >
 send /name main\r
 expect named main
@@ -157,11 +156,11 @@ expect high
 send \e[B
 wait 100
 send \r
-expect Pi session files           on
+expect Pi session files           true
 send \e[B
 wait 100
 send \r
-expect Hide thinking              on
+expect Hide thinking              true
 send \e[B\e[B\e[B\e[B\e[B\e[B
 wait 100
 send \r
@@ -1278,12 +1277,20 @@ drive7 changelog <<'EOF2'
 expect pic fake/m
 send /changelog\r
 expect What's New
-expect ## 2026-11-20
+wait 300
 send \x04\x04
 EOF2
+# Pi's order: oldest first, the newest last, next to the editor; rendered as
+# markdown (no "## " or backticks left)
 newest=$(grep -m1 '^## ' "$(dirname "$0")/../../CHANGELOG.md" | sed 's/^## //')
-perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/changelog.tx" | grep -qF "## $newest" || fail "changelog: the newest entry ($newest) is not shown"
-printf 'PASS: /changelog shows the newest entries\n'
+oldest=$(grep '^## ' "$(dirname "$0")/../../CHANGELOG.md" | tail -1 | sed 's/^## //')
+perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/changelog.tx" > "$T/changelog.txt"
+n=$(grep -n "$newest" "$T/changelog.txt" | tail -1 | cut -d: -f1)
+o=$(grep -n "$oldest" "$T/changelog.txt" | tail -1 | cut -d: -f1)
+[ -n "$n" ] && [ -n "$o" ] && [ "$o" -lt "$n" ] || fail "changelog: the newest entry ($newest, line $n) is not after the oldest ($oldest, line $o)"
+grep -q '^## ' "$T/changelog.txt" && fail "changelog: raw markdown headings"
+grep -q '`/fork`' "$T/changelog.txt" && fail "changelog: raw backticks"
+printf 'PASS: /changelog shows the entries as Pi does, newest last, as markdown\n'
 
 (
     n=0
@@ -1315,3 +1322,211 @@ EOF2
 wait "$rpid" 2>/dev/null || :
 perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/reload.tx" | grep -c 'A freshly reloaded skill' | grep -qx 1 || fail "reload: the new skill showed before /reload"
 printf 'PASS: /reload picks up a new skill\n'
+
+# ---- field-test regressions ------------------------------------------------
+mkdir -p "$T/log8" "$T/ws8"
+# 1 a line exactly 120 columns wide; 2-3 a long bash output, then text; 4
+# thinking; 5-6 bash again; 7 thinking then a long answer, slowly; 8 thinking,
+# then nothing; 9-10 thinking, a tool call, then text (to resume)
+"$SERVER" "$T/port8" "$T/log8" 300 "sse:$V/wide.sse" "sse:$V/bash.sse" "sse:$V/done.sse" "sse:$V/thinking_text.sse" \
+    "sse:$V/bash.sse" "sse:$V/done.sse" "slow:$V/thinking_long.sse:15" "hang:$V/thinking_long.sse:902" \
+    "sse:$S/thinking_tool.sse" "sse:$S/text.sse" &
+spid8=$!
+trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$spid6" "$spid8" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
+i=0
+while [ ! -s "$T/port8" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 8"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"r","contextWindow":200000,"reasoning":true}]}}}' \
+    "$(cat "$T/port8")" > "$T/models8.json"
+export PIC_MODELS_FILE="$T/models8.json"
+SCREEN="$(dirname "$0")/screen.pl"
+drive8() { # NAME COLS [pic args]: the eighth journal, fullscreen unless told otherwise
+    name=$1
+    cols=$2
+    shift 2
+    "$DRIVE" "$T/$name.tx" "$cols" 30 "$PIC" --db "$T/j8" --workspace "$T/ws8" --model fake/m "$@" ||
+        fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
+}
+
+# Fullscreen draws a line as wide as the terminal whole: its last character,
+# and the footer's, are not erased.
+drive8 fullwidth 120 <<'EOF2'
+expect pic fake/m
+send hi\r
+expect next line
+wait 300
+send \x04\x04
+expect pic: conversation
+EOF2
+perl "$SCREEN" --alt 120 30 < "$T/fullwidth.tx" > "$T/fullwidth.scr"
+grep -q 'word lastZ$' "$T/fullwidth.scr" || fail "fullwidth: the last column was lost: $(grep 'word last' "$T/fullwidth.scr")"
+grep -q ' fake/m$' "$T/fullwidth.scr" || fail "fullwidth: the footer lost its last column: $(tail -1 "$T/fullwidth.scr")"
+printf 'PASS: fullscreen keeps the last column of a full-width line and of the footer\n'
+
+# /hotkeys lists every group, not the first kilobyte of them.
+drive8 hotkeys 120 --tui-mode regular <<'EOF2'
+expect pic fake/m
+send /hotkeys\r
+expect Other:
+expect Ctrl+F searches it
+expect Rebind any action
+send \x04\x04
+EOF2
+printf 'PASS: /hotkeys shows every group\n'
+
+# Ctrl+O draws the tool blocks already shown again, expanded (Pi re-renders
+# them all), and Ctrl+T the thinking blocks, hidden.
+drive8 ctrlo 80 <<'EOF2'
+expect pic fake/m
+send list\r
+expect 7 earlier lines, ctrl+o to expand
+expect All done.
+wait 300
+send \x0f
+expect tools expanded
+wait 300
+send \x04\x04
+expect pic: conversation
+EOF2
+perl "$SCREEN" --alt 80 30 < "$T/ctrlo.tx" > "$T/ctrlo.scr"
+grep -q '^  101$' "$T/ctrlo.scr" || fail "ctrl+o: the block shown was not expanded: $(cat "$T/ctrlo.scr")"
+grep -q 'ctrl+o to expand' "$T/ctrlo.scr" && fail "ctrl+o: a collapsed hint is still shown: $(cat "$T/ctrlo.scr")"
+# Pi's spacer: a blank line above each tool block
+grep -B1 '^✓ \$ seq 101 112' "$T/ctrlo.scr" | head -1 | grep -q '^$' || fail "ctrl+o: no blank line above the tool block: $(cat "$T/ctrlo.scr")"
+drive8 ctrlt 80 <<'EOF2'
+expect pic fake/m
+send ponder\r
+expect Done thinking.
+wait 300
+send \x14
+expect thinking blocks: hidden
+wait 300
+send \x04\x04
+expect pic: conversation
+EOF2
+"$PIC" --db "$T/j8" --workspace "$T/ws8" settings --unset hideThinking
+perl "$SCREEN" --alt 80 30 < "$T/ctrlt.tx" > "$T/ctrlt.scr"
+grep -q 'pondering the answer carefully' "$T/ctrlt.scr" && fail "ctrl+t: the thinking shown was not hidden: $(cat "$T/ctrlt.scr")"
+grep -q 'Thinking\.\.\.' "$T/ctrlt.scr" || fail "ctrl+t: no Thinking... label: $(cat "$T/ctrlt.scr")"
+printf 'PASS: fullscreen Ctrl+O and Ctrl+T draw the blocks already shown again\n'
+
+# Regular mode: Ctrl+O redraws the whole transcript (Pi's full redraw, with
+# the scrollback cleared).
+drive8 ctrlo-reg 80 --tui-mode regular <<'EOF2'
+expect pic fake/m
+send list\r
+expect 7 earlier lines, ctrl+o to expand
+expect All done.
+wait 300
+send \x0f
+expect tools expanded
+wait 300
+send \x04\x04
+expect pic: conversation
+EOF2
+grep -aqF "$(printf '\033[3J')" "$T/ctrlo-reg.tx" || fail "ctrl+o regular: the transcript was not redrawn"
+perl -0777 -ne 'print substr($_, rindex($_, "\e[3J"))' "$T/ctrlo-reg.tx" | perl "$SCREEN" 80 30 > "$T/ctrlo-reg.scr"
+grep -q '^  101$' "$T/ctrlo-reg.scr" || fail "ctrl+o regular: not expanded: $(cat "$T/ctrlo-reg.scr")"
+grep -q 'ctrl+o to expand' "$T/ctrlo-reg.scr" && fail "ctrl+o regular: still collapsed: $(cat "$T/ctrlo-reg.scr")"
+printf 'PASS: regular Ctrl+O redraws the transcript with the blocks expanded\n'
+
+# Thinking goes above the answer it precedes, also when the answer is long
+# enough to be committed while it streams.
+drive8 order 80 <<'EOF2'
+expect pic fake/m
+send think long\r
+expect Para 40
+wait 500
+send \x04\x04
+expect pic: conversation
+EOF2
+after_leave "$T/order.tx" > "$T/order.out"
+t=$(grep -n 'think one is about the plan' "$T/order.out" | head -1 | cut -d: -f1)
+p=$(grep -n 'Para 01' "$T/order.out" | head -1 | cut -d: -f1)
+[ -n "$t" ] && [ -n "$p" ] && [ "$t" -lt "$p" ] || fail "order: thinking (line $t) is not above the answer (line $p): $(cat "$T/order.out")"
+[ "$(grep -c 'think one is about the plan' "$T/order.out")" = 1 ] || fail "order: the thinking was committed twice"
+printf 'PASS: thinking is committed above a long streamed answer\n'
+
+# Thinking streams as a growing block, as Pi draws it, not one line at a time.
+drive8 ticker 80 <<'EOF2'
+expect pic fake/m
+send think more\r
+expect think three decides
+wait 500
+send \x03
+wait 100
+send \x03
+expect pic: conversation
+EOF2
+# the screen as the frame that first drew the last thought left it
+perl -0777 -ne '$i = index($_, "think three decides"); $j = index($_, "\e[?2026l", $i); print substr($_, 0, $j)' \
+    "$T/ticker.tx" | perl "$SCREEN" --alt 80 30 > "$T/ticker.scr"
+grep -q 'think one is about the plan' "$T/ticker.scr" && grep -q 'think three decides' "$T/ticker.scr" ||
+    fail "ticker: the thinking so far is not all shown: $(cat "$T/ticker.scr")"
+printf 'PASS: thinking streams as a growing block\n'
+
+# A continued conversation is drawn as it looked live: thinking, the tool
+# block with its mark and title, and the footer's totals from the journal.
+"$DRIVE" "$T/resume-src.tx" 80 30 "$PIC" --tui-mode regular --db "$T/j9" --workspace "$T/ws8" --model fake/r <<'EOF2' ||
+expect pic fake/r
+send write it\r
+expect Hello, "world"
+expect ↑55 ↓32
+wait 300
+send \x04\x04
+EOF2
+    fail "resume-src: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/resume-src.tx" | grep -v '^\s*$' | tail -8)"
+"$DRIVE" "$T/resume-full.tx" 80 30 "$PIC" --tui-mode regular --db "$T/j9" --workspace "$T/ws8" --model fake/r tui -c <<'EOF2' ||
+expect continuing
+expect ↑55 ↓32
+wait 300
+send \x04\x04
+EOF2
+    fail "resume-full: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/resume-full.tx" | grep -v '^\s*$' | tail -8)"
+perl "$SCREEN" 80 30 < "$T/resume-full.tx" > "$T/resume-full.scr"
+grep -q '^Write it\.$' "$T/resume-full.scr" && grep -q '^✓ write t.txt (1 line, 1B)$' "$T/resume-full.scr" &&
+    grep -q '^  x$' "$T/resume-full.scr" || fail "resume-full: $(cat "$T/resume-full.scr")"
+grep -q 'write: Successfully' "$T/resume-full.scr" && fail "resume-full: a tool shown as a one-liner"
+printf 'PASS: a continued conversation is drawn with its thinking, tool blocks and token totals\n'
+
+# /export with no path writes next to the workspace, as Pi writes into its
+# working directory, not into the directory pic was started from; the notice
+# names the file in full.
+mkdir -p "$T/elsewhere"
+(cd "$T/elsewhere" && drive8 export 250 --tui-mode regular tui -c <<'EOF2'
+expect continuing
+send /export\r
+expect as one self-contained web page
+send \x04\x04
+EOF2
+)
+ls "$T/ws8"/pic-session-*.html > /dev/null 2>&1 || fail "export: no page in the workspace"
+ls "$T/elsewhere"/pic-session-*.html > /dev/null 2>&1 && fail "export: the page went to the launch directory"
+perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/export.tx" | grep -q 'written to /.*ws8/pic-session-' || fail "export: the notice does not name the full path"
+printf 'PASS: /export with no path writes into the workspace and names the file in full\n'
+
+# A long workspace path gives way from the left in the header and the footer:
+# the header does not wrap, and the footer keeps the directory and the name.
+drive8 narrow 60 --tui-mode regular <<'EOF2'
+expect /help for all keys and commands
+expect ws8 • new conversation
+send \x04\x04
+EOF2
+printf 'PASS: long paths are shortened on the left in the header and footer\n'
+
+# /settings: Esc in the theme picker goes back one level, to the settings
+# list (Pi's nested menus); booleans read true or false, as Pi's do.
+drive8 themeesc 120 --tui-mode regular <<'EOF2'
+expect pic fake/m
+send /settings\r
+expect Hide thinking              false
+send \e[A
+wait 100
+send \r
+expect Theme  (up/down: preview
+send \e
+expect Settings  (up/down
+send \e
+wait 300
+send \x04\x04
+EOF2
+printf 'PASS: Esc in the theme picker returns to /settings; booleans read true/false\n'

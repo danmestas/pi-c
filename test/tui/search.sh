@@ -199,3 +199,32 @@ send \x15
 send \x04\x04
 EOF
 printf 'PASS: Ctrl+D exits on a second press within 800 ms, not after a pause or another key\n'
+
+# ---- Ctrl+F: search in fullscreen, cursor right in regular mode -------------
+# Mac Terminal sends no Ctrl+Shift+F, so Ctrl+F (Pi's Windows key) opens the
+# search too; in regular mode it stays the editor's cursor right.
+srv=long
+drive ctrlf 14 fullscreen <<'EOF'
+expect pic fake/m
+send \x06
+expect ind in transcript
+send \e
+send \x04\x04
+EOF
+printf 'PASS: Ctrl+F opens the fullscreen transcript search\n'
+srv=text
+base=$(reqs)
+drive ctrlf-reg 24 regular <<'EOF'
+expect pic fake/m
+send ab
+send \x01
+send \x06
+send X
+expect aXb
+send \r
+expect Hello, "world"
+send \x04\x04
+expect pic: conversation
+EOF
+[ "$(last $((base + 1)))" = 'aXb' ] || fail "ctrl+f regular: not cursor right: $(last $((base + 1)))"
+printf 'PASS: Ctrl+F is cursor right in regular mode\n'

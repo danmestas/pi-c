@@ -2895,7 +2895,8 @@ int pic_sessions_json(pic_store *s, FILE *out) {
 }
 
 /* pic log --json: the conversation's path, one object per entry, for a
- * client to show a resumed conversation. Thinking is left out. */
+ * client to show a resumed conversation: a reply's content blocks in order
+ * (thinking, text, tool calls) and the usage of the request that made it. */
 int pic_session_log_json(pic_store *s, const char *session, FILE *out) {
     sqlite3_stmt *q = NULL;
     char id[64];
@@ -2923,6 +2924,9 @@ int pic_session_log_json(pic_store *s, const char *session, FILE *out) {
             "  'tool', f.tool, 'callId', f.call_id,"
             "  'isError', CASE WHEN f.id IS NOT NULL THEN json(iif(f.is_error,'true','false')) END,"
             "  'tokensBefore', e.tokens_before,"
+            "  'content', CASE WHEN e.kind IN ('assistant','answer') AND json_valid(e.body) THEN json(e.body) END,"
+            "  'usage', json((SELECT g.usage FROM pic_generation g WHERE g.entry_seq = e.seq AND g.state = 'done'"
+            "    AND json_valid(g.usage) ORDER BY g.id DESC LIMIT 1)),"
             "  'bash', CASE WHEN b.entry_seq IS NOT NULL THEN json_object('command', b.command, 'output', b.output,"
             "    'exitCode', b.exit_code, 'cancelled', json(iif(b.cancelled,'true','false')),"
             "    'truncated', json(iif(b.truncated,'true','false')), 'excludeFromContext', json(iif(b.exclude,'true','false'))) END))"
