@@ -12,3 +12,5 @@ leak-*
 timeout-*
 oom-*
 .pic/
+src/changelog.inc
+src/changelog.inc.tmp

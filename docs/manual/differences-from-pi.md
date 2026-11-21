@@ -1,0 +1,33 @@
+# Differences from Pi
+
+pic does what Pi does. Where it does something differently, it is listed here.
+
+## Sessions and state
+
+- A session is a conversation in the journal, not a file; `pic export --pi` writes Pi session lines
+  when you need them.
+- pic has no extensions and no subscription login.
+
+## RPC mode
+
+Where pic differs: a session is a conversation in the journal, so `sessionFile` is left out,
+`switch_session` takes a conversation id (or a file `pic export --pi` wrote) as `sessionPath`, and
+`get_entries` and `get_tree` cover the conversation's own path; a model or thinking change applies
+from the next request; `set_auto_retry` is saved as Pi's `retry.enabled`, which only RPC mode reads.
+pic has no extensions or subscription login, so `extension_ui_response`, `login` and `logout` are
+answered with an error that says so.
+
+## The terminal interface
+
+- Some default keys are Claude Code's rather than Pi's; [the key reference](../reference/keys.md)
+  lists them with the reasons.
+- pic warns about a key two actions claim; Pi detects the conflict but shows no message.
+- Transcript search edits the query at its end only, its arrows are not clickable, and case folding
+  covers ASCII, Latin, Greek and Cyrillic ([the terminal
+  interface](tui.md#transcript-search-fullscreen)).
+- pic does not generate Pi's terminal-palette `system` theme ([themes](themes.md)).
+
+## Benchmarks
+
+- Trial labels have no place on a message in Pi's session format, so the Pi export leaves them out
+  ([benchmarks](benchmarks.md)).

@@ -1,11 +1,13 @@
 # pic implementation plan
 
+Status: in force.
+
 Replaces the earlier 11-stage plan (preserved in history at check-in `11f47eadde20`), which assumed an embedded context core and front-loaded qualification work. Decisions in force:
 
 - The harness owns its own libfossil-hosted SQLite database (`pic_*` tables). ctx is optional and later receives finished turns through `pic export` and a `ctx ingest` command added upstream in ctx. Nothing in the harness waits on ctx.
 - C core and tests; Make/POSIX shell orchestration; Python frozen at its current helpers.
 - Dependencies: vendored libfossil + SQLite, zlib and BearSSL only, each pinned file by file (`vendor/*/SHA256SUMS`). The binary links only libc, libm and pthread. No libcurl, no system TLS, no iconv, no `-ldl`.
-- Credentials: API keys and provider-sanctioned OAuth only, never subscription tokens; a separate credential project after stage 2 (`docs/credential-project.md`).
+- Credentials: API keys and provider-sanctioned OAuth only, never subscription tokens; a separate credential project after stage 2 (`docs/design/credential-project.md`).
 - No-OS stays possible (2026-11-20): running without an operating system is one optional build path, not a constraint on every design. Keep it reachable: prefer the existing `pic_platform` and `pic_executor` seams when new code touches the OS and doing so is cheap, and keep host-only code (processes, sockets, the terminal) in a few clearly marked places a no-OS build could leave out. Don't refactor working code for it ahead of that build.
 - Every stage ends in a command you can run and a test that crashes it. Qualification extras (MC/DC, Fil-C, PGO, contract registry, remote lifecycle) come back only when a stage needs them.
 - Providers (2026-11-18): any model, not one vendor. Required: Anthropic, OpenAI, OpenRouter, and any OpenAI-compatible server (local or hosted); Gemini optional. Everything above the adapters (journal, tools, sessions, compaction) is provider-neutral; provider quirks stay inside their adapter.

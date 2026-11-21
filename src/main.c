@@ -335,6 +335,7 @@ static void print_usage(FILE *out) {
           "           events on stdout; the journal is held only while a command, request, compaction or bash runs\n"
           "       pic [options] settings [KEY [VALUE] | --unset KEY]   settings kept in ~/.pic/pic.sqlite\n"
           "           cacheRetention: short (default), long (1 hour; OpenAI 24h) or none, as Pi's (PI_CACHE_RETENTION=long too)\n"
+          "           toolExecution: parallel (default: a reply's tool calls run at once) or sequential, as Pi's\n"
           "       pic projects   the projects kept in ~/.pic/pic.sqlite: name, kind, state, remote\n"
           "       pic login PROVIDER   store PROVIDER's API key (typed with echo off, or piped on stdin) in ~/.pic/pic.sqlite,\n"
           "           sealed with ChaCha20-Poly1305 under a key from a passphrase (asked once per process, when a stored key\n"

@@ -73,5 +73,5 @@ The benchmark fixture has its own deadline. The local bounded-command helper cle
 
 - Maintain the local regression gates and the [end-to-end/nightly conformance catalog](e2e-conformance.md) as implementation grows. The 24 E2E families are proposed and NOT RUN; no nightly job or Node reference environment is enabled.
 - Extend the basic remote lifecycle to the fuller startup/collection/storage-fault matrix when needed; real host reboot is not qualified.
-- Review the [context API proposal](context-api-proposal.md). The isolated transaction proof passed, but public API extraction and schema/privacy/compatibility decisions remain pending before production changes.
+- Review the [context API proposal](../../design/context-api-proposal.md). The isolated transaction proof passed, but public API extraction and schema/privacy/compatibility decisions remain pending before production changes.
 - Introduce representative product workloads and absolute SLOs after the first correct runtime slice; no product performance claim today.

@@ -6,6 +6,7 @@
 #include "tui/render.h"
 #include "tui/term.h"
 #include "tui/theme.h"
+#include "tui/transcript.h"
 #include "tui/themes.h"
 #include "tui/keymap.h"
 #include "tui/view.h"
@@ -1032,7 +1033,7 @@ static void test_view(void)
     pass("view: edit diff");
 
     {
-        tui_tool t = {"edit", "t.txt", "-x\n+y", "Successfully replaced 1 block(s) in t.txt.", TUI_TOOL_OK, 4200};
+        tui_tool t = {"edit", "t.txt", "-x\n+y", "Successfully replaced 1 block(s) in t.txt.", TUI_TOOL_OK, 4200, NULL};
         tui_tool_lines(&t, 0, 40, &l);
         plain_line_is("edit header", &l, 0, "\xe2\x9c\x93 edit t.txt");
         plain_line_is("diff removed", &l, 1, "  -x");
@@ -1044,7 +1045,7 @@ static void test_view(void)
         tui_lines_clear(&l);
     }
     {
-        tui_tool t = {"bash", "$ seq 1 12", NULL, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n", TUI_TOOL_OK, 300};
+        tui_tool t = {"bash", "$ seq 1 12", NULL, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n", TUI_TOOL_OK, 300, NULL};
         tui_tool_lines(&t, 0, 60, &l);
         plain_line_is("bash header", &l, 0, "\xe2\x9c\x93 $ seq 1 12");
         plain_line_is("bash hint", &l, 1, "  ... (7 earlier lines, ctrl+o to expand)");
@@ -1058,7 +1059,7 @@ static void test_view(void)
         tui_lines_clear(&l);
     }
     {
-        tui_tool t = {"read", "f.c", NULL, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n", TUI_TOOL_OK, -1};
+        tui_tool t = {"read", "f.c", NULL, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n", TUI_TOOL_OK, -1, NULL};
         tui_tool_lines(&t, 0, 60, &l);
         plain_line_is("read keeps the first lines", &l, 1, "  1");
         plain_line_is("read hint", &l, 11, "  ... (3 more lines, ctrl+o to expand)");
@@ -1066,14 +1067,37 @@ static void test_view(void)
         tui_lines_clear(&l);
     }
     {
-        tui_tool t = {"bash", "$ false", NULL, "boom", TUI_TOOL_ERROR, 10};
+        tui_tool t = {"bash", "$ false", NULL, "boom", TUI_TOOL_ERROR, 10, NULL};
         tui_tool_lines(&t, 0, 60, &l);
         plain_line_is("error header", &l, 0, "\xe2\x9c\x97 $ false");
         if (!strstr(l.lines[0], tui_fg(TUI_T_ERROR)) || !strstr(l.lines[1], tui_fg(TUI_T_ERROR)))
             fail("error colour", "%s | %s", l.lines[0], l.lines[1]);
-        tui_tool_lines(&(tui_tool){"bash", "$ sleep 5", NULL, NULL, TUI_TOOL_PENDING, 1200}, 0, 60, &l);
+        tui_tool_lines(&(tui_tool){"bash", "$ sleep 5", NULL, NULL, TUI_TOOL_PENDING, 1200, NULL}, 0, 60, &l);
         plain_line_is("pending header", &l, 3, "\xe2\x97\x8f $ sleep 5");
         plain_line_is("pending elapsed", &l, 4, "  Elapsed 1.2s");
+        tui_lines_clear(&l);
+    }
+    {
+        /* write shows the file it wrote, as Pi's write renderer does: the first
+         * 10 lines, then how many more of how many; the result only on error */
+        char content[200] = "";
+        for (int i = 1; i <= 12; i++)
+            snprintf(content + strlen(content), sizeof content - strlen(content), "w%d\n", i);
+        tui_tool w = {"write", "f.txt (12 lines, 36B)", NULL, "Successfully wrote to f.txt", TUI_TOOL_OK, -1, content};
+        tui_lines_clear(&l);
+        tui_tool_lines(&w, 0, 60, &l);
+        plain_line_is("write: first line", &l, 1, "  w1");
+        plain_line_is("write: tenth line", &l, 10, "  w10");
+        plain_line_is("write: hint", &l, 11, "  ... (2 more lines, 12 total, ctrl+o to expand)");
+        check_int("write: no result", (int)l.n, 12);
+        tui_lines_clear(&l);
+        tui_tool_lines(&w, 1, 60, &l);
+        plain_line_is("write expanded: last line", &l, 12, "  w12");
+        tui_lines_clear(&l);
+        w.state = TUI_TOOL_ERROR;
+        w.output = "permission denied";
+        tui_tool_lines(&w, 0, 60, &l);
+        plain_line_is("write error: the error", &l, 1, "  permission denied");
         tui_lines_clear(&l);
     }
     pass("view: tool blocks");
@@ -1121,12 +1145,29 @@ static void test_view(void)
                 fail("footer fits", "%zu columns: %s", tui_width(p, strlen(p)), p);
         }
     }
-    tui_footer_where("/home/u/proj", "/home/u", "main", "work", buf, sizeof buf);
+    tui_footer_where("/home/u/proj", "/home/u", "main", "work", 0, buf, sizeof buf);
     check_str("where", buf, "~/proj (main) \xe2\x80\xa2 work");
-    tui_footer_where("/srv/x", "/home/u", NULL, "", buf, sizeof buf);
+    tui_footer_where("/srv/x", "/home/u", NULL, "", 0, buf, sizeof buf);
     check_str("where without branch or name", buf, "/srv/x");
-    tui_footer_where("/home/user2", "/home/user", NULL, "", buf, sizeof buf);
+    tui_footer_where("/home/user2", "/home/user", NULL, "", 0, buf, sizeof buf);
     check_str("home is a whole path component", buf, "/home/user2");
+    /* a long path gives way from the left: the directory, branch and name stay */
+    tui_footer_where("/home/u/a/very/long/path/to/the/project", "/home/u", "main", "work", 30, buf, sizeof buf);
+    check_str("where: long path shortened on the left", buf, "\xe2\x80\xa6/to/the/project (main) \xe2\x80\xa2 work");
+    check_int("where fits", (int)tui_width(buf, strlen(buf)), 30);
+    tui_fit_path("/srv/abc/def", 8, buf, sizeof buf);
+    check_str("fit path", buf, "\xe2\x80\xa6" "abc/def");
+    tui_fit_path("/srv/x", 8, buf, sizeof buf);
+    check_str("fit path that fits", buf, "/srv/x");
+    {
+        /* the provider prefix goes before the model name is cut */
+        tui_footer f = {0, 0, 0, 0, 0, 200000, "openrouter/deepseek/deepseek-v4-pro", "xhigh", 0, 0};
+        char p[512];
+        tui_footer_stats(&f, 50, buf, sizeof buf);
+        plain(buf, p, sizeof p);
+        if (!strstr(p, "deepseek/deepseek-v4-pro \xe2\x80\xa2 xhigh") || strstr(p, "openrouter"))
+            fail("footer: provider dropped first", "%s", p);
+    }
     pass("view: footer");
 
     {
@@ -2198,7 +2239,7 @@ static void test_keys_fullscreen(void)
 
 /* ---- render: fullscreen --------------------------------------------- */
 
-#define ROW(n, s) "\x1b[" #n ";1H" s "\x1b[0m\x1b[K"
+#define ROW(n, s) "\x1b[" #n ";1H\x1b[2K" s "\x1b[0m"
 
 static char fs_got[65536];
 
@@ -2373,6 +2414,180 @@ static void test_render_fullscreen(void)
     close(rfd[0]);
     close(rfd[1]);
     pass("render: fullscreen viewport, dock, scrolling, selection, resize, exit output");
+}
+
+
+/* A row as wide as the screen keeps its last column: it is cleared before it
+ * is written, never erased after (the cursor stays on the last column). */
+static void test_render_fullwidth(void)
+{
+    const char *full[] = {"abcd"}, *dock[] = {"wxyz"};
+    const char *got;
+    if (pipe(rfd) != 0)
+        fail("render fullwidth", "pipe");
+    fcntl(rfd[0], F_SETFL, fcntl(rfd[0], F_GETFL) | O_NONBLOCK);
+    tui_render *r = tui_render_new(rfd[1]);
+    tui_render_commit(r, full, 1);
+    (void)fs_read();
+    tui_render_options(r, TUI_BAR_AUTO, 0);
+    (void)tui_render_fullscreen(r, 1, 4, 3);
+    (void)fs_read();
+    tui_render_draw_split(r, dock, 1, 0, -1, 0, 3);
+    got = fs_read();
+    fs_has("full-width row", got, ROW(1, "abcd"));
+    fs_has("full-width dock row", got, ROW(3, "wxyz"));
+    fs_lacks("no erase after a row", got, "\x1b[K");
+    (void)tui_render_finish(r);
+    tui_render_free(r);
+    tui_term_restore();
+    close(rfd[0]);
+    close(rfd[1]);
+    pass("render: fullscreen rows as wide as the screen keep their last column");
+}
+
+
+/* ---- transcript: committed items drawn again on Ctrl+O and Ctrl+T ---------- */
+
+/* The lines joined with "\n", escape sequences removed. */
+static char *plain_join(const tui_lines *l)
+{
+    size_t cap = 1, o = 0;
+    for (size_t i = 0; i < l->n; i++)
+        cap += strlen(l->lines[i]) + 1;
+    char *out = malloc(cap);
+    for (size_t i = 0; i < l->n; i++) {
+        for (const char *p = l->lines[i]; *p; p++) {
+            if (*p == 0x1b) {
+                p++;
+                if (*p == '[')
+                    while (p[1] && !(p[1] >= 0x40 && p[1] <= 0x7e))
+                        p++;
+                if (*p)
+                    p++;
+                if (!*p)
+                    break;
+                continue;
+            }
+            out[o++] = *p;
+        }
+        out[o++] = '\n';
+    }
+    out[o] = 0;
+    return out;
+}
+
+static void plain_has(const char *what, const char *got, const char *want, int yes)
+{
+    if ((strstr(got, want) != NULL) != yes)
+        fail(what, "%s \"%s\" in:\n%s", yes ? "no" : "unexpected", want, got);
+}
+
+static void test_transcript(void)
+{
+    tui_transcript *t = tui_transcript_new();
+    const char *head[] = {"pic fake/m", ""};
+    char out[400] = "", *got;
+    tui_lines l = {NULL, 0, 0};
+    for (int i = 1; i <= 30; i++)
+        snprintf(out + strlen(out), sizeof out - strlen(out), "line %d\n", i);
+    tui_tool tool = {"read", "f.txt", NULL, out, TUI_TOOL_OK, -1, NULL};
+    tui_bash bash = {"seq 30", out, TUI_BASH_DONE, 0, 0};
+    if (!t || tui_transcript_lines(t, head, 2) || tui_transcript_thinking(t, "pondering the answer") ||
+        tui_transcript_tool(t, &tool) || tui_transcript_bash(t, &bash))
+        fail("transcript", "add");
+    out[0] = 0; /* the items keep copies */
+
+    tui_transcript_render(t, 0, 0, 40, &l);
+    got = plain_join(&l);
+    plain_has("collapsed: header kept", got, "pic fake/m", 1);
+    plain_has("collapsed: thinking shown", got, "pondering the answer", 1);
+    plain_has("collapsed: tool hint", got, "20 more lines, ctrl+o to expand", 1);
+    plain_has("collapsed: tool tail hidden", got, "line 30\n  ", 0);
+    free(got);
+    tui_lines_clear(&l);
+
+    tui_transcript_render(t, 1, 1, 40, &l);
+    got = plain_join(&l);
+    plain_has("expanded: no hint", got, "ctrl+o to expand", 0);
+    plain_has("expanded: every line", got, "  line 30", 1);
+    plain_has("hidden: Pi's label", got, "Thinking...", 1);
+    plain_has("hidden: no text", got, "pondering", 0);
+    free(got);
+    tui_lines_clear(&l);
+
+    /* thinking is markdown, as Pi draws it (line breaks kept, as Pi keeps them) */
+    tui_thinking_lines("  a **b** `c`\nnext\n\n", 0, 80, &l);
+    got = plain_join(&l);
+    plain_has("thinking as markdown", got, "a b c\nnext\n", 1);
+    check_int("thinking trimmed", (int)l.n, 2);
+    free(got);
+    tui_lines_clear(&l);
+
+    /* an item with a collapsed and an expanded form (Pi's branch summary) */
+    {
+        const char *shut[] = {"Branch summary (ctrl+o to expand)"}, *open_[] = {"Branch Summary", "", "what was done"};
+        tui_transcript_clear(t);
+        if (tui_transcript_expandable(t, shut, 1, open_, 3))
+            fail("transcript", "expandable");
+        tui_transcript_render(t, 0, 0, 40, &l);
+        got = plain_join(&l);
+        check_str("expandable collapsed", got, "Branch summary (ctrl+o to expand)\n");
+        free(got);
+        tui_lines_clear(&l);
+        tui_transcript_render(t, 1, 0, 40, &l);
+        got = plain_join(&l);
+        check_str("expandable expanded", got, "Branch Summary\n\nwhat was done\n");
+        free(got);
+        tui_lines_clear(&l);
+    }
+
+    tui_transcript_clear(t);
+    tui_transcript_render(t, 0, 0, 40, &l);
+    check_int("cleared", (int)l.n, 0);
+    tui_transcript_free(t);
+    pass("transcript: tool, bash and thinking items are drawn again for Ctrl+O and Ctrl+T");
+}
+
+/* Replacing the committed lines: fullscreen shows them at the next draw;
+ * regular mode clears the screen and its scrollback and writes them again
+ * (Pi's full redraw), and the live area starts below. */
+static void test_render_replace(void)
+{
+    const char *old[] = {"old1", "old2"}, *now[] = {"new1", "new2", "new3"}, *dock[] = {"ed"};
+    const char *got;
+    if (pipe(rfd) != 0)
+        fail("render replace", "pipe");
+    fcntl(rfd[0], F_SETFL, fcntl(rfd[0], F_GETFL) | O_NONBLOCK);
+    tui_render *r = tui_render_new(rfd[1]);
+    tui_render_commit(r, old, 2);
+    tui_render_draw(r, dock, 1, 0, 2, 24);
+    (void)fs_read();
+    check_int("replace (regular)", tui_render_replace(r, now, 3), 0);
+    got = fs_read();
+    fs_has("regular: clears screen and scrollback", got, "\x1b[2J\x1b[H\x1b[3J");
+    fs_has("regular: writes the new lines", got, "new1\r\nnew2\r\nnew3\r\n");
+    fs_lacks("regular: not the old", got, "old1");
+    tui_render_draw(r, dock, 1, 0, 2, 24);
+    fs_has("regular: the live area again", fs_read(), "ed");
+
+    tui_render_options(r, TUI_BAR_HIDDEN, 1);
+    (void)tui_render_fullscreen(r, 1, 20, 6);
+    (void)fs_read();
+    tui_render_draw_split(r, dock, 1, 0, -1, 0, 6);
+    got = fs_read();
+    fs_has("fullscreen: before", got, ROW(1, "new1"));
+    check_int("replace (fullscreen)", tui_render_replace(r, old, 2), 0);
+    check_str("fullscreen: nothing until the draw", fs_read(), "");
+    tui_render_draw_split(r, dock, 1, 0, -1, 0, 6);
+    got = fs_read();
+    fs_has("fullscreen: replaced row 1", got, ROW(1, "old1"));
+    fs_has("fullscreen: row 3 cleared", got, ROW(3, ""));
+    (void)tui_render_finish(r);
+    tui_render_free(r);
+    tui_term_restore();
+    close(rfd[0]);
+    close(rfd[1]);
+    pass("render: replacing the committed lines redraws them in both modes");
 }
 
 
@@ -3059,6 +3274,25 @@ static void test_keymap(void)
     }
     pass("keymap: defaults give the keys' usual kinds");
 
+    /* Ctrl+F searches the fullscreen transcript as well as Pi's Ctrl+Shift+F (Mac Terminal sends no
+     * Ctrl+Shift+F); outside the search it stays the editor's cursor right, and sharing it is no conflict */
+    {
+        tui_key cf = mkkey(TUI_MOD_CTRL, "f", TUI_KEY_RIGHT);
+        tui_keymap_keys(m, (size_t)tui_keymap_find("tui.altScreen.search"), keys, sizeof keys);
+        check_str("search defaults", keys, "ctrl+shift+f, ctrl+f");
+        check_int("ctrl+f is a search key", tui_keymap_has(m, "tui.altScreen.search", &cf), 1);
+        check_str("ctrl+f still moves right", resolved(m, TUI_MOD_CTRL, "f", TUI_KEY_RIGHT), "RIGHT");
+        w = keys_warn(m, "{\"tui.altScreen.search\": [\"ctrl+shift+f\", \"ctrl+f\"], \"tui.editor.cursorRight\": [\"right\", \"ctrl+f\"]}");
+        check_str("search and cursor right may share ctrl+f", w, "");
+        free(w);
+        w = keys_warn(m, "{\"app.exit\": \"ctrl+f\", \"tui.editor.cursorRight\": [\"right\", \"ctrl+f\"]}");
+        if (!strstr(w, "more than one action"))
+            fail("other sharing is still a conflict", "%s", w);
+        free(w);
+        free(keys_warn(m, "{}"));
+    }
+    pass("keymap: ctrl+f searches in fullscreen and is cursor right elsewhere, without a conflict");
+
     /* user overrides in Pi's format */
     w = keys_warn(m, "{\"$schema\":\"https://pi.dev/schemas/keybindings.schema.json\","
                      "\"app.exit\":\"ctrl+q\",\"app.suspend\":[],\"app.session.new\":[\"ctrl+shift+n\",\"alt+n\"],"
@@ -3253,6 +3487,9 @@ int main(void)
     test_viewport();
     test_keys_fullscreen();
     test_render_fullscreen();
+    test_render_fullwidth();
+    test_transcript();
+    test_render_replace();
     test_search();
     test_render_search();
     test_theme();

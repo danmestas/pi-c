@@ -78,6 +78,10 @@ prepare() {
     [ ! -e "$run" ] && [ ! -L "$run" ] || fail 'local run path already exists'
     mkdir -m 700 "$run"
     mkdir "$run/snapshot" "$run/control"
+    # Generated sources are not committed; build them so the snapshot has them.
+    if [ "$mode" = pic ]; then
+        make -s -C "$ROOT" src/changelog.inc >&2 || fail 'cannot generate src/changelog.inc'
+    fi
     repo_sources | while IFS= read -r path; do
         [ -f "$ROOT/$path" ] && [ ! -L "$ROOT/$path" ] || fail "invalid source: $path"
         [ "$(wc -c < "$ROOT/$path")" -le "$source_max" ] || fail "oversize source: $path"

@@ -11,8 +11,9 @@ EXPECTED = {f"{prefix}{n:02}" for prefix, count in (("H", 30), ("D", 22),
                                                 ("P", 17), ("C", 10))
             for n in range(1, count + 1)}
 STATUSES = {"NOT RUN", "PASS", "FAIL", "GATED", "DEFERRED", "DEVIATION"}
-MAPS = {"H": "docs/harness-features.md", "D": "docs/durability-contracts.md",
-        "P": "docs/provider-contracts.md", "C": "docs/context-boundary.md"}
+ARCHIVE = "docs/archive/2026-11-s0"
+MAPS = {"H": f"{ARCHIVE}/harness-features.md", "D": f"{ARCHIVE}/durability-contracts.md",
+        "P": f"{ARCHIVE}/provider-contracts.md", "C": f"{ARCHIVE}/context-boundary.md"}
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -85,7 +86,7 @@ def validate_registry(data, root):
     ids = [row.get("id") if isinstance(row, dict) else None for row in rows]
     require(len(ids) == len(EXPECTED) and len(set(ids)) == len(ids)
             and set(ids) == EXPECTED, "Expected all 79 unique mapped contract IDs")
-    catalog = (root / "docs/acceptance-catalog.md").read_text()
+    catalog = (root / ARCHIVE / "acceptance-catalog.md").read_text()
     cases = set(re.findall(r"^\| (A\d{2}) \|", catalog, re.MULTILINE))
     for row in rows:
         id_ = row["id"]

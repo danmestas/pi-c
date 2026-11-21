@@ -40,14 +40,15 @@ typedef struct {
     const char *output; /* the result text; NULL while pending */
     int state;
     long ms; /* elapsed so far (pending) or how long it took; < 0: unknown */
+    const char *content; /* write: the text written, shown in place of the result (Pi's write renderer) */
 } tui_tool;
 
 /* A tool call as a block of lines for cols columns, appended to out: a header
- * (state mark, title), the diff or output indented two columns and dimmed
- * (errors red), and "Took 4.2s" / "Elapsed 1.2s". Collapsed (expanded = 0) a
- * block shows the last 5 lines of bash output and the first 10 of other output
- * (24 of a diff), with "... (N more lines, ctrl+o to expand)". 0, or -1 (out
- * of memory). */
+ * (state mark, title), the diff, the content written or the output indented
+ * two columns and dimmed (errors red), and "Took 4.2s" / "Elapsed 1.2s".
+ * Collapsed (expanded = 0) a block shows the last 5 lines of bash output and
+ * the first 10 of other output (24 of a diff), with "... (N more lines, ctrl+o
+ * to expand)" (", T total" for content). 0, or -1 (out of memory). */
 int tui_tool_lines(const tui_tool *t, int expanded, size_t cols, tui_lines *out);
 
 typedef struct {
@@ -59,11 +60,17 @@ typedef struct {
     double cost;       /* the session's cost in dollars; <= 0: not shown */
 } tui_footer;
 
-/* Footer line 1: "~/dir (branch) • name"; ws is shortened to ~ under home. */
-void tui_footer_where(const char *ws, const char *home, const char *branch, const char *name, char *out, size_t cap);
+/* Footer line 1: "~/dir (branch) • name"; ws is shortened to ~ under home.
+ * cols > 0: a path too long for it is shortened on the left ("…/end/of/it")
+ * so the directory, branch and name stay. */
+void tui_footer_where(const char *ws, const char *home, const char *branch, const char *name, size_t cols, char *out,
+                      size_t cap);
+/* path in at most cols columns: as it is, or "…" and as much of its end as fits. */
+void tui_fit_path(const char *path, size_t cols, char *out, size_t cap);
 /* Footer line 2, dimmed and fitted to cols: "↑in ↓out Rcache Wcache $cost pct%/window",
  * the percentage yellow past 70 and red past 90, the model right-aligned with
- * " • level" (" • thinking off" for "off"). */
+ * " • level" (" • thinking off" for "off"); short of room, the model's
+ * "provider/" goes before the rest is cut. */
 void tui_footer_stats(const tui_footer *f, size_t cols, char *out, size_t cap);
 
 /* The branch of the git checkout at or above dir (a ".git" directory, or a
