@@ -2364,6 +2364,8 @@ static const struct {
     {"fullscreenScrollbar", "Fullscreen scrollbar", {"auto", "always", "hidden"}},
     {"fullscreenCopyOnSelect", "Fullscreen copy on select", {"true", "false"}},
     {"fullscreenWheelScrollLines", "Fullscreen wheel scrolling", {"auto", "1", "2", "3", "5", "10"}},
+    /* Not a fullscreen setting, but cycled the same way: Pi's toolExecution. */
+    {"toolExecution", "Tool execution", {"parallel", "sequential"}},
 };
 
 /* A fullscreen setting's value as Pi reads it (settings-manager.ts): an

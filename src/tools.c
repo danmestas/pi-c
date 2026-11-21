@@ -151,6 +151,18 @@ static char *resolve(const char *workspace, const char *path) {
     return format("%s/%s", workspace, path);
 }
 
+/* The file PATH names, by Pi's rules, as one key for every spelling of it:
+ * its real path when it exists, else the resolved one (Pi's
+ * file-mutation-queue key). */
+char *pic_tool_path_key(const char *workspace, const char *path) {
+    char *resolved = resolve(workspace, path), *real;
+    if (resolved && (real = realpath(resolved, NULL))) {
+        free(resolved);
+        return real;
+    }
+    return resolved;
+}
+
 static void sync_dir_of(const char *path) {
     char *dir = format("%s", path), *slash;
     int fd;
@@ -861,6 +873,7 @@ static void send_partial(int report_fd, tail_buf *t) {
 static const pic_proc_sink *proc_sink;
 
 void pic_proc_sink_set(const pic_proc_sink *sink) { proc_sink = sink; }
+const pic_proc_sink *pic_proc_sink_get(void) { return proc_sink; }
 
 static long long proc_started(const char *kind, const char *command, pid_t pid) {
     return proc_sink ? proc_sink->start(kind, command, (long)pid, (long)pid) : -1;

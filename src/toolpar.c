@@ -1,0 +1,527 @@
+/* Parallel tool calls: one forked child per call, served over a socket. See
+ * toolpar.h for why children and not threads.
+ *
+ * Frames from a child are a type byte, a 64-bit length and that many bytes:
+ *   S/s  started, with the plan (S) or without one (s); pic answers A or N
+ *   F    fetch NAME; pic answers D, a 64-bit length (all ones: none), bytes
+ *   P    partial output text
+ *   B/E  a process started / ended, for `pic ps`
+ *   R    the result: is_error, result, full output, image
+ * pic sends a child only those answers and 'c' (abort); a child reads EOF
+ * as pic gone, and aborts too. */
+#include "toolpar.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "net.h"
+
+#define NONE UINT64_MAX
+#define FRAME_MAX ((uint64_t)64 << 20)
+
+static int write_all(int fd, const void *p, size_t n) {
+    const char *c = p;
+    while (n > 0) {
+        ssize_t w = write(fd, c, n);
+        if (w < 0 && errno == EINTR) {
+            continue;
+        }
+        if (w <= 0) {
+            return -1;
+        }
+        c += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int read_all(int fd, void *p, size_t n) {
+    char *c = p;
+    while (n > 0) {
+        ssize_t r = read(fd, c, n);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            return -1;
+        }
+        c += r;
+        n -= (size_t)r;
+    }
+    return 0;
+}
+
+/* A growing frame payload. */
+typedef struct {
+    char *p;
+    size_t n, cap;
+    int bad;
+} buf;
+
+static void put(buf *b, const void *src, size_t n) {
+    if (b->bad || n == 0) {
+        return;
+    }
+    if (b->n + n > b->cap) {
+        size_t cap = b->cap ? b->cap : 256;
+        char *grown;
+        while (cap < b->n + n) {
+            cap *= 2;
+        }
+        if (!(grown = realloc(b->p, cap))) {
+            b->bad = 1;
+            return;
+        }
+        b->p = grown;
+        b->cap = cap;
+    }
+    memcpy(b->p + b->n, src, n);
+    b->n += n;
+}
+
+static void put_u64(buf *b, uint64_t v) { put(b, &v, sizeof v); }
+
+static void put_bytes(buf *b, const void *src, size_t n) {
+    put_u64(b, src ? (uint64_t)n : NONE);
+    put(b, src, n);
+}
+
+static int send_frame(int fd, char type, const void *payload, size_t n) {
+    uint64_t len = n;
+    return write_all(fd, &type, 1) || write_all(fd, &len, sizeof len) || write_all(fd, payload, n) ? -1 : 0;
+}
+
+/* Reading a payload back. */
+typedef struct {
+    const char *p;
+    size_t n, at;
+    int bad;
+} rd;
+
+static uint64_t get_u64(rd *r) {
+    uint64_t v = 0;
+    if (r->bad || r->n - r->at < sizeof v) {
+        r->bad = 1;
+        return 0;
+    }
+    memcpy(&v, r->p + r->at, sizeof v);
+    r->at += sizeof v;
+    return v;
+}
+
+/* Bytes as a NUL-terminated malloc'd copy, or NULL (none, or bad). */
+static char *get_bytes(rd *r, size_t *len) {
+    uint64_t n = get_u64(r);
+    char *out;
+    if (r->bad || n == NONE) {
+        return NULL;
+    }
+    if (n > r->n - r->at || !(out = malloc((size_t)n + 1))) {
+        r->bad = 1;
+        return NULL;
+    }
+    memcpy(out, r->p + r->at, (size_t)n);
+    out[n] = '\0';
+    r->at += (size_t)n;
+    if (len) {
+        *len = (size_t)n;
+    }
+    return out;
+}
+
+/* ---- the child ---------------------------------------------------------------- */
+
+static int child_fd = -1;
+static uint64_t child_procs;
+
+static void child_on_signal(int sig) {
+    (void)sig;
+    pic_interrupted = 1;
+}
+
+/* While a command runs, the only thing pic sends is 'c'; EOF is pic gone. */
+static void child_side_ready(void) {
+    char c = 0;
+    ssize_t r = read(child_fd, &c, 1);
+    if (r == 1 && c == 'c') {
+        pic_interrupted = 1;
+    } else if (r == 0 || (r < 0 && errno != EINTR && errno != EAGAIN)) {
+        pic_interrupted = 1;
+        pic_side_fd = -1; /* stop watching a descriptor that stays readable */
+    }
+}
+
+/* pic's answer to a request, skipping an abort sent meanwhile: its type. */
+static char child_answer(void) {
+    for (;;) {
+        char c = 0;
+        if (read_all(child_fd, &c, 1) != 0) {
+            pic_interrupted = 1;
+            return 0;
+        }
+        if (c != 'c') {
+            return c;
+        }
+        pic_interrupted = 1;
+    }
+}
+
+static int child_started(void *ctx, const char *plan, size_t plan_len) {
+    (void)ctx;
+    return send_frame(child_fd, plan ? 'S' : 's', plan, plan ? plan_len : 0) == 0 && child_answer() == 'A' ? 0 : -1;
+}
+
+static char *child_fetch(void *ctx, const char *name, size_t *len) {
+    uint64_t n = 0;
+    char *out;
+    (void)ctx;
+    if (send_frame(child_fd, 'F', name, strlen(name)) != 0 || child_answer() != 'D' ||
+        read_all(child_fd, &n, sizeof n) != 0 || n == NONE || n > FRAME_MAX || !(out = malloc((size_t)n + 1))) {
+        return NULL;
+    }
+    if (read_all(child_fd, out, (size_t)n) != 0) {
+        free(out);
+        return NULL;
+    }
+    out[n] = '\0';
+    *len = (size_t)n;
+    return out;
+}
+
+static void child_partial(void *ctx, const char *text) {
+    (void)ctx;
+    (void)send_frame(child_fd, 'P', text, strlen(text));
+}
+
+static long long child_proc_start(const char *kind, const char *command, long pid, long pgid) {
+    buf b = {NULL, 0, 0, 0};
+    uint64_t id = ++child_procs;
+    put_u64(&b, id);
+    put_u64(&b, (uint64_t)pid);
+    put_u64(&b, (uint64_t)pgid);
+    put_bytes(&b, kind, strlen(kind));
+    put_bytes(&b, command, strlen(command));
+    if (b.bad || send_frame(child_fd, 'B', b.p, b.n) != 0) {
+        id = 0;
+    }
+    free(b.p);
+    return id ? (long long)id : -1;
+}
+
+static void child_proc_end(long long id, int exit_code, int sig) {
+    uint64_t v[3] = {(uint64_t)id, (uint64_t)(int64_t)exit_code, (uint64_t)(int64_t)sig};
+    (void)send_frame(child_fd, 'E', v, sizeof v);
+}
+
+static const pic_proc_sink child_sink = {child_proc_start, child_proc_end};
+
+static void child_main(const char *workspace, const pic_par_call *c, int fd) {
+    struct sigaction sa;
+    pic_tool_output output = {NULL, 0};
+    struct pic_tool_image image = {NULL, NULL, 0, 0, 0};
+    const pic_tool_hooks *h = c->hooks;
+    pic_tool_hooks mine = {h->exec_seconds, child_started, NULL, h->plan, h->plan_len, h->output_name,
+                           h->output ? &output : NULL, h->fetch ? child_fetch : NULL, h->image ? &image : NULL,
+                           h->partial ? child_partial : NULL, NULL, h->proc_kind};
+    buf b = {NULL, 0, 0, 0};
+    int is_error = 0;
+    char *result, flag;
+    child_fd = fd;
+    /* Ctrl-C to the terminal's group, or a TERM or HUP to it, aborts what
+     * runs here and still reports, as pic's own Ctrl-C does; a second one
+     * is pic's to act on. */
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = child_on_signal;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGHUP, &sa, NULL);
+    (void)signal(SIGPIPE, SIG_IGN);
+    pic_side_fd = fd;
+    pic_side_ready = child_side_ready;
+    pic_proc_sink_set(&child_sink);
+    result = pic_toolset_run(workspace, c->tool, c->args, &mine, &is_error);
+    if (!result) {
+        _exit(0); /* pic reads EOF: lost, or never started */
+    }
+    flag = (char)(is_error != 0);
+    put(&b, &flag, 1);
+    put_bytes(&b, result, strlen(result));
+    put_bytes(&b, output.data, output.len);
+    flag = image.data != NULL;
+    put(&b, &flag, 1);
+    if (image.data) {
+        put_bytes(&b, image.mime, strlen(image.mime));
+        put_u64(&b, (uint64_t)image.width);
+        put_u64(&b, (uint64_t)image.height);
+        put_bytes(&b, image.data, image.len);
+    }
+    if (!b.bad) {
+        (void)send_frame(fd, 'R', b.p, b.n);
+    }
+    _exit(0);
+}
+
+/* ---- pic's side --------------------------------------------------------------- */
+
+enum { WAITING, RUNNING, ENDED };
+
+typedef struct {
+    int state, fd, told, got;
+    pid_t pid;
+    long long *procs; /* the sink's ids, by the child's numbers (1-based) */
+    size_t nprocs;
+} slot;
+
+static int conflicts(const pic_par_call *a, const pic_par_call *b) {
+    return a->key && b->key && (a->mutates || b->mutates) && strcmp(a->key, b->key) == 0;
+}
+
+static void finish(slot *sl, pic_par_call *c, char *result, int is_error) {
+    if (sl->fd >= 0) {
+        close(sl->fd);
+        sl->fd = -1;
+    }
+    if (sl->pid > 0 && !result) {
+        (void)kill(sl->pid, SIGKILL); /* gone already, or past saying anything that parses */
+    }
+    if (sl->pid > 0) {
+        while (waitpid(sl->pid, NULL, 0) < 0 && errno == EINTR) {
+        }
+        sl->pid = 0;
+    }
+    free(sl->procs);
+    sl->procs = NULL;
+    sl->nprocs = 0;
+    sl->state = ENDED;
+    if (!sl->got) {
+        sl->got = 1;
+        c->done(c->ctx, result, is_error);
+    } else {
+        free(result);
+    }
+}
+
+/* A call pic could not fork for runs here, the way a lone call does. */
+static void run_here(const char *workspace, slot *sl, pic_par_call *c) {
+    int is_error = 0;
+    char *result = pic_toolset_run(workspace, c->tool, c->args, c->hooks, &is_error);
+    finish(sl, c, result, is_error);
+}
+
+static void start(const char *workspace, slot *slots, pic_par_call *calls, size_t n, size_t i) {
+    int sv[2];
+    pid_t pid;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        run_here(workspace, &slots[i], &calls[i]);
+        return;
+    }
+    /* Neither end reaches a command the child execs. */
+    (void)fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+    pid = fork();
+    if (pid == 0) {
+        /* pic's ends of the other calls: only pic may hold them, so each
+         * child sees EOF when pic dies. */
+        for (size_t k = 0; k < n; k++) {
+            if (slots[k].fd >= 0) {
+                close(slots[k].fd);
+            }
+        }
+        close(sv[0]);
+        child_main(workspace, &calls[i], sv[1]);
+    }
+    close(sv[1]);
+    if (pid < 0) {
+        close(sv[0]);
+        run_here(workspace, &slots[i], &calls[i]);
+        return;
+    }
+    slots[i].pid = pid;
+    slots[i].fd = sv[0];
+    slots[i].state = RUNNING;
+}
+
+/* One frame from a running call; -1 when it ended (EOF or garbage). */
+static int serve(slot *sl, pic_par_call *c) {
+    const pic_tool_hooks *h = c->hooks;
+    const pic_proc_sink *sink = pic_proc_sink_get();
+    char type = 0, *payload = NULL;
+    uint64_t len = 0;
+    rd r;
+    if (read_all(sl->fd, &type, 1) != 0 || read_all(sl->fd, &len, sizeof len) != 0 || len > FRAME_MAX ||
+        !(payload = malloc((size_t)len + 1)) || read_all(sl->fd, payload, (size_t)len) != 0) {
+        free(payload);
+        return -1;
+    }
+    payload[len] = '\0';
+    r = (rd){payload, (size_t)len, 0, 0};
+    switch (type) {
+    case 'S':
+    case 's': {
+        char answer = h->started(h->ctx, type == 'S' ? payload : NULL, (size_t)len) == 0 ? 'A' : 'N';
+        (void)write_all(sl->fd, &answer, 1);
+        break;
+    }
+    case 'F': {
+        size_t got = 0;
+        char *data = h->fetch ? h->fetch(h->ctx, payload, &got) : NULL;
+        uint64_t n = data ? (uint64_t)got : NONE;
+        (void)(write_all(sl->fd, "D", 1) || write_all(sl->fd, &n, sizeof n) || (data && write_all(sl->fd, data, got)));
+        free(data);
+        break;
+    }
+    case 'P':
+        if (h->partial) {
+            h->partial(h->partial_ctx, payload);
+        }
+        break;
+    case 'B': {
+        uint64_t id = get_u64(&r), pid = get_u64(&r), pgid = get_u64(&r);
+        char *kind = get_bytes(&r, NULL), *command = get_bytes(&r, NULL);
+        long long *grown;
+        if (!r.bad && kind && command && id == sl->nprocs + 1 &&
+            (grown = realloc(sl->procs, (sl->nprocs + 1) * sizeof *grown))) {
+            sl->procs = grown;
+            sl->procs[sl->nprocs++] = sink ? sink->start(kind, command, (long)pid, (long)pgid) : -1;
+        }
+        free(kind);
+        free(command);
+        break;
+    }
+    case 'E': {
+        uint64_t id = get_u64(&r), code = get_u64(&r), sig = get_u64(&r);
+        if (!r.bad && sink && id >= 1 && id <= sl->nprocs && sl->procs[id - 1] >= 0) {
+            sink->end(sl->procs[id - 1], (int)(int64_t)code, (int)(int64_t)sig);
+        }
+        break;
+    }
+    case 'R': {
+        int is_error = len > 0 && payload[0] != 0;
+        if (len == 0) {
+            free(payload);
+            return -1;
+        }
+        char *result, *out, *mime = NULL, *data = NULL;
+        size_t out_len = 0, data_len = 0;
+        uint64_t width = 0, height = 0;
+        r.at = 1;
+        result = get_bytes(&r, NULL);
+        out = get_bytes(&r, &out_len);
+        if (!r.bad && r.at < r.n && r.p[r.at++]) {
+            mime = get_bytes(&r, NULL);
+            width = get_u64(&r);
+            height = get_u64(&r);
+            data = get_bytes(&r, &data_len);
+        }
+        if (r.bad || !result) {
+            free(result);
+            free(out);
+            free(mime);
+            free(data);
+            free(payload);
+            return -1;
+        }
+        if (out && h->output) {
+            h->output->data = out;
+            h->output->len = out_len;
+        } else {
+            free(out);
+        }
+        /* The image's type is one of the tool's own constant names. */
+        if (data && h->image) {
+            static const char *const mimes[] = {"image/png", "image/jpeg", "image/gif", "image/webp"};
+            for (size_t k = 0; k < sizeof mimes / sizeof mimes[0]; k++) {
+                if (mime && strcmp(mime, mimes[k]) == 0) {
+                    h->image->mime = mimes[k];
+                }
+            }
+            if (h->image->mime) {
+                h->image->data = (unsigned char *)data;
+                h->image->len = data_len;
+                h->image->width = (long)width;
+                h->image->height = (long)height;
+                data = NULL;
+            }
+        }
+        free(mime);
+        free(data);
+        free(payload);
+        finish(sl, c, result, is_error);
+        return 0;
+    }
+    default:
+        free(payload);
+        return -1;
+    }
+    free(payload);
+    return 0;
+}
+
+void pic_par_run(const char *workspace, pic_par_call *calls, size_t n) {
+    slot *slots = calloc(n ? n : 1, sizeof *slots);
+    struct pollfd *p = calloc(n + 1, sizeof *p);
+    if (!slots || !p) {
+        free(slots);
+        free(p);
+        for (size_t i = 0; i < n && !pic_interrupted; i++) {
+            slot one = {WAITING, -1, 0, 0, 0, NULL, 0};
+            run_here(workspace, &one, &calls[i]);
+        }
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        slots[i].fd = -1;
+    }
+    for (;;) {
+        size_t running = 0, np = 0;
+        for (size_t i = 0; i < n && !pic_interrupted; i++) {
+            int blocked = 0;
+            for (size_t j = 0; j < i && !blocked; j++) {
+                blocked = slots[j].state != ENDED && conflicts(&calls[i], &calls[j]);
+            }
+            if (slots[i].state == WAITING && !blocked) {
+                start(workspace, slots, calls, n, i);
+            }
+        }
+        for (size_t i = 0; i < n; i++) {
+            if (slots[i].state != RUNNING) {
+                continue;
+            }
+            running++;
+            if (pic_interrupted && !slots[i].told) {
+                slots[i].told = write_all(slots[i].fd, "c", 1) == 0;
+            }
+            p[np++] = (struct pollfd){slots[i].fd, POLLIN, 0};
+        }
+        if (!running) {
+            break;
+        }
+        p[np] = (struct pollfd){pic_side_ready ? pic_side_fd : -1, POLLIN, 0};
+        if (poll(p, (nfds_t)np + 1, 200) <= 0) {
+            continue;
+        }
+        if (p[np].revents) {
+            pic_side_ready();
+        }
+        for (size_t i = 0, k = 0; i < n && k < np; i++) {
+            if (slots[i].state != RUNNING || slots[i].fd != p[k].fd) {
+                continue;
+            }
+            if (p[k++].revents && serve(&slots[i], &calls[i]) != 0) {
+                finish(&slots[i], &calls[i], NULL, 0);
+            }
+        }
+    }
+    free(slots);
+    free(p);
+}

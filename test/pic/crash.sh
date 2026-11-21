@@ -207,7 +207,7 @@ outcome refuse 'refuse' 'failed 0'
 pic dump | grep -q '^entry 2 1 assistant | \[\]$' || fail "refuse: refusal not journaled"
 printf 'PASS: provider failures are retried, capped and recorded\n'
 
-# Several tool calls in one assistant turn run in call order, once each.
+# Several tool calls in one assistant turn run once each, their results in call order.
 printf 'tool write notes.txt hello from pic\texec printf '"'"'ran\\n'"'"' >> "%s/ledger"\ntext done\n' "$T" \
     > "$T/parallel.script"
 fresh parallel
@@ -260,6 +260,9 @@ after-result:1 1 done 0
 after-result:2 1 done 0
 after-answer:1 1 done 0
 EOF
+# One turn's two calls, one after the other (parallel.sh crashes them running
+# at once, where which call starts first is not fixed).
+"$PIC" settings toolExecution sequential
 crash_matrix "$T/parallel.script" parallel <<'EOF'
 after-reply:1 1 done 1
 after-assistant:1 1 done 0
@@ -269,6 +272,7 @@ after-exec:2 1 unknown 0
 after-result:1 1 done 0
 after-result:2 1 done 0
 EOF
+"$PIC" settings --unset toolExecution
 
 # A truncated command that crashes after it ran, before its result commits:
 # its outcome is unknown, nothing of its output is journaled, and no temp file

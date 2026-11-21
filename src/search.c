@@ -259,6 +259,16 @@ int pic_toolset_on(const char *name) {
     return 0;
 }
 
+/* Pi's executionMode per tool, by builtin index: Pi's built-in tools all
+ * leave it unset ("parallel"), and edits and writes to one file wait for each
+ * other instead (Pi's file mutation queue; pic_par_run). */
+static const unsigned char sequential[NTOOLS] = {0};
+
+int pic_toolset_sequential(const char *name) {
+    int i = builtin_index(name);
+    return i >= 0 && sequential[i];
+}
+
 size_t pic_toolset_names(const char **out, size_t cap) {
     size_t n;
     ensure_default();
