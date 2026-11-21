@@ -108,7 +108,7 @@ PIC_AMAL_RUNS := crash print tools
 .PHONY: amalgamation test-amal amalgam-names $(PIC_AMAL_RUNS:%=run-amal-%)
 amalgamation: src/changelog.inc src/manual.inc
 	sh tools/amalgamation.sh $(PIC_AMAL_OUT) $(PIC_AMAL_NAME) $(PIC_SRC)
-$(PIC_AMAL_OUT)/$(PIC_AMAL_NAME).tar.gz: $(PIC_SRC) $(PIC_HDR) tools/amalgamate.sh tools/amalgamation.sh $(wildcard vendor/*/*.[ch] vendor/bearssl/*/*.[ch] vendor/bearssl/src/*/*.[ch])
+$(PIC_AMAL_OUT)/$(PIC_AMAL_NAME).tar.gz: src/changelog.inc src/manual.inc $(PIC_SRC) $(PIC_HDR) tools/amalgamate.sh tools/amalgamation.sh $(wildcard vendor/*/*.[ch] vendor/bearssl/*/*.[ch] vendor/bearssl/src/*/*.[ch])
 	$(MAKE) amalgamation
 
 # The tarball, unpacked and built with the README's own cc line, then a slice of the suite
@@ -125,7 +125,7 @@ $(PIC_AMAL_RUNS:%=run-amal-%): run-amal-%: $(PIC_AMAL_OUT)/test/pic build/pic/fa
 # The names check and the bundle's slice; test-pic runs both.
 test-amal: amalgam-names $(PIC_AMAL_RUNS:%=run-amal-%)
 
-amalgam-names:
+amalgam-names: src/changelog.inc src/manual.inc
 	@$(PIC_RUN) amal-names WARN="$(PIC_WARN)" sh test/pic/amalgam.sh $(PIC_SRC)
 
 PIC_VENDOR := vendor/libfossil
