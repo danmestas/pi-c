@@ -178,6 +178,33 @@ serve "sse:$S/text.sse"
 pic --json -p 'events' < /dev/null > "$T/out" 2> /dev/null || fail "--json -p"
 grep -q '"type":"agent_end"' "$T/out" || fail "--json -p: no agent_end: $(head -c 300 "$T/out")"
 
+# -p --session ID and -c continue a conversation; an unknown ID admits nothing.
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse"
+pic -p 'first' < /dev/null > /dev/null 2>&1 || fail "continue: first"
+id=$(pic sessions | awk '{print $1; exit}')
+[ -n "$id" ] || fail "continue: no session"
+pic --session "$id" -p 'second' < /dev/null > /dev/null 2> "$T/err" || fail "--session -p: $(cat "$T/err")"
+pic -p --session "$id" 'third' < /dev/null > /dev/null 2> "$T/err" || fail "-p --session: $(cat "$T/err")"
+[ "$(pic sessions | wc -l | tr -d ' ')" = 1 ] || fail "--session -p: started a new conversation"
+for w in first second third; do pic dump | grep -q "user | $w\$" || fail "continue: $w not in the conversation"; done
+has "$LOG/3.req" '"content":"first"' "--session: earlier turn sent"
+serve "sse:$S/text.sse" "sse:$S/text.sse"
+pic -p 'one' < /dev/null > /dev/null 2>&1 || fail "-c: first"
+pic -c -p 'two' < /dev/null > /dev/null 2> "$T/err" || fail "-c -p: $(cat "$T/err")"
+pic -p --continue 'three' < /dev/null > /dev/null 2> "$T/err" || fail "-p --continue: $(cat "$T/err")"
+[ "$(pic sessions | wc -l | tr -d ' ')" = 1 ] || fail "-c: started a new conversation"
+has "$LOG/2.req" '"content":"one"' "-c: earlier turn sent"
+before=$(pic dump | wc -l)
+rc=0
+pic --session nosuch -p 'lost' < /dev/null > /dev/null 2> "$T/err" || rc=$?
+[ "$rc" != 0 ] || fail "unknown ID: exit 0"
+grep -q 'no session nosuch' "$T/err" || fail "unknown ID: message: $(cat "$T/err")"
+[ "$(pic dump | wc -l)" = "$before" ] || fail "unknown ID: admitted something"
+serve "sse:$S/text.sse"
+rc=0
+pic -c -p 'empty' < /dev/null > /dev/null 2> "$T/err" || rc=$?
+[ "$rc" != 0 ] || fail "-c with no session: exit 0"
+
 # An unknown option is a usage error, exit 2, before any journal is made.
 rc=0
 "$PIC" -p --nonsense < /dev/null > /dev/null 2>&1 || rc=$?

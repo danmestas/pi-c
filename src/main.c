@@ -1260,7 +1260,7 @@ static int attach_files(const char *workspace, char **text, size_t *len, size_t 
 /* pic -p: stdin, the @files and the first message make one prompt, joined as
  * Pi's buildInitialMessage joins them (no separator); each further message
  * continues the conversation. Nothing to send is not an error, as in Pi. */
-static int print_command(pic_store *s, const char *workspace, const char *model, int exec_seconds) {
+static int print_command(pic_store *s, const char *workspace, const char *model, int exec_seconds, const char *session) {
     pic_image images[256];
     char *bytes[256], *text = NULL, *stdin_text = commands ? NULL : read_piped_stdin();
     size_t len = 0, cap = 0, nimages = 0, first = 0;
@@ -1279,7 +1279,7 @@ static int print_command(pic_store *s, const char *workspace, const char *model,
         rc = grow_text(&text, &len, &cap, print_messages[0], strlen(print_messages[0]));
     }
     if (rc == 0 && text) {
-        rc = ask(s, workspace, model, NULL, exec_seconds, NULL, text, images, nimages);
+        rc = ask(s, workspace, model, NULL, exec_seconds, session, text, images, nimages);
     }
     for (size_t k = first; rc == 0 && k < print_nmessages; k++) {
         rc = ask(s, workspace, model, NULL, exec_seconds, "latest", print_messages[k], NULL, 0);
@@ -1686,13 +1686,21 @@ int main(int argc, char **argv) {
         }
         i++;
     }
-    while (i < argc && (strcmp(argv[i], "-p") == 0 || strncmp(argv[i], "--", 2) == 0 || tool_option(argv[i]) || tool_switch(argv[i])) &&
-           (i + 1 < argc || strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--print") == 0 || strcmp(argv[i], "--") == 0 ||
+    while (i < argc && (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "-c") == 0 || strncmp(argv[i], "--", 2) == 0 || tool_option(argv[i]) || tool_switch(argv[i])) &&
+           (i + 1 < argc || strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--print") == 0 || strcmp(argv[i], "-c") == 0 ||
+            strcmp(argv[i], "--continue") == 0 || strcmp(argv[i], "--") == 0 ||
             tool_switch(argv[i]))) {
         if (strcmp(argv[i], "--") == 0) { /* what follows is messages and files, whatever it looks like */
             i++;
             dashdash = 1;
             break;
+        }
+        if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--continue") == 0) { /* Pi: the latest session */
+            if (!rpc_session) {
+                rpc_session = "latest";
+            }
+            i++;
+            continue;
         }
         if (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--print") == 0) { /* Pi: a message may follow */
             print_mode = 1;
@@ -1824,7 +1832,7 @@ int main(int argc, char **argv) {
         }
         json_events = 1;
     } else if (rpc_session) {
-        fputs("pic: --session before a command is for --mode rpc (ask --session ID continues one)\n", stderr);
+        fputs("pic: --session and -c before a command are for -p and --mode rpc (ask --session ID continues one)\n", stderr);
         return usage();
     } else if (i < argc && argv[i][0] == '-') {
         fprintf(stderr, "pic: unknown option %s\n", argv[i]);
@@ -2032,7 +2040,7 @@ int main(int argc, char **argv) {
         pic_proc_scope(ws, NULL);
     }
     if (print_mode) {
-        rc = print_command(&s, workspace, model, exec_seconds);
+        rc = print_command(&s, workspace, model, exec_seconds, rpc_session);
         if (rc == 125) { /* the message is out already */
             pic_close(&s);
             return 1;

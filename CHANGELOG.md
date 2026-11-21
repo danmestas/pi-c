@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-21
 
+- `pic -p` now honours `-c`/`--continue` (the latest conversation) and `--session ID`, as Pi's print mode does; an unknown ID is an error instead of a new conversation.
 - `pic help` lists the topics of pic's manual and reference, and `pic help TOPIC` prints one; `/help TOPIC` shows it in the terminal interface. The manual is compiled in, so it matches the binary you run.
 - `pic --help` is a short synopsis; `pic help cli` lists every command and flag.
 - Several pics can work in one project at once, each in its own conversation: ask a side question or read the live conversation while another pic runs. An edit or write that meets another conversation's change is told so, with the file's current text.

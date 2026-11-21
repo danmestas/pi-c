@@ -32,8 +32,8 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--system-prompt` | TEXT or FILE | `-p`, `ask`, `chat`, `tui` | replaces the system prompt |
 | `--append-system-prompt` | TEXT or FILE | `-p`, `ask`, `chat`, `tui` | adds to the system prompt (repeatable) |
 | `--mode` | rpc | | Pi's RPC mode |
-| `--continue`, `-c` | | `ask`, `tui`, `chat`, `bash`, `--mode rpc` | continue the latest conversation |
-| `--session` | ID | `ask`, `tui`, `chat`, `bash`, `submit`, `--mode rpc` | continue that conversation |
+| `--continue`, `-c` | | `-p`, `ask`, `tui`, `chat`, `bash`, `--mode rpc` | continue the latest conversation |
+| `--session` | ID | `-p`, `ask`, `tui`, `chat`, `bash`, `submit`, `--mode rpc` | continue that conversation |
 | `--image` | PATH | `ask` | attach an image file (png, jpeg, gif, webp) after the text |
 | `--unset` | KEY | `settings` | remove a setting |
 | `--all` | | `models`, `ps` | every model, not only those with a key; finished processes too |
@@ -74,8 +74,9 @@ interface in a terminal.
   defaults to `WORKSPACE/.pic/journal.sqlite`.
 - `pic -p [TEXT] [@FILE]... [TEXT]...` (or `--print`): Pi's print mode, one prompt and its answer.
   Piped stdin comes first in the prompt, then the @files (text as `<file name="PATH">`, images
-  attached), then the first TEXT; each further TEXT continues the conversation. `--` ends the
-  options: what follows is TEXT and @FILE, even with a leading `-` or `@`.
+  attached), then the first TEXT; each further TEXT continues the conversation. `-c` or
+  `--continue` joins the latest conversation, `--session ID` that one; an unknown ID is an error.
+  `--` ends the options: what follows is TEXT and @FILE, even with a leading `-` or `@`.
 - `pic tui [-c | --session ID]`: the terminal interface (plain `pic` in a terminal). `-c` continues
   the latest conversation (the first in `pic sessions`), `--session` that one.
 - `pic chat [-c | --session ID]`: a plain line prompt for one conversation.
