@@ -534,12 +534,22 @@ static int interrupted(void *ctx) {
     return pic_interrupted != 0;
 }
 
+/* How long a firing waits for its conversation's lease. Ending a terminal's
+ * conversations (pic_hooks_end_owned) waits out the terminal's own dying
+ * child, which may hold one a while yet. */
+static int lease_wait_ms = PIC_LEASE_WAIT_MS;
+
 int pic_hook_fire_run(pic_store *s, pic_hook_fire *f, const char *const *names, const char *extra) {
     static const char *const env[] = {"PIC_HOOK=1", NULL};
     const pic_executor *ex = pic_executor_get();
     pic_hooks *h = s->hooks;
     char *input = NULL, unexported[PIC_ERR_CAP] = "";
     int rc = 0, cut = 0;
+    /* A run is journaled as under way for its conversation: that takes the
+     * conversation's lease (held already inside a request). */
+    if (h && f->session[0] && pic_lease(s, f->session, lease_wait_ms) != 0) {
+        return -1;
+    }
     for (size_t i = 0; h && i < h->n && rc == 0 && !pic_interrupted; i++) {
         const hook *k = &h->list[i];
         int seen = 0;
@@ -801,12 +811,14 @@ int pic_hooks_end_owned(pic_store *s, const char *reason) {
         }
     }
     sqlite3_finalize(q);
+    lease_wait_ms = 60000;
     for (size_t i = 0; i < n; i++) {
         if (rc == 0) {
             rc = pic_hooks_session_end(s, ids[i], reason);
         }
         free(ids[i]);
     }
+    lease_wait_ms = PIC_LEASE_WAIT_MS;
     free(ids);
     return rc;
 }
@@ -1230,7 +1242,7 @@ int pic_hooks_run_pending(pic_store *s) {
         sqlite3_stmt *q = NULL;
         int64_t row = 0, queued = 0;
         if (sqlite3_prepare_v2(s->db,
-                               "SELECT id, ref FROM pic_hook_run WHERE state = 'pending' ORDER BY id LIMIT 1", -1, &q, NULL) !=
+                               "SELECT id, ref FROM pic_hook_run WHERE state = 'pending' AND pic_leased(session_id) ORDER BY id LIMIT 1", -1, &q, NULL) !=
             SQLITE_OK) {
             return sql_fail(s);
         }

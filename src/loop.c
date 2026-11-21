@@ -258,6 +258,20 @@ static int choose_session(pic_store *s, const char *session, const char *new_id,
     return 0;
 }
 
+/* Before the transaction that advances SESSION ("latest", an id or a
+ * prefix): its lease. A name that resolves to nothing is left for the
+ * transaction to refuse in its own words. 0, or -1 with s->err. */
+static int resolve_session(pic_store *s, const char *session, char *out, size_t cap);
+static int lease_named(pic_store *s, const char *session) {
+    char id[64], saved[PIC_ERR_CAP];
+    (void)snprintf(saved, sizeof saved, "%s", s->err);
+    if (!session || resolve_session(s, session, id, sizeof id) != 0) {
+        (void)snprintf(s->err, sizeof s->err, "%s", saved);
+        return 0;
+    }
+    return pic_lease(s, id, PIC_LEASE_WAIT_MS) == 0 ? 0 : -1;
+}
+
 /* Admission is idempotent per request key: a retry finds the original. The
  * user entry becomes a child of the session's head (the trigger links it). */
 int pic_submit(pic_store *s, const char *request_key, const char *content, const char *session, int *duplicate,
@@ -285,7 +299,22 @@ int pic_submit_hooked(pic_store *s, const char *request_key, const char *content
         return -1;
     }
     char chosen[64] = "";
+    sqlite3_int64 known = 0;
     *duplicate = 0;
+    /* A new request advances its conversation; a retry of an admitted one
+     * (found again below) changes nothing and needs no lease. */
+    if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM pic_submission WHERE request_key=?", -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_text(q, 1, request_key, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        known = sqlite3_column_int64(q, 0);
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (!known && lease_named(s, session) != 0) {
+        return -1;
+    }
     if (pic_begin(s) != 0) {
         return -1;
     }
@@ -314,6 +343,8 @@ int pic_submit_hooked(pic_store *s, const char *request_key, const char *content
     }
     sqlite3_finalize(q);
     if (choose_session(s, session, new_id, chosen, sizeof chosen) != 0 ||
+        /* a conversation made here is nobody else's yet; one named was leased above */
+        pic_lease(s, chosen, 0) != 0 ||
         run_stmt(s,
                  "INSERT INTO pic_submission(request_key,content,status,session_id,trial,max_requests,model,thinking)"
                  " VALUES(?,?,'admitted',?,?,nullif(?,0),?,?)",
@@ -339,10 +370,10 @@ sqlite3_int64 pic_next_entry_seq(pic_store *s) {
 }
 
 int pic_bash_record(pic_store *s, const char *session, const pic_bash_msg *m, char *session_out, size_t cap,
-                    sqlite3_int64 *seq_out) {
+                    sqlite3_int64 *seq_out, sqlite3_int64 *named) {
     sqlite3_stmt *q = NULL;
     char chosen[64] = "", key[96], *text = pic_bash_text(m);
-    sqlite3_int64 sub, seq, want = pic_next_entry_seq(s);
+    sqlite3_int64 sub, seq, want;
     int64_t now = pic_platform_get()->wall_ns();
     int rc;
     if (!text) {
@@ -350,11 +381,20 @@ int pic_bash_record(pic_store *s, const char *session, const pic_bash_msg *m, ch
     }
     (void)snprintf(key, sizeof key, "bash-%lld-%09ld-%ld", (long long)(now / 1000000000), (long)(now % 1000000000),
                    (long)getpid());
-    if (pic_begin(s) != 0) {
+    if (lease_named(s, session) != 0 || pic_begin(s) != 0) {
         free(text);
         return -1;
     }
-    if (choose_session(s, session, NULL, chosen, sizeof chosen) != 0 ||
+    /* The number is certain only now, with the write lock held: another
+     * process may have journaled an entry since the output was named. */
+    want = pic_next_entry_seq(s);
+    if (named && *named && want && *named != want) {
+        *named = want;
+        free(text);
+        pic_rollback(s);
+        return 1;
+    }
+    if (choose_session(s, session, NULL, chosen, sizeof chosen) != 0 || pic_lease(s, chosen, 0) != 0 ||
         run_stmt(s, "INSERT INTO pic_submission(request_key,content,status,session_id) VALUES(?,?,'answered',?)", "ttt", key,
                  m->command, chosen) != 0) {
         free(text);
@@ -534,21 +574,67 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
  * never run it again. A started replay-safe effect is simply run again. A
  * started generation lost its reply: it failed, and the turn is asked again.
  * Results that were waiting for an earlier call of their turn follow it into
- * the transcript once it is settled. */
-int pic_recover(pic_store *s) {
+ * the transcript once it is settled. All of it for one conversation, by the
+ * process that has just taken its lease: nobody else is at that work now.
+ * ("" stands for hook runs of no conversation.) */
+#define OF_SESSION(submission) "(SELECT u.session_id FROM pic_submission u WHERE u.id = " submission ") = ?1"
+#define EFFECT_SESSION OF_SESSION("(SELECT e.submission_id FROM pic_entry e WHERE e.seq = pic_effect.entry_seq)")
+static int settle_session(pic_store *s, const char *session);
+int pic_recover_session(pic_store *s, const char *session) {
+    sqlite3_stmt *q = NULL;
+    int any = 0, nested = !sqlite3_get_autocommit(s->db);
+    /* Nothing under way, as for nearly every lease taken: no write at all. */
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT EXISTS (SELECT 1 FROM pic_effect WHERE state='started' AND " EFFECT_SESSION ")"
+                           " OR EXISTS (SELECT 1 FROM pic_generation WHERE state='started' AND " OF_SESSION("submission_id") ")"
+                           " OR EXISTS (SELECT 1 FROM pic_hook_run WHERE state='started' AND coalesce(session_id, '') = ?1)",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) != SQLITE_ROW) { /* an error is never "nothing to settle" */
+        sqlite3_finalize(q);
+        return sql_fail(s);
+    }
+    any = sqlite3_column_int(q, 0);
+    sqlite3_finalize(q);
+    if (!any) {
+        return 0;
+    }
+    /* Inside a caller's transaction (a lease taken as a request is
+     * admitted), it is settled with that transaction. */
+    if (nested) {
+        return settle_session(s, session);
+    }
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (pic_exec(s, "UPDATE pic_effect SET state='intent' WHERE state='started' AND replay_safe=1") != 0 ||
-        pic_exec(s, "UPDATE pic_hook_run SET state='interrupted', error='interrupted before its outcome was recorded; not run again'"
-                    " WHERE state='started'") != 0 ||
-        pic_exec(s, "UPDATE pic_generation SET state='failed', error='interrupted before the reply was recorded'"
-                    " WHERE state='started'") != 0 ||
-        pic_exec(s, "UPDATE pic_effect SET state='unknown', is_error=1, result="
-                    "'error: outcome unknown (interrupted before its result was recorded); not re-run'"
-                    " WHERE state='started' AND replay_safe=0") != 0 ||
-        flush_results(s, 0) != 0 || pic_commit(s) != 0) {
+    if (settle_session(s, session) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
+        return -1;
+    }
+    return 0;
+}
+
+/* Inside a transaction. */
+static int settle_session(pic_store *s, const char *session) {
+    if (run_stmt(s, "UPDATE pic_effect SET state='intent' WHERE state='started' AND replay_safe=1 AND " EFFECT_SESSION, "t",
+                 session) != 0 ||
+        run_stmt(s,
+                 "UPDATE pic_hook_run SET state='interrupted', error='interrupted before its outcome was recorded; not run again'"
+                 " WHERE state='started' AND coalesce(session_id, '') = ?1",
+                 "t", session) != 0 ||
+        run_stmt(s,
+                 "UPDATE pic_generation SET state='failed', error='interrupted before the reply was recorded'"
+                 " WHERE state='started' AND " OF_SESSION("submission_id"),
+                 "t", session) != 0 ||
+        run_stmt(s,
+                 "UPDATE pic_effect SET state='unknown', is_error=1, result="
+                 "'error: outcome unknown (interrupted before its result was recorded); not re-run'"
+                 " WHERE state='started' AND replay_safe=0 AND " EFFECT_SESSION,
+                 "t", session) != 0 ||
+        run_stmt(s, FLUSH_SQL("a.submission_id IN (SELECT id FROM pic_submission WHERE session_id = ?1) AND"), "t", session) !=
+            0) {
         return -1;
     }
     return 0;
@@ -668,6 +754,9 @@ static void emit_partial(void *p, const char *text) {
     pic_ev_tool_update(c->s, c->call_id, c->tool, c->input, text);
 }
 
+static void stale_edit_note(pic_store *s, sqlite3_int64 submission, const char *workspace, const char *tool, const char *path,
+                            char **result, int is_error);
+
 static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 effect,
                       sqlite3_int64 submission, const char *tool, const pic_tool_args *args, const char *plan,
                       size_t plan_len, const char *call_id, const char *input) {
@@ -695,6 +784,7 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
         return -1;
     }
     pic_fault("after-exec");
+    stale_edit_note(s, submission, workspace, tool, args->path, &result, is_error);
     attached = (pic_image){image.mime, image.data, image.len, image.width, image.height};
     failed = pic_begin(s) != 0 ||
              run_stmt(s, "UPDATE pic_effect SET state='done', result=?, is_error=? WHERE id=? AND state='started'",
@@ -888,6 +978,181 @@ static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const pending *
     return rc;
 }
 
+/* ---- a file another conversation changed ---------------------------------
+ * Conversations share the workspace and nothing merges their work. The
+ * journal knows who changed what: every edit and write is an effect with
+ * its path. PATH is stale for SUBMISSION's conversation when another one,
+ * while this process has been running the request, made a successful edit
+ * or write of the file later than this one last saw it (its latest read,
+ * edit or write of the file). "This conversation" is the path to its head,
+ * so a fork has seen what its parent saw. */
+#define STALE_MARK "was changed by another pic conversation"
+#define PATH_SQL                                                                                                       \
+    "WITH RECURSIVE p(seq) AS (SELECT s.head_seq FROM pic_session s JOIN pic_submission u ON u.session_id = s.id"     \
+    "  WHERE u.id = ?1 UNION ALL SELECT e.parent_seq FROM pic_entry e JOIN p ON e.seq = p.seq"                        \
+    "  WHERE e.parent_seq IS NOT NULL) "
+
+/* Whether effect row Q (its path in column 0) is of the file KEY. */
+static int same_file(const char *workspace, sqlite3_stmt *q, const char *key) {
+    const char *path = (const char *)sqlite3_column_text(q, 0);
+    char *k = path ? pic_tool_path_key(workspace, path) : NULL;
+    int same = k && strcmp(k, key) == 0;
+    free(k);
+    return same;
+}
+
+/* 1 with the other conversation's id in OTHER, 0, or -1. */
+static int stale_file(pic_store *s, sqlite3_int64 submission, const char *workspace, const char *path, char other[64]) {
+    sqlite3_stmt *q = NULL;
+    sqlite3_int64 seen = 0;
+    char *key = path ? pic_tool_path_key(workspace, path) : NULL;
+    int stale = 0;
+    if (!key) {
+        return 0;
+    }
+    /* When this conversation last saw the file: a refused write showed it too. */
+    if (sqlite3_prepare_v2(s->db,
+                           PATH_SQL "SELECT json_extract(f.input, '$.path'),"
+                                    " (SELECT max(r.seq) FROM pic_entry r WHERE r.effect_id = f.id) FROM pic_effect f"
+                                    " WHERE f.entry_seq IN p AND f.tool IN ('read','edit','write')"
+                                    " AND json_type(f.input, '$.path') = 'text'"
+                                    " AND (f.state = 'done' OR (f.state = 'skipped' AND instr(f.result, '" STALE_MARK "')))"
+                                    " ORDER BY f.id DESC",
+                           -1, &q, NULL) != SQLITE_OK) {
+        free(key);
+        return sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, submission);
+    while (!seen && sqlite3_step(q) == SQLITE_ROW) {
+        if (same_file(workspace, q, key)) {
+            seen = sqlite3_column_int64(q, 1);
+        }
+    }
+    sqlite3_finalize(q);
+    /* Only what was journaled since this process took the request up can be
+     * another process's doing while it ran: one pic, however many
+     * conversations it works one after another, never meets this. */
+    if (seen < (sqlite3_int64)s->run_since) {
+        seen = (sqlite3_int64)s->run_since;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           PATH_SQL "SELECT json_extract(f.input, '$.path'), u.session_id FROM pic_effect f"
+                                    " JOIN pic_entry r ON r.effect_id = f.id AND r.kind = 'tool_result'"
+                                    " JOIN pic_entry a ON a.seq = f.entry_seq JOIN pic_submission u ON u.id = a.submission_id"
+                                    " WHERE f.tool IN ('edit','write') AND f.state = 'done' AND f.is_error = 0"
+                                    " AND json_type(f.input, '$.path') = 'text' AND r.seq > ?2"
+                                    " AND f.entry_seq NOT IN p ORDER BY r.seq DESC",
+                           -1, &q, NULL) != SQLITE_OK) {
+        free(key);
+        return sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, submission);
+    sqlite3_bind_int64(q, 2, seen);
+    while (!stale && sqlite3_step(q) == SQLITE_ROW) {
+        if (same_file(workspace, q, key)) {
+            (void)snprintf(other, 64, "%s", (const char *)sqlite3_column_text(q, 1));
+            stale = 1;
+        }
+    }
+    sqlite3_finalize(q);
+    free(key);
+    return stale;
+}
+
+static int stale_started(void *ctx, const char *plan, size_t plan_len) {
+    (void)ctx;
+    (void)plan;
+    (void)plan_len;
+    return 0;
+}
+
+/* The file as read returns it (its caps, its notices), or NULL. */
+static char *stale_text(const char *workspace, const char *path) {
+    pic_tool_hooks hooks;
+    pic_tool_args args;
+    int is_error = 0;
+    char *text;
+    memset(&hooks, 0, sizeof hooks);
+    memset(&args, 0, sizeof args);
+    hooks.started = stale_started;
+    args.path = path;
+    text = pic_tool_run(workspace, "read", &args, &hooks, &is_error);
+    if (text && is_error) {
+        free(text);
+        text = NULL;
+    }
+    return text;
+}
+
+/* An edit that could not find its text, in a stale file: its error goes on
+ * to say whose change it met, with the file as it now is, so the agent can
+ * redo the edit. Anything else is left as it was. */
+static void stale_edit_note(pic_store *s, sqlite3_int64 submission, const char *workspace, const char *tool, const char *path,
+                            char **result, int is_error) {
+    char other[64], saved[PIC_ERR_CAP], *text, *noted;
+    size_t n;
+    if (!is_error || !path || !*result || strcmp(tool, "edit") != 0 ||
+        (strncmp(*result, "Could not find ", 15) != 0 && strncmp(*result, "Found ", 6) != 0)) {
+        return;
+    }
+    (void)snprintf(saved, sizeof saved, "%s", s->err);
+    if (stale_file(s, submission, workspace, path, other) == 1 && (text = stale_text(workspace, path))) {
+        n = strlen(*result) + strlen(path) + strlen(text) + 256;
+        if ((noted = malloc(n))) {
+            (void)snprintf(noted, n,
+                           "%s\n\n%s " STALE_MARK " (%s) after this one last read it. Its current text follows; redo the"
+                           " edit against it.\n\n%s",
+                           *result, path, other, text);
+            free(*result);
+            *result = noted;
+        }
+        free(text);
+    }
+    (void)snprintf(s->err, sizeof s->err, "%s", saved);
+}
+
+/* A write to a stale file would discard the other conversation's change
+ * unseen: it is not run. Its result shows the file as it now is, which
+ * counts as seeing it, so writing again goes through. 0: run it; 1: not run
+ * (journaled); -1 on error. */
+static int stale_write_gate(pic_store *s, sqlite3_int64 submission, const char *workspace, const pending *p,
+                            const char *input) {
+    char other[64], *text, *result;
+    size_t n;
+    int rc;
+    if (strcmp(p->tool, "write") != 0 || !p->path || !p->content) {
+        return 0;
+    }
+    if ((rc = stale_file(s, submission, workspace, p->path, other)) != 1) {
+        return rc;
+    }
+    if (!(text = stale_text(workspace, p->path))) {
+        return 0; /* gone, or unreadable: nothing to show, nothing kept from being lost */
+    }
+    n = strlen(p->path) * 2 + strlen(text) + 320;
+    if (!(result = malloc(n))) {
+        free(text);
+        return -1;
+    }
+    (void)snprintf(result, n,
+                   "Did not write %s: it " STALE_MARK " (%s) after this one last read it, and writing would discard that"
+                   " change. Its current text follows; write again to replace it.\n\n%s",
+                   p->path, other, text);
+    free(text);
+    if (pic_begin(s) != 0 ||
+        run_stmt(s, "UPDATE pic_effect SET state='skipped', result=?, is_error=1 WHERE id=? AND state='intent'", "ti", result,
+                 p->effect) != 0 ||
+        sqlite3_changes(s->db) != 1 || flush_results(s, p->effect) != 0 || pic_commit(s) != 0) {
+        pic_rollback(s);
+        free(result);
+        return -1;
+    }
+    pic_ev_tool_start(s, p->call_id ? p->call_id : "", p->tool, input, p->path);
+    pic_ev_tool_end(s, p->call_id ? p->call_id : "", p->tool, result, NULL, 1);
+    free(result);
+    return 1;
+}
+
 /* The unfinished tool calls of a submission, in call order. */
 #define PENDING_SQL                                                                                                    \
     "SELECT f.id, f.tool, f.input, f.plan,"                                                                             \
@@ -975,8 +1240,9 @@ static int run_pending_effect(pic_store *s, const char *workspace, int exec_seco
         rc = step == SQLITE_DONE ? 1 : sql_fail(s); /* an error is never "nothing to do" */
     }
     sqlite3_finalize(q);
-    if (rc == 0 && (rc = pre_tool_gate(s, submission, &p, input)) == 1) {
-        rc = 0; /* denied: its result is journaled, the next call is up */
+    if (rc == 0 && ((rc = pre_tool_gate(s, submission, &p, input)) == 1 ||
+                    (rc == 0 && (rc = stale_write_gate(s, submission, workspace, &p, input)) == 1))) {
+        rc = 0; /* not run: its result is journaled, the next call is up */
     } else if (rc == 0) {
         pending_args(&p);
         rc = run_effect(s, workspace, exec_seconds, p.effect, submission, p.tool, &p.args, p.plan, p.plan_len, p.call_id,
@@ -1038,6 +1304,7 @@ typedef struct {
 
 struct par_batch {
     pic_store *s;
+    const char *workspace;
     sqlite3_int64 submission;
     par_item *items;
     size_t n;
@@ -1115,6 +1382,7 @@ static void par_done(void *ctx, char *result, int is_error) {
         return;
     }
     pic_fault("after-exec");
+    stale_edit_note(s, b->submission, b->workspace, it->p.tool, it->p.path, &result, is_error);
     it->is_error = is_error;
     it->result = result;
     failed = pic_begin(s) != 0;
@@ -1158,7 +1426,7 @@ static void par_done(void *ctx, char *result, int is_error) {
  * transactions of its own. 0, or -1 on error (s->err). */
 static int run_parallel(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 submission) {
     sqlite3_stmt *q = NULL;
-    par_batch b = {s, submission, NULL, 0, 0};
+    par_batch b = {s, workspace, submission, NULL, 0, 0};
     pic_par_call *calls = NULL;
     size_t ncalls = 0, cap = 0;
     int rc = 0, step = SQLITE_DONE;
@@ -1192,6 +1460,9 @@ static int run_parallel(pic_store *s, const char *workspace, int exec_seconds, s
         par_item *it = &b.items[i];
         pending *p = &it->p;
         int gate = pre_tool_gate(s, submission, p, it->input);
+        if (gate == 0) {
+            gate = stale_write_gate(s, submission, workspace, p, it->input);
+        }
         if (gate != 0) {
             rc = gate < 0 ? -1 : 0; /* denied (journaled), or Ctrl-C */
             continue;
@@ -1259,7 +1530,33 @@ static int cancel_submission(pic_store *s, sqlite3_int64 submission) {
 int pic_cancel(pic_store *s, const char *request_key) {
     sqlite3_int64 submission = 0;
     sqlite3_stmt *q = NULL;
+    char sid[64] = "";
     int rc = 0;
+    /* A request a live process is running is its to cancel (Ctrl-C there). */
+    if (sqlite3_prepare_v2(s->db, "SELECT session_id FROM pic_submission WHERE request_key=? AND status='admitted'", -1, &q,
+                           NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_text(q, 1, request_key, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+        (void)snprintf(sid, sizeof sid, "%s", (const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (sid[0] && (rc = pic_lease(s, sid, PIC_LEASE_WAIT_MS)) != 0) {
+        if (rc == 1) {
+            long pid = pic_lease_holder(s, sid);
+            char who[48] = "";
+            if (pid > 0) {
+                (void)snprintf(who, sizeof who, " (pid %ld)", pid);
+            }
+            (void)snprintf(s->err, sizeof s->err,
+                           "request %s is being run by another pic process%s; interrupt it there (Ctrl-C, or SIGINT)",
+                           request_key, who);
+        }
+        return -1;
+    }
+    rc = 0;
     if (pic_begin(s) != 0) {
         return -1;
     }
@@ -1807,7 +2104,7 @@ int pic_compact_now(pic_store *s, pic_provider *provider, const char *session, c
     char *extra = NULL, *joined = NULL;
     int rc;
     *entry = 0;
-    if (pic_session_resolve(s, session, sid, sizeof sid) != 0) {
+    if (pic_session_resolve(s, session, sid, sizeof sid) != 0 || pic_lease(s, sid, PIC_LEASE_WAIT_MS) != 0) {
         return -1;
     }
     {
@@ -2011,7 +2308,8 @@ int pic_branch_summarize(pic_store *s, pic_provider *provider, const char *from,
     pic_branch b;
     long window = provider->context_window > 0 ? provider->context_window : PIC_BRANCH_WINDOW;
     int rc;
-    if (pic_session_resolve(s, from, source, sizeof source) != 0) {
+    /* Its summary request is journaled under the conversation it leaves. */
+    if (pic_session_resolve(s, from, source, sizeof source) != 0 || pic_lease(s, source, PIC_LEASE_WAIT_MS) != 0) {
         return -1;
     }
     {
@@ -2036,6 +2334,13 @@ int pic_branch_summarize(pic_store *s, pic_provider *provider, const char *from,
         (void)snprintf(s->err, sizeof s->err, "entry %lld is not a point to continue from: it must end a turn (pic log shows them)",
                        (long long)at);
         return -1;
+    }
+    { /* The summary request is journaled under AT's request: after a fork, one of an ancestor conversation. */
+        char under[64];
+        session_id_of(s, owner, under);
+        if (under[0] && pic_lease(s, under, PIC_LEASE_WAIT_MS) != 0) {
+            return -1;
+        }
     }
     if (at == head) {
         (void)snprintf(s->err, sizeof s->err, "%s is already at entry %lld", source, (long long)at);
@@ -2743,6 +3048,118 @@ static void scope_processes(pic_store *s, const char *workspace, sqlite3_int64 s
     sqlite3_finalize(q);
 }
 
+/* What pic_run has claimed. took: the conversation whose lease the last
+ * choice took (not one this process came with), given back once it has no
+ * request left. plain: pic run, asked for whatever is unfinished, which
+ * waits once for holders on their way out and says what it left to others. */
+typedef struct {
+    char took[64];
+    int plain, waited;
+} run_claim;
+
+/* The oldest admitted request whose conversation this process holds or can
+ * take, the running conversation's first (only its own with session_only),
+ * passing over the NSKIP in SKIP, in *submission (0: none). A
+ * conversation another process is working is left to it. Taking a lease
+ * settles what a dead owner left (pic_lease); the request is read again
+ * once it is held, since only its holder changes it. */
+static int next_request(pic_store *s, run_claim *c, const sqlite3_int64 *skip, size_t nskip, sqlite3_int64 *submission) {
+    *submission = 0;
+    if (c->took[0]) {
+        sqlite3_stmt *q = NULL;
+        int more = 1;
+        if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM pic_submission WHERE session_id = ? AND status = 'admitted'", -1,
+                               &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, c->took, -1, SQLITE_STATIC);
+            more = sqlite3_step(q) != SQLITE_ROW || sqlite3_column_int(q, 0) != 0;
+        }
+        sqlite3_finalize(q);
+        if (!more) {
+            pic_unlease(s, c->took);
+            c->took[0] = '\0';
+        }
+    }
+    for (;;) {
+        struct {
+            sqlite3_int64 id;
+            char session[64], key[128];
+        } *found = NULL, *grown;
+        size_t n = 0, held = 0;
+        sqlite3_stmt *q = NULL;
+        int rc = 0;
+        if (sqlite3_prepare_v2(s->db,
+                               "SELECT id, session_id, request_key FROM pic_submission WHERE status='admitted'"
+                               " AND (?2 = 0 OR session_id IS (SELECT session_id FROM pic_submission WHERE id = ?1)) ORDER BY"
+                               " session_id IS NOT (SELECT session_id FROM pic_submission WHERE id = ?1),"
+                               " NOT pic_leased(session_id), id", /* one under way is finished before another is begun */
+                               -1, &q, NULL) != SQLITE_OK) {
+            return sql_fail(s);
+        }
+        sqlite3_bind_int64(q, 1, (sqlite3_int64)s->running);
+        sqlite3_bind_int64(q, 2, (sqlite3_int64)s->session_only);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            size_t k = 0;
+            while (k < nskip && skip[k] != sqlite3_column_int64(q, 0)) {
+                k++;
+            }
+            if (k < nskip) {
+                continue; /* its model cannot be had here */
+            }
+            if (!(grown = realloc(found, (n + 1) * sizeof *found))) {
+                break;
+            }
+            found = grown;
+            found[n].id = sqlite3_column_int64(q, 0);
+            (void)snprintf(found[n].session, sizeof found[n].session, "%s", (const char *)sqlite3_column_text(q, 1));
+            (void)snprintf(found[n].key, sizeof found[n].key, "%s", (const char *)sqlite3_column_text(q, 2));
+            n++;
+        }
+        sqlite3_finalize(q);
+        for (size_t i = 0; i < n && rc == 0 && !*submission; i++) {
+            int had = pic_leased(s, found[i].session);
+            sqlite3_int64 still = 0;
+            rc = pic_lease(s, found[i].session, 0);
+            if (rc == 1) { /* its owner is alive */
+                found[held++] = found[i];
+                s->err[0] = '\0';
+                rc = 0;
+                continue;
+            }
+            if (rc == 0 && (rc = query_int(s, "SELECT status = 'admitted' FROM pic_submission WHERE id = ?", found[i].id,
+                                           &still)) == 0) {
+                if (still) {
+                    *submission = found[i].id;
+                    if (!had) {
+                        (void)snprintf(c->took, sizeof c->took, "%s", found[i].session);
+                    }
+                } else if (!had) {
+                    pic_unlease(s, found[i].session); /* finished by an owner since gone */
+                }
+            }
+        }
+        if (rc != 0 || *submission || !held || !c->plain) {
+            free(found);
+            return rc;
+        }
+        if (c->waited < PIC_LEASE_WAIT_MS) { /* a holder on its way out lets go in moments */
+            free(found);
+            c->waited += 20;
+            (void)usleep(20000);
+            continue;
+        }
+        for (size_t i = 0; i < held; i++) {
+            long pid = pic_lease_holder(s, found[i].session);
+            if (pid > 0) {
+                fprintf(stderr, "pic: request %s is being run by another pic process (pid %ld); left to it\n", found[i].key, pid);
+            } else if (pid) {
+                fprintf(stderr, "pic: request %s is being run by another pic process; left to it\n", found[i].key);
+            }
+        }
+        free(found);
+        return 0;
+    }
+}
+
 /* The provider for SUBMISSION's own model and thinking level, as it was
  * admitted (s->provider_for makes it); one admitted without keeps PROVIDER. */
 static int switch_provider(pic_store *s, pic_provider *provider, sqlite3_int64 submission) {
@@ -2763,38 +3180,11 @@ static int switch_provider(pic_store *s, pic_provider *provider, sqlite3_int64 s
     return rc;
 }
 
-/* The request pic_run takes next: the oldest admitted one, the running
- * conversation's first (only its own with session_only), passing over the
- * NSKIP in SKIP. 0 when none; -1 on error. */
-static int next_admitted(pic_store *s, const sqlite3_int64 *skip, size_t nskip, sqlite3_int64 *out) {
-    sqlite3_stmt *q = NULL;
-    int step;
-    *out = 0;
-    if (sqlite3_prepare_v2(s->db,
-                           "SELECT id FROM pic_submission WHERE status='admitted' AND (?2 = 0 OR session_id IS"
-                           " (SELECT session_id FROM pic_submission WHERE id = ?1)) ORDER BY session_id IS NOT"
-                           " (SELECT session_id FROM pic_submission WHERE id = ?1), id",
-                           -1, &q, NULL) != SQLITE_OK) {
-        return sql_fail(s);
-    }
-    sqlite3_bind_int64(q, 1, (sqlite3_int64)s->running);
-    sqlite3_bind_int64(q, 2, (sqlite3_int64)s->session_only);
-    while (!*out && (step = sqlite3_step(q)) == SQLITE_ROW) {
-        sqlite3_int64 id = sqlite3_column_int64(q, 0);
-        size_t i = 0;
-        while (i < nskip && skip[i] != id) {
-            i++;
-        }
-        *out = i == nskip ? id : 0;
-    }
-    sqlite3_finalize(q);
-    return 0;
-}
-
 int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds) {
     int any_failed = 0;
     sqlite3_int64 open = 0; /* the request events are being sent for */
     char failure[PIC_ERR_CAP] = "";
+    run_claim claim = {.plain = s->running == 0};
     /* Requests whose own model cannot be had here: left admitted for a run that has it. */
     sqlite3_int64 skip[64];
     size_t nskip = 0;
@@ -2809,8 +3199,9 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
         if (pic_hooks_run_pending(s) != 0) {
             return -1;
         }
-        /* The oldest admitted request, the running conversation's first. */
-        if (next_admitted(s, skip, nskip, &submission) != 0) {
+        /* The oldest admitted request this process may run, the running
+         * conversation's first. */
+        if (next_request(s, &claim, skip, nskip, &submission) != 0) {
             return -1;
         }
         /* Commands steer the conversation pic was asked to run; other
@@ -2843,6 +3234,11 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
             sqlite3_finalize(q);
             (void)snprintf(why, sizeof why, "request %lld of conversation %s left unfinished: %s", (long long)submission,
                            sid ? sid : "-", s->err);
+            /* Not run here: its conversation is free for a pic that has the model. */
+            if (sid && strcmp(claim.took, sid) == 0) {
+                pic_unlease(s, sid);
+                claim.took[0] = '\0';
+            }
             free(sid);
             fprintf(stderr, "pic: %s\n", why);
             if (nskip == sizeof skip / sizeof skip[0]) {
@@ -2854,6 +3250,11 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
             continue;
         }
         if (submission && open != submission) {
+            sqlite3_int64 last = 0;
+            if (query_int(s, "SELECT coalesce(max(seq), 0) FROM pic_entry", 0, &last) != 0) {
+                return -1;
+            }
+            s->run_since = last;
             request_event(s, provider, submission, 1);
         }
         open = submission;
@@ -2928,10 +3329,16 @@ int pic_dump(pic_store *s) {
          " coalesce(command, '(end of firing)') || coalesce(' error=' || error, '') || coalesce(' reason=' || reason, '')"
          " || coalesce(' context=' || context, '') FROM pic_hook_run ORDER BY id"),
     };
+    /* One read transaction: one state of a journal others may be writing. */
+    if (pic_exec(s, "BEGIN") != 0) {
+        return -1;
+    }
     for (size_t i = 0; i < sizeof queries / sizeof queries[0]; i++) {
         sqlite3_stmt *q = NULL;
         if (sqlite3_prepare_v2(s->db, queries[i], -1, &q, NULL) != SQLITE_OK) {
-            return sql_fail(s);
+            int rc = sql_fail(s);
+            pic_rollback(s);
+            return rc;
         }
         while (sqlite3_step(q) == SQLITE_ROW) {
             printf("%s %lld %s %s | %s\n", (const char *)sqlite3_column_text(q, 0),
@@ -2940,6 +3347,7 @@ int pic_dump(pic_store *s) {
         }
         sqlite3_finalize(q);
     }
+    pic_rollback(s);
     return 0;
 }
 
@@ -3050,9 +3458,17 @@ int pic_sessions(pic_store *s, FILE *out) {
         return sql_fail(s);
     }
     while (sqlite3_step(q) == SQLITE_ROW) {
-        fprintf(out, "%s  %-16s %s  %3lld  %s\n", (const char *)sqlite3_column_text(q, 0),
+        /* One another pic process is working says so, and which. */
+        long pid = pic_lease_holder(s, (const char *)sqlite3_column_text(q, 0));
+        char who[48] = "";
+        if (pid > 0 && pid != (long)getpid()) {
+            (void)snprintf(who, sizeof who, "  (in use by pid %ld)", pid);
+        } else if (pid < 0) {
+            (void)snprintf(who, sizeof who, "  (in use)");
+        }
+        fprintf(out, "%s  %-16s %s  %3lld  %s%s\n", (const char *)sqlite3_column_text(q, 0),
                 (const char *)sqlite3_column_text(q, 1), (const char *)sqlite3_column_text(q, 2),
-                (long long)sqlite3_column_int64(q, 3), (const char *)sqlite3_column_text(q, 4));
+                (long long)sqlite3_column_int64(q, 3), (const char *)sqlite3_column_text(q, 4), who);
     }
     sqlite3_finalize(q);
     return 0;

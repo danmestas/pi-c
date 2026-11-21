@@ -227,3 +227,20 @@ pic submit job-13 'after the migration' > /dev/null
 pic run --script "$T/script" > /dev/null
 pic check > /dev/null || fail "v13: journal broken after new work"
 printf 'PASS: a schema-13 journal gets the index of tool results by call\n'
+# A migration needs every other pic out of the journal (each holds the journal
+# lock shared while it has it open): refused while one is there, done once it
+# has gone.
+DB="$T/held.sqlite"
+sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
+perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_SH) or die; open(my $g, ">", $ARGV[1]); close $g; sleep 1 while !-e $ARGV[2]' \
+    "$DB.pic-lock" "$T/held" "$T/release" &
+other=$!
+i=0
+while [ ! -e "$T/held" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "held: the other holder did not start"; sleep 0.1; done
+if pic check > /dev/null 2> "$T/held.err"; then touch "$T/release"; fail "held: migrated under another pic"; fi
+touch "$T/release"
+wait "$other"
+grep -q 'needs migrating to schema .* and another pic process has it open' "$T/held.err" || fail "held: $(cat "$T/held.err")"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 3 ] || fail "held: the journal was changed"
+pic check > /dev/null || fail "held: not migrated once the other pic had gone"
+printf 'PASS: a journal is not migrated under another pic, and is once it has gone\n'

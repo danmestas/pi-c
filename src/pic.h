@@ -20,9 +20,13 @@ struct pic_provider;
 
 typedef struct pic_store {
     sqlite3 *db;
-    int lock_fd;
+    int lock_fd;                /* the journal lock, held shared */
+    char *lock_path, *lease_dir;
+    struct pic_lease *leases;   /* the conversations this store may advance */
+    size_t nleases;
     struct pic_events *events; /* live events while running (events.h), or NULL */
     int64_t running;           /* the request pic_run drives, or last drove (0: none yet) */
+    int64_t run_since;         /* the journal's last entry when pic_run took that request up */
     int steer_all, follow_up_all; /* deliver every queued message at once, not one at a time */
     /* Pi's auto retry off (set_auto_retry false): a failed provider request is
      * not tried again; abort_retry (Pi's abort_retry): the retry under way is
@@ -51,9 +55,27 @@ typedef struct pic_store {
     char err[PIC_ERR_CAP];
 } pic_store;
 
-/* Store: owns the connection, the single-writer lock, schema, and invariants. */
+/* Store: owns the connection, the locks, schema, and invariants. Several pic
+ * processes may have one journal open; pic_open settles what dead ones left
+ * and leaves alone what live ones are doing. */
 int pic_open(pic_store *s, const char *db_path);
 void pic_close(pic_store *s);
+/* A conversation's lease: the right to advance it (run its request, journal
+ * work under way for it, cancel or compact it), held by one process at a
+ * time and let go when the store closes or the process dies in any way.
+ * Whoever takes it first settles what its last owner left unfinished
+ * (pic_recover_session). Waits up to WAIT_MS for a holder on its way out.
+ * 0: held (again, if it was already); 1: another process has it, s->err
+ * saying so; -1: an error. Everything that needs one takes it itself. */
+int pic_lease(pic_store *s, const char *session, int wait_ms);
+void pic_unlease(pic_store *s, const char *session);
+int pic_leased(pic_store *s, const char *session); /* by this store; in SQL, pic_leased(session_id) */
+/* The pid of the process holding SESSION's lease; -1 when one does and its
+ * pid is not known; 0 when it is free. */
+long pic_lease_holder(pic_store *s, const char *session);
+/* s->err: "WHAT SESSION is in use by another pic process (pid N)". */
+void pic_lease_err(pic_store *s, const char *what, const char *session);
+#define PIC_LEASE_WAIT_MS 1000
 int pic_exec(pic_store *s, const char *sql);
 int pic_begin(pic_store *s);
 int pic_commit(pic_store *s);
@@ -435,13 +457,18 @@ int pic_images_from_json(sqlite3 *db, const char *json, const char *path, int al
 int pic_attach_images(pic_store *s, sqlite3_int64 seq, sqlite3_int64 queued, const pic_image *images, size_t n);
 /* The first attachment id within SUBMISSION's budget, for pic_content. */
 sqlite3_int64 pic_image_budget(pic_store *s, int64_t submission);
-int pic_recover(pic_store *s);
+/* Inside nothing: settles what the last owner of SESSION left under way, for
+ * the process that now holds its lease (pic_lease calls it). */
+int pic_recover_session(pic_store *s, const char *session);
 /* A command the user ran, journaled as Pi's bashExecution message: its own
  * answered request in SESSION (NULL: a new conversation, "latest", or an id;
  * the one used goes to session_out). output is the text as shown (ANSI
  * sequences and CRs already removed); exit_code is ignored unless has_exit.
  * exclude ("!!"): kept, but never sent to the model. full: the whole output
- * of a truncated one, read back as pic:bash/SEQ; seq_out gets the entry. */
+ * of a truncated one, read back as pic:bash/SEQ; seq_out gets the entry.
+ * named (or NULL): the entry number the output was named for; when another
+ * process's entry has taken it, nothing is journaled, *named becomes the
+ * number the entry will have, and 1 is returned for the caller to rename. */
 typedef struct {
     const char *command, *output;
     int has_exit, exit_code, cancelled, truncated, exclude;
@@ -449,7 +476,7 @@ typedef struct {
     size_t full_len;
 } pic_bash_msg;
 int pic_bash_record(pic_store *s, const char *session, const pic_bash_msg *m, char *session_out, size_t cap,
-                    sqlite3_int64 *seq_out);
+                    sqlite3_int64 *seq_out, sqlite3_int64 *named);
 /* The entry number the next journaled entry will have (names pic:bash/SEQ before it exists). */
 sqlite3_int64 pic_next_entry_seq(pic_store *s);
 /* pic bash: runs COMMAND in the workspace through the bash tool's supervisor and

@@ -8,6 +8,13 @@ pic does what Pi does. Where it does something differently, it is listed here.
   when you need them.
 - pic has no extensions and no subscription login.
 
+## Tools
+
+- `write` replaces a file unconditionally in Pi. In pic it is refused once, with the file's current
+  text, when another conversation running in the same project changed the file after this one last
+  saw it; writing again replaces it ([tools](tools.md#a-file-another-conversation-changed)). It
+  cannot happen with one conversation at a time.
+
 ## RPC mode
 
 Where pic differs: a session is a conversation in the journal, so `sessionFile` is left out,

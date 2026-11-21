@@ -18,3 +18,21 @@ read, write or edit runs again, and a finished call keeps its one result. Esc, C
 either changes it (Pi queues only edits and writes to one file; pic also keeps a read of that file
 in its place). `pic settings toolExecution sequential` (or Tool execution in `/settings`) runs the
 calls one by one instead.
+
+## A file another conversation changed
+
+When [several pics work in one project](sessions.md#several-pics-in-one-project), two conversations
+can change the same file. pic does not merge. It knows from the journal which conversation edited
+or wrote which file, and tells the agent when it meets another's change: one made while this pic
+was running the request, after this conversation last read, edited or wrote the file.
+
+- **`edit`** that cannot find its text, or finds it more than once, in such a file: Pi's error,
+  then `PATH was changed by another pic conversation (ID) after this one last read it`, and the file
+  as `read` would return it, so the agent can redo the edit. An edit whose text still matches is
+  applied as usual.
+- **`write`** to such a file is not performed the first time: the result is an error that says the
+  same and shows the file. Having been shown it, the agent's next write to that file goes through.
+
+Changes made by commands (`bash`) are not tracked, nor are changes made while this conversation
+was idle. With one pic at a time none of this happens, forks included, and the tools behave as
+Pi's.

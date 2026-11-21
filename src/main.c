@@ -912,7 +912,8 @@ static int hook_conversation(pic_store *s, const char *session, char sid[64], in
     if (session) {
         sqlite3_stmt *q = NULL;
         int busy = 0;
-        if (pic_session_resolve(s, session, sid, 64) != 0) {
+        /* One another pic is working is refused before any hook runs, naming it. */
+        if (pic_session_resolve(s, session, sid, 64) != 0 || pic_lease(s, sid, PIC_LEASE_WAIT_MS) != 0) {
             sid[0] = '\0';
             return -1;
         }
@@ -2082,22 +2083,9 @@ int main(int argc, char **argv) {
         return repl(db, workspace, model, exec_seconds, argv[i + 2]);
     }
     if (open_store(&s, db) != 0) {
-        /* hooks end runs as a pic dies (the terminal's signal-time launcher):
-         * a request it cancelled may hold the journal a while yet. */
-        int ending = strcmp(argv[i], "hooks") == 0 && argc - i == 3 && strcmp(argv[i + 1], "end") == 0;
-        for (int tries = 0; ending && tries < 600 && strstr(s.err, "owned by another pic process"); tries++) {
-            pic_close(&s);
-            (void)usleep(100000);
-            if (open_store(&s, db) == 0) {
-                s.err[0] = '\0';
-                break;
-            }
-        }
-        if (!ending || s.err[0]) {
-            fprintf(stderr, "pic: %s\n", s.err);
-            pic_close(&s);
-            return 1;
-        }
+        fprintf(stderr, "pic: %s\n", s.err);
+        pic_close(&s);
+        return 1;
     }
     {
         char real[PATH_MAX];

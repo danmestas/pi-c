@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-21
+
+- Several pics can work in one project at once, each in its own conversation: ask a side question or read the live conversation while another pic runs. An edit or write that meets another conversation's change is told so, with the file's current text.
+
 ## 2026-11-20
 
 - `/fork` with no argument opens a picker of your earlier messages, as Pi's does; `/reload` also re-reads skills; `/changelog` shows this file.
