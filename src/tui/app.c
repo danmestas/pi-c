@@ -4222,10 +4222,11 @@ static void logout(app *a, const char *arg) {
     }
 }
 
-/* CHANGELOG.md, compiled in (src/changelog.inc, made by the Makefile). */
-static const char changelog_text[] =
+/* CHANGELOG.md, compiled in (src/changelog.inc, made by the Makefile), in
+ * chunks that /changelog joins. */
+static const char *const changelog_parts[] = {
 #include "changelog.inc"
-    ;
+};
 
 /* A path the user typed, as a full path: relative ones belong to the
  * workspace (Pi's are relative to its working directory, the project), "~/"
@@ -4408,12 +4409,17 @@ static void command(app *a, char *line) {
     } else if (strcmp(line, "/changelog") == 0) {
         /* Pi's What's New: the entries oldest first, so the newest is next to
          * the editor, as markdown between two rules */
-        const char *top = strstr(changelog_text, "## ");
+        text all = {NULL, 0, 0};
         text md = {NULL, 0, 0};
         tui_lines l = {NULL, 0, 0};
         tui_md_opts o;
         size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
-        for (const char *end = changelog_text + strlen(changelog_text); top && end > top;) {
+        const char *top;
+        for (size_t i = 0; changelog_parts[i]; i++) {
+            (void)text_add(&all, changelog_parts[i], strlen(changelog_parts[i]));
+        }
+        top = all.buf ? strstr(all.buf, "## ") : NULL;
+        for (const char *end = top ? all.buf + all.len : NULL; top && end > top;) {
             const char *start = end - 1;
             while (start > top && !(start[-1] == '\n' && strncmp(start, "## ", 3) == 0)) {
                 start--;
@@ -4434,6 +4440,7 @@ static void command(app *a, char *line) {
         (void)tui_border_line(NULL, NULL, cols, &l);
         commit_lines(a, &l);
         free(md.buf);
+        free(all.buf);
     } else if (strcmp(line, "/bug") == 0) {
         char real[PATH_MAX];
         long long id = *arg ? pic_bug_add(trust_path(a, real), a->conversation, a->model, arg) : -1;
