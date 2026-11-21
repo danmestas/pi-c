@@ -10,7 +10,7 @@ DRIVE=${DRIVE:?set DRIVE to the pty_drive binary}
 S=$(cd "$(dirname "$0")/../pic/streams" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-search.XXXXXX")
 spids=
-cleanup() { [ -n "$spids" ] && kill $spids 2>/dev/null; rm -rf -- "$T"; }
+cleanup() { [ -n "$spids" ] && kill $spids 2>/dev/null || :; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/ws" "$T/home"

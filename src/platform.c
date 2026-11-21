@@ -29,12 +29,12 @@ static uint64_t host_mono_ns(void) {
 
 static int host_entropy(void *buf, size_t n) { return getentropy(buf, n); }
 
-static int host_lock(const char *path) {
+static int host_lock(const char *path, int shared) {
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) {
         return -1;
     }
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    if (flock(fd, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0) {
         int e = errno;
         close(fd);
         errno = e;

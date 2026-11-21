@@ -180,6 +180,7 @@ int pic_userdb_path(char *out, size_t cap) { return home_path("pic.sqlite", out,
 typedef struct {
     uint64_t start_ns;
     uint64_t rng;
+    uint64_t limit_ms;
 } busy_state;
 
 static int fair_busy(void *ctx, int count) {
@@ -189,7 +190,7 @@ static int fair_busy(void *ctx, int count) {
     if (count == 0) {
         b->start_ns = now;
     }
-    if (now - b->start_ns >= PIC_USERDB_BUSY_MS * 1000000ull || !vfs) {
+    if (now - b->start_ns >= b->limit_ms * 1000000ull || !vfs) {
         return 0;
     }
     b->rng ^= b->rng << 13; /* xorshift64 */
@@ -199,12 +200,13 @@ static int fair_busy(void *ctx, int count) {
     return 1;
 }
 
-int pic_userdb_settings(sqlite3 *db) {
+int pic_busy_wait(sqlite3 *db, long ms) {
     busy_state *b = sqlite3_malloc(sizeof *b);
     if (!b) {
         return -1;
     }
     b->start_ns = 0;
+    b->limit_ms = (uint64_t)ms;
     if (pic_platform_get()->entropy(&b->rng, sizeof b->rng) != 0 || b->rng == 0) {
         b->rng = pic_platform_get()->mono_ns() | 1;
     }
@@ -214,7 +216,11 @@ int pic_userdb_settings(sqlite3 *db) {
         sqlite3_free(b);
         return -1;
     }
-    if (sqlite3_busy_handler(db, fair_busy, b) != SQLITE_OK) {
+    return sqlite3_busy_handler(db, fair_busy, b) == SQLITE_OK ? 0 : -1;
+}
+
+int pic_userdb_settings(sqlite3 *db) {
+    if (pic_busy_wait(db, PIC_USERDB_BUSY_MS) != 0) {
         return -1;
     }
     return sqlite3_exec(db,

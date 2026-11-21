@@ -25,7 +25,7 @@ pic                              # the terminal interface in the current directo
 pic ask "fix the failing test"   # one request, the answer on stdout
 pic -p "list the TODOs"          # Pi's print mode
 pic tui -c                       # continue the latest conversation
-pic --help                       # every command
+pic help                         # the manual, compiled in
 ```
 
 [Getting started](docs/manual/start.md) has the rest.

@@ -28,6 +28,8 @@ clipped error or display string is the intended outcome there.
 
 ## Generated files
 
-`src/changelog.inc` is built from `CHANGELOG.md` by `tools/changelog-inc.sh` and is not committed.
-The key table in `docs/reference/keys.md` is generated from `src/tui/keymap.c` by `sh
-test/pic/docs.sh --keys`, and `make test-docs` fails when they differ.
+`src/changelog.inc` is built from `CHANGELOG.md` by `tools/changelog-inc.sh`, and `src/manual.inc`
+from docs/manual and docs/reference by `tools/manual-inc.sh`; neither is committed.
+`test/pic/help.sh` checks that `pic help TOPIC` prints each file exactly and that `pic --help` stays
+within 40 lines and 100 columns. The key table in `docs/reference/keys.md` is generated from
+`src/tui/keymap.c` by `sh test/pic/docs.sh --keys`, and `make test-docs` fails when they differ.

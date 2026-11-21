@@ -148,7 +148,39 @@ int pic_bash_run(pic_store *s, const char *workspace, const char *session, const
         }
         free(full.data);
     }
-    rc = pic_bash_record(s, session, out, session_out, cap, NULL);
+    /* Another pic may journal an entry while the command runs, taking the
+     * number its output was named for: the name in the notice follows. */
+    for (int tries = 0;; tries++) {
+        sqlite3_int64 named = seq;
+        char old_name[48], *at = NULL, *renamed;
+        rc = pic_bash_record(s, session, out, session_out, cap, NULL, &named);
+        if (rc != 1) {
+            break;
+        }
+        (void)snprintf(old_name, sizeof old_name, "pic:bash/%lld", (long long)seq);
+        for (char *hit = strstr(result, old_name); hit; hit = strstr(hit + 1, old_name)) {
+            at = hit; /* the notice ends the output */
+        }
+        if (tries >= 100) {
+            (void)snprintf(s->err, sizeof s->err, "could not journal the command: the journal is too busy");
+            rc = -1;
+            break;
+        }
+        if (!at) { /* nothing was named */
+            seq = named;
+            continue;
+        }
+        if (!(renamed = malloc(strlen(result) + 32))) {
+            (void)snprintf(s->err, sizeof s->err, "out of memory");
+            rc = -1;
+            break;
+        }
+        (void)snprintf(renamed, strlen(result) + 32, "%.*spic:bash/%lld%s", (int)(at - result), result, (long long)named,
+                       at + strlen(old_name));
+        free(result);
+        out->output = result = renamed;
+        seq = named;
+    }
     free(full_copy);
     out->full = NULL;
     return rc;

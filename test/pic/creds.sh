@@ -20,7 +20,7 @@ S=$(cd "$(dirname "$0")/streams" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-creds.XXXXXX")
 T=$(cd "$T" && pwd -P)
 spid=
-cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null; rm -rf -- "$T"; }
+cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/home" "$T/ws" "$T/log" "$T/out"

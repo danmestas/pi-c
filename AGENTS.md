@@ -14,7 +14,7 @@ pic is a durable coding agent in C11. Read [the architecture notes](docs/dev/arc
 3. **Test before landing.** `make test-pic` runs every suite, `make test-docs` included. Tests use
    a private `HOME`; never point a test at the real `~/.pic`.
 4. **Add one line to CHANGELOG.md** under today's date (UTC) with each landing, in words a user
-   would use. `make` regenerates `src/changelog.inc`, which is not committed.
+   would use. `make` regenerates `src/changelog.inc` and `src/manual.inc`, which are not committed.
 5. **Dependencies stay vendored.** Re-vendor libfossil and SQLite with `tools/vendor-libfossil.sh`
    ([vendoring](docs/dev/vendoring.md)); the binary links only libc, libm and pthread.
 
@@ -43,12 +43,14 @@ Do not add to it. `make test-docs` fails if it passes 90 lines or 6 KB.
 hook event has its row, and when a row names something the code no longer has. The key table is
 generated from `src/tui/keymap.c`: `sh test/pic/docs.sh --keys` prints it.
 
-1. One fact, one place. Link to it; do not restate it.
+1. One fact, one place. Link to it; do not restate it. `pic --help` is a synopsis (40 lines, 100
+   columns), not the manual.
 2. Reference files are tables. A row is a name, its type or arguments, its default, and one line.
    Explanation goes in the manual topic.
 3. Manual topics are for a user. Table names, column names, source file names and iteration counts
    belong in docs/dev/.
-4. Wrap prose at 100 columns.
+4. Wrap prose at 100 columns. Every file in docs/manual/ and docs/reference/ is compiled into the
+   binary: `pic help TOPIC` prints it as it is, and it starts with a `# Title` line.
 5. A test seam (an environment variable only tests set) goes in test/pic/docs.allow with a reason,
    not in the reference.
 6. Nothing under docs/archive/ is edited. Write a new file in docs/design/ and mark the old one

@@ -14,7 +14,7 @@ FAULTS=yes
 S=$(cd "$(dirname "$0")/streams" && pwd)
 T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/pic-hooks.XXXXXX")" && pwd -P)
 spid=
-cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null; [ -n "${KEEP:-}" ] && { echo "kept $T" >&2; return; }; rm -rf -- "$T"; }
+cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; [ -n "${KEEP:-}" ] && { echo "kept $T" >&2; return; }; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 export HOME="$T/home" ANTHROPIC_API_KEY=pic-hooks-test-key PIC_PI_EXPORT=0 PIC_MODEL_CATALOG=offline
@@ -114,7 +114,7 @@ write_hooks() {
                 {"matcher": "Write", "hooks": [$(hk PreWrite)]}],
  "PostToolUse": [{"matcher": "Read|Bash", "hooks": [$(hk PostToolUse)]}],
  "PreCompact": [{"hooks": [$(hk PreCompact)]}],
- "Stop": [{"hooks": [$(hk Stop)]}],
+ "Stop": [{"hooks": [$(hk Stop ',"timeout":60')]}],
  "SessionEnd": [{"hooks": [$(hk SessionEnd)]}]
 }}
 EOF
@@ -311,9 +311,17 @@ calm
 behave Stop 'exit2:never done'
 serve "$text"
 pic ask 'loop' > /dev/null 2> "$T/err" || fail "ask: $(cat "$T/err")"
+# Every Stop run here must block: one cut off by its timeout lets the reply
+# stand before the guard is reached. The default timeout (10 s) is within
+# reach of a throttled CI runner (the flake this replaced), so the hooks
+# above take the longest Claude Code allows (60 s); a slower one fails here
+# by name rather than as a missing guard.
+stops=$(pic dump | grep '^hook .* Stop .*ref=' | grep -v 'end of firing' | tail -n 6)
+printf '%s\n' "$stops" | grep -q 'timed out' && fail "Stop loop: a hook timed out: $(printf '%s' "$stops" | tr '\n' ';')"
+[ "$(printf '%s\n' "$stops" | grep -c ' exit=2 .*block')" = 6 ] || fail "Stop loop: not six blocks: $(printf '%s' "$stops" | tr '\n' ';')"
 n=$(ls "$T/log" | wc -l | tr -d ' ')
-[ "$n" -ge 2 ] && [ "$n" -le 9 ] || fail "Stop loop guard: $n requests"
-pic dump | grep -q '^hook .* Stop.*loop' || fail "Stop loop guard not recorded: $(pic dump | grep '^hook .* Stop')"
+[ "$n" -ge 6 ] && [ "$n" -le 9 ] || fail "Stop loop guard: $n requests"
+pic dump | grep -q '^hook .* Stop.*loop guard' || fail "Stop loop guard not recorded: $(pic dump | grep '^hook .* Stop' | tr '\n' ';')"
 pic check > /dev/null || fail "check"
 printf 'PASS: Stop exit 2 or decision block continues the reply with the feedback; stop_hook_active is set and a loop is cut off\n'
 

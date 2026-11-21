@@ -270,9 +270,13 @@ touch "$WS/release"
 finish
 [ "$rc" = 0 ] || fail "routing: exit $rc: $(cat "$T/err$n")"
 pic dump | grep -q '^entry [0-9]* 2 user | routed$' || fail "routing: $(pic dump | grep -E '^(entry|submission)')"
+# The leftover is another conversation's: ask leaves it to that conversation
+# (pic tui -c offers it); a plain pic run finishes it.
+pic dump | grep -q '^submission 1 leftover-1 admitted' || fail "routing: ask touched the leftover"
+pic --model fake/m run > /dev/null 2>&1 || fail "routing: run"
 pic dump | grep -q '^submission 1 leftover-1 answered' || fail "routing: the leftover did not run after"
 pic check > /dev/null || fail "routing: integrity"
-printf 'PASS: a steer goes to the request ask runs, which runs before older leftovers\n'
+printf 'PASS: a steer goes to the request ask runs; older leftovers are left to pic run\n'
 
 # A retried generation delivers nothing more: one steer per turn.
 serve "sse:$S/bash_hold.sse" "cut:$S/text.sse:300" "sse:$S/text.sse"

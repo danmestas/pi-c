@@ -46,7 +46,7 @@ source_list() {
 repo_sources() {
     if [ "$mode" = pic ]; then
         (cd "$ROOT" && find src vendor/zlib vendor/bearssl/inc vendor/bearssl/src test/pic test/tui -type f \
-            \( -name '*.c' -o -name '*.h' -o -name '*.inc' -o -name '*.sh' -o -name '*.sse' -o -name '*.want' -o -name '*.sql' \) | LC_ALL=C sort)
+            \( -name '*.c' -o -name '*.h' -o -name '*.inc' -o -name '*.sh' -o -name '*.sse' -o -name '*.want' -o -name '*.sql' -o -name '*.jsonl' -o -name '*.json' -o -name '*.pl' -o -name '*.t0' -o -name '*.txt' -o -name README \) | LC_ALL=C sort)
         printf '%s\n' vendor/libfossil/sqlite3.c vendor/libfossil/sqlite3.h vendor/libfossil/shell.c vendor/libfossil/libfossil.c \
             vendor/libfossil/libfossil.h vendor/libfossil/libfossil-config.h tools/remote/payload.sh
         return
@@ -80,7 +80,7 @@ prepare() {
     mkdir "$run/snapshot" "$run/control"
     # Generated sources are not committed; build them so the snapshot has them.
     if [ "$mode" = pic ]; then
-        make -s -C "$ROOT" src/changelog.inc >&2 || fail 'cannot generate src/changelog.inc'
+        make -s -C "$ROOT" src/changelog.inc src/manual.inc >&2 || fail 'cannot generate src/changelog.inc and src/manual.inc'
     fi
     repo_sources | while IFS= read -r path; do
         [ -f "$ROOT/$path" ] && [ ! -L "$ROOT/$path" ] || fail "invalid source: $path"
@@ -177,7 +177,7 @@ case "$command" in
         set_names
         prepare
         ;;
-    preflight|start|upload|work|observe|collect|teardown|reconcile|render)
+    preflight|start|upload|work|observe|tail|collect|teardown|reconcile|render)
         [ "$#" -eq 2 ] || fail 'command requires exactly one manifest directory'
         load
         case "$command" in
@@ -195,6 +195,15 @@ case "$command" in
                 grep -E '^(archive|compiler|runtime) ' "$run/$command.log" > "$run/toolchain-final.txt"
                 cmp "$run/toolchain-initial.txt" "$run/toolchain-final.txt" || fail 'borrowed toolchain changed'
                 [ -f "$run/collection-complete" ] || fail 'EVIDENCE_LOST: cleaned without verified collection'
+                ;;
+            tail)
+                # Keep every sample locally: if the host later loses the workspace,
+                # the last observed log lines still survive.
+                status=0
+                transport tail > "$run/tail.out" || status=$?
+                { date -u '+%Y-%m-%dT%H:%M:%SZ sample'; cat "$run/tail.out"; } | tee -a "$run/worker-tail.log"
+                rm -f "$run/tail.out"
+                [ "$status" -eq 0 ] || exit "$status"
                 ;;
             *) transport "$command" ;;
         esac

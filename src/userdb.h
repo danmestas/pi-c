@@ -26,6 +26,10 @@ void pic_userdb_close(void);
  * sleeps up to PIC_USERDB_BUSY_MS (it replaces sqlite3_busy_timeout, so
  * PRAGMA busy_timeout reads 0). 0 or -1. */
 int pic_userdb_settings(sqlite3 *db);
+/* The fair busy handler alone, with a deadline of MS from the first
+ * refusal: for the workspace journal (store.c), which several pic processes
+ * write. 0 or -1. */
+int pic_busy_wait(sqlite3 *db, long ms);
 
 /* A project held in the store (picu_project). cred is NULL when none. */
 typedef struct {

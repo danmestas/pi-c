@@ -4,13 +4,14 @@
 
 pic's state lives in SQLite: the journal per workspace (`WORKSPACE/.pic/journal.sqlite`, `pic_*`
 tables) and `~/.pic/pic.sqlite` (`picu_*` tables) for settings, the model catalog, credentials,
-trust decisions, process records and the conversation lines that ctx archives. One process owns a
-journal at a time; [durability](durability.md) says what is committed when.
+trust decisions, process records and the conversation lines that ctx archives. Several pic
+processes share a journal, one conversation each; [durability](durability.md) says what is committed
+when and who may work a conversation.
 
 ## The operating system seams
 
 What touches the operating system sits behind two interfaces: `pic_platform` (clocks, entropy, the
-lock, input files, the SQLite VFS) and `pic_executor` (file operations and running commands).
+locks, input files, the SQLite VFS) and `pic_executor` (file operations and running commands).
 Host-only code stays behind them, which is what makes the targets in [where pic can
 run](../manual/platforms.md) reachable.
 
@@ -19,6 +20,19 @@ run](../manual/platforms.md) reachable.
 The terminal interface is a module in the pic binary (`src/tui/`). It runs each request as a child
 `pic --json` process and knows the run only through Pi's JSON events, so a fault in the interface
 cannot touch a run.
+
+## Where the manual's facts are kept
+
+- Lapse compaction: `pic_generation.reason` (`lapse`), `idle_seconds` and `context_tokens`.
+- Trial labels: `pic_submission.trial`.
+- The Pi lines hooks read: `picu_pi_session_line` in `~/.pic/pic.sqlite`.
+- Process records (`pic ps`): `picu_proc` in `~/.pic/pic.sqlite`.
+
+## The manual in the binary
+
+`src/manual.inc` holds docs/manual and docs/reference as C strings, built by `tools/manual-inc.sh`;
+`src/help.c` serves them to `pic help` and the terminal's `/help TOPIC`. They cost about 65 KB of
+the binary. The text is a constant in the image, so it works with no filesystem.
 
 ## The credential store
 

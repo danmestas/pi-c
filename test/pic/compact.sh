@@ -16,7 +16,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/pic-compact.XXXXXX")
 export HOME="$T/home"
 mkdir -p "$HOME"
 spid=
-cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null; [ -n "${KEEP:-}" ] && { echo "kept $T" >&2; return; }; rm -rf -- "$T"; }
+cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; [ -n "${KEEP:-}" ] && { echo "kept $T" >&2; return; }; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 export ANTHROPIC_API_KEY=pic-compact-test-key

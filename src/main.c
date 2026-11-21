@@ -13,6 +13,7 @@
 
 #include "commands.h"
 #include "cred.h"
+#include "help.h"
 #include "hooks.h"
 #include "input.h"
 #include "net.h"
@@ -315,99 +316,35 @@ static void self_path(const char *argv0, char *out, size_t cap) {
     }
 }
 
+/* A synopsis; every command and flag is in docs/reference/cli.md (pic help cli). */
 static void print_usage(FILE *out) {
-    fputs("usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask [-c | --session ID] [--image PATH]... TEXT\n"
-          "           run TEXT in the workspace (default: the current directory) and print the answer;\n"
-          "           a new session, or -c to continue the latest, --session to continue that one;\n"
-          "           --image attaches an image file (png, jpeg, gif, webp) after the text\n"
-          "           the journal defaults to WORKSPACE/.pic/journal.sqlite\n"
-          "       pic [options] -p [TEXT] [@FILE]... [TEXT]...   Pi's print mode: run one prompt and print the answer;\n"
-          "           --print too; piped stdin comes first in the prompt, then the @files (text as <file name=\"PATH\">,\n"
-          "           images attached), then the first TEXT; each further TEXT continues the conversation;\n"
-          "           -- ends the options (what follows is TEXT and @FILE, even with a leading - or @)\n"
-          "       options: --system-prompt TEXT|FILE replaces the system prompt; --append-system-prompt TEXT|FILE adds to it\n"
-          "           (repeat it), as ~/.pic/SYSTEM.md and APPEND_SYSTEM.md do, and the trusted workspace's .pic/ ones\n"
-          "       pic [options] [tui [-c | --session ID]]   the terminal interface (plain pic in a terminal);\n"
-          "           -c continues the latest conversation (the first in pic sessions), --session that one\n"
-          "       pic [options] chat [-c | --session ID]   a plain line prompt for one conversation\n"
-          "       pic [options] --mode rpc [-c | --continue | --session ID]   Pi's RPC mode: Pi's JSONL commands on stdin\n"
-          "           (prompt, steer, follow_up, abort, compact, bash, fork, get_state and the rest), responses and Pi's\n"
-          "           events on stdout; the journal is held only while a command, request, compaction or bash runs\n"
-          "       pic [options] settings [KEY [VALUE] | --unset KEY]   settings kept in ~/.pic/pic.sqlite\n"
-          "           cacheRetention: short (default), long (1 hour; OpenAI 24h) or none, as Pi's (PI_CACHE_RETENTION=long too)\n"
-          "           toolExecution: parallel (default: a reply's tool calls run at once) or sequential, as Pi's\n"
-          "       pic projects   the projects kept in ~/.pic/pic.sqlite: name, kind, state, remote\n"
-          "       pic login PROVIDER   store PROVIDER's API key (typed with echo off, or piped on stdin) in ~/.pic/pic.sqlite,\n"
-          "           sealed with ChaCha20-Poly1305 under a key from a passphrase (asked once per process, when a stored key\n"
-          "           is needed); PROVIDER's variable (ANTHROPIC_API_KEY and the like) still wins when set\n"
-          "       pic logout PROVIDER   remove the stored key\n"
-          "       pic keys   the stored keys' names and dates, never values\n"
-          "       pic [options] models [--json] [--all] [--refresh] | models --default NAME | models --thinking-default LEVEL\n"
-          "           models from Pi's catalog (and models.json) whose provider has a key; --all every one\n"
-          "       pic [options] sessions [--json] | log [--json] [ID] | name ID NAME | fork ID [--at ENTRY]\n"
-          "       pic [options] bash [--no-context] [-c | --session ID] COMMAND   run COMMAND in the workspace and journal it as\n"
-          "           Pi's bashExecution message (what \"!COMMAND\" does in the terminal): it reaches the model with the\n"
-          "           conversation's next request, unless --no-context (\"!!\"); exits with the command's status; with --json,\n"
-          "           bash_execution_update events and Pi's bash response (output, exitCode, cancelled, truncated, conversation)\n"
-          "       pic [options] tree --json [ID]   the requests of ID's conversation tree, branches included\n",
-          out);
-    /* Two literals: one would pass the length C11 compilers must accept. */
-    fputs("       pic [options] fork ID --at ENTRY --summarize [--instructions TEXT] [--script FILE | --api-url URL]\n"
-          "           Pi's /tree with a summary: a new conversation from ENTRY with a summary of what ID leaves behind\n"
-          "       pic [options] export --html ID [PATH | -]   a conversation as one self-contained HTML page (default -)\n"
-          "       pic [options] import PATH | -   a Pi v3 session JSONL as a new conversation (the text of its messages)\n"
-          "       pic [options] import --claude PATH [--until UUID] [--workspace DIR] [--count]   a Claude Code transcript as a new\n"
-          "           conversation in its cwd's workspace (or DIR), its main thread before the record UUID; prints its id,\n"
-          "           counts, pic's estimate of the next request's context and the transcript's own at the cut; --count\n"
-          "           also counts pic's first request on it (system prompt, tools, messages) by the provider's counter\n"
-          "       pic [options] trust [yes | no] | scoped-models [--clear | --set PATTERN...] | bug [--list | TEXT]\n"
-          "           the workspace's trust, the models Ctrl+P cycles, a bug report kept in ~/.pic/pic.sqlite (sent nowhere)\n"
-          "       pic [options] prompts [--json]   the prompt templates (~/.pic/prompts, and the trusted workspace's .pic/prompts):\n"
-          "           /NAME ARGS in a message sends the template with $1, $@, ${@:2} and the like filled in\n"
-          "       pic [options] skills [--json]   the skills (~/.pic/skills, and the trusted workspace's .pic/skills; symlinks followed):\n"
-          "           listed in the system prompt; /skill:NAME ARGS in a message sends the skill's instructions and ARGS\n"
-          ,
-          out);
-    fputs("       pic ps [--all] [--json] | ps --kill ID|--all   the processes pic started that are still running (hooks,\n"
-          "           bash and \"!\" commands, the terminal's request children); --all adds recent finished ones; --kill\n"
-          "           stops one (or all) by process group. Processes a hook script starts on its own are not tracked.\n",
-          out);
-    fputs("       pic [options] hooks   the command hooks of ~/.pic/hooks.json (and the trusted workspace's .pic/hooks.json),\n"
-          "           Claude Code's shape and events (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PreCompact,\n"
-          "           Stop, SessionEnd); pic dump lists their runs. hooks end REASON: SessionEnd for what PIC_HOOK_OWNER began\n"
-          "       pic [options] compact [ID [INSTRUCTIONS]]   summarize the conversation before its next request\n"
-          "       pic [options] export [--since ENTRY]   finished entries as JSON lines\n"
-          "       pic [options] export --pi [DIR | -]   conversations as Pi session lines: rows in ~/.pic/pic.sqlite\n"
-          "           (for ctx; ask, chat and the terminal write them after each request unless PIC_PI_EXPORT=0),\n"
-          "           and ~/.pic/sessions files only with piSessionFiles=1; DIR writes files there, - to stdout\n"
-          "       pic [options] submit KEY TEXT [--session ID] | cancel KEY\n"
-          "       pic [options] run --script FILE\n"
-          "       pic [options] run --provider anthropic [--api-url URL]\n"
-          "       pic [options] dump | check | result CALL_ID\n"
-          "       pic [options] usage --by-trial [--json]   requests, tokens (cache reads and writes too) and cost by trial\n"
-          "       pic [options] prune [--dry-run]   drop the bytes of images no request sends any more (compacted\n"
-          "           away) or older than imageRetentionDays (setting, default 30, 0 never); also at open, hourly\n"
-          "options: --workspace DIR  --db PATH  --model MODEL  --exec-timeout SECONDS (bash default, 600)\n"
-          "         --tools, -t LIST (comma list of read, bash, edit, write, grep, find, ls: only these; * patterns; or only\n"
-          "           +name/-name entries to change the default four)  --exclude-tools, -xt LIST  --no-tools, -nt\n"
-          "           --no-builtin-tools, -nbt  (setting defaultTools: a comma list, same entries; default read,bash,edit,write)\n"
-          "         --tui-mode MODE (the terminal interface: fullscreen, the default, or regular; setting tuiMode)\n"
-          "         --theme NAME (the colour theme for this run: dark, light, a file in ~/.pic/themes, or light/dark; setting theme)\n"
-          "         --thinking LEVEL (off, minimal, low, medium, high, xhigh, max; the model's supported ones;\n"
-          "           default: settings thinkingLevel:MODEL / defaultThinkingLevel, else medium)\n"
-          "         --json (events on stdout, as Pi's JSON mode)  --stream (stream the reply even when piped)\n"
-          "         --context-window TOKENS (compact past this minus 16384; default: the model's, 0 never)\n"
-          "         --lapse on|off (PIC_LAPSE; setting lapseCompaction, default off): compact before a request when the\n"
-          "           conversation has been idle past the prompt cache's lifetime and its context is above the floor\n"
-          "         --lapse-seconds N (PIC_LAPSE_SECONDS; setting lapseSeconds; default the cache's: 300, 3600 with\n"
-          "           cacheRetention long, OpenAI 86400)  --lapse-floor TOKENS (PIC_LAPSE_FLOOR; lapseFloorTokens; 20000)\n"
-          "         --trial LABEL (PIC_TRIAL): a benchmark arm (1-64 printable bytes) kept on each request admitted\n"
-          "         --max-requests N (PIC_MAX_REQUESTS): a request stops cleanly (request_cap) before its (N+1)th\n"
-          "           reply request, retries not counted; pic ask -c continues it\n"
-          "         --commands (with --json, for ask and run: Pi's RPC command lines on stdin steer the running\n"
-          "           request: steer, follow_up, clear_queue, abort, set_steering_mode, set_follow_up_mode;\n"
-          "           each is journaled as it arrives. While a request runs its process owns the journal, so\n"
-          "           this is the only way to steer it: there is no separate steer command)\n",
+    fputs("usage: pic [options] [COMMAND]\n"
+          "\n"
+          "  pic                        the terminal interface in the current directory (tui)\n"
+          "  pic tui [-c | --session ID]   continue the latest conversation, or that one\n"
+          "  pic ask [-c] TEXT          run TEXT and print the answer\n"
+          "  pic -p TEXT [@FILE]...     Pi's print mode: one prompt, the answer on stdout\n"
+          "  pic chat                   a plain line prompt\n"
+          "  pic --mode rpc             Pi's RPC mode: JSONL commands on stdin\n"
+          "  pic bash COMMAND           run and journal a command, as ! does in the terminal\n"
+          "\n"
+          "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
+          "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
+          "  pic models [--all] | models --default NAME | scoped-models --set PATTERN...\n"
+          "  pic login PROVIDER | logout PROVIDER | keys\n"
+          "  pic settings [KEY [VALUE] | --unset KEY] | trust [yes | no]\n"
+          "  pic prompts | skills | hooks | ps [--all] | usage --by-trial | prune | bug TEXT\n"
+          "  pic help [TOPIC]           the manual and reference: pic help lists the topics\n"
+          "\n"
+          "options:\n"
+          "  --model MODEL              provider/id, e.g. anthropic/claude-opus-5-5\n"
+          "  --thinking LEVEL           off, minimal, low, medium, high, xhigh, max\n"
+          "  --workspace DIR            the workspace (default: the current directory)\n"
+          "  --json                     Pi's JSON events on stdout\n"
+          "  --system-prompt TEXT|FILE  replace the system prompt (--append-system-prompt adds)\n"
+          "  --tools LIST               only these tools, or +name/-name to change the default\n"
+          "\n"
+          "Every command and flag: pic help cli. Settings: pic help settings. Keys: pic help keys.\n",
           out);
 }
 
@@ -417,6 +354,125 @@ static int usage(void) {
 }
 
 static const char default_model[] = "anthropic/claude-opus-5-5";
+
+/* Pi's defaultModelPerProvider (model-resolver.ts), in its order: with no
+ * usable saved default, the first of these whose provider has a key. */
+static const char *const default_per_provider[][2] = {
+    {"amazon-bedrock", "us.anthropic.claude-opus-5-5"},
+    {"ant-ling", "Ring-2.6-1T"},
+    {"anthropic", "claude-opus-5-5"},
+    {"openai", "gpt-6.2-sol"},
+    {"azure", "gpt-6.2-sol"},
+    {"openai-codex", "gpt-6.2-sol"},
+    {"radius", "balanced"},
+    {"nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"},
+    {"deepseek", "deepseek-v4-pro"},
+    {"google", "gemini-4-argon"},
+    {"google-vertex", "gemini-4-argon"},
+    {"github-copilot", "gpt-6.1-sol"},
+    {"openrouter", "moonshotai/kimi-k2.7-code"},
+    {"vercel-ai-gateway", "zai/glm-5.3"},
+    {"xai", "grok-4.7"},
+    {"groq", "openai/gpt-oss-120b"},
+    {"cerebras", "gpt-oss-120b"},
+    {"zai", "glm-5.3"},
+    {"zai-coding-cn", "glm-5.3"},
+    {"mistral", "devstral-medium-latest"},
+    {"minimax", "MiniMax-M3"},
+    {"minimax-cn", "MiniMax-M3"},
+    {"moonshotai", "kimi-k2.7-code"},
+    {"moonshotai-cn", "kimi-k2.7-code"},
+    {"huggingface", "moonshotai/Kimi-K2.7-Code"},
+    {"fireworks", "accounts/fireworks/models/kimi-k3"},
+    {"together", "moonshotai/Kimi-K3"},
+    {"baseten", "zai-org/GLM-5.3"},
+    {"opencode", "kimi-k2.7-code"},
+    {"opencode-go", "kimi-k3.1-pro"},
+    {"kimi-coding", "kimi-for-coding"},
+    {"meta", "muse-spark-1.3"},
+    {"cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.7-code"},
+    {"cloudflare-ai-gateway", "workers-ai/@cf/moonshotai/kimi-k2.7-code"},
+    {"qwen-token-plan", "qwen3.8-max"},
+    {"qwen-token-plan-cn", "qwen3.8-max"},
+    {"qwen-token-plan-individual", "qwen3.8-max"},
+    {"qwen-token-plan-individual-cn", "qwen3.8-max"},
+    {"xiaomi", "mimo-v2.6-pro"},
+    {"xiaomi-token-plan-cn", "mimo-v2.6-pro"},
+    {"xiaomi-token-plan-ams", "mimo-v2.6-pro"},
+    {"xiaomi-token-plan-sgp", "mimo-v2.6-pro"},
+};
+
+typedef struct {
+    sqlite3_stmt *id; /* json_extract(?1, '$.id') */
+    char provider[64];
+    int available;
+    char *out;
+    size_t cap;
+} first_model;
+
+static int first_available(void *ctx, const char *provider, const char *json) {
+    first_model *f = ctx;
+    if (strcmp(provider, f->provider) != 0) {
+        (void)snprintf(f->provider, sizeof f->provider, "%s", provider);
+        f->available = pic_model_available(provider);
+    }
+    if (!f->available) {
+        return 0;
+    }
+    sqlite3_bind_text(f->id, 1, json, -1, SQLITE_STATIC);
+    if (sqlite3_step(f->id) == SQLITE_ROW && sqlite3_column_text(f->id, 0)) {
+        (void)snprintf(f->out, f->cap, "%s/%s", provider, (const char *)sqlite3_column_text(f->id, 0));
+    }
+    sqlite3_reset(f->id);
+    return f->out[0] != '\0';
+}
+
+/* The model to start on, as Pi's findInitialModel picks it: the saved
+ * default when its provider has a key; else Pi's default for the first
+ * provider with one; else the first model with a key (catalog, then the
+ * models file); else pic's own default, whose error then names the key. */
+static void initial_model(char *out, size_t cap) {
+    char *def = setting("defaultModel");
+    pic_model m;
+    char err[PIC_ERR_CAP];
+    if (def && *def && pic_model_resolve(def, &m, err, sizeof err) == 0 && pic_model_available(m.provider)) {
+        (void)snprintf(out, cap, "%s", def);
+        free(def);
+        return;
+    }
+    free(def);
+    for (size_t i = 0; i < sizeof default_per_provider / sizeof default_per_provider[0]; i++) {
+        char *found;
+        if (!pic_model_available(default_per_provider[i][0]) ||
+            !(found = pic_catalog_find(default_per_provider[i][0], default_per_provider[i][1]))) {
+            continue;
+        }
+        free(found);
+        (void)snprintf(out, cap, "%s/%s", default_per_provider[i][0], default_per_provider[i][1]);
+        return;
+    }
+    {
+        sqlite3 *db = NULL;
+        first_model f;
+        memset(&f, 0, sizeof f);
+        out[0] = '\0';
+        f.out = out;
+        f.cap = cap;
+        if (sqlite3_open(":memory:", &db) == SQLITE_OK &&
+            sqlite3_prepare_v2(db, "SELECT json_extract(?1, '$.id') WHERE json_valid(?1)", -1, &f.id, NULL) == SQLITE_OK) {
+            (void)pic_catalog_each(first_available, &f);
+            f.provider[0] = '\0';
+            if (!out[0]) {
+                (void)pic_models_each_user(first_available, &f);
+            }
+        }
+        sqlite3_finalize(f.id);
+        sqlite3_close(db);
+    }
+    if (!out[0]) {
+        (void)snprintf(out, cap, "%s", default_model);
+    }
+}
 
 /* WORKSPACE/.pic/journal.sqlite, creating .pic if needed. */
 static int default_db(const char *workspace, char *out, size_t cap) {
@@ -679,16 +735,66 @@ static int thinking_level(const pic_model *m, char *out, size_t cap, char *err, 
     return 0;
 }
 
+/* What model_provider last made a provider for: the model ("provider/id"),
+ * its thinking level, the endpoint and the workspace. */
+static char built_model[200], built_thinking[16];
+static const char *built_url, *built_workspace;
+
 /* A provider for a model name ("provider/model") from the registry; url,
  * when not NULL, replaces the model's endpoint. */
 static int model_provider(pic_provider *p, const char *name, const char *url, const char *workspace, char *err,
                           size_t errcap) {
     pic_model m;
     char level[16];
-    if (pic_model_resolve(name, &m, err, errcap) != 0 || thinking_level(&m, level, sizeof level, err, errcap) != 0) {
+    if (pic_model_resolve(name, &m, err, errcap) != 0 || thinking_level(&m, level, sizeof level, err, errcap) != 0 ||
+        pic_provider_for_model(p, &m, level, url, workspace, err, errcap) != 0) {
         return -1;
     }
-    return pic_provider_for_model(p, &m, level, url, workspace, err, errcap);
+    (void)snprintf(built_model, sizeof built_model, "%s/%s", m.provider, m.id);
+    (void)snprintf(built_thinking, sizeof built_thinking, "%s", level);
+    built_url = url;
+    built_workspace = workspace;
+    return 0;
+}
+
+/* pic_store.provider_for: *P, made by model_provider, remade for a request
+ * admitted with another model or thinking level (a request finishes with
+ * its own, whoever runs it); the endpoint (--api-url) stays. */
+static int provider_for(pic_store *s, pic_provider *p, const char *model, const char *thinking) {
+    pic_provider next;
+    const char *saved = thinking_opt;
+    int rc;
+    if (strcmp(p->model, built_model) == 0 && strcmp(model, built_model) == 0 &&
+        strcmp(thinking ? thinking : "", built_thinking) == 0) {
+        return 0;
+    }
+    memset(&next, 0, sizeof next);
+    { /* a model with no key here is not this run's to finish (nor to fail) */
+        pic_model m;
+        if (pic_model_resolve(model, &m, s->err, sizeof s->err) != 0) {
+            return -1;
+        }
+        if (!pic_model_available(m.provider)) {
+            (void)snprintf(s->err, sizeof s->err, "its model %s needs a key: set %s or run `pic login %s`", model,
+                           m.key_env[0] ? m.key_env : "the provider's key variable", m.provider);
+            return -1;
+        }
+    }
+    thinking_opt = thinking && *thinking ? thinking : NULL;
+    rc = model_provider(&next, model, built_url, built_workspace, s->err, sizeof s->err);
+    thinking_opt = saved;
+    if (rc != 0) {
+        if (next.free) {
+            next.free(&next);
+        }
+        return -1;
+    }
+    if (context_window >= 0) {
+        next.context_window = context_window;
+    }
+    p->free(p);
+    *p = next;
+    return 0;
 }
 
 /* What TEXT expands to: a skill (/skill:name ARGS) or a prompt template
@@ -741,7 +847,8 @@ static int hook_conversation(pic_store *s, const char *session, char sid[64], in
     if (session) {
         sqlite3_stmt *q = NULL;
         int busy = 0;
-        if (pic_session_resolve(s, session, sid, 64) != 0) {
+        /* One another pic is working is refused before any hook runs, naming it. */
+        if (pic_session_resolve(s, session, sid, 64) != 0 || pic_lease(s, sid, PIC_LEASE_WAIT_MS) != 0) {
             sid[0] = '\0';
             return -1;
         }
@@ -809,6 +916,13 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     (void)snprintf(key, sizeof key, "ask-%lld-%09ld-%ld", (long long)(now / 1000000000), (long)(now % 1000000000),
                    (long)getpid());
     memset(&provider, 0, sizeof provider);
+    /* The provider first: a model that cannot be had leaves nothing admitted. */
+    if (model_provider(&provider, model, url, workspace, s->err, sizeof s->err) != 0) {
+        if (provider.free) {
+            provider.free(&provider);
+        }
+        return -1;
+    }
     if (strncmp(text, "/skill:", 7) == 0) { /* a skill: submit its instructions and the arguments */
         pic_skills skills;
         int found = 0;
@@ -817,6 +931,7 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
             pic_skills_free(&skills);
         }
         if (found < 0) {
+            provider.free(&provider);
             return -1;
         }
     } else {
@@ -827,19 +942,24 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     if (s->hooks && hook_conversation(s, session, sid, &fresh, text, &first) != 0) {
         free(expanded);
         end_own(s, sid);
+        provider.free(&provider);
         return -1;
     }
     { /* images that cannot go inline become notes after the text, as Pi's */
         char *with_notes = pic_image_prepare(expanded ? expanded : text, images, &nimages, s->err, sizeof s->err);
+        s->model = built_model; /* the request keeps its model and level, to finish with them */
+        s->thinking = built_thinking;
         rc = with_notes ? pic_submit_hooked(s, key, with_notes, images, nimages, fresh ? NULL : sid[0] ? sid : session,
                                             fresh ? sid : !session ? ask_new_id : NULL, first, &duplicate, joined,
                                             sizeof joined)
                         : -1;
+        s->model = s->thinking = NULL;
         free(with_notes);
     }
     free(expanded);
     if (rc != 0) {
         end_own(s, sid);
+        provider.free(&provider);
         return -1;
     }
     { /* this request runs first, and commands steer it, whatever else the journal holds */
@@ -861,12 +981,8 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     if (session != joined && joined[0] && quiet) {
         (void)snprintf(last_session, sizeof last_session, "%s", joined);
     }
-    if (model_provider(&provider, model, url, workspace, s->err, sizeof s->err) != 0) {
-        if (provider.free) {
-            provider.free(&provider);
-        }
-        return -1;
-    }
+    s->provider_for = provider_for;
+    s->session_only = 1; /* its own conversation's requests: another's unfinished one is left to it */
     pic_events_init(&events, stdout, stderr, json_events, !json_events && (force_stream || isatty(STDOUT_FILENO)));
     s->events = &events;
     if (context_window >= 0) {
@@ -1202,7 +1318,7 @@ static const char repl_help[] =
     "  /log                 this conversation so far\n"
     "  /name NAME           name this conversation\n"
     "  /fork [ENTRY]        branch this conversation (from ENTRY, see /log)\n"
-    "  /compact [FOCUS]     summarize the history before the next message\n"
+    "  /compact [FOCUS]     summarize the history now\n"
     "  /model [NAME]        show or change the model (provider/model)\n"
     "  /NAME [ARGS]         a prompt template (pic prompts lists them)\n"
     "  /skill:NAME [ARGS]   a skill (pic skills lists them)\n"
@@ -1547,6 +1663,9 @@ int main(int argc, char **argv) {
         (void)unsetenv("PIC_HOOK_OWNER");
     }
     pic_cred_adopt(); /* the master key a parent pic handed over, before anything can spawn */
+    if (argc > 1 && strcmp(argv[1], "help") == 0) { /* the manual, compiled in */
+        return pic_help_command(argc - 2, argv + 2);
+    }
     for (int h = 1; h < argc; h++) { /* --help anywhere among the options */
         if (strcmp(argv[h], "--help") == 0 || strcmp(argv[h], "-h") == 0) {
             print_usage(stdout);
@@ -1738,9 +1857,7 @@ int main(int argc, char **argv) {
     }
     if (!model) {
         static char saved[256];
-        char *def = setting("defaultModel");
-        (void)snprintf(saved, sizeof saved, "%s", def && *def ? def : default_model);
-        free(def);
+        initial_model(saved, sizeof saved);
         model = saved;
     }
     if (i < argc && strcmp(argv[i], "ps") == 0) { /* picu_proc in ~/.pic/pic.sqlite */
@@ -1904,22 +2021,9 @@ int main(int argc, char **argv) {
         return repl(db, workspace, model, exec_seconds, argv[i + 2]);
     }
     if (open_store(&s, db) != 0) {
-        /* hooks end runs as a pic dies (the terminal's signal-time launcher):
-         * a request it cancelled may hold the journal a while yet. */
-        int ending = strcmp(argv[i], "hooks") == 0 && argc - i == 3 && strcmp(argv[i + 1], "end") == 0;
-        for (int tries = 0; ending && tries < 600 && strstr(s.err, "owned by another pic process"); tries++) {
-            pic_close(&s);
-            (void)usleep(100000);
-            if (open_store(&s, db) == 0) {
-                s.err[0] = '\0';
-                break;
-            }
-        }
-        if (!ending || s.err[0]) {
-            fprintf(stderr, "pic: %s\n", s.err);
-            pic_close(&s);
-            return 1;
-        }
+        fprintf(stderr, "pic: %s\n", s.err);
+        pic_close(&s);
+        return 1;
     }
     {
         char real[PATH_MAX];
@@ -1952,6 +2056,39 @@ int main(int argc, char **argv) {
             puts(duplicate ? "duplicate: already admitted" : "admitted");
         }
         end_own(&s, sid);
+    } else if (strcmp(argv[i], "compact") == 0 && argc - i >= 2 && argc - i <= 4 && strcmp(argv[i + 1], "--now") == 0) {
+        /* Pi's /compact: at once, with this model (its events with --json). */
+        pic_provider provider;
+        sqlite3_int64 seq = 0;
+        memset(&provider, 0, sizeof provider);
+        rc = model_provider(&provider, model, NULL, workspace, s.err, sizeof s.err);
+        if (rc == 0) {
+            if (context_window >= 0) {
+                provider.context_window = context_window;
+            }
+            if (json_events) {
+                pic_events_init(&events, stdout, stderr, 1, 0);
+                s.events = &events;
+            }
+            catch_interrupt();
+            rc = pic_compact_now(&s, &provider, argc - i >= 3 ? argv[i + 2] : "latest", argc - i == 4 ? argv[i + 3] : NULL,
+                                 &seq);
+            s.events = NULL;
+        }
+        if (provider.free) {
+            provider.free(&provider);
+        }
+        if (rc == 0 && !json_events) {
+            sqlite3_stmt *q = NULL;
+            if (sqlite3_prepare_v2(s.db, "SELECT coalesce(tokens_before, 0) FROM pic_entry WHERE seq = ?", -1, &q, NULL) ==
+                SQLITE_OK) {
+                sqlite3_bind_int64(q, 1, seq);
+                if (sqlite3_step(q) == SQLITE_ROW) {
+                    printf("compacted %lld tokens of history into a summary\n", (long long)sqlite3_column_int64(q, 0));
+                }
+            }
+            sqlite3_finalize(q);
+        }
     } else if (strcmp(argv[i], "compact") == 0 && argc - i <= 3) {
         char id[64];
         rc = pic_compact_request(&s, argc - i >= 2 ? argv[i + 1] : "latest", argc - i == 3 ? argv[i + 2] : NULL, id,
@@ -2110,7 +2247,7 @@ int main(int argc, char **argv) {
             puts("cancelled");
         }
     } else if (strcmp(argv[i], "run") == 0) {
-        const char *provider_name = NULL, *script = NULL, *url = NULL;
+        const char *provider_name = NULL, *script = NULL, *url = NULL, *only = NULL;
         pic_provider provider;
         memset(&provider, 0, sizeof provider);
         for (int j = i + 1; j < argc; j += 2) {
@@ -2118,7 +2255,9 @@ int main(int argc, char **argv) {
                 pic_close(&s);
                 return usage();
             }
-            if (strcmp(argv[j], "--script") == 0) {
+            if (strcmp(argv[j], "--session") == 0) {
+                only = argv[j + 1];
+            } else if (strcmp(argv[j], "--script") == 0) {
                 script = argv[j + 1];
             } else if (strcmp(argv[j], "--provider") == 0) {
                 provider_name = argv[j + 1];
@@ -2138,9 +2277,28 @@ int main(int argc, char **argv) {
             rc = pic_provider_script(&provider, script);
         } else if (!script) {
             rc = model_provider(&provider, model, url, workspace, s.err, sizeof s.err);
+            s.provider_for = provider_for; /* each request finishes with its own model */
         } else {
             pic_close(&s);
             return usage();
+        }
+        if (rc == 0 && only) { /* only that conversation's requests, its unfinished one first */
+            char sid[64];
+            sqlite3_stmt *q = NULL;
+            rc = pic_session_resolve(&s, only, sid, sizeof sid);
+            if (rc == 0 && sqlite3_prepare_v2(s.db, "SELECT coalesce(min(id), 0) FROM pic_submission WHERE session_id = ?"
+                                                    " AND status = 'admitted'", -1, &q, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(q, 1, sid, -1, SQLITE_STATIC);
+                if (sqlite3_step(q) == SQLITE_ROW) {
+                    s.running = sqlite3_column_int64(q, 0);
+                }
+                sqlite3_finalize(q);
+            }
+            s.session_only = 1;
+            if (rc == 0 && !s.running) {
+                (void)snprintf(s.err, sizeof s.err, "conversation %s has no unfinished request", sid);
+                rc = -1;
+            }
         }
         if (rc == 0) {
             if (context_window >= 0) {

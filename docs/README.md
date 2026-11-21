@@ -5,7 +5,7 @@
 | [manual/](manual/start.md) | users | how pic behaves, one topic per file |
 | [reference/](reference/cli.md) | users | tables of flags, [settings](reference/settings.md), [environment variables](reference/env.md), [keys](reference/keys.md), [slash commands](reference/slash.md), [RPC commands](reference/rpc-commands.md), [events](reference/events.md) and [hook events](reference/hook-events.md), checked against the code |
 | [dev/](dev/architecture.md) | contributors | [architecture](dev/architecture.md), [durability](dev/durability.md), [testing](dev/testing.md), [landing](dev/landing.md), [vendoring](dev/vendoring.md), [Fil-C](dev/filc.md) |
-| [design/](design/implementation-plan.md) | contributors | decisions in force and proposals: [the plan](design/implementation-plan.md), [the credential project](design/credential-project.md), [the context API](design/context-api-proposal.md) |
+| [design/](design/implementation-plan.md) | contributors | decisions in force and proposals: [the plan](design/implementation-plan.md), [the credential project](design/credential-project.md), [the context API](design/context-api-proposal.md), [the shared journal](design/shared-store.md) |
 | [archive/](archive/README.md) | anyone | dated evidence and superseded studies, read-only |
 
 Where a change is documented is in [AGENTS.md](../AGENTS.md).

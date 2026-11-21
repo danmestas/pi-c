@@ -21,8 +21,7 @@ printf '%s\n' "$out" | grep -qF 'entry 2 1 assistant | [{"type":"thinking","thin
     fail "reply not converted to the neutral form"
 printf '%s\n' "$out" | grep -q '^entry 4 1 answer | \[{"type":"text","text":"done"}\]$' || fail "answer"
 printf '%s\n' "$out" | grep -q '^generation 1 1.0.1 done stop=toolUse' || fail "stop reasons not renamed"
-[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 14 ] || fail "version not 14"
-[ "$(sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name = 'pic_entry_effect'")" = 1 ] || fail "no pic_entry_effect index"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 15 ] || fail "version not 15"
 # Version 8 adds the queue of steering and follow-up messages, empty.
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_queued")" = 0 ] || fail "no empty pic_queued"
 # Version 9 adds images and their attachments, empty.
@@ -53,7 +52,7 @@ sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
 pic check > /dev/null || fail "v8: setup"
 sqlite3 "$DB" "DROP TABLE pic_attachment; DROP TABLE pic_image; UPDATE pic_meta SET value='8' WHERE key='schema_version'"
 pic check > /dev/null || fail "v8: migrated journal fails pic check"
-[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 14 ] || fail "v8: version not 14"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 15 ] || fail "v8: version not 15"
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_entry")" = 4 ] || fail "v8: entries lost"
 printf 'text done\n' > "$T/script"
 pic submit job-3 'more' > /dev/null
@@ -74,7 +73,7 @@ sqlite3 "$DB" "DROP TABLE pic_image; CREATE TABLE pic_image(hash TEXT PRIMARY KE
   INSERT INTO pic_attachment(entry_seq, ordinal, image) VALUES(1, 0, 'a'), (1, 1, 'b');
   UPDATE pic_meta SET value='9' WHERE key='schema_version'"
 pic dump > /dev/null || fail "v9: migrated journal does not open"
-[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 14 ] || fail "v9: version not 14"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 15 ] || fail "v9: version not 15"
 [ "$(sqlite3 "$DB" "SELECT group_concat(hash || ' ' || mime || ' ' || width || 'x' || height || ' ' || (data IS NULL), ', ') FROM pic_image")" = \
     'a image/png 1x1 0, b image/png 0x0 1' ] || fail "v9: images: $(sqlite3 "$DB" 'SELECT * FROM pic_image')"
 printf 'PASS: a schema-9 journal gets image sizes and sniffed types\n'
@@ -101,7 +100,7 @@ sqlite3 "$DB" "INSERT INTO pic_image VALUES('$HASH', 'image/png', 1, 1, 70, X'$P
   UPDATE pic_meta SET value='10' WHERE key='schema_version'"
 before=$(sqlite3 "$DB" "SELECT group_concat(seq || kind || parent_seq || body, '|') FROM pic_entry")
 pic check > /dev/null || fail "v10: migrated journal fails pic check"
-[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 14 ] || fail "v10: version not 14"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 15 ] || fail "v10: version not 15"
 [ "$(sqlite3 "$DB" "SELECT group_concat(seq || kind || parent_seq || body, '|') FROM pic_entry")" = "$before" ] || fail "v10: entries changed"
 [ "$(sqlite3 "$DB" "SELECT text || ' ' || state FROM pic_queued")" = 'later, please cleared' ] || fail "v10: queue lost"
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_attachment a JOIN pic_image i ON i.hash = a.image")" = 2 ] || fail "v10: images lost"
@@ -133,7 +132,7 @@ sqlite3 "$DB" "PRAGMA legacy_alter_table=ON;
 before=$(sqlite3 "$DB" "SELECT group_concat(id || request_key || status || coalesce(error, '-') || session_id, '|') FROM pic_submission")
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_submission")" = 2 ] || fail "v11: setup rows"
 pic check > /dev/null || fail "v11: migrated journal fails pic check"
-[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 14 ] || fail "v11: version not 14"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 15 ] || fail "v11: version not 15"
 [ "$(sqlite3 "$DB" "SELECT group_concat(id || request_key || status || coalesce(error, '-') || session_id, '|') FROM pic_submission")" = "$before" ] ||
     fail "v11: requests changed"
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_submission WHERE trial IS NULL AND max_requests IS NULL AND stop_reason IS NULL")" = 2 ] ||
@@ -173,7 +172,7 @@ sqlite3 "$DB" "PRAGMA legacy_alter_table=ON; DROP TRIGGER pic_entry_link;
 before=$(sqlite3 "$DB" "SELECT group_concat(seq || kind || coalesce(parent_seq, '-') || body, '|') FROM pic_entry")
 gens=$(sqlite3 "$DB" "SELECT group_concat(id || state || purpose || coalesce(entry_seq, '-'), '|') FROM pic_generation")
 pic check > /dev/null || fail "v12: migrated journal fails pic check"
-[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 14 ] || fail "v12: version not 14"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 15 ] || fail "v12: version not 15"
 [ "$(sqlite3 "$DB" "SELECT group_concat(seq || kind || coalesce(parent_seq, '-') || body, '|') FROM pic_entry")" = "$before" ] ||
     fail "v12: entries changed"
 [ "$(sqlite3 "$DB" "SELECT group_concat(id || state || purpose || coalesce(entry_seq, '-'), '|') FROM pic_generation")" = "$gens" ] ||
@@ -187,14 +186,39 @@ pic submit job-12 'after the migration' > /dev/null
 pic run --script "$T/script" > /dev/null
 pic check > /dev/null || fail "v12: journal broken after new work"
 printf 'PASS: a schema-12 journal migrates to branch summaries and keeps working\n'
-# A version-13 journal (no index of tool results by call): migrated to 14
+
+# A version-13 journal gains the index of result entries by effect and the
+# model and thinking level each request is admitted with; a version-14 one
+# (with the index, or without it) gains what it lacks. Old requests have no
+# model (whatever runs them).
+for from in 13 14 14-no-index; do
+    DB="$T/v$from.sqlite"
+    sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
+    pic check > /dev/null || fail "v$from: setup"
+    case $from in
+    13) undo="DROP INDEX pic_entry_effect;" v=13 ;;
+    14) undo="" v=14 ;;
+    *) undo="DROP INDEX pic_entry_effect;" v=14 ;;
+    esac
+    sqlite3 "$DB" "$undo ALTER TABLE pic_submission DROP COLUMN model; ALTER TABLE pic_submission DROP COLUMN thinking;
+      UPDATE pic_meta SET value='$v' WHERE key='schema_version'"
+    pic check > /dev/null || fail "v$from: migrated journal fails pic check"
+    [ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 15 ] || fail "v$from: version not 15"
+    [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_submission WHERE model IS NULL AND thinking IS NULL")" = 1 ] ||
+        fail "v$from: old requests given a model"
+    [ "$(sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'pic_entry_effect'")" = 1 ] ||
+        fail "v$from: no pic_entry_effect index"
+done
+printf 'PASS: schema-13 and schema-14 journals migrate to admitted models and the effect index\n'
+
+# A version-13 journal (no index of tool results by call): migrated to 15
 # with pic_entry_effect, which settling a call and pic check search by.
-DB="$T/v13.sqlite"
+DB="$T/v13-index.sqlite"
 sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
 pic check > /dev/null || fail "v13: setup"
 sqlite3 "$DB" "DROP INDEX pic_entry_effect; UPDATE pic_meta SET value='13' WHERE key='schema_version'"
 pic check > /dev/null || fail "v13: migrated journal fails pic check"
-[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 14 ] || fail "v13: version not 14"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 15 ] || fail "v13: version not 15"
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'pic_entry_effect' AND tbl_name = 'pic_entry'")" = 1 ] ||
     fail "v13: no pic_entry_effect index"
 sqlite3 "$DB" "EXPLAIN QUERY PLAN SELECT 1 FROM pic_entry WHERE effect_id = 1 AND kind = 'tool_result'" | grep -q pic_entry_effect ||
@@ -203,3 +227,20 @@ pic submit job-13 'after the migration' > /dev/null
 pic run --script "$T/script" > /dev/null
 pic check > /dev/null || fail "v13: journal broken after new work"
 printf 'PASS: a schema-13 journal gets the index of tool results by call\n'
+# A migration needs every other pic out of the journal (each holds the journal
+# lock shared while it has it open): refused while one is there, done once it
+# has gone.
+DB="$T/held.sqlite"
+sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
+perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_SH) or die; open(my $g, ">", $ARGV[1]); close $g; sleep 1 while !-e $ARGV[2]' \
+    "$DB.pic-lock" "$T/held" "$T/release" &
+other=$!
+i=0
+while [ ! -e "$T/held" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "held: the other holder did not start"; sleep 0.1; done
+if pic check > /dev/null 2> "$T/held.err"; then touch "$T/release"; fail "held: migrated under another pic"; fi
+touch "$T/release"
+wait "$other"
+grep -q 'needs migrating to schema .* and another pic process has it open' "$T/held.err" || fail "held: $(cat "$T/held.err")"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 3 ] || fail "held: the journal was changed"
+pic check > /dev/null || fail "held: not migrated once the other pic had gone"
+printf 'PASS: a journal is not migrated under another pic, and is once it has gone\n'

@@ -1,12 +1,31 @@
 # Differences from Pi
 
-pic does what Pi does. Where it does something differently, it is listed here.
+pic does what Pi does. Where it does something differently, or leaves something out, it is listed
+here.
 
 ## Sessions and state
 
 - A session is a conversation in the journal, not a file; `pic export --pi` writes Pi session lines
   when you need them.
 - pic has no extensions and no subscription login.
+- There is no `--resume` or `-r`: continue the latest conversation with `-c`, another with
+  `--session ID`, or pick one with `/resume` in the terminal interface.
+- `/import` and `pic import` keep the text of a Pi session's messages, not its tool calls, images or
+  other entries.
+- Settings are pic's own, in `~/.pic/pic.sqlite`; there are no project-level settings files.
+
+## Tools
+
+- `write` replaces a file unconditionally in Pi. In pic it is refused once, with the file's current
+  text, when another conversation running in the same project changed the file after this one last
+  saw it; writing again replaces it ([tools](tools.md#a-file-another-conversation-changed)). It
+  cannot happen with one conversation at a time.
+
+## Modes
+
+- `--mode json` is refused: pic's JSON events come with `--json`. `--mode rpc` is the only mode
+  besides the default.
+- pic has no MCP client: no `/mcp` and no `pi mcp`.
 
 ## RPC mode
 
@@ -19,6 +38,7 @@ answered with an error that says so.
 
 ## The terminal interface
 
+- Images are attached and sent, but not drawn inline in the transcript.
 - Some default keys are Claude Code's rather than Pi's; [the key reference](../reference/keys.md)
   lists them with the reasons.
 - pic warns about a key two actions claim; Pi detects the conflict but shows no message.
