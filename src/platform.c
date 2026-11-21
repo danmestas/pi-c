@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -29,18 +30,26 @@ static uint64_t host_mono_ns(void) {
 
 static int host_entropy(void *buf, size_t n) { return getentropy(buf, n); }
 
-static int host_lock(const char *path) {
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        return -1;
-    }
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        int e = errno;
+static int host_lock(const char *path, int shared) {
+    for (;;) {
+        struct stat at, held;
+        int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            return -1;
+        }
+        if (flock(fd, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0) {
+            int e = errno;
+            close(fd);
+            errno = e;
+            return -2;
+        }
+        /* A holder may remove its lock file as it lets go: a lock on a file
+         * no longer at the path is nobody's, so take the one that is. */
+        if (fstat(fd, &held) == 0 && stat(path, &at) == 0 && at.st_ino == held.st_ino && at.st_dev == held.st_dev) {
+            return fd;
+        }
         close(fd);
-        errno = e;
-        return -2;
     }
-    return fd;
 }
 
 static void host_unlock(int handle) { close(handle); }

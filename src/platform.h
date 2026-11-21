@@ -16,12 +16,14 @@ typedef struct pic_platform {
     uint64_t (*mono_ns)(void);
     /* Fills buf with n (at most 256) random bytes: 0, or -1 with errno. */
     int (*entropy)(void *buf, size_t n);
-    /* Takes the exclusive lock named by path without waiting. A handle
-     * (>= 0) on success; -1 with errno when the lock cannot be opened; -2
-     * with errno (EWOULDBLOCK: someone else holds it) when it is not taken.
-     * The lock lasts until unlock() or until this process and the children
-     * it forks have all exited. */
-    int (*lock)(const char *path);
+    /* Takes the lock named by path without waiting: shared with other
+     * shared holders when SHARED, else exclusive. A handle (>= 0) on
+     * success; -1 with errno when the lock cannot be opened; -2 with errno
+     * (EWOULDBLOCK: someone else holds it) when it is not taken. The lock
+     * lasts until unlock() or until this process and the children it forks
+     * have all exited. The file may be removed by its exclusive holder; the
+     * lock taken is always on the file now at the path. */
+    int (*lock)(const char *path, int shared);
     void (*unlock)(int handle);
     /* pic_input_read (input.h) dispatches here. */
     char *(*input_read)(const char *path, size_t max, int flags, size_t *len, int *truncated);

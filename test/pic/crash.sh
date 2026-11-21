@@ -60,35 +60,40 @@ pic submit job-1 'make notes' > /dev/null
 pic run --script "$T/script"
 verify clean 1 done
 
-# A concurrently running pic must be refused immediately, not queued.
+# A second pic beside a running one leaves the running request to its owner:
+# it neither runs it too nor takes its unfinished call for abandoned.
 fresh fence
 pic submit job-1 'make notes' > /dev/null
-printf 'tool exec touch holding; %s\ntext done\n' "$HOLD" > "$T/slow"
+printf 'tool exec touch holding; echo ran >> "%s"; %s\ntext done\n' "$T/ledger" "$HOLD" > "$T/slow"
 pic run --script "$T/slow" &
 holder=$!
 await "$WS/holding"
-second=0
-pic run --script "$T/slow" > "$T/fence.out" 2> "$T/fence.err" || second=$?
-if [ "$second" -eq 0 ]; then
-    # Evidence for a failure seen only under the CI runner (2026-11-19).
-    {
-        echo "--- fence diagnostics"
-        if kill -0 "$holder" 2>/dev/null; then echo "first writer: alive (pid $holder)"; else echo "first writer: gone"; fi
-        ps -o pid,ppid,pgid,stat,command -ax | grep -F "$PIC" | grep -v grep || true
-        ls -la "$T" | grep -E 'fence' || true
-        echo "second writer stdout:"; cat "$T/fence.out"
-        echo "second writer stderr:"; cat "$T/fence.err"
-        ulimit -a
-    } >&2
-    touch "$WS/release"
-    wait "$holder" || true
-    pic dump >&2 || true
-    fail "second writer was admitted"
-fi
+pic run --script "$T/slow" > "$T/fence.out" 2> "$T/fence.err" || { touch "$WS/release"; fail "second pic beside a running one: $(cat "$T/fence.err")"; }
+grep -q 'request job-1 is being run by another pic process (pid [0-9]*); left to it' "$T/fence.err" ||
+    { touch "$WS/release"; fail "second pic did not say what it left: $(cat "$T/fence.err")"; }
+pic dump | grep -q '^effect 1 .* bash started safe=0 ' || { touch "$WS/release"; fail "fence: the running call was disturbed: $(pic dump | grep '^effect')"; }
+pic check > /dev/null || { touch "$WS/release"; fail "fence: integrity check beside a running pic"; }
 touch "$WS/release"
-grep -q 'owned by another pic process' "$T/fence.err" || fail "second writer error: $(cat "$T/fence.err")"
 wait "$holder"
-printf 'PASS: second writer refused while the first runs\n'
+pic dump | grep -q '^effect 1 .* bash done safe=0 ' || fail "fence: effect not done"
+pic dump | grep -q '^submission 1 job-1 answered ' || fail "fence: not answered"
+[ "$(lines)" = 1 ] || fail "fence: command ran $(lines) times"
+printf 'PASS: a second pic leaves a running request to its owner\n'
+
+# A pic from before journals were shared holds the journal lock exclusively
+# for its whole run: beside one, this pic is refused.
+fresh oldpic
+pic submit job-1 'make notes' > /dev/null
+perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; open(my $g, ">", $ARGV[1]); close $g; sleep 1 while !-e $ARGV[2]' \
+    "$DB.pic-lock" "$WS/holding" "$WS/release" &
+holder=$!
+await "$WS/holding"
+if pic dump > /dev/null 2> "$T/oldpic.err"; then touch "$WS/release"; fail "oldpic: opened beside an exclusive owner"; fi
+touch "$WS/release"
+wait "$holder"
+grep -q 'owned by another pic process' "$T/oldpic.err" || fail "oldpic error: $(cat "$T/oldpic.err")"
+pic check > /dev/null || fail "oldpic: check after the owner left"
+printf 'PASS: refused beside an exclusive owner of the journal lock\n'
 
 effect_result() { pic dump | grep '^effect 1 ' | sed 's/^[^|]*| //'; }
 run_one() { # run_one NAME SCRIPT_LINE [pic options]: fresh db, run one exec, then answer
@@ -170,7 +175,8 @@ sleep 2
 [ ! -f "$WS/late" ] || fail "interrupt: command outlived a Ctrl-C"
 printf 'PASS: Ctrl-C to the group aborts the running command and cancels the request\n'
 
-# A symlink to a running pic's database is the same database: refused at once.
+# A symlink to a running pic's database is the same database: its request is
+# seen to be running there, and left.
 printf 'tool exec touch holding; %s\ntext done\n' "$HOLD" > "$T/slower"
 fresh alias
 pic submit job-1 'make notes' > /dev/null
@@ -178,14 +184,14 @@ ln -s "$DB" "$T/alias-link.sqlite"
 pic run --script "$T/slower" &
 holder=$!
 await "$WS/holding"
-if "$PIC" --db "$T/alias-link.sqlite" --workspace "$WS" run --script "$T/slower" 2> "$T/alias.err"; then
-    touch "$WS/release"
-    fail "alias: second writer through a symlink was admitted"
-fi
+"$PIC" --db "$T/alias-link.sqlite" --workspace "$WS" run --script "$T/slower" 2> "$T/alias.err" ||
+    { touch "$WS/release"; fail "alias: $(cat "$T/alias.err")"; }
+grep -q 'is being run by another pic process' "$T/alias.err" || { touch "$WS/release"; fail "alias: $(cat "$T/alias.err")"; }
+pic dump | grep -q '^effect 1 .* bash started safe=0 ' || { touch "$WS/release"; fail "alias: the running call was disturbed"; }
 touch "$WS/release"
-grep -q 'owned by another pic process' "$T/alias.err" || fail "alias error: $(cat "$T/alias.err")"
 wait "$holder"
-printf 'PASS: second writer refused through a symlinked path\n'
+pic dump | grep -q '^submission 1 job-1 answered ' || fail "alias: not answered"
+printf 'PASS: a symlinked path reaches the same running request\n'
 
 # Provider failures: transient ones are retried as new journaled attempts, up
 # to three per turn; others fail the submission at once with the error kept.

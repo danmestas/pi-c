@@ -1,16 +1,20 @@
-/* Storage: one libfossil-hosted SQLite database owned by exactly one pic process. */
+/* Storage: one libfossil-hosted SQLite database, shared by the pic processes
+ * of a workspace; each conversation is worked by one of them at a time
+ * (docs/design/shared-store.md). */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "libfossil.h"
 #include "pic.h"
 #include "platform.h"
 #include "sqlar.h"
+#include "userdb.h"
 
 /* Application tables and Fossil repositories share this file; libfossil
  * requires foreign_keys OFF, so pic_check() enforces references by hand. */
@@ -238,7 +242,38 @@ int pic_exec(pic_store *s, const char *sql) {
     return 0;
 }
 
-int pic_begin(pic_store *s) { return pic_exec(s, "BEGIN IMMEDIATE"); }
+#ifdef PIC_FAULTS
+/* A write begun while one of this connection's statements is mid-row fails
+ * with SQLITE_BUSY_SNAPSHOT once another process has committed since that
+ * statement's first row; no wait gets past it. Dev builds stop at the first
+ * write that could: at pic_begin, and at a row written with no transaction
+ * begun. */
+static void no_open_read(sqlite3 *db) {
+    for (sqlite3_stmt *q = sqlite3_next_stmt(db, NULL); q; q = sqlite3_next_stmt(db, q)) {
+        if (sqlite3_stmt_busy(q) && sqlite3_stmt_readonly(q)) {
+            fprintf(stderr, "pic: internal: a write begun under an open read: %s\n", sqlite3_sql(q));
+            abort();
+        }
+    }
+}
+
+static void on_row_written(void *db, int op, const char *schema, const char *table, sqlite3_int64 rowid) {
+    (void)op;
+    (void)schema;
+    (void)table;
+    (void)rowid;
+    if (sqlite3_get_autocommit(db)) {
+        no_open_read(db);
+    }
+}
+#endif
+
+int pic_begin(pic_store *s) {
+#ifdef PIC_FAULTS
+    no_open_read(s->db);
+#endif
+    return pic_exec(s, "BEGIN IMMEDIATE");
+}
 int pic_commit(pic_store *s) { return pic_exec(s, "COMMIT"); }
 
 void pic_rollback(pic_store *s) {
@@ -247,27 +282,283 @@ void pic_rollback(pic_store *s) {
     }
 }
 
-/* A second pic process is refused, not queued. The lock is released by the
- * kernel when its holders exit or crash. A running command's supervisor holds it
- * too, so a restarted pic waits (briefly) until that cleanup is over. The path
- * lock alone can be bypassed with a symlink or hardlink; SQLite's exclusive
- * locking mode, set at open, fences on the file itself. */
-static int take_lock(pic_store *s, const char *db_path) {
-    char path[4096];
-    int n = snprintf(path, sizeof path, "%s.pic-lock", db_path);
-    if (n < 0 || (size_t)n >= sizeof path) {
-        return fail(s, "database path too long");
-    }
-    for (int tries = 0; (s->lock_fd = pic_platform_get()->lock(path)) < 0; tries++) {
+/* How long a write waits for another process's write transaction. They are
+ * a few statements and one fsync each; past this the statement fails, the
+ * process stops as on any storage error, and its work is recovered. */
+#define JOURNAL_BUSY_MS 30000
+/* How long open waits for the journal lock, and a claimer for a lease: a
+ * holder that is on its way out (a killed pic's command supervisor) lets go
+ * within moments. */
+#define LOCK_WAIT_MS 1000
+
+static int host(void) { return pic_platform_get() == pic_platform_host(); }
+
+/* The journal lock, <journal>.pic-lock: every open store holds it shared;
+ * creating or migrating the schema takes it exclusive, so that never
+ * happens under a running pic. A pic from before journals were shared takes
+ * it exclusive for its whole run, and so is kept apart from these. Waits up
+ * to WAIT_MS. 0; 1 when another process holds it the other way; -1. */
+static int journal_lock(pic_store *s, int shared, int wait_ms) {
+    for (int waited = 0;; waited += 20) {
+        s->lock_fd = pic_platform_get()->lock(s->lock_path, shared);
+        if (s->lock_fd >= 0) {
+            return 0;
+        }
         if (s->lock_fd == -1) {
-            return fail(s, "cannot open lock %s: %s", path, strerror(errno));
+            return fail(s, "cannot open lock %s: %s", s->lock_path, strerror(errno));
         }
-        if (errno != EWOULDBLOCK || tries >= 20) {
-            return fail(s, "database is owned by another pic process");
+        s->lock_fd = -1;
+        if (errno != EWOULDBLOCK) {
+            return fail(s, "cannot lock %s: %s", s->lock_path, strerror(errno));
         }
-        (void)usleep(50000);
+        if (waited >= wait_ms) {
+            return 1;
+        }
+        (void)usleep(20000);
+    }
+}
+
+static void journal_unlock(pic_store *s) {
+    if (s->lock_fd >= 0) {
+        pic_platform_get()->unlock(s->lock_fd);
+        s->lock_fd = -1;
+    }
+}
+
+/* The locks are named by the journal's real path, so every path to one
+ * journal reaches the same locks. */
+static int lock_paths(pic_store *s, const char *db_path) {
+    char real[4096], dir[4096];
+    const char *slash = strrchr(db_path, '/'), *base = slash ? slash + 1 : db_path;
+    size_t n;
+    if (host() && realpath(db_path, real)) {
+        db_path = real;
+    } else if (host()) { /* not there yet: its directory's real path */
+        if (slash && (size_t)(slash - db_path) < sizeof dir) {
+            memcpy(dir, db_path, (size_t)(slash - db_path));
+            dir[slash - db_path] = '\0';
+        } else {
+            (void)snprintf(dir, sizeof dir, ".");
+        }
+        if (realpath(slash == db_path ? "/" : dir, real) && strlen(real) + strlen(base) + 2 < sizeof real) {
+            n = strlen(real);
+            (void)snprintf(real + n, sizeof real - n, "%s%s", n && real[n - 1] == '/' ? "" : "/", base);
+            db_path = real;
+        }
+    }
+    n = strlen(db_path) + sizeof ".pic-leases";
+    s->lock_path = malloc(n);
+    s->lease_dir = malloc(n);
+    if (!s->lock_path || !s->lease_dir) {
+        return fail(s, "out of memory");
+    }
+    (void)snprintf(s->lock_path, n, "%s.pic-lock", db_path);
+    (void)snprintf(s->lease_dir, n, "%s.pic-leases", db_path);
+    return 0;
+}
+
+/* ---- conversation leases ----------------------------------------------- */
+
+struct pic_lease {
+    char session[64];
+    int handle;
+};
+
+/* <journal>.pic-leases/ID; an id that is not plain is named by its bytes. */
+static int lease_path(pic_store *s, const char *session, char *out, size_t cap) {
+    char name[160];
+    size_t n = strlen(session);
+    if (n > 0 && n < 64 && session[0] != '.' &&
+        strspn(session, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == n) {
+        (void)snprintf(name, sizeof name, "%s", session);
+    } else {
+        if (n >= 64) {
+            return fail(s, "conversation id too long");
+        }
+        name[0] = '%';
+        for (size_t i = 0; i < n; i++) {
+            (void)snprintf(name + 1 + 2 * i, 3, "%02x", (unsigned char)session[i]);
+        }
+        name[1 + 2 * n] = '\0';
+    }
+    return snprintf(out, cap, "%s/%s", s->lease_dir, name) < (int)cap ? 0 : fail(s, "database path too long");
+}
+
+static struct pic_lease *lease_find(pic_store *s, const char *session) {
+    for (size_t i = 0; i < s->nleases; i++) {
+        if (strcmp(s->leases[i].session, session) == 0) {
+            return &s->leases[i];
+        }
+    }
+    return NULL;
+}
+
+int pic_leased(pic_store *s, const char *session) { return lease_find(s, session) != NULL; }
+
+/* The pid a lease file names, or 0. */
+static long lease_pid(const char *path) {
+    char buf[32] = "";
+    long pid = 0;
+    int fd = host() ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+    if (fd >= 0) {
+        ssize_t n = read(fd, buf, sizeof buf - 1);
+        close(fd);
+        pid = n > 0 ? strtol(buf, NULL, 10) : 0;
+    }
+    return pid > 0 ? pid : 0;
+}
+
+long pic_lease_holder(pic_store *s, const char *session) {
+    char path[4096];
+    struct stat st;
+    int h;
+    if (lease_find(s, session)) {
+        return (long)getpid();
+    }
+    if (lease_path(s, session, path, sizeof path) != 0 || (host() && stat(path, &st) != 0)) {
+        return 0; /* never leased, or let go cleanly */
+    }
+    h = pic_platform_get()->lock(path, 0);
+    if (h >= 0) { /* left by a crash: nobody's */
+        pic_platform_get()->unlock(h);
+        return 0;
+    }
+    if (h == -1 || errno != EWOULDBLOCK) {
+        return 0;
+    }
+    h = (int)lease_pid(path);
+    return h ? h : -1;
+}
+
+void pic_lease_err(pic_store *s, const char *what, const char *session) {
+    long pid = pic_lease_holder(s, session);
+    char who[48] = "";
+    if (pid > 0) {
+        (void)snprintf(who, sizeof who, " (pid %ld)", pid);
+    }
+    (void)fail(s, "%s %s is in use by another pic process%s", what, session, who);
+}
+
+int pic_lease(pic_store *s, const char *session, int wait_ms) {
+    char path[4096];
+    struct pic_lease *grown;
+    int h;
+    if (lease_find(s, session)) {
+        return 0;
+    }
+    if (lease_path(s, session, path, sizeof path) != 0) {
+        return -1;
+    }
+    if (host() && mkdir(s->lease_dir, 0700) != 0 && errno != EEXIST) {
+        return fail(s, "cannot create %s: %s", s->lease_dir, strerror(errno));
+    }
+    for (int waited = 0;; waited += 20) {
+        h = pic_platform_get()->lock(path, 0);
+        if (h >= 0) {
+            break;
+        }
+        if (h == -1 || errno != EWOULDBLOCK) {
+            return fail(s, "cannot lock %s: %s", path, strerror(errno));
+        }
+        if (waited >= wait_ms) {
+            pic_lease_err(s, "conversation", session);
+            return 1;
+        }
+        (void)usleep(20000);
+    }
+    if (host()) { /* who has it, for the message another process gives; the lock is the truth */
+        int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
+        if (fd >= 0) {
+            char pid[32];
+            int n = snprintf(pid, sizeof pid, "%ld\n", (long)getpid());
+            if (write(fd, pid, (size_t)n) != n) {
+                (void)ftruncate(fd, 0);
+            }
+            close(fd);
+        }
+    }
+    grown = realloc(s->leases, (s->nleases + 1) * sizeof *grown);
+    if (!grown) {
+        pic_platform_get()->unlock(h);
+        return fail(s, "out of memory");
+    }
+    s->leases = grown;
+    (void)snprintf(grown[s->nleases].session, sizeof grown[s->nleases].session, "%s", session);
+    grown[s->nleases].handle = h;
+    s->nleases++;
+    /* Its new owner settles what the last one left unfinished. */
+    if (pic_recover_session(s, session) != 0) {
+        pic_unlease(s, session);
+        return -1;
     }
     return 0;
+}
+
+void pic_unlease(pic_store *s, const char *session) {
+    struct pic_lease *l = lease_find(s, session);
+    char path[4096], saved[PIC_ERR_CAP];
+    if (!l) {
+        return;
+    }
+    (void)snprintf(saved, sizeof saved, "%s", s->err);
+    /* Removed while still held, so no one can have locked it since. */
+    if (host() && lease_path(s, session, path, sizeof path) == 0) {
+        (void)unlink(path);
+    }
+    (void)snprintf(s->err, sizeof s->err, "%s", saved);
+    pic_platform_get()->unlock(l->handle);
+    *l = s->leases[--s->nleases];
+}
+
+/* pic_leased(session_id): this store holds its lease. */
+static void leased_fn(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    const char *id = (const char *)sqlite3_value_text(argv[0]);
+    (void)argc;
+    sqlite3_result_int(ctx, id && pic_leased(sqlite3_user_data(ctx), id));
+}
+
+/* Settles what dead processes left: every conversation with work under way
+ * whose lease is free is taken, which recovers it, and let go. One a live
+ * process holds is left alone. */
+static int recover_abandoned(pic_store *s) {
+    sqlite3_stmt *q = NULL;
+    char (*ids)[64] = NULL;
+    size_t n = 0;
+    int rc = 0;
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT u.session_id FROM pic_effect f JOIN pic_entry e ON e.seq = f.entry_seq"
+                           " JOIN pic_submission u ON u.id = e.submission_id WHERE f.state = 'started'"
+                           " UNION SELECT u.session_id FROM pic_generation g JOIN pic_submission u ON u.id = g.submission_id"
+                           " WHERE g.state = 'started'"
+                           " UNION SELECT coalesce(session_id, '') FROM pic_hook_run WHERE state = 'started'",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return fail(s, "sql: %s", sqlite3_errmsg(s->db));
+    }
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *id = (const char *)sqlite3_column_text(q, 0);
+        char (*grown)[64] = realloc(ids, (n + 1) * sizeof *ids);
+        if (!grown || !id || strlen(id) >= 64) {
+            free(grown ? grown : ids);
+            sqlite3_finalize(q);
+            return fail(s, grown ? "conversation id too long" : "out of memory");
+        }
+        ids = grown;
+        (void)snprintf(ids[n++], 64, "%s", id);
+    }
+    sqlite3_finalize(q);
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        int held = pic_leased(s, ids[i]);
+        rc = pic_lease(s, ids[i], 0);
+        if (rc == 0 && !held) {
+            pic_unlease(s, ids[i]);
+        }
+        if (rc == 1) { /* a live owner */
+            s->err[0] = '\0';
+            rc = 0;
+        }
+    }
+    free(ids);
+    return rc;
 }
 
 /* Brings an older journal up to the current schema inside the open
@@ -607,12 +898,30 @@ static int schema_version_ok(pic_store *s) {
     return rc;
 }
 
+/* Whether the journal already has this build's schema: then opening it
+ * changes nothing a running pic relies on. */
+static int schema_current(pic_store *s) {
+    sqlite3_stmt *q = NULL;
+    int current = 0;
+    if (sqlite3_prepare_v2(s->db, "SELECT value = '" PIC_SCHEMA_VERSION "' FROM pic_meta WHERE key='schema_version'", -1,
+                           &q, NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW) {
+        current = sqlite3_column_int(q, 0);
+    }
+    sqlite3_finalize(q);
+    return current;
+}
+
 int pic_open(pic_store *s, const char *db_path) {
     char *msg = NULL;
+    int rc, alone = 0;
     memset(s, 0, sizeof *s);
     s->lock_fd = -1;
-    if (take_lock(s, db_path) != 0) {
+    if (lock_paths(s, db_path) != 0) {
         return -1;
+    }
+    if ((rc = journal_lock(s, 1, LOCK_WAIT_MS)) != 0) {
+        return rc < 0 ? -1 : fail(s, "database is owned by another pic process");
     }
     if (sqlite3_open_v2(db_path, &s->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, pic_platform_get()->vfs) !=
         SQLITE_OK) {
@@ -620,7 +929,7 @@ int pic_open(pic_store *s, const char *db_path) {
     }
     /* Per connection, not process-global, so other SQLite users are unaffected. */
     if (fsl_sqlext_init(s->db, &msg, NULL) != SQLITE_OK) {
-        int rc = fail(s, "libfossil extension: %s", msg ? msg : "failed");
+        rc = fail(s, "libfossil extension: %s", msg ? msg : "failed");
         sqlite3_free(msg);
         return rc;
     }
@@ -628,21 +937,48 @@ int pic_open(pic_store *s, const char *db_path) {
         return fail(s, "cannot register sqlar functions: %s", sqlite3_errmsg(s->db));
     }
     if (sqlite3_create_function(s->db, "pic_sha3", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, sha3_fn, NULL, NULL) !=
-        SQLITE_OK) {
+            SQLITE_OK ||
+        sqlite3_create_function(s->db, "pic_leased", 1, SQLITE_UTF8, s, leased_fn, NULL, NULL) != SQLITE_OK) {
         return fail(s, "cannot register pic_sha3: %s", sqlite3_errmsg(s->db));
     }
     if (pic_transform_register(s->db) != 0) {
         return fail(s, "cannot register pic_norm_id: %s", sqlite3_errmsg(s->db));
     }
-    /* Exclusive locking means the only possible busy holder is another owner;
-     * waiting would only turn "refused" into "queued". */
-    sqlite3_busy_timeout(s->db, 0);
-    if (pic_exec(s, "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;"
-                    "PRAGMA fullfsync=ON; PRAGMA foreign_keys=OFF") != 0 ||
-        pic_begin(s) != 0) {
-        if (sqlite3_errcode(s->db) == SQLITE_BUSY) {
-            return fail(s, "database is owned by another pic process");
+    /* Other pic processes write this journal too: a write waits its turn. A
+     * platform with its own VFS is the only process there is, and keeps the
+     * journal to itself (no shared memory is asked of its VFS). */
+#ifdef PIC_FAULTS
+    (void)sqlite3_update_hook(s->db, on_row_written, s->db);
+#endif
+    if (pic_busy_wait(s->db, JOURNAL_BUSY_MS) != 0) {
+        return fail(s, "cannot set the busy handler: %s", sqlite3_errmsg(s->db));
+    }
+    if ((pic_platform_get()->vfs && pic_exec(s, "PRAGMA locking_mode=EXCLUSIVE") != 0) ||
+        pic_exec(s, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA foreign_keys=OFF") != 0) {
+        return -1;
+    }
+    /* A journal to create or migrate: with no other pic in it. Another pic
+     * may be doing just that, and then have it open for as long as it runs:
+     * so each try for the lock alone looks again, shared, at what is there. */
+    for (int waited = 0; !alone && !schema_current(s); waited += 20) {
+        journal_unlock(s);
+        if ((rc = journal_lock(s, 0, 0)) < 0) {
+            return -1;
         }
+        if (rc == 0) {
+            alone = 1;
+            break;
+        }
+        if (waited >= 2 * LOCK_WAIT_MS) {
+            return fail(s, "this journal needs migrating to schema " PIC_SCHEMA_VERSION
+                           " and another pic process has it open; let it finish, then run pic again");
+        }
+        (void)usleep(20000);
+        if ((rc = journal_lock(s, 1, LOCK_WAIT_MS)) != 0) {
+            return rc < 0 ? -1 : fail(s, "database is owned by another pic process");
+        }
+    }
+    if (pic_begin(s) != 0) {
         return -1;
     }
     if (pic_exec(s, schema_sql) != 0 || migrate(s) != 0 || pic_exec(s, link_sql) != 0 ||
@@ -651,7 +987,13 @@ int pic_open(pic_store *s, const char *db_path) {
         pic_rollback(s);
         return -1;
     }
-    if (pic_recover(s) != 0 || pic_check(s) != 0) {
+    if (alone) {
+        journal_unlock(s);
+        if ((rc = journal_lock(s, 1, 2 * LOCK_WAIT_MS)) != 0) {
+            return rc < 0 ? -1 : fail(s, "database is owned by another pic process");
+        }
+    }
+    if (recover_abandoned(s) != 0 || pic_check(s) != 0) {
         return -1;
     }
     /* Image retention, at most hourly, in its own transaction; a failure
@@ -674,14 +1016,19 @@ int pic_open(pic_store *s, const char *db_path) {
 }
 
 void pic_close(pic_store *s) {
+    while (s->nleases) {
+        pic_unlease(s, s->leases[0].session);
+    }
+    free(s->leases);
+    s->leases = NULL;
     if (s->db) {
         sqlite3_close(s->db);
         s->db = NULL;
     }
-    if (s->lock_fd >= 0) {
-        pic_platform_get()->unlock(s->lock_fd);
-        s->lock_fd = -1;
-    }
+    journal_unlock(s);
+    free(s->lock_path);
+    free(s->lease_dir);
+    s->lock_path = s->lease_dir = NULL;
 }
 
 #define STR_(x) #x
@@ -719,7 +1066,11 @@ static const struct {
      "SELECT count(*) FROM pic_effect f WHERE NOT EXISTS (SELECT 1 FROM pic_entry e WHERE e.seq=f.entry_seq AND e.kind='assistant')"},
     {"effect ordinals not 0..n-1 per assistant entry",
      "SELECT count(*) FROM (SELECT entry_seq FROM pic_effect GROUP BY entry_seq HAVING min(ordinal) != 0 OR max(ordinal) != count(*) - 1)"},
-    {"effect left started", "SELECT count(*) FROM pic_effect WHERE state='started'"},
+    /* Under an unfinished request a started call, reply or hook run is one a
+     * live process is at, or one its conversation's next owner will settle. */
+    {"effect left started in a finished request",
+     "SELECT count(*) FROM pic_effect f JOIN pic_entry e ON e.seq=f.entry_seq JOIN pic_submission u ON u.id=e.submission_id"
+     " WHERE f.state='started' AND u.status != 'admitted'"},
     {"submission without a session",
      "SELECT count(*) FROM pic_submission u WHERE NOT EXISTS (SELECT 1 FROM pic_session s WHERE s.id = u.session_id)"},
     {"session head missing",
@@ -748,7 +1099,9 @@ static const struct {
      "SELECT count(*) FROM pic_entry e WHERE e.kind='assistant' AND e.seq IN (SELECT entry_seq FROM pic_effect)"
      " AND (SELECT count(*) FROM pic_effect f WHERE f.entry_seq=e.seq) !="
      " (SELECT count(*) FROM json_each(e.body) WHERE json_extract(value,'$.type')='toolCall')"},
-    {"generation left started", "SELECT count(*) FROM pic_generation WHERE state='started'"},
+    {"reply left started in a finished request",
+     "SELECT count(*) FROM pic_generation g JOIN pic_submission u ON u.id=g.submission_id"
+     " WHERE g.state='started' AND g.purpose='reply' AND u.status != 'admitted'"},
     /* A branch summary with nothing that fit its budget made no request. */
     {"reply or compaction entry without exactly one done generation, or branch summary with more",
      "SELECT count(*) FROM pic_entry e WHERE e.kind IN ('assistant','answer','compaction','branch_summary') AND"
@@ -815,7 +1168,6 @@ static const struct {
      " OR NOT ((width > 0 AND height > 0) OR (data IS NULL AND width = 0 AND height = 0))"},
     {"hook entry without the hook run it came from",
      "SELECT count(*) FROM pic_entry e WHERE e.kind='hook' AND NOT EXISTS (SELECT 1 FROM pic_hook_run r WHERE r.entry_seq=e.seq)"},
-    {"hook run left started", "SELECT count(*) FROM pic_hook_run WHERE state='started'"},
     {"hook run naming a missing hook entry",
      "SELECT count(*) FROM pic_hook_run r WHERE r.entry_seq IS NOT NULL AND NOT EXISTS"
      " (SELECT 1 FROM pic_entry e WHERE e.seq=r.entry_seq AND e.kind='hook')"},
@@ -824,22 +1176,32 @@ static const struct {
      " AND b.from_seq IS NULL"},
 };
 
+/* One read transaction, so every invariant is checked against one state of
+ * a journal other processes are writing. */
 int pic_check(pic_store *s) {
-    for (size_t i = 0; i < sizeof invariants / sizeof invariants[0]; i++) {
+    int own = sqlite3_get_autocommit(s->db), rc = 0;
+    if (own && pic_exec(s, "BEGIN") != 0) {
+        return -1;
+    }
+    for (size_t i = 0; i < sizeof invariants / sizeof invariants[0] && rc == 0; i++) {
         sqlite3_stmt *q = NULL;
         sqlite3_int64 bad = 0;
         if (sqlite3_prepare_v2(s->db, invariants[i].sql, -1, &q, NULL) != SQLITE_OK) {
-            return fail(s, "check %s: %s", invariants[i].name, sqlite3_errmsg(s->db));
+            rc = fail(s, "check %s: %s", invariants[i].name, sqlite3_errmsg(s->db));
+            break;
         }
         if (sqlite3_step(q) == SQLITE_ROW) {
             bad = sqlite3_column_int64(q, 0);
         }
         sqlite3_finalize(q);
         if (bad != 0) {
-            return fail(s, "integrity violation: %s", invariants[i].name);
+            rc = fail(s, "integrity violation: %s", invariants[i].name);
         }
     }
-    return 0;
+    if (own) {
+        (void)sqlite3_exec(s->db, "ROLLBACK", NULL, NULL, NULL);
+    }
+    return rc;
 }
 
 int pic_check_deep(pic_store *s) {

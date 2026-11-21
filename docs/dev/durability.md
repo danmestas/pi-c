@@ -10,8 +10,8 @@ command that may have run when pic died is reported as such to the model, and is
 ## The journal
 
 Each workspace has one journal, `WORKSPACE/.pic/journal.sqlite`, a SQLite database in WAL mode with
-`synchronous=FULL` and an exclusive lock, so one process owns it at a time. pic commits to it before
-and after every step:
+`synchronous=FULL`. Several pic processes may have it open; each conversation is worked by one of
+them at a time (below). pic commits to it before and after every step:
 
 - **A request** is admitted (committed) before anything is sent.
 - **A reply request** (a generation) is committed as started before the provider is asked, and its
@@ -21,10 +21,37 @@ and after every step:
 - **A hook run** is committed before it starts and with its outcome.
 - **A compaction** and its summary request commit together.
 
+## Who may work a conversation
+
+A process advances a conversation (runs its request, journals work under way for it, cancels or
+compacts it) only while it holds the conversation's lease: an exclusive `flock` on
+`journal.sqlite.pic-leases/ID`, taken through `pic_platform`'s lock. The kernel drops it when the
+process and the children it forked have all exited, so a lease cannot outlive its owner, and a
+killed pic's lease lasts exactly until its command supervisor has stopped the command. A free lease
+therefore means two things at once: nobody is running that conversation's request, and whatever is
+journaled as started under it was abandoned. Taking the lease is how a request is claimed, and the
+first thing its new owner does is the recovery below, for that conversation only. Everything that
+changes a request happens under its lease, so a claimer reads the request again once it holds it.
+No write transaction is held across provider or tool I/O; the lease is.
+
+Every open store also holds `journal.sqlite.pic-lock` shared. Creating or migrating the schema
+takes it exclusive, so a journal is never migrated under a running pic; a pic from before journals
+were shared takes it exclusive for its whole run and so never runs beside these.
+
+Writers queue on SQLite's write lock (every write transaction begins `IMMEDIATE`; a fair busy
+handler waits up to 30 seconds). No write may begin while a statement of the same connection is
+mid-row: another process's commit since that row would fail it with `SQLITE_BUSY_SNAPSHOT`, which no
+wait gets past. Dev builds abort on it in `pic_begin`. A platform with its own SQLite VFS is the
+only process there is and keeps SQLite's exclusive locking mode.
+
+`pic check` allows a started effect or reply under an unfinished request (live, or awaiting its
+next owner) and under no other. [The design](../design/shared-store.md) has the reasoning and the
+failure cases.
+
 ## What a crash leaves, and what the next pic does
 
 The next pic that opens the journal (`pic run`, or the next request) recovers before it does
-anything else:
+anything else, in every conversation whose lease is free; one a live pic holds is left alone:
 
 | Left in the journal | Recovery |
 |---|---|
@@ -41,7 +68,11 @@ boundary. `PIC_CRASH_AT=point:n` exits abruptly (status 77) on the nth arrival a
 `test/pic/crash.sh` crashes at each point, reopens, finishes the run, and checks that the journal
 and the outside world agree: a ledger file outside the workspace counts how often a replay-unsafe
 command really ran. The release build has no fault points; its run of the suite takes `--no-faults`.
-The same suites run under ASan and UBSan, in the release build, and under [Fil-C](filc.md).
+`test/pic/shared.sh` does the same with a second pic alive: it crashes one pic at each point while
+another holds a running call, kills one of two working pics, races four for one request and two
+into one conversation, and checks each time that the live pic's work is untouched and every command
+ran once. The same suites run under ASan and UBSan, in the release build, and under
+[Fil-C](filc.md).
 
 The S0 studies of the reference systems' durability contracts are kept in [the
 archive](../archive/2026-11-s0/durability-contracts.md).

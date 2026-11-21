@@ -214,6 +214,7 @@ case "$mode" in
         step print "$STEP_SECONDS" PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/print.sh
         step creds "$STEP_SECONDS" PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" DRIVE="$PWD/run/pty_drive" sh test/pic/creds.sh
         step parallel "$STEP_SECONDS" PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/parallel.sh
+        step shared "$STEP_SECONDS" PIC="$PWD/run/pic" sh test/pic/shared.sh
         step search "$STEP_SECONDS" PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" DRIVE="$PWD/run/pty_drive" sh test/tui/search.sh
         stamp "PHASE END tests (${fails} failed steps)"
         [ "$fails" -eq 0 ] || exit 1
