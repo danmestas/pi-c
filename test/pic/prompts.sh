@@ -9,7 +9,7 @@ SERVER=${SERVER:?set SERVER to the fake_server binary}
 S=$(cd "$(dirname "$0")/streams" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-prompts.XXXXXX")
 spid=
-cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null; rm -rf -- "$T"; }
+cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 export HOME="$T/home" ANTHROPIC_API_KEY=pic-prompts-test-key PIC_PI_EXPORT=0 PIC_MODEL_CATALOG=offline

@@ -14,7 +14,7 @@ FAULTS=yes
 S=$(cd "$(dirname "$0")/streams" && pwd)
 T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/pic-hooks.XXXXXX")" && pwd -P)
 spid=
-cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null; [ -n "${KEEP:-}" ] && { echo "kept $T" >&2; return; }; rm -rf -- "$T"; }
+cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; [ -n "${KEEP:-}" ] && { echo "kept $T" >&2; return; }; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 export HOME="$T/home" ANTHROPIC_API_KEY=pic-hooks-test-key PIC_PI_EXPORT=0 PIC_MODEL_CATALOG=offline

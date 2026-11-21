@@ -13,7 +13,7 @@ S=$(cd "$(dirname "$0")/../pic/streams" && pwd)
 FIX=$(cd "$(dirname "$0")/fixtures" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-themes.XXXXXX")
 spid=
-cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null; rm -rf -- "$T"; }
+cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/ws" "$T/log" "$T/home"

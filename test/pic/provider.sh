@@ -13,7 +13,7 @@ RESP=$(cd "$(dirname "$0")/responses-streams" && pwd)
 GEM=$(cd "$(dirname "$0")/gemini-streams" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-provider.XXXXXX")
 spid=
-cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null; rm -rf -- "$T"; }
+cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 # Runs pic with a crash hook and requires the hook's own exit status (77), so
