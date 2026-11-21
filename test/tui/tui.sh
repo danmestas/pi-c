@@ -1253,7 +1253,7 @@ expect forked: now in
 expect first question
 expect > second question
 send \x15
-send \x04
+send \x04\x04
 EOF2
 [ "$("$PIC" --db "$T/j7" sessions | wc -l | tr -d ' ')" = 2 ] || fail "fork picker: expected the conversation and its fork"
 fork_id=$("$PIC" --db "$T/j7" sessions --json | head -1 | sed 's/.*"id":"\([^"]*\)".*/\1/')
@@ -1270,7 +1270,7 @@ send \r
 expect forked: a new conversation
 expect > first question
 send \x15
-send \x04
+send \x04\x04
 EOF2
 printf 'PASS: forking from the first message starts an empty conversation with its text in the editor\n'
 
@@ -1279,7 +1279,7 @@ expect pic fake/m
 send /changelog\r
 expect What's New
 expect ## 2026-11-20
-send \x04
+send \x04\x04
 EOF2
 newest=$(grep -m1 '^## ' "$(dirname "$0")/../../CHANGELOG.md" | sed 's/^## //')
 perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/changelog.tx" | grep -qF "## $newest" || fail "changelog: the newest entry ($newest) is not shown"
@@ -1310,7 +1310,7 @@ expect skills;
 send /skill:reloadm
 expect A freshly reloaded skill
 send \x15
-send \x04
+send \x04\x04
 EOF2
 wait "$rpid" 2>/dev/null || :
 perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/reload.tx" | grep -c 'A freshly reloaded skill' | grep -qx 1 || fail "reload: the new skill showed before /reload"
