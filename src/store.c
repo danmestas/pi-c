@@ -28,7 +28,11 @@ static const char schema_sql[] =
      * the benchmark arm it ran under (pic --trial), NULL when unset. */
     "  stop_reason TEXT,"
     "  trial TEXT,"
-    "  max_requests INTEGER);"
+    "  max_requests INTEGER,"
+    /* The model ("provider/id") and thinking level it was admitted with,
+     * which it finishes with whoever runs it; NULL: the runner's. */
+    "  model TEXT,"
+    "  thinking TEXT);"
     /* A conversation: a path through the tree of entries, ending at its head.
      * Its opening system prompt and tools are frozen at its first request;
      * instructions_hash fingerprints the project instructions it last saw. */
@@ -73,7 +77,7 @@ static const char schema_sql[] =
      * from_seq: they belong to the conversation's latest request, after its
      * end, as a branch summary does. */
     "  from_seq INTEGER);"
-    /* A call's result, found as each call settles (migrate_from_13). */
+    /* A tool call's result entry, found by its effect. */
     "CREATE INDEX IF NOT EXISTS pic_entry_effect ON pic_entry(effect_id);"
     /* One row per tool call; an assistant entry may carry several. */
     "CREATE TABLE IF NOT EXISTS pic_effect("
@@ -496,13 +500,6 @@ static int migrate_from_11(pic_store *s) {
 /* Version 12 had no branch summaries: pic_entry and pic_generation are
  * rebuilt for the new kind, column and purpose (a CHECK constraint cannot be
  * altered). The link trigger names pic_entry; open makes it again. */
-/* Version 14 indexes tool results by call: settling a call looks for its
- * result, inside a write transaction, as does pic check. */
-static int migrate_from_13(pic_store *s) {
-    return pic_exec(s, "CREATE INDEX IF NOT EXISTS pic_entry_effect ON pic_entry(effect_id);"
-                       "UPDATE pic_meta SET value='14' WHERE key='schema_version'");
-}
-
 static int migrate_from_12(pic_store *s) {
     return pic_exec(
         s, "DROP TRIGGER IF EXISTS pic_entry_link;"
@@ -526,6 +523,25 @@ static int migrate_from_12(pic_store *s) {
            "DROP TABLE pic_generation;"
            "ALTER TABLE pic_generation_v13 RENAME TO pic_generation;"
            "UPDATE pic_meta SET value='13' WHERE key='schema_version'");
+}
+
+/* Version 13 had no index of result entries by effect (version 14 added it). */
+static int migrate_from_13(pic_store *s) {
+    return pic_exec(s, "CREATE INDEX IF NOT EXISTS pic_entry_effect ON pic_entry(effect_id);"
+                       "UPDATE pic_meta SET value='14' WHERE key='schema_version'");
+}
+
+/* Version 14 did not keep the model a request was admitted with. Both of
+ * 15's changes apply here, each only if missing, so a journal that reached
+ * 14 either way (with or without the index) arrives the same. */
+static int migrate_from_14(pic_store *s) {
+    if (!has_column(s, "pic_submission", "model") &&
+        pic_exec(s, "ALTER TABLE pic_submission ADD COLUMN model TEXT;"
+                    "ALTER TABLE pic_submission ADD COLUMN thinking TEXT") != 0) {
+        return -1;
+    }
+    return pic_exec(s, "CREATE INDEX IF NOT EXISTS pic_entry_effect ON pic_entry(effect_id);"
+                       "UPDATE pic_meta SET value='15' WHERE key='schema_version'");
 }
 
 /* Steps an older journal up to the current version, one version at a time. */
@@ -563,6 +579,8 @@ static int migrate(pic_store *s) {
             rc = migrate_from_12(s);
         } else if (strcmp(version, "13") == 0) {
             rc = migrate_from_13(s);
+        } else if (strcmp(version, "14") == 0) {
+            rc = migrate_from_14(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }

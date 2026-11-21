@@ -25,6 +25,7 @@ in the manual topics; this file is the list.
 | `--lapse` | on, off | any command | lapse compaction (`PIC_LAPSE`, setting `lapseCompaction`) |
 | `--lapse-seconds` | N | any command | the cache lifetime lapse compaction assumes (`PIC_LAPSE_SECONDS`) |
 | `--lapse-floor` | TOKENS | any command | the context below which lapse compaction waits (`PIC_LAPSE_FLOOR`) |
+| `--now` | | `compact` | summarize the conversation now instead of before its next request (Pi's `/compact`) |
 | `--trial` | LABEL | any command | a benchmark arm kept on each request admitted (`PIC_TRIAL`) |
 | `--max-requests` | N | any command | stop a request before its (N+1)th reply request (`PIC_MAX_REQUESTS`) |
 | `--print`, `-p` | [TEXT] | | Pi's print mode: one prompt, the answer on stdout |
@@ -120,6 +121,7 @@ usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask [-c | --session ID]
            Claude Code's shape and events (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PreCompact,
            Stop, SessionEnd); pic dump lists their runs. hooks end REASON: SessionEnd for what PIC_HOOK_OWNER began
        pic [options] compact [ID [INSTRUCTIONS]]   summarize the conversation before its next request
+       pic [options] compact --now [ID [INSTRUCTIONS]]   summarize it now (Pi's /compact)
        pic [options] export [--since ENTRY]   finished entries as JSON lines
        pic [options] export --pi [DIR | -]   conversations as Pi session lines: rows in ~/.pic/pic.sqlite
            (for ctx; ask, chat and the terminal write them after each request unless PIC_PI_EXPORT=0),

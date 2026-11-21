@@ -79,7 +79,7 @@ await "$T/ev" '"turn_start"'
 sleep 0.5
 kill -INT "$pid"
 gone "$pid"
-grep -q '"stopReason":"error","errorMessage":"interrupted"' "$T/ev" || fail "provider: $(tail -3 "$T/ev")"
+grep -q '"stopReason":"aborted","errorMessage":"interrupted"' "$T/ev" || fail "provider: $(tail -3 "$T/ev")"
 grep -q '"type":"agent_end","messages":\[\],"request":"k2","status":"failed","errorMessage":"cancelled"' "$T/ev" ||
     fail "provider: agent_end: $(tail -1 "$T/ev")"
 pic check > /dev/null || fail "provider: integrity"
