@@ -15,8 +15,8 @@ gcc (`make CC=gcc-16 pic`).
 ### From the source bundle
 
 Without Make, build pic from its release bundle, `pic-amalgamation-VERSION.tar.gz`: pic's own code as
-one `pic.c`, beside the vendored SQLite, libfossil, zlib and BearSSL sources. Its `README` has the one
-`cc` line that builds it, and it needs only a C11 compiler, libc, libm and pthread. `make amalgamation`
+one `pic.c`, beside the vendored SQLite, libfossil, zlib and BearSSL sources. It needs only a C11
+compiler, libc, libm and pthread, and no flags beyond optimization: `cc -O2 *.c -o pic -lm -lpthread`. `make amalgamation`
 makes the bundle from a checkout.
 
 ## An API key

@@ -12,18 +12,30 @@ out=$1/$2
 name=$2
 shift 2
 
-# Everything the plain build needs, and why. The dependencies are compiled as shipped, so their
-# configuration arrives as -D flags.
-FLAGS='-DHAVE_LIBFOSSIL_CONFIG_H -DWITHOUT_ICONV -DZ_HAVE_UNISTD_H -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_OMIT_LOAD_EXTENSION'
+# The dependencies are shipped as vendored, but their configuration is -D flags in the Makefile.
+# The bundle has no flags, so the bundler writes each define at the top of its copy of the file
+# that needs it, guarded so a caller's -D still wins. The vendor/ originals are not touched.
+with_defs() { # FILE DEFINE...: copy FILE (from vendor) into the bundle behind the defines
+	src=$1; dst=$out/$(basename "$1"); shift
+	{
+		echo "/* Added by tools/amalgamation.sh: the build flags this file needs, so that a plain cc builds it. */"
+		for d in "$@"; do
+			n=${d%%=*}; v=1; [ "$n" = "$d" ] || v=${d#*=}
+			printf '#ifndef %s\n#define %s %s\n#endif\n' "$n" "$n" "$v"
+		done
+		cat "$src"
+	} > "$dst"
+}
 
 rm -rf "$out" "$out.tar.gz"
 mkdir -p "$out/licenses"
 
 sh tools/amalgamate.sh "$@" > "$out/pic.c"
 
-cp vendor/libfossil/libfossil.c vendor/libfossil/libfossil.h vendor/libfossil/libfossil-config.h \
-	vendor/libfossil/sqlite3.c vendor/libfossil/sqlite3.h "$out/"
-cp vendor/zlib/*.c vendor/zlib/*.h "$out/"
+cp vendor/libfossil/libfossil.h vendor/libfossil/libfossil-config.h vendor/libfossil/sqlite3.h vendor/zlib/*.h "$out/"
+with_defs vendor/libfossil/libfossil.c HAVE_LIBFOSSIL_CONFIG_H WITHOUT_ICONV
+with_defs vendor/libfossil/sqlite3.c SQLITE_THREADSAFE=1 SQLITE_ENABLE_FTS5 SQLITE_ENABLE_MATH_FUNCTIONS SQLITE_OMIT_LOAD_EXTENSION
+for f in vendor/zlib/*.c; do with_defs "$f" Z_HAVE_UNISTD_H; done
 cp vendor/bearssl/inc/*.h vendor/bearssl/src/*.h vendor/bearssl/src/*.c vendor/bearssl/src/*/*.c "$out/"
 cp LICENSE "$out/licenses/pic"
 cp vendor/libfossil/LICENSE "$out/licenses/libfossil-and-sqlite"
@@ -41,13 +53,15 @@ $name
 
 pic, a durable coding agent in C11, as plain C sources. pic.c is all of pic's own code as one
 translation unit. libfossil.c, sqlite3.c, zlib's files and BearSSL's files are the vendored
-dependencies, unchanged. Build with a C11 compiler, libc, libm and pthread; nothing else is linked:
+dependencies, as vendored but for the #define lines the bundler wrote at the top of libfossil.c,
+sqlite3.c and zlib's .c files. Build with a C11 compiler, libc, libm and pthread; nothing else is linked:
 
-    cc -O2 $FLAGS *.c -o pic -lm -lpthread
+    cc -O2 *.c -o pic -lm -lpthread
 
-The flags configure the dependencies: libfossil reads libfossil-config.h and is built without
+Those defines are the build configuration: libfossil reads libfossil-config.h and is built without
 iconv, zlib includes unistd.h, and SQLite is built with FTS5, the math functions, no loadable
-extensions and serialized threading, as pic uses it. Compiling all the files takes a minute or so.
+extensions and serialized threading, as pic uses it. Each is guarded, so -DNAME=value on the cc line
+overrides it. Compiling all the files takes about half a minute.
 
 Licenses are in licenses/. SHA256SUMS lists every file.
 README

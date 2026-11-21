@@ -7,11 +7,15 @@ compiler line builds it:
 - `pic.c`: all of pic's own sources as one translation unit;
 - `libfossil.c`, `sqlite3.c`, zlib's `.c` and `.h` files and BearSSL's, shipped as vendored (the
   [vendoring](vendoring.md) pins apply), with their licenses in `licenses/`;
-- `README`, whose `cc -O2 -D... *.c -o pic -lm -lpthread` line is the build, and `SHA256SUMS`.
+- `README`, whose `cc -O2 *.c -o pic -lm -lpthread` line is the build, and `SHA256SUMS`.
 
-The `-D` flags configure the dependencies, which are not edited: libfossil's config header, no
-iconv, zlib's `unistd.h`, and SQLite's FTS5, math functions, no loadable extensions and serialized
-threading. They are in one variable, `FLAGS`, in `tools/amalgamation.sh`; the README is written from it.
+There are no `-D` flags. The dependencies are not edited in `vendor/`, but their configuration is
+build flags in the Makefile, so the bundler writes each define, guarded by `#ifndef` (a caller's `-D`
+still wins), at the top of the bundle's copy of the file that needs it: libfossil's config header and
+no iconv in `libfossil.c`; SQLite's FTS5, math functions, no loadable extensions and serialized
+threading in `sqlite3.c`; zlib's `unistd.h` in each zlib `.c`. The list is `with_defs` in
+`tools/amalgamation.sh`. `pic.c` gets its own feature macros and the libfossil config define from
+`tools/amalgamate.sh`. A new define a dependency needs goes in that list.
 
 ## How pic.c is made
 
