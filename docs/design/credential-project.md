@@ -1,5 +1,7 @@
 # The credential project (planned; starts after pic stage 2)
 
+Status: proposed. pic's own sealed key store (`pic login`, see [credentials](../manual/credentials.md)) shipped first and does not depend on it.
+
 A separate small C project that stores and manages credentials for pic and any other tool, under the same constraints as pic: C core and tests, Make/POSIX shell, vendored libfossil/SQLite, zlib and BearSSL only, crash tests at every commit boundary, sanitizers, fuzzing, Fil-C nightly, fastest native build in production.
 
 ## Decisions (2026-11-18)

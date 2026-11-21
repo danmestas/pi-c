@@ -39,6 +39,6 @@ It also does not make `archive_batch()` composable: that function still owns its
 
 ## Recommended next boundary
 
-Review [the API proposal](context-api-proposal.md): one host-owned SQLite connection and outer transaction, with context borrowing a connection-scoped handle. Preparation/migration/repository opening happens explicitly outside active writes; context operations return errors rather than exiting, and the host owns commit/rollback and publication.
+Review [the API proposal](../../design/context-api-proposal.md): one host-owned SQLite connection and outer transaction, with context borrowing a connection-scoped handle. Preparation/migration/repository opening happens explicitly outside active writes; context operations return errors rather than exiting, and the host owns commit/rollback and publication.
 
 The key unresolved decision is integrity/lifetime policy: libfossil currently requires foreign_keysOFF, initialization has process-global components, and runtime relationships cannot silently depend on SQLite REFERENCES enforcement. Do not implement the public API or runtime schema until that boundary and its tests are approved.

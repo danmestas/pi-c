@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-pic-run test-docs test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -63,7 +63,7 @@ local-evidence:
 
 # Remote evidence gate; actual host operations remain explicit.
 filc-remote:
-	@test -n "$(REMOTE_RUN)" || { printf '%s\n' 'GATED: supply REMOTE_RUN=/absolute/completed/filc-run; see docs/remote-lifecycle.md'; exit 2; }
+	@test -n "$(REMOTE_RUN)" || { printf '%s\n' 'GATED: supply REMOTE_RUN=/absolute/completed/filc-run; see docs/dev/filc.md'; exit 2; }
 	sh tools/remote/run.sh reconcile "$(REMOTE_RUN)" > "$(REMOTE_RUN)/operator-reconcile.log"
 	$(PYTHON) -I -B tools/remote/report.py "$(REMOTE_RUN)"
 	$(PYTHON) -I -B tools/check_contracts.py --evidence "$(REMOTE_RUN)/qualification.json"
@@ -88,9 +88,11 @@ PIC_HDR := src/pic.h src/tui/highlight.h src/tui/theme.h src/tui/themes.h src/tu
 	src/net.h src/xfer.h src/cred.h src/commands.h src/rpc.h src/procs.h src/toolpar.h \
 	src/models.h src/prompts.h src/skills.h src/hooks.h src/ignore.h src/changelog.inc
 
-# /changelog's text is compiled in; CHANGELOG.md is the source.
+# /changelog's text is compiled in; CHANGELOG.md is the source. The .inc is
+# built, never committed, so landings do not conflict on it. Objects wait for
+# it (order-only) because a clean tree has no -MMD dependencies yet.
 src/changelog.inc: CHANGELOG.md tools/changelog-inc.sh
-	sh tools/changelog-inc.sh CHANGELOG.md > $@
+	sh tools/changelog-inc.sh CHANGELOG.md > $@.tmp && mv -f $@.tmp $@
 PIC_VENDOR := vendor/libfossil
 # Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
 # links only libc, libm and pthread. No iconv, no -ldl, no system zlib.
@@ -187,6 +189,7 @@ build/pic/release/obj/%.o: src/%.c
 	$(CC) $(PIC_WARN) -O2 $(PIC_INC) $(PIC_NET_INC) -MMD -MP -c -o $@ $<
 
 -include $(PIC_DEV_OBJ:.o=.d) $(PIC_REL_OBJ:.o=.d)
+$(PIC_DEV_OBJ) $(PIC_REL_OBJ): | src/changelog.inc
 
 # Benchmarks run on release-flag objects, so they measure what users run.
 build/pic/pic_bench: bench/pic_bench.c $(filter-out build/pic/release/obj/main.o,$(PIC_REL_OBJ)) $(PIC_HDR) $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
@@ -353,7 +356,12 @@ test-pic:
 
 test-provider: run-provider-dev run-provider-rel
 
-test-pic-run: test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-sqlite3 $(PIC_RUN_TARGETS)
+# The reference in docs/reference/ against src/, the README budget, links and
+# the generated key table (docs/dev/testing.md).
+test-docs:
+	sh test/pic/docs.sh
+
+test-pic-run: test-docs test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-sqlite3 $(PIC_RUN_TARGETS)
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)

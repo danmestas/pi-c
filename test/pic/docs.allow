@@ -1,0 +1,29 @@
+# Names in src/ that docs/reference/ deliberately leaves out: NAME, then why.
+# test/pic/docs.sh fails when a line here names nothing in src/ any more.
+PIC_CRASH_AT test seam: the crash suite's fault points (dev builds only)
+PIC_TEST_PASSPHRASE test seam: the credential store's passphrase without a terminal
+PIC_KEY_FD internal: the terminal hands the sealing key to its request children through this pipe
+PIC_IDLE_SECONDS test seam: shortens how long a stream may pause (120 s)
+PIC_LAUNCH_DELAY_MS test seam: delays a spawned command (dev builds only)
+PIC_CLIPBOARD_FILES_FILE test seam: a file standing in for the clipboard's file list
+PIC_CLIPBOARD_IMAGE_FILE test seam: a file standing in for the clipboard's image
+PIC_CLIPBOARD_TEXT_FILE test seam: a file standing in for the clipboard's text
+ps.noticed_ms internal setting: when pic last printed the running-processes notice
+ALACRITTY_WINDOW_ID terminal detection (whether links are clickable), set by the terminal itself
+GHOSTTY_RESOURCES_DIR terminal detection (whether links are clickable), set by the terminal itself
+ITERM_SESSION_ID terminal detection (whether links are clickable), set by the terminal itself
+KITTY_WINDOW_ID terminal detection (whether links are clickable), set by the terminal itself
+WARP_SESSION_ID terminal detection (whether links are clickable), set by the terminal itself
+WEZTERM_PANE terminal detection (whether links are clickable), set by the terminal itself
+WT_SESSION terminal detection (whether links are clickable), set by the terminal itself
+TERM terminal detection (whether links are clickable), set by the terminal itself
+TERM_PROGRAM terminal detection (whether links are clickable), set by the terminal itself
+TMUX terminal detection (no links inside tmux), set by tmux
+STY terminal detection (no links inside screen), set by screen
+SSH_CLIENT session detection, set by ssh: whether the terminal already accelerates the wheel
+SSH_CONNECTION session detection, set by ssh: whether the terminal already accelerates the wheel
+SSH_TTY session detection, set by ssh: whether the terminal already accelerates the wheel
+DISPLAY clipboard tool choice, set by the desktop session
+WAYLAND_DISPLAY clipboard tool choice, set by the desktop session
+XDG_SESSION_TYPE clipboard tool choice, set by the desktop session
+text not an event: the content block type inside a message

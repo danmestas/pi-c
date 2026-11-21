@@ -1,0 +1,26 @@
+# Benchmarks
+
+Three switches help compare runs of pic against each other:
+
+- **Lapse compaction.** `--lapse on|off` (`PIC_LAPSE`, setting `lapseCompaction`, default off)
+  compacts before a request when the conversation has been idle longer than the prompt cache lives
+  and its context is above a floor, since the cache is cold anyway. Idle time is the journal's clock
+  less the end of the conversation's last reply. The lifetime defaults to the cache retention in
+  effect: 300 s, 3600 s with `cacheRetention` long (86400 s for OpenAI's 24-hour retention), and
+  never for `none`; set it with `--lapse-seconds` (`PIC_LAPSE_SECONDS`, `lapseSeconds`). The floor
+  is 20000 context tokens; set it with `--lapse-floor` (`PIC_LAPSE_FLOOR`, `lapseFloorTokens`). The
+  compaction is journaled with reason `lapse`, the idle seconds and the context's tokens
+  (`pic_generation.reason`, `idle_seconds`, `context_tokens`), and its events are Pi's
+  `compaction_start` and `compaction_end` with `"reason":"lapse"`. Forked conversations look idle,
+  so leave it off for runs that replay them.
+- **Trial labels.** `--trial LABEL` (`PIC_TRIAL`; 1 to 64 printable characters) is kept on every
+  request the invocation admits (`pic_submission.trial`). `pic usage --by-trial [--json]` sums each
+  arm's requests, input, output, cache read and cache write tokens, and cost, summary requests
+  included. Pi's session format has no place for it on a message, so the Pi export leaves it out.
+- **A request cap.** `--max-requests N` (`PIC_MAX_REQUESTS`) stops a request cleanly before it would
+  send its (N+1)th reply request. Retries of one request count once, summary requests not at all,
+  and the count comes from the journal, so recovery after a crash keeps it. The request ends with
+  status `stopped` and `stop_reason` `request_cap`, and `agent_end` carries
+  `"status":"stopped","stopReason":"request_cap"`. `pic ask -c` continues the conversation.
+
+pic's own speed is measured by `make bench-pic`; see [testing](../dev/testing.md).
