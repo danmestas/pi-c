@@ -21,6 +21,19 @@ The terminal interface is a module in the pic binary (`src/tui/`). It runs each 
 `pic --json` process and knows the run only through Pi's JSON events, so a fault in the interface
 cannot touch a run.
 
+## Where the manual's facts are kept
+
+- Lapse compaction: `pic_generation.reason` (`lapse`), `idle_seconds` and `context_tokens`.
+- Trial labels: `pic_submission.trial`.
+- The Pi lines hooks read: `picu_pi_session_line` in `~/.pic/pic.sqlite`.
+- Process records (`pic ps`): `picu_proc` in `~/.pic/pic.sqlite`.
+
+## The manual in the binary
+
+`src/manual.inc` holds docs/manual and docs/reference as C strings, built by `tools/manual-inc.sh`;
+`src/help.c` serves them to `pic help` and the terminal's `/help TOPIC`. They cost about 65 KB of
+the binary. The text is a constant in the image, so it works with no filesystem.
+
 ## The credential store
 
 Each stored key is sealed with ChaCha20-Poly1305 (the provider's name bound as associated data), so

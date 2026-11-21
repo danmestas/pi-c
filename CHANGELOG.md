@@ -5,6 +5,8 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-21
 
+- `pic help` lists the topics of pic's manual and reference, and `pic help TOPIC` prints one; `/help TOPIC` shows it in the terminal interface. The manual is compiled in, so it matches the binary you run.
+- `pic --help` is a short synopsis; `pic help cli` lists every command and flag.
 - Several pics can work in one project at once, each in its own conversation: ask a side question or read the live conversation while another pic runs. An edit or write that meets another conversation's change is told so, with the file's current text.
 
 ## 2026-11-20
@@ -12,7 +14,7 @@ here with each landing; `/changelog` shows this file.
 - `/fork` with no argument opens a picker of your earlier messages, as Pi's does; `/reload` also re-reads skills; `/changelog` shows this file.
 - `pic --help` lays out the keys and settings more clearly.
 - `pic login`, `pic logout`, `pic keys`, `/login` and `/logout`: API keys are stored sealed under a passphrase.
-- `pic --mode rpc`: Pi's JSONL RPC protocol with its 33 commands.
+- `pic --mode rpc`: Pi's JSONL RPC protocol with all 36 of its commands.
 - Pi's themes (dark, light, custom JSON) and `keybindings.json` with Pi's actions; Mac-friendly defaults where Pi's keys are awkward.
 - Compaction settings as Pi has them, and `/tree` can summarize the branch you leave.
 - `pic export` keeps a branch summary with the conversation it starts.

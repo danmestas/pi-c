@@ -1,7 +1,7 @@
 # Command line
 
-Every flag pic accepts, then the full usage text that `pic --help` prints. How each mode behaves is
-in the manual topics; this file is the list.
+Every command and flag pic accepts. `pic --help` prints a short synopsis; this file is the full list.
+How each mode behaves is in the manual topics (`pic help` lists them).
 
 ## Flags
 
@@ -61,97 +61,117 @@ in the manual topics; this file is the list.
 | `--kill` | ID or `--all` | `ps` | stop a process pic started, by process group |
 | `--help`, `-h` | | | print the usage text below |
 
-## Usage text
+## Commands
 
-This is what `pic --help` prints.
+Options go before the command: `pic [options] COMMAND`. With no command, pic opens the terminal
+interface in a terminal.
 
-```text
-usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask [-c | --session ID] [--image PATH]... TEXT
-           run TEXT in the workspace (default: the current directory) and print the answer;
-           a new session, or -c to continue the latest, --session to continue that one;
-           --image attaches an image file (png, jpeg, gif, webp) after the text
-           the journal defaults to WORKSPACE/.pic/journal.sqlite
-       pic [options] -p [TEXT] [@FILE]... [TEXT]...   Pi's print mode: run one prompt and print the answer;
-           --print too; piped stdin comes first in the prompt, then the @files (text as <file name="PATH">,
-           images attached), then the first TEXT; each further TEXT continues the conversation;
-           -- ends the options (what follows is TEXT and @FILE, even with a leading - or @)
-       options: --system-prompt TEXT|FILE replaces the system prompt; --append-system-prompt TEXT|FILE adds to it
-           (repeat it), as ~/.pic/SYSTEM.md and APPEND_SYSTEM.md do, and the trusted workspace's .pic/ ones
-       pic [options] [tui [-c | --session ID]]   the terminal interface (plain pic in a terminal);
-           -c continues the latest conversation (the first in pic sessions), --session that one
-       pic [options] chat [-c | --session ID]   a plain line prompt for one conversation
-       pic [options] --mode rpc [-c | --continue | --session ID]   Pi's RPC mode: Pi's JSONL commands on stdin
-           (prompt, steer, follow_up, abort, compact, bash, fork, get_state and the rest), responses and Pi's
-           events on stdout; the journal is held only while a command, request, compaction or bash runs
-       pic [options] settings [KEY [VALUE] | --unset KEY]   settings kept in ~/.pic/pic.sqlite
-           cacheRetention: short (default), long (1 hour; OpenAI 24h) or none, as Pi's (PI_CACHE_RETENTION=long too)
-           toolExecution: parallel (default: a reply's tool calls run at once) or sequential, as Pi's
-       pic projects   the projects kept in ~/.pic/pic.sqlite: name, kind, state, remote
-       pic login PROVIDER   store PROVIDER's API key (typed with echo off, or piped on stdin) in ~/.pic/pic.sqlite,
-           sealed with ChaCha20-Poly1305 under a key from a passphrase (asked once per process, when a stored key
-           is needed); PROVIDER's variable (ANTHROPIC_API_KEY and the like) still wins when set
-       pic logout PROVIDER   remove the stored key
-       pic keys   the stored keys' names and dates, never values
-       pic [options] models [--json] [--all] [--refresh] | models --default NAME | models --thinking-default LEVEL
-           models from Pi's catalog (and models.json) whose provider has a key; --all every one
-       pic [options] sessions [--json] | log [--json] [ID] | name ID NAME | fork ID [--at ENTRY]
-       pic [options] bash [--no-context] [-c | --session ID] COMMAND   run COMMAND in the workspace and journal it as
-           Pi's bashExecution message (what "!COMMAND" does in the terminal): it reaches the model with the
-           conversation's next request, unless --no-context ("!!"); exits with the command's status; with --json,
-           bash_execution_update events and Pi's bash response (output, exitCode, cancelled, truncated, conversation)
-       pic [options] tree --json [ID]   the requests of ID's conversation tree, branches included
-       pic [options] fork ID --at ENTRY --summarize [--instructions TEXT] [--script FILE | --api-url URL]
-           Pi's /tree with a summary: a new conversation from ENTRY with a summary of what ID leaves behind
-       pic [options] export --html ID [PATH | -]   a conversation as one self-contained HTML page (default -)
-       pic [options] import PATH | -   a Pi v3 session JSONL as a new conversation (the text of its messages)
-       pic [options] import --claude PATH [--until UUID] [--workspace DIR] [--count]   a Claude Code transcript as a new
-           conversation in its cwd's workspace (or DIR), its main thread before the record UUID; prints its id,
-           counts, pic's estimate of the next request's context and the transcript's own at the cut; --count
-           also counts pic's first request on it (system prompt, tools, messages) by the provider's counter
-       pic [options] trust [yes | no] | scoped-models [--clear | --set PATTERN...] | bug [--list | TEXT]
-           the workspace's trust, the models Ctrl+P cycles, a bug report kept in ~/.pic/pic.sqlite (sent nowhere)
-       pic [options] prompts [--json]   the prompt templates (~/.pic/prompts, and the trusted workspace's .pic/prompts):
-           /NAME ARGS in a message sends the template with $1, $@, ${@:2} and the like filled in
-       pic [options] skills [--json]   the skills (~/.pic/skills, and the trusted workspace's .pic/skills; symlinks followed):
-           listed in the system prompt; /skill:NAME ARGS in a message sends the skill's instructions and ARGS
-       pic ps [--all] [--json] | ps --kill ID|--all   the processes pic started that are still running (hooks,
-           bash and "!" commands, the terminal's request children); --all adds recent finished ones; --kill
-           stops one (or all) by process group. Processes a hook script starts on its own are not tracked.
-       pic [options] hooks   the command hooks of ~/.pic/hooks.json (and the trusted workspace's .pic/hooks.json),
-           Claude Code's shape and events (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PreCompact,
-           Stop, SessionEnd); pic dump lists their runs. hooks end REASON: SessionEnd for what PIC_HOOK_OWNER began
-       pic [options] compact [ID [INSTRUCTIONS]]   summarize the conversation before its next request
-       pic [options] compact --now [ID [INSTRUCTIONS]]   summarize it now (Pi's /compact)
-       pic [options] export [--since ENTRY]   finished entries as JSON lines
-       pic [options] export --pi [DIR | -]   conversations as Pi session lines: rows in ~/.pic/pic.sqlite
-           (for ctx; ask, chat and the terminal write them after each request unless PIC_PI_EXPORT=0),
-           and ~/.pic/sessions files only with piSessionFiles=1; DIR writes files there, - to stdout
-       pic [options] submit KEY TEXT [--session ID] | cancel KEY
-       pic [options] run --script FILE
-       pic [options] run --provider anthropic [--api-url URL]
-       pic [options] dump | check | result CALL_ID
-       pic [options] usage --by-trial [--json]   requests, tokens (cache reads and writes too) and cost by trial
-       pic [options] prune [--dry-run]   drop the bytes of images no request sends any more (compacted
-           away) or older than imageRetentionDays (setting, default 30, 0 never); also at open, hourly
-options: --workspace DIR  --db PATH  --model MODEL  --exec-timeout SECONDS (bash default, 600)
-         --tools, -t LIST (comma list of read, bash, edit, write, grep, find, ls: only these; * patterns; or only
-           +name/-name entries to change the default four)  --exclude-tools, -xt LIST  --no-tools, -nt
-           --no-builtin-tools, -nbt  (setting defaultTools: a comma list, same entries; default read,bash,edit,write)
-         --tui-mode MODE (the terminal interface: fullscreen, the default, or regular; setting tuiMode)
-         --theme NAME (the colour theme for this run: dark, light, a file in ~/.pic/themes, or light/dark; setting theme)
-         --thinking LEVEL (off, minimal, low, medium, high, xhigh, max; the model's supported ones;
-           default: settings thinkingLevel:MODEL / defaultThinkingLevel, else medium)
-         --json (events on stdout, as Pi's JSON mode)  --stream (stream the reply even when piped)
-         --context-window TOKENS (compact past this minus 16384; default: the model's, 0 never)
-         --lapse on|off (PIC_LAPSE; setting lapseCompaction, default off): compact before a request when the
-           conversation has been idle past the prompt cache's lifetime and its context is above the floor
-         --lapse-seconds N (PIC_LAPSE_SECONDS; setting lapseSeconds; default the cache's: 300, 3600 with
-           cacheRetention long, OpenAI 86400)  --lapse-floor TOKENS (PIC_LAPSE_FLOOR; lapseFloorTokens; 20000)
-         --trial LABEL (PIC_TRIAL): a benchmark arm (1-64 printable bytes) kept on each request admitted
-         --max-requests N (PIC_MAX_REQUESTS): a request stops cleanly (request_cap) before its (N+1)th
-           reply request, retries not counted; pic ask -c continues it
-         --commands (with --json, for ask and run: Pi's RPC command lines on stdin steer the running
-           request: steer, follow_up, clear_queue, abort, set_steering_mode, set_follow_up_mode;
-           each is journaled as it arrives. While a request runs its process owns the journal, so
-           this is the only way to steer it: there is no separate steer command)
-```
+### Conversations
+
+- `pic ask [-c | --session ID] [--image PATH]... TEXT`: run TEXT in the workspace (default: the
+  current directory) and print the answer, in a new conversation, the latest (`-c`) or that one
+  (`--session`). `--image` attaches an image file (png, jpeg, gif, webp) after the text. The journal
+  defaults to `WORKSPACE/.pic/journal.sqlite`.
+- `pic -p [TEXT] [@FILE]... [TEXT]...` (or `--print`): Pi's print mode, one prompt and its answer.
+  Piped stdin comes first in the prompt, then the @files (text as `<file name="PATH">`, images
+  attached), then the first TEXT; each further TEXT continues the conversation. `--` ends the
+  options: what follows is TEXT and @FILE, even with a leading `-` or `@`.
+- `pic tui [-c | --session ID]`: the terminal interface (plain `pic` in a terminal). `-c` continues
+  the latest conversation (the first in `pic sessions`), `--session` that one.
+- `pic chat [-c | --session ID]`: a plain line prompt for one conversation.
+- `pic --mode rpc [-c | --continue | --session ID]`: Pi's RPC mode. Pi's JSONL commands on stdin
+  (prompt, steer, follow_up, abort, compact, bash, fork, get_state and the rest), responses and Pi's
+  events on stdout. The journal is held only while a command, request, compaction or bash runs.
+- `pic bash [--no-context] [-c | --session ID] COMMAND`: run COMMAND in the workspace and journal it
+  as Pi's bashExecution message (what `!COMMAND` does in the terminal). It reaches the model with the
+  conversation's next request, unless `--no-context` (`!!`). pic exits with the command's status.
+  With `--json`: `bash_execution_update` events and Pi's bash response (output, exitCode, cancelled,
+  truncated, conversation).
+- `pic compact [ID [INSTRUCTIONS]]`: summarize the conversation before its next request;
+  `pic compact --now [ID [INSTRUCTIONS]]` summarizes it now (Pi's `/compact`).
+
+### Sessions and export
+
+- `pic sessions [--json]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.
+- `pic tree --json [ID]`: the requests of ID's conversation tree, branches included.
+- `pic fork ID --at ENTRY --summarize [--instructions TEXT] [--script FILE | --api-url URL]`: Pi's
+  `/tree` with a summary: a new conversation from ENTRY, with a summary of what ID leaves behind.
+- `pic export --html ID [PATH | -]`: a conversation as one self-contained HTML page (default `-`).
+- `pic export [--since ENTRY]`: finished entries as JSON lines.
+- `pic export --pi [DIR | -]`: conversations as Pi session lines, as rows in `~/.pic/pic.sqlite` (for
+  ctx; ask, chat and the terminal write them after each request unless `PIC_PI_EXPORT=0`), and
+  `~/.pic/sessions` files only with `piSessionFiles=1`. DIR writes files there, `-` to stdout.
+- `pic import PATH | -`: a Pi v3 session JSONL as a new conversation (the text of its messages).
+- `pic import --claude PATH [--until UUID] [--workspace DIR] [--count]`: a Claude Code transcript as a
+  new conversation in its cwd's workspace (or DIR), its main thread before the record UUID. It prints
+  the id, counts, pic's estimate of the next request's context and the transcript's own at the cut.
+  `--count` also counts pic's first request on it (system prompt, tools, messages) by the provider's
+  counter.
+
+### Models, keys and settings
+
+- `pic models [--json] [--all] [--refresh]`: models from Pi's catalog (and models.json) whose
+  provider has a key; `--all` every one. `pic models --default NAME` and
+  `pic models --thinking-default LEVEL` save the defaults.
+- `pic scoped-models [--clear | --set PATTERN...]`: the models Ctrl+P cycles.
+- `pic login PROVIDER`: store PROVIDER's API key (typed with echo off, or piped on stdin) in
+  `~/.pic/pic.sqlite`, sealed under a key from a passphrase (asked once per process, when a stored
+  key is needed). PROVIDER's variable (`ANTHROPIC_API_KEY` and the like) still wins when set.
+- `pic logout PROVIDER`: remove the stored key. `pic keys`: the stored keys' names and dates, never
+  values.
+- `pic settings [KEY [VALUE] | --unset KEY]`: the settings kept in `~/.pic/pic.sqlite`; see
+  [settings](settings.md).
+- `pic trust [yes | no]`: the workspace's trust.
+- `pic projects`: the projects kept in `~/.pic/pic.sqlite`: name, kind, state, remote.
+
+### Prompts, skills, hooks and processes
+
+- `pic prompts [--json]`: the prompt templates (`~/.pic/prompts`, and the trusted workspace's
+  `.pic/prompts`). `/NAME ARGS` in a message sends the template with `$1`, `$@`, `${@:2}` and the
+  like filled in.
+- `pic skills [--json]`: the skills (`~/.pic/skills`, and the trusted workspace's `.pic/skills`;
+  symlinks followed), listed in the system prompt. `/skill:NAME ARGS` in a message sends the skill's
+  instructions and ARGS.
+- `pic hooks`: the command hooks of `~/.pic/hooks.json` (and the trusted workspace's
+  `.pic/hooks.json`), in Claude Code's shape and events. `pic dump` lists their runs.
+  `pic hooks end REASON` fires SessionEnd for what `PIC_HOOK_OWNER` began.
+- `pic ps [--all] [--json]`, `pic ps --kill ID | --all`: the processes pic started that are still
+  running (hooks, bash and `!` commands, the terminal's request children). `--all` adds recent
+  finished ones; `--kill` stops one (or all) by process group. Processes a hook script starts on its
+  own are not tracked.
+
+### Housekeeping
+
+- `pic help [TOPIC]`: the manual and this reference, compiled in. `pic help` lists the topics.
+- `pic usage --by-trial [--json]`: requests, tokens (cache reads and writes too) and cost by trial.
+- `pic prune [--dry-run]`: drop the bytes of images no request sends any more (compacted away) or
+  older than `imageRetentionDays` (default 30, 0 never). pic also prunes at open, hourly.
+- `pic bug [--list | TEXT]`: a bug report kept in `~/.pic/pic.sqlite`, sent nowhere.
+
+### Internal commands
+
+Used by the terminal interface, the tests and scripts; not meant to be typed.
+
+- `pic submit KEY TEXT [--session ID]` and `pic cancel KEY`.
+- `pic run --script FILE`.
+- `pic run [--session ID] [--provider anthropic] [--api-url URL]`: finish unfinished requests, each
+  with the model and thinking level it was admitted with; `--session`: only that conversation's.
+- `pic dump`, `pic check` and `pic result CALL_ID`.
+
+### Options in detail
+
+- `--tools`, `-t LIST`: a comma list of read, bash, edit, write, grep, find, ls: only these; `*`
+  patterns work. A list of only `+name`/`-name` entries changes the default four instead. The
+  `defaultTools` setting takes the same entries (default read,bash,edit,write).
+- `--thinking LEVEL`: the model's supported levels only. Default: the setting
+  `thinkingLevel:MODEL`, then `defaultThinkingLevel`, else medium.
+- `--lapse on|off`: compact before a request when the conversation has been idle past the prompt
+  cache's lifetime and its context is above the floor. `--lapse-seconds` defaults to the cache's
+  lifetime (300, 3600 with `cacheRetention` long, OpenAI 86400); `--lapse-floor` to 20000.
+- `--trial LABEL`: a benchmark arm (1-64 printable bytes) kept on each request admitted.
+- `--max-requests N`: a request stops cleanly (`request_cap`) before its (N+1)th reply request,
+  retries not counted; `pic ask -c` continues it.
+- `--commands` (with `--json`, for ask and run): Pi's RPC command lines on stdin steer the running
+  request: steer, follow_up, clear_queue, abort, set_steering_mode, set_follow_up_mode. Each is
+  journaled as it arrives. While a request runs its process owns the journal, so this is the only
+  way to steer it: there is no separate steer command.

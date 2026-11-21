@@ -4,15 +4,15 @@
 conversation and `pic tui --session ID` that one.
 
 In the terminal interface: `/` opens the command menu (`/model`, `/settings`, `/thinking`, `/tree`,
-`/fork`, `/compact`, `/export`, `/share`, `/resume` and the rest of Pi's commands); Ctrl+L picks a
-model, Ctrl+P cycles models, Shift+Tab cycles thinking levels, Esc stops a reply. `pic --help` lists
-every command.
+`/fork`, `/compact`, `/export`, `/share`, `/resume` and the rest of Pi's commands); Alt+P picks a
+model (Ctrl+L redraws the screen), Ctrl+P cycles models, Shift+Tab cycles thinking levels, Esc stops
+a reply. `/help` shows the keys and commands, and `/help TOPIC` a topic of this manual.
 
 When the conversation `pic tui -c` (or `/resume`) continues has a request a crash cut off, it says
-so: Enter finishes it there, Esc drops it (journaled as a cancel; its prompt stays in the context, as
-an aborted one does in Pi), and a new message drops it too. A request always finishes with the model
-and thinking level it was admitted with, whoever runs it (`pic run [--session ID]` from a shell does
-the same).
+so: Enter finishes it there, Esc drops it (journaled as a cancel; its prompt stays in the context,
+as an aborted one does in Pi), and a new message drops it too. A request always finishes with the
+model and thinking level it was admitted with, whoever runs it (`pic run [--session ID]` from a
+shell does the same).
 
 Every slash command is in [the slash command reference](../reference/slash.md) and every key in [the
 key reference](../reference/keys.md). Colours are covered in [themes](themes.md).
@@ -43,7 +43,6 @@ case folding covers ASCII, Latin, Greek and Cyrillic.
 
 - **`/reload`** re-reads the keybindings file, the theme files and the theme setting, along with the
   instructions, skills, templates and model catalog.
-- **`/changelog`** shows `CHANGELOG.md`, compiled into the binary (`src/changelog.inc`, made by the
-  Makefile).
+- **`/changelog`** shows what changed in pic, newest last.
 - **`/fork`** opens the "Fork from Message" picker; see [sessions](sessions.md).
 - **`/login`** and **`/logout`** store and remove API keys; see [credentials](credentials.md).
