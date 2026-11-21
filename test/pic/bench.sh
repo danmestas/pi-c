@@ -17,6 +17,7 @@ cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; [ -n "${KEEP:-}" ] 
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 unset PIC_TRIAL PIC_MAX_REQUESTS PIC_LAPSE PIC_LAPSE_SECONDS PIC_LAPSE_FLOOR PI_CACHE_RETENTION
+export PIC_LAPSE_HOLDOUT=0 # no random holdouts except where a case sets one
 export PIC_MODEL_CATALOG=offline PIC_PI_EXPORT=0
 big() { yes "$1$1$1$1" | head -c 50000 | tr -d '\n'; } # 40000 characters: 10000 tokens by chars/4
 WS="$T/ws"
@@ -45,10 +46,8 @@ run --lapse on
 age 400
 next
 run --lapse off
-next
-run # lapseCompaction defaults to off
 [ "$(lapses)" = 0 ] || fail "lapse fired while off"
-printf 'PASS: lapse compaction is off by default and with --lapse off\n'
+printf 'PASS: lapse compaction stays off with --lapse off\n'
 
 age 400
 next
@@ -62,11 +61,11 @@ printf 'PASS: lapse compaction waits for the context floor\n'
 pic settings cacheRetention long > /dev/null
 age 400
 next
-run --lapse on
+run --lapse on --lapse-floor 1000
 [ "$(lapses)" = 0 ] || fail "lapse fired inside the long cache's hour"
 age 3700
 next
-pic --json --lapse on run --script "$T/done.txt" > "$T/lapse.jsonl" 2>> "$T/stderr" || fail "run: $(tail -2 "$T/stderr")"
+pic --json --lapse on --lapse-floor 1000 run --script "$T/done.txt" > "$T/lapse.jsonl" 2>> "$T/stderr" || fail "run: $(tail -2 "$T/stderr")"
 [ "$(lapses)" = 1 ] || fail "no lapse past the long cache's hour: $(pic dump | grep '^generation')"
 pic settings --unset cacheRetention > /dev/null
 grep -q '"type":"compaction_start","reason":"lapse"' "$T/lapse.jsonl" || fail "event: $(grep compaction "$T/lapse.jsonl")"
@@ -119,6 +118,66 @@ PIC_LAPSE=maybe "$PIC" --db "$DB" dump > /dev/null 2>&1 && fail "PIC_LAPSE=maybe
 "$PIC" --lapse-floor -1 dump > /dev/null 2>&1 && fail "a negative floor accepted"
 printf 'PASS: bad lapse values are refused\n'
 
+# ---- on by default, the holdout and pic usage --lapse --------------------------
+DB="$T/holdout.sqlite"
+arms() { sqlite3 "$DB" "SELECT group_concat(arm, ',') FROM (SELECT arm FROM pic_lapse ORDER BY submission_id, turn)"; }
+pic submit h0 "$(big A)" > /dev/null
+run --lapse off
+s=$(pic sessions | awk '{print $1}')
+next "$(big B)"
+run --lapse off
+next "$(big C)"
+run --lapse off
+age 400
+next
+run # on by default, but 30000 tokens is under the default floor of 100000
+[ "$(lapses)" = 0 ] || fail "lapse fired under the default floor"
+[ "$(arms)" = small ] || fail "the cold cache under the floor was not kept: $(arms)"
+age 400
+next "$(big D)"
+(export PIC_LAPSE_HOLDOUT=1; run --lapse-floor 1000)
+[ "$(lapses)" = 0 ] || fail "a held-out lapse compacted"
+[ "$(arms)" = small,holdout ] || fail "arms after a holdout: $(arms)"
+age 400
+next "$(big E)"
+run --lapse-floor 1000
+[ "$(lapses)" = 1 ] || fail "no lapse by default above the floor"
+[ "$(arms)" = small,holdout,compact ] || fail "arms after a compaction: $(arms)"
+next
+run --lapse-floor 1000
+[ "$(arms)" = small,holdout,compact ] || fail "a warm cache was kept as a cold one: $(arms)"
+pic usage --lapse > "$T/lapse.txt" || fail "usage --lapse"
+grep -q '^cold caches: 1 compacted, 1 held out, 1 under the floor$' "$T/lapse.txt" || fail "usage --lapse: $(cat "$T/lapse.txt")"
+grep -q '^not enough to compare yet' "$T/lapse.txt" || fail "usage --lapse compared too soon: $(cat "$T/lapse.txt")"
+pic usage --lapse --json | grep -q '"ratio":null,"saved":null}$' || fail "usage --lapse --json: $(pic usage --lapse --json)"
+pic check > /dev/null || fail "integrity"
+PIC_LAPSE_HOLDOUT=2 "$PIC" --db "$DB" dump > /dev/null 2>&1 && fail "PIC_LAPSE_HOLDOUT=2 accepted"
+PIC_LAPSE_HOLDOUT=some "$PIC" --db "$DB" dump > /dev/null 2>&1 && fail "PIC_LAPSE_HOLDOUT=some accepted"
+(unset PIC_LAPSE_HOLDOUT; pic settings lapseHoldout 0.5 > /dev/null; pic dump > /dev/null) || fail "lapseHoldout 0.5 refused"
+pic settings lapseHoldout -1 > /dev/null
+(unset PIC_LAPSE_HOLDOUT; pic dump > /dev/null 2>&1) && fail "lapseHoldout -1 accepted"
+pic settings --unset lapseHoldout > /dev/null
+printf 'PASS: lapse compaction is on by default above 100000 tokens; held-out and small cold caches are kept\n'
+
+# The comparison: ten cold caches, five compacted whose windows cost 1 and
+# five held out whose windows cost 2, and one under the floor that closes
+# the last window before a request costing 7.
+DB="$T/report.sqlite"
+pic submit r1 one > /dev/null
+run --lapse off
+s=$(pic sessions | awk '{print $1}')
+k=1
+while [ "$k" -lt 12 ]; do next; run --lapse off; k=$((k + 1)); done
+sqlite3 "$DB" "UPDATE pic_generation SET usage = json_set(coalesce(usage, '{}'), '\$.pic_cost.total',
+  CASE WHEN submission_id <= 5 THEN 1 WHEN submission_id <= 10 THEN 2 ELSE 7 END) WHERE state = 'done'"
+pic usage --lapse > /dev/null # makes the table
+sqlite3 "$DB" "INSERT INTO pic_lapse SELECT u.id, (SELECT min(turn) FROM pic_generation WHERE submission_id = u.id), u.session_id, 0, 400, 200000,
+  CASE WHEN u.id <= 5 THEN 'compact' WHEN u.id <= 10 THEN 'holdout' ELSE 'small' END FROM pic_submission u WHERE u.id <= 11"
+want='{"compacted":5,"heldOut":5,"small":1,"meanCompacted":1.000000,"meanHeldOut":2.000000,"ratio":0.5000,"ratioLow":0.5000,"ratioHigh":0.5000,"saved":5.0000,"savedLow":5.0000,"savedHigh":5.0000}'
+[ "$(pic usage --lapse --json)" = "$want" ] || fail "usage --lapse --json: $(pic usage --lapse --json)"
+pic usage --lapse | grep -q '^saved: \$5.00 over 5 compactions (95% interval \$5.00 to \$5.00)$' || fail "usage --lapse: $(pic usage --lapse)"
+printf 'PASS: pic usage --lapse compares the cost from each cold cache to the next, compacted against held out\n'
+
 if [ "$FAULTS" = yes ]; then
     DB="$T/lapse-crash.sqlite"
     pic submit c0 "$(big A)" > /dev/null
@@ -131,7 +190,7 @@ if [ "$FAULTS" = yes ]; then
     age 400
     next
     rc=0
-    PIC_CRASH_AT=after-lapse:1 "$PIC" --db "$DB" --workspace "$WS" --lapse on run --script "$T/done.txt" > /dev/null 2>&1 || rc=$?
+    PIC_CRASH_AT=after-lapse:1 "$PIC" --db "$DB" --workspace "$WS" --lapse on --lapse-floor 1000 run --script "$T/done.txt" > /dev/null 2>&1 || rc=$?
     [ "$rc" = 77 ] || fail "lapse crash: expected exit 77, got $rc"
     [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_generation WHERE reason = 'lapse' AND state = 'started'")" = 1 ] ||
         fail "lapse crash: the decision was not journaled"
