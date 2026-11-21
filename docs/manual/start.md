@@ -46,8 +46,9 @@ pic --json ask "..."         # Pi's JSON events on stdout
 pic --mode rpc               # Pi's RPC mode: JSONL commands on stdin, responses and events on stdout
 ```
 
-`pic --help` lists every command; [the command line reference](../reference/cli.md) lists every
-flag.
+`pic help` lists the topics of this manual and `pic help TOPIC` prints one (`/help TOPIC` in the
+terminal interface). `pic --help` is a short synopsis; [the command line
+reference](../reference/cli.md) (`pic help cli`) lists every command and flag.
 
 ## Where to go next
 
@@ -55,6 +56,7 @@ flag.
 - [Coming from Claude Code](from-claude-code.md)
 - [Sessions](sessions.md), [models](models.md), [print mode and JSON](print-and-json.md), [RPC
   mode](rpc.md)
-- [Tools](tools.md), [prompts and skills](prompts-and-skills.md), [hooks](hooks.md), [processes](processes.md)
+- [Tools](tools.md), [prompts and skills](prompts-and-skills.md), [hooks](hooks.md),
+  [processes](processes.md)
 - [Benchmarks](benchmarks.md), [where pic can run](platforms.md), [differences from
   Pi](differences-from-pi.md)
