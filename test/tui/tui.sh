@@ -164,6 +164,10 @@ expect Hide thinking              true
 send \e[B\e[B\e[B\e[B\e[B\e[B
 wait 100
 send \r
+expect Tool execution             sequential
+send \e[B
+wait 100
+send \r
 expect Auto-compact               false
 send \e
 wait 400
@@ -172,11 +176,13 @@ EOF
 [ "$(pic settings defaultThinkingLevel)" = high ] || fail "settings: thinking level not saved"
 [ "$(pic settings compaction)" = '{"enabled":false}' ] || fail "settings: Auto-compact not saved: $(pic settings compaction)"
 pic settings --unset compaction
+[ "$(pic settings toolExecution)" = sequential ] || fail "settings: toolExecution not saved"
+pic settings --unset toolExecution
 [ "$(pic settings piSessionFiles)" = 1 ] || fail "settings: piSessionFiles not saved"
 [ "$(pic settings hideThinking)" = true ] || fail "settings: hideThinking not saved"
 pic settings --unset piSessionFiles
 pic settings --unset hideThinking
-printf 'PASS: /settings changes the default thinking level, toggles and Auto-compact, stored in the user database\n'
+printf 'PASS: /settings changes the default thinking level, toggles, Tool execution and Auto-compact, stored in the user database\n'
 
 # /thinking and Shift+Tab: the session's level, only the model's levels.
 drive thinking --model fake/r <<'EOF'
@@ -1143,6 +1149,7 @@ expect Fullscreen exit output     transcript
 expect Fullscreen scrollbar       auto
 expect Fullscreen copy on select  true
 expect Fullscreen wheel scrolling auto
+expect Tool execution             parallel
 send \e[B\e[B\e[B\e[B
 wait 200
 send \r

@@ -11,7 +11,7 @@
 #include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "13"
+#define PIC_SCHEMA_VERSION "14"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -177,6 +177,7 @@ typedef struct {
     void (*end)(long long id, int exit_code, int sig);
 } pic_proc_sink;
 void pic_proc_sink_set(const pic_proc_sink *sink);
+const pic_proc_sink *pic_proc_sink_get(void); /* NULL when none is set */
 /* Tool arguments from the call's JSON input. Strings are NULL when absent or
  * not strings; bad_input, when set, is reported instead of running. */
 typedef struct {
@@ -274,6 +275,9 @@ const pic_executor *pic_executor_get(void);
 void pic_executor_set(const pic_executor *e);
 
 int pic_tool_replay_safe(const char *tool);
+/* The file PATH names in WORKSPACE, by the tools' path rules, as one key for
+ * every spelling of it (malloc'd; NULL when out of memory). */
+char *pic_tool_path_key(const char *workspace, const char *path);
 char *pic_tool_run(const char *workspace, const char *tool, const pic_tool_args *args, const pic_tool_hooks *hooks,
                    int *is_error);
 /* The tool definitions sent to providers, as a JSON array (Pi's default four),
@@ -291,6 +295,9 @@ const char *pic_errno_name(int e);
 int pic_toolset_configure(const char *tools, const char *exclude, int no_tools, int no_builtin, const char *saved,
                           char *err, size_t errcap);
 int pic_toolset_on(const char *name);
+/* Pi's per-tool executionMode "sequential": a reply with a call to such a
+ * tool runs all its calls one by one. None of the built-in tools is. */
+int pic_toolset_sequential(const char *name);
 size_t pic_toolset_names(const char **out, size_t cap); /* in declaration order */
 char *pic_toolset_schemas(void);                        /* malloc'd JSON array */
 char *pic_toolset_run(const char *workspace, const char *tool, const pic_tool_args *args, const pic_tool_hooks *hooks,

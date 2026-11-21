@@ -73,6 +73,8 @@ static const char schema_sql[] =
      * from_seq: they belong to the conversation's latest request, after its
      * end, as a branch summary does. */
     "  from_seq INTEGER);"
+    /* A call's result, found as each call settles (migrate_from_13). */
+    "CREATE INDEX IF NOT EXISTS pic_entry_effect ON pic_entry(effect_id);"
     /* One row per tool call; an assistant entry may carry several. */
     "CREATE TABLE IF NOT EXISTS pic_effect("
     "  id INTEGER PRIMARY KEY,"
@@ -494,6 +496,13 @@ static int migrate_from_11(pic_store *s) {
 /* Version 12 had no branch summaries: pic_entry and pic_generation are
  * rebuilt for the new kind, column and purpose (a CHECK constraint cannot be
  * altered). The link trigger names pic_entry; open makes it again. */
+/* Version 14 indexes tool results by call: settling a call looks for its
+ * result, inside a write transaction, as does pic check. */
+static int migrate_from_13(pic_store *s) {
+    return pic_exec(s, "CREATE INDEX IF NOT EXISTS pic_entry_effect ON pic_entry(effect_id);"
+                       "UPDATE pic_meta SET value='14' WHERE key='schema_version'");
+}
+
 static int migrate_from_12(pic_store *s) {
     return pic_exec(
         s, "DROP TRIGGER IF EXISTS pic_entry_link;"
@@ -552,6 +561,8 @@ static int migrate(pic_store *s) {
             rc = migrate_from_11(s);
         } else if (strcmp(version, "12") == 0) {
             rc = migrate_from_12(s);
+        } else if (strcmp(version, "13") == 0) {
+            rc = migrate_from_13(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }
@@ -681,8 +692,10 @@ static const struct {
      "SELECT count(*) FROM pic_queued q JOIN pic_submission u ON u.id=q.submission_id WHERE q.state='queued' AND u.status != 'admitted'"},
     {"delivered message not in the request that holds it",
      "SELECT count(*) FROM pic_queued q JOIN pic_entry e ON e.seq=q.entry_seq WHERE e.submission_id != q.submission_id"},
+    /* CROSS JOIN keeps the few delivered messages outermost: from the tool
+     * results, the check is quadratic in a long conversation. */
     {"delivered message before a tool result of its turn",
-     "SELECT count(*) FROM pic_queued q JOIN pic_entry m ON m.seq=q.entry_seq JOIN pic_entry r ON r.submission_id=m.submission_id"
+     "SELECT count(*) FROM pic_queued q CROSS JOIN pic_entry m ON m.seq=q.entry_seq JOIN pic_entry r ON r.submission_id=m.submission_id"
      " AND r.kind='tool_result' AND r.seq > m.seq JOIN pic_effect f ON f.id=r.effect_id WHERE f.entry_seq < m.seq"},
     {"effect not owned by an assistant entry",
      "SELECT count(*) FROM pic_effect f WHERE NOT EXISTS (SELECT 1 FROM pic_entry e WHERE e.seq=f.entry_seq AND e.kind='assistant')"},
@@ -734,8 +747,16 @@ static const struct {
     {"failed submission without its error, or with unfinished effects",
      "SELECT count(*) FROM pic_submission s WHERE s.status='failed' AND (s.error IS NULL OR EXISTS"
      " (SELECT 1 FROM pic_effect f JOIN pic_entry a ON a.seq=f.entry_seq WHERE a.submission_id=s.id AND f.state='intent'))"},
+    /* Calls of one turn may finish in any order; their results follow in call
+     * order, so a settled call waits for its entry while an earlier one runs. */
     {"terminal effect without exactly one result",
-     "SELECT count(*) FROM pic_effect f WHERE f.state IN ('done','unknown','skipped') AND (SELECT count(*) FROM pic_entry e WHERE e.kind='tool_result' AND e.effect_id=f.id) != 1"},
+     "SELECT count(*) FROM pic_effect f WHERE f.state IN ('done','unknown','skipped') AND (SELECT count(*) FROM pic_entry e"
+     " WHERE e.kind='tool_result' AND e.effect_id=f.id) NOT IN (1, iif(EXISTS (SELECT 1 FROM pic_effect g WHERE"
+     " g.entry_seq=f.entry_seq AND g.ordinal<f.ordinal AND g.state IN ('intent','started')), 0, 1))"},
+    {"tool result while an earlier call of its turn has none",
+     "SELECT count(*) FROM pic_entry r JOIN pic_effect f ON f.id=r.effect_id JOIN pic_effect g ON g.entry_seq=f.entry_seq"
+     " AND g.ordinal<f.ordinal WHERE r.kind='tool_result' AND NOT EXISTS (SELECT 1 FROM pic_entry x WHERE"
+     " x.kind='tool_result' AND x.effect_id=g.id)"},
     {"result for a non-terminal effect",
      "SELECT count(*) FROM pic_entry e WHERE e.kind='tool_result' AND NOT EXISTS (SELECT 1 FROM pic_effect f WHERE f.id=e.effect_id AND f.state IN ('done','unknown','skipped'))"},
     {"answer count disagrees with status",

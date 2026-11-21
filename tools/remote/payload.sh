@@ -84,11 +84,11 @@ case "$mode" in
         inc="-Isrc -isystem vendor/libfossil -isystem vendor/zlib -DHAVE_LIBFOSSIL_CONFIG_H -isystem vendor/bearssl/inc"
         # shellcheck disable=SC2086
         "$compiler" $warn -DPIC_FAULTS $inc -o run/pic src/store.c src/prune.c src/image.c src/loop.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/provider_fake.c \
-            src/provider_anthropic.c src/tools.c src/search.c src/bash.c src/context.c src/prompts.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/sse.c src/anthropic.c src/http.c src/net.c src/xfer.c src/input.c src/platform.c src/cred.c src/models.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/transform.c src/openai_chat.c src/provider_http.c src/provider_chat.c src/openai_responses.c src/provider_responses.c src/gemini.c src/provider_gemini.c \
+            src/provider_anthropic.c src/tools.c src/toolpar.c src/search.c src/bash.c src/context.c src/prompts.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/sse.c src/anthropic.c src/http.c src/net.c src/xfer.c src/input.c src/platform.c src/cred.c src/models.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/transform.c src/openai_chat.c src/provider_http.c src/provider_chat.c src/openai_responses.c src/provider_responses.c src/gemini.c src/provider_gemini.c \
             src/main.c run/obj/*.o -lm -lpthread
         # shellcheck disable=SC2086
         "$compiler" $warn -DPIC_FAULTS $inc -o run/test_hooks test/pic/test_hooks.c src/store.c src/prune.c src/image.c src/loop.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/provider_fake.c \
-            src/provider_anthropic.c src/tools.c src/search.c src/bash.c src/context.c src/prompts.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/sse.c src/anthropic.c src/http.c src/net.c src/xfer.c src/input.c src/platform.c src/cred.c src/models.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/transform.c src/openai_chat.c src/provider_http.c src/provider_chat.c src/openai_responses.c src/provider_responses.c src/gemini.c src/provider_gemini.c \
+            src/provider_anthropic.c src/tools.c src/toolpar.c src/search.c src/bash.c src/context.c src/prompts.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/sse.c src/anthropic.c src/http.c src/net.c src/xfer.c src/input.c src/platform.c src/cred.c src/models.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/transform.c src/openai_chat.c src/provider_http.c src/provider_chat.c src/openai_responses.c src/provider_responses.c src/gemini.c src/provider_gemini.c \
             run/obj/*.o -lm -lpthread
         # shellcheck disable=SC2086
         "$compiler" $warn -Isrc -o run/test_sse test/pic/test_sse.c src/sse.c
@@ -166,6 +166,7 @@ case "$mode" in
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/bench.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/print.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" DRIVE="$PWD/run/pty_drive" sh test/pic/creds.sh
+        PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" sh test/pic/parallel.sh
         PIC="$PWD/run/pic" SERVER="$PWD/run/fake_server" DRIVE="$PWD/run/pty_drive" sh test/tui/search.sh
         ;;
     *) exit 1 ;;

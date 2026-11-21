@@ -3,7 +3,9 @@
  *
  * A turn: commit a generation as started, ask the provider, then commit its
  * reply, the assistant entry and every tool call in it together. Each tool
- * call then runs as an effect: commit started, act, commit the result. */
+ * call then runs as an effect: commit started, act, commit the result. The
+ * calls of one reply run at the same time (toolpar.h) unless toolExecution
+ * is "sequential"; their results reach the transcript in call order. */
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -19,6 +21,8 @@
 #include "pic.h"
 #include "procs.h"
 #include "platform.h"
+#include "toolpar.h"
+#include "userdb.h"
 
 static int sql_fail(pic_store *s) {
     (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
@@ -95,6 +99,25 @@ static int append_entry(pic_store *s, sqlite3_int64 submission, const char *kind
 static int append_result(pic_store *s, sqlite3_int64 submission, const char *body, sqlite3_int64 effect) {
     return run_stmt(s, "INSERT INTO pic_entry(submission_id,kind,body,effect_id) VALUES(?,'tool_result',?,?)",
                     "iti", submission, body, effect);
+}
+
+/* Inside a transaction: the tool_result entries of settled calls, in call
+ * order. A call's entry waits while an earlier call of its turn is unsettled,
+ * so calls that finish out of order still reach the model in the order it
+ * made them (Pi's message order). EFFECT: the turn of that call alone (its
+ * calls by the effect index, their results by pic_entry_effect), as each
+ * call settles; 0: every turn, for recovery and cancel. */
+#define FLUSH_SQL(where)                                                                                               \
+    "INSERT INTO pic_entry(submission_id,kind,body,effect_id)"                                                         \
+    " SELECT a.submission_id,'tool_result',f.result,f.id FROM pic_effect f JOIN pic_entry a ON a.seq=f.entry_seq"      \
+    " WHERE " where " f.state IN ('done','unknown','skipped')"                                                         \
+    " AND NOT EXISTS (SELECT 1 FROM pic_entry r WHERE r.effect_id=f.id AND r.kind='tool_result')"                      \
+    " AND NOT EXISTS (SELECT 1 FROM pic_effect g WHERE g.entry_seq=f.entry_seq AND g.ordinal<f.ordinal"                \
+    "  AND g.state IN ('intent','started'))"                                                                           \
+    " ORDER BY f.entry_seq, f.ordinal"
+static int flush_results(pic_store *s, sqlite3_int64 effect) {
+    return effect ? run_stmt(s, FLUSH_SQL("f.entry_seq = (SELECT entry_seq FROM pic_effect WHERE id = ?1) AND"), "i", effect)
+                  : pic_exec(s, FLUSH_SQL(""));
 }
 
 /* Inside a transaction: IMAGES become the attachments of entry SEQ, or of
@@ -503,11 +526,10 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
 
 /* A started replay-unsafe effect may or may not have happened: record that and
  * never run it again. A started replay-safe effect is simply run again. A
- * started generation lost its reply: it failed, and the turn is asked again. */
+ * started generation lost its reply: it failed, and the turn is asked again.
+ * Results that were waiting for an earlier call of their turn follow it into
+ * the transcript once it is settled. */
 int pic_recover(pic_store *s) {
-    static const char note[] = "error: outcome unknown (interrupted before its result was recorded); not re-run";
-    sqlite3_stmt *q = NULL;
-    int rc = 0;
     if (pic_begin(s) != 0) {
         return -1;
     }
@@ -515,29 +537,11 @@ int pic_recover(pic_store *s) {
         pic_exec(s, "UPDATE pic_hook_run SET state='interrupted', error='interrupted before its outcome was recorded; not run again'"
                     " WHERE state='started'") != 0 ||
         pic_exec(s, "UPDATE pic_generation SET state='failed', error='interrupted before the reply was recorded'"
-                    " WHERE state='started'") != 0) {
-        pic_rollback(s);
-        return -1;
-    }
-    if (sqlite3_prepare_v2(s->db,
-                           "SELECT f.id, e.submission_id FROM pic_effect f JOIN pic_entry e ON e.seq=f.entry_seq"
-                           " WHERE f.state='started' AND f.replay_safe=0 ORDER BY f.id",
-                           -1, &q, NULL) != SQLITE_OK) {
-        rc = sql_fail(s);
-        pic_rollback(s);
-        return rc;
-    }
-    while (rc == 0 && sqlite3_step(q) == SQLITE_ROW) {
-        sqlite3_int64 effect = sqlite3_column_int64(q, 0);
-        sqlite3_int64 submission = sqlite3_column_int64(q, 1);
-        if (run_stmt(s, "UPDATE pic_effect SET state='unknown', result=?, is_error=1 WHERE id=?", "ti", note, effect) !=
-                0 ||
-            append_result(s, submission, note, effect) != 0) {
-            rc = -1;
-        }
-    }
-    sqlite3_finalize(q);
-    if (rc != 0 || pic_commit(s) != 0) {
+                    " WHERE state='started'") != 0 ||
+        pic_exec(s, "UPDATE pic_effect SET state='unknown', is_error=1, result="
+                    "'error: outcome unknown (interrupted before its result was recorded); not re-run'"
+                    " WHERE state='started' AND replay_safe=0") != 0 ||
+        flush_results(s, 0) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
         return -1;
     }
@@ -691,7 +695,8 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
                       "tii", result, (sqlite3_int64)is_error, effect) != 0 ||
              sqlite3_changes(s->db) != 1 || append_result(s, submission, result, effect) != 0 ||
              pic_attach_images(s, sqlite3_last_insert_rowid(s->db), 0, &attached, image.data ? 1 : 0) != 0 ||
-             (output.data && store_output(s, effect, &output) != 0) || pic_commit(s) != 0;
+             (output.data && store_output(s, effect, &output) != 0) || flush_results(s, effect) != 0 ||
+             pic_commit(s) != 0;
     free(output.data);
     if (!failed && image.data && s->events && s->events->json) {
         images = image_blocks(s, image.mime, image.data, image.len);
@@ -732,7 +737,7 @@ static int fail_submission(pic_store *s, sqlite3_int64 submission, const char *e
 static int admit_next(pic_store *s, sqlite3_int64 from, sqlite3_int64 *next);
 
 typedef struct {
-    sqlite3_int64 effect;
+    sqlite3_int64 effect, entry;
     char *tool, *path, *content, *command, *plan, *call_id, *pattern, *glob;
     size_t plan_len, nedits;
     char **old_text, **new_text;
@@ -863,7 +868,7 @@ static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const pending *
         if (pic_begin(s) != 0 ||
             run_stmt(s, "UPDATE pic_effect SET state='skipped', result=?, is_error=1 WHERE id=? AND state='intent'", "ti", reason,
                      p->effect) != 0 ||
-            sqlite3_changes(s->db) != 1 || append_result(s, submission, reason, p->effect) != 0 || pic_commit(s) != 0) {
+            sqlite3_changes(s->db) != 1 || flush_results(s, p->effect) != 0 || pic_commit(s) != 0) {
             pic_rollback(s);
             free(reason);
             return -1;
@@ -877,6 +882,74 @@ static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const pending *
     return rc;
 }
 
+/* The unfinished tool calls of a submission, in call order. */
+#define PENDING_SQL                                                                                                    \
+    "SELECT f.id, f.tool, f.input, f.plan,"                                                                             \
+    " CASE json_type(f.input,'$.path') WHEN 'text' THEN json_extract(f.input,'$.path') END,"                           \
+    " CASE json_type(f.input,'$.content') WHEN 'text' THEN json_extract(f.input,'$.content') END,"                     \
+    " CASE json_type(f.input,'$.command') WHEN 'text' THEN json_extract(f.input,'$.command') END,"                     \
+    " json_type(f.input,'$.offset') IN ('integer','real'), CAST(json_extract(f.input,'$.offset') AS INTEGER),"          \
+    " json_type(f.input,'$.limit') IN ('integer','real'), CAST(json_extract(f.input,'$.limit') AS INTEGER),"            \
+    " json_type(f.input,'$.timeout') IN ('integer','real'), CAST(json_extract(f.input,'$.timeout') AS INTEGER),"        \
+    " json_type(f.input)='object', f.call_id,"                                                                         \
+    " CASE json_type(f.input,'$.pattern') WHEN 'text' THEN json_extract(f.input,'$.pattern') END,"                     \
+    " CASE json_type(f.input,'$.glob') WHEN 'text' THEN json_extract(f.input,'$.glob') END,"                           \
+    " json_type(f.input,'$.ignoreCase')='true', json_type(f.input,'$.literal')='true',"                                \
+    " json_type(f.input,'$.context') IN ('integer','real'), CAST(json_extract(f.input,'$.context') AS INTEGER),"        \
+    " f.entry_seq"                                                                                                     \
+    " FROM pic_effect f JOIN pic_entry e ON e.seq=f.entry_seq"                                                         \
+    " WHERE e.submission_id=? AND f.state='intent' ORDER BY f.entry_seq, f.ordinal"
+
+/* A row of PENDING_SQL into p (its input into *input); 0, or -1. */
+static int load_pending(pic_store *s, sqlite3_stmt *q, pending *p, char **input) {
+    p->effect = sqlite3_column_int64(q, 0);
+    p->tool = dup_col(q, 1);
+    *input = dup_col(q, 2);
+    if (sqlite3_column_type(q, 3) != SQLITE_NULL) {
+        p->plan_len = (size_t)sqlite3_column_bytes(q, 3);
+        p->plan = malloc(p->plan_len + 1);
+        if (p->plan) {
+            memcpy(p->plan, sqlite3_column_blob(q, 3), p->plan_len);
+        }
+    }
+    p->path = dup_col(q, 4);
+    p->content = dup_col(q, 5);
+    p->command = dup_col(q, 6);
+    p->args.has_offset = sqlite3_column_int(q, 7);
+    p->args.offset = (long)sqlite3_column_int64(q, 8);
+    p->args.has_limit = sqlite3_column_int(q, 9);
+    p->args.limit = (long)sqlite3_column_int64(q, 10);
+    p->args.has_timeout = sqlite3_column_int(q, 11);
+    p->args.timeout = (long)sqlite3_column_int64(q, 12);
+    p->call_id = dup_col(q, 14);
+    p->pattern = dup_col(q, 15);
+    p->glob = dup_col(q, 16);
+    p->args.ignore_case = sqlite3_column_int(q, 17);
+    p->args.literal = sqlite3_column_int(q, 18);
+    p->args.has_context = sqlite3_column_int(q, 19);
+    p->args.context = (long)sqlite3_column_int64(q, 20);
+    p->entry = sqlite3_column_int64(q, 21);
+    if (!sqlite3_column_int(q, 13)) {
+        p->args.bad_input = "Tool input is not a JSON object.";
+    }
+    if (!p->tool || !*input) {
+        return -1;
+    }
+    return strcmp(p->tool, "edit") == 0 ? load_edits(s, *input, p) : 0;
+}
+
+/* The argument strings p holds, as the tool's arguments. */
+static void pending_args(pending *p) {
+    p->args.path = p->path;
+    p->args.content = p->content;
+    p->args.command = p->command;
+    p->args.pattern = p->pattern;
+    p->args.glob = p->glob;
+    p->args.nedits = p->nedits;
+    p->args.old_text = (const char *const *)p->old_text;
+    p->args.new_text = (const char *const *)p->new_text;
+}
+
 /* Runs the next unfinished tool call, in call order. Returns 1 when none is
  * pending, 0 after running one, -1 on error. */
 static int run_pending_effect(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 submission) {
@@ -885,76 +958,21 @@ static int run_pending_effect(pic_store *s, const char *workspace, int exec_seco
     char *input = NULL;
     int rc, step;
     memset(&p, 0, sizeof p);
-    if (sqlite3_prepare_v2(
-            s->db,
-            "SELECT f.id, f.tool, f.input, f.plan,"
-            " CASE json_type(f.input,'$.path') WHEN 'text' THEN json_extract(f.input,'$.path') END,"
-            " CASE json_type(f.input,'$.content') WHEN 'text' THEN json_extract(f.input,'$.content') END,"
-            " CASE json_type(f.input,'$.command') WHEN 'text' THEN json_extract(f.input,'$.command') END,"
-            " json_type(f.input,'$.offset') IN ('integer','real'), CAST(json_extract(f.input,'$.offset') AS INTEGER),"
-            " json_type(f.input,'$.limit') IN ('integer','real'), CAST(json_extract(f.input,'$.limit') AS INTEGER),"
-            " json_type(f.input,'$.timeout') IN ('integer','real'), CAST(json_extract(f.input,'$.timeout') AS INTEGER),"
-            " json_type(f.input)='object', f.call_id,"
-            " CASE json_type(f.input,'$.pattern') WHEN 'text' THEN json_extract(f.input,'$.pattern') END,"
-            " CASE json_type(f.input,'$.glob') WHEN 'text' THEN json_extract(f.input,'$.glob') END,"
-            " json_type(f.input,'$.ignoreCase')='true', json_type(f.input,'$.literal')='true',"
-            " json_type(f.input,'$.context') IN ('integer','real'), CAST(json_extract(f.input,'$.context') AS INTEGER)"
-            " FROM pic_effect f JOIN pic_entry e ON e.seq=f.entry_seq"
-            " WHERE e.submission_id=? AND f.state='intent' ORDER BY f.entry_seq, f.ordinal LIMIT 1",
-            -1, &q, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(s->db, PENDING_SQL " LIMIT 1", -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }
     sqlite3_bind_int64(q, 1, submission);
     step = sqlite3_step(q);
     if (step == SQLITE_ROW) {
-        p.effect = sqlite3_column_int64(q, 0);
-        p.tool = dup_col(q, 1);
-        input = dup_col(q, 2);
-        if (sqlite3_column_type(q, 3) != SQLITE_NULL) {
-            p.plan_len = (size_t)sqlite3_column_bytes(q, 3);
-            p.plan = malloc(p.plan_len + 1);
-            if (p.plan) {
-                memcpy(p.plan, sqlite3_column_blob(q, 3), p.plan_len);
-            }
-        }
-        p.path = dup_col(q, 4);
-        p.content = dup_col(q, 5);
-        p.command = dup_col(q, 6);
-        p.args.has_offset = sqlite3_column_int(q, 7);
-        p.args.offset = (long)sqlite3_column_int64(q, 8);
-        p.args.has_limit = sqlite3_column_int(q, 9);
-        p.args.limit = (long)sqlite3_column_int64(q, 10);
-        p.args.has_timeout = sqlite3_column_int(q, 11);
-        p.args.timeout = (long)sqlite3_column_int64(q, 12);
-        p.call_id = dup_col(q, 14);
-        p.pattern = dup_col(q, 15);
-        p.glob = dup_col(q, 16);
-        p.args.ignore_case = sqlite3_column_int(q, 17);
-        p.args.literal = sqlite3_column_int(q, 18);
-        p.args.has_context = sqlite3_column_int(q, 19);
-        p.args.context = (long)sqlite3_column_int64(q, 20);
-        if (!sqlite3_column_int(q, 13)) {
-            p.args.bad_input = "Tool input is not a JSON object.";
-        }
-        rc = p.tool && input ? 0 : -1;
+        rc = load_pending(s, q, &p, &input);
     } else {
         rc = step == SQLITE_DONE ? 1 : sql_fail(s); /* an error is never "nothing to do" */
     }
     sqlite3_finalize(q);
-    if (rc == 0 && strcmp(p.tool, "edit") == 0) {
-        rc = load_edits(s, input, &p);
-    }
     if (rc == 0 && (rc = pre_tool_gate(s, submission, &p, input)) == 1) {
         rc = 0; /* denied: its result is journaled, the next call is up */
     } else if (rc == 0) {
-        p.args.path = p.path;
-        p.args.content = p.content;
-        p.args.command = p.command;
-        p.args.pattern = p.pattern;
-        p.args.glob = p.glob;
-        p.args.nedits = p.nedits;
-        p.args.old_text = (const char *const *)p.old_text;
-        p.args.new_text = (const char *const *)p.new_text;
+        pending_args(&p);
         rc = run_effect(s, workspace, exec_seconds, p.effect, submission, p.tool, &p.args, p.plan, p.plan_len, p.call_id,
                         input);
     }
@@ -963,19 +981,269 @@ static int run_pending_effect(pic_store *s, const char *workspace, int exec_seco
     return rc;
 }
 
+/* Whether the calls left in SUBMISSION's turn run at once: Pi's
+ * toolExecution setting (parallel unless "sequential"), more than one call
+ * left, none to a tool that must run alone (Pi's per-tool executionMode),
+ * and processes to run them in (the host's executor; toolpar.h). */
+static int parallel_batch(pic_store *s, sqlite3_int64 submission) {
+    sqlite3_stmt *q = NULL;
+    char *mode;
+    int calls = 0, alone = 0, sequential;
+    if (pic_executor_get() != pic_executor_host()) {
+        return 0;
+    }
+    mode = pic_setting("toolExecution");
+    sequential = mode && strcmp(mode, "sequential") == 0;
+    free(mode);
+    if (sequential || sqlite3_prepare_v2(s->db,
+                                         "SELECT f.tool FROM pic_effect f JOIN pic_entry e ON e.seq=f.entry_seq"
+                                         " WHERE e.submission_id=? AND f.state='intent'",
+                                         -1, &q, NULL) != SQLITE_OK) {
+        return 0;
+    }
+    sqlite3_bind_int64(q, 1, submission);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        calls++;
+        alone |= pic_toolset_sequential((const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    return calls > 1 && !alone;
+}
+
+/* One call of a parallel batch, from its gate to its result. */
+typedef struct par_batch par_batch;
+typedef struct {
+    par_batch *batch;
+    pending p;
+    char *input, *key;
+    started_ctx started;
+    partial_ctx partial;
+    char name[48];
+    pic_tool_output output;
+    struct pic_tool_image image;
+    pic_tool_hooks hooks;
+    /* Finished and not yet reported. An image result is journaled only in its
+     * turn; report: journaled in the transaction under way, its end event due. */
+    char *result;
+    int is_error, report;
+    int ran; /* given to pic_par_run; ended: pic_par_run's done came */
+    int ended;
+} par_item;
+
+struct par_batch {
+    pic_store *s;
+    sqlite3_int64 submission;
+    par_item *items;
+    size_t n;
+    int failed;
+};
+
+/* Inside a transaction: journals a finished call (result, image, output)
+ * with its tool_result entry. */
+static int par_commit(pic_store *s, sqlite3_int64 submission, par_item *it) {
+    pic_image attached = {it->image.mime, it->image.data, it->image.len, it->image.width, it->image.height};
+    int rc = run_stmt(s, "UPDATE pic_effect SET state='done', result=?, is_error=? WHERE id=? AND state='started'", "tii",
+                      it->result, (sqlite3_int64)it->is_error, it->p.effect) != 0 ||
+                     sqlite3_changes(s->db) != 1 || append_result(s, submission, it->result, it->p.effect) != 0 ||
+                     pic_attach_images(s, sqlite3_last_insert_rowid(s->db), 0, &attached, it->image.data ? 1 : 0) != 0 ||
+                     (it->output.data && store_output(s, it->p.effect, &it->output) != 0)
+                 ? -1
+                 : 0;
+    return rc;
+}
+
+/* Inside a transaction: the transcript catches up, in call order: settled
+ * calls' entries, and a waiting image result once it is the next one. */
+static int par_settle(par_batch *b) {
+    for (;;) {
+        sqlite3_int64 next = 0;
+        par_item *it = NULL;
+        if (flush_results(b->s, b->items[0].p.effect) != 0 ||
+            query_int(b->s,
+                      "SELECT f.id FROM pic_effect f WHERE f.entry_seq = ? AND NOT EXISTS (SELECT 1 FROM pic_entry r"
+                      " WHERE r.kind='tool_result' AND r.effect_id=f.id) ORDER BY f.ordinal LIMIT 1",
+                      b->items[0].p.entry, &next) != 0) {
+            return -1;
+        }
+        for (size_t i = 0; i < b->n && next; i++) {
+            if (b->items[i].p.effect == next && b->items[i].result && !b->items[i].report) {
+                it = &b->items[i];
+            }
+        }
+        if (!it) {
+            return 0;
+        }
+        if (par_commit(b->s, b->submission, it) != 0) {
+            return -1;
+        }
+        it->report = 1;
+    }
+}
+
+static void par_free_result(par_item *it) {
+    free(it->result);
+    free(it->output.data);
+    free(it->image.data);
+    it->result = NULL;
+    it->output = (pic_tool_output){NULL, 0};
+    it->image.data = NULL;
+}
+
+/* A call has ended (pic_par_run's done): its result commits now, its
+ * tool_result entry once every earlier call's has; an image result waits in
+ * memory for its turn (a read: run again if pic dies meanwhile). */
+static void par_done(void *ctx, char *result, int is_error) {
+    par_item *it = ctx;
+    par_batch *b = it->batch;
+    pic_store *s = b->s;
+    int failed;
+    it->ended = 1;
+    if (!result) {
+        par_free_result(it);
+        if (it->started.started) {
+            (void)snprintf(s->err, sizeof s->err, "lost the result of %s; recovery will settle it", it->p.tool);
+        } else if (!s->err[0]) {
+            (void)snprintf(s->err, sizeof s->err, "could not record the start of %s", it->p.tool);
+        }
+        b->failed = 1;
+        return;
+    }
+    pic_fault("after-exec");
+    it->is_error = is_error;
+    it->result = result;
+    failed = pic_begin(s) != 0;
+    if (!failed && !it->image.data) {
+        failed = run_stmt(s, "UPDATE pic_effect SET state='done', result=?, is_error=? WHERE id=? AND state='started'",
+                          "tii", result, (sqlite3_int64)is_error, it->p.effect) != 0 ||
+                 sqlite3_changes(s->db) != 1 || (it->output.data && store_output(s, it->p.effect, &it->output) != 0);
+        it->report = !failed;
+    }
+    if (failed || par_settle(b) != 0 || pic_commit(s) != 0) {
+        pic_rollback(s);
+        b->failed = 1;
+        for (size_t i = 0; i < b->n; i++) {
+            b->items[i].report = 0;
+        }
+        return;
+    }
+    /* Pi's tool_execution_end as each call finishes; an image result's once
+     * it is journaled. */
+    for (size_t i = 0; i < b->n; i++) {
+        par_item *r = &b->items[i];
+        char *images = NULL;
+        if (!r->report) {
+            continue;
+        }
+        r->report = 0;
+        if (r->image.data && s->events && s->events->json) {
+            images = image_blocks(s, r->image.mime, r->image.data, r->image.len);
+        }
+        pic_ev_tool_end(s, r->p.call_id ? r->p.call_id : "", r->p.tool, r->result, images, r->is_error);
+        free(images);
+        par_free_result(r);
+    }
+    pic_fault("after-result");
+}
+
+/* Runs every unfinished call of SUBMISSION's turn at once (parallel_batch
+ * said so). Each call's PreToolUse hooks run first, one call after another
+ * in call order, as Pi prepares calls before running them; then the calls
+ * run together, each journaling started and its result in short
+ * transactions of its own. 0, or -1 on error (s->err). */
+static int run_parallel(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 submission) {
+    sqlite3_stmt *q = NULL;
+    par_batch b = {s, submission, NULL, 0, 0};
+    pic_par_call *calls = NULL;
+    size_t ncalls = 0, cap = 0;
+    int rc = 0, step = SQLITE_DONE;
+    if (sqlite3_prepare_v2(s->db, PENDING_SQL, -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, submission);
+    while (rc == 0 && (step = sqlite3_step(q)) == SQLITE_ROW) {
+        if (b.n == cap) {
+            size_t ncap = cap ? cap * 2 : 8;
+            par_item *grown = realloc(b.items, ncap * sizeof *grown);
+            if (!grown) {
+                rc = -1;
+                break;
+            }
+            b.items = grown;
+            cap = ncap;
+        }
+        memset(&b.items[b.n], 0, sizeof b.items[b.n]);
+        rc = load_pending(s, q, &b.items[b.n].p, &b.items[b.n].input);
+        b.n++;
+    }
+    if (rc == 0 && step != SQLITE_DONE) {
+        rc = sql_fail(s);
+    }
+    sqlite3_finalize(q);
+    if (rc == 0 && b.n && !(calls = calloc(b.n, sizeof *calls))) {
+        rc = -1;
+    }
+    for (size_t i = 0; rc == 0 && i < b.n && !pic_interrupted; i++) {
+        par_item *it = &b.items[i];
+        pending *p = &it->p;
+        int gate = pre_tool_gate(s, submission, p, it->input);
+        if (gate != 0) {
+            rc = gate < 0 ? -1 : 0; /* denied (journaled), or Ctrl-C */
+            continue;
+        }
+        pending_args(p);
+        it->batch = &b;
+        it->started = (started_ctx){s, p->effect, 0};
+        it->partial = (partial_ctx){s, p->call_id ? p->call_id : "", p->tool, it->input};
+        (void)snprintf(it->name, sizeof it->name, "pic:output/%lld", (long long)p->effect);
+        it->hooks = (pic_tool_hooks){exec_seconds, commit_started, &it->started, p->plan, p->plan_len, it->name,
+                                     &it->output, fetch_output, &it->image, emit_partial, &it->partial, NULL};
+        if (p->path && (strcmp(p->tool, "read") == 0 || strcmp(p->tool, "edit") == 0 || strcmp(p->tool, "write") == 0)) {
+            it->key = pic_tool_path_key(workspace, p->path);
+        }
+        calls[ncalls++] = (pic_par_call){p->tool, &p->args, &it->hooks, it->key,
+                                         strcmp(p->tool, "read") != 0, par_done, it};
+        it->ran = 1;
+        pic_ev_tool_start(s, p->call_id ? p->call_id : "", p->tool, it->input, p->command ? p->command : p->path);
+    }
+    if (rc == 0 && ncalls) {
+        s->err[0] = '\0';
+        pic_par_run(workspace, calls, ncalls);
+        rc = b.failed ? -1 : 0;
+    }
+    /* Every start has its end, as in Pi: a call an abort kept from running
+     * ends as pic_run's cancel journals it. */
+    for (size_t i = 0; i < b.n; i++) {
+        if (b.items[i].ran && !b.items[i].ended) {
+            pic_ev_tool_end(s, b.items[i].p.call_id ? b.items[i].p.call_id : "", b.items[i].p.tool,
+                            "error: cancelled before it ran", NULL, 1);
+        }
+    }
+    for (size_t i = 0; i < b.n; i++) {
+        par_free_result(&b.items[i]);
+        free(b.items[i].input);
+        free(b.items[i].key);
+        pending_free(&b.items[i].p);
+    }
+    free(b.items);
+    free(calls);
+    return rc;
+}
+
+/* The next unfinished calls of SUBMISSION's turn: all at once, or the next
+ * one alone. 1 when none is pending, 0 after running, -1 on error. */
+static int run_pending(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 submission) {
+    return parallel_batch(s, submission) ? run_parallel(s, workspace, exec_seconds, submission)
+                                         : run_pending_effect(s, workspace, exec_seconds, submission);
+}
+
 /* Inside a transaction: fails the submission, skipping calls that have not
  * run, each with a result saying so, so the journal stays complete. */
 static int cancel_submission(pic_store *s, sqlite3_int64 submission) {
     return run_stmt(s,
-                    "INSERT INTO pic_entry(submission_id,kind,body,effect_id) SELECT ?1,'tool_result',"
-                    "'error: cancelled before it ran',f.id FROM pic_effect f JOIN pic_entry e ON e.seq=f.entry_seq"
-                    " WHERE e.submission_id=?1 AND f.state='intent' ORDER BY f.entry_seq, f.ordinal",
+                    "UPDATE pic_effect SET state='skipped', result='error: cancelled before it ran', is_error=1"
+                    " WHERE state='intent' AND entry_seq IN (SELECT seq FROM pic_entry WHERE submission_id=?)",
                     "i", submission) != 0 ||
-                   run_stmt(s,
-                            "UPDATE pic_effect SET state='skipped', result='error: cancelled before it ran', is_error=1"
-                            " WHERE state='intent' AND entry_seq IN (SELECT seq FROM pic_entry WHERE submission_id=?)",
-                            "i", submission) != 0 ||
-                   fail_submission(s, submission, "cancelled") != 0
+                   flush_results(s, 0) != 0 || fail_submission(s, submission, "cancelled") != 0
                ? -1
                : 0;
 }
@@ -2539,7 +2807,7 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
             }
             return any_failed ? -1 : 0;
         }
-        rc = run_pending_effect(s, workspace, exec_seconds, submission);
+        rc = run_pending(s, workspace, exec_seconds, submission);
         /* PostToolUse after each call; again before the next reply, for a
          * call whose hooks a crash cut off. */
         if (rc == 0) {
