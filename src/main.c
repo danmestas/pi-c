@@ -38,7 +38,7 @@ static const char *thinking_opt;
  * stdout is not a terminal. */
 static int json_events, force_stream;
 /* --commands: Pi's RPC command lines on stdin steer ask and run (with --json). */
-static int commands;
+static int main_commands;
 /* The line mode: ask prints the conversation it joined only when it changes. */
 static int quiet;
 static char last_session[64]; /* the line mode's conversation, set by ask */
@@ -51,7 +51,7 @@ static void *ask_admitted_ctx;
 /* The command hooks (hooks.h), loaded once the workspace and journal are known. */
 static pic_hooks *hooks;
 /* PIC_HOOK_OWNER, taken from the environment so tools and hooks never see it. */
-static char hook_owner[96];
+static char main_hook_owner[96];
 
 /* For benchmarks: the trial arm and request cap kept on each request this
  * process admits, and lapse compaction (--trial, --max-requests, --lapse,
@@ -824,11 +824,11 @@ static char *expand_template(void *workspace, const char *text) {
 /* pic_run, reading --commands from stdin meanwhile when asked to. */
 static int run_with_commands(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds) {
     int rc;
-    if (commands) {
+    if (main_commands) {
         pic_commands_start(s, STDIN_FILENO, expand_template, (void *)(uintptr_t)workspace);
     }
     rc = pic_run(s, workspace, provider, exec_seconds);
-    if (commands) {
+    if (main_commands) {
         pic_commands_stop();
     }
     return rc;
@@ -1262,7 +1262,7 @@ static int attach_files(const char *workspace, char **text, size_t *len, size_t 
  * continues the conversation. Nothing to send is not an error, as in Pi. */
 static int print_command(pic_store *s, const char *workspace, const char *model, int exec_seconds, const char *session) {
     pic_image images[256];
-    char *bytes[256], *text = NULL, *stdin_text = commands ? NULL : read_piped_stdin();
+    char *bytes[256], *text = NULL, *stdin_text = main_commands ? NULL : read_piped_stdin();
     size_t len = 0, cap = 0, nimages = 0, first = 0;
     int rc = 0;
     memset(images, 0, sizeof images);
@@ -1546,7 +1546,7 @@ static int bash_live_json(pic_store *s, const char *text) {
 }
 
 static pic_store *bash_store;
-static void bash_live(void *ctx, const char *text) {
+static void main_bash_live(void *ctx, const char *text) {
     (void)ctx;
     (void)bash_live_json(bash_store, text);
 }
@@ -1579,7 +1579,7 @@ static int bash_command(pic_store *s, const char *workspace, int exec_seconds, i
     }
     bash_store = s;
     catch_interrupt();
-    rc = pic_bash_run(s, workspace, session, command, exclude, exec_seconds, json_events ? bash_live : NULL, NULL, &m,
+    rc = pic_bash_run(s, workspace, session, command, exclude, exec_seconds, json_events ? main_bash_live : NULL, NULL, &m,
                       joined, sizeof joined);
     if (rc != 0) {
         return rc;
@@ -1659,7 +1659,7 @@ int main(int argc, char **argv) {
     (void)signal(SIGPIPE, SIG_IGN);
     { /* the terminal's token for its children: theirs alone, not their tools' */
         const char *owner = getenv("PIC_HOOK_OWNER");
-        (void)snprintf(hook_owner, sizeof hook_owner, "%s", owner ? owner : "");
+        (void)snprintf(main_hook_owner, sizeof main_hook_owner, "%s", owner ? owner : "");
         (void)unsetenv("PIC_HOOK_OWNER");
     }
     pic_cred_adopt(); /* the master key a parent pic handed over, before anything can spawn */
@@ -1678,7 +1678,7 @@ int main(int argc, char **argv) {
     while (i < argc && (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 ||
                         strcmp(argv[i], "--commands") == 0 || tool_switch(argv[i]))) {
         if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 || strcmp(argv[i], "--commands") == 0) {
-            *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &commands) = 1;
+            *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &main_commands) = 1;
         } else if (tool_switch(argv[i]) == 1) {
             no_tools_opt = 1;
         } else {
@@ -1713,7 +1713,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 || strcmp(argv[i], "--commands") == 0) {
-            *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &commands) = 1;
+            *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &main_commands) = 1;
             i++;
             continue;
         }
@@ -1814,7 +1814,7 @@ int main(int argc, char **argv) {
                 return 2;
             }
         }
-        if (commands) {
+        if (main_commands) {
             fputs("pic: --commands takes Pi's command lines on stdin for ask or run, with --json\n", stderr);
             return usage();
         }
@@ -1826,7 +1826,7 @@ int main(int argc, char **argv) {
             rpc_session = "latest";
             i++;
         }
-        if (i < argc || commands) {
+        if (i < argc || main_commands) {
             fputs("pic: --mode rpc takes no command: Pi's RPC commands come on stdin\n", stderr);
             return usage();
         }
@@ -1851,7 +1851,7 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (commands && (!json_events || i >= argc || (strcmp(argv[i], "ask") != 0 && strcmp(argv[i], "run") != 0))) {
+    if (main_commands && (!json_events || i >= argc || (strcmp(argv[i], "ask") != 0 && strcmp(argv[i], "run") != 0))) {
         fputs("pic: --commands takes Pi's command lines on stdin for ask or run, with --json\n", stderr);
         return usage();
     }
@@ -1965,7 +1965,7 @@ int main(int argc, char **argv) {
     if (i < argc && strcmp(argv[i], "hooks") == 0 && argc - i == 1) {
         return pic_hooks_list(workspace, stdout) == 0 ? 0 : 1;
     }
-    hooks = pic_hooks_load(workspace, hook_owner[0] ? hook_owner : NULL, stderr);
+    hooks = pic_hooks_load(workspace, main_hook_owner[0] ? main_hook_owner : NULL, stderr);
     if (i < argc && strcmp(argv[i], "hooks") == 0 && argc - i == 3 && strcmp(argv[i + 1], "end") == 0 && !hooks) {
         return 0; /* nothing configured: nothing to end */
     }

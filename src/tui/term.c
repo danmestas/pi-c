@@ -61,7 +61,7 @@ static int bytes_add(char **p, size_t *n, size_t *cap, const char *s, size_t add
     return 0;
 }
 
-static tui_key *push(tui_keys *k, tui_key_kind kind)
+static tui_key *term_push(tui_keys *k, tui_key_kind kind)
 {
     if (k->q_head + k->q_n == k->q_cap) {
         if (k->q_head > 0) {
@@ -84,7 +84,7 @@ static tui_key *push(tui_keys *k, tui_key_kind kind)
 /* A key with the name Pi gives it: modifiers (TUI_MOD_*) and the base key. */
 static void key(tui_keys *k, tui_key_kind kind, unsigned mods, const char *base)
 {
-    tui_key *e = push(k, kind);
+    tui_key *e = term_push(k, kind);
     if (e) {
         e->mods = mods;
         (void)snprintf(e->base, sizeof e->base, "%s", base);
@@ -162,7 +162,7 @@ static const char *code_base(long code, char buf[2])
  * +64 wheel (button 0 up, 1 down). x and y count from 1. */
 static void on_mouse(tui_keys *k, long v[3], char fin)
 {
-    tui_key *e = push(k, TUI_KEY_MOUSE);
+    tui_key *e = term_push(k, TUI_KEY_MOUSE);
     if (!e)
         return;
     long b = v[0];
@@ -318,7 +318,7 @@ static void paste_done(tui_keys *k)
         }
     }
     out[o] = 0;
-    tui_key *e = push(k, TUI_KEY_PASTE);
+    tui_key *e = term_push(k, TUI_KEY_PASTE);
     if (!e) {
         free(out);
         return;
@@ -417,7 +417,7 @@ static void decode(tui_keys *k)
             on_ctrl(k, c);
             pos++;
         } else if (c < 0x80) {
-            tui_key *e = push(k, TUI_KEY_CHAR);
+            tui_key *e = term_push(k, TUI_KEY_CHAR);
             if (e)
                 e->text[0] = (char)c;
             pos++;
@@ -431,7 +431,7 @@ static void decode(tui_keys *k)
                 uint32_t cp;
                 size_t used = tui_utf8_decode(in + pos, need, &cp);
                 if (used == need) {
-                    tui_key *e = push(k, TUI_KEY_CHAR);
+                    tui_key *e = term_push(k, TUI_KEY_CHAR);
                     if (e)
                         memcpy(e->text, in + pos, need);
                 }

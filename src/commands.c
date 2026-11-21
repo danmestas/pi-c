@@ -22,7 +22,7 @@ static struct {
     int own_fd;       /* the descriptor is ours to read (not the caller's) */
     int (*other)(void *ctx, const char *line, const char *type);
     void *other_ctx;
-} cmd;
+} cmd_cmd;
 
 /* Pi's response line: id echoed when the command had one; data (JSON) on
  * success, error (text) on failure. */
@@ -31,7 +31,7 @@ static void respond(const char *line, const char *command, int ok, const char *d
     if (!command) { /* queued for the caller, who answered it already */
         return;
     }
-    if (sqlite3_prepare_v2(cmd.s->db,
+    if (sqlite3_prepare_v2(cmd_cmd.s->db,
                            "SELECT json_patch('{}', json_object('id', CASE WHEN json_valid(?1) AND json_type(?1) = 'object'"
                            " THEN json_extract(?1, '$.id') END, 'type', 'response', 'command', ?2,"
                            " 'success', json(iif(?3, 'true', 'false')), 'data', json(?4), 'error', ?5))",
@@ -48,7 +48,7 @@ static void respond(const char *line, const char *command, int ok, const char *d
         sqlite3_bind_text(q, 5, error, -1, SQLITE_STATIC);
     }
     if (sqlite3_step(q) == SQLITE_ROW) {
-        pic_ev_line(cmd.s, (const char *)sqlite3_column_text(q, 0));
+        pic_ev_line(cmd_cmd.s, (const char *)sqlite3_column_text(q, 0));
     }
     sqlite3_finalize(q);
 }
@@ -62,8 +62,8 @@ static void respond(const char *line, const char *command, int ok, const char *d
  * the queues reported. Images that cannot go inline become notes after the
  * text, as Pi's. */
 static int enqueue(const char *line, const char *command, const char *type, const char *message) {
-    pic_store *s = cmd.s;
-    char *expanded = message[0] == '/' && cmd.expand ? cmd.expand(cmd.ctx, message) : NULL, *text = NULL;
+    pic_store *s = cmd_cmd.s;
+    char *expanded = message[0] == '/' && cmd_cmd.expand ? cmd_cmd.expand(cmd_cmd.ctx, message) : NULL, *text = NULL;
     const char *error = NULL;
     char why[PIC_ERR_CAP];
     int rc = -1;
@@ -89,7 +89,7 @@ static int enqueue(const char *line, const char *command, const char *type, cons
     return rc;
 }
 
-static void set_mode(const char *line, const char *type, const char *mode, int *all) {
+static void cmd_set_mode(const char *line, const char *type, const char *mode, int *all) {
     if (mode && (strcmp(mode, "all") == 0 || strcmp(mode, "one-at-a-time") == 0)) {
         *all = strcmp(mode, "all") == 0;
         respond(line, type, 1, NULL, NULL);
@@ -99,7 +99,7 @@ static void set_mode(const char *line, const char *type, const char *mode, int *
 }
 
 static void handle(const char *line) {
-    pic_store *s = cmd.s;
+    pic_store *s = cmd_cmd.s;
     sqlite3_stmt *q = NULL;
     char saved[PIC_ERR_CAP];
     char *type = NULL, *message = NULL, *mode = NULL;
@@ -154,15 +154,15 @@ static void handle(const char *line) {
         if (!pic_interrupted) {
             pic_interrupted = 2;
         }
-        if (cmd.abort_line) { /* one abort is enough: an earlier one is answered now */
-            respond(cmd.abort_line, "abort", 1, NULL, NULL);
-            free(cmd.abort_line);
+        if (cmd_cmd.abort_line) { /* one abort is enough: an earlier one is answered now */
+            respond(cmd_cmd.abort_line, "abort", 1, NULL, NULL);
+            free(cmd_cmd.abort_line);
         }
-        cmd.abort_line = strdup(line);
+        cmd_cmd.abort_line = strdup(line);
     } else if (strcmp(type, "set_steering_mode") == 0) {
-        set_mode(line, type, mode, &s->steer_all);
+        cmd_set_mode(line, type, mode, &s->steer_all);
     } else if (strcmp(type, "set_follow_up_mode") == 0) {
-        set_mode(line, type, mode, &s->follow_up_all);
+        cmd_set_mode(line, type, mode, &s->follow_up_all);
     } else if (strcmp(type, "set_auto_compaction") == 0) {
         /* Pi's setCompactionEnabled: compaction.enabled in the user's
          * settings, which every later request reads (this run's next one too). */
@@ -173,7 +173,7 @@ static void handle(const char *line) {
         } else {
             respond(line, type, 1, NULL, NULL);
         }
-    } else if (!cmd.other || !cmd.other(cmd.other_ctx, line, type)) {
+    } else if (!cmd_cmd.other || !cmd_cmd.other(cmd_cmd.other_ctx, line, type)) {
         char error[160];
         (void)snprintf(error, sizeof error, "Unknown command: %.100s", type);
         respond(line, type, 0, NULL, error);
@@ -188,46 +188,46 @@ static void handle(const char *line) {
 static void drain_lines(int at_eof) {
     size_t start = 0;
     for (;;) {
-        char *nl = memchr(cmd.buf + start, '\n', cmd.len - start);
+        char *nl = memchr(cmd_cmd.buf + start, '\n', cmd_cmd.len - start);
         size_t end;
-        if (!nl && !(at_eof && start < cmd.len)) {
+        if (!nl && !(at_eof && start < cmd_cmd.len)) {
             break;
         }
-        end = nl ? (size_t)(nl - cmd.buf) : cmd.len;
-        cmd.buf[end] = '\0';
-        if (end > start && cmd.buf[end - 1] == '\r') {
-            cmd.buf[end - 1] = '\0';
+        end = nl ? (size_t)(nl - cmd_cmd.buf) : cmd_cmd.len;
+        cmd_cmd.buf[end] = '\0';
+        if (end > start && cmd_cmd.buf[end - 1] == '\r') {
+            cmd_cmd.buf[end - 1] = '\0';
         }
-        if (cmd.overlong) {
+        if (cmd_cmd.overlong) {
             respond("", "parse", 0, NULL, "Failed to parse command: the line is too long");
-            cmd.overlong = 0;
-        } else if (cmd.buf[start]) {
-            handle(cmd.buf + start);
+            cmd_cmd.overlong = 0;
+        } else if (cmd_cmd.buf[start]) {
+            handle(cmd_cmd.buf + start);
         }
-        start = nl ? end + 1 : cmd.len;
+        start = nl ? end + 1 : cmd_cmd.len;
     }
-    memmove(cmd.buf, cmd.buf + start, cmd.len - start);
-    cmd.len -= start;
+    memmove(cmd_cmd.buf, cmd_cmd.buf + start, cmd_cmd.len - start);
+    cmd_cmd.len -= start;
 }
 
 static void ready(void) {
     ssize_t n;
-    if (cmd.cap - cmd.len < 4097) {
-        size_t ncap = cmd.cap ? cmd.cap * 2 : 8192;
-        char *b = cmd.len + 4097 > LINE_CAP ? NULL : realloc(cmd.buf, ncap);
+    if (cmd_cmd.cap - cmd_cmd.len < 4097) {
+        size_t ncap = cmd_cmd.cap ? cmd_cmd.cap * 2 : 8192;
+        char *b = cmd_cmd.len + 4097 > LINE_CAP ? NULL : realloc(cmd_cmd.buf, ncap);
         if (!b) { /* too long (or no memory): drop what is buffered of this line */
-            cmd.len = 0;
-            cmd.overlong = 1;
+            cmd_cmd.len = 0;
+            cmd_cmd.overlong = 1;
         } else {
-            cmd.buf = b;
-            cmd.cap = ncap;
+            cmd_cmd.buf = b;
+            cmd_cmd.cap = ncap;
         }
     }
-    if (!cmd.buf) {
+    if (!cmd_cmd.buf) {
         pic_side_fd = -1;
         return;
     }
-    n = read(pic_side_fd, cmd.buf + cmd.len, cmd.cap - cmd.len - 1);
+    n = read(pic_side_fd, cmd_cmd.buf + cmd_cmd.len, cmd_cmd.cap - cmd_cmd.len - 1);
     if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
         return;
     }
@@ -236,40 +236,40 @@ static void ready(void) {
         pic_side_fd = -1;
         return;
     }
-    cmd.len += (size_t)n;
+    cmd_cmd.len += (size_t)n;
     drain_lines(0);
 }
 
 /* Answers an abort waiting for its cancel (or for the run to end). */
 static void settle_abort(pic_store *s) {
     (void)s;
-    if (cmd.abort_line) {
-        respond(cmd.abort_line, "abort", 1, NULL, NULL);
-        free(cmd.abort_line);
-        cmd.abort_line = NULL;
+    if (cmd_cmd.abort_line) {
+        respond(cmd_cmd.abort_line, "abort", 1, NULL, NULL);
+        free(cmd_cmd.abort_line);
+        cmd_cmd.abort_line = NULL;
     }
 }
 
 void pic_commands_start(pic_store *s, int fd, char *(*expand)(void *ctx, const char *text), void *ctx) {
-    memset(&cmd, 0, sizeof cmd);
+    memset(&cmd_cmd, 0, sizeof cmd_cmd);
     s->cancelled = settle_abort;
-    cmd.s = s;
-    cmd.expand = expand;
-    cmd.ctx = ctx;
+    cmd_cmd.s = s;
+    cmd_cmd.expand = expand;
+    cmd_cmd.ctx = ctx;
     if (fd >= 0) {
-        cmd.own_fd = 1;
+        cmd_cmd.own_fd = 1;
         pic_side_ready = ready;
         pic_side_fd = fd;
     }
 }
 
 void pic_commands_other(int (*other)(void *ctx, const char *line, const char *type), void *ctx) {
-    cmd.other = other;
-    cmd.other_ctx = ctx;
+    cmd_cmd.other = other;
+    cmd_cmd.other_ctx = ctx;
 }
 
 void pic_commands_line(const char *line) {
-    if (cmd.s && line[0]) {
+    if (cmd_cmd.s && line[0]) {
         handle(line);
     }
 }
@@ -277,24 +277,24 @@ void pic_commands_line(const char *line) {
 int pic_commands_enqueue(const char *line, const char *command, const char *type, const char *message) {
     char saved[PIC_ERR_CAP];
     int rc;
-    if (!cmd.s) {
+    if (!cmd_cmd.s) {
         return -1;
     }
-    (void)snprintf(saved, sizeof saved, "%s", cmd.s->err);
+    (void)snprintf(saved, sizeof saved, "%s", cmd_cmd.s->err);
     rc = enqueue(line, command, type, message);
-    (void)snprintf(cmd.s->err, sizeof cmd.s->err, "%s", saved);
+    (void)snprintf(cmd_cmd.s->err, sizeof cmd_cmd.s->err, "%s", saved);
     return rc;
 }
 
 void pic_commands_stop(void) {
-    if (cmd.s) {
-        settle_abort(cmd.s);
-        cmd.s->cancelled = NULL;
+    if (cmd_cmd.s) {
+        settle_abort(cmd_cmd.s);
+        cmd_cmd.s->cancelled = NULL;
     }
-    if (cmd.own_fd) {
+    if (cmd_cmd.own_fd) {
         pic_side_fd = -1;
         pic_side_ready = NULL;
     }
-    free(cmd.buf);
-    memset(&cmd, 0, sizeof cmd);
+    free(cmd_cmd.buf);
+    memset(&cmd_cmd, 0, sizeof cmd_cmd);
 }

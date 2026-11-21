@@ -216,7 +216,7 @@ typedef struct sink {
 
 /* One line: TYPE is the Pi entry type ("session" for the header), ENTRY the
  * journal entry number (0 for the header and names). */
-static int put(sink *k, const char *type, sqlite3_int64 entry, const char *line) {
+static int epi_put(sink *k, const char *type, sqlite3_int64 entry, const char *line) {
     if (k->f) {
         return fprintf(k->f, "%s\n", line) < 0 ? -1 : 0;
     }
@@ -319,7 +319,7 @@ static int export_lines(pic_store *s, sink *k, const char *cwd, const char *id, 
                 const char *t = (const char *)sqlite3_column_text(h, 0);
                 const char *nul = strstr(t, ",\"parentSession\":null");
                 char *line = nul ? sqlite3_mprintf("%.*s}", (int)(nul - t), t) : sqlite3_mprintf("%s", t);
-                rc = line ? put(k, "session", 0, line) : -1;
+                rc = line ? epi_put(k, "session", 0, line) : -1;
                 sqlite3_free(line);
             }
             sqlite3_finalize(h);
@@ -341,7 +341,7 @@ static int export_lines(pic_store *s, sink *k, const char *cwd, const char *id, 
             if (t) {
                 (void)snprintf(type, sizeof type, "%.*s", (int)strcspn(t + 8, "\""), t + 8);
             }
-            rc = put(k, type, sqlite3_column_int64(q, 0), line);
+            rc = epi_put(k, type, sqlite3_column_int64(q, 0), line);
             wrote = sqlite3_column_int64(q, 0);
         }
         if (rc == 0 && step != SQLITE_DONE) {
@@ -363,7 +363,7 @@ static int export_lines(pic_store *s, sink *k, const char *cwd, const char *id, 
             sqlite3_bind_text(n, 1, at, -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(n, 2, want_name, -1, SQLITE_STATIC);
             if (sqlite3_step(n) == SQLITE_ROW) {
-                rc = put(k, "session_info", 0, (const char *)sqlite3_column_text(n, 0));
+                rc = epi_put(k, "session_info", 0, (const char *)sqlite3_column_text(n, 0));
             }
             sqlite3_finalize(n);
         }

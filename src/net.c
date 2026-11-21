@@ -142,14 +142,14 @@ static void der_append(void *ctx, const void *src, size_t len) {
     }
 }
 
-static unsigned char *keep(pic_net *n, const void *src, size_t len) {
+static unsigned char *net_keep(pic_net *n, const void *src, size_t len) {
     unsigned char *p = n->arena + n->arena_used; /* fits: see struct pic_net */
     memcpy(p, src, len);
     n->arena_used += len;
     return p;
 }
 
-static void dn_append(void *ctx, const void *src, size_t len) { (void)keep(ctx, src, len); }
+static void dn_append(void *ctx, const void *src, size_t len) { (void)net_keep(ctx, src, len); }
 
 /* Adds the certificate in d as a trust anchor; one BearSSL cannot use (an
  * unsupported key type) is passed over. */
@@ -174,13 +174,13 @@ static void add_cert(pic_net *n, const der_buf *d) {
     ta->flags = br_x509_decoder_isCA(&dc) ? BR_X509_TA_CA : 0;
     ta->pkey.key_type = pk->key_type;
     if (pk->key_type == BR_KEYTYPE_RSA) {
-        ta->pkey.key.rsa.n = keep(n, pk->key.rsa.n, pk->key.rsa.nlen);
+        ta->pkey.key.rsa.n = net_keep(n, pk->key.rsa.n, pk->key.rsa.nlen);
         ta->pkey.key.rsa.nlen = pk->key.rsa.nlen;
-        ta->pkey.key.rsa.e = keep(n, pk->key.rsa.e, pk->key.rsa.elen);
+        ta->pkey.key.rsa.e = net_keep(n, pk->key.rsa.e, pk->key.rsa.elen);
         ta->pkey.key.rsa.elen = pk->key.rsa.elen;
     } else {
         ta->pkey.key.ec.curve = pk->key.ec.curve;
-        ta->pkey.key.ec.q = keep(n, pk->key.ec.q, pk->key.ec.qlen);
+        ta->pkey.key.ec.q = net_keep(n, pk->key.ec.q, pk->key.ec.qlen);
         ta->pkey.key.ec.qlen = pk->key.ec.qlen;
     }
 }

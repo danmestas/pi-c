@@ -38,7 +38,7 @@ static const char *net_error(void *state) {
     return pic_net_error(state);
 }
 
-static int fail(pic_xfer *x, fsl_xfer *xf, const char *what) {
+static int xf_fail(pic_xfer *x, fsl_xfer *xf, const char *what) {
     const char *why = x->stream.error ? x->stream.error(x->stream.state) : NULL;
     return fsl_xfer_errorf(xf, FSL_RC_IO, "%s: %s", what, why && *why ? why : "failed");
 }
@@ -51,7 +51,7 @@ static int ch_connect(void *state, fsl_url const *url, fsl_xfer *xf) {
         return fsl_xfer_errorf(xf, FSL_RC_MISUSE, "the sync URL has no host");
     }
     if (x->stream.connect(x->stream.state, url->host, port, tls, fsl_xfer_socket_timeout(xf)) != 0) {
-        return fail(x, xf, "connect");
+        return xf_fail(x, xf, "connect");
     }
     return 0;
 }
@@ -65,14 +65,14 @@ static fsl_int_t ch_read(void *state, void *dest, fsl_size_t n, fsl_xfer *xf) {
     if (got == PIC_STREAM_UNCLEAN) {
         return FSL_SC_STREAM_UNCLEAN;
     }
-    (void)fail(x, xf, "read the reply");
+    (void)xf_fail(x, xf, "read the reply");
     return -1;
 }
 
 static fsl_int_t ch_write(void *state, void const *src, fsl_size_t n, fsl_xfer *xf) {
     pic_xfer *x = state;
     if (x->stream.write(x->stream.state, src, (size_t)n) != 0) {
-        (void)fail(x, xf, "send the request");
+        (void)xf_fail(x, xf, "send the request");
         return -1;
     }
     return (fsl_int_t)n;

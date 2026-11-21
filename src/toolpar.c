@@ -31,7 +31,7 @@
 #define NONE UINT64_MAX
 #define FRAME_MAX ((uint64_t)64 << 20)
 
-static int write_all(int fd, const void *p, size_t n) {
+static int tp_write_all(int fd, const void *p, size_t n) {
     const char *c = p;
     while (n > 0) {
         ssize_t w = write(fd, c, n);
@@ -68,9 +68,9 @@ typedef struct {
     char *p;
     size_t n, cap;
     int bad;
-} buf;
+} tp_buf;
 
-static void put(buf *b, const void *src, size_t n) {
+static void tp_put(tp_buf *b, const void *src, size_t n) {
     if (b->bad || n == 0) {
         return;
     }
@@ -91,16 +91,16 @@ static void put(buf *b, const void *src, size_t n) {
     b->n += n;
 }
 
-static void put_u64(buf *b, uint64_t v) { put(b, &v, sizeof v); }
+static void put_u64(tp_buf *b, uint64_t v) { tp_put(b, &v, sizeof v); }
 
-static void put_bytes(buf *b, const void *src, size_t n) {
+static void put_bytes(tp_buf *b, const void *src, size_t n) {
     put_u64(b, src ? (uint64_t)n : NONE);
-    put(b, src, n);
+    tp_put(b, src, n);
 }
 
 static int send_frame(int fd, char type, const void *payload, size_t n) {
     uint64_t len = n;
-    return write_all(fd, &type, 1) || write_all(fd, &len, sizeof len) || write_all(fd, payload, n) ? -1 : 0;
+    return tp_write_all(fd, &type, 1) || tp_write_all(fd, &len, sizeof len) || tp_write_all(fd, payload, n) ? -1 : 0;
 }
 
 /* Reading a payload back. */
@@ -108,9 +108,9 @@ typedef struct {
     const char *p;
     size_t n, at;
     int bad;
-} rd;
+} tp_rd;
 
-static uint64_t get_u64(rd *r) {
+static uint64_t get_u64(tp_rd *r) {
     uint64_t v = 0;
     if (r->bad || r->n - r->at < sizeof v) {
         r->bad = 1;
@@ -122,7 +122,7 @@ static uint64_t get_u64(rd *r) {
 }
 
 /* Bytes as a NUL-terminated malloc'd copy, or NULL (none, or bad). */
-static char *get_bytes(rd *r, size_t *len) {
+static char *get_bytes(tp_rd *r, size_t *len) {
     uint64_t n = get_u64(r);
     char *out;
     if (r->bad || n == NONE) {
@@ -237,7 +237,7 @@ static void child_partial(void *ctx, const char *text) {
 }
 
 static long long child_proc_start(const char *kind, const char *command, long pid, long pgid) {
-    buf b = {NULL, 0, 0, 0};
+    tp_buf b = {NULL, 0, 0, 0};
     uint64_t id = ++child_procs;
     put_u64(&b, id);
     put_u64(&b, (uint64_t)pid);
@@ -266,7 +266,7 @@ static void child_main(const char *workspace, const pic_par_call *c, int fd, pid
     pic_tool_hooks mine = {h->exec_seconds, child_started, NULL, h->plan, h->plan_len, h->output_name,
                            h->output ? &output : NULL, h->fetch ? child_fetch : NULL, h->image ? &image : NULL,
                            h->partial ? child_partial : NULL, NULL, h->proc_kind};
-    buf b = {NULL, 0, 0, 0};
+    tp_buf b = {NULL, 0, 0, 0};
     int is_error = 0;
     char *result, flag;
     child_fd = fd;
@@ -290,11 +290,11 @@ static void child_main(const char *workspace, const pic_par_call *c, int fd, pid
         _exit(0); /* pic reads EOF: lost, or never started */
     }
     flag = (char)(is_error != 0);
-    put(&b, &flag, 1);
+    tp_put(&b, &flag, 1);
     put_bytes(&b, result, strlen(result));
     put_bytes(&b, output.data, output.len);
     flag = image.data != NULL;
-    put(&b, &flag, 1);
+    tp_put(&b, &flag, 1);
     if (image.data) {
         put_bytes(&b, image.mime, strlen(image.mime));
         put_u64(&b, (uint64_t)image.width);
@@ -322,7 +322,7 @@ static int conflicts(const pic_par_call *a, const pic_par_call *b) {
     return a->key && b->key && (a->mutates || b->mutates) && strcmp(a->key, b->key) == 0;
 }
 
-static void finish(slot *sl, pic_par_call *c, char *result, int is_error) {
+static void tp_finish(slot *sl, pic_par_call *c, char *result, int is_error) {
     if (sl->fd >= 0) {
         close(sl->fd);
         sl->fd = -1;
@@ -359,7 +359,7 @@ static void finish(slot *sl, pic_par_call *c, char *result, int is_error) {
 static void run_here(const char *workspace, slot *sl, pic_par_call *c) {
     int is_error = 0;
     char *result = pic_toolset_run(workspace, c->tool, c->args, c->hooks, &is_error);
-    finish(sl, c, result, is_error);
+    tp_finish(sl, c, result, is_error);
 }
 
 static void start(const char *workspace, slot *slots, pic_par_call *calls, size_t n, size_t i) {
@@ -410,26 +410,26 @@ static int serve(slot *sl, pic_par_call *c) {
     const pic_proc_sink *sink = pic_proc_sink_get();
     char type = 0, *payload = NULL;
     uint64_t len = 0;
-    rd r;
+    tp_rd r;
     if (read_all(sl->fd, &type, 1) != 0 || read_all(sl->fd, &len, sizeof len) != 0 || len > FRAME_MAX ||
         !(payload = malloc((size_t)len + 1)) || read_all(sl->fd, payload, (size_t)len) != 0) {
         free(payload);
         return -1;
     }
     payload[len] = '\0';
-    r = (rd){payload, (size_t)len, 0, 0};
+    r = (tp_rd){payload, (size_t)len, 0, 0};
     switch (type) {
     case 'S':
     case 's': {
         char answer = h->started(h->ctx, type == 'S' ? payload : NULL, (size_t)len) == 0 ? 'A' : 'N';
-        (void)write_all(sl->fd, &answer, 1);
+        (void)tp_write_all(sl->fd, &answer, 1);
         break;
     }
     case 'F': {
         size_t got = 0;
         char *data = h->fetch ? h->fetch(h->ctx, payload, &got) : NULL;
         uint64_t n = data ? (uint64_t)got : NONE;
-        (void)(write_all(sl->fd, "D", 1) || write_all(sl->fd, &n, sizeof n) || (data && write_all(sl->fd, data, got)));
+        (void)(tp_write_all(sl->fd, "D", 1) || tp_write_all(sl->fd, &n, sizeof n) || (data && tp_write_all(sl->fd, data, got)));
         free(data);
         break;
     }
@@ -510,7 +510,7 @@ static int serve(slot *sl, pic_par_call *c) {
         free(mime);
         free(data);
         free(payload);
-        finish(sl, c, result, is_error);
+        tp_finish(sl, c, result, is_error);
         return 0;
     }
     default:
@@ -555,7 +555,7 @@ void pic_par_run(const char *workspace, pic_par_call *calls, size_t n) {
             if (pic_interrupted && !slots[i].told) {
                 /* 'c' for a command's supervisor to kill it and report;
                  * SIGINT ends a wait a tool is blocked in (EINTR). */
-                slots[i].told = write_all(slots[i].fd, "c", 1) == 0;
+                slots[i].told = tp_write_all(slots[i].fd, "c", 1) == 0;
                 (void)kill(slots[i].pid, SIGINT);
             }
             p[np++] = (struct pollfd){slots[i].fd, POLLIN, 0};
@@ -575,7 +575,7 @@ void pic_par_run(const char *workspace, pic_par_call *calls, size_t n) {
                 continue;
             }
             if (p[k++].revents && serve(&slots[i], &calls[i]) != 0) {
-                finish(&slots[i], &calls[i], NULL, 0);
+                tp_finish(&slots[i], &calls[i], NULL, 0);
             }
         }
     }

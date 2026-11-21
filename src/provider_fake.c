@@ -29,7 +29,7 @@ static char *dup_string(const char *s) {
 }
 
 /* SELECT returning one text value with up to four text arguments. */
-static char *sql_text(pic_store *s, const char *sql, const char *a, const char *b, const char *c, const char *d) {
+static char *pfk_sql_text(pic_store *s, const char *sql, const char *a, const char *b, const char *c, const char *d) {
     sqlite3_stmt *q = NULL;
     char *out = NULL;
     const char *args[4] = {a, b, c, d};
@@ -61,12 +61,12 @@ static char *tool_block(pic_store *s, char *call, const char *id) {
         }
         *rest++ = '\0';
         if (strcmp(call, "raw") == 0) {
-            return sql_text(s,
+            return pfk_sql_text(s,
                             "SELECT CASE WHEN json_valid(?3) THEN json_object('type','tool_use','id',?1,'name',?2,"
                             "'input',json(?3)) END",
                             id, name, rest, NULL);
         }
-        return sql_text(s,
+        return pfk_sql_text(s,
                         "SELECT json_object('type','tool_use','id',?1,'name','write','input',"
                         "json_object('path',?2,'content',?3))",
                         id, name, rest, NULL);
@@ -74,7 +74,7 @@ static char *tool_block(pic_store *s, char *call, const char *id) {
     if (strcmp(call, "exec") != 0 && strcmp(call, "bash") != 0) {
         return NULL;
     }
-    return sql_text(s, "SELECT json_object('type','tool_use','id',?1,'name','bash','input',json_object('command',?2))",
+    return pfk_sql_text(s, "SELECT json_object('type','tool_use','id',?1,'name','bash','input',json_object('command',?2))",
                     id, space + 1, NULL, NULL);
 }
 
@@ -104,7 +104,7 @@ static int reply_line(pic_store *s, char *line, int64_t turn, int64_t attempt, p
         return out->native && out->stop_reason ? 0 : -1;
     }
     if (strncmp(line, "text ", 5) == 0) {
-        out->native = sql_text(s, "SELECT json_array(json_object('type','text','text',?1))", line + 5, NULL, NULL, NULL);
+        out->native = pfk_sql_text(s, "SELECT json_array(json_object('type','text','text',?1))", line + 5, NULL, NULL, NULL);
         out->stop_reason = dup_string("stop");
         return out->native && out->stop_reason ? 0 : -1;
     }
@@ -122,7 +122,7 @@ static int reply_line(pic_store *s, char *line, int64_t turn, int64_t attempt, p
                 (void)snprintf(err, errcap, "malformed script tool call");
                 return -1;
             }
-            grown = sql_text(s, "SELECT json_insert(?1, '$[#]', json(?2))", content, block, NULL, NULL);
+            grown = pfk_sql_text(s, "SELECT json_insert(?1, '$[#]', json(?2))", content, block, NULL, NULL);
             free(block);
             free(content);
             content = grown;

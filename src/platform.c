@@ -213,13 +213,13 @@ static int host_secret_key(int fresh, unsigned char *buf, size_t cap, size_t *le
     return 0;
 }
 
-static const pic_platform host = {
+static const pic_platform plat_host = {
     host_wall_ns, host_mono_ns, host_entropy, host_lock, host_unlock, pic_input_read_host, pic_input_list_host, NULL,
     host_secret_key,
 };
 
-static const pic_platform *current = &host;
+static const pic_platform *plat_current = &plat_host;
 
-const pic_platform *pic_platform_host(void) { return &host; }
-const pic_platform *pic_platform_get(void) { return current; }
-void pic_platform_set(const pic_platform *p) { current = p ? p : &host; }
+const pic_platform *pic_platform_host(void) { return &plat_host; }
+const pic_platform *pic_platform_get(void) { return plat_current; }
+void pic_platform_set(const pic_platform *p) { plat_current = p ? p : &plat_host; }

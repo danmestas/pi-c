@@ -23,15 +23,15 @@ static const char preamble[] =
     "You are a coding assistant running inside pic, a durable coding agent harness. Help users inspect files, run "
     "commands, and modify code.";
 
-static const char *const names[] = {"AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"};
+static const char *const ctx_names[] = {"AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"};
 
 typedef struct {
     char *buf;
     size_t len, cap;
     int failed;
-} text;
+} ctx_text;
 
-static void add(text *t, const char *s, size_t n) {
+static void ctx_add(ctx_text *t, const char *s, size_t n) {
     if (t->failed) {
         return;
     }
@@ -53,7 +53,7 @@ static void add(text *t, const char *s, size_t n) {
     t->buf[t->len] = '\0';
 }
 
-static void adds(text *t, const char *s) { add(t, s, strlen(s)); }
+static void adds(ctx_text *t, const char *s) { ctx_add(t, s, strlen(s)); }
 
 /* Pi's per-tool prompt snippet and guideline rules, for the tools in play. */
 static const struct {
@@ -72,7 +72,7 @@ static const struct {
     {"ls", "List directory contents", {NULL}},
 };
 
-static void add_tools_and_rules(text *t) {
+static void add_tools_and_rules(ctx_text *t) {
     const char *on[8];
     size_t n = pic_toolset_names(on, 8);
     adds(t, "<tools>\n");
@@ -111,7 +111,7 @@ static void add_tools_and_rules(text *t) {
 }
 
 /* Appends one instructions block if path is a readable regular file. */
-static int add_file(text *t, const char *path, int *any) {
+static int add_file(ctx_text *t, const char *path, int *any) {
     size_t len = 0;
     int cut = 0;
     char *buf = pic_input_read(path, INSTRUCTIONS_CAP + 3, PIC_INPUT_TRUNCATE, &len, &cut), *body;
@@ -131,7 +131,7 @@ static int add_file(text *t, const char *path, int *any) {
     adds(t, "\n<project_instructions path=\"");
     adds(t, path);
     adds(t, "\">\n");
-    add(t, body, len);
+    ctx_add(t, body, len);
     if (cut) {
         adds(t, "\n[pic: instructions truncated at 256KB]");
     }
@@ -141,10 +141,10 @@ static int add_file(text *t, const char *path, int *any) {
 }
 
 /* The first instructions file in dir, if any. */
-static void add_dir(text *t, const char *dir, int *any) {
-    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+static void add_dir(ctx_text *t, const char *dir, int *any) {
+    for (size_t i = 0; i < sizeof ctx_names / sizeof ctx_names[0]; i++) {
         char path[PATH_MAX];
-        if (snprintf(path, sizeof path, "%s/%s", strcmp(dir, "/") == 0 ? "" : dir, names[i]) >= (int)sizeof path) {
+        if (snprintf(path, sizeof path, "%s/%s", strcmp(dir, "/") == 0 ? "" : dir, ctx_names[i]) >= (int)sizeof path) {
             return;
         }
         if (add_file(t, path, any)) {
@@ -155,7 +155,7 @@ static void add_dir(text *t, const char *dir, int *any) {
 
 /* The project instructions block for a workspace (resolved path in real),
  * appended to t; nothing when there are no instruction files. */
-static void project_context(text *t, char *real) {
+static void project_context(ctx_text *t, char *real) {
     char *home = getenv("HOME");
     int any = 0;
     if (home && *home) {
@@ -207,29 +207,29 @@ static char *read_text(const char *path) {
 /* Pi's resolvePromptInput: the file's contents when input names a readable
  * file, else input itself. NULL for an empty input. */
 static char *prompt_input(const char *input) {
-    char *text;
+    char *ctx_text;
     if (!*input) {
         return NULL;
     }
-    text = read_text(input);
-    return text ? text : strdup(input);
+    ctx_text = read_text(input);
+    return ctx_text ? ctx_text : strdup(input);
 }
 
 /* Pi's discoverSystemPromptFile: WORKSPACE/.pic/NAME when the workspace is
  * trusted, else ~/.pic/NAME. */
 static char *discovered(const char *real, const char *name) {
-    char path[PATH_MAX], *home = getenv("HOME"), *text = NULL;
+    char path[PATH_MAX], *home = getenv("HOME"), *ctx_text = NULL;
     if (pic_trust_get(real) == 1 && snprintf(path, sizeof path, "%s/.pic/%s", real, name) < (int)sizeof path) {
-        text = read_text(path);
+        ctx_text = read_text(path);
     }
-    if (!text && home && *home && snprintf(path, sizeof path, "%s/.pic/%s", home, name) < (int)sizeof path) {
-        text = read_text(path);
+    if (!ctx_text && home && *home && snprintf(path, sizeof path, "%s/.pic/%s", home, name) < (int)sizeof path) {
+        ctx_text = read_text(path);
     }
-    return text;
+    return ctx_text;
 }
 
 char *pic_project_instructions(const char *workspace) {
-    text t = {NULL, 0, 0, 0};
+    ctx_text t = {NULL, 0, 0, 0};
     char real[PATH_MAX];
     if (!realpath(workspace, real)) {
         (void)snprintf(real, sizeof real, "%s", workspace);
@@ -244,7 +244,7 @@ char *pic_project_instructions(const char *workspace) {
 }
 
 char *pic_system_prompt(const char *workspace) {
-    text t = {NULL, 0, 0, 0};
+    ctx_text t = {NULL, 0, 0, 0};
     char real[PATH_MAX], *instructions = pic_project_instructions(workspace);
     if (!instructions) {
         return NULL;
@@ -264,7 +264,7 @@ char *pic_system_prompt(const char *workspace) {
         }
     }
     {
-        text extra = {NULL, 0, 0, 0};
+        ctx_text extra = {NULL, 0, 0, 0};
         if (append_n == 0) {
             char *found = discovered(real, "APPEND_SYSTEM.md");
             if (found) {

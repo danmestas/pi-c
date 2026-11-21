@@ -123,7 +123,7 @@ static char *quote(const char *text) { return sqlv("SELECT json_quote(?1)", text
 
 /* Pi's response: the command's id when it had one, then type, command,
  * success, and data (JSON; "null" is kept) or error. */
-static void respond(const char *line, const char *command, const char *data, const char *error) {
+static void rpc_respond(const char *line, const char *command, const char *data, const char *error) {
     sqlite3_stmt *q = NULL;
     sqlite3_str *t;
     char *head = NULL, *res;
@@ -162,12 +162,12 @@ static void respond(const char *line, const char *command, const char *data, con
     free(head);
 }
 
-static void ok(const char *line, const char *command, const char *data) { respond(line, command, data, NULL); }
-static void fail(const char *line, const char *command, const char *error) { respond(line, command, NULL, error); }
+static void ok(const char *line, const char *command, const char *data) { rpc_respond(line, command, data, NULL); }
+static void fail(const char *line, const char *command, const char *error) { rpc_respond(line, command, NULL, error); }
 
 /* ---- line queues ------------------------------------------------------------- */
 
-static void push(lines *l, const char *line) {
+static void rpc_push(lines *l, const char *line) {
     char *copy = strdup(line);
     if (!copy) {
         return;
@@ -250,7 +250,7 @@ static int fill(void) {
             fail(NULL, "parse", "Failed to parse command: the line is too long");
             R.overlong = 0;
         } else if (R.buf[start]) {
-            push(&R.inbox, R.buf + start);
+            rpc_push(&R.inbox, R.buf + start);
         }
         start = nl ? end + 1 : R.len;
     }
@@ -338,7 +338,7 @@ static int ensure_sid(pic_store *s) {
 
 /* The conversation's path as Pi entries (malloc'd JSON array; "[]" when it
  * has none yet). */
-static char *entries(pic_store *s) {
+static char *rpc_entries(pic_store *s) {
     if (!sid_exists(s)) {
         return strdup("[]");
     }
@@ -391,7 +391,7 @@ static char *messages_of(const char *entries_json) {
     " '$.message.content') b WHERE json_extract(b.value, '$.type') = 'text') END"
 
 static char *messages(pic_store *s) {
-    char *e = entries(s), *m = e ? messages_of(e) : NULL;
+    char *e = rpc_entries(s), *m = e ? messages_of(e) : NULL;
     free(e);
     return m;
 }
@@ -526,7 +526,7 @@ static void level_changed(void) {
 
 /* Pi's setThinkingLevel: LEVEL clamped to what the model takes; the change
  * is announced when there is one. */
-static void set_level(const char *level) {
+static void rpc_set_level(const char *level) {
     pic_model m;
     char err[PIC_ERR_CAP];
     const char *want = level;
@@ -541,12 +541,12 @@ static void set_level(const char *level) {
 
 /* Pi's model switch: the model's saved level (thinkingLevel:provider/id),
  * else the current one, clamped. */
-static void use_model(const char *name) {
+static void rpc_use_model(const char *name) {
     char key[320], *saved;
     (void)snprintf(R.model, sizeof R.model, "%s", name);
     (void)snprintf(key, sizeof key, "thinkingLevel:%s", name);
     saved = pic_setting(key);
-    set_level(saved && pic_thinking_index(saved) >= 0 ? saved : R.thinking);
+    rpc_set_level(saved && pic_thinking_index(saved) >= 0 ? saved : R.thinking);
     free(saved);
 }
 
@@ -579,10 +579,10 @@ static int levels_json(char *out, size_t cap) {
 typedef struct {
     char **p;
     size_t n;
-} patterns;
+} rpc_patterns;
 
-static int add_pattern(void *ctx, const char *pattern) {
-    patterns *pl = ctx;
+static int rpc_add_pattern(void *ctx, const char *pattern) {
+    rpc_patterns *pl = ctx;
     char **v = realloc(pl->p, (pl->n + 1) * sizeof *v);
     if (v) {
         pl->p = v;
@@ -595,7 +595,7 @@ static int add_pattern(void *ctx, const char *pattern) {
 }
 
 /* A scope pattern (fnmatch, any case) matches "provider/model", or a bare id. */
-static int scope_matches(const char *pattern, const char *model) {
+static int rpc_scope_matches(const char *pattern, const char *model) {
     char *r = sqlv("SELECT lower(?2) GLOB lower(?1) OR (instr(?1, '/') = 0 AND"
                    " substr(lower(?2), instr(?2, '/') + 1) GLOB lower(?1))",
                    pattern, model);
@@ -675,7 +675,7 @@ static void get_state(pic_store *s, const char *line) {
 /* Pi's getSessionStats over the conversation's path: message counts, the
  * tokens and cost of its replies and summaries, and the context in use. */
 static void session_stats(pic_store *s, const char *line) {
-    char *e = entries(s), *base = NULL, *data = NULL, usage[160] = "";
+    char *e = rpc_entries(s), *base = NULL, *data = NULL, usage[160] = "";
     pic_model m;
     char err[PIC_ERR_CAP];
     if (!e) {
@@ -742,7 +742,7 @@ static void session_stats(pic_store *s, const char *line) {
 }
 
 static void get_entries(pic_store *s, const char *line) {
-    char *e = entries(s), *since = jtext(line, "$.since"), *leaf = leaf_id(s), *data = NULL;
+    char *e = rpc_entries(s), *since = jtext(line, "$.since"), *leaf = leaf_id(s), *data = NULL;
     if (!e) {
         fail(line, "get_entries", s->err);
     } else if (has_field(line, "$.since") && !since) {
@@ -771,7 +771,7 @@ static void get_entries(pic_store *s, const char *line) {
 
 /* Pi's getTree: nodes {entry, children}; a conversation is one path. */
 static void get_tree(pic_store *s, const char *line) {
-    char *e = entries(s), *leaf = leaf_id(s), *res;
+    char *e = rpc_entries(s), *leaf = leaf_id(s), *res;
     sqlite3_stmt *q = NULL;
     sqlite3_str *t = sqlite3_str_new(NULL);
     long depth = 0;
@@ -796,7 +796,7 @@ static void get_tree(pic_store *s, const char *line) {
 }
 
 static void get_fork_messages(pic_store *s, const char *line) {
-    char *e = entries(s), *list = NULL, *data = NULL;
+    char *e = rpc_entries(s), *list = NULL, *data = NULL;
     if (e) {
         list = sqlv("SELECT coalesce(json_group_array(json_object('entryId', id, 'text', text)), '[]') FROM"
                     " (SELECT json_extract(o.value, '$.id') id, " USER_TEXT("o") " text"
@@ -915,7 +915,7 @@ static void set_model(const char *line) {
         (void)snprintf(msg, sizeof msg, "Model not found: %s", name);
         fail(line, "set_model", msg);
     } else {
-        use_model(name);
+        rpc_use_model(name);
         ok(line, "set_model", l.objects[found]);
     }
     models_free(&l);
@@ -925,13 +925,13 @@ static void set_model(const char *line) {
 
 /* Pi's cycleModel: the next model of the scope (pic scoped-models) when one
  * is set, else of the available models; null data when there is no other. */
-static void cycle_model(const char *line) {
+static void rpc_cycle_model(const char *line) {
     model_list l;
-    patterns pl = {NULL, 0};
+    rpc_patterns pl = {NULL, 0};
     size_t *order, n = 0;
     int at = -1;
     models_load(&l);
-    (void)pic_scoped_each(add_pattern, &pl);
+    (void)pic_scoped_each(rpc_add_pattern, &pl);
     order = malloc((l.n + 1) * sizeof *order);
     for (size_t i = 0; order && pl.n == 0 && i < l.n; i++) {
         order[n++] = i;
@@ -943,7 +943,7 @@ static void cycle_model(const char *line) {
             for (size_t k = 0; k < n; k++) {
                 seen |= order[k] == i;
             }
-            if (!seen && scope_matches(pl.p[j], l.names[i])) {
+            if (!seen && rpc_scope_matches(pl.p[j], l.names[i])) {
                 size_t p = n++;
                 while (p > from && strcmp(l.names[order[p - 1]], l.names[i]) > 0) {
                     order[p] = order[p - 1];
@@ -961,7 +961,7 @@ static void cycle_model(const char *line) {
     } else {
         size_t next = order[at < 0 ? 0 : ((size_t)at + 1) % n];
         char *data, *lv;
-        use_model(l.names[next]);
+        rpc_use_model(l.names[next]);
         lv = quote(R.thinking);
         data = sqlite3_mprintf("{\"model\":%s,\"thinkingLevel\":%s,\"isScoped\":%s}", l.objects[next], lv ? lv : "\"off\"",
                                pl.n ? "true" : "false");
@@ -1001,7 +1001,7 @@ static void set_thinking_level(const char *line) {
                        level ? level : "(not a string)");
         fail(line, "set_thinking_level", msg);
     } else {
-        set_level(level);
+        rpc_set_level(level);
         ok(line, "set_thinking_level", NULL);
     }
     free(level);
@@ -1020,7 +1020,7 @@ static void cycle_thinking_level(const char *line) {
     for (int i = 0; i < n; i++) {
         at = strcmp(levels[i], R.thinking) == 0 ? i : at;
     }
-    set_level(levels[(at + 1) % n]);
+    rpc_set_level(levels[(at + 1) % n]);
     (void)snprintf(data, sizeof data, "{\"level\":\"%s\"}", R.thinking);
     ok(line, "cycle_thinking_level", data);
 }
@@ -1210,7 +1210,7 @@ static int busy(const char *line, const char *type) {
             pic_interrupted = 2;
         }
     }
-    push(&R.deferred, line);
+    rpc_push(&R.deferred, line);
     return 1;
 }
 
@@ -1662,7 +1662,7 @@ static void session_change(pic_store *s, const char *line, const char *type) {
             ok(line, type, "{\"cancelled\":false}");
         }
     } else { /* fork: from the user message ENTRYID, without it */
-        char *entry = jtext(line, "$.entryId"), *e = entries(s), *found = NULL;
+        char *entry = jtext(line, "$.entryId"), *e = rpc_entries(s), *found = NULL;
         if (entry && e) {
             found = sqlv("SELECT json_array(coalesce(json_extract(o.value, '$.parentId'), ''), " USER_TEXT("o") ")"
                          " FROM json_each(?1) o WHERE json_extract(o.value, '$.id') = ?2 AND json_extract(o.value, '$.type') = 'message'"
@@ -1801,7 +1801,7 @@ static void command(const char *line) {
     } else if (strcmp(type, "set_model") == 0) {
         set_model(line);
     } else if (strcmp(type, "cycle_model") == 0) {
-        cycle_model(line);
+        rpc_cycle_model(line);
     } else if (strcmp(type, "set_thinking_level") == 0) {
         set_thinking_level(line);
     } else if (strcmp(type, "cycle_thinking_level") == 0) {

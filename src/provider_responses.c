@@ -14,7 +14,7 @@ typedef struct {
     pic_model model;
     char *url, *workspace;
     pic_net *net;
-} state;
+} pre_state;
 
 /* Appends the elements of a JSON array (its text between the brackets). */
 static void splice(sqlite3_str *out, const char *array, int *first) {
@@ -38,7 +38,7 @@ static void splice(sqlite3_str *out, const char *array, int *first) {
  * form: an assistant message for its text and a function_call per tool call,
  * no reasoning); each tool result as a function_call_output. Rows that hold
  * several items come back as a JSON array with splice = 1. */
-static char *build_input(pic_store *s, const state *st, int64_t submission, const char *system_prompt, char *err,
+static char *build_input(pic_store *s, const pre_state *st, int64_t submission, const char *system_prompt, char *err,
                          size_t errcap) {
     sqlite3_stmt *q = NULL;
     sqlite3_str *out = sqlite3_str_new(s->db);
@@ -124,7 +124,7 @@ static char *build_input(pic_store *s, const state *st, int64_t submission, cons
     return sqlite3_str_finish(out);
 }
 
-static char *build_body(pic_store *s, const state *st, const char *level, const char *input, const char *tools,
+static char *pre_build_body(pic_store *s, const pre_state *st, const char *level, const char *input, const char *tools,
                         const char *session) {
     sqlite3_stmt *q = NULL;
     pic_cache retention = pic_cache_retention();
@@ -214,7 +214,7 @@ static void dec_end(void *ctx) { pic_responses_free(&((decoding *)ctx)->dec); }
 
 static int responses_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t turn, pic_reply *out,
                            int *retryable, char *err, size_t errcap) {
-    state *st = p->state;
+    pre_state *st = p->state;
     static const char *const extra[] = {"Accept: text/event-stream"};
     decoding d;
     pic_stream_decoder dec = {dec_begin, dec_event, dec_finish, dec_end, &d};
@@ -230,7 +230,7 @@ static int responses_reply(pic_provider *p, pic_store *s, int64_t submission, in
     if (system_prompt) {
         input = build_input(s, st, submission, system_prompt, err, errcap);
     }
-    body = input && tools ? build_body(s, st, p->thinking, input, tools, session) : NULL;
+    body = input && tools ? pre_build_body(s, st, p->thinking, input, tools, session) : NULL;
     sqlite3_free(input);
     free(session);
     free(system_prompt);
@@ -267,7 +267,7 @@ static int responses_reply(pic_provider *p, pic_store *s, int64_t submission, in
 /* A plain request for compaction: SYSTEM and one USER message, no tools. */
 static int responses_summarize(pic_provider *p, pic_store *s, const char *system, const char *user, char **text,
                              char **usage, int *retryable, char *err, size_t errcap) {
-    state *st = p->state;
+    pre_state *st = p->state;
     static const char *const extra[] = {"Accept: text/event-stream"};
     decoding d;
     pic_stream_decoder dec = {dec_begin, dec_event, dec_finish, dec_end, &d};
@@ -305,7 +305,7 @@ static int responses_summarize(pic_provider *p, pic_store *s, const char *system
 }
 
 static void responses_free(pic_provider *p) {
-    state *st = p->state;
+    pre_state *st = p->state;
     if (st) {
         pic_net_free(st->net);
         free(st->url);
@@ -318,7 +318,7 @@ static void responses_free(pic_provider *p) {
 int pic_provider_responses_new(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
                                size_t errcap) {
     char endpoint[512];
-    state *st = calloc(1, sizeof *st);
+    pre_state *st = calloc(1, sizeof *st);
     p->reply = responses_reply;
     p->summarize = responses_summarize;
     p->context_window = m->context_window;

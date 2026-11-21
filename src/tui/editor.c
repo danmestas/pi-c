@@ -159,32 +159,32 @@ static size_t line_start(const tui_editor *e, size_t pos)
     return pos;
 }
 
-static size_t line_end(const tui_editor *e, size_t pos)
+static size_t ed_line_end(const tui_editor *e, size_t pos)
 {
     while (pos < e->len && e->buf[pos] != '\n')
         pos++;
     return pos;
 }
 
-static int is_space(char c)
+static int ed_is_space(char c)
 {
     return c == ' ' || c == '\t' || c == '\n';
 }
 
 static size_t word_left(const tui_editor *e, size_t pos)
 {
-    while (pos > 0 && is_space(e->buf[pos - 1]))
+    while (pos > 0 && ed_is_space(e->buf[pos - 1]))
         pos--;
-    while (pos > 0 && !is_space(e->buf[pos - 1]))
+    while (pos > 0 && !ed_is_space(e->buf[pos - 1]))
         pos--;
     return pos;
 }
 
 static size_t word_right(const tui_editor *e, size_t pos)
 {
-    while (pos < e->len && is_space(e->buf[pos]))
+    while (pos < e->len && ed_is_space(e->buf[pos]))
         pos++;
-    while (pos < e->len && !is_space(e->buf[pos]))
+    while (pos < e->len && !ed_is_space(e->buf[pos]))
         pos++;
     return pos;
 }
@@ -530,7 +530,7 @@ static size_t col_of(const tui_editor *e, size_t pos)
  * largest not past col. */
 static size_t pos_at_col(const tui_editor *e, size_t s, size_t col)
 {
-    size_t end = line_end(e, s), pos = s, w = 0;
+    size_t end = ed_line_end(e, s), pos = s, w = 0;
     while (pos < end) {
         size_t nx = next_char(e, pos);
         size_t cw = tui_width(e->buf + pos, nx - pos);
@@ -554,7 +554,7 @@ static int move_vertical(tui_editor *e, int up)
             return 0;
         target = line_start(e, s - 1);
     } else {
-        size_t end = line_end(e, e->cur);
+        size_t end = ed_line_end(e, e->cur);
         if (end >= e->len)
             return 0;
         target = end + 1;
@@ -570,7 +570,7 @@ static int on_first_line(const tui_editor *e)
 
 static int on_last_line(const tui_editor *e)
 {
-    return line_end(e, e->cur) >= e->len;
+    return ed_line_end(e, e->cur) >= e->len;
 }
 
 const char *tui_editor_text(const tui_editor *e)
@@ -719,7 +719,7 @@ static void jump_to(tui_editor *e, const char *c, int dir)
 static int only_space(const tui_editor *e)
 {
     for (size_t i = 0; i < e->len; i++)
-        if (!is_space(e->buf[i]))
+        if (!ed_is_space(e->buf[i]))
             return 0;
     return 1;
 }
@@ -784,7 +784,7 @@ int tui_editor_key(tui_editor *e, const tui_key *k)
     case TUI_KEY_LEFT: e->cur = prev_char(e, e->cur); snap_dir = -1; break;
     case TUI_KEY_RIGHT: e->cur = next_char(e, e->cur); snap_dir = 1; break;
     case TUI_KEY_HOME: e->cur = line_start(e, e->cur); break;
-    case TUI_KEY_END: e->cur = line_end(e, e->cur); break;
+    case TUI_KEY_END: e->cur = ed_line_end(e, e->cur); break;
     case TUI_KEY_WORD_LEFT: e->cur = word_left(e, e->cur); snap_dir = -1; break;
     case TUI_KEY_WORD_RIGHT: e->cur = word_right(e, e->cur); snap_dir = 1; break;
     case TUI_KEY_DELETE_WORD:
@@ -792,7 +792,7 @@ int tui_editor_key(tui_editor *e, const tui_key *k)
         act = ACT_KILL;
         break;
     case TUI_KEY_DELETE_WORD_FWD: {
-        size_t end = line_end(e, e->cur), to = word_right(e, e->cur);
+        size_t end = ed_line_end(e, e->cur), to = word_right(e, e->cur);
         if (e->cur == end && end < e->len)
             to = end + 1; /* at the end of a line: join the next one */
         else if (to > end)
@@ -802,7 +802,7 @@ int tui_editor_key(tui_editor *e, const tui_key *k)
         break;
     }
     case TUI_KEY_KILL_LINE: {
-        size_t end = line_end(e, e->cur);
+        size_t end = ed_line_end(e, e->cur);
         if (end == e->cur && end < e->len)
             end++; /* at the end of a line: join the next one */
         kill_range(e, e->cur, end, 0);

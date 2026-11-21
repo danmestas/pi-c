@@ -162,7 +162,7 @@ static const char *const migrations[][2] = {
 
 /* ---- key ids -------------------------------------------------------------- */
 
-static const char *const named[] = {"escape", "esc", "enter", "return", "tab", "space", "backspace", "delete", "insert",
+static const char *const km_named[] = {"escape", "esc", "enter", "return", "tab", "space", "backspace", "delete", "insert",
                                     "clear", "home", "end", "pageUp", "pageDown", "up", "down", "left", "right",
                                     "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12"};
 static const char symbols[] = "`-=[]\\;',./!@#$%^&*()_+|~{}:<>?";
@@ -201,8 +201,8 @@ int tui_keyid_parse(const char *s, tui_keyid *out)
     if ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= '0' && p[0] <= '9')) {
         if (p[1] != '\0') {
             int ok = 0;
-            for (size_t i = 0; i < sizeof named / sizeof named[0]; i++)
-                ok |= strcmp(p, named[i]) == 0;
+            for (size_t i = 0; i < sizeof km_named / sizeof km_named[0]; i++)
+                ok |= strcmp(p, km_named[i]) == 0;
             if (!ok)
                 return -1;
         }
@@ -261,10 +261,10 @@ typedef struct {
     char *p;
     size_t n, cap;
     int oom;
-} out_t;
+} km_out_t;
 
-static void wr(out_t *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-static void wr(out_t *o, const char *fmt, ...)
+static void wr(km_out_t *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void wr(km_out_t *o, const char *fmt, ...)
 {
     va_list ap;
     char line[1024];
@@ -309,7 +309,7 @@ static int by_mode(size_t i, size_t j)
 
 int tui_keymap_load(tui_keymap *m, const char *json, size_t n, const char *label, char **warnings)
 {
-    out_t w = {NULL, 0, 0, 0};
+    km_out_t w = {NULL, 0, 0, 0};
     char err[160];
     mj *root;
     unsigned char claimed[NDEFS];
@@ -384,7 +384,7 @@ int tui_keymap_load(tui_keymap *m, const char *json, size_t n, const char *label
                     continue;
                 {
                     int shown = 0;
-                    out_t names = {NULL, 0, 0, 0};
+                    km_out_t names = {NULL, 0, 0, 0};
                     for (size_t j = i; j < NDEFS; j++)
                         for (int r = 0; claimed[j] && r < m->a[j].n; r++)
                             if (same_key(&m->a[j].k[r], &m->a[i].k[q]) && !(j != i && by_mode(i, j))) {
@@ -483,7 +483,7 @@ char *tui_keymap_hotkeys(const tui_keymap *m)
         const char *title, *prefix;
     } groups[] = {{"Application", "app."}, {"Editor", "tui.editor."}, {"Input and selection", "tui.input."},
                   {"Selection", "tui.select."}, {"Fullscreen", "tui.altScreen."}};
-    out_t o = {NULL, 0, 0, 0};
+    km_out_t o = {NULL, 0, 0, 0};
     for (size_t g = 0; g < sizeof groups / sizeof groups[0]; g++) {
         int any = 0;
         for (size_t i = 0; i < NDEFS; i++) {

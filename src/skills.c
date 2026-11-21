@@ -14,7 +14,7 @@
 #define DESCRIPTION_MAX 1024
 #define DEPTH_MAX 8
 
-static int is_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
+static int sk_is_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
 
 static void warn_at(FILE *warn, const char *path, const char *msg) {
     if (warn) {
@@ -56,9 +56,9 @@ static void free_skill(pic_skill *k) {
     free(k->dir);
 }
 
-static int blank(const char *s) {
+static int sk_blank(const char *s) {
     for (; *s; s++) {
-        if (!is_space(*s)) {
+        if (!sk_is_space(*s)) {
             return 0;
         }
     }
@@ -90,7 +90,7 @@ static int load_file(pic_skills *s, const char *path, int declared, int project,
     }
     pic_front_split(raw, &yaml, &body);
     desc = yaml ? pic_front_value(yaml, "description") : NULL;
-    if (!declared && (!desc || blank(desc))) {
+    if (!declared && (!desc || sk_blank(desc))) {
         free(desc);
         free(raw);
         return 0;
@@ -100,7 +100,7 @@ static int load_file(pic_skills *s, const char *path, int declared, int project,
         free(name);
         name = parent_name(path);
     }
-    if (!desc || blank(desc)) {
+    if (!desc || sk_blank(desc)) {
         warn_at(warn, path, "description is required");
     } else if (strlen(desc) > DESCRIPTION_MAX) {
         char msg[80];
@@ -110,7 +110,7 @@ static int load_file(pic_skills *s, const char *path, int declared, int project,
     if (name) {
         check_name(warn, path, name);
     }
-    if (!desc || !name || blank(desc)) {
+    if (!desc || !name || sk_blank(desc)) {
         free(desc);
         free(name);
         free(raw);
@@ -160,7 +160,7 @@ typedef struct {
     int oom;
 } names_list;
 
-static int collect(void *ctx, const char *name) {
+static int sk_collect(void *ctx, const char *name) {
     names_list *l = ctx;
     if (l->n == l->cap) {
         char **grown = realloc(l->names, (l->cap ? l->cap * 2 : 16) * sizeof *l->names);
@@ -179,12 +179,12 @@ static int collect(void *ctx, const char *name) {
     return 0;
 }
 
-static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static int sk_by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
 /* Pi's loadSkillsFromDirInternal: SKILL.md here makes this folder a skill and
  * ends the search; otherwise root .md files (ROOT only) and subfolders. A
  * name that is not a folder (or a broken symlink) fails to list and is skipped. */
-static int load_dir(pic_skills *s, const char *dir, const char *rel, pic_ignore *ig, int project, int root, int depth,
+static int sk_load_dir(pic_skills *s, const char *dir, const char *rel, pic_ignore *ig, int project, int root, int depth,
                     FILE *warn) {
     names_list l = {0};
     char path[PATH_MAX], relp[PATH_MAX];
@@ -193,7 +193,7 @@ static int load_dir(pic_skills *s, const char *dir, const char *rel, pic_ignore 
     if (depth > DEPTH_MAX) {
         return 0;
     }
-    if (pic_platform_get()->input_list(dir, collect, &l) != 0 && !l.n) {
+    if (pic_platform_get()->input_list(dir, sk_collect, &l) != 0 && !l.n) {
         free(l.names);
         return 0;
     }
@@ -216,7 +216,7 @@ static int load_dir(pic_skills *s, const char *dir, const char *rel, pic_ignore 
             free(txt);
         }
     }
-    qsort(l.names, l.n, sizeof *l.names, by_name);
+    qsort(l.names, l.n, sizeof *l.names, sk_by_name);
     for (size_t i = 0; i < l.n && rc == 0; i++) {
         if (strcmp(l.names[i], "SKILL.md") == 0 && snprintf(path, sizeof path, "%s/SKILL.md", dir) < (int)sizeof path &&
             snprintf(relp, sizeof relp, "%s%sSKILL.md", rel, *rel ? "/" : "") < (int)sizeof relp &&
@@ -249,7 +249,7 @@ static int load_dir(pic_skills *s, const char *dir, const char *rel, pic_ignore 
             }
         }
         if (!pic_ignore_ignored(ig, relp, 1)) {
-            rc = load_dir(s, path, relp, ig, project, 0, depth + 1, warn);
+            rc = sk_load_dir(s, path, relp, ig, project, 0, depth + 1, warn);
         }
     }
     for (size_t i = 0; i < l.n; i++) {
@@ -263,7 +263,7 @@ static int load_dir(pic_skills *s, const char *dir, const char *rel, pic_ignore 
 /* A walk's root: a fresh rule set, paths relative to DIR. */
 static int load_root(pic_skills *s, const char *dir, int project, FILE *warn) {
     pic_ignore ig = {0};
-    int rc = load_dir(s, dir, "", &ig, project, 1, 0, warn);
+    int rc = sk_load_dir(s, dir, "", &ig, project, 1, 0, warn);
     pic_ignore_free(&ig);
     return rc;
 }
@@ -358,7 +358,7 @@ int pic_skills_expand(const pic_skills *s, const char *text, char **out, char *e
     if (strncmp(text, "/skill:", 7) != 0) {
         return 0;
     }
-    for (nlen = 0; text[7 + nlen] && !is_space(text[7 + nlen]); nlen++) {
+    for (nlen = 0; text[7 + nlen] && !sk_is_space(text[7 + nlen]); nlen++) {
     }
     if (!(name = pic_dup_n(text + 7, nlen))) {
         return -1;
@@ -369,7 +369,7 @@ int pic_skills_expand(const pic_skills *s, const char *text, char **out, char *e
         return 0; /* unknown: passes through */
     }
     text += 7 + nlen;
-    while (is_space(*text)) {
+    while (sk_is_space(*text)) {
         text++;
     }
     if (!(raw = pic_input_read(k->path, SKILL_MAX, 0, &len, NULL))) {
@@ -388,7 +388,7 @@ int pic_skills_expand(const pic_skills *s, const char *text, char **out, char *e
     ADDS(&b, "\n</skill>");
     if (*text) {
         size_t n = strlen(text);
-        while (n && is_space(text[n - 1])) {
+        while (n && sk_is_space(text[n - 1])) {
             n--;
         }
         ADDS(&b, "\n\n");

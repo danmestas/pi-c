@@ -437,10 +437,10 @@ typedef struct {
     char **names;
     size_t n, cap;
     int oom;
-} names_list;
+} prm_names_list;
 
-static int collect(void *ctx, const char *name) {
-    names_list *l = ctx;
+static int prm_collect(void *ctx, const char *name) {
+    prm_names_list *l = ctx;
     size_t len = strlen(name);
     if (len <= 3 || strcmp(name + len - 3, ".md") != 0) {
         return 0;
@@ -462,16 +462,16 @@ static int collect(void *ctx, const char *name) {
     return 0;
 }
 
-static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static int prm_by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
-static int load_dir(pic_prompts *p, const char *dir, int project) {
-    names_list l = {0};
+static int prm_load_dir(pic_prompts *p, const char *dir, int project) {
+    prm_names_list l = {0};
     int rc = 0;
-    (void)pic_platform_get()->input_list(dir, collect, &l);
+    (void)pic_platform_get()->input_list(dir, prm_collect, &l);
     if (l.oom) {
         rc = -1;
     }
-    qsort(l.names, l.n, sizeof *l.names, by_name);
+    qsort(l.names, l.n, sizeof *l.names, prm_by_name);
     for (size_t i = 0; i < l.n && rc == 0; i++) {
         rc = add_prompt(p, dir, l.names[i], project);
     }
@@ -487,10 +487,10 @@ int pic_prompts_load(pic_prompts *p, const char *workspace, int project) {
     char dir[4096];
     p->v = NULL;
     p->n = 0;
-    if (home && *home && snprintf(dir, sizeof dir, "%s/.pic/prompts", home) < (int)sizeof dir && load_dir(p, dir, 0) != 0) {
+    if (home && *home && snprintf(dir, sizeof dir, "%s/.pic/prompts", home) < (int)sizeof dir && prm_load_dir(p, dir, 0) != 0) {
         goto fail;
     }
-    if (project && snprintf(dir, sizeof dir, "%s/.pic/prompts", workspace) < (int)sizeof dir && load_dir(p, dir, 1) != 0) {
+    if (project && snprintf(dir, sizeof dir, "%s/.pic/prompts", workspace) < (int)sizeof dir && prm_load_dir(p, dir, 1) != 0) {
         goto fail;
     }
     return 0;

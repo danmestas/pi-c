@@ -14,7 +14,7 @@ typedef struct {
     int failed;
 } rd;
 
-static void fail(rd *r, const char *msg)
+static void mj_fail(rd *r, const char *msg)
 {
     if (!r->failed)
         r->msg = msg;
@@ -31,7 +31,7 @@ static mj *node(rd *r, mj_kind kind)
 {
     mj *v = calloc(1, sizeof *v);
     if (!v)
-        fail(r, "out of memory");
+        mj_fail(r, "out of memory");
     else
         v->kind = kind;
     return v;
@@ -101,14 +101,14 @@ static char *string(rd *r)
     char *out = malloc((size_t)(r->end - r->p) + 1);
     size_t n = 0;
     if (!out) {
-        fail(r, "out of memory");
+        mj_fail(r, "out of memory");
         return NULL;
     }
     r->p++;
     while (r->p < r->end && *r->p != '"') {
         unsigned char c = (unsigned char)*r->p++;
         if (c < 0x20) {
-            fail(r, "control character in a string");
+            mj_fail(r, "control character in a string");
             break;
         }
         if (c != '\\') {
@@ -129,7 +129,7 @@ static char *string(rd *r)
         case 'u': {
             unsigned cp, lo;
             if (r->end - r->p < 4 || hex4(r->p, &cp) != 0) {
-                fail(r, "bad \\u escape");
+                mj_fail(r, "bad \\u escape");
                 break;
             }
             r->p += 4;
@@ -143,13 +143,13 @@ static char *string(rd *r)
             n += utf8_put(out + n, cp);
             break;
         }
-        default: fail(r, "bad escape"); break;
+        default: mj_fail(r, "bad escape"); break;
         }
         if (r->failed)
             break;
     }
     if (r->failed || r->p >= r->end) {
-        fail(r, "unterminated string");
+        mj_fail(r, "unterminated string");
         free(out);
         return NULL;
     }
@@ -158,18 +158,18 @@ static char *string(rd *r)
     return out;
 }
 
-static int push(rd *r, mj *parent, mj *kid, char *key)
+static int mj_push(rd *r, mj *parent, mj *kid, char *key)
 {
     mj **k = realloc(parent->kids, (parent->n + 1) * sizeof *k);
     if (!k) {
-        fail(r, "out of memory");
+        mj_fail(r, "out of memory");
         return -1;
     }
     parent->kids = k;
     if (parent->kind == MJ_OBJ) {
         char **ks = realloc(parent->keys, (parent->n + 1) * sizeof *ks);
         if (!ks) {
-            fail(r, "out of memory");
+            mj_fail(r, "out of memory");
             return -1;
         }
         parent->keys = ks;
@@ -199,7 +199,7 @@ static mj *container(rd *r, int depth, mj_kind kind)
         ws(r);
         if (kind == MJ_OBJ) {
             if (r->p >= r->end || *r->p != '"') {
-                fail(r, "expected a key");
+                mj_fail(r, "expected a key");
                 break;
             }
             if (!(key = string(r)))
@@ -207,13 +207,13 @@ static mj *container(rd *r, int depth, mj_kind kind)
             ws(r);
             if (r->p >= r->end || *r->p != ':') {
                 free(key);
-                fail(r, "expected ':'");
+                mj_fail(r, "expected ':'");
                 break;
             }
             r->p++;
         }
         kid = value(r, depth + 1);
-        if (!kid || push(r, v, kid, key) != 0) {
+        if (!kid || mj_push(r, v, kid, key) != 0) {
             mj_free(kid);
             free(key);
             break;
@@ -227,7 +227,7 @@ static mj *container(rd *r, int depth, mj_kind kind)
             r->p++;
             return v;
         }
-        fail(r, kind == MJ_ARR ? "expected ',' or ']'" : "expected ',' or '}'");
+        mj_fail(r, kind == MJ_ARR ? "expected ',' or ']'" : "expected ',' or '}'");
     }
     mj_free(v);
     return NULL;
@@ -238,11 +238,11 @@ static mj *value(rd *r, int depth)
     mj *v;
     ws(r);
     if (r->p >= r->end) {
-        fail(r, "unexpected end");
+        mj_fail(r, "unexpected end");
         return NULL;
     }
     if (depth > MAX_DEPTH) {
-        fail(r, "nested too deeply");
+        mj_fail(r, "nested too deeply");
         return NULL;
     }
     switch (*r->p) {
@@ -284,13 +284,13 @@ static mj *value(rd *r, int depth)
         v->num = strtod(buf, &e);
         if (e == buf || *e) {
             mj_free(v);
-            fail(r, "bad number");
+            mj_fail(r, "bad number");
             return NULL;
         }
         r->p += n;
         return v;
     }
-    fail(r, "unexpected character");
+    mj_fail(r, "unexpected character");
     return NULL;
 }
 
@@ -306,7 +306,7 @@ mj *mj_parse(const char *s, size_t n, char *err, size_t errcap)
         if (r.p < r.end) {
             mj_free(v);
             v = NULL;
-            fail(&r, "extra text after the document");
+            mj_fail(&r, "extra text after the document");
         }
     }
     if (err && errcap)

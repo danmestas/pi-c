@@ -14,11 +14,11 @@
 typedef struct {
     char **v;
     size_t n;
-} names;
+} thm_names;
 
 static int add_name(void *ctx, const char *name)
 {
-    names *l = ctx;
+    thm_names *l = ctx;
     size_t len = strlen(name);
     char **g;
     if (len < 6 || strcmp(name + len - 5, ".json") != 0)
@@ -44,10 +44,10 @@ static int by_name(const void *a, const void *b)
 typedef struct {
     char *p;
     size_t n, cap;
-} sbuf;
+} thm_sbuf;
 
-static void warn(sbuf *w, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-static void warn(sbuf *w, const char *fmt, ...)
+static void warn(thm_sbuf *w, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void warn(thm_sbuf *w, const char *fmt, ...)
 {
     char line[2300];
     va_list ap;
@@ -85,9 +85,9 @@ static int have(const tui_themeset *s, const char *name)
     return 0;
 }
 
-static int load_dir(tui_themeset *s, const char *dir, sbuf *w, size_t *cap)
+static int load_dir(tui_themeset *s, const char *dir, thm_sbuf *w, size_t *cap)
 {
-    names l = {NULL, 0};
+    thm_names l = {NULL, 0};
     int rc = 0;
     if (pic_platform_get()->input_list(dir, add_name, &l) != 0) {
         free(l.v);
@@ -136,7 +136,7 @@ static int load_dir(tui_themeset *s, const char *dir, sbuf *w, size_t *cap)
 
 int tui_themeset_load(tui_themeset *s, const char *home, const char *workspace, int trusted, char **warnings)
 {
-    sbuf w = {NULL, 0, 0};
+    thm_sbuf w = {NULL, 0, 0};
     size_t cap = 0;
     int rc = 0;
     memset(s, 0, sizeof *s);

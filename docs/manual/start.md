@@ -12,6 +12,13 @@ make install-pic   # runs the test suite, then installs to ~/.local/bin/pic
 The build uses `CC` (default `cc`) and compiles with `-Werror`; it is warning-clean under clang and
 gcc (`make CC=gcc-16 pic`).
 
+### From the source bundle
+
+Without Make, build pic from its release bundle, `pic-amalgamation-VERSION.tar.gz`: pic's own code as
+one `pic.c`, beside the vendored SQLite, libfossil, zlib and BearSSL sources. Its `README` has the one
+`cc` line that builds it, and it needs only a C11 compiler, libc, libm and pthread. `make amalgamation`
+makes the bundle from a checkout.
+
 ## An API key
 
 API keys come from the environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`,

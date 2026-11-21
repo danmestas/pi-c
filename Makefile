@@ -97,6 +97,37 @@ src/changelog.inc: CHANGELOG.md tools/changelog-inc.sh
 # pic help's topics: docs/manual and docs/reference, compiled in the same way.
 src/manual.inc: $(wildcard docs/manual/*.md docs/reference/*.md) tools/manual-inc.sh
 	sh tools/manual-inc.sh > $@.tmp && mv -f $@.tmp $@
+
+# The release bundle: pic.c (all of pic's sources as one translation unit) beside the vendored
+# dependency sources, built with one plain cc line (docs/dev/amalgamation.md). VERSION is the
+# newest CHANGELOG date.
+PIC_AMAL_VERSION ?= $(shell awk '/^\#\# [0-9]/ { gsub(/[^0-9]/, "", $$2); print $$2; exit }' CHANGELOG.md)
+PIC_AMAL_NAME := pic-amalgamation-$(PIC_AMAL_VERSION)
+PIC_AMAL_OUT := build/amalgamation
+PIC_AMAL_RUNS := crash print tools
+.PHONY: amalgamation test-amal amalgam-names $(PIC_AMAL_RUNS:%=run-amal-%)
+amalgamation: src/changelog.inc src/manual.inc
+	sh tools/amalgamation.sh $(PIC_AMAL_OUT) $(PIC_AMAL_NAME) $(PIC_SRC)
+$(PIC_AMAL_OUT)/$(PIC_AMAL_NAME).tar.gz: $(PIC_SRC) $(PIC_HDR) tools/amalgamate.sh tools/amalgamation.sh $(wildcard vendor/*/*.[ch] vendor/bearssl/*/*.[ch] vendor/bearssl/src/*/*.[ch])
+	$(MAKE) amalgamation
+
+# The tarball, unpacked and built with the README's own cc line, then a slice of the suite
+# against that binary: crash and recovery, print mode and the tools.
+$(PIC_AMAL_OUT)/test/pic: $(PIC_AMAL_OUT)/$(PIC_AMAL_NAME).tar.gz
+	rm -rf $(PIC_AMAL_OUT)/test && mkdir -p $(PIC_AMAL_OUT)/test
+	tar -C $(PIC_AMAL_OUT)/test -xzf $<
+	cd $(PIC_AMAL_OUT)/test/$(PIC_AMAL_NAME) && sh -c "$$(sed -n 's/^    \(cc .*\)$$/\1/p' README)" && mv pic ../pic
+
+PIC_AMAL_ENV := PIC="$(CURDIR)/$(PIC_AMAL_OUT)/test/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive"
+$(PIC_AMAL_RUNS:%=run-amal-%): run-amal-%: $(PIC_AMAL_OUT)/test/pic build/pic/fake_server build/pic/pty_drive build/pic/sqlite3
+	@$(PIC_RUN) amal-$* $(PIC_AMAL_ENV) sh test/pic/$*.sh $(if $(filter print,$*),,--no-faults)
+
+# The names check and the bundle's slice; test-pic runs both.
+test-amal: amalgam-names $(PIC_AMAL_RUNS:%=run-amal-%)
+
+amalgam-names:
+	@$(PIC_RUN) amal-names WARN="$(PIC_WARN)" sh test/pic/amalgam.sh $(PIC_SRC)
+
 PIC_VENDOR := vendor/libfossil
 # Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
 # links only libc, libm and pthread. No iconv, no -ldl, no system zlib.
@@ -316,10 +347,10 @@ pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
 # Tests and benchmarks never touch the real ~/.pic: a private HOME, no network catalog.
-test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
-test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
-test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider test-sqlite3 bench-pic bench-pic-record: export SQLITE3 := $(CURDIR)/build/pic/sqlite3
-test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PATH := $(CURDIR)/build/pic:$(PATH)
+test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
+test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
+test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider test-sqlite3 bench-pic bench-pic-record: export SQLITE3 := $(CURDIR)/build/pic/sqlite3
+test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PATH := $(CURDIR)/build/pic:$(PATH)
 
 # test-pic builds everything and runs every suite in parallel, one job per
 # core by default (JOBS=1 restores the serial order). Each script owns a
@@ -365,7 +396,7 @@ test-provider: run-provider-dev run-provider-rel
 test-docs:
 	sh test/pic/docs.sh
 
-test-pic-run: test-docs test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-sqlite3 $(PIC_RUN_TARGETS)
+test-pic-run: test-docs test-amal test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-sqlite3 $(PIC_RUN_TARGETS)
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)

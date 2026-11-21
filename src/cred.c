@@ -127,7 +127,7 @@ void pic_cred_kdf(const void *pass, size_t n, const unsigned char *salt, size_t 
 
 /* ---- the master key ------------------------------------------------------ */
 
-static long long now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
+static long long cred_now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
 
 /* The secret from the platform's source, as a 32-byte key: stretched when it
  * is a passphrase. 0, or -1 with err. */
@@ -182,7 +182,7 @@ static int create(sqlite3 *db, char *err, size_t errcap) {
         sqlite3_bind_int64(q, 2, KDF_ITERATIONS);
         sqlite3_bind_blob(q, 3, salt, sizeof salt, SQLITE_STATIC);
         sqlite3_bind_blob(q, 4, verifier, sizeof verifier, SQLITE_STATIC);
-        sqlite3_bind_int64(q, 5, now_ms());
+        sqlite3_bind_int64(q, 5, cred_now_ms());
         if (sqlite3_step(q) == SQLITE_DONE) {
             remember(key);
             rc = 0;
@@ -331,7 +331,7 @@ int pic_cred_login(const char *provider, const char *key, char *err, size_t errc
     } else {
         sqlite3_bind_text(q, 1, provider, -1, SQLITE_STATIC);
         sqlite3_bind_blob(q, 2, box, (int)(n + PIC_CRED_OVERHEAD), SQLITE_STATIC);
-        sqlite3_bind_int64(q, 3, now_ms());
+        sqlite3_bind_int64(q, 3, cred_now_ms());
         if (sqlite3_step(q) == SQLITE_DONE) {
             rc = 0;
         } else {
@@ -414,7 +414,7 @@ static int stored_key(const char *provider, char *buf, size_t cap, char *err, si
     if (rc == 0 && sqlite3_prepare_v2(db, "UPDATE picu_credential SET used_ms = ?2 WHERE name = ?1", -1, &q, NULL) ==
                        SQLITE_OK) {
         sqlite3_bind_text(q, 1, provider, -1, SQLITE_STATIC);
-        sqlite3_bind_int64(q, 2, now_ms());
+        sqlite3_bind_int64(q, 2, cred_now_ms());
         (void)sqlite3_step(q);
         sqlite3_finalize(q);
     }
