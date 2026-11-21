@@ -49,7 +49,7 @@ class ContractChecks(unittest.TestCase):
 
     def test_citation_drift_and_escape_rejected(self):
         for citation in ({"path": "../outside", "line": 1},
-                         {"path": "docs/harness-features.md", "line": 1}):
+                         {"path": "docs/archive/2026-11-s0/harness-features.md", "line": 1}):
             self.data["contracts"][0]["citation"] = citation
             with self.assertRaises(ValueError):
                 checks.validate_registry(self.data, ROOT)

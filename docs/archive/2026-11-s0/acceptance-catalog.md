@@ -1,6 +1,6 @@
 # Core acceptance catalog
 
-Status: proposed executable scenarios; none implemented or passed yet. Reference contracts are in [durability](durability-contracts.md), [harness](harness-features.md), [provider](provider-contracts.md), and [context](context-boundary.md). Stage ownership and qualification policy are in [implementation-plan.md](implementation-plan.md).
+Status: proposed executable scenarios; none implemented or passed yet. Reference contracts are in [durability](durability-contracts.md), [harness](harness-features.md), [provider](provider-contracts.md), and [context](context-boundary.md). Stage ownership and qualification policy are in [implementation-plan.md](../../design/implementation-plan.md).
 
 ## Scenario record and oracle
 

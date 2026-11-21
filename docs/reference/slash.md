@@ -1,0 +1,36 @@
+# Slash commands
+
+Typed in the terminal interface's editor. `/` opens the command menu: Tab completes, Enter runs.
+
+| Command | Arguments | What it does |
+|---|---|---|
+| `/settings` | | open the settings menu |
+| `/model` | [provider/model] | select a model |
+| `/scoped-models` | | choose the models Ctrl+P cycles |
+| `/thinking` | [level] | set the thinking level |
+| `/tree` | | navigate the conversation tree (switch branches) |
+| `/new` | | start a new conversation |
+| `/resume` | [ID] | resume another conversation |
+| `/name` | NAME | name this conversation |
+| `/session` | | show this conversation's info and stats |
+| `/fork` | [ENTRY] | pick an earlier message to branch from (or give an ENTRY, see `pic log`) |
+| `/clone` | | duplicate this conversation at its current point |
+| `/compact` | [FOCUS] | summarize the history before the next message |
+| `/copy` | | copy the last reply |
+| `/export` | [FILE.html or DIR] | write this conversation as a web page (or Pi session files into DIR) |
+| `/import` | FILE | import a Pi session file as a conversation |
+| `/share` | | share this conversation as a secret gist |
+| `/reload` | | reload project instructions, skills, prompt templates, the model catalog, keybindings and themes |
+| `/trust` | [yes or no] | save the workspace trust decision |
+| `/changelog` | | show what changed |
+| `/bug` | TEXT | record a bug report (kept locally, sent nowhere) |
+| `/login` | [PROVIDER] | store a provider's API key, sealed (default: the model's provider) |
+| `/logout` | [PROVIDER] | remove a stored API key |
+| `/hotkeys` | | show keyboard shortcuts |
+| `/help` | | the keyboard shortcuts, then this list |
+| `/quit` | | quit pic |
+| `/exit` | | the same as `/quit` |
+| `/skill:NAME` | [ARGS] | send the skill's instructions and ARGS (see `pic skills`) |
+
+A message that starts with `/NAME`, where NAME is a prompt template, sends the template with its
+arguments filled in (see [prompts and skills](../manual/prompts-and-skills.md)).
