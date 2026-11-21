@@ -218,7 +218,8 @@ static int add_wrapped(tui_lines *out, const char *style, const char *s, size_t 
  * output, wrapped and indented. */
 static int body_lines(const tui_tool *t, size_t cols, tui_lines *body) {
     int is_diff = t->diff && *t->diff && !(t->state == TUI_TOOL_ERROR && t->output);
-    const char *s = is_diff ? t->diff : t->output;
+    int is_content = !is_diff && t->content && *t->content && t->state != TUI_TOOL_ERROR;
+    const char *s = is_diff ? t->diff : is_content ? t->content : t->output;
     const char *plain_style = t->state == TUI_TOOL_ERROR ? tui_fg(TUI_T_ERROR) : tui_fg(TUI_T_TOOL_OUTPUT);
     if (!s) {
         return 0;
@@ -293,7 +294,11 @@ int tui_tool_lines(const tui_tool *t, int expanded, size_t cols, tui_lines *out)
     }
     {
         char hint[96];
-        (void)snprintf(hint, sizeof hint, "... (%zu %s lines, ctrl+o to expand)", hidden, bash ? "earlier" : "more");
+        if (t->content && *t->content && t->state != TUI_TOOL_ERROR && !(t->diff && *t->diff)) {
+            (void)snprintf(hint, sizeof hint, "... (%zu more lines, %zu total, ctrl+o to expand)", hidden, body.n);
+        } else {
+            (void)snprintf(hint, sizeof hint, "... (%zu %s lines, ctrl+o to expand)", hidden, bash ? "earlier" : "more");
+        }
         if (hidden && bash) {
             rc |= add_wrapped(out, DIM, hint, strlen(hint), cols, "  ") != 0;
         }
@@ -596,16 +601,44 @@ void tui_title(const char *workspace, const char *name, char *out, size_t cap) {
 
 /* ---- footer ------------------------------------------------------------------ */
 
-void tui_footer_where(const char *ws, const char *home, const char *branch, const char *name, char *out, size_t cap) {
-    size_t hl = home ? strlen(home) : 0;
+void tui_fit_path(const char *path, size_t cols, char *out, size_t cap) {
+    size_t len = strlen(path), at = 0;
+    if (tui_width(path, len) <= cols || cols < 2) {
+        (void)snprintf(out, cap, "%s", path);
+        return;
+    }
+    while (at < len && tui_width(path + at, len - at) > cols - 1) {
+        at++;
+        while (at < len && ((unsigned char)path[at] & 0xC0) == 0x80) {
+            at++; /* a whole character */
+        }
+    }
+    (void)snprintf(out, cap, "\xe2\x80\xa6%s", path + at);
+}
+
+void tui_footer_where(const char *ws, const char *home, const char *branch, const char *name, size_t cols, char *out,
+                      size_t cap) {
+    size_t hl = home ? strlen(home) : 0, n = 0, pw;
     int under = hl > 0 && strncmp(ws, home, hl) == 0 && (ws[hl] == '/' || !ws[hl]);
-    size_t n = (size_t)snprintf(out, cap, "%s%s", under ? "~" : "", under ? ws + hl : ws);
-    if (branch && *branch && n < cap) {
-        n += (size_t)snprintf(out + n, cap - n, " (%s)", branch);
+    char path[1024], rest[512];
+    (void)snprintf(path, sizeof path, "%s%s", under ? "~" : "", under ? ws + hl : ws);
+    rest[0] = '\0';
+    if (branch && *branch) {
+        n += (size_t)snprintf(rest + n, sizeof rest - n, " (%s)", branch);
     }
-    if (name && *name && n < cap) {
-        (void)snprintf(out + n, cap - n, " \xe2\x80\xa2 %s", name);
+    if (name && *name && n < sizeof rest) {
+        (void)snprintf(rest + n, sizeof rest - n, " \xe2\x80\xa2 %s", name);
     }
+    pw = tui_width(path, strlen(path));
+    if (cols > 0) {
+        size_t rw = tui_width(rest, strlen(rest));
+        if (pw + rw > cols && rw + 8 <= cols) { /* the path gives way from the left, keeping its end */
+            char fit[1024];
+            tui_fit_path(path, cols - rw, fit, sizeof fit);
+            (void)snprintf(path, sizeof path, "%s", fit);
+        }
+    }
+    (void)snprintf(out, cap, "%s%s", path, rest);
 }
 
 void tui_footer_stats(const tui_footer *f, size_t cols, char *out, size_t cap) {
@@ -656,6 +689,16 @@ void tui_footer_stats(const tui_footer *f, size_t cols, char *out, size_t cap) {
     }
     lw = tui_width(left, strlen(left)) + tui_width(pct, strlen(pct)) + tui_width(tail, strlen(tail));
     rw = tui_width(right, strlen(right));
+    if (lw + 2 + rw > cols && strchr(f->model, '/')) { /* Pi shows the model's id: the provider goes first */
+        const char *id = strchr(f->model, '/') + 1;
+        if (f->level && *f->level) {
+            (void)snprintf(right, sizeof right, "%s \xe2\x80\xa2 %s%s", id, strcmp(f->level, "off") == 0 ? "thinking " : "",
+                           f->level);
+        } else {
+            (void)snprintf(right, sizeof right, "%s", id);
+        }
+        rw = tui_width(right, strlen(right));
+    }
     (void)str_add(&line, DIM, strlen(DIM));
     if (lw + 2 + rw > cols) { /* the model gives way first, then the stats */
         if (lw + 2 >= cols) {

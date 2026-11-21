@@ -46,6 +46,7 @@
 #include "tui/term.h"
 #include "tui/theme.h"
 #include "tui/themes.h"
+#include "tui/transcript.h"
 #include "tui/keymap.h"
 #include "tui/tui.h"
 #include "tui/view.h"
@@ -61,13 +62,6 @@
 #define GREEN tui_fg(TUI_T_SUCCESS)
 #define RED tui_fg(TUI_T_ERROR)
 #define YELLOW tui_fg(TUI_T_WARNING)
-#define THINK_STYLE think_style() /* Pi's thinking text: thinkingText, italic */
-
-static const char *think_style(void) {
-    static char b[48];
-    (void)snprintf(b, sizeof b, "%s\x1b[3m", tui_fg(TUI_T_THINKING_TEXT));
-    return b;
-}
 #define MAX_QUEUED 16
 
 typedef struct {
@@ -104,7 +98,7 @@ static void text_clear(text *t) {
 /* A tool call: shown as a block from its start until it is committed. */
 typedef struct {
     char id[96], name[32];
-    char *title, *diff, *output;
+    char *title, *diff, *output, *content; /* content: write's text */
     int state;
     long start_ms, took_ms;
 } toolblk;
@@ -173,6 +167,13 @@ typedef struct {
     int abort_sent;   /* Esc sent abort over the pipe: SIGINT is the next rung */
     double cost;      /* the session's cost so far, when usage events carry one */
     int ctrl_c_armed; /* a second Ctrl-C quits */
+    long d_at;        /* a Ctrl+D on an empty editor was pressed at this time (ms): a second within QUIT_WINDOW_MS quits */
+    /* Ctrl+R: reverse search through the editor's history */
+    struct {
+        int on, fail; /* open; the query has no match (the last one shown stays) */
+        char q[256];
+        long at;      /* the history entry shown, -1: none */
+    } hs;
     /* /resume picker */
     char **pick_ids, **pick_rows;
     int npick, pick_at, picking;
@@ -237,6 +238,8 @@ typedef struct {
     char theme_prev[64]; /* the theme before the picker previewed others */
     tui_keymap *km;
     char *startup_warn;  /* problems found loading them at start, shown once the header is */
+    tui_transcript *tr;  /* what was committed, to draw again when Ctrl+O or Ctrl+T changes it */
+    int last_blank;      /* the last line committed was empty */
 } app;
 
 /* How long a stopping request gets after SIGINT before SIGTERM, and after
@@ -244,6 +247,8 @@ typedef struct {
  * disk or a loaded machine, where recording the cancellation can take
  * seconds and is worth waiting for. */
 #define STOP_GRACE_MS 10000
+/* Claude Code: Ctrl+D on an empty editor exits only when pressed twice within this long. */
+#define QUIT_WINDOW_MS 800
 
 enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK };
 
@@ -298,6 +303,12 @@ static char *jget(app *a, const char *doc, const char *path) {
     return out;
 }
 
+static int jget_has(app *a, const char *doc, const char *path) {
+    char *s = jget(a, doc, path);
+    free(s);
+    return s != NULL;
+}
+
 static long long jnum(app *a, const char *doc, const char *path) {
     char *s = jget(a, doc, path);
     long long v = s ? strtoll(s, NULL, 10) : 0;
@@ -308,8 +319,50 @@ static long long jnum(app *a, const char *doc, const char *path) {
 /* ---- committing output ------------------------------------------------ */
 
 static void commit_lines(app *a, tui_lines *l) {
+    (void)tui_transcript_lines(a->tr, (const char *const *)l->lines, l->n);
     (void)tui_render_commit(a->r, (const char *const *)l->lines, l->n);
+    if (l->n) {
+        a->last_blank = !*l->lines[l->n - 1];
+    }
     tui_lines_clear(l);
+}
+
+/* Commits a tool call, a "!" command or thinking as an item Ctrl+O and Ctrl+T
+ * draw again: its lines as they look now go to the screen. */
+static void commit_drawn(app *a, tui_lines *l) {
+    (void)tui_render_commit(a->r, (const char *const *)l->lines, l->n);
+    if (l->n) {
+        a->last_blank = !*l->lines[l->n - 1];
+    }
+    tui_lines_clear(l);
+}
+
+static void commit_tool(app *a, const tui_tool *t) {
+    tui_lines l = {NULL, 0, 0};
+    if (!a->last_blank) { /* Pi's spacer above a tool block */
+        (void)tui_lines_add(&l, "", 0);
+        commit_lines(a, &l);
+    }
+    (void)tui_transcript_tool(a->tr, t);
+    (void)tui_tool_lines(t, a->expand_tools, a->cols > 2 ? (size_t)a->cols : 2, &l);
+    commit_drawn(a, &l);
+}
+
+static void commit_bash(app *a, const tui_bash *b) {
+    tui_lines l = {NULL, 0, 0};
+    (void)tui_transcript_bash(a->tr, b);
+    (void)tui_bash_lines(b, a->expand_tools, a->cols > 2 ? (size_t)a->cols : 2, &l);
+    commit_drawn(a, &l);
+}
+
+/* Everything committed, drawn again with the toggles as they are now (Pi
+ * re-renders every block on Ctrl+O and Ctrl+T). */
+static void redraw_transcript(app *a) {
+    tui_lines l = {NULL, 0, 0};
+    if (tui_transcript_render(a->tr, a->expand_tools, a->hide_thinking, a->cols > 2 ? (size_t)a->cols : 2, &l) == 0) {
+        (void)tui_render_replace(a->r, (const char *const *)l.lines, l.n);
+    }
+    tui_lines_clear(&l);
 }
 
 /* Commits text wrapped to the width, each line prefixed with PREFIX (a
@@ -335,12 +388,21 @@ static void commit_text(app *a, const char *prefix, const char *s) {
 }
 
 static void notice(app *a, const char *style, const char *fmt, ...) {
-    char msg[1024];
+    char small[1024], *msg = small;
     va_list ap;
+    int n;
     va_start(ap, fmt);
-    (void)vsnprintf(msg, sizeof msg, fmt, ap);
+    n = vsnprintf(small, sizeof small, fmt, ap);
     va_end(ap);
-    commit_text(a, style, msg);
+    if (n >= (int)sizeof small && (msg = malloc((size_t)n + 1)) != NULL) { /* /hotkeys, /help: several kilobytes */
+        va_start(ap, fmt);
+        (void)vsnprintf(msg, (size_t)n + 1, fmt, ap);
+        va_end(ap);
+    }
+    commit_text(a, style, msg ? msg : small);
+    if (msg != small) {
+        free(msg);
+    }
 }
 
 /* A message the user sent, on Pi's user-message background. */
@@ -400,19 +462,18 @@ static int thinking_hidden(app *a) {
     return a->hide_thinking;
 }
 
-/* Commits the reply's thinking: dim italic text, or Pi's one-line marker when hidden. */
+/* Commits the reply's thinking: Pi's thinking block, or its one-line marker
+ * when hidden, after a blank line. */
 static void commit_thinking(app *a) {
-    if (a->thinking.len) {
-        if (thinking_hidden(a)) {
-            commit_text(a, THINK_STYLE, "Thinking...");
-        } else {
-            size_t n = a->thinking.len;
-            while (n > 0 && (a->thinking.buf[n - 1] == '\n' || a->thinking.buf[n - 1] == ' ')) {
-                n--;
-            }
-            a->thinking.buf[n] = '\0';
-            commit_text(a, THINK_STYLE, a->thinking.buf);
-        }
+    if (a->thinking.len && a->thinking.buf[strspn(a->thinking.buf, " \t\r\n")]) {
+        tui_lines l = {NULL, 0, 0};
+        (void)tui_lines_add(&l, "", 0);
+        commit_lines(a, &l);
+        (void)tui_transcript_thinking(a->tr, a->thinking.buf);
+        (void)tui_thinking_lines(a->thinking.buf, thinking_hidden(a), a->cols > 2 ? (size_t)a->cols : 2, &l);
+        commit_drawn(a, &l);
+        (void)tui_lines_add(&l, "", 0); /* Pi's spacer after a thinking run */
+        commit_lines(a, &l);
     }
     text_clear(&a->thinking);
 }
@@ -590,7 +651,9 @@ static void draw(app *a) {
     } else {
         const char *bsgr = DIM, *bst = "";
         char bbuf[1024];
-        if (a->working) {
+        if (a->flash[0] && now_ms() < a->flash_until) {
+            bst = a->flash;
+        } else if (a->working) {
             char retry[160];
             if (a->retry_n > 0) {
                 tui_retry_status(a->retry_n, a->retry_max, a->retry_delay, now_ms() - a->retry_at, retry, sizeof retry);
@@ -599,8 +662,6 @@ static void draw(app *a) {
                            a->interrupted ? "Stopping\xe2\x80\xa6" : a->retry_n > 0 ? retry : a->status[0] ? a->status : "Working\xe2\x80\xa6 (esc to interrupt)");
             bst = bbuf;
             bsgr = a->retry_n > 0 || a->status[0] ? YELLOW : DIM;
-        } else if (a->flash[0] && now_ms() < a->flash_until) {
-            bst = a->flash;
         } else if (a->status[0]) {
             bst = a->status;
             bsgr = YELLOW;
@@ -627,7 +688,18 @@ static void draw(app *a) {
             const char *bc = editor_border(a);
             (void)tui_border_line_in(bc, bsgr, bst, cols, &tail); /* Pi's editor: status in the top border */
             before = tail.n;
-            if (tui_editor_render(a->ed, cols, &tail, &er, &ec) == 0) {
+            if (a->hs.on) { /* readline's prompt: the entry found, the query at the cursor */
+                const char *pre = a->hs.fail ? "(failed reverse-i-search)`" : "(reverse-i-search)`";
+                const char *m = a->hs.at >= 0 ? tui_editor_history_at(a->ed, (size_t)a->hs.at) : "";
+                char row[1024];
+                (void)snprintf(row, sizeof row, "%s%s': %.*s", pre, a->hs.q, (int)strcspn(m, "\n"), m);
+                add_fit(&tail, "", row, (int)cols);
+                crow = (int)before;
+                ccol = (int)tui_width(pre, strlen(pre)) + (int)tui_width(a->hs.q, strlen(a->hs.q));
+                if (ccol >= (int)cols) {
+                    ccol = (int)cols - 1;
+                }
+            } else if (tui_editor_render(a->ed, cols, &tail, &er, &ec) == 0) {
                 crow = (int)before + er;
                 ccol = ec;
             }
@@ -637,7 +709,7 @@ static void draw(app *a) {
     }
     /* footer: where (cwd, branch, conversation); then tokens, context, model */
     tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conversation[0] ? a->conversation : "new conversation",
-                     line, sizeof line);
+                     a->cols > 0 ? (size_t)a->cols : 1, line, sizeof line);
     add_fit(&tail, DIM, line, a->cols);
     ensure_level(a);
     {
@@ -660,19 +732,23 @@ static void draw(app *a) {
                 tui_lines_clear(&s);
                 stream_lines(a, &s);
             }
-        } else if (a->thinking.len) {
-            const char *t = a->thinking.buf, *last = strrchr(t, '\n');
-            if (a->hide_thinking) {
-                add_fit(&s, THINK_STYLE, "Thinking...", a->cols);
-            } else {
-                add_fit(&s, THINK_STYLE, last && last[1] ? last + 1 : t, a->cols);
+        } else if (a->thinking.len) { /* Pi's thinking block as it grows: as much of its end as fits */
+            tui_lines t = {NULL, 0, 0};
+            (void)tui_lines_add(&s, "", 0);
+            (void)tui_thinking_lines(a->thinking.buf, a->hide_thinking, a->cols > 2 ? (size_t)a->cols : 2, &t);
+            for (size_t i = t.n > (size_t)budget ? t.n - (size_t)budget : 0; i < t.n; i++) {
+                (void)tui_lines_add(&s, t.lines[i], strlen(t.lines[i]));
             }
+            tui_lines_clear(&t);
         }
         for (size_t i = 0; i < s.n; i++) {
             (void)tui_lines_add(&live, s.lines[i], strlen(s.lines[i]));
         }
         tui_lines_clear(&s);
         for (int i = 0; i < a->nblocks; i++) {
+            if (i > 0 || live.n > 0 || !a->last_blank) { /* Pi's spacer above a tool block */
+                (void)tui_lines_add(&live, "", 0);
+            }
             block_lines(&a->blocks[i], a->expand_tools, a->cols > 2 ? (size_t)a->cols : 2, &live);
         }
         (void)tui_lines_add(&live, "", 0);
@@ -992,7 +1068,6 @@ static void bash_event(app *a, const char *ev) {
 static void bash_pump(app *a) {
     int status = 0, code;
     tui_bash b;
-    tui_lines l = {NULL, 0, 0};
     text *ob = &a->bash.c.outbuf;
     size_t used = 0;
     if (!a->bash.running) {
@@ -1036,8 +1111,7 @@ static void bash_pump(app *a) {
     code = a->bash.has_exit ? a->bash.exit_code : 0;
     b = (tui_bash){a->bash.cmd, a->bash.final ? a->bash.final : a->bash.live ? a->bash.live : "",
                    a->bash.cancelled ? TUI_BASH_CANCELLED : TUI_BASH_DONE, code, a->bash.no_context};
-    (void)tui_bash_lines(&b, a->expand_tools, a->cols > 2 ? (size_t)a->cols : 2, &l);
-    commit_lines(a, &l);
+    commit_bash(a, &b);
     bash_settle(a);
 }
 
@@ -1248,12 +1322,13 @@ static void block_free(toolblk *b) {
     free(b->title);
     free(b->diff);
     free(b->output);
+    free(b->content);
     memset(b, 0, sizeof *b);
 }
 
 static void block_lines(const toolblk *b, int expanded, size_t cols, tui_lines *out) {
     tui_tool t = {b->name, b->title ? b->title : "", b->diff, b->output, b->state,
-                  b->state == TUI_TOOL_PENDING ? now_ms() - b->start_ms : b->took_ms};
+                  b->state == TUI_TOOL_PENDING ? now_ms() - b->start_ms : b->took_ms, b->content};
     (void)tui_tool_lines(&t, expanded, cols > 2 ? cols : 2, out);
 }
 
@@ -1264,9 +1339,9 @@ static void blocks_flush(app *a, int force) {
     int n = 0;
     while (n < a->nblocks && (a->blocks[n].state != TUI_TOOL_PENDING || force)) {
         if (a->blocks[n].state != TUI_TOOL_PENDING) {
-            tui_lines l = {NULL, 0, 0};
-            block_lines(&a->blocks[n], a->expand_tools, a->cols > 2 ? (size_t)a->cols : 2, &l);
-            commit_lines(a, &l);
+            const toolblk *b = &a->blocks[n];
+            tui_tool t = {b->name, b->title ? b->title : "", b->diff, b->output, b->state, b->took_ms, b->content};
+            commit_tool(a, &t);
         }
         block_free(&a->blocks[n]);
         n++;
@@ -1362,6 +1437,7 @@ static void tool_start(app *a, const char *ev) {
         tool_title(a, ev, b->name, title, sizeof title);
         b->title = strdup(title);
         b->diff = strcmp(b->name, "edit") == 0 ? edit_diff(a, ev) : NULL;
+        b->content = strcmp(b->name, "write") == 0 ? jget(a, ev, "$.args.content") : NULL;
         b->start_ms = now_ms();
     }
     free(name);
@@ -1456,6 +1532,9 @@ static void on_event(app *a, const char *ev) {
         if (kind && delta && (strcmp(kind, "text_delta") == 0 || strcmp(kind, "thinking_delta") == 0)) {
             blocks_flush(a, 0); /* the reply goes below the tool calls before it */
             a->retry_n = 0;
+            if (strcmp(kind, "text_delta") == 0 && a->thinking.len) {
+                commit_thinking(a); /* the thinking is over: it goes above the text it precedes */
+            }
             /* Thinking is always kept; whether it is shown is decided when it is committed. */
             (void)text_add(strcmp(kind, "text_delta") == 0 ? &a->stream : &a->thinking, delta, strlen(delta));
         }
@@ -1753,9 +1832,100 @@ static void pump(app *a) {
 
 /* ---- commands ---------------------------------------------------------- */
 
+/* SQL over one JSON argument (?1) giving one text value, malloc'd; NULL when none. */
+static char *jsql(app *a, const char *sql, const char *doc) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (sqlite3_prepare_v2(a->db, sql, -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, doc, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) != SQLITE_NULL) {
+            out = strdup((const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
+/* A journaled reply drawn as it was live: its thinking, text and tool calls
+ * in order (a call waits in a->blocks for its result). */
+static void history_reply(app *a, const char *line) {
+    for (int i = 0;; i++) {
+        char key[48], *block, *type;
+        (void)snprintf(key, sizeof key, "$.content[%d]", i);
+        if (!(block = jget(a, line, key))) {
+            break;
+        }
+        type = jget(a, block, "$.type");
+        if (type && strcmp(type, "thinking") == 0) {
+            char *t = jget(a, block, "$.thinking");
+            blocks_flush(a, 1);
+            text_clear(&a->thinking);
+            (void)text_add(&a->thinking, t ? t : "", t ? strlen(t) : 0);
+            commit_thinking(a);
+            free(t);
+        } else if (type && strcmp(type, "text") == 0) {
+            char *t = jget(a, block, "$.text");
+            blocks_flush(a, 1);
+            if (t && t[strspn(t, " \t\r\n")]) {
+                text_clear(&a->stream);
+                (void)text_add(&a->stream, t, strlen(t));
+                commit_stream(a);
+            }
+            free(t);
+        } else if (type && strcmp(type, "toolCall") == 0) {
+            char *ev = jsql(a, "SELECT json_object('toolName', json_extract(?1, '$.name'), 'toolCallId', json_extract(?1, '$.id'),"
+                               " 'args', json(coalesce(json_extract(?1, '$.arguments'), '{}')))", block);
+            if (ev) {
+                tool_start(a, ev);
+            }
+            free(ev);
+        }
+        free(type);
+        free(block);
+    }
+}
+
+/* A journaled tool result completes its call's block, drawn when the calls
+ * before it are. */
+static void history_result(app *a, const char *line) {
+    char *ev = jsql(a, "SELECT json_object('toolCallId', json_extract(?1, '$.callId'), 'isError', json_extract(?1, '$.isError'),"
+                       " 'result', json_object('content', json_array(json_object('type', 'text', 'text', json_extract(?1, '$.text')))))",
+                    line);
+    int found = 0;
+    for (int i = 0; ev && i < a->nblocks; i++) {
+        found |= a->blocks[i].state == TUI_TOOL_PENDING;
+    }
+    if (!found) { /* a result whose call is not on the path: draw it on its own */
+        char *tool = jget(a, line, "$.tool"), *callid = jget(a, line, "$.callId"), *start;
+        start = jsql(a, "SELECT json_object('toolName', ?1)", tool ? tool : "tool");
+        if (start) {
+            tool_start(a, start);
+            if (callid) {
+                (void)snprintf(a->blocks[a->nblocks - 1].id, sizeof a->blocks[0].id, "%s", callid);
+            }
+        }
+        free(start);
+        free(tool);
+        free(callid);
+    }
+    if (ev) {
+        tool_end(a, ev);
+    }
+    for (int i = 0; i < a->nblocks; i++) {
+        if (a->blocks[i].state != TUI_TOOL_PENDING) {
+            a->blocks[i].took_ms = -1; /* not journaled: no "Took" */
+        }
+    }
+    blocks_flush(a, 0);
+    free(ev);
+}
+
 static void show_history(app *a) {
     const char *args[] = {"log", "--json", a->conversation, NULL};
     char *out = NULL;
+    /* the footer counts the conversation's requests, as Pi's counts its session's */
+    a->in = a->out = a->cache_read = a->cache_write = a->context = 0;
+    a->cost = 0;
     if (run_sync(a, args, &out) == 0) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
             char *kind, *t;
@@ -1766,14 +1936,29 @@ static void show_history(app *a) {
             kind = jget(a, line, "$.kind");
             t = jget(a, line, "$.text");
             char *bash_cmd = kind && strcmp(kind, "user") == 0 ? jget(a, line, "$.bash.command") : NULL;
+            if (!kind || strcmp(kind, "tool_result") != 0) {
+                blocks_flush(a, 1);
+            }
+            if (jget_has(a, line, "$.usage")) {
+                long long tin = jnum(a, line, "$.usage.pic_tokens.input"), tout = jnum(a, line, "$.usage.pic_tokens.output"),
+                          tcr = jnum(a, line, "$.usage.pic_tokens.cacheRead"), tcw = jnum(a, line, "$.usage.pic_tokens.cacheWrite");
+                char *cost = jget(a, line, "$.usage.pic_cost.total");
+                a->in += tin;
+                a->out += tout;
+                a->cache_read += tcr;
+                a->cache_write += tcw;
+                if (tin + tout + tcr + tcw > 0) {
+                    a->context = tin + tout + tcr + tcw;
+                }
+                a->cost += cost ? strtod(cost, NULL) : 0;
+                free(cost);
+            }
             if (bash_cmd) { /* a "!" command: drawn as it was when it ran */
                 char *output = jget(a, line, "$.bash.output"), *code = jget(a, line, "$.bash.exitCode");
-                tui_lines l = {NULL, 0, 0};
                 tui_bash b = {bash_cmd, output ? output : "",
                               jnum(a, line, "$.bash.cancelled") == 1 ? TUI_BASH_CANCELLED : TUI_BASH_DONE,
                               code ? atoi(code) : 0, jnum(a, line, "$.bash.excludeFromContext") == 1};
-                (void)tui_bash_lines(&b, 0, a->cols > 2 ? (size_t)a->cols : 2, &l);
-                commit_lines(a, &l);
+                commit_bash(a, &b);
                 free(output);
                 free(code);
             } else if (kind && strcmp(kind, "user") == 0) {
@@ -1781,24 +1966,47 @@ static void show_history(app *a) {
                 if (t && *t) { /* Up/Down recalls the conversation's messages, oldest first */
                     tui_editor_history_add(a->ed, t);
                 }
-            } else if (kind && (strcmp(kind, "assistant") == 0 || strcmp(kind, "answer") == 0) && t && *t) {
-                text_clear(&a->stream);
-                (void)text_add(&a->stream, t, strlen(t));
-                commit_stream(a);
+            } else if (kind && (strcmp(kind, "assistant") == 0 || strcmp(kind, "answer") == 0)) {
+                if (jget_has(a, line, "$.content")) {
+                    history_reply(a, line);
+                } else if (t && *t) {
+                    text_clear(&a->stream);
+                    (void)text_add(&a->stream, t, strlen(t));
+                    commit_stream(a);
+                }
             } else if (kind && strcmp(kind, "tool_result") == 0) {
-                char *tool = jget(a, line, "$.tool");
-                notice(a, DIM, "  %s: %.*s", tool ? tool : "tool", (int)strcspn(t ? t : "", "\n"), t ? t : "");
-                free(tool);
+                history_result(a, line);
             } else if (kind && strcmp(kind, "compaction") == 0) {
                 notice(a, DIM, "\xe2\x94\x80 compacted history \xe2\x94\x80");
-            } else if (kind && strcmp(kind, "branch_summary") == 0) { /* Pi's collapsed BranchSummaryMessageComponent */
+            } else if (kind && strcmp(kind, "branch_summary") == 0) { /* Pi's BranchSummaryMessageComponent */
+                tui_lines shut = {NULL, 0, 0}, open_ = {NULL, 0, 0}, l = {NULL, 0, 0};
+                tui_md_opts o;
+                size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
+                char hint[96];
                 notice(a, BOLD, "[branch]");
-                notice(a, "", "Branch summary");
+                (void)snprintf(hint, sizeof hint, "Branch summary (%sctrl+o%s to expand)", DIM, RESET);
+                (void)tui_lines_add(&shut, hint, strlen(hint));
+                (void)tui_lines_add(&open_, BOLD "Branch Summary" RESET, strlen(BOLD "Branch Summary" RESET));
+                (void)tui_lines_add(&open_, "", 0);
+                md_opts(a, &o);
+                (void)tui_markdown(t ? t : "", t ? strlen(t) : 0, cols, &o, &open_);
+                (void)tui_lines_add(&l, "", 0);
+                commit_lines(a, &l);
+                (void)tui_transcript_expandable(a->tr, (const char *const *)shut.lines, shut.n, (const char *const *)open_.lines,
+                                                open_.n);
+                if (a->expand_tools) {
+                    commit_drawn(a, &open_);
+                } else {
+                    commit_drawn(a, &shut);
+                }
+                tui_lines_clear(&shut);
+                tui_lines_clear(&open_);
             }
             free(bash_cmd);
             free(kind);
             free(t);
         }
+        blocks_flush(a, 1);
     }
     free(out);
 }
@@ -2280,6 +2488,32 @@ static void themes_load(app *a) {
     free(set);
 }
 
+/* The first key an action is bound to as Pi's search box shows it ("Shift+Enter", "Option+x" on a Mac), or "Unbound". */
+static void key_label(const char *action, const tui_keymap *km, char *out, size_t cap) {
+    char keys[160];
+    size_t n = 0;
+    keys[0] = '\0';
+    tui_keymap_keys(km, (size_t)tui_keymap_find(action), keys, sizeof keys);
+    keys[strcspn(keys, ",")] = '\0';
+    if (!keys[0]) {
+        (void)snprintf(out, cap, "Unbound");
+        return;
+    }
+    for (const char *p = keys; *p && n + 8 < cap;) {
+        size_t len = strcspn(p, "+");
+        char part[24];
+        (void)snprintf(part, sizeof part, "%.*s", (int)len, p);
+#ifdef __APPLE__
+        if (strcmp(part, "alt") == 0) {
+            (void)snprintf(part, sizeof part, "option");
+        }
+#endif
+        part[0] = (char)toupper((unsigned char)part[0]);
+        n += (size_t)snprintf(out + n, cap - n, "%s%s", n ? "+" : "", part);
+        p += len + (p[len] == '+' ? 1 : 0);
+    }
+}
+
 /* (Re)reads ~/.pic/keybindings.json over Pi's defaults. */
 static void keys_load(app *a) {
     char path[1024], *text = NULL, *w = NULL, letters[40];
@@ -2305,6 +2539,12 @@ static void keys_load(app *a) {
         char bottom[120];
         tui_keymap_keys(a->km, (size_t)tui_keymap_find("tui.altScreen.bottom"), bottom, sizeof bottom);
         tui_render_jump_key(bottom);
+    }
+    {
+        char prev[32], next[32];
+        key_label("tui.altScreen.searchPrevious", a->km, prev, sizeof prev);
+        key_label("tui.altScreen.searchNext", a->km, next, sizeof next);
+        tui_render_search_keys(a->r, prev, next);
     }
 }
 
@@ -2451,10 +2691,10 @@ static void settings_open(app *a, int sel) {
     free(v);
     ov_add(a, label, "defaultThinkingLevel", 0);
     v = pic_setting("piSessionFiles");
-    (void)snprintf(label, sizeof label, "%-26s %s", "Pi session files", v && strcmp(v, "1") == 0 ? "on" : "off");
+    (void)snprintf(label, sizeof label, "%-26s %s", "Pi session files", v && strcmp(v, "1") == 0 ? "true" : "false");
     free(v);
     ov_add(a, label, "piSessionFiles", 0);
-    (void)snprintf(label, sizeof label, "%-26s %s", "Hide thinking", a->hide_thinking ? "on" : "off");
+    (void)snprintf(label, sizeof label, "%-26s %s", "Hide thinking", a->hide_thinking ? "true" : "false");
     ov_add(a, label, "hideThinking", 0);
     for (size_t i = 0; i < sizeof fs_settings / sizeof fs_settings[0]; i++) {
         char *val = fs_setting(fs_settings[i].key);
@@ -2942,6 +3182,7 @@ static void ov_enter(app *a) {
         } else if (strcmp(id, "hideThinking") == 0) {
             a->hide_thinking = !a->hide_thinking;
             (void)pic_setting_set("hideThinking", a->hide_thinking ? "true" : "false");
+            redraw_transcript(a);
         } else if (strcmp(id, "autocompact") == 0) { /* Pi's compaction.enabled */
             pic_compaction_settings cs;
             pic_compaction_settings_get(a->model, &cs);
@@ -3025,7 +3266,14 @@ static void overlay_lines(app *a, tui_lines *tail) {
         (void)snprintf(line, sizeof line, "  (%d/%zu)", a->ov_sel + 1, a->ov_m);
         add_fit(tail, DIM, line, a->cols);
     }
-    add_fit(tail, DIM, a->ov_hint, a->cols);
+    {
+        tui_lines h = {NULL, 0, 0}; /* a long hint wraps rather than lose its end */
+        (void)tui_wrap(a->ov_hint, strlen(a->ov_hint), a->cols > 2 ? (size_t)a->cols : 2, &h);
+        for (size_t i = 0; i < h.n; i++) {
+            add_fit(tail, DIM, h.lines[i], a->cols);
+        }
+        tui_lines_clear(&h);
+    }
 }
 
 static void overlay_key(app *a, const tui_key *k) {
@@ -3054,8 +3302,16 @@ static void overlay_key(app *a, const tui_key *k) {
         break;
     case TUI_KEY_ESC:
     case TUI_KEY_CTRL_C:
-        if (a->ov == OV_THEME) { /* the earlier theme comes back */
+        if (a->ov == OV_THEME) { /* the earlier theme comes back, and Pi's settings list */
             theme_use(a, a->theme_prev);
+            ov_free(a);
+            settings_open(a, 0);
+            for (int i = 0; i < (int)a->ov_m; i++) {
+                if (strcmp(a->ov_id[a->ov_order[i]], "theme") == 0) {
+                    a->ov_sel = i;
+                }
+            }
+            break;
         }
         if (a->ov == OV_SUMMARY) { /* Pi: back to the tree */
             ov_free(a);
@@ -3493,9 +3749,13 @@ static void copy_text(const char *t) {
     }
 }
 
-static void flash(app *a, const char *msg) {
+static void flash_for(app *a, const char *msg, long ms) {
     (void)snprintf(a->flash, sizeof a->flash, "%s", msg);
-    a->flash_until = now_ms() + 1500;
+    a->flash_until = now_ms() + ms;
+}
+
+static void flash(app *a, const char *msg) {
+    flash_for(a, msg, 1500);
 }
 
 /* Fullscreen: the transcript selection to the clipboard (Pi's
@@ -3527,9 +3787,12 @@ static const char hotkeys_extra[] =
     "  !cmd   run a bash command, recorded in the conversation (the model sees it with your next message)\n"
     "  !!cmd  run a bash command, output stays out of the context       Esc  cancel it\n"
     "  Fullscreen: the wheel scrolls the transcript, dragging selects (copied at once, or with the copy key when\n"
-    "  fullscreenCopyOnSelect is false)\n"
+    "  fullscreenCopyOnSelect is false); Ctrl+F searches it (Pi's Ctrl+Shift+F too), elsewhere Ctrl+F is cursor right\n"
     "  Enter while a reply runs: steer it (Claude Code); Up on the first line pulls queued messages back; Esc Esc clears a draft\n"
     "  \\ then Enter: a newline (Claude Code)    Ctrl+L redraws the screen (Claude Code); the model picker is /model, Alt+P\n"
+    "  Ctrl+D on an empty editor: press twice within 800 ms to exit (Claude Code)\n"
+    "  Ctrl+R: search prompt history; type to filter, Ctrl+R again for an older match, Enter takes it into the editor, Esc cancels\n"
+    "  Fullscreen search: the keys listed under Fullscreen; while the box is open typing goes to the query\n"
     "Defaults that differ from Pi are in the README (Mac Terminal and iTerm2 send these without Option as Meta).\n"
     "Rebind any action in ~/.pic/keybindings.json (Pi's format); /reload applies it.";
 
@@ -3611,6 +3874,21 @@ static void logout(app *a, const char *arg) {
 static const char changelog_text[] =
 #include "changelog.inc"
     ;
+
+/* A path the user typed, as a full path: relative ones belong to the
+ * workspace (Pi's are relative to its working directory, the project), "~/"
+ * is the home directory. */
+static void in_workspace(const app *a, const char *p, char *out, size_t cap) {
+    char real[PATH_MAX];
+    const char *home = getenv("HOME");
+    if (p[0] == '/') {
+        (void)snprintf(out, cap, "%s", p);
+    } else if (p[0] == '~' && p[1] == '/' && home) {
+        (void)snprintf(out, cap, "%s/%s", home, p + 2);
+    } else {
+        (void)snprintf(out, cap, "%s/%s", realpath(a->o->workspace, real) ? real : a->o->workspace, p);
+    }
+}
 
 static void command(app *a, char *line) {
     char *arg = line + strcspn(line, " \t");
@@ -3740,9 +4018,34 @@ static void command(app *a, char *line) {
             }
         }
     } else if (strcmp(line, "/changelog") == 0) {
+        /* Pi's What's New: the entries oldest first, so the newest is next to
+         * the editor, as markdown between two rules */
         const char *top = strstr(changelog_text, "## ");
+        text md = {NULL, 0, 0};
+        tui_lines l = {NULL, 0, 0};
+        tui_md_opts o;
+        size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
+        for (const char *end = changelog_text + strlen(changelog_text); top && end > top;) {
+            const char *start = end - 1;
+            while (start > top && !(start[-1] == '\n' && strncmp(start, "## ", 3) == 0)) {
+                start--;
+            }
+            if (md.len) {
+                (void)text_add(&md, "\n\n", 2);
+            }
+            (void)text_add(&md, start, (size_t)(end - start));
+            end = start;
+        }
+        (void)tui_lines_add(&l, "", 0);
+        (void)tui_border_line(NULL, NULL, cols, &l);
+        commit_lines(a, &l);
         notice(a, BOLD, "What's New");
-        commit_text(a, DIM, top ? top : "No changelog entries found.");
+        (void)tui_lines_add(&l, "", 0);
+        md_opts(a, &o);
+        (void)tui_markdown(md.buf ? md.buf : "No changelog entries found.", md.buf ? md.len : 27, cols, &o, &l);
+        (void)tui_border_line(NULL, NULL, cols, &l);
+        commit_lines(a, &l);
+        free(md.buf);
     } else if (strcmp(line, "/bug") == 0) {
         char real[PATH_MAX];
         long long id = *arg ? pic_bug_add(trust_path(a, real), a->conversation, a->model, arg) : -1;
@@ -3795,16 +4098,19 @@ static void command(app *a, char *line) {
         if (strcmp(arg, "-") == 0) {
             notice(a, RED, "the page would land in this terminal; run: pic export --html %s -", a->conversation);
         } else if (!*arg || (n > 5 && strcmp(arg + n - 5, ".html") == 0)) {
-            char dflt[96];
+            char dflt[96], path[PATH_MAX + 128];
             (void)snprintf(dflt, sizeof dflt, "pic-session-%s.html", a->conversation);
-            const char *args[] = {"export", "--html", a->conversation, *arg ? arg : dflt, NULL};
+            in_workspace(a, *arg ? arg : dflt, path, sizeof path);
+            const char *args[] = {"export", "--html", a->conversation, path, NULL};
             if (run_sync(a, args, &out) == 0) {
-                notice(a, DIM, "written to %s as one self-contained web page", args[3]);
+                notice(a, DIM, "written to %s as one self-contained web page", path);
             }
         } else {
-            const char *args[] = {"export", "--pi", arg, NULL};
+            char path[PATH_MAX + 128];
+            in_workspace(a, arg, path, sizeof path);
+            const char *args[] = {"export", "--pi", path, NULL};
             if (run_sync(a, args, &out) == 0) {
-                notice(a, DIM, "written to %s as Pi session files (one per conversation)", arg);
+                notice(a, DIM, "written to %s as Pi session files (one per conversation)", path);
             }
         }
     } else if (strcmp(line, "/tree") == 0) {
@@ -4138,11 +4444,176 @@ static void clipboard_paste(app *a) {
     tui_clip_free(&c);
 }
 
+/* ---- Ctrl+R: reverse search through the prompt history ---------------------- */
+
+static void hs_find(app *a, long from) {
+    long at = tui_editor_history_find(a->ed, a->hs.q, from);
+    a->hs.fail = at < 0;
+    if (at >= 0) {
+        a->hs.at = at;
+    }
+}
+
+static void hs_open(app *a) {
+    a->hs.on = 1;
+    a->hs.q[0] = '\0';
+    a->hs.at = -1;
+    hs_find(a, -1);
+    a->hs.fail = 0;
+}
+
+/* Readline's keys: typing filters, Ctrl+R again goes to an older match, Enter accepts the entry into the
+ * editor (it is not sent), Esc or Ctrl+C cancels. Cursor and Tab keys accept it and then act on the editor.
+ * 1 when the key was used here. */
+static int hs_key(app *a, const tui_key *k) {
+    size_t n = strlen(a->hs.q);
+    switch (k->kind) {
+    case TUI_KEY_CHAR:
+        if (n + strlen(k->text) < sizeof a->hs.q) {
+            (void)snprintf(a->hs.q + n, sizeof a->hs.q - n, "%s", k->text);
+            hs_find(a, a->hs.at);
+        }
+        return 1;
+    case TUI_KEY_PASTE:
+        for (size_t i = 0; i < k->paste_len && n + 1 < sizeof a->hs.q; i++) {
+            a->hs.q[n++] = k->paste[i] == '\n' || k->paste[i] == '\t' ? ' ' : k->paste[i];
+        }
+        a->hs.q[n] = '\0';
+        hs_find(a, a->hs.at);
+        return 1;
+    case TUI_KEY_BACKSPACE:
+        while (n > 0 && ((unsigned char)a->hs.q[n - 1] & 0xC0) == 0x80) {
+            n--;
+        }
+        if (n > 0) {
+            n--;
+        }
+        a->hs.q[n] = '\0';
+        hs_find(a, -1);
+        return 1;
+    case TUI_KEY_KILL_START:
+    case TUI_KEY_DELETE_WORD:
+        a->hs.q[0] = '\0';
+        hs_find(a, -1);
+        return 1;
+    case TUI_KEY_ACTION:
+        if (k->action == TUI_ACT_HISTORY_SEARCH) { /* older */
+            long at = a->hs.at >= 0 ? tui_editor_history_find(a->ed, a->hs.q, a->hs.at - 1) : -1;
+            a->hs.fail = at < 0 || a->hs.at < 1;
+            if (!a->hs.fail) {
+                a->hs.at = at;
+            }
+        }
+        return 1;
+    case TUI_KEY_ENTER:
+        a->hs.on = 0;
+        if (a->hs.at >= 0) {
+            tui_editor_set(a->ed, tui_editor_history_at(a->ed, (size_t)a->hs.at));
+        }
+        return 1;
+    case TUI_KEY_ESC:
+    case TUI_KEY_CTRL_C:
+        a->hs.on = 0;
+        return 1;
+    case TUI_KEY_LEFT:
+    case TUI_KEY_RIGHT:
+    case TUI_KEY_HOME:
+    case TUI_KEY_END:
+    case TUI_KEY_TAB:
+        a->hs.on = 0;
+        if (a->hs.at >= 0) {
+            tui_editor_set(a->ed, tui_editor_history_at(a->ed, (size_t)a->hs.at));
+        }
+        return 0;
+    default:
+        return 1;
+    }
+}
+
+/* ---- the transcript search (Pi's tui.altScreen.search*) ----------------------- */
+
+/* Appends text to the search query, newlines and tabs as spaces. */
+static void search_type(app *a, const char *t, size_t len) {
+    char q[512];
+    size_t n = (size_t)snprintf(q, sizeof q, "%s", tui_render_search_query(a->r));
+    for (size_t i = 0; i < len && n + 1 < sizeof q; i++) {
+        q[n++] = t[i] == '\n' || t[i] == '\t' || t[i] == '\r' ? ' ' : t[i];
+    }
+    q[n] = '\0';
+    tui_render_search_set(a->r, q);
+}
+
+/* While the search box is open it has the keyboard, as Pi's focused overlay does: the search keys, text
+ * for the query, and the viewport's scroll keys; everything else is dropped. Wheel and mouse go on. Runs on
+ * the key as decoded, before the keybindings turn it into what the editor wants (Enter, Escape). 1 when used. */
+static int search_key(app *a, tui_key *k) {
+    char q[512];
+    size_t n;
+    if (k->kind == TUI_KEY_MOUSE) {
+        return 0;
+    }
+    if (a->km && tui_keymap_has(a->km, "tui.altScreen.search", k)) {
+        tui_render_search_close(a->r);
+        return 1;
+    }
+    if (a->km ? tui_keymap_has(a->km, "tui.altScreen.searchNext", k) : k->kind == TUI_KEY_ENTER) {
+        tui_render_search_step(a->r, 1);
+        return 1;
+    }
+    if (a->km && tui_keymap_has(a->km, "tui.altScreen.searchPrevious", k)) {
+        tui_render_search_step(a->r, -1);
+        return 1;
+    }
+    if (a->km ? tui_keymap_has(a->km, "tui.altScreen.searchClose", k) : k->kind == TUI_KEY_ESC) {
+        tui_render_search_close(a->r);
+        return 1;
+    }
+    (void)snprintf(q, sizeof q, "%s", tui_render_search_query(a->r));
+    n = strlen(q);
+    switch (k->kind) {
+    case TUI_KEY_CHAR:
+        search_type(a, k->text, strlen(k->text));
+        return 1;
+    case TUI_KEY_PASTE:
+        search_type(a, k->paste, k->paste_len);
+        return 1;
+    case TUI_KEY_BACKSPACE:
+        while (n > 0 && ((unsigned char)q[n - 1] & 0xC0) == 0x80) {
+            n--;
+        }
+        q[n > 0 ? n - 1 : 0] = '\0';
+        tui_render_search_set(a->r, q);
+        return 1;
+    case TUI_KEY_KILL_START:
+        tui_render_search_set(a->r, "");
+        return 1;
+    case TUI_KEY_DELETE_WORD:
+        while (n > 0 && q[n - 1] == ' ') {
+            n--;
+        }
+        while (n > 0 && q[n - 1] != ' ') {
+            n--;
+        }
+        q[n] = '\0';
+        tui_render_search_set(a->r, q);
+        return 1;
+    default:
+        break;
+    }
+    if (!a->km || tui_keymap_apply(a->km, k)) {
+        (void)scroll_key(a, k);
+    }
+    return 1;
+}
+
 static void on_key(app *a, tui_key *k) {
     int follow_next = 0;
     tui_key enter = {.kind = TUI_KEY_ENTER};
     if (k->kind == TUI_KEY_MOUSE) {
         on_mouse(a, k);
+        return;
+    }
+    if (a->hs.on && hs_key(a, k)) {
         return;
     }
     if (a->ov) {
@@ -4178,6 +4649,9 @@ static void on_key(app *a, tui_key *k) {
     if (k->kind != TUI_KEY_CTRL_C) {
         a->ctrl_c_armed = 0;
     }
+    if (k->kind != TUI_KEY_CTRL_D) {
+        a->d_at = 0;
+    }
     if (k->kind != TUI_KEY_ESC) {
         a->esc_at = 0;
     }
@@ -4205,8 +4679,14 @@ static void on_key(app *a, tui_key *k) {
         }
         return;
     case TUI_KEY_CTRL_D:
-        if (tui_editor_empty(a->ed)) {
-            a->quit = 1;
+        if (tui_editor_empty(a->ed)) { /* Claude Code: a second press within QUIT_WINDOW_MS */
+            long now = now_ms();
+            if (a->d_at && now - a->d_at < QUIT_WINDOW_MS) {
+                a->quit = 1;
+            } else {
+                a->d_at = now;
+                flash_for(a, "press ctrl+d again to exit", QUIT_WINDOW_MS);
+            }
         } else { /* Pi: delete the character under the cursor */
             tui_key del = {.kind = TUI_KEY_DELETE};
             (void)tui_editor_key(a->ed, &del);
@@ -4294,6 +4774,7 @@ static void on_key(app *a, tui_key *k) {
     case TUI_KEY_CTRL_T: /* Pi's toggle for thinking blocks, saved as hideThinking */
         a->hide_thinking = !thinking_hidden(a);
         (void)pic_setting_set("hideThinking", a->hide_thinking ? "true" : "false");
+        redraw_transcript(a);
         notice(a, DIM, "thinking blocks: %s", a->hide_thinking ? "hidden" : "visible");
         return;
     case TUI_KEY_BACKTAB: /* Pi's thinking level key */
@@ -4301,6 +4782,7 @@ static void on_key(app *a, tui_key *k) {
         return;
     case TUI_KEY_CTRL_O:
         a->expand_tools = !a->expand_tools;
+        redraw_transcript(a);
         return;
     case TUI_KEY_CTRL_S: /* Pi's app.thinking.save */
         ensure_level(a);
@@ -4312,6 +4794,22 @@ static void on_key(app *a, tui_key *k) {
         static const char *const cmds[] = {NULL, "/new", "/tree", "/fork", "/resume"};
         if (k->action == TUI_ACT_REDRAW) {
             tui_render_invalidate(a->r);
+            return;
+        }
+        if (k->action == TUI_ACT_HISTORY_SEARCH) {
+            hs_open(a);
+            return;
+        }
+        if (k->action == TUI_ACT_SEARCH_TOGGLE) { /* Pi's alt-screen search: fullscreen only */
+            (void)tui_render_search_toggle(a->r);
+            return;
+        }
+        if (k->action >= TUI_ACT_SEARCH_NEXT && k->action <= TUI_ACT_SEARCH_CLOSE) { /* a key bound to one of them alone */
+            if (k->action == TUI_ACT_SEARCH_CLOSE) {
+                tui_render_search_close(a->r);
+            } else {
+                tui_render_search_step(a->r, k->action == TUI_ACT_SEARCH_NEXT ? 1 : -1);
+            }
             return;
         }
         if (k->action >= TUI_ACT_SESSION_NEW && k->action <= TUI_ACT_SESSION_RESUME) {
@@ -4406,7 +4904,14 @@ static void startup_header(app *a) {
     tui_startup_hints(hints, sizeof hints);
     (void)tui_wrap(hints, strlen(hints), a->cols > 2 ? (size_t)a->cols : 2, &l);
     commit_lines(a, &l);
-    notice(a, DIM, "%s  \xe2\x80\x94  /help for all keys and commands", a->o->workspace);
+    {
+        static const char help[] = "  \xe2\x80\x94  /help for all keys and commands";
+        size_t hw = tui_width(help, strlen(help));
+        char fit[PATH_MAX + 8];
+        /* a long workspace gives way from the left, so the line does not wrap */
+        tui_fit_path(a->o->workspace, a->cols > (int)hw + 8 ? (size_t)a->cols - hw : (size_t)-1, fit, sizeof fit);
+        notice(a, DIM, "%s%s", fit, help);
+    }
     (void)tui_lines_add(&l, "", 0);
     commit_lines(a, &l);
     if (!realpath(a->o->workspace, real)) {
@@ -4484,7 +4989,8 @@ int pic_tui_main(const pic_tui_options *o) {
     }
     if (sqlite3_open(":memory:", &a.db) != SQLITE_OK ||
         sqlite3_prepare_v2(a.db, "SELECT json_extract(?1, ?2) WHERE json_valid(?1)", -1, &a.get, NULL) != SQLITE_OK ||
-        !(a.r = tui_render_new(STDOUT_FILENO)) || !(a.ed = tui_editor_new()) || !(a.keys = tui_keys_new()) ||
+        !(a.r = tui_render_new(STDOUT_FILENO)) || !(a.tr = tui_transcript_new()) || !(a.ed = tui_editor_new()) ||
+        !(a.keys = tui_keys_new()) ||
         pipe(wake_pipe) != 0 || tui_term_raw(STDIN_FILENO) != 0) {
         fprintf(stderr, "pic: cannot start the terminal interface\n");
         rc = 1;
@@ -4610,6 +5116,17 @@ int pic_tui_main(const pic_tui_options *o) {
             tui_keys_flush(a.keys);
         }
         while (tui_keys_next(a.keys, &k)) {
+            if (tui_render_search_active(a.r) && search_key(&a, &k)) {
+                free(k.paste);
+                continue;
+            }
+            /* In fullscreen the search key wins over an editor key it shares (ctrl+f, cursor right elsewhere). */
+            if (a.km && tui_render_is_fullscreen(a.r) && !a.mp_open && !a.ov && !a.picking && !a.hs.on &&
+                tui_keymap_has(a.km, "tui.altScreen.search", &k)) {
+                (void)tui_render_search_toggle(a.r);
+                free(k.paste);
+                continue;
+            }
             if (!a.km || tui_keymap_apply(a.km, &k)) { /* Pi's keybindings: a key bound to nothing is dropped */
                 on_key(&a, &k);
             }
@@ -4713,6 +5230,7 @@ done:
     if (a.r) {
         tui_render_free(a.r);
     }
+    tui_transcript_free(a.tr);
     sqlite3_finalize(a.get);
     sqlite3_close(a.db);
     return rc;
