@@ -13,6 +13,7 @@
 
 #include "commands.h"
 #include "cred.h"
+#include "help.h"
 #include "hooks.h"
 #include "input.h"
 #include "net.h"
@@ -315,101 +316,35 @@ static void self_path(const char *argv0, char *out, size_t cap) {
     }
 }
 
+/* A synopsis; every command and flag is in docs/reference/cli.md (pic help cli). */
 static void print_usage(FILE *out) {
-    fputs("usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask [-c | --session ID] [--image PATH]... TEXT\n"
-          "           run TEXT in the workspace (default: the current directory) and print the answer;\n"
-          "           a new session, or -c to continue the latest, --session to continue that one;\n"
-          "           --image attaches an image file (png, jpeg, gif, webp) after the text\n"
-          "           the journal defaults to WORKSPACE/.pic/journal.sqlite\n"
-          "       pic [options] -p [TEXT] [@FILE]... [TEXT]...   Pi's print mode: run one prompt and print the answer;\n"
-          "           --print too; piped stdin comes first in the prompt, then the @files (text as <file name=\"PATH\">,\n"
-          "           images attached), then the first TEXT; each further TEXT continues the conversation;\n"
-          "           -- ends the options (what follows is TEXT and @FILE, even with a leading - or @)\n"
-          "       options: --system-prompt TEXT|FILE replaces the system prompt; --append-system-prompt TEXT|FILE adds to it\n"
-          "           (repeat it), as ~/.pic/SYSTEM.md and APPEND_SYSTEM.md do, and the trusted workspace's .pic/ ones\n"
-          "       pic [options] [tui [-c | --session ID]]   the terminal interface (plain pic in a terminal);\n"
-          "           -c continues the latest conversation (the first in pic sessions), --session that one\n"
-          "       pic [options] chat [-c | --session ID]   a plain line prompt for one conversation\n"
-          "       pic [options] --mode rpc [-c | --continue | --session ID]   Pi's RPC mode: Pi's JSONL commands on stdin\n"
-          "           (prompt, steer, follow_up, abort, compact, bash, fork, get_state and the rest), responses and Pi's\n"
-          "           events on stdout; the journal is held only while a command, request, compaction or bash runs\n"
-          "       pic [options] settings [KEY [VALUE] | --unset KEY]   settings kept in ~/.pic/pic.sqlite\n"
-          "           cacheRetention: short (default), long (1 hour; OpenAI 24h) or none, as Pi's (PI_CACHE_RETENTION=long too)\n"
-          "           toolExecution: parallel (default: a reply's tool calls run at once) or sequential, as Pi's\n"
-          "       pic projects   the projects kept in ~/.pic/pic.sqlite: name, kind, state, remote\n"
-          "       pic login PROVIDER   store PROVIDER's API key (typed with echo off, or piped on stdin) in ~/.pic/pic.sqlite,\n"
-          "           sealed with ChaCha20-Poly1305 under a key from a passphrase (asked once per process, when a stored key\n"
-          "           is needed); PROVIDER's variable (ANTHROPIC_API_KEY and the like) still wins when set\n"
-          "       pic logout PROVIDER   remove the stored key\n"
-          "       pic keys   the stored keys' names and dates, never values\n"
-          "       pic [options] models [--json] [--all] [--refresh] | models --default NAME | models --thinking-default LEVEL\n"
-          "           models from Pi's catalog (and models.json) whose provider has a key; --all every one\n"
-          "       pic [options] sessions [--json] | log [--json] [ID] | name ID NAME | fork ID [--at ENTRY]\n"
-          "       pic [options] bash [--no-context] [-c | --session ID] COMMAND   run COMMAND in the workspace and journal it as\n"
-          "           Pi's bashExecution message (what \"!COMMAND\" does in the terminal): it reaches the model with the\n"
-          "           conversation's next request, unless --no-context (\"!!\"); exits with the command's status; with --json,\n"
-          "           bash_execution_update events and Pi's bash response (output, exitCode, cancelled, truncated, conversation)\n"
-          "       pic [options] tree --json [ID]   the requests of ID's conversation tree, branches included\n",
-          out);
-    /* Two literals: one would pass the length C11 compilers must accept. */
-    fputs("       pic [options] fork ID --at ENTRY --summarize [--instructions TEXT] [--script FILE | --api-url URL]\n"
-          "           Pi's /tree with a summary: a new conversation from ENTRY with a summary of what ID leaves behind\n"
-          "       pic [options] export --html ID [PATH | -]   a conversation as one self-contained HTML page (default -)\n"
-          "       pic [options] import PATH | -   a Pi v3 session JSONL as a new conversation (the text of its messages)\n"
-          "       pic [options] import --claude PATH [--until UUID] [--workspace DIR] [--count]   a Claude Code transcript as a new\n"
-          "           conversation in its cwd's workspace (or DIR), its main thread before the record UUID; prints its id,\n"
-          "           counts, pic's estimate of the next request's context and the transcript's own at the cut; --count\n"
-          "           also counts pic's first request on it (system prompt, tools, messages) by the provider's counter\n"
-          "       pic [options] trust [yes | no] | scoped-models [--clear | --set PATTERN...] | bug [--list | TEXT]\n"
-          "           the workspace's trust, the models Ctrl+P cycles, a bug report kept in ~/.pic/pic.sqlite (sent nowhere)\n"
-          "       pic [options] prompts [--json]   the prompt templates (~/.pic/prompts, and the trusted workspace's .pic/prompts):\n"
-          "           /NAME ARGS in a message sends the template with $1, $@, ${@:2} and the like filled in\n"
-          "       pic [options] skills [--json]   the skills (~/.pic/skills, and the trusted workspace's .pic/skills; symlinks followed):\n"
-          "           listed in the system prompt; /skill:NAME ARGS in a message sends the skill's instructions and ARGS\n"
-          ,
-          out);
-    fputs("       pic ps [--all] [--json] | ps --kill ID|--all   the processes pic started that are still running (hooks,\n"
-          "           bash and \"!\" commands, the terminal's request children); --all adds recent finished ones; --kill\n"
-          "           stops one (or all) by process group. Processes a hook script starts on its own are not tracked.\n",
-          out);
-    fputs("       pic [options] hooks   the command hooks of ~/.pic/hooks.json (and the trusted workspace's .pic/hooks.json),\n"
-          "           Claude Code's shape and events (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PreCompact,\n"
-          "           Stop, SessionEnd); pic dump lists their runs. hooks end REASON: SessionEnd for what PIC_HOOK_OWNER began\n"
-          "       pic [options] compact [ID [INSTRUCTIONS]]   summarize the conversation before its next request\n"
-          "       pic [options] compact --now [ID [INSTRUCTIONS]]   summarize it now (Pi's /compact)\n"
-          "       pic [options] export [--since ENTRY]   finished entries as JSON lines\n"
-          "       pic [options] export --pi [DIR | -]   conversations as Pi session lines: rows in ~/.pic/pic.sqlite\n"
-          "           (for ctx; ask, chat and the terminal write them after each request unless PIC_PI_EXPORT=0),\n"
-          "           and ~/.pic/sessions files only with piSessionFiles=1; DIR writes files there, - to stdout\n"
-          "       pic [options] submit KEY TEXT [--session ID] | cancel KEY\n"
-          "       pic [options] run --script FILE\n"
-          "       pic [options] run [--session ID] [--provider anthropic] [--api-url URL]   finish unfinished requests, each\n"
-          "           with the model and thinking level it was admitted with; --session: only that conversation's\n"
-          "       pic [options] dump | check | result CALL_ID\n"
-          "       pic [options] usage --by-trial [--json]   requests, tokens (cache reads and writes too) and cost by trial\n"
-          "       pic [options] prune [--dry-run]   drop the bytes of images no request sends any more (compacted\n"
-          "           away) or older than imageRetentionDays (setting, default 30, 0 never); also at open, hourly\n"
-          "options: --workspace DIR  --db PATH  --model MODEL  --exec-timeout SECONDS (bash default, 600)\n"
-          "         --tools, -t LIST (comma list of read, bash, edit, write, grep, find, ls: only these; * patterns; or only\n"
-          "           +name/-name entries to change the default four)  --exclude-tools, -xt LIST  --no-tools, -nt\n"
-          "           --no-builtin-tools, -nbt  (setting defaultTools: a comma list, same entries; default read,bash,edit,write)\n"
-          "         --tui-mode MODE (the terminal interface: fullscreen, the default, or regular; setting tuiMode)\n"
-          "         --theme NAME (the colour theme for this run: dark, light, a file in ~/.pic/themes, or light/dark; setting theme)\n"
-          "         --thinking LEVEL (off, minimal, low, medium, high, xhigh, max; the model's supported ones;\n"
-          "           default: settings thinkingLevel:MODEL / defaultThinkingLevel, else medium)\n"
-          "         --json (events on stdout, as Pi's JSON mode)  --stream (stream the reply even when piped)\n"
-          "         --context-window TOKENS (compact past this minus 16384; default: the model's, 0 never)\n"
-          "         --lapse on|off (PIC_LAPSE; setting lapseCompaction, default off): compact before a request when the\n"
-          "           conversation has been idle past the prompt cache's lifetime and its context is above the floor\n"
-          "         --lapse-seconds N (PIC_LAPSE_SECONDS; setting lapseSeconds; default the cache's: 300, 3600 with\n"
-          "           cacheRetention long, OpenAI 86400)  --lapse-floor TOKENS (PIC_LAPSE_FLOOR; lapseFloorTokens; 20000)\n"
-          "         --trial LABEL (PIC_TRIAL): a benchmark arm (1-64 printable bytes) kept on each request admitted\n"
-          "         --max-requests N (PIC_MAX_REQUESTS): a request stops cleanly (request_cap) before its (N+1)th\n"
-          "           reply request, retries not counted; pic ask -c continues it\n"
-          "         --commands (with --json, for ask and run: Pi's RPC command lines on stdin steer the running\n"
-          "           request: steer, follow_up, clear_queue, abort, set_steering_mode, set_follow_up_mode;\n"
-          "           each is journaled as it arrives. While a request runs its process owns the journal, so\n"
-          "           this is the only way to steer it: there is no separate steer command)\n",
+    fputs("usage: pic [options] [COMMAND]\n"
+          "\n"
+          "  pic                        the terminal interface in the current directory (tui)\n"
+          "  pic tui [-c | --session ID]   continue the latest conversation, or that one\n"
+          "  pic ask [-c] TEXT          run TEXT and print the answer\n"
+          "  pic -p TEXT [@FILE]...     Pi's print mode: one prompt, the answer on stdout\n"
+          "  pic chat                   a plain line prompt\n"
+          "  pic --mode rpc             Pi's RPC mode: JSONL commands on stdin\n"
+          "  pic bash COMMAND           run and journal a command, as ! does in the terminal\n"
+          "\n"
+          "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
+          "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
+          "  pic models [--all] | models --default NAME | scoped-models --set PATTERN...\n"
+          "  pic login PROVIDER | logout PROVIDER | keys\n"
+          "  pic settings [KEY [VALUE] | --unset KEY] | trust [yes | no]\n"
+          "  pic prompts | skills | hooks | ps [--all] | usage --by-trial | prune | bug TEXT\n"
+          "  pic help [TOPIC]           the manual and reference: pic help lists the topics\n"
+          "\n"
+          "options:\n"
+          "  --model MODEL              provider/id, e.g. anthropic/claude-opus-5-5\n"
+          "  --thinking LEVEL           off, minimal, low, medium, high, xhigh, max\n"
+          "  --workspace DIR            the workspace (default: the current directory)\n"
+          "  --json                     Pi's JSON events on stdout\n"
+          "  --system-prompt TEXT|FILE  replace the system prompt (--append-system-prompt adds)\n"
+          "  --tools LIST               only these tools, or +name/-name to change the default\n"
+          "\n"
+          "Every command and flag: pic help cli. Settings: pic help settings. Keys: pic help keys.\n",
           out);
 }
 
@@ -1325,7 +1260,7 @@ static int attach_files(const char *workspace, char **text, size_t *len, size_t 
 /* pic -p: stdin, the @files and the first message make one prompt, joined as
  * Pi's buildInitialMessage joins them (no separator); each further message
  * continues the conversation. Nothing to send is not an error, as in Pi. */
-static int print_command(pic_store *s, const char *workspace, const char *model, int exec_seconds) {
+static int print_command(pic_store *s, const char *workspace, const char *model, int exec_seconds, const char *session) {
     pic_image images[256];
     char *bytes[256], *text = NULL, *stdin_text = commands ? NULL : read_piped_stdin();
     size_t len = 0, cap = 0, nimages = 0, first = 0;
@@ -1344,7 +1279,7 @@ static int print_command(pic_store *s, const char *workspace, const char *model,
         rc = grow_text(&text, &len, &cap, print_messages[0], strlen(print_messages[0]));
     }
     if (rc == 0 && text) {
-        rc = ask(s, workspace, model, NULL, exec_seconds, NULL, text, images, nimages);
+        rc = ask(s, workspace, model, NULL, exec_seconds, session, text, images, nimages);
     }
     for (size_t k = first; rc == 0 && k < print_nmessages; k++) {
         rc = ask(s, workspace, model, NULL, exec_seconds, "latest", print_messages[k], NULL, 0);
@@ -1728,6 +1663,9 @@ int main(int argc, char **argv) {
         (void)unsetenv("PIC_HOOK_OWNER");
     }
     pic_cred_adopt(); /* the master key a parent pic handed over, before anything can spawn */
+    if (argc > 1 && strcmp(argv[1], "help") == 0) { /* the manual, compiled in */
+        return pic_help_command(argc - 2, argv + 2);
+    }
     for (int h = 1; h < argc; h++) { /* --help anywhere among the options */
         if (strcmp(argv[h], "--help") == 0 || strcmp(argv[h], "-h") == 0) {
             print_usage(stdout);
@@ -1748,13 +1686,21 @@ int main(int argc, char **argv) {
         }
         i++;
     }
-    while (i < argc && (strcmp(argv[i], "-p") == 0 || strncmp(argv[i], "--", 2) == 0 || tool_option(argv[i]) || tool_switch(argv[i])) &&
-           (i + 1 < argc || strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--print") == 0 || strcmp(argv[i], "--") == 0 ||
+    while (i < argc && (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "-c") == 0 || strncmp(argv[i], "--", 2) == 0 || tool_option(argv[i]) || tool_switch(argv[i])) &&
+           (i + 1 < argc || strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--print") == 0 || strcmp(argv[i], "-c") == 0 ||
+            strcmp(argv[i], "--continue") == 0 || strcmp(argv[i], "--") == 0 ||
             tool_switch(argv[i]))) {
         if (strcmp(argv[i], "--") == 0) { /* what follows is messages and files, whatever it looks like */
             i++;
             dashdash = 1;
             break;
+        }
+        if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--continue") == 0) { /* Pi: the latest session */
+            if (!rpc_session) {
+                rpc_session = "latest";
+            }
+            i++;
+            continue;
         }
         if (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--print") == 0) { /* Pi: a message may follow */
             print_mode = 1;
@@ -1886,7 +1832,7 @@ int main(int argc, char **argv) {
         }
         json_events = 1;
     } else if (rpc_session) {
-        fputs("pic: --session before a command is for --mode rpc (ask --session ID continues one)\n", stderr);
+        fputs("pic: --session and -c before a command are for -p and --mode rpc (ask --session ID continues one)\n", stderr);
         return usage();
     } else if (i < argc && argv[i][0] == '-') {
         fprintf(stderr, "pic: unknown option %s\n", argv[i]);
@@ -2094,7 +2040,7 @@ int main(int argc, char **argv) {
         pic_proc_scope(ws, NULL);
     }
     if (print_mode) {
-        rc = print_command(&s, workspace, model, exec_seconds);
+        rc = print_command(&s, workspace, model, exec_seconds, rpc_session);
         if (rc == 125) { /* the message is out already */
             pic_close(&s);
             return 1;

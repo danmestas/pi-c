@@ -27,7 +27,7 @@ Typed in the terminal interface's editor. `/` opens the command menu: Tab comple
 | `/login` | [PROVIDER] | store a provider's API key, sealed (default: the model's provider) |
 | `/logout` | [PROVIDER] | remove a stored API key |
 | `/hotkeys` | | show keyboard shortcuts |
-| `/help` | | the keyboard shortcuts, then this list |
+| `/help` | [TOPIC] | the keyboard shortcuts and this list, or a topic of the manual (`pic help` lists them) |
 | `/quit` | | quit pic |
 | `/exit` | | the same as `/quit` |
 | `/skill:NAME` | [ARGS] | send the skill's instructions and ARGS (see `pic skills`) |

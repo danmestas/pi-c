@@ -80,7 +80,7 @@ prepare() {
     mkdir "$run/snapshot" "$run/control"
     # Generated sources are not committed; build them so the snapshot has them.
     if [ "$mode" = pic ]; then
-        make -s -C "$ROOT" src/changelog.inc >&2 || fail 'cannot generate src/changelog.inc'
+        make -s -C "$ROOT" src/changelog.inc src/manual.inc >&2 || fail 'cannot generate src/changelog.inc and src/manual.inc'
     fi
     repo_sources | while IFS= read -r path; do
         [ -f "$ROOT/$path" ] && [ ! -L "$ROOT/$path" ] || fail "invalid source: $path"

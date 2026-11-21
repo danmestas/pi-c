@@ -28,6 +28,7 @@
 
 #include "compact.h"
 #include "cred.h"
+#include "help.h"
 #include "hooks.h"
 #include "input.h"
 #include "models.h"
@@ -3760,6 +3761,7 @@ static const struct {
     {"login", "[PROVIDER]", "store a provider's API key, sealed (default: the model's provider)"},
     {"logout", "[PROVIDER]", "remove a stored API key"},
     {"hotkeys", "", "show keyboard shortcuts"},
+    {"help", "[TOPIC]", "keys and commands, or a topic of the manual (pic help)"},
     {"quit", "", "quit pic"},
 };
 #define NCOMMANDS (sizeof commands / sizeof commands[0])
@@ -4240,6 +4242,37 @@ static void in_workspace(const app *a, const char *p, char *out, size_t cap) {
     }
 }
 
+/* /help TOPIC: the manual's topic as markdown between two rules, as
+ * /changelog shows its text; keys adds the bindings in effect. */
+static void help_topic(app *a, const char *name) {
+    char *md = pic_help_text(name);
+    tui_lines l = {NULL, 0, 0};
+    tui_md_opts o;
+    size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
+    if (!md) {
+        text t = {NULL, 0, 0};
+        for (size_t i = 0; i < pic_help_count(); i++) {
+            (void)text_add(&t, i ? ", " : "", i ? 2 : 0);
+            (void)text_add(&t, pic_help_name(i), strlen(pic_help_name(i)));
+        }
+        notice(a, RED, "no help topic %s; the topics: %s", name, t.buf ? t.buf : "");
+        free(t.buf);
+        return;
+    }
+    (void)tui_lines_add(&l, "", 0);
+    (void)tui_border_line(NULL, NULL, cols, &l);
+    md_opts(a, &o);
+    (void)tui_markdown(md, strlen(md), cols, &o, &l);
+    (void)tui_border_line(NULL, NULL, cols, &l);
+    commit_lines(a, &l);
+    free(md);
+    if (strcmp(name, "keys") == 0) {
+        char *keys = a->km ? tui_keymap_hotkeys(a->km) : NULL;
+        notice(a, DIM, "In effect now:\n%s%s", keys ? keys : "", hotkeys_extra);
+        free(keys);
+    }
+}
+
 static void command(app *a, char *line) {
     char *arg = line + strcspn(line, " \t");
     char *out = NULL;
@@ -4249,6 +4282,8 @@ static void command(app *a, char *line) {
     }
     if (strcmp(line, "/quit") == 0 || strcmp(line, "/exit") == 0) {
         a->quit = 1;
+    } else if (strcmp(line, "/help") == 0 && *arg) {
+        help_topic(a, arg);
     } else if (strcmp(line, "/help") == 0 || strcmp(line, "/hotkeys") == 0) {
         {
             char *keys = a->km ? tui_keymap_hotkeys(a->km) : NULL;
@@ -4262,9 +4297,12 @@ static void command(app *a, char *line) {
                 (void)snprintf(row, sizeof row, "/%-13s %-18s %s\n", commands[i].name, commands[i].hint, commands[i].what);
                 (void)text_add(&t, row, strlen(row));
             }
-            if (t.buf) {
-                notice(a, DIM, "%s", t.buf);
+            (void)text_add(&t, "/help TOPIC shows a topic of the manual:", 40);
+            for (size_t i = 0; i < pic_help_count(); i++) {
+                (void)text_add(&t, " ", 1);
+                (void)text_add(&t, pic_help_name(i), strlen(pic_help_name(i)));
             }
+            notice(a, DIM, "%s", t.buf ? t.buf : "");
             free(t.buf);
         }
     } else if (strcmp(line, "/new") == 0) {

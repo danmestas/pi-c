@@ -15,12 +15,11 @@ SessionEnd, with Claude Code's input on stdin plus `"harness":"pic"`. [The hook 
 reference](../reference/hook-events.md) says when each fires. `session_id` is the conversation's id,
 the same id its Pi session header carries. `transcript_path` is `~/.pic/pic.sqlite`, not the
 journal, which pic keeps locked while it runs. Before every hook runs, the conversation's Pi lines
-in that file's `picu_pi_session_line` table are committed through its latest entry, even
-mid-request. The file is never locked while a hook runs, so a hook can read the conversation there.
-`Edit` also matches as `MultiEdit`. A hook runs with pic's whole environment, API keys included,
-plus `PIC_HOOK=1`. Only configure commands you trust. A matcher accepts pic's tool names and Claude
-Code's (`Bash`, `Read`, `Edit`, `Write`, `Grep`, `Glob`, `LS`), and `tool_input` carries `file_path`
-as well as `path`.
+in that file are committed through its latest entry, even mid-request. The file is never locked
+while a hook runs, so a hook can read the conversation there. `Edit` also matches as `MultiEdit`. A
+hook runs with pic's whole environment, API keys included, plus `PIC_HOOK=1`. Only configure
+commands you trust. A matcher accepts pic's tool names and Claude Code's (`Bash`, `Read`, `Edit`,
+`Write`, `Grep`, `Glob`, `LS`), and `tool_input` carries `file_path` as well as `path`.
 
 ## What pic does with the output
 

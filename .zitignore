@@ -14,3 +14,5 @@ oom-*
 .pic/
 src/changelog.inc
 src/changelog.inc.tmp
+src/manual.inc
+src/manual.inc.tmp
