@@ -151,6 +151,65 @@ static char *resolve(const char *workspace, const char *path) {
     return format("%s/%s", workspace, path);
 }
 
+/* An absolute path with "." and ".." segments and repeated slashes taken out,
+ * as Node's path.resolve does, in place. */
+static void normalize(char *p) {
+    size_t o = 0;
+    for (size_t i = 0; p[i];) {
+        size_t n = 0;
+        while (p[i] == '/') {
+            i++;
+        }
+        while (p[i + n] && p[i + n] != '/') {
+            n++;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (n == 2 && p[i] == '.' && p[i + 1] == '.') {
+            while (o > 0 && p[--o] != '/') {
+            }
+        } else if (!(n == 1 && p[i] == '.')) {
+            p[o++] = '/';
+            memmove(p + o, p + i, n);
+            o += n;
+        }
+        i += n;
+    }
+    if (o == 0) {
+        p[o++] = '/';
+    }
+    p[o] = '\0';
+}
+
+/* The file PATH names, by Pi's rules, as one key for every spelling of it
+ * (Pi's file-mutation-queue key): its real path, or, for a file not there
+ * yet, its folder's real path and its name; else the normalized path. */
+char *pic_tool_path_key(const char *workspace, const char *path) {
+    char *resolved = resolve(workspace, path), *real, *slash;
+    if (!resolved) {
+        return NULL;
+    }
+    normalize(resolved);
+    if ((real = realpath(resolved, NULL))) {
+        free(resolved);
+        return real;
+    }
+    slash = strrchr(resolved, '/');
+    if (slash && slash != resolved) {
+        *slash = '\0';
+        real = realpath(resolved, NULL);
+        *slash = '/';
+        if (real) {
+            char *key = format("%s%s", strcmp(real, "/") == 0 ? "" : real, slash);
+            free(real);
+            free(resolved);
+            return key;
+        }
+    }
+    return resolved;
+}
+
 static void sync_dir_of(const char *path) {
     char *dir = format("%s", path), *slash;
     int fd;
@@ -861,6 +920,7 @@ static void send_partial(int report_fd, tail_buf *t) {
 static const pic_proc_sink *proc_sink;
 
 void pic_proc_sink_set(const pic_proc_sink *sink) { proc_sink = sink; }
+const pic_proc_sink *pic_proc_sink_get(void) { return proc_sink; }
 
 static long long proc_started(const char *kind, const char *command, pid_t pid) {
     return proc_sink ? proc_sink->start(kind, command, (long)pid, (long)pid) : -1;

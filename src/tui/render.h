@@ -28,6 +28,12 @@ int tui_render_draw(tui_render *r, const char *const *lines, size_t n, int crow,
  * as last drawn below them. */
 int tui_render_commit(tui_render *r, const char *const *lines, size_t n);
 
+/* Replaces every committed line with lines[0..n): Pi draws the whole
+ * transcript again when what is above the live area changes (Ctrl+O,
+ * Ctrl+T). Fullscreen: the next draw shows them. Regular: the screen and its
+ * scrollback are cleared and the lines written again, and the next draw
+ * starts the live area below them. 0 or -1. */
+int tui_render_replace(tui_render *r, const char *const *lines, size_t n);
 /* After a resize: the next draw rewrites the whole live area. The old live
  * area is cleared from its first row down (reflow may leave stray lines
  * above it in the history; they are not chased). */

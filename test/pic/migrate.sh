@@ -181,6 +181,7 @@ sqlite3 "$DB" "SELECT sql FROM sqlite_master WHERE name = 'pic_entry'" | grep -q
 sqlite3 "$DB" "SELECT sql FROM sqlite_master WHERE name = 'pic_generation'" | grep -q "'branch_summary'" ||
     fail "v12: no branch_summary purpose"
 sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name = 'pic_entry_link'" | grep -q 1 || fail "v12: link trigger lost"
+sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name = 'pic_entry_effect'" | grep -q 1 || fail "v12: pic_entry rebuilt without its index"
 pic submit job-12 'after the migration' > /dev/null
 pic run --script "$T/script" > /dev/null
 pic check > /dev/null || fail "v12: journal broken after new work"
@@ -209,3 +210,20 @@ for from in 13 14 14-no-index; do
         fail "v$from: no pic_entry_effect index"
 done
 printf 'PASS: schema-13 and schema-14 journals migrate to admitted models and the effect index\n'
+
+# A version-13 journal (no index of tool results by call): migrated to 15
+# with pic_entry_effect, which settling a call and pic check search by.
+DB="$T/v13-index.sqlite"
+sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
+pic check > /dev/null || fail "v13: setup"
+sqlite3 "$DB" "DROP INDEX pic_entry_effect; UPDATE pic_meta SET value='13' WHERE key='schema_version'"
+pic check > /dev/null || fail "v13: migrated journal fails pic check"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 15 ] || fail "v13: version not 15"
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'pic_entry_effect' AND tbl_name = 'pic_entry'")" = 1 ] ||
+    fail "v13: no pic_entry_effect index"
+sqlite3 "$DB" "EXPLAIN QUERY PLAN SELECT 1 FROM pic_entry WHERE effect_id = 1 AND kind = 'tool_result'" | grep -q pic_entry_effect ||
+    fail "v13: results by call not searched by the index"
+pic submit job-13 'after the migration' > /dev/null
+pic run --script "$T/script" > /dev/null
+pic check > /dev/null || fail "v13: journal broken after new work"
+printf 'PASS: a schema-13 journal gets the index of tool results by call\n'

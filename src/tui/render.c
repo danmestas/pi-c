@@ -299,6 +299,35 @@ int tui_render_commit(tui_render *r, const char *const *lines, size_t n)
     return out_flush(r);
 }
 
+int tui_render_replace(tui_render *r, const char *const *lines, size_t n)
+{
+    tui_lines_clear(&r->hist);
+    for (size_t i = 0; i < n; i++)
+        if (tui_lines_add(&r->hist, lines[i], strlen(lines[i])) != 0)
+            return -1;
+    tui_lines_clear(&r->view);
+    r->view_cols = 0;
+    r->view_from = 0;
+    r->sel.on = 0;
+    r->selecting = 0;
+    r->sr.valid = 0; /* an open search finds its matches again */
+    if (r->full)
+        return 0; /* the next draw lays them out */
+    out_str(r, SYNC_ON);
+    out_str(r, CURSOR_HIDE);
+    out_str(r, "\x1b[2J\x1b[H\x1b[3J"); /* Pi's full redraw: screen, home, scrollback */
+    for (size_t i = 0; i < n; i++) {
+        out_str(r, lines[i]);
+        out_str(r, "\r\n");
+    }
+    free_prev(r);
+    r->at_row = 0;
+    r->crow = -1;
+    r->invalid = 0;
+    out_str(r, CURSOR_SHOW SYNC_OFF);
+    return out_flush(r);
+}
+
 void tui_render_invalidate(tui_render *r)
 {
     r->invalid = 1;
@@ -324,7 +353,10 @@ int tui_render_finish(tui_render *r)
 
 /* ---- fullscreen ---------------------------------------------------------- */
 
-#define ROW_END "\x1b[0m\x1b[K"
+/* A row is cleared before it is written, as Pi does (\x1b[2K): an erase after
+ * it would take the last column of a full-width row, where the cursor stays. */
+#define ROW_START "\x1b[2K"
+#define ROW_END "\x1b[0m"
 /* Pi's scrollbar: a dim track, a lighter thumb (ScrollView's default styles). */
 /* Pi's scrollToEndIndicator, on its selected-row background. */
 /* The jump hint names the key bound to scrolling to the end (tui_render_jump_key). */
@@ -655,6 +687,7 @@ static int paint(tui_render *r)
         char pos[32];
         (void)snprintf(pos, sizeof pos, "\x1b[%zu;1H", y + 1);
         out_str(r, pos);
+        out_str(r, ROW_START);
         out_str(r, next[y]);
         out_str(r, ROW_END);
     }

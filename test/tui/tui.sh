@@ -42,7 +42,6 @@ expect Hello, "world"
 expect ↑25 ↓12
 send write it\r
 expect ✓ write t.txt
-expect Successfully wrote to t.txt
 expect >
 send /name main\r
 expect named main
@@ -157,12 +156,16 @@ expect high
 send \e[B
 wait 100
 send \r
-expect Pi session files           on
+expect Pi session files           true
 send \e[B
 wait 100
 send \r
-expect Hide thinking              on
+expect Hide thinking              true
 send \e[B\e[B\e[B\e[B\e[B\e[B
+wait 100
+send \r
+expect Tool execution             sequential
+send \e[B
 wait 100
 send \r
 expect Auto-compact               false
@@ -173,11 +176,13 @@ EOF
 [ "$(pic settings defaultThinkingLevel)" = high ] || fail "settings: thinking level not saved"
 [ "$(pic settings compaction)" = '{"enabled":false}' ] || fail "settings: Auto-compact not saved: $(pic settings compaction)"
 pic settings --unset compaction
+[ "$(pic settings toolExecution)" = sequential ] || fail "settings: toolExecution not saved"
+pic settings --unset toolExecution
 [ "$(pic settings piSessionFiles)" = 1 ] || fail "settings: piSessionFiles not saved"
 [ "$(pic settings hideThinking)" = true ] || fail "settings: hideThinking not saved"
 pic settings --unset piSessionFiles
 pic settings --unset hideThinking
-printf 'PASS: /settings changes the default thinking level, toggles and Auto-compact, stored in the user database\n'
+printf 'PASS: /settings changes the default thinking level, toggles, Tool execution and Auto-compact, stored in the user database\n'
 
 # /thinking and Shift+Tab: the session's level, only the model's levels.
 drive thinking --model fake/r <<'EOF'
@@ -1144,6 +1149,7 @@ expect Fullscreen exit output     transcript
 expect Fullscreen scrollbar       auto
 expect Fullscreen copy on select  true
 expect Fullscreen wheel scrolling auto
+expect Tool execution             parallel
 send \e[B\e[B\e[B\e[B
 wait 200
 send \r
@@ -1278,12 +1284,20 @@ drive7 changelog <<'EOF2'
 expect pic fake/m
 send /changelog\r
 expect What's New
-expect ## 2026-11-20
+wait 300
 send \x04\x04
 EOF2
+# Pi's order: oldest first, the newest last, next to the editor; rendered as
+# markdown (no "## " or backticks left)
 newest=$(grep -m1 '^## ' "$(dirname "$0")/../../CHANGELOG.md" | sed 's/^## //')
-perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/changelog.tx" | grep -qF "## $newest" || fail "changelog: the newest entry ($newest) is not shown"
-printf 'PASS: /changelog shows the newest entries\n'
+oldest=$(grep '^## ' "$(dirname "$0")/../../CHANGELOG.md" | tail -1 | sed 's/^## //')
+perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/changelog.tx" > "$T/changelog.txt"
+n=$(grep -n "$newest" "$T/changelog.txt" | tail -1 | cut -d: -f1)
+o=$(grep -n "$oldest" "$T/changelog.txt" | tail -1 | cut -d: -f1)
+[ -n "$n" ] && [ -n "$o" ] && [ "$o" -lt "$n" ] || fail "changelog: the newest entry ($newest, line $n) is not after the oldest ($oldest, line $o)"
+grep -q '^## ' "$T/changelog.txt" && fail "changelog: raw markdown headings"
+grep -q '`/fork`' "$T/changelog.txt" && fail "changelog: raw backticks"
+printf 'PASS: /changelog shows the entries as Pi does, newest last, as markdown\n'
 
 (
     n=0
@@ -1316,16 +1330,14 @@ wait "$rpid" 2>/dev/null || :
 perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/reload.tx" | grep -c 'A freshly reloaded skill' | grep -qx 1 || fail "reload: the new skill showed before /reload"
 printf 'PASS: /reload picks up a new skill\n'
 
-# ---- a crash mid-request (field test #3) ---------------------------------
-# kill -9 takes the interface and its request child; pic tui -c then offers
-# the unfinished request: Enter resumes it with the model and thinking level
-# it was admitted with (not the one the interface starts with), Esc drops it
-# (journaled as a cancel; the prompt stays in the context, as Pi's does).
+# ---- field-test regressions ------------------------------------------------
 mkdir -p "$T/log8" "$T/ws8"
-# 1 hang (killed), 2 text (resumed), 3 hang (killed), 4 text (after the drop),
-# 5 hang (Esc), 6 text (forked after), 7 text
-"$SERVER" "$T/port8" "$T/log8" 300 "hang:$S/text.sse:200" "sse:$S/text.sse" "hang:$S/text.sse:200" "sse:$S/text.sse" \
-    "hang:$S/text.sse:200" "sse:$S/text.sse" "sse:$S/text.sse" &
+# 1 a line exactly 120 columns wide; 2-3 a long bash output, then text; 4
+# thinking; 5-6 bash again; 7 thinking then a long answer, slowly; 8 thinking,
+# then nothing; 9-10 thinking, a tool call, then text (to resume)
+"$SERVER" "$T/port8" "$T/log8" 300 "sse:$V/wide.sse" "sse:$V/bash.sse" "sse:$V/done.sse" "sse:$V/thinking_text.sse" \
+    "sse:$V/bash.sse" "sse:$V/done.sse" "slow:$V/thinking_long.sse:15" "hang:$V/thinking_long.sse:902" \
+    "sse:$S/thinking_tool.sse" "sse:$S/text.sse" &
 spid8=$!
 trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$spid6" "$spid8" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
 i=0
@@ -1333,26 +1345,236 @@ while [ ! -s "$T/port8" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 8";
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"r","contextWindow":200000,"reasoning":true}]}}}' \
     "$(cat "$T/port8")" > "$T/models8.json"
 export PIC_MODELS_FILE="$T/models8.json"
-drive8() { # NAME [pic args]: the eighth journal and workspace
+SCREEN="$(dirname "$0")/screen.pl"
+drive8() { # NAME COLS [pic args]: the eighth journal, fullscreen unless told otherwise
     name=$1
-    shift
-    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --tui-mode regular --db "$T/j8" --workspace "$T/ws8" --model fake/m "$@" ||
+    cols=$2
+    shift 2
+    "$DRIVE" "$T/$name.tx" "$cols" 30 "$PIC" --db "$T/j8" --workspace "$T/ws8" --model fake/m "$@" ||
         fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
 }
-orphans8() { # the request child outlives a killed interface (its own session): kill it too
-    pkill -9 -f -- "--db $T/j8 " 2>/dev/null || :
-    i=0
-    while pgrep -f -- "--db $T/j8 " > /dev/null 2>&1; do i=$((i + 1)); [ "$i" -lt 200 ] || fail "orphan request child"; sleep 0.05; done
+
+# Fullscreen draws a line as wide as the terminal whole: its last character,
+# and the footer's, are not erased.
+drive8 fullwidth 120 <<'EOF2'
+expect pic fake/m
+send hi\r
+expect next line
+wait 300
+send \x04\x04
+expect pic: conversation
+EOF2
+perl "$SCREEN" --alt 120 30 < "$T/fullwidth.tx" > "$T/fullwidth.scr"
+grep -q 'word lastZ$' "$T/fullwidth.scr" || fail "fullwidth: the last column was lost: $(grep 'word last' "$T/fullwidth.scr")"
+grep -q ' fake/m$' "$T/fullwidth.scr" || fail "fullwidth: the footer lost its last column: $(tail -1 "$T/fullwidth.scr")"
+printf 'PASS: fullscreen keeps the last column of a full-width line and of the footer\n'
+
+# /hotkeys lists every group, not the first kilobyte of them.
+drive8 hotkeys 120 --tui-mode regular <<'EOF2'
+expect pic fake/m
+send /hotkeys\r
+expect Other:
+expect Ctrl+F searches it
+expect Rebind any action
+send \x04\x04
+EOF2
+printf 'PASS: /hotkeys shows every group\n'
+
+# Ctrl+O draws the tool blocks already shown again, expanded (Pi re-renders
+# them all), and Ctrl+T the thinking blocks, hidden.
+drive8 ctrlo 80 <<'EOF2'
+expect pic fake/m
+send list\r
+expect 7 earlier lines, ctrl+o to expand
+expect All done.
+wait 300
+send \x0f
+expect tools expanded
+wait 300
+send \x04\x04
+expect pic: conversation
+EOF2
+perl "$SCREEN" --alt 80 30 < "$T/ctrlo.tx" > "$T/ctrlo.scr"
+grep -q '^  101$' "$T/ctrlo.scr" || fail "ctrl+o: the block shown was not expanded: $(cat "$T/ctrlo.scr")"
+grep -q 'ctrl+o to expand' "$T/ctrlo.scr" && fail "ctrl+o: a collapsed hint is still shown: $(cat "$T/ctrlo.scr")"
+# Pi's spacer: a blank line above each tool block
+grep -B1 '^✓ \$ seq 101 112' "$T/ctrlo.scr" | head -1 | grep -q '^$' || fail "ctrl+o: no blank line above the tool block: $(cat "$T/ctrlo.scr")"
+drive8 ctrlt 80 <<'EOF2'
+expect pic fake/m
+send ponder\r
+expect Done thinking.
+wait 300
+send \x14
+expect thinking blocks: hidden
+wait 300
+send \x04\x04
+expect pic: conversation
+EOF2
+"$PIC" --db "$T/j8" --workspace "$T/ws8" settings --unset hideThinking
+perl "$SCREEN" --alt 80 30 < "$T/ctrlt.tx" > "$T/ctrlt.scr"
+grep -q 'pondering the answer carefully' "$T/ctrlt.scr" && fail "ctrl+t: the thinking shown was not hidden: $(cat "$T/ctrlt.scr")"
+grep -q 'Thinking\.\.\.' "$T/ctrlt.scr" || fail "ctrl+t: no Thinking... label: $(cat "$T/ctrlt.scr")"
+printf 'PASS: fullscreen Ctrl+O and Ctrl+T draw the blocks already shown again\n'
+
+# Regular mode: Ctrl+O redraws the whole transcript (Pi's full redraw, with
+# the scrollback cleared).
+drive8 ctrlo-reg 80 --tui-mode regular <<'EOF2'
+expect pic fake/m
+send list\r
+expect 7 earlier lines, ctrl+o to expand
+expect All done.
+wait 300
+send \x0f
+expect tools expanded
+wait 300
+send \x04\x04
+expect pic: conversation
+EOF2
+grep -aqF "$(printf '\033[3J')" "$T/ctrlo-reg.tx" || fail "ctrl+o regular: the transcript was not redrawn"
+perl -0777 -ne 'print substr($_, rindex($_, "\e[3J"))' "$T/ctrlo-reg.tx" | perl "$SCREEN" 80 30 > "$T/ctrlo-reg.scr"
+grep -q '^  101$' "$T/ctrlo-reg.scr" || fail "ctrl+o regular: not expanded: $(cat "$T/ctrlo-reg.scr")"
+grep -q 'ctrl+o to expand' "$T/ctrlo-reg.scr" && fail "ctrl+o regular: still collapsed: $(cat "$T/ctrlo-reg.scr")"
+printf 'PASS: regular Ctrl+O redraws the transcript with the blocks expanded\n'
+
+# Thinking goes above the answer it precedes, also when the answer is long
+# enough to be committed while it streams.
+drive8 order 80 <<'EOF2'
+expect pic fake/m
+send think long\r
+expect Para 40
+wait 500
+send \x04\x04
+expect pic: conversation
+EOF2
+after_leave "$T/order.tx" > "$T/order.out"
+t=$(grep -n 'think one is about the plan' "$T/order.out" | head -1 | cut -d: -f1)
+p=$(grep -n 'Para 01' "$T/order.out" | head -1 | cut -d: -f1)
+[ -n "$t" ] && [ -n "$p" ] && [ "$t" -lt "$p" ] || fail "order: thinking (line $t) is not above the answer (line $p): $(cat "$T/order.out")"
+[ "$(grep -c 'think one is about the plan' "$T/order.out")" = 1 ] || fail "order: the thinking was committed twice"
+printf 'PASS: thinking is committed above a long streamed answer\n'
+
+# Thinking streams as a growing block, as Pi draws it, not one line at a time.
+drive8 ticker 80 <<'EOF2'
+expect pic fake/m
+send think more\r
+expect think three decides
+wait 500
+send \x03
+wait 100
+send \x03
+expect pic: conversation
+EOF2
+# the screen as the frame that first drew the last thought left it
+perl -0777 -ne '$i = index($_, "think three decides"); $j = index($_, "\e[?2026l", $i); print substr($_, 0, $j)' \
+    "$T/ticker.tx" | perl "$SCREEN" --alt 80 30 > "$T/ticker.scr"
+grep -q 'think one is about the plan' "$T/ticker.scr" && grep -q 'think three decides' "$T/ticker.scr" ||
+    fail "ticker: the thinking so far is not all shown: $(cat "$T/ticker.scr")"
+printf 'PASS: thinking streams as a growing block\n'
+
+# A continued conversation is drawn as it looked live: thinking, the tool
+# block with its mark and title, and the footer's totals from the journal.
+"$DRIVE" "$T/resume-src.tx" 80 30 "$PIC" --tui-mode regular --db "$T/j9" --workspace "$T/ws8" --model fake/r <<'EOF2' ||
+expect pic fake/r
+send write it\r
+expect Hello, "world"
+expect ↑55 ↓32
+wait 300
+send \x04\x04
+EOF2
+    fail "resume-src: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/resume-src.tx" | grep -v '^\s*$' | tail -8)"
+"$DRIVE" "$T/resume-full.tx" 80 30 "$PIC" --tui-mode regular --db "$T/j9" --workspace "$T/ws8" --model fake/r tui -c <<'EOF2' ||
+expect continuing
+expect ↑55 ↓32
+wait 300
+send \x04\x04
+EOF2
+    fail "resume-full: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/resume-full.tx" | grep -v '^\s*$' | tail -8)"
+perl "$SCREEN" 80 30 < "$T/resume-full.tx" > "$T/resume-full.scr"
+grep -q '^Write it\.$' "$T/resume-full.scr" && grep -q '^✓ write t.txt (1 line, 1B)$' "$T/resume-full.scr" &&
+    grep -q '^  x$' "$T/resume-full.scr" || fail "resume-full: $(cat "$T/resume-full.scr")"
+grep -q 'write: Successfully' "$T/resume-full.scr" && fail "resume-full: a tool shown as a one-liner"
+printf 'PASS: a continued conversation is drawn with its thinking, tool blocks and token totals\n'
+
+# /export with no path writes next to the workspace, as Pi writes into its
+# working directory, not into the directory pic was started from; the notice
+# names the file in full.
+mkdir -p "$T/elsewhere"
+(cd "$T/elsewhere" && drive8 export 250 --tui-mode regular tui -c <<'EOF2'
+expect continuing
+send /export\r
+expect as one self-contained web page
+send \x04\x04
+EOF2
+)
+ls "$T/ws8"/pic-session-*.html > /dev/null 2>&1 || fail "export: no page in the workspace"
+ls "$T/elsewhere"/pic-session-*.html > /dev/null 2>&1 && fail "export: the page went to the launch directory"
+perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/export.tx" | grep -q 'written to /.*ws8/pic-session-' || fail "export: the notice does not name the full path"
+printf 'PASS: /export with no path writes into the workspace and names the file in full\n'
+
+# A long workspace path gives way from the left in the header and the footer:
+# the header does not wrap, and the footer keeps the directory and the name.
+drive8 narrow 60 --tui-mode regular <<'EOF2'
+expect /help for all keys and commands
+expect ws8 • new conversation
+send \x04\x04
+EOF2
+printf 'PASS: long paths are shortened on the left in the header and footer\n'
+
+# /settings: Esc in the theme picker goes back one level, to the settings
+# list (Pi's nested menus); booleans read true or false, as Pi's do.
+drive8 themeesc 120 --tui-mode regular <<'EOF2'
+expect pic fake/m
+send /settings\r
+expect Hide thinking              false
+send \e[A
+wait 100
+send \r
+expect Theme  (up/down: preview
+send \e
+expect Settings  (up/down
+send \e
+wait 300
+send \x04\x04
+EOF2
+printf 'PASS: Esc in the theme picker returns to /settings; booleans read true/false\n'
+
+# ---- a crash mid-request (field test #3) ---------------------------------
+# kill -9 takes the interface and its request child; pic tui -c then offers
+# the unfinished request: Enter resumes it with the model and thinking level
+# it was admitted with (not the one the interface starts with), Esc drops it
+# (journaled as a cancel; the prompt stays in the context, as Pi's does).
+mkdir -p "$T/log9" "$T/ws9"
+# 1 hang (killed), 2 text (resumed), 3 hang (killed), 4 text (after the drop),
+# 5 hang (Esc), 6 text (forked after), 7 text
+"$SERVER" "$T/port9" "$T/log9" 300 "hang:$S/text.sse:200" "sse:$S/text.sse" "hang:$S/text.sse:200" "sse:$S/text.sse" \
+    "hang:$S/text.sse:200" "sse:$S/text.sse" "sse:$S/text.sse" &
+spid9=$!
+trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$spid6" "$spid8" "$spid9" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
+i=0
+while [ ! -s "$T/port9" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 9"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"r","contextWindow":200000,"reasoning":true}]}}}' \
+    "$(cat "$T/port9")" > "$T/models9.json"
+export PIC_MODELS_FILE="$T/models9.json"
+drive9() { # NAME [pic args]: the ninth journal and workspace
+    name=$1
+    shift
+    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --tui-mode regular --db "$T/j19" --workspace "$T/ws9" --model fake/m "$@" ||
+        fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
 }
-drive8 kill1 --model fake/r --thinking high <<'EOF2'
+orphans9() { # the request child outlives a killed interface (its own session): kill it too
+    pkill -9 -f -- "--db $T/j19 " 2>/dev/null || :
+    i=0
+    while pgrep -f -- "--db $T/j19 " > /dev/null 2>&1; do i=$((i + 1)); [ "$i" -lt 200 ] || fail "orphan request child"; sleep 0.05; done
+}
+drive9 kill1 --model fake/r --thinking high <<'EOF2'
 expect pic fake/r
 send first ask\r
 expect Working
-waitfile $T/log8/1.req
+waitfile $T/log9/1.req
 signal 9
 EOF2
-orphans8
-drive8 resume1 tui -c <<'EOF2'
+orphans9
+drive9 resume1 tui -c <<'EOF2'
 expect first ask
 expect the last request was interrupted: Enter to resume, Esc to drop it
 send \r
@@ -1361,21 +1583,22 @@ expect ↑25 ↓12
 send \x04\x04
 expect pic: conversation
 EOF2
-grep -q '"model":"r"' "$T/log8/2.req" || fail "tui resume: not the admitted model: $(grep -o '"model":"[^"]*"' "$T/log8/2.req")"
-[ "$(grep -o '"thinking":{[^}]*}' "$T/log8/1.req")" = "$(grep -o '"thinking":{[^}]*}' "$T/log8/2.req")" ] ||
+grep -q '"model":"r"' "$T/log9/2.req" || fail "tui resume: not the admitted model: $(grep -o '"model":"[^"]*"' "$T/log9/2.req")"
+[ "$(grep -o '"thinking":{[^}]*}' "$T/log9/1.req")" = "$(grep -o '"thinking":{[^}]*}' "$T/log9/2.req")" ] ||
     fail "tui resume: not the admitted thinking level"
-"$PIC" --db "$T/j8" --workspace "$T/ws8" dump | grep -q '^submission 1 .* answered | first ask' || fail "tui resume: not answered"
+"$PIC" --db "$T/j19" --workspace "$T/ws9" dump | grep -q '^submission 1 .* answered | first ask' ||
+    fail "tui resume: not answered: $("$PIC" --db "$T/j19" --workspace "$T/ws9" dump | grep "^submission")"
 printf 'PASS: after kill -9, pic tui -c resumes the interrupted request with its own model\n'
 
-drive8 kill2 <<'EOF2'
+drive9 kill2 <<'EOF2'
 expect pic fake/m
 send second ask\r
 expect Working
-waitfile $T/log8/3.req
+waitfile $T/log9/3.req
 signal 9
 EOF2
-orphans8
-drive8 drop tui -c <<'EOF2'
+orphans9
+drive9 drop tui -c <<'EOF2'
 expect second ask
 expect the last request was interrupted: Enter to resume, Esc to drop it
 send \e
@@ -1385,24 +1608,24 @@ expect Hello, "world"
 send \x04\x04
 expect pic: conversation
 EOF2
-"$PIC" --db "$T/j8" --workspace "$T/ws8" dump | grep -q '^submission 2 .* failed | second ask error=cancelled' ||
-    fail "tui drop: not journaled: $("$PIC" --db "$T/j8" --workspace "$T/ws8" dump | grep '^submission')"
-grep -q 'second ask' "$T/log8/4.req" && grep -q 'third ask' "$T/log8/4.req" || fail "tui drop: the next request's context"
-"$PIC" --db "$T/j8" --workspace "$T/ws8" check > /dev/null || fail "tui drop: integrity"
+"$PIC" --db "$T/j19" --workspace "$T/ws9" dump | grep -q '^submission 2 .* failed | second ask error=cancelled' ||
+    fail "tui drop: not journaled: $("$PIC" --db "$T/j19" --workspace "$T/ws9" dump | grep '^submission')"
+grep -q 'second ask' "$T/log9/4.req" && grep -q 'third ask' "$T/log9/4.req" || fail "tui drop: the next request's context"
+"$PIC" --db "$T/j19" --workspace "$T/ws9" check > /dev/null || fail "tui drop: integrity"
 printf 'PASS: Esc drops the interrupted request durably; the next message goes through\n'
 
 # Ctrl+P with no scoped models walks one stable list, the models with a key
 # in the registry's order (pic models, Pi's available models), and
 # Shift+Ctrl+P walks back to where it started (field test #5: it bounced
 # between two models).
-"$PIC" --db "$T/j8" --workspace "$T/ws8" scoped-models --clear > /dev/null
-"$PIC" --db "$T/j8" --workspace "$T/ws8" models --json | sed 's/.*"model":"\([^"]*\)".*/\1/' > "$T/cycle8"
-at=$(grep -nx 'fake/m' "$T/cycle8" | cut -d: -f1)
-n=$(wc -l < "$T/cycle8" | tr -d ' ')
-next1=$(sed -n "$((at % n + 1))p" "$T/cycle8")
-next2=$(sed -n "$(((at + 1) % n + 1))p" "$T/cycle8")
-next3=$(sed -n "$(((at + 2) % n + 1))p" "$T/cycle8")
-drive8 cycle <<EOF2
+"$PIC" --db "$T/j19" --workspace "$T/ws9" scoped-models --clear > /dev/null
+"$PIC" --db "$T/j19" --workspace "$T/ws9" models --json | sed 's/.*"model":"\([^"]*\)".*/\1/' > "$T/cycle9"
+at=$(grep -nx 'fake/m' "$T/cycle9" | cut -d: -f1)
+n=$(wc -l < "$T/cycle9" | tr -d ' ')
+next1=$(sed -n "$((at % n + 1))p" "$T/cycle9")
+next2=$(sed -n "$(((at + 1) % n + 1))p" "$T/cycle9")
+next3=$(sed -n "$(((at + 2) % n + 1))p" "$T/cycle9")
+drive9 cycle <<EOF2
 expect pic fake/m
 send \x10
 expect model $next1
@@ -1425,11 +1648,11 @@ printf 'PASS: Ctrl+P and Shift+Ctrl+P walk one stable list of models\n'
 # message and continuing from the cancelled prompt both work (field test #6).
 # Esc keeps the prompt in the context and asks for nothing again, as Pi's
 # abort does.
-drive8 forkpoints <<'EOF2'
+drive9 forkpoints <<'EOF2'
 expect pic fake/m
 send to be cancelled\r
 expect Working
-waitfile $T/log8/5.req
+waitfile $T/log9/5.req
 send \e
 expect Operation aborted
 wait 400
@@ -1459,16 +1682,16 @@ expect pic: conversation
 EOF2
 perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/forkpoints.tx" | grep -q 'not a point to' && fail "forkpoints: a row was refused"
 perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/forkpoints.tx" | grep -q 'requested again' && fail "forkpoints: Esc said the reply is asked again"
-grep -q 'to be cancelled' "$T/log8/6.req" || fail "forkpoints: the cancelled prompt left the context (Pi keeps it)"
-grep -q 'to be cancelled' "$T/log8/7.req" && ! grep -q 'after both' "$T/log8/7.req" || fail "forkpoints: /tree did not continue from the cancelled prompt"
+grep -q 'to be cancelled' "$T/log9/6.req" || fail "forkpoints: the cancelled prompt left the context (Pi keeps it)"
+grep -q 'to be cancelled' "$T/log9/7.req" && ! grep -q 'after both' "$T/log9/7.req" || fail "forkpoints: /tree did not continue from the cancelled prompt"
 printf 'PASS: /fork and /tree rows after a cancel and a ! command can be chosen\n'
 
 # First run with only an OpenRouter key: the saved default's provider has no
 # key, so pic starts on Pi's default for the first provider that has one
 # (defaultModelPerProvider), not on a model that cannot work.
-"$PIC" --db "$T/j8" --workspace "$T/ws8" models --default fake/m > /dev/null
+"$PIC" --db "$T/j19" --workspace "$T/ws9" models --default fake/m > /dev/null
 env -u ANTHROPIC_API_KEY OPENROUTER_API_KEY=pic-tui-test-key "$DRIVE" "$T/firstrun.tx" 80 24 "$PIC" --tui-mode regular \
-    --db "$T/j8" --workspace "$T/ws8" <<'EOF2' ||
+    --db "$T/j19" --workspace "$T/ws9" <<'EOF2' ||
 expect pic openrouter/moonshotai/kimi-k2.7-code
 send \x04\x04
 EOF2
@@ -1477,15 +1700,15 @@ printf 'PASS: with only an OpenRouter key, pic starts on a model it can use\n'
 
 # /compact compacts at once, as Pi's does: too small a conversation says so;
 # otherwise the summary request runs then and the result is shown.
-drive8 compactsmall <<'EOF2'
+drive9 compactsmall <<'EOF2'
 expect pic fake/m
 send /compact\r
 expect Nothing to compact (session too small)
 send \x04\x04
 EOF2
 "$PIC" settings compaction '{"keepRecentTokens":1}' > /dev/null
-before=$(ls "$T/log8" | wc -l | tr -d ' ')
-drive8 compactnow <<'EOF2'
+before=$(ls "$T/log9" | wc -l | tr -d ' ')
+drive9 compactnow <<'EOF2'
 expect pic fake/m
 send one\r
 expect ↑25 ↓12
@@ -1497,41 +1720,41 @@ send \x04\x04
 expect pic: conversation
 EOF2
 "$PIC" settings compaction '{}' > /dev/null
-after=$(ls "$T/log8" | wc -l | tr -d ' ')
+after=$(ls "$T/log9" | wc -l | tr -d ' ')
 [ "$after" -ge $((before + 3)) ] || fail "compact: $((after - before)) requests, expected two replies and a summary"
-grep -l 'keep the names' "$T/log8/$((before + 3)).req" > /dev/null || fail "compact: the summary request lacks the focus"
-"$PIC" --db "$T/j8" --workspace "$T/ws8" dump | grep -q '^entry .* compaction |' || fail "compact: no compaction journaled"
+grep -l 'keep the names' "$T/log9/$((before + 3)).req" > /dev/null || fail "compact: the summary request lacks the focus"
+"$PIC" --db "$T/j19" --workspace "$T/ws9" dump | grep -q '^entry .* compaction |' || fail "compact: no compaction journaled"
 printf 'PASS: /compact compacts at once and says what it did\n'
 
 # A resume that cannot finish the request here (its model's key is not in
 # this shell) leaves it unfinished and the offer standing; Esc still drops it.
-mkdir -p "$T/log9" "$T/ws9"
-"$SERVER" "$T/port9" "$T/log9" 300 "hang:$S/text.sse:200" "sse:$S/text.sse" &
-spid9=$!
-trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$spid6" "$spid8" "$spid9" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
+mkdir -p "$T/log10" "$T/ws10"
+"$SERVER" "$T/port10" "$T/log10" 300 "hang:$S/text.sse:200" "sse:$S/text.sse" &
+spid10=$!
+trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$spid6" "$spid8" "$spid9" "$spid10" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
 i=0
-while [ ! -s "$T/port9" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 9"; sleep 0.05; done
+while [ ! -s "$T/port10" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 10"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]},"fake9":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$PIC_TUI_KEY9","models":[{"id":"k","contextWindow":200000}]}}}' \
-    "$(cat "$T/port9")" "$(cat "$T/port9")" > "$T/models9.json"
-export PIC_MODELS_FILE="$T/models9.json"
-drive9() { # NAME [pic args]: the ninth journal and workspace
+    "$(cat "$T/port10")" "$(cat "$T/port10")" > "$T/models10.json"
+export PIC_MODELS_FILE="$T/models10.json"
+drive10() { # NAME [pic args]: the tenth journal and workspace
     name=$1
     shift
-    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --tui-mode regular --db "$T/j9" --workspace "$T/ws9" --model fake/m "$@" ||
+    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --tui-mode regular --db "$T/j20" --workspace "$T/ws10" --model fake/m "$@" ||
         fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
 }
-PIC_TUI_KEY9=pic-tui-key9 drive9 kill9 --model fake9/k <<'EOF2'
+PIC_TUI_KEY9=pic-tui-key9 drive10 kill9 --model fake9/k <<'EOF2'
 expect pic fake9/k
 send needs its key\r
 expect Working
-waitfile $T/log9/1.req
+waitfile $T/log10/1.req
 signal 9
 EOF2
-pkill -9 -f -- "--db $T/j9 " 2>/dev/null || :
+pkill -9 -f -- "--db $T/j20 " 2>/dev/null || :
 i=0
-while pgrep -f -- "--db $T/j9 " > /dev/null 2>&1; do i=$((i + 1)); [ "$i" -lt 200 ] || fail "orphan request child 9"; sleep 0.05; done
+while pgrep -f -- "--db $T/j20 " > /dev/null 2>&1; do i=$((i + 1)); [ "$i" -lt 200 ] || fail "orphan request child 9"; sleep 0.05; done
 unset PIC_TUI_KEY9 # a prefix on a function call persists in POSIX sh
-drive9 nokey9 tui -c <<'EOF2'
+drive10 nokey9 tui -c <<'EOF2'
 expect needs its key
 expect the last request was interrupted: Enter to resume, Esc to drop it
 send \r
@@ -1542,7 +1765,7 @@ expect interrupted request dropped
 send \x04\x04
 expect pic: conversation
 EOF2
-"$PIC" --db "$T/j9" --workspace "$T/ws9" dump | grep -q '^submission 1 .* failed | needs its key error=cancelled' ||
-    fail "nokey9: $("$PIC" --db "$T/j9" --workspace "$T/ws9" dump | grep '^submission')"
-"$PIC" --db "$T/j9" --workspace "$T/ws9" check > /dev/null || fail "nokey9: integrity"
+"$PIC" --db "$T/j20" --workspace "$T/ws10" dump | grep -q '^submission 1 .* failed | needs its key error=cancelled' ||
+    fail "nokey9: $("$PIC" --db "$T/j20" --workspace "$T/ws10" dump | grep '^submission')"
+"$PIC" --db "$T/j20" --workspace "$T/ws10" check > /dev/null || fail "nokey9: integrity"
 printf 'PASS: a resume that cannot have its model keeps the offer; Esc then drops it\n'

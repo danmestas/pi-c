@@ -119,7 +119,9 @@ static const action_def defs[] = {
     {"tui.altScreen.lineDown", {NULL}, "Scroll viewport down one line", TUI_KEY_ACTION, TUI_ACT_SCROLL_LINE_DOWN},
     {"tui.altScreen.previousPrompt", {"ctrl+shift+up", "ctrl+up"}, "Jump to previous semantic prompt", NO_KIND, 0},
     {"tui.altScreen.nextPrompt", {"ctrl+shift+down", "ctrl+down"}, "Jump to next semantic prompt", NO_KIND, 0},
-    {"tui.altScreen.search", {"ctrl+shift+f"}, "Search the primary scroll view", TUI_KEY_ACTION, TUI_ACT_SEARCH_TOGGLE},
+    /* ctrl+f too (Pi's Windows default): Mac Terminal sends no ctrl+shift+f. In fullscreen it searches; elsewhere
+     * it stays tui.editor.cursorRight. */
+    {"tui.altScreen.search", {"ctrl+shift+f", "ctrl+f"}, "Search the primary scroll view", TUI_KEY_ACTION, TUI_ACT_SEARCH_TOGGLE},
     {"tui.altScreen.searchNext", {"enter", "ctrl+g"}, "Select the next search match", TUI_KEY_ACTION, TUI_ACT_SEARCH_NEXT},
     {"tui.altScreen.searchPrevious", {"shift+enter", "ctrl+shift+g"}, "Select the previous search match", TUI_KEY_ACTION, TUI_ACT_SEARCH_PREV},
     {"tui.altScreen.searchClose", {"escape"}, "Close transcript search", TUI_KEY_ACTION, TUI_ACT_SEARCH_CLOSE},
@@ -296,6 +298,15 @@ static int same_key(const tui_keyid *a, const tui_keyid *b)
     return a->mods == b->mods && strcmp(a->base, b->base) == 0;
 }
 
+/* Two actions that may share a key because the mode decides: the fullscreen search key against the editor's
+ * cursor right (ctrl+f, by default). */
+static int by_mode(size_t i, size_t j)
+{
+    const char *a = defs[i].name, *b = defs[j].name;
+    return (strcmp(a, "tui.altScreen.search") == 0 && strcmp(b, "tui.editor.cursorRight") == 0) ||
+           (strcmp(b, "tui.altScreen.search") == 0 && strcmp(a, "tui.editor.cursorRight") == 0);
+}
+
 int tui_keymap_load(tui_keymap *m, const char *json, size_t n, const char *label, char **warnings)
 {
     out_t w = {NULL, 0, 0, 0};
@@ -376,7 +387,7 @@ int tui_keymap_load(tui_keymap *m, const char *json, size_t n, const char *label
                     out_t names = {NULL, 0, 0, 0};
                     for (size_t j = i; j < NDEFS; j++)
                         for (int r = 0; claimed[j] && r < m->a[j].n; r++)
-                            if (same_key(&m->a[j].k[r], &m->a[i].k[q])) {
+                            if (same_key(&m->a[j].k[r], &m->a[i].k[q]) && !(j != i && by_mode(i, j))) {
                                 wr(&names, "%s%s", shown++ ? ", " : "", defs[j].name);
                                 break;
                             }

@@ -16,9 +16,9 @@
 #define FSL_AMALGAMATION_BUILD 1
 #define FSL_PACKAGE_NAME "libfossil"
 #define FSL_LIBRARY_VERSION "0.6.1"
-#define FSL_LIB_VERSION_HASH "b176dffe8cfe36843b87d961a7afb7115c17f9271ccdcdef8efe42685ff5ac6f"
-#define FSL_LIB_VERSION_TIMESTAMP "2026-11-20 03:54:30.421 UTC"
-#define FSL_LIB_CONFIG_TIMESTAMP "2026-11-20 11:36 GMT"
+#define FSL_LIB_VERSION_HASH "fd18a67682dde681cebba4bdc0a5ba11db8195b6d6348e5a62b509b617513f28"
+#define FSL_LIB_VERSION_TIMESTAMP "2026-11-21 02:52:26.121 UTC"
+#define FSL_LIB_CONFIG_TIMESTAMP "2026-11-21 03:41 GMT"
 #define FSL_AUX_SCHEMA "2015-01-24"
 #define FSL_CONTENT_SCHEMA "2"
 #define FOSSIL_RELEASE_VERSION_NUMBER 22700
@@ -62399,12 +62399,29 @@ char const * fsl__db_schema(fsl_db const * const db, fsl_dbrole_e r){
 }
 
 int fsl__db_main_write_lock(fsl_db * const db){
-  /* Writing a header field, even its own value, opens a write
-     transaction on main alone. BEGIN IMMEDIATE would also lock every
-     attached db, and fail if one file is attached twice. */
-  int32_t v = 0;
-  int rc = fsl_db_get_int32(db, &v, "PRAGMA main.user_version");
-  if( 0==rc ) rc = fsl_db_exec(db, "PRAGMA main.user_version=%d", (int)v);
+  /* Writing a header field opens a write transaction on main alone.
+     BEGIN IMMEDIATE would also lock every attached db, and fail if
+     one file is attached twice. The write comes first, with no read
+     before it, so that SQLite's busy handler waits for another
+     connection's lock: upgrading a read transaction fails at once.
+     Rolling back to the savepoint undoes the write but keeps the
+     lock. */
+  int rc = fsl_db_exec(db, "SAVEPOINT fsl__main_write_lock");
+  if( 0==rc ){
+    fsl_error err = fsl_error_empty;
+    int const rc2 = fsl_db_exec(db, "PRAGMA main.user_version=0");
+    if( rc2 ) fsl_error_copy(&db->error, &err);
+    fsl_db_err_reset(db);
+    rc = fsl_db_exec_multi(db, "ROLLBACK TO fsl__main_write_lock;"
+                           "RELEASE fsl__main_write_lock");
+    if( rc2 ){
+      /* Report the lock failure, not the cleanup. */
+      fsl_db_err_reset(db);
+      fsl_error_copy(&err, &db->error);
+      rc = rc2;
+    }
+    fsl_error_clear(&err);
+  }
   return rc;
 }
 
@@ -99745,17 +99762,18 @@ static int fsl__xfer_send_private_igots(fsl_xfer * const xf){
    another. Shunned, phantom and private artifacts are not listed.
 */
 static int fsl__xfer_send_unclustered(fsl_xfer * const xf){
-  char const * const zRepo = fsl__db_schema(xf->f->dbMain, FSL_DBROLE_REPO);
   fsl_stmt q = fsl_stmt_empty;
   int stepRc = 0;
   int rc = fsl_cx_prepare(
     xf->f, &q,
-    "SELECT b.uuid FROM %!Q.unclustered u JOIN %!Q.blob b USING(rid)"
+    "SELECT b.uuid FROM {{dbname.repo}}.unclustered u"
+    " JOIN {{dbname.repo}}.blob b USING(rid)"
     " WHERE b.size>=0"
-    " AND NOT EXISTS(SELECT 1 FROM %!Q.shun s WHERE s.uuid=b.uuid)"
-    " AND NOT EXISTS(SELECT 1 FROM %!Q.private p WHERE p.rid=b.rid)"
-    " ORDER BY b.rid",
-    zRepo, zRepo, zRepo, zRepo);
+    " AND NOT EXISTS(SELECT 1 FROM {{dbname.repo}}.shun s"
+    " WHERE s.uuid=b.uuid)"
+    " AND NOT EXISTS(SELECT 1 FROM {{dbname.repo}}.private p"
+    " WHERE p.rid=b.rid)"
+    " ORDER BY b.rid");
   while( 0==rc && FSL_RC_STEP_ROW==(stepRc=fsl_stmt_step(&q)) ){
     rc = fsl__xfer_appendcard(xf, fsl_xfcard_e_igot, "%s",
                               fsl_stmt_g_text(&q, 0, NULL));
