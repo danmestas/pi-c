@@ -121,11 +121,13 @@ drive stream 14 fullscreen <<'EOF'
 expect pic fake/m
 send one\r
 expect row 40
+expect ↓99
 send two\r
-expect Working
+waitfile $T/log-slow/2.req
 send \e[102;6u
 send zebra
 expect /8
+expect ↓198
 send \e
 send \x04\x04
 expect pic: conversation
