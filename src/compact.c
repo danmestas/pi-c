@@ -1,6 +1,7 @@
 /* Compaction planning: Pi's algorithm (packages/coding-agent/src/core/
  * compaction), over the conversation path in the journal. The loop runs the
  * plan: the summary requests, journaled like replies, then the entry. */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -659,4 +660,218 @@ int pic_branch_plan(sqlite3 *db, sqlite3_int64 from, sqlite3_int64 target, long 
         return -1;
     }
     return 0;
+}
+
+/* ---- lapse: the decision and its measurement ------------------------------ */
+
+static int lapse_schema(sqlite3 *db) {
+    return sqlite3_exec(db,
+                        "CREATE TABLE IF NOT EXISTS pic_lapse("
+                        "  submission_id INTEGER NOT NULL,"
+                        "  turn INTEGER NOT NULL,"
+                        "  session_id TEXT NOT NULL,"
+                        "  decided_ms INTEGER NOT NULL,"
+                        "  idle_seconds INTEGER NOT NULL,"
+                        "  context_tokens INTEGER NOT NULL,"
+                        "  arm TEXT NOT NULL CHECK(arm IN ('compact','holdout','small')),"
+                        "  PRIMARY KEY(submission_id, turn))",
+                        NULL, NULL, NULL) == SQLITE_OK
+               ? 0
+               : -1;
+}
+
+/* The holdout share: PIC_LAPSE_HOLDOUT, else the lapseHoldout setting, else
+ * the default. main.c refuses a value outside 0 to 1 before any run. */
+static double lapse_holdout(void) {
+    const char *e = getenv("PIC_LAPSE_HOLDOUT");
+    char *owned = NULL, *end = NULL;
+    double h = PIC_LAPSE_HOLDOUT;
+    const char *v = e && *e ? e : (pic_userdb(NULL, 0) ? (owned = pic_setting("lapseHoldout")) : NULL);
+    if (v && *v) {
+        double d = strtod(v, &end);
+        if (end && !*end && d >= 0.0 && d <= 1.0) {
+            h = d;
+        }
+    }
+    free(owned);
+    return h;
+}
+
+int pic_lapse_decide(sqlite3 *db, int64_t submission, int64_t turn, sqlite3_int64 idle, long tokens, long floor) {
+    sqlite3_stmt *q = NULL;
+    const char *arm = "compact";
+    int out = -1;
+    if (lapse_schema(db) != 0) {
+        return -1;
+    }
+    if (tokens <= floor) {
+        arm = "small";
+    } else {
+        double h = lapse_holdout();
+        if (h > 0.0 &&
+            sqlite3_prepare_v2(db, "SELECT (random() & 4294967295) / 4294967296.0", -1, &q, NULL) == SQLITE_OK &&
+            sqlite3_step(q) == SQLITE_ROW && sqlite3_column_double(q, 0) < h) {
+            arm = "holdout";
+        }
+        sqlite3_finalize(q);
+        q = NULL;
+    }
+    /* the first arm kept for this request's turn stands */
+    if (sqlite3_prepare_v2(db,
+                           "INSERT OR IGNORE INTO pic_lapse(submission_id,turn,session_id,decided_ms,idle_seconds,context_tokens,arm)"
+                           " SELECT ?1, ?2, session_id, CAST(unixepoch('subsec') * 1000 AS INTEGER), ?3, ?4, ?5"
+                           " FROM pic_submission WHERE id = ?1",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_int64(q, 1, submission);
+    sqlite3_bind_int64(q, 2, turn);
+    sqlite3_bind_int64(q, 3, idle);
+    sqlite3_bind_int64(q, 4, tokens);
+    sqlite3_bind_text(q, 5, arm, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) != SQLITE_DONE) {
+        sqlite3_finalize(q);
+        return -1;
+    }
+    sqlite3_finalize(q);
+    if (sqlite3_prepare_v2(db, "SELECT arm = 'compact' FROM pic_lapse WHERE submission_id = ? AND turn = ?", -1, &q, NULL) ==
+        SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, submission);
+        sqlite3_bind_int64(q, 2, turn);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            out = sqlite3_column_int(q, 0);
+        }
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
+/* A fixed-seed generator for the bootstrap, so a report reads the same twice. */
+static unsigned long long lapse_rng(unsigned long long *x) {
+    *x ^= *x << 13;
+    *x ^= *x >> 7;
+    *x ^= *x << 17;
+    return *x;
+}
+
+static int cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+static double mean_of(const double *v, int n) {
+    double t = 0.0;
+    for (int k = 0; k < n; k++) {
+        t += v[k];
+    }
+    return n ? t / n : 0.0;
+}
+
+#define LAPSE_MIN_ARM 5 /* lapses each arm needs before a comparison is shown */
+#define LAPSE_RESAMPLES 4000
+
+/* Each cold cache's window runs from its request's turn to the next cold
+ * cache kept in the same session (or the session's end), so where a window
+ * ends does not depend on its arm. Its cost is every done request in it,
+ * summaries included. */
+int pic_lapse_report(sqlite3 *db, int json, FILE *out) {
+    sqlite3_stmt *q = NULL;
+    double *cost[2] = {NULL, NULL}; /* 0 compact, 1 holdout */
+    int n[2] = {0, 0}, cap[2] = {0, 0}, small = 0, rc = -1;
+    double mean[2], ratio = 0, saved = 0, lo_r = 0, hi_r = 0, lo_s = 0, hi_s = 0;
+    int enough;
+    if (lapse_schema(db) != 0 ||
+        sqlite3_prepare_v2(
+            db,
+            "WITH l AS (SELECT session_id, submission_id AS u, turn AS t, arm,"
+            "   lead(submission_id) OVER w AS nu, lead(turn) OVER w AS nt"
+            "   FROM pic_lapse WINDOW w AS (PARTITION BY session_id ORDER BY submission_id, turn))"
+            " SELECT l.arm, (SELECT coalesce(sum(json_extract(g.usage, '$.pic_cost.total')), 0)"
+            "   FROM pic_generation g JOIN pic_submission s ON s.id = g.submission_id"
+            "   WHERE s.session_id = l.session_id AND g.state = 'done' AND json_valid(g.usage)"
+            "   AND (g.submission_id > l.u OR (g.submission_id = l.u AND g.turn >= l.t))"
+            "   AND (l.nu IS NULL OR g.submission_id < l.nu OR (g.submission_id = l.nu AND g.turn < l.nt)))"
+            " FROM l",
+            -1, &q, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *arm = (const char *)sqlite3_column_text(q, 0);
+        int a = strcmp(arm, "compact") == 0 ? 0 : strcmp(arm, "holdout") == 0 ? 1 : -1;
+        if (a < 0) {
+            small++;
+            continue;
+        }
+        if (n[a] == cap[a]) {
+            double *grown = realloc(cost[a], sizeof(double) * (size_t)(cap[a] = cap[a] ? cap[a] * 2 : 16));
+            if (!grown) {
+                goto done;
+            }
+            cost[a] = grown;
+        }
+        cost[a][n[a]++] = sqlite3_column_double(q, 1);
+    }
+    mean[0] = mean_of(cost[0], n[0]);
+    mean[1] = mean_of(cost[1], n[1]);
+    enough = n[0] >= LAPSE_MIN_ARM && n[1] >= LAPSE_MIN_ARM && mean[1] > 0.0;
+    if (enough) {
+        double *rs = malloc(sizeof(double) * LAPSE_RESAMPLES), *ss = malloc(sizeof(double) * LAPSE_RESAMPLES);
+        unsigned long long x = 0x9e3779b97f4a7c15ULL;
+        if (!rs || !ss) {
+            free(rs);
+            free(ss);
+            goto done;
+        }
+        for (int b = 0; b < LAPSE_RESAMPLES; b++) {
+            double m[2];
+            for (int a = 0; a < 2; a++) {
+                double t = 0.0;
+                for (int k = 0; k < n[a]; k++) {
+                    t += cost[a][lapse_rng(&x) % (unsigned long long)n[a]];
+                }
+                m[a] = t / n[a];
+            }
+            rs[b] = m[1] > 0.0 ? m[0] / m[1] : 1.0;
+            ss[b] = (m[1] - m[0]) * n[0];
+        }
+        qsort(rs, LAPSE_RESAMPLES, sizeof(double), cmp_double);
+        qsort(ss, LAPSE_RESAMPLES, sizeof(double), cmp_double);
+        lo_r = rs[LAPSE_RESAMPLES / 40];
+        hi_r = rs[LAPSE_RESAMPLES - 1 - LAPSE_RESAMPLES / 40];
+        lo_s = ss[LAPSE_RESAMPLES / 40];
+        hi_s = ss[LAPSE_RESAMPLES - 1 - LAPSE_RESAMPLES / 40];
+        ratio = mean[0] / mean[1];
+        saved = (mean[1] - mean[0]) * n[0];
+        free(rs);
+        free(ss);
+    }
+    if (json) {
+        fprintf(out, "{\"compacted\":%d,\"heldOut\":%d,\"small\":%d,\"meanCompacted\":%.6f,\"meanHeldOut\":%.6f", n[0], n[1],
+                small, mean[0], mean[1]);
+        if (enough) {
+            fprintf(out, ",\"ratio\":%.4f,\"ratioLow\":%.4f,\"ratioHigh\":%.4f,\"saved\":%.4f,\"savedLow\":%.4f,\"savedHigh\":%.4f}\n",
+                    ratio, lo_r, hi_r, saved, lo_s, hi_s);
+        } else {
+            fputs(",\"ratio\":null,\"saved\":null}\n", out);
+        }
+    } else {
+        fprintf(out, "cold caches: %d compacted, %d held out, %d under the floor\n", n[0], n[1], small);
+        if (n[0] + n[1] > 0) {
+            fprintf(out, "cost from each to the next in its session: compacted $%.4f on average, held out $%.4f\n", mean[0],
+                    mean[1]);
+        }
+        if (enough) {
+            fprintf(out, "compacted / held out: %.2f (95%% interval %.2f to %.2f)\n", ratio, lo_r, hi_r);
+            fprintf(out, "saved: $%.2f over %d compactions (95%% interval $%.2f to $%.2f)\n", saved, n[0], lo_s, hi_s);
+        } else {
+            fprintf(out, "not enough to compare yet: each arm needs %d (lapseHoldout sets how many are held out)\n",
+                    LAPSE_MIN_ARM);
+        }
+    }
+    rc = 0;
+done:
+    sqlite3_finalize(q);
+    free(cost[0]);
+    free(cost[1]);
+    return rc;
 }

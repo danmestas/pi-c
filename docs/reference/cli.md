@@ -145,6 +145,7 @@ interface in a terminal.
 
 - `pic help [TOPIC]`: the manual and this reference, compiled in. `pic help` lists the topics.
 - `pic usage --by-trial [--json]`: requests, tokens (cache reads and writes too) and cost by trial.
+- `pic usage --lapse [--json]`: what lapse compaction saved, compacted lapses against held-out ones.
 - `pic prune [--dry-run]`: drop the bytes of images no request sends any more (compacted away) or
   older than `imageRetentionDays` (default 30, 0 never). pic also prunes at open, hourly.
 - `pic bug [--list | TEXT]`: a bug report kept in `~/.pic/pic.sqlite`, sent nowhere.
@@ -168,7 +169,8 @@ Used by the terminal interface, the tests and scripts; not meant to be typed.
   `thinkingLevel:MODEL`, then `defaultThinkingLevel`, else medium.
 - `--lapse on|off`: compact before a request when the conversation has been idle past the prompt
   cache's lifetime and its context is above the floor. `--lapse-seconds` defaults to the cache's
-  lifetime (300, 3600 with `cacheRetention` long, OpenAI 86400); `--lapse-floor` to 20000.
+  lifetime (300, 3600 with `cacheRetention` long, OpenAI 86400); `--lapse-floor` to 100000. On
+  by default.
 - `--trial LABEL`: a benchmark arm (1-64 printable bytes) kept on each request admitted.
 - `--max-requests N`: a request stops cleanly (`request_cap`) before its (N+1)th reply request,
   retries not counted; `pic ask -c` continues it.

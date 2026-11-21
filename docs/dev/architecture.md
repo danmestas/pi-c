@@ -23,7 +23,10 @@ cannot touch a run.
 
 ## Where the manual's facts are kept
 
-- Lapse compaction: `pic_generation.reason` (`lapse`), `idle_seconds` and `context_tokens`.
+- Lapse compaction: `pic_generation.reason` (`lapse`), `idle_seconds` and `context_tokens`. Every cold
+  cache with lapse compaction on is a `pic_lapse` row (compact.c owns it), keyed by request and turn,
+  with its arm: `compact`, `holdout` or `small` (under the floor). The first row for a turn stands.
+  `pic usage --lapse` sums each row's window: the done requests from it to the next row in the session.
 - Trial labels: `pic_submission.trial`.
 - The Pi lines hooks read: `picu_pi_session_line` in `~/.pic/pic.sqlite`.
 - Process records (`pic ps`): `picu_proc` in `~/.pic/pic.sqlite`.

@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "commands.h"
+#include "compact.h"
 #include "cred.h"
 #include "help.h"
 #include "hooks.h"
@@ -57,13 +58,15 @@ static char main_hook_owner[96];
  * process admits, and lapse compaction (--trial, --max-requests, --lapse,
  * --lapse-seconds, --lapse-floor; else PIC_TRIAL, PIC_MAX_REQUESTS,
  * PIC_LAPSE, PIC_LAPSE_SECONDS, PIC_LAPSE_FLOOR; else the settings
- * lapseCompaction, lapseSeconds, lapseFloorTokens). */
+ * lapseCompaction, lapseSeconds, lapseFloorTokens). Lapse compaction is on
+ * by default above 100000 tokens; PIC_LAPSE_HOLDOUT or lapseHoldout is only
+ * checked here (compact.c reads it). */
 static const char *trial_opt, *max_requests_opt, *lapse_opt, *lapse_seconds_opt, *lapse_floor_opt;
 static struct {
     const char *trial;
     long max_requests, lapse_seconds, lapse_floor;
     int lapse;
-} bench = {NULL, 0, -1, 20000, 0};
+} bench = {NULL, 0, -1, 100000, 1};
 
 /* Opens the journal with the hooks attached. */
 static int open_store(pic_store *s, const char *db) {
@@ -128,7 +131,7 @@ static int bench_options(void) {
         free(owned);
         return -1;
     }
-    bench.lapse = v && strcmp(v, "on") == 0;
+    bench.lapse = !v || strcmp(v, "on") == 0;
     free(owned);
     v = bench_value(lapse_seconds_opt, "PIC_LAPSE_SECONDS", "lapseSeconds", &owned);
     if (v && (bench.lapse_seconds = whole(v, 1)) < 0) {
@@ -142,6 +145,17 @@ static int bench_options(void) {
         fprintf(stderr, "pic: the lapse floor is tokens from 0 up, not %s (--lapse-floor, PIC_LAPSE_FLOOR, lapseFloorTokens)\n", v);
         free(owned);
         return -1;
+    }
+    free(owned);
+    v = bench_value(NULL, "PIC_LAPSE_HOLDOUT", "lapseHoldout", &owned); /* compact.c reads it at each lapse */
+    if (v) {
+        char *end = NULL;
+        double h = strtod(v, &end);
+        if (!*v || !end || *end || !(h >= 0.0 && h <= 1.0)) {
+            fprintf(stderr, "pic: the lapse holdout is a share from 0 to 1, not %s (PIC_LAPSE_HOLDOUT, lapseHoldout)\n", v);
+            free(owned);
+            return -1;
+        }
     }
     free(owned);
     return 0;
@@ -333,7 +347,7 @@ static void print_usage(FILE *out) {
           "  pic models [--all] | models --default NAME | scoped-models --set PATTERN...\n"
           "  pic login PROVIDER | logout PROVIDER | keys\n"
           "  pic settings [KEY [VALUE] | --unset KEY] | trust [yes | no]\n"
-          "  pic prompts | skills | hooks | ps [--all] | usage --by-trial | prune | bug TEXT\n"
+          "  pic prompts | skills | hooks | ps [--all] | usage --by-trial|--lapse | prune | bug TEXT\n"
           "  pic help [TOPIC]           the manual and reference: pic help lists the topics\n"
           "\n"
           "options:\n"
@@ -2329,6 +2343,9 @@ int main(int argc, char **argv) {
     } else if (strcmp(argv[i], "usage") == 0 && argc - i >= 2 && strcmp(argv[i + 1], "--by-trial") == 0 &&
                (argc - i == 2 || (argc - i == 3 && strcmp(argv[i + 2], "--json") == 0))) {
         rc = pic_usage_by_trial(&s, argc - i == 3, stdout);
+    } else if (strcmp(argv[i], "usage") == 0 && argc - i >= 2 && strcmp(argv[i + 1], "--lapse") == 0 &&
+               (argc - i == 2 || (argc - i == 3 && strcmp(argv[i + 2], "--json") == 0))) {
+        rc = pic_lapse_report(s.db, argc - i == 3, stdout);
     } else if (strcmp(argv[i], "result") == 0 && argc - i == 2) {
         rc = print_result(&s, argv[i + 1]);
     } else if (strcmp(argv[i], "check") == 0 && argc - i == 1) {
