@@ -292,7 +292,7 @@ expect nothing was sent
 send /bug\r
 expect /bug needs a description
 send /changelog\r
-expect no changelog yet
+expect What's New
 send /login nosuch\r
 expect unknown provider nosuch
 send /logout\r
@@ -1223,3 +1223,95 @@ until grep -q '^SessionEnd ' "$T/hooks.log" 2>/dev/null; do i=$((i + 1)); [ "$i"
 [ "$(awk '{print $1, $3}' "$T/hooks.log" | tr '\n' ',')" = 'SessionStart startup,SessionEnd other,' ] || fail "hooks SIGTERM: $(cat "$T/hooks.log")"
 rm -f "$HOME/.pic/hooks.json"
 printf 'PASS: with hooks, both modes start each conversation once and end it on /new, on quit and on SIGTERM\n'
+
+# /fork with no argument: Pi's "Fork from Message" picker of earlier user
+# messages. Enter on the newest forks the path before it into a new
+# conversation and puts that message in the editor; /changelog shows the
+# newest entry; /reload re-reads skills.
+mkdir -p "$T/log7" "$T/ws7"
+drive7() { # NAME [pic args]: the seventh journal and workspace
+    name=$1
+    shift
+    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --tui-mode regular --db "$T/j7" --workspace "$T/ws7" --model fake/m "$@" ||
+        fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
+}
+drive7 forkpick <<'EOF2'
+expect pic fake/m
+send first question\r
+expect ↑25 ↓12
+send second question\r
+expect ↑25 ↓12
+send /fork\r
+expect Fork from Message
+expect Message 1 of 2
+expect Message 2 of 2
+send \e[A
+expect Message 1 of 2
+send \e[B
+send \r
+expect forked: now in
+expect first question
+expect > second question
+send \x15
+send \x04
+EOF2
+[ "$("$PIC" --db "$T/j7" sessions | wc -l | tr -d ' ')" = 2 ] || fail "fork picker: expected the conversation and its fork"
+fork_id=$("$PIC" --db "$T/j7" sessions --json | head -1 | sed 's/.*"id":"\([^"]*\)".*/\1/')
+"$PIC" --db "$T/j7" log "$fork_id" | grep -q 'first question' || fail "fork picker: the fork lacks the first message"
+"$PIC" --db "$T/j7" log "$fork_id" | grep -q 'second question' && fail "fork picker: the fork kept the chosen message"
+printf 'PASS: /fork opens the user-message picker; choosing forks before it and refills the editor\n'
+
+drive7 forkfirst tui -c <<'EOF2'
+expect first question
+send /fork\r
+expect Fork from Message
+send \e[A
+send \r
+expect forked: a new conversation
+expect > first question
+send \x15
+send \x04
+EOF2
+printf 'PASS: forking from the first message starts an empty conversation with its text in the editor\n'
+
+drive7 changelog <<'EOF2'
+expect pic fake/m
+send /changelog\r
+expect What's New
+expect ## 2026-11-20
+send \x04
+EOF2
+newest=$(grep -m1 '^## ' "$(dirname "$0")/../../CHANGELOG.md" | sed 's/^## //')
+perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/changelog.tx" | grep -qF "## $newest" || fail "changelog: the newest entry ($newest) is not shown"
+printf 'PASS: /changelog shows the newest entries\n'
+
+(
+    n=0
+    until grep -aqF 'reloaded:' "$T/reload.tx" 2>/dev/null; do
+        n=$((n + 1))
+        [ "$n" -lt 600 ] || exit 0
+        sleep 0.05
+    done
+    mkdir -p "$HOME/.pic/skills/reloadme"
+    printf -- '---\nname: reloadme\ndescription: A freshly reloaded skill\n---\nDo it.\n' > "$HOME/.pic/skills/reloadme/SKILL.md"
+    : > "$T/skill-made"
+) &
+rpid=$!
+drive7 reload <<'EOF2'
+expect pic fake/m
+send /reload\r
+expect reloaded:
+waitfile $T/skill-made
+send /skill:reloadm
+wait 300
+send \x15
+send /reload\r
+expect skills;
+send /skill:reloadm
+expect A freshly reloaded skill
+send \x15
+send \x04
+EOF2
+wait "$rpid" 2>/dev/null || :
+perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/reload.tx" | grep -c 'A freshly reloaded skill' | grep -qx 1 || fail "reload: the new skill showed before /reload"
+printf 'PASS: /reload picks up a new skill\n'
