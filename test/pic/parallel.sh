@@ -16,7 +16,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/pic-parallel.XXXXXX")
 export HOME="$T/home"
 mkdir -p "$HOME"
 spid=
-cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null; rm -rf -- "$T"; }
+cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 export ANTHROPIC_API_KEY=pic-parallel-test-key
