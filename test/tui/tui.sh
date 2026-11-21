@@ -1502,3 +1502,47 @@ after=$(ls "$T/log8" | wc -l | tr -d ' ')
 grep -l 'keep the names' "$T/log8/$((before + 3)).req" > /dev/null || fail "compact: the summary request lacks the focus"
 "$PIC" --db "$T/j8" --workspace "$T/ws8" dump | grep -q '^entry .* compaction |' || fail "compact: no compaction journaled"
 printf 'PASS: /compact compacts at once and says what it did\n'
+
+# A resume that cannot finish the request here (its model's key is not in
+# this shell) leaves it unfinished and the offer standing; Esc still drops it.
+mkdir -p "$T/log9" "$T/ws9"
+"$SERVER" "$T/port9" "$T/log9" 300 "hang:$S/text.sse:200" "sse:$S/text.sse" &
+spid9=$!
+trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$spid6" "$spid8" "$spid9" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
+i=0
+while [ ! -s "$T/port9" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 9"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]},"fake9":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$PIC_TUI_KEY9","models":[{"id":"k","contextWindow":200000}]}}}' \
+    "$(cat "$T/port9")" "$(cat "$T/port9")" > "$T/models9.json"
+export PIC_MODELS_FILE="$T/models9.json"
+drive9() { # NAME [pic args]: the ninth journal and workspace
+    name=$1
+    shift
+    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --tui-mode regular --db "$T/j9" --workspace "$T/ws9" --model fake/m "$@" ||
+        fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
+}
+PIC_TUI_KEY9=pic-tui-key9 drive9 kill9 --model fake9/k <<'EOF2'
+expect pic fake9/k
+send needs its key\r
+expect Working
+waitfile $T/log9/1.req
+signal 9
+EOF2
+pkill -9 -f -- "--db $T/j9 " 2>/dev/null || :
+i=0
+while pgrep -f -- "--db $T/j9 " > /dev/null 2>&1; do i=$((i + 1)); [ "$i" -lt 200 ] || fail "orphan request child 9"; sleep 0.05; done
+unset PIC_TUI_KEY9 # a prefix on a function call persists in POSIX sh
+drive9 nokey9 tui -c <<'EOF2'
+expect needs its key
+expect the last request was interrupted: Enter to resume, Esc to drop it
+send \r
+expect left unfinished: its model fake9/k needs
+expect the last request was interrupted: Enter to resume, Esc to drop it
+send \e
+expect interrupted request dropped
+send \x04\x04
+expect pic: conversation
+EOF2
+"$PIC" --db "$T/j9" --workspace "$T/ws9" dump | grep -q '^submission 1 .* failed | needs its key error=cancelled' ||
+    fail "nokey9: $("$PIC" --db "$T/j9" --workspace "$T/ws9" dump | grep '^submission')"
+"$PIC" --db "$T/j9" --workspace "$T/ws9" check > /dev/null || fail "nokey9: integrity"
+printf 'PASS: a resume that cannot have its model keeps the offer; Esc then drops it\n'

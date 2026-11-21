@@ -2495,10 +2495,41 @@ static int switch_provider(pic_store *s, pic_provider *provider, sqlite3_int64 s
     return rc;
 }
 
+/* The request pic_run takes next: the oldest admitted one, the running
+ * conversation's first (only its own with session_only), passing over the
+ * NSKIP in SKIP. 0 when none; -1 on error. */
+static int next_admitted(pic_store *s, const sqlite3_int64 *skip, size_t nskip, sqlite3_int64 *out) {
+    sqlite3_stmt *q = NULL;
+    int step;
+    *out = 0;
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT id FROM pic_submission WHERE status='admitted' AND (?2 = 0 OR session_id IS"
+                           " (SELECT session_id FROM pic_submission WHERE id = ?1)) ORDER BY session_id IS NOT"
+                           " (SELECT session_id FROM pic_submission WHERE id = ?1), id",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, (sqlite3_int64)s->running);
+    sqlite3_bind_int64(q, 2, (sqlite3_int64)s->session_only);
+    while (!*out && (step = sqlite3_step(q)) == SQLITE_ROW) {
+        sqlite3_int64 id = sqlite3_column_int64(q, 0);
+        size_t i = 0;
+        while (i < nskip && skip[i] != id) {
+            i++;
+        }
+        *out = i == nskip ? id : 0;
+    }
+    sqlite3_finalize(q);
+    return 0;
+}
+
 int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds) {
     int any_failed = 0;
     sqlite3_int64 open = 0; /* the request events are being sent for */
     char failure[PIC_ERR_CAP] = "";
+    /* Requests whose own model cannot be had here: left admitted for a run that has it. */
+    sqlite3_int64 skip[64];
+    size_t nskip = 0;
     for (;;) {
         sqlite3_int64 submission = 0;
         int rc;
@@ -2511,11 +2542,7 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
             return -1;
         }
         /* The oldest admitted request, the running conversation's first. */
-        if (query_int2(s,
-                       "SELECT id FROM pic_submission WHERE status='admitted' AND (?2 = 0 OR session_id IS"
-                       " (SELECT session_id FROM pic_submission WHERE id = ?1)) ORDER BY session_id IS NOT"
-                       " (SELECT session_id FROM pic_submission WHERE id = ?1), id LIMIT 1",
-                       (sqlite3_int64)s->running, (sqlite3_int64)s->session_only, &submission) != 0) {
+        if (next_admitted(s, skip, nskip, &submission) != 0) {
             return -1;
         }
         /* Commands steer the conversation pic was asked to run; other
@@ -2536,18 +2563,26 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
             request_event(s, provider, open, 0);
         }
         if (submission && open != submission && switch_provider(s, provider, submission) != 0) {
-            /* Its model cannot be had (no key, gone from the registry): it
-             * fails with why, rather than run with another or block its
-             * conversation. */
-            (void)snprintf(failure, sizeof failure, "%s", s->err);
-            if (pic_begin(s) != 0 || fail_submission(s, submission, failure) != 0 || pic_commit(s) != 0) {
-                pic_rollback(s);
+            /* Its model cannot be had here (no key, gone from the registry):
+             * it is never run with another, nor failed for it; it stays
+             * admitted, untouched, for a run that has the model. */
+            char *sid = NULL, why[PIC_ERR_CAP];
+            sqlite3_stmt *q = NULL;
+            if (sqlite3_prepare_v2(s->db, "SELECT session_id FROM pic_submission WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(q, 1, submission);
+                sid = sqlite3_step(q) == SQLITE_ROW ? dup_col(q, 0) : NULL;
+            }
+            sqlite3_finalize(q);
+            (void)snprintf(why, sizeof why, "request %lld of conversation %s left unfinished: %s", (long long)submission,
+                           sid ? sid : "-", s->err);
+            free(sid);
+            fprintf(stderr, "pic: %s\n", why);
+            if (nskip == sizeof skip / sizeof skip[0]) {
+                (void)snprintf(s->err, sizeof s->err, "%s", why);
                 return -1;
             }
-            request_event(s, provider, submission, 1);
-            request_event(s, provider, submission, 0);
-            any_failed = 1;
-            open = 0;
+            skip[nskip++] = submission;
+            open = 0; /* its predecessor's end event went out above */
             continue;
         }
         if (submission && open != submission) {
@@ -2575,8 +2610,11 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
         if (submission == 0) {
             if (any_failed) {
                 (void)snprintf(s->err, sizeof s->err, "%s", failure);
+            } else if (nskip) {
+                (void)snprintf(s->err, sizeof s->err, "%zu unfinished request%s left for a run that has %s model", nskip,
+                               nskip == 1 ? "" : "s", nskip == 1 ? "its" : "their");
             }
-            return any_failed ? -1 : 0;
+            return any_failed || nskip ? -1 : 0;
         }
         rc = run_pending_effect(s, workspace, exec_seconds, submission);
         /* PostToolUse after each call; again before the next reply, for a
@@ -2914,6 +2952,8 @@ int pic_sessions_json(pic_store *s, FILE *out) {
             " 'running', json(iif(EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'),"
             "   'true', 'false')),"
             " 'pending', (SELECT u.request_key FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'"
+            "   ORDER BY u.id LIMIT 1),"
+            " 'pendingModel', (SELECT u.model FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'"
             "   ORDER BY u.id LIMIT 1),"
             " 'first', (SELECT u.content FROM pic_submission u WHERE u.session_id = s.id ORDER BY u.id LIMIT 1),"
             " 'forkedFrom', s.forked_from,"

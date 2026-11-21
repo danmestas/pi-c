@@ -833,6 +833,17 @@ static int provider_for(pic_store *s, pic_provider *p, const char *model, const 
         return 0;
     }
     memset(&next, 0, sizeof next);
+    { /* a model with no key here is not this run's to finish (nor to fail) */
+        pic_model m;
+        if (pic_model_resolve(model, &m, s->err, sizeof s->err) != 0) {
+            return -1;
+        }
+        if (!pic_model_available(m.provider)) {
+            (void)snprintf(s->err, sizeof s->err, "its model %s needs a key: set %s or run `pic login %s`", model,
+                           m.key_env[0] ? m.key_env : "the provider's key variable", m.provider);
+            return -1;
+        }
+    }
     thinking_opt = thinking && *thinking ? thinking : NULL;
     rc = model_provider(&next, model, built_url, built_workspace, s->err, sizeof s->err);
     thinking_opt = saved;
@@ -1034,6 +1045,7 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
         (void)snprintf(last_session, sizeof last_session, "%s", joined);
     }
     s->provider_for = provider_for;
+    s->session_only = 1; /* its own conversation's requests: another's unfinished one is left to it */
     pic_events_init(&events, stdout, stderr, json_events, !json_events && (force_stream || isatty(STDOUT_FILENO)));
     s->events = &events;
     if (context_window >= 0) {

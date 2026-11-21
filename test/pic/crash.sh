@@ -400,3 +400,77 @@ if [ -n "${SERVER:-}" ]; then
     pic check > /dev/null || fail "admitted-model: integrity"
     printf 'PASS: a killed request resumes with its own model and thinking level\n'
 fi
+
+# A request whose own model cannot be had here (gone from the registry, or no
+# key in this shell) is neither run with another nor failed: it stays
+# admitted, its unfinished tool call untouched, the journal opens and passes
+# pic check, and a later run that has the key finishes it.
+if [ -n "${SERVER:-}" ] && [ "$FAULTS" = yes ]; then
+    fresh skip-model
+    mkdir "$T/slog"
+    "$SERVER" "$T/sport" "$T/slog" 60 "sse:$S/text.sse" &
+    sspid=$!
+    i=0
+    while [ ! -s "$T/sport" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "skip-model: server"; sleep 0.05; done
+    printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$PIC_SKIP_KEY","models":[{"id":"a","contextWindow":200000,"reasoning":true}]}}}' \
+        "$(cat "$T/sport")" > "$T/models.json"
+    pic submit job-1 'make notes' > /dev/null
+    rc=0
+    env PIC_CRASH_AT=after-started:1 "$PIC" --db "$DB" --workspace "$WS" run --script "$T/script" 2>/dev/null || rc=$?
+    [ "$rc" = 77 ] || fail "skip-model: expected a crash, got $rc"
+    sqlite3 "$DB" "UPDATE pic_submission SET model = 'gone/x', thinking = 'medium'"
+    rc=0
+    env -u PIC_SKIP_KEY "$PIC" --db "$DB" --workspace "$WS" --model anthropic/claude-opus-5-5 run 2> "$T/skip1.err" || rc=$?
+    [ "$rc" != 0 ] || fail "skip-model: a gone model reported success"
+    grep -q 'request 1 of conversation .* left unfinished: .*gone' "$T/skip1.err" || fail "skip-model: $(cat "$T/skip1.err")"
+    pic check > /dev/null || fail "skip-model: gone model: integrity"
+    pic dump | grep -q '^submission 1 job-1 admitted ' || fail "skip-model: gone model failed the request"
+    sqlite3 "$DB" "UPDATE pic_submission SET model = 'fake/a', thinking = 'high'"
+    rc=0
+    env -u PIC_SKIP_KEY "$PIC" --db "$DB" --workspace "$WS" --model anthropic/claude-opus-5-5 run 2> "$T/skip2.err" || rc=$?
+    [ "$rc" != 0 ] || fail "skip-model: a missing key reported success"
+    grep -q 'its model fake/a needs a key: set PIC_SKIP_KEY' "$T/skip2.err" || fail "skip-model: $(cat "$T/skip2.err")"
+    pic check > /dev/null || fail "skip-model: no key: integrity"
+    pic dump | grep -q '^submission 1 job-1 admitted ' || fail "skip-model: no key failed the request"
+    [ ! -e "$T/slog/1.req" ] || fail "skip-model: a request went out"
+    env PIC_SKIP_KEY=pic-skip-key "$PIC" --db "$DB" --workspace "$WS" --model anthropic/claude-opus-5-5 run > /dev/null 2> "$T/skip3.err" ||
+        fail "skip-model: with the key: $(cat "$T/skip3.err")"
+    pic dump | grep -q '^submission 1 job-1 answered ' || fail "skip-model: not finished with the key"
+    [ "$(cat "$WS/notes.txt")" = "hello from pic" ] || fail "skip-model: the pending write did not run"
+    grep -q '"model":"a"' "$T/slog/1.req" || fail "skip-model: not its own model"
+    pic check > /dev/null || fail "skip-model: integrity after"
+    kill "$sspid" 2>/dev/null || true
+    wait "$sspid" 2>/dev/null || true
+    printf 'PASS: a request whose model cannot be had is left unfinished, not failed, and finished later\n'
+fi
+
+# A pic ask runs its own conversation's requests only: another conversation's
+# crashed request is left for that conversation (pic tui -c offers it), not
+# finished or failed by a message elsewhere.
+if [ -n "${SERVER:-}" ]; then
+    fresh scoped-ask
+    mkdir "$T/alog"
+    # 1: A's reply, killed; 2: B's reply; 3: A's, resumed.
+    "$SERVER" "$T/aport" "$T/alog" 60 "hang:$S/text.sse:200" "sse:$S/text.sse" "sse:$S/text.sse" &
+    aspid=$!
+    i=0
+    while [ ! -s "$T/aport" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "scoped-ask: server"; sleep 0.05; done
+    printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"a","contextWindow":200000}]}}}' \
+        "$(cat "$T/aport")" > "$T/models.json"
+    "$PIC" --db "$DB" --workspace "$WS" --model fake/a ask 'conversation A' > /dev/null 2>&1 &
+    victim=$!
+    await "$T/alog/1.req"
+    kill -9 "$victim"
+    wait "$victim" 2>/dev/null || true
+    pic --model fake/a ask 'conversation B' > /dev/null 2> "$T/scoped.err" || fail "scoped-ask: B: $(cat "$T/scoped.err")"
+    pic dump | grep -q '^submission 1 .* admitted | conversation A' || fail "scoped-ask: A was touched: $(pic dump | grep '^submission')"
+    pic dump | grep -q '^submission 2 .* answered | conversation B' || fail "scoped-ask: B not answered"
+    grep -q 'conversation A' "$T/alog/2.req" && fail "scoped-ask: B's request carried A"
+    a=$(sqlite3 "$DB" "SELECT session_id FROM pic_submission WHERE id = 1")
+    pic --model fake/a run --session "$a" > /dev/null 2>&1 || fail "scoped-ask: A not resumable"
+    pic dump | grep -q '^submission 1 .* answered | conversation A' || fail "scoped-ask: A not finished"
+    pic check > /dev/null || fail "scoped-ask: integrity"
+    kill "$aspid" 2>/dev/null || true
+    wait "$aspid" 2>/dev/null || true
+    printf 'PASS: a pic ask leaves another conversation'"'"'s unfinished request alone\n'
+fi

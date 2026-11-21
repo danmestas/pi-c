@@ -170,7 +170,8 @@ typedef struct {
     int skip_user;    /* the next user message event is the request's own, already shown */
     /* The continued conversation's request a crash left unfinished (its key),
      * offered to resume (Enter) or drop (Esc); "" when none. */
-    char unfinished[96];
+    char unfinished[96], unfinished_model[200];
+    int resuming; /* the child finishes the unfinished request */
     int compacting; /* the child is /compact's: it ends with no agent_end, its refusal on stderr */
     int finishing;    /* its last reply is in: the child is about to settle, so new messages wait for the next request */
     int clear_sent, clear_notice; /* a clear_queue is out; say what was restored when it answers */
@@ -1128,11 +1129,11 @@ static void reset_screen(app *a);
  * unlocked it: ask for the passphrase here, on the terminal (the request
  * child has none), so the child gets the key by pic_cred_handoff. 0 to go
  * on, -1 when it stays locked (the error is shown). */
-static int unlock_for(app *a) {
+static int unlock_for(app *a, const char *model) {
     pic_model m;
     char err[256];
     int rc;
-    if (pic_model_resolve(a->model, &m, err, sizeof err) != 0 || !pic_cred_needs_unlock(m.provider, m.key_env, m.key_literal)) {
+    if (pic_model_resolve(model, &m, err, sizeof err) != 0 || !pic_cred_needs_unlock(m.provider, m.key_env, m.key_literal)) {
         return 0;
     }
     (void)tui_render_pause(a->r);
@@ -1154,7 +1155,7 @@ static void start_request(app *a, const char *msg, const tui_attachment *images,
     const char *args[4 + 2 * PIC_REQUEST_IMAGES + 2];
     char paths[PIC_REQUEST_IMAGES][24];
     int fds[PIC_REQUEST_IMAGES], n = 0, nfd = 0, bad = 0;
-    if (unlock_for(a) != 0) {
+    if (unlock_for(a, a->model) != 0) {
         tui_editor_set(a->ed, msg);
         return;
     }
@@ -1228,15 +1229,15 @@ static int drop_unfinished(app *a) {
  * request's. */
 static void resume_unfinished(app *a) {
     const char *args[] = {"--json", "--commands", "run", "--session", a->conversation, NULL};
-    if (unlock_for(a) != 0) {
+    if (unlock_for(a, a->unfinished_model[0] ? a->unfinished_model : a->model) != 0) { /* its own model's key */
         return;
     }
     if (spawn_in(a, &a->run, args, 1) != 0) {
         notice(a, RED, "pic: could not resume the request: %s", strerror(errno));
         return;
     }
-    a->unfinished[0] = '\0';
     request_started(a, "pic --json run --session");
+    a->resuming = 1; /* the offer stands until the request has ended */
 }
 
 /* Pi's /compact: at once, in a child whose events (compaction_start and
@@ -1247,7 +1248,7 @@ static void compact_start(app *a, const char *focus) {
         notice(a, RED, "Nothing to compact (session too small)");
         return;
     }
-    if (unlock_for(a) != 0) {
+    if (unlock_for(a, a->model) != 0) {
         return;
     }
     if (spawn_in(a, &a->run, args, 0) != 0) {
@@ -1845,6 +1846,19 @@ static void pump(app *a) {
             a->seen_end = 1;
             a->compacting = 0;
         }
+        if (a->resuming) { /* ended: done with it; else the offer stands (no key here, say) */
+            int ended = a->seen_end;
+            a->resuming = 0;
+            if (ended) {
+                a->unfinished[0] = '\0';
+            } else {
+                if (a->run.errbuf.len) {
+                    notice(a, RED, "%s", a->run.errbuf.buf);
+                }
+                notice(a, YELLOW, "the last request was interrupted: Enter to resume, Esc to drop it");
+                a->seen_end = 1;
+            }
+        }
         if (!a->seen_end) {
             if (a->run.errbuf.len) {
                 notice(a, RED, "%s", a->run.errbuf.buf);
@@ -1986,7 +2000,7 @@ static void resume(app *a, const char *id) {
     a->name[0] = a->unfinished[0] = '\0';
     if (run_sync(a, args, &out) == 0) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
-            char *lid, *name, *pending;
+            char *lid, *name, *pending, *model;
             nl = strchr(line, '\n');
             if (nl) {
                 *nl = '\0';
@@ -1994,12 +2008,15 @@ static void resume(app *a, const char *id) {
             lid = jget(a, line, "$.id");
             name = jget(a, line, "$.name");
             pending = jget(a, line, "$.pending");
+            model = jget(a, line, "$.pendingModel");
             if (lid && strcmp(lid, id) == 0 && name) {
                 (void)snprintf(a->name, sizeof a->name, "%s", name);
             }
             if (lid && strcmp(lid, id) == 0 && pending && !a->working) {
                 (void)snprintf(a->unfinished, sizeof a->unfinished, "%s", pending);
+                (void)snprintf(a->unfinished_model, sizeof a->unfinished_model, "%s", model ? model : "");
             }
+            free(model);
             free(lid);
             free(name);
             free(pending);

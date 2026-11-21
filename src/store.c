@@ -77,6 +77,8 @@ static const char schema_sql[] =
      * from_seq: they belong to the conversation's latest request, after its
      * end, as a branch summary does. */
     "  from_seq INTEGER);"
+    /* A tool call's result entry, found by its effect. */
+    "CREATE INDEX IF NOT EXISTS pic_entry_effect ON pic_entry(effect_id);"
     /* One row per tool call; an assistant entry may carry several. */
     "CREATE TABLE IF NOT EXISTS pic_effect("
     "  id INTEGER PRIMARY KEY,"
@@ -523,14 +525,23 @@ static int migrate_from_12(pic_store *s) {
            "UPDATE pic_meta SET value='13' WHERE key='schema_version'");
 }
 
-/* Version 13 did not keep the model a request was admitted with. */
+/* Version 13 had no index of result entries by effect (version 14 added it). */
 static int migrate_from_13(pic_store *s) {
+    return pic_exec(s, "CREATE INDEX IF NOT EXISTS pic_entry_effect ON pic_entry(effect_id);"
+                       "UPDATE pic_meta SET value='14' WHERE key='schema_version'");
+}
+
+/* Version 14 did not keep the model a request was admitted with. Both of
+ * 15's changes apply here, each only if missing, so a journal that reached
+ * 14 either way (with or without the index) arrives the same. */
+static int migrate_from_14(pic_store *s) {
     if (!has_column(s, "pic_submission", "model") &&
         pic_exec(s, "ALTER TABLE pic_submission ADD COLUMN model TEXT;"
                     "ALTER TABLE pic_submission ADD COLUMN thinking TEXT") != 0) {
         return -1;
     }
-    return pic_exec(s, "UPDATE pic_meta SET value='14' WHERE key='schema_version'");
+    return pic_exec(s, "CREATE INDEX IF NOT EXISTS pic_entry_effect ON pic_entry(effect_id);"
+                       "UPDATE pic_meta SET value='15' WHERE key='schema_version'");
 }
 
 /* Steps an older journal up to the current version, one version at a time. */
@@ -568,6 +579,8 @@ static int migrate(pic_store *s) {
             rc = migrate_from_12(s);
         } else if (strcmp(version, "13") == 0) {
             rc = migrate_from_13(s);
+        } else if (strcmp(version, "14") == 0) {
+            rc = migrate_from_14(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }
