@@ -6,6 +6,7 @@ here with each landing; `/changelog` shows this file.
 ## 2026-11-21
 
 - Lapse compaction is on by default: a conversation above 100000 tokens that has sat idle past the prompt cache's lifetime is compacted before its next request, since the cache is cold anyway (in a replay of 28 real sessions this cost 38% less). One such lapse in ten is left uncompacted at random so `pic usage --lapse` can show what compaction actually saved; `lapseHoldout` sets the share.
+- Nothing user-facing: every source file now has a recorded tier (core, bundled, client, data), and the docs test fails when core reaches for a component or a vendor name.
 - A long CHANGELOG no longer stops pic from building (/changelog's text is compiled in chunks), and the parallel tools test no longer fails on a busy machine.
 - The slash menu scrolls and counts "(selected/total)" as Pi's does; /resume shows forks under their parent conversation; an edit's diff in the transcript carries line numbers.
 - `pic -p` now honours `-c`/`--continue` (the latest conversation) and `--session ID`, as Pi's print mode does; an unknown ID is an error instead of a new conversation.
