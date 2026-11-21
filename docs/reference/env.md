@@ -32,6 +32,7 @@ store (`pic login`). See [credentials](../manual/credentials.md).
 | `PIC_LAPSE` | on, off | lapse compaction, as `--lapse` (setting `lapseCompaction`) |
 | `PIC_LAPSE_SECONDS` | seconds | the cache lifetime lapse compaction assumes, as `--lapse-seconds` |
 | `PIC_LAPSE_FLOOR` | tokens | the context floor for lapse compaction, as `--lapse-floor` |
+| `PIC_LAPSE_HOLDOUT` | 0 to 1 | the share of lapses left uncompacted, as the setting `lapseHoldout` |
 | `PIC_TRIAL` | label | a benchmark arm kept on each request, as `--trial` |
 | `PIC_MAX_REQUESTS` | N | the request cap, as `--max-requests` |
 | `PIC_PI_EXPORT` | 0 | `0` stops `ask`, `chat` and the terminal from writing Pi session lines after each request |

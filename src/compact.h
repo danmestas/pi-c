@@ -53,6 +53,18 @@ void pic_compaction_free(pic_compaction *c);
 /* Pi's estimate of the context the submission's next request sends. */
 int pic_context_tokens(sqlite3 *db, int64_t submission, long *tokens);
 
+/* Lapse compaction's decision and its measurement. Every cold cache before
+ * a request (idle past the cache's lifetime, lapse compaction on) is kept
+ * once in pic_lapse with its arm: small (the context at or under FLOOR),
+ * holdout (drawn at random, the "lapseHoldout" setting or PIC_LAPSE_HOLDOUT
+ * of the rest, left uncompacted so the savings can be measured) or compact.
+ * A kept arm stands on later runs. 1 to compact, 0 not, -1 on error. */
+#define PIC_LAPSE_HOLDOUT 0.1
+int pic_lapse_decide(sqlite3 *db, int64_t submission, int64_t turn, sqlite3_int64 idle, long tokens, long floor);
+/* pic usage --lapse [--json]: the cost from each cold cache to the next in
+ * its session, compacted against held out, with a 95% interval. */
+int pic_lapse_report(sqlite3 *db, int json, FILE *out);
+
 /* A branch summary (Pi's branch-summarization.ts), made when /tree leaves
  * the conversation ending at FROM for entry TARGET: the entries on FROM's
  * path below their common ancestor, newest first within BUDGET tokens (0:

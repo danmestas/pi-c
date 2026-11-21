@@ -1855,10 +1855,13 @@ static int auto_compaction(const pic_provider *provider) {
  * cache cold anyway. Idle is the journal's clock now less the end of the
  * conversation's last reply. Once a lapse is decided (journaled with its
  * first summary attempt) it stands, whatever later runs are set to; and it
- * fires at most once a turn. 1 with *idle set when it is due, 0 when not. */
+ * fires at most once a turn. Past the lifetime, the compaction component
+ * decides (pic_lapse_decide: the floor and the holdout). 1 with *idle set
+ * when it is due, 0 when not. */
 static int lapse_due(pic_store *s, const pic_provider *provider, sqlite3_int64 submission, sqlite3_int64 turn,
                      long tokens, sqlite3_int64 *idle) {
     sqlite3_int64 decided = 0, done = 0, lifetime = s->lapse_seconds >= 0 ? s->lapse_seconds : provider->cache_seconds;
+    int rc;
     if (query_int2(s, "SELECT count(*) FROM pic_generation WHERE submission_id=? AND turn=? AND reason='lapse'", submission,
                    turn, &decided) != 0 ||
         query_int2(s, "SELECT count(*) FROM pic_generation WHERE submission_id=? AND turn=? AND purpose='compaction' AND state='done'",
@@ -1876,7 +1879,7 @@ static int lapse_due(pic_store *s, const pic_provider *provider, sqlite3_int64 s
                    ? -1
                    : 1;
     }
-    if (!s->lapse || lifetime <= 0 || tokens <= s->lapse_floor) {
+    if (!s->lapse || lifetime <= 0) {
         return 0;
     }
     if (query_int(s,
@@ -1885,7 +1888,13 @@ static int lapse_due(pic_store *s, const pic_provider *provider, sqlite3_int64 s
                   submission, idle) != 0) {
         return -1;
     }
-    return *idle > lifetime;
+    if (*idle <= lifetime) {
+        return 0;
+    }
+    if ((rc = pic_lapse_decide(s->db, submission, turn, *idle, tokens, s->lapse_floor)) < 0) {
+        return sql_fail(s);
+    }
+    return rc;
 }
 
 /* Before a reply: compacts the conversation when asked to (pic compact, or a

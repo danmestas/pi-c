@@ -28,8 +28,9 @@ Settings live in `~/.pic/pic.sqlite`. Read and change them with `pic settings [K
 | `branchSummary.reserveTokens` | tokens | 16384 | a branch summary sends at most the window minus this |
 | `branchSummary.skipPrompt` | boolean | false | leave a branch in `/tree` without asking "Summarize branch?" |
 | `retry` | object | none | `retry.enabled`, saved by the RPC command `set_auto_retry`; only RPC mode reads it |
-| `lapseCompaction` | on, off | off | lapse compaction; `--lapse`, `PIC_LAPSE` |
+| `lapseCompaction` | on, off | on | lapse compaction; `--lapse`, `PIC_LAPSE` |
 | `lapseSeconds` | seconds | the cache's lifetime | how long the prompt cache is assumed to live; `--lapse-seconds`, `PIC_LAPSE_SECONDS` |
-| `lapseFloorTokens` | tokens | 20000 | lapse compaction waits below this context; `--lapse-floor`, `PIC_LAPSE_FLOOR` |
+| `lapseFloorTokens` | tokens | 100000 | lapse compaction waits below this context; `--lapse-floor`, `PIC_LAPSE_FLOOR` |
+| `lapseHoldout` | 0 to 1 | 0.1 | the share of lapses left uncompacted, to measure the savings; `PIC_LAPSE_HOLDOUT` |
 | `imageRetentionDays` | days | 30 | `pic prune` drops image bytes older than this; 0 never |
 | `piSessionFiles` | 1, 0 | 0 | also write `~/.pic/sessions` files when exporting Pi session lines |

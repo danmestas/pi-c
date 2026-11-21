@@ -53,6 +53,31 @@ starts with Pi's `branch_summary` entry.
 The defaults are in [settings](../reference/settings.md). `pic compact [ID [INSTRUCTIONS]]` and
 `/compact [FOCUS]` compact before the next request.
 
+### Compacting a conversation you come back to
+
+The provider keeps a conversation's prompt cached for a while (five minutes by default, an hour
+with `cacheRetention` long). Come back later and the next request pays to send the whole
+conversation again, so pic compacts it first when it is above 100000 tokens, which costs less: in
+a replay of 28 real long sessions it cut the cost of the next three requests by 38% with about the
+same results. `--lapse off` (setting `lapseCompaction`) turns this off; `--lapse-floor` sets the
+size and `--lapse-seconds` the cache lifetime pic assumes. Details are in [benchmarks](benchmarks.md).
+
+To show what this saves rather than estimate it, pic leaves one such return in ten uncompacted, at
+random (setting `lapseHoldout`, from 0 to 1; 0 never holds one out). `pic usage --lapse` compares
+the cost from each return to the next one in that conversation, compacted against held out:
+
+```
+cold caches: 41 compacted, 5 held out, 12 under the floor
+cost from each to the next in its session: compacted $0.9120 on average, held out $1.4740
+compacted / held out: 0.62 (95% interval 0.48 to 0.81)
+saved: $23.04 over 41 compactions (95% interval $11.20 to $31.90)
+```
+
+It says "not enough to compare yet" until each side has five. Because the held-out returns are
+chosen at random, the comparison is fair, but it is only as sure as its interval: with few
+held-out returns the interval is wide, and a raised `lapseHoldout` narrows it sooner at the price
+of fewer compactions.
+
 ## Exporting
 
 `pic export --html ID` writes a conversation as one self-contained HTML page, `pic export --pi`
