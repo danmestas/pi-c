@@ -177,6 +177,13 @@ typedef struct {
     int abort_sent;   /* Esc sent abort over the pipe: SIGINT is the next rung */
     double cost;      /* the session's cost so far, when usage events carry one */
     int ctrl_c_armed; /* a second Ctrl-C quits */
+    long d_at;        /* a Ctrl+D on an empty editor was pressed at this time (ms): a second within QUIT_WINDOW_MS quits */
+    /* Ctrl+R: reverse search through the editor's history */
+    struct {
+        int on, fail; /* open; the query has no match (the last one shown stays) */
+        char q[256];
+        long at;      /* the history entry shown, -1: none */
+    } hs;
     /* /resume picker */
     char **pick_ids, **pick_rows;
     int npick, pick_at, picking;
@@ -248,6 +255,8 @@ typedef struct {
  * disk or a loaded machine, where recording the cancellation can take
  * seconds and is worth waiting for. */
 #define STOP_GRACE_MS 10000
+/* Claude Code: Ctrl+D on an empty editor exits only when pressed twice within this long. */
+#define QUIT_WINDOW_MS 800
 
 enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK };
 
@@ -594,7 +603,9 @@ static void draw(app *a) {
     } else {
         const char *bsgr = DIM, *bst = "";
         char bbuf[1024];
-        if (a->working) {
+        if (a->flash[0] && now_ms() < a->flash_until) {
+            bst = a->flash;
+        } else if (a->working) {
             char retry[160];
             if (a->retry_n > 0) {
                 tui_retry_status(a->retry_n, a->retry_max, a->retry_delay, now_ms() - a->retry_at, retry, sizeof retry);
@@ -603,8 +614,6 @@ static void draw(app *a) {
                            a->interrupted ? "Stopping\xe2\x80\xa6" : a->retry_n > 0 ? retry : a->status[0] ? a->status : "Working\xe2\x80\xa6 (esc to interrupt)");
             bst = bbuf;
             bsgr = a->retry_n > 0 || a->status[0] ? YELLOW : DIM;
-        } else if (a->flash[0] && now_ms() < a->flash_until) {
-            bst = a->flash;
         } else if (a->status[0]) {
             bst = a->status;
             bsgr = YELLOW;
@@ -631,7 +640,18 @@ static void draw(app *a) {
             const char *bc = editor_border(a);
             (void)tui_border_line_in(bc, bsgr, bst, cols, &tail); /* Pi's editor: status in the top border */
             before = tail.n;
-            if (tui_editor_render(a->ed, cols, &tail, &er, &ec) == 0) {
+            if (a->hs.on) { /* readline's prompt: the entry found, the query at the cursor */
+                const char *pre = a->hs.fail ? "(failed reverse-i-search)`" : "(reverse-i-search)`";
+                const char *m = a->hs.at >= 0 ? tui_editor_history_at(a->ed, (size_t)a->hs.at) : "";
+                char row[1024];
+                (void)snprintf(row, sizeof row, "%s%s': %.*s", pre, a->hs.q, (int)strcspn(m, "\n"), m);
+                add_fit(&tail, "", row, (int)cols);
+                crow = (int)before;
+                ccol = (int)tui_width(pre, strlen(pre)) + (int)tui_width(a->hs.q, strlen(a->hs.q));
+                if (ccol >= (int)cols) {
+                    ccol = (int)cols - 1;
+                }
+            } else if (tui_editor_render(a->ed, cols, &tail, &er, &ec) == 0) {
                 crow = (int)before + er;
                 ccol = ec;
             }
@@ -2390,6 +2410,32 @@ static void themes_load(app *a) {
     free(set);
 }
 
+/* The first key an action is bound to as Pi's search box shows it ("Shift+Enter", "Option+x" on a Mac), or "Unbound". */
+static void key_label(const char *action, const tui_keymap *km, char *out, size_t cap) {
+    char keys[160];
+    size_t n = 0;
+    keys[0] = '\0';
+    tui_keymap_keys(km, (size_t)tui_keymap_find(action), keys, sizeof keys);
+    keys[strcspn(keys, ",")] = '\0';
+    if (!keys[0]) {
+        (void)snprintf(out, cap, "Unbound");
+        return;
+    }
+    for (const char *p = keys; *p && n + 8 < cap;) {
+        size_t len = strcspn(p, "+");
+        char part[24];
+        (void)snprintf(part, sizeof part, "%.*s", (int)len, p);
+#ifdef __APPLE__
+        if (strcmp(part, "alt") == 0) {
+            (void)snprintf(part, sizeof part, "option");
+        }
+#endif
+        part[0] = (char)toupper((unsigned char)part[0]);
+        n += (size_t)snprintf(out + n, cap - n, "%s%s", n ? "+" : "", part);
+        p += len + (p[len] == '+' ? 1 : 0);
+    }
+}
+
 /* (Re)reads ~/.pic/keybindings.json over Pi's defaults. */
 static void keys_load(app *a) {
     char path[1024], *text = NULL, *w = NULL, letters[40];
@@ -2415,6 +2461,12 @@ static void keys_load(app *a) {
         char bottom[120];
         tui_keymap_keys(a->km, (size_t)tui_keymap_find("tui.altScreen.bottom"), bottom, sizeof bottom);
         tui_render_jump_key(bottom);
+    }
+    {
+        char prev[32], next[32];
+        key_label("tui.altScreen.searchPrevious", a->km, prev, sizeof prev);
+        key_label("tui.altScreen.searchNext", a->km, next, sizeof next);
+        tui_render_search_keys(a->r, prev, next);
     }
 }
 
@@ -3603,9 +3655,13 @@ static void copy_text(const char *t) {
     }
 }
 
-static void flash(app *a, const char *msg) {
+static void flash_for(app *a, const char *msg, long ms) {
     (void)snprintf(a->flash, sizeof a->flash, "%s", msg);
-    a->flash_until = now_ms() + 1500;
+    a->flash_until = now_ms() + ms;
+}
+
+static void flash(app *a, const char *msg) {
+    flash_for(a, msg, 1500);
 }
 
 /* Fullscreen: the transcript selection to the clipboard (Pi's
@@ -3640,6 +3696,9 @@ static const char hotkeys_extra[] =
     "  fullscreenCopyOnSelect is false)\n"
     "  Enter while a reply runs: steer it (Claude Code); Up on the first line pulls queued messages back; Esc Esc clears a draft\n"
     "  \\ then Enter: a newline (Claude Code)    Ctrl+L redraws the screen (Claude Code); the model picker is /model, Alt+P\n"
+    "  Ctrl+D on an empty editor: press twice within 800 ms to exit (Claude Code)\n"
+    "  Ctrl+R: search prompt history; type to filter, Ctrl+R again for an older match, Enter takes it into the editor, Esc cancels\n"
+    "  Fullscreen search: the keys listed under Fullscreen; while the box is open typing goes to the query\n"
     "Defaults that differ from Pi are in the README (Mac Terminal and iTerm2 send these without Option as Meta).\n"
     "Rebind any action in ~/.pic/keybindings.json (Pi's format); /reload applies it.";
 
@@ -4247,11 +4306,176 @@ static void clipboard_paste(app *a) {
     tui_clip_free(&c);
 }
 
+/* ---- Ctrl+R: reverse search through the prompt history ---------------------- */
+
+static void hs_find(app *a, long from) {
+    long at = tui_editor_history_find(a->ed, a->hs.q, from);
+    a->hs.fail = at < 0;
+    if (at >= 0) {
+        a->hs.at = at;
+    }
+}
+
+static void hs_open(app *a) {
+    a->hs.on = 1;
+    a->hs.q[0] = '\0';
+    a->hs.at = -1;
+    hs_find(a, -1);
+    a->hs.fail = 0;
+}
+
+/* Readline's keys: typing filters, Ctrl+R again goes to an older match, Enter accepts the entry into the
+ * editor (it is not sent), Esc or Ctrl+C cancels. Cursor and Tab keys accept it and then act on the editor.
+ * 1 when the key was used here. */
+static int hs_key(app *a, const tui_key *k) {
+    size_t n = strlen(a->hs.q);
+    switch (k->kind) {
+    case TUI_KEY_CHAR:
+        if (n + strlen(k->text) < sizeof a->hs.q) {
+            (void)snprintf(a->hs.q + n, sizeof a->hs.q - n, "%s", k->text);
+            hs_find(a, a->hs.at);
+        }
+        return 1;
+    case TUI_KEY_PASTE:
+        for (size_t i = 0; i < k->paste_len && n + 1 < sizeof a->hs.q; i++) {
+            a->hs.q[n++] = k->paste[i] == '\n' || k->paste[i] == '\t' ? ' ' : k->paste[i];
+        }
+        a->hs.q[n] = '\0';
+        hs_find(a, a->hs.at);
+        return 1;
+    case TUI_KEY_BACKSPACE:
+        while (n > 0 && ((unsigned char)a->hs.q[n - 1] & 0xC0) == 0x80) {
+            n--;
+        }
+        if (n > 0) {
+            n--;
+        }
+        a->hs.q[n] = '\0';
+        hs_find(a, -1);
+        return 1;
+    case TUI_KEY_KILL_START:
+    case TUI_KEY_DELETE_WORD:
+        a->hs.q[0] = '\0';
+        hs_find(a, -1);
+        return 1;
+    case TUI_KEY_ACTION:
+        if (k->action == TUI_ACT_HISTORY_SEARCH) { /* older */
+            long at = a->hs.at >= 0 ? tui_editor_history_find(a->ed, a->hs.q, a->hs.at - 1) : -1;
+            a->hs.fail = at < 0 || a->hs.at < 1;
+            if (!a->hs.fail) {
+                a->hs.at = at;
+            }
+        }
+        return 1;
+    case TUI_KEY_ENTER:
+        a->hs.on = 0;
+        if (a->hs.at >= 0) {
+            tui_editor_set(a->ed, tui_editor_history_at(a->ed, (size_t)a->hs.at));
+        }
+        return 1;
+    case TUI_KEY_ESC:
+    case TUI_KEY_CTRL_C:
+        a->hs.on = 0;
+        return 1;
+    case TUI_KEY_LEFT:
+    case TUI_KEY_RIGHT:
+    case TUI_KEY_HOME:
+    case TUI_KEY_END:
+    case TUI_KEY_TAB:
+        a->hs.on = 0;
+        if (a->hs.at >= 0) {
+            tui_editor_set(a->ed, tui_editor_history_at(a->ed, (size_t)a->hs.at));
+        }
+        return 0;
+    default:
+        return 1;
+    }
+}
+
+/* ---- the transcript search (Pi's tui.altScreen.search*) ----------------------- */
+
+/* Appends text to the search query, newlines and tabs as spaces. */
+static void search_type(app *a, const char *t, size_t len) {
+    char q[512];
+    size_t n = (size_t)snprintf(q, sizeof q, "%s", tui_render_search_query(a->r));
+    for (size_t i = 0; i < len && n + 1 < sizeof q; i++) {
+        q[n++] = t[i] == '\n' || t[i] == '\t' || t[i] == '\r' ? ' ' : t[i];
+    }
+    q[n] = '\0';
+    tui_render_search_set(a->r, q);
+}
+
+/* While the search box is open it has the keyboard, as Pi's focused overlay does: the search keys, text
+ * for the query, and the viewport's scroll keys; everything else is dropped. Wheel and mouse go on. Runs on
+ * the key as decoded, before the keybindings turn it into what the editor wants (Enter, Escape). 1 when used. */
+static int search_key(app *a, tui_key *k) {
+    char q[512];
+    size_t n;
+    if (k->kind == TUI_KEY_MOUSE) {
+        return 0;
+    }
+    if (a->km && tui_keymap_has(a->km, "tui.altScreen.search", k)) {
+        tui_render_search_close(a->r);
+        return 1;
+    }
+    if (a->km ? tui_keymap_has(a->km, "tui.altScreen.searchNext", k) : k->kind == TUI_KEY_ENTER) {
+        tui_render_search_step(a->r, 1);
+        return 1;
+    }
+    if (a->km && tui_keymap_has(a->km, "tui.altScreen.searchPrevious", k)) {
+        tui_render_search_step(a->r, -1);
+        return 1;
+    }
+    if (a->km ? tui_keymap_has(a->km, "tui.altScreen.searchClose", k) : k->kind == TUI_KEY_ESC) {
+        tui_render_search_close(a->r);
+        return 1;
+    }
+    (void)snprintf(q, sizeof q, "%s", tui_render_search_query(a->r));
+    n = strlen(q);
+    switch (k->kind) {
+    case TUI_KEY_CHAR:
+        search_type(a, k->text, strlen(k->text));
+        return 1;
+    case TUI_KEY_PASTE:
+        search_type(a, k->paste, k->paste_len);
+        return 1;
+    case TUI_KEY_BACKSPACE:
+        while (n > 0 && ((unsigned char)q[n - 1] & 0xC0) == 0x80) {
+            n--;
+        }
+        q[n > 0 ? n - 1 : 0] = '\0';
+        tui_render_search_set(a->r, q);
+        return 1;
+    case TUI_KEY_KILL_START:
+        tui_render_search_set(a->r, "");
+        return 1;
+    case TUI_KEY_DELETE_WORD:
+        while (n > 0 && q[n - 1] == ' ') {
+            n--;
+        }
+        while (n > 0 && q[n - 1] != ' ') {
+            n--;
+        }
+        q[n] = '\0';
+        tui_render_search_set(a->r, q);
+        return 1;
+    default:
+        break;
+    }
+    if (!a->km || tui_keymap_apply(a->km, k)) {
+        (void)scroll_key(a, k);
+    }
+    return 1;
+}
+
 static void on_key(app *a, tui_key *k) {
     int follow_next = 0;
     tui_key enter = {.kind = TUI_KEY_ENTER};
     if (k->kind == TUI_KEY_MOUSE) {
         on_mouse(a, k);
+        return;
+    }
+    if (a->hs.on && hs_key(a, k)) {
         return;
     }
     if (a->ov) {
@@ -4286,6 +4510,9 @@ static void on_key(app *a, tui_key *k) {
     }
     if (k->kind != TUI_KEY_CTRL_C) {
         a->ctrl_c_armed = 0;
+    }
+    if (k->kind != TUI_KEY_CTRL_D) {
+        a->d_at = 0;
     }
     if (k->kind != TUI_KEY_ESC) {
         a->esc_at = 0;
@@ -4323,8 +4550,14 @@ static void on_key(app *a, tui_key *k) {
         }
         return;
     case TUI_KEY_CTRL_D:
-        if (tui_editor_empty(a->ed)) {
-            a->quit = 1;
+        if (tui_editor_empty(a->ed)) { /* Claude Code: a second press within QUIT_WINDOW_MS */
+            long now = now_ms();
+            if (a->d_at && now - a->d_at < QUIT_WINDOW_MS) {
+                a->quit = 1;
+            } else {
+                a->d_at = now;
+                flash_for(a, "press ctrl+d again to exit", QUIT_WINDOW_MS);
+            }
         } else { /* Pi: delete the character under the cursor */
             tui_key del = {.kind = TUI_KEY_DELETE};
             (void)tui_editor_key(a->ed, &del);
@@ -4430,6 +4663,22 @@ static void on_key(app *a, tui_key *k) {
         static const char *const cmds[] = {NULL, "/new", "/tree", "/fork", "/resume"};
         if (k->action == TUI_ACT_REDRAW) {
             tui_render_invalidate(a->r);
+            return;
+        }
+        if (k->action == TUI_ACT_HISTORY_SEARCH) {
+            hs_open(a);
+            return;
+        }
+        if (k->action == TUI_ACT_SEARCH_TOGGLE) { /* Pi's alt-screen search: fullscreen only */
+            (void)tui_render_search_toggle(a->r);
+            return;
+        }
+        if (k->action >= TUI_ACT_SEARCH_NEXT && k->action <= TUI_ACT_SEARCH_CLOSE) { /* a key bound to one of them alone */
+            if (k->action == TUI_ACT_SEARCH_CLOSE) {
+                tui_render_search_close(a->r);
+            } else {
+                tui_render_search_step(a->r, k->action == TUI_ACT_SEARCH_NEXT ? 1 : -1);
+            }
             return;
         }
         if (k->action >= TUI_ACT_SESSION_NEW && k->action <= TUI_ACT_SESSION_RESUME) {
@@ -4728,6 +4977,10 @@ int pic_tui_main(const pic_tui_options *o) {
             tui_keys_flush(a.keys);
         }
         while (tui_keys_next(a.keys, &k)) {
+            if (tui_render_search_active(a.r) && search_key(&a, &k)) {
+                free(k.paste);
+                continue;
+            }
             if (!a.km || tui_keymap_apply(a.km, &k)) { /* Pi's keybindings: a key bound to nothing is dropped */
                 on_key(&a, &k);
             }

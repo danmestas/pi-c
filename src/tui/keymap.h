@@ -16,6 +16,8 @@ enum {
     TUI_ACT_SESSION_NEW, TUI_ACT_SESSION_TREE, TUI_ACT_SESSION_FORK, TUI_ACT_SESSION_RESUME,
     TUI_ACT_SCROLL_HALF_UP, TUI_ACT_SCROLL_HALF_DOWN, TUI_ACT_SCROLL_LINE_UP, TUI_ACT_SCROLL_LINE_DOWN,
     TUI_ACT_REDRAW,
+    TUI_ACT_SEARCH_TOGGLE, TUI_ACT_SEARCH_NEXT, TUI_ACT_SEARCH_PREV, TUI_ACT_SEARCH_CLOSE,
+    TUI_ACT_HISTORY_SEARCH,
 };
 
 /* A key as Pi writes it: modifiers and one base key ("shift+ctrl+p", "pageUp", "]"). */
@@ -42,6 +44,10 @@ int tui_keymap_load(tui_keymap *m, const char *json, size_t n, const char *label
 /* Rewrites a decoded key to the kind of the action it is bound to (for the TUI_KEY_ACTION kind, .action
  * too). Text, pastes and mouse reports pass untouched. 0 when the key is bound to nothing: drop it. */
 int tui_keymap_apply(const tui_keymap *m, tui_key *k);
+
+/* Whether the key as decoded (before tui_keymap_apply: its mods and base) is one of the keys the action is
+ * bound to. For the keys that mean something only in a mode, as the transcript search's Enter and Escape do. */
+int tui_keymap_has(const tui_keymap *m, const char *action, const tui_key *k);
 
 /* The actions in Pi's order. */
 size_t tui_keymap_count(void);

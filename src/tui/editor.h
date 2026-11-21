@@ -63,6 +63,12 @@ char *tui_editor_take(tui_editor *e);
 /* Adds an entry to the history as if it had been submitted (no repeat of
  * the last entry): the way a resumed conversation's messages are recalled. */
 void tui_editor_history_add(tui_editor *e, const char *text);
+/* The history, oldest first, for Ctrl+R: how many entries, one of them, and
+ * the newest entry at or before FROM (-1: the newest) that contains Q, ASCII
+ * case-insensitively (an empty Q matches every entry); its index, or -1. */
+size_t tui_editor_history_count(const tui_editor *e);
+const char *tui_editor_history_at(const tui_editor *e, size_t i);
+long tui_editor_history_find(const tui_editor *e, const char *q, long from);
 int tui_editor_empty(const tui_editor *e);
 void tui_editor_clear(tui_editor *e);
 /* Replaces the text (e.g. queued messages restored), cursor at the end. */
