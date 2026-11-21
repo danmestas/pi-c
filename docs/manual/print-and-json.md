@@ -6,7 +6,9 @@ Print mode follows Pi's: `-p` (or `--print`) takes the prompt as its next argume
 starts with `@` or `-` (`---` excepted), and runs it as `pic ask` does; exit 0 on an answer, 1 on a
 failed or cut-short request or an unreadable `@file`. Piped stdin (when stdin is not a terminal) is
 trimmed and put first, then the `@file` blocks, then the first message, with nothing between them;
-further messages continue the conversation. `--` ends the options.
+further messages continue the conversation. `-c` (or `--continue`) runs the prompt in the latest
+conversation and `--session ID` in that one, before or after `-p`; an ID that names no conversation
+is an error (exit 1, `no session ID`) and nothing is admitted. `--` ends the options.
 
 ```sh
 pic -p "list the TODOs"

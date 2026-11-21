@@ -32,8 +32,8 @@ in the manual topics; this file is the list.
 | `--system-prompt` | TEXT or FILE | `-p`, `ask`, `chat`, `tui` | replaces the system prompt |
 | `--append-system-prompt` | TEXT or FILE | `-p`, `ask`, `chat`, `tui` | adds to the system prompt (repeatable) |
 | `--mode` | rpc | | Pi's RPC mode |
-| `--continue`, `-c` | | `ask`, `tui`, `chat`, `bash`, `--mode rpc` | continue the latest conversation |
-| `--session` | ID | `ask`, `tui`, `chat`, `bash`, `submit`, `--mode rpc` | continue that conversation |
+| `--continue`, `-c` | | `-p`, `ask`, `tui`, `chat`, `bash`, `--mode rpc` | continue the latest conversation |
+| `--session` | ID | `-p`, `ask`, `tui`, `chat`, `bash`, `submit`, `--mode rpc` | continue that conversation |
 | `--image` | PATH | `ask` | attach an image file (png, jpeg, gif, webp) after the text |
 | `--unset` | KEY | `settings` | remove a setting |
 | `--all` | | `models`, `ps` | every model, not only those with a key; finished processes too |
@@ -74,6 +74,7 @@ usage: pic [--workspace DIR] [--db PATH] [--model MODEL] ask [-c | --session ID]
        pic [options] -p [TEXT] [@FILE]... [TEXT]...   Pi's print mode: run one prompt and print the answer;
            --print too; piped stdin comes first in the prompt, then the @files (text as <file name="PATH">,
            images attached), then the first TEXT; each further TEXT continues the conversation;
+           -c or --continue joins the latest conversation, --session ID that one (an unknown ID is an error);
            -- ends the options (what follows is TEXT and @FILE, even with a leading - or @)
        options: --system-prompt TEXT|FILE replaces the system prompt; --append-system-prompt TEXT|FILE adds to it
            (repeat it), as ~/.pic/SYSTEM.md and APPEND_SYSTEM.md do, and the trusted workspace's .pic/ ones
