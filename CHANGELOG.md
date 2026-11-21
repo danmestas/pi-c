@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-21
 
+- Nothing user-facing: pic and the dev build are now compiled from the same generated single-file source as the source bundle (a clean build is about a third faster, a one-file rebuild a few seconds slower), and dev compiler errors and sanitizer traces still name the original src/FILE.c lines.
 - pic now also ships as a source bundle: `make amalgamation` writes `pic-amalgamation-VERSION.tar.gz`, with pic's code as one `pic.c` beside the vendored SQLite, libfossil, zlib and BearSSL sources, built with a single `cc` line.
 - Lapse compaction is on by default: a conversation above 100000 tokens that has sat idle past the prompt cache's lifetime is compacted before its next request, since the cache is cold anyway (in a replay of 28 real sessions this cost 38% less). One such lapse in ten is left uncompacted at random so `pic usage --lapse` can show what compaction actually saved; `lapseHoldout` sets the share.
 - Nothing user-facing: every source file now has a recorded tier (core, bundled, client, data), and the docs test fails when core reaches for a component or a vendor name.

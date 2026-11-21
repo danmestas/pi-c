@@ -5,9 +5,9 @@
 #   - two files define the same static function or variable, typedef, struct, union or enum tag,
 #     or enumerator (a file-local macro is no collision: the generator undefines it at the end of
 #     its file);
-#   - the merged pic.c does not compile under the project's full warning flags, which also catches
-#     a local that shadows another file's static.
-# Usage: sh test/pic/amalgam.sh FILE.c...   (WARN and CC from the environment, as in the Makefile)
+# That the merged pic.c compiles under the full warning flags (which catches a local that shadows
+# another file's static) is `make pic` and `make pic-dev` themselves: they build that unit.
+# Usage: sh test/pic/amalgam.sh FILE.c...
 set -eu
 cd "$(dirname "$0")/../.."
 
@@ -26,12 +26,5 @@ if [ -n "$dups" ]; then
 	rc=1
 fi
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/amalgam.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT INT TERM
-sh tools/amalgamate.sh -l "$@" > "$tmp/pic.c"
-# shellcheck disable=SC2086
-${CC:-cc} ${WARN:--std=c11 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion -Wstrict-prototypes -Wmissing-prototypes -Wvla -Wcast-qual -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -D_GNU_SOURCE -Wno-format-truncation} \
-	-isystem vendor/libfossil -isystem vendor/zlib -isystem vendor/bearssl/inc -DHAVE_LIBFOSSIL_CONFIG_H \
-	-fsyntax-only "$tmp/pic.c" || { echo "amalgam: pic.c does not compile"; rc=1; }
 [ "$rc" = 0 ] && echo "amalgam: ok"
 exit "$rc"

@@ -84,13 +84,13 @@ PIC_SRC := src/store.c src/prune.c src/image.c src/platform.c src/input.c src/us
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/gemini.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/provider_gemini.c src/http.c src/net.c src/xfer.c src/cred.c \
 	src/models.c src/transform.c src/help.c src/main.c
-PIC_HDR := src/pic.h src/tui/highlight.h src/tui/theme.h src/tui/themes.h src/tui/keymap.h src/tui/mjson.h src/tui/theme_dark.inc src/tui/theme_light.inc src/gemini.h src/image.h src/platform.h src/input.h src/ca_bundle.inc src/userdb.h src/sqlar.h src/compact.h src/events.h src/catalog.h src/models.h src/tui/fuzzy.h src/tui/atfile.h src/tui/clipboard.h src/tui/view.h src/tui/transcript.h src/tui/viewport.h src/tui/markdown.h src/tui/tui.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/sse.h src/anthropic.h src/openai_chat.h src/openai_responses.h src/provider_http.h src/http.h \
-	src/net.h src/xfer.h src/cred.h src/commands.h src/rpc.h src/procs.h src/toolpar.h \
-	src/models.h src/prompts.h src/skills.h src/hooks.h src/ignore.h src/changelog.inc src/help.h src/manual.inc
+# Everything the generated pic.c is made from besides the .c list: every internal header and .inc.
+# The wildcard misses the two generated .inc on a clean tree, so they are named.
+PIC_HDR := $(wildcard src/*.h src/tui/*.h src/*.inc src/tui/*.inc) src/changelog.inc src/manual.inc
 
 # /changelog's text is compiled in; CHANGELOG.md is the source. The .inc is
-# built, never committed, so landings do not conflict on it. Objects wait for
-# it (order-only) because a clean tree has no -MMD dependencies yet.
+# built, never committed, so landings do not conflict on it. pic.c lists it as a
+# prerequisite, so a clean tree builds it first.
 src/changelog.inc: CHANGELOG.md tools/changelog-inc.sh
 	sh tools/changelog-inc.sh CHANGELOG.md > $@.tmp && mv -f $@.tmp $@
 
@@ -108,7 +108,7 @@ PIC_AMAL_RUNS := crash print tools
 .PHONY: amalgamation test-amal amalgam-names $(PIC_AMAL_RUNS:%=run-amal-%)
 amalgamation: src/changelog.inc src/manual.inc
 	sh tools/amalgamation.sh $(PIC_AMAL_OUT) $(PIC_AMAL_NAME) $(PIC_SRC)
-$(PIC_AMAL_OUT)/$(PIC_AMAL_NAME).tar.gz: src/changelog.inc src/manual.inc $(PIC_SRC) $(PIC_HDR) tools/amalgamate.sh tools/amalgamation.sh $(wildcard vendor/*/*.[ch] vendor/bearssl/*/*.[ch] vendor/bearssl/src/*/*.[ch])
+$(PIC_AMAL_OUT)/$(PIC_AMAL_NAME).tar.gz: $(PIC_SRC) $(PIC_HDR) tools/amalgamate.sh tools/amalgamation.sh $(wildcard vendor/*/*.[ch] vendor/bearssl/*/*.[ch] vendor/bearssl/src/*/*.[ch])
 	$(MAKE) amalgamation
 
 # The tarball, unpacked and built with the README's own cc line, then a slice of the suite
@@ -126,7 +126,7 @@ $(PIC_AMAL_RUNS:%=run-amal-%): run-amal-%: $(PIC_AMAL_OUT)/test/pic build/pic/fa
 test-amal: amalgam-names $(PIC_AMAL_RUNS:%=run-amal-%)
 
 amalgam-names: src/changelog.inc src/manual.inc
-	@$(PIC_RUN) amal-names WARN="$(PIC_WARN)" sh test/pic/amalgam.sh $(PIC_SRC)
+	@$(PIC_RUN) amal-names sh test/pic/amalgam.sh $(PIC_SRC)
 
 PIC_VENDOR := vendor/libfossil
 # Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
@@ -208,28 +208,41 @@ install-pic: test-pic
 	mv -f $(PIC_INSTALL_DIR)/.pic.new $(PIC_INSTALL_DIR)/pic
 	@printf 'installed %s/pic\n' "$(PIC_INSTALL_DIR)"
 
-# pic's own sources compile once each into per-flavor objects (header
-# dependencies via -MMD), so a parallel make spreads them over every core.
-# Dev adds the sanitizers and crash points; release has neither.
-PIC_OBJ := $(PIC_SRC:src/%.c=%.o)
-PIC_DEV_OBJ := $(PIC_OBJ:%=build/pic/dev/obj/%)
-PIC_REL_OBJ := $(PIC_OBJ:%=build/pic/release/obj/%)
-
-build/pic/dev/obj/%.o: src/%.c
+# pic's own code is one generated translation unit per flavor, made by the generator the release
+# bundle uses (docs/dev/amalgamation.md). Dev's has #line markers, so compiler errors, sanitizer
+# traces and a debugger name src/FILE.c:LINE; release's has none. Dev adds the sanitizers and
+# crash points; release has neither. The unit depends on every source, header and .inc.
+build/pic/release/pic.c: $(PIC_SRC) $(PIC_HDR) tools/amalgamate.sh
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) $(PIC_SAN) -DPIC_FAULTS $(PIC_INC) $(PIC_NET_INC) -MMD -MP -c -o $@ $<
+	sh tools/amalgamate.sh $(PIC_SRC) > $@.tmp && mv -f $@.tmp $@
 
-build/pic/release/obj/%.o: src/%.c
+build/pic/dev/pic.c: $(PIC_SRC) $(PIC_HDR) tools/amalgamate.sh
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) -O2 $(PIC_INC) $(PIC_NET_INC) -MMD -MP -c -o $@ $<
+	sh tools/amalgamate.sh -l $(PIC_SRC) > $@.tmp && mv -f $@.tmp $@
 
--include $(PIC_DEV_OBJ:.o=.d) $(PIC_REL_OBJ:.o=.d)
-$(PIC_DEV_OBJ) $(PIC_REL_OBJ): | src/changelog.inc src/manual.inc
+# The same without main.c, for the tests and the benchmark that bring their own main.
+PIC_LIB_SRC := $(filter-out src/main.c,$(PIC_SRC))
+build/pic/release/pic-lib.c: $(PIC_SRC) $(PIC_HDR) tools/amalgamate.sh
+	@mkdir -p $(@D)
+	sh tools/amalgamate.sh $(PIC_LIB_SRC) > $@.tmp && mv -f $@.tmp $@
+
+build/pic/dev/pic-lib.c: $(PIC_SRC) $(PIC_HDR) tools/amalgamate.sh
+	@mkdir -p $(@D)
+	sh tools/amalgamate.sh -l $(PIC_LIB_SRC) > $@.tmp && mv -f $@.tmp $@
+
+# Kept after a build: the unit is what a debugger and a compiler error read.
+.PRECIOUS: build/pic/release/pic.c build/pic/dev/pic.c build/pic/release/pic-lib.c build/pic/dev/pic-lib.c
+
+build/pic/dev/%.o: build/pic/dev/%.c
+	$(CC) $(PIC_WARN) $(PIC_SAN) -DPIC_FAULTS $(PIC_INC) $(PIC_NET_INC) -c -o $@ $<
+
+build/pic/release/%.o: build/pic/release/%.c
+	$(CC) $(PIC_WARN) -O2 $(PIC_INC) $(PIC_NET_INC) -c -o $@ $<
 
 # Benchmarks run on release-flag objects, so they measure what users run.
-build/pic/pic_bench: bench/pic_bench.c $(filter-out build/pic/release/obj/main.o,$(PIC_REL_OBJ)) $(PIC_HDR) $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
+build/pic/pic_bench: bench/pic_bench.c build/pic/release/pic-lib.o $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) -O2 $(PIC_INC) $(PIC_NET_INC) -o $@ bench/pic_bench.c $(filter-out build/pic/release/obj/main.o,$(PIC_REL_OBJ)) \
+	$(CC) $(PIC_WARN) -O2 $(PIC_INC) $(PIC_NET_INC) -o $@ bench/pic_bench.c build/pic/release/pic-lib.o \
 		$(PIC_REL_V) build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
 
 bench-pic: build/pic/pic_bench build/pic/release/pic
@@ -267,9 +280,9 @@ build/pic/dev/test_skills: test/pic/test_skills.c src/skills.c src/skills.h src/
 test-skills: build/pic/dev/test_skills
 
 # Hooks under an executor without spawn (the no-OS build's shape).
-build/pic/dev/test_hooks: test/pic/test_hooks.c $(filter-out build/pic/dev/obj/main.o,$(PIC_DEV_OBJ)) $(PIC_HDR) $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
+build/pic/dev/test_hooks: test/pic/test_hooks.c build/pic/dev/pic-lib.o $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_hooks.c $(filter-out build/pic/dev/obj/main.o,$(PIC_DEV_OBJ)) \
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_hooks.c build/pic/dev/pic-lib.o \
 		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
 test-hooks: build/pic/dev/test_hooks
@@ -322,13 +335,13 @@ build/pic/dev/live_probe: test/pic/live_probe.c $(PIC_NET) src/net.h src/http.h 
 	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/live_probe.c $(PIC_NET) \
 		src/anthropic.c src/sse.c $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
-build/pic/release/pic: $(PIC_REL_OBJ) $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
+build/pic/release/pic: build/pic/release/pic.o $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
 	@mkdir -p $(@D)
-	$(CC) -O2 -o $@ $(PIC_REL_OBJ) $(PIC_REL_V) build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
+	$(CC) -O2 -o $@ build/pic/release/pic.o $(PIC_REL_V) build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
 
-build/pic/dev/pic: $(PIC_DEV_OBJ) $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
+build/pic/dev/pic: build/pic/dev/pic.o $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
 	@mkdir -p $(@D)
-	$(CC) $(PIC_SAN) -o $@ $(PIC_DEV_OBJ) $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+	$(CC) $(PIC_SAN) -o $@ build/pic/dev/pic.o $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
 # The sqlite3 command the tests use, built from the vendored shell.c and
 # sqlite3.c (the release object, same flags) with zlib for sqlar_uncompress.
