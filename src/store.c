@@ -416,10 +416,11 @@ long pic_lease_holder(pic_store *s, const char *session) {
         return (long)getpid();
     }
     if (lease_path(s, session, path, sizeof path) != 0 || (host() && stat(path, &st) != 0)) {
-        return 0; /* never leased, or let go cleanly */
+        return 0; /* never leased */
     }
-    h = pic_platform_get()->lock(path, 0);
-    if (h >= 0) { /* left by a crash: nobody's */
+    /* Shared: a look never keeps another look, and at most delays a taker. */
+    h = pic_platform_get()->lock(path, 1);
+    if (h >= 0) { /* let go, or left by a crash: nobody's */
         pic_platform_get()->unlock(h);
         return 0;
     }
@@ -452,7 +453,10 @@ int pic_lease(pic_store *s, const char *session, int wait_ms) {
     if (host() && mkdir(s->lease_dir, 0700) != 0 && errno != EEXIST) {
         return fail(s, "cannot create %s: %s", s->lease_dir, strerror(errno));
     }
-    for (int waited = 0;; waited += 20) {
+    /* Even with no wait asked, a few tries a millisecond apart: another
+     * process looking at who holds it (pic_lease_holder) has it for an
+     * instant, and that is not an owner. */
+    for (int waited = -3;; waited += waited < 0 ? 1 : 20) {
         h = pic_platform_get()->lock(path, 0);
         if (h >= 0) {
             break;
@@ -464,7 +468,7 @@ int pic_lease(pic_store *s, const char *session, int wait_ms) {
             pic_lease_err(s, "conversation", session);
             return 1;
         }
-        (void)usleep(20000);
+        (void)usleep(waited < 0 ? 1000 : 20000);
     }
     if (host()) { /* who has it, for the message another process gives; the lock is the truth */
         int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
@@ -494,18 +498,13 @@ int pic_lease(pic_store *s, const char *session, int wait_ms) {
     return 0;
 }
 
+/* The file stays: it holds no state, and a child this process forked may
+ * still hold the lock on it. */
 void pic_unlease(pic_store *s, const char *session) {
     struct pic_lease *l = lease_find(s, session);
-    char path[4096], saved[PIC_ERR_CAP];
     if (!l) {
         return;
     }
-    (void)snprintf(saved, sizeof saved, "%s", s->err);
-    /* Removed while still held, so no one can have locked it since. */
-    if (host() && lease_path(s, session, path, sizeof path) == 0) {
-        (void)unlink(path);
-    }
-    (void)snprintf(s->err, sizeof s->err, "%s", saved);
     pic_platform_get()->unlock(l->handle);
     *l = s->leases[--s->nleases];
 }
@@ -524,7 +523,7 @@ static int recover_abandoned(pic_store *s) {
     sqlite3_stmt *q = NULL;
     char (*ids)[64] = NULL;
     size_t n = 0;
-    int rc = 0;
+    int rc = 0, step;
     if (sqlite3_prepare_v2(s->db,
                            "SELECT u.session_id FROM pic_effect f JOIN pic_entry e ON e.seq = f.entry_seq"
                            " JOIN pic_submission u ON u.id = e.submission_id WHERE f.state = 'started'"
@@ -534,7 +533,7 @@ static int recover_abandoned(pic_store *s) {
                            -1, &q, NULL) != SQLITE_OK) {
         return fail(s, "sql: %s", sqlite3_errmsg(s->db));
     }
-    while (sqlite3_step(q) == SQLITE_ROW) {
+    while ((step = sqlite3_step(q)) == SQLITE_ROW) {
         const char *id = (const char *)sqlite3_column_text(q, 0);
         char (*grown)[64] = realloc(ids, (n + 1) * sizeof *ids);
         if (!grown || !id || strlen(id) >= 64) {
@@ -544,6 +543,9 @@ static int recover_abandoned(pic_store *s) {
         }
         ids = grown;
         (void)snprintf(ids[n++], 64, "%s", id);
+    }
+    if (step != SQLITE_DONE) { /* an error is never "nothing abandoned" */
+        rc = fail(s, "sql: %s", sqlite3_errmsg(s->db));
     }
     sqlite3_finalize(q);
     for (size_t i = 0; i < n && rc == 0; i++) {

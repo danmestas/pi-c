@@ -86,10 +86,12 @@ running command's supervisor is a forked child and holds it too, so the
 lease outlives a killed pic exactly until its command has been killed,
 which is what recovery needs before it writes `unknown`.
 
-Lease files are removed when released cleanly. A crash leaves an empty,
-unlocked file, which is harmless and is removed by the next owner. Taking a
-lease re-checks that the locked file is still the one at the path, so a
-remove and a create cannot hand out two leases.
+Lease files are never removed: they hold no state (as the journal lock's
+file holds none), and a child the owner forked may still hold the lock.
+An unlocked file is a free lease, whoever left it. Looking at who holds a
+lease (`pic sessions`, error messages) takes the lock shared for an
+instant; a taker tries a few times a millisecond apart even when it does
+not wait, so a look is never mistaken for an owner.
 
 ### Rules
 
@@ -140,8 +142,14 @@ dying child.
 ## SQLite
 
 - `locking_mode=NORMAL` replaces `EXCLUSIVE`. WAL, `synchronous=FULL` and
-  `fullfsync` stay. Readers never block; writers queue on the WAL write
-  lock.
+  `fullfsync` stay. Writers queue on the WAL write lock. A read never
+  waits, but every open does: it runs the (idempotent) schema transaction,
+  which takes the write lock for a moment. So a write transaction held for
+  long stalls every pic that starts, readers included, which is why the
+  next rule has no exceptions.
+- No write transaction spans anything outside the journal. `pic import`
+  reads all of its input, and `pic import --claude` loads the transcript
+  into temporary tables, before beginning.
 - Every write transaction already starts with `BEGIN IMMEDIATE`, so there
   is no read-to-write upgrade and no deadlock.
 - Busy handling: the fair jittered handler `~/.pic/pic.sqlite` already uses
@@ -189,8 +197,7 @@ The lease lives in the store. Callers outside `store.c`, `loop.c` and
   another process is writing.
 
 **platform.h / platform.c**
-- `lock(path, shared)`. The host's re-checks the path after locking (for
-  removed lease files).
+- `lock(path, shared)`: the one change to the seam.
 
 **loop.c**
 - `pic_recover(s)` becomes `pic_recover_session(s, session)`, called by
@@ -199,8 +206,11 @@ The lease lives in the store. Callers outside `store.c`, `loop.c` and
   or can take, skips the rest, and gives leftovers' leases back. The
   conversation it was asked to run (`s->running`) is already held.
 - `pic_submit_hooked`, `pic_bash_record`, `pic_cancel`, `pic_compact_now`
-  and `pic_branch_summarize` (the source conversation) take the lease
-  first. `pic cancel` of a request a live process is running is refused
+  and `pic_branch_summarize` (the source conversation, and the one whose
+  request its summary is journaled under: an ancestor after a fork) take
+  the lease first. A lease taken inside the admitting transaction settles
+  a dead owner's work within that transaction. A request `pic run` passes
+  over because its model cannot be had gives its lease back at once. `pic cancel` of a request a live process is running is refused
   with that process's pid; today it is refused too, by the journal lock.
 - `pic_hooks_run_pending` runs only the pending rows of leased
   conversations.
@@ -217,8 +227,9 @@ The lease lives in the store. Callers outside `store.c`, `loop.c` and
   SessionEnd).
 
 **main.c**
-- The retry loop for `hooks end` goes (the wait is in the lease). Nothing
-  else: `ask`,
+- The retry loop for `hooks end` goes (the wait is in the lease). `ask`
+  takes the lease of a named conversation before its hooks run, so a
+  refused prompt runs none. Nothing else: `ask`,
   `submit`, `run`, `chat`, RPC and the terminal interface already open the
   journal only while they handle one input.
 
@@ -241,12 +252,17 @@ work.
 The journal knows which conversation wrote what: every `edit` and `write`
 is an effect with its path. A file is **stale for a conversation** when
 another conversation has a finished, successful `edit` or `write` of that
-file later than this conversation's last finished `read`, `edit` or `write`
-of it, or, when it has none, later than this conversation's first entry
-(paths compared by `pic_tool_path_key`; "this conversation" is the path to
-its head, so a fork inherits what its parent saw). The second clause is
-what keeps one conversation after another from ever seeing this: a file an
-earlier conversation wrote is not "changed since" for a later one.
+file later than both this conversation's last finished `read`, `edit` or
+`write` of it and the moment this process took the request up (paths
+compared by `pic_tool_path_key`; "this conversation" is the path to its
+head, so a fork inherits what its parent saw). The second bound is what
+makes a lone pic behave exactly as before: one process runs one request at
+a time, so anything another conversation journaled since this process took
+the request up was another process's doing. An earlier conversation's
+write, a parent's write after a fork point, a fork's write before its
+parent resumes: none of them is "changed since". The price is that a
+change made while this conversation was idle is not reported; the edit
+gets Pi's plain error and the agent reads the file.
 
 - **edit** whose text is not found, or is no longer unique, in a stale
   file: the usual error, then
@@ -344,6 +360,11 @@ using the suite's `await`/`HOLD` so nothing depends on timing:
     carries the note and current text; write is refused once, then goes
     through; with one conversation the Pi messages are unchanged.
 12. Load: four processes, several tool calls each; no `database is locked`.
+13. An import waiting on a pipe keeps no other pic waiting.
+14. A request passed over for its model is taken by a second pic while the
+    first still runs.
+15. One pic and a fork: the parent's later write is not reported.
+16. The matrix again for two calls in one turn.
 
 Changed: crash.sh `fence` and `alias` (a second `pic run` now returns 0 and
 leaves the request, instead of being refused); an old-style exclusive

@@ -579,9 +579,10 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
  * ("" stands for hook runs of no conversation.) */
 #define OF_SESSION(submission) "(SELECT u.session_id FROM pic_submission u WHERE u.id = " submission ") = ?1"
 #define EFFECT_SESSION OF_SESSION("(SELECT e.submission_id FROM pic_entry e WHERE e.seq = pic_effect.entry_seq)")
+static int settle_session(pic_store *s, const char *session);
 int pic_recover_session(pic_store *s, const char *session) {
     sqlite3_stmt *q = NULL;
-    int any = 0;
+    int any = 0, nested = !sqlite3_get_autocommit(s->db);
     /* Nothing under way, as for nearly every lease taken: no write at all. */
     if (sqlite3_prepare_v2(s->db,
                            "SELECT EXISTS (SELECT 1 FROM pic_effect WHERE state='started' AND " EFFECT_SESSION ")"
@@ -591,14 +592,32 @@ int pic_recover_session(pic_store *s, const char *session) {
         return sql_fail(s);
     }
     sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
-    any = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0);
+    if (sqlite3_step(q) != SQLITE_ROW) { /* an error is never "nothing to settle" */
+        sqlite3_finalize(q);
+        return sql_fail(s);
+    }
+    any = sqlite3_column_int(q, 0);
     sqlite3_finalize(q);
     if (!any) {
         return 0;
     }
+    /* Inside a caller's transaction (a lease taken as a request is
+     * admitted), it is settled with that transaction. */
+    if (nested) {
+        return settle_session(s, session);
+    }
     if (pic_begin(s) != 0) {
         return -1;
     }
+    if (settle_session(s, session) != 0 || pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    return 0;
+}
+
+/* Inside a transaction. */
+static int settle_session(pic_store *s, const char *session) {
     if (run_stmt(s, "UPDATE pic_effect SET state='intent' WHERE state='started' AND replay_safe=1 AND " EFFECT_SESSION, "t",
                  session) != 0 ||
         run_stmt(s,
@@ -615,9 +634,7 @@ int pic_recover_session(pic_store *s, const char *session) {
                  " WHERE state='started' AND replay_safe=0 AND " EFFECT_SESSION,
                  "t", session) != 0 ||
         run_stmt(s, FLUSH_SQL("a.submission_id IN (SELECT id FROM pic_submission WHERE session_id = ?1) AND"), "t", session) !=
-            0 ||
-        pic_commit(s) != 0) {
-        pic_rollback(s);
+            0) {
         return -1;
     }
     return 0;
@@ -964,11 +981,11 @@ static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const pending *
 /* ---- a file another conversation changed ---------------------------------
  * Conversations share the workspace and nothing merges their work. The
  * journal knows who changed what: every edit and write is an effect with
- * its path. PATH is stale for SUBMISSION's conversation when another one
- * has a successful edit or write of the file later than this one last saw
- * it: its latest read, edit or write of the file, or, having none, its own
- * beginning. "This conversation" is the path to its head, so a fork has seen
- * what its parent saw. */
+ * its path. PATH is stale for SUBMISSION's conversation when another one,
+ * while this process has been running the request, made a successful edit
+ * or write of the file later than this one last saw it (its latest read,
+ * edit or write of the file). "This conversation" is the path to its head,
+ * so a fork has seen what its parent saw. */
 #define STALE_MARK "was changed by another pic conversation"
 #define PATH_SQL                                                                                                       \
     "WITH RECURSIVE p(seq) AS (SELECT s.head_seq FROM pic_session s JOIN pic_submission u ON u.session_id = s.id"     \
@@ -1012,9 +1029,11 @@ static int stale_file(pic_store *s, sqlite3_int64 submission, const char *worksp
         }
     }
     sqlite3_finalize(q);
-    if (!seen && query_int(s, PATH_SQL "SELECT coalesce(min(seq), 0) FROM p", submission, &seen) != 0) {
-        free(key);
-        return -1;
+    /* Only what was journaled since this process took the request up can be
+     * another process's doing while it ran: one pic, however many
+     * conversations it works one after another, never meets this. */
+    if (seen < (sqlite3_int64)s->run_since) {
+        seen = (sqlite3_int64)s->run_since;
     }
     if (sqlite3_prepare_v2(s->db,
                            PATH_SQL "SELECT json_extract(f.input, '$.path'), u.session_id FROM pic_effect f"
@@ -2316,6 +2335,13 @@ int pic_branch_summarize(pic_store *s, pic_provider *provider, const char *from,
                        (long long)at);
         return -1;
     }
+    { /* The summary request is journaled under AT's request: after a fork, one of an ancestor conversation. */
+        char under[64];
+        session_id_of(s, owner, under);
+        if (under[0] && pic_lease(s, under, PIC_LEASE_WAIT_MS) != 0) {
+            return -1;
+        }
+    }
     if (at == head) {
         (void)snprintf(s->err, sizeof s->err, "%s is already at entry %lld", source, (long long)at);
         return -1;
@@ -3208,6 +3234,11 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
             sqlite3_finalize(q);
             (void)snprintf(why, sizeof why, "request %lld of conversation %s left unfinished: %s", (long long)submission,
                            sid ? sid : "-", s->err);
+            /* Not run here: its conversation is free for a pic that has the model. */
+            if (sid && strcmp(claim.took, sid) == 0) {
+                pic_unlease(s, sid);
+                claim.took[0] = '\0';
+            }
             free(sid);
             fprintf(stderr, "pic: %s\n", why);
             if (nskip == sizeof skip / sizeof skip[0]) {
@@ -3219,6 +3250,11 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
             continue;
         }
         if (submission && open != submission) {
+            sqlite3_int64 last = 0;
+            if (query_int(s, "SELECT coalesce(max(seq), 0) FROM pic_entry", 0, &last) != 0) {
+                return -1;
+            }
+            s->run_since = last;
             request_event(s, provider, submission, 1);
         }
         open = submission;

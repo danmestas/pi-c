@@ -190,13 +190,29 @@ static int add_turn(pic_store *s, const char *session, const char *key, const ch
 
 int pic_import_pi(pic_store *s, FILE *in, char *session_out, size_t cap, long *turns) {
     char *line = NULL, *user = NULL, *user_line = NULL, *name = NULL, session[16], key[96];
-    size_t linecap = 0;
-    buf answer = {NULL, 0, 0};
+    buf answer = {NULL, 0, 0}, input = {NULL, 0, 0};
+    size_t at = 0;
     long n = 0;
     ssize_t got;
     int rc = -1;
     long long now_ns = (long long)pic_platform_get()->wall_ns();
+    /* All of the input first: it may be a pipe that takes its time, and no
+     * write transaction is held while waiting on anything outside the
+     * journal (other pic processes are waiting on this one's). */
+    for (;;) {
+        char chunk[65536];
+        size_t r = fread(chunk, 1, sizeof chunk, in);
+        if (r && buf_add(&input, chunk, r) != 0) {
+            free(input.buf);
+            (void)snprintf(s->err, sizeof s->err, "out of memory");
+            return -1;
+        }
+        if (r < sizeof chunk) {
+            break;
+        }
+    }
     if (pic_begin(s) != 0) {
+        free(input.buf);
         return -1;
     }
     {
@@ -209,6 +225,7 @@ int pic_import_pi(pic_store *s, FILE *in, char *session_out, size_t cap, long *t
             (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
             sqlite3_finalize(q);
             pic_rollback(s);
+            free(input.buf);
             return -1;
         }
         (void)snprintf(session, sizeof session, "%s", (const char *)sqlite3_column_text(q, 0));
@@ -217,7 +234,20 @@ int pic_import_pi(pic_store *s, FILE *in, char *session_out, size_t cap, long *t
     for (;;) {
         char *u = NULL, *a = NULL, *info = NULL;
         int end;
-        got = getline(&line, &linecap, in);
+        free(line);
+        line = NULL;
+        got = -1;
+        if (at < input.len) { /* the next line, its newline included */
+            const char *nl = memchr(input.buf + at, '\n', input.len - at);
+            size_t len = nl ? (size_t)(nl - (input.buf + at)) + 1 : input.len - at;
+            if (!(line = malloc(len + 1))) {
+                goto out;
+            }
+            memcpy(line, input.buf + at, len);
+            line[len] = '\0';
+            at += len;
+            got = (ssize_t)len;
+        }
         end = got < 0;
         if (!end) {
             u = message_text(s, line, "user");
@@ -290,6 +320,7 @@ out:
         pic_rollback(s);
     }
     free(line);
+    free(input.buf);
     free(user);
     free(user_line);
     free(name);

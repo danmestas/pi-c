@@ -21,8 +21,7 @@ typedef struct pic_platform {
      * success; -1 with errno when the lock cannot be opened; -2 with errno
      * (EWOULDBLOCK: someone else holds it) when it is not taken. The lock
      * lasts until unlock() or until this process and the children it forks
-     * have all exited. The file may be removed by its exclusive holder; the
-     * lock taken is always on the file now at the path. */
+     * have all exited. Lock files are never removed. */
     int (*lock)(const char *path, int shared);
     void (*unlock)(int handle);
     /* pic_input_read (input.h) dispatches here. */

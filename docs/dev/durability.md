@@ -25,14 +25,16 @@ them at a time (below). pic commits to it before and after every step:
 
 A process advances a conversation (runs its request, journals work under way for it, cancels or
 compacts it) only while it holds the conversation's lease: an exclusive `flock` on
-`journal.sqlite.pic-leases/ID`, taken through `pic_platform`'s lock. The kernel drops it when the
+`journal.sqlite.pic-leases/ID` (the file is never removed; the lock on it is what counts), taken
+through `pic_platform`'s lock. The kernel drops it when the
 process and the children it forked have all exited, so a lease cannot outlive its owner, and a
 killed pic's lease lasts exactly until its command supervisor has stopped the command. A free lease
 therefore means two things at once: nobody is running that conversation's request, and whatever is
 journaled as started under it was abandoned. Taking the lease is how a request is claimed, and the
 first thing its new owner does is the recovery below, for that conversation only. Everything that
 changes a request happens under its lease, so a claimer reads the request again once it holds it.
-No write transaction is held across provider or tool I/O; the lease is.
+No write transaction is held across provider or tool I/O, or across reading input (every open
+takes the write lock for a moment, so a held one stalls every pic that starts); the lease is.
 
 Every open store also holds `journal.sqlite.pic-lock` shared. Creating or migrating the schema
 takes it exclusive, so a journal is never migrated under a running pic; a pic from before journals

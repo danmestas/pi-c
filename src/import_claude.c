@@ -186,6 +186,7 @@ static int load(pic_store *s, FILE *in, const char *until) {
             break;
         }
         side = sqlite3_column_int(head, 1);
+        sqlite3_reset(head); /* no read is open across a write */
         if (side) {
             continue;
         }
@@ -714,7 +715,10 @@ int pic_import_claude(pic_store *s, FILE *in, const char *until, char *session_o
     if (pic_exec(s, tables_sql) != 0) {
         return -1;
     }
-    if (pic_begin(s) != 0) {
+    /* The transcript is read (into temporary tables) before the journal's
+     * write lock is taken: other pic processes wait on that lock. */
+    if (load(s, in, until) != 0 || pic_begin(s) != 0) {
+        pic_rollback(s);
         drop_tables(s);
         return -1;
     }
@@ -726,7 +730,7 @@ int pic_import_claude(pic_store *s, FILE *in, const char *until, char *session_o
         goto out;
     }
     (void)snprintf(im.session, sizeof im.session, "%s", session);
-    if (load(s, in, until) != 0 || choose(s) != 0 || replay(&im) != 0) {
+    if (choose(s) != 0 || replay(&im) != 0) {
         goto out;
     }
     if (out->requests == 0) {

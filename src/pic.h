@@ -26,6 +26,7 @@ typedef struct pic_store {
     size_t nleases;
     struct pic_events *events; /* live events while running (events.h), or NULL */
     int64_t running;           /* the request pic_run drives, or last drove (0: none yet) */
+    int64_t run_since;         /* the journal's last entry when pic_run took that request up */
     int steer_all, follow_up_all; /* deliver every queued message at once, not one at a time */
     /* Pi's auto retry off (set_auto_retry false): a failed provider request is
      * not tried again; abort_retry (Pi's abort_retry): the retry under way is

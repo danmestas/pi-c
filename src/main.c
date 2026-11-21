@@ -912,7 +912,8 @@ static int hook_conversation(pic_store *s, const char *session, char sid[64], in
     if (session) {
         sqlite3_stmt *q = NULL;
         int busy = 0;
-        if (pic_session_resolve(s, session, sid, 64) != 0) {
+        /* One another pic is working is refused before any hook runs, naming it. */
+        if (pic_session_resolve(s, session, sid, 64) != 0 || pic_lease(s, sid, PIC_LEASE_WAIT_MS) != 0) {
             sid[0] = '\0';
             return -1;
         }
