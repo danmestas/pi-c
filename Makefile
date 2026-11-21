@@ -364,6 +364,8 @@ test-provider: run-provider-dev run-provider-rel
 # the generated key table (docs/dev/testing.md).
 test-docs:
 	sh test/pic/docs.sh
+	sh test/pic/tiers.sh
+	sh test/pic/tiers.sh --selftest
 
 test-pic-run: test-docs test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-sqlite3 $(PIC_RUN_TARGETS)
 

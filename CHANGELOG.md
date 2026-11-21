@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-21
 
+- Nothing user-facing: every source file now has a recorded tier (core, bundled, client, data), and the docs test fails when core reaches for a component or a vendor name.
 - A long CHANGELOG no longer stops pic from building (/changelog's text is compiled in chunks), and the parallel tools test no longer fails on a busy machine.
 - The slash menu scrolls and counts "(selected/total)" as Pi's does; /resume shows forks under their parent conversation; an edit's diff in the transcript carries line numbers.
 - `pic -p` now honours `-c`/`--continue` (the latest conversation) and `--session ID`, as Pi's print mode does; an unknown ID is an error instead of a new conversation.

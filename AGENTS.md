@@ -17,6 +17,10 @@ pic is a durable coding agent in C11. Read [the architecture notes](docs/dev/arc
    would use. `make` regenerates `src/changelog.inc` and `src/manual.inc`, which are not committed.
 5. **Dependencies stay vendored.** Re-vendor libfossil and SQLite with `tools/vendor-libfossil.sh`
    ([vendoring](docs/dev/vendoring.md)); the binary links only libc, libm and pthread.
+6. **Every capability carries a tier line.** A ticket or design note that adds one says
+   `Tier: … Clock: … Record: … Default: …`, and a new file under `src/` gets a row in
+   `ci/tiers.tsv` in the same change; `make test-docs` fails without it
+   ([keel](docs/design/keel.md), [tiers](docs/dev/tiers.md)). The default is not core.
 
 ## Where documentation goes
 
@@ -38,6 +42,7 @@ Do not add to it. `make test-docs` fails if it passes 90 lines or 6 KB.
 | a difference from Pi                      | docs/manual/differences-from-pi.md            |
 | an invariant, schema or OS seam           | docs/dev/                                     |
 | a decision or proposal                    | docs/design/, with a status line              |
+| a source file's tier or a tier leak       | ci/tiers.tsv, ci/tiers.allow, docs/dev/tiers.md |
 
 `make test-docs` fails until a new flag, setting, variable, slash command, RPC command, event or
 hook event has its row, and when a row names something the code no longer has. The key table is
