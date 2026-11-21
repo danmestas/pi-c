@@ -13,7 +13,7 @@ DRIVE=${DRIVE:?set DRIVE to the pty_drive binary}
 S=$(cd "$(dirname "$0")/../pic/streams" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-tui.XXXXXX")
 spid=
-cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null; rm -rf -- "$T"; }
+cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/ws" "$T/log" "$T/home"
@@ -444,7 +444,7 @@ printf 'alpha\nbeta\ngamma\n' > "$T/ws2/e.txt"
     "sse:$V/thinking_text.sse" "sse:$V/thinking_text.sse" "sse:$V/length.sse" "cut:$V/done.sse:420" "hang:$V/done.sse:200" \
     "cut:$V/done.sse:420" "cut:$V/done.sse:420" "cut:$V/done.sse:420" "hang:$V/done.sse:200" "sse:$V/done.sse" &
 spid2=$!
-trap 'kill "$spid2" 2>/dev/null; cleanup' EXIT HUP INT TERM
+trap 'kill "$spid2" 2>/dev/null || :; cleanup' EXIT HUP INT TERM
 i=0
 while [ ! -s "$T/port2" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server 2"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"r","contextWindow":200000,"reasoning":true}]}}}' \
@@ -605,7 +605,7 @@ printf -- '---\nname: tui2demo\ndescription: A demo skill\n---\nDo the demo.\n' 
 "$SERVER" "$T/port3" "$T/log3" 240 "sse:$V/markdown.sse" "sse:$V/done.sse" "sse:$V/done.sse" "hang:$V/done.sse:461" \
     "sse:$V/markdown.sse" &
 spid3=$!
-trap 'kill "$spid2" "$spid3" 2>/dev/null; cleanup' EXIT HUP INT TERM
+trap 'kill "$spid2" "$spid3" 2>/dev/null || :; cleanup' EXIT HUP INT TERM
 i=0
 while [ ! -s "$T/port3" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server 3"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"q","contextWindow":200000},{"id":"r","contextWindow":200000}]}}}' \
@@ -790,7 +790,7 @@ H=$S/bash_hold.sse
 "$SERVER" "$T/port4" "$T/log4" 300 "sse:$V/bash_live.sse" "sse:$V/done.sse" "sse:$H" "sse:$V/done.sse" "sse:$H" "sse:$V/done.sse" \
     "sse:$V/done.sse" "sse:$H" "sse:$H" "retry:503:3" "sse:$V/done.sse" "retry:503:30" "retry:503:1" &
 spid4=$!
-trap 'kill "$spid2" "$spid3" "$spid4" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
+trap 'kill "$spid2" "$spid3" "$spid4" "$rpid" 2>/dev/null || :; cleanup' EXIT HUP INT TERM
 i=0
 while [ ! -s "$T/port4" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server 4"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
@@ -995,7 +995,7 @@ mkdir "$T/log5" "$T/ws5"
 # 1 text, 2 "Hello" and then nothing (quit while it streams)
 "$SERVER" "$T/port5" "$T/log5" 300 "sse:$S/text.sse" "hang:$S/text.sse:492" &
 spid5=$!
-trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
+trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$rpid" 2>/dev/null || :; cleanup' EXIT HUP INT TERM
 i=0
 while [ ! -s "$T/port5" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 5"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
@@ -1175,7 +1175,7 @@ printf 'PASS: regular mode by --tui-mode and by setting; /settings has the fulls
 mkdir -p "$T/log6" "$T/ws6" "$HOME/.pic"
 "$SERVER" "$T/port6" "$T/log6" 300 "sse:$S/text.sse" &
 spid6=$!
-trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$spid6" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
+trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$spid6" "$rpid" 2>/dev/null || :; cleanup' EXIT HUP INT TERM
 i=0
 while [ ! -s "$T/port6" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 6"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
@@ -1339,7 +1339,7 @@ mkdir -p "$T/log8" "$T/ws8"
     "sse:$V/bash.sse" "sse:$V/done.sse" "slow:$V/thinking_long.sse:15" "hang:$V/thinking_long.sse:902" \
     "sse:$S/thinking_tool.sse" "sse:$S/text.sse" &
 spid8=$!
-trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$spid6" "$spid8" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
+trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$spid6" "$spid8" "$rpid" 2>/dev/null || :; cleanup' EXIT HUP INT TERM
 i=0
 while [ ! -s "$T/port8" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 8"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"r","contextWindow":200000,"reasoning":true}]}}}' \
@@ -1549,7 +1549,7 @@ mkdir -p "$T/log9" "$T/ws9"
 "$SERVER" "$T/port9" "$T/log9" 300 "hang:$S/text.sse:200" "sse:$S/text.sse" "hang:$S/text.sse:200" "sse:$S/text.sse" \
     "hang:$S/text.sse:200" "sse:$S/text.sse" "sse:$S/text.sse" &
 spid9=$!
-trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$spid6" "$spid8" "$spid9" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
+trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$spid6" "$spid8" "$spid9" "$rpid" 2>/dev/null || :; cleanup' EXIT HUP INT TERM
 i=0
 while [ ! -s "$T/port9" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 9"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"r","contextWindow":200000,"reasoning":true}]}}}' \
@@ -1731,7 +1731,7 @@ printf 'PASS: /compact compacts at once and says what it did\n'
 mkdir -p "$T/log10" "$T/ws10"
 "$SERVER" "$T/port10" "$T/log10" 300 "hang:$S/text.sse:200" "sse:$S/text.sse" &
 spid10=$!
-trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$spid6" "$spid8" "$spid9" "$spid10" "$rpid" 2>/dev/null; cleanup' EXIT HUP INT TERM
+trap 'kill "$spid2" "$spid3" "$spid4" "$spid5" "$spid6" "$spid8" "$spid9" "$spid10" "$rpid" 2>/dev/null || :; cleanup' EXIT HUP INT TERM
 i=0
 while [ ! -s "$T/port10" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 10"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]},"fake9":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$PIC_TUI_KEY9","models":[{"id":"k","contextWindow":200000}]}}}' \
