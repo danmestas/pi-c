@@ -16,6 +16,7 @@ typedef struct {
     size_t height;  /* rows of the viewport */
     size_t top;     /* the first content line shown */
     int follow;
+    int hold; /* scrolled to the end on purpose (a search match): it stays there instead of following */
 } tui_scroll;
 
 void tui_scroll_init(tui_scroll *s);
@@ -29,6 +30,9 @@ int tui_scroll_by(tui_scroll *s, long delta);
 /* Lines PageUp (dir -1) or PageDown (dir 1) moves: the viewport height less
  * Pi's 4-line overlap, at least 1, signed by dir. */
 long tui_scroll_page(const tui_scroll *s, int dir);
+/* Pi's ScrollView.scrollTo: top clamped to 0..max. disable_follow keeps a view
+ * that lands on the end from following; it holds until the next scroll. */
+void tui_scroll_to(tui_scroll *s, size_t top, int disable_follow);
 void tui_scroll_start(tui_scroll *s);
 void tui_scroll_end(tui_scroll *s);
 
@@ -99,5 +103,70 @@ char *tui_line_bar(const char *line, size_t cols, const char *glyph);
  * fits; cut when only spaces overflow (a padded background); else wrapped
  * with tui_wrap. 0 or -1. */
 int tui_line_layout(const char *line, size_t cols, tui_lines *out);
+
+/* ---- transcript search (Pi's alt-screen-search.ts) --------------------------
+ * The rendered lines are searched as one text: escape sequences dropped, every
+ * run of whitespace (a line break too) one space, so a match can wrap across
+ * rows. The query is normalised the same way, trimmed, and matched
+ * case-insensitively (ASCII, Latin-1/Extended-A, Greek, Cyrillic), without
+ * overlaps. A match is the display columns it covers on each row it touches. */
+
+typedef struct {
+    size_t row, c0, c1; /* columns [c0, c1) of content line row */
+} tui_seg;
+typedef struct {
+    size_t first, n; /* segs[first .. first + n) */
+} tui_hit;
+typedef struct {
+    tui_seg *segs;
+    tui_hit *hits;
+    size_t nsegs, nhits;
+} tui_found;
+
+/* Every match of query in lines 0..nlines-1 (line_at gives line i), in order.
+ * An empty (all-blank) query has none. 0, or -1 when out of memory. */
+int tui_search_find(size_t nlines, const char *(*line_at)(void *ctx, size_t i), void *ctx, const char *query,
+                    tui_found *out);
+void tui_found_free(tui_found *f);
+/* Pi's getAltScreenSearchMatchKey: the first row and column and the last row
+ * and column of hit i, to find the same match again after the text changed. */
+void tui_hit_key(const tui_found *f, size_t i, size_t key[4]);
+/* The index of the hit with this key, or -1. */
+long tui_found_by_key(const tui_found *f, const size_t key[4]);
+
+/* How the next selection is chosen (Pi's SearchSelectionMode). */
+enum { TUI_PICK_QUERY, TUI_PICK_RETAIN, TUI_PICK_NEXT, TUI_PICK_PREV };
+/* The hit to select: QUERY the first at or after anchor_row (else the first);
+ * NEXT / PREV step from base (the current hit, -1 when none) and wrap; RETAIN
+ * keeps base, clamped. -1 when there are no hits. */
+long tui_search_pick(const tui_found *f, int mode, long base, size_t anchor_row);
+/* The top that shows hit i: the current one when the hit is in view, else its
+ * first row less a third of the viewport. */
+size_t tui_search_reveal(const tui_scroll *s, const tui_found *f, size_t i);
+
+/* A highlighted span of one row: columns [c0, c1); current: the selected hit. */
+typedef struct {
+    size_t c0, c1;
+    int current;
+} tui_span;
+/* The spans on content line row (hit `selected` is the current one), in column
+ * order, at most cap; how many there are. */
+size_t tui_found_row(const tui_found *f, long selected, size_t row, tui_span *out, size_t cap);
+
+/* line with columns [c0, c1) wrapped in open ... close: each run of text
+ * between the line's own escapes is wrapped on its own, so a reset inside the
+ * range does not end it. malloc'd. */
+char *tui_line_style(const char *line, size_t c0, size_t c1, const char *open, const char *close);
+/* line with columns [col, col+width) replaced by text (width columns wide);
+ * the line is padded with spaces up to col. malloc'd. */
+char *tui_line_splice(const char *line, size_t col, size_t width, const char *text);
+
+/* Pi's AltScreenSearchComponent: the three rows of the search box width
+ * columns wide, appended to out: the query with a reverse-video cursor after
+ * it (a dim placeholder when empty), a dim "i/n" or "No matches" once there
+ * is a query (idx < 0: no hit selected), and the key hints in the bottom
+ * border. Key names are as shown ("Shift+Enter"). 0 or -1. */
+int tui_search_box(const char *query, long idx, size_t count, const char *prev_key, const char *next_key, size_t width,
+                   tui_lines *out);
 
 #endif

@@ -6,6 +6,7 @@
  * table exactly. Paste numbering restarts after each submit/clear. */
 #include "tui/editor.h"
 
+#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -409,6 +410,38 @@ void tui_editor_history_add(tui_editor *e, const char *text)
 {
     history_add(e, text);
     e->hpos = e->nhist;
+}
+
+size_t tui_editor_history_count(const tui_editor *e)
+{
+    return e->nhist;
+}
+
+const char *tui_editor_history_at(const tui_editor *e, size_t i)
+{
+    return i < e->nhist ? e->hist[i] : "";
+}
+
+static int has_nocase(const char *s, const char *q)
+{
+    size_t n = strlen(q);
+    for (; *s; s++) {
+        size_t i = 0;
+        while (i < n && s[i] && tolower((unsigned char)s[i]) == tolower((unsigned char)q[i]))
+            i++;
+        if (i == n)
+            return 1;
+    }
+    return n == 0;
+}
+
+long tui_editor_history_find(const tui_editor *e, const char *q, long from)
+{
+    long i = from < 0 || (size_t)from >= e->nhist ? (long)e->nhist - 1 : from;
+    for (; i >= 0; i--)
+        if (has_nocase(e->hist[i], q))
+            return i;
+    return -1;
 }
 
 char *tui_editor_expanded(const tui_editor *e)

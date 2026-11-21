@@ -41,6 +41,7 @@ static const action_def defs[] = {
     {"app.model.cycleForward", {"ctrl+p"}, "Cycle to next model", TUI_KEY_CTRL_P, 0},
     {"app.model.cycleBackward", {"shift+ctrl+p", "ctrl+n"}, "Cycle to previous model", TUI_KEY_CTRL_P_BACK, 0},
     {"app.model.select", {"alt+p"}, "Open model selector", TUI_KEY_CTRL_L, 0},
+    {"app.history.search", {"ctrl+r"}, "Search prompt history (pic; Claude Code's Ctrl+R)", TUI_KEY_ACTION, TUI_ACT_HISTORY_SEARCH},
     {"app.screen.redraw", {"ctrl+l"}, "Redraw the screen (pic; Claude Code's Ctrl+L)", TUI_KEY_ACTION, TUI_ACT_REDRAW},
     {"app.tools.expand", {"ctrl+o"}, "Toggle tool output", TUI_KEY_CTRL_O, 0},
     {"app.thinking.toggle", {"ctrl+t"}, "Toggle thinking blocks", TUI_KEY_CTRL_T, 0},
@@ -118,10 +119,10 @@ static const action_def defs[] = {
     {"tui.altScreen.lineDown", {NULL}, "Scroll viewport down one line", TUI_KEY_ACTION, TUI_ACT_SCROLL_LINE_DOWN},
     {"tui.altScreen.previousPrompt", {"ctrl+shift+up", "ctrl+up"}, "Jump to previous semantic prompt", NO_KIND, 0},
     {"tui.altScreen.nextPrompt", {"ctrl+shift+down", "ctrl+down"}, "Jump to next semantic prompt", NO_KIND, 0},
-    {"tui.altScreen.search", {"ctrl+shift+f"}, "Search the primary scroll view", NO_KIND, 0},
-    {"tui.altScreen.searchNext", {"enter", "ctrl+g"}, "Select the next search match", NO_KIND, 0},
-    {"tui.altScreen.searchPrevious", {"shift+enter", "ctrl+shift+g"}, "Select the previous search match", NO_KIND, 0},
-    {"tui.altScreen.searchClose", {"escape"}, "Close transcript search", NO_KIND, 0},
+    {"tui.altScreen.search", {"ctrl+shift+f"}, "Search the primary scroll view", TUI_KEY_ACTION, TUI_ACT_SEARCH_TOGGLE},
+    {"tui.altScreen.searchNext", {"enter", "ctrl+g"}, "Select the next search match", TUI_KEY_ACTION, TUI_ACT_SEARCH_NEXT},
+    {"tui.altScreen.searchPrevious", {"shift+enter", "ctrl+shift+g"}, "Select the previous search match", TUI_KEY_ACTION, TUI_ACT_SEARCH_PREV},
+    {"tui.altScreen.searchClose", {"escape"}, "Close transcript search", TUI_KEY_ACTION, TUI_ACT_SEARCH_CLOSE},
     {"tui.altScreen.top", {"ctrl+home", "shift+pageUp"}, "Scroll viewport to top", TUI_KEY_CTRL_HOME, 0},
     {"tui.altScreen.bottom", {"ctrl+end", "shift+pageDown"}, "Scroll viewport to bottom", TUI_KEY_CTRL_END, 0},
 };
@@ -409,6 +410,15 @@ int tui_keymap_apply(const tui_keymap *m, tui_key *k)
             }
         }
     }
+    return 0;
+}
+
+int tui_keymap_has(const tui_keymap *m, const char *action, const tui_key *k)
+{
+    int i = tui_keymap_find(action);
+    for (int j = 0; i >= 0 && j < m->a[i].n; j++)
+        if (m->a[i].k[j].mods == k->mods && strcmp(m->a[i].k[j].base, k->base) == 0)
+            return 1;
     return 0;
 }
 

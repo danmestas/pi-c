@@ -12,6 +12,7 @@
 #include "tui/width.h"
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +54,20 @@ struct tui_render {
     char **screen;       /* each row as last written */
     size_t nscreen;
     int repaint;         /* clear and write every row next time */
+    /* transcript search (Pi's tui.altScreen.search*) */
+    struct {
+        int on;
+        char q[512];     /* the query as typed */
+        tui_found f;     /* its matches in the transcript as of sig */
+        int valid;       /* f matches q and sig */
+        uint64_t sig;
+        long sel;        /* the current match, -1: none */
+        size_t key[4];   /* its tui_hit_key, to find it again when the text changes */
+        int has_key;
+        size_t anchor;   /* a new query selects the first match from this row */
+        int mode;        /* TUI_PICK_*: how the next refresh selects */
+        char prev[32], next[32]; /* the keys shown in the box */
+    } sr;
 };
 
 static void out_add(tui_render *r, const char *s, size_t n)
@@ -163,6 +178,7 @@ void tui_render_free(tui_render *r)
     tui_lines_clear(&r->view);
     tui_lines_clear(&r->body);
     tui_lines_clear(&r->dock);
+    tui_found_free(&r->sr.f);
     free(r->out);
     free(r);
 }
@@ -389,6 +405,30 @@ static int bar_visible(const tui_render *r)
     return r->bar == TUI_BAR_AUTO && r->sc.content > r->sc.height && clock_ms() < r->bar_until;
 }
 
+/* Pi's match styles: the others underlined on searchMatchBg/searchMatchText, the current one bold and reversed. */
+static char *match_line(const tui_render *r, const char *line, size_t i)
+{
+    tui_span sp[64];
+    size_t n;
+    char *cur;
+    if (!r->sr.on || r->sr.sel < 0 || r->sr.f.nhits == 0)
+        return NULL;
+    n = tui_found_row(&r->sr.f, r->sr.sel, i, sp, sizeof sp / sizeof *sp);
+    if (n == 0)
+        return NULL;
+    cur = strdup(line);
+    for (size_t k = n; cur && k-- > 0;) {
+        char open[160], *next;
+        const char *close = sp[k].current ? "\x1b[39m\x1b[49m\x1b[27m\x1b[22m" : "\x1b[39m\x1b[49m\x1b[24m";
+        (void)snprintf(open, sizeof open, "%s%s%s", sp[k].current ? "\x1b[1m\x1b[7m" : "\x1b[4m",
+                       tui_bg(TUI_T_SEARCH_MATCH_BG), tui_fg(TUI_T_SEARCH_MATCH_TEXT));
+        next = tui_line_style(cur, sp[k].c0, sp[k].c1, open, close);
+        free(cur);
+        cur = next;
+    }
+    return cur;
+}
+
 /* Row y of the viewport as it is to be shown; malloc'd. */
 static char *viewport_row(tui_render *r, size_t y, int bar, const tui_scrollbar *g)
 {
@@ -404,10 +444,14 @@ static char *viewport_row(tui_render *r, size_t y, int bar, const tui_scrollbar 
         pad = (cols - w) / 2;
         (void)snprintf(buf, sizeof buf, "%*s" JUMP_STYLE "%.*s\x1b[0m", (int)pad, "", (int)fit, JUMP_LABEL);
         s = strdup(buf);
-    } else if (tui_selection_cols(&r->sel, i, tui_width(line, strlen(line)), &c0, &c1)) {
-        s = tui_line_highlight(line, c0, c1);
     } else {
-        s = strdup(line);
+        char *m = match_line(r, line, i);
+        const char *shown = m ? m : line;
+        if (tui_selection_cols(&r->sel, i, tui_width(line, strlen(line)), &c0, &c1))
+            s = tui_line_highlight(shown, c0, c1);
+        else
+            s = strdup(shown);
+        free(m);
     }
     if (s && bar) {
         int thumb = y >= g->thumb_top && y < g->thumb_top + g->thumb_height;
@@ -419,6 +463,157 @@ static char *viewport_row(tui_render *r, size_t y, int bar, const tui_scrollbar 
         s = b;
     }
     return s;
+}
+
+/* ---- transcript search ------------------------------------------------------ */
+
+static int moved(tui_render *r, int did);
+
+/* A hash of the transcript, to tell when the matches are stale. */
+static uint64_t content_sig(tui_render *r)
+{
+    uint64_t h = 1469598103934665603ULL;
+    size_t n = r->view.n + r->body.n;
+    for (size_t i = 0; i < n; i++) {
+        for (const unsigned char *p = (const unsigned char *)content_at(r, i); *p; p++)
+            h = (h ^ *p) * 1099511628211ULL;
+        h = (h ^ '\n') * 1099511628211ULL;
+    }
+    return h;
+}
+
+/* Pi's refreshSearch: finds the matches again when the query or the text
+ * changed, selects one as the mode says, and scrolls it into view. */
+static void search_refresh(tui_render *r)
+{
+    long exact, base;
+    int reveal, changed;
+    uint64_t sig;
+    if (!r->sr.on)
+        return;
+    if (!r->sr.q[strspn(r->sr.q, " \t\r\n")]) {
+        tui_found_free(&r->sr.f);
+        r->sr.valid = 0;
+        r->sr.sel = -1;
+        r->sr.has_key = 0;
+        r->sr.mode = TUI_PICK_RETAIN;
+        return;
+    }
+    reveal = r->sr.mode != TUI_PICK_RETAIN;
+    sig = content_sig(r);
+    changed = !r->sr.valid || sig != r->sr.sig;
+    if (changed) {
+        tui_found_free(&r->sr.f);
+        if (tui_search_find(r->view.n + r->body.n, content_at, r, r->sr.q, &r->sr.f) != 0)
+            return;
+        r->sr.sig = sig;
+        r->sr.valid = 1;
+    } else if (!reveal) {
+        return;
+    }
+    exact = changed ? (r->sr.has_key ? tui_found_by_key(&r->sr.f, r->sr.key) : -1) : r->sr.sel;
+    base = exact >= 0 ? exact : r->sr.sel;
+    r->sr.sel = tui_search_pick(&r->sr.f, r->sr.mode, base, r->sr.anchor);
+    r->sr.has_key = r->sr.sel >= 0;
+    if (r->sr.has_key)
+        tui_hit_key(&r->sr.f, (size_t)r->sr.sel, r->sr.key);
+    r->sr.mode = TUI_PICK_RETAIN;
+    if (reveal && r->sr.sel >= 0 && r->sc.height > 0) {
+        size_t before = r->sc.top;
+        tui_scroll_to(&r->sc, tui_search_reveal(&r->sc, &r->sr.f, (size_t)r->sr.sel), 1);
+        (void)moved(r, r->sc.top != before);
+    }
+}
+
+void tui_render_search_keys(tui_render *r, const char *prev, const char *next)
+{
+    (void)snprintf(r->sr.prev, sizeof r->sr.prev, "%s", prev);
+    (void)snprintf(r->sr.next, sizeof r->sr.next, "%s", next);
+}
+
+int tui_render_search_toggle(tui_render *r)
+{
+    if (!r->full)
+        return 0;
+    if (r->sr.on) {
+        tui_render_search_close(r);
+        return 1;
+    }
+    memset(&r->sr.f, 0, sizeof r->sr.f);
+    r->sr.on = 1;
+    r->sr.q[0] = '\0';
+    r->sr.valid = 0;
+    r->sr.sel = -1;
+    r->sr.has_key = 0;
+    r->sr.anchor = r->sc.top;
+    r->sr.mode = TUI_PICK_QUERY;
+    return 1;
+}
+
+void tui_render_search_close(tui_render *r)
+{
+    if (!r->sr.on)
+        return;
+    tui_found_free(&r->sr.f);
+    r->sr.on = 0;
+    r->sr.valid = 0;
+    r->repaint = 1;
+}
+
+int tui_render_search_active(const tui_render *r)
+{
+    return r->sr.on;
+}
+
+const char *tui_render_search_query(const tui_render *r)
+{
+    return r->sr.q;
+}
+
+void tui_render_search_set(tui_render *r, const char *query)
+{
+    if (!r->sr.on || strcmp(query, r->sr.q) == 0)
+        return;
+    r->sr.anchor = r->sr.valid && r->sr.sel >= 0 ? r->sr.f.segs[r->sr.f.hits[r->sr.sel].first].row : r->sc.top;
+    (void)snprintf(r->sr.q, sizeof r->sr.q, "%s", query);
+    r->sr.mode = TUI_PICK_QUERY;
+    r->sr.valid = 0;
+    r->sr.sel = -1;
+}
+
+void tui_render_search_step(tui_render *r, int dir)
+{
+    if (r->sr.on && r->sr.q[0])
+        r->sr.mode = dir < 0 ? TUI_PICK_PREV : TUI_PICK_NEXT;
+}
+
+size_t tui_render_search_hits(const tui_render *r, long *index)
+{
+    if (index)
+        *index = r->sr.sel;
+    return r->sr.valid ? r->sr.f.nhits : 0;
+}
+
+/* Pi's overlay: top-right, 40% of the width but at least 32, one cell in
+ * from the edge. Draws the box over rows 1..3 of next. */
+static void search_overlay(tui_render *r, char **next, size_t rows)
+{
+    size_t cols = r->cols > 0 ? (size_t)r->cols : 1, avail = cols > 2 ? cols - 2 : 1, w = cols * 4 / 10;
+    tui_lines box = {NULL, 0, 0};
+    if (w < 32)
+        w = 32;
+    if (w > avail)
+        w = avail;
+    if (tui_search_box(r->sr.q, r->sr.sel, r->sr.valid ? r->sr.f.nhits : 0, r->sr.prev, r->sr.next, w, &box) == 0) {
+        for (size_t k = 0; k < box.n && 1 + k < rows; k++) {
+            char *line = tui_line_splice(next[1 + k], 1 + avail - w, w, box.lines[k]);
+            if (line) {
+                free(next[1 + k]);
+                next[1 + k] = line;
+            }
+        }
+    }
+    tui_lines_clear(&box);
 }
 
 /* Draws the frame: each row that changed, at its place. */
@@ -434,6 +629,7 @@ static int paint(tui_render *r)
     h = rows - nd;
     tui_scroll_layout(&r->sc, r->view.n + r->body.n, h);
     r->vh = h;
+    search_refresh(r);
     bar = bar_visible(r) && tui_scrollbar_geometry(&r->sc, &g);
     next = calloc(rows, sizeof *next);
     if (!next)
@@ -447,6 +643,8 @@ static int paint(tui_render *r)
             return -1;
         }
     }
+    if (r->sr.on)
+        search_overlay(r, next, rows);
     out_str(r, SYNC_ON);
     out_str(r, CURSOR_HIDE);
     if (r->repaint || r->nscreen != rows)
@@ -464,7 +662,7 @@ static int paint(tui_render *r)
     r->screen = next;
     r->nscreen = rows;
     r->repaint = 0;
-    if (r->dcrow >= 0 && (size_t)r->dcrow >= skip && (size_t)r->dcrow - skip < nd) {
+    if (!r->sr.on && r->dcrow >= 0 && (size_t)r->dcrow >= skip && (size_t)r->dcrow - skip < nd) {
         char pos[48];
         (void)snprintf(pos, sizeof pos, "\x1b[%zu;%dH", h + (size_t)r->dcrow - skip + 1, r->dccol + 1);
         out_str(r, pos);
@@ -515,6 +713,7 @@ static int leave(tui_render *r, int print, int with_dock)
 {
     tui_term_alt(r->fd, 0);
     r->full = 0;
+    tui_render_search_close(r);
     free_screen(r);
     if (print) {
         (void)sync_view(r);

@@ -82,6 +82,28 @@ int tui_render_mouse(tui_render *r, int what, int x, int y);
 /* The selected text (tui_selection_text), malloc'd; NULL when none. */
 char *tui_render_selection(tui_render *r);
 
+/* ---- transcript search (fullscreen; Pi's tui.altScreen.search*) --------------
+ * A box at the top right of the screen takes a query; every match in the
+ * transcript (the committed lines and the live end, so a reply being written
+ * is searched as it grows) is highlighted with searchMatchBg/searchMatchText,
+ * the current one reversed, and the viewport scrolls to it. The caller edits
+ * the query and routes the keys; none of these do anything in regular mode. */
+/* Names the keys shown in the box for the previous and next match. */
+void tui_render_search_keys(tui_render *r, const char *prev, const char *next);
+/* Opens the box, or closes it when it is open. 1 when it did anything. */
+int tui_render_search_toggle(tui_render *r);
+void tui_render_search_close(tui_render *r);
+int tui_render_search_active(const tui_render *r);
+/* The query as typed; setting it selects the first match from the current
+ * one (or from the top of the view) on. */
+const char *tui_render_search_query(const tui_render *r);
+void tui_render_search_set(tui_render *r, const char *query);
+/* The next (dir 1) or previous (dir -1) match, wrapping; no-op without a query. */
+void tui_render_search_step(tui_render *r, int dir);
+/* The matches found at the last draw, and the index of the current one (-1:
+ * none) in *index. */
+size_t tui_render_search_hits(const tui_render *r, long *index);
+
 /* Milliseconds until a redraw is due by itself (the auto scrollbar hiding
  * again), or -1. */
 long tui_render_wake(const tui_render *r);

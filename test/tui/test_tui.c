@@ -1327,6 +1327,30 @@ static void test_editor_paste_unchanged(void)
     pass("editor: plain text paste is unchanged");
 }
 
+static void test_history_find(void)
+{
+    tui_editor *e = tui_editor_new();
+    tui_editor_history_add(e, "fix the Parser");
+    tui_editor_history_add(e, "run the tests");
+    tui_editor_history_add(e, "parser again\nsecond line");
+    tui_editor_history_add(e, "deploy");
+    check_int("count", (long)tui_editor_history_count(e), 4);
+    check_str("at", tui_editor_history_at(e, 1), "run the tests");
+    check_int("newest match first", tui_editor_history_find(e, "PARSER", -1), 2);
+    check_int("an older one", tui_editor_history_find(e, "parser", 1), 0);
+    check_int("none older than the oldest", tui_editor_history_find(e, "parser", -1) == 2 && tui_editor_history_find(e, "parser", 0) == 0, 1);
+    check_int("none before the first", tui_editor_history_find(e, "tests", 0), -1);
+    check_int("a later line of an entry matches", tui_editor_history_find(e, "second", -1), 2);
+    check_int("an empty query matches the newest", tui_editor_history_find(e, "", -1), 3);
+    check_int("an empty query steps back", tui_editor_history_find(e, "", 2), 2);
+    check_int("no match", tui_editor_history_find(e, "zebra", -1), -1);
+    tui_editor_free(e);
+    e = tui_editor_new();
+    check_int("an empty history", tui_editor_history_find(e, "", -1), -1);
+    tui_editor_free(e);
+    pass("editor: history search finds the newest entry containing the text");
+}
+
 static void test_editor2(void)
 {
     tui_editor *e = tui_editor_new();
@@ -2352,6 +2376,287 @@ static void test_render_fullscreen(void)
 }
 
 
+/* ---- transcript search (Pi's alt-screen-search.ts) ---------------------- */
+
+static const char *const *srch_lines;
+static const char *srch_at(void *ctx, size_t i)
+{
+    (void)ctx;
+    return srch_lines[i];
+}
+
+/* Runs a search over L and checks the hits' segments, written "row:c0-c1,row:c0-c1;..." */
+static void find_is(const char *what, const char *const *l, size_t n, const char *query, const char *want)
+{
+    tui_found f;
+    char got[512] = "";
+    size_t o = 0;
+    srch_lines = l;
+    if (tui_search_find(n, srch_at, NULL, query, &f) != 0)
+        fail(what, "search failed");
+    for (size_t i = 0; i < f.nhits; i++) {
+        if (i)
+            o += (size_t)snprintf(got + o, sizeof got - o, ";");
+        for (size_t j = 0; j < f.hits[i].n; j++) {
+            const tui_seg *s = &f.segs[f.hits[i].first + j];
+            o += (size_t)snprintf(got + o, sizeof got - o, "%s%zu:%zu-%zu", j ? "," : "", s->row, s->c0, s->c1);
+        }
+    }
+    tui_found_free(&f);
+    check_str(what, got, want);
+}
+
+static void test_search(void)
+{
+    const char *l[] = {"Hello World", "hello again", "wor", "ld end"};
+    tui_found f;
+    tui_scroll s;
+    tui_span sp[4];
+    tui_lines box = {NULL, 0, 0};
+    char *t;
+
+    /* matching: case-insensitive, one text with whitespace collapsed, wrapping across rows */
+    find_is("case", l, 4, "world", "0:6-11");
+    find_is("a line break is a space", l, 4, "or ld", "2:1-3,3:0-2");
+    find_is("both cases", l, 4, "HELLO", "0:0-5;1:0-5");
+    find_is("across words", l, 1, "o w", "0:4-5,0:6-7");
+    find_is("whitespace in the query", l, 1, "  o   w ", "0:4-5,0:6-7");
+    find_is("blank query", l, 4, "   ", "");
+    find_is("empty query", l, 4, "", "");
+    find_is("no match", l, 4, "zebra", "");
+    {
+        const char *e[] = {"\x1b[1mfoo\x1b[0mbar", "\xe7\x95\x8c" "a", "\xc3\x84" "B", "aaaa", "tab\there"};
+        find_is("escapes take no columns", e, 1, "foobar", "0:0-6");
+        find_is("wide characters count two columns", e, 2, "a", "0:4-5;1:2-3");
+        find_is("Latin-1 folds", e, 3, "\xc3\xa4" "b", "2:0-2");
+        find_is("matches do not overlap", e, 4, "aa", "3:0-2;3:2-4");
+        find_is("a tab is a separator", e, 5, "b h", "4:2-3,4:7-8");
+    }
+    pass("search: matching is case-insensitive over the whole text, with columns");
+
+    /* selection: from the anchor, next and previous wrap, retain clamps */
+    srch_lines = l;
+    if (tui_search_find(4, srch_at, NULL, "o", &f) != 0 || f.nhits < 3)
+        fail("search o", "%zu hits", f.nhits);
+    check_int("anchor 0", tui_search_pick(&f, TUI_PICK_QUERY, -1, 0), 0);
+    check_int("anchor past the first", tui_search_pick(&f, TUI_PICK_QUERY, -1, 1), 2);
+    check_int("anchor past all wraps to the first", tui_search_pick(&f, TUI_PICK_QUERY, -1, 99), 0);
+    check_int("next", tui_search_pick(&f, TUI_PICK_NEXT, 0, 0), 1);
+    check_int("next wraps", tui_search_pick(&f, TUI_PICK_NEXT, (long)f.nhits - 1, 0), 0);
+    check_int("next with none", tui_search_pick(&f, TUI_PICK_NEXT, -1, 0), 0);
+    check_int("previous", tui_search_pick(&f, TUI_PICK_PREV, 2, 0), 1);
+    check_int("previous wraps", tui_search_pick(&f, TUI_PICK_PREV, 0, 0), (long)f.nhits - 1);
+    check_int("previous with none", tui_search_pick(&f, TUI_PICK_PREV, -1, 0), (long)f.nhits - 1);
+    check_int("retain clamps", tui_search_pick(&f, TUI_PICK_RETAIN, 99, 0), (long)f.nhits - 1);
+    {
+        size_t key[4];
+        tui_hit_key(&f, 1, key);
+        check_int("find by key", tui_found_by_key(&f, key), 1);
+        key[1]++;
+        check_int("find by a stale key", tui_found_by_key(&f, key), -1);
+    }
+    tui_found_free(&f);
+    check_int("no hits", tui_search_pick(&f, TUI_PICK_NEXT, 0, 0), -1);
+    pass("search: selection from the anchor, next/previous wrap");
+
+    /* highlight spans of a row: the selected hit is current */
+    if (tui_search_find(4, srch_at, NULL, "world", &f) != 0 || f.nhits != 1)
+        fail("search world", "failed");
+    check_int("spans on row 0", (long)tui_found_row(&f, 0, 0, sp, 4), 1);
+    check_int("span c0", (long)sp[0].c0, 6);
+    check_int("span c1", (long)sp[0].c1, 11);
+    check_int("span is current", sp[0].current, 1);
+    check_int("row 1 has none", (long)tui_found_row(&f, 0, 1, sp, 4), 0);
+    tui_found_free(&f);
+    if (tui_search_find(4, srch_at, NULL, "or ld", &f) != 0 || f.nhits != 1)
+        fail("search or ld", "failed");
+    check_int("wrapped hit, row 2", (long)tui_found_row(&f, -1, 2, sp, 4), 1);
+    check_int("it is not current", sp[0].current, 0);
+    check_int("wrapped hit, row 3", (long)tui_found_row(&f, 0, 3, sp, 4), 1);
+    check_int("it is current", sp[0].current, 1);
+    check_int("span c1 on the last row", (long)sp[0].c1, 2);
+    tui_found_free(&f);
+    t = tui_line_style("ab\x1b[1mcd\x1b[0mef", 1, 5, "<", ">");
+    check_str("style each run", t, "a<b>\x1b[1m<cd>\x1b[0m<e>f");
+    free(t);
+    t = tui_line_style("abc", 0, 9, "<", ">");
+    check_str("style to the end", t, "<abc>");
+    free(t);
+    t = tui_line_splice("abcdefgh", 2, 3, "XYZ");
+    check_str("splice", t, "ab\x1b[0mXYZ\x1b[0mfgh");
+    free(t);
+    t = tui_line_splice("ab", 4, 2, "XY");
+    check_str("splice pads", t, "ab  \x1b[0mXY\x1b[0m");
+    free(t);
+    t = tui_line_splice("a\xe7\x95\x8c" "bc", 2, 2, "XY");
+    check_str("splice cuts a wide character", t, "a \x1b[0mXY\x1b[0m" "c");
+    free(t);
+    pass("search: highlight spans, styled runs, splice");
+
+    /* the viewport goes to the match */
+    srch_lines = l;
+    tui_scroll_init(&s);
+    tui_scroll_layout(&s, 100, 12);
+    {
+        const char *rows[100];
+        char buf[100][12];
+        for (int i = 0; i < 100; i++) {
+            snprintf(buf[i], sizeof buf[i], i == 5 || i == 41 || i == 50 || i == 3 || i == 20 ? "needle" : "x");
+            rows[i] = buf[i];
+        }
+        srch_lines = rows;
+        if (tui_search_find(100, srch_at, NULL, "needle", &f) != 0 || f.nhits != 5)
+            fail("search needle", "%zu hits", f.nhits);
+        tui_scroll_start(&s);
+        check_int("in view stays", (long)tui_search_reveal(&s, &f, 1), 0);
+        check_int("below: a third of the viewport from the top", (long)tui_search_reveal(&s, &f, 3), 37);
+        check_int("further down", (long)tui_search_reveal(&s, &f, 4), 46);
+        tui_scroll_to(&s, 40, 0);
+        check_int("in view after scrolling", (long)tui_search_reveal(&s, &f, 3), 40);
+        check_int("above, near the top", (long)tui_search_reveal(&s, &f, 0), 0);
+        check_int("above", (long)tui_search_reveal(&s, &f, 2), 16);
+        tui_found_free(&f);
+    }
+    /* scrollTo: a view that lands on the end holds there instead of following */
+    tui_scroll_init(&s);
+    tui_scroll_layout(&s, 20, 5);
+    tui_scroll_to(&s, 3, 1);
+    scroll_is("scrollTo", &s, 3, 0);
+    tui_scroll_to(&s, 99, 1);
+    scroll_is("scrollTo the end, held", &s, 15, 0);
+    tui_scroll_layout(&s, 30, 5);
+    scroll_is("held while the text grows", &s, 15, 0);
+    tui_scroll_to(&s, 99, 0);
+    scroll_is("scrollTo the end follows again", &s, 25, 1);
+    tui_scroll_to(&s, 99, 1);
+    (void)tui_scroll_by(&s, -1);
+    (void)tui_scroll_by(&s, 1);
+    scroll_is("scrolling ends the hold", &s, 25, 1);
+
+    /* the box */
+    check_int("box", tui_search_box("", -1, 0, "Shift+Enter", "Enter", 40, &box), 0);
+    check_int("three rows", (long)box.n, 3);
+    fs_has("box top left", box.lines[0], "\xe2\x94\x8c\xe2\x94\x80");
+    fs_has("box top right", box.lines[0], "\xe2\x94\x80\xe2\x94\x90");
+    for (size_t i = 0; i < 3; i++)
+        check_int("box row width", (long)tui_width(box.lines[i], strlen(box.lines[i])), 40);
+    fs_has("placeholder", box.lines[1], "\x1b[7m\x1b[2mF\x1b[22m\x1b[27m\x1b[2mind in transcript\x1b[22m");
+    fs_has("key hints", box.lines[2], " \xe2\x86\x91 Shift+Enter \xc2\xb7 \xe2\x86\x93 Enter ");
+    fs_lacks("no count without a query", box.lines[1], "/");
+    tui_lines_clear(&box);
+    (void)tui_search_box("wor", 0, 5, "Shift+Enter", "Enter", 40, &box);
+    fs_has("query and cursor", box.lines[1], "\xe2\x94\x82 wor\x1b[7m \x1b[27m");
+    fs_has("count", box.lines[1], "\x1b[2m 1/5 \x1b[22m\xe2\x94\x82");
+    check_int("query row width", (long)tui_width(box.lines[1], strlen(box.lines[1])), 40);
+    tui_lines_clear(&box);
+    (void)tui_search_box("zzz", -1, 0, "Shift+Enter", "Enter", 40, &box);
+    fs_has("no matches", box.lines[1], "No matches");
+    tui_lines_clear(&box);
+    (void)tui_search_box("wor", 0, 5, "Shift+Enter", "Enter", 20, &box);
+    fs_has("short hints", box.lines[2], " \xe2\x86\x91 \xe2\x86\x93 ");
+    for (size_t i = 0; i < 3; i++)
+        check_int("narrow row width", (long)tui_width(box.lines[i], strlen(box.lines[i])), 20);
+    tui_lines_clear(&box);
+    (void)tui_search_box("a very long query that cannot fit in the box", 0, 5, "Shift+Enter", "Enter", 32, &box);
+    check_int("long query row width", (long)tui_width(box.lines[1], strlen(box.lines[1])), 32);
+    fs_has("the tail of the query shows", box.lines[1], "fit in the box\x1b[7m ");
+    tui_lines_clear(&box);
+    pass("search: reveal");
+}
+
+static void test_render_search(void)
+{
+    const char *dock[] = {"ed", "ft"}, *live[] = {"live needle", "ed", "ft"};
+    const char *got;
+    long idx;
+    if (pipe(rfd) != 0)
+        fail("render search", "pipe");
+    fcntl(rfd[0], F_SETFL, fcntl(rfd[0], F_GETFL) | O_NONBLOCK);
+    tui_render *r = tui_render_new(rfd[1]);
+    tui_render_options(r, TUI_BAR_HIDDEN, 1);
+
+    /* regular mode has no search */
+    check_int("not in regular mode", tui_render_search_toggle(r), 0);
+    check_int("it is not open", tui_render_search_active(r), 0);
+    (void)tui_render_fullscreen(r, 1, 60, 8);
+    for (int i = 0; i < 30; i++) {
+        char line[32];
+        const char *c[1] = {line};
+        (void)snprintf(line, sizeof line, i == 5 || i == 20 || i == 25 ? "x needle %d" : "line %d", i);
+        tui_render_commit(r, c, 1);
+    }
+    tui_render_search_keys(r, "Shift+Enter", "Enter");
+    tui_render_draw_split(r, dock, 2, 0, -1, 0, 8);
+    (void)fs_read();
+
+    check_int("opens", tui_render_search_toggle(r), 1);
+    check_int("is open", tui_render_search_active(r), 1);
+    tui_render_draw_split(r, dock, 2, 0, -1, 0, 8);
+    got = fs_read();
+    fs_has("the box", got, "ind in transcript");
+    fs_has("the hints", got, "\xe2\x86\x91 Shift+Enter \xc2\xb7 \xe2\x86\x93 Enter");
+    fs_lacks("no highlight without a query", got, "\x1b[4m");
+    tui_render_search_set(r, "NEEDLE");
+    tui_render_draw_split(r, dock, 2, 0, -1, 0, 8);
+    got = fs_read();
+    check_int("three matches", (long)tui_render_search_hits(r, &idx), 3);
+    check_int("the first at or after the view's top", idx, 2);
+    fs_has("count", got, "\x1b[2m 3/3 \x1b[22m");
+    fs_has("the current match", got, "\x1b[1m\x1b[7m");
+    fs_lacks("the others are not in view", got, "\x1b[22m 20");
+
+    /* previous scrolls to a match out of view, a third of the viewport down */
+    tui_render_search_step(r, -1);
+    tui_render_draw_split(r, dock, 2, 0, -1, 0, 8);
+    got = fs_read();
+    check_int("previous", (long)tui_render_search_hits(r, &idx), 3);
+    check_int("it is the second", idx, 1);
+    fs_has("scrolled to it", got, "\x1b[22m 20");
+    fs_has("count 2", got, "2/3");
+    fs_has("it is current", got, "\x1b[1m\x1b[7m");
+    tui_render_search_step(r, -1);
+    tui_render_draw_split(r, dock, 2, 0, -1, 0, 8);
+    got = fs_read();
+    check_int("first", (tui_render_search_hits(r, &idx), idx), 0);
+    fs_has("scrolled to the top match", got, "\x1b[22m 5 ");
+    tui_render_search_step(r, -1);
+    tui_render_draw_split(r, dock, 2, 0, -1, 0, 8);
+    (void)fs_read();
+    check_int("previous wraps", (tui_render_search_hits(r, &idx), idx), 2);
+    tui_render_search_step(r, 1);
+    tui_render_draw_split(r, dock, 2, 0, -1, 0, 8);
+    (void)fs_read();
+    check_int("next wraps", (tui_render_search_hits(r, &idx), idx), 0);
+    tui_render_search_step(r, 1);
+    tui_render_draw_split(r, dock, 2, 0, -1, 0, 8);
+    (void)fs_read();
+    check_int("next", (tui_render_search_hits(r, &idx), idx), 1);
+
+    /* a reply being written is searched as it grows; the current match stays */
+    tui_render_draw_split(r, live, 3, 1, -1, 0, 8);
+    (void)fs_read();
+    check_int("a match in the live end", (long)tui_render_search_hits(r, &idx), 4);
+    check_int("the current one is kept", idx, 1);
+    tui_render_search_set(r, "zzz");
+    tui_render_draw_split(r, live, 3, 1, -1, 0, 8);
+    got = fs_read();
+    check_int("none", (long)tui_render_search_hits(r, &idx), 0);
+    fs_has("no matches", got, "No matches");
+
+    check_int("closes", tui_render_search_toggle(r), 1);
+    check_int("it is closed", tui_render_search_active(r), 0);
+    tui_render_draw_split(r, live, 3, 1, -1, 0, 8);
+    got = fs_read();
+    fs_lacks("the box is gone", got, "ind in transcript");
+    fs_lacks("the highlight is gone", got, "\x1b[4m");
+    tui_render_free(r);
+    tui_term_restore();
+    close(rfd[0]);
+    close(rfd[1]);
+    pass("render: search opens, highlights, steps, scrolls, follows a growing reply, closes");
+}
+
+
 /* ---- themes (Pi's theme model) ----------------------------------------- */
 
 static void rgb_is(const char *what, const tui_theme *t, tui_token tok, int r, int g, int b)
@@ -2705,7 +3010,7 @@ static void test_keymap(void)
     pass("keymap: Pi's key syntax");
 
     /* Pi's action names and defaults */
-    check_int("every action Pi defines, and pic's redraw", (long)tui_keymap_count(), 91);
+    check_int("every action Pi defines, and pic's redraw and history search", (long)tui_keymap_count(), 92);
     i = tui_keymap_find("app.exit");
     tui_keymap_keys(m, (size_t)i, keys, sizeof keys);
     check_str("app.exit default", keys, "ctrl+d");
@@ -2736,7 +3041,7 @@ static void test_keymap(void)
     check_str("default ctrl+] jump", resolved(m, TUI_MOD_CTRL, "]", TUI_KEY_JUMP), "JUMP");
     check_str("default ctrl+alt+] jump back", resolved(m, TUI_MOD_CTRL | TUI_MOD_ALT, "]", TUI_KEY_JUMP_BACK), "JUMP_BACK");
     check_str("text passes", resolved(m, 0, "", TUI_KEY_CHAR), "CHAR");
-    check_str("a key bound to nothing is dropped", resolved(m, TUI_MOD_CTRL, "r", TUI_KEY_OTHER), "dropped");
+    check_str("a key bound to nothing is dropped", resolved(m, TUI_MOD_CTRL, "\\", TUI_KEY_OTHER), "dropped");
     check_str("shift+up pages the transcript (a Mac-reachable PageUp)", resolved(m, TUI_MOD_SHIFT, "up", TUI_KEY_UP), "PAGEUP");
     check_str("shift+down pages down", resolved(m, TUI_MOD_SHIFT, "down", TUI_KEY_DOWN), "PAGEDOWN");
     check_str("shift+pageDown jumps to the end", resolved(m, TUI_MOD_SHIFT, "pageDown", TUI_KEY_PAGEDOWN), "CTRL_END");
@@ -2838,6 +3143,30 @@ static void test_keymap(void)
             fail("hotkeys", "an action pic does nothing for is listed: %s", h);
         free(h);
     }
+    {
+        tui_keymap *d = tui_keymap_new();
+        tui_key k = mkkey(TUI_MOD_CTRL | TUI_MOD_SHIFT, "f", TUI_KEY_OTHER);
+        char *h;
+        check_int("ctrl+shift+f opens the search", tui_keymap_apply(d, &k) && k.kind == TUI_KEY_ACTION && k.action == TUI_ACT_SEARCH_TOGGLE, 1);
+        k = mkkey(TUI_MOD_CTRL, "r", TUI_KEY_OTHER);
+        check_int("ctrl+r searches the history", tui_keymap_apply(d, &k) && k.kind == TUI_KEY_ACTION && k.action == TUI_ACT_HISTORY_SEARCH, 1);
+        k = mkkey(0, "enter", TUI_KEY_ENTER);
+        check_int("enter is next while searching", tui_keymap_has(d, "tui.altScreen.searchNext", &k), 1);
+        check_int("enter still submits otherwise", tui_keymap_apply(d, &k) && k.kind == TUI_KEY_ENTER, 1);
+        k = mkkey(TUI_MOD_SHIFT, "enter", TUI_KEY_NEWLINE);
+        check_int("shift+enter is previous", tui_keymap_has(d, "tui.altScreen.searchPrevious", &k), 1);
+        k = mkkey(0, "escape", TUI_KEY_ESC);
+        check_int("escape closes", tui_keymap_has(d, "tui.altScreen.searchClose", &k), 1);
+        check_int("and is not the next key", tui_keymap_has(d, "tui.altScreen.searchNext", &k), 0);
+        k = mkkey(TUI_MOD_CTRL, "g", TUI_KEY_CTRL_G);
+        check_int("ctrl+g is next", tui_keymap_has(d, "tui.altScreen.searchNext", &k), 1);
+        check_int("an unknown action", tui_keymap_has(d, "nope", &k), 0);
+        h = tui_keymap_hotkeys(d);
+        if (!strstr(h, "ctrl+r") || !strstr(h, "app.history.search") || !strstr(h, "ctrl+shift+f") || !strstr(h, "tui.altScreen.searchClose"))
+            fail("hotkeys", "search keys missing: %s", h);
+        free(h);
+        tui_keymap_free(d);
+    }
     pass("keymap: /hotkeys shows the effective bindings");
     tui_keymap_free(m);
 }
@@ -2914,6 +3243,7 @@ int main(void)
     test_editor();
     test_view();
     test_keys2();
+    test_history_find();
     test_editor2();
     test_editor_images();
     test_editor_paste_unchanged();
@@ -2923,6 +3253,8 @@ int main(void)
     test_viewport();
     test_keys_fullscreen();
     test_render_fullscreen();
+    test_search();
+    test_render_search();
     test_theme();
     test_themeset();
     test_keymap();

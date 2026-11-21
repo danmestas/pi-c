@@ -50,7 +50,7 @@ send /bogus\r
 expect unknown command /bogus
 size 60 18
 wait 300
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF
 [ -f "$T/ws/t.txt" ] || fail "tool: file not written"
@@ -63,7 +63,7 @@ expect Working
 waitfile $T/log/4.req
 send \e
 expect request cancelled
-send \x04
+send \x04\x04
 EOF
 "$PIC" --db "$T/j" --workspace "$T/ws" check > /dev/null || fail "cancel: integrity"
 printf 'PASS: Esc cancels the running request\n'
@@ -79,7 +79,7 @@ send \r
 expect continuing
 expect hello
 expect write it
-send \x04
+send \x04\x04
 EOF
 printf 'PASS: pic tui -c shows the history; /resume picks a conversation\n'
 
@@ -127,7 +127,7 @@ send \x13
 expect saved as the default
 send /copy\r
 expect Error: No agent messages to copy yet.
-send \x04
+send \x04\x04
 EOF2
 [ "$("$PIC" --db "$T/j" --workspace "$T/ws" settings defaultModel)" = fake/m ] || fail "models: default not saved"
 printf 'PASS: the slash menu completes commands and models; the picker filters, picks and saves a default\n'
@@ -168,7 +168,7 @@ send \r
 expect Auto-compact               false
 send \e
 wait 400
-send \x04
+send \x04\x04
 EOF
 [ "$(pic settings defaultThinkingLevel)" = high ] || fail "settings: thinking level not saved"
 [ "$(pic settings compaction)" = '{"enabled":false}' ] || fail "settings: Auto-compact not saved: $(pic settings compaction)"
@@ -202,7 +202,7 @@ send /thinking low\r
 expect thinking level: low
 send what\r
 expect Hello, "world"
-send \x04
+send \x04\x04
 EOF
 grep -q '"budget_tokens":2048' "$(ls "$T/log"/* | sort -V | tail -1)" || fail "thinking: the request did not carry the low level"
 drive thinking-none <<'EOF'
@@ -211,7 +211,7 @@ send \e[Z
 expect does not support thinking levels
 send /thinking low\r
 expect does not support thinking levels
-send \x04
+send \x04\x04
 EOF
 pic settings --unset defaultThinkingLevel
 printf 'PASS: /thinking and Shift+Tab pick the session level among the model levels, and requests carry it\n'
@@ -221,7 +221,7 @@ drive flags --system-prompt 'TUI system only' --append-system-prompt 'TUI extra 
 expect pic fake/m
 send flagged\r
 expect Hello, "world"
-send \x04
+send \x04\x04
 EOF
 last=$(ls "$T/log"/*.req | sort -V | tail -1)
 grep -qF '"system":[{"type":"text","text":"TUI system only' "$last" || fail "flags: system prompt not replaced: $(grep -o '"system".*' "$last" | cut -c1-200)"
@@ -232,7 +232,7 @@ drive flags-none --no-tools <<'EOF'
 expect pic fake/m
 send flagged again\r
 expect Hello, "world"
-send \x04
+send \x04\x04
 EOF
 last=$(ls "$T/log"/*.req | sort -V | tail -1)
 if grep -qF '"name":"read"' "$last"; then fail "flags: --no-tools still sent tools"; fi
@@ -255,7 +255,7 @@ send \x10
 expect model fake/r
 send \x10
 expect model fake/m
-send \x04
+send \x04\x04
 EOF
 [ "$(pic scoped-models | sort | tr '\n' ' ')" = 'fake/m fake/r ' ] || fail "scoped: stored $(pic scoped-models | tr '\n' ' ')"
 drive scoped-clear <<'EOF'
@@ -270,7 +270,7 @@ wait 100
 send \r
 send \x13
 expect no scope
-send \x04
+send \x04\x04
 EOF
 [ -z "$(pic scoped-models)" ] || fail "scoped: not cleared by toggling off"
 printf 'PASS: /scoped-models stores the chosen models and Ctrl+P cycles only them\n'
@@ -299,7 +299,7 @@ send /logout\r
 expect No stored credentials to remove
 send /reload\r
 expect project instructions found
-send \x04
+send \x04\x04
 EOF
 rm -f "$T/ws/AGENTS.md"
 [ "$(pic trust)" = trusted ] || fail "misc: trust not stored"
@@ -377,7 +377,7 @@ send \r
 expect branched: now in
 expect [branch]
 expect Branch summary
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF
 [ "$(pic sessions | wc -l | tr -d ' ')" = $((before + 3)) ] || fail "import: expected the import, its fork and the summarized one"
@@ -420,7 +420,7 @@ expect /late
 expect Hello, "world"
 send /nosuch\r
 expect unknown command /nosuch
-send \x04
+send \x04\x04
 EOF2
 [ "$(ls "$T/log" | wc -l | tr -d ' ')" = $((reqs + 2)) ] || fail "prompts: $(ls "$T/log" | wc -l) requests, want $((reqs + 2))"
 grep -q '"text":"Say hello to Ada."' "$T/log/$((reqs + 1)).req" || fail "prompts: /greet Ada not expanded: $(grep -o '"messages".*' "$T/log/$((reqs + 1)).req" | cut -c1-200)"
@@ -470,7 +470,7 @@ wait 300
 send /name tester\r
 expect named tester
 expect (feature) • tester
-send \x04
+send \x04\x04
 EOF2
 grep -q '^BETA$' "$T/ws2/e.txt" && grep -q '^beta two$' "$T/ws2/e.txt" || fail "edit: file not edited"
 perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/edit.tx" | grep -q 'ctrl+o to expand' && fail "edit: a short diff was collapsed"
@@ -492,7 +492,7 @@ expect 101
 expect tools expanded
 send \e
 expect request cancelled
-send \x04
+send \x04\x04
 EOF2
 printf 'PASS: tool output is collapsed with a hint, and Ctrl+O expands blocks still live\n'
 
@@ -513,7 +513,7 @@ expect ↑60 ↓40
 wait 400
 send \x14
 expect thinking blocks: visible
-send \x04
+send \x04\x04
 EOF2
 [ -z "$(pic2 settings hideThinking)" ] || [ "$(pic2 settings hideThinking)" = false ] || fail "thinking: Ctrl+T did not save the setting"
 # Pi's thinking text: the thinkingText colour (256 or truecolor by COLORTERM), then italic
@@ -536,7 +536,7 @@ expect request cancelled
 wait 1500
 send fail\r
 expect Retry failed after 3 attempts
-send \x04
+send \x04\x04
 EOF2
 printf 'PASS: a length stop is reported; retries show their status and the final failure counts attempts\n'
 
@@ -559,7 +559,7 @@ send \e
 expect request cancelled
 send next\r
 expect All done.
-send \x04
+send \x04\x04
 EOF2
 grep -q '"model":"m"' "$(ls "$T/log2"/*.req | sort -V | tail -1)" || fail "keys: the next request did not use fake/m"
 printf 'PASS: Alt+P and Ctrl+P work while a reply runs and take effect from the next request\n'
@@ -574,7 +574,7 @@ wait 300
 send second question\r
 expect ↑60 ↓40
 wait 300
-send \x04
+send \x04\x04
 EOF2
 drive2 hist2 tui -c <<'EOF2'
 expect continuing
@@ -587,7 +587,7 @@ expect first question
 wait 100
 send \r
 expect All done.
-send \x04
+send \x04\x04
 EOF2
 [ "$(grep -o '"first question"' "$(ls "$T/log2"/*.req | sort -V | tail -1)" | wc -l | tr -d ' ')" = 2 ] || fail "history: the recalled message was not sent again"
 printf 'PASS: Up recalls the earlier messages of a continued conversation\n'
@@ -641,7 +641,7 @@ expect ┌
 expect ```python
 expect   print('hi')
 wait 200
-send \x04
+send \x04\x04
 EOF2
 grep -aq "$(printf '\033]0;pic - ws3\007')" "$T/markdown.tx" || fail "markdown: terminal title not set"
 grep -aqE "$(printf '\033')\[48;(5;23|2;33;59;73)m" "$T/markdown.tx" || fail "markdown: the user message has no background"
@@ -691,7 +691,7 @@ wait 200
 send \e
 expect request cancelled
 send \x03
-send \x04
+send \x04\x04
 EOF2
 grep -q 'Ran `printf ctx-out`' "$T/log3/3.req" || fail "bang: ! output did not go with the next message"
 ! grep -q 'Ran `printf ctx-out`' "$T/log3/2.req" || fail "bang: ! output went early"
@@ -754,7 +754,7 @@ wait 100
 send \e
 expect Conversation tree
 send \e
-send \x04
+send \x04\x04
 EOF2
 unset VISUAL EDITOR
 pic3 scoped-models --clear
@@ -769,7 +769,7 @@ expect pic fake/m
 send links please\r
 expect Some italic and bold with a
 wait 200
-send \x04
+send \x04\x04
 EOF2
 unset TERM_PROGRAM
 grep -aq "$(printf '\033')\]8;;https://example.com/page" "$T/links.tx" || fail "links: no OSC 8 hyperlink"
@@ -823,7 +823,7 @@ expect Elapsed
 expect out-beta
 expect Took
 expect All done.
-send \x04
+send \x04\x04
 EOF2
 wait "$rpid" 2>/dev/null || :
 printf 'PASS: a running bash call shows its output as it arrives\n'
@@ -840,7 +840,7 @@ send steer this\r
 expect Steering: steer this
 expect alt+up to edit all queued messages
 expect All done.
-send \x04
+send \x04\x04
 EOF2
 wait "$rpid" 2>/dev/null || :
 grep -aqE "$(printf '\033')\[48;(5;23|2;33;59;73)m[^m]*m?[^m]*msteer this" "$T/steer.tx" || fail "steer: the delivered message is not shown as a user message"
@@ -861,7 +861,7 @@ send then this\e\r
 expect Follow-up: then this
 expect ↑55 ↓60
 expect ↑85 ↓80
-send \x04
+send \x04\x04
 EOF2
 wait "$rpid" 2>/dev/null || :
 grep -qF 'then this' "$T/log4/7.req" || fail "follow-up: the third request lacks it: $(tail -c 500 "$T/log4/7.req")"
@@ -882,7 +882,7 @@ expect > to be restored
 send \e
 expect request cancelled
 send \x03
-send \x04
+send \x04\x04
 EOF2
 [ "$(sqlite3 "$T/j4" "SELECT state FROM pic_queued WHERE text = 'to be restored'")" = cleared ] || fail "dequeue: the child still holds the steer"
 printf 'PASS: Alt+Up clears the child'"'"'s queue and restores it to the editor; Esc aborts over the pipe\n'
@@ -899,7 +899,7 @@ send \e
 expect request cancelled
 expect > first queued
 send \x03
-send \x04
+send \x04\x04
 EOF2
 [ "$(sqlite3 "$T/j4" "SELECT state FROM pic_queued WHERE text = 'first queued'")" = cleared ] || fail "escq: the steer was not cleared"
 pic4 check > /dev/null || fail "escq: integrity"
@@ -913,7 +913,7 @@ expect Retrying (2/4) in 3s
 expect (esc to cancel)
 expect in 2s
 expect All done.
-send \x04
+send \x04\x04
 EOF2
 drive4 retrycancel <<'EOF2'
 expect pic fake/m
@@ -922,7 +922,7 @@ expect Retrying (2/4) in 30s
 expect in 29s
 send \e
 expect request cancelled
-send \x04
+send \x04\x04
 EOF2
 printf 'PASS: a retry delay counts down in the status line and Esc during it cancels the request\n'
 
@@ -936,7 +936,7 @@ expect Follow-up: never ran
 expect Retry failed after
 expect > never ran
 send \x15
-send \x04
+send \x04\x04
 EOF2
 pic4 check > /dev/null || fail "failq: integrity"
 printf 'PASS: a request that fails returns the queued follow-up to the editor\n'
@@ -966,7 +966,7 @@ expect sub/
 send \r
 expect > @docs/sub/
 send \x03
-send \x04
+send \x04\x04
 EOF2
 printf 'PASS: @file completion lists workspace paths, Tab accepts, folders continue, Esc dismisses\n'
 
@@ -979,7 +979,7 @@ expect pic fake/m
 send @zzh
 expect zzh-shown.md
 send \x03
-send \x04
+send \x04\x04
 EOF2
 if grep -q 'zzh-hidden' "$T/atignore.tx"; then fail "an ignored file was offered by @file completion"; fi
 printf 'PASS: @file completion omits files named by .fslignore\n'
@@ -1018,7 +1018,7 @@ drive5 fs 24 <<'EOF2'
 expect pic fake/m
 send hello\r
 expect Hello, "world"
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF2
 on=$(last_at "$T/fs.tx" '\e[?1049h')
@@ -1051,7 +1051,7 @@ send \e[<0;1;1M
 send \e[<32;10;1M
 send \e[<0;10;1m
 expect Copied!
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF2
 grep -aqF "$(printf '\033]52;c;cGljIGZha2UvbQ==')" "$T/scroll.tx" || fail "fullscreen: the selection was not copied"
@@ -1068,7 +1068,7 @@ expect Jump to latest message
 expect Working
 send \e[1;5F
 expect Hello
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF2
 printf 'PASS: fullscreen scrolls while a reply streams\n'
@@ -1085,7 +1085,7 @@ send \e[<0;10;1m
 wait 300
 send \x18
 expect Copied!
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF2
 pic5 settings --unset fullscreenCopyOnSelect
@@ -1096,7 +1096,7 @@ printf 'PASS: fullscreenCopyOnSelect false copies the selection with Ctrl+X\n'
 pic5 settings fullscreenExitOutput resume-hint
 drive5 hint 24 <<'EOF2'
 expect pic fake/m
-send \x04
+send \x04\x04
 EOF2
 pic5 settings --unset fullscreenExitOutput
 after_leave "$T/hint.tx" > "$T/hint.out"
@@ -1108,7 +1108,7 @@ drive5 resize 24 tui -c <<'EOF2'
 expect Hello, "world"
 size 60 16
 expect Hello, "world"
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF2
 printf 'PASS: fullscreen redraws on resize\n'
@@ -1130,7 +1130,7 @@ printf 'PASS: SIGTERM and SIGSEGV leave the alternate screen and restore the ter
 # Regular mode, by flag and by setting: no alternate screen.
 drive5 regular 24 --tui-mode regular <<'EOF2'
 expect pic fake/m
-send \x04
+send \x04\x04
 EOF2
 [ "$(last_at "$T/regular.tx" '\e[?1049h')" -lt 0 ] || fail "--tui-mode regular entered the alternate screen"
 if "$PIC" --tui-mode wide tui > "$T/badmode.out" 2>&1; then fail "--tui-mode wide was accepted"; fi
@@ -1150,14 +1150,14 @@ send \r
 wait 300
 send \e
 expect TUI mode: regular
-send \x04
+send \x04\x04
 EOF2
 [ "$(last_at "$T/settings.tx" '\e[?1049l')" -gt "$(last_at "$T/settings.tx" '\e[?1049h')" ] ||
     fail "settings: switching to regular did not leave the alternate screen"
 [ "$(pic5 settings tuiMode)" = regular ] || fail "settings: tuiMode not saved"
 drive5 setreg 24 <<'EOF2'
 expect pic fake/m
-send \x04
+send \x04\x04
 EOF2
 [ "$(last_at "$T/setreg.tx" '\e[?1049h')" -lt 0 ] || fail "tuiMode regular entered the alternate screen"
 pic5 settings --unset tuiMode
@@ -1195,7 +1195,7 @@ send /new\r
 expect new conversation
 send three\r
 expect ↑25 ↓12
-send \x04
+send \x04\x04
 expect pic: conversation
 EOF2
         fail "hooks $mode: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/hooks-$mode.tx" | grep -v '^\s*$' | tail -8)"
@@ -1253,7 +1253,7 @@ expect forked: now in
 expect first question
 expect > second question
 send \x15
-send \x04
+send \x04\x04
 EOF2
 [ "$("$PIC" --db "$T/j7" sessions | wc -l | tr -d ' ')" = 2 ] || fail "fork picker: expected the conversation and its fork"
 fork_id=$("$PIC" --db "$T/j7" sessions --json | head -1 | sed 's/.*"id":"\([^"]*\)".*/\1/')
@@ -1270,7 +1270,7 @@ send \r
 expect forked: a new conversation
 expect > first question
 send \x15
-send \x04
+send \x04\x04
 EOF2
 printf 'PASS: forking from the first message starts an empty conversation with its text in the editor\n'
 
@@ -1279,7 +1279,7 @@ expect pic fake/m
 send /changelog\r
 expect What's New
 expect ## 2026-11-20
-send \x04
+send \x04\x04
 EOF2
 newest=$(grep -m1 '^## ' "$(dirname "$0")/../../CHANGELOG.md" | sed 's/^## //')
 perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/changelog.tx" | grep -qF "## $newest" || fail "changelog: the newest entry ($newest) is not shown"
@@ -1310,7 +1310,7 @@ expect skills;
 send /skill:reloadm
 expect A freshly reloaded skill
 send \x15
-send \x04
+send \x04\x04
 EOF2
 wait "$rpid" 2>/dev/null || :
 perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/reload.tx" | grep -c 'A freshly reloaded skill' | grep -qx 1 || fail "reload: the new skill showed before /reload"
