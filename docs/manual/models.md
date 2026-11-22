@@ -3,6 +3,14 @@
 pic talks to Anthropic, OpenAI (Chat Completions and Responses), OpenRouter, Google and any
 OpenAI-compatible server, with Pi's thinking levels. One conversation can move between providers.
 
+## Providers
+
+Built in, by the name `--model` takes before the slash: `anthropic`, `openai`, `openrouter`, `google`
+(Gemini), `xai`, `groq`, `cerebras`, `deepseek`, `together`, `fireworks`, `huggingface`, `nvidia`,
+`moonshotai` and `zai`. Each reads its key from its variable ([environment
+variables](../reference/env.md)) or the credential store; OpenAI and OpenRouter can instead be
+signed in to with a subscription ([sign-in](sign-in.md)). Other providers go in `models.json`.
+
 ## Choosing a model
 
 `--model provider/id` picks the model for one command; `pic models --default NAME`, or Ctrl+S in the
