@@ -33,6 +33,7 @@ mode](../manual/rpc.md).
 | `switch_session` | continue another conversation: a conversation id, or a file `pic export --pi` wrote, as `sessionPath` |
 | `fork` | fork from an entry |
 | `clone` | duplicate the conversation |
+| `rewind` | pic's: `entryId` (a user message), `mode` (both, conversation, files), `forcePartial`; or `undo` |
 | `get_fork_messages` | the messages a fork can start from |
 | `get_entries` | the conversation's own path |
 | `get_tree` | the conversation's own path, as a tree |

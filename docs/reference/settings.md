@@ -35,5 +35,7 @@ Settings live in `~/.pic/pic.sqlite`. Read and change them with `pic settings [K
 | `lapseFloorTokens` | tokens | 100000 | lapse compaction waits below this context; `--lapse-floor`, `PIC_LAPSE_FLOOR` |
 | `lapseHoldout` | 0 to 1 | 0.1 | the share of lapses left uncompacted, to measure the savings; `PIC_LAPSE_HOLDOUT` |
 | `lapseMode` | trim, summary | trim | how a lapse compacts: drop older context with no request, or Pi's summary |
+| `rewindMaxBytes` | bytes | 1048576 | the largest file whose contents are saved before write or edit changes it, for rewind; 0 saves none; applies from the next request |
+| `doubleEscapeAction` | rewind, tree, fork, none | rewind | what Esc twice on an empty editor opens; Pi's default is tree |
 | `imageRetentionDays` | days | 30 | `pic prune` drops image bytes older than this; 0 never |
 | `piSessionFiles` | 1, 0 | 0 | also write `~/.pic/sessions` files when exporting Pi session lines |
