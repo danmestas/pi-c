@@ -6,7 +6,7 @@
 
 #include <stddef.h>
 
-/* Pi's DEFAULT_MAX_BYTES: 4.5MB of base64 payload, under Anthropic's 5MB. */
+/* Pi's DEFAULT_MAX_BYTES: 4.5MB of base64 payload, under the strictest provider's 5MB per image. */
 #define PIC_IMAGE_MAX_BASE64 ((size_t)(4.5 * 1024 * 1024))
 
 /* Pi's notes when an image cannot go inline (image-process.ts). pic does not
@@ -20,7 +20,7 @@
 /* An image whose bytes retention pruned (pic prune). */
 #define PIC_IMAGE_REMOVED "[image removed]"
 
-#define PIC_IMAGE_MAX_SIDE 8000 /* pixels: what the providers take at all (Anthropic's limit) */
+#define PIC_IMAGE_MAX_SIDE 8000 /* pixels: what the providers take at all (the strictest one's limit) */
 
 /* An image to attach: its bytes and MIME type; width and height (pixels)
  * once checked. */

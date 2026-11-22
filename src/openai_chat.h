@@ -60,4 +60,8 @@ char *pic_chat_neutral(pic_chat *c);
 /* Pi's stop reason: stop, length, toolUse, refusal. */
 const char *pic_chat_stop(const pic_chat *c);
 
+/* The Chat Completions adapter (provider_chat.c), for the composition root. */
+struct pic_provider_adapter;
+extern const struct pic_provider_adapter pic_chat_adapter;
+
 #endif

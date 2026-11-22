@@ -676,6 +676,40 @@ static int recover_abandoned(pic_store *s) {
     return rc;
 }
 
+/* Version 3's reply content in the neutral form, as the Messages API adapter
+ * derived it when version 4 was cut. A frozen copy: the migration must read
+ * old journals the same way whatever the adapter does later. */
+static char *v3_neutral(sqlite3 *db, const char *native) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT CASE json_extract(value,'$.type')"
+            " WHEN 'text' THEN json_object('type','text','text',json_extract(value,'$.text'))"
+            " WHEN 'thinking' THEN json_object('type','thinking','thinking',coalesce(json_extract(value,'$.thinking'),''),"
+            "   'signature',json_extract(value,'$.signature'))"
+            " WHEN 'redacted_thinking' THEN json_object('type','thinking','thinking','','signature',"
+            "   json_extract(value,'$.data'),'redacted',json('true'))"
+            " WHEN 'tool_use' THEN json_object('type','toolCall','id',coalesce(json_extract(value,'$.id'),''),"
+            "   'name',coalesce(json_extract(value,'$.name'),''),'arguments',"
+            "   CASE json_type(value,'$.input') WHEN 'object' THEN json(json_extract(value,'$.input'))"
+            "   ELSE json_object('pic_invalid_input', json_extract(value,'$.input')) END)"
+            " END AS x FROM json_each(?1) ORDER BY key) WHERE x IS NOT NULL",
+            -1, &q, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    sqlite3_bind_text(q, 1, native, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+        const char *t = (const char *)sqlite3_column_text(q, 0);
+        out = malloc(strlen(t) + 1);
+        if (out) {
+            memcpy(out, t, strlen(t) + 1);
+        }
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
 /* Brings an older journal up to the current schema inside the open
  * transaction, so a crash leaves it either untouched or fully migrated.
  * Version 3 kept only the Anthropic content of each reply: it becomes the
@@ -691,14 +725,14 @@ static int migrate_from_3(pic_store *s) {
                     " WHERE kind IN ('assistant','answer');") != 0) {
         return -1;
     }
-    /* The neutral form, derived as the Anthropic adapter derives it now. */
+    /* The neutral form, derived as the Anthropic adapter derived it then. */
     if (sqlite3_prepare_v2(s->db, "SELECT seq, native FROM pic_entry WHERE kind IN ('assistant','answer')", -1, &q,
                            NULL) != SQLITE_OK) {
         return st_fail(s, "sql: %s", sqlite3_errmsg(s->db));
     }
     while (sqlite3_step(q) == SQLITE_ROW) {
         sqlite3_int64 seq = sqlite3_column_int64(q, 0);
-        char *neutral = pic_neutral_from_anthropic(s->db, (const char *)sqlite3_column_text(q, 1));
+        char *neutral = v3_neutral(s->db, (const char *)sqlite3_column_text(q, 1));
         sqlite3_stmt *u = NULL;
         int ok = neutral && sqlite3_prepare_v2(s->db, "UPDATE pic_entry SET body=? WHERE seq=?", -1, &u, NULL) == SQLITE_OK;
         if (ok) {

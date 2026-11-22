@@ -12,8 +12,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "anthropic.h"
 #include "attach.h"
 #include "commands.h"
+#include "gemini.h"
+#include "openai_chat.h"
+#include "openai_responses.h"
 #include "compact.h"
 #include "cred.h"
 #include "keyhealth.h"
@@ -28,6 +32,7 @@
 #include "userdb.h"
 #include "pic.h"
 #include "procs.h"
+#include "provider_http.h"
 #include "prompts.h"
 #include "rewind.h"
 #include "rpc.h"
@@ -2580,6 +2585,11 @@ int main(int argc, char **argv) {
     pic_cred_adopt(); /* the master key a parent pic handed over, before anything can spawn */
     pic_cred_oauth_register(pic_oauth_ops()); /* the subscription sign-ins (oauth_*.c) */
     pic_cred_health_register(&pic_keyhealth_ops); /* what a refusal means for the key (keyhealth.c) */
+    /* the wire APIs (provider_*.c): request building, stream decoding, id rules, shapes, cache lifetimes */
+    (void)pic_provider_register(&pic_anthropic_adapter);
+    (void)pic_provider_register(&pic_chat_adapter);
+    (void)pic_provider_register(&pic_responses_adapter);
+    (void)pic_provider_register(&pic_gemini_adapter);
     if (argc > 1 && strcmp(argv[1], "help") == 0) { /* the manual, compiled in */
         return pic_help_command(argc - 2, argv + 2);
     }
