@@ -758,7 +758,7 @@ static int logout_command(const char *provider) {
 }
 
 static int print_status(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
-    char added[32], used[32], how[96];
+    char added[32], used[32], how[96], src[200];
     time_t t = (time_t)(created_ms / 1000);
     struct tm tm;
     const char *label = pic_cred_oauth_label(name);
@@ -769,15 +769,32 @@ static int print_status(void *ctx, const char *name, const char *kind, long long
         (void)strftime(used, sizeof used, "%Y-%m-%d %H:%M", localtime_r(&t, &tm));
     }
     (void)snprintf(how, sizeof how, "%s", strcmp(kind, "oauth") != 0 ? "API key" : label ? label : "subscription sign-in");
-    printf("%-20s %-24s added %s  %s%s\n", name, how, added, used_ms ? "last used " : "never used", used_ms ? used : "");
+    pic_provider_source(name, src, sizeof src);
+    printf("%-20s %-24s added %s  %s%s  [%s]\n", name, how, added, used_ms ? "last used " : "never used", used_ms ? used : "",
+           src);
     (*n)++;
     return 0;
 }
 
 /* pic auth status: each stored credential, how it signs in, and when it was
- * stored and last used; no value is read. */
+ * stored and last used, then the source each provider's requests use (a stored credential
+ * first, then the models file's apiKey, then the variable; no value is read). */
+static int print_unstored(void *ctx, const char *provider) {
+    char src[200];
+    int *n = ctx;
+    if (pic_cred_stored(provider)) {
+        return 0;
+    }
+    pic_provider_source(provider, src, sizeof src);
+    if (strcmp(src, "none") != 0 && strcmp(src, "unknown") != 0) {
+        printf("%-20s not stored             [%s]\n", provider, src);
+        (*n)++;
+    }
+    return 0;
+}
+
 static int auth_status(void) {
-    int n = 0;
+    int n = 0, others = 0;
     if (pic_cred_each(print_status, &n) != 0) {
         fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
         return 1;
@@ -785,6 +802,7 @@ static int auth_status(void) {
     if (n == 0) {
         puts("No stored credentials (pic auth login PROVIDER signs in or stores a key).");
     }
+    (void)pic_providers_each(print_unstored, &others);
     return 0;
 }
 

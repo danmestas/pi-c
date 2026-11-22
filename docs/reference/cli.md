@@ -158,11 +158,13 @@ both work beside the pic that runs it, the terminal included.
   no sign-in). `--no-browser` prints the address and takes the pasted redirect instead of opening a
   browser. See [subscription sign-in](../manual/sign-in.md).
 - `pic auth logout PROVIDER`: remove the stored sign-in or key. `pic auth status`: each stored
-  credential, how it signs in, and its dates; never a value.
+  credential, how it signs in, its dates, and which source a request uses (a stored credential, the
+  models file's key or the variable); never a value.
 - `pic login PROVIDER`: store PROVIDER's API key (typed with echo off, or piped on stdin) in
   `~/.pic/pic.sqlite`, sealed under a key from a passphrase (asked once per process, when a stored
-  key is needed); on a terminal, a provider with a sign-in offers it first. PROVIDER's variable
-  (`ANTHROPIC_API_KEY` and the like) still wins when set.
+  key is needed); on a terminal, a provider with a sign-in offers it first. A stored key is used
+  before PROVIDER's variable (`ANTHROPIC_API_KEY` and the like); see
+  [credentials](../manual/credentials.md#the-lookup-order).
 - `pic logout PROVIDER`: remove the stored key or sign-in. `pic keys`: the stored keys' names and
   dates, never values.
 - `pic settings [KEY [VALUE] | --unset KEY]`: the settings kept in `~/.pic/pic.sqlite`; see

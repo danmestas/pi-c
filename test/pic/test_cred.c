@@ -158,12 +158,20 @@ static void test_store(void) {
     /* Cached: no second prompt in this process. */
     assert(pic_cred_get("anthropic", "PIC_TEST_ENV_KEY", "", key, sizeof key, err, sizeof err) == 0);
     assert(strcmp(key, "sk-store-sentinel-1") == 0 && asked == 1);
-    /* The environment wins over the store; a literal wins over both. */
+    /* Pi's order: the store wins over the environment and over a literal; with nothing stored a
+     * literal wins over the environment, which is used when it is all there is. */
     setenv("PIC_TEST_ENV_KEY", "sk-from-env", 1);
     assert(pic_cred_get("anthropic", "PIC_TEST_ENV_KEY", "", key, sizeof key, err, sizeof err) == 0);
-    assert(strcmp(key, "sk-from-env") == 0);
+    assert(strcmp(key, "sk-store-sentinel-1") == 0);
     assert(pic_cred_get("anthropic", "PIC_TEST_ENV_KEY", "sk-literal", key, sizeof key, err, sizeof err) == 0);
+    assert(strcmp(key, "sk-store-sentinel-1") == 0);
+    assert(pic_cred_source_of("anthropic", "PIC_TEST_ENV_KEY", "") == PIC_CRED_STORED_KEY);
+    assert(pic_cred_get("openai", "PIC_TEST_ENV_KEY", "", key, sizeof key, err, sizeof err) == 0);
+    assert(strcmp(key, "sk-from-env") == 0);
+    assert(pic_cred_source_of("openai", "PIC_TEST_ENV_KEY", "") == PIC_CRED_ENV);
+    assert(pic_cred_get("openai", "PIC_TEST_ENV_KEY", "sk-literal", key, sizeof key, err, sizeof err) == 0);
     assert(strcmp(key, "sk-literal") == 0);
+    assert(pic_cred_source_of("openai", "", "sk-literal") == PIC_CRED_LITERAL);
     unsetenv("PIC_TEST_ENV_KEY");
 
     /* A fresh process (lock): the right passphrase opens it, a wrong one is refused cleanly. */
@@ -173,6 +181,7 @@ static void test_store(void) {
     assert(strstr(err, "wrong passphrase") && !strstr(err, "sentinel"));
     assert(pic_cred_needs_unlock("anthropic", "PIC_TEST_ENV_KEY", "") == 1);
     assert(pic_cred_needs_unlock("openai", "PIC_TEST_ENV_KEY", "") == 0); /* nothing stored for it */
+    assert(pic_cred_needs_unlock("anthropic", "PIC_TEST_ENV_KEY", "sk-literal") == 1); /* the store is read first */
     passphrase = "correct horse";
     assert(pic_cred_unlock(err, sizeof err) == 0);
     assert(pic_cred_needs_unlock("anthropic", "PIC_TEST_ENV_KEY", "") == 0);

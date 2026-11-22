@@ -671,16 +671,44 @@ static int stored_key(const char *provider, char *buf, size_t cap, char *err, si
     return rc;
 }
 
+/* Pi's order: a stored credential owns the provider; the models file's literal, then the
+ * variable, are consulted only when nothing is stored. */
 pic_cred_source pic_cred_source_of(const char *provider, const char *env, const char *literal) {
     const char *v = env && *env ? getenv(env) : NULL, *kind;
+    kind = provider && *provider ? stored_kind(provider) : NULL;
+    if (kind) {
+        return strcmp(kind, "oauth") == 0 ? PIC_CRED_STORED_OAUTH : PIC_CRED_STORED_KEY;
+    }
     if (literal && *literal) {
         return PIC_CRED_LITERAL;
     }
-    if (v && *v) {
-        return PIC_CRED_ENV;
+    return v && *v ? PIC_CRED_ENV : PIC_CRED_NONE;
+}
+
+void pic_cred_describe(const char *provider, const char *env, const char *literal, char *out, size_t cap) {
+    const char *v = env && *env ? getenv(env) : NULL;
+    int env_set = v && *v, lit = literal && *literal;
+    char also[160] = "";
+    switch (pic_cred_source_of(provider, env, literal)) {
+    case PIC_CRED_STORED_OAUTH:
+    case PIC_CRED_STORED_KEY:
+        if (lit || env_set) {
+            (void)snprintf(also, sizeof also, "; %s also set", env_set ? env : "the models file's apiKey");
+        }
+        (void)snprintf(out, cap, "%s (in use%s)",
+                       pic_cred_source_of(provider, env, literal) == PIC_CRED_STORED_OAUTH ? "stored sign-in" : "stored key",
+                       also);
+        break;
+    case PIC_CRED_LITERAL:
+        (void)snprintf(out, cap, "models.json apiKey (in use%s%s%s)", env_set ? "; " : "", env_set ? env : "",
+                       env_set ? " also set" : "");
+        break;
+    case PIC_CRED_ENV:
+        (void)snprintf(out, cap, "%s (in use)", env);
+        break;
+    default:
+        (void)snprintf(out, cap, "none");
     }
-    kind = provider && *provider ? stored_kind(provider) : NULL;
-    return !kind ? PIC_CRED_NONE : strcmp(kind, "oauth") == 0 ? PIC_CRED_STORED_OAUTH : PIC_CRED_STORED_KEY;
 }
 
 int pic_cred_get(const char *provider, const char *env, const char *literal, char *buf, size_t cap, char *err,
@@ -688,20 +716,22 @@ int pic_cred_get(const char *provider, const char *env, const char *literal, cha
     const char *value = literal && *literal ? literal : NULL;
     const char *what = value ? "the models file's apiKey" : env;
     size_t n;
+    if (provider && *provider && stored_kind(provider)) {
+        char why[256] = "";
+        int got = stored_key(provider, buf, cap, why, sizeof why);
+        if (got == 0) {
+            return 0;
+        }
+        if (got < 0) {
+            (void)snprintf(err, errcap, "%s", why); /* a stored credential owns the provider: no fall back to the variable */
+            return -1;
+        }
+    }
     if (!value && env && *env) {
         value = getenv(env);
         value = value && *value ? value : NULL;
     }
     if (!value) {
-        char why[256] = "";
-        int got = provider && *provider ? stored_key(provider, buf, cap, why, sizeof why) : 1;
-        if (got == 0) {
-            return 0;
-        }
-        if (got < 0) {
-            (void)snprintf(err, errcap, "%s", why);
-            return -1;
-        }
         if (!env || !*env) {
             return 1; /* nothing configured and nothing stored: a server that needs no key */
         }
@@ -729,11 +759,12 @@ int pic_cred_get(const char *provider, const char *env, const char *literal, cha
 }
 
 int pic_cred_needs_unlock(const char *provider, const char *env, const char *literal) {
-    const char *v = env && *env ? getenv(env) : NULL;
-    if (unlocked || (literal && *literal) || (v && *v) || !provider || !*provider) {
+    (void)env;
+    (void)literal;
+    if (unlocked || !provider || !*provider) {
         return 0;
     }
-    return pic_cred_stored(provider);
+    return pic_cred_stored(provider); /* a stored credential is read first, whatever else is set */
 }
 
 /* ---- handing the key to a child ------------------------------------------ */

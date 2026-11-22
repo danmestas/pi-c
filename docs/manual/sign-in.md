@@ -32,7 +32,8 @@ logs a token. The access token is refreshed shortly before it expires, and again
 refused with it; one pic process refreshes at a time, so several running at once share the new
 token. A refresh that fails (the sign-in was revoked, say) names `pic auth login` to sign in again.
 
-The provider's variable (`OPENAI_API_KEY`) still wins when it is set. A sign-in's token is sent only
+A sign-in is used before the provider's variable (`OPENAI_API_KEY`): see [the lookup
+order](credentials.md#the-lookup-order). A sign-in's token is sent only
 to its provider's own API (`https://api.openai.com/`): if `models.json` points the provider
 elsewhere, pic refuses the request and says so rather than send the token there. When you paste an
 address, paste all of it; for OpenRouter a bare code is refused, since the address is what ties it

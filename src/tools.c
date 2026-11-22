@@ -1682,12 +1682,12 @@ int pic_host_exec_prepare(pic_host_exec *x, const char *const *argv, const char 
     return 0;
 }
 
-/* Called from a signal handler (the terminal's on_stop), so only
- * async-signal-safe calls. The terminal dies right after: as the pty's
- * session leader, its death sends SIGHUP to its process group, which the
- * child is in until setsid(). So every signal is blocked across fork(); the
- * child drops the handlers it inherited, ignores SIGHUP, leaves the session,
- * and only then unblocks, discarding a SIGHUP already pending. */
+/* Called as the terminal dies of a signal (its stop_check), so it allocates
+ * nothing. The terminal dies right after: as the pty's session leader, its
+ * death sends SIGHUP to its process group, which the child is in until
+ * setsid(). So every signal is blocked across fork(); the child drops the
+ * handlers it inherited, ignores SIGHUP, leaves the session, and only then
+ * unblocks, discarding a SIGHUP already pending. */
 void pic_host_exec_start(const pic_host_exec *x, int wait_for) {
     sigset_t all, saved;
     pid_t child;

@@ -278,7 +278,7 @@ enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE
 enum { LG_NONE, LG_KEY, LG_PASS, LG_PASS_NEW, LG_PASS_AGAIN, LG_WAIT };
 
 static volatile sig_atomic_t resized;
-static volatile pid_t child_pid; /* the running request, for on_stop */
+static volatile pid_t child_pid; /* the running request, for on_crash and stop_check */
 static int wake_pipe[2] = {-1, -1};
 
 static long now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000); }
@@ -293,16 +293,46 @@ static void on_winch(int sig) {
 }
 
 /* With hooks configured: `pic hooks end other` with this interface's
- * PIC_HOOK_OWNER, made ready at start so on_stop runs it with
- * async-signal-safe calls alone. */
+ * PIC_HOOK_OWNER, made ready at start so stop_check runs it with
+ * no allocation. */
 static pic_host_exec stop_exec;
 
-/* Terminated, hung up or crashed: the terminal is put back, and a running
- * request is cancelled (pic finishes the cancel on its own; it ignores a
- * reader that went away). With hooks, a detached process ends the
- * conversations (SessionEnd) once that request has let the journal go. */
-static void on_stop(int sig) {
+/* Crashed: the terminal is put back, and a running request is cancelled
+ * (pic finishes the cancel on its own; it ignores a reader that went away).
+ * Nothing forks here: a crash can leave the allocator locked, and fork()
+ * takes its locks. */
+static void on_crash(int sig) {
     pid_t run = child_pid;
+    if (run > 0) {
+        (void)kill(run, SIGINT);
+    }
+    tui_term_restore();
+    (void)signal(sig, SIG_DFL);
+    (void)raise(sig);
+}
+
+/* Terminated or hung up: noted here, acted on by stop_check. On macOS a
+ * fork() in a handler that interrupted malloc() crashes or deadlocks, and
+ * ending the conversations forks. */
+static volatile sig_atomic_t stop_signal;
+
+static void on_stop(int sig) {
+    stop_signal = sig;
+    if (wake_pipe[1] >= 0) {
+        ssize_t n = write(wake_pipe[1], "s", 1);
+        (void)n;
+    }
+}
+
+/* After a noted SIGTERM, SIGHUP or SIGQUIT: what on_crash does, and with
+ * hooks a detached process ends the conversations (SessionEnd) once the
+ * cancelled request has let the journal go; then pic dies of the signal. */
+static void stop_check(void) {
+    int sig = stop_signal;
+    pid_t run = child_pid;
+    if (!sig) {
+        return;
+    }
     if (run > 0) {
         (void)kill(run, SIGINT);
     }
@@ -984,6 +1014,7 @@ static int run_sync(app *a, const char *const *args, char **out) {
     while (!drain(&c)) {
         struct pollfd p[2] = {{c.out, POLLIN, 0}, {c.err, POLLIN, 0}};
         (void)poll(p, 2, 100);
+        stop_check();
     }
     while (waitpid(c.pid, &status, 0) < 0 && errno == EINTR) {
     }
@@ -4524,11 +4555,20 @@ static void login_state(const char *provider, char *out, size_t cap) {
     }
     switch (pic_cred_source_of(provider, m.key_env, m.key_literal)) {
     case PIC_CRED_STORED_OAUTH:
-        (void)snprintf(out, cap, "\xe2\x9c\x93 signed in (%s)", label ? label : "subscription");
+    case PIC_CRED_STORED_KEY: {
+        /* A stored credential is used first; say so when it shadows the variable. */
+        const char *v = m.key_env[0] ? getenv(m.key_env) : NULL;
+        char also[128] = "";
+        if (v && *v) {
+            (void)snprintf(also, sizeof also, " (in use; %s also set)", m.key_env);
+        }
+        if (pic_cred_source_of(provider, m.key_env, m.key_literal) == PIC_CRED_STORED_OAUTH) {
+            (void)snprintf(out, cap, "\xe2\x9c\x93 signed in (%s)%s", label ? label : "subscription", also);
+        } else {
+            (void)snprintf(out, cap, "\xe2\x9c\x93 API key (stored)%s", also);
+        }
         break;
-    case PIC_CRED_STORED_KEY:
-        (void)snprintf(out, cap, "\xe2\x9c\x93 API key (stored)");
-        break;
+    }
     case PIC_CRED_ENV:
         (void)snprintf(out, cap, "\xe2\x9c\x93 env: %s", m.key_env);
         break;
@@ -6216,7 +6256,7 @@ int pic_tui_main(const pic_tui_options *o) {
     memset(&a, 0, sizeof a);
     a.o = o;
     (void)snprintf(hook_owner, sizeof hook_owner, "tui-%ld-%lld", (long)getpid(), (long long)pic_platform_get()->wall_ns());
-    { /* what on_stop runs, when there are hooks to end conversations for */
+    { /* what stop_check runs, when there are hooks to end conversations for */
         pic_hooks *h = pic_hooks_load(o->workspace, NULL, NULL);
         if (h) {
             const char *argv[] = {o->self, "--db", o->db, "--workspace", o->workspace, "hooks", "end", "other", NULL};
@@ -6255,9 +6295,9 @@ int pic_tui_main(const pic_tui_options *o) {
     }
     keys_load(&a);
     themes_load(&a);
-    (void)signal(SIGSEGV, on_stop);
-    (void)signal(SIGABRT, on_stop);
-    (void)signal(SIGBUS, on_stop);
+    (void)signal(SIGSEGV, on_crash);
+    (void)signal(SIGABRT, on_crash);
+    (void)signal(SIGBUS, on_crash);
     (void)signal(SIGWINCH, on_winch);
     (void)signal(SIGTERM, on_stop);
     (void)signal(SIGHUP, on_stop);
@@ -6367,6 +6407,7 @@ int pic_tui_main(const pic_tui_options *o) {
             rc = 1;
             break;
         }
+        stop_check();
         a.spin++;
         if (p[1].revents) {
             char buf[64];

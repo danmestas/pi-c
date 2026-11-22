@@ -3,8 +3,9 @@
 # pic login seals a sentinel key (typed on a terminal with echo off, or piped
 # on stdin), a request sends exactly that key, the terminal interface asks for
 # the passphrase once and hands the key to its request child, a wrong
-# passphrase fails cleanly, /login in the interface serves its requests, the
-# environment overrides the store, pic keys
+# passphrase fails cleanly, /login in the interface serves its requests, a
+# stored key beats the environment variable (Pi's order: stored, models.json,
+# environment) and auth status names the source in use, pic keys
 # shows names only, logout removes the key, and the sentinel's bytes appear
 # nowhere else: not in ~/.pic/pic.sqlite (or its WAL), the journal, any
 # output, a terminal transcript, or pic export. --no-faults (the release
@@ -124,11 +125,24 @@ grep -q 'wrong passphrase for the credential store' "$T/out/wrong.tx" || fail "w
 [ "$(requests)" = 1 ] || fail "wrong: a request reached the server"
 printf 'PASS: a wrong passphrase fails cleanly\n'
 
-# The environment overrides the store, and the store is not even opened.
-(FAKE_API_KEY="$OTHER" && export FAKE_API_KEY && pic env -p again < /dev/null) || fail "env: $(cat "$T/out/env.err")"
-[ "$(requests)" = 2 ] || fail "env: $(requests) requests"
-[ "$(sent_key 2)" = "$OTHER" ] || fail "env: the variable did not win"
-printf 'PASS: the environment variable overrides the store\n'
+# A stored key wins over the environment variable, as in Pi, and auth status
+# says which is in use (it opens nothing, so it asks for no passphrase).
+(FAKE_API_KEY="$OTHER" && export FAKE_API_KEY && drive envwin -p again) <<EOF || fail "envwin: $(screen "$T/out/envwin.tx")"
+expect Passphrase for pic's credential store:
+send $PASS\r
+expect Hello, "world"
+EOF
+[ "$(requests)" = 2 ] || fail "envwin: $(requests) requests"
+[ "$(sent_key 2)" = "$SENTINEL" ] || fail "envwin: the variable beat the stored key"
+! grep -aqF -- "$OTHER" "$T/out/envwin.tx" || fail "envwin: the variable's value reached the screen"
+(FAKE_API_KEY="$OTHER" && export FAKE_API_KEY && pic status1 auth status < /dev/null) || fail "status1: $(cat "$T/out/status1.err")"
+grep -q 'fake .*stored key (in use; FAKE_API_KEY also set)' "$T/out/status1.out" || fail "status1: $(cat "$T/out/status1.out")"
+! grep -qF -- "$OTHER" "$T/out/status1.out" || fail "status1: printed a key"
+! grep -qF -- "$SENTINEL" "$T/out/status1.out" || fail "status1: printed a key"
+pic status2 auth status < /dev/null || fail "status2: $(cat "$T/out/status2.err")"
+grep -q 'fake .*stored key (in use)' "$T/out/status2.out" || fail "status2: $(cat "$T/out/status2.out")"
+! grep -q 'also set' "$T/out/status2.out" || fail "status2: $(cat "$T/out/status2.out")"
+printf 'PASS: a stored key beats the environment variable, and auth status names the source\n'
 
 if [ "$FAULTS" = yes ]; then
     # Piped: the key on stdin, the passphrase from the dev build's test hook.
@@ -141,6 +155,14 @@ if [ "$FAULTS" = yes ]; then
     grep -q 'wrong passphrase for the credential store' "$T/out/wrong2.err" || fail "wrong2: $(cat "$T/out/wrong2.err")"
     [ "$(requests)" = 3 ] || fail "wrong2: a request reached the server"
     printf 'PASS: a piped key, a request with it, a wrong passphrase (test hook)\n'
+    # A stored key also beats a literal apiKey in the models file.
+    sed 's/"apiKey":"\$FAKE_API_KEY"/"apiKey":"literal-'"$$"'"/' "$T/models.json" > "$T/literal.json"
+    grep -q "literal-$$" "$T/literal.json" || fail "literal: the models file was not rewritten"
+    (PIC_TEST_PASSPHRASE="$PASS" && PIC_MODELS_FILE="$T/literal.json" && export PIC_TEST_PASSPHRASE PIC_MODELS_FILE &&
+        pic lit1 -p 'literal' < /dev/null) || fail "lit1: $(cat "$T/out/lit1.err")"
+    [ "$(requests)" = 4 ] || fail "lit1: $(requests) requests"
+    [ "$(sent_key 4)" = "$SENTINEL" ] || fail "lit1: the models file's literal beat the stored key"
+    printf 'PASS: a stored key beats the models file apiKey\n'
 fi
 
 # /login in the terminal interface: the provider picker (the model's provider
@@ -198,6 +220,17 @@ grep -q 'No stored keys' "$T/out/keys2.out" || fail "keys2: $(cat "$T/out/keys2.
 pic gone -p 'after logout' < /dev/null && fail "gone: a request ran after logout"
 grep -q 'run `pic login fake`' "$T/out/gone.err" || fail "gone: $(cat "$T/out/gone.err")"
 printf 'PASS: logout removes the key\n'
+
+# Nothing stored: the models file's literal is used, else the variable.
+sed 's/"apiKey":"\$FAKE_API_KEY"/"apiKey":"literal-'"$$"'"/' "$T/models.json" > "$T/literal.json"
+before=$(requests)
+(PIC_MODELS_FILE="$T/literal.json" && export PIC_MODELS_FILE && pic lit2 -p 'literal' < /dev/null) || fail "lit2: $(cat "$T/out/lit2.err")"
+[ "$(sent_key $((before + 1)))" = "literal-$$" ] || fail "lit2: the models file's literal was not sent"
+(FAKE_API_KEY="$OTHER" && export FAKE_API_KEY && pic env2 -p 'variable' < /dev/null) || fail "env2: $(cat "$T/out/env2.err")"
+[ "$(sent_key $((before + 2)))" = "$OTHER" ] || fail "env2: the variable was not sent"
+(FAKE_API_KEY="$OTHER" && export FAKE_API_KEY && pic status3 auth status < /dev/null) || fail "status3"
+grep -q 'fake .*FAKE_API_KEY (in use)' "$T/out/status3.out" || fail "status3: $(cat "$T/out/status3.out")"
+printf 'PASS: with nothing stored, the models file apiKey, then the variable\n'
 
 scan removed
 printf 'PASS: after logout too, the key appears nowhere but the request\n'
