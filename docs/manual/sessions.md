@@ -33,6 +33,8 @@ until they are.
 
 ## Forking
 
+To go back to an earlier message and also put files back, use [rewind](rewind.md).
+
 **`/fork`** with no argument opens Pi's "Fork from Message" picker of your earlier messages: Enter
 forks the path before the chosen message into a new conversation and puts that message in the
 editor. `/fork ENTRY` forks after an entry (see `pic log`). On the command line, `pic fork ID --at

@@ -8,6 +8,17 @@
 
 #include "pic.h"
 
+/* A command a component answers, handed over in pic_rpc_host by the
+ * composition root. ANSWER gets the journal, the conversation (its id, or ""
+ * before it has one) and the command line: 0 with *data the response's data
+ * (malloc'd JSON, or NULL for none), or -1 with s->err. To move to another
+ * conversation it sets *switched, and next ("" a new, empty one). */
+typedef struct pic_rpc_command {
+    const char *type;
+    int (*answer)(pic_store *s, const char *session, const char *line, char **data, int *switched, char *next,
+                  size_t cap);
+} pic_rpc_command;
+
 typedef struct pic_rpc_host {
     const char *db, *workspace;
     int exec_seconds;
@@ -26,6 +37,9 @@ typedef struct pic_rpc_host {
     char *(*expand)(void *workspace, const char *text);
     /* SessionEnd for the conversations this process started. */
     void (*end)(const char *db, const char *reason);
+    /* The components' commands (NCOMMANDS of them). */
+    const pic_rpc_command *const *commands;
+    size_t ncommands;
 } pic_rpc_host;
 
 /* Serves stdin until it ends (or SIGTERM/SIGHUP). MODEL and SESSION (NULL:

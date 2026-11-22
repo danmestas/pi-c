@@ -17,7 +17,13 @@ them at a time (below). pic commits to it before and after every step:
 - **A reply request** (a generation) is committed as started before the provider is asked, and its
   reply is committed when it arrives.
 - **A tool call** (an effect) is committed as an intent, then as started immediately before it
-  touches anything outside the journal, then with its result.
+  touches anything outside the journal, then with its result. For write and edit, the file as it
+  was (its bytes up to `rewindMaxBytes`, or that there was none) commits with "started", read just
+  before that transaction, and its hash after the call with the result; a replay keeps the first
+  attempt's.
+- **A rewind's file restore** commits with every file it will touch, each with what it is now and
+  what it goes back to, before it writes any; then its outcomes, and the conversation's fork when it
+  asked for one, in one transaction.
 - **A hook run** is committed before it starts and with its outcome.
 - **A component's answer** (PreRequest, below) is committed, as a done hook run, before it takes
   effect, in a transaction of its own; the component is asked outside any transaction.
@@ -85,12 +91,16 @@ anything else, in every conversation whose lease is free; one a live pic holds i
 | a PreRequest answer to compact, no compaction for that turn | the compaction runs, from the answer; the component is not asked again |
 | a PreRequest answer being made, nothing committed | the next pic asks again; the answer is drawn afresh (a holdout arm too) |
 | an effect with its result | nothing to do; the result is used |
+| a restore started, not done | finished by the conversation's next owner, outside any transaction: a file already as the restore leaves it counts as restored, one still as it found it is written, any other is left alone; then its fork, once |
 
 ## How it is tested
 
 Dev builds (`make pic-dev`, `PIC_FAULTS`) have named fault points at every commit and effect
 boundary. `PIC_CRASH_AT=point:n` exits abruptly (status 77) on the nth arrival at that point.
-`test/pic/crash.sh` crashes at each point, reopens, finishes the run, and checks that the journal
+The restore has three of its own (`restore-planned`, `restore-wrote`, `restore-done`), which
+`test/pic/rewind.sh` crashes at, with a write's own points, before it rewinds and compares the
+tree; at `restore-checked` it changes a file with `PIC_RUN_AT=point:COMMAND` (dev builds run
+COMMAND there) to show a file changed after the check is left alone. `test/pic/crash.sh` crashes at each point, reopens, finishes the run, and checks that the journal
 and the outside world agree: a ledger file outside the workspace counts how often a replay-unsafe
 command really ran. The release build has no fault points; its run of the suite takes `--no-faults`.
 `test/pic/shared.sh` does the same with a second pic alive: it crashes one pic at each point while
