@@ -60,9 +60,9 @@ Generated; do not edit between the markers.
 <!-- tiers:begin -->
 | Tier | Files |
 |---|---|
-| core | 45 |
-| bundled | 37 |
-| client | 34 |
+| core | 47 |
+| bundled | 39 |
+| client | 36 |
 | root | 1 |
 | data | 6 |
 
@@ -70,6 +70,8 @@ Generated; do not edit between the markers.
 |---|---|---|---|---|
 | `src/anthropic.c` | bundled | provider | vendor | Anthropic request shape and stream decoding; pure over a provider interface |
 | `src/anthropic.h` | bundled | provider | vendor | Anthropic adapter interface |
+| `src/attach.c` | bundled | inbox | pi | pic attach: a read-only view of a conversation rebuilt from committed rows, and its stdin to the inbox |
+| `src/attach.h` | bundled | inbox | pi | pic attach interface |
 | `src/bash.c` | core | - | os | the bash tool: launches and supervises a command, records it |
 | `src/ca_bundle.inc` | data | - | os | compiled-in CA roots; expires, so refreshed by re-vendoring |
 | `src/catalog_fetch.c` | bundled | - | vendor | fetches a third party's catalog from inside pic; should become an explicit command |
@@ -99,6 +101,8 @@ Generated; do not edit between the markers.
 | `src/ignore.h` | bundled | - | taste | ignore interface |
 | `src/image.c` | core | - | durability | content-addressed image storage |
 | `src/image.h` | core | - | durability | image storage interface |
+| `src/inbox.c` | core | - | durability | the inbox: accepting a message from another process, delivering it under the lease, its watch and retention |
+| `src/inbox.h` | core | - | durability | inbox interface |
 | `src/import_claude.c` | bundled | - | vendor | reads another product's private transcript format; should move out |
 | `src/import_pi.c` | bundled | - | pi | reads Pi sessions into conversations |
 | `src/input.c` | core | - | os | input and path helpers over the OS seam |
@@ -170,6 +174,8 @@ Generated; do not edit between the markers.
 | `src/tui/mjson.h` | client | - | taste | JSON reader interface |
 | `src/tui/render.c` | client | - | taste | screen rendering |
 | `src/tui/render.h` | client | - | taste | rendering interface |
+| `src/tui/remote.c` | client | - | os | /remote-control: the ssh command, host lookups, port 22 and the QR code |
+| `src/tui/remote.h` | client | - | os | remote-control interface |
 | `src/tui/term.c` | client | - | os | terminal control |
 | `src/tui/term.h` | client | - | os | terminal interface |
 | `src/tui/theme_dark.inc` | data | - | taste | the dark theme |

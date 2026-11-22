@@ -49,6 +49,7 @@ Pi. See [the lookup order](../manual/credentials.md#the-lookup-order).
 | Variable | What pic does with it |
 |---|---|
 | `HOME` | `~/.pic` is under it |
+| `USER` | the login name in `/remote-control`'s ssh command and address |
 | `TMPDIR` | where the external editor's file and RPC mode's full output of a truncated bash command go |
 | `VISUAL` | the external editor (Ctrl+G), before `EDITOR` |
 | `EDITOR` | the external editor when `VISUAL` is not set |

@@ -1,7 +1,9 @@
 # Vendoring
 
 pic's dependencies are vendored and compiled in, each pinned file by file (`vendor/*/SHA256SUMS`):
-SQLite with libfossil, zlib and BearSSL. The binary links only libc, libm and pthread.
+SQLite with libfossil, zlib, BearSSL and Nayuki's QR Code generator (`vendor/qrcodegen`, release
+v1.8.0, for `/remote-control`; its `ORIGIN` says where it came from, and it is replaced, never
+edited). The binary links only libc, libm and pthread.
 
 ## libfossil and SQLite
 

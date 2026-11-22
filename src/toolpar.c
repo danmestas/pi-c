@@ -284,6 +284,8 @@ static void child_main(const char *workspace, const pic_par_call *c, int fd, pid
     (void)sigprocmask(SIG_SETMASK, mask, NULL);
     pic_side_fd = fd;
     pic_side_ready = child_side_ready;
+    pic_watch_fd = -1; /* the inbox is the parent's */
+    pic_watch_ready = NULL;
     pic_proc_sink_set(&child_sink);
     result = pic_toolset_run(workspace, c->tool, c->args, &mine, &is_error);
     if (!result) {
@@ -523,7 +525,7 @@ static int serve(slot *sl, pic_par_call *c) {
 
 void pic_par_run(const char *workspace, pic_par_call *calls, size_t n) {
     slot *slots = calloc(n ? n : 1, sizeof *slots);
-    struct pollfd *p = calloc(n + 1, sizeof *p);
+    struct pollfd *p = calloc(n + 2, sizeof *p);
     if (!slots || !p) {
         free(slots);
         free(p);
@@ -564,11 +566,15 @@ void pic_par_run(const char *workspace, pic_par_call *calls, size_t n) {
             break;
         }
         p[np] = (struct pollfd){pic_side_ready ? pic_side_fd : -1, POLLIN, 0};
-        if (poll(p, (nfds_t)np + 1, 200) <= 0) {
+        p[np + 1] = (struct pollfd){pic_watch_ready ? pic_watch_fd : -1, POLLIN, 0};
+        if (poll(p, (nfds_t)np + 2, 200) <= 0) {
             continue;
         }
-        if (p[np].revents) {
+        if (p[np].revents && pic_side_ready) {
             pic_side_ready();
+        }
+        if (p[np + 1].revents && pic_watch_ready) {
+            pic_watch_ready();
         }
         for (size_t i = 0, k = 0; i < n && k < np; i++) {
             if (slots[i].state != RUNNING || slots[i].fd != p[k].fd) {

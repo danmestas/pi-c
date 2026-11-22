@@ -87,7 +87,7 @@ static void pause_ms(const pic_store *s, long ms) {
     uint64_t end = pic_platform_get()->mono_ns() + (uint64_t)ms * 1000000u;
     for (uint64_t now; !pic_interrupted && !(s && s->abort_retry) && (now = pic_platform_get()->mono_ns()) < end;) {
         long left = (long)((end - now) / 1000000u) + 1;
-        if (pic_side_fd >= 0 && pic_side_ready) {
+        if (pic_side_any()) {
             pic_side_poll((int)(left < 1000 ? left : 1000));
         } else {
             struct timespec ts = {left / 1000, (left % 1000) * 1000000L};

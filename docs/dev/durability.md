@@ -91,6 +91,7 @@ anything else, in every conversation whose lease is free; one a live pic holds i
 | a PreRequest answer to compact, no compaction for that turn | the compaction runs, from the answer; the component is not asked again |
 | a PreRequest answer being made, nothing committed | the next pic asks again; the answer is drawn afresh (a holdout arm too) |
 | an effect with its result | nothing to do; the result is used |
+| an inbox abort delivered, its request still admitted | the request is cancelled, as its owner would have ([the inbox](inbox.md)) |
 | a restore started, not done | finished by the conversation's next owner, outside any transaction: a file already as the restore leaves it counts as restored, one still as it found it is written, any other is left alone; then its fork, once |
 
 ## A refreshed sign-in

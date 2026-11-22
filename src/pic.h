@@ -11,7 +11,7 @@
 #include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "16"
+#define PIC_SCHEMA_VERSION "17"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -49,6 +49,7 @@ typedef struct pic_store {
     /* pic_run takes only requests of the conversation of the request in
      * running (pic run --session), not others left in the journal. */
     int session_only;
+    int nest; /* pic_begin_outer's transaction: 1, plus a savepoint each */
     /* The context-policy component (policy.h) that answers before each
      * request whether to compact, and plans it; NULL: none, so pic never
      * compacts on its own. */
@@ -60,7 +61,13 @@ typedef struct pic_store {
  * processes may have one journal open; pic_open settles what dead ones left
  * and leaves alone what live ones are doing. */
 int pic_open(pic_store *s, const char *db_path);
+/* For a process that only reads the journal or sends to its inbox
+ * (inbox.h): the journal lock shared; never creates, migrates or recovers;
+ * refuses a journal of another schema or another user. pic_close closes it. */
+int pic_open_narrow(pic_store *s, const char *db_path);
 void pic_close(pic_store *s);
+/* SESSION's bell, <journal>.pic-leases/ID.bell (inbox.c rings it). */
+int pic_bell_path(pic_store *s, const char *session, char *out, size_t cap);
 /* A conversation's lease: the right to advance it (run its request, journal
  * work under way for it, cancel or compact it), held by one process at a
  * time and let go when the store closes or the process dies in any way.
@@ -79,6 +86,9 @@ void pic_lease_err(pic_store *s, const char *what, const char *session);
 #define PIC_LEASE_WAIT_MS 1000
 int pic_exec(pic_store *s, const char *sql);
 int pic_begin(pic_store *s);
+/* A transaction inside which pic_begin and its commit or rollback are a
+ * savepoint; pic_commit or pic_rollback ends it. */
+int pic_begin_outer(pic_store *s);
 int pic_commit(pic_store *s);
 void pic_rollback(pic_store *s);
 int pic_check(pic_store *s); /* hand-enforced integrity: foreign_keys is OFF */

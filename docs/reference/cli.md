@@ -69,6 +69,13 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--by-trial` | | `usage` | requests, tokens and cost by trial label |
 | `--dry-run` | | `prune` | report what would be dropped |
 | `--kill` | ID or `--all` | `ps` | stop a process pic started, by process group |
+| `--key` | KEY | `send` | the message's idempotency key (default: a random one); the same key and command again is one message |
+| `--expires` | SECONDS | `send` | not delivered after this (default 600 for steer and abort, 86400 for follow_up; at most 604800) |
+| `--wait` | | `send` | wait until the message is delivered, refused or expired, and print its response line |
+| `--from` | ENTRY | `attach` | show what came after this entry (0: the whole conversation; default: from the latest request) |
+| `--format` | json, text | `attach` | Pi's JSON events (the default), or short lines for a person |
+| `-i` | | `attach` | each line of stdin is a steer while a request runs, else starts one (as `ask --session`); `/abort` aborts |
+| `--no-follow` | | `attach` | print what is committed, then exit |
 | `--help`, `-h` | | | print the usage text below |
 
 ## Commands
@@ -100,6 +107,27 @@ interface in a terminal.
   truncated, conversation).
 - `pic compact [ID [INSTRUCTIONS]]`: summarize the conversation before its next request;
   `pic compact --now [ID [INSTRUCTIONS]]` summarizes it now (Pi's `/compact`).
+
+### Another process's conversation
+
+See [remote control](../manual/remote-control.md). Neither command takes a conversation's lease;
+both work beside the pic that runs it, the terminal included.
+
+- `pic send [--session ID] [--key KEY] [--expires SECONDS] [--wait] steer|follow_up|abort [TEXT]`:
+  a message for the conversation (default: the latest) from outside the process running it. `pic
+  send ... '{"type":"steer","message":"..."}'` sends one Pi RPC command line instead. It prints the
+  message's state and key (`pending KEY`); the pic running a request there delivers it at once, as
+  if it had come on that process's stdin. A message to a conversation with no running request waits
+  until a request runs there, or expires.
+- `pic attach [--session ID | -c] [--from ENTRY] [--format json|text] [-i] [--no-follow]`: the
+  conversation's events (Pi's JSON lines, with each entry's `seq`), rebuilt from the journal, then
+  followed as they are committed. Text being streamed is not shown until its message is complete.
+  `-i` sends each line typed as a steer while a request runs, and starts a request with it (a `pic
+  ask --session` child, which takes the lease) when none does; `/abort` aborts.
+
+- `pic remote-control [--session ID]` (or `pic rc`): what `/remote-control` shows, on stdout: the
+  `ssh://` address and its QR code (white on black on a terminal, dark on the page when piped), what
+  to run once logged in, the whole ssh command, and whether Remote Login and Tailscale are on.
 
 ### Sessions and export
 

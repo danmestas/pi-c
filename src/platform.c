@@ -10,6 +10,13 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/random.h>
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+#include <sys/event.h>
+#define PLAT_KQUEUE 1
+#elif defined(__linux__)
+#include <sys/inotify.h>
+#define PLAT_INOTIFY 1
+#endif
 
 #include "platform.h"
 
@@ -213,9 +220,91 @@ static int host_secret_key(int fresh, unsigned char *buf, size_t cap, size_t *le
     return 0;
 }
 
+/* ---- file watches ------------------------------------------------------ */
+
+#if defined(PLAT_KQUEUE)
+/* Each kqueue's watched file, closed with it. */
+static struct {
+    int kq, fd;
+} plat_watches[8] = {{-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}};
+#endif
+
+/* PIC_NO_WATCH=1 (tests) stands in for a platform with none. */
+static int host_watch(const char *path) {
+    const char *off = getenv("PIC_NO_WATCH");
+    if (off && strcmp(off, "1") == 0) {
+        return -1;
+    }
+#if defined(PLAT_KQUEUE)
+    int kq = kqueue(), fd = open(path, O_RDONLY | O_CLOEXEC), slot = -1;
+    struct kevent ev;
+    for (int i = 0; i < 8 && slot < 0; i++) {
+        slot = plat_watches[i].kq < 0 ? i : -1;
+    }
+    if (kq < 0 || fd < 0 || slot < 0) {
+        if (kq >= 0) {
+            close(kq);
+        }
+        if (fd >= 0) {
+            close(fd);
+        }
+        return -1;
+    }
+    (void)fcntl(kq, F_SETFD, FD_CLOEXEC);
+    EV_SET(&ev, (uintptr_t)fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB, 0, NULL);
+    if (kevent(kq, &ev, 1, NULL, 0, NULL) != 0) {
+        close(kq);
+        close(fd);
+        return -1;
+    }
+    plat_watches[slot].kq = kq;
+    plat_watches[slot].fd = fd;
+    return kq;
+#elif defined(PLAT_INOTIFY)
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    if (inotify_add_watch(fd, path, IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+#else
+    (void)path;
+    return -1;
+#endif
+}
+
+static void host_watch_clear(int fd) {
+#if defined(PLAT_KQUEUE)
+    struct kevent ev[8];
+    struct timespec zero = {0, 0};
+    (void)kevent(fd, NULL, 0, ev, 8, &zero);
+#elif defined(PLAT_INOTIFY)
+    char buf[4096];
+    while (read(fd, buf, sizeof buf) > 0) {
+    }
+#else
+    (void)fd;
+#endif
+}
+
+static void host_watch_end(int fd) {
+#if defined(PLAT_KQUEUE)
+    for (int i = 0; i < 8; i++) {
+        if (plat_watches[i].kq == fd) {
+            close(plat_watches[i].fd);
+            plat_watches[i].kq = plat_watches[i].fd = -1;
+        }
+    }
+#endif
+    close(fd);
+}
+
 static const pic_platform plat_host = {
     host_wall_ns, host_mono_ns, host_entropy, host_lock, host_unlock, pic_input_read_host, pic_input_list_host, NULL,
-    host_secret_key,
+    host_secret_key, host_watch, host_watch_clear, host_watch_end,
 };
 
 static const pic_platform *plat_current = &plat_host;

@@ -19,6 +19,11 @@ void pic_commands_start(pic_store *s, int fd, char *(*expand)(void *ctx, const c
  * answered it; 0 makes it an unknown command. */
 void pic_commands_other(int (*other)(void *ctx, const char *line, const char *type), void *ctx);
 void pic_commands_line(const char *line);
+/* Whether pic_commands_start has run and pic_commands_stop has not. */
+int pic_commands_active(void);
+/* While SINK is set, response lines go to it, not to the events' out: an
+ * inbox delivery (inbox.c) keeps the response on its row. NULL restores. */
+void pic_commands_sink(void (*sink)(void *ctx, const char *response), void *ctx);
 /* LINE's message and images queued as TYPE ("steer" or "follow_up") for the
  * running request, answered as COMMAND's response; 0, or -1 when refused. */
 int pic_commands_enqueue(const char *line, const char *command, const char *type, const char *message);

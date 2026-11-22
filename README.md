@@ -35,6 +35,12 @@ pic help                         # the manual, compiled in
 pic runs your Claude Code hooks as they are, `pic import --claude` brings a Claude Code transcript in, and where Pi's keys are awkward on a Mac, pic uses Claude Code's.
 See [coming from Claude Code](docs/manual/from-claude-code.md).
 
+## Remote control
+
+Watch and steer a running conversation from another terminal or a phone over ssh with `pic attach`
+and `pic send`; `/remote-control` (or `pic remote-control`, `pic rc`) shows the command and a QR
+code. See [remote control](docs/manual/remote-control.md).
+
 ## Documents
 
 - [The manual](docs/manual/start.md): one topic per file

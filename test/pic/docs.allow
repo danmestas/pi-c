@@ -1,6 +1,9 @@
 # Names in src/ that docs/reference/ deliberately leaves out: NAME, then why.
 # test/pic/docs.sh fails when a line here names nothing in src/ any more.
 PIC_CRASH_AT test seam: the crash suite's fault points (dev builds only)
+PIC_INBOX_FAIL_SETTLE test seam: an inbox delivery whose settle fails after its command ran (dev builds only)
+PIC_TEST_RC test seam: /remote-control's host lookups, TAILSCALE_NAME|LOCAL_NAME|SSH (dev builds only)
+PIC_NO_WATCH test seam: stands in for a platform with no file watch, so the inbox's stat fallback runs
 PIC_RUN_AT test seam: runs a command at a fault point, a change made at an exact moment (dev builds only)
 PIC_TEST_PASSPHRASE test seam: the credential store's passphrase without a terminal
 PIC_TEST_OPENAI_AUTH test seam: Sign in with ChatGPT's authorization server (dev builds only)

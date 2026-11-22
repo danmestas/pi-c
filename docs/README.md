@@ -4,7 +4,7 @@
 |---|---|---|
 | [manual/](manual/start.md) | users | how pic behaves, one topic per file |
 | [reference/](reference/cli.md) | users | tables of flags, [settings](reference/settings.md), [environment variables](reference/env.md), [keys](reference/keys.md), [slash commands](reference/slash.md), [RPC commands](reference/rpc-commands.md), [events](reference/events.md) and [hook events](reference/hook-events.md), checked against the code |
-| [dev/](dev/architecture.md) | contributors | [architecture](dev/architecture.md), [durability](dev/durability.md), [the amalgamation](dev/amalgamation.md), [tiers](dev/tiers.md), [testing](dev/testing.md), [landing](dev/landing.md), [vendoring](dev/vendoring.md), [Fil-C](dev/filc.md) |
+| [dev/](dev/architecture.md) | contributors | [architecture](dev/architecture.md), [durability](dev/durability.md), [the inbox](dev/inbox.md), [the amalgamation](dev/amalgamation.md), [tiers](dev/tiers.md), [testing](dev/testing.md), [landing](dev/landing.md), [vendoring](dev/vendoring.md), [Fil-C](dev/filc.md) |
 | [design/](design/implementation-plan.md) | contributors | decisions in force and proposals: [the plan](design/implementation-plan.md), [the credential project](design/credential-project.md), [the context API](design/context-api-proposal.md), [the shared journal](design/shared-store.md), [grapevine](design/grapevine.md), [keel](design/keel.md), [rewind](design/rewind.md), [subscription sign-in](design/subscription-sign-in.md) |
 | [archive/](archive/README.md) | anyone | dated evidence and superseded studies, read-only |
 
@@ -17,6 +17,7 @@ Where a change is documented is in [AGENTS.md](../AGENTS.md).
 [rewind](manual/rewind.md), [models](manual/models.md), [tools](manual/tools.md),
 [credentials](manual/credentials.md), [subscription sign-in](manual/sign-in.md),
 [prompts and skills](manual/prompts-and-skills.md), [hooks](manual/hooks.md),
-[processes](manual/processes.md), [print mode and JSON](manual/print-and-json.md),
+[processes](manual/processes.md), [remote control](manual/remote-control.md),
+[print mode and JSON](manual/print-and-json.md),
 [RPC mode](manual/rpc.md), [benchmarks](manual/benchmarks.md),
 [where pic can run](manual/platforms.md), [differences from Pi](manual/differences-from-pi.md).

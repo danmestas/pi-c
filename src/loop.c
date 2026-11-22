@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "hooks.h"
+#include "inbox.h"
 #include "libfossil.h"
 #include "models.h"
 #include "net.h"
@@ -593,6 +594,11 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
 #define OF_SESSION(submission) "(SELECT u.session_id FROM pic_submission u WHERE u.id = " submission ") = ?1"
 #define EFFECT_SESSION OF_SESSION("(SELECT e.submission_id FROM pic_entry e WHERE e.seq = pic_effect.entry_seq)")
 static int settle_session(pic_store *s, const char *session);
+/* A request an inbox abort was delivered to (inbox.c): its owner died before
+ * the cancel, which the abort's row stands for. Only an abort has a target. */
+#define ABORTED_SQL                                                                                                    \
+    "SELECT u.id FROM pic_submission u JOIN pic_inbox i ON i.target = u.id AND i.state = 'delivered'"                  \
+    " WHERE u.session_id = ?1 AND u.status = 'admitted'"
 int pic_recover_session(pic_store *s, const char *session) {
     sqlite3_stmt *q = NULL;
     int any = 0, nested = !sqlite3_get_autocommit(s->db);
@@ -600,7 +606,8 @@ int pic_recover_session(pic_store *s, const char *session) {
     if (sqlite3_prepare_v2(s->db,
                            "SELECT EXISTS (SELECT 1 FROM pic_effect WHERE state='started' AND " EFFECT_SESSION ")"
                            " OR EXISTS (SELECT 1 FROM pic_generation WHERE state='started' AND " OF_SESSION("submission_id") ")"
-                           " OR EXISTS (SELECT 1 FROM pic_hook_run WHERE state='started' AND coalesce(session_id, '') = ?1)",
+                           " OR EXISTS (SELECT 1 FROM pic_hook_run WHERE state='started' AND coalesce(session_id, '') = ?1)"
+                           " OR EXISTS (" ABORTED_SQL ")",
                            -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }
@@ -629,8 +636,11 @@ int pic_recover_session(pic_store *s, const char *session) {
     return 0;
 }
 
+static int cancel_submission(pic_store *s, sqlite3_int64 submission);
+
 /* Inside a transaction. */
 static int settle_session(pic_store *s, const char *session) {
+    sqlite3_int64 aborted = 0;
     if (run_stmt(s, "UPDATE pic_effect SET state='intent' WHERE state='started' AND replay_safe=1 AND " EFFECT_SESSION, "t",
                  session) != 0 ||
         run_stmt(s,
@@ -650,7 +660,23 @@ static int settle_session(pic_store *s, const char *session) {
             0) {
         return -1;
     }
-    return 0;
+    /* An abort delivered before its owner could cancel: cancelled now, as
+     * its owner would have (and as Ctrl-C's is, when it gets that far). */
+    {
+        sqlite3_stmt *q = NULL;
+        int step;
+        if (sqlite3_prepare_v2(s->db, ABORTED_SQL, -1, &q, NULL) != SQLITE_OK) {
+            return sql_fail(s);
+        }
+        sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
+        step = sqlite3_step(q);
+        aborted = step == SQLITE_ROW ? sqlite3_column_int64(q, 0) : 0;
+        sqlite3_finalize(q);
+        if (step != SQLITE_ROW && step != SQLITE_DONE) {
+            return sql_fail(s);
+        }
+    }
+    return aborted ? cancel_submission(s, aborted) : 0;
 }
 
 /* Commit "started" (from inside the tool, just before its first external
@@ -3256,7 +3282,7 @@ static int switch_provider(pic_store *s, pic_provider *provider, sqlite3_int64 s
     return rc;
 }
 
-int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds) {
+static int run_requests(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds) {
     int any_failed = 0;
     sqlite3_int64 open = 0; /* the request events are being sent for */
     char failure[PIC_ERR_CAP] = "";
@@ -3336,9 +3362,13 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
         open = submission;
         if (submission) {
             scope_processes(s, workspace, submission);
+            /* Messages from other processes (pic send, pic attach): this
+             * process holds the running request's lease, so it delivers. */
+            pic_inbox_poll(s);
         }
         if (pic_interrupted) { /* Ctrl-C: cancel this request, keep the rest for later */
             pic_interrupted = 0;
+            pic_fault("before-cancel");
             if (submission) {
                 if (pic_begin(s) != 0 || cancel_submission(s, submission) != 0 || pic_commit(s) != 0) {
                     pic_rollback(s);
@@ -3381,6 +3411,12 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
             return -1;
         }
     }
+}
+
+int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds) {
+    int rc = run_requests(s, workspace, provider, exec_seconds);
+    pic_inbox_stop();
+    return rc;
 }
 
 /* Canonical journal listing for tests and inspection. */

@@ -5,8 +5,8 @@
 compiler line builds it:
 
 - `pic.c`: all of pic's own sources as one translation unit;
-- `libfossil.c`, `sqlite3.c`, zlib's `.c` and `.h` files and BearSSL's, shipped as vendored (the
-  [vendoring](vendoring.md) pins apply), with their licenses in `licenses/`;
+- `libfossil.c`, `sqlite3.c`, zlib's `.c` and `.h` files, BearSSL's, and `qrcodegen.c` and `.h`,
+  shipped as vendored (the [vendoring](vendoring.md) pins apply), with their licenses in `licenses/`;
 - `README`, whose `cc -O2 *.c -o pic -lm -lpthread` line is the build, and `SHA256SUMS`.
 
 There are no `-D` flags. The dependencies are not edited in `vendor/`, but their configuration is
@@ -33,7 +33,7 @@ The bundle has no fault points: it is the release build (no `PIC_FAULTS`).
 
 `make pic` and `make pic-dev` do not compile `src/*.c` one by one: they run the generator over
 `PIC_SRC` into `build/pic/release/pic.c` and `build/pic/dev/pic.c`, compile that one unit, and link
-it with the separately compiled vendored objects (SQLite, libfossil, zlib, BearSSL). Dev's unit is
+it with the separately compiled vendored objects (SQLite, libfossil, zlib, BearSSL, qrcodegen). Dev's unit is
 made with `-l`, so compiler errors, ASan/UBSan traces and lldb name `src/FILE.c:LINE`; release's has
 no `#line` lines, like the bundle's. Both are compiled with the full `PIC_WARN` flags, vendor
 headers as `-isystem`, so the build of the shipped unit is also the check that it compiles clean.

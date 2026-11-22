@@ -37,13 +37,15 @@ with_defs vendor/libfossil/libfossil.c HAVE_LIBFOSSIL_CONFIG_H WITHOUT_ICONV
 with_defs vendor/libfossil/sqlite3.c SQLITE_THREADSAFE=1 SQLITE_ENABLE_FTS5 SQLITE_ENABLE_MATH_FUNCTIONS SQLITE_OMIT_LOAD_EXTENSION
 for f in vendor/zlib/*.c; do with_defs "$f" Z_HAVE_UNISTD_H; done
 cp vendor/bearssl/inc/*.h vendor/bearssl/src/*.h vendor/bearssl/src/*.c vendor/bearssl/src/*/*.c "$out/"
+cp vendor/qrcodegen/qrcodegen.c vendor/qrcodegen/qrcodegen.h "$out/"
 cp LICENSE "$out/licenses/pic"
 cp vendor/libfossil/LICENSE "$out/licenses/libfossil-and-sqlite"
 cp vendor/zlib/LICENSE "$out/licenses/zlib"
 cp vendor/bearssl/LICENSE.txt "$out/licenses/bearssl"
+cp vendor/qrcodegen/LICENSE "$out/licenses/qrcodegen"
 
 # One directory, so two sources of the same name would silently overwrite each other.
-dups=$(for d in vendor/libfossil vendor/zlib vendor/bearssl/inc vendor/bearssl/src vendor/bearssl/src/*; do
+dups=$(for d in vendor/libfossil vendor/zlib vendor/qrcodegen vendor/bearssl/inc vendor/bearssl/src vendor/bearssl/src/*; do
 	[ -d "$d" ] && ls "$d" | grep '\.[ch]$' || true
 done | sort | uniq -d)
 [ -z "$dups" ] || { echo "amalgamation.sh: same name in two vendor directories: $dups" >&2; exit 1; }
@@ -52,7 +54,7 @@ cat > "$out/README" <<README
 $name
 
 pic, a durable coding agent in C11, as plain C sources. pic.c is all of pic's own code as one
-translation unit. libfossil.c, sqlite3.c, zlib's files and BearSSL's files are the vendored
+translation unit. libfossil.c, sqlite3.c, zlib's files, BearSSL's files and qrcodegen.c are the vendored
 dependencies, as vendored but for the #define lines the bundler wrote at the top of libfossil.c,
 sqlite3.c and zlib's .c files. Build with a C11 compiler, libc, libm and pthread; nothing else is linked:
 

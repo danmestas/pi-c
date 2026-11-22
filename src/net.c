@@ -72,10 +72,21 @@ volatile sig_atomic_t pic_interrupted;
 int pic_side_fd = -1;
 void (*pic_side_ready)(void);
 
+int pic_watch_fd = -1;
+void (*pic_watch_ready)(void);
+
+int pic_side_any(void) { return (pic_side_fd >= 0 && pic_side_ready) || (pic_watch_fd >= 0 && pic_watch_ready); }
+
 void pic_side_poll(int ms) {
-    struct pollfd p = {pic_side_fd, POLLIN, 0};
-    if (pic_side_fd >= 0 && pic_side_ready && poll(&p, 1, ms) > 0 && p.revents) {
+    struct pollfd p[2] = {{pic_side_ready ? pic_side_fd : -1, POLLIN, 0}, {pic_watch_ready ? pic_watch_fd : -1, POLLIN, 0}};
+    if (!pic_side_any() || poll(p, 2, ms) <= 0) {
+        return;
+    }
+    if (p[0].revents && pic_side_ready) {
         pic_side_ready();
+    }
+    if (p[1].revents && pic_watch_ready) {
+        pic_watch_ready();
     }
 }
 
@@ -86,7 +97,7 @@ static int wait_fd(pic_net *n, int fd, short ev, const char *what) {
     for (;;) {
         uint64_t now = now_ns(), left, idle_left;
         int ms, r;
-        struct pollfd p[2];
+        struct pollfd p[3];
         if (pic_interrupted) {
             return why(n, "%s: interrupted", what);
         }
@@ -105,9 +116,15 @@ static int wait_fd(pic_net *n, int fd, short ev, const char *what) {
         p[1].fd = pic_side_ready ? pic_side_fd : -1;
         p[1].events = POLLIN;
         p[1].revents = 0;
-        r = poll(p, 2, ms);
-        if (r > 0 && p[1].revents) {
+        p[2].fd = pic_watch_ready ? pic_watch_fd : -1;
+        p[2].events = POLLIN;
+        p[2].revents = 0;
+        r = poll(p, 3, ms);
+        if (r > 0 && p[1].revents && pic_side_ready) {
             pic_side_ready();
+        }
+        if (r > 0 && p[2].revents && pic_watch_ready) {
+            pic_watch_ready();
         }
         if (r > 0 && p[0].revents) {
             return 0;

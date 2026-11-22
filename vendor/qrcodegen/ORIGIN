@@ -1,0 +1,5 @@
+Project Nayuki's QR Code generator library, C version, release v1.8.0
+(https://github.com/nayuki/QR-Code-generator, tag v1.8.0, files c/qrcodegen.c and
+c/qrcodegen.h), copied byte for byte. SHA256SUMS pins every file. Replace to update,
+never edit. MIT license in LICENSE (from the repository's Readme.markdown, which is
+where the project states it; each source file carries the same terms).
