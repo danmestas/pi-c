@@ -1,5 +1,8 @@
 # Remote control
 
+There are two ways to reach a conversation from another place: ssh (stage 1, below) and a paired
+phone through a relay (see [From a phone, through the relay](#from-a-phone-through-the-relay)).
+
 A conversation another pic is running can be watched and steered from a second process: another
 terminal, a script, an editor, or a phone over ssh. `pic attach` shows it and `pic send` messages
 it. Neither takes the conversation over: the pic running it keeps running it, and nothing listens
@@ -60,7 +63,7 @@ to be delivered and for a request it started to end, then exits.
 Starting a request here is you acting from another terminal, the same as typing `pic ask`; it is
 not one conversation waking another, which pic does not do.
 
-## From a phone
+## From a phone over ssh
 
 `pic attach` works over ssh, with nothing more to install. In the terminal interface,
 `/remote-control` (or `/rc`) shows how for the conversation you are in; `pic remote-control` (or
@@ -84,9 +87,85 @@ The command names pic by its full path when a login over ssh might not find it o
 
 Watch the run, type a line to steer it, and close the connection when done; the run carries on.
 
+## From a phone, through the relay
+
+A phone can also reach pic without ssh or a shared network. The phone opens a web page; pic and
+the page talk through a relay, which only passes sealed messages along. pic dials out to the relay
+and never listens on a port. The relay, at `https://remote.zeitforge.app` (`remote.relay` changes
+it), makes mailboxes by invitation: if pic says so, run `pic settings remote.invite INVITE` with
+the invitation you were given.
+
+### Pairing
+
+Run `/rc` in the terminal interface, or `pic remote pair` in a shell. Either shows a QR code and
+an address, good once and for ten minutes. Scan it with the phone's camera. When the phone
+answers, pic shows its name and six digits:
+
+    Pair Dan's phone? It should show 333 054. [y/N]
+
+The phone shows six digits too. Say `y` only if they match; the default is no. In `/rc`, `p`
+starts pairing (it asks for the credential store's passphrase first if it is locked) and Esc
+cancels.
+
+On an iPhone or iPad, open the address in Safari, add the page to the Home Screen, and pair from
+the Home Screen page. Notifications only reach an installed page, and its storage is separate from
+Safari's, so a phone paired in Safari would have to pair again.
+
+A relay keeps up to 8 phones for one computer. `pic remote devices` lists the paired phones with
+their ids, names, when they were paired and last seen, and says whether `pic remote` is running
+(`--json` for scripts). `/rc` shows the same, numbered.
+
+### Running pic remote
+
+A paired phone reaches pic only while `pic remote` runs. It stays in the foreground until Ctrl-C,
+and says goodbye to each phone when stopped. It asks for the credential store's passphrase on the
+terminal every time it starts, because the keys it needs are sealed with it; with no terminal it
+exits with a message. One `pic remote` runs per user: a second says one is running. With no phone
+paired it says so and waits for one.
+
+### What a phone can do
+
+- See the conversations of every workspace pic knows (the 50 most recent) and follow one: the same
+  events `pic attach` shows.
+- Send a prompt. When the conversation is idle this starts a request, in a process of its own, so
+  it keeps running if `pic remote` stops. Steer a running request, queue a follow-up, and stop it
+  with abort: these are delivered once, by whoever runs the conversation.
+- Ask for the conversation's state and messages.
+
+A paired phone can do what you can at the terminal. It can see every conversation of every
+workspace, and a prompt from it runs the model's tools as you, without any approval step a prompt
+typed here would not have: it can run shell commands. Pair only a phone you would hand the
+keyboard to, and unpair it if it is lost. Hooks run as they do locally and see where a prompt came
+from. A phone cannot sign in or out of a provider, change settings, or pair or unpair devices.
+
+Text is shown when a reply is complete, not as it streams, and there are no notifications,
+images or other commands yet; they come later.
+
+### Unpairing
+
+`pic remote unpair ID` takes the first four or more hex characters of the id from `pic remote
+devices`. It needs no passphrase, and a running `pic remote` drops that phone within a second. In
+`/rc`, press `1` to `8` for the phone, then `y`. `pic remote reset` (in `/rc`, `R` then `y`)
+unpairs every phone and deletes pic's remote keys and the mailbox at the relay.
+
+### What the relay can and cannot see
+
+Messages are encrypted between pic and the phone; the relay holds only ciphertext. It does see
+that a mailbox exists, how many phones it has, when each is connected, from which address, and the
+size and timing of each message, which shows when a reply is being sent and about how long it is.
+It does not see which conversation or workspace you use, any command, text or event, or the
+phone's name. The weak point is the page itself: whoever serves the web page could serve one that
+leaks what you type into it, which is why the page's host matters more than the relay.
+
+### Stopping and crashes
+
+Stopping `pic remote`, or killing it at any moment, loses nothing that was acknowledged to the
+phone: a command is saved before it is answered. Start it again and it picks up where it was; that
+is the whole repair. A request the phone started keeps running.
+
 ## What it cannot do yet
 
 - Start a request with `pic send`: a follow-up to an idle conversation waits until a request runs
   there (`pic attach -i` starts one).
-- Reach a conversation in another workspace, or on another machine without ssh.
+- Reach a conversation in another workspace over ssh (a paired phone can).
 - Show text as it streams.

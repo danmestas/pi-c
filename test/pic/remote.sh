@@ -31,7 +31,7 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 fail() {
     printf 'FAIL: %s\n' "$*" >&2
-    for f in "$T"/*.out "$T"/*.err; do [ -s "$f" ] && { printf -- '--- %s\n' "$f" >&2; tail -20 "$f" >&2; }; done
+    for f in "$T"/*.out "$T"/*.err "$T"/*.run; do [ -s "$f" ] && { printf -- '--- %s\n' "$f" >&2; tail -20 "$f" >&2; }; done
     exit 1
 }
 bg() { pids="$pids $1"; }
@@ -195,3 +195,118 @@ exec 3>&-
 [ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 2 ] || fail "away: rows"
 state | grep -qF 'channels 2 ' || fail "away: relay channels: $(state)"
 printf 'PASS: paired reaches a phone that was reconnecting; the pairing channel goes after\n'
+
+# ---- pic remote ------------------------------------------------------------------------------
+n=0
+spid=
+serve() { # SPEC...: a fresh scripted model, journal and workspace
+    [ -n "$spid" ] && kill "$spid" 2>/dev/null
+    n=$((n + 1))
+    mkdir "$T/log$n" "$T/ws$n"
+    DB="$T/j$n.sqlite"
+    WS="$T/ws$n"
+    LOG="$T/log$n"
+    "$SERVER" "$T/sport$n" "$LOG" 300 "$@" &
+    spid=$!
+    bg $spid
+    i=0
+    while [ ! -s "$T/sport$n" ]; do
+        i=$((i + 1))
+        [ "$i" -lt 600 ] || fail "model server did not start"
+        sleep 0.05
+    done
+    printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m"}]}}}' \
+        "$(cat "$T/sport$n")" > "$T/models$n.json"
+    export PIC_MODELS_FILE="$T/models$n.json"
+}
+pic() { "$PIC" --db "$DB" --workspace "$WS" --model fake/m "$@"; }
+q() { "$SQLITE3" "$DB" "$1"; }
+until_sql() { # SQL VALUE: wait up to 30 s for the query to print VALUE
+    i=0
+    until [ "$(q "$1")" = "$2" ]; do
+        i=$((i + 1))
+        [ "$i" -lt 600 ] || fail "timed out waiting for [$1] = $2: $(q "$1")"
+        sleep 0.05
+    done
+}
+nr=0
+remote() { # start pic remote; its output in $RO
+    nr=$((nr + 1))
+    RO="$T/remote$nr.out"
+    "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+    RP=$!
+    bg $RP
+    await "$RO" 'pic remote: connected'
+}
+script() { # DIR: run the phone of DIR on the script on stdin, in the background; output in DIR.run
+    cat > "$1.script"
+    rm -f "$1"/go* "$1"/at*
+    "$PHONE" "$1" run < "$1.script" > "$1.run" 2>&1 &
+    PR=$!
+    bg $PR
+}
+done_ok() { # PID WHAT: the phone's script ran to its end
+    gone "$1"
+    [ "$rc" = 0 ] || fail "$2: phone exit $rc"
+}
+DEV1=$(uq "SELECT lower(hex(id)) FROM picu_remote_device WHERE paired_ms = (SELECT min(paired_ms) FROM picu_remote_device)")
+DEV1B=$(uq "SELECT replace(replace(rtrim(substr(base64(id), 1, 22), '='), '+', '-'), '/', '_') FROM picu_remote_device WHERE lower(hex(id)) = '$DEV1'" 2>/dev/null || true)
+
+# A conversation to look at: one request, finished.
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse"
+pic ask 'first question' > /dev/null 2> "$T/ask.err" || fail "ask: $(cat "$T/ask.err")"
+SID=$(q "SELECT id FROM pic_session ORDER BY updated_ms DESC LIMIT 1")
+SESS="$DB/$SID"
+remote
+grep -qF '2 devices' "$RO" || fail "remote: $(cat "$RO")"
+"$PIC" remote devices > "$T/devices2.out"
+grep -qF 'pic remote is running' "$T/devices2.out" || fail "devices: running: $(cat "$T/devices2.out")"
+"$PIC" remote > "$T/second.out" 2> "$T/second.err" && fail "a second pic remote ran"
+grep -qF 'already running' "$T/second.err" || fail "second: $(cat "$T/second.err")"
+printf 'PASS: pic remote: serves the paired phones; a second one refuses; devices says it runs\n'
+
+# The list, ping and pong, following from the start, the journal's events with their seq and a
+# mark; get_state and get_messages answered from the journal.
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "session":"$SESS"
+send {"type":"ping"}
+expect {"type":"pong"}
+send {"type":"sync","session":"$SESS","seq":0}
+expect "type":"agent_start"
+expect "type":"agent_end"
+expect {"type":"sync","session":"$SESS"
+cmd k-state-0000000001 {"type":"command","session":"$SESS","key":"k-state-0000000001","payload":{"type":"get_state","id":"s1"}}
+expect "command":"get_state"
+cmd k-msgs-00000000001 {"type":"command","session":"$SESS","key":"k-msgs-00000000001","payload":{"type":"get_messages"}}
+expect "first question"
+send {"type":"bogus"}
+expect "unknown_type"
+EOS
+done_ok $PR follow
+grep -qF '"running":false' "$T/ph1.run" || fail "follow: no idle mark: $(cat "$T/ph1.run")"
+grep -qF '"sessionId":"'"$SID"'"' "$T/ph1.run" || fail "follow: get_state: $(grep get_state "$T/ph1.run")"
+printf 'PASS: a phone lists conversations, follows one from the journal, and asks for its state\n'
+
+# Replayed and reordered records are dropped before decryption and change nothing.
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "type":"sessions"
+replay
+expectnot "type":"sessions" 1500
+swapsend {"type":"sessions"}
+expectnot "type":"sessions" 1500
+count {"type":"pong"} 2
+count "type":"sessions" 1
+EOS
+done_ok $PR replay
+printf 'PASS: a replayed record and one that arrives after a later one are dropped\n'
+
+# A key from another phone's static key on this phone's channel: no answer.
+mkdir -p "$T/thief"
+{ sed -n 1p "$T/ph4/pairing"; sed -n 2,4p "$T/ph4/pairing"; sed -n 5p "$T/ph1/pairing"; sed -n 6p "$T/ph4/pairing"; } > "$T/thief/pairing"
+script "$T/thief" <<EOS
+nosession 3000
+EOS
+done_ok $PR "wrong channel"
+printf 'PASS: a known static key on another device'"'"'s channel gets no answer\n'

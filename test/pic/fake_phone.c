@@ -18,6 +18,12 @@
  *         expect TEXT        waits up to 30 s for a received message containing TEXT
  *         expectnot TEXT MS  fails if one containing TEXT arrives within MS
  *         replay             posts the last record again (a replay)
+ *         swapsend JSON      seals JSON, then a ping, and posts the ping first (a reordering: the
+ *                            record with the lower counter arrives late)
+ *         nosession MS       fails if a session is made within MS (a phone pic must not answer)
+ *         count TEXT N       fails unless exactly N received messages contain TEXT
+ *         mark NAME          creates DIR/NAME, for the test to act on
+ *         waitfor NAME       serves the session until DIR/NAME exists (30 s at most)
  *         skip               leaves a counter unused (a gap)
  *         newsession         starts a new handshake, then sync from the cursor and the commands
  *         sleep MS
@@ -663,6 +669,59 @@ static int run(const char *dir) {
                     printf("FAIL expectnot %s\n", arg);
                     return 1;
                 }
+            }
+        } else if (strcmp(l, "swapsend") == 0 && arg) {
+            unsigned char a[PIC_NOISE_RECORD_CAP], b[PIC_NOISE_RECORD_CAP], body[2 * PIC_NOISE_RECORD_CAP + 4];
+            size_t an, bn;
+            const char *j = subst(arg);
+            while (!have_session) {
+                pump(100);
+            }
+            an = pic_noise_record(&T, 1, j, strlen(j), a);
+            bn = pic_noise_record(&T, 1, "{\"type\":\"ping\"}", 15, b);
+            body[0] = (unsigned char)(bn >> 8);
+            body[1] = (unsigned char)bn;
+            memcpy(body + 2, b, bn);
+            body[2 + bn] = (unsigned char)(an >> 8);
+            body[3 + bn] = (unsigned char)an;
+            memcpy(body + 4 + bn, a, an);
+            (void)post(chan_b64, tok_b64, body, an + bn + 4);
+        } else if (strcmp(l, "nosession") == 0 && arg) {
+            pump(atoi(arg));
+            if (have_session) {
+                puts("FAIL a session was made");
+                return 1;
+            }
+        } else if (strcmp(l, "count") == 0 && arg && strrchr(arg, ' ')) {
+            char *num = strrchr(arg, ' ');
+            int want, got = 0;
+            *num++ = '\0';
+            want = atoi(num);
+            for (int i = 0; i < ninbox; i++) {
+                got += strstr(inbox[i], arg) != NULL;
+            }
+            if (got != want) {
+                printf("FAIL count %s: %d, not %d\n", arg, got, want);
+                return 1;
+            }
+        } else if (strcmp(l, "mark") == 0 && arg) {
+            char path[1200];
+            FILE *f;
+            (void)snprintf(path, sizeof path, "%s/%s", dir, arg);
+            if (!(f = fopen(path, "w"))) {
+                die("mark");
+            }
+            fclose(f);
+        } else if (strcmp(l, "waitfor") == 0 && arg) {
+            char path[1200];
+            long long until = mono_ms() + 30000;
+            (void)snprintf(path, sizeof path, "%s/%s", dir, arg);
+            while (access(path, F_OK) != 0) {
+                if (mono_ms() > until) {
+                    printf("FAIL waitfor %s\n", arg);
+                    return 1;
+                }
+                pump(50);
             }
         } else if (strcmp(l, "replay") == 0) {
             (void)post(chan_b64, tok_b64, last_rec, last_n);

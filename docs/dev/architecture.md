@@ -6,7 +6,8 @@ pic's state lives in SQLite: the journal per workspace (`WORKSPACE/.pic/journal.
 tables) and `~/.pic/pic.sqlite` (`picu_*` tables) for settings, the model catalog, credentials,
 trust decisions, process records and the conversation lines that ctx archives. Several pic
 processes share a journal, one conversation each; [durability](durability.md) says what is committed
-when and who may work a conversation.
+when and who may work a conversation. [Remote control](remote.md) adds two `picu_` tables for the
+keys and paired phones of the relay.
 
 ## The operating system seams
 

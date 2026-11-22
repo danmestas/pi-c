@@ -1,6 +1,6 @@
 # Remote control, stage 2: the relay protocol
 
-Status: accepted; nothing landed. Stage 1 (the inbox, `pic attach`, ssh) is in
+Status: accepted; landing 1 (pair, follow, prompt) in pic. Stage 1 (the inbox, `pic attach`, ssh) is in
 [grapevine](grapevine.md) and [the inbox](../dev/inbox.md).
 
 Tier: bundled (`pic remote`, pairing in `/rc`, push; seams: the inbox and the read view), external
@@ -903,3 +903,18 @@ the review of section 9, opening registration.
    to install first so that they pair once?
 5. **Who reviews, and when?** This note gates opening registration on the review. Should it gate
    the owner's own daily use too, and who is asked?
+
+## Amendments
+
+Deviations made while building landing 1.
+
+- The relay answers 403, not 401, for a new mailbox without the invite; 409 when a mailbox already
+  has its 8 device channels; and 400 for a body that does not parse.
+- Registering a pairing channel replaces the mailbox's earlier one.
+- `peer` events carry "1" or "0", or "C.1" or "C.0" on pic's mailbox stream.
+- `Pic-Ack` applies only to the lane the requester reads.
+- Failed tokens are capped at 60 an hour per address.
+- Section 2, step 6 is amended: pic deletes channel P only once the relay reports that the phone is
+  reading it (`Pic-Peer: 1` on the post of `paired`, or a `peer` event saying it came back), at
+  most 30 s after posting (2 s when the relay sends no `Pic-Peer`), so a phone that was
+  reconnecting does not lose `paired`.

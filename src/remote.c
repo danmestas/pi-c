@@ -26,6 +26,7 @@
 #include "platform.h"
 #include "remote.h"
 #include "rpc.h"
+#include "sqlar.h"
 #include "sse.h"
 #include "userdb.h"
 
@@ -1009,7 +1010,8 @@ static void rmt_journals_scan(rmt_state *st) {
             continue;
         }
         st->js[st->njs] = j;
-        if (pic_open_narrow(&j->s, jp) == 0) {
+        if (pic_open_narrow(&j->s, jp) == 0 && pic_sqlar_register(j->s.db) == 0 &&
+            pic_transform_register(j->s.db) == 0) { /* the functions get_messages' queries call */
             j->open = 1;
             j->version = rmt_data_version(j->s.db);
         } else {
@@ -1282,7 +1284,7 @@ static void rmt_query(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char 
         }
         sqlite3_finalize(q);
     }
-    line = rmt_pi_response(e->payload, e->ptype, data != NULL, data, data ? NULL : "cannot read the conversation");
+    line = rmt_pi_response(e->payload, e->ptype, data != NULL, data, data ? NULL : !entries && s->err[0] ? s->err : "cannot read the conversation");
     rmt_response(st, d, e->key, line);
     free(line);
     free(data);
@@ -1359,16 +1361,54 @@ static void rmt_inbox(rmt_state *st, rmt_dev *d, const char *key, int jx, const 
 static void rmt_prompt(rmt_state *st, rmt_dev *d, const char *key, int jx, const char *conv, const char *text) {
     extern char **environ;
     rmt_journal *j = st->js[jx];
-    const char *sub[] = {st->o->self, "--db", j->path, "--workspace", j->workspace, "submit", NULL, text, "--session", conv, NULL};
-    const char *run[] = {st->o->self, "--db", j->path, "--workspace", j->workspace, "run", "--session", conv, NULL};
-    char row[96], keyenv[32];
+    const char *sub[16], *run[16];
+    char row[96], keyenv[32], model[256] = "", thinking[32] = "";
     char **env = NULL;
     size_t ne = 0;
     int errp[2], keyfd, null;
     pid_t pid;
     rmt_cmd *c;
     (void)snprintf(row, sizeof row, "rc:%s:%s", d->idb, key);
-    sub[6] = row;
+    { /* the conversation goes on with the model and thinking level it last used, as at the terminal */
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(j->s.db,
+                               "SELECT model, thinking FROM pic_submission WHERE session_id = ? AND model IS NOT NULL ORDER BY id DESC LIMIT 1",
+                               -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, conv, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                (void)snprintf(model, sizeof model, "%s", (const char *)sqlite3_column_text(q, 0));
+                if (sqlite3_column_type(q, 1) == SQLITE_TEXT) {
+                    (void)snprintf(thinking, sizeof thinking, "%s", (const char *)sqlite3_column_text(q, 1));
+                }
+            }
+        }
+        sqlite3_finalize(q);
+    }
+    {
+        int a = 0, b = 0;
+        const char *const head[] = {st->o->self, "--db", j->path, "--workspace", j->workspace};
+        for (int i = 0; i < 5; i++) {
+            sub[a++] = run[b++] = head[i];
+        }
+        if (model[0]) {
+            sub[a++] = run[b++] = "--model";
+            sub[a++] = run[b++] = model;
+        }
+        if (thinking[0]) {
+            sub[a++] = run[b++] = "--thinking";
+            sub[a++] = run[b++] = thinking;
+        }
+        sub[a++] = "submit";
+        sub[a++] = row;
+        sub[a++] = text;
+        sub[a++] = "--session";
+        sub[a++] = conv;
+        sub[a] = NULL;
+        run[b++] = "run";
+        run[b++] = "--session";
+        run[b++] = conv;
+        run[b] = NULL;
+    }
     if (rmt_admitted(&j->s, row)) { /* a second admission with the key reports the first */
         char *line = rmt_q("SELECT json_object('type', 'response', 'command', 'prompt', 'success', json('true'))", 0);
         rmt_response(st, d, key, line);

@@ -129,6 +129,18 @@ both work beside the pic that runs it, the terminal included.
   `ssh://` address and its QR code (white on black on a terminal, dark on the page when piped), what
   to run once logged in, the whole ssh command, and whether Remote Login and Tailscale are on.
 
+- `pic remote`: serve every paired phone through the relay, in the foreground, until Ctrl-C. Asks
+  for the credential store's passphrase on the terminal at every start; one runs per user.
+- `pic remote pair`: show a QR code and address (good once, for ten minutes), then ask `Pair NAME?
+  It should show 333 054. [y/N]` when the phone answers; the digits must match the phone's.
+- `pic remote devices [--json]`: the paired phones (id, name, paired, last seen) and whether `pic
+  remote` is running.
+- `pic remote unpair ID`: unpair the phone whose id starts with ID (at least 4 hex characters, from
+  `devices`). No passphrase; a running `pic remote` drops it within a second.
+- `pic remote reset`: unpair every phone and delete pic's remote keys and the mailbox at the relay.
+
+See [remote control](../manual/remote-control.md) for the relay.
+
 ### Sessions and export
 
 - `pic sessions [--json]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.
