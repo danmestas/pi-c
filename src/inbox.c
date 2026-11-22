@@ -217,9 +217,14 @@ int pic_inbox_accept(pic_store *s, const pic_inbox_msg *m, char *key, size_t key
         }
         return 1;
     }
+    /* An abort sent while nothing runs can never run: settled at once. */
     if (sqlite3_prepare_v2(s->db,
                            "INSERT INTO pic_inbox(msg_key, command_hash, session_id, sender, command, hops, target, created_ms,"
-                           " expires_ms, state) VALUES (?1, ?2, ?3, ?4, ?5, 0, nullif(?6, 0), ?7, ?8, 'pending')",
+                           " expires_ms, state, response, settled_ms) VALUES (?1, ?2, ?3, ?4, ?5, 0, nullif(?6, 0), ?7, ?8,"
+                           " iif(?9, 'refused', 'pending'), CASE WHEN ?9 THEN json_patch('{}', json_object('id', CASE WHEN"
+                           " json_type(?5, '$.id') IS NOT NULL THEN json_extract(?5, '$.id') END, 'type', 'response', 'command',"
+                           " 'abort', 'success', json('false'), 'error', 'nothing to abort: no request is running')) END,"
+                           " CASE WHEN ?9 THEN ?7 END)",
                            -1, &q, NULL) != SQLITE_OK) {
         rc = inbox_sql_fail(s);
         pic_rollback(s);
@@ -233,6 +238,7 @@ int pic_inbox_accept(pic_store *s, const pic_inbox_msg *m, char *key, size_t key
     sqlite3_bind_int64(q, 6, target);
     sqlite3_bind_int64(q, 7, now);
     sqlite3_bind_int64(q, 8, now + expires_s * 1000);
+    sqlite3_bind_int(q, 9, strcmp(type, "abort") == 0 && target == 0);
     rc = sqlite3_step(q);
     sqlite3_finalize(q);
     if (rc != SQLITE_DONE) {
@@ -246,7 +252,7 @@ int pic_inbox_accept(pic_store *s, const pic_inbox_msg *m, char *key, size_t key
         return -1;
     }
     pic_fault("inbox_accept");
-    (void)snprintf(state, state_cap, "pending");
+    (void)snprintf(state, state_cap, "%s", strcmp(type, "abort") == 0 && target == 0 ? "refused" : "pending");
     inbox_bell(s, m->session, 1, path, sizeof path);
     return 0;
 }

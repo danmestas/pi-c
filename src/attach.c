@@ -405,6 +405,16 @@ static int att_read(att_state *a) {
     return 0;
 }
 
+/* -i at the end of input: messages still to settle. A follow-up sent while
+ * nothing ran waits for a request that may be a day away; it is left. */
+static int att_waiting(const att_state *a) {
+    int n = 0;
+    for (int i = 0; i < a->nkeys; i++) {
+        n += strcmp(a->kinds[i], "follow_up") != 0;
+    }
+    return n;
+}
+
 static long long att_data_version(att_state *a) {
     sqlite3_stmt *q = NULL;
     long long v = -1;
@@ -445,7 +455,6 @@ static int att_start(att_state *a) {
         if (sqlite3_step(q) == SQLITE_ROW) {
             a->open = sqlite3_column_int64(q, 0);
             a->open_live = sqlite3_column_int(q, 1);
-            a->open_ended = !a->open_live;
         }
         sqlite3_finalize(q);
     }
@@ -482,7 +491,7 @@ int pic_attach_main(const pic_attach_options *o) {
         }
         /* Done: --no-follow once caught up; -i once stdin has ended and
          * every message it sent has settled. */
-        if (o->interactive ? a.in_eof && a.nkeys == 0 : !o->follow) {
+        if (o->interactive ? a.in_eof && !att_waiting(&a) : !o->follow) {
             break;
         }
         if (poll(&p, 1, 100) > 0 && p.revents) {
