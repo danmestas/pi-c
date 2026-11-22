@@ -120,6 +120,10 @@ void pic_model_url(const pic_model *m, char *out, size_t cap);
 /* Whether PROVIDER has a key configured (its variable set, or a key in the
  * models file), or needs none: Pi shows only these in its model picker. */
 int pic_model_available(const char *provider);
+/* The credential source a request for PROVIDER uses, as a phrase naming what it shadows (see
+ * pic_cred_describe): "stored key (in use; ANTHROPIC_API_KEY also set)". "none" when nothing is set
+ * and "unknown" for a provider pic cannot resolve. */
+void pic_provider_source(const char *provider, char *out, size_t cap);
 /* Calls fn for each provider pic knows, built-in ones first, then the models
  * file's, until it returns nonzero. 0 or -1. */
 int pic_providers_each(int (*fn)(void *ctx, const char *provider), void *ctx);

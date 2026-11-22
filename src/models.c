@@ -766,6 +766,17 @@ int pic_model_available(const char *provider) {
     }
 }
 
+void pic_provider_source(const char *provider, char *out, size_t cap) {
+    char name[128], err[256];
+    pic_model m;
+    (void)snprintf(name, sizeof name, "%s/x", provider);
+    if (pic_model_resolve(name, &m, err, sizeof err) != 0) {
+        (void)snprintf(out, cap, "unknown");
+        return;
+    }
+    pic_cred_describe(provider, m.key_env, m.key_literal, out, cap);
+}
+
 int pic_providers_each(int (*fn)(void *ctx, const char *provider), void *ctx) {
     char path[1024];
     char *file;

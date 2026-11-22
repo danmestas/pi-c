@@ -1,7 +1,7 @@
 # Credentials
 
-API keys come from the environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`,
-...), as in Pi, or from pic's credential store.
+API keys come from pic's credential store or from the environment (`ANTHROPIC_API_KEY`,
+`OPENAI_API_KEY`, `OPENROUTER_API_KEY`, ...), as in Pi.
 
 ```sh
 pic login anthropic          # the key, typed with echo off (or piped on stdin), sealed into ~/.pic/pic.sqlite
@@ -9,10 +9,24 @@ pic keys                     # stored keys: names and dates, never values
 pic logout anthropic         # remove it
 ```
 
-The lookup order is a key written in `models.json`, then the provider's variable, then the store,
-then an error naming `pic login`. `/login [PROVIDER]` and `/logout [PROVIDER]` do the same in the
-terminal interface. A provider with a subscription sign-in can use that instead of a key: see
-[subscription sign-in](sign-in.md).
+`/login [PROVIDER]` and `/logout [PROVIDER]` do the same in the terminal interface. A provider with
+a subscription sign-in can use that instead of a key: see [subscription sign-in](sign-in.md).
+
+## The lookup order
+
+As in Pi, a stored credential owns its provider. A request uses the first of these that exists:
+
+1. the credential stored with `pic login` or `pic auth login` (an API key or a sign-in);
+2. the `apiKey` written in `models.json`;
+3. the provider's environment variable.
+
+If none exists the request fails with an error naming `pic login`. A stored credential that cannot
+be used (a damaged row, a sign-in whose refresh failed) is an error; pic does not quietly fall
+back to the variable. So an exported variable that is out of credit or stale never hides a key you
+stored; `pic logout PROVIDER` returns the provider to its variable.
+
+`pic auth status` and the provider list in `/login` say which one is in use, and what it hides,
+for example `stored key (in use; ANTHROPIC_API_KEY also set)`.
 
 ## The store
 

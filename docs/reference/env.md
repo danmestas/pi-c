@@ -5,8 +5,8 @@ instead.
 
 ## API keys
 
-A key written in `models.json` comes first, then the provider's variable, then pic's credential
-store (`pic login`). See [credentials](../manual/credentials.md).
+A key or sign-in stored with `pic login` or `/login` is used before the provider's variable, as in
+Pi. See [the lookup order](../manual/credentials.md#the-lookup-order).
 
 | Variable | Provider |
 |---|---|

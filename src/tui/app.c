@@ -4524,11 +4524,20 @@ static void login_state(const char *provider, char *out, size_t cap) {
     }
     switch (pic_cred_source_of(provider, m.key_env, m.key_literal)) {
     case PIC_CRED_STORED_OAUTH:
-        (void)snprintf(out, cap, "\xe2\x9c\x93 signed in (%s)", label ? label : "subscription");
+    case PIC_CRED_STORED_KEY: {
+        /* A stored credential is used first; say so when it shadows the variable. */
+        const char *v = m.key_env[0] ? getenv(m.key_env) : NULL;
+        char also[128] = "";
+        if (v && *v) {
+            (void)snprintf(also, sizeof also, " (in use; %s also set)", m.key_env);
+        }
+        if (pic_cred_source_of(provider, m.key_env, m.key_literal) == PIC_CRED_STORED_OAUTH) {
+            (void)snprintf(out, cap, "\xe2\x9c\x93 signed in (%s)%s", label ? label : "subscription", also);
+        } else {
+            (void)snprintf(out, cap, "\xe2\x9c\x93 API key (stored)%s", also);
+        }
         break;
-    case PIC_CRED_STORED_KEY:
-        (void)snprintf(out, cap, "\xe2\x9c\x93 API key (stored)");
-        break;
+    }
     case PIC_CRED_ENV:
         (void)snprintf(out, cap, "\xe2\x9c\x93 env: %s", m.key_env);
         break;
