@@ -1079,7 +1079,7 @@ int pic_hooks_ask(pic_store *s, const char *event, int64_t submission, int64_t r
         pic_hook_answer_free(out);
         return -1;
     }
-    pic_fault("after-answer");
+    pic_fault("after-policy-answer");
     return 0;
 }
 

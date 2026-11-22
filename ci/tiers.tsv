@@ -2,6 +2,7 @@
 # Read docs/design/keel.md. Edit here, then: sh test/pic/tiers.sh --table  (paste into docs/dev/tiers.md).
 # Columns are tab-separated. tier: core | bundled | client | root | data. clock: durability | os | vendor | pi | taste.
 # allowance: 29
+# stubs: 29
 path	tier	seam	clock	reason
 src/anthropic.c	bundled	provider	vendor	Anthropic request shape and stream decoding; pure over a provider interface
 src/anthropic.h	bundled	provider	vendor	Anthropic adapter interface

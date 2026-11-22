@@ -1,5 +1,5 @@
 /* The context-policy seam: core asks, a component decides (docs/design/keel.md,
- * docs/dev/seams.md). Before each reply request core asks one question,
+ * docs/dev/durability.md). Before each reply request core asks one question,
  * PreRequest, through the hook host (pic_hooks_ask): the facts core owns go
  * in, and the component's answer is journaled as a hook run before it takes
  * effect. A journaled answer stands: recovery and retries read it and never

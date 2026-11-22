@@ -406,7 +406,9 @@ test-provider: run-provider-dev run-provider-rel
 
 # The reference in docs/reference/ against src/, the README budget, links and
 # the generated key table (docs/dev/testing.md).
-test-docs:
+# Check 5 links the core files alone with the vendored libraries (docs/dev/tiers.md).
+test-docs: export TIERS_CORE_LINK := $(abspath $(PIC_REL_V) build/pic/release/vendor/libbearssl.a) $(PIC_LIBS)
+test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
 	sh test/pic/docs.sh
 	sh test/pic/tiers.sh
 	sh test/pic/tiers.sh --selftest

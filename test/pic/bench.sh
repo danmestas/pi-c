@@ -203,7 +203,7 @@ if [ "$FAULTS" = yes ]; then
     age 400
     next
     rc=0
-    PIC_CRASH_AT=after-answer:1 "$PIC" --db "$DB" --workspace "$WS" --lapse on --lapse-floor 1000 run --script "$T/done.txt" > /dev/null 2>&1 || rc=$?
+    PIC_CRASH_AT=after-policy-answer:1 "$PIC" --db "$DB" --workspace "$WS" --lapse on --lapse-floor 1000 run --script "$T/done.txt" > /dev/null 2>&1 || rc=$?
     [ "$rc" = 77 ] || fail "lapse crash: expected exit 77, got $rc"
     [ "$(sqlite3 "$DB" "SELECT json_extract(context, '\$.compact') FROM pic_hook_run WHERE event = 'PreRequest' AND reason = 'lapse'")" = trim ] ||
         fail "lapse crash: the answer was not journaled"
