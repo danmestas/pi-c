@@ -1729,7 +1729,7 @@ static void fingerprint(const char *s, char out[17]) {
 /* Inside the generation's transaction: freezes the session's system prompt
  * and tools at its first request; later, appends an instructions entry when
  * the project instructions changed since the session last saw them. */
-static int sync_session(pic_store *s, const char *workspace, sqlite3_int64 submission) {
+static int sync_session(pic_store *s, const char *workspace, long window, sqlite3_int64 submission) {
     sqlite3_stmt *q = NULL;
     char *prompt = NULL, *tools_json = NULL, *instructions = pic_project_instructions(workspace), hash[17], seen[17] = "";
     int frozen = 0, rc = 0;
@@ -1752,7 +1752,7 @@ static int sync_session(pic_store *s, const char *workspace, sqlite3_int64 submi
     }
     sqlite3_finalize(q);
     if (!frozen) {
-        prompt = pic_system_prompt(workspace);
+        prompt = pic_system_prompt(workspace, window);
         tools_json = pic_toolset_schemas();
         rc = prompt && tools_json ? run_stmt(s,
                                "UPDATE pic_session SET system_prompt = ?, tools = ?, instructions_hash = ?"
@@ -1770,8 +1770,8 @@ static int sync_session(pic_store *s, const char *workspace, sqlite3_int64 submi
     return rc;
 }
 
-int pic_sync_session(pic_store *s, const char *workspace, int64_t submission) {
-    return sync_session(s, workspace, submission);
+int pic_sync_session(pic_store *s, const char *workspace, long window, int64_t submission) {
+    return sync_session(s, workspace, window, submission);
 }
 
 /* A provider's refusal because the request is longer than the model's
@@ -2790,7 +2790,7 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         return -1;
     }
     /* Hook context journaled since the last request goes with this one. */
-    if (pic_begin(s) != 0 || sync_session(s, workspace, submission) != 0 || pic_hooks_deliver(s, submission) != 0 ||
+    if (pic_begin(s) != 0 || sync_session(s, workspace, provider->context_window, submission) != 0 || pic_hooks_deliver(s, submission) != 0 ||
         run_stmt(s, "INSERT INTO pic_generation(submission_id,turn,attempt,state) VALUES(?,?,?,'started')", "iii",
                  submission, turn, attempts + 1) != 0 ||
         pic_commit(s) != 0) {
