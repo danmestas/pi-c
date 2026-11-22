@@ -1910,15 +1910,20 @@ if [ "$FAULTS" = yes ]; then
     opid=$!
     i=0
     while [ ! -s "$T/oport" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "oauth server"; sleep 0.05; done
+    # The third launch signs in. Launches are counted with mkdir, which is atomic: they can run at
+    # once, as macOS holds every run of a new executable while it checks the file (about half a
+    # second, on its first run). That first run is made here, so the launches start in the order
+    # pic makes them.
     cat > "$T/browser" <<EOB
 #!/bin/sh
-n=\$(cat "$T/bcount" 2>/dev/null || echo 0)
-n=\$((n + 1))
-echo \$n > "$T/bcount"
+[ \$# -eq 0 ] && exit 0
+n=1
+until mkdir "$T/bcount.\$n" 2>/dev/null; do n=\$((n + 1)); done
 [ \$n -ge 3 ] && curl -s -L --max-time 20 "\$1" > /dev/null 2>&1
 exit 0
 EOB
     chmod +x "$T/browser"
+    "$T/browser"
     CBPORT=$(perl -MIO::Socket::INET -e 'print IO::Socket::INET->new(Listen => 1, LocalAddr => "127.0.0.1", LocalPort => 0)->sockport')
     (PIC_TEST_OPENAI_AUTH="http://127.0.0.1:$(cat "$T/oport")" PIC_TEST_OAUTH_PORT=$CBPORT PIC_TEST_BROWSER="$T/browser" &&
         export PIC_TEST_OPENAI_AUTH PIC_TEST_OAUTH_PORT PIC_TEST_BROWSER && drive signin) <<EOF
@@ -1952,7 +1957,8 @@ send \x04\x04
 EOF
     ! grep -a -q 'in use' "$T/signin.tx" || fail "signin: a cancelled sign-in kept its port"
     ! grep -a -q 'oauth-sentinel' "$T/signin.tx" || fail "signin: a token reached the screen"
-    [ "$(cat "$T/bcount")" = 3 ] || fail "signin: the browser opened $(cat "$T/bcount") times"
+    opened=$(ls -d "$T"/bcount.* | wc -l | tr -d ' ')
+    [ "$opened" = 3 ] || fail "signin: the browser opened $opened times"
     printf 'PASS: a sign-in in place: Esc and Ctrl-C cancel it and free its port; the next signs in\n'
 fi
 
