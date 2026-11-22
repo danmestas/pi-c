@@ -231,6 +231,27 @@ pic rewind "$S" --undo > "$T/out" || fail "empty both: undo: $(cat "$T/out")"
 [ "$(cat "$WS/a.txt")" = v1 ] || fail "empty both: the files rewind was not undone"
 printf 'PASS: an undo skips a rewind that restored no file\n'
 
+# Two spellings of one file on a case-insensitive filesystem (macOS's
+# default): the path is kept as the filesystem spells it, so both are one
+# file with one record, and the rewind puts back the state before either.
+fresh
+printf 'v0' > "$WS/a.txt"
+if [ -e "$WS/A.TXT" ]; then
+    req one "text ok"
+    e1=$E
+    req two "tool write a.txt v1" "text done"
+    req three "tool write A.txt v2" "text done"
+    [ "$("$SQL" "$DB" "SELECT count(DISTINCT path) FROM pic_file_change")" = 1 ] || fail "case: two records for one file"
+    pic rewind "$S" --to "$e1" --files > "$T/out" || fail "case: $(cat "$T/out")"
+    [ "$(cat "$WS/a.txt")" = v0 ] || fail "case: a.txt is $(cat "$WS/a.txt")"
+    printf 'mine' > "$WS/A.txt"
+    pic rewind "$S" --undo > "$T/out" && fail "case: undo over a change made through the other spelling" || :
+    [ "$(cat "$WS/a.txt")" = mine ] || fail "case: the change made through the other spelling was lost"
+    printf 'PASS: two spellings of one file on a case-insensitive filesystem are one file\n'
+else
+    printf 'PASS: two spellings of one file (skipped: the filesystem is case-sensitive)\n'
+fi
+
 # ---- the property: random sequences, rewound to random points ---------------
 seed=${REWIND_SEED:-$(date +%s)}
 printf 'property seed %s (REWIND_SEED repeats it)\n' "$seed"
