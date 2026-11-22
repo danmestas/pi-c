@@ -151,10 +151,13 @@ static char *resolve(const char *workspace, const char *path) {
     return format("%s/%s", workspace, path);
 }
 
-/* An absolute path with "." and ".." segments and repeated slashes taken out,
- * as Node's path.resolve does, in place. */
+/* A path with "." and ".." segments and repeated slashes taken out, as Node's
+ * path.resolve does, in place. A relative path (a relative --workspace) stays
+ * relative: no slash is put in front of its first segment, so the result is
+ * never longer than the input. */
 static void normalize(char *p) {
     size_t o = 0;
+    int absolute = p[0] == '/';
     for (size_t i = 0; p[i];) {
         size_t n = 0;
         while (p[i] == '/') {
@@ -170,14 +173,16 @@ static void normalize(char *p) {
             while (o > 0 && p[--o] != '/') {
             }
         } else if (!(n == 1 && p[i] == '.')) {
-            p[o++] = '/';
+            if (o > 0 || absolute) {
+                p[o++] = '/';
+            }
             memmove(p + o, p + i, n);
             o += n;
         }
         i += n;
     }
     if (o == 0) {
-        p[o++] = '/';
+        p[o++] = absolute ? '/' : '.';
     }
     p[o] = '\0';
 }
