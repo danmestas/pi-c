@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -23,6 +24,7 @@
 #define OAUTH_REQUEST_CAP 8192 /* a redirect's request line and headers */
 #define OAUTH_PASTE_CAP 8192
 #define OAUTH_CONN_SECONDS 5   /* one browser connection, start to end */
+#define OAUTH_LINE_MS 1000     /* its request line */
 #define OAUTH_POST_IDLE 15
 #define OAUTH_POST_DEADLINE 30
 
@@ -58,7 +60,8 @@ static const char *oauth_label(const char *provider) {
 
 static int oauth_login(const char *provider, int flags, const char **kind, char **secret, char *err, size_t errcap) {
     const pic_oauth_flow *f = oauth_flow_for(provider);
-    pic_oauth_io io = {flags & PIC_CRED_NO_TERMINAL ? stderr : stdout, flags & PIC_CRED_NO_TERMINAL ? -1 : STDIN_FILENO, flags};
+    pic_oauth_io io = {flags & PIC_CRED_NO_TERMINAL ? stderr : stdout, flags & PIC_CRED_NO_TERMINAL ? -1 : STDIN_FILENO, flags,
+                       (flags & PIC_CRED_PIPE) != 0};
     int rc;
     if (!f) {
         (void)snprintf(err, errcap, "%s has no subscription sign-in", provider);
@@ -78,7 +81,12 @@ static int oauth_refresh(const char *provider, const char *cred, char **out, cha
     return f->refresh(cred, out, err, errcap);
 }
 
-static const pic_cred_oauth_ops oauth_ops_table = {oauth_label, oauth_login, oauth_refresh};
+static const char *oauth_origin(const char *provider) {
+    const pic_oauth_flow *f = oauth_flow_for(provider);
+    return f && f->origin ? f->origin() : NULL;
+}
+
+static const pic_cred_oauth_ops oauth_ops_table = {oauth_label, oauth_login, oauth_refresh, oauth_origin};
 
 const pic_cred_oauth_ops *pic_oauth_ops(void) { return &oauth_ops_table; }
 
@@ -309,16 +317,32 @@ int pic_oauth_post(const char *url, const char *form, int json, int *status, cha
 
 static int oauth_web_url(const char *url) { return strncmp(url, "https://", 8) == 0 || strncmp(url, "http://", 7) == 0; }
 
-/* Starts the opener detached (a grandchild, so no zombie is left), its
- * output to /dev/null: open on macOS, xdg-open elsewhere. */
-static void oauth_open_browser(const char *url) {
+/* The opener by absolute path, never a search of the user's PATH: macOS's
+ * open, else xdg-open from the system's own directories. NULL when there is none. */
+static const char *oauth_opener(void) {
 #ifdef __APPLE__
-    const char *opener = pic_oauth_seam("PIC_TEST_BROWSER", "open");
+    static const char *const at[] = {"/usr/bin/open"};
 #else
-    const char *opener = pic_oauth_seam("PIC_TEST_BROWSER", "xdg-open");
+    static const char *const at[] = {"/usr/bin/xdg-open", "/bin/xdg-open", "/usr/local/bin/xdg-open"};
 #endif
+    const char *seam = pic_oauth_seam("PIC_TEST_BROWSER", NULL);
+    if (seam) {
+        return seam;
+    }
+    for (size_t i = 0; i < sizeof at / sizeof at[0]; i++) {
+        if (access(at[i], X_OK) == 0) {
+            return at[i];
+        }
+    }
+    return NULL;
+}
+
+/* Starts the opener detached (a grandchild, so no zombie is left), its
+ * output to /dev/null. */
+static void oauth_open_browser(const char *url) {
+    const char *opener = oauth_opener();
     pid_t pid;
-    if (!oauth_web_url(url) || (pid = fork()) < 0) {
+    if (!opener || !oauth_web_url(url) || (pid = fork()) < 0) {
         return;
     }
     if (pid == 0) {
@@ -330,19 +354,59 @@ static void oauth_open_browser(const char *url) {
             (void)dup2(null, STDERR_FILENO);
         }
         if (fork() == 0) {
-            execlp(opener, opener, url, (char *)NULL);
+            execl(opener, opener, url, (char *)NULL);
         }
         _exit(0);
     }
     (void)waitpid(pid, NULL, 0);
 }
 
-void pic_oauth_show_url(const pic_oauth_io *io, const char *url, const char *instructions) {
-    fprintf(io->out, "Open this URL to sign in:\n  %s\n", url);
-    if (instructions) {
-        fprintf(io->out, "%s\n", instructions);
+/* S as a JSON string, to F. */
+static void oauth_json_string(FILE *f, const char *s) {
+    fputc('"', f);
+    for (; *s; s++) {
+        if (*s == '"' || *s == '\\') {
+            fprintf(f, "\\%c", *s);
+        } else if ((unsigned char)*s < 0x20) {
+            fprintf(f, "\\u%04x", (unsigned char)*s);
+        } else {
+            fputc(*s, f);
+        }
     }
-    (void)fflush(io->out);
+    fputc('"', f);
+}
+
+/* {"type":TYPE,K1:V1[,K2:V2]} on its own line. */
+static void oauth_json_line(FILE *f, const char *type, const char *k1, const char *v1, const char *k2, const char *v2) {
+    fprintf(f, "{\"type\":\"%s\",\"%s\":", type, k1);
+    oauth_json_string(f, v1);
+    if (k2 && v2) {
+        fprintf(f, ",\"%s\":", k2);
+        oauth_json_string(f, v2);
+    }
+    fputs("}\n", f);
+    (void)fflush(f);
+}
+
+void pic_oauth_say(const pic_oauth_io *io, const char *message) {
+    if (io->json) {
+        oauth_json_line(io->out, "progress", "message", message, NULL, NULL);
+    } else {
+        fprintf(io->out, "%s\n", message);
+        (void)fflush(io->out);
+    }
+}
+
+void pic_oauth_show_url(const pic_oauth_io *io, const char *url, const char *instructions) {
+    if (io->json) {
+        oauth_json_line(io->out, "auth_url", "url", url, "instructions", instructions);
+    } else {
+        fprintf(io->out, "Open this URL to sign in:\n  %s\n", url);
+        if (instructions) {
+            fprintf(io->out, "%s\n", instructions);
+        }
+        (void)fflush(io->out);
+    }
     if (!(io->flags & PIC_CRED_NO_BROWSER)) {
         oauth_open_browser(url);
     }
@@ -368,10 +432,11 @@ int pic_oauth_listen(pic_oauth_callback *c, int port, const char *path, const ch
     a.sin_port = htons((unsigned short)port);
     if (bind(c->fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(c->fd, 4) != 0 ||
         getsockname(c->fd, (struct sockaddr *)&a, &len) != 0) {
-        (void)snprintf(err, errcap, "cannot listen on 127.0.0.1:%d for the sign-in's redirect: %s", port, strerror(errno));
+        int e = errno;
+        (void)snprintf(err, errcap, "cannot listen on 127.0.0.1:%d for the sign-in's redirect: %s", port, strerror(e));
         close(c->fd);
         c->fd = -1;
-        return -1;
+        return e == EADDRINUSE ? -2 : -1;
     }
     c->port = ntohs(a.sin_port);
     (void)snprintf(c->path, sizeof c->path, "%s", path);
@@ -399,17 +464,21 @@ static void oauth_reply(int fd, int status, const char *message) {
     }
 }
 
-/* Reads one request's head from FD (at most OAUTH_REQUEST_CAP bytes, within
- * OAUTH_CONN_SECONDS). 0 with the target in target, or -1. */
+/* Reads one request's head from FD (at most OAUTH_REQUEST_CAP bytes): its
+ * request line within OAUTH_LINE_MS (a connection opened and left idle, as
+ * browsers and stray local programs do, is dropped fast, since connections
+ * are served one at a time), the rest within OAUTH_CONN_SECONDS. 0 with the
+ * target in target, or -1. */
 static int oauth_read_request(int fd, char *target, size_t cap) {
     char buf[OAUTH_REQUEST_CAP + 1];
     size_t len = 0;
-    uint64_t end = pic_platform_get()->mono_ns() + (uint64_t)OAUTH_CONN_SECONDS * 1000000000u;
+    uint64_t start = pic_platform_get()->mono_ns(), end;
     char *sp, *sp2;
     while (len < OAUTH_REQUEST_CAP && !memmem(buf, len, "\r\n\r\n", 4) && !memmem(buf, len, "\n\n", 2)) {
         struct pollfd p = {fd, POLLIN, 0};
         uint64_t now = pic_platform_get()->mono_ns();
         ssize_t r;
+        end = start + (memchr(buf, '\n', len) ? (uint64_t)OAUTH_CONN_SECONDS * 1000000000u : (uint64_t)OAUTH_LINE_MS * 1000000u);
         if (now >= end || poll(&p, 1, (int)((end - now) / 1000000u) + 1) <= 0) {
             return -1;
         }
@@ -488,8 +557,69 @@ static int oauth_serve(pic_oauth_callback *c, char **query, char *err, size_t er
     return rc;
 }
 
+/* While a sign-in waits for a paste on a terminal, echo is off (the address
+ * carries the authorization code, which should not stay in scrollback);
+ * SIGINT, SIGTERM and SIGHUP put the terminal back before they act. */
+static struct termios oauth_tty_old;
+static volatile sig_atomic_t oauth_tty_fd = -1;
+static const int oauth_tty_sigs[3] = {SIGINT, SIGTERM, SIGHUP};
+static struct sigaction oauth_tty_saved[3];
+
+static void oauth_tty_restore(void) {
+    if (oauth_tty_fd >= 0) {
+        (void)tcsetattr(oauth_tty_fd, TCSANOW, &oauth_tty_old);
+        oauth_tty_fd = -1;
+        for (int i = 0; i < 3; i++) {
+            (void)sigaction(oauth_tty_sigs[i], &oauth_tty_saved[i], NULL);
+        }
+    }
+}
+
+static void oauth_tty_signal(int sig) {
+    oauth_tty_restore();
+    (void)raise(sig); /* the handler that was there before, now restored */
+}
+
+static void oauth_tty_quiet(int fd) {
+    struct termios t;
+    struct sigaction sa;
+    if (fd < 0 || !isatty(fd) || tcgetattr(fd, &oauth_tty_old) != 0) {
+        return;
+    }
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = oauth_tty_signal;
+    sigemptyset(&sa.sa_mask);
+    for (int i = 0; i < 3; i++) {
+        (void)sigaction(oauth_tty_sigs[i], &sa, &oauth_tty_saved[i]);
+    }
+    t = oauth_tty_old;
+    t.c_lflag &= ~(tcflag_t)(ECHO | ECHONL);
+    oauth_tty_fd = fd;
+    if (tcsetattr(fd, TCSANOW, &t) != 0) {
+        oauth_tty_restore();
+    }
+}
+
+static int oauth_wait(pic_oauth_callback *c, const pic_oauth_io *io, int timeout, char **query, char **pasted, char *err,
+                      size_t errcap);
+
 int pic_oauth_wait(pic_oauth_callback *c, const pic_oauth_io *io, int timeout, char **query, char **pasted, char *err,
                    size_t errcap) {
+    int rc;
+    oauth_tty_quiet(io ? io->in : -1);
+    rc = oauth_wait(c, io, timeout, query, pasted, err, errcap);
+    if (oauth_tty_fd >= 0) {
+        oauth_tty_restore();
+        if (*pasted && io->out) {
+            fprintf(io->out, "Pasted address received.\n");
+            (void)fflush(io->out);
+        }
+    }
+    return rc;
+}
+
+static int oauth_wait(pic_oauth_callback *c, const pic_oauth_io *io, int timeout, char **query, char **pasted, char *err,
+                      size_t errcap) {
     uint64_t end = pic_platform_get()->mono_ns() + (uint64_t)timeout * 1000000000u;
     char line[OAUTH_PASTE_CAP];
     size_t len = 0;
@@ -646,8 +776,12 @@ int pic_oauth_device(const pic_oauth_io *io, const char *device_url, const char 
     }
     oauth_clean(uri);
     oauth_clean(user);
-    fprintf(io->out, "Open %s and enter the code: %s\nWaiting for the sign-in...\n", uri, user);
-    (void)fflush(io->out);
+    if (io->json) {
+        oauth_json_line(io->out, "device_code", "uri", uri, "code", user);
+    } else {
+        fprintf(io->out, "Open %s and enter the code: %s\nWaiting for the sign-in...\n", uri, user);
+        (void)fflush(io->out);
+    }
     if (!(io->flags & PIC_CRED_NO_BROWSER)) {
         oauth_open_browser(uri);
     }

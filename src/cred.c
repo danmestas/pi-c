@@ -258,6 +258,23 @@ static int unlock(int create_if_new, char *err, size_t errcap) {
     return rc;
 }
 
+int pic_cred_state(void) {
+    sqlite3 *db;
+    sqlite3_stmt *q = NULL;
+    int has = 0;
+    if (unlocked) {
+        return PIC_CRED_OPEN;
+    }
+    if ((db = pic_userdb(NULL, 0)) &&
+        sqlite3_prepare_v2(db, "SELECT 1 FROM picu_credential_key WHERE id = 1", -1, &q, NULL) == SQLITE_OK) {
+        has = sqlite3_step(q) == SQLITE_ROW;
+    }
+    sqlite3_finalize(q);
+    return has ? PIC_CRED_LOCKED : PIC_CRED_NEW;
+}
+
+int pic_cred_prepare(char *err, size_t errcap) { return unlock(1, err, errcap); }
+
 int pic_cred_unlock(char *err, size_t errcap) {
     int rc = unlock(0, err, errcap);
     if (rc == 1) {
@@ -478,6 +495,10 @@ static const pic_cred_oauth_ops *oauth_ops;
 
 void pic_cred_oauth_register(const pic_cred_oauth_ops *ops) { oauth_ops = ops; }
 
+const char *pic_cred_oauth_origin(const char *provider) {
+    return oauth_ops && oauth_ops->origin && provider ? oauth_ops->origin(provider) : NULL;
+}
+
 const char *pic_cred_oauth_label(const char *provider) {
     return oauth_ops && oauth_ops->label && provider ? oauth_ops->label(provider) : NULL;
 }
@@ -559,7 +580,13 @@ static int refresh_locked(const char *provider, const char *stale, char *buf, si
     } else if (got == 0 && (strlen(fresh) > PIC_CRED_OAUTH_CAP || oauth_fields(fresh, buf, cap, &expires) != 0)) {
         (void)snprintf(err, errcap, "the refreshed sign-in for %s is not usable", provider);
     } else if (got == 0) {
-        rc = put_row(provider, "oauth", fresh, strlen(fresh), 0, err, errcap);
+        /* The provider may have rotated the refresh token already: losing this write loses the sign-in,
+         * so a failed write (a busy database, say) is tried once more. */
+        if ((rc = put_row(provider, "oauth", fresh, strlen(fresh), 0, err, errcap)) != 0) {
+            struct timespec ts = {0, 200 * 1000000L};
+            (void)nanosleep(&ts, NULL);
+            rc = put_row(provider, "oauth", fresh, strlen(fresh), 0, err, errcap);
+        }
     }
     if (rc == 0 && header_safe("the access token", buf, PIC_CRED_TOKEN_CAP, err, errcap) != 0) {
         rc = -1;

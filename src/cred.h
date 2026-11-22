@@ -62,6 +62,7 @@ pic_cred_source pic_cred_source_of(const char *provider, const char *env, const 
  * the flow may keep more fields in it. It is sealed whole, like a key. */
 #define PIC_CRED_NO_BROWSER 1  /* print the URL and take a pasted code; open no browser */
 #define PIC_CRED_NO_TERMINAL 2 /* messages to stderr and nothing pasted: stdout is a protocol (RPC) */
+#define PIC_CRED_PIPE 4        /* the terminal interface's child: JSON lines out, pasted lines on stdin */
 typedef struct {
     /* PROVIDER's sign-in label ("Sign in with ..."), or NULL when it has none. */
     const char *(*label)(const char *provider);
@@ -73,8 +74,13 @@ typedef struct {
     /* Exchanges CRED's refresh token: 0 with the new credential JSON in *out
      * (malloc'd); -1 with err, never a token in it. */
     int (*refresh)(const char *provider, const char *cred, char **out, char *err, size_t errcap);
+    /* The only address prefix (scheme, host, "/") PROVIDER's subscription
+     * token may be sent to, or NULL when its sign-in stores a plain key. */
+    const char *(*origin)(const char *provider);
 } pic_cred_oauth_ops;
 void pic_cred_oauth_register(const pic_cred_oauth_ops *ops);
+/* Where PROVIDER's subscription token may be sent (cred ops' origin), or NULL. */
+const char *pic_cred_oauth_origin(const char *provider);
 /* PROVIDER's sign-in label, or NULL when it has no subscription sign-in. */
 const char *pic_cred_oauth_label(const char *provider);
 /* Unlocks the store (or makes it), runs PROVIDER's sign-in and seals what it
@@ -97,6 +103,13 @@ int pic_cred_needs_unlock(const char *provider, const char *env, const char *lit
 /* Unlocks the store now (asking for the passphrase if need be). 0, or -1
  * with err; a wrong passphrase is an error, never a garbage key. */
 int pic_cred_unlock(char *err, size_t errcap);
+/* The store's state, asking nothing: PIC_CRED_NEW (no master key yet, so a
+ * new passphrase is wanted), PIC_CRED_LOCKED, or PIC_CRED_OPEN. */
+enum { PIC_CRED_NEW, PIC_CRED_LOCKED, PIC_CRED_OPEN };
+int pic_cred_state(void);
+/* Unlocks the store, or makes it when it is new (the passphrase from the
+ * platform's secret_key, as always). 0, or -1 with err. */
+int pic_cred_prepare(char *err, size_t errcap);
 
 /* Handing the unlocked master key to a child pic (the interface's request
  * processes) without asking again, and without it touching argv, the

@@ -24,14 +24,12 @@ static void openrouter_free(char *s) {
     }
 }
 
-/* The code in a pasted line: the redirect's address (it must start with
- * REDIRECT, whose path is the secret), or the bare code. */
+/* The code in a pasted line: the whole redirect address, which must start
+ * with REDIRECT. OpenRouter sends no state, so the random path is what binds
+ * a code to this sign-in; a bare code (Pi takes one) would bind nothing. */
 static char *openrouter_pasted(const char *pasted, const char *redirect, char *err, size_t errcap) {
     size_t n = strlen(redirect);
     char *code;
-    if (!strstr(pasted, "://") && !strchr(pasted, '=')) {
-        return strdup(pasted);
-    }
     if (strncmp(pasted, redirect, n) != 0 || pasted[n] != '?') {
         (void)snprintf(err, errcap, "paste the whole address the browser was sent to; it starts with %s", redirect);
         return NULL;
@@ -85,8 +83,7 @@ static int openrouter_login(const pic_oauth_io *io, const char **kind, char **se
         }
         goto out;
     }
-    fprintf(io->out, "Exchanging the code for an API key...\n");
-    (void)fflush(io->out);
+    pic_oauth_say(io, "Exchanging the code for an API key...");
     {
         sqlite3 *db = pic_userdb(err, errcap);
         sqlite3_stmt *q = NULL;
@@ -138,4 +135,4 @@ static int openrouter_refresh(const char *cred, char **out, char *err, size_t er
 }
 
 const pic_oauth_flow pic_oauth_flow_openrouter = {"openrouter", "Sign in with OpenRouter", openrouter_login,
-                                                  openrouter_refresh};
+                                                  openrouter_refresh, NULL};

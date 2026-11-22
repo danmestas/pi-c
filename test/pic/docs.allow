@@ -3,8 +3,10 @@
 PIC_CRASH_AT test seam: the crash suite's fault points (dev builds only)
 PIC_TEST_PASSPHRASE test seam: the credential store's passphrase without a terminal
 PIC_TEST_OPENAI_AUTH test seam: Sign in with ChatGPT's authorization server (dev builds only)
+PIC_TEST_OPENAI_API test seam: where a Sign in with ChatGPT token may be sent (dev builds only)
 PIC_TEST_OPENROUTER_SITE test seam: OpenRouter's sign-in site (dev builds only)
 PIC_TEST_OAUTH_PORT test seam: the sign-in's callback port, 0 for a free one (dev builds only)
+--pipe internal: the terminal interface runs pic auth login through pipes (JSON lines out, a pasted redirect in)
 PIC_TEST_BROWSER test seam: the program that opens a sign-in address (dev builds only)
 PIC_KEY_FD internal: the terminal hands the sealing key to its request children through this pipe
 PIC_SKILLS_NOW_MS test seam: the clock for skill use and its decay, in ms since the epoch

@@ -81,7 +81,7 @@ static void browse(int port, const char *target, int *status) {
 
 static void test_callback(void) {
     pic_oauth_callback cb;
-    pic_oauth_io io = {stdout, -1, PIC_CRED_NO_BROWSER};
+    pic_oauth_io io = {stdout, -1, PIC_CRED_NO_BROWSER, 0};
     char err[256], *query = NULL, *pasted = NULL;
     int fds[2];
     pid_t pid;
@@ -119,6 +119,42 @@ static void test_callback(void) {
     (void)waitpid(pid, NULL, 0);
     pic_oauth_close(&cb);
 
+    /* A connection left idle (a browser's spare one, a stray local program) is dropped within about a
+     * second, so it cannot hold up the redirect behind it; a taken port is told apart. */
+    assert(pic_oauth_listen(&cb, 0, "/cb", "s", err, sizeof err) == 0);
+    {
+        pic_oauth_callback again;
+        assert(pic_oauth_listen(&again, cb.port, "/cb", "s", err, sizeof err) == -2 && strstr(err, "in use"));
+    }
+    if ((pid = fork()) == 0) {
+        struct sockaddr_in sa;
+        int idle = socket(AF_INET, SOCK_STREAM, 0), st;
+        struct timespec t = {0, 100000000};
+        memset(&sa, 0, sizeof sa);
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port = htons((unsigned short)cb.port);
+        if (connect(idle, (struct sockaddr *)&sa, sizeof sa) != 0) {
+            _exit(1);
+        }
+        nanosleep(&t, NULL);
+        browse(cb.port, "/cb?code=c3&state=s", &st);
+        close(idle);
+        _exit(st == 200 ? 0 : 1);
+    }
+    {
+        struct timespec t0, t1;
+        int status;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        assert(pic_oauth_wait(&cb, &io, 20, &query, &pasted, err, sizeof err) == 0 && strstr(query, "code=c3"));
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        assert(t1.tv_sec - t0.tv_sec < 3); /* not the 5 s a whole connection gets */
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        free(query);
+    }
+    pic_oauth_close(&cb);
+    puts("ok callback: an idle connection is dropped fast; a taken port is reported as taken");
+
     /* A pasted line wins when no browser comes; a timeout ends a wait with neither. */
     io.in = fds[0];
     assert(write(fds[1], "  http://127.0.0.1:1/cb?code=p&state=s \n", 40) == 40);
@@ -141,7 +177,7 @@ static void test_callback(void) {
 }
 
 static void test_device(void) {
-    pic_oauth_io io = {stdout, -1, PIC_CRED_NO_BROWSER};
+    pic_oauth_io io = {stdout, -1, PIC_CRED_NO_BROWSER, 0};
     char dev[128], tok[128], err[256], *token = NULL, *access;
     const char *pairs[] = {"client_id", "issued-client-7", "scope", "openid", NULL};
     char *form = pic_oauth_form(pairs);
@@ -188,7 +224,7 @@ static int t_refresh(const char *provider, const char *cred, char **out, char *e
     return 0;
 }
 
-static const pic_cred_oauth_ops t_ops = {t_label, t_login, t_refresh};
+static const pic_cred_oauth_ops t_ops = {t_label, t_login, t_refresh, NULL};
 
 static int kinds(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
     (void)created_ms;

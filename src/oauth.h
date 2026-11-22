@@ -18,6 +18,7 @@ typedef struct {
     FILE *out;
     int in;
     int flags; /* PIC_CRED_NO_BROWSER */
+    int json;  /* out takes JSON lines (the terminal interface reads them) */
 } pic_oauth_io;
 
 typedef struct {
@@ -27,6 +28,8 @@ typedef struct {
     int (*login)(const pic_oauth_io *io, const char **kind, char **secret, char *err, size_t errcap);
     /* As pic_cred_oauth_ops.refresh. */
     int (*refresh)(const char *cred, char **out, char *err, size_t errcap);
+    /* As pic_cred_oauth_ops.origin; NULL for a flow that hands back a key. */
+    const char *(*origin)(void);
 } pic_oauth_flow;
 
 /* The ops to register with pic_cred_oauth_register. */
@@ -65,8 +68,8 @@ typedef struct {
     char path[64];
     const char *state;
 } pic_oauth_callback;
-/* Listens on 127.0.0.1:PORT (0: any free port) for GET PATH. 0, or -1 with
- * err (the port is taken, say). */
+/* Listens on 127.0.0.1:PORT (0: any free port) for GET PATH. 0; -2 with err
+ * when the port is taken; -1 with err otherwise. */
 int pic_oauth_listen(pic_oauth_callback *c, int port, const char *path, const char *state, char *err, size_t errcap);
 /* Waits up to TIMEOUT seconds for the browser's redirect to C, or for a
  * pasted line on IO's terminal, whichever comes first. A redirect is taken
@@ -84,8 +87,10 @@ void pic_oauth_close(pic_oauth_callback *c);
 int pic_oauth_pasted_query(const char *pasted, const char *redirect, const char *state, char **query, char *err,
                            size_t errcap);
 /* Opens URL (http or https only) in the user's browser, unless IO says not
- * to; the URL is printed either way. */
+ * to; the URL is printed either way ({"type":"auth_url"} in JSON). */
 void pic_oauth_show_url(const pic_oauth_io *io, const char *url, const char *instructions);
+/* A progress line for the user ({"type":"progress"} in JSON). */
+void pic_oauth_say(const pic_oauth_io *io, const char *message);
 
 /* RFC 8628's device authorization grant: asks DEVICE_URL for a code (FORM
  * is the request: client_id and scope), shows the user where to enter it,

@@ -62,4 +62,8 @@ case folding covers ASCII, Latin, Greek and Cyrillic.
   instructions, skills, templates and model catalog.
 - **`/changelog`** shows what changed in pic, newest last.
 - **`/fork`** opens the "Fork from Message" picker; see [sessions](sessions.md).
-- **`/login`** and **`/logout`** store and remove API keys; see [credentials](credentials.md).
+- **`/login`** lists the providers with what each uses now (a sign-in, a stored key, an environment
+  variable, nothing); choosing one asks for its method, then the key (masked; paste works) or the
+  sign-in, all in place. The store's passphrase is typed there too. Esc or Ctrl-C cancels, and a
+  running sign-in stops. **`/logout`** removes a sign-in or key. See [credentials](credentials.md)
+  and [subscription sign-in](sign-in.md).

@@ -111,12 +111,25 @@ static long backoff_ms(const pic_http_resp *r, int tryno) {
 
 /* A request's headers: the key in AUTH's style (into auth_line, which the
  * caller wipes), EXTRA, then the model's own (copied into model_headers). */
-static int request_headers(const pic_model *m, pic_auth_style auth, const char *const *extra, size_t nextra,
+static int request_headers(const pic_model *m, const char *url, pic_auth_style auth, const char *const *extra, size_t nextra,
                            char *auth_line, size_t auth_cap, char *model_headers, size_t model_cap, const char **headers,
                            size_t *count, char *err, size_t errcap) {
     char key[KEY_CAP];
     size_t nheaders = 0;
-    int keyed = pic_cred_get(m->provider, m->key_env, m->key_literal, key, sizeof key, err, errcap);
+    int keyed;
+    /* A subscription's token goes only where its sign-in was granted: never to
+     * an endpoint the models file (or anything else) put in its place. */
+    if (pic_cred_source_of(m->provider, m->key_env, m->key_literal) == PIC_CRED_STORED_OAUTH) {
+        const char *origin = pic_cred_oauth_origin(m->provider);
+        if (!origin || strncmp(url, origin, strlen(origin)) != 0) {
+            (void)snprintf(err, errcap,
+                           "the %s sign-in is sent only to %s, and this request goes to %.200s: remove the provider's"
+                           " baseUrl override, or use an API key (pic auth login %s --api-key)",
+                           m->provider, origin ? origin : "its own service", url, m->provider);
+            return -1;
+        }
+    }
+    keyed = pic_cred_get(m->provider, m->key_env, m->key_literal, key, sizeof key, err, errcap);
     if (keyed < 0) {
         return -1;
     }
@@ -182,7 +195,7 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
     if (request_id_cap) {
         request_id[0] = '\0';
     }
-    if (request_headers(m, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers, headers,
+    if (request_headers(m, url, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers, headers,
                         &nheaders, err, errcap) != 0) {
         return -1;
     }
@@ -300,7 +313,7 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
     size_t nheaders = 0;
     int rc = -1, refreshed = 0;
     *out = NULL;
-    if (request_headers(m, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers, headers,
+    if (request_headers(m, url, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers, headers,
                         &nheaders, err, errcap) != 0) {
         return -1;
     }

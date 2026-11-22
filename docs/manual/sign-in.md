@@ -11,9 +11,11 @@ pic auth status                    # what is stored, how it signs in, when it wa
 pic auth logout openai             # remove the sign-in
 ```
 
-In the terminal interface, `/login` offers the sign-in beside an API key, and so does the first
-message when the model's provider has no credential at all. `pic login openai` on a terminal offers
-the same choice.
+In the terminal interface, `/login` lists the providers and what each uses now; choosing one with a
+sign-in offers it beside an API key, and so does the first message when the model's provider has no
+credential at all. The sign-in runs in place: the address to open, a field for pasting the address
+the browser ends on, and Esc or Ctrl-C to cancel it. `pic login openai` on a terminal offers the
+same choice; Ctrl-C ends `pic auth login`.
 
 ## How it works
 
@@ -30,9 +32,12 @@ logs a token. The access token is refreshed shortly before it expires, and again
 refused with it; one pic process refreshes at a time, so several running at once share the new
 token. A refresh that fails (the sign-in was revoked, say) names `pic auth login` to sign in again.
 
-The provider's variable (`OPENAI_API_KEY`) still wins when it is set. A ChatGPT plan's usage limits
-apply to requests made this way, and some request settings the API takes with a key (a 24-hour
-prompt cache) are left out.
+The provider's variable (`OPENAI_API_KEY`) still wins when it is set. A sign-in's token is sent only
+to its provider's own API (`https://api.openai.com/`): if `models.json` points the provider
+elsewhere, pic refuses the request and says so rather than send the token there. When you paste an
+address, paste all of it; for OpenRouter a bare code is refused, since the address is what ties it
+to this sign-in. A ChatGPT plan's usage limits apply to requests made this way, and some request
+settings the API takes with a key (a 24-hour prompt cache) are left out.
 
 ## Which providers
 

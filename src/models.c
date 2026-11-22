@@ -766,6 +766,40 @@ int pic_model_available(const char *provider) {
     }
 }
 
+int pic_providers_each(int (*fn)(void *ctx, const char *provider), void *ctx) {
+    char path[1024];
+    char *file;
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    for (size_t i = 0; i < sizeof providers / sizeof providers[0]; i++) {
+        if (fn(ctx, providers[i].name)) {
+            return 0;
+        }
+    }
+    if (!(file = user_models(path, sizeof path))) {
+        return 0;
+    }
+    if (sqlite3_open(":memory:", &db) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT key FROM json_each(?1, '$.providers') WHERE json_valid(?1) ORDER BY key", -1, &q,
+                           NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, file, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *name = (const char *)sqlite3_column_text(q, 0);
+            int builtin = 0;
+            for (size_t i = 0; i < sizeof providers / sizeof providers[0]; i++) {
+                builtin |= strcmp(providers[i].name, name) == 0;
+            }
+            if (!builtin && fn(ctx, name)) {
+                break;
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    free(file);
+    return 0;
+}
+
 int pic_models_each_user(int (*fn)(void *ctx, const char *provider, const char *json), void *ctx) {
     char path[1024];
     char *file = user_models(path, sizeof path);

@@ -26,7 +26,7 @@ dpid=
 cleanup() {
     [ -n "$dpid" ] && kill "$dpid" 2>/dev/null || :
     [ -n "$spid" ] && kill "$spid" 2>/dev/null || :
-    [ -n "${KEEP:-}" ] || rm -rf -- "$T"
+    rm -rf -- "$T"
 }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
@@ -85,6 +85,7 @@ curl -s -L --max-time 20 "\$1" >> "$T/log/browser.out" 2>&1
 EOF
 chmod +x "$T/bin/browser"
 export PIC_TEST_OPENAI_AUTH="$URL" PIC_TEST_OAUTH_PORT=0 PIC_TEST_PASSPHRASE="$PASS" PIC_TEST_BROWSER="$T/bin/browser"
+export PIC_TEST_OPENAI_API="$URL/v1/" # where the sign-in's token may go (https://api.openai.com/ without the seam)
 
 # The browser sign-in: PKCE through the loopback callback, the issued client id kept.
 drive login auth login openai <<EOF || fail "login: $(screen "$T/out/login.tx")"
@@ -108,6 +109,17 @@ grep -q 'Hello, "world"' "$T/out/first.out" || fail "first: $(cat "$T/out/first.
 grep -a -q 'Authorization: Bearer acc-1-oauth-sentinel' "$T/log/requests" || fail "first: no bearer token"
 [ "$(count responses)" = 1 ] || fail "first: $(count responses) answered"
 printf 'PASS: a request is sent with the access token\n'
+
+# The token goes only where the sign-in was granted: with the models file pointing openai at another
+# address (here, the fake server is no longer the allowed one), the request is refused before any
+# token is read or sent.
+before=$(grep -c '^POST /v1/responses ' "$T/log/requests")
+(PIC_TEST_OPENAI_API=https://api.openai.com/ && export PIC_TEST_OPENAI_API && pic elsewhere -p hello < /dev/null) &&
+    fail "elsewhere: the request ran"
+grep -q "the openai sign-in is sent only to https://api.openai.com/, and this request goes to $URL/v1/responses" \
+    "$T/out/elsewhere.err" || fail "elsewhere: $(cat "$T/out/elsewhere.err")"
+[ "$(grep -c '^POST /v1/responses ' "$T/log/requests")" = "$before" ] || fail "elsewhere: a request reached the server"
+printf 'PASS: a subscription token is refused for an endpoint other than its own\n'
 
 # The server stops taking the token: one 401, one refresh, the request sent again.
 admin expire
@@ -164,6 +176,9 @@ exec 3>&-
 wait "$dpid" || fail "paste: $(screen "$T/out/paste.tx")"
 dpid=
 [ "$(count exchanges)" = 2 ] || fail "paste: $(count exchanges) exchanges"
+code=$(printf '%s' "$redirect" | sed 's/.*[?&]code=\([^&]*\).*/\1/')
+! grep -a -q -- "$code" "$T/out/paste.tx" || fail "paste: the pasted code was echoed"
+grep -a -q 'Pasted address received.' "$T/out/paste.tx" || fail "paste: no acknowledgement"
 printf 'PASS: --no-browser takes the pasted redirect and refuses a forged one\n'
 
 # Logout removes the sign-in; a request names the sign-in again.
@@ -213,6 +228,8 @@ expect Log in to openai
 expect Sign in with ChatGPT
 expect Paste an API key
 send \r
+expect Passphrase for pic's credential store:
+send $PASS\r
 expect Signed in to openai
 send \r
 expect Hello,

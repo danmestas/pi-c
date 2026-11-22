@@ -629,10 +629,25 @@ static int key_login(const char *provider, const pic_model *mp) {
     return 0;
 }
 
-/* PROVIDER's subscription sign-in on this terminal (FLAGS: PIC_CRED_NO_BROWSER). */
+/* SIGTERM and SIGINT for the terminal interface's sign-in child: the wait
+ * gives up, the callback listener is closed and the child exits. */
+static void on_cancel(int sig) {
+    (void)sig;
+    pic_interrupted = 1;
+}
+
+/* PROVIDER's subscription sign-in on this terminal (FLAGS: PIC_CRED_NO_BROWSER),
+ * or through pipes for the terminal interface (PIC_CRED_PIPE). */
 static int sign_in(const char *provider, const pic_model *m, int flags) {
     char err[512];
-    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+    if (flags & PIC_CRED_PIPE) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = on_cancel; /* no SA_RESTART: blocked waits return */
+        sigemptyset(&sa.sa_mask);
+        (void)sigaction(SIGTERM, &sa, NULL);
+        (void)sigaction(SIGINT, &sa, NULL);
+    } else if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         fprintf(stderr, "pic: signing in to %s needs a terminal (pic auth login %s --api-key reads a key from stdin)\n",
                 provider, provider);
         return 1;
@@ -692,6 +707,8 @@ static int auth_login(int argc, char **argv) {
             api_key = 1;
         } else if (strcmp(argv[k], "--no-browser") == 0) {
             flags |= PIC_CRED_NO_BROWSER;
+        } else if (strcmp(argv[k], "--pipe") == 0) {
+            flags |= PIC_CRED_PIPE;
         } else if (argv[k][0] == '-' || provider) {
             provider = NULL;
             break;
@@ -703,11 +720,15 @@ static int auth_login(int argc, char **argv) {
         fputs("usage: pic auth login PROVIDER [--api-key] [--no-browser]\n", stderr);
         return 2;
     }
-    if (api_key && flags) {
+    if (api_key && (flags & PIC_CRED_NO_BROWSER)) {
         fputs("pic: --no-browser only applies to signing in; leave it out with --api-key\n", stderr);
         return 2;
     }
     if (known_provider(provider, &m) != 0) {
+        return 1;
+    }
+    if (flags & PIC_CRED_PIPE && (api_key || !pic_cred_oauth_label(provider))) {
+        fprintf(stderr, "pic: %s has no subscription sign-in\n", provider);
         return 1;
     }
     if (api_key || !pic_cred_oauth_label(provider)) {

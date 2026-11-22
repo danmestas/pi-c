@@ -10,16 +10,20 @@ set -eu
 PIC=${PIC:?set PIC to the pic binary}
 SERVER=${SERVER:?set SERVER to the fake_server binary}
 DRIVE=${DRIVE:?set DRIVE to the pty_drive binary}
+FAULTS=yes # --no-faults (the release build): the sign-in cases, which need the dev build's test seams, are skipped
+[ "${1:-}" = --no-faults ] && FAULTS=no
 S=$(cd "$(dirname "$0")/../pic/streams" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-tui.XXXXXX")
 spid=
-cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; rm -rf -- "$T"; }
+opid=
+cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; [ -n "$opid" ] && kill "$opid" 2>/dev/null || :; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/ws" "$T/log" "$T/home"
 export HOME="$T/home" ANTHROPIC_API_KEY=pic-tui-test-key PIC_MODELS_FILE="$T/models.json" PIC_MODEL_CATALOG=offline
 export T # pty_drive scripts name files as $T/...
 export PIC_NO_NATIVE_CLIPBOARD=1 # never the real clipboard
+unset PIC_TEST_PASSPHRASE OPENAI_API_KEY GROQ_API_KEY
 # 1 text, 2 tool call, 3 text, 4 hang (cancelled), 5 hang (quit), then text
 "$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/thinking_tool.sse" "sse:$S/text.sse" "hang:$S/text.sse:200" \
     "hang:$S/text.sse:200" "sse:$S/text.sse" &
@@ -1838,3 +1842,113 @@ send \x04\x04
 EOF2
 "$PIC" --db "$T/j21" --workspace "$T/ws11" check > /dev/null || fail "forks: integrity"
 printf 'PASS: the slash menu counts and scrolls; /resume shows forks under their parent\n'
+
+# /login in place: the provider picker shows what each provider uses, a provider with a sign-in asks
+# the method, the key is pasted into a masked field, the store's new passphrase is typed twice in
+# place, and nothing is printed outside the interface. Neither the key nor the passphrase reaches
+# the screen.
+LKEY="sk-tui-login-sentinel-$$"
+LPASS="tui-login-pass-$$"
+(GROQ_API_KEY=pic-tui-env-key && export GROQ_API_KEY && drive login1) <<EOF
+expect pic fake/m
+send /login\r
+expect Log in
+expect ✓ env: ANTHROPIC_API_KEY
+send groq
+expect env: GROQ_API_KEY
+send \x7f\x7f\x7f\x7f
+send openai
+expect not configured
+wait 300
+send \r
+expect Log in to openai
+expect Sign in with ChatGPT
+expect Paste an API key
+send \e[B
+wait 100
+send \r
+expect API key for openai:
+send \e[200~$LKEY\e[201~
+expect ••••
+send \r
+expect New passphrase for pic's credential store:
+send $LPASS\r
+expect Same passphrase again:
+send not-$LPASS\r
+expect the two passphrases differ
+send $LPASS\r
+expect Same passphrase again:
+send $LPASS\r
+expect Saved the API key for openai
+send /login\r
+expect Log in
+send openai
+expect API key (stored)
+send \x03
+wait 200
+send /login openai\r
+expect Log in to openai
+send \e
+expect >
+send \x04\x04
+EOF
+for secret in "$LKEY" "$LPASS"; do
+    ! grep -a -q -- "$secret" "$T/login1.tx" || fail "login1: a secret reached the screen"
+done
+"$PIC" --db "$T/j" --workspace "$T/ws" auth status | grep -q '^openai *API key' || fail "login1: the key was not stored"
+printf 'PASS: /login: the provider picker with states, the method, a pasted masked key, the passphrase in place\n'
+
+if [ "$FAULTS" = yes ]; then
+    # A sign-in in place: the address is shown, Esc cancels it and Ctrl-C cancels the next (each child
+    # closes its listener: the next sign-in binds the same port), and the third, its browser scripted,
+    # signs in; pic keeps running throughout.
+    mkdir "$T/olog"
+    "${OAUTH:?set OAUTH to the fake_oauth binary}" "$T/oport" "$T/olog" 120 "$S/../responses-streams/reasoning_text.sse" &
+    opid=$!
+    i=0
+    while [ ! -s "$T/oport" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "oauth server"; sleep 0.05; done
+    cat > "$T/browser" <<EOB
+#!/bin/sh
+n=\$(cat "$T/bcount" 2>/dev/null || echo 0)
+n=\$((n + 1))
+echo \$n > "$T/bcount"
+[ \$n -ge 3 ] && curl -s -L --max-time 20 "\$1" > /dev/null 2>&1
+exit 0
+EOB
+    chmod +x "$T/browser"
+    CBPORT=$(perl -MIO::Socket::INET -e 'print IO::Socket::INET->new(Listen => 1, LocalAddr => "127.0.0.1", LocalPort => 0)->sockport')
+    (PIC_TEST_OPENAI_AUTH="http://127.0.0.1:$(cat "$T/oport")" PIC_TEST_OAUTH_PORT=$CBPORT PIC_TEST_BROWSER="$T/browser" &&
+        export PIC_TEST_OPENAI_AUTH PIC_TEST_OAUTH_PORT PIC_TEST_BROWSER && drive signin) <<EOF
+expect pic fake/m
+send /login openai\r
+expect Log in to openai
+send \r
+expect Passphrase for pic's credential store:
+send $LPASS\r
+expect esc: cancel
+expect Open this URL to sign in
+expect api/accounts/authorize
+send \e
+expect Sign-in cancelled.
+send /login openai\r
+expect Log in to openai
+send \r
+expect Open this URL to sign in
+send \x03
+expect Sign-in cancelled.
+send /login openai\r
+expect Log in to openai
+send \r
+expect Signed in to openai (Sign in with ChatGPT)
+send /login\r
+expect Log in
+send openai
+expect signed in (Sign in with ChatGPT)
+send \e
+send \x04\x04
+EOF
+    ! grep -a -q 'in use' "$T/signin.tx" || fail "signin: a cancelled sign-in kept its port"
+    ! grep -a -q 'oauth-sentinel' "$T/signin.tx" || fail "signin: a token reached the screen"
+    [ "$(cat "$T/bcount")" = 3 ] || fail "signin: the browser opened $(cat "$T/bcount") times"
+    printf 'PASS: a sign-in in place: Esc and Ctrl-C cancel it and free its port; the next signs in\n'
+fi

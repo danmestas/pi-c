@@ -121,12 +121,17 @@ static int openai_login(const pic_oauth_io *io, const char **kind, char **secret
         return -1;
     }
     /* Without this listener the browser's redirect would reach whatever else holds the port. */
-    if (pic_oauth_listen(&cb, port, OPENAI_PATH, state, err, errcap) != 0) {
-        (void)snprintf(err, errcap,
-                       "port %d is in use, probably by an unfinished sign-in in another pic or by the Codex CLI: finish or"
-                       " cancel that one and try again",
-                       port);
-        return -1;
+    {
+        int got = pic_oauth_listen(&cb, port, OPENAI_PATH, state, err, errcap);
+        if (got == -2) {
+            (void)snprintf(err, errcap,
+                           "port %d is in use, probably by an unfinished sign-in in another pic or by the Codex CLI: finish"
+                           " or cancel that one and try again",
+                           port);
+        }
+        if (got != 0) {
+            return -1;
+        }
     }
     (void)snprintf(redirect, sizeof redirect, "http://127.0.0.1:%d%s", cb.port, OPENAI_PATH);
     {
@@ -164,8 +169,7 @@ static int openai_login(const pic_oauth_io *io, const char **kind, char **secret
         (void)snprintf(err, errcap, "OpenAI's redirect did not carry the issued client id");
         goto out;
     }
-    fprintf(io->out, "Exchanging the authorization code for tokens...\n");
-    (void)fflush(io->out);
+    pic_oauth_say(io, "Exchanging the authorization code for tokens...");
     {
         const char *pairs[] = {"grant_type", "authorization_code", "client_id", client, "code", code, "code_verifier",
                                verifier, "redirect_uri", redirect, "resource", OPENAI_RESOURCE, NULL};
@@ -215,4 +219,7 @@ static int openai_refresh(const char *cred, char **out, char *err, size_t errcap
     return rc;
 }
 
-const pic_oauth_flow pic_oauth_flow_openai = {"openai", "Sign in with ChatGPT", openai_login, openai_refresh};
+/* The token pays from the subscription only at the API it was granted for. */
+static const char *openai_origin(void) { return pic_oauth_seam("PIC_TEST_OPENAI_API", "https://api.openai.com/"); }
+
+const pic_oauth_flow pic_oauth_flow_openai = {"openai", "Sign in with ChatGPT", openai_login, openai_refresh, openai_origin};
