@@ -4,10 +4,12 @@
  * client that restarts with --from its last seq sees no gap and no
  * duplicate. */
 #include <errno.h>
-#include <poll.h>
+#include <fcntl.h>
+#include <sys/select.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "attach.h"
@@ -32,6 +34,10 @@ typedef struct {
     char *in; /* -i: stdin read so far */
     size_t inlen, incap;
     int in_eof;
+    pid_t child;    /* -i: the pic ask running a request this attach started, or 0 */
+    int child_err;  /* its stderr's read end */
+    char err[1024]; /* the last of what it wrote there */
+    size_t errlen;
 } att_state;
 
 static int att_out(att_state *a, const char *line) {
@@ -297,6 +303,113 @@ static int att_settled(att_state *a) {
     return 0;
 }
 
+/* -i, nothing running: TEXT starts a request in a child pic ask --session,
+ * in a session of its own, so a dropped connection does not end the run.
+ * Its output is the journal's, which this process shows as it commits. */
+static int att_spawn(att_state *a, const char *text) {
+    const pic_attach_options *o = a->o;
+    const char *argv[16];
+    int n = 0, errp[2];
+    pid_t pid;
+    argv[n++] = o->self;
+    argv[n++] = "--db";
+    argv[n++] = o->db;
+    argv[n++] = "--workspace";
+    argv[n++] = o->workspace;
+    if (o->model) {
+        argv[n++] = "--model";
+        argv[n++] = o->model;
+    }
+    if (o->thinking) {
+        argv[n++] = "--thinking";
+        argv[n++] = o->thinking;
+    }
+    argv[n++] = "ask";
+    argv[n++] = "--session";
+    argv[n++] = a->sid;
+    argv[n++] = text;
+    argv[n] = NULL;
+    if (pipe(errp) != 0) {
+        return att_note(a, "       (cannot start a request: %s)%s", strerror(errno), NULL);
+    }
+    (void)fflush(stdout);
+    pid = fork();
+    if (pid < 0) {
+        close(errp[0]);
+        close(errp[1]);
+        return att_note(a, "       (cannot start a request: %s)%s", strerror(errno), NULL);
+    }
+    if (pid == 0) {
+        int null = open("/dev/null", O_RDWR);
+        (void)setsid();
+        if (null < 0 || dup2(null, STDIN_FILENO) < 0 || dup2(null, STDOUT_FILENO) < 0 || dup2(errp[1], STDERR_FILENO) < 0) {
+            _exit(127);
+        }
+        close(errp[0]);
+        execv(o->self, (char *const *)(void *)argv);
+        _exit(127);
+    }
+    close(errp[1]);
+    (void)fcntl(errp[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(errp[0], F_SETFL, O_NONBLOCK);
+    a->child = pid;
+    a->child_err = errp[0];
+    a->errlen = 0;
+    return a->o->text ? att_out(a, "       (starting a request)") : 0;
+}
+
+/* -i: the child's stderr, and its end. A request it ran ends in the
+ * journal (agent_end); what kept it from running is said here. */
+static int att_reap(att_state *a) {
+    char buf[512];
+    ssize_t got;
+    int status = 0;
+    pid_t done;
+    if (!a->child) {
+        return 0;
+    }
+    while ((got = read(a->child_err, buf, sizeof buf)) > 0) {
+        size_t n = (size_t)got;
+        if (n >= sizeof a->err) {
+            memcpy(a->err, buf + n - (sizeof a->err - 1), sizeof a->err - 1);
+            a->errlen = sizeof a->err - 1;
+        } else {
+            if (a->errlen + n >= sizeof a->err) {
+                size_t drop = a->errlen + n - (sizeof a->err - 1);
+                memmove(a->err, a->err + drop, a->errlen - drop);
+                a->errlen -= drop;
+            }
+            memcpy(a->err + a->errlen, buf, n);
+            a->errlen += n;
+        }
+    }
+    done = waitpid(a->child, &status, WNOHANG);
+    if (done != a->child) {
+        return 0;
+    }
+    close(a->child_err);
+    a->child = 0;
+    a->err[a->errlen] = '\0';
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        char *last, *end = a->err + a->errlen;
+        while (end > a->err && end[-1] == '\n') {
+            *--end = '\0';
+        }
+        last = strrchr(a->err, '\n');
+        last = last ? last + 1 : a->err;
+        if (strncmp(last, "pic: ", 5) == 0) {
+            last += 5;
+        }
+        if (strcmp(last, "cancelled") != 0) { /* a cancel shows as the request's end */
+            if (a->o->text) {
+                return att_note(a, "       (the request did not finish: %s)%s", *last ? last : "pic ask failed", NULL);
+            }
+            fprintf(stderr, "pic: attach: the request did not finish: %s\n", *last ? last : "pic ask failed");
+        }
+    }
+    return 0;
+}
+
 /* -i: one line of stdin to the inbox. "/abort" aborts; a JSON object is
  * sent as the RPC command it is; other text is a steer while a request
  * runs, a follow-up otherwise. */
@@ -309,16 +422,31 @@ static int att_send(att_state *a, const char *text) {
     if (!*text) {
         return 0;
     }
+    if (strcmp(text, "/abort") != 0 && text[0] != '{' && !a->child) {
+        long long running = 0;
+        if (sqlite3_prepare_v2(a->s.db, "SELECT EXISTS (SELECT 1 FROM pic_submission WHERE session_id = ? AND status = 'admitted')",
+                               -1, &q, NULL) != SQLITE_OK) {
+            return att_sql_fail(a);
+        }
+        sqlite3_bind_text(q, 1, a->sid, -1, SQLITE_STATIC);
+        running = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int64(q, 0) : 0;
+        sqlite3_finalize(q);
+        if (!running) {
+            return att_spawn(a, text);
+        }
+    }
+    /* A request this attach started counts as running before it is admitted. */
     if (sqlite3_prepare_v2(a->s.db,
                            "SELECT CASE WHEN ?2 = '/abort' THEN json_object('type', 'abort')"
                            " WHEN substr(?2, 1, 1) = '{' THEN ?2"
-                           " ELSE json_object('type', iif(EXISTS (SELECT 1 FROM pic_submission WHERE session_id = ?1"
+                           " ELSE json_object('type', iif(?3 OR EXISTS (SELECT 1 FROM pic_submission WHERE session_id = ?1"
                            " AND status = 'admitted'), 'steer', 'follow_up'), 'message', ?2) END",
                            -1, &q, NULL) != SQLITE_OK) {
         return att_sql_fail(a);
     }
     sqlite3_bind_text(q, 1, a->sid, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 2, text, -1, SQLITE_STATIC);
+    sqlite3_bind_int(q, 3, a->child != 0);
     if (sqlite3_step(q) == SQLITE_ROW) {
         line = strdup((const char *)sqlite3_column_text(q, 0));
     }
@@ -410,7 +538,7 @@ static int att_read(att_state *a) {
 /* -i at the end of input: messages still to settle. A follow-up sent while
  * nothing ran waits for a request that may be a day away; it is left. */
 static int att_waiting(const att_state *a) {
-    int n = 0;
+    int n = a->child != 0; /* and the request it started, to its end */
     for (int i = 0; i < a->nkeys; i++) {
         n += strcmp(a->kinds[i], "follow_up") != 0;
     }
@@ -463,6 +591,18 @@ static int att_start(att_state *a) {
     return 0;
 }
 
+/* Whether FD (-1: none) is readable within MS. select, not poll: macOS's
+ * poll never reports the end of a FIFO whose writer has gone. */
+static int att_wait(int fd, int ms) {
+    struct timeval tv = {0, ms * 1000};
+    fd_set r;
+    FD_ZERO(&r);
+    if (fd >= 0) {
+        FD_SET(fd, &r);
+    }
+    return select(fd >= 0 ? fd + 1 : 0, &r, NULL, NULL, &tv) > 0 && fd >= 0 && FD_ISSET(fd, &r);
+}
+
 int pic_attach_main(const pic_attach_options *o) {
     att_state a;
     long long seen = -2;
@@ -480,8 +620,15 @@ int pic_attach_main(const pic_attach_options *o) {
     }
     while (rc == 0) {
         long long v = att_data_version(&a);
-        struct pollfd p = {o->interactive && !a.in_eof ? STDIN_FILENO : -1, POLLIN, 0};
-        if (v != seen) {
+        int in = o->interactive && !a.in_eof ? STDIN_FILENO : -1;
+        if (a.child) {
+            pid_t was = a.child;
+            rc = att_reap(&a);
+            if (rc == 0 && was && !a.child) {
+                seen = -2; /* its last commits, then the exit check */
+            }
+        }
+        if (rc == 0 && v != seen) {
             seen = v;
             rc = att_sync(&a);
             if (rc == 0 && a.nkeys) {
@@ -496,7 +643,7 @@ int pic_attach_main(const pic_attach_options *o) {
         if (o->interactive ? a.in_eof && !att_waiting(&a) : !o->follow) {
             break;
         }
-        if (poll(&p, 1, 100) > 0 && p.revents) {
+        if (att_wait(in, 100)) {
             rc = att_read(&a);
             seen = -2; /* look at once: a sent message may settle quickly */
         }

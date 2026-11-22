@@ -24,7 +24,8 @@ Text the model is still streaming is not shown: a reply appears when it is compl
 
 `pic send steer TEXT` sends a steer to the conversation (`--session ID`, else the latest):
 delivered after the running tool calls finish, as a steer typed into that pic would be. `pic send
-follow_up TEXT` runs after the request ends, and `pic send abort` cancels it. A whole Pi RPC
+follow_up TEXT` runs after the request ends, and `pic send abort` cancels it, even if the pic
+running it dies before it has stopped. A whole Pi RPC
 command works too: `pic send '{"type":"steer","message":"look at the tests"}'`.
 
 `pic send` prints the message's state and its key, and returns as soon as the message is saved;
@@ -41,10 +42,20 @@ terminal, `pic ask`, `--mode json` or `--mode rpc`.
 
 ## Both at once: pic attach -i
 
-`pic attach -i` follows the conversation and sends each line you type: a steer while a request is
-running, a follow-up when none is. `/abort` aborts the running request. It says when each message
-is sent and when it is delivered. With its input closed it waits for what it sent to be delivered,
-then exits.
+`pic attach -i` follows the conversation and acts on each line you type:
+
+- While a request is running (started here or anywhere else), the line is a steer for it.
+- When nothing is running, the line starts a request, as `pic ask --session ID TEXT` would: its
+  reply and tool calls are shown as they are saved, and then `pic attach` goes back to following.
+  `--model` and `--thinking` given before `attach` apply to it. The request runs in a process of
+  its own, so a dropped connection does not stop it.
+- `/abort` cancels the running request, whichever process runs it.
+
+It says when each message is sent and delivered. With its input closed it waits for what it sent
+to be delivered and for a request it started to end, then exits.
+
+Starting a request here is you acting from another terminal, the same as typing `pic ask`; it is
+not one conversation waking another, which pic does not do.
 
 ## From a phone
 
@@ -62,6 +73,7 @@ Watch the run, type a line to steer it, and close the connection when done; the 
 
 ## What it cannot do yet
 
-- Start a request: a prompt to an idle conversation waits as a follow-up until a request runs.
+- Start a request with `pic send`: a follow-up to an idle conversation waits until a request runs
+  there (`pic attach -i` starts one).
 - Reach a conversation in another workspace, or on another machine without ssh.
 - Show text as it streams.

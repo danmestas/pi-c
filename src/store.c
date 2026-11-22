@@ -636,7 +636,10 @@ static int recover_abandoned(pic_store *s) {
                            " UNION SELECT u.session_id FROM pic_generation g JOIN pic_submission u ON u.id = g.submission_id"
                            " WHERE g.state = 'started'"
                            " UNION SELECT coalesce(session_id, '') FROM pic_hook_run WHERE state = 'started'"
-                           " UNION SELECT session_id FROM pic_restore WHERE state = 'started'",
+                           " UNION SELECT session_id FROM pic_restore WHERE state = 'started'"
+                           /* an inbox abort delivered, its cancel not journaled (loop.c) */
+                           " UNION SELECT u.session_id FROM pic_submission u JOIN pic_inbox i ON i.target = u.id"
+                           " AND i.state = 'delivered' WHERE u.status = 'admitted'",
                            -1, &q, NULL) != SQLITE_OK) {
         return st_fail(s, "sql: %s", sqlite3_errmsg(s->db));
     }

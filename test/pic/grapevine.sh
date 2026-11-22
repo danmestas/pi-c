@@ -258,6 +258,33 @@ grep -qF '(abort not delivered: nothing to abort' "$T/ai2" || fail "attach -i ab
 pic check > /dev/null || fail "attach -i: integrity"
 printf 'PASS: pic attach -i steers the running request from stdin\n'
 
+# pic attach -i on an idle conversation: a line starts a request (a pic ask
+# child takes the lease), its output is shown, and /abort cancels it.
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse"
+pic --model fake/m ask 'first' > /dev/null 2>&1 || fail "idle -i: setup"
+printf 'second\n' | pic --model fake/m attach -i --format text > "$T/idle" 2> "$T/idle.err" || fail "idle -i: $(cat "$T/idle.err")"
+grep -qF '(starting a request)' "$T/idle" && grep -qF 'you: second' "$T/idle" && grep -qF 'pic: Hello' "$T/idle" &&
+    grep -qF '(done)' "$T/idle" || fail "idle -i: $(cat "$T/idle")"
+[ "$(q "SELECT group_concat(status) FROM pic_submission")" = "answered,answered" ] || fail "idle -i: $(q 'SELECT status FROM pic_submission')"
+[ "$(q "SELECT count(*) FROM pic_session")" = 1 ] || fail "idle -i: another conversation"
+rm -f "$T/in" "$WS/started"
+mkfifo "$T/in"
+"$PIC" --db "$DB" --workspace "$WS" --model fake/m attach -i --format text < "$T/in" > "$T/ab" 2> "$T/ab.err" &
+apids=$!
+exec 4> "$T/in"
+printf 'hold on\n' >&4
+exists "$WS/started"
+printf '/abort\n' >&4
+await "$T/ab" '(request cancelled)'
+exec 4>&-
+wait "$apids" || fail "idle -i abort: attach exit: $(cat "$T/ab.err")"
+apids=
+grep -qF '(abort delivered)' "$T/ab" || fail "idle -i abort: $(cat "$T/ab")"
+[ "$(q "SELECT status || ' ' || error FROM pic_submission ORDER BY id DESC LIMIT 1")" = "failed cancelled" ] || fail "idle -i abort: status"
+touch "$WS/release"
+pic check > /dev/null || fail "idle -i: integrity"
+printf 'PASS: pic attach -i starts a request on an idle conversation, shows it, and /abort cancels it\n'
+
 if [ "$FAULTS" = 0 ]; then
     printf 'SKIP: the inbox fault points (release build)\n'
     exit 0
@@ -302,3 +329,20 @@ for at in 1 2; do
     pic check > /dev/null || fail "deliver crash $at: integrity"
 done
 printf 'PASS: a crash at either side of delivery delivers once\n'
+
+# An abort delivered, its owner dead before the cancel: the next pic to open
+# the journal cancels the request; nothing more is asked of the model.
+serve "sse:$S/bash_hold.sse" "sse:$S/text.sse"
+export PIC_CRASH_AT=before-cancel:1
+hold
+unset PIC_CRASH_AT
+pic send abort > /dev/null
+finish
+[ "$rc" = 77 ] || fail "abort crash: exit $rc: $(cat "$T/err$n")"
+touch "$WS/release"
+[ "$(q "SELECT state FROM pic_inbox")" = delivered ] || fail "abort crash: $(q 'SELECT state FROM pic_inbox')"
+pic check > /dev/null || fail "abort crash: integrity"
+[ "$(q "SELECT status || ' ' || error FROM pic_submission")" = "failed cancelled" ] || fail "abort crash: $(q 'SELECT status, error FROM pic_submission')"
+"$PIC" --db "$DB" --workspace "$WS" --model fake/m run > /dev/null 2>&1 || fail "abort crash: run after"
+[ ! -e "$LOG/2.req" ] || fail "abort crash: the request went on"
+printf 'PASS: an abort delivered before its owner died still cancels the request\n'

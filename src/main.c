@@ -1145,9 +1145,14 @@ static int send_message_command(const char *db, int argc, char **argv) {
 }
 
 /* pic attach [--session ID | -c] [--from SEQ] [--format json|text] [-i]
- * [--no-follow]. */
-static int attach_command(const char *db, int argc, char **argv) {
-    pic_attach_options o = {db, "latest", -1, 0, 0, 1};
+ * [--no-follow]. With -i, a line typed while nothing runs starts a request
+ * as pic ask --session would, with the --model and --thinking given here. */
+static const char *model_flag;
+static int attach_command(const char *argv0, const char *db, const char *workspace, const char *thinking, int argc,
+                          char **argv) {
+    char self[PATH_MAX];
+    pic_attach_options o = {db, "latest", -1, 0, 0, 1, self, workspace, model_flag, thinking};
+    self_path(argv0, self, sizeof self);
     for (int k = 0; k < argc; k++) {
         if (strcmp(argv[k], "-c") == 0 || strcmp(argv[k], "--continue") == 0) {
             o.session = "latest";
@@ -2228,6 +2233,7 @@ int main(int argc, char **argv) {
             workspace = argv[i + 1];
         } else if (strcmp(argv[i], "--model") == 0) {
             model = argv[i + 1];
+            model_flag = model;
         } else if (strcmp(argv[i], "--thinking") == 0) {
             if (pic_thinking_index(argv[i + 1]) < 0) {
                 char list[128];
@@ -2495,7 +2501,7 @@ int main(int argc, char **argv) {
         return send_message_command(db, argc - i - 1, argv + i + 1);
     }
     if (i < argc && strcmp(argv[i], "attach") == 0) {
-        return attach_command(db, argc - i - 1, argv + i + 1);
+        return attach_command(argv[0], db, workspace, thinking_opt, argc - i - 1, argv + i + 1);
     }
     if (i < argc && strcmp(argv[i], "hooks") == 0 && argc - i == 1) {
         return pic_hooks_list(workspace, stdout) == 0 ? 0 : 1;

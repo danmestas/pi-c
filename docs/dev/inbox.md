@@ -50,9 +50,13 @@ follow-up with no admitted request (and no just-answered one of this process) st
 do the rows behind it, keeping commit order.
 
 A crash before the delivery commits leaves the row pending for the conversation's next owner; after
-it, the queued message recovers as any does. Recovery has nothing new to do. One window is shared
-with Ctrl-C: a delivered abort whose owner dies before cancelling leaves the request to its next
-owner, which runs it on.
+it, the queued message recovers as any does. A delivered abort is itself the record of a cancel to
+make: until the loop journals the cancel, the row (`state` delivered, `target` the admitted
+request; only aborts have a target) stands for it, and if the owner dies first, recovery
+(`settle_session` in `src/loop.c`, reached through `recover_abandoned` at any open or through the
+next lease) cancels that request. Ctrl-C keeps its window: it is a signal, journaled only by the
+cancel itself, and recording it earlier would mean a write from every wait that notices it; a pic
+killed between Ctrl-C and its cancel leaves the request to run on.
 
 ## Retention
 
@@ -68,11 +72,14 @@ and no response or product; a `queued_id` names a `pic_queued` row of the same c
 ## Fault points
 
 `inbox_accept` and `inbox_deliver`, each reached twice per message: arrival 1 just before the
-commit, arrival 2 just after. `test/pic/grapevine.sh` crashes at all four.
+commit, arrival 2 just after. `before-cancel` (`src/loop.c`) is where the loop has seen an abort or
+Ctrl-C and not yet journaled the cancel. `test/pic/grapevine.sh` crashes at all five.
 
 ## pic attach
 
-`src/attach.c` (bundled) reads with the narrow open and writes only through `pic_inbox_accept`. Each
+`src/attach.c` (bundled) reads with the narrow open and writes only through `pic_inbox_accept`;
+with `-i` and nothing running it starts a request as a `pic ask --session` child in a session of
+its own (`setsid`), which opens the journal fully and takes the lease, and follows it like any. Each
 pass is one read transaction, run when `PRAGMA data_version` changes (polled every 100 ms), so a
 request's `agent_end` is never seen before its last entry. Events: `agent_start` at a request's
 first entry, `message_start` and `message_end` for user entries, `message_end` for replies,

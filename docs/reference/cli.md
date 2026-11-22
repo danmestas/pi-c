@@ -74,7 +74,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--wait` | | `send` | wait until the message is delivered, refused or expired, and print its response line |
 | `--from` | ENTRY | `attach` | show what came after this entry (0: the whole conversation; default: from the latest request) |
 | `--format` | json, text | `attach` | Pi's JSON events (the default), or short lines for a person |
-| `-i` | | `attach` | send each line of stdin to the conversation: a steer while it runs, else a follow-up |
+| `-i` | | `attach` | each line of stdin is a steer while a request runs, else starts one (as `ask --session`); `/abort` aborts |
 | `--no-follow` | | `attach` | print what is committed, then exit |
 | `--help`, `-h` | | | print the usage text below |
 
@@ -110,8 +110,8 @@ interface in a terminal.
 
 ### Another process's conversation
 
-See [remote control](../manual/remote-control.md). Neither command takes a conversation's lease or
-starts a request; both work beside the pic that runs it, the terminal included.
+See [remote control](../manual/remote-control.md). Neither command takes a conversation's lease;
+both work beside the pic that runs it, the terminal included.
 
 - `pic send [--session ID] [--key KEY] [--expires SECONDS] [--wait] steer|follow_up|abort [TEXT]`:
   a message for the conversation (default: the latest) from outside the process running it. `pic
@@ -122,7 +122,8 @@ starts a request; both work beside the pic that runs it, the terminal included.
 - `pic attach [--session ID | -c] [--from ENTRY] [--format json|text] [-i] [--no-follow]`: the
   conversation's events (Pi's JSON lines, with each entry's `seq`), rebuilt from the journal, then
   followed as they are committed. Text being streamed is not shown until its message is complete.
-  `-i` sends each line typed as a steer (a follow-up when nothing runs); `/abort` aborts.
+  `-i` sends each line typed as a steer while a request runs, and starts a request with it (a `pic
+  ask --session` child, which takes the lease) when none does; `/abort` aborts.
 
 ### Sessions and export
 
