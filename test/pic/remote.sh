@@ -473,3 +473,50 @@ EOS
 done
 "$PIC" --db "$DB" check > /dev/null || fail "crash: integrity"
 printf 'PASS: pic remote killed before or after a command'"'"'s commit: the phone'"'"'s retry makes it one row\n'
+
+# Unpaired from the phone: its row goes, and its channel at the relay.
+script "$T/ph4" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+send {"type":"unpair"}
+sleep 3000
+EOS
+gone $PR
+[ "$rc" = 4 ] || fail "unpair from the phone: exit $rc: $(cat "$T/ph4.run")"
+[ "$(uq "SELECT count(*) FROM picu_remote_device")" = 1 ] || fail "unpair from the phone: rows"
+state | grep -qF 'channels 1 ' || fail "unpair from the phone: relay channels: $(state)"
+printf 'PASS: a phone that forgets this computer is unpaired, its channel deleted\n'
+
+# Unpaired at the terminal, no passphrase asked: the running pic remote tells the phone, ends its
+# session and deletes its channel; the phone cannot come back.
+script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+mark go-unpair
+expect {"type":"unpaired"}
+sleep 3000
+EOS
+i=0; until [ -e "$T/ph1/go-unpair" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "unpair: $(cat "$T/ph1.run")"; sleep 0.05; done
+env -u PIC_TEST_PASSPHRASE "$PIC" remote unpair "$(printf %.8s "$DEV1")" < /dev/null > "$T/unpair.out" 2> "$T/unpair.err" ||
+    fail "unpair: $(cat "$T/unpair.err")"
+gone $PR
+[ "$rc" = 4 ] || fail "unpair: phone exit $rc: $(cat "$T/ph1.run")"
+await "$RO" 'Phone One was unpaired'
+[ "$(uq "SELECT count(*) FROM picu_remote_device")" = 0 ] || fail "unpair: rows"
+state | grep -qF 'channels 0 ' || fail "unpair: relay channels: $(state)"
+script "$T/ph1" <<EOS
+nosession 3000
+EOS
+gone $PR
+[ "$rc" = 4 ] || fail "unpair: the phone came back: exit $rc: $(cat "$T/ph1.run")"
+printf 'PASS: unpaired at the terminal: the phone is told, its session and channel end, it cannot return\n'
+
+# SIGTERM: pic remote says it stopped and exits 0, and nothing is left to clean up.
+kill "$RP"
+gone "$RP"
+[ "$rc" = 0 ] || fail "stop: exit $rc"
+grep -qF 'pic remote: stopped' "$RO" || fail "stop: $(cat "$RO")"
+"$PIC" remote reset > "$T/reset.out" 2> "$T/reset.err" || fail "reset: $(cat "$T/reset.err")"
+[ "$(uq "SELECT count(*) FROM picu_remote_key")" = 0 ] || fail "reset: keys"
+state | grep -qF 'mailboxes 0 ' || fail "reset: relay: $(state)"
+printf 'PASS: pic remote stops on SIGTERM; reset deletes the keys and the mailbox\n'
