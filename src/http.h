@@ -20,6 +20,7 @@ typedef struct {
     char content_type[128];  /* Content-Type, if any */
     char etag[128];          /* ETag, if any */
     char last_modified[64];  /* Last-Modified, if any */
+    char peer[8];            /* Pic-Peer, if any (remote control's relay) */
     pic_http_body_fn on_body;
     void *ctx;
     char line[8192];

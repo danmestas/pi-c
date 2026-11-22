@@ -2,11 +2,13 @@
  * protocol on pic's own Noise module, over the relay's HTTP API, as the phone page does it.
  *
  * Usage:
- *   fake_phone DIR pair URL NAME [wrong-psk]
+ *   fake_phone DIR pair URL NAME [wrong-psk | late MS]
  *       pairs with the offer at URL (the QR code's address): prints "code NNN NNN" once the
  *       handshake is done, sends pair_ready, then "paired" (exit 0) or "refused" (exit 3); an
  *       expired offer prints "expired" (exit 5), one whose channel is gone "gone" (exit 4), and no
  *       answer in 5 s "no answer" (exit 6). wrong-psk sends a first message under another secret.
+ *       late MS stops reading its down lane once pair_ready is sent (the test relay's cut ends the
+ *       stream), prints "away", and reads again MS later, with its Last-Event-ID.
  *       The pairing is kept in DIR/pairing.
  *   fake_phone DIR run < SCRIPT
  *       opens a session with the paired computer and runs SCRIPT, one command a line:
@@ -46,6 +48,7 @@ typedef struct {
 
 static pairing P;
 static int pfd[2];
+static volatile int away; /* the reader stays off the lane while set */
 static char stream_url[1024], stream_auth[128];
 
 static long long mono_ms(void) {
@@ -159,6 +162,10 @@ static void *reader(void *arg) {
         (void)pic_http_get(net, stream_url, h, last[0] ? 2 : 1, &r, 60, 900, err, sizeof err);
         (void)snprintf(last, sizeof last, "%s", p.last_id);
         pic_sse_free(&p);
+        while (away) {
+            struct timespec ts = {0, 20000000L};
+            (void)nanosleep(&ts, NULL);
+        }
         if (r.status == 404 || r.status == 401) {
             unsigned char head[3] = {'G', 0, 0};
             (void)!write(pfd[1], head, 3);
@@ -243,7 +250,20 @@ static void start_reader(const unsigned char ch[16], const char *auth) {
 
 /* ---- pairing ------------------------------------------------------------------------- */
 
-static int pair(const char *dir, const char *url, const char *name, int wrong) {
+/* The test relay's control: POST /_test/ACTION. */
+static void relay_test(const char *action) {
+    char url[1024], err[256];
+    pic_net *net = pic_net_new(err, sizeof err);
+    pic_http_resp r;
+    (void)snprintf(url, sizeof url, "%s/_test/%s", P.base, action);
+    pic_http_resp_init(&r, NULL, NULL);
+    if (!net || pic_http_post(net, url, NULL, 0, "", 0, &r, 5, 10, err, sizeof err) != 0 || r.status != 204) {
+        die("the test relay's control");
+    }
+    pic_net_free(net);
+}
+
+static int pair(const char *dir, const char *url, const char *name, int wrong, int late) {
     const char *frag = strstr(url, "/#p1.");
     unsigned char offer[200], ps[32], psk[32], ptok[32], pchan[16], prologue[41], sid[8], m[1024], rec[PIC_NOISE_RECORD_CAP];
     unsigned char out[PIC_NOISE_CHUNK];
@@ -330,6 +350,17 @@ static int pair(const char *dir, const char *url, const char *name, int wrong) {
             (void)fflush(stdout);
             rn = pic_noise_record(&t, 1, "{\"type\":\"pair_ready\"}", 21, rec);
             (void)post_record(pc, pt, rec, rn);
+            if (late) {
+                away = 1;
+                relay_test("cut");
+                puts("away");
+                (void)fflush(stdout);
+                {
+                    struct timespec ts = {late / 1000, (late % 1000) * 1000000L};
+                    (void)nanosleep(&ts, NULL);
+                }
+                away = 0;
+            }
             break;
         }
     }
@@ -656,11 +687,12 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc >= 5 && strcmp(argv[2], "pair") == 0) {
-        return pair(argv[1], argv[3], argv[4], argc > 5 && strcmp(argv[5], "wrong-psk") == 0);
+        return pair(argv[1], argv[3], argv[4], argc > 5 && strcmp(argv[5], "wrong-psk") == 0,
+                    argc > 6 && strcmp(argv[5], "late") == 0 ? atoi(argv[6]) : 0);
     }
     if (argc == 3 && strcmp(argv[2], "run") == 0) {
         return run(argv[1]);
     }
-    fputs("usage: fake_phone DIR pair URL NAME [wrong-psk] | fake_phone DIR run < SCRIPT\n", stderr);
+    fputs("usage: fake_phone DIR pair URL NAME [wrong-psk | late MS] | fake_phone DIR run < SCRIPT\n", stderr);
     return 2;
 }

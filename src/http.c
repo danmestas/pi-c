@@ -120,6 +120,8 @@ static int parse_header(pic_http_resp *r, const char *l, size_t n) {
         copy_value(r->etag, sizeof r->etag, v, vn);
     } else if (IS("last-modified")) {
         copy_value(r->last_modified, sizeof r->last_modified, v, vn);
+    } else if (IS("pic-peer")) {
+        copy_value(r->peer, sizeof r->peer, v, vn);
     }
 #undef IS
     return 0;

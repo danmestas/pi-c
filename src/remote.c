@@ -31,6 +31,8 @@
 
 #define RMT_PAIR_TTL 600          /* an offer's lifetime, seconds */
 #define RMT_PAIR_FAILS 5          /* first messages that fail to verify before an offer ends */
+#define RMT_LAST_WORD_MS 30000LL  /* how long paired (or a refusal) waits for the phone to read it */
+#define RMT_NO_PEER_MS 2000LL     /* the wait when the relay does not say whether it reads */
 #define RMT_UNCONFIRMED_MS 30000LL
 #define RMT_SILENT_MS 600000LL    /* a session silent this long is dropped */
 #define RMT_REKEY_MS 86400000LL   /* a session older than this is asked to start again */
@@ -376,6 +378,7 @@ typedef struct {
     char owner[64];   /* b64u(owner token) */
     char mbx[32];     /* b64u(mailbox id) */
     pic_net *net;
+    int peer;         /* the last POST's Pic-Peer: 1, 0, or -1 when it had none */
 } rmt_relay;
 
 static void rmt_relay_init(rmt_relay *r, const rmt_keys *k) {
@@ -456,6 +459,7 @@ static int rmt_call(rmt_relay *r, const char *method, const char *path, const ch
     pic_http_resp_init(&hr, rmt_collect, &b);
     rc = pic_http_request(r->net, method, url, hdrs, nh, body, n, &hr, 15, 30, err, cap);
     pic_cred_wipe(ah, sizeof ah);
+    r->peer = hr.peer[0] == '1' ? 1 : hr.peer[0] == '0' ? 0 : -1;
     if (rc != 0) {
         free(b.buf);
         return -1;
@@ -517,7 +521,7 @@ static void rmt_delete_channel(rmt_relay *r, const unsigned char ch[16]) {
 /* ---- the stream thread (section 3) --------------------------------------------------- */
 
 /* What the thread writes to the loop's pipe: a kind, the channel, a length, then the record. */
-enum { RMT_EV_FRAME = 'F', RMT_EV_GONE = 'G', RMT_EV_REPLACED = 'R', RMT_EV_REFUSED = 'X' };
+enum { RMT_EV_FRAME = 'F', RMT_EV_GONE = 'G', RMT_EV_REPLACED = 'R', RMT_EV_REFUSED = 'X', RMT_EV_PEER = 'P' };
 
 typedef struct {
     char url[1024];
@@ -564,6 +568,15 @@ static int rmt_on_event(void *ctx, const char *event, const char *data, size_t l
     } else if (strcmp(event, "replaced") == 0) {
         rmt_stream_put(s, RMT_EV_REPLACED, s->channel, NULL, 0);
         return 1;
+    } else if (strcmp(event, "peer") == 0) { /* "1" or "0"; "C.1" or "C.0" on the mailbox stream */
+        unsigned char ch[16], on;
+        const char *dot = s->mailbox ? memchr(data, '.', len) : NULL;
+        memcpy(ch, s->channel, 16);
+        if (s->mailbox && (!dot || pic_b64u_dec(data, (size_t)(dot - data), ch, 16) != 16)) {
+            return 0;
+        }
+        on = (unsigned char)(dot ? dot + 1 < data + len && dot[1] == '1' : len && data[0] == '1');
+        rmt_stream_put(s, RMT_EV_PEER, ch, &on, 1);
     }
     return 0;
 }
@@ -2148,6 +2161,64 @@ static void rmt_say(int pipe_mode, const char *type, const char *k1, const char 
     }
 }
 
+/* The last word (paired, or a refusal) is posted, and the pairing channel is deleted only once the
+ * phone has it: deleting the channel drops what the relay holds, so a phone that was reconnecting
+ * when the word was posted would lose it. A post answered Pic-Peer: 1 went to a phone reading the
+ * lane; after Pic-Peer: 0 it waits for the relay's peer event that the phone is back (the relay
+ * sends it what it holds as it reconnects), at most RMT_LAST_WORD_MS; with no Pic-Peer at all,
+ * RMT_NO_PEER_MS. */
+static void rmt_pair_last_word(rmt_relay *r, rmt_lane *lane, int fd, int said) {
+    long long until = rmt_mono_ms() + RMT_LAST_WORD_MS;
+    int reading = -1, posted = 0;
+    if (!said) {
+        return; /* nothing to say: no handshake was made */
+    }
+    if (!lane->qlen) { /* posted already: the post's answer says whether the phone read it */
+        posted = 1;
+        reading = r->peer;
+        if (reading < 0) {
+            until = rmt_mono_ms() + RMT_NO_PEER_MS;
+        }
+    }
+    while (rmt_mono_ms() < until) {
+        struct timeval tv = {0, 100000};
+        fd_set rs;
+        if (lane->qlen) {
+            lane->retry_ms = 0;
+            (void)rmt_lane_flush(r, lane);
+            if (!lane->qlen) {
+                posted = 1;
+                reading = r->peer;
+
+                if (reading < 0) {
+                    until = rmt_mono_ms() + RMT_NO_PEER_MS;
+                }
+            }
+        }
+        if (posted && reading == 1) {
+            return;
+        }
+        FD_ZERO(&rs);
+        FD_SET(fd, &rs);
+        if (select(fd + 1, &rs, NULL, NULL, &tv) > 0) {
+            int kind, got;
+            unsigned char ch[16], rec[PIC_NOISE_RECORD_CAP];
+            size_t n;
+            while ((got = rmt_pipe_read(fd, &kind, ch, rec, &n)) == 1) {
+                if (kind == RMT_EV_PEER && n == 1 && posted && rec[0] == 1) {
+                    return; /* the phone is back, and has been sent what the relay held */
+                }
+                if (kind == RMT_EV_GONE || kind == RMT_EV_REFUSED) {
+                    return;
+                }
+            }
+            if (got < 0) {
+                return;
+            }
+        }
+    }
+}
+
 static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
     rmt_keys k;
     rmt_relay r;
@@ -2158,7 +2229,7 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
     char vapid_b64[100];
     unsigned char dev_id[16];
     long long expires, mono_end;
-    int pfd[2], fails = 0, stage = 0, rc = 1;
+    int pfd[2], fails = 0, stage = 0, rc = 1, ttl, said = 0;
     pic_noise_hs hs;
     pic_noise_transport t;
     rmt_device d;
@@ -2172,6 +2243,14 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
         rmt_say(pipe_mode, "error", "message", err, NULL, NULL);
         fprintf(stderr, "pic remote: %s\n", err);
         return 1;
+    }
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = rmt_on_signal; /* /rc closed, or Ctrl-C: the offer ends with a refusal */
+        sigemptyset(&sa.sa_mask);
+        (void)sigaction(SIGINT, &sa, NULL);
+        (void)sigaction(SIGTERM, &sa, NULL);
     }
     (void)signal(SIGPIPE, SIG_IGN);
     rmt_relay_init(&r, &k);
@@ -2191,8 +2270,14 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
         fprintf(stderr, "pic remote: %s\n", err);
         return 1;
     }
-    expires = rmt_wall_ms() / 1000 + RMT_PAIR_TTL;
-    mono_end = rmt_mono_ms() + 1000LL * RMT_PAIR_TTL;
+    ttl = RMT_PAIR_TTL;
+#ifdef PIC_FAULTS
+    if (getenv("PIC_TEST_PAIR_TTL")) { /* the tests' seam: an offer that ends in seconds */
+        ttl = atoi(getenv("PIC_TEST_PAIR_TTL"));
+    }
+#endif
+    expires = rmt_wall_ms() / 1000 + ttl;
+    mono_end = rmt_mono_ms() + 1000LL * ttl;
     pic_noise_offer(k.mailbox, k.stat.pub, ps, (uint64_t)expires, offer);
     pic_b64u_enc(offer, sizeof offer, b64);
     (void)snprintf(url, sizeof url, "%s/#p1.%s", r.base, b64);
@@ -2227,7 +2312,7 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
     }
     rmt_prologue(k.mailbox, P, prologue);
     pic_b64u_enc(k.vapid.pub, sizeof k.vapid.pub, vapid_b64);
-    while (rc == 1 && stage < 3) {
+    while (rc == 1 && stage < 3 && !rmt_stop) {
         struct timeval tv = {0, 100000};
         fd_set rs;
         int maxfd = pfd[0];
@@ -2261,6 +2346,7 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
                         unsigned char rec[PIC_NOISE_RECORD_CAP];
                         size_t rn = pic_noise_record(&t, 1, "{\"type\":\"paired\"}", 17, rec);
                         (void)rmt_lane_add(&lane, rec, rn);
+                        said = 1;
                         (void)rmt_lane_flush(&r, &lane);
                     }
                     rmt_say(pipe_mode, "paired", "name", name, NULL, NULL);
@@ -2273,6 +2359,7 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
                     static const char refused[] = "{\"type\":\"error\",\"payload\":{\"code\":\"pair_refused\"}}";
                     size_t rn = pic_noise_record(&t, 1, refused, sizeof refused - 1, rec);
                     (void)rmt_lane_add(&lane, rec, rn);
+                    said = 1;
                     (void)rmt_lane_flush(&r, &lane);
                     rmt_say(pipe_mode, "refused", NULL, NULL, NULL, NULL);
                     if (!pipe_mode) {
@@ -2290,6 +2377,9 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
                 got = rmt_pipe_read(pfd[0], &kind, ch, rec, &n);
                 if (got <= 0) {
                     break;
+                }
+                if (kind == RMT_EV_PEER) {
+                    continue;
                 }
                 if (kind != RMT_EV_FRAME) {
                     rmt_say(pipe_mode, "error", "message", "the relay ended the pairing offer", NULL, NULL);
@@ -2389,21 +2479,18 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
         }
         (void)rmt_lane_flush(&r, &lane);
     }
+    if (rmt_stop && stage < 3) {
+        rmt_say(pipe_mode, "cancelled", NULL, NULL, NULL, NULL);
+    }
     if (stage < 3 && stage >= 1) { /* expired or failed after a handshake: the phone hears no */
         unsigned char rec[PIC_NOISE_RECORD_CAP];
         static const char refused[] = "{\"type\":\"error\",\"payload\":{\"code\":\"pair_refused\"}}";
         size_t rn = pic_noise_record(&t, 1, refused, sizeof refused - 1, rec);
         (void)rmt_lane_add(&lane, rec, rn);
+        said = 1;
         (void)rmt_lane_flush(&r, &lane);
     }
-    for (int i = 0; i < 20 && lane.qlen; i++) { /* the last word, before the channel goes */
-        struct timespec ts = {0, 100000000L};
-        lane.retry_ms = 0;
-        (void)rmt_lane_flush(&r, &lane);
-        if (lane.qlen) {
-            (void)nanosleep(&ts, NULL);
-        }
-    }
+    rmt_pair_last_word(&r, &lane, pfd[0], said);
     rmt_delete_channel(&r, P);
     pic_cred_wipe(psk, sizeof psk);
     free(msg.buf);

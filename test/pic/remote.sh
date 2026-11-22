@@ -127,3 +127,71 @@ state | grep -qF 'channels 1 ' || fail "pair: relay channels: $(state)"
 grep -qF 'Phone One' "$T/devices.out" || fail "devices: $(cat "$T/devices.out")"
 grep -qF 'not running' "$T/devices.out" || fail "devices: running: $(cat "$T/devices.out")"
 printf 'PASS: pairing: matching codes, a yes, one sealed row, the pairing channel deleted\n'
+
+# The same address again: the offer was spent, its channel deleted; the phone hears it is gone.
+phone_pair "$T/ph1b" "Phone Again"
+gone $PH
+[ "$rc" = 4 ] || fail "reused: phone exit $rc: $(cat "$T/ph1b.out")"
+[ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ] || fail "reused: rows"
+printf 'PASS: a used pairing address is refused by the relay\n'
+
+# A no at the terminal: the phone hears pair_refused and nothing is written.
+offer
+phone_pair "$T/ph2" "Phone No"
+await "$PO" '"type":"code"'
+echo n >&3
+gone $PH
+[ "$rc" = 3 ] || fail "no: phone exit $rc: $(cat "$T/ph2.out")"
+gone $PP
+exec 3>&-
+[ "$rc" != 0 ] || fail "no: pic exit 0"
+grep -qF '"type":"refused"' "$PO" || fail "no: $(cat "$PO")"
+[ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ] || fail "no: rows"
+state | grep -qF 'channels 1 ' || fail "no: relay channels: $(state)"
+printf 'PASS: a no at the terminal: the phone is refused, nothing is written\n'
+
+# The wrong secret: a first message that does not verify is ignored (the phone hears nothing), and
+# five end the offer.
+offer
+for k in 1 2 3 4 5; do phone_pair "$T/bad$k" "Bad $k" wrong-psk; done
+await "$PO" 'too many pairing attempts failed'
+gone $PP
+exec 3>&-
+[ "$rc" != 0 ] || fail "wrong psk: pic exit 0"
+grep -qF '"type":"code"' "$PO" && fail "wrong psk: a code was shown"
+[ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ] || fail "wrong psk: rows"
+for k in 1 2 3 4 5; do grep -qF 'paired' "$T/bad$k.out" && fail "wrong psk: phone $k paired"; done
+printf 'PASS: a first message under the wrong secret is ignored; five end the offer\n'
+
+# An offer that expires: a phone past its time refuses it itself; one that got as far as the code
+# hears pair_refused when it ends, and the channel goes.
+PIC_TEST_PAIR_TTL=3 offer
+phone_pair "$T/ph3" "Phone Slow"
+await "$PO" '"type":"code"'
+gone $PH
+[ "$rc" = 3 ] || fail "expired: phone exit $rc: $(cat "$T/ph3.out")"
+gone $PP
+exec 3>&-
+grep -qF '"type":"expired"' "$PO" || fail "expired: $(cat "$PO")"
+sleep 1
+phone_pair "$T/ph3b" "Phone Late"
+gone $PH
+[ "$rc" = 5 ] || fail "expired: late phone exit $rc: $(cat "$T/ph3b.out")"
+state | grep -qF 'channels 1 ' || fail "expired: relay channels: $(state)"
+[ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ] || fail "expired: rows"
+printf 'PASS: an expired offer: refused to a phone mid-pairing, and by a phone that comes late\n'
+
+# The phone is reconnecting when paired is posted (the relay says Pic-Peer: 0): the pairing channel
+# stays until the phone reads again, so paired is not lost with it.
+offer
+phone_pair "$T/ph4" "Phone Away" "late 2500"
+await "$T/ph4.out" away
+echo y >&3
+gone $PH
+[ "$rc" = 0 ] || fail "away: phone exit $rc: $(cat "$T/ph4.out")"
+gone $PP
+exec 3>&-
+[ "$rc" = 0 ] || fail "away: pic exit $rc"
+[ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 2 ] || fail "away: rows"
+state | grep -qF 'channels 2 ' || fail "away: relay channels: $(state)"
+printf 'PASS: paired reaches a phone that was reconnecting; the pairing channel goes after\n'
