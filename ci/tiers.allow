@@ -4,8 +4,7 @@
 # Each line must still excuse something, and the line count never exceeds "# allowance:" in
 # ci/tiers.tsv. A seam that lands deletes its lines and lowers the number.
 include src/pic.h src/models.h pic.h carries pic_model in the store's request types; split a component-facing header when the first seam is cut
-include src/loop.c src/compact.h loop.c triggers compaction directly; leaves with the context-policy seam
-include src/loop.c src/models.h loop.c prices replies and reads thinking levels from the registry; leaves with the context-policy seam and catalog rows
+include src/loop.c src/models.h loop.c prices replies and reads thinking levels from the registry; leaves with catalog rows
 include src/rpc.c src/catalog.h rpc.c answers model commands by calling the catalog; moves to the command registry
 include src/rpc.c src/compact.h rpc.c answers compaction commands by calling compact.c; moves to the command registry
 include src/rpc.c src/prompts.h rpc.c answers template commands by calling prompts.c; moves to the command registry

@@ -137,3 +137,96 @@ if [ "$FAULTS" = yes ]; then
     done
     printf 'PASS: a crash at each compaction commit point recovers to one compaction\n'
 fi
+
+# ---- lapse compaction without a summary (lapseMode trim, the default) ------
+# A conversation idle past the cache's lifetime (the floor at 0: the fake
+# server reports few tokens) keeps its newest 20000 tokens
+# and drops the rest with no summary request; the cut never parts a tool call
+# from its result, and SessionStart fires with source compact after it.
+kill "$spid" 2>/dev/null || :
+spid=
+DB="$T/trim.sqlite"
+rm -rf "$T/log" "$T/port"
+mkdir "$T/log"
+awk 'BEGIN { for (i = 0; i < 600; i++) printf "%079d\n", i }' > "$WS/big.txt" # 48000 characters
+sed -e 's/"name":"write"/"name":"read"/' \
+    -e 's/"partial_json":"{\\"path\\": \\"notes.txt\\", "/"partial_json":"{\\"path\\": \\"big.txt\\"}"/' \
+    -e 's/"partial_json":"\\"content\\": \\"hi\\"}"/"partial_json":""/' "$STREAMS/tool_use.sse" > "$T/read.sse"
+grep -q '"name":"read"' "$T/read.sse" && grep -q 'big.txt' "$T/read.sse" || fail "trim: read fixture"
+# 1 reply to A, 2 the read, 3 reply after it, 4 reply to C, 5 reply after the lapse.
+"$SERVER" "$T/port" "$T/log" 120 "$text" "sse:$T/read.sse" "$text" "$text" "$text" &
+spid=$!
+i=0
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "trim: server did not start"; sleep 0.05; done
+URL="http://127.0.0.1:$(cat "$T/port")/v1/messages"
+mkdir -p "$HOME/.pic"
+cat > "$T/ss.sh" <<'HOOK'
+input=$(cat)
+printf '%s\n' "$input" >> "$1/ss.log"
+case "$input" in *'"source":"compact"'*) echo brief-after-compact ;; *) echo startup-note ;; esac
+HOOK
+printf '{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "sh %s/ss.sh %s"}]}]}}\n' "$T" "$T" > "$HOME/.pic/hooks.json"
+trun() {
+    PIC_LAPSE_HOLDOUT=0 "$PIC" --db "$DB" --workspace "$WS" --lapse-floor 0 run --model anthropic/m --api-url "$URL" \
+        2>> "$T/stderr" || fail "trim run: $(tail -2 "$T/stderr")"
+}
+"$PIC" --db "$DB" --workspace "$WS" submit t1 "$(big A)" > /dev/null
+trun
+ts=$("$PIC" --db "$DB" sessions | awk 'NR == 1 {print $1}')
+"$PIC" --db "$DB" --workspace "$WS" submit t2 'read big.txt' --session "$ts" > /dev/null
+trun
+"$PIC" --db "$DB" --workspace "$WS" submit t3 "$(big C)" --session "$ts" > /dev/null
+trun
+[ "$(ls "$T/log" | grep -c '\.req$')" = 4 ] || fail "trim: requests before the lapse: $(ls "$T/log")"
+sqlite3 "$DB" "UPDATE pic_entry SET created_ms = created_ms - 400000"
+"$PIC" --db "$DB" --workspace "$WS" submit t4 'go on' --session "$ts" > /dev/null
+trun
+[ "$(ls "$T/log" | grep -c '\.req$')" = 5 ] || fail "trim: a summary request was made: $(ls "$T/log")"
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_generation WHERE purpose = 'compaction' AND reason = 'lapse' AND state = 'done' AND usage IS NULL")" = 1 ] ||
+    fail "trim: $("$PIC" --db "$DB" dump | grep '^generation')"
+[ "$(sqlite3 "$DB" "SELECT json_extract(context, '\$.compact') || ',' || json_extract(context, '\$.arm') FROM pic_hook_run WHERE event = 'PreRequest'")" = trim,compact ] ||
+    fail "trim: the answer: $(sqlite3 "$DB" "SELECT reason, context FROM pic_hook_run WHERE event = 'PreRequest'")"
+# The cut: back from the tool result where 20000 tokens are reached to the start of its turn.
+kept=$(sqlite3 "$DB" "SELECT e.kind || ':' || substr(e.body, 1, 200) FROM pic_entry e WHERE e.seq = (SELECT first_kept_seq FROM pic_entry WHERE kind = 'compaction')")
+case "$kept" in user:*'read big.txt'*) ;; *) fail "trim: kept from $kept" ;; esac
+r5="$T/log/5.req"
+grep -q 'were dropped to keep the context small; no summary was made' "$r5" || fail "trim: the entry's text was not sent"
+grep -q 'AAAA' "$r5" && fail "trim: the oldest message was kept"
+grep -q 'CCCC' "$r5" || fail "trim: the newest messages were dropped"
+grep -q '"type":"tool_use","id":"toolu_01"' "$r5" && grep -q '"type":"tool_result","tool_use_id":"toolu_01"' "$r5" ||
+    fail "trim: the call and its result were parted"
+grep -q '00000000000000000000000000000000000000000000000000000000000000000000000000599' "$r5" || fail "trim: the tool result was cut"
+grep -q '"source":"compact"' "$T/ss.log" || fail "trim: SessionStart did not fire with source compact: $(cat "$T/ss.log")"
+grep -q 'SessionStart hook additional context: brief-after-compact' "$r5" || fail "trim: the brief did not reach the request"
+"$PIC" --db "$DB" check > /dev/null || fail "trim: integrity"
+rm -f "$HOME/.pic/hooks.json"
+printf 'PASS: a lapse keeps the newest 20000 tokens with no summary request; the brief arrives through SessionStart\n'
+
+# ---- inside one long task, the trim cuts at a reply ------------------------
+# One message, then three reads of 12000 tokens each: the start of that turn
+# is more than twice 20000 tokens back, so the cut is the reply nearest the
+# keep point and the message itself is dropped.
+kill "$spid" 2>/dev/null || :
+spid=
+DB="$T/trim-long.sqlite"
+rm -rf "$T/log" "$T/port"
+mkdir "$T/log"
+"$SERVER" "$T/port" "$T/log" 120 "sse:$T/read.sse" "sse:$T/read.sse" "sse:$T/read.sse" "$text" "$text" &
+spid=$!
+i=0
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "trim long: server did not start"; sleep 0.05; done
+URL="http://127.0.0.1:$(cat "$T/port")/v1/messages"
+"$PIC" --db "$DB" --workspace "$WS" submit l1 "$(big A)" > /dev/null
+trun
+ts=$("$PIC" --db "$DB" sessions | awk 'NR == 1 {print $1}')
+sqlite3 "$DB" "UPDATE pic_entry SET created_ms = created_ms - 400000"
+"$PIC" --db "$DB" --workspace "$WS" submit l2 'go on' --session "$ts" > /dev/null
+trun
+[ "$(ls "$T/log" | grep -c '\.req$')" = 5 ] || fail "trim long: requests: $(ls "$T/log")"
+kept=$(sqlite3 "$DB" "SELECT e.kind FROM pic_entry e WHERE e.seq = (SELECT first_kept_seq FROM pic_entry WHERE kind = 'compaction')")
+[ "$kept" = assistant ] || fail "trim long: kept from a $kept entry"
+grep -q 'AAAA' "$T/log/5.req" && fail "trim long: the long task's message was kept"
+[ "$(grep -o '"type":"tool_use"' "$T/log/5.req" | wc -l | tr -d ' ')" = "$(grep -o '"type":"tool_result"' "$T/log/5.req" | wc -l | tr -d ' ')" ] ||
+    fail "trim long: a call and its result were parted"
+"$PIC" --db "$DB" check > /dev/null || fail "trim long: integrity"
+printf 'PASS: inside one long task, a lapse trim cuts at a reply, never between a call and its result\n'

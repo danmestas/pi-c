@@ -27,12 +27,18 @@ a violation for each check in a temporary copy and requires the check to fail.
 | 2 | a core file includes a header whose tier is not core and `ci/tiers.allow` does not excuse it |
 | 3 | a `src/tui/` file includes a header outside `src/tui/` other than `pic.h`, `platform.h` and `input.h`, unexcused |
 | 4 | a core file names a vendor or model (`claude-`, `gpt-`, `gemini`, `deepseek`, `openrouter`, `anthropic`, `openai`, `sonnet`, `haiku`, `opus`, `grok`, `mistral`, `llama`, `qwen`), unexcused |
-| 5 | pending: `make pic-core` links core with the scripted provider alone and runs `crash.sh` and `shared.sh`; it needs seams that do not exist yet |
-| 6 | `ci/tiers.allow` has more lines than `# allowance:` in the header of `ci/tiers.tsv`, or a line excuses nothing |
+| 5 | the core `.c` files, as one unit, linked with the vendored libraries and an empty `main` alone, leave a symbol undefined that `ci/tiers.stubs` does not list, or a listed one is defined or unused |
+| 6 | `ci/tiers.allow` has more lines than `# allowance:` in the header of `ci/tiers.tsv`, or a line excuses nothing; `ci/tiers.stubs` has more than `# stubs:` |
 | 7 | the table below differs from `ci/tiers.tsv` |
 
 `ci/tiers.allow` lists today's leaks, one per line with a reason. It only shrinks: when a seam
 lands, delete its lines and lower `# allowance:`.
+
+`ci/tiers.stubs` lists the symbols core still takes from bundled files, found by linking: many are
+declared in `pic.h`, so no include shows them to check 2. It shrinks the same way, under
+`# stubs:`. Check 5 runs when `TIERS_CORE_LINK` names the vendored objects and libraries to link
+with; `make test-docs` sets it. It takes about half a second; the planted cases in `--selftest`
+take longer, since each compiles core again.
 
 ## Adding a file
 
@@ -54,7 +60,7 @@ Generated; do not edit between the markers.
 <!-- tiers:begin -->
 | Tier | Files |
 |---|---|
-| core | 43 |
+| core | 44 |
 | bundled | 31 |
 | client | 34 |
 | root | 1 |
@@ -71,8 +77,8 @@ Generated; do not edit between the markers.
 | `src/catalog.h` | data | - | vendor | catalog row interface |
 | `src/commands.c` | core | - | pi | the RPC command table |
 | `src/commands.h` | core | - | pi | RPC command table interface |
-| `src/compact.c` | bundled | context-policy | pi | Pi's compaction cut and prompts; called directly from loop.c until the seam exists |
-| `src/compact.h` | bundled | context-policy | pi | compaction interface |
+| `src/compact.c` | bundled | context-policy | pi | the context policy: when to compact (threshold, lapse and its holdout), the cut and the summary prompts |
+| `src/compact.h` | bundled | context-policy | pi | compaction interface; the composition root registers its policy |
 | `src/context.c` | bundled | prompt-assembly | taste | system prompt wording and the instruction-file convention |
 | `src/cred.c` | core | - | os | sealed credential storage and unlocking |
 | `src/cred.h` | core | - | os | credential store interface |
@@ -96,7 +102,7 @@ Generated; do not edit between the markers.
 | `src/import_pi.c` | bundled | - | pi | reads Pi sessions into conversations |
 | `src/input.c` | core | - | os | input and path helpers over the OS seam |
 | `src/input.h` | core | - | os | input helpers interface |
-| `src/loop.c` | core | - | durability | admission, effects, recovery, generations; still holds compaction triggers, pricing and error wording |
+| `src/loop.c` | core | - | durability | admission, effects, recovery, generations; runs the compaction it is told to; still holds pricing and error wording |
 | `src/main.c` | root | - | durability | composition root: the one place allowed to name everything |
 | `src/model_catalog.inc` | data | - | vendor | dated snapshot of the model catalog |
 | `src/models.c` | bundled | - | vendor | model registry, compat switches, thinking levels, cost formula |
@@ -110,6 +116,7 @@ Generated; do not edit between the markers.
 | `src/pic.h` | core | - | durability | the shared header: store, entries, generations; still includes models.h |
 | `src/platform.c` | core | - | os | the OS seam |
 | `src/platform.h` | core | - | os | OS seam interface |
+| `src/policy.h` | core | context-policy | durability | the context-policy seam: the question asked before a request and the plan core enforces |
 | `src/procs.c` | core | - | os | process supervision and process records |
 | `src/procs.h` | core | - | os | process supervision interface |
 | `src/prompts.c` | bundled | - | taste | prompt template discovery and expansion |

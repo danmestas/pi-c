@@ -17,6 +17,7 @@
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
 
 struct pic_provider;
+struct pic_context_policy;
 
 typedef struct pic_store {
     sqlite3 *db;
@@ -48,10 +49,10 @@ typedef struct pic_store {
     /* pic_run takes only requests of the conversation of the request in
      * running (pic run --session), not others left in the journal. */
     int session_only;
-    /* Lapse compaction: on, the idle seconds past which the prompt cache is
-     * cold (-1: the provider's cache lifetime), and the context floor. */
-    int lapse;
-    long lapse_seconds, lapse_floor;
+    /* The context-policy component (policy.h) that answers before each
+     * request whether to compact, and plans it; NULL: none, so pic never
+     * compacts on its own. */
+    const struct pic_context_policy *policy;
     char err[PIC_ERR_CAP];
 } pic_store;
 
