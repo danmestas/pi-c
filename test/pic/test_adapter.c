@@ -127,7 +127,7 @@ int main(void) {
     memset(&p, 0, sizeof p);
     expect(pic_provider_for_model(&p, &m, NULL, NULL, "/", err, sizeof err) != 0, "open without an adapter fails");
     expect(strstr(err, "no adapter") != NULL, "the error says there is no adapter");
-    expect(pic_cache_seconds(&m) == 300, "an API with no adapter caches as short");
+    expect(pic_cache_seconds(&m) == 3600, "long with no adapter to say otherwise is an hour");
 
     expect(pic_provider_register(&toy) == 0, "register");
     expect(pic_provider_adapter_for(PIC_API_GEMINI) == &toy, "found by API");

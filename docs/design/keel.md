@@ -117,13 +117,13 @@ An adapter declares its API, how to open a provider for a model (request buildin
 decoding stay behind `pic_provider`), how long a long-retention cache lives, its tool-call id rule
 and the content shapes its requests name. Core looks the adapter up by the model's API, asks it for
 the cache lifetime, and the transform layer's `pic_norm_id` and `pic_content` dispatch to its rule
-and shapes. What stays core is mechanism: the shared POST and its retries, the key's attachment,
-the cacheRetention setting with short (300 seconds) and none, the default id rule, Pi's own shapes,
-and the image budget. The Messages API's conversion to the neutral form moved into its adapter; the
-scripted provider now replies in the neutral form itself, so core runs with no adapter at all, and
-the version-3 migration keeps a frozen copy of the conversion it was written against. The
-allowance fell from 25 to 14 lines and the stubs from 20 to 16. [Provider
-adapters](../dev/providers.md) says how to add one.
+and shapes. What stays core is mechanism: the shared POST and its retries, the key's attachment, the
+cacheRetention setting with short (300 seconds), none, and an hour for long where the adapter does
+not say, the default id rule, Pi's own shapes, and the image budget. The Messages API's conversion
+to the neutral form moved into its adapter; the scripted provider now replies in the neutral form
+itself, so core runs with no adapter at all, and the version-3 migration keeps a frozen copy of the
+conversion it was written against. The allowance fell from 25 to 14 lines and the stubs from 20 to
+16. [Provider adapters](../dev/providers.md) says how to add one.
 
 Refusal classification did not move: its rows are keyed by provider, not by wire API (OpenRouter
 and OpenAI share an API and differ in what a 402 means), and they already reach core through the

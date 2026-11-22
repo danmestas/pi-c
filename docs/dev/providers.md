@@ -11,7 +11,7 @@ wire API is a bundled component, an adapter, that registers itself with core thr
 |---|---|
 | `api`, `name` | the `pic_api` it serves (`src/models.h`) and the wire name replies record, as `pic_api_name` gives it |
 | `open` | makes a `pic_provider` for a resolved model: `reply`, `summarize`, `count` (NULL when the API has no counter), `free` |
-| `cache_long_seconds` | how long a long-retention prompt cache lives for a model; NULL means 300 seconds |
+| `cache_long_seconds` | how long a long-retention prompt cache lives for a model; NULL means an hour |
 | `norm_id` | a foreign tool-call id as this API takes it; NULL is the default, `[A-Za-z0-9_-]` and at most 64 |
 | `shapes`, `nshapes` | the `pic_content_shape`s its request SQL names in `pic_content` |
 | `probe` | reserved for checking a key without spending a request; leave NULL |

@@ -524,11 +524,12 @@ long pic_cache_seconds(const pic_model *model) {
     if (r == PIC_CACHE_NONE) {
         return 0;
     }
-    if (r == PIC_CACHE_SHORT || !model || !model->compat.supports_long_cache) {
+    if (r == PIC_CACHE_SHORT || (model && !model->compat.supports_long_cache)) {
         return 300;
     }
-    a = pic_provider_adapter_for(model->api);
-    return a && a->cache_long_seconds ? a->cache_long_seconds(model) : 300;
+    /* long: an hour (the scripted provider's too), unless the adapter says otherwise */
+    a = model ? pic_provider_adapter_for(model->api) : NULL;
+    return a && a->cache_long_seconds ? a->cache_long_seconds(model) : 3600;
 }
 
 int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *thinking, const char *url,

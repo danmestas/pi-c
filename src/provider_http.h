@@ -96,7 +96,7 @@ typedef struct pic_provider_adapter {
     int (*open)(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
                 size_t errcap);
     /* Seconds a prompt cache written under long retention lives for M; NULL:
-     * 300, as short. Short is always 300 and none 0, decided in core. */
+     * an hour. Short is always 300 and none 0, decided in core. */
     long (*cache_long_seconds)(const pic_model *m);
     /* A foreign tool-call id as this API accepts it: BUF (CAP bytes) holds a
      * copy of ID, rewritten in place; PROVIDER is the target's. NULL: the

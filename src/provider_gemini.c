@@ -395,8 +395,14 @@ static int gemini_open(pic_provider *p, const pic_model *m, const char *url, con
     return st->net ? 0 : -1;
 }
 
-/* No long retention is asked for: a cache lives 300 seconds (cache_long_seconds
- * NULL). Tool-call ids take the default rule, and no images are sent. */
+/* No long retention is asked for: a cache lives 300 seconds whatever the
+ * setting. */
+static long gemini_cache_long(const pic_model *m) {
+    (void)m;
+    return 300;
+}
+
+/* Tool-call ids take the default rule, and no images are sent. */
 const pic_provider_adapter pic_gemini_adapter = {
-    PIC_API_GEMINI, "google-generative-ai", gemini_open, NULL, NULL, NULL, 0, NULL,
+    PIC_API_GEMINI, "google-generative-ai", gemini_open, gemini_cache_long, NULL, NULL, 0, NULL,
 };

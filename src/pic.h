@@ -155,8 +155,8 @@ typedef struct pic_provider {
 /* How long, in seconds, a prompt cache written for MODEL (NULL: any model,
  * the scripted provider) lives under cacheRetention: 300 for short; for long,
  * what the adapter registered for the model's API says its cache lives
- * (provider_http.h), staying 300 for a model without long retention; 0 for
- * none. */
+ * (provider_http.h), else an hour, staying 300 for a model without long
+ * retention; 0 for none. */
 long pic_cache_seconds(const pic_model *model);
 /* Scripted provider: turn N of a submission is line N+1 of the script. */
 int pic_provider_script(pic_provider *p, const char *script);
