@@ -9,14 +9,17 @@
 #
 # Checks: 1 every src file has a row and every row a file; 2 core includes only core headers;
 # 3 src/tui includes only tui headers and a short list; 4 no vendor or model name in core;
-# 6 tiers.allow never outgrows the count in tiers.tsv's header; 7 docs/dev/tiers.md is current.
-# Check 5 (core plus the scripted provider links alone) waits for seams; see docs/dev/tiers.md.
+# 5 the core files, as one unit, link with the vendored libraries alone, but for the symbols
+# ci/tiers.stubs lists; 6 tiers.allow and tiers.stubs never outgrow the counts in tiers.tsv's
+# header; 7 docs/dev/tiers.md is current. Check 5 runs when TIERS_CORE_LINK names the vendored
+# objects and libraries to link with (make test-docs sets it); CC is the compiler.
 set -eu
 SELF=$(cd "$(dirname -- "$0")" && pwd)/$(basename -- "$0")
 ROOT=${TIERS_ROOT:-$(cd "$(dirname -- "$0")/../.." && pwd)}
 cd "$ROOT"
 TSV=ci/tiers.tsv
 ALLOW=ci/tiers.allow
+STUBS=ci/tiers.stubs
 DOC=docs/dev/tiers.md
 TUI_OK="pic.h platform.h input.h"
 VENDORS='claude-|gpt-|gemini|deepseek|openrouter|anthropic|openai|sonnet|haiku|opus|grok|mistral|llama|qwen'
@@ -27,6 +30,7 @@ trap 'rm -rf -- "$T"' EXIT HUP INT TERM
 
 rows() { grep -v '^#' "$TSV" | grep -v '^path	' || true; }
 allow_lines() { grep -v '^[[:space:]]*#' "$ALLOW" | grep -v '^[[:space:]]*$' || true; }
+stub_lines() { grep -v '^[[:space:]]*#' "$STUBS" | grep -v '^[[:space:]]*$' || true; }
 tier_of() { rows | awk -F'\t' -v p="$1" '$1 == p { print $2 }'; }
 
 table() {
@@ -156,6 +160,51 @@ check() {
         printf 'tiers: note: %s has %s lines, fewer than the recorded %s; lower "# allowance:" in %s\n' "$ALLOW" "$n" "$max" "$TSV" >&2
     fi
 
+    # Check 5: core alone. The core .c files as one unit (tools/amalgamate.sh), linked with the
+    # vendored libraries and an empty main and nothing else; every symbol left undefined is
+    # one core takes from a bundled file, and must be a line of ci/tiers.stubs.
+    if [ -n "${TIERS_CORE_LINK:-}" ]; then
+        [ -f "$STUBS" ] || { err "check 5: $STUBS is missing"; return; }
+        rows | awk -F'\t' '$2 == "core" && $1 ~ /\.c$/ { print $1 }' > "$T/core.list"
+        sh tools/amalgamate.sh $(cat "$T/core.list") > "$T/core.c"
+        printf 'int main(void) { return 0; }\n' > "$T/main.c"
+        if ! ${CC:-cc} -std=c11 -O0 -w -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -D_GNU_SOURCE -Isrc -isystem vendor/libfossil \
+            -isystem vendor/zlib -DHAVE_LIBFOSSIL_CONFIG_H -isystem vendor/bearssl/inc -c -o "$T/core.o" "$T/core.c" \
+            > "$T/cc.out" 2>&1; then
+            err "check 5: the core files do not compile alone:"; sed 's/^/  /' "$T/cc.out" | head -20 >&2
+        else
+            ${CC:-cc} -c -o "$T/main.o" "$T/main.c"
+            # shellcheck disable=SC2086 # the list is words
+            # The list is relative to TIERS_LINK_ROOT (the real tree; the selftest runs in a copy), so a
+            # directory with spaces in its name never splits a path.
+            ( cd "${TIERS_LINK_ROOT:-$ROOT}" && ${CC:-cc} -o "$T/core" "$T/core.o" "$T/main.o" $TIERS_CORE_LINK ) > "$T/ld.out" 2>&1 || true
+            # Apple ld: "_sym", referenced from; GNU ld: undefined reference to `sym'; lld: undefined symbol: sym
+            sed -n -e 's/^[[:space:]]*"_\([A-Za-z0-9_]*\)", referenced from.*/\1/p' \
+                -e "s/.*undefined reference to \`\\([A-Za-z0-9_]*\\)'.*/\\1/p" \
+                -e 's/.*undefined symbol: \([A-Za-z0-9_]*\).*/\1/p' "$T/ld.out" | sort -u > "$T/needs"
+            if [ ! -s "$T/needs" ] && [ ! -x "$T/core" ]; then
+                err "check 5: the core files did not link, for no undefined symbol:"; sed 's/^/  /' "$T/ld.out" | head -20 >&2
+            fi
+            stub_lines | awk '{ print $1 }' | sort -u > "$T/stubs"
+            comm -23 "$T/needs" "$T/stubs" | while IFS= read -r sym; do
+                printf 'tiers: check 5: core needs %s, defined outside core; reach it through a seam\n' "$sym" >&2
+            done 2> "$T/c5"
+            comm -13 "$T/needs" "$T/stubs" | while IFS= read -r sym; do
+                printf 'tiers: check 5: %s: core no longer needs %s; delete the line\n' "$STUBS" "$sym" >&2
+            done 2>> "$T/c5"
+            [ ! -s "$T/c5" ] || { cat "$T/c5" >&2; failed=1; }
+        fi
+        n=$(stub_lines | wc -l | tr -d ' ')
+        max=$(sed -n 's/^# stubs: *\([0-9][0-9]*\).*/\1/p' "$TSV" | head -1)
+        if [ -z "$max" ]; then
+            err "check 6: $TSV's header has no '# stubs: N' line"
+        elif [ "$n" -gt "$max" ]; then
+            err "check 6: $STUBS has $n lines; $TSV records $max. The stubs only shrink"
+        elif [ "$n" -lt "$max" ]; then
+            printf 'tiers: note: %s has %s lines, fewer than the recorded %s; lower "# stubs:" in %s\n' "$STUBS" "$n" "$max" "$TSV" >&2
+        fi
+    fi
+
     # Check 7: docs/dev/tiers.md carries the generated table.
     awk '/<!-- tiers:begin -->/ { on = 1; next } /<!-- tiers:end -->/ { on = 0 } on' "$DOC" 2>/dev/null > "$T/doc.tab" || true
     table > "$T/gen.tab"
@@ -194,7 +243,10 @@ selftest() {
     fail=0
     base=$T/base
     mkdir -p "$base/docs/dev"
+    mkdir -p "$base/tools"
     cp -R src ci "$base/"
+    cp tools/amalgamate.sh "$base/tools/"
+    ln -s "$ROOT/vendor" "$base/vendor" # check 5 compiles against the real vendored headers
     cp "$DOC" "$base/docs/dev/"
     run() { TIERS_ROOT=$1 sh "$SELF" 2>&1; }
     out=$(run "$base") || { printf 'selftest: the clean copy fails:\n%s\n' "$out" >&2; exit 1; }
@@ -215,6 +267,13 @@ selftest() {
     plant core-includes-bundled "check 2" 'echo "#include \"compact.h\"" >> src/store.c'
     plant tui-reaches-core "check 3" 'echo "#include \"hooks.h\"" >> src/tui/editor.c'
     plant vendor-name-in-core "check 4" 'echo "/* claude-3 */" >> src/tree.c'
+    if [ -n "${TIERS_CORE_LINK:-}" ]; then
+        plant core-needs-bundled "check 5" 'printf "const char *pic_lapse_mode(void);\nconst char *pic_tiers_planted(void) { return pic_lapse_mode(); }\n" >> src/tree.c'
+        plant stale-stub "no longer needs" 'echo "pic_tiers_planted planted" >> ci/tiers.stubs && sed "s/^# stubs: \([0-9]*\)/# stubs: 99/" ci/tiers.tsv > t && mv t ci/tiers.tsv'
+        plant stubs-grow "check 6" 'sed "s/^# stubs: \([0-9]*\)/# stubs: 1/" ci/tiers.tsv > t && mv t ci/tiers.tsv'
+    else
+        printf 'skip check 5: TIERS_CORE_LINK is not set\n'
+    fi
     plant allowance-grows "check 6" 'echo "name src/tree.c claude- planted" >> ci/tiers.allow'
     plant stale-allowance "excuses nothing" 'echo "include src/tree.c src/models.h planted" >> ci/tiers.allow'
     plant stale-doc "check 7" 'sed "s/the conversation tree over entries/changed/" ci/tiers.tsv > t && mv t ci/tiers.tsv'
@@ -226,6 +285,7 @@ case "${1:-}" in
 --table) rows > /dev/null; table; exit 0 ;;
 --report) shift; report "$@"; exit 0 ;;
 --selftest) selftest; exit 0 ;;
-'') check; [ $failed = 0 ] && printf 'PASS: tiers (%s files, %s allowance lines)\n' "$(rows | wc -l | tr -d ' ')" "$(allow_lines | wc -l | tr -d ' ')"; exit $failed ;;
+'') check; [ $failed = 0 ] && printf 'PASS: tiers (%s files, %s allowance lines%s)\n' "$(rows | wc -l | tr -d ' ')" "$(allow_lines | wc -l | tr -d ' ')" \
+    "$([ -n "${TIERS_CORE_LINK:-}" ] && printf ', core links alone but for %s stubs' "$(stub_lines | wc -l | tr -d ' ')")"; exit $failed ;;
 *) printf 'usage: sh test/pic/tiers.sh [--selftest | --table | --report [CHECKIN]]\n' >&2; exit 2 ;;
 esac

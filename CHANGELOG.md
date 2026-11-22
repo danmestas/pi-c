@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-22
 
+- A conversation you come back to after the prompt cache has expired is now compacted without a summary request: pic keeps the newest 20000 tokens or so, drops the rest and lists the files it had read and changed, so the compaction itself is free; a SessionStart hook (such as ctx's brief) runs after it with source `compact`. Set `lapseMode` to `summary` for the previous behaviour; `pic usage --lapse` reports each mode separately.
 - pic takes Pi's session flags: `-r`/`--resume` opens the conversation picker in the terminal, `--session-id ID` joins or creates the conversation with that ID, `--no-session` runs against a journal thrown away at exit, and `--mode json` and `--mode text` work as in Pi. The system prompt now tells the model it can run `pic help` to read pic's documentation.
 
 ## 2026-11-21

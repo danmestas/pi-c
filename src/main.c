@@ -59,27 +59,27 @@ static char main_hook_owner[96];
  * process admits, and lapse compaction (--trial, --max-requests, --lapse,
  * --lapse-seconds, --lapse-floor; else PIC_TRIAL, PIC_MAX_REQUESTS,
  * PIC_LAPSE, PIC_LAPSE_SECONDS, PIC_LAPSE_FLOOR; else the settings
- * lapseCompaction, lapseSeconds, lapseFloorTokens). Lapse compaction is on
- * by default above 100000 tokens; PIC_LAPSE_HOLDOUT or lapseHoldout is only
- * checked here (compact.c reads it). */
+ * lapseCompaction, lapseSeconds, lapseFloorTokens), handed to the context
+ * policy (compact.c), which owns them. Lapse compaction is on by default
+ * above 100000 tokens; PIC_LAPSE_HOLDOUT, lapseHoldout and lapseMode are
+ * only checked here (compact.c reads them). */
 static const char *trial_opt, *max_requests_opt, *lapse_opt, *lapse_seconds_opt, *lapse_floor_opt;
 static struct {
     const char *trial;
     long max_requests, lapse_seconds, lapse_floor;
     int lapse;
-} bench = {NULL, 0, -1, 100000, 1};
+} bench = {NULL, 0, -1, PIC_LAPSE_FLOOR, 1};
 
 static int valid_session_id(const char *id);
 
-/* Opens the journal with the hooks attached. */
+/* Opens the journal with the hooks and the context policy attached. */
 static int open_store(pic_store *s, const char *db) {
     int rc = pic_open(s, db);
     s->hooks = hooks;
     s->trial = bench.trial;
     s->max_requests = bench.max_requests;
-    s->lapse = bench.lapse;
-    s->lapse_seconds = bench.lapse_seconds;
-    s->lapse_floor = bench.lapse_floor;
+    s->policy = &pic_compact_policy;
+    pic_lapse_configure(bench.lapse, bench.lapse_seconds, bench.lapse_floor);
     return rc;
 }
 
@@ -159,6 +159,13 @@ static int bench_options(void) {
             free(owned);
             return -1;
         }
+    }
+    free(owned);
+    v = bench_value(NULL, "", "lapseMode", &owned);
+    if (v && strcmp(v, "trim") != 0 && strcmp(v, "summary") != 0) {
+        fprintf(stderr, "pic: lapseMode is trim or summary, not %s\n", v);
+        free(owned);
+        return -1;
     }
     free(owned);
     return 0;
