@@ -86,10 +86,41 @@ void tui_keys_alt_letters(tui_keys *k, const char *letters);
  * dropped only after 3 consecutive flushes with no new input. */
 int tui_keys_waiting(const tui_keys *k);
 void tui_keys_flush(tui_keys *k);
+/* 1 while decoded keys wait for tui_keys_next. */
+int tui_keys_queued(const tui_keys *k);
+
+/* What the terminal said in answer to TUI_TERM_PROBE, and the focus reports DECSET 1004 asks for. Every
+ * reply is consumed, never delivered as keys; seq grows with each one the decoder recognises. */
+typedef struct {
+    unsigned seq;
+    int da1;   /* a primary device attributes reply came: every query sent before it has been answered */
+    int light; /* the OSC 11 background: 1 light, 0 dark, -1 no answer */
+    int focus; /* 1 focused, 0 not, -1 never reported */
+} tui_term_replies;
+const tui_term_replies *tui_keys_replies(const tui_keys *k);
+/* While on, ESC ] (OSC) and ESC P, _, ^, X (DCS, APC, PM, SOS) open a terminal reply that is consumed up
+ * to its BEL or ESC \ instead of being Escape and a key, and an unfinished one is kept across flushes.
+ * Turned on after the probe is written; a DA1 reply turns it off, as does the caller's timeout. Off, a
+ * typed Alt+] or Esc then P keeps its meaning. */
+void tui_keys_expect(tui_keys *k, int on);
+/* An X11 colour as OSC 10/11 answers carry it (rgb:R/G/B with 1 to 4 hex digits a channel, rgba:R/G/B/A,
+ * #RGB to #RRRRGGGGBBBB): 1 when its perceived luminance is over a half, 0 when not, -1 when unreadable. */
+int tui_color_spec_light(const char *spec, size_t n);
+
+/* Asked once raw mode is on: the background colour, then DA1, which every terminal answers, in order, so
+ * its reply means nothing more is coming. */
+#define TUI_TERM_PROBE "\x1b]11;?\x1b\\\x1b[c"
+/* A turn shorter than this, with focus never reported, gets no done signal: the user is likely watching. */
+#define TUI_DONE_UNKNOWN_FOCUS_MS 10000
+/* The bytes that tell the terminal a turn is over and pic waits for the user, "what" the notification
+ * text: BEL (a dock bounce or tab mark) and a desktop notification, OSC 9, or OSC 777 in foot and VTE
+ * terminals, which have that one instead. Nothing (0) while the window has focus (1), or when focus is
+ * unknown (-1) and the turn took under TUI_DONE_UNKNOWN_FOCUS_MS. The length written, NUL not counted. */
+size_t tui_term_done_signal(char *out, size_t cap, int focus, long turn_ms, const char *what);
 
 /* Raw mode on fd (no echo, no canonical input, no signals from keys, no
- * CR translation) plus bracketed paste; the previous state is saved.
- * tui_term_restore puts it back, turns bracketed paste off and leaves
+ * CR translation) plus bracketed paste and focus reports (DECSET 1004); the
+ * previous state is saved. tui_term_restore puts it back, turns both off and leaves
  * fullscreen (tui_term_alt); it is safe
  * to call more than once and from a signal handler. */
 int tui_term_raw(int fd);

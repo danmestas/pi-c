@@ -246,6 +246,11 @@ typedef struct {
     char *startup_warn;  /* problems found loading them at start, shown once the header is */
     tui_transcript *tr;  /* what was committed, to draw again when Ctrl+O or Ctrl+T changes it */
     int last_blank;      /* the last line committed was empty */
+    /* the terminal's answers (tui/term.h) */
+    long probe_until;    /* replies are expected until then; 0 once DA1 came or the window closed */
+    unsigned reply_seq;  /* the decoder's reply count last acted on */
+    long turn_t0;        /* when the running request started */
+    int done_kind;       /* the request ended waiting for the user: 1, or 2 when it failed; 0 otherwise */
 } app;
 
 /* How long a stopping request gets after SIGINT before SIGTERM, and after
@@ -1324,6 +1329,8 @@ static void request_started(app *a, const char *what) {
     pic_proc_scope(a->o->workspace, a->conversation);
     a->run.proc = pic_proc_start("tui-request", what, (long)a->run.pid, (long)a->run.pid);
     a->working = 1;
+    a->turn_t0 = now_ms();
+    a->done_kind = 0;
     a->interrupted = a->seen_end = 0;
     a->abort_sent = a->clear_sent = a->clear_notice = 0;
     a->skip_user = 1;
@@ -1881,6 +1888,8 @@ static void on_event(app *a, const char *ev) {
         blocks_flush(a, 1);
         commit_stream(a);
         a->seen_end = 1;
+        /* the user cancelled: they are here, nothing to signal */
+        a->done_kind = status && strcmp(status, "failed") == 0 ? (err && strcmp(err, "cancelled") == 0 ? 0 : 2) : 1;
         if (status && strcmp(status, "failed") == 0) {
             if (err && strcmp(err, "cancelled") == 0) {
                 notice(a, RED, "Operation aborted"); /* Pi's words for an abort */
@@ -1904,6 +1913,7 @@ static void on_event(app *a, const char *ev) {
 }
 
 static void app_command(app *a, char *line);
+static void done_signal(app *a);
 
 /* Queued commands, then the next message, once nothing holds the journal. */
 static void run_queued(app *a) {
@@ -2009,8 +2019,10 @@ static void app_pump(app *a) {
             }
             if (WIFSIGNALED(status)) {
                 notice(a, RED, "the request stopped (signal %d)", WTERMSIG(status));
+                a->done_kind = 2;
             } else if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
                 notice(a, RED, "the request failed (exit %d)", WEXITSTATUS(status));
+                a->done_kind = 2;
             }
         }
         free(a->run.outbuf.buf);
@@ -2022,6 +2034,10 @@ static void app_pump(app *a) {
         blocks_flush(a, 1);
         a->status[0] = '\0';
         run_queued(a);
+        if (a->done_kind && !a->working && !a->bash.running) { /* nothing queued ran: pic waits for the user */
+            done_signal(a);
+        }
+        a->done_kind = 0;
     }
 }
 
@@ -2821,6 +2837,89 @@ static void themes_load(app *a) {
     set = theme_setting(a);
     theme_use(a, set);
     free(set);
+}
+
+/* The probe (TUI_TERM_PROBE), once raw mode is on, and a short wait for its answers before anything is
+ * drawn, so the first frame already has the terminal's light or dark theme. A terminal that answers
+ * nothing costs PROBE_WAIT_MS; answers that come later, within PROBE_WINDOW_MS, still apply. */
+#define PROBE_WAIT_MS 150
+#define PROBE_WINDOW_MS 1000
+static void probe_start(app *a) {
+    static const char q[] = TUI_TERM_PROBE;
+    const char *term = getenv("TERM");
+    const tui_term_replies *r = tui_keys_replies(a->keys);
+    long until;
+    if ((term && strcmp(term, "dumb") == 0) || write(STDOUT_FILENO, q, sizeof q - 1) != (ssize_t)(sizeof q - 1)) {
+        return;
+    }
+    tui_keys_expect(a->keys, 1);
+    a->probe_until = now_ms() + PROBE_WINDOW_MS;
+    until = now_ms() + PROBE_WAIT_MS;
+    while (!r->da1) {
+        struct pollfd p = {STDIN_FILENO, POLLIN, 0};
+        char buf[512];
+        long left = until - now_ms();
+        ssize_t got;
+        if (left <= 0) {
+            break;
+        }
+        if (poll(&p, 1, (int)left) <= 0) {
+            continue;
+        }
+        if ((got = read(STDIN_FILENO, buf, sizeof buf)) <= 0) {
+            break;
+        }
+        tui_keys_feed(a->keys, buf, (size_t)got); /* keys typed meanwhile stay queued for the loop */
+    }
+    if (r->light >= 0) {
+        tui_terminal_light_set(r->light);
+    }
+    if (r->da1) {
+        a->probe_until = 0;
+    }
+    a->reply_seq = r->seq;
+}
+
+/* After the decoder took in replies: a background answer that turns light into dark or back re-picks a
+ * theme that follows the terminal (system, or a light/dark pair); the reply window closes on DA1 or its
+ * timeout. */
+static void replies_apply(app *a) {
+    const tui_term_replies *r = tui_keys_replies(a->keys);
+    if (a->probe_until && (r->da1 || now_ms() >= a->probe_until)) {
+        tui_keys_expect(a->keys, 0);
+        a->probe_until = 0;
+    }
+    if (r->seq == a->reply_seq) {
+        return;
+    }
+    a->reply_seq = r->seq;
+    if (r->light >= 0 && r->light != tui_terminal_light(NULL)) {
+        char *set = theme_setting(a), before[64], after[64];
+        (void)tui_theme_setting_name(set, tui_terminal_light(NULL), before, sizeof before);
+        tui_terminal_light_set(r->light);
+        (void)tui_theme_setting_name(set, r->light, after, sizeof after);
+        if (strcmp(before, after) != 0 && a->ov != OV_THEME) {
+            theme_use(a, set);
+        }
+        free(set);
+    }
+}
+
+/* A request ended and pic waits for the user: tell the terminal (tui_term_done_signal), unless the
+ * notifyWhenDone setting is false. */
+static void done_signal(app *a) {
+    char *set = pic_setting("notifyWhenDone"), out[160];
+    int off = set && strcmp(set, "false") == 0;
+    size_t n;
+    free(set);
+    if (off) {
+        return;
+    }
+    n = tui_term_done_signal(out, sizeof out, tui_keys_replies(a->keys)->focus, now_ms() - a->turn_t0,
+                             a->done_kind == 2 ? "request failed" : "reply ready");
+    if (n && write(STDOUT_FILENO, out, n) < 0) {
+        /* a notification is a courtesy */
+    }
 }
 
 /* The first key an action is bound to as Pi's search box shows it ("Shift+Enter", "Option+x" on a Mac), or "Unbound". */
@@ -5403,6 +5502,7 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)fcntl(wake_pipe[0], F_SETFD, FD_CLOEXEC);
     (void)fcntl(wake_pipe[1], F_SETFD, FD_CLOEXEC);
     (void)atexit(tui_term_restore);
+    probe_start(&a);
     load_templates(&a);
     if (o->theme) {
         (void)snprintf(a.theme_cli, sizeof a.theme_cli, "%s", o->theme);
@@ -5487,6 +5587,15 @@ int pic_tui_main(const pic_tui_options *o) {
         if (tui_keys_waiting(a.keys)) {
             timeout = 50; /* a lone Esc, or the start of a sequence */
         }
+        if (a.probe_until) { /* close the reply window on time */
+            long w = a.probe_until - now_ms() + 1;
+            if (timeout < 0 || w < timeout) {
+                timeout = w < 1 ? 1 : (int)w;
+            }
+        }
+        if (tui_keys_queued(a.keys)) {
+            timeout = 0; /* keys typed while the probe was answered */
+        }
         {
             long wake = tui_render_wake(a.r); /* the scrollbar hiding again */
             if (a.flash[0] && a.flash_until - now_ms() > 0 && (wake < 0 || a.flash_until - now_ms() < wake)) {
@@ -5535,6 +5644,7 @@ int pic_tui_main(const pic_tui_options *o) {
             }
             free(k.paste);
         }
+        replies_apply(&a);
         if (a.working && a.run.pid > 0) {
             app_pump(&a);
         }

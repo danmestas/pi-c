@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-22
+
+- The terminal interface asks the terminal for its background colour and picks the light theme in a light Ghostty or iTerm2 window (also over SSH, where `COLORFGBG` never arrives); when a reply is ready and you are in another window it rings the bell and asks for a desktop notification (`notifyWhenDone` turns that off); and terminal answers no longer leak into the editor as typed text or an Esc that cancels the request.
+
 ## 2026-11-21
 
 - Nothing user-facing: pic and the dev build are now compiled from the same generated single-file source as the source bundle (a clean build is about a third faster, a one-file rebuild a few seconds slower), and dev compiler errors and sanitizer traces still name the original src/FILE.c lines.
