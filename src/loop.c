@@ -3449,6 +3449,7 @@ int pic_usage_by_trial(pic_store *s, int json, FILE *out) {
             "    AS cache_write,"
             "  coalesce(sum(json_extract(g.usage,'$.pic_cost.total')), 0) AS cost"
             "  FROM pic_submission u JOIN pic_generation g ON g.submission_id = u.id AND g.state = 'done' AND json_valid(g.usage)"
+            "   AND json_extract(g.usage,'$.imported') IS NULL"
             "  GROUP BY u.trial) ORDER BY trial IS NULL, trial",
             -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
