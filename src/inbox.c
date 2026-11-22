@@ -403,6 +403,9 @@ static void inbox_take(void *ctx, const char *response) {
 static int inbox_settle(pic_store *s, long long id, const char *state, const char *response, long long queued) {
     sqlite3_stmt *q = NULL;
     int rc;
+    if (sqlite3_get_autocommit(s->db) || s->nest != 1) { /* the delivery's transaction was lost: settle nothing */
+        return inbox_fail(s, -1, "the delivery's transaction ended early");
+    }
     if (sqlite3_prepare_v2(s->db,
                            "UPDATE pic_inbox SET state = ?2, response = ?3, queued_id = nullif(?4, 0), settled_ms = ?5"
                            " WHERE id = ?1 AND state = 'pending'",

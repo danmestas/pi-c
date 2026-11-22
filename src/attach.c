@@ -42,10 +42,13 @@ static int att_out(att_state *a, const char *line) {
     return 0;
 }
 
+/* FMT has two %s, filled with X and Y; a line for a person, any length. */
 static int att_note(att_state *a, const char *fmt, const char *x, const char *y) {
-    char line[1024];
-    (void)snprintf(line, sizeof line, fmt, x ? x : "", y ? y : "");
-    return att_out(a, line);
+    (void)a;
+    if (printf(fmt, x ? x : "", y ? y : "") < 0 || fputc('\n', stdout) == EOF || fflush(stdout) == EOF) {
+        return -1;
+    }
+    return 0;
 }
 
 static int att_sql_fail(att_state *a) {
@@ -162,8 +165,7 @@ static int att_entries(att_state *a) {
             "   'content', json_array(json_object('type', 'text', 'text', e.body))))"
             "  WHEN 'tool_result' THEN json_object('type', 'tool_execution_end', 'seq', e.seq, 'toolCallId', f.call_id,"
             "   'toolName', f.tool, 'result', json_object('content', json_array(json_object('type', 'text', 'text', e.body))),"
-            "   'isError', json(iif(f.is_error, 'true', 'false')))"
-            "  WHEN 'assistant' THEN NULL WHEN 'answer' THEN NULL ELSE NULL END,"
+            "   'isError', json(iif(f.is_error, 'true', 'false'))) END,"
             " CASE WHEN e.kind IN ('assistant', 'answer') THEN json_object('type', 'message_end', 'seq', e.seq, 'message',"
             "   json_object('role', 'assistant', 'content', json(CASE WHEN json_valid(e.body) THEN e.body ELSE '[]' END),"
             "   'stopReason', (SELECT g.stop_reason FROM pic_generation g WHERE g.entry_seq = e.seq AND g.state = 'done' LIMIT 1),"
@@ -172,7 +174,7 @@ static int att_entries(att_state *a) {
             "  WHEN 'tool_result' THEN substr(replace(e.body, char(10), ' '), 1, 100)"
             "  ELSE coalesce((SELECT group_concat(json_extract(value, '$.text'), char(10)) FROM json_each(CASE WHEN"
             "   json_valid(e.body) THEN e.body ELSE '[]' END) WHERE json_extract(value, '$.type') = 'text'), '') END,"
-            " coalesce(f.is_error, 0), coalesce((SELECT a.seq FROM pic_entry a WHERE a.seq = f.entry_seq), 0),"
+            " coalesce(f.is_error, 0), coalesce(f.entry_seq, 0),"
             " CASE WHEN e.kind = 'user' THEN json_object('type', 'message_start', 'message', json_object('role', 'user',"
             "   'content', json_array(json_object('type', 'text', 'text', e.body)))) END"
             " FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id LEFT JOIN pic_effect f ON f.id = e.effect_id"
