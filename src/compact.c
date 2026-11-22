@@ -232,18 +232,67 @@ static sqlite3_int64 estimate(const row *rows, size_t n, const char *summary) {
     return tokens;
 }
 
-int pic_context_tokens(sqlite3 *db, int64_t submission, long *tokens) {
+/* Real tokens per chars/4 token: the last fresh reply's reported input
+ * against chars/4 of the request it answered (the summary and every entry
+ * before it), within PIC_CALIBRATION_MIN to _MAX; 1 without such a reply.
+ * The system prompt and tools are in the reported input and not in the
+ * estimate, which errs toward keeping less. */
+static int calibration(sqlite3 *db, int64_t submission, const row *rows, size_t n, const char *summary, double *ratio) {
+    sqlite3_stmt *q = NULL;
+    sqlite3_int64 seq = 0, input = 0, est = summary ? ((sqlite3_int64)strlen(summary) + 3) / 4 : 0;
+    double r;
+    *ratio = 1.0;
+    if (sqlite3_prepare_v2(db,
+                           PIC_CONTEXT_CTE "SELECT e.seq, coalesce(json_extract(g.usage,'$.input_tokens'),"
+                                           " json_extract(g.usage,'$.prompt_tokens'), 0)"
+                                           " + coalesce(json_extract(g.usage,'$.cache_read_input_tokens'), 0)"
+                                           " + coalesce(json_extract(g.usage,'$.cache_creation_input_tokens'), 0) AS input"
+                                           " FROM pic_entry e JOIN v ON v.seq = e.seq JOIN pic_generation g ON g.entry_seq = e.seq"
+                                           " AND g.state = 'done' AND g.purpose = 'reply'"
+                                           " WHERE v.fresh AND e.kind IN ('assistant','answer') AND input > 0 ORDER BY e.seq DESC LIMIT 1",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_int64(q, 1, submission);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        seq = sqlite3_column_int64(q, 0);
+        input = sqlite3_column_int64(q, 1);
+    }
+    sqlite3_finalize(q);
+    for (size_t i = 0; i < n && rows[i].seq < seq; i++) {
+        est += rows[i].tokens;
+    }
+    if (input <= 0 || est <= 0) {
+        return 0;
+    }
+    r = (double)input / (double)est;
+    *ratio = r < PIC_CALIBRATION_MIN ? PIC_CALIBRATION_MIN : r > PIC_CALIBRATION_MAX ? PIC_CALIBRATION_MAX : r;
+    return 0;
+}
+
+/* Pi's estimate of the next request and the calibration (NULL: not wanted). */
+static int measure(sqlite3 *db, int64_t submission, long *tokens, double *ratio) {
     row *rows;
     size_t n;
     char *summary, *details;
-    if (load_rows(db, submission, &rows, &n) != 0 || previous(db, submission, &summary, &details) != 0) {
+    int rc;
+    if (load_rows(db, submission, &rows, &n) != 0) {
+        return -1;
+    }
+    if (previous(db, submission, &summary, &details) != 0) {
+        free_rows(rows, n);
         return -1;
     }
     *tokens = (long)estimate(rows, n, summary);
+    rc = ratio ? calibration(db, submission, rows, n, summary, ratio) : 0;
     free_rows(rows, n);
     free(summary);
     free(details);
-    return 0;
+    return rc;
+}
+
+int pic_context_tokens(sqlite3 *db, int64_t submission, long *tokens) {
+    return measure(db, submission, tokens, NULL);
 }
 
 /* A builder's text in malloc'd memory (sqlite3_str uses SQLite's allocator). */
@@ -664,12 +713,14 @@ int pic_branch_plan(sqlite3 *db, sqlite3_int64 from, sqlite3_int64 target, long 
 
 /* ---- the summary-free plan ------------------------------------------------- */
 
-int pic_compaction_trim(sqlite3 *db, int64_t submission, long keep_recent_tokens, sqlite3_int64 *first_kept,
+int pic_compaction_trim(sqlite3 *db, int64_t submission, long keep_recent_tokens, double ratio, sqlite3_int64 *first_kept,
                         sqlite3_int64 *tokens_before, char **body, char **details) {
     row *rows;
     size_t n, cut = 0;
     char *summary, *prev_details, *files = NULL;
     sqlite3_int64 acc = 0, dropped = 0;
+    /* KEEP in chars/4 tokens: the real tokens over the calibration. */
+    double keep = (double)keep_recent_tokens / (ratio > 0.0 ? ratio : 1.0);
     int found = 0;
     *body = *details = NULL;
     if (load_rows(db, submission, &rows, &n) != 0) {
@@ -688,7 +739,7 @@ int pic_compaction_trim(sqlite3 *db, int64_t submission, long keep_recent_tokens
      * kept. */
     for (size_t i = n; i-- > 0;) {
         acc += rows[i].tokens;
-        if (acc >= keep_recent_tokens) {
+        if ((double)acc >= keep) {
             sqlite3_int64 more = acc - rows[i].tokens;
             for (size_t j = i + 1; j-- > 0;) {
                 more += rows[j].tokens;
@@ -697,12 +748,12 @@ int pic_compaction_trim(sqlite3 *db, int64_t submission, long keep_recent_tokens
                     found = 1;
                 }
                 if (rows[j].turn_start) {
-                    if (more <= 2 * (sqlite3_int64)keep_recent_tokens) {
+                    if ((double)more <= 2.0 * keep) {
                         cut = j;
                     }
                     break;
                 }
-                if (more > 2 * (sqlite3_int64)keep_recent_tokens) {
+                if ((double)more > 2.0 * keep) {
                     break;
                 }
             }
@@ -730,7 +781,7 @@ int pic_compaction_trim(sqlite3 *db, int64_t submission, long keep_recent_tokens
     {
         char *text = sqlite3_mprintf("Earlier messages (about %lld tokens) were dropped to keep the context small; no summary"
                                      " was made. The newest messages follow.%s",
-                                     (long long)dropped, files);
+                                     (long long)((double)dropped * (ratio > 0.0 ? ratio : 1.0)), files);
         *body = text ? dup_text((const unsigned char *)text) : NULL;
         sqlite3_free(text);
     }
@@ -782,20 +833,24 @@ const char *pic_lapse_mode(void) {
 }
 
 /* Threshold first (Pi's: the context past the window less the reserve, as
- * a summary); else a lapse: idle past the cache's lifetime with lapse
- * compaction on, kept with its arm (small at or under the floor, holdout
- * drawn at random, else compact in lapseMode). */
+ * a summary); else a lapse: before a submission's first request, idle past
+ * the cache's lifetime with lapse compaction on, kept with its arm (small at
+ * or under the floor, holdout drawn at random, else compact in lapseMode)
+ * and the calibration a trim measures with. */
 static int policy_answer(sqlite3 *db, int64_t submission, int64_t turn, const char *facts, pic_hook_answer *a) {
     sqlite3_stmt *q = NULL;
     char model[160] = "";
     long window = 0, cache = 0, tokens = 0, lifetime;
     sqlite3_int64 idle = -1;
+    int first = 1;
+    double ratio = 1.0;
     pic_compaction_settings cs;
     const char *arm = "compact", *mode;
     (void)turn;
     if (sqlite3_prepare_v2(db,
                            "SELECT coalesce(json_extract(?1,'$.model'), ''), coalesce(json_extract(?1,'$.contextWindow'), 0),"
-                           " coalesce(json_extract(?1,'$.cacheSeconds'), 0), coalesce(json_extract(?1,'$.idleSeconds'), -1)",
+                           " coalesce(json_extract(?1,'$.cacheSeconds'), 0), coalesce(json_extract(?1,'$.idleSeconds'), -1),"
+                           " coalesce(json_extract(?1,'$.firstRequest'), 1)",
                            -1, &q, NULL) != SQLITE_OK) {
         return -1;
     }
@@ -805,10 +860,11 @@ static int policy_answer(sqlite3 *db, int64_t submission, int64_t turn, const ch
         window = (long)sqlite3_column_int64(q, 1);
         cache = (long)sqlite3_column_int64(q, 2);
         idle = sqlite3_column_int64(q, 3);
+        first = sqlite3_column_int(q, 4) != 0;
     }
     sqlite3_finalize(q);
     q = NULL;
-    if (pic_context_tokens(db, submission, &tokens) != 0) {
+    if (measure(db, submission, &tokens, &ratio) != 0) {
         return -1;
     }
     pic_compaction_settings_get(model, &cs);
@@ -821,8 +877,10 @@ static int policy_answer(sqlite3 *db, int64_t submission, int64_t turn, const ch
         }
         return a->reason && a->context ? 0 : -1;
     }
+    /* A lapse is the user coming back after the cache expired: only before
+     * a submission's first request. A long tool call inside one is not. */
     lifetime = lapse_conf.seconds >= 0 ? lapse_conf.seconds : cache;
-    if (!lapse_conf.on || lifetime <= 0 || idle <= lifetime) {
+    if (!first || !lapse_conf.on || lifetime <= 0 || idle <= lifetime) {
         return 0;
     }
     mode = pic_lapse_mode();
@@ -837,9 +895,9 @@ static int policy_answer(sqlite3 *db, int64_t submission, int64_t turn, const ch
         sqlite3_finalize(q);
     }
     {
-        char *t = sqlite3_mprintf("{%s%s%s\"arm\":\"%s\",\"mode\":\"%s\",\"idle\":%lld,\"tokens\":%ld}",
+        char *t = sqlite3_mprintf("{%s%s%s\"arm\":\"%s\",\"mode\":\"%s\",\"idle\":%lld,\"tokens\":%ld,\"calibration\":%.3f}",
                                   strcmp(arm, "compact") == 0 ? "\"compact\":\"" : "", strcmp(arm, "compact") == 0 ? mode : "",
-                                  strcmp(arm, "compact") == 0 ? "\"," : "", arm, mode, (long long)idle, tokens);
+                                  strcmp(arm, "compact") == 0 ? "\"," : "", arm, mode, (long long)idle, tokens, ratio);
         a->context = t ? dup_text((const unsigned char *)t) : NULL;
         sqlite3_free(t);
     }
@@ -870,16 +928,27 @@ static void policy_plan_free(pic_compact_plan *p) {
     memset(p, 0, sizeof *p);
 }
 
-static int policy_plan(sqlite3 *db, int64_t submission, const char *model, const char *mode, const char *instructions,
-                       pic_compact_plan *p) {
+/* A trim measures with the calibration its answer recorded (1 when the
+ * answer has none), so recovery plans the same cut. */
+static int policy_plan(sqlite3 *db, int64_t submission, const char *model, const char *mode, const char *answer,
+                       const char *instructions, pic_compact_plan *p) {
     pic_compaction_settings cs;
     plan_state *st;
     int rc;
     memset(p, 0, sizeof *p);
     pic_compaction_settings_get(model, &cs);
     if (mode && strcmp(mode, "trim") == 0) {
-        return pic_compaction_trim(db, submission, cs.keep_recent_tokens, &p->first_kept_seq, &p->tokens_before, &p->body,
-                                   &p->details);
+        sqlite3_stmt *q = NULL;
+        double ratio = 1.0;
+        if (answer && sqlite3_prepare_v2(db, "SELECT json_extract(?1, '$.calibration') WHERE json_valid(?1)", -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, answer, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) != SQLITE_NULL) {
+                ratio = sqlite3_column_double(q, 0);
+            }
+        }
+        sqlite3_finalize(q);
+        return pic_compaction_trim(db, submission, cs.keep_recent_tokens, ratio, &p->first_kept_seq, &p->tokens_before,
+                                   &p->body, &p->details);
     }
     if (!(st = calloc(1, sizeof *st))) {
         return -1;

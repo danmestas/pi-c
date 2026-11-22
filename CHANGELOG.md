@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-22
 
+- A conversation trimmed after the prompt cache expired now keeps about 20000 tokens as the provider counts them, not by pic's four-characters-a-token estimate (which undercounts code, so trims kept up to half as much again), and only the first request after you send a message can trigger one: a slow tool call in the middle of a reply no longer trims the conversation again.
 - The skill list in the system prompt now has a budget, 1% of the model's context window at 4 characters a token (set `skillBudget` to change it, 0 for none): over it, descriptions past 1,536 characters are cut and the least used skills are listed by name only, with a warning at startup and on `/reload` (on stderr in print and JSON modes); no skill is dropped, and one is ranked by how recently and how often you load it with `/skill:NAME` or a read of its `SKILL.md`.
 - The terminal interface asks the terminal for its background colour and picks the light theme in a light Ghostty or iTerm2 window (also over SSH, where `COLORFGBG` never arrives); when a reply is ready and you are in another window it rings the bell and asks for a desktop notification (`notifyWhenDone` turns that off); and terminal answers no longer leak into the editor as typed text or an Esc that cancels the request.
 - Nothing user-facing yet: the design for letting one pic send steer, follow-up and abort messages to another running pic (docs/design/grapevine.md) is accepted.
