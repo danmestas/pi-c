@@ -31,6 +31,7 @@
 #include "rpc.h"
 #include "skills.h"
 #include "platform.h"
+#include "tui/remote.h"
 #include "tui/tui.h"
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -357,6 +358,7 @@ static void print_usage(FILE *out) {
           "  pic bash COMMAND           run and journal a command, as ! does in the terminal\n"
           "  pic attach [-i] [-c | --session ID] [--format text]   watch (and steer) a running conversation\n"
           "  pic send [--session ID] steer TEXT   steer a conversation run elsewhere (or follow_up, abort)\n"
+          "  pic remote-control | rc [--session ID]   the ssh command and QR code to drive it from a phone\n"
           "\n"
           "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
@@ -1205,6 +1207,62 @@ static int attach_command(const char *argv0, const char *db, const char *workspa
         }
     }
     return pic_attach_main(&o);
+}
+
+/* pic remote-control | rc [--session ID]: what /remote-control shows, on
+ * stdout. The conversation: --session's, else the latest when there is a
+ * journal (none: the command continues the latest, -c). On a terminal the
+ * QR code is drawn white on black; elsewhere dark on the page. */
+static int remote_command(const char *argv0, const char *db, const char *workspace, int argc, char **argv) {
+    char self[PATH_MAX], real[PATH_MAX], sid[64] = "";
+    const char *session = NULL;
+    tui_remote r;
+    char *page;
+    int tty = isatty(STDOUT_FILENO), qr_done = 0;
+    if (argc == 2 && strcmp(argv[0], "--session") == 0) {
+        session = argv[1];
+    } else if (argc != 0) {
+        return usage();
+    }
+    {
+        pic_store s;
+        struct stat st;
+        if (stat(db, &st) == 0 && pic_open_narrow(&s, db) == 0) {
+            if (pic_session_resolve(&s, session ? session : "latest", sid, sizeof sid) != 0) {
+                sid[0] = '\0';
+                if (session) {
+                    fprintf(stderr, "pic: %s\n", s.err);
+                    pic_close(&s);
+                    return 1;
+                }
+            }
+            pic_close(&s);
+        } else if (session) {
+            (void)snprintf(sid, sizeof sid, "%s", session);
+        }
+    }
+    self_path(argv0, self, sizeof self);
+    tui_remote_info(&r, self, realpath(workspace, real) ? real : workspace, sid);
+    if (!(page = tui_remote_page(&r))) {
+        fputs("pic: out of memory\n", stderr);
+        return 1;
+    }
+    for (char *at = page, *nl; (nl = strchr(at, '\n')) != NULL; at = nl + 1) {
+        *nl = '\0';
+        if (at[0] != TUI_REMOTE_QR) {
+            puts(at);
+        } else if (tty) {
+            printf("\x1b[38;5;231;48;5;16m%s\x1b[0m\n", at + 1);
+        } else if (!qr_done) { /* dark modules as the blocks, for a light page */
+            int rows = 0;
+            char *qr = tui_remote_qr(r.url, 0, &rows);
+            fputs(qr ? qr : "", stdout);
+            free(qr);
+            qr_done = 1;
+        }
+    }
+    free(page);
+    return 0;
 }
 
 /* The command table is up in every run, so the inbox (pic send, pic
@@ -2521,6 +2579,9 @@ int main(int argc, char **argv) {
     /* Another process's conversation: the narrow open, no lease, no hooks. */
     if (i < argc && strcmp(argv[i], "send") == 0) {
         return send_message_command(db, argc - i - 1, argv + i + 1);
+    }
+    if (i < argc && (strcmp(argv[i], "remote-control") == 0 || strcmp(argv[i], "rc") == 0)) {
+        return remote_command(argv[0], db, workspace, argc - i - 1, argv + i + 1);
     }
     if (i < argc && strcmp(argv[i], "attach") == 0) {
         return attach_command(argv[0], db, workspace, thinking_opt, argc - i - 1, argv + i + 1);

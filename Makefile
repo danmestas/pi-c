@@ -80,7 +80,7 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/prune.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/filelog.c src/rewind.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/inbox.c src/attach.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/toolpar.c src/search.c src/bash.c src/context.c src/prompts.c \
+PIC_SRC := src/store.c src/prune.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/filelog.c src/rewind.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/inbox.c src/attach.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/toolpar.c src/search.c src/bash.c src/context.c src/prompts.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/gemini.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/provider_gemini.c src/http.c src/net.c src/xfer.c src/cred.c src/oauth.c src/oauth_openai.c src/oauth_openrouter.c \
 	src/models.c src/transform.c src/help.c src/main.c
@@ -143,7 +143,7 @@ PIC_WARN := -std=c11 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion \
 # compilers accept the flag silently. _GNU_SOURCE is what glibc needs to
 # declare strptime (Darwin ignores it; it has _DARWIN_C_SOURCE already).
 PIC_WARN += -Wno-format-truncation -D_GNU_SOURCE
-PIC_INC := -Isrc -isystem $(PIC_VENDOR) -isystem vendor/zlib -DHAVE_LIBFOSSIL_CONFIG_H
+PIC_INC := -Isrc -isystem $(PIC_VENDOR) -isystem vendor/zlib -isystem vendor/qrcodegen -DHAVE_LIBFOSSIL_CONFIG_H
 PIC_SAN := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
 PIC_LIBS := -lm -lpthread
 PIC_ZLIB := adler32 compress crc32 deflate inffast inflate inftrees trees uncompr zutil
@@ -164,10 +164,19 @@ build/pic/dev/vendor/zlib/%.o: vendor/zlib/%.c
 	@mkdir -p $(@D)
 	$(CC) $(PIC_SAN) $(PIC_VFLAGS) -c -o $@ $<
 
+# Nayuki's QR Code generator (vendor/qrcodegen): the QR code /remote-control draws.
+build/pic/release/vendor/qrcodegen/%.o: vendor/qrcodegen/%.c
+	@mkdir -p $(@D)
+	$(CC) -O2 -w -c -o $@ $<
+
+build/pic/dev/vendor/qrcodegen/%.o: vendor/qrcodegen/%.c
+	@mkdir -p $(@D)
+	$(CC) $(PIC_SAN) -w -c -o $@ $<
+
 PIC_REL_V := build/pic/release/vendor/sqlite3.o build/pic/release/vendor/libfossil.o \
-	$(PIC_ZLIB:%=build/pic/release/vendor/zlib/%.o)
+	$(PIC_ZLIB:%=build/pic/release/vendor/zlib/%.o) build/pic/release/vendor/qrcodegen/qrcodegen.o
 PIC_DEV_V := build/pic/dev/vendor/sqlite3.o build/pic/dev/vendor/libfossil.o \
-	$(PIC_ZLIB:%=build/pic/dev/vendor/zlib/%.o)
+	$(PIC_ZLIB:%=build/pic/dev/vendor/zlib/%.o) build/pic/dev/vendor/qrcodegen/qrcodegen.o
 
 # BearSSL makes no system call of its own: net.c seeds it and gives it the date.
 PIC_BRFLAGS := -w -Ivendor/bearssl/inc -Ivendor/bearssl/src -DBR_RDRAND=0 -DBR_USE_URANDOM=0 \
@@ -442,10 +451,11 @@ build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 test-sse: build/pic/dev/test_sse
 	build/pic/dev/test_sse
 
-PIC_TUI_UNITS := src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/ignore.c src/input.c src/platform.c
-build/pic/dev/test_tui: test/tui/test_tui.c $(PIC_TUI_UNITS) build/pic/dev/vendor/sqlite3.o src/ignore.h src/tui/highlight.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/tui/view.h src/tui/transcript.h src/tui/viewport.h src/tui/markdown.h src/tui/theme.h src/tui/themes.h src/tui/keymap.h src/tui/mjson.h src/tui/theme_dark.inc src/tui/theme_light.inc
+PIC_TUI_UNITS := src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/ignore.c src/input.c src/platform.c
+build/pic/dev/test_tui: test/tui/test_tui.c $(PIC_TUI_UNITS) build/pic/dev/vendor/sqlite3.o build/pic/dev/vendor/qrcodegen/qrcodegen.o src/tui/remote.h src/ignore.h src/tui/highlight.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/tui/view.h src/tui/transcript.h src/tui/viewport.h src/tui/markdown.h src/tui/theme.h src/tui/themes.h src/tui/keymap.h src/tui/mjson.h src/tui/theme_dark.inc src/tui/theme_light.inc
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc -isystem $(PIC_VENDOR) -o $@ test/tui/test_tui.c $(PIC_TUI_UNITS) build/pic/dev/vendor/sqlite3.o $(PIC_LIBS)
+	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc -isystem $(PIC_VENDOR) -isystem vendor/qrcodegen -o $@ test/tui/test_tui.c $(PIC_TUI_UNITS) build/pic/dev/vendor/sqlite3.o \
+		build/pic/dev/vendor/qrcodegen/qrcodegen.o $(PIC_LIBS)
 
 test-tui: build/pic/dev/test_tui
 	build/pic/dev/test_tui

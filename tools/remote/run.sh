@@ -45,7 +45,7 @@ source_list() {
 }
 repo_sources() {
     if [ "$mode" = pic ]; then
-        (cd "$ROOT" && find src vendor/zlib vendor/bearssl/inc vendor/bearssl/src test/pic test/tui -type f \
+        (cd "$ROOT" && find src vendor/zlib vendor/qrcodegen vendor/bearssl/inc vendor/bearssl/src test/pic test/tui -type f \
             \( -name '*.c' -o -name '*.h' -o -name '*.inc' -o -name '*.sh' -o -name '*.sse' -o -name '*.want' -o -name '*.sql' -o -name '*.jsonl' -o -name '*.json' -o -name '*.pl' -o -name '*.t0' -o -name '*.txt' -o -name README \) | LC_ALL=C sort)
         printf '%s\n' vendor/libfossil/sqlite3.c vendor/libfossil/sqlite3.h vendor/libfossil/shell.c vendor/libfossil/libfossil.c \
             vendor/libfossil/libfossil.h vendor/libfossil/libfossil-config.h tools/remote/payload.sh

@@ -49,7 +49,9 @@ here.
 - pic has no MCP client: no `/mcp` and no `pi mcp`.
 - Pi's RPC mode is reachable only by the process that started it. pic also takes steers, follow-ups
   and aborts from any process (`pic send`) and shows a running conversation to any number of
-  watchers (`pic attach`), through the journal: [remote control](remote-control.md).
+  watchers (`pic attach`), through the journal; `/remote-control` (`/rc`, Claude Code's name)
+  shows how to drive it from a phone over ssh. Pi has no remote control: [remote
+  control](remote-control.md).
 
 ## RPC mode
 

@@ -59,15 +59,24 @@ not one conversation waking another, which pic does not do.
 
 ## From a phone
 
-`pic attach` works over ssh, with nothing more to install:
+`pic attach` works over ssh, with nothing more to install. In the terminal interface,
+`/remote-control` (or `/rc`) shows how for the conversation you are in; `pic remote-control` (or
+`pic rc`) prints the same in a shell:
+
+- a QR code of the Mac's `ssh://` address: scan it with an ssh app such as Blink or Termius, log in,
+  then run the command shown under it (`cd` to the project, `pic attach -i -c --format text`);
+- the whole command for any ssh client, which `c` copies to the clipboard;
+- checks: whether Remote Login is on, and whether Tailscale is up. The address is the Mac's
+  Tailscale name when it is, so the phone reaches it from anywhere; otherwise its name on the local
+  network, reachable only from there.
+
+To set it up:
 
 1. On the Mac, turn on Remote Login (System Settings, General, Sharing).
 2. Put the Mac and the phone on one Tailscale network (or any network that can reach the Mac).
-3. From an ssh app on the phone, in the project's directory:
+3. Open the address (or run the command) from the phone.
 
-   `ssh mac -t 'cd ~/project && pic attach -i -c --format text'`
-
-   (A login over ssh may not have pic on its path: name it, as `~/.local/bin/pic`.)
+The command names pic by its full path when a login over ssh might not find it on its path.
 
 Watch the run, type a line to steer it, and close the connection when done; the run carries on.
 

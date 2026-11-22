@@ -62,7 +62,7 @@ Generated; do not edit between the markers.
 |---|---|
 | core | 47 |
 | bundled | 39 |
-| client | 34 |
+| client | 36 |
 | root | 1 |
 | data | 6 |
 
@@ -174,6 +174,8 @@ Generated; do not edit between the markers.
 | `src/tui/mjson.h` | client | - | taste | JSON reader interface |
 | `src/tui/render.c` | client | - | taste | screen rendering |
 | `src/tui/render.h` | client | - | taste | rendering interface |
+| `src/tui/remote.c` | client | - | os | /remote-control: the ssh command, host lookups, port 22 and the QR code |
+| `src/tui/remote.h` | client | - | os | remote-control interface |
 | `src/tui/term.c` | client | - | os | terminal control |
 | `src/tui/term.h` | client | - | os | terminal interface |
 | `src/tui/theme_dark.inc` | data | - | taste | the dark theme |

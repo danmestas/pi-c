@@ -125,6 +125,10 @@ both work beside the pic that runs it, the terminal included.
   `-i` sends each line typed as a steer while a request runs, and starts a request with it (a `pic
   ask --session` child, which takes the lease) when none does; `/abort` aborts.
 
+- `pic remote-control [--session ID]` (or `pic rc`): what `/remote-control` shows, on stdout: the
+  `ssh://` address and its QR code (white on black on a terminal, dark on the page when piped), what
+  to run once logged in, the whole ssh command, and whether Remote Login and Tailscale are on.
+
 ### Sessions and export
 
 - `pic sessions [--json]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.

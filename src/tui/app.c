@@ -39,6 +39,7 @@
 #include "skills.h"
 #include "sqlite3.h"
 #include "tui/editor.h"
+#include "tui/remote.h"
 #include "tui/atfile.h"
 #include "tui/clipboard.h"
 #include "tui/fuzzy.h"
@@ -273,7 +274,7 @@ typedef struct {
 #define QUIT_WINDOW_MS 800
 
 enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK, OV_LOGIN, OV_LOGIN_PROVIDER,
-       OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM };
+       OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM, OV_REMOTE };
 /* /login's steps after the overlays: a key, the store's passphrase (new, and again), a sign-in. */
 enum { LG_NONE, LG_KEY, LG_PASS, LG_PASS_NEW, LG_PASS_AGAIN, LG_WAIT };
 
@@ -3787,6 +3788,23 @@ static int run_piped(const char *const *argv, const char *input, char **out) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
 }
 
+/* /remote-control (/rc): how to reach this conversation from a phone over
+ * ssh. The page is the overlay's data; its one row's id is the command. */
+static void remote_open(app *a) {
+    tui_remote r;
+    char real[PATH_MAX];
+    char *page;
+    tui_remote_info(&r, a->o->self, realpath(a->o->workspace, real) ? real : a->o->workspace, a->conversation);
+    if (!(page = tui_remote_page(&r))) {
+        notice(a, RED, "out of memory");
+        return;
+    }
+    ov_open(a, OV_REMOTE, "Remote control  (c: copy the command \xc2\xb7 esc: close)", "");
+    ov_add(a, "", r.command, 0);
+    ov_refilter(a);
+    a->ov_data = page;
+}
+
 /* /share: the page goes to a secret gist, after a yes. */
 static void share_confirm(app *a) {
     const char *args[] = {"export", "--html", a->conversation, "-", NULL};
@@ -3925,6 +3943,9 @@ static void ov_enter(app *a) {
             login_begin(a, id, 0);
         }
         break;
+    case OV_REMOTE:
+        ov_free(a);
+        break;
     default: /* OV_SHARE */
         if (strcmp(id, "yes") == 0) {
             share_run(a);
@@ -3940,6 +3961,35 @@ static void overlay_lines(app *a, tui_lines *tail) {
     char line[1024];
     int first = a->ov_sel < 10 ? 0 : a->ov_sel - 9;
     add_fit(tail, BOLD, a->ov_title, a->cols);
+    if (a->ov == OV_REMOTE) { /* a page, not a list: the QR code white on black on any theme */
+        for (char *at = a->ov_data ? a->ov_data : ""; *at;) {
+            char *nl = strchr(at, '\n');
+            size_t n = nl ? (size_t)(nl - at) : strlen(at);
+            char *one = strndup(at, n);
+            if (one) {
+                if (one[0] == TUI_REMOTE_QR) {
+                    add_fit(tail, "\x1b[38;5;231;48;5;16m", one + 1, a->cols);
+                } else { /* the command wraps rather than lose its end */
+                    tui_lines w = {NULL, 0, 0};
+                    const char *style = strncmp(one, "\xe2\x9c\x97", 3) == 0 ? RED : "";
+                    (void)tui_wrap(one, strlen(one), a->cols > 2 ? (size_t)a->cols : 2, &w);
+                    for (size_t i = 0; i < w.n; i++) {
+                        add_fit(tail, style, w.lines[i], a->cols);
+                    }
+                    if (w.n == 0) {
+                        add_fit(tail, "", "", a->cols);
+                    }
+                    tui_lines_clear(&w);
+                }
+                free(one);
+            }
+            at += n + (nl != NULL);
+        }
+        if (a->ov_hint[0]) {
+            add_fit(tail, CYAN, a->ov_hint, a->cols);
+        }
+        return;
+    }
     if (ov_filterable(a)) {
         (void)snprintf(line, sizeof line, "> %s", a->ov_filter);
         add_fit(tail, "", line, a->cols);
@@ -3971,6 +4021,8 @@ static void overlay_lines(app *a, tui_lines *tail) {
         tui_lines_clear(&h);
     }
 }
+
+static void copy_text(const char *t);
 
 static void overlay_key(app *a, const tui_key *k) {
     size_t len = strlen(a->ov_filter);
@@ -4028,7 +4080,12 @@ static void overlay_key(app *a, const tui_key *k) {
         }
         break;
     case TUI_KEY_CHAR:
-        if (a->ov == OV_SHARE) { /* y / N */
+        if (a->ov == OV_REMOTE) {
+            if ((k->text[0] == 'c' || k->text[0] == 'C') && a->ov_n) {
+                copy_text(a->ov_id[0]);
+                (void)snprintf(a->ov_hint, sizeof a->ov_hint, "Copied the command to the clipboard");
+            }
+        } else if (a->ov == OV_SHARE) { /* y / N */
             if (k->text[0] == 'y' || k->text[0] == 'Y') {
                 share_run(a);
             } else if (k->text[0] == 'n' || k->text[0] == 'N') {
@@ -4114,6 +4171,7 @@ static const struct {
     {"export", "[FILE.html | DIR]", "write this conversation as a web page (or Pi session files into DIR)"},
     {"import", "FILE", "import a Pi session file as a conversation"},
     {"share", "", "share this conversation as a secret gist"},
+    {"remote-control", "", "watch and steer this conversation from a phone over ssh (also /rc)"},
     {"reload", "", "reload project instructions, skills, prompt templates, the model catalog, keybindings and themes"},
     {"trust", "[yes|no]", "save the workspace trust decision"},
     {"changelog", "", "show what changed"},
@@ -4129,7 +4187,7 @@ static const struct {
 #define MENU_MAX 128 /* items kept, scrolled through */
 
 static int is_builtin(const char *name, size_t len) {
-    if (len == 4 && strncmp(name, "exit", 4) == 0) {
+    if ((len == 4 && strncmp(name, "exit", 4) == 0) || (len == 2 && strncmp(name, "rc", 2) == 0)) {
         return 1;
     }
     for (size_t i = 0; i < NCOMMANDS; i++) {
@@ -5323,6 +5381,8 @@ static void app_command(app *a, char *line) {
         } else {
             notice(a, DIM, "bug %lld recorded in ~/.pic/pic.sqlite (table picu_bug); nothing was sent", id);
         }
+    } else if (strcmp(line, "/remote-control") == 0 || strcmp(line, "/rc") == 0) {
+        remote_open(a);
     } else if (strcmp(line, "/login") == 0) {
         login(a, arg);
     } else if (strcmp(line, "/logout") == 0) {

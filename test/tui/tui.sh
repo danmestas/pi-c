@@ -2033,3 +2033,38 @@ EOF2
 "$PIC" settings --unset doubleEscapeAction > /dev/null
 p12 check > /dev/null || fail "rewind: integrity"
 printf 'PASS: /rewind and Esc Esc pick a message and restore conversation and files; refusals ask first\n'
+
+# /remote-control (and /rc): the phone's ssh address, its QR code, the command, the checks with
+# their fixes; c copies the command (OSC 52 here), Esc closes. The host lookups are faked.
+if [ "$FAULTS" = yes ]; then
+    export PIC_TEST_RC="-|testmac.local|0"
+    drive40() { # NAME [pic args]: 100 by 40, room for the QR code
+        "$DRIVE" "$T/$1.tx" 100 40 "$PIC" --db "$T/j8" --workspace "$T/ws8" --model fake/m ||
+            fail "$1: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$1.tx" | grep -v '^\s*$' | tail -8)"
+    }
+    drive40 remote <<'EOF2'
+expect pic fake/m
+send /rc\r
+expect Remote control
+expect @testmac.local
+expect then run: cd
+expect attach -i -c --format text
+expect Remote Login is off. Turn on Remote Login: System Settings → General → Sharing
+expect install Tailscale to reach it from anywhere
+send c
+expect Copied the command
+send \x1b
+wait 300
+send /remote-control\r
+expect then run:
+send \x1b
+wait 300
+send /hotkeys\r
+expect Other:
+send \x04\x04
+EOF2
+    unset PIC_TEST_RC
+    grep -q '▀' "$T/remote.tx" || fail "remote: no QR code drawn"
+    grep -aq "$(printf '\033]52;c;')" "$T/remote.tx" || fail "remote: c copied nothing"
+    printf 'PASS: /remote-control and /rc show the ssh address, a QR code, the command and the checks; c copies, Esc closes\n'
+fi
