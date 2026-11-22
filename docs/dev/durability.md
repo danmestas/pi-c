@@ -93,6 +93,15 @@ anything else, in every conversation whose lease is free; one a live pic holds i
 | an effect with its result | nothing to do; the result is used |
 | a restore started, not done | finished by the conversation's next owner, outside any transaction: a file already as the restore leaves it counts as restored, one still as it found it is written, any other is left alone; then its fork, once |
 
+## A refreshed sign-in
+
+A subscription's refresh (`cred.c`, under `~/.pic/credential.lock`) is not journaled and cannot be
+recovered. When the provider rotates refresh tokens, the old one is spent the moment the token
+endpoint answers; if pic then fails to write the new pair (the database busy past its timeout, the
+disk full) or dies before it writes, the stored pair is dead and the next refresh is refused: the
+user signs in again (`pic auth login`, or `/login`). A failed write is tried once more after 200 ms
+before pic gives up. The window is one row write after one HTTP reply; nothing else is lost.
+
 ## How it is tested
 
 Dev builds (`make pic-dev`, `PIC_FAULTS`) have named fault points at every commit and effect

@@ -7,7 +7,9 @@ here.
 
 - A session is a conversation in the journal, not a file; `pic export --pi` writes Pi session lines
   when you need them.
-- pic has no extensions and no subscription login.
+- pic has no extensions. Subscription sign-in covers OpenAI's Sign in with ChatGPT and OpenRouter;
+  Pi's other sign-ins reuse first-party client ids or are refused by their providers' terms, so pic
+  leaves them out ([subscription sign-in](sign-in.md)).
 - `--resume` or `-r` opens the conversation picker inside the terminal interface, where Pi shows
   its picker before the interface starts; leaving the picker with Esc starts a new conversation
   where Pi exits. With `-p` or `--mode json` it is an error: use `-c` or `--session ID`.
@@ -52,8 +54,9 @@ Where pic differs: a session is a conversation in the journal, so `sessionFile` 
 `switch_session` takes a conversation id (or a file `pic export --pi` wrote) as `sessionPath`, and
 `get_entries` and `get_tree` cover the conversation's own path; a model or thinking change applies
 from the next request; `set_auto_retry` is saved as Pi's `retry.enabled`, which only RPC mode reads.
-pic has no extensions or subscription login, so `extension_ui_response`, `login` and `logout` are
-answered with an error that says so.
+pic has no extensions, so `extension_ui_response` is answered with an error that says so. Pi has no
+RPC commands for credentials; pic's `login` runs the browser sign-in (its messages on stderr,
+nothing pasted), `logout` removes a credential, and `get_auth_status` lists them.
 
 ## The terminal interface
 

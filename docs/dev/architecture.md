@@ -64,6 +64,17 @@ passphrase, stretched with PBKDF2-HMAC-SHA256 (600,000 iterations, a random salt
 `picu_credential_key` with a verifier, so a wrong passphrase is refused cleanly). What it protects
 against is in [credentials](../manual/credentials.md).
 
+A subscription sign-in is a row of kind `oauth`: a JSON object (`access`, `refresh`, `expires` in
+ms, and whatever else its flow keeps, such as OpenAI's issued `clientId`), sealed whole like a key.
+Core (`cred.c`) knows only that shape; the flows are bundled files (`oauth_*.c`, over `oauth.c`)
+that the composition root registers through `pic_cred_oauth_register`, so core names no provider and
+links without them. A refresh, before expiry (within a minute) or after a 401 (once per request),
+runs under an exclusive lock on `~/.pic/credential.lock`, not a database transaction, so no writer
+of `pic.sqlite` waits on the network. Inside the lock the row is read again: when another process
+already replaced the refused token, its token is used and the refresh token, which may rotate, is
+not spent twice. A `picu_credential` made before the `oauth` kind is rebuilt once with the wider
+CHECK.
+
 ## The behavioural reference
 
 `reference/pi.lock.json` pins the Pi revision used as the behavioural reference. Pi's source is not

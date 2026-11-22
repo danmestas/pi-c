@@ -25,8 +25,8 @@ Typed in the terminal interface's editor. `/` opens the command menu: Tab comple
 | `/trust` | [yes or no] | save the workspace trust decision |
 | `/changelog` | | show what changed |
 | `/bug` | TEXT | record a bug report (kept locally, sent nowhere) |
-| `/login` | [PROVIDER] | store a provider's API key, sealed (default: the model's provider) |
-| `/logout` | [PROVIDER] | remove a stored API key |
+| `/login` | [PROVIDER] | sign in with a subscription or store an API key, sealed (default: the model's provider) |
+| `/logout` | [PROVIDER] | remove a stored sign-in or API key |
 | `/hotkeys` | | show keyboard shortcuts |
 | `/help` | [TOPIC] | the keyboard shortcuts and this list, or a topic of the manual (`pic help` lists them) |
 | `/quit` | | quit pic |

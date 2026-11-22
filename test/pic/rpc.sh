@@ -367,7 +367,9 @@ r=$(send '{"id":"ac","type":"set_auto_compaction","enabled":true}'; resp ac)
 r=$(send '{"id":"un","type":"bogus"}'; resp un)
 [ "$r" = '{"id":"un","type":"response","command":"bogus","success":false,"error":"Unknown command: bogus"}' ] || fail "unknown: $r"
 r=$(send '{"id":"lg","type":"login"}'; resp lg)
-[ "$(get "$r" '$.success')" = 0 ] && printf '%s' "$r" | grep -q 'OAuth' || fail "login: $r"
+[ "$r" = '{"id":"lg","type":"response","command":"login","success":false,"error":"login needs a provider"}' ] || fail "login: $r"
+r=$(send '{"id":"lo","type":"logout","provider":"nobody"}'; resp lo)
+[ "$r" = '{"id":"lo","type":"response","command":"logout","success":true,"data":{"removed":false}}' ] || fail "logout: $r"
 r=$(send '{"type":"extension_ui_response","id":"x","value":"y"}'; await "$EV" '"command":"extension_ui_response"'; grep -F '"command":"extension_ui_response"' "$EV")
 printf '%s' "$r" | grep -q '"success":false,"error":"pic has no extensions' || fail "extension ui: $r"
 send 'not json'

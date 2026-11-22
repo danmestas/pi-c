@@ -39,7 +39,8 @@ int pic_http_done(const pic_http_resp *r);
 int pic_http_end(pic_http_resp *r);
 
 /* POSTs body to url (https://host[:port]/path, or http:// to loopback only)
- * with extra header lines ("Name: value"), streaming the response body to
+ * with extra header lines ("Name: value"; a Content-Type among them replaces
+ * the default application/json), streaming the response body to
  * r's callback. Header values are never copied into errors. 0 when a full
  * response arrived (any status), -1 on a transport or protocol failure with
  * err set. pic_net_tls_failed(net) then tells a TLS failure from others. */

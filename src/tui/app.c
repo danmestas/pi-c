@@ -227,7 +227,18 @@ typedef struct {
     unsigned char *ov_on;
     size_t *ov_order, ov_m;
     int ov_n, ov_sel;
-    char *ov_data; /* /share: the page waiting for a yes */
+    char *ov_data; /* /share: the page waiting for a yes; the login choice: its provider */
+    /* /login in place: the step, its provider and method, the masked field, and the sign-in child */
+    int lg, lg_oauth;
+    char lg_provider[64], lg_field[2048], lg_key[1024], lg_pass[512];
+    size_t lg_len;
+    char lg_url[2048], lg_code[64], lg_msg[256], lg_err[256];
+    long lg_cancel_ms; /* when Esc asked the sign-in to stop; -1 once it was killed */
+    int lg_request, lg_after; /* the passphrase is for a held request (AFTER_*): lg_pending and its images */
+    char *lg_pending;
+    tui_attachment *lg_pending_img;
+    size_t lg_pending_n;
+    child lg_child;
     /* /tree: the entry chosen (and a conversation that ends there) while Pi's
      * "Summarize branch?" is asked; custom: the editor's next line is the
      * summary's instructions */
@@ -261,8 +272,10 @@ typedef struct {
 /* Claude Code: Ctrl+D on an empty editor exits only when pressed twice within this long. */
 #define QUIT_WINDOW_MS 800
 
-enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK,
+enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK, OV_LOGIN, OV_LOGIN_PROVIDER,
        OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM };
+/* /login's steps after the overlays: a key, the store's passphrase (new, and again), a sign-in. */
+enum { LG_NONE, LG_KEY, LG_PASS, LG_PASS_NEW, LG_PASS_AGAIN, LG_WAIT };
 
 static volatile sig_atomic_t resized;
 static volatile pid_t child_pid; /* the running request, for on_stop */
@@ -616,6 +629,7 @@ static void cycle_level(app *a) {
 
 static void picker_lines(app *a, tui_lines *tail);
 static void overlay_lines(app *a, tui_lines *tail);
+static void login_lines(app *a, tui_lines *tail);
 static void overlay_key(app *a, const tui_key *k);
 static void ov_free(app *a);
 static void submit(app *a, char *msg);
@@ -646,7 +660,9 @@ static void draw(app *a) {
     const char *home = getenv("HOME");
     const char *ws = a->o->workspace;
     /* Below the reply: status, queue, editor and its menu (or a picker), footer. */
-    if (a->mp_open) {
+    if (a->lg) {
+        login_lines(a, &tail);
+    } else if (a->mp_open) {
         picker_lines(a, &tail);
     } else if (a->ov) {
         overlay_lines(a, &tail);
@@ -1191,37 +1207,52 @@ static int image_fd(const tui_attachment *im) {
 static void reset_screen(app *a);
 
 /* The request's key is in the credential store and this process has not
- * unlocked it: ask for the passphrase here, on the terminal (the request
- * child has none), so the child gets the key by pic_cred_handoff. 0 to go
- * on, -1 when it stays locked (the error is shown). */
-static int unlock_for(app *a, const char *model) {
+ * unlocked it: the passphrase is asked in place (the request child has no
+ * terminal, and gets the key by pic_cred_handoff), and the request, held
+ * meanwhile, starts once the store opens. 1 when it is held. */
+enum { AFTER_SEND, AFTER_RESUME, AFTER_COMPACT }; /* what waits for the store: a message, /resume's request, /compact */
+static void login_hold(app *a, const char *provider, int after, const char *msg, const tui_attachment *images,
+                       size_t nimages);
+
+static int request_locked(app *a, const char *model, int after, const char *msg, const tui_attachment *images,
+                          size_t nimages) {
     pic_model m;
     char err[256];
-    int rc;
     if (pic_model_resolve(model, &m, err, sizeof err) != 0 || !pic_cred_needs_unlock(m.provider, m.key_env, m.key_literal)) {
         return 0;
     }
-    (void)tui_render_pause(a->r);
-    tui_term_restore();
-    printf("The API key for %s is in pic's credential store.\n", m.provider);
-    (void)fflush(stdout);
-    rc = pic_cred_unlock(err, sizeof err);
-    reset_screen(a);
-    if (rc != 0) {
-        notice(a, RED, "pic: %s", err);
-        return -1;
-    }
-    return 0;
+    login_hold(a, m.provider, after, msg, images, nimages);
+    return 1;
 }
 
 static void request_started(app *a, const char *what);
+static void login_open(app *a, const char *provider, const char *why);
+static void login_begin(app *a, const char *provider, int oauth);
+
+/* The request's provider needs a credential and has none: the login choice
+ * opens instead of a request that would fail (the message stays in the
+ * editor). 1 when it opened. */
+static int needs_login(app *a, const char *model) {
+    pic_model m;
+    char err[256], why[200];
+    if (pic_model_resolve(model, &m, err, sizeof err) != 0 || !m.key_env[0] ||
+        pic_cred_source_of(m.provider, m.key_env, m.key_literal) != PIC_CRED_NONE) {
+        return 0;
+    }
+    (void)snprintf(why, sizeof why, "%s has no credential: %s is not set and nothing is stored.", m.provider, m.key_env);
+    login_open(a, m.provider, why);
+    return 1;
+}
 
 static void start_request(app *a, const char *msg, const tui_attachment *images, size_t nimages) {
     const char *args[4 + 2 * PIC_REQUEST_IMAGES + 2];
     char paths[PIC_REQUEST_IMAGES][24];
     int fds[PIC_REQUEST_IMAGES], n = 0, nfd = 0, bad = 0;
-    if (unlock_for(a, a->model) != 0) {
+    if (needs_login(a, a->model)) {
         tui_editor_set(a->ed, msg);
+        return;
+    }
+    if (request_locked(a, a->model, AFTER_SEND, msg, images, nimages)) {
         return;
     }
     args[n++] = "--json";
@@ -1297,8 +1328,8 @@ static int drop_unfinished(app *a) {
  * request's. */
 static void resume_unfinished(app *a) {
     const char *args[] = {"--json", "--commands", "run", "--session", a->conversation, NULL};
-    if (unlock_for(a, a->unfinished_model[0] ? a->unfinished_model : a->model) != 0) { /* its own model's key */
-        return;
+    if (request_locked(a, a->unfinished_model[0] ? a->unfinished_model : a->model, AFTER_RESUME, "", NULL, 0)) {
+        return; /* its own model's key; it resumes once the store opens */
     }
     if (spawn_in(a, &a->run, args, 1) != 0) {
         notice(a, RED, "pic: could not resume the request: %s", strerror(errno));
@@ -1316,7 +1347,7 @@ static void compact_start(app *a, const char *focus) {
         notice(a, RED, "Nothing to compact (session too small)");
         return;
     }
-    if (unlock_for(a, a->model) != 0) {
+    if (request_locked(a, a->model, AFTER_COMPACT, focus, NULL, 0)) {
         return;
     }
     if (spawn_in(a, &a->run, args, 0) != 0) {
@@ -2757,7 +2788,7 @@ static void ov_add(app *a, const char *label, const char *id, int on) {
     a->ov_n++;
 }
 
-static int ov_filterable(const app *a) { return a->ov == OV_SCOPED || a->ov == OV_TREE; }
+static int ov_filterable(const app *a) { return a->ov == OV_SCOPED || a->ov == OV_TREE || a->ov == OV_LOGIN_PROVIDER; }
 
 /* The rows that match the filter, best first (all, in order, with none). */
 static void ov_refilter(app *a) {
@@ -3848,6 +3879,21 @@ static void ov_enter(app *a) {
         ov_free(a);
         trust_save(a, strcmp(id, "yes") == 0);
         break;
+    case OV_LOGIN: {
+        char provider[64];
+        (void)snprintf(provider, sizeof provider, "%s", a->ov_data ? a->ov_data : "");
+        ov_free(a);
+        login_begin(a, provider, strcmp(id, "oauth") == 0);
+        break;
+    }
+    case OV_LOGIN_PROVIDER:
+        ov_free(a);
+        if (pic_cred_oauth_label(id)) {
+            login_open(a, id, "Signing in stores the subscription's tokens, sealed, in ~/.pic/pic.sqlite.");
+        } else {
+            login_begin(a, id, 0);
+        }
+        break;
     default: /* OV_SHARE */
         if (strcmp(id, "yes") == 0) {
             share_run(a);
@@ -4041,8 +4087,8 @@ static const struct {
     {"trust", "[yes|no]", "save the workspace trust decision"},
     {"changelog", "", "show what changed"},
     {"bug", "TEXT", "record a bug report (kept locally, sent nowhere)"},
-    {"login", "[PROVIDER]", "store a provider's API key, sealed (default: the model's provider)"},
-    {"logout", "[PROVIDER]", "remove a stored API key"},
+    {"login", "[PROVIDER]", "sign in with a subscription or store an API key, sealed (default: the model's provider)"},
+    {"logout", "[PROVIDER]", "remove a stored sign-in or API key"},
     {"hotkeys", "", "show keyboard shortcuts"},
     {"help", "[TOPIC]", "keys and commands, or a topic of the manual (pic help)"},
     {"quit", "", "quit pic"},
@@ -4447,45 +4493,529 @@ static const char hotkeys_extra[] =
     "Defaults that differ from Pi are in the README (Mac Terminal and iTerm2 send these without Option as Meta).\n"
     "Rebind any action in ~/.pic/keybindings.json (Pi's format); /reload applies it.";
 
-/* /login [PROVIDER]: pic login in this process, on the terminal (key and
- * passphrase with echo off), so the unlocked store serves this session's
- * requests without asking again. */
-static void login(app *a, const char *arg) {
-    pic_model m;
-    char provider[64], name[128], key[2 * PIC_CRED_KEY_CAP], prompt[128], err[256] = "";
-    long n;
-    int rc = -1;
-    if (*arg) {
-        (void)snprintf(provider, sizeof provider, "%s", arg);
-    } else {
-        (void)snprintf(provider, sizeof provider, "%.*s", (int)strcspn(a->model, "/"), a->model);
-    }
+/* ---- /login: a provider, a method, then the sign-in or the key, in place --------
+ * As Pi's (oauth-selector.ts and its login dialog): the picker shows what each
+ * provider uses now; a provider with a subscription sign-in asks which method;
+ * the key and the store's passphrase are typed into masked fields (paste
+ * works); a sign-in runs as `pic auth login PROVIDER --pipe` in a child, whose
+ * JSON lines give the address to open, and Esc or Ctrl-C cancels it. Nothing
+ * is printed outside the interface, and nothing ends pic. */
+
+/* PROVIDER's settings into m: 0, or -1 with the notice shown. */
+static int login_provider(app *a, const char *provider, pic_model *m) {
+    char name[128], err[256];
     (void)snprintf(name, sizeof name, "%s/x", provider);
-    if (pic_model_resolve(name, &m, err, sizeof err) != 0 || strcmp(m.provider, provider) != 0) {
+    if (pic_model_resolve(name, m, err, sizeof err) != 0 || strcmp(m->provider, provider) != 0) {
         notice(a, RED, "unknown provider %s (/login PROVIDER; pic models --all lists them)", provider);
+        return -1;
+    }
+    return 0;
+}
+
+/* What PROVIDER uses now, as a request would find it. */
+static void login_state(const char *provider, char *out, size_t cap) {
+    pic_model m;
+    char err[256], name[128];
+    const char *label = pic_cred_oauth_label(provider);
+    (void)snprintf(name, sizeof name, "%s/x", provider);
+    if (pic_model_resolve(name, &m, err, sizeof err) != 0) {
+        (void)snprintf(out, cap, "\xe2\x80\xa2 unknown");
         return;
     }
-    (void)tui_render_pause(a->r);
-    tui_term_restore();
-    (void)snprintf(prompt, sizeof prompt, "API key for %s: ", provider);
-    n = pic_tty_secret(prompt, key, sizeof key, err, sizeof err);
-    if (n >= 0) {
-        rc = pic_cred_login(provider, key, err, sizeof err);
+    switch (pic_cred_source_of(provider, m.key_env, m.key_literal)) {
+    case PIC_CRED_STORED_OAUTH:
+        (void)snprintf(out, cap, "\xe2\x9c\x93 signed in (%s)", label ? label : "subscription");
+        break;
+    case PIC_CRED_STORED_KEY:
+        (void)snprintf(out, cap, "\xe2\x9c\x93 API key (stored)");
+        break;
+    case PIC_CRED_ENV:
+        (void)snprintf(out, cap, "\xe2\x9c\x93 env: %s", m.key_env);
+        break;
+    case PIC_CRED_LITERAL:
+        (void)snprintf(out, cap, "\xe2\x9c\x93 models.json");
+        break;
+    default:
+        (void)snprintf(out, cap, m.key_env[0] ? "\xe2\x80\xa2 not configured" : "\xe2\x80\xa2 no key needed");
     }
-    pic_cred_wipe(key, sizeof key);
-    reset_screen(a);
-    if (rc != 0) {
+}
+
+static int login_pick_row(void *ctx, const char *provider) {
+    app *a = ctx;
+    char row[256], state[160];
+    login_state(provider, state, sizeof state);
+    (void)snprintf(row, sizeof row, "%-14s %s%s", provider, state,
+                   pic_cred_oauth_label(provider) ? "  [subscription or API key]" : "");
+    ov_add(a, row, provider, 0);
+    return 0;
+}
+
+/* The provider picker, the model's provider selected. */
+static void login_picker(app *a) {
+    char current[64];
+    (void)snprintf(current, sizeof current, "%.*s", (int)strcspn(a->model, "/"), a->model);
+    ov_open(a, OV_LOGIN_PROVIDER, "Log in  (type to filter \xc2\xb7 up/down \xc2\xb7 enter: choose \xc2\xb7 esc)",
+            "Choose a provider; each shows what it uses now.");
+    (void)pic_providers_each(login_pick_row, a);
+    ov_refilter(a);
+    for (size_t i = 0; i < a->ov_m; i++) {
+        if (strcmp(a->ov_id[a->ov_order[i]], current) == 0) {
+            a->ov_sel = (int)i;
+        }
+    }
+}
+
+/* The method for PROVIDER: its subscription sign-in, when it has one, or an API key. */
+static void login_open(app *a, const char *provider, const char *why) {
+    const char *label = pic_cred_oauth_label(provider);
+    char title[160];
+    (void)snprintf(title, sizeof title, "Log in to %s  (up/down \xc2\xb7 enter: choose \xc2\xb7 esc)", provider);
+    ov_open(a, OV_LOGIN, title, why);
+    if (label) {
+        ov_add(a, label, "oauth", 0);
+    }
+    ov_add(a, "Paste an API key", "api_key", 0);
+    ov_refilter(a);
+    a->ov_data = strdup(provider);
+}
+
+static void login_drop_pending(app *a) {
+    for (size_t i = 0; i < a->lg_pending_n; i++) {
+        free(a->lg_pending_img[i].data);
+    }
+    free(a->lg_pending_img);
+    free(a->lg_pending);
+    a->lg_pending = NULL;
+    a->lg_pending_img = NULL;
+    a->lg_pending_n = 0;
+    a->lg_request = 0;
+}
+
+static void login_end(app *a) {
+    login_drop_pending(a);
+    pic_cred_wipe(a->lg_field, sizeof a->lg_field);
+    pic_cred_wipe(a->lg_key, sizeof a->lg_key);
+    pic_cred_wipe(a->lg_pass, sizeof a->lg_pass);
+    a->lg_len = 0;
+    a->lg = LG_NONE;
+    a->lg_url[0] = a->lg_code[0] = a->lg_msg[0] = a->lg_err[0] = '\0';
+    a->lg_cancel_ms = 0;
+}
+
+/* The passphrase typed into the field, as the platform's secret source for
+ * one unlock (the host's would ask on the terminal under the interface). */
+static const char *lg_secret_text;
+
+static int login_secret(int fresh, unsigned char *buf, size_t cap, size_t *len, int *stretch, char *err, size_t errcap) {
+    size_t n = lg_secret_text ? strlen(lg_secret_text) : 0;
+    (void)fresh;
+    if (n == 0 || n > cap) {
+        (void)snprintf(err, errcap, "the passphrase is empty or too long");
+        return -1;
+    }
+    memcpy(buf, lg_secret_text, n);
+    *len = n;
+    *stretch = 1;
+    return 0;
+}
+
+static int login_unlock(const char *pass, char *err, size_t errcap) {
+    static pic_platform p;
+    const pic_platform *was = pic_platform_get();
+    int rc;
+    p = *was;
+    p.secret_key = login_secret;
+    lg_secret_text = pass;
+    pic_platform_set(&p);
+    rc = pic_cred_prepare(err, errcap);
+    pic_platform_set(was);
+    lg_secret_text = NULL;
+    return rc;
+}
+
+static void login_save_key(app *a) {
+    pic_model m;
+    char err[256] = "";
+    int ok = login_provider(a, a->lg_provider, &m) == 0, rc = ok ? pic_cred_login(a->lg_provider, a->lg_key, err, sizeof err) : -1;
+    char provider[64];
+    (void)snprintf(provider, sizeof provider, "%s", a->lg_provider);
+    login_end(a);
+    draw(a); /* the panel goes before the notice is added, so no frame repaints it */
+    if (ok && rc != 0) {
         notice(a, RED, "pic: %s", err);
-    } else if (m.key_env[0] && getenv(m.key_env) && *getenv(m.key_env)) {
-        notice(a, DIM, "Saved the API key for %s, sealed, in ~/.pic/pic.sqlite; %s is set and takes precedence.", provider,
-               m.key_env);
-    } else {
+    } else if (ok && m.key_env[0] && getenv(m.key_env) && *getenv(m.key_env)) {
+        notice(a, DIM, "Saved the API key for %s, sealed, in ~/.pic/pic.sqlite; %s is set and takes precedence.",
+               provider, m.key_env);
+    } else if (ok) {
         notice(a, DIM, "Saved the API key for %s, sealed, in ~/.pic/pic.sqlite.", provider);
     }
 }
 
-static int add_key_name(void *ctx, const char *name, long long created_ms, long long used_ms) {
+static void login_start(app *a) {
+    const char *args[] = {"auth", "login", a->lg_provider, "--pipe", NULL};
+    if (spawn_in(a, &a->lg_child, args, 1) != 0) {
+        notice(a, RED, "pic: could not start the sign-in");
+        login_end(a);
+        return;
+    }
+    a->lg = LG_WAIT;
+    (void)snprintf(a->lg_msg, sizeof a->lg_msg, "Starting the sign-in\xe2\x80\xa6");
+}
+
+/* The store's passphrase when it is still locked (or new), then STEP. */
+static void login_store_then(app *a, int key_step) {
+    int st = pic_cred_state();
+    if (st == PIC_CRED_OPEN) {
+        if (key_step) {
+            login_save_key(a);
+        } else {
+            login_start(a);
+        }
+        return;
+    }
+    a->lg = st == PIC_CRED_NEW ? LG_PASS_NEW : LG_PASS;
+}
+
+/* Starts METHOD (OAUTH: the sign-in, else a key) for PROVIDER. */
+static void login_begin(app *a, const char *provider, int oauth) {
+    pic_model m;
+    if (login_provider(a, provider, &m) != 0) {
+        return;
+    }
+    login_end(a);
+    (void)snprintf(a->lg_provider, sizeof a->lg_provider, "%s", provider);
+    a->lg_oauth = oauth;
+    if (oauth) {
+        login_store_then(a, 0);
+    } else {
+        a->lg = LG_KEY;
+    }
+}
+
+static void login_hold(app *a, const char *provider, int after, const char *msg, const tui_attachment *images,
+                       size_t nimages) {
+    login_end(a);
+    (void)snprintf(a->lg_provider, sizeof a->lg_provider, "%s", provider);
+    a->lg_request = 1;
+    a->lg_after = after;
+    a->lg_pending = strdup(msg);
+    if (nimages && (a->lg_pending_img = calloc(nimages, sizeof *a->lg_pending_img))) {
+        for (size_t i = 0; i < nimages; i++) {
+            if ((a->lg_pending_img[i].data = malloc(images[i].len ? images[i].len : 1))) {
+                memcpy(a->lg_pending_img[i].data, images[i].data, images[i].len);
+                a->lg_pending_img[i].len = images[i].len;
+                a->lg_pending_n++;
+            }
+        }
+    }
+    a->lg = LG_PASS;
+}
+
+/* Esc or Ctrl-C: back to the editor. A running sign-in is asked to stop (it
+ * closes its listener and exits); a stubborn one is killed after 3 s. */
+static void login_cancel(app *a) {
+    if (a->lg == LG_WAIT) {
+        if (!a->lg_cancel_ms) {
+            (void)kill(a->lg_child.pid, SIGTERM);
+            a->lg_cancel_ms = now_ms();
+            (void)snprintf(a->lg_msg, sizeof a->lg_msg, "Cancelling\xe2\x80\xa6");
+        }
+        return;
+    }
+    if (a->lg_request) { /* a held message goes back to the editor */
+        if (a->lg_pending && a->lg_after == AFTER_SEND) {
+            tui_editor_set(a->ed, a->lg_pending);
+        }
+        login_end(a);
+        draw(a);
+        notice(a, DIM, a->lg_after == AFTER_SEND ? "The store stays locked; the message is back in the editor."
+                                                  : "The store stays locked.");
+        return;
+    }
+    login_end(a);
+    draw(a);
+    notice(a, DIM, "Login cancelled.");
+}
+
+static void login_clear_field(app *a) {
+    pic_cred_wipe(a->lg_field, sizeof a->lg_field);
+    a->lg_len = 0;
+}
+
+static void login_submit(app *a) {
+    char err[512] = "";
+    a->lg_field[a->lg_len] = '\0';
+    a->lg_err[0] = '\0';
+    switch (a->lg) {
+    case LG_KEY:
+        if (pic_cred_check("the key", a->lg_field, err, sizeof err) != 0) {
+            (void)snprintf(a->lg_err, sizeof a->lg_err, "%s", err);
+            return;
+        }
+        memcpy(a->lg_key, a->lg_field, a->lg_len + 1);
+        login_clear_field(a);
+        login_store_then(a, 1);
+        return;
+    case LG_PASS_NEW:
+        if (!a->lg_len) {
+            (void)snprintf(a->lg_err, sizeof a->lg_err, "the passphrase is empty");
+            return;
+        }
+        memcpy(a->lg_pass, a->lg_field, a->lg_len + 1);
+        login_clear_field(a);
+        a->lg = LG_PASS_AGAIN;
+        return;
+    case LG_PASS_AGAIN:
+        if (strcmp(a->lg_field, a->lg_pass) != 0) {
+            (void)snprintf(a->lg_err, sizeof a->lg_err, "the two passphrases differ; type a new one");
+            login_clear_field(a);
+            pic_cred_wipe(a->lg_pass, sizeof a->lg_pass);
+            a->lg = LG_PASS_NEW;
+            return;
+        }
+        /* fall through: make the store with it */
+    case LG_PASS:
+        if (login_unlock(a->lg_field, err, sizeof err) != 0) {
+            (void)snprintf(a->lg_err, sizeof a->lg_err, "%s", err);
+            login_clear_field(a);
+            if (a->lg == LG_PASS_AGAIN) {
+                a->lg = LG_PASS_NEW;
+            }
+            return;
+        }
+        login_clear_field(a);
+        pic_cred_wipe(a->lg_pass, sizeof a->lg_pass);
+        if (a->lg_request) { /* the held request goes now */
+            int after = a->lg_after;
+            char *msg = a->lg_pending;
+            tui_attachment *img = a->lg_pending_img;
+            size_t n = a->lg_pending_n;
+            a->lg_pending = NULL;
+            a->lg_pending_img = NULL;
+            a->lg_pending_n = 0;
+            login_end(a);
+            draw(a);
+            if (after == AFTER_RESUME) {
+                resume_unfinished(a);
+            } else if (after == AFTER_COMPACT) {
+                compact_start(a, msg ? msg : "");
+            } else if (msg) {
+                start_request(a, msg, img, n);
+            }
+            for (size_t i = 0; i < n; i++) {
+                free(img[i].data);
+            }
+            free(img);
+            free(msg);
+        } else if (a->lg_oauth) {
+            login_start(a);
+        } else {
+            login_save_key(a);
+        }
+        return;
+    case LG_WAIT: /* a pasted redirect, for the child to check */
+        if (a->lg_len && a->lg_child.in >= 0) {
+            a->lg_field[a->lg_len++] = '\n';
+            if (write(a->lg_child.in, a->lg_field, a->lg_len) == (ssize_t)a->lg_len) {
+                (void)snprintf(a->lg_msg, sizeof a->lg_msg, "Checking the pasted address\xe2\x80\xa6");
+            }
+        }
+        login_clear_field(a);
+        return;
+    default:
+        return;
+    }
+}
+
+static void login_type(app *a, const char *s, size_t n) {
+    for (size_t i = 0; i < n && a->lg_len + 2 < sizeof a->lg_field; i++) {
+        if ((unsigned char)s[i] >= 0x20 && s[i] != 0x7f) { /* a paste's newlines and controls are dropped */
+            a->lg_field[a->lg_len++] = s[i];
+        }
+    }
+    a->lg_err[0] = '\0';
+}
+
+static void login_key_in(app *a, const tui_key *k) {
+    switch (k->kind) {
+    case TUI_KEY_ESC:
+    case TUI_KEY_CTRL_C:
+        login_cancel(a);
+        break;
+    case TUI_KEY_ENTER:
+        login_submit(a);
+        break;
+    case TUI_KEY_BACKSPACE:
+        while (a->lg_len > 0 && ((unsigned char)a->lg_field[a->lg_len - 1] & 0xC0) == 0x80) {
+            a->lg_len--;
+        }
+        if (a->lg_len > 0) {
+            a->lg_len--;
+        }
+        break;
+    case TUI_KEY_CHAR:
+        login_type(a, k->text, strlen(k->text));
+        break;
+    case TUI_KEY_PASTE:
+        if (k->paste) {
+            login_type(a, k->paste, k->paste_len);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* The running sign-in's lines and, once it has ended, its result in place. */
+static void login_pump(app *a) {
+    child *c = &a->lg_child;
+    int done = drain(c), status = 0;
+    char *nl;
+    while (c->outbuf.buf && (nl = memchr(c->outbuf.buf, '\n', c->outbuf.len))) {
+        size_t used = (size_t)(nl - c->outbuf.buf) + 1;
+        *nl = '\0';
+        if (c->outbuf.buf[0] == '{') {
+            char *type = jget(a, c->outbuf.buf, "$.type");
+            if (type && strcmp(type, "auth_url") == 0) {
+                char *url = jget(a, c->outbuf.buf, "$.url");
+                (void)snprintf(a->lg_url, sizeof a->lg_url, "%s", url ? url : "");
+                (void)snprintf(a->lg_msg, sizeof a->lg_msg, "Waiting for the browser\xe2\x80\xa6");
+                free(url);
+            } else if (type && strcmp(type, "device_code") == 0) {
+                char *uri = jget(a, c->outbuf.buf, "$.uri"), *code = jget(a, c->outbuf.buf, "$.code");
+                (void)snprintf(a->lg_url, sizeof a->lg_url, "%s", uri ? uri : "");
+                (void)snprintf(a->lg_code, sizeof a->lg_code, "%s", code ? code : "");
+                (void)snprintf(a->lg_msg, sizeof a->lg_msg, "Waiting for the code to be entered\xe2\x80\xa6");
+                free(uri);
+                free(code);
+            } else if (type && strcmp(type, "progress") == 0) {
+                char *m = jget(a, c->outbuf.buf, "$.message");
+                (void)snprintf(a->lg_msg, sizeof a->lg_msg, "%s", m ? m : "");
+                free(m);
+            }
+            free(type);
+        }
+        memmove(c->outbuf.buf, c->outbuf.buf + used, c->outbuf.len - used + 1);
+        c->outbuf.len -= used;
+    }
+    if (a->lg_cancel_ms > 0 && now_ms() - a->lg_cancel_ms > 3000) {
+        (void)kill(c->pid, SIGKILL);
+        a->lg_cancel_ms = -1;
+    }
+    if (!done) {
+        return;
+    }
+    while (waitpid(c->pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (c->in >= 0) {
+        close(c->in);
+        c->in = -1;
+    }
+    a->lg = LG_NONE;
+    draw(a); /* the panel goes before the notice is added, so no frame repaints it */
+    if (a->lg_cancel_ms) {
+        notice(a, DIM, "Sign-in cancelled.");
+    } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        notice(a, DIM, "Signed in to %s (%s), sealed in ~/.pic/pic.sqlite.", a->lg_provider,
+               pic_cred_oauth_label(a->lg_provider));
+    } else {
+        char *e = c->errbuf.buf ? c->errbuf.buf : "", *last = e;
+        for (char *p = e; *p; p++) { /* the last line it wrote */
+            if (*p == '\n' && p[1]) {
+                last = p + 1;
+            }
+        }
+        if (strncmp(last, "pic: ", 5) == 0) {
+            last += 5;
+        }
+        notice(a, RED, "Sign-in failed: %.*s", (int)strcspn(last, "\n"), *last ? last : "the sign-in ended");
+    }
+    free(c->outbuf.buf);
+    free(c->errbuf.buf);
+    memset(c, 0, sizeof *c);
+    c->in = c->out = c->err = -1;
+    login_end(a);
+}
+
+static void login_lines(app *a, tui_lines *tail) {
+    char line[2400];
+    const char *label = pic_cred_oauth_label(a->lg_provider);
+    int w = a->cols > 8 ? a->cols - 2 : 8;
+    if (a->lg == LG_WAIT) {
+        (void)snprintf(line, sizeof line, "%s for %s  (esc: cancel)", label ? label : "Sign in", a->lg_provider);
+        add_fit(tail, BOLD, line, a->cols);
+        if (a->lg_code[0]) {
+            (void)snprintf(line, sizeof line, "Open the page below and enter the code %s", a->lg_code);
+            add_fit(tail, "", line, a->cols);
+        } else if (a->lg_url[0]) {
+            add_fit(tail, "", "Open this URL to sign in (the browser should have opened it):", a->cols);
+        }
+        for (size_t at = 0, n = strlen(a->lg_url); at < n; at += (size_t)w) { /* the whole address, wrapped */
+            (void)snprintf(line, sizeof line, "  %.*s", w, a->lg_url + at);
+            add_fit(tail, CYAN, line, a->cols);
+        }
+        add_fit(tail, DIM, a->lg_msg, a->cols);
+        add_fit(tail, DIM, "If the browser cannot reach this machine, paste the address it ends on and press enter:", a->cols);
+        { /* the address up to its query: the code after it stays off the screen */
+            const char *q = memchr(a->lg_field, '?', a->lg_len);
+            int shown = q ? (int)(q - a->lg_field) : (int)a->lg_len;
+            (void)snprintf(line, sizeof line, "> %.*s%s", shown, a->lg_field, q ? "?\xe2\x80\xa6" : "");
+        }
+        add_fit(tail, "", line, a->cols);
+        return;
+    }
+    {
+        const char *prompt = a->lg == LG_KEY ? "API key for %s:"
+                             : a->lg == LG_PASS_NEW ? "New passphrase for pic's credential store:"
+                             : a->lg == LG_PASS_AGAIN ? "Same passphrase again:"
+                                                      : "Passphrase for pic's credential store:";
+        char head[160], dots[3 * 48 + 1] = "";
+        size_t shown = 0;
+        (void)snprintf(head, sizeof head, prompt, a->lg_provider);
+        for (size_t i = 0; i < a->lg_len; i++) {
+            if (((unsigned char)a->lg_field[i] & 0xC0) != 0x80 && shown < 48) {
+                memcpy(dots + 3 * shown++, "\xe2\x80\xa2", 3);
+            }
+        }
+        dots[3 * shown] = '\0';
+        add_fit(tail, BOLD, a->lg == LG_KEY ? "Log in with an API key" : "pic's credential store", a->cols);
+        if (a->lg_request) {
+            (void)snprintf(line, sizeof line, "The key for %s is in pic's credential store; your message is sent once it opens.",
+                           a->lg_provider);
+            add_fit(tail, DIM, line, a->cols);
+        }
+        (void)snprintf(line, sizeof line, "%s %s%s", head, dots, a->lg_len > 48 ? "\xe2\x80\xa6" : "");
+        add_fit(tail, "", line, a->cols);
+        if (a->lg_err[0]) {
+            add_fit(tail, RED, a->lg_err, a->cols);
+        }
+        add_fit(tail, DIM,
+                a->lg == LG_KEY ? "enter: save \xc2\xb7 esc: cancel \xc2\xb7 paste works; the key is sealed in ~/.pic/pic.sqlite"
+                                : "enter: unlock \xc2\xb7 esc: cancel; the passphrase seals every stored key",
+                a->cols);
+    }
+}
+
+/* /login [PROVIDER]: the provider picker, or PROVIDER's method. */
+static void login(app *a, const char *arg) {
+    pic_model m;
+    if (!*arg) {
+        login_picker(a);
+        return;
+    }
+    if (login_provider(a, arg, &m) != 0) {
+        return;
+    }
+    if (pic_cred_oauth_label(arg)) {
+        login_open(a, arg, "Signing in stores the subscription's tokens, sealed, in ~/.pic/pic.sqlite.");
+    } else {
+        login_begin(a, arg, 0);
+    }
+}
+
+static int add_key_name(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
     text *t = ctx;
+    (void)kind;
     (void)created_ms;
     (void)used_ms;
     if (t->len) {
@@ -4497,6 +5027,7 @@ static int add_key_name(void *ctx, const char *name, long long created_ms, long 
 
 /* /logout [PROVIDER]: without one, the stored names (Pi lists them). */
 static void logout(app *a, const char *arg) {
+    pic_cred_source was;
     if (!*arg) {
         text t = {NULL, 0, 0};
         (void)pic_cred_each(add_key_name, &t);
@@ -4509,9 +5040,11 @@ static void logout(app *a, const char *arg) {
         free(t.buf);
         return;
     }
+    was = pic_cred_source_of(arg, NULL, NULL);
     switch (pic_cred_logout(arg)) {
     case 1:
-        notice(a, DIM, "Removed the stored API key for %s. Environment variables and models.json config are unchanged.", arg);
+        notice(a, DIM, "Removed the %s for %s. Environment variables and models.json config are unchanged.",
+               was == PIC_CRED_STORED_OAUTH ? "sign-in" : "stored API key", arg);
         break;
     case 0:
         notice(a, DIM, "No stored credentials for %s. Environment variables and models.json config are unchanged.", arg);
@@ -5311,7 +5844,13 @@ static void on_key(app *a, tui_key *k) {
     if (a->hs.on && hs_key(a, k)) {
         return;
     }
+    if (a->lg) {
+        a->esc_at = 0; /* an Esc here cancels; it never starts an Esc Esc */
+        login_key_in(a, k);
+        return;
+    }
     if (a->ov) {
+        a->esc_at = 0;
         overlay_key(a, k);
         return;
     }
@@ -5760,7 +6299,7 @@ int pic_tui_main(const pic_tui_options *o) {
         open_picker(&a);
     }
     while (!a.quit) {
-        struct pollfd p[6]; /* stdin, wake, the request's two pipes, the catalog refresh, a "!" command */
+        struct pollfd p[8]; /* stdin, wake, the request's two pipes, the catalog refresh, a "!" command, a sign-in */
         int n = 0, timeout = -1;
         tui_key k;
         if (resized) {
@@ -5785,6 +6324,12 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.bash.running && a.bash.c.out >= 0) {
             p[n++] = (struct pollfd){a.bash.c.out, POLLIN, 0};
         }
+        if (a.lg == LG_WAIT && a.lg_child.out >= 0) {
+            p[n++] = (struct pollfd){a.lg_child.out, POLLIN, 0};
+        }
+        if (a.lg == LG_WAIT && a.lg_child.err >= 0) {
+            p[n++] = (struct pollfd){a.lg_child.err, POLLIN, 0};
+        }
         if (a.refreshing && timeout < 0) {
             timeout = 250; /* notice the refresh ending */
         }
@@ -5793,6 +6338,9 @@ int pic_tui_main(const pic_tui_options *o) {
         }
         if (a.bash.running) {
             timeout = 50; /* the command may exit without closing its pipe (a background child) */
+        }
+        if (a.lg == LG_WAIT && (timeout < 0 || timeout > 200)) {
+            timeout = 200; /* a cancelled sign-in's deadline */
         }
         if (tui_keys_waiting(a.keys)) {
             timeout = 50; /* a lone Esc, or the start of a sequence */
@@ -5865,7 +6413,15 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.refreshing) {
             pump_refresh(&a);
         }
+        if (a.lg == LG_WAIT) {
+            login_pump(&a);
+        }
     }
+    if (a.lg == LG_WAIT) { /* quitting under a sign-in: it closes its listener and ends */
+        (void)kill(a.lg_child.pid, SIGTERM);
+        (void)waitpid(a.lg_child.pid, NULL, 0);
+    }
+    login_end(&a);
     if (a.bash.running) { /* quitting under a "!" command: it does not outlive pic */
         long t0 = now_ms();
         int level = 0;

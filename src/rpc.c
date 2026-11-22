@@ -20,6 +20,7 @@
 #include "catalog.h"
 #include "commands.h"
 #include "compact.h"
+#include "cred.h"
 #include "hooks.h"
 #include "net.h"
 #include "platform.h"
@@ -1059,6 +1060,75 @@ static void set_enabled(const char *line, const char *type, const char *key) {
     }
 }
 
+/* ---- credentials -------------------------------------------------------------------- */
+
+/* login {provider}: the provider's subscription sign-in. stdout carries the
+ * protocol, so the sign-in's messages (the URL) go to stderr, the browser
+ * opens, and the redirect alone completes it (nothing is pasted); the
+ * store's passphrase is asked on the controlling terminal. A provider
+ * without one is an error: an API key is stored with `pic login`. */
+static void rpc_auth_login(const char *line) {
+    char *provider = jtext(line, "$.provider"), err[512];
+    if (!provider || !*provider) {
+        fail(line, "login", "login needs a provider");
+    } else if (!pic_cred_oauth_label(provider)) {
+        (void)snprintf(err, sizeof err, "%.64s has no subscription sign-in: store its API key with `pic login %.64s`", provider,
+                       provider);
+        fail(line, "login", err);
+    } else if (pic_cred_oauth_login(provider, PIC_CRED_NO_TERMINAL, err, sizeof err) != 0) {
+        fail(line, "login", err);
+    } else {
+        char *q = quote(provider), *data = sqlite3_mprintf("{\"provider\":%s,\"type\":\"%s\"}", q ? q : "\"\"", "oauth");
+        ok(line, "login", data);
+        sqlite3_free(data);
+        free(q);
+    }
+    free(provider);
+}
+
+/* logout {provider}: removes its stored sign-in or key; data.removed says whether there was one. */
+static void rpc_auth_logout(const char *line) {
+    char *provider = jtext(line, "$.provider");
+    int rc = provider && *provider ? pic_cred_logout(provider) : -2;
+    if (rc == -2) {
+        fail(line, "logout", "logout needs a provider");
+    } else if (rc < 0) {
+        fail(line, "logout", "cannot write ~/.pic/pic.sqlite");
+    } else {
+        ok(line, "logout", rc ? "{\"removed\":true}" : "{\"removed\":false}");
+    }
+    free(provider);
+}
+
+static int rpc_auth_row(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
+    sqlite3_str *out = ctx;
+    const char *label = pic_cred_oauth_label(name);
+    char *q = quote(name), *l = label ? quote(label) : NULL;
+    sqlite3_str_appendf(out, "%s{\"provider\":%s,\"type\":\"%s\"%s%s,\"createdAt\":%lld,\"lastUsedAt\":%lld}",
+                        sqlite3_str_length(out) > 16 ? "," : "", q ? q : "\"\"", strcmp(kind, "oauth") == 0 ? "oauth" : "api_key",
+                        l && strcmp(kind, "oauth") == 0 ? ",\"label\":" : "", l && strcmp(kind, "oauth") == 0 ? l : "",
+                        created_ms, used_ms);
+    free(q);
+    free(l);
+    return 0;
+}
+
+/* get_auth_status: each stored credential's provider, type and dates; never a value. */
+static void rpc_auth_status(const char *line) {
+    sqlite3_str *out = sqlite3_str_new(NULL);
+    char *data;
+    sqlite3_str_appendall(out, "{\"credentials\":[");
+    if (pic_cred_each(rpc_auth_row, out) != 0) {
+        sqlite3_free(sqlite3_str_finish(out));
+        fail(line, "get_auth_status", "cannot read ~/.pic/pic.sqlite");
+        return;
+    }
+    sqlite3_str_appendall(out, "]}");
+    data = sqlite3_str_finish(out);
+    ok(line, "get_auth_status", data);
+    sqlite3_free(data);
+}
+
 static void set_session_name(pic_store *s, const char *line) {
     char *name = jtext(line, "$.name"), *trimmed = name ? sqlv("SELECT trim(?1, ' ' || char(9, 10, 13))", name, NULL) : NULL;
     if (!trimmed || !*trimmed) {
@@ -1706,7 +1776,7 @@ static int journal_free(const char *type) {
     static const char *const names[] = {"get_available_models", "get_available_thinking_levels", "get_commands", "set_model",
                                         "cycle_model", "set_thinking_level", "cycle_thinking_level", "set_steering_mode",
                                         "set_follow_up_mode", "set_auto_compaction", "set_auto_retry", "abort_retry",
-                                        "abort", "abort_bash", "steer", "follow_up", "clear_queue", "login", "logout",
+                                        "abort", "abort_bash", "steer", "follow_up", "clear_queue", "login", "logout", "get_auth_status",
                                         "extension_ui_response"};
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
         if (strcmp(type, names[i]) == 0) {
@@ -1858,8 +1928,12 @@ static void command(const char *line) {
         hold(line, type);
     } else if (strcmp(type, "clear_queue") == 0) {
         clear_held(line);
-    } else if (strcmp(type, "login") == 0 || strcmp(type, "logout") == 0) {
-        fail(line, type, "pic does not support subscription (OAuth) login: set the provider's API key (pic models lists them)");
+    } else if (strcmp(type, "login") == 0) {
+        rpc_auth_login(line);
+    } else if (strcmp(type, "logout") == 0) {
+        rpc_auth_logout(line);
+    } else if (strcmp(type, "get_auth_status") == 0) {
+        rpc_auth_status(line);
     } else if (strcmp(type, "extension_ui_response") == 0) {
         fail(line, type, "pic has no extensions, so there is no extension UI to answer");
     }
