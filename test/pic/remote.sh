@@ -250,10 +250,9 @@ done_ok() { # PID WHAT: the phone's script ran to its end
     [ "$rc" = 0 ] || fail "$2: phone exit $rc"
 }
 DEV1=$(uq "SELECT lower(hex(id)) FROM picu_remote_device WHERE paired_ms = (SELECT min(paired_ms) FROM picu_remote_device)")
-DEV1B=$(uq "SELECT replace(replace(rtrim(substr(base64(id), 1, 22), '='), '+', '-'), '/', '_') FROM picu_remote_device WHERE lower(hex(id)) = '$DEV1'" 2>/dev/null || true)
 
 # A conversation to look at: one request, finished.
-serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse"
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse"
 pic ask 'first question' > /dev/null 2> "$T/ask.err" || fail "ask: $(cat "$T/ask.err")"
 SID=$(q "SELECT id FROM pic_session ORDER BY updated_ms DESC LIMIT 1")
 SESS="$DB/$SID"
@@ -310,3 +309,64 @@ nosession 3000
 EOS
 done_ok $PR "wrong channel"
 printf 'PASS: a known static key on another device'"'"'s channel gets no answer\n'
+
+# A prompt while nothing runs is a keyed admission: one request under rc:DEVICE:KEY, in a process of
+# its own, with the conversation's model; the same key again reports it and starts nothing more.
+script "$T/ph1" <<EOS
+send {"type":"sync","session":"$SESS","seq":-1}
+expect "running":false
+cmd k-prompt-000000001 {"type":"command","session":"$SESS","key":"k-prompt-000000001","payload":{"type":"prompt","message":"from the phone"}}
+expect "command":"prompt","success":true
+expect "status":"answered"
+count "text":"from the phone" 2
+send {"type":"command","session":"$SESS","key":"k-prompt-000000001","payload":{"type":"prompt","message":"from the phone"}}
+expect "command":"prompt","success":true
+sleep 1000
+EOS
+done_ok $PR prompt
+[ "$(q "SELECT count(*) FROM pic_submission WHERE request_key LIKE 'rc:%:k-prompt-000000001'")" = 1 ] ||
+    fail "prompt: submissions: $(q 'SELECT request_key, status FROM pic_submission')"
+[ "$(q "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%'")" = answered ] ||
+    fail "prompt: $(q "SELECT status, error FROM pic_submission WHERE request_key LIKE 'rc:%'")"
+[ -e "$LOG/2.req" ] || fail "prompt: the conversation's model was not asked"
+[ "$(q "SELECT count(*) FROM pic_entry WHERE kind = 'user' AND body = 'from the phone'")" = 1 ] || fail "prompt: entries"
+[ "$(q 'SELECT count(*) FROM pic_submission')" = 2 ] || fail "prompt: an extra request"
+printf 'PASS: a prompt from the phone starts one request; its key again starts nothing\n'
+
+# While a request runs: a steer goes through the inbox (ack once committed, the response once it is
+# delivered, the sender the device); a prompt without streamingBehavior gets Pi's error, and with
+# it becomes a follow-up.
+rm -f "$WS/started" "$WS/release"
+pic ask --session "$SID" 'hold on' > "$T/hold.out" 2> "$T/hold.err" &
+HP=$!
+bg $HP
+i=0
+until [ -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "hold: did not start"; sleep 0.05; done
+script "$T/ph1" <<EOS
+send {"type":"sync","session":"$SESS","seq":-1}
+expect "running":true
+cmd k-steer-0000000001 {"type":"command","session":"$SESS","key":"k-steer-0000000001","payload":{"type":"steer","message":"steer from the phone"}}
+expect {"type":"ack","key":"k-steer-0000000001","payload":{"state":"pending"}}
+cmd k-prompt-000000002 {"type":"command","session":"$SESS","key":"k-prompt-000000002","payload":{"type":"prompt","message":"too soon"}}
+expect Agent is already processing
+cmd k-prompt-000000003 {"type":"command","session":"$SESS","key":"k-prompt-000000003","payload":{"type":"prompt","message":"after that","streamingBehavior":"followUp"}}
+expect {"type":"ack","key":"k-prompt-000000003"
+mark go-release
+expect "status":"answered"
+sleep 500
+count "key":"k-steer-0000000001","payload":{"type":"response","command":"steer","success":true 1
+count "message":{"role":"user","content":[{"type":"text","text":"steer from the phone"}]}}} 2
+EOS
+i=0
+until [ -e "$T/ph1/go-release" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "steer: the phone did not get its ack: $(cat "$T/ph1.run")"; sleep 0.05; done
+touch "$WS/release"
+done_ok $PR steer
+gone $HP
+[ "$rc" = 0 ] || fail "steer: the held request: exit $rc: $(cat "$T/hold.err")"
+[ "$(q "SELECT count(*) FROM pic_inbox WHERE msg_key LIKE 'rc:%:k-steer-0000000001' AND sender LIKE 'remote:%' AND state = 'delivered'")" = 1 ] ||
+    fail "steer: inbox: $(q 'SELECT msg_key, sender, state FROM pic_inbox')"
+[ "$(q "SELECT count(*) FROM pic_inbox WHERE msg_key LIKE 'rc:%:k-prompt-000000003'")" = 1 ] || fail "follow-up: inbox"
+[ "$(q "SELECT count(*) FROM pic_inbox WHERE msg_key LIKE 'rc:%:k-prompt-000000002'")" = 0 ] || fail "too soon: a row"
+[ "$(q "SELECT count(*) FROM pic_entry WHERE kind = 'user' AND body = 'steer from the phone'")" = 1 ] || fail "steer: entries"
+"$PIC" --db "$DB" check > /dev/null || fail "steer: integrity"
+printf 'PASS: a steer from the phone reaches the running request once; a prompt then follows Pi\n'
