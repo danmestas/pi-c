@@ -681,15 +681,28 @@ int pic_compaction_trim(sqlite3 *db, int64_t submission, long keep_recent_tokens
     }
     *tokens_before = estimate(rows, n, summary);
     /* The newest entries until KEEP tokens are kept, then back to the
-     * nearest cut point: a user message or a reply, never a tool result, so
-     * every tool call stays with its result and at least KEEP is kept. */
+     * start of that turn (a user message), so the kept part opens with what
+     * was asked; when that would keep more than twice KEEP (one long task),
+     * back only to the nearest reply or user message. Never from a tool
+     * result, so every tool call stays with its result and at least KEEP is
+     * kept. */
     for (size_t i = n; i-- > 0;) {
         acc += rows[i].tokens;
         if (acc >= keep_recent_tokens) {
+            sqlite3_int64 more = acc - rows[i].tokens;
             for (size_t j = i + 1; j-- > 0;) {
-                if (rows[j].cut) {
+                more += rows[j].tokens;
+                if (rows[j].cut && !found) {
                     cut = j;
                     found = 1;
+                }
+                if (rows[j].turn_start) {
+                    if (more <= 2 * (sqlite3_int64)keep_recent_tokens) {
+                        cut = j;
+                    }
+                    break;
+                }
+                if (more > 2 * (sqlite3_int64)keep_recent_tokens) {
                     break;
                 }
             }

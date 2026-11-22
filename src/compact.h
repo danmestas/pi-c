@@ -55,7 +55,8 @@ void pic_compaction_free(pic_compaction *c);
 int pic_context_tokens(sqlite3 *db, int64_t submission, long *tokens);
 
 /* The summary-free plan (lapseMode trim): at least KEEP_RECENT_TOKENS of the
- * newest context kept from a user message or a reply (never a tool result),
+ * newest context kept from the start of its turn (from the nearest reply
+ * instead when that would keep twice as much; never from a tool result),
  * everything older dropped with no request. BODY says so and lists the files
  * read and modified, as a summary does; DETAILS carries the lists on. 0 with
  * a plan; 1 when everything fits; -1 on error. */

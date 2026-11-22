@@ -64,8 +64,8 @@ size and `--lapse-seconds` the cache lifetime pic assumes. Details are in [bench
 
 By default such a compaction makes no summary: pic keeps the newest messages, about
 `compaction.keepRecentTokens` (20000) of them, and drops everything older, so it costs no request
-at all. It cuts only where a message or a reply begins, so a tool call always stays with its
-result, and the files read and modified are still listed. A SessionStart hook then runs with
+at all. It cuts where one of your messages begins (inside one long task, where a reply begins),
+so a tool call always stays with its result, and the files read and modified are still listed. A SessionStart hook then runs with
 source `compact`, so a tool such as ctx can bring back what matters from the dropped part. Set
 `lapseMode` to `summary` for Pi's summary instead.
 
