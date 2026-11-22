@@ -490,18 +490,21 @@ static int fork_session(pic_store *s, const char *source, sqlite3_int64 at, char
 }
 
 /* A new session that continues from entry AT of session FROM (default: its
- * head). Entries are shared, not copied: the new session's head is AT. */
+ * head). Entries are shared, not copied: the new session's head is AT.
+ * Inside a caller's transaction, it is part of that transaction. */
 int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t cap) {
     char source[64] = "";
     sqlite3_stmt *q = NULL;
-    int rc = 0;
-    if (pic_begin(s) != 0) {
+    int rc = 0, own = sqlite3_get_autocommit(s->db);
+    if (own && pic_begin(s) != 0) {
         return -1;
     }
     if (sqlite3_prepare_v2(s->db, "SELECT id FROM pic_session WHERE id = ?1 OR id LIKE ?1 || '%' LIMIT 2", -1, &q, NULL) !=
         SQLITE_OK) {
         rc = sql_fail(s);
-        pic_rollback(s);
+        if (own) {
+            pic_rollback(s);
+        }
         return rc;
     }
     sqlite3_bind_text(q, 1, from, -1, SQLITE_STATIC);
@@ -515,7 +518,9 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
     }
     sqlite3_finalize(q);
     if (!source[0]) {
-        pic_rollback(s);
+        if (own) {
+            pic_rollback(s);
+        }
         (void)snprintf(s->err, sizeof s->err, rc ? "session prefix %s is not unique" : "no session %s (pic sessions lists them)", from);
         return -1;
     }
@@ -531,7 +536,9 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
                 " AND EXISTS (SELECT 1 FROM pic_entry x WHERE x.seq = ?2 AND " ENDS_TURN_SQL("x") ")",
                 -1, &v, NULL) != SQLITE_OK) {
             rc = sql_fail(s);
-            pic_rollback(s);
+            if (own) {
+                pic_rollback(s);
+            }
             return rc;
         }
         sqlite3_bind_text(v, 1, source, -1, SQLITE_STATIC);
@@ -554,7 +561,9 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
                 }
                 sqlite3_finalize(v);
             }
-            pic_rollback(s);
+            if (own) {
+                pic_rollback(s);
+            }
             (void)snprintf(s->err, sizeof s->err,
                            "entry %lld is not a point to fork %s from: it must be on the conversation and end a turn"
                            "%s%s (pic log shows them)",
@@ -562,8 +571,10 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
             return -1;
         }
     }
-    if (fork_session(s, source, at, out, cap) != 0 || pic_commit(s) != 0) {
-        pic_rollback(s);
+    if (fork_session(s, source, at, out, cap) != 0 || (own && pic_commit(s) != 0)) {
+        if (own) {
+            pic_rollback(s);
+        }
         return -1;
     }
     return 0;
@@ -647,13 +658,35 @@ typedef struct {
     pic_store *s;
     sqlite3_int64 effect;
     int started;
+    /* write and edit: the file they change (pic_tool_path_key), whose
+     * pre-image commits with "started" and post-image with the result. */
+    const char *path;
 } started_ctx;
+
+/* The file a write or edit call changes, or NULL (malloc'd). */
+static char *changed_file(const char *workspace, const char *tool, const char *path) {
+    return path && (strcmp(tool, "write") == 0 || strcmp(tool, "edit") == 0) ? pic_tool_path_key(workspace, path) : NULL;
+}
 
 static int commit_started(void *p, const char *plan, size_t plan_len) {
     started_ctx *c = p;
     sqlite3_stmt *q = NULL;
-    int step;
+    pic_file_state pre;
+    int step, before = 0;
+    /* The file as found, read before the transaction; a replay keeps the
+     * pre-image its first attempt recorded. */
+    memset(&pre, 0, sizeof pre);
+    if (c->path) {
+        if ((before = pic_filelog_recorded(c->s, c->effect)) < 0) {
+            return -1;
+        }
+        before = !before;
+        if (before) {
+            pic_file_state_read(c->path, pic_filelog_cap(), &pre);
+        }
+    }
     if (pic_begin(c->s) != 0) {
+        pic_file_state_free(&pre);
         return -1;
     }
     /* A plan is kept once journaled: a replay passes the same bytes back. */
@@ -670,13 +703,16 @@ static int commit_started(void *p, const char *plan, size_t plan_len) {
     sqlite3_bind_int64(q, 2, c->effect);
     step = sqlite3_step(q);
     sqlite3_finalize(q);
-    if (step != SQLITE_DONE || sqlite3_changes(c->s->db) != 1 || pic_commit(c->s) != 0) {
+    if (step != SQLITE_DONE || sqlite3_changes(c->s->db) != 1 ||
+        (before && pic_filelog_before(c->s, c->effect, c->path, &pre) != 0) || pic_commit(c->s) != 0) {
         if (step != SQLITE_DONE) {
             sql_fail(c->s);
         }
         pic_rollback(c->s);
+        pic_file_state_free(&pre);
         return -1;
     }
+    pic_file_state_free(&pre);
     c->started = 1;
     pic_fault("after-started");
     return 0;
@@ -760,7 +796,9 @@ static void stale_edit_note(pic_store *s, sqlite3_int64 submission, const char *
 static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 effect,
                       sqlite3_int64 submission, const char *tool, const pic_tool_args *args, const char *plan,
                       size_t plan_len, const char *call_id, const char *input) {
-    started_ctx ctx = {s, effect, 0};
+    char *changed = changed_file(workspace, tool, args->path);
+    started_ctx ctx = {s, effect, 0, changed};
+    pic_file_state post;
     pic_tool_output output = {NULL, 0};
     struct pic_tool_image image = {NULL, NULL, 0, 0, 0};
     char name[48], *images = NULL;
@@ -773,7 +811,13 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
     (void)snprintf(name, sizeof name, "pic:output/%lld", (long long)effect);
     pic_ev_tool_start(s, call_id, tool, input, args->command ? args->command : args->path);
     result = pic_toolset_run(workspace, tool, args, &hooks, &is_error);
+    memset(&post, 0, sizeof post);
+    if (result && changed) {
+        pic_file_state_read(changed, -1, &post); /* outside the result's transaction */
+    }
+    ctx.path = NULL;
     if (!result) {
+        free(changed);
         free(output.data);
         free(image.data);
         if (ctx.started) {
@@ -792,7 +836,8 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
              sqlite3_changes(s->db) != 1 || append_result(s, submission, result, effect) != 0 ||
              pic_attach_images(s, sqlite3_last_insert_rowid(s->db), 0, &attached, image.data ? 1 : 0) != 0 ||
              (output.data && store_output(s, effect, &output) != 0) || flush_results(s, effect) != 0 ||
-             pic_commit(s) != 0;
+             (changed && pic_filelog_after(s, effect, &post) != 0) || pic_commit(s) != 0;
+    free(changed);
     free(output.data);
     if (!failed && image.data && s->events && s->events->json) {
         images = image_blocks(s, image.mime, image.data, image.len);
@@ -1369,6 +1414,7 @@ static void par_done(void *ctx, char *result, int is_error) {
     par_item *it = ctx;
     par_batch *b = it->batch;
     pic_store *s = b->s;
+    pic_file_state post;
     int failed;
     it->ended = 1;
     if (!result) {
@@ -1382,6 +1428,10 @@ static void par_done(void *ctx, char *result, int is_error) {
         return;
     }
     pic_fault("after-exec");
+    memset(&post, 0, sizeof post);
+    if (it->started.path) {
+        pic_file_state_read(it->started.path, -1, &post); /* outside the result's transaction */
+    }
     stale_edit_note(s, b->submission, b->workspace, it->p.tool, it->p.path, &result, is_error);
     it->is_error = is_error;
     it->result = result;
@@ -1389,7 +1439,8 @@ static void par_done(void *ctx, char *result, int is_error) {
     if (!failed && !it->image.data) {
         failed = run_stmt(s, "UPDATE pic_effect SET state='done', result=?, is_error=? WHERE id=? AND state='started'",
                           "tii", result, (sqlite3_int64)is_error, it->p.effect) != 0 ||
-                 sqlite3_changes(s->db) != 1 || (it->output.data && store_output(s, it->p.effect, &it->output) != 0);
+                 sqlite3_changes(s->db) != 1 || (it->output.data && store_output(s, it->p.effect, &it->output) != 0) ||
+                 (it->started.path && pic_filelog_after(s, it->p.effect, &post) != 0);
         it->report = !failed;
     }
     if (failed || par_settle(b) != 0 || pic_commit(s) != 0) {
@@ -1469,13 +1520,14 @@ static int run_parallel(pic_store *s, const char *workspace, int exec_seconds, s
         }
         pending_args(p);
         it->batch = &b;
-        it->started = (started_ctx){s, p->effect, 0};
+        it->started = (started_ctx){s, p->effect, 0, NULL};
         it->partial = (partial_ctx){s, p->call_id ? p->call_id : "", p->tool, it->input};
         (void)snprintf(it->name, sizeof it->name, "pic:output/%lld", (long long)p->effect);
         it->hooks = (pic_tool_hooks){exec_seconds, commit_started, &it->started, p->plan, p->plan_len, it->name,
                                      &it->output, fetch_output, &it->image, emit_partial, &it->partial, NULL};
         if (p->path && (strcmp(p->tool, "read") == 0 || strcmp(p->tool, "edit") == 0 || strcmp(p->tool, "write") == 0)) {
             it->key = pic_tool_path_key(workspace, p->path);
+            it->started.path = strcmp(p->tool, "read") != 0 ? it->key : NULL;
         }
         calls[ncalls++] = (pic_par_call){p->tool, &p->args, &it->hooks, it->key,
                                          strcmp(p->tool, "read") != 0, par_done, it};

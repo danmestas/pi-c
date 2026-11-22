@@ -11,7 +11,7 @@
 #include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "15"
+#define PIC_SCHEMA_VERSION "16"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -516,6 +516,65 @@ char *pic_answer_text(pic_store *s, const char *request_key); /* malloc'd, or NU
 int pic_dump(pic_store *s);
 /* pic usage --by-trial: cost and tokens summed by trial arm. */
 int pic_usage_by_trial(pic_store *s, int json, FILE *out);
+
+/* File history (filelog.c): what write and edit found in a file before they
+ * touched it and what they left (pic_file_change), and restores that put
+ * files back, journaled before any file is touched (docs/design/rewind.md).
+ * Bytes are kept once per content (pic_blob) up to rewindMaxBytes. */
+#define PIC_REWIND_MAX_BYTES 1048576LL
+typedef struct {
+    int exists;      /* 1 when something is there (it may be unreadable) */
+    unsigned mode;   /* permission bits */
+    long long size;
+    char hash[65];   /* SHA3-256 of the bytes, hex; "" when absent or unreadable */
+    char *data;      /* the bytes (malloc'd) when kept */
+    int kept;        /* the bytes are in data, or there is no file */
+} pic_file_state;
+/* The setting rewindMaxBytes (PIC_REWIND_MAX_BYTES unless set), read once. */
+long long pic_filelog_cap(void);
+/* PATH as it is now, through the executor; its bytes kept when at most KEEP
+ * (-1: never). */
+void pic_file_state_read(const char *path, long long keep, pic_file_state *st);
+void pic_file_state_free(pic_file_state *st);
+/* Whether ST is the state EXISTS with HASH (HASH ignored when absent). */
+int pic_file_state_same(const pic_file_state *st, int exists, const char *hash);
+/* Whether EFFECT has its pre-image (1, 0, or -1). */
+int pic_filelog_recorded(pic_store *s, sqlite3_int64 effect);
+/* Inside a transaction: EFFECT found PATH as PRE (a replay keeps the first);
+ * then left it as POST. */
+int pic_filelog_before(pic_store *s, sqlite3_int64 effect, const char *path, const pic_file_state *pre);
+int pic_filelog_after(pic_store *s, sqlite3_int64 effect, const pic_file_state *post);
+/* One file a restore puts back: to exist with MODE and the stored bytes
+ * HASH, or to be absent. */
+typedef struct {
+    const char *path;
+    int exists;
+    unsigned mode;
+    const char *hash;
+} pic_restore_target;
+typedef struct {
+    sqlite3_int64 id;
+    int forked;              /* the restore switched conversations */
+    char conversation[64];   /* the one it switched to; "" a new, empty one */
+    struct pic_restore_file {
+        char *path;
+        const char *outcome; /* restored, unchanged, changed (since planned: left alone), failed */
+        int deleted;         /* the target was no file */
+    } *files;
+    size_t nfiles;
+} pic_restore_result;
+/* Journals a restore of conversation SESSION (whose lease the caller holds)
+ * to before entry TO_SEQ (0: none), undoing restore UNDOES (0: none), with
+ * each target's current state as its pre-image; then puts each file back
+ * that is still as it was found, and, when FORK_AT >= 0, forks SESSION at
+ * FORK_AT (0: a new, empty conversation) in the transaction that ends it.
+ * Fault points restore-planned, restore-wrote, restore-done. */
+int pic_restore(pic_store *s, const char *session, sqlite3_int64 to_seq, sqlite3_int64 undoes, sqlite3_int64 fork_at,
+                const pic_restore_target *t, size_t n, pic_restore_result *out);
+/* Finishes the restores of SESSION a dead process left started (pic_lease
+ * calls it, outside any transaction). */
+int pic_restore_resume(pic_store *s, const char *session);
+void pic_restore_result_free(pic_restore_result *r);
 
 /* Crash-injection hooks exist only in development builds. */
 #ifdef PIC_FAULTS

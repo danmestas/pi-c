@@ -210,6 +210,49 @@ static const char schema_sql[] =
     "  created_ms INTEGER NOT NULL,"
     "  state TEXT NOT NULL DEFAULT 'done' CHECK(state IN ('started','done','interrupted','pending')));";
 
+/* The file history (filelog.c). */
+static const char files_sql[] =
+    /* A file as a write or edit (effect_id) found it before touching it, or
+     * as a rewind's restore (restore_id) found it, and what it left: pre_*
+     * the file before (exists 0: none; hash: SHA3-256 of the bytes, NULL when
+     * it could not be read; kept: the bytes are in pic_blob, 0 past
+     * rewindMaxBytes), post_* after (an effect's once its result commits, a
+     * restore's what it puts back). outcome: a restore's, per file
+     * (filelog.c). */
+    "CREATE TABLE IF NOT EXISTS pic_file_change("
+    "  id INTEGER PRIMARY KEY,"
+    "  effect_id INTEGER UNIQUE,"
+    "  restore_id INTEGER,"
+    "  path TEXT NOT NULL,"
+    "  pre_exists INTEGER NOT NULL CHECK(pre_exists IN (0,1)),"
+    "  pre_mode INTEGER,"
+    "  pre_size INTEGER,"
+    "  pre_hash TEXT,"
+    "  pre_kept INTEGER NOT NULL CHECK(pre_kept IN (0,1)),"
+    "  post_exists INTEGER CHECK(post_exists IN (0,1)),"
+    "  post_mode INTEGER,"
+    "  post_hash TEXT,"
+    "  outcome TEXT CHECK(outcome IN ('restored','unchanged','changed','failed')),"
+    "  CHECK((effect_id IS NULL) != (restore_id IS NULL)));"
+    "CREATE INDEX IF NOT EXISTS pic_file_change_restore ON pic_file_change(restore_id);"
+    /* File bytes, once per distinct content (hash: SHA3-256, hex); sqlar rule. */
+    "CREATE TABLE IF NOT EXISTS pic_blob(hash TEXT PRIMARY KEY, sz INTEGER NOT NULL, data BLOB NOT NULL);"
+    /* A rewind's file restore of conversation session_id to before entry
+     * to_seq, or the undoing of restore undoes. Journaled with its files
+     * before any is touched; a dead process's started one is finished by the
+     * conversation's next owner. fork_at: the conversation is forked there in
+     * the transaction that ends it (0: a new, empty one), the fork in forked
+     * ("" for an empty one); NULL: files only. */
+    "CREATE TABLE IF NOT EXISTS pic_restore("
+    "  id INTEGER PRIMARY KEY,"
+    "  session_id TEXT NOT NULL,"
+    "  to_seq INTEGER,"
+    "  undoes INTEGER,"
+    "  fork_at INTEGER,"
+    "  forked TEXT,"
+    "  state TEXT NOT NULL CHECK(state IN ('started','done')),"
+    "  created_ms INTEGER NOT NULL);";
+
 /* Links every new entry into its conversation: its parent is the session's
  * head, and the head moves to it. Run inside the inserting transaction, so
  * the tree is consistent on every path, recovery and cancel included. */
@@ -490,8 +533,11 @@ int pic_lease(pic_store *s, const char *session, int wait_ms) {
     (void)snprintf(grown[s->nleases].session, sizeof grown[s->nleases].session, "%s", session);
     grown[s->nleases].handle = h;
     s->nleases++;
-    /* Its new owner settles what the last one left unfinished. */
-    if (pic_recover_session(s, session) != 0) {
+    /* Its new owner settles what the last one left unfinished: a restore,
+     * which writes files, only outside a caller's transaction (open's
+     * recovery is outside one, and comes first). */
+    if (pic_recover_session(s, session) != 0 ||
+        (sqlite3_get_autocommit(s->db) && pic_restore_resume(s, session) != 0)) {
         pic_unlease(s, session);
         return -1;
     }
@@ -529,7 +575,8 @@ static int recover_abandoned(pic_store *s) {
                            " JOIN pic_submission u ON u.id = e.submission_id WHERE f.state = 'started'"
                            " UNION SELECT u.session_id FROM pic_generation g JOIN pic_submission u ON u.id = g.submission_id"
                            " WHERE g.state = 'started'"
-                           " UNION SELECT coalesce(session_id, '') FROM pic_hook_run WHERE state = 'started'",
+                           " UNION SELECT coalesce(session_id, '') FROM pic_hook_run WHERE state = 'started'"
+                           " UNION SELECT session_id FROM pic_restore WHERE state = 'started'",
                            -1, &q, NULL) != SQLITE_OK) {
         return st_fail(s, "sql: %s", sqlite3_errmsg(s->db));
     }
@@ -837,6 +884,10 @@ static int migrate_from_14(pic_store *s) {
                        "UPDATE pic_meta SET value='15' WHERE key='schema_version'");
 }
 
+/* Version 15 kept no file history; the schema above has just created its
+ * tables, empty, so a rewind reaches back only to changes made from now on. */
+static int migrate_from_15(pic_store *s) { return pic_exec(s, "UPDATE pic_meta SET value='16' WHERE key='schema_version'"); }
+
 /* Steps an older journal up to the current version, one version at a time. */
 static int st_migrate(pic_store *s) {
     for (;;) {
@@ -874,6 +925,8 @@ static int st_migrate(pic_store *s) {
             rc = migrate_from_13(s);
         } else if (strcmp(version, "14") == 0) {
             rc = migrate_from_14(s);
+        } else if (strcmp(version, "15") == 0) {
+            rc = migrate_from_15(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }
@@ -991,7 +1044,7 @@ int pic_open(pic_store *s, const char *db_path) {
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (pic_exec(s, schema_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 ||
+    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 ||
         pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('schema_version','" PIC_SCHEMA_VERSION "')") != 0 ||
         schema_version_ok(s) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
@@ -1184,6 +1237,17 @@ static const struct {
     {"entry after answer",
      "SELECT count(*) FROM pic_entry a JOIN pic_entry b ON a.submission_id=b.submission_id WHERE a.kind='answer' AND b.seq > a.seq"
      " AND b.from_seq IS NULL"},
+    {"file change of no write, edit or restore",
+     "SELECT count(*) FROM pic_file_change c WHERE (c.effect_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pic_effect f"
+     " WHERE f.id=c.effect_id AND f.tool IN ('write','edit'))) OR (c.restore_id IS NOT NULL AND NOT EXISTS"
+     " (SELECT 1 FROM pic_restore r WHERE r.id=c.restore_id))"},
+    {"kept pre-image without its bytes",
+     "SELECT count(*) FROM pic_file_change c WHERE c.pre_kept=1 AND c.pre_exists=1 AND c.pre_hash IS NOT NULL"
+     " AND NOT EXISTS (SELECT 1 FROM pic_blob b WHERE b.hash=c.pre_hash)"},
+    {"unfinished write or edit with an after-image, or finished restore without its outcomes",
+     "SELECT (SELECT count(*) FROM pic_file_change c JOIN pic_effect f ON f.id=c.effect_id"
+     " WHERE f.state IN ('intent','started') AND c.post_exists IS NOT NULL)"
+     " + (SELECT count(*) FROM pic_file_change c JOIN pic_restore r ON r.id=c.restore_id WHERE r.state='done' AND c.outcome IS NULL)"},
 };
 
 /* One read transaction, so every invariant is checked against one state of
