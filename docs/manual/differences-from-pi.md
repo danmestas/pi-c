@@ -10,11 +10,25 @@ here.
 - pic has no extensions. Subscription sign-in covers OpenAI's Sign in with ChatGPT and OpenRouter;
   Pi's other sign-ins reuse first-party client ids or are refused by their providers' terms, so pic
   leaves them out ([subscription sign-in](sign-in.md)).
-- There is no `--resume` or `-r`: continue the latest conversation with `-c`, another with
-  `--session ID`, or pick one with `/resume` in the terminal interface.
+- `--resume` or `-r` opens the conversation picker inside the terminal interface, where Pi shows
+  its picker before the interface starts; leaving the picker with Esc starts a new conversation
+  where Pi exits. With `-p` or `--mode json` it is an error: use `-c` or `--session ID`.
+- `--no-session` keeps the conversation in a throwaway journal, a directory under `TMPDIR` that pic
+  removes when it exits (a killed pic can leave it behind). pic is durable, so a crash mid-request
+  loses the request, the one thing the journal exists to prevent; and `--db` is ignored. Nothing of
+  the conversation is exported for ctx.
+- `--session-id ID` takes Pi's id rules (letters, digits, `.`, `_`, `-`, at most 63 bytes here) and
+  joins the conversation with exactly that id, or creates it. Without the flag pic's own ids are
+  eight hex digits. In `-p` and the terminal interface only.
 - `/import` and `pic import` keep the text of a Pi session's messages, not its tool calls, images or
   other entries.
 - Settings are pic's own, in `~/.pic/pic.sqlite`; there are no project-level settings files.
+
+## Skills
+
+- The skill list in the system prompt has a budget (`skillBudget`, by default 1% of the context
+  window x 4 characters). Over it, long descriptions are cut and the least used skills are listed by
+  name only, with a warning; Pi lists every skill in full.
 
 ## Tools
 
@@ -25,8 +39,8 @@ here.
 
 ## Modes
 
-- `--mode json` is refused: pic's JSON events come with `--json`. `--mode rpc` is the only mode
-  besides the default.
+- `--mode json` is `-p --json`: Pi's JSON events, with the prompt from the arguments, with or
+  without `-p`. `--mode text` is the default and changes nothing.
 - pic has no MCP client: no `/mcp` and no `pi mcp`.
 
 ## RPC mode

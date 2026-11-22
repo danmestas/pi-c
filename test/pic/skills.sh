@@ -109,3 +109,40 @@ for n in zitgone fslgone settgone; do
 done
 grep -q '^shown	' "$T/list" || fail "a skill not ignored went missing"
 printf 'PASS: .zitignore, .fslignore and the ignore-glob setting hide skill folders\n'
+
+# Use and the budget as the command line shows them: a model's read of a skill's file counts as a
+# use, the budget's warning goes to stderr (in print and JSON modes too) and is silent when
+# everything fits. test_skills.c holds the listing's arithmetic.
+SQL=${SQLITE3:-sqlite3}
+kill "$spid" 2>/dev/null || :
+mkdir -p "$T/log2"
+sed -e 's|"name":"write"|"name":"read"|' \
+    -e "s|{\\\\\"path\\\\\": \\\\\"notes.txt\\\\\", |{\\\\\"path\\\\\": \\\\\"$HOME/.pic/skills/shown/SKILL.md\\\\\", |" \
+    -e 's|\\"content\\": \\"hi\\"}|\\"offset\\": 1}|' "$S/tool_use.sse" > "$T/read.sse"
+grep -q 'skills/shown/SKILL.md' "$T/read.sse" || fail "read stream"
+"$SERVER" "$T/port2" "$T/log2" 120 "sse:$T/read.sse" "sse:$S/text.sse" &
+spid=$!
+i=0
+while [ ! -s "$T/port2" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "second server"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m"}]}}}' \
+    "$(cat "$T/port2")" > "$T/models.json"
+pic ask 'load the skill' > "$T/out" 2> "$T/err" || fail "ask read: $(cat "$T/err")"
+uses=$("$SQL" "$HOME/.pic/pic.sqlite" "SELECT uses FROM picu_skill_use WHERE name = 'shown' AND path LIKE '%/skills/shown/SKILL.md'")
+[ "$uses" = 1 ] || fail "a read of a skill's file is not one use: '$uses' ($(cat "$T/err"))"
+! grep -q 'budget' "$T/err" || fail "a warning with room to spare: $(cat "$T/err")"
+printf 'PASS: a read of a skill'"'"'s SKILL.md counts as a use; no warning while the listing fits\n'
+
+"$PIC" settings skillBudget 10 > /dev/null
+pic ask 'over budget' > "$T/out" 2> "$T/err" || fail "ask over budget"
+grep -q 'pic: the skill listing is over its budget of 10 characters (skillBudget): .* shown by name only (' "$T/err" \
+    || fail "no budget warning in print mode: $(cat "$T/err")"
+grep -q 'Every skill still loads with /skill:NAME' "$T/err" || fail "warning lacks the way to load"
+pic --json ask 'over budget json' > "$T/out" 2> "$T/err" || fail "json ask over budget"
+grep -q 'over its budget of 10 characters' "$T/err" || fail "no budget warning in JSON mode: $(cat "$T/err")"
+! grep -q 'over its budget' "$T/out" || fail "the warning is in the JSON on stdout"
+printf 'PASS: the budget warning goes to stderr in print and JSON modes\n'
+
+"$PIC" settings skillBudget 0 > /dev/null
+pic ask 'unlimited' > "$T/out" 2> "$T/err" || fail "ask unlimited"
+! grep -q 'budget' "$T/err" || fail "a warning with no limit: $(cat "$T/err")"
+printf 'PASS: a budget of 0 is no limit, and silent\n'

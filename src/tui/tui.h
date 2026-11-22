@@ -15,6 +15,8 @@ typedef struct {
     int exec_seconds;
     long context_window;   /* -1: the model's */
     const char *resume;    /* NULL: a new conversation; "latest" or an id */
+    const char *new_id;    /* --session-id naming no conversation yet: the first request creates it under this id */
+    int pick;              /* -r: open the conversation picker at start */
     const char *tui_mode;  /* --tui-mode: "fullscreen" or "regular"; NULL: the tuiMode setting */
     const char *theme;     /* --theme: a theme name or "light/dark", for this run; NULL: the theme setting */
     /* Options every child request takes too, as Pi applies them to the whole session. */

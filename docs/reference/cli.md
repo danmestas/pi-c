@@ -31,7 +31,10 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--print`, `-p` | [TEXT] | | Pi's print mode: one prompt, the answer on stdout |
 | `--system-prompt` | TEXT or FILE | `-p`, `ask`, `chat`, `tui` | replaces the system prompt |
 | `--append-system-prompt` | TEXT or FILE | `-p`, `ask`, `chat`, `tui` | adds to the system prompt (repeatable) |
-| `--mode` | rpc | | Pi's RPC mode |
+| `--mode` | text, json, rpc | | text is the default; json is `-p --json`; rpc is Pi's RPC mode |
+| `--resume`, `-r` | | `tui` | open the conversation picker at start (an error with `-p`) |
+| `--session-id` | ID | `-p`, `ask`, `tui` | the conversation with exactly this ID, or a new one created with it |
+| `--no-session` | | any command | keep nothing: a throwaway journal removed at exit |
 | `--continue`, `-c` | | `-p`, `ask`, `tui`, `chat`, `bash`, `--mode rpc` | continue the latest conversation |
 | `--session` | ID | `-p`, `ask`, `tui`, `chat`, `bash`, `submit`, `--mode rpc` | continue that conversation |
 | `--image` | PATH | `ask` | attach an image file (png, jpeg, gif, webp) after the text |
