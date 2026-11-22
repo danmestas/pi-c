@@ -4,9 +4,9 @@ A durable coding agent in C.
 pic does what the [Pi](https://github.com/earendil-works/pi) coding agent does (same tools, sessions, compaction, slash commands, JSON events and model catalog), and keeps every turn in a SQLite journal so a crash, a kill or a lost connection never loses work or runs a command twice.
 
 - **Durable.** Each request, model reply and tool call is committed to `WORKSPACE/.pic/journal.sqlite` before and after it happens. A run that dies is picked up by the next `pic`; a command that may have run is reported as such, never silently re-run.
-- **Any model.** Anthropic, OpenAI (Chat Completions and Responses), OpenRouter and any OpenAI-compatible server, with Pi's thinking levels. One conversation can move between providers.
+- **Any model.** Anthropic, OpenAI, Google Gemini, OpenRouter and any OpenAI-compatible server, by API key or [subscription sign-in](docs/manual/sign-in.md), with Pi's thinking levels; [the manual](docs/manual/models.md) lists them all. One conversation can move between providers.
 - **One binary, no runtime.** C11, built with Make. Its only dependencies are vendored: SQLite with libfossil, zlib and BearSSL. It links libc, libm and pthread, nothing else.
-- **No state in loose files.** pic's own state lives in SQLite: the journal per workspace and `~/.pic/pic.sqlite` for settings, the model catalog, trust decisions and the conversation lines that ctx archives.
+- **State in SQLite.** pic's own state lives in the journal per workspace and in `~/.pic/pic.sqlite` (settings, the model catalog, trust decisions and the conversation lines that ctx archives). Only what you write yourself is a file: `~/.pic/hooks.json`, `keybindings.json` and `skills/`.
 
 ## Install
 
@@ -34,6 +34,12 @@ pic help                         # the manual, compiled in
 
 pic runs your Claude Code hooks as they are, `pic import --claude` brings a Claude Code transcript in, and where Pi's keys are awkward on a Mac, pic uses Claude Code's.
 See [coming from Claude Code](docs/manual/from-claude-code.md).
+
+## Remote control
+
+Watch and steer a running conversation from another terminal or a phone over ssh with `pic attach`
+and `pic send`; `/remote-control` (or `pic remote-control`, `pic rc`) shows the command and a QR
+code. See [remote control](docs/manual/remote-control.md).
 
 ## Documents
 
