@@ -634,8 +634,7 @@ static int login_command(const char *provider) {
     label = pic_cred_oauth_label(provider);
     if (label && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
         char answer[16], err[128];
-        printf("%s has no credential stored. How do you want to log in?\n  1. %s (subscription)\n  2. Paste an API key\n",
-               provider, label);
+        printf("How do you want to log in to %s?\n  1. %s\n  2. Paste an API key\n", provider, label);
         for (;;) {
             long n;
             printf("Select 1-2: ");

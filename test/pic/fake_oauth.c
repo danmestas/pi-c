@@ -10,6 +10,8 @@
  *   POST /api/accounts/oauth/token authorization_code (PKCE S256 checked) or refresh_token:
  *                                  a refresh token works once; a spent one is refused (counted)
  *   POST /device/code, /device/token  RFC 8628; the third poll is granted
+ *   GET  /auth                     OpenRouter: 302 to callback_url with a code
+ *   POST /api/v1/auth/keys         OpenRouter: the code and its verifier (JSON) for {"key":"sk-or-oauth-sentinel"}
  *   POST /v1/responses             SSE_FILE for the current access token, else 401
  *   GET  /admin/expire             the current access token stops working (401) until a refresh
  *   GET  /admin/lifetime?s=N       expires_in of tokens issued from now on (default 3600)
@@ -183,6 +185,22 @@ static void param(const char *q, const char *name, char *out, size_t cap) {
     }
 }
 
+/* KEY's string value in a flat JSON object, into out (empty when absent). */
+static void jstr(const char *json, const char *key, char *out, size_t cap) {
+    char pat[64];
+    const char *p;
+    size_t o = 0;
+    out[0] = '\0';
+    (void)snprintf(pat, sizeof pat, "\"%s\":\"", key);
+    if (!(p = strstr(json, pat))) {
+        return;
+    }
+    for (p += strlen(pat); *p && *p != '"' && o + 1 < cap; p++) {
+        out[o++] = *p;
+    }
+    out[o] = '\0';
+}
+
 static void tokens(int fd) {
     char body[1024];
     generation++;
@@ -321,6 +339,32 @@ static void handle(int fd) {
             send_all(fd, sse, sse_len);
         } else {
             reply(fd, 401, "application/json", NULL, "{\"error\":{\"message\":\"invalid or expired token\"}}");
+        }
+    } else if (strncmp(target, "/auth?", 6) == 0) {
+        char callback[512], loc[1024];
+        param(target + 6, "callback_url", callback, sizeof callback);
+        param(target + 6, "code_challenge_method", v, sizeof v);
+        param(target + 6, "code_challenge", challenge, sizeof challenge);
+        if (strcmp(v, "S256") != 0 || !challenge[0] || strncmp(callback, "http://127.0.0.1:", 17) != 0) {
+            reply(fd, 400, "text/plain", NULL, "bad auth request");
+            goto out;
+        }
+        (void)snprintf(code, sizeof code, "orcode-%ld", (long)time(NULL));
+        (void)snprintf(loc, sizeof loc, "Location: %s?code=%s\r\n", callback, code);
+        reply(fd, 302, "text/plain", loc, "");
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/v1/auth/keys") == 0) {
+        char got[64], verifier[256], want[64];
+        unsigned char d[32];
+        jstr(body, "code", got, sizeof got);
+        jstr(body, "code_verifier", verifier, sizeof verifier);
+        sha256((const unsigned char *)verifier, strlen(verifier), d);
+        b64url(d, sizeof d, want);
+        if (!code[0] || strcmp(got, code) != 0 || strcmp(want, challenge) != 0 || !strstr(req, "application/json")) {
+            reply(fd, 403, "application/json", NULL, "{\"error\":{\"message\":\"invalid code or verifier\"}}");
+        } else {
+            code[0] = '\0';
+            bump("keys");
+            reply(fd, 200, "application/json", NULL, "{\"key\":\"sk-or-oauth-sentinel\",\"user_id\":\"u1\"}");
         }
     } else if (strcmp(target, "/admin/expire") == 0) {
         expired = 1;

@@ -40,5 +40,6 @@ mode](../manual/rpc.md).
 | `set_session_name` | name the conversation |
 | `get_commands` | prompt templates and skills |
 | `extension_ui_response` | answered with an error: pic has no extensions |
-| `login` | answered with an error: pic has no subscription login |
-| `logout` | answered with an error: pic has no subscription login |
+| `login` | `provider`: its subscription sign-in in the browser; messages on stderr, the redirect completes it |
+| `logout` | `provider`: remove its stored sign-in or key; `data.removed` |
+| `get_auth_status` | each stored credential's `provider`, `type`, `label`, `createdAt`, `lastUsedAt`; never a value |

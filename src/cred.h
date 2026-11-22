@@ -3,7 +3,8 @@
  * put in an error message. Keys come from the models file (a literal), an
  * environment variable, or pic's credential store: rows of picu_credential
  * in ~/.pic/pic.sqlite, each sealed with ChaCha20-Poly1305 under a master
- * key that never touches the database. The master key comes from the
+ * key that never touches the database; a subscription sign-in's tokens are
+ * sealed the same way (see "subscription sign-in" below). The master key comes from the
  * platform's secret_key hook (platform.h): on a host, a passphrase stretched
  * with PBKDF2-HMAC-SHA256. It is asked for only when a stored key is needed,
  * and kept for the life of the process. */
@@ -59,11 +60,12 @@ pic_cred_source pic_cred_source_of(const char *provider, const char *env, const 
  * them here. A subscription credential is a JSON object with at least
  * "access" (the bearer token), "refresh" and "expires" (ms since the epoch);
  * the flow may keep more fields in it. It is sealed whole, like a key. */
-#define PIC_CRED_NO_BROWSER 1 /* print the URL and take a pasted code; open no browser */
+#define PIC_CRED_NO_BROWSER 1  /* print the URL and take a pasted code; open no browser */
+#define PIC_CRED_NO_TERMINAL 2 /* messages to stderr and nothing pasted: stdout is a protocol (RPC) */
 typedef struct {
     /* PROVIDER's sign-in label ("Sign in with ..."), or NULL when it has none. */
     const char *(*label)(const char *provider);
-    /* Signs in on the terminal (FLAGS: PIC_CRED_NO_BROWSER). 0 with *kind
+    /* Signs in on the terminal (FLAGS: PIC_CRED_NO_BROWSER, PIC_CRED_NO_TERMINAL). 0 with *kind
      * ("oauth", or "api_key" for a flow that hands back a key) and *secret
      * (malloc'd: the credential JSON, or the key; the caller wipes and frees
      * it); -1 with err. */

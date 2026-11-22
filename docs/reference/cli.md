@@ -36,6 +36,8 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--session` | ID | `-p`, `ask`, `tui`, `chat`, `bash`, `submit`, `--mode rpc` | continue that conversation |
 | `--image` | PATH | `ask` | attach an image file (png, jpeg, gif, webp) after the text |
 | `--unset` | KEY | `settings` | remove a setting |
+| `--api-key` | | `auth login` | store an API key instead of signing in |
+| `--no-browser` | | `auth login` | print the sign-in address and take the pasted redirect; open no browser |
 | `--all` | | `models`, `ps` | every model, not only those with a key; finished processes too |
 | `--refresh` | | `models` | fetch the model catalog now |
 | `--default` | NAME | `models` | save the default model (setting `defaultModel`) |
@@ -115,11 +117,18 @@ interface in a terminal.
   provider has a key; `--all` every one. `pic models --default NAME` and
   `pic models --thinking-default LEVEL` save the defaults.
 - `pic scoped-models [--clear | --set PATTERN...]`: the models Ctrl+P cycles.
+- `pic auth login PROVIDER [--api-key] [--no-browser]`: sign in with PROVIDER's subscription (OpenAI:
+  Sign in with ChatGPT) in the browser, or store an API key with `--api-key` (and for a provider with
+  no sign-in). `--no-browser` prints the address and takes the pasted redirect instead of opening a
+  browser. See [subscription sign-in](../manual/sign-in.md).
+- `pic auth logout PROVIDER`: remove the stored sign-in or key. `pic auth status`: each stored
+  credential, how it signs in, and its dates; never a value.
 - `pic login PROVIDER`: store PROVIDER's API key (typed with echo off, or piped on stdin) in
   `~/.pic/pic.sqlite`, sealed under a key from a passphrase (asked once per process, when a stored
-  key is needed). PROVIDER's variable (`ANTHROPIC_API_KEY` and the like) still wins when set.
-- `pic logout PROVIDER`: remove the stored key. `pic keys`: the stored keys' names and dates, never
-  values.
+  key is needed); on a terminal, a provider with a sign-in offers it first. PROVIDER's variable
+  (`ANTHROPIC_API_KEY` and the like) still wins when set.
+- `pic logout PROVIDER`: remove the stored key or sign-in. `pic keys`: the stored keys' names and
+  dates, never values.
 - `pic settings [KEY [VALUE] | --unset KEY]`: the settings kept in `~/.pic/pic.sqlite`; see
   [settings](settings.md).
 - `pic trust [yes | no]`: the workspace's trust.

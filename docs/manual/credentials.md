@@ -11,7 +11,8 @@ pic logout anthropic         # remove it
 
 The lookup order is a key written in `models.json`, then the provider's variable, then the store,
 then an error naming `pic login`. `/login [PROVIDER]` and `/logout [PROVIDER]` do the same in the
-terminal interface.
+terminal interface. A provider with a subscription sign-in can use that instead of a key: see
+[subscription sign-in](sign-in.md).
 
 ## The store
 

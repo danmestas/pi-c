@@ -110,10 +110,12 @@ static void test_callback(void) {
     assert(pic_oauth_listen(&cb, 0, "/cb", "s", err, sizeof err) == 0);
     if ((pid = fork()) == 0) {
         int st;
-        browse(cb.port, "/cb?error=access_denied&state=s", &st);
+        browse(cb.port, "/cb?error=access_denied&error_description=%1B%5D0%3Bowned%07&state=s", &st);
         _exit(st == 400 ? 0 : 1);
     }
-    assert(pic_oauth_wait(&cb, &io, 20, &query, &pasted, err, sizeof err) == -1 && strstr(err, "access_denied"));
+    /* The provider's words reach the terminal with no control byte left in them. */
+    assert(pic_oauth_wait(&cb, &io, 20, &query, &pasted, err, sizeof err) == -1 && strstr(err, "access_denied") &&
+           strstr(err, "?]0;owned?") && !strchr(err, '\x1b') && !strchr(err, '\a'));
     (void)waitpid(pid, NULL, 0);
     pic_oauth_close(&cb);
 

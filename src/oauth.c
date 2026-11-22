@@ -26,7 +26,7 @@
 #define OAUTH_POST_IDLE 15
 #define OAUTH_POST_DEADLINE 30
 
-static const pic_oauth_flow *const oauth_flows[] = {&pic_oauth_flow_openai};
+static const pic_oauth_flow *const oauth_flows[] = {&pic_oauth_flow_openai, &pic_oauth_flow_openrouter};
 
 static const pic_oauth_flow *oauth_flow_for(const char *provider) {
     for (size_t i = 0; i < sizeof oauth_flows / sizeof oauth_flows[0]; i++) {
@@ -58,14 +58,14 @@ static const char *oauth_label(const char *provider) {
 
 static int oauth_login(const char *provider, int flags, const char **kind, char **secret, char *err, size_t errcap) {
     const pic_oauth_flow *f = oauth_flow_for(provider);
-    pic_oauth_io io = {stdout, STDIN_FILENO, flags};
+    pic_oauth_io io = {flags & PIC_CRED_NO_TERMINAL ? stderr : stdout, flags & PIC_CRED_NO_TERMINAL ? -1 : STDIN_FILENO, flags};
     int rc;
     if (!f) {
         (void)snprintf(err, errcap, "%s has no subscription sign-in", provider);
         return -1;
     }
     rc = f->login(&io, kind, secret, err, errcap);
-    (void)fflush(stdout);
+    (void)fflush(io.out);
     return rc;
 }
 
@@ -191,6 +191,16 @@ char *pic_oauth_form(const char *const *pairs) {
     return out;
 }
 
+/* Text from the network, made safe to print: control bytes (a terminal's
+ * escape sequences among them) become '?'. */
+static void oauth_clean(char *s) {
+    for (; s && *s; s++) {
+        if ((unsigned char)*s < 0x20 || *s == 0x7f) {
+            *s = '?';
+        }
+    }
+}
+
 /* ---- JSON, through SQLite's functions ---------------------------------------- */
 
 char *pic_oauth_json_text(const char *json, const char *path) {
@@ -237,6 +247,7 @@ void pic_oauth_error(int status, const char *body, char *err, size_t errcap) {
     }
     (void)snprintf(err, errcap, "HTTP %d%s%.80s%s%.200s", status, code ? ": " : "", code ? code : "", desc ? ": " : "",
                    desc ? desc : "");
+    oauth_clean(err);
     free(code);
     free(desc);
 }
@@ -452,6 +463,7 @@ static int oauth_serve(pic_oauth_callback *c, char **query, char *err, size_t er
         char *desc = pic_oauth_param(q, "error_description");
         oauth_reply(fd, 400, "Sign-in failed. You can close this page.");
         (void)snprintf(err, errcap, "authorization failed: %.80s%s%.200s", error, desc ? ": " : "", desc ? desc : "");
+        oauth_clean(err);
         free(desc);
         rc = -1;
     } else if (!code) {
@@ -570,6 +582,7 @@ int pic_oauth_pasted_query(const char *pasted, const char *redirect, const char 
     q = pasted[n] == '?' ? pasted + n + 1 : pasted + n;
     if ((error = pic_oauth_param(q, "error")) != NULL) {
         (void)snprintf(err, errcap, "authorization failed: %.80s", error);
+        oauth_clean(err);
         free(error);
         return -1;
     }
@@ -631,6 +644,8 @@ int pic_oauth_device(const pic_oauth_io *io, const char *device_url, const char 
         (void)snprintf(err, errcap, "the device authorization response lacks a code or an http(s) address");
         goto out;
     }
+    oauth_clean(uri);
+    oauth_clean(user);
     fprintf(io->out, "Open %s and enter the code: %s\nWaiting for the sign-in...\n", uri, user);
     (void)fflush(io->out);
     if (!(io->flags & PIC_CRED_NO_BROWSER)) {

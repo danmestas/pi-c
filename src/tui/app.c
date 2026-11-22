@@ -4291,12 +4291,11 @@ static int login_provider(app *a, const char *provider, pic_model *m) {
  * or an API key. */
 static void login_open(app *a, const char *provider, const char *why) {
     const char *label = pic_cred_oauth_label(provider);
-    char title[160], row[160];
+    char title[160];
     (void)snprintf(title, sizeof title, "Log in to %s  (up/down \xc2\xb7 enter: choose \xc2\xb7 esc)", provider);
     ov_open(a, OV_LOGIN, title, why);
     if (label) {
-        (void)snprintf(row, sizeof row, "%s (use your subscription)", label);
-        ov_add(a, row, "oauth", 0);
+        ov_add(a, label, "oauth", 0);
     }
     ov_add(a, "Paste an API key", "api_key", 0);
     ov_refilter(a);

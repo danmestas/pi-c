@@ -99,5 +99,6 @@ int pic_oauth_device(const pic_oauth_io *io, const char *device_url, const char 
 const char *pic_oauth_seam(const char *env, const char *fallback);
 
 extern const pic_oauth_flow pic_oauth_flow_openai;
+extern const pic_oauth_flow pic_oauth_flow_openrouter;
 
 #endif

@@ -175,12 +175,42 @@ pic gone -p hello < /dev/null && fail "gone: a request ran"
 grep -q 'pic auth login openai' "$T/out/gone.err" || fail "gone: $(cat "$T/out/gone.err")"
 printf 'PASS: logout removes the sign-in\n'
 
+# OpenRouter: the PKCE sign-in on a free port and a random path hands back a key, stored as a key.
+export PIC_TEST_OPENROUTER_SITE="$URL"
+drive orlogin auth login openrouter <<EOF || fail "openrouter: $(screen "$T/out/orlogin.tx")"
+expect Signed in to openrouter (Sign in with OpenRouter)
+EOF
+[ "$(count keys)" = 1 ] || fail "openrouter: $(count keys) key exchanges"
+grep -a -q '"code_challenge_method":"S256"' "$T/log/requests" || fail "openrouter: the key request"
+pic status3 auth status || fail "status3"
+grep -q '^openrouter *API key' "$T/out/status3.out" || fail "status3: $(cat "$T/out/status3.out")"
+pic orlogout auth logout openrouter || fail "orlogout"
+grep -q 'Removed the stored API key for openrouter' "$T/out/orlogout.out" || fail "orlogout: $(cat "$T/out/orlogout.out")"
+printf 'PASS: OpenRouter sign-in stores the key it hands back\n'
+
+# RPC: login signs in with the browser (its messages on stderr, stdout stays JSON), get_auth_status
+# lists it without a value, logout removes it.
+printf '%s\n' '{"id":"a","type":"login","provider":"openai"}' '{"id":"b","type":"get_auth_status"}' \
+    '{"id":"c","type":"logout","provider":"openai"}' '{"id":"d","type":"login","provider":"fake-none"}' |
+    notty "$PIC" --db "$T/j" --workspace "$T/ws" --model openai/test-model --mode rpc > "$T/out/rpc.out" 2> "$T/out/rpc.err" ||
+    fail "rpc: $(cat "$T/out/rpc.err")"
+grep -q '^{"id":"a","type":"response","command":"login","success":true,"data":{"provider":"openai","type":"oauth"}}$' \
+    "$T/out/rpc.out" || fail "rpc login: $(cat "$T/out/rpc.out") $(cat "$T/out/rpc.err")"
+grep -q '"command":"get_auth_status","success":true,"data":{"credentials":\[{"provider":"openai","type":"oauth","label":"Sign in with ChatGPT","createdAt":' \
+    "$T/out/rpc.out" || fail "rpc status: $(cat "$T/out/rpc.out")"
+grep -q '^{"id":"c","type":"response","command":"logout","success":true,"data":{"removed":true}}$' "$T/out/rpc.out" ||
+    fail "rpc logout: $(cat "$T/out/rpc.out")"
+grep -q '"id":"d".*"success":false' "$T/out/rpc.out" || fail "rpc unknown provider: $(cat "$T/out/rpc.out")"
+grep -q 'Open this URL to sign in' "$T/out/rpc.err" && ! grep -q 'Open this URL' "$T/out/rpc.out" || fail "rpc: the URL went to stdout"
+[ "$(count exchanges)" = 3 ] || fail "rpc: $(count exchanges) exchanges"
+printf 'PASS: RPC login, get_auth_status and logout\n'
+
 # The terminal interface: the first message with no credential offers the choice; signing in sends it.
 drive tui --tui-mode regular <<EOF || fail "tui: $(screen "$T/out/tui.tx")"
 expect openai/test-model
 send hello\r
 expect Log in to openai
-expect Sign in with ChatGPT (use your subscription)
+expect Sign in with ChatGPT
 expect Paste an API key
 send \r
 expect Signed in to openai
@@ -189,7 +219,7 @@ expect Hello,
 send \x04\x04
 expect pic: conversation
 EOF
-[ "$(count exchanges)" = 3 ] || fail "tui: $(count exchanges) exchanges"
+[ "$(count exchanges)" = 4 ] || fail "tui: $(count exchanges) exchanges"
 [ "$(count responses)" = 7 ] || fail "tui: $(count responses) answered"
 printf 'PASS: the terminal interface offers the choice on the first message and signs in\n'
 

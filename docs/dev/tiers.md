@@ -61,7 +61,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 44 |
-| bundled | 31 |
+| bundled | 35 |
 | client | 34 |
 | root | 1 |
 | data | 6 |
@@ -109,6 +109,10 @@ Generated; do not edit between the markers.
 | `src/models.h` | bundled | - | vendor | model registry interface |
 | `src/net.c` | core | - | os | TLS transport |
 | `src/net.h` | core | - | os | transport interface |
+| `src/oauth.c` | bundled | credential | os | subscription sign-in machinery: PKCE, the loopback redirect, the device-code poll, token requests; registered by the root |
+| `src/oauth.h` | bundled | credential | os | sign-in flow interface and the shared helpers |
+| `src/oauth_openai.c` | bundled | credential | vendor | OpenAI's Sign in with ChatGPT: endpoints, scopes, the token contract |
+| `src/oauth_openrouter.c` | bundled | credential | vendor | OpenRouter's PKCE sign-in, which hands back an API key |
 | `src/openai_chat.c` | bundled | provider | vendor | OpenAI-compatible chat request shape and stream decoding |
 | `src/openai_chat.h` | bundled | provider | vendor | chat adapter interface |
 | `src/openai_responses.c` | bundled | provider | vendor | OpenAI responses request shape and stream decoding |
