@@ -226,3 +226,91 @@ grep -q '^context [0-9]* tokens (pic estimate' "$T/cout" && grep -q '^transcript
     fail "count elsewhere: $(cat "$T/err")"
 grep -q '^counted: openrouter has no token-counting endpoint; the estimate stands$' "$T/cout" || fail "count elsewhere: $(cat "$T/cout")"
 printf 'PASS: --count counts pic'"'"'s own first request at the Messages API and says when a provider cannot\n'
+
+# ---- usage ---------------------------------------------------------------
+# Each imported reply's usage is journaled where a native reply's is, marked
+# imported: not spend pic made (pic usage leaves it out), still what a lapse
+# trim calibrates from. Streamed copies of one message id count once, a
+# transcript without usage or with some of its fields imports as it is.
+kill "$spid" 2>/dev/null || :
+spid=
+# rec UUID PARENT MSGID USAGE: an assistant record "ok-UUID" with that usage object ('' for none).
+rec() {
+    printf '{"type":"assistant","uuid":"%s","parentUuid":"%s","isSidechain":false,"cwd":"%s","sessionId":"s","message":{"id":"%s","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok-%s"}]%s}}\n' \
+        "$1" "$2" "$WS" "$3" "$1" "${4:+,\"usage\":$4}"
+}
+usr() { printf '{"type":"user","uuid":"%s","parentUuid":"%s","isSidechain":false,"cwd":"%s","sessionId":"s","message":{"role":"user","content":"%s"}}\n' "$1" "$2" "$WS" "$3"; }
+{
+    usr u1 null one
+    rec a1 u1 mA '{"input_tokens":10,"output_tokens":2}' # a streamed copy that ends up larger
+    rec a1b a1 mA '{"input_tokens":10,"cache_read_input_tokens":100,"cache_creation_input_tokens":20,"output_tokens":9}'
+    usr u2 a1b two
+    rec a2 u2 mB '{"output_tokens":5}' # partial fields
+    usr u3 a2 three
+    rec a3 u3 mC '' # no usage
+    usr u4 a3 four
+    rec a4 u4 mD '{"input_tokens":"x","output_tokens":-1}' # unusable fields
+    usr u5 a4 five
+    rec a5 u5 mE '{}'
+} > "$T/usage.jsonl"
+before=$("$PIC" --db "$DB" usage --by-trial --json)
+iu=$(import "$T/usage.jsonl")
+ug() { q "SELECT coalesce(g.usage, '-') FROM pic_generation g JOIN pic_submission u ON u.id = g.submission_id WHERE u.session_id = '$iu'
+    AND g.purpose = 'reply' ORDER BY g.id"; }
+got=$(ug | tr '\n' ' ')
+want='{"input_tokens":10,"cache_read_input_tokens":100,"cache_creation_input_tokens":20,"output_tokens":9,"model":"claude-opus-5-5","imported":true} '
+want="$want"'{"output_tokens":5,"model":"claude-opus-5-5","imported":true} - - - '
+[ "$got" = "$want" ] || fail "usage: $got"
+printf 'PASS: each reply'"'"'s usage is journaled once per message id, as reported, imported; missing or unusable usage is left out\n'
+[ -n "$before" ] && [ "$("$PIC" --db "$DB" usage --by-trial --json)" = "$before" ] || fail "usage: an import changed pic usage"
+q "SELECT 1 FROM pic_generation WHERE json_extract(usage, '\$.pic_cost') IS NOT NULL AND json_extract(usage, '\$.imported')" | grep -q . &&
+    fail "usage: an imported reply carries a cost"
+printf 'PASS: an import leaves pic usage as it was\n'
+
+# The lapse trim after a resume calibrates from the imported usage. Twelve
+# messages of 2000 tokens by chars/4: uncalibrated the newest ten are kept
+# (from C), at a calibration of 1.5 the newest seven (from F). The last
+# reply reports 1.5 times chars/4 of the request before it, split across the
+# input fields as Claude Code reports them.
+msg() { printf '%08000d' 0 | tr 0 "$1"; }
+cal_transcript() { # cal_transcript WITH_USAGE
+    parent=null
+    n=0
+    for l in A B C D E F G H I J K L; do
+        n=$((n + 1))
+        usr "u$n" "$parent" "$(msg "$l")"
+        u=
+        [ "$n" != 12 ] || [ "$1" != yes ] || u='{"input_tokens":100,"cache_read_input_tokens":30000,"cache_creation_input_tokens":5900,"output_tokens":3}'
+        rec "a$n" "u$n" "m$n" "$u"
+        parent=a$n
+    done
+}
+cal_transcript yes > "$T/cal-yes.jsonl"
+cal_transcript no > "$T/cal-no.jsonl"
+"$PIC" settings cacheRetention short > /dev/null # a lapse needs a cache that can expire
+rm -rf "$T/log" "$T/port"
+mkdir "$T/log"
+"$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/text.sse" &
+spid=$!
+i=0
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "usage: server did not start"; sleep 0.05; done
+URL="http://127.0.0.1:$(cat "$T/port")/v1/messages"
+for v in no yes; do
+    idv=$(import "$T/cal-$v.jsonl")
+    q "UPDATE pic_entry SET created_ms = created_ms - 400000"
+    pic submit "cal-$v" 'go on' --session "$idv" > /dev/null
+    PIC_LAPSE_HOLDOUT=0 pic --lapse-floor 0 run --model anthropic/m --api-url "$URL" 2> "$T/err" || fail "usage: run: $(cat "$T/err")"
+    cal=$(q "SELECT json_extract(context, '\$.calibration') FROM pic_hook_run WHERE event = 'PreRequest' AND reason = 'lapse'
+        AND session_id = '$idv' ORDER BY id DESC LIMIT 1")
+    kept=$(q "SELECT e.kind || ':' || substr(e.body, 1, 1) FROM pic_entry e WHERE e.seq = (SELECT first_kept_seq FROM pic_entry c
+        JOIN pic_submission u ON u.id = c.submission_id WHERE c.kind = 'compaction' AND u.session_id = '$idv')")
+    if [ "$v" = no ]; then
+        [ "$cal" = 1 ] || [ "$cal" = 1.0 ] || fail "usage: calibration without usage: $cal: $(q "SELECT event, reason, session_id, context FROM pic_hook_run ORDER BY id DESC LIMIT 3") $(cat "$T/err")"
+        [ "$kept" = user:C ] || fail "usage: without usage kept from $kept"
+    else
+        [ "$(q "SELECT $cal BETWEEN 1.45 AND 1.55")" = 1 ] || fail "usage: calibration $cal"
+        [ "$kept" = user:F ] || fail "usage: calibrated, kept from $kept"
+    fi
+done
+pic check > /dev/null || fail "usage: check"
+printf 'PASS: a resumed import trims with the calibration its last reply'"'"'s usage implies\n'
