@@ -128,6 +128,18 @@ pic invalid -p x && fail "invalid: succeeded"
 grep -q 'fake refused the key "second" (HTTP 401: invalid x-api-key)' "$T/out/invalid.err" || fail "invalid: $(cat "$T/out/invalid.err")"
 status st4
 grep -q '^fake  *second\*  *API key  *refused since [0-9:]* (HTTP 401)' "$T/out/st4.out" || fail "st4: $(cat "$T/out/st4.out")"
+# A refusal that quotes part of the key (as OpenAI's does, masked) keeps none of it.
+head6=$(printf %s "$K2" | cut -c1-6)
+tail4=$(printf %s "$K2" | rev | cut -c1-4 | rev)
+printf '{"error":{"message":"Incorrect API key provided: %s****%s. You can find your API key at x.","code":"invalid_api_key"}}' \
+    "$head6" "$tail4" > "$T/quoted.json"
+serve "status:401:$T/quoted.json"
+pic quoted -p x && fail "quoted: succeeded"
+grep -q 'Incorrect API key provided: \[key\]. You can find' "$T/out/quoted.err" || fail "quoted: $(cat "$T/out/quoted.err")"
+! grep -qF -- "$head6****" "$T/out/quoted.err" || fail "quoted: part of the key in the error"
+[ "$("$SQLITE3" "$T/j" "SELECT count(*) FROM pic_generation WHERE instr(error, '$tail4') > 0")" = 0 ] || fail "quoted: in the journal"
+[ "$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_credential_health WHERE instr(reason, '$tail4') > 0")" = 0 ] ||
+    fail "quoted: in the health table"
 serve "status:429:$T/quota.json"
 pic quota -p x && fail "quota: succeeded"
 [ "$(requests)" = 1 ] || fail "quota: $(requests) requests (an insufficient_quota 429 was retried)"

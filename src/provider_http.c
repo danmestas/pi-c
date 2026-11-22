@@ -82,14 +82,46 @@ static void error_message(pic_store *s, const char *body, char *msg, size_t cap)
 
 static long long phttp_now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
 
+/* Words of MSG that quote the key sent (AUTH_LINE's value): its first six
+ * or last four characters, as a provider's "Incorrect API key provided:
+ * sk-ab***yz" does, become [key]. */
+static void scrub_key(char *msg, const char *auth_line) {
+    const char *key = strrchr(auth_line, ' ');
+    size_t kn;
+    if (!key || (kn = strlen(++key)) < 8) {
+        return;
+    }
+    for (char *w = msg; *w;) {
+        size_t n = 0, core;
+        while (w[n] && w[n] != ' ' && w[n] != '"' && w[n] != '\'' && w[n] != ',' && w[n] != '(' && w[n] != ')') {
+            n++;
+        }
+        core = n;
+        while (core > 0 && (w[core - 1] == '.' || w[core - 1] == ':' || w[core - 1] == ';')) {
+            core--;
+        }
+        if (core >= 6 && (strncmp(w, key, 6) == 0 || (core >= 4 && strncmp(w + core - 4, key + kn - 4, 4) == 0))) {
+            memmove(w + 5, w + core, strlen(w + core) + 1);
+            memcpy(w, "[key]", 5);
+            n = 5 + (n - core);
+        }
+        w += n;
+        while (*w == ' ' || *w == '"' || *w == '\'' || *w == ',' || *w == '(' || *w == ')') {
+            w++;
+        }
+    }
+}
+
 /* A refused request: what it says of the key (recorded against the key it
  * went with, s->credential), and the error a user reads, into err. 1 when it
  * is worth trying again as it is (a transient failure). */
-static int refusal(pic_store *s, const pic_model *m, const pic_http_resp *r, const char *body, char *err, size_t errcap) {
+static int refusal(pic_store *s, const pic_model *m, const pic_http_resp *r, const char *body, const char *auth_line,
+                   char *err, size_t errcap) {
     char msg[320];
     pic_key_health h;
     long long now = phttp_now_ms();
     error_message(s, body, msg, sizeof msg);
+    scrub_key(msg, auth_line);
     pic_cred_classify(m->provider, r->status, body, msg, r->ratelimit, r->retry_after, now, &h);
     if (s->credential[0]) {
         (void)pic_cred_health_note(s->credential, &h);
@@ -295,7 +327,7 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
         }
         /* A refusal that says the key is dead, spent or limited for long is
          * never tried again here: only a transient one is. */
-        transient = post != 0 ? !pic_net_tls_failed(net) : refusal(s, m, &resp, k.error_body, err, errcap);
+        transient = post != 0 ? !pic_net_tls_failed(net) : refusal(s, m, &resp, k.error_body, auth_line, err, errcap);
         if (!transient) {
             break;
         }
@@ -386,7 +418,8 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
                 continue;
             }
         }
-        transient = post != 0 ? !pic_net_tls_failed(net) && !g.full : refusal(s, m, &resp, g.buf ? g.buf : "", err, errcap);
+        transient = post != 0 ? !pic_net_tls_failed(net) && !g.full
+                              : refusal(s, m, &resp, g.buf ? g.buf : "", auth_line, err, errcap);
         free(g.buf);
         if (!transient) {
             break;

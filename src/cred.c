@@ -742,25 +742,13 @@ int pic_cred_login_as(const char *provider, const char *label, const char *key, 
 
 /* This installation's salt for hashing a variable's value (picu_meta), made
  * on first use: 0 with 16 bytes in salt, or -1. */
-static int cred_salt(unsigned char salt[16]) {
-    sqlite3 *db = pic_userdb(NULL, 0);
+static unsigned char cred_salt_bytes[16];
+static int cred_salt_known;
+
+/* The salt's hex in picu_meta into salt: 0, or -1 when it is missing or damaged. */
+static int cred_salt_read(sqlite3 *db, unsigned char salt[16]) {
     sqlite3_stmt *q = NULL;
-    unsigned char fresh[16];
-    char hex[33];
     int rc = -1;
-    if (!db || random_bytes(fresh, sizeof fresh) != 0) {
-        return -1;
-    }
-    for (int i = 0; i < 16; i++) {
-        (void)snprintf(hex + 2 * i, 3, "%02x", fresh[i]);
-    }
-    if (sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('credential_salt', ?1)", -1, &q, NULL) ==
-        SQLITE_OK) {
-        sqlite3_bind_text(q, 1, hex, -1, SQLITE_STATIC);
-        (void)sqlite3_step(q);
-    }
-    sqlite3_finalize(q);
-    q = NULL;
     if (sqlite3_prepare_v2(db, "SELECT value FROM picu_meta WHERE key = 'credential_salt'", -1, &q, NULL) == SQLITE_OK &&
         sqlite3_step(q) == SQLITE_ROW && sqlite3_column_bytes(q, 0) == 32) {
         const char *v = (const char *)sqlite3_column_text(q, 0);
@@ -776,6 +764,40 @@ static int cred_salt(unsigned char salt[16]) {
     }
     sqlite3_finalize(q);
     return rc;
+}
+
+static int cred_salt(unsigned char salt[16]) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    unsigned char fresh[16];
+    char hex[33];
+    if (cred_salt_known) {
+        memcpy(salt, cred_salt_bytes, 16);
+        return 0;
+    }
+    if (!db) {
+        return -1;
+    }
+    if (cred_salt_read(db, salt) != 0) { /* the first time: made, unless another process just did */
+        if (random_bytes(fresh, sizeof fresh) != 0) {
+            return -1;
+        }
+        for (int i = 0; i < 16; i++) {
+            (void)snprintf(hex + 2 * i, 3, "%02x", fresh[i]);
+        }
+        if (sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('credential_salt', ?1)", -1, &q,
+                               NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, hex, -1, SQLITE_STATIC);
+            (void)sqlite3_step(q);
+        }
+        sqlite3_finalize(q);
+        if (cred_salt_read(db, salt) != 0) {
+            return -1;
+        }
+    }
+    memcpy(cred_salt_bytes, salt, 16);
+    cred_salt_known = 1;
+    return 0;
 }
 
 /* The name a value from outside the store is kept under: PREFIX:WHAT: and

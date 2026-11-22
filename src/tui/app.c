@@ -1379,6 +1379,8 @@ static int drop_unfinished(app *a) {
         return -1;
     }
     a->unfinished[0] = '\0';
+    a->kp.on = 0;
+    a->kp.wait_until = 0;
     notice(a, DIM, "interrupted request dropped");
     return 0;
 }
@@ -6382,6 +6384,10 @@ static void on_key(app *a, tui_key *k) {
     }
     if (menu_key(a, k) || scroll_key(a, k)) {
         return;
+    }
+    if (a->kp.on && !a->unfinished[0]) { /* its request went another way (dropped, resumed, another conversation) */
+        a->kp.on = 0;
+        a->kp.wait_until = 0;
     }
     if (a->kp.on && !a->working && !a->bash.running && tui_editor_empty(a->ed) && kp_key(a, k)) {
         return;
