@@ -85,6 +85,7 @@ anything else, in every conversation whose lease is free; one a live pic holds i
 | Left in the journal | Recovery |
 |---|---|
 | a generation started, no reply | failed; the turn is asked again |
+| a generation refused for its key, its request held (`--hold-key-failures`) | the attempt is failed with its error and credential; the request stays admitted, and whatever runs it next asks the turn again with the key active then |
 | a replay-safe effect started (read, write, edit) | run again: write's bytes come from its input, and edit journals the new content as its plan before it starts, so a replay writes the same bytes |
 | a replay-unsafe effect started (bash) | marked unknown, with the result "outcome unknown (interrupted before its result was recorded); not re-run" for the model |
 | a hook run started | interrupted; never run again, its output not used; a tool call whose PreToolUse hook was cut off does not run |

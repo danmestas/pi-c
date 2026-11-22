@@ -11,7 +11,7 @@
 #include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "17"
+#define PIC_SCHEMA_VERSION "18"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -54,6 +54,16 @@ typedef struct pic_store {
      * request whether to compact, and plans it; NULL: none, so pic never
      * compacts on its own. */
     const struct pic_context_policy *policy;
+    /* The credential the last provider request used (cred.h's name, and its
+     * label; "" for none), and what a refusal said of it: cred.h's
+     * pic_key_state (0: nothing) and, for a limit, when it lifts. */
+    char credential[160], credential_label[40], credential_provider[64];
+    int key_state, key_status;
+    long long key_until_ms;
+    /* A reply refused for its key (dead, out of credit, limited) leaves its
+     * request unfinished for the user to choose another key, model or wait
+     * (the terminal's swap prompt), instead of failing it. */
+    int hold_key_failures;
     char err[PIC_ERR_CAP];
 } pic_store;
 

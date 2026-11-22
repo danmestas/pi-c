@@ -94,6 +94,28 @@ already replaced the refused token, its token is used and the refresh token, whi
 not spent twice. A `picu_credential` made before the `oauth` kind is rebuilt once with the wider
 CHECK.
 
+### Named keys and their health
+
+A provider's extra keys are rows named `provider:label`, sealed under `key:provider:label`; the row
+named `provider` stays its default. Which one a request uses (`cred.c`, `cred_choose`): the label
+`pic_cred_override` set for the process (`--key`), else the setting `activeKey:PROVIDER`, else the
+provider's row, else its oldest named row, else the models file's literal, else the variable;
+`env` and `file` name the last two. A chosen label the provider lacks is an error, never a fall back.
+
+`picu_credential_health(name, state, reason, status, until_ms, checked_ms, remaining)` keeps, per
+credential name, the last thing a reply said: `ok`, `invalid`, `credit` or `limited` (transient
+and other failures are not written). `checked_ms` of a failure seen again keeps its first time. A
+variable's name is `env:VAR:` and twelve hex digits of HMAC-SHA256 over its value under a random
+per-install salt (`picu_meta.credential_salt`); recording one value's state drops the others' of
+the same variable. No key text is stored.
+
+`http.c` keeps the `anthropic-ratelimit-*` and `x-ratelimit-*` header lines of a response;
+`provider_http.c` hands a refusal's status, body, message and those lines to
+`pic_cred_classify`, which asks the registered `pic_cred_failure_ops` (`keyhealth.c`: vendor wording
+as data rows) or falls back on the status. A 200 records `ok`. Only a transient class is retried.
+The store carries the credential and label each request used (`s->credential`), and the loop writes
+it to `pic_generation.credential` with the attempt's outcome (schema 18).
+
 ## The behavioural reference
 
 `reference/pi.lock.json` pins the Pi revision used as the behavioural reference. Pi's source is not

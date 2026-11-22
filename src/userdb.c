@@ -73,6 +73,12 @@ static const char schema[] =
     " kdf TEXT NOT NULL, iterations INTEGER NOT NULL, salt BLOB NOT NULL, verifier BLOB NOT NULL,"
     " created_ms INTEGER NOT NULL);"
     CREDENTIAL_TABLE("picu_credential") ";"
+    /* What pic last learnt of each credential from a real reply (cred.c):
+     * keyed by its name (a row's, or env:VAR:HASH for a variable's value),
+     * never holding key text. */
+    "CREATE TABLE IF NOT EXISTS picu_credential_health(name TEXT PRIMARY KEY, state TEXT NOT NULL"
+    " CHECK(state IN ('ok', 'invalid', 'credit', 'limited', 'transient', 'other')), reason TEXT, status INTEGER,"
+    " until_ms INTEGER, checked_ms INTEGER NOT NULL, remaining REAL);"
     "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('schema_version', '" USERDB_VERSION "');";
 
 static int home_path(const char *name, char *out, size_t cap) {

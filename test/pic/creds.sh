@@ -136,12 +136,13 @@ EOF
 [ "$(sent_key 2)" = "$SENTINEL" ] || fail "envwin: the variable beat the stored key"
 ! grep -aqF -- "$OTHER" "$T/out/envwin.tx" || fail "envwin: the variable's value reached the screen"
 (FAKE_API_KEY="$OTHER" && export FAKE_API_KEY && pic status1 auth status < /dev/null) || fail "status1: $(cat "$T/out/status1.err")"
-grep -q 'fake .*stored key (in use; FAKE_API_KEY also set)' "$T/out/status1.out" || fail "status1: $(cat "$T/out/status1.out")"
+grep -q '^fake  *default\*  *API key' "$T/out/status1.out" || fail "status1: $(cat "$T/out/status1.out")"
+grep -q '^fake  *env  *FAKE_API_KEY  *not used: a stored key wins' "$T/out/status1.out" || fail "status1: $(cat "$T/out/status1.out")"
 ! grep -qF -- "$OTHER" "$T/out/status1.out" || fail "status1: printed a key"
 ! grep -qF -- "$SENTINEL" "$T/out/status1.out" || fail "status1: printed a key"
 pic status2 auth status < /dev/null || fail "status2: $(cat "$T/out/status2.err")"
-grep -q 'fake .*stored key (in use)' "$T/out/status2.out" || fail "status2: $(cat "$T/out/status2.out")"
-! grep -q 'also set' "$T/out/status2.out" || fail "status2: $(cat "$T/out/status2.out")"
+grep -q '^fake  *default\*  *API key' "$T/out/status2.out" || fail "status2: $(cat "$T/out/status2.out")"
+! grep -q 'FAKE_API_KEY' "$T/out/status2.out" || fail "status2: $(cat "$T/out/status2.out")"
 printf 'PASS: a stored key beats the environment variable, and auth status names the source\n'
 
 if [ "$FAULTS" = yes ]; then
@@ -229,7 +230,7 @@ before=$(requests)
 (FAKE_API_KEY="$OTHER" && export FAKE_API_KEY && pic env2 -p 'variable' < /dev/null) || fail "env2: $(cat "$T/out/env2.err")"
 [ "$(sent_key $((before + 2)))" = "$OTHER" ] || fail "env2: the variable was not sent"
 (FAKE_API_KEY="$OTHER" && export FAKE_API_KEY && pic status3 auth status < /dev/null) || fail "status3"
-grep -q 'fake .*FAKE_API_KEY (in use)' "$T/out/status3.out" || fail "status3: $(cat "$T/out/status3.out")"
+grep -q '^fake  *env\*  *FAKE_API_KEY' "$T/out/status3.out" || fail "status3: $(cat "$T/out/status3.out")"
 printf 'PASS: with nothing stored, the models file apiKey, then the variable\n'
 
 scan removed

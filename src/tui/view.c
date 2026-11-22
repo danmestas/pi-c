@@ -654,8 +654,8 @@ void tui_footer_where(const char *ws, const char *home, const char *branch, cons
 }
 
 void tui_footer_stats(const tui_footer *f, size_t cols, char *out, size_t cap) {
-    char left[256], pct[48], tail[256], right[256], num[24];
-    size_t n = 0, lw, rw;
+    char left[256], pct[48], tail[256], right[320], num[24];
+    size_t n = 0, lw, rw, aw = 0;
     double used = f->window > 0 ? 100.0 * (double)f->context / (double)f->window : 0;
     const char *hot = used > 90 ? RED : used > 70 ? YELLOW : NULL;
     str line = {NULL, 0, 0};
@@ -699,7 +699,19 @@ void tui_footer_stats(const tui_footer *f, size_t cols, char *out, size_t cap) {
     } else {
         (void)snprintf(right, sizeof right, "%s", f->model);
     }
+    if (f->key && *f->key) {
+        size_t rn = strlen(right);
+        (void)snprintf(right + rn, sizeof right - rn, " \xc2\xb7 key %s", f->key);
+    }
     lw = tui_width(left, strlen(left)) + tui_width(pct, strlen(pct)) + tui_width(tail, strlen(tail));
+    if (f->alert && *f->alert) { /* the warning keeps its room while the stats fit */
+        aw = 2 + tui_width(f->alert, strlen(f->alert));
+        if (lw + aw < cols) {
+            cols -= aw;
+        } else {
+            aw = 0;
+        }
+    }
     rw = tui_width(right, strlen(right));
     if (lw + 2 + rw > cols && strchr(f->model, '/')) { /* Pi shows the model's id: the provider goes first */
         const char *id = strchr(f->model, '/') + 1;
@@ -708,6 +720,10 @@ void tui_footer_stats(const tui_footer *f, size_t cols, char *out, size_t cap) {
                            f->level);
         } else {
             (void)snprintf(right, sizeof right, "%s", id);
+        }
+        if (f->key && *f->key) {
+            size_t rn = strlen(right);
+            (void)snprintf(right + rn, sizeof right - rn, " \xc2\xb7 key %s", f->key);
         }
         rw = tui_width(right, strlen(right));
     }
@@ -748,6 +764,16 @@ void tui_footer_stats(const tui_footer *f, size_t cols, char *out, size_t cap) {
             (void)str_add(&line, " ", 1);
         }
         (void)str_add(&line, right, strlen(right));
+    } else if (aw) {
+        for (size_t pad = cols - lw; pad > 0; pad--) {
+            (void)str_add(&line, " ", 1);
+        }
+    }
+    if (aw) {
+        (void)str_add(&line, "  ", 2);
+        (void)str_add(&line, RESET, strlen(RESET));
+        (void)str_add(&line, RED, strlen(RED));
+        (void)str_add(&line, f->alert, strlen(f->alert));
     }
     (void)str_add(&line, RESET, strlen(RESET));
     (void)snprintf(out, cap, "%s", line.buf ? line.buf : "");

@@ -59,6 +59,8 @@ typedef struct {
     const char *level; /* thinking level; NULL or "": the model has none */
     int expanded;      /* tool output is expanded */
     double cost;       /* the session's cost in dollars; <= 0: not shown */
+    const char *key;   /* " · key LABEL" after the model; NULL or "": not shown */
+    const char *alert; /* a warning about a key, in red at the end ("! out of credit"); NULL or "": none */
 } tui_footer;
 
 /* Footer line 1: "~/dir (branch) • name"; ws is shortened to ~ under home.
@@ -70,8 +72,9 @@ void tui_footer_where(const char *ws, const char *home, const char *branch, cons
 void tui_fit_path(const char *path, size_t cols, char *out, size_t cap);
 /* Footer line 2, dimmed and fitted to cols: "↑in ↓out Rcache Wcache $cost pct%/window",
  * the percentage yellow past 70 and red past 90, the model right-aligned with
- * " • level" (" • thinking off" for "off"); short of room, the model's
- * "provider/" goes before the rest is cut. */
+ * " • level" (" • thinking off" for "off") and " · key LABEL", then the key
+ * warning in red; short of room, the model's "provider/" goes before the
+ * rest is cut, and the warning stays while the stats fit. */
 void tui_footer_stats(const tui_footer *f, size_t cols, char *out, size_t cap);
 
 /* The branch of the git checkout at or above dir (a ".git" directory, or a

@@ -40,6 +40,8 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--image` | PATH | `ask` | attach an image file (png, jpeg, gif, webp) after the text |
 | `--unset` | KEY | `settings` | remove a setting |
 | `--api-key` | | `auth login` | store an API key instead of signing in |
+| `--as` | LABEL | `auth login`, `login`, `auth import` | store the key as one of the provider's extra keys, named LABEL |
+| `--force` | | `auth import` | seal a variable that is not the provider's own (nor a variant such as `ANTHROPIC_API_KEY_2`) |
 | `--no-browser` | | `auth login` | print the sign-in address and take the pasted redirect; open no browser |
 | `--all` | | `models`, `ps` | every model, not only those with a key; finished processes too |
 | `--refresh` | | `models` | fetch the model catalog now |
@@ -69,7 +71,8 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--by-trial` | | `usage` | requests, tokens and cost by trial label |
 | `--dry-run` | | `prune` | report what would be dropped |
 | `--kill` | ID or `--all` | `ps` | stop a process pic started, by process group |
-| `--key` | KEY | `send` | the message's idempotency key (default: a random one); the same key and command again is one message |
+| `--key` | KEY, LABEL | `send`; any other command | `send`: the message's idempotency key (default: a random one), the same key and command again being one message; before a command: the provider the model resolves to uses its key LABEL for this run, and a key it does not have is an error |
+| `--hold-key-failures` | | `ask`, `run` | a reply refused for its key leaves the request unfinished instead of failed (the terminal interface's swap prompt) |
 | `--expires` | SECONDS | `send` | not delivered after this (default 600 for steer and abort, 86400 for follow_up; at most 604800) |
 | `--wait` | | `send` | wait until the message is delivered, refused or expired, and print its response line |
 | `--from` | ENTRY | `attach` | show what came after this entry (0: the whole conversation; default: from the latest request) |
@@ -157,19 +160,28 @@ both work beside the pic that runs it, the terminal included.
   provider has a key; `--all` every one. `pic models --default NAME` and
   `pic models --thinking-default LEVEL` save the defaults.
 - `pic scoped-models [--clear | --set PATTERN...]`: the models Ctrl+P cycles.
-- `pic auth login PROVIDER [--api-key] [--no-browser]`: sign in with PROVIDER's subscription (OpenAI:
-  Sign in with ChatGPT) in the browser, or store an API key with `--api-key` (and for a provider with
-  no sign-in). `--no-browser` prints the address and takes the pasted redirect instead of opening a
-  browser. See [subscription sign-in](../manual/sign-in.md).
-- `pic auth logout PROVIDER`: remove the stored sign-in or key. `pic auth status`: each stored
-  credential, how it signs in, its dates, and which source a request uses (a stored credential, the
-  models file's key or the variable); never a value.
-- `pic login PROVIDER`: store PROVIDER's API key (typed with echo off, or piped on stdin) in
+- `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser]`: sign in with PROVIDER's
+  subscription (OpenAI: Sign in with ChatGPT) in the browser, or store an API key with `--api-key`
+  (and for a provider with no sign-in). `--as LABEL` stores another API key beside the provider's
+  own. `--no-browser` prints the address and takes the pasted redirect instead of opening a browser.
+  See [subscription sign-in](../manual/sign-in.md) and [several keys](../manual/named-keys.md).
+- `pic auth use PROVIDER LABEL`: requests to PROVIDER use its key LABEL (`default`, a name given
+  with `--as`, `env` for the variable, `file` for the models file's key) from now on.
+- `pic auth import VAR [PROVIDER] [--as LABEL] [--force]`: seal the variable's value once, as the
+  provider's own key or as LABEL; the provider is the one whose variable VAR is, or starts with
+  (`ANTHROPIC_API_KEY_2`), unless named. Any other variable (`PATH`, a token for something else)
+  needs `--force`.
+- `pic auth logout PROVIDER[:LABEL]`: remove the stored sign-in or key, or the key LABEL.
+  `pic auth status`: every key of every provider (stored, the variable, the models file's), the
+  active one marked `*`, and what pic last learnt of each (`ok, checked 2 min ago`,
+  `out of credit since 14:02 (HTTP 402)`, `limited until 15:45`, `not used: a stored key wins`);
+  never a value.
+- `pic login PROVIDER [--as LABEL]`: store PROVIDER's API key (typed with echo off, or piped on stdin) in
   `~/.pic/pic.sqlite`, sealed under a key from a passphrase (asked once per process, when a stored
   key is needed); on a terminal, a provider with a sign-in offers it first. A stored key is used
   before PROVIDER's variable (`ANTHROPIC_API_KEY` and the like); see
   [credentials](../manual/credentials.md#the-lookup-order).
-- `pic logout PROVIDER`: remove the stored key or sign-in. `pic keys`: the stored keys' names and
+- `pic logout PROVIDER[:LABEL]`: remove the stored key or sign-in, or the key LABEL. `pic keys`: the stored keys' names and
   dates, never values.
 - `pic settings [KEY [VALUE] | --unset KEY]`: the settings kept in `~/.pic/pic.sqlite`; see
   [settings](settings.md).

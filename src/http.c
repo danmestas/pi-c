@@ -61,6 +61,16 @@ static int parse_status(pic_http_resp *r, const char *l, size_t n) {
 
 static int is_tchar(char c) { return isalnum((unsigned char)c) || (c != '\0' && strchr("!#$%&'*+-.^_`|~", c)); }
 
+/* Whether a header's name has "ratelimit" in it (any case). */
+static int has_ratelimit(const char *name, size_t n) {
+    for (size_t i = 0; i + 9 <= n; i++) {
+        if (strncasecmp(name + i, "ratelimit", 9) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int parse_header(pic_http_resp *r, const char *l, size_t n) {
     const char *colon = memchr(l, ':', n), *v;
     size_t name_len, vn;
@@ -120,6 +130,19 @@ static int parse_header(pic_http_resp *r, const char *l, size_t n) {
         copy_value(r->etag, sizeof r->etag, v, vn);
     } else if (IS("last-modified")) {
         copy_value(r->last_modified, sizeof r->last_modified, v, vn);
+    } else if (has_ratelimit(l, name_len)) {
+        size_t have = strlen(r->ratelimit);
+        if (have + name_len + vn + 3 < sizeof r->ratelimit) {
+            for (size_t i = 0; i < name_len; i++) {
+                r->ratelimit[have++] = (char)tolower((unsigned char)l[i]);
+            }
+            r->ratelimit[have++] = ':';
+            r->ratelimit[have++] = ' ';
+            memcpy(r->ratelimit + have, v, vn);
+            have += vn;
+            r->ratelimit[have++] = '\n';
+            r->ratelimit[have] = '\0';
+        }
     }
 #undef IS
     return 0;

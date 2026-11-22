@@ -259,12 +259,185 @@ static void test_store(void) {
     puts("ok the store: login, lookup order, wrong passphrase, binding, handoff, logout");
 }
 
+static int list_entry(void *ctx, const pic_cred_entry *e) {
+    char *out = ctx;
+    size_t n = strlen(out);
+    (void)snprintf(out + n, 512 - n, "%s=%s/%s%s,", e->label, e->kind, e->name, e->active ? "*" : "");
+    return 0;
+}
+
+/* A provider's message that quotes the key, whole or in part (its first
+ * eight or last four characters), anywhere: the quoting token becomes [key]. */
+static void test_scrub(void) {
+    const char *key = "sk-abcdefghijklmnopqrstuvwxyz1234";
+    static const char *const cases[][2] = {
+        {"Incorrect API key provided: sk-ab***1234.", "Incorrect API key provided: [key]."},
+        {"Incorrect API key provided: sk-abcde*********1234.", "Incorrect API key provided: [key]."},
+        {"key `sk-abcdefghijklmnopqrstuvwxyz1234` bad", "key `[key]` bad"},
+        {"key=sk-abcdefghijklmnopqrstuvwxyz1234}", "key=[key]}"},
+        {"[sk-abcdefghijklmnopqrstuvwxyz1234] <sk-abcdefghijklmnopqrstuvwxyz1234>", "[[key]] <[key]>"},
+        {"{\"k\":\"xsk-abcdefghijklmnopqrstuvwxyz1234x\"}", "{\"k\":\"[key]\"}"},
+        {"invalid x-api-key", "invalid x-api-key"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char msg[200];
+        (void)snprintf(msg, sizeof msg, "%s", cases[i][0]);
+        pic_cred_scrub(msg, key);
+        if (strcmp(msg, cases[i][1]) != 0) {
+            fprintf(stderr, "scrub %zu: got %s want %s\n", i, msg, cases[i][1]);
+            assert(0);
+        }
+    }
+    puts("ok a quoted key, whole or in part, is scrubbed from a message");
+}
+
+/* Named keys, the active one, its use for one run, and remembered health:
+ * extra keys are rows named provider:label beside the provider's own (its
+ * default), sealed under their own names; the active label is a setting; an
+ * environment key's health is kept under its variable and a salted hash of
+ * its value, so a changed value starts fresh, and no key text is stored. */
+static void test_named(void) {
+    pic_platform p = *pic_platform_host();
+    char key[256], err[256] = "", list[512] = "", env1[160], env2[160];
+    pic_cred_used used;
+    pic_key_health h;
+    p.secret_key = test_secret;
+    pic_platform_set(&p);
+    unsetenv("PIC_TEST_NAMED_KEY");
+    passphrase = "correct horse";
+
+    assert(pic_cred_label_check("second", err, sizeof err) == 0);
+    assert(pic_cred_label_check("Bad Label", err, sizeof err) == -1 && strstr(err, "label"));
+    assert(pic_cred_label_check("env", err, sizeof err) == -1); /* names the variable */
+    assert(pic_cred_login_as("fa:ke", NULL, "sk-x", err, sizeof err) == -1);
+    {
+        char longp[100];
+        memset(longp, 'p', sizeof longp - 1);
+        longp[sizeof longp - 1] = '\0';
+        assert(pic_cred_login_as(longp, "second", "sk-xxxxxxxx", err, sizeof err) == -1 && strstr(err, "too long"));
+    }
+    assert(pic_cred_login_as("fake", "second", "sk-named-second", err, sizeof err) == 0);
+    /* Only a named key: it is used, as the provider's only stored key, before the variable. */
+    setenv("PIC_TEST_NAMED_KEY", "sk-named-env-1", 1);
+    assert(pic_cred_get_as("fake", "PIC_TEST_NAMED_KEY", "", key, sizeof key, &used, err, sizeof err) == 0);
+    assert(strcmp(key, "sk-named-second") == 0 && strcmp(used.name, "fake:second") == 0 && strcmp(used.label, "second") == 0);
+    assert(pic_cred_login("fake", "sk-named-default", err, sizeof err) == 0);
+    /* The provider's own row is its default and wins once it exists. */
+    assert(pic_cred_get_as("fake", "PIC_TEST_NAMED_KEY", "", key, sizeof key, &used, err, sizeof err) == 0);
+    assert(strcmp(key, "sk-named-default") == 0 && strcmp(used.name, "fake") == 0 && strcmp(used.label, "default") == 0);
+    list[0] = '\0';
+    assert(pic_cred_entries("fake", "PIC_TEST_NAMED_KEY", "", list_entry, list) == 0);
+    assert(strncmp(list, "default=api_key/fake*,second=api_key/fake:second,env=env/env:PIC_TEST_NAMED_KEY:", 80) == 0);
+    /* auth use: the label is a setting; a label nobody stored is refused. */
+    assert(pic_cred_use("fake", "third", "PIC_TEST_NAMED_KEY", "", err, sizeof err) == -1 && strstr(err, "third"));
+    assert(pic_cred_use("fake", "second", "PIC_TEST_NAMED_KEY", "", err, sizeof err) == 0);
+    {
+        char *v = pic_setting("activeKey:fake");
+        assert(v && strcmp(v, "second") == 0);
+        free(v);
+    }
+    assert(pic_cred_get_as("fake", "PIC_TEST_NAMED_KEY", "", key, sizeof key, &used, err, sizeof err) == 0);
+    assert(strcmp(key, "sk-named-second") == 0 && strcmp(used.name, "fake:second") == 0);
+    assert(pic_cred_source_of("fake", "PIC_TEST_NAMED_KEY", "") == PIC_CRED_STORED_KEY);
+    /* The variable can be chosen by name, though stored keys exist. */
+    assert(pic_cred_use("fake", "env", "PIC_TEST_NAMED_KEY", "", err, sizeof err) == 0);
+    assert(pic_cred_source_of("fake", "PIC_TEST_NAMED_KEY", "") == PIC_CRED_ENV);
+    assert(pic_cred_get_as("fake", "PIC_TEST_NAMED_KEY", "", key, sizeof key, &used, err, sizeof err) == 0);
+    assert(strcmp(key, "sk-named-env-1") == 0 && strncmp(used.name, "env:PIC_TEST_NAMED_KEY:", 23) == 0);
+    assert(strlen(used.name) == 23 + 12 && !strstr(used.name, "sk-named"));
+    (void)snprintf(env1, sizeof env1, "%s", used.name);
+    /* --key for one run beats the setting, and only for its provider. */
+    pic_cred_override("fake", "default");
+    assert(pic_cred_get_as("fake", "PIC_TEST_NAMED_KEY", "", key, sizeof key, &used, err, sizeof err) == 0);
+    assert(strcmp(key, "sk-named-default") == 0);
+    assert(pic_cred_get_as("other", "PIC_TEST_NAMED_KEY", "", key, sizeof key, &used, err, sizeof err) == 0);
+    assert(strcmp(key, "sk-named-env-1") == 0);
+    assert(pic_cred_has("fake", "default", "PIC_TEST_NAMED_KEY", "") == 1);
+    assert(pic_cred_has("fake", "nosuch", "PIC_TEST_NAMED_KEY", "") == 0);
+    pic_cred_override("fake", "nosuch");
+    assert(pic_cred_get_as("fake", "PIC_TEST_NAMED_KEY", "", key, sizeof key, &used, err, sizeof err) == -1);
+    assert(strstr(err, "nosuch") && strstr(err, "pic auth status"));
+    pic_cred_override(NULL, NULL);
+
+    /* Health: kept per credential name, never with key text. */
+    assert(pic_cred_health_of("fake:second", &h) == 0 && h.state == PIC_KEY_UNKNOWN);
+    memset(&h, 0, sizeof h);
+    h.state = PIC_KEY_CREDIT;
+    h.status = 402;
+    (void)snprintf(h.reason, sizeof h.reason, "credit balance is too low");
+    assert(pic_cred_health_note("fake:second", &h) == 0);
+    memset(&h, 0, sizeof h);
+    assert(pic_cred_health_of("fake:second", &h) == 1 && h.state == PIC_KEY_CREDIT && h.status == 402);
+    assert(strcmp(h.reason, "credit balance is too low") == 0 && h.checked_ms > 0);
+    assert(strcmp(pic_key_state_name(PIC_KEY_CREDIT), "credit") == 0);
+    /* A transient failure says nothing about the key: the state stands. */
+    memset(&h, 0, sizeof h);
+    h.state = PIC_KEY_TRANSIENT;
+    h.status = 529;
+    assert(pic_cred_health_note("fake:second", &h) == 0);
+    assert(pic_cred_health_of("fake:second", &h) == 1 && h.state == PIC_KEY_CREDIT);
+    /* An environment key's state is under its variable and the value's salted hash: a new value starts fresh. */
+    memset(&h, 0, sizeof h);
+    h.state = PIC_KEY_INVALID;
+    h.status = 401;
+    assert(pic_cred_health_note(env1, &h) == 0);
+    setenv("PIC_TEST_NAMED_KEY", "sk-named-env-2", 1);
+    assert(pic_cred_get_as("fake", "PIC_TEST_NAMED_KEY", "", key, sizeof key, &used, err, sizeof err) == 0);
+    (void)snprintf(env2, sizeof env2, "%s", used.name);
+    assert(strcmp(env1, env2) != 0 && pic_cred_health_of(env2, &h) == 0);
+    memset(&h, 0, sizeof h);
+    h.state = PIC_KEY_OK;
+    assert(pic_cred_health_note(env2, &h) == 0);
+    assert(pic_cred_health_of(env1, &h) == 0); /* the old value's row went with it */
+    {
+        sqlite3 *db = pic_userdb(err, sizeof err);
+        sqlite3_stmt *q = NULL;
+        assert(sqlite3_prepare_v2(db, "SELECT count(*) FROM picu_credential_health WHERE name LIKE '%sk-named%'"
+                                      " OR reason LIKE '%sk-named%'", -1, &q, NULL) == SQLITE_OK);
+        assert(sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0) == 0);
+        sqlite3_finalize(q);
+    }
+    /* The models file's key is kept the same way: a new value drops the old one's state. */
+    {
+        char f1[160], f2[160];
+        assert(pic_cred_get_as("lit", "", "sk-lit-value-1", key, sizeof key, &used, err, sizeof err) == 0);
+        (void)snprintf(f1, sizeof f1, "%s", used.name);
+        assert(strncmp(f1, "file:lit:", 9) == 0);
+        memset(&h, 0, sizeof h);
+        h.state = PIC_KEY_CREDIT;
+        assert(pic_cred_health_note(f1, &h) == 0);
+        assert(pic_cred_get_as("lit", "", "sk-lit-value-2", key, sizeof key, &used, err, sizeof err) == 0);
+        (void)snprintf(f2, sizeof f2, "%s", used.name);
+        memset(&h, 0, sizeof h);
+        h.state = PIC_KEY_OK;
+        assert(pic_cred_health_note(f2, &h) == 0);
+        assert(pic_cred_health_of(f1, &h) == 0);
+    }
+    /* Logout of the active named key: its row, its health and the choice go. */
+    assert(pic_cred_use("fake", "second", "PIC_TEST_NAMED_KEY", "", err, sizeof err) == 0);
+    assert(pic_cred_logout("fake:second") == 1);
+    assert(pic_cred_health_of("fake:second", &h) == 0);
+    {
+        char *v = pic_setting("activeKey:fake");
+        assert(v == NULL);
+    }
+    assert(pic_cred_get_as("fake", "PIC_TEST_NAMED_KEY", "", key, sizeof key, &used, err, sizeof err) == 0);
+    assert(strcmp(key, "sk-named-default") == 0);
+    assert(pic_cred_logout("fake") == 1);
+    unsetenv("PIC_TEST_NAMED_KEY");
+    pic_cred_wipe(key, sizeof key);
+    pic_platform_set(NULL);
+    puts("ok named keys: default and labels, use, one-run override, health, the environment hash, logout");
+}
+
 int main(void) {
     test_round_trip();
     test_tamper();
     test_nonces();
     test_kdf();
     test_store();
+    test_named();
+    test_scrub();
     pic_userdb_close();
     return 0;
 }

@@ -61,7 +61,15 @@ Where pic differs: a session is a conversation in the journal, so `sessionFile` 
 from the next request; `set_auto_retry` is saved as Pi's `retry.enabled`, which only RPC mode reads.
 pic has no extensions, so `extension_ui_response` is answered with an error that says so. Pi has no
 RPC commands for credentials; pic's `login` runs the browser sign-in (its messages on stderr,
-nothing pasted), `logout` removes a credential, and `get_auth_status` lists them.
+nothing pasted), `logout` removes a credential, and `get_auth_status` lists them; `get_credentials`
+and `set_credential` list a provider's keys with their state and pick one.
+
+## Keys
+
+Pi keeps one credential per provider. pic keeps several, named, one active per provider, and
+remembers what the last reply said of each (refused, out of credit, limited until a time); a
+refused key stops the terminal interface's request with a prompt to switch key, model or wait. See
+[several keys](named-keys.md).
 
 ## The terminal interface
 

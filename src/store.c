@@ -125,6 +125,9 @@ static const char schema_sql[] =
     "  reason TEXT,"
     "  idle_seconds INTEGER,"
     "  context_tokens INTEGER,"
+    /* The credential the request went with (cred.h's name: a stored key's
+     * row, or env:VAR:HASH; never key text); NULL when none was sent. */
+    "  credential TEXT,"
     "  UNIQUE(submission_id, purpose, turn, attempt));"
     /* Steering and follow-up messages (Pi's steer and follow_up), journaled
      * as they arrive. submission_id is the request that holds it (always an
@@ -954,6 +957,15 @@ static int migrate_from_15(pic_store *s) { return pic_exec(s, "UPDATE pic_meta S
 /* Version 16 had no inbox; the schema above has just created it, empty. */
 static int migrate_from_16(pic_store *s) { return pic_exec(s, "UPDATE pic_meta SET value='17' WHERE key='schema_version'"); }
 
+/* Version 17 did not say which credential each request went with. */
+static int migrate_from_17(pic_store *s) {
+    if (!has_column(s, "pic_generation", "credential") &&
+        pic_exec(s, "ALTER TABLE pic_generation ADD COLUMN credential TEXT") != 0) {
+        return -1;
+    }
+    return pic_exec(s, "UPDATE pic_meta SET value='18' WHERE key='schema_version'");
+}
+
 /* Steps an older journal up to the current version, one version at a time. */
 static int st_migrate(pic_store *s) {
     for (;;) {
@@ -995,6 +1007,8 @@ static int st_migrate(pic_store *s) {
             rc = migrate_from_15(s);
         } else if (strcmp(version, "16") == 0) {
             rc = migrate_from_16(s);
+        } else if (strcmp(version, "17") == 0) {
+            rc = migrate_from_17(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }

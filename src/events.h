@@ -46,6 +46,11 @@ void pic_ev_message_end(struct pic_store *s, const char *neutral, const char *st
                         const char *api, const char *model, const char *usage);
 /* A provider request failed; attempt is the one that failed (1-based). */
 void pic_ev_message_error(struct pic_store *s, const char *error, int attempt, int max_attempts, int will_retry);
+/* A pic addition: a reply was refused for its key (STATE: invalid, credit or
+ * limited, until UNTIL_MS) and the request REQUEST_KEY is left unfinished
+ * for the user to choose another key, model or a wait. Never the key's text. */
+void pic_ev_key_failure(struct pic_store *s, const char *request_key, const char *provider, const char *credential,
+                        const char *label, const char *state, int status, long long until_ms, const char *error);
 /* The provider request was aborted (Ctrl-C, Pi's abort): Pi's stopReason
  * "aborted", never retried; the partial reply is not kept. */
 void pic_ev_message_aborted(struct pic_store *s);

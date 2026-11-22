@@ -43,6 +43,8 @@ src/import_claude.c	bundled	-	vendor	reads another product's private transcript 
 src/import_pi.c	bundled	-	pi	reads Pi sessions into conversations
 src/input.c	core	-	os	input and path helpers over the OS seam
 src/input.h	core	-	os	input helpers interface
+src/keyhealth.c	bundled	credential	vendor	what a provider's refusal means for a key (vendor wording as data rows), and the words and swap choices for a key's state
+src/keyhealth.h	bundled	credential	vendor	key health interface; the root registers its classifier
 src/listings.c	bundled	rpc-command	pi	get_available_models and get_commands: the catalog, the models file, templates and skills in Pi's shapes
 src/listings.h	bundled	rpc-command	pi	listings interface
 src/loop.c	core	-	durability	admission, effects, recovery, generations; runs the compaction it is told to; still holds pricing and error wording
