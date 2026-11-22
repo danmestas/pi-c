@@ -1229,6 +1229,9 @@ static void start_request(app *a, const char *msg, const tui_attachment *images,
     if (a->conversation[0]) {
         args[n++] = "--session";
         args[n++] = a->conversation;
+    } else if (a->o->new_id) {
+        args[n++] = "--session-id";
+        args[n++] = a->o->new_id;
     }
     for (size_t i = 0; i < nimages && nfd < PIC_REQUEST_IMAGES; i++) {
         if ((fds[nfd] = image_fd(&images[i])) < 0) {
@@ -3918,6 +3921,22 @@ static void load_templates(app *a) {
     pic_skills_free(&a->skl);
     if (pic_skills_load(&a->skl, a->o->workspace, pic_trust_get(trust_path(a, real)) == 1, NULL) != 0) {
         notice(a, RED, "could not read the skills");
+    } else {
+        pic_model m;
+        char err[PIC_ERR_CAP], *warning = NULL, *listing;
+        long window = a->o->context_window >= 0 ? a->o->context_window
+                      : pic_model_resolve(a->model, &m, err, sizeof err) == 0 ? m.context_window : a->window;
+        listing = pic_skills_prompt(&a->skl, window, &warning); /* what the budget cuts, shown once per load */
+        if (warning) { /* queued: at startup the width is not known yet; warn_flush shows it */
+            char *line = malloc(strlen(warning) + 8);
+            if (line) {
+                (void)snprintf(line, strlen(warning) + 8, "pic: %s\n", warning);
+                warn_add(a, line);
+                free(line);
+            }
+        }
+        free(listing);
+        free(warning);
     }
     pic_prompts_free(&a->tpl);
     if (pic_prompts_load(&a->tpl, a->o->workspace, pic_trust_get(trust_path(a, real)) == 1) != 0) {
@@ -5548,6 +5567,9 @@ int pic_tui_main(const pic_tui_options *o) {
         } else {
             resume(&a, o->resume);
         }
+    }
+    if (o->pick) {
+        open_picker(&a);
     }
     while (!a.quit) {
         struct pollfd p[6]; /* stdin, wake, the request's two pipes, the catalog refresh, a "!" command */

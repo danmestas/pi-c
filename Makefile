@@ -273,9 +273,9 @@ build/pic/dev/test_prompts: test/pic/test_prompts.c src/prompts.c src/prompts.h 
 test-prompts: build/pic/dev/test_prompts
 	build/pic/dev/test_prompts
 
-build/pic/dev/test_skills: test/pic/test_skills.c src/skills.c src/skills.h src/ignore.c src/ignore.h src/prompts.c src/prompts.h src/input.c src/platform.c src/platform.h build/pic/dev/vendor/sqlite3.o
+build/pic/dev/test_skills: test/pic/test_skills.c src/skills.c src/skills.h src/ignore.c src/ignore.h src/prompts.c src/prompts.h src/input.c src/platform.c src/platform.h src/userdb.c src/userdb.h src/procs.c src/sqlar.c $(PIC_DEV_V)
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc -isystem $(PIC_VENDOR) -o $@ test/pic/test_skills.c src/skills.c src/ignore.c src/prompts.c src/input.c src/platform.c build/pic/dev/vendor/sqlite3.o $(PIC_LIBS)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) -o $@ test/pic/test_skills.c src/skills.c src/ignore.c src/prompts.c src/input.c src/platform.c src/userdb.c src/procs.c src/sqlar.c $(PIC_DEV_V) $(PIC_LIBS)
 
 test-skills: build/pic/dev/test_skills
 

@@ -1330,6 +1330,29 @@ wait "$rpid" 2>/dev/null || :
 perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/reload.tx" | grep -c 'A freshly reloaded skill' | grep -qx 1 || fail "reload: the new skill showed before /reload"
 printf 'PASS: /reload picks up a new skill\n'
 
+# The skill listing's budget: a notice at startup and on /reload naming what it cut; silent when
+# everything fits.
+"$PIC" settings skillBudget 10 > /dev/null
+drive skillbudget <<'EOF'
+expect pic fake/m
+expect over its budget of 10
+expect shown by name only
+send /reload\r
+expect reloaded:
+send \x04\x04
+EOF
+[ "$(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\s+/ /g' "$T/skillbudget.tx" | grep -o 'over its budget of 10' | wc -l | tr -d ' ')" -ge 2 ] ||
+    fail "skill budget: no notice again on /reload"
+"$PIC" settings --unset skillBudget > /dev/null
+drive skillfits <<'EOF'
+expect pic fake/m
+send /reload\r
+expect reloaded:
+send \x04\x04
+EOF
+! perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/skillfits.tx" | grep -q 'over its budget' || fail "skill budget: a notice while everything fits"
+printf 'PASS: the skill budget warns at startup and on /reload, and is silent when the listing fits\n'
+
 # ---- field-test regressions ------------------------------------------------
 mkdir -p "$T/log8" "$T/ws8"
 # 1 a line exactly 120 columns wide; 2-3 a long bash output, then text; 4

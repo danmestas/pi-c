@@ -6,9 +6,11 @@ here with each landing; `/changelog` shows this file.
 ## 2026-11-22
 
 - Running pic with a relative `--workspace` (such as `--workspace ws`) no longer overruns memory when a tool writes or edits a file.
+- The skill list in the system prompt now has a budget, 1% of the model's context window at 4 characters a token (set `skillBudget` to change it, 0 for none): over it, descriptions past 1,536 characters are cut and the least used skills are listed by name only, with a warning at startup and on `/reload` (on stderr in print and JSON modes); no skill is dropped, and one is ranked by how recently and how often you load it with `/skill:NAME` or a read of its `SKILL.md`.
 - The terminal interface asks the terminal for its background colour and picks the light theme in a light Ghostty or iTerm2 window (also over SSH, where `COLORFGBG` never arrives); when a reply is ready and you are in another window it rings the bell and asks for a desktop notification (`notifyWhenDone` turns that off); and terminal answers no longer leak into the editor as typed text or an Esc that cancels the request.
 - Nothing user-facing yet: the design for letting one pic send steer, follow-up and abort messages to another running pic (docs/design/grapevine.md) is accepted.
 - A conversation you come back to after the prompt cache has expired is now compacted without a summary request: pic keeps the newest 20000 tokens or so, drops the rest and lists the files it had read and changed, so the compaction itself is free; a SessionStart hook (such as ctx's brief) runs after it with source `compact`. Set `lapseMode` to `summary` for the previous behaviour; `pic usage --lapse` reports each mode separately.
+- pic takes Pi's session flags: `-r`/`--resume` opens the conversation picker in the terminal, `--session-id ID` joins or creates the conversation with that ID, `--no-session` runs against a journal thrown away at exit, and `--mode json` and `--mode text` work as in Pi. The system prompt now tells the model it can run `pic help` to read pic's documentation.
 
 ## 2026-11-21
 

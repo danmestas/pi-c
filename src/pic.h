@@ -152,8 +152,9 @@ int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *
 int pic_transform_register(sqlite3 *db);
 /* Pi's neutral content from an Anthropic content array (malloc'd, or NULL). */
 char *pic_neutral_from_anthropic(sqlite3 *db, const char *native);
-/* The system prompt for a workspace, with its project instructions (malloc'd). */
-char *pic_system_prompt(const char *workspace);
+/* The system prompt for a workspace, with its project instructions (malloc'd);
+ * CONTEXT_WINDOW is the model's, in tokens (0: not known), which sizes the skill listing. */
+char *pic_system_prompt(const char *workspace, long context_window);
 /* Pi's --system-prompt and --append-system-prompt: each argument is a file
  * path or literal text. REPLACE (or NULL) replaces the default prompt; the
  * APPEND arguments (N, at most PIC_SYSTEM_APPEND_MAX) follow it. The arguments
@@ -313,6 +314,9 @@ int pic_tool_replay_safe(const char *tool);
 /* The file PATH names in WORKSPACE, by the tools' path rules, as one key for
  * every spelling of it (malloc'd; NULL when out of memory). */
 char *pic_tool_path_key(const char *workspace, const char *path);
+/* FN (NULL: none) is told the resolved path of each file the read tool read:
+ * a client of the tools watching what they open (main.c wires skill use to it). */
+void pic_tool_read_observer(void (*fn)(const char *path));
 char *pic_tool_run(const char *workspace, const char *tool, const pic_tool_args *args, const pic_tool_hooks *hooks,
                    int *is_error);
 /* The tool definitions sent to providers, as a JSON array (Pi's default four),
@@ -510,7 +514,7 @@ void pic_queue_event(pic_store *s);
 int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds);
 /* Inside a transaction: freezes the session's system prompt and tools for
  * WORKSPACE as its first request does (or notes changed instructions). */
-int pic_sync_session(pic_store *s, const char *workspace, int64_t submission);
+int pic_sync_session(pic_store *s, const char *workspace, long window, int64_t submission);
 int pic_cancel(pic_store *s, const char *request_key);
 char *pic_answer_text(pic_store *s, const char *request_key); /* malloc'd, or NULL */
 int pic_dump(pic_store *s);
