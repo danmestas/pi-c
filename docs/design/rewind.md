@@ -42,5 +42,7 @@ pre-images of the latest restore's restored files.
 - **A new seam**: rpc.c is core and may not call `rewind.c`, so `pic_rpc_host` carries the
   components' commands (`pic_rpc_command`), filled by main.c. It is the command registry the stubs
   in `ci/tiers.stubs` already point at; the model, skill and template commands could move onto it.
+- **Retention**: `pic_blob` is not pruned yet; `pic prune` could drop bytes no conversation can
+  rewind to (older than a setting), as it does for images.
 - **Not tracked**: bash, `!` commands, and anything outside pic, as in Claude Code. Directories a
   write created are not removed.
