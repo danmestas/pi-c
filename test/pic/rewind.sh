@@ -110,6 +110,12 @@ g=$(printf '%s' "$out" | sed 's/.*"conversation":"\([0-9a-f]*\)".*/\1/')
 [ "$(tree)" = "$before2" ] || fail "both: files not restored"
 [ "$("$SQL" "$DB" "SELECT forked FROM pic_restore ORDER BY id DESC LIMIT 1")" = "$g" ] || fail "both: restore does not name its fork"
 printf 'PASS: both restores the files and forks, in one journaled restore\n'
+# Further back in the fork: the files the rewind restored are its own.
+out=$(pic rewind "$g" --to "$e1" --files) || fail "back in the fork: $out"
+[ "$(cat "$WS/a.txt")" = v0 ] || fail "back in the fork: a.txt is $(cat "$WS/a.txt")"
+pic rewind "$g" --undo > /dev/null || fail "back in the fork: undo"
+[ "$(tree)" = "$before2" ] || fail "back in the fork: undo tree"
+printf 'PASS: a fork made by a rewind rewinds further back over the files it restored\n'
 
 # The first message: a new, empty conversation.
 pic rewind "$S" --undo > /dev/null
@@ -163,6 +169,8 @@ req 'two' "tool $(edit big.txt original changed)${TAB}write small.txt x" "text d
 [ "$("$SQL" "$DB" "SELECT pre_kept FROM pic_file_change WHERE path LIKE '%/big.txt'")" = 0 ] || fail "cap: big pre-image kept"
 [ "$("$SQL" "$DB" "SELECT pre_kept FROM pic_file_change WHERE path LIKE '%/small.txt'")" = 1 ] || fail "cap: small pre-image not kept"
 [ "$("$SQL" "$DB" "SELECT count(*) FROM pic_blob WHERE sz > 8")" = 0 ] || fail "cap: bytes past the cap stored"
+[ "$("$SQL" "$DB" "SELECT length(pre_hash) FROM pic_file_change WHERE path LIKE '%/big.txt'")" = 64 ] ||
+    fail "cap: a file past the cap was not hashed"
 pic rewind "$S" --to "$e1" --files > "$T/out" && fail "cap: not refused" || :
 grep -q 'big.txt: its earlier contents were larger than rewindMaxBytes and were not kept' "$T/out" || fail "cap: $(cat "$T/out")"
 pic rewind "$S" --to "$e1" --files --force-partial > /dev/null || fail "cap: force"
@@ -176,6 +184,52 @@ pic rewind "$S" --to 99999 2> "$T/err" > /dev/null && fail "not a message: accep
 grep -q 'is not a message of conversation' "$T/err" || fail "not a message: $(cat "$T/err")"
 pic rewind "$S" --files 2> /dev/null > /dev/null && fail "usage: --files without --to accepted" || :
 printf 'PASS: a bad entry or usage is refused\n'
+
+# ---- review regressions -----------------------------------------------------
+# A hand edit between two of pic's edits of one file: restoring the oldest
+# "before" would lose it, so the file is refused.
+fresh
+printf 'line1 AAA\nline2 BBB\n' > "$WS/a.txt"
+req one "text ok"
+e1=$E
+req two "tool $(edit a.txt AAA aaa)" "text done"
+printf 'line1 aaa\nline2 BBB\nUSER WORK\n' > "$WS/a.txt"
+req three "tool $(edit a.txt BBB bbb)" "text done"
+kept=$(cat "$WS/a.txt")
+if pic rewind "$S" --to "$e1" --files > "$T/out"; then fail "interleaved: restored over a hand edit: $(cat "$T/out")"; else rc=$?; fi
+[ "$rc" = 3 ] || fail "interleaved: exit $rc, expected 3"
+grep -q 'a.txt: it was changed outside pic between its changes' "$T/out" || fail "interleaved: $(cat "$T/out")"
+[ "$(cat "$WS/a.txt")" = "$kept" ] || fail "interleaved: the file was touched"
+printf 'PASS: a hand edit between two of pic'"'"'s changes refuses the file\n'
+
+# The current bytes are kept for an undo whatever their size.
+fresh
+"$PIC" settings rewindMaxBytes 30 > /dev/null
+req four "text ok"
+e4=$E
+req five "tool write b.txt small" "text done"
+req six "tool write b.txt THIS-IS-A-LONG-CONTENT-OVER-THIRTY-BYTES-USER-CARES" "text done"
+pic rewind "$S" --to "$e4" --files > "$T/out" || fail "undo past cap: rewind: $(cat "$T/out")"
+[ ! -e "$WS/b.txt" ] || fail "undo past cap: not deleted"
+pic rewind "$S" --undo > "$T/out" || fail "undo past cap: undo refused: $(cat "$T/out")"
+[ "$(cat "$WS/b.txt")" = THIS-IS-A-LONG-CONTENT-OVER-THIRTY-BYTES-USER-CARES ] || fail "undo past cap: content lost"
+"$PIC" settings --unset rewindMaxBytes > /dev/null
+printf 'PASS: a rewind keeps what it replaces whatever its size, so it can be undone\n'
+
+# An undo skips rewinds that restored nothing (a conversation-and-files
+# rewind with no file to put back).
+fresh
+printf 'v0' > "$WS/a.txt"
+req one "text ok"
+e1=$E
+req two "tool write a.txt v1" "text done"
+req three "text nothing written"
+e3=$E
+pic rewind "$S" --to "$e1" --files > /dev/null || fail "empty both: files"
+pic rewind "$S" --to "$e3" > /dev/null || fail "empty both: both"
+pic rewind "$S" --undo > "$T/out" || fail "empty both: undo: $(cat "$T/out")"
+[ "$(cat "$WS/a.txt")" = v1 ] || fail "empty both: the files rewind was not undone"
+printf 'PASS: an undo skips a rewind that restored no file\n'
 
 # ---- the property: random sequences, rewound to random points ---------------
 seed=${REWIND_SEED:-$(date +%s)}
@@ -291,4 +345,30 @@ for point in restore-planned restore-wrote restore-done; do
     [ "$(cat "$WS/a.txt")" = v1 ] && [ "$(cat "$WS/b.txt")" = b1 ] || fail "$point: undo after recovery"
     printf 'PASS: crash at %s, the next pic finishes the rewind and its fork, once\n' "$point"
 done
+# A file that changes between the check and the journaled restore is left,
+# and so is one changed before the next pic finishes a crashed rewind.
+fresh
+printf 'v0' > "$WS/a.txt"
+req one "text ok"
+e1=$E
+req two "tool write a.txt v1${TAB}write b.txt b1" "text done"
+PIC_RUN_AT="restore-checked:printf theirs > '$WS/a.txt'" "$PIC" --db "$DB" --workspace "$WS" rewind "$S" --to "$e1" --files > "$T/out" ||
+    fail "check gap: $(cat "$T/out")"
+[ "$(cat "$WS/a.txt")" = theirs ] || fail "check gap: overwrote a file changed after the check"
+[ ! -e "$WS/b.txt" ] || fail "check gap: the rest was not restored"
+grep -q 'not restored a.txt: it changed while the rewind ran' "$T/out" || fail "check gap: $(cat "$T/out")"
+[ "$("$SQL" "$DB" "SELECT outcome FROM pic_file_change WHERE restore_id IS NOT NULL AND path LIKE '%/a.txt'")" = changed ] ||
+    fail "check gap: not journaled as changed"
+fresh
+req seven "text ok"
+e7=$E
+req eight "tool write c.txt pic" "text done"
+set +e
+crash restore-planned:1 rewind "$S" --to "$e7" --files > /dev/null 2>&1
+set -e
+echo mine > "$WS/c.txt"
+pic check > /dev/null || fail "crash then edit: recovery"
+[ "$(cat "$WS/c.txt")" = mine ] || fail "crash then edit: the next pic overwrote the user's file"
+printf 'PASS: a file changed during or after an interrupted rewind is left alone\n'
+
 printf 'PASS: rewind\n'

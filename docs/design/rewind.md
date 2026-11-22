@@ -26,12 +26,32 @@ the commit points are in [durability](../dev/durability.md).
   restore is finished by whoever next takes the conversation's lease outside a transaction; open's
   recovery does, so the next pic of any kind finishes it.
 
+## What is left to chance
+
+- **Before a write or edit.** The file is read for its pre-image in the moment before "started"
+  commits, and the tool writes after that commit: for write at once, for edit after nothing more
+  than the commit (edit computes its new text before). A change another process makes inside that
+  window (one fsync long) is in neither the pre-image nor the tool's view, and a rewind puts back
+  the state from before it. Closing it would need a compare-and-replace the filesystem does not
+  have; re-reading just before the rename only narrows it.
+- **During a restore.** The component checks each file, core reads it again as it journals the
+  restore and leaves it (`changed`) unless it is what the component saw, and applies only over that
+  journaled state, reading the file once more after the bytes and directories are ready. What
+  remains is the write of the temporary file before the rename: a change landing there is
+  overwritten.
+- **Replacing a file** renames a new one over it, as the write tool does: hard links to the old
+  file keep the old bytes. Paths are kept resolved (`pic_tool_path_key`), so a symlink in the
+  workspace still points at the restored file.
+- **Undo** keeps, at restore time, every replaced file's bytes whatever `rewindMaxBytes` says (up to
+  256 MiB; a larger file is refused), since the user's file is at stake and restores are rare.
+
 ## The component decides
 
 `rewind.c` picks the files (every write and edit on the conversation's path after the message),
 the target of each (the earliest such call's pre-image), the refusals (the file is not what the
-conversation last left there, counting its own restores; its earlier bytes were not kept; its call
-never finished), and whether to go on past them (`--force-partial`, or a yes in the terminal). The
+conversation last left there, counting its own restores; one of those changes found the file other
+than the change before left it, so something outside pic wrote in between; its earlier bytes were
+not kept; its call never finished), and whether to go on past them (`--force-partial`, or a yes in the terminal). The
 conversation half is `pic_fork` at the message's parent, as `/fork` does. Undo restores the
 pre-images of the latest restore's restored files.
 
@@ -42,6 +62,10 @@ pre-images of the latest restore's restored files.
 - **A new seam**: rpc.c is core and may not call `rewind.c`, so `pic_rpc_host` carries the
   components' commands (`pic_rpc_command`), filled by main.c. It is the command registry the stubs
   in `ci/tiers.stubs` already point at; the model, skill and template commands could move onto it.
+- **`rewindMaxBytes`** is read once per process; the terminal runs each request as its own
+  process, so a change applies from the next request.
+- **Hashing** reads a file into memory only to keep it (at most `rewindMaxBytes`); others are
+  hashed as a stream, on the host executor.
 - **Retention**: `pic_blob` is not pruned yet; `pic prune` could drop bytes no conversation can
   rewind to (older than a setting), as it does for images.
 - **Not tracked**: bash, `!` commands, and anything outside pic, as in Claude Code. Directories a

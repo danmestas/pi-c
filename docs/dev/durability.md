@@ -94,7 +94,8 @@ Dev builds (`make pic-dev`, `PIC_FAULTS`) have named fault points at every commi
 boundary. `PIC_CRASH_AT=point:n` exits abruptly (status 77) on the nth arrival at that point.
 The restore has three of its own (`restore-planned`, `restore-wrote`, `restore-done`), which
 `test/pic/rewind.sh` crashes at, with a write's own points, before it rewinds and compares the
-tree. `test/pic/crash.sh` crashes at each point, reopens, finishes the run, and checks that the journal
+tree; at `restore-checked` it changes a file with `PIC_RUN_AT=point:COMMAND` (dev builds run
+COMMAND there) to show a file changed after the check is left alone. `test/pic/crash.sh` crashes at each point, reopens, finishes the run, and checks that the journal
 and the outside world agree: a ledger file outside the workspace counts how often a replay-unsafe
 command really ran. The release build has no fault points; its run of the suite takes `--no-faults`.
 `test/pic/shared.sh` does the same with a second pic alive: it crashes one pic at each point while

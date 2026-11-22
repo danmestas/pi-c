@@ -522,6 +522,8 @@ int pic_usage_by_trial(pic_store *s, int json, FILE *out);
  * files back, journaled before any file is touched (docs/design/rewind.md).
  * Bytes are kept once per content (pic_blob) up to rewindMaxBytes. */
 #define PIC_REWIND_MAX_BYTES 1048576LL
+/* The most of a file read into memory: what a restore keeps for an undo. */
+#define PIC_FILE_KEEP_MAX (256LL << 20)
 typedef struct {
     int exists;      /* 1 when something is there (it may be unreadable) */
     unsigned mode;   /* permission bits */
@@ -533,7 +535,8 @@ typedef struct {
 /* The setting rewindMaxBytes (PIC_REWIND_MAX_BYTES unless set), read once. */
 long long pic_filelog_cap(void);
 /* PATH as it is now, through the executor; its bytes kept when at most KEEP
- * (-1: never). */
+ * (-1: never; at most PIC_FILE_KEEP_MAX). Bytes not kept are hashed as a
+ * stream on the host. */
 void pic_file_state_read(const char *path, long long keep, pic_file_state *st);
 void pic_file_state_free(pic_file_state *st);
 /* Whether ST is the state EXISTS with HASH (HASH ignored when absent). */
@@ -551,6 +554,10 @@ typedef struct {
     int exists;
     unsigned mode;
     const char *hash;
+    /* What the caller found there when it decided: the file is left alone
+     * (outcome changed) unless it is still that when the restore is journaled. */
+    int expect_exists;
+    const char *expect_hash;
 } pic_restore_target;
 typedef struct {
     sqlite3_int64 id;
@@ -565,8 +572,9 @@ typedef struct {
 } pic_restore_result;
 /* Journals a restore of conversation SESSION (whose lease the caller holds)
  * to before entry TO_SEQ (0: none), undoing restore UNDOES (0: none), with
- * each target's current state as its pre-image; then puts each file back
- * that is still as it was found, and, when FORK_AT >= 0, forks SESSION at
+ * each target's current state as its pre-image (a target no longer as the
+ * caller found it is journaled as changed and left); then puts each file
+ * back that is still as it was found, and, when FORK_AT >= 0, forks SESSION at
  * FORK_AT (0: a new, empty conversation) in the transaction that ends it.
  * Fault points restore-planned, restore-wrote, restore-done. */
 int pic_restore(pic_store *s, const char *session, sqlite3_int64 to_seq, sqlite3_int64 undoes, sqlite3_int64 fork_at,

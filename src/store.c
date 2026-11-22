@@ -1318,12 +1318,18 @@ static void sha3_fn(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
 }
 
 #ifdef PIC_FAULTS
-/* PIC_CRASH_AT=point:n exits abruptly on the nth arrival at point. */
+/* PIC_CRASH_AT=point:n exits abruptly on the nth arrival at point;
+ * PIC_RUN_AT=point:COMMAND runs COMMAND with the shell at each arrival (a
+ * test's change made at an exact moment). */
 void pic_fault(const char *point) {
     static int arrivals;
-    const char *spec = getenv("PIC_CRASH_AT");
+    const char *spec = getenv("PIC_CRASH_AT"), *run = getenv("PIC_RUN_AT");
     const char *colon;
     size_t len;
+    if (run && (colon = strchr(run, ':')) && strlen(point) == (size_t)(colon - run) &&
+        strncmp(run, point, (size_t)(colon - run)) == 0 && system(colon + 1) != 0) {
+        fprintf(stderr, "pic: PIC_RUN_AT command failed at %s\n", point);
+    }
     if (!spec || !(colon = strchr(spec, ':'))) {
         return;
     }

@@ -58,6 +58,10 @@ typedef struct {
     char *path, *hash, *expect_hash;
     int exists, kept, has_hash, expect_known, expect_exists;
     unsigned mode;
+    sqlite3_int64 first; /* the first change after the message */
+    int broken;          /* changed outside pic between two of its changes */
+    int now_exists;      /* what the check found, for the restore's guard */
+    char now_hash[65];
 } rw_file;
 
 typedef struct {
@@ -85,8 +89,9 @@ static rw_file *rw_find(rw_files *f, const char *path) {
     return NULL;
 }
 
-/* Rows of (path, pre_exists, pre_mode, pre_hash, pre_kept[, post_exists,
- * post_hash]) into F, the first row of each path standing. */
+/* Rows of (path, pre_exists, pre_mode, pre_hash, pre_kept, post_exists,
+ * post_hash, id) into F, the first row of each path standing; the post
+ * columns are what to expect now when WITH_POST. */
 static int rw_collect(pic_store *s, sqlite3_stmt *q, rw_files *f, int with_post) {
     int step;
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {
@@ -108,6 +113,7 @@ static int rw_collect(pic_store *s, sqlite3_stmt *q, rw_files *f, int with_post)
         x->hash = rw_dup(q, 3);
         x->has_hash = x->hash != NULL;
         x->kept = sqlite3_column_int(q, 4);
+        x->first = sqlite3_column_int64(q, 7);
         if (with_post) {
             x->expect_known = sqlite3_column_type(q, 5) != SQLITE_NULL;
             x->expect_exists = sqlite3_column_int(q, 5);
@@ -121,29 +127,57 @@ static int rw_collect(pic_store *s, sqlite3_stmt *q, rw_files *f, int with_post)
     return step == SQLITE_DONE ? 0 : rw_fail(s);
 }
 
-/* What conversation SID last left in each file: its latest write or edit
- * on its path, or a restore of it that put the file back. */
-static int rw_expect(pic_store *s, const char *sid, rw_files *f) {
+static int rw_same(int e1, const char *h1, int e2, const char *h2) {
+    return !e1 || !e2 ? e1 == e2 : h1 && h2 && strcmp(h1, h2) == 0;
+}
+
+/* Walks each file's changes in conversation SID from the first after the
+ * message (its writes and edits on the path, and its own restores that put
+ * the file back): each write or edit must have found the file as the change
+ * before left it, or something outside pic changed it in between and putting
+ * back the oldest state would lose that. What the last one left is what the file
+ * must be now. */
+static int rw_chain(pic_store *s, const char *sid, rw_files *f) {
     for (size_t i = 0; i < f->n; i++) {
         sqlite3_stmt *q = NULL;
         rw_file *x = &f->v[i];
+        char *prev = NULL;
+        int rows = 0, step, prev_exists = 0;
         if (sqlite3_prepare_v2(s->db,
-                               RW_PATH "SELECT c.post_exists, c.post_hash FROM pic_file_change c"
+                               RW_PATH "SELECT c.pre_exists, c.pre_hash, c.post_exists, c.post_hash, c.restore_id IS NOT NULL FROM pic_file_change c"
                                        " LEFT JOIN pic_effect f ON f.id = c.effect_id LEFT JOIN pic_restore r ON r.id = c.restore_id"
-                                       " WHERE c.path = ?2 AND ((f.id IS NOT NULL AND f.entry_seq IN p) OR (r.state = 'done'"
-                                       " AND (r.session_id = ?1 OR r.forked = ?1) AND c.outcome IN ('restored','unchanged')))"
-                                       " ORDER BY c.id DESC LIMIT 1",
+                                       " WHERE c.path = ?2 AND c.id >= ?3 AND ((f.id IS NOT NULL AND f.entry_seq IN p)"
+                                       " OR (r.state = 'done' AND (r.session_id = ?1 OR r.forked = ?1)"
+                                       " AND c.outcome IN ('restored','unchanged'))) ORDER BY c.id",
                                -1, &q, NULL) != SQLITE_OK) {
             return rw_fail(s);
         }
         sqlite3_bind_text(q, 1, sid, -1, SQLITE_STATIC);
         sqlite3_bind_text(q, 2, x->path, -1, SQLITE_STATIC);
-        if (sqlite3_step(q) == SQLITE_ROW) {
-            x->expect_known = sqlite3_column_type(q, 0) != SQLITE_NULL;
-            x->expect_exists = sqlite3_column_int(q, 0);
-            x->expect_hash = rw_dup(q, 1);
+        sqlite3_bind_int64(q, 3, x->first);
+        x->expect_known = 1;
+        while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+            const char *pre = (const char *)sqlite3_column_text(q, 1), *post = (const char *)sqlite3_column_text(q, 3);
+            /* A restore checked what it found against its own conversation
+             * (the one a fork came from, perhaps), so it links to nothing here. */
+            if (rows++ && !sqlite3_column_int(q, 4) && !rw_same(prev_exists, prev, sqlite3_column_int(q, 0), pre)) {
+                x->broken = 1;
+            }
+            if (sqlite3_column_type(q, 2) == SQLITE_NULL) {
+                x->expect_known = 0; /* a call that never finished */
+            }
+            prev_exists = sqlite3_column_int(q, 2);
+            free(prev);
+            prev = post ? strdup(post) : NULL;
         }
         sqlite3_finalize(q);
+        if (step != SQLITE_DONE) {
+            free(prev);
+            return rw_fail(s);
+        }
+        x->expect_exists = prev_exists;
+        x->expect_hash = prev;
+        x->expect_known = x->expect_known && rows > 0;
     }
     return 0;
 }
@@ -177,13 +211,19 @@ static int rw_plan(pic_store *s, rw_files *f, pic_rewind_report *r, pic_restore_
         const char *why = NULL;
         pic_file_state now;
         pic_file_state_read(x->path, -1, &now);
+        x->now_exists = now.exists;
+        (void)snprintf(x->now_hash, sizeof x->now_hash, "%s", now.hash);
         if (x->exists && (!x->has_hash || !x->kept)) {
             why = x->has_hash ? "its earlier contents were larger than rewindMaxBytes and were not kept"
                               : "pic could not read it before changing it";
         } else if (!x->expect_known) {
             why = "pic did not finish changing it";
+        } else if (x->broken) {
+            why = "it was changed outside pic between its changes";
         } else if (!pic_file_state_same(&now, x->expect_exists, x->expect_hash)) {
             why = "it changed since pic last wrote it";
+        } else if (now.exists && now.size > PIC_FILE_KEEP_MAX) {
+            why = "it is larger than pic keeps for an undo (256 MiB)";
         } else if (pic_file_state_same(&now, x->exists, x->hash)) {
             continue; /* already as it was */
         }
@@ -194,7 +234,7 @@ static int rw_plan(pic_store *s, rw_files *f, pic_rewind_report *r, pic_restore_
             }
             continue;
         }
-        t[n++] = (pic_restore_target){x->path, x->exists, x->mode, x->hash};
+        t[n++] = (pic_restore_target){x->path, x->exists, x->mode, x->hash, x->now_exists, x->now_hash};
     }
     *out = t;
     *nout = n;
@@ -262,8 +302,8 @@ int pic_rewind(pic_store *s, const char *session, sqlite3_int64 entry, int mode,
     }
     if (mode != PIC_REWIND_CONVERSATION) {
         if (sqlite3_prepare_v2(s->db,
-                               RW_PATH "SELECT c.path, c.pre_exists, coalesce(c.pre_mode, 0), c.pre_hash, c.pre_kept"
-                                       " FROM pic_file_change c JOIN pic_effect f ON f.id = c.effect_id"
+                               RW_PATH "SELECT c.path, c.pre_exists, coalesce(c.pre_mode, 0), c.pre_hash, c.pre_kept,"
+                                       " c.post_exists, c.post_hash, c.id FROM pic_file_change c JOIN pic_effect f ON f.id = c.effect_id"
                                        " WHERE f.entry_seq IN p AND f.entry_seq > ?2 ORDER BY c.id",
                                -1, &q, NULL) != SQLITE_OK) {
             return rw_fail(s);
@@ -273,7 +313,7 @@ int pic_rewind(pic_store *s, const char *session, sqlite3_int64 entry, int mode,
         rc = rw_collect(s, q, &f, 0);
         sqlite3_finalize(q);
         if (rc == 0) {
-            rc = rw_expect(s, sid, &f);
+            rc = rw_chain(s, sid, &f);
         }
         if (rc == 0) {
             rc = rw_plan(s, &f, r, &t, &nt);
@@ -284,9 +324,10 @@ int pic_rewind(pic_store *s, const char *session, sqlite3_int64 entry, int mode,
             return rc;
         }
     }
+    pic_fault("restore-checked"); /* between the check and the journaled restore */
     r->applied = 1;
-    if (mode == PIC_REWIND_CONVERSATION || (mode == PIC_REWIND_FILES && nt == 0)) {
-        if (mode == PIC_REWIND_CONVERSATION) {
+    if (mode == PIC_REWIND_CONVERSATION || nt == 0) { /* no file to put back: no restore to journal */
+        if (mode != PIC_REWIND_FILES) {
             r->switched = 1;
             rc = parent > 0 ? pic_fork(s, sid, parent, r->conversation, sizeof r->conversation) : 0;
         }
@@ -315,7 +356,8 @@ int pic_rewind_undo(pic_store *s, const char *session, int force_partial, pic_re
         return -1;
     }
     if (sqlite3_prepare_v2(s->db, "SELECT id FROM pic_restore WHERE state = 'done' AND (session_id = ?1 OR forked = ?1)"
-                                  " ORDER BY id DESC LIMIT 1",
+                                  " AND EXISTS (SELECT 1 FROM pic_file_change c WHERE c.restore_id = pic_restore.id"
+                                  " AND c.outcome = 'restored') ORDER BY id DESC LIMIT 1",
                            -1, &q, NULL) != SQLITE_OK) {
         return rw_fail(s);
     }
@@ -330,7 +372,7 @@ int pic_rewind_undo(pic_store *s, const char *session, int force_partial, pic_re
     }
     /* What the restore found goes back, where the file is still as it left it. */
     if (sqlite3_prepare_v2(s->db,
-                           "SELECT path, pre_exists, coalesce(pre_mode, 0), pre_hash, pre_kept, post_exists, post_hash"
+                           "SELECT path, pre_exists, coalesce(pre_mode, 0), pre_hash, pre_kept, post_exists, post_hash, id"
                            " FROM pic_file_change WHERE restore_id = ? AND outcome = 'restored' ORDER BY id",
                            -1, &q, NULL) != SQLITE_OK) {
         return rw_fail(s);

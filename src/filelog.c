@@ -9,22 +9,25 @@
  * is held across file I/O. Which files to restore, and to what, is the
  * rewind component's decision; this file records and enforces. */
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "libfossil.h"
 #include "pic.h"
 #include "userdb.h"
 
-/* The most a file is read to be hashed: past it the file is "unreadable". */
-#define FH_READ_MAX (256u << 20)
-
+/* Hashing reads this much at a time from a file it does not keep. */
+#define FH_CHUNK 65536
 static int fh_fail(pic_store *s, const char *what) {
     (void)snprintf(s->err, sizeof s->err, "%s: %s", what, sqlite3_errmsg(s->db));
     return -1;
 }
 
+/* Read once per process: a changed setting applies to the next request
+ * (the terminal runs each request as a process of its own). */
 long long pic_filelog_cap(void) {
     static long long cap = -2;
     if (cap == -2) {
@@ -36,12 +39,37 @@ long long pic_filelog_cap(void) {
     return cap;
 }
 
-static void fh_hash(const char *data, size_t len, char out[65]) {
+static void fh_hex(fsl_sha3_cx *cx, char out[65]) {
+    fsl_sha3_end(cx);
+    (void)snprintf(out, 65, "%s", (const char *)cx->hex);
+}
+
+/* The host's file, hashed a chunk at a time: no copy of it in memory. */
+static int fh_stream_hash(const char *path, pic_file_state *st) {
+    char *buf = malloc(FH_CHUNK);
     fsl_sha3_cx cx;
+    long long total = 0;
+    ssize_t n = 0;
+    int fd = buf ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+    if (fd < 0) {
+        free(buf);
+        return -1;
+    }
     fsl_sha3_init2(&cx, FSL_SHA3_256);
-    fsl_sha3_update(&cx, data, (unsigned)len);
-    fsl_sha3_end(&cx);
-    (void)snprintf(out, 65, "%s", (const char *)cx.hex);
+    while ((n = read(fd, buf, FH_CHUNK)) > 0 || (n < 0 && errno == EINTR)) {
+        if (n > 0) {
+            fsl_sha3_update(&cx, buf, (unsigned)n);
+            total += n;
+        }
+    }
+    close(fd);
+    free(buf);
+    if (n < 0) {
+        return -1;
+    }
+    fh_hex(&cx, st->hash);
+    st->size = total;
+    return 0;
 }
 
 void pic_file_state_read(const char *path, long long keep, pic_file_state *st) {
@@ -59,16 +87,34 @@ void pic_file_state_read(const char *path, long long keep, pic_file_state *st) {
     st->exists = 1;
     st->mode = fs.mode;
     st->size = (long long)fs.size;
-    if (fs.is_dir || ex->read(ex->state, path, FH_READ_MAX, 0, &buf, &len) != 0) {
+    if (fs.is_dir) {
         return; /* no hash: nothing can be checked against it or put back */
     }
-    st->size = (long long)len;
-    fh_hash(buf, len, st->hash);
-    if (keep >= 0 && (long long)len <= keep) {
-        st->data = buf;
-        st->kept = 1;
-    } else {
-        free(buf);
+    keep = keep > PIC_FILE_KEEP_MAX ? PIC_FILE_KEEP_MAX : keep;
+    /* Only bytes to keep are read whole; the rest are hashed as a stream
+     * (an executor of another kind can only read whole files). */
+    if ((keep >= 0 && st->size <= keep) || ex != pic_executor_host()) {
+        size_t max = keep >= 0 && st->size <= keep ? (size_t)keep : (size_t)PIC_FILE_KEEP_MAX;
+        if ((e = ex->read(ex->state, path, max, 0, &buf, &len)) == 0) {
+            fsl_sha3_cx cx;
+            fsl_sha3_init2(&cx, FSL_SHA3_256);
+            fsl_sha3_update(&cx, buf, (unsigned)len);
+            fh_hex(&cx, st->hash);
+            st->size = (long long)len;
+            if (keep >= 0 && (long long)len <= keep) {
+                st->data = buf;
+                st->kept = 1;
+            } else {
+                free(buf);
+            }
+            return;
+        }
+        if (e != EFBIG || ex != pic_executor_host()) {
+            return;
+        }
+    }
+    if (fh_stream_hash(path, st) != 0) {
+        st->hash[0] = '\0';
     }
 }
 
@@ -232,34 +278,45 @@ static char *fh_blob(pic_store *s, const char *hash, size_t *len) {
 
 /* Puts one file back, outside any transaction: nothing when it already is
  * as the restore leaves it, the restore's state when it is still as the
- * restore found it, and never over anything else. */
+ * restore found it, and never over anything else. The bytes and the
+ * directories are made ready first, so between the last look at the file
+ * and the rename that replaces it there is only the write of a temporary
+ * file: POSIX has no compare-and-replace, and a change in that window is
+ * overwritten (docs/design/rewind.md). */
 static void fh_apply_one(pic_store *s, fh_row *r) {
     const pic_executor *ex = pic_executor_get();
     pic_file_state now;
+    char *bytes = NULL;
+    size_t len = 0;
     int e = 0;
+    if (r->outcome) { /* refused when it was journaled */
+        return;
+    }
+    if (r->post_exists) {
+        bytes = r->post_hash ? fh_blob(s, r->post_hash, &len) : NULL;
+        e = !bytes ? ENOENT : fh_make_parents(ex, r->path);
+    }
     pic_file_state_read(r->path, -1, &now);
     if (pic_file_state_same(&now, r->post_exists, r->post_hash)) {
         /* Put back already (by an attempt a crash cut short), or never moved. */
         r->outcome = pic_file_state_same(&now, r->pre_exists, r->pre_hash) ? "unchanged" : "restored";
+        free(bytes);
         return;
     }
     if (!pic_file_state_same(&now, r->pre_exists, r->pre_hash)) {
         r->outcome = "changed";
+        free(bytes);
         return;
     }
-    if (!r->post_exists) {
-        e = ex->remove(ex->state, r->path);
-        e = e == ENOENT ? 0 : e;
-    } else {
-        size_t len = 0;
-        char *bytes = r->post_hash ? fh_blob(s, r->post_hash, &len) : NULL;
-        if (!bytes) {
-            e = ENOENT;
-        } else if ((e = fh_make_parents(ex, r->path)) == 0) {
+    if (e == 0) {
+        if (!r->post_exists) {
+            e = ex->remove(ex->state, r->path);
+            e = e == ENOENT ? 0 : e;
+        } else {
             e = ex->write(ex->state, r->path, bytes, len, r->post_mode ? r->post_mode : 0644);
         }
-        free(bytes);
     }
+    free(bytes);
     r->outcome = e ? "failed" : "restored";
     if (!e) {
         pic_fault("restore-wrote");
@@ -288,8 +345,8 @@ static int fh_finish(pic_store *s, sqlite3_int64 id, pic_restore_result *out) {
     }
     sqlite3_finalize(q);
     if (sqlite3_prepare_v2(s->db,
-                           "SELECT id, path, pre_exists, pre_hash, coalesce(post_exists, 0), coalesce(post_mode, 0), post_hash"
-                           " FROM pic_file_change WHERE restore_id = ? ORDER BY id",
+                           "SELECT id, path, pre_exists, pre_hash, coalesce(post_exists, 0), coalesce(post_mode, 0), post_hash,"
+                           " outcome = 'changed' FROM pic_file_change WHERE restore_id = ? ORDER BY id",
                            -1, &q, NULL) != SQLITE_OK) {
         return fh_fail(s, "restore");
     }
@@ -309,6 +366,7 @@ static int fh_finish(pic_store *s, sqlite3_int64 id, pic_restore_result *out) {
         rows[n].post_exists = sqlite3_column_int(q, 4);
         rows[n].post_mode = (unsigned)sqlite3_column_int64(q, 5);
         rows[n].post_hash = fh_dup(q, 6);
+        rows[n].outcome = sqlite3_column_int(q, 7) ? "changed" : NULL;
         n++;
         if (!rows[n - 1].path) {
             rc = -1;
@@ -403,9 +461,10 @@ int pic_restore(pic_store *s, const char *session, sqlite3_int64 to_seq, sqlite3
         return -1;
     }
     /* What each file is now, read before the transaction: the restore's
-     * guard, and what an undo puts back. */
+     * guard, and what an undo puts back, kept whatever its size (the
+     * rewindMaxBytes cap is for every write; a restore is rare). */
     for (size_t i = 0; i < n; i++) {
-        pic_file_state_read(t[i].path, pic_filelog_cap(), &now[i]);
+        pic_file_state_read(t[i].path, PIC_FILE_KEEP_MAX, &now[i]);
     }
     if (pic_begin(s) != 0) {
         rc = -1;
@@ -429,7 +488,8 @@ int pic_restore(pic_store *s, const char *session, sqlite3_int64 to_seq, sqlite3
         if (fh_put_blob(s, &now[i]) != 0 ||
             sqlite3_prepare_v2(s->db,
                                "INSERT INTO pic_file_change(restore_id, path, pre_exists, pre_mode, pre_size, pre_hash, pre_kept,"
-                               " post_exists, post_mode, post_hash) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                               " post_exists, post_mode, post_hash, outcome) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,"
+                               " CASE WHEN ?11 THEN 'changed' END)",
                                -1, &q, NULL) != SQLITE_OK) {
             rc = s->err[0] ? -1 : fh_fail(s, "restore");
             break;
@@ -442,6 +502,9 @@ int pic_restore(pic_store *s, const char *session, sqlite3_int64 to_seq, sqlite3
             sqlite3_bind_int64(q, 9, (sqlite3_int64)t[i].mode);
             sqlite3_bind_text(q, 10, t[i].hash, -1, SQLITE_STATIC);
         }
+        /* Not what the component checked, or not keepable for an undo: left. */
+        sqlite3_bind_int(q, 11, !pic_file_state_same(&now[i], t[i].expect_exists, t[i].expect_hash) ||
+                                    (now[i].exists && !now[i].kept));
         step = sqlite3_step(q);
         sqlite3_finalize(q);
         rc = step == SQLITE_DONE ? 0 : fh_fail(s, "restore");

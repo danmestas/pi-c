@@ -3542,6 +3542,17 @@ static void rewind_go(app *a, const char *id, int force) {
             free(path);
             free(why);
         }
+        {
+            int more = 0;
+            (void)snprintf(key, sizeof key, "$.refused[%d]", 8 + more);
+            while (jget_has(a, out, key)) {
+                more++;
+                (void)snprintf(key, sizeof key, "$.refused[%d]", 8 + more);
+            }
+            if (more && used < sizeof hint) {
+                (void)snprintf(hint + used, sizeof hint - used, "; and %d more", more);
+            }
+        }
         ov_open(a, OV_REWIND_CONFIRM, "Some files cannot be restored. Restore the rest?  (up/down \xc2\xb7 enter \xc2\xb7 esc)", hint);
         (void)snprintf(again, sizeof again, "%s %s", mode, seq);
         ov_add(a, "Restore the rest", again, 0);

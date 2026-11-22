@@ -34,6 +34,9 @@ Every file the `write` and `edit` tools change is saved as it was just before th
 journal, so a rewind can put it back; a file that did not exist is deleted again. Files larger than
 `rewindMaxBytes` (1 MiB by default) are not saved, and rewind says it cannot restore them.
 
+A restored file is replaced the way `write` replaces one, so a hard link to it keeps the old
+contents. Rewind keeps what it replaces, whatever its size, so it can be undone.
+
 Changes made by `bash` commands, by `!` commands, by you in an editor or by any other program are
 not tracked. Rewind cannot undo them, and it does not delete or move files a command created.
 
@@ -42,8 +45,11 @@ not tracked. Rewind cannot undo them, and it does not delete or move files a com
 Before it writes anything, rewind checks each file against what this conversation last left in it.
 A file that changed since (you edited it, a command or another conversation wrote it) is not
 overwritten. Rewind lists such files and asks before restoring the rest; on the command line it
-does nothing, exits with status 3, and `--force-partial` restores the rest. A file whose earlier
-contents were too large to keep is listed the same way.
+does nothing, exits with status 3, and `--force-partial` restores the rest. A file you changed
+between two of pic's changes is refused too, since putting back the older contents would lose your
+change; so is a file whose earlier contents were too large to keep. A file that changes while the
+rewind runs is left as it is and reported. A change made in the instant between pic saving a file
+and writing it, or between the rewind's last look and its write, is not caught.
 
 ## After a crash
 
