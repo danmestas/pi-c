@@ -275,10 +275,12 @@ static void test_store(void) {
     assert(strstr(err, "pic auth login acme") && strstr(err, "invalid_grant") && !strstr(err, "acc-dead") &&
            !strstr(err, "r-revoked"));
 
-    /* The environment still wins; logout removes the row. */
+    /* The stored sign-in beats the environment (Pi's order); once logout removes the row the
+     * environment is what is left. */
     setenv("ACME_KEY_SET", "sk-env", 1);
-    assert(pic_cred_source_of("acme", "ACME_KEY_SET", "") == PIC_CRED_ENV);
+    assert(pic_cred_source_of("acme", "ACME_KEY_SET", "") == PIC_CRED_STORED_OAUTH);
     assert(pic_cred_logout("acme") == 1 && pic_cred_source_of("acme", "", "") == PIC_CRED_NONE);
+    assert(pic_cred_source_of("acme", "ACME_KEY_SET", "") == PIC_CRED_ENV);
 
     /* A sign-in without a refresh token is refused before it is stored. */
     (void)snprintf(next_cred, sizeof next_cred, "{\"access\":\"a\",\"expires\":1}");
