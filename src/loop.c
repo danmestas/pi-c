@@ -284,10 +284,12 @@ int pic_submit_images(pic_store *s, const char *request_key, const char *content
     return pic_submit_hooked(s, request_key, content, images, nimages, session, NULL, 0, duplicate, session_out, session_cap);
 }
 
-/* A conversation id as the journal makes them: 8 lower-case hex digits. */
+/* A conversation id as the journal makes them (8 lower-case hex digits), or
+ * one a person chose with --session-id: Pi's rule, up to 63 bytes. */
 static int good_id(const char *id) {
     size_t n = strlen(id);
-    return n == 8 && strspn(id, "0123456789abcdef") == n;
+    return n >= 1 && n <= 63 && isalnum((unsigned char)id[0]) && isalnum((unsigned char)id[n - 1]) &&
+           strspn(id, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-") == n;
 }
 
 int pic_submit_hooked(pic_store *s, const char *request_key, const char *content, const pic_image *images,
@@ -295,7 +297,7 @@ int pic_submit_hooked(pic_store *s, const char *request_key, const char *content
                       char *session_out, size_t session_cap) {
     sqlite3_stmt *q = NULL;
     if (new_id && (session || !good_id(new_id))) {
-        (void)snprintf(s->err, sizeof s->err, "internal: a new conversation's id must be 8 hex digits");
+        (void)snprintf(s->err, sizeof s->err, "a conversation id is letters, digits, . _ - (at most 63), starting and ending with a letter or digit");
         return -1;
     }
     char chosen[64] = "";

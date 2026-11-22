@@ -58,6 +58,7 @@ pic -p 'what is this' < /dev/null > "$T/out" 2> "$T/err" || fail "-p: $(cat "$T/
 [ -s "$T/out" ] || fail "-p: no answer"
 has "$LOG/1.req" '"messages":[{"role":"user","content":"what is this"}]' "-p: user message"
 has "$LOG/1.req" 'You are a coding assistant running inside pic' "-p: default system prompt"
+has "$LOG/1.req" 'pic help TOPIC' "-p: system prompt points to pic help"
 # pic ask is unchanged.
 serve "sse:$S/text.sse"
 pic ask 'plain ask' > "$T/ask.out" 2>&1 || fail "ask: $(cat "$T/ask.out")"
@@ -204,6 +205,70 @@ serve "sse:$S/text.sse"
 rc=0
 pic -c -p 'empty' < /dev/null > /dev/null 2> "$T/err" || rc=$?
 [ "$rc" != 0 ] || fail "-c with no session: exit 0"
+
+# --session-id ID: Pi's "use the session with this ID, creating it otherwise".
+serve "sse:$S/text.sse" "sse:$S/text.sse"
+pic --session-id my-run.1 -p 'one' < /dev/null > /dev/null 2> "$T/err" || fail "--session-id new: $(cat "$T/err")"
+pic sessions | grep -q '^my-run.1 ' || fail "--session-id: not created under that ID: $(pic sessions)"
+pic -p --session-id my-run.1 'two' < /dev/null > /dev/null 2> "$T/err" || fail "--session-id existing: $(cat "$T/err")"
+[ "$(pic sessions | wc -l | tr -d ' ')" = 1 ] || fail "--session-id: the second run made a new conversation"
+has "$LOG/2.req" '"content":"one"' "--session-id: earlier turn sent"
+rc=0
+pic --session-id my-run.1 -c -p 'x' < /dev/null > /dev/null 2> "$T/err" || rc=$?
+[ "$rc" != 0 ] && grep -q -- '--session-id cannot be combined with --continue' "$T/err" || fail "--session-id with -c: $rc $(cat "$T/err")"
+rc=0
+pic --session-id 'bad_' -p 'x' < /dev/null > /dev/null 2> "$T/err" || rc=$?
+[ "$rc" != 0 ] && grep -q 'Session id must be' "$T/err" || fail "--session-id invalid: $rc $(cat "$T/err")"
+printf 'PASS: --session-id names a new conversation or joins the one with that ID\n'
+
+# --no-session: a throwaway journal, gone at exit; nothing is kept in --db or the workspace.
+serve "sse:$S/text.sse"
+mkdir "$T/tmp$n"
+TMPDIR="$T/tmp$n" pic --no-session -p 'ephemeral' < /dev/null > "$T/out" 2> "$T/err" || fail "--no-session: $(cat "$T/err")"
+[ -s "$T/out" ] || fail "--no-session: no answer"
+has "$LOG/1.req" '"content":"ephemeral"' "--no-session: user message"
+[ ! -e "$DB" ] || fail "--no-session: wrote the journal"
+[ ! -e "$WS/.pic" ] || fail "--no-session: made .pic in the workspace"
+[ -z "$(ls -A "$T/tmp$n")" ] || fail "--no-session: left $(ls "$T/tmp$n")"
+rc=0
+pic --no-session -r -p 'x' < /dev/null > /dev/null 2> "$T/err" || rc=$?
+[ "$rc" = 0 ] || fail "--no-session -r: $(cat "$T/err")"
+printf 'PASS: --no-session keeps nothing\n'
+
+# --mode json is -p with Pi's JSON events; --mode text is the default; others are refused.
+serve "sse:$S/text.sse" "sse:$S/text.sse"
+pic --mode json 'as json' < /dev/null > "$T/out" 2> "$T/err" || fail "--mode json: $(cat "$T/err")"
+grep -q '"type":"agent_end"' "$T/out" || fail "--mode json: no agent_end: $(head -c 300 "$T/out")"
+pic --mode text -p 'as text' < /dev/null > "$T/out" 2> "$T/err" || fail "--mode text: $(cat "$T/err")"
+grep -q '"type"' "$T/out" && fail "--mode text printed JSON"
+rc=0
+pic --mode bogus -p x < /dev/null > /dev/null 2> "$T/err" || rc=$?
+[ "$rc" = 2 ] && grep -q 'Invalid mode "bogus". Valid values: text, json, rpc' "$T/err" || fail "--mode bogus: $rc $(cat "$T/err")"
+printf 'PASS: --mode json and text\n'
+
+# -r / --resume picks a conversation in the terminal interface; with -p there is nothing to pick.
+rc=0
+pic -r -p 'x' < /dev/null > /dev/null 2> "$T/err" || rc=$?
+[ "$rc" = 2 ] && grep -q -- '--resume picks a conversation in the terminal' "$T/err" || fail "-r -p: $rc $(cat "$T/err")"
+if [ -n "${DRIVE:-}" ]; then
+    serve "sse:$S/text.sse"
+    pic -p 'picked one' < /dev/null > /dev/null 2>&1 || fail "resume: first"
+    "$DRIVE" "$T/resume.tx" 100 30 "$PIC" --tui-mode regular --db "$DB" --workspace "$WS" --model va/see --resume <<'EOF2' ||
+expect Resume a conversation
+expect picked one
+send \x1b
+send \x04\x04
+EOF2
+        fail "-r: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/resume.tx" | grep -v '^\s*$' | tail -8)"
+    printf 'PASS: -r opens the conversation picker\n'
+    pic --session-id tui-id.1 -p 'seen again' < /dev/null > /dev/null 2>&1 || fail "--session-id tui: first"
+    "$DRIVE" "$T/sid.tx" 100 30 "$PIC" --tui-mode regular --db "$DB" --workspace "$WS" --model va/see --session-id tui-id.1 <<'EOF2' ||
+expect seen again
+send \x04\x04
+EOF2
+        fail "--session-id tui: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/sid.tx" | grep -v '^\s*$' | tail -8)"
+    printf 'PASS: --session-id resumes that conversation in the terminal\n'
+fi
 
 # An unknown option is a usage error, exit 2, before any journal is made.
 rc=0

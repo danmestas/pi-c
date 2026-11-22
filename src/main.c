@@ -1,5 +1,6 @@
 /* pic command line: ask for work, run it durably, inspect the journal. */
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdint.h>
@@ -68,6 +69,8 @@ static struct {
     long max_requests, lapse_seconds, lapse_floor;
     int lapse;
 } bench = {NULL, 0, -1, PIC_LAPSE_FLOOR, 1};
+
+static int valid_session_id(const char *id);
 
 /* Opens the journal with the hooks and the context policy attached. */
 static int open_store(pic_store *s, const char *db) {
@@ -1106,6 +1109,8 @@ static int ask_command(pic_store *s, const char *workspace, const char *model, i
             session = "latest";
         } else if (strcmp(argv[i], "--session") == 0 && !session && i + 2 < argc) {
             session = argv[++i];
+        } else if (strcmp(argv[i], "--session-id") == 0 && !session && i + 2 < argc && valid_session_id(argv[i + 1])) {
+            ask_new_id = argv[++i]; /* the terminal's first request under --session-id */
         } else if (strcmp(argv[i], "--image") == 0 && i + 2 < argc) {
             const char *path = argv[++i];
             size_t len = 0;
@@ -1657,6 +1662,74 @@ static int tool_switch(const char *a) {
                                                                              : 0;
 }
 
+/* -r, --resume and --no-session take no value. */
+static int session_switch(const char *a) {
+    return strcmp(a, "-r") == 0 || strcmp(a, "--resume") == 0 || strcmp(a, "--no-session") == 0;
+}
+
+/* Pi's assertValidSessionId: alphanumeric ends, alphanumerics . _ - between. */
+static int valid_session_id(const char *id) {
+    size_t n = strlen(id);
+    if (n == 0 || n > 63 || !isalnum((unsigned char)id[0]) || !isalnum((unsigned char)id[n - 1])) {
+        return 0;
+    }
+    for (size_t k = 0; k < n; k++) {
+        if (!isalnum((unsigned char)id[k]) && id[k] != '.' && id[k] != '_' && id[k] != '-') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Whether a conversation has exactly this id (a prefix does not count). */
+static int session_id_exists(pic_store *s, const char *id) {
+    sqlite3_stmt *q = NULL;
+    int found = 0;
+    if (sqlite3_prepare_v2(s->db, "SELECT 1 FROM pic_session WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+        found = sqlite3_step(q) == SQLITE_ROW;
+    }
+    sqlite3_finalize(q);
+    return found;
+}
+
+/* --no-session: the journal is a directory of its own under the temporary
+ * directory, removed at exit. Its name marks it, so the workspace's record of
+ * its journal (picu_workspace) is left alone. */
+#define NOSESSION_MARK "/pic-nosession."
+static char nosession_dir[PATH_MAX];
+
+static void remove_tree(const char *path) {
+    DIR *d = opendir(path);
+    struct dirent *e;
+    char child[PATH_MAX + 300];
+    while (d && (e = readdir(d))) {
+        if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0) {
+            (void)snprintf(child, sizeof child, "%s/%s", path, e->d_name);
+            if (unlink(child) != 0) { /* a directory: the journal's lease files live in one */
+                remove_tree(child);
+            }
+        }
+    }
+    if (d) {
+        (void)closedir(d);
+    }
+    (void)rmdir(path);
+}
+
+static void nosession_cleanup(void) { remove_tree(nosession_dir); }
+
+static int nosession_db(char *out, size_t cap) {
+    const char *tmp = getenv("TMPDIR");
+    if (snprintf(nosession_dir, sizeof nosession_dir, "%s" NOSESSION_MARK "XXXXXX", tmp && *tmp ? tmp : "/tmp") >=
+            (int)sizeof nosession_dir ||
+        !mkdtemp(nosession_dir) || snprintf(out, cap, "%s/journal.sqlite", nosession_dir) >= (int)cap) {
+        return -1;
+    }
+    (void)atexit(nosession_cleanup);
+    return 0;
+}
+
 static int tool_option(const char *a) {
     return strcmp(a, "--tools") == 0 || strcmp(a, "-t") == 0 ? 1 : strcmp(a, "--exclude-tools") == 0 || strcmp(a, "-xt") == 0 ? 2 : 0;
 }
@@ -1670,7 +1743,8 @@ int main(int argc, char **argv) {
     struct stat st;
     pic_store s;
     int i = 1, rc = 0, dashdash = 0, rpc_mode = 0;
-    const char *rpc_session = NULL;
+    const char *rpc_session = NULL, *session_id = NULL, *mode = NULL;
+    int resume_pick = 0, no_session = 0;
     const char *system_replace = NULL, *system_append[PIC_SYSTEM_APPEND_MAX];
     size_t system_nappend = 0;
     char *print_argv[] = {"ask", NULL};
@@ -1707,10 +1781,10 @@ int main(int argc, char **argv) {
         }
         i++;
     }
-    while (i < argc && (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "-c") == 0 || strncmp(argv[i], "--", 2) == 0 || tool_option(argv[i]) || tool_switch(argv[i])) &&
+    while (i < argc && (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "-c") == 0 || strncmp(argv[i], "--", 2) == 0 || tool_option(argv[i]) || tool_switch(argv[i]) || session_switch(argv[i])) &&
            (i + 1 < argc || strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--print") == 0 || strcmp(argv[i], "-c") == 0 ||
             strcmp(argv[i], "--continue") == 0 || strcmp(argv[i], "--") == 0 ||
-            tool_switch(argv[i]))) {
+            tool_switch(argv[i]) || session_switch(argv[i]))) {
         if (strcmp(argv[i], "--") == 0) { /* what follows is messages and files, whatever it looks like */
             i++;
             dashdash = 1;
@@ -1719,6 +1793,15 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--continue") == 0) { /* Pi: the latest session */
             if (!rpc_session) {
                 rpc_session = "latest";
+            }
+            i++;
+            continue;
+        }
+        if (session_switch(argv[i])) {
+            if (argv[i][1] == 'r' || argv[i][2] == 'r') { /* -r, --resume */
+                resume_pick = 1;
+            } else {
+                no_session = 1;
             }
             i++;
             continue;
@@ -1793,13 +1876,15 @@ int main(int argc, char **argv) {
             }
             system_append[system_nappend++] = argv[i + 1];
         } else if (strcmp(argv[i], "--mode") == 0) {
-            if (strcmp(argv[i + 1], "rpc") != 0) {
-                fprintf(stderr, "pic: unknown mode %s (rpc is the only one; text is the default)\n", argv[i + 1]);
+            if (strcmp(argv[i + 1], "rpc") != 0 && strcmp(argv[i + 1], "json") != 0 && strcmp(argv[i + 1], "text") != 0) {
+                fprintf(stderr, "pic: Invalid mode \"%s\". Valid values: text, json, rpc\n", argv[i + 1]);
                 return 2;
             }
-            rpc_mode = 1;
+            mode = argv[i + 1]; /* the last one wins, as in Pi */
         } else if (strcmp(argv[i], "--session") == 0) {
             rpc_session = argv[i + 1];
+        } else if (strcmp(argv[i], "--session-id") == 0) {
+            session_id = argv[i + 1];
         } else if (strcmp(argv[i], "--tui-mode") == 0) {
             if (strcmp(argv[i + 1], "regular") != 0 && strcmp(argv[i + 1], "fullscreen") != 0) {
                 fprintf(stderr, "pic: Invalid TUI mode \"%s\". Valid values: regular, fullscreen\n", argv[i + 1]);
@@ -1820,6 +1905,32 @@ int main(int argc, char **argv) {
             return usage();
         }
         i += 2;
+    }
+    if (mode && strcmp(mode, "rpc") == 0) {
+        rpc_mode = 1;
+    } else if (mode && strcmp(mode, "json") == 0) { /* Pi: print mode with JSON events, -p or not */
+        print_mode = 1;
+        json_events = 1;
+    }
+    if (session_id) { /* Pi's validateSessionIdFlags */
+        const char *with = resume_pick ? "--resume" : rpc_session ? (strcmp(rpc_session, "latest") == 0 ? "--continue" : "--session") : NULL;
+        if (with) {
+            fprintf(stderr, "pic: --session-id cannot be combined with %s\n", with);
+            return 2;
+        }
+        if (!valid_session_id(session_id)) {
+            fputs("pic: Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and "
+                  "end with an alphanumeric character\n", stderr);
+            return 2;
+        }
+    }
+    if (no_session) { /* Pi: --no-session wins; there is nothing to continue or pick from */
+        rpc_session = NULL;
+        resume_pick = 0;
+    }
+    if (resume_pick && (print_mode || rpc_mode)) {
+        fputs("pic: --resume picks a conversation in the terminal interface; with -p use -c or --session ID\n", stderr);
+        return 2;
     }
     /* A leftover option (an unknown one, or one missing its value) is an error
      * before anything is opened: a typo must not create a journal here. */
@@ -1852,8 +1963,9 @@ int main(int argc, char **argv) {
             return usage();
         }
         json_events = 1;
-    } else if (rpc_session) {
-        fputs("pic: --session and -c before a command are for -p and --mode rpc (ask --session ID continues one)\n", stderr);
+    } else if ((rpc_session || resume_pick || session_id) && i < argc) {
+        fputs("pic: --session, -c, -r and --session-id before a command are for the terminal, -p and --mode rpc "
+              "(ask --session ID continues one)\n", stderr);
         return usage();
     } else if (i < argc && argv[i][0] == '-') {
         fprintf(stderr, "pic: unknown option %s\n", argv[i]);
@@ -1976,6 +2088,14 @@ int main(int argc, char **argv) {
                        strcmp(argv[i], "logout") == 0 || strcmp(argv[i], "keys") == 0)) {
         return user_command(argc - i, argv + i, workspace);
     }
+    if (no_session) {
+        if (nosession_db(db_path, sizeof db_path) != 0) {
+            fputs("pic: cannot make a temporary journal for --no-session\n", stderr);
+            return 1;
+        }
+        db = db_path;
+        (void)setenv("PIC_PI_EXPORT", "0", 1); /* nothing of it reaches ctx either */
+    }
     if (!db) {
         if (default_db(workspace, db_path, sizeof db_path) != 0) {
             fprintf(stderr, "pic: cannot create %s/.pic\n", workspace);
@@ -2012,13 +2132,28 @@ int main(int argc, char **argv) {
     if (i >= argc || (strcmp(argv[i], "tui") == 0 && argc - i <= 3)) {
         char self[PATH_MAX];
         pic_tui_options t;
-        const char *resume = NULL;
+        const char *resume = NULL, *new_id = NULL;
         if (i < argc && argc - i == 2 && strcmp(argv[i + 1], "-c") == 0) {
             resume = "latest";
         } else if (i < argc && argc - i == 3 && strcmp(argv[i + 1], "--session") == 0) {
             resume = argv[i + 2];
         } else if (i < argc && argc - i != 1) {
             return usage();
+        } else if (i >= argc && rpc_session) { /* pic -c, pic --session ID */
+            resume = rpc_session;
+        }
+        if (session_id) { /* Pi: that conversation, else a new one that takes the id */
+            pic_store probe;
+            int exists = 0;
+            if (open_store(&probe, db) == 0) {
+                exists = session_id_exists(&probe, session_id);
+            }
+            pic_close(&probe);
+            if (exists) {
+                resume = session_id;
+            } else {
+                new_id = session_id;
+            }
         }
         self_path(argv[0], self, sizeof self);
         t.self = self;
@@ -2029,6 +2164,8 @@ int main(int argc, char **argv) {
         t.exec_seconds = exec_seconds;
         t.context_window = context_window;
         t.resume = resume;
+        t.new_id = new_id;
+        t.pick = resume_pick;
         t.tui_mode = tui_mode;
         t.theme = theme;
         t.system_replace = system_replace;
@@ -2057,10 +2194,20 @@ int main(int argc, char **argv) {
     {
         char real[PATH_MAX];
         const char *ws = realpath(workspace, real) ? real : workspace;
-        (void)pic_workspace_touch(ws, db);
+        if (!strstr(db, NOSESSION_MARK)) {
+            (void)pic_workspace_touch(ws, db);
+        }
         pic_proc_scope(ws, NULL);
     }
     if (print_mode) {
+        if (session_id && !rpc_session) { /* Pi: the conversation with this id, else a new one under it */
+            if (session_id_exists(&s, session_id)) {
+                rpc_session = session_id;
+            } else {
+                fprintf(stderr, "pic: no conversation with id '%s'; creating a new one with that id\n", session_id);
+                ask_new_id = session_id;
+            }
+        }
         rc = print_command(&s, workspace, model, exec_seconds, rpc_session);
         if (rc == 125) { /* the message is out already */
             pic_close(&s);
