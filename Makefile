@@ -359,8 +359,11 @@ run-remote-dev run-remote-rel: build/pic/fake_relay build/pic/fake_phone
 
 # pic remote against the real relay Worker under wrangler dev (a pic-relay checkout, PIC_RELAY_DIR,
 # default ~/pic-relay), local only; skipped without node or wrangler. Dev build: its passphrase seam.
+# The checkout is found from the real HOME, read when the Makefile is: the tests' HOME is private.
+PIC_RELAY_DIR := $(if $(PIC_RELAY_DIR),$(PIC_RELAY_DIR),$(HOME)/pic-relay)
 run-remote-interop-dev: build/pic/dev/pic build/pic/fake_server build/pic/fake_phone build/pic/sqlite3
-	@$(PIC_RUN) remote-interop-dev $(PIC_DEV_ENV) SQLITE3="$(CURDIR)/build/pic/sqlite3" sh test/pic/remote-interop.sh
+	@$(PIC_RUN) remote-interop-dev $(PIC_DEV_ENV) SQLITE3="$(CURDIR)/build/pic/sqlite3" PIC_RELAY_DIR="$(PIC_RELAY_DIR)" \
+		sh test/pic/remote-interop.sh
 
 # Remote control's cryptography against the shared vectors (docs/design/remote-protocol.md).
 build/pic/dev/test_noise: test/pic/test_noise.c src/noise.c src/noise.h src/platform.c src/platform.h src/input.c \
