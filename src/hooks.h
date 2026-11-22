@@ -21,6 +21,7 @@
 #include <stdio.h>
 
 struct pic_store;
+struct sqlite3;
 typedef struct pic_hooks pic_hooks;
 
 /* The configured hooks, or NULL when no file configures any. A hook's
@@ -134,5 +135,25 @@ char *pic_hooks_tool_extra(struct pic_store *s, const char *tool, const char *in
                            const char *result, int is_error);
 /* Claude Code's name for a pic tool, or NULL when none maps. */
 const char *pic_hooks_cc_name(const char *tool);
+
+/* A built-in component's answer to a question core asks (policy.h): what it
+ * said, as a hook run's reason and context (malloc'd), and its row (0: not
+ * journaled). */
+typedef struct {
+    int64_t id;
+    char *reason, *context;
+} pic_hook_answer;
+void pic_hook_answer_free(pic_hook_answer *a);
+/* EVENT for SUBMISSION's REF, answered in process by NAME's ANSWER: the
+ * answer journaled for them before, if any, which stands; else ANSWER's,
+ * called with FACTS outside any transaction and journaled, when it says
+ * anything, as a done run of NAME in a transaction of its own before it is
+ * returned. No command hook runs for such an event. A crash before the row
+ * commits leaves nothing, and the next asker asks again. 0, or -1 on a store
+ * error (s->err). */
+typedef int (*pic_hook_answerer)(struct sqlite3 *db, int64_t submission, int64_t ref, const char *facts,
+                                 pic_hook_answer *a);
+int pic_hooks_ask(struct pic_store *s, const char *event, int64_t submission, int64_t ref, const char *name,
+                  pic_hook_answerer answer, const char *facts, pic_hook_answer *out);
 
 #endif

@@ -1007,6 +1007,82 @@ int pic_hooks_pre_compact(pic_store *s, int64_t submission, int64_t turn, const 
     return rc;
 }
 
+void pic_hook_answer_free(pic_hook_answer *a) {
+    free(a->reason);
+    free(a->context);
+    memset(a, 0, sizeof *a);
+}
+
+int pic_hooks_ask(pic_store *s, const char *event, int64_t submission, int64_t ref, const char *name,
+                  pic_hook_answerer answer, const char *facts, pic_hook_answer *out) {
+    sqlite3_stmt *q = NULL;
+    char session[64];
+    int64_t started;
+    int ok = 0;
+    memset(out, 0, sizeof *out);
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT id, reason, context FROM pic_hook_run WHERE event = ?1 AND submission_id = ?2 AND ref = ?3"
+                           " AND command IS NOT NULL AND state = 'done' ORDER BY id LIMIT 1",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return hk_sql_fail(s);
+    }
+    sqlite3_bind_text(q, 1, event, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 2, submission);
+    sqlite3_bind_int64(q, 3, ref);
+    if (sqlite3_step(q) == SQLITE_ROW) { /* a journaled answer stands */
+        out->id = sqlite3_column_int64(q, 0);
+        out->reason = dup_str((const char *)sqlite3_column_text(q, 1));
+        out->context = dup_str((const char *)sqlite3_column_text(q, 2));
+    }
+    sqlite3_finalize(q);
+    if (out->id || !answer) {
+        return 0;
+    }
+    started = sql_int(s, "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)", NULL, NULL, 0, 0);
+    if (answer(s->db, submission, ref, facts, out) != 0) {
+        pic_hook_answer_free(out);
+        (void)snprintf(s->err, sizeof s->err, "%s: %s could not answer", event, name);
+        return -1;
+    }
+    if (!out->reason && !out->context) {
+        return 0;
+    }
+    session_of(s, submission, session);
+    if (pic_begin(s) != 0) {
+        pic_hook_answer_free(out);
+        return -1;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "INSERT INTO pic_hook_run(event, session_id, submission_id, ref, owner, command, duration_ms, state,"
+                           " reason, context, created_ms) VALUES(?1, nullif(?2, ''), ?3, ?4, ?5, ?6,"
+                           " max(0, CAST(unixepoch('subsec') * 1000 AS INTEGER) - ?7), 'done', ?8, ?9,"
+                           " CAST(unixepoch('subsec') * 1000 AS INTEGER))",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, event, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, session, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 3, submission);
+        sqlite3_bind_int64(q, 4, ref);
+        bind_opt_text(q, 5, s->hooks ? s->hooks->owner : NULL);
+        sqlite3_bind_text(q, 6, name, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 7, started);
+        bind_opt_text(q, 8, out->reason);
+        bind_opt_text(q, 9, out->context);
+        ok = sqlite3_step(q) == SQLITE_DONE;
+    }
+    if (!ok) {
+        (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
+    }
+    sqlite3_finalize(q);
+    out->id = ok ? sqlite3_last_insert_rowid(s->db) : 0;
+    if (!ok || pic_commit(s) != 0) {
+        pic_rollback(s);
+        pic_hook_answer_free(out);
+        return -1;
+    }
+    pic_fault("after-answer");
+    return 0;
+}
+
 char *pic_hooks_stop_feedback(const char *reason) { return fmt("Stop hook feedback:\n%s", reason); }
 
 int pic_hooks_deliver(pic_store *s, int64_t submission) {

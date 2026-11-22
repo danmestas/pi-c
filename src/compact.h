@@ -3,6 +3,7 @@
 #define PIC_COMPACT_H
 
 #include "pic.h"
+#include "policy.h"
 
 /* Pi's defaults (settings-defaults.ts) for the settings below. */
 #define PIC_RESERVE_TOKENS 16384        /* compact when the context passes the window minus this */
@@ -53,16 +54,32 @@ void pic_compaction_free(pic_compaction *c);
 /* Pi's estimate of the context the submission's next request sends. */
 int pic_context_tokens(sqlite3 *db, int64_t submission, long *tokens);
 
-/* Lapse compaction's decision and its measurement. Every cold cache before
- * a request (idle past the cache's lifetime, lapse compaction on) is kept
- * once in pic_lapse with its arm: small (the context at or under FLOOR),
- * holdout (drawn at random, the "lapseHoldout" setting or PIC_LAPSE_HOLDOUT
- * of the rest, left uncompacted so the savings can be measured) or compact.
- * A kept arm stands on later runs. 1 to compact, 0 not, -1 on error. */
+/* The summary-free plan (lapseMode trim): at least KEEP_RECENT_TOKENS of the
+ * newest context kept from a user message or a reply (never a tool result),
+ * everything older dropped with no request. BODY says so and lists the files
+ * read and modified, as a summary does; DETAILS carries the lists on. 0 with
+ * a plan; 1 when everything fits; -1 on error. */
+int pic_compaction_trim(sqlite3 *db, int64_t submission, long keep_recent_tokens, sqlite3_int64 *first_kept,
+                        sqlite3_int64 *tokens_before, char **body, char **details);
+
+/* The context-policy component (policy.h): PreRequest's answer, Pi's
+ * threshold as a summary, then lapse compaction. Every cold cache (idle past
+ * the cache's lifetime, lapse compaction on) is answered once with its arm:
+ * small (the context at or under the floor), holdout (drawn at random, the
+ * "lapseHoldout" setting or PIC_LAPSE_HOLDOUT of the rest, left uncompacted
+ * so the savings can be measured) or compact, in lapseMode (trim, the
+ * default, or summary). The composition root registers it. */
 #define PIC_LAPSE_HOLDOUT 0.1
-int pic_lapse_decide(sqlite3 *db, int64_t submission, int64_t turn, sqlite3_int64 idle, long tokens, long floor);
+#define PIC_LAPSE_FLOOR 100000
+extern const pic_context_policy pic_compact_policy;
+/* Its lapse switch, lifetime (-1: the provider's cache lifetime) and floor,
+ * as main.c resolves them from flags, environment and settings. */
+void pic_lapse_configure(int on, long seconds, long floor);
+/* "trim" or "summary": the lapseMode setting (anything else is trim). */
+const char *pic_lapse_mode(void);
 /* pic usage --lapse [--json]: the cost from each cold cache to the next in
- * its session, compacted against held out, with a 95% interval. */
+ * its session, each mode's compacted against its held out, with a 95%
+ * interval. */
 int pic_lapse_report(sqlite3 *db, int json, FILE *out);
 
 /* A branch summary (Pi's branch-summarization.ts), made when /tree leaves

@@ -13,7 +13,6 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "compact.h"
 #include "hooks.h"
 #include "libfossil.h"
 #include "models.h"
@@ -21,6 +20,7 @@
 #include "pic.h"
 #include "procs.h"
 #include "platform.h"
+#include "policy.h"
 #include "toolpar.h"
 #include "userdb.h"
 
@@ -1843,79 +1843,110 @@ static char *summary_usage(pic_store *s, const char *model, char *usage, char *u
 }
 #undef SUM2
 
-/* Whether Pi's automatic compaction is on for PROVIDER's model. */
-static int auto_compaction(const pic_provider *provider) {
-    pic_compaction_settings cs;
-    pic_compaction_settings_get(provider->model, &cs);
-    return cs.enabled;
+/* What PreRequest is asked with (policy.h): the facts core owns, as JSON
+ * (malloc'd). Idle is the journal's clock now less the end of the
+ * conversation's last reply. */
+static char *request_facts(pic_store *s, const pic_provider *provider, sqlite3_int64 submission) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (sqlite3_prepare_v2(s->db,
+                           PIC_CONTEXT_CTE "SELECT json_object('model', ?2, 'contextWindow', ?3, 'cacheSeconds', ?4, 'idleSeconds',"
+                                           " (SELECT (CAST(unixepoch('subsec') * 1000 AS INTEGER) - max(e.created_ms)) / 1000"
+                                           " FROM pic_entry e JOIN p ON p.seq = e.seq WHERE e.kind IN ('assistant','answer')))",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    sqlite3_bind_int64(q, 1, submission);
+    sqlite3_bind_text(q, 2, provider->model, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 3, provider->context_window);
+    sqlite3_bind_int64(q, 4, provider->cache_seconds);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        out = dup_col(q, 0);
+    }
+    sqlite3_finalize(q);
+    return out;
 }
 
-/* Lapse: whether the conversation has been idle past the prompt cache's
- * lifetime, its context above the floor, so the next request finds the
- * cache cold anyway. Idle is the journal's clock now less the end of the
- * conversation's last reply. Once a lapse is decided (journaled with its
- * first summary attempt) it stands, whatever later runs are set to; and it
- * fires at most once a turn. Past the lifetime, the compaction component
- * decides (pic_lapse_decide: the floor and the holdout). 1 with *idle set
- * when it is due, 0 when not. */
-static int lapse_due(pic_store *s, const pic_provider *provider, sqlite3_int64 submission, sqlite3_int64 turn,
-                     long tokens, sqlite3_int64 *idle) {
-    sqlite3_int64 decided = 0, done = 0, lifetime = s->lapse_seconds >= 0 ? s->lapse_seconds : provider->cache_seconds;
-    int rc;
-    if (query_int2(s, "SELECT count(*) FROM pic_generation WHERE submission_id=? AND turn=? AND reason='lapse'", submission,
-                   turn, &decided) != 0 ||
-        query_int2(s, "SELECT count(*) FROM pic_generation WHERE submission_id=? AND turn=? AND purpose='compaction' AND state='done'",
-                   submission, turn, &done) != 0) {
+/* Inside a transaction: compaction GENERATION is done with its entry, made
+ * from SUMMARY and plan P for SUBMISSION (FROM: the head it summarized when
+ * made outside a turn, else 0), the request for it cleared, and the latest
+ * project instructions summarized away sent again after it, so they stay in
+ * the conversation verbatim. The entry's seq in *seq. */
+static int compaction_commit(pic_store *s, sqlite3_int64 submission, sqlite3_int64 generation, const char *summary,
+                             const pic_compact_plan *p, const char *usage, sqlite3_int64 from, sqlite3_int64 *seq) {
+    if (run_stmt(s,
+                 "INSERT INTO pic_entry(submission_id,kind,body,native,first_kept_seq,tokens_before,from_seq)"
+                 " VALUES(?,'compaction',?,?,?,?,nullif(?,0))",
+                 "ittiii", submission, summary, p->details, p->first_kept_seq, p->tokens_before, from) != 0) {
         return -1;
     }
-    if (done) {
-        return 0;
+    *seq = sqlite3_last_insert_rowid(s->db);
+    return run_stmt(s, "UPDATE pic_generation SET state='done', entry_seq=?, usage=? WHERE id=?", "iti", *seq, usage,
+                    generation) != 0 ||
+                   (!from &&
+                    run_stmt(s,
+                             "UPDATE pic_session SET compact_requested = NULL WHERE id = (SELECT session_id FROM pic_submission"
+                             " WHERE id = ?)",
+                             "i", submission) != 0) ||
+                   run_stmt(s,
+                            PIC_CONTEXT_CTE "INSERT INTO pic_entry(submission_id,kind,body,from_seq) SELECT ?1, 'instructions', body,"
+                                            " nullif(?3, 0) FROM (SELECT x.body, x.seq FROM pic_entry x JOIN p ON p.seq = x.seq"
+                                            " WHERE x.kind = 'instructions' ORDER BY x.seq DESC LIMIT 1) WHERE seq < ?2",
+                            "iii", submission, p->first_kept_seq, from) != 0
+               ? -1
+               : 0;
+}
+
+/* Plan P's summary requests, made in order and joined by the policy into
+ * the entry's text (*summary), their usage summed into *usage (both
+ * malloc'd). 0, or the failing request's status with err and *retryable
+ * set. */
+static int compaction_summarize(pic_store *s, pic_provider *provider, const pic_context_policy *pol,
+                                const pic_compact_plan *p, char **summary, char **usage, int *retryable, char *err,
+                                size_t errcap) {
+    char *reply[2] = {NULL, NULL}, *use[2] = {NULL, NULL};
+    int rc = 0;
+    *summary = *usage = NULL;
+    for (int i = 0; i < 2 && rc == 0 && p->prompt[i]; i++) {
+        rc = provider->summarize(provider, s, p->system, p->prompt[i], &reply[i], &use[i], retryable, err, errcap);
     }
-    if (decided) {
-        return query_int2(s,
-                          "SELECT idle_seconds FROM pic_generation WHERE submission_id=? AND turn=? AND reason='lapse'"
-                          " ORDER BY attempt DESC LIMIT 1",
-                          submission, turn, idle) != 0
-                   ? -1
-                   : 1;
+    if (rc == 0 && !(*summary = pol->join(p, reply))) {
+        (void)snprintf(err, errcap, "out of memory");
+        rc = -1;
     }
-    if (!s->lapse || lifetime <= 0) {
-        return 0;
-    }
-    if (query_int(s,
-                  PIC_CONTEXT_CTE "SELECT (CAST(unixepoch('subsec') * 1000 AS INTEGER) - max(e.created_ms)) / 1000"
-                                  " FROM pic_entry e JOIN p ON p.seq = e.seq WHERE e.kind IN ('assistant','answer')",
-                  submission, idle) != 0) {
-        return -1;
-    }
-    if (*idle <= lifetime) {
-        return 0;
-    }
-    if ((rc = pic_lapse_decide(s->db, submission, turn, *idle, tokens, s->lapse_floor)) < 0) {
-        return sql_fail(s);
+    free(reply[0]);
+    free(reply[1]);
+    if (rc == 0) {
+        *usage = summary_usage(s, provider->model, use[0], use[1]);
+    } else {
+        free(use[0]);
+        free(use[1]);
     }
     return rc;
 }
 
 /* Before a reply: compacts the conversation when asked to (pic compact, or a
- * context overflow), when Pi's estimate passes the window minus the reserve
- * (threshold; not with Pi's compaction.enabled off), or when the prompt cache
- * has lapsed (lapse_due, its own switch). The summary
- * requests are journaled as a generation of purpose compaction, with the
- * reason, and retried like replies; the entry, the generation's end and the
- * cleared request commit together. Returns 0 to go on to the reply, 1 when
- * the submission failed, 2 to come back (a retryable attempt failed). */
+ * context overflow: a summary), or when the context policy answers
+ * PreRequest with a mode to compact in (policy.h). The answer is journaled
+ * before it takes effect and stands for the turn: a retry or the next pic
+ * after a crash reads it, never asking again, and one automatic compaction
+ * is done at most once a turn. A summary's requests are journaled as a
+ * generation of purpose compaction, with the reason, and retried like
+ * replies; the entry, the generation's end and the cleared request commit
+ * together. A plan with no requests (trim) commits its generation and entry
+ * in one transaction. Returns 0 to go on to the reply, 1 when the
+ * submission failed, 2 to come back (a retryable attempt failed). */
 static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 submission, sqlite3_int64 turn) {
+    const pic_context_policy *pol = s->policy;
     sqlite3_stmt *q = NULL;
-    char *instructions = NULL, *history = NULL, *prefix = NULL, *usage = NULL, *usage2 = NULL, *summary = NULL;
+    char *instructions = NULL, *usage = NULL, *summary = NULL, *mode = NULL, *reason = NULL;
     char err[PIC_ERR_CAP] = "";
     int requested = 0, retryable = 0, rc;
-    long tokens = 0;
-    sqlite3_int64 attempts = 0, generation, seq, idle = 0;
-    const char *reason = "manual";
-    pic_compaction c;
-    pic_compaction_settings cs;
-    pic_compaction_settings_get(provider->model, &cs);
+    sqlite3_int64 attempts = 0, generation, seq, idle = -1;
+    pic_compact_plan p;
+    if (!pol) {
+        return 0;
+    }
     if (sqlite3_prepare_v2(s->db,
                            "SELECT s.compact_requested FROM pic_session s JOIN pic_submission u ON u.session_id = s.id"
                            " WHERE u.id = ?",
@@ -1928,26 +1959,57 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
         instructions = dup_col(q, 0);
     }
     sqlite3_finalize(q);
-    if (!provider->summarize) {
-        free(instructions);
-        return 0;
-    }
-    if (!requested) {
-        if (pic_context_tokens(s->db, submission, &tokens) != 0) {
+    if (requested) {
+        mode = strdup("summary");
+        reason = strdup("manual");
+    } else {
+        pic_hook_answer a;
+        sqlite3_int64 done = 0;
+        char *facts;
+        if (query_int2(s,
+                       "SELECT count(*) FROM pic_generation WHERE submission_id=? AND turn=? AND purpose='compaction'"
+                       " AND state='done'",
+                       submission, turn, &done) != 0) {
+            return -1;
+        }
+        if (done) {
+            return 0;
+        }
+        if (!(facts = request_facts(s, provider, submission))) {
             return sql_fail(s);
         }
-        if (cs.enabled && provider->context_window > 0 && tokens > provider->context_window - cs.reserve_tokens) {
-            reason = "threshold";
-        } else if ((rc = lapse_due(s, provider, submission, turn, tokens, &idle)) != 1) {
-            return rc;
-        } else {
-            reason = "lapse";
+        rc = pic_hooks_ask(s, "PreRequest", submission, turn, pol->name, pol->answer, facts, &a);
+        free(facts);
+        if (rc != 0) {
+            return -1;
         }
+        if (a.context &&
+            sqlite3_prepare_v2(s->db,
+                               "SELECT json_extract(?1,'$.compact'), coalesce(json_extract(?1,'$.idle'), -1)"
+                               " WHERE json_valid(?1) AND json_type(?1,'$.compact') = 'text'",
+                               -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, a.context, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                mode = dup_col(q, 0);
+                idle = sqlite3_column_int64(q, 1);
+            }
+            sqlite3_finalize(q);
+        }
+        reason = strdup(a.reason ? a.reason : "auto");
+        pic_hook_answer_free(&a);
+    }
+    if (!mode || !reason || (strcmp(mode, "summary") == 0 && !provider->summarize)) {
+        free(instructions);
+        free(mode);
+        free(reason);
+        return 0;
     }
     {
         char *extra = NULL;
         if (pic_hooks_pre_compact(s, submission, turn, requested ? "manual" : "auto", instructions, &extra) != 0) {
             free(instructions);
+            free(mode);
+            free(reason);
             return -1;
         }
         if (extra) { /* what PreCompact hooks add joins the summary instructions */
@@ -1959,12 +2021,15 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
             sqlite3_free(joined);
         }
     }
-    rc = pic_compaction_plan(s->db, submission, instructions, cs.keep_recent_tokens, &c);
+    rc = pol->plan(s->db, submission, provider->model, mode, instructions, &p);
     free(instructions);
+    free(mode);
     if (rc < 0) {
+        free(reason);
         return sql_fail(s);
     }
-    if (rc == 1) { /* nothing old enough to summarize: the request is done */
+    if (rc == 1) { /* nothing old enough to compact: the request is done */
+        free(reason);
         if (requested) {
             pic_ev_note(s, "nothing old enough to compact");
         }
@@ -1980,11 +2045,13 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
     }
     if (query_int2(s, "SELECT count(*) FROM pic_generation WHERE submission_id=? AND turn=? AND purpose='compaction'",
                    submission, turn, &attempts) != 0) {
-        pic_compaction_free(&c);
+        pol->plan_free(&p);
+        free(reason);
         return -1;
     }
     if (attempts >= PIC_GENERATION_ATTEMPTS) {
-        pic_compaction_free(&c);
+        pol->plan_free(&p);
+        free(reason);
         (void)snprintf(err, sizeof err, "compaction gave up after %d attempts", PIC_GENERATION_ATTEMPTS);
         if (pic_begin(s) != 0 || fail_submission(s, submission, err) != 0 || pic_commit(s) != 0) {
             pic_rollback(s);
@@ -1993,58 +2060,51 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
         (void)snprintf(s->err, sizeof s->err, "submission %lld failed: %s", (long long)submission, err);
         return 1;
     }
+    if (!p.prompt[0]) { /* no request: the generation, the entry and the cleared request commit together */
+        pic_ev_compaction_start(s, reason, (long long)p.tokens_before);
+        rc = pic_begin(s) != 0 ||
+             run_stmt(s,
+                      "INSERT INTO pic_generation(submission_id,turn,attempt,state,purpose,reason,idle_seconds,context_tokens)"
+                      " VALUES(?,?,?,'started','compaction',?,nullif(?,-1),?)",
+                      "iiitii", submission, turn, attempts + 1, reason, idle, p.tokens_before) != 0 ||
+             compaction_commit(s, submission, sqlite3_last_insert_rowid(s->db), p.body, &p, NULL, 0, &seq) != 0 ||
+             pic_commit(s) != 0;
+        if (rc) {
+            pic_rollback(s);
+        } else {
+            pic_ev_compaction_end(s, reason, p.body, (long long)p.first_kept_seq, (long long)p.tokens_before, NULL);
+        }
+        pol->plan_free(&p);
+        free(reason);
+        if (rc) {
+            return -1;
+        }
+        pic_fault("after-compaction");
+        return 0;
+    }
     if (pic_begin(s) != 0 ||
         run_stmt(s,
                  "INSERT INTO pic_generation(submission_id,turn,attempt,state,purpose,reason,idle_seconds,context_tokens)"
                  " VALUES(?,?,?,'started','compaction',?,nullif(?,-1),?)",
-                 "iiitii", submission, turn, attempts + 1, reason, strcmp(reason, "lapse") == 0 ? idle : (sqlite3_int64)-1,
-                 c.tokens_before) != 0 ||
+                 "iiitii", submission, turn, attempts + 1, reason, idle, p.tokens_before) != 0 ||
         pic_commit(s) != 0) {
         pic_rollback(s);
-        pic_compaction_free(&c);
+        pol->plan_free(&p);
+        free(reason);
         return -1;
     }
     generation = sqlite3_last_insert_rowid(s->db);
-    if (strcmp(reason, "lapse") == 0) {
-        pic_fault("after-lapse");
-    }
     pic_fault("after-compaction-started");
-    pic_ev_compaction_start(s, reason, (long long)c.tokens_before);
-    rc = 0;
-    if (c.history_prompt) {
-        rc = provider->summarize(provider, s, pic_summary_system_prompt, c.history_prompt, &history, &usage, &retryable,
-                                 err, sizeof err);
-    }
-    if (rc == 0 && c.split) {
-        rc = provider->summarize(provider, s, pic_summary_system_prompt, c.prefix_prompt, &prefix, &usage2, &retryable,
-                                 err, sizeof err);
-    }
-    if (rc == 0) {
-        sqlite3_str *t = sqlite3_str_new(s->db);
-        if (c.split) {
-            sqlite3_str_appendf(t, "%s\n\n---\n\n**Turn Context (split turn):**\n\n%s",
-                                history ? history : c.previous_summary ? c.previous_summary : "No prior history.", prefix);
-        } else {
-            sqlite3_str_appendall(t, history);
-        }
-        sqlite3_str_appendall(t, c.files);
-        summary = sqlite3_str_finish(t);
-        if (!summary) {
-            (void)snprintf(err, sizeof err, "out of memory");
-            rc = -1;
-        }
-    }
-    free(history);
-    free(prefix);
+    pic_ev_compaction_start(s, reason, (long long)p.tokens_before);
+    rc = compaction_summarize(s, provider, pol, &p, &summary, &usage, &retryable, err, sizeof err);
     if (rc != 0) {
         if (!err[0]) {
             (void)snprintf(err, sizeof err, "the summary request failed");
         }
         retryable = retryable || pic_interrupted; /* Ctrl-C: pic_run cancels the request */
-        free(usage);
         pic_ev_compaction_end(s, reason, NULL, 0, 0, err);
-        free(usage2);
-        pic_compaction_free(&c);
+        pol->plan_free(&p);
+        free(reason);
         if (pic_begin(s) != 0 ||
             run_stmt(s, "UPDATE pic_generation SET state='failed', error=? WHERE id=?", "ti", err, generation) != 0 ||
             (!retryable && fail_submission(s, submission, err) != 0) || pic_commit(s) != 0) {
@@ -2058,35 +2118,15 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
         return 2;
     }
     pic_fault("after-summary");
-    usage = summary_usage(s, provider->model, usage, usage2);
-    usage2 = NULL;
-    rc = pic_begin(s) != 0 ||
-         run_stmt(s,
-                  "INSERT INTO pic_entry(submission_id,kind,body,native,first_kept_seq,tokens_before)"
-                  " VALUES(?,'compaction',?,?,?,?)",
-                  "ittii", submission, summary, c.details, c.first_kept_seq, c.tokens_before) != 0;
-    seq = sqlite3_last_insert_rowid(s->db);
-    /* Instructions updates summarized away go out again after the summary:
-     * the latest project instructions stay in the conversation verbatim. */
-    rc = rc ||
-         run_stmt(s, "UPDATE pic_generation SET state='done', entry_seq=?, usage=? WHERE id=?", "iti", seq, usage,
-                  generation) != 0 ||
-         run_stmt(s, "UPDATE pic_session SET compact_requested = NULL WHERE id = (SELECT session_id FROM pic_submission WHERE id = ?)",
-                  "i", submission) != 0 ||
-         run_stmt(s,
-                  PIC_CONTEXT_CTE "INSERT INTO pic_entry(submission_id,kind,body) SELECT ?1, 'instructions', body FROM"
-                                  " (SELECT x.body, x.seq FROM pic_entry x JOIN p ON p.seq = x.seq WHERE x.kind = 'instructions'"
-                                  " ORDER BY x.seq DESC LIMIT 1) WHERE seq < ?2",
-                  "ii", submission, c.first_kept_seq) != 0 ||
+    rc = pic_begin(s) != 0 || compaction_commit(s, submission, generation, summary, &p, usage, 0, &seq) != 0 ||
          pic_commit(s) != 0;
     if (!rc) {
-        pic_ev_compaction_end(s, reason, summary, (long long)c.first_kept_seq,
-                              (long long)c.tokens_before, NULL);
+        pic_ev_compaction_end(s, reason, summary, (long long)p.first_kept_seq, (long long)p.tokens_before, NULL);
     }
-    sqlite3_free(summary);
+    free(summary);
     free(usage);
-    free(usage2);
-    pic_compaction_free(&c);
+    free(reason);
+    pol->plan_free(&p);
     if (rc) {
         pic_rollback(s);
         return -1;
@@ -2108,8 +2148,8 @@ int pic_compact_now(pic_store *s, pic_provider *provider, const char *session, c
                     sqlite3_int64 *entry) {
     char sid[64], err[PIC_ERR_CAP] = "";
     sqlite3_int64 owner = 0, head = 0, busy = 0, turn = 0, last_compaction = 0;
-    pic_compaction c;
-    pic_compaction_settings cs;
+    const pic_context_policy *pol = s->policy;
+    pic_compact_plan c;
     char *extra = NULL, *joined = NULL;
     int rc;
     *entry = 0;
@@ -2152,6 +2192,10 @@ int pic_compact_now(pic_store *s, pic_provider *provider, const char *session, c
         (void)snprintf(s->err, sizeof s->err, "%s cannot summarize a conversation", provider->model);
         return -1;
     }
+    if (!pol) {
+        (void)snprintf(s->err, sizeof s->err, "this pic has no compaction component");
+        return -1;
+    }
     if (query_int(s, "SELECT coalesce(max(turn), 0) + 1 FROM pic_generation WHERE submission_id = ?", owner, &turn) != 0) {
         return -1;
     }
@@ -2166,8 +2210,7 @@ int pic_compact_now(pic_store *s, pic_provider *provider, const char *session, c
         sqlite3_free(both);
         instructions = joined;
     }
-    pic_compaction_settings_get(provider->model, &cs);
-    rc = pic_compaction_plan(s->db, owner, instructions, cs.keep_recent_tokens, &c);
+    rc = pol->plan(s->db, owner, provider->model, "summary", instructions, &c);
     free(joined);
     if (rc < 0) {
         return sql_fail(s);
@@ -2178,7 +2221,7 @@ int pic_compact_now(pic_store *s, pic_provider *provider, const char *session, c
     }
     pic_ev_compaction_start(s, "manual", (long long)c.tokens_before);
     for (sqlite3_int64 attempt = 1;; attempt++) {
-        char *history = NULL, *prefix = NULL, *usage = NULL, *usage2 = NULL, *summary = NULL;
+        char *usage = NULL, *summary = NULL;
         int retryable = 0;
         sqlite3_int64 generation, seq;
         err[0] = '\0';
@@ -2189,40 +2232,13 @@ int pic_compact_now(pic_store *s, pic_provider *provider, const char *session, c
                      "iiii", owner, turn, attempt, c.tokens_before) != 0 ||
             pic_commit(s) != 0) {
             pic_rollback(s);
-            pic_compaction_free(&c);
+            pol->plan_free(&c);
             return -1;
         }
         generation = sqlite3_last_insert_rowid(s->db);
         pic_fault("after-compact-now-started");
-        rc = 0;
-        if (c.history_prompt) {
-            rc = provider->summarize(provider, s, pic_summary_system_prompt, c.history_prompt, &history, &usage, &retryable,
-                                     err, sizeof err);
-        }
-        if (rc == 0 && c.split) {
-            rc = provider->summarize(provider, s, pic_summary_system_prompt, c.prefix_prompt, &prefix, &usage2, &retryable,
-                                     err, sizeof err);
-        }
-        if (rc == 0) {
-            sqlite3_str *t = sqlite3_str_new(s->db);
-            if (c.split) {
-                sqlite3_str_appendf(t, "%s\n\n---\n\n**Turn Context (split turn):**\n\n%s",
-                                    history ? history : c.previous_summary ? c.previous_summary : "No prior history.", prefix);
-            } else {
-                sqlite3_str_appendall(t, history);
-            }
-            sqlite3_str_appendall(t, c.files);
-            summary = sqlite3_str_finish(t);
-            if (!summary) {
-                (void)snprintf(err, sizeof err, "out of memory");
-                rc = -1;
-            }
-        }
-        free(history);
-        free(prefix);
+        rc = compaction_summarize(s, provider, pol, &c, &summary, &usage, &retryable, err, sizeof err);
         if (rc != 0) {
-            free(usage);
-            free(usage2);
             if (pic_interrupted) {
                 (void)snprintf(err, sizeof err, "Compaction cancelled");
             } else if (!err[0]) {
@@ -2232,41 +2248,27 @@ int pic_compact_now(pic_store *s, pic_provider *provider, const char *session, c
                 run_stmt(s, "UPDATE pic_generation SET state='failed', error=? WHERE id=?", "ti", err, generation) != 0 ||
                 pic_commit(s) != 0) {
                 pic_rollback(s);
-                pic_compaction_free(&c);
+                pol->plan_free(&c);
                 return -1;
             }
             if (retryable && !pic_interrupted && attempt < PIC_GENERATION_ATTEMPTS) {
                 continue;
             }
             pic_ev_compaction_end(s, "manual", NULL, 0, 0, err);
-            pic_compaction_free(&c);
+            pol->plan_free(&c);
             (void)snprintf(s->err, sizeof s->err, "%s", err);
             return -1;
         }
         pic_fault("after-compact-now-summary");
-        usage = summary_usage(s, provider->model, usage, usage2);
-        rc = pic_begin(s) != 0 ||
-             run_stmt(s,
-                      "INSERT INTO pic_entry(submission_id,kind,body,native,first_kept_seq,tokens_before,from_seq)"
-                      " VALUES(?,'compaction',?,?,?,?,?)",
-                      "ittiii", owner, summary, c.details, c.first_kept_seq, c.tokens_before, head) != 0;
-        seq = sqlite3_last_insert_rowid(s->db);
-        rc = rc ||
-             run_stmt(s, "UPDATE pic_generation SET state='done', entry_seq=?, usage=? WHERE id=?", "iti", seq, usage,
-                      generation) != 0 ||
-             run_stmt(s,
-                      PIC_CONTEXT_CTE "INSERT INTO pic_entry(submission_id,kind,body,from_seq) SELECT ?1, 'instructions', body, ?3 FROM"
-                                      " (SELECT x.body, x.seq FROM pic_entry x JOIN p ON p.seq = x.seq WHERE x.kind = 'instructions'"
-                                      " ORDER BY x.seq DESC LIMIT 1) WHERE seq < ?2",
-                      "iii", owner, c.first_kept_seq, head) != 0 ||
+        rc = pic_begin(s) != 0 || compaction_commit(s, owner, generation, summary, &c, usage, head, &seq) != 0 ||
              pic_commit(s) != 0;
         if (!rc) {
             pic_ev_compaction_end(s, "manual", summary, (long long)c.first_kept_seq, (long long)c.tokens_before, NULL);
             *entry = seq;
         }
-        sqlite3_free(summary);
+        free(summary);
         free(usage);
-        pic_compaction_free(&c);
+        pol->plan_free(&c);
         if (rc) {
             pic_rollback(s);
             return -1;
@@ -2313,9 +2315,8 @@ int pic_branch_summarize(pic_store *s, pic_provider *provider, const char *from,
                          const char *instructions, char *out, size_t cap) {
     char source[64], err[PIC_ERR_CAP] = "";
     sqlite3_int64 head = 0, owner = 0, ok = 0, turn = 0;
-    pic_branch_settings bs;
-    pic_branch b;
-    long window = provider->context_window > 0 ? provider->context_window : PIC_BRANCH_WINDOW;
+    const pic_context_policy *pol = s->policy;
+    pic_compact_plan b;
     int rc;
     /* Its summary request is journaled under the conversation it leaves. */
     if (pic_session_resolve(s, from, source, sizeof source) != 0 || pic_lease(s, source, PIC_LEASE_WAIT_MS) != 0) {
@@ -2355,8 +2356,11 @@ int pic_branch_summarize(pic_store *s, pic_provider *provider, const char *from,
         (void)snprintf(s->err, sizeof s->err, "%s is already at entry %lld", source, (long long)at);
         return -1;
     }
-    pic_branch_settings_get(&bs);
-    rc = pic_branch_plan(s->db, head, at, window - bs.reserve_tokens, instructions, &b);
+    if (!pol) {
+        (void)snprintf(s->err, sizeof s->err, "this pic has no compaction component to summarize a branch");
+        return -1;
+    }
+    rc = pol->branch_plan(s->db, head, at, provider->context_window, instructions, &b);
     if (rc < 0) {
         return sql_fail(s);
     }
@@ -2367,11 +2371,10 @@ int pic_branch_summarize(pic_store *s, pic_provider *provider, const char *from,
         }
         return 0;
     }
-    if (!b.prompt) { /* nothing fit the budget: Pi's text, no request */
-        rc = pic_begin(s) != 0 ||
-             branch_commit(s, source, head, at, owner, "No content to summarize", b.details, 0, NULL, out, cap) != 0 ||
+    if (!b.prompt[0]) { /* nothing fit the budget: the plan's text, no request */
+        rc = pic_begin(s) != 0 || branch_commit(s, source, head, at, owner, b.body, b.details, 0, NULL, out, cap) != 0 ||
              pic_commit(s) != 0;
-        pic_branch_free(&b);
+        pol->plan_free(&b);
         if (rc) {
             pic_rollback(s);
             return -1;
@@ -2380,7 +2383,7 @@ int pic_branch_summarize(pic_store *s, pic_provider *provider, const char *from,
     }
     if (query_int(s, "SELECT coalesce(max(turn), 0) + 1 FROM pic_generation WHERE submission_id = ? AND purpose = 'branch_summary'",
                   owner, &turn) != 0) {
-        pic_branch_free(&b);
+        pol->plan_free(&b);
         return -1;
     }
     for (int attempt = 1;; attempt++) {
@@ -2393,13 +2396,13 @@ int pic_branch_summarize(pic_store *s, pic_provider *provider, const char *from,
                      "iii", owner, turn, (sqlite3_int64)attempt) != 0 ||
             pic_commit(s) != 0) {
             pic_rollback(s);
-            pic_branch_free(&b);
+            pol->plan_free(&b);
             return -1;
         }
         generation = sqlite3_last_insert_rowid(s->db);
         pic_fault("after-branch-summary-started");
         err[0] = '\0';
-        rc = provider->summarize(provider, s, pic_summary_system_prompt, b.prompt, &text, &usage, &retryable, err, sizeof err);
+        rc = provider->summarize(provider, s, b.system, b.prompt[0], &text, &usage, &retryable, err, sizeof err);
         if (rc != 0) {
             if (!err[0]) {
                 (void)snprintf(err, sizeof err, "the summary request failed");
@@ -2413,26 +2416,29 @@ int pic_branch_summarize(pic_store *s, pic_provider *provider, const char *from,
                 run_stmt(s, "UPDATE pic_generation SET state='failed', error=? WHERE id=?", "ti", err, generation) != 0 ||
                 pic_commit(s) != 0) {
                 pic_rollback(s);
-                pic_branch_free(&b);
+                pol->plan_free(&b);
                 return -1;
             }
             if (retryable && !pic_interrupted && attempt < PIC_GENERATION_ATTEMPTS) {
                 continue;
             }
-            pic_branch_free(&b);
+            pol->plan_free(&b);
             (void)snprintf(s->err, sizeof s->err, "branch summary: %s", err);
             return -1;
         }
         pic_fault("after-branch-summary");
-        summary = sqlite3_mprintf("%s%s%s", pic_branch_summary_preamble, text ? text : "", b.files);
+        {
+            char *reply[2] = {text, NULL};
+            summary = pol->join(&b, reply);
+        }
         free(text);
         usage = summary_usage(s, provider->model, usage, NULL);
         rc = !summary || pic_begin(s) != 0 ||
              branch_commit(s, source, head, at, owner, summary, b.details, generation, usage, out, cap) != 0 ||
              pic_commit(s) != 0;
-        sqlite3_free(summary);
+        free(summary);
         free(usage);
-        pic_branch_free(&b);
+        pol->plan_free(&b);
         if (rc) {
             pic_rollback(s);
             return -1;
@@ -2816,7 +2822,7 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         }
         /* Too long for the model: compact once, then try again (Pi's
          * overflow recovery, off with its automatic compaction). */
-        if (!retryable && context_overflow(err) && auto_compaction(provider)) {
+        if (!retryable && context_overflow(err) && s->policy && s->policy->overflow(provider->model)) {
             sqlite3_int64 compacted = 0;
             if (query_int2(s,
                            "SELECT count(*) FROM pic_generation WHERE submission_id=? AND turn=? AND purpose='compaction'"

@@ -86,7 +86,7 @@ PIC_SRC := src/store.c src/prune.c src/image.c src/platform.c src/input.c src/us
 	src/models.c src/transform.c src/help.c src/main.c
 PIC_HDR := src/pic.h src/tui/highlight.h src/tui/theme.h src/tui/themes.h src/tui/keymap.h src/tui/mjson.h src/tui/theme_dark.inc src/tui/theme_light.inc src/gemini.h src/image.h src/platform.h src/input.h src/ca_bundle.inc src/userdb.h src/sqlar.h src/compact.h src/events.h src/catalog.h src/models.h src/tui/fuzzy.h src/tui/atfile.h src/tui/clipboard.h src/tui/view.h src/tui/transcript.h src/tui/viewport.h src/tui/markdown.h src/tui/tui.h src/tui/width.h src/tui/term.h src/tui/render.h src/tui/editor.h src/sse.h src/anthropic.h src/openai_chat.h src/openai_responses.h src/provider_http.h src/http.h \
 	src/net.h src/xfer.h src/cred.h src/commands.h src/rpc.h src/procs.h src/toolpar.h \
-	src/models.h src/prompts.h src/skills.h src/hooks.h src/ignore.h src/changelog.inc src/help.h src/manual.inc
+	src/models.h src/prompts.h src/skills.h src/hooks.h src/policy.h src/ignore.h src/changelog.inc src/help.h src/manual.inc
 
 # /changelog's text is compiled in; CHANGELOG.md is the source. The .inc is
 # built, never committed, so landings do not conflict on it. Objects wait for

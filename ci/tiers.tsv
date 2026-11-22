@@ -1,7 +1,7 @@
 # Tier of every file under src/ (.c, .h and committed .inc; generated .inc files excluded).
 # Read docs/design/keel.md. Edit here, then: sh test/pic/tiers.sh --table  (paste into docs/dev/tiers.md).
 # Columns are tab-separated. tier: core | bundled | client | root | data. clock: durability | os | vendor | pi | taste.
-# allowance: 30
+# allowance: 29
 path	tier	seam	clock	reason
 src/anthropic.c	bundled	provider	vendor	Anthropic request shape and stream decoding; pure over a provider interface
 src/anthropic.h	bundled	provider	vendor	Anthropic adapter interface
@@ -12,8 +12,8 @@ src/catalog.c	data	-	vendor	reads model-catalog rows from the user database; the
 src/catalog.h	data	-	vendor	catalog row interface
 src/commands.c	core	-	pi	the RPC command table
 src/commands.h	core	-	pi	RPC command table interface
-src/compact.c	bundled	context-policy	pi	Pi's compaction cut and prompts; called directly from loop.c until the seam exists
-src/compact.h	bundled	context-policy	pi	compaction interface
+src/compact.c	bundled	context-policy	pi	the context policy: when to compact (threshold, lapse and its holdout), the cut and the summary prompts
+src/compact.h	bundled	context-policy	pi	compaction interface; the composition root registers its policy
 src/context.c	bundled	prompt-assembly	taste	system prompt wording and the instruction-file convention
 src/cred.c	core	-	os	sealed credential storage and unlocking
 src/cred.h	core	-	os	credential store interface
@@ -37,7 +37,7 @@ src/import_claude.c	bundled	-	vendor	reads another product's private transcript 
 src/import_pi.c	bundled	-	pi	reads Pi sessions into conversations
 src/input.c	core	-	os	input and path helpers over the OS seam
 src/input.h	core	-	os	input helpers interface
-src/loop.c	core	-	durability	admission, effects, recovery, generations; still holds compaction triggers, pricing and error wording
+src/loop.c	core	-	durability	admission, effects, recovery, generations; runs the compaction it is told to; still holds pricing and error wording
 src/main.c	root	-	durability	composition root: the one place allowed to name everything
 src/model_catalog.inc	data	-	vendor	dated snapshot of the model catalog
 src/models.c	bundled	-	vendor	model registry, compat switches, thinking levels, cost formula
@@ -51,6 +51,7 @@ src/openai_responses.h	bundled	provider	vendor	responses adapter interface
 src/pic.h	core	-	durability	the shared header: store, entries, generations; still includes models.h
 src/platform.c	core	-	os	the OS seam
 src/platform.h	core	-	os	OS seam interface
+src/policy.h	core	context-policy	durability	the context-policy seam: the question asked before a request and the plan core enforces
 src/procs.c	core	-	os	process supervision and process records
 src/procs.h	core	-	os	process supervision interface
 src/prompts.c	bundled	-	taste	prompt template discovery and expansion

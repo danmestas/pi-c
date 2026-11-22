@@ -120,7 +120,9 @@ printf 'PASS: bad lapse values are refused\n'
 
 # ---- on by default, the holdout and pic usage --lapse --------------------------
 DB="$T/holdout.sqlite"
-arms() { sqlite3 "$DB" "SELECT group_concat(arm, ',') FROM (SELECT arm FROM pic_lapse ORDER BY submission_id, turn)"; }
+# Each cold cache is the context policy's journaled answer to PreRequest, with its arm.
+arms() { sqlite3 "$DB" "SELECT group_concat(arm, ',') FROM (SELECT json_extract(context, '\$.arm') AS arm FROM pic_hook_run
+  WHERE event = 'PreRequest' AND reason = 'lapse' ORDER BY submission_id, ref)"; }
 pic submit h0 "$(big A)" > /dev/null
 run --lapse off
 s=$(pic sessions | awk '{print $1}')
@@ -148,8 +150,10 @@ run --lapse-floor 1000
 [ "$(arms)" = small,holdout,compact ] || fail "a warm cache was kept as a cold one: $(arms)"
 pic usage --lapse > "$T/lapse.txt" || fail "usage --lapse"
 grep -q '^cold caches: 1 compacted, 1 held out, 1 under the floor$' "$T/lapse.txt" || fail "usage --lapse: $(cat "$T/lapse.txt")"
+grep -q '^trim: 1 compacted, 1 held out$' "$T/lapse.txt" || fail "usage --lapse names the mode: $(cat "$T/lapse.txt")"
 grep -q '^not enough to compare yet' "$T/lapse.txt" || fail "usage --lapse compared too soon: $(cat "$T/lapse.txt")"
-pic usage --lapse --json | grep -q '"ratio":null,"saved":null}$' || fail "usage --lapse --json: $(pic usage --lapse --json)"
+pic usage --lapse --json | grep -q '"modes":\[{"mode":"trim","compacted":1,"heldOut":1,.*"ratio":null,"saved":null}\]}$' ||
+    fail "usage --lapse --json: $(pic usage --lapse --json)"
 pic check > /dev/null || fail "integrity"
 PIC_LAPSE_HOLDOUT=2 "$PIC" --db "$DB" dump > /dev/null 2>&1 && fail "PIC_LAPSE_HOLDOUT=2 accepted"
 PIC_LAPSE_HOLDOUT=some "$PIC" --db "$DB" dump > /dev/null 2>&1 && fail "PIC_LAPSE_HOLDOUT=some accepted"
@@ -170,12 +174,21 @@ k=1
 while [ "$k" -lt 12 ]; do next; run --lapse off; k=$((k + 1)); done
 sqlite3 "$DB" "UPDATE pic_generation SET usage = json_set(coalesce(usage, '{}'), '\$.pic_cost.total',
   CASE WHEN submission_id <= 5 THEN 1 WHEN submission_id <= 10 THEN 2 ELSE 7 END) WHERE state = 'done'"
-pic usage --lapse > /dev/null # makes the table
-sqlite3 "$DB" "INSERT INTO pic_lapse SELECT u.id, (SELECT min(turn) FROM pic_generation WHERE submission_id = u.id), u.session_id, 0, 400, 200000,
-  CASE WHEN u.id <= 5 THEN 'compact' WHEN u.id <= 10 THEN 'holdout' ELSE 'small' END FROM pic_submission u WHERE u.id <= 11"
-want='{"compacted":5,"heldOut":5,"small":1,"meanCompacted":1.000000,"meanHeldOut":2.000000,"ratio":0.5000,"ratioLow":0.5000,"ratioHigh":0.5000,"saved":5.0000,"savedLow":5.0000,"savedHigh":5.0000}'
+# Five compacted in trim mode and five held out, as the policy journals them.
+sqlite3 "$DB" "INSERT INTO pic_hook_run(event, session_id, submission_id, ref, command, duration_ms, state, reason, context, created_ms)
+  SELECT 'PreRequest', u.session_id, u.id, (SELECT min(turn) FROM pic_generation WHERE submission_id = u.id), 'pic:compact', 0, 'done', 'lapse',
+  json_object('arm', CASE WHEN u.id <= 5 THEN 'compact' WHEN u.id <= 10 THEN 'holdout' ELSE 'small' END, 'mode', 'trim'), 0
+  FROM pic_submission u WHERE u.id <= 11"
+want='{"compacted":5,"heldOut":5,"small":1,"modes":[{"mode":"trim","compacted":5,"heldOut":5,"meanCompacted":1.000000,"meanHeldOut":2.000000,"ratio":0.5000,"ratioLow":0.5000,"ratioHigh":0.5000,"saved":5.0000,"savedLow":5.0000,"savedHigh":5.0000}]}'
 [ "$(pic usage --lapse --json)" = "$want" ] || fail "usage --lapse --json: $(pic usage --lapse --json)"
 pic usage --lapse | grep -q '^saved: \$5.00 over 5 compactions (95% interval \$5.00 to \$5.00)$' || fail "usage --lapse: $(pic usage --lapse)"
+# A journal from before the answers were journaled keeps its pic_lapse rows: summaries.
+sqlite3 "$DB" "CREATE TABLE pic_lapse(submission_id INTEGER NOT NULL, turn INTEGER NOT NULL, session_id TEXT NOT NULL,
+  decided_ms INTEGER NOT NULL, idle_seconds INTEGER NOT NULL, context_tokens INTEGER NOT NULL, arm TEXT NOT NULL,
+  PRIMARY KEY(submission_id, turn));
+  INSERT INTO pic_lapse SELECT id, 99, session_id, 0, 400, 200000, 'compact' FROM pic_submission WHERE id = 1"
+pic usage --lapse --json | grep -q '"compacted":6,"heldOut":5,"small":1,"modes":\[{"mode":"trim","compacted":5,.*},{"mode":"summary","compacted":1,"heldOut":0,' ||
+    fail "usage --lapse with old rows: $(pic usage --lapse --json)"
 printf 'PASS: pic usage --lapse compares the cost from each cold cache to the next, compacted against held out\n'
 
 if [ "$FAULTS" = yes ]; then
@@ -190,15 +203,34 @@ if [ "$FAULTS" = yes ]; then
     age 400
     next
     rc=0
-    PIC_CRASH_AT=after-lapse:1 "$PIC" --db "$DB" --workspace "$WS" --lapse on --lapse-floor 1000 run --script "$T/done.txt" > /dev/null 2>&1 || rc=$?
+    PIC_CRASH_AT=after-answer:1 "$PIC" --db "$DB" --workspace "$WS" --lapse on --lapse-floor 1000 run --script "$T/done.txt" > /dev/null 2>&1 || rc=$?
     [ "$rc" = 77 ] || fail "lapse crash: expected exit 77, got $rc"
-    [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_generation WHERE reason = 'lapse' AND state = 'started'")" = 1 ] ||
-        fail "lapse crash: the decision was not journaled"
-    run --lapse off # the journaled decision stands, whatever this run's settings
-    [ "$(lapses)" -ge 1 ] || fail "lapse crash: recovery dropped the decision"
+    [ "$(sqlite3 "$DB" "SELECT json_extract(context, '\$.compact') FROM pic_hook_run WHERE event = 'PreRequest' AND reason = 'lapse'")" = trim ] ||
+        fail "lapse crash: the answer was not journaled"
+    [ "$(lapses)" = 0 ] || fail "lapse crash: compacted before the crash"
+    run --lapse off # the journaled answer stands, whatever this run's settings
+    [ "$(lapses)" = 1 ] || fail "lapse crash: recovery dropped the answer"
     [ "$(pic dump | grep -c '^entry .* compaction ')" = 1 ] || fail "lapse crash: compactions"
+    [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_hook_run WHERE event = 'PreRequest'")" = 1 ] || fail "lapse crash: asked again"
     [ "$(pic dump | grep -c '^submission .* answered ')" = 4 ] || fail "lapse crash: not answered"
     pic check > /dev/null || fail "lapse crash: integrity"
+    # In summary mode, a crash once its summary request is journaled.
+    pic settings lapseMode summary > /dev/null
+    age 400
+    next "$(big D)"
+    rc=0
+    PIC_CRASH_AT=after-compaction-started:1 "$PIC" --db "$DB" --workspace "$WS" --lapse-floor 1000 run --script "$T/done.txt" > /dev/null 2>&1 || rc=$?
+    [ "$rc" = 77 ] || fail "summary lapse crash: expected exit 77, got $rc"
+    run --lapse off
+    [ "$(lapses)" -ge 2 ] || fail "summary lapse crash: recovery dropped the answer"
+    [ "$(pic dump | grep -c '^entry .* compaction ')" = 2 ] || fail "summary lapse crash: compactions"
+    [ "$(sqlite3 "$DB" "SELECT group_concat(state, ',') FROM (SELECT state FROM pic_generation WHERE reason = 'lapse'
+      AND submission_id = (SELECT max(submission_id) FROM pic_generation WHERE reason = 'lapse') ORDER BY attempt)")" = failed,done ] ||
+        fail "summary lapse crash: the summary request was not asked again"
+    sqlite3 "$DB" "SELECT body FROM pic_entry WHERE kind = 'compaction' ORDER BY seq DESC LIMIT 1" | grep -q 'no summary was made' &&
+        fail "summary lapse crash: trimmed instead of summarized"
+    pic settings --unset lapseMode > /dev/null
+    pic check > /dev/null || fail "summary lapse crash: integrity"
     printf 'PASS: a crash at the lapse decision recovers to one lapse compaction\n'
 fi
 
