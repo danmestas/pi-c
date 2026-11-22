@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-22
+
+- pic takes Pi's session flags: `-r`/`--resume` opens the conversation picker in the terminal, `--session-id ID` joins or creates the conversation with that ID, `--no-session` runs against a journal thrown away at exit, and `--mode json` and `--mode text` work as in Pi. The system prompt now tells the model it can run `pic help` to read pic's documentation.
+
 ## 2026-11-21
 
 - Nothing user-facing: pic and the dev build are now compiled from the same generated single-file source as the source bundle (a clean build is about a third faster, a one-file rebuild a few seconds slower), and dev compiler errors and sanitizer traces still name the original src/FILE.c lines.

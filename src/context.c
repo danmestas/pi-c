@@ -21,7 +21,8 @@
 
 static const char preamble[] =
     "You are a coding assistant running inside pic, a durable coding agent harness. Help users inspect files, run "
-    "commands, and modify code.";
+    "commands, and modify code. pic's own documentation is built in: run `pic help` for the list of topics and "
+    "`pic help TOPIC` to read one.";
 
 static const char *const ctx_names[] = {"AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"};
 

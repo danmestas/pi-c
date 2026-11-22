@@ -8,7 +8,9 @@ failed or cut-short request or an unreadable `@file`. Piped stdin (when stdin is
 trimmed and put first, then the `@file` blocks, then the first message, with nothing between them;
 further messages continue the conversation. `-c` (or `--continue`) runs the prompt in the latest
 conversation and `--session ID` in that one, before or after `-p`; an ID that names no conversation
-is an error (exit 1, `no session ID`) and nothing is admitted. `--` ends the options.
+is an error (exit 1, `no session ID`) and nothing is admitted. `--session-id ID` joins the
+conversation with exactly that ID, or starts one under it. `--no-session` keeps nothing. `--mode json`
+is `-p --json` and `--mode text` the default. `--` ends the options.
 
 ```sh
 pic -p "list the TODOs"

@@ -1224,6 +1224,9 @@ static void start_request(app *a, const char *msg, const tui_attachment *images,
     if (a->conversation[0]) {
         args[n++] = "--session";
         args[n++] = a->conversation;
+    } else if (a->o->new_id) {
+        args[n++] = "--session-id";
+        args[n++] = a->o->new_id;
     }
     for (size_t i = 0; i < nimages && nfd < PIC_REQUEST_IMAGES; i++) {
         if ((fds[nfd] = image_fd(&images[i])) < 0) {
@@ -5448,6 +5451,9 @@ int pic_tui_main(const pic_tui_options *o) {
         } else {
             resume(&a, o->resume);
         }
+    }
+    if (o->pick) {
+        open_picker(&a);
     }
     while (!a.quit) {
         struct pollfd p[6]; /* stdin, wake, the request's two pipes, the catalog refresh, a "!" command */
