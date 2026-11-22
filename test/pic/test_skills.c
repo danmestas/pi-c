@@ -10,6 +10,7 @@
 
 #include "ignore.h"
 #include "skills.h"
+#include "userdb.h"
 
 static char root[512], home[600], ws[600];
 
@@ -61,7 +62,7 @@ static void test_load(void) {
     assert(setenv("HOME", home, 1) == 0);
 
     assert(pic_skills_load(&s, ws, 1, NULL) == 0 && s.n == 0);
-    prompt = pic_skills_prompt(&s);
+    prompt = pic_skills_prompt(&s, 0, NULL);
     assert(prompt && *prompt == '\0');
     free(prompt);
     pic_skills_free(&s);
@@ -133,7 +134,7 @@ static void test_load(void) {
     assert(strstr(wbuf, "name \"alpha\" collision"));
 
     /* Pi's listing: hidden skills left out, XML escaped */
-    prompt = pic_skills_prompt(&s);
+    prompt = pic_skills_prompt(&s, 0, NULL);
     assert(prompt);
     {
         static const char head[] =
@@ -176,6 +177,232 @@ static void test_load(void) {
     /* and one gone before loading is just not there */
     assert(pic_skills_load(&s, ws, 1, NULL) == 0 && !pic_skills_find(&s, "proj"));
     pic_skills_free(&s);
+}
+
+
+/* ---- the listing's budget, its ranking and its warning --------------------- */
+
+static char broot[512], bhome[600], bws[600];
+
+static char *words(size_t n) { /* about N characters of 4-letter words and spaces */
+    char *w = malloc(n + 6);
+    size_t i = 0;
+    assert(w);
+    while (i < n) {
+        memcpy(w + i, "word ", 5);
+        i += 5;
+    }
+    w[n] = '\0';
+    return w;
+}
+
+/* A new home holding skills big (a long description), u1..u5 (200 characters each) and
+ * hid (long, and hidden from the model); HOME and the user database follow. */
+static void budget_home(int with_big) {
+    char path[1000], desc[300], *w;
+    pic_userdb_close();
+    (void)snprintf(broot, sizeof broot, "%s/pic-budget-XXXXXX", getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    assert(mkdtemp(broot));
+    (void)snprintf(bhome, sizeof bhome, "%s/home", broot);
+    (void)snprintf(bws, sizeof bws, "%s/ws", broot);
+    assert(mkdir(bhome, 0700) == 0 && mkdir(bws, 0700) == 0);
+    dirs(bhome, ".pic");
+    dirs(bhome, ".pic/skills");
+    assert(setenv("HOME", bhome, 1) == 0);
+    for (int i = 1; i <= 5; i++) {
+        char name[64], body[600];
+        (void)snprintf(name, sizeof name, ".pic/skills/u%d", i);
+        dirs(bhome, name);
+        (void)snprintf(name, sizeof name, ".pic/skills/u%d/SKILL.md", i);
+        (void)snprintf(desc, sizeof desc, "u%d %0*d", i, 197, 0);
+        (void)snprintf(body, sizeof body, "---\ndescription: %s\n---\nbody %d\n", desc, i);
+        put(bhome, name, body);
+    }
+    if (with_big) {
+        dirs(bhome, ".pic/skills/big");
+        w = words(12000);
+        (void)snprintf(path, sizeof path, ".pic/skills/big/SKILL.md");
+        {
+            char *body = malloc(13000);
+            assert(body);
+            (void)snprintf(body, 13000, "---\ndescription: %s\n---\nbig body\n", w);
+            put(bhome, path, body);
+            free(body);
+        }
+        free(w);
+        dirs(bhome, ".pic/skills/hid");
+        w = words(12000);
+        {
+            char *body = malloc(13100);
+            assert(body);
+            (void)snprintf(body, 13100, "---\ndescription: %s\ndisable-model-invocation: true\n---\nhid body\n", w);
+            put(bhome, ".pic/skills/hid/SKILL.md", body);
+            free(body);
+        }
+        free(w);
+    }
+}
+
+/* The description of skill NAME in listing P, or NULL when it is shown by name only. */
+static const char *entry_of(const char *p, const char *name, int *has_desc) {
+    char key[64];
+    const char *e;
+    (void)snprintf(key, sizeof key, "<name>%s</name>\n    <", name);
+    e = strstr(p, key);
+    assert(e);
+    *has_desc = strncmp(e + strlen(key), "description>", 12) == 0;
+    return e;
+}
+
+static int named_only(const char *p, const char *name) {
+    int d;
+    (void)entry_of(p, name, &d);
+    return !d;
+}
+
+static size_t count_of(const char *p, const char *needle) {
+    size_t n = 0;
+    for (; (p = strstr(p, needle)); p += strlen(needle)) {
+        n++;
+    }
+    return n;
+}
+
+static void test_budget(void) {
+    static const char note[] =
+        "Some skills are shown by name only to save context: read the SKILL.md at its location, or run /skill:NAME, to load one.\n";
+    pic_skills s;
+    char *whole, *trimmed, *p, *w = NULL, want[600], *out, err[256], path[1000];
+    size_t full_len, trim_len, dl = strlen("    <description>") + 200 + strlen("</description>\n");
+    const char *e;
+    int d;
+
+    /* a fitting listing is untouched: the same bytes whatever the budget, no warning */
+    budget_home(1);
+    assert(unsetenv("PIC_SKILLS_NOW_MS") == 0);
+    assert(pic_skills_load(&s, bws, 0, NULL) == 0 && s.n == 7);
+    assert(pic_setting_set("skillBudget", "0") == 0);
+    whole = pic_skills_prompt(&s, 1000, &w);
+    assert(whole && !w);
+    full_len = strlen(whole);
+    assert(!strstr(whole, "<name>hid</name>") && !strstr(whole, "shown by name only") && !strstr(whole, "\xe2\x80\xa6"));
+    assert(pic_setting_set("skillBudget", NULL) == 0);
+    p = pic_skills_prompt(&s, 100000000, &w); /* 1% of the window x 4 is far above it */
+    assert(p && !w && strcmp(p, whole) == 0);
+    free(p);
+
+    /* the default is 1% of the window x 4 characters: 8000 for 200000 tokens (the listing is 14000+) */
+    p = pic_skills_prompt(&s, 200000, &w);
+    assert(p && w && strstr(w, "budget of 8000 characters"));
+    free(p);
+    free(w);
+    p = pic_skills_prompt(&s, 0, &w); /* a window not known is taken as 200000 */
+    assert(p && w && strstr(w, "budget of 8000 characters"));
+    free(p);
+    free(w);
+
+    /* the setting overrides it, an unusable value is ignored */
+    assert(pic_setting_set("skillBudget", "9000") == 0);
+    p = pic_skills_prompt(&s, 1000000, &w);
+    assert(p && w && strstr(w, "budget of 9000 characters") && strlen(p) <= 9000);
+    free(p);
+    free(w);
+    assert(pic_setting_set("skillBudget", "lots") == 0);
+    p = pic_skills_prompt(&s, 200000, &w);
+    assert(p && w && strstr(w, "budget of 8000 characters"));
+    free(p);
+    free(w);
+
+    /* first the long descriptions: cut at a word, with an ellipsis; the others and every skill stay */
+    assert(pic_setting_set("skillBudget", "9000") == 0);
+    trimmed = pic_skills_prompt(&s, 1, &w);
+    assert(trimmed && w && strlen(trimmed) <= 9000 && !strstr(trimmed, "shown by name only"));
+    trim_len = strlen(trimmed);
+    e = entry_of(trimmed, "big", &d);
+    assert(d);
+    {
+        const char *from = strstr(e, "<description>") + 13, *to = strstr(from, "</description>");
+        assert(to - from <= 1536 + 3 && memcmp(to - 3, "\xe2\x80\xa6", 3) == 0 && to[-4] == 'd'); /* "...word" then the ellipsis */
+        assert(memcmp(from, "word word ", 10) == 0);
+    }
+    assert(!named_only(trimmed, "u1") && !named_only(trimmed, "u5") && count_of(trimmed, "<skill>") == 6);
+    (void)snprintf(want, sizeof want,
+                   "the skill listing is over its budget of 9000 characters (skillBudget): 1 with a shortened description (big). "
+                   "Every skill still loads with /skill:NAME.");
+    assert(strcmp(w, want) == 0);
+    free(w);
+    w = NULL;
+
+    /* then the least used skills by name only: with no use, the last in the listing go first */
+    (void)snprintf(want, sizeof want, "%zu", trim_len + strlen(note) - 2 * dl);
+    assert(pic_setting_set("skillBudget", want) == 0);
+    p = pic_skills_prompt(&s, 1, &w);
+    assert(p && strlen(p) <= trim_len + strlen(note) - 2 * dl && strstr(p, note));
+    assert(named_only(p, "u5") && named_only(p, "u4") && !named_only(p, "u3") && !named_only(p, "u1") && !named_only(p, "big"));
+    assert(count_of(p, "<skill>") == 6);
+    (void)snprintf(want, sizeof want,
+                   "the skill listing is over its budget of %zu characters (skillBudget): 2 shown by name only (u4, u5); "
+                   "1 with a shortened description (big). Every skill still loads with /skill:NAME.",
+                   trim_len + strlen(note) - 2 * dl);
+    assert(w && strcmp(w, want) == 0);
+    free(p);
+    free(w);
+    w = NULL;
+
+    /* a skill loaded by /skill:NAME or by a read of its file moves up; hidden skills are never counted */
+    assert(pic_skills_expand(&s, "/skill:u5", &out, err, sizeof err) == 1);
+    free(out);
+    assert(pic_skills_expand(&s, "/skill:u5 again", &out, err, sizeof err) == 1);
+    free(out);
+    (void)snprintf(path, sizeof path, "%s/.pic/skills/u4/SKILL.md", bhome);
+    pic_skills_note_read(path);
+    (void)snprintf(path, sizeof path, "%s/.pic/skills/u4/notes.md", bhome); /* another file of a skill is not a use */
+    pic_skills_note_read(path);
+    (void)snprintf(path, sizeof path, "%s/elsewhere/SKILL.md", bhome); /* nor is a file outside the skills folder */
+    pic_skills_note_read(path);
+    (void)snprintf(want, sizeof want, "%zu", trim_len + strlen(note) - 2 * dl);
+    p = pic_skills_prompt(&s, 1, NULL);
+    assert(p && named_only(p, "u2") && named_only(p, "u3") && !named_only(p, "u4") && !named_only(p, "u5") &&
+           !named_only(p, "u1"));
+    free(p);
+
+    /* nothing is dropped: with no room at all every skill is listed by name and location */
+    assert(pic_setting_set("skillBudget", "10") == 0);
+    p = pic_skills_prompt(&s, 1, &w);
+    assert(p && count_of(p, "<skill>") == 6 && count_of(p, "<description>") == 0 && strstr(w, "6 shown by name only"));
+    free(p);
+    free(w);
+    free(whole);
+    free(trimmed);
+    pic_skills_free(&s);
+
+    /* the clock: use decays by half a week, to a floor of a tenth */
+    budget_home(0);
+    assert(pic_skills_load(&s, bws, 0, NULL) == 0 && s.n == 5);
+    assert(pic_setting_set("skillBudget", "0") == 0);
+    whole = pic_skills_prompt(&s, 1, NULL);
+    full_len = strlen(whole);
+    free(whole);
+    (void)snprintf(want, sizeof want, "%zu", full_len + strlen(note) - 4 * dl); /* room for one description */
+    assert(pic_setting_set("skillBudget", want) == 0);
+    assert(setenv("PIC_SKILLS_NOW_MS", "1000000000000", 1) == 0);
+    for (int i = 0; i < 3; i++) {
+        assert(pic_skills_expand(&s, "/skill:u1", &out, err, sizeof err) == 1);
+        free(out);
+    }
+    assert(setenv("PIC_SKILLS_NOW_MS", "1002592000000", 1) == 0); /* 30 days on: u1 is worth 3 x 0.1 */
+    assert(pic_skills_expand(&s, "/skill:u2", &out, err, sizeof err) == 1); /* and one use today is worth 1 */
+    free(out);
+    p = pic_skills_prompt(&s, 1, NULL);
+    assert(p && named_only(p, "u1") && !named_only(p, "u2") && named_only(p, "u3") && named_only(p, "u5"));
+    free(p);
+    assert(setenv("PIC_SKILLS_NOW_MS", "1000000000000", 1) == 0); /* before the decay: u1's 3 uses win */
+    p = pic_skills_prompt(&s, 1, NULL);
+    assert(p && !named_only(p, "u1") && named_only(p, "u2"));
+    free(p);
+    assert(unsetenv("PIC_SKILLS_NOW_MS") == 0);
+    pic_skills_free(&s);
+    pic_userdb_close();
 }
 
 static int remove_one(const char *path, const struct stat *st, int flag, struct FTW *ftw) {
@@ -266,7 +493,9 @@ int main(void) {
     test_ignore();
     test_fossil_glob();
     test_load();
+    test_budget();
     assert(nftw(root, remove_one, 16, FTW_DEPTH | FTW_PHYS) == 0); /* symlinks removed, not followed */
-    puts("PASS: skills: discovery, symlinks, validation, prompt listing, /skill:name expansion");
+    assert(nftw(broot, remove_one, 16, FTW_DEPTH | FTW_PHYS) == 0);
+    puts("PASS: skills: discovery, symlinks, validation, prompt listing, its budget and ranking, /skill:name expansion");
     return 0;
 }

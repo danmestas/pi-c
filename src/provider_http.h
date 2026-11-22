@@ -3,8 +3,9 @@
  * before any byte of a successful stream (connection failures, 429, 5xx, 529,
  * honouring Retry-After); a stream that breaks after it began fails this
  * generation as retryable, and the loop journals the attempt and asks again.
- * Any other status fails for good. The key lives in memory for the request
- * only and is wiped after it. */
+ * Any other status fails for good, but for one 401 when the request sent a
+ * stored subscription's token: it is refreshed and the request sent again.
+ * The key lives in memory for the request only and is wiped after it. */
 #ifndef PIC_PROVIDER_HTTP_H
 #define PIC_PROVIDER_HTTP_H
 

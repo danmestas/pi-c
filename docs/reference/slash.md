@@ -13,6 +13,7 @@ Typed in the terminal interface's editor. `/` opens the command menu: Tab comple
 | `/resume` | [ID] | resume another conversation |
 | `/name` | NAME | name this conversation |
 | `/session` | | show this conversation's info and stats |
+| `/rewind` | | go back to an earlier message: restore the conversation, the files, or both (Esc Esc) |
 | `/fork` | [ENTRY] | pick an earlier message to branch from (or give an ENTRY, see `pic log`) |
 | `/clone` | | duplicate this conversation at its current point |
 | `/compact` | [FOCUS] | summarize the history before the next message |
@@ -24,8 +25,8 @@ Typed in the terminal interface's editor. `/` opens the command menu: Tab comple
 | `/trust` | [yes or no] | save the workspace trust decision |
 | `/changelog` | | show what changed |
 | `/bug` | TEXT | record a bug report (kept locally, sent nowhere) |
-| `/login` | [PROVIDER] | store a provider's API key, sealed (default: the model's provider) |
-| `/logout` | [PROVIDER] | remove a stored API key |
+| `/login` | [PROVIDER] | sign in with a subscription or store an API key, sealed (default: the model's provider) |
+| `/logout` | [PROVIDER] | remove a stored sign-in or API key |
 | `/hotkeys` | | show keyboard shortcuts |
 | `/help` | [TOPIC] | the keyboard shortcuts and this list, or a topic of the manual (`pic help` lists them) |
 | `/quit` | | quit pic |

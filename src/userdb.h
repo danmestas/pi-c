@@ -50,6 +50,11 @@ int pic_setting_set_json(const char *key, const char *path, const char *json);
 /* Calls fn for each setting, by key. */
 int pic_settings_each(int (*fn)(void *ctx, const char *key, const char *value), void *ctx);
 
+/* This installation's id: a random UUID (lowercase, 36 characters) made
+ * the first time it is asked for and kept in picu_meta. Sign-in flows that
+ * name the installation use it. 0, or -1. */
+int pic_install_id(char out[37]);
+
 /* Records that WORKSPACE uses the journal at JOURNAL (now). */
 int pic_workspace_touch(const char *workspace, const char *journal);
 

@@ -1,5 +1,6 @@
 /* pic command line: ask for work, run it durably, inspect the journal. */
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdint.h>
@@ -18,11 +19,13 @@
 #include "hooks.h"
 #include "input.h"
 #include "net.h"
+#include "oauth.h"
 #include "catalog.h"
 #include "userdb.h"
 #include "pic.h"
 #include "procs.h"
 #include "prompts.h"
+#include "rewind.h"
 #include "rpc.h"
 #include "skills.h"
 #include "platform.h"
@@ -68,6 +71,8 @@ static struct {
     long max_requests, lapse_seconds, lapse_floor;
     int lapse;
 } bench = {NULL, 0, -1, PIC_LAPSE_FLOOR, 1};
+
+static int valid_session_id(const char *id);
 
 /* Opens the journal with the hooks and the context policy attached. */
 static int open_store(pic_store *s, const char *db) {
@@ -352,6 +357,7 @@ static void print_usage(FILE *out) {
           "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
           "  pic models [--all] | models --default NAME | scoped-models --set PATTERN...\n"
+          "  pic auth login PROVIDER [--api-key] [--no-browser] | auth logout PROVIDER | auth status\n"
           "  pic login PROVIDER | logout PROVIDER | keys\n"
           "  pic settings [KEY [VALUE] | --unset KEY] | trust [yes | no]\n"
           "  pic prompts | skills | hooks | ps [--all] | usage --by-trial|--lapse | prune | bug TEXT\n"
@@ -535,20 +541,48 @@ static int load_skills(pic_skills *s, const char *workspace, FILE *warn) {
     return pic_skills_load(s, workspace, pic_trust_get(realpath(workspace, real) ? real : workspace) == 1, warn);
 }
 
-/* pic login PROVIDER: the key from the terminal with echo off, or from
- * stdin when it is not a terminal, sealed into the credential store (asking
- * for the store's passphrase, or a new one the first time). Pi's
- * `pi auth login PROVIDER --api-key`, without OAuth. */
-static int login_command(const char *provider) {
-    char key[2 * PIC_CRED_KEY_CAP], err[256], name[128];
-    pic_model m;
-    long n;
-    int rc;
+/* On stderr, once, what the skill listing's budget cuts for a model with WINDOW
+ * tokens of context: nothing when it all fits. The terminal's children are
+ * silent (the terminal shows it itself, as a notice). */
+static void skills_budget_warning(const char *workspace, long window) {
+    static int done;
+    pic_skills skills;
+    char *listing, *warning = NULL;
+    if (done || main_commands) {
+        return;
+    }
+    done = 1;
+    if (load_skills(&skills, workspace, NULL) == 0) {
+        listing = pic_skills_prompt(&skills, window, &warning);
+        if (warning) {
+            fprintf(stderr, "pic: %s\n", warning);
+        }
+        free(listing);
+        free(warning);
+        pic_skills_free(&skills);
+    }
+}
+
+/* PROVIDER resolved as a provider pic knows into m: 0, or 1 with the error printed. */
+static int known_provider(const char *provider, pic_model *m) {
+    char err[256], name[128];
     (void)snprintf(name, sizeof name, "%s/x", provider);
-    if (pic_model_resolve(name, &m, err, sizeof err) != 0 || strcmp(m.provider, provider) != 0) {
+    if (pic_model_resolve(name, m, err, sizeof err) != 0 || strcmp(m->provider, provider) != 0) {
         fprintf(stderr, "pic: unknown provider %s (pic models --all lists them)\n", provider);
         return 1;
     }
+    return 0;
+}
+
+/* The key from the terminal with echo off, or from stdin when it is not a
+ * terminal, sealed into the credential store (asking for the store's
+ * passphrase, or a new one the first time). Pi's `pi auth login PROVIDER
+ * --api-key`. */
+static int key_login(const char *provider, const pic_model *mp) {
+    char key[2 * PIC_CRED_KEY_CAP], err[256];
+    pic_model m = *mp;
+    long n;
+    int rc;
     if (isatty(STDIN_FILENO)) {
         char prompt[160];
         (void)snprintf(prompt, sizeof prompt, "API key for %s: ", provider);
@@ -596,11 +630,166 @@ static int login_command(const char *provider) {
     return 0;
 }
 
-static int print_key(void *ctx, const char *name, long long created_ms, long long used_ms) {
+/* SIGTERM and SIGINT for the terminal interface's sign-in child: the wait
+ * gives up, the callback listener is closed and the child exits. */
+static void on_cancel(int sig) {
+    (void)sig;
+    pic_interrupted = 1;
+}
+
+/* PROVIDER's subscription sign-in on this terminal (FLAGS: PIC_CRED_NO_BROWSER),
+ * or through pipes for the terminal interface (PIC_CRED_PIPE). */
+static int sign_in(const char *provider, const pic_model *m, int flags) {
+    char err[512];
+    if (flags & PIC_CRED_PIPE) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = on_cancel; /* no SA_RESTART: blocked waits return */
+        sigemptyset(&sa.sa_mask);
+        (void)sigaction(SIGTERM, &sa, NULL);
+        (void)sigaction(SIGINT, &sa, NULL);
+    } else if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+        fprintf(stderr, "pic: signing in to %s needs a terminal (pic auth login %s --api-key reads a key from stdin)\n",
+                provider, provider);
+        return 1;
+    }
+    if (pic_cred_oauth_login(provider, flags, err, sizeof err) != 0) {
+        fprintf(stderr, "pic: %s\n", err);
+        return 1;
+    }
+    printf("Signed in to %s (%s). The sign-in is sealed in ~/.pic/pic.sqlite.\n", provider, pic_cred_oauth_label(provider));
+    if (m->key_env[0] && getenv(m->key_env) && *getenv(m->key_env)) {
+        printf("%s is set in this environment and takes precedence over the sign-in.\n", m->key_env);
+    }
+    return 0;
+}
+
+/* pic login PROVIDER: on a terminal, a provider with a subscription sign-in
+ * offers it beside an API key; otherwise the key. */
+static int login_command(const char *provider) {
+    pic_model m;
+    const char *label;
+    if (known_provider(provider, &m) != 0) {
+        return 1;
+    }
+    label = pic_cred_oauth_label(provider);
+    if (label && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
+        char answer[16], err[128];
+        printf("How do you want to log in to %s?\n  1. %s\n  2. Paste an API key\n", provider, label);
+        for (;;) {
+            long n;
+            printf("Select 1-2: ");
+            (void)fflush(stdout);
+            if (!fgets(answer, sizeof answer, stdin)) {
+                return 1;
+            }
+            n = strtol(answer, NULL, 10);
+            if (n == 1) {
+                return sign_in(provider, &m, 0);
+            }
+            if (n == 2) {
+                return key_login(provider, &m);
+            }
+            (void)snprintf(err, sizeof err, "Enter 1 or 2.");
+            puts(err);
+        }
+    }
+    return key_login(provider, &m);
+}
+
+/* pic auth login PROVIDER [--api-key] [--no-browser], as Pi's: account
+ * sign-in unless --api-key asks for a key; a provider without one takes a key. */
+static int auth_login(int argc, char **argv) {
+    const char *provider = NULL;
+    int api_key = 0, flags = 0;
+    pic_model m;
+    for (int k = 0; k < argc; k++) {
+        if (strcmp(argv[k], "--api-key") == 0) {
+            api_key = 1;
+        } else if (strcmp(argv[k], "--no-browser") == 0) {
+            flags |= PIC_CRED_NO_BROWSER;
+        } else if (strcmp(argv[k], "--pipe") == 0) {
+            flags |= PIC_CRED_PIPE;
+        } else if (argv[k][0] == '-' || provider) {
+            provider = NULL;
+            break;
+        } else {
+            provider = argv[k];
+        }
+    }
+    if (!provider) {
+        fputs("usage: pic auth login PROVIDER [--api-key] [--no-browser]\n", stderr);
+        return 2;
+    }
+    if (api_key && (flags & PIC_CRED_NO_BROWSER)) {
+        fputs("pic: --no-browser only applies to signing in; leave it out with --api-key\n", stderr);
+        return 2;
+    }
+    if (known_provider(provider, &m) != 0) {
+        return 1;
+    }
+    if (flags & PIC_CRED_PIPE && (api_key || !pic_cred_oauth_label(provider))) {
+        fprintf(stderr, "pic: %s has no subscription sign-in\n", provider);
+        return 1;
+    }
+    if (api_key || !pic_cred_oauth_label(provider)) {
+        return key_login(provider, &m);
+    }
+    return sign_in(provider, &m, flags);
+}
+
+static int logout_command(const char *provider) {
+    pic_cred_source was = pic_cred_source_of(provider, NULL, NULL);
+    int rc = pic_cred_logout(provider);
+    if (rc < 0) {
+        fputs("pic: cannot write ~/.pic/pic.sqlite\n", stderr);
+        return 1;
+    }
+    printf(!rc ? "No stored credentials for %s. Environment variables and models.json config are unchanged.\n"
+           : was == PIC_CRED_STORED_OAUTH
+               ? "Removed the sign-in for %s. Environment variables and models.json config are unchanged.\n"
+               : "Removed the stored API key for %s. Environment variables and models.json config are unchanged.\n",
+           provider);
+    return 0;
+}
+
+static int print_status(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
+    char added[32], used[32], how[96];
+    time_t t = (time_t)(created_ms / 1000);
+    struct tm tm;
+    const char *label = pic_cred_oauth_label(name);
+    int *n = ctx;
+    (void)strftime(added, sizeof added, "%Y-%m-%d %H:%M", localtime_r(&t, &tm));
+    t = (time_t)(used_ms / 1000);
+    if (used_ms) {
+        (void)strftime(used, sizeof used, "%Y-%m-%d %H:%M", localtime_r(&t, &tm));
+    }
+    (void)snprintf(how, sizeof how, "%s", strcmp(kind, "oauth") != 0 ? "API key" : label ? label : "subscription sign-in");
+    printf("%-20s %-24s added %s  %s%s\n", name, how, added, used_ms ? "last used " : "never used", used_ms ? used : "");
+    (*n)++;
+    return 0;
+}
+
+/* pic auth status: each stored credential, how it signs in, and when it was
+ * stored and last used; no value is read. */
+static int auth_status(void) {
+    int n = 0;
+    if (pic_cred_each(print_status, &n) != 0) {
+        fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
+        return 1;
+    }
+    if (n == 0) {
+        puts("No stored credentials (pic auth login PROVIDER signs in or stores a key).");
+    }
+    return 0;
+}
+
+static int print_key(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
     char added[32], used[32];
     time_t t = (time_t)(created_ms / 1000);
     struct tm tm;
     int *n = ctx;
+    (void)kind;
     (void)strftime(added, sizeof added, "%Y-%m-%d %H:%M", localtime_r(&t, &tm));
     t = (time_t)(used_ms / 1000);
     if (used_ms) {
@@ -618,15 +807,16 @@ static int user_command(int argc, char **argv, const char *workspace) {
         return login_command(argv[1]);
     }
     if (strcmp(argv[0], "logout") == 0 && argc == 2) {
-        int rc = pic_cred_logout(argv[1]);
-        if (rc < 0) {
-            fputs("pic: cannot write ~/.pic/pic.sqlite\n", stderr);
-            return 1;
-        }
-        printf(rc ? "Removed the stored API key for %s. Environment variables and models.json config are unchanged.\n"
-                  : "No stored credentials for %s. Environment variables and models.json config are unchanged.\n",
-               argv[1]);
-        return 0;
+        return logout_command(argv[1]);
+    }
+    if (strcmp(argv[0], "auth") == 0 && argc >= 2 && strcmp(argv[1], "login") == 0) {
+        return auth_login(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[0], "auth") == 0 && argc == 3 && strcmp(argv[1], "logout") == 0) {
+        return logout_command(argv[2]);
+    }
+    if (strcmp(argv[0], "auth") == 0 && argc == 2 && strcmp(argv[1], "status") == 0) {
+        return auth_status();
     }
     if (strcmp(argv[0], "keys") == 0 && argc == 1) {
         int n = 0;
@@ -1009,6 +1199,7 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     if (context_window >= 0) {
         provider.context_window = context_window;
     }
+    skills_budget_warning(workspace, provider.context_window);
     catch_interrupt();
     rc = run_with_commands(s, workspace, &provider, exec_seconds);
     provider.free(&provider);
@@ -1091,6 +1282,51 @@ static int rpc_level(const char *model, char *out, size_t cap, char *err, size_t
 
 /* ask [-c | --session ID] [--image PATH]... TEXT: each image read through
  * the input reader and sniffed as Pi's read does. 2 for a usage error. */
+/* pic rewind [ID] --to ENTRY [--files | --conversation] [--force-partial] [--json],
+ * pic rewind [ID] --undo [--force-partial] [--json], pic rewind [ID] --list.
+ * 0; 3 when files were refused and nothing was done; 2 for a usage error; -1. */
+static int rewind_command(pic_store *s, const char *workspace, int argc, char **argv) {
+    const char *session = "latest";
+    char real[PATH_MAX];
+    long long to = 0;
+    int mode = PIC_REWIND_BOTH, force = 0, json = 0, list = 0, undo = 0, rc;
+    pic_rewind_report r;
+    for (int j = 0; j < argc; j++) {
+        if (strcmp(argv[j], "--to") == 0 && j + 1 < argc) {
+            to = strtoll(argv[++j], NULL, 10);
+        } else if (strcmp(argv[j], "--files") == 0 && mode == PIC_REWIND_BOTH) {
+            mode = PIC_REWIND_FILES;
+        } else if (strcmp(argv[j], "--conversation") == 0 && mode == PIC_REWIND_BOTH) {
+            mode = PIC_REWIND_CONVERSATION;
+        } else if (strcmp(argv[j], "--force-partial") == 0) {
+            force = 1;
+        } else if (strcmp(argv[j], "--json") == 0) {
+            json = 1;
+        } else if (strcmp(argv[j], "--list") == 0) {
+            list = 1;
+        } else if (strcmp(argv[j], "--undo") == 0) {
+            undo = 1;
+        } else if (j == 0 && argv[j][0] != '-') {
+            session = argv[j];
+        } else {
+            return 2;
+        }
+    }
+    if (list + undo + (to > 0) != 1 || (undo && mode != PIC_REWIND_BOTH)) {
+        return 2;
+    }
+    if (list) {
+        return pic_rewind_points(s, session, stdout);
+    }
+    rc = undo ? pic_rewind_undo(s, session, force, &r) : pic_rewind(s, session, to, mode, force, &r);
+    if (rc == 0) {
+        pic_rewind_print(&r, realpath(workspace, real) ? real : workspace, json, stdout);
+        rc = r.applied ? 0 : 3;
+    }
+    pic_rewind_report_free(&r);
+    return rc;
+}
+
 static int ask_command(pic_store *s, const char *workspace, const char *model, int exec_seconds, int argc, char **argv) {
     const char *session = NULL;
     pic_image *images = NULL;
@@ -1106,6 +1342,8 @@ static int ask_command(pic_store *s, const char *workspace, const char *model, i
             session = "latest";
         } else if (strcmp(argv[i], "--session") == 0 && !session && i + 2 < argc) {
             session = argv[++i];
+        } else if (strcmp(argv[i], "--session-id") == 0 && !session && i + 2 < argc && valid_session_id(argv[i + 1])) {
+            ask_new_id = argv[++i]; /* the terminal's first request under --session-id */
         } else if (strcmp(argv[i], "--image") == 0 && i + 2 < argc) {
             const char *path = argv[++i];
             size_t len = 0;
@@ -1657,9 +1895,80 @@ static int tool_switch(const char *a) {
                                                                              : 0;
 }
 
+/* -r, --resume and --no-session take no value. */
+static int session_switch(const char *a) {
+    return strcmp(a, "-r") == 0 || strcmp(a, "--resume") == 0 || strcmp(a, "--no-session") == 0;
+}
+
+/* Pi's assertValidSessionId: alphanumeric ends, alphanumerics . _ - between. */
+static int valid_session_id(const char *id) {
+    size_t n = strlen(id);
+    if (n == 0 || n > 63 || !isalnum((unsigned char)id[0]) || !isalnum((unsigned char)id[n - 1])) {
+        return 0;
+    }
+    for (size_t k = 0; k < n; k++) {
+        if (!isalnum((unsigned char)id[k]) && id[k] != '.' && id[k] != '_' && id[k] != '-') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Whether a conversation has exactly this id (a prefix does not count). */
+static int session_id_exists(pic_store *s, const char *id) {
+    sqlite3_stmt *q = NULL;
+    int found = 0;
+    if (sqlite3_prepare_v2(s->db, "SELECT 1 FROM pic_session WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+        found = sqlite3_step(q) == SQLITE_ROW;
+    }
+    sqlite3_finalize(q);
+    return found;
+}
+
+/* --no-session: the journal is a directory of its own under the temporary
+ * directory, removed at exit. Its name marks it, so the workspace's record of
+ * its journal (picu_workspace) is left alone. */
+#define NOSESSION_MARK "/pic-nosession."
+static char nosession_dir[PATH_MAX];
+
+static void remove_tree(const char *path) {
+    DIR *d = opendir(path);
+    struct dirent *e;
+    char child[PATH_MAX + 300];
+    while (d && (e = readdir(d))) {
+        if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0) {
+            (void)snprintf(child, sizeof child, "%s/%s", path, e->d_name);
+            if (unlink(child) != 0) { /* a directory: the journal's lease files live in one */
+                remove_tree(child);
+            }
+        }
+    }
+    if (d) {
+        (void)closedir(d);
+    }
+    (void)rmdir(path);
+}
+
+static void nosession_cleanup(void) { remove_tree(nosession_dir); }
+
+static int nosession_db(char *out, size_t cap) {
+    const char *tmp = getenv("TMPDIR");
+    if (snprintf(nosession_dir, sizeof nosession_dir, "%s" NOSESSION_MARK "XXXXXX", tmp && *tmp ? tmp : "/tmp") >=
+            (int)sizeof nosession_dir ||
+        !mkdtemp(nosession_dir) || snprintf(out, cap, "%s/journal.sqlite", nosession_dir) >= (int)cap) {
+        return -1;
+    }
+    (void)atexit(nosession_cleanup);
+    return 0;
+}
+
 static int tool_option(const char *a) {
     return strcmp(a, "--tools") == 0 || strcmp(a, "-t") == 0 ? 1 : strcmp(a, "--exclude-tools") == 0 || strcmp(a, "-xt") == 0 ? 2 : 0;
 }
+
+/* The RPC commands components answer. */
+static const pic_rpc_command *const rpc_commands[] = {&pic_rewind_rpc};
 
 int main(int argc, char **argv) {
     const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL, *theme = NULL;
@@ -1670,7 +1979,8 @@ int main(int argc, char **argv) {
     struct stat st;
     pic_store s;
     int i = 1, rc = 0, dashdash = 0, rpc_mode = 0;
-    const char *rpc_session = NULL;
+    const char *rpc_session = NULL, *session_id = NULL, *mode = NULL;
+    int resume_pick = 0, no_session = 0;
     const char *system_replace = NULL, *system_append[PIC_SYSTEM_APPEND_MAX];
     size_t system_nappend = 0;
     char *print_argv[] = {"ask", NULL};
@@ -1684,6 +1994,7 @@ int main(int argc, char **argv) {
         (void)unsetenv("PIC_HOOK_OWNER");
     }
     pic_cred_adopt(); /* the master key a parent pic handed over, before anything can spawn */
+    pic_cred_oauth_register(pic_oauth_ops()); /* the subscription sign-ins (oauth_*.c) */
     if (argc > 1 && strcmp(argv[1], "help") == 0) { /* the manual, compiled in */
         return pic_help_command(argc - 2, argv + 2);
     }
@@ -1707,10 +2018,10 @@ int main(int argc, char **argv) {
         }
         i++;
     }
-    while (i < argc && (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "-c") == 0 || strncmp(argv[i], "--", 2) == 0 || tool_option(argv[i]) || tool_switch(argv[i])) &&
+    while (i < argc && (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "-c") == 0 || strncmp(argv[i], "--", 2) == 0 || tool_option(argv[i]) || tool_switch(argv[i]) || session_switch(argv[i])) &&
            (i + 1 < argc || strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--print") == 0 || strcmp(argv[i], "-c") == 0 ||
             strcmp(argv[i], "--continue") == 0 || strcmp(argv[i], "--") == 0 ||
-            tool_switch(argv[i]))) {
+            tool_switch(argv[i]) || session_switch(argv[i]))) {
         if (strcmp(argv[i], "--") == 0) { /* what follows is messages and files, whatever it looks like */
             i++;
             dashdash = 1;
@@ -1719,6 +2030,15 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--continue") == 0) { /* Pi: the latest session */
             if (!rpc_session) {
                 rpc_session = "latest";
+            }
+            i++;
+            continue;
+        }
+        if (session_switch(argv[i])) {
+            if (argv[i][1] == 'r' || argv[i][2] == 'r') { /* -r, --resume */
+                resume_pick = 1;
+            } else {
+                no_session = 1;
             }
             i++;
             continue;
@@ -1793,13 +2113,15 @@ int main(int argc, char **argv) {
             }
             system_append[system_nappend++] = argv[i + 1];
         } else if (strcmp(argv[i], "--mode") == 0) {
-            if (strcmp(argv[i + 1], "rpc") != 0) {
-                fprintf(stderr, "pic: unknown mode %s (rpc is the only one; text is the default)\n", argv[i + 1]);
+            if (strcmp(argv[i + 1], "rpc") != 0 && strcmp(argv[i + 1], "json") != 0 && strcmp(argv[i + 1], "text") != 0) {
+                fprintf(stderr, "pic: Invalid mode \"%s\". Valid values: text, json, rpc\n", argv[i + 1]);
                 return 2;
             }
-            rpc_mode = 1;
+            mode = argv[i + 1]; /* the last one wins, as in Pi */
         } else if (strcmp(argv[i], "--session") == 0) {
             rpc_session = argv[i + 1];
+        } else if (strcmp(argv[i], "--session-id") == 0) {
+            session_id = argv[i + 1];
         } else if (strcmp(argv[i], "--tui-mode") == 0) {
             if (strcmp(argv[i + 1], "regular") != 0 && strcmp(argv[i + 1], "fullscreen") != 0) {
                 fprintf(stderr, "pic: Invalid TUI mode \"%s\". Valid values: regular, fullscreen\n", argv[i + 1]);
@@ -1820,6 +2142,32 @@ int main(int argc, char **argv) {
             return usage();
         }
         i += 2;
+    }
+    if (mode && strcmp(mode, "rpc") == 0) {
+        rpc_mode = 1;
+    } else if (mode && strcmp(mode, "json") == 0) { /* Pi: print mode with JSON events, -p or not */
+        print_mode = 1;
+        json_events = 1;
+    }
+    if (session_id) { /* Pi's validateSessionIdFlags */
+        const char *with = resume_pick ? "--resume" : rpc_session ? (strcmp(rpc_session, "latest") == 0 ? "--continue" : "--session") : NULL;
+        if (with) {
+            fprintf(stderr, "pic: --session-id cannot be combined with %s\n", with);
+            return 2;
+        }
+        if (!valid_session_id(session_id)) {
+            fputs("pic: Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and "
+                  "end with an alphanumeric character\n", stderr);
+            return 2;
+        }
+    }
+    if (no_session) { /* Pi: --no-session wins; there is nothing to continue or pick from */
+        rpc_session = NULL;
+        resume_pick = 0;
+    }
+    if (resume_pick && (print_mode || rpc_mode)) {
+        fputs("pic: --resume picks a conversation in the terminal interface; with -p use -c or --session ID\n", stderr);
+        return 2;
     }
     /* A leftover option (an unknown one, or one missing its value) is an error
      * before anything is opened: a typo must not create a journal here. */
@@ -1852,14 +2200,16 @@ int main(int argc, char **argv) {
             return usage();
         }
         json_events = 1;
-    } else if (rpc_session) {
-        fputs("pic: --session and -c before a command are for -p and --mode rpc (ask --session ID continues one)\n", stderr);
+    } else if ((rpc_session || resume_pick || session_id) && i < argc) {
+        fputs("pic: --session, -c, -r and --session-id before a command are for the terminal, -p and --mode rpc "
+              "(ask --session ID continues one)\n", stderr);
         return usage();
     } else if (i < argc && argv[i][0] == '-') {
         fprintf(stderr, "pic: unknown option %s\n", argv[i]);
         return usage();
     }
     pic_system_prompt_args(system_replace, system_append, system_nappend);
+    pic_tool_read_observer(pic_skills_note_read); /* a read of a skill's file counts as a use */
     if (bench_options() != 0) {
         return 2;
     }
@@ -1973,8 +2323,16 @@ int main(int argc, char **argv) {
     }
     if (i < argc && (strcmp(argv[i], "trust") == 0 || strcmp(argv[i], "scoped-models") == 0 || strcmp(argv[i], "bug") == 0 ||
                        strcmp(argv[i], "prompts") == 0 || strcmp(argv[i], "skills") == 0 || strcmp(argv[i], "login") == 0 ||
-                       strcmp(argv[i], "logout") == 0 || strcmp(argv[i], "keys") == 0)) {
+                       strcmp(argv[i], "logout") == 0 || strcmp(argv[i], "keys") == 0 || strcmp(argv[i], "auth") == 0)) {
         return user_command(argc - i, argv + i, workspace);
+    }
+    if (no_session) {
+        if (nosession_db(db_path, sizeof db_path) != 0) {
+            fputs("pic: cannot make a temporary journal for --no-session\n", stderr);
+            return 1;
+        }
+        db = db_path;
+        (void)setenv("PIC_PI_EXPORT", "0", 1); /* nothing of it reaches ctx either */
     }
     if (!db) {
         if (default_db(workspace, db_path, sizeof db_path) != 0) {
@@ -2005,6 +2363,8 @@ int main(int argc, char **argv) {
         h.level = rpc_level;
         h.expand = expand_template;
         h.end = end_conversations;
+        h.commands = rpc_commands;
+        h.ncommands = sizeof rpc_commands / sizeof rpc_commands[0];
         rc = pic_rpc_main(&h, model, rpc_session);
         pic_hooks_free(hooks);
         return rc;
@@ -2012,13 +2372,28 @@ int main(int argc, char **argv) {
     if (i >= argc || (strcmp(argv[i], "tui") == 0 && argc - i <= 3)) {
         char self[PATH_MAX];
         pic_tui_options t;
-        const char *resume = NULL;
+        const char *resume = NULL, *new_id = NULL;
         if (i < argc && argc - i == 2 && strcmp(argv[i + 1], "-c") == 0) {
             resume = "latest";
         } else if (i < argc && argc - i == 3 && strcmp(argv[i + 1], "--session") == 0) {
             resume = argv[i + 2];
         } else if (i < argc && argc - i != 1) {
             return usage();
+        } else if (i >= argc && rpc_session) { /* pic -c, pic --session ID */
+            resume = rpc_session;
+        }
+        if (session_id) { /* Pi: that conversation, else a new one that takes the id */
+            pic_store probe;
+            int exists = 0;
+            if (open_store(&probe, db) == 0) {
+                exists = session_id_exists(&probe, session_id);
+            }
+            pic_close(&probe);
+            if (exists) {
+                resume = session_id;
+            } else {
+                new_id = session_id;
+            }
         }
         self_path(argv[0], self, sizeof self);
         t.self = self;
@@ -2029,6 +2404,8 @@ int main(int argc, char **argv) {
         t.exec_seconds = exec_seconds;
         t.context_window = context_window;
         t.resume = resume;
+        t.new_id = new_id;
+        t.pick = resume_pick;
         t.tui_mode = tui_mode;
         t.theme = theme;
         t.system_replace = system_replace;
@@ -2057,10 +2434,20 @@ int main(int argc, char **argv) {
     {
         char real[PATH_MAX];
         const char *ws = realpath(workspace, real) ? real : workspace;
-        (void)pic_workspace_touch(ws, db);
+        if (!strstr(db, NOSESSION_MARK)) {
+            (void)pic_workspace_touch(ws, db);
+        }
         pic_proc_scope(ws, NULL);
     }
     if (print_mode) {
+        if (session_id && !rpc_session) { /* Pi: the conversation with this id, else a new one under it */
+            if (session_id_exists(&s, session_id)) {
+                rpc_session = session_id;
+            } else {
+                fprintf(stderr, "pic: no conversation with id '%s'; creating a new one with that id\n", session_id);
+                ask_new_id = session_id;
+            }
+        }
         rc = print_command(&s, workspace, model, exec_seconds, rpc_session);
         if (rc == 125) { /* the message is out already */
             pic_close(&s);
@@ -2168,7 +2555,7 @@ int main(int argc, char **argv) {
             long counted = 0;
             if (pic_begin(&s) != 0) {
                 rc = -1;
-            } else if (pic_sync_session(&s, workspace, made_by.last) != 0 || pic_commit(&s) != 0) {
+            } else if (pic_sync_session(&s, workspace, 0, made_by.last) != 0 || pic_commit(&s) != 0) {
                 pic_rollback(&s);
                 rc = -1;
             } else if (model_provider(&provider, model, claude_url, workspace, s.err, sizeof s.err) != 0) {
@@ -2262,6 +2649,12 @@ int main(int argc, char **argv) {
         rc = pic_fork(&s, argv[i + 1], argc - i == 4 ? strtoll(argv[i + 3], NULL, 10) : 0, made, sizeof made);
         if (rc == 0) {
             puts(made);
+        }
+    } else if (strcmp(argv[i], "rewind") == 0) {
+        rc = rewind_command(&s, workspace, argc - i - 1, argv + i + 1);
+        if (rc == 2 || rc == 3) {
+            pic_close(&s);
+            return rc == 2 ? usage() : 3;
         }
     } else if (strcmp(argv[i], "bash") == 0) {
         int status = 0;

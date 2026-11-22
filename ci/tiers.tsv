@@ -22,6 +22,7 @@ src/events.c	core	-	pi	the JSON event protocol
 src/events.h	core	-	pi	event protocol interface
 src/export_html.c	bundled	-	taste	HTML view of a conversation; a converter over a read view
 src/export_pi.c	bundled	-	pi	Pi session lines; hooks and ctx read them, so it may become core
+src/filelog.c	core	-	durability	file history: pre- and post-images of write and edit, journaled restores finished after a crash
 src/gemini.c	bundled	provider	vendor	Gemini request shape and stream decoding
 src/gemini.h	bundled	provider	vendor	Gemini adapter interface
 src/help.c	bundled	-	taste	pic help over the compiled-in manual
@@ -45,6 +46,10 @@ src/models.c	bundled	-	vendor	model registry, compat switches, thinking levels, 
 src/models.h	bundled	-	vendor	model registry interface
 src/net.c	core	-	os	TLS transport
 src/net.h	core	-	os	transport interface
+src/oauth.c	bundled	credential	os	subscription sign-in machinery: PKCE, the loopback redirect, the device-code poll, token requests; registered by the root
+src/oauth.h	bundled	credential	os	sign-in flow interface and the shared helpers
+src/oauth_openai.c	bundled	credential	vendor	OpenAI's Sign in with ChatGPT: endpoints, scopes, the token contract
+src/oauth_openrouter.c	bundled	credential	vendor	OpenRouter's PKCE sign-in, which hands back an API key
 src/openai_chat.c	bundled	provider	vendor	OpenAI-compatible chat request shape and stream decoding
 src/openai_chat.h	bundled	provider	vendor	chat adapter interface
 src/openai_responses.c	bundled	provider	vendor	OpenAI responses request shape and stream decoding
@@ -65,6 +70,8 @@ src/provider_http.c	core	provider	durability	shared POST, retries before first b
 src/provider_http.h	core	provider	durability	provider seam interface
 src/provider_responses.c	bundled	provider	vendor	binds the responses adapter to the provider seam
 src/prune.c	core	-	durability	retention of stored images and entries
+src/rewind.c	bundled	rpc-command	taste	rewind: which files go back to what, refusals, the conversation fork; over the file history
+src/rewind.h	bundled	rpc-command	taste	rewind interface
 src/rpc.c	core	-	pi	the RPC server; still answers model, skill and template commands directly
 src/rpc.h	core	-	pi	RPC server interface
 src/search.c	bundled	-	pi	the grep, find and ls tools

@@ -98,9 +98,10 @@ static void test_kdf(void) {
     puts("ok PBKDF2-HMAC-SHA256 matches RFC 7914");
 }
 
-static int list_names(void *ctx, const char *name, long long created_ms, long long used_ms) {
+static int list_names(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
     char *buf = ctx;
     (void)used_ms;
+    assert(strcmp(kind, "api_key") == 0);
     assert(created_ms > 0);
     strcat(buf, name);
     strcat(buf, ",");

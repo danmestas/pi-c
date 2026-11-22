@@ -624,10 +624,19 @@ static void rebuild(int truecolor)
     cur_valid = 1;
 }
 
+static int answered_light = -1; /* tui_terminal_light_set */
+
+void tui_terminal_light_set(int light)
+{
+    answered_light = light < 0 ? -1 : light != 0;
+}
+
 int tui_terminal_light(const char *colorfgbg)
 {
     const char *v = colorfgbg ? colorfgbg : getenv("COLORFGBG"), *semi, *p;
     long idx = 0;
+    if (!colorfgbg && answered_light >= 0)
+        return answered_light;
     if (!v)
         return 0;
     semi = strrchr(v, ';');

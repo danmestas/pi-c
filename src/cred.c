@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "bearssl.h"
@@ -257,6 +258,23 @@ static int unlock(int create_if_new, char *err, size_t errcap) {
     return rc;
 }
 
+int pic_cred_state(void) {
+    sqlite3 *db;
+    sqlite3_stmt *q = NULL;
+    int has = 0;
+    if (unlocked) {
+        return PIC_CRED_OPEN;
+    }
+    if ((db = pic_userdb(NULL, 0)) &&
+        sqlite3_prepare_v2(db, "SELECT 1 FROM picu_credential_key WHERE id = 1", -1, &q, NULL) == SQLITE_OK) {
+        has = sqlite3_step(q) == SQLITE_ROW;
+    }
+    sqlite3_finalize(q);
+    return has ? PIC_CRED_LOCKED : PIC_CRED_NEW;
+}
+
+int pic_cred_prepare(char *err, size_t errcap) { return unlock(1, err, errcap); }
+
 int pic_cred_unlock(char *err, size_t errcap) {
     int rc = unlock(0, err, errcap);
     if (rc == 1) {
@@ -268,14 +286,16 @@ int pic_cred_unlock(char *err, size_t errcap) {
 
 /* ---- rows ---------------------------------------------------------------- */
 
-int pic_cred_check(const char *what, const char *key, char *err, size_t errcap) {
+/* VALUE is 1 to CAP - 1 bytes, each one that can go in a header. 0, or -1
+ * with err (never the value). */
+static int header_safe(const char *what, const char *key, size_t cap, char *err, size_t errcap) {
     size_t n = strlen(key);
     if (n == 0) {
         (void)snprintf(err, errcap, "%s is empty", what);
         return -1;
     }
-    if (n >= PIC_CRED_KEY_CAP) {
-        (void)snprintf(err, errcap, "%s is longer than %d bytes", what, PIC_CRED_KEY_CAP - 1);
+    if (n >= cap) {
+        (void)snprintf(err, errcap, "%s is longer than %zu bytes", what, cap - 1);
         return -1;
     }
     for (size_t i = 0; i < n; i++) {
@@ -287,31 +307,38 @@ int pic_cred_check(const char *what, const char *key, char *err, size_t errcap) 
     return 0;
 }
 
-int pic_cred_stored(const char *provider) {
-    sqlite3 *db = pic_userdb(NULL, 0);
-    sqlite3_stmt *q = NULL;
-    int found = 0;
-    if (db && sqlite3_prepare_v2(db, "SELECT 1 FROM picu_credential WHERE name = ?1", -1, &q, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(q, 1, provider, -1, SQLITE_STATIC);
-        found = sqlite3_step(q) == SQLITE_ROW;
-    }
-    sqlite3_finalize(q);
-    return found;
+int pic_cred_check(const char *what, const char *key, char *err, size_t errcap) {
+    return header_safe(what, key, PIC_CRED_KEY_CAP, err, errcap);
 }
 
-int pic_cred_login(const char *provider, const char *key, char *err, size_t errcap) {
-    sqlite3 *db;
+/* The kind of PROVIDER's stored row ("api_key" or "oauth"), or NULL. */
+static const char *stored_kind(const char *provider) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    const char *kind = NULL;
+    if (db && sqlite3_prepare_v2(db, "SELECT kind FROM picu_credential WHERE name = ?1", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, provider, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            kind = strcmp((const char *)sqlite3_column_text(q, 0), "oauth") == 0 ? "oauth" : "api_key";
+        }
+    }
+    sqlite3_finalize(q);
+    return kind;
+}
+
+int pic_cred_stored(const char *provider) { return stored_kind(provider) != NULL; }
+
+/* Seals N bytes of PLAIN for PROVIDER into its row as KIND: a new row
+ * (FRESH: created now, never used), or the sealed value alone replaced (a
+ * refresh keeps the row's dates). The store must be unlocked. 0, or -1. */
+static int put_row(const char *provider, const char *kind, const char *plain, size_t n, int fresh, char *err,
+                   size_t errcap) {
+    sqlite3 *db = pic_userdb(err, errcap);
     sqlite3_stmt *q = NULL;
     char aad[sizeof KEY_AAD + 128];
     unsigned char *box;
-    size_t n = strlen(key);
     int rc = -1;
-    if (!provider || !*provider) {
-        (void)snprintf(err, errcap, "no provider named");
-        return -1;
-    }
-    if (pic_cred_check("the key", key, err, errcap) != 0 || unlock(1, err, errcap) != 0 ||
-        !(db = pic_userdb(err, errcap))) {
+    if (!db) {
         return -1;
     }
     if (!(box = malloc(n + PIC_CRED_OVERHEAD))) {
@@ -320,27 +347,42 @@ int pic_cred_login(const char *provider, const char *key, char *err, size_t errc
     }
     no_core();
     key_aad(provider, aad, sizeof aad);
-    if (pic_cred_seal(master, aad, key, n, box) != 0) {
+    if (pic_cred_seal(master, aad, plain, n, box) != 0) {
         (void)snprintf(err, errcap, "no entropy for a nonce");
     } else if (sqlite3_prepare_v2(db,
-                                  "INSERT INTO picu_credential(name, kind, sealed, created_ms) VALUES(?1, 'api_key', ?2, ?3)"
-                                  " ON CONFLICT(name) DO UPDATE SET kind = excluded.kind, sealed = excluded.sealed,"
-                                  " created_ms = excluded.created_ms, used_ms = NULL",
+                                  fresh ? "INSERT INTO picu_credential(name, kind, sealed, created_ms) VALUES(?1, ?4, ?2, ?3)"
+                                          " ON CONFLICT(name) DO UPDATE SET kind = excluded.kind, sealed = excluded.sealed,"
+                                          " created_ms = excluded.created_ms, used_ms = NULL"
+                                        : "UPDATE picu_credential SET sealed = ?2, used_ms = ?3 WHERE name = ?1 AND kind = ?4",
                                   -1, &q, NULL) != SQLITE_OK) {
         (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
     } else {
         sqlite3_bind_text(q, 1, provider, -1, SQLITE_STATIC);
         sqlite3_bind_blob(q, 2, box, (int)(n + PIC_CRED_OVERHEAD), SQLITE_STATIC);
         sqlite3_bind_int64(q, 3, cred_now_ms());
-        if (sqlite3_step(q) == SQLITE_DONE) {
-            rc = 0;
-        } else {
+        sqlite3_bind_text(q, 4, kind, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) != SQLITE_DONE) {
             (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+        } else if (!fresh && sqlite3_changes(db) != 1) {
+            (void)snprintf(err, errcap, "the sign-in for %s was removed while it was refreshed", provider);
+        } else {
+            rc = 0;
         }
     }
     sqlite3_finalize(q);
     free(box);
     return rc;
+}
+
+int pic_cred_login(const char *provider, const char *key, char *err, size_t errcap) {
+    if (!provider || !*provider) {
+        (void)snprintf(err, errcap, "no provider named");
+        return -1;
+    }
+    if (pic_cred_check("the key", key, err, errcap) != 0 || unlock(1, err, errcap) != 0) {
+        return -1;
+    }
+    return put_row(provider, "api_key", key, strlen(key), 1, err, errcap);
 }
 
 int pic_cred_logout(const char *provider) {
@@ -355,28 +397,33 @@ int pic_cred_logout(const char *provider) {
     return rc;
 }
 
-int pic_cred_each(int (*fn)(void *ctx, const char *name, long long created_ms, long long used_ms), void *ctx) {
+int pic_cred_each(int (*fn)(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms),
+                  void *ctx) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;
-    if (!db || sqlite3_prepare_v2(db, "SELECT name, created_ms, coalesce(used_ms, 0) FROM picu_credential"
+    if (!db || sqlite3_prepare_v2(db, "SELECT name, kind, created_ms, coalesce(used_ms, 0) FROM picu_credential"
                                       " ORDER BY created_ms, name",
                                   -1, &q, NULL) != SQLITE_OK) {
         return -1;
     }
     while (sqlite3_step(q) == SQLITE_ROW &&
-           !fn(ctx, (const char *)sqlite3_column_text(q, 0), sqlite3_column_int64(q, 1), sqlite3_column_int64(q, 2))) {
+           !fn(ctx, (const char *)sqlite3_column_text(q, 0), (const char *)sqlite3_column_text(q, 1),
+               sqlite3_column_int64(q, 2), sqlite3_column_int64(q, 3))) {
     }
     sqlite3_finalize(q);
     return 0;
 }
 
-/* PROVIDER's stored key into buf: 0; 1 none stored; -1 with err. */
-static int stored_key(const char *provider, char *buf, size_t cap, char *err, size_t errcap) {
+/* PROVIDER's row, unlocked and opened: 0 with *kind and *plain (malloc'd,
+ * NUL-terminated, *n bytes; the caller wipes and frees it); 1 when none is
+ * stored; -1 with err. */
+static int open_row(const char *provider, const char **kind, char **plain, size_t *n, char *err, size_t errcap) {
     sqlite3 *db;
     sqlite3_stmt *q = NULL;
     char aad[sizeof KEY_AAD + 128];
     int rc = -1, locked;
-    if (!pic_cred_stored(provider)) {
+    *plain = NULL;
+    if (!(*kind = stored_kind(provider))) {
         return 1;
     }
     if ((locked = unlock(0, err, errcap)) != 0 || !(db = pic_userdb(err, errcap))) {
@@ -388,7 +435,7 @@ static int stored_key(const char *provider, char *buf, size_t cap, char *err, si
         }
         return -1;
     }
-    if (sqlite3_prepare_v2(db, "SELECT sealed FROM picu_credential WHERE name = ?1", -1, &q, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "SELECT sealed, kind FROM picu_credential WHERE name = ?1", -1, &q, NULL) != SQLITE_OK) {
         (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
         return -1;
     }
@@ -396,29 +443,244 @@ static int stored_key(const char *provider, char *buf, size_t cap, char *err, si
     if (sqlite3_step(q) != SQLITE_ROW) {
         rc = 1;
     } else {
-        size_t n = (size_t)sqlite3_column_bytes(q, 0);
-        if (n < PIC_CRED_OVERHEAD || n - PIC_CRED_OVERHEAD >= cap) {
+        size_t len = (size_t)sqlite3_column_bytes(q, 0);
+        *kind = strcmp((const char *)sqlite3_column_text(q, 1), "oauth") == 0 ? "oauth" : "api_key";
+        if (len < PIC_CRED_OVERHEAD || len - PIC_CRED_OVERHEAD > PIC_CRED_OAUTH_CAP ||
+            !(*plain = malloc(len - PIC_CRED_OVERHEAD + 1))) {
             (void)snprintf(err, errcap, "the stored key for %s is damaged: run `pic login %s` again", provider, provider);
-        } else if ((key_aad(provider, aad, sizeof aad), no_core(), pic_cred_open(master, aad, sqlite3_column_blob(q, 0), n, buf)) != 0) {
+        } else if ((key_aad(provider, aad, sizeof aad), no_core(),
+                    pic_cred_open(master, aad, sqlite3_column_blob(q, 0), len, *plain)) != 0) {
             (void)snprintf(err, errcap, "the stored key for %s does not open: run `pic login %s` again", provider,
                            provider);
         } else {
-            buf[n - PIC_CRED_OVERHEAD] = '\0';
-            rc = pic_cred_check("the stored key", buf, err, errcap) == 0 ? 0 : -1;
-            if (rc != 0) {
-                pic_cred_wipe(buf, cap);
-            }
+            *n = len - PIC_CRED_OVERHEAD;
+            (*plain)[*n] = '\0';
+            rc = 0;
+        }
+        if (rc != 0) {
+            free(*plain);
+            *plain = NULL;
         }
     }
     sqlite3_finalize(q);
-    if (rc == 0 && sqlite3_prepare_v2(db, "UPDATE picu_credential SET used_ms = ?2 WHERE name = ?1", -1, &q, NULL) ==
-                       SQLITE_OK) {
+    return rc;
+}
+
+static void free_plain(char *plain, size_t n) {
+    if (plain) {
+        pic_cred_wipe(plain, n);
+        free(plain);
+    }
+}
+
+static void mark_used(const char *provider) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    if (db && sqlite3_prepare_v2(db, "UPDATE picu_credential SET used_ms = ?2 WHERE name = ?1", -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, provider, -1, SQLITE_STATIC);
         sqlite3_bind_int64(q, 2, cred_now_ms());
         (void)sqlite3_step(q);
-        sqlite3_finalize(q);
+    }
+    sqlite3_finalize(q);
+}
+
+/* ---- subscription sign-in --------------------------------------------------- */
+
+/* A token is refreshed when it expires within this long. */
+#define OAUTH_MARGIN_MS 60000
+/* How long a process waits for another's refresh to finish. */
+#define REFRESH_WAIT_MS 60000
+
+static const pic_cred_oauth_ops *oauth_ops;
+
+void pic_cred_oauth_register(const pic_cred_oauth_ops *ops) { oauth_ops = ops; }
+
+const char *pic_cred_oauth_origin(const char *provider) {
+    return oauth_ops && oauth_ops->origin && provider ? oauth_ops->origin(provider) : NULL;
+}
+
+const char *pic_cred_oauth_label(const char *provider) {
+    return oauth_ops && oauth_ops->label && provider ? oauth_ops->label(provider) : NULL;
+}
+
+/* A subscription credential's access token (into access) and expiry; the
+ * refresh token must be there too. 0, or -1 when the JSON lacks them. */
+static int oauth_fields(const char *json, char *access, size_t cap, long long *expires) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    if (db && sqlite3_prepare_v2(db,
+                                 "SELECT json_extract(?1, '$.access'), json_extract(?1, '$.expires') WHERE json_valid(?1)"
+                                 " AND json_type(?1, '$.access') = 'text' AND json_type(?1, '$.refresh') = 'text'"
+                                 " AND json_type(?1, '$.expires') IN ('integer', 'real')",
+                                 -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && (size_t)sqlite3_column_bytes(q, 0) < cap) {
+            memcpy(access, sqlite3_column_text(q, 0), (size_t)sqlite3_column_bytes(q, 0) + 1);
+            *expires = sqlite3_column_int64(q, 1);
+            rc = 0;
+        }
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
+/* The lock one refresh holds (beside ~/.pic/pic.sqlite), waited for: a
+ * handle, or -1 with err. */
+static int refresh_lock(char *err, size_t errcap) {
+    char path[4096];
+    const pic_platform *p = pic_platform_get();
+    uint64_t end = p->mono_ns() + (uint64_t)REFRESH_WAIT_MS * 1000000u;
+    size_t n;
+    if (pic_userdb_path(path, sizeof path) != 0 || (n = strlen(path)) < 7 || n + 16 > sizeof path) {
+        (void)snprintf(err, errcap, "no home directory for ~/.pic");
+        return -1;
+    }
+    (void)snprintf(path + n - strlen("pic.sqlite"), sizeof path - n, "credential.lock");
+    for (;;) {
+        int h = p->lock(path, 0);
+        if (h >= 0) {
+            return h;
+        }
+        if (h == -1 || p->mono_ns() >= end) {
+            (void)snprintf(err, errcap, h == -1 ? "cannot open %s" : "another pic is still refreshing a sign-in (%s)", path);
+            return -1;
+        }
+        {
+            struct timespec ts = {0, 20 * 1000000L};
+            (void)nanosleep(&ts, NULL);
+        }
+    }
+}
+
+/* PROVIDER's access token into buf, refreshed under the lock when the stored
+ * one is STALE (or, STALE NULL, expires within the margin), unless another
+ * process already replaced it. 0, or -1 with err. */
+static int refresh_locked(const char *provider, const char *stale, char *buf, size_t cap, char *err, size_t errcap) {
+    char *plain = NULL, *fresh = NULL, why[256] = "";
+    const char *kind;
+    size_t n = 0;
+    long long expires = 0;
+    int lock = refresh_lock(err, errcap), rc = -1, got;
+    if (lock < 0) {
+        return -1;
+    }
+    got = open_row(provider, &kind, &plain, &n, err, errcap);
+    if (got == 1 || (got == 0 && strcmp(kind, "oauth") != 0)) {
+        (void)snprintf(err, errcap, "no subscription sign-in is stored for %s: run `pic auth login %s`", provider, provider);
+    } else if (got == 0 && oauth_fields(plain, buf, cap, &expires) != 0) {
+        (void)snprintf(err, errcap, "the stored sign-in for %s is damaged: run `pic auth login %s`", provider, provider);
+    } else if (got == 0 && (stale ? strcmp(buf, stale) != 0 : expires - cred_now_ms() > OAUTH_MARGIN_MS)) {
+        rc = 0; /* another process refreshed it while this one waited */
+    } else if (got == 0 && (!oauth_ops || !oauth_ops->refresh)) {
+        (void)snprintf(err, errcap, "this pic cannot refresh the sign-in for %s", provider);
+    } else if (got == 0 && oauth_ops->refresh(provider, plain, &fresh, why, sizeof why) != 0) {
+        (void)snprintf(err, errcap, "the sign-in for %s could not be refreshed (%s): run `pic auth login %s`", provider, why,
+                       provider);
+    } else if (got == 0 && (strlen(fresh) > PIC_CRED_OAUTH_CAP || oauth_fields(fresh, buf, cap, &expires) != 0)) {
+        (void)snprintf(err, errcap, "the refreshed sign-in for %s is not usable", provider);
+    } else if (got == 0) {
+        /* The provider may have rotated the refresh token already: losing this write loses the sign-in,
+         * so a failed write (a busy database, say) is tried once more. */
+        if ((rc = put_row(provider, "oauth", fresh, strlen(fresh), 0, err, errcap)) != 0) {
+            struct timespec ts = {0, 200 * 1000000L};
+            (void)nanosleep(&ts, NULL);
+            rc = put_row(provider, "oauth", fresh, strlen(fresh), 0, err, errcap);
+        }
+    }
+    if (rc == 0 && header_safe("the access token", buf, PIC_CRED_TOKEN_CAP, err, errcap) != 0) {
+        rc = -1;
+    }
+    if (rc != 0) {
+        pic_cred_wipe(buf, cap);
+    }
+    free_plain(plain, n);
+    free_plain(fresh, fresh ? strlen(fresh) : 0);
+    pic_platform_get()->unlock(lock);
+    return rc;
+}
+
+int pic_cred_refresh(const char *provider, const char *stale, char *buf, size_t cap, char *err, size_t errcap) {
+    int rc = refresh_locked(provider, stale, buf, cap, err, errcap);
+    if (rc == 0) {
+        mark_used(provider);
     }
     return rc;
+}
+
+int pic_cred_oauth_login(const char *provider, int flags, char *err, size_t errcap) {
+    const char *kind = NULL;
+    char *secret = NULL, access[PIC_CRED_TOKEN_CAP];
+    long long expires;
+    int rc = -1, lock;
+    if (!pic_cred_oauth_label(provider) || !oauth_ops->login) {
+        (void)snprintf(err, errcap, "%s has no subscription sign-in", provider ? provider : "this provider");
+        return -1;
+    }
+    /* The passphrase first: a wrong one should not cost a sign-in. */
+    if (unlock(1, err, errcap) != 0 || oauth_ops->login(provider, flags, &kind, &secret, err, errcap) != 0) {
+        return -1;
+    }
+    if (strcmp(kind, "api_key") == 0) {
+        rc = pic_cred_check("the key", secret, err, errcap) == 0 ? put_row(provider, "api_key", secret, strlen(secret), 1, err, errcap) : -1;
+    } else if (strlen(secret) > PIC_CRED_OAUTH_CAP || oauth_fields(secret, access, sizeof access, &expires) != 0) {
+        (void)snprintf(err, errcap, "the sign-in for %s returned no usable tokens", provider);
+    } else if ((lock = refresh_lock(err, errcap)) >= 0) {
+        rc = put_row(provider, "oauth", secret, strlen(secret), 1, err, errcap);
+        pic_platform_get()->unlock(lock);
+    }
+    pic_cred_wipe(access, sizeof access);
+    free_plain(secret, strlen(secret));
+    return rc;
+}
+
+/* PROVIDER's stored credential as a key into buf: an API key as it is, a
+ * sign-in's access token (refreshed first near its expiry). 0; 1 none
+ * stored; -1 with err. */
+static int stored_key(const char *provider, char *buf, size_t cap, char *err, size_t errcap) {
+    char *plain = NULL;
+    const char *kind;
+    size_t n = 0;
+    long long expires = 0;
+    int rc = open_row(provider, &kind, &plain, &n, err, errcap);
+    if (rc != 0) {
+        return rc;
+    }
+    if (strcmp(kind, "oauth") == 0) {
+        if (oauth_fields(plain, buf, cap, &expires) != 0) {
+            (void)snprintf(err, errcap, "the stored sign-in for %s is damaged: run `pic auth login %s`", provider, provider);
+            rc = -1;
+        } else if (expires - cred_now_ms() <= OAUTH_MARGIN_MS) {
+            rc = refresh_locked(provider, NULL, buf, cap, err, errcap);
+        } else {
+            rc = header_safe("the access token", buf, PIC_CRED_TOKEN_CAP, err, errcap) == 0 ? 0 : -1;
+        }
+    } else if (n >= cap) {
+        (void)snprintf(err, errcap, "the stored key for %s is damaged: run `pic login %s` again", provider, provider);
+        rc = -1;
+    } else {
+        memcpy(buf, plain, n + 1);
+        rc = pic_cred_check("the stored key", buf, err, errcap) == 0 ? 0 : -1;
+    }
+    free_plain(plain, n);
+    if (rc != 0) {
+        pic_cred_wipe(buf, cap);
+    } else {
+        mark_used(provider);
+    }
+    return rc;
+}
+
+pic_cred_source pic_cred_source_of(const char *provider, const char *env, const char *literal) {
+    const char *v = env && *env ? getenv(env) : NULL, *kind;
+    if (literal && *literal) {
+        return PIC_CRED_LITERAL;
+    }
+    if (v && *v) {
+        return PIC_CRED_ENV;
+    }
+    kind = provider && *provider ? stored_kind(provider) : NULL;
+    return !kind ? PIC_CRED_NONE : strcmp(kind, "oauth") == 0 ? PIC_CRED_STORED_OAUTH : PIC_CRED_STORED_KEY;
 }
 
 int pic_cred_get(const char *provider, const char *env, const char *literal, char *buf, size_t cap, char *err,
@@ -442,6 +704,13 @@ int pic_cred_get(const char *provider, const char *env, const char *literal, cha
         }
         if (!env || !*env) {
             return 1; /* nothing configured and nothing stored: a server that needs no key */
+        }
+        if (pic_cred_oauth_label(provider)) {
+            (void)snprintf(err, errcap,
+                           "%s is not set and nothing is stored for %s: run `pic auth login %s` (%s), or `pic login %s`"
+                           " for an API key",
+                           env, provider, provider, pic_cred_oauth_label(provider), provider);
+            return -1;
         }
         (void)snprintf(err, errcap, "%s is not set and no key is stored for %s: run `pic login %s`", env,
                        provider && *provider ? provider : "this provider", provider && *provider ? provider : "PROVIDER");

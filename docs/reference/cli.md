@@ -18,7 +18,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--no-builtin-tools`, `-nbt` | | any command | no built-in tools |
 | `--tui-mode` | MODE | `tui` | fullscreen (the default) or regular; setting `tuiMode` |
 | `--theme`, `--use-theme` | NAME | `tui` | the colour theme for this run; setting `theme` |
-| `--json` | | `ask`, `run`, `bash`, listings | Pi's JSON events on stdout, or JSON output for a listing |
+| `--json` | | `ask`, `run`, `bash`, `rewind`, listings | Pi's JSON events on stdout, or JSON output for a listing |
 | `--stream` | | `ask`, `run` | stream the reply even when stdout is piped |
 | `--commands` | | `ask`, `run` with `--json` | Pi's RPC command lines on stdin steer the running request |
 | `--context-window` | TOKENS | any command | compact past this minus 16384; default: the model's, 0 never |
@@ -31,11 +31,16 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--print`, `-p` | [TEXT] | | Pi's print mode: one prompt, the answer on stdout |
 | `--system-prompt` | TEXT or FILE | `-p`, `ask`, `chat`, `tui` | replaces the system prompt |
 | `--append-system-prompt` | TEXT or FILE | `-p`, `ask`, `chat`, `tui` | adds to the system prompt (repeatable) |
-| `--mode` | rpc | | Pi's RPC mode |
+| `--mode` | text, json, rpc | | text is the default; json is `-p --json`; rpc is Pi's RPC mode |
+| `--resume`, `-r` | | `tui` | open the conversation picker at start (an error with `-p`) |
+| `--session-id` | ID | `-p`, `ask`, `tui` | the conversation with exactly this ID, or a new one created with it |
+| `--no-session` | | any command | keep nothing: a throwaway journal removed at exit |
 | `--continue`, `-c` | | `-p`, `ask`, `tui`, `chat`, `bash`, `--mode rpc` | continue the latest conversation |
 | `--session` | ID | `-p`, `ask`, `tui`, `chat`, `bash`, `submit`, `--mode rpc` | continue that conversation |
 | `--image` | PATH | `ask` | attach an image file (png, jpeg, gif, webp) after the text |
 | `--unset` | KEY | `settings` | remove a setting |
+| `--api-key` | | `auth login` | store an API key instead of signing in |
+| `--no-browser` | | `auth login` | print the sign-in address and take the pasted redirect; open no browser |
 | `--all` | | `models`, `ps` | every model, not only those with a key; finished processes too |
 | `--refresh` | | `models` | fetch the model catalog now |
 | `--default` | NAME | `models` | save the default model (setting `defaultModel`) |
@@ -44,6 +49,11 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--at` | ENTRY | `fork` | fork after this entry |
 | `--summarize` | | `fork` | start the new conversation with a summary of the branch left behind |
 | `--instructions` | TEXT | `fork --summarize` | what the summary should focus on |
+| `--to` | ENTRY | `rewind` | rewind to before this user message |
+| `--files` | | `rewind` | restore only the files |
+| `--conversation` | | `rewind` | restore only the conversation |
+| `--force-partial` | | `rewind` | restore the files that can be, past the ones refused |
+| `--undo` | | `rewind` | put back the files the latest rewind changed |
 | `--script` | FILE | `run`, `fork --summarize` | a scripted provider, for tests |
 | `--api-url` | URL | `run`, `fork --summarize` | the provider's endpoint |
 | `--provider` | NAME | `run` | the provider to run against |
@@ -55,7 +65,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--count` | | `import --claude` | also count pic's first request on it by the provider's counter |
 | `--clear` | | `scoped-models` | cycle every model again |
 | `--set` | PATTERN... | `scoped-models` | the models Ctrl+P cycles |
-| `--list` | | `bug` | the bug reports kept |
+| `--list` | | `bug`, `rewind` | the bug reports kept; a conversation's messages to rewind to |
 | `--by-trial` | | `usage` | requests, tokens and cost by trial label |
 | `--dry-run` | | `prune` | report what would be dropped |
 | `--kill` | ID or `--all` | `ps` | stop a process pic started, by process group |
@@ -95,6 +105,10 @@ interface in a terminal.
 
 - `pic sessions [--json]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.
 - `pic tree --json [ID]`: the requests of ID's conversation tree, branches included.
+- `pic rewind [ID] --list`, `pic rewind [ID] --to ENTRY [--files | --conversation]
+  [--force-partial] [--json]`, `pic rewind [ID] --undo`: back to before a message, restoring the
+  conversation, the files write and edit changed, or both ([rewind](../manual/rewind.md)). Exits 3,
+  having done nothing, when a file is refused and `--force-partial` is not given.
 - `pic fork ID --at ENTRY --summarize [--instructions TEXT] [--script FILE | --api-url URL]`: Pi's
   `/tree` with a summary: a new conversation from ENTRY, with a summary of what ID leaves behind.
 - `pic export --html ID [PATH | -]`: a conversation as one self-contained HTML page (default `-`).
@@ -115,11 +129,18 @@ interface in a terminal.
   provider has a key; `--all` every one. `pic models --default NAME` and
   `pic models --thinking-default LEVEL` save the defaults.
 - `pic scoped-models [--clear | --set PATTERN...]`: the models Ctrl+P cycles.
+- `pic auth login PROVIDER [--api-key] [--no-browser]`: sign in with PROVIDER's subscription (OpenAI:
+  Sign in with ChatGPT) in the browser, or store an API key with `--api-key` (and for a provider with
+  no sign-in). `--no-browser` prints the address and takes the pasted redirect instead of opening a
+  browser. See [subscription sign-in](../manual/sign-in.md).
+- `pic auth logout PROVIDER`: remove the stored sign-in or key. `pic auth status`: each stored
+  credential, how it signs in, and its dates; never a value.
 - `pic login PROVIDER`: store PROVIDER's API key (typed with echo off, or piped on stdin) in
   `~/.pic/pic.sqlite`, sealed under a key from a passphrase (asked once per process, when a stored
-  key is needed). PROVIDER's variable (`ANTHROPIC_API_KEY` and the like) still wins when set.
-- `pic logout PROVIDER`: remove the stored key. `pic keys`: the stored keys' names and dates, never
-  values.
+  key is needed); on a terminal, a provider with a sign-in offers it first. PROVIDER's variable
+  (`ANTHROPIC_API_KEY` and the like) still wins when set.
+- `pic logout PROVIDER`: remove the stored key or sign-in. `pic keys`: the stored keys' names and
+  dates, never values.
 - `pic settings [KEY [VALUE] | --unset KEY]`: the settings kept in `~/.pic/pic.sqlite`; see
   [settings](settings.md).
 - `pic trust [yes | no]`: the workspace's trust.

@@ -3468,6 +3468,146 @@ static void test_key_ids(void)
     pass("keymap: the decoder names keys as keybindings do; alt letters on request");
 }
 
+
+/* ---- terminal replies --------------------------------------------------- */
+
+/* Feeds bytes to a decoder expecting replies (as after the probe) and describes the keys. */
+static void reply_check(const char *what, tui_keys *k, const char *bytes, size_t n, const char *want)
+{
+    char got[1024];
+    tui_keys_feed(k, bytes, n);
+    drain(k, got, sizeof got);
+    check_str(what, got, want);
+}
+
+#define REPLY(what, k, bytes, want) reply_check(what, k, bytes, sizeof(bytes) - 1, want)
+
+static void test_replies(void)
+{
+    {
+        tui_keys *k = tui_keys_new();
+        const tui_term_replies *r = tui_keys_replies(k);
+        check_int("no background reply yet", r->light, -1);
+        check_int("focus unknown at first", r->focus, -1);
+        check_int("no DA1 yet", r->da1, 0);
+        tui_keys_expect(k, 1);
+        REPLY("OSC 11 reply (ST) is consumed", k, "a\x1b]11;rgb:ffff/ffff/ffff\x1b\\b", "CHAR:a CHAR:b");
+        check_int("white is light", r->light, 1);
+        REPLY("OSC 11 reply (BEL) is consumed", k, "\x1b]11;rgb:1e1e/1e1e/2e2e\x07", "");
+        check_int("near black is dark", r->light, 0);
+        REPLY("XTVERSION (DCS) is consumed", k, "\x1bP>|ghostty 1.4.0\x1b\\x", "CHAR:x");
+        REPLY("APC is consumed", k, "\x1b_Gi=1;OK\x1b\\", "");
+        REPLY("DECRQM mode report is consumed", k, "\x1b[?2026;2$y", "");
+        REPLY("kitty flags reply is consumed", k, "\x1b[?1u", "");
+        REPLY("colour scheme report is consumed", k, "\x1b[?997;1n", "");
+        REPLY("cursor position report is consumed", k, "\x1b[12;40R", "");
+        REPLY("DA2 is consumed", k, "\x1b[>1;10;0c", "");
+        check_int("DA2 is not DA1", r->da1, 0);
+        {
+            /* a reply split across reads, as over a slow link */
+            static const char osc[] = "\x1b]11;rgb:ff/ff/ff\x1b\\";
+            for (size_t i = 0; i + 1 < sizeof osc; i++)
+                reply_check("a reply fed a byte at a time yields nothing", k, osc + i, 1, "");
+        }
+        REPLY("DA1 is consumed", k, "\x1b[?62;22;52c", "");
+        check_int("DA1 seen", r->da1, 1);
+        /* DA1 ends the window: Alt+] and Esc P are keys again */
+        REPLY("after DA1, ESC ] is Escape then ]", k, "\x1b]", "ESC CHAR:]");
+        REPLY("focus out", k, "\x1b[O", "");
+        check_int("focus out reported", r->focus, 0);
+        REPLY("focus in", k, "\x1b[I", "");
+        check_int("focus in reported", r->focus, 1);
+        tui_keys_free(k);
+    }
+    {
+        tui_keys *k = tui_keys_new();
+        unsigned seq;
+        tui_keys_expect(k, 1);
+        seq = tui_keys_replies(k)->seq;
+        tui_keys_feed(k, "\x1b]11;rgb:ffff/", 14);
+        check_int("an unfinished reply waits", tui_keys_waiting(k), 1);
+        for (int i = 0; i < 5; i++)
+            tui_keys_flush(k);
+        check_int("flushes keep an unfinished reply while expecting", tui_keys_waiting(k), 1);
+        REPLY("the rest of the reply arrives late", k, "ffff/ffff\x1b\\", "");
+        check_int("the late reply counted", tui_keys_replies(k)->light, 1);
+        check_int("seq moved", tui_keys_replies(k)->seq != seq, 1);
+        /* a reply cut off by another sequence: the string is dropped, the key after it kept */
+        REPLY("a cut-off reply drops, the next key stays", k, "\x1b]11;rgb:00\x1b[A", "UP");
+        tui_keys_expect(k, 0);
+        REPLY("without expecting, ESC P is Escape then P", k, "\x1bP", "ESC CHAR:P");
+        tui_keys_free(k);
+    }
+    {
+        tui_keys *k = tui_keys_new();
+        tui_keys_expect(k, 1);
+        tui_keys_feed(k, "\x1b", 1);
+        tui_keys_flush(k);
+        tui_keys_flush(k);
+        check_int("a lone Esc waits a little longer while expecting", tui_keys_waiting(k), 1);
+        tui_keys_flush(k);
+        {
+            char got[64];
+            drain(k, got, sizeof got);
+            check_str("then it is Escape", got, "ESC");
+        }
+        tui_keys_free(k);
+    }
+    check_int("rgb:ffff/ffff/ffff light", tui_color_spec_light("rgb:ffff/ffff/ffff", 18), 1);
+    check_int("rgb:0/0/0 dark", tui_color_spec_light("rgb:0/0/0", 9), 0);
+    check_int("rgb:fd/f6/e3 (8-bit) light", tui_color_spec_light("rgb:fd/f6/e3", 12), 1);
+    check_int("rgb:2/2/2 (4-bit) dark", tui_color_spec_light("rgb:2/2/2", 9), 0);
+    check_int("rgba: light", tui_color_spec_light("rgba:eeee/eeee/eeee/ffff", 24), 1);
+    check_int("#ffffff light", tui_color_spec_light("#ffffff", 7), 1);
+    check_int("#000 dark", tui_color_spec_light("#000", 4), 0);
+    check_int("garbage", tui_color_spec_light("blue", 4), -1);
+    check_int("too many digits", tui_color_spec_light("rgb:fffff/0/0", 13), -1);
+    pass("replies: OSC/DCS/APC and CSI replies consumed while expected, DA1 ends the window, focus, colour specs");
+
+    {
+        char out[256];
+        size_t n;
+        unsetenv("VTE_VERSION");
+        setenv("TERM", "xterm-ghostty", 1);
+        n = tui_term_done_signal(out, sizeof out, 0, 1000, "reply ready");
+        out[n] = 0;
+        check_str("unfocused: BEL and OSC 9", out, "\x07\x1b]9;pic: reply ready\x1b\\");
+        check_int("focused: nothing", (long)tui_term_done_signal(out, sizeof out, 1, 60000, "reply ready"), 0);
+        check_int("focus unknown, short turn: nothing", (long)tui_term_done_signal(out, sizeof out, -1, 3000, "x"), 0);
+        n = tui_term_done_signal(out, sizeof out, -1, 30000, "reply ready");
+        out[n] = 0;
+        check_str("focus unknown, long turn: signal", out, "\x07\x1b]9;pic: reply ready\x1b\\");
+        setenv("VTE_VERSION", "7600", 1);
+        n = tui_term_done_signal(out, sizeof out, 0, 0, "request failed");
+        out[n] = 0;
+        check_str("VTE: OSC 777", out, "\x07\x1b]777;notify;pic;request failed\x1b\\");
+        unsetenv("VTE_VERSION");
+        setenv("TERM", "foot", 1);
+        n = tui_term_done_signal(out, sizeof out, 0, 0, "reply ready");
+        out[n] = 0;
+        check_str("foot: OSC 777", out, "\x07\x1b]777;notify;pic;reply ready\x1b\\");
+        unsetenv("TERM");
+    }
+    {
+        tui_theme_follow_env();
+        setenv("COLORTERM", "truecolor", 1);
+        setenv("COLORFGBG", "15;0", 1);
+        tui_terminal_light_set(1);
+        check_int("the OSC 11 answer wins over COLORFGBG", tui_terminal_light(NULL), 1);
+        check_str("implicit theme follows the answer", tui_bg(TUI_T_USER_MESSAGE_BG), "\x1b[48;2;223;231;236m");
+        check_int("an explicit COLORFGBG argument is still read as given", tui_terminal_light("0;15"), 1);
+        tui_terminal_light_set(0);
+        check_str("a dark answer gives dark", tui_bg(TUI_T_USER_MESSAGE_BG), "\x1b[48;2;33;59;73m");
+        tui_terminal_light_set(-1);
+        setenv("COLORFGBG", "0;15", 1);
+        check_int("no answer: COLORFGBG again", tui_terminal_light(NULL), 1);
+        unsetenv("COLORFGBG");
+        unsetenv("COLORTERM");
+    }
+    pass("theme: the terminal's background answer picks light or dark");
+    pass("done signal: BEL plus OSC 9 (777 in foot and VTE), only when unfocused or a long turn with focus unknown");
+}
+
 int main(void)
 {
     test_width();
@@ -3499,5 +3639,6 @@ int main(void)
     test_themeset();
     test_keymap();
     test_key_ids();
+    test_replies();
     return 0;
 }

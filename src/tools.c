@@ -151,10 +151,13 @@ static char *resolve(const char *workspace, const char *path) {
     return format("%s/%s", workspace, path);
 }
 
-/* An absolute path with "." and ".." segments and repeated slashes taken out,
- * as Node's path.resolve does, in place. */
+/* A path with "." and ".." segments and repeated slashes taken out, as Node's
+ * path.resolve does, in place. A relative path (a relative --workspace) stays
+ * relative: no slash is put in front of its first segment, so the result is
+ * never longer than the input. */
 static void normalize(char *p) {
     size_t o = 0;
+    int absolute = p[0] == '/';
     for (size_t i = 0; p[i];) {
         size_t n = 0;
         while (p[i] == '/') {
@@ -170,14 +173,16 @@ static void normalize(char *p) {
             while (o > 0 && p[--o] != '/') {
             }
         } else if (!(n == 1 && p[i] == '.')) {
-            p[o++] = '/';
+            if (o > 0 || absolute) {
+                p[o++] = '/';
+            }
             memmove(p + o, p + i, n);
             o += n;
         }
         i += n;
     }
     if (o == 0) {
-        p[o++] = '/';
+        p[o++] = absolute ? '/' : '.';
     }
     p[o] = '\0';
 }
@@ -409,6 +414,10 @@ static void format_size(size_t n, char *out, size_t cap) {
 
 /* ---- read ------------------------------------------------------------------- */
 
+static void (*tl_read_seen)(const char *path);
+
+void pic_tool_read_observer(void (*fn)(const char *path)) { tl_read_seen = fn; }
+
 static char *tool_read(const char *workspace, const pic_tool_args *a, const pic_tool_hooks *h, int *is_error) {
     const pic_executor *ex = pic_executor_get();
     char *path, *data, *out = NULL, size[32];
@@ -438,6 +447,9 @@ static char *tool_read(const char *workspace, const pic_tool_args *a, const pic_
         out = tl_fail(is_error, "%s: %s, read '%s'", pic_errno_name(err), strerror(err), path ? path : a->path);
         free(path);
         return out;
+    }
+    if (tl_read_seen && strncmp(a->path, "pic:", 4) != 0) {
+        tl_read_seen(path);
     }
     if (!h->fetch || strncmp(a->path, "pic:output/", 11) != 0) {
         /* An image goes back as an attachment after a note, as Pi's read

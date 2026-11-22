@@ -99,13 +99,18 @@ printf 'PASS: Ctrl-C at a prompt leaves the terminal echoing\n'
 drive tui --tui-mode regular <<EOF || fail "tui: $(screen "$T/out/tui.tx")"
 expect pic fake/m
 send hello\r
+expect your message is sent once
 expect Passphrase for pic's credential store:
+send not-$PASS\r
+expect wrong passphrase for the credential store
 send $PASS\r
 expect Hello, "world"
 send \x04\x04
 expect pic: conversation
 EOF
 [ "$(requests)" = 1 ] || fail "tui: $(requests) requests"
+! grep -a -q "The API key for fake is in pic's credential store" "$T/out/tui.tx" || fail "tui: a prompt on the plain terminal"
+! grep -a -q -- "$PASS" "$T/out/tui.tx" || fail "tui: the passphrase reached the screen"
 [ "$(sent_key 1)" = "$SENTINEL" ] || fail "tui: the server got another key"
 printf 'PASS: the terminal interface asks once and hands the key to its request child\n'
 
@@ -138,12 +143,15 @@ if [ "$FAULTS" = yes ]; then
     printf 'PASS: a piped key, a request with it, a wrong passphrase (test hook)\n'
 fi
 
-# /login in the terminal interface: the key and the passphrase on its
-# terminal, in its own process, so the message after it asks for nothing.
+# /login in the terminal interface: the provider picker (the model's provider
+# chosen), then the key and the passphrase typed in place, in its own process,
+# so the message after it asks for nothing.
 before=$(requests)
 drive tuilogin --tui-mode regular <<EOF || fail "tui /login: $(screen "$T/out/tuilogin.tx")"
 expect pic fake/m
 send /login\r
+expect Log in
+send \r
 expect API key for fake:
 send $SENTINEL\r
 expect Passphrase for pic's credential store:
@@ -154,7 +162,7 @@ expect Hello, "world"
 send \x04\x04
 expect pic: conversation
 EOF
-[ "$(grep -c "Passphrase for pic's credential store" "$T/out/tuilogin.tx")" = 1 ] || fail "tui /login: asked twice"
+perl -0ne 'exit(/Saved the API key for fake.*Passphrase for/s ? 1 : 0)' "$T/out/tuilogin.tx" || fail "tui /login: asked twice"
 [ "$(requests)" = $((before + 1)) ] || fail "tui /login: $(requests) requests"
 [ "$(sent_key "$(requests)")" = "$SENTINEL" ] || fail "tui /login: the server got another key"
 printf 'PASS: /login in the terminal interface, then a request without a second prompt\n'

@@ -33,6 +33,7 @@ mode](../manual/rpc.md).
 | `switch_session` | continue another conversation: a conversation id, or a file `pic export --pi` wrote, as `sessionPath` |
 | `fork` | fork from an entry |
 | `clone` | duplicate the conversation |
+| `rewind` | pic's: `entryId` (a user message), `mode` (both, conversation, files), `forcePartial`; or `undo` |
 | `get_fork_messages` | the messages a fork can start from |
 | `get_entries` | the conversation's own path |
 | `get_tree` | the conversation's own path, as a tree |
@@ -40,5 +41,6 @@ mode](../manual/rpc.md).
 | `set_session_name` | name the conversation |
 | `get_commands` | prompt templates and skills |
 | `extension_ui_response` | answered with an error: pic has no extensions |
-| `login` | answered with an error: pic has no subscription login |
-| `logout` | answered with an error: pic has no subscription login |
+| `login` | `provider`: its subscription sign-in in the browser; messages on stderr, the redirect completes it |
+| `logout` | `provider`: remove its stored sign-in or key; `data.removed` |
+| `get_auth_status` | each stored credential's `provider`, `type`, `label`, `createdAt`, `lastUsedAt`; never a value |

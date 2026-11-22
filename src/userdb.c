@@ -17,6 +17,13 @@
 static sqlite3 *conn;
 static pid_t conn_pid;
 
+/* picu_credential: an API key, or a subscription sign-in's tokens (oauth: a
+ * JSON object, sealed whole). The CHECK grew 'oauth'; credential_kinds
+ * rebuilds a table made before that. */
+#define CREDENTIAL_TABLE(name)                                                                                         \
+    "CREATE TABLE IF NOT EXISTS " name "(name TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('api_key', 'oauth')),"\
+    " sealed BLOB NOT NULL, created_ms INTEGER NOT NULL, used_ms INTEGER)"
+
 static const char schema[] =
     "CREATE TABLE IF NOT EXISTS picu_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
     "CREATE TABLE IF NOT EXISTS picu_setting(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_ms INTEGER NOT NULL);"
@@ -25,6 +32,9 @@ static const char schema[] =
     " checked_ms INTEGER NOT NULL, last_modified_ms INTEGER NOT NULL, etag TEXT);"
     "CREATE TABLE IF NOT EXISTS picu_trust(path TEXT PRIMARY KEY, trusted INTEGER NOT NULL CHECK(trusted IN (0,1)),"
     " decided_ms INTEGER NOT NULL);"
+    /* How often a skill was loaded (skills.c): by /skill:NAME or a read of its file. */
+    "CREATE TABLE IF NOT EXISTS picu_skill_use(name TEXT NOT NULL, path TEXT NOT NULL, uses INTEGER NOT NULL,"
+    " last_ms INTEGER NOT NULL, PRIMARY KEY(name, path));"
     "CREATE TABLE IF NOT EXISTS picu_scoped_model(position INTEGER PRIMARY KEY, pattern TEXT NOT NULL);"
     "CREATE TABLE IF NOT EXISTS picu_bug(id INTEGER PRIMARY KEY, created_ms INTEGER NOT NULL, workspace TEXT NOT NULL,"
     " conversation TEXT, model TEXT, description TEXT NOT NULL);"
@@ -62,8 +72,7 @@ static const char schema[] =
     "CREATE TABLE IF NOT EXISTS picu_credential_key(id INTEGER PRIMARY KEY CHECK(id = 1), source TEXT NOT NULL,"
     " kdf TEXT NOT NULL, iterations INTEGER NOT NULL, salt BLOB NOT NULL, verifier BLOB NOT NULL,"
     " created_ms INTEGER NOT NULL);"
-    "CREATE TABLE IF NOT EXISTS picu_credential(name TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('api_key')),"
-    " sealed BLOB NOT NULL, created_ms INTEGER NOT NULL, used_ms INTEGER);"
+    CREDENTIAL_TABLE("picu_credential") ";"
     "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('schema_version', '" USERDB_VERSION "');";
 
 static int home_path(const char *name, char *out, size_t cap) {
@@ -120,6 +129,42 @@ static int valid_json(sqlite3 *db, const char *text) {
         sqlite3_finalize(q);
     }
     return valid;
+}
+
+/* A picu_credential made before 'oauth' was a kind, rebuilt with the new
+ * CHECK in one transaction (a CHECK cannot be altered in place). Checked
+ * again inside the transaction, so two openers rebuild it once. */
+static int credential_old(sqlite3 *db) {
+    sqlite3_stmt *q = NULL;
+    int old = -1;
+    if (sqlite3_prepare_v2(db, "SELECT instr(sql, '''oauth''') = 0 FROM sqlite_master WHERE name = 'picu_credential'", -1,
+                           &q, NULL) == SQLITE_OK) {
+        old = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0);
+    }
+    sqlite3_finalize(q);
+    return old;
+}
+
+static int credential_kinds(sqlite3 *db) {
+    int old = credential_old(db);
+    if (old <= 0) {
+        return old;
+    }
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    old = credential_old(db);
+    if (old < 0 || (old && sqlite3_exec(db,
+                                        CREDENTIAL_TABLE("picu_credential_new") ";"
+                                        "INSERT INTO picu_credential_new SELECT name, kind, sealed, created_ms, used_ms"
+                                        " FROM picu_credential;"
+                                        "DROP TABLE picu_credential;"
+                                        "ALTER TABLE picu_credential_new RENAME TO picu_credential;",
+                                        NULL, NULL, NULL) != SQLITE_OK)) {
+        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return -1;
+    }
+    return sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
 }
 
 /* The legacy JSON files, imported in one transaction, then deleted. A file
@@ -259,7 +304,7 @@ sqlite3 *pic_userdb(char *err, size_t errcap) {
     }
     if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, pic_platform_get()->vfs) != SQLITE_OK ||
         pic_userdb_settings(db) != 0 || sqlite3_exec(db, "PRAGMA journal_mode=WAL", NULL, NULL, NULL) != SQLITE_OK ||
-        pic_sqlar_register(db) != 0 || sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK || migrate(db) != 0) {
+        pic_sqlar_register(db) != 0 || sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK || credential_kinds(db) != 0 || migrate(db) != 0) {
         if (err) {
             (void)snprintf(err, errcap, "%s: %s", path, db ? sqlite3_errmsg(db) : "cannot open");
         }
@@ -343,6 +388,37 @@ int pic_settings_each(int (*fn)(void *ctx, const char *key, const char *value), 
     }
     sqlite3_finalize(q);
     return 0;
+}
+
+int pic_install_id(char out[37]) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    unsigned char b[16];
+    char fresh[37];
+    int rc = -1;
+    if (!db || pic_platform_get()->entropy(b, sizeof b) != 0) {
+        return -1;
+    }
+    b[6] = (unsigned char)((b[6] & 0x0f) | 0x40); /* version 4, RFC 9562 variant */
+    b[8] = (unsigned char)((b[8] & 0x3f) | 0x80);
+    (void)snprintf(fresh, sizeof fresh, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", b[0], b[1],
+                   b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    /* The first writer's id stands: a second process inserting at once keeps it. */
+    if (sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('install_id', ?1)", -1, &q, NULL) !=
+            SQLITE_OK ||
+        (sqlite3_bind_text(q, 1, fresh, -1, SQLITE_STATIC), sqlite3_step(q)) != SQLITE_DONE) {
+        sqlite3_finalize(q);
+        return -1;
+    }
+    sqlite3_finalize(q);
+    if (sqlite3_prepare_v2(db, "SELECT value FROM picu_meta WHERE key = 'install_id' AND length(value) = 36", -1, &q,
+                           NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW) {
+        memcpy(out, sqlite3_column_text(q, 0), 37);
+        rc = 0;
+    }
+    sqlite3_finalize(q);
+    return rc;
 }
 
 int pic_workspace_touch(const char *workspace, const char *journal) {

@@ -25,13 +25,30 @@ cannot touch a run.
 
 - Lapse compaction: `pic_generation.reason` (`lapse`), `idle_seconds` and `context_tokens`. Every cold
   cache with lapse compaction on is the context policy's PreRequest answer, a `pic_hook_run` row
-  (reason `lapse`, `ref` the turn) whose context carries its arm (`compact`, `holdout` or `small`,
-  under the floor) and mode (`trim` or `summary`). The first answer for a turn stands. `pic usage
+  (reason `lapse`, `ref` the turn, always 0: a lapse is only answered before a submission's first
+  request) whose context carries its arm (`compact`, `holdout` or `small`, under the floor), mode
+  (`trim` or `summary`) and calibration. The first answer for a turn stands. `pic usage
   --lapse` sums each answer's window: the done requests from it to the next in the session, by mode.
   Journals from before the seam keep their `pic_lapse` rows, read as summary mode.
+- Imported usage (`pic import --claude`): the `usage` of the reply's `pic_generation` row, as a
+  native reply's (`input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`,
+  `output_tokens`) plus `model` and `"imported":true`, with no `pic_tokens` or `pic_cost`. Lapse
+  calibration and the context estimate read it like any reply's; `pic usage --by-trial` skips rows
+  with `imported` (its token sums fall back to the raw fields, so the marker is what keeps them out
+  of spend), and cost sums read only `pic_cost`. A message id Claude Code wrote several times gives
+  one row, each field the largest seen; absent or non-integer fields are left out, and a reply with
+  none has no usage. It is written after the import's own chars/4 estimate, so that figure stays a
+  pure estimate. No schema change: `imported` is a key of the usage JSON.
 - Trial labels: `pic_submission.trial`.
 - The Pi lines hooks read: `picu_pi_session_line` in `~/.pic/pic.sqlite`.
 - Process records (`pic ps`): `picu_proc` in `~/.pic/pic.sqlite`.
+- Skill use, for ranking the skill list under its budget: `picu_skill_use(name, path, uses,
+  last_ms)` in `~/.pic/pic.sqlite`, keyed by the skill's name and the path it was discovered at.
+  skills.c adds a row on `/skill:NAME` and, through the tools' read observer
+  (`pic_tool_read_observer`, wired in main.c), on a read of a skill's file. The write waits 250 ms
+  at most and its failure is ignored. The score is `uses x max(0.5^(days since last_ms / 7),
+  0.1)`. The listing is built by skills.c, which reads `skillBudget` itself; core hands
+  `pic_system_prompt` only the model's context window.
 
 ## The manual in the binary
 
@@ -46,6 +63,17 @@ no plaintext key reaches the database, its WAL, a backup or a log. The sealing k
 passphrase, stretched with PBKDF2-HMAC-SHA256 (600,000 iterations, a random salt; both kept in
 `picu_credential_key` with a verifier, so a wrong passphrase is refused cleanly). What it protects
 against is in [credentials](../manual/credentials.md).
+
+A subscription sign-in is a row of kind `oauth`: a JSON object (`access`, `refresh`, `expires` in
+ms, and whatever else its flow keeps, such as OpenAI's issued `clientId`), sealed whole like a key.
+Core (`cred.c`) knows only that shape; the flows are bundled files (`oauth_*.c`, over `oauth.c`)
+that the composition root registers through `pic_cred_oauth_register`, so core names no provider and
+links without them. A refresh, before expiry (within a minute) or after a 401 (once per request),
+runs under an exclusive lock on `~/.pic/credential.lock`, not a database transaction, so no writer
+of `pic.sqlite` waits on the network. Inside the lock the row is read again: when another process
+already replaced the refused token, its token is used and the refresh token, which may rotate, is
+not spent twice. A `picu_credential` made before the `oauth` kind is rebuilt once with the wider
+CHECK.
 
 ## The behavioural reference
 

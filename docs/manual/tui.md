@@ -1,7 +1,7 @@
 # The terminal interface
 
 `pic` in a terminal (or `pic tui`) opens the terminal interface; `pic tui -c` continues the latest
-conversation and `pic tui --session ID` that one.
+conversation and `pic tui --session ID` that one; `pic -r` opens with the conversation picker.
 
 In the terminal interface: `/` opens the command menu (`/model`, `/settings`, `/thinking`, `/tree`,
 `/fork`, `/compact`, `/export`, `/share`, `/resume` and the rest of Pi's commands); Alt+P picks a
@@ -31,6 +31,16 @@ inline in the scrollback instead. The `fullscreen*` settings choose what fullscr
 exit, the scrollbar, copy on select and the mouse wheel's step; see
 [settings](../reference/settings.md).
 
+## When a reply is ready
+
+When a reply finishes (or a request fails) and pic is waiting for you, it rings the terminal's bell
+and asks for a desktop notification ("pic: reply ready"), so the dock icon bounces or a notification
+appears while you are in another window. It does this only when the terminal has reported that the
+window lost focus, or, in a terminal that never reports focus, after a turn of 10 seconds or more.
+Nothing is sent after Esc stops a reply. Ghostty, iTerm2, kitty and WezTerm show the notification;
+foot and VTE terminals get theirs in the form they understand; Terminal.app and others ring the bell
+only. `pic settings notifyWhenDone false` turns it off.
+
 ## Transcript search (fullscreen)
 
 Pi's `tui.altScreen.search` (Ctrl+F, or Ctrl+Shift+F in a terminal that reports Shift on a Ctrl
@@ -52,4 +62,8 @@ case folding covers ASCII, Latin, Greek and Cyrillic.
   instructions, skills, templates and model catalog.
 - **`/changelog`** shows what changed in pic, newest last.
 - **`/fork`** opens the "Fork from Message" picker; see [sessions](sessions.md).
-- **`/login`** and **`/logout`** store and remove API keys; see [credentials](credentials.md).
+- **`/login`** lists the providers with what each uses now (a sign-in, a stored key, an environment
+  variable, nothing); choosing one asks for its method, then the key (masked; paste works) or the
+  sign-in, all in place. The store's passphrase is typed there too. Esc or Ctrl-C cancels, and a
+  running sign-in stops. **`/logout`** removes a sign-in or key. See [credentials](credentials.md)
+  and [subscription sign-in](sign-in.md).

@@ -7,12 +7,33 @@ here.
 
 - A session is a conversation in the journal, not a file; `pic export --pi` writes Pi session lines
   when you need them.
-- pic has no extensions and no subscription login.
-- There is no `--resume` or `-r`: continue the latest conversation with `-c`, another with
-  `--session ID`, or pick one with `/resume` in the terminal interface.
+- pic has no extensions. Subscription sign-in covers OpenAI's Sign in with ChatGPT and OpenRouter;
+  Pi's other sign-ins reuse first-party client ids or are refused by their providers' terms, so pic
+  leaves them out ([subscription sign-in](sign-in.md)).
+- `--resume` or `-r` opens the conversation picker inside the terminal interface, where Pi shows
+  its picker before the interface starts; leaving the picker with Esc starts a new conversation
+  where Pi exits. With `-p` or `--mode json` it is an error: use `-c` or `--session ID`.
+- `--no-session` keeps the conversation in a throwaway journal, a directory under `TMPDIR` that pic
+  removes when it exits (a killed pic can leave it behind). pic is durable, so a crash mid-request
+  loses the request, the one thing the journal exists to prevent; and `--db` is ignored. Nothing of
+  the conversation is exported for ctx.
+- `--session-id ID` takes Pi's id rules (letters, digits, `.`, `_`, `-`, at most 63 bytes here) and
+  joins the conversation with exactly that id, or creates it. Without the flag pic's own ids are
+  eight hex digits. In `-p` and the terminal interface only.
 - `/import` and `pic import` keep the text of a Pi session's messages, not its tool calls, images or
   other entries.
 - Settings are pic's own, in `~/.pic/pic.sqlite`; there are no project-level settings files.
+
+- Pi has no rewind. pic's `/rewind`, `pic rewind` and the RPC command `rewind` go back to an earlier
+  message and restore the conversation, the files write and edit changed, or both
+  ([rewind](rewind.md)). Esc twice on an empty editor opens it, where Pi opens `/tree`; the setting
+  `doubleEscapeAction` takes Pi's back.
+
+## Skills
+
+- The skill list in the system prompt has a budget (`skillBudget`, by default 1% of the context
+  window x 4 characters). Over it, long descriptions are cut and the least used skills are listed by
+  name only, with a warning; Pi lists every skill in full.
 
 ## Tools
 
@@ -23,8 +44,8 @@ here.
 
 ## Modes
 
-- `--mode json` is refused: pic's JSON events come with `--json`. `--mode rpc` is the only mode
-  besides the default.
+- `--mode json` is `-p --json`: Pi's JSON events, with the prompt from the arguments, with or
+  without `-p`. `--mode text` is the default and changes nothing.
 - pic has no MCP client: no `/mcp` and no `pi mcp`.
 
 ## RPC mode
@@ -33,8 +54,9 @@ Where pic differs: a session is a conversation in the journal, so `sessionFile` 
 `switch_session` takes a conversation id (or a file `pic export --pi` wrote) as `sessionPath`, and
 `get_entries` and `get_tree` cover the conversation's own path; a model or thinking change applies
 from the next request; `set_auto_retry` is saved as Pi's `retry.enabled`, which only RPC mode reads.
-pic has no extensions or subscription login, so `extension_ui_response`, `login` and `logout` are
-answered with an error that says so.
+pic has no extensions, so `extension_ui_response` is answered with an error that says so. Pi has no
+RPC commands for credentials; pic's `login` runs the browser sign-in (its messages on stderr,
+nothing pasted), `logout` removes a credential, and `get_auth_status` lists them.
 
 ## The terminal interface
 
@@ -46,6 +68,10 @@ answered with an error that says so.
   covers ASCII, Latin, Greek and Cyrillic ([the terminal
   interface](tui.md#transcript-search-fullscreen)).
 - pic does not generate Pi's terminal-palette `system` theme ([themes](themes.md)).
+- `system` and `light/dark` ask the terminal for its background colour before falling back to Pi's
+  `COLORFGBG` rule ([themes](themes.md)).
+- When a reply is ready and the window is not focused, pic rings the bell and asks for a desktop
+  notification; Pi sends neither ([the terminal interface](tui.md#when-a-reply-is-ready)).
 
 ## Benchmarks
 
