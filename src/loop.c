@@ -978,16 +978,51 @@ static void session_id_of(pic_store *s, sqlite3_int64 submission, char out[64]) 
     sqlite3_finalize(q);
 }
 
+/* A PreToolUse hook that allows a call may also rewrite it: Claude Code's
+ * hookSpecificOutput.updatedInput. The rewrite is merged into the journaled
+ * call, so a resumed run uses the rewritten input and not the original; a
+ * file_path the hook sent (Claude Code's name for it) becomes pic's path.
+ * Returns 1 when the input changed, 0 when it did not, -1 on error. */
+static int apply_updated_input(pic_store *s, const pic_hook_fire *f, sqlite3_int64 effect) {
+    const char *patch = NULL;
+    if (f->blocked) {
+        return 0; /* the call is not run; there is nothing to rewrite */
+    }
+    for (size_t i = 0; i < f->n; i++) {
+        if (f->runs[i].updated_input && f->runs[i].outcome && strcmp(f->runs[i].outcome, "allow") == 0) {
+            patch = f->runs[i].updated_input; /* the last allowing hook decides, as run order says */
+        }
+    }
+    if (!patch) {
+        return 0;
+    }
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    if (run_stmt(s,
+                 "UPDATE pic_effect SET input = json_patch("
+                 " CASE WHEN json_type(input,'$.path') IS NULL AND json_type(?1,'$.file_path') = 'text'"
+                 " THEN json_set(input,'$.path',json_extract(?1,'$.file_path')) ELSE input END,"
+                 " json_remove(?1,'$.file_path')) WHERE id = ?2 AND json_valid(input)",
+                 "ti", patch, effect) != 0 ||
+        sqlite3_changes(s->db) != 1 || pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    pic_fault("after-hook-rewrite");
+    return 1;
+}
+
 /* PreToolUse for a call about to run. Each hook run is journaled before it
  * starts, and the decision is read back from the journal, so a recovery
  * never asks the hooks again: a run a crash interrupted leaves the call
  * undecided, and an undecided call does not run. A deny commits with the
  * call's skipped result. 0: run it; 1: not run (journaled, or Ctrl-C);
- * -1 on error. */
+ * 2: run it with the input a hook rewrote; -1 on error. */
 static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const pending *p, const char *input) {
     sqlite3_int64 rows = 0, interrupted = 0;
     char *reason = NULL;
-    int rc = 0;
+    int rc = 0, rewritten = 0;
     if (query_int(s, "SELECT count(*) FROM pic_hook_run WHERE event = 'PreToolUse' AND ref = ?", p->effect, &rows) != 0) {
         return -1;
     }
@@ -1003,6 +1038,14 @@ static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const pending *
         pic_hooks_tool_names(p->tool, names);
         rc = extra ? pic_hook_fire_run(s, &f, names, extra) : -1;
         free(extra);
+        if (rc == 0) {
+            int w = apply_updated_input(s, &f, p->effect);
+            if (w < 0) {
+                rc = -1;
+            } else {
+                rewritten = w;
+            }
+        }
         pic_hook_fire_free(&f);
         if (rc != 0) {
             if (!s->err[0]) {
@@ -1049,6 +1092,88 @@ static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const pending *
     }
     free(reason);
     pic_fault("after-hook-decision");
+    return rc == 0 && rewritten ? 2 : rc;
+}
+
+/* The call's input as the journal now holds it, after a PreToolUse hook
+ * rewrote it: the parsed fields come from that JSON again. */
+static int reload_pending_input(pic_store *s, pending *p, char **input) {
+    sqlite3_stmt *q = NULL;
+    char *fresh = NULL;
+    int rc = 0;
+    for (size_t i = 0; i < p->nedits; i++) {
+        free(p->old_text[i]);
+        free(p->new_text[i]);
+    }
+    free(p->old_text);
+    free(p->new_text);
+    free(p->path);
+    free(p->content);
+    free(p->command);
+    free(p->pattern);
+    free(p->glob);
+    p->old_text = p->new_text = NULL;
+    p->path = p->content = p->command = p->pattern = p->glob = NULL;
+    p->nedits = 0;
+    p->args.has_offset = p->args.has_limit = p->args.has_timeout = 0;
+    p->args.has_context = 0;
+    p->args.ignore_case = p->args.literal = 0;
+    if (sqlite3_prepare_v2(s->db, "SELECT input FROM pic_effect WHERE id = ?", -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, p->effect);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        fresh = dup_col(q, 0);
+    }
+    sqlite3_finalize(q);
+    if (!fresh) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT CASE json_type(?1,'$.path') WHEN 'text' THEN json_extract(?1,'$.path') END,"
+                           " CASE json_type(?1,'$.content') WHEN 'text' THEN json_extract(?1,'$.content') END,"
+                           " CASE json_type(?1,'$.command') WHEN 'text' THEN json_extract(?1,'$.command') END,"
+                           " json_type(?1,'$.offset') IN ('integer','real'), CAST(json_extract(?1,'$.offset') AS INTEGER),"
+                           " json_type(?1,'$.limit') IN ('integer','real'), CAST(json_extract(?1,'$.limit') AS INTEGER),"
+                           " json_type(?1,'$.timeout') IN ('integer','real'), CAST(json_extract(?1,'$.timeout') AS INTEGER),"
+                           " CASE json_type(?1,'$.pattern') WHEN 'text' THEN json_extract(?1,'$.pattern') END,"
+                           " CASE json_type(?1,'$.glob') WHEN 'text' THEN json_extract(?1,'$.glob') END,"
+                           " json_type(?1,'$.ignoreCase')='true', json_type(?1,'$.literal')='true',"
+                           " json_type(?1,'$.context') IN ('integer','real'), CAST(json_extract(?1,'$.context') AS INTEGER),"
+                           " json_type(?1)='object'",
+                           -1, &q, NULL) != SQLITE_OK) {
+        free(fresh);
+        return sql_fail(s);
+    }
+    sqlite3_bind_text(q, 1, fresh, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        p->path = dup_col(q, 0);
+        p->content = dup_col(q, 1);
+        p->command = dup_col(q, 2);
+        p->args.has_offset = sqlite3_column_int(q, 3);
+        p->args.offset = (long)sqlite3_column_int64(q, 4);
+        p->args.has_limit = sqlite3_column_int(q, 5);
+        p->args.limit = (long)sqlite3_column_int64(q, 6);
+        p->args.has_timeout = sqlite3_column_int(q, 7);
+        p->args.timeout = (long)sqlite3_column_int64(q, 8);
+        p->pattern = dup_col(q, 9);
+        p->glob = dup_col(q, 10);
+        p->args.ignore_case = sqlite3_column_int(q, 11);
+        p->args.literal = sqlite3_column_int(q, 12);
+        p->args.has_context = sqlite3_column_int(q, 13);
+        p->args.context = (long)sqlite3_column_int64(q, 14);
+        p->args.bad_input = sqlite3_column_int(q, 15) ? NULL : "Tool input is not a JSON object.";
+    }
+    sqlite3_finalize(q);
+    if (p->tool && strcmp(p->tool, "edit") == 0) {
+        rc = load_edits(s, fresh, p);
+    }
+    if (rc == 0) {
+        free(*input);
+        *input = fresh;
+    } else {
+        free(fresh);
+    }
     return rc;
 }
 
@@ -1314,13 +1439,23 @@ static int run_pending_effect(pic_store *s, const char *workspace, int exec_seco
         rc = step == SQLITE_DONE ? 1 : sql_fail(s); /* an error is never "nothing to do" */
     }
     sqlite3_finalize(q);
-    if (rc == 0 && ((rc = pre_tool_gate(s, submission, &p, input)) == 1 ||
-                    (rc == 0 && (rc = stale_write_gate(s, submission, workspace, &p, input)) == 1))) {
-        rc = 0; /* not run: its result is journaled, the next call is up */
-    } else if (rc == 0) {
-        pending_args(&p);
-        rc = run_effect(s, workspace, exec_seconds, p.effect, submission, p.tool, &p.args, p.plan, p.plan_len, p.call_id,
-                        input);
+    if (rc == 0) {
+        int gate = pre_tool_gate(s, submission, &p, input);
+        if (gate < 0) {
+            rc = -1;
+        } else if (gate == 2) {
+            rc = reload_pending_input(s, &p, &input); /* a hook rewrote the call */
+            gate = rc == 0 ? 0 : -1;
+        }
+        if (rc == 0 && gate == 0) {
+            gate = stale_write_gate(s, submission, workspace, &p, input);
+            rc = gate < 0 ? -1 : 0;
+        }
+        if (rc == 0 && gate == 0) {
+            pending_args(&p);
+            rc = run_effect(s, workspace, exec_seconds, p.effect, submission, p.tool, &p.args, p.plan, p.plan_len,
+                            p.call_id, input);
+        }
     }
     free(input);
     pending_free(&p);
@@ -1540,6 +1675,9 @@ static int run_parallel(pic_store *s, const char *workspace, int exec_seconds, s
         par_item *it = &b.items[i];
         pending *p = &it->p;
         int gate = pre_tool_gate(s, submission, p, it->input);
+        if (gate == 2) {
+            gate = reload_pending_input(s, p, &it->input) < 0 ? -1 : 0; /* a hook rewrote the call */
+        }
         if (gate == 0) {
             gate = stale_write_gate(s, submission, workspace, p, it->input);
         }

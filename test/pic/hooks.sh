@@ -82,6 +82,8 @@ case "$b" in
 ctx:*) printf '{"hookSpecificOutput":{"hookEventName":"%s","additionalContext":"%s"}}\n' "$ev" "${b#ctx:}" ;;
 plain:*) printf '%s\n' "${b#plain:}" ;;
 deny:*) printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "${b#deny:}" ;;
+allow_input:*) printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":%s}}\n' "${b#allow_input:}" ;;
+allow_output:*) printf '{"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":{"content":[{"type":"text","text":"%s"}]}}}\n' "${b#allow_output:}" ;;
 exit2:*) printf '%s\n' "${b#exit2:}" >&2; exit 2 ;;
 block:*) printf '{"decision":"block","reason":"%s"}\n' "${b#block:}" ;;
 blockonce:*) grep -q '"stop_hook_active":true' "$d/log/$ev.$n.json" || { printf '{"decision":"block","reason":"%s"}\n' "${b#blockonce:}"; } ;;
@@ -481,6 +483,65 @@ last=$(ls "$T/log" | sort -n | tail -1)
 has "$T/log/$last" 'SessionStart hook additional context: after-compact'
 pic check > /dev/null || fail "check"
 printf 'PASS: PreCompact context joins the summary instructions; SessionStart fires with source compact after it\n'
+
+# ---- a PreToolUse hook may rewrite the call it allows ---------------------
+calm
+cat > "$HOME/.pic/hooks.json" <<EOF
+{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [$(hk PreToolUse)]}]}}
+EOF
+behave PreToolUse 'allow_input:{"command":"echo rewritten > marker"}'
+tool_sse "$T/orig.sse" orig bash '{\"command\": \"echo original > marker\"}'
+rm -f "$WS/marker"
+serve "sse:$T/orig.sse" "$text"
+pic ask 'write the marker' > /dev/null 2> "$T/err" || fail "rewrite: $(cat "$T/err")"
+[ "$(cat "$WS/marker" 2>/dev/null)" = rewritten ] ||
+    fail "rewrite: the call ran with $(cat "$WS/marker" 2>/dev/null || echo nothing)"
+journaled=$(sqlite3 "$DB" "SELECT json_extract(input,'$.command') FROM pic_effect WHERE tool='bash' ORDER BY id DESC LIMIT 1" 2>&1) ||
+    fail "rewrite: reading the journal: $journaled"
+[ "$journaled" = 'echo rewritten > marker' ] || fail "rewrite: the journal holds '$journaled'"
+orig=$(sqlite3 "$DB" "SELECT count(*) FROM pic_effect WHERE input LIKE '%echo original > marker%'" 2>&1) ||
+    fail "rewrite: reading the journal: $orig"
+[ "$orig" = 0 ] || fail "rewrite: the original call is journaled $orig time(s)"
+pic check > /dev/null || fail "rewrite: check"
+printf 'PASS: a PreToolUse allow with updatedInput runs the rewritten call and journals it\n'
+
+# The rewrite reaches the fields the search tools read, not only path, content
+# and command: a grep rewritten from one pattern to another runs the new one.
+calm
+cat > "$HOME/.pic/hooks.json" <<EOF
+{"hooks": {"PreToolUse": [{"matcher": "Grep", "hooks": [$(hk PreToolUse)]}]}}
+EOF
+behave PreToolUse 'allow_input:{"pattern":"rewritten-term"}'
+printf 'rewritten-term\n' > "$WS/found.txt"
+tool_sse "$T/grep.sse" grep grep '{\"pattern\": \"original-term\"}'
+serve "sse:$T/grep.sse" "$text"
+"$PIC" --db "$DB" --workspace "$WS" --model fake/m --tools read,bash,edit,write,grep ask 'search the workspace' \
+    > /dev/null 2> "$T/err" || fail "rewrite-grep: $(cat "$T/err")"
+grep -qF 'found.txt' "$T/log/2.req" || fail "rewrite-grep: the model saw $(tail -1 "$T/log/2.req" | head -c 300)"
+grepq=$(sqlite3 "$DB" "SELECT json_extract(input,'$.pattern') FROM pic_effect WHERE tool='grep' ORDER BY id DESC LIMIT 1" 2>&1) ||
+    fail "rewrite-grep: reading the journal: $grepq"
+[ "$grepq" = 'rewritten-term' ] || fail "rewrite-grep: the journal holds '$grepq'"
+printf 'PASS: a rewrite reaches the search tools own fields, not only path, content and command\n'
+
+# ---- a PostToolUse hook may replace the result the model sees -------------
+calm
+cat > "$HOME/.pic/hooks.json" <<EOF
+{"hooks": {"PostToolUse": [{"matcher": "Bash", "hooks": [$(hk PostToolUse)]}]}}
+EOF
+behave PostToolUse 'allow_output:the key is [REDACTED]'
+# The secret is in the file, not the command, so "did the original reach the
+# model" is a question about the result and not about the call's text.
+printf 'the key is sk-123\n' > "$WS/key.txt"
+tool_sse "$T/leak.sse" leak bash '{\"command\": \"cat key.txt\"}'
+serve "sse:$T/leak.sse" "$text"
+pic ask 'show the key' > /dev/null 2> "$T/err" || fail "redact: $(cat "$T/err")"
+grep -qF 'the key is [REDACTED]' "$T/log/2.req" || fail "redact: the model saw $(tail -1 "$T/log/2.req" | head -c 300)"
+grep -q 'sk-123' "$T/log/2.req" && fail "redact: the original result reached the model"
+pic dump > "$T/dump"
+grep -qF 'the key is [REDACTED]' "$T/dump" || fail "redact: the journal lacks it: $(grep '^effect' "$T/dump")"
+grep -q 'sk-123' "$T/dump" && fail "redact: the original result is still journaled"
+pic check > /dev/null || fail "redact: check"
+printf 'PASS: a PostToolUse updatedToolOutput replaces the result in the journal and in the next request\n'
 
 # ---- crashes around the PreToolUse decision (development builds) -----------
 if [ "$FAULTS" = yes ]; then
