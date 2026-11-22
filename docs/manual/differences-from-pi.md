@@ -24,6 +24,11 @@ here.
   other entries.
 - Settings are pic's own, in `~/.pic/pic.sqlite`; there are no project-level settings files.
 
+- Pi has no rewind. pic's `/rewind`, `pic rewind` and the RPC command `rewind` go back to an earlier
+  message and restore the conversation, the files write and edit changed, or both
+  ([rewind](rewind.md)). Esc twice on an empty editor opens it, where Pi opens `/tree`; the setting
+  `doubleEscapeAction` takes Pi's back.
+
 ## Skills
 
 - The skill list in the system prompt has a budget (`skillBudget`, by default 1% of the context

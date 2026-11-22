@@ -13,6 +13,7 @@ Typed in the terminal interface's editor. `/` opens the command menu: Tab comple
 | `/resume` | [ID] | resume another conversation |
 | `/name` | NAME | name this conversation |
 | `/session` | | show this conversation's info and stats |
+| `/rewind` | | go back to an earlier message: restore the conversation, the files, or both (Esc Esc) |
 | `/fork` | [ENTRY] | pick an earlier message to branch from (or give an ENTRY, see `pic log`) |
 | `/clone` | | duplicate this conversation at its current point |
 | `/compact` | [FOCUS] | summarize the history before the next message |

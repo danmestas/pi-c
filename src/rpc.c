@@ -1786,7 +1786,38 @@ static int journal_free(const char *type) {
     return 0;
 }
 
+/* A component's command (pic_rpc_host's), or NULL. */
+static const pic_rpc_command *component_command(const char *type) {
+    for (size_t i = 0; R.h && i < R.h->ncommands; i++) {
+        if (strcmp(R.h->commands[i]->type, type) == 0) {
+            return R.h->commands[i];
+        }
+    }
+    return NULL;
+}
+
+static void component_answer(pic_store *s, const char *line, const char *type, const pic_rpc_command *c) {
+    char *data = NULL, next[64] = "";
+    int switched = 0;
+    s->err[0] = '\0';
+    if (c->answer(s, R.sid, line, &data, &switched, next, sizeof next) != 0) {
+        fail(line, type, s->err[0] ? s->err : "failed");
+    } else {
+        if (switched) {
+            end_owned(s, "other");
+            if (next[0]) {
+                (void)snprintf(R.sid, sizeof R.sid, "%s", next);
+            } else {
+                fresh_sid(s);
+            }
+        }
+        ok(line, type, data);
+    }
+    free(data);
+}
+
 static void with_journal(const char *line, const char *type) {
+    const pic_rpc_command *cmd = component_command(type);
     pic_store own, *s = R.cur;
     if (!s) {
         if (open_journal(&own) != 0) {
@@ -1830,6 +1861,8 @@ static void with_journal(const char *line, const char *type) {
     } else if (strcmp(type, "new_session") == 0 || strcmp(type, "switch_session") == 0 || strcmp(type, "fork") == 0 ||
                strcmp(type, "clone") == 0) {
         session_change(s, line, type);
+    } else if (cmd) {
+        component_answer(s, line, type, cmd);
     } else {
         char msg[160];
         (void)snprintf(msg, sizeof msg, "Unknown command: %.100s", type);
