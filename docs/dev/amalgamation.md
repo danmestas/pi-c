@@ -42,9 +42,9 @@ The unit depends on every source, every header and `.inc` under `src/` and `tool
 `src/changelog.inc` and `src/manual.inc` are named because a clean tree does not have them yet. There
 is no per-file rebuild: any change recompiles the whole unit (a few seconds release, about ten with
 the sanitizers on a laptop), the price of a clean build that is faster and of testing the code that
-ships. `pic-lib.c` is the same unit without `main.c`, for `test_hooks` and `pic_bench`, which bring
-their own `main`. The small unit tests that link a few sources (`test_sse`, `test_tui`, ...) still
-compile those files themselves.
+ships. `pic-lib.c` is the same unit without `main.c`, for `test_hooks`, `test_adapter` and
+`pic_bench`, which bring their own `main`. The small unit tests that link a few sources
+(`test_sse`, `test_tui`, ...) still compile those files themselves.
 
 ## The collision rule
 
