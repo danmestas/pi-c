@@ -18,8 +18,15 @@ extern volatile sig_atomic_t pic_interrupted;
  * happen outside any transaction, so pic_side_ready may journal. */
 extern int pic_side_fd;
 extern void (*pic_side_ready)(void);
-/* Waits up to ms (0: only looks) for the side descriptor and serves it. */
+/* A third: the inbox's wake (inbox.c), readable when a message may be
+ * waiting for the running conversation; -1 when there is none. Served the
+ * same way, outside any transaction. */
+extern int pic_watch_fd;
+extern void (*pic_watch_ready)(void);
+/* Waits up to ms (0: only looks) for the side and watch descriptors and serves them. */
 void pic_side_poll(int ms);
+/* Whether pic_side_poll has a descriptor to wait on. */
+int pic_side_any(void);
 
 typedef struct pic_net pic_net;
 

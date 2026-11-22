@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "hooks.h"
+#include "inbox.h"
 #include "libfossil.h"
 #include "models.h"
 #include "net.h"
@@ -3256,7 +3257,7 @@ static int switch_provider(pic_store *s, pic_provider *provider, sqlite3_int64 s
     return rc;
 }
 
-int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds) {
+static int run_requests(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds) {
     int any_failed = 0;
     sqlite3_int64 open = 0; /* the request events are being sent for */
     char failure[PIC_ERR_CAP] = "";
@@ -3336,6 +3337,9 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
         open = submission;
         if (submission) {
             scope_processes(s, workspace, submission);
+            /* Messages from other processes (pic send, pic attach): this
+             * process holds the running request's lease, so it delivers. */
+            pic_inbox_poll(s);
         }
         if (pic_interrupted) { /* Ctrl-C: cancel this request, keep the rest for later */
             pic_interrupted = 0;
@@ -3381,6 +3385,12 @@ int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exe
             return -1;
         }
     }
+}
+
+int pic_run(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds) {
+    int rc = run_requests(s, workspace, provider, exec_seconds);
+    pic_inbox_stop();
+    return rc;
 }
 
 /* Canonical journal listing for tests and inspection. */

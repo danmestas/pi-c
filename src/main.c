@@ -12,11 +12,13 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "attach.h"
 #include "commands.h"
 #include "compact.h"
 #include "cred.h"
 #include "help.h"
 #include "hooks.h"
+#include "inbox.h"
 #include "input.h"
 #include "net.h"
 #include "oauth.h"
@@ -353,6 +355,8 @@ static void print_usage(FILE *out) {
           "  pic chat                   a plain line prompt\n"
           "  pic --mode rpc             Pi's RPC mode: JSONL commands on stdin\n"
           "  pic bash COMMAND           run and journal a command, as ! does in the terminal\n"
+          "  pic attach [-i] [-c | --session ID] [--format text]   watch (and steer) a running conversation\n"
+          "  pic send [--session ID] steer|follow_up|abort [TEXT]   message the conversation another pic runs\n"
           "\n"
           "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
@@ -1033,13 +1037,158 @@ static char *expand_template(void *workspace, const char *text) {
 }
 
 /* pic_run, reading --commands from stdin meanwhile when asked to. */
+/* pic send [--session ID] [--key K] [--expires SECS] [--wait] COMMAND-JSON
+ * | steer|follow_up|abort [TEXT...]: one message into the conversation's
+ * inbox, through the narrow open; delivered by the pic running it. */
+static int send_message_command(const char *db, int argc, char **argv) {
+    const char *session = "latest", *key = NULL, *type = NULL;
+    long expires = 0;
+    int wait = 0, k = 0, rc;
+    char sid[64], got[64], state[16], text[8192] = "";
+    char *line = NULL;
+    pic_store s;
+    pic_inbox_msg m;
+    for (; k < argc && argv[k][0] == '-'; k++) {
+        if (strcmp(argv[k], "--wait") == 0) {
+            wait = 1;
+        } else if (k + 1 >= argc) {
+            return usage();
+        } else if (strcmp(argv[k], "--session") == 0) {
+            session = argv[++k];
+        } else if (strcmp(argv[k], "--key") == 0) {
+            key = argv[++k];
+        } else if (strcmp(argv[k], "--expires") == 0) {
+            char *end = NULL;
+            expires = strtol(argv[++k], &end, 10);
+            if (!end || *end || expires < 1 || expires > PIC_INBOX_MAX_SECONDS) {
+                fputs("pic: --expires is 1 to 604800 seconds\n", stderr);
+                return 2;
+            }
+        } else {
+            return usage();
+        }
+    }
+    if (k >= argc) {
+        return usage();
+    }
+    if (argv[k][0] != '{') {
+        type = argv[k];
+        if (strcmp(type, "steer") != 0 && strcmp(type, "follow_up") != 0 && strcmp(type, "abort") != 0) {
+            fprintf(stderr, "pic: send takes steer, follow_up or abort (or one RPC command as JSON), not %s\n", type);
+            return 2;
+        }
+        for (int j = k + 1; j < argc; j++) {
+            size_t n = strlen(text);
+            if (n + strlen(argv[j]) + 2 > sizeof text) {
+                fputs("pic: the message is too long for the command line; send it as JSON\n", stderr);
+                return 2;
+            }
+            (void)snprintf(text + n, sizeof text - n, "%s%s", n ? " " : "", argv[j]);
+        }
+        if ((strcmp(type, "abort") == 0) != !text[0]) {
+            fputs(strcmp(type, "abort") == 0 ? "pic: abort takes no text\n" : "pic: a steer or follow-up needs its text\n", stderr);
+            return 2;
+        }
+    } else if (k + 1 != argc) {
+        return usage();
+    }
+    if (pic_open_narrow(&s, db) != 0 || pic_session_resolve(&s, session, sid, sizeof sid) != 0) {
+        fprintf(stderr, "pic: %s\n", s.err);
+        pic_close(&s);
+        return 1;
+    }
+    if (type) {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(s.db, "SELECT json_patch('{}', json_object('type', ?1, 'message', nullif(?2, '')))", -1, &q, NULL) ==
+            SQLITE_OK) {
+            sqlite3_bind_text(q, 1, type, -1, SQLITE_STATIC);
+            sqlite3_bind_text(q, 2, text, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                line = strdup((const char *)sqlite3_column_text(q, 0));
+            }
+        }
+        sqlite3_finalize(q);
+    }
+    memset(&m, 0, sizeof m);
+    m.session = sid;
+    m.key = key;
+    m.line = type ? line : argv[k];
+    m.sender = "cli";
+    m.expires_s = expires;
+    rc = m.line ? pic_inbox_accept(&s, &m, got, sizeof got, state, sizeof state) : -1;
+    free(line);
+    if (rc != 0) {
+        fprintf(stderr, "pic: %s\n", m.line ? s.err : "out of memory");
+        pic_close(&s);
+        return 1;
+    }
+    if (!wait) {
+        printf("%s %s\n", state, got);
+        pic_close(&s);
+        return 0;
+    }
+    for (;;) { /* --wait: until it is delivered, refused or expired; its response line */
+        char *response = NULL;
+        struct timespec ts = {0, 100000000L};
+        rc = pic_inbox_status(&s, got, state, sizeof state, &response);
+        if (rc != 0 || strcmp(state, "pending") != 0) {
+            if (rc == 0) {
+                puts(response ? response : state);
+            }
+            free(response);
+            break;
+        }
+        (void)nanosleep(&ts, NULL);
+    }
+    pic_close(&s);
+    return rc == 0 && strcmp(state, "delivered") == 0 ? 0 : 1;
+}
+
+/* pic attach [--session ID | -c] [--from SEQ] [--format json|text] [-i]
+ * [--no-follow]. */
+static int attach_command(const char *db, int argc, char **argv) {
+    pic_attach_options o = {db, "latest", -1, 0, 0, 1};
+    for (int k = 0; k < argc; k++) {
+        if (strcmp(argv[k], "-c") == 0 || strcmp(argv[k], "--continue") == 0) {
+            o.session = "latest";
+        } else if (strcmp(argv[k], "-i") == 0) {
+            o.interactive = 1;
+        } else if (strcmp(argv[k], "--no-follow") == 0) {
+            o.follow = 0;
+        } else if (k + 1 >= argc) {
+            return usage();
+        } else if (strcmp(argv[k], "--session") == 0) {
+            o.session = argv[++k];
+        } else if (strcmp(argv[k], "--from") == 0) {
+            char *end = NULL;
+            o.from = strtoll(argv[++k], &end, 10);
+            if (!end || *end || o.from < 0) {
+                fputs("pic: --from takes an entry number (0: the whole conversation)\n", stderr);
+                return 2;
+            }
+        } else if (strcmp(argv[k], "--format") == 0) {
+            k++;
+            if (strcmp(argv[k], "text") != 0 && strcmp(argv[k], "json") != 0) {
+                fputs("pic: --format is json or text\n", stderr);
+                return 2;
+            }
+            o.text = strcmp(argv[k], "text") == 0;
+        } else {
+            return usage();
+        }
+    }
+    return pic_attach_main(&o);
+}
+
+/* The command table is up in every run, so the inbox (pic send, pic
+ * attach) can deliver through it; --mode rpc has started its own. */
 static int run_with_commands(pic_store *s, const char *workspace, pic_provider *provider, int exec_seconds) {
-    int rc;
-    if (main_commands) {
-        pic_commands_start(s, STDIN_FILENO, expand_template, (void *)(uintptr_t)workspace);
+    int rc, own = !pic_commands_active();
+    if (own) {
+        pic_commands_start(s, main_commands ? STDIN_FILENO : -1, expand_template, (void *)(uintptr_t)workspace);
     }
     rc = pic_run(s, workspace, provider, exec_seconds);
-    if (main_commands) {
+    if (own) {
         pic_commands_stop();
     }
     return rc;
@@ -2340,6 +2489,13 @@ int main(int argc, char **argv) {
             return 1;
         }
         db = db_path;
+    }
+    /* Another process's conversation: the narrow open, no lease, no hooks. */
+    if (i < argc && strcmp(argv[i], "send") == 0) {
+        return send_message_command(db, argc - i - 1, argv + i + 1);
+    }
+    if (i < argc && strcmp(argv[i], "attach") == 0) {
+        return attach_command(db, argc - i - 1, argv + i + 1);
     }
     if (i < argc && strcmp(argv[i], "hooks") == 0 && argc - i == 1) {
         return pic_hooks_list(workspace, stdout) == 0 ? 0 : 1;

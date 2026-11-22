@@ -43,6 +43,13 @@ typedef struct pic_platform {
      * supplies its boot key here; a Keychain/libsecret source would go here
      * too. */
     int (*secret_key)(int fresh, unsigned char *buf, size_t cap, size_t *len, int *stretch, char *err, size_t errcap);
+    /* A descriptor that becomes readable when the file PATH is written
+     * (kqueue's EVFILT_VNODE, inotify), or -1 when this platform cannot
+     * watch it; the caller then stats it on a timer. watch_clear consumes
+     * what made it readable; watch_end ends it. NULL: no watch. */
+    int (*watch)(const char *path);
+    void (*watch_clear)(int fd);
+    void (*watch_end)(int fd);
 } pic_platform;
 
 /* This machine's: POSIX clocks, getentropy, flock, the filesystem. */

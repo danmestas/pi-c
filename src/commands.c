@@ -22,6 +22,8 @@ static struct {
     int own_fd;       /* the descriptor is ours to read (not the caller's) */
     int (*other)(void *ctx, const char *line, const char *type);
     void *other_ctx;
+    void (*sink)(void *ctx, const char *response); /* takes the response lines instead of the events' out */
+    void *sink_ctx;
 } cmd_cmd;
 
 /* Pi's response line: id echoed when the command had one; data (JSON) on
@@ -48,7 +50,11 @@ static void respond(const char *line, const char *command, int ok, const char *d
         sqlite3_bind_text(q, 5, error, -1, SQLITE_STATIC);
     }
     if (sqlite3_step(q) == SQLITE_ROW) {
-        pic_ev_line(cmd_cmd.s, (const char *)sqlite3_column_text(q, 0));
+        if (cmd_cmd.sink) {
+            cmd_cmd.sink(cmd_cmd.sink_ctx, (const char *)sqlite3_column_text(q, 0));
+        } else {
+            pic_ev_line(cmd_cmd.s, (const char *)sqlite3_column_text(q, 0));
+        }
     }
     sqlite3_finalize(q);
 }
@@ -272,6 +278,13 @@ void pic_commands_line(const char *line) {
     if (cmd_cmd.s && line[0]) {
         handle(line);
     }
+}
+
+int pic_commands_active(void) { return cmd_cmd.s != NULL; }
+
+void pic_commands_sink(void (*sink)(void *ctx, const char *response), void *ctx) {
+    cmd_cmd.sink = sink;
+    cmd_cmd.sink_ctx = ctx;
 }
 
 int pic_commands_enqueue(const char *line, const char *command, const char *type, const char *message) {

@@ -13,6 +13,7 @@
 #include "libfossil.h"
 #include "pic.h"
 #include "platform.h"
+#include "inbox.h"
 #include "sqlar.h"
 #include "userdb.h"
 
@@ -210,6 +211,34 @@ static const char schema_sql[] =
     "  created_ms INTEGER NOT NULL,"
     "  state TEXT NOT NULL DEFAULT 'done' CHECK(state IN ('started','done','interrupted','pending')));";
 
+/* The inbox (inbox.c). */
+static const char inbox_sql[] =
+    /* A message for a conversation from another process (inbox.c,
+     * docs/design/grapevine.md): one Pi RPC command line, inserted by its
+     * sender with no lease and delivered by the conversation's lease holder
+     * in one transaction with what it made. msg_key is the sender's
+     * idempotency key, kept for ever; command_hash (SHA3-256 of command)
+     * tells a retry from a conflict. target: an abort's request, the one
+     * running when it was sent. Pruned 7 days after it left pending:
+     * command and response become NULL, the key stays. */
+    "CREATE TABLE IF NOT EXISTS pic_inbox("
+    "  id INTEGER PRIMARY KEY,"
+    "  msg_key TEXT NOT NULL UNIQUE,"
+    "  command_hash TEXT NOT NULL,"
+    "  session_id TEXT NOT NULL,"
+    "  sender TEXT NOT NULL,"
+    "  command TEXT,"
+    "  hops INTEGER NOT NULL DEFAULT 0,"
+    "  target INTEGER,"
+    "  created_ms INTEGER NOT NULL,"
+    "  expires_ms INTEGER NOT NULL,"
+    "  state TEXT NOT NULL CHECK(state IN ('pending','delivered','refused','expired')),"
+    "  response TEXT,"
+    "  submission_id INTEGER,"
+    "  queued_id INTEGER,"
+    "  settled_ms INTEGER);"
+    "CREATE INDEX IF NOT EXISTS pic_inbox_waiting ON pic_inbox(session_id, state);";
+
 /* The file history (filelog.c). */
 static const char files_sql[] =
     /* A file as a write or edit (effect_id) found it before touching it, or
@@ -311,18 +340,49 @@ static void on_row_written(void *db, int op, const char *schema, const char *tab
 }
 #endif
 
+/* Inside pic_begin_outer's transaction, a begin is a savepoint, so code
+ * that keeps its own transaction (a queued message's) commits as part of
+ * the outer one (an inbox delivery's), or rolls back alone. */
 int pic_begin(pic_store *s) {
+    if (s->nest > 0) {
+        if (pic_exec(s, "SAVEPOINT pic_nested") != 0) {
+            return -1;
+        }
+        s->nest++;
+        return 0;
+    }
 #ifdef PIC_FAULTS
     no_open_read(s->db);
 #endif
     return pic_exec(s, "BEGIN IMMEDIATE");
 }
-int pic_commit(pic_store *s) { return pic_exec(s, "COMMIT"); }
+int pic_commit(pic_store *s) {
+    if (s->nest > 1) {
+        s->nest--;
+        return pic_exec(s, "RELEASE pic_nested");
+    }
+    s->nest = 0;
+    return pic_exec(s, "COMMIT");
+}
 
 void pic_rollback(pic_store *s) {
+    if (s->nest > 1) {
+        s->nest--;
+        (void)sqlite3_exec(s->db, "ROLLBACK TO pic_nested; RELEASE pic_nested", NULL, NULL, NULL);
+        return;
+    }
+    s->nest = 0;
     if (!sqlite3_get_autocommit(s->db)) {
         (void)sqlite3_exec(s->db, "ROLLBACK", NULL, NULL, NULL);
     }
+}
+
+int pic_begin_outer(pic_store *s) {
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    s->nest = 1;
+    return 0;
 }
 
 /* How long a write waits for another process's write transaction. They are
@@ -888,6 +948,9 @@ static int migrate_from_14(pic_store *s) {
  * tables, empty, so a rewind reaches back only to changes made from now on. */
 static int migrate_from_15(pic_store *s) { return pic_exec(s, "UPDATE pic_meta SET value='16' WHERE key='schema_version'"); }
 
+/* Version 16 had no inbox; the schema above has just created it, empty. */
+static int migrate_from_16(pic_store *s) { return pic_exec(s, "UPDATE pic_meta SET value='17' WHERE key='schema_version'"); }
+
 /* Steps an older journal up to the current version, one version at a time. */
 static int st_migrate(pic_store *s) {
     for (;;) {
@@ -927,6 +990,8 @@ static int st_migrate(pic_store *s) {
             rc = migrate_from_14(s);
         } else if (strcmp(version, "15") == 0) {
             rc = migrate_from_15(s);
+        } else if (strcmp(version, "16") == 0) {
+            rc = migrate_from_16(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }
@@ -1044,7 +1109,7 @@ int pic_open(pic_store *s, const char *db_path) {
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 ||
+    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 ||
         pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('schema_version','" PIC_SCHEMA_VERSION "')") != 0 ||
         schema_version_ok(s) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
@@ -1072,6 +1137,7 @@ int pic_open(pic_store *s, const char *db_path) {
         sqlite3_finalize(q);
         if (now - last >= 3600000LL || now < last) {
             (void)pic_prune(s, 0, &count, &bytes);
+            (void)pic_inbox_retain(s, now);
             s->err[0] = '\0';
         }
     }
@@ -1092,6 +1158,49 @@ void pic_close(pic_store *s) {
     free(s->lock_path);
     free(s->lease_dir);
     s->lock_path = s->lease_dir = NULL;
+}
+
+/* The narrow open (docs/design/grapevine.md): for a process that is not
+ * the journal's worker (a sender, an observer). The journal lock shared, so
+ * no migration runs under it; never created, migrated or recovered; refused
+ * unless it has this build's schema and belongs to this user. */
+int pic_open_narrow(pic_store *s, const char *db_path) {
+    struct stat st;
+    int rc;
+    memset(s, 0, sizeof *s);
+    s->lock_fd = -1;
+    if (host() && stat(db_path, &st) != 0) {
+        return st_fail(s, "no journal at %s", db_path);
+    }
+    if (host() && st.st_uid != getuid()) {
+        return st_fail(s, "%s belongs to another user", db_path);
+    }
+    if (lock_paths(s, db_path) != 0) {
+        return -1;
+    }
+    if ((rc = journal_lock(s, 1, LOCK_WAIT_MS)) != 0) {
+        return rc < 0 ? -1 : st_fail(s, "the journal is being migrated by another pic process; try again");
+    }
+    if (sqlite3_open_v2(db_path, &s->db, SQLITE_OPEN_READWRITE, pic_platform_get()->vfs) != SQLITE_OK) {
+        return st_fail(s, "cannot open %s: %s", db_path, s->db ? sqlite3_errmsg(s->db) : "no memory");
+    }
+    if (pic_busy_wait(s->db, JOURNAL_BUSY_MS) != 0 ||
+        pic_exec(s, "PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA foreign_keys=OFF") != 0) {
+        return -1;
+    }
+    if (!schema_current(s)) {
+        return st_fail(s, "the journal is not at schema " PIC_SCHEMA_VERSION "; run pic in it once to bring it up to date");
+    }
+    return 0;
+}
+
+int pic_bell_path(pic_store *s, const char *session, char *out, size_t cap) {
+    size_t n;
+    if (lease_path(s, session, out, cap) != 0) {
+        return -1;
+    }
+    n = strlen(out);
+    return n + sizeof ".bell" <= cap ? (memcpy(out + n, ".bell", sizeof ".bell"), 0) : st_fail(s, "database path too long");
 }
 
 #define STR_(x) #x
@@ -1244,6 +1353,18 @@ static const struct {
     {"kept pre-image without its bytes",
      "SELECT count(*) FROM pic_file_change c WHERE c.pre_kept=1 AND c.pre_exists=1 AND c.pre_hash IS NOT NULL"
      " AND NOT EXISTS (SELECT 1 FROM pic_blob b WHERE b.hash=c.pre_hash)"},
+    /* The inbox (inbox.c). A pruned row keeps its key and state only. */
+    {"inbox message without its expiry", "SELECT count(*) FROM pic_inbox WHERE expires_ms IS NULL"},
+    {"settled inbox message without its response, or with more than one thing it made, or an abort that made one",
+     "SELECT count(*) FROM pic_inbox WHERE state != 'pending' AND command IS NOT NULL AND (response IS NULL"
+     " OR (submission_id IS NOT NULL AND queued_id IS NOT NULL) OR (json_extract(command, '$.type') = 'abort'"
+     " AND coalesce(submission_id, queued_id) IS NOT NULL))"},
+    {"pending inbox message with a response or something it made",
+     "SELECT count(*) FROM pic_inbox WHERE state = 'pending' AND (command IS NULL OR response IS NOT NULL"
+     " OR submission_id IS NOT NULL OR queued_id IS NOT NULL)"},
+    {"inbox message's queued message missing or in another conversation",
+     "SELECT count(*) FROM pic_inbox i WHERE i.queued_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pic_queued q"
+     " WHERE q.id = i.queued_id AND q.session_id = i.session_id)"},
     {"unfinished write or edit with an after-image, or finished restore without its outcomes",
      "SELECT (SELECT count(*) FROM pic_file_change c JOIN pic_effect f ON f.id=c.effect_id"
      " WHERE f.state IN ('intent','started') AND c.post_exists IS NOT NULL)"

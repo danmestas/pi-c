@@ -1108,16 +1108,20 @@ static void supervise(const char *workspace, const char *command, int seconds, i
  * the supervisor to kill the command; it still reports. -1 on EOF or error. */
 static int pull(int report_fd, int gate_fd, int *told, char *dst, size_t n) {
     for (size_t got = 0; got < n;) {
-        struct pollfd p[2] = {{report_fd, POLLIN, 0}, {pic_side_ready ? pic_side_fd : -1, POLLIN, 0}};
+        struct pollfd p[3] = {{report_fd, POLLIN, 0}, {pic_side_ready ? pic_side_fd : -1, POLLIN, 0},
+                              {pic_watch_ready ? pic_watch_fd : -1, POLLIN, 0}};
         ssize_t r;
         if (pic_interrupted && !*told) {
             *told = write_all(gate_fd, "c", 1) == 0;
         }
-        if (poll(p, 2, 200) <= 0) {
+        if (poll(p, 3, 200) <= 0) {
             continue;
         }
-        if (p[1].revents) {
+        if (p[1].revents && pic_side_ready) {
             pic_side_ready();
+        }
+        if (p[2].revents && pic_watch_ready) {
+            pic_watch_ready();
         }
         if (p[0].revents == 0) {
             continue;
