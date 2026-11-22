@@ -232,10 +232,11 @@ for k in 1 2 3 4 5 6 7 8; do
     spids="$spids $!"
 done
 for p in $spids; do wait "$p" || fail "race: a sender failed"; done
-(printf 'BEGIN IMMEDIATE;\nINSERT INTO pic_meta(key, value) VALUES (%s, %s);\n' "'held'" "'1'"; sleep 2; printf 'COMMIT;\n') |
-    "$SQLITE3" "$DB" &
+rm -f "$T/locked"
+(printf '.timeout 30000\nBEGIN IMMEDIATE;\nINSERT INTO pic_meta(key, value) VALUES (%s, %s);\n.shell touch %s\n' "'held'" "'1'" "$T/locked"
+    sleep 2; printf 'COMMIT;\n') | "$SQLITE3" "$DB" &
 lpid=$!
-sleep 0.5
+exists "$T/locked"
 t0=$(date +%s)
 pic send --key held steer 'after the lock' > /dev/null || fail "race: the sender gave up on a held lock"
 t1=$(date +%s)
