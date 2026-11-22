@@ -64,12 +64,17 @@ a replay of 28 real long sessions it cut the cost of the next three requests by 
 same results. `--lapse off` (setting `lapseCompaction`) turns this off; `--lapse-floor` sets the
 size and `--lapse-seconds` the cache lifetime pic assumes. Details are in [benchmarks](benchmarks.md).
 
+Only the first request after you send a message counts as coming back: a slow tool call in the
+middle of a reply never compacts it.
+
 By default such a compaction makes no summary: pic keeps the newest messages, about
-`compaction.keepRecentTokens` (20000) of them, and drops everything older, so it costs no request
-at all. It cuts where one of your messages begins (inside one long task, where a reply begins),
-so a tool call always stays with its result, and the files read and modified are still listed. A SessionStart hook then runs with
-source `compact`, so a tool such as ctx can bring back what matters from the dropped part. Set
-`lapseMode` to `summary` for Pi's summary instead.
+`compaction.keepRecentTokens` (20000) tokens of them as the provider counts tokens, and drops
+everything older, so it costs no request at all. (pic estimates a token as four characters, which
+undercounts code; it corrects the estimate with the token count the provider reported for the
+conversation's last reply.) It cuts where one of your messages begins (inside one long task, where a
+reply begins), so a tool call always stays with its result, and the files read and modified are
+still listed. A SessionStart hook then runs with source `compact`, so a tool such as ctx can bring
+back what matters from the dropped part. Set `lapseMode` to `summary` for Pi's summary instead.
 
 To show what this saves rather than estimate it, pic leaves one such return in ten uncompacted, at
 random (setting `lapseHoldout`, from 0 to 1; 0 never holds one out). `pic usage --lapse` compares

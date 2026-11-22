@@ -3,8 +3,9 @@
 Three switches help compare runs of pic against each other:
 
 - **Lapse compaction.** `--lapse on|off` (`PIC_LAPSE`, setting `lapseCompaction`, default on)
-  compacts before a request when the conversation has been idle longer than the prompt cache lives
-  and its context is above a floor, since the cache is cold anyway. Idle time is the journal's clock
+  compacts before a submission's first request when the conversation has been idle longer than the
+  prompt cache lives and its context is above a floor, since the cache is cold anyway; tool calls
+  inside a submission never count, however long they take. Idle time is the journal's clock
   less the end of the conversation's last reply. The lifetime defaults to the cache retention in
   effect: 300 s, 3600 s with `cacheRetention` long (86400 s for OpenAI's 24-hour retention), and
   never for `none`; set it with `--lapse-seconds` (`PIC_LAPSE_SECONDS`, `lapseSeconds`). The floor

@@ -1899,14 +1899,15 @@ static char *summary_usage(pic_store *s, const char *model, char *usage, char *u
 
 /* What PreRequest is asked with (policy.h): the facts core owns, as JSON
  * (malloc'd). Idle is the journal's clock now less the end of the
- * conversation's last reply. */
-static char *request_facts(pic_store *s, const pic_provider *provider, sqlite3_int64 submission) {
+ * conversation's last reply; TURN 0 is the submission's first request. */
+static char *request_facts(pic_store *s, const pic_provider *provider, sqlite3_int64 submission, sqlite3_int64 turn) {
     sqlite3_stmt *q = NULL;
     char *out = NULL;
     if (sqlite3_prepare_v2(s->db,
                            PIC_CONTEXT_CTE "SELECT json_object('model', ?2, 'contextWindow', ?3, 'cacheSeconds', ?4, 'idleSeconds',"
                                            " (SELECT (CAST(unixepoch('subsec') * 1000 AS INTEGER) - max(e.created_ms)) / 1000"
-                                           " FROM pic_entry e JOIN p ON p.seq = e.seq WHERE e.kind IN ('assistant','answer')))",
+                                           " FROM pic_entry e JOIN p ON p.seq = e.seq WHERE e.kind IN ('assistant','answer')),"
+                                           " 'firstRequest', json(CASE WHEN ?5 = 0 THEN 'true' ELSE 'false' END))",
                            -1, &q, NULL) != SQLITE_OK) {
         return NULL;
     }
@@ -1914,6 +1915,7 @@ static char *request_facts(pic_store *s, const pic_provider *provider, sqlite3_i
     sqlite3_bind_text(q, 2, provider->model, -1, SQLITE_STATIC);
     sqlite3_bind_int64(q, 3, provider->context_window);
     sqlite3_bind_int64(q, 4, provider->cache_seconds);
+    sqlite3_bind_int64(q, 5, turn);
     if (sqlite3_step(q) == SQLITE_ROW) {
         out = dup_col(q, 0);
     }
@@ -1993,7 +1995,7 @@ static int compaction_summarize(pic_store *s, pic_provider *provider, const pic_
 static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 submission, sqlite3_int64 turn) {
     const pic_context_policy *pol = s->policy;
     sqlite3_stmt *q = NULL;
-    char *instructions = NULL, *usage = NULL, *summary = NULL, *mode = NULL, *reason = NULL;
+    char *instructions = NULL, *usage = NULL, *summary = NULL, *mode = NULL, *reason = NULL, *answer = NULL;
     char err[PIC_ERR_CAP] = "";
     int requested = 0, retryable = 0, rc;
     sqlite3_int64 attempts = 0, generation, seq, idle = -1;
@@ -2029,7 +2031,7 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
         if (done) {
             return 0;
         }
-        if (!(facts = request_facts(s, provider, submission))) {
+        if (!(facts = request_facts(s, provider, submission, turn))) {
             return sql_fail(s);
         }
         rc = pic_hooks_ask(s, "PreRequest", submission, turn, pol->name, pol->answer, facts, &a);
@@ -2050,12 +2052,15 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
             sqlite3_finalize(q);
         }
         reason = strdup(a.reason ? a.reason : "auto");
+        answer = a.context;
+        a.context = NULL;
         pic_hook_answer_free(&a);
     }
     if (!mode || !reason || (strcmp(mode, "summary") == 0 && !provider->summarize)) {
         free(instructions);
         free(mode);
         free(reason);
+        free(answer);
         return 0;
     }
     {
@@ -2064,6 +2069,7 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
             free(instructions);
             free(mode);
             free(reason);
+            free(answer);
             return -1;
         }
         if (extra) { /* what PreCompact hooks add joins the summary instructions */
@@ -2075,9 +2081,10 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
             sqlite3_free(joined);
         }
     }
-    rc = pol->plan(s->db, submission, provider->model, mode, instructions, &p);
+    rc = pol->plan(s->db, submission, provider->model, mode, answer, instructions, &p);
     free(instructions);
     free(mode);
+    free(answer);
     if (rc < 0) {
         free(reason);
         return sql_fail(s);
@@ -2264,7 +2271,7 @@ int pic_compact_now(pic_store *s, pic_provider *provider, const char *session, c
         sqlite3_free(both);
         instructions = joined;
     }
-    rc = pol->plan(s->db, owner, provider->model, "summary", instructions, &c);
+    rc = pol->plan(s->db, owner, provider->model, "summary", NULL, instructions, &c);
     free(joined);
     if (rc < 0) {
         return sql_fail(s);
