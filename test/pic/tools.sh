@@ -325,3 +325,12 @@ for point in after-started:1 after-exec:1; do
     printf 'Successfully replaced 1 block(s) in f.txt.\n' | expect "edit replayed from its plan after a crash at $point" 0
     [ "$(cat "$WS/f.txt")" = "$(printf 'alpha\nBETA')" ] || fail "edit $point: content"
 done
+
+# A relative --workspace: the file key is built from a relative path, which
+# must not grow past its buffer (ASan in the dev build catches it if it does).
+setup; mkdir "$T/rel"
+printf 'tool raw write {"path":"sub/../r.txt","content":"rel\\n"}\ntext done\n' > "$T/script"
+( cd "$T" && "$PIC" --db "$DB" --workspace rel submit job 'go' > /dev/null &&
+  "$PIC" --db "$DB" --workspace rel run --script "$T/script" 2> "$T/stderr" ) || fail "relative workspace: $(cat "$T/stderr")"
+[ "$(cat "$T/rel/r.txt")" = rel ] || fail "relative workspace: content"
+printf 'PASS: a relative --workspace writes through its normalized path\n'
