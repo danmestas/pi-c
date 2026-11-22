@@ -3122,15 +3122,24 @@ int main(int argc, char **argv) {
             pic_close(&s);
             return usage();
         }
-    } else if (strcmp(argv[i], "submit") == 0 && (argc - i == 3 || (argc - i == 5 && strcmp(argv[i + 3], "--session") == 0))) {
+    } else if (strcmp(argv[i], "submit") == 0 &&
+               (argc - i == 3 || (argc - i == 5 && (strcmp(argv[i + 3], "--session") == 0 || strcmp(argv[i + 3], "--new-session") == 0)))) {
         int duplicate = 0, fresh = 0;
         int64_t first = 0;
         char joined[64], sid[64] = "";
-        const char *session = argc - i == 5 ? argv[i + 4] : NULL;
+        const char *session = argc - i == 5 && strcmp(argv[i + 3], "--session") == 0 ? argv[i + 4] : NULL;
+        if (argc - i == 5 && !session) { /* --new-session ID: a new conversation with that id (pic remote's) */
+            if (!valid_session_id(argv[i + 4])) {
+                fprintf(stderr, "pic: --new-session: not a conversation id: %s\n", argv[i + 4]);
+                pic_close(&s);
+                return 2;
+            }
+            ask_new_id = argv[i + 4];
+        }
         rc = s.hooks && hook_conversation(&s, session, sid, &fresh, argv[i + 2], &first) != 0
                  ? -1
                  : pic_submit_hooked(&s, argv[i + 1], argv[i + 2], NULL, 0, fresh ? NULL : sid[0] ? sid : session,
-                                     fresh ? sid : NULL, first, &duplicate, joined, sizeof joined);
+                                     fresh ? sid : !session ? ask_new_id : NULL, first, &duplicate, joined, sizeof joined);
         if (rc == 0) {
             puts(duplicate ? "duplicate: already admitted" : "admitted");
         }

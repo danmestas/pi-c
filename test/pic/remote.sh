@@ -475,6 +475,42 @@ done
 "$PIC" --db "$DB" check > /dev/null || fail "crash: integrity"
 printf 'PASS: pic remote killed before or after a command'"'"'s commit: the phone'"'"'s retry makes it one row\n'
 
+# pic remote status: running, connected, the phones counted without the passphrase.
+env -u PIC_TEST_PASSPHRASE "$PIC" remote status > "$T/status.out" 2>&1 || fail "status: $(cat "$T/status.out")"
+grep -qF "pic remote is running (pid $RP): connected to $BASE; 2 phones paired" "$T/status.out" || fail "status: $(cat "$T/status.out")"
+env -u PIC_TEST_PASSPHRASE "$PIC" remote status --json > "$T/status.json"
+grep -qF '"running":true' "$T/status.json" && grep -qF '"state":"connected"' "$T/status.json" && grep -qF '"devices":2' "$T/status.json" ||
+    fail "status --json: $(cat "$T/status.json")"
+printf 'PASS: pic remote status says it runs, connected, with the phones paired\n'
+
+# A new conversation from the phone: every workspace is listed, even one with no conversation, and
+# a prompt to +W starts one there; its key again names the same conversation and starts nothing.
+SAVE_DB=$DB SAVE_WS=$WS SAVE_LOG=$LOG SAVE_SPID=$spid SAVE_MODELS=$PIC_MODELS_FILE
+spid=
+serve "sse:$S/text.sse" "sse:$S/text.sse"
+pic ask 'another workspace' > /dev/null 2> "$T/ask2.err" || fail "ask: $(cat "$T/ask2.err")"
+W2=$DB
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "workspaces":[{"id":"$W2"
+cmd k-newconv-00000001 {"type":"command","session":"+$W2","key":"k-newconv-00000001","payload":{"type":"prompt","message":"a new one"}}
+expect "key":"k-newconv-00000001","session":"$W2/
+send {"type":"command","session":"+$W2","key":"k-newconv-00000001","payload":{"type":"prompt","message":"a new one"}}
+expect "key":"k-newconv-00000001","session":"$W2/
+send {"type":"command","session":"+$T/nowhere","key":"k-newconv-00000002","payload":{"type":"prompt","message":"x"}}
+expect "no such workspace"
+EOS
+done_ok $PR "new conversation"
+until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-newconv-00000001'" answered
+[ "$(q "SELECT count(*) FROM pic_session")" = 2 ] || fail "new conversation: sessions: $(q 'SELECT id FROM pic_session')"
+NEW=$(q "SELECT session_id FROM pic_submission WHERE request_key LIKE 'rc:%:k-newconv-00000001'")
+named=$(grep -F '"key":"k-newconv-00000001"' "$T/ph1.run" | grep -o "\"session\":\"$W2/[a-z0-9]*\"" | sort -u)
+[ "$named" = "\"session\":\"$W2/$NEW\"" ] || fail "new conversation: the responses name $named, not $NEW"
+[ "$(q "SELECT count(*) FROM pic_submission WHERE request_key LIKE 'rc:%'")" = 1 ] || fail "new conversation: two requests"
+printf 'PASS: a phone starts a new conversation in any workspace pic knows; its key again starts nothing\n'
+kill "$spid" 2> /dev/null
+DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
+
 # Unpaired from the phone: its row goes, and its channel at the relay.
 script "$T/ph4" <<EOS
 send {"type":"ping"}
