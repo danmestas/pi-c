@@ -26,7 +26,7 @@ static int idle_seconds(void) {
 }
 #define DEADLINE_SECONDS 900 /* one whole request */
 #define ERROR_BODY_CAP 8192
-#define KEY_CAP PIC_CRED_KEY_CAP
+#define KEY_CAP PIC_CRED_TOKEN_CAP
 #define MAX_HEADERS 32
 
 char *pic_strdup(const char *s) {
@@ -150,13 +150,34 @@ static int request_headers(const pic_model *m, pic_auth_style auth, const char *
     return 0;
 }
 
+/* A 401 for a request that sent a subscription's access token: the token is
+ * refreshed (once per request, by the caller) and the auth line rewritten.
+ * 1 to send again; 0 when this is not such a request; -1 with err when the
+ * refresh failed. */
+static int refresh_auth(const pic_model *m, pic_auth_style auth, char *auth_line, size_t auth_cap, char *err,
+                        size_t errcap) {
+    static const char bearer[] = "Authorization: Bearer ";
+    char token[KEY_CAP];
+    int rc;
+    if (auth != PIC_AUTH_BEARER || strncmp(auth_line, bearer, sizeof bearer - 1) != 0 ||
+        pic_cred_source_of(m->provider, m->key_env, m->key_literal) != PIC_CRED_STORED_OAUTH) {
+        return 0;
+    }
+    rc = pic_cred_refresh(m->provider, auth_line + sizeof bearer - 1, token, sizeof token, err, errcap);
+    if (rc == 0) {
+        (void)snprintf(auth_line, auth_cap, "%s%s", bearer, token);
+    }
+    pic_cred_wipe(token, sizeof token);
+    return rc == 0 ? 1 : -1;
+}
+
 int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *url, pic_auth_style auth,
                     const char *const *extra, size_t nextra, const char *body, const pic_stream_decoder *dec,
                     char *request_id, size_t request_id_cap, int *retryable, char *err, size_t errcap) {
     char auth_line[KEY_CAP + 32], model_headers[sizeof m->headers];
     const char *headers[MAX_HEADERS];
     size_t nheaders = 0;
-    int rc = -1;
+    int rc = -1, refreshed = 0;
     *retryable = 0;
     if (request_id_cap) {
         request_id[0] = '\0';
@@ -205,6 +226,17 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
         }
         pic_sse_free(&sse);
         dec->end(dec->ctx);
+        if (post == 0 && resp.status == 401 && !refreshed) {
+            int again;
+            refreshed = 1;
+            if ((again = refresh_auth(m, auth, auth_line, sizeof auth_line, err, errcap)) != 0) {
+                if (again < 0) {
+                    break;
+                }
+                tryno--; /* the refused try does not count */
+                continue;
+            }
+        }
         transient = post != 0 ? !pic_net_tls_failed(net) : resp.status == 429 || resp.status == 529 || resp.status >= 500;
         if (post == 0) {
             error_text(s, resp.status, k.error_body, err, errcap);
@@ -266,7 +298,7 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
     char auth_line[KEY_CAP + 32], model_headers[sizeof m->headers];
     const char *headers[MAX_HEADERS];
     size_t nheaders = 0;
-    int rc = -1;
+    int rc = -1, refreshed = 0;
     *out = NULL;
     if (request_headers(m, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers, headers,
                         &nheaders, err, errcap) != 0) {
@@ -285,6 +317,18 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
             *out = g.buf;
             rc = 0;
             break;
+        }
+        if (post == 0 && resp.status == 401 && !refreshed) {
+            int again;
+            refreshed = 1;
+            if ((again = refresh_auth(m, auth, auth_line, sizeof auth_line, err, errcap)) != 0) {
+                free(g.buf);
+                if (again < 0) {
+                    break;
+                }
+                tryno--;
+                continue;
+            }
         }
         transient = post != 0 ? !pic_net_tls_failed(net) && !g.full
                               : resp.status == 429 || resp.status == 529 || resp.status >= 500;

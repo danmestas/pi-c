@@ -314,7 +314,7 @@ static int request(pic_net *net, const char *method, const char *url, const char
                    char *err, size_t errcap) {
     char host[256], *req, buf[16384];
     const char *path;
-    int tls, port, rc = -1;
+    int tls, port, rc = -1, typed = 0;
     size_t cap = 512 + strlen(url), len;
     if (parse_url(url, &tls, host, sizeof host, &port, &path) != 0) {
         (void)snprintf(err, errcap, "unsupported URL");
@@ -328,10 +328,13 @@ static int request(pic_net *net, const char *method, const char *url, const char
         (void)snprintf(err, errcap, "out of memory");
         return -1;
     }
+    for (size_t i = 0; i < nheaders; i++) {
+        typed = typed || strncasecmp(headers[i], "Content-Type:", 13) == 0;
+    }
     len = body_bytes ? (size_t)snprintf(req, cap,
-                                        "%s %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n"
+                                        "%s %s HTTP/1.1\r\nHost: %s\r\n%s"
                                         "Content-Length: %zu\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-                                        method, path, host, body_len)
+                                        method, path, host, typed ? "" : "Content-Type: application/json\r\n", body_len)
                      : (size_t)snprintf(req, cap,
                                         "%s %s HTTP/1.1\r\nHost: %s\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
                                         method, path, host);

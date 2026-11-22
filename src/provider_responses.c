@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cred.h"
 #include "openai_responses.h"
 #include "provider_http.h"
 
@@ -129,7 +130,9 @@ static char *pre_build_body(pic_store *s, const pre_state *st, const char *level
     sqlite3_stmt *q = NULL;
     pic_cache retention = pic_cache_retention();
     int key = retention != PIC_CACHE_NONE && session,
-        ttl24 = retention == PIC_CACHE_LONG && st->model.compat.supports_long_cache;
+        /* A subscription's token (Pi's Sign in with ChatGPT) is refused with prompt_cache_retention. */
+        ttl24 = retention == PIC_CACHE_LONG && st->model.compat.supports_long_cache &&
+                pic_cred_source_of(st->model.provider, st->model.key_env, st->model.key_literal) != PIC_CRED_STORED_OAUTH;
     char *body = NULL;
     const char *off_value = NULL;
     int on = strcmp(level, "off") != 0, off_state = pic_model_thinking_map(&st->model, "off", &off_value);

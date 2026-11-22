@@ -4284,8 +4284,9 @@ static void login(app *a, const char *arg) {
     }
 }
 
-static int add_key_name(void *ctx, const char *name, long long created_ms, long long used_ms) {
+static int add_key_name(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
     text *t = ctx;
+    (void)kind;
     (void)created_ms;
     (void)used_ms;
     if (t->len) {
