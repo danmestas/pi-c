@@ -1,7 +1,7 @@
 /* pic's only credential code. A key is fetched into a caller buffer just
  * before a request and wiped right after; it is never journaled, logged or
- * put in an error message. Keys come from the models file (a literal), an
- * environment variable, or pic's credential store: rows of picu_credential
+ * put in an error message. Keys come from pic's credential store, the models file (a
+ * literal) or an environment variable, in that order: rows of picu_credential
  * in ~/.pic/pic.sqlite, each sealed with ChaCha20-Poly1305 under a master
  * key that never touches the database; a subscription sign-in's tokens are
  * sealed the same way (see "subscription sign-in" below). The master key comes from the
@@ -23,9 +23,10 @@
 /* The largest subscription credential (its JSON object) pic stores. */
 #define PIC_CRED_OAUTH_CAP 32768
 
-/* Fetches PROVIDER's key: LITERAL (the models file's) if given, else the
- * variable ENV, else the store's key for PROVIDER, unlocking the store
- * (which may ask for the passphrase). A stored subscription sign-in gives
+/* Fetches PROVIDER's key, in Pi's order: the store's credential for PROVIDER
+ * (unlocking the store, which may ask for the passphrase), else LITERAL (the
+ * models file's), else the variable ENV. A stored credential that cannot be
+ * had is an error: it never falls back to the variable. A stored subscription sign-in gives
  * its access token, refreshed first when it expires within a minute. 0 with
  * the key in buf; 1 when nothing
  * is configured or stored (a server that needs no key); -1 with err (never
@@ -50,10 +51,13 @@ int pic_cred_each(int (*fn)(void *ctx, const char *name, const char *kind, long 
                   void *ctx);
 
 /* Where a request for PROVIDER would take its credential from, without
- * unlocking anything: the models file's literal, the variable ENV, a stored
- * API key, a stored subscription sign-in, or nothing. */
+ * unlocking anything, in the order pic_cred_get uses: a stored API key or
+ * sign-in, the models file's literal, the variable ENV, or nothing. */
 typedef enum { PIC_CRED_NONE, PIC_CRED_LITERAL, PIC_CRED_ENV, PIC_CRED_STORED_KEY, PIC_CRED_STORED_OAUTH } pic_cred_source;
 pic_cred_source pic_cred_source_of(const char *provider, const char *env, const char *literal);
+/* The source in use as a phrase, naming what it shadows: "stored key (in use;
+ * FOO_API_KEY also set)", "FOO_API_KEY (in use)", or "none". */
+void pic_cred_describe(const char *provider, const char *env, const char *literal, char *out, size_t cap);
 
 /* ---- subscription sign-in ---------------------------------------------------
  * The flows are provider code, outside core: the composition root registers
