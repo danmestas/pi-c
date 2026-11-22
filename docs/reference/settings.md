@@ -20,6 +20,7 @@ Settings live in `~/.pic/pic.sqlite`. Read and change them with `pic settings [K
 | `fullscreenScrollbar` | auto, always, hidden | auto | the fullscreen scrollbar |
 | `fullscreenCopyOnSelect` | true, false | true | copy a mouse selection to the clipboard |
 | `fullscreenWheelScrollLines` | auto, 1, 2, 3, 5, 10 | auto | lines per mouse wheel step |
+| `skillBudget` | characters | 1% of the model's context window x 4 | the most the system prompt's skill list may take; 0 is no limit; see Skills in `pic help prompts-and-skills` |
 | `compaction` | object | see below | Pi's compaction settings |
 | `compaction.enabled` | boolean | true | automatic compaction, overflow recovery included; not `pic compact` |
 | `compaction.reserveTokens` | tokens | 16384 | compact when the context passes the window minus this |

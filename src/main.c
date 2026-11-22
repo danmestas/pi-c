@@ -535,6 +535,28 @@ static int load_skills(pic_skills *s, const char *workspace, FILE *warn) {
     return pic_skills_load(s, workspace, pic_trust_get(realpath(workspace, real) ? real : workspace) == 1, warn);
 }
 
+/* On stderr, once, what the skill listing's budget cuts for a model with WINDOW
+ * tokens of context: nothing when it all fits. The terminal's children are
+ * silent (the terminal shows it itself, as a notice). */
+static void skills_budget_warning(const char *workspace, long window) {
+    static int done;
+    pic_skills skills;
+    char *listing, *warning = NULL;
+    if (done || main_commands) {
+        return;
+    }
+    done = 1;
+    if (load_skills(&skills, workspace, NULL) == 0) {
+        listing = pic_skills_prompt(&skills, window, &warning);
+        if (warning) {
+            fprintf(stderr, "pic: %s\n", warning);
+        }
+        free(listing);
+        free(warning);
+        pic_skills_free(&skills);
+    }
+}
+
 /* pic login PROVIDER: the key from the terminal with echo off, or from
  * stdin when it is not a terminal, sealed into the credential store (asking
  * for the store's passphrase, or a new one the first time). Pi's
@@ -1009,6 +1031,7 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     if (context_window >= 0) {
         provider.context_window = context_window;
     }
+    skills_budget_warning(workspace, provider.context_window);
     catch_interrupt();
     rc = run_with_commands(s, workspace, &provider, exec_seconds);
     provider.free(&provider);
@@ -1860,6 +1883,7 @@ int main(int argc, char **argv) {
         return usage();
     }
     pic_system_prompt_args(system_replace, system_append, system_nappend);
+    pic_tool_read_observer(pic_skills_note_read); /* a read of a skill's file counts as a use */
     if (bench_options() != 0) {
         return 2;
     }
@@ -2168,7 +2192,7 @@ int main(int argc, char **argv) {
             long counted = 0;
             if (pic_begin(&s) != 0) {
                 rc = -1;
-            } else if (pic_sync_session(&s, workspace, made_by.last) != 0 || pic_commit(&s) != 0) {
+            } else if (pic_sync_session(&s, workspace, 0, made_by.last) != 0 || pic_commit(&s) != 0) {
                 pic_rollback(&s);
                 rc = -1;
             } else if (model_provider(&provider, model, claude_url, workspace, s.err, sizeof s.err) != 0) {

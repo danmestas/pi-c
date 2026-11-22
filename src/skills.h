@@ -36,8 +36,20 @@ void pic_skills_free(pic_skills *s);
 const pic_skill *pic_skills_find(const pic_skills *s, const char *name);
 
 /* Pi's system prompt section for the skills the model may use (malloc'd, ""
- * when there are none), or NULL when out of memory. */
-char *pic_skills_prompt(const pic_skills *s);
+ * when there are none), or NULL when out of memory. It takes at most the
+ * skillBudget setting's characters, by default 1% of WINDOW tokens (the model's
+ * context window; 0: not known) at 4 characters a token. Over it, descriptions
+ * past 1536 characters are cut at a word, then the least used skills (see
+ * pic_skills_note_read) are listed by name and location only until it fits; a
+ * skill is never dropped. When WARNING is not NULL, *WARNING is a one-line
+ * message naming what the budget cut (malloc'd), or NULL when everything fits. */
+char *pic_skills_prompt(const pic_skills *s, long window, char **warning);
+
+/* Counts a use of the skill at PATH when it is a skill's file (the tools'
+ * read of it; /skill:NAME counts in pic_skills_expand). Ranking is
+ * uses x max(0.5^(days since last use / 7), 0.1), kept in picu_skill_use;
+ * recording is best effort. */
+void pic_skills_note_read(const char *path);
 
 /* TEXT as "/skill:NAME ARGS": 1 with *out the expansion (malloc'd), 0 when it
  * is not a command naming a known skill (the caller keeps TEXT), -1 when the

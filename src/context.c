@@ -243,7 +243,7 @@ char *pic_project_instructions(const char *workspace) {
     return t.buf;
 }
 
-char *pic_system_prompt(const char *workspace) {
+char *pic_system_prompt(const char *workspace, long context_window) {
     ctx_text t = {NULL, 0, 0, 0};
     char real[PATH_MAX], *instructions = pic_project_instructions(workspace);
     if (!instructions) {
@@ -297,7 +297,7 @@ char *pic_system_prompt(const char *workspace) {
         pic_skills skills;
         char *listing;
         if (pic_skills_load(&skills, real, pic_trust_get(real) == 1, NULL) == 0) {
-            listing = pic_skills_prompt(&skills);
+            listing = pic_skills_prompt(&skills, context_window, NULL);
             if (listing && *listing) {
                 adds(&t, "\n\n");
                 adds(&t, listing);

@@ -14,6 +14,12 @@ here.
   other entries.
 - Settings are pic's own, in `~/.pic/pic.sqlite`; there are no project-level settings files.
 
+## Skills
+
+- The skill list in the system prompt has a budget (`skillBudget`, by default 1% of the context
+  window x 4 characters). Over it, long descriptions are cut and the least used skills are listed by
+  name only, with a warning; Pi lists every skill in full.
+
 ## Tools
 
 - `write` replaces a file unconditionally in Pi. In pic it is refused once, with the file's current
