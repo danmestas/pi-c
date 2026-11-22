@@ -11,6 +11,7 @@
 
 #include <stddef.h>
 
+#include "cred.h"
 #include "net.h"
 #include "pic.h"
 #include "sse.h"

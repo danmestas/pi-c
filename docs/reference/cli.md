@@ -44,7 +44,9 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--force` | | `auth import` | seal a variable that is not the provider's own (nor a variant such as `ANTHROPIC_API_KEY_2`) |
 | `--no-browser` | | `auth login` | print the sign-in address and take the pasted redirect; open no browser |
 | `--all` | | `models`, `ps` | every model, not only those with a key; finished processes too |
-| `--refresh` | | `models` | fetch the model catalog now |
+| `--refresh` | | `models`, `auth status` | `models`: fetch the model catalog now; `auth status`: check the keys not checked in ten minutes, never asking for the passphrase |
+| `--check` | | `auth status` | first ask each provider's free check about every key, all at once |
+| `--active` | | `auth status` | with `--check` or `--refresh`: only the key each provider uses |
 | `--default` | NAME | `models` | save the default model (setting `defaultModel`) |
 | `--thinking-default` | LEVEL | `models` | save the default thinking level (setting `defaultThinkingLevel`) |
 | `--no-context` | | `bash` | journal the command without sending it to the model (`!!`) |

@@ -4885,7 +4885,8 @@ static int key_pick_provider(void *ctx, const char *provider) {
  * credential table, which the footer and /key read. Opening /key checks every key not checked in
  * ten minutes; starting up checks the active one, and gives up on it after two seconds. */
 static int keychk_start(app *a, const char *const *args, long limit_ms) {
-    if (getenv("PIC_NO_KEY_CHECKS")) { /* a test seam: no check goes out on its own */
+    const char *off = getenv("PIC_NO_KEY_CHECKS");
+    if (off && *off) { /* a test seam: no check goes out on its own */
         return 0;
     }
     if (a->keychk_on) {

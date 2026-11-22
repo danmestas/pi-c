@@ -56,7 +56,8 @@ adds its version header. `src/keyprobe.c` does the rest, for every probe alike:
 - Callers: `pic auth status --check|--refresh` (`src/main.c`) and the terminal interface, which
   runs `pic auth status --refresh` in a child (`src/tui/app.c`: `keychk_*`) so a slow provider
   cannot stall it. Print, JSON and RPC never call it. Tests set `PIC_PROBE_DEADLINE` (seconds) and
-  `PIC_NO_KEY_CHECKS` (the interface starts no check).
+  `PIC_NO_KEY_CHECKS` (the interface starts no check; `pty_drive` sets it unless the test says
+  otherwise).
 
 ## Adding one
 

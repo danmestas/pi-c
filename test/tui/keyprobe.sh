@@ -20,7 +20,8 @@ trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/ws" "$T/log" "$T/home"
 for v in $(env | sed -nE 's/^([A-Za-z0-9_]*_(API_KEY|TOKEN))=.*/\1/p'); do unset "$v"; done
-unset PIC_NO_KEY_CHECKS PIC_TEST_PASSPHRASE
+unset PIC_TEST_PASSPHRASE
+export PIC_NO_KEY_CHECKS= # pty_drive turns the interface's own checks off unless told otherwise
 KF="pic-keyprobe-fake-$$"
 KO="pic-keyprobe-openrouter-$$"
 export HOME="$T/home" PIC_MODELS_FILE="$T/models.json" PIC_MODEL_CATALOG=offline PIC_PI_EXPORT=0 T
