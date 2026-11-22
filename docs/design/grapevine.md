@@ -1,6 +1,6 @@
 # Grapevine: talking to a running pic
 
-Status: accepted, not started
+Status: accepted; stage 1 landed (with `pic attach`'s read side of stage 2; see [the inbox](../dev/inbox.md))
 
 Grapevine lets one process reach a conversation that another pic process is working: send it a
 command, read what it has done, and get an answer back. It follows [keel](keel.md) and comes before

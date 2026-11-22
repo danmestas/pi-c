@@ -47,6 +47,9 @@ here.
 - `--mode json` is `-p --json`: Pi's JSON events, with the prompt from the arguments, with or
   without `-p`. `--mode text` is the default and changes nothing.
 - pic has no MCP client: no `/mcp` and no `pi mcp`.
+- Pi's RPC mode is reachable only by the process that started it. pic also takes steers, follow-ups
+  and aborts from any process (`pic send`) and shows a running conversation to any number of
+  watchers (`pic attach`), through the journal: [remote control](remote-control.md).
 
 ## RPC mode
 
