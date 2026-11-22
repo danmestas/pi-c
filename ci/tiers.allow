@@ -5,10 +5,6 @@
 # ci/tiers.tsv. A seam that lands deletes its lines and lowers the number.
 include src/pic.h src/models.h pic.h carries pic_model in the store's request types; split a component-facing header when the first seam is cut
 include src/loop.c src/models.h loop.c prices replies and reads thinking levels from the registry; leaves with catalog rows
-include src/rpc.c src/catalog.h rpc.c answers model commands by calling the catalog; moves to the command registry
-include src/rpc.c src/compact.h rpc.c answers compaction commands by calling compact.c; moves to the command registry
-include src/rpc.c src/prompts.h rpc.c answers template commands by calling prompts.c; moves to the command registry
-include src/rpc.c src/skills.h rpc.c answers skill commands by calling skills.c; moves to the command registry
 include src/tui/app.c src/compact.h the client runs compaction directly; needs an RPC command
 include src/tui/app.c src/cred.h the client unlocks and stores credentials directly; unlocking stays local, the rest needs RPC commands
 include src/tui/app.c src/help.h the client shows pic help topics directly

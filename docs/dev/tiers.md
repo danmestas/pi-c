@@ -61,7 +61,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 47 |
-| bundled | 39 |
+| bundled | 41 |
 | client | 36 |
 | root | 1 |
 | data | 6 |
@@ -107,6 +107,8 @@ Generated; do not edit between the markers.
 | `src/import_pi.c` | bundled | - | pi | reads Pi sessions into conversations |
 | `src/input.c` | core | - | os | input and path helpers over the OS seam |
 | `src/input.h` | core | - | os | input helpers interface |
+| `src/listings.c` | bundled | rpc-command | pi | get_available_models and get_commands: the catalog, the models file, templates and skills in Pi's shapes |
+| `src/listings.h` | bundled | rpc-command | pi | listings interface |
 | `src/loop.c` | core | - | durability | admission, effects, recovery, generations; runs the compaction it is told to; still holds pricing and error wording |
 | `src/main.c` | root | - | durability | composition root: the one place allowed to name everything |
 | `src/model_catalog.inc` | data | - | vendor | dated snapshot of the model catalog |
@@ -140,8 +142,8 @@ Generated; do not edit between the markers.
 | `src/prune.c` | core | - | durability | retention of stored images and entries |
 | `src/rewind.c` | bundled | rpc-command | taste | rewind: which files go back to what, refusals, the conversation fork; over the file history |
 | `src/rewind.h` | bundled | rpc-command | taste | rewind interface |
-| `src/rpc.c` | core | - | pi | the RPC server; still answers model, skill and template commands directly |
-| `src/rpc.h` | core | - | pi | RPC server interface |
+| `src/rpc.c` | core | - | pi | the RPC server; dispatches components' commands through its registry |
+| `src/rpc.h` | core | - | pi | RPC server interface and the RPC command registry |
 | `src/search.c` | bundled | - | pi | the grep, find and ls tools |
 | `src/skills.c` | bundled | - | pi | skill discovery and expansion |
 | `src/skills.h` | bundled | - | pi | skill interface |

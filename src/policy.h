@@ -55,6 +55,12 @@ typedef struct pic_context_policy {
     void (*plan_free)(pic_compact_plan *p);
     /* Whether a request MODEL found too long is compacted and tried again. */
     int (*overflow)(const char *model);
+    /* Whether the component compacts on its own for MODEL (Pi's
+     * autoCompactionEnabled, as get_state reports it). */
+    int (*automatic)(const char *model);
+    /* The component's estimate of the context SUBMISSION's next request
+     * sends (Pi's, for get_session_stats and compact's result). 0, or -1. */
+    int (*tokens)(sqlite3 *db, int64_t submission, long *tokens);
 } pic_context_policy;
 
 #endif

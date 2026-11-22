@@ -21,6 +21,25 @@ The terminal interface is a module in the pic binary (`src/tui/`). It runs each 
 `pic --json` process and knows the run only through Pi's JSON events, so a fault in the interface
 cannot touch a run.
 
+## The RPC command registry
+
+`pic --mode rpc` (`src/rpc.c`, core) answers Pi's session commands itself and hands the rest to
+components by name, without including their headers. A component declares a `pic_rpc_command`
+(`src/rpc.h`): the command's name, a one-line help, flags, and an `answer` function over a
+`pic_rpc_call`. `PIC_RPC_JOURNAL_FREE` answers with no journal open; `PIC_RPC_IMMEDIATE` answers
+at once while a request runs instead of after it. The call carries the journal (or NULL), the
+conversation id, the model, the workspace and the command line; `answer` returns 0 with `data`
+(the response's JSON, or NULL), or -1 with `err`, and sets `switched` and `next` to move to
+another conversation. The response, its `id` and the errors are core's, so a command keeps Pi's
+shape whoever answers it.
+
+To add one: declare the entry in the component (`pic_rewind_rpc` in `src/rewind.c`,
+`pic_models_rpc` and `pic_commands_rpc` in `src/listings.c`), add it to `rpc_commands` in
+`src/main.c`, and give the command its row in docs/reference/rpc-commands.md; `make test-docs`
+finds the entry by its `pic_rpc_command NAME = {"type"` declaration. A name core answers itself
+cannot be taken. Core asks the registry too: `set_model`, `cycle_model` and `get_state` read the
+model list from whatever answers `get_available_models`, and with no component the list is empty.
+
 ## Where the manual's facts are kept
 
 - Lapse compaction: `pic_generation.reason` (`lapse`), `idle_seconds` and `context_tokens`. Every cold
