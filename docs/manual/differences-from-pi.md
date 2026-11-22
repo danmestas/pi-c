@@ -51,6 +51,10 @@ answered with an error that says so.
   covers ASCII, Latin, Greek and Cyrillic ([the terminal
   interface](tui.md#transcript-search-fullscreen)).
 - pic does not generate Pi's terminal-palette `system` theme ([themes](themes.md)).
+- `system` and `light/dark` ask the terminal for its background colour before falling back to Pi's
+  `COLORFGBG` rule ([themes](themes.md)).
+- When a reply is ready and the window is not focused, pic rings the bell and asks for a desktop
+  notification; Pi sends neither ([the terminal interface](tui.md#when-a-reply-is-ready)).
 
 ## Benchmarks
 

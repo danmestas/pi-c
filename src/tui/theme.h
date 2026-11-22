@@ -79,6 +79,9 @@ void tui_theme_follow_env(void);
 const tui_theme *tui_theme_current(void);
 /* Pi's dark/light decision from COLORFGBG ("fg;bg", "fg;xpm;bg"): 1 light, 0 dark; env NULL reads the environment. */
 int tui_terminal_light(const char *colorfgbg);
+/* What the terminal answered about its background (OSC 11): 1 light, 0 dark, -1 no answer. While known it
+ * decides tui_terminal_light(NULL) ahead of COLORFGBG. */
+void tui_terminal_light_set(int light);
 int tui_terminal_truecolor(void);
 
 /* The SGR sequence setting token T as the foreground, or as the background (the other slot's tokens work
