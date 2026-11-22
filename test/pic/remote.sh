@@ -32,7 +32,7 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 fail() {
     printf 'FAIL: %s\n' "$*" >&2
-    for f in "$T"/*.out "$T"/*.err "$T"/*.run; do [ -s "$f" ] && { printf -- '--- %s\n' "$f" >&2; tail -20 "$f" >&2; }; done
+    for f in "$T"/*.out "$T"/*.err "$T"/*.run "$HOME/.pic/remote.log"; do [ -s "$f" ] && { printf -- '--- %s\n' "$f" >&2; tail -20 "$f" >&2; }; done
     exit 1
 }
 bg() { pids="$pids $1"; }
@@ -251,6 +251,10 @@ done_ok() { # PID WHAT: the phone's script ran to its end
     [ "$rc" = 0 ] || fail "$2: phone exit $rc"
 }
 DEV1=$(uq "SELECT lower(hex(id)) FROM picu_remote_device WHERE paired_ms = (SELECT min(paired_ms) FROM picu_remote_device)")
+DEVJ=$("$PIC" remote devices --json)
+DEV1B=$("$SQLITE3" :memory: "SELECT substr(json_extract(value, '\$.origin'), 8) FROM json_each(json_extract('$DEVJ', '\$.devices'))
+    WHERE json_extract(value, '\$.id') = '$DEV1'")
+[ -n "$DEV1B" ] || fail "devices --json: no origin for $DEV1: $DEVJ"
 
 # A conversation to look at: one request, finished.
 # Connections: the first ask, the phone's prompt, the steer's hold, its reply and the follow-up, the
@@ -360,7 +364,7 @@ mark go-release
 expect "status":"answered"
 sleep 500
 count "key":"k-steer-0000000001","payload":{"type":"response","command":"steer","success":true 1
-count "message":{"role":"user","content":[{"type":"text","text":"steer from the phone"}]}}} 2
+count "message":{"role":"user","content":[{"type":"text","text":"steer from the phone"}]},"origin":"remote:$DEV1B"} 2
 EOS
 i=0
 until [ -e "$T/ph1/go-release" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "steer: the phone did not get its ack: $(cat "$T/ph1.run")"; sleep 0.05; done
@@ -576,7 +580,7 @@ if [ -n "${DRIVE:-}" ]; then
         until plain | grep -qF -- "$1"; do
             i=$((i + 1))
             [ "$i" -lt 300 ] || fail "tui: never saw $1: $(plain | grep -v '^\s*$' | tail -15)"
-            kill -0 "$TP" 2> /dev/null || fail "tui: the driver ended: $(cat "$T/tui.out")"
+            kill -0 "$TP" 2> /dev/null || fail "tui: the driver ended: $(cat "$T"/tui*.out): $(plain | grep -v '^\s*$' | tail -15)"
             sleep 0.1
         done
     }
@@ -620,4 +624,89 @@ if [ -n "${DRIVE:-}" ]; then
     gone $TP
     [ "$rc" = 0 ] || fail "tui: driver exit $rc: $(cat "$T/tui.out")"
     printf 'PASS: R then y resets remote control from /rc, the mailbox deleted\n'
+fi
+
+# Remote control from the Mac and the phone at once: /rc turns it on (pic remote detached, the key
+# handed down, it outlives the interface), a phone's prompt shows in the interface marked with the
+# phone's name, a message typed meanwhile steers it through the inbox, a pic remote that dies of a
+# signal is started again, and it keeps running after the interface exits.
+if [ -n "${DRIVE:-}" ]; then
+    offer
+    phone_pair "$T/phv" "Phone V2"
+    await "$PO" '"type":"code"'
+    echo y >&3
+    gone $PH
+    [ "$rc" = 0 ] || fail "v2 pair: phone exit $rc: $(cat "$T/phv.out")"
+    gone $PP
+    exec 3>&-
+    serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse"
+    pic ask 'mac question' > /dev/null 2> "$T/ask3.err" || fail "ask: $(cat "$T/ask3.err")"
+    SID2=$(q "SELECT id FROM pic_session ORDER BY updated_ms DESC LIMIT 1")
+    SESS2="$DB/$SID2"
+    TX="$T/tui2.tx"
+    mkfifo "$T/tui2.in"
+    env -u PIC_TEST_PASSPHRASE PIC_TEST_RC="-|testmac.local|1" "$DRIVE" "$TX" 220 70 \
+        "$PIC" --db "$DB" --workspace "$WS" --model fake/m -c < "$T/tui2.in" > "$T/tui2.out" 2>&1 &
+    TP=$!
+    bg $TP
+    exec 4> "$T/tui2.in"
+    say 'expect fake/m' 'send /rc\r' 'expect /rc goes on once it opens' 'send remote-test-pass\r' \
+        'expect Remote control is on: connected'
+    tx 'Remote control is on: connected'
+    "$PIC" remote status --json > "$T/v2status.json"
+    RCP=$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/v2status.json'), '\$.pid')")
+    TUIP=$(ps -axo pid=,ppid= | awk -v p="$TP" '$2 == p { print $1 }')
+    [ -n "$RCP" ] && [ "$(ps -o ppid= -p "$RCP" | tr -d ' ')" = "$TUIP" ] || fail "v2: pic remote $RCP is not the interface's ($TUIP)"
+    bg "$RCP"
+    [ "$(ps -o pgid= -p "$RCP" | tr -d ' ')" = "$RCP" ] || fail "v2: pic remote is not in a session of its own"
+    printf 'PASS: /rc turns remote control on: pic remote runs detached, connected, with the key handed down\n'
+    say 'send \e' 'wait 300'
+    script "$T/phv" <<EOF2
+cmd k-v2-prompt-000001 {"type":"command","session":"$SESS2","key":"k-v2-prompt-000001","payload":{"type":"prompt","message":"hello from the phone"}}
+expect "command":"prompt","success":true
+EOF2
+    done_ok $PR "v2 prompt"
+    say 'expect from Phone V2: hello from the phone' 'expect world'
+    tx 'from Phone V2: hello from the phone'
+    until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-v2-prompt-000001'" answered
+    tx 'world'
+    printf 'PASS: a prompt from the phone shows in the interface, marked with the phone'"'"'s name, and its reply\n'
+    # The phone starts a request that waits; a line typed in the interface meanwhile steers it.
+    rm -f "$WS/started" "$WS/release"
+    script "$T/phv" <<EOF2
+cmd k-v2-prompt-000002 {"type":"command","session":"$SESS2","key":"k-v2-prompt-000002","payload":{"type":"prompt","message":"hold from the phone"}}
+expect "command":"prompt","success":true
+EOF2
+    done_ok $PR "v2 hold"
+    i=0; until [ -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "v2 hold: did not start"; sleep 0.05; done
+    say 'expect A request from elsewhere is running here' 'send steer from the mac\r'
+    until_sql "SELECT count(*) FROM pic_inbox WHERE json_extract(command, '\$.message') = 'steer from the mac'" 1
+    touch "$WS/release"
+    until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-v2-prompt-000002'" answered
+    [ "$(q "SELECT count(*) FROM pic_entry WHERE kind = 'user' AND body = 'steer from the mac'")" = 1 ] || fail "v2 steer: entries"
+    [ "$(q "SELECT count(*) FROM pic_submission")" = 3 ] || fail "v2 steer: the line started a request of its own"
+    printf 'PASS: a line typed in the interface while the phone'"'"'s request runs steers it through the inbox\n'
+    # Killed: the interface starts it again. (The driver reads the screen only while it waits.)
+    say 'expect pic remote ended (signal 9); starting it again'
+    kill -9 "$RCP"
+    i=0
+    until "$PIC" remote status --json > "$T/v2status.json" && grep -qF '"state":"connected"' "$T/v2status.json" &&
+        ! grep -qF "\"pid\":$RCP," "$T/v2status.json"; do
+        i=$((i + 1))
+        [ "$i" -lt 300 ] || fail "v2 restart: $(cat "$T/v2status.json"): $(plain | grep -v "^\s*$" | tail -12)"
+        sleep 0.1
+    done
+    RCP2=$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/v2status.json'), '\$.pid')")
+    bg "$RCP2"
+    tx 'pic remote ended (signal 9); starting it again'
+    printf 'PASS: a pic remote killed while the interface runs is started again\n'
+    say 'send \x04\x04'
+    exec 4>&-
+    gone $TP
+    [ "$rc" = 0 ] || fail "v2: driver exit $rc: $(cat "$T/tui2.out")"
+    kill -0 "$RCP2" 2> /dev/null || fail "v2: pic remote ended with the interface"
+    "$PIC" remote stop > "$T/v2stop.out" 2>&1 || fail "v2 stop: $(cat "$T/v2stop.out")"
+    "$PIC" remote status > "$T/v2status.out"
+    grep -qF 'pic remote is not running' "$T/v2status.out" || fail "v2 stop: $(cat "$T/v2status.out")"
+    printf 'PASS: pic remote outlives the interface; pic remote stop ends it\n'
 fi

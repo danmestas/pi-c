@@ -215,6 +215,14 @@ static int att_maybe_end(att_state *a) {
     return rc;
 }
 
+/* Who sent a user entry, when it was not the person at this computer's terminal: the inbox row's
+ * sender for a delivered steer or follow-up, remote:DEVICE for a phone's prompt (its request key
+ * rc:DEVICE:KEY); NULL otherwise, which json_patch leaves out. */
+#define ATT_ORIGIN                                                                                                     \
+    "coalesce((SELECT i.sender FROM pic_inbox i JOIN pic_queued k ON k.id = i.queued_id WHERE k.entry_seq = e.seq),"   \
+    " CASE WHEN u.request_key LIKE 'rc:%:%' AND e.seq = (SELECT min(x.seq) FROM pic_entry x WHERE x.submission_id = u.id)" \
+    " THEN 'remote:' || substr(u.request_key, 4, instr(substr(u.request_key, 4), ':') - 1) END)"
+
 /* Every entry of the conversation after the last one shown, in seq order,
  * with the events around them. */
 static int att_entries(att_state *a) {
@@ -226,8 +234,8 @@ static int att_entries(att_state *a) {
             " (SELECT min(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id),"
             " json_patch('{}', json_object('type', 'agent_start', 'request', u.request_key, 'conversation', u.session_id, 'model', u.model)),"
             " CASE e.kind"
-            "  WHEN 'user' THEN json_object('type', 'message_end', 'seq', e.seq, 'message', json_object('role', 'user',"
-            "   'content', json_array(json_object('type', 'text', 'text', e.body))))"
+            "  WHEN 'user' THEN json_patch(json_object('type', 'message_end', 'seq', e.seq, 'message', json_object('role', 'user',"
+            "   'content', json_array(json_object('type', 'text', 'text', e.body)))), json_object('origin', " ATT_ORIGIN "))"
             "  WHEN 'tool_result' THEN json_object('type', 'tool_execution_end', 'seq', e.seq, 'toolCallId', f.call_id,"
             "   'toolName', f.tool, 'result', json_object('content', json_array(json_object('type', 'text', 'text', e.body))),"
             "   'isError', json(iif(f.is_error, 'true', 'false'))) END,"
@@ -240,8 +248,8 @@ static int att_entries(att_state *a) {
             "  ELSE coalesce((SELECT group_concat(json_extract(value, '$.text'), char(10)) FROM json_each(CASE WHEN"
             "   json_valid(e.body) THEN e.body ELSE '[]' END) WHERE json_extract(value, '$.type') = 'text'), '') END,"
             " coalesce(f.is_error, 0), coalesce(f.entry_seq, 0),"
-            " CASE WHEN e.kind = 'user' THEN json_object('type', 'message_start', 'message', json_object('role', 'user',"
-            "   'content', json_array(json_object('type', 'text', 'text', e.body)))) END"
+            " CASE WHEN e.kind = 'user' THEN json_patch(json_object('type', 'message_start', 'message', json_object('role', 'user',"
+            "   'content', json_array(json_object('type', 'text', 'text', e.body)))), json_object('origin', " ATT_ORIGIN ")) END"
             " FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id LEFT JOIN pic_effect f ON f.id = e.effect_id"
             " AND e.kind = 'tool_result'"
             " WHERE u.session_id = ?1 AND e.seq > ?2 ORDER BY e.seq",
@@ -694,7 +702,13 @@ static long long att_data_version(att_state *a) {
  * request running at the start counts as shown, so its end is shown. */
 static int att_start(att_state *a) {
     sqlite3_stmt *q = NULL;
-    if (a->o->from < 0) {
+    if (a->o->from == -2) { /* --from end: only what comes after now */
+        if (sqlite3_prepare_v2(a->s->db, "SELECT coalesce(max(seq), 0) FROM pic_entry", -1, &q, NULL) != SQLITE_OK) {
+            return att_sql_fail(a);
+        }
+        a->from = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int64(q, 0) : 0;
+        sqlite3_finalize(q);
+    } else if (a->o->from < 0) {
         if (sqlite3_prepare_v2(a->s->db,
                                "SELECT coalesce((SELECT min(e.seq) - 1 FROM pic_entry e WHERE e.submission_id ="
                                " (SELECT max(id) FROM pic_submission WHERE session_id = ?1)), 0)",

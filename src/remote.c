@@ -2310,9 +2310,7 @@ static int rmt_serve(const pic_remote_options *o, int detached) {
     rmt_status_write("starting", NULL, 0, 0, 0, NULL);
     /* At the terminal the passphrase is asked every time. Started by /rc (detached), the key is
      * the one the person at the terminal just unlocked, handed down on an inherited pipe. */
-    if (detached ? (pic_cred_state() == PIC_CRED_OPEN ? 0
-                                                       : (snprintf(err, sizeof err, "no unlocked key was handed down"), -1))
-                 : rmt_unlock_fresh(err, sizeof err) != 0) {
+    if ((detached ? pic_cred_unlock(err, sizeof err) : rmt_unlock_fresh(err, sizeof err)) != 0) {
         fprintf(stderr, "pic remote: %s\n", err);
         rmt_status_write("stopped", NULL, 0, 0, 0, err);
         return 1;
@@ -2880,12 +2878,14 @@ static int rmt_devices(int json) {
         char *out;
         (void)rmt_buf_add(&b, "[", 1);
         for (int i = 0; i < n; i++) {
-            char hex[33], paired[32], seen[32], *one;
+            char hex[33], idb[32], paired[32], seen[32], *one;
             rmt_hex(list[i].id, 16, hex);
+            pic_b64u_enc(list[i].id, 16, idb);
             (void)snprintf(paired, sizeof paired, "%lld", list[i].paired_ms);
             (void)snprintf(seen, sizeof seen, "%lld", list[i].seen_ms);
-            one = rmt_q("SELECT json_object('id', ?1, 'name', ?2, 'pairedMs', CAST(?3 AS INTEGER), 'seenMs', CAST(?4 AS INTEGER))", 4,
-                        hex, list[i].name, paired, seen);
+            one = rmt_q("SELECT json_object('id', ?1, 'name', ?2, 'pairedMs', CAST(?3 AS INTEGER), 'seenMs', CAST(?4 AS INTEGER),"
+                        " 'origin', 'remote:' || ?5)",
+                        5, hex, list[i].name, paired, seen, idb);
             if (one) {
                 if (b.len > 1) {
                     (void)rmt_buf_add(&b, ",", 1);

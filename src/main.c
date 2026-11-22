@@ -1421,9 +1421,10 @@ static int attach_command(const char *argv0, const char *db, const char *workspa
             o.session = argv[++k];
         } else if (strcmp(argv[k], "--from") == 0) {
             char *end = NULL;
-            o.from = strtoll(argv[++k], &end, 10);
-            if (!end || *end || o.from < 0) {
-                fputs("pic: --from takes an entry number (0: the whole conversation)\n", stderr);
+            o.from = strcmp(argv[k + 1], "end") == 0 ? (end = argv[k + 1] + 3, -2) : strtoll(argv[k + 1], &end, 10);
+            k++;
+            if (!end || *end || o.from < -2 || o.from == -1) {
+                fputs("pic: --from takes an entry number (0: the whole conversation) or end\n", stderr);
                 return 2;
             }
         } else if (strcmp(argv[k], "--format") == 0) {
