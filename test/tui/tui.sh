@@ -757,7 +757,7 @@ expect Copied last agent message to clipboard
 send \e
 wait 100
 send \e
-expect Conversation tree
+expect Rewind
 send \e
 send \x04\x04
 EOF2
@@ -1815,3 +1815,75 @@ send \x04\x04
 EOF2
 "$PIC" --db "$T/j21" --workspace "$T/ws11" check > /dev/null || fail "forks: integrity"
 printf 'PASS: the slash menu counts and scrolls; /resume shows forks under their parent\n'
+
+# /rewind (and Esc Esc on an empty editor): the conversation's messages,
+# newest first, with the files changed after each; then what to restore. A
+# file changed outside pic is refused and the rest restored only after a
+# yes. doubleEscapeAction tree gives Esc Esc back to Pi's /tree.
+mkdir -p "$T/ws12"
+p12() { "$PIC" --db "$T/j22" --workspace "$T/ws12" "$@"; }
+printf 'v0' > "$T/ws12/a.txt"
+printf 'tool write a.txt v1\twrite c.txt c1\ntext done\n' > "$T/rw1"
+printf 'tool write a.txt v2\twrite b.txt b1\ntext done\n' > "$T/rw2"
+p12 submit rw1 'first edit' > /dev/null && p12 run --script "$T/rw1" > /dev/null || fail "rewind: setup 1"
+rsid=$(p12 sessions --json | perl -ne 'print $1 if /"id":"([^"]+)"/' | head -n 1)
+p12 submit rw2 'second edit' --session "$rsid" > /dev/null && p12 run --script "$T/rw2" > /dev/null || fail "rewind: setup 2"
+drive12() { # NAME [pic args]: the twelfth workspace
+    name=$1
+    shift
+    "$DRIVE" "$T/$name.tx" 100 24 "$PIC" --tui-mode regular --db "$T/j22" --workspace "$T/ws12" --model fake/m "$@" ||
+        fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
+}
+drive12 rewindboth tui -c <<'EOF2'
+expect second edit
+send \e
+wait 100
+send \e
+expect Rewind
+expect second edit  (2 files changed after)
+expect first edit  (3 files changed after)
+send \r
+expect Restore conversation and files
+send \r
+expect restored a.txt
+expect deleted b.txt
+expect rewound: now in
+expect > second edit
+send \x15
+send \x04\x04
+EOF2
+[ "$(cat "$T/ws12/a.txt")" = v1 ] || fail "rewind: a.txt is $(cat "$T/ws12/a.txt")"
+[ ! -e "$T/ws12/b.txt" ] || fail "rewind: b.txt was not deleted"
+[ "$(p12 sessions | wc -l | tr -d ' ')" = 2 ] || fail "rewind: expected the conversation and its fork"
+printf 'mine' > "$T/ws12/a.txt"
+drive12 rewindrefuse tui -c <<'EOF2'
+expect first edit
+send /rewind\r
+expect Rewind
+send \r
+expect Restore conversation and files
+send \e[B
+send \e[B
+send \r
+expect Some files cannot be restored
+expect a.txt: it changed since pic last wrote it
+send \r
+expect deleted c.txt
+expect rewound the files
+send \x04\x04
+EOF2
+[ "$(cat "$T/ws12/a.txt")" = mine ] || fail "rewind: the changed file was overwritten"
+[ ! -e "$T/ws12/c.txt" ] || fail "rewind: the rest was not restored after the yes"
+"$PIC" settings doubleEscapeAction tree > /dev/null
+drive12 rewindtree tui -c <<'EOF2'
+expect first edit
+send \e
+wait 100
+send \e
+expect Conversation tree
+send \e
+send \x04\x04
+EOF2
+"$PIC" settings --unset doubleEscapeAction > /dev/null
+p12 check > /dev/null || fail "rewind: integrity"
+printf 'PASS: /rewind and Esc Esc pick a message and restore conversation and files; refusals ask first\n'

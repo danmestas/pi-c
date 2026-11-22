@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-22
 
+- New `/rewind` (also Esc twice on an empty editor, `pic rewind` and the RPC command `rewind`): go back to before an earlier message and restore the conversation, the files pic's write and edit tools changed after it, or both. Files changed since by you, a command or another conversation are never overwritten without asking, a rewind of files can be undone, and changes made by bash are not tracked. Set `doubleEscapeAction` to `tree` for Pi's Esc Esc.
 - Nothing user-facing yet: the design for letting one pic send steer, follow-up and abort messages to another running pic (docs/design/grapevine.md) is accepted.
 - A conversation you come back to after the prompt cache has expired is now compacted without a summary request: pic keeps the newest 20000 tokens or so, drops the rest and lists the files it had read and changed, so the compaction itself is free; a SessionStart hook (such as ctx's brief) runs after it with source `compact`. Set `lapseMode` to `summary` for the previous behaviour; `pic usage --lapse` reports each mode separately.
 

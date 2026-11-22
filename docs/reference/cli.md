@@ -18,7 +18,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--no-builtin-tools`, `-nbt` | | any command | no built-in tools |
 | `--tui-mode` | MODE | `tui` | fullscreen (the default) or regular; setting `tuiMode` |
 | `--theme`, `--use-theme` | NAME | `tui` | the colour theme for this run; setting `theme` |
-| `--json` | | `ask`, `run`, `bash`, listings | Pi's JSON events on stdout, or JSON output for a listing |
+| `--json` | | `ask`, `run`, `bash`, `rewind`, listings | Pi's JSON events on stdout, or JSON output for a listing |
 | `--stream` | | `ask`, `run` | stream the reply even when stdout is piped |
 | `--commands` | | `ask`, `run` with `--json` | Pi's RPC command lines on stdin steer the running request |
 | `--context-window` | TOKENS | any command | compact past this minus 16384; default: the model's, 0 never |
@@ -44,6 +44,11 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--at` | ENTRY | `fork` | fork after this entry |
 | `--summarize` | | `fork` | start the new conversation with a summary of the branch left behind |
 | `--instructions` | TEXT | `fork --summarize` | what the summary should focus on |
+| `--to` | ENTRY | `rewind` | rewind to before this user message |
+| `--files` | | `rewind` | restore only the files |
+| `--conversation` | | `rewind` | restore only the conversation |
+| `--force-partial` | | `rewind` | restore the files that can be, past the ones refused |
+| `--undo` | | `rewind` | put back the files the latest rewind changed |
 | `--script` | FILE | `run`, `fork --summarize` | a scripted provider, for tests |
 | `--api-url` | URL | `run`, `fork --summarize` | the provider's endpoint |
 | `--provider` | NAME | `run` | the provider to run against |
@@ -55,7 +60,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--count` | | `import --claude` | also count pic's first request on it by the provider's counter |
 | `--clear` | | `scoped-models` | cycle every model again |
 | `--set` | PATTERN... | `scoped-models` | the models Ctrl+P cycles |
-| `--list` | | `bug` | the bug reports kept |
+| `--list` | | `bug`, `rewind` | the bug reports kept; a conversation's messages to rewind to |
 | `--by-trial` | | `usage` | requests, tokens and cost by trial label |
 | `--dry-run` | | `prune` | report what would be dropped |
 | `--kill` | ID or `--all` | `ps` | stop a process pic started, by process group |
@@ -95,6 +100,10 @@ interface in a terminal.
 
 - `pic sessions [--json]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.
 - `pic tree --json [ID]`: the requests of ID's conversation tree, branches included.
+- `pic rewind [ID] --list`, `pic rewind [ID] --to ENTRY [--files | --conversation]
+  [--force-partial] [--json]`, `pic rewind [ID] --undo`: back to before a message, restoring the
+  conversation, the files write and edit changed, or both ([rewind](../manual/rewind.md)). Exits 3,
+  having done nothing, when a file is refused and `--force-partial` is not given.
 - `pic fork ID --at ENTRY --summarize [--instructions TEXT] [--script FILE | --api-url URL]`: Pi's
   `/tree` with a summary: a new conversation from ENTRY, with a summary of what ID leaves behind.
 - `pic export --html ID [PATH | -]`: a conversation as one self-contained HTML page (default `-`).

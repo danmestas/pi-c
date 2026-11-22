@@ -33,6 +33,7 @@ the same job, and Pi's stays as an alternate where it can; everything is overrid
 | `app.model.cycleBackward` | Shift+Ctrl+P, Ctrl+N | Shift+Ctrl+P | terminals drop the Shift on a Ctrl chord |
 | `tui.altScreen.pageUp`/`pageDown` | PageUp/PageDown, Shift+Up/Shift+Down | PageUp/PageDown | Mac keyboards reach PageUp as Fn+Up, which not every terminal passes |
 | `tui.altScreen.top`/`bottom` | Ctrl+Home/Ctrl+End, Shift+PageUp/Shift+PageDown | Ctrl+Home/Ctrl+End | Mac keyboards have no End key; the "Jump to latest" hint names the bound keys |
+| Esc twice on an empty editor | `/rewind` | `/tree` | Claude Code's Esc Esc rewinds; the setting `doubleEscapeAction` takes Pi's `tree` (or `fork`, `none`) back |
 | `tui.altScreen.search` | Shift+Ctrl+F, Ctrl+F | Shift+Ctrl+F (Ctrl+F on Windows) | Mac Terminal sends no Shift+Ctrl+F; Ctrl+F is also `tui.editor.cursorRight`: in fullscreen it opens the search (Right still moves the cursor), in regular mode it stays cursor right |
 
 ## Every action

@@ -256,7 +256,8 @@ typedef struct {
 /* Claude Code: Ctrl+D on an empty editor exits only when pressed twice within this long. */
 #define QUIT_WINDOW_MS 800
 
-enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK };
+enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK,
+       OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM };
 
 static volatile sig_atomic_t resized;
 static volatile pid_t child_pid; /* the running request, for on_stop */
@@ -3336,6 +3337,161 @@ static void fork_go(app *a) {
     free(row);
 }
 
+/* /rewind (Claude Code's, Esc Esc): this conversation's messages, newest
+ * first, each with how many files write and edit changed after it; then
+ * what to restore; then `pic rewind`, which refuses files changed since pic
+ * wrote them and does nothing until the rest is confirmed. */
+static void rewind_open(app *a) {
+    const char *args[] = {"rewind", a->conversation, "--list", NULL};
+    char *out = NULL;
+    if (a->working) {
+        notice(a, YELLOW, "a reply is running: stop it (esc) before rewinding");
+        return;
+    }
+    if (run_sync(a, args, &out) != 0 || !out) {
+        free(out);
+        return;
+    }
+    ov_open(a, OV_REWIND, "Rewind  (up/down \xc2\xb7 enter: choose what to restore \xc2\xb7 esc)",
+            "Go back to before a message. Changes made by bash or outside pic are not tracked.");
+    for (char *line = out, *nl; *line; line = nl ? nl + 1 : line + strlen(line)) {
+        char *seq, *text, label[512];
+        long long files;
+        nl = strchr(line, '\n');
+        if (nl) {
+            *nl = '\0';
+        }
+        seq = jget(a, line, "$.entry");
+        text = jget(a, line, "$.text");
+        files = jnum(a, line, "$.files");
+        if (seq && text) {
+            for (char *c = text; *c; c++) {
+                *c = *c == '\n' ? ' ' : *c;
+            }
+            if (files) {
+                (void)snprintf(label, sizeof label, "%.440s  (%lld file%s changed after)", text, files, files == 1 ? "" : "s");
+            } else {
+                (void)snprintf(label, sizeof label, "%.440s  (no file changes after)", text);
+            }
+            ov_add(a, label, seq, 0);
+        }
+        free(seq);
+        free(text);
+        if (!nl) {
+            break;
+        }
+    }
+    free(out);
+    if (!a->ov_n) {
+        ov_free(a);
+        notice(a, DIM, "No messages to rewind to");
+        return;
+    }
+    ov_refilter(a);
+}
+
+static void rewind_choose(app *a) {
+    char seq[32], id[64];
+    (void)snprintf(seq, sizeof seq, "%s", a->ov_id[a->ov_order[a->ov_sel]]);
+    ov_open(a, OV_REWIND_MODE, "Restore to before this message?  (up/down \xc2\xb7 enter \xc2\xb7 esc)",
+            "The conversation forks before the message (the old one stays in /resume); files go back to how they were.");
+    (void)snprintf(id, sizeof id, "both %s", seq);
+    ov_add(a, "Restore conversation and files", id, 0);
+    (void)snprintf(id, sizeof id, "conversation %s", seq);
+    ov_add(a, "Restore conversation only", id, 0);
+    (void)snprintf(id, sizeof id, "files %s", seq);
+    ov_add(a, "Restore files only", id, 0);
+    ov_add(a, "Never mind", "cancel", 0);
+    ov_refilter(a);
+}
+
+/* Runs the rewind ID names ("MODE SEQ"); FORCE restores what was not refused. */
+static void rewind_go(app *a, const char *id, int force) {
+    char mode[16] = "", seq[32] = "", *out = NULL, *conv, *text;
+    const char *args[10];
+    int n = 0, rc;
+    if (sscanf(id, "%15s %31s", mode, seq) != 2) {
+        ov_free(a);
+        return;
+    }
+    ov_free(a);
+    args[n++] = "rewind";
+    args[n++] = a->conversation;
+    args[n++] = "--to";
+    args[n++] = seq;
+    if (strcmp(mode, "both") != 0) {
+        args[n++] = strcmp(mode, "files") == 0 ? "--files" : "--conversation";
+    }
+    if (force) {
+        args[n++] = "--force-partial";
+    }
+    args[n++] = "--json";
+    args[n] = NULL;
+    rc = run_sync(a, args, &out);
+    if (rc == 3 && out) { /* refused: nothing done yet */
+        char hint[1024] = "", key[48], *path, *why, again[64];
+        size_t used = 0;
+        for (int i = 0; i < 8; i++) {
+            (void)snprintf(key, sizeof key, "$.refused[%d].path", i);
+            if (!(path = jget(a, out, key))) {
+                break;
+            }
+            (void)snprintf(key, sizeof key, "$.refused[%d].why", i);
+            why = jget(a, out, key);
+            used += (size_t)snprintf(hint + used, sizeof hint - used, "%s%s: %s", used ? "; " : "", path, why ? why : "");
+            used = used < sizeof hint ? used : sizeof hint - 1;
+            free(path);
+            free(why);
+        }
+        ov_open(a, OV_REWIND_CONFIRM, "Some files cannot be restored. Restore the rest?  (up/down \xc2\xb7 enter \xc2\xb7 esc)", hint);
+        (void)snprintf(again, sizeof again, "%s %s", mode, seq);
+        ov_add(a, "Restore the rest", again, 0);
+        ov_add(a, "Cancel", "cancel", 0);
+        ov_refilter(a);
+        free(out);
+        return;
+    }
+    if (rc != 0 || !out) {
+        free(out);
+        return;
+    }
+    {
+        static const char *const kinds[] = {"restored", "deleted", "refused", "left", "failed"};
+        char key[48], *v, line[256];
+        for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
+            for (int i = 0; i < 64; i++) {
+                (void)snprintf(key, sizeof key, k == 2 ? "$.%s[%d].path" : "$.%s[%d]", kinds[k], i);
+                if (!(v = jget(a, out, key))) {
+                    break;
+                }
+                (void)snprintf(line, sizeof line, "%s %s", k < 2 ? kinds[k] : "not restored", v);
+                notice(a, k < 2 ? DIM : YELLOW, "%s", line);
+                free(v);
+            }
+        }
+    }
+    conv = jget(a, out, "$.conversation");
+    text = jget(a, out, "$.text");
+    if (conv) { /* the conversation went back: to a fork of it, or to a new one */
+        if (!a->working) {
+            hook_end(a, "other");
+        }
+        if (*conv) {
+            notice(a, DIM, "\xe2\x94\x80 rewound: now in %s \xe2\x94\x80", conv);
+            resume(a, conv);
+        } else {
+            a->conversation[0] = a->name[0] = a->unfinished[0] = '\0';
+            notice(a, DIM, "\xe2\x94\x80 rewound: a new conversation \xe2\x94\x80");
+        }
+        tui_editor_set(a->ed, text ? text : "");
+    } else {
+        notice(a, DIM, "\xe2\x94\x80 rewound the files \xe2\x94\x80");
+    }
+    free(conv);
+    free(text);
+    free(out);
+}
+
 /* Enter on a request: Pi asks whether to summarize the branch left behind
  * (unless branchSummary.skipPrompt), then continues from there. */
 static void tree_enter(app *a) {
@@ -3497,6 +3653,19 @@ static void ov_enter(app *a) {
     }
     if (a->ov == OV_FORK) {
         fork_go(a);
+        return;
+    }
+    if (a->ov == OV_REWIND) {
+        rewind_choose(a);
+        return;
+    }
+    if ((a->ov == OV_REWIND_MODE || a->ov == OV_REWIND_CONFIRM) && strcmp(a->ov_id[row], "cancel") != 0) {
+        (void)snprintf(id, sizeof id, "%s", a->ov_id[row]);
+        rewind_go(a, id, a->ov == OV_REWIND_CONFIRM);
+        return;
+    }
+    if (a->ov == OV_REWIND_MODE || a->ov == OV_REWIND_CONFIRM) {
+        ov_free(a);
         return;
     }
     (void)snprintf(id, sizeof id, "%s", a->ov_id[row]);
@@ -3748,6 +3917,7 @@ static const struct {
     {"name", "NAME", "name this conversation"},
     {"session", "", "show this conversation's info and stats"},
     {"fork", "[ENTRY]", "pick an earlier message to branch from (or give an ENTRY, see /log)"},
+    {"rewind", "", "go back to an earlier message: restore the conversation, the files, or both"},
     {"clone", "", "duplicate this conversation at its current point"},
     {"compact", "[FOCUS]", "summarize the history now"},
     {"copy", "", "copy the last reply"},
@@ -4460,7 +4630,7 @@ static void app_command(app *a, char *line) {
             compact_start(a, arg); /* Pi's "Nothing to compact (session too small)" */
         } else if (strcmp(line, "/name") == 0 || strcmp(line, "/fork") == 0 ||
             strcmp(line, "/session") == 0 || strcmp(line, "/clone") == 0 || strcmp(line, "/export") == 0 ||
-            strcmp(line, "/tree") == 0 || strcmp(line, "/share") == 0) {
+            strcmp(line, "/tree") == 0 || strcmp(line, "/share") == 0 || strcmp(line, "/rewind") == 0) {
             notice(a, RED, "%s needs a conversation: send a message first", line);
         } else {
             notice(a, RED, "unknown command %s (/help lists them)", line);
@@ -4473,6 +4643,8 @@ static void app_command(app *a, char *line) {
         }
     } else if (strcmp(line, "/fork") == 0 && !*arg) {
         fork_open(a);
+    } else if (strcmp(line, "/rewind") == 0) {
+        rewind_open(a);
     } else if (strcmp(line, "/fork") == 0 || strcmp(line, "/clone") == 0) {
         int at = strcmp(line, "/fork") == 0 && *arg;
         const char *args[] = {"fork", a->conversation, at ? "--at" : NULL, at ? arg : NULL, NULL};
@@ -5129,12 +5301,17 @@ static void on_key(app *a, tui_key *k) {
             } else {
                 a->esc_at = now;
             }
-        } else { /* Esc Esc on an empty editor: /tree */
+        } else { /* Esc Esc on an empty editor: /rewind (Claude Code's), or Pi's doubleEscapeAction */
             long now = now_ms();
             if (a->esc_at && now - a->esc_at < 500) {
-                char tree[] = "/tree";
+                char *v = pic_setting("doubleEscapeAction"), cmd[16];
                 a->esc_at = 0;
-                app_command(a, tree);
+                (void)snprintf(cmd, sizeof cmd, "/%s",
+                               v && (strcmp(v, "tree") == 0 || strcmp(v, "fork") == 0 || strcmp(v, "none") == 0) ? v : "rewind");
+                free(v);
+                if (strcmp(cmd, "/none") != 0) {
+                    app_command(a, cmd);
+                }
             } else {
                 a->esc_at = now;
             }
