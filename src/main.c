@@ -207,6 +207,17 @@ static void catch_interrupt(void) {
     (void)sigaction(SIGINT, &sa, NULL);
 }
 
+/* catch_interrupt, and SIGTERM the same way: a standalone request that is stopped while its hooks
+ * run (before it is admitted) still ends its conversation. */
+static void catch_interrupt_and_term(void) {
+    struct sigaction sa;
+    catch_interrupt();
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_interrupt;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGTERM, &sa, NULL);
+}
+
 /* ---- models and settings ------------------------------------------------ */
 
 static int usage(void);
@@ -1570,10 +1581,13 @@ static int hook_conversation(pic_store *s, const char *session, char sid[64], in
 static void end_own(pic_store *s, const char *sid) {
     if (s->hooks && sid[0] && !quiet && !pic_hooks_owned(s->hooks)) {
         char saved[PIC_ERR_CAP];
+        int interrupted = pic_interrupted;
         (void)snprintf(saved, sizeof saved, "%s", s->err);
+        pic_interrupted = 0; /* the signal that stopped the request must not stop the hook that tells of it */
         if (pic_hooks_session_end(s, sid, "other") != 0) {
             fprintf(stderr, "pic: warning: SessionEnd hooks: %s\n", s->err);
         }
+        pic_interrupted = interrupted;
         (void)snprintf(s->err, sizeof s->err, "%s", saved);
     }
 }
@@ -1613,6 +1627,9 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     }
     /* Hooks see the conversation before the prompt is admitted, so a new one
      * gets its id now; UserPromptSubmit may reject the prompt. */
+    if (s->hooks) {
+        catch_interrupt_and_term();
+    }
     if (s->hooks && hook_conversation(s, session, sid, &fresh, text, &first) != 0) {
         free(expanded);
         end_own(s, sid);
