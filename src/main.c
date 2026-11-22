@@ -356,7 +356,7 @@ static void print_usage(FILE *out) {
           "  pic --mode rpc             Pi's RPC mode: JSONL commands on stdin\n"
           "  pic bash COMMAND           run and journal a command, as ! does in the terminal\n"
           "  pic attach [-i] [-c | --session ID] [--format text]   watch (and steer) a running conversation\n"
-          "  pic send [--session ID] steer|follow_up|abort [TEXT]   message the conversation another pic runs\n"
+          "  pic send [--session ID] steer|follow_up|abort [TEXT]   message a conversation running elsewhere\n"
           "\n"
           "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
