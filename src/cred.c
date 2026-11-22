@@ -678,6 +678,13 @@ int pic_cred_get(const char *provider, const char *env, const char *literal, cha
         if (!env || !*env) {
             return 1; /* nothing configured and nothing stored: a server that needs no key */
         }
+        if (pic_cred_oauth_label(provider)) {
+            (void)snprintf(err, errcap,
+                           "%s is not set and nothing is stored for %s: run `pic auth login %s` (%s), or `pic login %s`"
+                           " for an API key",
+                           env, provider, provider, pic_cred_oauth_label(provider), provider);
+            return -1;
+        }
         (void)snprintf(err, errcap, "%s is not set and no key is stored for %s: run `pic login %s`", env,
                        provider && *provider ? provider : "this provider", provider && *provider ? provider : "PROVIDER");
         return -1;

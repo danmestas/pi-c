@@ -227,7 +227,7 @@ typedef struct {
     unsigned char *ov_on;
     size_t *ov_order, ov_m;
     int ov_n, ov_sel;
-    char *ov_data; /* /share: the page waiting for a yes */
+    char *ov_data; /* /share: the page waiting for a yes; the login choice: its provider */
     /* /tree: the entry chosen (and a conversation that ends there) while Pi's
      * "Summarize branch?" is asked; custom: the editor's next line is the
      * summary's instructions */
@@ -261,7 +261,7 @@ typedef struct {
 /* Claude Code: Ctrl+D on an empty editor exits only when pressed twice within this long. */
 #define QUIT_WINDOW_MS 800
 
-enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK };
+enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK, OV_LOGIN };
 
 static volatile sig_atomic_t resized;
 static volatile pid_t child_pid; /* the running request, for on_stop */
@@ -1214,12 +1214,30 @@ static int unlock_for(app *a, const char *model) {
 }
 
 static void request_started(app *a, const char *what);
+static void login_open(app *a, const char *provider, const char *why);
+static void login_subscription(app *a, const char *provider);
+static void login_key(app *a, const char *provider);
+
+/* The request's provider needs a credential and has none: the login choice
+ * opens instead of a request that would fail (the message stays in the
+ * editor). 1 when it opened. */
+static int needs_login(app *a, const char *model) {
+    pic_model m;
+    char err[256], why[200];
+    if (pic_model_resolve(model, &m, err, sizeof err) != 0 || !m.key_env[0] ||
+        pic_cred_source_of(m.provider, m.key_env, m.key_literal) != PIC_CRED_NONE) {
+        return 0;
+    }
+    (void)snprintf(why, sizeof why, "%s has no credential: %s is not set and nothing is stored.", m.provider, m.key_env);
+    login_open(a, m.provider, why);
+    return 1;
+}
 
 static void start_request(app *a, const char *msg, const tui_attachment *images, size_t nimages) {
     const char *args[4 + 2 * PIC_REQUEST_IMAGES + 2];
     char paths[PIC_REQUEST_IMAGES][24];
     int fds[PIC_REQUEST_IMAGES], n = 0, nfd = 0, bad = 0;
-    if (unlock_for(a, a->model) != 0) {
+    if (needs_login(a, a->model) || unlock_for(a, a->model) != 0) {
         tui_editor_set(a->ed, msg);
         return;
     }
@@ -3665,6 +3683,17 @@ static void ov_enter(app *a) {
         ov_free(a);
         trust_save(a, strcmp(id, "yes") == 0);
         break;
+    case OV_LOGIN: {
+        char provider[64];
+        (void)snprintf(provider, sizeof provider, "%s", a->ov_data ? a->ov_data : "");
+        ov_free(a);
+        if (strcmp(id, "oauth") == 0) {
+            login_subscription(a, provider);
+        } else {
+            login_key(a, provider);
+        }
+        break;
+    }
     default: /* OV_SHARE */
         if (strcmp(id, "yes") == 0) {
             share_run(a);
@@ -3857,8 +3886,8 @@ static const struct {
     {"trust", "[yes|no]", "save the workspace trust decision"},
     {"changelog", "", "show what changed"},
     {"bug", "TEXT", "record a bug report (kept locally, sent nowhere)"},
-    {"login", "[PROVIDER]", "store a provider's API key, sealed (default: the model's provider)"},
-    {"logout", "[PROVIDER]", "remove a stored API key"},
+    {"login", "[PROVIDER]", "sign in with a subscription or store an API key, sealed (default: the model's provider)"},
+    {"logout", "[PROVIDER]", "remove a stored sign-in or API key"},
     {"hotkeys", "", "show keyboard shortcuts"},
     {"help", "[TOPIC]", "keys and commands, or a topic of the manual (pic help)"},
     {"quit", "", "quit pic"},
@@ -4247,22 +4276,66 @@ static const char hotkeys_extra[] =
     "Defaults that differ from Pi are in the README (Mac Terminal and iTerm2 send these without Option as Meta).\n"
     "Rebind any action in ~/.pic/keybindings.json (Pi's format); /reload applies it.";
 
-/* /login [PROVIDER]: pic login in this process, on the terminal (key and
- * passphrase with echo off), so the unlocked store serves this session's
- * requests without asking again. */
-static void login(app *a, const char *arg) {
+/* PROVIDER's settings into m: 0, or -1 with the notice shown. */
+static int login_provider(app *a, const char *provider, pic_model *m) {
+    char name[128], err[256];
+    (void)snprintf(name, sizeof name, "%s/x", provider);
+    if (pic_model_resolve(name, m, err, sizeof err) != 0 || strcmp(m->provider, provider) != 0) {
+        notice(a, RED, "unknown provider %s (/login PROVIDER; pic models --all lists them)", provider);
+        return -1;
+    }
+    return 0;
+}
+
+/* The login choice for PROVIDER: its subscription sign-in, when it has one,
+ * or an API key. */
+static void login_open(app *a, const char *provider, const char *why) {
+    const char *label = pic_cred_oauth_label(provider);
+    char title[160], row[160];
+    (void)snprintf(title, sizeof title, "Log in to %s  (up/down \xc2\xb7 enter: choose \xc2\xb7 esc)", provider);
+    ov_open(a, OV_LOGIN, title, why);
+    if (label) {
+        (void)snprintf(row, sizeof row, "%s (use your subscription)", label);
+        ov_add(a, row, "oauth", 0);
+    }
+    ov_add(a, "Paste an API key", "api_key", 0);
+    ov_refilter(a);
+    a->ov_data = strdup(provider);
+}
+
+/* PROVIDER's subscription sign-in on the terminal (the interface steps
+ * aside, as for a key), so the unlocked store serves this session. */
+static void login_subscription(app *a, const char *provider) {
     pic_model m;
-    char provider[64], name[128], key[2 * PIC_CRED_KEY_CAP], prompt[128], err[256] = "";
+    char err[512] = "";
+    int rc;
+    if (login_provider(a, provider, &m) != 0) {
+        return;
+    }
+    (void)tui_render_pause(a->r);
+    tui_term_restore();
+    printf("%s for %s.\n", pic_cred_oauth_label(provider), provider);
+    (void)fflush(stdout);
+    rc = pic_cred_oauth_login(provider, 0, err, sizeof err);
+    reset_screen(a);
+    if (rc != 0) {
+        notice(a, RED, "pic: %s", err);
+    } else if (m.key_env[0] && getenv(m.key_env) && *getenv(m.key_env)) {
+        notice(a, DIM, "Signed in to %s, sealed in ~/.pic/pic.sqlite; %s is set and takes precedence.", provider, m.key_env);
+    } else {
+        notice(a, DIM, "Signed in to %s (%s), sealed in ~/.pic/pic.sqlite.", provider, pic_cred_oauth_label(provider));
+    }
+}
+
+/* A key for PROVIDER, typed on the terminal (key and passphrase with echo
+ * off) in this process, so the unlocked store serves this session's
+ * requests without asking again. */
+static void login_key(app *a, const char *provider) {
+    pic_model m;
+    char key[2 * PIC_CRED_KEY_CAP], prompt[128], err[256] = "";
     long n;
     int rc = -1;
-    if (*arg) {
-        (void)snprintf(provider, sizeof provider, "%s", arg);
-    } else {
-        (void)snprintf(provider, sizeof provider, "%.*s", (int)strcspn(a->model, "/"), a->model);
-    }
-    (void)snprintf(name, sizeof name, "%s/x", provider);
-    if (pic_model_resolve(name, &m, err, sizeof err) != 0 || strcmp(m.provider, provider) != 0) {
-        notice(a, RED, "unknown provider %s (/login PROVIDER; pic models --all lists them)", provider);
+    if (login_provider(a, provider, &m) != 0) {
         return;
     }
     (void)tui_render_pause(a->r);
@@ -4284,6 +4357,26 @@ static void login(app *a, const char *arg) {
     }
 }
 
+/* /login [PROVIDER] (default: the model's): the choice when PROVIDER has a
+ * subscription sign-in, else the key prompt. */
+static void login(app *a, const char *arg) {
+    pic_model m;
+    char provider[64];
+    if (*arg) {
+        (void)snprintf(provider, sizeof provider, "%s", arg);
+    } else {
+        (void)snprintf(provider, sizeof provider, "%.*s", (int)strcspn(a->model, "/"), a->model);
+    }
+    if (login_provider(a, provider, &m) != 0) {
+        return;
+    }
+    if (pic_cred_oauth_label(provider)) {
+        login_open(a, provider, "Signing in stores the subscription's tokens, sealed, in ~/.pic/pic.sqlite.");
+    } else {
+        login_key(a, provider);
+    }
+}
+
 static int add_key_name(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
     text *t = ctx;
     (void)kind;
@@ -4298,6 +4391,7 @@ static int add_key_name(void *ctx, const char *name, const char *kind, long long
 
 /* /logout [PROVIDER]: without one, the stored names (Pi lists them). */
 static void logout(app *a, const char *arg) {
+    pic_cred_source was;
     if (!*arg) {
         text t = {NULL, 0, 0};
         (void)pic_cred_each(add_key_name, &t);
@@ -4310,9 +4404,11 @@ static void logout(app *a, const char *arg) {
         free(t.buf);
         return;
     }
+    was = pic_cred_source_of(arg, NULL, NULL);
     switch (pic_cred_logout(arg)) {
     case 1:
-        notice(a, DIM, "Removed the stored API key for %s. Environment variables and models.json config are unchanged.", arg);
+        notice(a, DIM, "Removed the %s for %s. Environment variables and models.json config are unchanged.",
+               was == PIC_CRED_STORED_OAUTH ? "sign-in" : "stored API key", arg);
         break;
     case 0:
         notice(a, DIM, "No stored credentials for %s. Environment variables and models.json config are unchanged.", arg);

@@ -255,6 +255,24 @@ build/pic/fake_server: test/pic/fake_server.c
 	@mkdir -p $(@D)
 	$(CC) -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -O1 -o $@ test/pic/fake_server.c
 
+build/pic/fake_oauth: test/pic/fake_oauth.c
+	@mkdir -p $(@D)
+	$(CC) -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -O1 -o $@ test/pic/fake_oauth.c
+
+# The sign-in machinery against the fake authorization server: PKCE, the callback's state check,
+# a pasted redirect, the device-code poll. A HOME of its own.
+PIC_OAUTH_UNITS := src/oauth.c src/oauth_openai.c src/cred.c src/userdb.c src/sqlar.c src/http.c src/net.c src/input.c src/platform.c
+build/pic/dev/test_oauth: test/pic/test_oauth.c $(PIC_OAUTH_UNITS) src/oauth.h src/cred.h src/userdb.h src/http.h src/net.h \
+		src/ca_bundle.inc $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) -DPIC_FAULTS $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_oauth.c $(PIC_OAUTH_UNITS) \
+		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+
+test-oauth: build/pic/dev/test_oauth build/pic/fake_oauth
+	rm -rf build/pic/oauth-home && mkdir -p build/pic/oauth-home
+	HOME="$(CURDIR)/build/pic/oauth-home" FAKE_OAUTH="$(CURDIR)/build/pic/fake_oauth" build/pic/dev/test_oauth \
+		test/pic/responses-streams/reasoning_text.sse
+
 test-http: build/pic/dev/test_http
 	build/pic/dev/test_http
 
@@ -360,7 +378,7 @@ pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
 # Tests and benchmarks never touch the real ~/.pic: a private HOME, no network catalog.
-test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
+test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-oauth test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
 test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
 test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider test-sqlite3 bench-pic bench-pic-record: export SQLITE3 := $(CURDIR)/build/pic/sqlite3
 test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PATH := $(CURDIR)/build/pic:$(PATH)
@@ -373,8 +391,8 @@ test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-
 JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 PIC_LOGDIR := build/pic/logs
 PIC_RUN := sh test/run-logged.sh $(PIC_LOGDIR)
-PIC_DEV_ENV := ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive"
-PIC_REL_ENV := PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive"
+PIC_DEV_ENV := ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" OAUTH="$(CURDIR)/build/pic/fake_oauth"
+PIC_REL_ENV := PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" OAUTH="$(CURDIR)/build/pic/fake_oauth"
 
 # name:script, with a "!" suffix on the name when the release run takes --no-faults.
 PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pic/migrate.sh \
@@ -385,14 +403,14 @@ PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pi
 	catalog:test/pic/catalog.sh cost:test/pic/cost.sh slash:test/pic/slash.sh projects:test/pic/projects.sh \
 	prompts:test/pic/prompts.sh skills:test/pic/skills.sh hooks!:test/pic/hooks.sh tui:test/tui/tui.sh paste:test/tui/paste.sh themes:test/tui/themes.sh search:test/tui/search.sh replies:test/tui/replies.sh \
 	provider!:test/pic/provider.sh bench!:test/pic/bench.sh ps:test/pic/ps.sh print:test/pic/print.sh toolset:test/pic/toolset.sh \
-	creds!:test/pic/creds.sh rpc:test/pic/rpc.sh help:test/pic/help.sh parallel!:test/pic/parallel.sh shared!:test/pic/shared.sh
+	creds!:test/pic/creds.sh oauth!:test/pic/oauth.sh rpc:test/pic/rpc.sh help:test/pic/help.sh parallel!:test/pic/parallel.sh shared!:test/pic/shared.sh
 PIC_SCRIPT_NAMES := $(foreach e,$(PIC_SCRIPTS),$(subst !,,$(firstword $(subst :, ,$(e)))))
 PIC_RUN_TARGETS := $(foreach n,$(PIC_SCRIPT_NAMES),run-$(n)-dev run-$(n)-rel)
 
 define pic_script_rules
-run-$(1)-dev: build/pic/dev/pic build/pic/fake_server build/pic/pty_drive build/pic/sqlite3
+run-$(1)-dev: build/pic/dev/pic build/pic/fake_server build/pic/fake_oauth build/pic/pty_drive build/pic/sqlite3
 	@$$(PIC_RUN) $(1)-dev $$(PIC_DEV_ENV) sh $(2)
-run-$(1)-rel: build/pic/release/pic build/pic/fake_server build/pic/pty_drive build/pic/sqlite3
+run-$(1)-rel: build/pic/release/pic build/pic/fake_server build/pic/fake_oauth build/pic/pty_drive build/pic/sqlite3
 	@$$(PIC_RUN) $(1)-rel $$(PIC_REL_ENV) sh $(2) $(3)
 endef
 $(foreach e,$(PIC_SCRIPTS),$(eval $(call pic_script_rules,$(subst !,,$(firstword $(subst :, ,$(e)))),$(lastword $(subst :, ,$(e))),$(if $(findstring !,$(firstword $(subst :, ,$(e)))),--no-faults))))
@@ -414,7 +432,7 @@ test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
 	sh test/pic/tiers.sh
 	sh test/pic/tiers.sh --selftest
 
-test-pic-run: test-docs test-amal test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-sqlite3 $(PIC_RUN_TARGETS)
+test-pic-run: test-docs test-amal test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-oauth test-xfer test-prompts test-skills test-hooks test-sqlite3 $(PIC_RUN_TARGETS)
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)
