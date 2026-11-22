@@ -785,7 +785,7 @@ typedef struct {
     int dev;            /* index of its device */
     unsigned char ch[16];
     pic_noise_transport t;
-    long long started_ms, heard_ms;
+    long long started_ms, heard_ms, reset_ms;
     rmt_buf msg; /* a message being assembled from its records */
 } rmt_sess;
 
@@ -1664,6 +1664,10 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
             }
         }
         d->sess = si;
+        rmt_unfollow(d); /* the phone sends sync and sessions again in a new session */
+        d->want_list = 0;
+        free(d->list_sent);
+        d->list_sent = NULL;
         rmt_device_seen(d->d.id);
     }
     if (rmt_env_parse(json, &e) != 0) {
@@ -1813,7 +1817,17 @@ static void rmt_record(rmt_state *st, const unsigned char ch[16], const unsigned
             continue;
         }
         if (pic_noise_open_record(&s->t, rec, n, &flag, data, &dn, &gap) != 0) {
-            return; /* dropped; nothing changed */
+            /* Dropped, nothing changed. On an unconfirmed session it may be the phone's live
+             * session after a replayed message 1 (the relay holds records a minute, so a pic
+             * remote started again reads the phone's last handshake): a reset, at most one a
+             * second, lets the phone make a new one instead of waiting out this one. */
+            long long now = rmt_mono_ms();
+            if (!s->confirmed && now - s->reset_ms >= 1000) {
+                unsigned char out[16];
+                s->reset_ms = now;
+                (void)rmt_lane_add(&st->devs[di].lane, out, pic_noise_head(PIC_NOISE_REC_RESET, rec + 1, NULL, 0, out));
+            }
+            return;
         }
         s->heard_ms = rmt_mono_ms();
         whole = rmt_sess_take(s, flag, data, dn, gap);

@@ -22,8 +22,8 @@
  *                            record with the lower counter arrives late)
  *         nosession MS       fails if a session is made within MS (a phone pic must not answer)
  *         count TEXT N       fails unless exactly N received messages contain TEXT
- *         mark NAME          creates DIR/NAME, for the test to act on
- *         waitfor NAME       serves the session until DIR/NAME exists (30 s at most)
+ *         mark NAME          creates DIR/NAME (or NAME when it is absolute), for the test to act on
+ *         waitfor NAME       serves the session until DIR/NAME (or NAME) exists, 30 s at most
  *         skip               leaves a counter unused (a gap)
  *         newsession         starts a new handshake, then sync from the cursor and the commands
  *         sleep MS
@@ -549,6 +549,8 @@ static void pump(int ms) {
             }
             resume();
         } else if (rec[0] == PIC_NOISE_REC_RESET) {
+            puts("reset");
+            (void)fflush(stdout);
             if (have_session && now - m1_ms > 5000) { /* at most once every 5 s */
                 have_session = 0;
                 waiting_m2 = 0;
@@ -707,7 +709,7 @@ static int run(const char *dir) {
         } else if (strcmp(l, "mark") == 0 && arg) {
             char path[1200];
             FILE *f;
-            (void)snprintf(path, sizeof path, "%s/%s", dir, arg);
+            (void)snprintf(path, sizeof path, "%s%s%s", arg[0] == '/' ? "" : dir, arg[0] == '/' ? "" : "/", arg);
             if (!(f = fopen(path, "w"))) {
                 die("mark");
             }
@@ -715,7 +717,7 @@ static int run(const char *dir) {
         } else if (strcmp(l, "waitfor") == 0 && arg) {
             char path[1200];
             long long until = mono_ms() + 30000;
-            (void)snprintf(path, sizeof path, "%s/%s", dir, arg);
+            (void)snprintf(path, sizeof path, "%s%s%s", arg[0] == '/' ? "" : dir, arg[0] == '/' ? "" : "/", arg);
             while (access(path, F_OK) != 0) {
                 if (mono_ms() > until) {
                     printf("FAIL waitfor %s\n", arg);

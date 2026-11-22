@@ -252,7 +252,11 @@ done_ok() { # PID WHAT: the phone's script ran to its end
 DEV1=$(uq "SELECT lower(hex(id)) FROM picu_remote_device WHERE paired_ms = (SELECT min(paired_ms) FROM picu_remote_device)")
 
 # A conversation to look at: one request, finished.
-serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse"
+# Connections: the first ask, the phone's prompt, the steer's hold, its reply and the follow-up, the
+# abort's hold, the cut's hold and reply, then each crash's hold, reply and follow-up.
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" \
+    "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse" \
+    "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse"
 pic ask 'first question' > /dev/null 2> "$T/ask.err" || fail "ask: $(cat "$T/ask.err")"
 SID=$(q "SELECT id FROM pic_session ORDER BY updated_ms DESC LIMIT 1")
 SESS="$DB/$SID"
@@ -370,3 +374,102 @@ gone $HP
 [ "$(q "SELECT count(*) FROM pic_entry WHERE kind = 'user' AND body = 'steer from the phone'")" = 1 ] || fail "steer: entries"
 "$PIC" --db "$DB" check > /dev/null || fail "steer: integrity"
 printf 'PASS: a steer from the phone reaches the running request once; a prompt then follows Pi\n'
+
+hold() { # a request in SESS whose bash call waits for $WS/release
+    rm -f "$WS/started" "$WS/release"
+    pic ask --session "$SID" 'hold on' > "$T/hold.out" 2> "$T/hold.err" &
+    HP=$!
+    bg $HP
+    i=0
+    until [ -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "hold: did not start: $(cat "$T/hold.err")"; sleep 0.05; done
+}
+
+# An abort from the phone cancels the running request.
+hold
+script "$T/ph1" <<EOS
+cmd k-abort-0000000001 {"type":"command","session":"$SESS","key":"k-abort-0000000001","payload":{"type":"abort"}}
+expect "key":"k-abort-0000000001","payload":{"type":"response","command":"abort","success":true
+EOS
+done_ok $PR abort
+gone $HP
+[ "$rc" != 0 ] || fail "abort: the request was not stopped"
+[ "$(q "SELECT status || ' ' || error FROM pic_submission ORDER BY id DESC LIMIT 1")" = "failed cancelled" ] ||
+    fail "abort: $(q 'SELECT status, error FROM pic_submission ORDER BY id DESC LIMIT 1')"
+printf 'PASS: an abort from the phone stops the running request\n'
+
+# Two phones at once: each has its own session, its own followed conversation and its own answers.
+script "$T/ph4" <<EOS
+send {"type":"sync","session":"$SESS","seq":-1}
+expect "running":false
+send {"type":"ping"}
+expect {"type":"pong"}
+mark go-two
+waitfor $T/ph1/go-one
+EOS
+P4=$PR
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "type":"sessions"
+mark go-one
+waitfor $T/ph4/go-two
+EOS
+done_ok $PR "two phones: one"
+done_ok $P4 "two phones: four"
+grep -qF '"type":"sync"' "$T/ph1.run" && fail "two phones: a mark reached the phone that follows nothing"
+grep -qF '"type":"sync"' "$T/ph4.run" || fail "two phones: no mark: $(cat "$T/ph4.run")"
+printf 'PASS: two phones at once, each with its own session and conversation\n'
+
+# Mid-follow the relay ends every stream and pic remote is killed: started again, the phone's next
+# session catches up from its cursor with no event twice and none missed.
+hold
+script "$T/ph1" <<EOS
+send {"type":"sync","session":"$SESS","seq":-1}
+expect "running":true
+mark go-cut
+waitfor at-cut
+newsession
+expect "type":"agent_end"
+expect "running":false
+EOS
+i=0; until [ -e "$T/ph1/go-cut" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "cut: $(cat "$T/ph1.run")"; sleep 0.05; done
+ctl cut
+kill -9 "$RP"
+gone "$RP"
+touch "$WS/release"
+gone $HP
+remote
+touch "$T/ph1/at-cut"
+done_ok $PR "cut"
+dups=$(grep -o '"seq":[0-9]*,"payload":{"type":"message_end"' "$T/ph1.run" | sort | uniq -d)
+[ -z "$dups" ] || fail "cut: events twice: $dups"
+grep -qF '"text":"Hello, \"world\"' "$T/ph1.run" || fail "cut: the reply was missed: $(cat "$T/ph1.run")"
+printf 'PASS: a broken stream and a new session: caught up from the cursor, nothing twice or missed\n'
+
+# pic remote killed at the inbox's commit, before and after it: the phone repeats the command until
+# it is answered, and it is one row either way.
+for at in 1 2; do
+    hold
+    kill "$RP"
+    gone "$RP"
+    PIC_CRASH_AT=inbox_accept:$at "$PIC" remote > "$T/crash$at.out" 2> "$T/crash$at.err" &
+    RP=$!
+    bg $RP
+    await "$T/crash$at.out" 'pic remote: connected'
+    script "$T/ph1" <<EOS
+cmd k-crash-00000000$at {"type":"command","session":"$SESS","key":"k-crash-00000000$at","payload":{"type":"follow_up","message":"crash $at"}}
+expect {"type":"ack","key":"k-crash-00000000$at"
+EOS
+    PC=$PR
+    gone "$RP"
+    [ "$rc" = 77 ] || fail "crash $at: exit $rc: $(cat "$T/crash$at.err")"
+    [ "$(q "SELECT count(*) FROM pic_inbox WHERE msg_key LIKE 'rc:%:k-crash-00000000$at'")" = $((at - 1)) ] ||
+        fail "crash $at: rows before the retry"
+    remote
+    done_ok $PC "crash $at"
+    [ "$(q "SELECT count(*) FROM pic_inbox WHERE msg_key LIKE 'rc:%:k-crash-00000000$at'")" = 1 ] || fail "crash $at: rows"
+    touch "$WS/release"
+    gone $HP
+    until_sql "SELECT state FROM pic_inbox WHERE msg_key LIKE 'rc:%:k-crash-00000000$at'" delivered
+done
+"$PIC" --db "$DB" check > /dev/null || fail "crash: integrity"
+printf 'PASS: pic remote killed before or after a command'"'"'s commit: the phone'"'"'s retry makes it one row\n'
