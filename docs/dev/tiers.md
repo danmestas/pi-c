@@ -61,7 +61,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 47 |
-| bundled | 39 |
+| bundled | 41 |
 | client | 36 |
 | root | 1 |
 | data | 6 |
@@ -107,6 +107,8 @@ Generated; do not edit between the markers.
 | `src/import_pi.c` | bundled | - | pi | reads Pi sessions into conversations |
 | `src/input.c` | core | - | os | input and path helpers over the OS seam |
 | `src/input.h` | core | - | os | input helpers interface |
+| `src/keyhealth.c` | bundled | credential | vendor | what a provider's refusal means for a key (vendor wording as data rows), and the words and swap choices for a key's state |
+| `src/keyhealth.h` | bundled | credential | vendor | key health interface; the root registers its classifier |
 | `src/loop.c` | core | - | durability | admission, effects, recovery, generations; runs the compaction it is told to; still holds pricing and error wording |
 | `src/main.c` | root | - | durability | composition root: the one place allowed to name everything |
 | `src/model_catalog.inc` | data | - | vendor | dated snapshot of the model catalog |

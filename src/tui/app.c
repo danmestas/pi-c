@@ -31,7 +31,6 @@
 #include "help.h"
 #include "hooks.h"
 #include "input.h"
-#include "keyhealth.h"
 #include "models.h"
 #include "pic.h"
 #include "platform.h"
@@ -4775,7 +4774,7 @@ static int key_scan_entry(void *ctx, const pic_cred_entry *e) {
     char al[96];
     k->n++;
     (void)pic_cred_health_of(e->name, &h);
-    pic_keyhealth_alert(&h, k->now, al, sizeof al);
+    pic_cred_key_alert(&h, k->now, al, sizeof al);
     if (e->active) {
         (void)snprintf(k->label, sizeof k->label, "%s", e->label);
         k->env_active = strcmp(e->kind, "env") == 0;
@@ -4821,7 +4820,7 @@ static int key_pick_entry(void *ctx, const pic_cred_entry *e) {
     pic_key_health h;
     char row[300], state[160], id[200], how[64];
     (void)pic_cred_health_of(e->name, &h);
-    pic_keyhealth_phrase(&h, r->now, state, sizeof state);
+    pic_cred_key_phrase(&h, r->now, state, sizeof state);
     if (strcmp(e->kind, "env") == 0) {
         (void)snprintf(how, sizeof how, "%s", e->env);
     } else if (strcmp(e->kind, "oauth") == 0) {
@@ -4904,7 +4903,7 @@ static int kp_pick_entry(void *ctx, const pic_cred_entry *e) {
         return 0;
     }
     (void)pic_cred_health_of(e->name, &h);
-    bad = pic_keyhealth_bad(&h, k->now);
+    bad = pic_cred_key_bad(&h, k->now);
     if (!k->best[0] || (k->best_bad && !bad)) {
         (void)snprintf(k->best, sizeof k->best, "%s", e->label);
         k->best_bad = bad;
@@ -4937,13 +4936,13 @@ static void kp_show(app *a) {
         }
     }
     (void)snprintf(a->kp.other, sizeof a->kp.other, "%s", pick.best);
-    offers = pic_keyhealth_offers((pic_key_state)a->kp.state, pick.best[0] != '\0');
+    offers = pic_cred_key_offers((pic_key_state)a->kp.state, pick.best[0] != '\0');
     (void)snprintf(a->kp.offers, sizeof a->kp.offers, "%s", offers);
     memset(&h, 0, sizeof h);
     h.state = (pic_key_state)a->kp.state;
     h.status = a->kp.status;
     h.until_ms = a->kp.until;
-    pic_keyhealth_headline(a->kp.provider, a->kp.label, &h, now, head, sizeof head);
+    pic_cred_key_headline(a->kp.provider, a->kp.label, &h, now, head, sizeof head);
     notice(a, YELLOW, "%s", head);
     if (a->kp.state == PIC_KEY_CREDIT) { /* one choice a line, with the cost */
         for (const char *o = offers; *o; o++) {
@@ -5019,7 +5018,7 @@ static int kp_key(app *a, const tui_key *k) {
     } else if (c == 'w') {
         char until[48];
         a->kp.wait_until = a->kp.until > key_wall_ms() ? a->kp.until : key_wall_ms();
-        pic_keyhealth_until(a->kp.wait_until, key_wall_ms(), until, sizeof until);
+        pic_cred_key_until(a->kp.wait_until, key_wall_ms(), until, sizeof until);
         notice(a, DIM, "Waiting until %s, then the request goes on; Esc stops it.", until);
     } else if (c == 'l') {
         char provider[64];
@@ -5128,7 +5127,7 @@ static void login_save_key(app *a) {
     if (ok && rc != 0) {
         notice(a, RED, "pic: %s", err);
     } else if (ok && m.key_env[0] && getenv(m.key_env) && *getenv(m.key_env)) {
-        notice(a, DIM, "Saved the API key for %s, sealed, in ~/.pic/pic.sqlite; %s is set and takes precedence.",
+        notice(a, DIM, "Saved the API key for %s, sealed, in ~/.pic/pic.sqlite; %s is also set, and the stored key is used.",
                provider, m.key_env);
     } else if (ok) {
         notice(a, DIM, "Saved the API key for %s, sealed, in ~/.pic/pic.sqlite.", provider);

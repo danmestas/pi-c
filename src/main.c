@@ -2560,7 +2560,7 @@ int main(int argc, char **argv) {
     }
     pic_cred_adopt(); /* the master key a parent pic handed over, before anything can spawn */
     pic_cred_oauth_register(pic_oauth_ops()); /* the subscription sign-ins (oauth_*.c) */
-    pic_cred_failure_register(&pic_keyhealth_ops); /* what a refusal means for the key (keyhealth.c) */
+    pic_cred_health_register(&pic_keyhealth_ops); /* what a refusal means for the key (keyhealth.c) */
     if (argc > 1 && strcmp(argv[1], "help") == 0) { /* the manual, compiled in */
         return pic_help_command(argc - 2, argv + 2);
     }

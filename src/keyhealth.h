@@ -10,7 +10,7 @@
 
 #include "cred.h"
 
-extern const pic_cred_failure_ops pic_keyhealth_ops;
+extern const pic_cred_health_ops pic_keyhealth_ops;
 
 /* A 429 is a limit (not retried) when it says to wait this long or longer. */
 #define PIC_KEYHEALTH_LONG_MS 60000LL

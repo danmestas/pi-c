@@ -136,22 +136,43 @@ int pic_cred_health_of(const char *name, pic_key_health *h);
  * is none. */
 int pic_cred_active(const char *provider, const char *env, const char *literal, pic_cred_used *out);
 
-/* How a refused request is read: a bundled component knows each vendor's
- * words (patterns as data); core falls back on the status alone. classify
- * fills h (state, reason, until_ms) from the status, the error body and its
- * message, the rate-limit header lines and Retry-After; message writes the
- * sentence a user sees, never a key. */
+/* How a refused request is read, and the words for a key's state: a bundled
+ * component knows each vendor's wording (patterns as data) and decides the
+ * swap prompt's choices; the composition root registers it. Core only
+ * dispatches, and with nothing registered falls back on the status alone
+ * and plain words. classify fills h (state, reason, until_ms) from the
+ * status, the error body and its message, the rate-limit header lines and
+ * Retry-After; message is the error a request ends with; headline the swap
+ * prompt's first line; offers its choices as letters (s another key, only
+ * with HAVE_OTHER; m another model; w wait; l log in again); phrase a
+ * state for a list; alert the footer's warning ("" none); bad whether the
+ * key should not be used now. No text ever holds a key. */
 typedef struct {
     void (*classify)(const char *provider, int status, const char *body, const char *message, const char *ratelimit,
                      const char *retry_after, long long now_ms, pic_key_health *h);
     void (*message)(const char *provider, const char *label, const pic_key_health *h, long long now_ms, char *out,
                     size_t cap);
-} pic_cred_failure_ops;
-void pic_cred_failure_register(const pic_cred_failure_ops *ops);
+    void (*headline)(const char *provider, const char *label, const pic_key_health *h, long long now_ms, char *out,
+                     size_t cap);
+    const char *(*offers)(pic_key_state state, int have_other);
+    void (*phrase)(const pic_key_health *h, long long now_ms, char *out, size_t cap);
+    void (*alert)(const pic_key_health *h, long long now_ms, char *out, size_t cap);
+    int (*bad)(const pic_key_health *h, long long now_ms);
+    void (*until)(long long until_ms, long long now_ms, char *out, size_t cap);
+} pic_cred_health_ops;
+void pic_cred_health_register(const pic_cred_health_ops *ops);
 void pic_cred_classify(const char *provider, int status, const char *body, const char *message, const char *ratelimit,
                        const char *retry_after, long long now_ms, pic_key_health *h);
 void pic_cred_failure_message(const char *provider, const char *label, const pic_key_health *h, long long now_ms,
                               char *out, size_t cap);
+void pic_cred_key_headline(const char *provider, const char *label, const pic_key_health *h, long long now_ms, char *out,
+                           size_t cap);
+const char *pic_cred_key_offers(pic_key_state state, int have_other);
+void pic_cred_key_phrase(const pic_key_health *h, long long now_ms, char *out, size_t cap);
+void pic_cred_key_alert(const pic_key_health *h, long long now_ms, char *out, size_t cap);
+int pic_cred_key_bad(const pic_key_health *h, long long now_ms);
+/* "15:45 (38 min)". */
+void pic_cred_key_until(long long until_ms, long long now_ms, char *out, size_t cap);
 
 /* ---- subscription sign-in ---------------------------------------------------
  * The flows are provider code, outside core: the composition root registers

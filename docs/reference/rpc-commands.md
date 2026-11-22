@@ -43,4 +43,6 @@ mode](../manual/rpc.md).
 | `extension_ui_response` | answered with an error: pic has no extensions |
 | `login` | `provider`: its subscription sign-in in the browser; messages on stderr, the redirect completes it |
 | `logout` | `provider`: remove its stored sign-in or key; `data.removed` |
+| `get_credentials` | pic's: `provider` (optional); `data.credentials`, each key's `provider`, `label`, `kind`, `active`, `state` (ok, invalid, credit, limited, unknown) and, when known, `status`, `until`, `checked`, `reason`; never a value |
+| `set_credential` | pic's: `provider`, `label`: that key is the provider's active one from the next request |
 | `get_auth_status` | each stored credential's `provider`, `type`, `label`, `createdAt`, `lastUsedAt`; never a value |

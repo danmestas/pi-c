@@ -1116,9 +1116,9 @@ int pic_cred_health_of(const char *name, pic_key_health *h) {
 
 /* ---- reading a refusal ------------------------------------------------------ */
 
-static const pic_cred_failure_ops *cred_failure_ops;
+static const pic_cred_health_ops *cred_failure_ops;
 
-void pic_cred_failure_register(const pic_cred_failure_ops *ops) { cred_failure_ops = ops; }
+void pic_cred_health_register(const pic_cred_health_ops *ops) { cred_failure_ops = ops; }
 
 void pic_cred_classify(const char *provider, int status, const char *body, const char *message, const char *ratelimit,
                        const char *retry_after, long long now_ms, pic_key_health *h) {
@@ -1155,6 +1155,56 @@ void pic_cred_failure_message(const char *provider, const char *label, const pic
         return;
     }
     (void)snprintf(out, cap, "HTTP %d%s%s", h->status, h->reason[0] ? ": " : "", h->reason);
+}
+
+/* With nothing registered: plain words, the status, and no choice but to stop or change model. */
+void pic_cred_key_headline(const char *provider, const char *label, const pic_key_health *h, long long now_ms, char *out,
+                           size_t cap) {
+    if (cred_failure_ops && cred_failure_ops->headline) {
+        cred_failure_ops->headline(provider, label, h, now_ms, out, cap);
+        return;
+    }
+    (void)snprintf(out, cap, "%s refused the key \"%s\" (%s, HTTP %d).", provider, label, pic_key_state_name(h->state),
+                   h->status);
+}
+
+const char *pic_cred_key_offers(pic_key_state state, int have_other) {
+    return cred_failure_ops && cred_failure_ops->offers ? cred_failure_ops->offers(state, have_other) : "m";
+}
+
+void pic_cred_key_phrase(const pic_key_health *h, long long now_ms, char *out, size_t cap) {
+    if (cred_failure_ops && cred_failure_ops->phrase) {
+        cred_failure_ops->phrase(h, now_ms, out, cap);
+        return;
+    }
+    if (h->status) {
+        (void)snprintf(out, cap, "%s (HTTP %d)", pic_key_state_name(h->state), h->status);
+    } else {
+        (void)snprintf(out, cap, "%s", pic_key_state_name(h->state));
+    }
+}
+
+void pic_cred_key_alert(const pic_key_health *h, long long now_ms, char *out, size_t cap) {
+    if (cred_failure_ops && cred_failure_ops->alert) {
+        cred_failure_ops->alert(h, now_ms, out, cap);
+        return;
+    }
+    (void)snprintf(out, cap, "%s", pic_cred_key_bad(h, now_ms) ? "! key" : "");
+}
+
+int pic_cred_key_bad(const pic_key_health *h, long long now_ms) {
+    if (cred_failure_ops && cred_failure_ops->bad) {
+        return cred_failure_ops->bad(h, now_ms);
+    }
+    return h->state == PIC_KEY_INVALID || h->state == PIC_KEY_CREDIT || (h->state == PIC_KEY_LIMITED && h->until_ms > now_ms);
+}
+
+void pic_cred_key_until(long long until_ms, long long now_ms, char *out, size_t cap) {
+    if (cred_failure_ops && cred_failure_ops->until) {
+        cred_failure_ops->until(until_ms, now_ms, out, cap);
+        return;
+    }
+    (void)snprintf(out, cap, "in %lld min", (until_ms - now_ms + 59999) / 60000);
 }
 
 int pic_cred_get_as(const char *provider, const char *env, const char *literal, char *buf, size_t cap, pic_cred_used *used,

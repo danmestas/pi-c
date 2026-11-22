@@ -284,4 +284,6 @@ void pic_keyhealth_alert(const pic_key_health *h, long long now_ms, char *out, s
     }
 }
 
-const pic_cred_failure_ops pic_keyhealth_ops = {pic_keyhealth_classify, pic_keyhealth_message};
+const pic_cred_health_ops pic_keyhealth_ops = {pic_keyhealth_classify, pic_keyhealth_message, pic_keyhealth_headline,
+                                               pic_keyhealth_offers,   pic_keyhealth_phrase,  pic_keyhealth_alert,
+                                               pic_keyhealth_bad,      pic_keyhealth_until};
