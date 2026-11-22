@@ -79,7 +79,11 @@ static int process_line(pic_sse *p) {
         memcpy(p->event, value, value_len);
         p->event[value_len] = '\0';
     }
-    return 0; /* id, retry, and unknown fields do not affect framing */
+    if (name_len == 2 && memcmp(line, "id", 2) == 0 && value_len < sizeof p->last_id && !memchr(value, '\0', value_len)) {
+        memcpy(p->last_id, value, value_len); /* the last event id, kept across events */
+        p->last_id[value_len] = '\0';
+    }
+    return 0; /* retry and unknown fields do not affect framing */
 }
 
 int pic_sse_feed(pic_sse *p, const char *bytes, size_t n) {

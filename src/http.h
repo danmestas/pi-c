@@ -51,4 +51,8 @@ int pic_http_post(pic_net *net, const char *url, const char *const *headers, siz
 int pic_http_get(pic_net *net, const char *url, const char *const *headers, size_t nheaders, pic_http_resp *r,
                  int idle_seconds, int deadline_seconds, char *err, size_t errcap);
 
+/* Any METHOD (PUT, DELETE), with BODY (NULL: none, no Content-Length) as pic_http_post. */
+int pic_http_request(pic_net *net, const char *method, const char *url, const char *const *headers, size_t nheaders,
+                     const char *body, size_t body_len, pic_http_resp *r, int idle_seconds, int deadline_seconds,
+                     char *err, size_t errcap);
 #endif

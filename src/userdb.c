@@ -73,6 +73,14 @@ static const char schema[] =
     " kdf TEXT NOT NULL, iterations INTEGER NOT NULL, salt BLOB NOT NULL, verifier BLOB NOT NULL,"
     " created_ms INTEGER NOT NULL);"
     CREDENTIAL_TABLE("picu_credential") ";"
+    /* Remote control (docs/design/remote-protocol.md): pic's keys (static, vapid, mailbox; the
+     * public half in the clear, the secret sealed under the credential store's key with the AAD
+     * remote-key:NAME) and the paired phones (a JSON object sealed with the AAD remote-device:
+     * and the id in hex, so a row that does not open is not a device). */
+    "CREATE TABLE IF NOT EXISTS picu_remote_key(name TEXT PRIMARY KEY, public BLOB, sealed BLOB NOT NULL,"
+    " created_ms INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS picu_remote_device(id BLOB PRIMARY KEY, sealed BLOB NOT NULL, paired_ms INTEGER NOT NULL,"
+    " seen_ms INTEGER);"
     "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('schema_version', '" USERDB_VERSION "');";
 
 static int home_path(const char *name, char *out, size_t cap) {

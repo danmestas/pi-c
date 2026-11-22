@@ -32,6 +32,7 @@
 #include "skills.h"
 #include "platform.h"
 #include "tui/remote.h"
+#include "remote.h"
 #include "tui/tui.h"
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -359,6 +360,7 @@ static void print_usage(FILE *out) {
           "  pic attach [-i] [-c | --session ID] [--format text]   watch (and steer) a running conversation\n"
           "  pic send [--session ID] steer TEXT   steer a conversation run elsewhere (or follow_up, abort)\n"
           "  pic remote-control | rc [--session ID]   the ssh command and QR code to drive it from a phone\n"
+          "  pic remote [pair | devices | unpair ID | reset]   serve paired phones through the relay\n"
           "\n"
           "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
@@ -1263,6 +1265,24 @@ static int remote_command(const char *argv0, const char *db, const char *workspa
     }
     free(page);
     return 0;
+}
+
+/* pic remote pair's QR code: white on black on a terminal, else dark modules on the page. */
+static void remote_show_qr(const char *text) {
+    int rows = 0, tty = isatty(STDOUT_FILENO);
+    char *qr = tui_remote_qr(text, tty, &rows);
+    if (!qr) {
+        return;
+    }
+    if (!tty) {
+        fputs(qr, stdout);
+    } else {
+        for (char *at = qr, *nl; (nl = strchr(at, '\n')) != NULL; at = nl + 1) {
+            *nl = '\0';
+            printf("\x1b[38;5;231;48;5;16m%s\x1b[0m\n", at);
+        }
+    }
+    free(qr);
 }
 
 /* The command table is up in every run, so the inbox (pic send, pic
@@ -2473,6 +2493,14 @@ int main(int argc, char **argv) {
         static char saved[256];
         initial_model(saved, sizeof saved);
         model = saved;
+    }
+    if (i < argc && strcmp(argv[i], "remote") == 0) { /* remote control through the relay */
+        char self[PATH_MAX];
+        pic_remote_options ro;
+        self_path(argv[0], self, sizeof self);
+        ro.self = self;
+        ro.show_qr = remote_show_qr;
+        return pic_remote_main(&ro, argc - i - 1, argv + i + 1);
     }
     if (i < argc && strcmp(argv[i], "ps") == 0) { /* picu_proc in ~/.pic/pic.sqlite */
         return pic_ps_command(argc - i - 1, argv + i + 1);

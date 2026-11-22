@@ -19,8 +19,12 @@
 #define ATT_KEYS 64
 
 typedef struct {
-    pic_store s;
+    pic_store *s;
     const pic_attach_options *o;
+    /* pic_follow: each event goes to emit with the seq it came from, not to stdout */
+    int (*emit)(void *ctx, long long seq, const char *event);
+    void *emit_ctx;
+    int running; /* pic_follow: a request was admitted at the pass's snapshot */
     char sid[64];
     long long from, last;
     long long open;   /* the request whose events are open (0: none) */
@@ -66,6 +70,13 @@ static int att_append(att_state *a, const char *bytes, size_t n) {
 }
 
 static int att_out(att_state *a, const char *line) {
+    if (a->emit) { /* "SEQ JSON": the seq of the entry it came from, for att_flush to hand on */
+        char tag[32];
+        int n = snprintf(tag, sizeof tag, "%lld ", a->last);
+        if (att_append(a, tag, (size_t)n) != 0) {
+            return -1;
+        }
+    }
     return att_append(a, line, strlen(line)) == 0 && att_append(a, "\n", 1) == 0 ? 0 : -1;
 }
 
@@ -86,6 +97,18 @@ static int att_note(att_state *a, const char *fmt, const char *x, const char *y)
 /* Outside any transaction: what the pass collected, to stdout. */
 static int att_flush(att_state *a) {
     int rc = 0;
+    if (a->emit) {
+        char *at = a->out, *end = a->out + a->outlen;
+        while (rc == 0 && at < end) {
+            char *nl = memchr(at, '\n', (size_t)(end - at)), *json;
+            long long seq = strtoll(at, &json, 10);
+            *nl = '\0';
+            rc = a->emit(a->emit_ctx, seq, json + 1);
+            at = nl + 1;
+        }
+        a->outlen = 0;
+        return rc;
+    }
     if (a->outlen && (fwrite(a->out, 1, a->outlen, stdout) != a->outlen || fflush(stdout) == EOF)) {
         rc = -1;
     }
@@ -94,7 +117,7 @@ static int att_flush(att_state *a) {
 }
 
 static int att_sql_fail(att_state *a) {
-    fprintf(stderr, "pic: attach: %s\n", sqlite3_errmsg(a->s.db));
+    fprintf(stderr, "pic: attach: %s\n", sqlite3_errmsg(a->s->db));
     return -1;
 }
 
@@ -127,7 +150,7 @@ static int att_mark_started(att_state *a, long long effect) {
 static int att_tool_starts(att_state *a, long long entry, long long effect) {
     sqlite3_stmt *q = NULL;
     int rc = 0;
-    if (sqlite3_prepare_v2(a->s.db,
+    if (sqlite3_prepare_v2(a->s->db,
                            "SELECT f.id, json_object('type', 'tool_execution_start', 'toolCallId', f.call_id, 'toolName', f.tool,"
                            " 'args', json(CASE WHEN json_valid(f.input) THEN f.input ELSE '{}' END)), f.tool,"
                            " substr(replace(coalesce(json_extract(CASE WHEN json_valid(f.input) THEN f.input END, '$.command'),"
@@ -166,7 +189,7 @@ static int att_maybe_end(att_state *a) {
     if (!a->open || !a->open_live || a->open_ended) {
         return 0;
     }
-    if (sqlite3_prepare_v2(a->s.db,
+    if (sqlite3_prepare_v2(a->s->db,
                            "SELECT status, json_patch('{}', json_object('type', 'agent_end', 'messages', json('[]'), 'request',"
                            " request_key, 'status', status, 'errorMessage', error, 'stopReason', stop_reason)),"
                            " coalesce(error, stop_reason, '') FROM pic_submission WHERE id = ?",
@@ -198,7 +221,7 @@ static int att_entries(att_state *a) {
     sqlite3_stmt *q = NULL;
     int rc = 0, step;
     if (sqlite3_prepare_v2(
-            a->s.db,
+            a->s->db,
             "SELECT e.seq, e.kind, e.submission_id, coalesce(e.effect_id, 0),"
             " (SELECT min(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id),"
             " json_patch('{}', json_object('type', 'agent_start', 'request', u.request_key, 'conversation', u.session_id, 'model', u.model)),"
@@ -240,6 +263,7 @@ static int att_entries(att_state *a) {
             a->open = sub;
             a->open_live = a->open_ended = 0;
             a->nstarted = 0;
+            a->last = seq; /* agent_start carries its first entry's seq */
             if (first == seq && !a->o->text) {
                 rc = att_out(a, (const char *)sqlite3_column_text(q, 5));
             }
@@ -284,7 +308,7 @@ static int att_entries(att_state *a) {
 /* One pass over what was committed since the last. */
 static int att_sync(att_state *a) {
     int rc;
-    if (sqlite3_exec(a->s.db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) {
+    if (sqlite3_exec(a->s->db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) {
         return att_sql_fail(a);
     }
     rc = att_entries(a);
@@ -294,7 +318,18 @@ static int att_sync(att_state *a) {
     if (rc == 0) {
         rc = att_maybe_end(a);
     }
-    (void)sqlite3_exec(a->s.db, "COMMIT", NULL, NULL, NULL);
+    if (rc == 0 && a->emit) {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(a->s->db, "SELECT EXISTS (SELECT 1 FROM pic_submission WHERE session_id = ? AND status = 'admitted')",
+                               -1, &q, NULL) != SQLITE_OK) {
+            rc = att_sql_fail(a);
+        } else {
+            sqlite3_bind_text(q, 1, a->sid, -1, SQLITE_STATIC);
+            a->running = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0);
+        }
+        sqlite3_finalize(q);
+    }
+    (void)sqlite3_exec(a->s->db, "COMMIT", NULL, NULL, NULL);
     return rc == 0 ? att_flush(a) : rc;
 }
 
@@ -313,7 +348,7 @@ static int att_settled(att_state *a) {
     for (int i = 0; i < a->nkeys; i++) {
         char state[16];
         char *response = NULL;
-        int rc = pic_inbox_expire(&a->s, a->keys[i]) == 0 ? pic_inbox_status(&a->s, a->keys[i], state, sizeof state, &response) : -1;
+        int rc = pic_inbox_expire(a->s, a->keys[i]) == 0 ? pic_inbox_status(a->s, a->keys[i], state, sizeof state, &response) : -1;
         if (rc < 0) {
             return att_sql_fail(a);
         }
@@ -328,7 +363,7 @@ static int att_settled(att_state *a) {
         } else {
             char why[300] = "";
             sqlite3_stmt *q = NULL;
-            if (response && sqlite3_prepare_v2(a->s.db, "SELECT coalesce(json_extract(?, '$.error'), '')", -1, &q, NULL) == SQLITE_OK) {
+            if (response && sqlite3_prepare_v2(a->s->db, "SELECT coalesce(json_extract(?, '$.error'), '')", -1, &q, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(q, 1, response, -1, SQLITE_STATIC);
                 if (sqlite3_step(q) == SQLITE_ROW) {
                     (void)snprintf(why, sizeof why, "%s", (const char *)sqlite3_column_text(q, 0));
@@ -416,7 +451,7 @@ static int att_orphans(att_state *a, int failed) {
         if (!a->to_child[i]) {
             continue;
         }
-        took = pic_inbox_withdraw(&a->s, a->keys[i], failed ? "the request failed" : "the request had ended");
+        took = pic_inbox_withdraw(a->s, a->keys[i], failed ? "the request failed" : "the request had ended");
         if (took < 0) {
             return att_sql_fail(a);
         }
@@ -522,7 +557,7 @@ static int att_send(att_state *a, const char *text) {
     }
     if (strcmp(text, "/abort") != 0 && text[0] != '{' && !a->child) {
         long long running = 0;
-        if (sqlite3_prepare_v2(a->s.db, "SELECT EXISTS (SELECT 1 FROM pic_submission WHERE session_id = ? AND status = 'admitted')",
+        if (sqlite3_prepare_v2(a->s->db, "SELECT EXISTS (SELECT 1 FROM pic_submission WHERE session_id = ? AND status = 'admitted')",
                                -1, &q, NULL) != SQLITE_OK) {
             return att_sql_fail(a);
         }
@@ -534,7 +569,7 @@ static int att_send(att_state *a, const char *text) {
         }
     }
     /* A request this attach started counts as running before it is admitted. */
-    if (sqlite3_prepare_v2(a->s.db,
+    if (sqlite3_prepare_v2(a->s->db,
                            "SELECT CASE WHEN ?2 = '/abort' THEN json_object('type', 'abort')"
                            " WHEN substr(?2, 1, 1) = '{' THEN ?2"
                            " ELSE json_object('type', iif(?3 OR EXISTS (SELECT 1 FROM pic_submission WHERE session_id = ?1"
@@ -552,7 +587,7 @@ static int att_send(att_state *a, const char *text) {
     if (!line) {
         return att_sql_fail(a);
     }
-    if (sqlite3_prepare_v2(a->s.db, "SELECT coalesce(CASE WHEN json_valid(?1) THEN json_extract(?1, '$.type') END, '')", -1, &q,
+    if (sqlite3_prepare_v2(a->s->db, "SELECT coalesce(CASE WHEN json_valid(?1) THEN json_extract(?1, '$.type') END, '')", -1, &q,
                            NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, line, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW) {
@@ -564,15 +599,15 @@ static int att_send(att_state *a, const char *text) {
     m.session = a->sid;
     m.line = line;
     m.sender = "attach";
-    rc = pic_inbox_accept(&a->s, &m, key, sizeof key, state, sizeof state);
+    rc = pic_inbox_accept(a->s, &m, key, sizeof key, state, sizeof state);
     free(line);
     if (rc != 0) {
         if (rc < 0) {
-            fprintf(stderr, "pic: attach: %s\n", a->s.err);
+            fprintf(stderr, "pic: attach: %s\n", a->s->err);
             return -1;
         }
-        return a->o->text ? att_note(a, "       (not sent: %s)%s", a->s.err, NULL)
-                          : (fprintf(stderr, "pic: attach: %s\n", a->s.err), 0);
+        return a->o->text ? att_note(a, "       (not sent: %s)%s", a->s->err, NULL)
+                          : (fprintf(stderr, "pic: attach: %s\n", a->s->err), 0);
     }
     if (a->o->text && strcmp(kind, "follow_up") == 0) {
         rc = att_out(a, "       (follow-up sent: it runs when a request next runs here)");
@@ -648,7 +683,7 @@ static int att_waiting(const att_state *a) {
 static long long att_data_version(att_state *a) {
     sqlite3_stmt *q = NULL;
     long long v = -1;
-    if (sqlite3_prepare_v2(a->s.db, "PRAGMA data_version", -1, &q, NULL) == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW) {
+    if (sqlite3_prepare_v2(a->s->db, "PRAGMA data_version", -1, &q, NULL) == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW) {
         v = sqlite3_column_int64(q, 0);
     }
     sqlite3_finalize(q);
@@ -660,7 +695,7 @@ static long long att_data_version(att_state *a) {
 static int att_start(att_state *a) {
     sqlite3_stmt *q = NULL;
     if (a->o->from < 0) {
-        if (sqlite3_prepare_v2(a->s.db,
+        if (sqlite3_prepare_v2(a->s->db,
                                "SELECT coalesce((SELECT min(e.seq) - 1 FROM pic_entry e WHERE e.submission_id ="
                                " (SELECT max(id) FROM pic_submission WHERE session_id = ?1)), 0)",
                                -1, &q, NULL) != SQLITE_OK) {
@@ -674,7 +709,7 @@ static int att_start(att_state *a) {
     }
     a->last = a->from;
     if (a->from > 0) {
-        if (sqlite3_prepare_v2(a->s.db,
+        if (sqlite3_prepare_v2(a->s->db,
                                "SELECT u.id, u.status = 'admitted' FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id"
                                " WHERE u.session_id = ?1 AND e.seq <= ?2 ORDER BY e.seq DESC LIMIT 1",
                                -1, &q, NULL) != SQLITE_OK) {
@@ -705,14 +740,16 @@ static int att_wait(int fd, int ms) {
 
 int pic_attach_main(const pic_attach_options *o) {
     att_state a;
+    pic_store st;
     long long seen = -2;
     int rc = 0;
     memset(&a, 0, sizeof a);
     a.o = o;
-    if (pic_open_narrow(&a.s, o->db) != 0 || pic_session_resolve(&a.s, o->session, a.sid, sizeof a.sid) != 0 ||
+    a.s = &st;
+    if (pic_open_narrow(a.s, o->db) != 0 || pic_session_resolve(a.s, o->session, a.sid, sizeof a.sid) != 0 ||
         att_start(&a) != 0) {
-        fprintf(stderr, "pic: attach: %s\n", a.s.err[0] ? a.s.err : "cannot read the journal");
-        pic_close(&a.s);
+        fprintf(stderr, "pic: attach: %s\n", a.s->err[0] ? a.s->err : "cannot read the journal");
+        pic_close(a.s);
         return 1;
     }
     if (o->text) {
@@ -758,6 +795,50 @@ int pic_attach_main(const pic_attach_options *o) {
     free(a.started);
     free(a.in);
     free(a.out);
-    pic_close(&a.s);
+    pic_close(a.s);
     return rc == 0 ? 0 : 1;
+}
+
+struct pic_follow {
+    att_state a;
+    pic_attach_options o;
+};
+
+pic_follow *pic_follow_new(pic_store *s, const char *session, long long from, char *err, size_t cap) {
+    pic_follow *f = calloc(1, sizeof *f);
+    if (!f) {
+        (void)snprintf(err, cap, "out of memory");
+        return NULL;
+    }
+    f->o.from = from;
+    f->o.follow = 1;
+    f->a.o = &f->o;
+    f->a.s = s;
+    (void)snprintf(f->a.sid, sizeof f->a.sid, "%s", session);
+    if (att_start(&f->a) != 0) {
+        (void)snprintf(err, cap, "%s", sqlite3_errmsg(s->db));
+        free(f);
+        return NULL;
+    }
+    return f;
+}
+
+int pic_follow_pass(pic_follow *f, int (*emit)(void *ctx, long long seq, const char *event), void *ctx, long long *last,
+                    int *running) {
+    int rc;
+    f->a.emit = emit;
+    f->a.emit_ctx = ctx;
+    f->a.outlen = 0;
+    rc = att_sync(&f->a);
+    *last = f->a.last;
+    *running = f->a.running;
+    return rc;
+}
+
+void pic_follow_free(pic_follow *f) {
+    if (f) {
+        free(f->a.started);
+        free(f->a.out);
+        free(f);
+    }
 }

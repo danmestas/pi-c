@@ -72,11 +72,11 @@ static void out_line(const char *json) {
 }
 
 /* The first column of SQL with A and B bound as text (NULL: null), malloc'd. */
-static char *sqlv(const char *sql, const char *a, const char *b) {
+static char *sqlv_on(sqlite3 *db, const char *sql, const char *a, const char *b) {
     sqlite3_stmt *q = NULL;
     char *out = NULL;
-    if (sqlite3_prepare_v2(R.mem, sql, -1, &q, NULL) != SQLITE_OK) {
-        fprintf(stderr, "pic: rpc: %s\n", sqlite3_errmsg(R.mem));
+    if (sqlite3_prepare_v2(db, sql, -1, &q, NULL) != SQLITE_OK) {
+        fprintf(stderr, "pic: rpc: %s\n", sqlite3_errmsg(db));
         return NULL;
     }
     if (a) {
@@ -91,6 +91,8 @@ static char *sqlv(const char *sql, const char *a, const char *b) {
     sqlite3_finalize(q);
     return out;
 }
+
+static char *sqlv(const char *sql, const char *a, const char *b) { return sqlv_on(R.mem, sql, a, b); }
 
 /* LINE's string at PATH ("$.type"), malloc'd, or NULL when it is not a string. */
 static char *jtext(const char *line, const char *path) {
@@ -364,8 +366,10 @@ static char *leaf_id(pic_store *s) {
 
 /* Pi's session.messages: the context after the latest compaction (its
  * summary, the entries it kept, what followed), as AgentMessages. */
-static char *messages_of(const char *entries_json) {
-    return sqlv(
+static char *messages_of(const char *entries_json) { return pic_rpc_messages(R.mem, entries_json); }
+
+char *pic_rpc_messages(sqlite3 *db, const char *entries_json) {
+    return sqlv_on(db, 
         "WITH e(i, v) AS (SELECT key, value FROM json_each(?1)),"
         " c(ci) AS (SELECT max(i) FROM e WHERE json_extract(v, '$.type') = 'compaction'),"
         " ck(ci, fk) AS (SELECT c.ci, (SELECT CAST(json_extract(v, '$.firstKeptEntryId') AS INTEGER) FROM e WHERE i = c.ci) FROM c)"
