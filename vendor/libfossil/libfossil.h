@@ -6,9 +6,9 @@
 #define FSL_AMALGAMATION_BUILD 1
 #define FSL_PACKAGE_NAME "libfossil"
 #define FSL_LIBRARY_VERSION "0.6.1"
-#define FSL_LIB_VERSION_HASH "fd18a67682dde681cebba4bdc0a5ba11db8195b6d6348e5a62b509b617513f28"
-#define FSL_LIB_VERSION_TIMESTAMP "2026-11-21 02:52:26.121 UTC"
-#define FSL_LIB_CONFIG_TIMESTAMP "2026-11-21 03:41 GMT"
+#define FSL_LIB_VERSION_HASH "8aa1823ae1d0ad08c0408cada7c77035220b187e23aa713a69f24278f1da528b"
+#define FSL_LIB_VERSION_TIMESTAMP "2026-11-22 11:49:10.526 UTC"
+#define FSL_LIB_CONFIG_TIMESTAMP "2026-11-22 12:02 GMT"
 #define FSL_AUX_SCHEMA "2015-01-24"
 #define FSL_CONTENT_SCHEMA "2"
 #define FOSSIL_RELEASE_VERSION_NUMBER 22700
@@ -19268,9 +19268,13 @@ struct fsl_repo_open_ckout_opt {
      -shm files, however they are spelled through symbolic links, are
      reserved names (fsl_reserved_fn_check()). The main
      db's settings are left as they are: its application_id is not
-     set, and its journal mode is not changed (a check-in fails if it
-     is not a rollback journal mode). Closing the checkout drops none
-     of the tables.
+     set, and its journal mode is not changed. If the repository's
+     tables are in the same db (fsl_repo_open_host()), a check-in
+     needs no particular journal mode. If the repository is a
+     separate db, a check-in fails unless the main db uses a rollback
+     journal mode with synchronous on, because SQLite would not commit
+     the two dbs together. Closing the checkout drops none of the
+     tables.
 
      The schema's REFERENCES clauses name the prefixed tables, but
      foreign keys are not enforced: libfossil requires PRAGMA
@@ -25158,7 +25162,10 @@ enum fsl_sync_flags_e {
      setting "fcli.autosync" or "autosync" is set, preferring the
      former. "autosync" is fossil(1) standard flag for this, but clients
      may use "fcli.autosync" to trump that without changing fossil's
-     behavior.
+     behavior. With neither setting, autosync is on, as in fossil(1).
+     "pullonly" and the "dont-push" setting drop FSL_SYNC_PUSH. If
+     neither FSL_SYNC_PULL nor FSL_SYNC_PUSH is set, both are
+     assumed.
   */
   FSL_SYNC_AUTO     =     0x01,
   /** Perform a pull (read-only) sync. */

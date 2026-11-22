@@ -16,9 +16,9 @@
 #define FSL_AMALGAMATION_BUILD 1
 #define FSL_PACKAGE_NAME "libfossil"
 #define FSL_LIBRARY_VERSION "0.6.1"
-#define FSL_LIB_VERSION_HASH "fd18a67682dde681cebba4bdc0a5ba11db8195b6d6348e5a62b509b617513f28"
-#define FSL_LIB_VERSION_TIMESTAMP "2026-11-21 02:52:26.121 UTC"
-#define FSL_LIB_CONFIG_TIMESTAMP "2026-11-21 03:41 GMT"
+#define FSL_LIB_VERSION_HASH "8aa1823ae1d0ad08c0408cada7c77035220b187e23aa713a69f24278f1da528b"
+#define FSL_LIB_VERSION_TIMESTAMP "2026-11-22 11:49:10.526 UTC"
+#define FSL_LIB_CONFIG_TIMESTAMP "2026-11-22 12:02 GMT"
 #define FSL_AUX_SCHEMA "2015-01-24"
 #define FSL_CONTENT_SCHEMA "2"
 #define FOSSIL_RELEASE_VERSION_NUMBER 22700
@@ -19278,9 +19278,13 @@ struct fsl_repo_open_ckout_opt {
      -shm files, however they are spelled through symbolic links, are
      reserved names (fsl_reserved_fn_check()). The main
      db's settings are left as they are: its application_id is not
-     set, and its journal mode is not changed (a check-in fails if it
-     is not a rollback journal mode). Closing the checkout drops none
-     of the tables.
+     set, and its journal mode is not changed. If the repository's
+     tables are in the same db (fsl_repo_open_host()), a check-in
+     needs no particular journal mode. If the repository is a
+     separate db, a check-in fails unless the main db uses a rollback
+     journal mode with synchronous on, because SQLite would not commit
+     the two dbs together. Closing the checkout drops none of the
+     tables.
 
      The schema's REFERENCES clauses name the prefixed tables, but
      foreign keys are not enforced: libfossil requires PRAGMA
@@ -25168,7 +25172,10 @@ enum fsl_sync_flags_e {
      setting "fcli.autosync" or "autosync" is set, preferring the
      former. "autosync" is fossil(1) standard flag for this, but clients
      may use "fcli.autosync" to trump that without changing fossil's
-     behavior.
+     behavior. With neither setting, autosync is on, as in fossil(1).
+     "pullonly" and the "dont-push" setting drop FSL_SYNC_PUSH. If
+     neither FSL_SYNC_PULL nor FSL_SYNC_PUSH is set, both are
+     assumed.
   */
   FSL_SYNC_AUTO     =     0x01,
   /** Perform a pull (read-only) sync. */
@@ -86349,10 +86356,17 @@ static int fsl_sc_popen_no_reply(fsl_sc * const ch, int status){
                            "%s was killed by signal %d and sent no reply",
                            zBin, -status);
   }
-  return fsl_xfer_errorf(ch->xfer, FSL_RC_IO,
-                         "%s exited with status %d%s and sent no reply",
-                         zBin, status,
-                         127==status ? " (command not found)" : "");
+  if( 127==status /*assume command-not found for fossil*/ ){
+    return fsl_xfer_errorf(ch->xfer, FSL_RC_NOT_FOUND,
+                           "%s exited with status %d (command not found). "
+                           "Try adding ?fossil=/remote/path/to/fossil to the "
+                           "sync URL.", zBin, status);
+  }else{
+    return fsl_xfer_errorf(ch->xfer, FSL_RC_IO,
+                           "%s exited with status %d%s and sent no reply",
+                           zBin, status,
+                           127==status ? " (command not found)" : "");
+  }
 }
 
 static int fsl_sc_popen_xSubmit(fsl_sc * const ch,
@@ -86933,7 +86947,9 @@ static int fsl_sc_popen_ssh_buildCommandLine(fsl_sc * ch,
                                              fsl_b * const b,
                                              fsl_b const * bLoginCard){
   fsl_error * const err = fsl_cx_err_e(fsl_xfer_cx(ch->xfer));
-  char const *zRemoteFossil = "fossil" /* remote fossil binary */;
+  char const *zRemoteFossil = "fossil"
+    /* remote fossil binary, overridden via url
+       ?fossil=/path/to/fossil */;
   fsl__sc_popen_decl;
   assert( st->bin.location );
   assert( ch->url.raw );
@@ -100499,25 +100515,36 @@ void fsl_xfer_metrics_f_outputer(fsl_xfer_metrics const * const m, void *state,
 }
 
 static fsl_flag32_t fsl__autosync_ops(fsl_cx *f, fsl_flag32_t ops){
-  char * z = fsl_configs_get_text(
+  char * z;
+  if( fsl_config_open(f, NULL) ){
+    /* The "g" lookups below need the global config db, which may not
+       be opened yet. If it cannot be opened, treat its settings as
+       unset. */
+    fsl_cx_err_reset(f);
+  }
+  if( 0==(ops & FSL_SYNC_FULL) ){
+    /* FSL_SYNC_AUTO alone asks for a full sync. */
+    ops |= FSL_SYNC_FULL;
+  }
+  z = fsl_configs_get_text(
     f, "crg", "libfossil.autosync", 0
   );
   if(!z){
     z = fsl_configs_get_text(f, "crg", "autosync", 0);
   }
+  /* No setting means autosync=on, fossil(1)'s default: the requested
+     ops stand. */
   if( z ){
     if(!fsl_str_bool(z)){
-      ops &= ~(FSL_SYNC_PULL | FSL_SYNC_PUSH);
-    }else if((z && 0==fsl_strcmp(z, "pullonly"))
-             || fsl_configs_get_bool(f, "crg", false, "dont-push")){
+      ops &= ~FSL_SYNC_FULL;
+    }else if(0==fsl_strcmp(z, "pullonly")){
       ops &= ~FSL_SYNC_PUSH;
     }
-  }else if( FSL_SYNC_AUTO & ops ){
-    /* Settings not found. fossil(1) defaults to autosync=on so we'll
-       imitate that here. */
-    ops |= FSL_SYNC_PULL | FSL_SYNC_PUSH;
+    fsl_free(z);
   }
-  fsl_free(z);
+  if( fsl_configs_get_bool(f, "crg", false, "dont-push") ){
+    ops &= ~FSL_SYNC_PUSH;
+  }
   return ops;
 }
 

@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-22
 
+- Updated the bundled libfossil: global autosync and dont-push settings are now honored, a pull before commit, update or merge no longer pushes when autosync is not set, and a missing ssh command gets a hint (exit 127).
 - The terminal interface no longer sometimes hangs or crashes instead of exiting when it is sent SIGTERM, SIGHUP or SIGQUIT as a reply finishes; with hooks, SessionEnd still runs. A crash no longer runs SessionEnd.
 - Sign in with your ChatGPT subscription instead of an OpenAI API key: `pic auth login openai` (or `/login` in the terminal interface, which now lists every provider with what it uses, takes keys and the passphrase in masked fields, runs the sign-in in place with Esc to cancel, and also opens on your first message when no key is set) opens the browser, and the sign-in is stored sealed like a key and refreshed on its own; OpenRouter can sign in the same way. `pic auth status` and `pic auth logout` show and remove what is stored, and `--no-browser` lets you paste the address back when the browser is on another machine.
 - `pic import --claude` now keeps the token counts Claude Code logged for each reply, so a resumed conversation's first trim after the cache expires uses real token counts instead of the four-characters-a-token estimate; they are not counted as spend in `pic usage`.
