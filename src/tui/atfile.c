@@ -18,7 +18,7 @@ typedef struct {
     int depth;
     int rank;
     double fuzzy;
-} entry;
+} atfile_entry;
 
 static int is_delim(char c)
 {
@@ -61,11 +61,11 @@ static int atfile_skip(const char *name)
     return 0;
 }
 
-static int add_entry(entry **v, size_t *n, size_t *cap, const char *rel, int is_dir, int depth)
+static int add_entry(atfile_entry **v, size_t *n, size_t *cap, const char *rel, int is_dir, int depth)
 {
     if (*n == *cap) {
         size_t nc = *cap ? *cap * 2 : 256;
-        entry *p = realloc(*v, nc * sizeof **v);
+        atfile_entry *p = realloc(*v, nc * sizeof **v);
         if (!p)
             return -1;
         *v = p, *cap = nc;
@@ -73,13 +73,13 @@ static int add_entry(entry **v, size_t *n, size_t *cap, const char *rel, int is_
     char *d = strdup(rel);
     if (!d)
         return -1;
-    (*v)[*n] = (entry){.path = d, .is_dir = is_dir, .depth = depth};
+    (*v)[*n] = (atfile_entry){.path = d, .is_dir = is_dir, .depth = depth};
     (*n)++;
     return 0;
 }
 
 /* Adds the entries of BASE/REL (REL "" for BASE itself), at DEPTH below it. */
-static void scan(const char *base, const char *rel_dir, int depth, entry **v, size_t *n, size_t *cap,
+static void scan(const char *base, const char *rel_dir, int depth, atfile_entry **v, size_t *n, size_t *cap,
                  pic_ignore *ig)
 {
     char dir[4096];
@@ -117,9 +117,9 @@ static void scan(const char *base, const char *rel_dir, int depth, entry **v, si
 }
 
 /* Breadth-first (the entry list is the queue), so the cap keeps the shallow entries. */
-static size_t walk(const char *base, entry **out)
+static size_t walk(const char *base, atfile_entry **out)
 {
-    entry *v = NULL;
+    atfile_entry *v = NULL;
     size_t n = 0, cap = 0;
     pic_ignore ig = {0};
     scan(base, "", 0, &v, &n, &cap, &ig);
@@ -141,7 +141,7 @@ static size_t walk(const char *base, entry **out)
 
 static int cmp(const void *pa, const void *pb)
 {
-    const entry *a = pa, *b = pb;
+    const atfile_entry *a = pa, *b = pb;
     if (a->rank != b->rank)
         return b->rank - a->rank;
     if (a->fuzzy != b->fuzzy)
@@ -184,7 +184,7 @@ size_t atfile_candidates(const char *root, const char *query, int quoted, atfile
 {
     char base[4096], display[4096] = "", q[512];
     const char *slash = strrchr(query, '/');
-    entry *v = NULL;
+    atfile_entry *v = NULL;
     size_t n, m = 0, k = 0;
     struct stat st;
     if (slash) {

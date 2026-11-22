@@ -19,7 +19,7 @@ typedef struct {
 } pre_state;
 
 /* Appends the elements of a JSON array (its text between the brackets). */
-static void splice(sqlite3_str *out, const char *array, int *first) {
+static void splice_items(sqlite3_str *out, const char *array, int *first) {
     size_t n = strlen(array);
     if (n < 2 || array[0] != '[') {
         return;
@@ -109,7 +109,7 @@ static char *build_input(pic_store *s, const pre_state *st, int64_t submission, 
             continue;
         }
         if (sqlite3_column_int(q, 0)) {
-            splice(out, item, &first);
+            splice_items(out, item, &first);
         } else {
             sqlite3_str_appendall(out, first ? "" : ",");
             sqlite3_str_appendall(out, item);

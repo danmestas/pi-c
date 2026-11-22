@@ -131,7 +131,9 @@ long pic_tty_secret(const char *prompt, char *buf, size_t cap, char *err, size_t
         close(fd);
         return -1;
     }
-    (void)write(fd, prompt, strlen(prompt));
+    if (write(fd, prompt, strlen(prompt)) < 0) {
+        /* the prompt is a courtesy: reading the secret goes on */
+    }
     for (;;) {
         char c;
         ssize_t got = read(fd, &c, 1);
@@ -158,7 +160,9 @@ long pic_tty_secret(const char *prompt, char *buf, size_t cap, char *err, size_t
     for (int i = 0; i < 4; i++) {
         (void)sigaction(tty_signals[i], &tty_saved[i], NULL);
     }
-    (void)write(fd, "\n", 1);
+    if (write(fd, "\n", 1) < 0) {
+        /* the newline after the secret is a courtesy */
+    }
     close(fd);
     if (rc < 0) {
         volatile char *v = buf;

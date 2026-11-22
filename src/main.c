@@ -252,10 +252,10 @@ typedef struct {
     sqlite3_stmt *q;
     int json, all, available;
     char provider[64];
-} listing;
+} main_listing;
 
 static int list_model(void *ctx, const char *provider, const char *json) {
-    listing *l = ctx;
+    main_listing *l = ctx;
     char levels[96];
     if (strcmp(provider, l->provider) != 0) {
         (void)snprintf(l->provider, sizeof l->provider, "%s", provider);
@@ -279,7 +279,7 @@ static int list_model(void *ctx, const char *provider, const char *json) {
 /* pic models: the catalog (Pi's) plus the models file, for providers with a
  * key unless --all; --refresh fetches fresher lists first. */
 static int models_command(int argc, char **argv) {
-    listing l;
+    main_listing l;
     sqlite3 *db = NULL;
     int refresh = 0;
     memset(&l, 0, sizeof l);
@@ -1724,12 +1724,12 @@ static const char *rpc_workspace;
 static int rpc_exec_seconds;
 
 static int rpc_prompt(pic_store *s, const char *model, const char *thinking, const char *session, const char *new_id,
-                      const char *text, pic_image *images, size_t n, void (*admitted)(void *ctx), void *ctx) {
+                      const char *text, pic_image *images, size_t n, void (*on_admitted)(void *ctx), void *ctx) {
     const char *saved = thinking_opt;
     int rc;
     thinking_opt = thinking;
     ask_new_id = new_id;
-    ask_admitted = admitted;
+    ask_admitted = on_admitted;
     ask_admitted_ctx = ctx;
     rc = ask(s, rpc_workspace, model, NULL, rpc_exec_seconds, session, text, images, n);
     thinking_opt = saved;

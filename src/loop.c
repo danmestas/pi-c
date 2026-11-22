@@ -912,9 +912,9 @@ typedef struct {
     size_t plan_len, nedits;
     char **old_text, **new_text;
     pic_tool_args args;
-} pending;
+} loop_pending;
 
-static void pending_free(pending *p) {
+static void pending_free(loop_pending *p) {
     for (size_t i = 0; i < p->nedits; i++) {
         free(p->old_text[i]);
         free(p->new_text[i]);
@@ -931,7 +931,7 @@ static void pending_free(pending *p) {
     free(p->plan);
 }
 
-static int load_edits(pic_store *s, const char *input, pending *p) {
+static int load_edits(pic_store *s, const char *input, loop_pending *p) {
     sqlite3_stmt *q = NULL;
     size_t cap = 0;
     int step;
@@ -984,7 +984,7 @@ static void session_id_of(pic_store *s, sqlite3_int64 submission, char out[64]) 
  * undecided, and an undecided call does not run. A deny commits with the
  * call's skipped result. 0: run it; 1: not run (journaled, or Ctrl-C);
  * -1 on error. */
-static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const pending *p, const char *input) {
+static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const loop_pending *p, const char *input) {
     sqlite3_int64 rows = 0, interrupted = 0;
     char *reason = NULL;
     int rc = 0;
@@ -1189,7 +1189,7 @@ static void stale_edit_note(pic_store *s, sqlite3_int64 submission, const char *
  * unseen: it is not run. Its result shows the file as it now is, which
  * counts as seeing it, so writing again goes through. 0: run it; 1: not run
  * (journaled); -1 on error. */
-static int stale_write_gate(pic_store *s, sqlite3_int64 submission, const char *workspace, const pending *p,
+static int stale_write_gate(pic_store *s, sqlite3_int64 submission, const char *workspace, const loop_pending *p,
                             const char *input) {
     char other[64], *text, *result;
     size_t n;
@@ -1246,7 +1246,7 @@ static int stale_write_gate(pic_store *s, sqlite3_int64 submission, const char *
     " WHERE e.submission_id=? AND f.state='intent' ORDER BY f.entry_seq, f.ordinal"
 
 /* A row of PENDING_SQL into p (its input into *input); 0, or -1. */
-static int load_pending(pic_store *s, sqlite3_stmt *q, pending *p, char **input) {
+static int load_pending(pic_store *s, sqlite3_stmt *q, loop_pending *p, char **input) {
     p->effect = sqlite3_column_int64(q, 0);
     p->tool = dup_col(q, 1);
     *input = dup_col(q, 2);
@@ -1284,7 +1284,7 @@ static int load_pending(pic_store *s, sqlite3_stmt *q, pending *p, char **input)
 }
 
 /* The argument strings p holds, as the tool's arguments. */
-static void pending_args(pending *p) {
+static void pending_args(loop_pending *p) {
     p->args.path = p->path;
     p->args.content = p->content;
     p->args.command = p->command;
@@ -1299,7 +1299,7 @@ static void pending_args(pending *p) {
  * pending, 0 after running one, -1 on error. */
 static int run_pending_effect(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 submission) {
     sqlite3_stmt *q = NULL;
-    pending p;
+    loop_pending p;
     char *input = NULL;
     int rc, step;
     memset(&p, 0, sizeof p);
@@ -1360,7 +1360,7 @@ static int parallel_batch(pic_store *s, sqlite3_int64 submission) {
 typedef struct par_batch par_batch;
 typedef struct {
     par_batch *batch;
-    pending p;
+    loop_pending p;
     char *input, *key;
     started_ctx started;
     partial_ctx partial;
@@ -1538,7 +1538,7 @@ static int run_parallel(pic_store *s, const char *workspace, int exec_seconds, s
     }
     for (size_t i = 0; rc == 0 && i < b.n && !pic_interrupted; i++) {
         par_item *it = &b.items[i];
-        pending *p = &it->p;
+        loop_pending *p = &it->p;
         int gate = pre_tool_gate(s, submission, p, it->input);
         if (gate == 0) {
             gate = stale_write_gate(s, submission, workspace, p, it->input);

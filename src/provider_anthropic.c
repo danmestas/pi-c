@@ -19,13 +19,13 @@ typedef struct {
     pic_model model; /* provider, id, key and headers from the registry */
     char *url, *workspace;
     pic_net *net;
-} state;
+} anth_state;
 
 /* The messages array: the user's text (and its images); each assistant turn verbatim if this
  * provider, API and model produced it, else rebuilt from its neutral form
  * (thinking dropped, tool-call ids normalised); each run of tool results as
  * one user message, with ids normalised exactly as their calls were. */
-static char *build_messages(pic_store *s, const state *st, int64_t submission, char *err, size_t errcap) {
+static char *build_messages(pic_store *s, const anth_state *st, int64_t submission, char *err, size_t errcap) {
     sqlite3_stmt *q = NULL;
     sqlite3_str *out = sqlite3_str_new(s->db);
     int in_results = 0, first = 1, step;
@@ -151,7 +151,7 @@ static long thinking_request(const pic_model *m, const char *level, char *thinki
     return max_tokens;
 }
 
-static char *build_body(pic_store *s, const state *st, const char *level, int64_t submission, const char *messages) {
+static char *build_body(pic_store *s, const anth_state *st, const char *level, int64_t submission, const char *messages) {
     char thinking[128], config[64];
     long max_tokens = thinking_request(&st->model, level, thinking, sizeof thinking, config, sizeof config);
     sqlite3_stmt *q = NULL;
@@ -252,7 +252,7 @@ static void pan_dec_end(void *ctx) { pic_anthropic_free(&((pan_decoding *)ctx)->
 
 static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t turn, pic_reply *out,
                            int *retryable, char *err, size_t errcap) {
-    state *st = p->state;
+    anth_state *st = p->state;
     static const char *const extra[] = {"anthropic-version: " API_VERSION, "Accept: text/event-stream"};
     pan_decoding d;
     pic_stream_decoder dec = {pan_dec_begin, pan_dec_event, pan_dec_finish, pan_dec_end, &d};
@@ -300,7 +300,7 @@ static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, in
 /* A plain request for compaction: SYSTEM and one USER message, no tools. */
 static int anthropic_summarize(pic_provider *p, pic_store *s, const char *system, const char *user, char **text,
                              char **usage, int *retryable, char *err, size_t errcap) {
-    state *st = p->state;
+    anth_state *st = p->state;
     static const char *const extra[] = {"anthropic-version: " API_VERSION, "Accept: text/event-stream"};
     pan_decoding d;
     pic_stream_decoder dec = {pan_dec_begin, pan_dec_event, pan_dec_finish, pan_dec_end, &d};
@@ -342,7 +342,7 @@ static int anthropic_summarize(pic_provider *p, pic_store *s, const char *system
 /* The next request's input tokens by POST /v1/messages/count_tokens: the
  * request reply() would send, less what the counter does not take. */
 static int anthropic_count(pic_provider *p, pic_store *s, int64_t submission, long *tokens, char *err, size_t errcap) {
-    state *st = p->state;
+    anth_state *st = p->state;
     static const char *const extra[] = {"anthropic-version: " API_VERSION};
     char *messages, *body, *count_body = NULL, *reply = NULL, *n = NULL, url[600];
     int rc = -1;
@@ -377,7 +377,7 @@ static int anthropic_count(pic_provider *p, pic_store *s, int64_t submission, lo
 }
 
 static void anthropic_free(pic_provider *p) {
-    state *st = p->state;
+    anth_state *st = p->state;
     if (st) {
         pic_net_free(st->net);
         free(st->url);
@@ -390,7 +390,7 @@ static void anthropic_free(pic_provider *p) {
 static int anthropic_open(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
                           size_t errcap) {
     char endpoint[512];
-    state *st = calloc(1, sizeof *st);
+    anth_state *st = calloc(1, sizeof *st);
     p->reply = anthropic_reply;
     p->summarize = anthropic_summarize;
     p->count = anthropic_count;

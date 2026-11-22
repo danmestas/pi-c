@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-22
 
+- Nothing user-facing: pic now builds without warnings with gcc on Linux (glibc), as it already did with clang on macOS.
 - `pic usage --by-tool [--json]` shows where a run's tool calls go: for each tool, its calls, its failures, and the tokens and cost of the requests that called it, next to `--by-trial`.
 - SessionEnd hooks now run when pic is stopped (SIGTERM, or the terminal closing) after SessionStart has fired but before the first prompt is sent; before, a hook that set something up at SessionStart was never told the conversation ended.
 - `--key` and the `set_credential` RPC command now say so when pic cannot keep the choice (more than 16 providers with a chosen key in one process) instead of reporting success and ignoring it.
