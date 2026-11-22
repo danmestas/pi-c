@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-22
+
+- A conversation you come back to after the prompt cache has expired is now compacted without a summary request: pic keeps the newest 20000 tokens or so, drops the rest and lists the files it had read and changed, so the compaction itself is free; a SessionStart hook (such as ctx's brief) runs after it with source `compact`. Set `lapseMode` to `summary` for the previous behaviour; `pic usage --lapse` reports each mode separately.
+
 ## 2026-11-21
 
 - Nothing user-facing: pic and the dev build are now compiled from the same generated single-file source as the source bundle (a clean build is about a third faster, a one-file rebuild a few seconds slower), and dev compiler errors and sanitizer traces still name the original src/FILE.c lines.

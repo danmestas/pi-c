@@ -62,12 +62,21 @@ a replay of 28 real long sessions it cut the cost of the next three requests by 
 same results. `--lapse off` (setting `lapseCompaction`) turns this off; `--lapse-floor` sets the
 size and `--lapse-seconds` the cache lifetime pic assumes. Details are in [benchmarks](benchmarks.md).
 
+By default such a compaction makes no summary: pic keeps the newest messages, about
+`compaction.keepRecentTokens` (20000) of them, and drops everything older, so it costs no request
+at all. It cuts where one of your messages begins (inside one long task, where a reply begins),
+so a tool call always stays with its result, and the files read and modified are still listed. A SessionStart hook then runs with
+source `compact`, so a tool such as ctx can bring back what matters from the dropped part. Set
+`lapseMode` to `summary` for Pi's summary instead.
+
 To show what this saves rather than estimate it, pic leaves one such return in ten uncompacted, at
 random (setting `lapseHoldout`, from 0 to 1; 0 never holds one out). `pic usage --lapse` compares
-the cost from each return to the next one in that conversation, compacted against held out:
+the cost from each return to the next one in that conversation, compacted against held out, for
+each mode in turn (a return held out counts for the mode pic would have compacted in):
 
 ```
 cold caches: 41 compacted, 5 held out, 12 under the floor
+trim: 41 compacted, 5 held out
 cost from each to the next in its session: compacted $0.9120 on average, held out $1.4740
 compacted / held out: 0.62 (95% interval 0.48 to 0.81)
 saved: $23.04 over 41 compactions (95% interval $11.20 to $31.90)

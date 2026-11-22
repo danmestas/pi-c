@@ -10,5 +10,6 @@ The Claude Code hook events pic fires. How hooks are configured and what their o
 | `PreToolUse` | before a tool call; `permissionDecision` or exit 2 denies it | yes |
 | `PostToolUse` | after a tool call; output becomes context | yes |
 | `PreCompact` | before a compaction; output becomes context | no |
+| `PreRequest` | before a reply request; answered by pic's compaction component, which may compact first; no command hook runs | no |
 | `Stop` | when a reply ends with no tool calls | yes |
 | `SessionEnd` | when a conversation closes | no |

@@ -19,7 +19,23 @@ them at a time (below). pic commits to it before and after every step:
 - **A tool call** (an effect) is committed as an intent, then as started immediately before it
   touches anything outside the journal, then with its result.
 - **A hook run** is committed before it starts and with its outcome.
-- **A compaction** and its summary request commit together.
+- **A component's answer** (PreRequest, below) is committed, as a done hook run, before it takes
+  effect, in a transaction of its own; the component is asked outside any transaction.
+- **A compaction** and its summary request commit together; one with no request (lapseMode trim)
+  commits its generation, entry and cleared request in one transaction.
+
+## Asking a component
+
+Core records and enforces; a component decides ([the keel note](../design/keel.md)). Before each
+reply request, `compact_step` in loop.c asks the context policy (`src/policy.h`) once through
+`pic_hooks_ask`: core passes the facts it owns (model, context window, cache lifetime, idle
+seconds) and gets back nothing, or a reason and a JSON context such as
+`{"compact":"trim","arm":"compact","mode":"trim","idle":400,"tokens":120000}`. An answer is a
+`pic_hook_run` row (event `PreRequest`, `ref` the turn, `command` the component's name) and the
+first one for a request's turn stands: a retry, or the next pic after a crash, reads it and never
+asks again, whatever its own settings. An answer with no `compact` (a held-out or small lapse) is
+kept as the measurement and does nothing. Core then asks the component for the plan of the mode it
+named and runs it; with no component (`pic_store.policy` NULL) pic never compacts on its own.
 
 ## Who may work a conversation
 
@@ -61,6 +77,8 @@ anything else, in every conversation whose lease is free; one a live pic holds i
 | a replay-safe effect started (read, write, edit) | run again: write's bytes come from its input, and edit journals the new content as its plan before it starts, so a replay writes the same bytes |
 | a replay-unsafe effect started (bash) | marked unknown, with the result "outcome unknown (interrupted before its result was recorded); not re-run" for the model |
 | a hook run started | interrupted; never run again, its output not used; a tool call whose PreToolUse hook was cut off does not run |
+| a PreRequest answer to compact, no compaction for that turn | the compaction runs, from the answer; the component is not asked again |
+| a PreRequest answer being made, nothing committed | the next pic asks again; the answer is drawn afresh (a holdout arm too) |
 | an effect with its result | nothing to do; the result is used |
 
 ## How it is tested

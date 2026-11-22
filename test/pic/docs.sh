@@ -109,7 +109,7 @@ grep -ohE 'strcmp\(type, "[a-z_]+"' src/rpc.c | sed -E 's/.*"([a-z_]+)"/\1/' | L
     grep -hoE '\\"type\\":\\"[a-z_]+' src/events.c src/rpc.c | sed 's/.*\\"//'
     grep -rhoE "json_object\('type', ?'[a-z_]+_(update|returned)'" src | sed -E "s/.*'([a-z_]+)'$/\1/"
 } | LC_ALL=C sort -u > "$T/events"
-grep -rhoE '(is\(event, |fire_init\(&f, |pic_hooks_has\([a-z>.-]+, |f\.event = )"[A-Z][A-Za-z]+"' src |
+grep -rhoE '(is\(event, |fire_init\(&f, |pic_hooks_has\([a-z>.-]+, |pic_hooks_ask\(s, |f\.event = )"[A-Z][A-Za-z]+"' src |
     sed -E 's/.*"([A-Za-z]+)"$/\1/' | LC_ALL=C sort -u > "$T/hooks"
 
 for f in "$T/flags" "$T/settings" "$T/env" "$T/slash" "$T/rpc" "$T/events" "$T/hooks"; do

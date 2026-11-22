@@ -8,7 +8,8 @@ Three switches help compare runs of pic against each other:
   less the end of the conversation's last reply. The lifetime defaults to the cache retention in
   effect: 300 s, 3600 s with `cacheRetention` long (86400 s for OpenAI's 24-hour retention), and
   never for `none`; set it with `--lapse-seconds` (`PIC_LAPSE_SECONDS`, `lapseSeconds`). The floor
-  is 100000 context tokens; set it with `--lapse-floor` (`PIC_LAPSE_FLOOR`, `lapseFloorTokens`). The
+  is 100000 context tokens; set it with `--lapse-floor` (`PIC_LAPSE_FLOOR`, `lapseFloorTokens`). It
+  makes no summary request unless `lapseMode` is `summary`. The
   compaction is journaled with reason `lapse`, the idle seconds and the context's tokens, and its
   events are Pi's `compaction_start` and `compaction_end` with `"reason":"lapse"`. Forked
   conversations look idle, so turn it off for runs that replay them. A share of lapses is held out
