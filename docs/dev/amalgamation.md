@@ -27,7 +27,24 @@ and vendor includes stay. Every file has `/* start of file X */` and `/* end of 
 and `-l` adds `#line` directives so compiler messages name the original files. The unit defines
 `PIC_AMALGAMATION` and the feature macros each source gets from the Makefile's flags.
 
-The amalgamation has no fault points: it is the release build (no `PIC_FAULTS`).
+The bundle has no fault points: it is the release build (no `PIC_FAULTS`).
+
+## pic is built from it
+
+`make pic` and `make pic-dev` do not compile `src/*.c` one by one: they run the generator over
+`PIC_SRC` into `build/pic/release/pic.c` and `build/pic/dev/pic.c`, compile that one unit, and link
+it with the separately compiled vendored objects (SQLite, libfossil, zlib, BearSSL). Dev's unit is
+made with `-l`, so compiler errors, ASan/UBSan traces and lldb name `src/FILE.c:LINE`; release's has
+no `#line` lines, like the bundle's. Both are compiled with the full `PIC_WARN` flags, vendor
+headers as `-isystem`, so the build of the shipped unit is also the check that it compiles clean.
+
+The unit depends on every source, every header and `.inc` under `src/` and `tools/amalgamate.sh`;
+`src/changelog.inc` and `src/manual.inc` are named because a clean tree does not have them yet. There
+is no per-file rebuild: any change recompiles the whole unit (a few seconds release, about ten with
+the sanitizers on a laptop), the price of a clean build that is faster and of testing the code that
+ships. `pic-lib.c` is the same unit without `main.c`, for `test_hooks` and `pic_bench`, which bring
+their own `main`. The small unit tests that link a few sources (`test_sse`, `test_tui`, ...) still
+compile those files themselves.
 
 ## The collision rule
 
@@ -43,11 +60,12 @@ A macro a `.c` file defines is not a collision: the generator undefines it at th
 A macro two files share belongs in a header.
 
 `test/pic/amalgam.sh` enforces the rule (`make test-amal` runs it, and so does `make test-pic`): it
-lists duplicate names, then compiles `pic.c` with the full warning flags of the Makefile.
+lists duplicate names and files missing from `PIC_SRC`. Compiling the merged unit under the full
+warning flags is `make pic` and `make pic-dev`.
 
 ## Testing it
 
-`make test-amal` unpacks the tarball, builds it with the `cc` line from its own README, and runs
+`make test-amal` (the names check, then the shipped bundle) unpacks the tarball, builds it with the `cc` line from its own README, and runs
 `crash.sh --no-faults`, `print.sh` and `tools.sh` against that binary, in parallel with the rest of
 `make test-pic`.
 
