@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "commands.h"
+#include "events.h"
 #include "inbox.h"
 #include "libfossil.h"
 #include "net.h"
@@ -35,7 +36,7 @@ static int inbox_sql_fail(pic_store *s) {
 /* The counter in a bell file, 0 when it has none. */
 static long long inbox_bell_read(const char *path) {
     char buf[32] = "";
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     long long n = 0;
     if (fd >= 0) {
         ssize_t got = read(fd, buf, sizeof buf - 1);
@@ -59,7 +60,7 @@ static void inbox_bell(pic_store *s, const char *session, int ring, char *path, 
         return;
     }
     (void)mkdir(s->lease_dir, 0700);
-    fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600); /* a planted link is not followed */
     if (fd < 0) {
         return;
     }
@@ -79,9 +80,13 @@ static void inbox_bell(pic_store *s, const char *session, int ring, char *path, 
 
 /* ---- accepting -------------------------------------------------------------- */
 
-static void inbox_hash(const char *line, char out[65]) {
+/* A message's identity: its conversation, sender and command, so a key
+ * reused for any other is a conflict, never a retry. */
+static void inbox_hash(const char *session, const char *sender, const char *line, char out[65]) {
     fsl_sha3_cx cx;
     fsl_sha3_init2(&cx, FSL_SHA3_256);
+    fsl_sha3_update(&cx, session, (unsigned)strlen(session) + 1); /* each with its NUL, so no two split alike */
+    fsl_sha3_update(&cx, sender, (unsigned)strlen(sender) + 1);
     fsl_sha3_update(&cx, line, (unsigned)strlen(line));
     fsl_sha3_end(&cx);
     (void)snprintf(out, 65, "%s", (const char *)cx.hex);
@@ -174,7 +179,7 @@ int pic_inbox_accept(pic_store *s, const pic_inbox_msg *m, char *key, size_t key
     } else if (inbox_random_key(key, key_cap) != 0) {
         return inbox_fail(s, -1, "cannot draw a key");
     }
-    inbox_hash(m->line, hash);
+    inbox_hash(m->session, m->sender, m->line, hash);
     if (pic_begin(s) != 0) {
         return -1;
     }
@@ -191,7 +196,7 @@ int pic_inbox_accept(pic_store *s, const pic_inbox_msg *m, char *key, size_t key
         sqlite3_finalize(q);
         pic_rollback(s);
         if (!same) {
-            (void)snprintf(s->err, sizeof s->err, "key %.200s was used for another command", key);
+            (void)snprintf(s->err, sizeof s->err, "key %.200s was used for another command", key); /* or conversation */
             return 1;
         }
         return 0;
@@ -406,6 +411,11 @@ static int inbox_settle(pic_store *s, long long id, const char *state, const cha
     if (sqlite3_get_autocommit(s->db) || s->nest != 1) { /* the delivery's transaction was lost: settle nothing */
         return inbox_fail(s, -1, "the delivery's transaction ended early");
     }
+#ifdef PIC_FAULTS
+    if (getenv("PIC_INBOX_FAIL_SETTLE")) { /* tests: a settle that fails after the command ran */
+        return inbox_fail(s, -1, "settle failed (PIC_INBOX_FAIL_SETTLE)");
+    }
+#endif
     if (sqlite3_prepare_v2(s->db,
                            "UPDATE pic_inbox SET state = ?2, response = ?3, queued_id = nullif(?4, 0), settled_ms = ?5"
                            " WHERE id = ?1 AND state = 'pending'",
@@ -419,7 +429,10 @@ static int inbox_settle(pic_store *s, long long id, const char *state, const cha
     sqlite3_bind_int64(q, 5, inbox_now_ms());
     rc = sqlite3_step(q);
     sqlite3_finalize(q);
-    return rc == SQLITE_DONE ? 0 : inbox_sql_fail(s);
+    if (rc != SQLITE_DONE) {
+        return inbox_sql_fail(s);
+    }
+    return sqlite3_changes(s->db) == 1 ? 0 : inbox_fail(s, -1, "the message was settled by another process");
 }
 
 /* Pi's response line for COMMAND: success, or an error. */
@@ -444,6 +457,71 @@ static char *inbox_response(pic_store *s, const char *line, const char *type, co
     return out;
 }
 
+/* The events a delivery makes (queue_update, a delivered message) are held
+ * in memory while its write transaction is open, and written only once it
+ * has committed: a slow reader of them never holds the journal's write
+ * lock, and a rolled-back delivery shows nothing. */
+typedef struct {
+    pic_events *e;
+    FILE *out, *notes;     /* the real streams */
+    FILE *mem_out, *mem_notes;
+    char *buf_out, *buf_notes;
+    size_t len_out, len_notes;
+} inbox_held;
+
+static void inbox_hold(pic_store *s, inbox_held *h) {
+    if (!s->events || h->e) {
+        return;
+    }
+    h->mem_out = open_memstream(&h->buf_out, &h->len_out);
+    h->mem_notes = s->events->notes ? open_memstream(&h->buf_notes, &h->len_notes) : NULL;
+    if (!h->mem_out || (s->events->notes && !h->mem_notes)) { /* no memory: the events go out as they come */
+        if (h->mem_out) {
+            fclose(h->mem_out);
+        }
+        if (h->mem_notes) {
+            fclose(h->mem_notes);
+        }
+        free(h->buf_out);
+        free(h->buf_notes);
+        memset(h, 0, sizeof *h);
+        return;
+    }
+    h->e = s->events;
+    h->out = h->e->out;
+    h->notes = h->e->notes;
+    h->e->out = h->mem_out;
+    if (h->notes) {
+        h->e->notes = h->mem_notes;
+    }
+}
+
+static void inbox_release(pic_store *s, inbox_held *h, int committed) {
+    (void)s;
+    if (!h->e) {
+        return;
+    }
+    h->e->out = h->out;
+    h->e->notes = h->notes;
+    fclose(h->mem_out);
+    if (h->mem_notes) {
+        fclose(h->mem_notes);
+    }
+    if (committed) {
+        if (h->len_out) {
+            (void)fwrite(h->buf_out, 1, h->len_out, h->out);
+            (void)fflush(h->out);
+        }
+        if (h->len_notes && h->notes) {
+            (void)fwrite(h->buf_notes, 1, h->len_notes, h->notes);
+            (void)fflush(h->notes);
+        }
+    }
+    free(h->buf_out);
+    free(h->buf_notes);
+    memset(h, 0, sizeof *h);
+}
+
 /* One pending message of SESSION, oldest first: 1 when one was settled, 0
  * when none can be now (none pending, or the first waits for a request),
  * -1 on an error (rolled back). */
@@ -453,6 +531,8 @@ static int inbox_deliver_one(pic_store *s, const char *session) {
     char *line = NULL, *type = NULL, *response = NULL;
     const char *state = NULL;
     int rc = -1, abort_now = 0;
+    int64_t running_was = s->running;
+    inbox_held held = {0};
     if (pic_begin_outer(s) != 0) {
         return -1;
     }
@@ -517,6 +597,7 @@ static int inbox_deliver_one(pic_store *s, const char *session) {
             goto out;
         }
         pic_commands_sink(inbox_take, &response);
+        inbox_hold(s, &held);
         pic_commands_line(line);
         pic_commands_sink(NULL, NULL);
         if (inbox_int(s, "SELECT coalesce(max(id), 0) FROM pic_queued WHERE ?1 IS NOT NULL", session, &after) != 0) {
@@ -552,7 +633,9 @@ static int inbox_deliver_one(pic_store *s, const char *session) {
 out:
     if (rc != 1) {
         pic_rollback(s);
+        s->running = running_was; /* a follow-up's admitted request is gone with the rollback */
     }
+    inbox_release(s, &held, rc == 1);
     free(line);
     free(type);
     free(response);
@@ -587,27 +670,63 @@ void pic_inbox_poll(pic_store *s) {
     (void)snprintf(s->err, sizeof s->err, "%s", saved);
 }
 
+/* Inside a transaction: pending rows past their expiry (KEY's alone, when
+ * not NULL) settled as expired. Changes no request, so needs no lease; a
+ * worker delivering reads the state again in its own transaction. */
+static int inbox_expire(pic_store *s, const char *key, long long now_ms) {
+    sqlite3_stmt *q = NULL;
+    int rc;
+    if (sqlite3_prepare_v2(
+            s->db,
+            "UPDATE pic_inbox SET state = 'expired', settled_ms = ?1, response = json_patch('{}', json_object('id',"
+            " CASE WHEN json_valid(command) AND json_type(command) = 'object' THEN json_extract(command, '$.id') END,"
+            " 'type', 'response', 'command', json_extract(command, '$.type'), 'success', json('false'),"
+            " 'error', 'expired before it was delivered')) WHERE state = 'pending' AND expires_ms <= ?1"
+            " AND (?2 IS NULL OR msg_key = ?2)",
+            -1, &q, NULL) != SQLITE_OK) {
+        return inbox_sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, now_ms);
+    if (key) {
+        sqlite3_bind_text(q, 2, key, -1, SQLITE_STATIC);
+    }
+    rc = sqlite3_step(q);
+    sqlite3_finalize(q);
+    return rc == SQLITE_DONE ? 0 : inbox_sql_fail(s);
+}
+
+int pic_inbox_expire(pic_store *s, const char *key) {
+    long long due = 0;
+    /* A read first: a waiter polls this, and must not take the write lock to learn nothing. */
+    if (inbox_int(s, "SELECT count(*) FROM pic_inbox WHERE msg_key = ?1 AND state = 'pending'"
+                  " AND expires_ms <= CAST(unixepoch('subsec') * 1000 AS INTEGER)", key,
+                  &due) != 0) {
+        return -1;
+    }
+    if (!due) {
+        return 0;
+    }
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    if (inbox_expire(s, key, inbox_now_ms()) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    return pic_commit(s);
+}
+
 int pic_inbox_retain(pic_store *s, long long now_ms) {
     sqlite3_stmt *q = NULL;
     int rc;
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (sqlite3_prepare_v2(
-            s->db,
-            "UPDATE pic_inbox SET state = 'expired', settled_ms = ?1, response = json_patch('{}', json_object('id',"
-            " CASE WHEN json_valid(command) AND json_type(command) = 'object' THEN json_extract(command, '$.id') END,"
-            " 'type', 'response', 'command', json_extract(command, '$.type'), 'success', json('false'),"
-            " 'error', 'expired before it was delivered')) WHERE state = 'pending' AND expires_ms <= ?1",
-            -1, &q, NULL) != SQLITE_OK) {
-        rc = inbox_sql_fail(s);
+    if (inbox_expire(s, NULL, now_ms) != 0) {
         pic_rollback(s);
-        return rc;
+        return -1;
     }
-    sqlite3_bind_int64(q, 1, now_ms);
-    rc = sqlite3_step(q);
-    sqlite3_finalize(q);
-    if (rc != SQLITE_DONE || sqlite3_prepare_v2(s->db,
+    if (sqlite3_prepare_v2(s->db,
                                                 "UPDATE pic_inbox SET command = NULL, response = NULL WHERE state != 'pending'"
                                                 " AND command IS NOT NULL AND settled_ms <= ?1",
                                                 -1, &q, NULL) != SQLITE_OK) {

@@ -38,6 +38,10 @@ int pic_inbox_accept(pic_store *s, const pic_inbox_msg *m, char *key, size_t key
  * pruned) when RESPONSE is not NULL. 0; 1 when no row has the key; -1. */
 int pic_inbox_status(pic_store *s, const char *key, char *state, size_t cap, char **response);
 
+/* KEY settled as expired if it is pending past its expiry (pic send
+ * --wait, when nothing runs to settle it). 0 or -1. */
+int pic_inbox_expire(pic_store *s, const char *key);
+
 /* The worker's side, called by pic_run at each step while it holds the
  * running request's lease: watches that conversation's bell (the watch
  * descriptor in net.h) and delivers its pending messages in order. */

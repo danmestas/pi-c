@@ -1149,6 +1149,10 @@ static int send_message_command(const char *db, int argc, char **argv) {
         char *response = NULL;
         struct timespec ts = {0, 100000000L};
         rc = pic_inbox_status(&s, got, state, sizeof state, &response);
+        if (rc == 0 && strcmp(state, "pending") == 0 && pic_inbox_expire(&s, got) == 0) {
+            free(response); /* settled now if its time has passed */
+            rc = pic_inbox_status(&s, got, state, sizeof state, &response);
+        }
         if (rc != 0 || strcmp(state, "pending") != 0) {
             if (rc == 0) {
                 puts(response ? response : state);

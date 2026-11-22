@@ -1181,6 +1181,10 @@ int pic_open_narrow(pic_store *s, const char *db_path) {
     if (lock_paths(s, db_path) != 0) {
         return -1;
     }
+    /* The bell is rung in the lease directory: it too must be this user's. */
+    if (host() && stat(s->lease_dir, &st) == 0 && st.st_uid != getuid()) {
+        return st_fail(s, "%s belongs to another user", s->lease_dir);
+    }
     if ((rc = journal_lock(s, 1, LOCK_WAIT_MS)) != 0) {
         return rc < 0 ? -1 : st_fail(s, "the journal is being migrated by another pic process; try again");
     }

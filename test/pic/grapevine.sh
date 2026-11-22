@@ -155,6 +155,31 @@ q "SELECT response FROM pic_inbox WHERE msg_key = 'idle'" | grep -qF '"error":"n
 pic check > /dev/null || fail "idle: integrity"
 printf 'PASS: an expired steer and an abort with no request to abort are not run\n'
 
+# A key names one message in the whole journal: the same key and command to
+# another conversation is refused, not taken as a retry.
+pic submit kB 'other' > /dev/null
+SID2=$(q "SELECT session_id FROM pic_submission WHERE request_key = 'kB'")
+[ "$SID2" != "$SID" ] || fail "keys: one conversation"
+if pic send --session "$SID2" --key late --expires 1 steer 'too late' 2> "$T/xkey"; then fail "keys: reused across conversations"; fi
+grep -qF 'key late was used for another command' "$T/xkey" || fail "keys: $(cat "$T/xkey")"
+printf 'PASS: a key reused for another conversation is refused\n'
+
+# pic send --wait returns once the message expires, though nothing runs to settle it.
+pic send --session "$SID2" --key wexp --wait --expires 1 steer 'never' > "$T/wexp" 2>&1 &
+wpid=$!
+i=0
+while kill -0 "$wpid" 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -lt 200 ] || { kill "$wpid"; fail "--wait: still waiting long after the expiry"; }
+    sleep 0.05
+done
+wrc=0
+wait "$wpid" || wrc=$?
+[ "$wrc" = 1 ] || fail "--wait: exit $wrc"
+grep -qF '"error":"expired before it was delivered"' "$T/wexp" || fail "--wait: $(cat "$T/wexp")"
+[ "$(q "SELECT state FROM pic_inbox WHERE msg_key = 'wexp'")" = expired ] || fail "--wait: the row"
+printf 'PASS: pic send --wait ends at the expiry\n'
+
 # A full inbox refuses; a journal of another schema is refused untouched; a
 # command the inbox does not take is refused.
 k=0
@@ -192,6 +217,40 @@ finish
 [ "$rc" = 0 ] || fail "stat: exit $rc"
 [ "$(count "$LOG/2.req" '{"role":"user","content":"by stat"}')" = 1 ] || fail "stat: request 2"
 printf 'PASS: with no file watch, the stat fallback delivers\n'
+
+# Races: eight senders at once each deliver once; a second pic that tries
+# to run the conversation leaves it to its owner, which delivers; a
+# sender that meets another process's write lock waits for it.
+serve "sse:$S/bash_hold.sse" "sse:$S/text.sse"
+hold
+pic send --key early steer 'to the owner' > /dev/null
+"$PIC" --db "$DB" --workspace "$WS" --model fake/m run --session "$SID" > /dev/null 2> "$T/second" || :
+[ ! -e "$LOG/2.req" ] || fail "race: a second pic ran the conversation: $(cat "$T/second")"
+spids=
+for k in 1 2 3 4 5 6 7 8; do
+    "$PIC" --db "$DB" --workspace "$WS" send --key "c$k" follow_up "parallel $k" > /dev/null &
+    spids="$spids $!"
+done
+for p in $spids; do wait "$p" || fail "race: a sender failed"; done
+(printf 'BEGIN IMMEDIATE;\nINSERT INTO pic_meta(key, value) VALUES (%s, %s);\n' "'held'" "'1'"; sleep 2; printf 'COMMIT;\n') |
+    "$SQLITE3" "$DB" &
+lpid=$!
+sleep 0.5
+t0=$(date +%s)
+pic send --key held steer 'after the lock' > /dev/null || fail "race: the sender gave up on a held lock"
+t1=$(date +%s)
+wait "$lpid"
+[ $((t1 - t0)) -ge 1 ] || fail "race: the sender did not wait for the lock"
+until_sql "SELECT count(*) FROM pic_inbox WHERE state = 'delivered'" 10
+touch "$WS/release"
+finish
+[ "$rc" = 0 ] || fail "race: exit $rc: $(cat "$T/err$n")"
+for k in 1 2 3 4 5 6 7 8; do
+    [ "$(q "SELECT count(*) FROM pic_entry WHERE kind = 'user' AND body = 'parallel $k'")" = 1 ] || fail "race: parallel $k delivered $(q "SELECT count(*) FROM pic_entry WHERE body = 'parallel $k'") times"
+done
+[ "$(q "SELECT count(*) FROM pic_entry WHERE kind = 'user' AND body IN ('after the lock', 'to the owner')")" = 2 ] || fail "race: the steers"
+pic check > /dev/null || fail "race: integrity"
+printf 'PASS: concurrent senders deliver once each; a second pic leaves the run alone; a held write lock is waited for\n'
 
 # pic attach, two at once, follows a run from its start: the committed
 # events in order, the run unblocked, no lease held, nothing written.
@@ -242,6 +301,27 @@ cmp -s "$T/dump1" "$T/dump2" || fail "attach: wrote to the journal"
 pic check > /dev/null || fail "attach: integrity"
 printf 'PASS: two attaches follow a run from committed rows, catch up from a seq, hold no lease and write nothing\n'
 
+# A reader that stops reading never pins the journal: attach writes outside
+# its read transactions, so a checkpoint still truncates the WAL.
+big=$(awk 'BEGIN { for (i = 0; i < 4000; i++) printf "padding line %d of a long message. ", i }')
+pic submit kbig "$big" > /dev/null
+pic submit kbig2 "$big" --session "$(q "SELECT session_id FROM pic_submission WHERE request_key = 'kbig'")" > /dev/null 2>&1 || :
+rm -f "$T/stall"
+mkfifo "$T/stall"
+sleep 600 < "$T/stall" &
+stall=$!
+"$PIC" --db "$DB" --workspace "$WS" attach --session "$(q "SELECT session_id FROM pic_submission WHERE request_key = 'kbig'")" --from 0 > "$T/stall" 2> /dev/null &
+apids="$!"
+sleep 1
+pic submit kafter 'after' > /dev/null
+ck=$(q "PRAGMA wal_checkpoint(TRUNCATE)")
+kill "$apids" "$stall" 2>/dev/null || :
+wait "$apids" 2>/dev/null || :
+wait "$stall" 2>/dev/null || :
+apids=
+case "$ck" in 0\|*) ;; *) fail "stalled attach: the checkpoint was blocked: $ck" ;; esac
+printf 'PASS: a stalled attach reader does not pin the WAL\n'
+
 # pic attach -i: a line typed is a steer for the running request; it
 # exits when its input has ended and the message has settled.
 serve "sse:$S/bash_hold.sse" "sse:$S/text.sse"
@@ -289,6 +369,36 @@ if [ "$FAULTS" = 0 ]; then
     printf 'SKIP: the inbox fault points (release build)\n'
     exit 0
 fi
+
+# Delivery writes nothing outside the journal before it commits: the
+# owner's queue_update for a delivered steer comes after the commit, and a
+# delivery that fails to settle leaves no event and no queued message.
+serve "sse:$S/bash_hold.sse" "sse:$S/text.sse"
+export PIC_RUN_AT="inbox_deliver:grep -c queue_update $T/ev$n >> $T/snap; true"
+hold
+unset PIC_RUN_AT
+pic send --key def steer 'deferred' > /dev/null
+until_sql "SELECT state FROM pic_inbox WHERE msg_key = 'def'" delivered
+await "$T/ev$n" '"steering":["deferred"]'
+[ "$(head -1 "$T/snap")" = 0 ] || fail "deferred: an event before the commit: $(cat "$T/snap")"
+touch "$WS/release"
+finish
+[ "$rc" = 0 ] || fail "deferred: exit $rc"
+serve "sse:$S/bash_hold.sse" "sse:$S/text.sse"
+export PIC_INBOX_FAIL_SETTLE=1
+hold
+unset PIC_INBOX_FAIL_SETTLE
+pic send --key nf steer 'not settled' > /dev/null
+await "$T/err$n" 'pic: inbox:'
+touch "$WS/release"
+finish
+[ "$rc" = 0 ] || fail "settle failure: exit $rc: $(cat "$T/err$n")"
+! grep -qF 'not settled' "$T/ev$n" || fail "settle failure: an event for it: $(grep -F 'not settled' "$T/ev$n")"
+[ "$(q "SELECT state FROM pic_inbox WHERE msg_key = 'nf'")" = pending ] || fail "settle failure: the row"
+[ "$(q "SELECT count(*) FROM pic_queued")" = 0 ] || fail "settle failure: a queued message"
+[ "$(q "SELECT group_concat(status) FROM pic_submission")" = answered ] || fail "settle failure: requests"
+pic check > /dev/null || fail "settle failure: integrity"
+printf 'PASS: a delivery emits its events after its commit, and none when it fails\n'
 
 # Crashes at accept: before its commit nothing is there and a retry
 # inserts it; after it, the row is there and a retry adds nothing.

@@ -38,23 +38,57 @@ typedef struct {
     int child_err;  /* its stderr's read end */
     char err[1024]; /* the last of what it wrote there */
     size_t errlen;
+    char *out; /* this pass's lines, written once its read transaction ends */
+    size_t outlen, outcap;
 } att_state;
 
-static int att_out(att_state *a, const char *line) {
-    (void)a;
-    if (fputs(line, stdout) == EOF || fputc('\n', stdout) == EOF || fflush(stdout) == EOF) {
-        return -1;
+/* Output is collected and written after each pass's read transaction has
+ * ended (att_flush): a reader that stops reading must not hold the
+ * snapshot, or no checkpoint could shrink the WAL behind it. */
+static int att_append(att_state *a, const char *bytes, size_t n) {
+    if (a->outlen + n + 1 > a->outcap) {
+        size_t cap = a->outcap ? a->outcap : 8192;
+        char *grown;
+        while (cap < a->outlen + n + 1) {
+            cap *= 2;
+        }
+        if (!(grown = realloc(a->out, cap))) {
+            return -1;
+        }
+        a->out = grown;
+        a->outcap = cap;
     }
+    memcpy(a->out + a->outlen, bytes, n);
+    a->outlen += n;
     return 0;
+}
+
+static int att_out(att_state *a, const char *line) {
+    return att_append(a, line, strlen(line)) == 0 && att_append(a, "\n", 1) == 0 ? 0 : -1;
 }
 
 /* FMT has two %s, filled with X and Y; a line for a person, any length. */
 static int att_note(att_state *a, const char *fmt, const char *x, const char *y) {
-    (void)a;
-    if (printf(fmt, x ? x : "", y ? y : "") < 0 || fputc('\n', stdout) == EOF || fflush(stdout) == EOF) {
+    int n = snprintf(NULL, 0, fmt, x ? x : "", y ? y : "");
+    char *line = n >= 0 ? malloc((size_t)n + 1) : NULL;
+    int rc;
+    if (!line) {
         return -1;
     }
-    return 0;
+    (void)snprintf(line, (size_t)n + 1, fmt, x ? x : "", y ? y : "");
+    rc = att_out(a, line);
+    free(line);
+    return rc;
+}
+
+/* Outside any transaction: what the pass collected, to stdout. */
+static int att_flush(att_state *a) {
+    int rc = 0;
+    if (a->outlen && (fwrite(a->out, 1, a->outlen, stdout) != a->outlen || fflush(stdout) == EOF)) {
+        rc = -1;
+    }
+    a->outlen = 0;
+    return rc;
 }
 
 static int att_sql_fail(att_state *a) {
@@ -259,7 +293,7 @@ static int att_sync(att_state *a) {
         rc = att_maybe_end(a);
     }
     (void)sqlite3_exec(a->s.db, "COMMIT", NULL, NULL, NULL);
-    return rc;
+    return rc == 0 ? att_flush(a) : rc;
 }
 
 /* -i: the messages sent that have settled since the last look. */
@@ -635,6 +669,9 @@ int pic_attach_main(const pic_attach_options *o) {
                 rc = att_settled(&a);
             }
         }
+        if (rc == 0) {
+            rc = att_flush(&a);
+        }
         if (rc != 0) {
             break;
         }
@@ -648,8 +685,10 @@ int pic_attach_main(const pic_attach_options *o) {
             seen = -2; /* look at once: a sent message may settle quickly */
         }
     }
+    (void)att_flush(&a);
     free(a.started);
     free(a.in);
+    free(a.out);
     pic_close(&a.s);
     return rc == 0 ? 0 : 1;
 }
