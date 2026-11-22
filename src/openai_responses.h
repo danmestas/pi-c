@@ -42,4 +42,8 @@ char *pic_responses_neutral(pic_responses *r);
 /* Pi's stop reason: stop, toolUse, length. */
 const char *pic_responses_stop(pic_responses *r);
 
+/* The Responses adapter (provider_responses.c), for the composition root. */
+struct pic_provider_adapter;
+extern const struct pic_provider_adapter pic_responses_adapter;
+
 #endif

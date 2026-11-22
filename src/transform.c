@@ -11,68 +11,29 @@
 #include <string.h>
 
 #include "pic.h"
-
-/* 8 hex digits of FNV-1a: ids only need to be stable and distinct. */
-static void short_hash(const char *s, char out[9]) {
-    uint32_t h = 2166136261u;
-    for (; *s; s++) {
-        h ^= (unsigned char)*s;
-        h *= 16777619u;
-    }
-    (void)snprintf(out, 9, "%08x", h);
-}
-
-/* Characters outside [A-Za-z0-9_-] become '_'. */
-static void sanitize(char *s) {
-    for (; *s; s++) {
-        char c = *s;
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
-            *s = '_';
-        }
-    }
-}
+#include "provider_http.h"
 
 /* pic_norm_id(id, target_api, target_provider): a foreign tool-call id as
- * the target accepts it.
- *   anthropic-messages  [A-Za-z0-9_-], at most 64
- *   openai-completions  "call|item" ids become call_item; over 40 characters
- *                       becomes prefix_hash; OpenAI itself caps at 40
- *   openai-responses    [A-Za-z0-9_-], at most 64, no trailing '_'
- *   google-generative-ai [A-Za-z0-9_-], at most 64 (the default rule) */
+ * the target accepts it, by the rule of the adapter registered under
+ * TARGET_API (provider_http.h), else the default: [A-Za-z0-9_-], at most 64. */
 static void norm_id(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     const char *id = (const char *)sqlite3_value_text(argv[0]);
     const char *api = (const char *)sqlite3_value_text(argv[1]);
     const char *provider = argc > 2 ? (const char *)sqlite3_value_text(argv[2]) : "";
-    char buf[512], hash[9];
-    size_t n;
+    const pic_provider_adapter *a;
+    char buf[512];
     if (!id || !api) {
         sqlite3_result_null(ctx);
         return;
     }
     (void)snprintf(buf, sizeof buf, "%s", id);
-    if (strcmp(api, "openai-completions") == 0) {
-        char *bar = strchr(buf, '|');
-        if (bar) {
-            *bar = '_';
-            sanitize(buf);
-            if (strlen(buf) > 40) {
-                short_hash(id, hash);
-                buf[40 - 9] = '\0';
-                (void)snprintf(buf + strlen(buf), sizeof buf - strlen(buf), "_%s", hash);
-            }
-        } else if (provider && strcmp(provider, "openai") == 0 && strlen(buf) > 40) {
-            buf[40] = '\0';
-        }
-        sqlite3_result_text(ctx, buf, -1, SQLITE_TRANSIENT);
-        return;
-    }
-    sanitize(buf);
-    if (strlen(buf) > 64) {
-        buf[64] = '\0';
-    }
-    if (strcmp(api, "openai-responses") == 0) {
-        for (n = strlen(buf); n > 0 && buf[n - 1] == '_'; n--) {
-            buf[n - 1] = '\0';
+    a = pic_provider_adapter_named(api);
+    if (a && a->norm_id) {
+        a->norm_id(buf, sizeof buf, id, provider);
+    } else {
+        pic_id_sanitize(buf);
+        if (strlen(buf) > 64) {
+            buf[64] = '\0';
         }
     }
     sqlite3_result_text(ctx, buf, -1, SQLITE_TRANSIENT);
@@ -149,20 +110,6 @@ static void text_block(sqlite3_str *out, const char *type, const char *text) {
     sqlite3_str_appendchar(out, 1, '}');
 }
 
-static void image_block(sqlite3_str *out, const char *shape, const block *b) {
-    if (strncmp(shape, "pi", 2) == 0) {
-        sqlite3_str_appendf(out, "{\"type\":\"image\",\"data\":\"%s\",\"mimeType\":\"%s\"}", b->data, b->mime);
-    } else if (strncmp(shape, "anthropic", 9) == 0) {
-        sqlite3_str_appendf(out, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"%s\",\"data\":\"%s\"}}",
-                            b->mime, b->data);
-    } else if (strncmp(shape, "chat", 4) == 0) {
-        sqlite3_str_appendf(out, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:%s;base64,%s\"}}", b->mime, b->data);
-    } else {
-        sqlite3_str_appendf(out, "{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":\"data:%s;base64,%s\"}", b->mime,
-                            b->data);
-    }
-}
-
 /* The text blocks joined by newlines, as Pi joins a tool result's text. */
 static void joined_text(sqlite3_str *t, const block *v, int n) {
     int first = 1;
@@ -182,39 +129,28 @@ static void joined_text(sqlite3_str *t, const block *v, int n) {
  * placeholder when the model takes no images (VISION 0) or the image is
  * older than attachment FIRST (the request's image budget, provider_http.c),
  * consecutive ones as one, as Pi's transformMessages does; "[image removed]"
- * once its bytes are pruned. Shapes, as Pi's adapters build them:
- *   pi               every block in Pi's own form (sessions, export)
- *   pi-images        the blocks after the text (events add them to it)
- *   anthropic-user   the blocks, blank text left out
- *   anthropic-tool   the blocks while an image is left, else the text joined
- *   chat-user        the blocks, empty text left out
- *   chat-tool        the text joined, as a string
- *   chat-tool-images the image parts alone, NULL when none is left (they go
- *                    after the run of tool results in a user message)
- *   responses-user   the blocks
- *   responses-tool   the text and the images while an image is left, else
- *                    the text joined */
+ * once its bytes are pruned. SHAPE names a pic_content_shape (provider_http.h):
+ * core's pi (every block in Pi's own form, for sessions and export) and
+ * pi-images (the blocks after the text, which events add to it), or one a
+ * registered adapter declares for its requests. */
 static void content(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     sqlite3 *db = sqlite3_context_db_handle(ctx);
     sqlite3_int64 seq = sqlite3_value_int64(argv[0]), first = sqlite3_value_int64(argv[4]);
     const char *body = (const char *)sqlite3_value_text(argv[1]);
-    const char *shape = (const char *)sqlite3_value_text(argv[2]);
+    const pic_content_shape *shape = pic_content_shape_named((const char *)sqlite3_value_text(argv[2]));
     int vision = sqlite3_value_int(argv[3]), n = 0, cap = 0, images = 0, step, oom = 0, failed = 0;
-    int pi, tool;
     const char *ttype, *placeholder;
     block *v = NULL;
     sqlite3_stmt *q = NULL;
     sqlite3_str *out;
     (void)argc;
     if (!shape) {
-        sqlite3_result_error(ctx, "pic_content: no shape", -1);
+        sqlite3_result_error(ctx, "pic_content: no such shape", -1);
         return;
     }
-    pi = strncmp(shape, "pi", 2) == 0;
-    tool = strstr(shape, "-tool") != NULL;
-    ttype = strncmp(shape, "responses", 9) == 0 ? "input_text" : "text";
-    placeholder = tool ? PIC_IMAGE_TOOL_PLACEHOLDER : PIC_IMAGE_USER_PLACEHOLDER;
-    if (pi) {
+    ttype = shape->text_type ? shape->text_type : "text";
+    placeholder = shape->tool ? PIC_IMAGE_TOOL_PLACEHOLDER : PIC_IMAGE_USER_PLACEHOLDER;
+    if (shape->every_image) {
         vision = 1;
         first = 0;
     }
@@ -269,7 +205,8 @@ static void content(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     out = sqlite3_str_new(db);
     if (n <= 1 || failed || oom) {
         /* no images: NULL */
-    } else if (strcmp(shape, "chat-tool") == 0 || (!images && (strcmp(shape, "anthropic-tool") == 0 || strcmp(shape, "responses-tool") == 0))) {
+    } else if (shape->form == PIC_SHAPE_TEXT ||
+               (!images && (shape->form == PIC_SHAPE_BLOCKS_OR_TEXT || shape->form == PIC_SHAPE_TEXT_IMAGES))) {
         sqlite3_str *t = sqlite3_str_new(db);
         char *joined;
         joined_text(t, v, n);
@@ -277,25 +214,25 @@ static void content(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
         json_string(out, joined && !tf_blank(joined, strlen(joined)) ? joined : images ? "(see attached image)" : "(no tool output)",
                     joined && !tf_blank(joined, strlen(joined)) ? strlen(joined) : images ? 20 : 16);
         sqlite3_free(joined);
-    } else if (strcmp(shape, "chat-tool-images") == 0 || strcmp(shape, "pi-images") == 0) {
+    } else if (shape->form == PIC_SHAPE_AFTER) {
         int any = 0;
         sqlite3_str_appendchar(out, 1, '[');
         for (int i = 1; i < n; i++) {
-            if (v[i].text && strcmp(shape, "pi-images") != 0) {
+            if (v[i].text && shape->images_only) {
                 continue;
             }
             sqlite3_str_appendall(out, any++ ? "," : "");
             if (v[i].text) {
                 text_block(out, ttype, v[i].text);
             } else {
-                image_block(out, shape, &v[i]);
+                shape->image(out, v[i].mime, v[i].data);
             }
         }
         sqlite3_str_appendchar(out, 1, ']');
         if (!any) {
             sqlite3_str_reset(out);
         }
-    } else if (strcmp(shape, "responses-tool") == 0) {
+    } else if (shape->form == PIC_SHAPE_TEXT_IMAGES) {
         sqlite3_str *t = sqlite3_str_new(db);
         char *joined;
         int any = 0;
@@ -310,7 +247,7 @@ static void content(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
         for (int i = 1; i < n; i++) {
             if (!v[i].text) {
                 sqlite3_str_appendall(out, any++ ? "," : "");
-                image_block(out, shape, &v[i]);
+                shape->image(out, v[i].mime, v[i].data);
             }
         }
         sqlite3_str_appendchar(out, 1, ']');
@@ -318,15 +255,15 @@ static void content(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
         int any = 0;
         sqlite3_str_appendchar(out, 1, '[');
         for (int i = 0; i < n; i++) {
-            if (v[i].text && ((strcmp(shape, "anthropic-user") == 0 && tf_blank(v[i].text, strlen(v[i].text))) ||
-                              (strcmp(shape, "chat-user") == 0 && !*v[i].text))) {
+            if (v[i].text && ((shape->skip == 1 && tf_blank(v[i].text, strlen(v[i].text))) ||
+                              (shape->skip == 2 && !*v[i].text))) {
                 continue;
             }
             sqlite3_str_appendall(out, any++ ? "," : "");
             if (v[i].text) {
                 text_block(out, ttype, v[i].text);
             } else {
-                image_block(out, shape, &v[i]);
+                shape->image(out, v[i].mime, v[i].data);
             }
         }
         sqlite3_str_appendchar(out, 1, ']');
@@ -454,37 +391,4 @@ int pic_transform_register(sqlite3 *db) {
                                            NULL) == SQLITE_OK
                ? 0
                : -1;
-}
-
-char *pic_neutral_from_anthropic(sqlite3 *db, const char *native) {
-    sqlite3_stmt *q = NULL;
-    char *out = NULL;
-    /* Block types pic does not map (server tools, compaction, …) stay in the
-     * native form only: the same model gets them back, others never see them. */
-    if (sqlite3_prepare_v2(
-            db,
-            "SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT CASE json_extract(value,'$.type')"
-            " WHEN 'text' THEN json_object('type','text','text',json_extract(value,'$.text'))"
-            " WHEN 'thinking' THEN json_object('type','thinking','thinking',coalesce(json_extract(value,'$.thinking'),''),"
-            "   'signature',json_extract(value,'$.signature'))"
-            " WHEN 'redacted_thinking' THEN json_object('type','thinking','thinking','','signature',"
-            "   json_extract(value,'$.data'),'redacted',json('true'))"
-            " WHEN 'tool_use' THEN json_object('type','toolCall','id',coalesce(json_extract(value,'$.id'),''),"
-            "   'name',coalesce(json_extract(value,'$.name'),''),'arguments',"
-            "   CASE json_type(value,'$.input') WHEN 'object' THEN json(json_extract(value,'$.input'))"
-            "   ELSE json_object('pic_invalid_input', json_extract(value,'$.input')) END)"
-            " END AS x FROM json_each(?1) ORDER BY key) WHERE x IS NOT NULL",
-            -1, &q, NULL) != SQLITE_OK) {
-        return NULL;
-    }
-    sqlite3_bind_text(q, 1, native, -1, SQLITE_STATIC);
-    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
-        const char *t = (const char *)sqlite3_column_text(q, 0);
-        out = malloc(strlen(t) + 1);
-        if (out) {
-            memcpy(out, t, strlen(t) + 1);
-        }
-    }
-    sqlite3_finalize(q);
-    return out;
 }

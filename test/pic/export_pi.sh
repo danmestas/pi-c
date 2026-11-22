@@ -30,7 +30,7 @@ head -1 "$f" | grep -q "^{\"type\":\"session\",\"version\":3,\"id\":\"$id\",\"ti
     fail "header: $(head -1 "$f")"
 sed -n 2p "$f" | grep -q '^{"type":"message","id":"1","parentId":null,"timestamp":"[^"]*Z","message":{"role":"user","content":\[{"type":"text","text":"make notes"}\],"timestamp":[0-9]*}}$' ||
     fail "user: $(sed -n 2p "$f")"
-sed -n 3p "$f" | grep -q '"message":{"role":"assistant","content":\[{"type":"toolCall","id":"toolu_fake_0_0","name":"write","arguments":{"path":"notes.txt","content":"hello"}}\],"api":"anthropic-messages","provider":"script","model":"script","usage":{"input":0,' ||
+sed -n 3p "$f" | grep -q '"message":{"role":"assistant","content":\[{"type":"toolCall","id":"toolu_fake_0_0","name":"write","arguments":{"path":"notes.txt","content":"hello"}}\],"api":"script","provider":"script","model":"script","usage":{"input":0,' ||
     fail "assistant: $(sed -n 3p "$f")"
 sed -n 3p "$f" | grep -q '"stopReason":"toolUse"' || fail "stop reason"
 sed -n 4p "$f" | grep -q '"message":{"role":"toolResult","toolCallId":"toolu_fake_0_0","toolName":"write","content":\[{"type":"text","text":"Successfully wrote to notes.txt"}\],"isError":false,' ||

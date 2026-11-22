@@ -40,6 +40,12 @@ finds the entry by its `pic_rpc_command NAME = {"type"` declaration. A name core
 cannot be taken. Core asks the registry too: `set_model`, `cycle_model` and `get_state` read the
 model list from whatever answers `get_available_models`, and with no component the list is empty.
 
+## Provider adapters
+
+Each wire API is a bundled adapter that the composition root registers with core
+(`pic_provider_register`, `src/provider_http.h`); core finds one by the model's API and speaks
+only the neutral form. [Provider adapters](providers.md) has the interface and how to add one.
+
 ## Where the manual's facts are kept
 
 - Lapse compaction: `pic_generation.reason` (`lapse`), `idle_seconds` and `context_tokens`. Every cold

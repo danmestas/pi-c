@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "anthropic.h"
 #include "openai_chat.h"
 #include "provider_http.h"
 
@@ -173,7 +174,9 @@ static char *pch_build_body(pic_store *s, const pch_state *st, const char *level
                         const char *session) {
     const pic_compat *c = &st->model.compat;
     pic_cache retention = pic_cache_retention();
-    const char *cc = c->anthropic_cache_control ? pic_cache_control(retention, c->supports_long_cache) : NULL;
+    const char *cc = c->anthropic_cache_control && retention != PIC_CACHE_NONE
+                         ? pic_anthropic_cache_control(retention == PIC_CACHE_LONG && c->supports_long_cache)
+                         : NULL;
     /* Pi's prompt_cache_key: OpenAI itself, or any server that takes long retention when it is asked for. */
     int key = retention != PIC_CACHE_NONE && session &&
               (strstr(st->model.base_url, "api.openai.com") || (retention == PIC_CACHE_LONG && c->supports_long_cache));
@@ -389,8 +392,8 @@ static void chat_free(pic_provider *p) {
     p->state = NULL;
 }
 
-int pic_provider_chat_new(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
-                          size_t errcap) {
+static int chat_open(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
+                     size_t errcap) {
     char endpoint[512];
     pch_state *st = calloc(1, sizeof *st);
     p->reply = chat_reply;
@@ -411,3 +414,45 @@ int pic_provider_chat_new(pic_provider *p, const pic_model *m, const char *url, 
     st->net = pic_net_new(err, errcap);
     return st->net ? 0 : -1;
 }
+
+/* Long retention: Anthropic's hour where the model takes cache_control (OpenRouter's anthropic/...),
+ * else OpenAI's prompt_cache_retention of 24 hours. */
+static long chat_cache_long(const pic_model *m) {
+    return m->compat.anthropic_cache_control ? 3600 : 86400;
+}
+
+/* "call|item" ids (from the responses API) become call_item, and one over 40
+ * characters prefix_hash; OpenAI itself caps any id at 40. */
+static void chat_norm_id(char *buf, size_t cap, const char *id, const char *provider) {
+    char *bar = strchr(buf, '|');
+    if (bar) {
+        char hash[9];
+        *bar = '_';
+        pic_id_sanitize(buf);
+        if (strlen(buf) > 40) {
+            pic_id_hash(id, hash);
+            buf[40 - 9] = '\0';
+            (void)snprintf(buf + strlen(buf), cap - strlen(buf), "_%s", hash);
+        }
+    } else if (provider && strcmp(provider, "openai") == 0 && strlen(buf) > 40) {
+        buf[40] = '\0';
+    }
+}
+
+static void chat_image(sqlite3_str *out, const char *mime, const char *data) {
+    sqlite3_str_appendf(out, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:%s;base64,%s\"}}", mime, data);
+}
+
+/* chat-user: the blocks, empty text left out; chat-tool: the text joined, as
+ * a string; chat-tool-images: the image parts alone, NULL when none is left
+ * (they go after the run of tool results in a user message). */
+static const pic_content_shape chat_shapes[] = {
+    {"chat-user", PIC_SHAPE_BLOCKS, 0, 2, 0, 0, NULL, chat_image},
+    {"chat-tool", PIC_SHAPE_TEXT, 1, 0, 0, 0, NULL, chat_image},
+    {"chat-tool-images", PIC_SHAPE_AFTER, 1, 0, 1, 0, NULL, chat_image},
+};
+
+const pic_provider_adapter pic_chat_adapter = {
+    PIC_API_CHAT, "openai-completions", chat_open, chat_cache_long, chat_norm_id,
+    chat_shapes,  sizeof chat_shapes / sizeof chat_shapes[0], NULL,
+};

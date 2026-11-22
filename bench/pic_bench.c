@@ -343,7 +343,7 @@ static void bench_decoder(sqlite3 *db, const char *name, const char *stream, int
         if (rc == 0) {
             char *x = NULL, *y = NULL;
             if (which == 0) {
-                rc = pic_anthropic_finish(&a) || !(x = pic_neutral_from_anthropic(db, a.msg.content));
+                rc = pic_anthropic_finish(&a) || !(x = pic_anthropic_neutral(db, a.msg.content));
             } else if (which == 1) {
                 rc = pic_chat_finish(&c) || !(x = pic_chat_native(&c)) || !(y = pic_chat_neutral(&c));
             } else {
