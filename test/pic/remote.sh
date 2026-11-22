@@ -25,6 +25,7 @@ unset PIC_KEY_FD
 export ANTHROPIC_API_KEY=pic-remote-test-key PIC_PI_EXPORT=0
 pids=
 cleanup() {
+    exec 2> /dev/null # the shell's notes on the jobs it kills
     for p in $pids; do kill -9 "$p" 2>/dev/null || true; done
     rm -rf -- "$T"
 }

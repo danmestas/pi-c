@@ -73,9 +73,11 @@ not one conversation waking another, which pic does not do.
   then run the command shown under it (`cd` to the project, `pic attach -i -c --format text`);
 - the whole command for any ssh client, which `c` copies to the clipboard (in a window too short for
   the QR code, it is left out and the rest is shown);
-- checks: whether Remote Login is on, and whether Tailscale is up. The address is the Mac's
-  Tailscale name when it is, so the phone reaches it from anywhere; otherwise its name on the local
-  network, reachable only from there.
+- checks: whether Remote Login is on, and whether Tailscale is up. When it is, the QR code holds
+  the Mac's Tailscale address (100.x.y.z), so the phone reaches it from anywhere even when it does
+  not use Tailscale's DNS, and the command uses the Mac's Tailscale name; if the name does not
+  resolve on the phone, use the address, or turn on Use Tailscale DNS in the Tailscale app.
+  Without Tailscale, the address is the Mac's name on the local network, reachable only from there.
 
 To set it up:
 
