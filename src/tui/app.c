@@ -31,6 +31,7 @@
 #include "help.h"
 #include "hooks.h"
 #include "input.h"
+#include "keyhealth.h"
 #include "models.h"
 #include "pic.h"
 #include "platform.h"
@@ -168,6 +169,20 @@ typedef struct {
      * offered to resume (Enter) or drop (Esc); "" when none. */
     char unfinished[96], unfinished_model[200];
     int resuming; /* the child finishes the unfinished request */
+    /* The swap prompt: a reply was refused for its key (the child's
+     * key_failure event) and its request left unfinished. pending: the event
+     * came, the prompt shows once the child has gone; on: it is offered
+     * (s, m, w, l, Esc, and Enter as for any unfinished request). */
+    struct {
+        int pending, on;
+        char request[96], provider[64], label[40], other[40], offers[8];
+        int state, status;
+        long long until;     /* a limit lifts (ms since the epoch) */
+        long long wait_until; /* w: the request resumes then */
+    } kp;
+    /* The footer's key segment ("second") and warning, read now and then. */
+    char key_seg[48], key_alert[96];
+    long key_seg_at;
     int compacting; /* the child is /compact's: it ends with no agent_end, its refusal on stderr */
     int finishing;    /* its last reply is in: the child is about to settle, so new messages wait for the next request */
     int clear_sent, clear_notice; /* a clear_queue is out; say what was restored when it answers */
@@ -232,6 +247,7 @@ typedef struct {
     /* /login in place: the step, its provider and method, the masked field, and the sign-in child */
     int lg, lg_oauth;
     char lg_provider[64], lg_field[2048], lg_key[1024], lg_pass[512];
+    char lg_label[PIC_CRED_LABEL_CAP]; /* the swap prompt's l: the refused key's label, stored again under it; "": the provider's own */
     size_t lg_len;
     char lg_url[2048], lg_code[64], lg_msg[256], lg_err[256];
     long lg_cancel_ms; /* when Esc asked the sign-in to stop; -1 once it was killed */
@@ -273,7 +289,7 @@ typedef struct {
 /* Claude Code: Ctrl+D on an empty editor exits only when pressed twice within this long. */
 #define QUIT_WINDOW_MS 800
 
-enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK, OV_LOGIN, OV_LOGIN_PROVIDER,
+enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK, OV_LOGIN, OV_LOGIN_PROVIDER, OV_KEY,
        OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM, OV_REMOTE };
 /* /login's steps after the overlays: a key, the store's passphrase (new, and again), a sign-in. */
 enum { LG_NONE, LG_KEY, LG_PASS, LG_PASS_NEW, LG_PASS_AGAIN, LG_WAIT };
@@ -283,6 +299,7 @@ static volatile pid_t child_pid; /* the running request, for on_crash and stop_c
 static int wake_pipe[2] = {-1, -1};
 
 static long now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000); }
+static void key_footer(app *a);
 
 static void on_winch(int sig) {
     (void)sig;
@@ -777,7 +794,10 @@ static void draw(app *a) {
     ensure_level(a);
     {
         tui_footer f = {a->in, a->out, a->cache_read, a->cache_write, a->context, a->window, a->model,
-                        a->nlvl > 1 ? a->level : "", a->expand_tools, a->cost};
+                        a->nlvl > 1 ? a->level : "", a->expand_tools, a->cost, NULL, NULL};
+        key_footer(a);
+        f.key = a->key_seg;
+        f.alert = a->key_alert;
         tui_footer_stats(&f, a->cols > 0 ? (size_t)a->cols : 1, mdl, sizeof mdl);
         (void)tui_lines_add(&tail, mdl, strlen(mdl));
     }
@@ -882,6 +902,12 @@ static int spawn_in(app *a, child *c, const char *const *args, int commands) {
     if (a->o->no_builtin_tools) {
         argv[n++] = "--no-builtin-tools";
     }
+    if (a->o->key) { /* --key: this run's key goes to every request it starts */
+        argv[n++] = "--key";
+        argv[n++] = a->o->key;
+    }
+    /* A reply refused for its key comes back here as the swap prompt, its request left unfinished. */
+    argv[n++] = "--hold-key-failures";
     ensure_level(a);
     if (a->think_level[0] && a->level[0]) { /* the session's choice, clamped to this model */
         argv[n++] = "--thinking";
@@ -1066,6 +1092,9 @@ static void bash_settle(app *a) {
 }
 
 static int drop_unfinished(app *a);
+static void kp_show(app *a);
+static void key_picker(app *a);
+static void key_chosen(app *a, const char *id);
 
 static int bash_start(app *a, const char *cmd, int no_context) {
     const char *args[10];
@@ -1950,6 +1979,27 @@ static void on_event(app *a, const char *ev) {
         }
         a->status[0] = '\0';
         free(err);
+    } else if (strcmp(type, "key_failure") == 0) { /* a pic event: the swap prompt follows the child's end */
+        char *req = jget(a, ev, "$.request"), *prov = jget(a, ev, "$.provider"), *label = jget(a, ev, "$.label"),
+             *state = jget(a, ev, "$.state");
+        memset(&a->kp, 0, sizeof a->kp);
+        a->kp.pending = 1;
+        (void)snprintf(a->kp.request, sizeof a->kp.request, "%s", req ? req : "");
+        (void)snprintf(a->kp.provider, sizeof a->kp.provider, "%s", prov ? prov : "");
+        (void)snprintf(a->kp.label, sizeof a->kp.label, "%s", label ? label : "");
+        a->kp.state = !state                        ? PIC_KEY_OTHER
+                      : strcmp(state, "invalid") == 0 ? PIC_KEY_INVALID
+                      : strcmp(state, "credit") == 0  ? PIC_KEY_CREDIT
+                      : strcmp(state, "limited") == 0 ? PIC_KEY_LIMITED
+                                                      : PIC_KEY_OTHER;
+        a->kp.status = (int)jnum(a, ev, "$.status");
+        a->kp.until = jnum(a, ev, "$.until");
+        a->status[0] = '\0';
+        a->key_seg_at = 0; /* the footer reads the new state */
+        free(req);
+        free(prov);
+        free(label);
+        free(state);
     } else if (strcmp(type, "agent_end") == 0) {
         char *status = jget(a, ev, "$.status"), *err = jget(a, ev, "$.errorMessage");
         blocks_flush(a, 1);
@@ -1957,6 +2007,9 @@ static void on_event(app *a, const char *ev) {
         a->seen_end = 1;
         /* the user cancelled: they are here, nothing to signal */
         a->done_kind = status && strcmp(status, "failed") == 0 ? (err && strcmp(err, "cancelled") == 0 ? 0 : 2) : 1;
+        if (a->kp.pending) {
+            a->done_kind = 2; /* waits on the user's choice of key */
+        }
         if (status && strcmp(status, "failed") == 0) {
             if (err && strcmp(err, "cancelled") == 0) {
                 notice(a, RED, "Operation aborted"); /* Pi's words for an abort */
@@ -2066,6 +2119,11 @@ static void app_pump(app *a) {
             }
             a->seen_end = 1;
             a->compacting = 0;
+        }
+        if (a->kp.pending) { /* refused for its key: the request waits on the swap prompt */
+            a->resuming = 0;
+            a->seen_end = 1;
+            kp_show(a);
         }
         if (a->resuming) { /* ended: done with it; else the offer stands (no key here, say) */
             int ended = a->seen_end;
@@ -2820,7 +2878,7 @@ static void ov_add(app *a, const char *label, const char *id, int on) {
     a->ov_n++;
 }
 
-static int ov_filterable(const app *a) { return a->ov == OV_SCOPED || a->ov == OV_TREE || a->ov == OV_LOGIN_PROVIDER; }
+static int ov_filterable(const app *a) { return a->ov == OV_SCOPED || a->ov == OV_TREE || a->ov == OV_LOGIN_PROVIDER || a->ov == OV_KEY; }
 
 /* The rows that match the filter, best first (all, in order, with none). */
 static void ov_refilter(app *a) {
@@ -3943,6 +4001,13 @@ static void ov_enter(app *a) {
             login_begin(a, id, 0);
         }
         break;
+    case OV_KEY: {
+        char chosen[200];
+        (void)snprintf(chosen, sizeof chosen, "%s", id);
+        ov_free(a);
+        key_chosen(a, chosen);
+        break;
+    }
     case OV_REMOTE:
         ov_free(a);
         break;
@@ -4195,6 +4260,7 @@ static const struct {
     {"bug", "TEXT", "record a bug report (kept locally, sent nowhere)"},
     {"login", "[PROVIDER]", "sign in with a subscription or store an API key, sealed (default: the model's provider)"},
     {"logout", "[PROVIDER]", "remove a stored sign-in or API key"},
+    {"key", "", "choose the key each provider uses, with what pic knows of each (alt+k)"},
     {"hotkeys", "", "show keyboard shortcuts"},
     {"help", "[TOPIC]", "keys and commands, or a topic of the manual (pic help)"},
     {"quit", "", "quit pic"},
@@ -4680,6 +4746,307 @@ static void login_picker(app *a) {
     }
 }
 
+/* ---- keys: /key and alt+k, the footer's key, and the swap prompt ---------------
+ * A provider may hold several keys (cred.h); pic remembers what the last
+ * reply said of each. /key lists them all with that state, and Enter makes
+ * one the provider's active key. When a reply is refused for its key, the
+ * child leaves the request unfinished and says so (key_failure); the prompt
+ * then offers another key, another model, a wait or a new login, with the
+ * cost of starting the cache again. pic never swaps keys on its own. */
+
+static long long key_wall_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
+
+/* PROVIDER's settings into m: 0, or -1. */
+static int key_provider_model(const char *provider, pic_model *m) {
+    char name[128], err[256];
+    (void)snprintf(name, sizeof name, "%s/x", provider);
+    return pic_model_resolve(name, m, err, sizeof err) == 0 && strcmp(m->provider, provider) == 0 ? 0 : -1;
+}
+
+typedef struct {
+    int n, env_active;
+    char label[PIC_CRED_LABEL_CAP], alert[96], other_alert[96];
+    long long now;
+} key_scan;
+
+static int key_scan_entry(void *ctx, const pic_cred_entry *e) {
+    key_scan *k = ctx;
+    pic_key_health h;
+    char al[96];
+    k->n++;
+    (void)pic_cred_health_of(e->name, &h);
+    pic_keyhealth_alert(&h, k->now, al, sizeof al);
+    if (e->active) {
+        (void)snprintf(k->label, sizeof k->label, "%s", e->label);
+        k->env_active = strcmp(e->kind, "env") == 0;
+        (void)snprintf(k->alert, sizeof k->alert, "%s", al);
+    } else if (al[0] && !k->other_alert[0]) {
+        (void)snprintf(k->other_alert, sizeof k->other_alert, "%s: %s", al, e->label);
+    }
+    return 0;
+}
+
+/* The footer's key and warning for the model's provider, read at most every
+ * two seconds (or at once after a change: key_seg_at 0). The key is shown
+ * only when the provider has more than one or uses its variable. */
+static void key_footer(app *a) {
+    key_scan k;
+    pic_model m;
+    char provider[64];
+    if (a->key_seg_at && now_ms() - a->key_seg_at < 2000) {
+        return;
+    }
+    a->key_seg_at = now_ms();
+    a->key_seg[0] = a->key_alert[0] = '\0';
+    (void)snprintf(provider, sizeof provider, "%.*s", (int)strcspn(a->model, "/"), a->model);
+    if (key_provider_model(provider, &m) != 0) {
+        return;
+    }
+    memset(&k, 0, sizeof k);
+    k.now = key_wall_ms();
+    (void)pic_cred_entries(provider, m.key_env, m.key_literal, key_scan_entry, &k);
+    if (k.label[0] && (k.n > 1 || k.env_active)) {
+        (void)snprintf(a->key_seg, sizeof a->key_seg, "%s", k.label);
+    }
+    (void)snprintf(a->key_alert, sizeof a->key_alert, "%s", k.alert[0] ? k.alert : k.other_alert);
+}
+
+typedef struct {
+    app *a;
+    long long now;
+} key_rows;
+
+static int key_pick_entry(void *ctx, const pic_cred_entry *e) {
+    key_rows *r = ctx;
+    pic_key_health h;
+    char row[300], state[160], id[200], how[64];
+    (void)pic_cred_health_of(e->name, &h);
+    pic_keyhealth_phrase(&h, r->now, state, sizeof state);
+    if (strcmp(e->kind, "env") == 0) {
+        (void)snprintf(how, sizeof how, "%s", e->env);
+    } else if (strcmp(e->kind, "oauth") == 0) {
+        (void)snprintf(how, sizeof how, "%s", pic_cred_oauth_label(e->provider) ? pic_cred_oauth_label(e->provider) : "sign-in");
+    } else {
+        (void)snprintf(how, sizeof how, "%s", strcmp(e->kind, "file") == 0 ? "models.json" : "API key");
+    }
+    {
+        char label[PIC_CRED_LABEL_CAP + 2];
+        (void)snprintf(label, sizeof label, "%s%s", e->label, e->active ? "*" : "");
+        (void)snprintf(row, sizeof row, "%-12s %-10s %-20s %s", e->provider, label, how, state);
+    }
+    (void)snprintf(id, sizeof id, "%s %s", e->provider, e->label);
+    ov_add(r->a, row, id, e->active);
+    return 0;
+}
+
+static int key_pick_provider(void *ctx, const char *provider) {
+    pic_model m;
+    if (key_provider_model(provider, &m) == 0) {
+        (void)pic_cred_entries(provider, m.key_env, m.key_literal, key_pick_entry, ctx);
+    }
+    return 0;
+}
+
+/* /key (alt+k): every provider's keys with what pic knows of each; the active ones marked. */
+static void key_picker(app *a) {
+    key_rows r = {a, key_wall_ms()};
+    char current[64];
+    (void)snprintf(current, sizeof current, "%.*s ", (int)strcspn(a->model, "/"), a->model);
+    ov_open(a, OV_KEY, "Keys  (type to filter \xc2\xb7 up/down \xc2\xb7 enter: use this key \xc2\xb7 esc)",
+            "The marked key is each provider's active one; pic auth login PROVIDER --api-key --as LABEL adds one.");
+    (void)pic_providers_each(key_pick_provider, &r);
+    if (a->ov_n == 0) {
+        ov_free(a);
+        notice(a, DIM, "No keys yet: /login stores one.");
+        return;
+    }
+    ov_refilter(a);
+    for (size_t i = 0; i < a->ov_m; i++) { /* the model's provider's active key first in view */
+        size_t at = a->ov_order[i];
+        if (strncmp(a->ov_id[at], current, strlen(current)) == 0 && a->ov_on[at]) {
+            a->ov_sel = (int)i;
+            break;
+        }
+    }
+}
+
+/* Makes the key ID ("provider label") its provider's active one. */
+static void key_chosen(app *a, const char *id) {
+    char provider[64], err[256];
+    const char *label = strchr(id, ' ');
+    pic_model m;
+    (void)snprintf(provider, sizeof provider, "%.*s", label ? (int)(label - id) : 0, id);
+    if (!label || key_provider_model(provider, &m) != 0) {
+        return;
+    }
+    label++;
+    if (pic_cred_use(provider, label, m.key_env, m.key_literal, err, sizeof err) != 0) {
+        notice(a, RED, "pic: %s", err);
+        return;
+    }
+    a->key_seg_at = 0;
+    notice(a, DIM, "Requests to %s use the key \"%s\" from the next one.", provider, label);
+}
+
+typedef struct {
+    const char *skip;
+    char best[PIC_CRED_LABEL_CAP];
+    int best_bad;
+    long long now;
+} kp_pick;
+
+/* The key the prompt offers instead: another of the provider's, one not known to be bad first. */
+static int kp_pick_entry(void *ctx, const pic_cred_entry *e) {
+    kp_pick *k = ctx;
+    pic_key_health h;
+    int bad;
+    if (strcmp(e->label, k->skip) == 0) {
+        return 0;
+    }
+    (void)pic_cred_health_of(e->name, &h);
+    bad = pic_keyhealth_bad(&h, k->now);
+    if (!k->best[0] || (k->best_bad && !bad)) {
+        (void)snprintf(k->best, sizeof k->best, "%s", e->label);
+        k->best_bad = bad;
+    }
+    return 0;
+}
+
+/* The swap prompt, in place: the request stays unfinished until a choice. */
+static void kp_show(app *a) {
+    pic_model m;
+    pic_key_health h;
+    kp_pick pick;
+    char head[320], line[400], cost[160] = "";
+    const char *offers;
+    long long now = key_wall_ms();
+    a->kp.pending = 0;
+    a->kp.on = 1;
+    (void)snprintf(a->unfinished, sizeof a->unfinished, "%s", a->kp.request);
+    (void)snprintf(a->unfinished_model, sizeof a->unfinished_model, "%s", a->model);
+    memset(&pick, 0, sizeof pick);
+    pick.skip = a->kp.label;
+    pick.now = now;
+    if (key_provider_model(a->kp.provider, &m) == 0) {
+        (void)pic_cred_entries(a->kp.provider, m.key_env, m.key_literal, kp_pick_entry, &pick);
+        if (a->context > 0) { /* another key may not share the prompt cache: the conversation goes again, uncached */
+            char toks[24];
+            tui_fmt_tokens(a->context, toks, sizeof toks);
+            (void)snprintf(cost, sizeof cost, "  (re-sends %s tokens uncached, about $%.2f)", toks,
+                           (double)a->context * m.price.base.input / 1e6);
+        }
+    }
+    (void)snprintf(a->kp.other, sizeof a->kp.other, "%s", pick.best);
+    offers = pic_keyhealth_offers((pic_key_state)a->kp.state, pick.best[0] != '\0');
+    (void)snprintf(a->kp.offers, sizeof a->kp.offers, "%s", offers);
+    memset(&h, 0, sizeof h);
+    h.state = (pic_key_state)a->kp.state;
+    h.status = a->kp.status;
+    h.until_ms = a->kp.until;
+    pic_keyhealth_headline(a->kp.provider, a->kp.label, &h, now, head, sizeof head);
+    notice(a, YELLOW, "%s", head);
+    if (a->kp.state == PIC_KEY_CREDIT) { /* one choice a line, with the cost */
+        for (const char *o = offers; *o; o++) {
+            if (*o == 's') {
+                notice(a, YELLOW, "  s  retry with \"%s\"%s", pick.best, cost);
+            } else if (*o == 'm') {
+                notice(a, YELLOW, "  m  another model");
+            }
+        }
+        notice(a, YELLOW, "  esc  stop");
+    } else {
+        size_t n = 0;
+        line[0] = '\0';
+        for (const char *o = offers; *o; o++) {
+            n += (size_t)snprintf(line + n, sizeof line - n, "%s",
+                                  *o == 's'   ? (a->kp.state == PIC_KEY_INVALID ? "  s  use \"" : "  s  switch key")
+                                  : *o == 'm' ? "  m  another model"
+                                  : *o == 'w' ? "  w  wait and continue"
+                                              : "  l  log in again");
+            if (*o == 's' && a->kp.state == PIC_KEY_INVALID) {
+                n += (size_t)snprintf(line + n, sizeof line - n, "%s\"", pick.best);
+            }
+            if (n >= sizeof line) {
+                n = sizeof line - 1;
+            }
+            n += (size_t)snprintf(line + n, sizeof line - n, " ");
+        }
+        (void)snprintf(line + n, sizeof line - n, "  esc  stop");
+        notice(a, YELLOW, "%s", line);
+        if (strchr(offers, 's') && cost[0]) {
+            notice(a, DIM, "  another key%s", cost);
+        }
+    }
+    a->key_seg_at = 0;
+}
+
+/* A choice at the swap prompt. 1 when the key was one. */
+static int kp_key(app *a, const tui_key *k) {
+    char c = k->kind == TUI_KEY_CHAR && k->text[1] == '\0' ? k->text[0] : 0;
+    if (k->kind == TUI_KEY_ESC) {
+        a->kp.on = 0;
+        a->kp.wait_until = 0;
+        (void)drop_unfinished(a);
+        return 1;
+    }
+    if (k->kind == TUI_KEY_ENTER) { /* the same key again */
+        a->kp.on = 0;
+        a->kp.wait_until = 0;
+        resume_unfinished(a);
+        return 1;
+    }
+    if (!c || !strchr(a->kp.offers, c) || a->kp.wait_until) {
+        return 0;
+    }
+    if (c == 's') {
+        pic_model m;
+        char err[256];
+        if (key_provider_model(a->kp.provider, &m) != 0 ||
+            pic_cred_use(a->kp.provider, a->kp.other, m.key_env, m.key_literal, err, sizeof err) != 0) {
+            notice(a, RED, "pic: %s", err);
+            return 1;
+        }
+        notice(a, DIM, "Requests to %s use the key \"%s\" now.", a->kp.provider, a->kp.other);
+        a->kp.on = 0;
+        a->key_seg_at = 0;
+        resume_unfinished(a);
+    } else if (c == 'm') {
+        a->kp.on = 0;
+        if (drop_unfinished(a) == 0) {
+            notice(a, DIM, "Choose a model, then send a message to go on.");
+            open_models(a, NULL);
+        }
+    } else if (c == 'w') {
+        char until[48];
+        a->kp.wait_until = a->kp.until > key_wall_ms() ? a->kp.until : key_wall_ms();
+        pic_keyhealth_until(a->kp.wait_until, key_wall_ms(), until, sizeof until);
+        notice(a, DIM, "Waiting until %s, then the request goes on; Esc stops it.", until);
+    } else if (c == 'l') {
+        char provider[64];
+        (void)snprintf(provider, sizeof provider, "%s", a->kp.provider);
+        a->kp.on = 0;
+        notice(a, DIM, "Once you have logged in, Enter retries the request; Esc drops it.");
+        if (strcmp(a->kp.label, "env") != 0 && strcmp(a->kp.label, "file") != 0 && strcmp(a->kp.label, "default") != 0) {
+            login_begin(a, provider, 0); /* a named key: stored again under its label */
+            (void)snprintf(a->lg_label, sizeof a->lg_label, "%s", a->kp.label);
+        } else if (pic_cred_oauth_label(provider)) {
+            login_open(a, provider, "Signing in stores the subscription's tokens, sealed, in ~/.pic/pic.sqlite.");
+        } else {
+            login_begin(a, provider, 0);
+        }
+    }
+    return 1;
+}
+
+/* w: the limit has lifted, so the request goes on. */
+static void kp_tick(app *a) {
+    if (a->kp.on && a->kp.wait_until && key_wall_ms() >= a->kp.wait_until && !a->working) {
+        a->kp.on = 0;
+        a->kp.wait_until = 0;
+        resume_unfinished(a);
+    }
+}
+
 /* The method for PROVIDER: its subscription sign-in, when it has one, or an API key. */
 static void login_open(app *a, const char *provider, const char *why) {
     const char *label = pic_cred_oauth_label(provider);
@@ -4714,6 +5081,7 @@ static void login_end(app *a) {
     a->lg_len = 0;
     a->lg = LG_NONE;
     a->lg_url[0] = a->lg_code[0] = a->lg_msg[0] = a->lg_err[0] = '\0';
+    a->lg_label[0] = '\0';
     a->lg_cancel_ms = 0;
 }
 
@@ -4751,7 +5119,8 @@ static int login_unlock(const char *pass, char *err, size_t errcap) {
 static void login_save_key(app *a) {
     pic_model m;
     char err[256] = "";
-    int ok = login_provider(a, a->lg_provider, &m) == 0, rc = ok ? pic_cred_login(a->lg_provider, a->lg_key, err, sizeof err) : -1;
+    int ok = login_provider(a, a->lg_provider, &m) == 0,
+        rc = ok ? pic_cred_login_as(a->lg_provider, a->lg_label[0] ? a->lg_label : NULL, a->lg_key, err, sizeof err) : -1;
     char provider[64];
     (void)snprintf(provider, sizeof provider, "%s", a->lg_provider);
     login_end(a);
@@ -5086,7 +5455,11 @@ static void login_lines(app *a, tui_lines *tail) {
                                                       : "Passphrase for pic's credential store:";
         char head[160], dots[3 * 48 + 1] = "";
         size_t shown = 0;
-        (void)snprintf(head, sizeof head, prompt, a->lg_provider);
+        if (a->lg == LG_KEY && a->lg_label[0] && strcmp(a->lg_label, "default") != 0) {
+            (void)snprintf(head, sizeof head, "API key \"%s\" for %s:", a->lg_label, a->lg_provider);
+        } else {
+            (void)snprintf(head, sizeof head, prompt, a->lg_provider);
+        }
         for (size_t i = 0; i < a->lg_len; i++) {
             if (((unsigned char)a->lg_field[i] & 0xC0) != 0x80 && shown < 48) {
                 memcpy(dots + 3 * shown++, "\xe2\x80\xa2", 3);
@@ -5404,6 +5777,8 @@ static void app_command(app *a, char *line) {
         login(a, arg);
     } else if (strcmp(line, "/logout") == 0) {
         logout(a, arg);
+    } else if (strcmp(line, "/key") == 0) {
+        key_picker(a);
     } else if (!a->conversation[0]) {
         if (strcmp(line, "/compact") == 0) {
             compact_start(a, arg); /* Pi's "Nothing to compact (session too small)" */
@@ -6009,6 +6384,9 @@ static void on_key(app *a, tui_key *k) {
     if (menu_key(a, k) || scroll_key(a, k)) {
         return;
     }
+    if (a->kp.on && !a->working && !a->bash.running && tui_editor_empty(a->ed) && kp_key(a, k)) {
+        return;
+    }
     if (a->unfinished[0] && !a->working && !a->bash.running && tui_editor_empty(a->ed) &&
         (k->kind == TUI_KEY_ENTER || k->kind == TUI_KEY_ESC)) {
         if (k->kind == TUI_KEY_ENTER) {
@@ -6163,6 +6541,10 @@ static void on_key(app *a, tui_key *k) {
         }
         if (k->action == TUI_ACT_HISTORY_SEARCH) {
             hs_open(a);
+            return;
+        }
+        if (k->action == TUI_ACT_CREDENTIAL_SELECT) { /* pic's alt+k: the key picker */
+            key_picker(a);
             return;
         }
         if (k->action == TUI_ACT_SEARCH_TOGGLE) { /* Pi's alt-screen search: fullscreen only */
@@ -6534,6 +6916,7 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.lg == LG_WAIT) {
             login_pump(&a);
         }
+        kp_tick(&a);
     }
     if (a.lg == LG_WAIT) { /* quitting under a sign-in: it closes its listener and ends */
         (void)kill(a.lg_child.pid, SIGTERM);

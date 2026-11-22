@@ -3012,6 +3012,7 @@ int main(int argc, char **argv) {
         t.exclude_tools = exclude_opt;
         t.no_tools = no_tools_opt;
         t.no_builtin_tools = no_builtin_opt;
+        t.key = key_opt;
         return pic_tui_main(&t);
     }
     if (strcmp(argv[i], "chat") == 0 && argc - i == 1) {

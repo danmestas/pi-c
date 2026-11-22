@@ -1107,7 +1107,7 @@ static void test_view(void)
     pass("view: tool blocks");
 
     {
-        tui_footer f = {1500, 200, 300, 40, 140000, 200000, "m", "high", 0, 0};
+        tui_footer f = {1500, 200, 300, 40, 140000, 200000, "m", "high", 0, 0, NULL, NULL};
         tui_footer_stats(&f, 60, buf, sizeof buf);
         {
             char p[512];
@@ -1165,12 +1165,26 @@ static void test_view(void)
     check_str("fit path that fits", buf, "/srv/x");
     {
         /* the provider prefix goes before the model name is cut */
-        tui_footer f = {0, 0, 0, 0, 0, 200000, "openrouter/deepseek/deepseek-v4-pro", "xhigh", 0, 0};
+        tui_footer f = {0, 0, 0, 0, 0, 200000, "openrouter/deepseek/deepseek-v4-pro", "xhigh", 0, 0, NULL, NULL};
         char p[512];
         tui_footer_stats(&f, 50, buf, sizeof buf);
         plain(buf, p, sizeof p);
         if (!strstr(p, "deepseek/deepseek-v4-pro \xe2\x80\xa2 xhigh") || strstr(p, "openrouter"))
             fail("footer: provider dropped first", "%s", p);
+    }
+    {
+        /* the key in use after the model, and a key's warning in red at the end */
+        tui_footer f = {0, 0, 0, 0, 0, 200000, "fake/m", NULL, 0, 0, "second", "! out of credit: default"};
+        char p[512];
+        tui_footer_stats(&f, 70, buf, sizeof buf);
+        plain(buf, p, sizeof p);
+        check_str("footer: key and warning", p, "0.0%/200k                fake/m \xc2\xb7 key second  ! out of credit: default");
+        if (!has_after(buf, tui_fg(TUI_T_ERROR), "! out of credit"))
+            fail("footer: warning", "not the error colour: %s", buf);
+        tui_footer_stats(&f, 40, buf, sizeof buf);
+        plain(buf, p, sizeof p);
+        if (tui_width(p, strlen(p)) > 40 || !strstr(p, "! out of credit"))
+            fail("footer: narrow, the warning stays", "%s", p);
     }
     pass("view: footer");
 
@@ -3229,7 +3243,7 @@ static void test_keymap(void)
     pass("keymap: Pi's key syntax");
 
     /* Pi's action names and defaults */
-    check_int("every action Pi defines, and pic's redraw and history search", (long)tui_keymap_count(), 92);
+    check_int("every action Pi defines, and pic's redraw, history search and key selector", (long)tui_keymap_count(), 93);
     i = tui_keymap_find("app.exit");
     tui_keymap_keys(m, (size_t)i, keys, sizeof keys);
     check_str("app.exit default", keys, "ctrl+d");
@@ -3239,6 +3253,8 @@ static void test_keymap(void)
     check_str("app.model.cycleBackward defaults", keys, "shift+ctrl+p, ctrl+n");
     tui_keymap_keys(m, (size_t)tui_keymap_find("app.session.new"), keys, sizeof keys);
     check_str("app.session.new has none", keys, "");
+    tui_keymap_keys(m, (size_t)tui_keymap_find("app.credential.select"), keys, sizeof keys);
+    check_str("app.credential.select default", keys, "alt+k");
     tui_keymap_keys(m, (size_t)tui_keymap_find("tui.editor.cursorWordLeft"), keys, sizeof keys);
     check_str("tui.editor.cursorWordLeft defaults", keys, "alt+left, ctrl+left, alt+b");
     check_str("a description", tui_keymap_desc((size_t)tui_keymap_find("app.tools.expand")), "Toggle tool output");
