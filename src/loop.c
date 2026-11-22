@@ -13,6 +13,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "cred.h"
 #include "hooks.h"
 #include "inbox.h"
 #include "libfossil.h"
@@ -2888,6 +2889,9 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
     memset(&reply, 0, sizeof reply);
     err[0] = '\0';
     s->abort_retry = 0;
+    s->credential[0] = s->credential_label[0] = '\0';
+    s->key_state = s->key_status = 0;
+    s->key_until_ms = 0;
     if (provider->reply(provider, s, submission, turn, &reply, &retryable, err, sizeof err) != 0) {
         if (!err[0]) {
             (void)snprintf(err, sizeof err, "provider failed");
@@ -2927,10 +2931,39 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
             }
             retryable = !compacted;
         }
+        /* Refused for its key (dead, out of credit, limited): with someone
+         * there to choose (the terminal's swap prompt), the request is left
+         * unfinished, this attempt failed; the next request asks the turn
+         * again with whatever key is active then. Never another key here. */
+        if (!retryable && s->hold_key_failures &&
+            (s->key_state == PIC_KEY_INVALID || s->key_state == PIC_KEY_CREDIT || s->key_state == PIC_KEY_LIMITED)) {
+            char *key = NULL, prov[64];
+            sqlite3_stmt *q = NULL;
+            pic_ev_message_error(s, err, (int)attempts + 1, PIC_GENERATION_ATTEMPTS, 0);
+            if (pic_begin(s) != 0 ||
+                run_stmt(s, "UPDATE pic_generation SET state='failed', error=?, credential=nullif(?, '') WHERE id=?", "tti",
+                         err, s->credential, generation) != 0 ||
+                pic_commit(s) != 0) {
+                pic_rollback(s);
+                return -1;
+            }
+            if (sqlite3_prepare_v2(s->db, "SELECT request_key FROM pic_submission WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(q, 1, submission);
+                key = sqlite3_step(q) == SQLITE_ROW ? dup_col(q, 0) : NULL;
+            }
+            sqlite3_finalize(q);
+            (void)snprintf(prov, sizeof prov, "%.*s", (int)strcspn(provider->model, "/"), provider->model);
+            pic_ev_key_failure(s, key ? key : "", prov, s->credential, s->credential_label,
+                               pic_key_state_name((pic_key_state)s->key_state), s->key_status, s->key_until_ms, err);
+            free(key);
+            (void)snprintf(s->err, sizeof s->err, "%s", err);
+            return 3;
+        }
         pic_ev_message_error(s, err, (int)attempts + 1, PIC_GENERATION_ATTEMPTS,
                              retryable && attempts + 1 < PIC_GENERATION_ATTEMPTS);
         if (pic_begin(s) != 0 ||
-            run_stmt(s, "UPDATE pic_generation SET state='failed', error=? WHERE id=?", "ti", err, generation) != 0 ||
+            run_stmt(s, "UPDATE pic_generation SET state='failed', error=?, credential=nullif(?, '') WHERE id=?", "tti", err,
+                     s->credential, generation) != 0 ||
             (!retryable && fail_submission(s, submission, err) != 0) || pic_commit(s) != 0) {
             pic_rollback(s);
             return -1;
@@ -2947,7 +2980,9 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         return -1;
     }
     price_reply(&reply);
-    if (pic_begin(s) != 0 || record_reply(s, submission, generation, &reply, &fault, &next) != 0 || pic_commit(s) != 0) {
+    if (pic_begin(s) != 0 || record_reply(s, submission, generation, &reply, &fault, &next) != 0 ||
+        (s->credential[0] && run_stmt(s, "UPDATE pic_generation SET credential=? WHERE id=?", "ti", s->credential, generation) != 0) ||
+        pic_commit(s) != 0) {
         pic_rollback(s);
         pic_reply_free(&reply);
         return -1;
@@ -3404,6 +3439,31 @@ static int run_requests(pic_store *s, const char *workspace, pic_provider *provi
             if (rc == 1) {
                 any_failed = 1;
                 (void)snprintf(failure, sizeof failure, "%s", s->err);
+                rc = 0;
+            } else if (rc == 3) {
+                /* Refused for its key and left for the user's choice: not run
+                 * again here, and its conversation let go for the run that
+                 * follows the choice. */
+                char *sid = NULL;
+                sqlite3_stmt *q = NULL;
+                if (sqlite3_prepare_v2(s->db, "SELECT session_id FROM pic_submission WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+                    sqlite3_bind_int64(q, 1, submission);
+                    sid = sqlite3_step(q) == SQLITE_ROW ? dup_col(q, 0) : NULL;
+                }
+                sqlite3_finalize(q);
+                request_event(s, provider, submission, 0);
+                if (sid && strcmp(claim.took, sid) == 0) {
+                    pic_unlease(s, sid);
+                    claim.took[0] = '\0';
+                }
+                free(sid);
+                any_failed = 1;
+                (void)snprintf(failure, sizeof failure, "%s", s->err);
+                if (nskip == sizeof skip / sizeof skip[0]) {
+                    return -1;
+                }
+                skip[nskip++] = submission;
+                open = 0;
                 rc = 0;
             }
         }

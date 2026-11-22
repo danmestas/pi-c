@@ -120,6 +120,20 @@ static int parse_header(pic_http_resp *r, const char *l, size_t n) {
         copy_value(r->etag, sizeof r->etag, v, vn);
     } else if (IS("last-modified")) {
         copy_value(r->last_modified, sizeof r->last_modified, v, vn);
+    } else if ((name_len > 20 && strncasecmp(l, "anthropic-ratelimit-", 20) == 0) ||
+               (name_len > 12 && strncasecmp(l, "x-ratelimit-", 12) == 0)) {
+        size_t have = strlen(r->ratelimit);
+        if (have + name_len + vn + 3 < sizeof r->ratelimit) {
+            for (size_t i = 0; i < name_len; i++) {
+                r->ratelimit[have++] = (char)tolower((unsigned char)l[i]);
+            }
+            r->ratelimit[have++] = ':';
+            r->ratelimit[have++] = ' ';
+            memcpy(r->ratelimit + have, v, vn);
+            have += vn;
+            r->ratelimit[have++] = '\n';
+            r->ratelimit[have] = '\0';
+        }
     }
 #undef IS
     return 0;

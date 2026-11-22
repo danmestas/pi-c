@@ -20,6 +20,10 @@ typedef struct {
     char content_type[128];  /* Content-Type, if any */
     char etag[128];          /* ETag, if any */
     char last_modified[64];  /* Last-Modified, if any */
+    /* The rate-limit headers (anthropic-ratelimit-*, x-ratelimit-*), one
+     * "name: value" line each, the name lowercased; what does not fit is
+     * dropped whole. */
+    char ratelimit[1024];
     pic_http_body_fn on_body;
     void *ctx;
     char line[8192];

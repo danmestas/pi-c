@@ -100,7 +100,7 @@ for want in client_id=dynamic_agent_client agent_name_hint=pic 'ext_agent_host_i
 done
 grep -a -q 'grant_type=authorization_code&client_id=issued-client-7&code=' "$T/log/requests" || fail "login: the exchange"
 pic status1 auth status || fail "status1"
-grep -q '^openai *Sign in with ChatGPT' "$T/out/status1.out" || fail "status1: $(cat "$T/out/status1.out")"
+grep -q '^openai  *default\*  *Sign in with ChatGPT' "$T/out/status1.out" || fail "status1: $(cat "$T/out/status1.out")"
 printf 'PASS: pic auth login: the PKCE round trip through the loopback callback with a scripted browser\n'
 
 # Requests carry the access token.
@@ -115,7 +115,8 @@ printf 'PASS: a request is sent with the access token\n'
 grep -a -q 'Authorization: Bearer acc-1-oauth-sentinel' "$T/log/requests" || fail "envwin: no bearer token"
 ! grep -a -q 'pic-oauth-env-key' "$T/log/requests" || fail "envwin: the variable was sent"
 (OPENAI_API_KEY=pic-oauth-env-key && export OPENAI_API_KEY && pic envstatus auth status < /dev/null) || fail "envstatus"
-grep -q '^openai .*stored sign-in (in use; OPENAI_API_KEY also set)' "$T/out/envstatus.out" || fail "envstatus: $(cat "$T/out/envstatus.out")"
+grep -q '^openai  *default\*  *Sign in with ChatGPT' "$T/out/envstatus.out" || fail "envstatus: $(cat "$T/out/envstatus.out")"
+grep -q '^openai  *env  *OPENAI_API_KEY  *not used: a stored key wins' "$T/out/envstatus.out" || fail "envstatus: $(cat "$T/out/envstatus.out")"
 ! grep -q 'pic-oauth-env-key' "$T/out/envstatus.out" || fail "envstatus: printed the variable"
 printf 'PASS: a sign-in beats the environment variable, and auth status names the source\n'
 
@@ -207,7 +208,7 @@ EOF
 [ "$(count keys)" = 1 ] || fail "openrouter: $(count keys) key exchanges"
 grep -a -q '"code_challenge_method":"S256"' "$T/log/requests" || fail "openrouter: the key request"
 pic status3 auth status || fail "status3"
-grep -q '^openrouter *API key' "$T/out/status3.out" || fail "status3: $(cat "$T/out/status3.out")"
+grep -q '^openrouter  *default\*  *API key' "$T/out/status3.out" || fail "status3: $(cat "$T/out/status3.out")"
 pic orlogout auth logout openrouter || fail "orlogout"
 grep -q 'Removed the stored API key for openrouter' "$T/out/orlogout.out" || fail "orlogout: $(cat "$T/out/orlogout.out")"
 printf 'PASS: OpenRouter sign-in stores the key it hands back\n'

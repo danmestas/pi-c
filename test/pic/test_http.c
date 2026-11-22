@@ -70,6 +70,17 @@ int main(void) {
         pic_http_resp_init(&r, NULL, NULL);
         assert(pic_http_feed(&r, in, sizeof in - 1) == 0 && pic_http_done(&r));
         assert(r.status == 429 && strcmp(r.retry_after, "7") == 0 && strcmp(r.request_id, "req_1") == 0);
+        assert(r.ratelimit[0] == '\0');
+    }
+    /* Rate-limit headers, Anthropic's and the x-ratelimit family, kept as lines. */
+    {
+        const char in[] = "HTTP/1.1 429 Too Many\r\nAnthropic-RateLimit-Tokens-Reset: 2026-11-22T15:45:00Z\r\n"
+                          "x-ratelimit-remaining-requests:  0 \r\nx-other: 1\r\nContent-Length: 0\r\n\r\n";
+        pic_http_resp r;
+        pic_http_resp_init(&r, NULL, NULL);
+        assert(pic_http_feed(&r, in, sizeof in - 1) == 0 && pic_http_done(&r));
+        assert(strcmp(r.ratelimit, "anthropic-ratelimit-tokens-reset: 2026-11-22T15:45:00Z\n"
+                                   "x-ratelimit-remaining-requests: 0\n") == 0);
     }
 
     /* Smuggling and corruption guards. */

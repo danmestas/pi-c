@@ -64,21 +64,57 @@ static int on_body(void *ctx, const char *bytes, size_t n) {
     return 0;
 }
 
-/* error.message from an error body (both APIs nest it there), or the status. */
-static void error_text(pic_store *s, int status, const char *body, char *err, size_t errcap) {
+/* error.message from an error body (both APIs nest it there) into msg, or "". */
+static void error_message(pic_store *s, const char *body, char *msg, size_t cap) {
     sqlite3_stmt *q = NULL;
-    const char *msg = NULL;
+    msg[0] = '\0';
     if (sqlite3_prepare_v2(s->db,
                            "SELECT CASE WHEN json_valid(?1) THEN coalesce(json_extract(?1,'$.error.message'),"
                            " json_extract(?1,'$.message')) END",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, body, -1, SQLITE_STATIC);
-        if (sqlite3_step(q) == SQLITE_ROW) {
-            msg = (const char *)sqlite3_column_text(q, 0);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            (void)snprintf(msg, cap, "%.300s", (const char *)sqlite3_column_text(q, 0));
         }
     }
-    (void)snprintf(err, errcap, "HTTP %d%s%.300s", status, msg ? ": " : "", msg ? msg : "");
     sqlite3_finalize(q);
+}
+
+static long long phttp_now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
+
+/* A refused request: what it says of the key (recorded against the key it
+ * went with, s->credential), and the error a user reads, into err. 1 when it
+ * is worth trying again as it is (a transient failure). */
+static int refusal(pic_store *s, const pic_model *m, const pic_http_resp *r, const char *body, char *err, size_t errcap) {
+    char msg[320];
+    pic_key_health h;
+    long long now = phttp_now_ms();
+    error_message(s, body, msg, sizeof msg);
+    pic_cred_classify(m->provider, r->status, body, msg, r->ratelimit, r->retry_after, now, &h);
+    if (s->credential[0]) {
+        (void)pic_cred_health_note(s->credential, &h);
+    }
+    s->key_state = (int)h.state;
+    s->key_status = r->status;
+    s->key_until_ms = h.until_ms;
+    if (h.state == PIC_KEY_CREDIT || h.state == PIC_KEY_INVALID || h.state == PIC_KEY_LIMITED) {
+        pic_cred_failure_message(m->provider, s->credential_label[0] ? s->credential_label : m->provider, &h, now, err,
+                                 errcap);
+    } else {
+        (void)snprintf(err, errcap, "HTTP %d%s%.300s", r->status, msg[0] ? ": " : "", msg);
+    }
+    return h.state == PIC_KEY_TRANSIENT;
+}
+
+/* A reply came back: the key works. */
+static void key_answered(pic_store *s) {
+    pic_key_health h;
+    memset(&h, 0, sizeof h);
+    h.state = PIC_KEY_OK;
+    h.status = 200;
+    if (s->credential[0]) {
+        (void)pic_cred_health_note(s->credential, &h);
+    }
 }
 
 /* Waits ms, serving the side descriptor meanwhile; Ctrl-C (or Pi's
@@ -111,9 +147,10 @@ static long backoff_ms(const pic_http_resp *r, int tryno) {
 
 /* A request's headers: the key in AUTH's style (into auth_line, which the
  * caller wipes), EXTRA, then the model's own (copied into model_headers). */
-static int request_headers(const pic_model *m, const char *url, pic_auth_style auth, const char *const *extra, size_t nextra,
-                           char *auth_line, size_t auth_cap, char *model_headers, size_t model_cap, const char **headers,
-                           size_t *count, char *err, size_t errcap) {
+static int request_headers(pic_store *s, const pic_model *m, const char *url, pic_auth_style auth, const char *const *extra,
+                           size_t nextra, char *auth_line, size_t auth_cap, char *model_headers, size_t model_cap,
+                           const char **headers, size_t *count, char *err, size_t errcap) {
+    pic_cred_used used;
     char key[KEY_CAP];
     size_t nheaders = 0;
     int keyed;
@@ -129,10 +166,15 @@ static int request_headers(const pic_model *m, const char *url, pic_auth_style a
             return -1;
         }
     }
-    keyed = pic_cred_get(m->provider, m->key_env, m->key_literal, key, sizeof key, err, errcap);
+    keyed = pic_cred_get_as(m->provider, m->key_env, m->key_literal, key, sizeof key, &used, err, errcap);
     if (keyed < 0) {
         return -1;
     }
+    /* Which key this request goes with, for the journal and its health. */
+    (void)snprintf(s->credential, sizeof s->credential, "%s", keyed == 0 ? used.name : "");
+    (void)snprintf(s->credential_label, sizeof s->credential_label, "%s", keyed == 0 ? used.label : "");
+    s->key_state = s->key_status = 0;
+    s->key_until_ms = 0;
     auth_line[0] = '\0';
     if (keyed == 0) {
         (void)snprintf(auth_line, auth_cap,
@@ -195,8 +237,8 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
     if (request_id_cap) {
         request_id[0] = '\0';
     }
-    if (request_headers(m, url, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers, headers,
-                        &nheaders, err, errcap) != 0) {
+    if (request_headers(s, m, url, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers,
+                        headers, &nheaders, err, errcap) != 0) {
         return -1;
     }
     for (int tryno = 1; tryno <= HTTP_TRIES; tryno++) {
@@ -222,6 +264,7 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
                            dec->finish(dec->ctx, why, sizeof why) == 0;
             pic_sse_free(&sse);
             if (complete) {
+                key_answered(s);
                 if (request_id_cap) {
                     (void)snprintf(request_id, request_id_cap, "%s", resp.request_id);
                 }
@@ -250,10 +293,9 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
                 continue;
             }
         }
-        transient = post != 0 ? !pic_net_tls_failed(net) : resp.status == 429 || resp.status == 529 || resp.status >= 500;
-        if (post == 0) {
-            error_text(s, resp.status, k.error_body, err, errcap);
-        }
+        /* A refusal that says the key is dead, spent or limited for long is
+         * never tried again here: only a transient one is. */
+        transient = post != 0 ? !pic_net_tls_failed(net) : refusal(s, m, &resp, k.error_body, err, errcap);
         if (!transient) {
             break;
         }
@@ -313,8 +355,8 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
     size_t nheaders = 0;
     int rc = -1, refreshed = 0;
     *out = NULL;
-    if (request_headers(m, url, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers, headers,
-                        &nheaders, err, errcap) != 0) {
+    if (request_headers(s, m, url, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers,
+                        headers, &nheaders, err, errcap) != 0) {
         return -1;
     }
     for (int tryno = 1; tryno <= HTTP_TRIES; tryno++) {
@@ -327,6 +369,7 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
         post = pic_http_post(net, url, headers, nheaders, body, strlen(body), &resp, idle_seconds(), DEADLINE_SECONDS,
                              err, errcap);
         if (post == 0 && resp.status == 200 && g.buf) {
+            key_answered(s);
             *out = g.buf;
             rc = 0;
             break;
@@ -343,11 +386,7 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
                 continue;
             }
         }
-        transient = post != 0 ? !pic_net_tls_failed(net) && !g.full
-                              : resp.status == 429 || resp.status == 529 || resp.status >= 500;
-        if (post == 0) {
-            error_text(s, resp.status, g.buf ? g.buf : "", err, errcap);
-        }
+        transient = post != 0 ? !pic_net_tls_failed(net) && !g.full : refusal(s, m, &resp, g.buf ? g.buf : "", err, errcap);
         free(g.buf);
         if (!transient) {
             break;
