@@ -357,6 +357,11 @@ build/pic/fake_phone: test/pic/fake_phone.c src/noise.c src/noise.h $(PIC_NET) s
 
 run-remote-dev run-remote-rel: build/pic/fake_relay build/pic/fake_phone
 
+# pic remote against the real relay Worker under wrangler dev (a pic-relay checkout, PIC_RELAY_DIR,
+# default ~/pic-relay), local only; skipped without node or wrangler. Dev build: its passphrase seam.
+run-remote-interop-dev: build/pic/dev/pic build/pic/fake_server build/pic/fake_phone build/pic/sqlite3
+	@$(PIC_RUN) remote-interop-dev $(PIC_DEV_ENV) SQLITE3="$(CURDIR)/build/pic/sqlite3" sh test/pic/remote-interop.sh
+
 # Remote control's cryptography against the shared vectors (docs/design/remote-protocol.md).
 build/pic/dev/test_noise: test/pic/test_noise.c src/noise.c src/noise.h src/platform.c src/platform.h src/input.c \
 		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
@@ -464,7 +469,7 @@ run-$(1)-rel: build/pic/release/pic build/pic/fake_server build/pic/fake_oauth b
 endef
 $(foreach e,$(PIC_SCRIPTS),$(eval $(call pic_script_rules,$(subst !,,$(firstword $(subst :, ,$(e)))),$(lastword $(subst :, ,$(e))),$(if $(findstring !,$(firstword $(subst :, ,$(e)))),--no-faults))))
 
-.PHONY: $(PIC_RUN_TARGETS) test-pic-run
+.PHONY: $(PIC_RUN_TARGETS) run-remote-interop-dev test-pic-run
 test-pic:
 	@rm -rf $(PIC_LOGDIR) && mkdir -p $(PIC_LOGDIR)
 	$(MAKE) -k -j$(JOBS) test-pic-run
@@ -481,7 +486,7 @@ test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
 	sh test/pic/tiers.sh
 	sh test/pic/tiers.sh --selftest
 
-test-pic-run: test-docs test-amal test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-keyhealth test-noise test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-sqlite3 $(PIC_RUN_TARGETS)
+test-pic-run: test-docs test-amal test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-keyhealth test-noise test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)
