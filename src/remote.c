@@ -477,9 +477,14 @@ static int rmt_put_mailbox(rmt_relay *r, char *err, size_t cap) {
         return 0;
     }
     if (st > 0) {
-        (void)snprintf(err, cap, st == 401 ? "the relay %s refused the mailbox (HTTP 401): it may need the setting remote.invite"
-                                           : "the relay %s refused the mailbox (HTTP %d)",
-                       r->base, st);
+        if (st == 403) {
+            (void)snprintf(err, cap, "the relay %s makes mailboxes by invitation: set it with pic settings remote.invite INVITE",
+                           r->base);
+        } else if (st == 429) {
+            (void)snprintf(err, cap, "the relay %s refused a new mailbox for now (HTTP 429): try again later", r->base);
+        } else {
+            (void)snprintf(err, cap, "the relay %s refused the mailbox (HTTP %d)", r->base, st);
+        }
     }
     return -1;
 }
@@ -495,7 +500,9 @@ static int rmt_put_channel(rmt_relay *r, const unsigned char ch[16], int pair, c
         return 0;
     }
     if (st > 0) {
-        (void)snprintf(err, cap, "the relay refused a channel (HTTP %d)", st);
+        (void)snprintf(err, cap, st == 409 ? "the relay holds at most 8 phones for one computer: unpair one first (pic remote devices)"
+                                 : "the relay refused a channel (HTTP %d)",
+                       st);
     }
     return -1;
 }

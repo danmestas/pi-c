@@ -2,7 +2,12 @@
  * without its limits, so pic remote and the scripted phone can be tested with no Worker. Every
  * endpoint checks its bearer token by hashing it to the id in the path, as the real relay does.
  * Records are held in memory until a reader acknowledges them (a later Last-Event-ID or Pic-Ack)
- * or for 60 seconds. It exits on its own deadline.
+ * or for 60 seconds. It exits on its own deadline. As the deployed Worker does: a new mailbox
+ * without the invite is 403, a ninth device channel 409, a body that does not parse 400; a new
+ * pairing channel replaces the one before; Pic-Ack acknowledges only the lane the requester reads
+ * (pic: its mailbox stream or a pairing channel's up lane; a phone: its down lane); and a stream
+ * gets "event: peer" with "1" or "0" when the other side's reader comes or goes ("C.1" or "C.0"
+ * on pic's mailbox stream), once when it opens, and every POST answers Pic-Peer.
  *
  * Usage: fake_relay PORT_FILE DEADLINE_SECONDS [INVITE]
  *   INVITE: PUT /v1/m/M of a new mailbox needs the header Pic-Invite: INVITE.
@@ -122,7 +127,12 @@ static void reply(conn *c, int status, const char *reason, const char *extra, co
 
 static void err_reply(conn *c, int status, const char *code) {
     char body[96];
-    const char *reason = status == 401 ? "Unauthorized" : status == 404 ? "Not Found" : status == 413 ? "Too Large" : "Bad Request";
+    const char *reason = status == 401   ? "Unauthorized"
+                         : status == 403 ? "Forbidden"
+                         : status == 404 ? "Not Found"
+                         : status == 409 ? "Conflict"
+                         : status == 413 ? "Too Large"
+                                         : "Bad Request";
     (void)snprintf(body, sizeof body, "{\"error\":\"%s\"}", code);
     reply(c, status, reason, NULL, body);
 }
@@ -235,22 +245,6 @@ static void expire(void) {
     }
 }
 
-static int peer_connected(int mb, const unsigned char ch[16], int dir) {
-    for (int i = 0; i < MAX_CONN; i++) {
-        conn *c = &conns[i];
-        if (c->fd < 0 || c->mb != mb) {
-            continue;
-        }
-        if (dir == DOWN && c->stream == ST_CHAN_DOWN && memcmp(c->ch, ch, 16) == 0) {
-            return 1;
-        }
-        if (dir == UP && (c->stream == ST_MAILBOX_UP || (c->stream == ST_CHAN_UP && memcmp(c->ch, ch, 16) == 0))) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 static void push_record(int mb, const unsigned char ch[16], int dir, const unsigned char *rec, size_t len) {
     int slot = -1;
     for (int i = 0; i < MAX_HELD; i++) {
@@ -275,14 +269,70 @@ static void push_record(int mb, const unsigned char ch[16], int dir, const unsig
     memcpy(hold[slot].rec, rec, len);
 }
 
+/* The reader of lane KIND (of channel CH, unless it is the mailbox's), or NULL. */
+static conn *reader_of(int kind, int mb, const unsigned char *ch, const conn *besides) {
+    for (int i = 0; i < MAX_CONN; i++) {
+        conn *o = &conns[i];
+        if (o != besides && o->fd >= 0 && !o->closing && o->stream == kind && o->mb == mb &&
+            (kind == ST_MAILBOX_UP || memcmp(o->ch, ch, 16) == 0)) {
+            return o;
+        }
+    }
+    return NULL;
+}
+
+/* The other side hears that C's reader came (PRESENT 1) or went. */
+static void announce(const conn *c, int present) {
+    const char *flag = present ? "1" : "0";
+    if (c->stream == ST_MAILBOX_UP) {
+        for (int i = 0; i < mbs[c->mb].nch; i++) {
+            conn *o;
+            if (mbs[c->mb].ch[i].kind == K_DEVICE && (o = reader_of(ST_CHAN_DOWN, c->mb, mbs[c->mb].ch[i].id, c))) {
+                stream_event(o, "peer", 0, flag);
+            }
+        }
+    } else if (c->stream == ST_CHAN_UP) {
+        conn *o = reader_of(ST_CHAN_DOWN, c->mb, c->ch, c);
+        if (o) {
+            stream_event(o, "peer", 0, flag);
+        }
+    } else if (c->stream == ST_CHAN_DOWN) {
+        const channel *ch = find_ch(c->mb, c->ch);
+        if (ch && ch->kind == K_PAIR) {
+            conn *o = reader_of(ST_CHAN_UP, c->mb, c->ch, c);
+            if (o) {
+                stream_event(o, "peer", 0, flag);
+            }
+        } else {
+            conn *o = reader_of(ST_MAILBOX_UP, c->mb, NULL, c);
+            if (o) {
+                char data[40];
+                size_t n = pic_b64u_enc(c->ch, 16, data);
+                (void)snprintf(data + n, sizeof data - n, ".%s", flag);
+                stream_event(o, "peer", 0, data);
+            }
+        }
+    }
+}
+
+/* A stream that ends without another taking its lane: the other side hears it went. */
+static void stream_lost(conn *c) {
+    if (c->stream != ST_NONE) {
+        announce(c, 0);
+        c->stream = ST_NONE;
+    }
+}
+
 /* A stream on C replaces any other reader of the same lane. */
 static void start_stream(conn *c, int kind, int mb, const unsigned char *ch, const char *last) {
+    int replaced = 0;
     for (int i = 0; i < MAX_CONN; i++) {
         conn *o = &conns[i];
         if (o != c && o->fd >= 0 && o->stream == kind && o->mb == mb && (!ch || memcmp(o->ch, ch, 16) == 0)) {
-            stream_event(o, "replaced", 0, "{}");
+            stream_event(o, "replaced", 0, "replaced");
             o->closing = 1;
             o->stream = ST_NONE;
+            replaced = 1;
         }
     }
     c->stream = kind;
@@ -291,6 +341,23 @@ static void start_stream(conn *c, int kind, int mb, const unsigned char *ch, con
         memcpy(c->ch, ch, 16);
     }
     out_str(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+    if (!replaced) {
+        announce(c, 1);
+    }
+    if (kind == ST_MAILBOX_UP) { /* the other side as it is now */
+        for (int i = 0; i < mbs[mb].nch; i++) {
+            if (mbs[mb].ch[i].kind == K_DEVICE && reader_of(ST_CHAN_DOWN, mb, mbs[mb].ch[i].id, c)) {
+                char data[40];
+                size_t n = pic_b64u_enc(mbs[mb].ch[i].id, 16, data);
+                (void)snprintf(data + n, sizeof data - n, ".1");
+                stream_event(c, "peer", 0, data);
+            }
+        }
+    } else {
+        const channel *chn = find_ch(mb, c->ch);
+        int other = kind == ST_CHAN_UP ? ST_CHAN_DOWN : chn && chn->kind == K_PAIR ? ST_CHAN_UP : ST_MAILBOX_UP;
+        stream_event(c, "peer", 0, reader_of(other, mb, c->ch, c) ? "1" : "0");
+    }
     c->sent = 0;
     if (last) {
         unsigned long long n = strtoull(last, NULL, 10);
@@ -353,7 +420,11 @@ static void handle(conn *c, const char *method, const char *path, const char *he
             for (int i = 0; i < MAX_CONN; i++) {
                 if (conns[i].fd >= 0 && conns[i].stream != ST_NONE) {
                     conns[i].closing = 1;
-                    conns[i].stream = ST_NONE;
+                }
+            }
+            for (int i = 0; i < MAX_CONN; i++) {
+                if (conns[i].fd >= 0 && conns[i].stream != ST_NONE) {
+                    stream_lost(&conns[i]);
                 }
             }
             reply(c, 204, "No Content", NULL, NULL);
@@ -402,18 +473,20 @@ static void handle(conn *c, const char *method, const char *path, const char *he
         err_reply(c, 404, "not_found");
         return;
     }
-    if (header(head, "Pic-Ack", ackv, sizeof ackv)) {
-        /* acknowledged on any request: drop what this reader's lanes hold up to it */
+    if (header(head, "Pic-Ack", ackv, sizeof ackv) && (mb = find_mb(mid)) >= 0) {
+        /* acknowledged on any request, for the lane the requester reads: a phone its down lane;
+         * pic a pairing channel's up lane, or else its mailbox stream */
         conn tmp = *c;
-        mb = find_mb(mid);
-        if (mb >= 0) {
-            tmp.mb = mb;
-            tmp.stream = ns == 2 ? ST_MAILBOX_UP : ns == 4 && strncmp(seg[3], "down", 4) == 0 ? ST_CHAN_DOWN : ST_CHAN_UP;
-            if (ns >= 3) {
-                (void)id_from(seg[2], segn[2], tmp.ch);
-            }
-            ack(&tmp, strtoull(ackv, NULL, 10));
+        int owner = bearer_id(a, "pic-rc/1 mailbox", got) == 0 && memcmp(got, mid, 16) == 0;
+        const channel *chn;
+        tmp.mb = mb;
+        memset(tmp.ch, 0, 16);
+        if (ns >= 3) {
+            (void)id_from(seg[2], segn[2], tmp.ch);
         }
+        chn = ns >= 3 ? find_ch(mb, tmp.ch) : NULL;
+        tmp.stream = !owner ? ST_CHAN_DOWN : chn && chn->kind == K_PAIR ? ST_CHAN_UP : ST_MAILBOX_UP;
+        ack(&tmp, strtoull(ackv, NULL, 10));
     }
     /* the phone's two requests: a channel token */
     if (ns == 4 && segn[1] == 1 && seg[1][0] == 'c' && id_from(seg[2], segn[2], cid) == 0 &&
@@ -443,7 +516,7 @@ static void handle(conn *c, const char *method, const char *path, const char *he
     if (ns == 1 && strcmp(method, "PUT") == 0) {
         if (mb < 0) {
             if (invite && (!header(head, "Pic-Invite", inv, sizeof inv) || strcmp(inv, invite) != 0)) {
-                err_reply(c, 401, "unauthorized");
+                err_reply(c, 403, "invite_required");
                 return;
             }
             for (int i = 0; i < MAX_MB; i++) {
@@ -515,9 +588,33 @@ static void handle(conn *c, const char *method, const char *path, const char *he
                 ch = &mbs[mb].ch[i];
             }
         }
+        if (kind == K_DEVICE && !(ch && ch->kind == K_DEVICE)) {
+            int devices = 0;
+            for (int i = 0; i < mbs[mb].nch; i++) {
+                devices += mbs[mb].ch[i].kind == K_DEVICE;
+            }
+            if (devices >= 8) {
+                err_reply(c, 409, "too_many_channels");
+                return;
+            }
+        }
+        if (kind == K_PAIR) { /* one pairing channel a mailbox: a new offer replaces the one before */
+            for (int i = 0; i < mbs[mb].nch; i++) {
+                if (mbs[mb].ch[i].kind == K_PAIR && memcmp(mbs[mb].ch[i].id, cid, 16) != 0) {
+                    end_streams_of(mb, mbs[mb].ch[i].id);
+                    mbs[mb].ch[i--] = mbs[mb].ch[--mbs[mb].nch];
+                }
+            }
+            ch = NULL;
+            for (int i = 0; i < mbs[mb].nch; i++) {
+                if (memcmp(mbs[mb].ch[i].id, cid, 16) == 0) {
+                    ch = &mbs[mb].ch[i];
+                }
+            }
+        }
         if (!ch) {
             if (mbs[mb].nch == MAX_CH) {
-                err_reply(c, 429, "too_many");
+                err_reply(c, 409, "too_many_channels");
                 return;
             }
             ch = &mbs[mb].ch[mbs[mb].nch++];
@@ -586,7 +683,11 @@ post_records : {
         }
         o += 2 + n;
     }
-    (void)snprintf(extra, sizeof extra, "Pic-Peer: %d\r\n", peer_connected(mb, cid, dir));
+    {
+        const channel *chn = find_ch(mb, cid);
+        int lane = dir == DOWN ? ST_CHAN_DOWN : chn && chn->kind == K_PAIR ? ST_CHAN_UP : ST_MAILBOX_UP;
+        (void)snprintf(extra, sizeof extra, "Pic-Peer: %d\r\n", reader_of(lane, mb, cid, NULL) != NULL);
+    }
     reply(c, 204, "No Content", extra, NULL);
 }
 }
@@ -630,6 +731,7 @@ static void try_request(conn *c) {
 }
 
 static void close_conn(conn *c) {
+    stream_lost(c);
     close(c->fd);
     free(c->in);
     free(c->out);
