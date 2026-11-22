@@ -14,6 +14,7 @@ Settings live in `~/.pic/pic.sqlite`. Read and change them with `pic settings [K
 | `toolExecution` | parallel, sequential | parallel | whether a reply's tool calls run at once or one by one, as Pi's; Tool execution in `/settings` |
 | `cacheRetention` | short, long, none | short | the prompt cache retention: long is 1 hour (OpenAI 24 hours); `PI_CACHE_RETENTION=long` too |
 | `theme` | name | system | the terminal interface's colour theme: dark, light, light/dark, system or a custom theme |
+| `notifyWhenDone` | true, false | true | ring the bell and ask for a desktop notification when a reply is ready and the window is not focused |
 | `tuiMode` | fullscreen, regular | fullscreen | how the terminal interface draws; `--tui-mode` for one run |
 | `fullscreenExitOutput` | transcript, resume-hint | transcript | what fullscreen leaves in the scrollback on exit |
 | `fullscreenScrollbar` | auto, always, hidden | auto | the fullscreen scrollbar |

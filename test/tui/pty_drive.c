@@ -8,6 +8,11 @@
  *                   is that environment variable (a condition, not a pause)
  *   size COLS ROWS  resize the terminal (SIGWINCH reaches the program)
  *   signal NUM      send the program signal NUM; it is then expected to die of it
+ *   answer off      stop answering queries: a terminal that answers nothing
+ *   bg SPEC         answer the background colour query (OSC 11) with SPEC
+ *                   ("rgb:ffff/ffff/ffff"); unanswered by default
+ * Like every terminal, it answers DA1 (ESC [ c) with ESC [ ?62;22c, in order
+ * with the queries before it.
  * Every byte the program writes is copied to TRANSCRIPT. Exits 0 when the
  * script finished and the program exited 0 (or died of the signal sent)
  * within 30 s afterwards (generous: CI machines run loaded).
@@ -29,6 +34,42 @@ static int master = -1;
 static FILE *transcript;
 static char *seen;
 static size_t seen_len, seen_cap, mark;
+static size_t scanned;  /* the output searched for queries so far */
+static int answering = 1;
+static char bg_spec[128]; /* "": OSC 11 goes unanswered */
+
+static void reply(const char *s) {
+    size_t n = strlen(s);
+    if (write(master, s, n) != (ssize_t)n) {
+        fprintf(stderr, "pty_drive: answer failed\n");
+    }
+}
+
+/* Answers the queries that arrived in the output, in order. */
+static void answer(void) {
+    static const char da1[] = "\x1b[c", osc11[] = "\x1b]11;?";
+    while (scanned < seen_len) {
+        size_t left = seen_len - scanned;
+        const char *at = seen + scanned;
+        if (left >= sizeof da1 - 1 && memcmp(at, da1, sizeof da1 - 1) == 0) {
+            if (answering) {
+                reply("\x1b[?62;22c");
+            }
+            scanned += sizeof da1 - 1;
+        } else if (left >= sizeof osc11 - 1 && memcmp(at, osc11, sizeof osc11 - 1) == 0) {
+            if (answering && bg_spec[0]) {
+                char r[160];
+                (void)snprintf(r, sizeof r, "\x1b]11;%s\x1b\\", bg_spec);
+                reply(r);
+            }
+            scanned += sizeof osc11 - 1;
+        } else if (*at == '\x1b' && left < sizeof osc11 - 1) {
+            break; /* perhaps the start of a query; wait for the rest */
+        } else {
+            scanned++;
+        }
+    }
+}
 
 static long now_ms(void) {
     struct timespec t;
@@ -60,6 +101,7 @@ static int pump(int ms) {
     memcpy(seen + seen_len, buf, (size_t)n);
     seen_len += (size_t)n;
     seen[seen_len] = '\0';
+    answer();
     return 1;
 }
 
@@ -200,6 +242,10 @@ int main(int argc, char **argv) {
             ws.ws_col = (unsigned short)atoi(line + 5);
             ws.ws_row = (unsigned short)atoi(strchr(line + 5, ' ') ? strchr(line + 5, ' ') + 1 : "24");
             (void)ioctl(master, TIOCSWINSZ, &ws);
+        } else if (strcmp(line, "answer off") == 0) {
+            answering = 0;
+        } else if (strncmp(line, "bg ", 3) == 0) {
+            (void)snprintf(bg_spec, sizeof bg_spec, "%s", line + 3);
         } else if (strncmp(line, "signal ", 7) == 0) {
             sig = atoi(line + 7);
             (void)kill(pid, sig);

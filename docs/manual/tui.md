@@ -31,6 +31,16 @@ inline in the scrollback instead. The `fullscreen*` settings choose what fullscr
 exit, the scrollbar, copy on select and the mouse wheel's step; see
 [settings](../reference/settings.md).
 
+## When a reply is ready
+
+When a reply finishes (or a request fails) and pic is waiting for you, it rings the terminal's bell
+and asks for a desktop notification ("pic: reply ready"), so the dock icon bounces or a notification
+appears while you are in another window. It does this only when the terminal has reported that the
+window lost focus, or, in a terminal that never reports focus, after a turn of 10 seconds or more.
+Nothing is sent after Esc stops a reply. Ghostty, iTerm2, kitty and WezTerm show the notification;
+foot and VTE terminals get theirs in the form they understand; Terminal.app and others ring the bell
+only. `pic settings notifyWhenDone false` turns it off.
+
 ## Transcript search (fullscreen)
 
 Pi's `tui.altScreen.search` (Ctrl+F, or Ctrl+Shift+F in a terminal that reports Shift on a Ctrl

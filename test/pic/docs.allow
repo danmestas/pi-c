@@ -18,6 +18,7 @@ WEZTERM_PANE terminal detection (whether links are clickable), set by the termin
 WT_SESSION terminal detection (whether links are clickable), set by the terminal itself
 TERM terminal detection (whether links are clickable), set by the terminal itself
 TERM_PROGRAM terminal detection (whether links are clickable), set by the terminal itself
+VTE_VERSION terminal detection (which desktop notification a VTE terminal understands), set by the terminal itself
 TMUX terminal detection (no links inside tmux), set by tmux
 STY terminal detection (no links inside screen), set by screen
 SSH_CLIENT session detection, set by ssh: whether the terminal already accelerates the wheel

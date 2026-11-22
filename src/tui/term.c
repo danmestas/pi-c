@@ -13,6 +13,7 @@
 
 #define PASTE_END "\x1b[201~"
 #define PASTE_END_LEN 6
+#define REPLY_MAX 4096 /* an OSC or DCS reply still unterminated after this many bytes is dropped */
 
 struct tui_keys {
     char *in; /* bytes not yet consumed: an incomplete sequence */
@@ -24,11 +25,117 @@ struct tui_keys {
     char *paste; /* paste content so far */
     size_t paste_n, paste_cap;
     unsigned char alt[16]; /* bit per ASCII character: Alt+it is a key (tui_keys_alt_letters) */
+    int expect;            /* string replies are expected (tui_keys_expect) */
+    tui_term_replies rep;
 };
 
 tui_keys *tui_keys_new(void)
 {
-    return calloc(1, sizeof(tui_keys));
+    tui_keys *k = calloc(1, sizeof(tui_keys));
+    if (k)
+        k->rep.light = k->rep.focus = -1;
+    return k;
+}
+
+const tui_term_replies *tui_keys_replies(const tui_keys *k)
+{
+    return &k->rep;
+}
+
+void tui_keys_expect(tui_keys *k, int on)
+{
+    k->expect = on;
+    k->stale = 0;
+}
+
+static int hex_digit(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* w hex digits at s as a fraction of their full scale; -1 when one is not a digit. */
+static double hex_channel(const char *s, size_t w)
+{
+    long v = 0;
+    for (size_t j = 0; j < w; j++) {
+        int h = hex_digit(s[j]);
+        if (h < 0)
+            return -1;
+        v = v * 16 + h;
+    }
+    return (double)v / (double)((1L << (4 * w)) - 1);
+}
+
+int tui_color_spec_light(const char *s, size_t n)
+{
+    double ch[3];
+    size_t i;
+    int alpha = 0;
+    if (n > 1 && s[0] == '#') {
+        size_t w = (n - 1) / 3;
+        if ((n - 1) % 3 || w < 1 || w > 4)
+            return -1;
+        for (int c = 0; c < 3; c++)
+            if ((ch[c] = hex_channel(s + 1 + (size_t)c * w, w)) < 0)
+                return -1;
+    } else {
+        if (n > 5 && memcmp(s, "rgba:", 5) == 0)
+            i = 5, alpha = 1;
+        else if (n > 4 && memcmp(s, "rgb:", 4) == 0)
+            i = 4;
+        else
+            return -1;
+        for (int c = 0; c < 3; c++) {
+            size_t w = 0;
+            while (i + w < n && s[i + w] != '/')
+                w++;
+            if (w < 1 || w > 4 || (ch[c] = hex_channel(s + i, w)) < 0)
+                return -1;
+            i += w;
+            if (c < 2 || alpha) {
+                if (i >= n || s[i] != '/')
+                    return -1;
+                i++;
+            }
+        }
+        if (!alpha && i != n)
+            return -1;
+    }
+    return 0.299 * ch[0] + 0.587 * ch[1] + 0.114 * ch[2] > 0.5;
+}
+
+/* An OSC reply's body (between ESC ] and its terminator). */
+static void on_osc(tui_keys *k, const char *p, size_t n)
+{
+    if (n > 3 && memcmp(p, "11;", 3) == 0) {
+        int light = tui_color_spec_light(p + 3, n - 3);
+        if (light >= 0) {
+            k->rep.light = light;
+            k->rep.seq++;
+        }
+    }
+}
+
+size_t tui_term_done_signal(char *out, size_t cap, int focus, long turn_ms, const char *what)
+{
+    const char *term = getenv("TERM"), *vte = getenv("VTE_VERSION");
+    int n;
+    if (cap)
+        out[0] = '\0';
+    if (focus == 1 || (focus < 0 && turn_ms < TUI_DONE_UNKNOWN_FOCUS_MS))
+        return 0;
+    /* One notification sequence, never both: Ghostty has both and would show two. */
+    if ((vte && *vte) || (term && strncmp(term, "foot", 4) == 0))
+        n = snprintf(out, cap, "\a\x1b]777;notify;pic;%s\x1b\\", what);
+    else
+        n = snprintf(out, cap, "\a\x1b]9;pic: %s\x1b\\", what);
+    return n > 0 && (size_t)n < cap ? (size_t)n : 0;
 }
 
 void tui_keys_free(tui_keys *k)
@@ -213,6 +320,21 @@ static void on_csi(tui_keys *k, const char *p, size_t n, char fin)
             on_mouse(k, v, fin);
         return;
     }
+    if (n > 0 && (p[0] == '?' || p[0] == '>' || p[0] == '=')) {
+        /* A reply, never a key: DA1 (?...c), DA2 (>...c), a mode report (?...$y), the kitty flags (?...u),
+         * a colour scheme report (?997;...n). DA1 is the probe's last answer. */
+        if (p[0] == '?' && fin == 'c') {
+            k->rep.da1 = 1;
+            k->rep.seq++;
+            k->expect = 0;
+        }
+        return;
+    }
+    if (n == 0 && (fin == 'I' || fin == 'O')) { /* focus in, focus out (DECSET 1004) */
+        k->rep.focus = fin == 'I';
+        k->rep.seq++;
+        return;
+    }
     mods = mods_of(v[1]);
     switch (fin) {
     case 'A': key(k, v[1] == 3 ? TUI_KEY_ALT_UP : TUI_KEY_UP, mods, "up"); break;
@@ -360,7 +482,33 @@ static void decode(tui_keys *k)
             if (pos + 1 == n)
                 break; /* lone ESC for now */
             unsigned char d = (unsigned char)in[pos + 1];
-            if (d == '[') {
+            if (k->expect && (d == ']' || d == 'P' || d == '_' || d == '^' || d == 'X')) {
+                /* A string reply: up to BEL (OSC only) or ESC \. An ESC that starts anything else means
+                 * the reply was cut off: what came of it is dropped and decoding resumes there. */
+                size_t i = pos + 2, end = 0, body = 0;
+                int cut = 0;
+                for (; i < n; i++) {
+                    if (in[i] == 0x07 && d == ']') {
+                        body = i, end = i + 1;
+                        break;
+                    }
+                    if (in[i] == 0x1b) {
+                        if (i + 1 < n && in[i + 1] == '\\')
+                            body = i, end = i + 2;
+                        else if (i + 1 < n)
+                            cut = 1, end = i;
+                        break;
+                    }
+                }
+                if (!end) {
+                    if (n - pos > REPLY_MAX)
+                        pos = n; /* never terminated: dropped */
+                    break;
+                }
+                if (!cut && d == ']')
+                    on_osc(k, in + pos + 2, body - pos - 2);
+                pos = end;
+            } else if (d == '[') {
                 size_t i = pos + 2;
                 while (i < n && !((unsigned char)in[i] >= 0x40 && (unsigned char)in[i] <= 0x7E))
                     i++;
@@ -464,15 +612,22 @@ int tui_keys_waiting(const tui_keys *k)
     return !k->in_paste && k->in_n > 0;
 }
 
+int tui_keys_queued(const tui_keys *k)
+{
+    return k->q_n > 0;
+}
+
 void tui_keys_flush(tui_keys *k)
 {
     if (k->in_paste)
         return; /* the paste end is still to come */
     if (k->in_n == 1 && k->in[0] == 0x1b) {
+        if (k->expect && ++k->stale < 3)
+            return; /* it may open a reply whose rest is still on its way */
         key(k, TUI_KEY_ESC, 0, "escape");
         k->in_n = 0;
         k->stale = 0;
-    } else if (k->in_n > 0 && ++k->stale >= 3) {
+    } else if (k->in_n > 0 && !k->expect && ++k->stale >= 3) {
         k->in_n = 0; /* an unfinished sequence that never completed */
         k->stale = 0;
     }
@@ -521,7 +676,7 @@ int tui_term_raw(int fd)
     t.c_cc[VTIME] = 0;
     if (tcsetattr(fd, TCSADRAIN, &t) != 0)
         return -1;
-    static const char on[] = "\x1b[?2004h";
+    static const char on[] = "\x1b[?2004h\x1b[?1004h";
     if (write(fd, on, sizeof on - 1) < 0)
         return 0; /* raw mode is on; bracketed paste is optional */
     return 0;
@@ -535,7 +690,7 @@ void tui_term_restore(void)
     if (fd < 0)
         return;
     saved_fd = -1;
-    static const char off[] = "\x1b[?2004l";
+    static const char off[] = "\x1b[?1004l\x1b[?2004l";
     if (write(fd, off, sizeof off - 1) < 0) {
         /* nothing to do: restoring the mode below matters more */
     }

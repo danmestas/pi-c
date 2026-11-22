@@ -11,9 +11,12 @@ does.
 
 `--theme NAME` (or `--use-theme`) for one run; the `theme` setting, set in `/settings` (Theme opens
 a picker that previews as you move and saves on enter) or with `pic settings theme dark`.
-`light/dark` picks by the terminal, and so does `system` (the default): light when `COLORFGBG` names
-a background of 7 or 9-15, else dark, as Pi decides. Text already printed to the scrollback keeps
-the colours it was drawn with.
+`light/dark` picks by the terminal, and so does `system` (the default). At start pic asks the
+terminal for its background colour and picks light when the answer is a light colour; this works in
+Ghostty, iTerm2, Terminal.app, kitty, WezTerm and Alacritty, and over SSH. A terminal that does not
+answer within a moment falls back to Pi's rule: light when `COLORFGBG` names a background of 7 or
+9-15, else dark. An explicit theme (`dark`, `light` or a custom one) is never overridden. Text
+already printed to the scrollback keeps the colours it was drawn with.
 
 ## Custom themes
 
