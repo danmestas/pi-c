@@ -452,7 +452,73 @@ static const pic_content_shape chat_shapes[] = {
     {"chat-tool-images", PIC_SHAPE_AFTER, 1, 0, 1, 0, NULL, chat_image},
 };
 
+/* Free checks. OpenRouter's key endpoint reports what the key may still
+ * spend, DeepSeek's balance endpoint what the account holds; any other
+ * server's models list says the key is valid or refused. */
+typedef enum { CHAT_PROBE_MODELS, CHAT_PROBE_OPENROUTER, CHAT_PROBE_DEEPSEEK } chat_probe_kind;
+
+static chat_probe_kind chat_probe_of(const pic_model *m) {
+    if (strcmp(m->provider, "openrouter") == 0 || strstr(m->base_url, "openrouter.ai")) {
+        return CHAT_PROBE_OPENROUTER;
+    }
+    if (strcmp(m->provider, "deepseek") == 0 || strstr(m->base_url, "deepseek.com")) {
+        return CHAT_PROBE_DEEPSEEK;
+    }
+    return CHAT_PROBE_MODELS;
+}
+
+static void chat_probe_request(const pic_model *m, pic_probe_request *req) {
+    chat_probe_kind kind = chat_probe_of(m);
+    (void)snprintf(req->path, sizeof req->path, "%s",
+                   kind == CHAT_PROBE_OPENROUTER ? "/key" : kind == CHAT_PROBE_DEEPSEEK ? "/user/balance" : "/models");
+    req->auth = PIC_AUTH_BEARER;
+}
+
+/* OpenRouter: {"data":{"limit":10,"limit_remaining":4.12,...}}; a key with no limit says null
+ * and stays valid. DeepSeek: {"is_available":true,"balance_infos":[{"currency":"CNY",
+ * "total_balance":"110.00"}]}; the dollar balance when there is one, else the first. */
+static void chat_probe_read(const pic_model *m, const char *body, pic_key_health *h) {
+    chat_probe_kind kind = chat_probe_of(m);
+    char v[64], path[64];
+    if (kind == CHAT_PROBE_OPENROUTER && pic_json_get(body, "$.data.limit_remaining", v, sizeof v) == 0) {
+        h->remaining = strtod(v, NULL);
+        h->has_remaining = 1;
+        h->currency[0] = '\0';
+        if (h->remaining <= 0) {
+            h->state = PIC_KEY_CREDIT;
+            (void)snprintf(h->reason, sizeof h->reason, "the key's spending limit is reached");
+        }
+    } else if (kind == CHAT_PROBE_DEEPSEEK) {
+        int pick = -1;
+        for (int i = 0; i < 8; i++) {
+            (void)snprintf(path, sizeof path, "$.balance_infos[%d].currency", i);
+            if (pic_json_get(body, path, v, sizeof v) != 0) {
+                break;
+            }
+            if (pick < 0 || strcmp(v, "USD") == 0) {
+                pick = i;
+            }
+        }
+        if (pick >= 0) {
+            (void)snprintf(path, sizeof path, "$.balance_infos[%d].currency", pick);
+            (void)pic_json_get(body, path, v, sizeof v);
+            (void)snprintf(h->currency, sizeof h->currency, "%s", strcmp(v, "CNY") == 0 ? "\xc2\xa5" : strcmp(v, "USD") == 0 ? "$" : v);
+            (void)snprintf(path, sizeof path, "$.balance_infos[%d].total_balance", pick);
+            if (pic_json_get(body, path, v, sizeof v) == 0) {
+                h->remaining = strtod(v, NULL);
+                h->has_remaining = 1;
+            }
+        }
+        if (pic_json_get(body, "$.is_available", v, sizeof v) == 0 && strcmp(v, "0") == 0) {
+            h->state = PIC_KEY_CREDIT;
+            (void)snprintf(h->reason, sizeof h->reason, "the balance is spent");
+        }
+    }
+}
+
+static const pic_provider_probe chat_probe = {chat_probe_request, chat_probe_read};
+
 const pic_provider_adapter pic_chat_adapter = {
     PIC_API_CHAT, "openai-completions", chat_open, chat_cache_long, chat_norm_id,
-    chat_shapes,  sizeof chat_shapes / sizeof chat_shapes[0], NULL,
+    chat_shapes,  sizeof chat_shapes / sizeof chat_shapes[0], &chat_probe,
 };

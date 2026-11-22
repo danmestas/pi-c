@@ -32,7 +32,7 @@ PASS="pic-keyprompt-pass-$$"
 K1="pic-keyprompt-one-$$"
 K2="pic-keyprompt-two-$$"
 export HOME="$T/home" PIC_MODELS_FILE="$T/models.json" PIC_MODEL_CATALOG=offline PIC_PI_EXPORT=0 T
-export PIC_NO_NATIVE_CLIPBOARD=1
+export PIC_NO_NATIVE_CLIPBOARD=1 PIC_NO_KEY_CHECKS=1 # the scripted server answers requests, not checks
 printf '{"type":"error","error":{"type":"billing_error","message":"Your credit balance is too low to access the Anthropic API."}}' > "$T/billing.json"
 printf '{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}' > "$T/auth.json"
 printf '{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}' > "$T/rate.json"

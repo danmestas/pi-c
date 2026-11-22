@@ -172,10 +172,14 @@ both work beside the pic that runs it, the terminal included.
   (`ANTHROPIC_API_KEY_2`), unless named. Any other variable (`PATH`, a token for something else)
   needs `--force`.
 - `pic auth logout PROVIDER[:LABEL]`: remove the stored sign-in or key, or the key LABEL.
-  `pic auth status`: every key of every provider (stored, the variable, the models file's), the
-  active one marked `*`, and what pic last learnt of each (`ok, checked 2 min ago`,
-  `out of credit since 14:02 (HTTP 402)`, `limited until 15:45`, `not used: a stored key wins`);
-  never a value.
+  `pic auth status [--check | --refresh] [--active] [PROVIDER]`: every key of every provider
+  (stored, the variable, the models file's), the active one marked `*`, and what pic last learnt of
+  each (`$4.12 left`, `valid, checked 2 min ago`, `out of credit since 14:02 (HTTP 402)`,
+  `limited until 15:45`, `not used: a stored key wins`); never a value. `--check` first asks each
+  provider's free check, all at once; `--refresh` does so only for keys not checked in ten minutes
+  and never asks for the passphrase (a locked store's keys are skipped); `--active` narrows either to
+  the key each provider uses; PROVIDER to one provider. See
+  [free checks](../manual/named-keys.md#free-checks).
 - `pic login PROVIDER [--as LABEL]`: store PROVIDER's API key (typed with echo off, or piped on stdin) in
   `~/.pic/pic.sqlite`, sealed under a key from a passphrase (asked once per process, when a stored
   key is needed); on a terminal, a provider with a sign-in offers it first. A stored key is used

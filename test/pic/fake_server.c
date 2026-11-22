@@ -11,7 +11,11 @@
  *   cut:FILE:N          200, chunked, the first N bytes of FILE, then close
  *   hang:FILE:N         200, chunked, the first N bytes of FILE, then hold
  *   slow:FILE:MS        200, chunked, FILE in 97-byte chunks MS apart
- * Connection k gets SPEC k; the last SPEC repeats. Requests are saved as
+ *   at:PATH=SPEC        SPEC (any of the above) for every request whose path is PATH,
+ *                       before and apart from the numbered specs: free checks such as
+ *                       GET /api/v1/key, /user/balance and /v1/models, which arrive together
+ *                       and in no fixed order
+ * Connection k gets the k-th SPEC that is not an at: one; the last repeats. Requests are saved as
  * LOG_DIR/k.req (headers and body). A POST to a path ending in /count_tokens
  * (the Messages API's counter) takes no SPEC: it is answered 200 with
  * {"input_tokens":N}, N the request body's length in bytes. */
@@ -82,8 +86,9 @@ static int send_chunks(int fd, const char *p, size_t n, int gap_ms) {
 }
 
 /* Reads one request (headers, then Content-Length bytes) and saves it. */
-/* Saves the request; its body length when it is a count_tokens POST, else -1. */
-static long read_request(int fd, const char *log_path) {
+/* Saves the request; its body length when it is a count_tokens POST, else -1.
+ * path, when not NULL, gets the request target without its query. */
+static long read_request(int fd, const char *log_path, char *path, size_t pathcap) {
     long counted = -1;
     size_t cap = 1 << 20, used = 0, want = 0;
     char *buf = malloc(cap + 1), *end = NULL;
@@ -113,6 +118,16 @@ static long read_request(int fd, const char *log_path) {
         if (used == cap) {
             break;
         }
+    }
+    if (path) {
+        const char *sp = strchr(buf, ' '), *end_sp = sp ? strchr(sp + 1, ' ') : NULL;
+        size_t n = end_sp ? (size_t)(end_sp - sp - 1) : 0;
+        n = n + 1 < pathcap ? n : pathcap - 1;
+        if (sp) {
+            memcpy(path, sp + 1, n);
+        }
+        path[sp ? n : 0] = '\0';
+        path[strcspn(path, "?")] = '\0';
     }
     f = fopen(log_path, "wb");
     if (!f || fwrite(buf, 1, used, f) != used || fclose(f) != 0) {
@@ -232,7 +247,20 @@ static void respond(int fd, const char *spec) {
     }
 }
 
+/* The SPEC of the first at:PATH=SPEC argument for PATH, or NULL. */
+static const char *routed_spec(int argc, char **argv, const char *path) {
+    for (int i = 4; i < argc; i++) {
+        const char *eq = strncmp(argv[i], "at:", 3) == 0 ? strchr(argv[i], '=') : NULL;
+        if (eq && strlen(path) == (size_t)(eq - argv[i] - 3) && strncmp(argv[i] + 3, path, strlen(path)) == 0) {
+            return eq + 1;
+        }
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
+    const char *plain[64], *routed;
+    int nplain = 0;
     struct sockaddr_in addr;
     socklen_t alen = sizeof addr;
     int lfd, one = 1;
@@ -241,7 +269,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: fake_server PORT_FILE LOG_DIR DEADLINE_SECONDS SPEC...\n");
         return 2;
     }
+    for (int i = 4; i < argc && nplain < 64; i++) {
+        if (strncmp(argv[i], "at:", 3) != 0) {
+            plain[nplain++] = argv[i];
+        }
+    }
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN);
     deadline = time(NULL) + atoi(argv[3]);
     lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0 || setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0) {
@@ -264,7 +298,7 @@ int main(int argc, char **argv) {
     }
     for (int k = 1, spec = 0; time(NULL) < deadline; k++) {
         struct pollfd p = {lfd, POLLIN, 0};
-        char log_path[1100];
+        char log_path[1100], path[512];
         long counted;
         int fd;
         if (poll(&p, 1, 200) <= 0) {
@@ -277,7 +311,7 @@ int main(int argc, char **argv) {
             continue;
         }
         (void)snprintf(log_path, sizeof log_path, "%s/%d.req", argv[2], k);
-        counted = read_request(fd, log_path);
+        counted = read_request(fd, log_path, path, sizeof path);
         if (counted >= 0) {
             char reply[160];
             int n = snprintf(reply, sizeof reply, "{\"input_tokens\":%ld}", counted);
@@ -287,9 +321,19 @@ int main(int argc, char **argv) {
                              "Content-Length: %d\r\nConnection: close\r\n\r\n",
                              n);
             (void)(send_all(fd, head, (size_t)h) || send_all(fd, reply, (size_t)n));
-        } else {
-            respond(fd, argv[4 + (spec < argc - 5 ? spec : argc - 5)]);
+        } else if ((routed = routed_spec(argc, argv, path))) {
+            /* its own process: a routed hang must not hold up the checks that arrive beside it */
+            pid_t pid = fork();
+            if (pid == 0) {
+                respond(fd, routed);
+                _exit(0);
+            }
+        } else if (nplain > 0) {
+            respond(fd, plain[spec < nplain ? spec : nplain - 1]);
             spec++;
+        } else {
+            static const char none[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            (void)send_all(fd, none, sizeof none - 1);
         }
         close(fd);
     }

@@ -46,6 +46,36 @@ to ask for, so pic learns that a key is out of credit from its first failure, th
 A variable's state is kept under its name and a salted hash of its value: a new value starts with
 no state.
 
+## Free checks
+
+pic can ask a provider about a key without spending tokens: `pic auth status --check` does it for
+every key, all at once, each with a deadline of a few seconds, then prints the table:
+
+```
+$ pic auth status --check
+anthropic    default*   API key                valid, checked just now
+openrouter   default*   API key                $4.12 left
+deepseek     env*       DEEPSEEK_API_KEY       ¥110.00 left
+```
+
+- OpenRouter says what the key may still spend; DeepSeek says the balance. A key at its limit, or
+  with nothing left, shows as out of credit.
+- Anthropic, OpenAI, Google and the other providers have no balance for an API key to ask for, so
+  the check says only that the key is valid or refused (or limited, for a rate limit that lasts).
+  A valid answer never clears what a failed request taught: a key that ran out of credit stays so
+  until a request succeeds, since the check cannot say credit came back.
+- A check sends the key only to the address your requests to that provider use, and nothing of any
+  conversation. A provider that does not answer in time, or answers with a status that says nothing
+  about the key (a 404, a server error), changes nothing: the row shows `check failed`.
+- A subscription sign-in is never checked this way.
+
+pic never checks on its own except in the terminal interface: at start it checks the key in use
+(waiting at most two seconds, in the background), and opening `/key` checks the rest, the rows
+filling in as answers arrive. A key checked in the last ten minutes, or that answered a request
+then, is not checked again unless you run `--check`; `pic auth status --refresh` is what the
+interface runs. The store's passphrase is never asked for by a background check, so a stored key is
+checked there only once a request has opened the store. Print, JSON and RPC modes never check.
+
 ## In the terminal interface
 
 `/key` (Alt+K) lists every provider's keys with their state; Enter makes one its provider's active

@@ -27,7 +27,8 @@ void pic_keyhealth_headline(const char *provider, const char *label, const pic_k
  * (another key, only when HAVE_OTHER), m (another model), w (wait, for a
  * limit), l (log in again, for a refused key). Esc, to stop, always. */
 const char *pic_keyhealth_offers(pic_key_state state, int have_other);
-/* A key's state for a list: "ok, checked 2 min ago", "out of credit since 14:02 (HTTP 402)". */
+/* A key's state for a list: "valid, checked 2 min ago", "$4.12 left" (a free check that reports
+ * credit), "out of credit since 14:02 (HTTP 402)". */
 void pic_keyhealth_phrase(const pic_key_health *h, long long now_ms, char *out, size_t cap);
 /* The footer's warning for a bad state ("! out of credit", "! limited until 15:45",
  * "! refused"), or "" when there is none. */

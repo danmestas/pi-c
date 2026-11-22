@@ -209,6 +209,9 @@ typedef struct {
     char mp_filter[128], default_model[160];
     child refresh; /* the background catalog refresh */
     int refreshing;
+    child keychk; /* the background free check of keys: pic auth status --refresh */
+    int keychk_on, keychk_more; /* running; an all-keys check wanted when it ends */
+    long keychk_at, keychk_limit_ms; /* when it started; when to stop waiting for it */
     pic_skills skl;  /* skills: /skill:name ARGS goes to the request as typed */
     pic_prompts tpl; /* prompt templates: /name ARGS goes to the request as typed */
     /* the slash menu */
@@ -687,6 +690,7 @@ static void restore_texts(app *a, char *const *texts, int n);
 static const pic_prompt *template_for(const app *a, const char *line);
 static int skill_for(const app *a, const char *line);
 static void pump_refresh(app *a);
+static void pump_keychk(app *a);
 static void app_models_free(app *a);
 static void menu_lines(app *a, tui_lines *tail);
 static void block_lines(const toolblk *b, int expanded, size_t cols, tui_lines *out);
@@ -4875,16 +4879,113 @@ static int key_pick_provider(void *ctx, const char *provider) {
     return 0;
 }
 
+/* ---- free checks of keys, in a child ----------------------------------------
+ * `pic auth status --refresh` runs in a child of its own (it holds no terminal and never asks for
+ * the passphrase), so a slow provider cannot stall the interface; it records what it learns in the
+ * credential table, which the footer and /key read. Opening /key checks every key not checked in
+ * ten minutes; starting up checks the active one, and gives up on it after two seconds. */
+static int keychk_start(app *a, const char *const *args, long limit_ms) {
+    if (getenv("PIC_NO_KEY_CHECKS")) { /* a test seam: no check goes out on its own */
+        return 0;
+    }
+    if (a->keychk_on) {
+        a->keychk_more = args[3] == NULL; /* only an all-keys check waits its turn */
+        return 0;
+    }
+    if (spawn(a, &a->keychk, args) != 0) {
+        return -1;
+    }
+    a->keychk_on = 1;
+    a->keychk_at = now_ms();
+    a->keychk_limit_ms = limit_ms;
+    return 0;
+}
+
+/* The active key of the model's provider, once, as the interface starts. */
+static void keychk_startup(app *a) {
+    char provider[PIC_CRED_PROVIDER_CAP];
+    pic_model m;
+    const char *args[] = {"auth", "status", "--refresh", "--active", provider, NULL};
+    if (key_model_provider(a->model, provider, sizeof provider, &m) == 0) {
+        (void)keychk_start(a, args, 2000);
+    }
+}
+
+static void key_rows_refresh(app *a);
+
+/* The check running: its rows fill in as answers arrive; when it ends the footer rereads. */
+static void pump_keychk(app *a) {
+    int status;
+    (void)drain(&a->keychk);
+    if (a->ov == OV_KEY) {
+        key_rows_refresh(a);
+    }
+    if (waitpid(a->keychk.pid, &status, WNOHANG) != a->keychk.pid) {
+        if (now_ms() - a->keychk_at > a->keychk_limit_ms) {
+            (void)kill(a->keychk.pid, SIGTERM);
+            a->keychk_limit_ms = 1 << 30; /* once */
+        }
+        return;
+    }
+    (void)drain(&a->keychk);
+    if (a->keychk.out >= 0) {
+        close(a->keychk.out);
+    }
+    if (a->keychk.err >= 0) {
+        close(a->keychk.err);
+    }
+    free(a->keychk.outbuf.buf);
+    free(a->keychk.errbuf.buf);
+    memset(&a->keychk, 0, sizeof a->keychk);
+    a->keychk.out = a->keychk.err = -1;
+    a->keychk_on = 0;
+    a->key_seg_at = 0;
+    if (a->ov == OV_KEY) {
+        key_rows_refresh(a);
+    }
+    if (a->keychk_more) {
+        const char *args[] = {"auth", "status", "--refresh", NULL};
+        a->keychk_more = 0;
+        (void)keychk_start(a, args, 12000);
+    }
+}
+
+/* All of the picker's rows, from what pic knows now. */
+static void key_fill(app *a) {
+    key_rows r = {a, key_wall_ms()};
+    (void)pic_providers_each(key_pick_provider, &r);
+}
+
+/* The rows again, as an answer arrived: the filter and the selected key stay. */
+static void key_rows_refresh(app *a) {
+    char selected[200] = "";
+    if (a->ov_m && a->ov_order) {
+        (void)snprintf(selected, sizeof selected, "%s", a->ov_id[a->ov_order[a->ov_sel]]);
+    }
+    for (int i = 0; i < a->ov_n; i++) {
+        free(a->ov_label[i]);
+        free(a->ov_id[i]);
+    }
+    a->ov_n = 0;
+    key_fill(a);
+    ov_refilter(a);
+    for (size_t i = 0; selected[0] && i < a->ov_m; i++) {
+        if (strcmp(a->ov_id[a->ov_order[i]], selected) == 0) {
+            a->ov_sel = (int)i;
+        }
+    }
+}
+
 /* /key (alt+k): every provider's keys with what pic knows of each; the active ones marked. */
 static void key_picker(app *a) {
-    key_rows r = {a, key_wall_ms()};
     char current[PIC_CRED_PROVIDER_CAP + 1];
+    const char *refresh[] = {"auth", "status", "--refresh", NULL};
     pic_model cm;
     (void)key_model_provider(a->model, current, sizeof current - 1, &cm);
     (void)strncat(current, " ", sizeof current - strlen(current) - 1);
     ov_open(a, OV_KEY, "Keys  (type to filter \xc2\xb7 up/down \xc2\xb7 enter: use this key \xc2\xb7 esc)",
             "The marked key is each provider's active one; pic auth login PROVIDER --api-key --as LABEL adds one.");
-    (void)pic_providers_each(key_pick_provider, &r);
+    key_fill(a);
     if (a->ov_n == 0) {
         ov_free(a);
         notice(a, DIM, "No keys yet: /login stores one.");
@@ -4898,6 +4999,7 @@ static void key_picker(app *a) {
             break;
         }
     }
+    (void)keychk_start(a, refresh, 12000);
 }
 
 /* Makes the key ID ("provider label") its provider's active one. */
@@ -6774,6 +6876,7 @@ int pic_tui_main(const pic_tui_options *o) {
     }
     (void)snprintf(a.default_model, sizeof a.default_model, "%s", o->default_model ? o->default_model : o->model);
     a.refresh.out = a.refresh.err = -1;
+    a.keychk.out = a.keychk.err = -1;
     {
         char *hide = pic_setting("hideThinking");
         a.hide_thinking = hide && strcmp(hide, "true") == 0;
@@ -6842,6 +6945,7 @@ int pic_tui_main(const pic_tui_options *o) {
     if (o->pick) {
         open_picker(&a);
     }
+    keychk_startup(&a);
     while (!a.quit) {
         struct pollfd p[8]; /* stdin, wake, the request's two pipes, the catalog refresh, a "!" command, a sign-in */
         int n = 0, timeout = -1;
@@ -6874,7 +6978,7 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.lg == LG_WAIT && a.lg_child.err >= 0) {
             p[n++] = (struct pollfd){a.lg_child.err, POLLIN, 0};
         }
-        if (a.refreshing && timeout < 0) {
+        if ((a.refreshing || a.keychk_on) && timeout < 0) {
             timeout = 250; /* notice the refresh ending */
         }
         if (a.working) {
@@ -6958,6 +7062,9 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.refreshing) {
             pump_refresh(&a);
         }
+        if (a.keychk_on) {
+            pump_keychk(&a);
+        }
         if (a.lg == LG_WAIT) {
             login_pump(&a);
         }
@@ -7013,6 +7120,12 @@ int pic_tui_main(const pic_tui_options *o) {
         }
         free(a.refresh.outbuf.buf);
         free(a.refresh.errbuf.buf);
+    }
+    if (a.keychk_on && a.keychk.pid > 0) { /* a free check: not worth waiting for */
+        (void)kill(a.keychk.pid, SIGTERM);
+        (void)waitpid(a.keychk.pid, NULL, 0);
+        free(a.keychk.outbuf.buf);
+        free(a.keychk.errbuf.buf);
     }
     if (a.r) {
         hook_end(&a, "prompt_input_exit");
