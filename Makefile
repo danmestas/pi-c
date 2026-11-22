@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-pic-run test-docs test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-pic-run test-docs test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-noise test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -335,6 +335,16 @@ build/pic/dev/test_cred: test/pic/test_cred.c src/cred.c src/cred.h src/userdb.c
 	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_cred.c src/cred.c src/userdb.c src/sqlar.c \
 		src/input.c src/platform.c $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
+# Remote control's cryptography against the shared vectors (docs/design/remote-protocol.md).
+build/pic/dev/test_noise: test/pic/test_noise.c src/noise.c src/noise.h src/platform.c src/platform.h src/input.c \
+		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_noise.c src/noise.c src/input.c src/platform.c \
+		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+
+test-noise: build/pic/dev/test_noise
+	build/pic/dev/test_noise test/pic/remote-vectors.json
+
 # A HOME of its own: the store test needs a pic.sqlite with no credentials.
 test-cred: build/pic/dev/test_cred
 	rm -rf build/pic/cred-home && mkdir -p build/pic/cred-home
@@ -442,7 +452,7 @@ test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
 	sh test/pic/tiers.sh
 	sh test/pic/tiers.sh --selftest
 
-test-pic-run: test-docs test-amal test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-oauth test-xfer test-prompts test-skills test-hooks test-sqlite3 $(PIC_RUN_TARGETS)
+test-pic-run: test-docs test-amal test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-noise test-oauth test-xfer test-prompts test-skills test-hooks test-sqlite3 $(PIC_RUN_TARGETS)
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)
