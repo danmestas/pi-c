@@ -35,13 +35,18 @@ them at a time (below). pic commits to it before and after every step:
 Core records and enforces; a component decides ([the keel note](../design/keel.md)). Before each
 reply request, `compact_step` in loop.c asks the context policy (`src/policy.h`) once through
 `pic_hooks_ask`: core passes the facts it owns (model, context window, cache lifetime, idle
-seconds) and gets back nothing, or a reason and a JSON context such as
-`{"compact":"trim","arm":"compact","mode":"trim","idle":400,"tokens":120000}`. An answer is a
+seconds, whether this is the submission's first request) and gets back nothing, or a reason and a
+JSON context such as
+`{"compact":"trim","arm":"compact","mode":"trim","idle":400,"tokens":120000,"calibration":1.420}`.
+An answer is a
 `pic_hook_run` row (event `PreRequest`, `ref` the turn, `command` the component's name) and the
 first one for a request's turn stands: a retry, or the next pic after a crash, reads it and never
 asks again, whatever its own settings. An answer with no `compact` (a held-out or small lapse) is
 kept as the measurement and does nothing. Core then asks the component for the plan of the mode it
-named and runs it; with no component (`pic_store.policy` NULL) pic never compacts on its own.
+named, handing back the answer's context, and runs it; with no component (`pic_store.policy` NULL)
+pic never compacts on its own. Whatever a plan depends on beyond the journal goes in the answer: a
+trim measures with the answer's `calibration` (real tokens per chars/4 token, from the last reply's
+reported input), so a recovered plan cuts where the first would have.
 
 ## Who may work a conversation
 

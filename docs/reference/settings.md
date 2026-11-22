@@ -24,7 +24,7 @@ Settings live in `~/.pic/pic.sqlite`. Read and change them with `pic settings [K
 | `compaction` | object | see below | Pi's compaction settings |
 | `compaction.enabled` | boolean | true | automatic compaction, overflow recovery included; not `pic compact` |
 | `compaction.reserveTokens` | tokens | 16384 | compact when the context passes the window minus this |
-| `compaction.keepRecentTokens` | tokens | 20000 | about this much recent context is kept verbatim |
+| `compaction.keepRecentTokens` | tokens | 20000 | about this much recent context is kept verbatim (a lapse trim counts it in provider tokens) |
 | `compaction.modelOverrides` | object | none | per-model values, keyed `"provider/model"` |
 | `branchSummary` | object | see below | Pi's branch summary settings |
 | `branchSummary.reserveTokens` | tokens | 16384 | a branch summary sends at most the window minus this |

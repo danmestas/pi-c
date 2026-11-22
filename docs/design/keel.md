@@ -45,7 +45,8 @@ Status: landed 2026-11-22. Tier: core (`src/policy.h`). Clock: durability. Recor
 `pic_hook_run` row per answer. Default: the built-in compaction component (`src/compact.c`).
 
 Before each reply request core asks one question, PreRequest, through the hook host: the facts it
-owns go in (model, context window, cache lifetime, idle seconds), and the answer is "compact
+owns go in (model, context window, cache lifetime, idle seconds, first request of the submission
+or not), and the answer is "compact
 before this request in MODE, for REASON" or nothing. Core journals the answer before it takes
 effect, asks the component for that mode's plan, and runs it: a summary's requests are journaled
 and retried as before; a trim commits in one transaction. The first answer for a turn stands, so

@@ -137,6 +137,7 @@ static const char tables_sql[] =
     "CREATE TEMP TABLE claude_use(id TEXT PRIMARY KEY);"  /* tool_use ids on the path */
     "CREATE TEMP TABLE claude_res(id TEXT PRIMARY KEY);"  /* tool_result ids on the path */
     "CREATE TEMP TABLE claude_seen(id TEXT PRIMARY KEY);" /* call ids journaled */
+    "CREATE TEMP TABLE claude_gen(mid TEXT PRIMARY KEY, gen INTEGER NOT NULL);" /* message id -> its reply's generation */
     "CREATE TEMP TABLE claude_call(id TEXT PRIMARY KEY, ordinal INTEGER NOT NULL, tool TEXT NOT NULL, input TEXT NOT NULL,"
     " result TEXT, is_error INTEGER NOT NULL DEFAULT 0);";
 
@@ -144,7 +145,7 @@ static void drop_tables(pic_store *s) {
     (void)sqlite3_exec(s->db,
                        "DROP TABLE IF EXISTS temp.claude_rec; DROP TABLE IF EXISTS temp.claude_use;"
                        " DROP TABLE IF EXISTS temp.claude_res; DROP TABLE IF EXISTS temp.claude_seen;"
-                       " DROP TABLE IF EXISTS temp.claude_call;",
+                       " DROP TABLE IF EXISTS temp.claude_call; DROP TABLE IF EXISTS temp.claude_gen;",
                        NULL, NULL, NULL);
 }
 
@@ -366,6 +367,11 @@ static int write_reply(importer *im) {
             "INSERT INTO pic_generation(submission_id, turn, attempt, state, entry_seq, stop_reason, purpose)"
             " VALUES(?, ?, 1, 'done', ?, ?, 'reply')",
             "iiit", NULL, im->sub, (sqlite3_int64)++im->turn, seq, im->reply_calls ? "toolUse" : "stop") != 0) {
+        return -1;
+    }
+    /* A message id is one reply's usage, however often the transcript wrote it. */
+    if (im->reply_mid &&
+        run(im->s, "INSERT OR IGNORE INTO claude_gen VALUES(?1, last_insert_rowid())", "t", NULL, im->reply_mid) != 0) {
         return -1;
     }
     if (im->reply_calls) {
@@ -701,6 +707,29 @@ static int replay(importer *im) {
     return rc;
 }
 
+/* Each imported reply's usage, as its message's records report it (streamed
+ * copies of one id grow, so the largest of each field), in the form a native
+ * reply's usage has, marked "imported": the calibration of a lapse trim reads
+ * it, and pic usage leaves it out as spend pic did not make. A field the
+ * transcript lacks stays out; a reply with none has no usage. This runs after
+ * the context estimate, which stays chars/4 of the messages. */
+static int record_usage(pic_store *s) {
+#define FIELD(name)                                                                                                \
+    "max(CASE WHEN json_type(line, '$.message.usage." name "') = 'integer'"                                        \
+    " AND json_extract(line, '$.message.usage." name "') >= 0 THEN json_extract(line, '$.message.usage." name "') END)"
+    return run(s,
+               "WITH u(mid, i, r, w, o, model) AS (SELECT mid, " FIELD("input_tokens") ", " FIELD("cache_read_input_tokens") ", "
+               FIELD("cache_creation_input_tokens") ", " FIELD("output_tokens") ", max(json_extract(line, '$.message.model'))"
+               " FROM claude_rec WHERE kept AND type = 'assistant' AND json_type(line, '$.message.usage') = 'object' GROUP BY mid)"
+               " UPDATE pic_generation SET usage = (SELECT json_patch('{}', json_object('input_tokens', u.i,"
+               "   'cache_read_input_tokens', u.r, 'cache_creation_input_tokens', u.w, 'output_tokens', u.o, 'model', u.model,"
+               "   'imported', json('true'))) FROM claude_gen g JOIN u ON u.mid = g.mid WHERE g.gen = pic_generation.id)"
+               " WHERE id IN (SELECT g.gen FROM claude_gen g JOIN u ON u.mid = g.mid"
+               "   WHERE u.i IS NOT NULL OR u.r IS NOT NULL OR u.w IS NOT NULL OR u.o IS NOT NULL)",
+               "", NULL);
+#undef FIELD
+}
+
 int pic_import_claude(pic_store *s, FILE *in, const char *until, char *session_out, size_t cap, pic_claude_import *out) {
     importer im;
     char *session = NULL, *usage = NULL;
@@ -754,7 +783,7 @@ int pic_import_claude(pic_store *s, FILE *in, const char *until, char *session_o
         icl_sql_fail(s);
         goto out;
     }
-    if (pic_commit(s) != 0) {
+    if (record_usage(s) != 0 || pic_commit(s) != 0) {
         goto out;
     }
     (void)snprintf(session_out, cap, "%s", im.session);
