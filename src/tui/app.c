@@ -4781,7 +4781,7 @@ static int key_model_provider(const char *model, char *out, size_t cap, pic_mode
 static void key_run_replace(app *a, const char *provider, const char *label) {
     if (a->key_run[0] && strcmp(a->key_run_provider, provider) == 0) {
         (void)snprintf(a->key_run, sizeof a->key_run, "%s", label);
-        pic_cred_override(provider, label);
+        (void)pic_cred_override(provider, label); /* --key already holds its slot */
     }
 }
 

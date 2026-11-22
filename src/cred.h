@@ -87,8 +87,9 @@ typedef struct {
 int pic_cred_get_as(const char *provider, const char *env, const char *literal, char *buf, size_t cap, pic_cred_used *used,
                     char *err, size_t errcap);
 /* The label PROVIDER's requests use for this process only (`--key`, RPC's
- * set_credential); a NULL label clears PROVIDER's, a NULL provider all. */
-void pic_cred_override(const char *provider, const char *label);
+ * set_credential); a NULL label clears PROVIDER's, a NULL provider all.
+ * -1 when it cannot be kept (every slot taken, or a name too long), else 0. */
+int pic_cred_override(const char *provider, const char *label);
 /* Whether PROVIDER has the key LABEL (default, a stored name, env when ENV is
  * set, file when LITERAL is given): 1 or 0. */
 int pic_cred_has(const char *provider, const char *label, const char *env, const char *literal);

@@ -2538,8 +2538,12 @@ static int rpc_set_credential(pic_rpc_call *c) {
         (void)snprintf(c->err, sizeof c->err, "unknown provider %s", provider);
     } else {
         if (pic_cred_has(provider, label, m.key_env, m.key_literal)) {
-            pic_cred_override(provider, label); /* this process's requests only; pic auth use saves a choice */
-            rc = 0;
+            /* this process's requests only; pic auth use saves a choice */
+            if (pic_cred_override(provider, label) == 0) {
+                rc = 0;
+            } else {
+                (void)snprintf(c->err, sizeof c->err, "too many providers with a chosen key in this process");
+            }
         } else {
             (void)snprintf(c->err, sizeof c->err, "%s has no key named \"%.40s\": pic auth status lists its keys", provider,
                            label);
@@ -2861,7 +2865,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "pic: no key \"%s\" for %s (pic auth status lists its keys)\n", key_opt, km.provider);
             return 2;
         }
-        pic_cred_override(km.provider, key_opt);
+        if (pic_cred_override(km.provider, key_opt) != 0) {
+            fprintf(stderr, "pic: --key: cannot keep \"%s\" for %s\n", key_opt, km.provider);
+            return 2;
+        }
     }
     if (i < argc && strcmp(argv[i], "ps") == 0) { /* picu_proc in ~/.pic/pic.sqlite */
         return pic_ps_command(argc - i - 1, argv + i + 1);
