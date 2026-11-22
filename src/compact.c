@@ -1025,14 +1025,16 @@ static char *policy_join(const pic_compact_plan *p, char *const reply[2]) {
     return finish(t);
 }
 
-static int policy_overflow(const char *model) {
+/* compaction.enabled: automatic compaction, threshold and overflow alike. */
+static int policy_enabled(const char *model) {
     pic_compaction_settings cs;
     pic_compaction_settings_get(model, &cs);
     return cs.enabled;
 }
 
-const pic_context_policy pic_compact_policy = {"pic:compact",   policy_answer,    policy_plan,    policy_branch_plan,
-                                               policy_join,     policy_plan_free, policy_overflow};
+const pic_context_policy pic_compact_policy = {"pic:compact",     policy_answer,   policy_plan,
+                                               policy_branch_plan, policy_join,     policy_plan_free,
+                                               policy_enabled,     policy_enabled,  pic_context_tokens};
 
 /* ---- lapse: the measurement ------------------------------------------------ */
 

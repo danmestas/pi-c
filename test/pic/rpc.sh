@@ -381,6 +381,29 @@ finish
 pic check > /dev/null || fail "integrity at the end"
 printf 'PASS: stdin closed: pic exits 0, the journal intact\n'
 
+# The command registry: get_commands and get_available_models are answered by
+# components, at once while a request runs; an unknown command waits for it to
+# end and errors as before.
+serve "sse:$S/bash_hold.sse" "sse:$S/text.sse"
+start
+send '{"id":"rp","type":"prompt","message":"hold"}'
+exists "$WS/started"
+r=$(send '{"id":"rc","type":"get_commands"}'; resp rc)
+[ "$(get "$r" '$.data.commands[0].name')" = rev ] || fail "registry: get_commands while running: $r"
+r=$(send '{"id":"rm","type":"get_available_models"}'; resp rm)
+printf '%s' "$r" | grep -qF '"id":"m","name":"m","api":"anthropic-messages","provider":"fake"' || fail "registry: get_available_models while running: $r"
+send '{"id":"ru","type":"bogus"}'
+r=$(send '{"id":"rs","type":"get_state"}'; resp rs)
+[ "$(get "$r" '$.data.isStreaming')" = 1 ] || fail "registry: not streaming: $r"
+grep -qF '"id":"ru"' "$EV" && fail "registry: an unknown command answered while a request runs"
+touch "$WS/release"
+r=$(resp ru)
+[ "$r" = '{"id":"ru","type":"response","command":"bogus","success":false,"error":"Unknown command: bogus"}' ] || fail "registry: unknown: $r"
+grep -q '"type":"agent_end"' "$EV" || fail "registry: the request did not end"
+finish
+[ "$rc" = 0 ] || fail "registry: exit $rc: $(cat "$T/err$n")"
+printf 'PASS: component commands answer while a request runs; an unknown command errors as before\n'
+
 # A crash mid-prompt: the journal recovers as any pic run's; a new RPC
 # process continues the conversation once the request is finished.
 serve "sse:$S/bash_hold.sse" "sse:$S/text.sse"

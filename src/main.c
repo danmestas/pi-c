@@ -19,6 +19,7 @@
 #include "help.h"
 #include "hooks.h"
 #include "inbox.h"
+#include "listings.h"
 #include "input.h"
 #include "net.h"
 #include "oauth.h"
@@ -2201,8 +2202,8 @@ static int tool_option(const char *a) {
     return strcmp(a, "--tools") == 0 || strcmp(a, "-t") == 0 ? 1 : strcmp(a, "--exclude-tools") == 0 || strcmp(a, "-xt") == 0 ? 2 : 0;
 }
 
-/* The RPC commands components answer. */
-static const pic_rpc_command *const rpc_commands[] = {&pic_rewind_rpc};
+/* The RPC command registry: the commands components answer. */
+static const pic_rpc_command *const rpc_commands[] = {&pic_rewind_rpc, &pic_models_rpc, &pic_commands_rpc};
 
 int main(int argc, char **argv) {
     const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL, *theme = NULL;
