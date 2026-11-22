@@ -104,7 +104,11 @@ grep -ohE '"--?[a-z][a-z0-9-]*"' src/main.c src/procs.c | tr -d '"' | LC_ALL=C s
     grep -ohE 'strcmp\(line, "/[a-z-]+"' src/tui/app.c | sed -E 's/.*"(\/[a-z-]+)"/\1/'
     grep -qF 'strncmp(line, "/skill:"' src/tui/app.c && echo '/skill:NAME'
 } | LC_ALL=C sort -u > "$T/slash"
-grep -ohE 'strcmp\(type, "[a-z_]+"' src/rpc.c | sed -E 's/.*"([a-z_]+)"/\1/' | LC_ALL=C sort -u > "$T/rpc"
+{
+    grep -ohE 'strcmp\(type, "[a-z_]+"' src/rpc.c | sed -E 's/.*"([a-z_]+)"/\1/'
+    # The components' commands (rpc.h's pic_rpc_command).
+    grep -rhoE 'pic_rpc_command [a-z_]+ = \{"[a-z_]+"' src | sed -E 's/.*\{"([a-z_]+)"/\1/'
+} | LC_ALL=C sort -u > "$T/rpc"
 {
     grep -hoE '\\"type\\":\\"[a-z_]+' src/events.c src/rpc.c | sed 's/.*\\"//'
     grep -rhoE "json_object\('type', ?'[a-z_]+_(update|returned)'" src | sed -E "s/.*'([a-z_]+)'$/\1/"

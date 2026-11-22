@@ -230,3 +230,152 @@ grep -q 'AAAA' "$T/log/5.req" && fail "trim long: the long task's message was ke
     fail "trim long: a call and its result were parted"
 "$PIC" --db "$DB" check > /dev/null || fail "trim long: integrity"
 printf 'PASS: inside one long task, a lapse trim cuts at a reply, never between a call and its result\n'
+
+# ---- the kept size in real tokens ------------------------------------------
+# The trim measures what it keeps with chars/4 scaled by the conversation's
+# calibration: the provider's reported input on the last reply against
+# chars/4 of that request, recorded in the answer. Twelve messages of 2000
+# tokens by chars/4: uncalibrated (the fake server reports 25 tokens, so the
+# ratio is clamped to 1) the newest ten are kept; at 1.5, the newest seven.
+# A resume through pic ask then runs SessionStart with source resume, and
+# with source compact after the trim.
+msg() { printf '%08000d' 0 | tr 0 "$1"; }
+kill "$spid" 2>/dev/null || :
+spid=
+tserve() { # tserve SPEC...: a fresh fake server, its requests in $T/log
+    [ -n "$spid" ] && kill "$spid" 2>/dev/null || :
+    rm -rf "$T/log" "$T/port"
+    mkdir "$T/log"
+    "$SERVER" "$T/port" "$T/log" 120 "$@" &
+    spid=$!
+    i=0
+    while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server did not start"; sleep 0.05; done
+    URL="http://127.0.0.1:$(cat "$T/port")/v1/messages"
+}
+# usage_ratio DB R: the last reply's reported input set to R times chars/4 of its request.
+usage_ratio() {
+    sqlite3 "$1" "UPDATE pic_generation SET usage = json_object('input_tokens', CAST($2 * (SELECT
+        coalesce(sum((length(body) + 3) / 4), 0) + 4 * (SELECT count(*) FROM pic_entry WHERE kind IN ('assistant','answer')
+        AND seq < (SELECT max(seq) FROM pic_entry WHERE kind IN ('assistant','answer')))
+        FROM pic_entry WHERE kind IN ('user','tool_result','instructions')
+        AND seq < (SELECT max(seq) FROM pic_entry WHERE kind IN ('assistant','answer'))) AS INTEGER), 'output_tokens', 1)
+        WHERE id = (SELECT max(id) FROM pic_generation WHERE purpose = 'reply' AND state = 'done')"
+}
+first_kept() {
+    sqlite3 "$1" "SELECT e.kind || ':' || substr(e.body, 1, 1) FROM pic_entry e WHERE e.seq =
+        (SELECT first_kept_seq FROM pic_entry WHERE kind = 'compaction' ORDER BY seq DESC LIMIT 1)"
+}
+calibration() {
+    sqlite3 "$1" "SELECT json_extract(context, '\$.calibration') FROM pic_hook_run WHERE event = 'PreRequest'
+        AND reason = 'lapse' ORDER BY id DESC LIMIT 1"
+}
+tserve "$text"
+for ratio in 1 1.5; do
+    DB="$T/cal-$ratio.sqlite"
+    for l in A B C D E F G H I J K L; do
+        if [ "$l" = A ]; then
+            "$PIC" --db "$DB" --workspace "$WS" submit "c$l" "$(msg "$l")" > /dev/null
+        else
+            "$PIC" --db "$DB" --workspace "$WS" submit "c$l" "$(msg "$l")" --session "$cs" > /dev/null
+        fi
+        trun
+        cs=$("$PIC" --db "$DB" sessions | awk 'NR == 1 {print $1}')
+    done
+    [ "$ratio" = 1 ] || usage_ratio "$DB" "$ratio"
+    sqlite3 "$DB" "UPDATE pic_entry SET created_ms = created_ms - 400000"
+    if [ "$ratio" = 1 ]; then
+        "$PIC" --db "$DB" --workspace "$WS" submit cz 'go on' --session "$cs" > /dev/null
+        trun
+    else
+        printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m"}]}}}' \
+            "$(cat "$T/port")" > "$T/models.json"
+        printf '{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "sh %s/ss.sh %s"}]}]}}\n' "$T" "$T" > "$HOME/.pic/hooks.json"
+        rm -f "$T/ss.log"
+        PIC_LAPSE_HOLDOUT=0 PIC_MODELS_FILE="$T/models.json" PIC_MODEL_CATALOG=offline "$PIC" --db "$DB" --workspace "$WS" \
+            --model fake/m --lapse-floor 0 ask --session "$cs" 'go on' > /dev/null 2>> "$T/stderr" || fail "calibration: ask: $(tail -2 "$T/stderr")"
+        rm -f "$HOME/.pic/hooks.json"
+    fi
+done
+sources=$(sed -n 's/.*"source":"\([a-z]*\)".*/\1/p' "$T/ss.log" | tr '\n' ' ')
+[ "$sources" = 'resume compact ' ] || fail "resume through ask: SessionStart sources: $sources"
+last=$(ls "$T/log" | grep '\.req$' | sort -n | tail -1)
+grep -q 'were dropped to keep the context small.*SessionStart hook additional context: brief-after-compact' "$T/log/$last" ||
+    fail "resume through ask: the compact brief did not follow the trim"
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_hook_run h JOIN pic_entry e ON e.seq = h.ref AND e.kind = 'compaction'
+    WHERE h.event = 'SessionStart' AND h.command IS NOT NULL")" = 1 ] || fail "resume through ask: SessionStart(compact) not tied to the trim"
+c=$(calibration "$T/cal-1.sqlite")
+[ "$c" = 1 ] || [ "$c" = 1.0 ] || fail "calibration: with too little reported, $c"
+[ "$(first_kept "$T/cal-1.sqlite")" = user:C ] || fail "calibration 1: kept from $(first_kept "$T/cal-1.sqlite")"
+c=$(calibration "$T/cal-1.5.sqlite")
+[ "$(sqlite3 "$T/cal-1.5.sqlite" "SELECT $c BETWEEN 1.45 AND 1.55")" = 1 ] || fail "calibration 1.5: recorded $c"
+[ "$(first_kept "$T/cal-1.5.sqlite")" = user:F ] || fail "calibration 1.5: kept from $(first_kept "$T/cal-1.5.sqlite")"
+"$PIC" --db "$T/cal-1.5.sqlite" check > /dev/null || fail "calibration: integrity"
+printf 'PASS: the trim keeps keepRecentTokens in real tokens, calibrated by the last reply'"'"'s reported input\n'
+
+# The long-task fallback (back only to the nearest reply when the turn's
+# start is more than twice the keep back) is measured the same way: a
+# 12000-token message and two reads of about 12000 each (after a first
+# exchange, so there is something older to drop) keep the message
+# uncalibrated, and drop it at 1.5.
+printf '%048000d' 0 | tr 0 M > "$T/long.txt"
+for ratio in 1 1.5; do
+    tserve "$text" "sse:$T/read.sse" "sse:$T/read.sse" "$text"
+    DB="$T/calong-$ratio.sqlite"
+    "$PIC" --db "$DB" --workspace "$WS" submit m0 'hello' > /dev/null
+    trun
+    cs=$("$PIC" --db "$DB" sessions | awk 'NR == 1 {print $1}')
+    "$PIC" --db "$DB" --workspace "$WS" submit m1 "$(cat "$T/long.txt")" --session "$cs" > /dev/null
+    trun
+    [ "$ratio" = 1 ] || usage_ratio "$DB" "$ratio"
+    sqlite3 "$DB" "UPDATE pic_entry SET created_ms = created_ms - 400000"
+    "$PIC" --db "$DB" --workspace "$WS" submit m2 'go on' --session "$cs" > /dev/null
+    trun
+done
+[ "$(first_kept "$T/calong-1.sqlite")" = user:M ] || fail "calibrated fallback 1: kept from $(first_kept "$T/calong-1.sqlite")"
+case "$(first_kept "$T/calong-1.5.sqlite")" in assistant:*) ;; *) fail "calibrated fallback 1.5: kept from $(first_kept "$T/calong-1.5.sqlite")" ;; esac
+printf 'PASS: the long-task fallback is measured in calibrated tokens too\n'
+
+# ---- a lapse only at the start of a submission ------------------------------
+# With a one-second cache lifetime a two-second tool call inside a
+# submission is no lapse; the next submission, after idling, is one. A
+# holdout draw on a later lapse still holds it out, uncompacted.
+sed -e 's/"name":"write"/"name":"bash"/' \
+    -e 's/"partial_json":"{\\"path\\": \\"notes.txt\\", "/"partial_json":"{\\"command\\": \\"sleep 2\\"}"/' \
+    -e 's/"partial_json":"\\"content\\": \\"hi\\"}"/"partial_json":""/' "$STREAMS/tool_use.sse" > "$T/sleep.sse"
+grep -q 'sleep 2' "$T/sleep.sse" || fail "lapse turns: fixture"
+tserve "$text" "sse:$T/sleep.sse" "$text"
+DB="$T/turns.sqlite"
+lrun() {
+    "$PIC" --db "$DB" --workspace "$WS" --lapse on --lapse-seconds 1 --lapse-floor 0 run --model anthropic/m --api-url "$URL" \
+        2>> "$T/stderr" || fail "lapse run: $(tail -2 "$T/stderr")"
+}
+"$PIC" --db "$DB" --workspace "$WS" submit u1 "$(big A)" > /dev/null
+PIC_LAPSE_HOLDOUT=0 lrun
+ls_=$("$PIC" --db "$DB" sessions | awk 'NR == 1 {print $1}')
+sqlite3 "$DB" "UPDATE pic_entry SET created_ms = created_ms - 400000"
+"$PIC" --db "$DB" --workspace "$WS" submit u2 'run it' --session "$ls_" > /dev/null
+PIC_LAPSE_HOLDOUT=0 lrun
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_generation WHERE submission_id = 2 AND purpose = 'reply' AND state = 'done'")" = 2 ] ||
+    fail "lapse turns: the tool turn did not run: $("$PIC" --db "$DB" dump | grep '^generation')"
+sqlite3 "$DB" "UPDATE pic_entry SET created_ms = created_ms - 400000"
+"$PIC" --db "$DB" --workspace "$WS" submit u3 'again' --session "$ls_" > /dev/null
+PIC_LAPSE_HOLDOUT=0 lrun
+lapses=$(sqlite3 "$DB" "SELECT group_concat(submission_id || ':' || ref, ',') FROM (SELECT submission_id, ref FROM pic_hook_run
+    WHERE event = 'PreRequest' AND reason = 'lapse' ORDER BY id)")
+[ "$lapses" = 2:0,3:0 ] || fail "lapse turns: lapses at $lapses (submission:turn)"
+[ "$(sqlite3 "$DB" "SELECT json_extract(context, '\$.arm') FROM pic_hook_run WHERE event = 'PreRequest' AND submission_id = 3")" = compact ] ||
+    fail "lapse turns: the next submission's arm"
+printf 'PASS: a lapse is answered only before the first request of a submission, never on a tool turn\n'
+
+tserve "$text"
+compactions=$(sqlite3 "$DB" "SELECT count(*) FROM pic_entry WHERE kind = 'compaction'")
+sqlite3 "$DB" "UPDATE pic_entry SET created_ms = created_ms - 400000"
+"$PIC" --db "$DB" --workspace "$WS" submit u4 'once more' --session "$ls_" > /dev/null
+PIC_LAPSE_HOLDOUT=1 lrun
+a=$(sqlite3 "$DB" "SELECT json_extract(context, '\$.arm') || ',' || coalesce(json_extract(context, '\$.compact'), '-')
+    FROM pic_hook_run WHERE event = 'PreRequest' AND submission_id = 4")
+[ "$a" = holdout,- ] || fail "holdout: the answer $a"
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_entry WHERE kind = 'compaction'")" = "$compactions" ] || fail "holdout: compacted"
+grep -q 'AAAA' "$T/log/1.req" || fail "holdout: the oldest message was not sent"
+"$PIC" --db "$DB" check > /dev/null || fail "lapse turns: integrity"
+printf 'PASS: a held-out lapse is still held out, uncompacted\n'

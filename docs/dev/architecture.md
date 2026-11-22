@@ -25,8 +25,9 @@ cannot touch a run.
 
 - Lapse compaction: `pic_generation.reason` (`lapse`), `idle_seconds` and `context_tokens`. Every cold
   cache with lapse compaction on is the context policy's PreRequest answer, a `pic_hook_run` row
-  (reason `lapse`, `ref` the turn) whose context carries its arm (`compact`, `holdout` or `small`,
-  under the floor) and mode (`trim` or `summary`). The first answer for a turn stands. `pic usage
+  (reason `lapse`, `ref` the turn, always 0: a lapse is only answered before a submission's first
+  request) whose context carries its arm (`compact`, `holdout` or `small`, under the floor), mode
+  (`trim` or `summary`) and calibration. The first answer for a turn stands. `pic usage
   --lapse` sums each answer's window: the done requests from it to the next in the session, by mode.
   Journals from before the seam keep their `pic_lapse` rows, read as summary mode.
 - Imported usage (`pic import --claude`): the `usage` of the reply's `pic_generation` row, as a

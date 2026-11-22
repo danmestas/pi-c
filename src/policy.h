@@ -30,16 +30,20 @@ typedef struct pic_context_policy {
     const char *name; /* the answering run's command in the journal */
     /* PreRequest for SUBMISSION's TURN. FACTS is a JSON object of what core
      * knows: model, contextWindow, cacheSeconds, idleSeconds (since the
-     * conversation's last reply; null before one). An answer to compact sets
+     * conversation's last reply; null before one), firstRequest (true before
+     * the submission's first reply request, false on its tool-result and
+     * later turns). An answer to compact sets
      * a->context to a JSON object with "compact" (the mode) and a->reason;
      * an answer with no "compact" is kept as the component's record and does
      * nothing; nothing at all (every field NULL) is not journaled. 0, or -1. */
     int (*answer)(sqlite3 *db, int64_t submission, int64_t turn, const char *facts, pic_hook_answer *a);
     /* The plan to compact SUBMISSION's context in MODE ("summary", "trim")
-     * for MODEL, with INSTRUCTIONS (NULL: none) for a summary. 0 with a plan,
-     * 1 when there is nothing to compact, -1 on error. */
-    int (*plan)(sqlite3 *db, int64_t submission, const char *model, const char *mode, const char *instructions,
-                pic_compact_plan *p);
+     * for MODEL, with ANSWER (the journaled answer's context that named the
+     * mode; NULL when none did, as for pic compact) and INSTRUCTIONS (NULL:
+     * none) for a summary. 0 with a plan, 1 when there is nothing to
+     * compact, -1 on error. */
+    int (*plan)(sqlite3 *db, int64_t submission, const char *model, const char *mode, const char *answer,
+                const char *instructions, pic_compact_plan *p);
     /* The plan for a branch summary made when /tree leaves the conversation
      * ending at FROM for entry AT, for a model with WINDOW tokens (0: not
      * known). 0 with a plan (with no prompt when nothing fit), 1 when FROM's

@@ -57,11 +57,17 @@ int pic_context_tokens(sqlite3 *db, int64_t submission, long *tokens);
 /* The summary-free plan (lapseMode trim): at least KEEP_RECENT_TOKENS of the
  * newest context kept from the start of its turn (from the nearest reply
  * instead when that would keep twice as much; never from a tool result),
- * everything older dropped with no request. BODY says so and lists the files
- * read and modified, as a summary does; DETAILS carries the lists on. 0 with
- * a plan; 1 when everything fits; -1 on error. */
-int pic_compaction_trim(sqlite3 *db, int64_t submission, long keep_recent_tokens, sqlite3_int64 *first_kept,
+ * everything older dropped with no request. Both are real tokens: chars/4
+ * times RATIO, the conversation's calibration. BODY says so and lists the
+ * files read and modified, as a summary does; DETAILS carries the lists on.
+ * 0 with a plan; 1 when everything fits; -1 on error. */
+int pic_compaction_trim(sqlite3 *db, int64_t submission, long keep_recent_tokens, double ratio, sqlite3_int64 *first_kept,
                         sqlite3_int64 *tokens_before, char **body, char **details);
+/* The bounds of a calibration (real tokens per chars/4 token). chars/4
+ * undercounts code and JSON; it is never taken to overcount, so a trim never
+ * keeps more than chars/4 says. */
+#define PIC_CALIBRATION_MIN 1.0
+#define PIC_CALIBRATION_MAX 3.0
 
 /* The context-policy component (policy.h): PreRequest's answer, Pi's
  * threshold as a summary, then lapse compaction. Every cold cache (idle past

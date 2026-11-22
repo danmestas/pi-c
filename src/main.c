@@ -24,6 +24,7 @@
 #include "pic.h"
 #include "procs.h"
 #include "prompts.h"
+#include "rewind.h"
 #include "rpc.h"
 #include "skills.h"
 #include "platform.h"
@@ -1117,6 +1118,51 @@ static int rpc_level(const char *model, char *out, size_t cap, char *err, size_t
 
 /* ask [-c | --session ID] [--image PATH]... TEXT: each image read through
  * the input reader and sniffed as Pi's read does. 2 for a usage error. */
+/* pic rewind [ID] --to ENTRY [--files | --conversation] [--force-partial] [--json],
+ * pic rewind [ID] --undo [--force-partial] [--json], pic rewind [ID] --list.
+ * 0; 3 when files were refused and nothing was done; 2 for a usage error; -1. */
+static int rewind_command(pic_store *s, const char *workspace, int argc, char **argv) {
+    const char *session = "latest";
+    char real[PATH_MAX];
+    long long to = 0;
+    int mode = PIC_REWIND_BOTH, force = 0, json = 0, list = 0, undo = 0, rc;
+    pic_rewind_report r;
+    for (int j = 0; j < argc; j++) {
+        if (strcmp(argv[j], "--to") == 0 && j + 1 < argc) {
+            to = strtoll(argv[++j], NULL, 10);
+        } else if (strcmp(argv[j], "--files") == 0 && mode == PIC_REWIND_BOTH) {
+            mode = PIC_REWIND_FILES;
+        } else if (strcmp(argv[j], "--conversation") == 0 && mode == PIC_REWIND_BOTH) {
+            mode = PIC_REWIND_CONVERSATION;
+        } else if (strcmp(argv[j], "--force-partial") == 0) {
+            force = 1;
+        } else if (strcmp(argv[j], "--json") == 0) {
+            json = 1;
+        } else if (strcmp(argv[j], "--list") == 0) {
+            list = 1;
+        } else if (strcmp(argv[j], "--undo") == 0) {
+            undo = 1;
+        } else if (j == 0 && argv[j][0] != '-') {
+            session = argv[j];
+        } else {
+            return 2;
+        }
+    }
+    if (list + undo + (to > 0) != 1 || (undo && mode != PIC_REWIND_BOTH)) {
+        return 2;
+    }
+    if (list) {
+        return pic_rewind_points(s, session, stdout);
+    }
+    rc = undo ? pic_rewind_undo(s, session, force, &r) : pic_rewind(s, session, to, mode, force, &r);
+    if (rc == 0) {
+        pic_rewind_print(&r, realpath(workspace, real) ? real : workspace, json, stdout);
+        rc = r.applied ? 0 : 3;
+    }
+    pic_rewind_report_free(&r);
+    return rc;
+}
+
 static int ask_command(pic_store *s, const char *workspace, const char *model, int exec_seconds, int argc, char **argv) {
     const char *session = NULL;
     pic_image *images = NULL;
@@ -1757,6 +1803,9 @@ static int tool_option(const char *a) {
     return strcmp(a, "--tools") == 0 || strcmp(a, "-t") == 0 ? 1 : strcmp(a, "--exclude-tools") == 0 || strcmp(a, "-xt") == 0 ? 2 : 0;
 }
 
+/* The RPC commands components answer. */
+static const pic_rpc_command *const rpc_commands[] = {&pic_rewind_rpc};
+
 int main(int argc, char **argv) {
     const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL, *theme = NULL;
     char cwd[PATH_MAX], db_path[PATH_MAX], claude_cwd[PATH_MAX];
@@ -2149,6 +2198,8 @@ int main(int argc, char **argv) {
         h.level = rpc_level;
         h.expand = expand_template;
         h.end = end_conversations;
+        h.commands = rpc_commands;
+        h.ncommands = sizeof rpc_commands / sizeof rpc_commands[0];
         rc = pic_rpc_main(&h, model, rpc_session);
         pic_hooks_free(hooks);
         return rc;
@@ -2433,6 +2484,12 @@ int main(int argc, char **argv) {
         rc = pic_fork(&s, argv[i + 1], argc - i == 4 ? strtoll(argv[i + 3], NULL, 10) : 0, made, sizeof made);
         if (rc == 0) {
             puts(made);
+        }
+    } else if (strcmp(argv[i], "rewind") == 0) {
+        rc = rewind_command(&s, workspace, argc - i - 1, argv + i + 1);
+        if (rc == 2 || rc == 3) {
+            pic_close(&s);
+            return rc == 2 ? usage() : 3;
         }
     } else if (strcmp(argv[i], "bash") == 0) {
         int status = 0;
