@@ -511,8 +511,9 @@ void pic_rewind_print(const pic_rewind_report *r, const char *workspace, int jso
 
 /* {"type":"rewind","entryId":"N","mode":"both"|"conversation"|"files",
  * "forcePartial":true}, or {"type":"rewind","undo":true}. */
-static int rw_answer(pic_store *s, const char *session, const char *line, char **data, int *switched, char *next,
-                     size_t cap) {
+static int rw_answer(pic_rpc_call *c) {
+    pic_store *s = c->s;
+    const char *session = c->session, *line = c->line;
     sqlite3_stmt *q = NULL;
     sqlite3_int64 entry = 0;
     char mode_name[16] = "both";
@@ -547,15 +548,16 @@ static int rw_answer(pic_store *s, const char *session, const char *line, char *
     rc = undo ? pic_rewind_undo(s, session, force, &r) : pic_rewind(s, session, entry, mode, force, &r);
     if (rc == 0) {
         char *j = rw_json(&r, NULL);
-        *data = j ? strdup(j) : NULL;
+        c->data = j ? strdup(j) : NULL;
         sqlite3_free(j);
         if (r.switched) {
-            *switched = 1;
-            (void)snprintf(next, cap, "%s", r.conversation);
+            c->switched = 1;
+            (void)snprintf(c->next, sizeof c->next, "%s", r.conversation);
         }
     }
     pic_rewind_report_free(&r);
     return rc;
 }
 
-const pic_rpc_command pic_rewind_rpc = {"rewind", rw_answer};
+const pic_rpc_command pic_rewind_rpc = {"rewind", "go back to an earlier user message: the conversation, the files or both",
+                                        0, rw_answer};

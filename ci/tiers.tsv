@@ -1,8 +1,8 @@
 # Tier of every file under src/ (.c, .h and committed .inc; generated .inc files excluded).
 # Read docs/design/keel.md. Edit here, then: sh test/pic/tiers.sh --table  (paste into docs/dev/tiers.md).
 # Columns are tab-separated. tier: core | bundled | client | root | data. clock: durability | os | vendor | pi | taste.
-# allowance: 29
-# stubs: 29
+# allowance: 25
+# stubs: 20
 path	tier	seam	clock	reason
 src/anthropic.c	bundled	provider	vendor	Anthropic request shape and stream decoding; pure over a provider interface
 src/anthropic.h	bundled	provider	vendor	Anthropic adapter interface
@@ -45,6 +45,8 @@ src/input.c	core	-	os	input and path helpers over the OS seam
 src/input.h	core	-	os	input helpers interface
 src/keyhealth.c	bundled	credential	vendor	what a provider's refusal means for a key (vendor wording as data rows), and the words and swap choices for a key's state
 src/keyhealth.h	bundled	credential	vendor	key health interface; the root registers its classifier
+src/listings.c	bundled	rpc-command	pi	get_available_models and get_commands: the catalog, the models file, templates and skills in Pi's shapes
+src/listings.h	bundled	rpc-command	pi	listings interface
 src/loop.c	core	-	durability	admission, effects, recovery, generations; runs the compaction it is told to; still holds pricing and error wording
 src/main.c	root	-	durability	composition root: the one place allowed to name everything
 src/model_catalog.inc	data	-	vendor	dated snapshot of the model catalog
@@ -78,8 +80,8 @@ src/provider_responses.c	bundled	provider	vendor	binds the responses adapter to 
 src/prune.c	core	-	durability	retention of stored images and entries
 src/rewind.c	bundled	rpc-command	taste	rewind: which files go back to what, refusals, the conversation fork; over the file history
 src/rewind.h	bundled	rpc-command	taste	rewind interface
-src/rpc.c	core	-	pi	the RPC server; still answers model, skill and template commands directly
-src/rpc.h	core	-	pi	RPC server interface
+src/rpc.c	core	-	pi	the RPC server; dispatches components' commands through its registry
+src/rpc.h	core	-	pi	RPC server interface and the RPC command registry
 src/search.c	bundled	-	pi	the grep, find and ls tools
 src/skills.c	bundled	-	pi	skill discovery and expansion
 src/skills.h	bundled	-	pi	skill interface

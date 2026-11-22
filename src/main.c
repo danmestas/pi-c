@@ -20,6 +20,7 @@
 #include "help.h"
 #include "hooks.h"
 #include "inbox.h"
+#include "listings.h"
 #include "input.h"
 #include "net.h"
 #include "oauth.h"
@@ -871,8 +872,12 @@ static int import_command(int argc, char **argv) {
     char err[256], row[PIC_CRED_NAME_CAP];
     import_find f = {NULL, "", 0};
     pic_model m;
+    int force = 0;
+    size_t en;
     for (int k = 0; k < argc; k++) {
-        if (strcmp(argv[k], "--as") == 0 && k + 1 < argc) {
+        if (strcmp(argv[k], "--force") == 0) {
+            force = 1;
+        } else if (strcmp(argv[k], "--as") == 0 && k + 1 < argc) {
             if ((as = as_label(argv[++k])) && !*as) {
                 return 2;
             }
@@ -886,7 +891,7 @@ static int import_command(int argc, char **argv) {
         }
     }
     if (!var) {
-        fputs("usage: pic auth import VAR [PROVIDER] [--as LABEL]\n", stderr);
+        fputs("usage: pic auth import VAR [PROVIDER] [--as LABEL] [--force]\n", stderr);
         return 2;
     }
     if (!provider) {
@@ -900,6 +905,13 @@ static int import_command(int argc, char **argv) {
     }
     if (known_provider(provider, &m) != 0) {
         return 1;
+    }
+    /* A variable that is not the provider's own (or a variant: ANTHROPIC_API_KEY_2) is likely a mistake (PATH, a token for something else). */
+    en = strlen(m.key_env);
+    if (!force && (!en || strncmp(var, m.key_env, en) != 0 || (var[en] != '\0' && var[en] != '_'))) {
+        fprintf(stderr, "pic: %s is not the variable %s reads (%s): add --force to seal it anyway\n", var, provider,
+                en ? m.key_env : "none");
+        return 2;
     }
     value = getenv(var);
     if (!value || !*value) {
@@ -2413,7 +2425,6 @@ static int tool_option(const char *a) {
     return strcmp(a, "--tools") == 0 || strcmp(a, "-t") == 0 ? 1 : strcmp(a, "--exclude-tools") == 0 || strcmp(a, "-xt") == 0 ? 2 : 0;
 }
 
-/* The RPC commands components answer. */
 /* ---- RPC: the keys (pic additions; Pi has one credential per provider) ---- */
 
 static void rpc_keys_str(sqlite3_str *out, const char *v) {
@@ -2486,54 +2497,62 @@ static int rpc_key_provider(void *ctx, const char *provider) {
 }
 
 /* get_credentials [provider]: every key of every provider (or one), with what pic knows of it; never a value. */
-static int rpc_get_credentials(pic_store *s, const char *session, const char *line, char **data, int *switched, char *next,
-                               size_t cap) {
-    char *only = pic_json_body(s->db, "SELECT json_extract(?1, '$.provider')", 1, line);
+static int rpc_get_credentials(pic_rpc_call *c) {
+    sqlite3 *udb = pic_userdb(c->err, sizeof c->err);
+    char *only = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.provider')", 1, c->line) : NULL;
     rpc_keys k = {sqlite3_str_new(NULL), NULL, 0, (long long)(pic_platform_get()->wall_ns() / 1000000)};
     char *json;
-    (void)session;
-    (void)switched;
-    (void)next;
-    (void)cap;
+    if (!udb) {
+        sqlite3_free(sqlite3_str_finish(k.out));
+        return -1;
+    }
     k.only = only;
     sqlite3_str_appendall(k.out, "{\"credentials\":[");
     (void)pic_providers_each(rpc_key_provider, &k);
     sqlite3_str_appendall(k.out, "]}");
     json = sqlite3_str_finish(k.out);
-    *data = json ? pic_strdup(json) : NULL;
+    c->data = json ? pic_strdup(json) : NULL;
     sqlite3_free(json);
     free(only);
     return 0;
 }
 
-/* set_credential provider label: requests to provider use its key label from the next one. */
-static int rpc_set_credential(pic_store *s, const char *session, const char *line, char **data, int *switched, char *next,
-                              size_t cap) {
-    char *provider = pic_json_body(s->db, "SELECT json_extract(?1, '$.provider')", 1, line), *label = pic_json_body(s->db, "SELECT json_extract(?1, '$.label')", 1, line);
+/* set_credential provider label: this RPC process's requests to provider use its key label from the next one; the saved choice (pic auth use) is left alone. */
+static int rpc_set_credential(pic_rpc_call *c) {
+    sqlite3 *udb = pic_userdb(c->err, sizeof c->err);
+    char *provider = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.provider')", 1, c->line) : NULL;
+    char *label = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.label')", 1, c->line) : NULL;
     pic_model m;
     char name[128];
     int rc = -1;
-    (void)session;
-    (void)switched;
-    (void)next;
-    (void)cap;
-    *data = NULL;
+    c->data = NULL;
     (void)snprintf(name, sizeof name, "%s/x", provider ? provider : "");
     if (!provider || !label) {
-        (void)snprintf(s->err, sizeof s->err, "set_credential needs provider and label");
-    } else if (pic_model_resolve(name, &m, s->err, sizeof s->err) != 0 || strcmp(m.provider, provider) != 0) {
-        (void)snprintf(s->err, sizeof s->err, "unknown provider %s", provider);
+        (void)snprintf(c->err, sizeof c->err, "set_credential needs provider and label");
+    } else if (pic_model_resolve(name, &m, c->err, sizeof c->err) != 0 || strcmp(m.provider, provider) != 0) {
+        (void)snprintf(c->err, sizeof c->err, "unknown provider %s", provider);
     } else {
-        rc = pic_cred_use(provider, label, m.key_env, m.key_literal, s->err, sizeof s->err);
+        if (pic_cred_has(provider, label, m.key_env, m.key_literal)) {
+            pic_cred_override(provider, label); /* this process's requests only; pic auth use saves a choice */
+            rc = 0;
+        } else {
+            (void)snprintf(c->err, sizeof c->err, "%s has no key named \"%.40s\": pic auth status lists its keys", provider,
+                           label);
+        }
     }
     free(provider);
     free(label);
     return rc;
 }
 
-static const pic_rpc_command main_get_credentials = {"get_credentials", rpc_get_credentials};
-static const pic_rpc_command main_set_credential = {"set_credential", rpc_set_credential};
-static const pic_rpc_command *const rpc_commands[] = {&pic_rewind_rpc, &main_get_credentials, &main_set_credential};
+static const pic_rpc_command main_get_credentials = {"get_credentials", "every provider's keys with what pic knows of each",
+                                                     PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_get_credentials};
+static const pic_rpc_command main_set_credential = {"set_credential", "the key this process's requests to a provider use",
+                                                    PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_set_credential};
+
+/* The RPC command registry: the commands components answer. */
+static const pic_rpc_command *const rpc_commands[] = {&pic_rewind_rpc, &pic_models_rpc, &pic_commands_rpc, &main_get_credentials,
+                                                      &main_set_credential};
 
 int main(int argc, char **argv) {
     const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL, *theme = NULL;
@@ -2821,10 +2840,18 @@ int main(int argc, char **argv) {
         initial_model(saved, sizeof saved);
         model = saved;
     }
-    if (key_opt) { /* --key: the model's provider uses that key for this run */
-        char prov[64];
-        (void)snprintf(prov, sizeof prov, "%.*s", (int)strcspn(model, "/"), model);
-        pic_cred_override(prov, key_opt);
+    if (key_opt) { /* --key: the provider the model resolves to uses that key for this run, or nothing runs */
+        pic_model km;
+        char why[256];
+        if (pic_model_resolve(model, &km, why, sizeof why) != 0) {
+            fprintf(stderr, "pic: --key: %s\n", why);
+            return 2;
+        }
+        if (!pic_cred_has(km.provider, key_opt, km.key_env, km.key_literal)) {
+            fprintf(stderr, "pic: no key \"%s\" for %s (pic auth status lists its keys)\n", key_opt, km.provider);
+            return 2;
+        }
+        pic_cred_override(km.provider, key_opt);
     }
     if (i < argc && strcmp(argv[i], "ps") == 0) { /* picu_proc in ~/.pic/pic.sqlite */
         return pic_ps_command(argc - i - 1, argv + i + 1);

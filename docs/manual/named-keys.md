@@ -13,6 +13,9 @@ pic auth logout anthropic:spare                  # remove one key
 pic auth status                                  # every key, the active one marked *
 ```
 
+`--key` names a key of the provider the model belongs to (a bare `claude-` model id is
+Anthropic's); a key that provider does not have is an error, never a quiet fall back to another.
+
 The key `pic login` has always stored is the provider's own, named `default`. `env` is the
 provider's environment variable and `file` the key written in `models.json`, so either can be
 chosen by name too. With nothing chosen, a request uses the provider's own key, else its oldest
@@ -70,5 +73,12 @@ A choice applies from the next reply request, never to one already sent. Print m
 never ask: the request fails with the same plain sentence, such as
 `The key "default" for anthropic is out of credit (HTTP 402: ...)`.
 
-RPC clients can list and choose keys with `get_credentials` and `set_credential`
-([RPC commands](../reference/rpc-commands.md)).
+A choice in `/key` or at the prompt also replaces what `--key` chose for that provider when the
+terminal interface was started.
+
+RPC clients can list keys with `get_credentials` and choose one for their own process with
+`set_credential` ([RPC commands](../reference/rpc-commands.md)).
+
+A provider's error that quotes a key, whole or in part (its first eight or last four characters), is
+shown and kept with that part replaced by `[key]`. Provider names may not contain `:`, which
+separates a provider from a key's name.

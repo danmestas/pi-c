@@ -61,7 +61,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 47 |
-| bundled | 41 |
+| bundled | 43 |
 | client | 36 |
 | root | 1 |
 | data | 6 |
@@ -109,6 +109,8 @@ Generated; do not edit between the markers.
 | `src/input.h` | core | - | os | input helpers interface |
 | `src/keyhealth.c` | bundled | credential | vendor | what a provider's refusal means for a key (vendor wording as data rows), and the words and swap choices for a key's state |
 | `src/keyhealth.h` | bundled | credential | vendor | key health interface; the root registers its classifier |
+| `src/listings.c` | bundled | rpc-command | pi | get_available_models and get_commands: the catalog, the models file, templates and skills in Pi's shapes |
+| `src/listings.h` | bundled | rpc-command | pi | listings interface |
 | `src/loop.c` | core | - | durability | admission, effects, recovery, generations; runs the compaction it is told to; still holds pricing and error wording |
 | `src/main.c` | root | - | durability | composition root: the one place allowed to name everything |
 | `src/model_catalog.inc` | data | - | vendor | dated snapshot of the model catalog |
@@ -142,8 +144,8 @@ Generated; do not edit between the markers.
 | `src/prune.c` | core | - | durability | retention of stored images and entries |
 | `src/rewind.c` | bundled | rpc-command | taste | rewind: which files go back to what, refusals, the conversation fork; over the file history |
 | `src/rewind.h` | bundled | rpc-command | taste | rewind interface |
-| `src/rpc.c` | core | - | pi | the RPC server; still answers model, skill and template commands directly |
-| `src/rpc.h` | core | - | pi | RPC server interface |
+| `src/rpc.c` | core | - | pi | the RPC server; dispatches components' commands through its registry |
+| `src/rpc.h` | core | - | pi | RPC server interface and the RPC command registry |
 | `src/search.c` | bundled | - | pi | the grep, find and ls tools |
 | `src/skills.c` | bundled | - | pi | skill discovery and expansion |
 | `src/skills.h` | bundled | - | pi | skill interface |

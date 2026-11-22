@@ -33,6 +33,7 @@ export HOME="$T/home" PIC_MODEL_CATALOG=offline PIC_PI_EXPORT=0 PIC_MODELS_FILE=
 K1="pic-keys-one-$$-a1"
 K2="pic-keys-two-$$-b2"
 K3="pic-keys-three-$$-c3"
+K4="pic-keys-four-$$-f6"
 E1="pic-keys-env-$$-d4"
 E2="pic-keys-env-$$-e5"
 
@@ -47,8 +48,8 @@ serve() { # SPEC...: a fresh server for the next requests, its log in $T/log
     spid=$!
     i=0
     while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server did not start"; sleep 0.05; done
-    printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$FAKE_API_KEY","models":[{"id":"m","contextWindow":200000,"cost":{"input":3,"output":15}}]}}}' \
-        "$(cat "$T/port")" > "$T/models.json"
+    printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$FAKE_API_KEY","models":[{"id":"m","contextWindow":200000,"cost":{"input":3,"output":15}}]},"anthropic":{"baseUrl":"http://127.0.0.1:%s"}}}' \
+        "$(cat "$T/port")" "$(cat "$T/port")" > "$T/models.json"
 }
 pic() { # NAME ARGS...: stdout and stderr in $T/out/NAME.{out,err}
     name=$1
@@ -116,8 +117,28 @@ pic once --key default -p 'one run' || fail "once: $(cat "$T/out/once.err")"
 [ "$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT value FROM picu_setting WHERE key = 'activeKey:fake'")" = second ] ||
     fail "once: the setting changed"
 pic nokey --key nosuch -p 'x' && fail "nokey: a request ran with a key nobody stored"
-grep -q 'fake has no key named "nosuch"' "$T/out/nokey.err" || fail "nokey: $(cat "$T/out/nokey.err")"
+grep -q 'no key "nosuch" for fake' "$T/out/nokey.err" || fail "nokey: $(cat "$T/out/nokey.err")"
 printf 'PASS: --key picks a key for one run only\n'
+
+# --key names the provider the model resolves to, a bare claude- id included,
+# and a key that provider lacks is an error, never another key.
+printf '%s\n' "$K1" | "$PIC" --db "$T/j" --workspace "$T/ws" login anthropic > /dev/null 2> "$T/out/login4.err" ||
+    fail "login anthropic: $(cat "$T/out/login4.err")"
+printf '%s\n' "$K4" | "$PIC" --db "$T/j" --workspace "$T/ws" auth login anthropic --api-key --as work > /dev/null 2> "$T/out/login4.err" ||
+    fail "login anthropic: $(cat "$T/out/login4.err")"
+serve "sse:$S/text.sse"
+"$PIC" --db "$T/j" --workspace "$T/ws" --model claude-sonnet-4-5 --key work -p bare > "$T/out/bare.out" 2> "$T/out/bare.err" < /dev/null ||
+    fail "bare: $(cat "$T/out/bare.err")"
+[ "$(sent_key 1)" = "$K4" ] || fail "bare: --key was not used for a bare claude- id"
+"$PIC" --db "$T/j" --workspace "$T/ws" --model claude-sonnet-4-5 --key nosuch -p bare > /dev/null 2> "$T/out/bare2.err" < /dev/null &&
+    fail "bare2: ran with a key anthropic does not have"
+grep -q 'no key "nosuch" for anthropic' "$T/out/bare2.err" || fail "bare2: $(cat "$T/out/bare2.err")"
+[ "$(requests)" = 1 ] || fail "bare2: a request went out"
+# A provider name with ':' (the separator of a key's name) is refused where it enters.
+sed 's/"fake":{/"fa:ke":{/' "$T/models.json" > "$T/colon.json"
+(PIC_MODELS_FILE="$T/colon.json" && export PIC_MODELS_FILE && pic colon --model fa:ke/m -p x) && fail "colon: a provider named with ':' ran"
+grep -q "fa:ke.*':'" "$T/out/colon.err" || fail "colon: $(cat "$T/out/colon.err")"
+printf 'PASS: --key goes to the provider the model resolves to; a key it lacks, or a provider named with ':', is an error\n'
 
 # Each class: refused (401), quota as a 429 (credit), credit as a 400, a long
 # 429 by Retry-After and by Anthropic's reset header (limited), a short 429
@@ -190,6 +211,8 @@ printf 'PASS: a variable chosen by name; a changed value resets its state\n'
 grep -q 'Sealed FAKE_API_KEY_2 as the key "third" for fake' "$T/out/import.out" || fail "import: $(cat "$T/out/import.out")"
 (FAKE_API_KEY_2="$K3" && export FAKE_API_KEY_2 && pic import2 auth import FAKE_API_KEY_2 --as third) && fail "import2: replaced a key"
 pic import3 auth import NOT_A_PROVIDER_VAR && fail "import3: guessed a provider"
+pic import4 auth import PATH fake --as path && fail "import4: sealed PATH without --force"
+grep -q 'PATH is not the variable fake reads (FAKE_API_KEY).*--force' "$T/out/import4.err" || fail "import4: $(cat "$T/out/import4.err")"
 serve "sse:$S/text.sse"
 pic third --key third -p x || fail "third: $(cat "$T/out/third.err")"
 [ "$(sent_key 1)" = "$K3" ] || fail "third: the imported key was not sent"
@@ -210,6 +233,8 @@ grep '"id":"1"' "$T/out/rpc.out" | grep -q '"label":"default","kind":"api_key","
 grep '"id":"2"' "$T/out/rpc.out" | grep -q '"success":true' || fail "rpc set: $(cat "$T/out/rpc.out")"
 grep '"id":"3"' "$T/out/rpc.out" | grep -q '"success":false.*no key named' || fail "rpc set bad: $(cat "$T/out/rpc.out")"
 grep '"id":"4"' "$T/out/rpc.out" | grep -q '"label":"default","kind":"api_key","active":true' || fail "rpc get after: $(cat "$T/out/rpc.out")"
+[ "$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT value FROM picu_setting WHERE key = 'activeKey:fake'")" = second ] ||
+    fail "rpc: set_credential changed the saved choice, not only this process's"
 printf 'PASS: RPC get_credentials and set_credential\n'
 
 # No key text anywhere but the requests: the user database, the journal, outputs, an export.
@@ -217,7 +242,7 @@ pic export export || fail "export: $(cat "$T/out/export.err")"
 pic dump dump || fail "dump"
 find "$HOME" "$T"/j* "$T/ws" "$T/out" -type f > "$T/files"
 while IFS= read -r f; do
-    for k in "$K1" "$K2" "$K3" "$E1" "$E2"; do
+    for k in "$K1" "$K2" "$K3" "$K4" "$E1" "$E2"; do
         if grep -aqF -- "$k" "$f"; then fail "leak: a key is in $f"; fi
     done
 done < "$T/files"

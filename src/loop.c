@@ -2889,7 +2889,7 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
     memset(&reply, 0, sizeof reply);
     err[0] = '\0';
     s->abort_retry = 0;
-    s->credential[0] = s->credential_label[0] = '\0';
+    s->credential[0] = s->credential_label[0] = s->credential_provider[0] = '\0';
     s->key_state = s->key_status = 0;
     s->key_until_ms = 0;
     if (provider->reply(provider, s, submission, turn, &reply, &retryable, err, sizeof err) != 0) {
@@ -2937,7 +2937,7 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
          * again with whatever key is active then. Never another key here. */
         if (!retryable && s->hold_key_failures &&
             (s->key_state == PIC_KEY_INVALID || s->key_state == PIC_KEY_CREDIT || s->key_state == PIC_KEY_LIMITED)) {
-            char *key = NULL, prov[64];
+            char *key = NULL;
             sqlite3_stmt *q = NULL;
             pic_ev_message_error(s, err, (int)attempts + 1, PIC_GENERATION_ATTEMPTS, 0);
             if (pic_begin(s) != 0 ||
@@ -2952,8 +2952,7 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
                 key = sqlite3_step(q) == SQLITE_ROW ? dup_col(q, 0) : NULL;
             }
             sqlite3_finalize(q);
-            (void)snprintf(prov, sizeof prov, "%.*s", (int)strcspn(provider->model, "/"), provider->model);
-            pic_ev_key_failure(s, key ? key : "", prov, s->credential, s->credential_label,
+            pic_ev_key_failure(s, key ? key : "", s->credential_provider, s->credential, s->credential_label,
                                pic_key_state_name((pic_key_state)s->key_state), s->key_status, s->key_until_ms, err);
             free(key);
             (void)snprintf(s->err, sizeof s->err, "%s", err);

@@ -69,6 +69,9 @@ void pic_cred_describe(const char *provider, const char *env, const char *litera
  * else the models file's literal, else the variable. */
 #define PIC_CRED_NAME_CAP 160
 #define PIC_CRED_LABEL_CAP 40
+/* A provider name is at most PIC_CRED_PROVIDER_CAP - 1 bytes and has no ':'
+ * (pic_model's provider field is this size). */
+#define PIC_CRED_PROVIDER_CAP 64
 /* LABEL is 1-32 of a-z, 0-9, '-' and '_', and not "env" or "file". 0, or -1 with err. */
 int pic_cred_label_check(const char *label, char *err, size_t errcap);
 /* Seals KEY as PROVIDER's key LABEL (NULL or "default": its own row), as pic_cred_login does. */
@@ -83,8 +86,16 @@ typedef struct {
 /* pic_cred_get, saying which credential it gave (USED may be NULL). */
 int pic_cred_get_as(const char *provider, const char *env, const char *literal, char *buf, size_t cap, pic_cred_used *used,
                     char *err, size_t errcap);
-/* The label PROVIDER's requests use for this process only (`--key`); NULLs clear it. */
+/* The label PROVIDER's requests use for this process only (`--key`, RPC's
+ * set_credential); a NULL label clears PROVIDER's, a NULL provider all. */
 void pic_cred_override(const char *provider, const char *label);
+/* Whether PROVIDER has the key LABEL (default, a stored name, env when ENV is
+ * set, file when LITERAL is given): 1 or 0. */
+int pic_cred_has(const char *provider, const char *label, const char *env, const char *literal);
+/* Rewrites MSG in place so that no part of KEY that a provider might quote
+ * survives: the whole key, its first eight or its last four characters,
+ * anywhere, each with the token around it, become "[key]". */
+void pic_cred_scrub(char *msg, const char *key);
 /* Makes LABEL PROVIDER's active key (the setting activeKey:PROVIDER), when
  * PROVIDER has it (ENV and LITERAL as a request has them). 0, or -1 with err. */
 int pic_cred_use(const char *provider, const char *label, const char *env, const char *literal, char *err, size_t errcap);

@@ -42,12 +42,16 @@ printf '{"type":"error","error":{"type":"rate_limit_error","message":"rate limit
 spid=$!
 i=0
 while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
-printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$FAKE_API_KEY","models":[{"id":"m","contextWindow":200000,"cost":{"input":3,"output":15}}]}}}' \
-    "$(cat "$T/port")" > "$T/models.json"
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$FAKE_API_KEY","models":[{"id":"m","contextWindow":200000,"cost":{"input":3,"output":15}}]},"anthropic":{"baseUrl":"http://127.0.0.1:%s"}}}' \
+    "$(cat "$T/port")" "$(cat "$T/port")" > "$T/models.json"
 printf '%s\n' "$K1" | PIC_TEST_PASSPHRASE="$PASS" "$PIC" --db "$T/j" --workspace "$T/ws" login fake > /dev/null 2> "$T/login.err" ||
     fail "login: $(cat "$T/login.err")"
 printf '%s\n' "$K2" | PIC_TEST_PASSPHRASE="$PASS" "$PIC" --db "$T/j" --workspace "$T/ws" auth login fake --as second > /dev/null 2> "$T/login.err" ||
     fail "login --as: $(cat "$T/login.err")"
+for k in "$K1" "$K2"; do # anthropic has two keys too, for a model named by its bare claude- id
+    printf '%s\n' "$k" | PIC_TEST_PASSPHRASE="$PASS" "$PIC" --db "$T/j" --workspace "$T/ws" auth login anthropic --api-key \
+        $([ "$k" = "$K2" ] && echo --as work) > /dev/null 2> "$T/login.err" || fail "login anthropic: $(cat "$T/login.err")"
+done
 requests() { ls "$T/log" | wc -l | tr -d ' '; }
 sent_key() { sed -n 's/^x-api-key: //p' "$T/log/$1.req" | tr -d '\r'; }
 drive() { # NAME: pic on a pseudo-terminal, the script on stdin
@@ -57,7 +61,7 @@ drive() { # NAME: pic on a pseudo-terminal, the script on stdin
         fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -12)"
 }
 
-drive prompt <<EOF
+drive prompt --key default <<EOF
 expect pic fake/m
 send hello\r
 expect Passphrase for pic's credential store:
@@ -110,3 +114,12 @@ EOF
 ! grep -aqF -- "$K1" "$T/prompt.tx" && ! grep -aqF -- "$K2" "$T/prompt.tx" || fail "a key reached the screen"
 printf 'PASS: the swap prompt: s retries with the other key, w waits, l opens the login, Esc stops; never on its own\n'
 printf 'PASS: the footer names the key and warns of a dead one; /key lists the keys with their state\n'
+
+# A model named by its bare claude- id: the footer and /key find its provider (anthropic).
+"$DRIVE" "$T/bare.tx" 100 30 "$PIC" --tui-mode regular --db "$T/j" --workspace "$T/ws" --model claude-sonnet-4-5 <<EOF ||
+expect claude-sonnet-4-5
+expect key default
+send \x04\x04
+EOF
+    fail "bare: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/bare.tx" | grep -v '^\s*$' | tail -8)"
+printf 'PASS: the footer finds the provider of a bare claude- model id\n'

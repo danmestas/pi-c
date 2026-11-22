@@ -174,7 +174,7 @@ typedef struct {
      * (s, m, w, l, Esc, and Enter as for any unfinished request). */
     struct {
         int pending, on;
-        char request[96], provider[64], label[40], other[40], offers[8];
+        char request[96], provider[PIC_CRED_PROVIDER_CAP], label[PIC_CRED_LABEL_CAP], other[PIC_CRED_LABEL_CAP], offers[8];
         int state, status;
         long long until;     /* a limit lifts (ms since the epoch) */
         long long wait_until; /* w: the request resumes then */
@@ -182,6 +182,9 @@ typedef struct {
     /* The footer's key segment ("second") and warning, read now and then. */
     char key_seg[48], key_alert[96];
     long key_seg_at;
+    /* --key: the label this run gives its provider's requests, and that
+     * provider; a choice in /key or the swap prompt replaces it. */
+    char key_run[PIC_CRED_LABEL_CAP], key_run_provider[PIC_CRED_PROVIDER_CAP];
     int compacting; /* the child is /compact's: it ends with no agent_end, its refusal on stderr */
     int finishing;    /* its last reply is in: the child is about to settle, so new messages wait for the next request */
     int clear_sent, clear_notice; /* a clear_queue is out; say what was restored when it answers */
@@ -901,9 +904,13 @@ static int spawn_in(app *a, child *c, const char *const *args, int commands) {
     if (a->o->no_builtin_tools) {
         argv[n++] = "--no-builtin-tools";
     }
-    if (a->o->key) { /* --key: this run's key goes to every request it starts */
-        argv[n++] = "--key";
-        argv[n++] = a->o->key;
+    if (a->key_run[0]) { /* --key, or what replaced it: for requests to its provider only */
+        pic_model km;
+        char why[256];
+        if (pic_model_resolve(a->model, &km, why, sizeof why) == 0 && strcmp(km.provider, a->key_run_provider) == 0) {
+            argv[n++] = "--key";
+            argv[n++] = a->key_run;
+        }
     }
     /* A reply refused for its key comes back here as the swap prompt, its request left unfinished. */
     argv[n++] = "--hold-key-failures";
@@ -4757,6 +4764,27 @@ static void login_picker(app *a) {
 
 static long long key_wall_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
 
+/* The provider MODEL resolves to (a bare claude- id is anthropic's), into
+ * out, and its settings into m: 0, or -1. */
+static int key_model_provider(const char *model, char *out, size_t cap, pic_model *m) {
+    char err[256];
+    if (pic_model_resolve(model, m, err, sizeof err) != 0) {
+        out[0] = '\0';
+        return -1;
+    }
+    (void)snprintf(out, cap, "%s", m->provider);
+    return 0;
+}
+
+/* A choice of key for PROVIDER made here replaces --key's for it, in this
+ * process and in the requests it starts. */
+static void key_run_replace(app *a, const char *provider, const char *label) {
+    if (a->key_run[0] && strcmp(a->key_run_provider, provider) == 0) {
+        (void)snprintf(a->key_run, sizeof a->key_run, "%s", label);
+        pic_cred_override(provider, label);
+    }
+}
+
 /* PROVIDER's settings into m: 0, or -1. */
 static int key_provider_model(const char *provider, pic_model *m) {
     char name[128], err[256];
@@ -4793,14 +4821,13 @@ static int key_scan_entry(void *ctx, const pic_cred_entry *e) {
 static void key_footer(app *a) {
     key_scan k;
     pic_model m;
-    char provider[64];
+    char provider[PIC_CRED_PROVIDER_CAP];
     if (a->key_seg_at && now_ms() - a->key_seg_at < 2000) {
         return;
     }
     a->key_seg_at = now_ms();
     a->key_seg[0] = a->key_alert[0] = '\0';
-    (void)snprintf(provider, sizeof provider, "%.*s", (int)strcspn(a->model, "/"), a->model);
-    if (key_provider_model(provider, &m) != 0) {
+    if (key_model_provider(a->model, provider, sizeof provider, &m) != 0) {
         return;
     }
     memset(&k, 0, sizeof k);
@@ -4851,8 +4878,10 @@ static int key_pick_provider(void *ctx, const char *provider) {
 /* /key (alt+k): every provider's keys with what pic knows of each; the active ones marked. */
 static void key_picker(app *a) {
     key_rows r = {a, key_wall_ms()};
-    char current[64];
-    (void)snprintf(current, sizeof current, "%.*s ", (int)strcspn(a->model, "/"), a->model);
+    char current[PIC_CRED_PROVIDER_CAP + 1];
+    pic_model cm;
+    (void)key_model_provider(a->model, current, sizeof current - 1, &cm);
+    (void)strncat(current, " ", sizeof current - strlen(current) - 1);
     ov_open(a, OV_KEY, "Keys  (type to filter \xc2\xb7 up/down \xc2\xb7 enter: use this key \xc2\xb7 esc)",
             "The marked key is each provider's active one; pic auth login PROVIDER --api-key --as LABEL adds one.");
     (void)pic_providers_each(key_pick_provider, &r);
@@ -4873,11 +4902,14 @@ static void key_picker(app *a) {
 
 /* Makes the key ID ("provider label") its provider's active one. */
 static void key_chosen(app *a, const char *id) {
-    char provider[64], err[256];
+    char provider[PIC_CRED_PROVIDER_CAP], err[256];
     const char *label = strchr(id, ' ');
     pic_model m;
-    (void)snprintf(provider, sizeof provider, "%.*s", label ? (int)(label - id) : 0, id);
-    if (!label || key_provider_model(provider, &m) != 0) {
+    if (!label || (size_t)(label - id) >= sizeof provider) {
+        return;
+    }
+    (void)snprintf(provider, sizeof provider, "%.*s", (int)(label - id), id);
+    if (key_provider_model(provider, &m) != 0) {
         return;
     }
     label++;
@@ -4885,6 +4917,7 @@ static void key_chosen(app *a, const char *id) {
         notice(a, RED, "pic: %s", err);
         return;
     }
+    key_run_replace(a, provider, label);
     a->key_seg_at = 0;
     notice(a, DIM, "Requests to %s use the key \"%s\" from the next one.", provider, label);
 }
@@ -5007,6 +5040,7 @@ static int kp_key(app *a, const tui_key *k) {
             notice(a, RED, "pic: %s", err);
             return 1;
         }
+        key_run_replace(a, a->kp.provider, a->kp.other);
         notice(a, DIM, "Requests to %s use the key \"%s\" now.", a->kp.provider, a->kp.other);
         a->kp.on = 0;
         a->key_seg_at = 0;
@@ -5023,7 +5057,7 @@ static int kp_key(app *a, const tui_key *k) {
         pic_cred_key_until(a->kp.wait_until, key_wall_ms(), until, sizeof until);
         notice(a, DIM, "Waiting until %s, then the request goes on; Esc stops it.", until);
     } else if (c == 'l') {
-        char provider[64];
+        char provider[PIC_CRED_PROVIDER_CAP];
         (void)snprintf(provider, sizeof provider, "%s", a->kp.provider);
         a->kp.on = 0;
         notice(a, DIM, "Once you have logged in, Enter retries the request; Esc drops it.");
@@ -6732,6 +6766,12 @@ int pic_tui_main(const pic_tui_options *o) {
     }
     a.run.out = a.run.err = -1;
     (void)snprintf(a.model, sizeof a.model, "%s", o->model);
+    if (o->key) { /* --key: main checked that the model's provider has it */
+        pic_model km;
+        if (key_model_provider(a.model, a.key_run_provider, sizeof a.key_run_provider, &km) == 0) {
+            (void)snprintf(a.key_run, sizeof a.key_run, "%s", o->key);
+        }
+    }
     (void)snprintf(a.default_model, sizeof a.default_model, "%s", o->default_model ? o->default_model : o->model);
     a.refresh.out = a.refresh.err = -1;
     {

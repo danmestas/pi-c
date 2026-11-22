@@ -266,6 +266,31 @@ static int list_entry(void *ctx, const pic_cred_entry *e) {
     return 0;
 }
 
+/* A provider's message that quotes the key, whole or in part (its first
+ * eight or last four characters), anywhere: the quoting token becomes [key]. */
+static void test_scrub(void) {
+    const char *key = "sk-abcdefghijklmnopqrstuvwxyz1234";
+    static const char *const cases[][2] = {
+        {"Incorrect API key provided: sk-ab***1234.", "Incorrect API key provided: [key]."},
+        {"Incorrect API key provided: sk-abcde*********1234.", "Incorrect API key provided: [key]."},
+        {"key `sk-abcdefghijklmnopqrstuvwxyz1234` bad", "key `[key]` bad"},
+        {"key=sk-abcdefghijklmnopqrstuvwxyz1234}", "key=[key]}"},
+        {"[sk-abcdefghijklmnopqrstuvwxyz1234] <sk-abcdefghijklmnopqrstuvwxyz1234>", "[[key]] <[key]>"},
+        {"{\"k\":\"xsk-abcdefghijklmnopqrstuvwxyz1234x\"}", "{\"k\":\"[key]\"}"},
+        {"invalid x-api-key", "invalid x-api-key"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char msg[200];
+        (void)snprintf(msg, sizeof msg, "%s", cases[i][0]);
+        pic_cred_scrub(msg, key);
+        if (strcmp(msg, cases[i][1]) != 0) {
+            fprintf(stderr, "scrub %zu: got %s want %s\n", i, msg, cases[i][1]);
+            assert(0);
+        }
+    }
+    puts("ok a quoted key, whole or in part, is scrubbed from a message");
+}
+
 /* Named keys, the active one, its use for one run, and remembered health:
  * extra keys are rows named provider:label beside the provider's own (its
  * default), sealed under their own names; the active label is a setting; an
@@ -284,6 +309,13 @@ static void test_named(void) {
     assert(pic_cred_label_check("second", err, sizeof err) == 0);
     assert(pic_cred_label_check("Bad Label", err, sizeof err) == -1 && strstr(err, "label"));
     assert(pic_cred_label_check("env", err, sizeof err) == -1); /* names the variable */
+    assert(pic_cred_login_as("fa:ke", NULL, "sk-x", err, sizeof err) == -1);
+    {
+        char longp[100];
+        memset(longp, 'p', sizeof longp - 1);
+        longp[sizeof longp - 1] = '\0';
+        assert(pic_cred_login_as(longp, "second", "sk-xxxxxxxx", err, sizeof err) == -1 && strstr(err, "too long"));
+    }
     assert(pic_cred_login_as("fake", "second", "sk-named-second", err, sizeof err) == 0);
     /* Only a named key: it is used, as the provider's only stored key, before the variable. */
     setenv("PIC_TEST_NAMED_KEY", "sk-named-env-1", 1);
@@ -320,6 +352,8 @@ static void test_named(void) {
     assert(strcmp(key, "sk-named-default") == 0);
     assert(pic_cred_get_as("other", "PIC_TEST_NAMED_KEY", "", key, sizeof key, &used, err, sizeof err) == 0);
     assert(strcmp(key, "sk-named-env-1") == 0);
+    assert(pic_cred_has("fake", "default", "PIC_TEST_NAMED_KEY", "") == 1);
+    assert(pic_cred_has("fake", "nosuch", "PIC_TEST_NAMED_KEY", "") == 0);
     pic_cred_override("fake", "nosuch");
     assert(pic_cred_get_as("fake", "PIC_TEST_NAMED_KEY", "", key, sizeof key, &used, err, sizeof err) == -1);
     assert(strstr(err, "nosuch") && strstr(err, "pic auth status"));
@@ -363,6 +397,22 @@ static void test_named(void) {
         assert(sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0) == 0);
         sqlite3_finalize(q);
     }
+    /* The models file's key is kept the same way: a new value drops the old one's state. */
+    {
+        char f1[160], f2[160];
+        assert(pic_cred_get_as("lit", "", "sk-lit-value-1", key, sizeof key, &used, err, sizeof err) == 0);
+        (void)snprintf(f1, sizeof f1, "%s", used.name);
+        assert(strncmp(f1, "file:lit:", 9) == 0);
+        memset(&h, 0, sizeof h);
+        h.state = PIC_KEY_CREDIT;
+        assert(pic_cred_health_note(f1, &h) == 0);
+        assert(pic_cred_get_as("lit", "", "sk-lit-value-2", key, sizeof key, &used, err, sizeof err) == 0);
+        (void)snprintf(f2, sizeof f2, "%s", used.name);
+        memset(&h, 0, sizeof h);
+        h.state = PIC_KEY_OK;
+        assert(pic_cred_health_note(f2, &h) == 0);
+        assert(pic_cred_health_of(f1, &h) == 0);
+    }
     /* Logout of the active named key: its row, its health and the choice go. */
     assert(pic_cred_use("fake", "second", "PIC_TEST_NAMED_KEY", "", err, sizeof err) == 0);
     assert(pic_cred_logout("fake:second") == 1);
@@ -387,6 +437,7 @@ int main(void) {
     test_kdf();
     test_store();
     test_named();
+    test_scrub();
     pic_userdb_close();
     return 0;
 }

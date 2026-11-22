@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -335,7 +336,7 @@ static int put_row(const char *provider, const char *kind, const char *plain, si
                    size_t errcap) {
     sqlite3 *db = pic_userdb(err, errcap);
     sqlite3_stmt *q = NULL;
-    char aad[sizeof KEY_AAD + 128];
+    char aad[sizeof KEY_AAD + PIC_CRED_NAME_CAP];
     unsigned char *box;
     int rc = -1;
     if (!db) {
@@ -440,7 +441,7 @@ int pic_cred_each(int (*fn)(void *ctx, const char *name, const char *kind, long 
 static int open_row(const char *provider, const char **kind, char **plain, size_t *n, char *err, size_t errcap) {
     sqlite3 *db;
     sqlite3_stmt *q = NULL;
-    char aad[sizeof KEY_AAD + 128];
+    char aad[sizeof KEY_AAD + PIC_CRED_NAME_CAP];
     int rc = -1, locked;
     *plain = NULL;
     if (!(*kind = stored_kind(provider))) {
@@ -693,11 +694,46 @@ static int stored_key(const char *provider, char *buf, size_t cap, char *err, si
 
 /* ---- named keys and which one a request uses ------------------------------ */
 
-static char cred_override_provider[128], cred_override_label[PIC_CRED_LABEL_CAP];
+/* The labels chosen for this process only (--key, RPC's set_credential), per provider. */
+#define CRED_OVERRIDES 16
+static struct {
+    char provider[PIC_CRED_PROVIDER_CAP], label[PIC_CRED_LABEL_CAP];
+} cred_overrides[CRED_OVERRIDES];
 
 void pic_cred_override(const char *provider, const char *label) {
-    (void)snprintf(cred_override_provider, sizeof cred_override_provider, "%s", provider && label ? provider : "");
-    (void)snprintf(cred_override_label, sizeof cred_override_label, "%s", provider && label ? label : "");
+    int free_slot = -1;
+    if (!provider) {
+        memset(cred_overrides, 0, sizeof cred_overrides);
+        return;
+    }
+    for (int i = 0; i < CRED_OVERRIDES; i++) {
+        if (strcmp(cred_overrides[i].provider, provider) == 0) {
+            free_slot = i;
+            break;
+        }
+        if (free_slot < 0 && !cred_overrides[i].provider[0]) {
+            free_slot = i;
+        }
+    }
+    if (free_slot < 0 || strlen(provider) >= PIC_CRED_PROVIDER_CAP || (label && strlen(label) >= PIC_CRED_LABEL_CAP)) {
+        return;
+    }
+    if (!label) {
+        cred_overrides[free_slot].provider[0] = cred_overrides[free_slot].label[0] = '\0';
+    } else {
+        (void)snprintf(cred_overrides[free_slot].provider, sizeof cred_overrides[free_slot].provider, "%s", provider);
+        (void)snprintf(cred_overrides[free_slot].label, sizeof cred_overrides[free_slot].label, "%s", label);
+    }
+}
+
+/* PROVIDER's label for this process, or NULL. */
+static const char *cred_override_of(const char *provider) {
+    for (int i = 0; i < CRED_OVERRIDES; i++) {
+        if (cred_overrides[i].provider[0] && strcmp(cred_overrides[i].provider, provider) == 0) {
+            return cred_overrides[i].label;
+        }
+    }
+    return NULL;
 }
 
 int pic_cred_label_check(const char *label, char *err, size_t errcap) {
@@ -716,18 +752,24 @@ int pic_cred_label_check(const char *label, char *err, size_t errcap) {
 }
 
 /* The row of PROVIDER's key LABEL: PROVIDER itself for "default". */
-static void cred_row_name(const char *provider, const char *label, char *out, size_t cap) {
-    if (!label || !*label || strcmp(label, "default") == 0) {
-        (void)snprintf(out, cap, "%s", provider);
-    } else {
-        (void)snprintf(out, cap, "%s:%s", provider, label);
+static int cred_row_name(const char *provider, const char *label, char *out, size_t cap) {
+    int n = !label || !*label || strcmp(label, "default") == 0 ? snprintf(out, cap, "%s", provider)
+                                                              : snprintf(out, cap, "%s:%s", provider, label);
+    if (n < 0 || (size_t)n >= cap) { /* never a truncated name: it would be another row */
+        out[0] = '\0';
+        return -1;
     }
+    return 0;
 }
 
 int pic_cred_login_as(const char *provider, const char *label, const char *key, char *err, size_t errcap) {
     char name[PIC_CRED_NAME_CAP];
     if (!provider || !*provider || strchr(provider, ':')) {
-        (void)snprintf(err, errcap, "no provider named");
+        (void)snprintf(err, errcap, "no provider named, or a provider name with a ':'");
+        return -1;
+    }
+    if (strlen(provider) >= PIC_CRED_PROVIDER_CAP) {
+        (void)snprintf(err, errcap, "the provider name is too long (at most %d bytes)", PIC_CRED_PROVIDER_CAP - 1);
         return -1;
     }
     if (label && *label && strcmp(label, "default") != 0 && pic_cred_label_check(label, err, errcap) != 0) {
@@ -736,7 +778,10 @@ int pic_cred_login_as(const char *provider, const char *label, const char *key, 
     if (pic_cred_check("the key", key, err, errcap) != 0 || unlock(1, err, errcap) != 0) {
         return -1;
     }
-    cred_row_name(provider, label, name, sizeof name);
+    if (cred_row_name(provider, label, name, sizeof name) != 0) {
+        (void)snprintf(err, errcap, "the key's name is too long");
+        return -1;
+    }
     return put_row(name, "api_key", key, strlen(key), 1, err, errcap);
 }
 
@@ -808,8 +853,10 @@ static void cred_outside_name(const char *prefix, const char *what, const char *
     br_hmac_key_context kc;
     br_hmac_context hc;
     char hex[13];
-    if (cred_salt(salt) != 0) {
-        memset(salt, 0, sizeof salt);
+    int n;
+    out[0] = '\0';
+    if (cred_salt(salt) != 0) { /* no salt, no name: no health is kept for it */
+        return;
     }
     br_hmac_key_init(&kc, &br_sha256_vtable, salt, sizeof salt);
     br_hmac_init(&hc, &kc, 0);
@@ -818,7 +865,10 @@ static void cred_outside_name(const char *prefix, const char *what, const char *
     for (int i = 0; i < 6; i++) {
         (void)snprintf(hex + 2 * i, 3, "%02x", mac[i]);
     }
-    (void)snprintf(out, cap, "%s:%s:%s", prefix, what, hex);
+    n = snprintf(out, cap, "%s:%s:%s", prefix, what, hex);
+    if (n < 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+    }
     pic_cred_wipe(&kc, sizeof kc);
     pic_cred_wipe(&hc, sizeof hc);
     pic_cred_wipe(mac, sizeof mac);
@@ -859,8 +909,8 @@ static void cred_choose(const char *provider, const char *env, const char *liter
     v = v && *v ? v : NULL;
     if (!provider || !*provider) {
         provider = "";
-    } else if (cred_override_provider[0] && strcmp(cred_override_provider, provider) == 0) {
-        label = cred_override_label;
+    } else if (cred_override_of(provider)) {
+        label = cred_override_of(provider);
     } else {
         (void)snprintf(setting, sizeof setting, "activeKey:%s", provider);
         label = chosen = pic_setting(setting);
@@ -884,8 +934,7 @@ static void cred_choose(const char *provider, const char *env, const char *liter
                                provider);
             }
         } else {
-            cred_row_name(provider, label, c->row, sizeof c->row);
-            if ((kind = stored_kind(c->row))) {
+            if (cred_row_name(provider, label, c->row, sizeof c->row) == 0 && (kind = stored_kind(c->row))) {
                 c->source = strcmp(kind, "oauth") == 0 ? PIC_CRED_STORED_OAUTH : PIC_CRED_STORED_KEY;
             } else {
                 (void)snprintf(c->missing, sizeof c->missing,
@@ -971,6 +1020,54 @@ void pic_cred_describe(const char *provider, const char *env, const char *litera
     }
 }
 
+int pic_cred_has(const char *provider, const char *label, const char *env, const char *literal) {
+    char row[PIC_CRED_NAME_CAP];
+    const char *v = env && *env ? getenv(env) : NULL;
+    if (!provider || !*provider || !label || !*label) {
+        return 0;
+    }
+    if (strcmp(label, "env") == 0) {
+        return v && *v;
+    }
+    if (strcmp(label, "file") == 0) {
+        return literal && *literal;
+    }
+    return cred_row_name(provider, label, row, sizeof row) == 0 && stored_kind(row) != NULL;
+}
+
+/* PAT's occurrences in MSG, each with the run of key-like characters around
+ * it, become [key]. */
+static void cred_scrub_one(char *msg, const char *pat, size_t pn) {
+    char *p = msg;
+    while ((p = strstr(p, pat))) {
+        char *a = p, *b = p + pn;
+        while (a > msg && (isalnum((unsigned char)a[-1]) || a[-1] == '-' || a[-1] == '_' || a[-1] == '*')) {
+            a--;
+        }
+        while (isalnum((unsigned char)*b) || *b == '-' || *b == '_' || *b == '*') {
+            b++;
+        }
+        memmove(a + 5, b, strlen(b) + 1);
+        memcpy(a, "[key]", 5);
+        p = a + 5;
+    }
+}
+
+void pic_cred_scrub(char *msg, const char *key) {
+    char part[16];
+    size_t kn = key ? strlen(key) : 0;
+    if (kn < 8) {
+        return;
+    }
+    cred_scrub_one(msg, key, kn);
+    if (kn >= 12) {
+        (void)snprintf(part, sizeof part, "%.8s", key);
+        cred_scrub_one(msg, part, 8);
+        (void)snprintf(part, sizeof part, "%s", key + kn - 4);
+        cred_scrub_one(msg, part, 4);
+    }
+}
+
 int pic_cred_use(const char *provider, const char *label, const char *env, const char *literal, char *err, size_t errcap) {
     char setting[160], row[PIC_CRED_NAME_CAP];
     const char *v = env && *env ? getenv(env) : NULL;
@@ -984,8 +1081,7 @@ int pic_cred_use(const char *provider, const char *label, const char *env, const
     } else if (strcmp(label, "file") == 0) {
         has = literal && *literal;
     } else {
-        cred_row_name(provider, label, row, sizeof row);
-        has = stored_kind(row) != NULL;
+        has = cred_row_name(provider, label, row, sizeof row) == 0 && stored_kind(row) != NULL;
     }
     if (!has) {
         (void)snprintf(err, errcap, "%s has no key named \"%.40s\": pic auth status lists its keys", provider, label);
@@ -1094,7 +1190,7 @@ int pic_cred_health_note(const char *name, const pic_key_health *h) {
     sqlite3_finalize(q);
     q = NULL;
     /* An earlier value of the same variable starts nothing: its state goes. */
-    if (rc == 0 && strncmp(name, "env:", 4) == 0 && strchr(name + 4, ':') &&
+    if (rc == 0 && (strncmp(name, "env:", 4) == 0 || strncmp(name, "file:", 5) == 0) && strchr(strchr(name, ':') + 1, ':') &&
         sqlite3_prepare_v2(db, "DELETE FROM picu_credential_health WHERE name != ?1 AND substr(name, 1, ?2) = substr(?1, 1, ?2)",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);

@@ -614,6 +614,14 @@ int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap
                 const char *k = (const char *)sqlite3_column_text(q, 0);
                 size_t n = strlen(k);
                 if (n > best && strncmp(name, k, n) == 0 && name[n] == '/') {
+                    /* ':' separates a key's name from its provider's (cred.h), and a
+                     * name never shortens to another provider's. */
+                    if (strchr(k, ':') || n >= sizeof out->provider) {
+                        (void)snprintf(err, errcap, "%s: the provider %.80s%s: a provider name has no ':' and is at most %zu bytes",
+                                       path, k, n > 80 ? "..." : "", sizeof out->provider - 1);
+                        sqlite3_finalize(q);
+                        goto done;
+                    }
                     best = n;
                     builtin = NULL;
                     copy(out->provider, sizeof out->provider, k);
@@ -800,7 +808,7 @@ int pic_providers_each(int (*fn)(void *ctx, const char *provider), void *ctx) {
             for (size_t i = 0; i < sizeof providers / sizeof providers[0]; i++) {
                 builtin |= strcmp(providers[i].name, name) == 0;
             }
-            if (!builtin && fn(ctx, name)) {
+            if (!builtin && !strchr(name, ':') && strlen(name) < sizeof ((pic_model *)0)->provider && fn(ctx, name)) {
                 break;
             }
         }

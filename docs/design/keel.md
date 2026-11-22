@@ -1,6 +1,7 @@
 # Keel: what pic builds and what it hosts
 
-Status: adopted 2026-11-21; first seam (context policy) cut 2026-11-22
+Status: adopted 2026-11-21; first seam (context policy) cut 2026-11-22; RPC command registry cut
+2026-11-22
 
 The full study, with the sorting test, the hard cases and the first audit, is at
 https://artifacts.craftdesign.group/v/7AcFU37QOBvcGyD3TEMpp#8b97a2dfe17cd12d8d19f2b890bd60dc80e77ed6cfa7b22a13851a27c01d9630.
@@ -80,5 +81,27 @@ is. And the question blocks every request, so an external answerer needs a deadl
 is no answer, as command hooks have.
 
 The check that core stands alone is now real: check 5 in [tiers](../dev/tiers.md) links the core
-files with the vendored libraries alone, and `ci/tiers.stubs` lists the 29 bundled symbols core
-still takes, each a seam not yet cut.
+files with the vendored libraries alone, and `ci/tiers.stubs` lists the bundled symbols core still
+takes, each a seam not yet cut.
+
+## The second seam: the RPC command registry
+
+Status: landed 2026-11-22. Tier: core (`src/rpc.h`). Clock: pi. Record: none; a command that
+changes the journal records what it changes as before. Default: `src/listings.c` answers
+`get_available_models` (the catalog and the models file) and `get_commands` (templates and
+skills); `src/rewind.c` answers `rewind`.
+
+A component declares its commands (name, help, flags, an answer function) and the composition root
+hands them to the RPC server, which dispatches by name and owns the response, so every command
+keeps Pi's shape. rpc.c no longer includes `catalog.h`, `compact.h`, `prompts.h` or `skills.h`.
+Compaction did not need a command: `compact` is core's mechanism (`pic_compact_now`), and what
+rpc.c read from compact.c, whether compaction is automatic for `get_state` and the token estimate
+for `get_session_stats` and `compact`'s result, now comes through the context policy
+(`automatic`, `tokens` in `src/policy.h`). The allowance fell from 29 to 25 lines and the stubs
+from 29 to 20. [Architecture](../dev/architecture.md) says how a component registers a command.
+
+The same registry is how the terminal interface could reach components later. Most of its
+allowance lines (`src/tui/app.c` including `compact.h`, `models.h`, `prompts.h`, `skills.h`,
+`procs.h`, `hooks.h`) say "needs an RPC command": each would become a registered command the client
+asks over Pi's protocol, as `get_commands` and `get_available_models` already are. That seam is not
+cut here.
