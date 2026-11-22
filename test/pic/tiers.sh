@@ -175,7 +175,9 @@ check() {
         else
             ${CC:-cc} -c -o "$T/main.o" "$T/main.c"
             # shellcheck disable=SC2086 # the list is words
-            ${CC:-cc} -o "$T/core" "$T/core.o" "$T/main.o" $TIERS_CORE_LINK > "$T/ld.out" 2>&1 || true
+            # The list is relative to TIERS_LINK_ROOT (the real tree; the selftest runs in a copy), so a
+            # directory with spaces in its name never splits a path.
+            ( cd "${TIERS_LINK_ROOT:-$ROOT}" && ${CC:-cc} -o "$T/core" "$T/core.o" "$T/main.o" $TIERS_CORE_LINK ) > "$T/ld.out" 2>&1 || true
             # Apple ld: "_sym", referenced from; GNU ld: undefined reference to `sym'; lld: undefined symbol: sym
             sed -n -e 's/^[[:space:]]*"_\([A-Za-z0-9_]*\)", referenced from.*/\1/p' \
                 -e "s/.*undefined reference to \`\\([A-Za-z0-9_]*\\)'.*/\\1/p" \
