@@ -258,6 +258,14 @@ typedef struct {
     tui_attachment *lg_pending_img;
     size_t lg_pending_n;
     child lg_child;
+    /* /rc: the phones paired through the relay, and a pairing in a child (pic remote pair --pipe) */
+    tui_remote rc_info;
+    child rc_child;
+    int rc_pairing, rc_stage, rc_confirm, rc_ndev, rc_running;
+    long rc_cancel_ms;
+    char rc_after;    /* the key that waits for the store's passphrase */
+    char rc_url[1024], rc_name[80], rc_code[16], rc_note[300];
+    char rc_dev[8][36], rc_devname[8][80], rc_devseen[8][40];
     /* /tree: the entry chosen (and a conversation that ends there) while Pi's
      * "Summarize branch?" is asked; custom: the editor's next line is the
      * summary's instructions */
@@ -1277,7 +1285,7 @@ static void reset_screen(app *a);
  * unlocked it: the passphrase is asked in place (the request child has no
  * terminal, and gets the key by pic_cred_handoff), and the request, held
  * meanwhile, starts once the store opens. 1 when it is held. */
-enum { AFTER_SEND, AFTER_RESUME, AFTER_COMPACT }; /* what waits for the store: a message, /resume's request, /compact */
+enum { AFTER_SEND, AFTER_RESUME, AFTER_COMPACT, AFTER_RC }; /* what waits for the store: a message, /resume's request, /compact, /rc */
 static void login_hold(app *a, const char *provider, int after, const char *msg, const tui_attachment *images,
                        size_t nimages);
 
@@ -3855,20 +3863,333 @@ static int run_piped(const char *const *argv, const char *input, char **out) {
 }
 
 /* /remote-control (/rc): how to reach this conversation from a phone over
- * ssh. The page is the overlay's data; its one row's id is the command. */
-static void remote_open(app *a) {
-    tui_remote r;
-    char real[PATH_MAX];
-    char *page;
-    tui_remote_info(&r, a->o->self, realpath(a->o->workspace, real) ? real : a->o->workspace, a->conversation);
-    if (!(page = tui_remote_page(&r))) {
-        notice(a, RED, "out of memory");
+ * ssh, and the phones paired through the relay. The page is the overlay's
+ * data; its one row's id is the ssh command. Pairing, unpairing and reset
+ * run pic remote in a child, with the store's key handed down: the store is
+ * unlocked here first, as for a request. */
+enum { RC_OFFER, RC_CODE, RC_ANSWERED };
+static void login_end(app *a);
+
+/* Appends to a malloc'd page; on failure it stays as it was. */
+static void rc_page_add(char **s, size_t *len, const char *add) {
+    size_t n = strlen(add);
+    char *grown = realloc(*s, *len + n + 1);
+    if (grown) {
+        memcpy(grown + *len, add, n + 1);
+        *s = grown;
+        *len += n;
+    }
+}
+
+/* The paired phones, from pic remote devices --json: rc_ndev is -1 while the store is locked. */
+static void rc_devices_load(app *a) {
+    const char *args[] = {"remote", "devices", "--json", NULL};
+    char *out = NULL;
+    a->rc_ndev = 0;
+    a->rc_running = 0;
+    if (pic_cred_state() == PIC_CRED_LOCKED) {
+        a->rc_ndev = -1;
         return;
     }
-    ov_open(a, OV_REMOTE, "Remote control  (c: copy the command \xc2\xb7 esc: close)", "");
-    ov_add(a, "", r.command, 0);
-    ov_refilter(a);
+    if (pic_cred_state() != PIC_CRED_OPEN || run_sync(a, args, &out) != 0 || !out) {
+        free(out);
+        return;
+    }
+    a->rc_running = (int)jnum(a, out, "$.running");
+    for (int i = 0; i < 8; i++) {
+        char path[48], *id, *name;
+        long long seen;
+        (void)snprintf(path, sizeof path, "$.devices[%d].id", i);
+        if (!(id = jget(a, out, path))) {
+            break;
+        }
+        (void)snprintf(path, sizeof path, "$.devices[%d].name", i);
+        name = jget(a, out, path);
+        (void)snprintf(path, sizeof path, "$.devices[%d].seenMs", i);
+        seen = jnum(a, out, path);
+        (void)snprintf(a->rc_dev[i], sizeof a->rc_dev[i], "%s", id);
+        (void)snprintf(a->rc_devname[i], sizeof a->rc_devname[i], "%s", name ? name : "");
+        if (seen > 0) {
+            time_t t = (time_t)(seen / 1000);
+            struct tm tm;
+            (void)localtime_r(&t, &tm);
+            (void)strftime(a->rc_devseen[i], sizeof a->rc_devseen[i], "last seen %Y-%m-%d %H:%M", &tm);
+        } else {
+            (void)snprintf(a->rc_devseen[i], sizeof a->rc_devseen[i], "never seen");
+        }
+        a->rc_ndev = i + 1;
+        free(id);
+        free(name);
+    }
+    free(out);
+}
+
+/* The overlay's page and title for where /rc is: the ssh page and the phones, or a pairing. */
+static void rc_render(app *a) {
+    char *page = NULL, line[1400];
+    size_t len = 0;
+    if (a->rc_pairing) {
+        (void)snprintf(a->ov_title, sizeof a->ov_title, "Pair a phone  (%s)",
+                       a->rc_stage == RC_CODE ? "y: pair \xc2\xb7 n: no \xc2\xb7 esc: cancel" : "esc: cancel");
+        a->ov_hint[0] = '\0';
+        if (a->rc_cancel_ms) {
+            rc_page_add(&page, &len, "Cancelling\xe2\x80\xa6\n");
+        } else if (a->rc_stage == RC_ANSWERED) {
+            rc_page_add(&page, &len, "Telling the phone\xe2\x80\xa6\n");
+        } else if (a->rc_stage == RC_CODE) {
+            (void)snprintf(line, sizeof line, "Pair %s? It should show %s. [y/N]\n", a->rc_name, a->rc_code);
+            rc_page_add(&page, &len, line);
+            rc_page_add(&page, &len, "Say y only if the phone shows the same six digits.\n");
+        } else if (!a->rc_url[0]) {
+            rc_page_add(&page, &len, "Making the pairing offer\xe2\x80\xa6\n");
+        } else {
+            int rows = 0;
+            char *qr = tui_remote_qr(a->rc_url, 1, &rows);
+            rc_page_add(&page, &len, "Scan this with your phone's camera to pair it with this computer (it works once, for ten "
+                                "minutes):\n");
+            for (char *at = qr, *nl; at && (nl = strchr(at, '\n')) != NULL; at = nl + 1) {
+                char mark[2] = {TUI_REMOTE_QR, '\0'};
+                *nl = '\0';
+                rc_page_add(&page, &len, mark);
+                rc_page_add(&page, &len, at);
+                rc_page_add(&page, &len, "\n");
+            }
+            free(qr);
+            (void)snprintf(line, sizeof line, "%s\n", a->rc_url);
+            rc_page_add(&page, &len, line);
+            rc_page_add(&page, &len, "On an iPhone or iPad, open it, add the page to the Home Screen (Share, then Add to Home "
+                                "Screen), and pair from the Home Screen's page: notifications only reach a page installed "
+                                "there.\n");
+        }
+    } else {
+        char *ssh = tui_remote_page(&a->rc_info);
+        (void)snprintf(a->ov_title, sizeof a->ov_title, "Remote control  (c: copy the ssh command \xc2\xb7 p: pair a phone \xc2\xb7 esc: close)");
+        if (ssh) {
+            rc_page_add(&page, &len, ssh);
+            free(ssh);
+        }
+        if (a->rc_ndev < 0) {
+            rc_page_add(&page, &len, "Phones paired through the relay: unlock the credential store to list them (p, R or a "
+                                "number asks for its passphrase)\n");
+        } else if (a->rc_ndev == 0) {
+            (void)snprintf(line, sizeof line, "No phone is paired through the relay; p pairs one. pic remote is %s.\n",
+                           a->rc_running ? "running" : "not running");
+            rc_page_add(&page, &len, line);
+        } else {
+            (void)snprintf(line, sizeof line, "Phones paired through the relay (pic remote is %s; 1-%d then y unpairs one, R "
+                           "then y resets):\n", a->rc_running ? "running" : "not running", a->rc_ndev);
+            rc_page_add(&page, &len, line);
+            for (int i = 0; i < a->rc_ndev; i++) {
+                (void)snprintf(line, sizeof line, "  %d  %.8s  %s, %s\n", i + 1, a->rc_dev[i], a->rc_devname[i], a->rc_devseen[i]);
+                rc_page_add(&page, &len, line);
+            }
+        }
+        if (a->rc_confirm >= 1 && a->rc_confirm <= a->rc_ndev) {
+            (void)snprintf(a->ov_hint, sizeof a->ov_hint, "Unpair %s? [y/N]", a->rc_devname[a->rc_confirm - 1]);
+        } else if (a->rc_confirm == 9) {
+            (void)snprintf(a->ov_hint, sizeof a->ov_hint,
+                           "Reset remote control: unpair every phone and delete its keys and mailbox? [y/N]");
+        } else if (a->ov_hint[0] != 'C') { /* "Copied the command" stays */
+            a->ov_hint[0] = '\0';
+        }
+    }
+    if (a->rc_note[0]) {
+        (void)snprintf(line, sizeof line, "%s\n", a->rc_note);
+        rc_page_add(&page, &len, line);
+    }
+    free(a->ov_data);
     a->ov_data = page;
+}
+
+static void remote_open(app *a) {
+    char real[PATH_MAX];
+    tui_remote_info(&a->rc_info, a->o->self, realpath(a->o->workspace, real) ? real : a->o->workspace, a->conversation);
+    ov_open(a, OV_REMOTE, "Remote control", "");
+    ov_add(a, "", a->rc_info.command, 0);
+    ov_refilter(a);
+    a->rc_confirm = 0;
+    a->rc_note[0] = '\0';
+    rc_devices_load(a);
+    rc_render(a);
+    if (!a->ov_data) {
+        ov_free(a);
+        notice(a, RED, "out of memory");
+    }
+}
+
+/* p: pic remote pair --pipe in a child, its lines read by rc_pump. */
+static void rc_pair_start(app *a) {
+    const char *args[] = {"remote", "pair", "--pipe", NULL};
+    a->rc_note[0] = a->rc_url[0] = a->rc_name[0] = a->rc_code[0] = '\0';
+    a->rc_confirm = 0;
+    if (spawn_in(a, &a->rc_child, args, 1) != 0) {
+        (void)snprintf(a->rc_note, sizeof a->rc_note, "\xe2\x9c\x97 could not start pic remote pair");
+        rc_render(a);
+        return;
+    }
+    a->rc_pairing = 1;
+    a->rc_stage = RC_OFFER;
+    a->rc_cancel_ms = 0;
+    rc_render(a);
+}
+
+/* Unpair the phone numbered N (1-8), or reset (9), after its y. */
+static void rc_confirmed(app *a, int n) {
+    const char *args[4] = {"remote", "reset", NULL, NULL};
+    char *out = NULL;
+    if (n >= 1 && n <= a->rc_ndev) {
+        args[1] = "unpair";
+        args[2] = a->rc_dev[n - 1];
+    }
+    if (run_sync(a, args, &out) == 0) {
+        if (n == 9) {
+            (void)snprintf(a->rc_note, sizeof a->rc_note, "Reset: every phone unpaired, remote control's keys deleted.");
+        } else {
+            (void)snprintf(a->rc_note, sizeof a->rc_note, "Unpaired %s.", a->rc_devname[n - 1]);
+        }
+    } else {
+        (void)snprintf(a->rc_note, sizeof a->rc_note, "\xe2\x9c\x97 %s did not finish", n == 9 ? "the reset" : "unpairing");
+    }
+    free(out);
+    a->rc_confirm = 0;
+    rc_devices_load(a);
+}
+
+/* A key on /rc's page, out of a pairing: p, R, a phone's number, or a y for one of them. A key
+ * that needs the store while it is locked asks for the passphrase first and comes back here. */
+static void rc_key(app *a, char c) {
+    if (a->rc_confirm) {
+        int n = a->rc_confirm;
+        a->rc_confirm = 0;
+        if (c == 'y' || c == 'Y') {
+            rc_confirmed(a, n);
+        }
+        rc_render(a);
+        return;
+    }
+    if (c != 'p' && c != 'R' && !(c >= '1' && c <= '8')) {
+        return;
+    }
+    if (pic_cred_state() != PIC_CRED_OPEN) { /* pic remote's keys are sealed under the store's */
+        login_end(a);
+        (void)snprintf(a->lg_provider, sizeof a->lg_provider, "remote control");
+        a->lg_request = 1;
+        a->lg_after = AFTER_RC;
+        a->rc_after = c;
+        a->lg = pic_cred_state() == PIC_CRED_NEW ? LG_PASS_NEW : LG_PASS;
+        return;
+    }
+    a->ov_hint[0] = '\0';
+    a->rc_note[0] = '\0';
+    if (c == 'p') {
+        rc_pair_start(a);
+        return;
+    }
+    a->rc_confirm = c == 'R' ? 9 : c - '0' <= a->rc_ndev ? c - '0' : 0;
+    rc_render(a);
+}
+
+/* The store opened for a key on /rc's page: the phones are listed, then the key goes on. */
+static void rc_after_unlock(app *a) {
+    char c = a->rc_after;
+    a->rc_after = '\0';
+    if (a->ov != OV_REMOTE) {
+        return;
+    }
+    rc_devices_load(a);
+    rc_render(a);
+    if (c) {
+        rc_key(a, c);
+    }
+}
+
+/* Esc: a pairing is asked to stop (the phone hears no); a stubborn one is killed after 3 s. */
+static void rc_cancel(app *a) {
+    if (!a->rc_cancel_ms) {
+        (void)kill(a->rc_child.pid, SIGTERM);
+        a->rc_cancel_ms = now_ms();
+        rc_render(a);
+    }
+}
+
+/* The pairing's lines and, once it has ended, the list again with what happened. */
+static void rc_pump(app *a) {
+    child *c = &a->rc_child;
+    int done = drain(c), status = 0;
+    char *nl;
+    while (c->outbuf.buf && (nl = memchr(c->outbuf.buf, '\n', c->outbuf.len))) {
+        size_t used = (size_t)(nl - c->outbuf.buf) + 1;
+        *nl = '\0';
+        if (c->outbuf.buf[0] == '{') {
+            char *type = jget(a, c->outbuf.buf, "$.type");
+            if (type && strcmp(type, "offer") == 0) {
+                char *url = jget(a, c->outbuf.buf, "$.url");
+                (void)snprintf(a->rc_url, sizeof a->rc_url, "%s", url ? url : "");
+                free(url);
+            } else if (type && strcmp(type, "code") == 0) {
+                char *name = jget(a, c->outbuf.buf, "$.name"), *code = jget(a, c->outbuf.buf, "$.code");
+                (void)snprintf(a->rc_name, sizeof a->rc_name, "%s", name ? name : "");
+                (void)snprintf(a->rc_code, sizeof a->rc_code, "%s", code ? code : "");
+                a->rc_stage = RC_CODE;
+                free(name);
+                free(code);
+            } else if (type && strcmp(type, "paired") == 0) {
+                (void)snprintf(a->rc_note, sizeof a->rc_note, "Paired %s. Run pic remote to reach this computer from it.",
+                               a->rc_name);
+            } else if (type && strcmp(type, "refused") == 0) {
+                (void)snprintf(a->rc_note, sizeof a->rc_note, "Not paired.");
+            } else if (type && strcmp(type, "expired") == 0) {
+                (void)snprintf(a->rc_note, sizeof a->rc_note, "The pairing offer expired.");
+            } else if (type && strcmp(type, "cancelled") == 0) {
+                (void)snprintf(a->rc_note, sizeof a->rc_note, "Pairing cancelled.");
+            } else if (type && strcmp(type, "error") == 0) {
+                char *m = jget(a, c->outbuf.buf, "$.message");
+                (void)snprintf(a->rc_note, sizeof a->rc_note, "\xe2\x9c\x97 %s", m ? m : "pairing failed");
+                free(m);
+            }
+            free(type);
+        }
+        memmove(c->outbuf.buf, c->outbuf.buf + used, c->outbuf.len - used + 1);
+        c->outbuf.len -= used;
+    }
+    if (a->rc_cancel_ms > 0 && now_ms() - a->rc_cancel_ms > 3000) {
+        (void)kill(c->pid, SIGKILL);
+        a->rc_cancel_ms = -1;
+    }
+    if (done) {
+        while (waitpid(c->pid, &status, 0) < 0 && errno == EINTR) {
+        }
+        if (c->in >= 0) {
+            close(c->in);
+        }
+        if (!a->rc_note[0]) {
+            (void)snprintf(a->rc_note, sizeof a->rc_note, a->rc_cancel_ms ? "Pairing cancelled." : "Not paired.");
+        }
+        free(c->outbuf.buf);
+        free(c->errbuf.buf);
+        memset(c, 0, sizeof *c);
+        c->in = c->out = c->err = -1;
+        a->rc_pairing = 0;
+        a->rc_cancel_ms = 0;
+        if (a->ov == OV_REMOTE) {
+            rc_devices_load(a);
+        }
+    }
+    if (a->ov == OV_REMOTE) {
+        rc_render(a);
+    }
+}
+
+/* A key while pairing: y or n once the code is up; Esc cancels. 1 when it was taken. */
+static void rc_pair_key(app *a, char c) {
+    if (a->rc_stage == RC_CODE && (c == 'y' || c == 'Y' || c == 'n' || c == 'N')) {
+        const char *say = c == 'y' || c == 'Y' ? "y\n" : "n\n";
+        if (a->rc_child.in >= 0 && write(a->rc_child.in, say, 2) != 2) {
+            (void)kill(a->rc_child.pid, SIGTERM);
+        }
+        a->rc_stage = RC_ANSWERED;
+        rc_render(a);
+    }
 }
 
 /* /share: the page goes to a secret gist, after a yes. */
@@ -4017,7 +4338,11 @@ static void ov_enter(app *a) {
         break;
     }
     case OV_REMOTE:
-        ov_free(a);
+        if (a->rc_pairing) {
+            rc_cancel(a);
+        } else {
+            ov_free(a);
+        }
         break;
     default: /* OV_SHARE */
         if (strcmp(id, "yes") == 0) {
@@ -4156,6 +4481,15 @@ static void overlay_key(app *a, const tui_key *k) {
             tree_open(a, a->branch_at);
             break;
         }
+        if (a->ov == OV_REMOTE && a->rc_pairing) { /* the pairing stops; the page stays */
+            rc_cancel(a);
+            break;
+        }
+        if (a->ov == OV_REMOTE && a->rc_confirm) {
+            a->rc_confirm = 0;
+            rc_render(a);
+            break;
+        }
         ov_free(a);
         break;
     case TUI_KEY_BACKSPACE:
@@ -4171,9 +4505,13 @@ static void overlay_key(app *a, const tui_key *k) {
         break;
     case TUI_KEY_CHAR:
         if (a->ov == OV_REMOTE) {
-            if ((k->text[0] == 'c' || k->text[0] == 'C') && a->ov_n) {
+            if (a->rc_pairing) {
+                rc_pair_key(a, k->text[0]);
+            } else if (!a->rc_confirm && (k->text[0] == 'c' || k->text[0] == 'C') && a->ov_n) {
                 copy_text(a->ov_id[0]);
                 (void)snprintf(a->ov_hint, sizeof a->ov_hint, "Copied the command to the clipboard");
+            } else {
+                rc_key(a, k->text[0]);
             }
         } else if (a->ov == OV_SHARE) { /* y / N */
             if (k->text[0] == 'y' || k->text[0] == 'Y') {
@@ -5316,6 +5654,8 @@ static void login_submit(app *a) {
             draw(a);
             if (after == AFTER_RESUME) {
                 resume_unfinished(a);
+            } else if (after == AFTER_RC) {
+                rc_after_unlock(a);
             } else if (after == AFTER_COMPACT) {
                 compact_start(a, msg ? msg : "");
             } else if (msg) {
@@ -5502,7 +5842,9 @@ static void login_lines(app *a, tui_lines *tail) {
         }
         dots[3 * shown] = '\0';
         add_fit(tail, BOLD, a->lg == LG_KEY ? "Log in with an API key" : "pic's credential store", a->cols);
-        if (a->lg_request) {
+        if (a->lg_request && a->lg_after == AFTER_RC) {
+            add_fit(tail, DIM, "Remote control's keys are sealed in pic's credential store; /rc goes on once it opens.", a->cols);
+        } else if (a->lg_request) {
             (void)snprintf(line, sizeof line, "The key for %s is in pic's credential store; your message is sent once it opens.",
                            a->lg_provider);
             add_fit(tail, DIM, line, a->cols);
@@ -6874,6 +7216,15 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.lg == LG_WAIT && a.lg_child.err >= 0) {
             p[n++] = (struct pollfd){a.lg_child.err, POLLIN, 0};
         }
+        if (a.rc_pairing && a.rc_child.out >= 0) {
+            p[n++] = (struct pollfd){a.rc_child.out, POLLIN, 0};
+        }
+        if (a.rc_pairing && a.rc_child.err >= 0) {
+            p[n++] = (struct pollfd){a.rc_child.err, POLLIN, 0};
+        }
+        if (a.rc_pairing && (timeout < 0 || timeout > 200)) {
+            timeout = 200; /* a cancelled pairing's deadline */
+        }
         if (a.refreshing && timeout < 0) {
             timeout = 250; /* notice the refresh ending */
         }
@@ -6961,11 +7312,18 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.lg == LG_WAIT) {
             login_pump(&a);
         }
+        if (a.rc_pairing) {
+            rc_pump(&a);
+        }
         kp_tick(&a);
     }
     if (a.lg == LG_WAIT) { /* quitting under a sign-in: it closes its listener and ends */
         (void)kill(a.lg_child.pid, SIGTERM);
         (void)waitpid(a.lg_child.pid, NULL, 0);
+    }
+    if (a.rc_pairing) { /* quitting under a pairing: the phone hears no */
+        (void)kill(a.rc_child.pid, SIGTERM);
+        (void)waitpid(a.rc_child.pid, NULL, 0);
     }
     login_end(&a);
     if (a.bash.running) { /* quitting under a "!" command: it does not outlive pic */

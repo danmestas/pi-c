@@ -521,3 +521,67 @@ grep -qF 'pic remote: stopped' "$RO" || fail "stop: $(cat "$RO")"
 [ "$(uq "SELECT count(*) FROM picu_remote_key")" = 0 ] || fail "reset: keys"
 state | grep -qF 'mailboxes 0 ' || fail "reset: relay: $(state)"
 printf 'PASS: pic remote stops on SIGTERM; reset deletes the keys and the mailbox\n'
+
+# /rc in the terminal interface: the list, then p pairs a phone (asking for the store's passphrase
+# first, the pairing running as pic remote pair --pipe with the key handed down), Esc cancels a
+# pairing, a number then y unpairs, R then y resets. Driven on a pseudo-terminal.
+if [ -n "${DRIVE:-}" ]; then
+    TX="$T/tui.tx"
+    mkfifo "$T/tui.in"
+    env -u PIC_TEST_PASSPHRASE PIC_TEST_RC="-|testmac.local|1" "$DRIVE" "$TX" 220 70 \
+        "$PIC" --db "$DB" --workspace "$WS" --model fake/m < "$T/tui.in" > "$T/tui.out" 2>&1 &
+    TP=$!
+    bg $TP
+    exec 4> "$T/tui.in"
+    say() { printf '%s\n' "$@" >&4; }
+    plain() { perl -pe 's/\e\][^\a]*\a//g; s/\e\[[0-9;?]*[HJK]/\n/g; s/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$TX"; }
+    tx() { # PATTERN: wait for the fixed string in the screen's text (30 s)
+        i=0
+        until plain | grep -qF -- "$1"; do
+            i=$((i + 1))
+            [ "$i" -lt 300 ] || fail "tui: never saw $1: $(plain | grep -v '^\s*$' | tail -15)"
+            kill -0 "$TP" 2> /dev/null || fail "tui: the driver ended: $(cat "$T/tui.out")"
+            sleep 0.1
+        done
+    }
+    say 'expect fake/m' 'send /rc\r' 'expect unlock the credential store to list them'
+    tx 'unlock the credential store to list them'
+    # The store is locked in this process: p asks for the passphrase, then pairs.
+    say 'send p' 'expect /rc goes on once it opens' 'send remote-test-pass\r' 'expect Scan this with your phone' \
+        'expect pair from the Home Screen' # the line after the address: the address is all there
+    tx 'pair from the Home Screen'
+    URL=$(plain | grep -o "$BASE/#p1\.[A-Za-z0-9_-]*" | awk '{ if (length($0) > length(u)) u = $0 } END { print u }')
+    [ -n "$URL" ] || fail "tui pair: no address on the page"
+    phone_pair "$T/pht" "Phone TUI"
+    await "$T/pht.out" 'code '
+    code=$(sed -n 's/^code //p' "$T/pht.out")
+    say "expect Pair Phone TUI? It should show $code. [y/N]" 'send y' 'expect Paired Phone TUI. Run pic remote'
+    tx 'Paired Phone TUI. Run pic remote'
+    gone $PH
+    [ "$rc" = 0 ] || fail "tui pair: phone exit $rc: $(cat "$T/pht.out")"
+    grep -qx paired "$T/pht.out" || fail "tui pair: phone: $(cat "$T/pht.out")"
+    [ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ] || fail "tui pair: rows"
+    say 'expect Phones paired through the relay' 'expect 1-1 then y unpairs one'
+    tx 'Phone TUI, never seen'
+    printf 'PASS: /rc pairs a phone: the passphrase, the QR code and address, the code, a yes, the phone listed\n'
+    # p, then Esc before any phone answers: the offer ends and nothing is paired.
+    say 'send p' 'expect Scan this with your phone' 'send \e' 'expect Pairing cancelled.' 'expect p: pair a phone'
+    tx 'Pairing cancelled.'
+    [ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ] || fail "tui cancel: rows"
+    printf 'PASS: Esc cancels a pairing in /rc\n'
+    # 1 then n keeps it; 1 then y unpairs it.
+    say 'send 1' 'expect Unpair Phone TUI? [y/N]' 'send n' 'wait 300' 'send 1' 'expect Unpair Phone TUI? [y/N]' 'send y' \
+        'expect Unpaired Phone TUI.'
+    tx 'Unpaired Phone TUI.'
+    [ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 0 ] || fail "tui unpair: rows"
+    printf 'PASS: a number then y unpairs a phone in /rc; n keeps it\n'
+    say 'send R' 'expect Reset remote control' 'send y' 'expect Reset: every phone unpaired'
+    tx 'Reset: every phone unpaired'
+    [ "$(uq 'SELECT count(*) FROM picu_remote_key')" = 0 ] || fail "tui reset: keys"
+    state | grep -qF 'mailboxes 0 ' || fail "tui reset: relay: $(state)"
+    say 'send \e' 'wait 300' 'send \x04\x04'
+    exec 4>&-
+    gone $TP
+    [ "$rc" = 0 ] || fail "tui: driver exit $rc: $(cat "$T/tui.out")"
+    printf 'PASS: R then y resets remote control from /rc, the mailbox deleted\n'
+fi
