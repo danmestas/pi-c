@@ -93,6 +93,7 @@ grep -ohE '"--?[a-z][a-z0-9-]*"' src/main.c src/procs.c | tr -d '"' | LC_ALL=C s
         sed -E 's/.*\("//; s/"$//'
     grep -hoE 'bench_value\([a-z_]+, "[A-Z_]+", "[A-Za-z]+"' src/main.c | sed -E 's/.*, "//; s/"$//'
     grep -rhoE '"thinkingLevel:%s"' src | sed 's/%s"/MODEL/; s/^"//'
+    grep -rhoE '"activeKey:%s"' src | sed 's/%s"/PROVIDER/; s/^"//'
     grep -rhoE '#define [A-Z_]+_KEY "[a-z._]+"' src | sed -E 's/.* "//; s/"$//'
 } | LC_ALL=C sort -u > "$T/settings"
 {

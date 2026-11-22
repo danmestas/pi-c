@@ -372,8 +372,8 @@ static void gemini_free(pic_provider *p) {
     p->state = NULL;
 }
 
-int pic_provider_gemini_new(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
-                            size_t errcap) {
+static int gemini_open(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
+                       size_t errcap) {
     char endpoint[512];
     pge_state *st = calloc(1, sizeof *st);
     p->reply = gemini_reply;
@@ -394,3 +394,15 @@ int pic_provider_gemini_new(pic_provider *p, const pic_model *m, const char *url
     st->net = pic_net_new(err, errcap);
     return st->net ? 0 : -1;
 }
+
+/* No long retention is asked for: a cache lives 300 seconds whatever the
+ * setting. */
+static long gemini_cache_long(const pic_model *m) {
+    (void)m;
+    return 300;
+}
+
+/* Tool-call ids take the default rule, and no images are sent. */
+const pic_provider_adapter pic_gemini_adapter = {
+    PIC_API_GEMINI, "google-generative-ai", gemini_open, gemini_cache_long, NULL, NULL, 0, NULL,
+};

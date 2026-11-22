@@ -1,5 +1,10 @@
 /* Messages API adapter: the request built from the journal, streamed through
- * the shared POST (provider_http.c) and the event decoder (anthropic.c). */
+ * the shared POST (provider_http.c) and the event decoder (anthropic.c), and
+ * the API's rules registered with core as pic_anthropic_adapter.
+ *
+ * The API's limits that core's caps sit under: 5MB of base64 and 8000px a
+ * side per image (image.h), 32MB a request, and 2000px images asked for past
+ * 20 of them (pic.h's request image budget; pic does not resize). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -150,7 +155,10 @@ static char *build_body(pic_store *s, const state *st, const char *level, int64_
     char thinking[128], config[64];
     long max_tokens = thinking_request(&st->model, level, thinking, sizeof thinking, config, sizeof config);
     sqlite3_stmt *q = NULL;
-    const char *cc = pic_cache_control(pic_cache_retention(), st->model.compat.supports_long_cache);
+    pic_cache retention = pic_cache_retention();
+    const char *cc = retention == PIC_CACHE_NONE
+                         ? NULL
+                         : pic_anthropic_cache_control(retention == PIC_CACHE_LONG && st->model.compat.supports_long_cache);
     char *body = NULL, *system_prompt = pic_session_text(s, submission, "system_prompt"),
          *tools = pic_session_text(s, submission, "tools");
     if (!system_prompt || !tools) {
@@ -273,7 +281,7 @@ static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, in
     }
     out->native = d.dec.msg.content;
     d.dec.msg.content = NULL;
-    out->neutral = out->native ? pic_neutral_from_anthropic(s->db, out->native) : NULL;
+    out->neutral = out->native ? pic_anthropic_neutral(s->db, out->native) : NULL;
     out->stop_reason = stop_reason(d.dec.msg.stop_reason);
     out->usage = d.dec.msg.usage ? pic_strdup(d.dec.msg.usage) : NULL;
     out->request_id = request_id[0] ? pic_strdup(request_id) : NULL;
@@ -319,7 +327,7 @@ static int anthropic_summarize(pic_provider *p, pic_store *s, const char *system
         (void)snprintf(err, errcap, "the summary hit the token cap and is incomplete");
         return -1;
     }
-    neutral = pic_neutral_from_anthropic(s->db, d.dec.msg.content);
+    neutral = pic_anthropic_neutral(s->db, d.dec.msg.content);
     *text = neutral ? pic_neutral_text(s->db, neutral) : NULL;
     *usage = d.dec.msg.usage ? pic_strdup(d.dec.msg.usage) : NULL;
     free(neutral);
@@ -379,8 +387,8 @@ static void anthropic_free(pic_provider *p) {
     p->state = NULL;
 }
 
-int pic_provider_anthropic_new(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
-                               size_t errcap) {
+static int anthropic_open(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
+                          size_t errcap) {
     char endpoint[512];
     state *st = calloc(1, sizeof *st);
     p->reply = anthropic_reply;
@@ -402,3 +410,27 @@ int pic_provider_anthropic_new(pic_provider *p, const pic_model *m, const char *
     st->net = pic_net_new(err, errcap);
     return st->net ? 0 : -1;
 }
+
+/* A cache_control ttl of an hour. */
+static long anthropic_cache_long(const pic_model *m) {
+    (void)m;
+    return 3600;
+}
+
+static void anthropic_image(sqlite3_str *out, const char *mime, const char *data) {
+    sqlite3_str_appendf(out, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"%s\",\"data\":\"%s\"}}", mime,
+                        data);
+}
+
+/* anthropic-user: the blocks, blank text left out; anthropic-tool: the blocks
+ * while an image is left, else the text joined. */
+static const pic_content_shape anthropic_shapes[] = {
+    {"anthropic-user", PIC_SHAPE_BLOCKS, 0, 1, 0, 0, NULL, anthropic_image},
+    {"anthropic-tool", PIC_SHAPE_BLOCKS_OR_TEXT, 1, 0, 0, 0, NULL, anthropic_image},
+};
+
+/* Tool-call ids take the default rule: [A-Za-z0-9_-], at most 64. */
+const pic_provider_adapter pic_anthropic_adapter = {
+    PIC_API_ANTHROPIC, "anthropic-messages", anthropic_open, anthropic_cache_long, NULL,
+    anthropic_shapes,  sizeof anthropic_shapes / sizeof anthropic_shapes[0], NULL,
+};

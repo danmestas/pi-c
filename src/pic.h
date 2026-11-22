@@ -11,7 +11,7 @@
 #include "models.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "17"
+#define PIC_SCHEMA_VERSION "18"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -54,6 +54,16 @@ typedef struct pic_store {
      * request whether to compact, and plans it; NULL: none, so pic never
      * compacts on its own. */
     const struct pic_context_policy *policy;
+    /* The credential the last provider request used (cred.h's name, and its
+     * label; "" for none), and what a refusal said of it: cred.h's
+     * pic_key_state (0: nothing) and, for a limit, when it lifts. */
+    char credential[160], credential_label[40], credential_provider[64];
+    int key_state, key_status;
+    long long key_until_ms;
+    /* A reply refused for its key (dead, out of credit, limited) leaves its
+     * request unfinished for the user to choose another key, model or wait
+     * (the terminal's swap prompt), instead of failing it. */
+    int hold_key_failures;
     char err[PIC_ERR_CAP];
 } pic_store;
 
@@ -143,15 +153,16 @@ typedef struct pic_provider {
 } pic_provider;
 
 /* How long, in seconds, a prompt cache written for MODEL (NULL: any model,
- * the scripted provider) lives under cacheRetention, as the providers ask
- * for it: 300 for short; long is an hour where cache_control carries a ttl
- * (Anthropic) and 24 hours where prompt_cache_retention does (OpenAI), and
- * stays 300 for a model without long retention; 0 for none. */
+ * the scripted provider) lives under cacheRetention: 300 for short; for long,
+ * what the adapter registered for the model's API says its cache lives
+ * (provider_http.h), else an hour, staying 300 for a model without long
+ * retention; 0 for none. */
 long pic_cache_seconds(const pic_model *model);
 /* Scripted provider: turn N of a submission is line N+1 of the script. */
 int pic_provider_script(pic_provider *p, const char *script);
-/* A provider for a resolved model (models.h), over pic's own HTTPS stack;
- * url, when not NULL, replaces the model's endpoint (tests). thinking is the
+/* A provider for a resolved model (models.h), made by the adapter registered
+ * for its API (provider_http.h); url, when not NULL, replaces the model's
+ * endpoint (tests). thinking is the
  * requested level (NULL or "": Pi's default, medium), clamped to what the
  * model supports. */
 int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *thinking, const char *url,
@@ -160,8 +171,6 @@ int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *
 /* Cross-provider conversion (transform.c), on a connection where
  * pic_transform_register has run. */
 int pic_transform_register(sqlite3 *db);
-/* Pi's neutral content from an Anthropic content array (malloc'd, or NULL). */
-char *pic_neutral_from_anthropic(sqlite3 *db, const char *native);
 /* The system prompt for a workspace, with its project instructions (malloc'd);
  * CONTEXT_WINDOW is the model's, in tokens (0: not known), which sizes the skill listing. */
 char *pic_system_prompt(const char *workspace, long context_window);
@@ -451,13 +460,14 @@ char *pic_session_text(pic_store *s, int64_t submission, const char *column);
     "('The following is a summary of a branch that this conversation came back from:' || char(10) ||" \
     " char(10) || '<summary>' || char(10) || " col " || '</summary>')"
 /* pic_content(seq, body, shape, vision, first) (transform.c): a user or
- * tool_result entry's text and images as JSON in an adapter's or Pi's shape,
- * NULL when it has none; images before attachment FIRST go as text. */
+ * tool_result entry's text and images as JSON in an adapter's or Pi's shape
+ * (provider_http.h's pic_content_shape), NULL when it has none; images before
+ * attachment FIRST go as text. */
 /* A request's image budget: the newest images in its context, at most
  * PIC_REQUEST_IMAGES of them and PIC_REQUEST_IMAGE_BYTES of base64, go as
- * images, older ones as Pi's placeholder. Anthropic takes 32MB a request and
- * asks for 2000px images past 20 of them (pic does not resize); OpenAI
- * takes 50MB. 20MB leaves the rest of the request room. */
+ * images, older ones as Pi's placeholder. Both sit under the strictest
+ * bundled adapter's request limits (its file says which), leaving the rest
+ * of the request room. */
 #define PIC_REQUEST_IMAGES 20
 #define PIC_REQUEST_IMAGE_BYTES (20u << 20)
 /* Pi's ImageContent blocks ({"type":"image","data":BASE64,"mimeType"}) at

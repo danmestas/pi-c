@@ -22,6 +22,31 @@ The terminal interface is a module in the pic binary (`src/tui/`). It runs each 
 `pic --json` process and knows the run only through Pi's JSON events, so a fault in the interface
 cannot touch a run.
 
+## The RPC command registry
+
+`pic --mode rpc` (`src/rpc.c`, core) answers Pi's session commands itself and hands the rest to
+components by name, without including their headers. A component declares a `pic_rpc_command`
+(`src/rpc.h`): the command's name, a one-line help, flags, and an `answer` function over a
+`pic_rpc_call`. `PIC_RPC_JOURNAL_FREE` answers with no journal open; `PIC_RPC_IMMEDIATE` answers
+at once while a request runs instead of after it. The call carries the journal (or NULL), the
+conversation id, the model, the workspace and the command line; `answer` returns 0 with `data`
+(the response's JSON, or NULL), or -1 with `err`, and sets `switched` and `next` to move to
+another conversation. The response, its `id` and the errors are core's, so a command keeps Pi's
+shape whoever answers it.
+
+To add one: declare the entry in the component (`pic_rewind_rpc` in `src/rewind.c`,
+`pic_models_rpc` and `pic_commands_rpc` in `src/listings.c`), add it to `rpc_commands` in
+`src/main.c`, and give the command its row in docs/reference/rpc-commands.md; `make test-docs`
+finds the entry by its `pic_rpc_command NAME = {"type"` declaration. A name core answers itself
+cannot be taken. Core asks the registry too: `set_model`, `cycle_model` and `get_state` read the
+model list from whatever answers `get_available_models`, and with no component the list is empty.
+
+## Provider adapters
+
+Each wire API is a bundled adapter that the composition root registers with core
+(`pic_provider_register`, `src/provider_http.h`); core finds one by the model's API and speaks
+only the neutral form. [Provider adapters](providers.md) has the interface and how to add one.
+
 ## Where the manual's facts are kept
 
 - Lapse compaction: `pic_generation.reason` (`lapse`), `idle_seconds` and `context_tokens`. Every cold
@@ -75,6 +100,28 @@ of `pic.sqlite` waits on the network. Inside the lock the row is read again: whe
 already replaced the refused token, its token is used and the refresh token, which may rotate, is
 not spent twice. A `picu_credential` made before the `oauth` kind is rebuilt once with the wider
 CHECK.
+
+### Named keys and their health
+
+A provider's extra keys are rows named `provider:label`, sealed under `key:provider:label`; the row
+named `provider` stays its default. Which one a request uses (`cred.c`, `cred_choose`): the label
+`pic_cred_override` set for the process (`--key`), else the setting `activeKey:PROVIDER`, else the
+provider's row, else its oldest named row, else the models file's literal, else the variable;
+`env` and `file` name the last two. A chosen label the provider lacks is an error, never a fall back.
+
+`picu_credential_health(name, state, reason, status, until_ms, checked_ms, remaining)` keeps, per
+credential name, the last thing a reply said: `ok`, `invalid`, `credit` or `limited` (transient
+and other failures are not written). `checked_ms` of a failure seen again keeps its first time. A
+variable's name is `env:VAR:` and twelve hex digits of HMAC-SHA256 over its value under a random
+per-install salt (`picu_meta.credential_salt`); recording one value's state drops the others' of
+the same variable. No key text is stored.
+
+`http.c` keeps the `anthropic-ratelimit-*` and `x-ratelimit-*` header lines of a response;
+`provider_http.c` hands a refusal's status, body, message and those lines to
+`pic_cred_classify`, which asks the registered `pic_cred_failure_ops` (`keyhealth.c`: vendor wording
+as data rows) or falls back on the status. A 200 records `ok`. Only a transient class is retried.
+The store carries the credential and label each request used (`s->credential`), and the loop writes
+it to `pic_generation.credential` with the attempt's outcome (schema 18).
 
 ## The behavioural reference
 

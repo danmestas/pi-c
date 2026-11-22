@@ -12,13 +12,19 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "anthropic.h"
 #include "attach.h"
 #include "commands.h"
+#include "gemini.h"
+#include "openai_chat.h"
+#include "openai_responses.h"
 #include "compact.h"
 #include "cred.h"
+#include "keyhealth.h"
 #include "help.h"
 #include "hooks.h"
 #include "inbox.h"
+#include "listings.h"
 #include "input.h"
 #include "net.h"
 #include "oauth.h"
@@ -26,6 +32,7 @@
 #include "userdb.h"
 #include "pic.h"
 #include "procs.h"
+#include "provider_http.h"
 #include "prompts.h"
 #include "rewind.h"
 #include "rpc.h"
@@ -47,6 +54,11 @@ static const char *thinking_opt;
 static int json_events, force_stream;
 /* --commands: Pi's RPC command lines on stdin steer ask and run (with --json). */
 static int main_commands;
+/* --hold-key-failures: a reply refused for its key leaves its request
+ * unfinished (the terminal's swap prompt); --key LABEL: the model's provider
+ * uses its key LABEL for this run. */
+static int hold_key_failures_opt;
+static const char *key_opt;
 /* The line mode: ask prints the conversation it joined only when it changes. */
 static int quiet;
 static char last_session[64]; /* the line mode's conversation, set by ask */
@@ -85,6 +97,7 @@ static int open_store(pic_store *s, const char *db) {
     s->trial = bench.trial;
     s->max_requests = bench.max_requests;
     s->policy = &pic_compact_policy;
+    s->hold_key_failures = hold_key_failures_opt;
     pic_lapse_configure(bench.lapse, bench.lapse_seconds, bench.lapse_floor);
     return rc;
 }
@@ -586,14 +599,18 @@ static int known_provider(const char *provider, pic_model *m) {
  * terminal, sealed into the credential store (asking for the store's
  * passphrase, or a new one the first time). Pi's `pi auth login PROVIDER
  * --api-key`. */
-static int key_login(const char *provider, const pic_model *mp) {
+static int key_login(const char *provider, const char *label, const pic_model *mp) {
     char key[2 * PIC_CRED_KEY_CAP], err[256];
     pic_model m = *mp;
     long n;
     int rc;
     if (isatty(STDIN_FILENO)) {
         char prompt[160];
-        (void)snprintf(prompt, sizeof prompt, "API key for %s: ", provider);
+        if (label) {
+            (void)snprintf(prompt, sizeof prompt, "API key \"%s\" for %s: ", label, provider);
+        } else {
+            (void)snprintf(prompt, sizeof prompt, "API key for %s: ", provider);
+        }
         n = pic_tty_secret(prompt, key, sizeof key, err, sizeof err);
     } else {
         /* read(2), not stdio: no copy of the key is left in a FILE buffer. */
@@ -625,15 +642,23 @@ static int key_login(const char *provider, const pic_model *mp) {
         fprintf(stderr, "pic: %s\n", err);
         return 1;
     }
-    rc = pic_cred_login(provider, key, err, sizeof err);
+    rc = pic_cred_login_as(provider, label, key, err, sizeof err);
     pic_cred_wipe(key, sizeof key);
     if (rc != 0) {
         fprintf(stderr, "pic: %s\n", err);
         return 1;
     }
-    printf("Saved the API key for %s, sealed, in ~/.pic/pic.sqlite.\n", provider);
+    if (label) {
+        pic_cred_used now;
+        printf("Saved the API key \"%s\" for %s, sealed, in ~/.pic/pic.sqlite.\n", label, provider);
+        if (pic_cred_active(provider, m.key_env, m.key_literal, &now) == 0 && strcmp(now.label, label) != 0) {
+            printf("Requests use \"%s\"; pic auth use %s %s makes this one active.\n", now.label, provider, label);
+        }
+    } else {
+        printf("Saved the API key for %s, sealed, in ~/.pic/pic.sqlite.\n", provider);
+    }
     if (m.key_env[0] && getenv(m.key_env) && *getenv(m.key_env)) {
-        printf("%s is set in this environment and takes precedence over the stored key.\n", m.key_env);
+        printf("%s is also set; the stored key is used (pic auth use %s env picks the variable).\n", m.key_env, provider);
     }
     return 0;
 }
@@ -667,21 +692,42 @@ static int sign_in(const char *provider, const pic_model *m, int flags) {
     }
     printf("Signed in to %s (%s). The sign-in is sealed in ~/.pic/pic.sqlite.\n", provider, pic_cred_oauth_label(provider));
     if (m->key_env[0] && getenv(m->key_env) && *getenv(m->key_env)) {
-        printf("%s is set in this environment and takes precedence over the sign-in.\n", m->key_env);
+        printf("%s is also set; the sign-in is used (pic auth use %s env picks the variable).\n", m->key_env, provider);
     }
     return 0;
 }
 
-/* pic login PROVIDER: on a terminal, a provider with a subscription sign-in
- * offers it beside an API key; otherwise the key. */
-static int login_command(const char *provider) {
+/* A key's label from --as: checked, or NULL with the error shown. */
+static const char *as_label(const char *label) {
+    char err[200];
+    if (strcmp(label, "default") == 0) {
+        return NULL;
+    }
+    if (pic_cred_label_check(label, err, sizeof err) != 0) {
+        fprintf(stderr, "pic: --as: %s\n", err);
+        return "";
+    }
+    return label;
+}
+
+/* pic login PROVIDER [--as LABEL]: on a terminal, a provider with a
+ * subscription sign-in offers it beside an API key; otherwise the key. */
+static int login_command(int argc, char **argv) {
     pic_model m;
-    const char *label;
+    const char *label, *provider = argc >= 1 ? argv[0] : NULL, *as = NULL;
+    if (argc == 3 && strcmp(argv[1], "--as") == 0) {
+        if ((as = as_label(argv[2])) && !*as) {
+            return 2;
+        }
+    } else if (argc != 1) {
+        fputs("usage: pic login PROVIDER [--as LABEL]\n", stderr);
+        return 2;
+    }
     if (known_provider(provider, &m) != 0) {
         return 1;
     }
     label = pic_cred_oauth_label(provider);
-    if (label && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
+    if (label && !as && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
         char answer[16], err[128];
         printf("How do you want to log in to %s?\n  1. %s\n  2. Paste an API key\n", provider, label);
         for (;;) {
@@ -696,20 +742,21 @@ static int login_command(const char *provider) {
                 return sign_in(provider, &m, 0);
             }
             if (n == 2) {
-                return key_login(provider, &m);
+                return key_login(provider, NULL, &m);
             }
             (void)snprintf(err, sizeof err, "Enter 1 or 2.");
             puts(err);
         }
     }
-    return key_login(provider, &m);
+    return key_login(provider, as, &m);
 }
 
-/* pic auth login PROVIDER [--api-key] [--no-browser], as Pi's: account
- * sign-in unless --api-key asks for a key; a provider without one takes a key. */
+/* pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser], as Pi's:
+ * account sign-in unless --api-key asks for a key; a provider without one
+ * takes a key. --as names an extra API key. */
 static int auth_login(int argc, char **argv) {
-    const char *provider = NULL;
-    int api_key = 0, flags = 0;
+    const char *provider = NULL, *as = NULL;
+    int api_key = 0, flags = 0, named = 0;
     pic_model m;
     for (int k = 0; k < argc; k++) {
         if (strcmp(argv[k], "--api-key") == 0) {
@@ -718,6 +765,11 @@ static int auth_login(int argc, char **argv) {
             flags |= PIC_CRED_NO_BROWSER;
         } else if (strcmp(argv[k], "--pipe") == 0) {
             flags |= PIC_CRED_PIPE;
+        } else if (strcmp(argv[k], "--as") == 0 && k + 1 < argc) {
+            named = 1;
+            if ((as = as_label(argv[++k])) && !*as) {
+                return 2;
+            }
         } else if (argv[k][0] == '-' || provider) {
             provider = NULL;
             break;
@@ -726,7 +778,7 @@ static int auth_login(int argc, char **argv) {
         }
     }
     if (!provider) {
-        fputs("usage: pic auth login PROVIDER [--api-key] [--no-browser]\n", stderr);
+        fputs("usage: pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser]\n", stderr);
         return 2;
     }
     if (api_key && (flags & PIC_CRED_NO_BROWSER)) {
@@ -736,22 +788,42 @@ static int auth_login(int argc, char **argv) {
     if (known_provider(provider, &m) != 0) {
         return 1;
     }
-    if (flags & PIC_CRED_PIPE && (api_key || !pic_cred_oauth_label(provider))) {
+    if (as && !api_key && pic_cred_oauth_label(provider)) {
+        fprintf(stderr, "pic: --as names an API key: pic auth login %s --api-key --as %s\n", provider, as);
+        return 2;
+    }
+    if (flags & PIC_CRED_PIPE && (api_key || named || !pic_cred_oauth_label(provider))) {
         fprintf(stderr, "pic: %s has no subscription sign-in\n", provider);
         return 1;
     }
-    if (api_key || !pic_cred_oauth_label(provider)) {
-        return key_login(provider, &m);
+    if (api_key || named || !pic_cred_oauth_label(provider)) {
+        return key_login(provider, as, &m);
     }
     return sign_in(provider, &m, flags);
 }
 
-static int logout_command(const char *provider) {
-    pic_cred_source was = pic_cred_source_of(provider, NULL, NULL);
-    int rc = pic_cred_logout(provider);
+/* pic logout PROVIDER[:LABEL]: the provider's own key or sign-in, or its key LABEL. */
+static int logout_command(const char *name) {
+    char provider[128], *colon;
+    pic_cred_source was;
+    int rc;
+    (void)snprintf(provider, sizeof provider, "%s", name);
+    if ((colon = strchr(provider, ':'))) {
+        *colon = '\0';
+        if (strcmp(colon + 1, "default") == 0) {
+            name = provider;
+            colon = NULL;
+        }
+    }
+    was = colon ? PIC_CRED_STORED_KEY : pic_cred_stored(provider) ? pic_cred_source_of(provider, NULL, NULL) : PIC_CRED_NONE;
+    rc = pic_cred_logout(name);
     if (rc < 0) {
         fputs("pic: cannot write ~/.pic/pic.sqlite\n", stderr);
         return 1;
+    }
+    if (colon) {
+        printf(rc ? "Removed the API key \"%s\" for %s.\n" : "No key named \"%s\" is stored for %s.\n", colon + 1, provider);
+        return 0;
     }
     printf(!rc ? "No stored credentials for %s. Environment variables and models.json config are unchanged.\n"
            : was == PIC_CRED_STORED_OAUTH
@@ -761,52 +833,203 @@ static int logout_command(const char *provider) {
     return 0;
 }
 
-static int print_status(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
-    char added[32], used[32], how[96], src[200];
-    time_t t = (time_t)(created_ms / 1000);
-    struct tm tm;
-    const char *label = pic_cred_oauth_label(name);
-    int *n = ctx;
-    (void)strftime(added, sizeof added, "%Y-%m-%d %H:%M", localtime_r(&t, &tm));
-    t = (time_t)(used_ms / 1000);
-    if (used_ms) {
-        (void)strftime(used, sizeof used, "%Y-%m-%d %H:%M", localtime_r(&t, &tm));
+/* pic auth use PROVIDER LABEL: requests to PROVIDER use its key LABEL from now on. */
+static int use_command(const char *provider, const char *label) {
+    pic_model m;
+    char err[256];
+    if (known_provider(provider, &m) != 0) {
+        return 1;
     }
-    (void)snprintf(how, sizeof how, "%s", strcmp(kind, "oauth") != 0 ? "API key" : label ? label : "subscription sign-in");
-    pic_provider_source(name, src, sizeof src);
-    printf("%-20s %-24s added %s  %s%s  [%s]\n", name, how, added, used_ms ? "last used " : "never used", used_ms ? used : "",
-           src);
-    (*n)++;
+    if (pic_cred_use(provider, label, m.key_env, m.key_literal, err, sizeof err) != 0) {
+        fprintf(stderr, "pic: %s\n", err);
+        return 1;
+    }
+    printf("Requests to %s use the key \"%s\".\n", provider, label);
     return 0;
 }
 
-/* pic auth status: each stored credential, how it signs in, and when it was
- * stored and last used, then the source each provider's requests use (a stored credential
- * first, then the models file's apiKey, then the variable; no value is read). */
-static int print_unstored(void *ctx, const char *provider) {
-    char src[200];
-    int *n = ctx;
-    if (pic_cred_stored(provider)) {
+/* The provider whose variable VAR is, or whose variable VAR extends
+ * (ANTHROPIC_API_KEY_2): the longest such. */
+typedef struct {
+    const char *var;
+    char provider[64];
+    size_t best;
+} import_find;
+
+static int import_match(void *ctx, const char *provider) {
+    import_find *f = ctx;
+    pic_model m;
+    char err[256], name[128];
+    size_t n;
+    (void)snprintf(name, sizeof name, "%s/x", provider);
+    if (pic_model_resolve(name, &m, err, sizeof err) != 0 || !m.key_env[0]) {
         return 0;
     }
-    pic_provider_source(provider, src, sizeof src);
-    if (strcmp(src, "none") != 0 && strcmp(src, "unknown") != 0) {
-        printf("%-20s not stored             [%s]\n", provider, src);
-        (*n)++;
+    n = strlen(m.key_env);
+    if (n > f->best && strncmp(f->var, m.key_env, n) == 0 && (f->var[n] == '\0' || f->var[n] == '_')) {
+        (void)snprintf(f->provider, sizeof f->provider, "%s", provider);
+        f->best = n;
+    }
+    return 0;
+}
+
+/* pic auth import VAR [PROVIDER] [--as LABEL]: seals the variable's value once. */
+static int import_command(int argc, char **argv) {
+    const char *var = NULL, *provider = NULL, *as = NULL, *value;
+    char err[256], row[PIC_CRED_NAME_CAP];
+    import_find f = {NULL, "", 0};
+    pic_model m;
+    int force = 0;
+    size_t en;
+    for (int k = 0; k < argc; k++) {
+        if (strcmp(argv[k], "--force") == 0) {
+            force = 1;
+        } else if (strcmp(argv[k], "--as") == 0 && k + 1 < argc) {
+            if ((as = as_label(argv[++k])) && !*as) {
+                return 2;
+            }
+        } else if (argv[k][0] == '-' || (var && provider)) {
+            var = NULL;
+            break;
+        } else if (!var) {
+            var = argv[k];
+        } else {
+            provider = argv[k];
+        }
+    }
+    if (!var) {
+        fputs("usage: pic auth import VAR [PROVIDER] [--as LABEL] [--force]\n", stderr);
+        return 2;
+    }
+    if (!provider) {
+        f.var = var;
+        (void)pic_providers_each(import_match, &f);
+        if (!f.provider[0]) {
+            fprintf(stderr, "pic: no provider reads %s: name it (pic auth import %s PROVIDER)\n", var, var);
+            return 2;
+        }
+        provider = f.provider;
+    }
+    if (known_provider(provider, &m) != 0) {
+        return 1;
+    }
+    /* A variable that is not the provider's own (or a variant: ANTHROPIC_API_KEY_2) is likely a mistake (PATH, a token for something else). */
+    en = strlen(m.key_env);
+    if (!force && (!en || strncmp(var, m.key_env, en) != 0 || (var[en] != '\0' && var[en] != '_'))) {
+        fprintf(stderr, "pic: %s is not the variable %s reads (%s): add --force to seal it anyway\n", var, provider,
+                en ? m.key_env : "none");
+        return 2;
+    }
+    value = getenv(var);
+    if (!value || !*value) {
+        fprintf(stderr, "pic: %s is not set\n", var);
+        return 1;
+    }
+    (void)snprintf(row, sizeof row, as ? "%s:%s" : "%s", provider, as ? as : "");
+    if (pic_cred_stored(row)) {
+        fprintf(stderr, as ? "pic: %s already has a key named \"%s\": pic auth logout %s:%s first\n"
+                           : "pic: %s already has its own key%s: name this one with --as LABEL\n",
+                provider, as ? as : "", provider, as ? as : "");
+        return 1;
+    }
+    if (pic_cred_login_as(provider, as, value, err, sizeof err) != 0) {
+        fprintf(stderr, "pic: %s\n", err);
+        return 1;
+    }
+    printf("Sealed %s as the key \"%s\" for %s in ~/.pic/pic.sqlite; the variable can go.\n", var, as ? as : "default",
+           provider);
+    return 0;
+}
+
+/* ---- pic auth status: every key of every provider, with what pic knows of it */
+
+typedef struct {
+    int n;
+    int stored_active; /* the provider's key in use is a stored one */
+    long long now;
+    int stored; /* stored credentials seen */
+} status_ctx;
+
+static int status_entry(void *ctx, const pic_cred_entry *e) {
+    status_ctx *c = ctx;
+    char label[48], how[64], state[160];
+    pic_key_health h;
+    (void)snprintf(label, sizeof label, "%s%s", e->label, e->active ? "*" : "");
+    if (strcmp(e->kind, "oauth") == 0) {
+        const char *sign = pic_cred_oauth_label(e->provider);
+        (void)snprintf(how, sizeof how, "%s", sign ? sign : "subscription sign-in");
+    } else if (strcmp(e->kind, "env") == 0) {
+        (void)snprintf(how, sizeof how, "%s", e->env);
+    } else if (strcmp(e->kind, "file") == 0) {
+        (void)snprintf(how, sizeof how, "models.json apiKey");
+    } else {
+        (void)snprintf(how, sizeof how, "API key");
+    }
+    (void)pic_cred_health_of(e->name, &h);
+    if (!e->active && c->stored_active && (strcmp(e->kind, "env") == 0 || strcmp(e->kind, "file") == 0)) {
+        (void)snprintf(state, sizeof state, "not used: a stored key wins");
+    } else {
+        pic_keyhealth_phrase(&h, c->now, state, sizeof state);
+    }
+    printf("%-12s %-10s %-22s %s\n", e->provider, label, how, state);
+    c->n++;
+    return 0;
+}
+
+static int status_provider(void *ctx, const char *provider) {
+    status_ctx *c = ctx;
+    pic_model m;
+    char err[256], name[128];
+    pic_cred_source src;
+    (void)snprintf(name, sizeof name, "%s/x", provider);
+    if (pic_model_resolve(name, &m, err, sizeof err) != 0) {
+        return 0;
+    }
+    src = pic_cred_source_of(provider, m.key_env, m.key_literal);
+    c->stored_active = src == PIC_CRED_STORED_KEY || src == PIC_CRED_STORED_OAUTH;
+    (void)pic_cred_entries(provider, m.key_env, m.key_literal, status_entry, c);
+    if (src == PIC_CRED_NONE && pic_cred_stored(provider) == 0) {
+        char why[200];
+        pic_cred_describe(provider, m.key_env, m.key_literal, why, sizeof why);
+        if (strcmp(why, "none") != 0) { /* a chosen key it does not have */
+            printf("%-12s %-10s %-22s %s\n", provider, "-", "", why);
+        }
+    }
+    return 0;
+}
+
+/* Stored rows of providers pic does not know (a provider gone from the
+ * catalog): listed too, so they can be removed. */
+static int status_orphan(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
+    status_ctx *c = ctx;
+    char provider[128], probe[160], err[256];
+    pic_model m;
+    (void)kind;
+    (void)created_ms;
+    (void)used_ms;
+    c->stored++;
+    (void)snprintf(provider, sizeof provider, "%.*s", (int)strcspn(name, ":"), name);
+    (void)snprintf(probe, sizeof probe, "%s/x", provider);
+    if (pic_model_resolve(probe, &m, err, sizeof err) != 0 || strcmp(m.provider, provider) != 0) {
+        printf("%-12s %-10s %-22s %s\n", provider, strchr(name, ':') ? strchr(name, ':') + 1 : "default", "API key",
+               "unknown provider");
+        c->n++;
     }
     return 0;
 }
 
 static int auth_status(void) {
-    int n = 0, others = 0;
-    if (pic_cred_each(print_status, &n) != 0) {
+    status_ctx c = {0, 0, (long long)(pic_platform_get()->wall_ns() / 1000000), 0};
+    if (!pic_userdb(NULL, 0)) {
         fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
         return 1;
     }
-    if (n == 0) {
+    (void)pic_providers_each(status_provider, &c);
+    c.stored = 0;
+    (void)pic_cred_each(status_orphan, &c);
+    if (c.stored == 0) {
         puts("No stored credentials (pic auth login PROVIDER signs in or stores a key).");
     }
-    (void)pic_providers_each(print_unstored, &others);
     return 0;
 }
 
@@ -829,8 +1052,8 @@ static int print_key(void *ctx, const char *name, const char *kind, long long cr
 static int user_command(int argc, char **argv, const char *workspace) {
     char real[PATH_MAX];
     const char *ws = realpath(workspace, real) ? real : workspace;
-    if (strcmp(argv[0], "login") == 0 && argc == 2) {
-        return login_command(argv[1]);
+    if (strcmp(argv[0], "login") == 0 && argc >= 2) {
+        return login_command(argc - 1, argv + 1);
     }
     if (strcmp(argv[0], "logout") == 0 && argc == 2) {
         return logout_command(argv[1]);
@@ -840,6 +1063,12 @@ static int user_command(int argc, char **argv, const char *workspace) {
     }
     if (strcmp(argv[0], "auth") == 0 && argc == 3 && strcmp(argv[1], "logout") == 0) {
         return logout_command(argv[2]);
+    }
+    if (strcmp(argv[0], "auth") == 0 && argc == 4 && strcmp(argv[1], "use") == 0) {
+        return use_command(argv[2], argv[3]);
+    }
+    if (strcmp(argv[0], "auth") == 0 && argc >= 3 && strcmp(argv[1], "import") == 0) {
+        return import_command(argc - 2, argv + 2);
     }
     if (strcmp(argv[0], "auth") == 0 && argc == 2 && strcmp(argv[1], "status") == 0) {
         return auth_status();
@@ -2221,8 +2450,134 @@ static int tool_option(const char *a) {
     return strcmp(a, "--tools") == 0 || strcmp(a, "-t") == 0 ? 1 : strcmp(a, "--exclude-tools") == 0 || strcmp(a, "-xt") == 0 ? 2 : 0;
 }
 
-/* The RPC commands components answer. */
-static const pic_rpc_command *const rpc_commands[] = {&pic_rewind_rpc};
+/* ---- RPC: the keys (pic additions; Pi has one credential per provider) ---- */
+
+static void rpc_keys_str(sqlite3_str *out, const char *v) {
+    sqlite3_str_appendchar(out, 1, '"');
+    for (; v && *v; v++) {
+        unsigned char c = (unsigned char)*v;
+        if (c == '"' || c == '\\') {
+            sqlite3_str_appendf(out, "\\%c", c);
+        } else if (c < 0x20) {
+            sqlite3_str_appendf(out, "\\u%04x", c);
+        } else {
+            sqlite3_str_appendchar(out, 1, (char)c);
+        }
+    }
+    sqlite3_str_appendchar(out, 1, '"');
+}
+
+typedef struct {
+    sqlite3_str *out;
+    const char *only;
+    int n;
+    long long now;
+} rpc_keys;
+
+static int rpc_key_entry(void *ctx, const pic_cred_entry *e) {
+    rpc_keys *k = ctx;
+    pic_key_health h;
+    (void)pic_cred_health_of(e->name, &h);
+    sqlite3_str_appendall(k->out, k->n++ ? ",{\"provider\":" : "{\"provider\":");
+    rpc_keys_str(k->out, e->provider);
+    sqlite3_str_appendall(k->out, ",\"label\":");
+    rpc_keys_str(k->out, e->label);
+    sqlite3_str_appendall(k->out, ",\"kind\":");
+    rpc_keys_str(k->out, e->kind);
+    sqlite3_str_appendf(k->out, ",\"active\":%s,\"state\":", e->active ? "true" : "false");
+    rpc_keys_str(k->out, pic_key_state_name(h.state));
+    if (h.status) {
+        sqlite3_str_appendf(k->out, ",\"status\":%d", h.status);
+    }
+    if (h.until_ms) {
+        sqlite3_str_appendf(k->out, ",\"until\":%lld", h.until_ms);
+    }
+    if (h.checked_ms) {
+        sqlite3_str_appendf(k->out, ",\"checked\":%lld", h.checked_ms);
+    }
+    if (h.has_remaining) {
+        sqlite3_str_appendf(k->out, ",\"remaining\":%.2f", h.remaining);
+    }
+    if (e->env) {
+        sqlite3_str_appendall(k->out, ",\"env\":");
+        rpc_keys_str(k->out, e->env);
+    }
+    if (h.reason[0]) {
+        sqlite3_str_appendall(k->out, ",\"reason\":");
+        rpc_keys_str(k->out, h.reason);
+    }
+    sqlite3_str_appendchar(k->out, 1, '}');
+    return 0;
+}
+
+static int rpc_key_provider(void *ctx, const char *provider) {
+    rpc_keys *k = ctx;
+    pic_model m;
+    char err[256], name[128];
+    (void)snprintf(name, sizeof name, "%s/x", provider);
+    if ((k->only && strcmp(k->only, provider) != 0) || pic_model_resolve(name, &m, err, sizeof err) != 0) {
+        return 0;
+    }
+    return pic_cred_entries(provider, m.key_env, m.key_literal, rpc_key_entry, k) != 0;
+}
+
+/* get_credentials [provider]: every key of every provider (or one), with what pic knows of it; never a value. */
+static int rpc_get_credentials(pic_rpc_call *c) {
+    sqlite3 *udb = pic_userdb(c->err, sizeof c->err);
+    char *only = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.provider')", 1, c->line) : NULL;
+    rpc_keys k = {sqlite3_str_new(NULL), NULL, 0, (long long)(pic_platform_get()->wall_ns() / 1000000)};
+    char *json;
+    if (!udb) {
+        sqlite3_free(sqlite3_str_finish(k.out));
+        return -1;
+    }
+    k.only = only;
+    sqlite3_str_appendall(k.out, "{\"credentials\":[");
+    (void)pic_providers_each(rpc_key_provider, &k);
+    sqlite3_str_appendall(k.out, "]}");
+    json = sqlite3_str_finish(k.out);
+    c->data = json ? pic_strdup(json) : NULL;
+    sqlite3_free(json);
+    free(only);
+    return 0;
+}
+
+/* set_credential provider label: this RPC process's requests to provider use its key label from the next one; the saved choice (pic auth use) is left alone. */
+static int rpc_set_credential(pic_rpc_call *c) {
+    sqlite3 *udb = pic_userdb(c->err, sizeof c->err);
+    char *provider = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.provider')", 1, c->line) : NULL;
+    char *label = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.label')", 1, c->line) : NULL;
+    pic_model m;
+    char name[128];
+    int rc = -1;
+    c->data = NULL;
+    (void)snprintf(name, sizeof name, "%s/x", provider ? provider : "");
+    if (!provider || !label) {
+        (void)snprintf(c->err, sizeof c->err, "set_credential needs provider and label");
+    } else if (pic_model_resolve(name, &m, c->err, sizeof c->err) != 0 || strcmp(m.provider, provider) != 0) {
+        (void)snprintf(c->err, sizeof c->err, "unknown provider %s", provider);
+    } else {
+        if (pic_cred_has(provider, label, m.key_env, m.key_literal)) {
+            pic_cred_override(provider, label); /* this process's requests only; pic auth use saves a choice */
+            rc = 0;
+        } else {
+            (void)snprintf(c->err, sizeof c->err, "%s has no key named \"%.40s\": pic auth status lists its keys", provider,
+                           label);
+        }
+    }
+    free(provider);
+    free(label);
+    return rc;
+}
+
+static const pic_rpc_command main_get_credentials = {"get_credentials", "every provider's keys with what pic knows of each",
+                                                     PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_get_credentials};
+static const pic_rpc_command main_set_credential = {"set_credential", "the key this process's requests to a provider use",
+                                                    PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_set_credential};
+
+/* The RPC command registry: the commands components answer. */
+static const pic_rpc_command *const rpc_commands[] = {&pic_rewind_rpc, &pic_models_rpc, &pic_commands_rpc, &main_get_credentials,
+                                                      &main_set_credential};
 
 int main(int argc, char **argv) {
     const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL, *theme = NULL;
@@ -2249,6 +2604,12 @@ int main(int argc, char **argv) {
     }
     pic_cred_adopt(); /* the master key a parent pic handed over, before anything can spawn */
     pic_cred_oauth_register(pic_oauth_ops()); /* the subscription sign-ins (oauth_*.c) */
+    pic_cred_health_register(&pic_keyhealth_ops); /* what a refusal means for the key (keyhealth.c) */
+    /* the wire APIs (provider_*.c): request building, stream decoding, id rules, shapes, cache lifetimes */
+    (void)pic_provider_register(&pic_anthropic_adapter);
+    (void)pic_provider_register(&pic_chat_adapter);
+    (void)pic_provider_register(&pic_responses_adapter);
+    (void)pic_provider_register(&pic_gemini_adapter);
     if (argc > 1 && strcmp(argv[1], "help") == 0) { /* the manual, compiled in */
         return pic_help_command(argc - 2, argv + 2);
     }
@@ -2262,8 +2623,10 @@ int main(int argc, char **argv) {
         }
     }
     while (i < argc && (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 ||
-                        strcmp(argv[i], "--commands") == 0 || tool_switch(argv[i]))) {
-        if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 || strcmp(argv[i], "--commands") == 0) {
+                        strcmp(argv[i], "--commands") == 0 || strcmp(argv[i], "--hold-key-failures") == 0 || tool_switch(argv[i]))) {
+        if (strcmp(argv[i], "--hold-key-failures") == 0) {
+            hold_key_failures_opt = 1;
+        } else if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 || strcmp(argv[i], "--commands") == 0) {
             *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &main_commands) = 1;
         } else if (tool_switch(argv[i]) == 1) {
             no_tools_opt = 1;
@@ -2312,6 +2675,11 @@ int main(int argc, char **argv) {
             i++;
             continue;
         }
+        if (strcmp(argv[i], "--hold-key-failures") == 0) {
+            hold_key_failures_opt = 1;
+            i++;
+            continue;
+        }
         if (tool_switch(argv[i])) {
             *(tool_switch(argv[i]) == 1 ? &no_tools_opt : &no_builtin_opt) = 1;
             i++;
@@ -2349,6 +2717,14 @@ int main(int argc, char **argv) {
                 return usage();
             }
             context_window = v;
+        } else if (strcmp(argv[i], "--key") == 0) {
+            char why[160];
+            if (strcmp(argv[i + 1], "default") != 0 && strcmp(argv[i + 1], "env") != 0 && strcmp(argv[i + 1], "file") != 0 &&
+                pic_cred_label_check(argv[i + 1], why, sizeof why) != 0) {
+                fprintf(stderr, "pic: --key: %s\n", why);
+                return 2;
+            }
+            key_opt = argv[i + 1];
         } else if (strcmp(argv[i], "--trial") == 0) {
             trial_opt = argv[i + 1];
         } else if (strcmp(argv[i], "--max-requests") == 0) {
@@ -2501,6 +2877,19 @@ int main(int argc, char **argv) {
         ro.self = self;
         ro.show_qr = remote_show_qr;
         return pic_remote_main(&ro, argc - i - 1, argv + i + 1);
+    }
+    if (key_opt) { /* --key: the provider the model resolves to uses that key for this run, or nothing runs */
+        pic_model km;
+        char why[256];
+        if (pic_model_resolve(model, &km, why, sizeof why) != 0) {
+            fprintf(stderr, "pic: --key: %s\n", why);
+            return 2;
+        }
+        if (!pic_cred_has(km.provider, key_opt, km.key_env, km.key_literal)) {
+            fprintf(stderr, "pic: no key \"%s\" for %s (pic auth status lists its keys)\n", key_opt, km.provider);
+            return 2;
+        }
+        pic_cred_override(km.provider, key_opt);
     }
     if (i < argc && strcmp(argv[i], "ps") == 0) { /* picu_proc in ~/.pic/pic.sqlite */
         return pic_ps_command(argc - i - 1, argv + i + 1);
@@ -2688,6 +3077,7 @@ int main(int argc, char **argv) {
         t.exclude_tools = exclude_opt;
         t.no_tools = no_tools_opt;
         t.no_builtin_tools = no_builtin_opt;
+        t.key = key_opt;
         return pic_tui_main(&t);
     }
     if (strcmp(argv[i], "chat") == 0 && argc - i == 1) {

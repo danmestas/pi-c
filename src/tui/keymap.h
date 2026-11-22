@@ -18,6 +18,7 @@ enum {
     TUI_ACT_REDRAW,
     TUI_ACT_SEARCH_TOGGLE, TUI_ACT_SEARCH_NEXT, TUI_ACT_SEARCH_PREV, TUI_ACT_SEARCH_CLOSE,
     TUI_ACT_HISTORY_SEARCH,
+    TUI_ACT_CREDENTIAL_SELECT,
 };
 
 /* A key as Pi writes it: modifiers and one base key ("shift+ctrl+p", "pageUp", "]"). */

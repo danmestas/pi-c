@@ -5,6 +5,8 @@
  * Usage: fake_server PORT_FILE LOG_DIR DEADLINE_SECONDS SPEC...
  *   sse:FILE            200, chunked, FILE in 97-byte chunks
  *   status:CODE:FILE    CODE with FILE as the body (- for none), Retry-After: 0
+ *   head:CODE:FILE:H    CODE with FILE as the body (- for none) and the header
+ *                       lines H, '|' between them ("retry-after: 900|x-a: 1")
  *   retry:CODE:SECS     CODE with no body, Retry-After: SECS
  *   cut:FILE:N          200, chunked, the first N bytes of FILE, then close
  *   hang:FILE:N         200, chunked, the first N bytes of FILE, then hold
@@ -147,6 +149,32 @@ static void respond(int fd, const char *spec) {
                      "request-id: req_fake\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                      code, secs ? atoi(secs + 1) : 0);
         (void)send_all(fd, head, (size_t)h);
+        return;
+    }
+    if (strcmp(kind, "head") == 0) {
+        char head[2048], path[1024], extra[1024];
+        int code = atoi(rest), h;
+        const char *p = strchr(rest, ':'), *q = p ? strchr(p + 1, ':') : NULL;
+        if (!p || !q) {
+            die("bad head spec");
+        }
+        (void)snprintf(path, sizeof path, "%.*s", (int)(q - p - 1), p + 1);
+        (void)snprintf(extra, sizeof extra, "%s", q + 1);
+        for (char *c = extra; *c; c++) {
+            if (*c == '|') {
+                *c = '\n';
+            }
+        }
+        body = strcmp(path, "-") != 0 ? slurp(path, &len) : NULL;
+        h = snprintf(head, sizeof head, "HTTP/1.1 %d Scripted\r\nContent-Type: application/json\r\n", code);
+        for (char *line = extra; *line;) {
+            char *nl = strchr(line, '\n');
+            h += snprintf(head + h, sizeof head - (size_t)h, "%.*s\r\n", nl ? (int)(nl - line) : (int)strlen(line), line);
+            line = nl ? nl + 1 : line + strlen(line);
+        }
+        h += snprintf(head + h, sizeof head - (size_t)h, "request-id: req_fake\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", len);
+        (void)(send_all(fd, head, (size_t)h) || (body && send_all(fd, body, len)));
+        free(body);
         return;
     }
     if (strcmp(kind, "status") == 0) {

@@ -8,15 +8,35 @@
 
 #include "pic.h"
 
-/* A command a component answers, handed over in pic_rpc_host by the
- * composition root. ANSWER gets the journal, the conversation (its id, or ""
- * before it has one) and the command line: 0 with *data the response's data
- * (malloc'd JSON, or NULL for none), or -1 with s->err. To move to another
- * conversation it sets *switched, and next ("" a new, empty one). */
+/* The RPC command registry: a component answers commands by name. Each
+ * declares a pic_rpc_command, the composition root hands the entries over
+ * in pic_rpc_host, and the server dispatches by name without naming the
+ * component. A command the server answers itself is not in the registry. */
+
+enum {
+    PIC_RPC_JOURNAL_FREE = 1, /* answered with no journal open (s NULL) */
+    PIC_RPC_IMMEDIATE = 2     /* answered at once while a request runs, not after it */
+};
+
+/* One command being answered. The server fills the inputs; ANSWER fills the
+ * outputs and returns 0, or -1 with err (s->err is used when err is empty). */
+typedef struct pic_rpc_call {
+    pic_store *s;          /* the journal; NULL for a PIC_RPC_JOURNAL_FREE command */
+    const char *session;   /* the conversation's id, or "" before it has one */
+    const char *model;     /* "provider/id" the process uses */
+    const char *workspace; /* as given (not resolved) */
+    const char *line;      /* the command, a JSON object */
+    char *data;            /* out: the response's data (malloc'd JSON), or NULL for none */
+    int switched;          /* out: 1 to move to conversation next ("" a new, empty one) */
+    char next[64];
+    char err[PIC_ERR_CAP];
+} pic_rpc_call;
+
 typedef struct pic_rpc_command {
-    const char *type;
-    int (*answer)(pic_store *s, const char *session, const char *line, char **data, int *switched, char *next,
-                  size_t cap);
+    const char *type; /* the command's name, as Pi's clients send it */
+    const char *help; /* one line: what it answers */
+    unsigned flags;   /* PIC_RPC_* */
+    int (*answer)(pic_rpc_call *c);
 } pic_rpc_command;
 
 typedef struct pic_rpc_host {
@@ -37,7 +57,7 @@ typedef struct pic_rpc_host {
     char *(*expand)(void *workspace, const char *text);
     /* SessionEnd for the conversations this process started. */
     void (*end)(const char *db, const char *reason);
-    /* The components' commands (NCOMMANDS of them). */
+    /* The registry: the components' commands (NCOMMANDS of them). */
     const pic_rpc_command *const *commands;
     size_t ncommands;
 } pic_rpc_host;
@@ -50,5 +70,9 @@ int pic_rpc_main(const pic_rpc_host *h, const char *model, const char *session);
 /* Pi's session.messages from ENTRIES_JSON (pic_pi_entries' array): the context after the latest
  * compaction, as AgentMessages; DB is any connection (its JSON functions). Malloc'd, or NULL. */
 char *pic_rpc_messages(sqlite3 *db, const char *entries_json);
+
+/* Pi's Model object for NAME ("provider/id"), DISPLAY its name (NULL: the
+ * id), as malloc'd JSON; NULL when NAME does not resolve. */
+char *pic_rpc_model_json(const char *name, const char *display);
 
 #endif

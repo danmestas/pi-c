@@ -73,6 +73,12 @@ static const char schema[] =
     " kdf TEXT NOT NULL, iterations INTEGER NOT NULL, salt BLOB NOT NULL, verifier BLOB NOT NULL,"
     " created_ms INTEGER NOT NULL);"
     CREDENTIAL_TABLE("picu_credential") ";"
+    /* What pic last learnt of each credential from a real reply (cred.c):
+     * keyed by its name (a row's, or env:VAR:HASH for a variable's value),
+     * never holding key text. */
+    "CREATE TABLE IF NOT EXISTS picu_credential_health(name TEXT PRIMARY KEY, state TEXT NOT NULL"
+    " CHECK(state IN ('ok', 'invalid', 'credit', 'limited', 'transient', 'other')), reason TEXT, status INTEGER,"
+    " until_ms INTEGER, checked_ms INTEGER NOT NULL, remaining REAL);"
     /* Remote control (docs/design/remote-protocol.md): pic's keys (static, vapid, mailbox; the
      * public half in the clear, the secret sealed under the credential store's key with the AAD
      * remote-key:NAME) and the paired phones (a JSON object sealed with the AAD remote-device:

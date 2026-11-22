@@ -61,14 +61,14 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 47 |
-| bundled | 43 |
+| bundled | 47 |
 | client | 36 |
 | root | 1 |
 | data | 6 |
 
 | File | Tier | Seam | Clock | Why |
 |---|---|---|---|---|
-| `src/anthropic.c` | bundled | provider | vendor | Anthropic request shape and stream decoding; pure over a provider interface |
+| `src/anthropic.c` | bundled | provider | vendor | Anthropic stream decoding, its neutral form and cache_control; pure over a provider interface |
 | `src/anthropic.h` | bundled | provider | vendor | Anthropic adapter interface |
 | `src/attach.c` | bundled | inbox | pi | pic attach: a read-only view of a conversation rebuilt from committed rows, and its stdin to the inbox |
 | `src/attach.h` | bundled | inbox | pi | pic attach interface |
@@ -107,6 +107,10 @@ Generated; do not edit between the markers.
 | `src/inbox.h` | core | - | durability | inbox interface |
 | `src/input.c` | core | - | os | input and path helpers over the OS seam |
 | `src/input.h` | core | - | os | input helpers interface |
+| `src/keyhealth.c` | bundled | credential | vendor | what a provider's refusal means for a key (vendor wording as data rows), and the words and swap choices for a key's state |
+| `src/keyhealth.h` | bundled | credential | vendor | key health interface; the root registers its classifier |
+| `src/listings.c` | bundled | rpc-command | pi | get_available_models and get_commands: the catalog, the models file, templates and skills in Pi's shapes |
+| `src/listings.h` | bundled | rpc-command | pi | listings interface |
 | `src/loop.c` | core | - | durability | admission, effects, recovery, generations; runs the compaction it is told to; still holds pricing and error wording |
 | `src/main.c` | root | - | durability | composition root: the one place allowed to name everything |
 | `src/model_catalog.inc` | data | - | vendor | dated snapshot of the model catalog |
@@ -132,20 +136,20 @@ Generated; do not edit between the markers.
 | `src/procs.h` | core | - | os | process supervision interface |
 | `src/prompts.c` | bundled | - | taste | prompt template discovery and expansion |
 | `src/prompts.h` | bundled | - | taste | prompt template interface |
-| `src/provider_anthropic.c` | bundled | provider | vendor | binds the Anthropic adapter to the provider seam |
-| `src/provider_chat.c` | bundled | provider | vendor | binds the chat adapter to the provider seam |
-| `src/provider_fake.c` | core | provider | durability | the scripted provider that lets core run with no component |
-| `src/provider_gemini.c` | bundled | provider | vendor | binds the Gemini adapter to the provider seam |
-| `src/provider_http.c` | core | provider | durability | shared POST, retries before first byte, key attachment; cache settings and the adapter switch still here |
-| `src/provider_http.h` | core | provider | durability | provider seam interface |
-| `src/provider_responses.c` | bundled | provider | vendor | binds the responses adapter to the provider seam |
+| `src/provider_anthropic.c` | bundled | provider | vendor | the Anthropic adapter: request building, cache policy and content shapes, registered by the root |
+| `src/provider_chat.c` | bundled | provider | vendor | the chat adapter: request building, id rules, cache policy and content shapes, registered by the root |
+| `src/provider_fake.c` | core | provider | durability | the scripted provider that lets core run with no component; replies in the neutral form |
+| `src/provider_gemini.c` | bundled | provider | vendor | the Gemini adapter: request building, registered by the root |
+| `src/provider_http.c` | core | provider | durability | shared POST, retries before first byte, key attachment; the table of registered adapters |
+| `src/provider_http.h` | core | provider | durability | provider seam interface: the shared POST and the adapter a component registers |
+| `src/provider_responses.c` | bundled | provider | vendor | the responses adapter: request building, id rules, cache policy and content shapes, registered by the root |
 | `src/prune.c` | core | - | durability | retention of stored images and entries |
 | `src/remote.c` | bundled | inbox | pi | pic remote: pairing, the relay's API and stream, Noise sessions per phone, commands as inbox rows or keyed admissions, following by the attach pass |
 | `src/remote.h` | bundled | inbox | pi | pic remote interface |
 | `src/rewind.c` | bundled | rpc-command | taste | rewind: which files go back to what, refusals, the conversation fork; over the file history |
 | `src/rewind.h` | bundled | rpc-command | taste | rewind interface |
-| `src/rpc.c` | core | - | pi | the RPC server; still answers model, skill and template commands directly |
-| `src/rpc.h` | core | - | pi | RPC server interface |
+| `src/rpc.c` | core | - | pi | the RPC server; dispatches components' commands through its registry |
+| `src/rpc.h` | core | - | pi | RPC server interface and the RPC command registry |
 | `src/search.c` | bundled | - | pi | the grep, find and ls tools |
 | `src/skills.c` | bundled | - | pi | skill discovery and expansion |
 | `src/skills.h` | bundled | - | pi | skill interface |
@@ -157,7 +161,7 @@ Generated; do not edit between the markers.
 | `src/toolpar.c` | core | - | durability | parallel tool-call execution |
 | `src/toolpar.h` | core | - | durability | parallel tool interface |
 | `src/tools.c` | core | - | pi | the executor and the tool set |
-| `src/transform.c` | core | - | durability | neutral content form; still converts from Anthropic's native form |
+| `src/transform.c` | core | - | durability | neutral content form: id rewriting and content shapes, by the registered adapter's rules |
 | `src/tree.c` | core | - | durability | the conversation tree over entries |
 | `src/tui/app.c` | client | - | taste | the terminal interface's application; calls core and components directly |
 | `src/tui/atfile.c` | client | - | taste | @file completion |

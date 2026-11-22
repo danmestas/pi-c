@@ -400,3 +400,38 @@ int pic_anthropic_finish(pic_anthropic *d) {
     }
     return an_fail(d, "stream ended before message_stop");
 }
+
+char *pic_anthropic_neutral(sqlite3 *db, const char *native) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT CASE json_extract(value,'$.type')"
+            " WHEN 'text' THEN json_object('type','text','text',json_extract(value,'$.text'))"
+            " WHEN 'thinking' THEN json_object('type','thinking','thinking',coalesce(json_extract(value,'$.thinking'),''),"
+            "   'signature',json_extract(value,'$.signature'))"
+            " WHEN 'redacted_thinking' THEN json_object('type','thinking','thinking','','signature',"
+            "   json_extract(value,'$.data'),'redacted',json('true'))"
+            " WHEN 'tool_use' THEN json_object('type','toolCall','id',coalesce(json_extract(value,'$.id'),''),"
+            "   'name',coalesce(json_extract(value,'$.name'),''),'arguments',"
+            "   CASE json_type(value,'$.input') WHEN 'object' THEN json(json_extract(value,'$.input'))"
+            "   ELSE json_object('pic_invalid_input', json_extract(value,'$.input')) END)"
+            " END AS x FROM json_each(?1) ORDER BY key) WHERE x IS NOT NULL",
+            -1, &q, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    sqlite3_bind_text(q, 1, native, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+        const char *t = (const char *)sqlite3_column_text(q, 0);
+        out = malloc(strlen(t) + 1);
+        if (out) {
+            memcpy(out, t, strlen(t) + 1);
+        }
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
+const char *pic_anthropic_cache_control(int long_ttl) {
+    return long_ttl ? "{\"type\":\"ephemeral\",\"ttl\":\"1h\"}" : "{\"type\":\"ephemeral\"}";
+}

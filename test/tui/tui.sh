@@ -1898,7 +1898,7 @@ EOF
 for secret in "$LKEY" "$LPASS"; do
     ! grep -a -q -- "$secret" "$T/login1.tx" || fail "login1: a secret reached the screen"
 done
-"$PIC" --db "$T/j" --workspace "$T/ws" auth status | grep -q '^openai *API key' || fail "login1: the key was not stored"
+"$PIC" --db "$T/j" --workspace "$T/ws" auth status | grep -q '^openai  *default\*  *API key' || fail "login1: the key was not stored"
 printf 'PASS: /login: the provider picker with states, the method, a pasted masked key, the passphrase in place\n'
 
 if [ "$FAULTS" = yes ]; then

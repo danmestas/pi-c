@@ -16,17 +16,20 @@ a subscription sign-in can use that instead of a key: see [subscription sign-in]
 
 As in Pi, a stored credential owns its provider. A request uses the first of these that exists:
 
-1. the credential stored with `pic login` or `pic auth login` (an API key or a sign-in);
-2. the `apiKey` written in `models.json`;
-3. the provider's environment variable.
+1. the key chosen for the provider, with `--key` for one run or `pic auth use` (or `/key`) from now
+   on; see [several keys](named-keys.md);
+2. the credential stored with `pic login` or `pic auth login` (an API key or a sign-in), else the
+   provider's oldest key stored with `--as`;
+3. the `apiKey` written in `models.json`;
+4. the provider's environment variable.
 
 If none exists the request fails with an error naming `pic login`. A stored credential that cannot
 be used (a damaged row, a sign-in whose refresh failed) is an error; pic does not quietly fall
 back to the variable. So an exported variable that is out of credit or stale never hides a key you
 stored; `pic logout PROVIDER` returns the provider to its variable.
 
-`pic auth status` and the provider list in `/login` say which one is in use, and what it hides,
-for example `stored key (in use; ANTHROPIC_API_KEY also set)`.
+`pic auth status` lists every key, marks the one in use, and says of a variable a stored key hides
+`not used: a stored key wins`; the provider list in `/login` says the same.
 
 ## The store
 

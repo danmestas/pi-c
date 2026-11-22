@@ -53,4 +53,16 @@ int pic_anthropic_event(void *ctx, const char *event, const char *data, size_t l
  * stream was truncated or failed. */
 int pic_anthropic_finish(pic_anthropic *d);
 
+/* Pi's neutral content from a Messages API content array (malloc'd, or NULL).
+ * Block types pic does not map (server tools, compaction, ...) stay in the
+ * native form only: the same model gets them back, others never see them. */
+char *pic_anthropic_neutral(sqlite3 *db, const char *native);
+/* The cache_control object a request marks its breakpoints with, as JSON:
+ * {"type":"ephemeral"}, with "ttl":"1h" when LONG_TTL. */
+const char *pic_anthropic_cache_control(int long_ttl);
+
+/* The Messages API adapter (provider_anthropic.c), for the composition root. */
+struct pic_provider_adapter;
+extern const struct pic_provider_adapter pic_anthropic_adapter;
+
 #endif

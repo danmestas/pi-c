@@ -1,5 +1,6 @@
-/* The streaming POST every adapter uses, and the choice of adapter for a
- * model. See provider_http.h for the retry rules. */
+/* The streaming POST every adapter uses, and the table of registered
+ * adapters a model's API is looked up in. See provider_http.h for the retry
+ * rules and the seam. */
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -64,21 +65,61 @@ static int on_body(void *ctx, const char *bytes, size_t n) {
     return 0;
 }
 
-/* error.message from an error body (both APIs nest it there), or the status. */
-static void error_text(pic_store *s, int status, const char *body, char *err, size_t errcap) {
+/* error.message from an error body (both APIs nest it there) into msg, or "". */
+static void error_message(pic_store *s, const char *body, char *msg, size_t cap) {
     sqlite3_stmt *q = NULL;
-    const char *msg = NULL;
+    msg[0] = '\0';
     if (sqlite3_prepare_v2(s->db,
                            "SELECT CASE WHEN json_valid(?1) THEN coalesce(json_extract(?1,'$.error.message'),"
                            " json_extract(?1,'$.message')) END",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, body, -1, SQLITE_STATIC);
-        if (sqlite3_step(q) == SQLITE_ROW) {
-            msg = (const char *)sqlite3_column_text(q, 0);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            (void)snprintf(msg, cap, "%.300s", (const char *)sqlite3_column_text(q, 0));
         }
     }
-    (void)snprintf(err, errcap, "HTTP %d%s%.300s", status, msg ? ": " : "", msg ? msg : "");
     sqlite3_finalize(q);
+}
+
+static long long phttp_now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
+
+/* A refused request: what it says of the key (recorded against the key it
+ * went with, s->credential), and the error a user reads, into err. 1 when it
+ * is worth trying again as it is (a transient failure). */
+static int refusal(pic_store *s, const pic_model *m, const pic_http_resp *r, const char *body, const char *auth_line,
+                   char *err, size_t errcap) {
+    char msg[320];
+    pic_key_health h;
+    long long now = phttp_now_ms();
+    error_message(s, body, msg, sizeof msg);
+    if (strrchr(auth_line, ' ')) { /* the value of the key's header line */
+        pic_cred_scrub(msg, strrchr(auth_line, ' ') + 1);
+    }
+    pic_cred_classify(m->provider, r->status, body, msg, r->ratelimit, r->retry_after, now, &h);
+    if (s->credential[0]) {
+        (void)pic_cred_health_note(s->credential, &h);
+    }
+    s->key_state = (int)h.state;
+    s->key_status = r->status;
+    s->key_until_ms = h.until_ms;
+    if (h.state == PIC_KEY_CREDIT || h.state == PIC_KEY_INVALID || h.state == PIC_KEY_LIMITED) {
+        pic_cred_failure_message(m->provider, s->credential_label[0] ? s->credential_label : m->provider, &h, now, err,
+                                 errcap);
+    } else {
+        (void)snprintf(err, errcap, "HTTP %d%s%.300s", r->status, msg[0] ? ": " : "", msg);
+    }
+    return h.state == PIC_KEY_TRANSIENT;
+}
+
+/* A reply came back: the key works. */
+static void key_answered(pic_store *s) {
+    pic_key_health h;
+    memset(&h, 0, sizeof h);
+    h.state = PIC_KEY_OK;
+    h.status = 200;
+    if (s->credential[0]) {
+        (void)pic_cred_health_note(s->credential, &h);
+    }
 }
 
 /* Waits ms, serving the side descriptor meanwhile; Ctrl-C (or Pi's
@@ -111,9 +152,10 @@ static long backoff_ms(const pic_http_resp *r, int tryno) {
 
 /* A request's headers: the key in AUTH's style (into auth_line, which the
  * caller wipes), EXTRA, then the model's own (copied into model_headers). */
-static int request_headers(const pic_model *m, const char *url, pic_auth_style auth, const char *const *extra, size_t nextra,
-                           char *auth_line, size_t auth_cap, char *model_headers, size_t model_cap, const char **headers,
-                           size_t *count, char *err, size_t errcap) {
+static int request_headers(pic_store *s, const pic_model *m, const char *url, pic_auth_style auth, const char *const *extra,
+                           size_t nextra, char *auth_line, size_t auth_cap, char *model_headers, size_t model_cap,
+                           const char **headers, size_t *count, char *err, size_t errcap) {
+    pic_cred_used used;
     char key[KEY_CAP];
     size_t nheaders = 0;
     int keyed;
@@ -129,10 +171,16 @@ static int request_headers(const pic_model *m, const char *url, pic_auth_style a
             return -1;
         }
     }
-    keyed = pic_cred_get(m->provider, m->key_env, m->key_literal, key, sizeof key, err, errcap);
+    keyed = pic_cred_get_as(m->provider, m->key_env, m->key_literal, key, sizeof key, &used, err, errcap);
     if (keyed < 0) {
         return -1;
     }
+    /* Which key this request goes with, for the journal and its health. */
+    (void)snprintf(s->credential, sizeof s->credential, "%s", keyed == 0 ? used.name : "");
+    (void)snprintf(s->credential_label, sizeof s->credential_label, "%s", keyed == 0 ? used.label : "");
+    (void)snprintf(s->credential_provider, sizeof s->credential_provider, "%s", m->provider);
+    s->key_state = s->key_status = 0;
+    s->key_until_ms = 0;
     auth_line[0] = '\0';
     if (keyed == 0) {
         (void)snprintf(auth_line, auth_cap,
@@ -195,8 +243,8 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
     if (request_id_cap) {
         request_id[0] = '\0';
     }
-    if (request_headers(m, url, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers, headers,
-                        &nheaders, err, errcap) != 0) {
+    if (request_headers(s, m, url, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers,
+                        headers, &nheaders, err, errcap) != 0) {
         return -1;
     }
     for (int tryno = 1; tryno <= HTTP_TRIES; tryno++) {
@@ -222,6 +270,7 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
                            dec->finish(dec->ctx, why, sizeof why) == 0;
             pic_sse_free(&sse);
             if (complete) {
+                key_answered(s);
                 if (request_id_cap) {
                     (void)snprintf(request_id, request_id_cap, "%s", resp.request_id);
                 }
@@ -250,10 +299,9 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
                 continue;
             }
         }
-        transient = post != 0 ? !pic_net_tls_failed(net) : resp.status == 429 || resp.status == 529 || resp.status >= 500;
-        if (post == 0) {
-            error_text(s, resp.status, k.error_body, err, errcap);
-        }
+        /* A refusal that says the key is dead, spent or limited for long is
+         * never tried again here: only a transient one is. */
+        transient = post != 0 ? !pic_net_tls_failed(net) : refusal(s, m, &resp, k.error_body, auth_line, err, errcap);
         if (!transient) {
             break;
         }
@@ -313,8 +361,8 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
     size_t nheaders = 0;
     int rc = -1, refreshed = 0;
     *out = NULL;
-    if (request_headers(m, url, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers, headers,
-                        &nheaders, err, errcap) != 0) {
+    if (request_headers(s, m, url, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers,
+                        headers, &nheaders, err, errcap) != 0) {
         return -1;
     }
     for (int tryno = 1; tryno <= HTTP_TRIES; tryno++) {
@@ -327,6 +375,7 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
         post = pic_http_post(net, url, headers, nheaders, body, strlen(body), &resp, idle_seconds(), DEADLINE_SECONDS,
                              err, errcap);
         if (post == 0 && resp.status == 200 && g.buf) {
+            key_answered(s);
             *out = g.buf;
             rc = 0;
             break;
@@ -344,10 +393,7 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
             }
         }
         transient = post != 0 ? !pic_net_tls_failed(net) && !g.full
-                              : resp.status == 429 || resp.status == 529 || resp.status >= 500;
-        if (post == 0) {
-            error_text(s, resp.status, g.buf ? g.buf : "", err, errcap);
-        }
+                              : refusal(s, m, &resp, g.buf ? g.buf : "", auth_line, err, errcap);
         free(g.buf);
         if (!transient) {
             break;
@@ -375,12 +421,6 @@ pic_cache pic_cache_retention(void) {
     return r;
 }
 
-const char *pic_cache_control(pic_cache retention, int long_ok) {
-    return retention == PIC_CACHE_NONE ? NULL
-           : retention == PIC_CACHE_LONG && long_ok ? "{\"type\":\"ephemeral\",\"ttl\":\"1h\"}"
-                                                     : "{\"type\":\"ephemeral\"}";
-}
-
 char *pic_session_id(pic_store *s, int64_t submission) {
     sqlite3_stmt *q = NULL;
     char *out = NULL;
@@ -395,7 +435,91 @@ char *pic_session_id(pic_store *s, int64_t submission) {
     return out;
 }
 
+#define MAX_ADAPTERS 16
+static const pic_provider_adapter *adapters[MAX_ADAPTERS];
+static size_t nadapters;
+
+int pic_provider_register(const pic_provider_adapter *a) {
+    for (size_t i = 0; i < nadapters; i++) {
+        if (adapters[i]->api == a->api) {
+            adapters[i] = a;
+            return 0;
+        }
+    }
+    if (nadapters == MAX_ADAPTERS) {
+        return -1;
+    }
+    adapters[nadapters++] = a;
+    return 0;
+}
+
+const pic_provider_adapter *pic_provider_adapter_for(pic_api api) {
+    for (size_t i = 0; i < nadapters; i++) {
+        if (adapters[i]->api == api) {
+            return adapters[i];
+        }
+    }
+    return NULL;
+}
+
+const pic_provider_adapter *pic_provider_adapter_named(const char *name) {
+    for (size_t i = 0; name && i < nadapters; i++) {
+        if (adapters[i]->name && strcmp(adapters[i]->name, name) == 0) {
+            return adapters[i];
+        }
+    }
+    return NULL;
+}
+
+/* Pi's own form: sessions, export and events carry every image as Pi does. */
+static void pi_image(sqlite3_str *out, const char *mime, const char *data) {
+    sqlite3_str_appendf(out, "{\"type\":\"image\",\"data\":\"%s\",\"mimeType\":\"%s\"}", data, mime);
+}
+
+static const pic_content_shape pi_shapes[] = {
+    {"pi", PIC_SHAPE_BLOCKS, 0, 0, 0, 1, NULL, pi_image},
+    {"pi-images", PIC_SHAPE_AFTER, 0, 0, 0, 1, NULL, pi_image},
+};
+
+const pic_content_shape *pic_content_shape_named(const char *name) {
+    if (!name) {
+        return NULL;
+    }
+    for (size_t i = 0; i < sizeof pi_shapes / sizeof pi_shapes[0]; i++) {
+        if (strcmp(pi_shapes[i].name, name) == 0) {
+            return &pi_shapes[i];
+        }
+    }
+    for (size_t i = 0; i < nadapters; i++) {
+        for (size_t j = 0; j < adapters[i]->nshapes; j++) {
+            if (strcmp(adapters[i]->shapes[j].name, name) == 0) {
+                return &adapters[i]->shapes[j];
+            }
+        }
+    }
+    return NULL;
+}
+
+void pic_id_sanitize(char *s) {
+    for (; *s; s++) {
+        char c = *s;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+            *s = '_';
+        }
+    }
+}
+
+void pic_id_hash(const char *s, char out[9]) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 16777619u;
+    }
+    (void)snprintf(out, 9, "%08x", h);
+}
+
 long pic_cache_seconds(const pic_model *model) {
+    const pic_provider_adapter *a;
     pic_cache r = pic_cache_retention();
     if (r == PIC_CACHE_NONE) {
         return 0;
@@ -403,35 +527,24 @@ long pic_cache_seconds(const pic_model *model) {
     if (r == PIC_CACHE_SHORT || (model && !model->compat.supports_long_cache)) {
         return 300;
     }
-    /* long: Anthropic's ttl (also Chat Completions with cache_control), or
-     * OpenAI's prompt_cache_retention of 24h. */
-    if (model && (model->api == PIC_API_RESPONSES || (model->api == PIC_API_CHAT && !model->compat.anthropic_cache_control))) {
-        return 86400;
-    }
-    return model && model->api == PIC_API_GEMINI ? 300 : 3600;
+    /* long: an hour (the scripted provider's too), unless the adapter says otherwise */
+    a = model ? pic_provider_adapter_for(model->api) : NULL;
+    return a && a->cache_long_seconds ? a->cache_long_seconds(model) : 3600;
 }
 
 int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *thinking, const char *url,
                            const char *workspace, char *err, size_t errcap) {
+    const pic_provider_adapter *a = pic_provider_adapter_for(model->api);
     p->cache_seconds = pic_cache_seconds(model);
     p->count = NULL;
     (void)snprintf(p->model, sizeof p->model, "%s/%s", model->provider, model->id);
     (void)snprintf(p->thinking, sizeof p->thinking, "%s",
                    pic_model_thinking_clamp(model, thinking && *thinking ? thinking : "medium"));
-    switch (model->api) {
-    case PIC_API_ANTHROPIC:
-        return pic_provider_anthropic_new(p, model, url, workspace, err, errcap);
-    case PIC_API_CHAT:
-        return pic_provider_chat_new(p, model, url, workspace, err, errcap);
-    case PIC_API_RESPONSES:
-        return pic_provider_responses_new(p, model, url, workspace, err, errcap);
-    case PIC_API_GEMINI:
-        return pic_provider_gemini_new(p, model, url, workspace, err, errcap);
-    default:
-        (void)snprintf(err, errcap, "%s models are not supported yet (provider %s)", pic_api_name(model->api),
-                       model->provider);
+    if (!a || !a->open) {
+        (void)snprintf(err, errcap, "provider %s: no adapter in this build speaks its API", model->provider);
         return -1;
     }
+    return a->open(p, model, url, workspace, err, errcap);
 }
 
 /* The text blocks of a neutral content array, joined (malloc'd). */

@@ -25,6 +25,7 @@ typedef struct {
     size_t system_nappend;
     const char *tools, *exclude_tools; /* --tools, --exclude-tools; NULL: none */
     int no_tools, no_builtin_tools;    /* --no-tools, --no-builtin-tools */
+    const char *key;                   /* --key: the label the model's provider uses this run; NULL: none */
 } pic_tui_options;
 
 /* Runs until the person quits; 0, or 1 when the terminal could not be used. */

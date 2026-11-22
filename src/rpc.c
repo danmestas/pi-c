@@ -17,16 +17,13 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "catalog.h"
 #include "commands.h"
-#include "compact.h"
 #include "cred.h"
 #include "hooks.h"
 #include "net.h"
 #include "platform.h"
-#include "prompts.h"
+#include "policy.h"
 #include "rpc.h"
-#include "skills.h"
 #include "userdb.h"
 
 #define LINE_CAP (16u << 20) /* a longer line is answered with a parse error and dropped */
@@ -406,17 +403,15 @@ static char *messages(pic_store *s) {
 typedef struct {
     char **names, **objects;
     size_t n;
-    char provider[64];
-    int available;
 } model_list;
 
 /* Pi's Model object for NAME ("provider/id"); DISPLAY its name (NULL: the id). */
-static char *model_object(const char *name, const char *display) {
+char *pic_rpc_model_json(const char *name, const char *display) {
     pic_model m;
     char err[PIC_ERR_CAP];
     sqlite3_stmt *q = NULL;
     char *out = NULL;
-    if (pic_model_resolve(name, &m, err, sizeof err) != 0) {
+    if (!R.mem || pic_model_resolve(name, &m, err, sizeof err) != 0) {
         return NULL;
     }
     if (sqlite3_prepare_v2(R.mem,
@@ -447,57 +442,57 @@ static char *model_object(const char *name, const char *display) {
     return out;
 }
 
-static int collect_model(void *ctx, const char *provider, const char *json) {
-    model_list *l = ctx;
-    char *id = jtext(json, "$.id"), *display = jtext(json, "$.name"), name[320], *obj;
-    if (strcmp(provider, l->provider) != 0) {
-        (void)snprintf(l->provider, sizeof l->provider, "%s", provider);
-        l->available = pic_model_available(provider);
+static const pic_rpc_command *component_command(const char *type);
+static int component_call(const pic_rpc_command *c, pic_store *s, const char *line, pic_rpc_call *call);
+
+/* The available models, as the registry's get_available_models answers
+ * them; none when no component does. */
+static void models_load(model_list *l) {
+    const pic_rpc_command *c = component_command("get_available_models");
+    pic_rpc_call call;
+    sqlite3_stmt *q = NULL;
+    memset(l, 0, sizeof *l);
+    memset(&call, 0, sizeof call);
+    if (!c || (c->flags & PIC_RPC_JOURNAL_FREE) == 0 ||
+        component_call(c, NULL, "{\"type\": \"get_available_models\"}", &call) != 0 || !call.data) {
+        free(call.data);
+        return;
     }
-    if (!id || !l->available) {
-        free(id);
-        free(display);
-        return 0;
-    }
-    (void)snprintf(name, sizeof name, "%s/%s", provider, id);
-    for (size_t i = 0; i < l->n; i++) {
-        if (strcmp(l->names[i], name) == 0) { /* the models file's entry replaces the catalog's */
-            obj = model_object(name, display);
-            if (obj) {
-                free(l->objects[i]);
-                l->objects[i] = obj;
+    if (sqlite3_prepare_v2(R.mem,
+                           "SELECT json_extract(value, '$.provider') || '/' || json_extract(value, '$.id'), value"
+                           " FROM json_each(?1, '$.models')",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, call.data, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            char **nv = realloc(l->names, (l->n + 1) * sizeof *nv), **ov;
+            if (!nv) {
+                break;
             }
-            free(id);
-            free(display);
-            return 0;
-        }
-    }
-    obj = model_object(name, display);
-    if (obj) {
-        char **nv = realloc(l->names, (l->n + 1) * sizeof *nv), **ov;
-        if (nv) {
             l->names = nv;
             ov = realloc(l->objects, (l->n + 1) * sizeof *ov);
-            if (ov) {
-                l->objects = ov;
-                l->names[l->n] = strdup(name);
-                l->objects[l->n++] = obj;
-                obj = NULL;
+            if (!ov) {
+                break;
             }
+            l->objects = ov;
+            l->names[l->n] = strdup((const char *)sqlite3_column_text(q, 0));
+            l->objects[l->n] = strdup((const char *)sqlite3_column_text(q, 1));
+            if (!l->names[l->n] || !l->objects[l->n]) {
+                free(l->names[l->n]);
+                free(l->objects[l->n]);
+                break;
+            }
+            l->n++;
         }
-        free(obj);
     }
-    free(id);
-    free(display);
-    return 0;
+    sqlite3_finalize(q);
+    free(call.data);
 }
 
-/* Pi's available models: the catalog's and the models file's whose provider has a key. */
-static void models_load(model_list *l) {
-    memset(l, 0, sizeof *l);
-    (void)pic_catalog_each(collect_model, l);
-    l->provider[0] = '\0';
-    (void)pic_models_each_user(collect_model, l);
+/* The policy's estimate of the context SUBMISSION's next request sends;
+ * 0 tokens with no policy. */
+static int context_tokens(pic_store *s, sqlite3_int64 submission, long *tokens) {
+    *tokens = 0;
+    return s->policy && s->policy->tokens ? s->policy->tokens(s->db, submission, tokens) : 0;
 }
 
 static void models_free(model_list *l) {
@@ -519,7 +514,7 @@ static char *current_model(void) {
         }
     }
     models_free(&l);
-    return out ? out : model_object(R.model, NULL);
+    return out ? out : pic_rpc_model_json(R.model, NULL);
 }
 
 static void level_changed(void) {
@@ -615,7 +610,7 @@ static void get_state(pic_store *s, const char *line) {
     char *model = current_model(), *msgs = messages(s), *name = NULL, *data;
     sqlite3_stmt *q = NULL;
     long pending = 0;
-    pic_compaction_settings cs;
+    int automatic = s->policy && s->policy->automatic && s->policy->automatic(R.model);
     if (sqlite3_prepare_v2(s->db, "SELECT name FROM pic_session WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, R.sid, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
@@ -632,7 +627,6 @@ static void get_state(pic_store *s, const char *line) {
     } else {
         pending = (long)R.nheld;
     }
-    pic_compaction_settings_get(R.model, &cs);
     {
         sqlite3_stmt *b = NULL;
         data = NULL;
@@ -657,7 +651,7 @@ static void get_state(pic_store *s, const char *line) {
             if (name) {
                 sqlite3_bind_text(b, 8, name, -1, SQLITE_STATIC);
             }
-            sqlite3_bind_int(b, 9, cs.enabled);
+            sqlite3_bind_int(b, 9, automatic);
             sqlite3_bind_text(b, 10, msgs ? msgs : "[]", -1, SQLITE_STATIC);
             sqlite3_bind_int64(b, 11, pending);
             if (sqlite3_step(b) == SQLITE_ROW) {
@@ -726,7 +720,7 @@ static void session_stats(pic_store *s, const char *line) {
             own = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int64(q, 0) : 0;
         }
         sqlite3_finalize(q);
-        if (own && pic_context_tokens(s->db, own, &tokens) != 0) {
+        if (own && context_tokens(s, own, &tokens) != 0) {
             tokens = 0;
         }
         if (fresh && strcmp(fresh, "1") == 0) {
@@ -833,73 +827,6 @@ static void last_assistant_text(pic_store *s, const char *line) {
     free(m);
 }
 
-/* SQL's first column with up to four text values bound (NULL: null), malloc'd. */
-static char *sqlv4(const char *sql, const char *a, const char *b, const char *c, const char *d) {
-    sqlite3_stmt *q = NULL;
-    const char *v[4] = {a, b, c, d};
-    char *out = NULL;
-    if (sqlite3_prepare_v2(R.mem, sql, -1, &q, NULL) != SQLITE_OK) {
-        return NULL;
-    }
-    for (int i = 0; i < 4; i++) {
-        if (v[i]) {
-            sqlite3_bind_text(q, i + 1, v[i], -1, SQLITE_STATIC);
-        }
-    }
-    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
-        out = strdup((const char *)sqlite3_column_text(q, 0));
-    }
-    sqlite3_finalize(q);
-    return out;
-}
-
-/* Pi's get_commands: prompt templates and skills (pic has no extensions). */
-static void get_commands(const char *line) {
-    pic_prompts p;
-    pic_skills k;
-    char real[PATH_MAX];
-    const char *ws = realpath(R.h->workspace, real) ? real : R.h->workspace;
-    int trusted = pic_trust_get(ws) == 1;
-    sqlite3_str *t = sqlite3_str_new(NULL);
-    int first = 1;
-    char *res;
-    sqlite3_str_appendall(t, "{\"commands\":[");
-    if (pic_prompts_load(&p, R.h->workspace, trusted) == 0) {
-        for (size_t i = 0; i < p.n; i++) {
-            char *o = sqlv4("SELECT json_object('name', ?1, 'description', ?2, 'source', 'prompt', 'sourceInfo', json_object('path', ?3,"
-                      " 'source', 'local', 'scope', ?4, 'origin', 'top-level'))",
-                      p.v[i].name, p.v[i].description ? p.v[i].description : "", p.v[i].path ? p.v[i].path : "",
-                      p.v[i].project ? "project" : "user");
-            if (o) {
-                sqlite3_str_appendf(t, "%s%s", first ? "" : ",", o);
-                first = 0;
-            }
-            free(o);
-        }
-        pic_prompts_free(&p);
-    }
-    if (pic_skills_load(&k, R.h->workspace, trusted, NULL) == 0) {
-        for (size_t i = 0; i < k.n; i++) {
-            char name[320], *o;
-            (void)snprintf(name, sizeof name, "skill:%s", k.v[i].name);
-            o = sqlv4("SELECT json_object('name', ?1, 'description', ?2, 'source', 'skill', 'sourceInfo', json_object('path', ?3,"
-                      " 'source', 'local', 'scope', ?4, 'origin', 'top-level'))",
-                      name, k.v[i].description ? k.v[i].description : "", k.v[i].path ? k.v[i].path : "",
-                      k.v[i].project ? "project" : "user");
-            if (o) {
-                sqlite3_str_appendf(t, "%s%s", first ? "" : ",", o);
-                first = 0;
-            }
-            free(o);
-        }
-        pic_skills_free(&k);
-    }
-    sqlite3_str_appendall(t, "]}");
-    res = sqlite3_str_finish(t);
-    ok(line, "get_commands", res ? res : "{\"commands\":[]}");
-    sqlite3_free(res);
-}
-
 static void set_model(const char *line) {
     char *provider = jtext(line, "$.provider"), *id = jtext(line, "$.modelId"), name[320];
     model_list l;
@@ -979,22 +906,6 @@ static void rpc_cycle_model(const char *line) {
         free(pl.p[j]);
     }
     free(pl.p);
-    models_free(&l);
-}
-
-static void get_available_models(const char *line) {
-    model_list l;
-    sqlite3_str *t = sqlite3_str_new(NULL);
-    char *res;
-    models_load(&l);
-    sqlite3_str_appendall(t, "{\"models\":[");
-    for (size_t i = 0; i < l.n; i++) {
-        sqlite3_str_appendf(t, "%s%s", i ? "," : "", l.objects[i]);
-    }
-    sqlite3_str_appendall(t, "]}");
-    res = sqlite3_str_finish(t);
-    ok(line, "get_available_models", res ? res : "{\"models\":[]}");
-    sqlite3_free(res);
     models_free(&l);
 }
 
@@ -1235,18 +1146,19 @@ static void side_off(void) {
 
 /* Answered whatever runs. */
 static int immediate(const char *type) {
-    static const char *const names[] = {"get_state", "get_messages", "get_session_stats", "get_available_models",
+    static const char *const names[] = {"get_state", "get_messages", "get_session_stats",
                                         "get_available_thinking_levels", "get_fork_messages", "get_last_assistant_text",
-                                        "get_entries", "get_tree", "get_commands", "set_model", "cycle_model",
+                                        "get_entries", "get_tree", "set_model", "cycle_model",
                                         "set_thinking_level", "cycle_thinking_level", "set_steering_mode",
                                         "set_follow_up_mode", "set_auto_compaction", "set_auto_retry", "abort_retry",
                                         "set_session_name", "export_html", "login", "logout", "extension_ui_response"};
+    const pic_rpc_command *c = component_command(type);
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
         if (strcmp(type, names[i]) == 0) {
             return 1;
         }
     }
-    return 0;
+    return c && (c->flags & PIC_RPC_IMMEDIATE) != 0;
 }
 
 /* While a request, compaction or bash command runs: 1 when the command was
@@ -1461,7 +1373,7 @@ static void compact(pic_store *s, const char *line) {
             owner = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int64(q, 0) : 0;
         }
         sqlite3_finalize(q);
-        if (owner && pic_context_tokens(s->db, owner, &after) != 0) {
+        if (owner && context_tokens(s, owner, &after) != 0) {
             after = 0;
         }
         if (sqlite3_prepare_v2(
@@ -1777,17 +1689,17 @@ static void session_change(pic_store *s, const char *line, const char *type) {
 
 /* Needs nothing of the journal. */
 static int journal_free(const char *type) {
-    static const char *const names[] = {"get_available_models", "get_available_thinking_levels", "get_commands", "set_model",
-                                        "cycle_model", "set_thinking_level", "cycle_thinking_level", "set_steering_mode",
+    static const char *const names[] = {"get_available_thinking_levels", "set_model", "cycle_model", "set_thinking_level", "cycle_thinking_level", "set_steering_mode",
                                         "set_follow_up_mode", "set_auto_compaction", "set_auto_retry", "abort_retry",
                                         "abort", "abort_bash", "steer", "follow_up", "clear_queue", "login", "logout", "get_auth_status",
                                         "extension_ui_response"};
+    const pic_rpc_command *c = component_command(type);
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
         if (strcmp(type, names[i]) == 0) {
             return 1;
         }
     }
-    return 0;
+    return c && (c->flags & PIC_RPC_JOURNAL_FREE) != 0;
 }
 
 /* A component's command (pic_rpc_host's), or NULL. */
@@ -1800,24 +1712,43 @@ static const pic_rpc_command *component_command(const char *type) {
     return NULL;
 }
 
+/* Runs C's answer for LINE with the journal S (NULL for a journal-free
+ * command); CALL holds its outputs, with err set on -1. */
+static int component_call(const pic_rpc_command *c, pic_store *s, const char *line, pic_rpc_call *call) {
+    memset(call, 0, sizeof *call);
+    call->s = s;
+    call->session = R.sid;
+    call->model = R.model;
+    call->workspace = R.h->workspace;
+    call->line = line;
+    if (s) {
+        s->err[0] = '\0';
+    }
+    if (c->answer(call) == 0) {
+        return 0;
+    }
+    if (!call->err[0]) {
+        (void)snprintf(call->err, sizeof call->err, "%s", s && s->err[0] ? s->err : "failed");
+    }
+    return -1;
+}
+
 static void component_answer(pic_store *s, const char *line, const char *type, const pic_rpc_command *c) {
-    char *data = NULL, next[64] = "";
-    int switched = 0;
-    s->err[0] = '\0';
-    if (c->answer(s, R.sid, line, &data, &switched, next, sizeof next) != 0) {
-        fail(line, type, s->err[0] ? s->err : "failed");
+    pic_rpc_call call;
+    if (component_call(c, s, line, &call) != 0) {
+        fail(line, type, call.err);
     } else {
-        if (switched) {
+        if (call.switched && s) {
             end_owned(s, "other");
-            if (next[0]) {
-                (void)snprintf(R.sid, sizeof R.sid, "%s", next);
+            if (call.next[0]) {
+                (void)snprintf(R.sid, sizeof R.sid, "%s", call.next);
             } else {
                 fresh_sid(s);
             }
         }
-        ok(line, type, data);
+        ok(line, type, call.data);
     }
-    free(data);
+    free(call.data);
 }
 
 static void with_journal(const char *line, const char *type) {
@@ -1896,15 +1827,11 @@ static void command(const char *line) {
     }
     if (!journal_free(type)) {
         with_journal(line, type);
-    } else if (strcmp(type, "get_available_models") == 0) {
-        get_available_models(line);
     } else if (strcmp(type, "get_available_thinking_levels") == 0) {
         char levels[160], data[192];
         (void)levels_json(levels, sizeof levels);
         (void)snprintf(data, sizeof data, "{\"levels\":%s}", levels);
         ok(line, type, data);
-    } else if (strcmp(type, "get_commands") == 0) {
-        get_commands(line);
     } else if (strcmp(type, "set_model") == 0) {
         set_model(line);
     } else if (strcmp(type, "cycle_model") == 0) {
@@ -1940,6 +1867,8 @@ static void command(const char *line) {
         rpc_auth_status(line);
     } else if (strcmp(type, "extension_ui_response") == 0) {
         fail(line, type, "pic has no extensions, so there is no extension UI to answer");
+    } else {
+        component_answer(NULL, line, type, component_command(type));
     }
     free(type);
 }

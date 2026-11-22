@@ -160,8 +160,8 @@ printf '{"type":"error","error":{"type":"authentication_error","message":"invali
 case_ unauthorized "status:401:$T/401.json"
 if run; then fail "401: succeeded"; fi
 [ "$(status) $(failed_generations) $(requests)" = "failed 1 1" ] || fail "401: $(status) $(failed_generations) $(requests)"
-pic dump | grep -q 'error=HTTP 401: invalid x-api-key$' || fail "401: message lost"
-printf 'PASS: 401 fails at once with the API message\n'
+pic dump | grep -q 'error=anthropic refused the key "env" (HTTP 401: invalid x-api-key)\.$' || fail "401: message lost"
+printf 'PASS: 401 fails at once, in plain words, with the API message\n'
 
 # A stream cut mid-way fails that generation; the turn is asked again and no
 # tool call from the partial message runs.

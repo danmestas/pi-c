@@ -21,6 +21,10 @@ typedef struct {
     char etag[128];          /* ETag, if any */
     char last_modified[64];  /* Last-Modified, if any */
     char peer[8];            /* Pic-Peer, if any (remote control's relay) */
+    /* The rate-limit headers (every one whose name has "ratelimit" in it,
+     * the vendors' prefixes alike), one "name: value" line each, the name
+     * lowercased; what does not fit is dropped whole. */
+    char ratelimit[1024];
     pic_http_body_fn on_body;
     void *ctx;
     char line[8192];

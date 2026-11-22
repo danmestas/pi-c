@@ -273,6 +273,13 @@ await "$T/a2" '(done)'
 "$PIC" --db "$DB" --workspace "$WS" --model fake/m ask --session "$SID" 'again' > /dev/null 2> "$T/again" ||
     fail "attach: held the lease: $(cat "$T/again")"
 await "$T/a1" '"text":"again"'
+# The second request's closing events follow its text: wait for its agent_end before stopping attach.
+i=0
+until [ "$(grep -c '^{"type":"agent_end"' "$T/a1" 2>/dev/null)" -ge 2 ]; do
+    i=$((i + 1))
+    [ "$i" -lt 600 ] || fail "attach: the second agent_end never came: $(cat "$T/a1")"
+    sleep 0.05
+done
 kill "$a1" "$a2" 2>/dev/null || :
 wait "$a1" 2>/dev/null || :
 wait "$a2" 2>/dev/null || :

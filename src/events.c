@@ -272,6 +272,33 @@ void pic_ev_message_error(pic_store *s, const char *error, int attempt, int max_
     message_failed(s, "error", error, attempt, max_attempts, will_retry);
 }
 
+void pic_ev_key_failure(pic_store *s, const char *request_key, const char *provider, const char *credential,
+                        const char *label, const char *state, int status, long long until_ms, const char *error) {
+    pic_events *e = s->events;
+    if (!e || !e->json) {
+        return;
+    }
+    settle(e);
+    fputs("{\"type\":\"key_failure\",\"request\":", e->out);
+    js(e->out, request_key);
+    fputs(",\"provider\":", e->out);
+    js(e->out, provider);
+    fputs(",\"credential\":", e->out);
+    js(e->out, credential);
+    fputs(",\"label\":", e->out);
+    js(e->out, label);
+    fputs(",\"state\":", e->out);
+    js(e->out, state);
+    fprintf(e->out, ",\"status\":%d", status);
+    if (until_ms > 0) {
+        fprintf(e->out, ",\"until\":%lld", until_ms);
+    }
+    fputs(",\"errorMessage\":", e->out);
+    js(e->out, error);
+    fputc('}', e->out);
+    line_end(e);
+}
+
 void pic_ev_message_aborted(pic_store *s) { message_failed(s, "aborted", "interrupted", 0, 0, 0); }
 
 void pic_ev_tool_start(pic_store *s, const char *call_id, const char *tool, const char *args_json,

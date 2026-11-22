@@ -1,7 +1,8 @@
 /* Scripted provider. The reply for a turn depends only on the script, the turn
  * number and the attempt, so a restarted process asks for, and gets, the same
- * reply. It produces Messages API content blocks, so the journal and the
- * request builder see the same shapes as with the real provider.
+ * reply. It produces the neutral form (pic.h's pic_reply) as its native form
+ * too, so it needs no adapter: every adapter rebuilds its replies from the
+ * neutral form, as for any other provider's.
  *
  * Script lines, one per turn:
  *   text ANSWER                    the final answer
@@ -46,7 +47,7 @@ static char *pfk_sql_text(pic_store *s, const char *sql, const char *a, const ch
     return out;
 }
 
-/* One call as a tool_use block: "write PATH CONTENT", "exec COMMAND" or
+/* One call as a toolCall block: "write PATH CONTENT", "exec COMMAND" or
  * "bash COMMAND", or "raw NAME JSON" for any tool and input. */
 static char *tool_block(pic_store *s, char *call, const char *id) {
     char *space = strchr(call, ' ');
@@ -62,19 +63,20 @@ static char *tool_block(pic_store *s, char *call, const char *id) {
         *rest++ = '\0';
         if (strcmp(call, "raw") == 0) {
             return pfk_sql_text(s,
-                            "SELECT CASE WHEN json_valid(?3) THEN json_object('type','tool_use','id',?1,'name',?2,"
-                            "'input',json(?3)) END",
+                            "SELECT CASE WHEN json_valid(?3) THEN json_object('type','toolCall','id',?1,'name',?2,"
+                            "'arguments',CASE json_type(?3) WHEN 'object' THEN json(?3)"
+                            " ELSE json_object('pic_invalid_input',json_extract(?3,'$')) END) END",
                             id, name, rest, NULL);
         }
         return pfk_sql_text(s,
-                        "SELECT json_object('type','tool_use','id',?1,'name','write','input',"
+                        "SELECT json_object('type','toolCall','id',?1,'name','write','arguments',"
                         "json_object('path',?2,'content',?3))",
                         id, name, rest, NULL);
     }
     if (strcmp(call, "exec") != 0 && strcmp(call, "bash") != 0) {
         return NULL;
     }
-    return pfk_sql_text(s, "SELECT json_object('type','tool_use','id',?1,'name','bash','input',json_object('command',?2))",
+    return pfk_sql_text(s, "SELECT json_object('type','toolCall','id',?1,'name','bash','arguments',json_object('command',?2))",
                     id, space + 1, NULL, NULL);
 }
 
@@ -161,11 +163,11 @@ static int script_reply(pic_provider *p, pic_store *s, int64_t submission, int64
         if (index++ == turn) {
             line[strcspn(line, "\n")] = '\0';
             rc = reply_line(s, line, turn, attempt, out, retryable, err, errcap);
-            /* Script replies are Anthropic-shaped; their origin is the script. */
+            /* Script replies are neutral already; their origin is the script. */
             if (rc == 0) {
-                out->neutral = pic_neutral_from_anthropic(s->db, out->native);
+                out->neutral = dup_string(out->native);
                 out->provider = dup_string("script");
-                out->api = dup_string("anthropic-messages");
+                out->api = dup_string("script");
                 out->model = dup_string("script");
                 rc = out->neutral && out->provider && out->api && out->model ? 0 : -1;
             }

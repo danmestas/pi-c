@@ -59,6 +59,132 @@ pic_cred_source pic_cred_source_of(const char *provider, const char *env, const 
  * FOO_API_KEY also set)", "FOO_API_KEY (in use)", or "none". */
 void pic_cred_describe(const char *provider, const char *env, const char *literal, char *out, size_t cap);
 
+/* ---- named keys -----------------------------------------------------------
+ * A provider may hold several keys. Its own row (named PROVIDER, the label
+ * "default") is the one `pic login` has always written; more are rows named
+ * PROVIDER:LABEL, each sealed under its own name. The variable is the label
+ * "env" and the models file's literal "file". Which one a request uses: the
+ * label given for this run (pic_cred_override), else the setting
+ * activeKey:PROVIDER, else the provider's own row, else its oldest named row,
+ * else the models file's literal, else the variable. */
+#define PIC_CRED_NAME_CAP 160
+#define PIC_CRED_LABEL_CAP 40
+/* A provider name is at most PIC_CRED_PROVIDER_CAP - 1 bytes and has no ':'
+ * (pic_model's provider field is this size). */
+#define PIC_CRED_PROVIDER_CAP 64
+/* LABEL is 1-32 of a-z, 0-9, '-' and '_', and not "env" or "file". 0, or -1 with err. */
+int pic_cred_label_check(const char *label, char *err, size_t errcap);
+/* Seals KEY as PROVIDER's key LABEL (NULL or "default": its own row), as pic_cred_login does. */
+int pic_cred_login_as(const char *provider, const char *label, const char *key, char *err, size_t errcap);
+/* Which credential a request used: its name (the health key: a row's name,
+ * env:VAR:HASH or file:PROVIDER:HASH, HASH twelve hex digits of a salted
+ * hash of the value) and its label. */
+typedef struct {
+    char name[PIC_CRED_NAME_CAP];
+    char label[PIC_CRED_LABEL_CAP];
+} pic_cred_used;
+/* pic_cred_get, saying which credential it gave (USED may be NULL). */
+int pic_cred_get_as(const char *provider, const char *env, const char *literal, char *buf, size_t cap, pic_cred_used *used,
+                    char *err, size_t errcap);
+/* The label PROVIDER's requests use for this process only (`--key`, RPC's
+ * set_credential); a NULL label clears PROVIDER's, a NULL provider all. */
+void pic_cred_override(const char *provider, const char *label);
+/* Whether PROVIDER has the key LABEL (default, a stored name, env when ENV is
+ * set, file when LITERAL is given): 1 or 0. */
+int pic_cred_has(const char *provider, const char *label, const char *env, const char *literal);
+/* Rewrites MSG in place so that no part of KEY that a provider might quote
+ * survives: the whole key, its first eight or its last four characters,
+ * anywhere, each with the token around it, become "[key]". */
+void pic_cred_scrub(char *msg, const char *key);
+/* Makes LABEL PROVIDER's active key (the setting activeKey:PROVIDER), when
+ * PROVIDER has it (ENV and LITERAL as a request has them). 0, or -1 with err. */
+int pic_cred_use(const char *provider, const char *label, const char *env, const char *literal, char *err, size_t errcap);
+/* One of PROVIDER's credentials, as pic_cred_entries lists them. */
+typedef struct {
+    const char *provider, *label, *name;
+    const char *kind; /* "api_key", "oauth", "env" or "file" */
+    const char *env;  /* the variable, for "env" */
+    int active;       /* the one a request would use */
+    long long created_ms, used_ms; /* stored rows only; 0 otherwise */
+} pic_cred_entry;
+/* Calls fn for each of PROVIDER's credentials: its own row, its named rows
+ * (oldest first), the variable ENV when set and the models file's LITERAL
+ * when given, until fn returns nonzero. Values are never handed out. 0 or -1. */
+int pic_cred_entries(const char *provider, const char *env, const char *literal,
+                     int (*fn)(void *ctx, const pic_cred_entry *e), void *ctx);
+
+/* ---- what pic remembers of a key ------------------------------------------
+ * Recorded from real replies, per credential name, in picu_credential_health;
+ * never with key text. A transient failure (a 5xx, an overload, a short 429)
+ * or another refusal says nothing about the key and changes nothing. */
+typedef enum {
+    PIC_KEY_UNKNOWN,   /* nothing recorded */
+    PIC_KEY_OK,        /* the last reply came back */
+    PIC_KEY_INVALID,   /* refused: 401, 403 */
+    PIC_KEY_CREDIT,    /* out of credit or quota */
+    PIC_KEY_LIMITED,   /* rate-limited until until_ms */
+    PIC_KEY_TRANSIENT, /* retried as before */
+    PIC_KEY_OTHER      /* any other failure */
+} pic_key_state;
+typedef struct {
+    pic_key_state state;
+    int status;               /* the HTTP status it was learnt from; 0 none */
+    long long until_ms;       /* limited: when it lifts */
+    long long checked_ms;     /* when it was learnt; for a failure, since when */
+    double remaining;         /* credit left, when a provider says */
+    int has_remaining;
+    char reason[200];         /* the provider's words, short */
+} pic_key_health;
+/* "ok", "invalid", "credit", "limited", "transient", "other" or "unknown". */
+const char *pic_key_state_name(pic_key_state s);
+/* Records H for NAME (ok, invalid, credit and limited only; checked_ms is
+ * now when 0; a failure already recorded keeps its first time). 0 or -1. */
+int pic_cred_health_note(const char *name, const pic_key_health *h);
+/* NAME's state into h: 1, or 0 with h->state PIC_KEY_UNKNOWN when none is kept. */
+int pic_cred_health_of(const char *name, pic_key_health *h);
+/* The name the credential in use for PROVIDER is kept under, without
+ * opening anything (pic_cred_get_as would give the same): 0, or -1 when there
+ * is none. */
+int pic_cred_active(const char *provider, const char *env, const char *literal, pic_cred_used *out);
+
+/* How a refused request is read, and the words for a key's state: a bundled
+ * component knows each vendor's wording (patterns as data) and decides the
+ * swap prompt's choices; the composition root registers it. Core only
+ * dispatches, and with nothing registered falls back on the status alone
+ * and plain words. classify fills h (state, reason, until_ms) from the
+ * status, the error body and its message, the rate-limit header lines and
+ * Retry-After; message is the error a request ends with; headline the swap
+ * prompt's first line; offers its choices as letters (s another key, only
+ * with HAVE_OTHER; m another model; w wait; l log in again); phrase a
+ * state for a list; alert the footer's warning ("" none); bad whether the
+ * key should not be used now. No text ever holds a key. */
+typedef struct {
+    void (*classify)(const char *provider, int status, const char *body, const char *message, const char *ratelimit,
+                     const char *retry_after, long long now_ms, pic_key_health *h);
+    void (*message)(const char *provider, const char *label, const pic_key_health *h, long long now_ms, char *out,
+                    size_t cap);
+    void (*headline)(const char *provider, const char *label, const pic_key_health *h, long long now_ms, char *out,
+                     size_t cap);
+    const char *(*offers)(pic_key_state state, int have_other);
+    void (*phrase)(const pic_key_health *h, long long now_ms, char *out, size_t cap);
+    void (*alert)(const pic_key_health *h, long long now_ms, char *out, size_t cap);
+    int (*bad)(const pic_key_health *h, long long now_ms);
+    void (*until)(long long until_ms, long long now_ms, char *out, size_t cap);
+} pic_cred_health_ops;
+void pic_cred_health_register(const pic_cred_health_ops *ops);
+void pic_cred_classify(const char *provider, int status, const char *body, const char *message, const char *ratelimit,
+                       const char *retry_after, long long now_ms, pic_key_health *h);
+void pic_cred_failure_message(const char *provider, const char *label, const pic_key_health *h, long long now_ms,
+                              char *out, size_t cap);
+void pic_cred_key_headline(const char *provider, const char *label, const pic_key_health *h, long long now_ms, char *out,
+                           size_t cap);
+const char *pic_cred_key_offers(pic_key_state state, int have_other);
+void pic_cred_key_phrase(const pic_key_health *h, long long now_ms, char *out, size_t cap);
+void pic_cred_key_alert(const pic_key_health *h, long long now_ms, char *out, size_t cap);
+int pic_cred_key_bad(const pic_key_health *h, long long now_ms);
+/* "15:45 (38 min)". */
+void pic_cred_key_until(long long until_ms, long long now_ms, char *out, size_t cap);
+
 /* ---- subscription sign-in ---------------------------------------------------
  * The flows are provider code, outside core: the composition root registers
  * them here. A subscription credential is a JSON object with at least

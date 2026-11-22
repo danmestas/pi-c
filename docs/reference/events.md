@@ -17,6 +17,7 @@ one JSON object with a `type`.
 | `tool_execution_update` | a tool call's partial output |
 | `tool_execution_end` | a tool call's result |
 | `auto_retry_start` | a failed reply request will be retried |
+| `key_failure` | pic's, with `--hold-key-failures`: a reply was refused for its key; `request`, `provider`, `credential`, `label`, `state` (invalid, credit, limited), `status`, `until`, `errorMessage`; the request stays unfinished |
 | `compaction_start` | a compaction starts; `reason` (such as `lapse`) |
 | `compaction_end` | a compaction ends |
 | `queue_update` | the steering and follow-up queues changed |
