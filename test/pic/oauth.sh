@@ -110,6 +110,15 @@ grep -a -q 'Authorization: Bearer acc-1-oauth-sentinel' "$T/log/requests" || fai
 [ "$(count responses)" = 1 ] || fail "first: $(count responses) answered"
 printf 'PASS: a request is sent with the access token\n'
 
+# The sign-in beats the provider's environment variable (Pi's order), and auth status says so.
+(OPENAI_API_KEY=pic-oauth-env-key && export OPENAI_API_KEY && pic envwin -p hello < /dev/null) || fail "envwin: $(cat "$T/out/envwin.err")"
+grep -a -q 'Authorization: Bearer acc-1-oauth-sentinel' "$T/log/requests" || fail "envwin: no bearer token"
+! grep -a -q 'pic-oauth-env-key' "$T/log/requests" || fail "envwin: the variable was sent"
+(OPENAI_API_KEY=pic-oauth-env-key && export OPENAI_API_KEY && pic envstatus auth status < /dev/null) || fail "envstatus"
+grep -q '^openai .*stored sign-in (in use; OPENAI_API_KEY also set)' "$T/out/envstatus.out" || fail "envstatus: $(cat "$T/out/envstatus.out")"
+! grep -q 'pic-oauth-env-key' "$T/out/envstatus.out" || fail "envstatus: printed the variable"
+printf 'PASS: a sign-in beats the environment variable, and auth status names the source\n'
+
 # The token goes only where the sign-in was granted: with the models file pointing openai at another
 # address (here, the fake server is no longer the allowed one), the request is refused before any
 # token is read or sent.
@@ -125,7 +134,7 @@ printf 'PASS: a subscription token is refused for an endpoint other than its own
 admin expire
 pic again -p again < /dev/null || fail "again: $(cat "$T/out/again.err")"
 [ "$(count refreshes)" = 1 ] || fail "again: $(count refreshes) refreshes"
-[ "$(count responses)" = 2 ] || fail "again: $(count responses) answered"
+[ "$(count responses)" = 3 ] || fail "again: $(count responses) answered"
 [ "$(refused)" = 1 ] || fail "again: $(refused) refused"
 grep -a -q 'grant_type=refresh_token&client_id=issued-client-7&refresh_token=ref-1-oauth-sentinel' "$T/log/requests" ||
     fail "again: the refresh request"
@@ -154,7 +163,7 @@ wait "$r2" || fail "race2: $(cat "$T/out/race2.err")"
 admin 'slow?ms=0'
 [ "$(count refreshes)" = 4 ] || fail "race: $(count refreshes) refreshes (want 4)"
 [ "$(count reuse)" = 0 ] || fail "race: a spent refresh token was offered $(count reuse) times"
-[ "$(count responses)" = 6 ] || fail "race: $(count responses) answered"
+[ "$(count responses)" = 7 ] || fail "race: $(count responses) answered"
 printf 'PASS: two processes refreshing at once spend a rotating refresh token once\n'
 
 # --no-browser: the URL is printed, a forged redirect to the callback is refused, the pasted one is taken.
@@ -237,7 +246,7 @@ send \x04\x04
 expect pic: conversation
 EOF
 [ "$(count exchanges)" = 4 ] || fail "tui: $(count exchanges) exchanges"
-[ "$(count responses)" = 7 ] || fail "tui: $(count responses) answered"
+[ "$(count responses)" = 8 ] || fail "tui: $(count responses) answered"
 printf 'PASS: the terminal interface offers the choice on the first message and signs in\n'
 
 # No token anywhere pic writes: outputs, transcripts, ~/.pic (the database and its WAL) or the journal.
