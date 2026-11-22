@@ -3568,6 +3568,53 @@ int pic_usage_by_trial(pic_store *s, int json, FILE *out) {
     return step == SQLITE_DONE ? 0 : sql_fail(s);
 }
 
+/* pic usage --by-tool: per tool name, its calls and failures, and the requests that called it
+ * with what they used and cost. A request that called several tools counts toward each of them. */
+int pic_usage_by_tool(pic_store *s, int json, FILE *out) {
+    sqlite3_stmt *q = NULL;
+    int step;
+    if (sqlite3_prepare_v2(
+            s->db,
+            "SELECT tool, calls, failures, requests, input, output, cache_read, cache_write, cost,"
+            " json_object('tool', tool, 'calls', calls, 'failures', failures, 'requests', requests, 'input', input,"
+            "   'output', output, 'cacheRead', cache_read, 'cacheWrite', cache_write, 'cost', cost)"
+            " FROM (SELECT c.tool AS tool, sum(c.calls) AS calls, sum(c.failures) AS failures, count(g.id) AS requests,"
+            "  sum(coalesce(json_extract(g.usage,'$.pic_tokens.input'), json_extract(g.usage,'$.input_tokens'),"
+            "    json_extract(g.usage,'$.prompt_tokens'), 0)) AS input,"
+            "  sum(coalesce(json_extract(g.usage,'$.pic_tokens.output'), json_extract(g.usage,'$.output_tokens'),"
+            "    json_extract(g.usage,'$.completion_tokens'), 0)) AS output,"
+            "  sum(coalesce(json_extract(g.usage,'$.pic_tokens.cacheRead'), json_extract(g.usage,'$.cache_read_input_tokens'), 0))"
+            "    AS cache_read,"
+            "  sum(coalesce(json_extract(g.usage,'$.pic_tokens.cacheWrite'), json_extract(g.usage,'$.cache_creation_input_tokens'), 0))"
+            "    AS cache_write,"
+            "  coalesce(sum(json_extract(g.usage,'$.pic_cost.total')), 0) AS cost"
+            "  FROM (SELECT tool, entry_seq, count(*) AS calls, sum(is_error) AS failures FROM pic_effect"
+            "   GROUP BY tool, entry_seq) c"
+            "  LEFT JOIN pic_generation g ON g.entry_seq = c.entry_seq AND g.state = 'done' AND g.purpose = 'reply'"
+            "   AND json_valid(g.usage) AND json_extract(g.usage,'$.imported') IS NULL"
+            "  GROUP BY c.tool) ORDER BY tool",
+            -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    if (!json) {
+        fprintf(out, "%-24s %8s %9s %8s %12s %12s %12s %12s %12s\n", "tool", "calls", "failures", "requests", "input", "output",
+                "cacheRead", "cacheWrite", "cost");
+    }
+    while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+        if (json) {
+            fprintf(out, "%s\n", (const char *)sqlite3_column_text(q, 9));
+        } else {
+            fprintf(out, "%-24s %8lld %9lld %8lld %12lld %12lld %12lld %12lld %12.6f\n",
+                    (const char *)sqlite3_column_text(q, 0), (long long)sqlite3_column_int64(q, 1),
+                    (long long)sqlite3_column_int64(q, 2), (long long)sqlite3_column_int64(q, 3),
+                    (long long)sqlite3_column_int64(q, 4), (long long)sqlite3_column_int64(q, 5),
+                    (long long)sqlite3_column_int64(q, 6), (long long)sqlite3_column_int64(q, 7), sqlite3_column_double(q, 8));
+        }
+    }
+    sqlite3_finalize(q);
+    return step == SQLITE_DONE ? 0 : sql_fail(s);
+}
+
 /* The frozen system prompt or tools of a submission's session (malloc'd).
  * column is "system_prompt" or "tools"; set by the first generation. */
 char *pic_session_text(pic_store *s, int64_t submission, const char *column) {

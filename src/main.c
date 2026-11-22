@@ -390,7 +390,7 @@ static void print_usage(FILE *out) {
           "  pic auth login PROVIDER [--api-key] [--no-browser] | auth logout PROVIDER | auth status\n"
           "  pic login PROVIDER | logout PROVIDER | keys\n"
           "  pic settings [KEY [VALUE] | --unset KEY] | trust [yes | no]\n"
-          "  pic prompts | skills | hooks | ps [--all] | usage --by-trial|--lapse | prune | bug TEXT\n"
+          "  pic prompts | skills | hooks | ps [--all] | usage --by-trial|--by-tool|--lapse | prune | bug TEXT\n"
           "  pic help [TOPIC]           the manual and reference: pic help lists the topics\n"
           "\n"
           "options:\n"
@@ -3402,6 +3402,9 @@ int main(int argc, char **argv) {
     } else if (strcmp(argv[i], "usage") == 0 && argc - i >= 2 && strcmp(argv[i + 1], "--by-trial") == 0 &&
                (argc - i == 2 || (argc - i == 3 && strcmp(argv[i + 2], "--json") == 0))) {
         rc = pic_usage_by_trial(&s, argc - i == 3, stdout);
+    } else if (strcmp(argv[i], "usage") == 0 && argc - i >= 2 && strcmp(argv[i + 1], "--by-tool") == 0 &&
+               (argc - i == 2 || (argc - i == 3 && strcmp(argv[i + 2], "--json") == 0))) {
+        rc = pic_usage_by_tool(&s, argc - i == 3, stdout);
     } else if (strcmp(argv[i], "usage") == 0 && argc - i >= 2 && strcmp(argv[i + 1], "--lapse") == 0 &&
                (argc - i == 2 || (argc - i == 3 && strcmp(argv[i + 2], "--json") == 0))) {
         rc = pic_lapse_report(s.db, argc - i == 3, stdout);

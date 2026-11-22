@@ -273,6 +273,34 @@ printf 'PASS: the trial label is kept per request and pic usage --by-trial sums 
 kill "$spid" 2>/dev/null || :
 spid=
 
+# ---- pic usage --by-tool: calls, failures and the requests that called them ------
+# Two requests call write (one into the workspace, one under the first's file, which cannot be made) and one calls nothing.
+sed 's|notes.txt|notes.txt/inside.txt|' "$here/streams/tool_use.sse" > "$T/tool_bad.sse"
+grep -q 'notes.txt/inside.txt' "$T/tool_bad.sse" || fail "fixture"
+rm -f "$T/port" "$T"/log/*
+"$SERVER" "$T/port" "$T/log" 120 "sse:$here/streams/tool_use.sse" "sse:$here/streams/text.sse" "sse:$T/tool_bad.sse" \
+    "sse:$here/streams/text.sse" &
+spid=$!
+i=0
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server did not start"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"k","models":[
+{"id":"priced","cost":{"input":3,"output":15,"cacheRead":0.3,"cacheWrite":3.75}}]}}}' "$(cat "$T/port")" > "$T/models.json"
+DB="$T/tool.sqlite"
+pic --model fake/priced ask 'write notes' > /dev/null 2>> "$T/stderr" || fail "ask: $(tail -2 "$T/stderr")"
+pic --model fake/priced ask 'write elsewhere' > /dev/null 2>> "$T/stderr" || fail "ask: $(tail -2 "$T/stderr")"
+[ "$(sqlite3 "$DB" "SELECT group_concat(tool || ':' || is_error, ',') FROM (SELECT tool, is_error FROM pic_effect ORDER BY id)")" = 'write:0,write:1' ] ||
+    fail "effects: $(sqlite3 "$DB" 'SELECT tool, is_error, substr(result, 1, 80) FROM pic_effect')"
+# Each calling request: 25*3 + 40*15 = 675 per million.
+pic usage --by-tool --json > "$T/tools.json" || fail "usage --by-tool"
+[ "$(cat "$T/tools.json")" = '{"tool":"write","calls":2,"failures":1,"requests":2,"input":50,"output":80,"cacheRead":0,"cacheWrite":0,"cost":0.00135}' ] ||
+    fail "by-tool json: $(cat "$T/tools.json")"
+pic usage --by-tool > "$T/tools.txt" || fail "usage --by-tool (text)"
+grep -q '^write  *2  *1  *2  *50  *80  *0  *0  *0.001350$' "$T/tools.txt" || fail "by-tool text: $(cat "$T/tools.txt")"
+pic usage --by-tool extra > /dev/null 2>&1 && fail "usage --by-tool took an argument"
+printf 'PASS: pic usage --by-tool counts each tool'"'"'s calls and failures and sums the requests that called it\n'
+kill "$spid" 2>/dev/null || :
+spid=
+
 # ---- the request cap ----------------------------------------------------------
 rm -f "$T/port" "$T"/log/*
 "$SERVER" "$T/port" "$T/log" 120 "sse:$here/streams/tool_use.sse" "sse:$here/streams/tool_use.sse" \
