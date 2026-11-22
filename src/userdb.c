@@ -25,6 +25,9 @@ static const char schema[] =
     " checked_ms INTEGER NOT NULL, last_modified_ms INTEGER NOT NULL, etag TEXT);"
     "CREATE TABLE IF NOT EXISTS picu_trust(path TEXT PRIMARY KEY, trusted INTEGER NOT NULL CHECK(trusted IN (0,1)),"
     " decided_ms INTEGER NOT NULL);"
+    /* How often a skill was loaded (skills.c): by /skill:NAME or a read of its file. */
+    "CREATE TABLE IF NOT EXISTS picu_skill_use(name TEXT NOT NULL, path TEXT NOT NULL, uses INTEGER NOT NULL,"
+    " last_ms INTEGER NOT NULL, PRIMARY KEY(name, path));"
     "CREATE TABLE IF NOT EXISTS picu_scoped_model(position INTEGER PRIMARY KEY, pattern TEXT NOT NULL);"
     "CREATE TABLE IF NOT EXISTS picu_bug(id INTEGER PRIMARY KEY, created_ms INTEGER NOT NULL, workspace TEXT NOT NULL,"
     " conversation TEXT, model TEXT, description TEXT NOT NULL);"

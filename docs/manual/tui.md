@@ -1,7 +1,7 @@
 # The terminal interface
 
 `pic` in a terminal (or `pic tui`) opens the terminal interface; `pic tui -c` continues the latest
-conversation and `pic tui --session ID` that one.
+conversation and `pic tui --session ID` that one; `pic -r` opens with the conversation picker.
 
 In the terminal interface: `/` opens the command menu (`/model`, `/settings`, `/thinking`, `/tree`,
 `/fork`, `/compact`, `/export`, `/share`, `/resume` and the rest of Pi's commands); Alt+P picks a

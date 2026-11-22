@@ -4,6 +4,7 @@ PIC_CRASH_AT test seam: the crash suite's fault points (dev builds only)
 PIC_RUN_AT test seam: runs a command at a fault point, a change made at an exact moment (dev builds only)
 PIC_TEST_PASSPHRASE test seam: the credential store's passphrase without a terminal
 PIC_KEY_FD internal: the terminal hands the sealing key to its request children through this pipe
+PIC_SKILLS_NOW_MS test seam: the clock for skill use and its decay, in ms since the epoch
 PIC_IDLE_SECONDS test seam: shortens how long a stream may pause (120 s)
 PIC_LAUNCH_DELAY_MS test seam: delays a spawned command (dev builds only)
 PIC_CLIPBOARD_FILES_FILE test seam: a file standing in for the clipboard's file list

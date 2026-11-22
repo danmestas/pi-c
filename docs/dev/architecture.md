@@ -32,6 +32,13 @@ cannot touch a run.
 - Trial labels: `pic_submission.trial`.
 - The Pi lines hooks read: `picu_pi_session_line` in `~/.pic/pic.sqlite`.
 - Process records (`pic ps`): `picu_proc` in `~/.pic/pic.sqlite`.
+- Skill use, for ranking the skill list under its budget: `picu_skill_use(name, path, uses,
+  last_ms)` in `~/.pic/pic.sqlite`, keyed by the skill's name and the path it was discovered at.
+  skills.c adds a row on `/skill:NAME` and, through the tools' read observer
+  (`pic_tool_read_observer`, wired in main.c), on a read of a skill's file. The write waits 250 ms
+  at most and its failure is ignored. The score is `uses x max(0.5^(days since last_ms / 7),
+  0.1)`. The listing is built by skills.c, which reads `skillBudget` itself; core hands
+  `pic_system_prompt` only the model's context window.
 
 ## The manual in the binary
 
