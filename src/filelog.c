@@ -460,11 +460,24 @@ int pic_restore(pic_store *s, const char *session, sqlite3_int64 to_seq, sqlite3
         (void)snprintf(s->err, sizeof s->err, "out of memory");
         return -1;
     }
-    /* What each file is now, read before the transaction: the restore's
+    /* What each file is now, read before the restore's transaction: its
      * guard, and what an undo puts back, kept whatever its size (the
-     * rewindMaxBytes cap is for every write; a restore is rare). */
-    for (size_t i = 0; i < n; i++) {
+     * rewindMaxBytes cap is for every write; a restore is rare). One file in
+     * memory at a time: each one's bytes are stored in a transaction of
+     * their own (an orphan after a crash is only a duplicate-free extra). */
+    for (size_t i = 0; i < n && rc == 0; i++) {
         pic_file_state_read(t[i].path, PIC_FILE_KEEP_MAX, &now[i]);
+        if (now[i].data) {
+            if (pic_begin(s) != 0 || fh_put_blob(s, &now[i]) != 0 || pic_commit(s) != 0) {
+                pic_rollback(s);
+                rc = -1;
+            }
+        }
+        pic_file_state_free(&now[i]);
+    }
+    if (rc != 0) {
+        free(now);
+        return -1;
     }
     if (pic_begin(s) != 0) {
         rc = -1;
@@ -485,8 +498,7 @@ int pic_restore(pic_store *s, const char *session, sqlite3_int64 to_seq, sqlite3
         id = sqlite3_last_insert_rowid(s->db);
     }
     for (size_t i = 0; rc == 0 && i < n; i++) {
-        if (fh_put_blob(s, &now[i]) != 0 ||
-            sqlite3_prepare_v2(s->db,
+        if (sqlite3_prepare_v2(s->db,
                                "INSERT INTO pic_file_change(restore_id, path, pre_exists, pre_mode, pre_size, pre_hash, pre_kept,"
                                " post_exists, post_mode, post_hash, outcome) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,"
                                " CASE WHEN ?11 THEN 'changed' END)",

@@ -201,6 +201,17 @@ if pic rewind "$S" --to "$e1" --files > "$T/out"; then fail "interleaved: restor
 grep -q 'a.txt: it was changed outside pic between its changes' "$T/out" || fail "interleaved: $(cat "$T/out")"
 [ "$(cat "$WS/a.txt")" = "$kept" ] || fail "interleaved: the file was touched"
 printf 'PASS: a hand edit between two of pic'"'"'s changes refuses the file\n'
+# The same hand edit, seen from a fork a rewind made: the edit that found it
+# is not on the fork's path, so the restore that brought it over must link
+# to what came before it there.
+out=$(pic rewind "$S" --to "$E" --json) || fail "fork hole: both: $out"
+C=$(printf '%s' "$out" | sed 's/.*"conversation":"\([0-9a-f]*\)".*/\1/')
+grep -q 'USER WORK' "$WS/a.txt" || fail "fork hole: the both rewind lost the hand edit"
+if pic rewind "$C" --to "$e1" --files > "$T/out"; then fail "fork hole: restored over a hand edit: $(cat "$T/out")"; else rc=$?; fi
+[ "$rc" = 3 ] || fail "fork hole: exit $rc, expected 3"
+grep -q 'a.txt: it was changed outside pic between its changes' "$T/out" || fail "fork hole: $(cat "$T/out")"
+grep -q 'USER WORK' "$WS/a.txt" || fail "fork hole: the hand edit was lost"
+printf 'PASS: a hand edit stays refused in a fork a rewind made\n'
 
 # The current bytes are kept for an undo whatever their size.
 fresh

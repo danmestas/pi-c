@@ -42,6 +42,13 @@ the commit points are in [durability](../dev/durability.md).
 - **Replacing a file** renames a new one over it, as the write tool does: hard links to the old
   file keep the old bytes. Paths are kept resolved (`pic_tool_path_key`), so a symlink in the
   workspace still points at the restored file.
+- **The chain across a rewind.** A conversation's own restore was checked against the same
+  chain, so the check starts again after it. The restore that made a fork found the file in the
+  conversation it came from, whose changes are not on the fork's path; it must have put back what
+  the fork's path last left there (the earliest state after the fork point is the last before it),
+  so its after-state is compared with the previous change's, and a hand edit stays refused.
+- **Memory.** A restore reads one file at a time, storing each one's bytes in a transaction of its
+  own before the restore is journaled; a crash can leave such bytes unreferenced, never missing.
 - **Undo** keeps, at restore time, every replaced file's bytes whatever `rewindMaxBytes` says (up to
   256 MiB; a larger file is refused), since the user's file is at stake and restores are rare.
 

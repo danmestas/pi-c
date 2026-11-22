@@ -144,7 +144,9 @@ static int rw_chain(pic_store *s, const char *sid, rw_files *f) {
         char *prev = NULL;
         int rows = 0, step, prev_exists = 0;
         if (sqlite3_prepare_v2(s->db,
-                               RW_PATH "SELECT c.pre_exists, c.pre_hash, c.post_exists, c.post_hash, c.restore_id IS NOT NULL FROM pic_file_change c"
+                               RW_PATH "SELECT c.pre_exists, c.pre_hash, c.post_exists, c.post_hash,"
+                                       " CASE WHEN c.restore_id IS NULL THEN 0 WHEN r.session_id = ?1 THEN 1 ELSE 2 END"
+                                       " FROM pic_file_change c"
                                        " LEFT JOIN pic_effect f ON f.id = c.effect_id LEFT JOIN pic_restore r ON r.id = c.restore_id"
                                        " WHERE c.path = ?2 AND c.id >= ?3 AND ((f.id IS NOT NULL AND f.entry_seq IN p)"
                                        " OR (r.state = 'done' AND (r.session_id = ?1 OR r.forked = ?1)"
@@ -158,9 +160,16 @@ static int rw_chain(pic_store *s, const char *sid, rw_files *f) {
         x->expect_known = 1;
         while ((step = sqlite3_step(q)) == SQLITE_ROW) {
             const char *pre = (const char *)sqlite3_column_text(q, 1), *post = (const char *)sqlite3_column_text(q, 3);
-            /* A restore checked what it found against its own conversation
-             * (the one a fork came from, perhaps), so it links to nothing here. */
-            if (rows++ && !sqlite3_column_int(q, 4) && !rw_same(prev_exists, prev, sqlite3_column_int(q, 0), pre)) {
+            /* This conversation's own restore checked what it found against
+             * this same chain: the chain starts again after it. The restore
+             * that made this fork found the file in the conversation it came
+             * from, whose changes are not on this path; what it put back is
+             * the earliest state after the fork point, which is what this path
+             * last left there unless something outside pic came between. */
+            int kind = sqlite3_column_int(q, 4);
+            if (rows++ && kind != 1 &&
+                !(kind == 0 ? rw_same(prev_exists, prev, sqlite3_column_int(q, 0), pre)
+                            : rw_same(prev_exists, prev, sqlite3_column_int(q, 2), post))) {
                 x->broken = 1;
             }
             if (sqlite3_column_type(q, 2) == SQLITE_NULL) {
