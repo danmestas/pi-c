@@ -42,6 +42,11 @@ int pic_inbox_status(pic_store *s, const char *key, char *state, size_t cap, cha
  * --wait, when nothing runs to settle it). 0 or -1. */
 int pic_inbox_expire(pic_store *s, const char *key);
 
+/* KEY, while still pending, settled as refused with WHY by its sender (an
+ * attach whose own request ended before delivering it). 1: done; 0: it had
+ * already left pending; -1: an error. Changes no request, needs no lease. */
+int pic_inbox_withdraw(pic_store *s, const char *key, const char *why);
+
 /* The worker's side, called by pic_run at each step while it holds the
  * running request's lease: watches that conversation's bell (the watch
  * descriptor in net.h) and delivers its pending messages in order. */

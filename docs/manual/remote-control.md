@@ -50,6 +50,9 @@ terminal, `pic ask`, `--mode json` or `--mode rpc`.
   `--model` and `--thinking` given before `attach` apply to it. The request runs in a process of
   its own, so a dropped connection does not stop it.
 - `/abort` cancels the running request, whichever process runs it.
+- If a request it started cannot run (an unknown model, another request already running), it says
+  why, and lines sent to that request meanwhile are reported not delivered; the next line starts
+  a request again. Lines that reach a request as it finishes start the next one.
 
 It says when each message is sent and delivered. With its input closed it waits for what it sent
 to be delivered and for a request it started to end, then exits.
@@ -65,7 +68,8 @@ not one conversation waking another, which pic does not do.
 
 - a QR code of the Mac's `ssh://` address: scan it with an ssh app such as Blink or Termius, log in,
   then run the command shown under it (`cd` to the project, `pic attach -i -c --format text`);
-- the whole command for any ssh client, which `c` copies to the clipboard;
+- the whole command for any ssh client, which `c` copies to the clipboard (in a window too short for
+  the QR code, it is left out and the rest is shown);
 - checks: whether Remote Login is on, and whether Tailscale is up. The address is the Mac's
   Tailscale name when it is, so the phone reaches it from anywhere; otherwise its name on the local
   network, reachable only from there.

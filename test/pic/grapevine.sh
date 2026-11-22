@@ -366,6 +366,25 @@ touch "$WS/release"
 pic check > /dev/null || fail "idle -i: integrity"
 printf 'PASS: pic attach -i starts a request on an idle conversation, shows it, and /abort cancels it\n'
 
+# A request attach -i started that fails (here: no such model) is reported,
+# and what was sent to it meanwhile is not left waiting: attach exits.
+pic --model nosuch/model attach -i --format text > "$T/fail" 2>&1 <<'IN' &
+first
+second
+IN
+fpid=$!
+i=0
+while kill -0 "$fpid" 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -lt 600 ] || { kill "$fpid"; fail "failed start: attach -i never exited: $(cat "$T/fail")"; }
+    sleep 0.05
+done
+wait "$fpid" || :
+grep -qF '(the request did not finish' "$T/fail" || fail "failed start: no error shown: $(cat "$T/fail")"
+[ "$(q "SELECT count(*) FROM pic_inbox WHERE state = 'pending' AND sender = 'attach'")" = 0 ] ||
+    fail "failed start: a message left pending: $(q "SELECT msg_key, command FROM pic_inbox WHERE state = 'pending'")"
+printf 'PASS: a request attach -i started that fails is reported, and nothing is left waiting for it\n'
+
 if [ "$FAULTS" = 0 ]; then
     printf 'SKIP: the inbox fault points (release build)\n'
     exit 0
@@ -460,19 +479,18 @@ printf 'PASS: an abort delivered before its owner died still cancels the request
 
 # pic rc: the same page on stdout. The workspace is quoted for the shell at
 # each end, the QR code drawn dark on the page when piped; lookups faked.
-mkdir "$T/odd ws'\$x"
-PIC_TEST_RC="phone.tail.ts.net|-|1" "$PIC" --workspace "$T/odd ws'\$x" rc > "$T/rc" 2> "$T/rc.err" || fail "rc: $(cat "$T/rc.err")"
+mkdir "$T/odd ws'\$x\`b\\c"
+PIC_TEST_RC="phone.tail.ts.net|-|1" "$PIC" --workspace "$T/odd ws'\$x\`b\\c" rc > "$T/rc" 2> "$T/rc.err" || fail "rc: $(cat "$T/rc.err")"
 grep -qF 'ssh://' "$T/rc" && grep -qF '@phone.tail.ts.net' "$T/rc" || fail "rc: address: $(cat "$T/rc")"
 grep -qF "'\\''" "$T/rc" || fail "rc: the quote in the path: $(grep ssh "$T/rc")"
-grep -qF '\$x' "$T/rc" || fail "rc: the dollar in the path: $(grep ssh "$T/rc")"
 grep -qF 'attach -i -c --format text' "$T/rc" || fail "rc: no command"
 grep -qF '✓ Remote Login is on' "$T/rc" && grep -qF '✓ Tailscale is up: phone.tail.ts.net' "$T/rc" || fail "rc: checks: $(cat "$T/rc")"
 grep -q '█' "$T/rc" || fail "rc: no QR code"
 ! grep -q "$(printf '\033')" "$T/rc" || fail "rc: colours in piped output"
 # The command it prints runs: the remote shell gets back the path as it was.
-cmd=$(sed -n 's/^Or, from any ssh client, all at once: ssh [^ ]* -t //p' "$T/rc")
+cmd=$(sed -n 's/^Or, from any ssh client, all at once: ssh -t [^ ]* //p' "$T/rc")
 inner=$(eval "printf '%s' $cmd")
 dir=$(printf '%s' "$inner" | sed 's/ && .*//; s/^cd //')
-[ "$(eval "printf '%s' $dir")" = "$T/odd ws'\$x" ] || [ "$(eval "printf '%s' $dir")" = "$(cd "$T/odd ws'\$x" && pwd -P)" ] ||
+[ "$(eval "printf '%s' $dir")" = "$T/odd ws'\$x\`b\\c" ] || [ "$(eval "printf '%s' $dir")" = "$(cd "$T/odd ws'\$x\`b\\c" && pwd -P)" ] ||
     fail "rc: the path comes back as $(eval "printf '%s' $dir")"
 printf 'PASS: pic rc prints the address, a QR code, a correctly quoted command and the checks\n'

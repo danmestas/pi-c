@@ -3962,13 +3962,30 @@ static void overlay_lines(app *a, tui_lines *tail) {
     int first = a->ov_sel < 10 ? 0 : a->ov_sel - 9;
     add_fit(tail, BOLD, a->ov_title, a->cols);
     if (a->ov == OV_REMOTE) { /* a page, not a list: the QR code white on black on any theme */
+        /* Its rows, wrapped as they will be: a QR code that does not fit with
+         * the rest (and the footer) is left out, never cut. */
+        int need = 4, qr = 0, noted = 0;
+        for (const char *at = a->ov_data ? a->ov_data : ""; *at;) {
+            const char *nl = strchr(at, '\n');
+            size_t n = nl ? (size_t)(nl - at) : strlen(at);
+            int w = (int)tui_width(at, n);
+            need += *at == TUI_REMOTE_QR ? 1 : a->cols > 0 && w > a->cols ? (w + a->cols - 1) / a->cols : 1;
+            qr |= *at == TUI_REMOTE_QR;
+            at += n + (nl != NULL);
+        }
+        qr = qr && need <= a->rows;
         for (char *at = a->ov_data ? a->ov_data : ""; *at;) {
             char *nl = strchr(at, '\n');
             size_t n = nl ? (size_t)(nl - at) : strlen(at);
             char *one = strndup(at, n);
             if (one) {
-                if (one[0] == TUI_REMOTE_QR) {
+                if (one[0] == TUI_REMOTE_QR && qr) {
                     add_fit(tail, "\x1b[38;5;231;48;5;16m", one + 1, a->cols);
+                } else if (one[0] == TUI_REMOTE_QR) {
+                    if (!noted) {
+                        add_fit(tail, DIM, "Make the window taller to show the QR code", a->cols);
+                        noted = 1;
+                    }
                 } else { /* the command wraps rather than lose its end */
                     tui_lines w = {NULL, 0, 0};
                     const char *style = strncmp(one, "\xe2\x9c\x97", 3) == 0 ? RED : "";

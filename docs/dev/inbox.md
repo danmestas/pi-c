@@ -84,7 +84,10 @@ Ctrl-C and not yet journaled the cancel. `test/pic/grapevine.sh` crashes at all 
 `src/attach.c` (bundled) collects each pass's output and writes it after the pass's read
 transaction ends, so a reader that stops reading never pins the WAL. It reads with the narrow open and writes only through `pic_inbox_accept`;
 with `-i` and nothing running it starts a request as a `pic ask --session` child in a session of
-its own (`setsid`), which opens the journal fully and takes the lease, and follows it like any. Each
+its own (`setsid`), which opens the journal fully and takes the lease, and follows it like any.
+When that child exits, the steers this attach sent it and that are still pending are withdrawn
+(`pic_inbox_withdraw`: refused by their sender, needing no lease): reported after a failure, sent
+as the next request after an answer. Each
 pass is one read transaction, run when `PRAGMA data_version` changes (polled every 100 ms), so a
 request's `agent_end` is never seen before its last entry. Events: `agent_start` at a request's
 first entry, `message_start` and `message_end` for user entries, `message_end` for replies,

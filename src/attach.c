@@ -30,6 +30,8 @@ typedef struct {
     size_t nstarted, capstarted;
     char keys[ATT_KEYS][40]; /* -i: messages sent and not yet settled */
     char kinds[ATT_KEYS][16];
+    char *texts[ATT_KEYS];             /* what was typed, for a steer sent to this attach's own request */
+    unsigned char to_child[ATT_KEYS];  /* sent while that request was starting or running */
     int nkeys;
     char *in; /* -i: stdin read so far */
     size_t inlen, incap;
@@ -296,12 +298,22 @@ static int att_sync(att_state *a) {
     return rc == 0 ? att_flush(a) : rc;
 }
 
-/* -i: the messages sent that have settled since the last look. */
+static void att_drop(att_state *a, int i) {
+    free(a->texts[i]);
+    memmove(a->keys[i], a->keys[i + 1], (size_t)(a->nkeys - i - 1) * sizeof a->keys[0]);
+    memmove(a->kinds[i], a->kinds[i + 1], (size_t)(a->nkeys - i - 1) * sizeof a->kinds[0]);
+    memmove(&a->texts[i], &a->texts[i + 1], (size_t)(a->nkeys - i - 1) * sizeof a->texts[0]);
+    memmove(&a->to_child[i], &a->to_child[i + 1], (size_t)(a->nkeys - i - 1) * sizeof a->to_child[0]);
+    a->nkeys--;
+}
+
+/* -i: the messages sent that have settled since the last look; one past
+ * its expiry with nothing to settle it is settled here, as expired. */
 static int att_settled(att_state *a) {
     for (int i = 0; i < a->nkeys; i++) {
         char state[16];
         char *response = NULL;
-        int rc = pic_inbox_status(&a->s, a->keys[i], state, sizeof state, &response);
+        int rc = pic_inbox_expire(&a->s, a->keys[i]) == 0 ? pic_inbox_status(&a->s, a->keys[i], state, sizeof state, &response) : -1;
         if (rc < 0) {
             return att_sql_fail(a);
         }
@@ -329,9 +341,7 @@ static int att_settled(att_state *a) {
         if (rc != 0) {
             return -1;
         }
-        memmove(a->keys[i], a->keys[i + 1], (size_t)(a->nkeys - i - 1) * sizeof a->keys[0]);
-        memmove(a->kinds[i], a->kinds[i + 1], (size_t)(a->nkeys - i - 1) * sizeof a->kinds[0]);
-        a->nkeys--;
+        att_drop(a, i);
         i--;
     }
     return 0;
@@ -392,12 +402,59 @@ static int att_spawn(att_state *a, const char *text) {
     return a->o->text ? att_out(a, "       (starting a request)") : 0;
 }
 
+/* -i, the request this attach started having ended: steers sent to it and
+ * never delivered (it failed first, or they came as it finished) are taken
+ * back, so nothing waits for a request that is gone. After a failure they
+ * are reported not delivered; after an answer their text starts the next
+ * request, as a line typed now would. */
+static int att_orphans(att_state *a, int failed) {
+    char *next = NULL;
+    size_t len = 0;
+    int rc = 0;
+    for (int i = 0; i < a->nkeys && rc == 0; i++) {
+        int took;
+        if (!a->to_child[i]) {
+            continue;
+        }
+        took = pic_inbox_withdraw(&a->s, a->keys[i], failed ? "the request failed" : "the request had ended");
+        if (took < 0) {
+            return att_sql_fail(a);
+        }
+        if (took == 0) {
+            a->to_child[i] = 0; /* delivered after all: it settles as any */
+            continue;
+        }
+        if (failed) {
+            rc = a->o->text ? att_note(a, "       (%s not delivered: the request failed)%s", a->kinds[i], NULL) : 0;
+        } else if (a->texts[i]) {
+            size_t n = strlen(a->texts[i]);
+            char *grown = realloc(next, len + n + 3);
+            if (grown) {
+                next = grown;
+                if (len) {
+                    memcpy(next + len, "\n\n", 2);
+                    len += 2;
+                }
+                memcpy(next + len, a->texts[i], n + 1);
+                len += n;
+            }
+        }
+        att_drop(a, i);
+        i--;
+    }
+    if (rc == 0 && next) {
+        rc = att_spawn(a, next);
+    }
+    free(next);
+    return rc;
+}
+
 /* -i: the child's stderr, and its end. A request it ran ends in the
  * journal (agent_end); what kept it from running is said here. */
 static int att_reap(att_state *a) {
     char buf[512];
     ssize_t got;
-    int status = 0;
+    int status = 0, failed = 0;
     pid_t done;
     if (!a->child) {
         return 0;
@@ -434,14 +491,21 @@ static int att_reap(att_state *a) {
         if (strncmp(last, "pic: ", 5) == 0) {
             last += 5;
         }
+        if (strstr(last, "in use by another pic process") || strstr(last, "still working on a request")) {
+            last = "busy: another request is running";
+        }
+        failed = 1;
         if (strcmp(last, "cancelled") != 0) { /* a cancel shows as the request's end */
             if (a->o->text) {
-                return att_note(a, "       (the request did not finish: %s)%s", *last ? last : "pic ask failed", NULL);
+                if (att_note(a, "       (the request did not finish: %s)%s", *last ? last : "pic ask failed", NULL) != 0) {
+                    return -1;
+                }
+            } else {
+                fprintf(stderr, "pic: attach: the request did not finish: %s\n", *last ? last : "pic ask failed");
             }
-            fprintf(stderr, "pic: attach: the request did not finish: %s\n", *last ? last : "pic ask failed");
         }
     }
-    return 0;
+    return att_orphans(a, failed);
 }
 
 /* -i: one line of stdin to the inbox. "/abort" aborts; a JSON object is
@@ -518,6 +582,8 @@ static int att_send(att_state *a, const char *text) {
     if (a->nkeys < ATT_KEYS) {
         (void)snprintf(a->keys[a->nkeys], sizeof a->keys[0], "%s", key);
         (void)snprintf(a->kinds[a->nkeys], sizeof a->kinds[0], "%s", kind[0] ? kind : "message");
+        a->to_child[a->nkeys] = a->child != 0 && strcmp(kind, "steer") == 0 && text[0] != '{';
+        a->texts[a->nkeys] = a->to_child[a->nkeys] ? strdup(text) : NULL;
         a->nkeys++;
     }
     return rc;
@@ -686,6 +752,9 @@ int pic_attach_main(const pic_attach_options *o) {
         }
     }
     (void)att_flush(&a);
+    for (int i = 0; i < a.nkeys; i++) {
+        free(a.texts[i]);
+    }
     free(a.started);
     free(a.in);
     free(a.out);

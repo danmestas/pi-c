@@ -716,6 +716,36 @@ int pic_inbox_expire(pic_store *s, const char *key) {
     return pic_commit(s);
 }
 
+int pic_inbox_withdraw(pic_store *s, const char *key, const char *why) {
+    sqlite3_stmt *q = NULL;
+    int rc, changed;
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "UPDATE pic_inbox SET state = 'refused', settled_ms = ?3, response = json_patch('{}', json_object('id',"
+                           " CASE WHEN json_valid(command) AND json_type(command) = 'object' THEN json_extract(command, '$.id') END,"
+                           " 'type', 'response', 'command', json_extract(command, '$.type'), 'success', json('false'),"
+                           " 'error', ?2)) WHERE msg_key = ?1 AND state = 'pending'",
+                           -1, &q, NULL) != SQLITE_OK) {
+        rc = inbox_sql_fail(s);
+        pic_rollback(s);
+        return rc;
+    }
+    sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 2, why, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 3, inbox_now_ms());
+    rc = sqlite3_step(q);
+    sqlite3_finalize(q);
+    changed = sqlite3_changes(s->db);
+    if (rc != SQLITE_DONE) {
+        rc = inbox_sql_fail(s);
+        pic_rollback(s);
+        return rc;
+    }
+    return pic_commit(s) == 0 ? changed == 1 : -1;
+}
+
 int pic_inbox_retain(pic_store *s, long long now_ms) {
     sqlite3_stmt *q = NULL;
     int rc;

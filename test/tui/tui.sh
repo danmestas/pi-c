@@ -2067,4 +2067,24 @@ EOF2
     grep -q '▀' "$T/remote.tx" || fail "remote: no QR code drawn"
     grep -aq "$(printf '\033]52;c;')" "$T/remote.tx" || fail "remote: c copied nothing"
     printf 'PASS: /remote-control and /rc show the ssh address, a QR code, the command and the checks; c copies, Esc closes\n'
+    # A short window: the QR code is left out, not cut; the rest is all there.
+    export PIC_TEST_RC="-|testmac.local|0"
+    "$DRIVE" "$T/remote24.tx" 100 24 "$PIC" --db "$T/j8" --workspace "$T/ws8" --model fake/m <<'EOF2' ||
+expect pic fake/m
+send /rc\r
+expect Make the window taller to show the QR code
+expect then run: cd
+expect Remote Login is off
+expect install Tailscale
+send c
+expect Copied the command
+send \x1b
+wait 300
+send \x04\x04
+EOF2
+        fail "remote24: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/remote24.tx" | grep -v '^\s*$' | tail -8)"
+    unset PIC_TEST_RC
+    ! grep -q '▀' "$T/remote24.tx" || fail "remote24: a QR code drawn in 24 rows"
+    grep -q 'Remote control' "$T/remote24.tx" || fail "remote24: the title was cut off"
+    printf 'PASS: /rc in a short window leaves out the QR code and keeps the rest\n'
 fi

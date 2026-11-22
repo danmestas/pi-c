@@ -115,7 +115,8 @@ static int rc_ssh_on(void) {
 }
 
 /* PATH as the remote shell should see it: ~/ for the home directory, bare
- * when it needs no quoting, else in double quotes with $ ` " \ escaped. */
+ * when it needs no quoting, else in single quotes (' as '\''), which sh,
+ * bash, zsh and fish read alike for any byte but a backslash under fish. */
 static void rc_path(const char *path, char *out, size_t cap) {
     static const char safe[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/._+-,:@%=";
     const char *home = getenv("HOME"), *rest = path;
@@ -128,15 +129,17 @@ static void rc_path(const char *path, char *out, size_t cap) {
         (void)snprintf(out, cap, "%s%s", tilde ? "~/" : "", rest);
         return;
     }
-    n = (size_t)snprintf(out, cap, "%s\"", tilde ? "~/" : "");
-    for (const char *c = rest; *c && n + 3 < cap; c++) {
-        if (*c == '$' || *c == '`' || *c == '"' || *c == '\\') {
-            out[n++] = '\\';
+    n = (size_t)snprintf(out, cap, "%s'", tilde ? "~/" : "");
+    for (const char *c = rest; *c && n + 6 < cap; c++) {
+        if (*c == '\'') {
+            memcpy(out + n, "'\\''", 4);
+            n += 4;
+        } else {
+            out[n++] = *c;
         }
-        out[n++] = *c;
     }
     if (n + 2 <= cap) {
-        out[n++] = '"';
+        out[n++] = '\'';
     }
     out[n < cap ? n : cap - 1] = '\0';
 }
@@ -212,7 +215,7 @@ void tui_remote_info(tui_remote *r, const char *self, const char *workspace, con
     {
         char quoted[8192 - 600];
         rc_quote(remote, quoted, sizeof quoted);
-        (void)snprintf(r->command, sizeof r->command, "ssh %s%s%s -t %s", r->user, r->user[0] ? "@" : "", r->host, quoted);
+        (void)snprintf(r->command, sizeof r->command, "ssh -t %s%s%s %s", r->user, r->user[0] ? "@" : "", r->host, quoted);
     }
 }
 
