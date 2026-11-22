@@ -4,7 +4,8 @@
 # named in src/ has a row (or a line in test/pic/docs.allow), and every row
 # names something the code has. Also the README's budget, relative links, and
 # the key table in docs/reference/keys.md, which is generated from
-# src/tui/keymap.c.
+# src/tui/keymap.c, that docs/README.md links every manual, dev and design page, and that every
+# provider and subcommand is documented somewhere.
 #
 #   sh test/pic/docs.sh          check
 #   sh test/pic/docs.sh --keys   print the generated key table
@@ -178,6 +179,39 @@ find README.md AGENTS.md docs -name '*.md' -type f | LC_ALL=C sort | while IFS= 
 done > "$T/links"
 [ ! -s "$T/links" ] || err "broken relative links:
 $(cat "$T/links")"
+
+# Every page under docs/manual/, docs/dev/ and docs/design/ is linked from docs/README.md.
+for f in docs/manual/*.md docs/dev/*.md docs/design/*.md; do
+    rel=${f#docs/}
+    grep -qE "\]\($rel(#[^)]*)?\)" docs/README.md || err "docs/README.md does not link $rel"
+done
+
+# Every provider pic supports (the table in src/models.c) is named in README.md or
+# docs/manual/models.md, and every top-level subcommand in `pic --help` is named in README.md,
+# docs/manual/ or docs/reference/cli.md as `pic NAME`. The manual and reference count, so the
+# README need not carry them.
+sed -n '/provider_def providers\[\] = {/,/^};/p' src/models.c | sed -n 's/^ *{"\([a-z0-9_-]*\)", "http.*/\1/p' > "$T/providers"
+[ -s "$T/providers" ] || err "found no providers in src/models.c: the search is out of date"
+while IFS= read -r n; do
+    grep -qiw -- "$n" README.md docs/manual/models.md || err "provider $n is named in neither README.md nor docs/manual/models.md"
+done < "$T/providers"
+
+PIC=${PIC:-build/pic/release/pic}
+if [ -x "$PIC" ]; then
+    # The synopsis lines (before "options:"): drop the description after two spaces, the
+    # bracketed parts, and take the first word of each "|" alternative.
+    "$PIC" --help 2>&1 | awk '/^options:/ { exit } /^  pic [^ ]/' |
+        sed -E 's/^  pic +//; s/ {2,}.*//; s/\[[^]]*\]//g; s/\|/ | /g' |
+        awk -F' [|] ' '{ for (i = 1; i <= NF; i++) { w = $i; sub(/^ +/, "", w); sub(/ .*/, "", w); if (w ~ /^[a-z][a-z-]*$/) print w } }' |
+        LC_ALL=C sort -u > "$T/subs"
+    [ -s "$T/subs" ] || err "found no subcommands in pic --help: the search is out of date"
+    while IFS= read -r n; do
+        grep -qE "pic $n([^a-z-]|$)" README.md docs/reference/cli.md docs/manual/*.md ||
+            err "subcommand pic $n is named nowhere in README.md, docs/manual/ or docs/reference/cli.md"
+    done < "$T/subs"
+else
+    err "$PIC is not built, so pic --help cannot be checked (make pic)"
+fi
 
 [ "$failed" -eq 0 ] || exit 1
 printf 'PASS: docs reference matches src/ (%s flags, %s settings, %s variables, %s slash, %s RPC, %s events, %s hook events), README budget, links, key table\n' \

@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-22
 
+- `make test-docs` now fails when a page under docs/ is not linked from docs/README.md, or when a provider or `pic` command is documented nowhere; the README and the manual now name Google Gemini and subscription sign-in, and the README says plainly that only hooks.json, keybindings.json and skills/ are files you write.
 - A key or sign-in stored with `/login` or `pic auth login` now takes precedence over the provider's environment variable (such as an out-of-credit `ANTHROPIC_API_KEY` left in your shell), as in Pi; `pic auth status` and the `/login` list say which one is in use and when it hides a variable.
 - Updated the bundled libfossil: global autosync and dont-push settings are now honored, a pull before commit, update or merge no longer pushes when autosync is not set, and a missing ssh command gets a hint (exit 127).
 - The terminal interface no longer sometimes hangs or crashes instead of exiting when it is sent SIGTERM, SIGHUP or SIGQUIT as a reply finishes; with hooks, SessionEnd still runs. A crash no longer runs SessionEnd.
