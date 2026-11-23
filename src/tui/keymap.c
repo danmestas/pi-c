@@ -126,8 +126,8 @@ static const action_def defs[] = {
     {"tui.altScreen.searchNext", {"enter", "ctrl+g"}, "Select the next search match", TUI_KEY_ACTION, TUI_ACT_SEARCH_NEXT},
     {"tui.altScreen.searchPrevious", {"shift+enter", "ctrl+shift+g"}, "Select the previous search match", TUI_KEY_ACTION, TUI_ACT_SEARCH_PREV},
     {"tui.altScreen.searchClose", {"escape"}, "Close transcript search", TUI_KEY_ACTION, TUI_ACT_SEARCH_CLOSE},
-    {"tui.altScreen.top", {"ctrl+home", "shift+pageUp"}, "Scroll viewport to top", TUI_KEY_CTRL_HOME, 0},
-    {"tui.altScreen.bottom", {"ctrl+end", "shift+pageDown"}, "Scroll viewport to bottom", TUI_KEY_CTRL_END, 0},
+    {"tui.altScreen.top", {"ctrl+home", "shift+pageUp", "ctrl+shift+up"}, "Scroll viewport to top", TUI_KEY_CTRL_HOME, 0},
+    {"tui.altScreen.bottom", {"ctrl+end", "shift+pageDown", "ctrl+shift+down"}, "Scroll viewport to bottom", TUI_KEY_CTRL_END, 0},
 };
 #define NDEFS (sizeof defs / sizeof defs[0])
 

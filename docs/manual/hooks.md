@@ -24,9 +24,15 @@ commands you trust. A matcher accepts pic's tool names and Claude Code's (`Bash`
 ## What pic does with the output
 
 pic reads exit 2, `additionalContext`, `permissionDecision` and `decision: block` the way Claude
-Code does. A PreToolUse `ask` runs the call, because pic has no permission prompts. Context a hook
-adds is journaled, so a resumed conversation sends it again without running the hook again. A hook
-that times out (default 10 s, at most 60), crashes or prints bad JSON is ignored and recorded.
+Code does. A PreToolUse `ask` runs the call, because pic has no permission prompts. A PreToolUse
+hook that allows a call can also rewrite it with `hookSpecificOutput.updatedInput`: the object is
+merged into the call's input in the journal before the tool runs, so a resumed run executes the
+rewrite and not the original. A PostToolUse hook can replace what the model sees of a finished
+call with `hookSpecificOutput.updatedToolOutput`: the text parts of its `content` are written over
+the call's result and the `tool_result` entry, in one transaction, so the original text is not left
+behind. Context a hook adds is journaled, so a resumed conversation sends it again without running
+the hook again. A hook that times out (default 10 s, at most 60), crashes or prints bad JSON is
+ignored and recorded.
 
 ## Lifetime and crashes
 
