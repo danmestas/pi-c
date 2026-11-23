@@ -8,10 +8,17 @@
 #ifndef PIC_REMOTE_H
 #define PIC_REMOTE_H
 
+struct pic_context_policy;
+
 typedef struct {
     const char *self; /* this pic, for the children a prompt starts */
     /* Draws a QR code of TEXT on stdout (the composition root owns the drawing). */
     void (*show_qr)(const char *text);
+    /* Answers LINE, a component's journal-free command (get_available_models), for MODEL in
+     * WORKSPACE as pic --mode rpc does: Pi's response object, malloc'd, or NULL. NULL: none. */
+    char *(*ask)(const char *workspace, const char *model, const char *line);
+    /* The context policy the journals are read with, for get_session_stats' context use. */
+    const struct pic_context_policy *policy;
 } pic_remote_options;
 
 /* pic remote [pair [--pipe] | devices | unpair ID | reset]: the process's exit status. */

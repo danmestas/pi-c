@@ -200,6 +200,20 @@ same way.
 - Ask for the conversation's state and messages.
 - Watch the reply as it is written, a few times a second; once it is complete the saved reply takes
   its place.
+- Scroll back: a conversation opens at its latest request, and scrolling to the top (or "Earlier
+  messages") loads five more requests at a time, back to the first.
+- Choose the model and the thinking level the next request runs on, from the buttons above the box
+  you type in. The choice lasts until a request starts with it, which then records it, so the
+  conversation goes on with it as at the terminal; restarting `pic remote` before then forgets it.
+  The models offered are the ones with a key on the computer.
+- See how full the context is, the tokens used and the cost so far, beside those buttons; they
+  update when a request ends.
+- Rename the conversation, and compact it now (the menu at the top right). Compacting waits for no
+  request: while one runs it is refused, where Pi's `/compact` would stop the request first.
+- Copy a reply.
+
+While a phone has a conversation open on its screen, pic's footer for that conversation says so:
+`remote on · NAME watching`.
 
 A paired phone can do what you can at the terminal. It can see every conversation of every
 workspace, and a prompt from it runs the model's tools as you, without any approval step a prompt
@@ -207,7 +221,7 @@ typed here would not have: it can run shell commands. Pair only a phone you woul
 keyboard to, and unpair it if it is lost. Hooks run as they do locally and see where a prompt came
 from. A phone cannot sign in or out of a provider, change settings, or pair or unpair devices.
 
-Images and other commands are not carried yet; they come later.
+Images, `bash`, forking and the other commands are not carried yet; they come later.
 
 ### Notifications
 

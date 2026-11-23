@@ -47,6 +47,8 @@
 #define RMT_POST_RECORDS 32
 #define RMT_POST_BYTES (256u << 10)
 #define RMT_CMDS 64
+#define RMT_CHOICES 32            /* conversations with a model or level chosen from a phone */
+#define RMT_EARLIER 5             /* the requests an "earlier" sync point adds */
 #define RMT_SESSIONS 32
 #define RMT_LIST 50
 #define RMT_IDLE_S 45             /* a stream with no byte this long is dead: the relay comments every 15 s */
@@ -1043,7 +1045,7 @@ typedef struct {
     rmt_ids push_told; /* above cut, already notified */
 } rmt_journal;
 
-enum { CMD_INBOX = 1, CMD_PROMPT = 2 };
+enum { CMD_INBOX = 1, CMD_PROMPT = 2, CMD_COMPACT = 3, CMD_DONE = 4 };
 
 typedef struct {
     int kind;
@@ -1056,7 +1058,17 @@ typedef struct {
     int errfd;         /* its submit's stderr */
     char err[512];
     size_t errlen;
+    char conv[64];     /* a compaction's conversation */
+    char *answer;      /* CMD_DONE: the response line a repeat of the key gets again */
 } rmt_cmd;
+
+/* A model or thinking level a phone chose for a conversation's next request (set_model,
+ * set_thinking_level): held here, as pic --mode rpc holds its own, until a request starts with it. */
+typedef struct {
+    int jx;
+    char conv[64];
+    char model[256], thinking[32];
+} rmt_choice;
 
 typedef struct {
     rmt_device d;
@@ -1079,6 +1091,7 @@ typedef struct {
     int ncmds;
     long long fev;  /* the highest seq of an event this follow sent */
     int frunning;   /* what its last mark said */
+    long long earlier; /* where a sync starts to show RMT_EARLIER more requests; -1: from the start already */
     /* the live value (section 4): the file read, its head, the text read and the last 8 KiB of it */
     long long live_ms, live_seq, live_pos, live_sent, live_chars;
     dev_t live_dev;
@@ -1129,6 +1142,8 @@ typedef struct {
     int lockfd;
     long long live_rev; /* every live value this process sends has a higher one */
     rmt_pusher push;
+    rmt_choice choices[RMT_CHOICES];
+    int nchoices;
 } rmt_state;
 
 static int rmt_send(rmt_state *st, rmt_dev *d, const char *json) {
@@ -1202,6 +1217,7 @@ static void rmt_journals_scan(rmt_state *st) {
         if (pic_open_narrow(&j->s, jp) == 0 && pic_sqlar_register(j->s.db) == 0 &&
             pic_transform_register(j->s.db) == 0) { /* the functions get_messages' queries call */
             j->open = 1;
+            j->s.policy = st->o->policy; /* get_session_stats' context estimate */
             j->version = rmt_data_version(j->s.db);
             rmt_push_watch(j);
         } else {
@@ -1429,12 +1445,36 @@ static int rmt_emit(void *ctx, long long seq, const char *event) {
     return 0;
 }
 
+/* Where a follow of CONV starts to show RMT_EARLIER more requests than one from FROM (-1: the latest
+ * request's start) does: the seq before the first entry of the oldest of them; -1 when FROM shows
+ * them all. The marks carry it as "earlier", and the phone's sync from it scrolls back. */
+static long long rmt_earlier(pic_store *s, const char *conv, long long from) {
+    sqlite3_stmt *q = NULL;
+    long long at = -1;
+    if (sqlite3_prepare_v2(s->db,
+                           "WITH f(v) AS (SELECT CASE WHEN ?2 >= 0 THEN ?2 ELSE coalesce((SELECT min(e.seq) - 1 FROM pic_entry e"
+                           " WHERE e.submission_id = (SELECT max(id) FROM pic_submission WHERE session_id = ?1)), 0) END),"
+                           " r(id) AS (SELECT u.id FROM pic_submission u, f WHERE u.session_id = ?1 AND EXISTS (SELECT 1 FROM"
+                           " pic_entry x WHERE x.submission_id = u.id AND x.seq <= f.v) ORDER BY u.id DESC LIMIT ?3)"
+                           " SELECT max(0, (SELECT min(seq) FROM pic_entry WHERE submission_id = (SELECT min(id) FROM r)) - 1)",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, conv, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 2, from);
+        sqlite3_bind_int(q, 3, RMT_EARLIER);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) != SQLITE_NULL) {
+            at = sqlite3_column_int64(q, 0);
+        }
+    }
+    sqlite3_finalize(q);
+    return at;
+}
+
 /* One pass for D's conversation: its events, then a mark. */
 static void rmt_follow_pass(rmt_state *st, rmt_dev *d) {
     rmt_emit_ctx c = {st, d};
     long long last = 0;
     int running = 0;
-    char s[32];
+    char s[32], earlier[32];
     if (!d->f || d->sess < 0) {
         return;
     }
@@ -1445,10 +1485,12 @@ static void rmt_follow_pass(rmt_state *st, rmt_dev *d) {
     }
     d->frunning = running;
     (void)snprintf(s, sizeof s, "%lld", last);
+    (void)snprintf(earlier, sizeof earlier, "%lld", d->earlier);
     rmt_send_free(st, d,
                   rmt_q("SELECT json_patch('{}', json_object('type', 'sync', 'session', ?1, 'seq', CAST(?2 AS INTEGER), 'key',"
-                        " nullif(?4, ''), 'payload', json_object('running', json(?3))))",
-                        4, d->wsess, s, running ? "true" : "false", d->skey));
+                        " nullif(?4, ''), 'payload', json_object('running', json(?3), 'earlier', CASE WHEN CAST(?5 AS INTEGER) >= 0"
+                        " THEN CAST(?5 AS INTEGER) END)))",
+                        5, d->wsess, s, running ? "true" : "false", d->skey, earlier));
 }
 
 static void rmt_live_reset(rmt_dev *d) {
@@ -1467,6 +1509,7 @@ static void rmt_unfollow(rmt_dev *d) {
     d->skey[0] = '\0';
     d->fev = 0;
     d->frunning = 0;
+    d->earlier = -1;
     rmt_live_reset(d);
 }
 
@@ -1578,6 +1621,7 @@ static int rmt_cmd_find(rmt_dev *d, const char *key) {
 
 static void rmt_cmd_drop(rmt_dev *d, int i) {
     free(d->cmds[i].line);
+    free(d->cmds[i].answer);
     if (d->cmds[i].errfd >= 0) {
         close(d->cmds[i].errfd);
     }
@@ -1636,6 +1680,68 @@ static char *rmt_pi_response(const char *payload, const char *command, int succe
                  5, payload, command, success ? "true" : "false", data, error);
 }
 
+static rmt_choice *rmt_choice_find(rmt_state *st, int jx, const char *conv) {
+    for (int i = 0; i < st->nchoices; i++) {
+        if (st->choices[i].jx == jx && strcmp(st->choices[i].conv, conv) == 0) {
+            return &st->choices[i];
+        }
+    }
+    return NULL;
+}
+
+/* The conversation's choice, made now when it has none (the oldest gives way). */
+static rmt_choice *rmt_choice_get(rmt_state *st, int jx, const char *conv) {
+    rmt_choice *c = rmt_choice_find(st, jx, conv);
+    if (c) {
+        return c;
+    }
+    if (st->nchoices == RMT_CHOICES) {
+        memmove(&st->choices[0], &st->choices[1], (RMT_CHOICES - 1) * sizeof st->choices[0]);
+        st->nchoices--;
+    }
+    c = &st->choices[st->nchoices++];
+    memset(c, 0, sizeof *c);
+    c->jx = jx;
+    (void)snprintf(c->conv, sizeof c->conv, "%s", conv);
+    return c;
+}
+
+static void rmt_choice_clear(rmt_state *st, int jx, const char *conv) {
+    rmt_choice *c = rmt_choice_find(st, jx, conv);
+    if (c) {
+        *c = st->choices[--st->nchoices];
+    }
+}
+
+/* The model and thinking level CONV's next request runs on: a phone's choice, else what its last
+ * request used, as at the terminal; with FRESH (a new conversation), the workspace's last. */
+static void rmt_next_model(rmt_state *st, int jx, const char *conv, int fresh, char *model, size_t mcap, char *thinking,
+                           size_t tcap) {
+    rmt_choice *c = fresh ? NULL : rmt_choice_find(st, jx, conv);
+    sqlite3_stmt *q = NULL;
+    model[0] = thinking[0] = '\0';
+    if (sqlite3_prepare_v2(st->js[jx]->s.db,
+                           "SELECT model, thinking FROM pic_submission WHERE (?2 OR session_id = ?1) AND model IS NOT NULL"
+                           " ORDER BY id DESC LIMIT 1",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, conv, -1, SQLITE_STATIC);
+        sqlite3_bind_int(q, 2, fresh);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            (void)snprintf(model, mcap, "%s", (const char *)sqlite3_column_text(q, 0));
+            if (sqlite3_column_type(q, 1) == SQLITE_TEXT) {
+                (void)snprintf(thinking, tcap, "%s", (const char *)sqlite3_column_text(q, 1));
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    if (c && c->model[0]) {
+        (void)snprintf(model, mcap, "%s", c->model);
+    }
+    if (c && c->thinking[0]) {
+        (void)snprintf(thinking, tcap, "%s", c->thinking);
+    }
+}
+
 /* get_state and get_messages, answered from the journal; no row. */
 static void rmt_query(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *conv) {
     pic_store *s = &st->js[jx]->s;
@@ -1645,9 +1751,9 @@ static void rmt_query(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char 
     } else if (msgs) {
         sqlite3_stmt *q = NULL;
         if (sqlite3_prepare_v2(s->db,
-                               "SELECT json_object('model', (SELECT CASE WHEN instr(model, '/') THEN json_object('provider',"
+                               "SELECT json_object('model', json((SELECT CASE WHEN instr(model, '/') THEN json_object('provider',"
                                " substr(model, 1, instr(model, '/') - 1), 'id', substr(model, instr(model, '/') + 1)) END"
-                               " FROM pic_submission WHERE session_id = ?1 AND model IS NOT NULL ORDER BY id DESC LIMIT 1),"
+                               " FROM pic_submission WHERE session_id = ?1 AND model IS NOT NULL ORDER BY id DESC LIMIT 1)),"
                                " 'thinkingLevel', (SELECT thinking FROM pic_submission WHERE session_id = ?1 AND thinking IS NOT NULL"
                                " ORDER BY id DESC LIMIT 1),"
                                " 'isStreaming', json(iif(EXISTS (SELECT 1 FROM pic_submission WHERE session_id = ?1 AND"
@@ -1662,6 +1768,17 @@ static void rmt_query(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char 
             }
         }
         sqlite3_finalize(q);
+        if (data && rmt_choice_find(st, jx, conv)) { /* what the next request runs on */
+            char model[256], thinking[32], *patched;
+            rmt_next_model(st, jx, conv, 0, model, sizeof model, thinking, sizeof thinking);
+            patched = rmt_q("SELECT json_set(?1, '$.model', CASE WHEN instr(?2, '/') THEN json_object('provider', substr(?2, 1,"
+                            " instr(?2, '/') - 1), 'id', substr(?2, instr(?2, '/') + 1)) END, '$.thinkingLevel', nullif(?3, ''))",
+                            3, data, model, thinking);
+            if (patched) {
+                free(data);
+                data = patched;
+            }
+        }
     }
     line = rmt_pi_response(e->payload, e->ptype, data != NULL, data, data ? NULL : !entries && s->err[0] ? s->err : "cannot read the conversation");
     rmt_response(st, d, e->key, line);
@@ -1749,24 +1866,7 @@ static void rmt_prompt(rmt_state *st, rmt_dev *d, const char *key, int jx, const
     pid_t pid;
     rmt_cmd *c;
     (void)snprintf(row, sizeof row, "rc:%s:%s", d->idb, key);
-    { /* the conversation goes on with the model and thinking level it last used, as at the terminal; a
-       * new one starts with the workspace's last */
-        sqlite3_stmt *q = NULL;
-        if (sqlite3_prepare_v2(j->s.db,
-                               "SELECT model, thinking FROM pic_submission WHERE (?2 OR session_id = ?1) AND model IS NOT NULL"
-                               " ORDER BY id DESC LIMIT 1",
-                               -1, &q, NULL) == SQLITE_OK) {
-            sqlite3_bind_text(q, 1, conv, -1, SQLITE_STATIC);
-            sqlite3_bind_int(q, 2, fresh);
-            if (sqlite3_step(q) == SQLITE_ROW) {
-                (void)snprintf(model, sizeof model, "%s", (const char *)sqlite3_column_text(q, 0));
-                if (sqlite3_column_type(q, 1) == SQLITE_TEXT) {
-                    (void)snprintf(thinking, sizeof thinking, "%s", (const char *)sqlite3_column_text(q, 1));
-                }
-            }
-        }
-        sqlite3_finalize(q);
-    }
+    rmt_next_model(st, jx, conv, fresh, model, sizeof model, thinking, sizeof thinking);
     {
         int a = 0, b = 0;
         const char *const head[] = {st->o->self, "--db", j->path, "--workspace", j->workspace};
@@ -1883,6 +1983,208 @@ static void rmt_prompt(rmt_state *st, rmt_dev *d, const char *key, int jx, const
     c = rmt_cmd_add(d, CMD_PROMPT, jx, key, row, NULL);
     c->pid = pid;
     c->errfd = errp[0];
+    if (!fresh) { /* the request records the choice from here on */
+        rmt_choice_clear(st, jx, conv);
+    }
+}
+
+/* compact: pic compact --now in a child of its own, with the conversation's next model; the
+ * response when it ends. A request running refuses it, where Pi's compact would stop the request. */
+static void rmt_compact(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *conv) {
+    extern char **environ;
+    rmt_journal *j = st->js[jx];
+    char model[256], thinking[32], keyenv[32], row[96];
+    char *focus = rmt_q("SELECT CASE json_type(?1, '$.customInstructions') WHEN 'text' THEN json_extract(?1, '$.customInstructions')"
+                        " END", 1, e->payload);
+    const char *argv[16];
+    char **env = NULL;
+    size_t ne = 0;
+    int n = 0, errp[2], keyfd, null;
+    pid_t pid;
+    rmt_cmd *c;
+    if (rmt_running(&j->s, conv)) {
+        char *line = rmt_pi_response(e->payload, "compact", 0, NULL, "A request is running. Stop it, or compact when it ends.");
+        rmt_response(st, d, e->key, line);
+        free(line);
+        free(focus);
+        return;
+    }
+    rmt_next_model(st, jx, conv, 0, model, sizeof model, thinking, sizeof thinking);
+    argv[n++] = st->o->self;
+    argv[n++] = "--db";
+    argv[n++] = j->path;
+    argv[n++] = "--workspace";
+    argv[n++] = j->workspace;
+    if (model[0]) {
+        argv[n++] = "--model";
+        argv[n++] = model;
+    }
+    argv[n++] = "compact";
+    argv[n++] = "--now";
+    argv[n++] = conv;
+    if (focus && *focus) {
+        argv[n++] = focus;
+    }
+    argv[n] = NULL;
+    while (environ[ne]) {
+        ne++;
+    }
+    if (!(env = calloc(ne + 2, sizeof *env)) || pipe(errp) != 0) {
+        free(env);
+        free(focus);
+        rmt_error(st, d, e->key, "failed", strerror(errno));
+        return;
+    }
+    if ((null = open("/dev/null", O_RDWR)) < 0) {
+        free(env);
+        free(focus);
+        close(errp[0]);
+        close(errp[1]);
+        rmt_error(st, d, e->key, "failed", strerror(errno));
+        return;
+    }
+    keyfd = pic_cred_handoff();
+    {
+        size_t k = 0;
+        for (size_t i = 0; i < ne; i++) {
+            if (strncmp(environ[i], "PIC_KEY_FD=", 11) != 0) {
+                env[k++] = environ[i];
+            }
+        }
+        if (keyfd >= 0) {
+            (void)snprintf(keyenv, sizeof keyenv, "PIC_KEY_FD=%d", keyfd);
+            env[k++] = keyenv;
+        }
+        env[k] = NULL;
+    }
+    pid = fork();
+    if (pid == 0) { /* nothing that allocates: the stream thread may hold the allocator's lock */
+        if (st->lockfd >= 0) {
+            close(st->lockfd);
+        }
+        (void)setsid();
+        (void)signal(SIGINT, SIG_DFL);
+        (void)signal(SIGTERM, SIG_DFL);
+        (void)signal(SIGPIPE, SIG_DFL);
+        (void)dup2(null, STDIN_FILENO);
+        (void)dup2(null, STDOUT_FILENO);
+        (void)dup2(errp[1], STDERR_FILENO);
+        close(errp[0]);
+        close(errp[1]);
+        if (keyfd >= 0) {
+            (void)fcntl(keyfd, F_SETFD, 0);
+        }
+        execve(st->o->self, (char *const *)(void *)argv, env);
+        _exit(127);
+    }
+    free(env);
+    free(focus);
+    close(null);
+    if (keyfd >= 0) {
+        close(keyfd);
+    }
+    close(errp[1]);
+    if (pid < 0) {
+        close(errp[0]);
+        rmt_error(st, d, e->key, "failed", strerror(errno));
+        return;
+    }
+    (void)fcntl(errp[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(errp[0], F_SETFL, O_NONBLOCK);
+    (void)snprintf(row, sizeof row, "rc:%s:%s", d->idb, e->key);
+    c = rmt_cmd_add(d, CMD_COMPACT, jx, e->key, row, e->payload);
+    c->pid = pid;
+    c->errfd = errp[0];
+    (void)snprintf(c->conv, sizeof c->conv, "%s", conv);
+}
+
+/* Answers that need no row: the conversation's stats, the levels and models a phone can pick. */
+static void rmt_ask(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *conv) {
+    char model[256], thinking[32], *line = NULL;
+    const char *t = e->ptype;
+    rmt_next_model(st, jx, conv, 0, model, sizeof model, thinking, sizeof thinking);
+    if (strcmp(t, "get_session_stats") == 0) {
+        char *data = pic_rpc_session_stats(&st->js[jx]->s, conv, model);
+        line = rmt_pi_response(e->payload, t, data != NULL, data, data ? NULL : st->js[jx]->s.err);
+        free(data);
+    } else if (strcmp(t, "get_available_thinking_levels") == 0) {
+        char levels[192], data[224];
+        (void)pic_rpc_levels(model, levels, sizeof levels);
+        (void)snprintf(data, sizeof data, "{\"levels\":%s}", levels);
+        line = rmt_pi_response(e->payload, t, 1, data, NULL);
+    } else if (st->o->ask) { /* get_available_models: a component's */
+        line = st->o->ask(st->js[jx]->workspace, model, e->payload);
+    }
+    if (line) {
+        rmt_response(st, d, e->key, line);
+    } else {
+        rmt_error(st, d, e->key, "failed", "no answer");
+    }
+    free(line);
+}
+
+/* set_model, set_thinking_level: the conversation's next request runs on the choice; and
+ * set_session_name, the conversation's name, written to the journal as pic --mode rpc does. */
+static void rmt_set(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *conv) {
+    const char *t = e->ptype;
+    char *line = NULL;
+    if (strcmp(t, "set_model") == 0) {
+        char *name = rmt_q("SELECT CASE WHEN json_type(?1, '$.provider') = 'text' AND json_type(?1, '$.modelId') = 'text' THEN"
+                           " json_extract(?1, '$.provider') || '/' || json_extract(?1, '$.modelId') END",
+                           1, e->payload);
+        char *obj = NULL;
+        if (name && st->o->ask) { /* one of the available models, as Pi's set_model requires */
+            char *all = st->o->ask(st->js[jx]->workspace, name, "{\"type\":\"get_available_models\"}");
+            obj = all ? rmt_q("SELECT value FROM json_each(?1, '$.data.models') WHERE json_extract(value, '$.provider') || '/' ||"
+                              " json_extract(value, '$.id') = ?2",
+                              2, all, name)
+                      : NULL;
+            free(all);
+        } else if (name) {
+            obj = pic_rpc_model_json(name, NULL);
+        }
+        if (!name) {
+            line = rmt_pi_response(e->payload, t, 0, NULL, "provider and modelId must be strings");
+        } else if (!obj || strlen(name) >= sizeof st->choices[0].model) {
+            char msg[320];
+            (void)snprintf(msg, sizeof msg, "Model not found: %.290s", name);
+            line = rmt_pi_response(e->payload, t, 0, NULL, msg);
+        } else {
+            rmt_choice *c = rmt_choice_get(st, jx, conv);
+            (void)snprintf(c->model, sizeof c->model, "%s", name);
+            line = rmt_pi_response(e->payload, t, 1, obj, NULL);
+        }
+        free(obj);
+        free(name);
+    } else if (strcmp(t, "set_thinking_level") == 0) {
+        char *level = rmt_q("SELECT CASE json_type(?1, '$.level') WHEN 'text' THEN json_extract(?1, '$.level') END", 1, e->payload);
+        if (!level || pic_thinking_index(level) < 0) {
+            char msg[160];
+            (void)snprintf(msg, sizeof msg, "Invalid thinking level: %.40s (off, minimal, low, medium, high, xhigh, max)",
+                           level ? level : "(not a string)");
+            line = rmt_pi_response(e->payload, t, 0, NULL, msg);
+        } else {
+            rmt_choice *c = rmt_choice_get(st, jx, conv);
+            (void)snprintf(c->thinking, sizeof c->thinking, "%s", level);
+            line = rmt_pi_response(e->payload, t, 1, NULL, NULL);
+        }
+        free(level);
+    } else { /* set_session_name */
+        pic_store *s = &st->js[jx]->s;
+        char *name = rmt_q("SELECT CASE json_type(?1, '$.name') WHEN 'text' THEN trim(json_extract(?1, '$.name'), ' ' ||"
+                           " char(9, 10, 13)) END",
+                           1, e->payload);
+        if (!name || !*name) {
+            line = rmt_pi_response(e->payload, t, 0, NULL, "Session name cannot be empty");
+        } else if (pic_session_name(s, conv, name) != 0) {
+            line = rmt_pi_response(e->payload, t, 0, NULL, s->err);
+        } else {
+            line = rmt_pi_response(e->payload, t, 1, NULL, NULL);
+        }
+        free(name);
+    }
+    rmt_response(st, d, e->key, line);
+    free(line);
 }
 
 static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
@@ -1953,6 +2255,13 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
             rmt_error(st, d, e->key, "refused", "that key was used for another command");
             return;
         }
+        if (known >= 0 && d->cmds[known].kind == CMD_DONE) { /* a repeat: the same answer */
+            rmt_response(st, d, e->key, d->cmds[known].answer);
+            return;
+        }
+        if (known >= 0 && d->cmds[known].kind == CMD_COMPACT) {
+            return; /* still compacting */
+        }
     }
     if (strcmp(t, "get_state") == 0 || strcmp(t, "get_messages") == 0) {
         rmt_query(st, d, e, jx, conv);
@@ -1986,6 +2295,13 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
         free(text);
         free(behavior);
         free(images);
+    } else if (strcmp(t, "get_session_stats") == 0 || strcmp(t, "get_available_thinking_levels") == 0 ||
+               strcmp(t, "get_available_models") == 0) {
+        rmt_ask(st, d, e, jx, conv);
+    } else if (strcmp(t, "set_model") == 0 || strcmp(t, "set_thinking_level") == 0 || strcmp(t, "set_session_name") == 0) {
+        rmt_set(st, d, e, jx, conv);
+    } else if (strcmp(t, "compact") == 0) {
+        rmt_compact(st, d, e, jx, conv);
     } else if (strcmp(t, "switch_session") == 0) {
         rmt_error(st, d, e->key, "not_available", "the envelope's session selects the conversation");
     } else {
@@ -1998,6 +2314,9 @@ static void rmt_commands_poll(rmt_state *st, rmt_dev *d) {
     for (int i = 0; i < d->ncmds; i++) {
         rmt_cmd *c = &d->cmds[i];
         pic_store *s = &st->js[c->jx]->s;
+        if (c->kind == CMD_DONE) {
+            continue;
+        }
         if (c->kind == CMD_INBOX) {
             char state[16], *response = NULL;
             long long now = rmt_mono_ms();
@@ -2032,6 +2351,42 @@ static void rmt_commands_poll(rmt_state *st, rmt_dev *d) {
                 memcpy(c->err + c->errlen, buf, k < sizeof c->err - 1 ? k : sizeof c->err - 1);
                 c->errlen += k < sizeof c->err - 1 ? k : sizeof c->err - 1;
             }
+        }
+        if (c->kind == CMD_COMPACT) {
+            int status = 0;
+            if (c->pid > 0 && waitpid(c->pid, &status, WNOHANG) == c->pid) {
+                char *line;
+                c->pid = 0;
+                if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+                    char *data = rmt_q("SELECT json_object('tokensBefore', (SELECT e.tokens_before FROM pic_entry e JOIN pic_submission u"
+                                       " ON u.id = e.submission_id WHERE u.session_id = ?1 AND e.kind = 'compaction'"
+                                       " ORDER BY e.seq DESC LIMIT 1))",
+                                       1, c->conv);
+                    line = rmt_pi_response(c->line, "compact", 1, data ? data : "{}", NULL);
+                    free(data);
+                } else {
+                    char *last, *end;
+                    c->err[c->errlen < sizeof c->err ? c->errlen : sizeof c->err - 1] = '\0';
+                    end = c->err + strlen(c->err);
+                    while (end > c->err && end[-1] == '\n') {
+                        *--end = '\0';
+                    }
+                    last = strrchr(c->err, '\n');
+                    last = last ? last + 1 : c->err;
+                    if (strncmp(last, "pic: ", 5) == 0) {
+                        last += 5;
+                    }
+                    line = rmt_pi_response(c->line, "compact", 0, NULL, *last ? last : "the compaction failed");
+                }
+                if (d->sess >= 0 && line) {
+                    rmt_response(st, d, c->key, line);
+                }
+                close(c->errfd); /* kept as the answer to a repeat of its key */
+                c->errfd = -1;
+                c->kind = CMD_DONE;
+                c->answer = line;
+            }
+            continue;
         }
         if (rmt_admitted(s, c->row)) {
             if (d->sess >= 0) {
@@ -2654,6 +3009,7 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
                 rmt_error(st, d, NULL, "unavailable", err);
             } else {
                 d->follow_now = 1;
+                d->earlier = rmt_earlier(&st->js[jx]->s, conv, e.has_seq ? e.seq : -1);
             }
         }
     } else if (strcmp(e.type, "command") == 0) {
@@ -2967,6 +3323,10 @@ static int rmt_status_path(char *out, size_t cap, const char *suffix) {
     return home && snprintf(out, cap, "%s/.pic/remote.status%s", home, suffix) < (int)cap ? 0 : -1;
 }
 
+/* The phones in a session now, as JSON: [{"name","session","visible"}], session the W/C each follows
+ * or null; written into the status file for the terminal's footer. */
+static char *rmt_phones;
+
 /* The running one's state, replaced whole (a rename), so a reader never sees half of it. */
 static void rmt_status_write(const char *state, const char *relay, int devices, int attempts, long long retry_at,
                              const char *why) {
@@ -2982,8 +3342,10 @@ static void rmt_status_write(const char *state, const char *relay, int devices, 
     (void)snprintf(r, sizeof r, "%lld", retry_at);
     (void)snprintf(now, sizeof now, "%lld", rmt_wall_ms());
     json = rmt_q("SELECT json_object('pid', CAST(?1 AS INTEGER), 'state', ?2, 'relay', ?3, 'devices', CAST(?4 AS INTEGER),"
-                 " 'attempts', CAST(?5 AS INTEGER), 'retryAtMs', CAST(?6 AS INTEGER), 'error', ?7, 'updatedMs', CAST(?8 AS INTEGER))",
-                 8, pid, state, relay ? relay : "", n, a, r, why ? why : "", now);
+                 " 'attempts', CAST(?5 AS INTEGER), 'retryAtMs', CAST(?6 AS INTEGER), 'error', ?7, 'updatedMs', CAST(?8 AS INTEGER),"
+                 " 'phones', json(?9))",
+                 9, pid, state, relay ? relay : "", n, a, r, why ? why : "", now,
+                 rmt_phones && strcmp(state, "connected") == 0 ? rmt_phones : "[]");
     if (json && (f = fopen(tmp, "w")) != NULL) {
         int ok = fputs(json, f) >= 0 && fputc('\n', f) != EOF;
         ok = fclose(f) == 0 && ok;
@@ -3072,6 +3434,31 @@ static void rmt_status_tick(rmt_state *st, rmt_stream *str, int force) {
     static long long last_ms;
     int state = atomic_load(&str->state), attempts = atomic_load(&str->attempts), alive = 0;
     long long now = rmt_mono_ms();
+    char *phones = NULL;
+    {
+        sqlite3_str *p = sqlite3_str_new(NULL);
+        sqlite3_str_appendall(p, "SELECT json_array(");
+        for (int i = 0, k = 0; i < st->ndevs; i++) {
+            if (st->devs[i].alive && st->devs[i].sess >= 0) {
+                sqlite3_str_appendf(p, "%sjson_object('name', %Q, 'session', %Q, 'visible', json(%Q))", k++ ? "," : "",
+                                    st->devs[i].d.name, st->devs[i].f ? st->devs[i].wsess : NULL,
+                                    st->devs[i].visible ? "true" : "false");
+            }
+        }
+        sqlite3_str_appendall(p, ")");
+        {
+            char *sql = sqlite3_str_finish(p);
+            phones = sql ? rmt_q(sql, 0) : NULL;
+            sqlite3_free(sql);
+        }
+    }
+    if (phones && (!rmt_phones || strcmp(phones, rmt_phones) != 0)) { /* a phone came, went or opened another */
+        free(rmt_phones);
+        rmt_phones = phones;
+        force = 1;
+    } else {
+        free(phones);
+    }
     if (!force && state == last_state && attempts == last_attempts && now - last_ms < 5000) {
         return;
     }
@@ -3974,6 +4361,7 @@ static int rmt_status_cmd(int json) {
     char *pid = st ? rmt_q("SELECT json_extract(?1, '$.pid')", 1, st) : NULL;
     char *retry = st ? rmt_q("SELECT json_extract(?1, '$.retryAtMs')", 1, st) : NULL;
     char *att = st ? rmt_q("SELECT json_extract(?1, '$.attempts')", 1, st) : NULL;
+    char *phones = st ? rmt_q("SELECT json_extract(?1, '$.phones')", 1, st) : NULL;
     long long in_ms = retry && atoll(retry) > 0 ? atoll(retry) - rmt_wall_ms() : 0;
     if (in_ms < 0) {
         in_ms = 0;
@@ -3991,9 +4379,9 @@ static int rmt_status_cmd(int json) {
         (void)snprintf(ms, sizeof ms, "%lld", in_ms);
         out = rmt_q("SELECT json_object('type', 'status', 'running', json(?1), 'pid', CAST(?2 AS INTEGER), 'state', ?3,"
                     " 'relay', ?4, 'devices', CAST(?5 AS INTEGER), 'attempts', CAST(?6 AS INTEGER), 'retryInMs', CAST(?7 AS INTEGER),"
-                    " 'error', ?8, 'loginAgent', ?9)",
-                    9, running == 1 ? "true" : "false", pid, running == 1 ? state : "off", relay, devs, att ? att : "0", ms,
-                    why ? why : "", agent);
+                    " 'error', ?8, 'loginAgent', ?9, 'phones', json(coalesce(?10, '[]')))",
+                    10, running == 1 ? "true" : "false", pid, running == 1 ? state : "off", relay, devs, att ? att : "0", ms,
+                    why ? why : "", agent, phones);
         puts(out ? out : "{}");
         free(out);
     } else if (running != 1) {
@@ -4018,6 +4406,7 @@ static int rmt_status_cmd(int json) {
     free(pid);
     free(retry);
     free(att);
+    free(phones);
     return 0;
 }
 

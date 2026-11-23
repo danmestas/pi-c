@@ -2954,6 +2954,16 @@ static char *tui_ask(const char *session, const char *model, const char *line) {
     return pic_rpc_answer(&tui_host, session, model, line);
 }
 
+/* pic remote's: a component's journal-free command, for a phone (no journal is opened). */
+static char *remote_ask(const char *workspace, const char *model, const char *line) {
+    pic_rpc_host h;
+    memset(&h, 0, sizeof h);
+    h.workspace = workspace;
+    h.commands = rpc_commands;
+    h.ncommands = sizeof rpc_commands / sizeof rpc_commands[0];
+    return pic_rpc_answer(&h, "", model, line);
+}
+
 int main(int argc, char **argv) {
     const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL, *theme = NULL;
     char cwd[PATH_MAX], db_path[PATH_MAX], claude_cwd[PATH_MAX];
@@ -3270,6 +3280,8 @@ int main(int argc, char **argv) {
         self_path(argv[0], self, sizeof self);
         ro.self = self;
         ro.show_qr = remote_show_qr;
+        ro.ask = remote_ask;
+        ro.policy = &pic_compact_policy;
         return pic_remote_main(&ro, argc - i - 1, argv + i + 1);
     }
     if (key_opt) { /* --key: the provider the model resolves to uses that key for this run, or nothing runs */
@@ -3554,10 +3566,14 @@ int main(int argc, char **argv) {
             }
             ask_new_id = argv[i + 4];
         }
+        /* with --model, the request records its model and level, as ask's does (pic remote's prompts) */
+        s.model = model_flag;
+        s.thinking = model_flag ? thinking_opt : NULL;
         rc = s.hooks && hook_conversation(&s, session, sid, &fresh, argv[i + 2], &first) != 0
                  ? -1
                  : pic_submit_hooked(&s, argv[i + 1], argv[i + 2], NULL, 0, fresh ? NULL : sid[0] ? sid : session,
                                      fresh ? sid : !session ? ask_new_id : NULL, first, &duplicate, joined, sizeof joined);
+        s.model = s.thinking = NULL;
         if (rc == 0) {
             puts(duplicate ? "duplicate: already admitted" : "admitted");
         }
