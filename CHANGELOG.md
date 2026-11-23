@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-23
 
+- Requests work again on macOS 26: every provider failed with "the name lookup … gave no answer", because the lookup ran in a forked child that macOS now aborts; it runs in a thread instead.
 - Rewind now tidies up after itself: when it deletes a file a write created, it also removes the folders that write made if they are empty (never one that was there before, or one that holds anything else), and `pic prune` drops the saved file contents that no rewind or undo can reach any more.
 - A terminal interface that is killed no longer leaves a `pic attach` behind: `pic attach` without `-i` now exits when the pipe or socket on its standard input closes, which also ends it when an ssh client disconnects.
 - Remote control speaks the relay's final protocol: the phone's page names each workspace and lists one workspace's conversations, drops nothing it should keep after a reconnect (each sync's key comes back on every event), marks messages typed at the terminal as such, and a connection is taken for dead after 45 seconds of silence instead of 35.
