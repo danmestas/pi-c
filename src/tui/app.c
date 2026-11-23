@@ -129,6 +129,7 @@ typedef struct {
     const pic_tui_options *o;
     char model[160], conversation[64], name[128];
     char conv_title[192]; /* the conversation's title, as pic sessions shows it, when it has no name */
+    int title_guess;      /* conv_title is the first prompt's line until the request ends and pic says */
     long window;
     sqlite3 *db; /* in-memory, for reading JSON */
     sqlite3_stmt *get;
@@ -1135,7 +1136,8 @@ static void draw(app *a) {
             size_t before, cols = a->cols > 2 ? (size_t)a->cols : 2;
             int er = 0, ec = 0;
             const char *bc = editor_border(a);
-            (void)tui_border_line_in(bc, bsgr, bst, cols, &tail); /* Pi's editor: status in the top border */
+            /* Pi's editor: status in the top border; Claude Code's: the session's name at its right */
+            (void)tui_border_line_titled(bc, bsgr, bst, a->name[0] ? a->name : a->conv_title, cols, &tail);
             before = tail.n;
             if (a->hs.on) { /* readline's prompt: the entry found, the query at the cursor */
                 const char *pre = a->hs.fail ? "(failed reverse-i-search)`" : "(reverse-i-search)`";
@@ -1726,6 +1728,14 @@ static void start_request(app *a, const char *msg, const tui_attachment *images,
     if (request_locked(a, a->model, AFTER_SEND, msg, images, nimages)) {
         return;
     }
+    if (!a->conversation[0] && !a->name[0] && !a->conv_title[0]) { /* pic's rule, until it says (load_title) */
+        char *line = pic_one_line(msg, 60);
+        if (line && *line) {
+            (void)snprintf(a->conv_title, sizeof a->conv_title, "%s", line);
+            a->title_guess = 1;
+        }
+        free(line);
+    }
     args[n++] = "--json";
     args[n++] = "--commands";
     args[n++] = "ask";
@@ -2189,6 +2199,34 @@ static void restore_held(app *a, int announce) {
 
 static const char *rc_origin_name(app *a, const char *origin);
 
+/* The title pic gives the conversation (pic sessions), for the footer and the editor's border, in
+ * place of the one guessed from its first prompt. Only between requests: pic sessions settles work
+ * no process holds yet. */
+static void load_title(app *a) {
+    const char *args[] = {"sessions", "--json", NULL};
+    char *out = NULL;
+    a->title_guess = 0;
+    if (!a->conversation[0] || a->name[0] || run_sync(a, args, &out) != 0) {
+        free(out);
+        return;
+    }
+    for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
+        char *id, *title;
+        nl = strchr(line, '\n');
+        if (nl) {
+            *nl = '\0';
+        }
+        id = jget(a, line, "$.id");
+        title = id && strcmp(id, a->conversation) == 0 ? jget(a, line, "$.title") : NULL;
+        if (title) {
+            (void)snprintf(a->conv_title, sizeof a->conv_title, "%s", title);
+        }
+        free(id);
+        free(title);
+    }
+    free(out);
+}
+
 static void on_event(app *a, const char *ev) {
     char *type = jget(a, ev, "$.type");
     if (!type) {
@@ -2451,6 +2489,9 @@ static void on_event(app *a, const char *ev) {
         free(state);
     } else if (strcmp(type, "agent_end") == 0) {
         char *status = jget(a, ev, "$.status"), *err = jget(a, ev, "$.errorMessage");
+        if (a->title_guess) {
+            load_title(a);
+        }
         blocks_flush(a, 1);
         commit_stream(a);
         a->seen_end = 1;

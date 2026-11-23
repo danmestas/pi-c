@@ -23,6 +23,9 @@ here.
 - `--session-id ID` takes Pi's id rules (letters, digits, `.`, `_`, `-`, at most 63 bytes here) and
   joins the conversation with exactly that id, or creates it. Without the flag pic's own ids are
   eight hex digits. In `-p` and the terminal interface only.
+- A conversation has a title, its name or else its first prompt's first line, shown in the footer
+  and at the right of the prompt box's top border (as Claude Code shows a session's name); Pi
+  shows only a name there.
 - `/import` and `pic import` keep the text of a Pi session's messages, not its tool calls, images or
   other entries.
 - Settings are pic's own, in `~/.pic/pic.sqlite`; there are no project-level settings files.

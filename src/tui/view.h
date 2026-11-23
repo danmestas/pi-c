@@ -16,6 +16,11 @@ int tui_border_line(const char *status_sgr, const char *status, size_t cols, tui
 /* tui_border_line in another colour (an SGR sequence): Pi colours the editor's border by thinking level, or
  * as bash mode. */
 int tui_border_line_in(const char *color_sgr, const char *status_sgr, const char *status, size_t cols, tui_lines *out);
+/* tui_border_line_in with TITLE (the conversation's) dim at the right, " TITLE ──": cut with "…" to
+ * leave three "─" after the status, left out when not three columns of it fit. color_sgr NULL: the
+ * border colour. */
+int tui_border_line_titled(const char *color_sgr, const char *status_sgr, const char *status, const char *title, size_t cols,
+                           tui_lines *out);
 
 /* Pi's formatToolDuration: "4.2s", "1m 5s", "1h 2m 3s". */
 void tui_fmt_duration(long ms, char *out, size_t cap);
