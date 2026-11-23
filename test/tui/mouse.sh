@@ -21,6 +21,8 @@ mkdir "$T/ws" "$T/log" "$T/home"
 export HOME="$T/home" ANTHROPIC_API_KEY=pic-mouse-test-key PIC_MODELS_FILE="$T/models.json" PIC_MODEL_CATALOG=offline
 export T PIC_NO_NATIVE_CLIPBOARD=1
 unset SSH_CONNECTION SSH_CLIENT SSH_TTY TMUX
+TERM=xterm-256color # a real terminal always sets it; CI runners do not
+export TERM
 "$SERVER" "$T/port" "$T/log" 300 "sse:$S/text.sse" &
 spid=$!
 i=0
