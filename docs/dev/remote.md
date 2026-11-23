@@ -137,6 +137,24 @@ pic deletes the pairing channel P only after the relay says the phone is reading
 on the post of `paired`, or a peer event that it came back, at most 30 s after posting. When the
 relay sends no `Pic-Peer`, 2 s. Deleting sooner loses `paired` for a phone that was reconnecting.
 
+## Pairing from a paired phone
+
+`/rc`'s offer and a phone's share one module (`rmt_offer_*`): the secret, the pairing channel, the
+one handshake an offer admits, and the order of the device row, its channel and `paired`. `pic
+remote pair` asks the terminal; `pic remote` asks the phone that sent `pair_offer`, and holds at
+most one offer (`st->offer`), owned by that device's index. Its pairing channel's stream is a second
+stream thread writing to the loop's own pipe; every event is written whole under `rmt_pipe_mu`, and
+the loop tells the two streams apart by channel (the mailbox stream's is all zeros). An ended
+offer's thread is told to quit and lets go of its heap stream itself (`refs`); its late events name
+a channel the loop no longer knows and are dropped. The last word is waited for without blocking the
+loop, as above, in `rmt_offer_tick`.
+
+The approval is checked in the loop, never in the thread: from the asking device's confirmed
+session, once the new device has sent `pair_ready`, and with its six digits, compared in constant
+time. Anything else is `no_offer`, or, for wrong digits, the end of the offer. A device row added
+by `pic remote` itself does not change its own `data_version`, so it reads the table again at once.
+`unpair_device` and `unpair_all` go through `rmt_unpair_device`, as the terminal's unpair does.
+
 ## Tests
 
 - `test/pic/fake_relay.c` is a loopback relay implementing protocol section 6 without limits;

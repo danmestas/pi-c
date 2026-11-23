@@ -128,6 +128,7 @@ static void run_ended(app_child *c, int status) {
 typedef struct {
     const pic_tui_options *o;
     char model[160], conversation[64], name[128];
+    char conv_title[192]; /* the conversation's title, as pic sessions shows it, when it has no name */
     long window;
     sqlite3 *db; /* in-memory, for reading JSON */
     sqlite3_stmt *get;
@@ -1038,7 +1039,7 @@ static const char *editor_border(app *a) {
 #else
 #define LINK_CLICK "Ctrl-click"
 #endif
-static void mouse_apply(app *a);
+static int mouse_apply(app *a);
 static void mouse_set(app *a, int on);
 static void mouse_take_back(app *a);
 
@@ -1147,7 +1148,7 @@ static void draw(app *a) {
     {
         const char *mark = !a->rc_on ? NULL : strcmp(a->rc_state, "connected") == 0 ? "remote on" : "remote connecting";
         int room = mark && a->cols >= 60 ? (int)strlen(mark) + 3 : 0;
-        tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conversation[0] ? a->conversation : "new conversation",
+        tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conv_title[0] ? a->conv_title : a->conversation[0] ? a->conversation : "new conversation",
                          a->cols - room > 0 ? (size_t)(a->cols - room) : 1, line, sizeof line);
         if (room) {
             size_t n = strlen(line);
@@ -1597,10 +1598,13 @@ static int run_bang(app *a, const char *msg) {
     if (n == 0) {
         return 0; /* a lone "!" is an ordinary message */
     }
-    if (a->working || a->bash.running) {
-        notice(a, YELLOW, "Warning: %s", a->working ? "a reply is running: stop it (esc) before running a bash command"
-                                                      : "A bash command is already running. Press Esc to cancel it first.");
-        tui_editor_set(a->ed, msg);
+    if (a->working || a->bash.running) { /* held with the other follow-ups; run_queued runs it when the journal is free */
+        if (a->nqueue < MAX_QUEUED) {
+            a->queue[a->nqueue++] = strdup(msg);
+        } else {
+            notice(a, YELLOW, "Warning: too many queued messages; the command was not queued");
+            tui_editor_set(a->ed, msg);
+        }
         return 1;
     }
     copy = strndup(cmd, n);
@@ -2464,7 +2468,9 @@ static void run_queued(app *a) {
         char *next = a->queue[0];
         memmove(a->queue, a->queue + 1, (size_t)(a->nqueue - 1) * sizeof *a->queue);
         a->nqueue--;
-        if (next[0] == '/' && !template_for(a, next) && !skill_for(a, next)) {
+        if (run_bang(a, next)) {
+            /* a command: started above */
+        } else if (next[0] == '/' && !template_for(a, next) && !skill_for(a, next)) {
             app_command(a, next);
         } else {
             start_request(a, next, NULL, 0);
@@ -2911,14 +2917,13 @@ static void open_picker(app *a) {
     pick_free(a);
     if (run_sync(a, args, &out) == 0) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
-            char *id, *name, *first, *forked, row[512], **ids, **rows, **pp;
+            char *id, *title, *forked, row[512], **ids, **rows, **pp;
             nl = strchr(line, '\n');
             if (nl) {
                 *nl = '\0';
             }
             id = jget(a, line, "$.id");
-            name = jget(a, line, "$.name");
-            first = jget(a, line, "$.first");
+            title = jget(a, line, "$.title");
             forked = jget(a, line, "$.forkedFrom");
             ids = realloc(a->pick_ids, (size_t)(a->npick + 1) * sizeof *ids);
             if (ids) {
@@ -2933,8 +2938,7 @@ static void open_picker(app *a) {
                 parents = pp;
             }
             if (id && ids && rows && pp) {
-                (void)snprintf(row, sizeof row, "%s  %-16s %lld requests  %s", id, name ? name : "-",
-                               jnum(a, line, "$.requests"), first ? first : "");
+                (void)snprintf(row, sizeof row, "%s  %3lld  %s", id, jnum(a, line, "$.requests"), title ? title : "-");
                 for (char *c = row; *c; c++) {
                     *c = *c == '\n' ? ' ' : *c;
                 }
@@ -2945,8 +2949,7 @@ static void open_picker(app *a) {
                 id = forked = NULL;
             }
             free(id);
-            free(name);
-            free(first);
+            free(title);
             free(forked);
         }
     }
@@ -2970,20 +2973,24 @@ static void resume(app *a, const char *id) {
         hook_end(a, "other");
     }
     (void)snprintf(a->conversation, sizeof a->conversation, "%s", id);
-    a->name[0] = a->unfinished[0] = '\0';
+    a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
     if (run_sync(a, args, &out) == 0) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
-            char *lid, *name, *pending, *model;
+            char *lid, *name, *title, *pending, *model;
             nl = strchr(line, '\n');
             if (nl) {
                 *nl = '\0';
             }
             lid = jget(a, line, "$.id");
             name = jget(a, line, "$.name");
+            title = jget(a, line, "$.title");
             pending = jget(a, line, "$.pending");
             model = jget(a, line, "$.pendingModel");
             if (lid && strcmp(lid, id) == 0 && name) {
                 (void)snprintf(a->name, sizeof a->name, "%s", name);
+            }
+            if (lid && strcmp(lid, id) == 0 && title) {
+                (void)snprintf(a->conv_title, sizeof a->conv_title, "%s", title);
             }
             if (lid && strcmp(lid, id) == 0 && pending && !a->working) {
                 (void)snprintf(a->unfinished, sizeof a->unfinished, "%s", pending);
@@ -2992,6 +2999,7 @@ static void resume(app *a, const char *id) {
             free(model);
             free(lid);
             free(name);
+            free(title);
             free(pending);
         }
     }
@@ -4051,8 +4059,9 @@ static const struct {
     {"fullscreenScrollbar", "Fullscreen scrollbar", {"auto", "always", "hidden"}},
     {"fullscreenCopyOnSelect", "Fullscreen copy on select", {"true", "false"}},
     {"fullscreenWheelScrollLines", "Fullscreen wheel scrolling", {"auto", "1", "2", "3", "5", "10"}},
-    /* pic's: fullscreen tracks the mouse, or leaves it to the terminal (Alt+M, /mouse for a session) */
-    {"mouse", "Mouse", {"on", "off"}},
+    /* pic's: fullscreen tracks the mouse, or leaves it to the terminal (Alt+M, /mouse for a session); auto is
+     * on except in Apple's Terminal (mouse_auto) */
+    {"mouse", "Mouse", {"auto", "on", "off"}},
     /* Not a fullscreen setting, but cycled the same way: Pi's toolExecution. */
     {"toolExecution", "Tool execution", {"parallel", "sequential"}},
     {"hyperlinks", "Hyperlinks", {"auto", "on", "off"}},
@@ -4126,7 +4135,7 @@ static void fs_cycle(app *a, const char *key) {
         free(cur);
         (void)cl_setting_set(key, fs_settings[i].values[(j + 1) % n]);
         if (strcmp(key, "mouse") == 0) {
-            mouse_apply(a);
+            (void)mouse_apply(a);
         }
         if (strcmp(key, "tuiMode") == 0) {
             int full = strcmp(fs_settings[i].values[(j + 1) % n], "fullscreen") == 0;
@@ -4438,7 +4447,7 @@ static void fork_go(app *a) {
         if (!a->working) {
             hook_end(a, "other");
         }
-        a->conversation[0] = a->name[0] = a->unfinished[0] = '\0';
+        a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
         notice(a, DIM, "\xe2\x94\x80 forked: a new conversation \xe2\x94\x80");
     } else {
         const char *args[] = {"fork", a->conversation, "--at", row, NULL};
@@ -4610,7 +4619,7 @@ static void rewind_go(app *a, const char *id, int force) {
             notice(a, DIM, "\xe2\x94\x80 rewound: now in %s \xe2\x94\x80", conv);
             resume(a, conv);
         } else {
-            a->conversation[0] = a->name[0] = a->unfinished[0] = '\0';
+            a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
             notice(a, DIM, "\xe2\x94\x80 rewound: a new conversation \xe2\x94\x80");
         }
         tui_editor_set(a->ed, text ? text : "");
@@ -4863,8 +4872,8 @@ static void rc_render(app *a) {
             rc_page_qr(&page, &len, a->rc_url);
             (void)snprintf(line, sizeof line, "%s\n", a->rc_url);
             rc_page_add(&page, &len, line);
-            rc_page_add(&page, &len, "On an iPhone or iPad, open it, add the page to the Home Screen (Share, then Add to Home "
-                                "Screen), open it from there and tap Pair; then check the six digits here.\n");
+            rc_page_add(&page, &len, "Open it on the phone and tap Pair this phone; then check the six digits here. Once a phone "
+                                "is paired, it can add your other devices: Add a device, in its menu.\n");
         }
     } else if (a->rc_devices == 0) {
         (void)snprintf(a->ov_title, sizeof a->ov_title, "Remote control  (p: pair a phone \xc2\xb7 esc: close)");
@@ -7546,7 +7555,7 @@ static void app_command(app *a, char *line) {
         if (a->conversation[0] && !a->working) {
             hook_end(a, "clear");
         }
-        a->conversation[0] = a->name[0] = a->unfinished[0] = '\0';
+        a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
         a->in = a->out = a->context = 0;
         a->cost = 0;
         notice(a, DIM, "\xe2\x94\x80 new conversation \xe2\x94\x80");
@@ -7730,7 +7739,7 @@ static void app_command(app *a, char *line) {
                 hook_end(a, "other");
             }
             (void)snprintf(a->conversation, sizeof a->conversation, "%s", out);
-            a->name[0] = '\0';
+            a->name[0] = a->conv_title[0] = '\0';
         }
     } else if (strcmp(line, "/compact") == 0) {
         compact_start(a, arg);
@@ -8014,13 +8023,23 @@ static void mouse_take_back(app *a) {
     }
 }
 
-/* The mouse setting, at start and when /settings changes it. */
-static void mouse_apply(app *a) {
+/* The mouse setting auto: on, except in Apple's Terminal, which never passes Cmd-C to the program and copies only
+ * its own selection, so with the mouse taken Cmd-C beeps; left to it, its selection, Cmd-C and Cmd-double-click
+ * work. Inside tmux TERM_PROGRAM is tmux's. */
+static int mouse_auto(void) {
+    const char *tp = getenv("TERM_PROGRAM");
+    return !(tp && strcmp(tp, "Apple_Terminal") == 0);
+}
+
+/* The mouse setting, at start and when /settings changes it. 1 when auto left the mouse to the terminal. */
+static int mouse_apply(app *a) {
     char *v = fs_setting("mouse");
-    a->mouse_on = !v || strcmp(v, "off") != 0;
+    int automatic = !v || strcmp(v, "auto") == 0;
+    a->mouse_on = automatic ? mouse_auto() : strcmp(v, "off") != 0;
     a->mouse_released = 0;
     free(v);
     mouse_sync(a);
+    return automatic && !a->mouse_on;
 }
 
 /* Alt+M and /mouse: capture on or off for this session (ON -1: the other way). */
@@ -8817,17 +8836,25 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)signal(SIGINT, SIG_IGN); /* raw mode sends Ctrl+C as a key; a stray SIGINT is ignored */
     tui_term_size(STDOUT_FILENO, &a.cols, &a.rows);
     fs_apply(&a);
-    mouse_apply(&a);
+    int mouse_left = mouse_apply(&a), full;
     {
         char *mode = o->tui_mode ? strdup(o->tui_mode) : fs_setting("tuiMode");
         const char *term = getenv("TERM");
         int dumb = term && strcmp(term, "dumb") == 0; /* no alternate screen to draw on: inline */
-        (void)tui_render_fullscreen(a.r, !dumb && (!mode || strcmp(mode, "regular") != 0), a.cols, a.rows);
+        full = !dumb && (!mode || strcmp(mode, "regular") != 0);
+        (void)tui_render_fullscreen(a.r, full, a.cols, a.rows);
         free(mode);
     }
     (void)tui_git_branch(o->workspace, a.branch, sizeof a.branch);
     startup_header(&a);
     warn_flush(&a);
+    char *told = full && mouse_left ? cl_setting("mouseNoticeShown") : NULL;
+    if (full && mouse_left && !(told && strcmp(told, "true") == 0) && cl_setting_set("mouseNoticeShown", "true") == 0) {
+        notice(&a, DIM,
+               "Terminal.app: the mouse is left to the terminal, so its selection and Cmd-C work; /mouse on gives pic "
+               "the wheel and drag-to-copy. pic settings mouse on keeps it.");
+    }
+    free(told);
     if (o->resume) {
         const char *args[] = {"sessions", "--json", NULL};
         char *out = NULL;

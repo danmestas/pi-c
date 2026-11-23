@@ -56,7 +56,7 @@ sleep 0.3
 grep -q '"messages":\[{"role":"user","content":"first"},{"role":"assistant",.*{"role":"user","content":\[{"type":"text","text":"second \\nline two"' "$T/log/2.req" ||
     fail "follow-up: $(grep -o '"messages".*' "$T/log/2.req" | cut -c1-300)"
 printf '/sessions\n' >&3
-await ' main '
+await '  main$'
 printf '/compact focus\n/new\nthird\n' >&3
 i=0
 until [ "$(ls "$T/log" | wc -l | tr -d ' ')" = 3 ]; do i=$((i + 1)); [ "$i" -lt 200 ] || fail "third message"; sleep 0.05; done

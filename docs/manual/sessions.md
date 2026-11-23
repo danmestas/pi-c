@@ -4,6 +4,10 @@ A session is a conversation in the workspace's journal, `WORKSPACE/.pic/journal.
 sessions` lists them, `pic log [ID]` shows one's entries, `pic name ID NAME` names one, and `-c` or
 `--session ID` continues one in `ask`, `chat`, `tui` and RPC mode.
 
+A conversation's title is its name, or until it has one, the first line of its first prompt. The
+same title shows in `pic sessions`, the terminal's `/resume` and its footer, and a paired phone's
+list, so a conversation is called the same everywhere. `/name` in the terminal names it.
+
 ## Several pics in one project
 
 More than one pic can work in a project at the same time, each in its own conversation. While one
