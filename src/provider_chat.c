@@ -45,7 +45,7 @@ static char *pch_build_messages(pic_store *s, const pch_state *st, int64_t submi
             s->db,
             PIC_CONTEXT_CTE "SELECT CASE e.kind"
             " WHEN 'user' THEN json_object('role','user','content',"
-            "   coalesce(json(pic_content(e.seq,e.body,'chat-user',?6,?9)),e.body))"
+            "   coalesce(json(pic_content(e.seq," PIC_USER_TEXT_SQL("e") ",'chat-user',?6,?9))," PIC_USER_TEXT_SQL("e") "))"
             " WHEN 'compaction' THEN json_object('role','user','content'," PIC_SUMMARY_SQL("e.body") ")"
             " WHEN 'branch_summary' THEN json_object('role','user','content'," PIC_BRANCH_SUMMARY_SQL("e.body") ")"
             " WHEN 'instructions' THEN json_object('role','user','content',"

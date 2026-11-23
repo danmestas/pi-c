@@ -439,6 +439,10 @@ mark it received.
   Every other `event` that comes from a person's message carries `origin` `local`; events with no
   sender of their own (the assistant's, tools') need none. The page shows the user's messages in
   one timeline marked "this phone", "another phone" or "the terminal".
+- **A request's end.** `agent_end` has no entry of its own: it carries the `seq` of its request's
+  last entry. A request stopped before anything after its prompt was committed ends at a `seq` a
+  mark has already closed, so the phone applies an `agent_end` at its cursor, once; any other
+  event at or before the cursor is dropped as applied.
 - `fetch` is for scrolling back and is answered once, without following.
 - An event larger than 256 KiB is sent as `{"type":"elided","eventType":T,"bytes":N}` in the
   payload; `fetch` with `"full":true` returns it whole, up to the message limit.

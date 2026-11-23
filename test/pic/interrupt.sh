@@ -96,3 +96,31 @@ kill -INT "$pid" 2>/dev/null || :
 gone "$pid"
 pic check > /dev/null || fail "twice: integrity"
 printf 'PASS: a second Ctrl-C exits at once and the journal holds\n'
+
+kill "$spid" 2> /dev/null || :
+
+# A prompt cancelled before its reply stays in the conversation marked as interrupted, so the
+# model does not take it for the question to answer with the next one.
+DB="$T/j2.sqlite"
+mkdir -p "$T/log2"
+"$SERVER" "$T/port2" "$T/log2" 60 "hang:$S/text.sse:200" "sse:$S/text.sse" &
+spid=$!
+i=0
+while [ ! -s "$T/port2" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server 2"; sleep 0.05; done
+URL="http://127.0.0.1:$(cat "$T/port2")/v1/messages"
+pic submit c1 'write an essay on tides' > /dev/null
+"$PIC" --db "$DB" --workspace "$WS" --json run --model anthropic/m --api-url "$URL" > "$T/ev2" 2> "$T/err2" &
+pid=$!
+await "$T/ev2" '"turn_start"'
+sleep 0.5
+kill -INT "$pid"
+gone "$pid"
+grep -q '"errorMessage":"cancelled"' "$T/ev2" || fail "marked: not cancelled: $(tail -1 "$T/ev2")"
+pic submit c2 'say hi' --session latest > /dev/null
+pic run --model anthropic/m --api-url "$URL" > /dev/null 2> "$T/err2" || fail "marked: run: $(cat "$T/err2")"
+grep -q 'write an essay on tides\\n\\n\[Request interrupted by user\]' "$T/log2/2.req" ||
+    fail "marked: the next request: $(tail -c 600 "$T/log2/2.req")"
+grep -q 'say hi' "$T/log2/2.req" || fail "marked: the new prompt"
+[ "$(grep -c 'interrupted by user' "$T/log2/2.req")" = 1 ] || fail "marked: twice"
+pic log | grep -q 'interrupted by user' && fail "marked: the journal's text changed"
+printf 'PASS: a prompt cancelled before its reply goes to the model marked as interrupted\n'

@@ -119,7 +119,7 @@ static char *build_contents(pic_store *s, const pge_state *st, int64_t submissio
     if (sqlite3_prepare_v2(
             s->db,
             PIC_CONTEXT_CTE "SELECT e.kind, CASE e.kind"
-            " WHEN 'user' THEN json_object('role','user','parts',json_array(json_object('text',e.body)))"
+            " WHEN 'user' THEN json_object('role','user','parts',json_array(json_object('text'," PIC_USER_TEXT_SQL("e") ")))"
             " WHEN 'compaction' THEN json_object('role','user','parts',json_array(json_object('text',"
             PIC_SUMMARY_SQL("e.body") ")))"
             " WHEN 'branch_summary' THEN json_object('role','user','parts',json_array(json_object('text',"
