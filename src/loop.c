@@ -607,6 +607,7 @@ int pic_recover_session(pic_store *s, const char *session) {
                            "SELECT EXISTS (SELECT 1 FROM pic_effect WHERE state='started' AND " EFFECT_SESSION ")"
                            " OR EXISTS (SELECT 1 FROM pic_generation WHERE state='started' AND " OF_SESSION("submission_id") ")"
                            " OR EXISTS (SELECT 1 FROM pic_hook_run WHERE state='started' AND coalesce(session_id, '') = ?1)"
+                           " OR EXISTS (SELECT 1 FROM pic_verdict WHERE state='started' AND " OF_SESSION("submission_id") ")"
                            " OR EXISTS (" ABORTED_SQL ")",
                            -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
@@ -646,6 +647,10 @@ static int settle_session(pic_store *s, const char *session) {
         run_stmt(s,
                  "UPDATE pic_hook_run SET state='interrupted', error='interrupted before its outcome was recorded; not run again'"
                  " WHERE state='started' AND coalesce(session_id, '') = ?1",
+                 "t", session) != 0 ||
+        run_stmt(s,
+                 "UPDATE pic_verdict SET state='unknown', error='interrupted before its outcome was recorded; not run again'"
+                 " WHERE state='started' AND " OF_SESSION("submission_id"),
                  "t", session) != 0 ||
         run_stmt(s,
                  "UPDATE pic_generation SET state='failed', error='interrupted before the reply was recorded'"
@@ -1876,9 +1881,10 @@ static int record_reply(pic_store *s, sqlite3_int64 submission, sqlite3_int64 ge
         calls = sqlite3_column_int64(q, 1);
         sqlite3_finalize(q);
     }
-    /* With Stop hooks, a finished reply stays an assistant turn until they
-     * have had their say (stop_gate). */
-    kind = refusal || calls > 0 || strcmp(stop, "pause") == 0 || pic_hooks_has(s->hooks, "Stop") ? "assistant" : "answer";
+    /* With Stop hooks or a verify command, a finished reply stays an
+     * assistant turn until they have had their say (stop_gate). */
+    kind = refusal || calls > 0 || strcmp(stop, "pause") == 0 || pic_hooks_has(s->hooks, "Stop") || s->verify ? "assistant"
+                                                                                                             : "answer";
     if (run_stmt(s, "INSERT INTO pic_entry(submission_id,kind,body,native,provider,api,model) VALUES(?,?,?,?,?,?,?)",
                  "itttttt", submission, kind, r->neutral, r->native, r->provider, r->api, r->model) != 0) {
         return -1;
@@ -3197,7 +3203,9 @@ static void request_event(pic_store *s, const pic_provider *provider, sqlite3_in
     if (!s->events ||
         sqlite3_prepare_v2(s->db,
                            "SELECT request_key, content, status, error, session_id, pic_content((SELECT min(seq)"
-                           " FROM pic_entry WHERE submission_id = u.id), content, 'pi-images', 1, 0), stop_reason"
+                           " FROM pic_entry WHERE submission_id = u.id), content, 'pi-images', 1, 0), stop_reason,"
+                           " (SELECT coalesce(v.outcome, v.state) FROM pic_verdict v WHERE v.submission_id = u.id"
+                           "  AND u.status = 'answered')"
                            " FROM pic_submission u WHERE id = ?",
                            -1, &q, NULL) != SQLITE_OK) {
         return;
@@ -3222,10 +3230,99 @@ static void request_event(pic_store *s, const pic_provider *provider, sqlite3_in
                 queue_line(s, submission, "SELECT json_object('type', 'queue_update', " QUEUES_SQL("'queued'") ")");
             }
             pic_ev_agent_end(s, key, (const char *)sqlite3_column_text(q, 2), (const char *)sqlite3_column_text(q, 3),
-                             (const char *)sqlite3_column_text(q, 6));
+                             (const char *)sqlite3_column_text(q, 6), (const char *)sqlite3_column_text(q, 7));
         }
     }
     sqlite3_finalize(q);
+}
+
+/* What a verdict keeps of each of the verify command's streams. */
+#define VERIFY_OUT_MAX 8192
+
+static int verify_cancelled(void *ctx) {
+    (void)ctx;
+    return pic_interrupted != 0;
+}
+
+/* The request's verdict on its reply SEQ (docs/design/verdict.md): the
+ * workspace's verify command, journaled as started in its own transaction
+ * before it runs and done with its outcome after, once per request. A
+ * verdict already journaled (done, or unknown after a crash) stands: the
+ * command is never run again. 0, or -1 on error. */
+static int verdict(pic_store *s, sqlite3_int64 submission, sqlite3_int64 seq, const char *workspace, int exec_seconds) {
+    static const char *const env[] = {"PIC_VERIFY=1", NULL};
+    const pic_executor *ex = pic_executor_get();
+    pic_spawn_result p;
+    sqlite3_int64 had = 0;
+    char *output = NULL, why[200] = "";
+    const char *outcome;
+    int rc;
+    if (!s->verify || pic_interrupted) {
+        return 0;
+    }
+    if (query_int(s, "SELECT count(*) FROM pic_verdict WHERE submission_id = ?", submission, &had) != 0) {
+        return -1;
+    }
+    if (had) {
+        return 0;
+    }
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    if (run_stmt(s,
+                 "INSERT INTO pic_verdict(submission_id, entry_seq, command, state, created_ms)"
+                 " VALUES(?, ?, ?, 'started', CAST(unixepoch('subsec') * 1000 AS INTEGER))",
+                 "iit", submission, seq, s->verify) != 0 ||
+        pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    pic_fault("after-verdict-started");
+    memset(&p, 0, sizeof p);
+    if (!ex->spawn) {
+        (void)snprintf(p.why, sizeof p.why, "this build's executor runs no commands");
+    } else {
+        pic_spawn_req q = {s->verify, workspace, "", 0, env, exec_seconds, 0, VERIFY_OUT_MAX, verify_cancelled, NULL};
+        (void)ex->spawn(ex->state, &q, &p);
+    }
+    pic_fault("after-verdict-run");
+    if (p.timed_out) {
+        (void)snprintf(why, sizeof why, "timed out after %d s (its process group was killed)", exec_seconds);
+    } else if (!p.exited && !p.cancelled) {
+        (void)snprintf(why, sizeof why, "%s", p.why[0] ? p.why : "did not run to an exit");
+    }
+    outcome = p.exited && p.code == 0 ? "pass" : "fail";
+    if (p.out || p.err) {
+        size_t no = p.out ? strlen(p.out) : 0, ne = p.err ? strlen(p.err) : 0;
+        if ((output = malloc(no + ne + 2))) {
+            (void)snprintf(output, no + ne + 2, "%s%s%s", p.out ? p.out : "", no && ne ? "\n" : "", p.err ? p.err : "");
+        }
+    }
+    if (pic_begin(s) != 0) {
+        free(p.out);
+        free(p.err);
+        free(output);
+        return -1;
+    }
+    /* Cut off by Ctrl-C: whatever it did, it said nothing, and the request is cancelled. */
+    rc = p.cancelled ? run_stmt(s,
+                                "UPDATE pic_verdict SET state = 'unknown', error = 'cancelled before it finished',"
+                                " duration_ms = ?, output = ? WHERE submission_id = ? AND state = 'started'",
+                                "iti", (sqlite3_int64)p.ms, output, submission)
+                     : run_stmt(s,
+                                "UPDATE pic_verdict SET state = 'done', outcome = ?, exit_code = nullif(?, -1), duration_ms = ?,"
+                                " error = nullif(?, ''), output = ? WHERE submission_id = ? AND state = 'started'",
+                                "tiitti", outcome, p.exited ? (sqlite3_int64)p.code : (sqlite3_int64)-1,
+                                (sqlite3_int64)p.ms, why, output, submission);
+    free(p.out);
+    free(p.err);
+    free(output);
+    if (rc != 0 || pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    pic_fault("after-verdict");
+    return 0;
 }
 
 /* Continuations a request's Stop hooks get before a block is ignored. */
@@ -3240,7 +3337,7 @@ static void request_event(pic_store *s, const pic_provider *provider, sqlite3_in
  * waiting by a crash is settled without running its hooks again (a run cut
  * off blocks nothing), hooks configured or not. 1: nothing waiting;
  * 0: settled (or Ctrl-C); -1 on error. */
-static int stop_gate(pic_store *s, sqlite3_int64 submission) {
+static int stop_gate(pic_store *s, sqlite3_int64 submission, const char *workspace, int exec_seconds) {
     sqlite3_int64 seq = 0, before = 0, rows = 0, entry = 0, next = 0;
     char *reason = NULL;
     int rc = 0, guard = 0;
@@ -3294,6 +3391,15 @@ static int stop_gate(pic_store *s, sqlite3_int64 submission) {
         sqlite3_finalize(q);
     }
     guard = reason && before >= PIC_STOP_BLOCKS; /* a hook that never lets go: the reply stands */
+    /* The reply stands: the request is about to end answered, so its verdict comes first. */
+    if ((!reason || guard) && verdict(s, submission, seq, workspace, exec_seconds) != 0) {
+        free(reason);
+        return -1;
+    }
+    if (pic_interrupted) {
+        free(reason);
+        return 0; /* pic_run cancels the request */
+    }
     if (pic_begin(s) != 0) {
         free(reason);
         return -1;
@@ -3589,7 +3695,7 @@ static int run_requests(pic_store *s, const char *workspace, pic_provider *provi
         if (rc == 0) {
             rc = pic_hooks_post_tools(s, submission);
         } else if (rc == 1 && (rc = pic_hooks_post_tools(s, submission)) == 0) {
-            rc = stop_gate(s, submission);
+            rc = stop_gate(s, submission, workspace, exec_seconds);
         }
         if (rc == 1) {
             rc = generate(s, workspace, provider, submission);
@@ -3657,6 +3763,9 @@ int pic_dump(pic_store *s) {
          " || coalesce(' entry=' || entry_seq, ''),"
          " coalesce(command, '(end of firing)') || coalesce(' error=' || error, '') || coalesce(' reason=' || reason, '')"
          " || coalesce(' context=' || context, '') FROM pic_hook_run ORDER BY id"),
+        ("SELECT 'verdict', submission_id, 'entry=' || entry_seq, state || coalesce(' ' || outcome, '')"
+         " || coalesce(' exit=' || exit_code, '') || ' ms=' || coalesce(duration_ms, 0),"
+         " command || coalesce(' error=' || error, '') FROM pic_verdict ORDER BY submission_id"),
     };
     /* One read transaction: one state of a journal others may be writing. */
     if (pic_exec(s, "BEGIN") != 0) {
@@ -3682,15 +3791,36 @@ int pic_dump(pic_store *s) {
 
 /* pic usage --by-trial: each arm's requests and what their provider
  * requests used and cost (summary requests included), from the usage each
- * done generation journaled with its price (pic_tokens, pic_cost). */
+ * done generation journaled with its price (pic_tokens, pic_cost); and, once
+ * any answered request has a verdict, how many of each arm's passed and
+ * failed (unknown too, once any is). */
 int pic_usage_by_trial(pic_store *s, int json, FILE *out) {
     sqlite3_stmt *q = NULL;
+    sqlite3_int64 verdicts = 0, unknown = 0;
     int step;
+    if (query_int(s,
+                  "SELECT count(*) FROM pic_verdict v JOIN pic_submission u ON u.id = v.submission_id"
+                  " WHERE u.status = 'answered' AND v.state != 'started'",
+                  0, &verdicts) != 0 ||
+        query_int(s,
+                  "SELECT count(*) FROM pic_verdict v JOIN pic_submission u ON u.id = v.submission_id"
+                  " WHERE u.status = 'answered' AND v.state = 'unknown'",
+                  0, &unknown) != 0) {
+        return -1;
+    }
     if (sqlite3_prepare_v2(
             s->db,
-            "SELECT trial, submissions, requests, input, output, cache_read, cache_write, cost,"
-            " json_object('trial', trial, 'submissions', submissions, 'requests', requests, 'input', input, 'output', output,"
-            "   'cacheRead', cache_read, 'cacheWrite', cache_write, 'cost', cost)"
+            "SELECT trial, submissions, requests, input, output, cache_read, cache_write, cost, passed, failed, unknown,"
+            " CASE WHEN ?2 THEN json_set(base, '$.passed', passed, '$.failed', failed, '$.unknown', unknown)"
+            "  WHEN ?1 THEN json_set(base, '$.passed', passed, '$.failed', failed) ELSE base END"
+            " FROM (SELECT *, json_object('trial', trial, 'submissions', submissions, 'requests', requests, 'input', input,"
+            "   'output', output, 'cacheRead', cache_read, 'cacheWrite', cache_write, 'cost', cost) AS base,"
+            "  (SELECT count(*) FILTER (WHERE v.outcome = 'pass') FROM pic_verdict v JOIN pic_submission w"
+            "   ON w.id = v.submission_id AND w.status = 'answered' WHERE w.trial IS t.trial) AS passed,"
+            "  (SELECT count(*) FILTER (WHERE v.outcome = 'fail') FROM pic_verdict v JOIN pic_submission w"
+            "   ON w.id = v.submission_id AND w.status = 'answered' WHERE w.trial IS t.trial) AS failed,"
+            "  (SELECT count(*) FILTER (WHERE v.state = 'unknown') FROM pic_verdict v JOIN pic_submission w"
+            "   ON w.id = v.submission_id AND w.status = 'answered' WHERE w.trial IS t.trial) AS unknown"
             " FROM (SELECT u.trial AS trial, count(DISTINCT u.id) AS submissions, count(g.id) AS requests,"
             "  sum(coalesce(json_extract(g.usage,'$.pic_tokens.input'), json_extract(g.usage,'$.input_tokens'),"
             "    json_extract(g.usage,'$.prompt_tokens'), 0)) AS input,"
@@ -3703,23 +3833,29 @@ int pic_usage_by_trial(pic_store *s, int json, FILE *out) {
             "  coalesce(sum(json_extract(g.usage,'$.pic_cost.total')), 0) AS cost"
             "  FROM pic_submission u JOIN pic_generation g ON g.submission_id = u.id AND g.state = 'done' AND json_valid(g.usage)"
             "   AND json_extract(g.usage,'$.imported') IS NULL"
-            "  GROUP BY u.trial) ORDER BY trial IS NULL, trial",
+            "  GROUP BY u.trial) t) ORDER BY trial IS NULL, trial",
             -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }
+    sqlite3_bind_int(q, 1, verdicts > 0);
+    sqlite3_bind_int(q, 2, unknown > 0);
     if (!json) {
-        fprintf(out, "%-24s %11s %8s %12s %12s %12s %12s %12s\n", "trial", "submissions", "requests", "input", "output",
+        fprintf(out, "%-24s %11s %8s %12s %12s %12s %12s %12s", "trial", "submissions", "requests", "input", "output",
                 "cacheRead", "cacheWrite", "cost");
+        fprintf(out, verdicts ? (unknown ? " %8s %8s %8s\n" : " %8s %8s\n") : "\n", "passed", "failed", "unknown");
     }
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {
         if (json) {
-            fprintf(out, "%s\n", (const char *)sqlite3_column_text(q, 8));
+            fprintf(out, "%s\n", (const char *)sqlite3_column_text(q, 11));
         } else {
-            fprintf(out, "%-24s %11lld %8lld %12lld %12lld %12lld %12lld %12.6f\n",
+            fprintf(out, "%-24s %11lld %8lld %12lld %12lld %12lld %12lld %12.6f",
                     sqlite3_column_text(q, 0) ? (const char *)sqlite3_column_text(q, 0) : "(none)",
                     (long long)sqlite3_column_int64(q, 1), (long long)sqlite3_column_int64(q, 2),
                     (long long)sqlite3_column_int64(q, 3), (long long)sqlite3_column_int64(q, 4),
                     (long long)sqlite3_column_int64(q, 5), (long long)sqlite3_column_int64(q, 6), sqlite3_column_double(q, 7));
+            fprintf(out, verdicts ? (unknown ? " %8lld %8lld %8lld\n" : " %8lld %8lld\n") : "\n",
+                    (long long)sqlite3_column_int64(q, 8), (long long)sqlite3_column_int64(q, 9),
+                    (long long)sqlite3_column_int64(q, 10));
         }
     }
     sqlite3_finalize(q);
@@ -3902,7 +4038,11 @@ int pic_session_log(pic_store *s, const char *session, FILE *out) {
             "  coalesce((SELECT group_concat(CASE WHEN i.data IS NULL THEN '" PIC_IMAGE_REMOVED "'"
             "    ELSE '[image ' || i.width || 'x' || i.height || ']' END, ' ') FROM (SELECT i.data, i.width, i.height"
             "    FROM pic_attachment r JOIN pic_image i ON i.hash = r.image WHERE r.entry_seq = e.seq ORDER BY r.ordinal) i), ''),"
-            "  b.entry_seq IS NOT NULL"
+            "  b.entry_seq IS NOT NULL,"
+            "  (SELECT CASE WHEN v.outcome = 'pass' THEN 'passed' WHEN v.outcome = 'fail' THEN 'failed'"
+            "    || coalesce(', exit ' || v.exit_code, coalesce(', ' || v.error, ''))"
+            "    ELSE 'unknown, interrupted; not run again' END"
+            "   FROM pic_verdict v WHERE v.submission_id = u.id AND v.state != 'started' AND u.status = 'answered')"
             " FROM pic_entry e JOIN p ON p.seq = e.seq JOIN pic_submission u ON u.id = e.submission_id"
             " LEFT JOIN pic_bash b ON b.entry_seq = e.seq ORDER BY e.seq",
             -1, &q, NULL) != SQLITE_OK) {
@@ -3926,7 +4066,7 @@ int pic_session_log(pic_store *s, const char *session, FILE *out) {
             fprintf(out, "[%lld] pic (%s): %s\n", (long long)sqlite3_column_int64(q, 0),
                     (const char *)sqlite3_column_text(q, 3), text);
         }
-        /* How the request ended, after its last entry, unless it was answered. */
+        /* How the request ended, after its last entry: unless it was answered, or its verdict. */
         if (sqlite3_column_int(q, 6)) {
             const char *status = (const char *)sqlite3_column_text(q, 4), *error = (const char *)sqlite3_column_text(q, 5);
             if (strcmp(status, "admitted") == 0) {
@@ -3936,6 +4076,8 @@ int pic_session_log(pic_store *s, const char *session, FILE *out) {
                         error);
             } else if (strcmp(status, "stopped") == 0) {
                 fprintf(out, "       (request stopped: %s; it can be continued)\n", error);
+            } else if (sqlite3_column_text(q, 9)) {
+                fprintf(out, "       (verify: %s)\n", (const char *)sqlite3_column_text(q, 9));
             }
         }
     }

@@ -11,7 +11,7 @@
 #include "model.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "18"
+#define PIC_SCHEMA_VERSION "19"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -35,6 +35,9 @@ typedef struct pic_store {
     int no_retry, abort_retry;
     void (*cancelled)(struct pic_store *s); /* after pic_run journals a cancel (Ctrl-C or abort) */
     struct pic_hooks *hooks; /* the configured command hooks (hooks.h), or NULL */
+    /* The workspace's verify command (docs/design/verdict.md), run once for
+     * each request about to end answered; NULL: none, and no verdict. */
+    const char *verify;
     /* Kept on each request this process admits: its benchmark arm (NULL:
      * none) and its cap on provider requests (0: none). */
     const char *trial;

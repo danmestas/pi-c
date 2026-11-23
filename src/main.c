@@ -32,6 +32,7 @@
 #include "oauth.h"
 #include "catalog.h"
 #include "userdb.h"
+#include "verify.h"
 #include "pic.h"
 #include "procs.h"
 #include "provider_http.h"
@@ -72,6 +73,7 @@ static void (*ask_admitted)(void *ctx);
 static void *ask_admitted_ctx;
 /* The command hooks (hooks.h), loaded once the workspace and journal are known. */
 static pic_hooks *hooks;
+static char *verify_command; /* the trusted workspace's verify command (verify.h), or NULL */
 /* PIC_HOOK_OWNER, taken from the environment so tools and hooks never see it. */
 static char main_hook_owner[96];
 
@@ -96,6 +98,7 @@ static int valid_session_id(const char *id);
 static int open_store(pic_store *s, const char *db) {
     int rc = pic_open(s, db);
     s->hooks = hooks;
+    s->verify = verify_command;
     s->trial = bench.trial;
     s->max_requests = bench.max_requests;
     s->policy = &pic_compact_policy;
@@ -3416,6 +3419,7 @@ int main(int argc, char **argv) {
         return pic_hooks_list(workspace, stdout) == 0 ? 0 : 1;
     }
     hooks = pic_hooks_load(workspace, main_hook_owner[0] ? main_hook_owner : NULL, stderr);
+    verify_command = pic_verify_load(workspace, stderr);
     if (i < argc && strcmp(argv[i], "hooks") == 0 && argc - i == 3 && strcmp(argv[i + 1], "end") == 0 && !hooks) {
         return 0; /* nothing configured: nothing to end */
     }
@@ -3439,6 +3443,7 @@ int main(int argc, char **argv) {
         h.ncommands = sizeof rpc_commands / sizeof rpc_commands[0];
         rc = pic_rpc_main(&h, model, rpc_session);
         pic_hooks_free(hooks);
+        free(verify_command);
         return rc;
     }
     if (i >= argc || (strcmp(argv[i], "tui") == 0 && argc - i <= 3)) {
@@ -3901,5 +3906,6 @@ int main(int argc, char **argv) {
     }
     pic_close(&s);
     pic_hooks_free(hooks);
+    free(verify_command);
     return rc == 0 ? 0 : 1;
 }
