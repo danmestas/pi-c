@@ -76,6 +76,8 @@ expect continuing
 expect wait for me
 send /resume\r
 expect Resume a conversation
+expect   1  wait for me
+expect   2  main
 send \e[B
 wait 200
 send \r
