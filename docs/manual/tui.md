@@ -14,6 +14,12 @@ as an aborted one does in Pi), and a new message drops it too. A request always 
 model and thinking level it was admitted with, whoever runs it (`pic run [--session ID]` from a
 shell does the same).
 
+A conversation another pic is running (a second terminal, an editor, a phone) can be opened here
+too: `/resume` marks it `● running in another pic`. Its request shows as it runs, the reply as it
+streams, and the status line says `Running in another pic… (type to steer, esc to stop)`: a line
+you type steers it and Esc stops it, through [the inbox](remote-control.md). If that pic dies before
+the request ends, this one says so, and Enter resumes the request here.
+
 The command menu shows five rows at a time, scrolling with the selection, and `(selected/total)`
 under them when more commands match, as Pi's does. `/resume` lists conversations most recent first
 with a fork under the conversation it came from (`├─` and `└─` branches, as in Pi's session

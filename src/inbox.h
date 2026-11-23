@@ -4,7 +4,7 @@
  * conversation's bell; the process running a request in that conversation
  * delivers it through the command table (commands.c), in one transaction
  * with what it made. Delivered once, or settled as refused or expired;
- * never twice. Stage 1: steer, follow_up and abort, same workspace. */
+ * never twice. prompt, steer, follow_up and abort, same workspace. */
 #ifndef PIC_INBOX_H
 #define PIC_INBOX_H
 
@@ -19,11 +19,13 @@
 #define PIC_INBOX_PENDING_ROWS 100           /* per conversation */
 #define PIC_INBOX_PENDING_BYTES (64LL << 20) /* per conversation */
 #define PIC_INBOX_KEEP_MS (7LL * 86400000LL) /* a settled row's command and response */
+/* Pi's answer to a prompt that does not say how to join the running request */
+#define PIC_INBOX_BUSY "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
 
 typedef struct {
     const char *session; /* the conversation's id, resolved by the caller */
     const char *key;     /* the idempotency key; NULL: a random one */
-    const char *line;    /* one Pi RPC command line: steer, follow_up or abort */
+    const char *line;    /* one Pi RPC command line: prompt, steer, follow_up or abort */
     const char *sender;  /* "cli", "attach" */
     long expires_s;      /* 0: the default for its type */
 } pic_inbox_msg;

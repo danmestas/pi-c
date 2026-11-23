@@ -423,6 +423,14 @@ static int jget_has(app *a, const char *doc, const char *path) {
     return s != NULL;
 }
 
+/* Whether DOC's PATH is the string WANT. */
+static int jget_is(app *a, const char *doc, const char *path, const char *want) {
+    char *s = jget(a, doc, path);
+    int is = s && strcmp(s, want) == 0;
+    free(s);
+    return is;
+}
+
 static long long jnum(app *a, const char *doc, const char *path) {
     char *s = jget(a, doc, path);
     long long v = s ? strtoll(s, NULL, 10) : 0;
@@ -784,6 +792,9 @@ static void draw(app *a) {
                            a->interrupted ? "Stopping\xe2\x80\xa6" : a->retry_n > 0 ? retry : a->status[0] ? a->status : "Working\xe2\x80\xa6 (esc to interrupt)");
             bst = bbuf;
             bsgr = a->retry_n > 0 || a->status[0] ? YELLOW : DIM;
+        } else if (a->ext_running) { /* a request another pic runs: what typing and Esc do to it */
+            (void)snprintf(bbuf, sizeof bbuf, "%s Running in another pic\xe2\x80\xa6 (type to steer, esc to stop)", frames[a->spin % 10]);
+            bst = bbuf;
         } else if (a->status[0]) {
             bst = a->status;
             bsgr = YELLOW;
@@ -2607,8 +2618,9 @@ static void open_picker(app *a) {
                 parents = pp;
             }
             if (id && ids && rows && pp) {
-                (void)snprintf(row, sizeof row, "%s  %-16s %lld requests  %s", id, name ? name : "-",
-                               jnum(a, line, "$.requests"), first ? first : "");
+                (void)snprintf(row, sizeof row, "%s  %-16s %lld requests%s  %s", id, name ? name : "-",
+                               jnum(a, line, "$.requests"), jnum(a, line, "$.live") == 1 ? "  \xe2\x97\x8f running in another pic" : "",
+                               first ? first : "");
                 for (char *c = row; *c; c++) {
                     *c = *c == '\n' ? ' ' : *c;
                 }
@@ -2659,7 +2671,8 @@ static void resume(app *a, const char *id) {
             if (lid && strcmp(lid, id) == 0 && name) {
                 (void)snprintf(a->name, sizeof a->name, "%s", name);
             }
-            if (lid && strcmp(lid, id) == 0 && pending && !a->working) {
+            if (lid && strcmp(lid, id) == 0 && pending && !a->working && jnum(a, line, "$.live") != 1) {
+                /* not one another pic is running now: the follower shows that one running */
                 (void)snprintf(a->unfinished, sizeof a->unfinished, "%s", pending);
                 (void)snprintf(a->unfinished_model, sizeof a->unfinished_model, "%s", model ? model : "");
             }
@@ -4773,9 +4786,37 @@ static void fw_event(app *a, const char *ev) {
         return;
     }
     if (strcmp(type, "agent_start") == 0) { /* not this interface's: its model and window stay */
+        char *req = jget(a, ev, "$.request");
+        if (req && strcmp(req, a->unfinished) == 0) { /* another pic took the interrupted request up */
+            a->unfinished[0] = '\0';
+        }
+        free(req);
         a->ext_running = 1;
         a->finishing = 0;
         notice(a, DIM, "A request from elsewhere is running here: type to steer it, Esc stops it.");
+    } else if (strcmp(type, "agent_end") == 0 && jget_is(a, ev, "$.status", "interrupted")) {
+        /* the pic running it is gone: what it streamed is not in the conversation; it can be resumed */
+        char *req = jget(a, ev, "$.request"), *model = jget(a, ev, "$.model");
+        a->ext_running = 0;
+        blocks_flush(a, 1);
+        if (a->stream.len || a->stream_off > 0) {
+            notice(a, YELLOW, "(the reply above was cut off)");
+        }
+        text_clear(&a->stream);
+        text_clear(&a->thinking);
+        a->stream_off = 0;
+        a->stream_fence = 0;
+        if (req && !a->working) {
+            (void)snprintf(a->unfinished, sizeof a->unfinished, "%s", req);
+            (void)snprintf(a->unfinished_model, sizeof a->unfinished_model, "%s", model ? model : "");
+            notice(a, YELLOW, "the pic running that request stopped: Enter to resume it here, Esc to drop it");
+        }
+        for (int i = 0; i < 8; i++) {
+            free(a->ext_sent[i]);
+            a->ext_sent[i] = NULL;
+        }
+        free(req);
+        free(model);
     } else {
         on_event(a, ev);
         if (strcmp(type, "agent_end") == 0) {
@@ -8128,7 +8169,7 @@ int pic_tui_main(const pic_tui_options *o) {
         if ((a.refreshing || a.keychk_on) && timeout < 0) {
             timeout = 250; /* notice the refresh ending */
         }
-        if (a.working) {
+        if (a.working || a.ext_running) {
             timeout = 80; /* the spinner */
         }
         if (a.bash.running) {

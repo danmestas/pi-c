@@ -105,8 +105,8 @@ static int inbox_random_key(char *out, size_t cap) {
     return 0;
 }
 
-/* The command's type when the inbox takes it (steer and follow_up with a
- * string message, abort), else NULL with s->err. */
+/* The command's type when the inbox takes it (prompt, steer and follow_up
+ * with a string message, abort), else NULL with s->err. */
 static const char *inbox_type(pic_store *s, const char *line) {
     sqlite3_stmt *q = NULL;
     const char *type = NULL;
@@ -122,8 +122,8 @@ static const char *inbox_type(pic_store *s, const char *line) {
         const char *t = (const char *)sqlite3_column_text(q, 1), *m = (const char *)sqlite3_column_text(q, 2);
         if (!sqlite3_column_int(q, 0)) {
             (void)inbox_fail(s, 0, "the command is not a JSON object");
-        } else if (t && (strcmp(t, "steer") == 0 || strcmp(t, "follow_up") == 0)) {
-            type = strcmp(t, "steer") == 0 ? "steer" : "follow_up";
+        } else if (t && (strcmp(t, "steer") == 0 || strcmp(t, "follow_up") == 0 || strcmp(t, "prompt") == 0)) {
+            type = strcmp(t, "steer") == 0 ? "steer" : strcmp(t, "prompt") == 0 ? "prompt" : "follow_up";
             if (!m || strcmp(m, "text") != 0) {
                 type = NULL;
                 (void)inbox_fail(s, 0, "message must be a string");
@@ -131,7 +131,7 @@ static const char *inbox_type(pic_store *s, const char *line) {
         } else if (t && strcmp(t, "abort") == 0) {
             type = "abort";
         } else {
-            (void)snprintf(s->err, sizeof s->err, "the inbox takes steer, follow_up and abort, not %.60s", t ? t : "(no type)");
+            (void)snprintf(s->err, sizeof s->err, "the inbox takes prompt, steer, follow_up and abort, not %.60s", t ? t : "(no type)");
         }
     }
     sqlite3_finalize(q);
@@ -154,10 +154,27 @@ static int inbox_int(pic_store *s, const char *sql, const char *text, long long 
     return rc == SQLITE_ROW || rc == SQLITE_DONE ? 0 : inbox_sql_fail(s);
 }
 
+/* SQL's one text value for TEXT bound as ?1, into OUT ("" for NULL). 0 or -1. */
+static int inbox_text(pic_store *s, const char *sql, const char *text, char *out, size_t cap) {
+    sqlite3_stmt *q = NULL;
+    int rc;
+    out[0] = '\0';
+    if (sqlite3_prepare_v2(s->db, sql, -1, &q, NULL) != SQLITE_OK) {
+        return inbox_sql_fail(s);
+    }
+    sqlite3_bind_text(q, 1, text, -1, SQLITE_STATIC);
+    rc = sqlite3_step(q);
+    if (rc == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+        (void)snprintf(out, cap, "%s", (const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    return rc == SQLITE_ROW || rc == SQLITE_DONE ? 0 : inbox_sql_fail(s);
+}
+
 int pic_inbox_accept(pic_store *s, const pic_inbox_msg *m, char *key, size_t key_cap, char *state, size_t state_cap) {
     sqlite3_stmt *q = NULL;
-    const char *type;
-    char hash[65], path[4096];
+    const char *type, *refusal = NULL;
+    char hash[65], path[4096], behavior[16] = "";
     long long expires_s = m->expires_s, exists = 0, rows = 0, bytes = 0, target = 0, now = inbox_now_ms();
     int rc;
     s->err[0] = '\0';
@@ -170,8 +187,15 @@ int pic_inbox_accept(pic_store *s, const pic_inbox_msg *m, char *key, size_t key
     if (expires_s < 0 || expires_s > PIC_INBOX_MAX_SECONDS) {
         return inbox_fail(s, 1, "--expires is 1 to 604800 seconds");
     }
-    if (expires_s == 0) {
-        expires_s = strcmp(type, "follow_up") == 0 ? PIC_INBOX_FOLLOW_UP_SECONDS : PIC_INBOX_STEER_SECONDS;
+    if (strcmp(type, "prompt") == 0 && inbox_text(s, "SELECT CASE json_extract(?1, '$.streamingBehavior') WHEN 'steer' THEN 'steer'"
+                                                     " WHEN 'followUp' THEN 'follow_up' ELSE '' END",
+                                                     m->line, behavior, sizeof behavior) != 0) {
+        return -1;
+    }
+    if (expires_s == 0) { /* a prompt is a follow-up unless it says it steers */
+        expires_s = strcmp(type, "follow_up") == 0 || (strcmp(type, "prompt") == 0 && strcmp(behavior, "steer") != 0)
+                        ? PIC_INBOX_FOLLOW_UP_SECONDS
+                        : PIC_INBOX_STEER_SECONDS;
     }
     if (m->key) {
         if (!*m->key || strlen(m->key) >= key_cap || strlen(m->key) > 200) {
@@ -208,7 +232,7 @@ int pic_inbox_accept(pic_store *s, const pic_inbox_msg *m, char *key, size_t key
         inbox_int(s, "SELECT count(*) FROM pic_inbox WHERE session_id = ? AND state = 'pending'", m->session, &rows) != 0 ||
         inbox_int(s, "SELECT coalesce(sum(length(CAST(command AS BLOB))), 0) FROM pic_inbox WHERE session_id = ? AND state = 'pending'",
                   m->session, &bytes) != 0 ||
-        (strcmp(type, "abort") == 0 &&
+        ((strcmp(type, "abort") == 0 || strcmp(type, "prompt") == 0) &&
          inbox_int(s, "SELECT coalesce(max(id), 0) FROM pic_submission WHERE session_id = ? AND status = 'admitted'", m->session,
                    &target) != 0)) {
         pic_rollback(s);
@@ -224,14 +248,23 @@ int pic_inbox_accept(pic_store *s, const pic_inbox_msg *m, char *key, size_t key
         }
         return 1;
     }
-    /* An abort sent while nothing runs can never run: settled at once. */
+    /* Refused at once, as Pi refuses them: an abort sent while nothing runs can never run, and a
+     * prompt that does not say how to join a running request is not queued behind it. */
+    if (strcmp(type, "abort") == 0 && target == 0) {
+        refusal = "nothing to abort: no request is running";
+    } else if (strcmp(type, "prompt") == 0 && target != 0 && !behavior[0]) {
+        refusal = PIC_INBOX_BUSY;
+    }
+    if (strcmp(type, "abort") != 0) {
+        target = 0; /* only an abort names its request */
+    }
     if (sqlite3_prepare_v2(s->db,
                            "INSERT INTO pic_inbox(msg_key, command_hash, session_id, sender, command, hops, target, created_ms,"
                            " expires_ms, state, response, settled_ms) VALUES (?1, ?2, ?3, ?4, ?5, 0, nullif(?6, 0), ?7, ?8,"
-                           " iif(?9, 'refused', 'pending'), CASE WHEN ?9 THEN json_patch('{}', json_object('id', CASE WHEN"
-                           " json_type(?5, '$.id') IS NOT NULL THEN json_extract(?5, '$.id') END, 'type', 'response', 'command',"
-                           " 'abort', 'success', json('false'), 'error', 'nothing to abort: no request is running')) END,"
-                           " CASE WHEN ?9 THEN ?7 END)",
+                           " iif(?9 IS NOT NULL, 'refused', 'pending'), CASE WHEN ?9 IS NOT NULL THEN json_patch('{}',"
+                           " json_object('id', CASE WHEN json_type(?5, '$.id') IS NOT NULL THEN json_extract(?5, '$.id') END,"
+                           " 'type', 'response', 'command', ?10, 'success', json('false'), 'error', ?9)) END,"
+                           " CASE WHEN ?9 IS NOT NULL THEN ?7 END)",
                            -1, &q, NULL) != SQLITE_OK) {
         rc = inbox_sql_fail(s);
         pic_rollback(s);
@@ -245,7 +278,10 @@ int pic_inbox_accept(pic_store *s, const pic_inbox_msg *m, char *key, size_t key
     sqlite3_bind_int64(q, 6, target);
     sqlite3_bind_int64(q, 7, now);
     sqlite3_bind_int64(q, 8, now + expires_s * 1000);
-    sqlite3_bind_int(q, 9, strcmp(type, "abort") == 0 && target == 0);
+    if (refusal) {
+        sqlite3_bind_text(q, 9, refusal, -1, SQLITE_STATIC);
+    }
+    sqlite3_bind_text(q, 10, type, -1, SQLITE_STATIC);
     rc = sqlite3_step(q);
     sqlite3_finalize(q);
     if (rc != SQLITE_DONE) {
@@ -259,7 +295,7 @@ int pic_inbox_accept(pic_store *s, const pic_inbox_msg *m, char *key, size_t key
         return -1;
     }
     pic_fault("inbox_accept");
-    (void)snprintf(state, state_cap, "%s", strcmp(type, "abort") == 0 && target == 0 ? "refused" : "pending");
+    (void)snprintf(state, state_cap, "%s", refusal ? "refused" : "pending");
     inbox_bell(s, m->session, 1, path, sizeof path);
     return 0;
 }
@@ -581,8 +617,8 @@ static int inbox_deliver_one(pic_store *s, const char *session) {
             response = inbox_response(s, line, type, "nothing to abort: the request it was sent for is not running");
         }
     } else {
-        /* A steer or follow-up joins the running request, or the answered
-         * one this process just finished (its queue becomes the next). */
+        /* A steer, follow-up or prompt joins the running request, or the
+         * answered one this process just finished (its queue becomes the next). */
         sqlite3_stmt *a = NULL;
         if (!running && sqlite3_prepare_v2(s->db,
                                            "SELECT count(*) FROM pic_submission WHERE id = ?1 AND status = 'answered'"
@@ -602,7 +638,25 @@ static int inbox_deliver_one(pic_store *s, const char *session) {
         }
         pic_commands_sink(inbox_take, &response);
         inbox_hold(s, &held);
-        pic_commands_line(line);
+        if (strcmp(type, "prompt") == 0) { /* Pi's queued prompt: a steer when it says so, else a follow-up */
+            char kind[16], *message = NULL;
+            sqlite3_stmt *p = NULL;
+            if (inbox_text(s, "SELECT iif(json_extract(?1, '$.streamingBehavior') = 'steer', 'steer', 'follow_up')", line, kind,
+                           sizeof kind) == 0 &&
+                sqlite3_prepare_v2(s->db, "SELECT json_extract(?1, '$.message')", -1, &p, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(p, 1, line, -1, SQLITE_STATIC);
+                if (sqlite3_step(p) == SQLITE_ROW && sqlite3_column_text(p, 0)) {
+                    message = strdup((const char *)sqlite3_column_text(p, 0));
+                }
+            }
+            sqlite3_finalize(p);
+            if (message) {
+                (void)pic_commands_enqueue(line, "prompt", kind, message);
+            }
+            free(message);
+        } else {
+            pic_commands_line(line);
+        }
         pic_commands_sink(NULL, NULL);
         if (inbox_int(s, "SELECT coalesce(max(id), 0) FROM pic_queued WHERE ?1 IS NOT NULL", session, &after) != 0) {
             goto out;

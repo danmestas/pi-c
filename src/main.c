@@ -1598,7 +1598,7 @@ static char *expand_template(void *workspace, const char *text) {
 
 /* pic_run, reading --commands from stdin meanwhile when asked to. */
 /* pic send [--session ID] [--key K] [--expires SECS] [--wait] COMMAND-JSON
- * | steer|follow_up|abort [TEXT...]: one message into the conversation's
+ * | prompt|steer|follow_up|abort [TEXT...]: one message into the conversation's
  * inbox, through the narrow open; delivered by the pic running it. */
 static int send_message_command(const char *db, int argc, char **argv) {
     const char *session = "latest", *key = NULL, *type = NULL;
@@ -1633,8 +1633,9 @@ static int send_message_command(const char *db, int argc, char **argv) {
     }
     if (argv[k][0] != '{') {
         type = argv[k];
-        if (strcmp(type, "steer") != 0 && strcmp(type, "follow_up") != 0 && strcmp(type, "abort") != 0) {
-            fprintf(stderr, "pic: send takes steer, follow_up or abort (or one RPC command as JSON), not %s\n", type);
+        if (strcmp(type, "prompt") != 0 && strcmp(type, "steer") != 0 && strcmp(type, "follow_up") != 0 &&
+            strcmp(type, "abort") != 0) {
+            fprintf(stderr, "pic: send takes prompt, steer, follow_up or abort (or one RPC command as JSON), not %s\n", type);
             return 2;
         }
         for (int j = k + 1; j < argc; j++) {
@@ -1646,7 +1647,7 @@ static int send_message_command(const char *db, int argc, char **argv) {
             (void)snprintf(text + n, sizeof text - n, "%s%s", n ? " " : "", argv[j]);
         }
         if ((strcmp(type, "abort") == 0) != !text[0]) {
-            fputs(strcmp(type, "abort") == 0 ? "pic: abort takes no text\n" : "pic: a steer or follow-up needs its text\n", stderr);
+            fputs(strcmp(type, "abort") == 0 ? "pic: abort takes no text\n" : "pic: a prompt, steer or follow-up needs its text\n", stderr);
             return 2;
         }
     } else if (k + 1 != argc) {

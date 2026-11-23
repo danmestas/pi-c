@@ -1,6 +1,6 @@
 # Grapevine: talking to a running pic
 
-Status: accepted; stage 1 landed (with `pic attach`'s read side of stage 2; see [the inbox](../dev/inbox.md))
+Status: accepted; stages 1 to 3 landed (see [the inbox](../dev/inbox.md))
 
 Grapevine lets one process reach a conversation that another pic process is working: send it a
 command, read what it has done, and get an answer back. It follows [keel](keel.md) and comes before
@@ -127,6 +127,9 @@ and bound to that process's stdout, so it is not the entry point.) Grapevine add
 vocabulary; a client that speaks Pi's RPC mode already speaks it.
 
 The inbox takes `steer`, `follow_up` and `abort` in the first landing, and `prompt` from stage 3.
+A prompt follows Pi's rules for one sent while the agent is busy: `streamingBehavior` `steer` or
+`followUp` makes it that, and without one it is refused while a request runs. Sent to an idle
+conversation it waits, and the next request run there takes it as a follow-up.
 Queries (`get_state`, `get_messages`, `get_entries`, `get_tree`, `get_session_stats`,
 `get_last_assistant_text`) need no inbox: `pic attach` answers them itself from the journal. Every
 other command is answered by `pic attach` with an error naming the command as not available on an
@@ -335,6 +338,11 @@ Each stage is one landing with its manual topic, reference rows and changelog li
    runs a request; nothing is started to deliver them. Tests: the terminal's scripted tests attach
    to a run another pic owns, steer it, and see streamed text and the reply; killing the owner
    leaves the terminal showing the recovered state.
+   As built, the terminal keeps its own requests in `pic --json` children and runs `pic attach
+   --from end` whenever none of its own runs, so a request from elsewhere shows and a line typed
+   steers it; `/resume` marks a conversation whose lease another pic holds (`live` in `pic
+   sessions --json`). `pic attach` reports a request whose owner died as `agent_end` with status
+   `interrupted`, and the terminal offers to resume it.
 4. **Peers and waking.** The send tool (replay-safe, key from its effect), the peer frame, hops,
    `origin` for hooks, other workspaces through `picu_workspace`, and the wake component with
    `grapevine.wake` and `grapevine.maxWakes`. Tests: two scripted conversations, one sends to the

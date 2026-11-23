@@ -4030,13 +4030,16 @@ int pic_sessions_json(pic_store *s, FILE *out) {
             "   'cacheWrite', coalesce(sum(json_extract(g.usage,'$.pic_cost.cacheWrite')), 0),"
             "   'total', coalesce(sum(json_extract(g.usage,'$.pic_cost.total')), 0))"
             "   FROM pic_generation g JOIN pic_submission u ON u.id = g.submission_id"
-            "   WHERE u.session_id = s.id AND g.state = 'done' AND json_valid(g.usage))))"
+            "   WHERE u.session_id = s.id AND g.state = 'done' AND json_valid(g.usage)))), s.id"
             " FROM pic_session s ORDER BY s.updated_ms DESC, s.rowid DESC",
             -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }
     while (sqlite3_step(q) == SQLITE_ROW) {
-        fprintf(out, "%s\n", (const char *)sqlite3_column_text(q, 0));
+        /* live: another pic process holds it now (running its request, as pic sessions says) */
+        const char *row = (const char *)sqlite3_column_text(q, 0);
+        long pid = pic_lease_holder(s, (const char *)sqlite3_column_text(q, 1));
+        fprintf(out, "%.*s,\"live\":%s}\n", (int)strlen(row) - 1, row, pid != 0 && pid != (long)getpid() ? "true" : "false");
     }
     sqlite3_finalize(q);
     return 0;

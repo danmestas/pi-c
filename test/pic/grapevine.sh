@@ -93,6 +93,9 @@ finish() { # wait for pic; its status in rc
     pid=
 }
 count() { grep -cF -- "$2" "$1" || true; }
+# The bytes of text.sse up to its first text delta ("Hello"): served, then held, a reply that
+# streams and never ends.
+cut=$(awk '/text_delta/ { print total + length($0) + 2; exit } { total += length($0) + 1 }' "$S/text.sse")
 
 # A steer from another process reaches the running request once, after the
 # tool result; the same key and command again is the same row; the same key
@@ -194,8 +197,8 @@ while read -r line; do
 done < "$T/many"
 if pic send --session "$SID" steer 'one more' 2> "$T/full"; then fail "full: accepted the 101st"; fi
 grep -qF 'is full' "$T/full" || fail "full: $(cat "$T/full")"
-if pic send --session "$SID" '{"type":"prompt","message":"x"}' 2> "$T/kind"; then fail "kind: a prompt was accepted"; fi
-grep -qF 'the inbox takes steer, follow_up and abort, not prompt' "$T/kind" || fail "kind: $(cat "$T/kind")"
+if pic send --session "$SID" '{"type":"get_state"}' 2> "$T/kind"; then fail "kind: get_state was accepted"; fi
+grep -qF 'the inbox takes prompt, steer, follow_up and abort, not get_state' "$T/kind" || fail "kind: $(cat "$T/kind")"
 cp "$DB" "$T/old.sqlite"
 "$SQLITE3" "$T/old.sqlite" "UPDATE pic_meta SET value = '99' WHERE key = 'schema_version'"
 before=$("$SQLITE3" "$T/old.sqlite" "SELECT count(*) FROM pic_inbox")
@@ -204,6 +207,42 @@ grep -qF 'not at schema' "$T/schema" || fail "schema: $(cat "$T/schema")"
 [ "$("$SQLITE3" "$T/old.sqlite" "SELECT count(*) || value FROM pic_inbox, pic_meta WHERE key = 'schema_version'")" = "${before}99" ] ||
     fail "schema: the journal was changed"
 printf 'PASS: a full inbox, another schema and an unsupported command are refused\n'
+
+# A prompt through the inbox follows Pi's rules while a request runs: without streamingBehavior it
+# is refused at once, with "steer" it is a steer. Sent while nothing runs, it waits, and the next
+# request run there takes it as a follow-up: it runs after that request, once.
+serve "sse:$S/bash_hold.sse" "sse:$S/text.sse"
+hold
+[ "$(pic send --key p1 prompt 'no behavior')" = "refused p1" ] || fail "prompt: accepted while running with no behavior"
+q "SELECT response FROM pic_inbox WHERE msg_key = 'p1'" | grep -qF '"command":"prompt","success":false,"error":"Agent is already processing.' ||
+    fail "prompt: refusal $(q "SELECT response FROM pic_inbox WHERE msg_key = 'p1'")"
+pic send --key p2 '{"type":"prompt","message":"as a steer","streamingBehavior":"steer"}' > /dev/null || fail "prompt: steer send"
+until_sql "SELECT state FROM pic_inbox WHERE msg_key = 'p2'" delivered
+q "SELECT response FROM pic_inbox WHERE msg_key = 'p2'" | grep -qF '"command":"prompt","success":true' ||
+    fail "prompt: steer response $(q "SELECT response FROM pic_inbox WHERE msg_key = 'p2'")"
+touch "$WS/release"
+finish
+[ "$rc" = 0 ] || fail "prompt: exit $rc: $(cat "$T/err$n")"
+[ "$(count "$LOG/2.req" '{"role":"user","content":"as a steer"}')" = 1 ] || fail "prompt: steer not in request 2"
+[ "$(pic send --key p3 prompt 'while idle')" = "pending p3" ] || fail "prompt: idle send"
+[ "$(q "SELECT expires_ms - created_ms FROM pic_inbox WHERE msg_key = 'p3'")" = 86400000 ] || fail "prompt: idle expiry"
+pic --model fake/m ask --session "$SID" 'next' > /dev/null 2> "$T/next" || fail "prompt: next request: $(cat "$T/next")"
+[ "$(q "SELECT state FROM pic_inbox WHERE msg_key = 'p3'")" = delivered ] || fail "prompt: idle not delivered"
+[ "$(count "$LOG/4.req" '{"role":"user","content":"while idle"}')" = 1 ] || fail "prompt: idle prompt not run after: $(ls "$LOG")"
+[ "$(count "$LOG/3.req" 'while idle')" = 0 ] || fail "prompt: idle prompt ran inside the next request"
+[ "$(q "SELECT count(*) FROM pic_entry WHERE kind = 'user' AND body = 'while idle'")" = 1 ] || fail "prompt: idle entries"
+[ ! -e "$LOG/5.req" ] || fail "prompt: an extra request"
+pic check > /dev/null || fail "prompt: integrity"
+# pic --mode rpc delivers what waits when it next runs a request, as any pic does.
+[ "$(pic send --key p4 prompt 'for rpc')" = "pending p4" ] || fail "prompt: rpc send"
+printf '{"type":"prompt","message":"rpc asks"}\n' | pic --model fake/m --mode rpc --session "$SID" > "$T/rpc" 2> "$T/rpc.err" &
+rpid=$!
+until_sql "SELECT count(*) FROM pic_entry WHERE kind = 'user' AND body = 'for rpc'" 1
+until_sql "SELECT count(*) FROM pic_submission WHERE status = 'admitted'" 0
+kill "$rpid" 2>/dev/null || :
+wait "$rpid" 2>/dev/null || :
+[ "$(q "SELECT state FROM pic_inbox WHERE msg_key = 'p4'")" = delivered ] || fail "prompt: rpc did not deliver"
+printf 'PASS: a prompt through the inbox: refused or a steer while a request runs, the next request after it when sent idle (pic --mode rpc too)\n'
 
 # With the watch disabled, the stat fallback still delivers during a tool call.
 serve "sse:$S/bash_hold.sse" "sse:$S/text.sse"
@@ -386,8 +425,11 @@ apids=
 grep -qF '(abort delivered)' "$T/ab" || fail "idle -i abort: $(cat "$T/ab")"
 [ "$(q "SELECT status || ' ' || error FROM pic_submission ORDER BY id DESC LIMIT 1")" = "failed cancelled" ] || fail "idle -i abort: status"
 touch "$WS/release"
+printf '{"type":"prompt","message":"third"}\n' | pic --model fake/m attach -i --format text > "$T/jp" 2> "$T/jp.err" || fail "idle -i prompt: $(cat "$T/jp.err")"
+grep -qF '(starting a request)' "$T/jp" && grep -qF 'you: third' "$T/jp" && grep -qF '(done)' "$T/jp" || fail "idle -i prompt: $(cat "$T/jp")"
+[ "$(q "SELECT count(*) FROM pic_inbox WHERE json_extract(command, '\$.message') = 'third'")" = 0 ] || fail "idle -i prompt: went to the inbox"
 pic check > /dev/null || fail "idle -i: integrity"
-printf 'PASS: pic attach -i starts a request on an idle conversation, shows it, and /abort cancels it\n'
+printf 'PASS: pic attach -i starts a request on an idle conversation (from a line or Pi'"'"'s prompt), shows it, and /abort cancels it\n'
 
 # A request attach -i started that fails (here: no such model) is reported,
 # and what was sent to it meanwhile is not left waiting: attach exits.
@@ -407,6 +449,69 @@ grep -qF '(the request did not finish' "$T/fail" || fail "failed start: no error
 [ "$(q "SELECT count(*) FROM pic_inbox WHERE state = 'pending' AND sender = 'attach'")" = 0 ] ||
     fail "failed start: a message left pending: $(q "SELECT msg_key, command FROM pic_inbox WHERE state = 'pending'")"
 printf 'PASS: a request attach -i started that fails is reported, and nothing is left waiting for it\n'
+
+# A follower that comes in mid-request (--from end) is told a request runs; the reply's text
+# streams to it from the owner's .live file before it is committed; the owner killed mid-reply is
+# reported interrupted, and when pic run takes the request up it is started again and ends.
+serve "sse:$S/bash_hold.sse" "hang:$S/text.sse:$cut" "sse:$S/text.sse"
+hold
+"$PIC" --db "$DB" --workspace "$WS" attach --session "$SID" --from end > "$T/live" 2> "$T/live.err" &
+apids=$!
+await "$T/live" '"type":"agent_start"'
+grep -qF "\"conversation\":\"$SID\"" "$T/live" || fail "live: agent_start: $(cat "$T/live")"
+pic sessions --json | grep -qF '"live":true' || fail "live: pic sessions --json: $(pic sessions --json)"
+touch "$WS/release"
+await "$T/live" '"delta":"Hello"'
+[ "$(sed -n 's/^{"type":"\([a-z_]*\)".*/\1/p' "$T/live" | tr '\n' ' ')" = "agent_start tool_execution_start tool_execution_end message_start message_update " ] ||
+    fail "live: events before the reply is committed: $(cat "$T/live")"
+grep -qF '{"type":"message_start","message":{"role":"assistant","content":[]}}' "$T/live" || fail "live: message_start"
+kill -9 "$pid"
+finish
+await "$T/live" '"status":"interrupted"'
+grep -qF '{"type":"agent_end","messages":[],"request":' "$T/live" || fail "live: interrupted: $(grep agent_end "$T/live")"
+"$PIC" --db "$DB" --workspace "$WS" --model fake/m run --session "$SID" > /dev/null 2> "$T/resume" || fail "live: resume: $(cat "$T/resume")"
+await "$T/live" '"status":"answered"'
+kill "$apids" 2>/dev/null || :
+wait "$apids" 2>/dev/null || :
+apids=
+[ "$(grep -c '^{"type":"agent_start"' "$T/live")" = 2 ] || fail "live: taken up again: $(cat "$T/live")"
+[ ! -s "$T/live.err" ] || fail "live: stderr: $(cat "$T/live.err")"
+pic check > /dev/null || fail "live: integrity"
+printf 'PASS: a follower from the end sees the running request, its streamed text, its owner'"'"'s death and its resumption\n'
+
+# The terminal on a conversation another pic is running: it shows the request running, a line
+# typed steers it, the reply streams in before it is committed, and when the owner is killed the
+# terminal offers to resume the request, which Enter does, here.
+if [ -n "${DRIVE:-}" ]; then
+    serve "sse:$S/bash_hold.sse" "hang:$S/text.sse:$cut" "sse:$S/text.sse"
+    hold
+    rm -f "$T/tui.in"
+    mkfifo "$T/tui.in"
+    "$DRIVE" "$T/tui.tx" 120 40 "$PIC" --db "$DB" --workspace "$WS" --model fake/m --tui-mode regular -c \
+        < "$T/tui.in" > "$T/tui.out" 2>&1 &
+    tp=$!
+    apids=$tp
+    exec 4> "$T/tui.in"
+    say() { printf '%s\n' "$@" >&4; }
+    say 'expect Running in another pic' 'send /resume\r' 'expect running in another pic' 'send \e' 'send steer from the terminal\r'
+    until_sql "SELECT state FROM pic_inbox WHERE json_extract(command, '\$.message') = 'steer from the terminal'" delivered
+    touch "$WS/release"
+    say 'expect Hello'
+    await "$LOG/2.req" 'steer from the terminal'
+    [ "$(q "SELECT count(*) FROM pic_submission")" = 1 ] || fail "tui: the steer started a request of its own"
+    kill -9 "$pid"
+    finish
+    say 'expect Enter to resume it here' 'send \r' 'expect world' 'send \x04\x04'
+    exec 4>&-
+    trc=0
+    wait "$tp" || trc=$?
+    apids=
+    [ "$trc" = 0 ] || fail "tui: driver exit $trc: $(cat "$T/tui.out")"
+    [ "$(q "SELECT status FROM pic_submission")" = answered ] || fail "tui: not resumed: $(q 'SELECT status FROM pic_submission')"
+    [ "$(count "$LOG/3.req" 'steer from the terminal')" = 1 ] || fail "tui: the resumed request lost the steer"
+    pic check > /dev/null || fail "tui: integrity"
+    printf 'PASS: the terminal on a conversation another pic runs shows it running and streaming, steers it, and resumes it when that pic dies\n'
+fi
 
 if [ "$FAULTS" = 0 ]; then
     printf 'SKIP: the inbox fault points (release build)\n'

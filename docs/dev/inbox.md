@@ -1,8 +1,8 @@
 # The inbox
 
-How a message from another process reaches a running conversation: grapevine stage 1 and the read
-side of stage 2 ([the design](../design/grapevine.md)). The user's view is in [remote
-control](../manual/remote-control.md).
+How a message from another process reaches a running conversation, and how another process
+follows it: grapevine stages 1 to 3 ([the design](../design/grapevine.md)). The user's view is in
+[remote control](../manual/remote-control.md).
 
 ## The table
 
@@ -14,7 +14,7 @@ control](../manual/remote-control.md).
 | `command_hash` | SHA3-256 of `session_id`, `sender` and `command`: the same key and hash is a retry; any other a conflict |
 | `session_id` | the receiving conversation, resolved when sent |
 | `sender` | `cli` (`pic send`) or `attach` (`pic attach -i`) |
-| `command` | one Pi RPC command line (`steer`, `follow_up`, `abort`); NULL once pruned |
+| `command` | one Pi RPC command line (`prompt`, `steer`, `follow_up`, `abort`); NULL once pruned |
 | `hops` | 0 until peers send (stage 4) |
 | `target` | an abort's request: the conversation's admitted one when it was sent |
 | `created_ms`, `expires_ms` | when it was accepted; after `expires_ms` it is expired, never run |
@@ -30,7 +30,9 @@ recovery, no schema change, refused unless the schema is this build's and the fi
 `pic_inbox_accept` (`src/inbox.c`) is one `IMMEDIATE` transaction: a known key returns its state
 (or is refused as a conflict), the limits (100 pending rows, 64 MB pending per conversation, a
 16 MB line) and the conversation are checked, and the row is inserted. An abort sent while nothing
-runs is inserted already `refused`. After the commit the sender rings the bell,
+runs, and a prompt with no `streamingBehavior` sent while a request runs, are inserted already
+`refused`, with Pi's answer. A prompt expires as a follow-up does, or as a steer when its
+`streamingBehavior` is `steer`. After the commit the sender rings the bell,
 `journal.sqlite.pic-leases/ID.bell`: a 20-digit counter rewritten in place.
 
 ## Delivering
@@ -45,7 +47,10 @@ Each pending row, oldest first, is settled in one transaction begun with `pic_be
 which `pic_begin` is a savepoint: an expired row becomes `expired`; an abort is `delivered` when its
 target is still the running request (the cancel follows at the loop's next step, as Ctrl-C's) and
 `refused` otherwise; a steer or follow-up goes through `pic_commands_line` with a response sink
-(`pic_commands_sink`), so the `pic_queued` row and the inbox row commit together. The events it
+(`pic_commands_sink`), so the `pic_queued` row and the inbox row commit together. A prompt goes
+through `pic_commands_enqueue`, answered as `prompt`: a steer when its `streamingBehavior` is
+`steer`, else a follow-up, so one sent while nothing ran is the next request after the one that
+delivers it. The events it
 makes (`queue_update`) go to a memory stream while the transaction is open and out only after the
 commit, so a slow reader never holds the write lock and a rolled-back delivery shows nothing; a
 rollback also puts back `pic_store.running`, which a follow-up's admission may have moved. A steer or
@@ -92,5 +97,21 @@ pass is one read transaction, run when `PRAGMA data_version` changes (polled eve
 request's `agent_end` is never seen before its last entry. Events: `agent_start` at a request's
 first entry, `message_start` and `message_end` for user entries, `message_end` for replies,
 `tool_execution_start` once a call leaves `intent`, `tool_execution_end` at its result entry,
-`agent_end` once the request is not admitted. Entry events carry `seq`. Not rebuilt: streamed
-deltas, turn events, queue updates, usage, compactions, hook and instruction entries, images.
+`agent_end` once the request is not admitted. Entry events carry `seq`. Not rebuilt: turn events,
+queue updates, usage, compactions, hook and instruction entries, images.
+
+`--from end` inside a request whose lease is held starts with that request's `agent_start` and a
+`tool_execution_start` for each call out of `intent` with no result entry yet.
+
+Following in JSON, each 100 ms tick reads the owner's `.live` file ([remote](remote.md)) while the
+open request is admitted: a new inode, or a file shorter than what was read, is a new reply; one
+whose head `seq` is below the last entry shown was committed already. What grew goes out as
+`message_update` (`text_delta`, `contentIndex` 0) after one `message_start`, holding back a
+character cut at the end. When the reply's entry is shown, what its text blocks hold beyond what
+was sent goes out as a last delta before its `message_end`.
+
+While the open request is admitted and its `agent_start` went out, the tick looks at its lease
+twice a second (`pic_lease_holder`, shared, an instant). Free for 2 s (the gap between `pic submit`
+and a spawned `pic run` is shorter), the request is reported `agent_end` with status
+`interrupted`; once the lease is held again, or an entry of it is shown, `agent_start` goes out
+again. Nothing is recovered or written: the next pic to take the lease does that.
