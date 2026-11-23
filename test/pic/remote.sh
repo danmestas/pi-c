@@ -27,6 +27,7 @@ export ANTHROPIC_API_KEY=pic-remote-test-key PIC_PI_EXPORT=0
 pids=
 cleanup() {
     exec 2> /dev/null # the shell's notes on the jobs it kills
+    "$PIC" remote stop > /dev/null 2>&1 || : # one /rc started, detached, if a case failed before stopping it
     for p in $pids; do kill -9 "$p" 2>/dev/null || true; done
     rm -rf -- "$T"
 }
@@ -836,9 +837,10 @@ gone "$RP"
 "$PIC" remote reset > "$T/reset2.out" 2> "$T/reset2.err" || fail "reset: $(cat "$T/reset2.err")"
 printf 'PASS: a phone that ignores bye loses its session: its next record is answered with a reset\n'
 
-# /rc in the terminal interface: the list, then p pairs a phone (asking for the store's passphrase
-# first, the pairing running as pic remote pair --pipe with the key handed down), Esc cancels a
-# pairing, a number then y unpairs, R then y resets. Driven on a pseudo-terminal.
+# /rc in the terminal interface: with no phone paired it pairs one at once (asking for the store's
+# passphrase first, the pairing running as pic remote pair --pipe with the key handed down), and
+# remote control goes on; s turns it off, p then Esc cancels a pairing, a number then y unpairs, R
+# then y resets. Driven on a pseudo-terminal.
 if [ -n "${DRIVE:-}" ]; then
     TX="$T/tui.tx"
     mkfifo "$T/tui.in"
@@ -854,32 +856,34 @@ if [ -n "${DRIVE:-}" ]; then
         until plain | grep -qF -- "$1"; do
             i=$((i + 1))
             [ "$i" -lt 300 ] || fail "tui: never saw $1: $(plain | grep -v '^\s*$' | tail -15)"
-            kill -0 "$TP" 2> /dev/null || fail "tui: the driver ended: $(cat "$T"/tui*.out): $(plain | grep -v '^\s*$' | tail -15)"
+            kill -0 "$TP" 2> /dev/null || fail "tui: the driver ended: $(cat "$T"/tui*.out): $(plain | grep -v '^\s*$' | grep -v '▀' | tail -15)"
             sleep 0.1
         done
     }
-    say 'expect fake/m' 'send /rc\r' 'expect unlock the credential store to list them'
-    tx 'unlock the credential store to list them'
-    # The store is locked in this process: p asks for the passphrase (and, once, whether to stop
+    # The store is locked in this process: /rc asks for the passphrase (and, once, whether to stop
     # asking: no), then pairs.
-    say 'send p' 'expect /rc goes on once it opens' 'send remote-test-pass\r' 'expect Stop asking for this passphrase?' \
-        'send n' 'expect Scan this with your phone' \
-        'expect pair from the Home Screen' # the line after the address: the address is all there
-    tx 'pair from the Home Screen'
+    say 'expect fake/m' 'send /rc\r' 'expect /rc goes on once it opens' 'send remote-test-pass\r' \
+        'expect Stop asking for this passphrase?' 'send n' 'expect Scan this with your phone' \
+        'expect check the six digits here' # the line after the address: the address is all there
+    tx 'check the six digits here'
     URL=$(plain | grep -o "$BASE/#p1\.[A-Za-z0-9_-]*" | awk '{ if (length($0) > length(u)) u = $0 } END { print u }')
     [ -n "$URL" ] || fail "tui pair: no address on the page"
     phone_pair "$T/pht" "Phone TUI"
     await "$T/pht.out" 'code '
     code=$(sed -n 's/^code //p' "$T/pht.out")
-    say "expect Pair \"Phone TUI\"? It should show $code. [y/N]" 'send y' 'expect Paired Phone TUI. Run pic remote'
-    tx 'Paired Phone TUI. Run pic remote'
+    say "expect Pair \"Phone TUI\"? It should show $code. [y/N]" 'send y' 'expect Paired Phone TUI. Remote control is on.'
+    tx 'Paired Phone TUI. Remote control is on.'
     gone $PH
     [ "$rc" = 0 ] || fail "tui pair: phone exit $rc: $(cat "$T/pht.out")"
     grep -qx paired "$T/pht.out" || fail "tui pair: phone: $(cat "$T/pht.out")"
     [ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ] || fail "tui pair: rows"
-    say 'expect Phones paired through the relay' 'expect 1-1 then y unpairs one'
-    tx 'Phone TUI, never seen'
-    printf 'PASS: /rc pairs a phone: the passphrase, the QR code and address, the code, a yes, the phone listed\n'
+    tx '1 then y unpairs it'
+    tx 'Phone TUI, '
+    say 'send s' 'expect Remote control is off.'
+    tx 'Remote control is off.'
+    "$PIC" remote status > "$T/tuistatus.out"
+    grep -qF 'pic remote is not running' "$T/tuistatus.out" || fail "tui s: $(cat "$T/tuistatus.out")"
+    printf 'PASS: /rc with no phone pairs one: the passphrase, the QR code and address, the code, a yes, remote on, the phone listed\n'
     # p, then Esc before any phone answers: the offer ends and nothing is paired.
     say 'send p' 'expect Scan this with your phone' 'send \e' 'expect Pairing cancelled.' 'expect p: pair a phone'
     tx 'Pairing cancelled.'
@@ -927,8 +931,8 @@ if [ -n "${DRIVE:-}" ]; then
     bg $TP
     exec 4> "$T/tui2.in"
     say 'expect fake/m' 'send /rc\r' 'expect /rc goes on once it opens' 'send remote-test-pass\r' \
-        'expect Remote control is on: connected'
-    tx 'Remote control is on: connected'
+        'expect ● Remote control is on'
+    tx '● Remote control is on'
     "$PIC" remote status --json > "$T/v2status.json"
     RCP=$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/v2status.json'), '\$.pid')")
     TUIP=$(ps -axo pid=,ppid= | awk -v p="$TP" '$2 == p { print $1 }')

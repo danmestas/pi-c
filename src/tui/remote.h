@@ -1,6 +1,6 @@
-/* /remote-control and pic remote-control (remote.c): how to reach this
- * conversation from a phone over ssh, stage 1 (no relay): the ssh command,
- * a QR code of the ssh:// address, and checks with their fixes. */
+/* /rc ssh and pic rc --ssh (remote.c): how to reach this conversation from
+ * a phone over ssh: the ssh command and checks with their fixes; and the QR
+ * code /rc and pic rc draw of the phone page's address. */
 #ifndef PIC_TUI_REMOTE_H
 #define PIC_TUI_REMOTE_H
 
@@ -29,10 +29,12 @@ void tui_remote_info(tui_remote *r, const char *self, const char *workspace, con
  * *rows its line count. */
 char *tui_remote_qr(const char *text, int light_blocks, int *rows);
 
-/* The page: the address, the QR code, what to run, the command, the
- * checks; lines ending in '\n'. Each line of the QR code (light_blocks 1)
- * starts with TUI_REMOTE_QR, for the caller to colour white on black. */
-#define TUI_REMOTE_QR '\x02'
+/* The ssh page: the address, what to run, the command, the checks; lines
+ * ending in '\n'. */
 char *tui_remote_page(const tui_remote *r);
+
+/* A line of a page that is a QR code row starts with this, for the caller
+ * to colour white on black. */
+#define TUI_REMOTE_QR '\x02'
 
 #endif
