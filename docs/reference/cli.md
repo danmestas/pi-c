@@ -50,6 +50,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--check` | | `auth status` | first ask each provider's free check about every key, all at once |
 | `--active` | | `auth status` | with `--check` or `--refresh`: only the key each provider uses |
 | `--default` | NAME | `models` | save the default model (setting `defaultModel`) |
+| `--last` | NAME | `models` | save NAME as your last choice, as picking a model in the terminal interface does |
 | `--thinking-default` | LEVEL | `models` | save the default thinking level (setting `defaultThinkingLevel`) |
 | `--no-context` | | `bash` | journal the command without sending it to the model (`!!`) |
 | `--at` | ENTRY | `fork` | fork after this entry |

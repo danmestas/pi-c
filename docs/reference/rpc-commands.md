@@ -14,7 +14,7 @@ mode](../manual/rpc.md).
 | `new_session` | start a new conversation |
 | `get_state` | the session's state |
 | `get_messages` | the conversation's messages |
-| `set_model` | switch model; applies from the next request |
+| `set_model` | switch model; applies from the next request; `persist: true` also saves it as the model new conversations start on |
 | `cycle_model` | the next model |
 | `get_available_models` | models whose provider has a key |
 | `set_thinking_level` | set the thinking level; applies from the next request |

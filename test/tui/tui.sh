@@ -103,8 +103,8 @@ EOF2
 printf 'PASS: quitting during a stuck request cancels it and exits\n'
 
 # Slash menu and model picker: /mod completes with Tab; /model completes a
-# model name; Alt+P opens the picker (Ctrl+L redraws, as in Claude Code), typing filters, Enter picks, Ctrl+S
-# also saves the default; /copy copies the last reply.
+# model name; Alt+P opens the picker (Ctrl+L redraws, as in Claude Code), typing filters, Enter picks and saves it for the next conversation, Ctrl+S
+# says so; /copy copies the last reply.
 drive models <<'EOF2'
 expect pic fake/m
 send /mod
@@ -127,7 +127,7 @@ expect Select a model
 send fake
 expect ✓ m [fake]
 send \x13
-expect saved as the default
+expect already saved
 send /copy\r
 expect Error: No agent messages to copy yet.
 send \x04\x04

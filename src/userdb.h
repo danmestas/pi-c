@@ -43,6 +43,9 @@ int pic_projects_each(int (*fn)(void *ctx, const pic_project *p), void *ctx);
 char *pic_setting(const char *key);
 /* Sets KEY (VALUE NULL removes it). 0 or -1. */
 int pic_setting_set(const char *key, const char *value);
+/* Saves MODEL as the model new conversations start on, and remembers that it was a choice
+ * (setting lastModel) so the first screen can say so. 0 or -1. */
+int pic_model_remember(const char *model);
 /* Sets PATH ("$.enabled") inside KEY's JSON object to the JSON value JSON,
  * as Pi writes one field of a nested setting (compaction.enabled); a value
  * that is not an object becomes one. 0 or -1. */

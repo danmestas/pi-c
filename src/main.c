@@ -389,14 +389,17 @@ static int models_command(int argc, char **argv) {
             l.all = 1;
         } else if (strcmp(argv[i], "--refresh") == 0) {
             refresh = 1;
-        } else if (strcmp(argv[i], "--default") == 0 && i + 1 < argc) {
+        } else if ((strcmp(argv[i], "--default") == 0 || strcmp(argv[i], "--last") == 0) && i + 1 < argc) {
             pic_model m;
+            int last = strcmp(argv[i], "--last") == 0;
             char err[PIC_ERR_CAP];
             if (pic_model_resolve(argv[i + 1], &m, err, sizeof err) != 0) {
                 fprintf(stderr, "pic: %s\n", err);
                 return 1;
             }
-            if (set_setting("defaultModel", argv[i + 1]) != 0) {
+            int bad = last ? pic_model_remember(argv[i + 1])
+                           : (set_setting("defaultModel", argv[i + 1]) != 0 || set_setting("lastModel", NULL) != 0);
+            if (bad) {
                 fprintf(stderr, "pic: cannot save the setting in ~/.pic/pic.sqlite\n");
                 return 1;
             }
@@ -603,11 +606,14 @@ static void initial_model(char *out, size_t cap, char *why, size_t whycap) {
     why[0] = '\0';
     if (def && *def && pic_model_resolve(def, &m, err, sizeof err) == 0 && pic_model_available(m.provider)) {
         (void)snprintf(out, cap, "%s", def);
+        char *last = setting("lastModel");
+        const char *source = last && strcmp(last, def) == 0 ? "your last choice" : "your saved default";
         if (key_standing(m.provider, how, sizeof how, what, sizeof what, NULL) == KEY_FAILED) {
-            (void)snprintf(why, whycap, "your saved default; its key %s last time", what);
+            (void)snprintf(why, whycap, "%s; its key %s last time", source, what);
         } else {
-            (void)snprintf(why, whycap, "your saved default");
+            (void)snprintf(why, whycap, "%s", source);
         }
+        free(last);
         free(def);
         return;
     }
@@ -3234,8 +3240,8 @@ int main(int argc, char **argv) {
         fputs("pic: --commands takes Pi's command lines on stdin for ask or run, with --json\n", stderr);
         return usage();
     }
-    /* The model: --model, else the default saved with pic models --default (or
-     * Ctrl+S in the model picker), else pic's own. */
+    /* The model: --model, else the default saved with pic models --default (or a pick
+     * in the terminal interface), else pic's own. */
     static char default_saved[256];
     {
         char *def = setting("defaultModel");
