@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-23
 
+- A `!command` typed while a reply is still running, or right as it ends, now waits in the queue (shown as a follow-up) and runs the moment the reply is done, instead of being refused and handed back to the editor.
 - Over ssh a click on a link now copies it and lets your next Cmd-click (Ctrl-click on Linux) open it on your own computer, instead of only saying how; a click on a file link copies its path and says the file is on the remote machine.
 - RPC mode answers everything the terminal interface asks pic: settings (`get_setting`, `set_setting`), folder trust, the Ctrl+P model scope, the manual and changelog, the providers pic knows, the instruction files in use, a folder's files without ignored ones, compaction settings, bug reports and process records, so another client can do what the built-in one does.
 - `pic remote install` starts `pic remote` whenever you log in (a LaunchAgent on macOS, a systemd user unit on Linux, a crontab line elsewhere), so a phone reaches the computer again after a restart with nothing typed; `pic remote uninstall` undoes it, and `pic remote status` and `/rc` say whether it is set up. The phone link `/rc` shows is much shorter (it no longer carries a file path), so its QR code fits a normal window. `pic remote reset` stops a running `pic remote` first, `pic remote pair` no longer says to run `pic remote` when it is already running, and `pic attach -i` no longer calls itself read-only.

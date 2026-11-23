@@ -1588,10 +1588,13 @@ static int run_bang(app *a, const char *msg) {
     if (n == 0) {
         return 0; /* a lone "!" is an ordinary message */
     }
-    if (a->working || a->bash.running) {
-        notice(a, YELLOW, "Warning: %s", a->working ? "a reply is running: stop it (esc) before running a bash command"
-                                                      : "A bash command is already running. Press Esc to cancel it first.");
-        tui_editor_set(a->ed, msg);
+    if (a->working || a->bash.running) { /* held with the other follow-ups; run_queued runs it when the journal is free */
+        if (a->nqueue < MAX_QUEUED) {
+            a->queue[a->nqueue++] = strdup(msg);
+        } else {
+            notice(a, YELLOW, "Warning: too many queued messages; the command was not queued");
+            tui_editor_set(a->ed, msg);
+        }
         return 1;
     }
     copy = strndup(cmd, n);
@@ -2452,7 +2455,9 @@ static void run_queued(app *a) {
         char *next = a->queue[0];
         memmove(a->queue, a->queue + 1, (size_t)(a->nqueue - 1) * sizeof *a->queue);
         a->nqueue--;
-        if (next[0] == '/' && !template_for(a, next) && !skill_for(a, next)) {
+        if (run_bang(a, next)) {
+            /* a command: started above */
+        } else if (next[0] == '/' && !template_for(a, next) && !skill_for(a, next)) {
             app_command(a, next);
         } else {
             start_request(a, next, NULL, 0);
