@@ -209,7 +209,7 @@ typedef struct {
     char mp_filter[128], default_model[160];
     app_child refresh; /* the background catalog refresh */
     int refreshing;
-    child keychk; /* the background free check of keys: pic auth status --refresh */
+    app_child keychk; /* the background free check of keys: pic auth status --refresh */
     int keychk_on, keychk_more; /* running; an all-keys check wanted when it ends */
     long keychk_at, keychk_limit_ms; /* when it started; when to stop waiting for it */
     pic_skills skl;  /* skills: /skill:name ARGS goes to the request as typed */
