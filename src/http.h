@@ -20,6 +20,7 @@ typedef struct {
     char content_type[128];  /* Content-Type, if any */
     char etag[128];          /* ETag, if any */
     char last_modified[64];  /* Last-Modified, if any */
+    char peer[8];            /* Pic-Peer, if any (remote control's relay) */
     /* The rate-limit headers (every one whose name has "ratelimit" in it,
      * the vendors' prefixes alike), one "name: value" line each, the name
      * lowercased; what does not fit is dropped whole. */
@@ -55,4 +56,8 @@ int pic_http_post(pic_net *net, const char *url, const char *const *headers, siz
 int pic_http_get(pic_net *net, const char *url, const char *const *headers, size_t nheaders, pic_http_resp *r,
                  int idle_seconds, int deadline_seconds, char *err, size_t errcap);
 
+/* Any METHOD (PUT, DELETE), with BODY (NULL: none, no Content-Length) as pic_http_post. */
+int pic_http_request(pic_net *net, const char *method, const char *url, const char *const *headers, size_t nheaders,
+                     const char *body, size_t body_len, pic_http_resp *r, int idle_seconds, int deadline_seconds,
+                     char *err, size_t errcap);
 #endif

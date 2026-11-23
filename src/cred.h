@@ -263,6 +263,14 @@ int pic_cred_prepare(char *err, size_t errcap);
 int pic_cred_handoff(void);
 void pic_cred_adopt(void);
 
+/* Sealing a component's own rows under the master key (remote control's keys and devices,
+ * docs/design/remote-protocol.md): box seals N bytes of PT bound to AAD into OUT (N +
+ * PIC_CRED_OVERHEAD bytes), unbox opens them into PT. Both need the store unlocked
+ * (pic_cred_unlock or pic_cred_prepare first) and ask for nothing. 0, or -1 with err (unbox: a
+ * row that does not open under this key, with PT wiped). */
+int pic_cred_box(const char *aad, const void *pt, size_t n, unsigned char *out, char *err, size_t errcap);
+int pic_cred_unbox(const char *aad, const unsigned char *in, size_t n, void *pt, char *err, size_t errcap);
+
 /* ---- the primitives, exposed for the unit tests ------------------------ */
 #define PIC_CRED_KEY 32
 #define PIC_CRED_NONCE 12

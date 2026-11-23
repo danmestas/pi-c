@@ -3,8 +3,14 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-23
+
+- Remote control speaks the relay's final protocol: the phone's page names each workspace and lists one workspace's conversations, drops nothing it should keep after a reconnect (each sync's key comes back on every event), marks messages typed at the terminal as such, and a connection is taken for dead after 45 seconds of silence instead of 35.
+- Remote control pairing is harder to interfere with: a phone that reconnects mid-pairing still pairs, a second phone scanning the same code cannot take the pairing over, a key pressed before `Pair "NAME"? [y/N]` is not taken as its answer, and the phone's name is shown quoted with control and bidi characters replaced; a phone that does not start a new session when asked is disconnected.
+
 ## 2026-11-22
 
+- Pair a phone with `/rc` or `pic remote pair` and drive pic from it through a relay with `pic remote`: list your conversations, follow one, send a prompt, steer, follow up and stop. Everything is end-to-end encrypted; the relay at remote.zeitforge.app is by invitation. See `pic help remote-control`. The ssh QR code of `/rc` and `pic rc` now holds the Mac's Tailscale address, for a phone that does not use Tailscale's DNS. `/rc` turns remote control on, keeping it running after pic exits, and shows whether it is connected; `pic remote status` and `pic remote stop` do the same in a shell. The Mac and the phone drive a conversation at once, the phone's messages marked with its name; the phone can start a new conversation in any workspace; and `pic remote` reconnects on its own after sleep, a lost network or a relay restart, losing and repeating nothing.
 - Check a key without spending anything: `pic auth status --check` asks every provider about every key at once and shows what comes back (`$4.12 left` for OpenRouter, a balance for DeepSeek, `valid, checked 2 min ago` for the rest, or that the key is refused). The terminal interface checks the key in use when it starts and the others when you open `/key`, in the background and at most once in ten minutes, never in print, JSON or RPC mode; see `pic help named-keys`.
 - Nothing user-facing: pic now builds without warnings with gcc on Linux (glibc), as it already did with clang on macOS.
 - `pic usage --by-tool [--json]` shows where a run's tool calls go: for each tool, its calls, its failures, and the tokens and cost of the requests that called it, next to `--by-trial`.

@@ -487,8 +487,13 @@ printf 'PASS: an abort delivered before its owner died still cancels the request
 # pic rc: the same page on stdout. The workspace is quoted for the shell at
 # each end, the QR code drawn dark on the page when piped; lookups faked.
 mkdir "$T/odd ws'\$x\`b\\c"
-PIC_TEST_RC="phone.tail.ts.net|-|1" "$PIC" --workspace "$T/odd ws'\$x\`b\\c" rc > "$T/rc" 2> "$T/rc.err" || fail "rc: $(cat "$T/rc.err")"
+PIC_TEST_RC="phone.tail.ts.net|-|1|100.101.102.103" "$PIC" --workspace "$T/odd ws'\$x\`b\\c" rc > "$T/rc" 2> "$T/rc.err" || fail "rc: $(cat "$T/rc.err")"
 grep -qF 'ssh://' "$T/rc" && grep -qF '@phone.tail.ts.net' "$T/rc" || fail "rc: address: $(cat "$T/rc")"
+# A phone not on Tailscale's DNS cannot resolve the name: the QR code's address is the IP, and the
+# page says to use it.
+grep -qF "or open ssh://$USER@100.101.102.103" "$T/rc" || fail "rc: the ssh:// address is not the IP: $(cat "$T/rc")"
+grep -qF "If the name doesn't resolve on your phone, use 100.101.102.103 (or turn on Use Tailscale DNS in the Tailscale app)" "$T/rc" ||
+    fail "rc: no IP fallback: $(cat "$T/rc")"
 grep -qF "'\\''" "$T/rc" || fail "rc: the quote in the path: $(grep ssh "$T/rc")"
 grep -qF 'attach -i -c --format text' "$T/rc" || fail "rc: no command"
 grep -qF '✓ Remote Login is on' "$T/rc" && grep -qF '✓ Tailscale is up: phone.tail.ts.net' "$T/rc" || fail "rc: checks: $(cat "$T/rc")"

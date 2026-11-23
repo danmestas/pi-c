@@ -82,6 +82,13 @@ int main(void) {
         assert(strcmp(r.ratelimit, "anthropic-ratelimit-tokens-reset: 2026-11-22T15:45:00Z\n"
                                    "x-ratelimit-remaining-requests: 0\n") == 0);
     }
+    { /* remote control's relay: whether the lane's reader is connected */
+        const char in[] = "HTTP/1.1 204 No Content\r\npic-peer: 1\r\n\r\n";
+        pic_http_resp r;
+        pic_http_resp_init(&r, NULL, NULL);
+        assert(pic_http_feed(&r, in, sizeof in - 1) == 0 && pic_http_done(&r));
+        assert(r.status == 204 && strcmp(r.peer, "1") == 0);
+    }
 
     /* Smuggling and corruption guards. */
     BAD("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n", "both chunked");

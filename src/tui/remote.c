@@ -35,8 +35,8 @@ static void rc_run(const char *cmd, char *out, size_t cap) {
     (void)pclose(f);
 }
 
-/* The Tailscale name of this machine when Tailscale is running, else "". */
-static void rc_tailscale(char *name, size_t cap) {
+/* The Tailscale name and first address of this machine when Tailscale is running, else "". */
+static void rc_tailscale(char *name, size_t cap, char *ip, size_t ipcap) {
     static const char *const cmds[] = {
         "tailscale status --json 2>/dev/null",
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale status --json 2>/dev/null",
@@ -44,6 +44,7 @@ static void rc_tailscale(char *name, size_t cap) {
     char *json = malloc(1 << 20);
     sqlite3 *db = NULL;
     name[0] = '\0';
+    ip[0] = '\0';
     if (!json) {
         return;
     }
@@ -58,11 +59,16 @@ static void rc_tailscale(char *name, size_t cap) {
         }
         if (sqlite3_prepare_v2(db,
                                "SELECT CASE WHEN json_valid(?1) AND json_extract(?1, '$.BackendState') = 'Running'"
-                               " THEN rtrim(json_extract(?1, '$.Self.DNSName'), '.') END",
+                               " THEN rtrim(json_extract(?1, '$.Self.DNSName'), '.') END,"
+                               " CASE WHEN json_valid(?1) AND json_type(?1, '$.Self.TailscaleIPs[0]') = 'text'"
+                               " THEN json_extract(?1, '$.Self.TailscaleIPs[0]') END",
                                -1, &q, NULL) == SQLITE_OK) {
             sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
             if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
                 (void)snprintf(name, cap, "%s", (const char *)sqlite3_column_text(q, 0));
+                if (sqlite3_column_text(q, 1)) {
+                    (void)snprintf(ip, ipcap, "%s", (const char *)sqlite3_column_text(q, 1));
+                }
             }
         }
         sqlite3_finalize(q);
@@ -164,7 +170,7 @@ static void rc_quote(const char *text, char *out, size_t cap) {
 }
 
 void tui_remote_info(tui_remote *r, const char *self, const char *workspace, const char *session) {
-    char ts[256] = "", local[256] = "", ws[2048], pic[2048], remote[4096];
+    char ts[256] = "", ip[64] = "", local[256] = "", ws[2048], pic[2048], remote[4096];
     const char *user = getenv("USER"), *slash = strrchr(self, '/');
     int fake = 0;
     memset(r, 0, sizeof *r);
@@ -174,7 +180,12 @@ void tui_remote_info(tui_remote *r, const char *self, const char *workspace, con
         char *bar1, *bar2;
         static char spec[600];
         if (t && (snprintf(spec, sizeof spec, "%s", t), bar1 = strchr(spec, '|')) && (bar2 = strchr(bar1 + 1, '|'))) {
+            char *bar3 = strchr(bar2 + 1, '|');
             *bar1 = *bar2 = '\0';
+            if (bar3) {
+                *bar3 = '\0';
+                (void)snprintf(ip, sizeof ip, "%s", bar3 + 1);
+            }
             (void)snprintf(ts, sizeof ts, "%s", strcmp(spec, "-") == 0 ? "" : spec);
             (void)snprintf(local, sizeof local, "%s", bar1 + 1);
             r->ssh_on = strcmp(bar2 + 1, "1") == 0;
@@ -183,7 +194,7 @@ void tui_remote_info(tui_remote *r, const char *self, const char *workspace, con
     }
 #endif
     if (!fake) {
-        rc_tailscale(ts, sizeof ts);
+        rc_tailscale(ts, sizeof ts, ip, sizeof ip);
         if (!ts[0]) {
             rc_local(local, sizeof local);
         }
@@ -196,7 +207,12 @@ void tui_remote_info(tui_remote *r, const char *self, const char *workspace, con
     (void)snprintf(r->user, sizeof r->user, "%s", user);
     r->tailscale = ts[0] != '\0';
     (void)snprintf(r->host, sizeof r->host, "%s", ts[0] ? ts : local[0] ? local : "localhost");
-    (void)snprintf(r->url, sizeof r->url, "ssh://%s%s%s", r->user, r->user[0] ? "@" : "", r->host);
+    if (r->tailscale) {
+        (void)snprintf(r->ip, sizeof r->ip, "%s", ip);
+    }
+    /* The phone may not use Tailscale's DNS (Termius then says "unknown node or service"), but the
+     * address always reaches it over Tailscale. */
+    (void)snprintf(r->url, sizeof r->url, "ssh://%s%s%s", r->user, r->user[0] ? "@" : "", r->ip[0] ? r->ip : r->host);
     rc_path(workspace, ws, sizeof ws);
     /* pic itself: plain "pic" where a login shell finds it, else its path
      * (an ssh command's shell often lacks ~/.local/bin). */
@@ -306,6 +322,13 @@ char *tui_remote_page(const tui_remote *r) {
     if (r->tailscale) {
         (void)snprintf(line, sizeof line, "\xe2\x9c\x93 Tailscale is up: %s\n", r->host);
         rc_add(&page, &len, line);
+        if (r->ip[0]) {
+            (void)snprintf(line, sizeof line,
+                           "  If the name doesn't resolve on your phone, use %s (or turn on Use Tailscale DNS in the "
+                           "Tailscale app)\n",
+                           r->ip);
+            rc_add(&page, &len, line);
+        }
     } else {
         rc_add(&page, &len, "! Reachable only on this network; install Tailscale to reach it from anywhere\n");
     }

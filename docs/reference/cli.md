@@ -125,15 +125,32 @@ both work beside the pic that runs it, the terminal included.
   message's state and key (`pending KEY`); the pic running a request there delivers it at once, as
   if it had come on that process's stdin. A message to a conversation with no running request waits
   until a request runs there, or expires.
-- `pic attach [--session ID | -c] [--from ENTRY] [--format json|text] [-i] [--no-follow]`: the
+- `pic attach [--session ID | -c] [--from ENTRY | --from end] [--format json|text] [-i] [--no-follow]`: the
   conversation's events (Pi's JSON lines, with each entry's `seq`), rebuilt from the journal, then
   followed as they are committed. Text being streamed is not shown until its message is complete.
   `-i` sends each line typed as a steer while a request runs, and starts a request with it (a `pic
-  ask --session` child, which takes the lease) when none does; `/abort` aborts.
+  ask --session` child, which takes the lease) when none does; `/abort` aborts. `--from end`: only
+  what is committed from now on.
 
 - `pic remote-control [--session ID]` (or `pic rc`): what `/remote-control` shows, on stdout: the
   `ssh://` address and its QR code (white on black on a terminal, dark on the page when piped), what
   to run once logged in, the whole ssh command, and whether Remote Login and Tailscale are on.
+
+- `pic remote`: serve every paired phone through the relay, in the foreground, until Ctrl-C. Asks
+  for the credential store's passphrase on the terminal at every start; one runs per user.
+- `pic remote pair`: show a QR code and address (good once, for ten minutes), then ask `Pair "NAME"?
+  It should show 333 054. [y/N]` when the phone answers; the digits must match the phone's.
+- `pic remote devices [--json]`: the paired phones (id, name, paired, last seen) and whether `pic
+  remote` is running.
+- `pic remote status [--json]`: whether `pic remote` runs, its process, whether it is connected or
+  reconnecting (the attempt, the next try, the last error), and how many phones are paired. No
+  passphrase.
+- `pic remote stop`: stop the running `pic remote` (one started by `/rc` too), waiting up to 10 s.
+- `pic remote unpair ID`: unpair the phone whose id starts with ID (at least 4 hex characters, from
+  `devices`). No passphrase; a running `pic remote` drops it within a second.
+- `pic remote reset`: unpair every phone and delete pic's remote keys and the mailbox at the relay.
+
+See [remote control](../manual/remote-control.md) for the relay.
 
 ### Sessions and export
 
@@ -226,7 +243,7 @@ both work beside the pic that runs it, the terminal included.
 
 Used by the terminal interface, the tests and scripts; not meant to be typed.
 
-- `pic submit KEY TEXT [--session ID]` and `pic cancel KEY`.
+- `pic submit KEY TEXT [--session ID | --new-session ID]` and `pic cancel KEY`.
 - `pic run --script FILE`.
 - `pic run [--session ID] [--provider anthropic] [--api-url URL]`: finish unfinished requests, each
   with the model and thinking level it was admitted with; `--session`: only that conversation's.

@@ -10,7 +10,7 @@ one JSON object with a `type`.
 | `agent_settled` | RPC mode: the request and everything it queued have finished |
 | `turn_start` | a reply request starts |
 | `turn_end` | a reply request and its tool calls have finished |
-| `message_start` | a message starts |
+| `message_start` | a message starts; a user message from elsewhere carries `origin` (`remote:DEVICE` for a phone, or an inbox sender) |
 | `message_update` | streamed text or thinking |
 | `message_end` | a message is complete |
 | `tool_execution_start` | a tool call starts |
