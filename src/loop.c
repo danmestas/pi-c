@@ -4091,6 +4091,7 @@ int pic_session_log_json(pic_store *s, const char *session, FILE *out) {
             "    'id', json_extract(value,'$.id'), 'name', json_extract(value,'$.name'),"
             "    'arguments', json(json_extract(value,'$.arguments'))))) FROM json_each(e.body)"
             "    WHERE json_extract(value,'$.type') = 'toolCall' HAVING count(*) > 0) END),"
+            "  'origin', CASE WHEN e.kind = 'user' THEN " PIC_ORIGIN_SQL " END,"
             "  'tool', f.tool, 'callId', f.call_id,"
             "  'isError', CASE WHEN f.id IS NOT NULL THEN json(iif(f.is_error,'true','false')) END,"
             "  'tokensBefore', e.tokens_before,"

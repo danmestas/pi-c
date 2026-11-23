@@ -18,6 +18,7 @@
 #include "inbox.h"
 #include "models.h"
 #include "pic.h"
+#include "sqlar.h"
 
 #define ATT_KEYS 64
 
@@ -218,13 +219,14 @@ static int att_maybe_end(att_state *a) {
     return rc;
 }
 
-/* Who sent a user entry, when it was not the person at this computer's terminal: the inbox row's
- * sender for a delivered steer or follow-up, remote:DEVICE for a phone's prompt (its request key
- * rc:DEVICE:KEY); NULL otherwise, which json_patch leaves out. */
-#define ATT_ORIGIN                                                                                                     \
-    "coalesce((SELECT i.sender FROM pic_inbox i JOIN pic_queued k ON k.id = i.queued_id WHERE k.entry_seq = e.seq),"   \
-    " CASE WHEN u.request_key LIKE 'rc:%:%' AND e.seq = (SELECT min(x.seq) FROM pic_entry x WHERE x.submission_id = u.id)" \
-    " THEN 'remote:' || substr(u.request_key, 4, instr(substr(u.request_key, 4), ':') - 1) END)"
+
+/* A user entry's content as Pi sends it: its text, then each image pasted with it, in order (one
+ * whose bytes were pruned as Pi's note). pic remote finds image K at position K + 1. */
+#define ATT_USER_CONTENT                                                                                               \
+    "json((SELECT json_group_array(json(v) ORDER BY o) FROM (SELECT json_object('type', 'text', 'text', e.body) AS v, -1 AS o" \
+    " UNION ALL SELECT CASE WHEN i.data IS NULL THEN json_object('type', 'text', 'text', '" PIC_IMAGE_REMOVED "') ELSE"  \
+    " json_object('type', 'image', 'data', pic_base64(sqlar_uncompress(i.data, i.sz)), 'mimeType', i.mime) END,"      \
+    " a.ordinal FROM pic_attachment a JOIN pic_image i ON i.hash = a.image WHERE a.entry_seq = e.seq)))"
 
 /* Every entry of the conversation after the last one shown, in seq order,
  * with the events around them. */
@@ -238,7 +240,7 @@ static int att_entries(att_state *a) {
             " json_patch('{}', json_object('type', 'agent_start', 'request', u.request_key, 'conversation', u.session_id, 'model', u.model)),"
             " CASE e.kind"
             "  WHEN 'user' THEN json_patch(json_object('type', 'message_end', 'seq', e.seq, 'message', json_object('role', 'user',"
-            "   'content', json_array(json_object('type', 'text', 'text', e.body)))), json_object('origin', " ATT_ORIGIN "))"
+            "   'content', " ATT_USER_CONTENT ")), json_object('origin', " PIC_ORIGIN_SQL "))"
             "  WHEN 'tool_result' THEN json_object('type', 'tool_execution_end', 'seq', e.seq, 'toolCallId', f.call_id,"
             "   'toolName', f.tool, 'result', json_object('content', json_array(json_object('type', 'text', 'text', e.body))),"
             "   'isError', json(iif(f.is_error, 'true', 'false'))) END,"
@@ -252,7 +254,7 @@ static int att_entries(att_state *a) {
             "   json_valid(e.body) THEN e.body ELSE '[]' END) WHERE json_extract(value, '$.type') = 'text'), '') END,"
             " coalesce(f.is_error, 0), coalesce(f.entry_seq, 0),"
             " CASE WHEN e.kind = 'user' THEN json_patch(json_object('type', 'message_start', 'message', json_object('role', 'user',"
-            "   'content', json_array(json_object('type', 'text', 'text', e.body)))), json_object('origin', " ATT_ORIGIN ")) END"
+            "   'content', " ATT_USER_CONTENT ")), json_object('origin', " PIC_ORIGIN_SQL ")) END"
             " FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id LEFT JOIN pic_effect f ON f.id = e.effect_id"
             " AND e.kind = 'tool_result'"
             " WHERE u.session_id = ?1 AND e.seq > ?2 ORDER BY e.seq",
@@ -784,8 +786,8 @@ int pic_attach_main(const pic_attach_options *o) {
     memset(&a, 0, sizeof a);
     a.o = o;
     a.s = &st;
-    if (pic_open_narrow(a.s, o->db) != 0 || pic_session_resolve(a.s, o->session, a.sid, sizeof a.sid) != 0 ||
-        att_start(&a) != 0) {
+    if (pic_open_narrow(a.s, o->db) != 0 || pic_sqlar_register(a.s->db) != 0 || pic_transform_register(a.s->db) != 0 ||
+        pic_session_resolve(a.s, o->session, a.sid, sizeof a.sid) != 0 || att_start(&a) != 0) {
         fprintf(stderr, "pic: attach: %s\n", a.s->err[0] ? a.s->err : "cannot read the journal");
         pic_close(a.s);
         return 1;

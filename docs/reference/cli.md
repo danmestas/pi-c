@@ -269,7 +269,8 @@ See [remote control](../manual/remote-control.md) for the relay.
 
 Used by the terminal interface, the tests and scripts; not meant to be typed.
 
-- `pic submit KEY TEXT [--session ID | --new-session ID]` and `pic cancel KEY`.
+- `pic submit KEY TEXT [--session ID | --new-session ID] [--images FILE]` and `pic cancel KEY`;
+  `--images` is Pi's image content as a JSON array, from FILE or `-` for stdin.
 - `pic run --script FILE`.
 - `pic run [--session ID] [--provider anthropic] [--api-url URL]`: finish unfinished requests, each
   with the model and thinking level it was admitted with; `--session`: only that conversation's.

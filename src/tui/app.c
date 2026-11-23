@@ -2234,6 +2234,9 @@ static void on_event(app *a, const char *ev) {
                         }
                         free(bt);
                     }
+                    if (a->stream.len) {
+                        blocks_flush(a, 0); /* no deltas came to put it there: the reply goes below its tool calls */
+                    }
                 }
                 commit_stream(a);
                 a->status[0] = '\0';
@@ -2710,7 +2713,20 @@ static void app_show_history(app *a) {
                 free(output);
                 free(code);
             } else if (kind && strcmp(kind, "user") == 0) {
-                commit_user(a, t ? t : "");
+                char *origin = jget(a, line, "$.origin");
+                if (origin && strncmp(origin, "remote:", 7) == 0 && t) { /* a phone's, as it showed live */
+                    const char *name = rc_origin_name(a, origin);
+                    size_t fn = strlen(name) + strlen(t) + 8;
+                    char *from = malloc(fn);
+                    if (from) {
+                        (void)snprintf(from, fn, "from %s: %s", name, t);
+                    }
+                    commit_user(a, from ? from : t);
+                    free(from);
+                } else {
+                    commit_user(a, t ? t : "");
+                }
+                free(origin);
                 if (t && *t) { /* Up/Down recalls the conversation's messages, oldest first */
                     tui_editor_history_add(a->ed, t);
                 }
