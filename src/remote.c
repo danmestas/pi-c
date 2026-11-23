@@ -611,6 +611,15 @@ static int rmt_stream_body(void *ctx, const char *bytes, size_t n) {
     return rc < 0 ? 1 : rc;
 }
 
+static int rmt_idle_s(void) {
+#ifdef PIC_FAULTS
+    if (getenv("PIC_TEST_RC_IDLE")) { /* the soak test's seam: a dead stream noticed in seconds */
+        return atoi(getenv("PIC_TEST_RC_IDLE"));
+    }
+#endif
+    return RMT_IDLE_S;
+}
+
 /* Reconnects with Last-Event-ID after 1 s, doubling to 30, each wait varied by a fifth either way;
  * a connection that lasted 30 s resets the wait, a wake (the loop's kick) skips it, and none lasts
  * more than 15 minutes. A connection with no byte for RMT_IDLE_S (the relay comments every 15 s)
@@ -635,7 +644,7 @@ static void *rmt_stream_main(void *arg) {
         }
         pic_http_resp_init(&r, rmt_stream_body, ctx);
         atomic_store(&s->state, RMT_CONN_CONNECTING);
-        rc = pic_http_get(net, s->url, hdrs, s->last[0] ? 3 : 2, &r, RMT_IDLE_S, 900, err, sizeof err);
+        rc = pic_http_get(net, s->url, hdrs, s->last[0] ? 3 : 2, &r, rmt_idle_s(), 900, err, sizeof err);
         pic_sse_free(&p);
         if (rc != 0) {
             (void)snprintf(s->why, sizeof s->why, "%s", err);

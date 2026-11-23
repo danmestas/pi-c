@@ -27,7 +27,11 @@
  *         skip               leaves a counter unused (a gap)
  *         newsession         starts a new handshake, then sync from the cursor and the commands
  *         sleep MS
+ *         replica FILE       writes what it holds of the followed conversation, as the page would
+ *                            show it: each event it took in at a mark, one a line (SEQ TAB JSON)
  *       Each message received is printed as "<- JSON"; a gap as "gap"; a new session as "session".
+ *       After a gap it drops what came since its last mark and syncs from it in a new session.
+ *       FAKE_PHONE_PING_MS: a ping that often, as the page does, so a lost record shows as a gap.
  *       A session not answered in 3 s is tried again, as is one that got a reset. */
 #include <errno.h>
 #include <fcntl.h>
@@ -418,6 +422,26 @@ static int npend;
 static char *inbox[4096];
 static int ninbox;
 static char chan_b64[32], tok_b64[64];
+/* The replica: events taken in at a mark (rep) and those since the last one (tent). */
+static char **rep_ev, **tent_ev;
+static size_t nrep, ntent, caprep, captent;
+
+static void list_add(char ***l, size_t *n, size_t *cap, char *v) {
+    if (*n == *cap) {
+        *cap = *cap ? *cap * 2 : 256;
+        if (!(*l = realloc(*l, *cap * sizeof **l))) {
+            die("memory");
+        }
+    }
+    (*l)[(*n)++] = v;
+}
+
+static void tent_drop(void) {
+    for (size_t i = 0; i < ntent; i++) {
+        free(tent_ev[i]);
+    }
+    ntent = 0;
+}
 static unsigned char *assembled;
 static size_t alen;
 
@@ -489,6 +513,18 @@ static void got_message(const char *json) {
         if (s) {
             cursor = atoll(s + 6);
         }
+        for (size_t i = 0; i < ntent; i++) { /* a mark: what came since is the replica's now */
+            list_add(&rep_ev, &nrep, &caprep, tent_ev[i]);
+        }
+        ntent = 0;
+    } else if (strncmp(json, "{\"type\":\"event\"", 15) == 0 && follow[0] && strstr(json, follow)) {
+        const char *s = strstr(json, "\"seq\":"), *pl = strstr(json, "\"payload\":");
+        char *one = malloc(strlen(json) + 32);
+        if (!one) {
+            die("memory");
+        }
+        (void)sprintf(one, "%lld\t%s", s ? atoll(s + 6) : -1, pl ? pl + 10 : json);
+        list_add(&tent_ev, &ntent, &captent, one);
     }
     if (strstr(json, "\"type\":\"bye\"")) {
         have_session = 0;
@@ -502,7 +538,8 @@ static void got_message(const char *json) {
 
 /* Serves the session for MS: handshakes, records, retries. */
 static void pump(int ms) {
-    long long until = mono_ms() + ms;
+    static long long last_ping;
+    long long until = mono_ms() + ms, every = getenv("FAKE_PHONE_PING_MS") ? atoll(getenv("FAKE_PHONE_PING_MS")) : 0;
     for (;;) {
         int kind;
         size_t len;
@@ -510,6 +547,10 @@ static void pump(int ms) {
         long long now = mono_ms(), left = until - now;
         if (!have_session && (!waiting_m2 || now - m1_ms > 3000)) {
             hello();
+        }
+        if (every > 0 && have_session && now - last_ping > every) {
+            last_ping = now;
+            send_raw("{\"type\":\"ping\"}");
         }
         for (int i = 0; have_session && i < npend; i++) {
             if (now - pend[i].sent_ms > 2000) {
@@ -542,6 +583,7 @@ static void pump(int ms) {
             have_session = 1;
             waiting_m2 = 0;
             alen = 0;
+            tent_drop();
             puts("session");
             (void)fflush(stdout);
             if (!follow[0] && !npend) {
@@ -566,6 +608,13 @@ static void pump(int ms) {
                 puts("gap");
                 (void)fflush(stdout);
                 alen = 0;
+                /* What it holds past the cursor goes, and it syncs from the cursor in a new session:
+                 * records the old one still brings are then dropped by their session id, so the
+                 * events sent again are not taken twice. */
+                tent_drop();
+                have_session = 0;
+                waiting_m2 = 0;
+                continue;
             }
             if (!(assembled = realloc(assembled, alen + dn + 1))) {
                 die("memory");
@@ -735,6 +784,15 @@ static int run(const char *dir) {
             pump(10);
         } else if (strcmp(l, "sleep") == 0 && arg) {
             pump(atoi(arg));
+        } else if (strcmp(l, "replica") == 0 && arg) {
+            FILE *f = fopen(arg, "w");
+            if (!f) {
+                die("replica");
+            }
+            for (size_t i = 0; i < nrep; i++) {
+                fprintf(f, "%s\n", rep_ev[i]);
+            }
+            fclose(f);
         } else {
             printf("FAIL unknown script line %s\n", l);
             return 1;

@@ -15,7 +15,14 @@
  *   cut         ends every open stream (the relay may end any stream at any time)
  *   drop-down   drops the next record posted to any down lane (the phone sees a gap)
  *   dup-up      delivers the next record posted to any up lane twice (a replay)
- *   state       200 with "mailboxes N channels N held N" */
+ *   state       200 with "mailboxes N channels N held N"
+ *   down?MS     closes every connection and refuses new ones for MS (the network went away)
+ *   mute?MS     open streams get nothing for MS, not even the keepalive (a connection that died
+ *               without a word); they stay open
+ * Environment: FAKE_RELAY_PORT binds that port (to restart a killed relay where it was);
+ * FAKE_RELAY_STATE keeps the mailboxes and channels in that file, as the Worker keeps them in
+ * storage (held records are memory only, so a restart is a gap); FAKE_RELAY_BEAT_MS is the
+ * keepalive (default 15000). Event ids start from the clock, so a new life never repeats one. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -81,9 +88,11 @@ typedef struct {
 static mailbox mbs[MAX_MB];
 static held hold[MAX_HELD];
 static conn conns[MAX_CONN];
-static unsigned long long next_id = 1;
+static unsigned long long next_id = 1, first_id = 1;
 static const char *invite;
 static int drop_down, dup_up;
+static long long beat_ms = 15000, down_until, mute_until;
+static const char *state_file;
 
 static long long now_ms(void) {
     struct timespec ts;
@@ -366,7 +375,7 @@ static void start_stream(conn *c, int kind, int mb, const unsigned char *ch, con
             known = known || (belongs(c, &hold[i]) && hold[i].id <= n);
         }
         ack(c, n);
-        c->sent = n < next_id ? n : 0; /* an id it does not know: all it holds */
+        c->sent = n >= first_id && n < next_id ? n : 0; /* an id it does not know: all it holds */
         (void)known;
     }
     c->beat_ms = now_ms();
@@ -407,6 +416,70 @@ static const char *header(const char *head, const char *name, char *out, size_t 
 }
 
 /* PATH's segments after /v1/m/: M, then optionally "c", C, LANE, or "up", or "c" alone. */
+static void hex16(const unsigned char *b, char out[33]) {
+    for (int i = 0; i < 16; i++) {
+        (void)snprintf(out + 2 * i, 3, "%02x", b[i]);
+    }
+}
+
+static int unhex16(const char *h, unsigned char out[16]) {
+    for (int i = 0; i < 16; i++) {
+        unsigned v;
+        if (sscanf(h + 2 * i, "%2x", &v) != 1) {
+            return -1;
+        }
+        out[i] = (unsigned char)v;
+    }
+    return 0;
+}
+
+/* The mailboxes and channels, as the Worker keeps them in storage. */
+static void save_state(void) {
+    char tmp[4096];
+    FILE *f;
+    if (!state_file) {
+        return;
+    }
+    (void)snprintf(tmp, sizeof tmp, "%s.tmp", state_file);
+    if (!(f = fopen(tmp, "w"))) {
+        return;
+    }
+    for (int i = 0; i < MAX_MB; i++) {
+        char h[33];
+        if (!mbs[i].used) {
+            continue;
+        }
+        hex16(mbs[i].id, h);
+        fprintf(f, "M %s\n", h);
+        for (int k = 0; k < mbs[i].nch; k++) {
+            hex16(mbs[i].ch[k].id, h);
+            fprintf(f, "C %s %d %lld\n", h, mbs[i].ch[k].kind, mbs[i].ch[k].expires_ms);
+        }
+    }
+    fclose(f);
+    (void)rename(tmp, state_file);
+}
+
+static void load_state(void) {
+    char line[256];
+    int mb = -1;
+    FILE *f = state_file ? fopen(state_file, "r") : NULL;
+    while (f && fgets(line, sizeof line, f)) {
+        if (line[0] == 'M' && mb + 1 < MAX_MB && unhex16(line + 2, mbs[mb + 1].id) == 0) {
+            mbs[++mb].used = 1;
+            mbs[mb].nch = 0;
+        } else if (line[0] == 'C' && mb >= 0 && mbs[mb].nch < MAX_CH) {
+            channel *ch = &mbs[mb].ch[mbs[mb].nch];
+            if (unhex16(line + 2, ch->id) == 0 && sscanf(line + 35, "%d %lld", &ch->kind, &ch->expires_ms) == 2) {
+                mbs[mb].nch++;
+            }
+        }
+    }
+    if (f) {
+        fclose(f);
+    }
+}
+
 static void handle(conn *c, const char *method, const char *path, const char *head, const char *body, size_t blen) {
     char auth[256], last[32], inv[256], ackv[32];
     const char *a = header(head, "Authorization", auth, sizeof auth);
@@ -433,6 +506,18 @@ static void handle(conn *c, const char *method, const char *path, const char *he
             reply(c, 204, "No Content", NULL, NULL);
         } else if (strcmp(act, "dup-up") == 0) {
             dup_up++;
+            reply(c, 204, "No Content", NULL, NULL);
+        } else if (strncmp(act, "down?", 5) == 0) {
+            down_until = now_ms() + atoll(act + 5);
+            for (int i = 0; i < MAX_CONN; i++) {
+                if (conns[i].fd >= 0 && &conns[i] != c) {
+                    conns[i].closing = 1;
+                    conns[i].outlen = 0; /* cut, not ended: nothing more is sent */
+                }
+            }
+            reply(c, 204, "No Content", NULL, NULL);
+        } else if (strncmp(act, "mute?", 5) == 0) {
+            mute_until = now_ms() + atoll(act + 5);
             reply(c, 204, "No Content", NULL, NULL);
         } else if (strcmp(act, "state") == 0) {
             char s[128];
@@ -725,6 +810,9 @@ static void try_request(conn *c) {
         memcpy(body, c->in + hl, blen);
         body[blen] = '\0';
         handle(c, method, path, head, body, blen);
+        if (strcmp(method, "PUT") == 0 || strcmp(method, "DELETE") == 0) {
+            save_state();
+        }
         free(body);
     }
     free(head);
@@ -751,6 +839,12 @@ int main(int argc, char **argv) {
     }
     invite = argc > 3 ? argv[3] : NULL;
     deadline = now_ms() + 1000LL * atoll(argv[2]);
+    state_file = getenv("FAKE_RELAY_STATE");
+    if (getenv("FAKE_RELAY_BEAT_MS")) {
+        beat_ms = atoll(getenv("FAKE_RELAY_BEAT_MS"));
+    }
+    first_id = next_id = (unsigned long long)now_ms() * 1000;
+    load_state();
     signal(SIGPIPE, SIG_IGN);
     for (int i = 0; i < MAX_CONN; i++) {
         conns[i].fd = -1;
@@ -762,6 +856,7 @@ int main(int argc, char **argv) {
     memset(&addr, 0, sizeof addr);
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((unsigned short)(getenv("FAKE_RELAY_PORT") ? atoi(getenv("FAKE_RELAY_PORT")) : 0));
     if (bind(lfd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(lfd, 64) != 0 ||
         getsockname(lfd, (struct sockaddr *)&addr, &alen) != 0) {
         die("bind");
@@ -790,9 +885,9 @@ int main(int argc, char **argv) {
             if (c->fd < 0) {
                 continue;
             }
-            if (c->stream != ST_NONE) {
+            if (c->stream != ST_NONE && now >= mute_until) {
                 send_held(c);
-                if (now - c->beat_ms > 15000) {
+                if (now - c->beat_ms > beat_ms) {
                     out_str(c, ": beat\n\n");
                     c->beat_ms = now;
                 }
@@ -820,8 +915,8 @@ int main(int argc, char **argv) {
                             break;
                         }
                     }
-                    if (fd >= 0 && slot < 0) {
-                        close(fd);
+                    if (fd >= 0 && (slot < 0 || now_ms() < down_until)) {
+                        close(fd); /* full, or the network is down */
                     } else if (fd >= 0) {
                         (void)fcntl(fd, F_SETFL, O_NONBLOCK);
                         memset(&conns[slot], 0, sizeof conns[slot]);
