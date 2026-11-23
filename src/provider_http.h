@@ -11,11 +11,19 @@
 
 #include <stddef.h>
 
+#include "cred.h"
 #include "net.h"
 #include "pic.h"
 #include "sse.h"
 
 typedef enum { PIC_AUTH_X_API_KEY, PIC_AUTH_BEARER, PIC_AUTH_X_GOOG_API_KEY } pic_auth_style;
+
+/* The header line that carries KEY in AUTH's style, into out. */
+void pic_auth_line(pic_auth_style auth, const char *key, char *out, size_t cap);
+/* The scalar at PATH ("$.data.limit_remaining") in JSON, as text, into out:
+ * 0 when there is one (a number as SQLite prints it), -1 when the text is
+ * not JSON or the path is missing or null. */
+int pic_json_get(const char *json, const char *path, char *out, size_t cap);
 
 /* A stream decoder for one API. begin() starts a fresh decode for one try;
  * event() takes each SSE event; finish() is called after the stream ended
@@ -87,6 +95,26 @@ typedef struct pic_content_shape {
     void (*image)(sqlite3_str *out, const char *mime, const char *base64);
 } pic_content_shape;
 
+/* A free check of a key: one GET that spends no tokens and sends no
+ * conversation. The adapter says what to ask and reads the answer; core
+ * sends the key, only to the model's base URL, and reads any refusal
+ * (401, 402, 429) as it reads one of a request. */
+typedef struct {
+    char path[96];           /* appended to the model's base URL */
+    pic_auth_style auth;     /* how the key goes */
+    const char *extra[2];    /* more header lines (static) */
+    size_t nextra;
+} pic_probe_request;
+
+typedef struct pic_provider_probe {
+    /* What to ask for M's provider. */
+    void (*request)(const pic_model *m, pic_probe_request *req);
+    /* Reads a 200 reply: H arrives as "valid" (PIC_KEY_OK); the adapter may
+     * fill remaining and currency, or make it PIC_KEY_CREDIT when the reply
+     * says nothing is left. NULL: a 200 means valid. */
+    void (*read)(const pic_model *m, const char *body, pic_key_health *h);
+} pic_provider_probe;
+
 typedef struct pic_provider_adapter {
     pic_api api;      /* the models.h API this adapter serves */
     const char *name; /* its wire name, as pic_api_name gives it and replies record */
@@ -104,9 +132,9 @@ typedef struct pic_provider_adapter {
     void (*norm_id)(char *buf, size_t cap, const char *id, const char *provider);
     const pic_content_shape *shapes; /* the shapes its request SQL names */
     size_t nshapes;
-    /* Reserved for checking a key without spending a request (the next
-     * landing); NULL, and core never calls it yet. */
-    int (*probe)(pic_net *net, pic_store *s, const pic_model *m, char *err, size_t errcap);
+    /* How to check a key without spending tokens (keyprobe.h); NULL: the
+     * API has no free check, and its keys are never probed. */
+    const pic_provider_probe *probe;
 } pic_provider_adapter;
 
 /* Registers A (static storage) for its API; a later one for the same API

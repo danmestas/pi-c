@@ -87,8 +87,9 @@ typedef struct {
 int pic_cred_get_as(const char *provider, const char *env, const char *literal, char *buf, size_t cap, pic_cred_used *used,
                     char *err, size_t errcap);
 /* The label PROVIDER's requests use for this process only (`--key`, RPC's
- * set_credential); a NULL label clears PROVIDER's, a NULL provider all. */
-void pic_cred_override(const char *provider, const char *label);
+ * set_credential); a NULL label clears PROVIDER's, a NULL provider all.
+ * -1 when it cannot be kept (every slot taken, or a name too long), else 0. */
+int pic_cred_override(const char *provider, const char *label);
 /* Whether PROVIDER has the key LABEL (default, a stored name, env when ENV is
  * set, file when LITERAL is given): 1 or 0. */
 int pic_cred_has(const char *provider, const char *label, const char *env, const char *literal);
@@ -133,6 +134,8 @@ typedef struct {
     long long checked_ms;     /* when it was learnt; for a failure, since when */
     double remaining;         /* credit left, when a provider says */
     int has_remaining;
+    char currency[8];         /* remaining's unit: "$", "\xc2\xa5", a code; "" is "$" */
+    long long probed_ms;      /* when a free check last ran, whatever it learnt; 0 never */
     char reason[200];         /* the provider's words, short */
 } pic_key_health;
 /* "ok", "invalid", "credit", "limited", "transient", "other" or "unknown". */
@@ -142,6 +145,10 @@ const char *pic_key_state_name(pic_key_state s);
 int pic_cred_health_note(const char *name, const pic_key_health *h);
 /* NAME's state into h: 1, or 0 with h->state PIC_KEY_UNKNOWN when none is kept. */
 int pic_cred_health_of(const char *name, pic_key_health *h);
+/* Notes that a free check of NAME ran at NOW_MS and learnt nothing about the
+ * key (no answer, a status that says nothing): a key with no record gets
+ * "other" with STATUS and REASON; one with a record keeps it. 0 or -1. */
+int pic_cred_health_probed(const char *name, long long now_ms, int status, const char *reason);
 /* The name the credential in use for PROVIDER is kept under, without
  * opening anything (pic_cred_get_as would give the same): 0, or -1 when there
  * is none. */

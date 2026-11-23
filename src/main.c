@@ -21,6 +21,7 @@
 #include "compact.h"
 #include "cred.h"
 #include "keyhealth.h"
+#include "keyprobe.h"
 #include "help.h"
 #include "hooks.h"
 #include "inbox.h"
@@ -208,6 +209,17 @@ static void catch_interrupt(void) {
     (void)sigaction(SIGINT, &sa, NULL);
 }
 
+/* catch_interrupt, and SIGTERM the same way: a standalone request that is stopped while its hooks
+ * run (before it is admitted) still ends its conversation. */
+static void catch_interrupt_and_term(void) {
+    struct sigaction sa;
+    catch_interrupt();
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_interrupt;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGTERM, &sa, NULL);
+}
+
 /* ---- models and settings ------------------------------------------------ */
 
 static int usage(void);
@@ -242,10 +254,10 @@ typedef struct {
     sqlite3_stmt *q;
     int json, all, available;
     char provider[64];
-} listing;
+} main_listing;
 
 static int list_model(void *ctx, const char *provider, const char *json) {
-    listing *l = ctx;
+    main_listing *l = ctx;
     char levels[96];
     if (strcmp(provider, l->provider) != 0) {
         (void)snprintf(l->provider, sizeof l->provider, "%s", provider);
@@ -269,7 +281,7 @@ static int list_model(void *ctx, const char *provider, const char *json) {
 /* pic models: the catalog (Pi's) plus the models file, for providers with a
  * key unless --all; --refresh fetches fresher lists first. */
 static int models_command(int argc, char **argv) {
-    listing l;
+    main_listing l;
     sqlite3 *db = NULL;
     int refresh = 0;
     memset(&l, 0, sizeof l);
@@ -378,10 +390,10 @@ static void print_usage(FILE *out) {
           "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
           "  pic models [--all] | models --default NAME | scoped-models --set PATTERN...\n"
-          "  pic auth login PROVIDER [--api-key] [--no-browser] | auth logout PROVIDER | auth status\n"
+          "  pic auth login PROVIDER [--api-key] [--no-browser] | auth logout PROVIDER | auth status [--check]\n"
           "  pic login PROVIDER | logout PROVIDER | keys\n"
           "  pic settings [KEY [VALUE] | --unset KEY] | trust [yes | no]\n"
-          "  pic prompts | skills | hooks | ps [--all] | usage --by-trial|--lapse | prune | bug TEXT\n"
+          "  pic prompts | skills | hooks | ps [--all] | usage --by-trial|--by-tool|--lapse | prune | bug TEXT\n"
           "  pic help [TOPIC]           the manual and reference: pic help lists the topics\n"
           "\n"
           "options:\n"
@@ -948,6 +960,7 @@ typedef struct {
     int stored_active; /* the provider's key in use is a stored one */
     long long now;
     int stored; /* stored credentials seen */
+    const char *only; /* just this provider's keys; NULL: all */
 } status_ctx;
 
 static int status_entry(void *ctx, const pic_cred_entry *e) {
@@ -981,6 +994,9 @@ static int status_provider(void *ctx, const char *provider) {
     pic_model m;
     char err[256], name[128];
     pic_cred_source src;
+    if (c->only && strcmp(c->only, provider) != 0) {
+        return 0;
+    }
     (void)snprintf(name, sizeof name, "%s/x", provider);
     if (pic_model_resolve(name, &m, err, sizeof err) != 0) {
         return 0;
@@ -1009,6 +1025,9 @@ static int status_orphan(void *ctx, const char *name, const char *kind, long lon
     (void)used_ms;
     c->stored++;
     (void)snprintf(provider, sizeof provider, "%.*s", (int)strcspn(name, ":"), name);
+    if (c->only && strcmp(c->only, provider) != 0) {
+        return 0;
+    }
     (void)snprintf(probe, sizeof probe, "%s/x", provider);
     if (pic_model_resolve(probe, &m, err, sizeof err) != 0 || strcmp(m.provider, provider) != 0) {
         printf("%-12s %-10s %-22s %s\n", provider, strchr(name, ':') ? strchr(name, ':') + 1 : "default", "API key",
@@ -1018,12 +1037,41 @@ static int status_orphan(void *ctx, const char *name, const char *kind, long lon
     return 0;
 }
 
-static int auth_status(void) {
-    status_ctx c = {0, 0, (long long)(pic_platform_get()->wall_ns() / 1000000), 0};
+/* pic auth status [--check | --refresh] [--active] [PROVIDER]: the table of keys; with --check
+ * every key is first asked its provider's free check, with --refresh only those not checked in
+ * ten minutes, and without ever asking for the passphrase (what the terminal interface runs). */
+static int auth_status(int argc, char **argv) {
+    status_ctx c = {0, 0, (long long)(pic_platform_get()->wall_ns() / 1000000), 0, NULL};
+    pic_keyprobe_opts probe;
+    int check = 0;
+    memset(&probe, 0, sizeof probe);
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--check") == 0) {
+            check = probe.force = 1;
+        } else if (strcmp(argv[i], "--refresh") == 0) {
+            check = probe.no_prompt = 1;
+        } else if (strcmp(argv[i], "--active") == 0) {
+            probe.active_only = 1;
+        } else if (argv[i][0] != '-' && !c.only) {
+            c.only = probe.provider = argv[i];
+        } else {
+            fprintf(stderr, "pic: auth status [--check | --refresh] [--active] [PROVIDER]: unknown argument %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (probe.active_only && !check) {
+        fputs("pic: --active needs --check or --refresh\n", stderr);
+        return 2;
+    }
     if (!pic_userdb(NULL, 0)) {
         fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
         return 1;
     }
+    if (check && pic_keyprobe(&probe) < 0) {
+        fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
+        return 1;
+    }
+    c.now = (long long)(pic_platform_get()->wall_ns() / 1000000);
     (void)pic_providers_each(status_provider, &c);
     c.stored = 0;
     (void)pic_cred_each(status_orphan, &c);
@@ -1070,8 +1118,8 @@ static int user_command(int argc, char **argv, const char *workspace) {
     if (strcmp(argv[0], "auth") == 0 && argc >= 3 && strcmp(argv[1], "import") == 0) {
         return import_command(argc - 2, argv + 2);
     }
-    if (strcmp(argv[0], "auth") == 0 && argc == 2 && strcmp(argv[1], "status") == 0) {
-        return auth_status();
+    if (strcmp(argv[0], "auth") == 0 && argc >= 2 && strcmp(argv[1], "status") == 0) {
+        return auth_status(argc - 2, argv + 2);
     }
     if (strcmp(argv[0], "keys") == 0 && argc == 1) {
         int n = 0;
@@ -1591,10 +1639,13 @@ static int hook_conversation(pic_store *s, const char *session, char sid[64], in
 static void end_own(pic_store *s, const char *sid) {
     if (s->hooks && sid[0] && !quiet && !pic_hooks_owned(s->hooks)) {
         char saved[PIC_ERR_CAP];
+        int interrupted = pic_interrupted;
         (void)snprintf(saved, sizeof saved, "%s", s->err);
+        pic_interrupted = 0; /* the signal that stopped the request must not stop the hook that tells of it */
         if (pic_hooks_session_end(s, sid, "other") != 0) {
             fprintf(stderr, "pic: warning: SessionEnd hooks: %s\n", s->err);
         }
+        pic_interrupted = interrupted;
         (void)snprintf(s->err, sizeof s->err, "%s", saved);
     }
 }
@@ -1634,6 +1685,9 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     }
     /* Hooks see the conversation before the prompt is admitted, so a new one
      * gets its id now; UserPromptSubmit may reject the prompt. */
+    if (s->hooks) {
+        catch_interrupt_and_term();
+    }
     if (s->hooks && hook_conversation(s, session, sid, &fresh, text, &first) != 0) {
         free(expanded);
         end_own(s, sid);
@@ -1728,12 +1782,12 @@ static const char *rpc_workspace;
 static int rpc_exec_seconds;
 
 static int rpc_prompt(pic_store *s, const char *model, const char *thinking, const char *session, const char *new_id,
-                      const char *text, pic_image *images, size_t n, void (*admitted)(void *ctx), void *ctx) {
+                      const char *text, pic_image *images, size_t n, void (*on_admitted)(void *ctx), void *ctx) {
     const char *saved = thinking_opt;
     int rc;
     thinking_opt = thinking;
     ask_new_id = new_id;
-    ask_admitted = admitted;
+    ask_admitted = on_admitted;
     ask_admitted_ctx = ctx;
     rc = ask(s, rpc_workspace, model, NULL, rpc_exec_seconds, session, text, images, n);
     thinking_opt = saved;
@@ -2559,8 +2613,12 @@ static int rpc_set_credential(pic_rpc_call *c) {
         (void)snprintf(c->err, sizeof c->err, "unknown provider %s", provider);
     } else {
         if (pic_cred_has(provider, label, m.key_env, m.key_literal)) {
-            pic_cred_override(provider, label); /* this process's requests only; pic auth use saves a choice */
-            rc = 0;
+            /* this process's requests only; pic auth use saves a choice */
+            if (pic_cred_override(provider, label) == 0) {
+                rc = 0;
+            } else {
+                (void)snprintf(c->err, sizeof c->err, "too many providers with a chosen key in this process");
+            }
         } else {
             (void)snprintf(c->err, sizeof c->err, "%s has no key named \"%.40s\": pic auth status lists its keys", provider,
                            label);
@@ -2890,7 +2948,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "pic: no key \"%s\" for %s (pic auth status lists its keys)\n", key_opt, km.provider);
             return 2;
         }
-        pic_cred_override(km.provider, key_opt);
+        if (pic_cred_override(km.provider, key_opt) != 0) {
+            fprintf(stderr, "pic: --key: cannot keep \"%s\" for %s\n", key_opt, km.provider);
+            return 2;
+        }
     }
     if (i < argc && strcmp(argv[i], "ps") == 0) { /* picu_proc in ~/.pic/pic.sqlite */
         return pic_ps_command(argc - i - 1, argv + i + 1);
@@ -3416,6 +3477,9 @@ int main(int argc, char **argv) {
     } else if (strcmp(argv[i], "usage") == 0 && argc - i >= 2 && strcmp(argv[i + 1], "--by-trial") == 0 &&
                (argc - i == 2 || (argc - i == 3 && strcmp(argv[i + 2], "--json") == 0))) {
         rc = pic_usage_by_trial(&s, argc - i == 3, stdout);
+    } else if (strcmp(argv[i], "usage") == 0 && argc - i >= 2 && strcmp(argv[i + 1], "--by-tool") == 0 &&
+               (argc - i == 2 || (argc - i == 3 && strcmp(argv[i + 2], "--json") == 0))) {
+        rc = pic_usage_by_tool(&s, argc - i == 3, stdout);
     } else if (strcmp(argv[i], "usage") == 0 && argc - i >= 2 && strcmp(argv[i + 1], "--lapse") == 0 &&
                (argc - i == 2 || (argc - i == 3 && strcmp(argv[i + 2], "--json") == 0))) {
         rc = pic_lapse_report(s.db, argc - i == 3, stdout);

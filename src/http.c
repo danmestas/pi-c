@@ -26,10 +26,10 @@ static int http_fail(pic_http_resp *r, const char *fmt, ...) {
     return -1;
 }
 
-void pic_http_resp_init(pic_http_resp *r, pic_http_body_fn on_body, void *ctx) {
+void pic_http_resp_init(pic_http_resp *r, pic_http_body_fn body_fn, void *ctx) {
     memset(r, 0, sizeof *r);
     r->state = S_STATUS;
-    r->on_body = on_body;
+    r->on_body = body_fn;
     r->ctx = ctx;
 }
 

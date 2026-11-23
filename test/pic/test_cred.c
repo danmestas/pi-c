@@ -358,6 +358,17 @@ static void test_named(void) {
     assert(pic_cred_get_as("fake", "PIC_TEST_NAMED_KEY", "", key, sizeof key, &used, err, sizeof err) == -1);
     assert(strstr(err, "nosuch") && strstr(err, "pic auth status"));
     pic_cred_override(NULL, NULL);
+    /* Every per-provider slot full: the next provider is refused, not dropped silently. */
+    for (int i = 0; i < 16; i++) {
+        char pn[16];
+        (void)snprintf(pn, sizeof pn, "prov%d", i);
+        assert(pic_cred_override(pn, "default") == 0);
+    }
+    assert(pic_cred_override("prov16", "default") == -1);
+    assert(pic_cred_override("prov3", "other") == 0); /* an existing provider still changes */
+    assert(pic_cred_override("prov3", NULL) == 0);    /* and clearing frees a slot */
+    assert(pic_cred_override("prov16", "default") == 0);
+    pic_cred_override(NULL, NULL);
 
     /* Health: kept per credential name, never with key text. */
     assert(pic_cred_health_of("fake:second", &h) == 0 && h.state == PIC_KEY_UNKNOWN);

@@ -61,7 +61,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 47 |
-| bundled | 47 |
+| bundled | 49 |
 | client | 36 |
 | root | 1 |
 | data | 6 |
@@ -109,6 +109,8 @@ Generated; do not edit between the markers.
 | `src/input.h` | core | - | os | input helpers interface |
 | `src/keyhealth.c` | bundled | credential | vendor | what a provider's refusal means for a key (vendor wording as data rows), and the words and swap choices for a key's state |
 | `src/keyhealth.h` | bundled | credential | vendor | key health interface; the root registers its classifier |
+| `src/keyprobe.c` | bundled | credential | vendor | free checks of a key: asks each provider's probe at once in worker threads and records the answers; what to ask is the adapters' |
+| `src/keyprobe.h` | bundled | credential | vendor | free key check interface; pic auth status and the terminal interface call it |
 | `src/listings.c` | bundled | rpc-command | pi | get_available_models and get_commands: the catalog, the models file, templates and skills in Pi's shapes |
 | `src/listings.h` | bundled | rpc-command | pi | listings interface |
 | `src/loop.c` | core | - | durability | admission, effects, recovery, generations; runs the compaction it is told to; still holds pricing and error wording |

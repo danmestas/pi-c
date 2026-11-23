@@ -402,7 +402,16 @@ static long gemini_cache_long(const pic_model *m) {
     return 300;
 }
 
+/* A free check: the models list says the key is valid or refused. */
+static void gemini_probe_request(const pic_model *m, pic_probe_request *req) {
+    (void)m;
+    (void)snprintf(req->path, sizeof req->path, "/models");
+    req->auth = PIC_AUTH_X_GOOG_API_KEY;
+}
+
+static const pic_provider_probe gemini_probe = {gemini_probe_request, NULL};
+
 /* Tool-call ids take the default rule, and no images are sent. */
 const pic_provider_adapter pic_gemini_adapter = {
-    PIC_API_GEMINI, "google-generative-ai", gemini_open, gemini_cache_long, NULL, NULL, 0, NULL,
+    PIC_API_GEMINI, "google-generative-ai", gemini_open, gemini_cache_long, NULL, NULL, 0, &gemini_probe,
 };

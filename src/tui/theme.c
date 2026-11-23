@@ -364,11 +364,11 @@ int tui_color_parse(const char *s, tui_color *out, char *err, size_t errcap)
 typedef struct {
     char *p;
     size_t n, cap;
-} msg;
+} theme_msg;
 
-static void msg_add(msg *m, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void msg_add(theme_msg *m, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
-static void msg_add(msg *m, const char *fmt, ...)
+static void msg_add(theme_msg *m, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
@@ -424,7 +424,7 @@ int tui_theme_parse(const char *json, size_t n, const char *label, tui_theme *ou
     int seen[TUI_T_N] = {0};
     int bad = 0, missing = 0;
     char other[2048], miss[2048];
-    msg om = {other, 0, sizeof other}, mm = {miss, 0, sizeof miss};
+    theme_msg om = {other, 0, sizeof other}, mm = {miss, 0, sizeof miss};
     if (err && errcap)
         err[0] = '\0';
     if (!root) {
@@ -520,7 +520,7 @@ int tui_theme_parse(const char *json, size_t n, const char *label, tui_theme *ou
     }
     if (bad || missing) {
         if (err && errcap) {
-            msg e = {err, 0, errcap};
+            theme_msg e = {err, 0, errcap};
             msg_add(&e, "Invalid theme \"%s\":\n", label);
             if (missing)
                 msg_add(&e, "\nMissing required color tokens:\n%s\nPlease add these colors to your theme's \"colors\" object.\n"

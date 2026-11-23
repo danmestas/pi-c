@@ -6,7 +6,7 @@
 
 #include "sse.h"
 
-int pic_sse_init(pic_sse *p, size_t line_cap, size_t data_cap, pic_sse_event_fn on_event, void *ctx) {
+int pic_sse_init(pic_sse *p, size_t line_cap, size_t data_cap, pic_sse_event_fn event_fn, void *ctx) {
     memset(p, 0, sizeof *p);
     p->line = malloc(line_cap + 1);
     p->data = malloc(data_cap + 1);
@@ -16,7 +16,7 @@ int pic_sse_init(pic_sse *p, size_t line_cap, size_t data_cap, pic_sse_event_fn 
     }
     p->line_cap = line_cap;
     p->data_cap = data_cap;
-    p->on_event = on_event;
+    p->on_event = event_fn;
     p->ctx = ctx;
     return 0;
 }

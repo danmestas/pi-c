@@ -495,7 +495,7 @@ static int att_orphans(att_state *a, int failed) {
 /* -i: the child's stderr, and its end. A request it ran ends in the
  * journal (agent_end); what kept it from running is said here. */
 static int att_reap(att_state *a) {
-    char buf[512];
+    char buf[sizeof a->err]; /* as large as what is kept: the cut-to-the-tail case is then reachable */
     ssize_t got;
     int status = 0, failed = 0;
     pid_t done;

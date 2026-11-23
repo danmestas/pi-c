@@ -912,9 +912,9 @@ typedef struct {
     size_t plan_len, nedits;
     char **old_text, **new_text;
     pic_tool_args args;
-} pending;
+} loop_pending;
 
-static void pending_free(pending *p) {
+static void pending_free(loop_pending *p) {
     for (size_t i = 0; i < p->nedits; i++) {
         free(p->old_text[i]);
         free(p->new_text[i]);
@@ -931,7 +931,7 @@ static void pending_free(pending *p) {
     free(p->plan);
 }
 
-static int load_edits(pic_store *s, const char *input, pending *p) {
+static int load_edits(pic_store *s, const char *input, loop_pending *p) {
     sqlite3_stmt *q = NULL;
     size_t cap = 0;
     int step;
@@ -984,7 +984,7 @@ static void session_id_of(pic_store *s, sqlite3_int64 submission, char out[64]) 
  * undecided, and an undecided call does not run. A deny commits with the
  * call's skipped result. 0: run it; 1: not run (journaled, or Ctrl-C);
  * -1 on error. */
-static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const pending *p, const char *input) {
+static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const loop_pending *p, const char *input) {
     sqlite3_int64 rows = 0, interrupted = 0;
     char *reason = NULL;
     int rc = 0;
@@ -1189,7 +1189,7 @@ static void stale_edit_note(pic_store *s, sqlite3_int64 submission, const char *
  * unseen: it is not run. Its result shows the file as it now is, which
  * counts as seeing it, so writing again goes through. 0: run it; 1: not run
  * (journaled); -1 on error. */
-static int stale_write_gate(pic_store *s, sqlite3_int64 submission, const char *workspace, const pending *p,
+static int stale_write_gate(pic_store *s, sqlite3_int64 submission, const char *workspace, const loop_pending *p,
                             const char *input) {
     char other[64], *text, *result;
     size_t n;
@@ -1246,7 +1246,7 @@ static int stale_write_gate(pic_store *s, sqlite3_int64 submission, const char *
     " WHERE e.submission_id=? AND f.state='intent' ORDER BY f.entry_seq, f.ordinal"
 
 /* A row of PENDING_SQL into p (its input into *input); 0, or -1. */
-static int load_pending(pic_store *s, sqlite3_stmt *q, pending *p, char **input) {
+static int load_pending(pic_store *s, sqlite3_stmt *q, loop_pending *p, char **input) {
     p->effect = sqlite3_column_int64(q, 0);
     p->tool = dup_col(q, 1);
     *input = dup_col(q, 2);
@@ -1284,7 +1284,7 @@ static int load_pending(pic_store *s, sqlite3_stmt *q, pending *p, char **input)
 }
 
 /* The argument strings p holds, as the tool's arguments. */
-static void pending_args(pending *p) {
+static void pending_args(loop_pending *p) {
     p->args.path = p->path;
     p->args.content = p->content;
     p->args.command = p->command;
@@ -1299,7 +1299,7 @@ static void pending_args(pending *p) {
  * pending, 0 after running one, -1 on error. */
 static int run_pending_effect(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 submission) {
     sqlite3_stmt *q = NULL;
-    pending p;
+    loop_pending p;
     char *input = NULL;
     int rc, step;
     memset(&p, 0, sizeof p);
@@ -1360,7 +1360,7 @@ static int parallel_batch(pic_store *s, sqlite3_int64 submission) {
 typedef struct par_batch par_batch;
 typedef struct {
     par_batch *batch;
-    pending p;
+    loop_pending p;
     char *input, *key;
     started_ctx started;
     partial_ctx partial;
@@ -1538,7 +1538,7 @@ static int run_parallel(pic_store *s, const char *workspace, int exec_seconds, s
     }
     for (size_t i = 0; rc == 0 && i < b.n && !pic_interrupted; i++) {
         par_item *it = &b.items[i];
-        pending *p = &it->p;
+        loop_pending *p = &it->p;
         int gate = pre_tool_gate(s, submission, p, it->input);
         if (gate == 0) {
             gate = stale_write_gate(s, submission, workspace, p, it->input);
@@ -3565,6 +3565,53 @@ int pic_usage_by_trial(pic_store *s, int json, FILE *out) {
                     (long long)sqlite3_column_int64(q, 1), (long long)sqlite3_column_int64(q, 2),
                     (long long)sqlite3_column_int64(q, 3), (long long)sqlite3_column_int64(q, 4),
                     (long long)sqlite3_column_int64(q, 5), (long long)sqlite3_column_int64(q, 6), sqlite3_column_double(q, 7));
+        }
+    }
+    sqlite3_finalize(q);
+    return step == SQLITE_DONE ? 0 : sql_fail(s);
+}
+
+/* pic usage --by-tool: per tool name, its calls and failures, and the requests that called it
+ * with what they used and cost. A request that called several tools counts toward each of them. */
+int pic_usage_by_tool(pic_store *s, int json, FILE *out) {
+    sqlite3_stmt *q = NULL;
+    int step;
+    if (sqlite3_prepare_v2(
+            s->db,
+            "SELECT tool, calls, failures, requests, input, output, cache_read, cache_write, cost,"
+            " json_object('tool', tool, 'calls', calls, 'failures', failures, 'requests', requests, 'input', input,"
+            "   'output', output, 'cacheRead', cache_read, 'cacheWrite', cache_write, 'cost', cost)"
+            " FROM (SELECT c.tool AS tool, sum(c.calls) AS calls, sum(c.failures) AS failures, count(g.id) AS requests,"
+            "  sum(coalesce(json_extract(g.usage,'$.pic_tokens.input'), json_extract(g.usage,'$.input_tokens'),"
+            "    json_extract(g.usage,'$.prompt_tokens'), 0)) AS input,"
+            "  sum(coalesce(json_extract(g.usage,'$.pic_tokens.output'), json_extract(g.usage,'$.output_tokens'),"
+            "    json_extract(g.usage,'$.completion_tokens'), 0)) AS output,"
+            "  sum(coalesce(json_extract(g.usage,'$.pic_tokens.cacheRead'), json_extract(g.usage,'$.cache_read_input_tokens'), 0))"
+            "    AS cache_read,"
+            "  sum(coalesce(json_extract(g.usage,'$.pic_tokens.cacheWrite'), json_extract(g.usage,'$.cache_creation_input_tokens'), 0))"
+            "    AS cache_write,"
+            "  coalesce(sum(json_extract(g.usage,'$.pic_cost.total')), 0) AS cost"
+            "  FROM (SELECT tool, entry_seq, count(*) AS calls, sum(is_error) AS failures FROM pic_effect"
+            "   GROUP BY tool, entry_seq) c"
+            "  LEFT JOIN pic_generation g ON g.entry_seq = c.entry_seq AND g.state = 'done' AND g.purpose = 'reply'"
+            "   AND json_valid(g.usage) AND json_extract(g.usage,'$.imported') IS NULL"
+            "  GROUP BY c.tool) ORDER BY tool",
+            -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    if (!json) {
+        fprintf(out, "%-24s %8s %9s %8s %12s %12s %12s %12s %12s\n", "tool", "calls", "failures", "requests", "input", "output",
+                "cacheRead", "cacheWrite", "cost");
+    }
+    while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+        if (json) {
+            fprintf(out, "%s\n", (const char *)sqlite3_column_text(q, 9));
+        } else {
+            fprintf(out, "%-24s %8lld %9lld %8lld %12lld %12lld %12lld %12lld %12.6f\n",
+                    (const char *)sqlite3_column_text(q, 0), (long long)sqlite3_column_int64(q, 1),
+                    (long long)sqlite3_column_int64(q, 2), (long long)sqlite3_column_int64(q, 3),
+                    (long long)sqlite3_column_int64(q, 4), (long long)sqlite3_column_int64(q, 5),
+                    (long long)sqlite3_column_int64(q, 6), (long long)sqlite3_column_int64(q, 7), sqlite3_column_double(q, 8));
         }
     }
     sqlite3_finalize(q);

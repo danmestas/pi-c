@@ -593,10 +593,10 @@ typedef struct {
     const char *new_text;
     size_t new_len;
     char *old_lf, *new_lf;
-} match;
+} tool_match;
 
 static int by_pos(const void *a, const void *b) {
-    const match *x = a, *y = b;
+    const tool_match *x = a, *y = b;
     return x->pos < y->pos ? -1 : x->pos > y->pos;
 }
 
@@ -624,7 +624,7 @@ static char *plan_edit(const char *path_shown, const char *orig, size_t orig_len
     size_t body_len = orig_len - (bom ? 3 : 0), lf_len = 0, out_len = 0, at = 0;
     int crlf = memmem(body, body_len, "\r\n", 2) != NULL;
     char *lf = to_lf(body, body_len, &lf_len), *out = NULL, *plan = NULL;
-    match *m = calloc(a->nedits ? a->nedits : 1, sizeof *m);
+    tool_match *m = calloc(a->nedits ? a->nedits : 1, sizeof *m);
     *error = NULL;
     if (!lf || !m) {
         goto done;

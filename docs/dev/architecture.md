@@ -109,7 +109,7 @@ named `provider` stays its default. Which one a request uses (`cred.c`, `cred_ch
 provider's row, else its oldest named row, else the models file's literal, else the variable;
 `env` and `file` name the last two. A chosen label the provider lacks is an error, never a fall back.
 
-`picu_credential_health(name, state, reason, status, until_ms, checked_ms, remaining)` keeps, per
+`picu_credential_health(name, state, reason, status, until_ms, checked_ms, remaining, unit, probed_ms)` keeps, per
 credential name, the last thing a reply said: `ok`, `invalid`, `credit` or `limited` (transient
 and other failures are not written). `checked_ms` of a failure seen again keeps its first time. A
 variable's name is `env:VAR:` and twelve hex digits of HMAC-SHA256 over its value under a random
