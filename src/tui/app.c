@@ -4494,6 +4494,9 @@ static void fw_stop(app *a) {
     (void)kill(a->fw.pid, SIGKILL); /* it only reads; and a child may inherit a mask that holds SIGTERM */
     while (waitpid(a->fw.pid, NULL, 0) < 0 && errno == EINTR) {
     }
+    if (a->fw.in >= 0) {
+        close(a->fw.in);
+    }
     if (a->fw.out >= 0) {
         close(a->fw.out);
     }
@@ -4544,7 +4547,7 @@ static void fw_tick(app *a) {
     }
     if (!a->fw_on && !a->working && !a->quit && a->conversation[0] && now >= a->fw_retry_at) {
         const char *args[] = {"attach", "--session", a->conversation, "--from", "end", "--format", "json", NULL};
-        if (spawn(a, &a->fw, args) == 0) {
+        if (spawn_in(a, &a->fw, args, 1) == 0) { /* its stdin is its lifeline: it ends when this does */
             a->fw_on = 1;
             (void)snprintf(a->fw_conv, sizeof a->fw_conv, "%s", a->conversation);
         } else {

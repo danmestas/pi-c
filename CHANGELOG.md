@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-23
 
+- A terminal interface that is killed no longer leaves a `pic attach` behind: `pic attach` without `-i` now exits when the pipe or socket on its standard input closes, which also ends it when an ssh client disconnects.
 - Remote control speaks the relay's final protocol: the phone's page names each workspace and lists one workspace's conversations, drops nothing it should keep after a reconnect (each sync's key comes back on every event), marks messages typed at the terminal as such, and a connection is taken for dead after 45 seconds of silence instead of 35.
 - Remote control pairing is harder to interfere with: a phone that reconnects mid-pairing still pairs, a second phone scanning the same code cannot take the pairing over, a key pressed before `Pair "NAME"? [y/N]` is not taken as its answer, and the phone's name is shown quoted with control and bidi characters replaced; a phone that does not start a new session when asked is disconnected.
 

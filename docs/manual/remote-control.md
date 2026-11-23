@@ -20,6 +20,8 @@ request, then each message, tool call and result as it is saved, and keeps going
 - `--format text` prints short lines instead: what you sent, the reply, each tool call and the first
   line of its result, and how each request ended.
 - `--no-follow` prints what is saved and exits.
+- When its standard input is a pipe or a socket, as under `ssh host pic attach`, it exits once
+  that input closes, so a watcher whose other end has gone does not run on.
 
 Text the model is still streaming is not shown: a reply appears when it is complete.
 
