@@ -608,7 +608,7 @@ printf 'PASS: Up recalls the earlier messages of a continued conversation\n'
 mkdir "$T/log3" "$T/ws3" "$T/ws3/.pic" "$T/home/.pic/skills" "$T/home/.pic/skills/tui2demo"
 printf 'Be kind.\n' > "$T/ws3/AGENTS.md"
 printf -- '---\nname: tui2demo\ndescription: A demo skill\n---\nDo the demo.\n' > "$T/home/.pic/skills/tui2demo/SKILL.md"
-"$SERVER" "$T/port3" "$T/log3" 240 "sse:$V/markdown.sse" "sse:$V/done.sse" "sse:$V/done.sse" "hang:$V/done.sse:461" \
+"$SERVER" "$T/port3" "$T/log3" 240 "sse:$V/markdown.sse" "sse:$V/done.sse" "sse:$V/done.sse" "sse:$V/done.sse" "hang:$V/done.sse:461" \
     "sse:$V/markdown.sse" &
 spid3=$!
 trap 'kill "$spid2" "$spid3" 2>/dev/null || :; cleanup' EXIT HUP INT TERM
@@ -661,7 +661,8 @@ printf 'PASS: the header lists keys and loaded resources, the title names the di
 
 # "!!cmd" runs in the workspace and stays out of the context; "!cmd" goes to
 # the model in front of the next message; a failing command shows its exit
-# code; Esc cancels a running one; none run while a reply does. Alt+Up
+# code; Esc cancels a running one; one typed while a reply runs waits for it
+# and then runs, with no pause after the reply. Alt+Up
 # restores queued messages without stopping the reply.
 printf 'in-workspace\n' > "$T/ws3/marker.txt"
 drive3 bang tui -c <<'EOF2'
@@ -672,31 +673,32 @@ expect in-workspace
 wait 400
 send ok\r
 expect All done.
-wait 400
 send !printf ctx-out\r
 expect ctx-out
 wait 400
 send next\r
 expect All done.
-wait 400
 send !exit 3\r
 expect (exit 3)
-wait 400
-send !sleep 30\r
+send burst\r
+send !echo burst-ran\r
+expect $ echo burst-ran
+expect burst-ran
+send !sleep 31\r
+expect $ sleep 31
 expect Running... (esc to cancel)
 send \e
 expect (cancelled)
-wait 400
 send hold on\r
-expect All done.
+waitfile $T/log3/5.req
 send !echo nope\r
-expect a reply is running
+expect Follow-up: !echo nope
 send \x15
 send queued one\r
 expect Steering: queued one
 expect alt+up to edit all queued messages
 send \e[1;3A
-expect Restored 1 queued message to editor
+expect Restored 2 queued messages to editor
 expect > queued one
 wait 200
 send \e
@@ -1732,7 +1734,6 @@ expect Working
 waitfile $T/log9/5.req
 send \e
 expect Operation aborted
-wait 400
 send !echo from-bang\r
 expect from-bang
 wait 400
