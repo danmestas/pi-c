@@ -92,9 +92,9 @@ char *pic_rpc_messages(sqlite3 *db, const char *entries_json);
  * id), as malloc'd JSON; NULL when NAME does not resolve. */
 char *pic_rpc_model_json(const char *name, const char *display);
 
-/* Core's own commands for a client (rpc_core.c): settings, trust, the model
+/* Core's own commands for a client (rpc_core.c): settings and the settings list, trust, the model
  * scope, bug reports, paired phones, hooks and process records. */
-extern const pic_rpc_command pic_get_setting_rpc, pic_set_setting_rpc, pic_get_trust_rpc, pic_set_trust_rpc,
+extern const pic_rpc_command pic_get_setting_rpc, pic_set_setting_rpc, pic_get_settings_rpc, pic_get_trust_rpc, pic_set_trust_rpc,
     pic_get_scoped_rpc, pic_set_scoped_rpc, pic_report_bug_rpc, pic_get_phones_rpc, pic_get_hooks_rpc,
     pic_proc_start_rpc, pic_proc_end_rpc;
 

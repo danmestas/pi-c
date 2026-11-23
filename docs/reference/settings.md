@@ -2,7 +2,9 @@
 
 Settings live in `~/.pic/pic.sqlite`. Read and change them with `pic settings [KEY [VALUE]]` and
 `pic settings --unset KEY`, or in the terminal interface's `/settings`. Object settings take Pi's
-`settings.json` shape as JSON, for example `pic settings compaction '{"reserveTokens":16384}'`.
+`settings.json` shape as JSON, for example `pic settings compaction '{"reserveTokens":16384}'`, or one
+field by its dotted name: `pic settings compaction.reserveTokens 16384`. A setting in the panel's list
+takes only the values this table allows; pic refuses others and says which it takes.
 
 | Key | Type | Default | What it does |
 |---|---|---|---|

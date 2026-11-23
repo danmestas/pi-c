@@ -54,7 +54,8 @@ mode](../manual/rpc.md).
 | `get_changelog` | pic's: `data.text`, the changelog |
 | `get_compaction_settings` | pic's: `model` (optional); `data.compaction` and `data.branchSummary` as the settings apply |
 | `get_setting` | pic's: `key`; `data.value`, or null when unset |
-| `set_setting` | pic's: `key` and `value` (null removes it), or `key`, `path` and `json` for one field of a JSON setting |
+| `set_setting` | pic's: `key` and `value` (null removes it), or `key`, `path` and `json` for one field of a JSON setting; a key in the settings list takes only what it allows (a field by its dotted name too), others pass |
+| `get_settings` | pic's: `since`, `setting` (optional); `data.version` and `data.settings`, each row's `id`, `key`, `field`, `group`, `name`, `kind` (choice, number, text, picker), `values` and `labels` or `min` and `max`, `unit`, `default`, `defaultLabel`, `description`, `applies`, `stored`, `value` and `valid`; `data.unchanged` true when `version` still equals `since` |
 | `get_trust` | pic's: `path`; `data.trusted`: 1, 0, or -1 undecided |
 | `set_trust` | pic's: `path`, `trusted` |
 | `get_scoped_models` | pic's: `data.patterns`, Ctrl+P's scope |

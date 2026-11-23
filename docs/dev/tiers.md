@@ -67,7 +67,7 @@ Generated; do not edit between the markers.
 <!-- tiers:begin -->
 | Tier | Files |
 |---|---|
-| core | 50 |
+| core | 52 |
 | bundled | 51 |
 | client | 36 |
 | root | 1 |
@@ -162,6 +162,8 @@ Generated; do not edit between the markers.
 | `src/rpc.c` | core | - | pi | the RPC server; dispatches components' commands through its registry |
 | `src/rpc.h` | core | - | pi | RPC server interface and the RPC command registry |
 | `src/search.c` | bundled | - | pi | the grep, find and ls tools |
+| `src/settings.c` | core | - | pi | the settings list: what each setting is and allows |
+| `src/settings.h` | core | - | pi | the settings list: what each setting is and allows |
 | `src/skills.c` | bundled | - | pi | skill discovery and expansion |
 | `src/skills.h` | bundled | - | pi | skill interface |
 | `src/rpc_core.c` | core | rpc-command | pi | core's own commands for a client: settings, trust, the model scope, bug reports, phones, hooks, process records |

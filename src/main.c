@@ -38,6 +38,7 @@
 #include "prompts.h"
 #include "rewind.h"
 #include "rpc.h"
+#include "settings.h"
 #include "skills.h"
 #include "platform.h"
 #include "tui/remote.h"
@@ -2955,7 +2956,7 @@ static const pic_rpc_command main_set_credential = {"set_credential", "the key t
 static const pic_rpc_command *const rpc_commands[] = {
     &pic_rewind_rpc,      &pic_models_rpc,      &pic_commands_rpc,    &main_get_credentials, &main_set_credential,
     &pic_providers_rpc,   &pic_context_rpc,     &pic_files_rpc,       &pic_help_rpc,         &pic_changelog_rpc,
-    &pic_compaction_settings_rpc, &pic_get_setting_rpc, &pic_set_setting_rpc, &pic_get_trust_rpc, &pic_set_trust_rpc,
+    &pic_compaction_settings_rpc, &pic_get_setting_rpc, &pic_set_setting_rpc, &pic_get_settings_rpc, &pic_get_trust_rpc, &pic_set_trust_rpc,
     &pic_get_scoped_rpc,  &pic_set_scoped_rpc,  &pic_report_bug_rpc,  &pic_get_phones_rpc,   &pic_get_hooks_rpc,
     &pic_proc_start_rpc,  &pic_proc_end_rpc};
 
@@ -3323,18 +3324,25 @@ int main(int argc, char **argv) {
             return pic_settings_each(print_setting, NULL) == 0 ? 0 : 1;
         }
         if (argc - i == 2 && argv[i + 1][0] != '-') {
-            char *v = setting(argv[i + 1]);
+            const pic_setting_def *d = pic_settings_find(argv[i + 1]);
+            char *v = d && d->field ? pic_settings_stored(d) : setting(argv[i + 1]);
             if (v) {
                 puts(v);
             }
             free(v);
             return v ? 0 : 1;
         }
-        if (argc - i == 3 && strcmp(argv[i + 1], "--unset") == 0) {
-            return set_setting(argv[i + 2], NULL) == 0 ? 0 : 1;
-        }
-        if (argc - i == 3) {
-            return set_setting(argv[i + 1], argv[i + 2]) == 0 ? 0 : 1;
+        if (argc - i == 3) { /* the settings list's keys take only what it allows; a field by its dotted name */
+            int unset = strcmp(argv[i + 1], "--unset") == 0;
+            const char *key = argv[i + (unset ? 2 : 1)], *value = unset ? NULL : argv[i + 2];
+            const pic_setting_def *d = pic_settings_find(key);
+            char err[PIC_ERR_CAP] = "";
+            int saved = d ? pic_settings_write(d, value, err, sizeof err)
+                          : pic_settings_check_object(key, value, err, sizeof err) == 0 ? set_setting(key, value) : -1;
+            if (saved != 0) {
+                fprintf(stderr, "pic: %s\n", err[0] ? err : "cannot save the setting");
+            }
+            return saved == 0 ? 0 : 1;
         }
         return usage();
     }

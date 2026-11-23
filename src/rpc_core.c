@@ -10,6 +10,7 @@
 #include "hooks.h"
 #include "procs.h"
 #include "rpc.h"
+#include "settings.h"
 #include "userdb.h"
 
 static int rc_done(pic_rpc_call *c, sqlite3_str *t) {
@@ -27,14 +28,17 @@ static int rc_need(pic_rpc_call *c, const char *value, const char *field) {
     return 0;
 }
 
-/* get_setting key: {"value": the setting's text, or null when unset}. */
+/* get_setting key: {"value": the setting's text, or null when unset}. A
+ * field's dotted name (compaction.reserveTokens) reads that field. */
 static int rc_get_setting(pic_rpc_call *c) {
     char *key = pic_rpc_text(c, "$.key"), *v;
+    const pic_setting_def *d;
     sqlite3_str *t;
     if (rc_need(c, key, "key") != 0) {
         return -1;
     }
-    v = pic_setting(key);
+    d = pic_settings_find(key);
+    v = d && d->field ? pic_settings_stored(d) : pic_setting(key);
     t = sqlite3_str_new(NULL);
     sqlite3_str_appendall(t, "{\"value\":");
     if (v) {
@@ -48,15 +52,127 @@ static int rc_get_setting(pic_rpc_call *c) {
     return rc_done(c, t);
 }
 
+static void rc_text_or_null(sqlite3_str *t, const char *v) {
+    if (v) {
+        pic_rpc_quote(t, v);
+    } else {
+        sqlite3_str_appendall(t, "null");
+    }
+}
+
+static void rc_setting_row(sqlite3_str *t, const pic_setting_def *d) {
+    int valid = 1;
+    char *stored = pic_settings_stored(d), *value = pic_settings_effective(d, &valid);
+    sqlite3_str_appendall(t, "{\"id\":");
+    pic_rpc_quote(t, d->id);
+    sqlite3_str_appendall(t, ",\"key\":");
+    pic_rpc_quote(t, d->key);
+    sqlite3_str_appendall(t, ",\"field\":");
+    rc_text_or_null(t, d->field);
+    sqlite3_str_appendall(t, ",\"group\":");
+    pic_rpc_quote(t, d->group);
+    sqlite3_str_appendall(t, ",\"name\":");
+    pic_rpc_quote(t, d->name);
+    sqlite3_str_appendall(t, ",\"kind\":");
+    pic_rpc_quote(t, pic_settings_kind_name(d->kind));
+    if (d->kind == PIC_SET_CHOICE) {
+        sqlite3_str_appendall(t, ",\"values\":[");
+        for (size_t i = 0; i < PIC_SETTING_VALUES && d->values[i]; i++) {
+            sqlite3_str_appendall(t, i ? "," : "");
+            pic_rpc_quote(t, d->values[i]);
+        }
+        sqlite3_str_appendall(t, "],\"labels\":[");
+        for (size_t i = 0; i < PIC_SETTING_VALUES && d->values[i]; i++) {
+            sqlite3_str_appendall(t, i ? "," : "");
+            pic_rpc_quote(t, d->labels[i] ? d->labels[i] : d->values[i]);
+        }
+        sqlite3_str_appendall(t, "]");
+    }
+    if (d->kind == PIC_SET_NUMBER) {
+        sqlite3_str_appendf(t, ",\"min\":%lld,\"max\":%lld", d->min, d->max);
+    }
+    sqlite3_str_appendall(t, ",\"unit\":");
+    rc_text_or_null(t, d->unit);
+    sqlite3_str_appendall(t, ",\"default\":");
+    pic_rpc_quote(t, d->def);
+    sqlite3_str_appendall(t, ",\"defaultLabel\":");
+    {
+        const char *shown = d->def_label ? d->def_label : d->def;
+        for (size_t i = 0; !d->def_label && i < PIC_SETTING_VALUES && d->values[i]; i++) {
+            shown = strcmp(d->values[i], d->def) == 0 && d->labels[i] ? d->labels[i] : shown;
+        }
+        pic_rpc_quote(t, shown);
+    }
+    sqlite3_str_appendall(t, ",\"description\":");
+    pic_rpc_quote(t, d->description);
+    sqlite3_str_appendall(t, ",\"applies\":");
+    pic_rpc_quote(t, pic_settings_applies_name(d->applies));
+    sqlite3_str_appendall(t, ",\"stored\":");
+    rc_text_or_null(t, stored);
+    sqlite3_str_appendall(t, ",\"value\":");
+    pic_rpc_quote(t, value ? value : "");
+    sqlite3_str_appendf(t, ",\"valid\":%s}", valid ? "true" : "false");
+    free(stored);
+    free(value);
+}
+
+/* get_settings (since, setting optional): {"version": the change counter,
+ * "settings": every row of the list with its stored and effective value};
+ * {"version", "unchanged": true} when the counter still equals since; setting:
+ * only that row. */
+static int rc_get_settings(pic_rpc_call *c) {
+    char *since = pic_rpc_text(c, "$.since"), *id = pic_rpc_text(c, "$.setting");
+    long long version = pic_settings_version();
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    int first = 1;
+    if (since && *since && strtoll(since, NULL, 10) == version && version >= 0) {
+        sqlite3_str_appendf(t, "{\"version\":%lld,\"unchanged\":true}", version);
+    } else if (id && !pic_settings_find(id)) {
+        (void)snprintf(c->err, sizeof c->err, "no setting %.200s in the list", id);
+        sqlite3_free(sqlite3_str_finish(t));
+        free(since);
+        free(id);
+        return -1;
+    } else {
+        sqlite3_str_appendf(t, "{\"version\":%lld,\"settings\":[", version);
+        for (size_t i = 0; i < pic_settings_count(); i++) {
+            const pic_setting_def *d = pic_settings_at(i);
+            if (id && strcmp(id, d->id) != 0) {
+                continue;
+            }
+            sqlite3_str_appendall(t, first ? "" : ",");
+            first = 0;
+            rc_setting_row(t, d);
+        }
+        sqlite3_str_appendall(t, "]}");
+    }
+    free(since);
+    free(id);
+    return rc_done(c, t);
+}
+
 /* set_setting key value (null removes it), or key path json: one field of a
- * JSON setting, as Pi writes compaction.enabled. */
+ * JSON setting, as Pi writes compaction.enabled. A key the settings list
+ * knows takes only what it allows (a field by its dotted name too); other
+ * keys pass unchecked. */
 static int rc_set_setting(pic_rpc_call *c) {
     char *key = pic_rpc_text(c, "$.key"), *value = pic_rpc_text(c, "$.value"), *path = pic_rpc_text(c, "$.path"),
          *json = pic_rpc_text(c, "$.json");
     int rc = -1;
     if (rc_need(c, key, "key") == 0) {
-        rc = path ? (json ? pic_setting_set_json(key, path, json) : -1) : pic_setting_set(key, value);
-        if (rc != 0) {
+        const pic_setting_def *d = path ? pic_settings_find_path(key, path) : pic_settings_find(key);
+        if (path && !json) {
+            (void)snprintf(c->err, sizeof c->err, "the command needs json with path");
+        } else if (d && path) {
+            rc = pic_settings_check(d, json, c->err, sizeof c->err) == 0 ? pic_setting_set_json(key, path, json) : -1;
+        } else if (d) {
+            rc = pic_settings_write(d, value, c->err, sizeof c->err);
+        } else if (path) {
+            rc = pic_setting_set_json(key, path, json);
+        } else if (pic_settings_check_object(key, value, c->err, sizeof c->err) == 0) {
+            rc = pic_setting_set(key, value);
+        }
+        if (rc != 0 && !c->err[0]) {
             (void)snprintf(c->err, sizeof c->err, "could not save the setting %.200s", key);
         }
     }
@@ -224,6 +340,7 @@ static int rc_proc_end(pic_rpc_call *c) {
 #define CORE (PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE)
 const pic_rpc_command pic_get_setting_rpc = {"get_setting", "one of the user's settings", CORE, rc_get_setting};
 const pic_rpc_command pic_set_setting_rpc = {"set_setting", "saves one of the user's settings", CORE, rc_set_setting};
+const pic_rpc_command pic_get_settings_rpc = {"get_settings", "the settings list with each value", CORE, rc_get_settings};
 const pic_rpc_command pic_get_trust_rpc = {"get_trust", "whether a folder is trusted", CORE, rc_get_trust};
 const pic_rpc_command pic_set_trust_rpc = {"set_trust", "trusts a folder or not", CORE, rc_set_trust};
 const pic_rpc_command pic_get_scoped_rpc = {"get_scoped_models", "Ctrl+P's model scope", CORE, rc_get_scoped};

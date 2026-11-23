@@ -50,3 +50,4 @@ PIC_TEST_RC_PUSH_GAP_MS test seam: the least time between two notifications for 
 --detached internal: /rc starts pic remote with the key on an inherited pipe
 --login internal: the login agent (pic remote install) starts pic remote, which then waits or leaves instead of failing
 PIC_TEST_AGENT test seam: KIND:DIR, the login agent's mechanism and a directory of stand-ins for launchctl, systemctl and crontab, so no test touches the real ones
+scopedModels the settings list's row for Ctrl+P's scope, which set_scoped_models and /scoped-models keep, not a stored setting
