@@ -185,8 +185,8 @@ rm -f "$T/home/.pic/keybindings.json"
 rm -rf "$T/home/.pic/themes"
 drive reloadtheme truecolor --theme later <<'EOF2'
 expect Theme "later" not found
-send !!mkdir -p "$HOME/.pic/themes" && sed s/mine/later/ "$FIX/theme-mine.json" > "$HOME/.pic/themes/later.json"\r
-wait 500
+send !!mkdir -p "$HOME/.pic/themes" && sed s/mine/later/ "$FIX/theme-mine.json" > "$HOME/.pic/themes/t" && mv "$HOME/.pic/themes/t" "$HOME/.pic/themes/later.json"\r
+waitfile $HOME/.pic/themes/later.json
 send /reload\r
 expect reloaded
 send hello\r
