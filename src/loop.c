@@ -2900,7 +2900,20 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
     s->credential[0] = s->credential_label[0] = s->credential_provider[0] = '\0';
     s->key_state = s->key_status = 0;
     s->key_until_ms = 0;
-    if (provider->reply(provider, s, submission, turn, &reply, &retryable, err, sizeof err) != 0) {
+    { /* the reply's text, for followers, as it streams */
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(s->db, "SELECT session_id, (SELECT coalesce(max(seq), 0) FROM pic_entry) FROM pic_submission WHERE id = ?",
+                               -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(q, 1, submission);
+            if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) == SQLITE_TEXT) {
+                pic_live_begin(s, (const char *)sqlite3_column_text(q, 0), sqlite3_column_int64(q, 1));
+            }
+        }
+        sqlite3_finalize(q);
+    }
+    rc = provider->reply(provider, s, submission, turn, &reply, &retryable, err, sizeof err);
+    pic_live_end(s);
+    if (rc != 0) {
         if (!err[0]) {
             (void)snprintf(err, sizeof err, "provider failed");
         }

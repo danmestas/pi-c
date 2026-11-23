@@ -1205,6 +1205,7 @@ int pic_open(pic_store *s, const char *db_path) {
 }
 
 void pic_close(pic_store *s) {
+    pic_live_end(s);
     while (s->nleases) {
         pic_unlease(s, s->leases[0].session);
     }
@@ -1265,6 +1266,81 @@ int pic_bell_path(pic_store *s, const char *session, char *out, size_t cap) {
     }
     n = strlen(out);
     return n + sizeof ".bell" <= cap ? (memcpy(out + n, ".bell", sizeof ".bell"), 0) : st_fail(s, "database path too long");
+}
+
+int pic_live_path(pic_store *s, const char *session, char *out, size_t cap) {
+    size_t n;
+    if (lease_path(s, session, out, cap) != 0) {
+        return -1;
+    }
+    n = strlen(out);
+    return n + sizeof ".live" <= cap ? (memcpy(out + n, ".live", sizeof ".live"), 0) : st_fail(s, "database path too long");
+}
+
+void pic_live_begin(pic_store *s, const char *session, long long seq) {
+    char path[4096];
+    pic_live_end(s);
+    if (!s->lease_dir || !session || pic_live_path(s, session, path, sizeof path) != 0) {
+        s->err[0] = '\0';
+        return;
+    }
+    (void)unlink(path); /* one a dead process left */
+    s->live_path = strdup(path);
+    s->live_seq = seq;
+    s->live_fd = -1;
+}
+
+/* All of it, or -1. */
+static int live_write(int fd, const char *p, size_t n) {
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0 && errno == EINTR) {
+            continue;
+        }
+        if (w <= 0) {
+            return -1;
+        }
+        p += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+void pic_live_text(pic_store *s, const char *text, size_t len) {
+    if (!s->live_path || s->live_fd == -2 || len == 0) {
+        return;
+    }
+    if (s->live_fd == -1) {
+        char head[64];
+        int fd = open(s->live_path, O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0600);
+        int n = snprintf(head, sizeof head, "pic-live 1 %lld\n", s->live_seq);
+        if (fd < 0 || live_write(fd, head, (size_t)n) != 0) {
+            if (fd >= 0) {
+                close(fd);
+                (void)unlink(s->live_path);
+            }
+            s->live_fd = -2;
+            return;
+        }
+        s->live_fd = fd;
+    }
+    if (live_write(s->live_fd, text, len) != 0) { /* a follower sees it stop; the reply goes on */
+        close(s->live_fd);
+        s->live_fd = -2;
+    }
+}
+
+void pic_live_end(pic_store *s) {
+    if (!s->live_path) {
+        return;
+    }
+    if (s->live_fd >= 0) {
+        close(s->live_fd);
+    }
+    (void)unlink(s->live_path);
+    free(s->live_path);
+    s->live_path = NULL;
+    s->live_fd = -1;
 }
 
 #define STR_(x) #x

@@ -194,6 +194,9 @@ static void message_start(pic_events *e) {
 
 void pic_ev_delta(void *store, int thinking, const char *text, size_t len) {
     pic_events *e = ((pic_store *)store)->events;
+    if (!thinking) {
+        pic_live_text(store, text, len);
+    }
     if (!e || len == 0) {
         return;
     }
