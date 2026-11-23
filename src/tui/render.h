@@ -74,16 +74,14 @@ int tui_render_draw_split(tui_render *r, const char *const *lines, size_t n, siz
  * draw: by lines (negative: up), a page (dir -1 PageUp, 1 PageDown; Pi's
  * height less 4 lines), or to the start (end 0) or the end (end 1, which
  * follows again). 1 when the view moved. */
-/* Names KEYS (as keybindings write them) in the "Jump to latest message" hint. */
-void tui_render_jump_key(const char *keys);
 int tui_render_scroll(tui_render *r, long lines);
 int tui_render_page(tui_render *r, int dir);
 int tui_render_edge(tui_render *r, int end);
 
-/* Whether the view is scrolled up (the "Jump to latest message" label shows), and whether row y (0-based) is
- * the label's row. */
+/* Whether the view is scrolled up (the jump-to-latest button shows at the right of the viewport's last row),
+ * and whether column x, row y (0-based) is on the button. */
 int tui_render_scrolled(const tui_render *r);
-int tui_render_jump_hit(const tui_render *r, int y);
+int tui_render_jump_hit(const tui_render *r, int x, int y);
 
 /* A mouse button at column x, row y (0-based; TUI_MOUSE_PRESS, _DRAG or
  * _RELEASE, the left button) selects transcript text: a press in the
@@ -92,6 +90,9 @@ int tui_render_jump_hit(const tui_render *r, int y);
 int tui_render_mouse(tui_render *r, int what, int x, int y);
 /* The selected text (tui_selection_text), malloc'd; NULL when none. */
 char *tui_render_selection(tui_render *r);
+/* Fullscreen: the URL of the link drawn at transcript cell x, y (0-based), or
+ * NULL. malloc'd. */
+char *tui_render_link_at(tui_render *r, int x, int y);
 
 /* ---- transcript search (fullscreen; Pi's tui.altScreen.search*) --------------
  * A box at the top right of the screen takes a query; every match in the

@@ -64,7 +64,7 @@ here.
 - Pi's RPC mode is reachable only by the process that started it. pic also takes steers, follow-ups
   and aborts from any process (`pic send`) and shows a running conversation to any number of
   watchers (`pic attach`), through the journal; `/remote-control` (`/rc`, Claude Code's name)
-  shows how to drive it from a phone over ssh. Pi has no remote control: [remote
+  opens it on a paired phone, and `/rc ssh` shows how over ssh. Pi has no remote control: [remote
   control](remote-control.md). Pi has no remote control through a relay either: `pic remote` and
   pairing serve a paired phone end to end encrypted.
 
@@ -102,6 +102,9 @@ refused key stops the terminal interface's request with a prompt to switch key, 
   `COLORFGBG` rule ([themes](themes.md)).
 - When a reply is ready and the window is not focused, pic rings the bell and asks for a desktop
   notification; Pi sends neither ([the terminal interface](tui.md#when-a-reply-is-ready)).
+- Links are on in any terminal not known to lack them, where Pi lists the terminals that have them;
+  bare URLs and file paths in replies and tool output are links too, a path opens as a `file:///`
+  URL, and a click opens a link in fullscreen ([the terminal interface](tui.md#links)).
 
 ## Benchmarks
 

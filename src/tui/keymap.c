@@ -463,33 +463,6 @@ void tui_keymap_keys(const tui_keymap *m, size_t i, char *out, size_t cap)
         n += (size_t)snprintf(out + n, cap - n, "%s%s", j ? ", " : "", m->a[i].k[j].text);
 }
 
-/* A key that needs End, Home, PageUp or PageDown, which a Mac keyboard has only behind Fn. */
-static int needs_nav_key(const char *key)
-{
-    const char *b = strrchr(key, '+');
-    b = b ? b + 1 : key;
-    return strcmp(b, "end") == 0 || strcmp(b, "home") == 0 || strcmp(b, "pageUp") == 0 || strcmp(b, "pageDown") == 0;
-}
-
-void tui_keymap_hint(const char *keys, int mac, char *out, size_t cap)
-{
-    if (!cap)
-        return;
-    snprintf(out, cap, "%s", keys);
-    for (const char *p = keys; mac && *p;) {
-        size_t n = strcspn(p, ",");
-        char one[48];
-        snprintf(one, sizeof one, "%.*s", (int)(n < sizeof one ? n : sizeof one - 1), p);
-        if (!needs_nav_key(one)) {
-            snprintf(out, cap, "%s", one);
-            return;
-        }
-        p += n;
-        while (*p == ',' || *p == ' ')
-            p++;
-    }
-}
-
 void tui_keymap_alt_letters(const tui_keymap *m, char out[40])
 {
     size_t n = 0;

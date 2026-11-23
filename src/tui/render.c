@@ -359,14 +359,11 @@ int tui_render_finish(tui_render *r)
 #define ROW_END "\x1b[0m"
 /* Pi's scrollbar: a dim track, a lighter thumb (ScrollView's default styles). */
 /* Pi's scrollToEndIndicator, on its selected-row background. */
-/* The jump hint names the key bound to scrolling to the end (tui_render_jump_key). */
-static char jump_label[96] = " \xe2\x86\x93 Jump to latest message \xc2\xb7 ctrl+end ";
-#define JUMP_LABEL jump_label
-
-void tui_render_jump_key(const char *keys)
-{
-    (void)snprintf(jump_label, sizeof jump_label, " \xe2\x86\x93 Jump to latest message \xc2\xb7 %.50s ", keys && *keys ? keys : "ctrl+end");
-}
+/* The jump button: a reversed " \u2193 " at the right of the viewport's last row (a chat app's scroll-to-bottom
+ * button; no circle glyph is safe in every Mac font). Its keys are in /hotkeys, not on it. */
+#define JUMP_BUTTON " \xe2\x86\x93 "
+#define JUMP_W 3
+#define JUMP_MARGIN 1
 #define JUMP_STYLE "\x1b[7m"
 /* ScrollView's scrollbarHideDelayMs. */
 #define BAR_SHOW_MS 1000
@@ -468,13 +465,16 @@ static char *viewport_row(tui_render *r, size_t y, int bar, const tui_scrollbar 
     const char *line = i < r->sc.content ? content_at(r, i) : "";
     char *s;
     if (!r->sc.follow && r->sc.top < tui_scroll_max(&r->sc) && y + 1 == r->sc.height) {
-        /* Pi's jump-to-latest label, centered on the last row */
-        size_t cols = content_cols(r), w = tui_width(JUMP_LABEL, strlen(JUMP_LABEL)), fit, pad;
-        char buf[512];
-        fit = tui_fit(JUMP_LABEL, strlen(JUMP_LABEL), cols);
-        w = tui_width(JUMP_LABEL, fit);
-        pad = (cols - w) / 2;
-        (void)snprintf(buf, sizeof buf, "%*s" JUMP_STYLE "%.*s\x1b[0m", (int)pad, "", (int)fit, JUMP_LABEL);
+        /* the jump button over the right end of the last row */
+        size_t cols = content_cols(r), keep = cols > JUMP_W + 2 * JUMP_MARGIN ? cols - JUMP_W - 2 * JUMP_MARGIN : 0, fit, w;
+        char buf[1024];
+        fit = tui_fit(line, strlen(line), keep);
+        w = tui_width(line, fit);
+        if (keep && fit < 700)
+            (void)snprintf(buf, sizeof buf, "%.*s\x1b[0m%*s" JUMP_STYLE JUMP_BUTTON "\x1b[0m%*s", (int)fit, line,
+                           (int)(keep - w) + JUMP_MARGIN, "", JUMP_MARGIN, "");
+        else
+            (void)snprintf(buf, sizeof buf, "%s", "");
         s = strdup(buf);
     } else {
         char *m = match_line(r, line, i);
@@ -845,9 +845,11 @@ int tui_render_scrolled(const tui_render *r)
     return r->full && !r->sc.follow && r->sc.top < tui_scroll_max(&r->sc);
 }
 
-int tui_render_jump_hit(const tui_render *r, int y)
+int tui_render_jump_hit(const tui_render *r, int x, int y)
 {
-    return tui_render_scrolled(r) && y >= 0 && (size_t)y + 1 == r->sc.height;
+    size_t cols = content_cols(r);
+    return tui_render_scrolled(r) && y >= 0 && (size_t)y + 1 == r->sc.height && x >= 0 && cols > JUMP_W + 2 * JUMP_MARGIN &&
+           (size_t)x + JUMP_W + 2 * JUMP_MARGIN >= cols && (size_t)x < cols;
 }
 
 int tui_render_mouse(tui_render *r, int what, int x, int y)
@@ -876,6 +878,17 @@ int tui_render_mouse(tui_render *r, int what, int x, int y)
         return 0;
     }
     return 1;
+}
+
+char *tui_render_link_at(tui_render *r, int x, int y)
+{
+    size_t row = y > 0 ? (size_t)y : 0, i;
+    if (!r->full || row >= r->vh)
+        return NULL;
+    if (!r->sc.follow && r->sc.top < tui_scroll_max(&r->sc) && row + 1 == r->sc.height)
+        return NULL; /* the jump-to-latest label */
+    i = r->sc.top + row;
+    return i < r->sc.content ? tui_line_link_at(content_at(r, i), x > 0 ? (size_t)x : 0) : NULL;
 }
 
 char *tui_render_selection(tui_render *r)

@@ -26,6 +26,12 @@ static int collect(void *ctx, const char *bytes, size_t n) {
     return 0;
 }
 
+static int head_count(void *ctx, const pic_http_resp *r) {
+    (void)r;
+    ++*(int *)ctx;
+    return 0;
+}
+
 /* want_rc: 0 complete, -1 malformed (during feed or at end). */
 static void check(const char *in, size_t n, int want_rc, int want_status, const char *want_body, const char *want_err) {
     for (int bytewise = 0; bytewise < 2; bytewise++) {
@@ -93,6 +99,18 @@ int main(void) {
         pic_http_resp_init(&r, NULL, NULL);
         assert(pic_http_feed(&r, in, sizeof in - 1) == 0 && pic_http_done(&r));
         assert(r.status == 204 && strcmp(r.peer, "1") == 0);
+    }
+    { /* on_head: once, at the final response's headers, before any body byte (a quiet stream is up) */
+        const char in[] = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+        pic_http_resp r;
+        sink s;
+        int heads = 0;
+        memset(&s, 0, sizeof s);
+        pic_http_resp_init(&r, collect, &s);
+        r.on_head = head_count;
+        r.ctx = &heads;
+        assert(pic_http_feed(&r, in, sizeof in - 1) == 0);
+        assert(heads == 1 && r.status == 200 && !r.body_started);
     }
 
     /* Smuggling and corruption guards. */

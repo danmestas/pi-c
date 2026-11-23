@@ -170,7 +170,7 @@ static int headers_done(pic_http_resp *r) {
     } else {
         r->state = S_BODY_CLOSE;
     }
-    return 0;
+    return r->on_head ? r->on_head(r->ctx, r) : 0;
 }
 
 static int parse_chunk_size(pic_http_resp *r, const char *l, size_t n) {

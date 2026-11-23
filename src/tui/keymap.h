@@ -58,9 +58,6 @@ const char *tui_keymap_desc(size_t i);
 int tui_keymap_active(size_t i);
 /* The action's keys as written, ", "-separated ("" when it has none). */
 void tui_keymap_keys(const tui_keymap *m, size_t i, char *out, size_t cap);
-/* The keys (tui_keymap_keys's list) to name in a hint: on a Mac (MAC) the first one that needs no End, Home,
- * PageUp or PageDown key (the whole list when every key does), else the list as it is. */
-void tui_keymap_hint(const char *keys, int mac, char *out, size_t cap);
 /* The index of an action by name, or -1. */
 int tui_keymap_find(const char *name);
 /* The letters whose Alt chord some action is bound to (for tui_keys_alt_letters), NUL-terminated. */
