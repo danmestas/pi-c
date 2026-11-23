@@ -203,9 +203,14 @@ typedef struct {
     int npick, pick_at, picking;
     /* the model picker */
     char **mp_models, **mp_names, **mp_search;
+    char **mp_info; /* the row's price and key mark ("$3/$15 \xc2\xb7 key refused"), or "" */
+    int *mp_avail;  /* its provider has a key */
     long *mp_window;
     size_t *mp_order, mp_n;
     int nmodels, mp_open, mp_sel;
+    int mp_all; /* the list holds models with no key too (the picker's) */
+    int kp_model; /* m at the swap prompt: the model chosen next takes the refused message */
+    char *last_msg; /* the last message sent, for a refused one to go to another model */
     char mp_filter[128], default_model[160];
     app_child refresh; /* the background catalog refresh */
     int refreshing;
@@ -1337,6 +1342,8 @@ static int needs_login(app *a, const char *model) {
         return 0;
     }
     (void)snprintf(why, sizeof why, "%s has no credential: %s is not set and nothing is stored.", m.provider, m.key_env);
+    notice(a, YELLOW, "%s has no key yet: log in below, or Esc then Alt+P to pick another model (your message stays).",
+           m.provider);
     login_open(a, m.provider, why);
     return 1;
 }
@@ -1403,6 +1410,8 @@ static void start_request(app *a, const char *msg, const tui_attachment *images,
         return;
     }
     commit_user(a, msg);
+    free(a->last_msg);
+    a->last_msg = strdup(msg);
     n = run_spawn(a, args, 1);
     for (int i = 0; i < nfd; i++) {
         close(fds[i]);
@@ -2660,13 +2669,17 @@ static void app_models_free(app *a) {
         free(a->mp_models[i]);
         free(a->mp_names[i]);
         free(a->mp_search[i]);
+        free(a->mp_info[i]);
     }
     free(a->mp_models);
     free(a->mp_names);
     free(a->mp_search);
+    free(a->mp_info);
+    free(a->mp_avail);
     free(a->mp_window);
     free(a->mp_order);
-    a->mp_models = a->mp_names = a->mp_search = NULL;
+    a->mp_models = a->mp_names = a->mp_search = a->mp_info = NULL;
+    a->mp_avail = NULL;
     a->mp_window = NULL;
     a->mp_order = NULL;
     a->nmodels = 0;
@@ -2680,17 +2693,35 @@ static int model_rank(const app *a, const char *m) {
 
 /* The models of providers with a key (pic models --json), in Pi's order:
  * current, default, then by provider (stable). */
-static void load_models_in(app *a, int ranked);
+static void load_models_in(app *a, int ranked, int all);
 
-static void load_models(app *a) { load_models_in(a, 1); }
+static void load_models(app *a) { load_models_in(a, 1, 0); }
+
+/* A price per million tokens, short: $15, $2.5, $0.05. */
+static void fmt_price(double v, char *out, size_t cap) {
+    (void)snprintf(out, cap, v >= 10 ? "$%.0f" : v >= 1 ? "$%.3g" : "$%.2g", v);
+}
+
+/* The picker's words for how a provider's key stands (pic models --json's key), or NULL. */
+static const char *key_mark(const char *key) {
+    return !key                                ? NULL
+           : strcmp(key, "none") == 0          ? "no key"
+           : strcmp(key, "refused") == 0       ? "key refused"
+           : strcmp(key, "no credit") == 0     ? "out of credit"
+           : strcmp(key, "limited") == 0       ? "rate-limited"
+           : strcmp(key, "ChatGPT plan") == 0  ? "ChatGPT plan"
+                                               : NULL;
+}
 
 /* RANKED: the picker's order (model_rank); otherwise pic models' own, Pi's
- * registry order, which Ctrl+P cycles through. */
-static void load_models_in(app *a, int ranked) {
-    const char *args[] = {"models", "--json", NULL};
+ * registry order, which Ctrl+P cycles through. ALL: models whose provider has
+ * no key too (pic models --all), which the picker shows once something is typed. */
+static void load_models_in(app *a, int ranked, int all) {
+    const char *args[] = {"models", "--json", all ? "--all" : NULL, NULL};
     char *out = NULL;
     int cap = 0;
     app_models_free(a);
+    a->mp_all = all;
     if (run_sync(a, args, &out) != 0 || !out) {
         free(out);
         return;
@@ -2704,7 +2735,8 @@ static void load_models_in(app *a, int ranked) {
         *nl = '\0';
         if (a->nmodels == cap) {
             int c = cap ? cap * 2 : 128;
-            char **m1 = realloc(a->mp_models, (size_t)c * sizeof *m1), **m2, **m3;
+            char **m1 = realloc(a->mp_models, (size_t)c * sizeof *m1), **m2, **m3, **m4;
+            int *av;
             long *w;
             if (m1) {
                 a->mp_models = m1;
@@ -2717,11 +2749,19 @@ static void load_models_in(app *a, int ranked) {
             if (m3) {
                 a->mp_search = m3;
             }
+            m4 = realloc(a->mp_info, (size_t)c * sizeof *m4);
+            if (m4) {
+                a->mp_info = m4;
+            }
+            av = realloc(a->mp_avail, (size_t)c * sizeof *av);
+            if (av) {
+                a->mp_avail = av;
+            }
             w = realloc(a->mp_window, (size_t)c * sizeof *w);
             if (w) {
                 a->mp_window = w;
             }
-            if (!m1 || !m2 || !m3 || !w) {
+            if (!m1 || !m2 || !m3 || !m4 || !av || !w) {
                 break;
             }
             cap = c;
@@ -2731,14 +2771,33 @@ static void load_models_in(app *a, int ranked) {
         provider = jget(a, line, "$.provider");
         id = jget(a, line, "$.id");
         if (m && name && provider && id) {
-            char search[1024];
+            char search[1024], info[160] = "", in[16], outp[16];
+            char *key = jget(a, line, "$.key"), *avail = jget(a, line, "$.available");
+            char *cin = jget(a, line, "$.cost.input"), *cout = jget(a, line, "$.cost.output");
+            double ci = cin ? strtod(cin, NULL) : 0, co = cout ? strtod(cout, NULL) : 0;
+            const char *mark = key_mark(key);
+            size_t k = 0;
+            if (ci > 0 || co > 0) {
+                fmt_price(ci, in, sizeof in);
+                fmt_price(co, outp, sizeof outp);
+                k += (size_t)snprintf(info, sizeof info, "%s/%s", in, outp);
+            }
+            if (mark && k < sizeof info) {
+                (void)snprintf(info + k, sizeof info - k, "%s%s", k ? " \xc2\xb7 " : "", mark);
+            }
             (void)snprintf(search, sizeof search, "%s %s %s %s", id, provider, m, name);
             a->mp_models[a->nmodels] = m;
             a->mp_names[a->nmodels] = name;
             a->mp_search[a->nmodels] = strdup(search);
+            a->mp_info[a->nmodels] = strdup(info);
+            a->mp_avail[a->nmodels] = !avail || strcmp(avail, "1") == 0 || strcmp(avail, "true") == 0;
             a->mp_window[a->nmodels] = jnum(a, line, "$.contextWindow");
             a->nmodels++;
             m = name = NULL;
+            free(key);
+            free(avail);
+            free(cin);
+            free(cout);
         }
         free(m);
         free(name);
@@ -2750,22 +2809,73 @@ static void load_models_in(app *a, int ranked) {
     for (int i = 1; ranked && i < a->nmodels; i++) {
         for (int j = i; j > 0 && model_rank(a, a->mp_models[j]) < model_rank(a, a->mp_models[j - 1]); j--) {
             char *t;
+            int av;
             long w;
             t = a->mp_models[j], a->mp_models[j] = a->mp_models[j - 1], a->mp_models[j - 1] = t;
             t = a->mp_names[j], a->mp_names[j] = a->mp_names[j - 1], a->mp_names[j - 1] = t;
             t = a->mp_search[j], a->mp_search[j] = a->mp_search[j - 1], a->mp_search[j - 1] = t;
+            t = a->mp_info[j], a->mp_info[j] = a->mp_info[j - 1], a->mp_info[j - 1] = t;
+            av = a->mp_avail[j], a->mp_avail[j] = a->mp_avail[j - 1], a->mp_avail[j - 1] = av;
             w = a->mp_window[j], a->mp_window[j] = a->mp_window[j - 1], a->mp_window[j - 1] = w;
         }
     }
     a->mp_order = malloc(((size_t)a->nmodels + 1) * sizeof *a->mp_order);
 }
 
+/* How well the picker's FILTER names model I: 0 exactly (the whole name or
+ * its id), 1 as a prefix of the name, the id or a part of the id after a
+ * '/', 2 otherwise; 3 more when its provider has no key. */
+static int filter_rank(const app *a, size_t i, const char *filter) {
+    const char *m = a->mp_models[i], *id = strchr(m, '/');
+    size_t n = strlen(filter);
+    int r = 2;
+    id = id ? id + 1 : m;
+    if (n && !strchr(filter, ' ')) {
+        if (strcasecmp(m, filter) == 0 || strcasecmp(id, filter) == 0) {
+            r = 0;
+        } else if (strncasecmp(m, filter, n) == 0) {
+            r = 1;
+        } else {
+            for (const char *p = id; p; p = strchr(p, '/'), p = p ? p + 1 : NULL) {
+                if (strncasecmp(p + (*p == '~'), filter, n) == 0) {
+                    r = 1;
+                    break;
+                }
+            }
+        }
+    }
+    return r + (a->mp_avail[i] ? 0 : 3);
+}
+
+/* The picker's rows: Pi's fuzzy order, then exact and prefix matches first and
+ * models with no key last; those only once something is typed. */
 static void filter_models(app *a) {
+    size_t n = 0;
     a->mp_n = a->mp_order ? tui_fuzzy_filter(a->mp_filter, (const char *const *)a->mp_search, (size_t)a->nmodels, a->mp_order) : 0;
+    for (size_t i = 0; i < a->mp_n; i++) {
+        if (a->mp_avail[a->mp_order[i]] || a->mp_filter[strspn(a->mp_filter, " ")]) {
+            a->mp_order[n++] = a->mp_order[i];
+        }
+    }
+    a->mp_n = n;
+    for (size_t i = 1; i < a->mp_n; i++) { /* stable: the fuzzy order within a rank */
+        size_t at = a->mp_order[i];
+        int r = filter_rank(a, at, a->mp_filter);
+        size_t j = i;
+        while (j > 0 && filter_rank(a, a->mp_order[j - 1], a->mp_filter) > r) {
+            a->mp_order[j] = a->mp_order[j - 1];
+            j--;
+        }
+        a->mp_order[j] = at;
+    }
     a->mp_sel = 0;
 }
 
 static void use_model(app *a, int i, int save) {
+    char before[16];
+    int offered = 0;
+    ensure_level(a);
+    (void)snprintf(before, sizeof before, "%s", a->level);
     (void)snprintf(a->model, sizeof a->model, "%s", a->mp_models[i]);
     a->window = a->mp_window[i];
     if (save) {
@@ -2773,11 +2883,37 @@ static void use_model(app *a, int i, int save) {
         char *out = NULL;
         if (run_sync(a, args, &out) == 0) {
             (void)snprintf(a->default_model, sizeof a->default_model, "%s", a->model);
-            notice(a, DIM, "model %s, saved as the default", a->model);
+            notice(a, GREEN, "model %s, saved as the default: new conversations, pic ask and pic -p start on it", a->model);
+        } else {
+            notice(a, RED, "model %s, but it could not be saved as the default", a->model);
         }
         free(out);
     } else {
         notice(a, DIM, "model %s", a->model);
+    }
+    if (!a->mp_avail[i]) {
+        char provider[PIC_CRED_PROVIDER_CAP];
+        const char *slash = strchr(a->model, '/');
+        (void)snprintf(provider, sizeof provider, "%.*s", slash ? (int)(slash - a->model) : 0, a->model);
+        notice(a, YELLOW, "%s has no key yet: your next message opens its login (or /login now)", provider);
+    }
+    refresh_level(a);
+    for (int l = 0; l < a->nlvl; l++) {
+        offered |= strcmp(a->lvls[l], before) == 0;
+    }
+    if (before[0] && a->level[0] && strcmp(before, a->level) != 0) { /* never changed without a word */
+        notice(a, DIM, offered ? "thinking level %s, as last used with this model (was %s)"
+                               : "thinking level %s: this model does not offer %s",
+               a->level, before);
+    }
+    if (a->unfinished[0] && (a->kp.on || a->kp_model) && a->last_msg) { /* the refused message goes to this model */
+        char *msg = strdup(a->last_msg);
+        a->kp_model = 0;
+        if (msg && drop_unfinished(a) == 0) {
+            tui_editor_set(a->ed, msg);
+            notice(a, DIM, "Your message is back in the editor: Enter sends it to %s.", a->model);
+        }
+        free(msg);
     }
 }
 
@@ -2798,7 +2934,7 @@ static int refresh_catalog(app *a) {
 }
 
 static void open_models(app *a, const char *filter) {
-    load_models(a);
+    load_models_in(a, 1, 1);
     (void)snprintf(a->mp_filter, sizeof a->mp_filter, "%s", filter ? filter : "");
     filter_models(a);
     a->mp_open = 1;
@@ -2826,7 +2962,7 @@ static void pump_refresh(app *a) {
     a->refreshing = 0;
     if (a->mp_open) {
         char *selected = a->mp_n ? strdup(a->mp_models[a->mp_order[a->mp_sel]]) : NULL;
-        load_models(a);
+        load_models_in(a, 1, 1);
         filter_models(a);
         for (size_t i = 0; selected && i < a->mp_n; i++) {
             if (strcmp(a->mp_models[a->mp_order[i]], selected) == 0) {
@@ -2849,22 +2985,25 @@ static void picker_lines(app *a, tui_lines *tail) {
         char provider[64];
         int sel = first + r == a->mp_sel;
         (void)snprintf(provider, sizeof provider, "%.*s", slash ? (int)(slash - m) : 0, m);
-        (void)snprintf(line, sizeof line, "%s %s %s%s%s%s [%s]%s", sel ? "\xe2\x86\x92" : " ",
+        (void)snprintf(line, sizeof line, "%s %s %s%s%s%s [%s]%s%s%s", sel ? "\xe2\x86\x92" : " ",
                        strcmp(m, a->model) == 0 ? "\xe2\x9c\x93" : " ", slash ? slash + 1 : m,
                        strcmp(a->mp_names[i], slash ? slash + 1 : m) != 0 ? " (" : "",
                        strcmp(a->mp_names[i], slash ? slash + 1 : m) != 0 ? a->mp_names[i] : "",
                        strcmp(a->mp_names[i], slash ? slash + 1 : m) != 0 ? ")" : "", provider,
-                       strcmp(m, a->default_model) == 0 ? " \xc2\xb7 default" : "");
-        add_fit(tail, sel ? CYAN : "", line, a->cols);
+                       strcmp(m, a->default_model) == 0 ? " \xc2\xb7 default" : "", a->mp_info[i][0] ? " \xc2\xb7 " : "",
+                       a->mp_info[i]);
+        add_fit(tail, sel ? CYAN : a->mp_avail[i] ? "" : DIM, line, a->cols);
     }
     if (a->mp_n == 0) {
-        add_fit(tail, DIM, a->nmodels ? "  no model matches" : "  no models: no provider has a key (pic models --all lists them)", a->cols);
+        add_fit(tail, DIM, a->mp_filter[0] ? "  no model matches" : "  no provider has a key yet: type a name to see its models", a->cols);
     } else {
         (void)snprintf(line, sizeof line, "  (%d/%zu)%s", a->mp_sel + 1, a->mp_n,
                        a->refreshing ? "  refreshing the catalog\xe2\x80\xa6" : "");
         add_fit(tail, DIM, line, a->cols);
     }
-    add_fit(tail, DIM, "Only models from providers with a key are shown (pic models --all lists every one).", a->cols);
+    add_fit(tail, DIM,
+            "Prices: $ per million tokens in/out. Models with no key show once you type (pic models --all lists them).",
+            a->cols);
 }
 
 static void picker_key(app *a, const tui_key *k) {
@@ -4962,7 +5101,7 @@ static void overlay_key(app *a, const tui_key *k) {
 static void cycle_model(app *a, int dir) {
     patterns pl = {NULL, 0};
     int *list = NULL, n = 0, at = -1;
-    load_models_in(a, 0); /* one stable order: ranked, the current model would always come first (Pi's _cycleAvailableModel) */
+    load_models_in(a, 0, 0); /* one stable order: ranked, the current model would always come first (Pi's _cycleAvailableModel) */
     (void)pic_scoped_each(add_pattern, &pl);
     list = malloc(((size_t)a->nmodels + 1) * sizeof *list);
     for (int i = 0; list && pl.n == 0 && i < a->nmodels; i++) {
@@ -5227,7 +5366,7 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
         while (*q == ' ') {
             q++;
         }
-        if (!a->nmodels) {
+        if (!a->nmodels || a->mp_all) {
             load_models(a);
         }
         ord = malloc(((size_t)a->nmodels + 1) * sizeof *ord);
@@ -5864,6 +6003,9 @@ static void kp_show(app *a) {
         }
         (void)snprintf(line + n, sizeof line - n, "  esc  stop");
         notice(a, YELLOW, "%s", line);
+        if (!strchr(offers, 'm')) {
+            notice(a, DIM, "  or Alt+P to pick another model: your message goes back in the editor for it");
+        }
         if (strchr(offers, 's') && cost[0]) {
             notice(a, DIM, "  another key%s", cost);
         }
@@ -5904,10 +6046,9 @@ static int kp_key(app *a, const tui_key *k) {
         resume_unfinished(a);
     } else if (c == 'm') {
         a->kp.on = 0;
-        if (drop_unfinished(a) == 0) {
-            notice(a, DIM, "Choose a model, then send a message to go on.");
-            open_models(a, NULL);
-        }
+        a->kp_model = 1;
+        notice(a, DIM, "Choose a model: your message goes back in the editor for it.");
+        open_models(a, NULL);
     } else if (c == 'w') {
         char until[48];
         a->kp.wait_until = a->kp.until > key_wall_ms() ? a->kp.until : key_wall_ms();
@@ -6438,11 +6579,6 @@ static void logout(app *a, const char *arg) {
     }
 }
 
-/* CHANGELOG.md, compiled in (src/changelog.inc, made by the Makefile), in
- * chunks that /changelog joins. */
-static const char *const changelog_parts[] = {
-#include "changelog.inc"
-};
 
 /* A path the user typed, as a full path: relative ones belong to the
  * workspace (Pi's are relative to its working directory, the project), "~/"
@@ -6631,8 +6767,8 @@ static void app_command(app *a, char *line) {
         tui_md_opts o;
         size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
         const char *top;
-        for (size_t i = 0; changelog_parts[i]; i++) {
-            (void)text_add(&all, changelog_parts[i], strlen(changelog_parts[i]));
+        for (size_t i = 0; pic_changelog[i]; i++) {
+            (void)text_add(&all, pic_changelog[i], strlen(pic_changelog[i]));
         }
         top = all.buf ? strstr(all.buf, "## ") : NULL;
         for (const char *end = top ? all.buf + all.len : NULL; top && end > top;) {
@@ -7550,6 +7686,9 @@ static void startup_header(app *a) {
     char *ctx = pic_project_instructions(a->o->workspace);
     size_t n = 0, cap;
     notice(a, BOLD, "pic %s", a->model);
+    if (a->o->model_note) {
+        notice(a, strncmp(a->o->model_note, "No key", 6) == 0 ? YELLOW : DIM, "%s", a->o->model_note);
+    }
     tui_startup_hints(hints, sizeof hints);
     (void)tui_wrap(hints, strlen(hints), a->cols > 2 ? (size_t)a->cols : 2, &l);
     commit_lines(a, &l);

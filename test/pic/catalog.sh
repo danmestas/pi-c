@@ -27,7 +27,7 @@ n=$(pic models --all | wc -l | tr -d ' ')
 DEEPSEEK_API_KEY=k pic models --json > "$T/ds"
 [ "$(wc -l < "$T/ds" | tr -d ' ')" -ge 1 ] || fail "deepseek models with a key"
 grep -qv '"provider":"deepseek"' "$T/ds" && fail "other providers listed: $(grep -v deepseek "$T/ds" | head -1)"
-grep -q '^{"model":"deepseek/[^"]*","provider":"deepseek","id":"[^"]*","name":"[^"]*","contextWindow":[0-9]*,"reasoning":\(true\|false\),"thinkingLevels":\[\("[a-z]*"\(,"[a-z]*"\)*\)\],"cost":{"input":[0-9.e-]*,"output":[0-9.e-]*,"cacheRead":[0-9.e-]*,"cacheWrite":[0-9.e-]*\(,"tiers":\[.*\]\)\?},"available":true}$' "$T/ds" ||
+grep -q '^{"model":"deepseek/[^"]*","provider":"deepseek","id":"[^"]*","name":"[^"]*","contextWindow":[0-9]*,"reasoning":\(true\|false\),"thinkingLevels":\[\("[a-z]*"\(,"[a-z]*"\)*\)\],"cost":{"input":[0-9.e-]*,"output":[0-9.e-]*,"cacheRead":[0-9.e-]*,"cacheWrite":[0-9.e-]*\(,"tiers":\[.*\]\)\?},"available":true,"key":"unknown"}$' "$T/ds" ||
     fail "json shape: $(head -1 "$T/ds")"
 # Supported levels follow Pi's rules: off unless mapped to null, xhigh and max only
 # when mapped, and only off for a model without reasoning.
