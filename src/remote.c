@@ -2937,11 +2937,13 @@ static int rmt_running_now(void) {
     return h == -2 ? 1 : -1;
 }
 
-/* The passphrase, asked on the terminal every time: never a key handed down by a parent. */
+/* The store's key from its own source every time, never one handed down by a parent: a
+ * passphrase store asks on the terminal; a key in the Keychain or the key file needs no one, so
+ * launchd can start it. */
 static int rmt_unlock_fresh(char *err, size_t cap) {
     pic_cred_lock();
     if (pic_cred_state() == PIC_CRED_NEW) {
-        (void)snprintf(err, cap, "the credential store has no passphrase yet: pair a phone with /rc or pic remote pair first");
+        (void)snprintf(err, cap, "the credential store has no key yet: pair a phone with /rc or pic remote pair first");
         return -1;
     }
     return pic_cred_unlock(err, cap);
@@ -3109,7 +3111,8 @@ static int rmt_serve(const pic_remote_options *o, int detached) {
     st.lockfd = lock;
     (void)fcntl(lock, F_SETFD, FD_CLOEXEC);
     rmt_status_write("starting", NULL, 0, 0, 0, NULL);
-    /* At the terminal the passphrase is asked every time. Started by /rc (detached), the key is
+    /* At the terminal the key comes from the store's source every time (a passphrase store asks).
+     * Started by /rc (detached), the key is
      * the one the person at the terminal just unlocked, handed down on an inherited pipe. */
     if ((detached ? pic_cred_unlock(err, sizeof err) : rmt_unlock_fresh(err, sizeof err)) != 0) {
         fprintf(stderr, "pic remote: %s\n", err);

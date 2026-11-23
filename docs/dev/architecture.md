@@ -85,10 +85,29 @@ the binary. The text is a constant in the image, so it works with no filesystem.
 ## The credential store
 
 Each stored key is sealed with ChaCha20-Poly1305 (the provider's name bound as associated data), so
-no plaintext key reaches the database, its WAL, a backup or a log. The sealing key comes from a
-passphrase, stretched with PBKDF2-HMAC-SHA256 (600,000 iterations, a random salt; both kept in
-`picu_credential_key` with a verifier, so a wrong passphrase is refused cleanly). What it protects
-against is in [credentials](../manual/credentials.md).
+no plaintext key reaches the database, its WAL, a backup or a log. `picu_credential_key` records
+where the 32-byte master key comes from (`source`) and a verifier (a known text sealed under it), so
+a wrong key is refused cleanly. The sources ([key sources](../design/key-sources.md)):
+
+| `source` | The key | `kdf` |
+|---|---|---|
+| `keychain` | random, a generic-password item (service `pic credential store`, account the store's path), as 64 hex digits | `none` |
+| `file` | random, `~/.pic/master.key` beside the store: 64 hex digits, 0600, written to a temporary and renamed | `none` |
+| `passphrase` | stretched with PBKDF2-HMAC-SHA256 (600,000 iterations, the row's random salt) | `pbkdf2-sha256` |
+
+Core asks the platform for the key through `secret_key` (the recorded source, the store's path, and
+for a passphrase `--passphrase-fd` or the command), keeps a new raw key with `secret_keep` (NULL: the
+platform's choice for a new store) and clears an old one with `secret_drop`. On a host, only
+`platform.c` runs `/usr/bin/security`, `secret-tool` and `tmutil` (as children, by `posix_spawn`)
+and reads or writes the key file. A keychain is used only for the store under the account's own
+home; `PIC_TEST_KEYCHAIN` names a stand-in. `pic_cred_quiet` opens or makes a store when no one has
+to type anything; the terminal interface calls it before it shows a passphrase field.
+`pic_cred_rekey` reseals every sealed row (`picu_credential` under `key:NAME`, `picu_remote_key`
+under `remote-key:NAME`, `picu_remote_device` under `remote-device:` and the id in hex) in one
+`BEGIN IMMEDIATE` transaction with the new record, then clears the old source. After a passphrase
+typed at a prompt, core calls the interface's offer (`pic_cred_offer_register`); a no is the setting
+`cred.offer` = `declined`. What the store protects against is in
+[credentials](../manual/credentials.md).
 
 A subscription sign-in is a row of kind `oauth`: a JSON object (`access`, `refresh`, `expires` in
 ms, and whatever else its flow keeps, such as OpenAI's issued `clientId`), sealed whole like a key.

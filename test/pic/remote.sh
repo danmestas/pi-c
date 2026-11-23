@@ -52,8 +52,8 @@ gone() { # PID: wait up to 30 s for it to exit; its status in rc
 uq() { "$SQLITE3" "$HOME/.pic/pic.sqlite" "$1"; }
 
 if [ "$FAULTS" = 0 ]; then
-    # The release build reads the passphrase only from a terminal: without one, pic remote says so
-    # and pairs nothing. The rest needs PIC_TEST_PASSPHRASE, a dev build's seam.
+    # The release build: pic remote with no store yet says to pair first, and pairs nothing. The
+    # rest needs PIC_TEST_PASSPHRASE, a dev build's seam.
     if "$PIC" remote < /dev/null > "$T/notty.out" 2> "$T/notty.err"; then fail "release: pic remote ran with no terminal"; fi
     [ -s "$T/notty.err" ] || fail "release: no message"
     printf 'PASS: release: pic remote without a terminal exits with a message\n'
@@ -860,8 +860,10 @@ if [ -n "${DRIVE:-}" ]; then
     }
     say 'expect fake/m' 'send /rc\r' 'expect unlock the credential store to list them'
     tx 'unlock the credential store to list them'
-    # The store is locked in this process: p asks for the passphrase, then pairs.
-    say 'send p' 'expect /rc goes on once it opens' 'send remote-test-pass\r' 'expect Scan this with your phone' \
+    # The store is locked in this process: p asks for the passphrase (and, once, whether to stop
+    # asking: no), then pairs.
+    say 'send p' 'expect /rc goes on once it opens' 'send remote-test-pass\r' 'expect Stop asking for this passphrase?' \
+        'send n' 'expect Scan this with your phone' \
         'expect pair from the Home Screen' # the line after the address: the address is all there
     tx 'pair from the Home Screen'
     URL=$(plain | grep -o "$BASE/#p1\.[A-Za-z0-9_-]*" | awk '{ if (length($0) > length(u)) u = $0 } END { print u }')

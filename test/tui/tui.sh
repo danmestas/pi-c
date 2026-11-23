@@ -1866,9 +1866,9 @@ EOF2
 printf 'PASS: the slash menu counts and scrolls; /resume shows forks under their parent\n'
 
 # /login in place: the provider picker shows what each provider uses, a provider with a sign-in asks
-# the method, the key is pasted into a masked field, the store's new passphrase is typed twice in
-# place, and nothing is printed outside the interface. Neither the key nor the passphrase reaches
-# the screen.
+# the method, the key is pasted into a masked field, and the new store keeps its key without asking
+# for a passphrase (in ~/.pic/master.key here: this HOME is not the account's own), and nothing is
+# printed outside the interface. The key never reaches the screen.
 LKEY="sk-tui-login-sentinel-$$"
 LPASS="tui-login-pass-$$"
 (GROQ_API_KEY=pic-tui-env-key && export GROQ_API_KEY && drive login1) <<EOF
@@ -1893,14 +1893,6 @@ expect API key for openai:
 send \e[200~$LKEY\e[201~
 expect ••••
 send \r
-expect New passphrase for pic's credential store:
-send $LPASS\r
-expect Same passphrase again:
-send not-$LPASS\r
-expect the two passphrases differ
-send $LPASS\r
-expect Same passphrase again:
-send $LPASS\r
 expect Saved the API key for openai
 send /login\r
 expect Log in
@@ -1921,7 +1913,9 @@ for secret in "$LKEY" "$LPASS"; do
     ! grep -a -q -- "$secret" "$T/login1.tx" || fail "login1: a secret reached the screen"
 done
 "$PIC" --db "$T/j" --workspace "$T/ws" auth status | grep -q '^openai  *default\*  *API key' || fail "login1: the key was not stored"
-printf 'PASS: /login: the provider picker with states, the method, a pasted masked key, the passphrase in place\n'
+! grep -a -q 'Passphrase for' "$T/login1.tx" || fail "login1: a passphrase was asked"
+[ -s "$HOME/.pic/master.key" ] || fail "login1: no key file"
+printf 'PASS: /login: the provider picker with states, the method, a pasted masked key, no passphrase asked\n'
 
 if [ "$FAULTS" = yes ]; then
     # A sign-in in place: the address is shown, Esc cancels it and Ctrl-C cancels the next (each child
@@ -1953,8 +1947,6 @@ expect pic fake/m
 send /login openai\r
 expect Log in to openai
 send \r
-expect Passphrase for pic's credential store:
-send $LPASS\r
 expect esc: cancel
 expect Open this URL to sign in
 expect api/accounts/authorize

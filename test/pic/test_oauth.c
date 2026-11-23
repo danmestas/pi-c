@@ -27,14 +27,15 @@
 static int refreshes;
 static char server[64];
 
-static int test_secret(int fresh, unsigned char *buf, size_t cap, size_t *len, int *stretch, char *err, size_t errcap) {
-    (void)fresh;
+static int test_secret(const pic_secret_ask *ask, unsigned char *buf, size_t cap, size_t *len, int *how, char *err,
+                       size_t errcap) {
+    (void)ask;
     (void)cap;
     (void)err;
     (void)errcap;
     memcpy(buf, "oauth test", 10);
     *len = 10;
-    *stretch = 1;
+    *how = PIC_SECRET_PASSPHRASE;
     return 0;
 }
 
@@ -240,6 +241,7 @@ static void test_store(void) {
     pic_platform p = *pic_platform_host();
     char key[PIC_CRED_TOKEN_CAP], err[512], list[256] = "";
     p.secret_key = test_secret;
+    p.secret_keep = NULL; /* a passphrase store */
     pic_platform_set(&p);
     pic_cred_oauth_register(&t_ops);
     assert(pic_cred_oauth_label("acme") && !pic_cred_oauth_label("other"));
