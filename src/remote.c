@@ -59,6 +59,9 @@
 #define RMT_PUSH_QUEUE 32         /* notifications waiting to be sent; more are dropped */
 #define RMT_PUSH_REFUSED 3        /* 400s or 403s in a row that end a subscription */
 #define RMT_ENDPOINT 2048
+#define RMT_ACK_BYTES (256 << 10) /* read and not yet acknowledged: acknowledged at once past this, */
+#define RMT_ACK_RECORDS 128        /* or this many records (a lane holds 1 MiB or 256), */
+#define RMT_ACK_MS 5000LL          /* or after this long with no post to carry it */
 
 static volatile sig_atomic_t rmt_stop;
 
@@ -432,6 +435,8 @@ typedef struct {
     pic_net *net;
     int peer;         /* the last POST's Pic-Peer: 1, 0, or -1 when it had none */
     int last_status;  /* the last call's HTTP status, 0 when it got no answer */
+    char ack[24];     /* Pic-Ack for the mailbox stream, sent with each call while set */
+    int acked;        /* a call carried it and the relay took it */
 } rmt_relay;
 
 static void rmt_relay_init(rmt_relay *r, const rmt_keys *k) {
@@ -486,8 +491,8 @@ static int rmt_collect(void *ctx, const char *bytes, size_t n) {
  * response body in *RESP (malloc'd, may be NULL), or -1 with err. */
 static int rmt_call(rmt_relay *r, const char *method, const char *path, const char *auth, const char *body, size_t n,
                     const char *ctype, char **resp, char *err, size_t cap) {
-    char url[1024], ah[128], ch[128], ih[600];
-    const char *hdrs[3];
+    char url[1024], ah[128], ch[128], ih[600], kh[48];
+    const char *hdrs[4];
     size_t nh = 0;
     pic_http_resp hr;
     rmt_buf b = {NULL, 0, 0};
@@ -509,11 +514,16 @@ static int rmt_call(rmt_relay *r, const char *method, const char *path, const ch
         (void)snprintf(ih, sizeof ih, "Pic-Invite: %s", r->invite);
         hdrs[nh++] = ih;
     }
+    if (r->ack[0]) {
+        (void)snprintf(kh, sizeof kh, "Pic-Ack: %s", r->ack);
+        hdrs[nh++] = kh;
+    }
     pic_http_resp_init(&hr, rmt_collect, &b);
     rc = pic_http_request(r->net, method, url, hdrs, nh, body, n, &hr, 15, 30, err, cap);
     pic_cred_wipe(ah, sizeof ah);
     r->peer = hr.peer[0] == '1' ? 1 : hr.peer[0] == '0' ? 0 : -1;
     r->last_status = rc != 0 ? 0 : hr.status;
+    r->acked |= r->ack[0] && rc == 0 && hr.status >= 200 && hr.status < 300;
     if (rc != 0) {
         free(b.buf);
         return -1;
@@ -594,6 +604,8 @@ typedef struct {
     atomic_int attempts;  /* failed connections since the last one that worked */
     atomic_llong retry_at; /* wall ms of the next try while waiting */
     char why[256];        /* the last failure, written before state changes */
+    /* what the mailbox stream has read: the last event id, and records and bytes so far */
+    atomic_llong read_id, read_records, read_bytes;
 } rmt_stream;
 
 static void rmt_stream_put(rmt_stream *s, int kind, const unsigned char ch[16], const unsigned char *rec, size_t n) {
@@ -624,6 +636,11 @@ static int rmt_on_event(void *ctx, const char *event, const char *data, size_t l
             rmt_stream_put(s, RMT_EV_FRAME, ch, rec, (size_t)n);
         }
         (void)snprintf(s->last, sizeof s->last, "%s", p->last_id);
+        if (s->mailbox) {
+            atomic_store(&s->read_id, strtoll(p->last_id, NULL, 10));
+            atomic_fetch_add(&s->read_records, 1);
+            atomic_fetch_add(&s->read_bytes, (long long)len);
+        }
     } else if (strcmp(event, "gone") == 0) {
         rmt_stream_put(s, RMT_EV_GONE, s->channel, NULL, 0);
         return 1;
@@ -1395,7 +1412,7 @@ static char *rmt_list(rmt_state *st, int only) {
                 }
             }
             out = rmt_q("SELECT json_object('type', 'sessions', 'payload', json_object('sessions', json(?1), 'workspaces', json(?3),"
-                        " 'unavailable', json(?2)))",
+                        " 'unavailable', json(?2), 'features', json_array('images')))",
                         3, b.buf ? b.buf : "[]", u.buf ? u.buf : "[]", w.buf ? w.buf : "[]");
             free(w.buf);
         }
@@ -1412,9 +1429,28 @@ typedef struct {
     rmt_dev *d;
 } rmt_emit_ctx;
 
+/* A person's message with images goes without their bytes: each image part names its index among
+ * the message's images (attach.c puts image K at K + 1) and its size, and the phone asks for the
+ * bytes with an image message when it shows it. NULL: EVENT has none. */
+static char *rmt_image_refs(const char *event) {
+    if (!strstr(event, "\"type\":\"image\"")) {
+        return NULL;
+    }
+    return rmt_q("SELECT CASE WHEN json_extract(?1, '$.message.role') = 'user' AND json_type(?1, '$.message.content') = 'array'"
+                 " THEN json_set(?1, '$.message.content', json((SELECT json_group_array(CASE WHEN json_extract(value, '$.type') = 'image'"
+                 " THEN json_object('type', 'image', 'mimeType', json_extract(value, '$.mimeType'), 'index', key - 1, 'bytes',"
+                 " length(json_extract(value, '$.data')) / 4 * 3 - (json_extract(value, '$.data') LIKE '%=')"
+                 " - (json_extract(value, '$.data') LIKE '%==')) ELSE json(value) END ORDER BY key)"
+                 " FROM json_each(?1, '$.message.content')))) END",
+                 1, event);
+}
+
 static int rmt_emit(void *ctx, long long seq, const char *event) {
     rmt_emit_ctx *c = ctx;
-    char s[32], *json;
+    char s[32], *json, *refs = rmt_image_refs(event);
+    if (refs) {
+        event = refs;
+    }
     (void)snprintf(s, sizeof s, "%lld", seq);
     if (seq > c->d->fev) {
         c->d->fev = seq;
@@ -1437,8 +1473,64 @@ static int rmt_emit(void *ctx, long long seq, const char *event) {
         (void)snprintf(sql, sizeof sql, head, "json(?4)");
         json = rmt_q(sql, 4, c->d->wsess, s, c->d->skey, event);
     }
+    free(refs);
     rmt_send_free(c->st, c->d, json);
     return 0;
+}
+
+/* An image message (section 4): the bytes of image INDEX of the person's message at entry SEQ of
+ * the conversation, or why not. */
+static void rmt_image(rmt_state *st, rmt_dev *d, const rmt_env *e) {
+    char conv[64], *index = e->payload ? rmt_q("SELECT CASE json_type(?1, '$.index') WHEN 'integer' THEN"
+                                               " json_extract(?1, '$.index') END", 1, e->payload)
+                                       : NULL;
+    const char *why = "no_image";
+    char *out = NULL;
+    int jx;
+    if (!index || !e->has_seq || !e->session) {
+        rmt_error(st, d, NULL, "bad_message", "an image message names its session, seq and payload.index");
+        free(index);
+        return;
+    }
+    if (rmt_resolve(st, e->session, &jx, conv) == 0) {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(st->js[jx]->s.db,
+                               "SELECT i.mime, i.data IS NULL, (i.sz + 2) / 3 * 4 + 512 > ?4, CASE WHEN i.data IS NOT NULL AND"
+                               " (i.sz + 2) / 3 * 4 + 512 <= ?4 THEN pic_base64(sqlar_uncompress(i.data, i.sz)) END"
+                               " FROM pic_attachment a JOIN pic_image i ON i.hash = a.image JOIN pic_entry x ON x.seq = a.entry_seq"
+                               " JOIN pic_submission u ON u.id = x.submission_id"
+                               " WHERE a.entry_seq = ?1 AND a.ordinal = ?2 AND u.session_id = ?3 AND x.kind = 'user'",
+                               -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(q, 1, e->seq);
+            sqlite3_bind_int64(q, 2, atoll(index));
+            sqlite3_bind_text(q, 3, conv, -1, SQLITE_STATIC);
+            sqlite3_bind_int64(q, 4, (sqlite3_int64)(RMT_MSG_CAP - strlen(e->session)));
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                if (sqlite3_column_int(q, 1)) {
+                    why = "removed"; /* pic prune took its bytes */
+                } else if (sqlite3_column_int(q, 2)) {
+                    why = "too_large";
+                } else if (sqlite3_column_text(q, 3)) {
+                    char s[32];
+                    (void)snprintf(s, sizeof s, "%lld", e->seq);
+                    out = rmt_q("SELECT json_object('type', 'image', 'session', ?1, 'seq', CAST(?2 AS INTEGER), 'payload',"
+                                " json_object('index', CAST(?3 AS INTEGER), 'mimeType', ?4, 'data', ?5))",
+                                5, e->session, s, index, (const char *)sqlite3_column_text(q, 0),
+                                (const char *)sqlite3_column_text(q, 3));
+                }
+            }
+        }
+        sqlite3_finalize(q);
+    }
+    if (!out) {
+        char s[32];
+        (void)snprintf(s, sizeof s, "%lld", e->seq);
+        out = rmt_q("SELECT json_object('type', 'image', 'session', ?1, 'seq', CAST(?2 AS INTEGER), 'payload',"
+                    " json_object('index', CAST(?3 AS INTEGER), 'error', ?4))",
+                    4, e->session, s, index, why);
+    }
+    rmt_send_free(st, d, out);
+    free(index);
 }
 
 /* One pass for D's conversation: its events, then a mark. */
@@ -1745,19 +1837,58 @@ static void rmt_inbox(rmt_state *st, rmt_dev *d, const char *key, int jx, const 
     }
 }
 
+/* A prompt's images, Pi's image content: 0 with none, 1 with *JSON their array (malloc'd), checked as
+ * a pasted image is, or -1 with WHY when they are not images pic can send. */
+static int rmt_prompt_images(const char *payload, char **json, char *why, size_t cap) {
+    char *t = rmt_q("SELECT json_type(?1, '$.images')", 1, payload);
+    pic_image *images = NULL;
+    unsigned char *bytes = NULL;
+    size_t n = 0;
+    const char *error = NULL;
+    char *text = NULL;
+    int rc;
+    *json = NULL;
+    if (!t || strcmp(t, "null") == 0) {
+        free(t);
+        return 0;
+    }
+    rc = strcmp(t, "array") == 0 ? 0 : -1;
+    free(t);
+    if (rc != 0) {
+        (void)snprintf(why, cap, "images must be an array");
+        return -1;
+    }
+    if (pic_images_from_json(rmt_mem(), payload, "$.images", 1, &images, &n, &bytes, &error) != 0) {
+        (void)snprintf(why, cap, "%s", error ? error : "images must be an array of image content");
+        rc = -1;
+    } else if (n && !(text = pic_image_prepare("", images, &n, why, cap))) {
+        rc = -1;
+    } else if (n) {
+        rc = (*json = rmt_q("SELECT json_extract(?1, '$.images')", 1, payload)) ? 1 : -1;
+        if (rc < 0) {
+            (void)snprintf(why, cap, "out of memory");
+        }
+    }
+    free(text);
+    free(images);
+    free(bytes);
+    return rc;
+}
+
 /* prompt with nothing running: what pic submit KEY TEXT --session ID does, then pic run --session
  * ID, in one detached child in a session of its own, so it outlives pic remote. The submit runs
  * in a grandchild whose stderr comes back here; the run gets the master key over the handoff pipe
  * and no pipe to this process. */
 /* A prompt as a keyed admission and a detached run. FRESH: CONV is a new conversation's id. */
-static void rmt_prompt(rmt_state *st, rmt_dev *d, const char *key, int jx, const char *conv, const char *text, int fresh) {
+static void rmt_prompt(rmt_state *st, rmt_dev *d, const char *key, int jx, const char *conv, const char *text,
+                       const char *images, int fresh) {
     extern char **environ;
     rmt_journal *j = st->js[jx];
-    const char *sub[16], *run[16];
+    const char *sub[20], *run[16];
     char row[96], keyenv[32], model[256] = "", thinking[32] = "";
     char **env = NULL;
     size_t ne = 0;
-    int errp[2], keyfd, null;
+    int errp[2], keyfd, null, imgfd = -1;
     pid_t pid;
     rmt_cmd *c;
     (void)snprintf(row, sizeof row, "rc:%s:%s", d->idb, key);
@@ -1798,6 +1929,10 @@ static void rmt_prompt(rmt_state *st, rmt_dev *d, const char *key, int jx, const
         sub[a++] = text;
         sub[a++] = fresh ? "--new-session" : "--session";
         sub[a++] = conv;
+        if (images) { /* on the submit's stdin: a file no one else can open, gone when it closes */
+            sub[a++] = "--images";
+            sub[a++] = "-";
+        }
         sub[a] = NULL;
         run[b++] = "run";
         run[b++] = "--session";
@@ -1811,6 +1946,35 @@ static void rmt_prompt(rmt_state *st, rmt_dev *d, const char *key, int jx, const
     if (rmt_cmd_find(d, key) >= 0) {
         return; /* starting already */
     }
+    if (images) {
+        const char *tmp = getenv("TMPDIR");
+        char path[PATH_MAX];
+        size_t n = strlen(images), at = 0;
+        (void)snprintf(path, sizeof path, "%s/pic-rc-images.XXXXXX", tmp && *tmp ? tmp : "/tmp");
+        if ((imgfd = mkstemp(path)) >= 0) {
+            (void)unlink(path);
+            while (at < n) {
+                ssize_t w = write(imgfd, images + at, n - at);
+                if (w < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (w <= 0) {
+                    break;
+                }
+                at += (size_t)w;
+            }
+            if (at < n || lseek(imgfd, 0, SEEK_SET) != 0) {
+                close(imgfd);
+                imgfd = -1;
+            } else {
+                (void)fcntl(imgfd, F_SETFD, FD_CLOEXEC);
+            }
+        }
+        if (imgfd < 0) {
+            rmt_error(st, d, key, "failed", "cannot keep the images for the request");
+            return;
+        }
+    }
     /* Everything the children need is made before the fork: the stream thread may hold the
      * allocator's lock at that moment, so the child calls nothing that allocates. */
     while (environ[ne]) {
@@ -1818,6 +1982,9 @@ static void rmt_prompt(rmt_state *st, rmt_dev *d, const char *key, int jx, const
     }
     if (!(env = calloc(ne + 2, sizeof *env)) || pipe(errp) != 0) {
         free(env);
+        if (imgfd >= 0) {
+            close(imgfd);
+        }
         rmt_error(st, d, key, "failed", strerror(errno));
         return;
     }
@@ -1825,6 +1992,9 @@ static void rmt_prompt(rmt_state *st, rmt_dev *d, const char *key, int jx, const
         free(env);
         close(errp[0]);
         close(errp[1]);
+        if (imgfd >= 0) {
+            close(imgfd);
+        }
         rmt_error(st, d, key, "failed", strerror(errno));
         return;
     }
@@ -1863,6 +2033,9 @@ static void rmt_prompt(rmt_state *st, rmt_dev *d, const char *key, int jx, const
             }
             (void)dup2(errp[1], STDERR_FILENO);
             close(errp[1]);
+            if (imgfd >= 0) {
+                (void)dup2(imgfd, STDIN_FILENO);
+            }
             execv(st->o->self, (char *const *)(void *)sub);
             _exit(127);
         }
@@ -1883,6 +2056,9 @@ static void rmt_prompt(rmt_state *st, rmt_dev *d, const char *key, int jx, const
     close(null);
     if (keyfd >= 0) {
         close(keyfd);
+    }
+    if (imgfd >= 0) {
+        close(imgfd);
     }
     close(errp[1]);
     if (pid < 0) {
@@ -1913,7 +2089,9 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
         char *text = strcmp(t, "prompt") == 0
                          ? rmt_q("SELECT CASE json_type(?1, '$.message') WHEN 'text' THEN json_extract(?1, '$.message') END", 1, e->payload)
                          : NULL;
-        char row[96];
+        char row[96], why[256];
+        char *images = NULL;
+        int imgs = strcmp(t, "prompt") == 0 ? rmt_prompt_images(e->payload, &images, why, sizeof why) : 0;
         jx = -1;
         for (int i = 0; i < st->njs; i++) {
             if (st->js[i]->open && strcmp(st->js[i]->path, e->session + 1) == 0) {
@@ -1925,7 +2103,9 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
             rmt_error(st, d, e->key, "no_session", "no such workspace");
         } else if (strcmp(t, "prompt") != 0) {
             rmt_error(st, d, e->key, "bad_command", "a new conversation starts with a prompt");
-        } else if (!text || !*text) {
+        } else if (imgs < 0) {
+            rmt_error(st, d, e->key, "bad_command", why);
+        } else if (!text || (!*text && !imgs)) {
             rmt_error(st, d, e->key, "bad_command", "a prompt needs its message");
         } else if (rmt_admitted(&st->js[jx]->s, row)) {
             rmt_prompt_ok(st, d, e->key, jx, row);
@@ -1947,12 +2127,13 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
                 sqlite3_finalize(q);
             }
             if (id[0]) {
-                rmt_prompt(st, d, e->key, jx, id, text, 1);
+                rmt_prompt(st, d, e->key, jx, id, text, images, 1);
             } else {
                 rmt_error(st, d, e->key, "failed", "no id for a new conversation");
             }
         }
         free(text);
+        free(images);
         return;
     }
     if (rmt_resolve(st, e->session, &jx, conv) != 0) {
@@ -1973,18 +2154,19 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
     } else if (strcmp(t, "prompt") == 0) {
         char *text = rmt_q("SELECT CASE json_type(?1, '$.message') WHEN 'text' THEN json_extract(?1, '$.message') END", 1, e->payload);
         char *behavior = rmt_q("SELECT json_extract(?1, '$.streamingBehavior')", 1, e->payload);
-        char *images = rmt_q("SELECT json_array_length(?1, '$.images')", 1, e->payload);
-        char row[96];
+        char *images = NULL;
+        char row[96], why[256];
+        int imgs = rmt_prompt_images(e->payload, &images, why, sizeof why);
         (void)snprintf(row, sizeof row, "rc:%s:%s", d->idb, e->key);
-        if (!text || !*text) {
+        if (imgs < 0) {
+            rmt_error(st, d, e->key, "bad_command", why);
+        } else if (!text || (!*text && !imgs)) {
             rmt_error(st, d, e->key, "bad_command", "a prompt needs its message");
-        } else if (images && strcmp(images, "0") != 0) {
-            rmt_error(st, d, e->key, "not_available", "images in a prompt are not carried yet");
         } else if (rmt_admitted(&st->js[jx]->s, row) || rmt_cmd_find(d, e->key) >= 0 || !rmt_running(&st->js[jx]->s, conv)) {
-            rmt_prompt(st, d, e->key, jx, conv, text, 0);
+            rmt_prompt(st, d, e->key, jx, conv, text, images, 0);
         } else if (behavior && (strcmp(behavior, "steer") == 0 || strcmp(behavior, "followUp") == 0)) {
-            char *line = rmt_q("SELECT json_object('type', ?1, 'message', ?2)", 2,
-                               strcmp(behavior, "steer") == 0 ? "steer" : "follow_up", text);
+            char *line = rmt_q("SELECT json_patch(json_object('type', ?1, 'message', ?2), json_object('images', json(?3)))", 3,
+                               strcmp(behavior, "steer") == 0 ? "steer" : "follow_up", text, images);
             if (line) {
                 rmt_inbox(st, d, e->key, jx, conv, line);
             }
@@ -2674,6 +2856,8 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
         }
     } else if (strcmp(e.type, "command") == 0) {
         rmt_command(st, d, &e);
+    } else if (strcmp(e.type, "image") == 0) {
+        rmt_image(st, d, &e);
     } else if (strcmp(e.type, "ping") == 0) {
         rmt_send_free(st, d, strdup("{\"type\":\"pong\"}"));
     } else if (strcmp(e.type, "unpair") == 0) {
@@ -3181,6 +3365,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
     char err[512];
     int lock, pfd[2], waiting = 0;
     long long last_list = 0, last_user = 0, tick_mono, tick_wall;
+    long long ack_id = 0, ack_recs = 0, ack_bytes = 0, ack_since = 0, ack_try = 0;
     struct sigaction sa;
     memset(&st, 0, sizeof st);
     st.o = o;
@@ -3396,7 +3581,33 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
                 }
             }
         }
-        rmt_serve_tick(&st);
+        { /* Pic-Ack (section 6): what the stream read goes with every post, and on its own, with a
+           * list request, when much waits or it has waited; the relay holds a lane's records until
+           * then, and a full lane stalls a phone's large message */
+            long long id = atomic_load(&str.read_id), recs = atomic_load(&str.read_records);
+            long long bytes = atomic_load(&str.read_bytes);
+            st.r.acked = 0;
+            st.r.ack[0] = '\0';
+            if (id > ack_id) {
+                (void)snprintf(st.r.ack, sizeof st.r.ack, "%lld", id);
+                ack_since = ack_since ? ack_since : now;
+            }
+            rmt_serve_tick(&st);
+            if (st.r.ack[0] && !st.r.acked && now - ack_try >= 1000 &&
+                (recs - ack_recs >= RMT_ACK_RECORDS || bytes - ack_bytes >= RMT_ACK_BYTES || now - ack_since >= RMT_ACK_MS)) {
+                char path[64];
+                ack_try = now;
+                (void)snprintf(path, sizeof path, "/v1/m/%s/c", st.r.mbx);
+                (void)rmt_call(&st.r, "GET", path, st.r.owner, NULL, 0, NULL, NULL, err, sizeof err);
+            }
+            if (st.r.acked) {
+                ack_id = id;
+                ack_recs = recs;
+                ack_bytes = bytes;
+                ack_since = 0;
+            }
+            st.r.ack[0] = '\0';
+        }
     }
     for (int i = 0; i < st.ndevs; i++) { /* SIGINT, SIGTERM: bye to each session */
         rmt_dev *d = &st.devs[i];
