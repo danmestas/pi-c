@@ -701,6 +701,7 @@ static int commit_started(void *p, const char *plan, size_t plan_len) {
     started_ctx *c = p;
     sqlite3_stmt *q = NULL;
     pic_file_state pre;
+    char *made = NULL;
     int step, before = 0;
     /* The file as found, read before the transaction; a replay keeps the
      * pre-image its first attempt recorded. */
@@ -712,10 +713,12 @@ static int commit_started(void *p, const char *plan, size_t plan_len) {
         before = !before;
         if (before) {
             pic_file_state_read(c->path, pic_filelog_cap(), &pre);
+            made = pic_filelog_new_dirs(c->path);
         }
     }
     if (pic_begin(c->s) != 0) {
         pic_file_state_free(&pre);
+        free(made);
         return -1;
     }
     /* A plan is kept once journaled: a replay passes the same bytes back. */
@@ -733,15 +736,17 @@ static int commit_started(void *p, const char *plan, size_t plan_len) {
     step = sqlite3_step(q);
     sqlite3_finalize(q);
     if (step != SQLITE_DONE || sqlite3_changes(c->s->db) != 1 ||
-        (before && pic_filelog_before(c->s, c->effect, c->path, &pre) != 0) || pic_commit(c->s) != 0) {
+        (before && pic_filelog_before(c->s, c->effect, c->path, &pre, made) != 0) || pic_commit(c->s) != 0) {
         if (step != SQLITE_DONE) {
             sql_fail(c->s);
         }
         pic_rollback(c->s);
         pic_file_state_free(&pre);
+        free(made);
         return -1;
     }
     pic_file_state_free(&pre);
+    free(made);
     c->started = 1;
     pic_fault("after-started");
     return 0;

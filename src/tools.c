@@ -369,6 +369,15 @@ static int host_mkdir(void *state, const char *name) {
     return 0;
 }
 
+static int host_rmdir(void *state, const char *name) {
+    (void)state;
+    if (rmdir(name) != 0) {
+        return errno;
+    }
+    sync_dir_of(name);
+    return 0;
+}
+
 static int host_list(void *state, const char *name, int (*cb)(void *cb_state, const char *entry), void *cb_state) {
     DIR *d;
     struct dirent *e;
@@ -1744,7 +1753,7 @@ static int host_spawn(void *state, const pic_spawn_req *req, pic_spawn_result *r
     return res->started ? 0 : -1;
 }
 
-static const pic_executor tl_host = {host_stat, host_read, host_write, host_remove, host_mkdir, host_list,
+static const pic_executor tl_host = {host_stat, host_read, host_write, host_remove, host_mkdir, host_rmdir, host_list,
                                    host_run, host_spawn, NULL};
 static const pic_executor *tl_current = &tl_host;
 

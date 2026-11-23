@@ -3496,6 +3496,10 @@ int main(int argc, char **argv) {
         rc = pic_prune(&s, dry, &count, &bytes);
         if (rc == 0) {
             printf("%s %lld image%s, %lld bytes\n", dry ? "would prune" : "pruned", count, count == 1 ? "" : "s", bytes);
+            rc = pic_prune_files(&s, dry, &count, &bytes);
+        }
+        if (rc == 0 && count > 0) {
+            printf("%s %lld stored file%s, %lld bytes\n", dry ? "would prune" : "pruned", count, count == 1 ? "" : "s", bytes);
         }
     } else {
         pic_close(&s);
