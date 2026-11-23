@@ -135,8 +135,8 @@ waits for one. Either way, it says goodbye to each phone when stopped.
 ### Keeping the connection
 
 `pic remote` keeps its connection to the relay on its own. A connection that has carried nothing
-for 35 seconds (the relay sends something every 15) is taken for dead and made again, after 1
-second, then 2, doubling to at most 30, each wait varied a little. When the Mac wakes from sleep,
+for 45 seconds (the relay sends something every 15) is taken for dead and made again, after 1
+second, then 2, doubling to at most 60, each wait varied a little. When the Mac wakes from sleep,
 or the network comes back, it reconnects at once and sends what was waiting. It takes up where it
 left off: nothing the phone was sent is lost or shown twice, and a command the phone repeats is
 carried out once.

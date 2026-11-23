@@ -48,8 +48,8 @@ interface exits.
 
 | Constant | Value | Why |
 |---|---|---|
-| `RMT_IDLE_S` | 35 | no byte for this long: the stream is dead (the relay comments every 15 s) |
-| `RMT_BACKOFF_MAX_MS` | 30000 | the reconnect wait doubles from 1 s to this, a fifth either way |
+| `RMT_IDLE_S` | 45 | no byte for this long: the stream is dead (the relay comments every 15 s) |
+| `RMT_BACKOFF_MAX_MS` | 60000 | the reconnect wait doubles from 1 s to this, a fifth either way |
 | `RMT_JUMP_MS` | 10000 | a tick this late, or the wall clock this far ahead of the monotonic one: a sleep or a stop |
 
 On a jump the loop sets the stream's `kick` (the thread drops the connection at its next byte, or

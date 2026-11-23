@@ -32,6 +32,8 @@
  *         skip               leaves a counter unused (a gap)
  *         newsession         starts a new handshake, then sync from the cursor and the commands
  *         sleep MS
+ *         keyed              fails if an event or mark came without its sync's key (each sync
+ *                            carries a new one; one for an earlier sync is dropped, "stale")
  *         replica FILE       writes what it holds of the followed conversation, as the page would
  *                            show it: each event it took in at a mark, one a line (SEQ TAB JSON)
  *       Each message received is printed as "<- JSON"; a gap as "gap"; a new session as "session".
@@ -518,11 +520,40 @@ static void hello(void) {
     }
 }
 
+/* A sync with a new key, as the page sends it: what comes for an earlier one is dropped. */
+static char skey[48];
+static int nokey;
+
+static void send_sync(void) {
+    char sync[2300];
+    unsigned char r[12];
+    if (pic_platform_get()->entropy(r, sizeof r) != 0) {
+        die("entropy");
+    }
+    pic_b64u_enc(r, sizeof r, skey);
+    (void)snprintf(sync, sizeof sync, "{\"type\":\"sync\",\"session\":%s,\"seq\":%lld,\"key\":\"%s\"}", follow, cursor, skey);
+    send_raw(sync);
+}
+
+/* 1 when JSON (an event or a mark) is for the latest sync; one with no key is counted. */
+static int this_sync(const char *json) {
+    const char *pl = strstr(json, "\"payload\":"), *k = strstr(json, "\"key\":\"");
+    size_t n = strlen(skey);
+    if (!k || (pl && k > pl)) {
+        nokey++;
+        puts("nokey");
+        return 1;
+    }
+    if (strncmp(k + 7, skey, n) != 0 || k[7 + n] != '"') {
+        puts("stale");
+        return 0;
+    }
+    return 1;
+}
+
 static void resume(void) {
     if (follow[0]) {
-        char sync[2300];
-        (void)snprintf(sync, sizeof sync, "{\"type\":\"sync\",\"session\":%s,\"seq\":%lld}", follow, cursor);
-        send_raw(sync);
+        send_sync();
     }
     for (int i = 0; i < npend; i++) {
         send_raw(pend[i].json);
@@ -542,6 +573,10 @@ static void got_message(const char *json) {
             pend[i] = pend[--npend];
             i--;
         }
+    }
+    if ((strncmp(json, "{\"type\":\"sync\"", 14) == 0 || strncmp(json, "{\"type\":\"event\"", 15) == 0) && follow[0] &&
+        strstr(json, follow) && !this_sync(json)) {
+        return;
     }
     if (strncmp(json, "{\"type\":\"sync\"", 14) == 0 && follow[0] && strstr(json, follow)) {
         const char *s = strstr(json, "\"seq\":");
@@ -715,8 +750,10 @@ static int run(const char *dir) {
                 if (q) {
                     cursor = atoll(q + 6);
                 }
+                send_sync();
+            } else {
+                send_raw(j);
             }
-            send_raw(j);
         } else if (strcmp(l, "cmd") == 0 && arg && strchr(arg, ' ')) {
             char *json = strchr(arg, ' ');
             *json++ = '\0';
@@ -791,6 +828,11 @@ static int run(const char *dir) {
             pump(atoi(arg));
             if (have_session) {
                 puts("FAIL a session was made");
+                return 1;
+            }
+        } else if (strcmp(l, "keyed") == 0) {
+            if (nokey) {
+                printf("FAIL keyed: %d events or marks without the sync's key\n", nokey);
                 return 1;
             }
         } else if (strcmp(l, "count") == 0 && arg && strrchr(arg, ' ')) {

@@ -48,8 +48,8 @@
 #define RMT_CMDS 64
 #define RMT_SESSIONS 32
 #define RMT_LIST 50
-#define RMT_IDLE_S 35             /* a stream with no byte this long is dead: the relay comments every 15 s */
-#define RMT_BACKOFF_MAX_MS 30000LL
+#define RMT_IDLE_S 45             /* a stream with no byte this long is dead: the relay comments every 15 s */
+#define RMT_BACKOFF_MAX_MS 60000LL
 #define RMT_JUMP_MS 10000LL       /* a tick this late, or a wall clock this far ahead: a sleep or a stop */
 
 static volatile sig_atomic_t rmt_stop;
@@ -623,7 +623,7 @@ static int rmt_idle_s(void) {
     return RMT_IDLE_S;
 }
 
-/* Reconnects with Last-Event-ID after 1 s, doubling to 30, each wait varied by a fifth either way;
+/* Reconnects with Last-Event-ID after 1 s, doubling to 60, each wait varied by a fifth either way;
  * a connection that lasted 30 s resets the wait, a wake (the loop's kick) skips it, and none lasts
  * more than 15 minutes. A connection with no byte for RMT_IDLE_S (the relay comments every 15 s)
  * is taken for dead. */
@@ -1004,6 +1004,7 @@ typedef struct {
     int jx;
     char conv[64];
     char *wsess;   /* the session as the phone named it, W/C */
+    char skey[48]; /* the sync's key, echoed on each event and mark of the follow; "" for none */
     pic_follow *f;
     long long fversion;
     int follow_now;
@@ -1146,26 +1147,29 @@ static int rmt_item_cmp(const void *a, const void *b) {
     return x->ms < y->ms ? 1 : x->ms > y->ms ? -1 : 0;
 }
 
-/* The sessions message: the 50 most recently active conversations across the journals. */
-static char *rmt_list(rmt_state *st) {
+/* The sessions message: the 50 most recently active conversations across the journals, every
+ * workspace and those that cannot be read. With ONLY (a journal's index), every conversation of
+ * that workspace alone, as {"workspace":W,"sessions":[...]}. */
+static char *rmt_list(rmt_state *st, int only) {
     rmt_item *items = NULL;
-    size_t n = 0, cap = 0;
+    size_t n = 0, cap = 0, most = only >= 0 ? 2000 : RMT_LIST;
     rmt_buf b = {NULL, 0, 0};
     char *out;
     (void)rmt_buf_add(&b, "[", 1);
     for (int i = 0; i < st->njs; i++) {
         sqlite3_stmt *q = NULL;
-        if (!st->js[i]->open ||
+        if (!st->js[i]->open || (only >= 0 && i != only) ||
             sqlite3_prepare_v2(st->js[i]->s.db,
                                "SELECT s.id, coalesce(s.name, ''), s.updated_ms,"
                                " EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'),"
                                " coalesce((SELECT max(e.seq) FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id"
                                " WHERE u.session_id = s.id), 0)"
-                               " FROM pic_session s ORDER BY s.updated_ms DESC LIMIT 50",
+                               " FROM pic_session s ORDER BY s.updated_ms DESC LIMIT ?",
                                -1, &q, NULL) != SQLITE_OK) {
             sqlite3_finalize(q);
             continue;
         }
+        sqlite3_bind_int64(q, 1, (sqlite3_int64)most);
         while (sqlite3_step(q) == SQLITE_ROW) {
             rmt_item *it;
             if (n == cap) {
@@ -1188,7 +1192,7 @@ static char *rmt_list(rmt_state *st) {
     if (n) {
         qsort(items, n, sizeof *items, rmt_item_cmp);
     }
-    for (size_t i = 0; i < n && i < RMT_LIST; i++) {
+    for (size_t i = 0; i < n && i < most; i++) {
         char *sess = NULL, ms[32], seq[32], *one;
         rmt_journal *j = st->js[items[i].jx];
         size_t pn = strlen(j->path) + strlen(items[i].id) + 2;
@@ -1214,6 +1218,12 @@ static char *rmt_list(rmt_state *st) {
     }
     free(items);
     (void)rmt_buf_add(&b, "]", 1);
+    if (only >= 0) {
+        out = rmt_q("SELECT json_object('type', 'sessions', 'payload', json_object('workspace', ?1, 'sessions', json(?2)))", 2,
+                    st->js[only]->path, b.buf ? b.buf : "[]");
+        free(b.buf);
+        return out;
+    }
     {
         rmt_buf u = {NULL, 0, 0};
         (void)rmt_buf_add(&u, "[", 1);
@@ -1237,7 +1247,6 @@ static char *rmt_list(rmt_state *st) {
             (void)rmt_buf_add(&w, "[", 1);
             for (int i = 0; i < st->njs; i++) {
                 rmt_journal *j = st->js[i];
-                const char *base = strrchr(j->workspace, '/');
                 char ms[32] = "0", *one;
                 sqlite3_stmt *q = NULL;
                 if (!j->open) {
@@ -1248,8 +1257,7 @@ static char *rmt_list(rmt_state *st) {
                     (void)snprintf(ms, sizeof ms, "%lld", (long long)sqlite3_column_int64(q, 0));
                 }
                 sqlite3_finalize(q);
-                one = rmt_q("SELECT json_object('id', ?1, 'path', ?2, 'name', ?3, 'lastMs', CAST(?4 AS INTEGER))", 4, j->path,
-                            j->workspace, base && base[1] ? base + 1 : j->workspace, ms);
+                one = rmt_q("SELECT json_object('id', ?1, 'workspace', ?2, 'lastMs', CAST(?3 AS INTEGER))", 3, j->path, j->workspace, ms);
                 if (one) {
                     if (w.len > 1) {
                         (void)rmt_buf_add(&w, ",", 1);
@@ -1260,7 +1268,7 @@ static char *rmt_list(rmt_state *st) {
             }
             (void)rmt_buf_add(&w, "]", 1);
             { /* the most recently used first */
-                char *sorted = rmt_q("SELECT json_group_array(json(value)) FROM (SELECT value FROM json_each(?1)"
+                char *sorted = rmt_q("SELECT json_group_array(json_remove(value, '$.lastMs')) FROM (SELECT value FROM json_each(?1)"
                                      " ORDER BY json_extract(value, '$.lastMs') DESC)",
                                      1, w.buf ? w.buf : "[]");
                 if (sorted) {
@@ -1290,16 +1298,23 @@ static int rmt_emit(void *ctx, long long seq, const char *event) {
     rmt_emit_ctx *c = ctx;
     char s[32], *json;
     (void)snprintf(s, sizeof s, "%lld", seq);
+    /* The envelope's members before the payload: the sync's key, and for a person's message its
+     * origin, remote:DEVICE for a phone's and local for any other (section 4). */
+    static const char head[] =
+        "SELECT substr(h, 1, length(h) - 1) || ',\"payload\":' || %s || '}' FROM (SELECT json_patch('{}', json_object('type',"
+        " 'event', 'session', ?1, 'seq', CAST(?2 AS INTEGER), 'key', nullif(?3, ''), 'origin', CASE WHEN json_extract(?4,"
+        " '$.origin') LIKE 'remote:%%' THEN json_extract(?4, '$.origin') WHEN json_extract(?4, '$.type') IN ('message_start',"
+        " 'message_end') AND json_extract(?4, '$.message.role') = 'user' THEN 'local' END)) AS h)";
+    char sql[1024];
     if (strlen(event) > (256u << 10)) { /* a large event goes as a note of what it was */
         char bytes[32], *t = rmt_q("SELECT json_extract(?1, '$.type')", 1, event);
         (void)snprintf(bytes, sizeof bytes, "%zu", strlen(event));
-        json = rmt_q("SELECT json_object('type', 'event', 'session', ?1, 'seq', CAST(?2 AS INTEGER), 'payload',"
-                     " json_object('type', 'elided', 'eventType', ?3, 'bytes', CAST(?4 AS INTEGER)))",
-                     4, c->d->wsess, s, t ? t : "", bytes);
+        (void)snprintf(sql, sizeof sql, head, "json_object('type', 'elided', 'eventType', ?5, 'bytes', CAST(?6 AS INTEGER))");
+        json = rmt_q(sql, 6, c->d->wsess, s, c->d->skey, "{}", t ? t : "", bytes);
         free(t);
     } else {
-        json = rmt_q("SELECT json_object('type', 'event', 'session', ?1, 'seq', CAST(?2 AS INTEGER), 'payload', json(?3))", 3,
-                     c->d->wsess, s, event);
+        (void)snprintf(sql, sizeof sql, head, "json(?4)");
+        json = rmt_q(sql, 4, c->d->wsess, s, c->d->skey, event);
     }
     rmt_send_free(c->st, c->d, json);
     return 0;
@@ -1321,9 +1336,9 @@ static void rmt_follow_pass(rmt_state *st, rmt_dev *d) {
     }
     (void)snprintf(s, sizeof s, "%lld", last);
     rmt_send_free(st, d,
-                  rmt_q("SELECT json_object('type', 'sync', 'session', ?1, 'seq', CAST(?2 AS INTEGER), 'payload',"
-                        " json_object('running', json(?3)))",
-                        3, d->wsess, s, running ? "true" : "false"));
+                  rmt_q("SELECT json_patch('{}', json_object('type', 'sync', 'session', ?1, 'seq', CAST(?2 AS INTEGER), 'key',"
+                        " nullif(?4, ''), 'payload', json_object('running', json(?3))))",
+                        4, d->wsess, s, running ? "true" : "false", d->skey));
 }
 
 static void rmt_unfollow(rmt_dev *d) {
@@ -1331,6 +1346,7 @@ static void rmt_unfollow(rmt_dev *d) {
     d->f = NULL;
     free(d->wsess);
     d->wsess = NULL;
+    d->skey[0] = '\0';
 }
 
 /* ---- commands (section 4) ----------------------------------------------------------------- */
@@ -1868,16 +1884,35 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
         return;
     }
     if (strcmp(e.type, "sessions") == 0) {
-        d->want_list = 1;
-        free(d->list_sent);
-        d->list_sent = NULL;
+        char *w = e.payload ? rmt_q("SELECT CASE json_type(?1, '$.workspace') WHEN 'text' THEN json_extract(?1, '$.workspace') END",
+                                    1, e.payload)
+                            : NULL;
+        if (w) { /* one workspace's conversations, once */
+            int jx = -1;
+            for (int i = 0; i < st->njs && jx < 0; i++) {
+                jx = st->js[i]->open && strcmp(st->js[i]->path, w) == 0 ? i : -1;
+            }
+            if (jx < 0) {
+                rmt_error(st, d, NULL, "no_session", "no such workspace");
+            } else {
+                rmt_send_free(st, d, rmt_list(st, jx));
+            }
+            free(w);
+        } else {
+            d->want_list = 1;
+            free(d->list_sent);
+            d->list_sent = NULL;
+        }
     } else if (strcmp(e.type, "sync") == 0) {
         int jx;
         char conv[64], err[256];
-        if (rmt_resolve(st, e.session, &jx, conv) != 0) {
+        if (e.key[0] && !rmt_key_ok(e.key)) {
+            rmt_error(st, d, NULL, "bad_message", "a sync's key is 16 to 43 characters of A-Z, a-z, 0-9, _ and -");
+        } else if (rmt_resolve(st, e.session, &jx, conv) != 0) {
             rmt_error(st, d, NULL, "no_session", "no such conversation");
         } else {
             rmt_unfollow(d); /* a new sync replaces the one before */
+            (void)snprintf(d->skey, sizeof d->skey, "%s", e.key);
             d->jx = jx;
             (void)snprintf(d->conv, sizeof d->conv, "%s", conv);
             d->wsess = strdup(e.session);
@@ -2268,7 +2303,7 @@ static void rmt_status_tick(rmt_state *st, rmt_stream *str, int force) {
 
 /* The conversation list to D when it differs from the one it has. */
 static void rmt_list_check(rmt_state *st, rmt_dev *d) {
-    char *list = rmt_list(st);
+    char *list = rmt_list(st, -1);
     if (list && (!d->list_sent || strcmp(list, d->list_sent) != 0)) {
         (void)rmt_send(st, d, list);
         free(d->list_sent);

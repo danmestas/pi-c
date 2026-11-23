@@ -135,7 +135,7 @@ remote
         printf 'seen "key":"%s"\nseen %s","status":"answered"\n' "$key" "$key"
         k=$((k + 1))
     done
-    printf 'sleep 3000\nreplica %s\n' "$T/live.rep"
+    printf 'sleep 3000\nreplica %s\nkeyed\n' "$T/live.rep"
 } > "$T/ph.script"
 "$PHONE" "$T/ph" run < "$T/ph.script" > "$T/ph.run" 2>&1 &
 PR=$!
@@ -205,14 +205,14 @@ printf 'PASS: through every fault, each of %d prompts from the phone became exac
 # In order, none missed, none twice: the live copy is what a fresh sync from the start gets.
 mkdir "$T/fresh"
 cp "$T/ph/pairing" "$T/fresh/pairing"
-printf 'send {"type":"sync","session":"%s","seq":0}\nexpect {"type":"sync","session":"%s"\nsleep 1000\nreplica %s\n' \
+printf 'send {"type":"sync","session":"%s","seq":0}\nexpect {"type":"sync","session":"%s"\nsleep 1000\nreplica %s\nkeyed\n' \
     "$SESS" "$SESS" "$T/fresh.rep" | "$PHONE" "$T/fresh" run > "$T/fresh.run" 2>&1 || fail "fresh sync"
 [ -s "$T/live.rep" ] || fail "the phone holds nothing"
 cmp -s "$T/live.rep" "$T/fresh.rep" || fail "the phone's copy differs from a fresh sync: $(diff "$T/live.rep" "$T/fresh.rep" | head -20)"
 sort -s -n -k1,1 "$T/live.rep" | cmp -s - "$T/live.rep" || fail "events out of seq order"
 [ "$(grep -c '"type":"agent_end"' "$T/live.rep")" = $((N + 1)) ] || fail "agent_end count: $(grep -c agent_end "$T/live.rep")"
 grep -q '^gap$' "$T/ph.run" || grep -q '^session$' "$T/ph.run" || fail "no fault was seen by the phone"
-printf 'PASS: the phone'"'"'s copy has every event in order and none twice (%s events, %s sessions)\n' \
+printf 'PASS: the phone'"'"'s copy has every event in order and none twice, each with its sync'"'"'s key (%s events, %s sessions)\n' \
     "$(wc -l < "$T/live.rep" | tr -d ' ')" "$(grep -c '^session$' "$T/ph.run")"
 grep -qF 'back after' "$T/remote$nr.out" "$T"/remote*.out || fail "pic remote did not notice the stop"
 printf 'PASS: pic remote noticed the stop and reconnected at once\n'

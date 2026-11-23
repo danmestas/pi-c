@@ -1,6 +1,6 @@
 # Remote control, stage 2: the relay protocol
 
-Status: accepted; landing 1 (pair, follow, prompt) in pic. Stage 1 (the inbox, `pic attach`, ssh) is in
+Status: accepted; nothing landed. Stage 1 (the inbox, `pic attach`, ssh) is in
 [grapevine](grapevine.md) and [the inbox](../dev/inbox.md).
 
 Tier: bundled (`pic remote`, pairing in `/rc`, push; seams: the inbox and the read view), external
@@ -75,7 +75,7 @@ file. The relay's address is the setting `remote.relay`.
 `CryptoKeyPair` (`{name: "ECDH", namedCurve: "P-256"}`, `extractable: false`, usage `deriveBits`),
 pic's static public key, the mailbox id, the channel token, the device id, pic's VAPID public key
 and pic's name. `CryptoKey` objects are stored by structured clone; the private key's bytes never
-exist in script. Conversation content and cursors are held in memory only and are gone when the
+exist in script. A second store, `outbox`, holds commands not yet answered (section 4). Conversation content and cursors are held in memory only and are gone when the
 page closes.
 
 ### Unpairing
@@ -349,8 +349,14 @@ streaming and roughly how long it is.
 - **pic.** Reconnects after 1 second, doubling to 60, each wait varied by a fifth either way; a
   connection that lasted 30 seconds resets the wait. It reconnects at least every 15 minutes. A
   record that has waited 30 seconds to be posted is dropped unsent, which the phone sees as a gap.
-- **The phone.** The same schedule. A page that was hidden for more than 30 seconds, or that sees
-  a reset, or no `pong` for 150 seconds, starts a new session.
+- **The phone.** The same schedule capped at 30 seconds instead of 60, and the 45-second idle
+  timeout of section 6. It retries at once, resetting the wait, when the page becomes visible,
+  when the browser reports `online`, on `pageshow` from the page cache, and when its once-a-second
+  timer fires more than 5 seconds late (the phone slept); then an open stream silent for 20
+  seconds is replaced rather than trusted, and it sends `ping`. It also sends `ping` whenever a
+  stream reopens and when pic's `peer` comes back, so a lost record shows as a gap in the `pong`'s
+  counter at once. A page that was hidden for more than 30 seconds, or that sees a reset, or no
+  `pong` for 150 seconds, starts a new session.
 - **After any gap or new session,** the phone sends `sync` with its cursor (section 4) and
   repeats the commands it has no answer for. That is the whole of resumption: the journal's `seq`
   for what flows down, idempotency keys for what flows up.
@@ -376,8 +382,8 @@ receiver does not know are ignored; a `type` it does not know is answered with
 
 | `type` | Members | Meaning |
 |---|---|---|
-| `sessions` | | send the list of conversations, and again when it changes |
-| `sync` | `session`, `seq` | follow this conversation from after `seq`; -1: from the start of its latest request |
+| `sessions` | `payload` optional | send the list of conversations, and again when it changes; with `{"workspace":W}`, once, every conversation of that workspace |
+| `sync` | `session`, `seq`, `key` | follow this conversation from after `seq`; -1: from the start of its latest request. `key` names this follow (below) |
 | `fetch` | `session`, `payload` | `{"after":A,"to":B}`: the events in `(A, B]`; `{"before":X,"limit":N}`: the `N` entries before `X` |
 | `command` | `session`, `key`, `payload` | a Pi RPC command |
 | `presence` | `payload` | `{"visible":true}` or `false` |
@@ -388,13 +394,13 @@ receiver does not know are ignored; a `type` it does not know is answered with
 
 | `type` | Members | Meaning |
 |---|---|---|
-| `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","running","seq"}]}` |
-| `event` | `session`, `seq`, `payload` | a Pi event rebuilt from committed rows |
-| `sync` | `session`, `seq`, `payload` | a mark: the phone has everything through `seq`; `{"running":BOOL}` |
+| `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","running","seq"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}` |
+| `event` | `session`, `seq`, `key`, `origin`, `payload` | a Pi event rebuilt from committed rows |
+| `sync` | `session`, `seq`, `key`, `payload` | a mark: the phone has everything through `seq`; `{"running":BOOL}` |
 | `fetch` | `session`, `seq`, `payload` | the end of a `fetch`: `{"done":true}` |
 | `live` | `session`, `seq`, `payload` | the reply being streamed, as one value (below) |
-| `ack` | `key`, `payload` | the command is committed: `{"state":"pending"}` |
-| `response` | `key`, `payload` | the Pi RPC response line |
+| `ack` | `key`, `session` for `+W`, `payload` | the command is committed: `{"state":"pending"}` |
+| `response` | `key`, `session` for `+W`, `payload` | the Pi RPC response line |
 | `error` | `key` if it answers a command, `payload` | `{"code","message"}` |
 | `pong`, `paired`, `unpaired`, `bye` | | |
 
@@ -412,6 +418,18 @@ mark it received.
 - The phone shows events as they come and moves its cursor only at a mark. After a gap it drops
   what it holds past the cursor and sends `sync` from the cursor. Events are never applied twice
   and none is missed, because a pass is one read transaction and a mark closes it.
+- **The sync's key.** A `sync` carries `key`, an opaque string of 16 to 43 characters of
+  `[A-Za-z0-9_-]` the phone makes new for each `sync`. pic copies it, unchanged, into every
+  `event` and mark it sends for that follow, through later passes, until a new `sync` replaces it.
+  The phone drops an `event` or mark whose `key` is not its latest. Without it, the tail of a
+  pass that was under way when the phone sent a new `sync` (after a gap) reaches the phone after
+  it dropped its tentative events, and the new pass sends the same events again: they would apply
+  twice. A message with no `key` is accepted, for a pic that does not copy it.
+- **Origin.** An `event` rebuilt from a row a phone caused (its prompt's admission, its steer or
+  follow-up) carries `origin` `remote:DEVICE`, the device id as `b64u`, as on the row's sender.
+  Every other `event` that comes from a person's message carries `origin` `local`; events with no
+  sender of their own (the assistant's, tools') need none. The page shows the user's messages in
+  one timeline marked "this phone", "another phone" or "the terminal".
 - `fetch` is for scrolling back and is answered once, without following.
 - An event larger than 256 KiB is sent as `{"type":"elided","eventType":T,"bytes":N}` in the
   payload; `fetch` with `"full":true` returns it whole, up to the message limit.
@@ -454,6 +472,22 @@ Every command that changes anything is a committed journal row before `pic remot
 - The phone repeats a command with its key every 5 seconds, and at the start of each new session,
   until it has an `ack` or a `response` for the key. It keeps asking for a `response` it lacks
   the same way.
+- **Order.** The phone sends a command to a conversation only once every earlier command it made
+  for that conversation has an `ack` or an answer, except `abort`, which never waits. So commands
+  arrive in the order typed, even when a lost record is resent after a later one would have gone.
+- **Offline.** A command made while there is no session is kept in IndexedDB (`pic-rc`, store
+  `outbox`: the key, the device, `session`, `payload` and when it was made) and sent with its key
+  when a session opens, after a reload too. It is deleted on its `response` or `error`. One that
+  waited longer than the inbox would keep it (10 minutes for a steer or a stop, a day for anything
+  else) is not sent and is shown as not delivered.
+- **What the page sends for typed text.** `prompt` with `streamingBehavior` `steer` when the
+  conversation was running as it was typed, `followUp` otherwise, so the command is still right if
+  the request ended, or another started, before it arrived.
+- **A new conversation.** `command` with `session` `+W` (`W` from the `workspaces` list) and a
+  `prompt`. pic makes the conversation and puts its `W/C` in the `session` member of the `ack` and
+  the `response` (and may repeat it as the response's `data.session`); a repeat of the key names
+  the same conversation and makes no second one. The new conversation appears in the next
+  `sessions`. Resuming a conversation is a `prompt` to its `W/C`: no message of its own.
 
 So a command that was acknowledged is delivered once or reported as not delivered, whatever the
 network, the relay, `pic remote` or the phone did in between: the promise of
@@ -605,11 +639,25 @@ every request.
 A `POST` answers 204 with `Pic-Peer: 1` or `0`: whether the lane's reader is connected, so the
 page can say "pic remote is not running on your computer" instead of waiting. Errors are a status
 and `{"error":CODE}`: 401 (a token that does not hash to the id), 404 (no such mailbox or
-channel; to a phone, "unpaired"), 413, 429 with `Retry-After`.
+channel; to a phone, the relay's unauthenticated word that the pairing is gone, never by itself
+a reason to forget it), 413, 429 with `Retry-After`.
 
 A stream sends `event: frame` (section 3), `event: peer` when the other side connects or leaves,
 `event: replaced` to a reader another connection took the lane from (a lane has one reader),
-`event: gone`, and a comment line every 15 seconds. The relay may end any stream at any time.
+`event: gone`, and a comment line (`:`) as its first bytes, the moment it opens, and every 15
+seconds after, on every stream: pic's mailbox stream, a phone's lane, and both lanes of a pairing
+channel. The relay may end any
+stream at any time.
+
+On a phone's `down` lane, a `peer` of `0` is followed by `event: seen` with `data:` the Unix time
+in milliseconds pic was last seen: when its mailbox stream last closed, or, if it has not read it
+since the mailbox's object started, the last time it opened that stream (kept in the mailbox
+record) or else last used the mailbox. It is sent when the phone connects while pic is away and
+when pic leaves. pic's own streams carry no `seen`.
+
+**The idle timeout.** Every stream carries at least a comment every 15 seconds, so a reader that
+has received nothing at all, not even a comment, for 45 seconds treats the stream as dead: it
+aborts it and reconnects with `Last-Event-ID` (section 3). Both pic and the page do this.
 
 The API sends no CORS headers: the page is same-origin and pic is not a browser. The page is
 served with `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self';
@@ -906,27 +954,34 @@ the review of section 9, opening registration.
 
 ## Amendments
 
-Deviations made while building landing 1.
+Deviations and additions made while building the relay and page, landing 2 of `pic-relay`. pic
+matches these.
 
-- The relay answers 403, not 401, for a new mailbox without the invite; 409 when a mailbox already
-  has its 8 device channels; and 400 for a body that does not parse.
-- Registering a pairing channel replaces the mailbox's earlier one.
-- `peer` events carry "1" or "0", or "C.1" or "C.0" on pic's mailbox stream.
-- `Pic-Ack` applies only to the lane the requester reads.
-- Failed tokens are capped at 60 an hour per address.
-- Section 3, reconnecting, is amended: the wait doubles to 30 s, not 60. A stream that carries no
-  byte for 35 s (the relay comments every 15 s) is dead. A wake (pic: a tick 10 s late, or the wall
-  clock 10 s ahead of the monotonic one; the page: also `online` and `visibilitychange`) reconnects
-  at once and posts what waits instead of dropping it as stale.
-- After a gap the phone syncs from its cursor in a new session, not the one with the gap: records
-  of the old pass still in flight are then dropped by their session id, so no event is taken twice.
-- `sessions` carries `workspaces`: `[{"id","path","name","lastMs"}]`, every workspace pic knows,
-  most recent first, `id` the W of `W/C`. `prompt` with `session` `+W` is in landing 1, and its
-  `response` envelope carries `session`, the new conversation's `W/C`, on every retry of the key; a
-  prompt's response names its conversation that way too.
-- User message events carry `origin` when the message did not come from the terminal running the
-  request: the inbox sender, or `remote:DEVICE` for a phone's prompt.
-- Section 2, step 6 is amended: pic deletes channel P only once the relay reports that the phone is
-  reading it (`Pic-Peer: 1` on the post of `paired`, or a `peer` event saying it came back), at
-  most 30 s after posting (2 s when the relay sends no `Pic-Peer`), so a phone that was
-  reconnecting does not lose `paired`.
+- Streams send a comment when they open as well as every 15 seconds, and both sides apply a
+  45-second idle timeout (section 6).
+- The relay sends `event: seen` after `peer` `0` on a phone's `down` lane (section 6); the
+  mailbox record's `used` is set each time pic opens its mailbox stream.
+- The phone's reconnect schedule is 1 second doubling to 30 (not 60), each wait varied by a fifth
+  either way, the wait reset by a connection that lasted 30 seconds, and an immediate retry on
+  wake (section 3). pic keeps its 60-second cap; both apply the 45-second idle timeout.
+- A stream's first bytes are its keepalive comment, on pairing channels too (section 6).
+- The relay drops a stream whose reader has not taken 2 MiB written to it (a stalled reader);
+  the reader catches up from `Last-Event-ID` when it reconnects.
+- A request for a mailbox or channel that does not exist (404) counts against the address as a
+  failed token does: 60 an hour, then 429 for the rest of the hour, refused before any mailbox
+  is reached.
+- The page is served with `Strict-Transport-Security: max-age=63072000; includeSubDomains`.
+- The page never pairs on its own: a pairing link that opens it shows the offer (the computer's
+  name, when the mailbox is one it is already paired with) and waits for a tap before message 1.
+  Pairing shows the computer's name with the code, and the new computer becomes current only
+  when the person opens it.
+- A 404 or `gone` from the relay is unauthenticated: the page keeps the pairing, says the relay
+  reported it gone and to check `pic remote devices` on the computer, and offers to try again.
+  Only an `unpaired` inside the session deletes the pairing.
+- Up `sync` carries `key`; pic echoes it on every `event` and mark of that follow (section 4).
+- Down `event` carries `origin`: `remote:DEVICE` or `local` (section 4).
+- Down `sessions` carries `workspaces` `[{"id","workspace"}]` and `unavailable`; up `sessions` may
+  carry `{"workspace":W}`, answered once with `{"workspace":W,"sessions":[...]}` (section 4).
+- `ack` and `response` to a `+W` command carry the new conversation in `session` (section 4).
+- The phone orders its commands per conversation, keeps unanswered ones in an IndexedDB outbox,
+  and sends typed text as `prompt` with `streamingBehavior` (section 4).

@@ -284,6 +284,7 @@ send {"type":"sync","session":"$SESS","seq":0}
 expect "type":"agent_start"
 expect "type":"agent_end"
 expect {"type":"sync","session":"$SESS"
+keyed
 cmd k-state-0000000001 {"type":"command","session":"$SESS","key":"k-state-0000000001","payload":{"type":"get_state","id":"s1"}}
 expect "command":"get_state"
 cmd k-msgs-00000000001 {"type":"command","session":"$SESS","key":"k-msgs-00000000001","payload":{"type":"get_messages"}}
@@ -293,8 +294,10 @@ expect "unknown_type"
 EOS
 done_ok $PR follow
 grep -qF '"running":false' "$T/ph1.run" || fail "follow: no idle mark: $(cat "$T/ph1.run")"
+grep -qF '"origin":"local","payload":{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"first question"' "$T/ph1.run" ||
+    fail "follow: the terminal's message has no origin local: $(grep -F 'first question' "$T/ph1.run")"
 grep -qF '"sessionId":"'"$SID"'"' "$T/ph1.run" || fail "follow: get_state: $(grep get_state "$T/ph1.run")"
-printf 'PASS: a phone lists conversations, follows one from the journal, and asks for its state\n'
+printf 'PASS: a phone lists conversations, follows one from the journal (its sync'"'"'s key on each event and mark, the terminal'"'"'s message local), and asks for its state\n'
 
 # Replayed and reordered records are dropped before decryption and change nothing.
 script "$T/ph1" <<EOS
@@ -496,12 +499,17 @@ pic ask 'another workspace' > /dev/null 2> "$T/ask2.err" || fail "ask: $(cat "$T
 W2=$DB
 script "$T/ph1" <<EOS
 send {"type":"sessions"}
-expect "workspaces":[{"id":"$W2"
+expect "workspaces":[{"id":"$W2","workspace":"
+seen "unavailable":[
 cmd k-newconv-00000001 {"type":"command","session":"+$W2","key":"k-newconv-00000001","payload":{"type":"prompt","message":"a new one"}}
 expect "key":"k-newconv-00000001","session":"$W2/
 send {"type":"command","session":"+$W2","key":"k-newconv-00000001","payload":{"type":"prompt","message":"a new one"}}
 expect "key":"k-newconv-00000001","session":"$W2/
 send {"type":"command","session":"+$T/nowhere","key":"k-newconv-00000002","payload":{"type":"prompt","message":"x"}}
+expect "no such workspace"
+send {"type":"sessions","payload":{"workspace":"$W2"}}
+expect {"type":"sessions","payload":{"workspace":"$W2","sessions":[{"session":"$W2/
+send {"type":"sessions","payload":{"workspace":"$T/nowhere"}}
 expect "no such workspace"
 EOS
 done_ok $PR "new conversation"
@@ -511,7 +519,7 @@ NEW=$(q "SELECT session_id FROM pic_submission WHERE request_key LIKE 'rc:%:k-ne
 named=$(grep -F '"key":"k-newconv-00000001"' "$T/ph1.run" | grep -o "\"session\":\"$W2/[a-z0-9]*\"" | sort -u)
 [ "$named" = "\"session\":\"$W2/$NEW\"" ] || fail "new conversation: the responses name $named, not $NEW"
 [ "$(q "SELECT count(*) FROM pic_submission WHERE request_key LIKE 'rc:%'")" = 1 ] || fail "new conversation: two requests"
-printf 'PASS: a phone starts a new conversation in any workspace pic knows; its key again starts nothing\n'
+printf 'PASS: a phone starts a new conversation in any workspace pic knows; its key again starts nothing; one workspace is listed on its own\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 
