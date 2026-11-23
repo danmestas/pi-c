@@ -366,8 +366,10 @@ run-remote-soak-dev: build/pic/dev/pic build/pic/fake_server build/pic/fake_rela
 
 # The checkout is found from the real HOME, read when the Makefile is: the tests' HOME is private.
 PIC_RELAY_DIR := $(if $(PIC_RELAY_DIR),$(PIC_RELAY_DIR),$(HOME)/pic-relay)
+# node itself, found now: a version manager's shim reads its trust from the real HOME.
+PIC_NODE := $(if $(PIC_NODE),$(PIC_NODE),$(shell node -p process.execPath 2> /dev/null))
 run-remote-interop-dev: build/pic/dev/pic build/pic/fake_server build/pic/fake_phone build/pic/sqlite3
-	@$(PIC_RUN) remote-interop-dev $(PIC_DEV_ENV) SQLITE3="$(CURDIR)/build/pic/sqlite3" PIC_RELAY_DIR="$(PIC_RELAY_DIR)" \
+	@$(PIC_RUN) remote-interop-dev $(PIC_DEV_ENV) SQLITE3="$(CURDIR)/build/pic/sqlite3" PIC_RELAY_DIR="$(PIC_RELAY_DIR)" PIC_NODE="$(PIC_NODE)" \
 		sh test/pic/remote-interop.sh
 
 # Remote control's cryptography against the shared vectors (docs/design/remote-protocol.md).
@@ -481,7 +483,7 @@ $(foreach e,$(PIC_SCRIPTS),$(eval $(call pic_script_rules,$(subst !,,$(firstword
 .PHONY: $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev test-pic-run
 test-pic:
 	@rm -rf $(PIC_LOGDIR) && mkdir -p $(PIC_LOGDIR)
-	$(MAKE) -k -j$(JOBS) test-pic-run PIC_RELAY_DIR="$(PIC_RELAY_DIR)"
+	$(MAKE) -k -j$(JOBS) test-pic-run PIC_RELAY_DIR="$(PIC_RELAY_DIR)" PIC_NODE="$(PIC_NODE)"
 
 test-provider: run-provider-dev run-provider-rel
 

@@ -7,7 +7,7 @@
 # (pic-relay src/protocol, test/pic/remote-interop-phone.ts) as the phone: pair, list, follow,
 # prompt with a scripted model, unpair. Skips (exit 0) without node, the relay checkout or its
 # wrangler, and with --no-faults. Usage: test/pic/remote-interop.sh [--no-faults]
-# Env: PIC, PHONE, SERVER (required), SQLITE3, PIC_RELAY_DIR (default $HOME/pic-relay),
+# Env: PIC, PHONE, SERVER (required), SQLITE3, PIC_RELAY_DIR (default $HOME/pic-relay), PIC_NODE,
 # PIC_INTEROP_DEADLINE (seconds the whole run may take, default 420).
 set -eu
 # The release build has no PIC_TEST_PASSPHRASE: remote.sh covers it without a terminal.
@@ -18,7 +18,8 @@ command -v node > /dev/null 2>&1 || { printf 'SKIP: remote-interop: no node\n'; 
 [ -x "$RELAY_DIR/node_modules/.bin/wrangler" ] || { printf 'SKIP: remote-interop: no wrangler in %s/node_modules\n' "$RELAY_DIR"; exit 0; }
 RELAY_DIR=$(cd "$RELAY_DIR" && pwd)
 # The real node, ahead of any version manager's shim, which reads its config from HOME.
-NODE=$(node -p process.execPath) || { printf 'SKIP: remote-interop: node does not run\n'; exit 0; }
+NODE=${PIC_NODE:-$(node -p process.execPath 2> /dev/null)} || { printf 'SKIP: remote-interop: node does not run\n'; exit 0; }
+[ -x "$NODE" ] || { printf 'SKIP: remote-interop: node does not run\n'; exit 0; }
 PATH=$(dirname "$NODE"):$PATH
 PIC=${PIC:?set PIC to the pic binary}
 PHONE=${PHONE:?set PHONE to the fake_phone binary}
