@@ -89,7 +89,7 @@ code_has_row() {
 
 grep -ohE '"--?[a-z][a-z0-9-]*"' src/main.c src/procs.c | tr -d '"' | LC_ALL=C sort -u > "$T/flags"
 {
-    grep -rhoE '(^|[^a-z_])(pic_setting(_set(_json)?)?|set_setting|setting|fs_setting)\("[A-Za-z][A-Za-z.]*"' src |
+    grep -rhoE '(^|[^a-z_])((pic|cl)_setting(_set(_json)?)?|set_setting|setting|fs_setting)\("[A-Za-z][A-Za-z.]*"' src |
         sed -E 's/.*\("//; s/"$//'
     grep -hoE 'bench_value\([a-z_]+, "[A-Z_]+", "[A-Za-z]+"' src/main.c | sed -E 's/.*, "//; s/"$//'
     grep -rhoE '"thinkingLevel:%s"' src | sed 's/%s"/MODEL/; s/^"//'

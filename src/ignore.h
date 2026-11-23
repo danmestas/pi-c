@@ -55,4 +55,20 @@ void pic_ignore_free(pic_ignore *ig);
 /* 1 when REL (slash separated, relative to the walk's root) is ignored. */
 int pic_ignore_ignored(const pic_ignore *ig, const char *rel, int isdir);
 
+/* One entry of a walk: its path from the walk's base, whether it is a folder,
+ * and its depth (1 for the base's own entries). */
+typedef struct {
+    char *path;
+    int is_dir;
+    int depth;
+} pic_ignore_entry;
+
+/* Lists BASE breadth-first (so a cap keeps the shallow entries): at most
+ * MAX_ENTRIES entries, MAX_DEPTH folders deep, following symlinks, skipping
+ * version-control metadata (.git, node_modules, Fossil and zit files) and
+ * whatever the ignore files say (each folder's, plus the base's settings
+ * files). *OUT is malloc'd (pic_ignore_entries_free); the count. */
+size_t pic_ignore_walk(const char *base, size_t max_entries, int max_depth, pic_ignore_entry **out);
+void pic_ignore_entries_free(pic_ignore_entry *v, size_t n);
+
 #endif

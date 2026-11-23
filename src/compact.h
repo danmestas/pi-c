@@ -105,4 +105,8 @@ int pic_branch_plan(sqlite3 *db, sqlite3_int64 from, sqlite3_int64 target, long 
                     pic_branch *b);
 void pic_branch_free(pic_branch *b);
 
+/* RPC command (rpc.h): get_compaction_settings. */
+struct pic_rpc_command;
+extern const struct pic_rpc_command pic_compaction_settings_rpc;
+
 #endif

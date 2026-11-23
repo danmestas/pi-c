@@ -1,14 +1,12 @@
 /* @file completion; see atfile.h. */
 #include "tui/atfile.h"
 
-#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
 
-#include "ignore.h"
 #include "tui/fuzzy.h"
 
 typedef struct {
@@ -50,91 +48,27 @@ int atfile_token(const char *text, size_t cursor, size_t *start, char *query, si
     return 1;
 }
 
-/* Names never listed, ignore files or not: version-control metadata. */
-static int atfile_skip(const char *name)
+/* The lister's entries, with each one's name (its last path element). */
+static size_t walk(const char *base, atfile_lister list, void *ctx, atfile_entry **out)
 {
-    static const char *const skip[] = {".git",         "node_modules", ".fossil-settings", ".zit-settings",
-                                       ".zit",         "_FOSSIL_",     ".fslckout"};
-    for (size_t i = 0; i < sizeof skip / sizeof *skip; i++)
-        if (strcmp(name, skip[i]) == 0)
-            return 1;
-    return 0;
-}
-
-static int add_entry(atfile_entry **v, size_t *n, size_t *cap, const char *rel, int is_dir, int depth)
-{
-    if (*n == *cap) {
-        size_t nc = *cap ? *cap * 2 : 256;
-        atfile_entry *p = realloc(*v, nc * sizeof **v);
-        if (!p)
-            return -1;
-        *v = p, *cap = nc;
+    atfile_found *f = NULL;
+    atfile_entry *v;
+    size_t n = list ? list(ctx, base, &f) : 0;
+    *out = NULL;
+    if (!n || !(v = calloc(n, sizeof *v))) {
+        for (size_t i = 0; i < n; i++)
+            free(f[i].path);
+        free(f);
+        return 0;
     }
-    char *d = strdup(rel);
-    if (!d)
-        return -1;
-    (*v)[*n] = (atfile_entry){.path = d, .is_dir = is_dir, .depth = depth};
-    (*n)++;
-    return 0;
-}
-
-/* Adds the entries of BASE/REL (REL "" for BASE itself), at DEPTH below it. */
-static void scan(const char *base, const char *rel_dir, int depth, atfile_entry **v, size_t *n, size_t *cap,
-                 pic_ignore *ig)
-{
-    char dir[4096];
-    DIR *d;
-    struct dirent *de;
-    (void)snprintf(dir, sizeof dir, "%s%s%s", base, *rel_dir ? "/" : "", rel_dir);
-    if (!(d = opendir(dir)))
-        return;
-    /* The folder's own ignore files join the rules; BFS scans a folder before
-     * its children, and their paths are prefixed, so the rules never need to leave. */
-    if (pic_ignore_load_dir(ig, dir, rel_dir, depth == 0) != 0) {
-        closedir(d);
-        return;
-    }
-    while ((de = readdir(d)) && *n < ATFILE_MAX_ENTRIES) {
-        char full[8192], rel[4096];
-        int is_dir;
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-            continue;
-        (void)snprintf(rel, sizeof rel, "%s%s%s", rel_dir, *rel_dir ? "/" : "", de->d_name);
-        (void)snprintf(full, sizeof full, "%s/%s", base, rel);
-        is_dir = de->d_type == DT_DIR;
-        if (de->d_type == DT_LNK || de->d_type == DT_UNKNOWN) {
-            struct stat st;
-            is_dir = stat(full, &st) == 0 && S_ISDIR(st.st_mode);
-        } else if (de->d_type != DT_DIR && de->d_type != DT_REG) {
-            continue;
-        }
-        if (atfile_skip(de->d_name) || pic_ignore_ignored(ig, rel, is_dir))
-            continue;
-        if (add_entry(v, n, cap, rel, is_dir, depth + 1) != 0)
-            break;
-    }
-    closedir(d);
-}
-
-/* Breadth-first (the entry list is the queue), so the cap keeps the shallow entries. */
-static size_t walk(const char *base, atfile_entry **out)
-{
-    atfile_entry *v = NULL;
-    size_t n = 0, cap = 0;
-    pic_ignore ig = {0};
-    scan(base, "", 0, &v, &n, &cap, &ig);
-    for (size_t qi = 0; qi < n; qi++) {
-        if (v[qi].is_dir && v[qi].depth < ATFILE_MAX_DEPTH) {
-            char rel[4096];
-            (void)snprintf(rel, sizeof rel, "%s", v[qi].path);
-            scan(base, rel, v[qi].depth, &v, &n, &cap, &ig);
-        }
-    }
-    pic_ignore_free(&ig);
     for (size_t i = 0; i < n; i++) {
-        const char *sl = strrchr(v[i].path, '/');
-        v[i].name = sl ? sl + 1 : v[i].path;
+        const char *sl = strrchr(f[i].path, '/');
+        v[i].path = f[i].path;
+        v[i].is_dir = f[i].is_dir;
+        v[i].depth = f[i].depth;
+        v[i].name = sl ? sl + 1 : f[i].path;
     }
+    free(f);
     *out = v;
     return n;
 }
@@ -180,7 +114,8 @@ static int rank_of(const char *name, const char *q, int is_dir)
     return is_dir ? s + 10 : s;
 }
 
-size_t atfile_candidates(const char *root, const char *query, int quoted, atfile_item *out, size_t cap)
+size_t atfile_candidates(const char *root, const char *query, int quoted, atfile_item *out, size_t cap,
+                         atfile_lister list, void *ctx)
 {
     char base[4096], display[4096] = "", q[512];
     const char *slash = strrchr(query, '/');
@@ -204,7 +139,7 @@ size_t atfile_candidates(const char *root, const char *query, int quoted, atfile
         (void)snprintf(base, sizeof base, "%s", root);
         (void)snprintf(q, sizeof q, "%s", query);
     }
-    n = walk(base, &v);
+    n = walk(base, list, ctx, &v);
     for (size_t i = 0; i < n; i++) {
         double sc = 0;
         if (*q && !tui_fuzzy_match(q, v[i].name, &sc)) {

@@ -1,7 +1,9 @@
 /* Gitignore-style patterns (see ignore.h). */
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "ignore.h"
 #include "input.h"
@@ -289,4 +291,108 @@ int pic_ignore_ignored(const pic_ignore *ig, const char *rel, int isdir) {
         }
     }
     return 0;
+}
+
+/* ---- the walk ------------------------------------------------------------ */
+
+/* Names never listed, ignore files or not: version-control metadata. */
+static int walk_skip(const char *name) {
+    static const char *const skip[] = {".git", "node_modules", ".fossil-settings", ".zit-settings",
+                                       ".zit", "_FOSSIL_",     ".fslckout"};
+    for (size_t i = 0; i < sizeof skip / sizeof *skip; i++) {
+        if (strcmp(name, skip[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    pic_ignore_entry *v;
+    size_t n, cap, max;
+} walk_list;
+
+static int walk_add(walk_list *l, const char *rel, int is_dir, int depth) {
+    char *d;
+    if (l->n == l->cap) {
+        size_t nc = l->cap ? l->cap * 2 : 256;
+        pic_ignore_entry *p = realloc(l->v, nc * sizeof *p);
+        if (!p) {
+            return -1;
+        }
+        l->v = p, l->cap = nc;
+    }
+    if (!(d = malloc(strlen(rel) + 1))) {
+        return -1;
+    }
+    memcpy(d, rel, strlen(rel) + 1);
+    l->v[l->n].path = d;
+    l->v[l->n].is_dir = is_dir;
+    l->v[l->n].depth = depth;
+    l->n++;
+    return 0;
+}
+
+/* Adds the entries of BASE/REL (REL "" for BASE itself), at DEPTH below it. */
+static void walk_scan(const char *base, const char *rel_dir, int depth, walk_list *l, pic_ignore *ig) {
+    char dir[4096];
+    DIR *d;
+    struct dirent *de;
+    (void)snprintf(dir, sizeof dir, "%s%s%s", base, *rel_dir ? "/" : "", rel_dir);
+    if (!(d = opendir(dir))) {
+        return;
+    }
+    /* The folder's own ignore files join the rules; BFS scans a folder before
+     * its children, and their paths are prefixed, so the rules never need to leave. */
+    if (pic_ignore_load_dir(ig, dir, rel_dir, depth == 0) != 0) {
+        closedir(d);
+        return;
+    }
+    while ((de = readdir(d)) && l->n < l->max) {
+        char full[8192], rel[4096];
+        int is_dir;
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+            continue;
+        }
+        (void)snprintf(rel, sizeof rel, "%s%s%s", rel_dir, *rel_dir ? "/" : "", de->d_name);
+        (void)snprintf(full, sizeof full, "%s/%s", base, rel);
+        is_dir = de->d_type == DT_DIR;
+        if (de->d_type == DT_LNK || de->d_type == DT_UNKNOWN) {
+            struct stat st;
+            is_dir = stat(full, &st) == 0 && S_ISDIR(st.st_mode);
+        } else if (de->d_type != DT_DIR && de->d_type != DT_REG) {
+            continue;
+        }
+        if (walk_skip(de->d_name) || pic_ignore_ignored(ig, rel, is_dir)) {
+            continue;
+        }
+        if (walk_add(l, rel, is_dir, depth + 1) != 0) {
+            break;
+        }
+    }
+    closedir(d);
+}
+
+size_t pic_ignore_walk(const char *base, size_t max_entries, int max_depth, pic_ignore_entry **out) {
+    walk_list l = {NULL, 0, 0, max_entries};
+    pic_ignore ig;
+    memset(&ig, 0, sizeof ig);
+    walk_scan(base, "", 0, &l, &ig);
+    for (size_t qi = 0; qi < l.n; qi++) {
+        if (l.v[qi].is_dir && l.v[qi].depth < max_depth) {
+            char rel[4096];
+            (void)snprintf(rel, sizeof rel, "%s", l.v[qi].path);
+            walk_scan(base, rel, l.v[qi].depth, &l, &ig);
+        }
+    }
+    pic_ignore_free(&ig);
+    *out = l.v;
+    return l.n;
+}
+
+void pic_ignore_entries_free(pic_ignore_entry *v, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        free(v[i].path);
+    }
+    free(v);
 }
