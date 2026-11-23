@@ -3962,10 +3962,9 @@ int pic_sessions(pic_store *s, FILE *out) {
     sqlite3_stmt *q = NULL;
     if (sqlite3_prepare_v2(
             s->db,
-            "SELECT s.id, coalesce(s.name, '-'), strftime('%Y-%m-%d %H:%M', s.updated_ms / 1000, 'unixepoch', 'localtime'),"
+            "SELECT s.id, strftime('%Y-%m-%d %H:%M', s.updated_ms / 1000, 'unixepoch', 'localtime'),"
             " (SELECT count(*) FROM pic_submission u WHERE u.session_id = s.id),"
-            " coalesce(replace(substr((SELECT u.content FROM pic_submission u WHERE u.session_id = s.id ORDER BY u.id LIMIT 1),"
-            "   1, 60), char(10), ' '), '(forked from ' || s.forked_from || ')', ''),"
+            " coalesce(" PIC_TITLE_SQL("s") ", '(forked from ' || s.forked_from || ')', '-'),"
             " coalesce((SELECT u.model FROM pic_submission u WHERE u.session_id = s.id AND u.model IS NOT NULL"
             "   ORDER BY u.id DESC LIMIT 1), '-'),"
             " coalesce((SELECT u.status = 'failed' AND coalesce(u.error, '') != 'cancelled' FROM pic_submission u"
@@ -3983,10 +3982,9 @@ int pic_sessions(pic_store *s, FILE *out) {
         } else if (pid < 0) {
             (void)snprintf(who, sizeof who, "  (in use)");
         }
-        fprintf(out, "%s  %-16s %s  %3lld  %s  %s%s%s\n", (const char *)sqlite3_column_text(q, 0),
-                (const char *)sqlite3_column_text(q, 1), (const char *)sqlite3_column_text(q, 2),
-                (long long)sqlite3_column_int64(q, 3), (const char *)sqlite3_column_text(q, 5),
-                (const char *)sqlite3_column_text(q, 4), sqlite3_column_int(q, 6) ? "  (last request failed)" : "", who);
+        fprintf(out, "%s  %s  %3lld  %s  %s%s%s\n", (const char *)sqlite3_column_text(q, 0), (const char *)sqlite3_column_text(q, 1),
+                (long long)sqlite3_column_int64(q, 2), (const char *)sqlite3_column_text(q, 4),
+                (const char *)sqlite3_column_text(q, 3), sqlite3_column_int(q, 5) ? "  (last request failed)" : "", who);
     }
     sqlite3_finalize(q);
     return 0;
@@ -4150,12 +4148,37 @@ int pic_session_resolve(pic_store *s, const char *session, char *out, size_t cap
     return resolve_session(s, session, out, cap);
 }
 
+char *pic_session_last_line(pic_store *s, const char *session, size_t max) {
+    sqlite3_stmt *q = NULL;
+    char *line = NULL;
+    /* Back from the head along the path: a branch left behind is not this conversation's. */
+    if (sqlite3_prepare_v2(s->db,
+                           "WITH RECURSIVE p(seq, n) AS (SELECT head_seq, 0 FROM pic_session WHERE id = ?1"
+                           "  UNION ALL SELECT e.parent_seq, p.n + 1 FROM p JOIN pic_entry e ON e.seq = p.seq"
+                           "  WHERE e.parent_seq IS NOT NULL AND p.n < 400)"
+                           " SELECT t FROM (SELECT p.n AS n, CASE WHEN e.kind = 'user' THEN e.body WHEN json_valid(e.body) THEN"
+                           "  (SELECT group_concat(json_extract(c.value, '$.text'), char(10)) FROM json_each(e.body) c"
+                           "  WHERE json_extract(c.value, '$.type') = 'text') END AS t"
+                           "  FROM p JOIN pic_entry e ON e.seq = p.seq WHERE e.kind IN ('user', 'assistant', 'answer'))"
+                           " WHERE trim(coalesce(t, ''), ' ' || char(9, 10, 13)) != '' ORDER BY n LIMIT 1",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        line = pic_one_line((const char *)sqlite3_column_text(q, 0), max);
+    }
+    sqlite3_finalize(q);
+    return line;
+}
+
 /* pic sessions --json: one object per conversation, most recent first. */
 int pic_sessions_json(pic_store *s, FILE *out) {
     sqlite3_stmt *q = NULL;
     if (sqlite3_prepare_v2(
             s->db,
-            "SELECT json_object('id', s.id, 'name', s.name, 'updatedMs', s.updated_ms, 'createdMs', s.created_ms,"
+            "SELECT json_object('id', s.id, 'name', s.name, 'title', " PIC_TITLE_SQL("s") ", 'updatedMs', s.updated_ms,"
+            " 'createdMs', s.created_ms,"
             " 'requests', (SELECT count(*) FROM pic_submission u WHERE u.session_id = s.id),"
             " 'running', json(iif(EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'),"
             "   'true', 'false')),"

@@ -1272,9 +1272,9 @@ static int rmt_resolve(rmt_state *st, const char *session, int *jx, char conv[64
 typedef struct {
     int jx;
     char id[64];
-    char *name;
+    char *name, *title;
     long long ms, seq;
-    int running;
+    int running, attention;
 } rmt_item;
 
 static int rmt_item_cmp(const void *a, const void *b) {
@@ -1298,7 +1298,11 @@ static char *rmt_list(rmt_state *st, int only) {
                                "SELECT s.id, coalesce(s.name, ''), s.updated_ms,"
                                " EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'),"
                                " coalesce((SELECT max(e.seq) FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id"
-                               " WHERE u.session_id = s.id), 0)"
+                               " WHERE u.session_id = s.id), 0), " PIC_TITLE_SQL("s") ","
+                               /* attention: the last request failed, not stopped by the person, or hit the request cap */
+                               " coalesce((SELECT (u.status = 'failed' AND coalesce(u.error, '') != 'cancelled')"
+                               "  OR coalesce(u.stop_reason, '') = 'request_cap' FROM pic_submission u WHERE u.session_id = s.id"
+                               "  ORDER BY u.id DESC LIMIT 1), 0)"
                                " FROM pic_session s ORDER BY s.updated_ms DESC LIMIT ?",
                                -1, &q, NULL) != SQLITE_OK) {
             sqlite3_finalize(q);
@@ -1321,6 +1325,8 @@ static char *rmt_list(rmt_state *st, int only) {
             it->ms = sqlite3_column_int64(q, 2);
             it->running = sqlite3_column_int(q, 3);
             it->seq = sqlite3_column_int64(q, 4);
+            it->title = sqlite3_column_type(q, 5) == SQLITE_NULL ? NULL : strdup((const char *)sqlite3_column_text(q, 5));
+            it->attention = sqlite3_column_int(q, 6);
         }
         sqlite3_finalize(q);
     }
@@ -1328,7 +1334,7 @@ static char *rmt_list(rmt_state *st, int only) {
         qsort(items, n, sizeof *items, rmt_item_cmp);
     }
     for (size_t i = 0; i < n && i < most; i++) {
-        char *sess = NULL, ms[32], seq[32], *one;
+        char *sess = NULL, ms[32], seq[32], *one, *preview;
         rmt_journal *j = st->js[items[i].jx];
         size_t pn = strlen(j->path) + strlen(items[i].id) + 2;
         if ((sess = malloc(pn))) {
@@ -1336,9 +1342,12 @@ static char *rmt_list(rmt_state *st, int only) {
         }
         (void)snprintf(ms, sizeof ms, "%lld", items[i].ms);
         (void)snprintf(seq, sizeof seq, "%lld", items[i].seq);
-        one = rmt_q("SELECT json_object('session', ?1, 'name', ?2, 'workspace', ?3, 'lastMs', CAST(?4 AS INTEGER),"
-                    " 'running', json(?5), 'seq', CAST(?6 AS INTEGER))",
-                    6, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq);
+        preview = pic_session_last_line(&j->s, items[i].id, 120);
+        one = rmt_q("SELECT json_patch(json_object('session', ?1, 'name', ?2, 'workspace', ?3, 'lastMs', CAST(?4 AS INTEGER),"
+                    " 'running', json(?5), 'seq', CAST(?6 AS INTEGER)), json_object('title', ?7, 'preview', ?8, 'state', ?9))",
+                    9, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq,
+                    items[i].title, preview, items[i].running ? "running" : items[i].attention ? "attention" : "idle");
+        free(preview);
         if (one) {
             if (b.len > 1) {
                 (void)rmt_buf_add(&b, ",", 1);
@@ -1350,6 +1359,7 @@ static char *rmt_list(rmt_state *st, int only) {
     }
     for (size_t i = 0; i < n; i++) {
         free(items[i].name);
+        free(items[i].title);
     }
     free(items);
     (void)rmt_buf_add(&b, "]", 1);
@@ -2321,64 +2331,6 @@ static int rmt_endpoint_ok(const char *ep) {
     return pic_webpush_endpoint_ok(ep);
 }
 
-/* The first line of TEXT that is not blank, its runs of white space made one space and its control
- * characters removed, cut to MAX characters with an ellipsis; malloc'd ("" when none). */
-static char *rmt_one_line(const char *text, size_t max) {
-    size_t n = text ? strlen(text) : 0;
-    char *out = malloc(n + 4);
-    if (!out) {
-        return NULL;
-    }
-    for (size_t at = 0; at <= n;) {
-        size_t end = at, len = 0, chars = 0;
-        int space = 0, cut = 0;
-        while (end < n && text[end] != '\n') {
-            end++;
-        }
-        for (size_t i = at; i < end;) {
-            unsigned char c = (unsigned char)text[i];
-            size_t w = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-            if (i + w > end) {
-                w = end - i;
-            }
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f') {
-                space = len > 0;
-                i++;
-                continue;
-            }
-            if (c < 0x20 || c == 0x7f || (c == 0xC2 && w == 2 && (unsigned char)text[i + 1] < 0xA0) ||
-                (c & 0xC0) == 0x80) { /* C0, DEL, C1, a stray byte */
-                i += w;
-                continue;
-            }
-            if (chars + (size_t)space + 1 > max) {
-                cut = 1;
-                break;
-            }
-            if (space) {
-                out[len++] = ' ';
-                chars++;
-                space = 0;
-            }
-            memcpy(out + len, text + i, w);
-            len += w;
-            chars++;
-            i += w;
-        }
-        if (len) {
-            if (cut) {
-                memcpy(out + len, "\xe2\x80\xa6", 3);
-                len += 3;
-            }
-            out[len] = '\0';
-            return out;
-        }
-        at = end + 1;
-    }
-    out[0] = '\0';
-    return out;
-}
-
 static void rmt_push_free(rmt_push *p) {
     if (p) {
         free(p->title);
@@ -2489,7 +2441,7 @@ static void rmt_notify(rmt_state *st, rmt_journal *j, const char *conv, const ch
     }
     free(setting);
     if (name && *name) {
-        title = rmt_one_line(name, 60);
+        title = pic_one_line(name, 60);
     } else {
         size_t e = strlen(j->workspace);
         char *base;
@@ -2497,7 +2449,7 @@ static void rmt_notify(rmt_state *st, rmt_journal *j, const char *conv, const ch
             e--;
         }
         base = strndup(j->workspace, e);
-        title = base ? rmt_one_line(strrchr(base, '/') ? strrchr(base, '/') + 1 : base, 60) : NULL;
+        title = base ? pic_one_line(strrchr(base, '/') ? strrchr(base, '/') + 1 : base, 60) : NULL;
         free(base);
     }
     n = strlen(j->path) + strlen(conv) + 2;
@@ -2628,7 +2580,7 @@ static void rmt_push_check(rmt_state *st, rmt_journal *j) {
                            ? (strcmp(stop, "request_cap") == 0 ? "Reached the request cap" : "Stopped")
                            : "Done";
             }
-            body = rmt_one_line(text, 200);
+            body = pic_one_line(text, 200);
             if (body) {
                 rmt_notify(st, j, conv, (const char *)sqlite3_column_text(q, 6), sqlite3_column_int(q, 5),
                            sqlite3_column_int64(q, 7), body);
@@ -2704,7 +2656,7 @@ static void rmt_push_results(rmt_state *st) {
             }
             case PIC_WEBPUSH_TOO_LARGE:
                 if (!p->shortened) { /* once more with a shorter line: a different push, not a retry */
-                    char *line = rmt_q("SELECT json_extract(?1, '$.body')", 1, p->payload), *cut = rmt_one_line(line, 40);
+                    char *line = rmt_q("SELECT json_extract(?1, '$.body')", 1, p->payload), *cut = pic_one_line(line, 40);
                     free(line);
                     p->shortened = 1;
                     if (cut) {
