@@ -2752,7 +2752,9 @@ static void delivered_events(pic_store *s, sqlite3_int64 submission, sqlite3_int
     sqlite3_stmt *q = NULL;
     if (!s->events ||
         sqlite3_prepare_v2(s->db,
-                           "SELECT q.text, pic_content(e.seq, q.text, 'pi-images', 1, 0) FROM pic_queued q JOIN pic_entry e ON e.seq = q.entry_seq"
+                           "SELECT q.text, pic_content(e.seq, q.text, 'pi-images', 1, 0),"
+                           " (SELECT i.sender FROM pic_inbox i WHERE i.queued_id = q.id)"
+                           " FROM pic_queued q JOIN pic_entry e ON e.seq = q.entry_seq"
                            " WHERE e.submission_id = ?1"
                            " AND e.seq > max(?2, CASE WHEN ?3 THEN (SELECT min(x.seq) FROM pic_entry x WHERE x.submission_id = ?1)"
                            "   ELSE 0 END)"
@@ -2766,7 +2768,8 @@ static void delivered_events(pic_store *s, sqlite3_int64 submission, sqlite3_int
     sqlite3_bind_int64(q, 2, after);
     sqlite3_bind_int(q, 3, first_turn);
     while (sqlite3_step(q) == SQLITE_ROW) {
-        pic_ev_user_message(s, (const char *)sqlite3_column_text(q, 0), (const char *)sqlite3_column_text(q, 1));
+        pic_ev_user_message_from(s, (const char *)sqlite3_column_text(q, 0), (const char *)sqlite3_column_text(q, 1),
+                                 (const char *)sqlite3_column_text(q, 2));
     }
     sqlite3_finalize(q);
 }

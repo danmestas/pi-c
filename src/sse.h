@@ -23,6 +23,7 @@ typedef struct {
     int started;     /* past the point where a leading BOM can appear */
     int bom_matched; /* bytes of a leading BOM seen so far */
     int failed;      /* a limit was exceeded; the stream is unusable */
+    char last_id[64]; /* the last "id:" field seen (the stream's Last-Event-ID), "" before one */
 } pic_sse;
 
 /* line_cap and data_cap bound memory; a line or event over them fails the stream. */

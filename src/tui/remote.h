@@ -7,7 +7,8 @@
 typedef struct {
     char user[64];
     char host[256];      /* the Tailscale name when Tailscale is up, else the local host name */
-    char url[384];       /* ssh://user@host */
+    char ip[64];         /* this machine's first Tailscale address, or "" */
+    char url[384];       /* ssh://user@ip when there is one (a phone off Tailscale DNS), else ssh://user@host */
     char then[4096];     /* what to run once logged in (cd ... && pic attach -i -c) */
     char command[8192];  /* ssh user@host -t '...': the whole thing, for any ssh client */
     int tailscale;       /* 1: reachable through Tailscale */
@@ -17,8 +18,8 @@ typedef struct {
 /* Fills R for the conversation SESSION (NULL or "": the latest, -c) of
  * WORKSPACE, run there with the pic at SELF. Looks the host up (tailscale
  * status, scutil, gethostname) and tries port 22. Dev builds take the
- * lookups from PIC_TEST_RC ("TAILSCALE_NAME|LOCAL_NAME|SSH": - for no
- * Tailscale, SSH 1 or 0). */
+ * lookups from PIC_TEST_RC ("TAILSCALE_NAME|LOCAL_NAME|SSH[|TAILSCALE_IP]":
+ * - for no Tailscale, SSH 1 or 0). */
 void tui_remote_info(tui_remote *r, const char *self, const char *workspace, const char *session);
 
 /* TEXT as a QR code, two rows of modules per line in half blocks, with a

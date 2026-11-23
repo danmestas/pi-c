@@ -67,6 +67,10 @@ typedef struct pic_rpc_host {
  * The process's exit status. */
 int pic_rpc_main(const pic_rpc_host *h, const char *model, const char *session);
 
+/* Pi's session.messages from ENTRIES_JSON (pic_pi_entries' array): the context after the latest
+ * compaction, as AgentMessages; DB is any connection (its JSON functions). Malloc'd, or NULL. */
+char *pic_rpc_messages(sqlite3 *db, const char *entries_json);
+
 /* Pi's Model object for NAME ("provider/id"), DISPLAY its name (NULL: the
  * id), as malloc'd JSON; NULL when NAME does not resolve. */
 char *pic_rpc_model_json(const char *name, const char *display);

@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-pic-run test-docs test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-keyhealth test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-pic-run test-docs test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-keyhealth test-noise test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -80,7 +80,7 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/prune.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/filelog.c src/rewind.c src/listings.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/inbox.c src/attach.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/toolpar.c src/search.c src/bash.c src/context.c src/prompts.c \
+PIC_SRC := src/store.c src/prune.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/filelog.c src/rewind.c src/listings.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/inbox.c src/attach.c src/noise.c src/remote.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/toolpar.c src/search.c src/bash.c src/context.c src/prompts.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/gemini.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/provider_gemini.c src/http.c src/net.c src/xfer.c src/cred.c src/keyhealth.c src/keyprobe.c src/oauth.c src/oauth_openai.c src/oauth_openrouter.c \
 	src/models.c src/transform.c src/help.c src/main.c
@@ -344,6 +344,44 @@ build/pic/dev/test_cred: test/pic/test_cred.c src/cred.c src/cred.h src/userdb.c
 	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_cred.c src/cred.c src/userdb.c src/sqlar.c \
 		src/input.c src/platform.c $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
+# The loopback relay and the scripted phone that test/pic/remote.sh drives pic remote with.
+build/pic/fake_relay: test/pic/fake_relay.c src/noise.c src/noise.h src/platform.c src/input.c $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) -O1 $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/fake_relay.c src/noise.c src/platform.c src/input.c \
+		$(PIC_REL_V) build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
+
+build/pic/fake_phone: test/pic/fake_phone.c src/noise.c src/noise.h $(PIC_NET) src/sse.c src/sse.h $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) -O1 $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/fake_phone.c src/noise.c src/sse.c $(PIC_NET) \
+		$(PIC_REL_V) build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
+
+run-remote-dev run-remote-rel: build/pic/fake_relay build/pic/fake_phone
+
+# pic remote against the real relay Worker under wrangler dev (a pic-relay checkout, PIC_RELAY_DIR,
+# default ~/pic-relay), local only; skipped without node or wrangler. Dev build: its passphrase seam.
+# pic remote under faults against the test relay (relay and pic remote killed, the network
+# dropped, the stream silent, pic remote stopped): every command once, every event in order.
+run-remote-soak-dev: build/pic/dev/pic build/pic/fake_server build/pic/fake_relay build/pic/fake_phone build/pic/sqlite3
+	@$(PIC_RUN) remote-soak-dev $(PIC_DEV_ENV) SQLITE3="$(CURDIR)/build/pic/sqlite3" sh test/pic/remote-soak.sh
+
+# The checkout is found from the real HOME, read when the Makefile is: the tests' HOME is private.
+PIC_RELAY_DIR := $(if $(PIC_RELAY_DIR),$(PIC_RELAY_DIR),$(HOME)/pic-relay)
+# node itself, found now: a version manager's shim reads its trust from the real HOME.
+PIC_NODE := $(if $(PIC_NODE),$(PIC_NODE),$(shell node -p process.execPath 2> /dev/null))
+run-remote-interop-dev: build/pic/dev/pic build/pic/fake_server build/pic/fake_phone build/pic/sqlite3
+	@$(PIC_RUN) remote-interop-dev $(PIC_DEV_ENV) SQLITE3="$(CURDIR)/build/pic/sqlite3" PIC_RELAY_DIR="$(PIC_RELAY_DIR)" PIC_NODE="$(PIC_NODE)" \
+		sh test/pic/remote-interop.sh
+
+# Remote control's cryptography against the shared vectors (docs/design/remote-protocol.md).
+build/pic/dev/test_noise: test/pic/test_noise.c src/noise.c src/noise.h src/platform.c src/platform.h src/input.c \
+		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_noise.c src/noise.c src/input.c src/platform.c \
+		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+
+test-noise: build/pic/dev/test_noise
+	build/pic/dev/test_noise test/pic/remote-vectors.json
+
 # A HOME of its own: the store test needs a pic.sqlite with no credentials.
 build/pic/dev/test_keyhealth: test/pic/test_keyhealth.c src/keyhealth.c src/keyhealth.h src/cred.h
 	@mkdir -p $(@D)
@@ -416,8 +454,8 @@ test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-
 JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 PIC_LOGDIR := build/pic/logs
 PIC_RUN := sh test/run-logged.sh $(PIC_LOGDIR)
-PIC_DEV_ENV := ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" OAUTH="$(CURDIR)/build/pic/fake_oauth"
-PIC_REL_ENV := PIC="$(CURDIR)/build/pic/release/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" OAUTH="$(CURDIR)/build/pic/fake_oauth"
+PIC_DEV_ENV := ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" RELAY="$(CURDIR)/build/pic/fake_relay" PHONE="$(CURDIR)/build/pic/fake_phone" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" OAUTH="$(CURDIR)/build/pic/fake_oauth"
+PIC_REL_ENV := PIC="$(CURDIR)/build/pic/release/pic" RELAY="$(CURDIR)/build/pic/fake_relay" PHONE="$(CURDIR)/build/pic/fake_phone" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" OAUTH="$(CURDIR)/build/pic/fake_oauth"
 
 # name:script, with a "!" suffix on the name when the release run takes --no-faults.
 PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pic/migrate.sh \
@@ -429,22 +467,22 @@ PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pi
 	prompts:test/pic/prompts.sh skills:test/pic/skills.sh hooks!:test/pic/hooks.sh tui!:test/tui/tui.sh paste:test/tui/paste.sh themes:test/tui/themes.sh search:test/tui/search.sh replies:test/tui/replies.sh \
 	provider!:test/pic/provider.sh bench!:test/pic/bench.sh ps:test/pic/ps.sh print:test/pic/print.sh toolset:test/pic/toolset.sh \
 	creds!:test/pic/creds.sh keys!:test/pic/keys.sh probes!:test/pic/probes.sh keyprompt!:test/tui/keyprompt.sh keyprobe:test/tui/keyprobe.sh oauth!:test/pic/oauth.sh rpc:test/pic/rpc.sh help:test/pic/help.sh parallel!:test/pic/parallel.sh shared!:test/pic/shared.sh \
-	rewind!:test/pic/rewind.sh grapevine!:test/pic/grapevine.sh
+	rewind!:test/pic/rewind.sh grapevine!:test/pic/grapevine.sh remote!:test/pic/remote.sh
 PIC_SCRIPT_NAMES := $(foreach e,$(PIC_SCRIPTS),$(subst !,,$(firstword $(subst :, ,$(e)))))
 PIC_RUN_TARGETS := $(foreach n,$(PIC_SCRIPT_NAMES),run-$(n)-dev run-$(n)-rel)
 
 define pic_script_rules
-run-$(1)-dev: build/pic/dev/pic build/pic/fake_server build/pic/fake_oauth build/pic/pty_drive build/pic/sqlite3
+run-$(1)-dev: build/pic/dev/pic build/pic/fake_server build/pic/fake_oauth build/pic/pty_drive build/pic/sqlite3 build/pic/fake_relay build/pic/fake_phone
 	@$$(PIC_RUN) $(1)-dev $$(PIC_DEV_ENV) sh $(2)
-run-$(1)-rel: build/pic/release/pic build/pic/fake_server build/pic/fake_oauth build/pic/pty_drive build/pic/sqlite3
+run-$(1)-rel: build/pic/release/pic build/pic/fake_server build/pic/fake_oauth build/pic/pty_drive build/pic/sqlite3 build/pic/fake_relay build/pic/fake_phone
 	@$$(PIC_RUN) $(1)-rel $$(PIC_REL_ENV) sh $(2) $(3)
 endef
 $(foreach e,$(PIC_SCRIPTS),$(eval $(call pic_script_rules,$(subst !,,$(firstword $(subst :, ,$(e)))),$(lastword $(subst :, ,$(e))),$(if $(findstring !,$(firstword $(subst :, ,$(e)))),--no-faults))))
 
-.PHONY: $(PIC_RUN_TARGETS) test-pic-run
+.PHONY: $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev test-pic-run
 test-pic:
 	@rm -rf $(PIC_LOGDIR) && mkdir -p $(PIC_LOGDIR)
-	$(MAKE) -k -j$(JOBS) test-pic-run
+	$(MAKE) -k -j$(JOBS) test-pic-run PIC_RELAY_DIR="$(PIC_RELAY_DIR)" PIC_NODE="$(PIC_NODE)"
 
 test-provider: run-provider-dev run-provider-rel
 
@@ -458,7 +496,7 @@ test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a build/pic/release/
 	sh test/pic/tiers.sh
 	sh test/pic/tiers.sh --selftest
 
-test-pic-run: test-docs test-amal test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-keyhealth test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-sqlite3 $(PIC_RUN_TARGETS)
+test-pic-run: test-docs test-amal test-sse test-tui test-highlight test-decode test-http test-files test-models test-userdb test-cred test-keyhealth test-noise test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)
