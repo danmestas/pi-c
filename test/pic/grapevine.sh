@@ -330,6 +330,22 @@ apids=
 case "$ck" in 0\|*) ;; *) fail "stalled attach: the checkpoint was blocked: $ck" ;; esac
 printf 'PASS: a stalled attach reader does not pin the WAL\n'
 
+# Without -i, a pipe on stdin is a lifeline: attach follows while its other
+# end is open and exits once it closes (the interface's follower, ssh).
+rm -f "$T/life"
+mkfifo "$T/life"
+"$PIC" --db "$DB" --workspace "$WS" attach < "$T/life" > /dev/null 2>&1 &
+lpid=$!
+exec 7> "$T/life"
+sleep 1
+kill -0 "$lpid" 2>/dev/null || fail "lifeline: attach exited while its stdin was open"
+exec 7>&-
+lw=0
+while kill -0 "$lpid" 2>/dev/null && [ $lw -lt 100 ]; do sleep 0.1; lw=$((lw + 1)); done
+if kill -0 "$lpid" 2>/dev/null; then kill "$lpid"; fail "lifeline: attach kept following after its stdin closed"; fi
+wait "$lpid" 2>/dev/null || :
+printf 'PASS: attach without -i ends when the pipe on its stdin closes\n'
+
 # pic attach -i: a line typed is a steer for the running request; it
 # exits when its input has ended and the message has settled.
 serve "sse:$S/bash_hold.sse" "sse:$S/text.sse"

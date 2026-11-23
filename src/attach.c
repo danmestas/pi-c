@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -766,12 +767,18 @@ int pic_attach_main(const pic_attach_options *o) {
         pic_close(a.s);
         return 1;
     }
+    /* Without -i, a pipe or socket on stdin is a lifeline: when whoever
+     * holds its other end goes (the interface that started this follower,
+     * an ssh client), this exits instead of following for no one. */
+    struct stat sb;
+    int lifeline = !o->interactive && o->follow && fstat(STDIN_FILENO, &sb) == 0 &&
+                   (S_ISFIFO(sb.st_mode) || S_ISSOCK(sb.st_mode));
     if (o->text) {
         rc = att_note(&a, "pic: attached to %s (read-only%s)", a.sid, o->interactive ? "; lines you type are sent to it" : "");
     }
     while (rc == 0) {
         long long v = att_data_version(&a);
-        int in = o->interactive && !a.in_eof ? STDIN_FILENO : -1;
+        int in = (o->interactive || lifeline) && !a.in_eof ? STDIN_FILENO : -1;
         if (a.child) {
             pid_t was = a.child;
             rc = att_reap(&a);
@@ -798,6 +805,14 @@ int pic_attach_main(const pic_attach_options *o) {
             break;
         }
         if (att_wait(in, 100)) {
+            if (lifeline) {
+                char junk[512];
+                ssize_t r = read(STDIN_FILENO, junk, sizeof junk);
+                if (r == 0 || (r < 0 && errno != EINTR && errno != EAGAIN)) {
+                    break;
+                }
+                continue;
+            }
             rc = att_read(&a);
             seen = -2; /* look at once: a sent message may settle quickly */
         }
