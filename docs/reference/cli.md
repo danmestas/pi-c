@@ -200,6 +200,11 @@ See [remote control](../manual/remote-control.md) for the relay.
   no credit, limited, signed in or ChatGPT plan. `pic models --default NAME` and
   `pic models --thinking-default LEVEL` save the defaults.
 - `pic scoped-models [--clear | --set PATTERN...]`: the models Ctrl+P cycles.
+- `pic endpoints [list]`, `pic endpoints add NAME URL [--key]`, `pic endpoints remove NAME`,
+  `pic endpoints refresh [NAME]`: saved OpenAI-compatible servers, whose models are listed as
+  `NAME/MODEL` ([saved endpoints](../manual/models.md#saved-endpoints)). `add` fetches
+  `URL/models`; `--key` reads a key (echo off, or a line of stdin) and seals it under NAME; a
+  failed `refresh` keeps the list and exits 1.
 - `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser]`: sign in with PROVIDER's
   subscription (OpenAI: Sign in with ChatGPT) in the browser, or store an API key with `--api-key`
   (and for a provider with no sign-in). `--as LABEL` stores another API key beside the provider's
