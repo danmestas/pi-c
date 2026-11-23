@@ -914,6 +914,18 @@ Deviations made while building landing 1.
 - `peer` events carry "1" or "0", or "C.1" or "C.0" on pic's mailbox stream.
 - `Pic-Ack` applies only to the lane the requester reads.
 - Failed tokens are capped at 60 an hour per address.
+- Section 3, reconnecting, is amended: the wait doubles to 30 s, not 60. A stream that carries no
+  byte for 35 s (the relay comments every 15 s) is dead. A wake (pic: a tick 10 s late, or the wall
+  clock 10 s ahead of the monotonic one; the page: also `online` and `visibilitychange`) reconnects
+  at once and posts what waits instead of dropping it as stale.
+- After a gap the phone syncs from its cursor in a new session, not the one with the gap: records
+  of the old pass still in flight are then dropped by their session id, so no event is taken twice.
+- `sessions` carries `workspaces`: `[{"id","path","name","lastMs"}]`, every workspace pic knows,
+  most recent first, `id` the W of `W/C`. `prompt` with `session` `+W` is in landing 1, and its
+  `response` envelope carries `session`, the new conversation's `W/C`, on every retry of the key; a
+  prompt's response names its conversation that way too.
+- User message events carry `origin` when the message did not come from the terminal running the
+  request: the inbox sender, or `remote:DEVICE` for a phone's prompt.
 - Section 2, step 6 is amended: pic deletes channel P only once the relay reports that the phone is
   reading it (`Pic-Peer: 1` on the post of `paired`, or a `peer` event saying it came back), at
   most 30 s after posting (2 s when the relay sends no `Pic-Peer`), so a phone that was

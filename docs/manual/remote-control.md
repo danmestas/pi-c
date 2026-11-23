@@ -117,18 +117,42 @@ A relay keeps up to 8 phones for one computer. `pic remote devices` lists the pa
 their ids, names, when they were paired and last seen, and says whether `pic remote` is running
 (`--json` for scripts). `/rc` shows the same, numbered.
 
-### Running pic remote
+### Turning it on
 
-A paired phone reaches pic only while `pic remote` runs. It stays in the foreground until Ctrl-C,
-and says goodbye to each phone when stopped. It asks for the credential store's passphrase on the
-terminal every time it starts, because the keys it needs are sealed with it; with no terminal it
-exits with a message. One `pic remote` runs per user: a second says one is running. With no phone
-paired it says so and waits for one.
+A paired phone reaches pic only while `pic remote` runs. `/rc` turns it on: with a phone paired, it
+starts `pic remote` in the background, where it keeps running after you leave pic, and pairing the
+first phone does the same. `/rc` shows whether it is connected or reconnecting, and `s` turns it
+off or on again. It needs the credential store unlocked, so `/rc` asks for the passphrase if it is
+locked; the key is passed to `pic remote` privately, never on its command line. Its messages go to
+`~/.pic/remote.log`. If it crashes while pic is open, pic starts it again.
+
+In a shell, `pic remote` runs in the foreground until Ctrl-C and asks for the passphrase on the
+terminal every time it starts; with no terminal it exits with a message. `pic remote status` says
+whether one runs and how it is connected, and `pic remote stop` stops it, wherever it was started.
+One `pic remote` runs per user: a second says one is running. With no phone paired it says so and
+waits for one. Either way, it says goodbye to each phone when stopped.
+
+### Keeping the connection
+
+`pic remote` keeps its connection to the relay on its own. A connection that has carried nothing
+for 35 seconds (the relay sends something every 15) is taken for dead and made again, after 1
+second, then 2, doubling to at most 30, each wait varied a little. When the Mac wakes from sleep,
+or the network comes back, it reconnects at once and sends what was waiting. It takes up where it
+left off: nothing the phone was sent is lost or shown twice, and a command the phone repeats is
+carried out once.
+
+### Both at once
+
+The Mac and the phone drive the same conversation. A request the phone starts shows in pic, with
+the phone's messages marked `from NAME:`, and a message you type while it runs steers it; Esc on an
+empty editor stops it. A steer or follow-up from the phone while a request of yours runs shows the
+same way.
 
 ### What a phone can do
 
 - See the conversations of every workspace pic knows (the 50 most recent) and follow one: the same
   events `pic attach` shows.
+- Start a new conversation in any workspace pic knows, or go back to any earlier one.
 - Send a prompt. When the conversation is idle this starts a request, in a process of its own, so
   it keeps running if `pic remote` stops. Steer a running request, queue a follow-up, and stop it
   with abort: these are delivered once, by whoever runs the conversation.

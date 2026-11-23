@@ -373,7 +373,7 @@ static void print_usage(FILE *out) {
           "  pic attach [-i] [-c | --session ID] [--format text]   watch (and steer) a running conversation\n"
           "  pic send [--session ID] steer TEXT   steer a conversation run elsewhere (or follow_up, abort)\n"
           "  pic remote-control | rc [--session ID]   the ssh command and QR code to drive it from a phone\n"
-          "  pic remote [pair | devices | unpair ID | reset]   serve paired phones through the relay\n"
+          "  pic remote [pair | devices | status | stop | unpair ID | reset]   phones through the relay\n"
           "\n"
           "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"

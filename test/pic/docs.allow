@@ -41,3 +41,5 @@ WAYLAND_DISPLAY clipboard tool choice, set by the desktop session
 XDG_SESSION_TYPE clipboard tool choice, set by the desktop session
 text not an event: the content block type inside a message
 PIC_TEST_RC_IDLE test seam: pic remote's dead-stream timeout in seconds, for the soak test (dev builds only)
+--new-session internal: pic remote's pic submit for a new conversation with the id it chose
+--detached internal: /rc starts pic remote with the key on an inherited pipe

@@ -30,7 +30,42 @@ A session is confirmed by the first message that verifies. Nothing is persisted 
 cursor, no session. A restart reconnects and each phone resyncs from its own cursor.
 
 `pic remote` takes no lease and writes no journal rows except inbox rows and keyed admissions.
-One per user: `~/.pic/remote.lock`.
+One per user: `~/.pic/remote.lock`. It writes `~/.pic/remote.status` (JSON: pid, state, relay,
+devices, attempts, the next try, the last error; replaced by a rename) when the stream's state
+changes and every 5 s; `pic remote status` trusts it only while the lock is held, and `pic remote
+stop` sends SIGTERM to its pid.
+
+## Started by /rc
+
+The interface forks `pic remote --detached` in a session of its own, stdin `/dev/null`, output
+appended to `~/.pic/remote.log`, the master key on a pipe it inherits (`PIC_KEY_FD`,
+`pic_cred_handoff`). `--detached` takes that key instead of asking; without it the passphrase rule
+above holds. The interface reaps it; one that died of a signal (not TERM, INT or HUP) is started
+again after 1 s, doubling to 30, the count reset after a minute's run. It is not stopped when the
+interface exits.
+
+## The connection
+
+| Constant | Value | Why |
+|---|---|---|
+| `RMT_IDLE_S` | 35 | no byte for this long: the stream is dead (the relay comments every 15 s) |
+| `RMT_BACKOFF_MAX_MS` | 30000 | the reconnect wait doubles from 1 s to this, a fifth either way |
+| `RMT_JUMP_MS` | 10000 | a tick this late, or the wall clock this far ahead of the monotonic one: a sleep or a stop |
+
+On a jump the loop sets the stream's `kick` (the thread drops the connection at its next byte, or
+cuts its wait short) and restamps every lane's queue, so what waited is posted rather than dropped
+as 30 s stale. A relay that does not answer at the start is waited for on the same schedule; a
+refusal (an HTTP status) ends `pic remote`.
+
+## The interface follows its conversation
+
+While none of its own requests runs, the interface keeps `pic attach --from end --format json` on
+its conversation and feeds its events to the same handler as its own child's, so a request from
+the phone shows. It is killed (SIGKILL: it only reads) before a request starts there, and started
+again after from the end, so nothing shows twice. While such a request runs, a line typed goes to it
+with `pic send steer` and Esc on an empty editor with `pic send abort`. User message events carry
+`origin` (the inbox row's sender, or `remote:DEVICE` for a phone's admitted prompt), which the
+interface shows as `from NAME:` using `pic remote devices --json`.
 
 ## Every command commits before it answers
 
@@ -58,4 +93,10 @@ relay sends no `Pic-Peer`, 2 s. Deleting sooner loses `paired` for a phone that 
 - `test/pic/remote-interop.sh` runs the real Worker from `~/pic-relay` under `wrangler dev` with the
   page's protocol module driven from Node. It is skipped when node, wrangler or the checkout is
   absent.
-- `PIC_TEST_PAIR_TTL` (seconds) shortens a pairing offer, for tests only.
+- `test/pic/remote-soak.sh` kills and restarts the test relay (its mailboxes kept in a state file,
+  event ids from the clock, as the Worker's) and `pic remote`, drops the network, silences every
+  stream and stops `pic remote` past its idle timeout, under a run of prompts from the phone; then
+  each prompt is one request and the phone's copy equals a fresh sync. `remote-interop.sh` ends with
+  the same check across a restart of the real Worker.
+- `PIC_TEST_PAIR_TTL` (seconds) shortens a pairing offer, and `PIC_TEST_RC_IDLE` (seconds) the dead
+  stream's timeout, for tests only.
