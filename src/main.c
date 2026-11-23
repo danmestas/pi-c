@@ -40,6 +40,7 @@
 #include "skills.h"
 #include "platform.h"
 #include "tui/remote.h"
+#include "remote.h"
 #include "tui/tui.h"
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -384,6 +385,7 @@ static void print_usage(FILE *out) {
           "  pic attach [-i] [-c | --session ID] [--format text]   watch (and steer) a running conversation\n"
           "  pic send [--session ID] steer TEXT   steer a conversation run elsewhere (or follow_up, abort)\n"
           "  pic remote-control | rc [--session ID]   the ssh command and QR code to drive it from a phone\n"
+          "  pic remote [pair | devices | status | stop | unpair ID | reset]   phones through the relay\n"
           "\n"
           "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
@@ -1467,9 +1469,10 @@ static int attach_command(const char *argv0, const char *db, const char *workspa
             o.session = argv[++k];
         } else if (strcmp(argv[k], "--from") == 0) {
             char *end = NULL;
-            o.from = strtoll(argv[++k], &end, 10);
-            if (!end || *end || o.from < 0) {
-                fputs("pic: --from takes an entry number (0: the whole conversation)\n", stderr);
+            o.from = strcmp(argv[k + 1], "end") == 0 ? (end = argv[k + 1] + 3, -2) : strtoll(argv[k + 1], &end, 10);
+            k++;
+            if (!end || *end || o.from < -2 || o.from == -1) {
+                fputs("pic: --from takes an entry number (0: the whole conversation) or end\n", stderr);
                 return 2;
             }
         } else if (strcmp(argv[k], "--format") == 0) {
@@ -1540,6 +1543,24 @@ static int remote_command(const char *argv0, const char *db, const char *workspa
     }
     free(page);
     return 0;
+}
+
+/* pic remote pair's QR code: white on black on a terminal, else dark modules on the page. */
+static void remote_show_qr(const char *text) {
+    int rows = 0, tty = isatty(STDOUT_FILENO);
+    char *qr = tui_remote_qr(text, tty, &rows);
+    if (!qr) {
+        return;
+    }
+    if (!tty) {
+        fputs(qr, stdout);
+    } else {
+        for (char *at = qr, *nl; (nl = strchr(at, '\n')) != NULL; at = nl + 1) {
+            *nl = '\0';
+            printf("\x1b[38;5;231;48;5;16m%s\x1b[0m\n", at);
+        }
+    }
+    free(qr);
 }
 
 /* The command table is up in every run, so the inbox (pic send, pic
@@ -2908,6 +2929,14 @@ int main(int argc, char **argv) {
         initial_model(saved, sizeof saved);
         model = saved;
     }
+    if (i < argc && strcmp(argv[i], "remote") == 0) { /* remote control through the relay */
+        char self[PATH_MAX];
+        pic_remote_options ro;
+        self_path(argv[0], self, sizeof self);
+        ro.self = self;
+        ro.show_qr = remote_show_qr;
+        return pic_remote_main(&ro, argc - i - 1, argv + i + 1);
+    }
     if (key_opt) { /* --key: the provider the model resolves to uses that key for this run, or nothing runs */
         pic_model km;
         char why[256];
@@ -3155,15 +3184,24 @@ int main(int argc, char **argv) {
             pic_close(&s);
             return usage();
         }
-    } else if (strcmp(argv[i], "submit") == 0 && (argc - i == 3 || (argc - i == 5 && strcmp(argv[i + 3], "--session") == 0))) {
+    } else if (strcmp(argv[i], "submit") == 0 &&
+               (argc - i == 3 || (argc - i == 5 && (strcmp(argv[i + 3], "--session") == 0 || strcmp(argv[i + 3], "--new-session") == 0)))) {
         int duplicate = 0, fresh = 0;
         int64_t first = 0;
         char joined[64], sid[64] = "";
-        const char *session = argc - i == 5 ? argv[i + 4] : NULL;
+        const char *session = argc - i == 5 && strcmp(argv[i + 3], "--session") == 0 ? argv[i + 4] : NULL;
+        if (argc - i == 5 && !session) { /* --new-session ID: a new conversation with that id (pic remote's) */
+            if (!valid_session_id(argv[i + 4])) {
+                fprintf(stderr, "pic: --new-session: not a conversation id: %s\n", argv[i + 4]);
+                pic_close(&s);
+                return 2;
+            }
+            ask_new_id = argv[i + 4];
+        }
         rc = s.hooks && hook_conversation(&s, session, sid, &fresh, argv[i + 2], &first) != 0
                  ? -1
                  : pic_submit_hooked(&s, argv[i + 1], argv[i + 2], NULL, 0, fresh ? NULL : sid[0] ? sid : session,
-                                     fresh ? sid : NULL, first, &duplicate, joined, sizeof joined);
+                                     fresh ? sid : !session ? ask_new_id : NULL, first, &duplicate, joined, sizeof joined);
         if (rc == 0) {
             puts(duplicate ? "duplicate: already admitted" : "admitted");
         }

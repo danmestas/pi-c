@@ -40,3 +40,5 @@ Settings live in `~/.pic/pic.sqlite`. Read and change them with `pic settings [K
 | `doubleEscapeAction` | rewind, tree, fork, none | rewind | what Esc twice on an empty editor opens; Pi's default is tree |
 | `imageRetentionDays` | days | 30 | `pic prune` drops image bytes older than this; 0 never |
 | `piSessionFiles` | 1, 0 | 0 | also write `~/.pic/sessions` files when exporting Pi session lines |
+| `remote.relay` | URL | https://remote.zeitforge.app | the relay `pic remote` and pairing use |
+| `remote.invite` | string | unset | the invitation the relay needs to make this computer's mailbox; `pic settings remote.invite INVITE` |

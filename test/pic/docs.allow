@@ -2,7 +2,8 @@
 # test/pic/docs.sh fails when a line here names nothing in src/ any more.
 PIC_CRASH_AT test seam: the crash suite's fault points (dev builds only)
 PIC_INBOX_FAIL_SETTLE test seam: an inbox delivery whose settle fails after its command ran (dev builds only)
-PIC_TEST_RC test seam: /remote-control's host lookups, TAILSCALE_NAME|LOCAL_NAME|SSH (dev builds only)
+PIC_TEST_RC test seam: /remote-control's host lookups, TAILSCALE_NAME|LOCAL_NAME|SSH[|TAILSCALE_IP] (dev builds only)
+PIC_TEST_PAIR_TTL test seam: a pairing offer's lifetime in seconds instead of 600 (dev builds only)
 PIC_NO_KEY_CHECKS test seam: the terminal interface starts no free check of a key on its own (pty_drive sets it; empty turns the checks on)
 PIC_PROBE_DEADLINE test seam: seconds a free check of a key may take, to test one that gets no answer
 PIC_NO_WATCH test seam: stands in for a platform with no file watch, so the inbox's stat fallback runs
@@ -41,3 +42,7 @@ DISPLAY clipboard tool choice, set by the desktop session
 WAYLAND_DISPLAY clipboard tool choice, set by the desktop session
 XDG_SESSION_TYPE clipboard tool choice, set by the desktop session
 text not an event: the content block type inside a message
+PIC_TEST_RC_IDLE test seam: pic remote's dead-stream timeout in seconds, for the soak test (dev builds only)
+PIC_TEST_RC_REKEY_MS test seam: how old a remote session is before bye asks it to start again, and the grace after (dev builds only)
+--new-session internal: pic remote's pic submit for a new conversation with the id it chose
+--detached internal: /rc starts pic remote with the key on an inherited pipe

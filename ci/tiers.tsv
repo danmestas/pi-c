@@ -10,9 +10,9 @@ src/attach.c	bundled	inbox	pi	pic attach: a read-only view of a conversation reb
 src/attach.h	bundled	inbox	pi	pic attach interface
 src/bash.c	core	-	os	the bash tool: launches and supervises a command, records it
 src/ca_bundle.inc	data	-	os	compiled-in CA roots; expires, so refreshed by re-vendoring
-src/catalog_fetch.c	bundled	-	vendor	fetches a third party's catalog from inside pic; should become an explicit command
 src/catalog.c	data	-	vendor	reads model-catalog rows from the user database; the facts are data
 src/catalog.h	data	-	vendor	catalog row interface
+src/catalog_fetch.c	bundled	-	vendor	fetches a third party's catalog from inside pic; should become an explicit command
 src/commands.c	core	-	pi	the RPC command table
 src/commands.h	core	-	pi	RPC command table interface
 src/compact.c	bundled	context-policy	pi	the context policy: when to compact (threshold, lapse and its holdout), the cut and the summary prompts
@@ -37,10 +37,10 @@ src/ignore.c	bundled	-	taste	ignore-file matching for discovery and search
 src/ignore.h	bundled	-	taste	ignore interface
 src/image.c	core	-	durability	content-addressed image storage
 src/image.h	core	-	durability	image storage interface
-src/inbox.c	core	-	durability	the inbox: accepting a message from another process, delivering it under the lease, its watch and retention
-src/inbox.h	core	-	durability	inbox interface
 src/import_claude.c	bundled	-	vendor	reads another product's private transcript format; should move out
 src/import_pi.c	bundled	-	pi	reads Pi sessions into conversations
+src/inbox.c	core	-	durability	the inbox: accepting a message from another process, delivering it under the lease, its watch and retention
+src/inbox.h	core	-	durability	inbox interface
 src/input.c	core	-	os	input and path helpers over the OS seam
 src/input.h	core	-	os	input helpers interface
 src/keyhealth.c	bundled	credential	vendor	what a provider's refusal means for a key (vendor wording as data rows), and the words and swap choices for a key's state
@@ -56,6 +56,8 @@ src/models.c	bundled	-	vendor	model registry, compat switches, thinking levels, 
 src/models.h	bundled	-	vendor	model registry interface
 src/net.c	core	-	os	TLS transport
 src/net.h	core	-	os	transport interface
+src/noise.c	bundled	-	vendor	remote control's cryptography on BearSSL: Noise IK and IKpsk1 over P-256, records, the explicit counter, VAPID and RFC 8291
+src/noise.h	bundled	-	vendor	remote control's cryptography interface
 src/oauth.c	bundled	credential	os	subscription sign-in machinery: PKCE, the loopback redirect, the device-code poll, token requests; registered by the root
 src/oauth.h	bundled	credential	os	sign-in flow interface and the shared helpers
 src/oauth_openai.c	bundled	credential	vendor	OpenAI's Sign in with ChatGPT: endpoints, scopes, the token contract
@@ -80,6 +82,8 @@ src/provider_http.c	core	provider	durability	shared POST, retries before first b
 src/provider_http.h	core	provider	durability	provider seam interface: the shared POST and the adapter a component registers
 src/provider_responses.c	bundled	provider	vendor	the responses adapter: request building, id rules, cache policy and content shapes, registered by the root
 src/prune.c	core	-	durability	retention of stored images and entries
+src/remote.c	bundled	inbox	pi	pic remote: pairing, the relay's API and stream, Noise sessions per phone, commands as inbox rows or keyed admissions, following by the attach pass
+src/remote.h	bundled	inbox	pi	pic remote interface
 src/rewind.c	bundled	rpc-command	taste	rewind: which files go back to what, refusals, the conversation fork; over the file history
 src/rewind.h	bundled	rpc-command	taste	rewind interface
 src/rpc.c	core	-	pi	the RPC server; dispatches components' commands through its registry
@@ -114,16 +118,16 @@ src/tui/markdown.c	client	-	taste	markdown rendering
 src/tui/markdown.h	client	-	taste	markdown interface
 src/tui/mjson.c	client	-	taste	JSON reader for themes and keybindings
 src/tui/mjson.h	client	-	taste	JSON reader interface
-src/tui/render.c	client	-	taste	screen rendering
-src/tui/render.h	client	-	taste	rendering interface
 src/tui/remote.c	client	-	os	/remote-control: the ssh command, host lookups, port 22 and the QR code
 src/tui/remote.h	client	-	os	remote-control interface
+src/tui/render.c	client	-	taste	screen rendering
+src/tui/render.h	client	-	taste	rendering interface
 src/tui/term.c	client	-	os	terminal control
 src/tui/term.h	client	-	os	terminal interface
-src/tui/theme_dark.inc	data	-	taste	the dark theme
-src/tui/theme_light.inc	data	-	taste	the light theme
 src/tui/theme.c	client	-	taste	themes
 src/tui/theme.h	client	-	taste	theme interface
+src/tui/theme_dark.inc	data	-	taste	the dark theme
+src/tui/theme_light.inc	data	-	taste	the light theme
 src/tui/themes.c	client	-	taste	theme discovery
 src/tui/themes.h	client	-	taste	theme discovery interface
 src/tui/transcript.c	client	-	taste	transcript layout
@@ -137,7 +141,7 @@ src/tui/width.c	client	-	os	character widths
 src/tui/width.h	client	-	os	width interface
 src/userdb.c	core	-	durability	the user database
 src/userdb.h	core	-	durability	user database interface
-src/webpush.c	bundled	-	vendor	Web Push to a phone: the VAPID token, RFC 8291 encryption, the request and its outcome (pic remote)
+src/webpush.c	bundled	-	vendor	Web Push to a phone: the VAPID token and the request on noise.c's cryptography, and its outcome (pic remote)
 src/webpush.h	bundled	-	vendor	Web Push interface
 src/xfer.c	core	-	os	transfer of the store between machines
 src/xfer.h	core	-	os	transfer interface

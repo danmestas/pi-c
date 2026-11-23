@@ -98,7 +98,9 @@ static void more_blocks(FILE *out, const char *images) {
     }
 }
 
-void pic_ev_user_message(pic_store *s, const char *text, const char *images) {
+void pic_ev_user_message(pic_store *s, const char *text, const char *images) { pic_ev_user_message_from(s, text, images, NULL); }
+
+void pic_ev_user_message_from(pic_store *s, const char *text, const char *images, const char *origin) {
     pic_events *e = s->events;
     if (!e) {
         return;
@@ -117,7 +119,12 @@ void pic_ev_user_message(pic_store *s, const char *text, const char *images) {
         js(e->out, text);
         fputc('}', e->out);
         more_blocks(e->out, images);
-        fputs("]}}", e->out);
+        fputs("]}", e->out);
+        if (origin && *origin) {
+            fputs(",\"origin\":", e->out);
+            js(e->out, origin);
+        }
+        fputc('}', e->out);
         line_end(e);
     }
 }

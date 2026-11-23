@@ -285,6 +285,30 @@ int pic_cred_unlock(char *err, size_t errcap) {
     return rc;
 }
 
+int pic_cred_box(const char *aad, const void *pt, size_t n, unsigned char *out, char *err, size_t errcap) {
+    if (!unlocked) {
+        (void)snprintf(err, errcap, "the credential store is locked");
+        return -1;
+    }
+    if (pic_cred_seal(master, aad, pt, n, out) != 0) {
+        (void)snprintf(err, errcap, "no entropy for a nonce");
+        return -1;
+    }
+    return 0;
+}
+
+int pic_cred_unbox(const char *aad, const unsigned char *in, size_t n, void *pt, char *err, size_t errcap) {
+    if (!unlocked) {
+        (void)snprintf(err, errcap, "the credential store is locked");
+        return -1;
+    }
+    if (n < PIC_CRED_OVERHEAD || pic_cred_open(master, aad, in, n, pt) != 0) {
+        (void)snprintf(err, errcap, "a sealed row does not open under the store's key");
+        return -1;
+    }
+    return 0;
+}
+
 /* ---- rows ---------------------------------------------------------------- */
 
 /* VALUE is 1 to CAP - 1 bytes, each one that can go in a header. 0, or -1

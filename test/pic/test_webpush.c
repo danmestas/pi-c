@@ -1,5 +1,5 @@
-/* Web Push (src/webpush.c): the protocol's VAPID and RFC 8291 vectors (remote-protocol section 8,
- * vectors 4 and 5, and RFC 8291 appendix A), the endpoint check, and sends to fake_server, whose
+/* Web Push (src/webpush.c): the protocol's VAPID and topic vectors (remote-protocol section 8,
+ * vector 4 and vector 5's topic), the endpoint check, and sends to fake_server, whose
  * saved requests are checked here as the push service would: the headers, the token's signature
  * and claims, and the body decrypted with the phone's key.
  *
@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "bearssl.h"
+#include "noise.h"
 #include "webpush.h"
 
 typedef unsigned char u8;
@@ -88,12 +89,18 @@ static void b64(const u8 *in, size_t n, char *out) {
     "Imh0dHBzOi8vcmVsYXkuZXhhbXBsZSJ9.hXKTS04fGGvcEhgc-dxQ7zRPIS3lEaDDLLZETwz67htYyaf4z21OQ2_yW-t5Gm7kZVvECcWCZei9TZ8t_" \
     "3OmSA"
 
+static void pubkey(const u8 priv[32], u8 pub[65]) {
+    pic_noise_keypair k;
+    assert(pic_noise_keypair_make(&k, priv) == 0);
+    memcpy(pub, k.pub, 65);
+}
+
 static void test_vapid(void) {
     u8 priv[32], pub[65];
     char k[96], auth[512];
     int n;
     fill(priv, 0x51);
-    assert(pic_webpush_public(priv, pub) == 0);
+    pubkey(priv, pub);
     b64(pub, 65, k);
     assert(strcmp(k, VAPID_PUB) == 0);
     n = pic_webpush_authorization(priv, "https://push.example.net", 1800000000, "https://relay.example", auth, sizeof auth);
@@ -109,69 +116,20 @@ static void test_vapid(void) {
     assert(pic_webpush_authorization(priv, "https://a.example\n", 1800000000, "https://relay.example", auth,
                                      sizeof auth) == -1);
     memset(priv, 0, sizeof priv);
-    assert(pic_webpush_public(priv, pub) == -1);
+    assert(pic_webpush_authorization(priv, "https://a.example", 1, "https://relay.example", auth, sizeof auth) == -1);
+    memset(priv, 0xff, sizeof priv); /* not below the group order */
     assert(pic_webpush_authorization(priv, "https://a.example", 1, "https://relay.example", auth, sizeof auth) == -1);
 }
 
 #define PUSH_PT "{\"v\":1,\"title\":\"pi-c\",\"body\":\"Done: all 41 tests pass.\",\"session\":\"w1/c1\",\"seq\":42}"
-#define PUSH_BODY                                                                                                      \
-    "8PHy8_T19vf4-fr7_P3-_wAAEABBBDgs1k4JP9E-96DvffeBPMGx3FEURWF1uD-JhIre7d2E7mnPJdwUmjQw60UvueghbJRqm2fxFCkYiE6BgU0j8l_" \
-    "MnKuvAN0RxF40EovFb0bQvPXXu0IxkDymkAOnw84Wh28xrO1cbMQ7FS6Su5Ohp42VUQwtk9IUy2l-z8OrKUlMnJQsAJr7OmZCVkevyABAnm7w6XVVF_" \
-    "9HDc6keD88wdFO2RxH"
-#define UA_PUB "BIq1R8YOMcADIRXIld3u1tgxm12mLkqS3tHfA6h5sZDNxQGq-hDD0s9FZsbFNme5Ym0S6X7SKc6QuMopoGQn3Vg"
 
-static void test_push_vector(void) {
-    u8 ua_priv[32], ua_pub[65], as_priv[32], salt[16], auth[16], out[512], bad[65];
-    char enc[1024], topic[PIC_WEBPUSH_TOPIC];
-    size_t n;
-    fill(ua_priv, 0x71);
-    fill(as_priv, 0x91);
-    assert(unhex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff", salt) == 16);
+/* The push body and RFC 8291 appendix A are noise.c's, tested in test_noise.c; the topic is here. */
+static void test_topic(void) {
+    u8 auth[16];
+    char topic[PIC_WEBPUSH_TOPIC];
     assert(unhex("000102030405060708090a0b0c0d0e0f", auth) == 16);
-    assert(pic_webpush_public(ua_priv, ua_pub) == 0);
-    b64(ua_pub, 65, enc);
-    assert(strcmp(enc, UA_PUB) == 0);
-    n = pic_webpush_encrypt(as_priv, salt, ua_pub, auth, PUSH_PT, strlen(PUSH_PT), out);
-    assert(n == strlen(PUSH_PT) + PIC_WEBPUSH_OVERHEAD);
-    b64(out, n, enc);
-    assert(strcmp(enc, PUSH_BODY) == 0);
     pic_webpush_topic(auth, "w1/c1", topic);
     assert(strcmp(topic, "pVsNmpujVOLy-pKpnsA2GA") == 0);
-    /* A public key off the curve, one not uncompressed, and too long a plaintext are refused. */
-    memcpy(bad, ua_pub, 65);
-    bad[64] ^= 1;
-    assert(pic_webpush_encrypt(as_priv, salt, bad, auth, "x", 1, out) == 0);
-    bad[64] ^= 1;
-    bad[0] = 0x02;
-    assert(pic_webpush_encrypt(as_priv, salt, bad, auth, "x", 1, out) == 0);
-    {
-        u8 *big = calloc(1, PIC_WEBPUSH_MAX + 1), *sealed = calloc(1, PIC_WEBPUSH_MAX + 1 + PIC_WEBPUSH_OVERHEAD);
-        assert(big && sealed);
-        assert(pic_webpush_encrypt(as_priv, salt, ua_pub, auth, big, PIC_WEBPUSH_MAX + 1, sealed) == 0);
-        assert(pic_webpush_encrypt(as_priv, salt, ua_pub, auth, big, PIC_WEBPUSH_MAX, sealed) ==
-               PIC_WEBPUSH_MAX + PIC_WEBPUSH_OVERHEAD);
-        free(big);
-        free(sealed);
-    }
-}
-
-static void test_rfc8291_appendix_a(void) {
-    static const char pt[] = "When I grow up, I want to be a watermelon";
-    u8 ua_priv[32], ua_pub[65], as_priv[32], salt[16], auth[16], out[256];
-    char enc[512];
-    size_t n;
-    assert(unb64("q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94", 43, ua_priv) == 32);
-    assert(unb64("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw", 43, as_priv) == 32);
-    assert(unb64("DGv6ra1nlYgDCS1FRnbzlw", 22, salt) == 16);
-    assert(unb64("BTBZMqHH6r4Tts7J_aSIgg", 22, auth) == 16);
-    assert(pic_webpush_public(ua_priv, ua_pub) == 0);
-    b64(ua_pub, 65, enc);
-    assert(strcmp(enc, "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4") == 0);
-    n = pic_webpush_encrypt(as_priv, salt, ua_pub, auth, pt, sizeof pt - 1, out);
-    assert(n == sizeof pt - 1 + PIC_WEBPUSH_OVERHEAD);
-    b64(out, n, enc);
-    assert(strcmp(enc, "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6Tlz"
-                       "AC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN") == 0);
 }
 
 static void test_endpoint(void) {
@@ -408,12 +366,12 @@ static void test_send(const char *bin, const char *work) {
     int port;
     assert(sizeof specs / sizeof specs[0] == (size_t)n);
     fill(ua_priv, 0x71);
-    assert(pic_webpush_public(ua_priv, ua_pub) == 0);
+    pubkey(ua_priv, ua_pub);
     memcpy(sub.p256dh, ua_pub, 65);
     assert(unhex("000102030405060708090a0b0c0d0e0f", sub.auth) == 16);
     fill(vapid.priv, 0x51);
     vapid.subject = "https://relay.example";
-    assert(pic_webpush_public(vapid.priv, vapid_pub) == 0);
+    pubkey(vapid.priv, vapid_pub);
     pic_webpush_topic(sub.auth, "w1/c1", topic);
     port = start_server(bin, work, specs, n);
     (void)snprintf(endpoint, sizeof endpoint, "http://127.0.0.1:%d/wpush/v2/abc", port);
@@ -455,6 +413,20 @@ static void test_send(const char *bin, const char *work) {
     assert(pic_webpush_send(net, &sub, &vapid, "abcdefghijklmnopqrstuvwxyz0123456", PUSH_PT, strlen(PUSH_PT), 3600,
                             &res) == -1);
     assert(res.outcome == PIC_WEBPUSH_FAILED && res.status == 0);
+    /* A subscription key off the curve, or not uncompressed, is refused before anything is sent. */
+    sub.p256dh[64] ^= 1;
+    assert(pic_webpush_send(net, &sub, &vapid, topic, PUSH_PT, strlen(PUSH_PT), 3600, &res) == -1);
+    assert(res.outcome == PIC_WEBPUSH_FAILED && res.status == 0);
+    sub.p256dh[64] ^= 1;
+    sub.p256dh[0] = 0x02;
+    assert(pic_webpush_send(net, &sub, &vapid, topic, PUSH_PT, strlen(PUSH_PT), 3600, &res) == -1);
+    assert(res.outcome == PIC_WEBPUSH_FAILED && res.status == 0);
+    sub.p256dh[0] = 0x04;
+    {
+        char path[1200];
+        (void)snprintf(path, sizeof path, "%s/%d.req", logdir, n + 1);
+        assert(access(path, F_OK) != 0);
+    }
     stop_server();
     /* No service listening: failed, with no status. */
     assert(pic_webpush_send(net, &sub, &vapid, topic, PUSH_PT, strlen(PUSH_PT), 3600, &res) == -1);
@@ -466,8 +438,7 @@ int main(int argc, char **argv) {
     char cmd[2100];
     assert(argc == 3);
     test_vapid();
-    test_push_vector();
-    test_rfc8291_appendix_a();
+    test_topic();
     test_endpoint();
     (void)snprintf(cmd, sizeof cmd, "rm -rf '%s' && mkdir -p '%s/log'", argv[2], argv[2]);
     assert(system(cmd) == 0);

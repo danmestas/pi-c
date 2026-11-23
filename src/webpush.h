@@ -1,10 +1,9 @@
 /* Web Push from pic straight to a phone's push service (docs/design/remote-protocol.md, section
- * 5): a VAPID token (RFC 8292, ES256 over P-256), the payload encrypted to the subscription
- * (RFC 8291 with RFC 8188's aes128gcm, one record), and one POST through pic_http_post whose
- * status is sorted into what the caller does next. The pieces below the send are pure functions
- * over caller buffers, so the protocol's vectors test them; the send takes the platform's entropy
- * for each push's key pair and salt, and its clock for the token's expiry. Secrets are wiped
- * after use. */
+ * 5): the VAPID token (RFC 8292), the payload encrypted to the subscription, and one POST through
+ * pic_http_post whose status is sorted into what the caller does next. The cryptography is
+ * noise.c's (pic_noise_es256, pic_noise_webpush, the key pairs); this file assembles the token
+ * and the request. The send takes the platform's entropy for each push's key pair and salt, and
+ * its clock for the token's expiry. Secrets are wiped after use. */
 #ifndef PIC_WEBPUSH_H
 #define PIC_WEBPUSH_H
 
@@ -16,7 +15,6 @@
 #define PIC_WEBPUSH_PUB 65      /* 0x04 || X || Y */
 #define PIC_WEBPUSH_PRIV 32
 #define PIC_WEBPUSH_AUTH 16
-#define PIC_WEBPUSH_SALT 16
 #define PIC_WEBPUSH_OVERHEAD 103 /* salt, record size, key length, key, delimiter, tag */
 #define PIC_WEBPUSH_MAX 3993     /* plaintext bytes that fit one 4096-byte record */
 #define PIC_WEBPUSH_TOPIC 23     /* 22 base64url characters and the NUL */
@@ -65,22 +63,13 @@ int pic_webpush_endpoint_ok(const char *endpoint);
  * port left out), the token's aud. Its length, or -1 when URL has none or CAP is too small. */
 int pic_webpush_origin(const char *url, char *out, size_t cap);
 
-/* The public key of a P-256 private key. 0, or -1 when PRIV is not a valid scalar. */
-int pic_webpush_public(const unsigned char priv[PIC_WEBPUSH_PRIV], unsigned char pub[PIC_WEBPUSH_PUB]);
-
 /* The Authorization header's value, "vapid t=JWT, k=KEY", for aud AUD, exp EXP (Unix seconds)
  * and sub SUBJECT. The JWT's header is {"typ":"JWT","alg":"ES256"}, its claims
  * {"aud":AUD,"exp":EXP,"sub":SUBJECT}, its signature r || s, deterministic (RFC 6979). AUD and
- * SUBJECT may hold no character JSON would escape. Its length, or -1. */
+ * SUBJECT may hold no character JSON would escape. Its length, or -1 (PRIV not a valid key among
+ * the reasons). */
 int pic_webpush_authorization(const unsigned char priv[PIC_WEBPUSH_PRIV], const char *aud, int64_t exp,
                               const char *subject, char *out, size_t cap);
-
-/* RFC 8291's body for one push: the ephemeral private key AS_PRIV, SALT, the subscription's
- * UA_PUB and AUTH. OUT holds LEN + PIC_WEBPUSH_OVERHEAD bytes. Its length, or 0 when LEN is over
- * PIC_WEBPUSH_MAX or a key is not valid. */
-size_t pic_webpush_encrypt(const unsigned char as_priv[PIC_WEBPUSH_PRIV], const unsigned char salt[PIC_WEBPUSH_SALT],
-                           const unsigned char ua_pub[PIC_WEBPUSH_PUB], const unsigned char auth[PIC_WEBPUSH_AUTH],
-                           const void *pt, size_t len, unsigned char *out);
 
 /* The Topic for a conversation: b64u(trunc16(HMAC(auth, "pic-rc/1 topic" || 0x00 || SESSION))). */
 void pic_webpush_topic(const unsigned char auth[PIC_WEBPUSH_AUTH], const char *session, char out[PIC_WEBPUSH_TOPIC]);
