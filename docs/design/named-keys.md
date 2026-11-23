@@ -1,13 +1,15 @@
 # Named keys and remembered health
 
-Status: adopted 2026-11-22 (option B of the keys proposal); landings 2 and 3 built: failure classes,
-remembered health, named keys, the swap prompt. Landing 4, free checks through a probe on the
-credential interface, is not built.
+Status: adopted 2026-11-22 (option B of the keys proposal); landings 2 to 4 built: failure classes,
+remembered health, named keys, the swap prompt, and free checks through a probe on the provider
+adapter.
 
 Tier: core records (`cred.c`, `http.c`, `provider_http.c`, the journal's `credential` column);
-bundled decides (`keyhealth.c`). Clock: vendor (error wording, rate-limit headers). Record:
-`picu_credential_health` per credential name, `pic_generation.credential` per request. Default:
-the bundled reading of refusals, registered by the composition root.
+bundled decides (`keyhealth.c`) and checks (`keyprobe.c`, and each adapter's probe). Clock: vendor
+(error wording, rate-limit headers, balance endpoints). Record: `picu_credential_health` per
+credential name (state, reason, status, until, checked, remaining and its unit, probed),
+`pic_generation.credential` per request. Default: the bundled reading of refusals, registered by
+the composition root; checks only on `pic auth status --check`, `/key` and terminal start.
 
 ## The decisions
 
@@ -31,7 +33,21 @@ the bundled reading of refusals, registered by the composition root.
 Core reaches the vendor wording only through `pic_cred_failure_ops` (cred.h: classify and message),
 registered by `main.c` beside the sign-in flows; with nothing registered core classifies by status
 alone. The rows are data in `keyhealth.c`, so wording that drifts is a table edit. The probe for
-free checks (landing 4) belongs on the same interface.
+free checks is not on that interface after all: what to ask is the wire API's, so it is the
+adapter's `probe` (`pic_provider_probe`, provider_http.h) and `keyprobe.c` runs it.
+
+## Free checks (landing 4)
+
+5. Free checks only on demand, and never a request that spends tokens. OpenRouter's `GET /key`
+   gives what the key may still spend, DeepSeek's `GET /user/balance` the balance; Anthropic, OpenAI,
+   Google and the rest get their models list, which says valid or refused (and carries rate-limit
+   headers, recorded in the row's reason). A check sends the key only to the base URL the provider's
+   requests use, never a conversation, and reads a refusal as a request's is read. It runs on
+   `pic auth status --check`, on opening `/key`, and once at terminal start for the active key
+   (background child, two seconds, `--refresh`); never in print, JSON or RPC mode; never more than
+   once per key in ten minutes unless `--check`. A models list does not undo a recorded
+   out-of-credit or limit, since it cannot see credit. A locked store's keys are skipped by a
+   background check: it never asks for the passphrase.
 
 ## Not verified
 

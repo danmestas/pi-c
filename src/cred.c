@@ -1173,10 +1173,12 @@ int pic_cred_health_note(const char *name, const pic_key_health *h) {
     }
     /* A failure seen again keeps the time it was first seen ("out of credit since"). */
     if (sqlite3_prepare_v2(db,
-                           "INSERT INTO picu_credential_health(name, state, reason, status, until_ms, checked_ms, remaining)"
-                           " VALUES(?1, ?2, nullif(?3, ''), nullif(?4, 0), nullif(?5, 0), ?6, ?7)"
+                           "INSERT INTO picu_credential_health(name, state, reason, status, until_ms, checked_ms, remaining, unit, probed_ms)"
+                           " VALUES(?1, ?2, nullif(?3, ''), nullif(?4, 0), nullif(?5, 0), ?6, ?7, nullif(?8, ''), nullif(?9, 0))"
                            " ON CONFLICT(name) DO UPDATE SET reason = excluded.reason, status = excluded.status,"
                            " until_ms = excluded.until_ms, remaining = coalesce(excluded.remaining, remaining),"
+                           " unit = CASE WHEN excluded.remaining IS NULL THEN unit ELSE excluded.unit END,"
+                           " probed_ms = coalesce(excluded.probed_ms, probed_ms),"
                            " checked_ms = CASE WHEN state = excluded.state AND state != 'ok' THEN checked_ms"
                            "   ELSE excluded.checked_ms END, state = excluded.state",
                            -1, &q, NULL) == SQLITE_OK) {
@@ -1189,6 +1191,8 @@ int pic_cred_health_note(const char *name, const pic_key_health *h) {
         if (h->has_remaining) {
             sqlite3_bind_double(q, 7, h->remaining);
         }
+        sqlite3_bind_text(q, 8, h->currency, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 9, h->probed_ms);
         rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
     }
     sqlite3_finalize(q);
@@ -1211,7 +1215,7 @@ int pic_cred_health_of(const char *name, pic_key_health *h) {
     int found = 0;
     memset(h, 0, sizeof *h);
     if (db && name && sqlite3_prepare_v2(db, "SELECT state, coalesce(reason, ''), coalesce(status, 0), coalesce(until_ms, 0),"
-                                             " checked_ms, remaining FROM picu_credential_health WHERE name = ?1",
+                                             " checked_ms, remaining, coalesce(unit, ''), coalesce(probed_ms, 0) FROM picu_credential_health WHERE name = ?1",
                                          -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW) {
@@ -1229,11 +1233,35 @@ int pic_cred_health_of(const char *name, pic_key_health *h) {
                 h->remaining = sqlite3_column_double(q, 5);
                 h->has_remaining = 1;
             }
+            (void)snprintf(h->currency, sizeof h->currency, "%s", (const char *)sqlite3_column_text(q, 6));
+            h->probed_ms = sqlite3_column_int64(q, 7);
             found = 1;
         }
     }
     sqlite3_finalize(q);
     return found;
+}
+
+int pic_cred_health_probed(const char *name, long long now_ms, int status, const char *reason) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    if (!db || !name || !*name) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(db,
+                           "INSERT INTO picu_credential_health(name, state, reason, status, checked_ms, probed_ms)"
+                           " VALUES(?1, 'other', nullif(?2, ''), nullif(?3, 0), ?4, ?4)"
+                           " ON CONFLICT(name) DO UPDATE SET probed_ms = excluded.probed_ms",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, reason ? reason : "", -1, SQLITE_STATIC);
+        sqlite3_bind_int(q, 3, status);
+        sqlite3_bind_int64(q, 4, now_ms);
+        rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
+    }
+    sqlite3_finalize(q);
+    return rc;
 }
 
 /* ---- reading a refusal ------------------------------------------------------ */

@@ -150,6 +150,32 @@ static long backoff_ms(const pic_http_resp *r, int tryno) {
     return ms > 30000 ? 30000 : ms;
 }
 
+void pic_auth_line(pic_auth_style auth, const char *key, char *out, size_t cap) {
+    (void)snprintf(out, cap,
+                   auth == PIC_AUTH_BEARER ? "Authorization: Bearer %s"
+                   : auth == PIC_AUTH_X_GOOG_API_KEY ? "x-goog-api-key: %s"
+                                                     : "x-api-key: %s",
+                   key);
+}
+
+int pic_json_get(const char *json, const char *path, char *out, size_t cap) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    if (sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_MEMORY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT CASE WHEN json_valid(?1) THEN json_extract(?1, ?2) END", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) != SQLITE_NULL) {
+            (void)snprintf(out, cap, "%s", (const char *)sqlite3_column_text(q, 0));
+            rc = 0;
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    return rc;
+}
+
 /* A request's headers: the key in AUTH's style (into auth_line, which the
  * caller wipes), EXTRA, then the model's own (copied into model_headers). */
 static int request_headers(pic_store *s, const pic_model *m, const char *url, pic_auth_style auth, const char *const *extra,
@@ -183,11 +209,7 @@ static int request_headers(pic_store *s, const pic_model *m, const char *url, pi
     s->key_until_ms = 0;
     auth_line[0] = '\0';
     if (keyed == 0) {
-        (void)snprintf(auth_line, auth_cap,
-                       auth == PIC_AUTH_BEARER ? "Authorization: Bearer %s"
-                       : auth == PIC_AUTH_X_GOOG_API_KEY ? "x-goog-api-key: %s"
-                                                         : "x-api-key: %s",
-                       key);
+        pic_auth_line(auth, key, auth_line, auth_cap);
         headers[nheaders++] = auth_line;
     }
     pic_cred_wipe(key, sizeof key);

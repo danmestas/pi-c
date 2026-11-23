@@ -429,8 +429,20 @@ static const pic_content_shape anthropic_shapes[] = {
     {"anthropic-tool", PIC_SHAPE_BLOCKS_OR_TEXT, 1, 0, 0, 0, NULL, anthropic_image},
 };
 
+/* A free check: the models list says the key is valid or refused. No balance
+ * endpoint exists for an ordinary key, so credit shows only after a failure. */
+static void anthropic_probe_request(const pic_model *m, pic_probe_request *req) {
+    (void)m;
+    (void)snprintf(req->path, sizeof req->path, "/v1/models");
+    req->auth = PIC_AUTH_X_API_KEY;
+    req->extra[0] = "anthropic-version: " API_VERSION;
+    req->nextra = 1;
+}
+
+static const pic_provider_probe anthropic_probe = {anthropic_probe_request, NULL};
+
 /* Tool-call ids take the default rule: [A-Za-z0-9_-], at most 64. */
 const pic_provider_adapter pic_anthropic_adapter = {
     PIC_API_ANTHROPIC, "anthropic-messages", anthropic_open, anthropic_cache_long, NULL,
-    anthropic_shapes,  sizeof anthropic_shapes / sizeof anthropic_shapes[0], NULL,
+    anthropic_shapes,  sizeof anthropic_shapes / sizeof anthropic_shapes[0], &anthropic_probe,
 };

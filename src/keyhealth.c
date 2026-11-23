@@ -241,21 +241,26 @@ void pic_keyhealth_phrase(const pic_key_health *h, long long now_ms, char *out, 
     switch (h->state) {
     case PIC_KEY_OK:
         if (h->has_remaining) {
-            (void)snprintf(out, cap, "$%.2f left", h->remaining);
+            const char *unit = h->currency[0] ? h->currency : "$";
+            (void)snprintf(out, cap, "%s%s%.2f left", unit, isalpha((unsigned char)unit[strlen(unit) - 1]) ? " " : "",
+                           h->remaining);
         } else if (ago < 1) {
-            (void)snprintf(out, cap, "ok, checked just now");
+            (void)snprintf(out, cap, "valid, checked just now");
         } else if (ago < 120) {
-            (void)snprintf(out, cap, "ok, checked %lld min ago", ago);
+            (void)snprintf(out, cap, "valid, checked %lld min ago", ago);
         } else {
-            (void)snprintf(out, cap, "ok, checked %s", at);
+            (void)snprintf(out, cap, "valid, checked %s", at);
         }
         break;
-    case PIC_KEY_CREDIT:
-        (void)snprintf(out, cap, "out of credit since %s (HTTP %d)", at, h->status);
+    case PIC_KEY_CREDIT: /* a free check's 200 that reports nothing left has no status to show */
+    case PIC_KEY_INVALID: {
+        char http[24] = "";
+        if (h->status && h->status != 200) {
+            (void)snprintf(http, sizeof http, " (HTTP %d)", h->status);
+        }
+        (void)snprintf(out, cap, "%s since %s%s", h->state == PIC_KEY_CREDIT ? "out of credit" : "refused", at, http);
         break;
-    case PIC_KEY_INVALID:
-        (void)snprintf(out, cap, "refused since %s (HTTP %d)", at, h->status);
-        break;
+    }
     case PIC_KEY_LIMITED:
         if (h->until_ms > now_ms) {
             char until[48];
@@ -264,6 +269,15 @@ void pic_keyhealth_phrase(const pic_key_health *h, long long now_ms, char *out, 
         } else {
             kh_clock(h->until_ms, now_ms, at, sizeof at);
             (void)snprintf(out, cap, "was limited until %s", at);
+        }
+        break;
+    case PIC_KEY_OTHER: /* a free check that learnt nothing */
+        if (h->status) {
+            (void)snprintf(out, cap, "check failed (HTTP %d)", h->status);
+        } else if (h->reason[0]) {
+            (void)snprintf(out, cap, "check failed: %.120s", h->reason);
+        } else {
+            (void)snprintf(out, cap, "not checked yet");
         }
         break;
     default:

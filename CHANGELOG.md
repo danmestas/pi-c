@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-22
 
+- Check a key without spending anything: `pic auth status --check` asks every provider about every key at once and shows what comes back (`$4.12 left` for OpenRouter, a balance for DeepSeek, `valid, checked 2 min ago` for the rest, or that the key is refused). The terminal interface checks the key in use when it starts and the others when you open `/key`, in the background and at most once in ten minutes, never in print, JSON or RPC mode; see `pic help named-keys`.
 - Nothing user-facing: pic now builds without warnings with gcc on Linux (glibc), as it already did with clang on macOS.
 - `pic usage --by-tool [--json]` shows where a run's tool calls go: for each tool, its calls, its failures, and the tokens and cost of the requests that called it, next to `--by-trial`.
 - SessionEnd hooks now run when pic is stopped (SIGTERM, or the terminal closing) after SessionStart has fired but before the first prompt is sent; before, a hook that set something up at SessionStart was never told the conversation ended.

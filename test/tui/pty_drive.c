@@ -195,6 +195,9 @@ int main(int argc, char **argv) {
         (void)dup2(slave, 2);
         close(slave);
         close(master);
+        /* A free key check of the interface's own would take a scripted server's connection:
+         * off unless a test sets the variable (to nothing, to turn them on). */
+        (void)setenv("PIC_NO_KEY_CHECKS", "1", 0);
         execvp(argv[4], argv + 4);
         _exit(127);
     }

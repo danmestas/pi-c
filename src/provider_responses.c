@@ -374,7 +374,17 @@ static const pic_content_shape responses_shapes[] = {
     {"responses-tool", PIC_SHAPE_TEXT_IMAGES, 1, 0, 0, 0, "input_text", responses_image},
 };
 
+/* A free check: the models list says the key is valid or refused; an exhausted
+ * quota shows only on use. */
+static void responses_probe_request(const pic_model *m, pic_probe_request *req) {
+    (void)m;
+    (void)snprintf(req->path, sizeof req->path, "/models");
+    req->auth = PIC_AUTH_BEARER;
+}
+
+static const pic_provider_probe responses_probe = {responses_probe_request, NULL};
+
 const pic_provider_adapter pic_responses_adapter = {
     PIC_API_RESPONSES, "openai-responses", responses_open, responses_cache_long, responses_norm_id,
-    responses_shapes,  sizeof responses_shapes / sizeof responses_shapes[0], NULL,
+    responses_shapes,  sizeof responses_shapes / sizeof responses_shapes[0], &responses_probe,
 };

@@ -21,6 +21,7 @@
 #include "compact.h"
 #include "cred.h"
 #include "keyhealth.h"
+#include "keyprobe.h"
 #include "help.h"
 #include "hooks.h"
 #include "inbox.h"
@@ -387,7 +388,7 @@ static void print_usage(FILE *out) {
           "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
           "  pic models [--all] | models --default NAME | scoped-models --set PATTERN...\n"
-          "  pic auth login PROVIDER [--api-key] [--no-browser] | auth logout PROVIDER | auth status\n"
+          "  pic auth login PROVIDER [--api-key] [--no-browser] | auth logout PROVIDER | auth status [--check]\n"
           "  pic login PROVIDER | logout PROVIDER | keys\n"
           "  pic settings [KEY [VALUE] | --unset KEY] | trust [yes | no]\n"
           "  pic prompts | skills | hooks | ps [--all] | usage --by-trial|--by-tool|--lapse | prune | bug TEXT\n"
@@ -957,6 +958,7 @@ typedef struct {
     int stored_active; /* the provider's key in use is a stored one */
     long long now;
     int stored; /* stored credentials seen */
+    const char *only; /* just this provider's keys; NULL: all */
 } status_ctx;
 
 static int status_entry(void *ctx, const pic_cred_entry *e) {
@@ -990,6 +992,9 @@ static int status_provider(void *ctx, const char *provider) {
     pic_model m;
     char err[256], name[128];
     pic_cred_source src;
+    if (c->only && strcmp(c->only, provider) != 0) {
+        return 0;
+    }
     (void)snprintf(name, sizeof name, "%s/x", provider);
     if (pic_model_resolve(name, &m, err, sizeof err) != 0) {
         return 0;
@@ -1018,6 +1023,9 @@ static int status_orphan(void *ctx, const char *name, const char *kind, long lon
     (void)used_ms;
     c->stored++;
     (void)snprintf(provider, sizeof provider, "%.*s", (int)strcspn(name, ":"), name);
+    if (c->only && strcmp(c->only, provider) != 0) {
+        return 0;
+    }
     (void)snprintf(probe, sizeof probe, "%s/x", provider);
     if (pic_model_resolve(probe, &m, err, sizeof err) != 0 || strcmp(m.provider, provider) != 0) {
         printf("%-12s %-10s %-22s %s\n", provider, strchr(name, ':') ? strchr(name, ':') + 1 : "default", "API key",
@@ -1027,12 +1035,41 @@ static int status_orphan(void *ctx, const char *name, const char *kind, long lon
     return 0;
 }
 
-static int auth_status(void) {
-    status_ctx c = {0, 0, (long long)(pic_platform_get()->wall_ns() / 1000000), 0};
+/* pic auth status [--check | --refresh] [--active] [PROVIDER]: the table of keys; with --check
+ * every key is first asked its provider's free check, with --refresh only those not checked in
+ * ten minutes, and without ever asking for the passphrase (what the terminal interface runs). */
+static int auth_status(int argc, char **argv) {
+    status_ctx c = {0, 0, (long long)(pic_platform_get()->wall_ns() / 1000000), 0, NULL};
+    pic_keyprobe_opts probe;
+    int check = 0;
+    memset(&probe, 0, sizeof probe);
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--check") == 0) {
+            check = probe.force = 1;
+        } else if (strcmp(argv[i], "--refresh") == 0) {
+            check = probe.no_prompt = 1;
+        } else if (strcmp(argv[i], "--active") == 0) {
+            probe.active_only = 1;
+        } else if (argv[i][0] != '-' && !c.only) {
+            c.only = probe.provider = argv[i];
+        } else {
+            fprintf(stderr, "pic: auth status [--check | --refresh] [--active] [PROVIDER]: unknown argument %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (probe.active_only && !check) {
+        fputs("pic: --active needs --check or --refresh\n", stderr);
+        return 2;
+    }
     if (!pic_userdb(NULL, 0)) {
         fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
         return 1;
     }
+    if (check && pic_keyprobe(&probe) < 0) {
+        fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
+        return 1;
+    }
+    c.now = (long long)(pic_platform_get()->wall_ns() / 1000000);
     (void)pic_providers_each(status_provider, &c);
     c.stored = 0;
     (void)pic_cred_each(status_orphan, &c);
@@ -1079,8 +1116,8 @@ static int user_command(int argc, char **argv, const char *workspace) {
     if (strcmp(argv[0], "auth") == 0 && argc >= 3 && strcmp(argv[1], "import") == 0) {
         return import_command(argc - 2, argv + 2);
     }
-    if (strcmp(argv[0], "auth") == 0 && argc == 2 && strcmp(argv[1], "status") == 0) {
-        return auth_status();
+    if (strcmp(argv[0], "auth") == 0 && argc >= 2 && strcmp(argv[1], "status") == 0) {
+        return auth_status(argc - 2, argv + 2);
     }
     if (strcmp(argv[0], "keys") == 0 && argc == 1) {
         int n = 0;
