@@ -169,7 +169,7 @@ send \e[B\e[B\e[B\e[B\e[B\e[B
 wait 100
 send \r
 expect Tool execution             sequential
-send \e[B
+send \e[B\e[B
 wait 100
 send \r
 expect Auto-compact               false
@@ -615,9 +615,9 @@ while [ ! -s "$T/port3" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server 3";
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"q","contextWindow":200000},{"id":"r","contextWindow":200000}]}}}' \
     "$(cat "$T/port3")" > "$T/models3.json"
 export PIC_MODELS_FILE="$T/models3.json" PIC_NO_NATIVE_CLIPBOARD=1
-# A terminal that is known to draw no hyperlinks, whatever the developer's own is.
-unset TMUX STY KITTY_WINDOW_ID WEZTERM_PANE ITERM_SESSION_ID WT_SESSION ALACRITTY_WINDOW_ID GHOSTTY_RESOURCES_DIR WARP_SESSION_ID TERM_PROGRAM
-export TERM=xterm-256color
+# A terminal that is known to draw no hyperlinks (Apple's Terminal), whatever the developer's own is.
+unset TMUX STY TERM_PROGRAM_VERSION
+export TERM=xterm-256color TERM_PROGRAM=Apple_Terminal
 drive3() { # NAME [pic args]: the third journal and workspace
     name=$1
     shift
@@ -780,8 +780,8 @@ expect Some italic and bold with a
 wait 200
 send \x04\x04
 EOF2
-unset TERM_PROGRAM
-grep -aq "$(printf '\033')\]8;;https://example.com/page" "$T/links.tx" || fail "links: no OSC 8 hyperlink"
+export TERM_PROGRAM=Apple_Terminal
+grep -aqE "$(printf '\033')\]8;id=pic[0-9a-f]+;https://example.com/page" "$T/links.tx" || fail "links: no OSC 8 hyperlink"
 printf 'PASS: links are OSC 8 hyperlinks where the terminal draws them\n'
 
 # Pi parity, round 3: steering over the child's command pipe, live tool output,

@@ -16,6 +16,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define ESC "\x1b"
 #define RESET ESC "[0m"
@@ -215,11 +218,12 @@ static int parse_link(const char *s, size_t n, size_t i, size_t *te, size_t *us,
 static void inl(md_sb *o, const char *s, size_t n, const tui_md_opts *c, const char *base, istate st, int depth);
 
 /* A link: its text rendered with the link style; the destination as an OSC 8
- * hyperlink or, without it, in parentheses after the text when it differs. */
+ * hyperlink (a path as a file:// URL) or, without it, in parentheses after the
+ * text when it differs. */
 static void emit_link(md_sb *o, const char *txt, size_t tn, const char *url, size_t un, const tui_md_opts *c, const char *base,
                       istate st, int depth) {
     istate ls = st;
-    char *clean = malloc(un + 1);
+    char *clean = malloc(un + 1), *target, *open = NULL;
     size_t cn = 0;
     int same;
     if (!clean) {
@@ -233,16 +237,19 @@ static void emit_link(md_sb *o, const char *txt, size_t tn, const char *url, siz
     }
     clean[cn] = '\0';
     ls.link = 1;
-    if (c->links) {
-        sb_puts(o, ESC "]8;;");
-        md_sb_add(o, clean, cn);
-        sb_puts(o, ESC "\\");
+    if (c->links && (target = tui_link_url(clean, cn))) {
+        open = tui_link_open(target, strlen(target));
+        free(target);
+    }
+    if (open) {
+        sb_puts(o, open);
     }
     st_emit(o, base, ls);
     inl(o, txt, tn, c, base, ls, depth + 1);
     st_emit(o, base, st);
-    if (c->links) {
+    if (open) {
         sb_puts(o, ESC "]8;;" ESC "\\");
+        free(open);
     } else {
         const char *cmp = strncmp(clean, "mailto:", 7) == 0 ? clean + 7 : clean;
         same = (tn == cn && memcmp(txt, clean, cn) == 0) || (tn == strlen(cmp) && memcmp(txt, cmp, tn) == 0);
@@ -357,7 +364,7 @@ static void inl(md_sb *o, const char *s, size_t n, const tui_md_opts *c, const c
                 md_sb_add(o, s + i, 1);
                 i++;
             }
-        } else if (ch == 'h' && (i == 0 || !isalnum((unsigned char)s[i - 1])) && n - i > 8 &&
+        } else if (ch == 'h' && !st.link && (i == 0 || !isalnum((unsigned char)s[i - 1])) && n - i > 8 && /* a link's own text is not linked again */
                    (strncmp(s + i, "http://", 7) == 0 || strncmp(s + i, "https://", 8) == 0)) {
             size_t j = i;
             int pd = 0;
@@ -787,12 +794,19 @@ static size_t tokenize(const span *L, size_t n, md_tok **out) {
 static int render_blocks(const span *L, size_t n, size_t w, const tui_md_opts *c, const char *base, int item_mode, int depth,
                          tui_lines *out);
 
-static int add_text(tui_lines *out, md_sb *b, size_t w) {
+/* b wrapped to w; with links, bare URLs and paths in it become links first. */
+static int add_text(tui_lines *out, md_sb *b, size_t w, int links) {
     int rc;
+    size_t n = 0;
+    char *linked = NULL;
     if (b->err) {
         return -1;
     }
-    rc = tui_wrap(b->p ? b->p : "", b->n, w ? w : 1, out);
+    if (links && b->p) {
+        linked = tui_linkify(b->p, b->n, &n);
+    }
+    rc = linked ? tui_wrap(linked, n, w ? w : 1, out) : tui_wrap(b->p ? b->p : "", b->n, w ? w : 1, out);
+    free(linked);
     return rc;
 }
 
@@ -812,7 +826,7 @@ static int render_para(const span *L, size_t a, size_t b, size_t w, const tui_md
     }
     sb_puts(&o, base);
     inl(&o, t.p ? t.p : "", t.n, c, base, st, 0);
-    rc = add_text(out, &o, w);
+    rc = add_text(out, &o, w, c->links);
     free(t.p);
     free(o.p);
     return rc;
@@ -852,12 +866,12 @@ static int render_heading(span l, size_t w, const tui_md_opts *c, const char *ba
         sb_puts(&o, " ");
     }
     inl(&o, l.p + s, e - s, c, style, st, 0);
-    rc = add_text(out, &o, w);
+    rc = add_text(out, &o, w, c->links);
     free(o.p);
     return rc;
 }
 
-static int render_code(const span *L, size_t a, size_t b, size_t w, tui_lines *out) {
+static int render_code(const span *L, size_t a, size_t b, size_t w, int links, tui_lines *out) {
     char ch;
     size_t cnt, info, lang_s, lang_e, last = b, first = a + 1;
     int rc = 0;
@@ -887,7 +901,7 @@ static int render_code(const span *L, size_t a, size_t b, size_t w, tui_lines *o
     sb_puts(&h, "```");
     md_sb_add(&h, L[a].p + lang_s, lang_e - lang_s);
     sb_puts(&h, RESET);
-    rc |= add_text(out, &h, w) != 0;
+    rc |= add_text(out, &h, w, 0) != 0;
     free(h.p);
     if (last > first && lang_e > lang_s) {
         char *lang = malloc(lang_e - lang_s + 1);
@@ -921,7 +935,7 @@ static int render_code(const span *L, size_t a, size_t b, size_t w, tui_lines *o
                 }
                 sb_puts(&t, "  ");
                 md_sb_add(&t, hl + s, e - s);
-                rc |= add_text(out, &t, w) != 0;
+                rc |= add_text(out, &t, w, links) != 0;
                 free(t.p);
                 s = e + 1;
             }
@@ -937,7 +951,7 @@ static int render_code(const span *L, size_t a, size_t b, size_t w, tui_lines *o
         sb_puts(&t, tui_fg(TUI_T_MD_CODE_BLOCK));
         md_sb_add(&t, L[i].p, L[i].n);
         sb_puts(&t, RESET);
-        rc |= add_text(out, &t, w) != 0;
+        rc |= add_text(out, &t, w, links) != 0;
         free(t.p);
     }
     {
@@ -1126,7 +1140,7 @@ static int render_table(const span *L, size_t a, size_t b, size_t w, const tui_m
         for (size_t i = a; i < b && rc == 0; i++) {
             md_sb t = {0};
             md_sb_add(&t, L[i].p, L[i].n);
-            rc = add_text(out, &t, w);
+            rc = add_text(out, &t, w, c->links);
             free(t.p);
         }
         return rc;
@@ -1304,7 +1318,7 @@ static int render_blocks(const span *L, size_t n, size_t w, const tui_md_opts *c
         case T_SPACE: rc = tui_lines_add(out, "", 0) != 0 ? -1 : 0; continue;
         case T_PARA: rc = render_para(L, a, b, w, c, base, out); gap = gap && next != T_LIST; break;
         case T_HEAD: rc = render_heading(L[a], w, c, base, out); break;
-        case T_CODE: rc = render_code(L, a, b, w, out); break;
+        case T_CODE: rc = render_code(L, a, b, w, c->links, out); break;
         case T_LIST: rc = render_list(L, a, b, w, c, base, 0, out); gap = 0; break;
         case T_TABLE: rc = render_table(L, a, b, w, c, base, out); break;
         case T_QUOTE: rc = render_quote(L, a, b, w, c, base, depth, out); break;
@@ -1456,7 +1470,7 @@ int tui_markdown_line(const char *line, size_t len, int *fence, size_t cols, con
             md_sb_add(&t, line, len);
             sb_puts(&t, RESET);
         }
-        rc = add_text(out, &t, cols);
+        rc = add_text(out, &t, cols, o && o->links);
         free(t.p);
         return rc;
     }
@@ -1470,7 +1484,7 @@ int tui_markdown_line(const char *line, size_t len, int *fence, size_t cols, con
         sb_puts(&t, "```");
         md_sb_add(&t, line + s, len - s);
         sb_puts(&t, RESET);
-        rc = add_text(out, &t, cols);
+        rc = add_text(out, &t, cols, 0);
         free(t.p);
         return rc;
     }
@@ -1516,22 +1530,388 @@ int tui_user_message_lines(const char *text, size_t cols, int links, tui_lines *
     return rc;
 }
 
-int tui_hyperlinks_supported(void) {
-    const char *tp = getenv("TERM_PROGRAM"), *term = getenv("TERM");
-    if (getenv("TMUX") || getenv("STY") || (term && strncmp(term, "screen", 6) == 0) || (term && strncmp(term, "tmux", 4) == 0)) {
+/* ---- hyperlinks -------------------------------------------------------- */
+
+static int links_on;
+static char *links_base;
+
+void tui_links_set(int on, const char *base) {
+    char *b = base ? strdup(base) : NULL;
+    links_on = on;
+    free(links_base);
+    links_base = b;
+}
+
+int tui_links_on(void) { return links_on; }
+
+/* tmux's version ("3.4", "3.5a", "next-3.6") is at least 3.4. */
+static int tmux_passes_links(const char *v) {
+    long major, minor = 0;
+    char *e;
+    if (!v) {
         return 0;
     }
-    if (getenv("KITTY_WINDOW_ID") || getenv("WEZTERM_PANE") || getenv("ITERM_SESSION_ID") || getenv("WT_SESSION") ||
-        getenv("ALACRITTY_WINDOW_ID") || getenv("GHOSTTY_RESOURCES_DIR") || getenv("WARP_SESSION_ID")) {
+    if (strncmp(v, "next-", 5) == 0) {
+        v += 5;
+    }
+    major = strtol(v, &e, 10);
+    if (e == v) {
+        return 0;
+    }
+    if (*e == '.') {
+        minor = strtol(e + 1, NULL, 10);
+    }
+    return major > 3 || (major == 3 && minor >= 4);
+}
+
+int tui_hyperlinks_supported(const char *mode) {
+    const char *tp = getenv("TERM_PROGRAM"), *term = getenv("TERM");
+    if (mode && strcmp(mode, "on") == 0) {
         return 1;
     }
-    if (tp) {
-        static const char *const known[] = {"ghostty", "WezTerm", "wezterm", "iTerm.app", "vscode", "zed", "kitty", "WarpTerminal", "alacritty", "rex"};
-        for (size_t i = 0; i < sizeof known / sizeof known[0]; i++) {
-            if (strcmp(tp, known[i]) == 0) {
-                return 1;
+    if (mode && strcmp(mode, "off") == 0) {
+        return 0;
+    }
+    if (!term || !*term || strcmp(term, "dumb") == 0 || strcmp(term, "linux") == 0) {
+        return 0;
+    }
+    if (getenv("TMUX")) { /* tmux sets TERM_PROGRAM=tmux and its version in each pane */
+        return tp && strcmp(tp, "tmux") == 0 && tmux_passes_links(getenv("TERM_PROGRAM_VERSION"));
+    }
+    if (getenv("STY") || strncmp(term, "screen", 6) == 0) {
+        return 0;
+    }
+    return !(tp && strcmp(tp, "Apple_Terminal") == 0);
+}
+
+static int url_scheme(const char *s, size_t n) {
+    size_t i = 0;
+    if (n >= 7 && strncmp(s, "mailto:", 7) == 0) {
+        return 1;
+    }
+    if (n == 0 || !isalpha((unsigned char)s[0])) {
+        return 0;
+    }
+    while (i < n && (isalnum((unsigned char)s[i]) || s[i] == '+' || s[i] == '.' || s[i] == '-')) {
+        i++;
+    }
+    return i + 3 <= n && memcmp(s + i, "://", 3) == 0;
+}
+
+/* The length of p[0..n) without a trailing :LINE, :LINE:COL or :A-B. */
+static size_t strip_line(const char *p, size_t n) {
+    for (int k = 0; k < 2; k++) {
+        size_t e = n;
+        while (e > 0 && isdigit((unsigned char)p[e - 1])) {
+            e--;
+        }
+        if (e < n && e > 1 && (p[e - 1] == '-' || p[e - 1] == ',')) {
+            size_t f = e - 1;
+            while (f > 0 && isdigit((unsigned char)p[f - 1])) {
+                f--;
+            }
+            e = f < e - 1 ? f : e;
+        }
+        if (e == n || e < 2 || p[e - 1] != ':' || !isdigit((unsigned char)p[e])) {
+            break;
+        }
+        n = e - 1;
+    }
+    return n;
+}
+
+static int sb_putc(md_sb *o, char c) { return md_sb_add(o, &c, 1), o->err ? -1 : 0; }
+
+/* Appends path[0..n) to o with its . and .. segments folded; o holds an
+ * absolute path ("/..."). */
+static void path_join(md_sb *o, const char *path, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        size_t j = i;
+        while (j < n && path[j] != '/') {
+            j++;
+        }
+        if (j - i == 0 || (j - i == 1 && path[i] == '.')) {
+            /* nothing */
+        } else if (j - i == 2 && path[i] == '.' && path[i + 1] == '.') {
+            while (o->n > 1 && o->p[o->n - 1] != '/') {
+                o->n--;
+            }
+            if (o->n > 1) {
+                o->n--;
+            }
+        } else {
+            if (o->n == 0 || o->p[o->n - 1] != '/') {
+                (void)sb_putc(o, '/');
+            }
+            md_sb_add(o, path + i, j - i);
+        }
+        i = j + 1;
+    }
+    if (o->n == 0) {
+        (void)sb_putc(o, '/');
+    }
+}
+
+/* The absolute path dest[0..n) names (its :LINE and #fragment dropped), or
+ * NULL. malloc'd. */
+static char *link_path(const char *dest, size_t n) {
+    md_sb o = {0};
+    const char *hash = memchr(dest, '#', n), *home;
+    if (hash) {
+        n = (size_t)(hash - dest);
+    }
+    n = strip_line(dest, n);
+    if (n == 0) {
+        return NULL;
+    }
+    if (dest[0] == '/') {
+        sb_puts(&o, "/");
+    } else if (dest[0] == '~' && (n == 1 || dest[1] == '/') && (home = getenv("HOME")) && *home == '/') {
+        path_join(&o, home, strlen(home));
+        dest++, n--;
+    } else {
+        char cwd[4096];
+        const char *base = links_base && *links_base == '/' ? links_base : getcwd(cwd, sizeof cwd);
+        if (!base) {
+            return NULL;
+        }
+        path_join(&o, base, strlen(base));
+    }
+    path_join(&o, dest, n);
+    (void)sb_putc(&o, '\0');
+    if (o.err) {
+        free(o.p);
+        return NULL;
+    }
+    return o.p;
+}
+
+char *tui_link_url(const char *dest, size_t n) {
+    md_sb o = {0};
+    char *path;
+    while (n > 0 && (unsigned char)dest[n - 1] <= 0x20) {
+        n--;
+    }
+    while (n > 0 && (unsigned char)*dest <= 0x20) {
+        dest++, n--;
+    }
+    if (n == 0 || dest[0] == '#') {
+        return NULL;
+    }
+    if (url_scheme(dest, n)) {
+        md_sb_add(&o, dest, n);
+    } else {
+        static const char hex[] = "0123456789ABCDEF";
+        if (!(path = link_path(dest, n))) {
+            return NULL;
+        }
+        /* An empty host: Ghostty refuses a file URL that names one other than
+         * localhost, and other terminals take this form too. */
+        sb_puts(&o, "file://");
+        for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+            if (isalnum(*p) || strchr("/-._~", *p)) {
+                (void)sb_putc(&o, (char)*p);
+            } else {
+                char e[3] = {'%', hex[*p >> 4], hex[*p & 15]};
+                md_sb_add(&o, e, 3);
             }
         }
+        free(path);
     }
-    return 0;
+    (void)sb_putc(&o, '\0');
+    if (o.err) {
+        free(o.p);
+        return NULL;
+    }
+    return o.p;
+}
+
+char *tui_link_open(const char *url, size_t n) {
+    uint32_t h = 2166136261u;
+    char id[32];
+    md_sb o = {0};
+    for (size_t i = 0; i < n; i++) {
+        h = (h ^ (unsigned char)url[i]) * 16777619u;
+    }
+    (void)snprintf(id, sizeof id, ESC "]8;id=pic%08x;", (unsigned)h);
+    sb_puts(&o, id);
+    for (size_t i = 0; i < n; i++) { /* a control byte would end the OSC early */
+        if ((unsigned char)url[i] > 0x20 && (unsigned char)url[i] != 0x7f) {
+            (void)sb_putc(&o, url[i]);
+        }
+    }
+    sb_puts(&o, ESC "\\");
+    (void)sb_putc(&o, '\0');
+    if (o.err) {
+        free(o.p);
+        return NULL;
+    }
+    return o.p;
+}
+
+int tui_link_safe(const char *url) {
+    static const char *const unsafe[] = {"action", "app", "applescript", "bash", "class", "command", "csh", "desktop", "fish",
+                                         "inetloc", "jar", "js", "ksh", "mobileconfig", "mpkg", "pkg", "pl", "py", "rb",
+                                         "scpt", "sh", "terminal", "tool", "url", "webloc", "workflow", "zsh"};
+    md_sb o = {0};
+    struct stat st;
+    const char *p, *dot, *slash;
+    int ok;
+    if (strncmp(url, "https://", 8) == 0 || strncmp(url, "http://", 7) == 0 || strncmp(url, "mailto:", 7) == 0) {
+        return strlen(url) > (url[4] == 's' ? 8u : 7u);
+    }
+    if (strncmp(url, "file:///", 8) != 0 || strpbrk(url, "?#")) {
+        return 0;
+    }
+    for (p = url + 7; *p; p++) {
+        int hi, lo;
+        if (*p != '%') {
+            (void)sb_putc(&o, *p);
+            continue;
+        }
+        hi = isxdigit((unsigned char)p[1]) ? (isdigit((unsigned char)p[1]) ? p[1] - '0' : (tolower((unsigned char)p[1]) - 'a' + 10)) : -1;
+        lo = hi >= 0 && isxdigit((unsigned char)p[2]) ? (isdigit((unsigned char)p[2]) ? p[2] - '0' : (tolower((unsigned char)p[2]) - 'a' + 10)) : -1;
+        if (lo < 0 || (hi == 0 && lo == 0)) {
+            free(o.p);
+            return 0;
+        }
+        (void)sb_putc(&o, (char)(hi * 16 + lo));
+        p += 2;
+    }
+    (void)sb_putc(&o, '\0');
+    ok = !o.err && stat(o.p, &st) == 0 && (S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && !(st.st_mode & 0111)));
+    slash = o.p ? strrchr(o.p, '/') : NULL;
+    dot = slash ? strrchr(slash + 1, '.') : NULL;
+    for (size_t k = 0; ok && dot && k < sizeof unsafe / sizeof unsafe[0]; k++) {
+        ok = strcasecmp(dot + 1, unsafe[k]) != 0; /* what Ghostty refuses too: a name the opener would run */
+    }
+    free(o.p);
+    return ok;
+}
+
+/* The link a token s[0..n) holds: [*a, *b) and its URL (malloc'd), or NULL. */
+static char *token_link(const char *s, size_t n, size_t *a, size_t *b) {
+    static const char lead[] = "([{<\"'`*", trail[] = ".,;:!?)]}>\"'`*";
+    size_t i = 0, e = n;
+    for (size_t p = 0; p + 7 <= n; p++) {
+        size_t sl = p + 8 <= n && strncmp(s + p, "https://", 8) == 0 ? 8 : strncmp(s + p, "http://", 7) == 0 ? 7 : 0;
+        if (sl && (p == 0 || !isalnum((unsigned char)s[p - 1]))) {
+            size_t open = 0, close = 0;
+            for (size_t k = p; k < e; k++) {
+                open += s[k] == '(';
+                close += s[k] == ')';
+            }
+            while (e > p && strchr(trail, s[e - 1])) {
+                if (s[e - 1] == ')' && open >= close) {
+                    break; /* a balanced parenthesis is part of the URL */
+                }
+                close -= s[e - 1] == ')';
+                e--;
+            }
+            if (e <= p + sl) {
+                return NULL;
+            }
+            *a = p, *b = e;
+            return tui_link_url(s + p, e - p);
+        }
+    }
+    while (i < e && strchr(lead, s[i])) {
+        i++;
+    }
+    while (e > i && strchr(trail, s[e - 1])) {
+        e--;
+    }
+    if (e - i < 2 || e - i > 1024 || s[i] == '-') {
+        return NULL;
+    }
+    {
+        int alnum = 0, sep = 0;
+        struct stat st;
+        char *path, *url;
+        for (size_t k = i; k < e; k++) {
+            unsigned char c = (unsigned char)s[k];
+            if (!(isalnum(c) || c >= 0x80 || strchr("._~/+@%=,:#-", c))) {
+                return NULL;
+            }
+            alnum |= isalnum(c) != 0;
+            sep |= c == '/' || c == '.';
+        }
+        if (!alnum || !sep || url_scheme(s + i, e - i) || !(path = link_path(s + i, e - i))) {
+            return NULL;
+        }
+        url = stat(path, &st) == 0 && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) ? tui_link_url(s + i, e - i) : NULL;
+        free(path);
+        *a = i, *b = e;
+        return url;
+    }
+}
+
+char *tui_linkify(const char *s, size_t n, size_t *outn) {
+    md_sb o = {0};
+    size_t i = 0, done = 0;
+    int in_link = 0, changed = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == 0x1b) {
+            size_t e = i + 1;
+            if (e < n && s[e] == ']') {
+                while (e < n && s[e] != '\a' && !(s[e] == 0x1b && e + 1 < n && s[e + 1] == '\\')) {
+                    e++;
+                }
+                if (i + 4 < n && memcmp(s + i + 1, "]8;", 3) == 0) {
+                    const char *semi = memchr(s + i + 4, ';', e - (i + 4));
+                    in_link = semi && (size_t)(semi - s) + 1 < e;
+                }
+                e += e < n ? (s[e] == '\a' ? 1 : 2) : 0;
+            } else if (e < n && s[e] == '[') {
+                while (++e < n && !((unsigned char)s[e] >= 0x40 && (unsigned char)s[e] <= 0x7e)) {
+                }
+                e += e < n;
+            } else {
+                e += e < n;
+            }
+            i = e > n ? n : e;
+            continue;
+        }
+        if (c <= 0x20 || c == 0x7f) {
+            i++;
+            continue;
+        }
+        {
+            size_t j = i, a, b;
+            char *url;
+            while (j < n && (unsigned char)s[j] > 0x20 && s[j] != 0x7f && s[j] != 0x1b) {
+                j++;
+            }
+            if (!in_link && (url = token_link(s + i, j - i, &a, &b))) {
+                char *open = tui_link_open(url, strlen(url));
+                md_sb_add(&o, s + done, i + a - done);
+                if (open) {
+                    sb_puts(&o, open);
+                }
+                md_sb_add(&o, s + i + a, b - a);
+                if (open) {
+                    sb_puts(&o, ESC "]8;;" ESC "\\");
+                }
+                done = i + b;
+                changed |= open != NULL;
+                free(open);
+                free(url);
+            }
+            i = j;
+        }
+    }
+    if (!changed || o.err) {
+        free(o.p);
+        return NULL;
+    }
+    md_sb_add(&o, s + done, n - done);
+    *outn = o.n;
+    (void)sb_putc(&o, '\0');
+    if (o.err) {
+        free(o.p);
+        return NULL;
+    }
+    return o.p;
 }

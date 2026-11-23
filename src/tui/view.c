@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "view.h"
+#include "markdown.h"
 
 #include "theme.h"
 
@@ -211,10 +212,15 @@ static int add_wrapped(tui_lines *out, const char *style, const char *s, size_t 
     tui_lines w = {NULL, 0, 0};
     size_t ind = strlen(indent), rc = 0;
     str t = {NULL, 0, 0};
+    char *linked = NULL;
+    size_t ln = 0;
     if (len == 0) {
         s = "";
+    } else if (tui_links_on() && (linked = tui_linkify(s, len, &ln))) {
+        s = linked, len = ln;
     }
     rc |= (size_t)(tui_wrap(s, len, cols > ind + 1 ? cols - ind : 1, &w) != 0);
+    free(linked);
     for (size_t i = 0; i < w.n; i++) {
         t.len = 0;
         rc |= (size_t)(str_add(&t, indent, ind) || str_add(&t, style, strlen(style)) ||
@@ -285,9 +291,15 @@ int tui_tool_lines(const tui_tool *t, int expanded, size_t cols, tui_lines *out)
     }
     {
         str styled = {NULL, 0, 0};
+        size_t ln = 0;
+        char *linked = NULL;
         (void)(str_add(&styled, BOLD, strlen(BOLD)) || str_add(&styled, color, strlen(color)) ||
                str_add(&styled, h.buf, h.len) || str_add(&styled, RESET, strlen(RESET)));
-        rc |= !styled.buf || tui_wrap(styled.buf, styled.len, cols ? cols : 1, &head) != 0;
+        if (styled.buf && tui_links_on()) {
+            linked = tui_linkify(styled.buf, styled.len, &ln);
+        }
+        rc |= !styled.buf || tui_wrap(linked ? linked : styled.buf, linked ? ln : styled.len, cols ? cols : 1, &head) != 0;
+        free(linked);
         free(styled.buf);
     }
     free(h.buf);

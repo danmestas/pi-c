@@ -868,6 +868,17 @@ int tui_render_mouse(tui_render *r, int what, int x, int y)
     return 1;
 }
 
+char *tui_render_link_at(tui_render *r, int x, int y)
+{
+    size_t row = y > 0 ? (size_t)y : 0, i;
+    if (!r->full || row >= r->vh)
+        return NULL;
+    if (!r->sc.follow && r->sc.top < tui_scroll_max(&r->sc) && row + 1 == r->sc.height)
+        return NULL; /* the jump-to-latest label */
+    i = r->sc.top + row;
+    return i < r->sc.content ? tui_line_link_at(content_at(r, i), x > 0 ? (size_t)x : 0) : NULL;
+}
+
 char *tui_render_selection(tui_render *r)
 {
     return r->sel.on ? tui_selection_text(&r->sel, content_at, r) : NULL;
