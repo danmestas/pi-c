@@ -8,7 +8,7 @@
 
 #include "events.h"
 #include "image.h"
-#include "models.h"
+#include "model.h"
 #include "sqlite3.h"
 
 #define PIC_SCHEMA_VERSION "18"
@@ -169,7 +169,7 @@ typedef struct pic_provider {
     long context_window; /* tokens; 0 means never compact automatically */
     long cache_seconds;  /* how long the prompt cache outlives a request (cacheRetention); 0: none */
     char model[160]; /* "provider/model", for clients (events); "" when unknown */
-    char thinking[16]; /* the thinking level in effect (models.h names); "" when none applies */
+    char thinking[16]; /* the thinking level in effect (model.h names); "" when none applies */
 } pic_provider;
 
 /* How long, in seconds, a prompt cache written for MODEL (NULL: any model,
@@ -180,7 +180,7 @@ typedef struct pic_provider {
 long pic_cache_seconds(const pic_model *model);
 /* Scripted provider: turn N of a submission is line N+1 of the script. */
 int pic_provider_script(pic_provider *p, const char *script);
-/* A provider for a resolved model (models.h), made by the adapter registered
+/* A provider for a resolved model (model.h), made by the adapter registered
  * for its API (provider_http.h); url, when not NULL, replaces the model's
  * endpoint (tests). thinking is the
  * requested level (NULL or "": Pi's default, medium), clamped to what the

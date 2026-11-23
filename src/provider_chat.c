@@ -78,7 +78,7 @@ static char *pch_build_messages(pic_store *s, const pch_state *st, int64_t submi
     }
     sqlite3_bind_int64(q, 1, submission);
     sqlite3_bind_text(q, 2, st->model.provider, -1, SQLITE_STATIC);
-    sqlite3_bind_text(q, 3, pic_api_name(st->model.api), -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, st->model.api, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 4, st->model.id, -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 5, c->requires_reasoning_content);
     sqlite3_bind_int(q, 6, st->model.image_input);
@@ -174,7 +174,7 @@ static char *pch_build_body(pic_store *s, const pch_state *st, const char *level
                         const char *session) {
     const pic_compat *c = &st->model.compat;
     pic_cache retention = pic_cache_retention();
-    const char *cc = c->anthropic_cache_control && retention != PIC_CACHE_NONE
+    const char *cc = c->cache_control && retention != PIC_CACHE_NONE
                          ? pic_anthropic_cache_control(retention == PIC_CACHE_LONG && c->supports_long_cache)
                          : NULL;
     /* Pi's prompt_cache_key: OpenAI itself, or any server that takes long retention when it is asked for. */
@@ -330,7 +330,7 @@ static int chat_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t
     out->usage = d.dec.usage ? pic_strdup(d.dec.usage) : NULL;
     out->request_id = request_id[0] ? pic_strdup(request_id) : NULL;
     out->provider = pic_strdup(st->model.provider);
-    out->api = pic_strdup(pic_api_name(st->model.api));
+    out->api = pic_strdup(st->model.api);
     out->model = pic_strdup(st->model.id);
     pch_dec_end(&d);
     if (!out->native || !out->neutral || !out->stop_reason || !out->provider || !out->api || !out->model) {
@@ -418,7 +418,7 @@ static int chat_open(pic_provider *p, const pic_model *m, const char *url, const
 /* Long retention: Anthropic's hour where the model takes cache_control (OpenRouter's anthropic/...),
  * else OpenAI's prompt_cache_retention of 24 hours. */
 static long chat_cache_long(const pic_model *m) {
-    return m->compat.anthropic_cache_control ? 3600 : 86400;
+    return m->compat.cache_control ? 3600 : 86400;
 }
 
 /* "call|item" ids (from the responses API) become call_item, and one over 40
@@ -519,6 +519,6 @@ static void chat_probe_read(const pic_model *m, const char *body, pic_key_health
 static const pic_provider_probe chat_probe = {chat_probe_request, chat_probe_read};
 
 const pic_provider_adapter pic_chat_adapter = {
-    PIC_API_CHAT, "openai-completions", chat_open, chat_cache_long, chat_norm_id,
+    "openai-completions", chat_open, chat_cache_long, chat_norm_id,
     chat_shapes,  sizeof chat_shapes / sizeof chat_shapes[0], &chat_probe,
 };

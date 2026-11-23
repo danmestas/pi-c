@@ -17,7 +17,6 @@
 #include "hooks.h"
 #include "inbox.h"
 #include "libfossil.h"
-#include "models.h"
 #include "net.h"
 #include "pic.h"
 #include "procs.h"

@@ -408,6 +408,45 @@ finish
 [ "$rc" = 0 ] || fail "registry: exit $rc: $(cat "$T/err$n")"
 printf 'PASS: component commands answer while a request runs; an unknown command errors as before\n'
 
+# The commands the terminal interface asks (keel's client seam): any RPC client can ask them too.
+mkdir -p "$WS/sub/deep"
+printf 'x\n' > "$WS/sub/deep/f.txt"
+printf 'x\n' > "$WS/skip.log"
+printf '*.log\n' > "$WS/.gitignore"
+printf 'Be brief.\n' > "$WS/AGENTS.md"
+start
+r=$(send '{"id":"s1","type":"set_setting","key":"hideThinking","value":"true"}'; resp s1)
+[ "$(get "$r" '$.success')" = 1 ] || fail "client: set_setting: $r"
+r=$(send '{"id":"s2","type":"get_setting","key":"hideThinking"}'; resp s2)
+[ "$(get "$r" '$.data.value')" = true ] || fail "client: get_setting: $r"
+r=$(send '{"id":"s3","type":"get_setting","key":"neverSet"}'; resp s3)
+[ "$r" = '{"id":"s3","type":"response","command":"get_setting","success":true,"data":{"value":null}}' ] || fail "client: unset: $r"
+r=$(send '{"id":"s4","type":"set_setting","key":"compaction","path":"$.enabled","json":"false"}'; resp s4)
+r=$(send '{"id":"s5","type":"get_compaction_settings"}'; resp s5)
+[ "$(get "$r" '$.data.compaction.enabled')" = 0 ] || fail "client: get_compaction_settings: $r"
+r=$(send '{"id":"s6","type":"set_scoped_models","patterns":["fake/*"]}'; resp s6)
+r=$(send '{"id":"s7","type":"get_scoped_models"}'; resp s7)
+[ "$(get "$r" '$.data.patterns')" = '["fake/*"]' ] || fail "client: scoped models: $r"
+r=$(send '{"id":"h1","type":"get_help","topic":"rpc"}'; resp h1)
+case "$(get "$r" '$.data.text')" in "# "*) ;; *) fail "client: get_help text: $r" ;; esac
+r=$(send '{"id":"h2","type":"get_help","topic":"nope"}'; resp h2)
+[ "$(get "$r" '$.data.text')" = "" ] && printf '%s' "$r" | grep -q '"topics":\["' || fail "client: get_help unknown: $r"
+r=$(send '{"id":"f1","type":"list_files"}'; resp f1)
+printf '%s' "$r" | grep -qF '["sub/deep/f.txt",false,3]' || fail "client: list_files: $r"
+printf '%s' "$r" | grep -q 'skip.log' && fail "client: list_files kept an ignored file: $r"
+r=$(send '{"id":"c1","type":"get_context_files"}'; resp c1)
+printf '%s' "$r" | grep -q 'AGENTS.md' || fail "client: get_context_files: $r"
+r=$(send '{"id":"p1","type":"get_providers"}'; resp p1)
+printf '%s' "$r" | grep -q '"providers":\[".*"fake"' || fail "client: get_providers: $r"
+r=$(send '{"id":"t1","type":"get_trust","path":"/nowhere/at/all"}'; resp t1)
+[ "$(get "$r" '$.data.trusted')" = -1 ] || fail "client: get_trust: $r"
+r=$(send '{"id":"g1","type":"get_setting"}'; resp g1)
+[ "$(get "$r" '$.success')" = 0 ] || fail "client: get_setting without a key: $r"
+finish
+rm -f "$WS/AGENTS.md" "$WS/.gitignore" "$WS/skip.log"
+rm -rf "$WS/sub"
+printf 'PASS: the client commands: settings, compaction settings, scope, help, files, context, providers, trust\n'
+
 # A crash mid-prompt: the journal recovers as any pic run's; a new RPC
 # process continues the conversation once the request is finished.
 serve "sse:$S/bash_hold.sse" "sse:$S/text.sse"

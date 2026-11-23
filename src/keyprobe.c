@@ -241,7 +241,7 @@ static int kp_provider(void *ctx, const char *provider) {
     }
     (void)snprintf(name, sizeof name, "%s/x", provider);
     if (pic_model_resolve(name, &m, err, sizeof err) != 0 || strcmp(m.provider, provider) != 0 ||
-        !(a = pic_provider_adapter_for(m.api)) || !a->probe || !a->probe->request) {
+        !(a = pic_provider_adapter_named(m.api)) || !a->probe || !a->probe->request) {
         return 0;
     }
     g->model = &m;
