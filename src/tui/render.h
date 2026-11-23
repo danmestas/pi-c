@@ -80,6 +80,11 @@ int tui_render_scroll(tui_render *r, long lines);
 int tui_render_page(tui_render *r, int dir);
 int tui_render_edge(tui_render *r, int end);
 
+/* Whether the view is scrolled up (the "Jump to latest message" label shows), and whether row y (0-based) is
+ * the label's row. */
+int tui_render_scrolled(const tui_render *r);
+int tui_render_jump_hit(const tui_render *r, int y);
+
 /* A mouse button at column x, row y (0-based; TUI_MOUSE_PRESS, _DRAG or
  * _RELEASE, the left button) selects transcript text: a press in the
  * viewport anchors a selection (elsewhere clears it), a drag extends it, a

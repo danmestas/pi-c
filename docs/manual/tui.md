@@ -31,6 +31,10 @@ inline in the scrollback instead. The `fullscreen*` settings choose what fullscr
 exit, the scrollbar, copy on select and the mouse wheel's step; see
 [settings](../reference/settings.md).
 
+After you scroll up, a "Jump to latest message" label shows on the last row of the transcript.
+Click it, press the key it names (Ctrl+Shift+Down on a Mac, which has no End key), or type or press
+Enter, and the view follows the latest message again.
+
 ## When a reply is ready
 
 When a reply finishes (or a request fails) and pic is waiting for you, it rings the terminal's bell

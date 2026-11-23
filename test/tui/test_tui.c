@@ -3281,6 +3281,19 @@ static void test_keymap(void)
     check_str("shift+down pages down", resolved(m, TUI_MOD_SHIFT, "down", TUI_KEY_DOWN), "PAGEDOWN");
     check_str("shift+pageDown jumps to the end", resolved(m, TUI_MOD_SHIFT, "pageDown", TUI_KEY_PAGEDOWN), "CTRL_END");
     check_str("shift+pageUp jumps to the top", resolved(m, TUI_MOD_SHIFT, "pageUp", TUI_KEY_PAGEUP), "CTRL_HOME");
+    check_str("ctrl+shift+down jumps to the end (no End key needed)", resolved(m, TUI_MOD_CTRL | TUI_MOD_SHIFT, "down", TUI_KEY_DOWN), "CTRL_END");
+    check_str("ctrl+shift+up jumps to the top", resolved(m, TUI_MOD_CTRL | TUI_MOD_SHIFT, "up", TUI_KEY_UP), "CTRL_HOME");
+    {
+        char h[120];
+        tui_keymap_hint("ctrl+end, shift+pageDown, ctrl+shift+down", 1, h, sizeof h);
+        check_str("mac hint: the first key a Mac keyboard sends", h, "ctrl+shift+down");
+        tui_keymap_hint("ctrl+end, shift+pageDown, ctrl+shift+down", 0, h, sizeof h);
+        check_str("other hint: every key, in order", h, "ctrl+end, shift+pageDown, ctrl+shift+down");
+        tui_keymap_hint("ctrl+end, shift+pageDown", 1, h, sizeof h);
+        check_str("mac hint with only End keys bound: the list", h, "ctrl+end, shift+pageDown");
+        tui_keymap_hint("", 1, h, sizeof h);
+        check_str("mac hint with nothing bound", h, "");
+    }
     check_str("ctrl+q queues a follow-up (Alt+Enter needs Option as Meta)", resolved(m, TUI_MOD_CTRL, "q", TUI_KEY_OTHER), "ALT_ENTER");
     check_str("alt+enter still does", resolved(m, TUI_MOD_ALT, "enter", TUI_KEY_ALT_ENTER), "ALT_ENTER");
     check_str("alt+p opens the model picker", resolved(m, TUI_MOD_ALT, "p", TUI_KEY_OTHER), "CTRL_L");

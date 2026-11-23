@@ -3299,6 +3299,16 @@ static void key_label(const char *action, const tui_keymap *km, char *out, size_
     }
 }
 
+/* Whether the keyboard is likely a Mac's: no End or PageDown keys except behind Fn. */
+static int mac_keyboard(void) {
+#ifdef __APPLE__
+    return 1;
+#else
+    const char *tp = getenv("TERM_PROGRAM");
+    return tp && (strcmp(tp, "iTerm.app") == 0 || strcmp(tp, "Apple_Terminal") == 0);
+#endif
+}
+
 /* (Re)reads ~/.pic/keybindings.json over Pi's defaults. */
 static void keys_load(app *a) {
     char path[1024], *text = NULL, *w = NULL, letters[40];
@@ -3323,7 +3333,9 @@ static void keys_load(app *a) {
     {
         char bottom[120];
         tui_keymap_keys(a->km, (size_t)tui_keymap_find("tui.altScreen.bottom"), bottom, sizeof bottom);
-        tui_render_jump_key(bottom);
+        char hint[120];
+        tui_keymap_hint(bottom, mac_keyboard(), hint, sizeof hint);
+        tui_render_jump_key(hint);
     }
     {
         char prev[32], next[32];
@@ -7185,7 +7197,9 @@ static void sync_title(app *a) {
 /* Fullscreen mouse input: the wheel scrolls the transcript (Alt: five times
  * as far, as Pi's), the left button selects in it. */
 static void app_on_mouse(app *a, const tui_key *k) {
-    if (k->mouse == TUI_MOUSE_WHEEL) {
+    if (k->mouse == TUI_MOUSE_PRESS && k->button == 0 && tui_render_jump_hit(a->r, k->my)) {
+        (void)tui_render_edge(a->r, 1); /* a click on the "Jump to latest message" label */
+    } else if (k->mouse == TUI_MOUSE_WHEEL) {
         int lines = tui_wheel_next(&a->wheel, k->button, (double)now_ms());
         (void)tui_render_scroll(a->r, (long)k->button * lines * (k->alt ? 5 : 1));
     } else if (k->button == 0 && tui_render_mouse(a->r, k->mouse, k->mx, k->my) && a->copy_on_select) {
@@ -7489,6 +7503,9 @@ static void on_key(app *a, tui_key *k) {
     }
     if (menu_key(a, k) || scroll_key(a, k)) {
         return;
+    }
+    if ((k->kind == TUI_KEY_CHAR || k->kind == TUI_KEY_ENTER || k->kind == TUI_KEY_PASTE) && tui_render_scrolled(a->r)) {
+        (void)tui_render_edge(a->r, 1); /* typing while scrolled up follows the end again (Claude Code's send does too) */
     }
     if (a->kp.on && !a->unfinished[0]) { /* its request went another way (dropped, resumed, another conversation) */
         a->kp.on = 0;

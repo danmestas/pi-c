@@ -840,6 +840,16 @@ int tui_render_edge(tui_render *r, int end)
     return moved(r, r->sc.top != top || r->sc.follow != follow);
 }
 
+int tui_render_scrolled(const tui_render *r)
+{
+    return r->full && !r->sc.follow && r->sc.top < tui_scroll_max(&r->sc);
+}
+
+int tui_render_jump_hit(const tui_render *r, int y)
+{
+    return tui_render_scrolled(r) && y >= 0 && (size_t)y + 1 == r->sc.height;
+}
+
 int tui_render_mouse(tui_render *r, int what, int x, int y)
 {
     size_t row = y > 0 ? (size_t)y : 0, col = x > 0 ? (size_t)x : 0;

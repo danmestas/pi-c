@@ -1066,6 +1066,34 @@ EOF2
 grep -aqF "$(printf '\033]52;c;cGljIGZha2UvbQ==')" "$T/scroll.tx" || fail "fullscreen: the selection was not copied"
 printf 'PASS: fullscreen PageUp/PageDown, Ctrl+Home/End and the wheel scroll the transcript; a drag copies\n'
 
+# A Mac keyboard has no End key (Ctrl+Fn+Right is Spaces, Shift+PageDown is the
+# terminal's own scrollback): the hint names Ctrl+Shift+Down, which jumps; so
+# does a click on the hint, and so does typing.
+export TERM_PROGRAM=Apple_Terminal
+drive5 macjump 12 tui -c <<'EOF2'
+expect Hello, "world"
+send \e[5~
+expect Jump to latest message · ctrl+shift+down
+send \e[1;6A
+expect pic fake/m
+send \e[1;6B
+expect Hello, "world"
+send \e[1;6A
+expect pic fake/m
+send \e[<0;40;7M
+send \e[<0;40;7m
+expect Hello, "world"
+send \e[1;6A
+expect pic fake/m
+send x
+expect Hello, "world"
+send \x7f
+send \x04\x04
+expect pic: conversation
+EOF2
+unset TERM_PROGRAM
+printf 'PASS: on a Mac the hint names Ctrl+Shift+Down; it, a click on the hint and typing jump to the latest message\n'
+
 # The transcript scrolls while a reply streams: PageUp during the request
 # holds the view while the dock below keeps drawing; Ctrl+End follows again.
 drive5 stream 12 tui -c <<'EOF2'

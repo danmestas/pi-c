@@ -126,8 +126,8 @@ static const action_def defs[] = {
     {"tui.altScreen.searchNext", {"enter", "ctrl+g"}, "Select the next search match", TUI_KEY_ACTION, TUI_ACT_SEARCH_NEXT},
     {"tui.altScreen.searchPrevious", {"shift+enter", "ctrl+shift+g"}, "Select the previous search match", TUI_KEY_ACTION, TUI_ACT_SEARCH_PREV},
     {"tui.altScreen.searchClose", {"escape"}, "Close transcript search", TUI_KEY_ACTION, TUI_ACT_SEARCH_CLOSE},
-    {"tui.altScreen.top", {"ctrl+home", "shift+pageUp"}, "Scroll viewport to top", TUI_KEY_CTRL_HOME, 0},
-    {"tui.altScreen.bottom", {"ctrl+end", "shift+pageDown"}, "Scroll viewport to bottom", TUI_KEY_CTRL_END, 0},
+    {"tui.altScreen.top", {"ctrl+home", "shift+pageUp", "ctrl+shift+up"}, "Scroll viewport to top", TUI_KEY_CTRL_HOME, 0},
+    {"tui.altScreen.bottom", {"ctrl+end", "shift+pageDown", "ctrl+shift+down"}, "Scroll viewport to bottom", TUI_KEY_CTRL_END, 0},
 };
 #define NDEFS (sizeof defs / sizeof defs[0])
 
@@ -461,6 +461,33 @@ void tui_keymap_keys(const tui_keymap *m, size_t i, char *out, size_t cap)
         out[0] = '\0';
     for (int j = 0; i < NDEFS && j < m->a[i].n && n + 1 < cap; j++)
         n += (size_t)snprintf(out + n, cap - n, "%s%s", j ? ", " : "", m->a[i].k[j].text);
+}
+
+/* A key that needs End, Home, PageUp or PageDown, which a Mac keyboard has only behind Fn. */
+static int needs_nav_key(const char *key)
+{
+    const char *b = strrchr(key, '+');
+    b = b ? b + 1 : key;
+    return strcmp(b, "end") == 0 || strcmp(b, "home") == 0 || strcmp(b, "pageUp") == 0 || strcmp(b, "pageDown") == 0;
+}
+
+void tui_keymap_hint(const char *keys, int mac, char *out, size_t cap)
+{
+    if (!cap)
+        return;
+    snprintf(out, cap, "%s", keys);
+    for (const char *p = keys; mac && *p;) {
+        size_t n = strcspn(p, ",");
+        char one[48];
+        snprintf(one, sizeof one, "%.*s", (int)(n < sizeof one ? n : sizeof one - 1), p);
+        if (!needs_nav_key(one)) {
+            snprintf(out, cap, "%s", one);
+            return;
+        }
+        p += n;
+        while (*p == ',' || *p == ' ')
+            p++;
+    }
 }
 
 void tui_keymap_alt_letters(const tui_keymap *m, char out[40])
