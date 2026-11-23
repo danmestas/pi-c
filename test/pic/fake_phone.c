@@ -16,6 +16,7 @@
  *         cmd KEY JSON       a command, sent again every 2 s and on each new session until it
  *                            has an ack or a response for KEY
  *         expect TEXT        waits up to 30 s for a received message containing TEXT
+ *         seen TEXT          waits up to 30 s for any message so far containing TEXT
  *         expectnot TEXT MS  fails if one containing TEXT arrives within MS
  *         replay             posts the last record again (a replay)
  *         swapsend JSON      seals JSON, then a ping, and posts the ping first (a reordering: the
@@ -708,6 +709,21 @@ static int run(const char *dir) {
             }
             if (!found) {
                 printf("FAIL expect %s\n", arg);
+                return 1;
+            }
+        } else if (strcmp(l, "seen") == 0 && arg) { /* any message so far, in whatever order they came */
+            long long until = mono_ms() + 30000;
+            int found = 0;
+            while (!found && mono_ms() < until) {
+                for (int i = 0; i < ninbox && !found; i++) {
+                    found = strstr(inbox[i], arg) != NULL;
+                }
+                if (!found) {
+                    pump(100);
+                }
+            }
+            if (!found) {
+                printf("FAIL seen %s\n", arg);
                 return 1;
             }
         } else if (strcmp(l, "expectnot") == 0 && arg && strrchr(arg, ' ')) {

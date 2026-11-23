@@ -6,10 +6,12 @@
 # serving it (sessions, ping); then the phone page's own TypeScript protocol module
 # (pic-relay src/protocol, test/pic/remote-interop-phone.ts) as the phone: pair, list, follow,
 # prompt with a scripted model, unpair. Skips (exit 0) without node, the relay checkout or its
-# wrangler. Usage: test/pic/remote-interop.sh
+# wrangler, and with --no-faults. Usage: test/pic/remote-interop.sh [--no-faults]
 # Env: PIC, PHONE, SERVER (required), SQLITE3, PIC_RELAY_DIR (default $HOME/pic-relay),
 # PIC_INTEROP_DEADLINE (seconds the whole run may take, default 420).
 set -eu
+# The release build has no PIC_TEST_PASSPHRASE: remote.sh covers it without a terminal.
+[ "${1:-}" = --no-faults ] && { printf 'SKIP: remote-interop: the release build takes the passphrase only from a terminal\n'; exit 0; }
 RELAY_DIR=${PIC_RELAY_DIR:-$HOME/pic-relay} # before HOME is replaced
 command -v node > /dev/null 2>&1 || { printf 'SKIP: remote-interop: no node\n'; exit 0; }
 [ -d "$RELAY_DIR/src/worker" ] || { printf 'SKIP: remote-interop: no relay checkout at %s\n' "$RELAY_DIR"; exit 0; }
@@ -103,11 +105,14 @@ TOML
 freeport() { node -e 'const s=require("net").createServer().listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})'; }
 PORT=$(freeport)
 IPORT=$(freeport)
-(cd "$W" && exec env HOME="$T/wrhome" XDG_CONFIG_HOME="$T/wrhome" "$RELAY_DIR/node_modules/.bin/wrangler" dev \
-    --config "$W/wrangler.toml" --local --ip 127.0.0.1 --port "$PORT" --inspector-port "$IPORT" \
-    --persist-to "$T/wrstate" --log-level error --var "PIC_INVITE:$INVITE" --var MAILBOX_DAILY_CAP:1000 \
-    < /dev/null > "$T/wrangler.out" 2> "$T/wrangler.err") &
-wpid=$!
+worker() { # wrangler dev on PORT, its state in $T/wrstate (a restart keeps the mailboxes, as storage does)
+    (cd "$W" && exec env HOME="$T/wrhome" XDG_CONFIG_HOME="$T/wrhome" "$RELAY_DIR/node_modules/.bin/wrangler" dev \
+        --config "$W/wrangler.toml" --local --ip 127.0.0.1 --port "$PORT" --inspector-port "$IPORT" \
+        --persist-to "$T/wrstate" --log-level error --var "PIC_INVITE:$INVITE" --var MAILBOX_DAILY_CAP:1000 \
+        < /dev/null >> "$T/wrangler.out" 2>> "$T/wrangler.err") &
+    wpid=$!
+}
+worker
 # The run's own deadline: it ends with this script, or when DEADLINE seconds have passed.
 me=$$
 (
@@ -117,13 +122,16 @@ me=$$
 ) > /dev/null 2>&1 &
 bg $!
 BASE=http://127.0.0.1:$PORT
-i=0
-until [ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/" 2> /dev/null || true)" != 000 ]; do
-    i=$((i + 1))
-    kill -0 "$wpid" 2> /dev/null || fail "wrangler dev exited"
-    [ "$i" -lt 1200 ] || fail "the Worker did not start"
-    sleep 0.05
-done
+worker_up() {
+    i=0
+    until [ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/" 2> /dev/null || true)" != 000 ]; do
+        i=$((i + 1))
+        kill -0 "$wpid" 2> /dev/null || fail "wrangler dev exited"
+        [ "$i" -lt 1200 ] || fail "the Worker did not start"
+        sleep 0.05
+    done
+}
+worker_up
 "$PIC" settings remote.relay "$BASE" > /dev/null
 printf 'relay: the real Worker under wrangler dev at %s\n' "$BASE"
 
@@ -253,3 +261,48 @@ until [ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ]; do
 done
 printf 'PASS: the page module unpairs and pic deletes the device row\n'
 unserve
+
+# ---- (d) the real Worker restarted, and pic remote killed, under a prompt ---------------------
+# The C phone follows the conversation and prompts; the Worker is stopped and started again (its
+# storage kept, its held records lost: a gap) and pic remote is killed and started again. The
+# prompt is one request, and the phone's copy is what a fresh sync gets.
+serve
+SESS=$(printf '%s/%s' "$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT journal FROM picu_workspace")" \
+    "$("$SQLITE3" "$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT journal FROM picu_workspace")" "SELECT id FROM pic_session ORDER BY updated_ms DESC LIMIT 1")")
+cat > "$T/ph1.soak" <<SCRIPT
+send {"type":"sync","session":"$SESS","seq":0}
+expect {"type":"sync","session":"$SESS"
+cmd soak-worker-000001 {"type":"command","session":"$SESS","key":"soak-worker-000001","payload":{"type":"prompt","message":"across a restart"}}
+mark sent
+waitfor go
+seen "key":"soak-worker-000001"
+seen soak-worker-000001","status":"answered"
+sleep 3000
+replica $T/live.rep
+SCRIPT
+rm -f "$T/ph1/sent" "$T/ph1/go"
+FAKE_PHONE_PING_MS=2000 "$PHONE" "$T/ph1" run < "$T/ph1.soak" > "$T/ph1soak.out" 2>&1 &
+PS=$!
+bg $PS
+exists "$T/ph1/sent"
+kill "$wpid"
+i=0
+while kill -0 "$wpid" 2> /dev/null && [ "$i" -lt 100 ]; do i=$((i + 1)); sleep 0.1; done
+kill -9 "$wpid" 2> /dev/null || true
+worker
+worker_up
+kill -9 "$RP"
+gone "$RP"
+serve
+touch "$T/ph1/go"
+gone $PS
+[ "$rc" = 0 ] || fail "worker soak: phone exit $rc"
+J=$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT journal FROM picu_workspace")
+[ "$("$SQLITE3" "$J" "SELECT count(*) || ' ' || group_concat(status) FROM pic_submission WHERE request_key LIKE 'rc:%:soak-worker-000001'")" = "1 answered" ] ||
+    fail "worker soak: $("$SQLITE3" "$J" "SELECT request_key, status FROM pic_submission")"
+printf 'send {"type":"sync","session":"%s","seq":0}\nexpect {"type":"sync","session":"%s"\nsleep 1000\nreplica %s\n' \
+    "$SESS" "$SESS" "$T/fresh.rep" | "$PHONE" "$T/ph1" run > "$T/fresh.out" 2>&1 || fail "worker soak: fresh sync"
+cmp -s "$T/live.rep" "$T/fresh.rep" || fail "worker soak: the copy differs: $(diff "$T/live.rep" "$T/fresh.rep" | head)"
+printf 'PASS: the real Worker restarted and pic remote killed under a prompt: one request, every event in order\n'
+unserve
+

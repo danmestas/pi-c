@@ -132,7 +132,7 @@ remote
         key=$(printf 'soak-prompt-%07d' "$k")
         printf 'cmd %s {"type":"command","session":"%s","key":"%s","payload":{"type":"prompt","message":"soak %d"}}\n' "$key" "$SESS" "$key" "$k"
         printf 'mark sent%d\nwaitfor go%d\n' "$k" "$k"
-        printf 'expect "key":"%s"\nexpect "status":"answered"\n' "$key"
+        printf 'seen "key":"%s"\nseen %s","status":"answered"\n' "$key" "$key"
         k=$((k + 1))
     done
     printf 'sleep 3000\nreplica %s\n' "$T/live.rep"
