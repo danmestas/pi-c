@@ -3,7 +3,8 @@
 # click hands it to the terminal until a key or a focus-in takes it back; the
 # mouse setting off and /mouse (Alt+M) leave it to the terminal with its
 # alternate scroll off, and the terminal's own is put back on leaving; a click
-# on a link opens it with the system's opener (a fake one here, dev builds);
+# on a link opens it with the system's opener (a fake one here, dev builds),
+# and over ssh copies it and hands the next click to the user's terminal;
 # TERM=dumb draws inline; Ctrl+Z and exit put every mode back.
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
@@ -14,7 +15,7 @@ FAULTS=yes # --no-faults (the release build): the link case, which needs the dev
 S=$(cd "$(dirname "$0")/../pic/streams" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-mouse.XXXXXX")
 spid=
-cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; rm -rf -- "$T"; }
+cleanup() { [ -n "$spid" ] && kill $spid 2>/dev/null || :; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/ws" "$T/log" "$T/home"
@@ -158,7 +159,8 @@ EOF
 [ "$(cat "$T/opened")" = https://example.org/x ] || fail "link: opened $(cat "$T/opened")"
 printf 'PASS: a click on a link opens it; a drag over it selects instead\n'
 
-# Over ssh the opener here is the wrong machine's: the click says how the terminal opens it.
+# Over ssh this machine's opener is the wrong computer's: a click on a web link copies it (OSC 52) and releases the
+# mouse, so the next click goes to the user's terminal, which opens the OSC 8 link where the user is.
 rm -f "$T/opened"
 (
     SSH_CONNECTION="10.0.0.1 1 10.0.0.2 22"
@@ -166,10 +168,52 @@ rm -f "$T/opened"
     drive sshlink 12 tui -c <<EOF
 expect Hello, "world"
 wait 200$clicks
-expect over ssh: Shift+
+expect open it on this computer (copied)
+send \e[C
+wait 300
 send \x04\x04
 expect pic: conversation
 EOF
 ) || exit 1
 [ ! -e "$T/opened" ] || fail "ssh link: opened $(cat "$T/opened")"
-printf 'PASS: over ssh a click on a link says Shift+click instead of opening it here\n'
+miss=$(in_order "$T/sshlink.tx" '\e[?1000h' '\e]52;c;aHR0cHM6Ly9leGFtcGxlLm9yZy94' '\e[?1000l' \
+    'open it on this computer' '\e[?1000h') || fail "ssh link: no $miss in order"
+printf 'PASS: over ssh a click on a link copies it and hands the next click to the terminal; a key takes it back\n'
+
+# Over ssh a file link names a path on this (the remote) machine: no release; the path is copied and the click says so.
+mkdir "$T/log2"
+# links.sh's reply without its web link, so every click lands on the file link or on nothing
+sed 's| and https://example.com/a/very/long/path/that/wraps/over/several/lines/of/the/screen/for/sure/yes||' \
+    "$(dirname "$0")/streams/links_reply.sse" > "$T/file_reply.sse"
+grep -q 'example.com' "$T/file_reply.sse" && fail "sshfile: the fixture still has its web link"
+"$SERVER" "$T/port2" "$T/log2" 300 "sse:$T/file_reply.sse" &
+spid="$spid $!"
+i=0
+while [ ! -s "$T/port2" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server 2"; sleep 0.05; done
+sed "s/$(cat "$T/port")/$(cat "$T/port2")/" "$T/models.json" > "$T/models2.json"
+mkdir -p "$T/ws/docs/design"
+printf 'x\n' > "$T/ws/docs/design/flak.md"
+fclicks=
+for r in 1 2 3 4 5 6 7 8 9 10 11; do
+    fclicks="$fclicks
+send \e[<0;10;${r}M
+send \e[<0;10;${r}m"
+done
+(
+    SSH_CONNECTION="10.0.0.1 1 10.0.0.2 22" PIC_MODELS_FILE="$T/models2.json"
+    export SSH_CONNECTION PIC_MODELS_FILE
+    "$DRIVE" "$T/sshfile.tx" 80 12 "$PIC" --db "$T/j2" --workspace "$T/ws" --model fake/m <<EOF ||
+expect pic fake/m
+send links please\r
+expect The end.
+wait 200$fclicks
+expect this file is on the remote machine
+send \x04\x04
+expect pic: conversation
+EOF
+        fail "sshfile: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/sshfile.tx" | grep -v '^\s*$' | tail -8)"
+) || exit 1
+[ "$(count "$T/sshfile.tx" '\e[?1000l')" -eq 1 ] || fail "ssh file link: the mouse was released"
+copied=$(perl -MMIME::Base64 -0777 -ne 'print decode_base64($1), "\n" while /\e\]52;c;([A-Za-z0-9+\/=]*)\a/g' "$T/sshfile.tx")
+printf '%s\n' "$copied" | grep -q '^/.*/ws/docs/design/flak\.md$' || fail "ssh file link: the path was not copied: $copied"
+printf 'PASS: over ssh a click on a file link copies its path and says the file is on the remote machine\n'

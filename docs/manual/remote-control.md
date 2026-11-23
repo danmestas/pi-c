@@ -197,6 +197,10 @@ same way.
 - Send a prompt. When the conversation is idle this starts a request, in a process of its own, so
   it keeps running if `pic remote` stops. Steer a running request, queue a follow-up, and stop it
   with abort: these are delivered once, by whoever runs the conversation.
+- Send photos with a message: the attach button offers the photo library and the camera, and on a
+  computer's browser you can paste or drop them. The page shrinks each one to the size models work
+  at before it is sent, up to eight a message. Images in the conversation, from the phone or pasted
+  at the terminal, show as thumbnails; tap one to see it whole.
 - Ask for the conversation's state and messages.
 - Watch the reply as it is written, a few times a second; once it is complete the saved reply takes
   its place.
@@ -207,7 +211,8 @@ typed here would not have: it can run shell commands. Pair only a phone you woul
 keyboard to, and unpair it if it is lost. Hooks run as they do locally and see where a prompt came
 from. A phone cannot sign in or out of a provider, change settings, or pair or unpair devices.
 
-Images and other commands are not carried yet; they come later.
+Other commands are not carried yet; they come later. A `pic remote` from before images were
+carried does not say it takes them, and the page then offers no attach button.
 
 ### Notifications
 

@@ -6,7 +6,8 @@
 # was not reading when paired was posted. Sessions: an unknown key, the wrong channel, a replayed
 # and a reordered record, reconnecting and catching up from a cursor, a steer, an idle prompt, an
 # abort, unpairing at the terminal and from the phone, pic remote killed at any moment, and two
-# phones at once. The reply as it streams, and notifications to a test push service.
+# phones at once. The reply as it streams, images from the phone, and notifications to a test push
+# service.
 # Usage: test/pic/remote.sh [--no-faults]
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
@@ -585,6 +586,116 @@ rseq=$(printf '%s' "$reply" | sed 's/.*"seq":\([0-9]*\),"key".*/\1/')
 [ "$(lq "SELECT count(*) FROM l WHERE json_extract(v, '\$.seq') >= $rseq")" = 0 ] || fail "live: a value not behind the reply ($rseq)"
 ls "$(dirname "$DB")/$(basename "$DB").pic-leases/"*.live > /dev/null 2>&1 && fail "live: the file outlived the reply"
 printf 'PASS: the reply streams to the phone as live values: rev rising, the last 8 KiB, gone when it is committed\n'
+kill "$spid" 2> /dev/null
+
+# Images from the phone: pic says it takes them; a prompt with an image is admitted with it (the
+# model gets it, the journal keeps it as a pasted one); the phone's events carry each image without
+# its bytes, which it asks for by entry and index; a steer carries its image through the inbox; an
+# image over several records arrives whole, and pic acknowledges what it read, so the relay is not
+# left holding it; a new conversation starts with one; and what is not an image is refused.
+spid=
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse"
+sed 's/{"id":"m"}/{"id":"m","input":["text","image"]}/' "$PIC_MODELS_FILE" > "$T/models-see.json"
+export PIC_MODELS_FILE="$T/models-see.json"
+pic ask 'image first' > /dev/null 2> "$T/aski.err" || fail "ask: $(cat "$T/aski.err")"
+SIDI=$(q "SELECT id FROM pic_session")
+SESSI="$DB/$SIDI"
+kill "$RP"
+gone "$RP"
+remote
+PNG_B64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='
+GIF_B64='R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "features":["images"]
+send {"type":"sync","session":"$SESSI","seq":-1}
+expect "running":false
+cmd k-img-bad-00000001 {"type":"command","session":"$SESSI","key":"k-img-bad-00000001","payload":{"type":"prompt","message":"not one","images":[{"type":"image","data":"aGVsbG8=","mimeType":"image/png"}]}}
+expect {"type":"error","key":"k-img-bad-00000001","payload":{"code":"bad_command"
+cmd k-img-0000000000001 {"type":"command","session":"$SESSI","key":"k-img-0000000000001","payload":{"type":"prompt","message":"look at this","images":[{"type":"image","data":"$PNG_B64","mimeType":"image/png"}]}}
+expect {"type":"text","text":"look at this"},{"type":"image","mimeType":"image/png","index":0,"bytes":70}]
+expect "command":"prompt","success":true
+expect "status":"answered"
+sleep 300
+EOS
+done_ok $PR "image prompt"
+grep -qF "$PNG_B64" "$LOG/2.req" || fail "image prompt: the model did not get the image"
+ISEQ=$(q "SELECT seq FROM pic_entry WHERE kind = 'user' AND body = 'look at this'")
+[ -n "$ISEQ" ] || fail "image prompt: no entry"
+[ "$(q "SELECT count(*) FROM pic_attachment a JOIN pic_image i ON i.hash = a.image WHERE a.entry_seq = $ISEQ AND i.mime = 'image/png' AND i.width = 1")" = 1 ] ||
+    fail "image prompt: attachments: $(q 'SELECT entry_seq, queued_id, ordinal FROM pic_attachment')"
+[ "$(q "SELECT count(*) FROM pic_submission WHERE request_key LIKE 'rc:%:k-img-bad-00000001'")" = 0 ] || fail "bad image: admitted"
+grep '^<- ' "$T/ph1.run" | grep -qF "$PNG_B64" && fail "image prompt: an event carried the image's bytes"
+script "$T/ph1" <<EOS
+send {"type":"image","session":"$SESSI","seq":$ISEQ,"payload":{"index":0}}
+expect {"type":"image","session":"$SESSI","seq":$ISEQ,"payload":{"index":0,"mimeType":"image/png","data":"$PNG_B64"}}
+send {"type":"image","session":"$SESSI","seq":$ISEQ,"payload":{"index":3}}
+expect "payload":{"index":3,"error":"no_image"}
+send {"type":"image","session":"$SESSI","seq":1,"payload":{"index":0}}
+expect "payload":{"index":0,"error":"no_image"}
+EOS
+done_ok $PR "image fetch"
+"$PIC" --db "$DB" attach --session "$SIDI" --no-follow > "$T/attachi.out" 2> "$T/attachi.err" || fail "attach: $(cat "$T/attachi.err")"
+grep -qF '{"type":"text","text":"look at this"},{"type":"image","data":"'"$PNG_B64"'","mimeType":"image/png"}]' "$T/attachi.out" ||
+    fail "attach: the image is not in the user message: $(grep -F 'look at this' "$T/attachi.out" | head -c 400)"
+printf 'PASS: a prompt from the phone with an image: the model gets it, the journal keeps it; events name it, the phone asks for its bytes; not an image is refused\n'
+
+rm -f "$WS/started" "$WS/release"
+pic ask --session "$SIDI" 'hold on' > "$T/holdi.out" 2> "$T/holdi.err" &
+HP=$!
+bg $HP
+i=0
+until [ -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "hold: did not start: $(cat "$T/holdi.err")"; sleep 0.05; done
+script "$T/ph1" <<EOS
+send {"type":"sync","session":"$SESSI","seq":-1}
+expect "running":true
+cmd k-img-steer-000001 {"type":"command","session":"$SESSI","key":"k-img-steer-000001","payload":{"type":"prompt","message":"and this","streamingBehavior":"steer","images":[{"type":"image","data":"$GIF_B64","mimeType":"image/gif"}]}}
+expect {"type":"ack","key":"k-img-steer-000001"
+mark go-release
+expect "status":"answered"
+EOS
+i=0
+until [ -e "$T/ph1/go-release" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "image steer: no ack: $(cat "$T/ph1.run")"; sleep 0.05; done
+touch "$WS/release"
+done_ok $PR "image steer"
+gone $HP
+grep -qF "$GIF_B64" "$LOG/4.req" || fail "image steer: the model did not get the image"
+[ "$(q "SELECT count(*) FROM pic_attachment a JOIN pic_entry e ON e.seq = a.entry_seq WHERE e.body = 'and this'")" = 1 ] ||
+    fail "image steer: attachments: $(q 'SELECT entry_seq, queued_id, ordinal FROM pic_attachment')"
+printf 'PASS: a steer from the phone with an image reaches the running request with it\n'
+
+# Over 300 KB: about thirty records, posted while pic reads; it acknowledges them as it goes.
+B64CMD=$(command -v base64)
+{ printf '%s' "$PNG_B64" | "$B64CMD" -d 2> /dev/null || printf '%s' "$PNG_B64" | "$B64CMD" -D; } > "$T/dot.png"
+{ cat "$T/dot.png"; head -c 320000 /dev/zero | tr '\0' 'x'; } > "$T/big.png"
+printf '{"type":"command","session":"%s","key":"k-img-big-00000001","payload":{"type":"prompt","message":"big one","images":[{"type":"image","data":"%s","mimeType":"image/png"}]}}\n' \
+    "$SESSI" "$("$B64CMD" < "$T/big.png" | tr -d '\n')" > "$T/big.json"
+script "$T/ph1" <<EOS
+cmdfile k-img-big-00000001 $T/big.json
+expect "key":"k-img-big-00000001","session":"$SESSI","payload":{"type":"response","command":"prompt","success":true
+EOS
+done_ok $PR "big image"
+until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-img-big-00000001'" answered
+[ "$(q "SELECT i.sz FROM pic_attachment a JOIN pic_image i ON i.hash = a.image JOIN pic_entry e ON e.seq = a.entry_seq WHERE e.body = 'big one'")" = "$(wc -c < "$T/big.png" | tr -d ' ')" ] ||
+    fail "big image: stored: $(q 'SELECT a.entry_seq, i.sz FROM pic_attachment a JOIN pic_image i ON i.hash = a.image')"
+i=0
+until state | grep -qF ' up 0"'; do
+    i=$((i + 1))
+    [ "$i" -lt 200 ] || fail "big image: the relay still holds what pic read: $(state)"
+    sleep 0.05
+done
+printf 'PASS: an image over many records arrives whole, and pic acknowledges what it read\n'
+
+W3=$DB
+script "$T/ph1" <<EOS
+cmd k-img-new-00000001 {"type":"command","session":"+$W3","key":"k-img-new-00000001","payload":{"type":"prompt","message":"","images":[{"type":"image","data":"$PNG_B64","mimeType":"image/png"}]}}
+expect "key":"k-img-new-00000001","session":"$W3/
+EOS
+done_ok $PR "image new conversation"
+grep -F '"key":"k-img-new-00000001"' "$T/ph1.run" | grep -qF '"command":"prompt","success":true' || fail "image new conversation: $(cat "$T/ph1.run")"
+[ "$(q "SELECT count(*) FROM pic_attachment a JOIN pic_entry e ON e.seq = a.entry_seq JOIN pic_submission u ON u.id = e.submission_id
+    WHERE u.request_key LIKE 'rc:%:k-img-new-00000001'")" = 1 ] || fail "image new conversation: attachments"
+printf 'PASS: a new conversation from the phone starts with an image and no text\n'
 kill "$spid" 2> /dev/null
 
 # Notifications: a phone's subscription, sealed in its row, gets one line when a request ends (the

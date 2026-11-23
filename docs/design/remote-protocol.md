@@ -6,11 +6,12 @@ and `pic send`, in [grapevine](grapevine.md) and [the inbox](../dev/inbox.md)) o
 that sees only ciphertext (this note). Done: ssh; pairing, `pic remote` and the phone page at
 `remote.zeitforge.app` (`pic-relay`); the reply streamed as it is written; Web Push when a request
 ends; `/rc` in one step with a short link and QR code per conversation; the interface following a
-phone's request; a login agent (`pic remote install`) so `pic remote` comes back after a restart.
+phone's request; a login agent (`pic remote install`) so `pic remote` comes back after a restart;
+images in a prompt from the phone, and in the conversation on it.
 The invariants are in [the relay side](../dev/remote.md), the user's view in
 [remote control](../manual/remote-control.md). Deferred: durable questions (an approval answered
-from the phone), and with them a "needs input" notification, which waits for that work; images
-and other commands from the phone; opening the relay beyond invitations (open question 1).
+from the phone), and with them a "needs input" notification, which waits for that work; other
+commands from the phone; opening the relay beyond invitations (open question 1).
 
 Tier: bundled (`pic remote`, pairing in `/rc`, push; seams: the inbox and the read view), external
 (the relay and the phone page, repository `pic-relay`). Clock: pi, os. Record: a `pic_inbox` row or
@@ -366,6 +367,12 @@ streaming and roughly how long it is.
   stream reopens and when pic's `peer` comes back, so a lost record shows as a gap in the `pong`'s
   counter at once. A page that was hidden for more than 30 seconds, or that sees a reset, or no
   `pong` for 150 seconds, starts a new session.
+- **Acknowledging.** A reader names the last event id it read in `Pic-Ack` (section 6) on its
+  next request, and the relay forgets what it names. A lane holds 1 MiB at most, so a reader that
+  has read 256 KiB or 128 records it has not named yet names them at once, with a request of its
+  own: pic with `GET /v1/m/M/c`, the phone with a `POST` of no records. pic also does so for
+  anything it read 5 seconds ago and has not named. Without this a message over 1 MiB waits on
+  the relay's 60 seconds.
 - **After any gap or new session,** the phone sends `sync` with its cursor (section 4) and
   repeats the commands it has no answer for. That is the whole of resumption: the journal's `seq`
   for what flows down, idempotency keys for what flows up.
@@ -397,13 +404,14 @@ receiver does not know are ignored; a `type` it does not know is answered with
 | `command` | `session`, `key`, `payload` | a Pi RPC command |
 | `presence` | `payload` | `{"visible":true}` or `false` |
 | `push` | `payload` | `{"subscription":{...},"notify":"all"\|"remote"}` or `{"subscription":null}` (section 5) |
+| `image` | `session`, `seq`, `payload` | `{"index":I}`: the bytes of image `I` of the person's message at entry `seq` (below) |
 | `ping`, `unpair`, `pair_ready` | | |
 
 ### Down: pic to phone
 
 | `type` | Members | Meaning |
 |---|---|---|
-| `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","running","seq"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}` |
+| `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","running","seq"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}],"features":["images"]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}` |
 | `event` | `session`, `seq`, `key`, `origin`, `payload` | a Pi event rebuilt from committed rows |
 | `sync` | `session`, `seq`, `key`, `payload` | a mark: the phone has everything through `seq`; `{"running":BOOL}` |
 | `fetch` | `session`, `seq`, `payload` | the end of a `fetch`: `{"done":true}` |
@@ -411,6 +419,7 @@ receiver does not know are ignored; a `type` it does not know is answered with
 | `ack` | `key`, `session` for `+W`, `payload` | the command is committed: `{"state":"pending"}` |
 | `response` | `key`, `session` for `+W`, `payload` | the Pi RPC response line |
 | `error` | `key` if it answers a command, `payload` | `{"code","message"}` |
+| `image` | `session`, `seq`, `payload` | `{"index","mimeType","data"}`, or `{"index","error"}`: `no_image`, `removed` (pruned), `too_large` |
 | `pong`, `paired`, `unpaired`, `bye` | | |
 
 ### Following and catching up
@@ -468,6 +477,31 @@ new session starts (a restarted `pic remote` counts `rev` from the start again).
 value after the committed events, as one item, with a leading ellipsis when `offset` is not 0;
 the committed message that follows replaces it, so the text is never shown twice.
 
+### Images
+
+`features` in `sessions` lists what pic carries beyond this note's first version; `images` means
+the rest of this section. A pic without it answers a prompt with images `not_available`, and the
+page offers no images.
+
+- **Up.** A `prompt` carries Pi's `images`, `[{"type":"image","data":BASE64,"mimeType":T}]`,
+  with or without text. The page shrinks each image before it is sealed: the long side to 1568
+  pixels, JPEG unless it was already a small PNG, JPEG, GIF or WebP; at most 8 a message, and
+  3.5 MiB of base64 in all, so the command stays under the 4 MiB message. pic checks them as it
+  checks a pasted image (what the bytes are, 8000 pixels a side, the 4.5 MB limit) and answers
+  `bad_command` naming the image; a prompt it admits keeps them as the terminal keeps pasted
+  ones, and a steer or follow-up takes them through the inbox.
+- **Retries.** A command is repeated every 5 seconds once for each 256 KiB it holds (a minute at
+  most), and not while its records are still queued to go. A gap inside it discards it whole;
+  the repeat sends it whole again, under its key, and a key pic knows is not admitted twice.
+- **Down.** An event with a person's message names its images and carries none of their bytes:
+  each image part is `{"type":"image","mimeType","index","bytes"}`, `index` its place among the
+  message's images. The phone asks for an image with `image` when it shows it, one at a time,
+  again on a new session or after 20 seconds and a second per 64 KiB, three times. pic answers
+  from the journal, any image of any message the phone could follow, pasted at the terminal or
+  sent from a phone. One whose base64 would not fit a message is `too_large`.
+
+The relay sees records as it sees any others: an image is a run of full ones.
+
 ### Commands, keys and exactly once
 
 Every command that changes anything is a committed journal row before `pic remote` answers it:
@@ -515,7 +549,7 @@ abort, a day for a follow-up.
 |---|---|---|
 | `get_state`, `get_messages`, `get_entries`, `get_tree`, `get_session_stats`, `get_last_assistant_text`, `get_fork_messages`, `get_commands`, `get_available_models`, `get_available_thinking_levels` | answered from the journal through the narrow open; no row | 1: the first two; 2: the rest |
 | `steer`, `follow_up`, `abort` | the inbox | 1 |
-| `prompt` | keyed admission, or the inbox while a request runs | 1; with `images`, 4 |
+| `prompt` | keyed admission, or the inbox while a request runs; `images` as above | 1; with `images`, 4 |
 | `new_session` then `prompt` | `prompt` with `session` `+W`; the response names the conversation | 2 |
 | `clear_queue`, `set_model`, `cycle_model`, `set_thinking_level`, `cycle_thinking_level`, `set_steering_mode`, `set_follow_up_mode`, `set_session_name`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`, `compact`, `bash`, `abort_bash`, `fork`, `clone`, `rewind` | the inbox, each added there as grapevine adds commands | 2 and later |
 | `switch_session` | not carried: the envelope's `session` selects the conversation | |
@@ -669,7 +703,8 @@ every request.
 | `GET /`, and the page's files | anyone | the page, its service worker and manifest |
 
 A `POST` answers 204 with `Pic-Peer: 1` or `0`: whether the lane's reader is connected, so the
-page can say "pic remote is not running on your computer" instead of waiting. Errors are a status
+page can say "pic remote is not running on your computer" instead of waiting. A `POST` with no
+records only acknowledges (its `Pic-Ack`) and counts as a request. Errors are a status
 and `{"error":CODE}`: 401 (a token that does not hash to the id), 404 (no such mailbox or
 channel; to a phone, the relay's unauthenticated word that the pairing is gone, never by itself
 a reason to forget it), 413, 429 with `Retry-After`.
@@ -964,8 +999,8 @@ The smallest thing that is useful: start a request from the phone, watch it, ste
 
 ### 4. After
 
-Images in a prompt, `bash`, `fork`, `clone` and `rewind`, padding of record lengths, and, after
-the review of section 9, opening registration.
+Images in a prompt and in the conversation (section 4, "Images"); `bash`, `fork`, `clone` and
+`rewind`, padding of record lengths, and, after the review of section 9, opening registration.
 
 ## Open questions
 
@@ -1027,3 +1062,6 @@ matches these.
 - The link `/rc` shows names the conversation by its id alone, `/#s=ID&c=DEVICE` (no journal path,
   so its QR code stays small and the link reveals no path); the page opens the conversation of
   its list whose name ends `/ID`. A notification's link still carries the full name (section 5).
+- Images (section 4): `features` in `sessions`; `images` in a phone's `prompt`; image parts in a
+  person's message without their bytes; up and down `image`. Readers acknowledge as they read, and
+  a `POST` with no records only acknowledges (sections 3 and 6).
