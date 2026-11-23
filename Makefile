@@ -481,7 +481,7 @@ $(foreach e,$(PIC_SCRIPTS),$(eval $(call pic_script_rules,$(subst !,,$(firstword
 .PHONY: $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev test-pic-run
 test-pic:
 	@rm -rf $(PIC_LOGDIR) && mkdir -p $(PIC_LOGDIR)
-	$(MAKE) -k -j$(JOBS) test-pic-run
+	$(MAKE) -k -j$(JOBS) test-pic-run PIC_RELAY_DIR="$(PIC_RELAY_DIR)"
 
 test-provider: run-provider-dev run-provider-rel
 
