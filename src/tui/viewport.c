@@ -267,6 +267,42 @@ char *tui_line_plain(const char *line, size_t c0, size_t c1)
     return sb_done(&b);
 }
 
+char *tui_line_link_at(const char *line, size_t c)
+{
+    size_t n = strlen(line), i = 0, col = 0, us = 0, un = 0;
+    while (i < n && col <= c) {
+        if (line[i] == 0x1b) {
+            size_t e = esc_len(line + i, n - i);
+            if (e > 5 && memcmp(line + i + 1, "]8;", 3) == 0) {
+                const char *semi = memchr(line + i + 4, ';', e - 4);
+                size_t term = line[i + e - 1] == '\a' ? 1 : 2;
+                us = un = 0;
+                if (semi && (size_t)(semi - line) + 1 + term < i + e) {
+                    us = (size_t)(semi - line) + 1;
+                    un = i + e - term - us;
+                }
+            }
+            i += e;
+            continue;
+        }
+        int w;
+        size_t used = char_at(line + i, n - i, &w);
+        if (w > 0 && c < col + (size_t)w) {
+            if (!un)
+                return NULL;
+            char *u = malloc(un + 1);
+            if (u) {
+                memcpy(u, line + us, un);
+                u[un] = '\0';
+            }
+            return u;
+        }
+        col += (size_t)(w > 0 ? w : 0);
+        i += used;
+    }
+    return NULL;
+}
+
 char *tui_line_highlight(const char *line, size_t c0, size_t c1)
 {
     sbuf b = {NULL, 0, 0, 0};

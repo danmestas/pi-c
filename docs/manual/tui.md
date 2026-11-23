@@ -29,7 +29,26 @@ key reference](../reference/keys.md). Colours are covered in [themes](themes.md)
 The terminal interface draws fullscreen by default; `--tui-mode regular` (setting `tuiMode`) draws
 inline in the scrollback instead. The `fullscreen*` settings choose what fullscreen leaves behind on
 exit, the scrollbar, copy on select and the mouse wheel's step; see
-[settings](../reference/settings.md).
+[settings](../reference/settings.md). With `TERM=dumb` pic always draws inline.
+
+## The mouse
+
+In fullscreen pic takes the mouse: the wheel scrolls the transcript, a drag selects and copies, and
+a click on a link opens it in the program your system gives it (a file in your editor, a web page
+in your browser). Over ssh that program would run on the wrong machine, so a click says to
+Shift+Cmd-click instead (Shift+Ctrl-click on Linux), which most terminals keep for themselves.
+
+A right click hands the mouse back to the terminal until you press a key or come back to the window:
+the terminal's own menu (Ghostty's splits), its selection and its Cmd-click work as they do
+anywhere else. The status row says so while it lasts. To leave the mouse to the terminal for the
+whole session, use `/mouse` or Alt+M (they turn it back on, too); `pic settings mouse off` keeps it
+that way. Without the mouse, PageUp, PageDown and the other scroll keys move the transcript, and
+pic turns off the terminal's alternate scroll mode so the wheel does not walk through your prompt
+history; it is put back when pic exits.
+
+pic puts the terminal back when it exits, crashes or is suspended with Ctrl+Z. Only a `kill -9`
+leaves no chance to: if the terminal is left on a blank screen, or clicks print strange characters,
+type `reset` and press Enter.
 
 ## When a reply is ready
 

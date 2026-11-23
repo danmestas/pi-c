@@ -302,6 +302,11 @@ typedef struct {
     tui_wheel wheel;
     char flash[64];   /* a short confirmation in the status row ("Copied!") */
     long flash_until;
+    /* the mouse: mouse_on is the setting or /mouse for this session; a right click releases it to the
+     * terminal until the next key or focus-in (tui/term.h tracks it) */
+    int mouse_on, mouse_released;
+    unsigned focus_in;   /* the focus-in reports seen */
+    int press_x, press_y; /* where the left button went down; -1: not down */
     /* Pi's themes and keybindings (tui/theme.h, tui/keymap.h) */
     tui_themeset themes;
     char theme_cli[64];  /* --theme: for this run, until a theme is chosen in /settings */
@@ -736,6 +741,18 @@ static const char *editor_border(app *a) {
     return tui_fg(tui_thinking_token(a->nlvl > 1 ? a->level : "off"));
 }
 
+#ifdef __APPLE__
+#define LINK_CLICK "Cmd-click"
+#else
+#define LINK_CLICK "Ctrl-click"
+#endif
+static void mouse_apply(app *a);
+static void mouse_set(app *a, int on);
+static void mouse_take_back(app *a);
+
+/* The status row while a right click has handed the mouse to the terminal. */
+#define MOUSE_RELEASED "mouse released: terminal menu, selection and " LINK_CLICK " work until a key"
+
 static void draw(app *a) {
     static const char *const frames[] = {"\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9", "\xe2\xa0\xb8", "\xe2\xa0\xbc",
                                          "\xe2\xa0\xb4", "\xe2\xa0\xa6", "\xe2\xa0\xa7", "\xe2\xa0\x87", "\xe2\xa0\x8f"};
@@ -770,6 +787,8 @@ static void draw(app *a) {
         char bbuf[1024];
         if (a->flash[0] && now_ms() < a->flash_until) {
             bst = a->flash;
+        } else if (a->mouse_released) {
+            bst = MOUSE_RELEASED;
         } else if (a->working) {
             char retry[160];
             if (a->retry_n > 0) {
@@ -3229,6 +3248,8 @@ static void probe_start(app *a) {
         a->probe_until = 0;
     }
     a->reply_seq = r->seq;
+    a->focus_in = r->focus_in;
+    tui_term_alt_scroll_was(r->alt_scroll);
 }
 
 /* After the decoder took in replies: a background answer that turns light into dark or back re-picks a
@@ -3244,6 +3265,11 @@ static void replies_apply(app *a) {
         return;
     }
     a->reply_seq = r->seq;
+    tui_term_alt_scroll_was(r->alt_scroll);
+    if (r->focus_in != a->focus_in) { /* back from the terminal's menu, a browser, another split */
+        a->focus_in = r->focus_in;
+        mouse_take_back(a);
+    }
     if (r->light >= 0 && r->light != tui_terminal_light(NULL)) {
         char *set = theme_setting(a), before[64], after[64];
         (void)tui_theme_setting_name(set, tui_terminal_light(NULL), before, sizeof before);
@@ -3389,6 +3415,8 @@ static const struct {
     {"fullscreenScrollbar", "Fullscreen scrollbar", {"auto", "always", "hidden"}},
     {"fullscreenCopyOnSelect", "Fullscreen copy on select", {"true", "false"}},
     {"fullscreenWheelScrollLines", "Fullscreen wheel scrolling", {"auto", "1", "2", "3", "5", "10"}},
+    /* pic's: fullscreen tracks the mouse, or leaves it to the terminal (Alt+M, /mouse for a session) */
+    {"mouse", "Mouse", {"on", "off"}},
     /* Not a fullscreen setting, but cycled the same way: Pi's toolExecution. */
     {"toolExecution", "Tool execution", {"parallel", "sequential"}},
 };
@@ -3456,6 +3484,9 @@ static void fs_cycle(app *a, const char *key) {
         }
         free(cur);
         (void)pic_setting_set(key, fs_settings[i].values[(j + 1) % n]);
+        if (strcmp(key, "mouse") == 0) {
+            mouse_apply(a);
+        }
         if (strcmp(key, "tuiMode") == 0) {
             int full = strcmp(fs_settings[i].values[(j + 1) % n], "fullscreen") == 0;
             (void)tui_render_fullscreen(a->r, full, a->cols, a->rows);
@@ -5178,6 +5209,7 @@ static const struct {
     {"login", "[PROVIDER]", "sign in with a subscription or store an API key, sealed (default: the model's provider)"},
     {"logout", "[PROVIDER]", "remove a stored sign-in or API key"},
     {"key", "", "choose the key each provider uses, with what pic knows of each (alt+k)"},
+    {"mouse", "[on|off]", "capture the mouse in fullscreen or leave it to the terminal, for this session (alt+m)"},
     {"hotkeys", "", "show keyboard shortcuts"},
     {"help", "[TOPIC]", "keys and commands, or a topic of the manual (pic help)"},
     {"quit", "", "quit pic"},
@@ -5493,46 +5525,18 @@ static int menu_key(app *a, const tui_key *k) {
     }
 }
 
-/* Copies TEXT: OSC 52 (works over ssh, in most terminals) and, where there
- * is one, the system's own clipboard command. */
+/* Copies TEXT: OSC 52 (works over ssh, in most terminals; through tmux's
+ * passthrough inside it; not for very long text) and, where there is one, the
+ * system's own clipboard command. */
 static void copy_text(const char *t) {
-    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    size_t n = strlen(t);
-    app_text osc = {NULL, 0, 0};
-    (void)text_add(&osc, "\x1b]52;c;", 7);
-    for (size_t i = 0; i < n; i += 3) {
-        unsigned v = (unsigned)(unsigned char)t[i] << 16 | (i + 1 < n ? (unsigned)(unsigned char)t[i + 1] << 8 : 0) |
-                     (i + 2 < n ? (unsigned char)t[i + 2] : 0);
-        char q[4] = {b64[v >> 18 & 63], b64[v >> 12 & 63], i + 1 < n ? b64[v >> 6 & 63] : '=', i + 2 < n ? b64[v & 63] : '='};
-        (void)text_add(&osc, q, 4);
-    }
-    (void)text_add(&osc, "\x07", 1);
-    if (osc.buf) {
-        ssize_t w = write(STDOUT_FILENO, osc.buf, osc.len);
+    size_t n = strlen(t), len;
+    char *osc = tui_term_osc52(t, n, getenv("TMUX") != NULL, &len);
+    if (osc) {
+        ssize_t w = write(STDOUT_FILENO, osc, len);
         (void)w;
+        free(osc);
     }
-    free(osc.buf);
-    {
-        const char *tool = !getenv("PIC_NO_NATIVE_CLIPBOARD") && access("/usr/bin/pbcopy", X_OK) == 0 ? "/usr/bin/pbcopy" : NULL;
-        if (tool) {
-            int p[2];
-            pid_t pid = -1;
-            if (pipe(p) == 0 && (pid = fork()) == 0) {
-                (void)dup2(p[0], STDIN_FILENO);
-                close(p[0]);
-                close(p[1]);
-                execl(tool, tool, (char *)NULL);
-                _exit(127);
-            } else if (pid > 0) {
-                ssize_t w;
-                close(p[0]);
-                w = write(p[1], t, n);
-                (void)w;
-                close(p[1]);
-                (void)waitpid(pid, NULL, 0);
-            }
-        }
-    }
+    (void)tui_clipboard_write(t, n);
 }
 
 static void flash_for(app *a, const char *msg, long ms) {
@@ -5574,6 +5578,7 @@ static const char hotkeys_extra[] =
     "  !!cmd  run a bash command, output stays out of the context       Esc  cancel it\n"
     "  Fullscreen: the wheel scrolls the transcript, dragging selects (copied at once, or with the copy key when\n"
     "  fullscreenCopyOnSelect is false); Ctrl+F searches it (Pi's Ctrl+Shift+F too), elsewhere Ctrl+F is cursor right\n"
+    "  A click opens a link; a right click hands the mouse to the terminal (its menu, selection, " LINK_CLICK ") until a key\n"
     "  Enter while a reply runs: steer it (Claude Code); Up on the first line pulls queued messages back; Esc Esc clears a draft\n"
     "  \\ then Enter: a newline (Claude Code)    Ctrl+L redraws the screen (Claude Code); the model picker is /model, Alt+P\n"
     "  Ctrl+D on an empty editor: press twice within 800 ms to exit (Claude Code)\n"
@@ -6709,6 +6714,12 @@ static void app_command(app *a, char *line) {
     }
     if (strcmp(line, "/quit") == 0 || strcmp(line, "/exit") == 0) {
         a->quit = 1;
+    } else if (strcmp(line, "/mouse") == 0) {
+        if (*arg && strcmp(arg, "on") != 0 && strcmp(arg, "off") != 0) {
+            notice(a, RED, "Usage: /mouse [on|off]");
+        } else {
+            mouse_set(a, *arg ? strcmp(arg, "on") == 0 : -1);
+        }
     } else if (strcmp(line, "/help") == 0 && *arg) {
         help_topic(a, arg);
     } else if (strcmp(line, "/help") == 0 || strcmp(line, "/hotkeys") == 0) {
@@ -7182,14 +7193,89 @@ static void sync_title(app *a) {
 
 /* ---- keys -------------------------------------------------------------- */
 
+static int over_ssh(void) {
+    return getenv("SSH_CONNECTION") || getenv("SSH_CLIENT") || getenv("SSH_TTY");
+}
+
+static void mouse_sync(app *a) {
+    tui_term_mouse(a->mouse_on && !a->mouse_released);
+}
+
+/* A key or the window's focus coming back ends a right click's release. */
+static void mouse_take_back(app *a) {
+    if (a->mouse_released) {
+        a->mouse_released = 0;
+        mouse_sync(a);
+    }
+}
+
+/* The mouse setting, at start and when /settings changes it. */
+static void mouse_apply(app *a) {
+    char *v = fs_setting("mouse");
+    a->mouse_on = !v || strcmp(v, "off") != 0;
+    a->mouse_released = 0;
+    free(v);
+    mouse_sync(a);
+}
+
+/* Alt+M and /mouse: capture on or off for this session (ON -1: the other way). */
+static void mouse_set(app *a, int on) {
+    if (on < 0) {
+        on = !(a->mouse_on && !a->mouse_released);
+    }
+    a->mouse_on = on;
+    a->mouse_released = 0;
+    a->press_x = -1;
+    mouse_sync(a);
+    notice(a, DIM,
+           on ? "Mouse on for this session: the wheel scrolls, a drag copies, a click opens a link; a right click hands "
+                "it to the terminal. /settings saves it."
+              : "Mouse off for this session: the terminal selects, scrolls its own way and opens links; PageUp and PageDown "
+                "scroll the transcript. /settings saves it.");
+}
+
+/* A plain click on a hyperlink in the transcript: opened here, or over ssh (where this machine's opener is the
+ * wrong one) a hint for the terminal's own way. */
+static void link_click(app *a, int x, int y) {
+    char *url = tui_render_link_at(a->r, x, y);
+    if (!url) {
+        return;
+    }
+    if (over_ssh()) {
+        flash_for(a, "over ssh: Shift+" LINK_CLICK " opens the link", 3000);
+    } else if (pic_host_open(url) != 0) {
+        flash_for(a, "no program here opens that link", 3000);
+    }
+    free(url);
+}
+
 /* Fullscreen mouse input: the wheel scrolls the transcript (Alt: five times
- * as far, as Pi's), the left button selects in it. */
+ * as far, as Pi's), the left button selects in it or opens a link it clicks,
+ * the right button hands the mouse to the terminal (its menu, its selection,
+ * its own link clicks) until the next key. */
 static void app_on_mouse(app *a, const tui_key *k) {
     if (k->mouse == TUI_MOUSE_WHEEL) {
         int lines = tui_wheel_next(&a->wheel, k->button, (double)now_ms());
         (void)tui_render_scroll(a->r, (long)k->button * lines * (k->alt ? 5 : 1));
-    } else if (k->button == 0 && tui_render_mouse(a->r, k->mouse, k->mx, k->my) && a->copy_on_select) {
-        (void)copy_selection(a);
+    } else if (k->button == 2 && k->mouse == TUI_MOUSE_PRESS) {
+        a->mouse_released = 1;
+        a->press_x = -1;
+        mouse_sync(a);
+    } else if (k->button == 0) {
+        int sel = tui_render_mouse(a->r, k->mouse, k->mx, k->my);
+        if (k->mouse == TUI_MOUSE_PRESS) {
+            a->press_x = k->mx;
+            a->press_y = k->my;
+        } else if (k->mouse == TUI_MOUSE_RELEASE) {
+            int click = !sel && a->press_x == k->mx && a->press_y == k->my;
+            a->press_x = -1;
+            if (click) {
+                link_click(a, k->mx, k->my);
+            }
+        }
+        if (sel && a->copy_on_select) {
+            (void)copy_selection(a);
+        }
     }
 }
 
@@ -7671,6 +7757,10 @@ static void on_key(app *a, tui_key *k) {
             }
             return;
         }
+        if (k->action == TUI_ACT_MOUSE_TOGGLE) { /* pic's alt+m */
+            mouse_set(a, -1);
+            return;
+        }
         if (k->action >= TUI_ACT_SESSION_NEW && k->action <= TUI_ACT_SESSION_RESUME) {
             char cmd[16];
             (void)snprintf(cmd, sizeof cmd, "%s", cmds[k->action]);
@@ -7888,9 +7978,13 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)signal(SIGINT, SIG_IGN); /* raw mode sends Ctrl+C as a key; a stray SIGINT is ignored */
     tui_term_size(STDOUT_FILENO, &a.cols, &a.rows);
     fs_apply(&a);
+    a.press_x = -1;
+    mouse_apply(&a);
     {
         char *mode = o->tui_mode ? strdup(o->tui_mode) : fs_setting("tuiMode");
-        (void)tui_render_fullscreen(a.r, !mode || strcmp(mode, "regular") != 0, a.cols, a.rows);
+        const char *term = getenv("TERM");
+        int dumb = term && strcmp(term, "dumb") == 0; /* no alternate screen to draw on: inline */
+        (void)tui_render_fullscreen(a.r, !dumb && (!mode || strcmp(mode, "regular") != 0), a.cols, a.rows);
         free(mode);
     }
     (void)tui_git_branch(o->workspace, a.branch, sizeof a.branch);
@@ -8025,6 +8119,9 @@ int pic_tui_main(const pic_tui_options *o) {
             tui_keys_flush(a.keys);
         }
         while (tui_keys_next(a.keys, &k)) {
+            if (a.mouse_released && k.kind != TUI_KEY_MOUSE && !(a.km && tui_keymap_has(a.km, "app.mouse.toggle", &k))) {
+                mouse_take_back(&a); /* and the key does what it does */
+            }
             if (tui_render_search_active(a.r) && search_key(&a, &k)) {
                 free(k.paste);
                 continue;

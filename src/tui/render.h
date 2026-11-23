@@ -87,6 +87,9 @@ int tui_render_edge(tui_render *r, int end);
 int tui_render_mouse(tui_render *r, int what, int x, int y);
 /* The selected text (tui_selection_text), malloc'd; NULL when none. */
 char *tui_render_selection(tui_render *r);
+/* Fullscreen: the URL of the link drawn at transcript cell x, y (0-based), or
+ * NULL. malloc'd. */
+char *tui_render_link_at(tui_render *r, int x, int y);
 
 /* ---- transcript search (fullscreen; Pi's tui.altScreen.search*) --------------
  * A box at the top right of the screen takes a query; every match in the

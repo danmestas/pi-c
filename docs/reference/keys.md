@@ -4,7 +4,7 @@
 
 `~/.pic/keybindings.json` in Pi's format (`{"app.exit": "ctrl+q", "tui.input.newLine":
 ["shift+enter", "ctrl+j"], "app.suspend": []}`) uses Pi's 90 action names (plus pic's
-`app.screen.redraw`, `app.history.search` and `app.credential.select`) and key syntax, with Pi's defaults except the
+`app.screen.redraw`, `app.history.search`, `app.credential.select` and `app.mouse.toggle`) and key syntax, with Pi's defaults except the
 Mac-friendly ones below (`ctrl+shift+x`, `alt+enter`, `pageUp`, `f5`, `super+k`; a value replaces
 the action's defaults and `[]` disables it; Pi's older action names are migrated). `/hotkeys` shows
 the effective bindings. pic warns about an invalid key (the action keeps its default), an unknown
@@ -30,6 +30,7 @@ the same job, and Pi's stays as an alternate where it can; everything is overrid
 | `app.exit` | Ctrl+D twice within 800 ms, on an empty editor | Ctrl+D once | Claude Code asks for the second press and says so ("press ctrl+d again to exit"); with text in the editor Ctrl+D still deletes forward |
 | `app.history.search` (pic's) | Ctrl+R | | Claude Code's Ctrl+R over this conversation's prompts (those of a resumed one included): type to filter (case-insensitive), Ctrl+R again for an older match, Enter takes the match into the editor (it is not sent), Esc cancels |
 | `app.credential.select` (pic's) | Alt+K | | the key picker (`/key`), beside Alt+P's model picker; every Ctrl letter is taken, and Option needs to be Meta in the terminal |
+| `app.mouse.toggle` (pic's) | Alt+M | | turns fullscreen mouse capture off and on for the session (`/mouse`); M for mouse, and Alt+M is free in Pi's defaults |
 | `app.thinking.cycle` | Shift+Tab, Alt+T | Shift+Tab | Option+T is Claude Code's thinking toggle |
 | `app.model.cycleBackward` | Shift+Ctrl+P, Ctrl+N | Shift+Ctrl+P | terminals drop the Shift on a Ctrl chord |
 | `tui.altScreen.pageUp`/`pageDown` | PageUp/PageDown, Shift+Up/Shift+Down | PageUp/PageDown | Mac keyboards reach PageUp as Fn+Up, which not every terminal passes |
@@ -56,6 +57,7 @@ effect, your `keybindings.json` included.
 | `app.model.cycleBackward` | shift+ctrl+p, ctrl+n | Cycle to previous model |
 | `app.model.select` | alt+p | Open model selector |
 | `app.credential.select` | alt+k | Open key selector (pic) |
+| `app.mouse.toggle` | alt+m | Capture the mouse or leave it to the terminal (pic) |
 | `app.history.search` | ctrl+r | Search prompt history (pic; Claude Code's Ctrl+R) |
 | `app.screen.redraw` | ctrl+l | Redraw the screen (pic; Claude Code's Ctrl+L) |
 | `app.tools.expand` | ctrl+o | Toggle tool output |

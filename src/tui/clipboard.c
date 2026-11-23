@@ -331,3 +331,72 @@ void tui_clip_free(tui_clip *c)
     free(c->image);
     memset(c, 0, sizeof *c);
 }
+
+/* Runs ARGV (PATH search) with T[0..n) on its stdin and its output dropped; 0 when it exited 0. A tool that
+ * stays to serve the selection (wl-copy, xclip) forks into the background and the first process exits. */
+static int feed(char *const *argv, const char *t, size_t n)
+{
+    int p[2], status;
+    pid_t pid;
+    if (pipe(p) != 0)
+        return -1;
+    if ((pid = fork()) < 0) {
+        close(p[0]);
+        close(p[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        int null = open("/dev/null", O_RDWR);
+        (void)dup2(p[0], STDIN_FILENO);
+        if (null >= 0) {
+            (void)dup2(null, STDOUT_FILENO);
+            (void)dup2(null, STDERR_FILENO);
+        }
+        close(p[0]);
+        close(p[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(p[0]);
+    {
+        void (*was)(int) = signal(SIGPIPE, SIG_IGN);
+        for (size_t off = 0; off < n;) {
+            ssize_t w = write(p[1], t + off, n - off);
+            if (w < 0 && errno == EINTR)
+                continue;
+            if (w <= 0)
+                break;
+            off += (size_t)w;
+        }
+        (void)signal(SIGPIPE, was);
+    }
+    close(p[1]);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        ;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+int tui_clipboard_write(const char *t, size_t n)
+{
+    if (getenv("PIC_NO_NATIVE_CLIPBOARD"))
+        return -1;
+#ifdef __APPLE__
+    {
+        char *const av[] = {"/usr/bin/pbcopy", NULL};
+        return access(av[0], X_OK) == 0 ? feed(av, t, n) : -1;
+    }
+#else
+    if (getenv("WAYLAND_DISPLAY")) {
+        char *const av[] = {"wl-copy", NULL};
+        if (feed(av, t, n) == 0)
+            return 0;
+    }
+    if (getenv("DISPLAY")) {
+        char *const xc[] = {"xclip", "-selection", "clipboard", "-in", NULL};
+        char *const xs[] = {"xsel", "--clipboard", "--input", NULL};
+        if (feed(xc, t, n) == 0 || feed(xs, t, n) == 0)
+            return 0;
+    }
+    return -1;
+#endif
+}

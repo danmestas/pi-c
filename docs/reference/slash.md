@@ -18,6 +18,7 @@ Typed in the terminal interface's editor. `/` opens the command menu: Tab comple
 | `/clone` | | duplicate this conversation at its current point |
 | `/compact` | [FOCUS] | summarize the history before the next message |
 | `/copy` | | copy the last reply |
+| `/mouse` | [on or off] | capture the mouse in fullscreen, or leave it to the terminal, for this session (Alt+M) |
 | `/export` | [FILE.html or DIR] | write this conversation as a web page (or Pi session files into DIR) |
 | `/import` | FILE | import a Pi session file as a conversation |
 | `/share` | | share this conversation as a secret gist |
