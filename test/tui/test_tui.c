@@ -2451,6 +2451,27 @@ static void test_viewport(void)
     t = tui_line_plain("\x1b]8;;http://x\x07link\x1b]8;;\x07!", 0, 100);
     check_str("plain osc", t, "link!");
     free(t);
+    /* the hyperlink under a column: OSC 8 with or without parameters, BEL or ST */
+    {
+        static const char ln[] = "see \x1b]8;id=a1;file:///tmp/x.c\x1b\\x.c\x1b]8;;\x1b\\ or \x1b[4m\x1b]8;;https://e.org\x07site\x1b]8;;\x07\x1b[0m.";
+        t = tui_line_link_at(ln, 4);
+        check_str("link at its first column", t ? t : "(null)", "file:///tmp/x.c");
+        free(t);
+        t = tui_line_link_at(ln, 6);
+        check_str("link at its last column", t ? t : "(null)", "file:///tmp/x.c");
+        free(t);
+        if ((t = tui_line_link_at(ln, 7)) != NULL)
+            fail("link after its end", "%s", t);
+        if ((t = tui_line_link_at(ln, 2)) != NULL)
+            fail("link before it", "%s", t);
+        t = tui_line_link_at(ln, 12);
+        check_str("second link, SGR around it", t ? t : "(null)", "https://e.org");
+        free(t);
+        if ((t = tui_line_link_at(ln, 40)) != NULL)
+            fail("past the line", "%s", t);
+        if ((t = tui_line_link_at("\x1b]8;;\x1b\\open", 1)) != NULL)
+            fail("an empty target is no link", "%s", t);
+    }
     t = tui_line_highlight("ab\x1b[1mcd\x1b[0mef", 1, 5);
     check_str("highlight", t, "a\x1b[7mb\x1b[1m\x1b[7mcd\x1b[0m\x1b[7me\x1b[27mf");
     free(t);
@@ -2698,6 +2719,92 @@ static void test_render_fullscreen(void)
 
 /* A row as wide as the screen keeps its last column: it is cleared before it
  * is written, never erased after (the cursor stays on the last column). */
+/* Mouse tracking follows tui_term_mouse; off, alternate scroll is off too and the terminal's own is put back
+ * on leaving; OSC 52 is capped and wrapped for tmux. */
+static void test_mouse_modes(void)
+{
+    const char *got;
+    char *o;
+    size_t n;
+    if (pipe(rfd) != 0)
+        fail("mouse modes", "pipe");
+    fcntl(rfd[0], F_SETFL, fcntl(rfd[0], F_GETFL) | O_NONBLOCK);
+    tui_render *r = tui_render_new(rfd[1]);
+    tui_render_options(r, TUI_BAR_HIDDEN, 0);
+    tui_term_mouse(0);
+    check_int("mouse not wanted", tui_term_mouse_wanted(), 0);
+    (void)tui_render_fullscreen(r, 1, 40, 4);
+    got = fs_read();
+    fs_has("off: alternate screen", got, "\x1b[?1049h");
+    fs_lacks("off: no tracking", got, "\x1b[?1000h");
+    fs_has("off: no alternate scroll", got, "\x1b[?1007l");
+    {
+        const char *ln[] = {"go \x1b]8;;https://e.org\x1b\\here\x1b]8;;\x1b\\"}, *dock[] = {"ed"};
+        char *u;
+        (void)tui_render_commit(r, ln, 1);
+        (void)tui_render_draw_split(r, dock, 1, 0, 0, 0, 4);
+        (void)fs_read();
+        u = tui_render_link_at(r, 4, 0);
+        check_str("render: the link under the pointer", u ? u : "(null)", "https://e.org");
+        free(u);
+        if ((u = tui_render_link_at(r, 1, 0)) != NULL)
+            fail("render: no link there", "%s", u);
+        if ((u = tui_render_link_at(r, 4, 3)) != NULL)
+            fail("render: the dock has no links", "%s", u);
+    }
+    tui_term_mouse(1);
+    got = fs_read();
+    fs_has("on at once", got, "\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+    tui_term_mouse(1);
+    check_str("on twice writes nothing", fs_read(), "");
+    tui_term_mouse(0);
+    got = fs_read();
+    fs_has("released at once", got, "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1007l");
+    tui_term_alt_scroll_was(1);
+    (void)tui_render_pause(r);
+    got = fs_read();
+    fs_has("pause: alternate scroll put back", got, "\x1b[?1007h");
+    fs_has("pause: tracking off", got, "\x1b[?1000l");
+    fs_has("pause: wrap back on", got, "\x1b[?7h");
+    (void)tui_render_resume(r);
+    got = fs_read();
+    fs_lacks("resume keeps it released", got, "\x1b[?1000h");
+    fs_has("resume: no alternate scroll", got, "\x1b[?1007l");
+    tui_term_alt_scroll_was(0);
+    tui_term_mouse(1);
+    (void)fs_read();
+    (void)tui_render_finish(r);
+    got = fs_read();
+    fs_lacks("tracking was on: nothing to put back", got, "\x1b[?1007h");
+    tui_render_free(r);
+    tui_term_restore();
+    close(rfd[0]);
+    close(rfd[1]);
+
+    o = tui_term_osc52("hi", 2, 0, &n);
+    check_str("osc 52", o ? o : "(null)", "\x1b]52;c;aGk=\x07");
+    check_int("osc 52 length", (long)n, 12);
+    free(o);
+    o = tui_term_osc52("hi", 2, 1, &n);
+    check_str("osc 52 in tmux", o ? o : "(null)", "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\");
+    free(o);
+    {
+        size_t big = TUI_OSC52_MAX + 1;
+        char *b = malloc(big);
+        if (!b)
+            fail("osc 52", "malloc");
+        memset(b, 'a', big);
+        if ((o = tui_term_osc52(b, big, 0, &n)) != NULL)
+            fail("osc 52 over the cap", "%zu bytes", n);
+        o = tui_term_osc52(b, TUI_OSC52_MAX, 0, &n);
+        if (!o)
+            fail("osc 52 at the cap", "NULL");
+        free(o);
+        free(b);
+    }
+    pass("mouse tracking on and off, alternate scroll, OSC 52");
+}
+
 static void test_render_fullwidth(void)
 {
     const char *full[] = {"abcd"}, *dock[] = {"wxyz"};
@@ -3504,7 +3611,7 @@ static void test_keymap(void)
     pass("keymap: Pi's key syntax");
 
     /* Pi's action names and defaults */
-    check_int("every action Pi defines, and pic's redraw, history search and key selector", (long)tui_keymap_count(), 93);
+    check_int("every action Pi defines, and pic's redraw, history search, key selector and mouse toggle", (long)tui_keymap_count(), 94);
     i = tui_keymap_find("app.exit");
     tui_keymap_keys(m, (size_t)i, keys, sizeof keys);
     check_str("app.exit default", keys, "ctrl+d");
@@ -3516,6 +3623,8 @@ static void test_keymap(void)
     check_str("app.session.new has none", keys, "");
     tui_keymap_keys(m, (size_t)tui_keymap_find("app.credential.select"), keys, sizeof keys);
     check_str("app.credential.select default", keys, "alt+k");
+    tui_keymap_keys(m, (size_t)tui_keymap_find("app.mouse.toggle"), keys, sizeof keys);
+    check_str("app.mouse.toggle default", keys, "alt+m");
     tui_keymap_keys(m, (size_t)tui_keymap_find("tui.editor.cursorWordLeft"), keys, sizeof keys);
     check_str("tui.editor.cursorWordLeft defaults", keys, "alt+left, ctrl+left, alt+b");
     check_str("a description", tui_keymap_desc((size_t)tui_keymap_find("app.tools.expand")), "Toggle tool output");
@@ -3797,6 +3906,14 @@ static void test_replies(void)
         check_int("focus out reported", r->focus, 0);
         REPLY("focus in", k, "\x1b[I", "");
         check_int("focus in reported", r->focus, 1);
+        check_int("focus-ins counted", (long)r->focus_in, 1);
+        check_int("alternate scroll unknown at first", r->alt_scroll, -1);
+        REPLY("DECRQM 1007 set is consumed", k, "\x1b[?1007;1$y", "");
+        check_int("alternate scroll was set", r->alt_scroll, 1);
+        REPLY("DECRQM 1007 reset", k, "\x1b[?1007;2$y", "");
+        check_int("alternate scroll was reset", r->alt_scroll, 0);
+        REPLY("DECRQM 1007 not recognised", k, "\x1b[?1007;0$y", "");
+        check_int("alternate scroll unknown again", r->alt_scroll, -1);
         tui_keys_free(k);
     }
     {
@@ -3944,6 +4061,7 @@ int main(void)
     test_viewport();
     test_keys_fullscreen();
     test_render_fullscreen();
+    test_mouse_modes();
     test_render_fullwidth();
     test_transcript();
     test_render_replace();

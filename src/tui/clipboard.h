@@ -1,6 +1,7 @@
-/* The system clipboard as Ctrl+V reads it (clipboard.c). Host-only: it runs
- * the platform's own commands (osascript and pbpaste on macOS, wl-paste, xclip
- * and xsel on Linux) and nothing is written to disk. */
+/* The system clipboard as Ctrl+V reads it and a copy writes it (clipboard.c).
+ * Host-only: it runs the platform's own commands (osascript, pbpaste and
+ * pbcopy on macOS; wl-paste, wl-copy, xclip and xsel on Linux) and nothing is
+ * written to disk. */
 #ifndef PIC_TUI_CLIPBOARD_H
 #define PIC_TUI_CLIPBOARD_H
 
@@ -27,5 +28,9 @@ typedef struct {
  * with PIC_NO_NATIVE_CLIPBOARD set and no such file, nothing is found. */
 int tui_clipboard_read(tui_clip *c);
 void tui_clip_free(tui_clip *c);
+/* Puts T[0..n) on the system clipboard with the platform's own command
+ * (pbcopy on macOS; wl-copy, else xclip or xsel, on Linux): 0, or -1 when
+ * there is none (or PIC_NO_NATIVE_CLIPBOARD is set). */
+int tui_clipboard_write(const char *t, size_t n);
 
 #endif

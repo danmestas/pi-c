@@ -317,48 +317,11 @@ int pic_oauth_post(const char *url, const char *form, int json, int *status, cha
 
 static int oauth_web_url(const char *url) { return strncmp(url, "https://", 8) == 0 || strncmp(url, "http://", 7) == 0; }
 
-/* The opener by absolute path, never a search of the user's PATH: macOS's
- * open, else xdg-open from the system's own directories. NULL when there is none. */
-static const char *oauth_opener(void) {
-#ifdef __APPLE__
-    static const char *const at[] = {"/usr/bin/open"};
-#else
-    static const char *const at[] = {"/usr/bin/xdg-open", "/bin/xdg-open", "/usr/local/bin/xdg-open"};
-#endif
-    const char *seam = pic_oauth_seam("PIC_TEST_BROWSER", NULL);
-    if (seam) {
-        return seam;
-    }
-    for (size_t i = 0; i < sizeof at / sizeof at[0]; i++) {
-        if (access(at[i], X_OK) == 0) {
-            return at[i];
-        }
-    }
-    return NULL;
-}
-
-/* Starts the opener detached (a grandchild, so no zombie is left), its
- * output to /dev/null. */
+/* The system's opener (platform.h), detached: only for a web address. */
 static void oauth_open_browser(const char *url) {
-    const char *opener = oauth_opener();
-    pid_t pid;
-    if (!opener || !oauth_web_url(url) || (pid = fork()) < 0) {
-        return;
+    if (oauth_web_url(url)) {
+        (void)pic_host_open(url);
     }
-    if (pid == 0) {
-        int null = open("/dev/null", O_RDWR);
-        (void)setsid();
-        if (null >= 0) {
-            (void)dup2(null, STDIN_FILENO);
-            (void)dup2(null, STDOUT_FILENO);
-            (void)dup2(null, STDERR_FILENO);
-        }
-        if (fork() == 0) {
-            execl(opener, opener, url, (char *)NULL);
-        }
-        _exit(0);
-    }
-    (void)waitpid(pid, NULL, 0);
 }
 
 /* S as a JSON string, to F. */

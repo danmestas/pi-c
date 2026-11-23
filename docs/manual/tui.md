@@ -35,12 +35,50 @@ key reference](../reference/keys.md). Colours are covered in [themes](themes.md)
 The terminal interface draws fullscreen by default; `--tui-mode regular` (setting `tuiMode`) draws
 inline in the scrollback instead. The `fullscreen*` settings choose what fullscreen leaves behind on
 exit, the scrollbar, copy on select and the mouse wheel's step; see
-[settings](../reference/settings.md).
+[settings](../reference/settings.md). With `TERM=dumb` pic always draws inline.
+
+## The mouse
+
+In fullscreen pic takes the mouse: the wheel scrolls the transcript, a drag selects and copies, and
+a click opens a link ([links](#links)).
+
+A right click hands the mouse back to the terminal until you press a key or come back to the window:
+the terminal's own menu (Ghostty's splits), its selection and its Cmd-click work as they do
+anywhere else. The status row says so while it lasts. To leave the mouse to the terminal for the
+whole session, use `/mouse` or Alt+M (they turn it back on, too); `pic settings mouse off` keeps it
+that way. Without the mouse, PageUp, PageDown and the other scroll keys move the transcript, and
+pic turns off the terminal's alternate scroll mode so the wheel does not walk through your prompt
+history; it is put back when pic exits.
+
+pic puts the terminal back when it exits, crashes or is suspended with Ctrl+Z. Only a `kill -9`
+leaves no chance to: if the terminal is left on a blank screen, or clicks print strange characters,
+type `reset` and press Enter.
 
 After you scroll up, a small ↓ button shows at the right end of the transcript's last row. Click it
 (when your terminal passes the mouse to pic), or type or press Enter, and the view follows the
 latest message again. Ctrl+End does too, and so does Ctrl+Shift+Down on a Mac keyboard, which has no
 End key; `/hotkeys` lists them.
+
+## Links
+
+Links in replies, and URLs and file paths in replies and tool output, are clickable: Cmd-click on
+macOS, Ctrl-click elsewhere. pic marks them with OSC 8 hyperlinks without changing the text, so a
+URL that pic wraps over several lines stays one link. A markdown link to a path, and a path such as
+`src/foo.c:42` that names a file in the workspace, open the file through a `file:///` URL; the line
+number is left out, since terminals hand the URL to the system's opener, which takes no line.
+
+In fullscreen pic reports the mouse to itself, so a terminal's own Cmd-click needs Shift too
+(Shift+Cmd-click in Ghostty). A plain click on a link opens it instead, with `open` on macOS or
+`xdg-open` elsewhere, as Claude Code's fullscreen does; like Ghostty, it will not open a file the
+opener would run (an executable, an app, a script). Over ssh that opener would run on the wrong
+machine, so a click says to Shift+Cmd-click instead (Shift+Ctrl-click on Linux). Regular mode leaves
+the mouse to the terminal.
+
+Links are on unless the terminal is known to print the sequence or drop it: TERM `dumb` or `linux`,
+Apple's Terminal, and GNU screen show the link's address after its text instead. Inside tmux they
+are on from tmux 3.4, which passes them on when the outer terminal has the `hyperlinks` feature
+(`set -as terminal-features '*:hyperlinks'`). The `hyperlinks` setting (`auto`, `on`, `off`, also in
+`/settings`) overrides the guess.
 
 ## When a reply is ready
 

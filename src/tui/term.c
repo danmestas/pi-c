@@ -33,7 +33,7 @@ tui_keys *tui_keys_new(void)
 {
     tui_keys *k = calloc(1, sizeof(tui_keys));
     if (k)
-        k->rep.light = k->rep.focus = -1;
+        k->rep.light = k->rep.focus = k->rep.alt_scroll = -1;
     return k;
 }
 
@@ -327,11 +327,15 @@ static void on_csi(tui_keys *k, const char *p, size_t n, char fin)
             k->rep.da1 = 1;
             k->rep.seq++;
             k->expect = 0;
+        } else if (p[0] == '?' && fin == 'y' && v[0] == 1007) { /* DECRPM: 1 set, 2 reset, 3 and 4 permanently */
+            k->rep.alt_scroll = v[1] == 1 || v[1] == 3 ? 1 : v[1] == 2 || v[1] == 4 ? 0 : -1;
+            k->rep.seq++;
         }
         return;
     }
     if (n == 0 && (fin == 'I' || fin == 'O')) { /* focus in, focus out (DECSET 1004) */
         k->rep.focus = fin == 'I';
+        k->rep.focus_in += fin == 'I';
         k->rep.seq++;
         return;
     }
@@ -639,24 +643,103 @@ static struct termios saved_termios;
 static volatile sig_atomic_t saved_fd = -1;
 static volatile sig_atomic_t alt_fd = -1; /* fullscreen is on, on this fd */
 
-#define ALT_ON "\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[H"
+#define ALT_ON "\x1b[?1049h\x1b[?7l\x1b[2J\x1b[H"
+#define MOUSE_ON "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+/* Tracking off, and the terminal's alternate scroll mode with it: without tracking it would turn the wheel
+ * into Up and Down, which walk the prompt history. */
+#define MOUSE_OFF "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1007l"
 /* Ends a synchronized update a crash may have left open, too. */
 #define ALT_OFF "\x1b[?2026l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?7h\x1b[?1049l\x1b[?25h"
+#define ALT_SCROLL_BACK "\x1b[?1007h"
+
+static volatile sig_atomic_t mouse_want = 1;   /* tracking while fullscreen */
+static volatile sig_atomic_t alt_scroll_on;    /* the terminal reported alternate scroll on */
+static volatile sig_atomic_t alt_scroll_off;   /* pic turned it off since entering */
+
+static void term_write(int fd, const char *s, size_t n)
+{
+    if (write(fd, s, n) < 0) {
+        /* the next frame is drawn anyway */
+    }
+}
+
+static void mouse_write(int fd, int on)
+{
+    static const char seq_on[] = MOUSE_ON, seq_off[] = MOUSE_OFF;
+    if (on) {
+        term_write(fd, seq_on, sizeof seq_on - 1);
+    } else {
+        term_write(fd, seq_off, sizeof seq_off - 1);
+        alt_scroll_off = 1;
+    }
+}
 
 void tui_term_alt(int fd, int on)
 {
-    static const char seq_on[] = ALT_ON, seq_off[] = ALT_OFF;
+    static const char seq_on[] = ALT_ON, seq_off[] = ALT_OFF, back[] = ALT_SCROLL_BACK;
     if (on && alt_fd < 0) {
-        if (write(fd, seq_on, sizeof seq_on - 1) < 0) {
-            /* the next frame is drawn anyway */
-        }
+        term_write(fd, seq_on, sizeof seq_on - 1);
+        mouse_write(fd, mouse_want);
         alt_fd = fd;
     } else if (!on && alt_fd >= 0) {
         alt_fd = -1;
-        if (write(fd, seq_off, sizeof seq_off - 1) < 0) {
-            /* nothing more to do */
-        }
+        if (alt_scroll_off && alt_scroll_on)
+            term_write(fd, back, sizeof back - 1);
+        alt_scroll_off = 0;
+        term_write(fd, seq_off, sizeof seq_off - 1);
     }
+}
+
+void tui_term_mouse(int on)
+{
+    on = on != 0;
+    if (on == mouse_want)
+        return;
+    mouse_want = on;
+    if (alt_fd >= 0)
+        mouse_write(alt_fd, on);
+}
+
+int tui_term_mouse_wanted(void)
+{
+    return mouse_want;
+}
+
+void tui_term_alt_scroll_was(int on)
+{
+    alt_scroll_on = on == 1;
+}
+
+char *tui_term_osc52(const char *t, size_t n, int tmux, size_t *len)
+{
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t cap = 4 * ((n + 2) / 3) + 32, o = 0;
+    char *out;
+    *len = 0;
+    if (n > TUI_OSC52_MAX || !(out = malloc(cap)))
+        return NULL;
+    if (tmux) {
+        memcpy(out, "\x1bPtmux;\x1b", 8); /* tmux passes it on with each ESC doubled */
+        o = 8;
+    }
+    memcpy(out + o, "\x1b]52;c;", 7);
+    o += 7;
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned v = (unsigned)(unsigned char)t[i] << 16 | (i + 1 < n ? (unsigned)(unsigned char)t[i + 1] << 8 : 0) |
+                     (i + 2 < n ? (unsigned char)t[i + 2] : 0);
+        out[o++] = b64[v >> 18 & 63];
+        out[o++] = b64[v >> 12 & 63];
+        out[o++] = i + 1 < n ? b64[v >> 6 & 63] : '=';
+        out[o++] = i + 2 < n ? b64[v & 63] : '=';
+    }
+    out[o++] = '\a';
+    if (tmux) {
+        out[o++] = 0x1b;
+        out[o++] = '\\';
+    }
+    out[o] = '\0';
+    *len = o;
+    return out;
 }
 
 int tui_term_raw(int fd)
