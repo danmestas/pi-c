@@ -492,9 +492,12 @@ printf 'v0' > "$WS/a.txt"
 req one "text ok"
 e1=$E
 req two "tool write a.txt v1${TAB}write b.txt b1" "text done"
-PIC_RUN_AT="restore-checked:printf theirs > '$WS/a.txt'" "$PIC" --db "$DB" --workspace "$WS" rewind "$S" --to "$e1" --files > "$T/out" ||
-    fail "check gap: $(cat "$T/out")"
-[ "$(cat "$WS/a.txt")" = theirs ] || fail "check gap: overwrote a file changed after the check"
+PIC_RUN_AT="restore-checked:printf theirs > '$WS/a.txt'" "$PIC" --db "$DB" --workspace "$WS" rewind "$S" --to "$e1" --files > "$T/out" 2> "$T/err" ||
+    fail "check gap: $(cat "$T/out" "$T/err")"
+# On a failure here, say what happened: the files, pic's output, and the journal's view of a.txt.
+[ "$(cat "$WS/a.txt" 2> /dev/null)" = theirs ] ||
+    fail "check gap: a.txt is not what was written after the check: $(ls -l "$WS" 2>&1 | tr '\n' ';') out: $(cat "$T/out" "$T/err")" \
+        "journal: $("$SQL" "$DB" "SELECT group_concat(coalesce(effect_id, 'r' || restore_id) || ':' || pre_exists || '>' || coalesce(post_exists, '?') || ':' || coalesce(outcome, '-'), ' ') FROM pic_file_change WHERE path LIKE '%/a.txt'")"
 [ ! -e "$WS/b.txt" ] || fail "check gap: the rest was not restored"
 grep -q 'not restored a.txt: it changed while the rewind ran' "$T/out" || fail "check gap: $(cat "$T/out")"
 [ "$("$SQL" "$DB" "SELECT outcome FROM pic_file_change WHERE restore_id IS NOT NULL AND path LIKE '%/a.txt'")" = changed ] ||
