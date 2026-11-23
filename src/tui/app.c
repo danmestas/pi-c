@@ -4487,7 +4487,7 @@ static void fw_stop(app *a) {
     if (!a->fw_on) {
         return;
     }
-    (void)kill(a->fw.pid, SIGTERM);
+    (void)kill(a->fw.pid, SIGKILL); /* it only reads; and a child may inherit a mask that holds SIGTERM */
     while (waitpid(a->fw.pid, NULL, 0) < 0 && errno == EINTR) {
     }
     if (a->fw.out >= 0) {
