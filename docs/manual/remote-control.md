@@ -219,9 +219,9 @@ carried does not say it takes them, and the page then offers no attach button.
 ### Notifications
 
 When notifications are on in the phone's page, the phone gets one when a request ends: its lock
-screen shows the conversation's name (or the workspace's folder) and the first line of the reply,
-or how the request ended ("Stopped", "Failed: ..."). Nothing else is in it: no prompt, tool output
-or path. `pic remote` sends it straight to the phone's push service, encrypted so that only the
+screen shows the conversation's [title](sessions.md) (or the workspace's folder) and the first
+line of the reply, or how the request ended ("Stopped", "Failed: ..."). Nothing else is in it: no
+prompt beyond the line that titles the conversation, no tool output or path. `pic remote` sends it straight to the phone's push service, encrypted so that only the
 phone can read it; the relay has no part in it.
 
 - On the phone, choose every request, or only those a phone started or steered. `pic settings

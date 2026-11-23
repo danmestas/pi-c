@@ -2426,9 +2426,10 @@ static unsigned long long rmt_hash(const char *s) {
     return h;
 }
 
-/* A request ended in conversation CONV of J: one line to each device that wants it (its notify,
- * remote.notify, not looking at the page, not one for this conversation in the last 30 s). */
-static void rmt_notify(rmt_state *st, rmt_journal *j, const char *conv, const char *name, int phone, long long seq,
+/* A request ended in conversation CONV of J, titled CTITLE (PIC_TITLE_SQL; "" for none): one line to
+ * each device that wants it (its notify, remote.notify, not looking at the page, not one for this
+ * conversation in the last 30 s). */
+static void rmt_notify(rmt_state *st, rmt_journal *j, const char *conv, const char *ctitle, int phone, long long seq,
                        const char *body) {
     char *setting = pic_setting("remote.notify"), *title, *sess;
     const char *mode = setting && *setting ? setting : "all";
@@ -2440,8 +2441,8 @@ static void rmt_notify(rmt_state *st, rmt_journal *j, const char *conv, const ch
         return;
     }
     free(setting);
-    if (name && *name) {
-        title = pic_one_line(name, 60);
+    if (ctitle && *ctitle) {
+        title = pic_one_line(ctitle, 60);
     } else {
         size_t e = strlen(j->workspace);
         char *base;
@@ -2544,7 +2545,7 @@ static void rmt_push_check(rmt_state *st, rmt_journal *j) {
             j->s.db,
             "SELECT u.id, u.session_id, u.status, coalesce(u.error, ''), coalesce(u.stop_reason, ''),"
             " u.request_key LIKE 'rc:%' OR EXISTS (SELECT 1 FROM pic_inbox i WHERE i.submission_id = u.id AND i.sender LIKE 'remote:%'),"
-            " coalesce((SELECT name FROM pic_session WHERE id = u.session_id), ''),"
+            " coalesce((SELECT " PIC_TITLE_SQL("t") " FROM pic_session t WHERE t.id = u.session_id), ''),"
             " coalesce((SELECT max(seq) FROM pic_entry WHERE submission_id = u.id), 0),"
             " (SELECT t FROM (SELECT e.seq AS seq, (SELECT group_concat(json_extract(c.value, '$.text'), '') FROM json_each(e.body) c"
             "   WHERE json_extract(c.value, '$.type') = 'text') AS t FROM pic_entry e WHERE e.submission_id = u.id"

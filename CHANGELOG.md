@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-23
 
+- The terminal shows a new conversation's title as soon as you send its first prompt, in the footer and at the right of the prompt box's top border (as Claude Code shows a session's name), and `/name` changes it there at once. A phone's notification is titled with the conversation's title, so the lock screen says which conversation finished.
 - Conversations have titles: a conversation's name, or until you name it, the first line of its first prompt. The phone's list shows each one's title, project, last activity, the first line of its last message and whether it is running or needs attention, newest first, with a search box; the phone's conversation header, the terminal's `/resume` picker and footer, and `pic sessions` show the same title, so a conversation is called the same everywhere.
 - A `!command` typed while a reply is still running, or right as it ends, now waits in the queue (shown as a follow-up) and runs the moment the reply is done, instead of being refused and handed back to the editor.
 - You can send photos from your phone: the remote control page has an attach button (photo library or camera), takes pasted and dropped images on a computer, shows thumbnails you can remove before sending, and shrinks each image to the size models work at. pic keeps them as it keeps pasted images, and images in a conversation, from the phone or pasted at the terminal, show on the phone as thumbnails you can tap to enlarge. `pic attach` now includes a message's images, as Pi does.
