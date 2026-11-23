@@ -387,7 +387,7 @@ receiver does not know are ignored; a `type` it does not know is answered with
 | `fetch` | `session`, `payload` | `{"after":A,"to":B}`: the events in `(A, B]`; `{"before":X,"limit":N}`: the `N` entries before `X` |
 | `command` | `session`, `key`, `payload` | a Pi RPC command |
 | `presence` | `payload` | `{"visible":true}` or `false` |
-| `push` | `payload` | `{"subscription":{...}}` or `{"subscription":null}` (section 5) |
+| `push` | `payload` | `{"subscription":{...},"notify":"all"\|"remote"}` or `{"subscription":null}` (section 5) |
 | `ping`, `unpair`, `pair_ready` | | |
 
 ### Down: pic to phone
@@ -452,6 +452,12 @@ value with the highest `rev` and discards it when an event with a greater `seq` 
 replaces the one before; it is never appended to. pic sends at most one every 250 ms per phone and
 never queues one behind another: when a post finishes it sends the newest value or nothing. A lost
 `live` message is never repaired. It promises nothing, as in grapevine.
+
+The page also refuses a value whose `seq` is behind an event it has already applied, drops the
+value when a mark says nothing is running, and forgets it, with the `rev` it had reached, when a
+new session starts (a restarted `pic remote` counts `rev` from the start again). It shows the
+value after the committed events, as one item, with a leading ellipsis when `offset` is not 0;
+the committed message that follows replaces it, so the text is never shown twice.
 
 ### Commands, keys and exactly once
 
@@ -538,6 +544,21 @@ endpoint (`https`, port 443, a host name, not an address) and seals it into the 
 the start of every session the page compares `pushManager.getSubscription()` with what it last
 sent and sends `push` again when they differ; `pushsubscriptionchange` is not relied on.
 
+`notify` is this device's choice, made on the phone: `all` (the default when absent), every
+request that ends, or `remote`, only those a phone started or steered. pic seals it into the
+device's row with the subscription and sends to a device only what both its `notify` and the
+setting `remote.notify` allow. `{"subscription":null}` turns the device's notifications off.
+
+The page keeps one service worker registration for each paired computer, at scope
+`/push/DEVICE/` (the pairing's device id), because a subscription belongs to one VAPID key and
+each computer has its own. The registration's scope also tells the service worker which computer a
+push came from, so the plaintext carries nothing about it. The browser decrypts the push (RFC
+8291) with keys it made for the subscription and hands the service worker the plaintext: no page
+or worker code decrypts, which is why vector 5 is checked by decrypting as a browser would. The
+page asks for permission only from a tap, and on iOS and iPadOS offers notifications only in the
+installed page. It sends `presence` at the start of every session as well as when it is hidden or
+shown.
+
 A subscription ends when the push service says so: a 404 or 410 (RFC 8030 section 7.3) removes it
 from the row, as do three refusals in a row with 400 or 403. Unpairing removes it with the row. A
 new VAPID key (after a reset) invalidates every subscription, which is why reset unpairs
@@ -608,8 +629,10 @@ conversation every 30 seconds. A push is sent once and never retried: it is a hi
 catches up from the journal whatever happened to it. The setting `remote.notify` is `all` (the
 default), `remote` (only requests a phone started or steered) or `off`.
 
-The page's service worker shows the notification with `tag` set to the conversation, and a tap
-opens the page at that conversation, where a normal session and `sync` begin.
+The page's service worker shows the notification with `tag` set to the device id and the
+conversation, and a tap opens the page at that conversation on that computer
+(`/#s=SESSION&c=DEVICE`, or a message to a page already open), where a normal session and `sync`
+begin.
 
 ## 6. The relay
 
@@ -985,3 +1008,10 @@ matches these.
 - `ack` and `response` to a `+W` command carry the new conversation in `session` (section 4).
 - The phone orders its commands per conversation, keeps unanswered ones in an IndexedDB outbox,
   and sends typed text as `prompt` with `streamingBehavior` (section 4).
+- Up `push` carries `notify`, `all` or `remote`, the device's own choice; pic applies it with
+  `remote.notify` (section 5).
+- The page sends `presence` at the start of every session (section 5).
+- The page refuses a `live` value behind an applied event, drops it when nothing is running,
+  and resets `rev` with each new session (section 4).
+- Push uses one service worker registration per paired computer, scoped `/push/DEVICE/`; the
+  notification's `tag` is the device id and the conversation (section 5). No change on the wire.

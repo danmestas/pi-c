@@ -6,7 +6,8 @@
 # was not reading when paired was posted. Sessions: an unknown key, the wrong channel, a replayed
 # and a reordered record, reconnecting and catching up from a cursor, a steer, an idle prompt, an
 # abort, unpairing at the terminal and from the phone, pic remote killed at any moment, and two
-# phones at once. Usage: test/pic/remote.sh [--no-faults]
+# phones at once. The reply as it streams, and notifications to a test push service.
+# Usage: test/pic/remote.sh [--no-faults]
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
 SERVER=${SERVER:?set SERVER to the fake_server binary}
@@ -51,14 +52,16 @@ gone() { # PID: wait up to 30 s for it to exit; its status in rc
 uq() { "$SQLITE3" "$HOME/.pic/pic.sqlite" "$1"; }
 
 if [ "$FAULTS" = 0 ]; then
-    # The release build reads the passphrase only from a terminal: without one, pic remote says so
-    # and pairs nothing. The rest needs PIC_TEST_PASSPHRASE, a dev build's seam.
+    # The release build: pic remote with no store yet says to pair first, and pairs nothing. The
+    # rest needs PIC_TEST_PASSPHRASE, a dev build's seam.
     if "$PIC" remote < /dev/null > "$T/notty.out" 2> "$T/notty.err"; then fail "release: pic remote ran with no terminal"; fi
     [ -s "$T/notty.err" ] || fail "release: no message"
     printf 'PASS: release: pic remote without a terminal exits with a message\n'
     exit 0
 fi
 export PIC_TEST_PASSPHRASE=remote-test-pass
+# Notifications go to the test push service on loopback, as often as a test asks.
+export PIC_TEST_RC_PUSH_HTTP=1 PIC_TEST_RC_PUSH_GAP_MS=0
 
 # One relay for the whole run; its deadline outlives the script.
 "$RELAY" "$T/relay.port" 600 test-invite > "$T/relay.out" 2> "$T/relay.err" &
@@ -520,6 +523,177 @@ named=$(grep -F '"key":"k-newconv-00000001"' "$T/ph1.run" | grep -o "\"session\"
 [ "$named" = "\"session\":\"$W2/$NEW\"" ] || fail "new conversation: the responses name $named, not $NEW"
 [ "$(q "SELECT count(*) FROM pic_submission WHERE request_key LIKE 'rc:%'")" = 1 ] || fail "new conversation: two requests"
 printf 'PASS: a phone starts a new conversation in any workspace pic knows; its key again starts nothing; one workspace is listed on its own\n'
+kill "$spid" 2> /dev/null
+DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
+
+# The reply as it streams: live values while it runs, rev rising, each the reply's text from its
+# offset (the last 8 KiB of it), none after the committed reply, which carries the text once.
+SAVE_DB=$DB SAVE_WS=$WS SAVE_LOG=$LOG SAVE_SPID=$spid SAVE_MODELS=$PIC_MODELS_FILE
+spid=
+{
+    ev() { printf 'event: %s\ndata: %s\n\n' "$1" "$2"; }
+    pause() { for p in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do ev ping '{"type": "ping"}'; done; }
+    delta() { ev content_block_delta "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"$1\"}}"; }
+    ev message_start '{"type":"message_start","message":{"id":"msg_l","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":5,"output_tokens":1}}}'
+    ev content_block_start '{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}'
+    for w in one two three four five six; do delta "$w "; pause; done
+    delta "$(head -c 9000 /dev/zero | tr '\0' y)"
+    pause
+    delta ' é end.'
+    ev content_block_stop '{"type":"content_block_stop","index":0}'
+    ev message_delta '{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":12}}'
+    ev message_stop '{"type":"message_stop"}'
+} > "$T/live.sse"
+serve "sse:$S/text.sse" "slow:$T/live.sse:25"
+pic ask 'live first' > /dev/null 2> "$T/askl.err" || fail "ask: $(cat "$T/askl.err")"
+SESSL="$DB/$(q "SELECT id FROM pic_session")"
+kill "$RP" # started again, so the phone's requests reach this model server
+gone "$RP"
+remote
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "session":"$SESSL"
+send {"type":"sync","session":"$SESSL","seq":-1}
+expect "running":false
+cmd k-live-00000000001 {"type":"command","session":"$SESSL","key":"k-live-00000000001","payload":{"type":"prompt","message":"stream it"}}
+expect "type":"live"
+expect "status":"answered"
+sleep 600
+EOS
+done_ok $PR live
+q "SELECT json_extract(body, '\$[0].text') FROM pic_entry WHERE kind IN ('answer', 'assistant') ORDER BY seq DESC LIMIT 1" | tr -d '\n' > "$T/final.txt"
+case "$(cat "$T/final.txt")" in "one two three four five six yyy"*"y é end.") ;; *) fail "live: the reply: $(head -c 80 "$T/final.txt")" ;; esac
+grep '^<- {"type":"live"' "$T/ph1.run" | sed 's/^<- //' > "$T/live.lines"
+{ printf '['; paste -sd, "$T/live.lines"; printf ']'; } > "$T/live.json"
+lq() { "$SQLITE3" :memory: "WITH l(k, v) AS (SELECT key, value FROM json_each(readfile('$T/live.json'))) $1"; }
+[ "$(lq 'SELECT count(*) FROM l')" -ge 4 ] || fail "live: values: $(lq 'SELECT count(*) FROM l')"
+[ "$(lq "SELECT count(*) FROM l WHERE json_extract(v, '\$.session') != '$SESSL'")" = 0 ] || fail "live: session"
+[ "$(lq "SELECT count(*) FROM l a JOIN l b ON b.k = a.k + 1 WHERE json_extract(b.v, '\$.payload.rev') <= json_extract(a.v, '\$.payload.rev')")" = 0 ] ||
+    fail "live: rev does not rise: $(lq "SELECT group_concat(json_extract(v, '\$.payload.rev')) FROM l")"
+[ "$(lq "SELECT count(*) FROM l WHERE substr(CAST(readfile('$T/final.txt') AS TEXT), json_extract(v, '\$.payload.offset') + 1,
+    length(json_extract(v, '\$.payload.text'))) != json_extract(v, '\$.payload.text')")" = 0 ] || fail "live: a value is not the reply's text"
+[ "$(lq "SELECT max(length(CAST(json_extract(v, '\$.payload.text') AS BLOB))) <= 8192 AND max(json_extract(v, '\$.payload.offset')) > 0 FROM l")" = 1 ] ||
+    fail "live: not the last 8 KiB: $(lq "SELECT group_concat(json_extract(v, '\$.payload.offset')) FROM l")"
+[ "$(lq "SELECT count(DISTINCT json_extract(v, '\$.payload.text')) = count(*) FROM l")" = 1 ] || fail "live: a value sent twice"
+reply=$(grep -n '"type":"message_end","seq":[0-9]*,"message":{"role":"assistant"' "$T/ph1.run" | tail -1)
+[ "$(grep '"type":"message_end"' "$T/ph1.run" | grep -c 'y é end\.')" = 1 ] || fail "live: the committed reply came more than once"
+case "$reply" in *'y é end.'*) ;; *) fail "live: the committed reply is not last: $reply" ;; esac
+lastlive=$(grep -n '^<- {"type":"live"' "$T/ph1.run" | tail -1 | cut -d: -f1)
+[ "$lastlive" -lt "${reply%%:*}" ] || fail "live: a value after the committed reply"
+rseq=$(printf '%s' "$reply" | sed 's/.*"seq":\([0-9]*\),"key".*/\1/')
+[ "$(lq "SELECT count(*) FROM l WHERE json_extract(v, '\$.seq') >= $rseq")" = 0 ] || fail "live: a value not behind the reply ($rseq)"
+ls "$(dirname "$DB")/$(basename "$DB").pic-leases/"*.live > /dev/null 2>&1 && fail "live: the file outlived the reply"
+printf 'PASS: the reply streams to the phone as live values: rev rising, the last 8 KiB, gone when it is committed\n'
+kill "$spid" 2> /dev/null
+
+# Notifications: a phone's subscription, sealed in its row, gets one line when a request ends (the
+# conversation's title, the reply's first line), as its notify and remote.notify allow, and none
+# while the page is showing; a push service that says the subscription is gone ends it.
+spid=
+serve "sse:$S/text.sse"
+pic ask 'push first' > /dev/null 2> "$T/askp.err" || fail "ask: $(cat "$T/askp.err")"
+SIDP=$(q "SELECT id FROM pic_session")
+SESSP="$DB/$SIDP"
+kill "$RP"
+gone "$RP"
+remote
+mkdir "$T/plog"
+"$SERVER" "$T/pport" "$T/plog" 300 status:201:- status:201:- status:201:- status:410:- status:201:- &
+bg $!
+i=0; until [ -s "$T/pport" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "push service did not start"; sleep 0.05; done
+EP="http://127.0.0.1:$(cat "$T/pport")/push/ph1"
+pushes() { ls "$T/plog" | grep -c '\.req$' || true; }
+none_for() { # MS: no push arrives for that long
+    sleep "$1"
+    [ "$(pushes)" = "$2" ] || fail "push: $(pushes) pushes, not $2"
+}
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "session":"$SESSP"
+send {"type":"push","payload":{"subscription":{"endpoint":"https://10.0.0.1/x","keys":{"p256dh":"AAAA","auth":"AAAA"}}}}
+expect "code":"bad_message"
+send $("$PHONE" "$T/ph1" pushkeys "$EP")
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR "push: subscribe"
+"$PIC" remote devices --json | grep -qF '"name":"Phone One","pairedMs"' || fail "push: devices"
+"$PIC" remote devices --json | grep -F '"notify":"all"' > /dev/null || fail "push: notify: $("$PIC" remote devices --json)"
+uq "SELECT sealed FROM picu_remote_device" | grep -qF 'push/ph1' && fail "push: the subscription is not sealed"
+# A request at the terminal ends: one push, its line decrypted as the phone's browser does.
+pic ask --session "$SIDP" 'from the desk' > /dev/null 2> "$T/askp2.err" || fail "ask: $(cat "$T/askp2.err")"
+await "$T/plog/1.req" 'Content-Length'
+"$PHONE" "$T/ph1" pushread "$T/plog/1.req" > "$T/push1.json" || fail "push: does not open"
+WSB=$(basename "$WS")
+[ "$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/push1.json'), '\$.v') || '|' || json_extract(readfile('$T/push1.json'), '\$.title') || '|' ||
+    json_extract(readfile('$T/push1.json'), '\$.body') || '|' || json_extract(readfile('$T/push1.json'), '\$.session')")" = "1|$WSB|Hello, \"world\"|$SESSP" ] ||
+    fail "push: plaintext: $(cat "$T/push1.json")"
+[ "$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/push1.json'), '\$.seq') = (SELECT 0)")" = 0 ] || fail "push: no seq"
+grep -qF 'TTL: 3600' "$T/plog/1.req" && grep -qF 'Urgency: normal' "$T/plog/1.req" && grep -q '^Topic: [A-Za-z0-9_-]\{22\}' "$T/plog/1.req" &&
+    grep -qF 'Authorization: vapid t=' "$T/plog/1.req" || fail "push: headers: $(head -12 "$T/plog/1.req")"
+grep -aqF 'from the desk' "$T/plog/1.req" && fail "push: the prompt reached the push service"
+printf 'PASS: a request that ends sends the phone one sealed line: the title, the reply'"'"'s first line, the conversation\n'
+# notify remote: a request at the terminal sends nothing; one from the phone does.
+script "$T/ph1" <<EOS
+send $("$PHONE" "$T/ph1" pushkeys "$EP" remote)
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR "push: remote"
+pic ask --session "$SIDP" 'desk again' > /dev/null 2> "$T/askp3.err" || fail "ask: $(cat "$T/askp3.err")"
+none_for 1.5 1
+script "$T/ph1" <<EOS
+cmd k-push-00000000001 {"type":"command","session":"$SESSP","key":"k-push-00000000001","payload":{"type":"prompt","message":"from the phone"}}
+expect "command":"prompt","success":true
+EOS
+done_ok $PR "push: phone prompt"
+until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-push-00000000001'" answered
+await "$T/plog/2.req" 'Content-Length'
+"$PHONE" "$T/ph1" pushread "$T/plog/2.req" | grep -qF '"body":"Hello, \"world\""' || fail "push: remote: $("$PHONE" "$T/ph1" pushread "$T/plog/2.req")"
+printf 'PASS: a phone that asks only for its own requests is not sent the terminal'"'"'s\n'
+# remote.notify off: nothing; the page showing: nothing; hidden again: a push.
+"$PIC" settings remote.notify off > /dev/null
+script "$T/ph1" <<EOS
+cmd k-push-00000000002 {"type":"command","session":"$SESSP","key":"k-push-00000000002","payload":{"type":"prompt","message":"muted"}}
+expect "command":"prompt","success":true
+EOS
+done_ok $PR "push: off"
+until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-push-00000000002'" answered
+none_for 1.5 2
+"$PIC" settings remote.notify all > /dev/null
+script "$T/ph1" <<EOS
+send {"type":"presence","payload":{"visible":true}}
+cmd k-push-00000000003 {"type":"command","session":"$SESSP","key":"k-push-00000000003","payload":{"type":"prompt","message":"looking"}}
+expect "command":"prompt","success":true
+waitfor $T/go-hidden
+send {"type":"presence","payload":{"visible":false}}
+cmd k-push-00000000004 {"type":"command","session":"$SESSP","key":"k-push-00000000004","payload":{"type":"prompt","message":"away"}}
+expect "command":"prompt","success":true
+EOS
+until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-push-00000000003'" answered
+none_for 1.5 2
+touch "$T/go-hidden"
+done_ok $PR "push: presence"
+until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-push-00000000004'" answered
+await "$T/plog/3.req" 'Content-Length'
+printf 'PASS: no notification while remote.notify is off or the page is showing; one once it is hidden\n'
+# The push service answers 410: the subscription is gone from the row, and nothing more is sent.
+script "$T/ph1" <<EOS
+cmd k-push-00000000005 {"type":"command","session":"$SESSP","key":"k-push-00000000005","payload":{"type":"prompt","message":"gone"}}
+expect "command":"prompt","success":true
+EOS
+done_ok $PR "push: gone"
+await "$T/plog/4.req" 'Content-Length'
+await "$RO" 'notifications to Phone One ended'
+"$PIC" remote devices --json | grep -qF '"notify":"' && fail "push: gone: still subscribed: $("$PIC" remote devices --json)"
+script "$T/ph1" <<EOS
+cmd k-push-00000000006 {"type":"command","session":"$SESSP","key":"k-push-00000000006","payload":{"type":"prompt","message":"after"}}
+expect "command":"prompt","success":true
+EOS
+done_ok $PR "push: after gone"
+until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-push-00000000006'" answered
+none_for 1.5 4
+printf 'PASS: a subscription the push service says is gone ends; nothing more is sent to it\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 

@@ -13,6 +13,11 @@ Two tables in `~/.pic/pic.sqlite`, both sealed with the credential store's key:
 | `picu_remote_key` | pic's static key, the mailbox id and owner token, by `name` | `remote-key:NAME` |
 | `picu_remote_device` | one paired phone: `id`, sealed JSON, `paired_ms`, `seen_ms` | `remote-device:HEX` |
 
+The device JSON is `{"name","static","channel","push"}`; `push` is `null` or
+`{"endpoint","p256dh","auth","notify"}`, rewritten in place (the row's `sealed` alone) when the
+phone sends `push` or the push service ends the subscription. The VAPID key is the `vapid` row of
+`picu_remote_key`, made with the others at the first pairing.
+
 Unpair deletes a device row and needs no key. Reset deletes both tables' rows in one transaction,
 then the mailbox at the relay (best effort; the relay drops an unused mailbox after 90 days).
 
@@ -58,6 +63,42 @@ cuts its wait short) and restamps every lane's queue, so what waited is posted r
 as 30 s stale. A relay that does not answer at the start is waited for on the same schedule; a
 refusal (an HTTP status) ends `pic remote`.
 
+## The reply as it streams
+
+The pic that runs a request publishes each reply's text in
+`<journal>.pic-leases/ID.live` (`pic_live_begin`, `pic_live_text`, `pic_live_end` in
+`src/store.c`, called around `provider->reply` in `src/loop.c` and from `pic_ev_delta`): the file
+is made at the first text with the line `pic-live 1 SEQ` (the journal's last entry when the reply
+began), the text is appended as it arrives (thinking is not), and the file is removed when the
+reply ends, before it is committed. A new reply is a new file (a new inode); one a dead process
+left is removed by the next reply's begin. It is not durable and nothing recovers it.
+
+`pic remote` reads it for each phone whose follow's last mark said a request runs, each tick, at
+most every 250 ms, and only when nothing waits on that phone's lane, so a value never queues behind
+another. It reads what grew, keeps the last 8 KiB on a character boundary (a character cut off at
+the end waits), counts the characters it dropped for `offset`, and sends `live` with the head's
+`seq` when the text grew and that `seq` is not behind an event the follow sent. `rev` is one
+counter for the process. Because the file goes before the commit and a tick runs the follow pass
+before the live read, no value follows the committed reply.
+
+## Notifications
+
+A request is announced when it ends while `pic remote` watches its journal: one admitted when the
+journal was first read, or one above the highest id then (`push_cut`), each once (`push_told`).
+The check runs when the journal's `data_version` changes, in one read transaction with the move of
+`push_cut` to just below the oldest request still admitted. A request that asked no model (no
+`pic_generation` row: a command the user ran) or was imported (`import-` key) is not announced.
+"Phone-caused" is a request key `rc:...` or an inbox row from `remote:...` delivered into it.
+
+Each device with a subscription gets one push unless its notify or `remote.notify` excludes the
+request, its confirmed session's last `presence` was visible, a 429 asked it to wait, or its
+conversation had one in the last 30 s (per device). The plaintext is built in the loop; a pusher
+thread, started at the first push, sends it with `pic_webpush_send` on its own connection and hands
+the outcome back, so a slow push service holds up nothing: no transaction, no lane, no request. The
+loop applies outcomes: 404 or 410 ends the subscription, as do three 400s or 403s in a row; 429
+holds the device for its `Retry-After` (60 s without one, a day at most); 413 sends once more with
+the line cut to 40 characters. Nothing else is sent again. At most 32 wait; more are dropped.
+
 ## The interface follows its conversation
 
 While none of its own requests runs, the interface keeps `pic attach --from end --format json` on
@@ -100,4 +141,7 @@ relay sends no `Pic-Peer`, 2 s. Deleting sooner loses `paired` for a phone that 
   each prompt is one request and the phone's copy equals a fresh sync. `remote-interop.sh` ends with
   the same check across a restart of the real Worker.
 - `PIC_TEST_PAIR_TTL` (seconds) shortens a pairing offer, and `PIC_TEST_RC_IDLE` (seconds) the dead
-  stream's timeout, for tests only.
+  stream's timeout, for tests only. `PIC_TEST_RC_PUSH_HTTP` lets a subscription name the test push
+  service on loopback (`test/pic/fake_server.c`), and `PIC_TEST_RC_PUSH_GAP_MS` shortens the 30 s
+  between notifications; `fake_phone pushkeys` subscribes and `fake_phone pushread` decrypts a push
+  as the browser would.

@@ -160,6 +160,8 @@ same way.
   it keeps running if `pic remote` stops. Steer a running request, queue a follow-up, and stop it
   with abort: these are delivered once, by whoever runs the conversation.
 - Ask for the conversation's state and messages.
+- Watch the reply as it is written, a few times a second; once it is complete the saved reply takes
+  its place.
 
 A paired phone can do what you can at the terminal. It can see every conversation of every
 workspace, and a prompt from it runs the model's tools as you, without any approval step a prompt
@@ -167,8 +169,28 @@ typed here would not have: it can run shell commands. Pair only a phone you woul
 keyboard to, and unpair it if it is lost. Hooks run as they do locally and see where a prompt came
 from. A phone cannot sign in or out of a provider, change settings, or pair or unpair devices.
 
-Text is shown when a reply is complete, not as it streams, and there are no notifications,
-images or other commands yet; they come later.
+Images and other commands are not carried yet; they come later.
+
+### Notifications
+
+When notifications are on in the phone's page, the phone gets one when a request ends: its lock
+screen shows the conversation's name (or the workspace's folder) and the first line of the reply,
+or how the request ended ("Stopped", "Failed: ..."). Nothing else is in it: no prompt, tool output
+or path. `pic remote` sends it straight to the phone's push service, encrypted so that only the
+phone can read it; the relay has no part in it.
+
+- On the phone, choose every request, or only those a phone started or steered. `pic settings
+  remote.notify remote` makes the second the most any phone gets from this computer, and `off`
+  sends none.
+- Nothing is sent while the page is open and showing on the phone, and at most one notification
+  for a conversation every 30 seconds.
+- Only requests that end while `pic remote` runs are announced; one that ended while it was
+  stopped is not announced later.
+- `pic remote devices` says which phones get notifications. When the push service says a phone's
+  subscription is gone, `pic remote` stops sending to it until the phone subscribes again.
+
+On an iPhone or iPad, notifications need iOS 16.4 or later and the page added to the Home Screen,
+paired from there.
 
 ### Unpairing
 
@@ -197,4 +219,4 @@ is the whole repair. A request the phone started keeps running.
 - Start a request with `pic send`: a follow-up to an idle conversation waits until a request runs
   there (`pic attach -i` starts one).
 - Reach a conversation in another workspace over ssh (a paired phone can).
-- Show text as it streams.
+- Show text as it streams over ssh or in `pic attach` (a paired phone shows it).

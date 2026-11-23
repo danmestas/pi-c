@@ -64,6 +64,12 @@ typedef struct pic_store {
      * request unfinished for the user to choose another key, model or wait
      * (the terminal's swap prompt), instead of failing it. */
     int hold_key_failures;
+    /* The reply streaming now, published for followers (pic_live_begin): its file, the journal's
+     * last entry when it began, and its descriptor (-1 before the first text, -2 when it cannot
+     * be written). NULL: no reply is streaming. */
+    char *live_path;
+    long long live_seq;
+    int live_fd;
     char err[PIC_ERR_CAP];
 } pic_store;
 
@@ -78,6 +84,14 @@ int pic_open_narrow(pic_store *s, const char *db_path);
 void pic_close(pic_store *s);
 /* SESSION's bell, <journal>.pic-leases/ID.bell (inbox.c rings it). */
 int pic_bell_path(pic_store *s, const char *session, char *out, size_t cap);
+/* SESSION's streamed reply, <journal>.pic-leases/ID.live (docs/dev/remote.md): made at the reply's
+ * first text, the line "pic-live 1 SEQ" (SEQ the journal's last entry when the reply began) and
+ * then the reply's text, appended as it arrives; removed when the reply ends. Not durable: it
+ * promises nothing. pic_live_begin removes one a dead process left. */
+int pic_live_path(pic_store *s, const char *session, char *out, size_t cap);
+void pic_live_begin(pic_store *s, const char *session, long long seq);
+void pic_live_text(pic_store *s, const char *text, size_t len);
+void pic_live_end(pic_store *s);
 /* A conversation's lease: the right to advance it (run its request, journal
  * work under way for it, cancel or compact it), held by one process at a
  * time and let go when the store closes or the process dies in any way.

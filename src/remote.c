@@ -31,6 +31,7 @@
 #include "sqlar.h"
 #include "sse.h"
 #include "userdb.h"
+#include "webpush.h"
 
 #define RMT_PAIR_TTL 600          /* an offer's lifetime, seconds */
 #define RMT_PAIR_FAILS 5          /* first messages that fail to verify before an offer ends */
@@ -51,6 +52,13 @@
 #define RMT_IDLE_S 45             /* a stream with no byte this long is dead: the relay comments every 15 s */
 #define RMT_BACKOFF_MAX_MS 60000LL
 #define RMT_JUMP_MS 10000LL       /* a tick this late, or a wall clock this far ahead: a sleep or a stop */
+#define RMT_LIVE_MS 250LL         /* at most one live value this often per phone */
+#define RMT_LIVE_KEEP 8192        /* the bytes of streamed text a live value carries */
+#define RMT_PUSH_GAP_MS 30000LL   /* at most one notification per conversation this often */
+#define RMT_PUSH_TTL 3600
+#define RMT_PUSH_QUEUE 32         /* notifications waiting to be sent; more are dropped */
+#define RMT_PUSH_REFUSED 3        /* 400s or 403s in a row that end a subscription */
+#define RMT_ENDPOINT 2048
 
 static volatile sig_atomic_t rmt_stop;
 
@@ -115,6 +123,10 @@ typedef struct {
     unsigned char stat[PIC_NOISE_PUB];
     unsigned char channel[16];
     long long paired_ms, seen_ms;
+    /* its push subscription (section 5): notify is "all" or "remote", "" for none */
+    char notify[8];
+    char endpoint[RMT_ENDPOINT];
+    unsigned char p256dh[PIC_WEBPUSH_PUB], auth[PIC_WEBPUSH_AUTH];
 } rmt_device;
 
 /* NAME's row: 0 with its public column in PUB (*PN bytes) and the opened secret in SEC (*SN
@@ -267,7 +279,7 @@ static int rmt_devices_load(rmt_device **out, int *n, int *bad, char *err, size_
     }
     while (sqlite3_step(q) == SQLITE_ROW) {
         rmt_device d;
-        char aad[64], *plain, *name = NULL, *stat = NULL, *chan = NULL;
+        char aad[64], *plain, *name = NULL, *stat = NULL, *chan = NULL, *push = NULL;
         size_t sn = (size_t)sqlite3_column_bytes(q, 1);
         int ok = 0;
         memset(&d, 0, sizeof d);
@@ -287,10 +299,27 @@ static int rmt_devices_load(rmt_device **out, int *n, int *bad, char *err, size_
             name = rmt_q("SELECT json_extract(?1, '$.name')", 1, plain);
             stat = rmt_q("SELECT json_extract(?1, '$.static')", 1, plain);
             chan = rmt_q("SELECT json_extract(?1, '$.channel')", 1, plain);
+            push = rmt_q("SELECT CASE json_type(?1, '$.push') WHEN 'object' THEN json_extract(?1, '$.push') END", 1, plain);
             ok = name && stat && chan && pic_b64u_dec(stat, strlen(stat), d.stat, sizeof d.stat) == PIC_NOISE_PUB &&
                  pic_b64u_dec(chan, strlen(chan), d.channel, sizeof d.channel) == 16;
             if (ok) {
                 (void)snprintf(d.name, sizeof d.name, "%s", name);
+            }
+            if (ok && push) { /* a subscription that does not read is none */
+                char *ep = rmt_q("SELECT json_extract(?1, '$.endpoint')", 1, push);
+                char *pk = rmt_q("SELECT json_extract(?1, '$.p256dh')", 1, push);
+                char *au = rmt_q("SELECT json_extract(?1, '$.auth')", 1, push);
+                char *nt = rmt_q("SELECT json_extract(?1, '$.notify')", 1, push);
+                if (ep && pk && au && nt && strlen(ep) < sizeof d.endpoint && (!strcmp(nt, "all") || !strcmp(nt, "remote")) &&
+                    pic_b64u_dec(pk, strlen(pk), d.p256dh, sizeof d.p256dh) == PIC_WEBPUSH_PUB &&
+                    pic_b64u_dec(au, strlen(au), d.auth, sizeof d.auth) == PIC_WEBPUSH_AUTH) {
+                    (void)snprintf(d.endpoint, sizeof d.endpoint, "%s", ep);
+                    (void)snprintf(d.notify, sizeof d.notify, "%s", nt);
+                }
+                free(ep);
+                free(pk);
+                free(au);
+                free(nt);
             }
             pic_cred_wipe(plain, sn - PIC_CRED_OVERHEAD);
         }
@@ -298,6 +327,7 @@ static int rmt_devices_load(rmt_device **out, int *n, int *bad, char *err, size_
         free(name);
         free(stat);
         free(chan);
+        free(push);
         if (!ok) {
             if (bad) {
                 (*bad)++;
@@ -321,10 +351,11 @@ static int rmt_devices_load(rmt_device **out, int *n, int *bad, char *err, size_
     return 0;
 }
 
-static int rmt_device_add(const rmt_device *d, char *err, size_t cap) {
+/* D's row sealed: a new one (ADD), or the existing one's sealed column replaced. 0, or -1 with err. */
+static int rmt_device_write(const rmt_device *d, int add, char *err, size_t cap) {
     sqlite3 *db = pic_userdb(err, cap);
     sqlite3_stmt *q = NULL;
-    char aad[64], stat[100], chan[32], *json;
+    char aad[64], stat[100], chan[32], pk[100], au[32], *json;
     unsigned char *box;
     size_t n;
     int rc = -1;
@@ -333,29 +364,42 @@ static int rmt_device_add(const rmt_device *d, char *err, size_t cap) {
     }
     pic_b64u_enc(d->stat, sizeof d->stat, stat);
     pic_b64u_enc(d->channel, sizeof d->channel, chan);
-    if (!(json = rmt_q("SELECT json_object('name', ?1, 'static', ?2, 'channel', ?3, 'push', json('null'))", 3, d->name, stat,
-                       chan))) {
+    pic_b64u_enc(d->p256dh, sizeof d->p256dh, pk);
+    pic_b64u_enc(d->auth, sizeof d->auth, au);
+    if (!(json = rmt_q("SELECT json_object('name', ?1, 'static', ?2, 'channel', ?3, 'push', CASE WHEN ?7 = '' THEN json('null')"
+                       " ELSE json_object('endpoint', ?4, 'p256dh', ?5, 'auth', ?6, 'notify', ?7) END)",
+                       7, d->name, stat, chan, d->endpoint, pk, au, d->notify))) {
         (void)snprintf(err, cap, "out of memory");
         return -1;
     }
     n = strlen(json);
     rmt_device_aad(d->id, aad);
     if ((box = malloc(n + PIC_CRED_OVERHEAD)) && pic_cred_box(aad, json, n, box, err, cap) == 0 &&
-        sqlite3_prepare_v2(db, "INSERT INTO picu_remote_device(id, sealed, paired_ms) VALUES(?1, ?2, ?3)", -1, &q, NULL) ==
-            SQLITE_OK) {
+        sqlite3_prepare_v2(db,
+                           add ? "INSERT INTO picu_remote_device(id, sealed, paired_ms) VALUES(?1, ?2, ?3)"
+                               : "UPDATE picu_remote_device SET sealed = ?2 WHERE id = ?1",
+                           -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_blob(q, 1, d->id, 16, SQLITE_STATIC);
         sqlite3_bind_blob(q, 2, box, (int)(n + PIC_CRED_OVERHEAD), SQLITE_STATIC);
-        sqlite3_bind_int64(q, 3, rmt_wall_ms());
+        if (add) {
+            sqlite3_bind_int64(q, 3, rmt_wall_ms());
+        }
         rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
         if (rc != 0) {
             (void)snprintf(err, cap, "%s", sqlite3_errmsg(db));
         }
     }
     sqlite3_finalize(q);
+    if (box) {
+        pic_cred_wipe(box, n + PIC_CRED_OVERHEAD);
+    }
     free(box);
+    pic_cred_wipe(json, n);
     free(json);
     return rc;
 }
+
+static int rmt_device_add(const rmt_device *d, char *err, size_t cap) { return rmt_device_write(d, 1, err, cap); }
 
 static void rmt_device_seen(const unsigned char id[16]) {
     sqlite3 *db = pic_userdb(NULL, 0);
@@ -972,11 +1016,20 @@ static int rmt_key_ok(const char *k) {
 /* ---- the serving state ------------------------------------------------------------------ */
 
 typedef struct {
+    long long *v;
+    int n, cap;
+} rmt_ids;
+
+typedef struct {
     char *path, *workspace;
     pic_store s;
     int open;
     char why[256];
     long long version;
+    /* requests seen ending (section 5's When): every one above cut or in open ends here once */
+    long long push_cut, push_version;
+    rmt_ids push_open; /* admitted when this journal was first read */
+    rmt_ids push_told; /* above cut, already notified */
 } rmt_journal;
 
 enum { CMD_INBOX = 1, CMD_PROMPT = 2 };
@@ -1013,7 +1066,44 @@ typedef struct {
     char *list_sent;
     rmt_cmd cmds[RMT_CMDS];
     int ncmds;
+    long long fev;  /* the highest seq of an event this follow sent */
+    int frunning;   /* what its last mark said */
+    /* the live value (section 4): the file read, its head, the text read and the last 8 KiB of it */
+    long long live_ms, live_seq, live_pos, live_sent, live_chars;
+    dev_t live_dev;
+    ino_t live_ino;
+    size_t live_head, live_len;
+    char live_buf[RMT_LIVE_KEEP + 1];
+    /* notifications (section 5) */
+    int visible;              /* the session's last presence */
+    int refused;              /* 400s and 403s in a row */
+    long long push_hold_ms;   /* nothing sent before this (a 429's Retry-After) */
+    struct {
+        unsigned long long conv;
+        long long ms;
+    } pushed[16];             /* the last notification per conversation */
 } rmt_dev;
+
+/* One notification on its way, and what came of it. */
+typedef struct {
+    unsigned char dev[16];
+    char endpoint[RMT_ENDPOINT];
+    unsigned char p256dh[PIC_WEBPUSH_PUB], auth[PIC_WEBPUSH_AUTH];
+    char topic[PIC_WEBPUSH_TOPIC];
+    char *title, *session, *payload; /* payload: the plaintext, made by rmt_push_queue */
+    long long seq;
+    int shortened;
+    pic_webpush_result res;
+} rmt_push;
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    rmt_push *todo[RMT_PUSH_QUEUE], *done[RMT_PUSH_QUEUE];
+    int ntodo, ndone, started;
+    pic_webpush_vapid vapid;
+    char subject[512];
+} rmt_pusher;
 
 typedef struct {
     const pic_remote_options *o;
@@ -1026,6 +1116,8 @@ typedef struct {
     int njs;
     long long user_version;
     int lockfd;
+    long long live_rev; /* every live value this process sends has a higher one */
+    rmt_pusher push;
 } rmt_state;
 
 static int rmt_send(rmt_state *st, rmt_dev *d, const char *json) {
@@ -1058,6 +1150,8 @@ static long long rmt_data_version(sqlite3 *db) {
     sqlite3_finalize(q);
     return v;
 }
+
+static void rmt_push_watch(rmt_journal *j);
 
 /* Every picu_workspace row whose path still holds that journal, opened narrowly once each. */
 static void rmt_journals_scan(rmt_state *st) {
@@ -1098,6 +1192,7 @@ static void rmt_journals_scan(rmt_state *st) {
             pic_transform_register(j->s.db) == 0) { /* the functions get_messages' queries call */
             j->open = 1;
             j->version = rmt_data_version(j->s.db);
+            rmt_push_watch(j);
         } else {
             (void)snprintf(j->why, sizeof j->why, "%s", j->s.err[0] ? j->s.err : "cannot open the journal");
             pic_close(&j->s);
@@ -1298,6 +1393,9 @@ static int rmt_emit(void *ctx, long long seq, const char *event) {
     rmt_emit_ctx *c = ctx;
     char s[32], *json;
     (void)snprintf(s, sizeof s, "%lld", seq);
+    if (seq > c->d->fev) {
+        c->d->fev = seq;
+    }
     /* The envelope's members before the payload: the sync's key, and for a person's message its
      * origin, remote:DEVICE for a phone's and local for any other (section 4). */
     static const char head[] =
@@ -1334,11 +1432,20 @@ static void rmt_follow_pass(rmt_state *st, rmt_dev *d) {
         rmt_error(st, d, NULL, "unavailable", "cannot read the conversation");
         return;
     }
+    d->frunning = running;
     (void)snprintf(s, sizeof s, "%lld", last);
     rmt_send_free(st, d,
                   rmt_q("SELECT json_patch('{}', json_object('type', 'sync', 'session', ?1, 'seq', CAST(?2 AS INTEGER), 'key',"
                         " nullif(?4, ''), 'payload', json_object('running', json(?3))))",
                         4, d->wsess, s, running ? "true" : "false", d->skey));
+}
+
+static void rmt_live_reset(rmt_dev *d) {
+    d->live_ino = 0;
+    d->live_dev = 0;
+    d->live_head = d->live_len = 0;
+    d->live_pos = d->live_chars = 0;
+    d->live_sent = -1;
 }
 
 static void rmt_unfollow(rmt_dev *d) {
@@ -1347,6 +1454,104 @@ static void rmt_unfollow(rmt_dev *d) {
     free(d->wsess);
     d->wsess = NULL;
     d->skey[0] = '\0';
+    d->fev = 0;
+    d->frunning = 0;
+    rmt_live_reset(d);
+}
+
+/* ---- the reply as it streams (section 4) -------------------------------------------------- */
+
+/* The characters in P's N bytes: the bytes that start one. */
+static long long rmt_chars(const char *p, size_t n) {
+    long long c = 0;
+    for (size_t i = 0; i < n; i++) {
+        c += ((unsigned char)p[i] & 0xC0) != 0x80;
+    }
+    return c;
+}
+
+/* D's live value, from the conversation's .live file (pic_live_path), while its last mark said a
+ * request runs: at most one every 250 ms, and only when nothing waits to be posted to it, so one
+ * value never queues behind another. A value is sent when the text grew; its seq is the entry the
+ * reply came after, never behind an event this follow sent. */
+static void rmt_live(rmt_state *st, rmt_dev *d) {
+    char path[4096];
+    struct stat sb;
+    long long now = rmt_mono_ms();
+    int fd;
+    if (!d->f || d->sess < 0 || !d->frunning || d->lane.qlen || now - d->live_ms < RMT_LIVE_MS ||
+        pic_live_path(&st->js[d->jx]->s, d->conv, path, sizeof path) != 0) {
+        return;
+    }
+    if ((fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)) < 0) {
+        rmt_live_reset(d); /* no reply is streaming */
+        return;
+    }
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        close(fd);
+        return;
+    }
+    if (sb.st_ino != d->live_ino || sb.st_dev != d->live_dev) { /* a new reply */
+        char head[64], *nl;
+        ssize_t n = pread(fd, head, sizeof head - 1, 0);
+        long long seq;
+        rmt_live_reset(d);
+        if (n <= 0 || !(nl = memchr(head, '\n', (size_t)n)) || (head[n] = '\0', sscanf(head, "pic-live 1 %lld", &seq) != 1)) {
+            close(fd); /* its head not written yet */
+            return;
+        }
+        d->live_ino = sb.st_ino;
+        d->live_dev = sb.st_dev;
+        d->live_head = (size_t)(nl - head) + 1;
+        d->live_seq = seq;
+    }
+    if ((long long)sb.st_size > (long long)d->live_head + d->live_pos) {
+        long long avail = (long long)sb.st_size - (long long)d->live_head - d->live_pos;
+        size_t want = avail > (1 << 20) ? (size_t)(1 << 20) : (size_t)avail;
+        char *tmp = malloc(d->live_len + want);
+        ssize_t got = -1;
+        if (tmp) {
+            memcpy(tmp, d->live_buf, d->live_len);
+            got = pread(fd, tmp + d->live_len, want, (off_t)((long long)d->live_head + d->live_pos));
+        }
+        if (got > 0) {
+            size_t keep = d->live_len + (size_t)got, i = keep, cut;
+            /* a character cut off at the end waits for its other bytes */
+            while (i > d->live_len && keep - i < 3 && ((unsigned char)tmp[i - 1] & 0xC0) == 0x80) {
+                i--;
+            }
+            if (i > d->live_len) {
+                unsigned char c = (unsigned char)tmp[i - 1];
+                size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+                if (keep - (i - 1) < need) {
+                    keep = i - 1;
+                }
+            }
+            d->live_pos += (long long)(keep - d->live_len);
+            cut = keep > RMT_LIVE_KEEP ? keep - RMT_LIVE_KEEP : 0;
+            while (cut < keep && ((unsigned char)tmp[cut] & 0xC0) == 0x80) {
+                cut++;
+            }
+            d->live_chars += rmt_chars(tmp, cut);
+            memmove(d->live_buf, tmp + cut, keep - cut);
+            d->live_len = keep - cut;
+        }
+        free(tmp);
+    }
+    close(fd);
+    if (d->live_len && d->live_pos != d->live_sent && d->live_seq >= d->fev) {
+        char seq[32], rev[32], off[32];
+        d->live_buf[d->live_len] = '\0';
+        (void)snprintf(seq, sizeof seq, "%lld", d->live_seq);
+        (void)snprintf(rev, sizeof rev, "%lld", ++st->live_rev);
+        (void)snprintf(off, sizeof off, "%lld", d->live_chars);
+        rmt_send_free(st, d,
+                      rmt_q("SELECT json_object('type', 'live', 'session', ?1, 'seq', CAST(?2 AS INTEGER), 'payload',"
+                            " json_object('rev', CAST(?3 AS INTEGER), 'offset', CAST(?4 AS INTEGER), 'text', ?5))",
+                            5, d->wsess, seq, rev, off, d->live_buf));
+        d->live_sent = d->live_pos;
+        d->live_ms = now;
+    }
 }
 
 /* ---- commands (section 4) ----------------------------------------------------------------- */
@@ -1858,6 +2063,522 @@ static void rmt_commands_poll(rmt_state *st, rmt_dev *d) {
 
 /* ---- a whole message from a phone -------------------------------------------------------- */
 
+/* ---- notifications (section 5) ------------------------------------------------------------ */
+
+static int rmt_ids_has(const rmt_ids *a, long long v) {
+    for (int i = 0; i < a->n; i++) {
+        if (a->v[i] == v) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void rmt_ids_add(rmt_ids *a, long long v) {
+    if (a->n == a->cap) {
+        long long *grown = realloc(a->v, (size_t)(a->cap = a->cap ? a->cap * 2 : 8) * sizeof *grown);
+        if (!grown) {
+            a->cap = a->n;
+            return;
+        }
+        a->v = grown;
+    }
+    a->v[a->n++] = v;
+}
+
+/* Drops V, or (BELOW) every value up to V. */
+static void rmt_ids_drop(rmt_ids *a, long long v, int below) {
+    int k = 0;
+    for (int i = 0; i < a->n; i++) {
+        if (below ? a->v[i] > v : a->v[i] != v) {
+            a->v[k++] = a->v[i];
+        }
+    }
+    a->n = k;
+}
+
+static long long rmt_push_gap_ms(void) {
+#ifdef PIC_FAULTS
+    if (getenv("PIC_TEST_RC_PUSH_GAP_MS")) { /* the tests' seam: several notifications for one conversation */
+        return atoll(getenv("PIC_TEST_RC_PUSH_GAP_MS"));
+    }
+#endif
+    return RMT_PUSH_GAP_MS;
+}
+
+/* Section 5's check of an endpoint; dev builds also take the tests' push service on loopback. */
+static int rmt_endpoint_ok(const char *ep) {
+#ifdef PIC_FAULTS
+    if (getenv("PIC_TEST_RC_PUSH_HTTP") && strncmp(ep, "http://127.0.0.1:", 17) == 0) {
+        return 1;
+    }
+#endif
+    return pic_webpush_endpoint_ok(ep);
+}
+
+/* The first line of TEXT that is not blank, its runs of white space made one space and its control
+ * characters removed, cut to MAX characters with an ellipsis; malloc'd ("" when none). */
+static char *rmt_one_line(const char *text, size_t max) {
+    size_t n = text ? strlen(text) : 0;
+    char *out = malloc(n + 4);
+    if (!out) {
+        return NULL;
+    }
+    for (size_t at = 0; at <= n;) {
+        size_t end = at, len = 0, chars = 0;
+        int space = 0, cut = 0;
+        while (end < n && text[end] != '\n') {
+            end++;
+        }
+        for (size_t i = at; i < end;) {
+            unsigned char c = (unsigned char)text[i];
+            size_t w = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+            if (i + w > end) {
+                w = end - i;
+            }
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f') {
+                space = len > 0;
+                i++;
+                continue;
+            }
+            if (c < 0x20 || c == 0x7f || (c == 0xC2 && w == 2 && (unsigned char)text[i + 1] < 0xA0) ||
+                (c & 0xC0) == 0x80) { /* C0, DEL, C1, a stray byte */
+                i += w;
+                continue;
+            }
+            if (chars + (size_t)space + 1 > max) {
+                cut = 1;
+                break;
+            }
+            if (space) {
+                out[len++] = ' ';
+                chars++;
+                space = 0;
+            }
+            memcpy(out + len, text + i, w);
+            len += w;
+            chars++;
+            i += w;
+        }
+        if (len) {
+            if (cut) {
+                memcpy(out + len, "\xe2\x80\xa6", 3);
+                len += 3;
+            }
+            out[len] = '\0';
+            return out;
+        }
+        at = end + 1;
+    }
+    out[0] = '\0';
+    return out;
+}
+
+static void rmt_push_free(rmt_push *p) {
+    if (p) {
+        free(p->title);
+        free(p->payload);
+        free(p->session);
+        pic_cred_wipe(p, sizeof *p);
+        free(p);
+    }
+}
+
+/* The pusher: one thread that sends what the loop queues, so a slow push service never holds up
+ * the loop, the relay's lanes or a request. It touches no database; the loop applies outcomes. */
+static void *rmt_pusher_main(void *arg) {
+    rmt_pusher *pu = arg;
+    char err[256];
+    pic_net *net = pic_net_new(err, sizeof err);
+    for (;;) {
+        rmt_push *p;
+        (void)pthread_mutex_lock(&pu->mu);
+        while (!pu->ntodo) {
+            (void)pthread_cond_wait(&pu->cv, &pu->mu);
+        }
+        p = pu->todo[0];
+        memmove(pu->todo, pu->todo + 1, (size_t)(pu->ntodo - 1) * sizeof *pu->todo);
+        pu->ntodo--;
+        (void)pthread_mutex_unlock(&pu->mu);
+        memset(&p->res, 0, sizeof p->res);
+        if (!net) {
+            p->res.outcome = PIC_WEBPUSH_FAILED;
+            (void)snprintf(p->res.err, sizeof p->res.err, "%s", err);
+        } else {
+            pic_webpush_sub sub;
+            sub.endpoint = p->endpoint;
+            memcpy(sub.p256dh, p->p256dh, sizeof sub.p256dh);
+            memcpy(sub.auth, p->auth, sizeof sub.auth);
+            (void)pic_webpush_send(net, &sub, &pu->vapid, p->topic, p->payload, strlen(p->payload), RMT_PUSH_TTL, &p->res);
+        }
+        (void)pthread_mutex_lock(&pu->mu);
+        if (pu->ndone < RMT_PUSH_QUEUE) {
+            pu->done[pu->ndone++] = p;
+            p = NULL;
+        }
+        (void)pthread_mutex_unlock(&pu->mu);
+        rmt_push_free(p);
+    }
+    return NULL;
+}
+
+/* Queues P for the pusher with its plaintext, {"v":1,"title","body","session","seq"} with BODY.
+ * P is the pusher's, or freed: 0 when queued, else -1. */
+static int rmt_push_queue(rmt_state *st, rmt_push *p, const char *body) {
+    rmt_pusher *pu = &st->push;
+    char seq[32];
+    int queued = 0;
+    (void)snprintf(seq, sizeof seq, "%lld", p->seq);
+    free(p->payload);
+    p->payload = rmt_q("SELECT json_object('v', 1, 'title', ?1, 'body', ?2, 'session', ?3, 'seq', CAST(?4 AS INTEGER))", 4, p->title,
+                    body, p->session, seq);
+    if (!p->payload) {
+        rmt_push_free(p);
+        return -1;
+    }
+    if (!pu->started) {
+        pthread_t t;
+        pthread_attr_t a;
+        (void)pthread_attr_init(&a);
+        (void)pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        pu->started = pthread_create(&t, &a, rmt_pusher_main, pu) == 0;
+        (void)pthread_attr_destroy(&a);
+        if (!pu->started) {
+            rmt_push_free(p);
+            return -1;
+        }
+    }
+    (void)pthread_mutex_lock(&pu->mu);
+    if (pu->ntodo < RMT_PUSH_QUEUE) { /* else dropped: a notification is a hint */
+        pu->todo[pu->ntodo++] = p;
+        queued = 1;
+        (void)pthread_cond_signal(&pu->cv);
+    }
+    (void)pthread_mutex_unlock(&pu->mu);
+    if (!queued) {
+        rmt_push_free(p);
+    }
+    return queued ? 0 : -1;
+}
+
+static unsigned long long rmt_hash(const char *s) {
+    unsigned long long h = 1469598103934665603ull;
+    while (*s) {
+        h = (h ^ (unsigned char)*s++) * 1099511628211ull;
+    }
+    return h;
+}
+
+/* A request ended in conversation CONV of J: one line to each device that wants it (its notify,
+ * remote.notify, not looking at the page, not one for this conversation in the last 30 s). */
+static void rmt_notify(rmt_state *st, rmt_journal *j, const char *conv, const char *name, int phone, long long seq,
+                       const char *body) {
+    char *setting = pic_setting("remote.notify"), *title, *sess;
+    const char *mode = setting && *setting ? setting : "all";
+    long long now = rmt_mono_ms();
+    unsigned long long h;
+    size_t n;
+    if (strcmp(mode, "off") == 0 || (strcmp(mode, "remote") == 0 && !phone)) {
+        free(setting);
+        return;
+    }
+    free(setting);
+    if (name && *name) {
+        title = rmt_one_line(name, 60);
+    } else {
+        size_t e = strlen(j->workspace);
+        char *base;
+        while (e > 1 && j->workspace[e - 1] == '/') {
+            e--;
+        }
+        base = strndup(j->workspace, e);
+        title = base ? rmt_one_line(strrchr(base, '/') ? strrchr(base, '/') + 1 : base, 60) : NULL;
+        free(base);
+    }
+    n = strlen(j->path) + strlen(conv) + 2;
+    if (!title || !(sess = malloc(n))) {
+        free(title);
+        return;
+    }
+    (void)snprintf(sess, n, "%s/%s", j->path, conv);
+    h = rmt_hash(sess);
+    for (int i = 0; i < st->ndevs; i++) {
+        rmt_dev *d = &st->devs[i];
+        rmt_push *p;
+        int slot = 0;
+        if (!d->alive || !d->d.notify[0] || (strcmp(d->d.notify, "remote") == 0 && !phone) || now < d->push_hold_ms ||
+            (d->sess >= 0 && st->sess[d->sess].confirmed && d->visible)) {
+            continue;
+        }
+        for (int k = 0; k < 16; k++) { /* this conversation's slot, else the oldest */
+            if (d->pushed[k].conv == h) {
+                slot = k;
+                break;
+            }
+            if (d->pushed[k].ms < d->pushed[slot].ms) {
+                slot = k;
+            }
+        }
+        if (d->pushed[slot].conv == h && d->pushed[slot].ms && now - d->pushed[slot].ms < rmt_push_gap_ms()) {
+            continue;
+        }
+        if (!(p = calloc(1, sizeof *p))) {
+            continue;
+        }
+        memcpy(p->dev, d->d.id, 16);
+        (void)snprintf(p->endpoint, sizeof p->endpoint, "%s", d->d.endpoint);
+        memcpy(p->p256dh, d->d.p256dh, sizeof p->p256dh);
+        memcpy(p->auth, d->d.auth, sizeof p->auth);
+        pic_webpush_topic(d->d.auth, sess, p->topic);
+        p->title = strdup(title);
+        p->session = strdup(sess);
+        p->seq = seq;
+        if (!p->title || !p->session) {
+            rmt_push_free(p);
+            continue;
+        }
+        if (rmt_push_queue(st, p, body) != 0) {
+            continue;
+        }
+        d->pushed[slot].conv = h;
+        d->pushed[slot].ms = now ? now : 1;
+    }
+    free(title);
+    free(sess);
+}
+
+/* What J holds of requests now, for watching them end: the last one, and those running. */
+static void rmt_push_watch(rmt_journal *j) {
+    sqlite3_stmt *q = NULL;
+    j->push_version = rmt_data_version(j->s.db);
+    if (sqlite3_prepare_v2(j->s.db, "SELECT coalesce(max(id), 0) FROM pic_submission", -1, &q, NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW) {
+        j->push_cut = sqlite3_column_int64(q, 0);
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (sqlite3_prepare_v2(j->s.db, "SELECT id FROM pic_submission WHERE status = 'admitted'", -1, &q, NULL) == SQLITE_OK) {
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            rmt_ids_add(&j->push_open, sqlite3_column_int64(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+}
+
+/* Requests of J that ended since the last look (section 5's When): ones running when pic remote
+ * first read the journal, and ones admitted after, each once. A request that asked no model
+ * (a command the user ran) or was imported ends nothing. One read transaction. */
+static void rmt_push_check(rmt_state *st, rmt_journal *j) {
+    sqlite3_stmt *q = NULL;
+    rmt_buf open = {NULL, 0, 0};
+    long long v = rmt_data_version(j->s.db);
+    if (v == j->push_version || sqlite3_exec(j->s.db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) {
+        return;
+    }
+    j->push_version = v;
+    (void)rmt_buf_add(&open, "[", 1);
+    for (int i = 0; i < j->push_open.n; i++) {
+        char one[32];
+        int k = snprintf(one, sizeof one, "%s%lld", i ? "," : "", j->push_open.v[i]);
+        (void)rmt_buf_add(&open, one, (size_t)k);
+    }
+    (void)rmt_buf_add(&open, "]", 2);
+    if (sqlite3_prepare_v2(
+            j->s.db,
+            "SELECT u.id, u.session_id, u.status, coalesce(u.error, ''), coalesce(u.stop_reason, ''),"
+            " u.request_key LIKE 'rc:%' OR EXISTS (SELECT 1 FROM pic_inbox i WHERE i.submission_id = u.id AND i.sender LIKE 'remote:%'),"
+            " coalesce((SELECT name FROM pic_session WHERE id = u.session_id), ''),"
+            " coalesce((SELECT max(seq) FROM pic_entry WHERE submission_id = u.id), 0),"
+            " (SELECT t FROM (SELECT e.seq AS seq, (SELECT group_concat(json_extract(c.value, '$.text'), '') FROM json_each(e.body) c"
+            "   WHERE json_extract(c.value, '$.type') = 'text') AS t FROM pic_entry e WHERE e.submission_id = u.id"
+            "   AND e.kind IN ('assistant', 'answer') AND json_valid(e.body)) WHERE trim(coalesce(t, '')) != '' ORDER BY seq DESC LIMIT 1)"
+            " FROM pic_submission u WHERE u.status != 'admitted' AND u.session_id IS NOT NULL"
+            " AND (u.id > ?1 OR u.id IN (SELECT value FROM json_each(?2))) AND u.request_key NOT LIKE 'import-%'"
+            " AND EXISTS (SELECT 1 FROM pic_generation g WHERE g.submission_id = u.id) ORDER BY u.id",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, j->push_cut);
+        sqlite3_bind_text(q, 2, open.buf, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            long long id = sqlite3_column_int64(q, 0);
+            const char *conv = (const char *)sqlite3_column_text(q, 1), *status = (const char *)sqlite3_column_text(q, 2);
+            const char *error = (const char *)sqlite3_column_text(q, 3), *stop = (const char *)sqlite3_column_text(q, 4);
+            const char *text = (const char *)sqlite3_column_text(q, 8);
+            char *body, *why = NULL;
+            if (rmt_ids_has(&j->push_open, id)) {
+                rmt_ids_drop(&j->push_open, id, 0);
+            } else if (rmt_ids_has(&j->push_told, id)) {
+                continue;
+            } else {
+                rmt_ids_add(&j->push_told, id);
+            }
+            if (!text) { /* no reply text: how it ended */
+                if (strcmp(status, "failed") == 0 && strcmp(error, "cancelled") != 0) {
+                    size_t n = strlen(error) + 16;
+                    if ((why = malloc(n))) {
+                        (void)snprintf(why, n, "Failed: %s", error);
+                    }
+                }
+                text = why ? why
+                       : strcmp(status, "failed") == 0 || strcmp(status, "stopped") == 0
+                           ? (strcmp(stop, "request_cap") == 0 ? "Reached the request cap" : "Stopped")
+                           : "Done";
+            }
+            body = rmt_one_line(text, 200);
+            if (body) {
+                rmt_notify(st, j, conv, (const char *)sqlite3_column_text(q, 6), sqlite3_column_int(q, 5),
+                           sqlite3_column_int64(q, 7), body);
+            }
+            free(body);
+            free(why);
+        }
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    /* Everything up to the oldest request still running has been looked at. */
+    if (sqlite3_prepare_v2(j->s.db,
+                           "SELECT coalesce((SELECT min(id) - 1 FROM pic_submission WHERE id > ?1 AND status = 'admitted'),"
+                           " (SELECT max(id) FROM pic_submission), ?1)",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, j->push_cut);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            j->push_cut = sqlite3_column_int64(q, 0);
+        }
+    }
+    sqlite3_finalize(q);
+    (void)sqlite3_exec(j->s.db, "COMMIT", NULL, NULL, NULL);
+    rmt_ids_drop(&j->push_told, j->push_cut, 1);
+    free(open.buf);
+}
+
+/* A device's subscription ends (gone at the push service, or refused three times). */
+static void rmt_push_end(rmt_dev *d, const char *why) {
+    char err[256];
+    d->d.notify[0] = '\0';
+    d->d.endpoint[0] = '\0';
+    memset(d->d.p256dh, 0, sizeof d->d.p256dh);
+    memset(d->d.auth, 0, sizeof d->d.auth);
+    d->refused = 0;
+    if (rmt_device_write(&d->d, 0, err, sizeof err) != 0) {
+        fprintf(stderr, "pic remote: %s\n", err);
+    }
+    printf("pic remote: notifications to %s ended: %s\n", d->d.name, why);
+    (void)fflush(stdout);
+}
+
+/* What the pusher made of what it sent. */
+static void rmt_push_results(rmt_state *st) {
+    rmt_pusher *pu = &st->push;
+    rmt_push *done[RMT_PUSH_QUEUE];
+    int n;
+    if (!pu->started) {
+        return;
+    }
+    (void)pthread_mutex_lock(&pu->mu);
+    n = pu->ndone;
+    memcpy(done, pu->done, (size_t)n * sizeof *done);
+    pu->ndone = 0;
+    (void)pthread_mutex_unlock(&pu->mu);
+    for (int i = 0; i < n; i++) {
+        rmt_push *p = done[i];
+        rmt_dev *d = NULL;
+        for (int k = 0; k < st->ndevs && !d; k++) {
+            d = st->devs[k].alive && memcmp(st->devs[k].d.id, p->dev, 16) == 0 ? &st->devs[k] : NULL;
+        }
+        if (d && strcmp(d->d.endpoint, p->endpoint) == 0) { /* still that subscription */
+            switch (p->res.outcome) {
+            case PIC_WEBPUSH_SENT:
+                d->refused = 0;
+                break;
+            case PIC_WEBPUSH_GONE:
+                rmt_push_end(d, p->res.err);
+                break;
+            case PIC_WEBPUSH_RETRY: {
+                long secs = p->res.retry_after >= 0 ? (p->res.retry_after > 86400 ? 86400 : p->res.retry_after) : 60;
+                d->push_hold_ms = rmt_mono_ms() + secs * 1000LL;
+                break;
+            }
+            case PIC_WEBPUSH_TOO_LARGE:
+                if (!p->shortened) { /* once more with a shorter line: a different push, not a retry */
+                    char *line = rmt_q("SELECT json_extract(?1, '$.body')", 1, p->payload), *cut = rmt_one_line(line, 40);
+                    free(line);
+                    p->shortened = 1;
+                    if (cut) {
+                        (void)rmt_push_queue(st, p, cut); /* P is the pusher's now, or freed */
+                        free(cut);
+                        p = NULL;
+                    }
+                }
+                break;
+            case PIC_WEBPUSH_FAILED:
+                if ((p->res.status == 400 || p->res.status == 403) && ++d->refused >= RMT_PUSH_REFUSED) {
+                    rmt_push_end(d, p->res.err);
+                }
+                break;
+            }
+        }
+        rmt_push_free(p);
+    }
+}
+
+/* push from the phone: its subscription and notify, or null to end it, sealed into its row. */
+static void rmt_push_set(rmt_state *st, rmt_dev *d, const char *payload) {
+    rmt_device nd = d->d;
+    char err[256], *t = payload ? rmt_q("SELECT json_type(?1, '$.subscription')", 1, payload) : NULL;
+    if (t && strcmp(t, "null") == 0) {
+        nd.notify[0] = '\0';
+        nd.endpoint[0] = '\0';
+        memset(nd.p256dh, 0, sizeof nd.p256dh);
+        memset(nd.auth, 0, sizeof nd.auth);
+    } else if (t && strcmp(t, "object") == 0) {
+        char *ep = rmt_q("SELECT CASE json_type(?1, '$.subscription.endpoint') WHEN 'text' THEN json_extract(?1, '$.subscription.endpoint') END",
+                         1, payload);
+        char *pk = rmt_q("SELECT CASE json_type(?1, '$.subscription.keys.p256dh') WHEN 'text' THEN json_extract(?1,"
+                         " '$.subscription.keys.p256dh') END",
+                         1, payload);
+        char *au = rmt_q("SELECT CASE json_type(?1, '$.subscription.keys.auth') WHEN 'text' THEN json_extract(?1,"
+                         " '$.subscription.keys.auth') END",
+                         1, payload);
+        char *nt = rmt_q("SELECT CASE WHEN json_type(?1, '$.notify') IS NULL THEN 'all' WHEN json_type(?1, '$.notify') = 'text'"
+                         " THEN json_extract(?1, '$.notify') END",
+                         1, payload);
+        int ok = ep && pk && au && nt && strlen(ep) < sizeof nd.endpoint && rmt_endpoint_ok(ep) &&
+                 (strcmp(nt, "all") == 0 || strcmp(nt, "remote") == 0) &&
+                 pic_b64u_dec(pk, strlen(pk), nd.p256dh, sizeof nd.p256dh) == PIC_WEBPUSH_PUB && pic_noise_pub_valid(nd.p256dh) &&
+                 pic_b64u_dec(au, strlen(au), nd.auth, sizeof nd.auth) == PIC_WEBPUSH_AUTH;
+        if (ok) {
+            (void)snprintf(nd.endpoint, sizeof nd.endpoint, "%s", ep);
+            (void)snprintf(nd.notify, sizeof nd.notify, "%s", nt);
+        }
+        free(ep);
+        free(pk);
+        free(au);
+        free(nt);
+        if (!ok) {
+            free(t);
+            rmt_error(st, d, NULL, "bad_message",
+                      "a push subscription is an https endpoint on port 443 with a host name, keys.p256dh (a P-256 public key)"
+                      " and keys.auth (16 bytes), and notify all or remote");
+            return;
+        }
+    } else {
+        free(t);
+        rmt_error(st, d, NULL, "bad_message", "push carries a subscription, or null");
+        return;
+    }
+    free(t);
+    if (strcmp(nd.notify, d->d.notify) == 0 && strcmp(nd.endpoint, d->d.endpoint) == 0 &&
+        memcmp(nd.p256dh, d->d.p256dh, sizeof nd.p256dh) == 0 && memcmp(nd.auth, d->d.auth, sizeof nd.auth) == 0) {
+        return;
+    }
+    if (rmt_device_write(&nd, 0, err, sizeof err) != 0) {
+        rmt_error(st, d, NULL, "failed", err);
+        return;
+    }
+    d->d = nd;
+    d->refused = 0;
+    d->push_hold_ms = 0;
+}
+
 static void rmt_unpair_device(rmt_state *st, int di, int tell);
 
 static void rmt_message(rmt_state *st, int si, const char *json) {
@@ -1873,6 +2594,7 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
             }
         }
         d->sess = si;
+        d->visible = 0; /* until its presence says */
         rmt_unfollow(d); /* the phone sends sync and sessions again in a new session */
         d->want_list = 0;
         free(d->list_sent);
@@ -1931,9 +2653,14 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
         rmt_env_free(&e);
         rmt_unpair_device(st, s->dev, 0);
         return;
-    } else if (strcmp(e.type, "presence") == 0 || strcmp(e.type, "push") == 0 || strcmp(e.type, "pair_ready") == 0 ||
-               strcmp(e.type, "fetch") == 0) {
-        /* presence and push serve notifications, and fetch scrolling back: later landings */
+    } else if (strcmp(e.type, "presence") == 0) {
+        char *v = e.payload ? rmt_q("SELECT json_type(?1, '$.visible')", 1, e.payload) : NULL;
+        d->visible = v && strcmp(v, "true") == 0;
+        free(v);
+    } else if (strcmp(e.type, "push") == 0) {
+        rmt_push_set(st, d, e.payload);
+    } else if (strcmp(e.type, "pair_ready") == 0 || strcmp(e.type, "fetch") == 0) {
+        /* fetch, scrolling back, is a later landing */
         if (strcmp(e.type, "fetch") == 0) {
             rmt_error(st, d, NULL, "not_available", "fetch is not carried yet");
         }
@@ -2353,10 +3080,17 @@ static void rmt_serve_tick(rmt_state *st) {
             if (d->want_list && !d->list_sent) { /* asked for now; looked at again each second */
                 rmt_list_check(st, d);
             }
+            rmt_live(st, d);
         }
         rmt_commands_poll(st, d);
         (void)rmt_lane_flush(&st->r, &d->lane);
     }
+    for (int i = 0; i < st->njs; i++) {
+        if (st->js[i]->open) {
+            rmt_push_check(st, st->js[i]);
+        }
+    }
+    rmt_push_results(st);
 }
 
 static int rmt_serve(const pic_remote_options *o, int detached) {
@@ -2399,6 +3133,14 @@ static int rmt_serve(const pic_remote_options *o, int detached) {
     (void)sigaction(SIGTERM, &sa, NULL);
     (void)signal(SIGPIPE, SIG_IGN);
     rmt_relay_init(&st.r, &st.k);
+    /* the pusher's VAPID key and the token's sub, the relay's origin (section 5) */
+    (void)pthread_mutex_init(&st.push.mu, NULL);
+    (void)pthread_cond_init(&st.push.cv, NULL);
+    memcpy(st.push.vapid.priv, st.k.vapid.priv, sizeof st.push.vapid.priv);
+    if (pic_webpush_origin(st.r.base, st.push.subject, sizeof st.push.subject) < 0) {
+        (void)snprintf(st.push.subject, sizeof st.push.subject, "%s", PIC_REMOTE_RELAY);
+    }
+    st.push.vapid.subject = st.push.subject;
     st.user_version = rmt_data_version(pic_userdb(NULL, 0));
     if (rmt_devices_sync(&st, 1) != 0) {
         fprintf(stderr, "pic remote: cannot read the paired devices\n");
@@ -3007,8 +3749,8 @@ static int rmt_devices(int json) {
             (void)snprintf(paired, sizeof paired, "%lld", list[i].paired_ms);
             (void)snprintf(seen, sizeof seen, "%lld", list[i].seen_ms);
             one = rmt_q("SELECT json_object('id', ?1, 'name', ?2, 'pairedMs', CAST(?3 AS INTEGER), 'seenMs', CAST(?4 AS INTEGER),"
-                        " 'origin', 'remote:' || ?5)",
-                        5, hex, list[i].name, paired, seen, idb);
+                        " 'origin', 'remote:' || ?5, 'notify', nullif(?6, ''))",
+                        6, hex, list[i].name, paired, seen, idb, list[i].notify);
             if (one) {
                 if (b.len > 1) {
                     (void)rmt_buf_add(&b, ",", 1);
@@ -3033,7 +3775,8 @@ static int rmt_devices(int json) {
             rmt_hex(list[i].id, 16, hex);
             rmt_when(list[i].paired_ms, paired, sizeof paired);
             rmt_when(list[i].seen_ms, seen, sizeof seen);
-            printf("%.8s  %-24s paired %s, last seen %s\n", hex, list[i].name, paired, seen);
+            printf("%.8s  %-24s paired %s, last seen %s%s\n", hex, list[i].name, paired, seen,
+                   !list[i].notify[0] ? "" : strcmp(list[i].notify, "remote") == 0 ? ", notifies for the phone's requests" : ", notifies");
         }
     }
     free(list);
