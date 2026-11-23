@@ -103,8 +103,8 @@ EOF2
 printf 'PASS: quitting during a stuck request cancels it and exits\n'
 
 # Slash menu and model picker: /mod completes with Tab; /model completes a
-# model name; Alt+P opens the picker (Ctrl+L redraws, as in Claude Code), typing filters, Enter picks, Ctrl+S
-# also saves the default; /copy copies the last reply.
+# model name; Alt+P opens the picker (Ctrl+L redraws, as in Claude Code), typing filters, Enter picks and saves it for the next conversation, Ctrl+S
+# says so; /copy copies the last reply.
 drive models <<'EOF2'
 expect pic fake/m
 send /mod
@@ -127,7 +127,7 @@ expect Select a model
 send fake
 expect ✓ m [fake]
 send \x13
-expect saved as the default
+expect already saved
 send /copy\r
 expect Error: No agent messages to copy yet.
 send \x04\x04
@@ -780,7 +780,6 @@ expect Some italic and bold with a
 wait 200
 send \x04\x04
 EOF2
-export TERM_PROGRAM=Apple_Terminal
 grep -aqE "$(printf '\033')\]8;id=pic[0-9a-f]+;https://example.com/page" "$T/links.tx" || fail "links: no OSC 8 hyperlink"
 printf 'PASS: links are OSC 8 hyperlinks where the terminal draws them\n'
 
@@ -1047,11 +1046,11 @@ printf 'PASS: fullscreen enters and leaves the alternate screen; the transcript 
 drive5 scroll 12 tui -c <<'EOF2'
 expect Hello, "world"
 send \e[5~
-expect Jump to latest message
+expect ↓ 
 send \e[1;5F
 wait 300
 send \e[<64;10;2M
-expect Jump to latest message
+expect ↓ 
 send \e[6~
 send \e[6~
 send \e[1;5H
@@ -1066,6 +1065,33 @@ EOF2
 grep -aqF "$(printf '\033]52;c;cGljIGZha2UvbQ==')" "$T/scroll.tx" || fail "fullscreen: the selection was not copied"
 printf 'PASS: fullscreen PageUp/PageDown, Ctrl+Home/End and the wheel scroll the transcript; a drag copies\n'
 
+# A Mac keyboard has no End key (Ctrl+Fn+Right is Spaces, Shift+PageDown is the
+# terminal's own scrollback): Ctrl+Shift+Down jumps to the latest message; so
+# does a click on the button at the right of the last row, and so does typing.
+drive5 macjump 12 tui -c <<'EOF2'
+expect Hello, "world"
+send \e[5~
+expect ↓ 
+send \e[1;6A
+expect pic fake/m
+send \e[1;6B
+expect Hello, "world"
+send \e[1;6A
+expect pic fake/m
+send \e[<0;78;7M
+send \e[<0;78;7m
+expect Hello, "world"
+send \e[1;6A
+expect pic fake/m
+send x
+expect Hello, "world"
+send \x7f
+send \x04\x04
+expect pic: conversation
+EOF2
+! grep -aqi "ctrl+shift+down" "$T/macjump.tx" || fail "macjump: the button names a key"
+printf 'PASS: Ctrl+Shift+Down, a click on the jump button and typing jump to the latest message\n'
+
 # The transcript scrolls while a reply streams: PageUp during the request
 # holds the view while the dock below keeps drawing; Ctrl+End follows again.
 drive5 stream 12 tui -c <<'EOF2'
@@ -1073,7 +1099,7 @@ expect Hello, "world"
 send again\r
 expect Hello
 send \e[5~
-expect Jump to latest message
+expect ↓ 
 expect Working
 send \e[1;5F
 expect Hello

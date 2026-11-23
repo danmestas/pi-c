@@ -44,6 +44,11 @@ here.
 
 ## Models
 
+- Pi starts a new conversation on its saved default model, and saves a pick only after a login or
+  when asked. pic saves every model you choose in the terminal interface and starts the next
+  conversation, `pic ask` and `pic -p` on it; `--model`, RPC `set_model` (unless it carries Pi's
+  `persist` option) and a phone save nothing, and the `rememberModel` setting turns it off
+  ([models](models.md#choosing-a-model)).
 - With no saved default, Pi takes the first provider in its list that has a key; pic prefers one
   whose key worked last time and passes over one that was refused, is out of credit or is
   rate-limited ([models](models.md#choosing-a-model)). Pi starts OpenRouter on

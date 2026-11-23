@@ -48,6 +48,11 @@ pic puts the terminal back when it exits, crashes or is suspended with Ctrl+Z. O
 leaves no chance to: if the terminal is left on a blank screen, or clicks print strange characters,
 type `reset` and press Enter.
 
+After you scroll up, a small ↓ button shows at the right end of the transcript's last row. Click it
+(when your terminal passes the mouse to pic), or type or press Enter, and the view follows the
+latest message again. Ctrl+End does too, and so does Ctrl+Shift+Down on a Mac keyboard, which has no
+End key; `/hotkeys` lists them.
+
 ## Links
 
 Links in replies, and URLs and file paths in replies and tool output, are clickable: Cmd-click on

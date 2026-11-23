@@ -6,7 +6,9 @@ Settings live in `~/.pic/pic.sqlite`. Read and change them with `pic settings [K
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `defaultModel` | `provider/id` | anthropic/claude-opus-5-5 | the model when `--model` is not given; `pic models --default NAME` or Ctrl+S in the model picker sets it |
+| `defaultModel` | `provider/id` | anthropic/claude-opus-5-5 | the model when `--model` is not given; `pic models --default NAME` sets it, and so does every model you choose in the terminal interface unless `rememberModel` is false (Ctrl+S in the picker saves it then) |
+| `rememberModel` | true, false | true | a model chosen in the terminal interface becomes `defaultModel`, so the next conversation starts on it |
+| `lastModel` | `provider/id` | none | written by pic: the model you last chose; while it equals `defaultModel` the first line says "your last choice" |
 | `defaultThinkingLevel` | level | medium | the thinking level when no per-model level is saved |
 | `thinkingLevel:MODEL` | level | none | the thinking level saved for one model, used before `defaultThinkingLevel` |
 | `passphraseCommand` | shell command | none | prints the credential store's passphrase (its first line) instead of asking on the terminal; `PIC_PASSPHRASE_COMMAND` wins |

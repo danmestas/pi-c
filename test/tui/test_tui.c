@@ -2610,7 +2610,7 @@ static void test_render_fullscreen(void)
     tui_render_draw_split(r, body, 3, 1, -1, 0, 4);
     got = fs_read();
     fs_has("page up row 1", got, ROW(1, "t2"));
-    fs_has("jump indicator", got, "Jump to latest message");
+    fs_has("jump button", got, "\xe2\x86\x93 ");
     fs_lacks("cursor hidden", got, SHOW);
     /* a commit does not move a view that was scrolled up */
     tui_render_commit(r, t123, 1);
@@ -3651,6 +3651,8 @@ static void test_keymap(void)
     check_str("shift+down pages down", resolved(m, TUI_MOD_SHIFT, "down", TUI_KEY_DOWN), "PAGEDOWN");
     check_str("shift+pageDown jumps to the end", resolved(m, TUI_MOD_SHIFT, "pageDown", TUI_KEY_PAGEDOWN), "CTRL_END");
     check_str("shift+pageUp jumps to the top", resolved(m, TUI_MOD_SHIFT, "pageUp", TUI_KEY_PAGEUP), "CTRL_HOME");
+    check_str("ctrl+shift+down jumps to the end (no End key needed)", resolved(m, TUI_MOD_CTRL | TUI_MOD_SHIFT, "down", TUI_KEY_DOWN), "CTRL_END");
+    check_str("ctrl+shift+up jumps to the top", resolved(m, TUI_MOD_CTRL | TUI_MOD_SHIFT, "up", TUI_KEY_UP), "CTRL_HOME");
     check_str("ctrl+q queues a follow-up (Alt+Enter needs Option as Meta)", resolved(m, TUI_MOD_CTRL, "q", TUI_KEY_OTHER), "ALT_ENTER");
     check_str("alt+enter still does", resolved(m, TUI_MOD_ALT, "enter", TUI_KEY_ALT_ENTER), "ALT_ENTER");
     check_str("alt+p opens the model picker", resolved(m, TUI_MOD_ALT, "p", TUI_KEY_OTHER), "CTRL_L");

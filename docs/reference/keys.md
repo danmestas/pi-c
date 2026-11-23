@@ -34,7 +34,7 @@ the same job, and Pi's stays as an alternate where it can; everything is overrid
 | `app.thinking.cycle` | Shift+Tab, Alt+T | Shift+Tab | Option+T is Claude Code's thinking toggle |
 | `app.model.cycleBackward` | Shift+Ctrl+P, Ctrl+N | Shift+Ctrl+P | terminals drop the Shift on a Ctrl chord |
 | `tui.altScreen.pageUp`/`pageDown` | PageUp/PageDown, Shift+Up/Shift+Down | PageUp/PageDown | Mac keyboards reach PageUp as Fn+Up, which not every terminal passes |
-| `tui.altScreen.top`/`bottom` | Ctrl+Home/Ctrl+End, Shift+PageUp/Shift+PageDown | Ctrl+Home/Ctrl+End | Mac keyboards have no End key; the "Jump to latest" hint names the bound keys |
+| `tui.altScreen.top`/`bottom` | Ctrl+Home/Ctrl+End, Shift+PageUp/Shift+PageDown, Ctrl+Shift+Up/Ctrl+Shift+Down | Ctrl+Home/Ctrl+End | A Mac keyboard has no End or PageDown key (Fn+Right, Fn+Down), macOS takes Ctrl+Fn+Right for Spaces, and Ghostty and Terminal.app take Shift+PageDown for their own scrollback; no Mac terminal or macOS shortcut takes Ctrl+Shift+Down. The jump-to-latest button names no key. Clicking it, or typing or pressing Enter while scrolled up, also jumps to the latest message |
 | Esc twice on an empty editor | `/rewind` | `/tree` | Claude Code's Esc Esc rewinds; the setting `doubleEscapeAction` takes Pi's `tree` (or `fork`, `none`) back |
 | `tui.altScreen.search` | Shift+Ctrl+F, Ctrl+F | Shift+Ctrl+F (Ctrl+F on Windows) | Mac Terminal sends no Shift+Ctrl+F; Ctrl+F is also `tui.editor.cursorRight`: in fullscreen it opens the search (Right still moves the cursor), in regular mode it stays cursor right |
 
@@ -139,6 +139,6 @@ effect, your `keybindings.json` included.
 | `tui.altScreen.searchNext` | enter, ctrl+g | Select the next search match |
 | `tui.altScreen.searchPrevious` | shift+enter, ctrl+shift+g | Select the previous search match |
 | `tui.altScreen.searchClose` | escape | Close transcript search |
-| `tui.altScreen.top` | ctrl+home, shift+pageUp | Scroll viewport to top |
-| `tui.altScreen.bottom` | ctrl+end, shift+pageDown | Scroll viewport to bottom |
+| `tui.altScreen.top` | ctrl+home, shift+pageUp, ctrl+shift+up | Scroll viewport to top |
+| `tui.altScreen.bottom` | ctrl+end, shift+pageDown, ctrl+shift+down | Scroll viewport to bottom |
 <!-- keys:end -->

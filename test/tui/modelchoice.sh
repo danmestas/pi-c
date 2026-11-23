@@ -4,7 +4,7 @@
 # yet); a refused key offers Alt+P, and the message goes to the model picked
 # instead of being dropped; the picker shows prices and key marks, ranks
 # exact and prefix matches first, shows models with no key once something is
-# typed, says when the default is saved and when the thinking level changes.
+# typed, says when the pick is saved and when the thinking level changes.
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
 SERVER=${SERVER:?set SERVER to the fake_server binary}
@@ -88,8 +88,8 @@ expect Select a model
 expect Prices: $ per million tokens in/out
 send flash-latest
 expect →   flash-latest [good]
-send \x13
-expect model good/flash-latest, saved as the default: new conversations
+send \r
+expect model good/flash-latest; new conversations start on it
 expect thinking level high: this model does not offer medium
 send \ep
 expect Select a model

@@ -378,6 +378,10 @@ char *pic_setting(const char *key) {
     return out;
 }
 
+int pic_model_remember(const char *model) {
+    return pic_setting_set("defaultModel", model) == 0 && pic_setting_set("lastModel", model) == 0 ? 0 : -1;
+}
+
 int pic_setting_set(const char *key, const char *value) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;

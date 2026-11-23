@@ -35,8 +35,8 @@ message and press Enter. With no key yet, it says so and how to get one.
 
 ## 3. Choose a model
 
-Alt+P opens the model picker: type to filter, Enter uses a model for now, Ctrl+S also saves it as
-your default. Each row shows its price per million tokens (in/out) and marks a provider with no
+Alt+P opens the model picker: type to filter, Enter uses a model, and the next conversation
+starts on it too. Each row shows its price per million tokens (in/out) and marks a provider with no
 key, a refused key or a ChatGPT plan. In a shell, `pic models` lists models and
 `pic models --default NAME` saves the default. [Models](models.md) says how pic picks one when you
 have not.

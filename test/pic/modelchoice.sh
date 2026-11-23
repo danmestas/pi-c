@@ -80,5 +80,11 @@ ANTHROPIC_API_KEY=pic-mc-bad OPENROUTER_API_KEY=pic-mc-or pic -p 'x' < /dev/null
 grep -qF 'pic: model openrouter/deepseek/deepseek-v4-flash (your saved default;' "$T/d.err" || fail "saved: $(cat "$T/d.err")"
 ANTHROPIC_API_KEY=pic-mc-bad pic --model anthropic/claude-haiku-5-5 -p 'x' < /dev/null > /dev/null 2> "$T/e.err" || :
 ! grep -qF 'pic: model ' "$T/e.err" || fail "--model: the model was echoed back: $(cat "$T/e.err")"
+pic models --last openrouter/deepseek/deepseek-v4-flash > /dev/null
+ANTHROPIC_API_KEY=pic-mc-bad OPENROUTER_API_KEY=pic-mc-or pic -p 'x' < /dev/null > /dev/null 2> "$T/l.err" || :
+grep -qF 'pic: model openrouter/deepseek/deepseek-v4-flash (your last choice;' "$T/l.err" || fail "last: $(cat "$T/l.err")"
+pic models --default openrouter/deepseek/deepseek-v4-flash > /dev/null
+ANTHROPIC_API_KEY=pic-mc-bad OPENROUTER_API_KEY=pic-mc-or pic -p 'x' < /dev/null > /dev/null 2> "$T/m.err" || :
+grep -qF '(your saved default;' "$T/m.err" || fail "default after last: $(cat "$T/m.err")"
 pic settings --unset defaultModel > /dev/null
-printf 'PASS: a saved default is named as the reason; --model is not echoed\n'
+printf 'PASS: a saved default and a last choice are named as the reason; --model is not echoed\n'

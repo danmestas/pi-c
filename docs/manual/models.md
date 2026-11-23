@@ -13,10 +13,15 @@ signed in to with a subscription ([sign-in](sign-in.md)). Other providers go in 
 
 ## Choosing a model
 
-`--model provider/id` picks the model for one command; `pic models --default NAME`, or Ctrl+S in the
-terminal interface's model picker, saves the default (setting `defaultModel`). `pic models` lists
-the models whose provider has a key, `--all` every one, and `--refresh` fetches Pi's catalog now. In
-the terminal interface, Alt+P or `/model` opens the picker and Ctrl+P cycles models;
+`--model provider/id` picks the model for one command and saves nothing. In the terminal interface,
+Alt+P or `/model` opens the picker, `/model NAME` switches, and Ctrl+P cycles models; whichever you
+choose, the next new conversation, `pic ask` and `pic -p` start on it, and the first line says so
+(`your last choice`). pic says this once, not at every Ctrl+P step. Resuming a conversation keeps
+that conversation's own model. A model changed by a client of `pic --mode rpc`, or from a phone
+through `pic remote`, saves nothing. To keep a fixed default instead, set `rememberModel` to false
+and save the default yourself with `pic models --default NAME`, or with Ctrl+S in the picker (which
+with `rememberModel` on only says it is already saved). `pic models` lists the models whose
+provider has a key, `--all` every one, and `--refresh` fetches Pi's catalog now;
 `/scoped-models` (or `pic scoped-models --set PATTERN...`) chooses the models Ctrl+P cycles.
 
 With no saved default (or one whose provider has no key), pic starts on a provider's own default
@@ -24,12 +29,12 @@ model, going down Pi's list of providers: the first whose key worked last time, 
 key has not failed, else any with a key. A key that was refused, is out of credit or is rate-limited
 is passed over. The terminal interface says which model and why on its first screen, `ask` and `-p`
 on stderr: `model openrouter/deepseek/deepseek-v4.1-flash (OPENROUTER_API_KEY is set; anthropic's
-key was refused)`. A saved default is always kept; when its key failed last time the line says so.
+key was refused)`. A saved default or last choice is always kept; when its key failed last time the line says so.
 
 The picker shows each model's price per million tokens, input/output, and marks a provider with no
 key, a refused key, no credit left, a rate limit or a ChatGPT plan. Models with no key appear once
 you type, after the ones you can use; exact and prefix matches come first. Choosing one with no key
-opens its login when you send. Saving a default says so, and if the new model does not offer the
+opens its login when you send. If the new model does not offer the
 thinking level you had, the line names the level it uses instead. `pic models --json` carries the
 same mark as `key`.
 
