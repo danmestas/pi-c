@@ -2089,7 +2089,7 @@ send /rc ssh\r
 expect Remote control over ssh
 expect @testmac.local
 expect then run: cd
-expect attach -i -c --format text
+expect --format text
 expect Remote Login is off. Turn on Remote Login: System Settings → General → Sharing
 expect install Tailscale to reach it from anywhere
 send c
