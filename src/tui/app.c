@@ -209,6 +209,7 @@ typedef struct {
     size_t *mp_order, mp_n;
     int nmodels, mp_open, mp_sel;
     int mp_all; /* the list holds models with no key too (the picker's) */
+    int told_remember; /* the line saying new conversations start on the model has been shown */
     int kp_model; /* m at the swap prompt: the model chosen next takes the refused message */
     char *last_msg; /* the last message sent, for a refused one to go to another model */
     char mp_filter[128], default_model[160];
@@ -2885,21 +2886,41 @@ static void filter_models(app *a) {
     a->mp_sel = 0;
 }
 
-static void use_model(app *a, int i, int save) {
+/* rememberModel (default true): a model chosen here is the one new conversations start on. */
+static int remember_model(void) {
+    char *v = pic_setting("rememberModel");
+    int on = !(v && strcmp(v, "false") == 0);
+    free(v);
+    return on;
+}
+
+/* Switches the conversation to model I. With rememberModel on the pick is also saved, so the next
+ * conversation starts on it (`pic models --last`); EXPLICIT is Ctrl+S, which with it off saves the
+ * default, as it always did. */
+static void use_model(app *a, int i, int explicit_save) {
     char before[16];
-    int offered = 0;
+    int offered = 0, remember = remember_model();
     ensure_level(a);
     (void)snprintf(before, sizeof before, "%s", a->level);
     (void)snprintf(a->model, sizeof a->model, "%s", a->mp_models[i]);
     a->window = a->mp_window[i];
-    if (save) {
-        const char *args[] = {"models", "--default", a->model, NULL};
+    if (remember || explicit_save) {
+        const char *args[] = {"models", remember ? "--last" : "--default", a->model, NULL};
         char *out = NULL;
         if (run_sync(a, args, &out) == 0) {
             (void)snprintf(a->default_model, sizeof a->default_model, "%s", a->model);
-            notice(a, GREEN, "model %s, saved as the default: new conversations, pic ask and pic -p start on it", a->model);
+            if (!remember) {
+                notice(a, GREEN, "model %s, saved as the default: new conversations, pic ask and pic -p start on it", a->model);
+            } else if (explicit_save) {
+                notice(a, GREEN, "model %s; already saved: new conversations, pic ask and pic -p start on it", a->model);
+            } else if (!a->told_remember) {
+                a->told_remember = 1;
+                notice(a, DIM, "model %s; new conversations start on it (rememberModel false stops this)", a->model);
+            } else {
+                notice(a, DIM, "model %s", a->model);
+            }
         } else {
-            notice(a, RED, "model %s, but it could not be saved as the default", a->model);
+            notice(a, RED, "model %s, but it could not be saved for the next conversation", a->model);
         }
         free(out);
     } else {
@@ -2990,7 +3011,8 @@ static void pump_refresh(app *a) {
 static void picker_lines(app *a, tui_lines *tail) {
     char line[1024];
     int first = a->mp_sel < 10 ? 0 : a->mp_sel - 9;
-    add_fit(tail, BOLD, "Select a model  (type to filter \xc2\xb7 enter: use \xc2\xb7 ctrl+s: use and save as default \xc2\xb7 esc)", a->cols);
+    add_fit(tail, BOLD, remember_model() ? "Select a model  (type to filter \xc2\xb7 enter: use; new conversations start on it \xc2\xb7 esc)"
+                       : "Select a model  (type to filter \xc2\xb7 enter: use \xc2\xb7 ctrl+s: use and save as default \xc2\xb7 esc)", a->cols);
     (void)snprintf(line, sizeof line, "> %s", a->mp_filter);
     add_fit(tail, "", line, a->cols);
     for (int r = 0; r < 10 && first + r < (int)a->mp_n; r++) {
@@ -4905,7 +4927,8 @@ static void ov_enter(app *a) {
     case OV_SETTINGS:
         if (strcmp(id, "defaultModel") == 0) {
             ov_free(a);
-            notice(a, DIM, "pick a model; ctrl+s in the picker saves it as the default");
+            notice(a, DIM, remember_model() ? "pick a model; new conversations start on the one you last chose"
+                                         : "pick a model; ctrl+s in the picker saves it as the default");
             open_models(a, NULL);
             return;
         } else if (strcmp(id, "defaultThinkingLevel") == 0) {

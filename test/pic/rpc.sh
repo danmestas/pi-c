@@ -247,6 +247,10 @@ printf 'PASS: compact mid-turn: the abort is journaled, then the compaction; Pi'
 # An image with the prompt, on a model that takes images.
 r=$(send '{"id":"sv","type":"set_model","provider":"fake","modelId":"v"}'; resp sv)
 shape model.json "$(get "$r" '$.data')" '$'
+[ -z "$("$PIC" settings defaultModel 2>/dev/null)" ] || fail "set_model saved a default without persist"
+r=$(send '{"id":"sp","type":"set_model","provider":"fake","modelId":"v","persist":true}'; resp sp)
+[ "$("$PIC" settings defaultModel)" = fake/v ] || fail "set_model persist: default not saved"
+"$PIC" settings --unset defaultModel; "$PIC" settings --unset lastModel
 send '{"id":"pi","type":"prompt","message":"see this","images":[{"type":"image","data":"'"$PNG"'","mimeType":"image/png"}]}'
 await "$EV" '"id":"pi"'
 i=0

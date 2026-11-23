@@ -848,6 +848,9 @@ static void set_model(const char *line) {
         fail(line, "set_model", msg);
     } else {
         rpc_use_model(name);
+        if (jbool(line, "$.persist") == 1) {
+            (void)pic_model_remember(name);
+        }
         ok(line, "set_model", l.objects[found]);
     }
     models_free(&l);
