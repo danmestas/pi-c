@@ -21,7 +21,7 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/ws" "$T/log" "$T/home"
 export HOME="$T/home" ANTHROPIC_API_KEY=pic-mouse-test-key PIC_MODELS_FILE="$T/models.json" PIC_MODEL_CATALOG=offline
 export T PIC_NO_NATIVE_CLIPBOARD=1
-unset SSH_CONNECTION SSH_CLIENT SSH_TTY TMUX
+unset SSH_CONNECTION SSH_CLIENT SSH_TTY TMUX TERM_PROGRAM
 TERM=xterm-256color # a real terminal always sets it; CI runners do not
 export TERM
 "$SERVER" "$T/port" "$T/log" 300 "sse:$S/text.sse" &
@@ -80,6 +80,37 @@ pic settings --unset mouse
 [ "$(count "$T/off.tx" '\e[?1000h')" -eq 0 ] || fail "mouse off: tracking was turned on"
 in_order "$T/off.tx" '\e[?1049h' '\e[?1007l' '\e[?1007h' '\e[?1049l' > /dev/null || fail "mouse off: alternate scroll not off, or not put back"
 printf 'PASS: the mouse setting off draws fullscreen without tracking or alternate scroll\n'
+
+# Apple's Terminal never passes Cmd-C to the program, and copies only its own selection: the mouse setting's
+# default (auto) leaves the mouse to it there, says so at start, and /mouse on still takes it; on overrides auto.
+(
+    export TERM_PROGRAM=Apple_Terminal
+    drive apple 24 <<'EOF'
+expect pic fake/m
+expect Terminal.app: the mouse is left to the terminal
+send /settings\r
+expect Mouse                      auto
+send \e
+wait 200
+send /mouse on\r
+expect Mouse on for this session
+send \x04\x04
+EOF
+    pic settings mouse on
+    drive apple_on 24 <<'EOF'
+expect pic fake/m
+send \x04\x04
+EOF
+    pic settings --unset mouse
+) || exit 1
+in_order "$T/apple.tx" '\e[?1049h' '\e[?1007l' 'Terminal.app: the mouse' 'Mouse on' > /dev/null ||
+    fail "Terminal.app: the mouse was not left to the terminal"
+[ "$(count "$T/apple.tx" '\e[?1000h')" -eq 1 ] || fail "Terminal.app: tracking was on before /mouse on"
+in_order "$T/apple.tx" 'Terminal.app: the mouse' '\e[?1000h' 'Mouse on' > /dev/null ||
+    fail "Terminal.app: /mouse on did not take the mouse"
+in_order "$T/apple_on.tx" '\e[?1049h' '\e[?1000h\e[?1002h\e[?1006h' > /dev/null || fail "Terminal.app, mouse on: no tracking"
+[ "$(count "$T/apple_on.tx" 'Terminal.app: the mouse')" -eq 0 ] || fail "Terminal.app, mouse on: the notice was shown"
+printf 'PASS: in Terminal.app the mouse is left to the terminal by default, with a notice at start; on takes it\n'
 
 # /mouse and Alt+M toggle it for the session; /mouse on|off sets it.
 drive toggle 24 <<'EOF'

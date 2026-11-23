@@ -44,6 +44,21 @@ that way. Without the mouse, PageUp, PageDown and the other scroll keys move the
 pic turns off the terminal's alternate scroll mode so the wheel does not walk through your prompt
 history; it is put back when pic exits.
 
+### Copying
+
+A drag in the transcript copies its text when you let go and says "Copied!"; Ctrl+X copies the last
+reply whole. The copy is pic's, not the terminal's, so the terminal's own Cmd-C has nothing selected:
+
+- **Ghostty** beeps. Shift-drag makes Ghostty's own selection instead, which Cmd-C copies. With
+  `keybind = performable:super+c=copy_to_clipboard` in Ghostty's config, Cmd-C copies only when
+  Ghostty has a selection and otherwise passes the key to the program instead of failing.
+- **iTerm2**: Option-drag makes iTerm2's own selection.
+- **Terminal.app** never passes Cmd-C to the program, so pic leaves the mouse to it by default (the
+  `mouse` setting's auto) and says so once at start: Terminal's selection, Cmd-C and
+  Cmd-double-click on a URL work as anywhere else, and the scroll keys move the transcript.
+  `/mouse on` gives pic the wheel and drag-to-copy for the session, and Fn-drag then still makes
+  Terminal's own selection; `pic settings mouse on` keeps it.
+
 pic puts the terminal back when it exits, crashes or is suspended with Ctrl+Z. Only a `kill -9`
 leaves no chance to: if the terminal is left on a blank screen, or clicks print strange characters,
 type `reset` and press Enter.
