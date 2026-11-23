@@ -540,6 +540,8 @@ char *pic_answer_text(pic_store *s, const char *request_key); /* malloc'd, or NU
 int pic_dump(pic_store *s);
 /* pic usage --by-trial: cost and tokens summed by trial arm. */
 int pic_usage_by_trial(pic_store *s, int json, FILE *out);
+/* pic usage --by-tool: each tool's calls and failures, and the tokens and cost of the requests that called it. */
+int pic_usage_by_tool(pic_store *s, int json, FILE *out);
 
 /* File history (filelog.c): what write and edit found in a file before they
  * touched it and what they left (pic_file_change), and restores that put

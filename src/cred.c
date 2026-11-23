@@ -700,11 +700,11 @@ static struct {
     char provider[PIC_CRED_PROVIDER_CAP], label[PIC_CRED_LABEL_CAP];
 } cred_overrides[CRED_OVERRIDES];
 
-void pic_cred_override(const char *provider, const char *label) {
+int pic_cred_override(const char *provider, const char *label) {
     int free_slot = -1;
     if (!provider) {
         memset(cred_overrides, 0, sizeof cred_overrides);
-        return;
+        return 0;
     }
     for (int i = 0; i < CRED_OVERRIDES; i++) {
         if (strcmp(cred_overrides[i].provider, provider) == 0) {
@@ -715,8 +715,11 @@ void pic_cred_override(const char *provider, const char *label) {
             free_slot = i;
         }
     }
-    if (free_slot < 0 || strlen(provider) >= PIC_CRED_PROVIDER_CAP || (label && strlen(label) >= PIC_CRED_LABEL_CAP)) {
-        return;
+    if (strlen(provider) >= PIC_CRED_PROVIDER_CAP || (label && strlen(label) >= PIC_CRED_LABEL_CAP)) {
+        return -1;
+    }
+    if (free_slot < 0) {
+        return label ? -1 : 0; /* every slot is taken by other providers: nothing to set, nothing to clear */
     }
     if (!label) {
         cred_overrides[free_slot].provider[0] = cred_overrides[free_slot].label[0] = '\0';
@@ -724,6 +727,7 @@ void pic_cred_override(const char *provider, const char *label) {
         (void)snprintf(cred_overrides[free_slot].provider, sizeof cred_overrides[free_slot].provider, "%s", provider);
         (void)snprintf(cred_overrides[free_slot].label, sizeof cred_overrides[free_slot].label, "%s", label);
     }
+    return 0;
 }
 
 /* PROVIDER's label for this process, or NULL. */

@@ -453,7 +453,7 @@ test-provider: run-provider-dev run-provider-rel
 # Check 5 links the core files alone with the vendored libraries (docs/dev/tiers.md).
 test-docs: export TIERS_CORE_LINK := $(PIC_REL_V) build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
 test-docs: export TIERS_LINK_ROOT := $(CURDIR)
-test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
+test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a build/pic/release/pic
 	sh test/pic/docs.sh
 	sh test/pic/tiers.sh
 	sh test/pic/tiers.sh --selftest

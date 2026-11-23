@@ -69,9 +69,9 @@
 typedef struct {
     char *buf;
     size_t len, cap;
-} text;
+} app_text;
 
-static int text_add(text *t, const char *s, size_t n) {
+static int text_add(app_text *t, const char *s, size_t n) {
     if (t->len + n + 1 > t->cap) {
         size_t cap = t->cap ? t->cap : 256;
         char *grown;
@@ -90,7 +90,7 @@ static int text_add(text *t, const char *s, size_t n) {
     return 0;
 }
 
-static void text_clear(text *t) {
+static void text_clear(app_text *t) {
     t->len = 0;
     if (t->buf) {
         t->buf[0] = '\0';
@@ -110,12 +110,12 @@ typedef struct {
     pid_t pid;
     int in;       /* a request's command pipe (Pi's RPC lines); -1 when it takes none */
     int out, err; /* read ends; -1 once closed */
-    text outbuf, errbuf;
+    app_text outbuf, errbuf;
     long long proc; /* its pic ps row; 0 when none */
-} child;
+} app_child;
 
 /* A request child's row ends with it (pic ps). */
-static void run_ended(child *c, int status) {
+static void run_ended(app_child *c, int status) {
     if (c->proc > 0) {
         pic_proc_end(c->proc, WIFEXITED(status) ? WEXITSTATUS(status) : -1, WIFSIGNALED(status) ? WTERMSIG(status) : 0);
         c->proc = 0;
@@ -133,10 +133,10 @@ typedef struct {
     tui_keys *keys;
     int cols, rows;
     /* the running request */
-    child run;
+    app_child run;
     int working, interrupted, seen_end;
-    text stream;          /* assistant text being streamed */
-    text thinking;        /* its thinking, shown dimmed while it streams */
+    app_text stream;          /* assistant text being streamed */
+    app_text thinking;        /* its thinking, shown dimmed while it streams */
     size_t stream_off;    /* bytes of it already committed: always whole lines */
     int stream_fence;     /* inside a ``` block at stream_off */
     long stop_at;         /* the request was interrupted at this time (ms), 0: not */
@@ -207,7 +207,7 @@ typedef struct {
     size_t *mp_order, mp_n;
     int nmodels, mp_open, mp_sel;
     char mp_filter[128], default_model[160];
-    child refresh; /* the background catalog refresh */
+    app_child refresh; /* the background catalog refresh */
     int refreshing;
     child keychk; /* the background free check of keys: pic auth status --refresh */
     int keychk_on, keychk_more; /* running; an all-keys check wanted when it ends */
@@ -229,7 +229,7 @@ typedef struct {
     long esc_at;      /* an Escape on an empty editor was pressed at this time (ms): a second one opens /tree */
     /* a "!" or "!!" command the user ran: its output is drawn live, then committed */
     struct {
-        child c; /* pic bash: its events are the output so far, then Pi's bash response */
+        app_child c; /* pic bash: its events are the output so far, then Pi's bash response */
         int running, cancelled, no_context, kill_level, got_resp, exit_code, has_exit;
         char *cmd, *live, *final;
         long kill_at;
@@ -260,7 +260,7 @@ typedef struct {
     char *lg_pending;
     tui_attachment *lg_pending_img;
     size_t lg_pending_n;
-    child lg_child;
+    app_child lg_child;
     /* /tree: the entry chosen (and a conversation that ends there) while Pi's
      * "Summarize branch?" is asked; custom: the editor's next line is the
      * summary's instructions */
@@ -452,7 +452,7 @@ static void commit_text(app *a, const char *prefix, const char *s) {
         return;
     }
     for (size_t i = 0; i < l.n; i++) {
-        text t = {NULL, 0, 0};
+        app_text t = {NULL, 0, 0};
         (void)text_add(&t, prefix, strlen(prefix));
         (void)text_add(&t, l.lines[i], strlen(l.lines[i]));
         if (*prefix) {
@@ -588,7 +588,7 @@ static void fmt_tokens(long long n, char *out, size_t cap) {
 }
 
 static void add_fit(tui_lines *l, const char *style, const char *s, int cols) {
-    text t = {NULL, 0, 0};
+    app_text t = {NULL, 0, 0};
     size_t fit = tui_fit(s, strlen(s), cols > 0 ? (size_t)cols : 1);
     (void)text_add(&t, style, strlen(style));
     (void)text_add(&t, s, fit);
@@ -867,7 +867,7 @@ static char hook_owner[64];
 
 /* argv for this pic with the journal, workspace and model, then ARGS. commands:
  * its stdin is a pipe (c->in) for Pi's RPC lines, else /dev/null. */
-static int spawn_in(app *a, child *c, const char *const *args, int commands) {
+static int spawn_in(app *a, app_child *c, const char *const *args, int commands) {
     const char *argv[200];
     char exec_s[16], window_s[24];
     int n = 0, out[2], err[2], in[2] = {-1, -1}, keyfd;
@@ -1011,12 +1011,12 @@ static int spawn_in(app *a, child *c, const char *const *args, int commands) {
     return 0;
 }
 
-static int spawn(app *a, child *c, const char *const *args) { return spawn_in(a, c, args, 0); }
+static int spawn(app *a, app_child *c, const char *const *args) { return spawn_in(a, c, args, 0); }
 
 /* Reads what is available; 1 when both pipes are closed. */
-static int drain(child *c) {
+static int drain(app_child *c) {
     int fds[2] = {c->out, c->err};
-    text *bufs[2] = {&c->outbuf, &c->errbuf};
+    app_text *bufs[2] = {&c->outbuf, &c->errbuf};
     for (int i = 0; i < 2; i++) {
         char buf[8192];
         ssize_t n = -1; /* read() assigns it whenever the loop condition is reached */
@@ -1042,7 +1042,7 @@ static int drain(child *c) {
 /* Runs pic with ARGS to the end; its stdout in *out (malloc'd). The exit
  * status, or -1. Stderr lines are shown as notices. */
 static int run_sync(app *a, const char *const *args, char **out) {
-    child c;
+    app_child c;
     int status = 0;
     *out = NULL;
     if (spawn(a, &c, args) != 0) {
@@ -1176,7 +1176,7 @@ static void bash_event(app *a, const char *ev) {
 static void bash_pump(app *a) {
     int status = 0, code;
     tui_bash b;
-    text *ob = &a->bash.c.outbuf;
+    app_text *ob = &a->bash.c.outbuf;
     size_t used = 0;
     if (!a->bash.running) {
         return;
@@ -1474,7 +1474,7 @@ static int send_command(app *a, const char *json) {
 /* {"type":TYPE,"message":MSG} as a line, MSG JSON-escaped through SQLite. */
 static int send_message(app *a, const char *type, const char *msg, const tui_attachment *images, size_t nimages) {
     sqlite3_stmt *q = NULL;
-    text arr = {NULL, 0, 0};
+    app_text arr = {NULL, 0, 0};
     int rc = -1;
     if (a->run.in < 0 ||
         sqlite3_prepare_v2(a->db, "SELECT json_object('type', ?1, 'message', ?2, 'images', json(?3))", -1, &q, NULL) !=
@@ -1642,7 +1642,7 @@ static long line_of(const char *hay, const char *needle) {
  * shifted by the earlier replacements. The tool has usually not run yet; when it has, the
  * replacement is found by its new text instead. */
 static char *edit_diff(app *a, const char *ev) {
-    text all = {NULL, 0, 0};
+    app_text all = {NULL, 0, 0};
     char *file = edit_file(a, ev);
     long delta = 0, total = 0;
     int width = 0;
@@ -3792,7 +3792,7 @@ static void trust_save(app *a, int trusted) {
 static int run_piped(const char *const *argv, const char *input, char **out) {
     int in[2], o[2];
     pid_t pid;
-    text got = {NULL, 0, 0};
+    app_text got = {NULL, 0, 0};
     size_t sent = 0, total = strlen(input);
     int status = 0;
     *out = NULL;
@@ -4593,7 +4593,7 @@ static int menu_key(app *a, const tui_key *k) {
 static void copy_text(const char *t) {
     static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     size_t n = strlen(t);
-    text osc = {NULL, 0, 0};
+    app_text osc = {NULL, 0, 0};
     (void)text_add(&osc, "\x1b]52;c;", 7);
     for (size_t i = 0; i < n; i += 3) {
         unsigned v = (unsigned)(unsigned char)t[i] << 16 | (i + 1 < n ? (unsigned)(unsigned char)t[i + 1] << 8 : 0) |
@@ -4785,7 +4785,7 @@ static int key_model_provider(const char *model, char *out, size_t cap, pic_mode
 static void key_run_replace(app *a, const char *provider, const char *label) {
     if (a->key_run[0] && strcmp(a->key_run_provider, provider) == 0) {
         (void)snprintf(a->key_run, sizeof a->key_run, "%s", label);
-        pic_cred_override(provider, label);
+        (void)pic_cred_override(provider, label); /* --key already holds its slot */
     }
 }
 
@@ -5395,7 +5395,7 @@ static void login_submit(app *a) {
             a->lg = LG_PASS_NEW;
             return;
         }
-        /* fall through: make the store with it */
+        /* fall through - make the store with it */
     case LG_PASS:
         if (login_unlock(a->lg_field, err, sizeof err) != 0) {
             (void)snprintf(a->lg_err, sizeof a->lg_err, "%s", err);
@@ -5490,7 +5490,7 @@ static void login_key_in(app *a, const tui_key *k) {
 
 /* The running sign-in's lines and, once it has ended, its result in place. */
 static void login_pump(app *a) {
-    child *c = &a->lg_child;
+    app_child *c = &a->lg_child;
     int done = drain(c), status = 0;
     char *nl;
     while (c->outbuf.buf && (nl = memchr(c->outbuf.buf, '\n', c->outbuf.len))) {
@@ -5640,7 +5640,7 @@ static void login(app *a, const char *arg) {
 }
 
 static int add_key_name(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
-    text *t = ctx;
+    app_text *t = ctx;
     (void)kind;
     (void)created_ms;
     (void)used_ms;
@@ -5655,7 +5655,7 @@ static int add_key_name(void *ctx, const char *name, const char *kind, long long
 static void logout(app *a, const char *arg) {
     pic_cred_source was;
     if (!*arg) {
-        text t = {NULL, 0, 0};
+        app_text t = {NULL, 0, 0};
         (void)pic_cred_each(add_key_name, &t);
         if (t.len) {
             notice(a, DIM, "Stored keys: %s. /logout PROVIDER removes one.", t.buf);
@@ -5709,7 +5709,7 @@ static void help_topic(app *a, const char *name) {
     tui_md_opts o;
     size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
     if (!md) {
-        text t = {NULL, 0, 0};
+        app_text t = {NULL, 0, 0};
         for (size_t i = 0; i < pic_help_count(); i++) {
             (void)text_add(&t, i ? ", " : "", i ? 2 : 0);
             (void)text_add(&t, pic_help_name(i), strlen(pic_help_name(i)));
@@ -5750,7 +5750,7 @@ static void app_command(app *a, char *line) {
             free(keys);
         }
         if (strcmp(line, "/help") == 0) {
-            text t = {NULL, 0, 0};
+            app_text t = {NULL, 0, 0};
             for (size_t i = 0; i < NCOMMANDS; i++) {
                 char row[256];
                 (void)snprintf(row, sizeof row, "/%-13s %-18s %s\n", commands[i].name, commands[i].hint, commands[i].what);
@@ -5816,7 +5816,7 @@ static void app_command(app *a, char *line) {
             if (ok) {
                 set_level(a, arg);
             } else {
-                text t = {NULL, 0, 0};
+                app_text t = {NULL, 0, 0};
                 for (int i = 0; i < a->nlvl; i++) {
                     (void)text_add(&t, i ? ", " : "", i ? 2 : 0);
                     (void)text_add(&t, a->lvls[i], strlen(a->lvls[i]));
@@ -5867,8 +5867,8 @@ static void app_command(app *a, char *line) {
     } else if (strcmp(line, "/changelog") == 0) {
         /* Pi's What's New: the entries oldest first, so the newest is next to
          * the editor, as markdown between two rules */
-        text all = {NULL, 0, 0};
-        text md = {NULL, 0, 0};
+        app_text all = {NULL, 0, 0};
+        app_text md = {NULL, 0, 0};
         tui_lines l = {NULL, 0, 0};
         tui_md_opts o;
         size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
@@ -6032,7 +6032,7 @@ static void submit(app *a, char *msg) { submit_mode(a, msg, 0, NULL, 0); }
 /* The texts come back to the editor in front of what is typed there,
  * blank-line separated, as Pi's restoreQueuedMessagesToEditor does. */
 static void restore_texts(app *a, char *const *texts, int n) {
-    text t = {NULL, 0, 0};
+    app_text t = {NULL, 0, 0};
     char *cur;
     for (int i = 0; i < n; i++) {
         (void)text_add(&t, texts[i], strlen(texts[i]));
@@ -6173,7 +6173,7 @@ static void external_editor(app *a) {
         if (f) {
             char buf[4096];
             size_t k;
-            text t = {NULL, 0, 0};
+            app_text t = {NULL, 0, 0};
             while ((k = fread(buf, 1, sizeof buf, f)) > 0) {
                 (void)text_add(&t, buf, k);
             }

@@ -20,6 +20,9 @@ Three switches help compare runs of pic against each other:
   request the invocation admits. `pic usage --by-trial [--json]` sums each arm's requests, input,
   output, cache read and cache write tokens, and cost, summary requests included. Pi's session
   format has no place for it on a message, so the Pi export leaves it out.
+- **Tools.** `pic usage --by-tool [--json]` shows where a run's tool calls go: per tool, its calls and
+  failures, and the requests that called it with their tokens and cost. A request that called two
+  tools counts toward both, so the rows do not add up to the total.
 - **A request cap.** `--max-requests N` (`PIC_MAX_REQUESTS`) stops a request cleanly before it would
   send its (N+1)th reply request. Retries of one request count once, summary requests not at all,
   and the count comes from the journal, so recovery after a crash keeps it. The request ends with

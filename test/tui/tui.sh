@@ -1231,8 +1231,30 @@ EOF2
 i=0
 until grep -q '^SessionEnd ' "$T/hooks.log" 2>/dev/null; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "hooks SIGTERM: no SessionEnd: $(cat "$T/hooks.log" 2>/dev/null)"; sleep 0.05; done
 [ "$(awk '{print $1, $3}' "$T/hooks.log" | tr '\n' ',')" = 'SessionStart startup,SessionEnd other,' ] || fail "hooks SIGTERM: $(cat "$T/hooks.log")"
+# SIGTERM after SessionStart has fired but before the first prompt is admitted (the hook is still
+# running): the conversation has no row in the journal yet, and SessionEnd still runs for it.
+cat > "$T/slow.sh" <<'SH'
+sh "$(dirname "$0")/hook.sh" SessionStart
+: > "$(dirname "$0")/ss.started"
+sleep 5
+SH
+printf '{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "sh %s/slow.sh"}]}],
+ "SessionEnd": [{"hooks": [{"type": "command", "command": "sh %s/hook.sh SessionEnd"}]}]}}\n' "$T" "$T" > "$HOME/.pic/hooks.json"
+for mode in regular fullscreen; do
+    rm -f "$T/hooks.log" "$T/ss.started"
+    PIC_LAUNCH_DELAY_MS=300 "$DRIVE" "$T/hooks-early-$mode.tx" 80 24 "$PIC" --tui-mode "$mode" --db "$T/j6" --workspace "$T/ws6" --model fake/m <<EOF2 ||
+expect pic fake/m
+send five\r
+waitfile $T/ss.started
+signal 15
+EOF2
+        fail "hooks early SIGTERM $mode: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/hooks-early-$mode.tx" | grep -v '^\s*$' | tail -8)"
+    i=0
+    until grep -q '^SessionEnd ' "$T/hooks.log" 2>/dev/null; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "hooks early SIGTERM $mode: no SessionEnd: $(cat "$T/hooks.log" 2>/dev/null)"; sleep 0.05; done
+    [ "$(awk '{print $1, $3}' "$T/hooks.log" | tr '\n' ',')" = 'SessionStart startup,SessionEnd other,' ] || fail "hooks early SIGTERM $mode: $(cat "$T/hooks.log")"
+done
 rm -f "$HOME/.pic/hooks.json"
-printf 'PASS: with hooks, both modes start each conversation once and end it on /new, on quit and on SIGTERM\n'
+printf 'PASS: with hooks, both modes start each conversation once and end it on /new, on quit and on SIGTERM, even before its first prompt\n'
 
 # /fork with no argument: Pi's "Fork from Message" picker of earlier user
 # messages. Enter on the newest forks the path before it into a new

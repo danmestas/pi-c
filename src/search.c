@@ -62,10 +62,10 @@ typedef struct {
     char buf[2048];
     const char *v[96];
     size_t n;
-} names;
+} search_names;
 
 /* Pi's comma list: trimmed, empty entries dropped. -1 when too long. */
-static int split_names(const char *csv, names *out) {
+static int split_names(const char *csv, search_names *out) {
     char *p;
     out->n = 0;
     if (strlen(csv) >= sizeof out->buf) {
@@ -120,7 +120,7 @@ static int entry_matches(const char *entry, const char *name) {
 static int is_modifier(const char *e) { return e[0] == '+' || e[0] == '-'; }
 
 /* Pi's applyToolModifiers over builtin indexes in SEL. */
-static void apply_modifiers(const names *entries, int sel[NTOOLS], size_t *n) {
+static void apply_modifiers(const search_names *entries, int sel[NTOOLS], size_t *n) {
     for (size_t i = 0; i < entries->n; i++) {
         const char *e = entries->v[i];
         int b;
@@ -144,7 +144,7 @@ static void apply_modifiers(const names *entries, int sel[NTOOLS], size_t *n) {
 }
 
 /* Pi's getToolListError. */
-static const char *list_error(const names *l, char *buf, size_t cap) {
+static const char *list_error(const search_names *l, char *buf, size_t cap) {
     size_t mods = 0;
     for (size_t i = 0; i < l->n; i++) {
         mods += is_modifier(l->v[i]) ? 1u : 0u;
@@ -166,7 +166,7 @@ static const char *list_error(const names *l, char *buf, size_t cap) {
 
 int pic_toolset_configure(const char *tools, const char *exclude, int no_tools, int no_builtin, const char *saved,
                           char *err, size_t errcap) {
-    names t, x, d;
+    search_names t, x, d;
     int sel[NTOOLS], seen[NTOOLS] = {0};
     size_t nsel = 0, mods = 0;
     const char *why;

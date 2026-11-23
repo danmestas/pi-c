@@ -71,6 +71,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--set` | PATTERN... | `scoped-models` | the models Ctrl+P cycles |
 | `--list` | | `bug`, `rewind` | the bug reports kept; a conversation's messages to rewind to |
 | `--by-trial` | | `usage` | requests, tokens and cost by trial label |
+| `--by-tool` | | `usage` | each tool's calls and failures, and the tokens and cost of the requests that called it |
 | `--dry-run` | | `prune` | report what would be dropped |
 | `--kill` | ID or `--all` | `ps` | stop a process pic started, by process group |
 | `--key` | KEY, LABEL | `send`; any other command | `send`: the message's idempotency key (default: a random one), the same key and command again being one message; before a command: the provider the model resolves to uses its key LABEL for this run, and a key it does not have is an error |
@@ -214,6 +215,8 @@ both work beside the pic that runs it, the terminal included.
 
 - `pic help [TOPIC]`: the manual and this reference, compiled in. `pic help` lists the topics.
 - `pic usage --by-trial [--json]`: requests, tokens (cache reads and writes too) and cost by trial.
+- `pic usage --by-tool [--json]`: per tool, its calls, its failures, and the requests that called it with their
+  tokens and cost.
 - `pic usage --lapse [--json]`: what lapse compaction saved, compacted lapses against held-out ones.
 - `pic prune [--dry-run]`: drop the bytes of images no request sends any more (compacted away) or
   older than `imageRetentionDays` (default 30, 0 never). pic also prunes at open, hourly.

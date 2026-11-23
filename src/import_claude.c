@@ -32,9 +32,9 @@
 typedef struct {
     char *buf;
     size_t len, cap;
-} buf;
+} claude_buf;
 
-static int icl_buf_add(buf *b, const char *s, size_t n) {
+static int icl_buf_add(claude_buf *b, const char *s, size_t n) {
     if (b->len + n + 1 > b->cap) {
         size_t cap = b->cap ? b->cap : 256;
         char *grown;
@@ -54,11 +54,11 @@ static int icl_buf_add(buf *b, const char *s, size_t n) {
 }
 
 /* S after SEP when B already holds something. */
-static int buf_join(buf *b, const char *sep, const char *s) {
+static int buf_join(claude_buf *b, const char *sep, const char *s) {
     return (b->len && icl_buf_add(b, sep, strlen(sep)) != 0) || icl_buf_add(b, s, strlen(s)) != 0 ? -1 : 0;
 }
 
-static void buf_clear(buf *b) {
+static void buf_clear(claude_buf *b) {
     b->len = 0;
     if (b->buf) {
         b->buf[0] = '\0';
@@ -73,13 +73,13 @@ typedef struct {
     sqlite3_int64 last;  /* the latest request */
     long turn;           /* its replies so far */
     int answered;        /* it ended with its answer */
-    buf user;            /* user text for the next request */
-    buf reply;           /* the reply being gathered: its JSON items, comma-separated */
+    claude_buf user;            /* user text for the next request */
+    claude_buf reply;           /* the reply being gathered: its JSON items, comma-separated */
     char *reply_mid;     /* its message id (NULL: none) */
-    buf after;           /* attachment text that arrived during it */
+    claude_buf after;           /* attachment text that arrived during it */
     long reply_calls;    /* its tool calls (rows of claude_call) */
     sqlite3_int64 batch; /* the written reply whose results are gathering (0: none) */
-    buf extra;           /* text for after the batch's last result */
+    claude_buf extra;           /* text for after the batch's last result */
     pic_claude_import *out;
 } importer;
 
@@ -344,7 +344,7 @@ static int open_request(importer *im) {
  * follow; without, the request's answer. */
 static int write_reply(importer *im) {
     const char *kind = im->reply_calls ? "assistant" : "answer";
-    buf body = {NULL, 0, 0};
+    claude_buf body = {NULL, 0, 0};
     sqlite3_int64 seq;
     int rc;
     if (!im->reply.len) {
@@ -567,7 +567,7 @@ static int assistant_record(importer *im, const char *line, const char *mid) {
  * else the next request's. */
 static int user_record(importer *im, const char *line) {
     sqlite3_stmt *q = NULL;
-    buf parts = {NULL, 0, 0};
+    claude_buf parts = {NULL, 0, 0};
     int step, rc = 0, results = 0, matched = 0;
     if (sqlite3_prepare_v2(
             im->s->db,
