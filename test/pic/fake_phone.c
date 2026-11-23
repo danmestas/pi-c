@@ -20,6 +20,7 @@
  *                            the six digits of the last pair_request)
  *         cmd KEY JSON       a command, sent again every 2 s and on each new session until it
  *                            has an ack or a response for KEY
+ *         cmdfile KEY FILE   cmd with the JSON in FILE (one too long for a line)
  *         expect TEXT        waits up to 30 s for a received message containing TEXT
  *         seen TEXT          waits up to 30 s for any message so far containing TEXT
  *         expectnot TEXT MS  fails if one containing TEXT arrives within MS
@@ -786,6 +787,30 @@ static int run(const char *dir) {
                 pend[npend].sent_ms = mono_ms();
                 send_raw(pend[npend].json);
                 npend++;
+            }
+        } else if (strcmp(l, "cmdfile") == 0 && arg && strchr(arg, ' ')) {
+            char *file = strchr(arg, ' '), *json = NULL;
+            FILE *f;
+            long len = 0;
+            *file++ = '\0';
+            if (!(f = fopen(file, "rb")) || fseek(f, 0, SEEK_END) != 0 || (len = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0 ||
+                !(json = malloc((size_t)len + 1)) || fread(json, 1, (size_t)len, f) != (size_t)len) {
+                die("cmdfile");
+            }
+            fclose(f);
+            json[len] = '\0';
+            json[strcspn(json, "\n")] = '\0';
+            while (!have_session) {
+                pump(100);
+            }
+            if (npend < 64) {
+                (void)snprintf(pend[npend].key, sizeof pend[npend].key, "%s", arg);
+                pend[npend].json = json;
+                pend[npend].sent_ms = mono_ms();
+                send_raw(pend[npend].json);
+                npend++;
+            } else {
+                free(json);
             }
         } else if (strcmp(l, "expect") == 0 && arg) {
             long long until = mono_ms() + 30000;

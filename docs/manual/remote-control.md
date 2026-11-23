@@ -210,6 +210,10 @@ same way.
 - Send a prompt. When the conversation is idle this starts a request, in a process of its own, so
   it keeps running if `pic remote` stops. Steer a running request, queue a follow-up, and stop it
   with abort: these are delivered once, by whoever runs the conversation.
+- Send photos with a message: the attach button offers the photo library and the camera, and on a
+  computer's browser you can paste or drop them. The page shrinks each one to the size models work
+  at before it is sent, up to eight a message. Images in the conversation, from the phone or pasted
+  at the terminal, show as thumbnails; tap one to see it whole.
 - Ask for the conversation's state and messages.
 - Watch the reply as it is written, a few times a second; once it is complete the saved reply takes
   its place.
@@ -221,7 +225,8 @@ keyboard to, and unpair it if it is lost. Hooks run as they do locally and see w
 from. A phone can add a device and unpair devices (see above and below); it cannot sign in or out of
 a provider or change settings.
 
-Images and other commands are not carried yet; they come later.
+Other commands are not carried yet; they come later. A `pic remote` from before images were
+carried does not say it takes them, and the page then offers no attach button.
 
 ### Notifications
 
@@ -252,8 +257,9 @@ the phone are not built yet, and that notification comes with them.
 `pic remote unpair ID` takes the first four or more hex characters of the id from `pic remote
 devices`, and `pic remote unpair --all` unpairs every phone. Neither needs a passphrase, and a
 running `pic remote` drops those phones within a second. In `/rc`, press `1` to `8` for the phone,
-then `y`. `pic remote reset` (in `/rc`, `R` then `y`) stops a running `pic remote`, unpairs every
-phone and deletes pic's remote keys and the mailbox at the relay.
+then `y`. `pic remote reset` (in `/rc`, `R` then `y`) unpairs every phone (a running `pic remote`
+tells each connected one, as unpair does), stops `pic remote` and deletes pic's remote keys and the
+mailbox at the relay.
 
 On a paired phone, Devices (in the page's menu) lists the paired devices, unpairs any one of them,
 or unpairs every device, that phone included: what to do when a phone is lost and another is at

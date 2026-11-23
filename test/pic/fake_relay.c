@@ -15,7 +15,7 @@
  *   cut         ends every open stream (the relay may end any stream at any time)
  *   drop-down   drops the next record posted to any down lane (the phone sees a gap)
  *   dup-up      delivers the next record posted to any up lane twice (a replay)
- *   state       200 with "mailboxes N channels N held N"
+ *   state       200 with "mailboxes N channels N held N up N" (up: the held records phones posted)
  *   channel?ID  204 when a channel with that id (b64u) exists in any mailbox, else 404
  *   down?MS     closes every connection and refuses new ones for MS (the network went away)
  *   mute?MS     open streams get nothing for MS, not even the keepalive (a connection that died
@@ -534,7 +534,7 @@ static void handle(conn *c, const char *method, const char *path, const char *he
             }
         } else if (strcmp(act, "state") == 0) {
             char s[128];
-            int nm = 0, nc = 0, nh = 0;
+            int nm = 0, nc = 0, nh = 0, nu = 0;
             for (int i = 0; i < MAX_MB; i++) {
                 if (mbs[i].used) {
                     nm++;
@@ -545,8 +545,9 @@ static void handle(conn *c, const char *method, const char *path, const char *he
             }
             for (int i = 0; i < MAX_HELD; i++) {
                 nh += hold[i].used;
+                nu += hold[i].used && hold[i].dir == UP;
             }
-            (void)snprintf(s, sizeof s, "\"mailboxes %d channels %d held %d\"", nm, nc, nh);
+            (void)snprintf(s, sizeof s, "\"mailboxes %d channels %d held %d up %d\"", nm, nc, nh, nu);
             reply(c, 200, "OK", NULL, s);
         } else {
             err_reply(c, 404, "not_found");
