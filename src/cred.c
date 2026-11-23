@@ -659,11 +659,7 @@ int pic_cred_rekey(const char *target, char *source, size_t scap, int *skipped, 
     if (!unlocked) {
         rc = unlock(0, err, errcap);
         if (rc == 1) { /* a new store is made in the source asked for */
-            char why[200] = "";
-            int r = create(db, target ? target : "keychain", 0, target ? err : why, target ? errcap : sizeof why);
-            if (r == -1 && !target) {
-                r = create(db, "file", 0, err, errcap);
-            }
+            int r = create(db, target ? target : "", 0, err, errcap);
             if (r == 2) {
                 (void)snprintf(err, errcap, "another pic made the credential store just now: run this again");
             }
@@ -697,9 +693,7 @@ int pic_cred_rekey(const char *target, char *source, size_t scap, int *skipped, 
     }
     rc = still_ours(db, err, errcap);
     if (rc == 0 && !pass) {
-        char why[200] = "";
-        made = target ? make_key(target, 0, &nm, err, errcap) == 0
-                      : make_key("keychain", 0, &nm, why, sizeof why) == 0 || make_key("file", 0, &nm, err, errcap) == 0;
+        made = make_key(target ? target : "", 0, &nm, err, errcap) == 0; /* "": a key the platform keeps, its choice */
         rc = made ? 0 : -1;
         if (!made) {
             (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);

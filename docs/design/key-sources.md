@@ -29,5 +29,18 @@ in every process, and against the first case no better than a key kept apart fro
 - A rekey reseals every sealed row (credentials, remote control's keys and devices) in one
   transaction; the old source is cleared only after the commit, and a new source that the commit
   did not take is cleared again. A row that did not open under the old key is left as it was.
-- An OS-free build supplies its own `secret_key` (and `secret_keep` when it can keep a key; when
-  it keeps a fixed boot key, `secret_keep` names that source and keeps nothing).
+- Every target stays fully featured. `cred.c` treats every source but `passphrase` as an opaque
+  name the platform gave, so a platform adds a key source in its own `secret_key`, `secret_keep`
+  and `secret_drop` without touching `cred.c`; `secret_keep(NULL)` is its choice for a new store
+  and `secret_keep("")` its choice of a source that keeps a key (the offer's yes). On a host the
+  key file is the portable source, working on any POSIX system; the Keychain or Secret Service is
+  an improvement taken when present.
+- A platform with no filesystem keeps the "file" key as a blob in a SQLite key database of its
+  own beside `pic.sqlite`, through its VFS, attached only to read the key, so a copied
+  `pic.sqlite` or backup still reveals nothing. Only a platform that has a single database and
+  nothing else may put the key in `pic.sqlite` itself, and then a copied database opens: that
+  platform loses the copied-database protection, and its documentation must say so.
+- An OS-free build that holds a fixed boot key has `secret_keep` name that source and keep
+  nothing; `cred.c` then fetches it.
+- `pic remote` opens a keychain or file store with no prompt, which `pic remote install` (a login
+  agent) will rely on.

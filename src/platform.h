@@ -54,9 +54,15 @@ typedef struct pic_platform {
      * (at most cap bytes) and its length into *len, with *how one of
      * PIC_SECRET_*; ASK->fresh: the store has no key yet (a typed passphrase
      * is asked twice). secret_keep keeps KEY, a new raw key, in the source
-     * WANT (NULL: this platform's choice for a new store) and names the
-     * source used in SOURCE: 0; or 1 when it keeps nothing and cred.c must
-     * fetch the key from SOURCE instead (a passphrase, a fixed boot key).
+     * WANT (NULL: this platform's choice for a new store; "": its choice of
+     * a source that keeps a key, never a passphrase) and names the source
+     * used in SOURCE: 0; or 1 when it keeps nothing and cred.c must fetch
+     * the key from SOURCE instead (a passphrase, a fixed boot key). cred.c
+     * treats every source but "passphrase" as opaque, so a platform adds a
+     * source here alone: the host's portable "file" works on any POSIX
+     * system and the keychain is used when present; a platform with no
+     * filesystem keeps the key as a blob in a key database of its own
+     * beside pic.sqlite, through its SQLite VFS.
      * secret_drop forgets what SOURCE keeps for the store, after the store
      * moved away from it. Each 0, or -1 with err. NULL: this build has no
      * source, and stored keys cannot be used. */

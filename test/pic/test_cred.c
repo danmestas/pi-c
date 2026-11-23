@@ -475,7 +475,7 @@ static int vault_keep(const char *want, const char *id, const unsigned char *key
         (void)snprintf(source, scap, "passphrase");
         return 1;
     }
-    if (want && strcmp(want, "vault") != 0) {
+    if (want && *want && strcmp(want, "vault") != 0) {
         (void)snprintf(err, errcap, "no source %s", want);
         return -1;
     }
@@ -622,12 +622,13 @@ static void test_sources(void) {
     typed_pass = 0;
     puts("ok the offer to stop asking is made once, and a no is remembered");
 
-    /* Back to the vault, rows again; a wrong passphrase cannot start one. */
+    /* Back to the platform's own choice (NULL: the offer's yes), rows again; a wrong passphrase
+     * cannot start one. cred.c names no source of the platform's. */
     pic_cred_lock();
     passphrase = "wrong horse";
-    assert(pic_cred_rekey("vault", source, sizeof source, &skipped, err, sizeof err) == -1 && !vault_has);
+    assert(pic_cred_rekey(NULL, source, sizeof source, &skipped, err, sizeof err) == -1 && !vault_has);
     passphrase = "correct horse";
-    assert(pic_cred_rekey("vault", source, sizeof source, &skipped, err, sizeof err) == 0 && vault_has);
+    assert(pic_cred_rekey(NULL, source, sizeof source, &skipped, err, sizeof err) == 0 && vault_has);
     assert(strcmp(source, "vault") == 0 && skipped == 0);
     pic_cred_lock();
     asked = 0;

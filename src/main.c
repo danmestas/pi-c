@@ -1103,8 +1103,8 @@ static int print_key(void *ctx, const char *name, const char *kind, long long cr
 static int rekey_command(const char *target) {
     char err[512] = "", source[32] = "";
     int skipped = 0, rc;
-    if (strcmp(target, "keychain") != 0 && strcmp(target, "file") != 0 && strcmp(target, "passphrase") != 0) {
-        fputs("usage: pic auth rekey keychain|file|passphrase\n", stderr);
+    if (!*target || strspn(target, "abcdefghijklmnopqrstuvwxyz0123456789-") != strlen(target)) {
+        fputs("usage: pic auth rekey keychain|file|passphrase\n", stderr); /* the platform names its sources */
         return 2;
     }
     pic_cred_offer_register(NULL); /* the passphrase typed here is the one being moved off */

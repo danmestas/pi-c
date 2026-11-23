@@ -134,6 +134,8 @@ grep -q 'now in your \(Keychain\|keyring\)' "$T/out/rk1.out" || fail "rk1: $(cat
 [ "$(source_of)" = "keychain none" ] || fail "rk1: the source is $(source_of)"
 [ ! -e "$HOME/.pic/master.key" ] || fail "rk1: the old key file was kept"
 ask rk1ask 'after the move to the keychain'
+pic rkbogus auth rekey vault < /dev/null && fail "rkbogus: a source this platform lacks was taken"
+grep -q 'no key source named "vault"' "$T/out/rkbogus.err" || fail "rkbogus: $(cat "$T/out/rkbogus.err")"
 pic rk1again auth rekey keychain < /dev/null || fail "rk1again: $(cat "$T/out/rk1again.err")"
 grep -q 'already in your' "$T/out/rk1again.out" || fail "rk1again: $(cat "$T/out/rk1again.out")"
 printf '%s\n' "$PASS" > "$T/pass"

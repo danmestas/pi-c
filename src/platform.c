@@ -682,6 +682,9 @@ static int host_secret_keep(const char *want, const char *id, const unsigned cha
         return 1;
     }
 #endif
+    if (want && !*want) {
+        want = NULL; /* "": a kept key, the keychain else the file */
+    }
     if (!want || strcmp(want, "keychain") == 0) {
         if (keychain_keep(id, key, why, sizeof why) == 0) {
             (void)snprintf(source, scap, "keychain");

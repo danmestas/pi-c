@@ -259,8 +259,9 @@ int pic_cred_quiet(char *err, size_t errcap);
 void pic_cred_passphrase_fd(int fd);
 /* The unlocked store's key source ("keychain", "file", "passphrase"), or "". */
 const char *pic_cred_source_name(void);
-/* Moves the master key to TARGET ("keychain", "file", "passphrase"; NULL: the
- * keychain, else the key file), resealing every sealed row (credentials and
+/* Moves the master key to TARGET ("passphrase", or a source the platform
+ * keeps a key in: on a host "keychain" or "file"; NULL: the platform's
+ * choice of those), resealing every sealed row (credentials and
  * remote control's keys and devices) in one transaction, unlocking first;
  * the old source stays readable until the commit, and is dropped after it. A
  * new store is made in TARGET. SOURCE gets the source used; *SKIPPED rows
