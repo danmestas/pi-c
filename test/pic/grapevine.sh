@@ -74,7 +74,7 @@ exists() { # FILE: wait up to 30s for it
         sleep 0.05
     done
 }
-q() { "$SQLITE3" "$DB" "$1"; }
+q() { "$SQLITE3" -cmd ".timeout 10000" "$DB" "$1"; } # waits out a pic's write lock instead of failing
 SQLITE3=${SQLITE3:-sqlite3}
 until_sql() { # SQL VALUE: wait up to 30s for the query to print VALUE
     i=0
@@ -241,11 +241,11 @@ pic check > /dev/null || fail "prompt: integrity"
 [ "$(pic send --key p4 prompt 'for rpc')" = "pending p4" ] || fail "prompt: rpc send"
 printf '{"type":"prompt","message":"rpc asks"}\n' | pic --model fake/m --mode rpc --session "$SID" > "$T/rpc" 2> "$T/rpc.err" &
 rpid=$!
+until_sql "SELECT state FROM pic_inbox WHERE msg_key = 'p4'" delivered
 until_sql "SELECT count(*) FROM pic_entry WHERE kind = 'user' AND body = 'for rpc'" 1
 until_sql "SELECT count(*) FROM pic_submission WHERE status = 'admitted'" 0
 kill "$rpid" 2>/dev/null || :
 wait "$rpid" 2>/dev/null || :
-[ "$(q "SELECT state FROM pic_inbox WHERE msg_key = 'p4'")" = delivered ] || fail "prompt: rpc did not deliver"
 printf 'PASS: a prompt through the inbox: refused or a steer while a request runs, the next request after it when sent idle (pic --mode rpc too)\n'
 
 # With the watch disabled, the stat fallback still delivers during a tool call.
