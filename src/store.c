@@ -269,6 +269,12 @@ static const char files_sql[] =
     "CREATE INDEX IF NOT EXISTS pic_file_change_restore ON pic_file_change(restore_id);"
     /* File bytes, once per distinct content (hash: SHA3-256, hex); sqlar rule. */
     "CREATE TABLE IF NOT EXISTS pic_blob(hash TEXT PRIMARY KEY, sz INTEGER NOT NULL, data BLOB NOT NULL);"
+    /* pic prune asks which bytes a change or restore names. */
+    "CREATE INDEX IF NOT EXISTS pic_file_change_pre ON pic_file_change(pre_hash);"
+    "CREATE INDEX IF NOT EXISTS pic_file_change_post ON pic_file_change(post_hash);"
+    /* Folders tied to a change: those a write created (they were missing when
+     * its call started), and, on a restore's file, those to remove with it. */
+    "CREATE TABLE IF NOT EXISTS pic_file_dir(change_id INTEGER NOT NULL, path TEXT NOT NULL, PRIMARY KEY(change_id, path));"
     /* A rewind's file restore of conversation session_id to before entry
      * to_seq, or the undoing of restore undoes. Journaled with its files
      * before any is touched; a dead process's started one is finished by the
@@ -1190,6 +1196,7 @@ int pic_open(pic_store *s, const char *db_path) {
         sqlite3_finalize(q);
         if (now - last >= 3600000LL || now < last) {
             (void)pic_prune(s, 0, &count, &bytes);
+            (void)pic_prune_files(s, 0, &count, &bytes);
             (void)pic_inbox_retain(s, now);
             s->err[0] = '\0';
         }

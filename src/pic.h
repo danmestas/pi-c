@@ -112,6 +112,12 @@ int pic_check_deep(pic_store *s);
  * and size; they show as "[image removed]". DRY_RUN only counts. The images
  * and bytes, in *count and *bytes. Its own transaction; never during a run. */
 int pic_prune(pic_store *s, int dry_run, long long *count, long long *bytes);
+/* Retention of stored file bytes (pic_blob): drops those no pic_file_change
+ * names (a change's pre-image, a restore's target) once they were stored before this function's previous
+ * mark an hour or more ago, so bytes a restore stored and has yet to journal
+ * are safe; then moves the mark. DRY_RUN only counts. Called after pic_prune,
+ * in its own transaction. */
+int pic_prune_files(pic_store *s, int dry_run, long long *count, long long *bytes);
 
 /* One assistant message from a provider, in two forms. native is what the
  * provider sent, journaled verbatim and replayed byte for byte to the same
@@ -295,6 +301,9 @@ typedef struct pic_executor {
     int (*remove)(void *state, const char *name);
     /* Creates directory name, whose parent exists (EEXIST if it is there). */
     int (*mkdir)(void *state, const char *name);
+    /* Removes directory name when it is empty (ENOTEMPTY otherwise, ENOTDIR
+     * for anything but a directory). */
+    int (*rmdir)(void *state, const char *name);
     /* Calls cb for each entry of directory name but "." and ".."; a nonzero
      * return from cb stops the listing and is returned. */
     int (*list)(void *state, const char *name, int (*cb)(void *cb_state, const char *entry), void *cb_state);
@@ -571,7 +580,11 @@ int pic_file_state_same(const pic_file_state *st, int exists, const char *hash);
 int pic_filelog_recorded(pic_store *s, sqlite3_int64 effect);
 /* Inside a transaction: EFFECT found PATH as PRE (a replay keeps the first);
  * then left it as POST. */
-int pic_filelog_before(pic_store *s, sqlite3_int64 effect, const char *path, const pic_file_state *pre);
+int pic_filelog_before(pic_store *s, sqlite3_int64 effect, const char *path, const pic_file_state *pre, const char *made);
+/* The folders above PATH that are missing now, outermost first, one per line
+ * (malloc'd), or NULL when there are none: what a write to PATH would create.
+ * Read before the transaction that records it (pic_filelog_before's MADE). */
+char *pic_filelog_new_dirs(const char *path);
 int pic_filelog_after(pic_store *s, sqlite3_int64 effect, const pic_file_state *post);
 /* One file a restore puts back: to exist with MODE and the stored bytes
  * HASH, or to be absent. */
@@ -584,6 +597,10 @@ typedef struct {
      * (outcome changed) unless it is still that when the restore is journaled. */
     int expect_exists;
     const char *expect_hash;
+    /* The first change (pic_file_change id) of a write or edit this restore
+     * undoes, 0 if unknown: when the file is deleted, the folders those
+     * writes created go with it if they are empty. */
+    sqlite3_int64 since;
 } pic_restore_target;
 typedef struct {
     sqlite3_int64 id;
@@ -602,7 +619,7 @@ typedef struct {
  * caller found it is journaled as changed and left); then puts each file
  * back that is still as it was found, and, when FORK_AT >= 0, forks SESSION at
  * FORK_AT (0: a new, empty conversation) in the transaction that ends it.
- * Fault points restore-planned, restore-wrote, restore-done. */
+ * Fault points restore-bytes-stored, restore-planned, restore-wrote, restore-done. */
 int pic_restore(pic_store *s, const char *session, sqlite3_int64 to_seq, sqlite3_int64 undoes, sqlite3_int64 fork_at,
                 const pic_restore_target *t, size_t n, pic_restore_result *out);
 /* Finishes the restores of SESSION a dead process left started (pic_lease

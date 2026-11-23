@@ -243,7 +243,7 @@ static int rw_plan(pic_store *s, rw_files *f, pic_rewind_report *r, pic_restore_
             }
             continue;
         }
-        t[n++] = (pic_restore_target){x->path, x->exists, x->mode, x->hash, x->now_exists, x->now_hash};
+        t[n++] = (pic_restore_target){x->path, x->exists, x->mode, x->hash, x->now_exists, x->now_hash, x->first};
     }
     *out = t;
     *nout = n;
@@ -391,6 +391,9 @@ int pic_rewind_undo(pic_store *s, const char *session, int force_partial, pic_re
     sqlite3_finalize(q);
     if (rc == 0) {
         rc = rw_plan(s, &f, r, &t, &nt);
+    }
+    for (size_t i = 0; i < nt; i++) {
+        t[i].since = 0; /* the writes an undo's files came from are not its to remove folders for */
     }
     if (rc == 0 && (!r->nrefused || force_partial)) {
         r->applied = 1;

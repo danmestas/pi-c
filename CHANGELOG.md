@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-23
+
+- Rewind now tidies up after itself: when it deletes a file a write created, it also removes the folders that write made if they are empty (never one that was there before, or one that holds anything else), and `pic prune` drops the saved file contents that no rewind or undo can reach any more.
+
 ## 2026-11-22
 
 - Check a key without spending anything: `pic auth status --check` asks every provider about every key at once and shows what comes back (`$4.12 left` for OpenRouter, a balance for DeepSeek, `valid, checked 2 min ago` for the rest, or that the key is refused). The terminal interface checks the key in use when it starts and the others when you open `/key`, in the background and at most once in ten minutes, never in print, JSON or RPC mode; see `pic help named-keys`.

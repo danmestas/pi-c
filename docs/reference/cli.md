@@ -219,7 +219,8 @@ both work beside the pic that runs it, the terminal included.
   tokens and cost.
 - `pic usage --lapse [--json]`: what lapse compaction saved, compacted lapses against held-out ones.
 - `pic prune [--dry-run]`: drop the bytes of images no request sends any more (compacted away) or
-  older than `imageRetentionDays` (default 30, 0 never). pic also prunes at open, hourly.
+  older than `imageRetentionDays` (default 30, 0 never), and the saved file contents (for
+  [rewind](../manual/rewind.md)) that no rewind or undo can reach. pic also prunes at open, hourly.
 - `pic bug [--list | TEXT]`: a bug report kept in `~/.pic/pic.sqlite`, sent nowhere.
 
 ### Internal commands

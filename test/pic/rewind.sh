@@ -327,6 +327,74 @@ printf '{"id":"r3","type":"rewind","entryId":"%s","mode":"sideways"}\n' "$e1" | 
 grep -q '"success":false,"error":"mode must be both, conversation or files"' "$T/rpc.out" || fail "rpc: bad mode: $(cat "$T/rpc.out")"
 printf 'PASS: the RPC command rewind\n'
 
+# ---- stored bytes: pic prune drops what no change or restore names -----------
+# Bytes unreferenced for a whole prune interval go; the bytes of every change
+# and restore stay, so an undo still has what it needs.
+blobs() { "$SQL" "$DB" "SELECT count(*) FROM pic_blob"; }
+backdate() { "$SQL" "$DB" "UPDATE pic_meta SET value = '0' WHERE key = 'blob_mark_ms'"; }
+fresh
+printf 'v0' > "$WS/a.txt"
+req one "text ok"
+e1=$E
+req two "tool write a.txt v1" "text done"
+pic rewind "$S" --to "$e1" --files > /dev/null || fail "prune: rewind"
+kept=$(blobs)
+[ "$kept" -ge 2 ] || fail "prune: expected the pre-image and the undo's bytes, have $kept blobs"
+"$SQL" "$DB" "INSERT INTO pic_blob(hash, sz, data) VALUES('orphan', 3, x'616263')"
+pic prune > /dev/null || fail "prune: first run"
+[ "$(blobs)" = $((kept + 1)) ] || fail "prune: a blob stored since the last mark was dropped"
+backdate
+pic prune > /dev/null || fail "prune: marking run"
+[ "$(blobs)" = $((kept + 1)) ] || fail "prune: a blob unreferenced for less than an interval was dropped"
+backdate
+"$SQL" "$DB" "INSERT INTO pic_blob(hash, sz, data) VALUES('newer', 3, x'616263')"
+[ "$(pic prune --dry-run)" = 'would prune 0 images, 0 bytes
+would prune 1 stored file, 3 bytes' ] || fail "prune: dry run: $(pic prune --dry-run)"
+[ "$(blobs)" = $((kept + 2)) ] || fail "prune: dry run dropped bytes"
+[ "$(pic prune)" = 'pruned 0 images, 0 bytes
+pruned 1 stored file, 3 bytes' ] || fail "prune: $(pic prune)"
+[ "$("$SQL" "$DB" "SELECT group_concat(hash) FROM pic_blob WHERE hash IN ('orphan', 'newer')")" = newer ] ||
+    fail "prune: dropped the wrong blobs"
+pic check > /dev/null || fail "prune: check"
+pic rewind "$S" --undo > /dev/null || fail "prune: undo"
+[ "$(cat "$WS/a.txt")" = v1 ] || fail "prune: undo after prune"
+pic rewind "$S" --to "$e1" --files > /dev/null || fail "prune: second rewind after prune"
+[ "$(cat "$WS/a.txt")" = v0 ] || fail "prune: rewind after prune"
+printf 'PASS: pic prune drops stored bytes nothing names, after an interval\n'
+
+# ---- folders a write created ------------------------------------------------
+# A rewind that deletes a file a write created removes the folders that write
+# made, when they are empty; never one that was there, or one that holds
+# anything else.
+fresh
+mkdir "$WS/old"
+req one "text ok"
+e1=$E
+req two "tool write d1/d2/n.txt hi${TAB}write old/m.txt m" "text done"
+[ -f "$WS/d1/d2/n.txt" ] || fail "folders: setup"
+pic rewind "$S" --to "$e1" --files > /dev/null || fail "folders: rewind"
+[ ! -e "$WS/d1" ] || fail "folders: d1 left"
+[ -d "$WS/old" ] && [ ! -e "$WS/old/m.txt" ] || fail "folders: a folder that was there was removed"
+pic rewind "$S" --undo > /dev/null || fail "folders: undo"
+[ "$(cat "$WS/d1/d2/n.txt")" = hi ] && [ "$(cat "$WS/old/m.txt")" = m ] || fail "folders: undo"
+printf 'PASS: a rewind removes the folders the rewound writes created\n'
+fresh
+req one "text ok"
+e1=$E
+req two "tool write d1/d2/n.txt hi" "text done"
+echo mine > "$WS/d1/d2/other.txt"
+pic rewind "$S" --to "$e1" --files > /dev/null || fail "folders: busy: rewind"
+[ ! -e "$WS/d1/d2/n.txt" ] && [ "$(cat "$WS/d1/d2/other.txt")" = mine ] || fail "folders: busy: a folder holding a file was removed"
+printf 'PASS: a folder that is not empty is kept\n'
+fresh
+req one "text ok"
+e1=$E
+req two "tool write d1/n.txt hi" "text done"
+req three "tool write d1/p.txt there" "text done"
+pic rewind "$S" --to "$e1" --files > /dev/null || fail "folders: two writes: rewind"
+[ ! -e "$WS/d1" ] || fail "folders: two writes in one folder: d1 left"
+printf 'PASS: a folder two writes used goes with them\n'
+
 [ "$FAULTS" = yes ] || { printf 'PASS: rewind (crash cases skipped: --no-faults)\n'; exit 0; }
 
 # ---- crashes ----------------------------------------------------------------
@@ -377,6 +445,46 @@ for point in restore-planned restore-wrote restore-done; do
     [ "$(cat "$WS/a.txt")" = v1 ] && [ "$(cat "$WS/b.txt")" = b1 ] || fail "$point: undo after recovery"
     printf 'PASS: crash at %s, the next pic finishes the rewind and its fork, once\n' "$point"
 done
+# A crash after a restore's bytes are stored and before it is journaled leaves
+# only bytes nothing names: no restore, no file touched, and prune removes
+# them; a retry works.
+fresh
+printf 'v0' > "$WS/a.txt"
+req one "text ok"
+e1=$E
+req two "tool write a.txt v1" "text done"
+before=$(blobs)
+set +e
+crash restore-bytes-stored:1 rewind "$S" --to "$e1" --files > /dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = 77 ] || fail "bytes stored: expected the injected crash, got $rc"
+pic check > /dev/null || fail "bytes stored: recovery"
+[ "$("$SQL" "$DB" "SELECT count(*) FROM pic_restore")" = 0 ] || fail "bytes stored: a restore was journaled"
+[ "$(cat "$WS/a.txt")" = v1 ] || fail "bytes stored: a file was touched"
+[ "$(blobs)" = $((before + 1)) ] || fail "bytes stored: expected one orphaned blob, have $(blobs) from $before"
+pic prune > /dev/null
+backdate
+pic prune > /dev/null
+backdate
+pic prune > /dev/null
+[ "$(blobs)" = "$before" ] || fail "bytes stored: prune left the orphan"
+pic rewind "$S" --to "$e1" --files > /dev/null || fail "bytes stored: retry"
+[ "$(cat "$WS/a.txt")" = v0 ] || fail "bytes stored: retry did not restore"
+pic rewind "$S" --undo > /dev/null || fail "bytes stored: undo"
+[ "$(cat "$WS/a.txt")" = v1 ] || fail "bytes stored: undo lost the file"
+printf 'PASS: a crash before the restore is journaled leaves only orphaned bytes\n'
+# The folders a rewound write made go too when the rewind is finished after a crash.
+fresh
+req one "text ok"
+e1=$E
+req two "tool write d1/d2/n.txt hi" "text done"
+set +e
+crash restore-wrote:1 rewind "$S" --to "$e1" --files > /dev/null 2>&1
+set -e
+pic check > /dev/null || fail "crash folders: recovery"
+[ ! -e "$WS/d1" ] || fail "crash folders: d1 left after recovery"
+printf 'PASS: crash at restore-wrote, the next pic removes the folders too\n'
 # A file that changes between the check and the journaled restore is left,
 # and so is one changed before the next pic finishes a crashed rewind.
 fresh

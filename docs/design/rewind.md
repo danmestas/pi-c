@@ -48,7 +48,9 @@ the commit points are in [durability](../dev/durability.md).
   the fork's path last left there (the earliest state after the fork point is the last before it),
   so its after-state is compared with the previous change's, and a hand edit stays refused.
 - **Memory.** A restore reads one file at a time, storing each one's bytes in a transaction of its
-  own before the restore is journaled; a crash can leave such bytes unreferenced, never missing.
+  own before the restore is journaled; a crash can leave such bytes unreferenced, never missing
+  (fault point `restore-bytes-stored`, between the last of them and the journal; `pic prune` removes
+  them).
 - **Undo** keeps, at restore time, every replaced file's bytes whatever `rewindMaxBytes` says (up to
   256 MiB; a larger file is refused), since the user's file is at stake and restores are rare.
 
@@ -73,7 +75,22 @@ pre-images of the latest restore's restored files.
   process, so a change applies from the next request.
 - **Hashing** reads a file into memory only to keep it (at most `rewindMaxBytes`); others are
   hashed as a stream, on the host executor.
-- **Retention**: `pic_blob` is not pruned yet; `pic prune` could drop bytes no conversation can
-  rewind to (older than a setting), as it does for images.
-- **Not tracked**: bash, `!` commands, and anything outside pic, as in Claude Code. Directories a
-  write created are not removed.
+- **Retention** (`pic_prune_files`, with `pic prune` and its hourly run at open): a `pic_blob`
+  row goes when no `pic_file_change` names it (as a pre-image, or as a restore's target); every change and
+  restore row stays, so bytes a rewind, its undo or a recovery could need are never dropped. The
+  one exception to "named" is time: a restore stores bytes in one transaction and names them in the
+  next, so bytes unnamed only count once they were stored before the previous prune's mark, which
+  is at least an hour old (`blob_mark`, `blob_mark_ms` in `pic_meta`; the mark is the highest
+  `pic_blob` rowid then). A restore that finds its bytes already stored replaces the row, so it
+  has a new rowid, past the mark. Bytes stay while any row names them; dropping the bytes of old
+  changes that are still named (a setting, as for images) is not done.
+- **Folders a write created.** The write's call, as it commits "started", records each folder
+  above the file that does not exist then (`pic_file_dir`, keyed by the change). A rewind that
+  deletes the file copies the folders of every write since the message to the restore's file row,
+  and once all the restore's files are applied removes them, deepest first, each only if it is an
+  empty folder (the executor's `rmdir`). A folder that existed, one holding anything else, and one
+  that is no folder any more stay; a crash is finished the same way, since a folder already gone is
+  fine. Changes from before this existed have none recorded, so their folders stay. An undo does not
+  remove folders.
+- **Not tracked**: bash, `!` commands, and anything outside pic, as in Claude Code. A folder a
+  command made is not removed.
