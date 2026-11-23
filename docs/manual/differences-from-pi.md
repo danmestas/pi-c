@@ -102,6 +102,9 @@ refused key stops the terminal interface's request with a prompt to switch key, 
   `COLORFGBG` rule ([themes](themes.md)).
 - When a reply is ready and the window is not focused, pic rings the bell and asks for a desktop
   notification; Pi sends neither ([the terminal interface](tui.md#when-a-reply-is-ready)).
+- Links are on in any terminal not known to lack them, where Pi lists the terminals that have them;
+  bare URLs and file paths in replies and tool output are links too, a path opens as a `file:///`
+  URL, and a click opens a link in fullscreen ([the terminal interface](tui.md#links)).
 
 ## Benchmarks
 

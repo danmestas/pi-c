@@ -230,6 +230,7 @@ typedef struct {
     char *last_reply; /* for /copy and ctrl+x */
     int quit;
     int links;        /* the terminal draws OSC 8 hyperlinks */
+    int press_x, press_y; /* where the left button went down (fullscreen) */
     char title[320];  /* the terminal title last written */
     long esc_at;      /* an Escape on an empty editor was pressed at this time (ms): a second one opens /tree */
     /* a "!" or "!!" command the user ran: its output is drawn live, then committed */
@@ -3391,6 +3392,7 @@ static const struct {
     {"fullscreenWheelScrollLines", "Fullscreen wheel scrolling", {"auto", "1", "2", "3", "5", "10"}},
     /* Not a fullscreen setting, but cycled the same way: Pi's toolExecution. */
     {"toolExecution", "Tool execution", {"parallel", "sequential"}},
+    {"hyperlinks", "Hyperlinks", {"auto", "on", "off"}},
 };
 
 /* A fullscreen setting's value as Pi reads it (settings-manager.ts): an
@@ -3430,8 +3432,12 @@ static void fs_apply(app *a) {
     /* Pi's terminalAcceleratesWheel: local macOS terminals already do it */
     accelerate = getenv("SSH_CONNECTION") || getenv("SSH_CLIENT") || getenv("SSH_TTY");
 #endif
+    char *links = fs_setting("hyperlinks");
     tui_render_options(a->r, tui_scrollbar_mode(bar), !out || strcmp(out, "transcript") == 0);
     a->copy_on_select = !copy || strcmp(copy, "false") != 0;
+    a->links = tui_hyperlinks_supported(links);
+    tui_links_set(a->links, a->o->workspace);
+    free(links);
     tui_wheel_init(&a->wheel, tui_wheel_lines(wheel), accelerate);
     free(bar);
     free(out);
@@ -7182,14 +7188,66 @@ static void sync_title(app *a) {
 
 /* ---- keys -------------------------------------------------------------- */
 
+/* A link the user clicked, opened as Ghostty's own click would: by the system
+ * opener (open on macOS, xdg-open elsewhere, by absolute path), detached, and
+ * only when tui_link_safe allows it. */
+static void open_link(const char *url) {
+#ifdef __APPLE__
+    static const char *const at[] = {"/usr/bin/open"};
+#else
+    static const char *const at[] = {"/usr/bin/xdg-open", "/bin/xdg-open", "/usr/local/bin/xdg-open"};
+#endif
+    const char *opener = NULL;
+    pid_t pid;
+#ifdef PIC_FAULTS
+    opener = getenv("PIC_TEST_BROWSER") && *getenv("PIC_TEST_BROWSER") ? getenv("PIC_TEST_BROWSER") : NULL;
+#endif
+    for (size_t i = 0; !opener && i < sizeof at / sizeof at[0]; i++) {
+        opener = access(at[i], X_OK) == 0 ? at[i] : NULL;
+    }
+    if (!opener || !tui_link_safe(url)) {
+        return;
+    }
+    if ((pid = fork()) == 0) {
+        int null = open("/dev/null", O_RDWR);
+        (void)setsid();
+        if (null >= 0) {
+            (void)dup2(null, STDIN_FILENO);
+            (void)dup2(null, STDOUT_FILENO);
+            (void)dup2(null, STDERR_FILENO);
+        }
+        if (fork() == 0) {
+            execl(opener, opener, url, (char *)NULL);
+        }
+        _exit(0);
+    }
+    if (pid > 0) {
+        (void)waitpid(pid, NULL, 0);
+    }
+}
+
 /* Fullscreen mouse input: the wheel scrolls the transcript (Alt: five times
- * as far, as Pi's), the left button selects in it. */
+ * as far, as Pi's), the left button selects in it, and a click (no drag) on a
+ * link opens it: with the mouse reported to pic, the terminal's own Cmd-click
+ * needs Shift too. */
 static void app_on_mouse(app *a, const tui_key *k) {
     if (k->mouse == TUI_MOUSE_WHEEL) {
         int lines = tui_wheel_next(&a->wheel, k->button, (double)now_ms());
         (void)tui_render_scroll(a->r, (long)k->button * lines * (k->alt ? 5 : 1));
-    } else if (k->button == 0 && tui_render_mouse(a->r, k->mouse, k->mx, k->my) && a->copy_on_select) {
-        (void)copy_selection(a);
+    } else if (k->button == 0) {
+        if (tui_render_mouse(a->r, k->mouse, k->mx, k->my)) {
+            if (a->copy_on_select) {
+                (void)copy_selection(a);
+            }
+        } else if (k->mouse == TUI_MOUSE_PRESS) {
+            a->press_x = k->mx, a->press_y = k->my;
+        } else if (k->mouse == TUI_MOUSE_RELEASE && k->mx == a->press_x && k->my == a->press_y) {
+            char *url = tui_render_link_at(a->r, k->mx, k->my);
+            if (url) {
+                open_link(url);
+                free(url);
+            }
+        }
     }
 }
 
@@ -7829,6 +7887,7 @@ int pic_tui_main(const pic_tui_options *o) {
     int rc = 0;
     memset(&a, 0, sizeof a);
     a.o = o;
+    a.press_x = a.press_y = -1;
     pic_cred_offer_register(NULL); /* the interface makes the offer in its own panel */
     (void)snprintf(hook_owner, sizeof hook_owner, "tui-%ld-%lld", (long)getpid(), (long long)pic_platform_get()->wall_ns());
     { /* what stop_check runs, when there are hooks to end conversations for */
@@ -7894,7 +7953,6 @@ int pic_tui_main(const pic_tui_options *o) {
         free(mode);
     }
     (void)tui_git_branch(o->workspace, a.branch, sizeof a.branch);
-    a.links = tui_hyperlinks_supported();
     startup_header(&a);
     warn_flush(&a);
     if (o->resume) {

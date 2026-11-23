@@ -16,7 +16,7 @@ PIC_TEST_OPENAI_API test seam: where a Sign in with ChatGPT token may be sent (d
 PIC_TEST_OPENROUTER_SITE test seam: OpenRouter's sign-in site (dev builds only)
 PIC_TEST_OAUTH_PORT test seam: the sign-in's callback port, 0 for a free one (dev builds only)
 --pipe internal: the terminal interface runs pic auth login through pipes (JSON lines out, a pasted redirect in)
-PIC_TEST_BROWSER test seam: the program that opens a sign-in address (dev builds only)
+PIC_TEST_BROWSER test seam: the program that opens a sign-in address or a clicked link (dev builds only)
 PIC_KEY_FD internal: the terminal hands the sealing key to its request children through this pipe
 PIC_SKILLS_NOW_MS test seam: the clock for skill use and its decay, in ms since the epoch
 PIC_IDLE_SECONDS test seam: shortens how long a stream may pause (120 s)
@@ -25,17 +25,11 @@ PIC_CLIPBOARD_FILES_FILE test seam: a file standing in for the clipboard's file 
 PIC_CLIPBOARD_IMAGE_FILE test seam: a file standing in for the clipboard's image
 PIC_CLIPBOARD_TEXT_FILE test seam: a file standing in for the clipboard's text
 ps.noticed_ms internal setting: when pic last printed the running-processes notice
-ALACRITTY_WINDOW_ID terminal detection (whether links are clickable), set by the terminal itself
-GHOSTTY_RESOURCES_DIR terminal detection (whether links are clickable), set by the terminal itself
-ITERM_SESSION_ID terminal detection (whether links are clickable), set by the terminal itself
-KITTY_WINDOW_ID terminal detection (whether links are clickable), set by the terminal itself
-WARP_SESSION_ID terminal detection (whether links are clickable), set by the terminal itself
-WEZTERM_PANE terminal detection (whether links are clickable), set by the terminal itself
-WT_SESSION terminal detection (whether links are clickable), set by the terminal itself
 TERM terminal detection (whether links are clickable), set by the terminal itself
 TERM_PROGRAM terminal detection (whether links are clickable), set by the terminal itself
 VTE_VERSION terminal detection (which desktop notification a VTE terminal understands), set by the terminal itself
-TMUX terminal detection (no links inside tmux), set by tmux
+TERM_PROGRAM_VERSION terminal detection (links inside tmux from 3.4), set by tmux and the terminal
+TMUX terminal detection (links inside tmux only from 3.4), set by tmux
 STY terminal detection (no links inside screen), set by screen
 SSH_CLIENT session detection, set by ssh: whether the terminal already accelerates the wheel
 SSH_CONNECTION session detection, set by ssh: whether the terminal already accelerates the wheel
