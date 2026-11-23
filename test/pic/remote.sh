@@ -686,8 +686,10 @@ if [ -n "${DRIVE:-}" ]; then
     }
     say 'expect fake/m' 'send /rc\r' 'expect unlock the credential store to list them'
     tx 'unlock the credential store to list them'
-    # The store is locked in this process: p asks for the passphrase, then pairs.
-    say 'send p' 'expect /rc goes on once it opens' 'send remote-test-pass\r' 'expect Scan this with your phone' \
+    # The store is locked in this process: p asks for the passphrase (and, once, whether to stop
+    # asking: no), then pairs.
+    say 'send p' 'expect /rc goes on once it opens' 'send remote-test-pass\r' 'expect Stop asking for this passphrase?' \
+        'send n' 'expect Scan this with your phone' \
         'expect pair from the Home Screen' # the line after the address: the address is all there
     tx 'pair from the Home Screen'
     URL=$(plain | grep -o "$BASE/#p1\.[A-Za-z0-9_-]*" | awk '{ if (length($0) > length(u)) u = $0 } END { print u }')

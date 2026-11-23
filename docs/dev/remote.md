@@ -18,9 +18,10 @@ then the mailbox at the relay (best effort; the relay drops an unused mailbox af
 
 ## The passphrase rule
 
-`pic remote` unlocks the store on the terminal at every start (`rmt_unlock_fresh`): it locks first
-and never takes a key from a parent or the platform's cached key. With no terminal it exits. When
-the store has no passphrase yet it refuses and tells the user to pair first.
+`pic remote` unlocks the store from its own source at every start (`rmt_unlock_fresh`): it locks
+first and never takes a key from a parent. A key in the Keychain or the key file opens it with no
+prompt, so launchd can start it; a passphrase store asks on the terminal, and with no terminal it
+exits. When the store has no key yet it refuses and tells the user to pair first.
 
 ## Process model
 

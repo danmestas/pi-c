@@ -108,8 +108,8 @@ answers, pic shows its name and six digits:
     Pair "Dan's phone"? It should show 333 054. [y/N]
 
 The phone shows six digits too. Say `y` only if they match; the default is no. In `/rc`, `p`
-starts pairing (it asks for the credential store's passphrase first if it is locked) and Esc
-cancels.
+starts pairing (it asks for the credential store's passphrase first if it has one and is locked)
+and Esc cancels.
 
 On an iPhone or iPad, open the address in Safari, add the page to the Home Screen, and pair from
 the Home Screen page. Notifications only reach an installed page, and its storage is separate from
@@ -124,12 +124,13 @@ their ids, names, when they were paired and last seen, and says whether `pic rem
 A paired phone reaches pic only while `pic remote` runs. `/rc` turns it on: with a phone paired, it
 starts `pic remote` in the background, where it keeps running after you leave pic, and pairing the
 first phone does the same. `/rc` shows whether it is connected or reconnecting, and `s` turns it
-off or on again. It needs the credential store unlocked, so `/rc` asks for the passphrase if it is
-locked; the key is passed to `pic remote` privately, never on its command line. Its messages go to
+off or on again. It needs the credential store unlocked, so `/rc` asks for the passphrase if the
+store has one and is locked; the key is passed to `pic remote` privately, never on its command line. Its messages go to
 `~/.pic/remote.log`. If it crashes while pic is open, pic starts it again.
 
-In a shell, `pic remote` runs in the foreground until Ctrl-C and asks for the passphrase on the
-terminal every time it starts; with no terminal it exits with a message. `pic remote status` says
+In a shell, `pic remote` runs in the foreground until Ctrl-C. With the store's key in the Keychain
+or `~/.pic/master.key` it starts with no prompt; a store with a passphrase asks for it on the
+terminal every time it starts, and with no terminal it exits with a message. `pic remote status` says
 whether one runs and how it is connected, and `pic remote stop` stops it, wherever it was started.
 One `pic remote` runs per user: a second says one is running. With no phone paired it says so and
 waits for one. Either way, it says goodbye to each phone when stopped.

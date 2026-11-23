@@ -2,6 +2,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <limits.h>
@@ -391,6 +392,7 @@ static void print_usage(FILE *out) {
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
           "  pic models [--all] | models --default NAME | scoped-models --set PATTERN...\n"
           "  pic auth login PROVIDER [--api-key] [--no-browser] | auth logout PROVIDER | auth status [--check]\n"
+          "  pic auth rekey SOURCE      move the store's key: keychain, file or passphrase\n"
           "  pic login PROVIDER | logout PROVIDER | keys\n"
           "  pic settings [KEY [VALUE] | --unset KEY] | trust [yes | no]\n"
           "  pic prompts | skills | hooks | ps [--all] | usage --by-trial|--by-tool|--lapse | prune | bug TEXT\n"
@@ -1097,6 +1099,57 @@ static int print_key(void *ctx, const char *name, const char *kind, long long cr
     return 0;
 }
 
+/* pic auth rekey keychain|file|passphrase: moves the store's key, resealing every row. */
+static int rekey_command(const char *target) {
+    char err[512] = "", source[32] = "";
+    int skipped = 0, rc;
+    if (strcmp(target, "keychain") != 0 && strcmp(target, "file") != 0 && strcmp(target, "passphrase") != 0) {
+        fputs("usage: pic auth rekey keychain|file|passphrase\n", stderr);
+        return 2;
+    }
+    pic_cred_offer_register(NULL); /* the passphrase typed here is the one being moved off */
+    rc = pic_cred_rekey(target, source, sizeof source, &skipped, err, sizeof err);
+    if (rc < 0) {
+        fprintf(stderr, "pic: %s\n", err);
+        return 1;
+    }
+    if (strcmp(source, "passphrase") == 0) {
+        puts(rc == 2 ? "The credential store's key already comes from a passphrase."
+                     : "The credential store's key now comes from a passphrase, asked when a stored key is needed.");
+    } else {
+        printf(rc == 2 ? "The credential store's key is already in %s.\n" : "The credential store's key is now in %s.\n",
+               pic_host_where(source));
+    }
+    if (skipped) {
+        printf("%d sealed row%s did not open under the old key either and %s left as %s.\n", skipped, skipped == 1 ? "" : "s",
+               skipped == 1 ? "was" : "were", skipped == 1 ? "it was" : "they were");
+    }
+    return 0;
+}
+
+/* Right after a passphrase typed at the terminal opened the store: asked once, a no remembered. */
+static void offer_keeper(void) {
+    char prompt[200], yn[16] = "", err[512] = "", source[32] = "";
+    int skipped = 0;
+    long n;
+    (void)snprintf(prompt, sizeof prompt, "Stop asking for this passphrase? pic can keep the key in %s. [y/N] ",
+                   pic_host_where(NULL));
+    n = pic_tty_answer(prompt, yn, sizeof yn);
+    if (n < 0) {
+        return; /* no terminal after all: asked another time */
+    }
+    pic_cred_offer_answer(yn[0] == 'y' || yn[0] == 'Y');
+    if (yn[0] != 'y' && yn[0] != 'Y') {
+        return;
+    }
+    if (pic_cred_rekey(NULL, source, sizeof source, &skipped, err, sizeof err) < 0) {
+        fprintf(stderr, "pic: the key stays behind the passphrase: %s\n", err);
+    } else {
+        fprintf(stderr, "pic: the credential store's key is now in %s (pic auth rekey passphrase goes back).\n",
+                pic_host_where(source));
+    }
+}
+
 static int user_command(int argc, char **argv, const char *workspace) {
     char real[PATH_MAX];
     const char *ws = realpath(workspace, real) ? real : workspace;
@@ -1120,6 +1173,9 @@ static int user_command(int argc, char **argv, const char *workspace) {
     }
     if (strcmp(argv[0], "auth") == 0 && argc >= 2 && strcmp(argv[1], "status") == 0) {
         return auth_status(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[0], "auth") == 0 && argc == 3 && strcmp(argv[1], "rekey") == 0) {
+        return rekey_command(argv[2]);
     }
     if (strcmp(argv[0], "keys") == 0 && argc == 1) {
         int n = 0;
@@ -2662,6 +2718,7 @@ int main(int argc, char **argv) {
         (void)unsetenv("PIC_HOOK_OWNER");
     }
     pic_cred_adopt(); /* the master key a parent pic handed over, before anything can spawn */
+    pic_cred_offer_register(offer_keeper); /* after a typed passphrase: offer to stop asking for it */
     pic_cred_oauth_register(pic_oauth_ops()); /* the subscription sign-ins (oauth_*.c) */
     pic_cred_health_register(&pic_keyhealth_ops); /* what a refusal means for the key (keyhealth.c) */
     /* the wire APIs (provider_*.c): request building, stream decoding, id rules, shapes, cache lifetimes */
@@ -2776,6 +2833,15 @@ int main(int argc, char **argv) {
                 return usage();
             }
             context_window = v;
+        } else if (strcmp(argv[i], "--passphrase-fd") == 0) {
+            char *end = NULL;
+            long fd = strtol(argv[i + 1], &end, 10);
+            if (!end || *end || fd < 0 || fd > 65535 || fcntl((int)fd, F_GETFD) < 0) {
+                fprintf(stderr, "pic: --passphrase-fd: %s is not an open descriptor\n", argv[i + 1]);
+                return 2;
+            }
+            (void)fcntl((int)fd, F_SETFD, FD_CLOEXEC); /* nothing pic runs inherits it */
+            pic_cred_passphrase_fd((int)fd);
         } else if (strcmp(argv[i], "--key") == 0) {
             char why[160];
             if (strcmp(argv[i + 1], "default") != 0 && strcmp(argv[i + 1], "env") != 0 && strcmp(argv[i + 1], "file") != 0 &&

@@ -323,7 +323,7 @@ typedef struct {
 enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK, OV_LOGIN, OV_LOGIN_PROVIDER, OV_KEY,
        OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM, OV_REMOTE };
 /* /login's steps after the overlays: a key, the store's passphrase (new, and again), a sign-in. */
-enum { LG_NONE, LG_KEY, LG_PASS, LG_PASS_NEW, LG_PASS_AGAIN, LG_WAIT };
+enum { LG_NONE, LG_KEY, LG_PASS, LG_PASS_NEW, LG_PASS_AGAIN, LG_WAIT, LG_OFFER };
 
 static volatile sig_atomic_t resized;
 static volatile pid_t child_pid; /* the running request, for on_crash and stop_check */
@@ -1315,7 +1315,8 @@ static int request_locked(app *a, const char *model, int after, const char *msg,
                           size_t nimages) {
     pic_model m;
     char err[256];
-    if (pic_model_resolve(model, &m, err, sizeof err) != 0 || !pic_cred_needs_unlock(m.provider, m.key_env, m.key_literal)) {
+    if (pic_model_resolve(model, &m, err, sizeof err) != 0 || !pic_cred_needs_unlock(m.provider, m.key_env, m.key_literal) ||
+        pic_cred_quiet(err, sizeof err) != 1) { /* a kept key opens it unasked; a refusal is the request's error */
         return 0;
     }
     login_hold(a, m.provider, after, msg, images, nimages);
@@ -3959,7 +3960,7 @@ static void rc_devices_load(app *a) {
     char *out = NULL;
     a->rc_ndev = 0;
     a->rc_running = 0;
-    if (pic_cred_state() == PIC_CRED_LOCKED) {
+    if (pic_cred_state() == PIC_CRED_LOCKED && pic_cred_quiet(NULL, 0) != 0) {
         a->rc_ndev = -1;
         return;
     }
@@ -4171,6 +4172,17 @@ static void rc_key(app *a, char c) {
         return;
     }
     if (pic_cred_state() != PIC_CRED_OPEN) { /* pic remote's keys are sealed under the store's */
+        char err[256] = "";
+        int q = pic_cred_quiet(err, sizeof err);
+        if (q < 0) {
+            (void)snprintf(a->rc_note, sizeof a->rc_note, "%s", err);
+            rc_render(a);
+            return;
+        }
+        if (q == 0) {
+            rc_key(a, c);
+            return;
+        }
         login_end(a);
         (void)snprintf(a->lg_provider, sizeof a->lg_provider, "remote control");
         a->lg_request = 1;
@@ -5980,17 +5992,21 @@ static void login_end(app *a) {
 /* The passphrase typed into the field, as the platform's secret source for
  * one unlock (the host's would ask on the terminal under the interface). */
 static const char *lg_secret_text;
+static const pic_platform *lg_was;
 
-static int login_secret(int fresh, unsigned char *buf, size_t cap, size_t *len, int *stretch, char *err, size_t errcap) {
+static int login_secret(const pic_secret_ask *ask, unsigned char *buf, size_t cap, size_t *len, int *how, char *err,
+                        size_t errcap) {
     size_t n = lg_secret_text ? strlen(lg_secret_text) : 0;
-    (void)fresh;
+    if (strcmp(ask->source, "passphrase") != 0) { /* a kept key: the platform's own source */
+        return lg_was->secret_key(ask, buf, cap, len, how, err, errcap);
+    }
     if (n == 0 || n > cap) {
         (void)snprintf(err, errcap, "the passphrase is empty or too long");
         return -1;
     }
     memcpy(buf, lg_secret_text, n);
     *len = n;
-    *stretch = 1;
+    *how = PIC_SECRET_TYPED;
     return 0;
 }
 
@@ -5999,6 +6015,7 @@ static int login_unlock(const char *pass, char *err, size_t errcap) {
     const pic_platform *was = pic_platform_get();
     int rc;
     p = *was;
+    lg_was = was;
     p.secret_key = login_secret;
     lg_secret_text = pass;
     pic_platform_set(&p);
@@ -6040,8 +6057,15 @@ static void login_start(app *a) {
 
 /* The store's passphrase when it is still locked (or new), then STEP. */
 static void login_store_then(app *a, int key_step) {
-    int st = pic_cred_state();
-    if (st == PIC_CRED_OPEN) {
+    char err[256] = "";
+    int st = pic_cred_state(), q = st == PIC_CRED_OPEN ? 0 : pic_cred_quiet(err, sizeof err);
+    if (q < 0) {
+        login_end(a);
+        draw(a);
+        notice(a, RED, "pic: %s", err);
+        return;
+    }
+    if (q == 0) {
         if (key_step) {
             login_save_key(a);
         } else {
@@ -6118,6 +6142,9 @@ static void login_clear_field(app *a) {
     a->lg_len = 0;
 }
 
+static void login_unlocked(app *a);
+static void login_wait_submit(app *a);
+
 static void login_submit(app *a) {
     char err[512] = "";
     a->lg_field[a->lg_len] = '\0';
@@ -6161,47 +6188,82 @@ static void login_submit(app *a) {
         }
         login_clear_field(a);
         pic_cred_wipe(a->lg_pass, sizeof a->lg_pass);
-        if (a->lg_request) { /* the held request goes now */
-            int after = a->lg_after;
-            char *msg = a->lg_pending;
-            tui_attachment *img = a->lg_pending_img;
-            size_t n = a->lg_pending_n;
-            a->lg_pending = NULL;
-            a->lg_pending_img = NULL;
-            a->lg_pending_n = 0;
-            login_end(a);
-            draw(a);
-            if (after == AFTER_RESUME) {
-                resume_unfinished(a);
-            } else if (after == AFTER_RC) {
-                rc_after_unlock(a);
-            } else if (after == AFTER_COMPACT) {
-                compact_start(a, msg ? msg : "");
-            } else if (msg) {
-                start_request(a, msg, img, n);
-            }
-            for (size_t i = 0; i < n; i++) {
-                free(img[i].data);
-            }
-            free(img);
-            free(msg);
-        } else if (a->lg_oauth) {
-            login_start(a);
-        } else {
-            login_save_key(a);
+        if (pic_cred_offer_due()) { /* once: stop asking for it? */
+            a->lg = LG_OFFER;
+            return;
         }
+        login_unlocked(a);
+        return;
+    case LG_OFFER:
         return;
     case LG_WAIT: /* a pasted redirect, for the child to check */
-        if (a->lg_len && a->lg_child.in >= 0) {
-            a->lg_field[a->lg_len++] = '\n';
-            if (write(a->lg_child.in, a->lg_field, a->lg_len) == (ssize_t)a->lg_len) {
-                (void)snprintf(a->lg_msg, sizeof a->lg_msg, "Checking the pasted address\xe2\x80\xa6");
-            }
-        }
-        login_clear_field(a);
+        login_wait_submit(a);
         return;
     default:
         return;
+    }
+}
+
+/* The store just opened: what waited for it goes on. */
+static void login_unlocked(app *a) {
+    if (a->lg_request) { /* the held request goes now */
+        int after = a->lg_after;
+        char *msg = a->lg_pending;
+        tui_attachment *img = a->lg_pending_img;
+        size_t n = a->lg_pending_n;
+        a->lg_pending = NULL;
+        a->lg_pending_img = NULL;
+        a->lg_pending_n = 0;
+        login_end(a);
+        draw(a);
+        if (after == AFTER_RESUME) {
+            resume_unfinished(a);
+        } else if (after == AFTER_RC) {
+            rc_after_unlock(a);
+        } else if (after == AFTER_COMPACT) {
+            compact_start(a, msg ? msg : "");
+        } else if (msg) {
+            start_request(a, msg, img, n);
+        }
+        for (size_t i = 0; i < n; i++) {
+            free(img[i].data);
+        }
+        free(img);
+        free(msg);
+    } else if (a->lg_oauth) {
+        login_start(a);
+    } else {
+        login_save_key(a);
+    }
+}
+
+/* A pasted redirect, for the sign-in child to check. */
+static void login_wait_submit(app *a) {
+    if (a->lg_len && a->lg_child.in >= 0) {
+        a->lg_field[a->lg_len++] = '\n';
+        if (write(a->lg_child.in, a->lg_field, a->lg_len) == (ssize_t)a->lg_len) {
+            (void)snprintf(a->lg_msg, sizeof a->lg_msg, "Checking the pasted address\xe2\x80\xa6");
+        }
+    }
+    login_clear_field(a);
+}
+
+/* The answer to "Stop asking for this passphrase?": y moves the key off it; anything else is a
+ * no, remembered. Then what waited for the store goes on. */
+static void login_offer_answer(app *a, int yes) {
+    char err[512] = "", source[32] = "";
+    int skipped = 0, rc = 0;
+    pic_cred_offer_answer(yes);
+    if (yes) {
+        rc = pic_cred_rekey(NULL, source, sizeof source, &skipped, err, sizeof err);
+    }
+    a->lg = LG_PASS;
+    login_unlocked(a);
+    if (yes && rc < 0) {
+        notice(a, RED, "pic: the key stays behind the passphrase: %s", err);
+    } else if (yes) {
+        notice(a, DIM, "The credential store's key is now in %s; pic auth rekey passphrase goes back.",
+               pic_host_where(source));
     }
 }
 
@@ -6215,6 +6277,10 @@ static void login_type(app *a, const char *s, size_t n) {
 }
 
 static void login_key_in(app *a, const tui_key *k) {
+    if (a->lg == LG_OFFER) {
+        login_offer_answer(a, k->kind == TUI_KEY_CHAR && (k->text[0] == 'y' || k->text[0] == 'Y'));
+        return;
+    }
     switch (k->kind) {
     case TUI_KEY_ESC:
     case TUI_KEY_CTRL_C:
@@ -6340,6 +6406,14 @@ static void login_lines(app *a, tui_lines *tail) {
             (void)snprintf(line, sizeof line, "> %.*s%s", shown, a->lg_field, q ? "?\xe2\x80\xa6" : "");
         }
         add_fit(tail, "", line, a->cols);
+        return;
+    }
+    if (a->lg == LG_OFFER) {
+        add_fit(tail, BOLD, "pic's credential store", a->cols);
+        (void)snprintf(line, sizeof line, "Stop asking for this passphrase? pic can keep the key in %s. [y/N]",
+                       pic_host_where(NULL));
+        add_fit(tail, "", line, a->cols);
+        add_fit(tail, DIM, "y: keep it there (pic auth rekey passphrase goes back) \xc2\xb7 any other key: keep asking", a->cols);
         return;
     }
     {
@@ -7616,6 +7690,7 @@ int pic_tui_main(const pic_tui_options *o) {
     int rc = 0;
     memset(&a, 0, sizeof a);
     a.o = o;
+    pic_cred_offer_register(NULL); /* the interface makes the offer in its own panel */
     (void)snprintf(hook_owner, sizeof hook_owner, "tui-%ld-%lld", (long)getpid(), (long long)pic_platform_get()->wall_ns());
     { /* what stop_check runs, when there are hooks to end conversations for */
         pic_hooks *h = pic_hooks_load(o->workspace, NULL, NULL);

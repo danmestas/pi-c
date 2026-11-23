@@ -9,6 +9,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* What cred.c asks a platform's secret_key for. */
+typedef struct pic_secret_ask {
+    const char *source;  /* the store's recorded source */
+    const char *id;      /* the store: its database's path */
+    int fresh;           /* the store has no key yet */
+    int fd;              /* a passphrase: read a line from this descriptor (--passphrase-fd), or -1 */
+    const char *command; /* a passphrase: the first line this shell command prints, or NULL */
+} pic_secret_ask;
+/* How the secret came: a raw 32-byte key; a passphrase to stretch; a
+ * passphrase a person typed at a prompt just now (an interface may offer to
+ * stop asking for it). */
+enum { PIC_SECRET_KEY, PIC_SECRET_PASSPHRASE, PIC_SECRET_TYPED };
+
 typedef struct pic_platform {
     /* Wall-clock time in ns since the Unix epoch, or -1 when unknown. */
     int64_t (*wall_ns)(void);
@@ -33,16 +46,25 @@ typedef struct pic_platform {
     /* The VFS pic's journal and ~/.pic/pic.sqlite are opened with; NULL is
      * SQLite's default. */
     const char *vfs;
-    /* The credential store's master key source (cred.c), asked only when a
-     * stored key is needed. Writes the secret into buf (at most cap bytes)
-     * and its length into *len; *stretch 1 when it is a passphrase cred.c
-     * must stretch with the store's KDF, 0 when it is a 32-byte key already.
-     * FRESH: the store has no key yet (a passphrase source asks twice). 0, or
-     * -1 with err. NULL: this build has no source, and stored keys cannot be
-     * used. The host's asks on the controlling terminal; a no-OS build
-     * supplies its boot key here; a Keychain/libsecret source would go here
-     * too. */
-    int (*secret_key)(int fresh, unsigned char *buf, size_t cap, size_t *len, int *stretch, char *err, size_t errcap);
+    /* The credential store's master key (cred.c), asked only when a stored
+     * key is needed. The store records the name of the source its key came
+     * from: "passphrase" (asked, and stretched by cred.c with the store's
+     * KDF), or a source that keeps a raw 32-byte key ("keychain" and "file"
+     * on a host; a no-OS build names its own). secret_key fetches it into buf
+     * (at most cap bytes) and its length into *len, with *how one of
+     * PIC_SECRET_*; ASK->fresh: the store has no key yet (a typed passphrase
+     * is asked twice). secret_keep keeps KEY, a new raw key, in the source
+     * WANT (NULL: this platform's choice for a new store) and names the
+     * source used in SOURCE: 0; or 1 when it keeps nothing and cred.c must
+     * fetch the key from SOURCE instead (a passphrase, a fixed boot key).
+     * secret_drop forgets what SOURCE keeps for the store, after the store
+     * moved away from it. Each 0, or -1 with err. NULL: this build has no
+     * source, and stored keys cannot be used. */
+    int (*secret_key)(const struct pic_secret_ask *ask, unsigned char *buf, size_t cap, size_t *len, int *how, char *err,
+                      size_t errcap);
+    int (*secret_keep)(const char *want, const char *id, const unsigned char *key, size_t n, char *source, size_t scap,
+                       char *err, size_t errcap);
+    void (*secret_drop)(const char *source, const char *id);
     /* A descriptor that becomes readable when the file PATH is written
      * (kqueue's EVFILT_VNODE, inotify), or -1 when this platform cannot
      * watch it; the caller then stats it on a timer. watch_clear consumes
@@ -62,6 +84,14 @@ void pic_platform_set(const pic_platform *p);
  * after writing PROMPT to it; the newline is dropped. Its length, or -1 with
  * err (no terminal, too long, or interrupted). */
 long pic_tty_secret(const char *prompt, char *buf, size_t cap, char *err, size_t errcap);
+
+/* Host only: reads a line from the controlling terminal with echo on, after
+ * writing PROMPT to it: its length, or -1 (no terminal). */
+long pic_tty_answer(const char *prompt, char *buf, size_t cap);
+/* Host only: where the key source SOURCE keeps the key, in words ("your
+ * Keychain", "your keyring", "~/.pic/master.key", "a passphrase"); NULL: the
+ * place a key moved off a passphrase goes (the keychain, else the file). */
+const char *pic_host_where(const char *source);
 
 /* input.c's reader and lister of host files, the host platform's input_read and input_list. */
 char *pic_input_read_host(const char *path, size_t max, int flags, size_t *len, int *truncated);

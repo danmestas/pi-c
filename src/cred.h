@@ -5,9 +5,11 @@
  * in ~/.pic/pic.sqlite, each sealed with ChaCha20-Poly1305 under a master
  * key that never touches the database; a subscription sign-in's tokens are
  * sealed the same way (see "subscription sign-in" below). The master key comes from the
- * platform's secret_key hook (platform.h): on a host, a passphrase stretched
- * with PBKDF2-HMAC-SHA256. It is asked for only when a stored key is needed,
- * and kept for the life of the process. */
+ * platform's secret hooks (platform.h), from the source the store records:
+ * on a host a random key kept in the login Keychain (or keyring), else in a
+ * 0600 key file; or a passphrase stretched with PBKDF2-HMAC-SHA256. It is
+ * fetched only when a stored key is needed, and kept for the life of the
+ * process. */
 #ifndef PIC_CRED_H
 #define PIC_CRED_H
 
@@ -247,6 +249,32 @@ int pic_cred_state(void);
 /* Unlocks the store, or makes it when it is new (the passphrase from the
  * platform's secret_key, as always). 0, or -1 with err. */
 int pic_cred_prepare(char *err, size_t errcap);
+
+/* Opens the store, or makes it, when that needs no one to type a passphrase
+ * (its key is in the Keychain or a key file, or the passphrase comes from
+ * --passphrase-fd or a command). 0 open; 1 a typed passphrase is needed (it
+ * asks nothing); -1 with err (the source refused). */
+int pic_cred_quiet(char *err, size_t errcap);
+/* --passphrase-fd: a passphrase is read a line at a time from FD. */
+void pic_cred_passphrase_fd(int fd);
+/* The unlocked store's key source ("keychain", "file", "passphrase"), or "". */
+const char *pic_cred_source_name(void);
+/* Moves the master key to TARGET ("keychain", "file", "passphrase"; NULL: the
+ * keychain, else the key file), resealing every sealed row (credentials and
+ * remote control's keys and devices) in one transaction, unlocking first;
+ * the old source stays readable until the commit, and is dropped after it. A
+ * new store is made in TARGET. SOURCE gets the source used; *SKIPPED rows
+ * that did not open under the old key either, left as they were. 0; 2 when
+ * the key is already there; -1 with err. */
+int pic_cred_rekey(const char *target, char *source, size_t scap, int *skipped, char *err, size_t errcap);
+/* The offer to stop asking for a typed passphrase: due once a process unlocks
+ * a passphrase store with one typed at a prompt, unless declined before.
+ * An interface registers FN to ask at once (cred calls it right after such
+ * an unlock), or checks pic_cred_offer_due itself; the answer is recorded
+ * with pic_cred_offer_answer (no: never offered again). */
+void pic_cred_offer_register(void (*fn)(void));
+int pic_cred_offer_due(void);
+void pic_cred_offer_answer(int yes);
 
 /* Handing the unlocked master key to a child pic (the interface's request
  * processes) without asking again, and without it touching argv, the

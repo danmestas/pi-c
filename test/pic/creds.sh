@@ -68,15 +68,25 @@ grep -q 'FAKE_API_KEY is not set and no key is stored for fake: run `pic login f
 [ "$(requests)" = 0 ] || fail "nokey: a request reached the server"
 printf 'PASS: with nothing stored, a request names pic login\n'
 
-# pic login on a terminal: the key and the new passphrase (twice) are typed
-# with echo off, so none of them is in the transcript.
-drive login login fake <<EOF || fail "login: $(screen "$T/out/login.tx")"
-expect API key for fake:
-send $SENTINEL\r
+# A passphrase store (a new store keeps its key in the Keychain or a key file;
+# keysource.sh tests those): pic auth rekey passphrase makes one, the new
+# passphrase typed twice with echo off. Then pic login on a terminal: the key
+# and the passphrase typed with echo off, so none of them is in the
+# transcript, and the offer to stop asking for it, declined once for good.
+drive mkstore auth rekey passphrase <<EOF || fail "mkstore: $(screen "$T/out/mkstore.tx")"
 expect New passphrase for pic's credential store:
 send $PASS\r
 expect Same passphrase again:
 send $PASS\r
+expect now comes from a passphrase
+EOF
+drive login login fake <<EOF || fail "login: $(screen "$T/out/login.tx")"
+expect API key for fake:
+send $SENTINEL\r
+expect Passphrase for pic's credential store:
+send $PASS\r
+expect Stop asking for this passphrase?
+send n\r
 expect Saved the API key for fake
 EOF
 printf 'PASS: pic login on a terminal, key and passphrase typed with echo off\n'
