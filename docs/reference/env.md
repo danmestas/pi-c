@@ -34,6 +34,7 @@ Pi. See [the lookup order](../manual/credentials.md#the-lookup-order).
 | `PIC_LAPSE_FLOOR` | tokens | the context floor for lapse compaction, as `--lapse-floor` |
 | `PIC_LAPSE_HOLDOUT` | 0 to 1 | the share of lapses left uncompacted, as the setting `lapseHoldout` |
 | `PIC_TRIAL` | label | a benchmark arm kept on each request, as `--trial` |
+| `PIC_PASSPHRASE_COMMAND` | shell command | prints the credential store's passphrase (its first line), instead of asking on the terminal; before the setting `passphraseCommand` |
 | `PIC_MAX_REQUESTS` | N | the request cap, as `--max-requests` |
 | `PIC_PI_EXPORT` | 0 | `0` stops `ask`, `chat` and the terminal from writing Pi session lines after each request |
 | `PIC_MODELS_FILE` | path | read this file instead of `~/.pic/models.json` (and Pi's `~/.pi/agent/models.json`) |

@@ -1,7 +1,24 @@
 # Remote control
 
-There are two ways to reach a conversation from another place: ssh (stage 1, below) and a paired
-phone through a relay (see [From a phone, through the relay](#from-a-phone-through-the-relay)).
+There are two ways to reach a conversation from another place: a paired phone through a relay
+(see [From a phone, through the relay](#from-a-phone-through-the-relay)), which is what `/rc` does,
+and ssh (below).
+
+## /rc in one step
+
+`/remote-control` (or `/rc`) works as Claude Code's does. With a phone paired, it turns remote
+control on and shows a short panel: whether it is on and connected, this conversation's link for
+the phone with its QR code, and the paired phones. Scan the code with the phone's camera, or send
+yourself the link (`c` copies it): the phone's page opens at this conversation. Enter or Esc goes
+back to the conversation, and remote control keeps running; while it is connected the footer says
+`remote on`. `s` turns it off or on, `p` pairs another phone.
+
+With no phone paired, `/rc` goes straight to pairing one (see [Pairing](#pairing)).
+
+In a shell, `pic rc` prints the same link and QR code for the latest conversation (`--session ID`
+for another), and `pic rc --link` the link alone.
+
+A window too short for a QR code leaves it out and shows the rest, the link included.
 
 A conversation another pic is running can be watched and steered from a second process: another
 terminal, a script, an editor, or a phone over ssh. `pic attach` shows it and `pic send` messages
@@ -68,19 +85,18 @@ not one conversation waking another, which pic does not do.
 
 ## From a phone over ssh
 
-`pic attach` works over ssh, with nothing more to install. In the terminal interface,
-`/remote-control` (or `/rc`) shows how for the conversation you are in; `pic remote-control` (or
-`pic rc`) prints the same in a shell:
+`pic attach` works over ssh, with nothing more to install. In the terminal interface, `/rc ssh`
+(or `/remote-control ssh`) shows how for the conversation you are in; `pic rc --ssh` prints the
+same in a shell:
 
-- a QR code of the Mac's `ssh://` address: scan it with an ssh app such as Blink or Termius, log in,
-  then run the command shown under it (`cd` to the project, `pic attach -i -c --format text`);
-- the whole command for any ssh client, which `c` copies to the clipboard (in a window too short for
-  the QR code, it is left out and the rest is shown);
-- checks: whether Remote Login is on, and whether Tailscale is up. When it is, the QR code holds
-  the Mac's Tailscale address (100.x.y.z), so the phone reaches it from anywhere even when it does
-  not use Tailscale's DNS, and the command uses the Mac's Tailscale name; if the name does not
-  resolve on the phone, use the address, or turn on Use Tailscale DNS in the Tailscale app.
-  Without Tailscale, the address is the Mac's name on the local network, reachable only from there.
+- the Mac's `ssh://` address, to open in an ssh app such as Blink or Termius, and the command to
+  run once logged in (`cd` to the project, `pic attach -i -c --format text`);
+- the whole command for any ssh client, which `c` copies to the clipboard;
+- checks: whether Remote Login is on, and whether Tailscale is up. When it is, the address is the
+  Mac's Tailscale address (100.x.y.z), so the phone reaches it from anywhere even when it does not
+  use Tailscale's DNS, and the command uses the Mac's Tailscale name; if the name does not resolve
+  on the phone, use the address, or turn on Use Tailscale DNS in the Tailscale app. Without
+  Tailscale, the address is the Mac's name on the local network, reachable only from there.
 
 To set it up:
 
@@ -102,15 +118,16 @@ the invitation you were given.
 
 ### Pairing
 
-Run `/rc` in the terminal interface, or `pic remote pair` in a shell. Either shows a QR code and
-an address, good once and for ten minutes. Scan it with the phone's camera. When the phone
-answers, pic shows its name and six digits:
+Run `/rc` in the terminal interface (with no phone paired it starts here; `p` pairs another), or
+`pic remote pair` in a shell. Either shows a QR code and an address, good once and for ten
+minutes. Scan it with the phone's camera. When the phone answers, pic shows its name and six
+digits:
 
     Pair "Dan's phone"? It should show 333 054. [y/N]
 
-The phone shows six digits too. Say `y` only if they match; the default is no. In `/rc`, `p`
-starts pairing (it asks for the credential store's passphrase first if it is locked) and Esc
-cancels.
+The phone shows six digits too. Say `y` only if they match; the default is no. `/rc` asks for the
+credential store's passphrase first if it has one and is locked, and Esc cancels. If the relay wants
+an invitation and `remote.invite` is not set, pairing stops and says so.
 
 On an iPhone or iPad, open the address in Safari, add the page to the Home Screen, and pair from
 the Home Screen page. Notifications only reach an installed page, and its storage is separate from
@@ -118,22 +135,24 @@ Safari's, so a phone paired in Safari would have to pair again.
 
 A relay keeps up to 8 phones for one computer. `pic remote devices` lists the paired phones with
 their ids, names, when they were paired and last seen, and says whether `pic remote` is running
-(`--json` for scripts). `/rc` shows the same, numbered.
+(`--json` for scripts). `/rc` shows their names and when each was last seen, numbered.
 
 ### Turning it on
 
 A paired phone reaches pic only while `pic remote` runs. `/rc` turns it on: with a phone paired, it
 starts `pic remote` in the background, where it keeps running after you leave pic, and pairing the
-first phone does the same. `/rc` shows whether it is connected or reconnecting, and `s` turns it
-off or on again. It needs the credential store unlocked, so `/rc` asks for the passphrase if it is
-locked; the key is passed to `pic remote` privately, never on its command line. Its messages go to
+first phone does the same. `/rc` shows whether it is connected or reconnecting, `s` turns it off or
+on again, and the footer says `remote on` while it is connected, checked every 10 seconds. It needs
+the credential store unlocked, so `/rc` asks for the passphrase if the store has one and is locked;
+the key is passed to `pic remote` privately, never on its command line. Its messages go to
 `~/.pic/remote.log`. If it crashes while pic is open, pic starts it again.
 
-In a shell, `pic remote` runs in the foreground until Ctrl-C and asks for the passphrase on the
-terminal every time it starts; with no terminal it exits with a message. `pic remote status` says
-whether one runs and how it is connected, and `pic remote stop` stops it, wherever it was started.
-One `pic remote` runs per user: a second says one is running. With no phone paired it says so and
-waits for one. Either way, it says goodbye to each phone when stopped.
+In a shell, `pic remote` runs in the foreground until Ctrl-C. With the store's key in the Keychain
+or `~/.pic/master.key` it starts with no prompt; a store with a passphrase asks for it on the
+terminal every time it starts, and with no terminal it exits with a message. `pic remote status`
+says whether one runs and how it is connected, and `pic remote stop` stops it, wherever it was
+started. One `pic remote` runs per user: a second says one is running. With no phone paired it says
+so and waits for one. Either way, it says goodbye to each phone when stopped.
 
 ### Keeping the connection
 

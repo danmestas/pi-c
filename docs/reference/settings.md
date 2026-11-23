@@ -9,6 +9,7 @@ Settings live in `~/.pic/pic.sqlite`. Read and change them with `pic settings [K
 | `defaultModel` | `provider/id` | anthropic/claude-opus-5-5 | the model when `--model` is not given; `pic models --default NAME` or Ctrl+S in the model picker sets it |
 | `defaultThinkingLevel` | level | medium | the thinking level when no per-model level is saved |
 | `thinkingLevel:MODEL` | level | none | the thinking level saved for one model, used before `defaultThinkingLevel` |
+| `passphraseCommand` | shell command | none | prints the credential store's passphrase (its first line) instead of asking on the terminal; `PIC_PASSPHRASE_COMMAND` wins |
 | `activeKey:PROVIDER` | label | none | the key PROVIDER's requests use (`default`, a stored name, `env`, `file`); `pic auth use` and `/key` set it |
 | `hideThinking` | true, false | false | show a one-line marker instead of the reply's thinking (Ctrl+T toggles it) |
 | `defaultTools` | comma list | read,bash,edit,write | the tools a request offers; same entries as `--tools` |

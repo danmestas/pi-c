@@ -8,7 +8,9 @@ PIC_NO_KEY_CHECKS test seam: the terminal interface starts no free check of a ke
 PIC_PROBE_DEADLINE test seam: seconds a free check of a key may take, to test one that gets no answer
 PIC_NO_WATCH test seam: stands in for a platform with no file watch, so the inbox's stat fallback runs
 PIC_RUN_AT test seam: runs a command at a fault point, a change made at an exact moment (dev builds only)
-PIC_TEST_PASSPHRASE test seam: the credential store's passphrase without a terminal
+PIC_TEST_PASSPHRASE test seam: the credential store's passphrase without a terminal; a new store then takes a passphrase (dev builds only)
+PIC_TEST_KEYCHAIN test seam: a program standing in for the keystore (security on macOS, secret-tool elsewhere), so no test touches the real one
+cred.offer internal setting: "declined" once the offer to stop asking for the passphrase was answered no
 PIC_TEST_OPENAI_AUTH test seam: Sign in with ChatGPT's authorization server (dev builds only)
 PIC_TEST_OPENAI_API test seam: where a Sign in with ChatGPT token may be sent (dev builds only)
 PIC_TEST_OPENROUTER_SITE test seam: OpenRouter's sign-in site (dev builds only)
@@ -38,6 +40,8 @@ STY terminal detection (no links inside screen), set by screen
 SSH_CLIENT session detection, set by ssh: whether the terminal already accelerates the wheel
 SSH_CONNECTION session detection, set by ssh: whether the terminal already accelerates the wheel
 SSH_TTY session detection, set by ssh: whether the terminal already accelerates the wheel
+DBUS_SESSION_BUS_ADDRESS keystore choice (Linux): whether secret-tool can reach a Secret Service, set by the desktop session
+PATH where secret-tool is found (Linux), set by the shell
 DISPLAY clipboard tool choice, set by the desktop session
 WAYLAND_DISPLAY clipboard tool choice, set by the desktop session
 XDG_SESSION_TYPE clipboard tool choice, set by the desktop session

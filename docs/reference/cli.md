@@ -40,6 +40,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--image` | PATH | `ask` | attach an image file (png, jpeg, gif, webp) after the text |
 | `--unset` | KEY | `settings` | remove a setting |
 | `--api-key` | | `auth login` | store an API key instead of signing in |
+| `--passphrase-fd` | N | any command | read the credential store's passphrase from descriptor N, a line per ask, instead of the terminal |
 | `--as` | LABEL | `auth login`, `login`, `auth import` | store the key as one of the provider's extra keys, named LABEL |
 | `--force` | | `auth import` | seal a variable that is not the provider's own (nor a variant such as `ANTHROPIC_API_KEY_2`) |
 | `--yes` | | `auth reset` | forget the credential store without asking (needed with no terminal) |
@@ -83,6 +84,8 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--format` | json, text | `attach` | Pi's JSON events (the default), or short lines for a person |
 | `-i` | | `attach` | each line of stdin is a steer while a request runs, else starts one (as `ask --session`); `/abort` aborts |
 | `--no-follow` | | `attach` | print what is committed, then exit |
+| `--link` | | `rc` | print the phone page's address for the conversation alone |
+| `--ssh` | | `rc` | print the ssh command and its checks instead of the phone's address |
 | `--help`, `-h` | | | print the usage text below |
 | `--version`, `-v` | | | print the version: the date of the newest change, `pic 2026-11-23` |
 
@@ -134,12 +137,16 @@ both work beside the pic that runs it, the terminal included.
   ask --session` child, which takes the lease) when none does; `/abort` aborts. `--from end`: only
   what is committed from now on.
 
-- `pic remote-control [--session ID]` (or `pic rc`): what `/remote-control` shows, on stdout: the
-  `ssh://` address and its QR code (white on black on a terminal, dark on the page when piped), what
-  to run once logged in, the whole ssh command, and whether Remote Login and Tailscale are on.
+- `pic remote-control [--session ID] [--ssh | --link]` (or `pic rc`): what `/remote-control` shows,
+  on stdout: the phone page's address for the conversation (default: the latest) and its QR code
+  (white on black on a terminal, dark on the page when piped), and whether `pic remote` runs; or
+  that no phone is paired. `--link`: the address alone (exit 1 with no phone paired). `--ssh`: the
+  `ssh://` address, what to run once logged in, the whole ssh command, and whether Remote Login and
+  Tailscale are on, as text.
 
-- `pic remote`: serve every paired phone through the relay, in the foreground, until Ctrl-C. Asks
-  for the credential store's passphrase on the terminal at every start; one runs per user.
+- `pic remote`: serve every paired phone through the relay, in the foreground, until Ctrl-C. Opens
+  the credential store at every start: with no prompt when its key is in the Keychain or the key
+  file, else asking for the passphrase on the terminal; one runs per user.
 - `pic remote pair`: show a QR code and address (good once, for ten minutes), then ask `Pair "NAME"?
   It should show 333 054. [y/N]` when the phone answers; the digits must match the phone's.
 - `pic remote devices [--json]`: the paired phones (id, name, paired, last seen) and whether `pic
@@ -209,10 +216,14 @@ See [remote control](../manual/remote-control.md) for the relay.
   the key each provider uses; PROVIDER to one provider. See
   [free checks](../manual/named-keys.md#free-checks).
 - `pic login PROVIDER [--as LABEL]`: store PROVIDER's API key (typed with echo off, or piped on stdin) in
-  `~/.pic/pic.sqlite`, sealed under a key from a passphrase (asked once per process, when a stored
-  key is needed); on a terminal, a provider with a sign-in offers it first. A stored key is used
+  `~/.pic/pic.sqlite`, sealed under the store's key (in the Keychain, `~/.pic/master.key` or behind
+  a passphrase; see [credentials](../manual/credentials.md#the-store)); on a terminal, a provider
+  with a sign-in offers it first. A stored key is used
   before PROVIDER's variable (`ANTHROPIC_API_KEY` and the like); see
   [credentials](../manual/credentials.md#the-lookup-order).
+- `pic auth rekey keychain|file|passphrase`: move the credential store's key to the Keychain (or
+  keyring), `~/.pic/master.key` or a passphrase, sealing every stored row again in one step; on a
+  new store, make it there.
 - `pic logout PROVIDER[:LABEL]`: remove the stored key or sign-in, or the key LABEL. `pic keys`: the stored keys' names and
   dates, never values.
 - `pic settings [KEY [VALUE] | --unset KEY]`: the settings kept in `~/.pic/pic.sqlite`; see

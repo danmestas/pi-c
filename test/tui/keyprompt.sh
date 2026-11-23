@@ -66,6 +66,8 @@ expect pic fake/m
 send hello\r
 expect Passphrase for pic's credential store:
 send $PASS\r
+expect Stop asking for this passphrase?
+send n
 expect The key "default" is out of credit. Nothing was lost.
 expect s  retry with "second"
 expect m  another model

@@ -1866,9 +1866,9 @@ EOF2
 printf 'PASS: the slash menu counts and scrolls; /resume shows forks under their parent\n'
 
 # /login in place: the provider picker shows what each provider uses, a provider with a sign-in asks
-# the method, the key is pasted into a masked field, the store's new passphrase is typed twice in
-# place, and nothing is printed outside the interface. Neither the key nor the passphrase reaches
-# the screen.
+# the method, the key is pasted into a masked field, and the new store keeps its key without asking
+# for a passphrase (in ~/.pic/master.key here: this HOME is not the account's own), and nothing is
+# printed outside the interface. The key never reaches the screen.
 LKEY="sk-tui-login-sentinel-$$"
 LPASS="tui-login-pass-$$"
 (GROQ_API_KEY=pic-tui-env-key && export GROQ_API_KEY && drive login1) <<EOF
@@ -1893,14 +1893,6 @@ expect API key for openai:
 send \e[200~$LKEY\e[201~
 expect ••••
 send \r
-expect New passphrase for pic's credential store:
-send $LPASS\r
-expect Same passphrase again:
-send not-$LPASS\r
-expect the two passphrases differ
-send $LPASS\r
-expect Same passphrase again:
-send $LPASS\r
 expect Saved the API key for openai
 send /login\r
 expect Log in
@@ -1921,7 +1913,9 @@ for secret in "$LKEY" "$LPASS"; do
     ! grep -a -q -- "$secret" "$T/login1.tx" || fail "login1: a secret reached the screen"
 done
 "$PIC" --db "$T/j" --workspace "$T/ws" auth status | grep -q '^openai  *default\*  *API key' || fail "login1: the key was not stored"
-printf 'PASS: /login: the provider picker with states, the method, a pasted masked key, the passphrase in place\n'
+! grep -a -q 'Passphrase for' "$T/login1.tx" || fail "login1: a passphrase was asked"
+[ -s "$HOME/.pic/master.key" ] || fail "login1: no key file"
+printf 'PASS: /login: the provider picker with states, the method, a pasted masked key, no passphrase asked\n'
 
 if [ "$FAULTS" = yes ]; then
     # A sign-in in place: the address is shown, Esc cancels it and Ctrl-C cancels the next (each child
@@ -1953,8 +1947,6 @@ expect pic fake/m
 send /login openai\r
 expect Log in to openai
 send \r
-expect Passphrase for pic's credential store:
-send $LPASS\r
 expect esc: cancel
 expect Open this URL to sign in
 expect api/accounts/authorize
@@ -2056,18 +2048,19 @@ EOF2
 p12 check > /dev/null || fail "rewind: integrity"
 printf 'PASS: /rewind and Esc Esc pick a message and restore conversation and files; refusals ask first\n'
 
-# /remote-control (and /rc): the phone's ssh address, its QR code, the command, the checks with
-# their fixes; c copies the command (OSC 52 here), Esc closes. The host lookups are faked.
+# /remote-control ssh (and /rc ssh): the phone's ssh address, the command, the checks with their
+# fixes, as text; c copies the command (OSC 52 here), Esc closes. The host lookups are faked. /rc
+# itself, the relay's, is test/tui/rc.sh.
 if [ "$FAULTS" = yes ]; then
     export PIC_TEST_RC="-|testmac.local|0"
-    drive40() { # NAME [pic args]: 100 by 40, room for the QR code
+    drive40() { # NAME [pic args]: 100 by 40
         "$DRIVE" "$T/$1.tx" 100 40 "$PIC" --db "$T/j8" --workspace "$T/ws8" --model fake/m ||
             fail "$1: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$1.tx" | grep -v '^\s*$' | tail -8)"
     }
     drive40 remote <<'EOF2'
 expect pic fake/m
-send /rc\r
-expect Remote control
+send /rc ssh\r
+expect Remote control over ssh
 expect @testmac.local
 expect then run: cd
 expect attach -i -c --format text
@@ -2077,36 +2070,18 @@ send c
 expect Copied the command
 send \x1b
 wait 300
-send /remote-control\r
+send /remote-control ssh\r
 expect then run:
 send \x1b
 wait 300
+send /rc sh\r
+expect /rc takes nothing, or ssh
 send /hotkeys\r
 expect Other:
 send \x04\x04
 EOF2
     unset PIC_TEST_RC
-    grep -q '▀' "$T/remote.tx" || fail "remote: no QR code drawn"
+    ! grep -q '▀' "$T/remote.tx" || fail "remote: a QR code drawn for ssh"
     grep -aq "$(printf '\033]52;c;')" "$T/remote.tx" || fail "remote: c copied nothing"
-    printf 'PASS: /remote-control and /rc show the ssh address, a QR code, the command and the checks; c copies, Esc closes\n'
-    # A short window: the QR code is left out, not cut; the rest is all there.
-    export PIC_TEST_RC="-|testmac.local|0"
-    "$DRIVE" "$T/remote24.tx" 100 24 "$PIC" --db "$T/j8" --workspace "$T/ws8" --model fake/m <<'EOF2' ||
-expect pic fake/m
-send /rc\r
-expect Make the window taller to show the QR code
-expect then run: cd
-expect Remote Login is off
-expect install Tailscale
-send c
-expect Copied the command
-send \x1b
-wait 300
-send \x04\x04
-EOF2
-        fail "remote24: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/remote24.tx" | grep -v '^\s*$' | tail -8)"
-    unset PIC_TEST_RC
-    ! grep -q '▀' "$T/remote24.tx" || fail "remote24: a QR code drawn in 24 rows"
-    grep -q 'Remote control' "$T/remote24.tx" || fail "remote24: the title was cut off"
-    printf 'PASS: /rc in a short window leaves out the QR code and keeps the rest\n'
+    printf 'PASS: /remote-control ssh and /rc ssh show the ssh address, the command and the checks; c copies, Esc closes\n'
 fi

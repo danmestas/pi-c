@@ -297,23 +297,12 @@ static void rc_add(char **s, size_t *len, const char *add) {
 }
 
 char *tui_remote_page(const tui_remote *r) {
-    char *page = NULL, *qr;
+    char *page = NULL;
     size_t len = 0;
-    int rows = 0;
     char line[8448];
-    rc_add(&page, &len, "From your phone: scan this with an ssh app (Blink, Termius), or open ");
+    rc_add(&page, &len, "From your phone's ssh app (Blink, Termius), open ");
     rc_add(&page, &len, r->url);
     rc_add(&page, &len, "\n");
-    if ((qr = tui_remote_qr(r->url, 1, &rows)) != NULL) {
-        for (char *at = qr, *nl; (nl = strchr(at, '\n')) != NULL; at = nl + 1) {
-            char mark[2] = {TUI_REMOTE_QR, '\0'};
-            *nl = '\0';
-            rc_add(&page, &len, mark);
-            rc_add(&page, &len, at);
-            rc_add(&page, &len, "\n");
-        }
-        free(qr);
-    }
     (void)snprintf(line, sizeof line, "then run: %s\nOr, from any ssh client, all at once: %s\n", r->then, r->command);
     rc_add(&page, &len, line);
     rc_add(&page, &len, r->ssh_on ? "\xe2\x9c\x93 Remote Login is on\n"

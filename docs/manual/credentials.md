@@ -34,12 +34,43 @@ stored; `pic logout PROVIDER` returns the provider to its variable.
 ## The store
 
 Each stored key is sealed with ChaCha20-Poly1305 (the provider's name bound as associated data), so
-no plaintext key reaches the database, its WAL, a backup or a log. The sealing key comes from a
-passphrase. pic asks for the passphrase on the terminal the first time a stored key is needed, and
-keeps the key only for the life of the process; the terminal interface asks once and hands the key
-to its request processes through an inherited pipe, never argv, the environment's values or a file.
-The store protects against a stolen disk, backup or database copy; not against a weak passphrase or
-malware running as you.
+no plaintext key reaches the database, its WAL, a backup or a log. The sealing key is kept apart
+from the database, in one of three places:
+
+| Where | When | Asks you |
+|---|---|---|
+| your login Keychain (macOS), or your keyring (Linux with `secret-tool`) | the default for a new store | nothing |
+| `~/.pic/master.key`, readable only by you | when there is no keychain, or it refuses (locked, over ssh) | nothing |
+| a passphrase | when you choose it: `pic auth rekey passphrase` | the passphrase, once per process |
+
+pic fetches the key the first time a stored key is needed and keeps it only for the life of the
+process; the terminal interface hands it to its request processes through an inherited pipe, never
+argv, the environment's values or a file. A key file is excluded from Time Machine, and pic refuses
+one that others can read.
+
+What this protects against: a copied `pic.sqlite`, a backup of it or an exported journal reveals no
+key on its own. What it does not: anyone or anything that can act as you while you are logged in
+(malware, someone at your unlocked session) can read the Keychain item or the key file and open the
+store, as they can with the keys other tools keep. A passphrase also guards against that, at the
+cost of typing it; FileVault or disk encryption covers a stolen disk.
+
+## Moving the key
+
+`pic auth rekey keychain`, `pic auth rekey file` or `pic auth rekey passphrase` moves the key: every
+stored key, sign-in and remote control key is sealed again under a new key in one step, and the old
+place is cleared only once that has succeeded. A store with a passphrase keeps working as before.
+When you type its passphrase at a prompt, pic asks once whether to stop asking:
+
+```
+Stop asking for this passphrase? pic can keep the key in your Keychain. [y/N]
+```
+
+`y` moves the key there; anything else keeps the passphrase and is remembered, so it is not asked
+again. `pic auth rekey passphrase` goes back at any time.
+
+A passphrase can also come without a terminal: `--passphrase-fd N` reads it from descriptor N, and
+the command in `PIC_PASSPHRASE_COMMAND` (or the setting `passphraseCommand`) prints it, for example
+`op read op://Private/pic/password`.
 
 ## With no terminal
 

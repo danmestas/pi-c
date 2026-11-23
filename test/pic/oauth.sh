@@ -240,6 +240,8 @@ expect Paste an API key
 send \r
 expect Passphrase for pic's credential store:
 send $PASS\r
+expect Stop asking for this passphrase?
+send n
 expect Signed in to openai
 send \r
 expect Hello,
