@@ -565,7 +565,9 @@ static int ll_write(void *ctx, const unsigned char *buf, size_t len) {
 static int tls_failure(pic_net *n, const char *step) {
     int e = br_ssl_engine_last_error(&n->cc.eng);
     if (e == BR_ERR_OK || e == BR_ERR_IO) {
-        return why(n, "%s: %.200s", step, n->err);
+        char cause[sizeof n->err];
+        (void)snprintf(cause, sizeof cause, "%s", n->err); /* why writes n->err: not read and written at once */
+        return why(n, "%s: %.200s", step, cause);
     }
     n->failed_tls = 1;
     if (e == BR_ERR_X509_EXPIRED) {

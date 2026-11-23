@@ -328,14 +328,14 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
             break;
         }
         *retryable = 1;
-        if (s->no_retry || s->abort_retry) {
+        if (s->no_retry || s->abort_retry || pic_interrupted) { /* stopped: no further try, none announced */
             break;
         }
         if (tryno < HTTP_TRIES) {
             long ms = backoff_ms(post == 0 ? &resp : NULL, tryno);
             pic_ev_retry_wait(s, tryno + 1, HTTP_TRIES, ms, err);
             pause_ms(s, ms);
-            if (s->abort_retry) {
+            if (s->abort_retry || pic_interrupted) {
                 break;
             }
         }
@@ -417,11 +417,14 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
         transient = post != 0 ? !pic_net_tls_failed(net) && !g.full
                               : refusal(s, m, &resp, g.buf ? g.buf : "", auth_line, err, errcap);
         free(g.buf);
-        if (!transient) {
+        if (!transient || pic_interrupted) {
             break;
         }
         if (tryno < HTTP_TRIES) {
             pause_ms(s, backoff_ms(post == 0 ? &resp : NULL, tryno));
+            if (pic_interrupted) {
+                break;
+            }
         }
     }
     pic_cred_wipe(auth_line, sizeof auth_line);

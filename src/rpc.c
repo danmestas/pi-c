@@ -979,9 +979,9 @@ static void set_enabled(const char *line, const char *type, const char *key) {
 
 /* login {provider}: the provider's subscription sign-in. stdout carries the
  * protocol, so the sign-in's messages (the URL) go to stderr, the browser
- * opens, and the redirect alone completes it (nothing is pasted); the
- * store's passphrase is asked on the controlling terminal. A provider
- * without one is an error: an API key is stored with `pic login`. */
+ * opens, and the redirect alone completes it (nothing is pasted); a locked
+ * store is opened with unlock first, since nothing here asks on a terminal.
+ * A provider without one is an error: an API key is stored with `pic login`. */
 static void rpc_auth_login(const char *line) {
     char *provider = jtext(line, "$.provider"), err[512];
     if (!provider || !*provider) {
@@ -1151,7 +1151,7 @@ static int immediate(const char *type) {
                                         "get_entries", "get_tree", "set_model", "cycle_model",
                                         "set_thinking_level", "cycle_thinking_level", "set_steering_mode",
                                         "set_follow_up_mode", "set_auto_compaction", "set_auto_retry", "abort_retry",
-                                        "set_session_name", "export_html", "login", "logout", "extension_ui_response"};
+                                        "set_session_name", "export_html", "login", "logout", "unlock", "extension_ui_response"};
     const pic_rpc_command *c = component_command(type);
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
         if (strcmp(type, names[i]) == 0) {
@@ -1337,6 +1337,43 @@ static void run_bash(pic_store *s, const char *line) {
     free(id);
 }
 
+/* The model's credential is sealed and the store locked: credential_locked names the provider
+ * (the client asks for the passphrase and sends unlock), and COMMAND fails at once. 1 when it
+ * failed. Nothing here ever asks on a terminal. */
+static int key_locked(const char *line, const char *command) {
+    char provider[128] = "", err[PIC_ERR_CAP];
+    int rc = R.h->key_ready ? R.h->key_ready(R.model, provider, sizeof provider, err, sizeof err) : 0;
+    if (rc == 1) {
+        char *q = quote(provider), *ev = sqlite3_mprintf("{\"type\":\"credential_locked\",\"provider\":%s}", q ? q : "\"\"");
+        out_line(ev);
+        sqlite3_free(ev);
+        free(q);
+    }
+    if (rc != 0) {
+        fail(line, command, err);
+        return 1;
+    }
+    return 0;
+}
+
+/* unlock {passphrase}: opens the credential store with PASSPHRASE (a new store is made with
+ * it); RPC never asks on a terminal, so this is how a client opens a store that is locked. */
+static void rpc_unlock(const char *line) {
+    char *pass = jtext(line, "$.passphrase"), err[PIC_ERR_CAP];
+    int created = 0;
+    if (!pass || !*pass) {
+        fail(line, "unlock", "unlock needs a passphrase");
+    } else if (pic_cred_unlock_with(pass, strlen(pass), &created, err, sizeof err) != 0) {
+        fail(line, "unlock", err);
+    } else {
+        ok(line, "unlock", created ? "{\"created\":true}" : NULL);
+    }
+    if (pass) {
+        pic_cred_wipe(pass, strlen(pass));
+    }
+    free(pass);
+}
+
 /* Pi's compact: aborts what runs (done before this runs), then compacts now. */
 static void compact(pic_store *s, const char *line) {
     char *instructions = jtext(line, "$.customInstructions"), err[PIC_ERR_CAP];
@@ -1353,6 +1390,11 @@ static void compact(pic_store *s, const char *line) {
         if (provider.free) {
             provider.free(&provider);
         }
+        free(instructions);
+        return;
+    }
+    if (key_locked(line, "compact")) {
+        provider.free(&provider);
         free(instructions);
         return;
     }
@@ -1481,6 +1523,12 @@ static void prompt(pic_store *s, const char *line) {
         return;
     }
     provider.free(&provider);
+    if (key_locked(line, "prompt")) {
+        free(images);
+        free(bytes);
+        free(message);
+        return;
+    }
     exists = sid_exists(s);
     R.phase = RUN;
     R.cur = s;
@@ -1691,7 +1739,7 @@ static void session_change(pic_store *s, const char *line, const char *type) {
 static int journal_free(const char *type) {
     static const char *const names[] = {"get_available_thinking_levels", "set_model", "cycle_model", "set_thinking_level", "cycle_thinking_level", "set_steering_mode",
                                         "set_follow_up_mode", "set_auto_compaction", "set_auto_retry", "abort_retry",
-                                        "abort", "abort_bash", "steer", "follow_up", "clear_queue", "login", "logout", "get_auth_status",
+                                        "abort", "abort_bash", "steer", "follow_up", "clear_queue", "login", "logout", "unlock", "get_auth_status",
                                         "extension_ui_response"};
     const pic_rpc_command *c = component_command(type);
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
@@ -1863,6 +1911,8 @@ static void command(const char *line) {
         rpc_auth_login(line);
     } else if (strcmp(type, "logout") == 0) {
         rpc_auth_logout(line);
+    } else if (strcmp(type, "unlock") == 0) {
+        rpc_unlock(line);
     } else if (strcmp(type, "get_auth_status") == 0) {
         rpc_auth_status(line);
     } else if (strcmp(type, "extension_ui_response") == 0) {
@@ -1900,6 +1950,7 @@ int pic_rpc_main(const pic_rpc_host *h, const char *model, const char *session) 
     int status = 0;
     memset(&R, 0, sizeof R);
     R.h = h;
+    pic_tty_forbid(); /* stdin and stdout are the protocol; a terminal, if any, is the client's */
     if (sqlite3_open(":memory:", &R.mem) != SQLITE_OK) {
         fputs("pic: rpc: cannot open an in-memory database\n", stderr);
         return 1;

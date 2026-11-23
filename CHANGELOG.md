@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-23
 
+- Stored keys work in more places: `pic attach -i` asks for the passphrase once on its own terminal and starts requests with it; with no terminal at all a request now fails at once with one line saying how to use the environment variable instead (and saves nothing); RPC mode never prompts on the terminal behind the editor but sends `credential_locked` and takes an `unlock` command; and `pic auth reset` is the way out of a forgotten passphrase, keeping settings, sessions and trust. Stop during a retry wait now stops the retries, network errors no longer come out garbled ("read the reply: read the reply: rrupted"), and a sign-in whose early refresh hits a network blip keeps using its still-valid token.
 - Requests work again on macOS 26: every provider failed with "the name lookup … gave no answer", because the lookup ran in a forked child that macOS now aborts; it runs in a thread instead.
 - Nothing user-facing yet: pic can now encrypt and send a Web Push notification to a phone (VAPID and RFC 8291), for `pic remote` to use.
 - Rewind now tidies up after itself: when it deletes a file a write created, it also removes the folders that write made if they are empty (never one that was there before, or one that holds anything else), and `pic prune` drops the saved file contents that no rewind or undo can reach any more.

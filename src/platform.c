@@ -93,18 +93,22 @@ static void tty_on_signal(int sig) {
     errno = e;
 }
 
+static int tty_forbidden;
+
+void pic_tty_forbid(void) { tty_forbidden = 1; }
+
 long pic_tty_secret(const char *prompt, char *buf, size_t cap, char *err, size_t errcap) {
-    int fd = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    int fd = tty_forbidden ? -1 : open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
     struct termios old, quiet;
     struct sigaction mine;
     size_t n = 0;
     long rc = -1;
     if (fd < 0) {
-        (void)snprintf(err, errcap, "no terminal to ask on");
+        (void)snprintf(err, errcap, PIC_NO_TERMINAL);
         return -1;
     }
     if (tcgetattr(fd, &old) != 0) {
-        (void)snprintf(err, errcap, "no terminal to ask on");
+        (void)snprintf(err, errcap, PIC_NO_TERMINAL);
         close(fd);
         return -1;
     }

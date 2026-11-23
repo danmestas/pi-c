@@ -441,6 +441,69 @@ static void test_named(void) {
     puts("ok named keys: default and labels, use, one-run override, health, the environment hash, logout");
 }
 
+static int count_rows(const char *sql) {
+    sqlite3_stmt *q = NULL;
+    int n = -1;
+    if (sqlite3_prepare_v2(pic_userdb(NULL, 0), sql, -1, &q, NULL) == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW) {
+        n = sqlite3_column_int(q, 0);
+    }
+    sqlite3_finalize(q);
+    return n;
+}
+
+/* A forgotten passphrase: reset forgets the master key and every sealed row, remote control's
+ * included, and keeps the rest; the next login makes a new store. The passphrase given over
+ * RPC (unlock_with) opens a store, refuses a wrong one, and makes a new store. */
+static void test_reset(void) {
+    pic_platform p = *pic_platform_host();
+    char err[256] = "", *v;
+    int created = -1;
+    unsigned char sealed[8 + PIC_CRED_OVERHEAD];
+    sqlite3_stmt *q = NULL;
+    p.secret_key = test_secret;
+    pic_platform_set(&p);
+    pic_cred_lock();
+    assert(pic_cred_reset(err, sizeof err) == 0); /* the earlier cases' store, gone */
+    passphrase = "the old one";
+    assert(pic_cred_login("acme", "sk-reset-sentinel-1", err, sizeof err) == 0);
+    assert(pic_cred_box("remote-key:static", "12345678", 8, sealed, err, sizeof err) == 0);
+    assert(sqlite3_prepare_v2(pic_userdb(NULL, 0), "INSERT INTO picu_remote_key(name, sealed, created_ms) VALUES('static', ?1, 1);"
+                              , -1, &q, NULL) == SQLITE_OK);
+    sqlite3_bind_blob(q, 1, sealed, sizeof sealed, SQLITE_STATIC);
+    assert(sqlite3_step(q) == SQLITE_DONE);
+    sqlite3_finalize(q);
+    assert(sqlite3_exec(pic_userdb(NULL, 0), "INSERT INTO picu_remote_device(id, sealed, paired_ms) VALUES(x'01', x'00', 1)",
+                        NULL, NULL, NULL) == SQLITE_OK);
+    assert(pic_setting_set("activeKey:acme", "default") == 0 && pic_setting_set("activeKey:other", "env") == 0);
+    assert(pic_setting_set("defaultModel", "acme/m") == 0 && pic_trust_set("/tmp/reset-ws", 1) == 0);
+
+    assert(pic_cred_reset(err, sizeof err) == 0);
+    assert(pic_cred_state() == PIC_CRED_NEW && !pic_cred_stored("acme"));
+    assert(count_rows("SELECT count(*) FROM picu_credential_key") == 0);
+    assert(count_rows("SELECT count(*) FROM picu_remote_key") == 0);
+    assert(count_rows("SELECT count(*) FROM picu_remote_device") == 0);
+    assert((v = pic_setting("activeKey:acme")) == NULL);
+    assert((v = pic_setting("activeKey:other")) && strcmp(v, "env") == 0);
+    free(v);
+    assert((v = pic_setting("defaultModel")) && strcmp(v, "acme/m") == 0);
+    free(v);
+    assert(pic_trust_get("/tmp/reset-ws") == 1);
+
+    /* The next login makes a new store under a new passphrase. */
+    passphrase = "the new one";
+    assert(pic_cred_login("acme", "sk-reset-sentinel-2", err, sizeof err) == 0);
+    pic_cred_lock();
+    assert(pic_cred_unlock_with("the old one", 11, &created, err, sizeof err) == -1 && strstr(err, "wrong passphrase"));
+    assert(pic_cred_unlock_with("the new one", 11, &created, err, sizeof err) == 0 && created == 0);
+    assert(pic_cred_reset(err, sizeof err) == 0);
+    assert(pic_cred_unlock_with("made over rpc", 13, &created, err, sizeof err) == 0 && created == 1);
+    assert(pic_cred_state() == PIC_CRED_OPEN);
+    assert(pic_cred_reset(err, sizeof err) == 0);
+    passphrase = "correct horse";
+    pic_platform_set(NULL);
+    puts("ok reset: the master key and every sealed row forgotten, settings and trust kept; unlock with a given passphrase");
+}
+
 int main(void) {
     test_round_trip();
     test_tamper();
@@ -449,6 +512,7 @@ int main(void) {
     test_store();
     test_named();
     test_scrub();
+    test_reset();
     pic_userdb_close();
     return 0;
 }
