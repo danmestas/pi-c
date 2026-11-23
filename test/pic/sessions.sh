@@ -83,9 +83,13 @@ if pic submit k8 x --session nosuch 2> "$T/ns.err"; then fail "unknown conversat
 grep -q 'no session nosuch (pic sessions lists them)' "$T/ns.err" || fail "unknown conversation: $(cat "$T/ns.err")"
 printf 'PASS: a fork branches from its point; bad fork points are refused\n'
 
-# Listing, naming and the log.
+# Listing, naming and the log. A conversation's title is its first prompt until it is named.
+pic sessions | grep -q "^$first  .*  first\$" || fail "title: first prompt: $(pic sessions)"
+pic sessions --json | grep -F "\"id\":\"$first\"" | grep -qF '"title":"first"' || fail "title: json: $(pic sessions --json)"
+pic sessions --json | grep -F "\"id\":\"$fork\"" | grep -qF '"title":"alternative"' || fail "title: fork: $(pic sessions --json)"
 pic name "$first" main-line
-pic sessions | grep -q "^$first  main-line " || fail "name: $(pic sessions)"
+pic sessions | grep -q "^$first  .*  main-line\$" || fail "name: $(pic sessions)"
+pic sessions --json | grep -F "\"id\":\"$first\"" | grep -qF '"title":"main-line"' || fail "name: json: $(pic sessions --json)"
 [ "$(pic sessions | wc -l | tr -d ' ')" = 2 ] || fail "sessions: count"
 pic log "$fork" | grep -q 'you: alternative' || fail "log: fork"
 if pic log "$fork" | grep -q 'you: second'; then fail "log: fork shows the other branch"; fi

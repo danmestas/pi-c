@@ -128,6 +128,7 @@ static void run_ended(app_child *c, int status) {
 typedef struct {
     const pic_tui_options *o;
     char model[160], conversation[64], name[128];
+    char conv_title[192]; /* the conversation's title, as pic sessions shows it, when it has no name */
     long window;
     sqlite3 *db; /* in-memory, for reading JSON */
     sqlite3_stmt *get;
@@ -1149,7 +1150,7 @@ static void draw(app *a) {
             mark = watching;
         }
         int room = mark && a->cols >= 60 ? (int)strlen(mark) + 3 : 0;
-        tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conversation[0] ? a->conversation : "new conversation",
+        tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conv_title[0] ? a->conv_title : a->conversation[0] ? a->conversation : "new conversation",
                          a->cols - room > 0 ? (size_t)(a->cols - room) : 1, line, sizeof line);
         if (room) {
             size_t n = strlen(line);
@@ -2918,14 +2919,13 @@ static void open_picker(app *a) {
     pick_free(a);
     if (run_sync(a, args, &out) == 0) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
-            char *id, *name, *first, *forked, row[512], **ids, **rows, **pp;
+            char *id, *title, *forked, row[512], **ids, **rows, **pp;
             nl = strchr(line, '\n');
             if (nl) {
                 *nl = '\0';
             }
             id = jget(a, line, "$.id");
-            name = jget(a, line, "$.name");
-            first = jget(a, line, "$.first");
+            title = jget(a, line, "$.title");
             forked = jget(a, line, "$.forkedFrom");
             ids = realloc(a->pick_ids, (size_t)(a->npick + 1) * sizeof *ids);
             if (ids) {
@@ -2940,8 +2940,7 @@ static void open_picker(app *a) {
                 parents = pp;
             }
             if (id && ids && rows && pp) {
-                (void)snprintf(row, sizeof row, "%s  %-16s %lld requests  %s", id, name ? name : "-",
-                               jnum(a, line, "$.requests"), first ? first : "");
+                (void)snprintf(row, sizeof row, "%s  %3lld  %s", id, jnum(a, line, "$.requests"), title ? title : "-");
                 for (char *c = row; *c; c++) {
                     *c = *c == '\n' ? ' ' : *c;
                 }
@@ -2952,8 +2951,7 @@ static void open_picker(app *a) {
                 id = forked = NULL;
             }
             free(id);
-            free(name);
-            free(first);
+            free(title);
             free(forked);
         }
     }
@@ -2977,20 +2975,24 @@ static void resume(app *a, const char *id) {
         hook_end(a, "other");
     }
     (void)snprintf(a->conversation, sizeof a->conversation, "%s", id);
-    a->name[0] = a->unfinished[0] = '\0';
+    a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
     if (run_sync(a, args, &out) == 0) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
-            char *lid, *name, *pending, *model;
+            char *lid, *name, *title, *pending, *model;
             nl = strchr(line, '\n');
             if (nl) {
                 *nl = '\0';
             }
             lid = jget(a, line, "$.id");
             name = jget(a, line, "$.name");
+            title = jget(a, line, "$.title");
             pending = jget(a, line, "$.pending");
             model = jget(a, line, "$.pendingModel");
             if (lid && strcmp(lid, id) == 0 && name) {
                 (void)snprintf(a->name, sizeof a->name, "%s", name);
+            }
+            if (lid && strcmp(lid, id) == 0 && title) {
+                (void)snprintf(a->conv_title, sizeof a->conv_title, "%s", title);
             }
             if (lid && strcmp(lid, id) == 0 && pending && !a->working) {
                 (void)snprintf(a->unfinished, sizeof a->unfinished, "%s", pending);
@@ -2999,6 +3001,7 @@ static void resume(app *a, const char *id) {
             free(model);
             free(lid);
             free(name);
+            free(title);
             free(pending);
         }
     }
@@ -4146,7 +4149,7 @@ static void fork_go(app *a) {
         if (!a->working) {
             hook_end(a, "other");
         }
-        a->conversation[0] = a->name[0] = a->unfinished[0] = '\0';
+        a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
         notice(a, DIM, "\xe2\x94\x80 forked: a new conversation \xe2\x94\x80");
     } else {
         const char *args[] = {"fork", a->conversation, "--at", row, NULL};
@@ -4318,7 +4321,7 @@ static void rewind_go(app *a, const char *id, int force) {
             notice(a, DIM, "\xe2\x94\x80 rewound: now in %s \xe2\x94\x80", conv);
             resume(a, conv);
         } else {
-            a->conversation[0] = a->name[0] = a->unfinished[0] = '\0';
+            a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
             notice(a, DIM, "\xe2\x94\x80 rewound: a new conversation \xe2\x94\x80");
         }
         tui_editor_set(a->ed, text ? text : "");
@@ -4571,8 +4574,8 @@ static void rc_render(app *a) {
             rc_page_qr(&page, &len, a->rc_url);
             (void)snprintf(line, sizeof line, "%s\n", a->rc_url);
             rc_page_add(&page, &len, line);
-            rc_page_add(&page, &len, "On an iPhone or iPad, open it, add the page to the Home Screen (Share, then Add to Home "
-                                "Screen), open it from there and tap Pair; then check the six digits here.\n");
+            rc_page_add(&page, &len, "Open it on the phone and tap Pair this phone; then check the six digits here. Once a phone "
+                                "is paired, it can add your other devices: Add a device, in its menu.\n");
         }
     } else if (a->rc_devices == 0) {
         (void)snprintf(a->ov_title, sizeof a->ov_title, "Remote control  (p: pair a phone \xc2\xb7 esc: close)");
@@ -7267,7 +7270,7 @@ static void app_command(app *a, char *line) {
         if (a->conversation[0] && !a->working) {
             hook_end(a, "clear");
         }
-        a->conversation[0] = a->name[0] = a->unfinished[0] = '\0';
+        a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
         a->in = a->out = a->context = 0;
         a->cost = 0;
         notice(a, DIM, "\xe2\x94\x80 new conversation \xe2\x94\x80");
@@ -7451,7 +7454,7 @@ static void app_command(app *a, char *line) {
                 hook_end(a, "other");
             }
             (void)snprintf(a->conversation, sizeof a->conversation, "%s", out);
-            a->name[0] = '\0';
+            a->name[0] = a->conv_title[0] = '\0';
         }
     } else if (strcmp(line, "/compact") == 0) {
         compact_start(a, arg);

@@ -35,6 +35,7 @@
 
 #define RMT_PAIR_TTL 600          /* an offer's lifetime, seconds */
 #define RMT_PAIR_FAILS 5          /* first messages that fail to verify before an offer ends */
+#define RMT_PHONE_PAIR_TTL 300   /* an offer a paired phone asked for, seconds */
 #define RMT_PAIR_AGAIN 16         /* the same first message answered again (the phone reconnected) */
 #define RMT_LAST_WORD_MS 30000LL  /* how long paired (or a refusal) waits for the phone to read it */
 #define RMT_NO_PEER_MS 2000LL     /* the wait when the relay does not say whether it reads */
@@ -608,7 +609,15 @@ typedef struct {
     char why[256];        /* the last failure, written before state changes */
     /* what the mailbox stream has read: the last event id, and records and bytes so far */
     atomic_llong read_id, read_records, read_bytes;
+    /* A pairing channel's stream in pic remote: told to quit when its offer ends, and freed by
+     * whichever of the loop and the thread lets go of it last. */
+    atomic_int quit;
+    atomic_int refs; /* 2 while both hold it; 0 for a stream that is not on the heap */
 } rmt_stream;
+
+/* Two streams may write one pipe (pic remote's mailbox stream and an offer's): an event is
+ * written whole under this lock. */
+static pthread_mutex_t rmt_pipe_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void rmt_stream_put(rmt_stream *s, int kind, const unsigned char ch[16], const unsigned char *rec, size_t n) {
     unsigned char head[19];
@@ -616,8 +625,17 @@ static void rmt_stream_put(rmt_stream *s, int kind, const unsigned char ch[16], 
     memcpy(head + 1, ch, 16);
     head[17] = (unsigned char)(n >> 8);
     head[18] = (unsigned char)n;
+    pthread_mutex_lock(&rmt_pipe_mu);
     if (write(s->wfd, head, sizeof head) != (ssize_t)sizeof head || (n && write(s->wfd, rec, n) != (ssize_t)n)) {
         rmt_stop = 1;
+    }
+    pthread_mutex_unlock(&rmt_pipe_mu);
+}
+
+/* Lets go of a heap stream: the last of the loop and its thread to do so frees it. */
+static void rmt_stream_release(rmt_stream *s) {
+    if (s && atomic_fetch_sub(&s->refs, 1) == 1) {
+        free(s);
     }
 }
 
@@ -666,7 +684,7 @@ static int rmt_stream_body(void *ctx, const char *bytes, size_t n) {
     rmt_stream *s = ((void **)ctx)[0];
     pic_sse *p = ((void **)ctx)[1];
     int rc;
-    if (atomic_exchange(&s->kick, 0)) {
+    if (atomic_exchange(&s->kick, 0) || atomic_load(&s->quit)) {
         return 1; /* a wake: this connection may be a ghost; a new one resumes from Last-Event-ID */
     }
     if (atomic_load(&s->state) != RMT_CONN_CONNECTED) {
@@ -705,7 +723,7 @@ static void *rmt_stream_main(void *arg) {
     long long wait = 1000;
     char err[256];
     pic_net *net = pic_net_new(err, sizeof err);
-    while (!rmt_stop && net) {
+    while (!rmt_stop && !atomic_load(&s->quit) && net) {
         char ah[160], lh[100];
         const char *hdrs[3] = {ah, "Accept: text/event-stream", lh};
         pic_sse p;
@@ -746,7 +764,7 @@ static void *rmt_stream_main(void *arg) {
             w = wait - wait / 5 + (long long)j * (2 * wait / 5) / 255;
             atomic_store(&s->retry_at, rmt_wall_ms() + w);
             atomic_store(&s->state, RMT_CONN_WAITING);
-            for (long long t = 0; t < w && !rmt_stop; t += 50) {
+            for (long long t = 0; t < w && !rmt_stop && !atomic_load(&s->quit); t += 50) {
                 struct timespec ts = {0, 50000000L};
                 if (atomic_exchange(&s->kick, 0)) {
                     wait = 500; /* doubled below: the next wait after this try is a second */
@@ -759,6 +777,9 @@ static void *rmt_stream_main(void *arg) {
     }
     if (net) {
         pic_net_free(net);
+    }
+    if (atomic_load(&s->refs)) {
+        rmt_stream_release(s);
     }
     return NULL;
 }
@@ -988,6 +1009,251 @@ static int rmt_sess_take(rmt_sess *s, int flag, const unsigned char *data, size_
     return flag == 1;
 }
 
+/* ---- an offer (section 2): its pairing channel, its one handshake, and the yes or no ------------- */
+
+static void rmt_prologue(const unsigned char mailbox[16], const unsigned char ch[16], unsigned char out[41]) {
+    memcpy(out, "pic-rc/1", 8);
+    out[8] = 0;
+    memcpy(out + 9, mailbox, 16);
+    memcpy(out + 25, ch, 16);
+}
+
+/* A phone's name, for a terminal: each control character (C0, DEL, C1), bidi control and byte
+ * that is not UTF-8 becomes '?', in place. */
+static void rmt_name_clean(char *s) {
+    const unsigned char *in = (const unsigned char *)s;
+    char *out = s;
+    while (*in) {
+        unsigned cp = *in;
+        size_t len = 1, k;
+        if (cp >= 0xc2 && cp <= 0xdf) {
+            len = 2, cp &= 0x1f;
+        } else if (cp >= 0xe0 && cp <= 0xef) {
+            len = 3, cp &= 0x0f;
+        } else if (cp >= 0xf0 && cp <= 0xf4) {
+            len = 4, cp &= 0x07;
+        } else if (cp >= 0x80) {
+            len = 0; /* a stray continuation byte or an invalid lead */
+        }
+        for (k = 1; k < len; k++) {
+            if ((in[k] & 0xc0) != 0x80) {
+                break;
+            }
+            cp = (cp << 6) | (in[k] & 0x3f);
+        }
+        if (len == 0 || k < len || (len == 3 && cp < 0x800) || (len == 4 && (cp < 0x10000 || cp > 0x10ffff)) ||
+            (cp >= 0xd800 && cp <= 0xdfff) || cp < 0x20 || (cp >= 0x7f && cp <= 0x9f) || cp == 0x061c || cp == 0x200e ||
+            cp == 0x200f || (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069)) {
+            *out++ = '?';
+            in += len && k == len ? len : 1;
+            continue;
+        }
+        memmove(out, in, len);
+        out += len;
+        in += len;
+    }
+    *out = '\0';
+}
+
+/* One offer: made by /rc (pic remote pair) or for a paired phone (pic remote), answered by the
+ * person there or by that phone. */
+enum { OFFER_OPEN, OFFER_SHAKEN, OFFER_ASKING, OFFER_OVER };
+enum { OFFER_EV_NONE, OFFER_EV_ASK, OFFER_EV_FAILED };
+
+typedef struct {
+    int stage;
+    unsigned char P[16], psk[32], prologue[41], sid[8];
+    unsigned char m1[PIC_NOISE_RECORD_CAP], m2rec[600];
+    size_t m1n, m2n;
+    int fails, again, said;
+    char url[1024], vapid[100], host[256];
+    long long expires, mono_end; /* Unix seconds; the monotonic ms it ends at */
+    pic_noise_transport t;
+    rmt_device d; /* the device asking: its id (chosen here), name, static key and channel */
+    char sas[7];
+    rmt_lane lane;
+    rmt_buf msg;
+} rmt_offer;
+
+/* Makes the secret, registers the pairing channel and builds the QR code's address. */
+static int rmt_offer_open(rmt_offer *o, rmt_relay *r, const rmt_keys *k, int ttl, char *err, size_t cap) {
+    unsigned char ps[32], ptok[32], offer[PIC_NOISE_OFFER];
+    char b64[200];
+    memset(o, 0, sizeof *o);
+    if (pic_platform_get()->entropy(ps, sizeof ps) != 0 || pic_platform_get()->entropy(o->d.id, sizeof o->d.id) != 0) {
+        (void)snprintf(err, cap, "no entropy");
+        return -1;
+    }
+    pic_noise_pair_derive(ps, o->psk, ptok, o->P);
+    pic_cred_wipe(ptok, sizeof ptok);
+    memcpy(o->lane.ch, o->P, 16);
+    if (rmt_put_channel(r, o->P, 1, err, cap) != 0) {
+        pic_cred_wipe(ps, sizeof ps);
+        pic_cred_wipe(o->psk, sizeof o->psk);
+        return -1;
+    }
+    o->expires = rmt_wall_ms() / 1000 + ttl;
+    o->mono_end = rmt_mono_ms() + 1000LL * ttl;
+    pic_noise_offer(k->mailbox, k->stat.pub, ps, (uint64_t)o->expires, offer);
+    pic_b64u_enc(offer, sizeof offer, b64);
+    (void)snprintf(o->url, sizeof o->url, "%s/#p1.%s", r->base, b64);
+    pic_cred_wipe(ps, sizeof ps);
+    pic_cred_wipe(offer, sizeof offer);
+    pic_cred_wipe(b64, sizeof b64);
+    (void)gethostname(o->host, sizeof o->host - 1);
+    rmt_prologue(k->mailbox, o->P, o->prologue);
+    pic_b64u_enc(k->vapid.pub, sizeof k->vapid.pub, o->vapid);
+    return 0;
+}
+
+/* A record from the pairing channel's up lane: OFFER_EV_ASK once the device has made the handshake
+ * and sent pair_ready (its name in o->d.name, the six digits in o->sas), OFFER_EV_FAILED when too
+ * many first messages failed to verify. */
+static int rmt_offer_frame(rmt_offer *o, rmt_relay *r, const rmt_keys *k, const unsigned char *rec, size_t n) {
+    unsigned char pl[1024], m2[512];
+    size_t pn, mn;
+    if (n <= 9 || o->stage == OFFER_OVER) {
+        return OFFER_EV_NONE;
+    }
+    if (rec[0] == PIC_NOISE_REC_M1 && o->stage != OFFER_OPEN) {
+        /* One handshake an offer: the same first message again (the phone's stream reconnected)
+         * gets the same answer; any other, a second device's, nothing. */
+        if (n == o->m1n && memcmp(rec, o->m1, n) == 0 && ++o->again <= RMT_PAIR_AGAIN) {
+            (void)rmt_lane_add(&o->lane, o->m2rec, o->m2n);
+            (void)rmt_lane_flush(r, &o->lane);
+        }
+        return OFFER_EV_NONE;
+    }
+    if (rec[0] == PIC_NOISE_REC_M1) {
+        char *payload, *pname, *pchan, *pv, idb[32], *reply;
+        unsigned char chan[32];
+        pic_noise_hs hs;
+        pic_noise_hs_init(&hs, 0, &k->stat, NULL, o->psk, o->prologue, sizeof o->prologue);
+        if (pic_noise_read1(&hs, rec + 9, n - 9, pl, sizeof pl - 1, &pn) != 0) {
+            pic_noise_hs_wipe(&hs);
+            return ++o->fails >= RMT_PAIR_FAILS ? OFFER_EV_FAILED : OFFER_EV_NONE;
+        }
+        pl[pn] = '\0';
+        payload = (char *)pl;
+        pv = rmt_q("SELECT json_extract(?1, '$.v') >= 1", 1, payload);
+        pname = rmt_q("SELECT CASE json_type(?1, '$.name') WHEN 'text' THEN json_extract(?1, '$.name') END", 1, payload);
+        pchan = rmt_q("SELECT CASE json_type(?1, '$.channel') WHEN 'text' THEN json_extract(?1, '$.channel') END", 1, payload);
+        if (!pv || strcmp(pv, "1") != 0 || !pname || strlen(pname) > 64 || !*pname || !pchan ||
+            pic_b64u_dec(pchan, strlen(pchan), chan, sizeof chan) != 16) {
+            free(pv);
+            free(pname);
+            free(pchan);
+            pic_noise_hs_wipe(&hs);
+            return OFFER_EV_NONE;
+        }
+        rmt_name_clean(pname);
+        free(pv);
+        free(pchan);
+        pic_b64u_enc(o->d.id, 16, idb);
+        reply = rmt_q("SELECT json_object('v', 1, 'device', ?1, 'name', ?2, 'vapid', ?3)", 3, idb, o->host, o->vapid);
+        if (!reply || pic_noise_write2(&hs, reply, strlen(reply), m2, sizeof m2, &mn) != 0) {
+            free(reply);
+            free(pname);
+            pic_noise_hs_wipe(&hs);
+            return OFFER_EV_NONE;
+        }
+        free(reply);
+        (void)snprintf(o->d.name, sizeof o->d.name, "%s", pname);
+        free(pname);
+        memcpy(o->d.stat, hs.rs, PIC_NOISE_PUB);
+        memcpy(o->d.channel, chan, 16);
+        memcpy(o->m1, rec, n);
+        o->m1n = n;
+        memcpy(o->sid, rec + 1, 8);
+        {
+            unsigned char up[32], down[32];
+            pic_noise_split(&hs, up, down);
+            pic_noise_transport_init(&o->t, 0, o->sid, up, down);
+            pic_noise_sas(hs.h, o->sas);
+            pic_cred_wipe(up, sizeof up);
+            pic_cred_wipe(down, sizeof down);
+        }
+        pic_noise_hs_wipe(&hs);
+        o->m2n = pic_noise_head(PIC_NOISE_REC_M2, o->sid, m2, mn, o->m2rec);
+        (void)rmt_lane_add(&o->lane, o->m2rec, o->m2n);
+        (void)rmt_lane_flush(r, &o->lane);
+        o->stage = OFFER_SHAKEN;
+        o->msg.len = 0;
+        return OFFER_EV_NONE;
+    }
+    if (rec[0] == PIC_NOISE_REC_DATA && o->stage == OFFER_SHAKEN && memcmp(rec + 1, o->sid, 8) == 0) {
+        unsigned char data[PIC_NOISE_CHUNK];
+        size_t dn;
+        int flag, gap, ask = 0;
+        char *type;
+        if (pic_noise_open_record(&o->t, rec, n, &flag, data, &dn, &gap) != 0) {
+            return OFFER_EV_NONE;
+        }
+        if (gap || o->msg.len + dn > RMT_MSG_CAP) { /* a gap, or longer than any message */
+            o->msg.len = 0;
+        }
+        (void)rmt_buf_add(&o->msg, data, dn);
+        if (flag != 1) {
+            return OFFER_EV_NONE;
+        }
+        type = rmt_q("SELECT json_extract(?1, '$.type')", 1, o->msg.buf);
+        o->msg.len = 0;
+        if (type && strcmp(type, "pair_ready") == 0) {
+            o->stage = OFFER_ASKING;
+            ask = 1;
+        }
+        free(type);
+        return ask ? OFFER_EV_ASK : OFFER_EV_NONE;
+    }
+    return OFFER_EV_NONE;
+}
+
+static void rmt_offer_say(rmt_offer *o, rmt_relay *r, const char *json) {
+    unsigned char rec[PIC_NOISE_RECORD_CAP];
+    size_t rn = pic_noise_record(&o->t, 1, json, strlen(json), rec);
+    (void)rmt_lane_add(&o->lane, rec, rn);
+    o->said = 1;
+    (void)rmt_lane_flush(r, &o->lane);
+}
+
+/* Yes: the device row, its channel, then paired (section 2's order). The offer is over either way. */
+static int rmt_offer_accept(rmt_offer *o, rmt_relay *r, char *err, size_t cap) {
+    if (o->stage != OFFER_ASKING) {
+        (void)snprintf(err, cap, "no device is waiting");
+        return -1;
+    }
+    o->stage = OFFER_OVER;
+    if (rmt_device_add(&o->d, err, cap) != 0) {
+        rmt_offer_say(o, r, "{\"type\":\"error\",\"payload\":{\"code\":\"pair_refused\"}}");
+        return -1;
+    }
+    if (rmt_put_channel(r, o->d.channel, 0, err, cap) != 0) { /* a row whose phone heard no would never connect */
+        rmt_device_delete(o->d.id);
+        rmt_offer_say(o, r, "{\"type\":\"error\",\"payload\":{\"code\":\"pair_refused\"}}");
+        return -1;
+    }
+    rmt_offer_say(o, r, "{\"type\":\"paired\"}");
+    return 0;
+}
+
+/* No, or the offer ended: a device that made the handshake hears so. */
+static void rmt_offer_refuse(rmt_offer *o, rmt_relay *r) {
+    if (o->stage == OFFER_SHAKEN || o->stage == OFFER_ASKING) {
+        rmt_offer_say(o, r, "{\"type\":\"error\",\"payload\":{\"code\":\"pair_refused\"}}");
+    }
+    o->stage = OFFER_OVER;
+}
+
+static void rmt_offer_free(rmt_offer *o) {
+    pic_cred_wipe(o->psk, sizeof o->psk);
+    pic_cred_wipe(o->url, sizeof o->url);
+    pic_cred_wipe(&o->t, sizeof o->t);
+    free(o->msg.buf);
+    free(o->lane.q);
+    o->msg.buf = NULL;
+    o->lane.q = NULL;
+}
+
 /* ---- the envelope (section 4) --------------------------------------------------------- */
 
 typedef struct {
@@ -1127,6 +1393,7 @@ typedef struct {
     size_t live_head, live_len;
     char live_buf[RMT_LIVE_KEEP + 1];
     /* notifications (section 5) */
+    int want_devices;         /* asked for the device list in this session: sent again on each change */
     int visible;              /* the session's last presence */
     int refused;              /* 400s and 403s in a row */
     long long push_hold_ms;   /* nothing sent before this (a 429's Retry-After) */
@@ -1173,6 +1440,13 @@ typedef struct {
     rmt_pusher push;
     rmt_choice choices[RMT_CHOICES];
     int nchoices;
+    int pipe_w;         /* the streams' pipe, for an offer's stream */
+    /* pairing from a paired phone: one offer at a time, the device that asked for it, and, once
+     * it is over, how long its last word may wait for the new device to read it */
+    rmt_offer *offer;
+    rmt_stream *offer_str;
+    int offer_dev, offer_posted, offer_reading;
+    long long offer_close_ms;
 } rmt_state;
 
 static int rmt_send(rmt_state *st, rmt_dev *d, const char *json) {
@@ -1288,9 +1562,9 @@ static int rmt_resolve(rmt_state *st, const char *session, int *jx, char conv[64
 typedef struct {
     int jx;
     char id[64];
-    char *name;
+    char *name, *title;
     long long ms, seq;
-    int running;
+    int running, attention;
 } rmt_item;
 
 static int rmt_item_cmp(const void *a, const void *b) {
@@ -1314,7 +1588,11 @@ static char *rmt_list(rmt_state *st, int only) {
                                "SELECT s.id, coalesce(s.name, ''), s.updated_ms,"
                                " EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'),"
                                " coalesce((SELECT max(e.seq) FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id"
-                               " WHERE u.session_id = s.id), 0)"
+                               " WHERE u.session_id = s.id), 0), " PIC_TITLE_SQL("s") ","
+                               /* attention: the last request failed, not stopped by the person, or hit the request cap */
+                               " coalesce((SELECT (u.status = 'failed' AND coalesce(u.error, '') != 'cancelled')"
+                               "  OR coalesce(u.stop_reason, '') = 'request_cap' FROM pic_submission u WHERE u.session_id = s.id"
+                               "  ORDER BY u.id DESC LIMIT 1), 0)"
                                " FROM pic_session s ORDER BY s.updated_ms DESC LIMIT ?",
                                -1, &q, NULL) != SQLITE_OK) {
             sqlite3_finalize(q);
@@ -1337,6 +1615,8 @@ static char *rmt_list(rmt_state *st, int only) {
             it->ms = sqlite3_column_int64(q, 2);
             it->running = sqlite3_column_int(q, 3);
             it->seq = sqlite3_column_int64(q, 4);
+            it->title = sqlite3_column_type(q, 5) == SQLITE_NULL ? NULL : strdup((const char *)sqlite3_column_text(q, 5));
+            it->attention = sqlite3_column_int(q, 6);
         }
         sqlite3_finalize(q);
     }
@@ -1344,7 +1624,7 @@ static char *rmt_list(rmt_state *st, int only) {
         qsort(items, n, sizeof *items, rmt_item_cmp);
     }
     for (size_t i = 0; i < n && i < most; i++) {
-        char *sess = NULL, ms[32], seq[32], *one;
+        char *sess = NULL, ms[32], seq[32], *one, *preview;
         rmt_journal *j = st->js[items[i].jx];
         size_t pn = strlen(j->path) + strlen(items[i].id) + 2;
         if ((sess = malloc(pn))) {
@@ -1352,9 +1632,12 @@ static char *rmt_list(rmt_state *st, int only) {
         }
         (void)snprintf(ms, sizeof ms, "%lld", items[i].ms);
         (void)snprintf(seq, sizeof seq, "%lld", items[i].seq);
-        one = rmt_q("SELECT json_object('session', ?1, 'name', ?2, 'workspace', ?3, 'lastMs', CAST(?4 AS INTEGER),"
-                    " 'running', json(?5), 'seq', CAST(?6 AS INTEGER))",
-                    6, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq);
+        preview = pic_session_last_line(&j->s, items[i].id, 120);
+        one = rmt_q("SELECT json_patch(json_object('session', ?1, 'name', ?2, 'workspace', ?3, 'lastMs', CAST(?4 AS INTEGER),"
+                    " 'running', json(?5), 'seq', CAST(?6 AS INTEGER)), json_object('title', ?7, 'preview', ?8, 'state', ?9))",
+                    9, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq,
+                    items[i].title, preview, items[i].running ? "running" : items[i].attention ? "attention" : "idle");
+        free(preview);
         if (one) {
             if (b.len > 1) {
                 (void)rmt_buf_add(&b, ",", 1);
@@ -1366,6 +1649,7 @@ static char *rmt_list(rmt_state *st, int only) {
     }
     for (size_t i = 0; i < n; i++) {
         free(items[i].name);
+        free(items[i].title);
     }
     free(items);
     (void)rmt_buf_add(&b, "]", 1);
@@ -2675,64 +2959,6 @@ static int rmt_endpoint_ok(const char *ep) {
     return pic_webpush_endpoint_ok(ep);
 }
 
-/* The first line of TEXT that is not blank, its runs of white space made one space and its control
- * characters removed, cut to MAX characters with an ellipsis; malloc'd ("" when none). */
-static char *rmt_one_line(const char *text, size_t max) {
-    size_t n = text ? strlen(text) : 0;
-    char *out = malloc(n + 4);
-    if (!out) {
-        return NULL;
-    }
-    for (size_t at = 0; at <= n;) {
-        size_t end = at, len = 0, chars = 0;
-        int space = 0, cut = 0;
-        while (end < n && text[end] != '\n') {
-            end++;
-        }
-        for (size_t i = at; i < end;) {
-            unsigned char c = (unsigned char)text[i];
-            size_t w = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-            if (i + w > end) {
-                w = end - i;
-            }
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f') {
-                space = len > 0;
-                i++;
-                continue;
-            }
-            if (c < 0x20 || c == 0x7f || (c == 0xC2 && w == 2 && (unsigned char)text[i + 1] < 0xA0) ||
-                (c & 0xC0) == 0x80) { /* C0, DEL, C1, a stray byte */
-                i += w;
-                continue;
-            }
-            if (chars + (size_t)space + 1 > max) {
-                cut = 1;
-                break;
-            }
-            if (space) {
-                out[len++] = ' ';
-                chars++;
-                space = 0;
-            }
-            memcpy(out + len, text + i, w);
-            len += w;
-            chars++;
-            i += w;
-        }
-        if (len) {
-            if (cut) {
-                memcpy(out + len, "\xe2\x80\xa6", 3);
-                len += 3;
-            }
-            out[len] = '\0';
-            return out;
-        }
-        at = end + 1;
-    }
-    out[0] = '\0';
-    return out;
-}
-
 static void rmt_push_free(rmt_push *p) {
     if (p) {
         free(p->title);
@@ -2843,7 +3069,7 @@ static void rmt_notify(rmt_state *st, rmt_journal *j, const char *conv, const ch
     }
     free(setting);
     if (name && *name) {
-        title = rmt_one_line(name, 60);
+        title = pic_one_line(name, 60);
     } else {
         size_t e = strlen(j->workspace);
         char *base;
@@ -2851,7 +3077,7 @@ static void rmt_notify(rmt_state *st, rmt_journal *j, const char *conv, const ch
             e--;
         }
         base = strndup(j->workspace, e);
-        title = base ? rmt_one_line(strrchr(base, '/') ? strrchr(base, '/') + 1 : base, 60) : NULL;
+        title = base ? pic_one_line(strrchr(base, '/') ? strrchr(base, '/') + 1 : base, 60) : NULL;
         free(base);
     }
     n = strlen(j->path) + strlen(conv) + 2;
@@ -2982,7 +3208,7 @@ static void rmt_push_check(rmt_state *st, rmt_journal *j) {
                            ? (strcmp(stop, "request_cap") == 0 ? "Reached the request cap" : "Stopped")
                            : "Done";
             }
-            body = rmt_one_line(text, 200);
+            body = pic_one_line(text, 200);
             if (body) {
                 rmt_notify(st, j, conv, (const char *)sqlite3_column_text(q, 6), sqlite3_column_int(q, 5),
                            sqlite3_column_int64(q, 7), body);
@@ -3058,7 +3284,7 @@ static void rmt_push_results(rmt_state *st) {
             }
             case PIC_WEBPUSH_TOO_LARGE:
                 if (!p->shortened) { /* once more with a shorter line: a different push, not a retry */
-                    char *line = rmt_q("SELECT json_extract(?1, '$.body')", 1, p->payload), *cut = rmt_one_line(line, 40);
+                    char *line = rmt_q("SELECT json_extract(?1, '$.body')", 1, p->payload), *cut = pic_one_line(line, 40);
                     free(line);
                     p->shortened = 1;
                     if (cut) {
@@ -3139,6 +3365,11 @@ static void rmt_push_set(rmt_state *st, rmt_dev *d, const char *payload) {
 }
 
 static void rmt_unpair_device(rmt_state *st, int di, int tell);
+static void rmt_offer_tell(rmt_state *st);
+static void rmt_offer_ask(rmt_state *st, int di);
+static void rmt_offer_answer(rmt_state *st, int di, int yes, const char *code);
+static char *rmt_devices_json(rmt_state *st, int self);
+static void rmt_devices_tell(rmt_state *st);
 
 static void rmt_message(rmt_state *st, int si, const char *json) {
     rmt_sess *s = &st->sess[si];
@@ -3159,6 +3390,10 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
         free(d->list_sent);
         d->list_sent = NULL;
         rmt_device_seen(d->d.id);
+        d->want_devices = 0;
+        if (st->offer && st->offer_dev == s->dev && st->offer->stage == OFFER_ASKING) {
+            rmt_offer_tell(st); /* still waiting for this phone's answer */
+        }
         d->seen_wr_ms = rmt_mono_ms();
     } else if (rmt_mono_ms() - d->seen_wr_ms >= rmt_seen_every_ms()) { /* connected all along: seen now */
         rmt_device_seen(d->d.id);
@@ -3225,6 +3460,53 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
         free(v);
     } else if (strcmp(e.type, "push") == 0) {
         rmt_push_set(st, d, e.payload);
+    } else if (strcmp(e.type, "pair_offer") == 0) {
+        rmt_offer_ask(st, s->dev);
+    } else if (strcmp(e.type, "pair_approve") == 0 || strcmp(e.type, "pair_deny") == 0) {
+        char *code = strcmp(e.type, "pair_approve") != 0 ? NULL
+                     : e.payload ? rmt_q("SELECT CASE json_type(?1, '$.code') WHEN 'text' THEN json_extract(?1, '$.code') END", 1,
+                                         e.payload)
+                                 : NULL;
+        rmt_offer_answer(st, s->dev, strcmp(e.type, "pair_approve") == 0, code ? code : "");
+        free(code);
+    } else if (strcmp(e.type, "devices") == 0) {
+        d->want_devices = 1;
+        rmt_send_free(st, d, rmt_devices_json(st, s->dev));
+    } else if (strcmp(e.type, "unpair_device") == 0) {
+        char *id = e.payload ? rmt_q("SELECT CASE json_type(?1, '$.device') WHEN 'text' THEN json_extract(?1, '$.device') END", 1,
+                                     e.payload)
+                             : NULL;
+        unsigned char raw[32];
+        int di = -1, self = 0;
+        if (id && pic_b64u_dec(id, strlen(id), raw, sizeof raw) == 16) {
+            for (int i = 0; i < st->ndevs && di < 0; i++) {
+                di = st->devs[i].alive && memcmp(st->devs[i].d.id, raw, 16) == 0 ? i : -1;
+            }
+        }
+        free(id);
+        if (di < 0) {
+            rmt_error(st, d, NULL, "no_device", "no such paired device");
+        } else {
+            self = di == s->dev;
+            printf("pic remote: %s unpaired %s\n", d->d.name, st->devs[di].d.name);
+            (void)fflush(stdout);
+            rmt_unpair_device(st, di, 1);
+            rmt_devices_tell(st);
+            if (self) { /* its session is gone with it */
+                rmt_env_free(&e);
+                return;
+            }
+        }
+    } else if (strcmp(e.type, "unpair_all") == 0) {
+        printf("pic remote: %s unpaired every device\n", d->d.name);
+        (void)fflush(stdout);
+        rmt_env_free(&e);
+        for (int i = 0; i < st->ndevs; i++) {
+            if (st->devs[i].alive) {
+                rmt_unpair_device(st, i, 1);
+            }
+        }
+        return;
     } else if (strcmp(e.type, "pair_ready") == 0 || strcmp(e.type, "fetch") == 0) {
         /* fetch, scrolling back, is a later landing */
         if (strcmp(e.type, "fetch") == 0) {
@@ -3245,13 +3527,6 @@ static int rmt_dev_by_channel(rmt_state *st, const unsigned char ch[16]) {
         }
     }
     return -1;
-}
-
-static void rmt_prologue(const unsigned char mailbox[16], const unsigned char ch[16], unsigned char out[41]) {
-    memcpy(out, "pic-rc/1", 8);
-    out[8] = 0;
-    memcpy(out + 9, mailbox, 16);
-    memcpy(out + 25, ch, 16);
 }
 
 /* Message 1 of a session: the static key it carries must be a device in the table, and that
@@ -3373,6 +3648,9 @@ static void rmt_record(rmt_state *st, const unsigned char ch[16], const unsigned
 
 /* ---- devices coming and going ---------------------------------------------------------------- */
 
+static void rmt_offer_closing(rmt_state *st);
+static int rmt_devices_sync(rmt_state *st, int quiet);
+
 static void rmt_unpair_device(rmt_state *st, int di, int tell) {
     rmt_dev *d = &st->devs[di];
     if (tell && d->sess >= 0) {
@@ -3386,6 +3664,10 @@ static void rmt_unpair_device(rmt_state *st, int di, int tell) {
         }
     }
     d->sess = -1;
+    if (st->offer && st->offer_dev == di && st->offer->stage != OFFER_OVER) { /* its offer has no one to answer it */
+        rmt_offer_refuse(st->offer, &st->r);
+        rmt_offer_closing(st);
+    }
     if (d->alive) {
         rmt_device_delete(d->d.id);
     }
@@ -3395,10 +3677,247 @@ static void rmt_unpair_device(rmt_state *st, int di, int tell) {
     d->lane.qlen = 0;
 }
 
+/* ---- pairing from a paired phone (Amendments) ------------------------------------------------- */
+
+/* The device list, as SELF sees it. */
+static char *rmt_devices_json(rmt_state *st, int self) {
+    rmt_buf b = {NULL, 0, 0};
+    char *out;
+    (void)rmt_buf_add(&b, "[", 1);
+    for (int i = 0; i < st->ndevs; i++) {
+        rmt_dev *d = &st->devs[i];
+        char paired[24], seen[24], *one;
+        if (!d->alive) {
+            continue;
+        }
+        (void)snprintf(paired, sizeof paired, "%lld", d->d.paired_ms);
+        (void)snprintf(seen, sizeof seen, "%lld", d->sess >= 0 ? rmt_wall_ms() : d->d.seen_ms);
+        one = rmt_q("SELECT json_object('id', ?1, 'name', ?2, 'pairedMs', CAST(?3 AS INTEGER), 'seenMs', CAST(?4 AS INTEGER),"
+                    " 'self', json(?5))",
+                    5, d->idb, d->d.name, paired, seen, i == self ? "true" : "false");
+        if (one) {
+            if (b.len > 1) {
+                (void)rmt_buf_add(&b, ",", 1);
+            }
+            (void)rmt_buf_add(&b, one, strlen(one));
+        }
+        free(one);
+    }
+    (void)rmt_buf_add(&b, "]", 1);
+    out = rmt_q("SELECT json_object('type', 'devices', 'payload', json_object('devices', json(?1)))", 1, b.buf);
+    free(b.buf);
+    return out;
+}
+
+/* After a pairing or an unpairing: the list again to each phone that has asked for it. */
+static void rmt_devices_tell(rmt_state *st) {
+    for (int i = 0; i < st->ndevs; i++) {
+        if (st->devs[i].alive && st->devs[i].sess >= 0 && st->devs[i].want_devices) {
+            rmt_send_free(st, &st->devs[i], rmt_devices_json(st, i));
+        }
+    }
+}
+
+static void rmt_pair_end(rmt_state *st, int di, const char *result, const char *name, const char *device) {
+    if (di < 0 || di >= st->ndevs || !st->devs[di].alive) {
+        return;
+    }
+    rmt_send_free(st, &st->devs[di],
+                  rmt_q("SELECT json_object('type', 'pair_end', 'payload',"
+                        " json_patch(json_object('result', ?1), json_object('name', ?2, 'device', ?3)))",
+                        3, result, name, device));
+}
+
+/* The waiting device's name and six digits, to the phone that asked for the offer. */
+static void rmt_offer_tell(rmt_state *st) {
+    rmt_dev *d = &st->devs[st->offer_dev];
+    rmt_send_free(st, d,
+                  rmt_q("SELECT json_object('type', 'pair_request', 'payload', json_object('name', ?1, 'code', ?2))", 2,
+                        st->offer->d.name, st->offer->sas));
+}
+
+/* The offer is over: its last word (paired, or a refusal) is posted, and the channel goes once the
+ * new device has read it, as rmt_pair_last_word waits, without holding up the loop. */
+static void rmt_offer_closing(rmt_state *st) {
+    rmt_offer *o = st->offer;
+    long long now = rmt_mono_ms();
+    o->stage = OFFER_OVER;
+    st->offer_posted = o->said && !o->lane.qlen;
+    st->offer_reading = st->offer_posted ? st->r.peer : -1;
+    st->offer_close_ms = !o->said ? now : st->offer_posted && st->offer_reading < 0 ? now + RMT_NO_PEER_MS : now + RMT_LAST_WORD_MS;
+}
+
+static void rmt_offer_close(rmt_state *st) {
+    if (!st->offer) {
+        return;
+    }
+    rmt_delete_channel(&st->r, st->offer->P);
+    if (st->offer_str) {
+        atomic_store(&st->offer_str->quit, 1);
+        rmt_stream_release(st->offer_str);
+        st->offer_str = NULL;
+    }
+    rmt_offer_free(st->offer);
+    free(st->offer);
+    st->offer = NULL;
+}
+
+static void rmt_offer_ask(rmt_state *st, int di) {
+    char err[256], *set = pic_setting("remote.phonePairing"), exp[24], tok[32];
+    int off = set && strcmp(set, "off") == 0, alive = 0;
+    rmt_offer *o;
+    rmt_stream *str;
+    free(set);
+    if (off) {
+        rmt_pair_end(st, di, "off", NULL, NULL);
+        return;
+    }
+    if (st->offer && st->offer->stage != OFFER_OVER) {
+        if (st->offer_dev != di) {
+            rmt_pair_end(st, di, "busy", NULL, NULL);
+            return;
+        }
+        (void)snprintf(exp, sizeof exp, "%lld", st->offer->expires); /* asked again: the same offer */
+        rmt_send_free(st, &st->devs[di],
+                      rmt_q("SELECT json_object('type', 'pair_offer', 'payload', json_object('url', ?1, 'expires', CAST(?2 AS INTEGER)))",
+                            2, st->offer->url, exp));
+        if (st->offer->stage == OFFER_ASKING) {
+            rmt_offer_tell(st);
+        }
+        return;
+    }
+    rmt_offer_close(st); /* one whose last word still waits: a new offer replaces it at the relay anyway */
+    for (int i = 0; i < st->ndevs; i++) {
+        alive += st->devs[i].alive;
+    }
+    if (alive >= 8) {
+        rmt_pair_end(st, di, "full", NULL, NULL);
+        return;
+    }
+    o = calloc(1, sizeof *o);
+    str = calloc(1, sizeof *str);
+    if (!o || !str || rmt_offer_open(o, &st->r, &st->k, RMT_PHONE_PAIR_TTL, err, sizeof err) != 0) {
+        free(o);
+        free(str);
+        rmt_pair_end(st, di, "failed", NULL, NULL);
+        return;
+    }
+    pic_b64u_enc(o->P, 16, tok);
+    (void)snprintf(str->url, sizeof str->url, "%s/v1/m/%s/c/%s/up", st->r.base, st->r.mbx, tok);
+    (void)snprintf(str->auth, sizeof str->auth, "%s", st->r.owner);
+    memcpy(str->channel, o->P, 16);
+    atomic_store(&str->refs, 2);
+    if (rmt_stream_start(str, st->pipe_w) != 0) {
+        rmt_delete_channel(&st->r, o->P);
+        rmt_offer_free(o);
+        free(o);
+        free(str);
+        rmt_pair_end(st, di, "failed", NULL, NULL);
+        return;
+    }
+    (void)pthread_detach(str->th);
+    st->offer = o;
+    st->offer_str = str;
+    st->offer_dev = di;
+    (void)snprintf(exp, sizeof exp, "%lld", o->expires);
+    rmt_send_free(st, &st->devs[di],
+                  rmt_q("SELECT json_object('type', 'pair_offer', 'payload', json_object('url', ?1, 'expires', CAST(?2 AS INTEGER)))", 2,
+                        o->url, exp));
+    printf("pic remote: %s is adding a device\n", st->devs[di].d.name);
+    (void)fflush(stdout);
+}
+
+/* pair_approve (YES, with the six digits in CODE) or pair_deny, from device DI. Only the device
+ * that asked for the offer answers it, and an approval only once a device waits; a code that is
+ * not the waiting device's refuses the offer: one try. */
+static void rmt_offer_answer(rmt_state *st, int di, int yes, const char *code) {
+    rmt_offer *o = st->offer;
+    char err[256], idb[32], name[72];
+    if (!o || o->stage == OFFER_OVER || st->offer_dev != di || (yes && o->stage != OFFER_ASKING)) {
+        rmt_error(st, &st->devs[di], NULL, "no_offer", "no device is waiting for this phone's answer");
+        return;
+    }
+    if (!yes || strlen(code) != 6 || !rmt_same((const unsigned char *)code, (const unsigned char *)o->sas, 6) ||
+        rmt_dev_by_channel(st, o->d.channel) >= 0) { /* a channel already a device's is no new device's */
+        rmt_offer_refuse(o, &st->r);
+        rmt_offer_closing(st);
+        rmt_pair_end(st, di, "refused", o->d.name, NULL);
+        printf("pic remote: %s did not pair %s\n", st->devs[di].d.name, o->d.name);
+        (void)fflush(stdout);
+        return;
+    }
+    if (rmt_offer_accept(o, &st->r, err, sizeof err) != 0) {
+        rmt_offer_closing(st);
+        rmt_pair_end(st, di, "failed", o->d.name, NULL);
+        fprintf(stderr, "pic remote: %s\n", err);
+        return;
+    }
+    rmt_offer_closing(st);
+    pic_b64u_enc(o->d.id, 16, idb);
+    (void)snprintf(name, sizeof name, "%s", o->d.name);
+    printf("pic remote: %s paired %s\n", st->devs[di].d.name, name);
+    (void)fflush(stdout);
+    (void)rmt_devices_sync(st, 0); /* this process's own write: data_version does not show it */
+    rmt_pair_end(st, di, "paired", name, idb);
+    rmt_devices_tell(st);
+}
+
+/* Each tick: the offer's expiry, its posts, and the end of its last word's wait. */
+static void rmt_offer_tick(rmt_state *st) {
+    rmt_offer *o = st->offer;
+    long long now = rmt_mono_ms();
+    if (!o) {
+        return;
+    }
+    if (o->stage != OFFER_OVER && now > o->mono_end) {
+        rmt_offer_refuse(o, &st->r);
+        rmt_offer_closing(st);
+        rmt_pair_end(st, st->offer_dev, "expired", o->d.name[0] ? o->d.name : NULL, NULL);
+    }
+    if (o->lane.qlen) {
+        (void)rmt_lane_flush(&st->r, &o->lane);
+        if (o->stage == OFFER_OVER && !o->lane.qlen && !st->offer_posted) {
+            st->offer_posted = 1;
+            st->offer_reading = st->r.peer;
+            if (st->offer_reading < 0) {
+                st->offer_close_ms = now + RMT_NO_PEER_MS;
+            }
+        }
+    }
+    if (o->stage == OFFER_OVER && ((st->offer_posted && st->offer_reading == 1) || now >= st->offer_close_ms)) {
+        rmt_offer_close(st);
+    }
+}
+
+/* An event from the offer's stream (its channel, not the mailbox stream's). */
+static void rmt_offer_event(rmt_state *st, int kind, const unsigned char *rec, size_t n) {
+    rmt_offer *o = st->offer;
+    if (kind == RMT_EV_FRAME) {
+        int ev = rmt_offer_frame(o, &st->r, &st->k, rec, n);
+        if (ev == OFFER_EV_FAILED) {
+            rmt_offer_closing(st);
+            rmt_pair_end(st, st->offer_dev, "failed", NULL, NULL);
+        } else if (ev == OFFER_EV_ASK) {
+            rmt_offer_tell(st);
+        }
+    } else if (kind == RMT_EV_PEER) {
+        if (o->stage == OFFER_OVER && st->offer_posted && n == 1 && rec[0] == 1) {
+            rmt_offer_close(st); /* the new device is back, and has been sent what the relay held */
+        }
+    } else if (kind == RMT_EV_GONE || kind == RMT_EV_REFUSED) { /* another offer (/rc's) replaced it at the relay */
+        if (o->stage != OFFER_OVER) {
+            o->stage = OFFER_OVER;
+            rmt_pair_end(st, st->offer_dev, "failed", NULL, NULL);
+        }
+        o->said = 0;
+        rmt_offer_close(st);
+    }
+}
+
 /* The table, read again: new rows are served from now on, deleted ones end their sessions. */
 static int rmt_devices_sync(rmt_state *st, int quiet) {
     rmt_device *list;
-    int n, bad;
+    int n, bad, changed = 0;
     char err[256];
     if (rmt_devices_load(&list, &n, &bad, err, sizeof err) != 0) {
         return -1;
@@ -3411,6 +3930,7 @@ static int rmt_devices_sync(rmt_state *st, int quiet) {
         if (st->devs[i].alive && !still) {
             st->devs[i].alive = 0; /* deleted at the terminal: the row's deletion is the revocation */
             rmt_unpair_device(st, i, 1);
+            changed = 1;
             if (!quiet) {
                 printf("pic remote: %s was unpaired\n", st->devs[i].d.name);
                 (void)fflush(stdout);
@@ -3435,6 +3955,7 @@ static int rmt_devices_sync(rmt_state *st, int quiet) {
             memcpy(d->lane.ch, d->d.channel, 16);
             d->sess = -1;
             d->alive = 1;
+            changed = 1;
             if (rmt_put_channel(&st->r, d->d.channel, 0, err, sizeof err) != 0 && !quiet) {
                 fprintf(stderr, "pic remote: %s\n", err);
             }
@@ -3445,6 +3966,9 @@ static int rmt_devices_sync(rmt_state *st, int quiet) {
         }
     }
     free(list);
+    if (changed && !quiet) {
+        rmt_devices_tell(st);
+    }
     return 0;
 }
 
@@ -3891,6 +4415,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
     (void)snprintf(str.url, sizeof str.url, "%s/v1/m/%s/up", st.r.base, st.r.mbx);
     (void)snprintf(str.auth, sizeof str.auth, "%s", st.r.owner);
     str.mailbox = 1;
+    st.pipe_w = pfd[1];
     if (rmt_stream_start(&str, pfd[1]) != 0) {
         fprintf(stderr, "pic remote: cannot start the stream reader\n");
         return 1;
@@ -3939,8 +4464,12 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
                     }
                     break;
                 }
-                if (kind == RMT_EV_FRAME) {
+                if (st.offer && memcmp(ch, st.offer->P, 16) == 0) {
+                    rmt_offer_event(&st, kind, rec, n);
+                } else if (kind == RMT_EV_FRAME) {
                     rmt_record(&st, ch, rec, n);
+                } else if (memcmp(ch, str.channel, 16) != 0) {
+                    /* an ended offer's stream, not yet gone */
                 } else if (kind == RMT_EV_REPLACED) {
                     fputs("pic remote: another connection took the relay's stream; stopping\n", stderr);
                     rmt_stop = 1;
@@ -3994,6 +4523,13 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             }
             st.r.ack[0] = '\0';
         }
+        rmt_offer_tick(&st);
+    }
+    if (st.offer) { /* stopped with an offer open: the new device hears no, the channel goes */
+        rmt_offer_refuse(st.offer, &st.r);
+        st.offer->lane.retry_ms = 0;
+        (void)rmt_lane_flush(&st.r, &st.offer->lane);
+        rmt_offer_close(&st);
     }
     for (int i = 0; i < st.ndevs; i++) { /* SIGINT, SIGTERM: bye to each session */
         rmt_dev *d = &st.devs[i];
@@ -4085,65 +4621,35 @@ static void rmt_pair_last_word(rmt_relay *r, rmt_lane *lane, int fd, int said) {
     }
 }
 
-/* A phone's name, for a terminal: each control character (C0, DEL, C1), bidi control and byte
- * that is not UTF-8 becomes '?', in place. */
-static void rmt_name_clean(char *s) {
-    const unsigned char *in = (const unsigned char *)s;
-    char *out = s;
-    while (*in) {
-        unsigned cp = *in;
-        size_t len = 1, k;
-        if (cp >= 0xc2 && cp <= 0xdf) {
-            len = 2, cp &= 0x1f;
-        } else if (cp >= 0xe0 && cp <= 0xef) {
-            len = 3, cp &= 0x0f;
-        } else if (cp >= 0xf0 && cp <= 0xf4) {
-            len = 4, cp &= 0x07;
-        } else if (cp >= 0x80) {
-            len = 0; /* a stray continuation byte or an invalid lead */
-        }
-        for (k = 1; k < len; k++) {
-            if ((in[k] & 0xc0) != 0x80) {
-                break;
-            }
-            cp = (cp << 6) | (in[k] & 0x3f);
-        }
-        if (len == 0 || k < len || (len == 3 && cp < 0x800) || (len == 4 && (cp < 0x10000 || cp > 0x10ffff)) ||
-            (cp >= 0xd800 && cp <= 0xdfff) || cp < 0x20 || (cp >= 0x7f && cp <= 0x9f) || cp == 0x061c || cp == 0x200e ||
-            cp == 0x200f || (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069)) {
-            *out++ = '?';
-            in += len && k == len ? len : 1;
-            continue;
-        }
-        memmove(out, in, len);
-        out += len;
-        in += len;
+/* A yes or no from the terminal: one key, y pairs and anything else does not. --pipe reads a line. */
+static int rmt_pair_answer(int pipe_mode) {
+    char line[64];
+    struct termios was, raw;
+    int tty = !pipe_mode && isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &was) == 0;
+    ssize_t n;
+    if (tty) {
+        raw = was;
+        raw.c_lflag &= (tcflag_t) ~(ICANON | ECHO);
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+        (void)tcsetattr(STDIN_FILENO, TCSANOW, &raw);
     }
-    *out = '\0';
+    n = read(STDIN_FILENO, line, tty ? 1 : sizeof line - 1);
+    if (tty) {
+        (void)tcsetattr(STDIN_FILENO, TCSANOW, &was);
+        printf("%c\n", n > 0 && (line[0] == 'y' || line[0] == 'Y') ? 'y' : 'n');
+    }
+    return n > 0 && (line[0] == 'y' || line[0] == 'Y');
 }
 
 static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
     rmt_keys k;
     rmt_relay r;
     rmt_stream str;
-    rmt_lane lane;
-    char err[512], host[256] = "", url[1024], b64[200], tok[64];
-    unsigned char ps[32], psk[32], ptok[32], P[16], offer[PIC_NOISE_OFFER], prologue[41];
-    char vapid_b64[100];
-    unsigned char dev_id[16];
-    long long expires, mono_end;
-    int pfd[2], fails = 0, stage = 0, rc = 1, ttl, said = 0;
-    pic_noise_hs hs;
-    pic_noise_transport t;
-    rmt_device d;
-    char sas[7] = "", name[72] = "";
-    unsigned char sid[8], m1[PIC_NOISE_RECORD_CAP], m2rec[600];
-    size_t m1n = 0, m2n = 0;
-    int again = 0;
-    rmt_buf msg = {NULL, 0, 0};
-    memset(&lane, 0, sizeof lane);
-    memset(&d, 0, sizeof d);
-    memset(&t, 0, sizeof t);
+    rmt_offer of;
+    char err[512], tok[64];
+    long long expires;
+    int pfd[2], rc = 1, ttl, over = 0;
     if (pic_cred_prepare(err, sizeof err) != 0 || rmt_keys_load(&k, 1, err, sizeof err) != 0) {
         rmt_say(pipe_mode, "error", "message", err, NULL, NULL);
         fprintf(stderr, "pic remote: %s\n", err);
@@ -4164,70 +4670,55 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
         fprintf(stderr, "pic remote: %s\n", err);
         return 1;
     }
-    if (pic_platform_get()->entropy(ps, sizeof ps) != 0 || pic_platform_get()->entropy(dev_id, sizeof dev_id) != 0) {
-        fputs("pic remote: no entropy\n", stderr);
-        return 1;
-    }
-    pic_noise_pair_derive(ps, psk, ptok, P);
-    memcpy(lane.ch, P, 16);
-    if (rmt_put_channel(&r, P, 1, err, sizeof err) != 0) {
-        rmt_say(pipe_mode, "error", "message", err, NULL, NULL);
-        fprintf(stderr, "pic remote: %s\n", err);
-        return 1;
-    }
     ttl = RMT_PAIR_TTL;
 #ifdef PIC_FAULTS
     if (getenv("PIC_TEST_PAIR_TTL")) { /* the tests' seam: an offer that ends in seconds */
         ttl = atoi(getenv("PIC_TEST_PAIR_TTL"));
     }
 #endif
-    expires = rmt_wall_ms() / 1000 + ttl;
-    mono_end = rmt_mono_ms() + 1000LL * ttl;
-    pic_noise_offer(k.mailbox, k.stat.pub, ps, (uint64_t)expires, offer);
-    pic_b64u_enc(offer, sizeof offer, b64);
-    (void)snprintf(url, sizeof url, "%s/#p1.%s", r.base, b64);
-    pic_cred_wipe(ps, sizeof ps);
-    (void)gethostname(host, sizeof host - 1);
+    if (rmt_offer_open(&of, &r, &k, ttl, err, sizeof err) != 0) {
+        rmt_say(pipe_mode, "error", "message", err, NULL, NULL);
+        fprintf(stderr, "pic remote: %s\n", err);
+        return 1;
+    }
+    expires = of.expires;
     if (pipe(pfd) != 0) {
         return 1;
     }
     (void)fcntl(pfd[0], F_SETFL, O_NONBLOCK);
     memset(&str, 0, sizeof str);
-    pic_b64u_enc(P, 16, tok);
+    pic_b64u_enc(of.P, 16, tok);
     (void)snprintf(str.url, sizeof str.url, "%s/v1/m/%s/c/%s/up", r.base, r.mbx, tok);
     (void)snprintf(str.auth, sizeof str.auth, "%s", r.owner);
-    memcpy(str.channel, P, 16);
+    memcpy(str.channel, of.P, 16);
     if (rmt_stream_start(&str, pfd[1]) != 0) {
         return 1;
     }
     {
         char exp[32];
         (void)snprintf(exp, sizeof exp, "%lld", expires);
-        rmt_say(pipe_mode, "offer", "url", url, "expires", exp);
+        rmt_say(pipe_mode, "offer", "url", of.url, "expires", exp);
     }
     if (!pipe_mode) {
         puts("Scan this with your phone's camera to pair it with this computer (it works once, for ten minutes):");
         if (o->show_qr) {
-            o->show_qr(url);
+            o->show_qr(of.url);
         }
-        printf("%s\n", url);
-        puts("On an iPhone or iPad, open it, add the page to the Home Screen (Share, then Add to Home Screen), and pair");
-        puts("from the Home Screen's page: notifications only reach a page installed there.");
+        printf("%s\n", of.url);
+        puts("Once a phone is paired, it can add your other devices: Add a device, in its menu.");
         (void)fflush(stdout);
     }
-    rmt_prologue(k.mailbox, P, prologue);
-    pic_b64u_enc(k.vapid.pub, sizeof k.vapid.pub, vapid_b64);
-    while (rc == 1 && stage < 3 && !rmt_stop) {
+    while (!over && !rmt_stop) {
         struct timeval tv = {0, 100000};
         fd_set rs;
         int maxfd = pfd[0];
         FD_ZERO(&rs);
         FD_SET(pfd[0], &rs);
-        if (stage == 2) {
+        if (of.stage == OFFER_ASKING) {
             FD_SET(STDIN_FILENO, &rs);
             maxfd = maxfd > STDIN_FILENO ? maxfd : STDIN_FILENO;
         }
-        if (rmt_mono_ms() > mono_end) {
+        if (rmt_mono_ms() > of.mono_end) {
             rmt_say(pipe_mode, "expired", NULL, NULL, NULL, NULL);
             if (!pipe_mode) {
                 puts("The pairing offer expired.");
@@ -4235,52 +4726,35 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
             break;
         }
         if (select(maxfd + 1, &rs, NULL, NULL, &tv) > 0) {
-            if (stage == 2 && FD_ISSET(STDIN_FILENO, &rs)) {
-                char line[64];
-                ssize_t n = read(STDIN_FILENO, line, sizeof line - 1);
-                int yes = n > 0 && (line[0] == 'y' || line[0] == 'Y');
-                if (yes) {
-                    memcpy(d.id, dev_id, 16);
-                    (void)snprintf(d.name, sizeof d.name, "%s", name);
-                    if (rmt_device_add(&d, err, sizeof err) != 0 || rmt_put_channel(&r, d.channel, 0, err, sizeof err) != 0) {
+            if (of.stage == OFFER_ASKING && FD_ISSET(STDIN_FILENO, &rs)) {
+                if (rmt_pair_answer(pipe_mode)) {
+                    if (rmt_offer_accept(&of, &r, err, sizeof err) != 0) {
                         rmt_say(pipe_mode, "error", "message", err, NULL, NULL);
                         fprintf(stderr, "pic remote: %s\n", err);
-                        break;
+                    } else {
+                        rmt_say(pipe_mode, "paired", "name", of.d.name, NULL, NULL);
+                        if (!pipe_mode) {
+                            printf(rmt_running_now() == 1 ? "Paired %s. pic remote is running: the phone reaches this computer now.\n"
+                                                          : "Paired %s. Run pic remote (or pic remote install) to reach this computer from it.\n",
+                                   of.d.name);
+                        }
+                        rc = 0;
                     }
-                    {
-                        unsigned char rec[PIC_NOISE_RECORD_CAP];
-                        size_t rn = pic_noise_record(&t, 1, "{\"type\":\"paired\"}", 17, rec);
-                        (void)rmt_lane_add(&lane, rec, rn);
-                        said = 1;
-                        (void)rmt_lane_flush(&r, &lane);
-                    }
-                    rmt_say(pipe_mode, "paired", "name", name, NULL, NULL);
-                    if (!pipe_mode) {
-                        printf(rmt_running_now() == 1 ? "Paired %s. pic remote is running: the phone reaches this computer now.\n"
-                                                      : "Paired %s. Run pic remote (or pic remote install) to reach this computer from it.\n",
-                               name);
-                    }
-                    rc = 0;
                 } else {
-                    unsigned char rec[PIC_NOISE_RECORD_CAP];
-                    static const char refused[] = "{\"type\":\"error\",\"payload\":{\"code\":\"pair_refused\"}}";
-                    size_t rn = pic_noise_record(&t, 1, refused, sizeof refused - 1, rec);
-                    (void)rmt_lane_add(&lane, rec, rn);
-                    said = 1;
-                    (void)rmt_lane_flush(&r, &lane);
+                    rmt_offer_refuse(&of, &r);
                     rmt_say(pipe_mode, "refused", NULL, NULL, NULL, NULL);
                     if (!pipe_mode) {
                         puts("Not paired.");
                     }
                     rc = 2;
                 }
-                stage = 3;
+                over = 1;
                 continue;
             }
             for (;;) {
-                int kind, got;
-                unsigned char ch[16], rec[PIC_NOISE_RECORD_CAP], pl[1024], m2[512];
-                size_t n, pn, mn;
+                int kind, got, ev;
+                unsigned char ch[16], rec[PIC_NOISE_RECORD_CAP];
+                size_t n;
                 got = rmt_pipe_read(pfd[0], &kind, ch, rec, &n);
                 if (got <= 0) {
                     break;
@@ -4290,132 +4764,41 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
                 }
                 if (kind != RMT_EV_FRAME) {
                     rmt_say(pipe_mode, "error", "message", "the relay ended the pairing offer", NULL, NULL);
-                    stage = 3;
+                    over = 1;
                     break;
                 }
-                if (n > 9 && rec[0] == PIC_NOISE_REC_M1 && stage >= 1) {
-                    /* One handshake an offer: the same first message again (the phone's stream
-                     * reconnected) gets the same answer; any other, a second phone's, nothing. */
-                    if (stage == 1 && n == m1n && memcmp(rec, m1, n) == 0 && ++again <= RMT_PAIR_AGAIN) {
-                        (void)rmt_lane_add(&lane, m2rec, m2n);
-                        (void)rmt_lane_flush(&r, &lane);
+                ev = rmt_offer_frame(&of, &r, &k, rec, n);
+                if (ev == OFFER_EV_FAILED) {
+                    rmt_say(pipe_mode, "error", "message", "too many pairing attempts failed; the offer ended", NULL, NULL);
+                    if (!pipe_mode) {
+                        puts("Too many pairing attempts failed; the offer ended.");
                     }
-                    continue;
+                    over = 1;
+                    break;
                 }
-                if (n > 9 && rec[0] == PIC_NOISE_REC_M1) {
-                    char *payload, *pname, *pchan, *pv, idb[32], *reply;
-                    unsigned char chan[32];
-                    pic_noise_hs_init(&hs, 0, &k.stat, NULL, psk, prologue, sizeof prologue);
-                    if (pic_noise_read1(&hs, rec + 9, n - 9, pl, sizeof pl - 1, &pn) != 0) {
-                        pic_noise_hs_wipe(&hs);
-                        if (++fails >= RMT_PAIR_FAILS) {
-                            rmt_say(pipe_mode, "error", "message", "too many pairing attempts failed; the offer ended", NULL, NULL);
-                            if (!pipe_mode) {
-                                puts("Too many pairing attempts failed; the offer ended.");
-                            }
-                            stage = 3;
-                            break;
+                if (ev == OFFER_EV_ASK) {
+                    char shown[8];
+                    (void)snprintf(shown, sizeof shown, "%.3s %.3s", of.sas, of.sas + 3);
+                    rmt_say(pipe_mode, "code", "name", of.d.name, "code", shown);
+                    if (!pipe_mode) {
+                        if (isatty(STDIN_FILENO)) { /* a key pressed before the question is not its answer */
+                            (void)tcflush(STDIN_FILENO, TCIFLUSH);
                         }
-                        continue;
+                        printf("Pair \"%s\"? It should show %s. y pairs, any other key does not. ", of.d.name, shown);
+                        (void)fflush(stdout);
                     }
-                    pl[pn] = '\0';
-                    payload = (char *)pl;
-                    pv = rmt_q("SELECT json_extract(?1, '$.v') >= 1", 1, payload);
-                    pname = rmt_q("SELECT CASE json_type(?1, '$.name') WHEN 'text' THEN json_extract(?1, '$.name') END", 1, payload);
-                    pchan = rmt_q("SELECT CASE json_type(?1, '$.channel') WHEN 'text' THEN json_extract(?1, '$.channel') END", 1, payload);
-                    if (!pv || strcmp(pv, "1") != 0 || !pname || strlen(pname) > 64 || !*pname || !pchan ||
-                        pic_b64u_dec(pchan, strlen(pchan), chan, sizeof chan) != 16) {
-                        free(pv);
-                        free(pname);
-                        free(pchan);
-                        pic_noise_hs_wipe(&hs);
-                        continue;
-                    }
-                    rmt_name_clean(pname);
-                    free(pv);
-                    free(pchan);
-                    pic_b64u_enc(dev_id, 16, idb);
-                    reply = rmt_q("SELECT json_object('v', 1, 'device', ?1, 'name', ?2, 'vapid', ?3)", 3, idb, host, vapid_b64);
-                    if (!reply || pic_noise_write2(&hs, reply, strlen(reply), m2, sizeof m2, &mn) != 0) {
-                        free(reply);
-                        free(pname);
-                        pic_noise_hs_wipe(&hs);
-                        continue;
-                    }
-                    free(reply);
-                    (void)snprintf(name, sizeof name, "%s", pname);
-                    free(pname);
-                    memcpy(d.stat, hs.rs, PIC_NOISE_PUB);
-                    memcpy(d.channel, chan, 16);
-                    memcpy(m1, rec, n);
-                    m1n = n;
-                    memcpy(sid, rec + 1, 8);
-                    {
-                        unsigned char up[32], down[32];
-                        pic_noise_split(&hs, up, down);
-                        pic_noise_transport_init(&t, 0, sid, up, down);
-                        pic_noise_sas(hs.h, sas);
-                        pic_cred_wipe(up, sizeof up);
-                        pic_cred_wipe(down, sizeof down);
-                    }
-                    pic_noise_hs_wipe(&hs);
-                    m2n = pic_noise_head(PIC_NOISE_REC_M2, sid, m2, mn, m2rec);
-                    (void)rmt_lane_add(&lane, m2rec, m2n);
-                    (void)rmt_lane_flush(&r, &lane);
-                    stage = 1;
-                    msg.len = 0;
-                } else if (n > 9 && rec[0] == PIC_NOISE_REC_DATA && stage == 1 && memcmp(rec + 1, sid, 8) == 0) {
-                    unsigned char data[PIC_NOISE_CHUNK];
-                    size_t dn;
-                    int flag, gap;
-                    char *type;
-                    if (pic_noise_open_record(&t, rec, n, &flag, data, &dn, &gap) != 0) {
-                        continue;
-                    }
-                    if (gap || msg.len + dn > RMT_MSG_CAP) { /* a gap, or longer than any message */
-                        msg.len = 0;
-                    }
-                    (void)rmt_buf_add(&msg, data, dn);
-                    if (flag != 1) {
-                        continue;
-                    }
-                    type = rmt_q("SELECT json_extract(?1, '$.type')", 1, msg.buf);
-                    msg.len = 0;
-                    if (type && strcmp(type, "pair_ready") == 0) {
-                        char shown[8];
-                        (void)snprintf(shown, sizeof shown, "%.3s %.3s", sas, sas + 3);
-                        rmt_say(pipe_mode, "code", "name", name, "code", shown);
-                        if (!pipe_mode) {
-                            if (isatty(STDIN_FILENO)) { /* a key pressed before the question is not its answer */
-                                (void)tcflush(STDIN_FILENO, TCIFLUSH);
-                            }
-                            printf("Pair \"%s\"? It should show %s. [y/N] ", name, shown);
-                            (void)fflush(stdout);
-                        }
-                        stage = 2;
-                    }
-                    free(type);
                 }
             }
         }
-        (void)rmt_lane_flush(&r, &lane);
+        (void)rmt_lane_flush(&r, &of.lane);
     }
-    if (rmt_stop && stage < 3) {
+    if (rmt_stop && !over) {
         rmt_say(pipe_mode, "cancelled", NULL, NULL, NULL, NULL);
     }
-    if (stage < 3 && stage >= 1) { /* expired or failed after a handshake: the phone hears no */
-        unsigned char rec[PIC_NOISE_RECORD_CAP];
-        static const char refused[] = "{\"type\":\"error\",\"payload\":{\"code\":\"pair_refused\"}}";
-        size_t rn = pic_noise_record(&t, 1, refused, sizeof refused - 1, rec);
-        (void)rmt_lane_add(&lane, rec, rn);
-        said = 1;
-        (void)rmt_lane_flush(&r, &lane);
-    }
-    rmt_pair_last_word(&r, &lane, pfd[0], said);
-    rmt_delete_channel(&r, P);
-    pic_cred_wipe(psk, sizeof psk);
-    free(msg.buf);
-    free(lane.q);
+    rmt_offer_refuse(&of, &r); /* expired or failed after a handshake: the phone hears no */
+    rmt_pair_last_word(&r, &of.lane, pfd[0], of.said);
+    rmt_delete_channel(&r, of.P);
+    rmt_offer_free(&of);
     (void)fflush(stdout);
     _exit(rc == 0 ? 0 : 1);
 }
@@ -4499,6 +4882,15 @@ static int rmt_unpair_cmd(const char *prefix) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;
     int count = -1;
+    if (db && strcmp(prefix, "--all") == 0) { /* every device, keeping the keys and the mailbox (reset deletes those) */
+        if (sqlite3_exec(db, "DELETE FROM picu_remote_device", NULL, NULL, NULL) != SQLITE_OK) {
+            fprintf(stderr, "pic remote: %s\n", sqlite3_errmsg(db));
+            return 1;
+        }
+        count = sqlite3_changes(db);
+        printf("unpaired %d device%s\n", count, count == 1 ? "" : "s");
+        return 0;
+    }
     if (!db || strlen(prefix) < 4 || strspn(prefix, "0123456789abcdefABCDEF") != strlen(prefix)) {
         fputs("pic remote: unpair takes a device's id, at least its first 4 characters (pic remote devices)\n", stderr);
         return 2;
@@ -4789,6 +5181,6 @@ int pic_remote_main(const pic_remote_options *o, int argc, char **argv) {
     if (strcmp(argv[0], "reset") == 0 && argc == 1) {
         return rmt_reset();
     }
-    fputs("usage: pic remote [pair | devices | status | stop | install | uninstall | unpair ID | reset]\n", stderr);
+    fputs("usage: pic remote [pair | devices | status | stop | install | uninstall | unpair ID | unpair --all | reset]\n", stderr);
     return 2;
 }
