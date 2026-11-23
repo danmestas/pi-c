@@ -283,7 +283,7 @@ typedef struct {
     pid_t rcp_pid;
     int rcp_want, rcp_crashes;
     long rcp_restart_at, rc_status_at;
-    char rc_state[64], rc_relay[256], rc_err[256];
+    char rc_state[64], rc_relay[256], rc_err[256], rc_agent[16];
     int rc_on, rc_devices, rc_attempts;
     long rc_retry_ms;
     char rc_origin[8][48], rc_oname[8][80]; /* remote:DEVICE to the phone's name, for "from NAME:" */
@@ -4283,6 +4283,12 @@ static void rc_render(app *a) {
             (void)snprintf(line, sizeof line, "\xe2\x97\x8c Remote control is on, %s\xe2\x80\xa6\n", a->rc_state[0] ? a->rc_state : "starting");
         }
         rc_page_add(&page, &len, line);
+        if (a->rc_agent[0]) {
+            (void)snprintf(line, sizeof line, "It starts when you log in (%s).\n", a->rc_agent);
+            rc_page_add(&page, &len, line);
+        } else {
+            rc_page_add(&page, &len, "It does not start when you log in; pic remote install in a shell sets that up.\n");
+        }
         if (a->rc_link[0]) {
             rc_page_add(&page, &len, a->conversation[0] ? "Open this conversation on your phone: scan the code with its camera, or open the link.\n"
                                                   : "Open pic on your phone: scan the code with its camera, or open the link.\n");
@@ -4593,6 +4599,9 @@ static void rc_status_load(app *a) {
     free(v);
     v = jget(a, out, "$.error");
     (void)snprintf(a->rc_err, sizeof a->rc_err, "%s", v ? v : "");
+    free(v);
+    v = jget(a, out, "$.loginAgent");
+    (void)snprintf(a->rc_agent, sizeof a->rc_agent, "%s", v ? v : "");
     free(v);
     free(out);
 }

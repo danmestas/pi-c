@@ -485,7 +485,7 @@ static void print_usage(FILE *out) {
           "  pic attach [-i] [-c | --session ID] [--format text]   watch (and steer) a running conversation\n"
           "  pic send [--session ID] steer TEXT   steer a conversation run elsewhere (or follow_up, abort)\n"
           "  pic remote-control | rc [--session ID] [--ssh | --link]   open it on a paired phone (or over ssh)\n"
-          "  pic remote [pair | devices | status | stop | unpair ID | reset]   phones through the relay\n"
+          "  pic remote [pair | devices | status | stop | install | unpair ID | ...]   phones, the relay\n"
           "\n"
           "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
@@ -1805,10 +1805,7 @@ static int remote_command(const char *argv0, const char *db, const char *workspa
         free(page);
         return 0;
     }
-    {
-        char jr[PATH_MAX];
-        phones = pic_remote_link(ws, realpath(db, jr) ? jr : db, sid, link, sizeof link);
-    }
+    phones = pic_remote_link(sid, link, sizeof link);
     if (phones < 0) {
         fputs("pic: the phone's address is too long\n", stderr);
         return 1;

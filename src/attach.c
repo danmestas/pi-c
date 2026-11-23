@@ -797,7 +797,7 @@ int pic_attach_main(const pic_attach_options *o) {
     int lifeline = !o->interactive && o->follow && fstat(STDIN_FILENO, &sb) == 0 &&
                    (S_ISFIFO(sb.st_mode) || S_ISSOCK(sb.st_mode));
     if (o->text) {
-        rc = att_note(&a, "pic: attached to %s (read-only%s)", a.sid, o->interactive ? "; lines you type are sent to it" : "");
+        rc = att_note(&a, "pic: attached to %s (%s)", a.sid, o->interactive ? "lines you type are sent to it" : "read-only");
     }
     while (rc == 0) {
         long long v = att_data_version(&a);
