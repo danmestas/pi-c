@@ -3,5 +3,5 @@
 #   name FILE WORD reason        a core file names a vendor or model (lower case)
 # Each line must still excuse something, and the line count never exceeds "# allowance:" in
 # ci/tiers.tsv. A seam that lands deletes its lines and lowers the number.
-include src/tui/app.c src/cred.h the client unlocks and stores credentials directly; unlocking stays local, the rest needs RPC commands
+include src/tui/app.c src/cred.h the store's unlocked key lives in the interface's process (it asks the passphrase and hands the key to its children by descriptor), so unlocking stays local; the login and key panels still read key words from cred.c, which get_credentials could carry
 name src/store.c anthropic the version-3 migration reads Anthropic-form replies; a frozen migration, delete the line only when that step is retired
