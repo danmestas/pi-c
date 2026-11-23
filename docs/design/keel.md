@@ -1,7 +1,9 @@
 # Keel: what pic builds and what it hosts
 
-Status: adopted 2026-11-21; first seam (context policy) cut 2026-11-22; RPC command registry cut
-2026-11-22; provider registration cut 2026-11-22
+Status: complete 2026-11-23. Adopted 2026-11-21; context policy, RPC command registry and provider
+registration cut 2026-11-22; the model seam and the client seam cut 2026-11-23. Two allowance lines
+remain, each for a reason that holds (below), and nine core stubs name three seams keel did not
+plan: prompt assembly, a tool registry and export.
 
 The full study, with the sorting test, the hard cases and the first audit, is at
 https://artifacts.craftdesign.group/v/7AcFU37QOBvcGyD3TEMpp#8b97a2dfe17cd12d8d19f2b890bd60dc80e77ed6cfa7b22a13851a27c01d9630.
@@ -103,8 +105,8 @@ from 29 to 20. [Architecture](../dev/architecture.md) says how a component regis
 The same registry is how the terminal interface could reach components later. Most of its
 allowance lines (`src/tui/app.c` including `compact.h`, `models.h`, `prompts.h`, `skills.h`,
 `procs.h`, `hooks.h`) say "needs an RPC command": each would become a registered command the client
-asks over Pi's protocol, as `get_commands` and `get_available_models` already are. That seam is not
-cut here.
+asks over Pi's protocol, as `get_commands` and `get_available_models` already are. That seam was
+cut later; see the fifth seam.
 
 ## The third seam: provider registration
 
@@ -129,5 +131,52 @@ Refusal classification did not move: its rows are keyed by provider, not by wire
 and OpenAI share an API and differ in what a 402 means), and they already reach core through the
 credential seam (`pic_cred_health_ops`). The adapter keeps a `probe` slot, NULL for now, where the
 next landing puts free key checks (a provider's key or balance endpoint, else a models-list call).
-`pic.h` still includes `models.h` for `pic_model`, which many core files use through it, and
-`loop.c` still prices replies from the registry; both wait for catalog rows.
+`pic.h` then still included `models.h` and `loop.c` priced replies from the registry; the fourth
+seam ended both.
+
+## The fourth seam: the model source
+
+Status: landed 2026-11-23. Tier: core (`src/model.h`). Clock: pi. Record: none new; a reply's
+price is journaled with its usage as before. Default: `src/models.c`, registered by the composition
+root.
+
+Core owns the model a request uses (`pic_model`) and Pi's thinking-level rules over it, and asks
+the registered source two questions: what a name means (provider, wire API, endpoint, key, limits,
+dialect switches, price) and what a reply costs. The built-in providers, the catalog, the models
+file, compat detection and the cost formula stay in the source; core names none of them. The wire
+API is now a name (Pi's, as models name it) rather than an enumeration, so adapters register under
+it and no core header names a vendor. With no source, nothing resolves and replies are journaled
+unpriced. `pic.h` and `loop.c` no longer include `models.h`: the allowance fell from 14 to 12 and
+the stubs from 16 to 9.
+
+## The fifth seam: the client asks commands
+
+Status: landed 2026-11-23. Tier: core (`src/rpc.h`, `src/rpc_core.c`). Clock: pi. Record: none; a
+command that changes state records what it changes as before. Default: the terminal interface.
+
+The terminal interface reaches components and the user's state only by asking commands: the
+composition root hands it `ask` (`pic_tui_options`), which answers Pi's RPC JSON in the interface's
+process with the same registry `pic --mode rpc` uses (`pic_rpc_answer`). Each answer lives with its
+owner: help and the changelog in help.c, templates, skills, providers, instruction files and a
+folder's files in listings.c, compaction settings in compact.c, settings, trust, the Ctrl+P scope,
+bug reports, phones, hooks and process records in core (`rpc_core.c`). The @file walk moved into
+ignore.c behind `list_files`. Check 8 in [tiers](../dev/tiers.md) links core and the client alone
+and finds nothing the client takes from a component. The allowance fell from 12 to 2.
+
+What it enables (not built): every one of these is an RPC command, so another client (an editor
+plugin, a phone, a second terminal) can show the same help, settings, file completion, providers
+and templates the built-in interface does, and the interface could later run against a `pic --mode
+rpc` child instead of in process.
+
+### What remains, and why
+
+- `src/tui/app.c` includes `cred.h`. The credential store's unlocked key lives in the process that
+  asked for the passphrase and is handed to its children by descriptor, so unlocking stays in the
+  interface's process. The login and key panels also read key health and its words from cred.c
+  directly; `get_credentials` carries most of those facts and could carry the rest, which would
+  leave only the unlock.
+- `src/store.c` names Anthropic in the frozen version-3 migration, kept until that step is retired.
+- Nine stubs: `rpc.c` exports through export_html.c and export_pi.c and `hooks.c` hands hooks the
+  Pi line (an export seam, or export_pi.c becoming core); `loop.c` builds the system prompt through
+  context.c (a prompt-assembly seam); `loop.c` and `toolpar.c` run the search tools directly (a tool
+  registry). None was in keel's plan; each is named in `ci/tiers.stubs`.

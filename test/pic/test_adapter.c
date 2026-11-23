@@ -79,7 +79,7 @@ static const pic_content_shape toy_shapes[] = {
 };
 
 static const pic_provider_adapter toy = {
-    PIC_API_GEMINI, "toy-wire", toy_open, toy_cache_long, toy_norm_id, toy_shapes, 2, NULL,
+    "toy-wire", toy_open, toy_cache_long, toy_norm_id, toy_shapes, 2, NULL,
 };
 
 static char *one(sqlite3 *db, const char *sql) {
@@ -118,21 +118,20 @@ int main(void) {
     memset(&m, 0, sizeof m);
     (void)snprintf(m.provider, sizeof m.provider, "toyco");
     (void)snprintf(m.id, sizeof m.id, "t1");
-    m.api = PIC_API_GEMINI;
+    (void)snprintf(m.api, sizeof m.api, "toy-wire");
     m.context_window = 1000;
     m.compat.supports_long_cache = 1;
 
     /* Nothing registered: core runs, and says no adapter speaks the API. */
-    expect(pic_provider_adapter_for(PIC_API_GEMINI) == NULL, "no adapter before registration");
+    expect(pic_provider_adapter_named("toy-wire") == NULL, "no adapter before registration");
     memset(&p, 0, sizeof p);
     expect(pic_provider_for_model(&p, &m, NULL, NULL, "/", err, sizeof err) != 0, "open without an adapter fails");
     expect(strstr(err, "no adapter") != NULL, "the error says there is no adapter");
     expect(pic_cache_seconds(&m) == 3600, "long with no adapter to say otherwise is an hour");
 
     expect(pic_provider_register(&toy) == 0, "register");
-    expect(pic_provider_adapter_for(PIC_API_GEMINI) == &toy, "found by API");
     expect(pic_provider_adapter_named("toy-wire") == &toy, "found by wire name");
-    expect(pic_provider_adapter_for(PIC_API_CHAT) == NULL, "other APIs stay unregistered");
+    expect(pic_provider_adapter_named("other-wire") == NULL, "other APIs stay unregistered");
 
     memset(&p, 0, sizeof p);
     err[0] = '\0';

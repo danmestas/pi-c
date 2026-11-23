@@ -885,9 +885,303 @@ static void host_watch_end(int fd) {
     close(fd);
 }
 
+/* ---- host only: the login agent (pic remote install) ---------------------
+ * launchd on macOS (a LaunchAgent), systemd --user where systemd runs, else
+ * an @reboot line in the user's crontab, each driven through its own program
+ * (launchctl, systemctl, crontab) so pic links nothing. Like the keystore it
+ * is only for the account's own home: a test's HOME is refused before any
+ * program runs. PIC_TEST_AGENT=KIND:DIR stands in for that: KIND picks the
+ * mechanism and DIR holds the programs it runs, and the rule is lifted. */
+
+#define AGENT_LABEL "app.zeitforge.pic.remote"
+#define AGENT_UNIT "pic-remote.service"
+#define AGENT_MARK "# pic remote install"
+
+/* The mechanism into a->kind and its program into prog: 0, or -1 with err. */
+static int agent_pick(pic_login_agent *a, char *prog, size_t cap, char *err, size_t errcap) {
+    const char *seam = getenv("PIC_TEST_AGENT"), *colon = seam ? strchr(seam, ':') : NULL;
+    const char *name;
+    if (colon) {
+        (void)snprintf(a->kind, sizeof a->kind, "%.*s", (int)(colon - seam), seam);
+        name = strcmp(a->kind, "launchd") == 0 ? "launchctl" : strcmp(a->kind, "systemd") == 0 ? "systemctl" : "crontab";
+        if (snprintf(prog, cap, "%s/%s", colon + 1, name) >= (int)cap) {
+            (void)snprintf(err, errcap, "PIC_TEST_AGENT is too long");
+            return -1;
+        }
+        return 0;
+    }
+    if (!own_home()) {
+        (void)snprintf(err, errcap, "a login agent is kept only for your own home directory, and HOME is another");
+        return -1;
+    }
+#if defined(__APPLE__)
+    (void)snprintf(a->kind, sizeof a->kind, "launchd");
+    (void)snprintf(prog, cap, "/bin/launchctl");
+    if (access(prog, X_OK) == 0) {
+        return 0;
+    }
+#else
+    {
+        struct stat sb;
+        if (stat("/run/systemd/system", &sb) == 0 && S_ISDIR(sb.st_mode) && on_path("systemctl", prog, cap) == 0) {
+            (void)snprintf(a->kind, sizeof a->kind, "systemd");
+            return 0;
+        }
+        if (on_path("crontab", prog, cap) == 0) {
+            (void)snprintf(a->kind, sizeof a->kind, "cron");
+            return 0;
+        }
+    }
+#endif
+    a->kind[0] = '\0';
+    (void)snprintf(err, errcap, "this system has none of launchd, systemd or cron to start pic remote at login");
+    return -1;
+}
+
+/* Whether S has a byte of BAD (or a control character). */
+static int agent_has(const char *s, const char *bad) {
+    for (; *s; s++) {
+        if ((unsigned char)*s < 0x20 || strchr(bad, *s)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Writes TEXT to PATH whole (a temporary file, then a rename), making its directory: 0 or -1. */
+static int agent_write(const char *path, const char *text, char *err, size_t errcap) {
+    char dir[PATH_MAX], tmp[PATH_MAX + 8];
+    FILE *f;
+    int ok;
+    (void)snprintf(dir, sizeof dir, "%s", path);
+    for (char *p = dir + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(dir, 0755);
+            *p = '/';
+        }
+    }
+    (void)snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (!(f = fopen(tmp, "w"))) {
+        (void)snprintf(err, errcap, "cannot write %s: %s", tmp, strerror(errno));
+        return -1;
+    }
+    ok = fputs(text, f) >= 0;
+    ok = fclose(f) == 0 && ok;
+    if (!ok || rename(tmp, path) != 0) {
+        (void)snprintf(err, errcap, "cannot write %s: %s", path, strerror(errno));
+        (void)unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+/* Appends S to the text at *T (length *N, capacity CAP), XML-escaped when XML: 0, or -1 when full. */
+static int agent_put(char *t, size_t cap, size_t *n, const char *s, int xml) {
+    for (; *s; s++) {
+        const char *r = !xml ? NULL : *s == '&' ? "&amp;" : *s == '<' ? "&lt;" : *s == '>' ? "&gt;" : NULL;
+        size_t k = r ? strlen(r) : 1;
+        if (*n + k >= cap) {
+            return -1;
+        }
+        memcpy(t + *n, r ? r : s, k);
+        *n += k;
+    }
+    t[*n] = '\0';
+    return 0;
+}
+
+static int agent_launchd(int op, pic_login_agent *a, const char *prog, char *err, size_t errcap) {
+    const char *home = getenv("HOME");
+    char domain[48], target[96], text[8192];
+    size_t n = 0;
+    int had, ok = 0;
+    (void)snprintf(domain, sizeof domain, "gui/%ld", (long)getuid());
+    (void)snprintf(target, sizeof target, "%s/%s", domain, AGENT_LABEL);
+    (void)snprintf(a->where, sizeof a->where, "%s/Library/LaunchAgents/%s.plist", home, AGENT_LABEL);
+    had = access(a->where, F_OK) == 0;
+    if (op == PIC_AGENT_STATE) {
+        return had;
+    }
+    if (op == PIC_AGENT_REMOVE || had) { /* stops what launchd started; a new plist is read afresh */
+        const char *argv[] = {prog, "bootout", target, NULL};
+        (void)plat_run(argv, NULL, 0, NULL, 0, 0);
+    }
+    if (op == PIC_AGENT_REMOVE) {
+        return had && unlink(a->where) == 0;
+    }
+    ok = agent_put(text, sizeof text, &n,
+                   "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                   "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                   "<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>" AGENT_LABEL "</string>\n"
+                   "\t<key>ProgramArguments</key>\n\t<array>\n",
+                   0) == 0;
+    for (int i = 0; ok && a->argv[i]; i++) {
+        ok = agent_put(text, sizeof text, &n, "\t\t<string>", 0) == 0 && agent_put(text, sizeof text, &n, a->argv[i], 1) == 0 &&
+             agent_put(text, sizeof text, &n, "</string>\n", 0) == 0;
+    }
+    /* Started at login and again after a failure, not after it stopped on its own (pic remote stop). */
+    ok = ok && agent_put(text, sizeof text, &n,
+                         "\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<dict>\n"
+                         "\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n\t<key>ThrottleInterval</key>\n"
+                         "\t<integer>30</integer>\n\t<key>StandardOutPath</key>\n\t<string>",
+                         0) == 0;
+    ok = ok && agent_put(text, sizeof text, &n, a->log, 1) == 0 &&
+         agent_put(text, sizeof text, &n, "</string>\n\t<key>StandardErrorPath</key>\n\t<string>", 0) == 0 &&
+         agent_put(text, sizeof text, &n, a->log, 1) == 0 && agent_put(text, sizeof text, &n, "</string>\n</dict>\n</plist>\n", 0) == 0;
+    if (!ok) {
+        (void)snprintf(err, errcap, "the LaunchAgent is too long");
+        return -1;
+    }
+    if (agent_write(a->where, text, err, errcap) != 0) {
+        return -1;
+    }
+    { /* over ssh there may be no login session to start it in: then the next login does */
+        const char *argv[] = {prog, "bootstrap", domain, a->where, NULL};
+        a->started = plat_run(argv, NULL, 0, NULL, 0, 0) == 0;
+    }
+    return 1;
+}
+
+static int agent_systemd(int op, pic_login_agent *a, const char *prog, char *err, size_t errcap) {
+    const char *home = getenv("HOME"), *xdg = getenv("XDG_CONFIG_HOME");
+    const char *reload[] = {prog, "--user", "daemon-reload", NULL};
+    char text[8192];
+    size_t n = 0;
+    int had, ok;
+    if (xdg && *xdg == '/') {
+        (void)snprintf(a->where, sizeof a->where, "%s/systemd/user/%s", xdg, AGENT_UNIT);
+    } else {
+        (void)snprintf(a->where, sizeof a->where, "%s/.config/systemd/user/%s", home, AGENT_UNIT);
+    }
+    had = access(a->where, F_OK) == 0;
+    if (op == PIC_AGENT_STATE) {
+        return had;
+    }
+    if (op == PIC_AGENT_REMOVE) {
+        const char *argv[] = {prog, "--user", "disable", "--now", AGENT_UNIT, NULL};
+        if (!had) {
+            return 0;
+        }
+        (void)plat_run(argv, NULL, 0, NULL, 0, 0);
+        ok = unlink(a->where) == 0;
+        (void)plat_run(reload, NULL, 0, NULL, 0, 0);
+        return ok;
+    }
+    /* Quoted for ExecStart; a byte systemd would read as a specifier or an escape is refused. */
+    ok = !agent_has(a->log, "%\\\" ");
+    ok = ok && agent_put(text, sizeof text, &n, "[Unit]\nDescription=pic remote: remote control through the relay\n\n[Service]\nExecStart=", 0) == 0;
+    for (int i = 0; ok && a->argv[i]; i++) {
+        ok = !agent_has(a->argv[i], "%\\\"$") && agent_put(text, sizeof text, &n, i ? " \"" : "\"", 0) == 0 &&
+             agent_put(text, sizeof text, &n, a->argv[i], 0) == 0 && agent_put(text, sizeof text, &n, "\"", 0) == 0;
+    }
+    ok = ok && agent_put(text, sizeof text, &n, "\nRestart=on-failure\nRestartSec=30\nStandardOutput=append:", 0) == 0 &&
+         agent_put(text, sizeof text, &n, a->log, 0) == 0 && agent_put(text, sizeof text, &n, "\nStandardError=append:", 0) == 0 &&
+         agent_put(text, sizeof text, &n, a->log, 0) == 0 &&
+         agent_put(text, sizeof text, &n, "\n\n[Install]\nWantedBy=default.target\n", 0) == 0;
+    if (!ok) {
+        (void)snprintf(err, errcap, "pic's path or HOME has a character a systemd unit cannot hold");
+        return -1;
+    }
+    if (agent_write(a->where, text, err, errcap) != 0) {
+        return -1;
+    }
+    {
+        const char *argv[] = {prog, "--user", "enable", "--now", AGENT_UNIT, NULL};
+        if (plat_run(reload, NULL, 0, NULL, 0, 0) != 0 || plat_run(argv, NULL, 0, NULL, 0, 0) != 0) {
+            (void)unlink(a->where);
+            (void)plat_run(reload, NULL, 0, NULL, 0, 0);
+            (void)snprintf(err, errcap, "systemctl --user could not enable %s (is there a user session?)", AGENT_UNIT);
+            return -1;
+        }
+    }
+    a->started = 1;
+    return 1;
+}
+
+static int agent_cron(int op, pic_login_agent *a, const char *prog, char *err, size_t errcap) {
+    const char *list[] = {prog, "-l", NULL}, *home = getenv("HOME");
+    char *table = malloc(65536), *kept = malloc(65536 + 4096), tmp[PATH_MAX];
+    size_t n = 0;
+    int had = 0, rc = -1, ok = 1;
+    (void)snprintf(a->where, sizeof a->where, "crontab");
+    if (!table || !kept) {
+        (void)snprintf(err, errcap, "out of memory");
+        goto done;
+    }
+    if (plat_run(list, NULL, 0, table, 65536, 0) != 0) {
+        table[0] = '\0'; /* no crontab yet */
+    }
+    kept[0] = '\0';
+    for (char *line = table, *nl; *line; line = nl ? nl + 1 : line + strlen(line)) {
+        nl = strchr(line, '\n');
+        if (nl) {
+            *nl = '\0';
+        }
+        if (strstr(line, AGENT_MARK)) {
+            had = 1;
+        } else {
+            ok = ok && agent_put(kept, 65536, &n, line, 0) == 0 && agent_put(kept, 65536, &n, "\n", 0) == 0;
+        }
+        if (!nl) {
+            break;
+        }
+    }
+    if (op == PIC_AGENT_STATE || (op == PIC_AGENT_REMOVE && !had)) {
+        rc = had;
+        goto done;
+    }
+    if (op == PIC_AGENT_INSTALL) { /* cron has no login: the machine's start is what it offers */
+        ok = ok && !agent_has(a->log, "'%") && agent_put(kept, 65536 + 4096, &n, "@reboot", 0) == 0;
+        for (int i = 0; ok && a->argv[i]; i++) {
+            ok = !agent_has(a->argv[i], "'%") && agent_put(kept, 65536 + 4096, &n, " '", 0) == 0 &&
+                 agent_put(kept, 65536 + 4096, &n, a->argv[i], 0) == 0 && agent_put(kept, 65536 + 4096, &n, "'", 0) == 0;
+        }
+        ok = ok && agent_put(kept, 65536 + 4096, &n, " >> '", 0) == 0 && agent_put(kept, 65536 + 4096, &n, a->log, 0) == 0 &&
+             agent_put(kept, 65536 + 4096, &n, "' 2>&1 " AGENT_MARK "\n", 0) == 0;
+    }
+    if (!ok) {
+        (void)snprintf(err, errcap, "the crontab is too long, or pic's path has a character cron cannot hold");
+        goto done;
+    }
+    (void)snprintf(tmp, sizeof tmp, "%s/.pic/crontab.tmp", home);
+    if (agent_write(tmp, kept, err, errcap) == 0) {
+        const char *put[] = {prog, tmp, NULL};
+        if (plat_run(put, NULL, 0, NULL, 0, 0) == 0) {
+            rc = 1;
+        } else {
+            (void)snprintf(err, errcap, "crontab refused the new table");
+        }
+        (void)unlink(tmp);
+    }
+done:
+    free(table);
+    free(kept);
+    return rc;
+}
+
+static int host_login_agent(int op, pic_login_agent *a, char *err, size_t errcap) {
+    char prog[PATH_MAX];
+    a->kind[0] = a->where[0] = '\0';
+    a->started = 0;
+    if (!getenv("HOME") || agent_pick(a, prog, sizeof prog, err, errcap) != 0) {
+        if (!getenv("HOME")) {
+            (void)snprintf(err, errcap, "HOME is not set");
+        }
+        return op == PIC_AGENT_STATE && a->kind[0] == '\0' && getenv("HOME") ? 0 : -1;
+    }
+    if (strcmp(a->kind, "launchd") == 0) {
+        return agent_launchd(op, a, prog, err, errcap);
+    }
+    if (strcmp(a->kind, "systemd") == 0) {
+        return agent_systemd(op, a, prog, err, errcap);
+    }
+    return agent_cron(op, a, prog, err, errcap);
+}
+
 static const pic_platform plat_host = {
     host_wall_ns, host_mono_ns, host_entropy, host_lock, host_unlock, pic_input_read_host, pic_input_list_host, NULL,
-    host_secret_key, host_secret_keep, host_secret_drop, host_watch, host_watch_clear, host_watch_end,
+    host_secret_key, host_secret_keep, host_secret_drop, host_watch, host_watch_clear, host_watch_end, host_login_agent,
 };
 
 static const pic_platform *plat_current = &plat_host;

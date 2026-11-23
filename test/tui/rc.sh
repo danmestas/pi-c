@@ -149,10 +149,14 @@ wait "$PP" || fail "pair: $(cat "$T/pair.out" "$T/pair.err")"
 exec 3>&-
 SID=$("${SQLITE3:-sqlite3}" "$T/j.sqlite" "SELECT id FROM pic_session ORDER BY updated_ms DESC LIMIT 1")
 LINK=$(pic rc --link) || fail "pic rc --link: exit $?"
-case "$LINK" in "$BASE/#s="*"/$SID&c="*) ;; *) fail "pic rc --link: $LINK (session $SID)" ;; esac
+case "$LINK" in "$BASE/#s=$SID&c="*) ;; *) fail "pic rc --link: $LINK (session $SID)" ;; esac
+case "$LINK" in *"$T"*) fail "pic rc --link: the link names a path: $LINK" ;; esac
 pic rc > "$T/paired.out"
 grep -qF "$LINK" "$T/paired.out" || fail "pic rc: no link: $(cat "$T/paired.out")"
 grep -qF -e '▀' -e '▄' -e '█' "$T/paired.out" || fail "pic rc: no QR code"
+# The link carries the conversation's id alone, so its code fits a 24-row window with room to spare.
+qrows=$(grep -c -e '▀' -e '▄' -e '█' "$T/paired.out")
+[ "$qrows" -le 21 ] || fail "pic rc: the QR code takes $qrows rows"
 grep -qF 'pic remote is not running' "$T/paired.out" || fail "pic rc: running: $(cat "$T/paired.out")"
 printf 'PASS: pic rc prints the phone page address for the conversation and its QR code\n'
 
@@ -160,6 +164,7 @@ drive paired 120 50 -c <<EOF2
 expect pic fake/m
 send /rc\r
 expect ● Remote control is on
+expect It does not start when you log in
 expect Open this conversation on your phone
 expect /#s=
 expect Test Phone

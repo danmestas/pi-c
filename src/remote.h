@@ -20,11 +20,11 @@ int pic_remote_main(const pic_remote_options *o, int argc, char **argv);
 /* 1 when a pic remote is running for this user (its lock is held), else 0. No passphrase. */
 int pic_remote_running(void);
 
-/* The phone page's address for the conversation SESSION of the journal JOURNAL in WORKSPACE (a
- * real path): RELAY/#s=JOURNAL/SESSION, as pic remote lists it, with &c=PHONE when one phone is
- * paired (the page's id for this computer); RELAY/ alone, or #c=PHONE, when SESSION is NULL or "".
- * The number of paired phones, or -1 when it does not fit in CAP. No passphrase. */
-int pic_remote_link(const char *workspace, const char *journal, const char *session, char *out, size_t cap);
+/* The phone page's address for the conversation SESSION (its id alone, no path): RELAY/#s=SESSION,
+ * with &c=PHONE when one phone is paired (the page's id for this computer); RELAY/ alone, or
+ * #c=PHONE, when SESSION is NULL or "". The page opens the conversation of that id from the list pic
+ * remote sends it. The number of paired phones, or -1 when it does not fit in CAP. No passphrase. */
+int pic_remote_link(const char *session, char *out, size_t cap);
 
 /* The relay a pairing names when the setting remote.relay is unset. */
 #define PIC_REMOTE_RELAY "https://remote.zeitforge.app"

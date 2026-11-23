@@ -71,6 +71,19 @@ typedef struct pic_rpc_host {
  * The process's exit status. */
 int pic_rpc_main(const pic_rpc_host *h, const char *model, const char *session);
 
+/* Answers LINE (a command, a JSON object) in this process with H's registry, as
+ * pic --mode rpc answers a component's command: Pi's response object (its id,
+ * type, command, success, and data or error), malloc'd; NULL when out of
+ * memory. A command that is not PIC_RPC_JOURNAL_FREE gets the journal opened
+ * from H's db for its answer. This is how the terminal interface asks
+ * (pic_tui_options.ask): it reaches components and core state only so. */
+char *pic_rpc_answer(const pic_rpc_host *h, const char *session, const char *model, const char *line);
+
+/* Helpers for an ANSWER: the text at PATH in the command (malloc'd), or NULL
+ * when it is absent or null; and S appended to OUT as a JSON string. */
+char *pic_rpc_text(const pic_rpc_call *c, const char *path);
+void pic_rpc_quote(sqlite3_str *out, const char *s);
+
 /* Pi's session.messages from ENTRIES_JSON (pic_pi_entries' array): the context after the latest
  * compaction, as AgentMessages; DB is any connection (its JSON functions). Malloc'd, or NULL. */
 char *pic_rpc_messages(sqlite3 *db, const char *entries_json);
@@ -78,5 +91,11 @@ char *pic_rpc_messages(sqlite3 *db, const char *entries_json);
 /* Pi's Model object for NAME ("provider/id"), DISPLAY its name (NULL: the
  * id), as malloc'd JSON; NULL when NAME does not resolve. */
 char *pic_rpc_model_json(const char *name, const char *display);
+
+/* Core's own commands for a client (rpc_core.c): settings, trust, the model
+ * scope, bug reports, paired phones, hooks and process records. */
+extern const pic_rpc_command pic_get_setting_rpc, pic_set_setting_rpc, pic_get_trust_rpc, pic_set_trust_rpc,
+    pic_get_scoped_rpc, pic_set_scoped_rpc, pic_report_bug_rpc, pic_get_phones_rpc, pic_get_hooks_rpc,
+    pic_proc_start_rpc, pic_proc_end_rpc;
 
 #endif

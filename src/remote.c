@@ -3034,11 +3034,11 @@ static int rmt_link_add(char *out, size_t cap, size_t *len, const char *s, int e
     return 0;
 }
 
-int pic_remote_link(const char *workspace, const char *journal, const char *session, char *out, size_t cap) {
+int pic_remote_link(const char *session, char *out, size_t cap) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;
     rmt_relay r;
-    char jp[PATH_MAX], phone[32] = "";
+    char phone[32] = "";
     size_t len = 0;
     int n = rmt_device_count();
     if (!cap) {
@@ -3051,24 +3051,13 @@ int pic_remote_link(const char *workspace, const char *journal, const char *sess
         pic_b64u_enc(sqlite3_column_blob(q, 0), 16, phone);
     }
     sqlite3_finalize(q);
-    q = NULL;
-    /* The phone names a conversation as pic remote lists it: the journal's path as picu_workspace has it. */
-    (void)snprintf(jp, sizeof jp, "%s", journal ? journal : "");
-    if (db && workspace && sqlite3_prepare_v2(db, "SELECT journal FROM picu_workspace WHERE path = ?1", -1, &q, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(q, 1, workspace, -1, SQLITE_STATIC);
-        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
-            (void)snprintf(jp, sizeof jp, "%s", (const char *)sqlite3_column_text(q, 0));
-        }
-    }
-    sqlite3_finalize(q);
     if (rmt_link_add(out, cap, &len, r.base, 0) != 0 || rmt_link_add(out, cap, &len, "/", 0) != 0) {
         return -1;
     }
-    if (session && *session && jp[0]) {
-        if (rmt_link_add(out, cap, &len, "#s=", 0) != 0 || rmt_link_add(out, cap, &len, jp, 1) != 0 ||
-            rmt_link_add(out, cap, &len, "/", 0) != 0 || rmt_link_add(out, cap, &len, session, 1) != 0) {
-            return -1;
-        }
+    /* The conversation's id alone: the page finds it in the list pic remote sends, so no path is in the link. */
+    if (session && *session &&
+        (rmt_link_add(out, cap, &len, "#s=", 0) != 0 || rmt_link_add(out, cap, &len, session, 1) != 0)) {
+        return -1;
     }
     if (phone[0] && (rmt_link_add(out, cap, &len, strchr(out, '#') ? "&c=" : "#c=", 0) != 0 ||
                      rmt_link_add(out, cap, &len, phone, 0) != 0)) {
@@ -3160,7 +3149,17 @@ static void rmt_serve_tick(rmt_state *st) {
     rmt_push_results(st);
 }
 
-static int rmt_serve(const pic_remote_options *o, int detached) {
+/* How pic remote was started: at a terminal, by /rc (the key on an inherited pipe), or by the
+ * login agent (pic remote install), which must not fail where waiting or leaving is right: a
+ * failure is started again. */
+enum { RMT_TERMINAL, RMT_DETACHED, RMT_LOGIN };
+
+/* What pic remote install and --login say of a store that asks for a passphrase. */
+#define RMT_NEEDS_QUIET                                                                                                \
+    "pic remote: the credential store asks for a passphrase, and no one is there to type it at login; move its key "  \
+    "with pic auth rekey keychain (or pic auth rekey file), then run pic remote install\n"
+
+static int rmt_serve(const pic_remote_options *o, int mode) {
     rmt_state st;
     rmt_stream str;
     char err[512];
@@ -3173,7 +3172,7 @@ static int rmt_serve(const pic_remote_options *o, int detached) {
     if ((lock = rmt_lock()) < 0) {
         fputs(lock == -2 ? "pic remote: one is already running for this user\n" : "pic remote: cannot take ~/.pic/remote.lock\n",
               stderr);
-        return 1;
+        return lock == -2 && mode == RMT_LOGIN ? 0 : 1;
     }
     st.lockfd = lock;
     (void)fcntl(lock, F_SETFD, FD_CLOEXEC);
@@ -3181,24 +3180,54 @@ static int rmt_serve(const pic_remote_options *o, int detached) {
     /* At the terminal the key comes from the store's source every time (a passphrase store asks).
      * Started by /rc (detached), the key is
      * the one the person at the terminal just unlocked, handed down on an inherited pipe. */
-    if ((detached ? pic_cred_unlock(err, sizeof err) : rmt_unlock_fresh(err, sizeof err)) != 0) {
-        fprintf(stderr, "pic remote: %s\n", err);
-        rmt_status_write("stopped", NULL, 0, 0, 0, err);
-        return 1;
-    }
-    {
-        int rc = rmt_keys_load(&st.k, 0, err, sizeof err);
-        if (rc != 0) {
-            fprintf(stderr, "pic remote: %s\n", rc > 0 ? "no phone is paired: pair one with /rc in pic, or pic remote pair" : err);
-            return 1;
-        }
-    }
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = rmt_on_signal;
     sigemptyset(&sa.sa_mask);
     (void)sigaction(SIGINT, &sa, NULL);
     (void)sigaction(SIGTERM, &sa, NULL);
     (void)signal(SIGPIPE, SIG_IGN);
+    if (mode == RMT_LOGIN) { /* no one to ask: a store that needs a passphrase, or none yet, is not a failure */
+        int q = pic_cred_state() == PIC_CRED_NEW ? 2 : pic_cred_quiet(err, sizeof err);
+        if (q != 0) {
+            if (q == 2) {
+                fputs("pic remote: the credential store has no key yet: pair a phone with /rc or pic remote pair\n", stderr);
+            } else if (q == 1) {
+                fputs(RMT_NEEDS_QUIET, stderr);
+            } else {
+                fprintf(stderr, "pic remote: %s\n", err);
+            }
+            rmt_status_write("stopped", NULL, 0, 0, 0, q < 0 ? err : NULL);
+            return q < 0 ? 1 : 0;
+        }
+    } else if ((mode == RMT_DETACHED ? pic_cred_unlock(err, sizeof err) : rmt_unlock_fresh(err, sizeof err)) != 0) {
+        fprintf(stderr, "pic remote: %s\n", err);
+        rmt_status_write("stopped", NULL, 0, 0, 0, err);
+        return 1;
+    }
+    for (;;) {
+        int rc = rmt_keys_load(&st.k, 0, err, sizeof err);
+        if (rc < 0 || (rc > 0 && mode != RMT_LOGIN)) {
+            fprintf(stderr, "pic remote: %s\n", rc > 0 ? "no phone is paired: pair one with /rc in pic, or pic remote pair" : err);
+            return 1;
+        }
+        if (rc == 0) {
+            break;
+        }
+        if (!waiting) { /* started at login before the first pairing: it waits for one */
+            puts("pic remote: no phone is paired yet; pair one with /rc in pic (waiting)");
+            (void)fflush(stdout);
+            rmt_status_write("waiting for a phone", NULL, 0, 0, 0, NULL);
+            waiting = 1;
+        }
+        for (int t = 0; t < 10 && !rmt_stop; t++) {
+            struct timespec ts = {0, 100000000L};
+            (void)nanosleep(&ts, NULL);
+        }
+        if (rmt_stop) {
+            rmt_status_write("stopped", NULL, 0, 0, 0, NULL);
+            return 0;
+        }
+    }
     rmt_relay_init(&st.r, &st.k);
     /* the pusher's VAPID key and the token's sub, the relay's origin (section 5) */
     (void)pthread_mutex_init(&st.push.mu, NULL);
@@ -3614,7 +3643,9 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
                     }
                     rmt_say(pipe_mode, "paired", "name", name, NULL, NULL);
                     if (!pipe_mode) {
-                        printf("Paired %s. Run pic remote to reach this computer from it.\n", name);
+                        printf(rmt_running_now() == 1 ? "Paired %s. pic remote is running: the phone reaches this computer now.\n"
+                                                      : "Paired %s. Run pic remote (or pic remote install) to reach this computer from it.\n",
+                               name);
                     }
                     rc = 0;
                 } else {
@@ -3886,13 +3917,19 @@ static int rmt_unpair_cmd(const char *prefix) {
     return 0;
 }
 
-/* Every device row and all three keys, and the mailbox at the relay. */
+static int rmt_stop_cmd(void);
+
+/* Every device row and all three keys, and the mailbox at the relay. A running pic remote is
+ * stopped first: it would go on serving keys that are gone. */
 static int rmt_reset(void) {
     sqlite3 *db = pic_userdb(NULL, 0);
     rmt_keys k;
     char err[256];
     int have = 0;
     if (!db) {
+        return 1;
+    }
+    if (rmt_running_now() == 1 && rmt_stop_cmd() != 0) {
         return 1;
     }
     if (pic_cred_state() != PIC_CRED_NEW && pic_cred_unlock(err, sizeof err) == 0 && rmt_keys_load(&k, 0, err, sizeof err) == 0) {
@@ -3915,6 +3952,18 @@ static int rmt_reset(void) {
     return 0;
 }
 
+/* The login agent's mechanism into KIND ("" when none is installed or the platform has none). */
+static void rmt_agent_kind(char *kind, size_t cap) {
+    const pic_platform *p = pic_platform_get();
+    pic_login_agent ag;
+    char err[256];
+    memset(&ag, 0, sizeof ag);
+    kind[0] = '\0';
+    if (p->login_agent && p->login_agent(PIC_AGENT_STATE, &ag, err, sizeof err) == 1) {
+        (void)snprintf(kind, cap, "%s", ag.kind);
+    }
+}
+
 /* pic remote status [--json]: whether one runs (its lock), and what it last wrote of itself. */
 static int rmt_status_cmd(int json) {
     int running = rmt_running_now(), devices = rmt_device_count();
@@ -3929,6 +3978,8 @@ static int rmt_status_cmd(int json) {
     if (in_ms < 0) {
         in_ms = 0;
     }
+    char agent[16];
+    rmt_agent_kind(agent, sizeof agent);
     if (running == 1 && (!state || !*state)) {
         free(state);
         state = strdup("starting");
@@ -3940,9 +3991,9 @@ static int rmt_status_cmd(int json) {
         (void)snprintf(ms, sizeof ms, "%lld", in_ms);
         out = rmt_q("SELECT json_object('type', 'status', 'running', json(?1), 'pid', CAST(?2 AS INTEGER), 'state', ?3,"
                     " 'relay', ?4, 'devices', CAST(?5 AS INTEGER), 'attempts', CAST(?6 AS INTEGER), 'retryInMs', CAST(?7 AS INTEGER),"
-                    " 'error', ?8)",
-                    8, running == 1 ? "true" : "false", pid, running == 1 ? state : "off", relay, devs, att ? att : "0", ms,
-                    why ? why : "");
+                    " 'error', ?8, 'loginAgent', ?9)",
+                    9, running == 1 ? "true" : "false", pid, running == 1 ? state : "off", relay, devs, att ? att : "0", ms,
+                    why ? why : "", agent);
         puts(out ? out : "{}");
         free(out);
     } else if (running != 1) {
@@ -3954,6 +4005,11 @@ static int rmt_status_cmd(int json) {
     } else {
         printf("pic remote is running (pid %s): %s%s%s; %d phone%s paired\n", pid ? pid : "?", state ? state : "starting",
                relay && *relay ? " to " : "", relay ? relay : "", devices, devices == 1 ? "" : "s");
+    }
+    if (!json && agent[0]) {
+        printf("It starts at login (%s).\n", agent);
+    } else if (!json && pic_platform_get()->login_agent) {
+        puts("It does not start at login: pic remote install sets that up.");
     }
     free(st);
     free(state);
@@ -3995,12 +4051,98 @@ static int rmt_stop_cmd(void) {
     return 0;
 }
 
+/* pic remote install: the platform's login agent runs pic remote --login, which needs the store
+ * to open with no one there. */
+static int rmt_install(const pic_remote_options *o) {
+    const pic_platform *p = pic_platform_get();
+    const char *home = getenv("HOME");
+    pic_login_agent ag;
+    char err[512], log[PATH_MAX];
+    int rc, running;
+    memset(&ag, 0, sizeof ag);
+    if (!p->login_agent) {
+        fputs("pic remote: this build of pic has no way to start a program at login\n", stderr);
+        return 1;
+    }
+    if (!o->self || o->self[0] != '/' || !home) {
+        fputs("pic remote: cannot tell where this pic is, or HOME is not set\n", stderr);
+        return 1;
+    }
+    if (pic_cred_state() == PIC_CRED_NEW) {
+        fputs("pic remote: the credential store has no key yet: pair a phone with /rc or pic remote pair first\n", stderr);
+        return 1;
+    }
+    rc = pic_cred_quiet(err, sizeof err);
+    if (rc == 1 || (rc == 0 && strcmp(pic_cred_source_name(), "passphrase") == 0)) {
+        fputs(RMT_NEEDS_QUIET, stderr);
+        return 1;
+    }
+    if (rc != 0) {
+        fprintf(stderr, "pic remote: %s\n", err);
+        return 1;
+    }
+    (void)snprintf(log, sizeof log, "%s/.pic/remote.log", home);
+    {
+        const char *args[] = {o->self, "remote", "--login", NULL};
+        ag.argv = args;
+        ag.log = log;
+        running = rmt_running_now() == 1;
+        if (p->login_agent(PIC_AGENT_INSTALL, &ag, err, sizeof err) != 1) {
+            fprintf(stderr, "pic remote: %s\n", err);
+            return 1;
+        }
+    }
+    if (strcmp(ag.kind, "cron") == 0) {
+        printf("pic remote now starts whenever this computer starts (cron @reboot, in your crontab)%s\n",
+               running ? "; it is running now" : "; run pic remote to start it now");
+    } else {
+        printf("pic remote now starts whenever you log in (%s: %s)%s\n", ag.kind, ag.where,
+               running ? "; it is running now"
+               : ag.started ? ", and it is starting now"
+                            : "; it starts at your next login");
+    }
+    printf("Its messages go to %s. pic remote uninstall undoes this.\n", log);
+    return 0;
+}
+
+static int rmt_uninstall(void) {
+    const pic_platform *p = pic_platform_get();
+    pic_login_agent ag;
+    char err[512];
+    int rc;
+    memset(&ag, 0, sizeof ag);
+    if (!p->login_agent) {
+        puts("pic remote was not set to start at login");
+        return 0;
+    }
+    rc = p->login_agent(PIC_AGENT_REMOVE, &ag, err, sizeof err);
+    if (rc < 0) {
+        fprintf(stderr, "pic remote: %s\n", err);
+        return 1;
+    }
+    if (rc == 0) {
+        puts("pic remote was not set to start at login");
+    } else {
+        printf("pic remote no longer starts at login (%s: %s removed)\n", ag.kind, ag.where);
+    }
+    return 0;
+}
+
 int pic_remote_main(const pic_remote_options *o, int argc, char **argv) {
     if (argc == 0) {
-        return rmt_serve(o, 0);
+        return rmt_serve(o, RMT_TERMINAL);
     }
     if (argc == 1 && strcmp(argv[0], "--detached") == 0) { /* /rc's: the key on an inherited pipe */
-        return rmt_serve(o, 1);
+        return rmt_serve(o, RMT_DETACHED);
+    }
+    if (argc == 1 && strcmp(argv[0], "--login") == 0) { /* the login agent's */
+        return rmt_serve(o, RMT_LOGIN);
+    }
+    if (strcmp(argv[0], "install") == 0 && argc == 1) {
+        return rmt_install(o);
+    }
+    if (strcmp(argv[0], "uninstall") == 0 && argc == 1) {
+        return rmt_uninstall();
     }
     if (strcmp(argv[0], "status") == 0 && (argc == 1 || (argc == 2 && strcmp(argv[1], "--json") == 0))) {
         return rmt_status_cmd(argc == 2);
@@ -4024,6 +4166,6 @@ int pic_remote_main(const pic_remote_options *o, int argc, char **argv) {
     if (strcmp(argv[0], "reset") == 0 && argc == 1) {
         return rmt_reset();
     }
-    fputs("usage: pic remote [pair | devices | status | stop | unpair ID | reset]\n", stderr);
+    fputs("usage: pic remote [pair | devices | status | stop | install | uninstall | unpair ID | reset]\n", stderr);
     return 2;
 }

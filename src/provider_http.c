@@ -466,7 +466,7 @@ static size_t nadapters;
 
 int pic_provider_register(const pic_provider_adapter *a) {
     for (size_t i = 0; i < nadapters; i++) {
-        if (adapters[i]->api == a->api) {
+        if (strcmp(adapters[i]->name, a->name) == 0) {
             adapters[i] = a;
             return 0;
         }
@@ -476,15 +476,6 @@ int pic_provider_register(const pic_provider_adapter *a) {
     }
     adapters[nadapters++] = a;
     return 0;
-}
-
-const pic_provider_adapter *pic_provider_adapter_for(pic_api api) {
-    for (size_t i = 0; i < nadapters; i++) {
-        if (adapters[i]->api == api) {
-            return adapters[i];
-        }
-    }
-    return NULL;
 }
 
 const pic_provider_adapter *pic_provider_adapter_named(const char *name) {
@@ -553,13 +544,13 @@ long pic_cache_seconds(const pic_model *model) {
         return 300;
     }
     /* long: an hour (the scripted provider's too), unless the adapter says otherwise */
-    a = model ? pic_provider_adapter_for(model->api) : NULL;
+    a = model ? pic_provider_adapter_named(model->api) : NULL;
     return a && a->cache_long_seconds ? a->cache_long_seconds(model) : 3600;
 }
 
 int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *thinking, const char *url,
                            const char *workspace, char *err, size_t errcap) {
-    const pic_provider_adapter *a = pic_provider_adapter_for(model->api);
+    const pic_provider_adapter *a = pic_provider_adapter_named(model->api);
     p->cache_seconds = pic_cache_seconds(model);
     p->count = NULL;
     (void)snprintf(p->model, sizeof p->model, "%s/%s", model->provider, model->id);

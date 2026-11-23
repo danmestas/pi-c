@@ -26,17 +26,10 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "compact.h"
 #include "cred.h"
-#include "help.h"
-#include "hooks.h"
 #include "input.h"
-#include "models.h"
 #include "pic.h"
 #include "platform.h"
-#include "procs.h"
-#include "prompts.h"
-#include "skills.h"
 #include "sqlite3.h"
 #include "tui/editor.h"
 #include "tui/remote.h"
@@ -54,7 +47,17 @@
 #include "tui/view.h"
 #include "tui/viewport.h"
 #include "tui/width.h"
-#include "userdb.h"
+
+static void cl_proc_end(long long id, int exit_code, int sig);
+
+/* A prompt template or skill as get_commands lists it. */
+typedef struct {
+    char *name, *description, *hint;
+} tui_command;
+typedef struct {
+    tui_command *v;
+    size_t n;
+} tui_commands;
 
 #define BOLD "\x1b[1m"
 #define RESET "\x1b[0m"
@@ -117,7 +120,7 @@ typedef struct {
 /* A request child's row ends with it (pic ps). */
 static void run_ended(app_child *c, int status) {
     if (c->proc > 0) {
-        pic_proc_end(c->proc, WIFEXITED(status) ? WEXITSTATUS(status) : -1, WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+        cl_proc_end(c->proc, WIFEXITED(status) ? WEXITSTATUS(status) : -1, WIFSIGNALED(status) ? WTERMSIG(status) : 0);
         c->proc = 0;
     }
 }
@@ -218,8 +221,8 @@ typedef struct {
     app_child keychk; /* the background free check of keys: pic auth status --refresh */
     int keychk_on, keychk_more; /* running; an all-keys check wanted when it ends */
     long keychk_at, keychk_limit_ms; /* when it started; when to stop waiting for it */
-    pic_skills skl;  /* skills: /skill:name ARGS goes to the request as typed */
-    pic_prompts tpl; /* prompt templates: /name ARGS goes to the request as typed */
+    tui_commands skl; /* skills (names without "skill:"): /skill:name ARGS goes to the request as typed */
+    tui_commands tpl; /* prompt templates: /name ARGS goes to the request as typed */
     /* the slash menu */
     int menu_sel;
     char menu_dismissed[512];
@@ -283,7 +286,7 @@ typedef struct {
     pid_t rcp_pid;
     int rcp_want, rcp_crashes;
     long rcp_restart_at, rc_status_at;
-    char rc_state[64], rc_relay[256], rc_err[256];
+    char rc_state[64], rc_relay[256], rc_err[256], rc_agent[16];
     int rc_on, rc_devices, rc_attempts;
     long rc_retry_ms;
     char rc_origin[8][48], rc_oname[8][80]; /* remote:DEVICE to the phone's name, for "from NAME:" */
@@ -435,6 +438,285 @@ static long long jnum(app *a, const char *doc, const char *path) {
     return v;
 }
 
+/* ---- asking: components and core state, through the command surface ----- */
+
+/* The interface reaches components and the user's state only by asking
+ * commands (pic_tui_options.ask, Pi's RPC shapes with pic's own commands), so
+ * it stays a client: what it asks, any RPC client can ask. */
+static const app *cl_app;
+static sqlite3 *cl_db; /* JSON work on the answers */
+
+static void cl_quote_to(sqlite3_str *t, const char *s) {
+    sqlite3_str_appendchar(t, 1, '"');
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        if (*p == '"' || *p == '\\') {
+            sqlite3_str_appendchar(t, 1, '\\');
+            sqlite3_str_appendchar(t, 1, (char)*p);
+        } else if (*p < 0x20) {
+            sqlite3_str_appendf(t, "\\u%04x", *p);
+        } else {
+            sqlite3_str_appendchar(t, 1, (char)*p);
+        }
+    }
+    sqlite3_str_appendchar(t, 1, '"');
+}
+
+/* SQL over DOC (?1) and ARG (?2) giving one text value, malloc'd; NULL when none. */
+static char *cl_sql(const char *sql, const char *doc, const char *arg) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (!cl_db && sqlite3_open(":memory:", &cl_db) != SQLITE_OK) {
+        return NULL;
+    }
+    if (sqlite3_prepare_v2(cl_db, sql, -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, doc ? doc : "", -1, SQLITE_STATIC);
+        if (sqlite3_bind_parameter_count(q) > 1) {
+            sqlite3_bind_text(q, 2, arg ? arg : "", -1, SQLITE_STATIC);
+        }
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) != SQLITE_NULL) {
+            out = strdup((const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
+/* json_extract(DOC, PATH), malloc'd; NULL when absent or null. */
+static char *cl_get(const char *doc, const char *path) {
+    return cl_sql("SELECT CASE WHEN json_valid(?1) THEN json_extract(?1, ?2) END", doc, path);
+}
+
+/* Asks TYPE with MEMBERS (more JSON object members, or ""): the answer's
+ * data (malloc'd JSON; "null" when it has none), or NULL when it failed (the
+ * error in ERR when it is not NULL). */
+static char *cl_ask(const char *type, const char *members, char *err, size_t errcap) {
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *line, *res = NULL, *data = NULL, *ok;
+    sqlite3_str_appendall(t, "{\"type\":");
+    cl_quote_to(t, type);
+    if (members && *members) {
+        sqlite3_str_appendf(t, ",%s", members);
+    }
+    sqlite3_str_appendall(t, "}");
+    line = sqlite3_str_finish(t);
+    if (line && cl_app && cl_app->o->ask) {
+        res = cl_app->o->ask(cl_app->conversation, cl_app->model, line);
+    }
+    sqlite3_free(line);
+    ok = res ? cl_sql("SELECT json_extract(?1, '$.success')", res, NULL) : NULL;
+    if (ok && strcmp(ok, "1") == 0) {
+        data = cl_sql("SELECT coalesce(json_extract(?1, '$.data'), 'null')", res, NULL);
+        data = data ? data : strdup("null");
+    } else if (err && errcap) {
+        char *e = res ? cl_get(res, "$.error") : NULL;
+        (void)snprintf(err, errcap, "%s", e ? e : "pic could not answer");
+        free(e);
+    }
+    free(ok);
+    free(res);
+    return data;
+}
+
+/* MEMBERS for cl_ask: "\"KEY\":VALUE" with VALUE quoted (NULL: null), malloc'd. */
+static char *cl_member(const char *key, const char *value) {
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *r, *out;
+    cl_quote_to(t, key);
+    sqlite3_str_appendchar(t, 1, ':');
+    if (value) {
+        cl_quote_to(t, value);
+    } else {
+        sqlite3_str_appendall(t, "null");
+    }
+    r = sqlite3_str_finish(t);
+    out = r ? strdup(r) : NULL;
+    sqlite3_free(r);
+    return out;
+}
+
+/* Asks TYPE with up to three string fields (a NULL key ends them); the
+ * answer's data, as cl_ask. */
+static char *cl_ask3(const char *type, const char *k1, const char *v1, const char *k2, const char *v2, const char *k3,
+                     const char *v3) {
+    const char *k[3] = {k1, k2, k3}, *v[3] = {v1, v2, v3};
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *members, *data;
+    for (int i = 0; i < 3 && k[i]; i++) {
+        char *m = cl_member(k[i], v[i]);
+        sqlite3_str_appendf(t, "%s%s", i ? "," : "", m ? m : "");
+        free(m);
+    }
+    members = sqlite3_str_finish(t);
+    data = cl_ask(type, members ? members : "", NULL, 0);
+    sqlite3_free(members);
+    return data;
+}
+
+/* The answer's field at PATH, malloc'd; NULL when it failed or has none. */
+static char *cl_field(const char *type, const char *k1, const char *v1, const char *path) {
+    char *data = cl_ask3(type, k1, v1, NULL, NULL, NULL, NULL), *v = data ? cl_get(data, path) : NULL;
+    free(data);
+    return v;
+}
+
+/* A setting's value (malloc'd), or NULL when unset. */
+static char *cl_setting(const char *key) { return cl_field("get_setting", "key", key, "$.value"); }
+
+/* Saves KEY (VALUE NULL removes it). 0 or -1. */
+static int cl_setting_set(const char *key, const char *value) {
+    char *data = cl_ask3("set_setting", "key", key, "value", value, NULL, NULL);
+    free(data);
+    return data ? 0 : -1;
+}
+
+/* Sets PATH inside KEY's JSON object to the JSON value JSON. 0 or -1. */
+static int cl_setting_set_json(const char *key, const char *path, const char *json) {
+    char *data = cl_ask3("set_setting", "key", key, "path", path, "json", json);
+    free(data);
+    return data ? 0 : -1;
+}
+
+/* Whether PATH (a real path) is trusted: 1, 0, or -1 undecided. */
+static int cl_trust_get(const char *path) {
+    char *v = cl_field("get_trust", "path", path, "$.trusted");
+    int t = v ? atoi(v) : -1;
+    free(v);
+    return t;
+}
+
+static int cl_trust_set(const char *path, int trusted) {
+    char *data = cl_ask3("set_trust", "path", path, "trusted", trusted ? "1" : "0", NULL, NULL);
+    free(data);
+    return data ? 0 : -1;
+}
+
+/* Calls FN for each string of the array at PATH in the answer of TYPE (no fields), until it returns nonzero. */
+static int cl_each(const char *type, const char *path, int (*fn)(void *ctx, const char *s), void *ctx) {
+    char *data = cl_ask(type, "", NULL, 0);
+    sqlite3_stmt *q = NULL;
+    if (!data) {
+        return -1;
+    }
+    if (cl_db && sqlite3_prepare_v2(cl_db, "SELECT value FROM json_each(?1, ?2) WHERE type = 'text'", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, data, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW && !fn(ctx, (const char *)sqlite3_column_text(q, 0))) {
+        }
+    }
+    sqlite3_finalize(q);
+    free(data);
+    return 0;
+}
+
+/* Ctrl+P's scope, in cycling order. */
+static int cl_scoped_each(int (*fn)(void *ctx, const char *pattern), void *ctx) {
+    return cl_each("get_scoped_models", "$.patterns", fn, ctx);
+}
+
+/* Replaces the scope with PATTERNS (N 0 clears it). 0 or -1. */
+static int cl_scoped_set(const char *const *patterns, size_t n) {
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *members, *data;
+    sqlite3_str_appendall(t, "\"patterns\":[");
+    for (size_t i = 0; i < n; i++) {
+        sqlite3_str_appendall(t, i ? "," : "");
+        cl_quote_to(t, patterns[i]);
+    }
+    sqlite3_str_appendall(t, "]");
+    members = sqlite3_str_finish(t);
+    data = cl_ask("set_scoped_models", members ? members : "", NULL, 0);
+    sqlite3_free(members);
+    free(data);
+    return data ? 0 : -1;
+}
+
+/* Keeps a bug report; its id, or -1. */
+static long long cl_bug_add(const char *workspace, const char *conversation, const char *model, const char *description) {
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    const char *k[4] = {"workspace", "session", "model", "description"}, *v[4] = {workspace, conversation, model, description};
+    char *members, *data, *id;
+    long long r;
+    for (int i = 0; i < 4; i++) {
+        char *m = cl_member(k[i], v[i]);
+        sqlite3_str_appendf(t, "%s%s", i ? "," : "", m ? m : "");
+        free(m);
+    }
+    members = sqlite3_str_finish(t);
+    data = cl_ask("report_bug", members ? members : "", NULL, 0);
+    sqlite3_free(members);
+    id = data ? cl_get(data, "$.id") : NULL;
+    r = id ? strtoll(id, NULL, 10) : -1;
+    free(id);
+    free(data);
+    return r;
+}
+
+/* How many phones are paired for remote control. */
+static int cl_remote_phones(void) {
+    char *v = cl_field("get_remote_phones", NULL, NULL, "$.count");
+    int n = v ? atoi(v) : 0;
+    free(v);
+    return n;
+}
+
+/* Whether hooks are configured for the workspace. */
+static int cl_hooks_configured(void) {
+    char *v = cl_field("get_hooks", NULL, NULL, "$.configured");
+    int on = v && strcmp(v, "1") == 0;
+    free(v);
+    return on;
+}
+
+/* A process this interface started, recorded for pic ps under its
+ * conversation: its id for cl_proc_end, or -1. */
+static long long cl_proc_start(const char *kind, const char *command, long pid) {
+    char members[512], *k = cl_member("kind", kind), *c = cl_member("command", command), *data, *id;
+    long long r;
+    (void)snprintf(members, sizeof members, "%s,%s,\"pid\":%ld,\"pgid\":%ld", k ? k : "\"kind\":\"\"",
+                   c ? c : "\"command\":\"\"", pid, pid);
+    free(k);
+    free(c);
+    data = cl_ask("proc_start", members, NULL, 0);
+    id = data ? cl_get(data, "$.id") : NULL;
+    r = id ? strtoll(id, NULL, 10) : -1;
+    free(id);
+    free(data);
+    return r;
+}
+
+static void cl_proc_end(long long id, int exit_code, int sig) {
+    char members[96], *data;
+    (void)snprintf(members, sizeof members, "\"id\":%lld,\"exitCode\":%d,\"signal\":%d", id, exit_code, sig);
+    data = cl_ask("proc_end", members, NULL, 0);
+    free(data);
+}
+
+/* Whether compaction is automatic for MODEL (Pi's compaction.enabled, as the context policy reads it). */
+static int cl_compaction_enabled(const char *model) {
+    char *v = cl_field("get_compaction_settings", "model", model, "$.compaction.enabled");
+    int on = !v || strcmp(v, "1") == 0;
+    free(v);
+    return on;
+}
+
+/* Pi's branchSummary.skipPrompt. */
+static int cl_branch_skip_prompt(void) {
+    char *v = cl_field("get_compaction_settings", NULL, NULL, "$.branchSummary.skipPrompt");
+    int on = v && strcmp(v, "1") == 0;
+    free(v);
+    return on;
+}
+
+/* The manual's topic NAME as its file holds it (malloc'd), or NULL when there is no such topic. */
+static char *cl_help_text(const char *name) { return cl_field("get_help", "topic", name, "$.text"); }
+
+/* The manual's topic names joined by SEP (malloc'd), or NULL. */
+static char *cl_help_topics(const char *sep) {
+    char *data = cl_ask("get_help", "", NULL, 0), *v = data ? cl_sql("SELECT group_concat(value, ?2) FROM json_each(?1, '$.topics')", data, sep) : NULL;
+    free(data);
+    return v;
+}
+
 /* ---- committing output ------------------------------------------------ */
 
 static void commit_lines(app *a, tui_lines *l) {
@@ -575,7 +857,7 @@ static int commit_head_line(app *a) {
 /* Whether thinking is hidden, read from the saved setting (the settings
  * menu, Ctrl+T and other pics may change it at any time). */
 static int thinking_hidden(app *a) {
-    char *hide = pic_setting("hideThinking");
+    char *hide = cl_setting("hideThinking");
     a->hide_thinking = hide && strcmp(hide, "true") == 0;
     free(hide);
     return a->hide_thinking;
@@ -686,10 +968,10 @@ static void refresh_level(app *a) {
         return;
     }
     (void)snprintf(key, sizeof key, "thinkingLevel:%s", a->model);
-    saved = pic_setting(key);
+    saved = cl_setting(key);
     if (pic_thinking_index(saved) < 0) {
         free(saved);
-        saved = pic_setting("defaultThinkingLevel");
+        saved = cl_setting("defaultThinkingLevel");
     }
     (void)snprintf(a->level, sizeof a->level, "%s", clamp_level(a, pic_thinking_index(saved) >= 0 ? saved : "medium"));
     free(saved);
@@ -728,7 +1010,7 @@ static void overlay_key(app *a, const tui_key *k);
 static void ov_free(app *a);
 static void submit(app *a, char *msg);
 static void restore_texts(app *a, char *const *texts, int n);
-static const pic_prompt *template_for(const app *a, const char *line);
+static const tui_command *template_for(const app *a, const char *line);
 static int skill_for(const app *a, const char *line);
 static void pump_refresh(app *a);
 static void pump_keychk(app *a);
@@ -1133,13 +1415,11 @@ static int run_sync(app *a, const char *const *args, char **out) {
 /* SessionEnd for the conversations this interface's children began, when
  * hooks are configured: on leaving them (/new, /resume) and on exit. */
 static void hook_end(app *a, const char *reason) {
-    pic_hooks *h = pic_hooks_load(a->o->workspace, NULL, NULL);
-    if (h) {
+    if (cl_hooks_configured()) {
         const char *args[] = {"hooks", "end", reason, NULL};
         char *out = NULL;
         (void)run_sync(a, args, &out);
         free(out);
-        pic_hooks_free(h);
     }
 }
 
@@ -1521,8 +1801,7 @@ static void compact_start(app *a, const char *focus) {
 /* The bookkeeping of a request child just started (a->run). */
 static void request_started(app *a, const char *what) {
     child_pid = a->run.pid;
-    pic_proc_scope(a->o->workspace, a->conversation);
-    a->run.proc = pic_proc_start("tui-request", what, (long)a->run.pid, (long)a->run.pid);
+    a->run.proc = cl_proc_start("tui-request", what, (long)a->run.pid);
     a->working = 1;
     a->turn_t0 = now_ms();
     a->done_kind = 0;
@@ -2910,7 +3189,7 @@ static void filter_models(app *a) {
 
 /* rememberModel (default true): a model chosen here is the one new conversations start on. */
 static int remember_model(void) {
-    char *v = pic_setting("rememberModel");
+    char *v = cl_setting("rememberModel");
     int on = !(v && strcmp(v, "false") == 0);
     free(v);
     return on;
@@ -3212,7 +3491,7 @@ static void warn_flush(app *a) {
 
 /* The theme setting in effect: --theme for this run, else the saved one; malloc'd, NULL when unset. */
 static char *theme_setting(const app *a) {
-    return a->theme_cli[0] ? strdup(a->theme_cli) : pic_setting("theme");
+    return a->theme_cli[0] ? strdup(a->theme_cli) : cl_setting("theme");
 }
 
 /* Makes the theme a setting names (see tui_theme_setting_name) the current one. A name nobody defines falls
@@ -3237,7 +3516,7 @@ static void theme_use(app *a, const char *setting) {
 static void themes_load(app *a) {
     char real[PATH_MAX], *w = NULL, *set;
     tui_themeset_free(&a->themes);
-    if (tui_themeset_load(&a->themes, home_dir(), a->o->workspace, pic_trust_get(trust_path(a, real)) == 1, &w) != 0) {
+    if (tui_themeset_load(&a->themes, home_dir(), a->o->workspace, cl_trust_get(trust_path(a, real)) == 1, &w) != 0) {
         warn_add(a, "could not read the themes\n");
     }
     warn_add(a, w);
@@ -3323,7 +3602,7 @@ static void replies_apply(app *a) {
 /* A request ended and pic waits for the user: tell the terminal (tui_term_done_signal), unless the
  * notifyWhenDone setting is false. */
 static void done_signal(app *a) {
-    char *set = pic_setting("notifyWhenDone"), out[160];
+    char *set = cl_setting("notifyWhenDone"), out[160];
     int off = set && strcmp(set, "false") == 0;
     size_t n;
     free(set);
@@ -3458,7 +3737,7 @@ static const struct {
 /* A fullscreen setting's value as Pi reads it (settings-manager.ts): an
  * unknown or missing value is the default. malloc'd. */
 static char *fs_setting(const char *key) {
-    char *v = pic_setting(key), buf[16];
+    char *v = cl_setting(key), buf[16];
     for (size_t i = 0; i < sizeof fs_settings / sizeof fs_settings[0]; i++) {
         if (strcmp(fs_settings[i].key, key) != 0) {
             continue;
@@ -3521,7 +3800,7 @@ static void fs_cycle(app *a, const char *key) {
             j++;
         }
         free(cur);
-        (void)pic_setting_set(key, fs_settings[i].values[(j + 1) % n]);
+        (void)cl_setting_set(key, fs_settings[i].values[(j + 1) % n]);
         if (strcmp(key, "mouse") == 0) {
             mouse_apply(a);
         }
@@ -3542,11 +3821,11 @@ static void settings_open(app *a, int sel) {
             "Kept in ~/.pic/pic.sqlite; a new request picks them up.");
     (void)snprintf(label, sizeof label, "%-26s %s", "Default model", a->default_model);
     ov_add(a, label, "defaultModel", 0);
-    v = pic_setting("defaultThinkingLevel");
+    v = cl_setting("defaultThinkingLevel");
     (void)snprintf(label, sizeof label, "%-26s %s", "Default thinking level", pic_thinking_index(v) >= 0 ? v : "medium");
     free(v);
     ov_add(a, label, "defaultThinkingLevel", 0);
-    v = pic_setting("piSessionFiles");
+    v = cl_setting("piSessionFiles");
     (void)snprintf(label, sizeof label, "%-26s %s", "Pi session files", v && strcmp(v, "1") == 0 ? "true" : "false");
     free(v);
     ov_add(a, label, "piSessionFiles", 0);
@@ -3559,12 +3838,10 @@ static void settings_open(app *a, int sel) {
         ov_add(a, label, fs_settings[i].key, 0);
     }
     {
-        pic_compaction_settings cs;
-        pic_compaction_settings_get(a->model, &cs);
-        (void)snprintf(label, sizeof label, "%-26s %s", "Auto-compact", cs.enabled ? "true" : "false");
+        (void)snprintf(label, sizeof label, "%-26s %s", "Auto-compact", cl_compaction_enabled(a->model) ? "true" : "false");
         ov_add(a, label, "autocompact", 0);
     }
-    (void)pic_scoped_each(count_pattern, &scoped);
+    (void)cl_scoped_each(count_pattern, &scoped);
     if (scoped) {
         (void)snprintf(label, sizeof label, "%-26s %d patterns", "Scoped models (Ctrl+P)", scoped);
     } else {
@@ -3613,7 +3890,7 @@ static void scoped_open(app *a) {
     load_models(a);
     ov_open(a, OV_SCOPED, "Scoped models for Ctrl+P  (type to filter \xc2\xb7 enter: toggle \xc2\xb7 ctrl+s: save \xc2\xb7 esc)",
             "With none chosen, Ctrl+P cycles every model that has a key.");
-    (void)pic_scoped_each(add_pattern, &pl);
+    (void)cl_scoped_each(add_pattern, &pl);
     for (int i = 0; i < a->nmodels; i++) {
         const char *m = a->mp_models[i], *slash = strchr(m, '/');
         char label[320], provider[64];
@@ -3638,7 +3915,7 @@ static void scoped_save(app *a) {
         }
     }
     /* Everything or nothing chosen is no scope at all. */
-    if (list && pic_scoped_set(list, n == (size_t)a->ov_n ? 0 : n) == 0) {
+    if (list && cl_scoped_set(list, n == (size_t)a->ov_n ? 0 : n) == 0) {
         if (n == 0 || n == (size_t)a->ov_n) {
             notice(a, DIM, "no scope: Ctrl+P cycles every model with a key");
         } else {
@@ -4025,7 +4302,6 @@ static void rewind_go(app *a, const char *id, int force) {
  * (unless branchSummary.skipPrompt), then continues from there. */
 static void tree_enter(app *a) {
     char *id = strdup(a->ov_id[a->ov_order[a->ov_sel]]), *space;
-    pic_branch_settings bs;
     ov_free(a);
     if (!id) {
         return;
@@ -4042,8 +4318,7 @@ static void tree_enter(app *a) {
         notice(a, DIM, "already on %s", a->branch_sess);
         return;
     }
-    pic_branch_settings_get(&bs);
-    if (bs.skip_prompt) {
+    if (cl_branch_skip_prompt()) {
         tree_go(a, 0, NULL);
     } else {
         summary_open(a);
@@ -4052,7 +4327,7 @@ static void tree_enter(app *a) {
 
 static void trust_open(app *a) {
     char real[PATH_MAX], hint[PATH_MAX + 64];
-    int saved = pic_trust_get(trust_path(a, real));
+    int saved = cl_trust_get(trust_path(a, real));
     (void)snprintf(hint, sizeof hint, "%s \xe2\x80\x94 saved decision: %s", real, saved < 0 ? "none" : saved ? "trusted" : "untrusted");
     ov_open(a, OV_TRUST, "Workspace trust  (up/down \xc2\xb7 enter: save \xc2\xb7 esc)", hint);
     ov_add(a, "Trust this workspace", "yes", saved == 1);
@@ -4063,7 +4338,7 @@ static void trust_open(app *a) {
 
 static void trust_save(app *a, int trusted) {
     char real[PATH_MAX];
-    if (pic_trust_set(trust_path(a, real), trusted) == 0) {
+    if (cl_trust_set(trust_path(a, real), trusted) == 0) {
         notice(a, DIM, "saved trust decision: %s (%s)", trusted ? "trusted" : "untrusted", real);
     } else {
         notice(a, RED, "could not save the trust decision");
@@ -4287,6 +4562,12 @@ static void rc_render(app *a) {
             (void)snprintf(line, sizeof line, "\xe2\x97\x8c Remote control is on, %s\xe2\x80\xa6\n", a->rc_state[0] ? a->rc_state : "starting");
         }
         rc_page_add(&page, &len, line);
+        if (a->rc_agent[0]) {
+            (void)snprintf(line, sizeof line, "It starts when you log in (%s).\n", a->rc_agent);
+            rc_page_add(&page, &len, line);
+        } else {
+            rc_page_add(&page, &len, "It does not start when you log in; pic remote install in a shell sets that up.\n");
+        }
         if (a->rc_link[0]) {
             rc_page_add(&page, &len, a->conversation[0] ? "Open this conversation on your phone: scan the code with its camera, or open the link.\n"
                                                   : "Open pic on your phone: scan the code with its camera, or open the link.\n");
@@ -4598,6 +4879,9 @@ static void rc_status_load(app *a) {
     v = jget(a, out, "$.error");
     (void)snprintf(a->rc_err, sizeof a->rc_err, "%s", v ? v : "");
     free(v);
+    v = jget(a, out, "$.loginAgent");
+    (void)snprintf(a->rc_agent, sizeof a->rc_agent, "%s", v ? v : "");
+    free(v);
     free(out);
 }
 
@@ -4692,7 +4976,7 @@ static void rcp_tick(app *a) {
         rc_render(a);
     } else if (a->ov != OV_REMOTE && now - a->rc_status_at > 10000) { /* the footer's "remote on" */
         a->rc_status_at = now;
-        if (a->rc_on || a->rcp_want || pic_remote_phones() > 0) {
+        if (a->rc_on || a->rcp_want || cl_remote_phones() > 0) {
             rc_status_load(a);
         } else {
             a->rc_on = 0;
@@ -4961,22 +5245,20 @@ static void ov_enter(app *a) {
             open_models(a, NULL);
             return;
         } else if (strcmp(id, "defaultThinkingLevel") == 0) {
-            char *v = pic_setting("defaultThinkingLevel");
+            char *v = cl_setting("defaultThinkingLevel");
             int at = pic_thinking_index(v) >= 0 ? pic_thinking_index(v) : pic_thinking_index("medium");
             free(v);
-            (void)pic_setting_set("defaultThinkingLevel", pic_thinking_names[(at + 1) % PIC_THINKING_LEVELS]);
+            (void)cl_setting_set("defaultThinkingLevel", pic_thinking_names[(at + 1) % PIC_THINKING_LEVELS]);
         } else if (strcmp(id, "piSessionFiles") == 0) {
-            char *v = pic_setting("piSessionFiles");
-            (void)pic_setting_set("piSessionFiles", v && strcmp(v, "1") == 0 ? "0" : "1");
+            char *v = cl_setting("piSessionFiles");
+            (void)cl_setting_set("piSessionFiles", v && strcmp(v, "1") == 0 ? "0" : "1");
             free(v);
         } else if (strcmp(id, "hideThinking") == 0) {
             a->hide_thinking = !a->hide_thinking;
-            (void)pic_setting_set("hideThinking", a->hide_thinking ? "true" : "false");
+            (void)cl_setting_set("hideThinking", a->hide_thinking ? "true" : "false");
             redraw_transcript(a);
         } else if (strcmp(id, "autocompact") == 0) { /* Pi's compaction.enabled */
-            pic_compaction_settings cs;
-            pic_compaction_settings_get(a->model, &cs);
-            (void)pic_setting_set_json("compaction", "$.enabled", cs.enabled ? "false" : "true");
+            (void)cl_setting_set_json("compaction", "$.enabled", cl_compaction_enabled(a->model) ? "false" : "true");
         } else if (strcmp(id, "scopedModels") == 0) {
             scoped_open(a);
             return;
@@ -4998,7 +5280,7 @@ static void ov_enter(app *a) {
         break;
     case OV_THEME:
         a->theme_cli[0] = '\0';
-        (void)pic_setting_set("theme", id);
+        (void)cl_setting_set("theme", id);
         theme_use(a, id);
         ov_free(a);
         notice(a, DIM, "theme: %s", id);
@@ -5248,7 +5530,7 @@ static void cycle_model(app *a, int dir) {
     patterns pl = {NULL, 0};
     int *list = NULL, n = 0, at = -1;
     load_models_in(a, 0, 0); /* one stable order: ranked, the current model would always come first (Pi's _cycleAvailableModel) */
-    (void)pic_scoped_each(add_pattern, &pl);
+    (void)cl_scoped_each(add_pattern, &pl);
     list = malloc(((size_t)a->nmodels + 1) * sizeof *list);
     for (int i = 0; list && pl.n == 0 && i < a->nmodels; i++) {
         list[n++] = i;
@@ -5334,7 +5616,7 @@ static int is_builtin(const char *name, size_t len) {
 }
 
 /* The template LINE ("/name ARGS") calls, unless a built-in command has the name. */
-static const pic_prompt *template_for(const app *a, const char *line) {
+static const tui_command *template_for(const app *a, const char *line) {
     size_t len;
     if (line[0] != '/') {
         return NULL;
@@ -5366,33 +5648,115 @@ static int skill_for(const app *a, const char *line) {
     return 0;
 }
 
-/* (Re)reads the templates and skills: the user's, and the workspace's when it is trusted. */
+static void commands_free(tui_commands *c) {
+    for (size_t i = 0; i < c->n; i++) {
+        free(c->v[i].name);
+        free(c->v[i].description);
+        free(c->v[i].hint);
+    }
+    free(c->v);
+    c->v = NULL;
+    c->n = 0;
+}
+
+static void commands_add(tui_commands *c, const char *name, const char *description, const char *hint) {
+    tui_command *v = realloc(c->v, (c->n + 1) * sizeof *v);
+    if (!v) {
+        return;
+    }
+    c->v = v;
+    v[c->n].name = strdup(name);
+    v[c->n].description = strdup(description ? description : "");
+    v[c->n].hint = strdup(hint ? hint : "");
+    c->n++;
+}
+
+/* (Re)reads the templates and skills (get_commands): the user's, and the
+ * workspace's when it is trusted. */
 static void load_templates(app *a) {
-    char real[PATH_MAX];
-    pic_skills_free(&a->skl);
-    if (pic_skills_load(&a->skl, a->o->workspace, pic_trust_get(trust_path(a, real)) == 1, NULL) != 0) {
-        notice(a, RED, "could not read the skills");
-    } else {
-        pic_model m;
-        char err[PIC_ERR_CAP], *warning = NULL, *listing;
-        long window = a->o->context_window >= 0 ? a->o->context_window
-                      : pic_model_resolve(a->model, &m, err, sizeof err) == 0 ? m.context_window : a->window;
-        listing = pic_skills_prompt(&a->skl, window, &warning); /* what the budget cuts, shown once per load */
-        if (warning) { /* queued: at startup the width is not known yet; warn_flush shows it */
-            char *line = malloc(strlen(warning) + 8);
-            if (line) {
-                (void)snprintf(line, strlen(warning) + 8, "pic: %s\n", warning);
-                warn_add(a, line);
-                free(line);
-            }
+    pic_model m;
+    char err[PIC_ERR_CAP], members[64], *data, *warning;
+    long window = a->o->context_window >= 0 ? a->o->context_window
+                  : pic_model_resolve(a->model, &m, err, sizeof err) == 0 ? m.context_window : a->window;
+    commands_free(&a->skl);
+    commands_free(&a->tpl);
+    (void)snprintf(members, sizeof members, "\"contextWindow\":%ld", window);
+    if (!(data = cl_ask("get_commands", members, NULL, 0))) {
+        notice(a, RED, "could not read the skills and prompt templates");
+        return;
+    }
+    for (int i = 0;; i++) {
+        char key[64], *name, *source, *description, *hint;
+        (void)snprintf(key, sizeof key, "$.commands[%d].name", i);
+        if (!(name = cl_get(data, key))) {
+            break;
         }
-        free(listing);
+        (void)snprintf(key, sizeof key, "$.commands[%d].source", i);
+        source = cl_get(data, key);
+        (void)snprintf(key, sizeof key, "$.commands[%d].description", i);
+        description = cl_get(data, key);
+        (void)snprintf(key, sizeof key, "$.commands[%d].argumentHint", i);
+        hint = cl_get(data, key);
+        if (source && strcmp(source, "skill") == 0) {
+            commands_add(&a->skl, strncmp(name, "skill:", 6) == 0 ? name + 6 : name, description, NULL);
+        } else {
+            commands_add(&a->tpl, name, description, hint);
+        }
+        free(name);
+        free(source);
+        free(description);
+        free(hint);
+    }
+    if ((warning = cl_get(data, "$.skillsWarning"))) { /* queued: at startup the width is not known yet; warn_flush shows it */
+        char *line = malloc(strlen(warning) + 8);
+        if (line) {
+            (void)snprintf(line, strlen(warning) + 8, "pic: %s\n", warning);
+            warn_add(a, line);
+            free(line);
+        }
         free(warning);
     }
-    pic_prompts_free(&a->tpl);
-    if (pic_prompts_load(&a->tpl, a->o->workspace, pic_trust_get(trust_path(a, real)) == 1) != 0) {
-        notice(a, RED, "could not read the prompt templates");
+    free(data);
+}
+
+/* @file completion's listing: pic's list_files, which leaves out what the ignore files say. */
+static size_t at_list(void *ctx, const char *base, atfile_found **out) {
+    char members[4600], *dir = cl_member("dir", base), *data;
+    sqlite3_stmt *q = NULL;
+    size_t n = 0, cap = 0;
+    (void)ctx;
+    *out = NULL;
+    (void)snprintf(members, sizeof members, "%s,\"maxEntries\":%d,\"maxDepth\":%d", dir ? dir : "\"dir\":\".\"",
+                   ATFILE_MAX_ENTRIES, ATFILE_MAX_DEPTH);
+    free(dir);
+    if (!(data = cl_ask("list_files", members, NULL, 0))) {
+        return 0;
     }
+    if (sqlite3_prepare_v2(cl_db,
+                           "SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')"
+                           " FROM json_each(?1, '$.entries')",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, data, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            if (n == cap) {
+                atfile_found *v = realloc(*out, (cap ? cap * 2 : 256) * sizeof *v);
+                if (!v) {
+                    break;
+                }
+                *out = v;
+                cap = cap ? cap * 2 : 256;
+            }
+            (*out)[n].path = strdup((const char *)sqlite3_column_text(q, 0));
+            (*out)[n].is_dir = sqlite3_column_int(q, 1);
+            (*out)[n].depth = sqlite3_column_int(q, 2);
+            if ((*out)[n].path) {
+                n++;
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    free(data);
+    return n;
 }
 
 /* The @file menu (Pi: files and folders under the workspace for "@" + a
@@ -5409,7 +5773,8 @@ static size_t at_items_for(app *a, char labels[][256], char values[][256], size_
     }
     (void)snprintf(key, sizeof key, "%d%s", quoted, query);
     if (!a->at_valid || strcmp(key, a->at_key) != 0) {
-        a->at_n = atfile_candidates(a->o->workspace, query, quoted, a->at_items, sizeof a->at_items / sizeof *a->at_items);
+        a->at_n = atfile_candidates(a->o->workspace, query, quoted, a->at_items, sizeof a->at_items / sizeof *a->at_items,
+                                    at_list, NULL);
         (void)snprintf(a->at_key, sizeof a->at_key, "%s", key);
         a->at_valid = 1;
     }
@@ -5492,7 +5857,7 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
             } else if (ord[i] >= NCOMMANDS + a->tpl.n) {
                 name = names[ord[i]], hint = "", what = a->skl.v[ord[i] - NCOMMANDS - a->tpl.n].description;
             } else if (*names[ord[i]]) {
-                const pic_prompt *tp = &a->tpl.v[ord[i] - NCOMMANDS];
+                const tui_command *tp = &a->tpl.v[ord[i] - NCOMMANDS];
                 name = tp->name, hint = tp->hint, what = tp->description;
             } else {
                 continue;
@@ -5762,7 +6127,7 @@ static void login_picker(app *a) {
     (void)snprintf(current, sizeof current, "%.*s", (int)strcspn(a->model, "/"), a->model);
     ov_open(a, OV_LOGIN_PROVIDER, "Log in  (type to filter \xc2\xb7 up/down \xc2\xb7 enter: choose \xc2\xb7 esc)",
             "Choose a provider; each shows what it uses now.");
-    (void)pic_providers_each(login_pick_row, a);
+    (void)cl_each("get_providers", "$.providers", login_pick_row, a);
     ov_refilter(a);
     for (size_t i = 0; i < a->ov_m; i++) {
         if (strcmp(a->ov_id[a->ov_order[i]], current) == 0) {
@@ -5967,7 +6332,7 @@ static void pump_keychk(app *a) {
 /* All of the picker's rows, from what pic knows now. */
 static void key_fill(app *a) {
     key_rows r = {a, key_wall_ms()};
-    (void)pic_providers_each(key_pick_provider, &r);
+    (void)cl_each("get_providers", "$.providers", key_pick_provider, &r);
 }
 
 /* The rows again, as an answer arrived: the filter and the selected key stay. */
@@ -6780,18 +7145,14 @@ static void in_workspace(const app *a, const char *p, char *out, size_t cap) {
 /* /help TOPIC: the manual's topic as markdown between two rules, as
  * /changelog shows its text; keys adds the bindings in effect. */
 static void help_topic(app *a, const char *name) {
-    char *md = pic_help_text(name);
+    char *md = cl_help_text(name);
     tui_lines l = {NULL, 0, 0};
     tui_md_opts o;
     size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
     if (!md) {
-        app_text t = {NULL, 0, 0};
-        for (size_t i = 0; i < pic_help_count(); i++) {
-            (void)text_add(&t, i ? ", " : "", i ? 2 : 0);
-            (void)text_add(&t, pic_help_name(i), strlen(pic_help_name(i)));
-        }
-        notice(a, RED, "no help topic %s; the topics: %s", name, t.buf ? t.buf : "");
-        free(t.buf);
+        char *topics = cl_help_topics(", ");
+        notice(a, RED, "no help topic %s; the topics: %s", name, topics ? topics : "");
+        free(topics);
         return;
     }
     (void)tui_lines_add(&l, "", 0);
@@ -6839,9 +7200,13 @@ static void app_command(app *a, char *line) {
                 (void)text_add(&t, row, strlen(row));
             }
             (void)text_add(&t, "/help TOPIC shows a topic of the manual:", 40);
-            for (size_t i = 0; i < pic_help_count(); i++) {
-                (void)text_add(&t, " ", 1);
-                (void)text_add(&t, pic_help_name(i), strlen(pic_help_name(i)));
+            {
+                char *topics = cl_help_topics(" ");
+                if (topics) {
+                    (void)text_add(&t, " ", 1);
+                    (void)text_add(&t, topics, strlen(topics));
+                }
+                free(topics);
             }
             notice(a, DIM, "%s", t.buf ? t.buf : "");
             free(t.buf);
@@ -6908,7 +7273,8 @@ static void app_command(app *a, char *line) {
             }
         }
     } else if (strcmp(line, "/reload") == 0) {
-        char *ins = pic_project_instructions(a->o->workspace), *def = pic_setting("defaultModel"), *hide = pic_setting("hideThinking");
+        char *ins = cl_field("get_context_files", NULL, NULL, "$.files[0]"), *def = cl_setting("defaultModel"),
+             *hide = cl_setting("hideThinking");
         if (def && *def) {
             (void)snprintf(a->default_model, sizeof a->default_model, "%s", def);
         }
@@ -6955,8 +7321,12 @@ static void app_command(app *a, char *line) {
         tui_md_opts o;
         size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
         const char *top;
-        for (size_t i = 0; pic_changelog[i]; i++) {
-            (void)text_add(&all, pic_changelog[i], strlen(pic_changelog[i]));
+        {
+            char *text = cl_field("get_changelog", NULL, NULL, "$.text");
+            if (text) {
+                (void)text_add(&all, text, strlen(text));
+            }
+            free(text);
         }
         top = all.buf ? strstr(all.buf, "## ") : NULL;
         for (const char *end = top ? all.buf + all.len : NULL; top && end > top;) {
@@ -6983,7 +7353,7 @@ static void app_command(app *a, char *line) {
         free(all.buf);
     } else if (strcmp(line, "/bug") == 0) {
         char real[PATH_MAX];
-        long long id = *arg ? pic_bug_add(trust_path(a, real), a->conversation, a->model, arg) : -1;
+        long long id = *arg ? cl_bug_add(trust_path(a, real), a->conversation, a->model, arg) : -1;
         if (!*arg) {
             notice(a, RED, "/bug needs a description");
         } else if (id < 0) {
@@ -7798,7 +8168,7 @@ static void on_key(app *a, tui_key *k) {
         } else { /* Esc Esc on an empty editor: /rewind (Claude Code's), or Pi's doubleEscapeAction */
             long now = now_ms();
             if (a->esc_at && now - a->esc_at < 500) {
-                char *v = pic_setting("doubleEscapeAction"), cmd[16];
+                char *v = cl_setting("doubleEscapeAction"), cmd[16];
                 a->esc_at = 0;
                 (void)snprintf(cmd, sizeof cmd, "/%s",
                                v && (strcmp(v, "tree") == 0 || strcmp(v, "fork") == 0 || strcmp(v, "none") == 0) ? v : "rewind");
@@ -7847,7 +8217,7 @@ static void on_key(app *a, tui_key *k) {
         return;
     case TUI_KEY_CTRL_T: /* Pi's toggle for thinking blocks, saved as hideThinking */
         a->hide_thinking = !thinking_hidden(a);
-        (void)pic_setting_set("hideThinking", a->hide_thinking ? "true" : "false");
+        (void)cl_setting_set("hideThinking", a->hide_thinking ? "true" : "false");
         redraw_transcript(a);
         notice(a, DIM, "thinking blocks: %s", a->hide_thinking ? "hidden" : "visible");
         return;
@@ -7860,7 +8230,7 @@ static void on_key(app *a, tui_key *k) {
         return;
     case TUI_KEY_CTRL_S: /* Pi's app.thinking.save */
         ensure_level(a);
-        if (a->nlvl > 1 && pic_setting_set("defaultThinkingLevel", a->level) == 0) {
+        if (a->nlvl > 1 && cl_setting_set("defaultThinkingLevel", a->level) == 0) {
             notice(a, DIM, "saved thinking level: %s", a->level);
         }
         return;
@@ -7980,7 +8350,7 @@ static void add_section(app *a, const char *name, char **items, size_t n, int so
 static void startup_header(app *a) {
     char hints[512], real[PATH_MAX], **items;
     tui_lines l = {NULL, 0, 0};
-    char *ctx = pic_project_instructions(a->o->workspace);
+    char *ctx = cl_ask("get_context_files", "", NULL, 0);
     size_t n = 0, cap;
     notice(a, BOLD, "pic %s", a->model);
     if (a->o->model_note) {
@@ -8002,25 +8372,25 @@ static void startup_header(app *a) {
     if (!realpath(a->o->workspace, real)) {
         (void)snprintf(real, sizeof real, "%s", a->o->workspace);
     }
-    cap = 16 + a->skl.n + a->tpl.n;
-    for (const char *at = ctx; at && (at = strstr(at, "<project_instructions path=\"")); at++) {
-        cap++;
+    {
+        char *count = ctx ? cl_sql("SELECT json_array_length(?1, '$.files')", ctx, NULL) : NULL;
+        cap = 16 + a->skl.n + a->tpl.n + (count ? (size_t)atoi(count) : 0);
+        free(count);
     }
     items = calloc(cap, sizeof *items);
     if (!items) {
         free(ctx);
         return;
     }
-    for (const char *at = ctx; at && (at = strstr(at, "<project_instructions path=\"")) && n < cap;) {
-        const char *from = at + strlen("<project_instructions path=\""), *end = strchr(from, '"');
-        char path[PATH_MAX], shown[PATH_MAX];
-        at = from;
-        if (!end || (size_t)(end - from) >= sizeof path) {
+    for (int i = 0; ctx && n < cap; i++) {
+        char key[32], *path, shown[PATH_MAX];
+        (void)snprintf(key, sizeof key, "$.files[%d]", i);
+        if (!(path = cl_get(ctx, key))) {
             break;
         }
-        (void)snprintf(path, sizeof path, "%.*s", (int)(end - from), from);
         short_path(real, path, shown, sizeof shown);
         items[n++] = strdup(shown);
+        free(path);
     }
     add_section(a, "Context", items, n, 0);
     for (size_t i = 0; i < n; i++) {
@@ -8052,18 +8422,17 @@ int pic_tui_main(const pic_tui_options *o) {
     int rc = 0;
     memset(&a, 0, sizeof a);
     a.o = o;
+    cl_app = &a;
     a.press_x = a.press_y = -1;
     pic_cred_offer_register(NULL); /* the interface makes the offer in its own panel */
     (void)snprintf(hook_owner, sizeof hook_owner, "tui-%ld-%lld", (long)getpid(), (long long)pic_platform_get()->wall_ns());
     { /* what stop_check runs, when there are hooks to end conversations for */
-        pic_hooks *h = pic_hooks_load(o->workspace, NULL, NULL);
-        if (h) {
+        if (cl_hooks_configured()) {
             const char *argv[] = {o->self, "--db", o->db, "--workspace", o->workspace, "hooks", "end", "other", NULL};
             char owner[96];
             (void)snprintf(owner, sizeof owner, "PIC_HOOK_OWNER=%s", hook_owner);
             (void)pic_host_exec_prepare(&stop_exec, argv, owner);
         }
-        pic_hooks_free(h);
     }
     a.run.out = a.run.err = -1;
     (void)snprintf(a.model, sizeof a.model, "%s", o->model);
@@ -8077,7 +8446,7 @@ int pic_tui_main(const pic_tui_options *o) {
     a.refresh.out = a.refresh.err = -1;
     a.keychk.out = a.keychk.err = -1;
     {
-        char *hide = pic_setting("hideThinking");
+        char *hide = cl_setting("hideThinking");
         a.hide_thinking = hide && strcmp(hide, "true") == 0;
         free(hide);
     }
@@ -8374,8 +8743,8 @@ done:
     qfree(a.steer_q, &a.nsteer);
     qfree(a.follow_q, &a.nfollow);
     qfree(a.sent_q, &a.nsent);
-    pic_prompts_free(&a.tpl);
-    pic_skills_free(&a.skl);
+    commands_free(&a.tpl);
+    commands_free(&a.skl);
     for (int i = 0; i < a.nqueue; i++) {
         free(a.queue[i]);
     }

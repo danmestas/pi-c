@@ -33,4 +33,8 @@ extern const char *const pic_changelog[];
 /* pic's version: the date of the newest section of CHANGELOG.md ("2026-11-23"). */
 void pic_version(char *out, size_t cap);
 
+/* RPC commands (rpc.h): get_help and get_changelog. */
+struct pic_rpc_command;
+extern const struct pic_rpc_command pic_help_rpc, pic_changelog_rpc;
+
 #endif
