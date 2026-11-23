@@ -14,7 +14,9 @@
 #include <unistd.h>
 
 #include "attach.h"
+#include "cred.h"
 #include "inbox.h"
+#include "models.h"
 #include "pic.h"
 
 #define ATT_KEYS 64
@@ -397,7 +399,7 @@ static int att_settled(att_state *a) {
 static int att_spawn(att_state *a, const char *text) {
     const pic_attach_options *o = a->o;
     const char *argv[16];
-    int n = 0, errp[2];
+    int n = 0, errp[2], keyfd;
     pid_t pid;
     argv[n++] = o->self;
     argv[n++] = "--db";
@@ -417,18 +419,36 @@ static int att_spawn(att_state *a, const char *text) {
     argv[n++] = a->sid;
     argv[n++] = text;
     argv[n] = NULL;
+    if (o->key_model) { /* a sealed key: asked for once, on this terminal; the child has none */
+        pic_model m;
+        char err[PIC_ERR_CAP];
+        if (pic_model_resolve(o->key_model, &m, err, sizeof err) == 0 &&
+            pic_cred_ready(m.provider, m.key_env, m.key_literal, err, sizeof err) != 0) {
+            return att_note(a, "       (cannot start a request: %s)%s", err, NULL);
+        }
+    }
     if (pipe(errp) != 0) {
         return att_note(a, "       (cannot start a request: %s)%s", strerror(errno), NULL);
     }
     (void)fflush(stdout);
+    keyfd = pic_cred_handoff();
     pid = fork();
     if (pid < 0) {
         close(errp[0]);
         close(errp[1]);
+        if (keyfd >= 0) {
+            close(keyfd);
+        }
         return att_note(a, "       (cannot start a request: %s)%s", strerror(errno), NULL);
     }
     if (pid == 0) {
         int null = open("/dev/null", O_RDWR);
+        if (keyfd >= 0) { /* only the number is in the environment; the child reads and closes it */
+            char num[16];
+            (void)fcntl(keyfd, F_SETFD, 0);
+            (void)snprintf(num, sizeof num, "%d", keyfd);
+            (void)setenv("PIC_KEY_FD", num, 1);
+        }
         (void)setsid();
         if (null < 0 || dup2(null, STDIN_FILENO) < 0 || dup2(null, STDOUT_FILENO) < 0 || dup2(errp[1], STDERR_FILENO) < 0) {
             _exit(127);
@@ -438,6 +458,9 @@ static int att_spawn(att_state *a, const char *text) {
         _exit(127);
     }
     close(errp[1]);
+    if (keyfd >= 0) {
+        close(keyfd);
+    }
     (void)fcntl(errp[0], F_SETFD, FD_CLOEXEC);
     (void)fcntl(errp[0], F_SETFL, O_NONBLOCK);
     a->child = pid;

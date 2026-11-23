@@ -41,8 +41,9 @@ mode](../manual/rpc.md).
 | `set_session_name` | name the conversation |
 | `get_commands` | prompt templates and skills |
 | `extension_ui_response` | answered with an error: pic has no extensions |
-| `login` | `provider`: its subscription sign-in in the browser; messages on stderr, the redirect completes it |
+| `login` | `provider`: its subscription sign-in in the browser; messages on stderr, the redirect completes it; a locked store is opened with `unlock` first |
 | `logout` | `provider`: remove its stored sign-in or key; `data.removed` |
+| `unlock` | pic's: `passphrase`: open the credential store (RPC never asks on a terminal); a store with no passphrase yet is made with it, and `data.created` is true |
 | `get_credentials` | pic's: `provider` (optional); `data.credentials`, each key's `provider`, `label`, `kind`, `active`, `state` (ok, invalid, credit, limited, unknown) and, when known, `status`, `until`, `checked`, `reason`; never a value |
 | `set_credential` | pic's: `provider`, `label`: this RPC process's requests to the provider use that key from the next one; the saved choice (`pic auth use`) is left alone |
 | `get_auth_status` | each stored credential's `provider`, `type`, `label`, `createdAt`, `lastUsedAt`; never a value |

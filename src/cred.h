@@ -240,6 +240,21 @@ int pic_cred_needs_unlock(const char *provider, const char *env, const char *lit
 /* Unlocks the store now (asking for the passphrase if need be). 0, or -1
  * with err; a wrong passphrase is an error, never a garbage key. */
 int pic_cred_unlock(char *err, size_t errcap);
+/* Before a request: when the credential PROVIDER uses is sealed and the store is locked, opens it
+ * (asking for the passphrase if need be), so a request that cannot have its key fails before
+ * anything is journaled. 0 when it is ready (or needs nothing); PIC_CRED_NO_TTY when there
+ * is no terminal to ask on, with err one sentence naming the ways out; -1 with err otherwise (a
+ * wrong passphrase). */
+#define PIC_CRED_NO_TTY (-2)
+int pic_cred_ready(const char *provider, const char *env, const char *literal, char *err, size_t errcap);
+/* Unlocks the store with PASS (N bytes) given by the caller instead of asked (RPC's unlock); a
+ * store with no master key yet is made with it, and *created says so. 0, or -1 with err (a
+ * wrong passphrase). */
+int pic_cred_unlock_with(const char *pass, size_t n, int *created, char *err, size_t errcap);
+/* Forgets the master key record and every row sealed under it: the stored keys and sign-ins
+ * (with their health and any choice of one), remote control's keys and paired phones. Settings,
+ * sessions and trust stay. The way out of a forgotten passphrase. 0, or -1 with err. */
+int pic_cred_reset(char *err, size_t errcap);
 /* The store's state, asking nothing: PIC_CRED_NEW (no master key yet, so a
  * new passphrase is wanted), PIC_CRED_LOCKED, or PIC_CRED_OPEN. */
 enum { PIC_CRED_NEW, PIC_CRED_LOCKED, PIC_CRED_OPEN };

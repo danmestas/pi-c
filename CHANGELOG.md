@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-23
 
+- Stored keys work in more places: `pic attach -i` asks for the passphrase once on its own terminal and starts requests with it; with no terminal at all a request now fails at once with one line saying how to use the environment variable instead (and saves nothing); RPC mode never prompts on the terminal behind the editor but sends `credential_locked` and takes an `unlock` command; and `pic auth reset` is the way out of a forgotten passphrase, keeping settings, sessions and trust. Stop during a retry wait now stops the retries, network errors no longer come out garbled ("read the reply: read the reply: rrupted"), and a sign-in whose early refresh hits a network blip keeps using its still-valid token.
 - A phone paired through the relay shows the reply as it streams, and can get a notification on its lock screen when a request ends: the conversation's name and the reply's first line. Each phone chooses all requests or only its own, `remote.notify` (all, remote, off) limits it on the computer, and nothing is sent while the page is open on the phone.
 - Requests work again on macOS 26: every provider failed with "the name lookup … gave no answer", because the lookup ran in a forked child that macOS now aborts; it runs in a thread instead.
 - Nothing user-facing yet: pic can now encrypt and send a Web Push notification to a phone (VAPID and RFC 8291), for `pic remote` to use.

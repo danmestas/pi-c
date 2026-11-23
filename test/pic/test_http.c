@@ -1,8 +1,13 @@
 /* HTTP/1.1 response parser tests. Every case is also fed byte by byte. */
+#include <arpa/inet.h>
 #include <assert.h>
+#include <netinet/in.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "http.h"
 #include "net.h"
@@ -138,6 +143,42 @@ int main(void) {
         }
         pic_net_free(n);
         (void)unsetenv("PIC_CA");
+    }
+    /* A TLS failure at the network names the step once, then the cause whole: the cause is
+     * copied out before the message is written over it. */
+    {
+        char err[256];
+        pic_net *n;
+        struct sockaddr_in a;
+        socklen_t alen = sizeof a;
+        int l = socket(AF_INET, SOCK_STREAM, 0), status = 0;
+        pid_t kid;
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(l >= 0 && bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, 1) == 0 &&
+               getsockname(l, (struct sockaddr *)&a, &alen) == 0);
+        kid = fork();
+        assert(kid >= 0);
+        if (kid == 0) { /* takes the connection and closes it before any TLS */
+            int c = accept(l, NULL, NULL);
+            char b[64];
+            if (c >= 0) {
+                (void)read(c, b, sizeof b);
+                close(c);
+            }
+            _exit(0);
+        }
+        close(l);
+        n = pic_net_new(err, sizeof err);
+        assert(n && pic_net_connect(n, "127.0.0.1", ntohs(a.sin_port), 1, 5, 5) == -1);
+        if (strcmp(pic_net_error(n), "the TLS handshake: the server closed the connection") != 0 &&
+            strcmp(pic_net_error(n), "the TLS handshake: recv: Connection reset by peer") != 0) {
+            fprintf(stderr, "tls failure: \"%s\"\n", pic_net_error(n));
+            return 1;
+        }
+        pic_net_free(n);
+        (void)waitpid(kid, &status, 0);
     }
     puts("http: all cases pass, whole and byte by byte");
     return 0;
