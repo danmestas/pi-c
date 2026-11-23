@@ -21,10 +21,16 @@ int tui_border_line(const char *status_sgr, const char *status, size_t cols, tui
 }
 
 int tui_border_line_in(const char *color_sgr, const char *status_sgr, const char *status, size_t cols, tui_lines *out) {
-    size_t cap = cols * 3 + (status ? strlen(status) : 0) + 64, n = 0, sw = 0, fit = 0;
+    return tui_border_line_titled(color_sgr, status_sgr, status, NULL, cols, out);
+}
+
+int tui_border_line_titled(const char *color_sgr, const char *status_sgr, const char *status, const char *title, size_t cols,
+                           tui_lines *out) {
+    size_t cap = cols * 3 + (status ? strlen(status) : 0) + (title ? strlen(title) : 0) + 128, n = 0, sw = 0, fit = 0;
+    size_t left, room, tfit = 0, tw = 0;
+    int cut = 0, rc;
     char *b = malloc(cap);
-    const char *bc = color_sgr;
-    int rc;
+    const char *bc = color_sgr ? color_sgr : tui_fg(TUI_T_BORDER);
     if (!b) {
         return -1;
     }
@@ -32,13 +38,29 @@ int tui_border_line_in(const char *color_sgr, const char *status_sgr, const char
         fit = tui_fit(status, strlen(status), cols - 5);
         sw = tui_width(status, fit);
     }
+    left = sw > 0 ? sw + 4 : 0;
+    /* the title's room: the row less the status, three "─" after it, and " " TITLE " ──" */
+    room = cols > left + 3 + 4 ? cols - left - 3 - 4 : 0;
+    if (title && *title && room >= 3) {
+        size_t len = strcspn(title, "\n");
+        tfit = tui_fit(title, len, room);
+        if (tfit < len) { /* cut: the ellipsis takes a column */
+            tfit = tui_fit(title, len, room - 1);
+            cut = 1;
+        }
+        tw = tui_width(title, tfit) + (size_t)cut;
+    }
     n += (size_t)snprintf(b + n, cap - n, "%s", bc);
     if (sw > 0) {
         n += (size_t)snprintf(b + n, cap - n, "\xe2\x94\x80\xe2\x94\x80 %s%.*s" RESET "%s ", status_sgr ? status_sgr : "", (int)fit, status, bc);
     }
-    for (size_t i = sw > 0 ? sw + 4 : 0; i < cols; i++) {
+    for (size_t i = left; i + (tw ? tw + 4 : 0) < cols; i++) {
         memcpy(b + n, "\xe2\x94\x80", 3);
         n += 3;
+    }
+    if (tw) {
+        n += (size_t)snprintf(b + n, cap - n, " " RESET "%s%.*s%s" RESET "%s \xe2\x94\x80\xe2\x94\x80", DIM, (int)tfit, title,
+                              cut ? "\xe2\x80\xa6" : "", bc);
     }
     n += (size_t)snprintf(b + n, cap - n, RESET);
     rc = tui_lines_add(out, b, n);

@@ -5,8 +5,9 @@ sessions` lists them, `pic log [ID]` shows one's entries, `pic name ID NAME` nam
 `--session ID` continues one in `ask`, `chat`, `tui` and RPC mode.
 
 A conversation's title is its name, or until it has one, the first line of its first prompt. The
-same title shows in `pic sessions`, the terminal's `/resume` and its footer, and a paired phone's
-list, so a conversation is called the same everywhere. `/name` in the terminal names it.
+same title shows in `pic sessions`, the terminal's `/resume`, its footer and the top right of its
+prompt box, a paired phone's list and its notifications, so a conversation is called the same
+everywhere. `/name` in the terminal names it.
 
 ## Several pics in one project
 

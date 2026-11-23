@@ -679,13 +679,14 @@ smaller.
 
 The plaintext is `{"v":1,"title":T,"body":B,"session":S,"seq":N}`.
 
-- `T` is the conversation's name, or else the last part of the workspace's path; at most 60
-  characters.
+- `T` is the conversation's `title` (section 4: its name, else its first prompt's first line), or
+  else the last part of the workspace's path; at most 60 characters.
 - `B` is the first line that is not empty of the text of the request's last reply, with runs of
   white space made one space and control characters removed, cut to 200 characters with an
   ellipsis. When the request ended with no reply text, it is how it ended: "Stopped", "Failed:"
   and the error's first line, or "Reached the request cap".
-- Nothing else is ever in a notification: no prompt, no tool input or output, no path beyond `T`.
+- Nothing else is ever in a notification: no prompt beyond the line that titles the conversation,
+  no tool input or output, no path beyond `T`.
 
 The push service cannot read it. The phone's lock screen shows it, which is the point.
 
@@ -1101,6 +1102,8 @@ matches these.
   open, but keeps them in no outbox and never orders them behind its other commands.
 - A conversation in `sessions` carries `title`, `preview` and `state`, all optional (section 4);
   the page lists by them, newest first, with a search, and heads a conversation with its title.
+- A notification's `T` is the conversation's `title`, the list's, so a lock screen shows the line
+  the owner asked for; the workspace only when there is none (section 5).
 - Images (section 4): `features` in `sessions`; `images` in a phone's `prompt`; image parts in a
   person's message without their bytes; up and down `image`. Readers acknowledge as they read, and
   a `POST` with no records only acknowledges (sections 3 and 6).
