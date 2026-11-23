@@ -3334,11 +3334,6 @@ static void keys_load(app *a) {
     tui_keymap_alt_letters(a->km, letters);
     tui_keys_alt_letters(a->keys, letters);
     {
-        char bottom[120];
-        tui_keymap_keys(a->km, (size_t)tui_keymap_find("tui.altScreen.bottom"), bottom, sizeof bottom);
-        tui_render_jump_key(bottom);
-    }
-    {
         char prev[32], next[32];
         key_label("tui.altScreen.searchPrevious", a->km, prev, sizeof prev);
         key_label("tui.altScreen.searchNext", a->km, next, sizeof next);
@@ -7307,7 +7302,9 @@ static void open_link(const char *url) {
  * link opens it: with the mouse reported to pic, the terminal's own Cmd-click
  * needs Shift too. */
 static void app_on_mouse(app *a, const tui_key *k) {
-    if (k->mouse == TUI_MOUSE_WHEEL) {
+    if (k->mouse == TUI_MOUSE_PRESS && k->button == 0 && tui_render_jump_hit(a->r, k->mx, k->my)) {
+        (void)tui_render_edge(a->r, 1); /* a click on the jump-to-latest button */
+    } else if (k->mouse == TUI_MOUSE_WHEEL) {
         int lines = tui_wheel_next(&a->wheel, k->button, (double)now_ms());
         (void)tui_render_scroll(a->r, (long)k->button * lines * (k->alt ? 5 : 1));
     } else if (k->button == 0) {
@@ -7623,6 +7620,9 @@ static void on_key(app *a, tui_key *k) {
     }
     if (menu_key(a, k) || scroll_key(a, k)) {
         return;
+    }
+    if ((k->kind == TUI_KEY_CHAR || k->kind == TUI_KEY_ENTER || k->kind == TUI_KEY_PASTE) && tui_render_scrolled(a->r)) {
+        (void)tui_render_edge(a->r, 1); /* typing while scrolled up follows the end again (Claude Code's send does too) */
     }
     if (a->kp.on && !a->unfinished[0]) { /* its request went another way (dropped, resumed, another conversation) */
         a->kp.on = 0;
