@@ -9,6 +9,7 @@ Settings live in `~/.pic/pic.sqlite`. Read and change them with `pic settings [K
 | `defaultModel` | `provider/id` | anthropic/claude-opus-5-5 | the model when `--model` is not given; `pic models --default NAME` or Ctrl+S in the model picker sets it |
 | `defaultThinkingLevel` | level | medium | the thinking level when no per-model level is saved |
 | `thinkingLevel:MODEL` | level | none | the thinking level saved for one model, used before `defaultThinkingLevel` |
+| `passphraseCommand` | shell command | none | prints the credential store's passphrase (its first line) instead of asking on the terminal; `PIC_PASSPHRASE_COMMAND` wins |
 | `activeKey:PROVIDER` | label | none | the key PROVIDER's requests use (`default`, a stored name, `env`, `file`); `pic auth use` and `/key` set it |
 | `hideThinking` | true, false | false | show a one-line marker instead of the reply's thinking (Ctrl+T toggles it) |
 | `defaultTools` | comma list | read,bash,edit,write | the tools a request offers; same entries as `--tools` |
@@ -20,6 +21,7 @@ Settings live in `~/.pic/pic.sqlite`. Read and change them with `pic settings [K
 | `fullscreenExitOutput` | transcript, resume-hint | transcript | what fullscreen leaves in the scrollback on exit |
 | `fullscreenScrollbar` | auto, always, hidden | auto | the fullscreen scrollbar |
 | `fullscreenCopyOnSelect` | true, false | true | copy a mouse selection to the clipboard |
+| `hyperlinks` | auto, on, off | auto | links in the terminal interface; auto is on except where the terminal is known to show or drop them, and inside tmux before 3.4 |
 | `fullscreenWheelScrollLines` | auto, 1, 2, 3, 5, 10 | auto | lines per mouse wheel step |
 | `skillBudget` | characters | 1% of the model's context window x 4 | the most the system prompt's skill list may take; 0 is no limit; see Skills in `pic help prompts-and-skills` |
 | `compaction` | object | see below | Pi's compaction settings |
@@ -40,3 +42,6 @@ Settings live in `~/.pic/pic.sqlite`. Read and change them with `pic settings [K
 | `doubleEscapeAction` | rewind, tree, fork, none | rewind | what Esc twice on an empty editor opens; Pi's default is tree |
 | `imageRetentionDays` | days | 30 | `pic prune` drops image bytes older than this; 0 never |
 | `piSessionFiles` | 1, 0 | 0 | also write `~/.pic/sessions` files when exporting Pi session lines |
+| `remote.relay` | URL | https://remote.zeitforge.app | the relay `pic remote` and pairing use |
+| `remote.invite` | string | unset | the invitation the relay needs to make this computer's mailbox; `pic settings remote.invite INVITE` |
+| `remote.notify` | all, remote, off | all | which finished requests notify paired phones: every one, only those a phone started or steered, or none |

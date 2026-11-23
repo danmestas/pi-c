@@ -1,5 +1,6 @@
-/* The streaming POST every adapter uses, and the choice of adapter for a
- * model. See provider_http.h for the retry rules. */
+/* The streaming POST every adapter uses, and the table of registered
+ * adapters a model's API is looked up in. See provider_http.h for the retry
+ * rules and the seam. */
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -149,6 +150,32 @@ static long backoff_ms(const pic_http_resp *r, int tryno) {
     return ms > 30000 ? 30000 : ms;
 }
 
+void pic_auth_line(pic_auth_style auth, const char *key, char *out, size_t cap) {
+    (void)snprintf(out, cap,
+                   auth == PIC_AUTH_BEARER ? "Authorization: Bearer %s"
+                   : auth == PIC_AUTH_X_GOOG_API_KEY ? "x-goog-api-key: %s"
+                                                     : "x-api-key: %s",
+                   key);
+}
+
+int pic_json_get(const char *json, const char *path, char *out, size_t cap) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    if (sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_MEMORY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT CASE WHEN json_valid(?1) THEN json_extract(?1, ?2) END", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) != SQLITE_NULL) {
+            (void)snprintf(out, cap, "%s", (const char *)sqlite3_column_text(q, 0));
+            rc = 0;
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    return rc;
+}
+
 /* A request's headers: the key in AUTH's style (into auth_line, which the
  * caller wipes), EXTRA, then the model's own (copied into model_headers). */
 static int request_headers(pic_store *s, const pic_model *m, const char *url, pic_auth_style auth, const char *const *extra,
@@ -182,11 +209,7 @@ static int request_headers(pic_store *s, const pic_model *m, const char *url, pi
     s->key_until_ms = 0;
     auth_line[0] = '\0';
     if (keyed == 0) {
-        (void)snprintf(auth_line, auth_cap,
-                       auth == PIC_AUTH_BEARER ? "Authorization: Bearer %s"
-                       : auth == PIC_AUTH_X_GOOG_API_KEY ? "x-goog-api-key: %s"
-                                                         : "x-api-key: %s",
-                       key);
+        pic_auth_line(auth, key, auth_line, auth_cap);
         headers[nheaders++] = auth_line;
     }
     pic_cred_wipe(key, sizeof key);
@@ -305,14 +328,14 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
             break;
         }
         *retryable = 1;
-        if (s->no_retry || s->abort_retry) {
+        if (s->no_retry || s->abort_retry || pic_interrupted) { /* stopped: no further try, none announced */
             break;
         }
         if (tryno < HTTP_TRIES) {
             long ms = backoff_ms(post == 0 ? &resp : NULL, tryno);
             pic_ev_retry_wait(s, tryno + 1, HTTP_TRIES, ms, err);
             pause_ms(s, ms);
-            if (s->abort_retry) {
+            if (s->abort_retry || pic_interrupted) {
                 break;
             }
         }
@@ -394,11 +417,14 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
         transient = post != 0 ? !pic_net_tls_failed(net) && !g.full
                               : refusal(s, m, &resp, g.buf ? g.buf : "", auth_line, err, errcap);
         free(g.buf);
-        if (!transient) {
+        if (!transient || pic_interrupted) {
             break;
         }
         if (tryno < HTTP_TRIES) {
             pause_ms(s, backoff_ms(post == 0 ? &resp : NULL, tryno));
+            if (pic_interrupted) {
+                break;
+            }
         }
     }
     pic_cred_wipe(auth_line, sizeof auth_line);
@@ -420,12 +446,6 @@ pic_cache pic_cache_retention(void) {
     return r;
 }
 
-const char *pic_cache_control(pic_cache retention, int long_ok) {
-    return retention == PIC_CACHE_NONE ? NULL
-           : retention == PIC_CACHE_LONG && long_ok ? "{\"type\":\"ephemeral\",\"ttl\":\"1h\"}"
-                                                     : "{\"type\":\"ephemeral\"}";
-}
-
 char *pic_session_id(pic_store *s, int64_t submission) {
     sqlite3_stmt *q = NULL;
     char *out = NULL;
@@ -440,7 +460,91 @@ char *pic_session_id(pic_store *s, int64_t submission) {
     return out;
 }
 
+#define MAX_ADAPTERS 16
+static const pic_provider_adapter *adapters[MAX_ADAPTERS];
+static size_t nadapters;
+
+int pic_provider_register(const pic_provider_adapter *a) {
+    for (size_t i = 0; i < nadapters; i++) {
+        if (adapters[i]->api == a->api) {
+            adapters[i] = a;
+            return 0;
+        }
+    }
+    if (nadapters == MAX_ADAPTERS) {
+        return -1;
+    }
+    adapters[nadapters++] = a;
+    return 0;
+}
+
+const pic_provider_adapter *pic_provider_adapter_for(pic_api api) {
+    for (size_t i = 0; i < nadapters; i++) {
+        if (adapters[i]->api == api) {
+            return adapters[i];
+        }
+    }
+    return NULL;
+}
+
+const pic_provider_adapter *pic_provider_adapter_named(const char *name) {
+    for (size_t i = 0; name && i < nadapters; i++) {
+        if (adapters[i]->name && strcmp(adapters[i]->name, name) == 0) {
+            return adapters[i];
+        }
+    }
+    return NULL;
+}
+
+/* Pi's own form: sessions, export and events carry every image as Pi does. */
+static void pi_image(sqlite3_str *out, const char *mime, const char *data) {
+    sqlite3_str_appendf(out, "{\"type\":\"image\",\"data\":\"%s\",\"mimeType\":\"%s\"}", data, mime);
+}
+
+static const pic_content_shape pi_shapes[] = {
+    {"pi", PIC_SHAPE_BLOCKS, 0, 0, 0, 1, NULL, pi_image},
+    {"pi-images", PIC_SHAPE_AFTER, 0, 0, 0, 1, NULL, pi_image},
+};
+
+const pic_content_shape *pic_content_shape_named(const char *name) {
+    if (!name) {
+        return NULL;
+    }
+    for (size_t i = 0; i < sizeof pi_shapes / sizeof pi_shapes[0]; i++) {
+        if (strcmp(pi_shapes[i].name, name) == 0) {
+            return &pi_shapes[i];
+        }
+    }
+    for (size_t i = 0; i < nadapters; i++) {
+        for (size_t j = 0; j < adapters[i]->nshapes; j++) {
+            if (strcmp(adapters[i]->shapes[j].name, name) == 0) {
+                return &adapters[i]->shapes[j];
+            }
+        }
+    }
+    return NULL;
+}
+
+void pic_id_sanitize(char *s) {
+    for (; *s; s++) {
+        char c = *s;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+            *s = '_';
+        }
+    }
+}
+
+void pic_id_hash(const char *s, char out[9]) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 16777619u;
+    }
+    (void)snprintf(out, 9, "%08x", h);
+}
+
 long pic_cache_seconds(const pic_model *model) {
+    const pic_provider_adapter *a;
     pic_cache r = pic_cache_retention();
     if (r == PIC_CACHE_NONE) {
         return 0;
@@ -448,35 +552,24 @@ long pic_cache_seconds(const pic_model *model) {
     if (r == PIC_CACHE_SHORT || (model && !model->compat.supports_long_cache)) {
         return 300;
     }
-    /* long: Anthropic's ttl (also Chat Completions with cache_control), or
-     * OpenAI's prompt_cache_retention of 24h. */
-    if (model && (model->api == PIC_API_RESPONSES || (model->api == PIC_API_CHAT && !model->compat.anthropic_cache_control))) {
-        return 86400;
-    }
-    return model && model->api == PIC_API_GEMINI ? 300 : 3600;
+    /* long: an hour (the scripted provider's too), unless the adapter says otherwise */
+    a = model ? pic_provider_adapter_for(model->api) : NULL;
+    return a && a->cache_long_seconds ? a->cache_long_seconds(model) : 3600;
 }
 
 int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *thinking, const char *url,
                            const char *workspace, char *err, size_t errcap) {
+    const pic_provider_adapter *a = pic_provider_adapter_for(model->api);
     p->cache_seconds = pic_cache_seconds(model);
     p->count = NULL;
     (void)snprintf(p->model, sizeof p->model, "%s/%s", model->provider, model->id);
     (void)snprintf(p->thinking, sizeof p->thinking, "%s",
                    pic_model_thinking_clamp(model, thinking && *thinking ? thinking : "medium"));
-    switch (model->api) {
-    case PIC_API_ANTHROPIC:
-        return pic_provider_anthropic_new(p, model, url, workspace, err, errcap);
-    case PIC_API_CHAT:
-        return pic_provider_chat_new(p, model, url, workspace, err, errcap);
-    case PIC_API_RESPONSES:
-        return pic_provider_responses_new(p, model, url, workspace, err, errcap);
-    case PIC_API_GEMINI:
-        return pic_provider_gemini_new(p, model, url, workspace, err, errcap);
-    default:
-        (void)snprintf(err, errcap, "%s models are not supported yet (provider %s)", pic_api_name(model->api),
-                       model->provider);
+    if (!a || !a->open) {
+        (void)snprintf(err, errcap, "provider %s: no adapter in this build speaks its API", model->provider);
         return -1;
     }
+    return a->open(p, model, url, workspace, err, errcap);
 }
 
 /* The text blocks of a neutral content array, joined (malloc'd). */

@@ -78,7 +78,15 @@ static const char schema[] =
      * never holding key text. */
     "CREATE TABLE IF NOT EXISTS picu_credential_health(name TEXT PRIMARY KEY, state TEXT NOT NULL"
     " CHECK(state IN ('ok', 'invalid', 'credit', 'limited', 'transient', 'other')), reason TEXT, status INTEGER,"
-    " until_ms INTEGER, checked_ms INTEGER NOT NULL, remaining REAL);"
+    " until_ms INTEGER, checked_ms INTEGER NOT NULL, remaining REAL, unit TEXT, probed_ms INTEGER);"
+    /* Remote control (docs/design/remote-protocol.md): pic's keys (static, vapid, mailbox; the
+     * public half in the clear, the secret sealed under the credential store's key with the AAD
+     * remote-key:NAME) and the paired phones (a JSON object sealed with the AAD remote-device:
+     * and the id in hex, so a row that does not open is not a device). */
+    "CREATE TABLE IF NOT EXISTS picu_remote_key(name TEXT PRIMARY KEY, public BLOB, sealed BLOB NOT NULL,"
+    " created_ms INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS picu_remote_device(id BLOB PRIMARY KEY, sealed BLOB NOT NULL, paired_ms INTEGER NOT NULL,"
+    " seen_ms INTEGER);"
     "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('schema_version', '" USERDB_VERSION "');";
 
 static int home_path(const char *name, char *out, size_t cap) {
@@ -171,6 +179,32 @@ static int credential_kinds(sqlite3 *db) {
         return -1;
     }
     return sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
+}
+
+/* A picu_credential_health made before free checks has no unit (what
+ * remaining is counted in) or probed_ms (when a check last ran). */
+static int health_columns(sqlite3 *db) {
+    static const char *const cols[][2] = {{"unit", "TEXT"}, {"probed_ms", "INTEGER"}};
+    for (size_t i = 0; i < 2; i++) {
+        sqlite3_stmt *q = NULL;
+        int have = 0;
+        if (sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info('picu_credential_health') WHERE name = ?1", -1, &q,
+                               NULL) != SQLITE_OK) {
+            return -1;
+        }
+        sqlite3_bind_text(q, 1, cols[i][0], -1, SQLITE_STATIC);
+        have = sqlite3_step(q) == SQLITE_ROW;
+        sqlite3_finalize(q);
+        if (!have) {
+            char sql[128];
+            (void)snprintf(sql, sizeof sql, "ALTER TABLE picu_credential_health ADD COLUMN %s %s", cols[i][0], cols[i][1]);
+            /* two openers may both get here: the loser's "duplicate column" is no failure */
+            if (sqlite3_exec(db, sql, NULL, NULL, NULL) != SQLITE_OK && sqlite3_errcode(db) != SQLITE_ERROR) {
+                return -1;
+            }
+        }
+    }
+    return 0;
 }
 
 /* The legacy JSON files, imported in one transaction, then deleted. A file
@@ -310,7 +344,7 @@ sqlite3 *pic_userdb(char *err, size_t errcap) {
     }
     if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, pic_platform_get()->vfs) != SQLITE_OK ||
         pic_userdb_settings(db) != 0 || sqlite3_exec(db, "PRAGMA journal_mode=WAL", NULL, NULL, NULL) != SQLITE_OK ||
-        pic_sqlar_register(db) != 0 || sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK || credential_kinds(db) != 0 || migrate(db) != 0) {
+        pic_sqlar_register(db) != 0 || sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK || credential_kinds(db) != 0 || health_columns(db) != 0 || migrate(db) != 0) {
         if (err) {
             (void)snprintf(err, errcap, "%s: %s", path, db ? sqlite3_errmsg(db) : "cannot open");
         }
@@ -425,6 +459,18 @@ int pic_install_id(char out[37]) {
     }
     sqlite3_finalize(q);
     return rc;
+}
+
+int pic_remote_phones(void) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int n = 0;
+    if (db && sqlite3_prepare_v2(db, "SELECT count(*) FROM picu_remote_device", -1, &q, NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW) {
+        n = sqlite3_column_int(q, 0);
+    }
+    sqlite3_finalize(q);
+    return n;
 }
 
 int pic_workspace_touch(const char *workspace, const char *journal) {

@@ -161,9 +161,9 @@ Events go the other way through the journal too. `pic attach` reads committed ro
 `pic_entry.seq` order and prints Pi's events for them: `agent_start` and `agent_end` from the
 request's status, `message_end` per entry, `tool_execution_start` and `tool_execution_end` from the
 effect's states. Streamed text is not journaled. From stage 3 the owner appends it to
-`journal.sqlite.pic-leases/ID.live`, an append-only file of `message_update` lines a follower tails
-with the same watch; the owner truncates it when the request ends. It is not durable and promises
-nothing.
+`journal.sqlite.pic-leases/ID.live`, an append-only file of the reply's text a follower reads
+([remote control](../dev/remote.md) has its form); the owner removes it when the reply ends. It is
+not durable and promises nothing.
 
 ## Durability
 

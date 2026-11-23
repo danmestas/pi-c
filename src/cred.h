@@ -5,9 +5,11 @@
  * in ~/.pic/pic.sqlite, each sealed with ChaCha20-Poly1305 under a master
  * key that never touches the database; a subscription sign-in's tokens are
  * sealed the same way (see "subscription sign-in" below). The master key comes from the
- * platform's secret_key hook (platform.h): on a host, a passphrase stretched
- * with PBKDF2-HMAC-SHA256. It is asked for only when a stored key is needed,
- * and kept for the life of the process. */
+ * platform's secret hooks (platform.h), from the source the store records:
+ * on a host a random key kept in the login Keychain (or keyring), else in a
+ * 0600 key file; or a passphrase stretched with PBKDF2-HMAC-SHA256. It is
+ * fetched only when a stored key is needed, and kept for the life of the
+ * process. */
 #ifndef PIC_CRED_H
 #define PIC_CRED_H
 
@@ -87,8 +89,9 @@ typedef struct {
 int pic_cred_get_as(const char *provider, const char *env, const char *literal, char *buf, size_t cap, pic_cred_used *used,
                     char *err, size_t errcap);
 /* The label PROVIDER's requests use for this process only (`--key`, RPC's
- * set_credential); a NULL label clears PROVIDER's, a NULL provider all. */
-void pic_cred_override(const char *provider, const char *label);
+ * set_credential); a NULL label clears PROVIDER's, a NULL provider all.
+ * -1 when it cannot be kept (every slot taken, or a name too long), else 0. */
+int pic_cred_override(const char *provider, const char *label);
 /* Whether PROVIDER has the key LABEL (default, a stored name, env when ENV is
  * set, file when LITERAL is given): 1 or 0. */
 int pic_cred_has(const char *provider, const char *label, const char *env, const char *literal);
@@ -133,6 +136,8 @@ typedef struct {
     long long checked_ms;     /* when it was learnt; for a failure, since when */
     double remaining;         /* credit left, when a provider says */
     int has_remaining;
+    char currency[8];         /* remaining's unit: "$", "\xc2\xa5", a code; "" is "$" */
+    long long probed_ms;      /* when a free check last ran, whatever it learnt; 0 never */
     char reason[200];         /* the provider's words, short */
 } pic_key_health;
 /* "ok", "invalid", "credit", "limited", "transient", "other" or "unknown". */
@@ -142,6 +147,10 @@ const char *pic_key_state_name(pic_key_state s);
 int pic_cred_health_note(const char *name, const pic_key_health *h);
 /* NAME's state into h: 1, or 0 with h->state PIC_KEY_UNKNOWN when none is kept. */
 int pic_cred_health_of(const char *name, pic_key_health *h);
+/* Notes that a free check of NAME ran at NOW_MS and learnt nothing about the
+ * key (no answer, a status that says nothing): a key with no record gets
+ * "other" with STATUS and REASON; one with a record keeps it. 0 or -1. */
+int pic_cred_health_probed(const char *name, long long now_ms, int status, const char *reason);
 /* The name the credential in use for PROVIDER is kept under, without
  * opening anything (pic_cred_get_as would give the same): 0, or -1 when there
  * is none. */
@@ -233,6 +242,21 @@ int pic_cred_needs_unlock(const char *provider, const char *env, const char *lit
 /* Unlocks the store now (asking for the passphrase if need be). 0, or -1
  * with err; a wrong passphrase is an error, never a garbage key. */
 int pic_cred_unlock(char *err, size_t errcap);
+/* Before a request: when the credential PROVIDER uses is sealed and the store is locked, opens it
+ * (asking for the passphrase if need be), so a request that cannot have its key fails before
+ * anything is journaled. 0 when it is ready (or needs nothing); PIC_CRED_NO_TTY when there
+ * is no terminal to ask on, with err one sentence naming the ways out; -1 with err otherwise (a
+ * wrong passphrase). */
+#define PIC_CRED_NO_TTY (-2)
+int pic_cred_ready(const char *provider, const char *env, const char *literal, char *err, size_t errcap);
+/* Unlocks the store with PASS (N bytes) given by the caller instead of asked (RPC's unlock); a
+ * store with no master key yet is made with it, and *created says so. 0, or -1 with err (a
+ * wrong passphrase). */
+int pic_cred_unlock_with(const char *pass, size_t n, int *created, char *err, size_t errcap);
+/* Forgets the master key record and every row sealed under it: the stored keys and sign-ins
+ * (with their health and any choice of one), remote control's keys and paired phones. Settings,
+ * sessions and trust stay. The way out of a forgotten passphrase. 0, or -1 with err. */
+int pic_cred_reset(char *err, size_t errcap);
 /* The store's state, asking nothing: PIC_CRED_NEW (no master key yet, so a
  * new passphrase is wanted), PIC_CRED_LOCKED, or PIC_CRED_OPEN. */
 enum { PIC_CRED_NEW, PIC_CRED_LOCKED, PIC_CRED_OPEN };
@@ -240,6 +264,33 @@ int pic_cred_state(void);
 /* Unlocks the store, or makes it when it is new (the passphrase from the
  * platform's secret_key, as always). 0, or -1 with err. */
 int pic_cred_prepare(char *err, size_t errcap);
+
+/* Opens the store, or makes it, when that needs no one to type a passphrase
+ * (its key is in the Keychain or a key file, or the passphrase comes from
+ * --passphrase-fd or a command). 0 open; 1 a typed passphrase is needed (it
+ * asks nothing); -1 with err (the source refused). */
+int pic_cred_quiet(char *err, size_t errcap);
+/* --passphrase-fd: a passphrase is read a line at a time from FD. */
+void pic_cred_passphrase_fd(int fd);
+/* The unlocked store's key source ("keychain", "file", "passphrase"), or "". */
+const char *pic_cred_source_name(void);
+/* Moves the master key to TARGET ("passphrase", or a source the platform
+ * keeps a key in: on a host "keychain" or "file"; NULL: the platform's
+ * choice of those), resealing every sealed row (credentials and
+ * remote control's keys and devices) in one transaction, unlocking first;
+ * the old source stays readable until the commit, and is dropped after it. A
+ * new store is made in TARGET. SOURCE gets the source used; *SKIPPED rows
+ * that did not open under the old key either, left as they were. 0; 2 when
+ * the key is already there; -1 with err. */
+int pic_cred_rekey(const char *target, char *source, size_t scap, int *skipped, char *err, size_t errcap);
+/* The offer to stop asking for a typed passphrase: due once a process unlocks
+ * a passphrase store with one typed at a prompt, unless declined before.
+ * An interface registers FN to ask at once (cred calls it right after such
+ * an unlock), or checks pic_cred_offer_due itself; the answer is recorded
+ * with pic_cred_offer_answer (no: never offered again). */
+void pic_cred_offer_register(void (*fn)(void));
+int pic_cred_offer_due(void);
+void pic_cred_offer_answer(int yes);
 
 /* Handing the unlocked master key to a child pic (the interface's request
  * processes) without asking again, and without it touching argv, the
@@ -255,6 +306,14 @@ int pic_cred_prepare(char *err, size_t errcap);
  * A pipe holds the bytes only in the kernel; nothing reaches a disk. */
 int pic_cred_handoff(void);
 void pic_cred_adopt(void);
+
+/* Sealing a component's own rows under the master key (remote control's keys and devices,
+ * docs/design/remote-protocol.md): box seals N bytes of PT bound to AAD into OUT (N +
+ * PIC_CRED_OVERHEAD bytes), unbox opens them into PT. Both need the store unlocked
+ * (pic_cred_unlock or pic_cred_prepare first) and ask for nothing. 0, or -1 with err (unbox: a
+ * row that does not open under this key, with PT wiped). */
+int pic_cred_box(const char *aad, const void *pt, size_t n, unsigned char *out, char *err, size_t errcap);
+int pic_cred_unbox(const char *aad, const unsigned char *in, size_t n, void *pt, char *err, size_t errcap);
 
 /* ---- the primitives, exposed for the unit tests ------------------------ */
 #define PIC_CRED_KEY 32

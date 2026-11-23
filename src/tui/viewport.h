@@ -93,6 +93,8 @@ char *tui_selection_text(const tui_selection *s, const char *(*line_at)(void *ct
 /* The printable text of columns [c0, c1) of line: escape sequences dropped, a
  * wide character kept when it starts inside the range. malloc'd. */
 char *tui_line_plain(const char *line, size_t c0, size_t c1);
+/* The URL of the OSC 8 link drawn at column c of line, or NULL. malloc'd. */
+char *tui_line_link_at(const char *line, size_t c);
 /* line with columns [c0, c1) in reverse video (kept through the line's own
  * SGR changes). malloc'd. */
 char *tui_line_highlight(const char *line, size_t c0, size_t c1);

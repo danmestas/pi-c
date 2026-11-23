@@ -40,11 +40,15 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--image` | PATH | `ask` | attach an image file (png, jpeg, gif, webp) after the text |
 | `--unset` | KEY | `settings` | remove a setting |
 | `--api-key` | | `auth login` | store an API key instead of signing in |
+| `--passphrase-fd` | N | any command | read the credential store's passphrase from descriptor N, a line per ask, instead of the terminal |
 | `--as` | LABEL | `auth login`, `login`, `auth import` | store the key as one of the provider's extra keys, named LABEL |
 | `--force` | | `auth import` | seal a variable that is not the provider's own (nor a variant such as `ANTHROPIC_API_KEY_2`) |
+| `--yes` | | `auth reset` | forget the credential store without asking (needed with no terminal) |
 | `--no-browser` | | `auth login` | print the sign-in address and take the pasted redirect; open no browser |
 | `--all` | | `models`, `ps` | every model, not only those with a key; finished processes too |
-| `--refresh` | | `models` | fetch the model catalog now |
+| `--refresh` | | `models`, `auth status` | `models`: fetch the model catalog now; `auth status`: check the keys not checked in ten minutes, never asking for the passphrase |
+| `--check` | | `auth status` | first ask each provider's free check about every key, all at once |
+| `--active` | | `auth status` | with `--check` or `--refresh`: only the key each provider uses |
 | `--default` | NAME | `models` | save the default model (setting `defaultModel`) |
 | `--thinking-default` | LEVEL | `models` | save the default thinking level (setting `defaultThinkingLevel`) |
 | `--no-context` | | `bash` | journal the command without sending it to the model (`!!`) |
@@ -69,6 +73,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--set` | PATTERN... | `scoped-models` | the models Ctrl+P cycles |
 | `--list` | | `bug`, `rewind` | the bug reports kept; a conversation's messages to rewind to |
 | `--by-trial` | | `usage` | requests, tokens and cost by trial label |
+| `--by-tool` | | `usage` | each tool's calls and failures, and the tokens and cost of the requests that called it |
 | `--dry-run` | | `prune` | report what would be dropped |
 | `--kill` | ID or `--all` | `ps` | stop a process pic started, by process group |
 | `--key` | KEY, LABEL | `send`; any other command | `send`: the message's idempotency key (default: a random one), the same key and command again being one message; before a command: the provider the model resolves to uses its key LABEL for this run, and a key it does not have is an error |
@@ -79,7 +84,10 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--format` | json, text | `attach` | Pi's JSON events (the default), or short lines for a person |
 | `-i` | | `attach` | each line of stdin is a steer while a request runs, else starts one (as `ask --session`); `/abort` aborts |
 | `--no-follow` | | `attach` | print what is committed, then exit |
+| `--link` | | `rc` | print the phone page's address for the conversation alone |
+| `--ssh` | | `rc` | print the ssh command and its checks instead of the phone's address |
 | `--help`, `-h` | | | print the usage text below |
+| `--version`, `-v` | | | print the version: the date of the newest change, `pic 2026-11-23` |
 
 ## Commands
 
@@ -122,19 +130,42 @@ both work beside the pic that runs it, the terminal included.
   message's state and key (`pending KEY`); the pic running a request there delivers it at once, as
   if it had come on that process's stdin. A message to a conversation with no running request waits
   until a request runs there, or expires.
-- `pic attach [--session ID | -c] [--from ENTRY] [--format json|text] [-i] [--no-follow]`: the
+- `pic attach [--session ID | -c] [--from ENTRY | --from end] [--format json|text] [-i] [--no-follow]`: the
   conversation's events (Pi's JSON lines, with each entry's `seq`), rebuilt from the journal, then
   followed as they are committed. Text being streamed is not shown until its message is complete.
   `-i` sends each line typed as a steer while a request runs, and starts a request with it (a `pic
-  ask --session` child, which takes the lease) when none does; `/abort` aborts.
+  ask --session` child, which takes the lease) when none does; `/abort` aborts. `--from end`: only
+  what is committed from now on.
 
-- `pic remote-control [--session ID]` (or `pic rc`): what `/remote-control` shows, on stdout: the
-  `ssh://` address and its QR code (white on black on a terminal, dark on the page when piped), what
-  to run once logged in, the whole ssh command, and whether Remote Login and Tailscale are on.
+- `pic remote-control [--session ID] [--ssh | --link]` (or `pic rc`): what `/remote-control` shows,
+  on stdout: the phone page's address for the conversation (default: the latest) and its QR code
+  (white on black on a terminal, dark on the page when piped), and whether `pic remote` runs; or
+  that no phone is paired. `--link`: the address alone (exit 1 with no phone paired). `--ssh`: the
+  `ssh://` address, what to run once logged in, the whole ssh command, and whether Remote Login and
+  Tailscale are on, as text.
+
+- `pic remote`: serve every paired phone through the relay, in the foreground, until Ctrl-C. Opens
+  the credential store at every start: with no prompt when its key is in the Keychain or the key
+  file, else asking for the passphrase on the terminal; one runs per user.
+- `pic remote pair`: show a QR code and address (good once, for ten minutes), then ask `Pair "NAME"?
+  It should show 333 054. [y/N]` when the phone answers; the digits must match the phone's.
+- `pic remote devices [--json]`: the paired phones (id, name, paired, last seen) and whether `pic
+  remote` is running.
+- `pic remote status [--json]`: whether `pic remote` runs, its process, whether it is connected or
+  reconnecting (the attempt, the next try, the last error), and how many phones are paired. No
+  passphrase.
+- `pic remote stop`: stop the running `pic remote` (one started by `/rc` too), waiting up to 10 s.
+- `pic remote unpair ID`: unpair the phone whose id starts with ID (at least 4 hex characters, from
+  `devices`). No passphrase; a running `pic remote` drops it within a second.
+- `pic remote reset`: unpair every phone and delete pic's remote keys and the mailbox at the relay.
+
+See [remote control](../manual/remote-control.md) for the relay.
 
 ### Sessions and export
 
 - `pic sessions [--json]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.
+  `pic sessions` shows each conversation's id, name, time, requests, the model its last request
+  used, its first message, and `(last request failed)` when it did (`pic log ID` says why).
 - `pic tree --json [ID]`: the requests of ID's conversation tree, branches included.
 - `pic rewind [ID] --list`, `pic rewind [ID] --to ENTRY [--files | --conversation]
   [--force-partial] [--json]`, `pic rewind [ID] --undo`: back to before a message, restoring the
@@ -157,7 +188,8 @@ both work beside the pic that runs it, the terminal included.
 ### Models, keys and settings
 
 - `pic models [--json] [--all] [--refresh]`: models from Pi's catalog (and models.json) whose
-  provider has a key; `--all` every one. `pic models --default NAME` and
+  provider has a key; `--all` every one. `--json` rows carry `key`: none, unknown, ok, refused,
+  no credit, limited, signed in or ChatGPT plan. `pic models --default NAME` and
   `pic models --thinking-default LEVEL` save the defaults.
 - `pic scoped-models [--clear | --set PATTERN...]`: the models Ctrl+P cycles.
 - `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser]`: sign in with PROVIDER's
@@ -172,15 +204,26 @@ both work beside the pic that runs it, the terminal included.
   (`ANTHROPIC_API_KEY_2`), unless named. Any other variable (`PATH`, a token for something else)
   needs `--force`.
 - `pic auth logout PROVIDER[:LABEL]`: remove the stored sign-in or key, or the key LABEL.
-  `pic auth status`: every key of every provider (stored, the variable, the models file's), the
-  active one marked `*`, and what pic last learnt of each (`ok, checked 2 min ago`,
-  `out of credit since 14:02 (HTTP 402)`, `limited until 15:45`, `not used: a stored key wins`);
-  never a value.
+- `pic auth reset [--yes]`: forget the store's passphrase and every key, sign-in and paired phone
+  sealed under it, keeping settings, sessions and trust; asks first (with no terminal, only with
+  `--yes`). See [a forgotten passphrase](../manual/credentials.md#a-forgotten-passphrase).
+  `pic auth status [--check | --refresh] [--active] [PROVIDER]`: every key of every provider
+  (stored, the variable, the models file's), the active one marked `*`, and what pic last learnt of
+  each (`$4.12 left`, `valid, checked 2 min ago`, `out of credit since 14:02 (HTTP 402)`,
+  `limited until 15:45`, `not used: a stored key wins`); never a value. `--check` first asks each
+  provider's free check, all at once; `--refresh` does so only for keys not checked in ten minutes
+  and never asks for the passphrase (a locked store's keys are skipped); `--active` narrows either to
+  the key each provider uses; PROVIDER to one provider. See
+  [free checks](../manual/named-keys.md#free-checks).
 - `pic login PROVIDER [--as LABEL]`: store PROVIDER's API key (typed with echo off, or piped on stdin) in
-  `~/.pic/pic.sqlite`, sealed under a key from a passphrase (asked once per process, when a stored
-  key is needed); on a terminal, a provider with a sign-in offers it first. A stored key is used
+  `~/.pic/pic.sqlite`, sealed under the store's key (in the Keychain, `~/.pic/master.key` or behind
+  a passphrase; see [credentials](../manual/credentials.md#the-store)); on a terminal, a provider
+  with a sign-in offers it first. A stored key is used
   before PROVIDER's variable (`ANTHROPIC_API_KEY` and the like); see
   [credentials](../manual/credentials.md#the-lookup-order).
+- `pic auth rekey keychain|file|passphrase`: move the credential store's key to the Keychain (or
+  keyring), `~/.pic/master.key` or a passphrase, sealing every stored row again in one step; on a
+  new store, make it there.
 - `pic logout PROVIDER[:LABEL]`: remove the stored key or sign-in, or the key LABEL. `pic keys`: the stored keys' names and
   dates, never values.
 - `pic settings [KEY [VALUE] | --unset KEY]`: the settings kept in `~/.pic/pic.sqlite`; see
@@ -208,16 +251,19 @@ both work beside the pic that runs it, the terminal included.
 
 - `pic help [TOPIC]`: the manual and this reference, compiled in. `pic help` lists the topics.
 - `pic usage --by-trial [--json]`: requests, tokens (cache reads and writes too) and cost by trial.
+- `pic usage --by-tool [--json]`: per tool, its calls, its failures, and the requests that called it with their
+  tokens and cost.
 - `pic usage --lapse [--json]`: what lapse compaction saved, compacted lapses against held-out ones.
 - `pic prune [--dry-run]`: drop the bytes of images no request sends any more (compacted away) or
-  older than `imageRetentionDays` (default 30, 0 never). pic also prunes at open, hourly.
+  older than `imageRetentionDays` (default 30, 0 never), and the saved file contents (for
+  [rewind](../manual/rewind.md)) that no rewind or undo can reach. pic also prunes at open, hourly.
 - `pic bug [--list | TEXT]`: a bug report kept in `~/.pic/pic.sqlite`, sent nowhere.
 
 ### Internal commands
 
 Used by the terminal interface, the tests and scripts; not meant to be typed.
 
-- `pic submit KEY TEXT [--session ID]` and `pic cancel KEY`.
+- `pic submit KEY TEXT [--session ID | --new-session ID]` and `pic cancel KEY`.
 - `pic run --script FILE`.
 - `pic run [--session ID] [--provider anthropic] [--api-url URL]`: finish unfinished requests, each
   with the model and thinking level it was admitted with; `--session`: only that conversation's.

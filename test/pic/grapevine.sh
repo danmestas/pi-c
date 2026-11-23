@@ -273,6 +273,13 @@ await "$T/a2" '(done)'
 "$PIC" --db "$DB" --workspace "$WS" --model fake/m ask --session "$SID" 'again' > /dev/null 2> "$T/again" ||
     fail "attach: held the lease: $(cat "$T/again")"
 await "$T/a1" '"text":"again"'
+# The second request's closing events follow its text: wait for its agent_end before stopping attach.
+i=0
+until [ "$(grep -c '^{"type":"agent_end"' "$T/a1" 2>/dev/null)" -ge 2 ]; do
+    i=$((i + 1))
+    [ "$i" -lt 600 ] || fail "attach: the second agent_end never came: $(cat "$T/a1")"
+    sleep 0.05
+done
 kill "$a1" "$a2" 2>/dev/null || :
 wait "$a1" 2>/dev/null || :
 wait "$a2" 2>/dev/null || :
@@ -322,6 +329,22 @@ wait "$stall" 2>/dev/null || :
 apids=
 case "$ck" in 0\|*) ;; *) fail "stalled attach: the checkpoint was blocked: $ck" ;; esac
 printf 'PASS: a stalled attach reader does not pin the WAL\n'
+
+# Without -i, a pipe on stdin is a lifeline: attach follows while its other
+# end is open and exits once it closes (the interface's follower, ssh).
+rm -f "$T/life"
+mkfifo "$T/life"
+"$PIC" --db "$DB" --workspace "$WS" attach < "$T/life" > /dev/null 2>&1 &
+lpid=$!
+exec 7> "$T/life"
+sleep 1
+kill -0 "$lpid" 2>/dev/null || fail "lifeline: attach exited while its stdin was open"
+exec 7>&-
+lw=0
+while kill -0 "$lpid" 2>/dev/null && [ $lw -lt 100 ]; do sleep 0.1; lw=$((lw + 1)); done
+if kill -0 "$lpid" 2>/dev/null; then kill "$lpid"; fail "lifeline: attach kept following after its stdin closed"; fi
+wait "$lpid" 2>/dev/null || :
+printf 'PASS: attach without -i ends when the pipe on its stdin closes\n'
 
 # pic attach -i: a line typed is a steer for the running request; it
 # exits when its input has ended and the message has settled.
@@ -477,15 +500,20 @@ pic check > /dev/null || fail "abort crash: integrity"
 [ ! -e "$LOG/2.req" ] || fail "abort crash: the request went on"
 printf 'PASS: an abort delivered before its owner died still cancels the request\n'
 
-# pic rc: the same page on stdout. The workspace is quoted for the shell at
-# each end, the QR code drawn dark on the page when piped; lookups faked.
+# pic rc --ssh: /rc ssh's page on stdout, as text. The workspace is quoted for
+# the shell at each end; lookups faked.
 mkdir "$T/odd ws'\$x\`b\\c"
-PIC_TEST_RC="phone.tail.ts.net|-|1" "$PIC" --workspace "$T/odd ws'\$x\`b\\c" rc > "$T/rc" 2> "$T/rc.err" || fail "rc: $(cat "$T/rc.err")"
+PIC_TEST_RC="phone.tail.ts.net|-|1|100.101.102.103" "$PIC" --workspace "$T/odd ws'\$x\`b\\c" rc --ssh > "$T/rc" 2> "$T/rc.err" || fail "rc: $(cat "$T/rc.err")"
 grep -qF 'ssh://' "$T/rc" && grep -qF '@phone.tail.ts.net' "$T/rc" || fail "rc: address: $(cat "$T/rc")"
+# A phone not on Tailscale's DNS cannot resolve the name: the address is the IP, and the page says
+# to use it.
+grep -qF "open ssh://$USER@100.101.102.103" "$T/rc" || fail "rc: the ssh:// address is not the IP: $(cat "$T/rc")"
+grep -qF "If the name doesn't resolve on your phone, use 100.101.102.103 (or turn on Use Tailscale DNS in the Tailscale app)" "$T/rc" ||
+    fail "rc: no IP fallback: $(cat "$T/rc")"
 grep -qF "'\\''" "$T/rc" || fail "rc: the quote in the path: $(grep ssh "$T/rc")"
 grep -qF 'attach -i -c --format text' "$T/rc" || fail "rc: no command"
 grep -qF '✓ Remote Login is on' "$T/rc" && grep -qF '✓ Tailscale is up: phone.tail.ts.net' "$T/rc" || fail "rc: checks: $(cat "$T/rc")"
-grep -q '█' "$T/rc" || fail "rc: no QR code"
+! grep -q '█' "$T/rc" || fail "rc: a QR code for ssh"
 ! grep -q "$(printf '\033')" "$T/rc" || fail "rc: colours in piped output"
 # The command it prints runs: the remote shell gets back the path as it was.
 cmd=$(sed -n 's/^Or, from any ssh client, all at once: ssh -t [^ ]* //p' "$T/rc")
@@ -493,4 +521,4 @@ inner=$(eval "printf '%s' $cmd")
 dir=$(printf '%s' "$inner" | sed 's/ && .*//; s/^cd //')
 [ "$(eval "printf '%s' $dir")" = "$T/odd ws'\$x\`b\\c" ] || [ "$(eval "printf '%s' $dir")" = "$(cd "$T/odd ws'\$x\`b\\c" && pwd -P)" ] ||
     fail "rc: the path comes back as $(eval "printf '%s' $dir")"
-printf 'PASS: pic rc prints the address, a QR code, a correctly quoted command and the checks\n'
+printf 'PASS: pic rc --ssh prints the address, a correctly quoted command and the checks, no QR code\n'

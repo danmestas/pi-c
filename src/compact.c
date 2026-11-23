@@ -87,9 +87,9 @@ typedef struct {
     sqlite3_int64 seq, tokens, usage; /* usage: the reply's reported context, 0 if none or stale */
     int cut, turn_start;              /* Pi: a valid cut point; starts a turn */
     char *text;                       /* Pi's serialization, NULL when it serializes to nothing */
-} row;
+} compact_row;
 
-static void free_rows(row *rows, size_t n) {
+static void free_rows(compact_row *rows, size_t n) {
     for (size_t i = 0; i < n; i++) {
         free(rows[i].text);
     }
@@ -153,9 +153,9 @@ static char *dup_text(const unsigned char *s) {
     "     FROM json_each(e.body) c WHERE json_extract(c.value,'$.type') = 'toolCall' HAVING count(*) > 0), ''), '')" \
     " END"
 
-static int load_rows(sqlite3 *db, int64_t submission, row **out, size_t *count) {
+static int load_rows(sqlite3 *db, int64_t submission, compact_row **out, size_t *count) {
     sqlite3_stmt *q = NULL;
-    row *rows = NULL;
+    compact_row *rows = NULL;
     size_t n = 0, cap = 0;
     int step;
     *out = NULL;
@@ -171,7 +171,7 @@ static int load_rows(sqlite3 *db, int64_t submission, row **out, size_t *count) 
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {
         const char *kind = (const char *)sqlite3_column_text(q, 1);
         if (n == cap) {
-            row *grown = realloc(rows, (cap = cap ? cap * 2 : 64) * sizeof *rows);
+            compact_row *grown = realloc(rows, (cap = cap ? cap * 2 : 64) * sizeof *rows);
             if (!grown) {
                 break;
             }
@@ -215,7 +215,7 @@ static int previous(sqlite3 *db, int64_t submission, char **summary, char **deta
 
 /* Pi's estimate: the last fresh reply's usage plus chars/4 for what followed;
  * without one, chars/4 for everything, the summary included. */
-static sqlite3_int64 estimate(const row *rows, size_t n, const char *summary) {
+static sqlite3_int64 estimate(const compact_row *rows, size_t n, const char *summary) {
     sqlite3_int64 tokens = 0;
     size_t i = n;
     while (i > 0 && rows[i - 1].usage <= 0) {
@@ -237,7 +237,7 @@ static sqlite3_int64 estimate(const row *rows, size_t n, const char *summary) {
  * before it), within PIC_CALIBRATION_MIN to _MAX; 1 without such a reply.
  * The system prompt and tools are in the reported input and not in the
  * estimate, which errs toward keeping less. */
-static int calibration(sqlite3 *db, int64_t submission, const row *rows, size_t n, const char *summary, double *ratio) {
+static int calibration(sqlite3 *db, int64_t submission, const compact_row *rows, size_t n, const char *summary, double *ratio) {
     sqlite3_stmt *q = NULL;
     sqlite3_int64 seq = 0, input = 0, est = summary ? ((sqlite3_int64)strlen(summary) + 3) / 4 : 0;
     double r;
@@ -272,7 +272,7 @@ static int calibration(sqlite3 *db, int64_t submission, const row *rows, size_t 
 
 /* Pi's estimate of the next request and the calibration (NULL: not wanted). */
 static int measure(sqlite3 *db, int64_t submission, long *tokens, double *ratio) {
-    row *rows;
+    compact_row *rows;
     size_t n;
     char *summary, *details;
     int rc;
@@ -303,7 +303,7 @@ static char *finish(sqlite3_str *t) {
     return out;
 }
 
-static void serialize(sqlite3_str *out, const row *rows, size_t from, size_t to) {
+static void serialize(sqlite3_str *out, const compact_row *rows, size_t from, size_t to) {
     int any = 0;
     for (size_t i = from; i < to; i++) {
         if (rows[i].text) {
@@ -387,7 +387,7 @@ void pic_compaction_free(pic_compaction *c) {
 
 int pic_compaction_plan(sqlite3 *db, int64_t submission, const char *instructions, long keep_recent_tokens,
                         pic_compaction *c) {
-    row *rows;
+    compact_row *rows;
     size_t n, cut = 0, history_end, turn_start = 0;
     char *summary, *details;
     int split = 0, have_cut = 0;
@@ -600,7 +600,7 @@ void pic_branch_free(pic_branch *b) {
 int pic_branch_plan(sqlite3 *db, sqlite3_int64 from, sqlite3_int64 target, long budget, const char *instructions,
                     pic_branch *b) {
     sqlite3_stmt *q = NULL;
-    row *rows = NULL;
+    compact_row *rows = NULL;
     size_t n = 0, cap = 0, first = 0, ops_from;
     int step, *is_summary = NULL;
     sqlite3_int64 total = 0;
@@ -618,7 +618,7 @@ int pic_branch_plan(sqlite3 *db, sqlite3_int64 from, sqlite3_int64 target, long 
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {
         const char *kind = (const char *)sqlite3_column_text(q, 1);
         if (n == cap) {
-            row *grown = realloc(rows, (cap = cap ? cap * 2 : 64) * sizeof *rows);
+            compact_row *grown = realloc(rows, (cap = cap ? cap * 2 : 64) * sizeof *rows);
             int *flags = realloc(is_summary, cap * sizeof *is_summary);
             if (grown) {
                 rows = grown;
@@ -715,7 +715,7 @@ int pic_branch_plan(sqlite3 *db, sqlite3_int64 from, sqlite3_int64 target, long 
 
 int pic_compaction_trim(sqlite3 *db, int64_t submission, long keep_recent_tokens, double ratio, sqlite3_int64 *first_kept,
                         sqlite3_int64 *tokens_before, char **body, char **details) {
-    row *rows;
+    compact_row *rows;
     size_t n, cut = 0;
     char *summary, *prev_details, *files = NULL;
     sqlite3_int64 acc = 0, dropped = 0;

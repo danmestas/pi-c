@@ -72,7 +72,9 @@ static void inbox_bell(pic_store *s, const char *session, int ring, char *path, 
         n = strtoll(buf, NULL, 10) + 1;
         len = snprintf(buf, sizeof buf, "%020lld\n", n); /* one width: rewritten in place */
         if (pwrite(fd, buf, (size_t)len, 0) != len) {
-            (void)ftruncate(fd, 0);
+            if (ftruncate(fd, 0) != 0) {
+                /* a counter left as it was is read again as a number next time */
+            }
         }
     }
     close(fd);
@@ -326,7 +328,9 @@ static void *inbox_watch_main(void *arg) {
         }
         if (ring) {
             ticks = 0;
-            (void)write(inbox_w.pipe[1], "b", 1); /* a full pipe already says it */
+            if (write(inbox_w.pipe[1], "b", 1) < 0) {
+                /* a full pipe already says it */
+            }
         }
     }
     if (fd >= 0) {

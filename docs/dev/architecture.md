@@ -6,7 +6,8 @@ pic's state lives in SQLite: the journal per workspace (`WORKSPACE/.pic/journal.
 tables) and `~/.pic/pic.sqlite` (`picu_*` tables) for settings, the model catalog, credentials,
 trust decisions, process records and the conversation lines that ctx archives. Several pic
 processes share a journal, one conversation each; [durability](durability.md) says what is committed
-when and who may work a conversation.
+when and who may work a conversation. [Remote control](remote.md) adds two `picu_` tables for the
+keys and paired phones of the relay.
 
 ## The operating system seams
 
@@ -39,6 +40,12 @@ To add one: declare the entry in the component (`pic_rewind_rpc` in `src/rewind.
 finds the entry by its `pic_rpc_command NAME = {"type"` declaration. A name core answers itself
 cannot be taken. Core asks the registry too: `set_model`, `cycle_model` and `get_state` read the
 model list from whatever answers `get_available_models`, and with no component the list is empty.
+
+## Provider adapters
+
+Each wire API is a bundled adapter that the composition root registers with core
+(`pic_provider_register`, `src/provider_http.h`); core finds one by the model's API and speaks
+only the neutral form. [Provider adapters](providers.md) has the interface and how to add one.
 
 ## Where the manual's facts are kept
 
@@ -78,10 +85,29 @@ the binary. The text is a constant in the image, so it works with no filesystem.
 ## The credential store
 
 Each stored key is sealed with ChaCha20-Poly1305 (the provider's name bound as associated data), so
-no plaintext key reaches the database, its WAL, a backup or a log. The sealing key comes from a
-passphrase, stretched with PBKDF2-HMAC-SHA256 (600,000 iterations, a random salt; both kept in
-`picu_credential_key` with a verifier, so a wrong passphrase is refused cleanly). What it protects
-against is in [credentials](../manual/credentials.md).
+no plaintext key reaches the database, its WAL, a backup or a log. `picu_credential_key` records
+where the 32-byte master key comes from (`source`) and a verifier (a known text sealed under it), so
+a wrong key is refused cleanly. The sources ([key sources](../design/key-sources.md)):
+
+| `source` | The key | `kdf` |
+|---|---|---|
+| `keychain` | random, a generic-password item (service `pic credential store`, account the store's path), as 64 hex digits | `none` |
+| `file` | random, `~/.pic/master.key` beside the store: 64 hex digits, 0600, written to a temporary and renamed | `none` |
+| `passphrase` | stretched with PBKDF2-HMAC-SHA256 (600,000 iterations, the row's random salt) | `pbkdf2-sha256` |
+
+Core asks the platform for the key through `secret_key` (the recorded source, the store's path, and
+for a passphrase `--passphrase-fd` or the command), keeps a new raw key with `secret_keep` (NULL: the
+platform's choice for a new store) and clears an old one with `secret_drop`. On a host, only
+`platform.c` runs `/usr/bin/security`, `secret-tool` and `tmutil` (as children, by `posix_spawn`)
+and reads or writes the key file. A keychain is used only for the store under the account's own
+home; `PIC_TEST_KEYCHAIN` names a stand-in. `pic_cred_quiet` opens or makes a store when no one has
+to type anything; the terminal interface calls it before it shows a passphrase field.
+`pic_cred_rekey` reseals every sealed row (`picu_credential` under `key:NAME`, `picu_remote_key`
+under `remote-key:NAME`, `picu_remote_device` under `remote-device:` and the id in hex) in one
+`BEGIN IMMEDIATE` transaction with the new record, then clears the old source. After a passphrase
+typed at a prompt, core calls the interface's offer (`pic_cred_offer_register`); a no is the setting
+`cred.offer` = `declined`. What the store protects against is in
+[credentials](../manual/credentials.md).
 
 A subscription sign-in is a row of kind `oauth`: a JSON object (`access`, `refresh`, `expires` in
 ms, and whatever else its flow keeps, such as OpenAI's issued `clientId`), sealed whole like a key.
@@ -102,7 +128,7 @@ named `provider` stays its default. Which one a request uses (`cred.c`, `cred_ch
 provider's row, else its oldest named row, else the models file's literal, else the variable;
 `env` and `file` name the last two. A chosen label the provider lacks is an error, never a fall back.
 
-`picu_credential_health(name, state, reason, status, until_ms, checked_ms, remaining)` keeps, per
+`picu_credential_health(name, state, reason, status, until_ms, checked_ms, remaining, unit, probed_ms)` keeps, per
 credential name, the last thing a reply said: `ok`, `invalid`, `credit` or `limited` (transient
 and other failures are not written). `checked_ms` of a failure seen again keeps its first time. A
 variable's name is `env:VAR:` and twelve hex digits of HMAC-SHA256 over its value under a random

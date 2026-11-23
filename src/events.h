@@ -70,6 +70,9 @@ void pic_ev_note(struct pic_store *s, const char *text);
  * into one (message_start and message_end, as Pi); images, when not NULL,
  * a JSON array of Pi image blocks that follow the text. */
 void pic_ev_user_message(struct pic_store *s, const char *text, const char *images);
+/* The same, from ORIGIN when not the person at the terminal (an inbox sender: remote:DEVICE,
+ * attach, ...): the events carry it as "origin". NULL or "": none. */
+void pic_ev_user_message_from(struct pic_store *s, const char *text, const char *images, const char *origin);
 /* One JSON object as a line on out, in JSON mode (queue_update, command
  * responses). */
 void pic_ev_line(struct pic_store *s, const char *json);

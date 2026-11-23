@@ -16,10 +16,10 @@ typedef struct {
     char *name, *title, *diff, *output, *text; /* tool strings (text: write's content); bash command and output; thinking */
     int state, exit_code, no_context;
     long ms;
-} item;
+} transcript_item;
 
 struct tui_transcript {
-    item *items;
+    transcript_item *items;
     size_t n, cap;
 };
 
@@ -27,7 +27,7 @@ tui_transcript *tui_transcript_new(void) {
     return calloc(1, sizeof(tui_transcript));
 }
 
-static void item_free(item *it) {
+static void item_free(transcript_item *it) {
     tui_lines_clear(&it->lines);
     tui_lines_clear(&it->more);
     free(it->name);
@@ -55,10 +55,10 @@ void tui_transcript_free(tui_transcript *t) {
     }
 }
 
-static item *push(tui_transcript *t, int kind) {
+static transcript_item *push(tui_transcript *t, int kind) {
     if (t->n == t->cap) {
         size_t cap = t->cap ? t->cap * 2 : 64;
-        item *p = realloc(t->items, cap * sizeof *p);
+        transcript_item *p = realloc(t->items, cap * sizeof *p);
         if (!p) {
             return NULL;
         }
@@ -83,7 +83,7 @@ static int pop_bad(tui_transcript *t) {
 }
 
 int tui_transcript_lines(tui_transcript *t, const char *const *lines, size_t n) {
-    item *it;
+    transcript_item *it;
     if (n == 0) {
         return 0;
     }
@@ -101,7 +101,7 @@ int tui_transcript_lines(tui_transcript *t, const char *const *lines, size_t n) 
 }
 
 int tui_transcript_tool(tui_transcript *t, const tui_tool *tool) {
-    item *it = push(t, ITEM_TOOL);
+    transcript_item *it = push(t, ITEM_TOOL);
     int bad = 0;
     if (!it) {
         return -1;
@@ -117,7 +117,7 @@ int tui_transcript_tool(tui_transcript *t, const tui_tool *tool) {
 }
 
 int tui_transcript_bash(tui_transcript *t, const tui_bash *bash) {
-    item *it = push(t, ITEM_BASH);
+    transcript_item *it = push(t, ITEM_BASH);
     int bad = 0;
     if (!it) {
         return -1;
@@ -131,7 +131,7 @@ int tui_transcript_bash(tui_transcript *t, const tui_bash *bash) {
 }
 
 int tui_transcript_thinking(tui_transcript *t, const char *text) {
-    item *it = push(t, ITEM_THINKING);
+    transcript_item *it = push(t, ITEM_THINKING);
     int bad = 0;
     if (!it) {
         return -1;
@@ -142,7 +142,7 @@ int tui_transcript_thinking(tui_transcript *t, const char *text) {
 
 int tui_transcript_expandable(tui_transcript *t, const char *const *collapsed, size_t nc, const char *const *expanded,
                               size_t ne) {
-    item *it = push(t, ITEM_EXPANDABLE);
+    transcript_item *it = push(t, ITEM_EXPANDABLE);
     if (!it) {
         return -1;
     }
@@ -203,7 +203,7 @@ int tui_thinking_lines(const char *text, int hidden, size_t cols, tui_lines *out
 int tui_transcript_render(const tui_transcript *t, int expanded, int hide_thinking, size_t cols, tui_lines *out) {
     int rc = 0;
     for (size_t i = 0; rc == 0 && i < t->n; i++) {
-        const item *it = &t->items[i];
+        const transcript_item *it = &t->items[i];
         if (it->kind == ITEM_LINES || it->kind == ITEM_EXPANDABLE) {
             const tui_lines *l = it->kind == ITEM_EXPANDABLE && expanded ? &it->more : &it->lines;
             for (size_t j = 0; rc == 0 && j < l->n; j++) {

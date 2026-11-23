@@ -457,6 +457,24 @@ pic hooks > "$T/list"
 grep -q '^PreToolUse	Bash|Read	5	' "$T/list" || fail "pic hooks: $(cat "$T/list")"
 printf 'PASS: chat starts and ends a conversation once; a parent (the terminal) owns the lifecycle of its children\n'
 
+# SIGTERM after SessionStart has fired but before the first prompt is admitted: the conversation has
+# no row yet, and SessionEnd still runs, in print mode and in ask.
+write_hooks
+for how in "-p" "ask"; do
+    calm
+    behave SessionStart hold
+    serve "$text"
+    "$PIC" --db "$DB" --workspace "$WS" --model fake/m $how 'early' > /dev/null 2>&1 &
+    p=$!
+    i=0; while [ ! -e "$T/h/holding" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "early $how: hook never started"; sleep 0.05; done
+    kill -TERM "$p"
+    wait "$p" 2>/dev/null || :
+    [ "$(fired SessionStart)$(fired SessionEnd)" = 11 ] || fail "early $how: SessionStart $(fired SessionStart) SessionEnd $(fired SessionEnd)"
+    [ "$(fired UserPromptSubmit)" = 0 ] || fail "early $how: the prompt was admitted"
+    kill "$(cat "$T/h/hold.pid")" 2>/dev/null || :
+done
+printf 'PASS: SIGTERM between SessionStart and the first prompt still runs SessionEnd\n'
+
 # ---- PreCompact, and SessionStart after a compaction ------------------------
 calm
 behave PreCompact ctx:keep-the-hooks-in-mind

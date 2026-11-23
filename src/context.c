@@ -30,9 +30,9 @@ typedef struct {
     char *buf;
     size_t len, cap;
     int failed;
-} ctx_text;
+} context_text;
 
-static void ctx_add(ctx_text *t, const char *s, size_t n) {
+static void ctx_add(context_text *t, const char *s, size_t n) {
     if (t->failed) {
         return;
     }
@@ -54,7 +54,7 @@ static void ctx_add(ctx_text *t, const char *s, size_t n) {
     t->buf[t->len] = '\0';
 }
 
-static void adds(ctx_text *t, const char *s) { ctx_add(t, s, strlen(s)); }
+static void adds(context_text *t, const char *s) { ctx_add(t, s, strlen(s)); }
 
 /* Pi's per-tool prompt snippet and guideline rules, for the tools in play. */
 static const struct {
@@ -73,7 +73,7 @@ static const struct {
     {"ls", "List directory contents", {NULL}},
 };
 
-static void add_tools_and_rules(ctx_text *t) {
+static void add_tools_and_rules(context_text *t) {
     const char *on[8];
     size_t n = pic_toolset_names(on, 8);
     adds(t, "<tools>\n");
@@ -112,7 +112,7 @@ static void add_tools_and_rules(ctx_text *t) {
 }
 
 /* Appends one instructions block if path is a readable regular file. */
-static int add_file(ctx_text *t, const char *path, int *any) {
+static int add_file(context_text *t, const char *path, int *any) {
     size_t len = 0;
     int cut = 0;
     char *buf = pic_input_read(path, INSTRUCTIONS_CAP + 3, PIC_INPUT_TRUNCATE, &len, &cut), *body;
@@ -142,7 +142,7 @@ static int add_file(ctx_text *t, const char *path, int *any) {
 }
 
 /* The first instructions file in dir, if any. */
-static void add_dir(ctx_text *t, const char *dir, int *any) {
+static void add_dir(context_text *t, const char *dir, int *any) {
     for (size_t i = 0; i < sizeof ctx_names / sizeof ctx_names[0]; i++) {
         char path[PATH_MAX];
         if (snprintf(path, sizeof path, "%s/%s", strcmp(dir, "/") == 0 ? "" : dir, ctx_names[i]) >= (int)sizeof path) {
@@ -156,7 +156,7 @@ static void add_dir(ctx_text *t, const char *dir, int *any) {
 
 /* The project instructions block for a workspace (resolved path in real),
  * appended to t; nothing when there are no instruction files. */
-static void project_context(ctx_text *t, char *real) {
+static void project_context(context_text *t, char *real) {
     char *home = getenv("HOME");
     int any = 0;
     if (home && *home) {
@@ -230,7 +230,7 @@ static char *discovered(const char *real, const char *name) {
 }
 
 char *pic_project_instructions(const char *workspace) {
-    ctx_text t = {NULL, 0, 0, 0};
+    context_text t = {NULL, 0, 0, 0};
     char real[PATH_MAX];
     if (!realpath(workspace, real)) {
         (void)snprintf(real, sizeof real, "%s", workspace);
@@ -245,7 +245,7 @@ char *pic_project_instructions(const char *workspace) {
 }
 
 char *pic_system_prompt(const char *workspace, long context_window) {
-    ctx_text t = {NULL, 0, 0, 0};
+    context_text t = {NULL, 0, 0, 0};
     char real[PATH_MAX], *instructions = pic_project_instructions(workspace);
     if (!instructions) {
         return NULL;
@@ -265,7 +265,7 @@ char *pic_system_prompt(const char *workspace, long context_window) {
         }
     }
     {
-        ctx_text extra = {NULL, 0, 0, 0};
+        context_text extra = {NULL, 0, 0, 0};
         if (append_n == 0) {
             char *found = discovered(real, "APPEND_SYSTEM.md");
             if (found) {

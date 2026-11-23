@@ -1,5 +1,10 @@
 /* Messages API adapter: the request built from the journal, streamed through
- * the shared POST (provider_http.c) and the event decoder (anthropic.c). */
+ * the shared POST (provider_http.c) and the event decoder (anthropic.c), and
+ * the API's rules registered with core as pic_anthropic_adapter.
+ *
+ * The API's limits that core's caps sit under: 5MB of base64 and 8000px a
+ * side per image (image.h), 32MB a request, and 2000px images asked for past
+ * 20 of them (pic.h's request image budget; pic does not resize). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,13 +19,13 @@ typedef struct {
     pic_model model; /* provider, id, key and headers from the registry */
     char *url, *workspace;
     pic_net *net;
-} state;
+} anth_state;
 
 /* The messages array: the user's text (and its images); each assistant turn verbatim if this
  * provider, API and model produced it, else rebuilt from its neutral form
  * (thinking dropped, tool-call ids normalised); each run of tool results as
  * one user message, with ids normalised exactly as their calls were. */
-static char *build_messages(pic_store *s, const state *st, int64_t submission, char *err, size_t errcap) {
+static char *build_messages(pic_store *s, const anth_state *st, int64_t submission, char *err, size_t errcap) {
     sqlite3_stmt *q = NULL;
     sqlite3_str *out = sqlite3_str_new(s->db);
     int in_results = 0, first = 1, step;
@@ -146,11 +151,14 @@ static long thinking_request(const pic_model *m, const char *level, char *thinki
     return max_tokens;
 }
 
-static char *build_body(pic_store *s, const state *st, const char *level, int64_t submission, const char *messages) {
+static char *build_body(pic_store *s, const anth_state *st, const char *level, int64_t submission, const char *messages) {
     char thinking[128], config[64];
     long max_tokens = thinking_request(&st->model, level, thinking, sizeof thinking, config, sizeof config);
     sqlite3_stmt *q = NULL;
-    const char *cc = pic_cache_control(pic_cache_retention(), st->model.compat.supports_long_cache);
+    pic_cache retention = pic_cache_retention();
+    const char *cc = retention == PIC_CACHE_NONE
+                         ? NULL
+                         : pic_anthropic_cache_control(retention == PIC_CACHE_LONG && st->model.compat.supports_long_cache);
     char *body = NULL, *system_prompt = pic_session_text(s, submission, "system_prompt"),
          *tools = pic_session_text(s, submission, "tools");
     if (!system_prompt || !tools) {
@@ -244,7 +252,7 @@ static void pan_dec_end(void *ctx) { pic_anthropic_free(&((pan_decoding *)ctx)->
 
 static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t turn, pic_reply *out,
                            int *retryable, char *err, size_t errcap) {
-    state *st = p->state;
+    anth_state *st = p->state;
     static const char *const extra[] = {"anthropic-version: " API_VERSION, "Accept: text/event-stream"};
     pan_decoding d;
     pic_stream_decoder dec = {pan_dec_begin, pan_dec_event, pan_dec_finish, pan_dec_end, &d};
@@ -273,7 +281,7 @@ static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, in
     }
     out->native = d.dec.msg.content;
     d.dec.msg.content = NULL;
-    out->neutral = out->native ? pic_neutral_from_anthropic(s->db, out->native) : NULL;
+    out->neutral = out->native ? pic_anthropic_neutral(s->db, out->native) : NULL;
     out->stop_reason = stop_reason(d.dec.msg.stop_reason);
     out->usage = d.dec.msg.usage ? pic_strdup(d.dec.msg.usage) : NULL;
     out->request_id = request_id[0] ? pic_strdup(request_id) : NULL;
@@ -292,7 +300,7 @@ static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, in
 /* A plain request for compaction: SYSTEM and one USER message, no tools. */
 static int anthropic_summarize(pic_provider *p, pic_store *s, const char *system, const char *user, char **text,
                              char **usage, int *retryable, char *err, size_t errcap) {
-    state *st = p->state;
+    anth_state *st = p->state;
     static const char *const extra[] = {"anthropic-version: " API_VERSION, "Accept: text/event-stream"};
     pan_decoding d;
     pic_stream_decoder dec = {pan_dec_begin, pan_dec_event, pan_dec_finish, pan_dec_end, &d};
@@ -319,7 +327,7 @@ static int anthropic_summarize(pic_provider *p, pic_store *s, const char *system
         (void)snprintf(err, errcap, "the summary hit the token cap and is incomplete");
         return -1;
     }
-    neutral = pic_neutral_from_anthropic(s->db, d.dec.msg.content);
+    neutral = pic_anthropic_neutral(s->db, d.dec.msg.content);
     *text = neutral ? pic_neutral_text(s->db, neutral) : NULL;
     *usage = d.dec.msg.usage ? pic_strdup(d.dec.msg.usage) : NULL;
     free(neutral);
@@ -334,7 +342,7 @@ static int anthropic_summarize(pic_provider *p, pic_store *s, const char *system
 /* The next request's input tokens by POST /v1/messages/count_tokens: the
  * request reply() would send, less what the counter does not take. */
 static int anthropic_count(pic_provider *p, pic_store *s, int64_t submission, long *tokens, char *err, size_t errcap) {
-    state *st = p->state;
+    anth_state *st = p->state;
     static const char *const extra[] = {"anthropic-version: " API_VERSION};
     char *messages, *body, *count_body = NULL, *reply = NULL, *n = NULL, url[600];
     int rc = -1;
@@ -369,7 +377,7 @@ static int anthropic_count(pic_provider *p, pic_store *s, int64_t submission, lo
 }
 
 static void anthropic_free(pic_provider *p) {
-    state *st = p->state;
+    anth_state *st = p->state;
     if (st) {
         pic_net_free(st->net);
         free(st->url);
@@ -379,10 +387,10 @@ static void anthropic_free(pic_provider *p) {
     p->state = NULL;
 }
 
-int pic_provider_anthropic_new(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
-                               size_t errcap) {
+static int anthropic_open(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
+                          size_t errcap) {
     char endpoint[512];
-    state *st = calloc(1, sizeof *st);
+    anth_state *st = calloc(1, sizeof *st);
     p->reply = anthropic_reply;
     p->summarize = anthropic_summarize;
     p->count = anthropic_count;
@@ -402,3 +410,39 @@ int pic_provider_anthropic_new(pic_provider *p, const pic_model *m, const char *
     st->net = pic_net_new(err, errcap);
     return st->net ? 0 : -1;
 }
+
+/* A cache_control ttl of an hour. */
+static long anthropic_cache_long(const pic_model *m) {
+    (void)m;
+    return 3600;
+}
+
+static void anthropic_image(sqlite3_str *out, const char *mime, const char *data) {
+    sqlite3_str_appendf(out, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"%s\",\"data\":\"%s\"}}", mime,
+                        data);
+}
+
+/* anthropic-user: the blocks, blank text left out; anthropic-tool: the blocks
+ * while an image is left, else the text joined. */
+static const pic_content_shape anthropic_shapes[] = {
+    {"anthropic-user", PIC_SHAPE_BLOCKS, 0, 1, 0, 0, NULL, anthropic_image},
+    {"anthropic-tool", PIC_SHAPE_BLOCKS_OR_TEXT, 1, 0, 0, 0, NULL, anthropic_image},
+};
+
+/* A free check: the models list says the key is valid or refused. No balance
+ * endpoint exists for an ordinary key, so credit shows only after a failure. */
+static void anthropic_probe_request(const pic_model *m, pic_probe_request *req) {
+    (void)m;
+    (void)snprintf(req->path, sizeof req->path, "/v1/models");
+    req->auth = PIC_AUTH_X_API_KEY;
+    req->extra[0] = "anthropic-version: " API_VERSION;
+    req->nextra = 1;
+}
+
+static const pic_provider_probe anthropic_probe = {anthropic_probe_request, NULL};
+
+/* Tool-call ids take the default rule: [A-Za-z0-9_-], at most 64. */
+const pic_provider_adapter pic_anthropic_adapter = {
+    PIC_API_ANTHROPIC, "anthropic-messages", anthropic_open, anthropic_cache_long, NULL,
+    anthropic_shapes,  sizeof anthropic_shapes / sizeof anthropic_shapes[0], &anthropic_probe,
+};

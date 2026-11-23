@@ -33,9 +33,40 @@ int tui_markdown_line(const char *line, size_t len, int *fence, size_t cols, con
  * below, every row padded to cols. */
 int tui_user_message_lines(const char *text, size_t cols, int links, tui_lines *out);
 
-/* Whether the terminal is known to handle OSC 8 hyperlinks (Pi's list:
- * kitty, ghostty, wezterm, iTerm2, Warp, VS Code, Alacritty...; not inside
- * tmux or screen). */
-int tui_hyperlinks_supported(void);
+/* Whether to draw OSC 8 hyperlinks. MODE is the hyperlinks setting: "on",
+ * "off", or "auto" (NULL too): on unless the terminal is known to show the
+ * sequence or to drop it (TERM dumb or linux, Apple Terminal, GNU screen);
+ * inside tmux only from tmux 3.4, which passes links on. */
+int tui_hyperlinks_supported(const char *mode);
+
+/* Turns links in tool output and bare URLs and paths on or off, and sets the
+ * directory relative paths resolve against (the workspace; NULL: the current
+ * directory). Markdown links follow tui_md_opts.links. */
+void tui_links_set(int on, const char *base);
+int tui_links_on(void);
+
+/* The URL a link to dest[0..n) opens: a URL with a scheme (https://, mailto:)
+ * as it is; a path as file:///ABSOLUTE/PATH, resolved against the base,
+ * percent-encoded, with a :LINE[:COL] or :A-B suffix and a #fragment left
+ * out. NULL for an anchor alone or nothing. malloc'd. */
+char *tui_link_url(const char *dest, size_t n);
+
+/* s[0..n) with each bare http(s) URL and each path that names an existing
+ * file or directory made an OSC 8 link (with an id, so a wrapped one stays
+ * one link); the visible text is unchanged and text already in a link is
+ * left alone. NULL when nothing was linked (or links are off); else malloc'd,
+ * its length in *outn. */
+char *tui_linkify(const char *s, size_t n, size_t *outn);
+
+/* Whether a click may hand url to the system opener: an http(s) or mailto
+ * URL, or a file:/// URL naming an existing directory or a regular file that
+ * is not executable and whose extension is not one the opener would run
+ * (.app, .command, .sh, .py, ...; Ghostty refuses the same). */
+int tui_link_safe(const char *url);
+
+/* The sequence that opens an OSC 8 link to url[0..n): ESC ] 8 ; id=ID ; URL
+ * ESC \, the id a hash of the URL so every piece of a wrapped link shares it.
+ * malloc'd. */
+char *tui_link_open(const char *url, size_t n);
 
 #endif

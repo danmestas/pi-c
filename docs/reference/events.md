@@ -10,13 +10,14 @@ one JSON object with a `type`.
 | `agent_settled` | RPC mode: the request and everything it queued have finished |
 | `turn_start` | a reply request starts |
 | `turn_end` | a reply request and its tool calls have finished |
-| `message_start` | a message starts |
+| `message_start` | a message starts; a user message from elsewhere carries `origin` (`remote:DEVICE` for a phone, or an inbox sender) |
 | `message_update` | streamed text or thinking |
 | `message_end` | a message is complete |
 | `tool_execution_start` | a tool call starts |
 | `tool_execution_update` | a tool call's partial output |
 | `tool_execution_end` | a tool call's result |
 | `auto_retry_start` | a failed reply request will be retried |
+| `credential_locked` | pic's, RPC mode: the model's key is sealed in the credential store, which is locked; `provider`; the prompt or compaction fails at once, and `unlock` opens the store |
 | `key_failure` | pic's, with `--hold-key-failures`: a reply was refused for its key; `request`, `provider`, `credential`, `label`, `state` (invalid, credit, limited), `status`, `until`, `errorMessage`; the request stays unfinished |
 | `compaction_start` | a compaction starts; `reason` (such as `lapse`) |
 | `compaction_end` | a compaction ends |

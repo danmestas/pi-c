@@ -318,13 +318,13 @@ typedef struct {
     pid_t pid;
     long long *procs; /* the sink's ids, by the child's numbers (1-based) */
     size_t nprocs;
-} slot;
+} par_slot;
 
 static int conflicts(const pic_par_call *a, const pic_par_call *b) {
     return a->key && b->key && (a->mutates || b->mutates) && strcmp(a->key, b->key) == 0;
 }
 
-static void tp_finish(slot *sl, pic_par_call *c, char *result, int is_error) {
+static void tp_finish(par_slot *sl, pic_par_call *c, char *result, int is_error) {
     if (sl->fd >= 0) {
         close(sl->fd);
         sl->fd = -1;
@@ -358,13 +358,13 @@ static void tp_finish(slot *sl, pic_par_call *c, char *result, int is_error) {
 }
 
 /* A call pic could not fork for runs here, the way a lone call does. */
-static void run_here(const char *workspace, slot *sl, pic_par_call *c) {
+static void run_here(const char *workspace, par_slot *sl, pic_par_call *c) {
     int is_error = 0;
     char *result = pic_toolset_run(workspace, c->tool, c->args, c->hooks, &is_error);
     tp_finish(sl, c, result, is_error);
 }
 
-static void start(const char *workspace, slot *slots, pic_par_call *calls, size_t n, size_t i) {
+static void start(const char *workspace, par_slot *slots, pic_par_call *calls, size_t n, size_t i) {
     int sv[2];
     pid_t pid, self = getpid();
     sigset_t stop, saved;
@@ -407,7 +407,7 @@ static void start(const char *workspace, slot *slots, pic_par_call *calls, size_
 }
 
 /* One frame from a running call; -1 when it ended (EOF or garbage). */
-static int serve(slot *sl, pic_par_call *c) {
+static int serve(par_slot *sl, pic_par_call *c) {
     const pic_tool_hooks *h = c->hooks;
     const pic_proc_sink *sink = pic_proc_sink_get();
     char type = 0, *payload = NULL;
@@ -524,13 +524,13 @@ static int serve(slot *sl, pic_par_call *c) {
 }
 
 void pic_par_run(const char *workspace, pic_par_call *calls, size_t n) {
-    slot *slots = calloc(n ? n : 1, sizeof *slots);
+    par_slot *slots = calloc(n ? n : 1, sizeof *slots);
     struct pollfd *p = calloc(n + 2, sizeof *p);
     if (!slots || !p) {
         free(slots);
         free(p);
         for (size_t i = 0; i < n && !pic_interrupted; i++) {
-            slot one = {WAITING, -1, 0, 0, 0, NULL, 0};
+            par_slot one = {WAITING, -1, 0, 0, 0, NULL, 0};
             run_here(workspace, &one, &calls[i]);
         }
         return;

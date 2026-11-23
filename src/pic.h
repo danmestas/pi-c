@@ -64,6 +64,12 @@ typedef struct pic_store {
      * request unfinished for the user to choose another key, model or wait
      * (the terminal's swap prompt), instead of failing it. */
     int hold_key_failures;
+    /* The reply streaming now, published for followers (pic_live_begin): its file, the journal's
+     * last entry when it began, and its descriptor (-1 before the first text, -2 when it cannot
+     * be written). NULL: no reply is streaming. */
+    char *live_path;
+    long long live_seq;
+    int live_fd;
     char err[PIC_ERR_CAP];
 } pic_store;
 
@@ -78,6 +84,14 @@ int pic_open_narrow(pic_store *s, const char *db_path);
 void pic_close(pic_store *s);
 /* SESSION's bell, <journal>.pic-leases/ID.bell (inbox.c rings it). */
 int pic_bell_path(pic_store *s, const char *session, char *out, size_t cap);
+/* SESSION's streamed reply, <journal>.pic-leases/ID.live (docs/dev/remote.md): made at the reply's
+ * first text, the line "pic-live 1 SEQ" (SEQ the journal's last entry when the reply began) and
+ * then the reply's text, appended as it arrives; removed when the reply ends. Not durable: it
+ * promises nothing. pic_live_begin removes one a dead process left. */
+int pic_live_path(pic_store *s, const char *session, char *out, size_t cap);
+void pic_live_begin(pic_store *s, const char *session, long long seq);
+void pic_live_text(pic_store *s, const char *text, size_t len);
+void pic_live_end(pic_store *s);
 /* A conversation's lease: the right to advance it (run its request, journal
  * work under way for it, cancel or compact it), held by one process at a
  * time and let go when the store closes or the process dies in any way.
@@ -112,6 +126,12 @@ int pic_check_deep(pic_store *s);
  * and size; they show as "[image removed]". DRY_RUN only counts. The images
  * and bytes, in *count and *bytes. Its own transaction; never during a run. */
 int pic_prune(pic_store *s, int dry_run, long long *count, long long *bytes);
+/* Retention of stored file bytes (pic_blob): drops those no pic_file_change
+ * names (a change's pre-image, a restore's target) once they were stored before this function's previous
+ * mark an hour or more ago, so bytes a restore stored and has yet to journal
+ * are safe; then moves the mark. DRY_RUN only counts. Called after pic_prune,
+ * in its own transaction. */
+int pic_prune_files(pic_store *s, int dry_run, long long *count, long long *bytes);
 
 /* One assistant message from a provider, in two forms. native is what the
  * provider sent, journaled verbatim and replayed byte for byte to the same
@@ -153,15 +173,16 @@ typedef struct pic_provider {
 } pic_provider;
 
 /* How long, in seconds, a prompt cache written for MODEL (NULL: any model,
- * the scripted provider) lives under cacheRetention, as the providers ask
- * for it: 300 for short; long is an hour where cache_control carries a ttl
- * (Anthropic) and 24 hours where prompt_cache_retention does (OpenAI), and
- * stays 300 for a model without long retention; 0 for none. */
+ * the scripted provider) lives under cacheRetention: 300 for short; for long,
+ * what the adapter registered for the model's API says its cache lives
+ * (provider_http.h), else an hour, staying 300 for a model without long
+ * retention; 0 for none. */
 long pic_cache_seconds(const pic_model *model);
 /* Scripted provider: turn N of a submission is line N+1 of the script. */
 int pic_provider_script(pic_provider *p, const char *script);
-/* A provider for a resolved model (models.h), over pic's own HTTPS stack;
- * url, when not NULL, replaces the model's endpoint (tests). thinking is the
+/* A provider for a resolved model (models.h), made by the adapter registered
+ * for its API (provider_http.h); url, when not NULL, replaces the model's
+ * endpoint (tests). thinking is the
  * requested level (NULL or "": Pi's default, medium), clamped to what the
  * model supports. */
 int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *thinking, const char *url,
@@ -170,8 +191,6 @@ int pic_provider_for_model(pic_provider *p, const pic_model *model, const char *
 /* Cross-provider conversion (transform.c), on a connection where
  * pic_transform_register has run. */
 int pic_transform_register(sqlite3 *db);
-/* Pi's neutral content from an Anthropic content array (malloc'd, or NULL). */
-char *pic_neutral_from_anthropic(sqlite3 *db, const char *native);
 /* The system prompt for a workspace, with its project instructions (malloc'd);
  * CONTEXT_WINDOW is the model's, in tokens (0: not known), which sizes the skill listing. */
 char *pic_system_prompt(const char *workspace, long context_window);
@@ -296,6 +315,9 @@ typedef struct pic_executor {
     int (*remove)(void *state, const char *name);
     /* Creates directory name, whose parent exists (EEXIST if it is there). */
     int (*mkdir)(void *state, const char *name);
+    /* Removes directory name when it is empty (ENOTEMPTY otherwise, ENOTDIR
+     * for anything but a directory). */
+    int (*rmdir)(void *state, const char *name);
     /* Calls cb for each entry of directory name but "." and ".."; a nonzero
      * return from cb stops the listing and is returned. */
     int (*list)(void *state, const char *name, int (*cb)(void *cb_state, const char *entry), void *cb_state);
@@ -461,13 +483,14 @@ char *pic_session_text(pic_store *s, int64_t submission, const char *column);
     "('The following is a summary of a branch that this conversation came back from:' || char(10) ||" \
     " char(10) || '<summary>' || char(10) || " col " || '</summary>')"
 /* pic_content(seq, body, shape, vision, first) (transform.c): a user or
- * tool_result entry's text and images as JSON in an adapter's or Pi's shape,
- * NULL when it has none; images before attachment FIRST go as text. */
+ * tool_result entry's text and images as JSON in an adapter's or Pi's shape
+ * (provider_http.h's pic_content_shape), NULL when it has none; images before
+ * attachment FIRST go as text. */
 /* A request's image budget: the newest images in its context, at most
  * PIC_REQUEST_IMAGES of them and PIC_REQUEST_IMAGE_BYTES of base64, go as
- * images, older ones as Pi's placeholder. Anthropic takes 32MB a request and
- * asks for 2000px images past 20 of them (pic does not resize); OpenAI
- * takes 50MB. 20MB leaves the rest of the request room. */
+ * images, older ones as Pi's placeholder. Both sit under the strictest
+ * bundled adapter's request limits (its file says which), leaving the rest
+ * of the request room. */
 #define PIC_REQUEST_IMAGES 20
 #define PIC_REQUEST_IMAGE_BYTES (20u << 20)
 /* Pi's ImageContent blocks ({"type":"image","data":BASE64,"mimeType"}) at
@@ -540,6 +563,8 @@ char *pic_answer_text(pic_store *s, const char *request_key); /* malloc'd, or NU
 int pic_dump(pic_store *s);
 /* pic usage --by-trial: cost and tokens summed by trial arm. */
 int pic_usage_by_trial(pic_store *s, int json, FILE *out);
+/* pic usage --by-tool: each tool's calls and failures, and the tokens and cost of the requests that called it. */
+int pic_usage_by_tool(pic_store *s, int json, FILE *out);
 
 /* File history (filelog.c): what write and edit found in a file before they
  * touched it and what they left (pic_file_change), and restores that put
@@ -569,7 +594,11 @@ int pic_file_state_same(const pic_file_state *st, int exists, const char *hash);
 int pic_filelog_recorded(pic_store *s, sqlite3_int64 effect);
 /* Inside a transaction: EFFECT found PATH as PRE (a replay keeps the first);
  * then left it as POST. */
-int pic_filelog_before(pic_store *s, sqlite3_int64 effect, const char *path, const pic_file_state *pre);
+int pic_filelog_before(pic_store *s, sqlite3_int64 effect, const char *path, const pic_file_state *pre, const char *made);
+/* The folders above PATH that are missing now, outermost first, one per line
+ * (malloc'd), or NULL when there are none: what a write to PATH would create.
+ * Read before the transaction that records it (pic_filelog_before's MADE). */
+char *pic_filelog_new_dirs(const char *path);
 int pic_filelog_after(pic_store *s, sqlite3_int64 effect, const pic_file_state *post);
 /* One file a restore puts back: to exist with MODE and the stored bytes
  * HASH, or to be absent. */
@@ -582,6 +611,10 @@ typedef struct {
      * (outcome changed) unless it is still that when the restore is journaled. */
     int expect_exists;
     const char *expect_hash;
+    /* The first change (pic_file_change id) of a write or edit this restore
+     * undoes, 0 if unknown: when the file is deleted, the folders those
+     * writes created go with it if they are empty. */
+    sqlite3_int64 since;
 } pic_restore_target;
 typedef struct {
     sqlite3_int64 id;
@@ -600,7 +633,7 @@ typedef struct {
  * caller found it is journaled as changed and left); then puts each file
  * back that is still as it was found, and, when FORK_AT >= 0, forks SESSION at
  * FORK_AT (0: a new, empty conversation) in the transaction that ends it.
- * Fault points restore-planned, restore-wrote, restore-done. */
+ * Fault points restore-bytes-stored, restore-planned, restore-wrote, restore-done. */
 int pic_restore(pic_store *s, const char *session, sqlite3_int64 to_seq, sqlite3_int64 undoes, sqlite3_int64 fork_at,
                 const pic_restore_target *t, size_t n, pic_restore_result *out);
 /* Finishes the restores of SESSION a dead process left started (pic_lease

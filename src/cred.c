@@ -32,6 +32,9 @@ static int unlocked;
 static unsigned char handed[PIC_CRED_KEY]; /* a key a parent handed over, not yet checked */
 static int have_handed;
 static int wipe_registered;
+static int no_terminal; /* the last ask for the passphrase failed for want of a terminal */
+static const char *given; /* a passphrase given by the caller (pic_cred_unlock_with), not asked */
+static size_t given_n;
 
 void pic_cred_wipe(void *p, size_t n) {
     volatile unsigned char *v = p;
@@ -131,22 +134,65 @@ void pic_cred_kdf(const void *pass, size_t n, const unsigned char *salt, size_t 
 
 static long long cred_now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
 
-/* The secret from the platform's source, as a 32-byte key: stretched when it
- * is a passphrase. 0, or -1 with err. */
-static int source_key(int fresh, const unsigned char *salt, size_t saltn, uint32_t iterations,
-                      unsigned char key[PIC_CRED_KEY], char *err, size_t errcap) {
+/* Where the passphrase comes from when no one types it: --passphrase-fd, or
+ * a command (PIC_PASSPHRASE_COMMAND, else the setting passphraseCommand). */
+static int pass_fd = -1;
+static char pass_cmd[1024];
+static char store_source[32]; /* the unlocked store's key source */
+static int typed;              /* this process unlocked it with a passphrase typed at a prompt */
+static int offered;
+static void (*offer_fn)(void);
+
+void pic_cred_passphrase_fd(int fd) { pass_fd = fd; }
+
+static const char *pass_command(void) {
+    const char *env = getenv("PIC_PASSPHRASE_COMMAND");
+    char *set;
+    if (env && *env) {
+        return env;
+    }
+    if ((set = pic_setting("passphraseCommand")) && *set) {
+        (void)snprintf(pass_cmd, sizeof pass_cmd, "%s", set);
+        free(set);
+        return pass_cmd;
+    }
+    free(set);
+    return NULL;
+}
+
+/* The secret from the platform's SOURCE, as a 32-byte key: stretched when it
+ * is a passphrase. *HOW (may be NULL) says how it came. 0, or -1 with err. */
+static int source_key(const char *source, int fresh, const unsigned char *salt, size_t saltn, uint32_t iterations,
+                      unsigned char key[PIC_CRED_KEY], int *how, char *err, size_t errcap) {
     const pic_platform *p = pic_platform_get();
     unsigned char secret[SECRET_CAP];
+    char id[1024] = "";
+    pic_secret_ask ask;
     size_t len = 0;
-    int stretch = 1, rc = -1;
+    int got = PIC_SECRET_PASSPHRASE, rc = -1;
     char why[200] = "";
+    no_terminal = 0;
+    if (given && strcmp(source, "passphrase") == 0) { /* pic_cred_unlock_with's passphrase */
+        if (how) {
+            *how = PIC_SECRET_PASSPHRASE;
+        }
+        pic_cred_kdf(given, given_n, salt, saltn, iterations, key);
+        return 0;
+    }
     if (!p->secret_key) {
         (void)snprintf(err, errcap, "this build has no source for the credential store's key");
         return -1;
     }
-    if (p->secret_key(fresh, secret, sizeof secret, &len, &stretch, why, sizeof why) != 0) {
+    (void)pic_userdb_path(id, sizeof id);
+    ask.source = source;
+    ask.id = id;
+    ask.fresh = fresh;
+    ask.fd = pass_fd;
+    ask.command = strcmp(source, "passphrase") == 0 && pass_fd < 0 ? pass_command() : NULL;
+    if (p->secret_key(&ask, secret, sizeof secret, &len, &got, why, sizeof why) != 0) {
+        no_terminal = strcmp(why, PIC_NO_TERMINAL) == 0;
         (void)snprintf(err, errcap, "cannot unlock the credential store: %s", why[0] ? why : "no key");
-    } else if (stretch) {
+    } else if (got != PIC_SECRET_KEY) {
         pic_cred_kdf(secret, len, salt, saltn, iterations, key);
         rc = 0;
     } else if (len == PIC_CRED_KEY) {
@@ -155,47 +201,191 @@ static int source_key(int fresh, const unsigned char *salt, size_t saltn, uint32
     } else {
         (void)snprintf(err, errcap, "the credential store's key source gave a key of the wrong size");
     }
+    if (how) {
+        *how = got;
+    }
     pic_cred_wipe(secret, sizeof secret);
     return rc;
 }
 
-/* Makes the store's master key: a salt, the key from the source (asked
- * twice), and the verifier. 0, or -1 with err. */
-static int create(sqlite3 *db, char *err, size_t errcap) {
-    unsigned char salt[SALT_BYTES], key[PIC_CRED_KEY], verifier[sizeof VERIFIER_TEXT - 1 + PIC_CRED_OVERHEAD];
-    sqlite3_stmt *q = NULL;
-    int rc = -1;
-    if (random_bytes(salt, sizeof salt) != 0) {
-        (void)snprintf(err, errcap, "no entropy for the credential store's salt");
-        return -1;
-    }
-    if (source_key(1, salt, sizeof salt, KDF_ITERATIONS, key, err, errcap) != 0) {
-        return -1;
-    }
-    if (pic_cred_seal(key, VERIFIER_AAD, VERIFIER_TEXT, sizeof VERIFIER_TEXT - 1, verifier) != 0) {
-        (void)snprintf(err, errcap, "no entropy for a nonce");
-    } else if (sqlite3_prepare_v2(db,
-                                  "INSERT INTO picu_credential_key(id, source, kdf, iterations, salt, verifier, created_ms)"
-                                  " VALUES(1, 'passphrase', ?1, ?2, ?3, ?4, ?5)",
-                                  -1, &q, NULL) != SQLITE_OK) {
-        (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+/* A new master key for the source WANT (NULL: the platform's choice for a
+ * new store, or a passphrase when one is given without a terminal): the key,
+ * the source's name, and the salt and iterations a passphrase is stretched
+ * with (iterations 0: a raw key, no salt). kept: the platform keeps it, and
+ * must drop it if the store does not take it. 0; 1 when QUIET and it would
+ * take a typed passphrase; -1 with err. */
+typedef struct {
+    unsigned char key[PIC_CRED_KEY], salt[SALT_BYTES];
+    char source[32];
+    uint32_t iterations;
+    int kept, how;
+} new_master;
+
+static int make_key(const char *want, int quiet, new_master *nm, char *err, size_t errcap) {
+    const pic_platform *p = pic_platform_get();
+    char id[1024] = "";
+    int r = 1;
+    memset(nm, 0, sizeof *nm);
+    nm->how = PIC_SECRET_KEY;
+    (void)pic_userdb_path(id, sizeof id);
+    if ((want && strcmp(want, "passphrase") == 0) || (!want && (given || pass_fd >= 0 || pass_command()))) {
+        (void)snprintf(nm->source, sizeof nm->source, "passphrase");
+    } else if (!p->secret_keep) {
+        (void)snprintf(nm->source, sizeof nm->source, "passphrase");
     } else {
-        sqlite3_bind_text(q, 1, KDF_NAME, -1, SQLITE_STATIC);
-        sqlite3_bind_int64(q, 2, KDF_ITERATIONS);
-        sqlite3_bind_blob(q, 3, salt, sizeof salt, SQLITE_STATIC);
-        sqlite3_bind_blob(q, 4, verifier, sizeof verifier, SQLITE_STATIC);
-        sqlite3_bind_int64(q, 5, cred_now_ms());
-        if (sqlite3_step(q) == SQLITE_DONE) {
-            remember(key);
-            rc = 0;
-        } else {
-            (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+        if (random_bytes(nm->key, sizeof nm->key) != 0) {
+            (void)snprintf(err, errcap, "no entropy for the credential store's key");
+            return -1;
+        }
+        r = p->secret_keep(want, id, nm->key, sizeof nm->key, nm->source, sizeof nm->source, err, errcap);
+        if (r < 0) {
+            pic_cred_wipe(nm, sizeof *nm);
+            return -1;
+        }
+        nm->kept = r == 0;
+    }
+    if (r == 1) { /* fetched from the source the platform named */
+        int pass = strcmp(nm->source, "passphrase") == 0;
+        if (pass && quiet && pass_fd < 0 && !pass_command()) {
+            return 1;
+        }
+        if (pass && random_bytes(nm->salt, sizeof nm->salt) != 0) {
+            (void)snprintf(err, errcap, "no entropy for the credential store's salt");
+            return -1;
+        }
+        nm->iterations = pass ? KDF_ITERATIONS : 0;
+        if (source_key(nm->source, 1, nm->salt, sizeof nm->salt, nm->iterations, nm->key, &nm->how, err, errcap) != 0) {
+            pic_cred_wipe(nm, sizeof *nm);
+            return -1;
         }
     }
+    return 0;
+}
+
+static void drop_key(const char *source) {
+    const pic_platform *p = pic_platform_get();
+    char id[1024] = "";
+    if (p->secret_drop && strcmp(source, "passphrase") != 0 && pic_userdb_path(id, sizeof id) == 0) {
+        p->secret_drop(source, id);
+    }
+}
+
+/* Writes NM's record into picu_credential_key (INSERT: the store's first). 0, or -1 with err. */
+static int write_record(sqlite3 *db, const new_master *nm, int insert, char *err, size_t errcap) {
+    unsigned char verifier[sizeof VERIFIER_TEXT - 1 + PIC_CRED_OVERHEAD];
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    if (pic_cred_seal(nm->key, VERIFIER_AAD, VERIFIER_TEXT, sizeof VERIFIER_TEXT - 1, verifier) != 0) {
+        (void)snprintf(err, errcap, "no entropy for a nonce");
+        return -1;
+    }
+    if (sqlite3_prepare_v2(db,
+                           insert ? "INSERT INTO picu_credential_key(id, source, kdf, iterations, salt, verifier, created_ms)"
+                                    " VALUES(1, ?6, ?1, ?2, ?3, ?4, ?5)"
+                                  : "UPDATE picu_credential_key SET source = ?6, kdf = ?1, iterations = ?2, salt = ?3,"
+                                    " verifier = ?4 WHERE id = 1",
+                           -1, &q, NULL) != SQLITE_OK) {
+        (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+        return -1;
+    }
+    sqlite3_bind_text(q, 1, nm->iterations ? KDF_NAME : "none", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 2, nm->iterations);
+    sqlite3_bind_blob(q, 3, nm->salt, nm->iterations ? (int)sizeof nm->salt : 0, SQLITE_STATIC);
+    sqlite3_bind_blob(q, 4, verifier, sizeof verifier, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 5, cred_now_ms());
+    sqlite3_bind_text(q, 6, nm->source, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_DONE && sqlite3_changes(db) == 1) {
+        rc = 0;
+    } else {
+        (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+    }
     sqlite3_finalize(q);
-    pic_cred_wipe(key, sizeof key);
     return rc;
 }
+
+/* Whether the store has its record: 1, 0, or -1. */
+static int has_record(sqlite3 *db) {
+    sqlite3_stmt *q = NULL;
+    int rc = -1, step;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM picu_credential_key WHERE id = 1", -1, &q, NULL) == SQLITE_OK) {
+        step = sqlite3_step(q);
+        rc = step == SQLITE_ROW ? 1 : step == SQLITE_DONE ? 0 : -1;
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
+/* Makes the store's master key in WANT (NULL: the platform's choice) and
+ * records it. A key kept outside the database is made under the database's
+ * write lock, so two processes making a store at once cannot keep one key
+ * and record another; a chosen passphrase is asked outside it. 0; 1 when
+ * QUIET and it would take a typed passphrase; 2 when another process made
+ * the store meanwhile; -1 with err. */
+static int create(sqlite3 *db, const char *want, int quiet, char *err, size_t errcap) {
+    new_master nm;
+    int r, locked = !(want && strcmp(want, "passphrase") == 0);
+    if (locked && sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+        return -1;
+    }
+    r = locked ? has_record(db) : 0;
+    if (r != 0) {
+        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        if (r < 0) {
+            (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+        }
+        return r > 0 ? 2 : -1;
+    }
+    r = make_key(want, quiet, &nm, err, errcap);
+    if (r != 0) {
+        if (locked) {
+            (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        }
+        return r;
+    }
+    if (write_record(db, &nm, 1, err, errcap) != 0 ||
+        (locked && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)) {
+        if (!err[0]) {
+            (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+        }
+        if (locked) {
+            (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        }
+        if (nm.kept) {
+            drop_key(nm.source);
+        }
+        pic_cred_wipe(&nm, sizeof nm);
+        return -1;
+    }
+    remember(nm.key);
+    (void)snprintf(store_source, sizeof store_source, "%s", nm.source);
+    typed = 0; /* a passphrase just chosen is not one to offer to stop asking for */
+    pic_cred_wipe(&nm, sizeof nm);
+    return 0;
+}
+
+void pic_cred_offer_register(void (*fn)(void)) { offer_fn = fn; }
+
+int pic_cred_offer_due(void) {
+    char *v;
+    int due;
+    if (!unlocked || !typed || offered || strcmp(store_source, "passphrase") != 0) {
+        return 0;
+    }
+    v = pic_setting("cred.offer");
+    due = !(v && strcmp(v, "declined") == 0);
+    free(v);
+    return due;
+}
+
+void pic_cred_offer_answer(int yes) {
+    offered = 1;
+    if (!yes) {
+        (void)pic_setting_set("cred.offer", "declined");
+    }
+}
+
+const char *pic_cred_source_name(void) { return unlocked ? store_source : ""; }
 
 /* Unlocks the store: 0; 1 when it has no master key yet (CREATE 0); -1 with
  * err. */
@@ -210,8 +400,8 @@ static int unlock(int create_if_new, char *err, size_t errcap) {
     if (!db) {
         return -1;
     }
-    if (sqlite3_prepare_v2(db, "SELECT kdf, iterations, salt, verifier FROM picu_credential_key WHERE id = 1", -1, &q,
-                           NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "SELECT kdf, iterations, salt, verifier, source FROM picu_credential_key WHERE id = 1", -1,
+                           &q, NULL) != SQLITE_OK) {
         (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
         return -1;
     }
@@ -219,44 +409,339 @@ static int unlock(int create_if_new, char *err, size_t errcap) {
     if (step == SQLITE_DONE) {
         sqlite3_finalize(q);
         if (create_if_new) {
-            return create(db, err, errcap);
+            int r = create(db, NULL, 0, err, errcap);
+            return r == 2 ? unlock(0, err, errcap) : r; /* another pic made it first: open that one */
         }
         (void)snprintf(err, errcap, "the credential store has no master key record (picu_credential_key)");
         return 1;
     }
     if (step != SQLITE_ROW) {
         (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
-    } else if (strcmp((const char *)sqlite3_column_text(q, 0), KDF_NAME) != 0 || sqlite3_column_int64(q, 1) < 1 ||
-               sqlite3_column_int64(q, 1) > 100000000) {
-        (void)snprintf(err, errcap, "the credential store uses a key derivation this pic does not know");
-    } else if ((size_t)sqlite3_column_bytes(q, 3) != sizeof check + PIC_CRED_OVERHEAD) {
-        (void)snprintf(err, errcap, "the credential store's verifier is damaged");
     } else {
-        const unsigned char *salt = sqlite3_column_blob(q, 2), *verifier = sqlite3_column_blob(q, 3);
-        int got, from_parent = have_handed;
-        if (have_handed) {
-            memcpy(key, handed, sizeof key);
-            pic_cred_wipe(handed, sizeof handed);
-            have_handed = 0;
-            got = 0;
+        const char *kdf = (const char *)sqlite3_column_text(q, 0), *source = (const char *)sqlite3_column_text(q, 4);
+        long long iterations = sqlite3_column_int64(q, 1);
+        int pass = source && strcmp(source, "passphrase") == 0;
+        if (!kdf || !source || strlen(source) >= sizeof store_source ||
+            (pass ? strcmp(kdf, KDF_NAME) != 0 || iterations < 1 || iterations > 100000000
+                  : strcmp(kdf, "none") != 0 || iterations != 0)) {
+            (void)snprintf(err, errcap, "the credential store uses a key derivation this pic does not know");
+        } else if ((size_t)sqlite3_column_bytes(q, 3) != sizeof check + PIC_CRED_OVERHEAD) {
+            (void)snprintf(err, errcap, "the credential store's verifier is damaged");
         } else {
-            got = source_key(0, salt, (size_t)sqlite3_column_bytes(q, 2), (uint32_t)sqlite3_column_int64(q, 1), key,
-                             err, errcap);
-        }
-        if (got == 0) {
-            if (pic_cred_open(key, VERIFIER_AAD, verifier, sizeof check + PIC_CRED_OVERHEAD, check) == 0) {
-                remember(key);
-                rc = 0;
+            const unsigned char *salt = sqlite3_column_blob(q, 2), *verifier = sqlite3_column_blob(q, 3);
+            int got, how = PIC_SECRET_KEY, from_parent = have_handed;
+            if (have_handed) {
+                memcpy(key, handed, sizeof key);
+                pic_cred_wipe(handed, sizeof handed);
+                have_handed = 0;
+                got = 0;
             } else {
-                (void)snprintf(err, errcap, from_parent ? "the key handed over by the parent pic does not open the credential store"
-                                                        : "wrong passphrase for the credential store");
+                got = source_key(source, 0, salt, (size_t)sqlite3_column_bytes(q, 2), (uint32_t)iterations, key, &how, err,
+                                 errcap);
+            }
+            if (got == 0) {
+                if (pic_cred_open(key, VERIFIER_AAD, verifier, sizeof check + PIC_CRED_OVERHEAD, check) == 0) {
+                    remember(key);
+                    (void)snprintf(store_source, sizeof store_source, "%s", source);
+                    typed = how == PIC_SECRET_TYPED;
+                    rc = 0;
+                } else if (from_parent) {
+                    (void)snprintf(err, errcap, "the key handed over by the parent pic does not open the credential store");
+                } else if (pass) {
+                    (void)snprintf(err, errcap, "wrong passphrase for the credential store");
+                } else {
+                    (void)snprintf(err, errcap, "the key in the %s source does not open the credential store", source);
+                }
             }
         }
     }
     sqlite3_finalize(q);
     pic_cred_wipe(key, sizeof key);
     pic_cred_wipe(check, sizeof check);
+    if (rc == 0 && offer_fn && pic_cred_offer_due()) {
+        offered = 1;
+        offer_fn();
+    }
     return rc;
+}
+
+/* The store's recorded key source into out ("" when it has none): 0, or -1. */
+static int recorded_source(char *out, size_t cap) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    out[0] = '\0';
+    if (db && sqlite3_prepare_v2(db, "SELECT source FROM picu_credential_key WHERE id = 1", -1, &q, NULL) == SQLITE_OK) {
+        int step = sqlite3_step(q);
+        if (step == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            (void)snprintf(out, cap, "%s", (const char *)sqlite3_column_text(q, 0));
+        }
+        rc = step == SQLITE_ROW || step == SQLITE_DONE ? 0 : -1;
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
+int pic_cred_quiet(char *err, size_t errcap) {
+    char source[32];
+    if (unlocked) {
+        return 0;
+    }
+    if (pass_fd >= 0 || pass_command()) { /* a passphrase that needs no one to type it */
+        return pic_cred_prepare(err, errcap);
+    }
+    if (recorded_source(source, sizeof source) != 0) {
+        (void)snprintf(err, errcap, "the credential store cannot be read");
+        return -1;
+    }
+    if (!source[0]) { /* new: the platform's choice, unless that is a passphrase */
+        sqlite3 *db = pic_userdb(err, errcap);
+        int r = db ? create(db, NULL, 1, err, errcap) : -1;
+        return r == 2 ? pic_cred_quiet(err, errcap) : r; /* another pic made it first */
+    }
+    if (strcmp(source, "passphrase") == 0 && !have_handed) {
+        return 1;
+    }
+    return unlock(0, err, errcap) == 0 ? 0 : -1;
+}
+
+/* ---- moving the key: pic auth rekey --------------------------------------- */
+
+/* A sealed row to move: its table, the key column's value and the AAD it is bound to. */
+typedef struct {
+    int table;
+    unsigned char *id;
+    int idn;
+    char aad[sizeof KEY_AAD + PIC_CRED_NAME_CAP + 64];
+    unsigned char *sealed;
+    int n;
+} sealed_row;
+
+static const struct {
+    const char *select, *update, *prefix;
+    int hex; /* the AAD names the key column in hex (a blob id) */
+} sealed_tables[] = {
+    {"SELECT name, sealed FROM picu_credential", "UPDATE picu_credential SET sealed = ?2 WHERE name = ?1", KEY_AAD, 0},
+    {"SELECT name, sealed FROM picu_remote_key", "UPDATE picu_remote_key SET sealed = ?2 WHERE name = ?1", "remote-key:", 0},
+    {"SELECT id, sealed FROM picu_remote_device", "UPDATE picu_remote_device SET sealed = ?2 WHERE id = ?1", "remote-device:", 1},
+};
+
+static void rows_free(sealed_row *rows, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        free(rows[i].id);
+        free(rows[i].sealed);
+    }
+    free(rows);
+}
+
+/* Every sealed row, read before any is rewritten. 0, or -1. */
+static int rows_load(sqlite3 *db, sealed_row **out, size_t *count) {
+    sealed_row *rows = NULL;
+    size_t n = 0, cap = 0;
+    for (int t = 0; t < (int)(sizeof sealed_tables / sizeof sealed_tables[0]); t++) {
+        sqlite3_stmt *q = NULL;
+        int step;
+        if (sqlite3_prepare_v2(db, sealed_tables[t].select, -1, &q, NULL) != SQLITE_OK) {
+            rows_free(rows, n);
+            return -1;
+        }
+        while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+            sealed_row *r;
+            int idn = sqlite3_column_bytes(q, 0), sn = sqlite3_column_bytes(q, 1);
+            if (n == cap) {
+                sealed_row *more = realloc(rows, (cap = cap ? cap * 2 : 16) * sizeof *rows);
+                if (!more) {
+                    break;
+                }
+                rows = more;
+            }
+            r = &rows[n];
+            memset(r, 0, sizeof *r);
+            r->table = t;
+            r->idn = idn;
+            r->n = sn;
+            r->id = malloc((size_t)idn + 1);
+            r->sealed = malloc(sn ? (size_t)sn : 1);
+            if (!r->id || !r->sealed) {
+                free(r->id);
+                free(r->sealed);
+                break;
+            }
+            n++;
+            memcpy(r->id, sqlite3_column_blob(q, 0), (size_t)idn);
+            r->id[idn] = '\0';
+            memcpy(r->sealed, sqlite3_column_blob(q, 1), (size_t)sn);
+            if (sealed_tables[t].hex) {
+                int k = snprintf(r->aad, sizeof r->aad, "%s", sealed_tables[t].prefix);
+                for (int i = 0; i < idn && k + 3 < (int)sizeof r->aad; i++) {
+                    k += snprintf(r->aad + k, sizeof r->aad - (size_t)k, "%02x", r->id[i]);
+                }
+            } else {
+                (void)snprintf(r->aad, sizeof r->aad, "%s%s", sealed_tables[t].prefix, (const char *)r->id);
+            }
+        }
+        sqlite3_finalize(q);
+        if (step != SQLITE_DONE) {
+            rows_free(rows, n);
+            return -1;
+        }
+    }
+    *out = rows;
+    *count = n;
+    return 0;
+}
+
+/* Reseals every row from the master key to KEY. *SKIPPED counts rows that
+ * did not open under the master key either (left as they are). 0, or -1. */
+static int reseal(sqlite3 *db, const unsigned char key[PIC_CRED_KEY], int *skipped, char *err, size_t errcap) {
+    sealed_row *rows = NULL;
+    size_t n = 0;
+    int rc = 0;
+    if (rows_load(db, &rows, &n) != 0) {
+        (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+        return -1;
+    }
+    no_core();
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        sealed_row *r = &rows[i];
+        size_t len = r->n >= PIC_CRED_OVERHEAD ? (size_t)r->n - PIC_CRED_OVERHEAD : 0;
+        unsigned char *plain = malloc(len ? len : 1), *box = malloc((size_t)r->n ? (size_t)r->n : 1);
+        sqlite3_stmt *q = NULL;
+        if (!plain || !box) {
+            (void)snprintf(err, errcap, "out of memory");
+            rc = -1;
+        } else if (r->n < PIC_CRED_OVERHEAD || pic_cred_open(master, r->aad, r->sealed, (size_t)r->n, plain) != 0) {
+            ++*skipped;
+        } else if (pic_cred_seal(key, r->aad, plain, len, box) != 0) {
+            (void)snprintf(err, errcap, "no entropy for a nonce");
+            rc = -1;
+        } else if (sqlite3_prepare_v2(db, sealed_tables[r->table].update, -1, &q, NULL) != SQLITE_OK) {
+            (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+            rc = -1;
+        } else {
+            if (sealed_tables[r->table].hex) {
+                sqlite3_bind_blob(q, 1, r->id, r->idn, SQLITE_STATIC);
+            } else {
+                sqlite3_bind_text(q, 1, (const char *)r->id, r->idn, SQLITE_STATIC);
+            }
+            sqlite3_bind_blob(q, 2, box, r->n, SQLITE_STATIC);
+            if (sqlite3_step(q) != SQLITE_DONE) {
+                (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+                rc = -1;
+            }
+        }
+        sqlite3_finalize(q);
+        if (plain) {
+            pic_cred_wipe(plain, len);
+        }
+        free(plain);
+        free(box);
+    }
+    rows_free(rows, n);
+    return rc;
+}
+
+/* Inside the rekey's transaction: the record's verifier still opens under the
+ * key this process holds (no other pic moved the key since it unlocked). 0, or -1 with err. */
+static int still_ours(sqlite3 *db, char *err, size_t errcap) {
+    sqlite3_stmt *q = NULL;
+    unsigned char check[sizeof VERIFIER_TEXT - 1];
+    int rc = -1;
+    if (sqlite3_prepare_v2(db, "SELECT verifier FROM picu_credential_key WHERE id = 1", -1, &q, NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW && (size_t)sqlite3_column_bytes(q, 0) == sizeof check + PIC_CRED_OVERHEAD &&
+        pic_cred_open(master, VERIFIER_AAD, sqlite3_column_blob(q, 0), sizeof check + PIC_CRED_OVERHEAD, check) == 0) {
+        rc = 0;
+    } else {
+        (void)snprintf(err, errcap, "another pic moved the credential store's key just now: run this again");
+    }
+    sqlite3_finalize(q);
+    pic_cred_wipe(check, sizeof check);
+    return rc;
+}
+
+int pic_cred_rekey(const char *target, char *source, size_t scap, int *skipped, char *err, size_t errcap) {
+    sqlite3 *db = pic_userdb(err, errcap);
+    new_master nm;
+    char old[sizeof store_source];
+    int rc, made = 0, pass;
+    *skipped = 0;
+    if (!db) {
+        return -1;
+    }
+    if (!unlocked) {
+        rc = unlock(0, err, errcap);
+        if (rc == 1) { /* a new store is made in the source asked for */
+            int r = create(db, target ? target : "", 0, err, errcap);
+            if (r == 2) {
+                (void)snprintf(err, errcap, "another pic made the credential store just now: run this again");
+            }
+            if (r != 0) {
+                return -1;
+            }
+            (void)snprintf(source, scap, "%s", store_source);
+            return 0;
+        }
+        if (rc != 0) {
+            return -1;
+        }
+    }
+    if (target && strcmp(target, store_source) == 0 && strcmp(target, "passphrase") != 0) {
+        (void)snprintf(source, scap, "%s", store_source);
+        return 2;
+    }
+    /* A passphrase is asked before the write lock is taken; a key kept outside the database is
+     * made under it, so two rekeys at once cannot leave the keychain holding the loser's key. */
+    pass = target && strcmp(target, "passphrase") == 0;
+    if (pass && make_key(target, 0, &nm, err, errcap) != 0) {
+        return -1;
+    }
+    (void)snprintf(old, sizeof old, "%s", store_source);
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+        if (pass) {
+            pic_cred_wipe(&nm, sizeof nm);
+        }
+        return -1;
+    }
+    rc = still_ours(db, err, errcap);
+    if (rc == 0 && !pass) {
+        made = make_key(target ? target : "", 0, &nm, err, errcap) == 0; /* "": a key the platform keeps, its choice */
+        rc = made ? 0 : -1;
+        if (!made) {
+            (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            return -1;
+        }
+    } else if (rc != 0) {
+        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        if (pass) {
+            pic_cred_wipe(&nm, sizeof nm);
+        }
+        return -1;
+    }
+    if (reseal(db, nm.key, skipped, err, errcap) != 0 || write_record(db, &nm, 0, err, errcap) != 0 ||
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        if (!err[0]) {
+            (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+        }
+        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        rc = -1;
+    }
+    if (rc != 0) {
+        if (nm.kept && strcmp(nm.source, old) != 0) {
+            drop_key(nm.source);
+        }
+        pic_cred_wipe(&nm, sizeof nm);
+        return -1;
+    }
+    remember(nm.key);
+    (void)snprintf(store_source, sizeof store_source, "%s", nm.source);
+    typed = 0;
+    if (strcmp(old, nm.source) != 0) {
+        drop_key(old);
+    }
+    (void)snprintf(source, scap, "%s", nm.source);
+    pic_cred_wipe(&nm, sizeof nm);
+    return 0;
 }
 
 int pic_cred_state(void) {
@@ -283,6 +768,86 @@ int pic_cred_unlock(char *err, size_t errcap) {
         return -1;
     }
     return rc;
+}
+
+int pic_cred_unlock_with(const char *pass, size_t n, int *created, char *err, size_t errcap) {
+    int fresh = pic_cred_state() == PIC_CRED_NEW, rc;
+    *created = 0;
+    if (unlocked) {
+        return 0;
+    }
+    if (n == 0 || n > SECRET_CAP) {
+        (void)snprintf(err, errcap, "the passphrase is empty or longer than %d bytes", SECRET_CAP);
+        return -1;
+    }
+    given = pass;
+    given_n = n;
+    rc = unlock(1, err, errcap);
+    given = NULL;
+    given_n = 0;
+    *created = rc == 0 && fresh;
+    return rc == 0 ? 0 : -1;
+}
+
+int pic_cred_reset(char *err, size_t errcap) {
+    sqlite3 *db = pic_userdb(err, errcap);
+    char source[32] = "";
+    if (!db) {
+        return -1;
+    }
+    (void)recorded_source(source, sizeof source); /* the key kept outside the database goes too */
+    /* Every row sealed under the master key goes with it: nothing could open them again. The
+     * health of stored rows and the choice of a stored key go too; a variable's stay. */
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+        return -1;
+    }
+    if (sqlite3_exec(db,
+                     "DELETE FROM picu_credential;"
+                     "DELETE FROM picu_credential_health WHERE name NOT LIKE 'env:%';"
+                     "DELETE FROM picu_setting WHERE key LIKE 'activeKey:%' AND value NOT IN ('env', 'file');"
+                     "DELETE FROM picu_setting WHERE key = 'cred.offer';"
+                     "DELETE FROM picu_remote_key;"
+                     "DELETE FROM picu_remote_device;",
+                     NULL, NULL, NULL) != SQLITE_OK) {
+        (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return -1;
+    }
+    if (sqlite3_exec(db, "DELETE FROM picu_credential_key; COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return -1;
+    }
+    if (source[0]) {
+        drop_key(source);
+    }
+    wipe_all();
+    return 0;
+}
+
+int pic_cred_box(const char *aad, const void *pt, size_t n, unsigned char *out, char *err, size_t errcap) {
+    if (!unlocked) {
+        (void)snprintf(err, errcap, "the credential store is locked");
+        return -1;
+    }
+    if (pic_cred_seal(master, aad, pt, n, out) != 0) {
+        (void)snprintf(err, errcap, "no entropy for a nonce");
+        return -1;
+    }
+    return 0;
+}
+
+int pic_cred_unbox(const char *aad, const unsigned char *in, size_t n, void *pt, char *err, size_t errcap) {
+    if (!unlocked) {
+        (void)snprintf(err, errcap, "the credential store is locked");
+        return -1;
+    }
+    if (n < PIC_CRED_OVERHEAD || pic_cred_open(master, aad, in, n, pt) != 0) {
+        (void)snprintf(err, errcap, "a sealed row does not open under the store's key");
+        return -1;
+    }
+    return 0;
 }
 
 /* ---- rows ---------------------------------------------------------------- */
@@ -673,6 +1238,11 @@ static int stored_key(const char *provider, char *buf, size_t cap, char *err, si
             rc = -1;
         } else if (expires - cred_now_ms() <= OAUTH_MARGIN_MS) {
             rc = refresh_locked(provider, NULL, buf, cap, err, errcap);
+            /* An early refresh that fails (a dropped connection, say) leaves the token it was to
+             * replace: while that is still good it serves, and the next request refreshes again. */
+            if (rc != 0 && expires > cred_now_ms() && oauth_fields(plain, buf, cap, &expires) == 0) {
+                rc = header_safe("the access token", buf, PIC_CRED_TOKEN_CAP, err, errcap) == 0 ? 0 : -1;
+            }
         } else {
             rc = header_safe("the access token", buf, PIC_CRED_TOKEN_CAP, err, errcap) == 0 ? 0 : -1;
         }
@@ -700,11 +1270,11 @@ static struct {
     char provider[PIC_CRED_PROVIDER_CAP], label[PIC_CRED_LABEL_CAP];
 } cred_overrides[CRED_OVERRIDES];
 
-void pic_cred_override(const char *provider, const char *label) {
+int pic_cred_override(const char *provider, const char *label) {
     int free_slot = -1;
     if (!provider) {
         memset(cred_overrides, 0, sizeof cred_overrides);
-        return;
+        return 0;
     }
     for (int i = 0; i < CRED_OVERRIDES; i++) {
         if (strcmp(cred_overrides[i].provider, provider) == 0) {
@@ -715,8 +1285,11 @@ void pic_cred_override(const char *provider, const char *label) {
             free_slot = i;
         }
     }
-    if (free_slot < 0 || strlen(provider) >= PIC_CRED_PROVIDER_CAP || (label && strlen(label) >= PIC_CRED_LABEL_CAP)) {
-        return;
+    if (strlen(provider) >= PIC_CRED_PROVIDER_CAP || (label && strlen(label) >= PIC_CRED_LABEL_CAP)) {
+        return -1;
+    }
+    if (free_slot < 0) {
+        return label ? -1 : 0; /* every slot is taken by other providers: nothing to set, nothing to clear */
     }
     if (!label) {
         cred_overrides[free_slot].provider[0] = cred_overrides[free_slot].label[0] = '\0';
@@ -724,6 +1297,7 @@ void pic_cred_override(const char *provider, const char *label) {
         (void)snprintf(cred_overrides[free_slot].provider, sizeof cred_overrides[free_slot].provider, "%s", provider);
         (void)snprintf(cred_overrides[free_slot].label, sizeof cred_overrides[free_slot].label, "%s", label);
     }
+    return 0;
 }
 
 /* PROVIDER's label for this process, or NULL. */
@@ -1169,10 +1743,12 @@ int pic_cred_health_note(const char *name, const pic_key_health *h) {
     }
     /* A failure seen again keeps the time it was first seen ("out of credit since"). */
     if (sqlite3_prepare_v2(db,
-                           "INSERT INTO picu_credential_health(name, state, reason, status, until_ms, checked_ms, remaining)"
-                           " VALUES(?1, ?2, nullif(?3, ''), nullif(?4, 0), nullif(?5, 0), ?6, ?7)"
+                           "INSERT INTO picu_credential_health(name, state, reason, status, until_ms, checked_ms, remaining, unit, probed_ms)"
+                           " VALUES(?1, ?2, nullif(?3, ''), nullif(?4, 0), nullif(?5, 0), ?6, ?7, nullif(?8, ''), nullif(?9, 0))"
                            " ON CONFLICT(name) DO UPDATE SET reason = excluded.reason, status = excluded.status,"
                            " until_ms = excluded.until_ms, remaining = coalesce(excluded.remaining, remaining),"
+                           " unit = CASE WHEN excluded.remaining IS NULL THEN unit ELSE excluded.unit END,"
+                           " probed_ms = coalesce(excluded.probed_ms, probed_ms),"
                            " checked_ms = CASE WHEN state = excluded.state AND state != 'ok' THEN checked_ms"
                            "   ELSE excluded.checked_ms END, state = excluded.state",
                            -1, &q, NULL) == SQLITE_OK) {
@@ -1185,6 +1761,8 @@ int pic_cred_health_note(const char *name, const pic_key_health *h) {
         if (h->has_remaining) {
             sqlite3_bind_double(q, 7, h->remaining);
         }
+        sqlite3_bind_text(q, 8, h->currency, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 9, h->probed_ms);
         rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
     }
     sqlite3_finalize(q);
@@ -1207,7 +1785,7 @@ int pic_cred_health_of(const char *name, pic_key_health *h) {
     int found = 0;
     memset(h, 0, sizeof *h);
     if (db && name && sqlite3_prepare_v2(db, "SELECT state, coalesce(reason, ''), coalesce(status, 0), coalesce(until_ms, 0),"
-                                             " checked_ms, remaining FROM picu_credential_health WHERE name = ?1",
+                                             " checked_ms, remaining, coalesce(unit, ''), coalesce(probed_ms, 0) FROM picu_credential_health WHERE name = ?1",
                                          -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW) {
@@ -1225,11 +1803,35 @@ int pic_cred_health_of(const char *name, pic_key_health *h) {
                 h->remaining = sqlite3_column_double(q, 5);
                 h->has_remaining = 1;
             }
+            (void)snprintf(h->currency, sizeof h->currency, "%s", (const char *)sqlite3_column_text(q, 6));
+            h->probed_ms = sqlite3_column_int64(q, 7);
             found = 1;
         }
     }
     sqlite3_finalize(q);
     return found;
+}
+
+int pic_cred_health_probed(const char *name, long long now_ms, int status, const char *reason) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    if (!db || !name || !*name) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(db,
+                           "INSERT INTO picu_credential_health(name, state, reason, status, checked_ms, probed_ms)"
+                           " VALUES(?1, 'other', nullif(?2, ''), nullif(?3, 0), ?4, ?4)"
+                           " ON CONFLICT(name) DO UPDATE SET probed_ms = excluded.probed_ms",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, reason ? reason : "", -1, SQLITE_STATIC);
+        sqlite3_bind_int(q, 3, status);
+        sqlite3_bind_int64(q, 4, now_ms);
+        rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
+    }
+    sqlite3_finalize(q);
+    return rc;
 }
 
 /* ---- reading a refusal ------------------------------------------------------ */
@@ -1325,6 +1927,22 @@ void pic_cred_key_until(long long until_ms, long long now_ms, char *out, size_t 
     (void)snprintf(out, cap, "in %lld min", (until_ms - now_ms + 59999) / 60000);
 }
 
+/* What a request whose credential is sealed is told when there is no terminal to ask for the
+ * passphrase on: the ways out, in one sentence. */
+static void locked_sentence(const char *provider, const char *env, int oauth, char *err, size_t errcap) {
+    if (env && *env) {
+        (void)snprintf(err, errcap,
+                       "the %s for %s is sealed in the credential store and there is no terminal to ask for its"
+                       " passphrase: export %s and run `pic auth use %s env`, or see `pic help credentials`",
+                       oauth ? "sign-in" : "key", provider, env, provider);
+    } else {
+        (void)snprintf(err, errcap,
+                       "the %s for %s is sealed in the credential store and there is no terminal to ask for its"
+                       " passphrase: see `pic help credentials`",
+                       oauth ? "sign-in" : "key", provider);
+    }
+}
+
 int pic_cred_get_as(const char *provider, const char *env, const char *literal, char *buf, size_t cap, pic_cred_used *used,
                     char *err, size_t errcap) {
     cred_choice c;
@@ -1341,6 +1959,10 @@ int pic_cred_get_as(const char *provider, const char *env, const char *literal, 
     if (c.source == PIC_CRED_STORED_KEY || c.source == PIC_CRED_STORED_OAUTH) {
         char why[256] = "";
         int got = stored_key(c.row, buf, cap, why, sizeof why);
+        if (got < 0 && no_terminal && !unlocked) {
+            locked_sentence(provider, env, c.source == PIC_CRED_STORED_OAUTH, err, errcap);
+            return -1;
+        }
         if (got != 0) {
             /* a stored credential owns the provider: no fall back to the variable */
             (void)snprintf(err, errcap, "%s", got < 0 ? why : "the stored key went away while it was read");
@@ -1382,6 +2004,25 @@ int pic_cred_get_as(const char *provider, const char *env, const char *literal, 
 int pic_cred_get(const char *provider, const char *env, const char *literal, char *buf, size_t cap, char *err,
                  size_t errcap) {
     return pic_cred_get_as(provider, env, literal, buf, cap, NULL, err, errcap);
+}
+
+int pic_cred_ready(const char *provider, const char *env, const char *literal, char *err, size_t errcap) {
+    int oauth;
+    if (!pic_cred_needs_unlock(provider, env, literal)) {
+        return 0;
+    }
+    oauth = pic_cred_source_of(provider, env, literal) == PIC_CRED_STORED_OAUTH;
+    switch (unlock(0, err, errcap)) {
+    case 0:
+    case 1: /* rows but no master key record: the request's own read names the way out */
+        return 0;
+    default:
+        if (!no_terminal) {
+            return -1;
+        }
+        locked_sentence(provider, env, oauth, err, errcap);
+        return PIC_CRED_NO_TTY;
+    }
 }
 
 int pic_cred_needs_unlock(const char *provider, const char *env, const char *literal) {

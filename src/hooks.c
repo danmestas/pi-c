@@ -810,8 +810,7 @@ int pic_hooks_end_owned(pic_store *s, const char *reason) {
         return 0;
     }
     if (sqlite3_prepare_v2(s->db,
-                           "SELECT session_id FROM pic_hook_run r WHERE event = 'SessionStart' AND owner = ?1"
-                           " AND EXISTS (SELECT 1 FROM pic_session WHERE id = r.session_id)"
+                           "SELECT session_id FROM pic_hook_run WHERE event = 'SessionStart' AND owner = ?1"
                            " GROUP BY session_id ORDER BY min(id)",
                            -1, &q, NULL) != SQLITE_OK) {
         return hk_sql_fail(s);

@@ -12,7 +12,12 @@
 /* Body bytes as they arrive. Nonzero stops the response; feed returns it. */
 typedef int (*pic_http_body_fn)(void *ctx, const char *bytes, size_t n);
 
-typedef struct {
+typedef struct pic_http_resp pic_http_resp;
+/* The final response's headers are in (R's status and headers set), before any body byte.
+ * Nonzero stops the response; feed returns it. */
+typedef int (*pic_http_head_fn)(void *ctx, const pic_http_resp *r);
+
+struct pic_http_resp {
     int state;               /* internal */
     int status;              /* final status code, once headers are done */
     char retry_after[32];    /* Retry-After value, if any */
@@ -20,11 +25,13 @@ typedef struct {
     char content_type[128];  /* Content-Type, if any */
     char etag[128];          /* ETag, if any */
     char last_modified[64];  /* Last-Modified, if any */
+    char peer[8];            /* Pic-Peer, if any (remote control's relay) */
     /* The rate-limit headers (every one whose name has "ratelimit" in it,
      * the vendors' prefixes alike), one "name: value" line each, the name
      * lowercased; what does not fit is dropped whole. */
     char ratelimit[1024];
     pic_http_body_fn on_body;
+    pic_http_head_fn on_head; /* NULL unless set after pic_http_resp_init; gets ctx too */
     void *ctx;
     char line[8192];
     size_t line_len;
@@ -32,7 +39,7 @@ typedef struct {
     unsigned long long remaining; /* bytes left of the body or chunk */
     int chunked, has_length, body_started;
     char err[160];
-} pic_http_resp;
+};
 
 void pic_http_resp_init(pic_http_resp *r, pic_http_body_fn on_body, void *ctx);
 /* 0, a callback's nonzero value, or -1 on a malformed response (r->err). */
@@ -55,4 +62,8 @@ int pic_http_post(pic_net *net, const char *url, const char *const *headers, siz
 int pic_http_get(pic_net *net, const char *url, const char *const *headers, size_t nheaders, pic_http_resp *r,
                  int idle_seconds, int deadline_seconds, char *err, size_t errcap);
 
+/* Any METHOD (PUT, DELETE), with BODY (NULL: none, no Content-Length) as pic_http_post. */
+int pic_http_request(pic_net *net, const char *method, const char *url, const char *const *headers, size_t nheaders,
+                     const char *body, size_t body_len, pic_http_resp *r, int idle_seconds, int deadline_seconds,
+                     char *err, size_t errcap);
 #endif

@@ -27,7 +27,7 @@ another machine, it cannot reach that address: copy the address it ends on and p
 prompt. A sign-in that is not finished within five minutes is given up.
 
 The sign-in's tokens are sealed in `~/.pic/pic.sqlite` exactly as an API key is (see
-[credentials](credentials.md)), so the store's passphrase is asked for first. pic never prints or
+[credentials](credentials.md)), so a store with a passphrase asks for it first. pic never prints or
 logs a token. The access token is refreshed shortly before it expires, and again if a request is
 refused with it; one pic process refreshes at a time, so several running at once share the new
 token. A refresh that fails (the sign-in was revoked, say) names `pic auth login` to sign in again.

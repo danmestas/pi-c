@@ -4,6 +4,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -371,17 +373,35 @@ void pic_net_free(pic_net *n) {
 
 /* ---- name lookup and TCP ---------------------------------------------------- */
 
-/* getaddrinfo has no time limit, so it runs in a child that sends what it
- * found and exits. A fork without exec: pic runs no threads. */
-static void resolve_child(int fd, const char *host, const char *port) {
+/* getaddrinfo has no time limit, so it runs in a thread that sends what it
+ * found down a socket. Not a forked child: since macOS 26 the resolver uses
+ * Objective-C, which aborts a child forked from a process with threads.
+ * A lookup given up on is left to finish on its own; it owns its copy of
+ * the name, and its writes to the closed socket fail without SIGPIPE. */
+typedef struct {
+    int fd;
+    char host[256];
+    char port[8];
+} resolve_job;
+
+static void resolve_send(int fd, const addr_rec *a) {
+#ifdef MSG_NOSIGNAL
+    (void)!send(fd, a, sizeof *a, MSG_NOSIGNAL);
+#else
+    (void)!send(fd, a, sizeof *a, 0);
+#endif
+}
+
+static void *resolve_main(void *arg) {
+    resolve_job *j = arg;
     struct addrinfo hints, *res = NULL;
     addr_rec a;
     memset(&hints, 0, sizeof hints);
     memset(&a, 0, sizeof a);
     hints.ai_socktype = SOCK_STREAM;
-    a.err = getaddrinfo(host, port, &hints, &res);
+    a.err = getaddrinfo(j->host, j->port, &hints, &res);
     if (a.err != 0) {
-        (void)!write(fd, &a, sizeof a);
+        resolve_send(j->fd, &a);
     }
     for (const struct addrinfo *r = res; r; r = r->ai_next) {
         if (r->ai_addrlen > sizeof a.addr) {
@@ -392,31 +412,53 @@ static void resolve_child(int fd, const char *host, const char *port) {
         a.protocol = r->ai_protocol;
         a.len = (uint32_t)r->ai_addrlen;
         memcpy(&a.addr, r->ai_addr, r->ai_addrlen);
-        (void)!write(fd, &a, sizeof a);
+        resolve_send(j->fd, &a);
     }
-    _exit(0);
+    if (res) {
+        freeaddrinfo(res);
+    }
+    close(j->fd);
+    free(j);
+    return NULL;
 }
 
 static int lookup(pic_net *n, const char *host, int port, addr_rec *addrs) {
     char p[8];
     int sv[2], count = -1;
-    pid_t pid;
     (void)snprintf(p, sizeof p, "%d", port);
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
         return why(n, "cannot look up %s: %s", host, strerror(errno));
     }
-    pid = fork();
-    if (pid < 0) {
-        int e = errno;
-        close(sv[0]);
-        close(sv[1]);
-        return why(n, "cannot look up %s: fork: %s", host, strerror(e));
+    {
+        resolve_job *j = calloc(1, sizeof *j);
+        pthread_t th;
+        pthread_attr_t at;
+        int ok = 0, e = ENOMEM;
+        if (j && strlen(host) < sizeof j->host) {
+            j->fd = sv[1];
+            (void)snprintf(j->host, sizeof j->host, "%s", host);
+            (void)snprintf(j->port, sizeof j->port, "%s", p);
+#ifdef SO_NOSIGPIPE
+            {
+                int one = 1;
+                (void)setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+            }
+#endif
+            if (pthread_attr_init(&at) == 0) {
+                (void)pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+                e = pthread_create(&th, &at, resolve_main, j);
+                ok = e == 0;
+                (void)pthread_attr_destroy(&at);
+            }
+        }
+        if (!ok) {
+            const char *msg = j && strlen(host) >= sizeof j->host ? "the name is too long" : strerror(e);
+            free(j);
+            close(sv[0]);
+            close(sv[1]);
+            return why(n, "cannot look up %s: %s", host, msg);
+        }
     }
-    if (pid == 0) {
-        close(sv[0]);
-        resolve_child(sv[1], host, p);
-    }
-    close(sv[1]);
     {
         size_t got = 0;
         ssize_t r = 1;
@@ -439,9 +481,7 @@ static int lookup(pic_net *n, const char *host, int port, addr_rec *addrs) {
                                         : (int)(got / sizeof *addrs);
         }
     }
-    (void)kill(pid, SIGKILL); /* one still busy is stopped; one that ended is reaped */
-    (void)waitpid(pid, NULL, 0);
-    close(sv[0]);
+    close(sv[0]); /* a lookup still busy finishes on its own and frees itself */
     return count;
 }
 
@@ -525,7 +565,9 @@ static int ll_write(void *ctx, const unsigned char *buf, size_t len) {
 static int tls_failure(pic_net *n, const char *step) {
     int e = br_ssl_engine_last_error(&n->cc.eng);
     if (e == BR_ERR_OK || e == BR_ERR_IO) {
-        return why(n, "%s: %.200s", step, n->err);
+        char cause[sizeof n->err];
+        (void)snprintf(cause, sizeof cause, "%s", n->err); /* why writes n->err: not read and written at once */
+        return why(n, "%s: %.200s", step, cause);
     }
     n->failed_tls = 1;
     if (e == BR_ERR_X509_EXPIRED) {

@@ -269,6 +269,12 @@ static const char files_sql[] =
     "CREATE INDEX IF NOT EXISTS pic_file_change_restore ON pic_file_change(restore_id);"
     /* File bytes, once per distinct content (hash: SHA3-256, hex); sqlar rule. */
     "CREATE TABLE IF NOT EXISTS pic_blob(hash TEXT PRIMARY KEY, sz INTEGER NOT NULL, data BLOB NOT NULL);"
+    /* pic prune asks which bytes a change or restore names. */
+    "CREATE INDEX IF NOT EXISTS pic_file_change_pre ON pic_file_change(pre_hash);"
+    "CREATE INDEX IF NOT EXISTS pic_file_change_post ON pic_file_change(post_hash);"
+    /* Folders tied to a change: those a write created (they were missing when
+     * its call started), and, on a restore's file, those to remove with it. */
+    "CREATE TABLE IF NOT EXISTS pic_file_dir(change_id INTEGER NOT NULL, path TEXT NOT NULL, PRIMARY KEY(change_id, path));"
     /* A rewind's file restore of conversation session_id to before entry
      * to_seq, or the undoing of restore undoes. Journaled with its files
      * before any is touched; a dead process's started one is finished by the
@@ -582,7 +588,9 @@ int pic_lease(pic_store *s, const char *session, int wait_ms) {
             char pid[32];
             int n = snprintf(pid, sizeof pid, "%ld\n", (long)getpid());
             if (write(fd, pid, (size_t)n) != n) {
-                (void)ftruncate(fd, 0);
+                if (ftruncate(fd, 0) != 0) {
+                    /* a lease file that cannot be emptied names no live pid: the lock decides */
+                }
             }
             close(fd);
         }
@@ -676,6 +684,40 @@ static int recover_abandoned(pic_store *s) {
     return rc;
 }
 
+/* Version 3's reply content in the neutral form, as the Messages API adapter
+ * derived it when version 4 was cut. A frozen copy: the migration must read
+ * old journals the same way whatever the adapter does later. */
+static char *v3_neutral(sqlite3 *db, const char *native) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT CASE json_extract(value,'$.type')"
+            " WHEN 'text' THEN json_object('type','text','text',json_extract(value,'$.text'))"
+            " WHEN 'thinking' THEN json_object('type','thinking','thinking',coalesce(json_extract(value,'$.thinking'),''),"
+            "   'signature',json_extract(value,'$.signature'))"
+            " WHEN 'redacted_thinking' THEN json_object('type','thinking','thinking','','signature',"
+            "   json_extract(value,'$.data'),'redacted',json('true'))"
+            " WHEN 'tool_use' THEN json_object('type','toolCall','id',coalesce(json_extract(value,'$.id'),''),"
+            "   'name',coalesce(json_extract(value,'$.name'),''),'arguments',"
+            "   CASE json_type(value,'$.input') WHEN 'object' THEN json(json_extract(value,'$.input'))"
+            "   ELSE json_object('pic_invalid_input', json_extract(value,'$.input')) END)"
+            " END AS x FROM json_each(?1) ORDER BY key) WHERE x IS NOT NULL",
+            -1, &q, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    sqlite3_bind_text(q, 1, native, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+        const char *t = (const char *)sqlite3_column_text(q, 0);
+        out = malloc(strlen(t) + 1);
+        if (out) {
+            memcpy(out, t, strlen(t) + 1);
+        }
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
 /* Brings an older journal up to the current schema inside the open
  * transaction, so a crash leaves it either untouched or fully migrated.
  * Version 3 kept only the Anthropic content of each reply: it becomes the
@@ -691,14 +733,14 @@ static int migrate_from_3(pic_store *s) {
                     " WHERE kind IN ('assistant','answer');") != 0) {
         return -1;
     }
-    /* The neutral form, derived as the Anthropic adapter derives it now. */
+    /* The neutral form, derived as the Anthropic adapter derived it then. */
     if (sqlite3_prepare_v2(s->db, "SELECT seq, native FROM pic_entry WHERE kind IN ('assistant','answer')", -1, &q,
                            NULL) != SQLITE_OK) {
         return st_fail(s, "sql: %s", sqlite3_errmsg(s->db));
     }
     while (sqlite3_step(q) == SQLITE_ROW) {
         sqlite3_int64 seq = sqlite3_column_int64(q, 0);
-        char *neutral = pic_neutral_from_anthropic(s->db, (const char *)sqlite3_column_text(q, 1));
+        char *neutral = v3_neutral(s->db, (const char *)sqlite3_column_text(q, 1));
         sqlite3_stmt *u = NULL;
         int ok = neutral && sqlite3_prepare_v2(s->db, "UPDATE pic_entry SET body=? WHERE seq=?", -1, &u, NULL) == SQLITE_OK;
         if (ok) {
@@ -1154,6 +1196,7 @@ int pic_open(pic_store *s, const char *db_path) {
         sqlite3_finalize(q);
         if (now - last >= 3600000LL || now < last) {
             (void)pic_prune(s, 0, &count, &bytes);
+            (void)pic_prune_files(s, 0, &count, &bytes);
             (void)pic_inbox_retain(s, now);
             s->err[0] = '\0';
         }
@@ -1162,6 +1205,7 @@ int pic_open(pic_store *s, const char *db_path) {
 }
 
 void pic_close(pic_store *s) {
+    pic_live_end(s);
     while (s->nleases) {
         pic_unlease(s, s->leases[0].session);
     }
@@ -1222,6 +1266,81 @@ int pic_bell_path(pic_store *s, const char *session, char *out, size_t cap) {
     }
     n = strlen(out);
     return n + sizeof ".bell" <= cap ? (memcpy(out + n, ".bell", sizeof ".bell"), 0) : st_fail(s, "database path too long");
+}
+
+int pic_live_path(pic_store *s, const char *session, char *out, size_t cap) {
+    size_t n;
+    if (lease_path(s, session, out, cap) != 0) {
+        return -1;
+    }
+    n = strlen(out);
+    return n + sizeof ".live" <= cap ? (memcpy(out + n, ".live", sizeof ".live"), 0) : st_fail(s, "database path too long");
+}
+
+void pic_live_begin(pic_store *s, const char *session, long long seq) {
+    char path[4096];
+    pic_live_end(s);
+    if (!s->lease_dir || !session || pic_live_path(s, session, path, sizeof path) != 0) {
+        s->err[0] = '\0';
+        return;
+    }
+    (void)unlink(path); /* one a dead process left */
+    s->live_path = strdup(path);
+    s->live_seq = seq;
+    s->live_fd = -1;
+}
+
+/* All of it, or -1. */
+static int live_write(int fd, const char *p, size_t n) {
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0 && errno == EINTR) {
+            continue;
+        }
+        if (w <= 0) {
+            return -1;
+        }
+        p += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+void pic_live_text(pic_store *s, const char *text, size_t len) {
+    if (!s->live_path || s->live_fd == -2 || len == 0) {
+        return;
+    }
+    if (s->live_fd == -1) {
+        char head[64];
+        int fd = open(s->live_path, O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0600);
+        int n = snprintf(head, sizeof head, "pic-live 1 %lld\n", s->live_seq);
+        if (fd < 0 || live_write(fd, head, (size_t)n) != 0) {
+            if (fd >= 0) {
+                close(fd);
+                (void)unlink(s->live_path);
+            }
+            s->live_fd = -2;
+            return;
+        }
+        s->live_fd = fd;
+    }
+    if (live_write(s->live_fd, text, len) != 0) { /* a follower sees it stop; the reply goes on */
+        close(s->live_fd);
+        s->live_fd = -2;
+    }
+}
+
+void pic_live_end(pic_store *s) {
+    if (!s->live_path) {
+        return;
+    }
+    if (s->live_fd >= 0) {
+        close(s->live_fd);
+    }
+    (void)unlink(s->live_path);
+    free(s->live_path);
+    s->live_path = NULL;
+    s->live_fd = -1;
 }
 
 #define STR_(x) #x

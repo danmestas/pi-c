@@ -16,15 +16,4 @@ include src/tui/app.c src/skills.h the client expands skills directly; needs an 
 include src/tui/app.c src/userdb.h the client opens the user database directly; needs RPC commands
 include src/tui/atfile.c src/ignore.h @file completion reuses the ignore matcher; move the matcher behind an RPC command or share it as a tui helper
 include src/tui/clipboard.c src/image.h the clipboard reads images through core's image limits
-name src/image.h anthropic the image limit comment cites Anthropic's size cap; comment only, belongs in the adapter
-name src/pic.h anthropic the cache-retention comment and pic_neutral_from_anthropic live in the shared header; move with the adapter
-name src/pic.h openai the cache-retention and image-budget comments cite OpenAI; move with the adapter
-name src/provider_fake.c anthropic scripted replies are Anthropic-shaped and decoded by pic_neutral_from_anthropic; give the script a neutral form
-name src/provider_http.c anthropic the adapter switch and cache settings name the adapters; replace with registration
-name src/provider_http.c gemini the adapter switch and cache lifetime name Gemini; replace with registration
-name src/provider_http.c openai the cache retention names OpenAI; move into the adapters that use it
-name src/provider_http.h anthropic declares pic_provider_anthropic_new; replace with registration
-name src/provider_http.h gemini declares pic_provider_gemini_new; replace with registration
 name src/store.c anthropic the version-3 migration reads Anthropic-form replies; a frozen migration, delete the line only when that step is retired
-name src/transform.c anthropic the id and message shapes and pic_neutral_from_anthropic are Anthropic's; move to its adapter when next touched
-name src/transform.c openai the id rules for OpenAI shapes live here; move to the adapters

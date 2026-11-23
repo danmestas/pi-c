@@ -26,10 +26,10 @@ static int http_fail(pic_http_resp *r, const char *fmt, ...) {
     return -1;
 }
 
-void pic_http_resp_init(pic_http_resp *r, pic_http_body_fn on_body, void *ctx) {
+void pic_http_resp_init(pic_http_resp *r, pic_http_body_fn body_fn, void *ctx) {
     memset(r, 0, sizeof *r);
     r->state = S_STATUS;
-    r->on_body = on_body;
+    r->on_body = body_fn;
     r->ctx = ctx;
 }
 
@@ -143,6 +143,8 @@ static int parse_header(pic_http_resp *r, const char *l, size_t n) {
             r->ratelimit[have++] = '\n';
             r->ratelimit[have] = '\0';
         }
+    } else if (IS("pic-peer")) {
+        copy_value(r->peer, sizeof r->peer, v, vn);
     }
 #undef IS
     return 0;
@@ -168,7 +170,7 @@ static int headers_done(pic_http_resp *r) {
     } else {
         r->state = S_BODY_CLOSE;
     }
-    return 0;
+    return r->on_head ? r->on_head(r->ctx, r) : 0;
 }
 
 static int parse_chunk_size(pic_http_resp *r, const char *l, size_t n) {
@@ -406,6 +408,13 @@ int pic_http_post(pic_net *net, const char *url, const char *const *headers, siz
                   size_t body_len, pic_http_resp *r, int idle_seconds, int deadline_seconds, char *err, size_t errcap) {
     return request(net, "POST", url, headers, nheaders, body_bytes ? body_bytes : "", body_len, r, idle_seconds,
                    deadline_seconds, err, errcap);
+}
+
+int pic_http_request(pic_net *net, const char *method, const char *url, const char *const *headers, size_t nheaders,
+                     const char *body_bytes, size_t body_len, pic_http_resp *r, int idle_seconds, int deadline_seconds,
+                     char *err, size_t errcap) {
+    return request(net, method, url, headers, nheaders, body_bytes, body_len, r, idle_seconds, deadline_seconds, err,
+                   errcap);
 }
 
 int pic_http_get(pic_net *net, const char *url, const char *const *headers, size_t nheaders, pic_http_resp *r,

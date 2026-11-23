@@ -63,6 +63,12 @@ has "$LOG/1.req" 'pic help TOPIC' "-p: system prompt points to pic help"
 serve "sse:$S/text.sse"
 pic ask 'plain ask' > "$T/ask.out" 2>&1 || fail "ask: $(cat "$T/ask.out")"
 has "$LOG/1.req" '"content":"plain ask"' "ask: user message"
+# A provider named by host name, not address, goes through the lookup. (localhost
+# does not reach the part of macOS 26's resolver that aborted a forked lookup.)
+serve "sse:$S/text.sse"
+sed 's#http://127.0.0.1:#http://localhost:#' "$T/models$n.json" > "$T/models-host.json"
+PIC_MODELS_FILE="$T/models-host.json" pic ask 'by name' > "$T/name.out" 2>&1 || fail "host name: $(cat "$T/name.out")"
+has "$LOG/1.req" '"content":"by name"' "host name: user message"
 
 # --print, with the message after the flag or after the options.
 serve "sse:$S/text.sse"

@@ -212,11 +212,11 @@ typedef struct sink {
     sqlite3_stmt *ins;
     const char *conversation, *workspace;
     sqlite3_int64 next_seq;  /* row sink: the next line number */
-} sink;
+} pi_sink;
 
 /* One line: TYPE is the Pi entry type ("session" for the header), ENTRY the
  * journal entry number (0 for the header and names). */
-static int epi_put(sink *k, const char *type, sqlite3_int64 entry, const char *line) {
+static int epi_put(pi_sink *k, const char *type, sqlite3_int64 entry, const char *line) {
     if (k->f) {
         return fprintf(k->f, "%s\n", line) < 0 ? -1 : 0;
     }
@@ -240,7 +240,7 @@ static int epi_put(sink *k, const char *type, sqlite3_int64 entry, const char *l
 
 /* A row sink for conversation ID: what the rows already hold, and the
  * insert, inside a transaction the caller commits. */
-static int rows_open(sink *k, sqlite3 *udb, const char *id, const char *cwd) {
+static int rows_open(pi_sink *k, sqlite3 *udb, const char *id, const char *cwd) {
     sqlite3_stmt *q = NULL;
     memset(k, 0, sizeof *k);
     k->udb = udb;
@@ -276,7 +276,7 @@ static int rows_open(sink *k, sqlite3 *udb, const char *id, const char *cwd) {
                : -1;
 }
 
-static int rows_close(sink *k, int ok) {
+static int rows_close(pi_sink *k, int ok) {
     sqlite3_finalize(k->ins);
     k->ins = NULL;
     if (ok && sqlite3_exec(k->udb, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) {
@@ -289,7 +289,7 @@ static int rows_close(sink *k, int ok) {
 /* Writes what SINK lacks of conversation ID: the header, the finished path
  * entries after the last one written, and a session_info line when the
  * name changed. PARENT is the source file of a fork, or "". */
-static int export_lines(pic_store *s, sink *k, const char *cwd, const char *id, const char *parent) {
+static int export_lines(pic_store *s, pi_sink *k, const char *cwd, const char *id, const char *parent) {
     sqlite3_stmt *q = NULL;
     char *want_name = NULL, *created = NULL;
     sqlite3_int64 wrote = k->last;
@@ -392,7 +392,7 @@ static void parent_of(pic_store *s, const char *dir, const char *id, char *out, 
 
 static int export_file(pic_store *s, const char *dir, const char *cwd, const char *id) {
     char path[PATH_MAX], parent[PATH_MAX];
-    sink k;
+    pi_sink k;
     int rc;
     memset(&k, 0, sizeof k);
     file_for(s, dir, id, path, sizeof path);
@@ -417,7 +417,7 @@ static int export_file(pic_store *s, const char *dir, const char *cwd, const cha
 }
 
 static int export_stdout(pic_store *s, const char *cwd, const char *id) {
-    sink k;
+    pi_sink k;
     memset(&k, 0, sizeof k);
     k.f = stdout;
     return export_lines(s, &k, cwd, id, "");
@@ -425,7 +425,7 @@ static int export_stdout(pic_store *s, const char *cwd, const char *id) {
 
 static int export_rows(pic_store *s, sqlite3 *udb, const char *dir, const char *cwd, const char *id) {
     char parent[PATH_MAX];
-    sink k;
+    pi_sink k;
     int rc;
     parent_of(s, dir, id, parent, sizeof parent);
     if (rows_open(&k, udb, id, cwd) != 0) {

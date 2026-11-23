@@ -42,6 +42,20 @@ here.
   saw it; writing again replaces it ([tools](tools.md#a-file-another-conversation-changed)). It
   cannot happen with one conversation at a time.
 
+## Models
+
+- With no saved default, Pi takes the first provider in its list that has a key; pic prefers one
+  whose key worked last time and passes over one that was refused, is out of credit or is
+  rate-limited ([models](models.md#choosing-a-model)). Pi starts OpenRouter on
+  `moonshotai/kimi-k2.7-code`, Moonshot on `kimi-k2.7-code`, DeepSeek on `deepseek-v4-pro` and
+  Anthropic on `claude-opus-5-5`; pic starts them on `deepseek/deepseek-v4.1-flash`, `kimi-k2.6`,
+  `deepseek-flash` and `claude-sonnet-5-5`, which cost less.
+- pic says which model it started on and why: on the terminal interface's first screen, and on
+  stderr for `ask` and `-p` (Pi prints nothing). `--mode json` and `--json` print nothing extra.
+- The model picker shows prices, marks keys, lists models with no key once you type, and ranks
+  exact and prefix matches first; Pi's shows only models with a key, in fuzzy order.
+- After a refused key, the model chosen next gets the same message back in the editor.
+
 ## Modes
 
 - `--mode json` is `-p --json`: Pi's JSON events, with the prompt from the arguments, with or
@@ -50,8 +64,9 @@ here.
 - Pi's RPC mode is reachable only by the process that started it. pic also takes steers, follow-ups
   and aborts from any process (`pic send`) and shows a running conversation to any number of
   watchers (`pic attach`), through the journal; `/remote-control` (`/rc`, Claude Code's name)
-  shows how to drive it from a phone over ssh. Pi has no remote control: [remote
-  control](remote-control.md).
+  opens it on a paired phone, and `/rc ssh` shows how over ssh. Pi has no remote control: [remote
+  control](remote-control.md). Pi has no remote control through a relay either: `pic remote` and
+  pairing serve a paired phone end to end encrypted.
 
 ## RPC mode
 
@@ -62,7 +77,9 @@ from the next request; `set_auto_retry` is saved as Pi's `retry.enabled`, which 
 pic has no extensions, so `extension_ui_response` is answered with an error that says so. Pi has no
 RPC commands for credentials; pic's `login` runs the browser sign-in (its messages on stderr,
 nothing pasted), `logout` removes a credential, and `get_auth_status` lists them; `get_credentials`
-and `set_credential` list a provider's keys with their state and pick one.
+and `set_credential` list a provider's keys with their state and pick one. pic never asks for the
+credential store's passphrase on a terminal in RPC mode: a `credential_locked` event and `unlock`
+take its place.
 
 ## Keys
 
@@ -85,6 +102,9 @@ refused key stops the terminal interface's request with a prompt to switch key, 
   `COLORFGBG` rule ([themes](themes.md)).
 - When a reply is ready and the window is not focused, pic rings the bell and asks for a desktop
   notification; Pi sends neither ([the terminal interface](tui.md#when-a-reply-is-ready)).
+- Links are on in any terminal not known to lack them, where Pi lists the terminals that have them;
+  bare URLs and file paths in replies and tool output are links too, a path opens as a `file:///`
+  URL, and a click opens a link in fullscreen ([the terminal interface](tui.md#links)).
 
 ## Benchmarks
 

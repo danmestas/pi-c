@@ -1,6 +1,7 @@
-/* Image retention: image bytes are dropped once no request will send them
- * again, or after imageRetentionDays; the row (hash, type, size) stays, so
- * the journal still says an image was there. */
+/* Retention: image bytes are dropped once no request will send them again,
+ * or after imageRetentionDays; the row (hash, type, size) stays, so the
+ * journal still says an image was there. Stored file bytes (rewind) are
+ * dropped once no change or restore names them. */
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -89,6 +90,72 @@ int pic_prune(pic_store *s, int dry_run, long long *count, long long *bytes) {
             pic_rollback(s);
             return -1;
         }
+    }
+    return 0;
+}
+
+/* Unnamed bytes stored at or before the mark (?1, a pic_blob rowid). */
+#define UNNAMED(rowid_le)                                                                                              \
+    "FROM pic_blob b WHERE b.rowid <= " rowid_le " AND NOT EXISTS (SELECT 1 FROM pic_file_change c"                    \
+    " WHERE c.pre_hash = b.hash OR (c.restore_id IS NOT NULL AND c.post_hash = b.hash))"
+
+static long long meta_int(pic_store *s, const char *key) {
+    sqlite3_stmt *q = NULL;
+    long long v = -1;
+    if (sqlite3_prepare_v2(s->db, "SELECT CAST(value AS INTEGER) FROM pic_meta WHERE key = ?", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            v = sqlite3_column_int64(q, 0);
+        }
+    }
+    sqlite3_finalize(q);
+    return v;
+}
+
+int pic_prune_files(pic_store *s, int dry_run, long long *count, long long *bytes) {
+    sqlite3_stmt *q = NULL;
+    long long now = (long long)(pic_platform_get()->wall_ns() / 1000000), mark = meta_int(s, "blob_mark"),
+              at = meta_int(s, "blob_mark_ms");
+    int rc = 0;
+    *count = *bytes = 0;
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    /* Unnamed since the previous mark, which is at least an hour old: a
+     * restore stores bytes in one transaction and names them in the next, and
+     * is done with that in seconds (a stored blob it reuses is given a new
+     * row). A first run, or a clock gone back, only sets the mark. */
+    if (mark >= 0 && at >= 0 && now - at >= 3600000LL && sqlite3_prepare_v2(s->db,
+            "SELECT count(*), coalesce(sum(b.sz), 0) " UNNAMED("?1"), -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, mark);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            *count = sqlite3_column_int64(q, 0);
+            *bytes = sqlite3_column_int64(q, 1);
+        }
+        sqlite3_finalize(q);
+        if (!dry_run && *count > 0) {
+            if (sqlite3_prepare_v2(s->db, "DELETE FROM pic_blob WHERE rowid IN (SELECT b.rowid " UNNAMED("?1") ")", -1, &q,
+                                   NULL) != SQLITE_OK) {
+                rc = -1;
+            } else {
+                sqlite3_bind_int64(q, 1, mark);
+                rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
+                sqlite3_finalize(q);
+            }
+        }
+    }
+    if (rc == 0 && !dry_run && (mark < 0 || at < 0 || now - at >= 3600000LL || now < at)) {
+        char sql[256];
+        (void)snprintf(sql, sizeof sql,
+                       "INSERT OR REPLACE INTO pic_meta(key, value) VALUES('blob_mark', (SELECT coalesce(max(rowid), 0) FROM pic_blob)),"
+                       " ('blob_mark_ms', '%lld')",
+                       now);
+        rc = pic_exec(s, sql);
+    }
+    if (rc != 0 || (dry_run ? (pic_rollback(s), 0) : pic_commit(s)) != 0) {
+        (void)snprintf(s->err, sizeof s->err, "prune: %s", sqlite3_errmsg(s->db));
+        pic_rollback(s);
+        return -1;
     }
     return 0;
 }

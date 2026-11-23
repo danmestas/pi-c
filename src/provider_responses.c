@@ -1,7 +1,8 @@
 /* OpenAI Responses adapter: input items built from the journal as Pi's
  * openai-responses adapter builds them, streamed through the shared POST and
  * the item decoder. Reasoning items go back whole, encrypted_content
- * included, so a reasoning model keeps its reasoning with store:false. */
+ * included, so a reasoning model keeps its reasoning with store:false. The
+ * API takes 50MB a request, over pic.h's request image budget. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +19,7 @@ typedef struct {
 } pre_state;
 
 /* Appends the elements of a JSON array (its text between the brackets). */
-static void splice(sqlite3_str *out, const char *array, int *first) {
+static void splice_items(sqlite3_str *out, const char *array, int *first) {
     size_t n = strlen(array);
     if (n < 2 || array[0] != '[') {
         return;
@@ -108,7 +109,7 @@ static char *build_input(pic_store *s, const pre_state *st, int64_t submission, 
             continue;
         }
         if (sqlite3_column_int(q, 0)) {
-            splice(out, item, &first);
+            splice_items(out, item, &first);
         } else {
             sqlite3_str_appendall(out, first ? "" : ",");
             sqlite3_str_appendall(out, item);
@@ -318,8 +319,8 @@ static void responses_free(pic_provider *p) {
     p->state = NULL;
 }
 
-int pic_provider_responses_new(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
-                               size_t errcap) {
+static int responses_open(pic_provider *p, const pic_model *m, const char *url, const char *workspace, char *err,
+                          size_t errcap) {
     char endpoint[512];
     pre_state *st = calloc(1, sizeof *st);
     p->reply = responses_reply;
@@ -340,3 +341,50 @@ int pic_provider_responses_new(pic_provider *p, const pic_model *m, const char *
     st->net = pic_net_new(err, errcap);
     return st->net ? 0 : -1;
 }
+
+/* Long retention is prompt_cache_retention of 24 hours. */
+static long responses_cache_long(const pic_model *m) {
+    (void)m;
+    return 86400;
+}
+
+/* [A-Za-z0-9_-], at most 64, and no trailing '_'. */
+static void responses_norm_id(char *buf, size_t cap, const char *id, const char *provider) {
+    size_t n;
+    (void)cap;
+    (void)id;
+    (void)provider;
+    pic_id_sanitize(buf);
+    if (strlen(buf) > 64) {
+        buf[64] = '\0';
+    }
+    for (n = strlen(buf); n > 0 && buf[n - 1] == '_'; n--) {
+        buf[n - 1] = '\0';
+    }
+}
+
+static void responses_image(sqlite3_str *out, const char *mime, const char *data) {
+    sqlite3_str_appendf(out, "{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":\"data:%s;base64,%s\"}", mime, data);
+}
+
+/* responses-user: the blocks; responses-tool: the text and the images while
+ * an image is left, else the text joined. */
+static const pic_content_shape responses_shapes[] = {
+    {"responses-user", PIC_SHAPE_BLOCKS, 0, 0, 0, 0, "input_text", responses_image},
+    {"responses-tool", PIC_SHAPE_TEXT_IMAGES, 1, 0, 0, 0, "input_text", responses_image},
+};
+
+/* A free check: the models list says the key is valid or refused; an exhausted
+ * quota shows only on use. */
+static void responses_probe_request(const pic_model *m, pic_probe_request *req) {
+    (void)m;
+    (void)snprintf(req->path, sizeof req->path, "/models");
+    req->auth = PIC_AUTH_BEARER;
+}
+
+static const pic_provider_probe responses_probe = {responses_probe_request, NULL};
+
+const pic_provider_adapter pic_responses_adapter = {
+    PIC_API_RESPONSES, "openai-responses", responses_open, responses_cache_long, responses_norm_id,
+    responses_shapes,  sizeof responses_shapes / sizeof responses_shapes[0], &responses_probe,
+};

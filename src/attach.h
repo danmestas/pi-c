@@ -8,6 +8,8 @@
  * messages. */
 #ifndef PIC_ATTACH_H
 #define PIC_ATTACH_H
+#include <stddef.h>
+#include "pic.h"
 
 typedef struct {
     const char *db;      /* the journal */
@@ -21,9 +23,24 @@ typedef struct {
      * --session ID TEXT, which takes the lease; NULL model or thinking:
      * ask's own default. */
     const char *self, *workspace, *model, *thinking;
+    /* The model such a request runs on: when its key is sealed, the passphrase is asked once on
+     * this terminal and the key handed to each child (cred.h, pic_cred_handoff). NULL: none. */
+    const char *key_model;
 } pic_attach_options;
 
 /* The process's exit status: 0, or 1 with a message on stderr. */
 int pic_attach_main(const pic_attach_options *o);
+
+/* The same pass for another sink (pic remote, docs/design/remote-protocol.md): follows the
+ * conversation SESSION (an id) of the journal S, which the caller opened narrowly and keeps, from
+ * after FROM (-1: the latest request's start). NULL with err. */
+typedef struct pic_follow pic_follow;
+pic_follow *pic_follow_new(pic_store *s, const char *session, long long from, char *err, size_t cap);
+/* One pass over what was committed since the last, in one read transaction; once it has ended,
+ * EMIT gets each event in order with the seq of the entry it came from (nonzero stops). *LAST is
+ * the highest seq the pass read and *RUNNING whether a request was running. 0, or -1. */
+int pic_follow_pass(pic_follow *f, int (*emit)(void *ctx, long long seq, const char *event), void *ctx, long long *last,
+                    int *running);
+void pic_follow_free(pic_follow *f);
 
 #endif

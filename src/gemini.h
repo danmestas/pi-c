@@ -51,4 +51,8 @@ char *pic_gemini_neutral(pic_gemini *g);
 /* Pi's stop reason: stop, toolUse, length. */
 const char *pic_gemini_stop(const pic_gemini *g);
 
+/* The Gemini adapter (provider_gemini.c), for the composition root. */
+struct pic_provider_adapter;
+extern const struct pic_provider_adapter pic_gemini_adapter;
+
 #endif

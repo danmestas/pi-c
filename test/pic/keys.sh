@@ -105,7 +105,7 @@ pic second -p again || fail "second: $(cat "$T/out/second.err")"
 [ "$(sent_key 1)" = "$K2" ] || fail "second: sent another key"
 [ "$(last_credential)" = fake:second ] || fail "second: journal credential $(last_credential)"
 status st3
-grep -q '^fake  *second\*  *API key  *ok, checked just now' "$T/out/st3.out" || fail "st3: $(cat "$T/out/st3.out")"
+grep -q '^fake  *second\*  *API key  *valid, checked just now' "$T/out/st3.out" || fail "st3: $(cat "$T/out/st3.out")"
 grep -q '^fake  *default  *API key  *out of credit since' "$T/out/st3.out" || fail "st3: $(cat "$T/out/st3.out")"
 printf 'PASS: auth use swaps the key; the journal records which one each reply used\n'
 
@@ -184,7 +184,7 @@ serve "head:429:$T/rate.json:retry-after: 0" "sse:$S/text.sse"
 pic short -p x || fail "short: $(cat "$T/out/short.err")"
 [ "$(requests)" = 2 ] || fail "short: $(requests) requests (a short 429 is retried as before)"
 status st6
-grep -q '^fake  *second\*  *API key  *ok, checked just now' "$T/out/st6.out" || fail "st6: $(cat "$T/out/st6.out")"
+grep -q '^fake  *second\*  *API key  *valid, checked just now' "$T/out/st6.out" || fail "st6: $(cat "$T/out/st6.out")"
 printf 'PASS: refused, out of credit (402, quota 429, 400) and limited are not retried; a short 429 is\n'
 
 # The variable: chosen by name, its state under its variable and a salted

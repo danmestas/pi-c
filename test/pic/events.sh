@@ -94,6 +94,23 @@ grep -q '"type":"auto_retry_start","attempt":2,"maxAttempts":4,"delayMs":1000,"e
     fail "backoff: $(grep auto_retry "$T/w.jsonl")"
 printf 'PASS: auto_retry_start carries the backoff it is about to wait\n'
 
+# Stop during the wait before a retry: no further try is made and none announced.
+serve "retry:503:3" "retry:503:3" "retry:503:3" "retry:503:3"
+pic submit s1 'hello' > /dev/null
+perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' "$PIC" --db "$DB" --workspace "$WS" --json run --model anthropic/m --api-url "$URL" > "$T/s.jsonl" 2> "$T/err" &
+rpid=$!
+i=0
+until grep -q '"type":"auto_retry_start"' "$T/s.jsonl"; do
+    i=$((i + 1))
+    [ "$i" -lt 200 ] || fail "stop: no retry wait began"
+    sleep 0.05
+done
+kill -INT "$rpid"
+wait "$rpid" || :
+[ "$(grep -c '"type":"auto_retry_start"' "$T/s.jsonl")" = 1 ] || fail "stop: retried after stop: $(grep auto_retry "$T/s.jsonl")"
+[ "$(ls "$T/log$n" | grep -c '\.req$')" = 1 ] || fail "stop: $(ls "$T/log$n" | grep -c '\.req$') requests"
+printf 'PASS: Stop during a retry wait ends the retries\n'
+
 # A running command reports its output so far.
 serve "sse:$S/bash_out.sse" "sse:$S/text.sse"
 pic submit u1 'run it' > /dev/null

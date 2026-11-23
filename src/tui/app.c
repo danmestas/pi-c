@@ -69,9 +69,9 @@
 typedef struct {
     char *buf;
     size_t len, cap;
-} text;
+} app_text;
 
-static int text_add(text *t, const char *s, size_t n) {
+static int text_add(app_text *t, const char *s, size_t n) {
     if (t->len + n + 1 > t->cap) {
         size_t cap = t->cap ? t->cap : 256;
         char *grown;
@@ -90,7 +90,7 @@ static int text_add(text *t, const char *s, size_t n) {
     return 0;
 }
 
-static void text_clear(text *t) {
+static void text_clear(app_text *t) {
     t->len = 0;
     if (t->buf) {
         t->buf[0] = '\0';
@@ -110,12 +110,12 @@ typedef struct {
     pid_t pid;
     int in;       /* a request's command pipe (Pi's RPC lines); -1 when it takes none */
     int out, err; /* read ends; -1 once closed */
-    text outbuf, errbuf;
+    app_text outbuf, errbuf;
     long long proc; /* its pic ps row; 0 when none */
-} child;
+} app_child;
 
 /* A request child's row ends with it (pic ps). */
-static void run_ended(child *c, int status) {
+static void run_ended(app_child *c, int status) {
     if (c->proc > 0) {
         pic_proc_end(c->proc, WIFEXITED(status) ? WEXITSTATUS(status) : -1, WIFSIGNALED(status) ? WTERMSIG(status) : 0);
         c->proc = 0;
@@ -133,10 +133,10 @@ typedef struct {
     tui_keys *keys;
     int cols, rows;
     /* the running request */
-    child run;
+    app_child run;
     int working, interrupted, seen_end;
-    text stream;          /* assistant text being streamed */
-    text thinking;        /* its thinking, shown dimmed while it streams */
+    app_text stream;          /* assistant text being streamed */
+    app_text thinking;        /* its thinking, shown dimmed while it streams */
     size_t stream_off;    /* bytes of it already committed: always whole lines */
     int stream_fence;     /* inside a ``` block at stream_off */
     long stop_at;         /* the request was interrupted at this time (ms), 0: not */
@@ -203,12 +203,20 @@ typedef struct {
     int npick, pick_at, picking;
     /* the model picker */
     char **mp_models, **mp_names, **mp_search;
+    char **mp_info; /* the row's price and key mark ("$3/$15 \xc2\xb7 key refused"), or "" */
+    int *mp_avail;  /* its provider has a key */
     long *mp_window;
     size_t *mp_order, mp_n;
     int nmodels, mp_open, mp_sel;
+    int mp_all; /* the list holds models with no key too (the picker's) */
+    int kp_model; /* m at the swap prompt: the model chosen next takes the refused message */
+    char *last_msg; /* the last message sent, for a refused one to go to another model */
     char mp_filter[128], default_model[160];
-    child refresh; /* the background catalog refresh */
+    app_child refresh; /* the background catalog refresh */
     int refreshing;
+    app_child keychk; /* the background free check of keys: pic auth status --refresh */
+    int keychk_on, keychk_more; /* running; an all-keys check wanted when it ends */
+    long keychk_at, keychk_limit_ms; /* when it started; when to stop waiting for it */
     pic_skills skl;  /* skills: /skill:name ARGS goes to the request as typed */
     pic_prompts tpl; /* prompt templates: /name ARGS goes to the request as typed */
     /* the slash menu */
@@ -222,11 +230,12 @@ typedef struct {
     char *last_reply; /* for /copy and ctrl+x */
     int quit;
     int links;        /* the terminal draws OSC 8 hyperlinks */
+    int press_x, press_y; /* where the left button went down (fullscreen) */
     char title[320];  /* the terminal title last written */
     long esc_at;      /* an Escape on an empty editor was pressed at this time (ms): a second one opens /tree */
     /* a "!" or "!!" command the user ran: its output is drawn live, then committed */
     struct {
-        child c; /* pic bash: its events are the output so far, then Pi's bash response */
+        app_child c; /* pic bash: its events are the output so far, then Pi's bash response */
         int running, cancelled, no_context, kill_level, got_resp, exit_code, has_exit;
         char *cmd, *live, *final;
         long kill_at;
@@ -257,7 +266,36 @@ typedef struct {
     char *lg_pending;
     tui_attachment *lg_pending_img;
     size_t lg_pending_n;
-    child lg_child;
+    app_child lg_child;
+    /* /rc: the phones paired through the relay, and a pairing in a child (pic remote pair --pipe) */
+    tui_remote rc_info;
+    app_child rc_child;
+    int rc_pairing, rc_stage, rc_confirm, rc_ndev, rc_running;
+    int rc_ssh;  /* /rc ssh: the ssh page, nothing of the relay */
+    int rc_auto; /* /rc with no phone paired went straight to pairing: Esc there closes */
+    char rc_link[2048]; /* the phone page's address for this conversation, "" with no phone paired */
+    long rc_cancel_ms;
+    char rc_after;    /* the key that waits for the store's passphrase */
+    char rc_url[1024], rc_name[80], rc_code[16], rc_note[300];
+    char rc_dev[8][36], rc_devname[8][80], rc_devseen[8][40];
+    /* pic remote, started here detached (/rc): restarted if it crashes while this runs */
+    pid_t rcp_pid;
+    int rcp_want, rcp_crashes;
+    long rcp_restart_at, rc_status_at;
+    char rc_state[64], rc_relay[256], rc_err[256];
+    int rc_on, rc_devices, rc_attempts;
+    long rc_retry_ms;
+    char rc_origin[8][48], rc_oname[8][80]; /* remote:DEVICE to the phone's name, for "from NAME:" */
+    int rc_norigin;
+    long rc_names_at;
+    /* following this conversation while idle (pic attach): a request from elsewhere, a phone's,
+     * shows here, and a message typed meanwhile goes to it through the inbox */
+    app_child fw;
+    int fw_on, ext_running;
+    char fw_conv[64];
+    long fw_retry_at;
+    char *ext_sent[8]; /* steers sent to it from here, whose user message is not shown twice */
+    int next_sent;
     /* /tree: the entry chosen (and a conversation that ends there) while Pi's
      * "Summarize branch?" is asked; custom: the editor's next line is the
      * summary's instructions */
@@ -294,7 +332,7 @@ typedef struct {
 enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK, OV_LOGIN, OV_LOGIN_PROVIDER, OV_KEY,
        OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM, OV_REMOTE };
 /* /login's steps after the overlays: a key, the store's passphrase (new, and again), a sign-in. */
-enum { LG_NONE, LG_KEY, LG_PASS, LG_PASS_NEW, LG_PASS_AGAIN, LG_WAIT };
+enum { LG_NONE, LG_KEY, LG_PASS, LG_PASS_NEW, LG_PASS_AGAIN, LG_WAIT, LG_OFFER };
 
 static volatile sig_atomic_t resized;
 static volatile pid_t child_pid; /* the running request, for on_crash and stop_check */
@@ -449,7 +487,7 @@ static void commit_text(app *a, const char *prefix, const char *s) {
         return;
     }
     for (size_t i = 0; i < l.n; i++) {
-        text t = {NULL, 0, 0};
+        app_text t = {NULL, 0, 0};
         (void)text_add(&t, prefix, strlen(prefix));
         (void)text_add(&t, l.lines[i], strlen(l.lines[i]));
         if (*prefix) {
@@ -585,7 +623,7 @@ static void fmt_tokens(long long n, char *out, size_t cap) {
 }
 
 static void add_fit(tui_lines *l, const char *style, const char *s, int cols) {
-    text t = {NULL, 0, 0};
+    app_text t = {NULL, 0, 0};
     size_t fit = tui_fit(s, strlen(s), cols > 0 ? (size_t)cols : 1);
     (void)text_add(&t, style, strlen(style));
     (void)text_add(&t, s, fit);
@@ -687,6 +725,7 @@ static void restore_texts(app *a, char *const *texts, int n);
 static const pic_prompt *template_for(const app *a, const char *line);
 static int skill_for(const app *a, const char *line);
 static void pump_refresh(app *a);
+static void pump_keychk(app *a);
 static void app_models_free(app *a);
 static void menu_lines(app *a, tui_lines *tail);
 static void block_lines(const toolblk *b, int expanded, size_t cols, tui_lines *out);
@@ -789,9 +828,18 @@ static void draw(app *a) {
         }
         menu_lines(a, &tail);
     }
-    /* footer: where (cwd, branch, conversation); then tokens, context, model */
-    tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conversation[0] ? a->conversation : "new conversation",
-                     a->cols > 0 ? (size_t)a->cols : 1, line, sizeof line);
+    /* footer: where (cwd, branch, conversation), and "remote on" while pic remote is connected
+     * (Claude Code's "/rc active"; left out when narrow); then tokens, context, model */
+    {
+        const char *mark = !a->rc_on ? NULL : strcmp(a->rc_state, "connected") == 0 ? "remote on" : "remote connecting";
+        int room = mark && a->cols >= 60 ? (int)strlen(mark) + 3 : 0;
+        tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conversation[0] ? a->conversation : "new conversation",
+                         a->cols - room > 0 ? (size_t)(a->cols - room) : 1, line, sizeof line);
+        if (room) {
+            size_t n = strlen(line);
+            (void)snprintf(line + n, sizeof line - n, " \xc2\xb7 %s", mark);
+        }
+    }
     add_fit(&tail, DIM, line, a->cols);
     ensure_level(a);
     {
@@ -863,7 +911,7 @@ static char hook_owner[64];
 
 /* argv for this pic with the journal, workspace and model, then ARGS. commands:
  * its stdin is a pipe (c->in) for Pi's RPC lines, else /dev/null. */
-static int spawn_in(app *a, child *c, const char *const *args, int commands) {
+static int spawn_in(app *a, app_child *c, const char *const *args, int commands) {
     const char *argv[200];
     char exec_s[16], window_s[24];
     int n = 0, out[2], err[2], in[2] = {-1, -1}, keyfd;
@@ -1007,12 +1055,12 @@ static int spawn_in(app *a, child *c, const char *const *args, int commands) {
     return 0;
 }
 
-static int spawn(app *a, child *c, const char *const *args) { return spawn_in(a, c, args, 0); }
+static int spawn(app *a, app_child *c, const char *const *args) { return spawn_in(a, c, args, 0); }
 
 /* Reads what is available; 1 when both pipes are closed. */
-static int drain(child *c) {
+static int drain(app_child *c) {
     int fds[2] = {c->out, c->err};
-    text *bufs[2] = {&c->outbuf, &c->errbuf};
+    app_text *bufs[2] = {&c->outbuf, &c->errbuf};
     for (int i = 0; i < 2; i++) {
         char buf[8192];
         ssize_t n = -1; /* read() assigns it whenever the loop condition is reached */
@@ -1038,7 +1086,7 @@ static int drain(child *c) {
 /* Runs pic with ARGS to the end; its stdout in *out (malloc'd). The exit
  * status, or -1. Stderr lines are shown as notices. */
 static int run_sync(app *a, const char *const *args, char **out) {
-    child c;
+    app_child c;
     int status = 0;
     *out = NULL;
     if (spawn(a, &c, args) != 0) {
@@ -1172,7 +1220,7 @@ static void bash_event(app *a, const char *ev) {
 static void bash_pump(app *a) {
     int status = 0, code;
     tui_bash b;
-    text *ob = &a->bash.c.outbuf;
+    app_text *ob = &a->bash.c.outbuf;
     size_t used = 0;
     if (!a->bash.running) {
         return;
@@ -1277,7 +1325,7 @@ static void reset_screen(app *a);
  * unlocked it: the passphrase is asked in place (the request child has no
  * terminal, and gets the key by pic_cred_handoff), and the request, held
  * meanwhile, starts once the store opens. 1 when it is held. */
-enum { AFTER_SEND, AFTER_RESUME, AFTER_COMPACT }; /* what waits for the store: a message, /resume's request, /compact */
+enum { AFTER_SEND, AFTER_RESUME, AFTER_COMPACT, AFTER_RC }; /* what waits for the store: a message, /resume's request, /compact, /rc */
 static void login_hold(app *a, const char *provider, int after, const char *msg, const tui_attachment *images,
                        size_t nimages);
 
@@ -1285,7 +1333,8 @@ static int request_locked(app *a, const char *model, int after, const char *msg,
                           size_t nimages) {
     pic_model m;
     char err[256];
-    if (pic_model_resolve(model, &m, err, sizeof err) != 0 || !pic_cred_needs_unlock(m.provider, m.key_env, m.key_literal)) {
+    if (pic_model_resolve(model, &m, err, sizeof err) != 0 || !pic_cred_needs_unlock(m.provider, m.key_env, m.key_literal) ||
+        pic_cred_quiet(err, sizeof err) != 1) { /* a kept key opens it unasked; a refusal is the request's error */
         return 0;
     }
     login_hold(a, m.provider, after, msg, images, nimages);
@@ -1307,14 +1356,31 @@ static int needs_login(app *a, const char *model) {
         return 0;
     }
     (void)snprintf(why, sizeof why, "%s has no credential: %s is not set and nothing is stored.", m.provider, m.key_env);
+    notice(a, YELLOW, "%s has no key yet: log in below, or Esc then Alt+P to pick another model (your message stays).",
+           m.provider);
     login_open(a, m.provider, why);
     return 1;
+}
+
+static void fw_stop(app *a);
+static int ext_send(app *a, const char *type, const char *msg);
+
+/* A request child (a->run); the follower stops first, so its events are not shown twice. */
+static int run_spawn(app *a, const char *const *args, int commands) {
+    fw_stop(a);
+    return spawn_in(a, &a->run, args, commands);
 }
 
 static void start_request(app *a, const char *msg, const tui_attachment *images, size_t nimages) {
     const char *args[4 + 2 * PIC_REQUEST_IMAGES + 2];
     char paths[PIC_REQUEST_IMAGES][24];
     int fds[PIC_REQUEST_IMAGES], n = 0, nfd = 0, bad = 0;
+    if (a->ext_running && !nimages) { /* a request from elsewhere runs: this goes to it, as a steer */
+        if (ext_send(a, "steer", msg) != 0) {
+            tui_editor_set(a->ed, msg);
+        }
+        return;
+    }
     if (needs_login(a, a->model)) {
         tui_editor_set(a->ed, msg);
         return;
@@ -1358,7 +1424,9 @@ static void start_request(app *a, const char *msg, const tui_attachment *images,
         return;
     }
     commit_user(a, msg);
-    n = spawn_in(a, &a->run, args, 1);
+    free(a->last_msg);
+    a->last_msg = strdup(msg);
+    n = run_spawn(a, args, 1);
     for (int i = 0; i < nfd; i++) {
         close(fds[i]);
     }
@@ -1400,7 +1468,7 @@ static void resume_unfinished(app *a) {
     if (request_locked(a, a->unfinished_model[0] ? a->unfinished_model : a->model, AFTER_RESUME, "", NULL, 0)) {
         return; /* its own model's key; it resumes once the store opens */
     }
-    if (spawn_in(a, &a->run, args, 1) != 0) {
+    if (run_spawn(a, args, 1) != 0) {
         notice(a, RED, "pic: could not resume the request: %s", strerror(errno));
         return;
     }
@@ -1419,7 +1487,7 @@ static void compact_start(app *a, const char *focus) {
     if (request_locked(a, a->model, AFTER_COMPACT, focus, NULL, 0)) {
         return;
     }
-    if (spawn_in(a, &a->run, args, 0) != 0) {
+    if (run_spawn(a, args, 0) != 0) {
         notice(a, RED, "pic: could not start the compaction: %s", strerror(errno));
         return;
     }
@@ -1470,7 +1538,7 @@ static int send_command(app *a, const char *json) {
 /* {"type":TYPE,"message":MSG} as a line, MSG JSON-escaped through SQLite. */
 static int send_message(app *a, const char *type, const char *msg, const tui_attachment *images, size_t nimages) {
     sqlite3_stmt *q = NULL;
-    text arr = {NULL, 0, 0};
+    app_text arr = {NULL, 0, 0};
     int rc = -1;
     if (a->run.in < 0 ||
         sqlite3_prepare_v2(a->db, "SELECT json_object('type', ?1, 'message', ?2, 'images', json(?3))", -1, &q, NULL) !=
@@ -1638,7 +1706,7 @@ static long line_of(const char *hay, const char *needle) {
  * shifted by the earlier replacements. The tool has usually not run yet; when it has, the
  * replacement is found by its new text instead. */
 static char *edit_diff(app *a, const char *ev) {
-    text all = {NULL, 0, 0};
+    app_text all = {NULL, 0, 0};
     char *file = edit_file(a, ev);
     long delta = 0, total = 0;
     int width = 0;
@@ -1782,6 +1850,8 @@ static void restore_held(app *a, int announce) {
     qfree(a->sent_q, &a->nsent);
 }
 
+static const char *rc_origin_name(app *a, const char *origin);
+
 static void on_event(app *a, const char *ev) {
     char *type = jget(a, ev, "$.type");
     if (!type) {
@@ -1847,6 +1917,21 @@ static void on_event(app *a, const char *ev) {
                 if (in + cr + cw + out > 0) {
                     a->context = in + cr + cw + out;
                 }
+                if (!a->stream.len && a->ext_running) { /* followed, not streamed: the text is the message's */
+                    for (int i = 0;; i++) {
+                        char path[64], *bt, *tx;
+                        (void)snprintf(path, sizeof path, "$.message.content[%d].type", i);
+                        if (!(bt = jget(a, ev, path))) {
+                            break;
+                        }
+                        (void)snprintf(path, sizeof path, "$.message.content[%d].text", i);
+                        if (strcmp(bt, "text") == 0 && (tx = jget(a, ev, path)) != NULL) {
+                            (void)text_add(&a->stream, tx, strlen(tx));
+                            free(tx);
+                        }
+                        free(bt);
+                    }
+                }
                 commit_stream(a);
                 a->status[0] = '\0';
                 a->retry_n = 0;
@@ -1881,13 +1966,29 @@ static void on_event(app *a, const char *ev) {
             if (a->skip_user) { /* the request's own text, shown when it was sent */
                 a->skip_user = 0;
             } else { /* steering or a follow-up, delivered where it lands in the reply */
-                char *t = jget(a, ev, "$.message.content[0].text");
-                if (t) {
+                char *t = jget(a, ev, "$.message.content[0].text"), *origin = jget(a, ev, "$.origin");
+                if (t && a->ext_running && a->ext_sent[0] && strcmp(a->ext_sent[0], t) == 0) {
+                    free(a->ext_sent[0]); /* typed here and shown when sent */
+                    memmove(a->ext_sent, a->ext_sent + 1, sizeof a->ext_sent - sizeof a->ext_sent[0]);
+                    a->ext_sent[7] = NULL;
+                } else if (t) {
                     blocks_flush(a, 0);
                     commit_stream(a);
-                    commit_user(a, t);
-                    free(t);
+                    if (origin && strncmp(origin, "remote:", 7) == 0) {
+                        const char *name = rc_origin_name(a, origin);
+                        size_t fn = strlen(name) + strlen(t) + 8;
+                        char *from = malloc(fn);
+                        if (from) {
+                            (void)snprintf(from, fn, "from %s: %s", name, t);
+                            commit_user(a, from);
+                        }
+                        free(from);
+                    } else {
+                        commit_user(a, t);
+                    }
                 }
+                free(t);
+                free(origin);
             }
         }
         free(role);
@@ -2582,13 +2683,17 @@ static void app_models_free(app *a) {
         free(a->mp_models[i]);
         free(a->mp_names[i]);
         free(a->mp_search[i]);
+        free(a->mp_info[i]);
     }
     free(a->mp_models);
     free(a->mp_names);
     free(a->mp_search);
+    free(a->mp_info);
+    free(a->mp_avail);
     free(a->mp_window);
     free(a->mp_order);
-    a->mp_models = a->mp_names = a->mp_search = NULL;
+    a->mp_models = a->mp_names = a->mp_search = a->mp_info = NULL;
+    a->mp_avail = NULL;
     a->mp_window = NULL;
     a->mp_order = NULL;
     a->nmodels = 0;
@@ -2602,17 +2707,35 @@ static int model_rank(const app *a, const char *m) {
 
 /* The models of providers with a key (pic models --json), in Pi's order:
  * current, default, then by provider (stable). */
-static void load_models_in(app *a, int ranked);
+static void load_models_in(app *a, int ranked, int all);
 
-static void load_models(app *a) { load_models_in(a, 1); }
+static void load_models(app *a) { load_models_in(a, 1, 0); }
+
+/* A price per million tokens, short: $15, $2.5, $0.05. */
+static void fmt_price(double v, char *out, size_t cap) {
+    (void)snprintf(out, cap, v >= 10 ? "$%.0f" : v >= 1 ? "$%.3g" : "$%.2g", v);
+}
+
+/* The picker's words for how a provider's key stands (pic models --json's key), or NULL. */
+static const char *key_mark(const char *key) {
+    return !key                                ? NULL
+           : strcmp(key, "none") == 0          ? "no key"
+           : strcmp(key, "refused") == 0       ? "key refused"
+           : strcmp(key, "no credit") == 0     ? "out of credit"
+           : strcmp(key, "limited") == 0       ? "rate-limited"
+           : strcmp(key, "ChatGPT plan") == 0  ? "ChatGPT plan"
+                                               : NULL;
+}
 
 /* RANKED: the picker's order (model_rank); otherwise pic models' own, Pi's
- * registry order, which Ctrl+P cycles through. */
-static void load_models_in(app *a, int ranked) {
-    const char *args[] = {"models", "--json", NULL};
+ * registry order, which Ctrl+P cycles through. ALL: models whose provider has
+ * no key too (pic models --all), which the picker shows once something is typed. */
+static void load_models_in(app *a, int ranked, int all) {
+    const char *args[] = {"models", "--json", all ? "--all" : NULL, NULL};
     char *out = NULL;
     int cap = 0;
     app_models_free(a);
+    a->mp_all = all;
     if (run_sync(a, args, &out) != 0 || !out) {
         free(out);
         return;
@@ -2626,7 +2749,8 @@ static void load_models_in(app *a, int ranked) {
         *nl = '\0';
         if (a->nmodels == cap) {
             int c = cap ? cap * 2 : 128;
-            char **m1 = realloc(a->mp_models, (size_t)c * sizeof *m1), **m2, **m3;
+            char **m1 = realloc(a->mp_models, (size_t)c * sizeof *m1), **m2, **m3, **m4;
+            int *av;
             long *w;
             if (m1) {
                 a->mp_models = m1;
@@ -2639,11 +2763,19 @@ static void load_models_in(app *a, int ranked) {
             if (m3) {
                 a->mp_search = m3;
             }
+            m4 = realloc(a->mp_info, (size_t)c * sizeof *m4);
+            if (m4) {
+                a->mp_info = m4;
+            }
+            av = realloc(a->mp_avail, (size_t)c * sizeof *av);
+            if (av) {
+                a->mp_avail = av;
+            }
             w = realloc(a->mp_window, (size_t)c * sizeof *w);
             if (w) {
                 a->mp_window = w;
             }
-            if (!m1 || !m2 || !m3 || !w) {
+            if (!m1 || !m2 || !m3 || !m4 || !av || !w) {
                 break;
             }
             cap = c;
@@ -2653,14 +2785,33 @@ static void load_models_in(app *a, int ranked) {
         provider = jget(a, line, "$.provider");
         id = jget(a, line, "$.id");
         if (m && name && provider && id) {
-            char search[1024];
+            char search[1024], info[160] = "", in[16], outp[16];
+            char *key = jget(a, line, "$.key"), *avail = jget(a, line, "$.available");
+            char *cin = jget(a, line, "$.cost.input"), *cout = jget(a, line, "$.cost.output");
+            double ci = cin ? strtod(cin, NULL) : 0, co = cout ? strtod(cout, NULL) : 0;
+            const char *mark = key_mark(key);
+            size_t k = 0;
+            if (ci > 0 || co > 0) {
+                fmt_price(ci, in, sizeof in);
+                fmt_price(co, outp, sizeof outp);
+                k += (size_t)snprintf(info, sizeof info, "%s/%s", in, outp);
+            }
+            if (mark && k < sizeof info) {
+                (void)snprintf(info + k, sizeof info - k, "%s%s", k ? " \xc2\xb7 " : "", mark);
+            }
             (void)snprintf(search, sizeof search, "%s %s %s %s", id, provider, m, name);
             a->mp_models[a->nmodels] = m;
             a->mp_names[a->nmodels] = name;
             a->mp_search[a->nmodels] = strdup(search);
+            a->mp_info[a->nmodels] = strdup(info);
+            a->mp_avail[a->nmodels] = !avail || strcmp(avail, "1") == 0 || strcmp(avail, "true") == 0;
             a->mp_window[a->nmodels] = jnum(a, line, "$.contextWindow");
             a->nmodels++;
             m = name = NULL;
+            free(key);
+            free(avail);
+            free(cin);
+            free(cout);
         }
         free(m);
         free(name);
@@ -2672,22 +2823,73 @@ static void load_models_in(app *a, int ranked) {
     for (int i = 1; ranked && i < a->nmodels; i++) {
         for (int j = i; j > 0 && model_rank(a, a->mp_models[j]) < model_rank(a, a->mp_models[j - 1]); j--) {
             char *t;
+            int av;
             long w;
             t = a->mp_models[j], a->mp_models[j] = a->mp_models[j - 1], a->mp_models[j - 1] = t;
             t = a->mp_names[j], a->mp_names[j] = a->mp_names[j - 1], a->mp_names[j - 1] = t;
             t = a->mp_search[j], a->mp_search[j] = a->mp_search[j - 1], a->mp_search[j - 1] = t;
+            t = a->mp_info[j], a->mp_info[j] = a->mp_info[j - 1], a->mp_info[j - 1] = t;
+            av = a->mp_avail[j], a->mp_avail[j] = a->mp_avail[j - 1], a->mp_avail[j - 1] = av;
             w = a->mp_window[j], a->mp_window[j] = a->mp_window[j - 1], a->mp_window[j - 1] = w;
         }
     }
     a->mp_order = malloc(((size_t)a->nmodels + 1) * sizeof *a->mp_order);
 }
 
+/* How well the picker's FILTER names model I: 0 exactly (the whole name or
+ * its id), 1 as a prefix of the name, the id or a part of the id after a
+ * '/', 2 otherwise; 3 more when its provider has no key. */
+static int filter_rank(const app *a, size_t i, const char *filter) {
+    const char *m = a->mp_models[i], *id = strchr(m, '/');
+    size_t n = strlen(filter);
+    int r = 2;
+    id = id ? id + 1 : m;
+    if (n && !strchr(filter, ' ')) {
+        if (strcasecmp(m, filter) == 0 || strcasecmp(id, filter) == 0) {
+            r = 0;
+        } else if (strncasecmp(m, filter, n) == 0) {
+            r = 1;
+        } else {
+            for (const char *p = id; p; p = strchr(p, '/'), p = p ? p + 1 : NULL) {
+                if (strncasecmp(p + (*p == '~'), filter, n) == 0) {
+                    r = 1;
+                    break;
+                }
+            }
+        }
+    }
+    return r + (a->mp_avail[i] ? 0 : 3);
+}
+
+/* The picker's rows: Pi's fuzzy order, then exact and prefix matches first and
+ * models with no key last; those only once something is typed. */
 static void filter_models(app *a) {
+    size_t n = 0;
     a->mp_n = a->mp_order ? tui_fuzzy_filter(a->mp_filter, (const char *const *)a->mp_search, (size_t)a->nmodels, a->mp_order) : 0;
+    for (size_t i = 0; i < a->mp_n; i++) {
+        if (a->mp_avail[a->mp_order[i]] || a->mp_filter[strspn(a->mp_filter, " ")]) {
+            a->mp_order[n++] = a->mp_order[i];
+        }
+    }
+    a->mp_n = n;
+    for (size_t i = 1; i < a->mp_n; i++) { /* stable: the fuzzy order within a rank */
+        size_t at = a->mp_order[i];
+        int r = filter_rank(a, at, a->mp_filter);
+        size_t j = i;
+        while (j > 0 && filter_rank(a, a->mp_order[j - 1], a->mp_filter) > r) {
+            a->mp_order[j] = a->mp_order[j - 1];
+            j--;
+        }
+        a->mp_order[j] = at;
+    }
     a->mp_sel = 0;
 }
 
 static void use_model(app *a, int i, int save) {
+    char before[16];
+    int offered = 0;
+    ensure_level(a);
+    (void)snprintf(before, sizeof before, "%s", a->level);
     (void)snprintf(a->model, sizeof a->model, "%s", a->mp_models[i]);
     a->window = a->mp_window[i];
     if (save) {
@@ -2695,11 +2897,37 @@ static void use_model(app *a, int i, int save) {
         char *out = NULL;
         if (run_sync(a, args, &out) == 0) {
             (void)snprintf(a->default_model, sizeof a->default_model, "%s", a->model);
-            notice(a, DIM, "model %s, saved as the default", a->model);
+            notice(a, GREEN, "model %s, saved as the default: new conversations, pic ask and pic -p start on it", a->model);
+        } else {
+            notice(a, RED, "model %s, but it could not be saved as the default", a->model);
         }
         free(out);
     } else {
         notice(a, DIM, "model %s", a->model);
+    }
+    if (!a->mp_avail[i]) {
+        char provider[PIC_CRED_PROVIDER_CAP];
+        const char *slash = strchr(a->model, '/');
+        (void)snprintf(provider, sizeof provider, "%.*s", slash ? (int)(slash - a->model) : 0, a->model);
+        notice(a, YELLOW, "%s has no key yet: your next message opens its login (or /login now)", provider);
+    }
+    refresh_level(a);
+    for (int l = 0; l < a->nlvl; l++) {
+        offered |= strcmp(a->lvls[l], before) == 0;
+    }
+    if (before[0] && a->level[0] && strcmp(before, a->level) != 0) { /* never changed without a word */
+        notice(a, DIM, offered ? "thinking level %s, as last used with this model (was %s)"
+                               : "thinking level %s: this model does not offer %s",
+               a->level, before);
+    }
+    if (a->unfinished[0] && (a->kp.on || a->kp_model) && a->last_msg) { /* the refused message goes to this model */
+        char *msg = strdup(a->last_msg);
+        a->kp_model = 0;
+        if (msg && drop_unfinished(a) == 0) {
+            tui_editor_set(a->ed, msg);
+            notice(a, DIM, "Your message is back in the editor: Enter sends it to %s.", a->model);
+        }
+        free(msg);
     }
 }
 
@@ -2720,7 +2948,7 @@ static int refresh_catalog(app *a) {
 }
 
 static void open_models(app *a, const char *filter) {
-    load_models(a);
+    load_models_in(a, 1, 1);
     (void)snprintf(a->mp_filter, sizeof a->mp_filter, "%s", filter ? filter : "");
     filter_models(a);
     a->mp_open = 1;
@@ -2748,7 +2976,7 @@ static void pump_refresh(app *a) {
     a->refreshing = 0;
     if (a->mp_open) {
         char *selected = a->mp_n ? strdup(a->mp_models[a->mp_order[a->mp_sel]]) : NULL;
-        load_models(a);
+        load_models_in(a, 1, 1);
         filter_models(a);
         for (size_t i = 0; selected && i < a->mp_n; i++) {
             if (strcmp(a->mp_models[a->mp_order[i]], selected) == 0) {
@@ -2771,22 +2999,25 @@ static void picker_lines(app *a, tui_lines *tail) {
         char provider[64];
         int sel = first + r == a->mp_sel;
         (void)snprintf(provider, sizeof provider, "%.*s", slash ? (int)(slash - m) : 0, m);
-        (void)snprintf(line, sizeof line, "%s %s %s%s%s%s [%s]%s", sel ? "\xe2\x86\x92" : " ",
+        (void)snprintf(line, sizeof line, "%s %s %s%s%s%s [%s]%s%s%s", sel ? "\xe2\x86\x92" : " ",
                        strcmp(m, a->model) == 0 ? "\xe2\x9c\x93" : " ", slash ? slash + 1 : m,
                        strcmp(a->mp_names[i], slash ? slash + 1 : m) != 0 ? " (" : "",
                        strcmp(a->mp_names[i], slash ? slash + 1 : m) != 0 ? a->mp_names[i] : "",
                        strcmp(a->mp_names[i], slash ? slash + 1 : m) != 0 ? ")" : "", provider,
-                       strcmp(m, a->default_model) == 0 ? " \xc2\xb7 default" : "");
-        add_fit(tail, sel ? CYAN : "", line, a->cols);
+                       strcmp(m, a->default_model) == 0 ? " \xc2\xb7 default" : "", a->mp_info[i][0] ? " \xc2\xb7 " : "",
+                       a->mp_info[i]);
+        add_fit(tail, sel ? CYAN : a->mp_avail[i] ? "" : DIM, line, a->cols);
     }
     if (a->mp_n == 0) {
-        add_fit(tail, DIM, a->nmodels ? "  no model matches" : "  no models: no provider has a key (pic models --all lists them)", a->cols);
+        add_fit(tail, DIM, a->mp_filter[0] ? "  no model matches" : "  no provider has a key yet: type a name to see its models", a->cols);
     } else {
         (void)snprintf(line, sizeof line, "  (%d/%zu)%s", a->mp_sel + 1, a->mp_n,
                        a->refreshing ? "  refreshing the catalog\xe2\x80\xa6" : "");
         add_fit(tail, DIM, line, a->cols);
     }
-    add_fit(tail, DIM, "Only models from providers with a key are shown (pic models --all lists every one).", a->cols);
+    add_fit(tail, DIM,
+            "Prices: $ per million tokens in/out. Models with no key show once you type (pic models --all lists them).",
+            a->cols);
 }
 
 static void picker_key(app *a, const tui_key *k) {
@@ -3173,6 +3404,7 @@ static const struct {
     {"fullscreenWheelScrollLines", "Fullscreen wheel scrolling", {"auto", "1", "2", "3", "5", "10"}},
     /* Not a fullscreen setting, but cycled the same way: Pi's toolExecution. */
     {"toolExecution", "Tool execution", {"parallel", "sequential"}},
+    {"hyperlinks", "Hyperlinks", {"auto", "on", "off"}},
 };
 
 /* A fullscreen setting's value as Pi reads it (settings-manager.ts): an
@@ -3212,8 +3444,12 @@ static void fs_apply(app *a) {
     /* Pi's terminalAcceleratesWheel: local macOS terminals already do it */
     accelerate = getenv("SSH_CONNECTION") || getenv("SSH_CLIENT") || getenv("SSH_TTY");
 #endif
+    char *links = fs_setting("hyperlinks");
     tui_render_options(a->r, tui_scrollbar_mode(bar), !out || strcmp(out, "transcript") == 0);
     a->copy_on_select = !copy || strcmp(copy, "false") != 0;
+    a->links = tui_hyperlinks_supported(links);
+    tui_links_set(a->links, a->o->workspace);
+    free(links);
     tui_wheel_init(&a->wheel, tui_wheel_lines(wheel), accelerate);
     free(bar);
     free(out);
@@ -3788,7 +4024,7 @@ static void trust_save(app *a, int trusted) {
 static int run_piped(const char *const *argv, const char *input, char **out) {
     int in[2], o[2];
     pid_t pid;
-    text got = {NULL, 0, 0};
+    app_text got = {NULL, 0, 0};
     size_t sent = 0, total = strlen(input);
     int status = 0;
     *out = NULL;
@@ -3854,21 +4090,758 @@ static int run_piped(const char *const *argv, const char *input, char **out) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
 }
 
-/* /remote-control (/rc): how to reach this conversation from a phone over
- * ssh. The page is the overlay's data; its one row's id is the command. */
-static void remote_open(app *a) {
-    tui_remote r;
+/* /remote-control (/rc): remote control in one step, as Claude Code's /remote-control: with a
+ * phone paired it turns pic remote on and shows the phone page's address for this conversation
+ * and its QR code; with none it goes straight to pairing one. /rc ssh is the ssh page instead.
+ * The page is the overlay's data; its one row's id is what c copies. Pairing, unpairing and reset
+ * run pic remote in a child, with the store's key handed down: the store is unlocked here first,
+ * as for a request. */
+enum { RC_OFFER, RC_CODE, RC_ANSWERED };
+static void login_end(app *a);
+static void rc_status_load(app *a);
+static void rc_toggle(app *a, int on);
+
+/* Appends to a malloc'd page; on failure it stays as it was. */
+static void rc_page_add(char **s, size_t *len, const char *add) {
+    size_t n = strlen(add);
+    char *grown = realloc(*s, *len + n + 1);
+    if (grown) {
+        memcpy(grown + *len, add, n + 1);
+        *s = grown;
+        *len += n;
+    }
+}
+
+/* The paired phones, from pic remote devices --json: rc_ndev is -1 while the store is locked. */
+static void rc_devices_load(app *a) {
+    const char *args[] = {"remote", "devices", "--json", NULL};
+    char *out = NULL;
+    a->rc_ndev = 0;
+    a->rc_running = 0;
+    if (pic_cred_state() == PIC_CRED_LOCKED && pic_cred_quiet(NULL, 0) != 0) {
+        a->rc_ndev = -1;
+        return;
+    }
+    if (pic_cred_state() != PIC_CRED_OPEN || run_sync(a, args, &out) != 0 || !out) {
+        free(out);
+        return;
+    }
+    a->rc_running = (int)jnum(a, out, "$.running");
+    for (int i = 0; i < 8; i++) {
+        char path[48], *id, *name;
+        long long seen;
+        (void)snprintf(path, sizeof path, "$.devices[%d].id", i);
+        if (!(id = jget(a, out, path))) {
+            break;
+        }
+        (void)snprintf(path, sizeof path, "$.devices[%d].name", i);
+        name = jget(a, out, path);
+        (void)snprintf(path, sizeof path, "$.devices[%d].seenMs", i);
+        seen = jnum(a, out, path);
+        (void)snprintf(a->rc_dev[i], sizeof a->rc_dev[i], "%s", id);
+        (void)snprintf(a->rc_devname[i], sizeof a->rc_devname[i], "%s", name ? name : "");
+        if (seen > 0) {
+            time_t t = (time_t)(seen / 1000);
+            struct tm tm;
+            (void)localtime_r(&t, &tm);
+            (void)strftime(a->rc_devseen[i], sizeof a->rc_devseen[i], "last seen %Y-%m-%d %H:%M", &tm);
+        } else {
+            (void)snprintf(a->rc_devseen[i], sizeof a->rc_devseen[i], "never seen");
+        }
+        a->rc_ndev = i + 1;
+        free(id);
+        free(name);
+    }
+    free(out);
+}
+
+/* Appends TEXT's QR code to the page, each line marked for overlay_lines to colour. */
+static void rc_page_qr(char **page, size_t *len, const char *text) {
+    int rows = 0;
+    char *qr = tui_remote_qr(text, 1, &rows);
+    for (char *at = qr, *nl; at && (nl = strchr(at, '\n')) != NULL; at = nl + 1) {
+        char mark[2] = {TUI_REMOTE_QR, '\0'};
+        *nl = '\0';
+        rc_page_add(page, len, mark);
+        rc_page_add(page, len, at);
+        rc_page_add(page, len, "\n");
+    }
+    free(qr);
+}
+
+/* The phone page's address for this conversation, from pic rc --link (no passphrase). */
+static void rc_link_load(app *a) {
+    const char *args[] = {"rc", "--link", "--session", a->conversation, NULL};
+    char *out = NULL;
+    a->rc_link[0] = '\0';
+    if (run_sync(a, args, &out) == 0 && out) {
+        out[strcspn(out, "\r\n")] = '\0';
+        (void)snprintf(a->rc_link, sizeof a->rc_link, "%s", out);
+    }
+    free(out);
+}
+
+/* The overlay's page and title for where /rc is: the phone's address and the phones, a pairing,
+ * or the ssh page. */
+static void rc_render(app *a) {
+    char *page = NULL, line[2200];
+    size_t len = 0;
+    if (a->rc_ssh) {
+        char *ssh = tui_remote_page(&a->rc_info);
+        (void)snprintf(a->ov_title, sizeof a->ov_title, "Remote control over ssh  (c: copy the ssh command \xc2\xb7 esc: close)");
+        if (ssh) {
+            rc_page_add(&page, &len, ssh);
+            free(ssh);
+        }
+    } else if (a->rc_pairing) {
+        (void)snprintf(a->ov_title, sizeof a->ov_title, "Pair a phone  (%s)",
+                       a->rc_stage == RC_CODE ? "y: pair \xc2\xb7 n: no \xc2\xb7 esc: cancel" : "esc: cancel");
+        a->ov_hint[0] = '\0';
+        if (a->rc_cancel_ms) {
+            rc_page_add(&page, &len, "Cancelling\xe2\x80\xa6\n");
+        } else if (a->rc_stage == RC_ANSWERED) {
+            rc_page_add(&page, &len, "Telling the phone\xe2\x80\xa6\n");
+        } else if (a->rc_stage == RC_CODE) {
+            (void)snprintf(line, sizeof line, "Pair \"%s\"? It should show %s. [y/N]\n", a->rc_name, a->rc_code);
+            rc_page_add(&page, &len, line);
+            rc_page_add(&page, &len, "Say y only if the phone shows the same six digits.\n");
+        } else if (!a->rc_url[0]) {
+            rc_page_add(&page, &len, "Making the pairing offer\xe2\x80\xa6\n");
+        } else {
+            rc_page_add(&page, &len, "Scan this with your phone's camera to pair it with this computer (it works once, for ten "
+                                "minutes):\n");
+            rc_page_qr(&page, &len, a->rc_url);
+            (void)snprintf(line, sizeof line, "%s\n", a->rc_url);
+            rc_page_add(&page, &len, line);
+            rc_page_add(&page, &len, "On an iPhone or iPad, open it, add the page to the Home Screen (Share, then Add to Home "
+                                "Screen), open it from there and tap Pair; then check the six digits here.\n");
+        }
+    } else if (a->rc_devices == 0) {
+        (void)snprintf(a->ov_title, sizeof a->ov_title, "Remote control  (p: pair a phone \xc2\xb7 esc: close)");
+        rc_page_add(&page, &len, "No phone is paired. p pairs one: the phone then opens this conversation from a link.\n");
+        rc_page_add(&page, &len, "ssh instead: /rc ssh\n");
+    } else {
+        int connected = a->rc_on && strcmp(a->rc_state, "connected") == 0;
+        (void)snprintf(a->ov_title, sizeof a->ov_title,
+                       "Remote control  (c: copy the link \xc2\xb7 s: turn %s \xc2\xb7 p: pair a phone \xc2\xb7 esc: close)",
+                       a->rc_on ? "off" : "on");
+        if (!a->rc_on) {
+            (void)snprintf(line, sizeof line, "\xe2\x97\x8b Remote control is off; s turns it on.\n");
+        } else if (strcmp(a->rc_state, "reconnecting") == 0) {
+            (void)snprintf(line, sizeof line, "\xe2\x97\x8c Remote control is on, reconnecting (attempt %d, next try in %ld s)%s%s\n",
+                           a->rc_attempts, (a->rc_retry_ms + 999) / 1000, a->rc_err[0] ? ": " : "", a->rc_err);
+        } else if (connected) {
+            (void)snprintf(line, sizeof line, "\xe2\x97\x8f Remote control is on\n");
+        } else {
+            (void)snprintf(line, sizeof line, "\xe2\x97\x8c Remote control is on, %s\xe2\x80\xa6\n", a->rc_state[0] ? a->rc_state : "starting");
+        }
+        rc_page_add(&page, &len, line);
+        if (a->rc_link[0]) {
+            rc_page_add(&page, &len, a->conversation[0] ? "Open this conversation on your phone: scan the code with its camera, or open the link.\n"
+                                                  : "Open pic on your phone: scan the code with its camera, or open the link.\n");
+            rc_page_qr(&page, &len, a->rc_link);
+            (void)snprintf(line, sizeof line, "%s\n", a->rc_link);
+            rc_page_add(&page, &len, line);
+        }
+        if (a->rc_ndev < 0) {
+            (void)snprintf(line, sizeof line, "%d phone%s paired (unlock the credential store to see which: p, R or a number)\n",
+                           a->rc_devices, a->rc_devices == 1 ? "" : "s");
+            rc_page_add(&page, &len, line);
+        } else if (a->rc_ndev > 0) {
+            rc_page_add(&page, &len, a->rc_ndev == 1 ? "Paired (1 then y unpairs it, R then y resets):\n"
+                                                   : "Paired (a number then y unpairs one, R then y resets):\n");
+            for (int i = 0; i < a->rc_ndev; i++) {
+                (void)snprintf(line, sizeof line, "  %d  %s, %s\n", i + 1, a->rc_devname[i], a->rc_devseen[i]);
+                rc_page_add(&page, &len, line);
+            }
+        }
+        rc_page_add(&page, &len, "ssh instead: /rc ssh\n");
+    }
+    if (!a->rc_ssh && !a->rc_pairing) {
+        if (a->rc_confirm >= 1 && a->rc_confirm <= a->rc_ndev) {
+            (void)snprintf(a->ov_hint, sizeof a->ov_hint, "Unpair %s? [y/N]", a->rc_devname[a->rc_confirm - 1]);
+        } else if (a->rc_confirm == 9) {
+            (void)snprintf(a->ov_hint, sizeof a->ov_hint,
+                           "Reset remote control: unpair every phone and delete its keys and mailbox? [y/N]");
+        } else if (a->ov_hint[0] != 'C') { /* "Copied ..." stays */
+            a->ov_hint[0] = '\0';
+        }
+    }
+    if (a->rc_note[0]) {
+        (void)snprintf(line, sizeof line, "%s\n", a->rc_note);
+        rc_page_add(&page, &len, line);
+    }
+    free(a->ov_data);
+    a->ov_data = page;
+}
+
+static void rc_key(app *a, char c);
+
+static void remote_open(app *a, const char *arg) {
     char real[PATH_MAX];
-    char *page;
-    tui_remote_info(&r, a->o->self, realpath(a->o->workspace, real) ? real : a->o->workspace, a->conversation);
-    if (!(page = tui_remote_page(&r))) {
+    if (*arg && strcmp(arg, "ssh") != 0) {
+        notice(a, RED, "/rc takes nothing, or ssh");
+        return;
+    }
+    a->rc_ssh = *arg != '\0';
+    a->rc_auto = 0;
+    a->rc_confirm = 0;
+    a->rc_note[0] = '\0';
+    a->rc_link[0] = '\0';
+    if (a->rc_ssh) {
+        tui_remote_info(&a->rc_info, a->o->self, realpath(a->o->workspace, real) ? real : a->o->workspace, a->conversation);
+    }
+    ov_open(a, OV_REMOTE, "Remote control", "");
+    ov_add(a, "", a->rc_ssh ? a->rc_info.command : "", 0);
+    ov_refilter(a);
+    if (!a->rc_ssh) {
+        rc_status_load(a);
+        rc_devices_load(a);
+        if (a->rc_devices > 0) {
+            rc_link_load(a);
+        }
+    }
+    rc_render(a);
+    if (!a->ov_data) {
+        ov_free(a);
         notice(a, RED, "out of memory");
         return;
     }
-    ov_open(a, OV_REMOTE, "Remote control  (c: copy the command \xc2\xb7 esc: close)", "");
-    ov_add(a, "", r.command, 0);
-    ov_refilter(a);
-    a->ov_data = page;
+    if (a->rc_ssh) {
+        return;
+    }
+    if (a->rc_devices == 0) { /* nothing to turn on yet: pairing is the one step */
+        a->rc_auto = 1;
+        rc_key(a, 'p');
+    } else if (!a->rc_on) { /* /rc turns remote control on */
+        rc_key(a, 'S');
+    }
+}
+
+/* p: pic remote pair --pipe in a child, its lines read by rc_pump. */
+static void rc_pair_start(app *a) {
+    const char *args[] = {"remote", "pair", "--pipe", NULL};
+    a->rc_note[0] = a->rc_url[0] = a->rc_name[0] = a->rc_code[0] = '\0';
+    a->rc_confirm = 0;
+    if (spawn_in(a, &a->rc_child, args, 1) != 0) {
+        (void)snprintf(a->rc_note, sizeof a->rc_note, "\xe2\x9c\x97 could not start pic remote pair");
+        rc_render(a);
+        return;
+    }
+    a->rc_pairing = 1;
+    a->rc_stage = RC_OFFER;
+    a->rc_cancel_ms = 0;
+    rc_render(a);
+}
+
+/* Unpair the phone numbered N (1-8), or reset (9), after its y. */
+static void rc_confirmed(app *a, int n) {
+    const char *args[4] = {"remote", "reset", NULL, NULL};
+    char *out = NULL;
+    if (n >= 1 && n <= a->rc_ndev) {
+        args[1] = "unpair";
+        args[2] = a->rc_dev[n - 1];
+    }
+    if (run_sync(a, args, &out) == 0) {
+        if (n == 9) {
+            (void)snprintf(a->rc_note, sizeof a->rc_note, "Reset: every phone unpaired, remote control's keys deleted.");
+        } else {
+            (void)snprintf(a->rc_note, sizeof a->rc_note, "Unpaired %s.", a->rc_devname[n - 1]);
+        }
+    } else {
+        (void)snprintf(a->rc_note, sizeof a->rc_note, "\xe2\x9c\x97 %s did not finish", n == 9 ? "the reset" : "unpairing");
+    }
+    free(out);
+    a->rc_confirm = 0;
+    rc_devices_load(a);
+}
+
+/* A key on /rc's page, out of a pairing: p, R, a phone's number, or a y for one of them. A key
+ * that needs the store while it is locked asks for the passphrase first and comes back here. */
+static void rc_key(app *a, char c) {
+    if (a->rc_confirm) {
+        int n = a->rc_confirm;
+        a->rc_confirm = 0;
+        if (c == 'y' || c == 'Y') {
+            rc_confirmed(a, n);
+        }
+        rc_render(a);
+        return;
+    }
+    if (c != 'p' && c != 'R' && c != 's' && c != 'S' && !(c >= '1' && c <= '8')) {
+        return;
+    }
+    if (c == 's' && a->rc_on) { /* off needs no key */
+        rc_toggle(a, 0);
+        rc_render(a);
+        return;
+    }
+    if (pic_cred_state() != PIC_CRED_OPEN) { /* pic remote's keys are sealed under the store's */
+        char err[256] = "";
+        int q = pic_cred_quiet(err, sizeof err);
+        if (q < 0) {
+            (void)snprintf(a->rc_note, sizeof a->rc_note, "%s", err);
+            rc_render(a);
+            return;
+        }
+        if (q == 0) {
+            rc_key(a, c);
+            return;
+        }
+        login_end(a);
+        (void)snprintf(a->lg_provider, sizeof a->lg_provider, "remote control");
+        a->lg_request = 1;
+        a->lg_after = AFTER_RC;
+        a->rc_after = c;
+        a->lg = pic_cred_state() == PIC_CRED_NEW ? LG_PASS_NEW : LG_PASS;
+        return;
+    }
+    a->ov_hint[0] = '\0';
+    a->rc_note[0] = '\0';
+    if (c == 'p') {
+        rc_pair_start(a);
+        return;
+    }
+    if (c == 's' || c == 'S') {
+        if (!a->rc_on) {
+            rc_toggle(a, 1);
+        }
+        rc_render(a);
+        return;
+    }
+    a->rc_confirm = c == 'R' ? 9 : c - '0' <= a->rc_ndev ? c - '0' : 0;
+    rc_render(a);
+}
+
+/* The store opened for a key on /rc's page: the phones are listed, then the key goes on. */
+static void rc_after_unlock(app *a) {
+    char c = a->rc_after;
+    a->rc_after = '\0';
+    if (a->ov != OV_REMOTE) {
+        return;
+    }
+    rc_devices_load(a);
+    rc_render(a);
+    if (c) {
+        rc_key(a, c);
+    }
+}
+
+/* Esc: a pairing is asked to stop (the phone hears no); a stubborn one is killed after 3 s. */
+static void rc_cancel(app *a) {
+    if (!a->rc_cancel_ms) {
+        (void)kill(a->rc_child.pid, SIGTERM);
+        a->rc_cancel_ms = now_ms();
+        rc_render(a);
+    }
+}
+
+/* The pairing's lines and, once it has ended, the list again with what happened. */
+static void rc_pump(app *a) {
+    app_child *c = &a->rc_child;
+    int done = drain(c), status = 0;
+    char *nl;
+    while (c->outbuf.buf && (nl = memchr(c->outbuf.buf, '\n', c->outbuf.len))) {
+        size_t used = (size_t)(nl - c->outbuf.buf) + 1;
+        *nl = '\0';
+        if (c->outbuf.buf[0] == '{') {
+            char *type = jget(a, c->outbuf.buf, "$.type");
+            if (type && strcmp(type, "offer") == 0) {
+                char *url = jget(a, c->outbuf.buf, "$.url");
+                (void)snprintf(a->rc_url, sizeof a->rc_url, "%s", url ? url : "");
+                free(url);
+            } else if (type && strcmp(type, "code") == 0) {
+                char *name = jget(a, c->outbuf.buf, "$.name"), *code = jget(a, c->outbuf.buf, "$.code");
+                (void)snprintf(a->rc_name, sizeof a->rc_name, "%s", name ? name : "");
+                (void)snprintf(a->rc_code, sizeof a->rc_code, "%s", code ? code : "");
+                a->rc_stage = RC_CODE;
+                free(name);
+                free(code);
+            } else if (type && strcmp(type, "paired") == 0) {
+                (void)snprintf(a->rc_note, sizeof a->rc_note, "Paired %s.", a->rc_name);
+            } else if (type && strcmp(type, "refused") == 0) {
+                (void)snprintf(a->rc_note, sizeof a->rc_note, "Not paired.");
+            } else if (type && strcmp(type, "expired") == 0) {
+                (void)snprintf(a->rc_note, sizeof a->rc_note, "The pairing offer expired.");
+            } else if (type && strcmp(type, "cancelled") == 0) {
+                (void)snprintf(a->rc_note, sizeof a->rc_note, "Pairing cancelled.");
+            } else if (type && strcmp(type, "error") == 0) {
+                char *m = jget(a, c->outbuf.buf, "$.message");
+                (void)snprintf(a->rc_note, sizeof a->rc_note, "\xe2\x9c\x97 %s", m ? m : "pairing failed");
+                free(m);
+            }
+            free(type);
+        }
+        memmove(c->outbuf.buf, c->outbuf.buf + used, c->outbuf.len - used + 1);
+        c->outbuf.len -= used;
+    }
+    if (a->rc_cancel_ms > 0 && now_ms() - a->rc_cancel_ms > 3000) {
+        (void)kill(c->pid, SIGKILL);
+        a->rc_cancel_ms = -1;
+    }
+    if (done) {
+        while (waitpid(c->pid, &status, 0) < 0 && errno == EINTR) {
+        }
+        if (c->in >= 0) {
+            close(c->in);
+        }
+        if (!a->rc_note[0]) {
+            (void)snprintf(a->rc_note, sizeof a->rc_note, a->rc_cancel_ms ? "Pairing cancelled." : "Not paired.");
+        }
+        free(c->outbuf.buf);
+        free(c->errbuf.buf);
+        memset(c, 0, sizeof *c);
+        c->in = c->out = c->err = -1;
+        a->rc_pairing = 0;
+        if (a->ov == OV_REMOTE) {
+            int paired = strncmp(a->rc_note, "Paired ", 7) == 0, auto_cancelled = a->rc_auto && a->rc_cancel_ms;
+            char said[sizeof a->rc_note];
+            a->rc_cancel_ms = 0;
+            a->rc_auto = 0;
+            rc_devices_load(a);
+            rc_status_load(a);
+            if (auto_cancelled && a->rc_devices == 0) { /* Esc on /rc's own pairing: back to the conversation */
+                ov_free(a);
+                return;
+            }
+            if (paired && !a->rc_on) { /* the first phone: remote control goes on */
+                (void)snprintf(said, sizeof said, "%s", a->rc_note);
+                rc_toggle(a, 1);
+                (void)snprintf(a->rc_note, sizeof a->rc_note, "%s Remote control is on.", said);
+            }
+            if (a->rc_devices > 0) {
+                rc_link_load(a);
+            }
+        }
+        a->rc_cancel_ms = 0;
+    }
+    if (a->ov == OV_REMOTE) {
+        rc_render(a);
+    }
+}
+
+/* ---- /rc: pic remote, started from here detached ---------------------------------------------
+ * /rc turns remote control on: pic remote in a session of its own (it outlives this interface),
+ * with the store's key on an inherited pipe (cred.h, pic_cred_handoff), never in argv or the
+ * environment's values; its output goes to ~/.pic/remote.log. One that dies of a signal while
+ * this runs is started again, after 1 s, doubling to 30. */
+
+static void rc_status_load(app *a) {
+    const char *args[] = {"remote", "status", "--json", NULL};
+    char *out = NULL, *v;
+    a->rc_status_at = now_ms();
+    if (run_sync(a, args, &out) != 0 || !out) {
+        free(out);
+        return;
+    }
+    a->rc_on = (int)jnum(a, out, "$.running");
+    a->rc_devices = (int)jnum(a, out, "$.devices");
+    a->rc_attempts = (int)jnum(a, out, "$.attempts");
+    a->rc_retry_ms = (long)jnum(a, out, "$.retryInMs");
+    v = jget(a, out, "$.state");
+    (void)snprintf(a->rc_state, sizeof a->rc_state, "%s", v ? v : "");
+    free(v);
+    v = jget(a, out, "$.relay");
+    (void)snprintf(a->rc_relay, sizeof a->rc_relay, "%s", v ? v : "");
+    free(v);
+    v = jget(a, out, "$.error");
+    (void)snprintf(a->rc_err, sizeof a->rc_err, "%s", v ? v : "");
+    free(v);
+    free(out);
+}
+
+static int rcp_start(app *a) {
+    char log[PATH_MAX], num[16];
+    const char *home = getenv("HOME");
+    int keyfd, fd;
+    pid_t pid;
+    if (pic_cred_state() != PIC_CRED_OPEN || !home) {
+        return -1;
+    }
+    (void)snprintf(log, sizeof log, "%s/.pic/remote.log", home);
+    fd = open(log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    keyfd = pic_cred_handoff();
+    pid = fork();
+    if (pid == 0) {
+        int null = open("/dev/null", O_RDONLY);
+        sigset_t none;
+        sigemptyset(&none);
+        (void)sigprocmask(SIG_SETMASK, &none, NULL);
+        (void)setsid();
+        if (keyfd >= 0) {
+            (void)fcntl(keyfd, F_SETFD, 0);
+            (void)snprintf(num, sizeof num, "%d", keyfd);
+            (void)setenv("PIC_KEY_FD", num, 1);
+        }
+        if (null >= 0) {
+            (void)dup2(null, STDIN_FILENO);
+        }
+        if (fd >= 0) {
+            (void)dup2(fd, STDOUT_FILENO);
+            (void)dup2(fd, STDERR_FILENO);
+        }
+        for (int sig = 1; sig < 32; sig++) {
+            if (sig != SIGKILL && sig != SIGSTOP) {
+                (void)signal(sig, SIG_DFL);
+            }
+        }
+        execl(a->o->self, a->o->self, "remote", "--detached", (char *)NULL);
+        _exit(127);
+    }
+    if (keyfd >= 0) {
+        close(keyfd);
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (pid < 0) {
+        return -1;
+    }
+    a->rcp_pid = pid;
+    a->rcp_want = 1;
+    a->rcp_restart_at = now_ms(); /* when it started, for the crash count */
+    return 0;
+}
+
+/* Each turn of the loop: the one started here, if it ended, and starting it again. */
+static void rcp_tick(app *a) {
+    long now = now_ms();
+    if (a->rcp_pid > 0) {
+        int st = 0;
+        if (waitpid(a->rcp_pid, &st, WNOHANG) == a->rcp_pid) {
+            a->rcp_pid = 0;
+            if (WIFSIGNALED(st) && WTERMSIG(st) != SIGTERM && WTERMSIG(st) != SIGINT && WTERMSIG(st) != SIGHUP) {
+                long wait;
+                if (now - a->rcp_restart_at > 60000) {
+                    a->rcp_crashes = 0; /* it had run a while: this is not a crash loop */
+                }
+                wait = 1000L << (a->rcp_crashes < 5 ? a->rcp_crashes : 5);
+                a->rcp_crashes++;
+                a->rcp_restart_at = now + (wait > 30000 ? 30000 : wait);
+                notice(a, YELLOW, "pic remote ended (signal %d); starting it again", WTERMSIG(st));
+            } else {
+                a->rcp_want = 0;
+                if (WIFEXITED(st) && WEXITSTATUS(st) != 0) {
+                    notice(a, YELLOW, "pic remote stopped (exit %d): ~/.pic/remote.log says why", WEXITSTATUS(st));
+                }
+            }
+            a->rc_status_at = 0; /* /rc looks again */
+        }
+    }
+    if (a->rcp_want && a->rcp_pid == 0 && now >= a->rcp_restart_at) {
+        rc_status_load(a);
+        if (a->rc_on) {
+            a->rcp_want = 0; /* someone else's runs: nothing to keep here */
+        } else if (rcp_start(a) != 0) {
+            a->rcp_restart_at = now + 30000;
+        }
+    }
+    if (a->ov == OV_REMOTE && !a->rc_ssh && !a->rc_pairing && !a->lg && now - a->rc_status_at > 2000) {
+        rc_status_load(a);
+        rc_render(a);
+    } else if (a->ov != OV_REMOTE && now - a->rc_status_at > 10000) { /* the footer's "remote on" */
+        a->rc_status_at = now;
+        if (a->rc_on || a->rcp_want || pic_remote_phones() > 0) {
+            rc_status_load(a);
+        } else {
+            a->rc_on = 0;
+        }
+    }
+}
+
+/* s on /rc: turn remote control on (start pic remote here) or off (pic remote stop). */
+static void rc_toggle(app *a, int on) {
+    if (!on) {
+        const char *args[] = {"remote", "stop", NULL};
+        char *out = NULL;
+        a->rcp_want = 0;
+        (void)run_sync(a, args, &out);
+        free(out);
+        (void)snprintf(a->rc_note, sizeof a->rc_note, "Remote control is off.");
+    } else if (a->rc_devices == 0) {
+        (void)snprintf(a->rc_note, sizeof a->rc_note, "Pair a phone first (p).");
+    } else if (rcp_start(a) != 0) {
+        (void)snprintf(a->rc_note, sizeof a->rc_note, "\xe2\x9c\x97 could not start pic remote");
+    } else {
+        int i = 0;
+        a->rcp_crashes = 0;
+        do { /* its first word, so the page says something true */
+            struct timespec ts = {0, 50000000L};
+            (void)nanosleep(&ts, NULL);
+            rc_status_load(a);
+        } while (!a->rc_on && ++i < 40);
+        (void)snprintf(a->rc_note, sizeof a->rc_note, "Remote control is on; it keeps running after pic exits (s turns it off).");
+    }
+    rc_status_load(a);
+}
+
+/* "remote:DEVICE" as the phone's name; the names are sealed, so this needs the store open. */
+static const char *rc_origin_name(app *a, const char *origin) {
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < a->rc_norigin; i++) {
+            if (strcmp(a->rc_origin[i], origin) == 0) {
+                return a->rc_oname[i];
+            }
+        }
+        if (pass || pic_cred_state() != PIC_CRED_OPEN || now_ms() - a->rc_names_at < 30000) {
+            break;
+        }
+        {
+            const char *args[] = {"remote", "devices", "--json", NULL};
+            char *out = NULL;
+            a->rc_names_at = now_ms();
+            a->rc_norigin = 0;
+            if (run_sync(a, args, &out) == 0 && out) {
+                for (int i = 0; i < 8; i++) {
+                    char path[48], *o, *n;
+                    (void)snprintf(path, sizeof path, "$.devices[%d].origin", i);
+                    if (!(o = jget(a, out, path))) {
+                        break;
+                    }
+                    (void)snprintf(path, sizeof path, "$.devices[%d].name", i);
+                    n = jget(a, out, path);
+                    (void)snprintf(a->rc_origin[i], sizeof a->rc_origin[i], "%s", o);
+                    (void)snprintf(a->rc_oname[i], sizeof a->rc_oname[i], "%s", n ? n : "your phone");
+                    a->rc_norigin = i + 1;
+                    free(o);
+                    free(n);
+                }
+            }
+            free(out);
+        }
+    }
+    return "your phone";
+}
+
+/* ---- following this conversation while idle --------------------------------------------------
+ * pic attach --from end in a child while no request of this interface runs: a request started
+ * elsewhere (a phone's prompt, another terminal's) shows here as it is committed, and a message
+ * typed meanwhile goes to it through the inbox (pic send). It stops before a request starts
+ * here, and starts again after, from the end, so nothing is shown twice. */
+
+static void fw_stop(app *a) {
+    if (!a->fw_on) {
+        return;
+    }
+    (void)kill(a->fw.pid, SIGKILL); /* it only reads; and a child may inherit a mask that holds SIGTERM */
+    while (waitpid(a->fw.pid, NULL, 0) < 0 && errno == EINTR) {
+    }
+    if (a->fw.in >= 0) {
+        close(a->fw.in);
+    }
+    if (a->fw.out >= 0) {
+        close(a->fw.out);
+    }
+    if (a->fw.err >= 0) {
+        close(a->fw.err);
+    }
+    free(a->fw.outbuf.buf);
+    free(a->fw.errbuf.buf);
+    memset(&a->fw, 0, sizeof a->fw);
+    a->fw.in = a->fw.out = a->fw.err = -1;
+    a->fw_on = 0;
+    if (a->ext_running) {
+        a->ext_running = 0;
+        commit_stream(a);
+    }
+    for (int i = 0; i < 8; i++) {
+        free(a->ext_sent[i]);
+        a->ext_sent[i] = NULL;
+    }
+}
+
+static void fw_event(app *a, const char *ev) {
+    char *type = jget(a, ev, "$.type");
+    if (!type) {
+        return;
+    }
+    if (strcmp(type, "agent_start") == 0) { /* not this interface's: its model and window stay */
+        a->ext_running = 1;
+        a->finishing = 0;
+        notice(a, DIM, "A request from elsewhere is running here: type to steer it, Esc stops it.");
+    } else {
+        on_event(a, ev);
+        if (strcmp(type, "agent_end") == 0) {
+            a->ext_running = 0;
+            for (int i = 0; i < 8; i++) {
+                free(a->ext_sent[i]);
+                a->ext_sent[i] = NULL;
+            }
+        }
+    }
+    free(type);
+}
+
+static void fw_tick(app *a) {
+    long now = now_ms();
+    if (a->fw_on && (a->working || strcmp(a->fw_conv, a->conversation) != 0)) {
+        fw_stop(a);
+    }
+    if (!a->fw_on && !a->working && !a->quit && a->conversation[0] && now >= a->fw_retry_at) {
+        const char *args[] = {"attach", "--session", a->conversation, "--from", "end", "--format", "json", NULL};
+        if (spawn_in(a, &a->fw, args, 1) == 0) { /* its stdin is its lifeline: it ends when this does */
+            a->fw_on = 1;
+            (void)snprintf(a->fw_conv, sizeof a->fw_conv, "%s", a->conversation);
+        } else {
+            a->fw_retry_at = now + 5000;
+        }
+    }
+    if (a->fw_on) {
+        int done = drain(&a->fw);
+        char *nl;
+        while (a->fw.outbuf.buf && (nl = memchr(a->fw.outbuf.buf, '\n', a->fw.outbuf.len))) {
+            size_t used = (size_t)(nl - a->fw.outbuf.buf) + 1;
+            *nl = '\0';
+            if (a->fw.outbuf.buf[0] == '{') {
+                fw_event(a, a->fw.outbuf.buf);
+            }
+            memmove(a->fw.outbuf.buf, a->fw.outbuf.buf + used, a->fw.outbuf.len - used + 1);
+            a->fw.outbuf.len -= used;
+        }
+        if (a->fw.errbuf.len) { /* attach's notes are not this interface's to show */
+            a->fw.errbuf.len = 0;
+        }
+        if (done) {
+            fw_stop(a);
+            a->fw_retry_at = now + 2000;
+        }
+    }
+}
+
+/* A message typed here, or Esc, for the request running from elsewhere: through the inbox. */
+static int ext_send(app *a, const char *type, const char *msg) {
+    const char *args[] = {"send", "--session", a->conversation, type, msg, NULL};
+    char *out = NULL;
+    int rc = run_sync(a, args, &out);
+    free(out);
+    if (rc != 0) {
+        notice(a, RED, "could not send it to the running request");
+        return -1;
+    }
+    if (!msg) {
+        notice(a, DIM, "Asked the running request to stop.");
+        return 0;
+    }
+    commit_user(a, msg);
+    for (int i = 0; i < 8; i++) {
+        if (!a->ext_sent[i]) {
+            a->ext_sent[i] = strdup(msg);
+            break;
+        }
+    }
+    return 0;
+}
+
+/* A key while pairing: y or n once the code is up; Esc cancels. 1 when it was taken. */
+static void rc_pair_key(app *a, char c) {
+    if (a->rc_stage == RC_CODE && (c == 'y' || c == 'Y' || c == 'n' || c == 'N')) {
+        const char *say = c == 'y' || c == 'Y' ? "y\n" : "n\n";
+        if (a->rc_child.in >= 0 && write(a->rc_child.in, say, 2) != 2) {
+            (void)kill(a->rc_child.pid, SIGTERM);
+        }
+        a->rc_stage = RC_ANSWERED;
+        rc_render(a);
+    }
 }
 
 /* /share: the page goes to a secret gist, after a yes. */
@@ -4017,7 +4990,11 @@ static void ov_enter(app *a) {
         break;
     }
     case OV_REMOTE:
-        ov_free(a);
+        if (a->rc_pairing) {
+            rc_cancel(a);
+        } else {
+            ov_free(a);
+        }
         break;
     default: /* OV_SHARE */
         if (strcmp(id, "yes") == 0) {
@@ -4156,6 +5133,15 @@ static void overlay_key(app *a, const tui_key *k) {
             tree_open(a, a->branch_at);
             break;
         }
+        if (a->ov == OV_REMOTE && a->rc_pairing) { /* the pairing stops; the page stays */
+            rc_cancel(a);
+            break;
+        }
+        if (a->ov == OV_REMOTE && a->rc_confirm) {
+            a->rc_confirm = 0;
+            rc_render(a);
+            break;
+        }
         ov_free(a);
         break;
     case TUI_KEY_BACKSPACE:
@@ -4171,9 +5157,14 @@ static void overlay_key(app *a, const tui_key *k) {
         break;
     case TUI_KEY_CHAR:
         if (a->ov == OV_REMOTE) {
-            if ((k->text[0] == 'c' || k->text[0] == 'C') && a->ov_n) {
-                copy_text(a->ov_id[0]);
-                (void)snprintf(a->ov_hint, sizeof a->ov_hint, "Copied the command to the clipboard");
+            if (a->rc_pairing) {
+                rc_pair_key(a, k->text[0]);
+            } else if (!a->rc_confirm && (k->text[0] == 'c' || k->text[0] == 'C') && (a->rc_ssh || a->rc_link[0])) {
+                copy_text(a->rc_ssh ? a->rc_info.command : a->rc_link);
+                (void)snprintf(a->ov_hint, sizeof a->ov_hint, a->rc_ssh ? "Copied the command to the clipboard"
+                                                                        : "Copied the link to the clipboard");
+            } else if (!a->rc_ssh) {
+                rc_key(a, k->text[0]);
             }
         } else if (a->ov == OV_SHARE) { /* y / N */
             if (k->text[0] == 'y' || k->text[0] == 'Y') {
@@ -4204,7 +5195,7 @@ static void overlay_key(app *a, const tui_key *k) {
 static void cycle_model(app *a, int dir) {
     patterns pl = {NULL, 0};
     int *list = NULL, n = 0, at = -1;
-    load_models_in(a, 0); /* one stable order: ranked, the current model would always come first (Pi's _cycleAvailableModel) */
+    load_models_in(a, 0, 0); /* one stable order: ranked, the current model would always come first (Pi's _cycleAvailableModel) */
     (void)pic_scoped_each(add_pattern, &pl);
     list = malloc(((size_t)a->nmodels + 1) * sizeof *list);
     for (int i = 0; list && pl.n == 0 && i < a->nmodels; i++) {
@@ -4261,7 +5252,7 @@ static const struct {
     {"export", "[FILE.html | DIR]", "write this conversation as a web page (or Pi session files into DIR)"},
     {"import", "FILE", "import a Pi session file as a conversation"},
     {"share", "", "share this conversation as a secret gist"},
-    {"remote-control", "", "watch and steer this conversation from a phone over ssh (also /rc)"},
+    {"remote-control", "[ssh]", "open this conversation on your phone: a link and QR code, or pairing (also /rc)"},
     {"reload", "", "reload project instructions, skills, prompt templates, the model catalog, keybindings and themes"},
     {"trust", "[yes|no]", "save the workspace trust decision"},
     {"changelog", "", "show what changed"},
@@ -4469,7 +5460,7 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
         while (*q == ' ') {
             q++;
         }
-        if (!a->nmodels) {
+        if (!a->nmodels || a->mp_all) {
             load_models(a);
         }
         ord = malloc(((size_t)a->nmodels + 1) * sizeof *ord);
@@ -4589,7 +5580,7 @@ static int menu_key(app *a, const tui_key *k) {
 static void copy_text(const char *t) {
     static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     size_t n = strlen(t);
-    text osc = {NULL, 0, 0};
+    app_text osc = {NULL, 0, 0};
     (void)text_add(&osc, "\x1b]52;c;", 7);
     for (size_t i = 0; i < n; i += 3) {
         unsigned v = (unsigned)(unsigned char)t[i] << 16 | (i + 1 < n ? (unsigned)(unsigned char)t[i + 1] << 8 : 0) |
@@ -4781,7 +5772,7 @@ static int key_model_provider(const char *model, char *out, size_t cap, pic_mode
 static void key_run_replace(app *a, const char *provider, const char *label) {
     if (a->key_run[0] && strcmp(a->key_run_provider, provider) == 0) {
         (void)snprintf(a->key_run, sizeof a->key_run, "%s", label);
-        pic_cred_override(provider, label);
+        (void)pic_cred_override(provider, label); /* --key already holds its slot */
     }
 }
 
@@ -4875,16 +5866,114 @@ static int key_pick_provider(void *ctx, const char *provider) {
     return 0;
 }
 
+/* ---- free checks of keys, in a child ----------------------------------------
+ * `pic auth status --refresh` runs in a child of its own (it holds no terminal and never asks for
+ * the passphrase), so a slow provider cannot stall the interface; it records what it learns in the
+ * credential table, which the footer and /key read. Opening /key checks every key not checked in
+ * ten minutes; starting up checks the active one, and gives up on it after two seconds. */
+static int keychk_start(app *a, const char *const *args, long limit_ms) {
+    const char *off = getenv("PIC_NO_KEY_CHECKS");
+    if (off && *off) { /* a test seam: no check goes out on its own */
+        return 0;
+    }
+    if (a->keychk_on) {
+        a->keychk_more = args[3] == NULL; /* only an all-keys check waits its turn */
+        return 0;
+    }
+    if (spawn(a, &a->keychk, args) != 0) {
+        return -1;
+    }
+    a->keychk_on = 1;
+    a->keychk_at = now_ms();
+    a->keychk_limit_ms = limit_ms;
+    return 0;
+}
+
+/* The active key of the model's provider, once, as the interface starts. */
+static void keychk_startup(app *a) {
+    char provider[PIC_CRED_PROVIDER_CAP];
+    pic_model m;
+    const char *args[] = {"auth", "status", "--refresh", "--active", provider, NULL};
+    if (key_model_provider(a->model, provider, sizeof provider, &m) == 0) {
+        (void)keychk_start(a, args, 2000);
+    }
+}
+
+static void key_rows_refresh(app *a);
+
+/* The check running: its rows fill in as answers arrive; when it ends the footer rereads. */
+static void pump_keychk(app *a) {
+    int status;
+    (void)drain(&a->keychk);
+    if (a->ov == OV_KEY) {
+        key_rows_refresh(a);
+    }
+    if (waitpid(a->keychk.pid, &status, WNOHANG) != a->keychk.pid) {
+        if (now_ms() - a->keychk_at > a->keychk_limit_ms) {
+            (void)kill(a->keychk.pid, SIGTERM);
+            a->keychk_limit_ms = 1 << 30; /* once */
+        }
+        return;
+    }
+    (void)drain(&a->keychk);
+    if (a->keychk.out >= 0) {
+        close(a->keychk.out);
+    }
+    if (a->keychk.err >= 0) {
+        close(a->keychk.err);
+    }
+    free(a->keychk.outbuf.buf);
+    free(a->keychk.errbuf.buf);
+    memset(&a->keychk, 0, sizeof a->keychk);
+    a->keychk.out = a->keychk.err = -1;
+    a->keychk_on = 0;
+    a->key_seg_at = 0;
+    if (a->ov == OV_KEY) {
+        key_rows_refresh(a);
+    }
+    if (a->keychk_more) {
+        const char *args[] = {"auth", "status", "--refresh", NULL};
+        a->keychk_more = 0;
+        (void)keychk_start(a, args, 12000);
+    }
+}
+
+/* All of the picker's rows, from what pic knows now. */
+static void key_fill(app *a) {
+    key_rows r = {a, key_wall_ms()};
+    (void)pic_providers_each(key_pick_provider, &r);
+}
+
+/* The rows again, as an answer arrived: the filter and the selected key stay. */
+static void key_rows_refresh(app *a) {
+    char selected[200] = "";
+    if (a->ov_m && a->ov_order) {
+        (void)snprintf(selected, sizeof selected, "%s", a->ov_id[a->ov_order[a->ov_sel]]);
+    }
+    for (int i = 0; i < a->ov_n; i++) {
+        free(a->ov_label[i]);
+        free(a->ov_id[i]);
+    }
+    a->ov_n = 0;
+    key_fill(a);
+    ov_refilter(a);
+    for (size_t i = 0; selected[0] && i < a->ov_m; i++) {
+        if (strcmp(a->ov_id[a->ov_order[i]], selected) == 0) {
+            a->ov_sel = (int)i;
+        }
+    }
+}
+
 /* /key (alt+k): every provider's keys with what pic knows of each; the active ones marked. */
 static void key_picker(app *a) {
-    key_rows r = {a, key_wall_ms()};
     char current[PIC_CRED_PROVIDER_CAP + 1];
+    const char *refresh[] = {"auth", "status", "--refresh", NULL};
     pic_model cm;
     (void)key_model_provider(a->model, current, sizeof current - 1, &cm);
     (void)strncat(current, " ", sizeof current - strlen(current) - 1);
     ov_open(a, OV_KEY, "Keys  (type to filter \xc2\xb7 up/down \xc2\xb7 enter: use this key \xc2\xb7 esc)",
             "The marked key is each provider's active one; pic auth login PROVIDER --api-key --as LABEL adds one.");
-    (void)pic_providers_each(key_pick_provider, &r);
+    key_fill(a);
     if (a->ov_n == 0) {
         ov_free(a);
         notice(a, DIM, "No keys yet: /login stores one.");
@@ -4898,6 +5987,7 @@ static void key_picker(app *a) {
             break;
         }
     }
+    (void)keychk_start(a, refresh, 12000);
 }
 
 /* Makes the key ID ("provider label") its provider's active one. */
@@ -5007,6 +6097,9 @@ static void kp_show(app *a) {
         }
         (void)snprintf(line + n, sizeof line - n, "  esc  stop");
         notice(a, YELLOW, "%s", line);
+        if (!strchr(offers, 'm')) {
+            notice(a, DIM, "  or Alt+P to pick another model: your message goes back in the editor for it");
+        }
         if (strchr(offers, 's') && cost[0]) {
             notice(a, DIM, "  another key%s", cost);
         }
@@ -5047,10 +6140,9 @@ static int kp_key(app *a, const tui_key *k) {
         resume_unfinished(a);
     } else if (c == 'm') {
         a->kp.on = 0;
-        if (drop_unfinished(a) == 0) {
-            notice(a, DIM, "Choose a model, then send a message to go on.");
-            open_models(a, NULL);
-        }
+        a->kp_model = 1;
+        notice(a, DIM, "Choose a model: your message goes back in the editor for it.");
+        open_models(a, NULL);
     } else if (c == 'w') {
         char until[48];
         a->kp.wait_until = a->kp.until > key_wall_ms() ? a->kp.until : key_wall_ms();
@@ -5123,17 +6215,21 @@ static void login_end(app *a) {
 /* The passphrase typed into the field, as the platform's secret source for
  * one unlock (the host's would ask on the terminal under the interface). */
 static const char *lg_secret_text;
+static const pic_platform *lg_was;
 
-static int login_secret(int fresh, unsigned char *buf, size_t cap, size_t *len, int *stretch, char *err, size_t errcap) {
+static int login_secret(const pic_secret_ask *ask, unsigned char *buf, size_t cap, size_t *len, int *how, char *err,
+                        size_t errcap) {
     size_t n = lg_secret_text ? strlen(lg_secret_text) : 0;
-    (void)fresh;
+    if (strcmp(ask->source, "passphrase") != 0) { /* a kept key: the platform's own source */
+        return lg_was->secret_key(ask, buf, cap, len, how, err, errcap);
+    }
     if (n == 0 || n > cap) {
         (void)snprintf(err, errcap, "the passphrase is empty or too long");
         return -1;
     }
     memcpy(buf, lg_secret_text, n);
     *len = n;
-    *stretch = 1;
+    *how = PIC_SECRET_TYPED;
     return 0;
 }
 
@@ -5142,6 +6238,7 @@ static int login_unlock(const char *pass, char *err, size_t errcap) {
     const pic_platform *was = pic_platform_get();
     int rc;
     p = *was;
+    lg_was = was;
     p.secret_key = login_secret;
     lg_secret_text = pass;
     pic_platform_set(&p);
@@ -5183,8 +6280,15 @@ static void login_start(app *a) {
 
 /* The store's passphrase when it is still locked (or new), then STEP. */
 static void login_store_then(app *a, int key_step) {
-    int st = pic_cred_state();
-    if (st == PIC_CRED_OPEN) {
+    char err[256] = "";
+    int st = pic_cred_state(), q = st == PIC_CRED_OPEN ? 0 : pic_cred_quiet(err, sizeof err);
+    if (q < 0) {
+        login_end(a);
+        draw(a);
+        notice(a, RED, "pic: %s", err);
+        return;
+    }
+    if (q == 0) {
         if (key_step) {
             login_save_key(a);
         } else {
@@ -5261,6 +6365,9 @@ static void login_clear_field(app *a) {
     a->lg_len = 0;
 }
 
+static void login_unlocked(app *a);
+static void login_wait_submit(app *a);
+
 static void login_submit(app *a) {
     char err[512] = "";
     a->lg_field[a->lg_len] = '\0';
@@ -5292,7 +6399,7 @@ static void login_submit(app *a) {
             a->lg = LG_PASS_NEW;
             return;
         }
-        /* fall through: make the store with it */
+        /* fall through - make the store with it */
     case LG_PASS:
         if (login_unlock(a->lg_field, err, sizeof err) != 0) {
             (void)snprintf(a->lg_err, sizeof a->lg_err, "%s", err);
@@ -5304,45 +6411,82 @@ static void login_submit(app *a) {
         }
         login_clear_field(a);
         pic_cred_wipe(a->lg_pass, sizeof a->lg_pass);
-        if (a->lg_request) { /* the held request goes now */
-            int after = a->lg_after;
-            char *msg = a->lg_pending;
-            tui_attachment *img = a->lg_pending_img;
-            size_t n = a->lg_pending_n;
-            a->lg_pending = NULL;
-            a->lg_pending_img = NULL;
-            a->lg_pending_n = 0;
-            login_end(a);
-            draw(a);
-            if (after == AFTER_RESUME) {
-                resume_unfinished(a);
-            } else if (after == AFTER_COMPACT) {
-                compact_start(a, msg ? msg : "");
-            } else if (msg) {
-                start_request(a, msg, img, n);
-            }
-            for (size_t i = 0; i < n; i++) {
-                free(img[i].data);
-            }
-            free(img);
-            free(msg);
-        } else if (a->lg_oauth) {
-            login_start(a);
-        } else {
-            login_save_key(a);
+        if (pic_cred_offer_due()) { /* once: stop asking for it? */
+            a->lg = LG_OFFER;
+            return;
         }
+        login_unlocked(a);
+        return;
+    case LG_OFFER:
         return;
     case LG_WAIT: /* a pasted redirect, for the child to check */
-        if (a->lg_len && a->lg_child.in >= 0) {
-            a->lg_field[a->lg_len++] = '\n';
-            if (write(a->lg_child.in, a->lg_field, a->lg_len) == (ssize_t)a->lg_len) {
-                (void)snprintf(a->lg_msg, sizeof a->lg_msg, "Checking the pasted address\xe2\x80\xa6");
-            }
-        }
-        login_clear_field(a);
+        login_wait_submit(a);
         return;
     default:
         return;
+    }
+}
+
+/* The store just opened: what waited for it goes on. */
+static void login_unlocked(app *a) {
+    if (a->lg_request) { /* the held request goes now */
+        int after = a->lg_after;
+        char *msg = a->lg_pending;
+        tui_attachment *img = a->lg_pending_img;
+        size_t n = a->lg_pending_n;
+        a->lg_pending = NULL;
+        a->lg_pending_img = NULL;
+        a->lg_pending_n = 0;
+        login_end(a);
+        draw(a);
+        if (after == AFTER_RESUME) {
+            resume_unfinished(a);
+        } else if (after == AFTER_RC) {
+            rc_after_unlock(a);
+        } else if (after == AFTER_COMPACT) {
+            compact_start(a, msg ? msg : "");
+        } else if (msg) {
+            start_request(a, msg, img, n);
+        }
+        for (size_t i = 0; i < n; i++) {
+            free(img[i].data);
+        }
+        free(img);
+        free(msg);
+    } else if (a->lg_oauth) {
+        login_start(a);
+    } else {
+        login_save_key(a);
+    }
+}
+
+/* A pasted redirect, for the sign-in child to check. */
+static void login_wait_submit(app *a) {
+    if (a->lg_len && a->lg_child.in >= 0) {
+        a->lg_field[a->lg_len++] = '\n';
+        if (write(a->lg_child.in, a->lg_field, a->lg_len) == (ssize_t)a->lg_len) {
+            (void)snprintf(a->lg_msg, sizeof a->lg_msg, "Checking the pasted address\xe2\x80\xa6");
+        }
+    }
+    login_clear_field(a);
+}
+
+/* The answer to "Stop asking for this passphrase?": y moves the key off it; anything else is a
+ * no, remembered. Then what waited for the store goes on. */
+static void login_offer_answer(app *a, int yes) {
+    char err[512] = "", source[32] = "";
+    int skipped = 0, rc = 0;
+    pic_cred_offer_answer(yes);
+    if (yes) {
+        rc = pic_cred_rekey(NULL, source, sizeof source, &skipped, err, sizeof err);
+    }
+    a->lg = LG_PASS;
+    login_unlocked(a);
+    if (yes && rc < 0) {
+        notice(a, RED, "pic: the key stays behind the passphrase: %s", err);
+    } else if (yes) {
+        notice(a, DIM, "The credential store's key is now in %s; pic auth rekey passphrase goes back.",
+               pic_host_where(source));
     }
 }
 
@@ -5356,6 +6500,10 @@ static void login_type(app *a, const char *s, size_t n) {
 }
 
 static void login_key_in(app *a, const tui_key *k) {
+    if (a->lg == LG_OFFER) {
+        login_offer_answer(a, k->kind == TUI_KEY_CHAR && (k->text[0] == 'y' || k->text[0] == 'Y'));
+        return;
+    }
     switch (k->kind) {
     case TUI_KEY_ESC:
     case TUI_KEY_CTRL_C:
@@ -5387,7 +6535,7 @@ static void login_key_in(app *a, const tui_key *k) {
 
 /* The running sign-in's lines and, once it has ended, its result in place. */
 static void login_pump(app *a) {
-    child *c = &a->lg_child;
+    app_child *c = &a->lg_child;
     int done = drain(c), status = 0;
     char *nl;
     while (c->outbuf.buf && (nl = memchr(c->outbuf.buf, '\n', c->outbuf.len))) {
@@ -5483,6 +6631,14 @@ static void login_lines(app *a, tui_lines *tail) {
         add_fit(tail, "", line, a->cols);
         return;
     }
+    if (a->lg == LG_OFFER) {
+        add_fit(tail, BOLD, "pic's credential store", a->cols);
+        (void)snprintf(line, sizeof line, "Stop asking for this passphrase? pic can keep the key in %s. [y/N]",
+                       pic_host_where(NULL));
+        add_fit(tail, "", line, a->cols);
+        add_fit(tail, DIM, "y: keep it there (pic auth rekey passphrase goes back) \xc2\xb7 any other key: keep asking", a->cols);
+        return;
+    }
     {
         const char *prompt = a->lg == LG_KEY ? "API key for %s:"
                              : a->lg == LG_PASS_NEW ? "New passphrase for pic's credential store:"
@@ -5502,7 +6658,9 @@ static void login_lines(app *a, tui_lines *tail) {
         }
         dots[3 * shown] = '\0';
         add_fit(tail, BOLD, a->lg == LG_KEY ? "Log in with an API key" : "pic's credential store", a->cols);
-        if (a->lg_request) {
+        if (a->lg_request && a->lg_after == AFTER_RC) {
+            add_fit(tail, DIM, "Remote control's keys are sealed in pic's credential store; /rc goes on once it opens.", a->cols);
+        } else if (a->lg_request) {
             (void)snprintf(line, sizeof line, "The key for %s is in pic's credential store; your message is sent once it opens.",
                            a->lg_provider);
             add_fit(tail, DIM, line, a->cols);
@@ -5537,7 +6695,7 @@ static void login(app *a, const char *arg) {
 }
 
 static int add_key_name(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
-    text *t = ctx;
+    app_text *t = ctx;
     (void)kind;
     (void)created_ms;
     (void)used_ms;
@@ -5552,7 +6710,7 @@ static int add_key_name(void *ctx, const char *name, const char *kind, long long
 static void logout(app *a, const char *arg) {
     pic_cred_source was;
     if (!*arg) {
-        text t = {NULL, 0, 0};
+        app_text t = {NULL, 0, 0};
         (void)pic_cred_each(add_key_name, &t);
         if (t.len) {
             notice(a, DIM, "Stored keys: %s. /logout PROVIDER removes one.", t.buf);
@@ -5577,11 +6735,6 @@ static void logout(app *a, const char *arg) {
     }
 }
 
-/* CHANGELOG.md, compiled in (src/changelog.inc, made by the Makefile), in
- * chunks that /changelog joins. */
-static const char *const changelog_parts[] = {
-#include "changelog.inc"
-};
 
 /* A path the user typed, as a full path: relative ones belong to the
  * workspace (Pi's are relative to its working directory, the project), "~/"
@@ -5606,7 +6759,7 @@ static void help_topic(app *a, const char *name) {
     tui_md_opts o;
     size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
     if (!md) {
-        text t = {NULL, 0, 0};
+        app_text t = {NULL, 0, 0};
         for (size_t i = 0; i < pic_help_count(); i++) {
             (void)text_add(&t, i ? ", " : "", i ? 2 : 0);
             (void)text_add(&t, pic_help_name(i), strlen(pic_help_name(i)));
@@ -5647,7 +6800,7 @@ static void app_command(app *a, char *line) {
             free(keys);
         }
         if (strcmp(line, "/help") == 0) {
-            text t = {NULL, 0, 0};
+            app_text t = {NULL, 0, 0};
             for (size_t i = 0; i < NCOMMANDS; i++) {
                 char row[256];
                 (void)snprintf(row, sizeof row, "/%-13s %-18s %s\n", commands[i].name, commands[i].hint, commands[i].what);
@@ -5713,7 +6866,7 @@ static void app_command(app *a, char *line) {
             if (ok) {
                 set_level(a, arg);
             } else {
-                text t = {NULL, 0, 0};
+                app_text t = {NULL, 0, 0};
                 for (int i = 0; i < a->nlvl; i++) {
                     (void)text_add(&t, i ? ", " : "", i ? 2 : 0);
                     (void)text_add(&t, a->lvls[i], strlen(a->lvls[i]));
@@ -5764,14 +6917,14 @@ static void app_command(app *a, char *line) {
     } else if (strcmp(line, "/changelog") == 0) {
         /* Pi's What's New: the entries oldest first, so the newest is next to
          * the editor, as markdown between two rules */
-        text all = {NULL, 0, 0};
-        text md = {NULL, 0, 0};
+        app_text all = {NULL, 0, 0};
+        app_text md = {NULL, 0, 0};
         tui_lines l = {NULL, 0, 0};
         tui_md_opts o;
         size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
         const char *top;
-        for (size_t i = 0; changelog_parts[i]; i++) {
-            (void)text_add(&all, changelog_parts[i], strlen(changelog_parts[i]));
+        for (size_t i = 0; pic_changelog[i]; i++) {
+            (void)text_add(&all, pic_changelog[i], strlen(pic_changelog[i]));
         }
         top = all.buf ? strstr(all.buf, "## ") : NULL;
         for (const char *end = top ? all.buf + all.len : NULL; top && end > top;) {
@@ -5807,7 +6960,7 @@ static void app_command(app *a, char *line) {
             notice(a, DIM, "bug %lld recorded in ~/.pic/pic.sqlite (table picu_bug); nothing was sent", id);
         }
     } else if (strcmp(line, "/remote-control") == 0 || strcmp(line, "/rc") == 0) {
-        remote_open(a);
+        remote_open(a, arg);
     } else if (strcmp(line, "/login") == 0) {
         login(a, arg);
     } else if (strcmp(line, "/logout") == 0) {
@@ -5929,7 +7082,7 @@ static void submit(app *a, char *msg) { submit_mode(a, msg, 0, NULL, 0); }
 /* The texts come back to the editor in front of what is typed there,
  * blank-line separated, as Pi's restoreQueuedMessagesToEditor does. */
 static void restore_texts(app *a, char *const *texts, int n) {
-    text t = {NULL, 0, 0};
+    app_text t = {NULL, 0, 0};
     char *cur;
     for (int i = 0; i < n; i++) {
         (void)text_add(&t, texts[i], strlen(texts[i]));
@@ -6070,7 +7223,7 @@ static void external_editor(app *a) {
         if (f) {
             char buf[4096];
             size_t k;
-            text t = {NULL, 0, 0};
+            app_text t = {NULL, 0, 0};
             while ((k = fread(buf, 1, sizeof buf, f)) > 0) {
                 (void)text_add(&t, buf, k);
             }
@@ -6111,14 +7264,66 @@ static void sync_title(app *a) {
 
 /* ---- keys -------------------------------------------------------------- */
 
+/* A link the user clicked, opened as Ghostty's own click would: by the system
+ * opener (open on macOS, xdg-open elsewhere, by absolute path), detached, and
+ * only when tui_link_safe allows it. */
+static void open_link(const char *url) {
+#ifdef __APPLE__
+    static const char *const at[] = {"/usr/bin/open"};
+#else
+    static const char *const at[] = {"/usr/bin/xdg-open", "/bin/xdg-open", "/usr/local/bin/xdg-open"};
+#endif
+    const char *opener = NULL;
+    pid_t pid;
+#ifdef PIC_FAULTS
+    opener = getenv("PIC_TEST_BROWSER") && *getenv("PIC_TEST_BROWSER") ? getenv("PIC_TEST_BROWSER") : NULL;
+#endif
+    for (size_t i = 0; !opener && i < sizeof at / sizeof at[0]; i++) {
+        opener = access(at[i], X_OK) == 0 ? at[i] : NULL;
+    }
+    if (!opener || !tui_link_safe(url)) {
+        return;
+    }
+    if ((pid = fork()) == 0) {
+        int null = open("/dev/null", O_RDWR);
+        (void)setsid();
+        if (null >= 0) {
+            (void)dup2(null, STDIN_FILENO);
+            (void)dup2(null, STDOUT_FILENO);
+            (void)dup2(null, STDERR_FILENO);
+        }
+        if (fork() == 0) {
+            execl(opener, opener, url, (char *)NULL);
+        }
+        _exit(0);
+    }
+    if (pid > 0) {
+        (void)waitpid(pid, NULL, 0);
+    }
+}
+
 /* Fullscreen mouse input: the wheel scrolls the transcript (Alt: five times
- * as far, as Pi's), the left button selects in it. */
+ * as far, as Pi's), the left button selects in it, and a click (no drag) on a
+ * link opens it: with the mouse reported to pic, the terminal's own Cmd-click
+ * needs Shift too. */
 static void app_on_mouse(app *a, const tui_key *k) {
     if (k->mouse == TUI_MOUSE_WHEEL) {
         int lines = tui_wheel_next(&a->wheel, k->button, (double)now_ms());
         (void)tui_render_scroll(a->r, (long)k->button * lines * (k->alt ? 5 : 1));
-    } else if (k->button == 0 && tui_render_mouse(a->r, k->mouse, k->mx, k->my) && a->copy_on_select) {
-        (void)copy_selection(a);
+    } else if (k->button == 0) {
+        if (tui_render_mouse(a->r, k->mouse, k->mx, k->my)) {
+            if (a->copy_on_select) {
+                (void)copy_selection(a);
+            }
+        } else if (k->mouse == TUI_MOUSE_PRESS) {
+            a->press_x = k->mx, a->press_y = k->my;
+        } else if (k->mouse == TUI_MOUSE_RELEASE && k->mx == a->press_x && k->my == a->press_y) {
+            char *url = tui_render_link_at(a->r, k->mx, k->my);
+            if (url) {
+                open_link(url);
+                free(url);
+            }
+        }
     }
 }
 
@@ -6493,6 +7698,8 @@ static void on_key(app *a, tui_key *k) {
             }
         } else if (a->bash.running) {
             bash_cancel(a);
+        } else if (a->ext_running && !cur[strspn(cur, " \t\n")]) { /* a request from elsewhere: abort it */
+            (void)ext_send(a, "abort", NULL);
         } else if (cur[strspn(cur, " \t")] == '!') { /* bash mode: Esc clears the line */
             tui_editor_clear(a->ed);
         } else if (cur[strspn(cur, " \t\n")]) { /* Claude Code: Esc Esc clears the draft */
@@ -6687,6 +7894,9 @@ static void startup_header(app *a) {
     char *ctx = pic_project_instructions(a->o->workspace);
     size_t n = 0, cap;
     notice(a, BOLD, "pic %s", a->model);
+    if (a->o->model_note) {
+        notice(a, strncmp(a->o->model_note, "No key", 6) == 0 ? YELLOW : DIM, "%s", a->o->model_note);
+    }
     tui_startup_hints(hints, sizeof hints);
     (void)tui_wrap(hints, strlen(hints), a->cols > 2 ? (size_t)a->cols : 2, &l);
     commit_lines(a, &l);
@@ -6753,6 +7963,8 @@ int pic_tui_main(const pic_tui_options *o) {
     int rc = 0;
     memset(&a, 0, sizeof a);
     a.o = o;
+    a.press_x = a.press_y = -1;
+    pic_cred_offer_register(NULL); /* the interface makes the offer in its own panel */
     (void)snprintf(hook_owner, sizeof hook_owner, "tui-%ld-%lld", (long)getpid(), (long long)pic_platform_get()->wall_ns());
     { /* what stop_check runs, when there are hooks to end conversations for */
         pic_hooks *h = pic_hooks_load(o->workspace, NULL, NULL);
@@ -6774,6 +7986,7 @@ int pic_tui_main(const pic_tui_options *o) {
     }
     (void)snprintf(a.default_model, sizeof a.default_model, "%s", o->default_model ? o->default_model : o->model);
     a.refresh.out = a.refresh.err = -1;
+    a.keychk.out = a.keychk.err = -1;
     {
         char *hide = pic_setting("hideThinking");
         a.hide_thinking = hide && strcmp(hide, "true") == 0;
@@ -6816,7 +8029,6 @@ int pic_tui_main(const pic_tui_options *o) {
         free(mode);
     }
     (void)tui_git_branch(o->workspace, a.branch, sizeof a.branch);
-    a.links = tui_hyperlinks_supported();
     startup_header(&a);
     warn_flush(&a);
     if (o->resume) {
@@ -6842,6 +8054,7 @@ int pic_tui_main(const pic_tui_options *o) {
     if (o->pick) {
         open_picker(&a);
     }
+    keychk_startup(&a);
     while (!a.quit) {
         struct pollfd p[8]; /* stdin, wake, the request's two pipes, the catalog refresh, a "!" command, a sign-in */
         int n = 0, timeout = -1;
@@ -6874,7 +8087,22 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.lg == LG_WAIT && a.lg_child.err >= 0) {
             p[n++] = (struct pollfd){a.lg_child.err, POLLIN, 0};
         }
-        if (a.refreshing && timeout < 0) {
+        if (a.rc_pairing && a.rc_child.out >= 0) {
+            p[n++] = (struct pollfd){a.rc_child.out, POLLIN, 0};
+        }
+        if (a.rc_pairing && a.rc_child.err >= 0) {
+            p[n++] = (struct pollfd){a.rc_child.err, POLLIN, 0};
+        }
+        if (a.rc_pairing && (timeout < 0 || timeout > 200)) {
+            timeout = 200; /* a cancelled pairing's deadline */
+        }
+        if (a.fw_on && a.fw.out >= 0) {
+            p[n++] = (struct pollfd){a.fw.out, POLLIN, 0};
+        }
+        if ((a.fw_on || a.rcp_want || a.rc_on || a.ov == OV_REMOTE || (!a.working && a.conversation[0])) && (timeout < 0 || timeout > 500)) {
+            timeout = 500; /* the follower's start and end, pic remote's, /rc's state */
+        }
+        if ((a.refreshing || a.keychk_on) && timeout < 0) {
             timeout = 250; /* notice the refresh ending */
         }
         if (a.working) {
@@ -6958,15 +8186,28 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.refreshing) {
             pump_refresh(&a);
         }
+        if (a.keychk_on) {
+            pump_keychk(&a);
+        }
         if (a.lg == LG_WAIT) {
             login_pump(&a);
         }
+        if (a.rc_pairing) {
+            rc_pump(&a);
+        }
+        rcp_tick(&a);
+        fw_tick(&a);
         kp_tick(&a);
     }
     if (a.lg == LG_WAIT) { /* quitting under a sign-in: it closes its listener and ends */
         (void)kill(a.lg_child.pid, SIGTERM);
         (void)waitpid(a.lg_child.pid, NULL, 0);
     }
+    if (a.rc_pairing) { /* quitting under a pairing: the phone hears no */
+        (void)kill(a.rc_child.pid, SIGTERM);
+        (void)waitpid(a.rc_child.pid, NULL, 0);
+    }
+    fw_stop(&a); /* pic remote, if started here, keeps running */
     login_end(&a);
     if (a.bash.running) { /* quitting under a "!" command: it does not outlive pic */
         long t0 = now_ms();
@@ -7013,6 +8254,12 @@ int pic_tui_main(const pic_tui_options *o) {
         }
         free(a.refresh.outbuf.buf);
         free(a.refresh.errbuf.buf);
+    }
+    if (a.keychk_on && a.keychk.pid > 0) { /* a free check: not worth waiting for */
+        (void)kill(a.keychk.pid, SIGTERM);
+        (void)waitpid(a.keychk.pid, NULL, 0);
+        free(a.keychk.outbuf.buf);
+        free(a.keychk.errbuf.buf);
     }
     if (a.r) {
         hook_end(&a, "prompt_input_exit");
