@@ -46,6 +46,19 @@
 static const char *const sr_builtin[NTOOLS] = {"read", "bash", "edit", "write", "grep", "find", "ls", "send_message"};
 static const char *const default_tools[] = {"read", "bash", "edit", "write"};
 
+static int builtin_index(const char *name);
+
+/* The default set: Pi's four, and send_message unless grapevine.sendMessage is false. */
+static void default_set(int *sel, size_t *n) {
+    *n = 0;
+    for (size_t i = 0; i < sizeof default_tools / sizeof default_tools[0]; i++) {
+        sel[(*n)++] = builtin_index(default_tools[i]);
+    }
+    if (pic_peer_default()) {
+        sel[(*n)++] = builtin_index("send_message");
+    }
+}
+
 static int configured;
 static size_t nactive;
 static int active[NTOOLS]; /* indexes into builtin, in the order tools are declared */
@@ -214,9 +227,7 @@ int pic_toolset_configure(const char *tools, const char *exclude, int no_tools, 
                     }
                 }
             } else {
-                for (size_t i = 0; i < sizeof default_tools / sizeof default_tools[0]; i++) {
-                    sel[nsel++] = builtin_index(default_tools[i]);
-                }
+                default_set(sel, &nsel);
             }
             if (saved) {
                 apply_modifiers(&d, sel, &nsel);
@@ -242,10 +253,7 @@ int pic_toolset_configure(const char *tools, const char *exclude, int no_tools, 
 
 static void ensure_default(void) {
     if (!configured) {
-        nactive = 0;
-        for (size_t i = 0; i < sizeof default_tools / sizeof default_tools[0]; i++) {
-            active[nactive++] = builtin_index(default_tools[i]);
-        }
+        default_set(active, &nactive);
         configured = 1;
     }
 }

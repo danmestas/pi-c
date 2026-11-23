@@ -1,8 +1,9 @@
 # Conversations messaging each other
 
 One conversation can hand work or a finding to another of yours, in the same workspace or another
-one, with the `send_message` tool. It is off by default: add it with `--tools +send_message`, or
-for every request with `pic settings defaultTools read,bash,edit,write,send_message`.
+one, with the `send_message` tool, which every conversation has by default. `pic settings
+grapevine.sendMessage false` takes it away from new conversations, and `--tools -send_message` from
+one run. A conversation keeps the tools it started with.
 
 Tell the model which conversation to write to: its id, the start of its id, or its name (`/name` in
 the terminal, `pic name ID NAME`). `pic sessions` lists this workspace's conversations and `pic

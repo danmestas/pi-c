@@ -17,6 +17,9 @@ extern const char pic_peer_schema[];
  * fx:JOURNAL_ID:EFFECT, so a replay after a crash sends nothing new). */
 char *pic_peer_send(const char *workspace, const pic_tool_args *args, const pic_tool_hooks *hooks, int *is_error);
 
+/* Whether send_message is in the default tool set: yes unless grapevine.sendMessage is false. */
+int pic_peer_default(void);
+
 /* This executable, which a wake runs as pic run; main sets it once. */
 void pic_peer_self(const char *path);
 

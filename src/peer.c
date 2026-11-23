@@ -175,6 +175,13 @@ static long peer_count(char *v) {
     return n > 0 ? n : 0;
 }
 
+int pic_peer_default(void) {
+    char *v = pic_setting("grapevine.sendMessage");
+    int off = v && (strcmp(v, "false") == 0 || strcmp(v, "off") == 0 || strcmp(v, "0") == 0);
+    free(v);
+    return !off;
+}
+
 char *pic_peer_send(const char *workspace, const pic_tool_args *args, const pic_tool_hooks *hooks, int *is_error) {
     pic_store own, dest;
     char *to = NULL, *message = NULL, *where = NULL, *jid = NULL, *sid = NULL, *name = NULL, *djid = NULL;

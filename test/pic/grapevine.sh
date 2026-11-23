@@ -529,7 +529,7 @@ tool_sse() {
 }
 tool_sse send_message '{"to":"peer-b","message":"found it"}' > "$T/send_b.sse"
 tool_sse send_message '{"to":"peer-a","message":"thanks"}' > "$T/send_a.sse"
-peer() { "$PIC" --db "$DB" --workspace "$WS" --model fake/m --tools read,bash,edit,write,send_message "$@"; }
+peer() { "$PIC" --db "$DB" --workspace "$WS" --model fake/m "$@"; } # send_message is a default tool
 # A UserPromptSubmit hook that logs each input and, while $T/refuse exists, refuses a peer's.
 mkdir -p "$T/h"
 cat > "$T/h/ups.sh" <<SH
@@ -570,7 +570,15 @@ q "SELECT body FROM pic_entry WHERE kind = 'tool_result' AND submission_id = (SE
     grep -qF 'passed through 2 conversations (grapevine.maxHops is 1)' || fail "peers: hops: $(q "SELECT body FROM pic_entry WHERE kind = 'tool_result'")"
 [ "$(q "SELECT count(*) FROM pic_inbox")" = 1 ] || fail "peers: the reply over maxHops was written"
 pic check > /dev/null || fail "peers: integrity"
-printf 'PASS: a conversation messages another: framed, a follow-up there, origin for hooks, hops counted and capped\n'
+grep -qF '{"name":"send_message","description"' "$LOG/1.req" || fail "peers: send_message is not offered by default"
+reserve "sse:$S/text.sse"
+peer --tools -send_message ask 'without' > /dev/null 2>&1 || fail "peers: -send_message"
+"$PIC" settings grapevine.sendMessage false > /dev/null
+peer ask 'off' > /dev/null 2>&1 || fail "peers: sendMessage false"
+"$PIC" settings --unset grapevine.sendMessage > /dev/null
+! grep -qF '{"name":"send_message","description"' "$LOG/1.req" "$LOG/2.req" || fail "peers: offered though turned off"
+grep -qF '{"name":"bash","description"' "$LOG/2.req" || fail "peers: the other defaults went with it"
+printf 'PASS: a conversation messages another: framed, a follow-up there, origin for hooks, hops counted and capped; send_message is on by default, off by setting or -send_message\n'
 
 # Waking: with grapevine.wake on, a message to an idle conversation starts a pic run there; past
 # grapevine.maxWakes it is refused until a person prompts there; a UserPromptSubmit hook refuses a
@@ -612,7 +620,7 @@ C=$("$SQLITE3" "$DB2" "SELECT id FROM pic_session")
 "$PIC" --db "$DB2" --workspace "$WS2" name "$C" peer-c > /dev/null
 tool_sse send_message "{\"to\":\"peer-c\",\"message\":\"over there\",\"workspace\":\"$WS2\"}" > "$T/send_c.sse"
 reserve "sse:$T/send_c.sse" "sse:$S/text.sse"
-"$PIC" --db "$DB" --workspace "$WS" --model fake/m --tools read,send_message ask --session "$A" 'tell c' > /dev/null 2> "$T/pe" ||
+"$PIC" --db "$DB" --workspace "$WS" --model fake/m ask --session "$A" 'tell c' > /dev/null 2> "$T/pe" ||
     fail "ws2: send: $(cat "$T/pe")"
 [ "$("$SQLITE3" "$DB2" "SELECT session_id || ' ' || sender || ' ' || state FROM pic_inbox")" = "$C session:$JID/$A pending" ] ||
     fail "ws2: $("$SQLITE3" "$DB2" 'SELECT * FROM pic_inbox')"
@@ -637,7 +645,7 @@ pic name "$B" peer-b > /dev/null
 peer ask 'a first' > /dev/null 2>&1 || fail "replay: a"
 A=$(q "SELECT id FROM pic_session WHERE id != '$B'")
 rc=0
-env PIC_CRASH_AT=after-exec:1 "$PIC" --db "$DB" --workspace "$WS" --model fake/m --tools read,send_message ask --session "$A" 'tell b' \
+env PIC_CRASH_AT=after-exec:1 "$PIC" --db "$DB" --workspace "$WS" --model fake/m ask --session "$A" 'tell b' \
     > /dev/null 2>&1 || rc=$?
 [ "$rc" = 77 ] || fail "replay: exit $rc"
 [ "$(q "SELECT count(*) FROM pic_inbox")" = 1 ] || fail "replay: not sent before the crash point"

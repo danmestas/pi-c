@@ -273,7 +273,7 @@ Grapevine sorts by the keel principle: core records and enforces; components dec
 | the peer frame's wording | bundled, seam: prompt assembly | taste; changes with prompting |
 | the send tool for peers | bundled | a decision about what the model may do |
 | the wake component | bundled | a decision; core records its outcome on the row |
-| `grapevine.wake`, `grapevine.maxHops`, `grapevine.maxWakes` | data | settings |
+| `grapevine.sendMessage`, `grapevine.wake`, `grapevine.maxHops`, `grapevine.maxWakes` | data | settings |
 
 Whether a message may wake a conversation is a decision; core records the decision on the row
 (`refused`, with its reason, or the request it made) before it takes effect, and recovery reads the
@@ -343,8 +343,9 @@ Each stage is one landing with its manual topic, reference rows and changelog li
    steers it; `/resume` marks a conversation whose lease another pic holds (`live` in `pic
    sessions --json`). `pic attach` reports a request whose owner died as `agent_end` with status
    `interrupted`, and the terminal offers to resume it.
-   Stage 4 as built: the tool is `send_message` (`to`, `message`, optional `workspace`), off by
-   default (`--tools +send_message`); it sends Pi's `prompt` with `streamingBehavior` `followUp`,
+   Stage 4 as built: the tool is `send_message` (`to`, `message`, optional `workspace`), in the
+   default tool set (the owner's call; `grapevine.sendMessage` false or `--tools -send_message`
+   leaves it out); it sends Pi's `prompt` with `streamingBehavior` `followUp`,
    framed by the sender, so the receiver's core needs no frame of its own. Hops and wakes are
    derived from the inbox rows that started or joined a request (no new columns); a woken request
    is keyed `inbox:KEY` and runs on the conversation's last model. `picu_workspace` (path to
