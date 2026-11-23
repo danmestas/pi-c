@@ -6,11 +6,12 @@ and `pic send`, in [grapevine](grapevine.md) and [the inbox](../dev/inbox.md)) o
 that sees only ciphertext (this note). Done: ssh; pairing, `pic remote` and the phone page at
 `remote.zeitforge.app` (`pic-relay`); the reply streamed as it is written; Web Push when a request
 ends; `/rc` in one step with a short link and QR code per conversation; the interface following a
-phone's request; a login agent (`pic remote install`) so `pic remote` comes back after a restart.
+phone's request; a login agent (`pic remote install`) so `pic remote` comes back after a restart;
+images in a prompt from the phone, and in the conversation on it.
 The invariants are in [the relay side](../dev/remote.md), the user's view in
 [remote control](../manual/remote-control.md). Deferred: durable questions (an approval answered
-from the phone), and with them a "needs input" notification, which waits for that work; images
-and other commands from the phone; opening the relay beyond invitations (open question 1).
+from the phone), and with them a "needs input" notification, which waits for that work; other
+commands from the phone; opening the relay beyond invitations (open question 1).
 
 Tier: bundled (`pic remote`, pairing in `/rc`, push; seams: the inbox and the read view), external
 (the relay and the phone page, repository `pic-relay`). Clock: pi, os. Record: a `pic_inbox` row or
@@ -366,6 +367,12 @@ streaming and roughly how long it is.
   stream reopens and when pic's `peer` comes back, so a lost record shows as a gap in the `pong`'s
   counter at once. A page that was hidden for more than 30 seconds, or that sees a reset, or no
   `pong` for 150 seconds, starts a new session.
+- **Acknowledging.** A reader names the last event id it read in `Pic-Ack` (section 6) on its
+  next request, and the relay forgets what it names. A lane holds 1 MiB at most, so a reader that
+  has read 256 KiB or 128 records it has not named yet names them at once, with a request of its
+  own: pic with `GET /v1/m/M/c`, the phone with a `POST` of no records. pic also does so for
+  anything it read 5 seconds ago and has not named. Without this a message over 1 MiB waits on
+  the relay's 60 seconds.
 - **After any gap or new session,** the phone sends `sync` with its cursor (section 4) and
   repeats the commands it has no answer for. That is the whole of resumption: the journal's `seq`
   for what flows down, idempotency keys for what flows up.
@@ -397,13 +404,14 @@ receiver does not know are ignored; a `type` it does not know is answered with
 | `command` | `session`, `key`, `payload` | a Pi RPC command |
 | `presence` | `payload` | `{"visible":true}` or `false` |
 | `push` | `payload` | `{"subscription":{...},"notify":"all"\|"remote"}` or `{"subscription":null}` (section 5) |
+| `image` | `session`, `seq`, `payload` | `{"index":I}`: the bytes of image `I` of the person's message at entry `seq` (below) |
 | `ping`, `unpair`, `pair_ready` | | |
 
 ### Down: pic to phone
 
 | `type` | Members | Meaning |
 |---|---|---|
-| `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","running","seq"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}` |
+| `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","running","seq","title","preview","state"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}],"features":["images"]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}`. `title`, `preview` and `state` are optional (below) |
 | `event` | `session`, `seq`, `key`, `origin`, `payload` | a Pi event rebuilt from committed rows |
 | `sync` | `session`, `seq`, `key`, `payload` | a mark: the phone has everything through `seq`; `{"running":BOOL}` |
 | `fetch` | `session`, `seq`, `payload` | the end of a `fetch`: `{"done":true}` |
@@ -411,7 +419,22 @@ receiver does not know are ignored; a `type` it does not know is answered with
 | `ack` | `key`, `session` for `+W`, `payload` | the command is committed: `{"state":"pending"}` |
 | `response` | `key`, `session` for `+W`, `payload` | the Pi RPC response line |
 | `error` | `key` if it answers a command, `payload` | `{"code","message"}` |
+| `image` | `session`, `seq`, `payload` | `{"index","mimeType","data"}`, or `{"index","error"}`: `no_image`, `removed` (pruned), `too_large` |
 | `pong`, `paired`, `unpaired`, `bye` | | |
+
+A conversation in `sessions` carries what tells it apart, the same as the terminal's `/resume` and
+`pic sessions` show:
+
+- `title`: its name, else the first line of its first prompt (of the conversation it was forked
+  from, when it has none of its own), at most 60 characters; absent when there is neither.
+- `preview`: the first line of its last message along its path, a reply's text else a prompt, at
+  most 120 characters; absent when it has none. Lines are cut as a notification's `B` is.
+- `state`: `running` while a request is admitted; `attention` when its last request failed (not
+  stopped by the person) or reached the request cap; else `idle`. `running` stays, and wins: a
+  mark's `running` is newer than the list.
+
+A page shows `title`, else `name`, else "Untitled", so an older pic is still understood; an older
+page ignores the three.
 
 ### Following and catching up
 
@@ -439,6 +462,10 @@ mark it received.
   Every other `event` that comes from a person's message carries `origin` `local`; events with no
   sender of their own (the assistant's, tools') need none. The page shows the user's messages in
   one timeline marked "this phone", "another phone" or "the terminal".
+- **A request's end.** `agent_end` has no entry of its own: it carries the `seq` of its request's
+  last entry. A request stopped before anything after its prompt was committed ends at a `seq` a
+  mark has already closed, so the phone applies an `agent_end` at its cursor, once; any other
+  event at or before the cursor is dropped as applied.
 - `fetch` is for scrolling back and is answered once, without following.
 - An event larger than 256 KiB is sent as `{"type":"elided","eventType":T,"bytes":N}` in the
   payload; `fetch` with `"full":true` returns it whole, up to the message limit.
@@ -467,6 +494,31 @@ value when a mark says nothing is running, and forgets it, with the `rev` it had
 new session starts (a restarted `pic remote` counts `rev` from the start again). It shows the
 value after the committed events, as one item, with a leading ellipsis when `offset` is not 0;
 the committed message that follows replaces it, so the text is never shown twice.
+
+### Images
+
+`features` in `sessions` lists what pic carries beyond this note's first version; `images` means
+the rest of this section. A pic without it answers a prompt with images `not_available`, and the
+page offers no images.
+
+- **Up.** A `prompt` carries Pi's `images`, `[{"type":"image","data":BASE64,"mimeType":T}]`,
+  with or without text. The page shrinks each image before it is sealed: the long side to 1568
+  pixels, JPEG unless it was already a small PNG, JPEG, GIF or WebP; at most 8 a message, and
+  3.5 MiB of base64 in all, so the command stays under the 4 MiB message. pic checks them as it
+  checks a pasted image (what the bytes are, 8000 pixels a side, the 4.5 MB limit) and answers
+  `bad_command` naming the image; a prompt it admits keeps them as the terminal keeps pasted
+  ones, and a steer or follow-up takes them through the inbox.
+- **Retries.** A command is repeated every 5 seconds once for each 256 KiB it holds (a minute at
+  most), and not while its records are still queued to go. A gap inside it discards it whole;
+  the repeat sends it whole again, under its key, and a key pic knows is not admitted twice.
+- **Down.** An event with a person's message names its images and carries none of their bytes:
+  each image part is `{"type":"image","mimeType","index","bytes"}`, `index` its place among the
+  message's images. The phone asks for an image with `image` when it shows it, one at a time,
+  again on a new session or after 20 seconds and a second per 64 KiB, three times. pic answers
+  from the journal, any image of any message the phone could follow, pasted at the terminal or
+  sent from a phone. One whose base64 would not fit a message is `too_large`.
+
+The relay sees records as it sees any others: an image is a run of full ones.
 
 ### Commands, keys and exactly once
 
@@ -515,7 +567,7 @@ abort, a day for a follow-up.
 |---|---|---|
 | `get_state`, `get_messages`, `get_entries`, `get_tree`, `get_session_stats`, `get_last_assistant_text`, `get_fork_messages`, `get_commands`, `get_available_models`, `get_available_thinking_levels` | answered from the journal through the narrow open; no row | 1: the first two; 2: the rest |
 | `steer`, `follow_up`, `abort` | the inbox | 1 |
-| `prompt` | keyed admission, or the inbox while a request runs | 1; with `images`, 4 |
+| `prompt` | keyed admission, or the inbox while a request runs; `images` as above | 1; with `images`, 4 |
 | `new_session` then `prompt` | `prompt` with `session` `+W`; the response names the conversation | 2 |
 | `clear_queue`, `set_model`, `cycle_model`, `set_thinking_level`, `cycle_thinking_level`, `set_steering_mode`, `set_follow_up_mode`, `set_session_name`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`, `compact`, `bash`, `abort_bash`, `fork`, `clone`, `rewind` | the inbox, each added there as grapevine adds commands | 2 and later |
 | `switch_session` | not carried: the envelope's `session` selects the conversation | |
@@ -669,7 +721,8 @@ every request.
 | `GET /`, and the page's files | anyone | the page, its service worker and manifest |
 
 A `POST` answers 204 with `Pic-Peer: 1` or `0`: whether the lane's reader is connected, so the
-page can say "pic remote is not running on your computer" instead of waiting. Errors are a status
+page can say "pic remote is not running on your computer" instead of waiting. A `POST` with no
+records only acknowledges (its `Pic-Ack`) and counts as a request. Errors are a status
 and `{"error":CODE}`: 401 (a token that does not hash to the id), 404 (no such mailbox or
 channel; to a phone, the relay's unauthenticated word that the pairing is gone, never by itself
 a reason to forget it), 413, 429 with `Retry-After`.
@@ -964,8 +1017,8 @@ The smallest thing that is useful: start a request from the phone, watch it, ste
 
 ### 4. After
 
-Images in a prompt, `bash`, `fork`, `clone` and `rewind`, padding of record lengths, and, after
-the review of section 9, opening registration.
+Images in a prompt and in the conversation (section 4, "Images"); `bash`, `fork`, `clone` and
+`rewind`, padding of record lengths, and, after the review of section 9, opening registration.
 
 ## Open questions
 
@@ -1027,3 +1080,98 @@ matches these.
 - The link `/rc` shows names the conversation by its id alone, `/#s=ID&c=DEVICE` (no journal path,
   so its QR code stays small and the link reveals no path); the page opens the conversation of
   its list whose name ends `/ID`. A notification's link still carries the full name (section 5).
+- A conversation in `sessions` carries `title`, `preview` and `state`, all optional (section 4);
+  the page lists by them, newest first, with a search, and heads a conversation with its title.
+- Images (section 4): `features` in `sessions`; `images` in a phone's `prompt`; image parts in a
+  person's message without their bytes; up and down `image`. Readers acknowledge as they read, and
+  a `POST` with no records only acknowledges (sections 3 and 6).
+
+### Pairing from a paired phone
+
+Status: accepted, 2026-11-23. A paired phone may let a new device pair, with nobody at the
+computer; the remedy for a lost phone is unpairing every device, from the computer or from any
+paired phone. The new device's side is the pairing of section 2, unchanged; the person at the
+terminal is replaced by the paired phone that asked for the offer, over its confirmed session.
+
+Tier: bundled (in `pic remote`). Clock: os. Record: a device row, as `/rc`'s. Default: on;
+`remote.phonePairing off` refuses every request below.
+
+Up, on a confirmed session:
+
+| Message | Payload | Does |
+|---|---|---|
+| `pair_offer` | none | asks for an offer: pic makes one as `/rc` does, open 300 seconds |
+| `pair_approve` | `{"code":"NNNNNN"}` | pairs the device that is waiting, if `code` is its six digits |
+| `pair_deny` | none | refuses, or withdraws the offer |
+| `devices` | none | asks for the list of paired devices |
+| `unpair_device` | `{"device":ID}` | unpairs that device; ID is `b64u` of its 16-byte id |
+| `unpair_all` | none | unpairs every device, this one included |
+
+Down:
+
+| Message | Payload | When |
+|---|---|---|
+| `pair_offer` | `{"url","expires"}` | the offer's address (section 2's QR code), `expires` in Unix seconds |
+| `pair_request` | `{"name","code"}` | the new device has made the handshake and sent `pair_ready`; sent again on each new session of the asking phone while it waits |
+| `pair_end` | `{"result"[, "name", "device"]}` | the offer is over: `paired`, `refused`, `expired`, `failed` (5 first messages did not verify, or the relay refused), `busy` (another offer is open), `off` (the setting), `full` (8 devices) |
+| `devices` | `{"devices":[{"id","name","pairedMs","seenMs","self"}]}` | the answer to `devices`, and after each pairing or unpairing to every phone that has asked for it in its session |
+
+An unpaired device gets `unpaired`, as from the terminal. An old pic answers `error` `unknown_type`
+to each of these; the page then says the computer's pic is too old to add a device from a phone.
+
+pic keeps one offer at a time (the relay holds one pairing channel a mailbox). It belongs to the
+device that asked: `pair_approve` and `pair_deny` from any other device, or with no device
+waiting, are answered `error` `no_offer` and change nothing. A `code` that is not the waiting
+device's six digits refuses the offer: there is one try. On approval pic commits the device row,
+registers its channel and sends the new device `paired`, in section 2's order.
+
+Why this holds:
+
+- **Only a paired device can approve.** The approval arrives inside a Noise `IK` session whose
+  static key is a row in the table (section 3); an unpaired device cannot make one, and the relay
+  cannot forge or alter a transport record.
+- **A replayed approval does nothing.** A record is accepted once (the counter rule); a new
+  session has new keys; the approval names the six digits of one handshake, and an offer admits
+  one handshake and ends with it.
+- **A rival device is caught as at the terminal.** Whoever uses the offer first holds it; the
+  approving phone then shows that device's name and six digits, which the new device in the
+  owner's hand is not showing, and the owner taps no. The digits come from the handshake hash of
+  the new device's own handshake with pic, so the approving phone shows exactly what pic would.
+- **The offer's secret** travels to the approving phone inside its session, so the relay sees it no
+  more than the terminal's QR code; it is shown on the phone's screen for the new device to scan.
+- **The trade.** A paired phone can now add a device; before, only the computer could. A stolen,
+  unlocked phone could already run commands as the owner (section 9), so this adds no power it
+  lacked, but the device it adds outlives the stolen phone's own unpairing. The remedy is
+  `unpair_all` from any paired phone or `pic remote unpair --all` at the computer, then pairing
+  the phones that remain; `remote.phonePairing off` keeps adding devices at the computer only.
+
+**A code to type.** For a device that cannot scan the paired phone's screen (the same iPhone's
+Home Screen page, a laptop), the approving phone also shows a code of 10 symbols from Crockford's
+base32 (`0-9 A-Z` without `I L O U`), shown `XXXXX-XXXXX`, read case-insensitively with `I` and
+`L` as `1`, `O` as `0`, and hyphens and spaces ignored: 50 bits. pic has no part in it:
+
+    out  = PBKDF2-HMAC-SHA256(password = the 10 symbols in upper case, salt = "pic-rc/1 code",
+                              iterations = 200000, 64 bytes)
+    I    = out[0..16]                     the lookup id, shown to the relay
+    k    = out[32..64]                    an AES-256-GCM key
+    box  = AES-256-GCM(k, iv = 12 zero bytes, aad = "pic-rc/1 code", the 122-byte offer)
+
+The approving phone stores the box with `PUT /v1/m/M/c/C/code` (its own channel's token; body
+`{"id":b64u(I),"box":b64u(box),"ttl":SECONDS}`, at most 600 seconds; only a device channel may)
+and the new device takes it with `GET /v1/code/b64u(I)`, no token: the first read answers 200
+`{"box"}` and deletes it, a miss is 404 and counts against the address as a failed token does.
+The relay holds a box in memory only, at most 600 seconds, and 1000 boxes at once (then 429). The
+key is used once, so the zero iv is safe. A relay that wanted the offer would have to search the
+code's 2^50 values at 200000 HMAC pairs each within the offer's five minutes, and an offer it
+won would still face the six digits on the approving phone: the code adds nothing a leaked QR
+code does not.
+
+The page's pairing takes fewer steps; none of this changes the wire:
+
+- A pairing link still waits for one tap ("Pair this phone") before message 1: a link is a request
+  from whoever sent it. After a pairing begun with that tap, the page opens the new computer at
+  once, with no second tap.
+- On an iPhone or iPad the page pairs in Safari directly, with no Home Screen step first. Once
+  paired it says, once, that notifications need the page on the Home Screen, and that the Home
+  Screen page is added as a new device with a code typed from this one's "Add a device".
+- Both phones show the six digits large.

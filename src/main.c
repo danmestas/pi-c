@@ -2361,6 +2361,18 @@ static int attach_files(const char *workspace, char **text, size_t *len, size_t 
     return 0;
 }
 
+/* pic submit KEY TEXT [--session ID | --new-session ID] [--images FILE] (ARGV[0] is "submit"). */
+static int submit_args(int argc, char **argv) {
+    int at = 3;
+    if (argc >= at + 2 && (strcmp(argv[at], "--session") == 0 || strcmp(argv[at], "--new-session") == 0)) {
+        at += 2;
+    }
+    if (argc >= at + 2 && strcmp(argv[at], "--images") == 0) {
+        at += 2;
+    }
+    return argc == at;
+}
+
 /* pic -p: stdin, the @files and the first message make one prompt, joined as
  * Pi's buildInitialMessage joins them (no separator); each further message
  * continues the conversation. Nothing to send is not an error, as in Pi. */
@@ -3547,13 +3559,17 @@ int main(int argc, char **argv) {
             pic_close(&s);
             return usage();
         }
-    } else if (strcmp(argv[i], "submit") == 0 &&
-               (argc - i == 3 || (argc - i == 5 && (strcmp(argv[i + 3], "--session") == 0 || strcmp(argv[i + 3], "--new-session") == 0)))) {
-        int duplicate = 0, fresh = 0;
+    } else if (strcmp(argv[i], "submit") == 0 && submit_args(argc - i, argv + i)) {
+        int duplicate = 0, fresh = 0, a = argc - i;
         int64_t first = 0;
-        char joined[64], sid[64] = "";
-        const char *session = argc - i == 5 && strcmp(argv[i + 3], "--session") == 0 ? argv[i + 4] : NULL;
-        if (argc - i == 5 && !session) { /* --new-session ID: a new conversation with that id (pic remote's) */
+        char joined[64], sid[64] = "", *images_json = NULL, *text = NULL;
+        const char *images_from = a >= 5 && strcmp(argv[argc - 2], "--images") == 0 ? argv[argc - 1] : NULL;
+        const char *session = a >= 5 && strcmp(argv[i + 3], "--session") == 0 ? argv[i + 4] : NULL;
+        pic_image *images = NULL;
+        unsigned char *bytes = NULL;
+        size_t nimages = 0, ilen = 0;
+        const char *error = NULL;
+        if (a >= 5 && strcmp(argv[i + 3], "--new-session") == 0) { /* a new conversation with that id (pic remote's) */
             if (!valid_session_id(argv[i + 4])) {
                 fprintf(stderr, "pic: --new-session: not a conversation id: %s\n", argv[i + 4]);
                 pic_close(&s);
@@ -3561,13 +3577,31 @@ int main(int argc, char **argv) {
             }
             ask_new_id = argv[i + 4];
         }
-        rc = s.hooks && hook_conversation(&s, session, sid, &fresh, argv[i + 2], &first) != 0
-                 ? -1
-                 : pic_submit_hooked(&s, argv[i + 1], argv[i + 2], NULL, 0, fresh ? NULL : sid[0] ? sid : session,
-                                     fresh ? sid : !session ? ask_new_id : NULL, first, &duplicate, joined, sizeof joined);
+        /* --images: Pi's image content as a JSON array, from FILE or stdin (pic remote's) */
+        if (images_from && !(images_json = strcmp(images_from, "-") == 0 ? read_piped_stdin()
+                                                                         : pic_input_read(images_from, 64u << 20, 0, &ilen, NULL))) {
+            fprintf(stderr, "pic: --images: cannot read %s\n", images_from);
+            pic_close(&s);
+            return 1;
+        }
+        if (images_json && pic_images_from_json(s.db, images_json, "$", 1, &images, &nimages, &bytes, &error) != 0) {
+            (void)snprintf(s.err, sizeof s.err, "--images: %s", error ? error : "not an array of image content");
+            rc = -1;
+        } else if (!(text = pic_image_prepare(argv[i + 2], images, &nimages, s.err, sizeof s.err))) {
+            rc = -1; /* images that cannot go inline become notes after the text, as Pi's */
+        } else {
+            rc = s.hooks && hook_conversation(&s, session, sid, &fresh, text, &first) != 0
+                     ? -1
+                     : pic_submit_hooked(&s, argv[i + 1], text, images, nimages, fresh ? NULL : sid[0] ? sid : session,
+                                         fresh ? sid : !session ? ask_new_id : NULL, first, &duplicate, joined, sizeof joined);
+        }
         if (rc == 0) {
             puts(duplicate ? "duplicate: already admitted" : "admitted");
         }
+        free(text);
+        free(images);
+        free(bytes);
+        free(images_json);
         end_own(&s, sid);
     } else if (strcmp(argv[i], "compact") == 0 && argc - i >= 2 && argc - i <= 4 && strcmp(argv[i + 1], "--now") == 0) {
         /* Pi's /compact: at once, with this model (its events with --json). */

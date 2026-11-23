@@ -6,7 +6,10 @@
 # was not reading when paired was posted. Sessions: an unknown key, the wrong channel, a replayed
 # and a reordered record, reconnecting and catching up from a cursor, a steer, an idle prompt, an
 # abort, unpairing at the terminal and from the phone, pic remote killed at any moment, and two
-# phones at once. The reply as it streams, and notifications to a test push service.
+# phones at once. The reply as it streams, images from the phone, and notifications to a test push
+# service. Pairing from a paired phone: its approval, a rival, a wrong code, another phone's
+# approval, the setting, and unpairing one device or every device from a phone, and every device at
+# the terminal.
 # Usage: test/pic/remote.sh [--no-faults]
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
@@ -269,7 +272,9 @@ serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.ss
 pic ask 'first question' > /dev/null 2> "$T/ask.err" || fail "ask: $(cat "$T/ask.err")"
 SID=$(q "SELECT id FROM pic_session ORDER BY updated_ms DESC LIMIT 1")
 SESS="$DB/$SID"
+export PIC_TEST_RC_SEEN_MS=200 # a connected phone's "last seen" is written again after 0.2 s, not 30
 remote
+unset PIC_TEST_RC_SEEN_MS
 grep -qF '2 devices' "$RO" || fail "remote: $(cat "$RO")"
 "$PIC" remote devices > "$T/devices2.out"
 grep -qF 'pic remote is running' "$T/devices2.out" || fail "devices: running: $(cat "$T/devices2.out")"
@@ -301,7 +306,27 @@ grep -qF '"running":false' "$T/ph1.run" || fail "follow: no idle mark: $(cat "$T
 grep -qF '"origin":"local","payload":{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"first question"' "$T/ph1.run" ||
     fail "follow: the terminal's message has no origin local: $(grep -F 'first question' "$T/ph1.run")"
 grep -qF '"sessionId":"'"$SID"'"' "$T/ph1.run" || fail "follow: get_state: $(grep get_state "$T/ph1.run")"
+grep -qF '"session":"'"$SESS"'",' "$T/ph1.run" && grep -F '"session":"'"$SESS"'",' "$T/ph1.run" |
+    grep -qF '"title":"first question","preview":"Hello, \"world\"","state":"idle"' ||
+    fail "list: title, preview, state: $(grep -F '"type":"sessions"' "$T/ph1.run")"
 printf 'PASS: a phone lists conversations, follows one from the journal (its sync'"'"'s key on each event and mark, the terminal'"'"'s message local), and asks for its state\n'
+
+# A phone connected all along is seen now, not when its session began.
+if [ "$FAULTS" = 1 ]; then
+    script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+mark go-seen
+sleep 600
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+    i=0; until [ -e "$T/ph1/go-seen" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "seen: $(cat "$T/ph1.run")"; sleep 0.05; done
+    uq "UPDATE picu_remote_device SET seen_ms = 1000"
+    done_ok $PR seen
+    [ "$(uq "SELECT count(*) FROM picu_remote_device WHERE seen_ms > 1000")" -ge 1 ] || fail "seen: a connected phone's last seen did not move"
+    printf 'PASS: a connected phone'"'"'s last seen follows its messages\n'
+fi
 
 # Replayed and reordered records are dropped before decryption and change nothing.
 script "$T/ph1" <<EOS
@@ -587,6 +612,116 @@ ls "$(dirname "$DB")/$(basename "$DB").pic-leases/"*.live > /dev/null 2>&1 && fa
 printf 'PASS: the reply streams to the phone as live values: rev rising, the last 8 KiB, gone when it is committed\n'
 kill "$spid" 2> /dev/null
 
+# Images from the phone: pic says it takes them; a prompt with an image is admitted with it (the
+# model gets it, the journal keeps it as a pasted one); the phone's events carry each image without
+# its bytes, which it asks for by entry and index; a steer carries its image through the inbox; an
+# image over several records arrives whole, and pic acknowledges what it read, so the relay is not
+# left holding it; a new conversation starts with one; and what is not an image is refused.
+spid=
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse"
+sed 's/{"id":"m"}/{"id":"m","input":["text","image"]}/' "$PIC_MODELS_FILE" > "$T/models-see.json"
+export PIC_MODELS_FILE="$T/models-see.json"
+pic ask 'image first' > /dev/null 2> "$T/aski.err" || fail "ask: $(cat "$T/aski.err")"
+SIDI=$(q "SELECT id FROM pic_session")
+SESSI="$DB/$SIDI"
+kill "$RP"
+gone "$RP"
+remote
+PNG_B64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='
+GIF_B64='R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "features":["images"]
+send {"type":"sync","session":"$SESSI","seq":-1}
+expect "running":false
+cmd k-img-bad-00000001 {"type":"command","session":"$SESSI","key":"k-img-bad-00000001","payload":{"type":"prompt","message":"not one","images":[{"type":"image","data":"aGVsbG8=","mimeType":"image/png"}]}}
+expect {"type":"error","key":"k-img-bad-00000001","payload":{"code":"bad_command"
+cmd k-img-0000000000001 {"type":"command","session":"$SESSI","key":"k-img-0000000000001","payload":{"type":"prompt","message":"look at this","images":[{"type":"image","data":"$PNG_B64","mimeType":"image/png"}]}}
+expect {"type":"text","text":"look at this"},{"type":"image","mimeType":"image/png","index":0,"bytes":70}]
+expect "command":"prompt","success":true
+expect "status":"answered"
+sleep 300
+EOS
+done_ok $PR "image prompt"
+grep -qF "$PNG_B64" "$LOG/2.req" || fail "image prompt: the model did not get the image"
+ISEQ=$(q "SELECT seq FROM pic_entry WHERE kind = 'user' AND body = 'look at this'")
+[ -n "$ISEQ" ] || fail "image prompt: no entry"
+[ "$(q "SELECT count(*) FROM pic_attachment a JOIN pic_image i ON i.hash = a.image WHERE a.entry_seq = $ISEQ AND i.mime = 'image/png' AND i.width = 1")" = 1 ] ||
+    fail "image prompt: attachments: $(q 'SELECT entry_seq, queued_id, ordinal FROM pic_attachment')"
+[ "$(q "SELECT count(*) FROM pic_submission WHERE request_key LIKE 'rc:%:k-img-bad-00000001'")" = 0 ] || fail "bad image: admitted"
+grep '^<- ' "$T/ph1.run" | grep -qF "$PNG_B64" && fail "image prompt: an event carried the image's bytes"
+script "$T/ph1" <<EOS
+send {"type":"image","session":"$SESSI","seq":$ISEQ,"payload":{"index":0}}
+expect {"type":"image","session":"$SESSI","seq":$ISEQ,"payload":{"index":0,"mimeType":"image/png","data":"$PNG_B64"}}
+send {"type":"image","session":"$SESSI","seq":$ISEQ,"payload":{"index":3}}
+expect "payload":{"index":3,"error":"no_image"}
+send {"type":"image","session":"$SESSI","seq":1,"payload":{"index":0}}
+expect "payload":{"index":0,"error":"no_image"}
+EOS
+done_ok $PR "image fetch"
+"$PIC" --db "$DB" attach --session "$SIDI" --no-follow > "$T/attachi.out" 2> "$T/attachi.err" || fail "attach: $(cat "$T/attachi.err")"
+grep -qF '{"type":"text","text":"look at this"},{"type":"image","data":"'"$PNG_B64"'","mimeType":"image/png"}]' "$T/attachi.out" ||
+    fail "attach: the image is not in the user message: $(grep -F 'look at this' "$T/attachi.out" | head -c 400)"
+printf 'PASS: a prompt from the phone with an image: the model gets it, the journal keeps it; events name it, the phone asks for its bytes; not an image is refused\n'
+
+rm -f "$WS/started" "$WS/release"
+pic ask --session "$SIDI" 'hold on' > "$T/holdi.out" 2> "$T/holdi.err" &
+HP=$!
+bg $HP
+i=0
+until [ -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "hold: did not start: $(cat "$T/holdi.err")"; sleep 0.05; done
+script "$T/ph1" <<EOS
+send {"type":"sync","session":"$SESSI","seq":-1}
+expect "running":true
+cmd k-img-steer-000001 {"type":"command","session":"$SESSI","key":"k-img-steer-000001","payload":{"type":"prompt","message":"and this","streamingBehavior":"steer","images":[{"type":"image","data":"$GIF_B64","mimeType":"image/gif"}]}}
+expect {"type":"ack","key":"k-img-steer-000001"
+mark go-release
+expect "status":"answered"
+EOS
+i=0
+until [ -e "$T/ph1/go-release" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "image steer: no ack: $(cat "$T/ph1.run")"; sleep 0.05; done
+touch "$WS/release"
+done_ok $PR "image steer"
+gone $HP
+grep -qF "$GIF_B64" "$LOG/4.req" || fail "image steer: the model did not get the image"
+[ "$(q "SELECT count(*) FROM pic_attachment a JOIN pic_entry e ON e.seq = a.entry_seq WHERE e.body = 'and this'")" = 1 ] ||
+    fail "image steer: attachments: $(q 'SELECT entry_seq, queued_id, ordinal FROM pic_attachment')"
+printf 'PASS: a steer from the phone with an image reaches the running request with it\n'
+
+# Over 300 KB: about thirty records, posted while pic reads; it acknowledges them as it goes.
+B64CMD=$(command -v base64)
+{ printf '%s' "$PNG_B64" | "$B64CMD" -d 2> /dev/null || printf '%s' "$PNG_B64" | "$B64CMD" -D; } > "$T/dot.png"
+{ cat "$T/dot.png"; head -c 320000 /dev/zero | tr '\0' 'x'; } > "$T/big.png"
+printf '{"type":"command","session":"%s","key":"k-img-big-00000001","payload":{"type":"prompt","message":"big one","images":[{"type":"image","data":"%s","mimeType":"image/png"}]}}\n' \
+    "$SESSI" "$("$B64CMD" < "$T/big.png" | tr -d '\n')" > "$T/big.json"
+script "$T/ph1" <<EOS
+cmdfile k-img-big-00000001 $T/big.json
+expect "key":"k-img-big-00000001","session":"$SESSI","payload":{"type":"response","command":"prompt","success":true
+EOS
+done_ok $PR "big image"
+until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-img-big-00000001'" answered
+[ "$(q "SELECT i.sz FROM pic_attachment a JOIN pic_image i ON i.hash = a.image JOIN pic_entry e ON e.seq = a.entry_seq WHERE e.body = 'big one'")" = "$(wc -c < "$T/big.png" | tr -d ' ')" ] ||
+    fail "big image: stored: $(q 'SELECT a.entry_seq, i.sz FROM pic_attachment a JOIN pic_image i ON i.hash = a.image')"
+i=0
+until state | grep -qF ' up 0"'; do
+    i=$((i + 1))
+    [ "$i" -lt 200 ] || fail "big image: the relay still holds what pic read: $(state)"
+    sleep 0.05
+done
+printf 'PASS: an image over many records arrives whole, and pic acknowledges what it read\n'
+
+W3=$DB
+script "$T/ph1" <<EOS
+cmd k-img-new-00000001 {"type":"command","session":"+$W3","key":"k-img-new-00000001","payload":{"type":"prompt","message":"","images":[{"type":"image","data":"$PNG_B64","mimeType":"image/png"}]}}
+expect "key":"k-img-new-00000001","session":"$W3/
+EOS
+done_ok $PR "image new conversation"
+grep -F '"key":"k-img-new-00000001"' "$T/ph1.run" | grep -qF '"command":"prompt","success":true' || fail "image new conversation: $(cat "$T/ph1.run")"
+[ "$(q "SELECT count(*) FROM pic_attachment a JOIN pic_entry e ON e.seq = a.entry_seq JOIN pic_submission u ON u.id = e.submission_id
+    WHERE u.request_key LIKE 'rc:%:k-img-new-00000001'")" = 1 ] || fail "image new conversation: attachments"
+printf 'PASS: a new conversation from the phone starts with an image and no text\n'
+kill "$spid" 2> /dev/null
+
 # Notifications: a phone's subscription, sealed in its row, gets one line when a request ends (the
 # conversation's title, the reply's first line), as its notify and remote.notify allow, and none
 # while the page is showing; a push service that says the subscription is gone ends it.
@@ -698,6 +833,140 @@ printf 'PASS: a subscription the push service says is gone ends; nothing more is
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 
+# ---- pairing from a paired phone (protocol, Amendments) -----------------------------------------
+phone_offer() { # the URL in DIR.run's last pair_offer
+    await "$1.run" '"type":"pair_offer"'
+    URL=$(sed -n 's/.*"type":"pair_offer".*"url":"\([^"]*\)".*/\1/p' "$1.run" | tail -1)
+    [ -n "$URL" ] || fail "phone offer: no address: $(cat "$1.run")"
+}
+rows=$(uq "SELECT count(*) FROM picu_remote_device")
+
+# A paired phone asks for an offer, a new device pairs with it, both show the same six digits, and
+# the paired phone's approval pairs it: nobody at the computer. A replay of the approval's record
+# does nothing.
+script "$T/ph1" <<EOS
+send {"type":"devices"}
+expect "type":"devices"
+send {"type":"pair_offer"}
+expect "type":"pair_offer"
+expect "type":"pair_request"
+send {"type":"pair_approve","payload":{"code":"\$CODE"}}
+expect "result":"paired"
+expect "name":"Phone Five"
+replay
+expectnot "type":"error" 2000
+EOS
+A=$PR
+phone_offer "$T/ph1"
+case "$URL" in "$BASE/#p1."*) ;; *) fail "phone offer: address $URL" ;; esac
+phone_pair "$T/ph5" "Phone Five"
+await "$T/ph5.out" 'code '
+await "$T/ph1.run" '"type":"pair_request"'
+c5=$(sed -n 's/^code //p' "$T/ph5.out" | tr -d ' ')
+grep -qF "\"name\":\"Phone Five\",\"code\":\"$c5\"" "$T/ph1.run" || fail "phone pairing: the codes differ: $c5 / $(grep pair_request "$T/ph1.run")"
+gone $PH
+[ "$rc" = 0 ] || fail "phone pairing: new device exit $rc: $(cat "$T/ph5.out")"
+done_ok $A "phone pairing: approver"
+[ "$(uq "SELECT count(*) FROM picu_remote_device")" = $((rows + 1)) ] || fail "phone pairing: rows"
+await "$RO" 'Phone One paired Phone Five'
+DEV5B=$(sed -n 's/.*"result":"paired".*"device":"\([^"]*\)".*/\1/p' "$T/ph1.run" | head -1)
+[ -n "$DEV5B" ] || fail "phone pairing: no device id: $(grep pair_end "$T/ph1.run")"
+script "$T/ph5" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR "phone pairing: the new device's session"
+printf 'PASS: a paired phone adds a device: the same six digits on both, its approval pairs it, a replay does nothing\n'
+
+# A rival used the offer first: the approving phone shows the rival's name and digits, the owner's
+# device gets no answer, and a no from the phone pairs nobody.
+script "$T/ph1" <<EOS
+send {"type":"pair_offer"}
+expect "type":"pair_offer"
+expect "name":"Rival"
+mark go-rival
+waitfor go-deny
+send {"type":"pair_deny"}
+expect "result":"refused"
+EOS
+A=$PR
+phone_offer "$T/ph1"
+phone_pair "$T/rv" "Rival"
+RV=$PH
+i=0; until [ -e "$T/ph1/go-rival" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "rival: $(cat "$T/ph1.run")"; sleep 0.05; done
+phone_pair "$T/own" "Owner's Phone"
+gone $PH
+[ "$rc" = 6 ] || fail "rival: the owner's device was answered: exit $rc: $(cat "$T/own.out")"
+touch "$T/ph1/go-deny"
+gone $RV
+[ "$rc" = 3 ] || fail "rival: exit $rc: $(cat "$T/rv.out")"
+done_ok $A "rival: approver"
+[ "$(uq "SELECT count(*) FROM picu_remote_device")" = $((rows + 1)) ] || fail "rival: rows"
+printf 'PASS: a rival that used the offer first shows its own name and digits on the approving phone; no pairs nobody\n'
+
+# One try: an approval with other digits refuses the offer, and the right digits after it change
+# nothing. Another paired phone cannot approve, nor can it take a second offer meanwhile.
+script "$T/ph1" <<EOS
+send {"type":"pair_offer"}
+expect "type":"pair_offer"
+expect "type":"pair_request"
+mark go-asked
+waitfor go-wrong
+send {"type":"pair_approve","payload":{"code":"999999x"}}
+expect "result":"refused"
+send {"type":"pair_approve","payload":{"code":"\$CODE"}}
+expect "code":"no_offer"
+EOS
+A=$PR
+phone_offer "$T/ph1"
+phone_pair "$T/ph7" "Phone Seven"
+await "$T/ph7.out" 'code '
+i=0; until [ -e "$T/ph1/go-asked" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "one try: $(cat "$T/ph1.run")"; sleep 0.05; done
+c7=$(sed -n 's/^code //p' "$T/ph7.out" | tr -d ' ')
+P1=$A
+script "$T/ph4" <<EOS
+send {"type":"pair_approve","payload":{"code":"$c7"}}
+expect "code":"no_offer"
+send {"type":"pair_offer"}
+expect "result":"busy"
+EOS
+done_ok $PR "another phone's approval"
+[ "$(uq "SELECT count(*) FROM picu_remote_device")" = $((rows + 1)) ] || fail "another phone's approval: rows"
+touch "$T/ph1/go-wrong"
+gone $PH
+[ "$rc" = 3 ] || fail "one try: exit $rc: $(cat "$T/ph7.out")"
+done_ok $P1 "one try: approver"
+[ "$(uq "SELECT count(*) FROM picu_remote_device")" = $((rows + 1)) ] || fail "one try: rows"
+printf 'PASS: only the asking phone approves, once: other digits refuse, a later approval and a rival phone change nothing\n'
+
+# remote.phonePairing off: no offer.
+"$PIC" settings remote.phonePairing off > /dev/null
+script "$T/ph1" <<EOS
+send {"type":"pair_offer"}
+expect "result":"off"
+EOS
+done_ok $PR "phone pairing off"
+"$PIC" settings remote.phonePairing on > /dev/null
+printf 'PASS: remote.phonePairing off: a phone cannot add a device\n'
+
+# A phone unpairs another: the list is sent again, and the unpaired device cannot come back.
+script "$T/ph1" <<EOS
+send {"type":"devices"}
+expect "Phone Five"
+send {"type":"unpair_device","payload":{"device":"$DEV5B"}}
+expect "type":"devices"
+EOS
+done_ok $PR "unpair another"
+[ "$(uq "SELECT count(*) FROM picu_remote_device")" = "$rows" ] || fail "unpair another: rows"
+grep '"type":"devices"' "$T/ph1.run" | tail -1 | grep -qF 'Phone Five' && fail "unpair another: still listed"
+await "$RO" 'Phone One unpaired Phone Five'
+script "$T/ph5" <<EOS
+nosession 3000
+EOS
+gone $PR
+[ "$rc" = 4 ] || fail "unpair another: it came back: exit $rc: $(cat "$T/ph5.run")"
+printf 'PASS: a phone unpairs another; it cannot connect again, and the device list follows\n'
+
 # Unpaired from the phone: its row goes, and its channel at the relay.
 script "$T/ph4" <<EOS
 send {"type":"ping"}
@@ -734,6 +1003,58 @@ EOS
 gone $PR
 [ "$rc" = 4 ] || fail "unpair: the phone came back: exit $rc: $(cat "$T/ph1.run")"
 printf 'PASS: unpaired at the terminal: the phone is told, its session and channel end, it cannot return\n'
+
+# Unpair every device from a phone: one paired at the terminal adds another, which unpairs both.
+term_pair() { # DIR NAME: pair at the terminal, with a yes
+    offer
+    phone_pair "$1" "$2"
+    await "$PO" '"type":"code"'
+    echo y >&3
+    gone $PH
+    [ "$rc" = 0 ] || fail "pair $2: phone exit $rc: $(cat "$1.out")"
+    gone $PP
+    exec 3>&-
+}
+term_pair "$T/ph9" "Phone Nine"
+await "$RO" 'serving Phone Nine'
+script "$T/ph9" <<EOS
+send {"type":"pair_offer"}
+expect "type":"pair_offer"
+expect "type":"pair_request"
+send {"type":"pair_approve","payload":{"code":"\$CODE"}}
+expect "result":"paired"
+expect {"type":"unpaired"}
+sleep 3000
+EOS
+P9=$PR
+phone_offer "$T/ph9"
+phone_pair "$T/ph10" "Phone Ten"
+gone $PH
+[ "$rc" = 0 ] || fail "unpair all: pairing: exit $rc: $(cat "$T/ph10.out")"
+script "$T/ph10" <<EOS
+send {"type":"unpair_all"}
+expect {"type":"unpaired"}
+sleep 3000
+EOS
+gone $PR
+[ "$rc" = 4 ] || fail "unpair all: the asking phone: exit $rc: $(cat "$T/ph10.run")"
+gone $P9
+[ "$rc" = 4 ] || fail "unpair all: the other phone: exit $rc: $(cat "$T/ph9.run")"
+[ "$(uq "SELECT count(*) FROM picu_remote_device")" = 0 ] || fail "unpair all: rows"
+state | grep -qF 'channels 0 ' || fail "unpair all: relay channels: $(state)"
+await "$RO" 'Phone Ten unpaired every device'
+printf 'PASS: a phone unpairs every device, itself included: each is told, every row and channel goes\n'
+
+# And at the computer: pic remote unpair --all, no passphrase.
+term_pair "$T/ph11" "Phone Eleven"
+await "$RO" 'serving Phone Eleven'
+env -u PIC_TEST_PASSPHRASE "$PIC" remote unpair --all < /dev/null > "$T/unpairall.out" 2> "$T/unpairall.err" ||
+    fail "unpair --all: $(cat "$T/unpairall.err")"
+grep -qx 'unpaired 1 device' "$T/unpairall.out" || fail "unpair --all: $(cat "$T/unpairall.out")"
+await "$RO" 'Phone Eleven was unpaired'
+[ "$(uq "SELECT count(*) FROM picu_remote_device")" = 0 ] || fail "unpair --all: rows"
+[ "$(uq "SELECT count(*) FROM picu_remote_key")" = 3 ] || fail "unpair --all: the keys went too"
+printf 'PASS: pic remote unpair --all unpairs every phone and keeps the keys\n'
 
 # SIGTERM: pic remote says it stopped and exits 0, and nothing is left to clean up.
 kill "$RP"
@@ -813,11 +1134,11 @@ if [ -n "${DRIVE:-}" ]; then
     DP=$!
     bg $DP
     exec 4> "$T/pr5.in"
-    printf '%s\n' 'expect notifications only reach' 'send y\r' >&4
-    await "$T/pr5.tx" 'notifications only reach'
+    printf '%s\n' 'expect add your other devices' 'send y\r' >&4
+    await "$T/pr5.tx" 'add your other devices'
     URL=$(grep -ao "$BASE/#p1\.[A-Za-z0-9_-]*" "$T/pr5.tx" | awk '{ if (length($0) > length(u)) u = $0 } END { print u }')
     phone_pair "$T/pr5" 'Odd‏Name'
-    printf '%s\n' 'expect [y/N]' 'wait 1000' 'send n\r' 'wait 500' >&4
+    printf '%s\n' 'expect any other key does not' 'wait 1000' 'send n' 'wait 500' >&4
     exec 4>&-
     gone $PH
     [ "$rc" = 3 ] || fail "typeahead: phone exit $rc: $(cat "$T/pr5.out")"
@@ -843,8 +1164,24 @@ done_ok $PR "bye ignored"
 sed -n '/"type":"bye"/,$p' "$T/pr3.run" | grep -qx reset || fail "bye ignored: the session lived on: $(cat "$T/pr3.run")"
 kill "$RP"
 gone "$RP"
-"$PIC" remote reset > "$T/reset2.out" 2> "$T/reset2.err" || fail "reset: $(cat "$T/reset2.err")"
 printf 'PASS: a phone that ignores bye loses its session: its next record is answered with a reset\n'
+
+# Reset with a phone connected: the running pic remote tells it, as unpair does, before it stops
+# and the mailbox goes; the phone says it was unpaired, not that the relay lost its pairing.
+remote
+script "$T/pr3" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+mark go-reset
+expect {"type":"unpaired"}
+sleep 3000
+EOS
+i=0; until [ -e "$T/pr3/go-reset" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "reset: $(cat "$T/pr3.run")"; sleep 0.05; done
+"$PIC" remote reset > "$T/reset2.out" 2> "$T/reset2.err" || fail "reset: $(cat "$T/reset2.err")"
+gone $PR
+[ "$rc" = 4 ] && grep -qF '<- {"type":"unpaired"}' "$T/pr3.run" || fail "reset: the phone was not told: exit $rc: $(cat "$T/pr3.run")"
+gone "$RP"
+printf 'PASS: reset tells a connected phone it is unpaired before the mailbox goes\n'
 
 # /rc in the terminal interface: with no phone paired it pairs one at once (asking for the store's
 # passphrase first, the pairing running as pic remote pair --pipe with the key handed down), and
@@ -998,4 +1335,15 @@ EOF2
     "$PIC" remote status > "$T/v2status.out"
     grep -qF 'pic remote is not running' "$T/v2status.out" || fail "v2 stop: $(cat "$T/v2status.out")"
     printf 'PASS: pic remote outlives the interface; pic remote stop ends it\n'
+    # Opened again, the conversation still says which messages a phone sent.
+    "$DRIVE" "$T/tui3.tx" 220 70 "$PIC" --db "$DB" --workspace "$WS" --model fake/m -c > "$T/tui3.out" 2>&1 <<'EOF3' ||
+expect hold from the phone
+wait 300
+send \x04\x04
+EOF3
+        fail "reopened: $(cat "$T/tui3.out")"
+    perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/tui3.tx" | grep -q 'from [^:]*: hello from the phone' ||
+        fail "reopened: the phone's prompt is not marked: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/tui3.tx" | grep -F 'hello from the phone')"
+    perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/tui3.tx" | grep -q 'from [^:]*: mac question' && fail "reopened: the terminal's prompt marked"
+    printf 'PASS: a conversation opened again marks the messages a phone sent\n'
 fi

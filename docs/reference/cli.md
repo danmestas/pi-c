@@ -150,7 +150,8 @@ both work beside the pic that runs it, the terminal included.
   the credential store at every start: with no prompt when its key is in the Keychain or the key
   file, else asking for the passphrase on the terminal; one runs per user.
 - `pic remote pair`: show a QR code and address (good once, for ten minutes), then ask `Pair "NAME"?
-  It should show 333 054. [y/N]` when the phone answers; the digits must match the phone's.
+  It should show 333 054.` when the phone answers: `y` pairs, any other key does not; the digits
+  must match the phone's.
 - `pic remote devices [--json]`: the paired phones (id, name, paired, last seen) and whether `pic
   remote` is running.
 - `pic remote status [--json]`: whether `pic remote` runs, its process, whether it is connected or
@@ -163,6 +164,7 @@ both work beside the pic that runs it, the terminal included.
 - `pic remote uninstall`: stop starting `pic remote` at login, and stop the one the system started.
 - `pic remote unpair ID`: unpair the phone whose id starts with ID (at least 4 hex characters, from
   `devices`). No passphrase; a running `pic remote` drops it within a second.
+- `pic remote unpair --all`: unpair every phone, keeping pic's remote keys and the mailbox.
 - `pic remote reset`: stop a running `pic remote`, unpair every phone and delete pic's remote keys and
   the mailbox at the relay.
 
@@ -172,8 +174,8 @@ See [remote control](../manual/remote-control.md) for the relay.
 
 - `pic sessions [--json | --all]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.
   `--all`: the conversations of every workspace pic has opened, with the workspace first.
-  `pic sessions` shows each conversation's id, name, time, requests, the model its last request
-  used, its first message, and `(last request failed)` when it did (`pic log ID` says why).
+  `pic sessions` shows each conversation's id, time, requests, the model its last request used, its
+  title, and `(last request failed)` when it did (`pic log ID` says why). `--json` adds `title`.
 - `pic tree --json [ID]`: the requests of ID's conversation tree, branches included.
 - `pic rewind [ID] --list`, `pic rewind [ID] --to ENTRY [--files | --conversation]
   [--force-partial] [--json]`, `pic rewind [ID] --undo`: back to before a message, restoring the
@@ -271,7 +273,8 @@ See [remote control](../manual/remote-control.md) for the relay.
 
 Used by the terminal interface, the tests and scripts; not meant to be typed.
 
-- `pic submit KEY TEXT [--session ID | --new-session ID]` and `pic cancel KEY`.
+- `pic submit KEY TEXT [--session ID | --new-session ID] [--images FILE]` and `pic cancel KEY`;
+  `--images` is Pi's image content as a JSON array, from FILE or `-` for stdin.
 - `pic run --script FILE`.
 - `pic run [--session ID] [--provider anthropic] [--api-url URL]`: finish unfinished requests, each
   with the model and thinking level it was admitted with; `--session`: only that conversation's.

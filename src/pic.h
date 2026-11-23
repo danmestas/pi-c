@@ -413,6 +413,20 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
  * (compact.h's pic_branch_plan). */
 int pic_branch_summarize(pic_store *s, pic_provider *provider, const char *from, sqlite3_int64 at,
                          const char *instructions, char *out, size_t cap);
+/* The first line of TEXT that is not blank, its runs of white space made one space and its control
+ * characters removed, cut to MAX characters with an ellipsis; malloc'd ("" when none). In SQL,
+ * pic_line(TEXT, MAX). */
+char *pic_one_line(const char *text, size_t max);
+/* A conversation's title, in SQL, for pic_session row S: its name, else the first line of its first
+ * prompt, else of the first prompt of the one it was forked from; at most 60 characters; NULL when
+ * none. Every list of conversations shows this one. */
+#define PIC_TITLE_SQL(S)                                                                                                    \
+    "coalesce(nullif(pic_line(" S ".name, 60), ''), nullif(pic_line((SELECT t_u.content FROM pic_submission t_u"            \
+    " WHERE t_u.session_id = " S ".id ORDER BY t_u.id LIMIT 1), 60), ''), nullif(pic_line((SELECT t_u.content"             \
+    " FROM pic_submission t_u WHERE t_u.session_id = " S ".forked_from ORDER BY t_u.id LIMIT 1), 60), ''))"
+/* The first line of SESSION's last message along its path (a reply's text, else a prompt), cut to
+ * MAX characters; malloc'd, NULL when it has none. */
+char *pic_session_last_line(pic_store *s, const char *session, size_t max);
 int pic_sessions(pic_store *s, FILE *out);
 int pic_sessions_json(pic_store *s, FILE *out);
 int pic_session_log_json(pic_store *s, const char *session, FILE *out);
@@ -479,6 +493,23 @@ char *pic_session_text(pic_store *s, int64_t submission, const char *column);
     " v(seq, fresh) AS (SELECT x.seq, x.seq > kk.cseq FROM pic_entry x JOIN p ON p.seq = x.seq, kk" \
     "   WHERE x.seq = kk.cseq OR (x.kind != 'compaction' AND x.seq >= kk.kept AND NOT EXISTS" \
     "   (SELECT 1 FROM pic_bash b WHERE b.entry_seq = x.seq AND b.exclude))) "
+/* Who sent a user entry, when it was not the person at this computer's terminal: the inbox row's
+ * sender for a delivered steer or follow-up, remote:DEVICE for a phone's prompt (its request key
+ * rc:DEVICE:KEY); NULL otherwise, which json_patch leaves out. E and U are the entry and its
+ * submission (pic attach and pic log --json). */
+#define PIC_ORIGIN_SQL                                                                                                     \
+    "coalesce((SELECT i.sender FROM pic_inbox i JOIN pic_queued k ON k.id = i.queued_id WHERE k.entry_seq = e.seq),"   \
+    " CASE WHEN u.request_key LIKE 'rc:%:%' AND e.seq = (SELECT min(x.seq) FROM pic_entry x WHERE x.submission_id = u.id)" \
+    " THEN 'remote:' || substr(u.request_key, 4, instr(substr(u.request_key, 4), ':') - 1) END)"
+/* A user entry's text as the model is sent it (SQL text; E a pic_entry alias): the journal's,
+ * and when it is the last entry of a request that was cancelled (a prompt or steer stopped before
+ * any reply), marked as Claude Code marks one, so the model does not answer it with the next
+ * prompt. Pi sends it unmarked. */
+#define PIC_USER_TEXT_SQL(e) \
+    "(" e ".body || CASE WHEN (SELECT u.status = 'failed' AND u.error = 'cancelled' FROM pic_submission u" \
+    " WHERE u.id = " e ".submission_id) AND NOT EXISTS (SELECT 1 FROM pic_entry n WHERE n.submission_id = " e ".submission_id" \
+    " AND n.seq > " e ".seq) THEN char(10) || char(10) || '" PIC_INTERRUPTED "' ELSE '' END)"
+#define PIC_INTERRUPTED "[Request interrupted by user]"
 /* Pi's wording for a compaction summary sent as a user message (SQL text). */
 #define PIC_SUMMARY_SQL(col) \
     "('The conversation history before this point was compacted into the following summary:' || char(10) ||" \

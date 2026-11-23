@@ -128,6 +128,7 @@ static void run_ended(app_child *c, int status) {
 typedef struct {
     const pic_tui_options *o;
     char model[160], conversation[64], name[128];
+    char conv_title[192]; /* the conversation's title, as pic sessions shows it, when it has no name */
     long window;
     sqlite3 *db; /* in-memory, for reading JSON */
     sqlite3_stmt *get;
@@ -313,6 +314,7 @@ typedef struct {
     /* the mouse: mouse_on is the setting or /mouse for this session; a right click releases it to the
      * terminal until the next key or focus-in (tui/term.h tracks it) */
     int mouse_on, mouse_released;
+    const char *released_why; /* the status row while released; NULL: MOUSE_RELEASED */
     unsigned focus_in;   /* the focus-in reports seen */
     /* Pi's themes and keybindings (tui/theme.h, tui/keymap.h) */
     tui_themeset themes;
@@ -1046,6 +1048,9 @@ static void mouse_take_back(app *a);
 
 /* The status row while a right click has handed the mouse to the terminal. */
 #define MOUSE_RELEASED "mouse released: terminal menu, selection and " LINK_CLICK " work until a key"
+/* Over ssh a link click releases the mouse so the next click is the local terminal's, which opens the link on the
+ * user's computer (whose platform pic cannot see from here). */
+#define MOUSE_RELEASED_LINK "Cmd- or Ctrl-click the link again to open it on this computer (copied)"
 
 static void draw(app *a) {
     static const char *const frames[] = {"\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9", "\xe2\xa0\xb8", "\xe2\xa0\xbc",
@@ -1082,7 +1087,7 @@ static void draw(app *a) {
         if (a->flash[0] && now_ms() < a->flash_until) {
             bst = a->flash;
         } else if (a->mouse_released) {
-            bst = MOUSE_RELEASED;
+            bst = a->released_why ? a->released_why : MOUSE_RELEASED;
         } else if (a->working) {
             char retry[160];
             if (a->retry_n > 0) {
@@ -1145,7 +1150,7 @@ static void draw(app *a) {
     {
         const char *mark = !a->rc_on ? NULL : strcmp(a->rc_state, "connected") == 0 ? "remote on" : "remote connecting";
         int room = mark && a->cols >= 60 ? (int)strlen(mark) + 3 : 0;
-        tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conversation[0] ? a->conversation : "new conversation",
+        tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conv_title[0] ? a->conv_title : a->conversation[0] ? a->conversation : "new conversation",
                          a->cols - room > 0 ? (size_t)(a->cols - room) : 1, line, sizeof line);
         if (room) {
             size_t n = strlen(line);
@@ -1595,10 +1600,13 @@ static int run_bang(app *a, const char *msg) {
     if (n == 0) {
         return 0; /* a lone "!" is an ordinary message */
     }
-    if (a->working || a->bash.running) {
-        notice(a, YELLOW, "Warning: %s", a->working ? "a reply is running: stop it (esc) before running a bash command"
-                                                      : "A bash command is already running. Press Esc to cancel it first.");
-        tui_editor_set(a->ed, msg);
+    if (a->working || a->bash.running) { /* held with the other follow-ups; run_queued runs it when the journal is free */
+        if (a->nqueue < MAX_QUEUED) {
+            a->queue[a->nqueue++] = strdup(msg);
+        } else {
+            notice(a, YELLOW, "Warning: too many queued messages; the command was not queued");
+            tui_editor_set(a->ed, msg);
+        }
         return 1;
     }
     copy = strndup(cmd, n);
@@ -2240,6 +2248,9 @@ static void on_event(app *a, const char *ev) {
                         }
                         free(bt);
                     }
+                    if (a->stream.len) {
+                        blocks_flush(a, 0); /* no deltas came to put it there: the reply goes below its tool calls */
+                    }
                 }
                 commit_stream(a);
                 a->status[0] = '\0';
@@ -2459,7 +2470,9 @@ static void run_queued(app *a) {
         char *next = a->queue[0];
         memmove(a->queue, a->queue + 1, (size_t)(a->nqueue - 1) * sizeof *a->queue);
         a->nqueue--;
-        if (next[0] == '/' && !template_for(a, next) && !skill_for(a, next)) {
+        if (run_bang(a, next)) {
+            /* a command: started above */
+        } else if (next[0] == '/' && !template_for(a, next) && !skill_for(a, next)) {
             app_command(a, next);
         } else {
             start_request(a, next, NULL, 0);
@@ -2716,7 +2729,20 @@ static void app_show_history(app *a) {
                 free(output);
                 free(code);
             } else if (kind && strcmp(kind, "user") == 0) {
-                commit_user(a, t ? t : "");
+                char *origin = jget(a, line, "$.origin");
+                if (origin && strncmp(origin, "remote:", 7) == 0 && t) { /* a phone's, as it showed live */
+                    const char *name = rc_origin_name(a, origin);
+                    size_t fn = strlen(name) + strlen(t) + 8;
+                    char *from = malloc(fn);
+                    if (from) {
+                        (void)snprintf(from, fn, "from %s: %s", name, t);
+                    }
+                    commit_user(a, from ? from : t);
+                    free(from);
+                } else {
+                    commit_user(a, t ? t : "");
+                }
+                free(origin);
                 if (t && *t) { /* Up/Down recalls the conversation's messages, oldest first */
                     tui_editor_history_add(a->ed, t);
                 }
@@ -2893,14 +2919,13 @@ static void open_picker(app *a) {
     pick_free(a);
     if (run_sync(a, args, &out) == 0) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
-            char *id, *name, *first, *forked, row[512], **ids, **rows, **pp;
+            char *id, *title, *forked, row[512], **ids, **rows, **pp;
             nl = strchr(line, '\n');
             if (nl) {
                 *nl = '\0';
             }
             id = jget(a, line, "$.id");
-            name = jget(a, line, "$.name");
-            first = jget(a, line, "$.first");
+            title = jget(a, line, "$.title");
             forked = jget(a, line, "$.forkedFrom");
             ids = realloc(a->pick_ids, (size_t)(a->npick + 1) * sizeof *ids);
             if (ids) {
@@ -2915,9 +2940,8 @@ static void open_picker(app *a) {
                 parents = pp;
             }
             if (id && ids && rows && pp) {
-                (void)snprintf(row, sizeof row, "%s  %-16s %lld requests%s  %s", id, name ? name : "-",
-                               jnum(a, line, "$.requests"), jnum(a, line, "$.live") == 1 ? "  \xe2\x97\x8f running in another pic" : "",
-                               first ? first : "");
+                (void)snprintf(row, sizeof row, "%s  %3lld  %s%s", id, jnum(a, line, "$.requests"), title ? title : "-",
+                               jnum(a, line, "$.live") == 1 ? "  \xe2\x97\x8f running in another pic" : "");
                 for (char *c = row; *c; c++) {
                     *c = *c == '\n' ? ' ' : *c;
                 }
@@ -2928,8 +2952,7 @@ static void open_picker(app *a) {
                 id = forked = NULL;
             }
             free(id);
-            free(name);
-            free(first);
+            free(title);
             free(forked);
         }
     }
@@ -2953,20 +2976,24 @@ static void resume(app *a, const char *id) {
         hook_end(a, "other");
     }
     (void)snprintf(a->conversation, sizeof a->conversation, "%s", id);
-    a->name[0] = a->unfinished[0] = '\0';
+    a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
     if (run_sync(a, args, &out) == 0) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
-            char *lid, *name, *pending, *model;
+            char *lid, *name, *title, *pending, *model;
             nl = strchr(line, '\n');
             if (nl) {
                 *nl = '\0';
             }
             lid = jget(a, line, "$.id");
             name = jget(a, line, "$.name");
+            title = jget(a, line, "$.title");
             pending = jget(a, line, "$.pending");
             model = jget(a, line, "$.pendingModel");
             if (lid && strcmp(lid, id) == 0 && name) {
                 (void)snprintf(a->name, sizeof a->name, "%s", name);
+            }
+            if (lid && strcmp(lid, id) == 0 && title) {
+                (void)snprintf(a->conv_title, sizeof a->conv_title, "%s", title);
             }
             if (lid && strcmp(lid, id) == 0 && pending && !a->working && jnum(a, line, "$.live") != 1) {
                 /* not one another pic is running now: the follower shows that one running */
@@ -2976,6 +3003,7 @@ static void resume(app *a, const char *id) {
             free(model);
             free(lid);
             free(name);
+            free(title);
             free(pending);
         }
     }
@@ -4123,7 +4151,7 @@ static void fork_go(app *a) {
         if (!a->working) {
             hook_end(a, "other");
         }
-        a->conversation[0] = a->name[0] = a->unfinished[0] = '\0';
+        a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
         notice(a, DIM, "\xe2\x94\x80 forked: a new conversation \xe2\x94\x80");
     } else {
         const char *args[] = {"fork", a->conversation, "--at", row, NULL};
@@ -4295,7 +4323,7 @@ static void rewind_go(app *a, const char *id, int force) {
             notice(a, DIM, "\xe2\x94\x80 rewound: now in %s \xe2\x94\x80", conv);
             resume(a, conv);
         } else {
-            a->conversation[0] = a->name[0] = a->unfinished[0] = '\0';
+            a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
             notice(a, DIM, "\xe2\x94\x80 rewound: a new conversation \xe2\x94\x80");
         }
         tui_editor_set(a->ed, text ? text : "");
@@ -4548,8 +4576,8 @@ static void rc_render(app *a) {
             rc_page_qr(&page, &len, a->rc_url);
             (void)snprintf(line, sizeof line, "%s\n", a->rc_url);
             rc_page_add(&page, &len, line);
-            rc_page_add(&page, &len, "On an iPhone or iPad, open it, add the page to the Home Screen (Share, then Add to Home "
-                                "Screen), open it from there and tap Pair; then check the six digits here.\n");
+            rc_page_add(&page, &len, "Open it on the phone and tap Pair this phone; then check the six digits here. Once a phone "
+                                "is paired, it can add your other devices: Add a device, in its menu.\n");
         }
     } else if (a->rc_devices == 0) {
         (void)snprintf(a->ov_title, sizeof a->ov_title, "Remote control  (p: pair a phone \xc2\xb7 esc: close)");
@@ -7252,7 +7280,7 @@ static void app_command(app *a, char *line) {
         if (a->conversation[0] && !a->working) {
             hook_end(a, "clear");
         }
-        a->conversation[0] = a->name[0] = a->unfinished[0] = '\0';
+        a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
         a->in = a->out = a->context = 0;
         a->cost = 0;
         notice(a, DIM, "\xe2\x94\x80 new conversation \xe2\x94\x80");
@@ -7436,7 +7464,7 @@ static void app_command(app *a, char *line) {
                 hook_end(a, "other");
             }
             (void)snprintf(a->conversation, sizeof a->conversation, "%s", out);
-            a->name[0] = '\0';
+            a->name[0] = a->conv_title[0] = '\0';
         }
     } else if (strcmp(line, "/compact") == 0) {
         compact_start(a, arg);
@@ -7715,6 +7743,7 @@ static void mouse_sync(app *a) {
 static void mouse_take_back(app *a) {
     if (a->mouse_released) {
         a->mouse_released = 0;
+        a->released_why = NULL;
         mouse_sync(a);
     }
 }
@@ -7751,10 +7780,31 @@ static void link_click(app *a, int x, int y) {
     if (!url) {
         return;
     }
-    if (!tui_link_safe(url)) {
+    if (over_ssh() && strncmp(url, "file://", 7) == 0) {
+        /* a path on this machine, which the user's terminal cannot open: the path, decoded and copied */
+        char *o = url;
+        for (const char *p = url + 7; *p; p++) {
+            unsigned v;
+            if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2]) && sscanf(p + 1, "%2x", &v) == 1 && v) {
+                *o++ = (char)v;
+                p += 2;
+            } else {
+                *o++ = *p;
+            }
+        }
+        *o = '\0';
+        copy_text(url);
+        flash_for(a, "this file is on the remote machine; its path is copied", 4000);
+    } else if (!tui_link_safe(url)) {
         flash_for(a, "pic does not open that kind of link", 3000);
     } else if (over_ssh()) {
-        flash_for(a, "over ssh: Shift+" LINK_CLICK " opens the link", 3000);
+        /* this machine's opener would open it on the wrong computer: the next click goes to the user's terminal,
+         * and OSC 52 puts the address on their clipboard for a terminal (or mosh) that drops OSC 8 */
+        copy_text(url);
+        a->mouse_released = 1;
+        a->released_why = MOUSE_RELEASED_LINK;
+        a->press_x = -1;
+        mouse_sync(a);
     } else if (pic_host_open(url) != 0) {
         flash_for(a, "no program here opens that link", 3000);
     }
@@ -7773,6 +7823,7 @@ static void app_on_mouse(app *a, const tui_key *k) {
         (void)tui_render_scroll(a->r, (long)k->button * lines * (k->alt ? 5 : 1));
     } else if (k->button == 2 && k->mouse == TUI_MOUSE_PRESS) {
         a->mouse_released = 1;
+        a->released_why = NULL;
         a->press_x = -1;
         mouse_sync(a);
     } else if (k->button == 0) {

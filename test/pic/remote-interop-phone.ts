@@ -3,13 +3,18 @@
 // script with esbuild; "relay-protocol" is $PIC_RELAY_DIR/src/protocol.
 // Usage: node phone.mjs ORIGIN OFFER_URL NAME DIR
 // Env: PIC_PHONE_PUSH, a file holding the `push` message `fake_phone pushkeys` prints: the page's
-// push subscription (a PushPort) is that message's.
+// push subscription (a PushPort) is that message's. PIC_PHONE_IMAGE, a PNG file: after the prompt
+// it sends one more with that image, then asks pic for the image back by the reference in the
+// message's event ("image N back"). Over 1 MiB, it needs both readers to acknowledge as they read.
 // It writes DIR/code when the pairing code is up and DIR/paired once paired, and prints one line per
-// step ("opened", "listed", "followed", "live N", "prompted"); it forgets the computer when
-// DIR/unpair appears. While the prompt's reply streams it samples the replica's live text: each value
+// step ("opened", "listed", "followed", "live N", "prompted", "added link", "added code"); it forgets
+// the computer when DIR/unpair appears. Added: as a paired phone it asks pic for an offer, a second
+// device pairs with its link (then a third with a typed code, through the Worker's box), this phone
+// approves the six digits that device shows, the device opens a session, and this phone unpairs it. While the prompt's reply streams it samples the replica's live text: each value
 // must be the start of the committed reply, and the committed reply must clear it ("live N cleared").
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
-import { Connection, MemoryStore, pair } from "relay-protocol/client.js";
+import { type ClientEvent, Connection, MemoryStore, pair } from "relay-protocol/client.js";
+import { formatCode, linkOf, makeCode, offerFromCode, offerOf, sealOffer, storeBox } from "relay-protocol/code.js";
 
 const [origin, link, name, dir] = process.argv.slice(2) as [string, string, string, string];
 const say = (s: string) => process.stdout.write(s + "\n");
@@ -50,8 +55,10 @@ try {
   say(`paired ${pairing.picName}`);
 
   const errors: string[] = [];
+  const evs: ClientEvent[] = [];
   const conn = new Connection(deps, pairing, (e) => {
     if (e.kind === "error") errors.push(`${e.code} ${e.message ?? ""}`);
+    evs.push(e);
   });
   await conn.start();
   await until(() => conn.phase === "open", 40_000, "an open session");
@@ -87,7 +94,65 @@ try {
   if (replica.live !== null) die(`live: still held after the committed reply: ${JSON.stringify(replica.live)}`);
   say(`live ${seen.length} cleared`);
   say(`prompted ${replica.entries.slice(before).map((e) => e.event.type).join(",")}`);
+
+  if (process.env.PIC_PHONE_IMAGE) {
+    if (!conn.features.has("images")) die("images: pic did not say it takes them");
+    const data = readFileSync(process.env.PIC_PHONE_IMAGE).toString("base64");
+    const from = replica.entries.length;
+    const icmd = conn.say(info.session, "what is in this", [{ type: "image", data, mimeType: "image/png" }]);
+    await until(() => icmd.response !== undefined || icmd.error, 60_000, "the image prompt's answer");
+    if (icmd.error) die(`image prompt refused: ${JSON.stringify(icmd.error)}`);
+    type Part = { type?: string; index?: number; bytes?: number; data?: string };
+    const msg = await until(
+      () => replica.entries.slice(from).find((e) => e.event.type === "message_end" && (e.event as { message?: { role?: string } }).message?.role === "user"),
+      40_000,
+      "the image message",
+    );
+    const part = ((msg.event as { message: { content: Part[] } }).message.content ?? []).find((c) => c.type === "image");
+    if (!part || part.data !== undefined || typeof part.index !== "number") die(`image: the event's part: ${JSON.stringify(part)}`);
+    await until(() => replica.entries.length > from && replica.entries.at(-1)?.event.type === "agent_end", 40_000, "the image request's end");
+    const back = await conn.image(info.session, msg.seq, part!.index!, part!.bytes ?? 0);
+    if (!("data" in back) || back.data !== data || back.mimeType !== "image/png") die(`image: back: ${"error" in back ? back.error : back.data.length}`);
+    say(`image ${data.length} back`);
+  }
   if (errors.length) die(`errors: ${errors.join("; ")}`);
+
+  const find = <K extends ClientEvent["kind"]>(from: number, kind: K) =>
+    evs.slice(from).find((e): e is Extract<ClientEvent, { kind: K }> => e.kind === kind);
+  for (const via of ["link", "code"] as const) {
+    const from = evs.length;
+    conn.askOffer();
+    const offer = await until(() => find(from, "pair_offer"), 20_000, "pair_offer");
+    let link = offer.url;
+    if (via === "code") {
+      const code = makeCode();
+      const sealed = await sealOffer(code, offerOf(link)!);
+      const rd = { fetch: deps.fetch, origin };
+      if (!(await storeBox(rd, pairing.mailbox, pairing.channelToken, sealed.id, sealed.box, offer.expires - Date.now() / 1000))) die("code: the relay did not take the box");
+      const got = await offerFromCode(rd, formatCode(code).toLowerCase());
+      if (!("offer" in got)) die(`code: ${got.error}`);
+      link = linkOf(origin, got.offer);
+    }
+    let shown = "";
+    const store2 = new MemoryStore();
+    const deps2 = { ...deps, store: store2, push: { current: async () => null } };
+    const paired2 = pair(deps2, link, `Added by ${via}`, (s) => {
+      if (s.step === "code") shown = s.code;
+    });
+    const req = await until(() => find(from, "pair_request"), 30_000, "pair_request");
+    await until(() => shown, 10_000, "the new device's code");
+    if (req.code !== shown || req.name !== `Added by ${via}`) die(`${via}: the approving phone shows ${req.name} ${req.code}, the new device ${shown}`);
+    conn.approve(req.code);
+    const p2 = await paired2;
+    const end = await until(() => find(from, "pair_end"), 20_000, "pair_end");
+    if (end.result !== "paired" || !end.device) die(`${via}: pair_end ${JSON.stringify(end)}`);
+    const c2 = new Connection(deps2, p2, () => {});
+    await c2.start();
+    await until(() => c2.phase === "open", 40_000, `${via}: the new device's session`);
+    conn.unpairDevice(end.device);
+    await until(() => c2.phase === "unpaired", 20_000, `${via}: the new device told it is unpaired`);
+    say(`added ${via}`);
+  }
 
   await until(() => existsSync(`${dir}/unpair`), 60_000, "the go-ahead to unpair");
   await conn.forget();

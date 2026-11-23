@@ -626,6 +626,81 @@ void pic_unlease(pic_store *s, const char *session) {
     *l = s->leases[--s->nleases];
 }
 
+/* The first line of TEXT that is not blank, its runs of white space made one space and its control
+ * characters removed, cut to MAX characters with an ellipsis; malloc'd ("" when none). */
+char *pic_one_line(const char *text, size_t max) {
+    size_t n = text ? strlen(text) : 0;
+    char *out = malloc(n + 4);
+    if (!out) {
+        return NULL;
+    }
+    for (size_t at = 0; at <= n;) {
+        size_t end = at, len = 0, chars = 0;
+        int space = 0, cut = 0;
+        while (end < n && text[end] != '\n') {
+            end++;
+        }
+        for (size_t i = at; i < end;) {
+            unsigned char c = (unsigned char)text[i];
+            size_t w = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+            if (i + w > end) {
+                w = end - i;
+            }
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f') {
+                space = len > 0;
+                i++;
+                continue;
+            }
+            if (c < 0x20 || c == 0x7f || (c == 0xC2 && w == 2 && (unsigned char)text[i + 1] < 0xA0) ||
+                (c & 0xC0) == 0x80) { /* C0, DEL, C1, a stray byte */
+                i += w;
+                continue;
+            }
+            if (chars + (size_t)space + 1 > max) {
+                cut = 1;
+                break;
+            }
+            if (space) {
+                out[len++] = ' ';
+                chars++;
+                space = 0;
+            }
+            memcpy(out + len, text + i, w);
+            len += w;
+            chars++;
+            i += w;
+        }
+        if (len) {
+            if (cut) {
+                memcpy(out + len, "\xe2\x80\xa6", 3);
+                len += 3;
+            }
+            out[len] = '\0';
+            return out;
+        }
+        at = end + 1;
+    }
+    out[0] = '\0';
+    return out;
+}
+
+/* pic_line(TEXT, MAX): pic_one_line in SQL; NULL for NULL. */
+static void line_fn(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    const char *text = (const char *)sqlite3_value_text(argv[0]);
+    sqlite3_int64 max = sqlite3_value_int64(argv[1]);
+    char *line;
+    (void)argc;
+    if (!text) {
+        sqlite3_result_null(ctx);
+        return;
+    }
+    if (!(line = pic_one_line(text, max > 0 ? (size_t)max : 1))) {
+        sqlite3_result_error_nomem(ctx);
+        return;
+    }
+    sqlite3_result_text(ctx, line, -1, free);
+}
+
 /* pic_leased(session_id): this store holds its lease. */
 static void leased_fn(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     const char *id = (const char *)sqlite3_value_text(argv[0]);
@@ -1119,7 +1194,8 @@ int pic_open(pic_store *s, const char *db_path) {
     }
     if (sqlite3_create_function(s->db, "pic_sha3", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, sha3_fn, NULL, NULL) !=
             SQLITE_OK ||
-        sqlite3_create_function(s->db, "pic_leased", 1, SQLITE_UTF8, s, leased_fn, NULL, NULL) != SQLITE_OK) {
+        sqlite3_create_function(s->db, "pic_leased", 1, SQLITE_UTF8, s, leased_fn, NULL, NULL) != SQLITE_OK ||
+        sqlite3_create_function(s->db, "pic_line", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, line_fn, NULL, NULL) != SQLITE_OK) {
         return st_fail(s, "cannot register pic_sha3: %s", sqlite3_errmsg(s->db));
     }
     if (pic_transform_register(s->db) != 0) {
@@ -1258,6 +1334,10 @@ int pic_open_narrow(pic_store *s, const char *db_path) {
     }
     if (!schema_current(s)) {
         return st_fail(s, "the journal is not at schema " PIC_SCHEMA_VERSION "; run pic in it once to bring it up to date");
+    }
+    /* A list of conversations shows their titles (PIC_TITLE_SQL). */
+    if (sqlite3_create_function(s->db, "pic_line", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, line_fn, NULL, NULL) != SQLITE_OK) {
+        return st_fail(s, "cannot register pic_line: %s", sqlite3_errmsg(s->db));
     }
     return 0;
 }

@@ -33,7 +33,7 @@ static char *build_messages(pic_store *s, const anth_state *st, int64_t submissi
             s->db,
             PIC_CONTEXT_CTE "SELECT e.kind, CASE e.kind"
             " WHEN 'user' THEN json_object('role','user','content',"
-            "   coalesce(json(pic_content(e.seq,e.body,'anthropic-user',?5,?9)),e.body))"
+            "   coalesce(json(pic_content(e.seq," PIC_USER_TEXT_SQL("e") ",'anthropic-user',?5,?9))," PIC_USER_TEXT_SQL("e") "))"
             " WHEN 'compaction' THEN json_object('role','user','content',json_array(json_object('type','text','text',"
             PIC_SUMMARY_SQL("e.body") ")))"
             " WHEN 'branch_summary' THEN json_object('role','user','content',json_array(json_object('type','text','text',"

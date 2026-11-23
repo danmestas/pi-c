@@ -51,4 +51,5 @@ Settings live in `~/.pic/pic.sqlite`. Read and change them with `pic settings [K
 | `grapevine.wake` | true, false | false | a `send_message` to a conversation with nothing running starts a `pic run` there; off, it waits for a request ([peers](../manual/peers.md)) |
 | `grapevine.maxHops` | number | 8 | a message that has passed through more conversations than this is refused |
 | `grapevine.maxWakes` | number | 3 | requests messages may start in a conversation since a person last prompted there; more are refused |
+| `remote.phonePairing` | on, off | on | whether a paired phone may add a device (Add a device, approved on that phone); off: pairing at the computer only |
 | `remote.notify` | all, remote, off | all | which finished requests notify paired phones: every one, only those a phone started or steered, or none |

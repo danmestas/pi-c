@@ -7,7 +7,8 @@
 # (pic-relay src/protocol, test/pic/remote-interop-phone.ts) as the phone: pair, list, follow,
 # subscribe to a loopback push service, prompt a slow scripted model (the page sees the reply's live
 # text grow and the committed reply clear it; the push for the request opens and says its first
-# line), unpair. Skips (exit 0) without node, the relay checkout or its
+# line), add a device by link and by typed code and unpair it, send an image over 1 MiB and get it
+# back by its reference, unpair. Skips (exit 0) without node, the relay checkout or its
 # wrangler, and with --no-faults. Usage: test/pic/remote-interop.sh [--no-faults]
 # Env: PIC, PHONE, SERVER (required), SQLITE3, PIC_RELAY_DIR (default $HOME/pic-relay), PIC_NODE,
 # PIC_INTEROP_DEADLINE (seconds the whole run may take, default 420).
@@ -201,7 +202,7 @@ mkdir "$T/log1" "$T/ws"
     ev message_delta '{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":12}}'
     ev message_stop '{"type":"message_stop"}'
 } > "$T/slow.sse"
-"$SERVER" "$T/port.srv" "$T/log1" "$DEADLINE" "sse:$S/text.sse" "slow:$T/slow.sse:40" "sse:$S/text.sse" &
+"$SERVER" "$T/port.srv" "$T/log1" "$DEADLINE" "sse:$S/text.sse" "slow:$T/slow.sse:40" "sse:$S/text.sse" "sse:$S/text.sse" &
 bg $!
 i=0
 while [ ! -s "$T/port.srv" ]; do
@@ -255,7 +256,11 @@ bg $!
 exists "$T/pport"
 "$PHONE" "$T/pk" pushkeys "http://127.0.0.1:$(cat "$T/pport")/push/page" > "$DRV/sub.json"
 offer
-PIC_PHONE_PUSH="$DRV/sub.json" node "$DRV/phone.mjs" "$BASE" "$URL" "Page Phone, Safari" "$DRV" > "$T/page.out" 2> "$T/page.err" &
+# An image over the 1 MiB a lane holds: a PNG's header, then filler, which pic takes as a PNG.
+B64=$(command -v base64)
+PNG_B64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='
+{ { printf '%s' "$PNG_B64" | "$B64" -d 2> /dev/null || printf '%s' "$PNG_B64" | "$B64" -D; }; head -c 1100000 /dev/zero | tr '\0' x; } > "$DRV/big.png"
+PIC_PHONE_PUSH="$DRV/sub.json" PIC_PHONE_IMAGE="$DRV/big.png" node "$DRV/phone.mjs" "$BASE" "$URL" "Page Phone, Safari" "$DRV" > "$T/page.out" 2> "$T/page.err" &
 PG=$!
 bg $PG
 exists "$DRV/code"
@@ -274,6 +279,10 @@ printf 'PASS: the page module pairs with pic: matching codes, a yes, two device 
 serve
 await "$T/page.out" 'followed' 900
 await "$T/page.out" 'prompted' 900
+await "$T/page.out" 'added code' 900
+grep -qx 'added link' "$T/page.out" || fail "page phone: no device added by link: $(cat "$T/page.out")"
+await "$T/remote.out" 'Page Phone, Safari paired Added by code'
+await "$T/page.out" 'back' 1800
 touch "$DRV/unpair"
 gone $PG
 [ "$rc" = 0 ] || fail "page phone: exit $rc"
@@ -282,9 +291,14 @@ await "$T/plog/1.req" 'Content-Length'
 "$PHONE" "$T/pk" pushread "$T/plog/1.req" > "$T/push.json" || fail "page push: does not open"
 [ "$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/push.json'), '\$.v') || '|' || json_extract(readfile('$T/push.json'), '\$.body')")" = '1|Streaming one two three four five done.' ] ||
     fail "page push: plaintext: $(cat "$T/push.json")"
-[ "$(ls "$T/plog" | grep -c '\.req$')" = 1 ] || fail "page push: $(ls "$T/plog")"
+await "$T/plog/2.req" 'Content-Length' # the image's request ends too: one push each
+[ "$(ls "$T/plog" | grep -c '\.req$')" = 2 ] || fail "page push: $(ls "$T/plog")"
 printf 'PASS: the page module saw the reply'"'"'s live text grow and the committed reply clear it; one push opened with the reply'"'"'s first line\n'
 printf 'PASS: the page module: opened a session, listed, followed (sync) and prompted the scripted model\n'
+printf 'PASS: the page module adds a device by link and by typed code: pic asks it, the digits match, its approval pairs, it unpairs it\n'
+[ "$("$SQLITE3" "$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT journal FROM picu_workspace")" "SELECT i.sz FROM pic_attachment a JOIN pic_image i ON i.hash = a.image JOIN pic_entry e ON e.seq = a.entry_seq WHERE e.body = 'what is in this'")" = "$(wc -c < "$DRV/big.png" | tr -d ' ')" ] ||
+    fail "page image: not kept whole: $(cat "$T/page.out")"
+printf 'PASS: the page module sends an image over 1 MiB through the Worker, pic keeps it, and it comes back by its reference\n'
 i=0
 until [ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ]; do
     i=$((i + 1))

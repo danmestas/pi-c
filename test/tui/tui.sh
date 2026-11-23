@@ -76,6 +76,8 @@ expect continuing
 expect wait for me
 send /resume\r
 expect Resume a conversation
+expect   1  wait for me
+expect   2  main
 send \e[B
 wait 200
 send \r
@@ -606,7 +608,7 @@ printf 'PASS: Up recalls the earlier messages of a continued conversation\n'
 mkdir "$T/log3" "$T/ws3" "$T/ws3/.pic" "$T/home/.pic/skills" "$T/home/.pic/skills/tui2demo"
 printf 'Be kind.\n' > "$T/ws3/AGENTS.md"
 printf -- '---\nname: tui2demo\ndescription: A demo skill\n---\nDo the demo.\n' > "$T/home/.pic/skills/tui2demo/SKILL.md"
-"$SERVER" "$T/port3" "$T/log3" 240 "sse:$V/markdown.sse" "sse:$V/done.sse" "sse:$V/done.sse" "hang:$V/done.sse:461" \
+"$SERVER" "$T/port3" "$T/log3" 240 "sse:$V/markdown.sse" "sse:$V/done.sse" "sse:$V/done.sse" "sse:$V/done.sse" "hang:$V/done.sse:461" \
     "sse:$V/markdown.sse" &
 spid3=$!
 trap 'kill "$spid2" "$spid3" 2>/dev/null || :; cleanup' EXIT HUP INT TERM
@@ -659,7 +661,8 @@ printf 'PASS: the header lists keys and loaded resources, the title names the di
 
 # "!!cmd" runs in the workspace and stays out of the context; "!cmd" goes to
 # the model in front of the next message; a failing command shows its exit
-# code; Esc cancels a running one; none run while a reply does. Alt+Up
+# code; Esc cancels a running one; one typed while a reply runs waits for it
+# and then runs, with no pause after the reply. Alt+Up
 # restores queued messages without stopping the reply.
 printf 'in-workspace\n' > "$T/ws3/marker.txt"
 drive3 bang tui -c <<'EOF2'
@@ -670,31 +673,32 @@ expect in-workspace
 wait 400
 send ok\r
 expect All done.
-wait 400
 send !printf ctx-out\r
 expect ctx-out
 wait 400
 send next\r
 expect All done.
-wait 400
 send !exit 3\r
 expect (exit 3)
-wait 400
-send !sleep 30\r
+send burst\r
+send !echo burst-ran\r
+expect $ echo burst-ran
+expect burst-ran
+send !sleep 31\r
+expect $ sleep 31
 expect Running... (esc to cancel)
 send \e
 expect (cancelled)
-wait 400
 send hold on\r
-expect All done.
+waitfile $T/log3/5.req
 send !echo nope\r
-expect a reply is running
+expect Follow-up: !echo nope
 send \x15
 send queued one\r
 expect Steering: queued one
 expect alt+up to edit all queued messages
 send \e[1;3A
-expect Restored 1 queued message to editor
+expect Restored 2 queued messages to editor
 expect > queued one
 wait 200
 send \e
@@ -1730,7 +1734,6 @@ expect Working
 waitfile $T/log9/5.req
 send \e
 expect Operation aborted
-wait 400
 send !echo from-bang\r
 expect from-bang
 wait 400
@@ -2089,7 +2092,7 @@ send /rc ssh\r
 expect Remote control over ssh
 expect @testmac.local
 expect then run: cd
-expect attach -i -c --format text
+expect --format text
 expect Remote Login is off. Turn on Remote Login: System Settings → General → Sharing
 expect install Tailscale to reach it from anywhere
 send c
@@ -2111,3 +2114,33 @@ EOF2
     grep -aq "$(printf '\033]52;c;')" "$T/remote.tx" || fail "remote: c copied nothing"
     printf 'PASS: /remote-control ssh and /rc ssh show the ssh address, the command and the checks; c copies, Esc closes\n'
 fi
+
+# A request from elsewhere (a phone's, another terminal's) on the conversation open here: its tool
+# block is drawn before the reply that follows it, and a stop of one says it was aborted.
+mkdir -p "$T/wsx"
+px() { "$PIC" --db "$T/jx" --workspace "$T/wsx" "$@"; }
+printf 'text first reply\n' > "$T/x1"
+printf 'tool bash echo hi-there\ntext done-elsewhere\n' > "$T/x2"
+printf 'tool bash sleep 30\ntext never\n' > "$T/x3"
+px submit x1 'start' > /dev/null && px run --script "$T/x1" > /dev/null || fail "elsewhere: setup"
+mkfifo "$T/x.in"
+"$DRIVE" "$T/x.tx" 80 24 "$PIC" --tui-mode regular --db "$T/jx" --workspace "$T/wsx" --model fake/m tui -c < "$T/x.in" > "$T/x.drv" 2>&1 &
+xp=$!
+exec 4> "$T/x.in"
+printf '%s\n' 'expect first reply' 'wait 1500' >&4
+sleep 2
+px submit x2 'from afar' --session latest > /dev/null && px run --script "$T/x2" > /dev/null || fail "elsewhere: run"
+printf '%s\n' 'expect done-elsewhere' 'wait 800' 'send \x0f' 'wait 500' 'send \x0f' 'wait 500' >&4
+sleep 2
+px submit x3 'hold on' --session latest > /dev/null
+px run --script "$T/x3" > /dev/null 2>&1 &
+x3p=$!
+printf '%s\n' 'expect sleep 30' 'wait 500' 'send \e' 'expect Operation aborted' 'wait 300' 'send \x04\x04' >&4
+exec 4>&-
+wait "$xp" || fail "elsewhere: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/x.tx" | grep -v '^\s*$' | tail -12)"
+wait "$x3p" || :
+# Ctrl+O draws the whole transcript again, as committed: the last such drawing shows the order.
+perl -0777 -ne 'my $t = $_; $t =~ s/\e\[[0-9;?]*[A-Za-z]//g; $t = substr($t, rindex($t, "first reply"));
+    my $b = index($t, "echo hi-there"); my $r = index($t, "done-elsewhere"); exit(!($b >= 0 && $r > $b))' "$T/x.tx" ||
+    fail "elsewhere: the tool block was drawn after the reply"
+printf 'PASS: a request from elsewhere is drawn in order, its tool block before its reply, and Esc stops it\n'
