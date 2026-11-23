@@ -238,8 +238,8 @@ the phone are not built yet, and that notification comes with them.
 `pic remote unpair ID` takes the first four or more hex characters of the id from `pic remote
 devices`. It needs no passphrase, and a running `pic remote` drops that phone within a second. In
 `/rc`, press `1` to `8` for the phone, then `y`. `pic remote reset` (in `/rc`, `R` then `y`)
-stops a running `pic remote`, unpairs every phone and deletes pic's remote keys and the mailbox at
-the relay.
+unpairs every phone (a running `pic remote` tells each connected one, as unpair does), stops
+`pic remote` and deletes pic's remote keys and the mailbox at the relay.
 
 ### What the relay can and cannot see
 
