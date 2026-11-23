@@ -213,6 +213,11 @@ typedef struct {
     size_t *mp_order, mp_n;
     int nmodels, mp_open, mp_sel;
     int mp_all; /* the list holds models with no key too (the picker's) */
+    /* /model's "Add an endpoint": the form's step (EP_*), the field being typed, what was typed
+     * before it, and the key while the store opens */
+    int ep;
+    char ep_field[1024], ep_name[40], ep_url[256], ep_key[1024], ep_err[256];
+    size_t ep_len;
     int told_remember; /* the line saying new conversations start on the model has been shown */
     int kp_model; /* m at the swap prompt: the model chosen next takes the refused message */
     char *last_msg; /* the last message sent, for a refused one to go to another model */
@@ -1044,6 +1049,8 @@ static void mouse_take_back(app *a);
  * user's computer (whose platform pic cannot see from here). */
 #define MOUSE_RELEASED_LINK "Cmd- or Ctrl-click the link again to open it on this computer (copied)"
 
+static void ep_lines(app *a, tui_lines *tail);
+
 static void draw(app *a) {
     static const char *const frames[] = {"\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9", "\xe2\xa0\xb8", "\xe2\xa0\xbc",
                                          "\xe2\xa0\xb4", "\xe2\xa0\xa6", "\xe2\xa0\xa7", "\xe2\xa0\x87", "\xe2\xa0\x8f"};
@@ -1055,6 +1062,8 @@ static void draw(app *a) {
     /* Below the reply: status, queue, editor and its menu (or a picker), footer. */
     if (a->lg) {
         login_lines(a, &tail);
+    } else if (a->ep) {
+        ep_lines(a, &tail);
     } else if (a->mp_open) {
         picker_lines(a, &tail);
     } else if (a->ov) {
@@ -1632,7 +1641,7 @@ static void reset_screen(app *a);
  * unlocked it: the passphrase is asked in place (the request child has no
  * terminal, and gets the key by pic_cred_handoff), and the request, held
  * meanwhile, starts once the store opens. 1 when it is held. */
-enum { AFTER_SEND, AFTER_RESUME, AFTER_COMPACT, AFTER_RC }; /* what waits for the store: a message, /resume's request, /compact, /rc */
+enum { AFTER_SEND, AFTER_RESUME, AFTER_COMPACT, AFTER_RC, AFTER_ENDPOINT }; /* what waits for the store: a message, /resume's request, /compact, /rc, a new endpoint's key */
 static void login_hold(app *a, const char *provider, int after, const char *msg, const tui_attachment *images,
                        size_t nimages);
 
@@ -3112,7 +3121,7 @@ static void load_models_in(app *a, int ranked, int all) {
         id = jget(a, line, "$.id");
         if (m && name && provider && id) {
             char search[1024], info[160] = "", in[16], outp[16];
-            char *key = jget(a, line, "$.key"), *avail = jget(a, line, "$.available");
+            char *key = jget(a, line, "$.key"), *avail = jget(a, line, "$.available"), *ep = jget(a, line, "$.endpoint");
             char *cin = jget(a, line, "$.cost.input"), *cout = jget(a, line, "$.cost.output");
             double ci = cin ? strtod(cin, NULL) : 0, co = cout ? strtod(cout, NULL) : 0;
             const char *mark = key_mark(key);
@@ -3123,7 +3132,10 @@ static void load_models_in(app *a, int ranked, int all) {
                 k += (size_t)snprintf(info, sizeof info, "%s/%s", in, outp);
             }
             if (mark && k < sizeof info) {
-                (void)snprintf(info + k, sizeof info - k, "%s%s", k ? " \xc2\xb7 " : "", mark);
+                k += (size_t)snprintf(info + k, sizeof info - k, "%s%s", k ? " \xc2\xb7 " : "", mark);
+            }
+            if (ep && k < sizeof info) { /* a saved endpoint's list: not checked to answer */
+                (void)snprintf(info + k, sizeof info - k, "%sfrom %s", k ? " \xc2\xb7 " : "", ep);
             }
             (void)snprintf(search, sizeof search, "%s %s %s %s", id, provider, m, name);
             a->mp_models[a->nmodels] = m;
@@ -3136,6 +3148,7 @@ static void load_models_in(app *a, int ranked, int all) {
             m = name = NULL;
             free(key);
             free(avail);
+            free(ep);
             free(cin);
             free(cout);
         }
@@ -3293,8 +3306,64 @@ static int refresh_catalog(app *a) {
     return a->refreshing;
 }
 
+/* The picker's own rows after the models: add an endpoint, and refresh the saved ones' lists
+ * when there are any. Their ids start with \x01, which no model's does. */
+static void picker_extra(app *a, const char *id, const char *label) {
+    size_t n = (size_t)a->nmodels + 1;
+    char **m1 = realloc(a->mp_models, n * sizeof *m1), **m2, **m3, **m4;
+    int *av;
+    long *w;
+    size_t *o;
+    if (m1) {
+        a->mp_models = m1;
+    }
+    if ((m2 = realloc(a->mp_names, n * sizeof *m2))) {
+        a->mp_names = m2;
+    }
+    if ((m3 = realloc(a->mp_search, n * sizeof *m3))) {
+        a->mp_search = m3;
+    }
+    if ((m4 = realloc(a->mp_info, n * sizeof *m4))) {
+        a->mp_info = m4;
+    }
+    if ((av = realloc(a->mp_avail, n * sizeof *av))) {
+        a->mp_avail = av;
+    }
+    if ((w = realloc(a->mp_window, n * sizeof *w))) {
+        a->mp_window = w;
+    }
+    if ((o = realloc(a->mp_order, (n + 1) * sizeof *o))) {
+        a->mp_order = o;
+    }
+    if (!m1 || !m2 || !m3 || !m4 || !av || !w || !o) {
+        return;
+    }
+    a->mp_models[a->nmodels] = strdup(id);
+    a->mp_names[a->nmodels] = strdup(label);
+    a->mp_search[a->nmodels] = strdup(label);
+    a->mp_info[a->nmodels] = strdup("");
+    a->mp_avail[a->nmodels] = 1;
+    a->mp_window[a->nmodels] = 0;
+    if (a->mp_models[a->nmodels] && a->mp_names[a->nmodels] && a->mp_search[a->nmodels] && a->mp_info[a->nmodels]) {
+        a->nmodels++;
+    }
+}
+
+static void picker_extras(app *a) {
+    char *data = cl_ask("get_endpoints", "", NULL, 0);
+    picker_extra(a, "\x01" "add", "+ Add an endpoint\xe2\x80\xa6 (a server's URL; its models join this list)");
+    if (data && strstr(data, "\"name\":")) {
+        picker_extra(a, "\x01" "refresh", "\xe2\x86\xbb Refresh endpoint models (fetch each saved endpoint's list again)");
+    }
+    free(data);
+}
+
+static void ep_begin(app *a);
+static void ep_refresh(app *a);
+
 static void open_models(app *a, const char *filter) {
     load_models_in(a, 1, 1);
+    picker_extras(a);
     (void)snprintf(a->mp_filter, sizeof a->mp_filter, "%s", filter ? filter : "");
     filter_models(a);
     a->mp_open = 1;
@@ -3323,6 +3392,7 @@ static void pump_refresh(app *a) {
     if (a->mp_open) {
         char *selected = a->mp_n ? strdup(a->mp_models[a->mp_order[a->mp_sel]]) : NULL;
         load_models_in(a, 1, 1);
+        picker_extras(a);
         filter_models(a);
         for (size_t i = 0; selected && i < a->mp_n; i++) {
             if (strcmp(a->mp_models[a->mp_order[i]], selected) == 0) {
@@ -3345,6 +3415,11 @@ static void picker_lines(app *a, tui_lines *tail) {
         const char *m = a->mp_models[i], *slash = strchr(m, '/');
         char provider[64];
         int sel = first + r == a->mp_sel;
+        if (m[0] == '\x01') {
+            (void)snprintf(line, sizeof line, "%s   %s", sel ? "\xe2\x86\x92" : " ", a->mp_names[i]);
+            add_fit(tail, sel ? CYAN : DIM, line, a->cols);
+            continue;
+        }
         (void)snprintf(provider, sizeof provider, "%.*s", slash ? (int)(slash - m) : 0, m);
         (void)snprintf(line, sizeof line, "%s %s %s%s%s%s [%s]%s%s%s", sel ? "\xe2\x86\x92" : " ",
                        strcmp(m, a->model) == 0 ? "\xe2\x9c\x93" : " ", slash ? slash + 1 : m,
@@ -3363,7 +3438,7 @@ static void picker_lines(app *a, tui_lines *tail) {
         add_fit(tail, DIM, line, a->cols);
     }
     add_fit(tail, DIM,
-            "Prices: $ per million tokens in/out. Models with no key show once you type (pic models --all lists them).",
+            "Prices: $ per million tokens in/out. Models with no key show once you type; type endpoint to add a server's.",
             a->cols);
 }
 
@@ -3384,6 +3459,15 @@ static void picker_key(app *a, const tui_key *k) {
         break;
     case TUI_KEY_ENTER:
     case TUI_KEY_CTRL_S:
+        if (a->mp_n && a->mp_models[a->mp_order[a->mp_sel]][0] == '\x01') {
+            if (strcmp(a->mp_models[a->mp_order[a->mp_sel]] + 1, "add") == 0) {
+                a->mp_open = 0;
+                ep_begin(a);
+            } else {
+                ep_refresh(a);
+            }
+            break;
+        }
         if (a->mp_n) {
             use_model(a, (int)a->mp_order[a->mp_sel], k->kind == TUI_KEY_CTRL_S);
         }
@@ -3410,6 +3494,230 @@ static void picker_key(app *a, const tui_key *k) {
         break;
     default:
         break;
+    }
+}
+
+/* ---- /model's "Add an endpoint": a name, a URL and an optional key ---------------
+ * Asked as add_endpoint (endpoints.h), which saves it and fetches its list; a key goes to the
+ * credential store under the endpoint's name, so a locked store is opened first, through the
+ * login panel's passphrase field. Nothing here changes the model in use or the default. */
+
+enum { EP_NONE, EP_NAME, EP_URL, EP_KEY };
+
+static void ep_clear(app *a) {
+    pic_cred_wipe(a->ep_field, sizeof a->ep_field);
+    a->ep_len = 0;
+}
+
+static void ep_end(app *a) {
+    ep_clear(a);
+    pic_cred_wipe(a->ep_key, sizeof a->ep_key);
+    a->ep = EP_NONE;
+    a->ep_err[0] = '\0';
+}
+
+static void ep_begin(app *a) {
+    ep_end(a);
+    a->ep_name[0] = a->ep_url[0] = '\0';
+    a->ep = EP_NAME;
+}
+
+/* Asks add_endpoint with what the form holds, then says what came of it. */
+static void ep_save(app *a) {
+    char err[512] = "", *n = cl_member("name", a->ep_name), *u = cl_member("url", a->ep_url),
+         *k = a->ep_key[0] ? cl_member("key", a->ep_key) : NULL, *data, *fetch_err, *count;
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *members;
+    sqlite3_str_appendf(t, "%s,%s%s%s", n ? n : "", u ? u : "", k ? "," : "", k ? k : "");
+    members = sqlite3_str_finish(t);
+    data = cl_ask("add_endpoint", members ? members : "", err, sizeof err);
+    if (members) {
+        pic_cred_wipe(members, strlen(members));
+    }
+    sqlite3_free(members);
+    if (k) {
+        pic_cred_wipe(k, strlen(k));
+    }
+    free(k);
+    free(n);
+    free(u);
+    pic_cred_wipe(a->ep_key, sizeof a->ep_key);
+    a->ep = EP_NONE;
+    draw(a);
+    if (!data) {
+        notice(a, RED, "pic: %s", err);
+        return;
+    }
+    fetch_err = cl_get(data, "$.error");
+    count = cl_get(data, "$.count");
+    if (fetch_err) {
+        notice(a, YELLOW, "Saved the endpoint %s, but its models could not be fetched: %s. Refresh endpoint models in /model tries again.",
+               a->ep_name, fetch_err);
+    } else {
+        notice(a, DIM, "Saved the endpoint %s: %s model%s, in /model as %s/MODEL. pic has not checked that each one answers.",
+               a->ep_name, count ? count : "0", count && strcmp(count, "1") == 0 ? "" : "s", a->ep_name);
+    }
+    free(fetch_err);
+    free(count);
+    free(data);
+}
+
+/* The key step's Enter: an empty field is no key; a key needs the store open first. */
+static void ep_key_done(app *a) {
+    char err[256] = "";
+    int st, q;
+    if (!a->ep_key[0]) {
+        ep_save(a);
+        return;
+    }
+    st = pic_cred_state();
+    q = st == PIC_CRED_OPEN ? 0 : pic_cred_quiet(err, sizeof err);
+    if (q < 0) {
+        ep_end(a);
+        draw(a);
+        notice(a, RED, "pic: %s", err);
+        return;
+    }
+    if (q == 0) {
+        ep_save(a);
+        return;
+    }
+    a->ep = EP_NONE; /* the key waits in ep_key while the passphrase is typed */
+    login_hold(a, a->ep_name, AFTER_ENDPOINT, "", NULL, 0);
+    a->lg = st == PIC_CRED_NEW ? LG_PASS_NEW : LG_PASS;
+}
+
+static void ep_submit(app *a) {
+    char err[256] = "";
+    a->ep_field[a->ep_len] = '\0';
+    a->ep_err[0] = '\0';
+    if (a->ep == EP_NAME) {
+        if (!a->ep_len || a->ep_len >= sizeof a->ep_name) {
+            (void)snprintf(a->ep_err, sizeof a->ep_err, "a short name, such as proxy: its models are NAME/MODEL");
+            return;
+        }
+        memcpy(a->ep_name, a->ep_field, a->ep_len + 1);
+        ep_clear(a);
+        a->ep = EP_URL;
+    } else if (a->ep == EP_URL) {
+        if (!a->ep_len || a->ep_len >= sizeof a->ep_url) {
+            (void)snprintf(a->ep_err, sizeof a->ep_err, "the server's base URL, such as http://127.0.0.1:8317/v1");
+            return;
+        }
+        memcpy(a->ep_url, a->ep_field, a->ep_len + 1);
+        ep_clear(a);
+        a->ep = EP_KEY;
+    } else if (a->ep == EP_KEY) {
+        if (a->ep_len && pic_cred_check("the key", a->ep_field, err, sizeof err) != 0) {
+            (void)snprintf(a->ep_err, sizeof a->ep_err, "%s", err);
+            return;
+        }
+        memcpy(a->ep_key, a->ep_field, a->ep_len + 1);
+        ep_clear(a);
+        ep_key_done(a);
+    }
+}
+
+static void ep_type(app *a, const char *text, size_t n) {
+    for (size_t i = 0; i < n && a->ep_len + 1 < sizeof a->ep_field; i++) {
+        if ((unsigned char)text[i] >= ' ' && text[i] != 0x7f) {
+            a->ep_field[a->ep_len++] = text[i];
+        }
+    }
+}
+
+static void ep_key_in(app *a, const tui_key *k) {
+    switch (k->kind) {
+    case TUI_KEY_ESC:
+    case TUI_KEY_CTRL_C:
+        ep_end(a);
+        draw(a);
+        notice(a, DIM, "No endpoint added.");
+        break;
+    case TUI_KEY_ENTER:
+        ep_submit(a);
+        break;
+    case TUI_KEY_BACKSPACE:
+        while (a->ep_len > 0 && ((unsigned char)a->ep_field[a->ep_len - 1] & 0xC0) == 0x80) {
+            a->ep_len--;
+        }
+        if (a->ep_len > 0) {
+            a->ep_len--;
+        }
+        break;
+    case TUI_KEY_CHAR:
+        ep_type(a, k->text, strlen(k->text));
+        break;
+    case TUI_KEY_PASTE:
+        if (k->paste) {
+            ep_type(a, k->paste, k->paste_len);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void ep_lines(app *a, tui_lines *tail) {
+    char line[1400];
+    add_fit(tail, BOLD, "Add an endpoint  (an OpenAI-compatible server; its models join /model)", a->cols);
+    if (a->ep > EP_NAME) {
+        (void)snprintf(line, sizeof line, "Name: %s", a->ep_name);
+        add_fit(tail, DIM, line, a->cols);
+    }
+    if (a->ep > EP_URL) {
+        (void)snprintf(line, sizeof line, "URL: %s", a->ep_url);
+        add_fit(tail, DIM, line, a->cols);
+    }
+    if (a->ep == EP_KEY) {
+        char dots[3 * 48 + 1] = "";
+        size_t shown = 0;
+        for (size_t i = 0; i < a->ep_len && shown < 48; i++) {
+            if (((unsigned char)a->ep_field[i] & 0xC0) != 0x80) {
+                memcpy(dots + 3 * shown++, "\xe2\x80\xa2", 3);
+            }
+        }
+        dots[3 * shown] = '\0';
+        (void)snprintf(line, sizeof line, "API key (Enter for none): %s", dots);
+    } else {
+        (void)snprintf(line, sizeof line, "%s %.*s", a->ep == EP_NAME ? "Name (its models are NAME/MODEL):" : "URL:",
+                       (int)a->ep_len, a->ep_field);
+    }
+    add_fit(tail, "", line, a->cols);
+    if (a->ep_err[0]) {
+        add_fit(tail, RED, a->ep_err, a->cols);
+    }
+    add_fit(tail, DIM,
+            a->ep == EP_NAME  ? "enter: next \xc2\xb7 esc: cancel \xc2\xb7 a-z, 0-9, - _ . ; not a provider pic has"
+            : a->ep == EP_URL ? "enter: next \xc2\xb7 esc: cancel \xc2\xb7 the base, such as http://127.0.0.1:8317/v1; pic fetches URL/models"
+                              : "enter: save and fetch its models \xc2\xb7 esc: cancel \xc2\xb7 the key is sealed in ~/.pic/pic.sqlite",
+            a->cols);
+}
+
+/* "Refresh endpoint models": each saved endpoint's list fetched again, the picker reloaded. */
+static void ep_refresh(app *a) {
+    char err[512] = "", *data = cl_ask("refresh_endpoints", "", err, sizeof err);
+    char *rows = data ? cl_sql("SELECT group_concat(json_extract(value, '$.name') || ': ' ||"
+                               " coalesce('the list it had is kept: ' || json_extract(value, '$.error'),"
+                               " json_extract(value, '$.count') || ' models'), '; ')"
+                               " FROM json_each(?1, '$.endpoints')",
+                               data, NULL)
+                      : NULL;
+    char *failed = data ? cl_sql("SELECT 1 FROM json_each(?1, '$.endpoints') WHERE json_extract(value, '$.error') IS NOT NULL",
+                                 data, NULL)
+                        : NULL;
+    if (!data) {
+        notice(a, RED, "pic: %s", err);
+    } else {
+        notice(a, failed ? YELLOW : DIM, "Endpoints refreshed: %s", rows ? rows : "none saved");
+    }
+    free(rows);
+    free(failed);
+    free(data);
+    if (a->mp_open) {
+        load_models_in(a, 1, 1);
+        picker_extras(a);
+        filter_models(a);
     }
 }
 
@@ -6762,6 +7070,9 @@ static void login_cancel(app *a) {
         return;
     }
     if (a->lg_request) { /* a held message goes back to the editor */
+        if (a->lg_after == AFTER_ENDPOINT) {
+            pic_cred_wipe(a->ep_key, sizeof a->ep_key);
+        }
         if (a->lg_pending && a->lg_after == AFTER_SEND) {
             tui_editor_set(a->ed, a->lg_pending);
         }
@@ -6861,6 +7172,8 @@ static void login_unlocked(app *a) {
             rc_after_unlock(a);
         } else if (after == AFTER_COMPACT) {
             compact_start(a, msg ? msg : "");
+        } else if (after == AFTER_ENDPOINT) {
+            ep_save(a);
         } else if (msg) {
             start_request(a, msg, img, n);
         }
@@ -7076,6 +7389,8 @@ static void login_lines(app *a, tui_lines *tail) {
         add_fit(tail, BOLD, a->lg == LG_KEY ? "Log in with an API key" : "pic's credential store", a->cols);
         if (a->lg_request && a->lg_after == AFTER_RC) {
             add_fit(tail, DIM, "Remote control's keys are sealed in pic's credential store; /rc goes on once it opens.", a->cols);
+        } else if (a->lg_request && a->lg_after == AFTER_ENDPOINT) {
+            add_fit(tail, DIM, "The endpoint's key is sealed in pic's credential store; it is saved once the store opens.", a->cols);
         } else if (a->lg_request) {
             (void)snprintf(line, sizeof line, "The key for %s is in pic's credential store; your message is sent once it opens.",
                            a->lg_provider);
@@ -8066,6 +8381,11 @@ static void on_key(app *a, tui_key *k) {
     if (a->lg) {
         a->esc_at = 0; /* an Esc here cancels; it never starts an Esc Esc */
         login_key_in(a, k);
+        return;
+    }
+    if (a->ep) {
+        a->esc_at = 0;
+        ep_key_in(a, k);
         return;
     }
     if (a->ov) {
