@@ -97,7 +97,8 @@ exec 3>&-
 # A conversation, and a model with a reply for each prompt.
 specs=
 k=0
-while [ "$k" -le "$N" ]; do specs="$specs sse:$S/text.sse"; k=$((k + 1)); done
+cp "$S/text.sse" "$T/text.sse" # the word list below is split on spaces; $T has none, the checkout may
+while [ "$k" -le "$N" ]; do specs="$specs sse:$T/text.sse"; k=$((k + 1)); done
 mkdir "$T/log" "$T/ws"
 # shellcheck disable=SC2086
 "$SERVER" "$T/sport" "$T/log" 900 $specs &
