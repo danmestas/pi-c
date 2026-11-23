@@ -935,6 +935,17 @@ static int rmt_same(const unsigned char *a, const unsigned char *b, size_t n) {
     return d == 0;
 }
 
+/* How often a connected phone's seen_ms is written again: "last seen" is now, give or take this. */
+#define RMT_SEEN_MS 30000
+static long long rmt_seen_every_ms(void) {
+#ifdef PIC_FAULTS
+    if (getenv("PIC_TEST_RC_SEEN_MS")) { /* the tests' seam: written again after a fraction of a second */
+        return atoll(getenv("PIC_TEST_RC_SEEN_MS"));
+    }
+#endif
+    return RMT_SEEN_MS;
+}
+
 static long long rmt_rekey_ms(void) {
 #ifdef PIC_FAULTS
     if (getenv("PIC_TEST_RC_REKEY_MS")) { /* the tests' seam: a session asked to start again in seconds */
@@ -1110,6 +1121,7 @@ typedef struct {
         unsigned long long conv;
         long long ms;
     } pushed[16];             /* the last notification per conversation */
+    long long seen_wr_ms;     /* when seen_ms was last written (monotonic) */
 } rmt_dev;
 
 /* One notification on its way, and what came of it. */
@@ -2793,6 +2805,10 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
         free(d->list_sent);
         d->list_sent = NULL;
         rmt_device_seen(d->d.id);
+        d->seen_wr_ms = rmt_mono_ms();
+    } else if (rmt_mono_ms() - d->seen_wr_ms >= rmt_seen_every_ms()) { /* connected all along: seen now */
+        rmt_device_seen(d->d.id);
+        d->seen_wr_ms = rmt_mono_ms();
     }
     if (rmt_env_parse(json, &e) != 0) {
         rmt_error(st, d, NULL, "bad_message", "not an envelope message");
@@ -4131,7 +4147,9 @@ static int rmt_unpair_cmd(const char *prefix) {
 static int rmt_stop_cmd(void);
 
 /* Every device row and all three keys, and the mailbox at the relay. A running pic remote is
- * stopped first: it would go on serving keys that are gone. */
+ * stopped first: it would go on serving keys that are gone. Before that the rows go, which it
+ * reads each second as unpair at the terminal: it tells each connected phone it was unpaired, so
+ * the phone does not take the mailbox's deletion for the relay losing its pairing. */
 static int rmt_reset(void) {
     sqlite3 *db = pic_userdb(NULL, 0);
     rmt_keys k;
@@ -4140,8 +4158,14 @@ static int rmt_reset(void) {
     if (!db) {
         return 1;
     }
-    if (rmt_running_now() == 1 && rmt_stop_cmd() != 0) {
-        return 1;
+    if (rmt_running_now() == 1) {
+        if (pic_remote_phones() > 0 && sqlite3_exec(db, "DELETE FROM picu_remote_device", NULL, NULL, NULL) == SQLITE_OK) {
+            struct timespec ts = {1, 500000000L}; /* its check each second, and the message out */
+            (void)nanosleep(&ts, NULL);
+        }
+        if (rmt_stop_cmd() != 0) {
+            return 1;
+        }
     }
     if (pic_cred_state() != PIC_CRED_NEW && pic_cred_unlock(err, sizeof err) == 0 && rmt_keys_load(&k, 0, err, sizeof err) == 0) {
         rmt_relay r;

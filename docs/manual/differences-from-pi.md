@@ -60,6 +60,9 @@ here.
 - The model picker shows prices, marks keys, lists models with no key once you type, and ranks
   exact and prefix matches first; Pi's shows only models with a key, in fuzzy order.
 - After a refused key, the model chosen next gets the same message back in the editor.
+- A prompt stopped before its reply stays in the conversation, as in Pi, but pic sends it to the
+  model followed by `[Request interrupted by user]`, as Claude Code does; Pi sends it unmarked, and
+  a model may answer it in place of the next prompt.
 
 ## Modes
 

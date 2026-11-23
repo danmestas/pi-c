@@ -10,7 +10,7 @@ a reply. `/help` shows the keys and commands, and `/help TOPIC` a topic of this 
 
 When the conversation `pic tui -c` (or `/resume`) continues has a request a crash cut off, it says
 so: Enter finishes it there, Esc drops it (journaled as a cancel; its prompt stays in the context,
-as an aborted one does in Pi), and a new message drops it too. A request always finishes with the
+marked as interrupted), and a new message drops it too. A request always finishes with the
 model and thinking level it was admitted with, whoever runs it (`pic run [--session ID]` from a
 shell does the same).
 
