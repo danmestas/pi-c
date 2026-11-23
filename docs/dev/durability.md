@@ -93,7 +93,8 @@ anything else, in every conversation whose lease is free; one a live pic holds i
 | a PreRequest answer being made, nothing committed | the next pic asks again; the answer is drawn afresh (a holdout arm too) |
 | an effect with its result | nothing to do; the result is used |
 | an inbox abort delivered, its request still admitted | the request is cancelled, as its owner would have ([the inbox](inbox.md)) |
-| a restore started, not done | finished by the conversation's next owner, outside any transaction: a file already as the restore leaves it counts as restored, one still as it found it is written, any other is left alone; then its fork, once |
+| a restore started, not done | finished by the conversation's next owner, outside any transaction: a file already as the restore leaves it counts as restored, one still as it found it is written, any other is left alone; then the folders its deleted files made, if empty, then its fork, once |
+| a restore's bytes stored, no restore journaled | nothing to finish: the bytes are unnamed, and `pic prune` drops them once an hour has passed |
 
 ## A refreshed sign-in
 
@@ -108,7 +109,8 @@ before pic gives up. The window is one row write after one HTTP reply; nothing e
 
 Dev builds (`make pic-dev`, `PIC_FAULTS`) have named fault points at every commit and effect
 boundary. `PIC_CRASH_AT=point:n` exits abruptly (status 77) on the nth arrival at that point.
-The restore has three of its own (`restore-planned`, `restore-wrote`, `restore-done`), which
+The restore has four of its own (`restore-bytes-stored`, `restore-planned`, `restore-wrote`,
+`restore-done`; a crash at the first leaves only stored bytes that prune removes), which
 `test/pic/rewind.sh` crashes at, with a write's own points, before it rewinds and compares the
 tree; at `restore-checked` it changes a file with `PIC_RUN_AT=point:COMMAND` (dev builds run
 COMMAND there) to show a file changed after the check is left alone. `test/pic/crash.sh` crashes at each point, reopens, finishes the run, and checks that the journal

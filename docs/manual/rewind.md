@@ -37,8 +37,15 @@ journal, so a rewind can put it back; a file that did not exist is deleted again
 A restored file is replaced the way `write` replaces one, so a hard link to it keeps the old
 contents. Rewind keeps what it replaces, whatever its size, so it can be undone.
 
+When a rewind deletes a file that a `write` created, it also removes the folders that write made, if
+they are empty by then. A folder that was already there, or that holds anything else (a file you
+added), stays.
+
 Changes made by `bash` commands, by `!` commands, by you in an editor or by any other program are
-not tracked. Rewind cannot undo them, and it does not delete or move files a command created.
+not tracked. Rewind cannot undo them, and it does not delete or move files or folders a command
+created.
+
+`pic prune` (and pic itself, hourly) drops saved file contents that no rewind or undo can reach.
 
 ## When a file changed since
 

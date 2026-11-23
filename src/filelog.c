@@ -130,16 +130,41 @@ int pic_file_state_same(const pic_file_state *st, int exists, const char *hash) 
     return st->hash[0] && hash && strcmp(st->hash, hash) == 0;
 }
 
-/* Inside a transaction: the bytes of a kept state, once per content. */
-static int fh_put_blob(pic_store *s, const pic_file_state *st) {
+char *pic_filelog_new_dirs(const char *path) {
+    const pic_executor *ex = pic_executor_get();
+    size_t cap = 2 * strlen(path) + 2, used = 0; /* every prefix and its newline: under twice the path */
+    char *p = strdup(path), *out = calloc(1, cap);
+    int missing = 0;
+    for (char *c = p && out ? strchr(p + 1, '/') : NULL; c; c = strchr(c + 1, '/')) {
+        pic_file_stat st;
+        *c = '\0';
+        missing = missing || ex->stat(ex->state, p, &st) == ENOENT;
+        if (missing) {
+            used += (size_t)snprintf(out + used, cap - used, "%s%s", used ? "\n" : "", p);
+        }
+        *c = '/';
+    }
+    free(p);
+    if (!out || !*out) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+/* Inside a transaction: the bytes of a kept state, once per content. FRESH
+ * (a restore's, whose reference comes in a later transaction) gives an
+ * existing blob a new row, so prune sees it as stored just now. */
+static int fh_put_blob(pic_store *s, const pic_file_state *st, int fresh) {
     sqlite3_stmt *q = NULL;
     int step;
     if (!st->exists || !st->kept || !st->hash[0]) {
         return 0;
     }
     if (sqlite3_prepare_v2(s->db,
-                           "INSERT OR IGNORE INTO pic_blob(hash, sz, data) VALUES(?1, length(?2), sqlar_compress(?2))", -1,
-                           &q, NULL) != SQLITE_OK) {
+                           fresh ? "INSERT OR REPLACE INTO pic_blob(hash, sz, data) VALUES(?1, length(?2), sqlar_compress(?2))"
+                                 : "INSERT OR IGNORE INTO pic_blob(hash, sz, data) VALUES(?1, length(?2), sqlar_compress(?2))",
+                           -1, &q, NULL) != SQLITE_OK) {
         return fh_fail(s, "pre-image");
     }
     sqlite3_bind_text(q, 1, st->hash, -1, SQLITE_STATIC);
@@ -175,10 +200,10 @@ int pic_filelog_recorded(pic_store *s, sqlite3_int64 effect) {
     return has < 0 ? fh_fail(s, "pre-image") : has;
 }
 
-int pic_filelog_before(pic_store *s, sqlite3_int64 effect, const char *path, const pic_file_state *pre) {
+int pic_filelog_before(pic_store *s, sqlite3_int64 effect, const char *path, const pic_file_state *pre, const char *made) {
     sqlite3_stmt *q = NULL;
     int step;
-    if (fh_put_blob(s, pre) != 0 ||
+    if (fh_put_blob(s, pre, 0) != 0 ||
         sqlite3_prepare_v2(s->db,
                            "INSERT OR IGNORE INTO pic_file_change(effect_id, path, pre_exists, pre_mode, pre_size, pre_hash,"
                            " pre_kept) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -190,7 +215,30 @@ int pic_filelog_before(pic_store *s, sqlite3_int64 effect, const char *path, con
     fh_bind_state(q, 3, pre);
     step = sqlite3_step(q);
     sqlite3_finalize(q);
-    return step == SQLITE_DONE ? 0 : fh_fail(s, "pre-image");
+    if (step != SQLITE_DONE) {
+        return fh_fail(s, "pre-image");
+    }
+    /* A replay's first attempt already named the folders it made. */
+    for (const char *line = made; line && *line;) {
+        const char *nl = strchr(line, '\n');
+        char *dir = strndup(line, nl ? (size_t)(nl - line) : strlen(line));
+        int rc = dir && sqlite3_prepare_v2(s->db,
+                                           "INSERT OR IGNORE INTO pic_file_dir(change_id, path) SELECT id, ?2"
+                                           " FROM pic_file_change WHERE effect_id = ?1",
+                                           -1, &q, NULL) == SQLITE_OK;
+        if (rc) {
+            sqlite3_bind_int64(q, 1, effect);
+            sqlite3_bind_text(q, 2, dir, -1, SQLITE_STATIC);
+            rc = sqlite3_step(q) == SQLITE_DONE;
+            sqlite3_finalize(q);
+        }
+        free(dir);
+        if (!rc) {
+            return fh_fail(s, "pre-image");
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    return 0;
 }
 
 int pic_filelog_after(pic_store *s, sqlite3_int64 effect, const pic_file_state *post) {
@@ -323,6 +371,50 @@ static void fh_apply_one(pic_store *s, fh_row *r) {
     }
 }
 
+static int fh_longer_first(const void *a, const void *b) {
+    size_t x = strlen(*(char *const *)a), y = strlen(*(char *const *)b);
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+/* Removes the folders tied to the files this restore deleted, deepest first,
+ * each only if it is empty: a folder that holds anything else, or is no
+ * folder now, stays. Run again after a crash, it finds them gone. */
+static void fh_remove_dirs(pic_store *s, const fh_row *rows, size_t n) {
+    const pic_executor *ex = pic_executor_get();
+    char **dirs = NULL;
+    size_t nd = 0;
+    for (size_t i = 0; i < n; i++) {
+        sqlite3_stmt *q = NULL;
+        if (rows[i].post_exists || !rows[i].outcome || (strcmp(rows[i].outcome, "restored") && strcmp(rows[i].outcome, "unchanged")) ||
+            sqlite3_prepare_v2(s->db, "SELECT path FROM pic_file_dir WHERE change_id = ?", -1, &q, NULL) != SQLITE_OK) {
+            continue;
+        }
+        sqlite3_bind_int64(q, 1, rows[i].id);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            char **grown = realloc(dirs, (nd + 1) * sizeof *dirs);
+            char *d = fh_dup(q, 0);
+            if (!grown || !d) {
+                free(d);
+                if (grown) {
+                    dirs = grown;
+                }
+                break;
+            }
+            dirs = grown;
+            dirs[nd++] = d;
+        }
+        sqlite3_finalize(q);
+    }
+    if (nd) {
+        qsort(dirs, nd, sizeof *dirs, fh_longer_first);
+    }
+    for (size_t i = 0; i < nd; i++) {
+        (void)ex->rmdir(ex->state, dirs[i]);
+        free(dirs[i]);
+    }
+    free(dirs);
+}
+
 /* Applies restore ID's files and marks it done, forking its conversation in
  * the same transaction when it asks for that. */
 static int fh_finish(pic_store *s, sqlite3_int64 id, pic_restore_result *out) {
@@ -387,6 +479,7 @@ static int fh_finish(pic_store *s, sqlite3_int64 id, pic_restore_result *out) {
     for (size_t i = 0; i < n; i++) {
         fh_apply_one(s, &rows[i]);
     }
+    fh_remove_dirs(s, rows, n);
     if (pic_begin(s) != 0) {
         fh_rows_free(rows, n);
         return -1;
@@ -468,7 +561,7 @@ int pic_restore(pic_store *s, const char *session, sqlite3_int64 to_seq, sqlite3
     for (size_t i = 0; i < n && rc == 0; i++) {
         pic_file_state_read(t[i].path, PIC_FILE_KEEP_MAX, &now[i]);
         if (now[i].data) {
-            if (pic_begin(s) != 0 || fh_put_blob(s, &now[i]) != 0 || pic_commit(s) != 0) {
+            if (pic_begin(s) != 0 || fh_put_blob(s, &now[i], 1) != 0 || pic_commit(s) != 0) {
                 pic_rollback(s);
                 rc = -1;
             }
@@ -479,6 +572,7 @@ int pic_restore(pic_store *s, const char *session, sqlite3_int64 to_seq, sqlite3
         free(now);
         return -1;
     }
+    pic_fault("restore-bytes-stored"); /* bytes kept, no restore yet: only orphans if pic dies here */
     if (pic_begin(s) != 0) {
         rc = -1;
     } else if (sqlite3_prepare_v2(s->db,
@@ -520,6 +614,23 @@ int pic_restore(pic_store *s, const char *session, sqlite3_int64 to_seq, sqlite3
         step = sqlite3_step(q);
         sqlite3_finalize(q);
         rc = step == SQLITE_DONE ? 0 : fh_fail(s, "restore");
+        /* A deleted file takes with it the folders the writes since made. */
+        if (rc == 0 && !t[i].exists && t[i].since > 0) {
+            if (sqlite3_prepare_v2(s->db,
+                                   "INSERT OR IGNORE INTO pic_file_dir(change_id, path) SELECT ?1, d.path FROM pic_file_dir d"
+                                   " JOIN pic_file_change c ON c.id = d.change_id"
+                                   " WHERE c.effect_id IS NOT NULL AND c.path = ?2 AND c.id >= ?3",
+                                   -1, &q, NULL) != SQLITE_OK) {
+                rc = fh_fail(s, "restore");
+            } else {
+                sqlite3_bind_int64(q, 1, sqlite3_last_insert_rowid(s->db));
+                sqlite3_bind_text(q, 2, t[i].path, -1, SQLITE_STATIC);
+                sqlite3_bind_int64(q, 3, t[i].since);
+                step = sqlite3_step(q);
+                sqlite3_finalize(q);
+                rc = step == SQLITE_DONE ? 0 : fh_fail(s, "restore");
+            }
+        }
     }
     for (size_t i = 0; i < n; i++) {
         pic_file_state_free(&now[i]);
