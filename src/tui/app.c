@@ -310,6 +310,7 @@ typedef struct {
     /* the mouse: mouse_on is the setting or /mouse for this session; a right click releases it to the
      * terminal until the next key or focus-in (tui/term.h tracks it) */
     int mouse_on, mouse_released;
+    const char *released_why; /* the status row while released; NULL: MOUSE_RELEASED */
     unsigned focus_in;   /* the focus-in reports seen */
     /* Pi's themes and keybindings (tui/theme.h, tui/keymap.h) */
     tui_themeset themes;
@@ -756,6 +757,9 @@ static void mouse_take_back(app *a);
 
 /* The status row while a right click has handed the mouse to the terminal. */
 #define MOUSE_RELEASED "mouse released: terminal menu, selection and " LINK_CLICK " work until a key"
+/* Over ssh a link click releases the mouse so the next click is the local terminal's, which opens the link on the
+ * user's computer (whose platform pic cannot see from here). */
+#define MOUSE_RELEASED_LINK "Cmd- or Ctrl-click the link again to open it on this computer (copied)"
 
 static void draw(app *a) {
     static const char *const frames[] = {"\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9", "\xe2\xa0\xb8", "\xe2\xa0\xbc",
@@ -792,7 +796,7 @@ static void draw(app *a) {
         if (a->flash[0] && now_ms() < a->flash_until) {
             bst = a->flash;
         } else if (a->mouse_released) {
-            bst = MOUSE_RELEASED;
+            bst = a->released_why ? a->released_why : MOUSE_RELEASED;
         } else if (a->working) {
             char retry[160];
             if (a->retry_n > 0) {
@@ -7304,6 +7308,7 @@ static void mouse_sync(app *a) {
 static void mouse_take_back(app *a) {
     if (a->mouse_released) {
         a->mouse_released = 0;
+        a->released_why = NULL;
         mouse_sync(a);
     }
 }
@@ -7340,10 +7345,31 @@ static void link_click(app *a, int x, int y) {
     if (!url) {
         return;
     }
-    if (!tui_link_safe(url)) {
+    if (over_ssh() && strncmp(url, "file://", 7) == 0) {
+        /* a path on this machine, which the user's terminal cannot open: the path, decoded and copied */
+        char *o = url;
+        for (const char *p = url + 7; *p; p++) {
+            unsigned v;
+            if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2]) && sscanf(p + 1, "%2x", &v) == 1 && v) {
+                *o++ = (char)v;
+                p += 2;
+            } else {
+                *o++ = *p;
+            }
+        }
+        *o = '\0';
+        copy_text(url);
+        flash_for(a, "this file is on the remote machine; its path is copied", 4000);
+    } else if (!tui_link_safe(url)) {
         flash_for(a, "pic does not open that kind of link", 3000);
     } else if (over_ssh()) {
-        flash_for(a, "over ssh: Shift+" LINK_CLICK " opens the link", 3000);
+        /* this machine's opener would open it on the wrong computer: the next click goes to the user's terminal,
+         * and OSC 52 puts the address on their clipboard for a terminal (or mosh) that drops OSC 8 */
+        copy_text(url);
+        a->mouse_released = 1;
+        a->released_why = MOUSE_RELEASED_LINK;
+        a->press_x = -1;
+        mouse_sync(a);
     } else if (pic_host_open(url) != 0) {
         flash_for(a, "no program here opens that link", 3000);
     }
@@ -7362,6 +7388,7 @@ static void app_on_mouse(app *a, const tui_key *k) {
         (void)tui_render_scroll(a->r, (long)k->button * lines * (k->alt ? 5 : 1));
     } else if (k->button == 2 && k->mouse == TUI_MOUSE_PRESS) {
         a->mouse_released = 1;
+        a->released_why = NULL;
         a->press_x = -1;
         mouse_sync(a);
     } else if (k->button == 0) {
