@@ -133,12 +133,18 @@ relay sends no `Pic-Peer`, 2 s. Deleting sooner loses `paired` for a phone that 
   `test/pic/fake_phone.c` plays the phone with the dev build's initiator. `test/pic/remote.sh` runs
   `pic remote` against them, including kill-and-restart crash cases.
 - `test/pic/remote-interop.sh` runs the real Worker from `~/pic-relay` under `wrangler dev` with the
-  page's protocol module driven from Node. It is skipped when node, wrangler or the checkout is
+  page's protocol module driven from Node, which also holds a push subscription at a loopback push
+  service, watches a slow reply's live text grow and clear when the reply is committed, and gets one
+  push that opens with the reply's first line. It is skipped when node, wrangler or the checkout is
   absent.
 - `test/pic/remote-soak.sh` kills and restarts the test relay (its mailboxes kept in a state file,
   event ids from the clock, as the Worker's) and `pic remote`, drops the network, silences every
   stream and stops `pic remote` past its idle timeout, under a run of prompts from the phone; then
-  each prompt is one request and the phone's copy equals a fresh sync. `remote-interop.sh` ends with
+  each prompt is one request and the phone's copy equals a fresh sync. The replies stream slowly:
+  the phone's live values are each the committed reply's text at their offset, rev rises within one
+  `pic remote` process and none follows its reply; and the phone's push subscription gets a sealed
+  push naming the conversation for all but two of the requests (those ending while `pic remote` is
+  killed or stopped may be missed), none announced twice. `remote-interop.sh` ends with
   the same check across a restart of the real Worker.
 - `PIC_TEST_PAIR_TTL` (seconds) shortens a pairing offer, and `PIC_TEST_RC_IDLE` (seconds) the dead
   stream's timeout, for tests only. `PIC_TEST_RC_PUSH_HTTP` lets a subscription name the test push

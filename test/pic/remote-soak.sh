@@ -5,7 +5,12 @@
 # its idle timeout and continued, and pic remote is killed and started again. Every command is
 # delivered exactly once, and the phone's copy of the conversation, built as the page builds it
 # (taken in at marks, synced again after a gap), is exactly what a fresh sync from the start
-# gets: every event, in order, none twice. Dev builds only (the passphrase and idle seams).
+# gets: every event, in order, none twice. The replies stream slowly, so the phone is also sent
+# live text across the faults: each value is the committed reply's text at its offset, rev rises
+# within one pic remote process, and none arrives after its request's committed reply. The phone
+# holds a push subscription at a loopback push service: every request that ends while pic remote
+# runs is announced once (all but the two the kill and the stop may swallow), sealed, naming the
+# conversation. Dev builds only (the passphrase and idle seams).
 # Usage: test/pic/remote-soak.sh
 # Env: PIC, RELAY, PHONE, SERVER (required), SQLITE3.
 set -eu
@@ -22,7 +27,7 @@ export HOME="$T/home"
 mkdir -p "$HOME/.pic"
 unset PIC_KEY_FD
 export ANTHROPIC_API_KEY=pic-soak-test-key PIC_PI_EXPORT=0 PIC_TEST_PASSPHRASE=soak-test-pass
-export PIC_TEST_RC_IDLE=4 FAKE_RELAY_BEAT_MS=1000 FAKE_RELAY_STATE="$T/relay.state" FAKE_PHONE_PING_MS=2000
+export PIC_TEST_RC_PUSH_HTTP=1 PIC_TEST_RC_PUSH_GAP_MS=0 PIC_TEST_RC_IDLE=4 FAKE_RELAY_BEAT_MS=1000 FAKE_RELAY_STATE="$T/relay.state" FAKE_PHONE_PING_MS=2000
 N=6
 pids=
 cleanup() {
@@ -96,10 +101,37 @@ exec 3>&-
 
 # A conversation, and a model with a reply for each prompt.
 specs=
-k=0
+k=1
 cp "$S/text.sse" "$T/text.sse" # the word list below is split on spaces; $T has none, the checkout may
-while [ "$k" -le "$N" ]; do specs="$specs sse:$T/text.sse"; k=$((k + 1)); done
-mkdir "$T/log" "$T/ws"
+specs=sse:$T/text.sse # the first question, answered at once
+# Prompt K gets "rK alpha beta gamma delta epsilon.", a word every ~300 ms: slow enough for live values
+# to be sent (at most every 250 ms) across a fault, short enough for the run to stay a minute or two.
+ev() { printf 'event: %s\ndata: %s\n\n' "$1" "$2"; }
+delta() { ev content_block_delta "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"$1\"}}"; }
+while [ "$k" -le "$N" ]; do
+    {
+        ev message_start '{"type":"message_start","message":{"id":"msg_s","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":5,"output_tokens":1}}}'
+        ev content_block_start '{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}'
+        delta "r$k "
+        for w in alpha beta gamma delta; do
+            for p in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do ev ping '{"type": "ping"}'; done
+            delta "$w "
+        done
+        for p in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do ev ping '{"type": "ping"}'; done
+        delta 'epsilon.'
+        ev content_block_stop '{"type":"content_block_stop","index":0}'
+        ev message_delta '{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":12}}'
+        ev message_stop '{"type":"message_stop"}'
+    } > "$T/slow$k.sse"
+    specs="$specs slow:$T/slow$k.sse:40"
+    k=$((k + 1))
+done
+mkdir "$T/log" "$T/ws" "$T/plog"
+# The push service: 201 to every push (more than there are requests).
+"$SERVER" "$T/pport" "$T/plog" 900 status:201:- status:201:- status:201:- status:201:- status:201:- status:201:- status:201:- status:201:- status:201:- status:201:- &
+bg $!
+exists "$T/pport"
+EP="http://127.0.0.1:$(cat "$T/pport")/push/soak"
 # shellcheck disable=SC2086
 "$SERVER" "$T/sport" "$T/log" 900 $specs &
 bg $!
@@ -128,6 +160,7 @@ remote
 {
     printf 'send {"type":"sync","session":"%s","seq":0}\n' "$SESS"
     printf 'expect {"type":"sync","session":"%s"\n' "$SESS"
+    printf 'send %s\nsend {"type":"ping"}\nexpect {"type":"pong"}\n' "$("$PHONE" "$T/ph" pushkeys "$EP")"
     k=1
     while [ "$k" -le "$N" ]; do
         key=$(printf 'soak-prompt-%07d' "$k")
@@ -182,6 +215,7 @@ fault() { # K: break something while prompt K is under way
 k=1
 while [ "$k" -le "$N" ]; do
     exists "$T/ph/sent$k"
+    case $k in 4 | 5) eval "L$k=$(wc -l < "$T/ph.run" | tr -d ' ')" ;; esac # live lines before it are the first process's
     fault "$k"
     touch "$T/ph/go$k"
     printf 'fault %d: %s\n' "$k" "$what"
@@ -217,6 +251,62 @@ printf 'PASS: the phone'"'"'s copy has every event in order and none twice, each
     "$(wc -l < "$T/live.rep" | tr -d ' ')" "$(grep -c '^session$' "$T/ph.run")"
 grep -qF 'back after' "$T/remote$nr.out" "$T"/remote*.out || fail "pic remote did not notice the stop"
 printf 'PASS: pic remote noticed the stop and reconnected at once\n'
+
+# Live text: values were sent across the faults, each the committed reply's text from its offset,
+# one head seq per request, rev rising within one pic remote process, none behind its committed reply.
+grep -n '^<- {"type":"live"' "$T/ph.run" | sed 's/^\([0-9]*\):<- /{"n":\1,"m":/; s/$/}/' > "$T/live.lines"
+{ printf '['; paste -sd, "$T/live.lines"; printf ']'; } > "$T/live.json"
+lq() { "$SQLITE3" :memory: "WITH l(k, v) AS (SELECT key, value FROM json_each(readfile('$T/live.json'))) $1"; }
+[ "$(lq "SELECT count(*) FROM l WHERE json_extract(v, '\$.m.session') != '$SESS'")" = 0 ] || fail "live: a value for another conversation"
+livereqs=0
+k=1
+while [ "$k" -le "$N" ]; do
+    q "SELECT json_extract(body, '\$[0].text') FROM pic_entry WHERE kind IN ('answer', 'assistant') AND json_extract(body, '\$[0].text') LIKE 'r$k %'" | tr -d '\n' > "$T/final$k.txt"
+    [ "$(cat "$T/final$k.txt")" = "r$k alpha beta gamma delta epsilon." ] || fail "live: reply $k: $(cat "$T/final$k.txt") / $(q "SELECT seq, kind, substr(body, 1, 70) FROM pic_entry ORDER BY seq DESC LIMIT 4")"
+    mine="json_extract(v, '\$.m.payload.text') LIKE 'r$k %'"
+    [ "$(lq "SELECT count(*) FROM l WHERE $mine AND substr(CAST(readfile('$T/final$k.txt') AS TEXT), json_extract(v, '\$.m.payload.offset') + 1,
+        length(json_extract(v, '\$.m.payload.text'))) != json_extract(v, '\$.m.payload.text')")" = 0 ] || fail "live: a value of request $k is not its reply's text"
+    n=$(lq "SELECT count(*) FROM l WHERE $mine")
+    if [ "$n" -gt 0 ]; then
+        livereqs=$((livereqs + 1))
+        [ "$(lq "SELECT count(DISTINCT json_extract(v, '\$.m.seq')) FROM l WHERE $mine")" = 1 ] || fail "live: request $k: more than one head seq"
+        mend=$(grep -n '"type":"message_end"' "$T/ph.run" | grep -F "r$k alpha beta gamma delta epsilon." | head -1 | cut -d: -f1)
+        [ -n "$mend" ] || fail "live: the phone never got reply $k"
+        [ "$(lq "SELECT count(*) FROM l WHERE $mine AND json_extract(v, '\$.n') > $mend")" = 0 ] || fail "live: a value of request $k after its committed reply"
+    fi
+    k=$((k + 1))
+done
+[ "$(lq 'SELECT count(*) FROM l')" -ge "$N" ] && [ "$livereqs" -ge 3 ] || fail "live: $(lq 'SELECT count(*) FROM l') values for $livereqs requests"
+[ "$(lq "SELECT count(DISTINCT json_extract(v, '\$.m.seq')) FROM l")" = "$livereqs" ] || fail "live: two requests share a head seq"
+revrise() { # N-RANGE: rev strictly rises over the live values whose line number meets it
+    lq "SELECT count(*) FROM (SELECT json_extract(v, '\$.m.payload.rev') r, lag(json_extract(v, '\$.m.payload.rev')) OVER (ORDER BY json_extract(v, '\$.n')) p
+        FROM l WHERE $1) WHERE p IS NOT NULL AND r <= p"
+}
+[ "$(revrise "json_extract(v, '\$.n') <= $L4")" = 0 ] || fail "live: rev fell in the first pic remote"
+[ "$(revrise "json_extract(v, '\$.n') > $L5")" = 0 ] || fail "live: rev fell in the second pic remote"
+printf 'PASS: the replies streamed as live values (%s, for %d requests): each its reply'"'"'s text, a head seq a request, rev rising in a process, none after its reply\n' \
+    "$(lq 'SELECT count(*) FROM l')" "$livereqs"
+
+# Notifications: each push opens, names the conversation, is one request's and a request is announced once;
+# a request that ended while pic remote was killed or stopped may be missed, so all but two.
+pushes() { ls "$T/plog" | grep -c '\.req$' || true; }
+i=0
+until [ "$(pushes)" -ge "$((N - 2))" ]; do i=$((i + 1)); [ "$i" -lt 200 ] || fail "push: $(pushes) pushes for $N requests"; sleep 0.05; done
+sleep 1
+np=$(pushes)
+[ "$np" -le "$N" ] || fail "push: $np pushes for $N requests"
+: > "$T/push.seqs"
+: > "$T/push.bodies"
+for f in "$T"/plog/*.req; do
+    "$PHONE" "$T/ph" pushread "$f" > "$T/push.json" || fail "push: $f does not open"
+    [ "$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/push.json'), '\$.session')")" = "$SESS" ] || fail "push: names $(cat "$T/push.json")"
+    "$SQLITE3" :memory: "SELECT json_extract(readfile('$T/push.json'), '\$.seq')" >> "$T/push.seqs"
+    "$SQLITE3" :memory: "SELECT json_extract(readfile('$T/push.json'), '\$.body')" >> "$T/push.bodies"
+done
+[ "$(sort -u "$T/push.seqs" | wc -l | tr -d ' ')" = "$np" ] || fail "push: a request announced twice: $(tr '\n' ' ' < "$T/push.seqs")"
+[ "$(grep -c '^r[1-6] alpha' "$T/push.bodies")" = "$np" ] || fail "push: bodies: $(cat "$T/push.bodies")"
+[ "$(sort -u "$T/push.bodies" | wc -l | tr -d ' ')" = "$np" ] || fail "push: a reply announced twice: $(cat "$T/push.bodies")"
+printf 'PASS: %d of %d phone requests announced by a sealed push naming the conversation, none twice\n' "$np" "$N"
 kill "$RP"
 gone "$RP"
 [ "$rc" = 0 ] || fail "stop: exit $rc"

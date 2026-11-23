@@ -2,9 +2,13 @@
 // src/protocol) pairing with and driving a real pic remote through the real Worker. Bundled by the
 // script with esbuild; "relay-protocol" is $PIC_RELAY_DIR/src/protocol.
 // Usage: node phone.mjs ORIGIN OFFER_URL NAME DIR
+// Env: PIC_PHONE_PUSH, a file holding the `push` message `fake_phone pushkeys` prints: the page's
+// push subscription (a PushPort) is that message's.
 // It writes DIR/code when the pairing code is up and DIR/paired once paired, and prints one line per
-// step ("opened", "listed", "followed", "prompted"); it forgets the computer when DIR/unpair appears.
-import { writeFileSync, existsSync } from "node:fs";
+// step ("opened", "listed", "followed", "live N", "prompted"); it forgets the computer when
+// DIR/unpair appears. While the prompt's reply streams it samples the replica's live text: each value
+// must be the start of the committed reply, and the committed reply must clear it ("live N cleared").
+import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { Connection, MemoryStore, pair } from "relay-protocol/client.js";
 
 const [origin, link, name, dir] = process.argv.slice(2) as [string, string, string, string];
@@ -29,7 +33,13 @@ function until<T>(f: () => T | undefined | null | false, ms: number, what: strin
 }
 
 const store = new MemoryStore();
-const deps = { fetch: (u: string, i?: RequestInit) => fetch(u, i), origin, store };
+const subscription = process.env.PIC_PHONE_PUSH
+  ? (JSON.parse(readFileSync(process.env.PIC_PHONE_PUSH, "utf8")).payload.subscription as {
+      endpoint: string;
+      keys: { p256dh: string; auth: string };
+    })
+  : null;
+const deps = { fetch: (u: string, i?: RequestInit) => fetch(u, i), origin, store, push: { current: async () => subscription } };
 
 try {
   const pairing = await pair(deps, link, name, (s) => {
@@ -46,6 +56,7 @@ try {
   await conn.start();
   await until(() => conn.phase === "open", 40_000, "an open session");
   say("opened");
+  conn.setVisible(false); // a page in the background is the one pic notifies
   await until(() => conn.sessions.length >= 1, 20_000, "the conversation list");
   const info = conn.sessions[0]!;
   say(`listed ${conn.sessions.length} ${info.session}`);
@@ -57,10 +68,24 @@ try {
   say(`followed ${replica.cursor} ${types.join(",")}`);
 
   const before = replica.entries.length;
+  const seen: string[] = []; // each distinct live value the replica held, in order
+  const sample = setInterval(() => {
+    const l = replica.live;
+    if (l && l.offset === 0 && seen.at(-1) !== l.text) seen.push(l.text);
+  }, 10);
   const cmd = conn.say(info.session, "second question");
   await until(() => cmd.response !== undefined || cmd.error, 30_000, "the prompt's answer");
   if (cmd.error) die(`prompt refused: ${JSON.stringify(cmd.error)}`);
   await until(() => replica.entries.length > before && replica.entries.at(-1)?.event.type === "agent_end", 40_000, "the reply's events");
+  clearInterval(sample);
+  const final = replica.entries.map((e) => e.event as { type: string; message?: { role?: string; content?: { text?: string }[] } })
+    .filter((e) => e.type === "message_end" && e.message?.role === "assistant").at(-1)?.message?.content?.[0]?.text ?? "";
+  if (seen.length < 2) die(`live: ${seen.length} values seen for a slow reply`);
+  const bad = seen.find((t) => !final.startsWith(t));
+  if (bad !== undefined) die(`live: ${JSON.stringify(bad)} is not the start of ${JSON.stringify(final)}`);
+  if (seen.some((t, i) => i > 0 && t.length <= seen[i - 1]!.length)) die(`live: the text did not grow: ${JSON.stringify(seen)}`);
+  if (replica.live !== null) die(`live: still held after the committed reply: ${JSON.stringify(replica.live)}`);
+  say(`live ${seen.length} cleared`);
   say(`prompted ${replica.entries.slice(before).map((e) => e.event.type).join(",")}`);
   if (errors.length) die(`errors: ${errors.join("; ")}`);
 

@@ -51,6 +51,7 @@ Pi. See [the lookup order](../manual/credentials.md#the-lookup-order).
 |---|---|
 | `HOME` | `~/.pic` is under it |
 | `USER` | the login name in `/remote-control`'s ssh command and address |
+| `XDG_CONFIG_HOME` | where `pic remote install` writes its systemd user unit, instead of `~/.config` |
 | `TMPDIR` | where the external editor's file and RPC mode's full output of a truncated bash command go |
 | `VISUAL` | the external editor (Ctrl+G), before `EDITOR` |
 | `EDITOR` | the external editor when `VISUAL` is not set |
