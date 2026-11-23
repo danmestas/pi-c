@@ -5,7 +5,9 @@
 # host. Cases: pairing with the C phone (test/pic/fake_phone.c) through the Worker; pic remote
 # serving it (sessions, ping); then the phone page's own TypeScript protocol module
 # (pic-relay src/protocol, test/pic/remote-interop-phone.ts) as the phone: pair, list, follow,
-# prompt with a scripted model, unpair. Skips (exit 0) without node, the relay checkout or its
+# subscribe to a loopback push service, prompt a slow scripted model (the page sees the reply's live
+# text grow and the committed reply clear it; the push for the request opens and says its first
+# line), unpair. Skips (exit 0) without node, the relay checkout or its
 # wrangler, and with --no-faults. Usage: test/pic/remote-interop.sh [--no-faults]
 # Env: PIC, PHONE, SERVER (required), SQLITE3, PIC_RELAY_DIR (default $HOME/pic-relay), PIC_NODE,
 # PIC_INTEROP_DEADLINE (seconds the whole run may take, default 420).
@@ -34,7 +36,7 @@ export HOME="$T/home"
 mkdir -p "$HOME/.pic"
 unset PIC_KEY_FD CF_API_TOKEN CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
 export ANTHROPIC_API_KEY=pic-interop-test-key PIC_PI_EXPORT=0 WRANGLER_SEND_METRICS=false
-export PIC_TEST_PASSPHRASE=interop-test-pass
+export PIC_TEST_PASSPHRASE=interop-test-pass PIC_TEST_RC_PUSH_HTTP=1 PIC_TEST_RC_PUSH_GAP_MS=0
 INVITE=interop-invite
 pids=
 wpid=
@@ -183,7 +185,23 @@ printf 'PASS: pairing through the Worker: matching codes, a yes, the phone paire
 
 # ---- a conversation for the phones to see ----------------------------------------------------
 mkdir "$T/log1" "$T/ws"
-"$SERVER" "$T/port.srv" "$T/log1" "$DEADLINE" "sse:$S/text.sse" &
+# The model: the first question at once, the page's prompt slowly (a word every ~300 ms), then at once.
+{
+    ev() { printf 'event: %s\ndata: %s\n\n' "$1" "$2"; }
+    delta() { ev content_block_delta "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"$1\"}}"; }
+    ev message_start '{"type":"message_start","message":{"id":"msg_i","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":5,"output_tokens":1}}}'
+    ev content_block_start '{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}'
+    delta 'Streaming '
+    for w in one two three four five; do
+        for p in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do ev ping '{"type": "ping"}'; done
+        delta "$w "
+    done
+    delta 'done.'
+    ev content_block_stop '{"type":"content_block_stop","index":0}'
+    ev message_delta '{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":12}}'
+    ev message_stop '{"type":"message_stop"}'
+} > "$T/slow.sse"
+"$SERVER" "$T/port.srv" "$T/log1" "$DEADLINE" "sse:$S/text.sse" "slow:$T/slow.sse:40" "sse:$S/text.sse" &
 bg $!
 i=0
 while [ ! -s "$T/port.srv" ]; do
@@ -230,8 +248,14 @@ const { build } = createRequire(process.env.PIC_RELAY_DIR + "/package.json")("es
 await build({ entryPoints: [process.argv[1]], bundle: true, platform: "node", format: "esm", outfile: process.argv[2],
   alias: { "relay-protocol": process.env.PIC_RELAY_DIR + "/src/protocol" }, logLevel: "warning" });
 ' "$here/remote-interop-phone.ts" "$DRV/phone.mjs" || fail "bundling the page's protocol module"
+# The page's push subscription: keys of its own, an endpoint at a loopback push service.
+mkdir "$T/pk" "$T/plog"
+"$SERVER" "$T/pport" "$T/plog" "$DEADLINE" status:201:- status:201:- status:201:- &
+bg $!
+exists "$T/pport"
+"$PHONE" "$T/pk" pushkeys "http://127.0.0.1:$(cat "$T/pport")/push/page" > "$DRV/sub.json"
 offer
-node "$DRV/phone.mjs" "$BASE" "$URL" "Page Phone, Safari" "$DRV" > "$T/page.out" 2> "$T/page.err" &
+PIC_PHONE_PUSH="$DRV/sub.json" node "$DRV/phone.mjs" "$BASE" "$URL" "Page Phone, Safari" "$DRV" > "$T/page.out" 2> "$T/page.err" &
 PG=$!
 bg $PG
 exists "$DRV/code"
@@ -253,6 +277,13 @@ await "$T/page.out" 'prompted' 900
 touch "$DRV/unpair"
 gone $PG
 [ "$rc" = 0 ] || fail "page phone: exit $rc"
+grep -Eq '^live [0-9]+ cleared$' "$T/page.out" || fail "page phone: no live text: $(cat "$T/page.out")"
+await "$T/plog/1.req" 'Content-Length'
+"$PHONE" "$T/pk" pushread "$T/plog/1.req" > "$T/push.json" || fail "page push: does not open"
+[ "$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/push.json'), '\$.v') || '|' || json_extract(readfile('$T/push.json'), '\$.body')")" = '1|Streaming one two three four five done.' ] ||
+    fail "page push: plaintext: $(cat "$T/push.json")"
+[ "$(ls "$T/plog" | grep -c '\.req$')" = 1 ] || fail "page push: $(ls "$T/plog")"
+printf 'PASS: the page module saw the reply'"'"'s live text grow and the committed reply clear it; one push opened with the reply'"'"'s first line\n'
 printf 'PASS: the page module: opened a session, listed, followed (sync) and prompted the scripted model\n'
 i=0
 until [ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ]; do

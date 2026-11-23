@@ -22,6 +22,16 @@ typedef struct pic_secret_ask {
  * stop asking for it). */
 enum { PIC_SECRET_KEY, PIC_SECRET_PASSPHRASE, PIC_SECRET_TYPED };
 
+/* What pic remote install asks of a platform's login_agent. */
+enum { PIC_AGENT_STATE, PIC_AGENT_INSTALL, PIC_AGENT_REMOVE };
+typedef struct pic_login_agent {
+    const char *const *argv; /* INSTALL: the program (an absolute path) and its arguments, NULL-ended */
+    const char *log;         /* INSTALL: the file its output is appended to */
+    char kind[16];           /* out: the mechanism ("launchd", "systemd", "cron", a no-OS build's own) */
+    char where[1024];        /* out: what it keeps (a file, or "crontab") */
+    int started;             /* out, INSTALL: the system has started it now as well */
+} pic_login_agent;
+
 typedef struct pic_platform {
     /* Wall-clock time in ns since the Unix epoch, or -1 when unknown. */
     int64_t (*wall_ns)(void);
@@ -78,6 +88,14 @@ typedef struct pic_platform {
     int (*watch)(const char *path);
     void (*watch_clear)(int fd);
     void (*watch_end)(int fd);
+    /* The one login agent pic keeps: the system runs AGENT->argv whenever this user logs in (or
+     * the machine starts, where that is all it offers), and again when it fails, with its output
+     * appended to AGENT->log. OP: PIC_AGENT_INSTALL replaces any earlier one and starts it now
+     * where the mechanism can; PIC_AGENT_REMOVE removes it and stops what the system started;
+     * PIC_AGENT_STATE only looks. AGENT->kind and ->where are filled in each case. 1 when one is
+     * installed (STATE, INSTALL) or was removed (REMOVE), 0 when none, or -1 with err. NULL: this
+     * platform has no way to start a program at login. */
+    int (*login_agent)(int op, pic_login_agent *agent, char *err, size_t errcap);
 } pic_platform;
 
 /* This machine's: POSIX clocks, getentropy, flock, the filesystem. */
@@ -98,6 +116,12 @@ long pic_tty_answer(const char *prompt, char *buf, size_t cap);
  * Keychain", "your keyring", "~/.pic/master.key", "a passphrase"); NULL: the
  * place a key moved off a passphrase goes (the keychain, else the file). */
 const char *pic_host_where(const char *source);
+/* Host only: opens TARGET, an http, https, file or mailto address, in the
+ * program the system gives it (open on macOS, xdg-open elsewhere), by its
+ * absolute path and never through a shell, detached and with its output
+ * dropped. 0 when the opener was started; -1 when there is none or TARGET is
+ * refused. Dev builds run PIC_TEST_BROWSER instead when it is set. */
+int pic_host_open(const char *target);
 /* The err pic_tty_secret gives when there is no terminal to ask on. */
 #define PIC_NO_TERMINAL "no terminal to ask on"
 /* From now on this process never asks on the terminal (RPC mode, whose client owns the terminal

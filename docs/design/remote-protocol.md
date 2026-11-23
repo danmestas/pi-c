@@ -1,7 +1,16 @@
 # Remote control, stage 2: the relay protocol
 
-Status: accepted; nothing landed. Stage 1 (the inbox, `pic attach`, ssh) is in
-[grapevine](grapevine.md) and [the inbox](../dev/inbox.md).
+Status: accepted; landed. Tether (ticket ed086ebc04) is remote control of a running pic from a
+phone: a phone is one more sender and observer of the journal, through ssh (stage 1, `pic attach`
+and `pic send`, in [grapevine](grapevine.md) and [the inbox](../dev/inbox.md)) or through a relay
+that sees only ciphertext (this note). Done: ssh; pairing, `pic remote` and the phone page at
+`remote.zeitforge.app` (`pic-relay`); the reply streamed as it is written; Web Push when a request
+ends; `/rc` in one step with a short link and QR code per conversation; the interface following a
+phone's request; a login agent (`pic remote install`) so `pic remote` comes back after a restart.
+The invariants are in [the relay side](../dev/remote.md), the user's view in
+[remote control](../manual/remote-control.md). Deferred: durable questions (an approval answered
+from the phone), and with them a "needs input" notification, which waits for that work; images
+and other commands from the phone; opening the relay beyond invitations (open question 1).
 
 Tier: bundled (`pic remote`, pairing in `/rc`, push; seams: the inbox and the read view), external
 (the relay and the phone page, repository `pic-relay`). Clock: pi, os. Record: a `pic_inbox` row or
@@ -1015,3 +1024,6 @@ matches these.
   and resets `rev` with each new session (section 4).
 - Push uses one service worker registration per paired computer, scoped `/push/DEVICE/`; the
   notification's `tag` is the device id and the conversation (section 5). No change on the wire.
+- The link `/rc` shows names the conversation by its id alone, `/#s=ID&c=DEVICE` (no journal path,
+  so its QR code stays small and the link reveals no path); the page opens the conversation of
+  its list whose name ends `/ID`. A notification's link still carries the full name (section 5).

@@ -46,3 +46,5 @@ PIC_TEST_RC_PUSH_HTTP test seam: pic remote takes a push subscription at http://
 PIC_TEST_RC_PUSH_GAP_MS test seam: the least time between two notifications for one conversation (dev builds only)
 --new-session internal: pic remote's pic submit for a new conversation with the id it chose
 --detached internal: /rc starts pic remote with the key on an inherited pipe
+--login internal: the login agent (pic remote install) starts pic remote, which then waits or leaves instead of failing
+PIC_TEST_AGENT test seam: KIND:DIR, the login agent's mechanism and a directory of stand-ins for launchctl, systemctl and crontab, so no test touches the real ones
