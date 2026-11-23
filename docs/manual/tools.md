@@ -2,7 +2,8 @@
 
 A reply can call the tools a request offers (`--tools`, setting `defaultTools`; see [the command
 line reference](../reference/cli.md)). How each call is journaled is in
-[durability](../dev/durability.md).
+[durability](../dev/durability.md). Beside Pi's tools, `send_message` lets a conversation message
+another ([peers](peers.md)).
 
 ## Parallel tool calls
 

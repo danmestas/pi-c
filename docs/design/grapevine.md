@@ -1,6 +1,6 @@
 # Grapevine: talking to a running pic
 
-Status: accepted; stages 1 to 3 landed (see [the inbox](../dev/inbox.md))
+Status: accepted; stages 1 to 4 landed (see [the inbox](../dev/inbox.md)); tether is its own work
 
 Grapevine lets one process reach a conversation that another pic process is working: send it a
 command, read what it has done, and get an answer back. It follows [keel](keel.md) and comes before
@@ -343,6 +343,13 @@ Each stage is one landing with its manual topic, reference rows and changelog li
    steers it; `/resume` marks a conversation whose lease another pic holds (`live` in `pic
    sessions --json`). `pic attach` reports a request whose owner died as `agent_end` with status
    `interrupted`, and the terminal offers to resume it.
+   Stage 4 as built: the tool is `send_message` (`to`, `message`, optional `workspace`), off by
+   default (`--tools +send_message`); it sends Pi's `prompt` with `streamingBehavior` `followUp`,
+   framed by the sender, so the receiver's core needs no frame of its own. Hops and wakes are
+   derived from the inbox rows that started or joined a request (no new columns); a woken request
+   is keyed `inbox:KEY` and runs on the conversation's last model. `picu_workspace` (path to
+   journal, touched at every open) finds another workspace; `pic_meta.journal_id` names a journal
+   in senders and keys.
 4. **Peers and waking.** The send tool (replay-safe, key from its effect), the peer frame, hops,
    `origin` for hooks, other workspaces through `picu_workspace`, and the wake component with
    `grapevine.wake` and `grapevine.maxWakes`. Tests: two scripted conversations, one sends to the

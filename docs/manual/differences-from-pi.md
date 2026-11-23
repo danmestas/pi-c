@@ -7,6 +7,8 @@ here.
 
 - A session is a conversation in the journal, not a file; `pic export --pi` writes Pi session lines
   when you need them.
+- A conversation can message another with the `send_message` tool, which Pi does not have; it is
+  not among the default four ([peers](peers.md)).
 - pic has no extensions. Subscription sign-in covers OpenAI's Sign in with ChatGPT and OpenRouter;
   Pi's other sign-ins reuse first-party client ids or are refused by their providers' terms, so pic
   leaves them out ([subscription sign-in](sign-in.md)).

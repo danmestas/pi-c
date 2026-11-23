@@ -1,7 +1,7 @@
 # The inbox
 
 How a message from another process reaches a running conversation, and how another process
-follows it: grapevine stages 1 to 3 ([the design](../design/grapevine.md)). The user's view is in
+follows it: grapevine stages 1 to 4 ([the design](../design/grapevine.md)). The user's view is in
 [remote control](../manual/remote-control.md).
 
 ## The table
@@ -13,9 +13,9 @@ follows it: grapevine stages 1 to 3 ([the design](../design/grapevine.md)). The 
 | `msg_key` | the sender's idempotency key, unique, never forgotten |
 | `command_hash` | SHA3-256 of `session_id`, `sender` and `command`: the same key and hash is a retry; any other a conflict |
 | `session_id` | the receiving conversation, resolved when sent |
-| `sender` | `cli` (`pic send`) or `attach` (`pic attach -i`) |
+| `sender` | `cli` (`pic send`), `attach` (`pic attach -i`), `remote:DEVICE`, or `session:JOURNAL_ID/CONVERSATION` (`send_message`) |
 | `command` | one Pi RPC command line (`prompt`, `steer`, `follow_up`, `abort`); NULL once pruned |
-| `hops` | 0 until peers send (stage 4) |
+| `hops` | 0 from a person or script; from a peer, its request's hops plus one |
 | `target` | an abort's request: the conversation's admitted one when it was sent |
 | `created_ms`, `expires_ms` | when it was accepted; after `expires_ms` it is expired, never run |
 | `state` | `pending`, `delivered`, `refused` or `expired` |
@@ -115,3 +115,27 @@ twice a second (`pic_lease_holder`, shared, an instant). Free for 2 s (the gap b
 and a spawned `pic run` is shorter), the request is reported `agent_end` with status
 `interrupted`; once the lease is held again, or an entry of it is shown, `agent_start` goes out
 again. Nothing is recovered or written: the next pic to take the lease does that.
+
+## Peers and waking
+
+`send_message` (`src/peer.c`, bundled) runs as any tool, possibly in a parallel batch's child: it
+opens its own journal narrowly to read its call (`pic_tool_hooks` carries the journal, effect and
+input) and the receiver's to insert one row, key `fx:JOURNAL_ID:EFFECT`, so a replay after a crash
+finds the row and sends nothing new (it is in the replay-safe list). `JOURNAL_ID` is
+`pic_meta.journal_id`, random, written by the first full open. Another workspace's journal is the
+one `picu_workspace` names for its real path.
+
+A request's hops are not stored: `pic_inbox_hops` takes the most of the delivered rows that
+started it (`submission_id`), joined it (a `pic_queued` row of it) or became it (`queued-ID`). A
+message over the limit (`grapevine.maxHops`, the sender passes it) is refused at accept, writing
+nothing.
+
+The wake component, after a row stays `pending` in a conversation with nothing admitted and no
+lease, spawns `pic --db J --workspace W run --session ID` in a session of its own when
+`grapevine.wake` is on. `pic run --session` with nothing admitted calls `pic_inbox_wake`: the oldest
+pending prompt is refused when `grapevine.maxWakes` requests keyed `inbox:` came after the last
+request a person made there, or when a `UserPromptSubmit` hook blocks it (origin: its sender);
+otherwise it is admitted with `pic_submit_hooked` as `inbox:KEY` on the conversation's last model,
+and then settled `delivered` with that `submission_id`. Fault point `inbox_wake` (arrival 1) is
+between the two: the row stays pending and the request admitted, and the next delivery of that row
+(`inbox_deliver_one`) finds `inbox:KEY` and settles it as that request instead of running it again.

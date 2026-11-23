@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "ignore.h"
+#include "peer.h"
 #include "pic.h"
 
 #define MAX_BYTES 51200
@@ -41,8 +42,8 @@
 
 /* ---- the tool selection ------------------------------------------------------ */
 
-#define NTOOLS 7
-static const char *const sr_builtin[NTOOLS] = {"read", "bash", "edit", "write", "grep", "find", "ls"};
+#define NTOOLS 8
+static const char *const sr_builtin[NTOOLS] = {"read", "bash", "edit", "write", "grep", "find", "ls", "send_message"};
 static const char *const default_tools[] = {"read", "bash", "edit", "write"};
 
 static int configured;
@@ -312,7 +313,7 @@ static const char schema_ls[] =
 char *pic_toolset_schemas(void) {
     const char *frag[NTOOLS] = {pic_tool_schema_read, pic_tool_schema_bash, pic_tool_schema_edit,
                                 pic_tool_schema_write, schema_grep,         schema_find,
-                                schema_ls};
+                                schema_ls,           pic_peer_schema};
     size_t len = 3;
     char *out, *p;
     ensure_default();
@@ -1459,6 +1460,9 @@ char *pic_toolset_run(const char *workspace, const char *tool, const pic_tool_ar
             return NULL;
         }
         return fail_(is_error, "Tool %s not found%s", tool, "");
+    }
+    if (strcmp(tool, "send_message") == 0) {
+        return pic_peer_send(workspace, args, hooks, is_error);
     }
     if (!search) {
         return pic_tool_run(workspace, tool, args, hooks, is_error);

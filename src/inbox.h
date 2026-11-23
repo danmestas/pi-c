@@ -19,6 +19,8 @@
 #define PIC_INBOX_PENDING_ROWS 100           /* per conversation */
 #define PIC_INBOX_PENDING_BYTES (64LL << 20) /* per conversation */
 #define PIC_INBOX_KEEP_MS (7LL * 86400000LL) /* a settled row's command and response */
+#define PIC_INBOX_MAX_HOPS 8                 /* grapevine.maxHops's default */
+#define PIC_INBOX_MAX_WAKES 3                /* grapevine.maxWakes's default */
 /* Pi's answer to a prompt that does not say how to join the running request */
 #define PIC_INBOX_BUSY "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
 
@@ -26,8 +28,10 @@ typedef struct {
     const char *session; /* the conversation's id, resolved by the caller */
     const char *key;     /* the idempotency key; NULL: a random one */
     const char *line;    /* one Pi RPC command line: prompt, steer, follow_up or abort */
-    const char *sender;  /* "cli", "attach" */
+    const char *sender;  /* "cli", "attach", "remote:DEVICE", "session:JOURNAL_ID/CONVERSATION" */
     long expires_s;      /* 0: the default for its type */
+    long hops;           /* 0 from a person or script; a peer's request's hops plus one */
+    long max_hops;       /* refused over this (grapevine.maxHops); 0: PIC_INBOX_MAX_HOPS */
 } pic_inbox_msg;
 
 /* Accepts M in one transaction and rings the bell. A known key with the same
@@ -55,6 +59,18 @@ int pic_inbox_withdraw(pic_store *s, const char *key, const char *why);
 void pic_inbox_poll(pic_store *s);
 /* Stops the watch; pic_run calls it as it returns. */
 void pic_inbox_stop(void);
+/* The hops of request SUBMISSION: the most of the messages that started or joined it (0 when
+ * none did), so what it sends carries one more. -1 on an error. */
+long long pic_inbox_hops(pic_store *s, long long submission);
+
+/* pic run --session SESSION with nothing admitted there (waking, docs/design/grapevine.md): the
+ * oldest pending prompt becomes a request, keyed inbox:KEY, after the UserPromptSubmit hooks see
+ * it with its sender as origin. Refused instead (on its row, with the reason) when a hook blocks it
+ * or MAX_WAKES (0: PIC_INBOX_MAX_WAKES) requests were started this way since a person's last
+ * prompt; expired when its time has passed. 1: admitted, its request in s->running; 0: none to
+ * admit; -1: an error (s->err). */
+int pic_inbox_wake(pic_store *s, const char *session, long max_wakes);
+
 /* Retention, run where pic prunes: pending rows past their expiry become
  * expired; settled rows older than PIC_INBOX_KEEP_MS lose their command
  * and response, keeping key, hash and state. 0 or -1. */

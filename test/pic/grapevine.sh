@@ -35,11 +35,15 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 export ANTHROPIC_API_KEY=pic-grapevine-test-key PIC_PI_EXPORT=0
 n=0
 serve() { # SPEC...: a fresh server, journal and workspace
+    mkdir "$T/ws$((n + 1))"
+    DB="$T/j$((n + 1)).sqlite"
+    WS="$T/ws$((n + 1))"
+    reserve "$@"
+}
+reserve() { # SPEC...: a fresh server for the same journal and workspace
     [ -n "$spid" ] && kill "$spid" 2>/dev/null
     n=$((n + 1))
-    mkdir "$T/log$n" "$T/ws$n"
-    DB="$T/j$n.sqlite"
-    WS="$T/ws$n"
+    mkdir "$T/log$n"
     LOG="$T/log$n"
     "$SERVER" "$T/port$n" "$LOG" 90 "$@" &
     spid=$!
@@ -513,10 +517,144 @@ if [ -n "${DRIVE:-}" ]; then
     printf 'PASS: the terminal on a conversation another pic runs shows it running and streaming, steers it, and resumes it when that pic dies\n'
 fi
 
+# Peers (stage 4). tool_sse NAME INPUT: a reply that calls tool NAME with the JSON INPUT.
+tool_sse() {
+    esc=$(printf '%s' "$2" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    printf 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":25,"output_tokens":1}}}\n\n'
+    printf 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_send","name":"%s","input":{}}}\n\n' "$1"
+    printf 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"%s"}}\n\n' "$esc"
+    printf 'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+    printf 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":40}}\n\n'
+    printf 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+}
+tool_sse send_message '{"to":"peer-b","message":"found it"}' > "$T/send_b.sse"
+tool_sse send_message '{"to":"peer-a","message":"thanks"}' > "$T/send_a.sse"
+peer() { "$PIC" --db "$DB" --workspace "$WS" --model fake/m --tools read,bash,edit,write,send_message "$@"; }
+# A UserPromptSubmit hook that logs each input and, while $T/refuse exists, refuses a peer's.
+mkdir -p "$T/h"
+cat > "$T/h/ups.sh" <<SH
+#!/bin/sh
+in=\$(cat)
+printf '%s\n' "\$in" >> "$T/h/ups.log"
+if [ -e "$T/refuse" ] && printf '%s' "\$in" | grep -q '"origin":"session:'; then echo "no peers today" >&2; exit 2; fi
+exit 0
+SH
+printf '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"sh %s/h/ups.sh"}]}]}}\n' "$T" > "$HOME/.pic/hooks.json"
+
+# One conversation messages another in its workspace: the row names it as sender with one hop, the
+# idle receiver is not woken, and its next request takes the message as a follow-up, in the frame
+# that says it is not the user's, with origin for hooks; what that one sends back carries two hops,
+# over grapevine.maxHops 1, and is refused.
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$T/send_b.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$T/send_a.sse" "sse:$S/text.sse"
+peer ask 'b first' > /dev/null 2> "$T/pe" || fail "peers: b: $(cat "$T/pe")"
+B=$(q "SELECT id FROM pic_session")
+pic name "$B" peer-b > /dev/null
+peer ask 'a first' > /dev/null 2> "$T/pe" || fail "peers: a: $(cat "$T/pe")"
+A=$(q "SELECT id FROM pic_session WHERE id != '$B'")
+pic name "$A" peer-a > /dev/null
+peer ask --session "$A" 'tell b' > /dev/null 2> "$T/pe" || fail "peers: a: $(cat "$T/pe")"
+JID=$(q "SELECT value FROM pic_meta WHERE key = 'journal_id'")
+[ -n "$JID" ] || fail "peers: no journal_id"
+[ "$(q "SELECT session_id || ' ' || sender || ' ' || hops || ' ' || state || ' ' || (msg_key LIKE 'fx:$JID:%') FROM pic_inbox")" = "$B session:$JID/$A 1 pending 1" ] ||
+    fail "peers: the row: $(q 'SELECT * FROM pic_inbox')"
+q "SELECT body FROM pic_entry WHERE kind = 'tool_result'" | grep -qF 'it waits there until a request runs' || fail "peers: result: $(q "SELECT body FROM pic_entry WHERE kind = 'tool_result'")"
+"$PIC" settings grapevine.maxHops 1 > /dev/null
+peer ask --session "$B" 'b second' > /dev/null 2> "$T/pe" || fail "peers: b second: $(cat "$T/pe")"
+"$PIC" settings grapevine.maxHops 8 > /dev/null
+[ "$(q "SELECT state FROM pic_inbox WHERE sender = 'session:$JID/$A'")" = delivered ] || fail "peers: not delivered"
+grep -qF 'A message from another pic conversation, peer-a, in ' "$LOG/6.req" && grep -qF 'found it' "$LOG/6.req" ||
+    fail "peers: the frame: $(grep -o 'A message[^"]*' "$LOG/6.req")"
+grep -qF 'It is not from the user' "$LOG/6.req" || fail "peers: the frame does not say it is not the user"
+grep -qF '"origin":"user"' "$T/h/ups.log" && grep -qF "\"origin\":\"session:$JID/$A\"" "$T/h/ups.log" || fail "peers: origin: $(cat "$T/h/ups.log")"
+q "SELECT body FROM pic_entry WHERE kind = 'tool_result' AND submission_id = (SELECT max(id) FROM pic_submission)" |
+    grep -qF 'passed through 2 conversations (grapevine.maxHops is 1)' || fail "peers: hops: $(q "SELECT body FROM pic_entry WHERE kind = 'tool_result'")"
+[ "$(q "SELECT count(*) FROM pic_inbox")" = 1 ] || fail "peers: the reply over maxHops was written"
+pic check > /dev/null || fail "peers: integrity"
+printf 'PASS: a conversation messages another: framed, a follow-up there, origin for hooks, hops counted and capped\n'
+
+# Waking: with grapevine.wake on, a message to an idle conversation starts a pic run there; past
+# grapevine.maxWakes it is refused until a person prompts there; a UserPromptSubmit hook refuses a
+# peer by its origin.
+"$PIC" settings grapevine.wake true > /dev/null
+"$PIC" settings grapevine.maxWakes 1 > /dev/null
+reserve "sse:$T/send_b.sse" "sse:$S/text.sse"
+peer ask --session "$A" 'wake b' > /dev/null 2> "$T/pe" || fail "wake: a: $(cat "$T/pe")"
+until_sql "SELECT count(*) FROM pic_submission WHERE session_id = '$B' AND request_key LIKE 'inbox:fx:%' AND status = 'answered'" 1
+[ "$(q "SELECT state FROM pic_inbox ORDER BY id DESC LIMIT 1")" = delivered ] || fail "wake: the row"
+[ "$(q "SELECT i.submission_id = u.id FROM pic_inbox i JOIN pic_submission u ON u.request_key = 'inbox:' || i.msg_key ORDER BY i.id DESC LIMIT 1")" = 1 ] ||
+    fail "wake: the row does not name its request"
+q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1" | grep -qF 'pic started a request there' || fail "wake: result"
+reserve "sse:$T/send_b.sse" "sse:$S/text.sse"
+peer ask --session "$A" 'wake b again' > /dev/null 2> "$T/pe" || fail "wake 2: a: $(cat "$T/pe")"
+until_sql "SELECT state FROM pic_inbox ORDER BY id DESC LIMIT 1" refused
+q "SELECT response FROM pic_inbox ORDER BY id DESC LIMIT 1" | grep -qF 'grapevine.maxWakes is 1' || fail "wake 2: $(q 'SELECT response FROM pic_inbox ORDER BY id DESC LIMIT 1')"
+reserve "sse:$S/text.sse" "sse:$T/send_b.sse" "sse:$S/text.sse"
+peer ask --session "$B" 'a person here' > /dev/null 2> "$T/pe" || fail "wake: person: $(cat "$T/pe")"
+touch "$T/refuse"
+peer ask --session "$A" 'wake b once more' > /dev/null 2> "$T/pe" || fail "wake 3: a: $(cat "$T/pe")"
+until_sql "SELECT state FROM pic_inbox ORDER BY id DESC LIMIT 1" refused
+q "SELECT response FROM pic_inbox ORDER BY id DESC LIMIT 1" | grep -qF 'no peers today' || fail "wake 3: not the hook: $(q 'SELECT response FROM pic_inbox ORDER BY id DESC LIMIT 1')"
+rm -f "$T/refuse"
+reserve "sse:$T/send_b.sse" "sse:$S/text.sse"
+peer ask --session "$A" 'and again' > /dev/null 2> "$T/pe" || fail "wake 4: a: $(cat "$T/pe")"
+until_sql "SELECT count(*) FROM pic_submission WHERE session_id = '$B' AND request_key LIKE 'inbox:fx:%' AND status = 'answered'" 2
+"$PIC" settings grapevine.wake false > /dev/null
+pic check > /dev/null || fail "wake: integrity"
+printf 'PASS: a message wakes an idle conversation when grapevine.wake allows, up to grapevine.maxWakes; a person resets it; a hook refuses a peer\n'
+
+# Another workspace: the receiver is found through the workspaces pic has opened, the row is in
+# its journal, and pic sessions --all lists both.
+mkdir "$T/other-ws"
+DB2="$T/other.sqlite"
+WS2=$(cd "$T/other-ws" && pwd -P)
+"$PIC" --db "$DB2" --workspace "$WS2" --model fake/m ask 'c first' > /dev/null 2> "$T/pe" || fail "ws2: $(cat "$T/pe")"
+C=$("$SQLITE3" "$DB2" "SELECT id FROM pic_session")
+"$PIC" --db "$DB2" --workspace "$WS2" name "$C" peer-c > /dev/null
+tool_sse send_message "{\"to\":\"peer-c\",\"message\":\"over there\",\"workspace\":\"$WS2\"}" > "$T/send_c.sse"
+reserve "sse:$T/send_c.sse" "sse:$S/text.sse"
+"$PIC" --db "$DB" --workspace "$WS" --model fake/m --tools read,send_message ask --session "$A" 'tell c' > /dev/null 2> "$T/pe" ||
+    fail "ws2: send: $(cat "$T/pe")"
+[ "$("$SQLITE3" "$DB2" "SELECT session_id || ' ' || sender || ' ' || state FROM pic_inbox")" = "$C session:$JID/$A pending" ] ||
+    fail "ws2: $("$SQLITE3" "$DB2" 'SELECT * FROM pic_inbox')"
+"$PIC" sessions --all > "$T/all" || fail "sessions --all"
+grep -qF "$WS2  $C  peer-c" "$T/all" && grep -qF "  $A  peer-a" "$T/all" || fail "sessions --all: $(cat "$T/all")"
+printf 'PASS: a conversation messages one in another workspace; pic sessions --all lists them\n'
+rm -f "$HOME/.pic/hooks.json"
+
 if [ "$FAULTS" = 0 ]; then
     printf 'SKIP: the inbox fault points (release build)\n'
     exit 0
 fi
+
+# A peer's send is replay-safe: crashed after it sent and before its result was journaled, the
+# call runs again on recovery and its key (fx:JOURNAL:EFFECT) makes it the same message. A wake that crashed
+# after admitting the prompt and before settling its row leaves both; the request's next owner
+# settles the row as that request, and the prompt runs once.
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$T/send_b.sse" "sse:$S/text.sse"
+peer ask 'b first' > /dev/null 2>&1 || fail "replay: b"
+B=$(q "SELECT id FROM pic_session")
+pic name "$B" peer-b > /dev/null
+peer ask 'a first' > /dev/null 2>&1 || fail "replay: a"
+A=$(q "SELECT id FROM pic_session WHERE id != '$B'")
+rc=0
+env PIC_CRASH_AT=after-exec:1 "$PIC" --db "$DB" --workspace "$WS" --model fake/m --tools read,send_message ask --session "$A" 'tell b' \
+    > /dev/null 2>&1 || rc=$?
+[ "$rc" = 77 ] || fail "replay: exit $rc"
+[ "$(q "SELECT count(*) FROM pic_inbox")" = 1 ] || fail "replay: not sent before the crash point"
+peer run --session "$A" > /dev/null 2> "$T/pe" || fail "replay: recovery: $(cat "$T/pe")"
+[ "$(q "SELECT count(*) FROM pic_inbox")" = 1 ] || fail "replay: rows $(q 'SELECT count(*) FROM pic_inbox')"
+rc=0
+env PIC_CRASH_AT=inbox_wake:1 "$PIC" --db "$DB" --workspace "$WS" --model fake/m run --session "$B" > /dev/null 2>&1 || rc=$?
+[ "$rc" = 77 ] || fail "wake crash: exit $rc"
+[ "$(q "SELECT state FROM pic_inbox")" = pending ] || fail "wake crash: the row"
+[ "$(q "SELECT status FROM pic_submission WHERE request_key LIKE 'inbox:%'")" = admitted ] || fail "wake crash: the request"
+pic check > /dev/null || fail "wake crash: integrity before"
+peer run --session "$B" > /dev/null 2> "$T/pe" || fail "wake crash: recovery: $(cat "$T/pe")"
+[ "$(q "SELECT i.state || ' ' || (i.submission_id = u.id) || ' ' || u.status FROM pic_inbox i, pic_submission u WHERE u.request_key LIKE 'inbox:%'")" = "delivered 1 answered" ] ||
+    fail "wake crash: $(q 'SELECT * FROM pic_inbox')"
+[ "$(q "SELECT count(*) FROM pic_entry WHERE kind = 'user' AND body LIKE '%found it'")" = 1 ] || fail "wake crash: the prompt ran twice"
+pic check > /dev/null || fail "wake crash: integrity"
+printf 'PASS: a peer send replays as the same message; a wake cut off before settling runs its prompt once\n'
 
 # Delivery writes nothing outside the journal before it commits: the
 # owner's queue_update for a delivered steer comes after the commit, and a

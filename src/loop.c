@@ -838,7 +838,7 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
     char name[48], *images = NULL;
     partial_ctx pctx = {s, call_id, tool, input};
     pic_tool_hooks hooks = {exec_seconds, commit_started, &ctx, plan, plan_len, name, &output, fetch_output, &image,
-                            emit_partial, &pctx, NULL};
+                            emit_partial, &pctx, NULL, sqlite3_db_filename(s->db, "main"), (long long)effect, input};
     pic_image attached;
     int is_error = 0, failed;
     char *result;
@@ -1696,7 +1696,8 @@ static int run_parallel(pic_store *s, const char *workspace, int exec_seconds, s
         it->partial = (partial_ctx){s, p->call_id ? p->call_id : "", p->tool, it->input};
         (void)snprintf(it->name, sizeof it->name, "pic:output/%lld", (long long)p->effect);
         it->hooks = (pic_tool_hooks){exec_seconds, commit_started, &it->started, p->plan, p->plan_len, it->name,
-                                     &it->output, fetch_output, &it->image, emit_partial, &it->partial, NULL};
+                                     &it->output, fetch_output, &it->image, emit_partial, &it->partial, NULL,
+                                     sqlite3_db_filename(s->db, "main"), (long long)p->effect, it->input};
         if (p->path && (strcmp(p->tool, "read") == 0 || strcmp(p->tool, "edit") == 0 || strcmp(p->tool, "write") == 0)) {
             it->key = pic_tool_path_key(workspace, p->path);
             it->started.path = strcmp(p->tool, "read") != 0 ? it->key : NULL;
@@ -1894,7 +1895,7 @@ static int record_reply(pic_store *s, sqlite3_int64 submission, sqlite3_int64 ge
                      " SELECT ?1, row_number() OVER (ORDER BY key) - 1,"
                      " coalesce(json_extract(value,'$.id'),''), coalesce(json_extract(value,'$.name'),''),"
                      " coalesce(json(json_extract(value,'$.arguments')),'null'),"
-                     " coalesce(json_extract(value,'$.name') IN ('read','write','edit','grep','find','ls'), 0), 'intent'"
+                     " coalesce(json_extract(value,'$.name') IN ('read','write','edit','grep','find','ls','send_message'), 0), 'intent'"
                      " FROM json_each(?2) WHERE json_extract(value,'$.type')='toolCall'",
                      "it", entry, r->neutral) != 0) {
             return -1;

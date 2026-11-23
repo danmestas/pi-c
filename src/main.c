@@ -26,6 +26,7 @@
 #include "help.h"
 #include "hooks.h"
 #include "inbox.h"
+#include "peer.h"
 #include "listings.h"
 #include "input.h"
 #include "net.h"
@@ -1921,7 +1922,7 @@ static int hook_conversation(pic_store *s, const char *session, char sid[64], in
     if (pic_hooks_session_start(s, sid, session ? "resume" : "startup") != 0) {
         return -1;
     }
-    return pic_hooks_prompt(s, sid, text, first) == 0 ? 0 : -1;
+    return pic_hooks_prompt(s, sid, text, NULL, first) == 0 ? 0 : -1;
 }
 
 /* A standalone process (not the line mode, not a terminal's child) ends the
@@ -3503,6 +3504,11 @@ int main(int argc, char **argv) {
         }
         pic_proc_scope(ws, NULL);
     }
+    {
+        char self[PATH_MAX];
+        self_path(argv[0], self, sizeof self);
+        pic_peer_self(self); /* a peer's wake runs this pic */
+    }
     if (print_mode) {
         if (session_id && !rpc_session) { /* Pi: the conversation with this id, else a new one under it */
             if (session_id_exists(&s, session_id)) {
@@ -3677,6 +3683,8 @@ int main(int argc, char **argv) {
         rc = pic_session_log_json(&s, argc - i == 3 ? argv[i + 2] : "latest", stdout);
     } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 1) {
         rc = pic_sessions(&s, stdout);
+    } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 2 && strcmp(argv[i + 1], "--all") == 0) {
+        rc = pic_peer_sessions_all(stdout, s.err, sizeof s.err); /* every workspace's: what send_message can reach */
     } else if (strcmp(argv[i], "log") == 0 && argc - i <= 2) {
         rc = pic_session_log(&s, argc - i == 2 ? argv[i + 1] : "latest", stdout);
     } else if (strcmp(argv[i], "name") == 0 && argc - i == 3) {
@@ -3792,9 +3800,16 @@ int main(int argc, char **argv) {
                 sqlite3_finalize(q);
             }
             s.session_only = 1;
-            if (rc == 0 && !s.running) {
-                (void)snprintf(s.err, sizeof s.err, "conversation %s has no unfinished request", sid);
-                rc = -1;
+            if (rc == 0 && !s.running) { /* a prompt waiting in its inbox: a wake (docs/design/grapevine.md) */
+                char *mw = pic_setting("grapevine.maxWakes");
+                int woke = pic_inbox_wake(&s, sid, mw ? strtol(mw, NULL, 10) : 0);
+                free(mw);
+                if (woke < 0) {
+                    rc = -1;
+                } else if (woke == 0) {
+                    (void)snprintf(s.err, sizeof s.err, "conversation %s has no unfinished request", sid);
+                    rc = -1;
+                }
             }
         }
         if (rc == 0) {

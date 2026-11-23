@@ -165,7 +165,8 @@ See [remote control](../manual/remote-control.md) for the relay.
 
 ### Sessions and export
 
-- `pic sessions [--json]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.
+- `pic sessions [--json | --all]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.
+  `--all`: the conversations of every workspace pic has opened, with the workspace first.
   `pic sessions` shows each conversation's id, name, time, requests, the model its last request
   used, its first message, and `(last request failed)` when it did (`pic log ID` says why).
 - `pic tree --json [ID]`: the requests of ID's conversation tree, branches included.
@@ -273,8 +274,9 @@ Used by the terminal interface, the tests and scripts; not meant to be typed.
 
 ### Options in detail
 
-- `--tools`, `-t LIST`: a comma list of read, bash, edit, write, grep, find, ls: only these; `*`
-  patterns work. A list of only `+name`/`-name` entries changes the default four instead. The
+- `--tools`, `-t LIST`: a comma list of read, bash, edit, write, grep, find, ls, send_message: only
+  these; `*` patterns work. A list of only `+name`/`-name` entries changes the default four instead
+  (`+send_message` adds [peers](../manual/peers.md)' tool). The
   `defaultTools` setting takes the same entries (default read,bash,edit,write).
 - `--thinking LEVEL`: the model's supported levels only. Default: the setting
   `thinkingLevel:MODEL`, then `defaultThinkingLevel`, else medium.
