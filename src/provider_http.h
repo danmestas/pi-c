@@ -116,8 +116,7 @@ typedef struct pic_provider_probe {
 } pic_provider_probe;
 
 typedef struct pic_provider_adapter {
-    pic_api api;      /* the models.h API this adapter serves */
-    const char *name; /* its wire name, as pic_api_name gives it and replies record */
+    const char *name; /* the wire API it serves, as pic_model.api names it and replies record */
     /* Makes *P the provider for the resolved model M: reply, summarize, count
      * (NULL where the API has no counter), free, state and context_window.
      * URL, when not NULL, replaces the model's endpoint (tests). */
@@ -137,11 +136,10 @@ typedef struct pic_provider_adapter {
     const pic_provider_probe *probe;
 } pic_provider_adapter;
 
-/* Registers A (static storage) for its API; a later one for the same API
- * replaces it. 0, or -1 when the table is full. Before any store opens. */
+/* Registers A (static storage) for its API (its name); a later one for the
+ * same API replaces it. 0, or -1 when the table is full. Before any store opens. */
 int pic_provider_register(const pic_provider_adapter *a);
-/* The adapter registered for API, or for wire name NAME; NULL when none. */
-const pic_provider_adapter *pic_provider_adapter_for(pic_api api);
+/* The adapter registered for wire name NAME; NULL when none. */
 const pic_provider_adapter *pic_provider_adapter_named(const char *name);
 /* The content shape called NAME: core's own (pi, pi-images) or a registered
  * adapter's; NULL when none. */

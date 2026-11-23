@@ -15,26 +15,31 @@
 #include "input.h"
 #include "sqlite3.h"
 
+#define API_MESSAGES "anthropic-messages"
+#define API_CHAT "openai-completions"
+#define API_RESPONSES "openai-responses"
+#define API_GEMINI "google-generative-ai"
+
 typedef struct {
     const char *name, *base_url, *key_env;
-    pic_api api;
+    const char *api; /* Pi's wire API name */
 } provider_def;
 
 static const provider_def providers[] = {
-    {"anthropic", "https://api.anthropic.com", "ANTHROPIC_API_KEY", PIC_API_ANTHROPIC},
-    {"openai", "https://api.openai.com/v1", "OPENAI_API_KEY", PIC_API_RESPONSES},
-    {"openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", PIC_API_CHAT},
-    {"xai", "https://api.x.ai/v1", "XAI_API_KEY", PIC_API_RESPONSES},
-    {"groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", PIC_API_CHAT},
-    {"cerebras", "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", PIC_API_CHAT},
-    {"deepseek", "https://api.deepseek.com", "DEEPSEEK_API_KEY", PIC_API_CHAT},
-    {"together", "https://api.together.ai/v1", "TOGETHER_API_KEY", PIC_API_CHAT},
-    {"fireworks", "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY", PIC_API_CHAT},
-    {"huggingface", "https://router.huggingface.co/v1", "HF_TOKEN", PIC_API_CHAT},
-    {"nvidia", "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY", PIC_API_CHAT},
-    {"moonshotai", "https://api.moonshot.ai/v1", "MOONSHOT_API_KEY", PIC_API_CHAT},
-    {"zai", "https://api.z.ai/api/coding/paas/v4", "ZAI_API_KEY", PIC_API_CHAT},
-    {"google", "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY", PIC_API_GEMINI},
+    {"anthropic", "https://api.anthropic.com", "ANTHROPIC_API_KEY", API_MESSAGES},
+    {"openai", "https://api.openai.com/v1", "OPENAI_API_KEY", API_RESPONSES},
+    {"openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", API_CHAT},
+    {"xai", "https://api.x.ai/v1", "XAI_API_KEY", API_RESPONSES},
+    {"groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", API_CHAT},
+    {"cerebras", "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", API_CHAT},
+    {"deepseek", "https://api.deepseek.com", "DEEPSEEK_API_KEY", API_CHAT},
+    {"together", "https://api.together.ai/v1", "TOGETHER_API_KEY", API_CHAT},
+    {"fireworks", "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY", API_CHAT},
+    {"huggingface", "https://router.huggingface.co/v1", "HF_TOKEN", API_CHAT},
+    {"nvidia", "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY", API_CHAT},
+    {"moonshotai", "https://api.moonshot.ai/v1", "MOONSHOT_API_KEY", API_CHAT},
+    {"zai", "https://api.z.ai/api/coding/paas/v4", "ZAI_API_KEY", API_CHAT},
+    {"google", "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY", API_GEMINI},
 };
 
 /* Models whose limits pic knows; everything else takes Pi's defaults
@@ -53,39 +58,23 @@ static const struct {
     {"google", "gemini-2.5-flash-lite", 1048576, 65536, 1},
 };
 
-const char *const pic_thinking_names[PIC_THINKING_LEVELS] = {"off", "minimal", "low", "medium", "high", "xhigh", "max"};
-
 static void copy(char *dst, size_t cap, const char *src) { (void)snprintf(dst, cap, "%s", src ? src : ""); }
 
-const char *pic_api_name(pic_api api) {
-    return api == PIC_API_ANTHROPIC ? "anthropic-messages"
-           : api == PIC_API_CHAT    ? "openai-completions"
-           : api == PIC_API_GEMINI  ? "google-generative-ai"
-                                    : "openai-responses";
+/* Whether S names a wire API pic has an adapter for. */
+static int api_known(const char *s) {
+    return strcmp(s, API_MESSAGES) == 0 || strcmp(s, API_CHAT) == 0 || strcmp(s, API_RESPONSES) == 0 ||
+           strcmp(s, API_GEMINI) == 0;
 }
 
-static int api_from_name(const char *s, pic_api *out) {
-    if (strcmp(s, "anthropic-messages") == 0) {
-        *out = PIC_API_ANTHROPIC;
-    } else if (strcmp(s, "openai-completions") == 0) {
-        *out = PIC_API_CHAT;
-    } else if (strcmp(s, "openai-responses") == 0) {
-        *out = PIC_API_RESPONSES;
-    } else if (strcmp(s, "google-generative-ai") == 0) {
-        *out = PIC_API_GEMINI;
-    } else {
-        return -1;
-    }
-    return 0;
-}
+static int api_is(const pic_model *m, const char *api) { return strcmp(m->api, api) == 0; }
 
 void pic_model_url(const pic_model *m, char *out, size_t cap) {
-    if (m->api == PIC_API_GEMINI) {
+    if (api_is(m, API_GEMINI)) {
         (void)snprintf(out, cap, "%s/models/%s:streamGenerateContent?alt=sse", m->base_url, m->id);
         return;
     }
     (void)snprintf(out, cap, "%s%s", m->base_url,
-                   m->api == PIC_API_ANTHROPIC ? "/v1/messages" : m->api == PIC_API_CHAT ? "/chat/completions" : "/responses");
+                   api_is(m, API_MESSAGES) ? "/v1/messages" : api_is(m, API_CHAT) ? "/chat/completions" : "/responses");
 }
 
 /* Pi's detectCompat for openai-completions, by provider name or base URL. */
@@ -110,7 +99,7 @@ static void detect_compat(pic_model *m) {
     c->max_tokens_field_legacy = deepseek || moonshot || together || nvidia || zai || strstr(u, "chutes.ai") != NULL;
     c->requires_reasoning_content = deepseek;
     c->supports_long_cache = !(together || nvidia);
-    c->anthropic_cache_control = openrouter && strncmp(m->id, "anthropic/", 10) == 0;
+    c->cache_control = openrouter && strncmp(m->id, "anthropic/", 10) == 0;
     copy(c->thinking_format, sizeof c->thinking_format,
          deepseek ? "deepseek" : zai ? "zai" : together ? "together" : openrouter ? "openrouter" : "openai");
 }
@@ -221,15 +210,6 @@ static void apply_compat(sqlite3 *db, const char *compat, pic_compat *c) {
     }
 }
 
-int pic_thinking_index(const char *level) {
-    for (int i = 0; level && i < PIC_THINKING_LEVELS; i++) {
-        if (strcmp(level, pic_thinking_names[i]) == 0) {
-            return i;
-        }
-    }
-    return -1;
-}
-
 /* Lays an object's thinkingLevelMap over the model's, level by level. */
 static void apply_thinking_map(sqlite3 *db, const char *obj, pic_model *m) {
     sqlite3_stmt *q = NULL;
@@ -253,69 +233,6 @@ static void apply_thinking_map(sqlite3 *db, const char *obj, pic_model *m) {
         }
     }
     sqlite3_finalize(q);
-}
-
-int pic_model_thinking_map(const pic_model *m, const char *level, const char **value) {
-    int i = pic_thinking_index(level);
-    if (i < 0 || m->thinking_map.state[i] == 0) {
-        return 0;
-    }
-    if (m->thinking_map.state[i] == 2 && value) {
-        *value = m->thinking_map.value[i];
-    }
-    return m->thinking_map.state[i];
-}
-
-static int thinking_supported(const pic_model *m, int i) {
-    int state = m->thinking_map.state[i];
-    if (!m->reasoning) {
-        return i == 0;
-    }
-    if (state == 1) {
-        return 0;
-    }
-    return i < 5 || state != 0;
-}
-
-int pic_model_thinking_levels(const pic_model *m, const char *out[PIC_THINKING_LEVELS]) {
-    int n = 0;
-    for (int i = 0; i < PIC_THINKING_LEVELS; i++) {
-        if (thinking_supported(m, i)) {
-            out[n++] = pic_thinking_names[i];
-        }
-    }
-    return n;
-}
-
-const char *pic_model_thinking_clamp(const pic_model *m, const char *level) {
-    int want = pic_thinking_index(level), first = -1;
-    for (int i = 0; i < PIC_THINKING_LEVELS; i++) {
-        if (thinking_supported(m, i)) {
-            first = first < 0 ? i : first;
-            if (i == want) {
-                return pic_thinking_names[i];
-            }
-        }
-    }
-    if (want < 0) {
-        return pic_thinking_names[first < 0 ? 0 : first];
-    }
-    for (int i = want; i < PIC_THINKING_LEVELS; i++) {
-        if (thinking_supported(m, i)) {
-            return pic_thinking_names[i];
-        }
-    }
-    for (int i = want - 1; i >= 0; i--) {
-        if (thinking_supported(m, i)) {
-            return pic_thinking_names[i];
-        }
-    }
-    return pic_thinking_names[first < 0 ? 0 : first];
-}
-
-const char *pic_model_thinking_effort(const pic_model *m, const char *level) {
-    const char *mapped = NULL;
-    return pic_model_thinking_map(m, level, &mapped) == 2 ? mapped : level;
 }
 
 void pic_model_thinking_json(const char *model_json, char *out, size_t cap) {
@@ -498,14 +415,14 @@ int pic_usage_cost(const pic_model *m, const char *raw_usage, pic_cost *out, pic
     if (sqlite3_step(q) == SQLITE_ROW) {
         double prompt = sqlite3_column_double(q, 5);
         rc = 0;
-        if (m->api == PIC_API_ANTHROPIC) {
+        if (api_is(m, API_MESSAGES)) {
             t.input = sqlite3_column_double(q, 0);
             t.output = sqlite3_column_double(q, 1);
             t.cache_read = sqlite3_column_double(q, 2);
             t.cache_write = sqlite3_column_double(q, 3);
             t.cache_write_1h = sqlite3_column_double(q, 4);
             t.total = t.input + t.output + t.cache_read + t.cache_write;
-        } else if (m->api == PIC_API_CHAT) {
+        } else if (api_is(m, API_CHAT)) {
             t.cache_read = sqlite3_column_double(q, 7);
             t.cache_write = sqlite3_column_double(q, 8);
             t.input = positive(prompt - t.cache_read - t.cache_write);
@@ -523,7 +440,7 @@ int pic_usage_cost(const pic_model *m, const char *raw_usage, pic_cost *out, pic
             *tokens = t;
         }
         /* OpenRouter's billed cost, when its accounting is complete. */
-        if (m->api == PIC_API_CHAT && (strcmp(m->provider, "openrouter") == 0 || strstr(m->base_url, "openrouter.ai")) &&
+        if (api_is(m, API_CHAT) && (strcmp(m->provider, "openrouter") == 0 || strstr(m->base_url, "openrouter.ai")) &&
             valid_cost(q, 11)) {
             int byok = sqlite3_column_type(q, 12) != SQLITE_NULL ? (int)sqlite3_column_int(q, 12) : -1;
             if (byok == 0) {
@@ -554,7 +471,7 @@ void pic_cost_json(const pic_cost *c, char *out, size_t cap) {
                    c->total_from_provider ? ",\"totalFromProvider\":true" : "");
 }
 
-char *pic_usage_priced(const pic_model *m, const char *raw_usage) {
+static char *models_priced(const pic_model *m, const char *raw_usage) {
     pic_cost c;
     pic_tokens t;
     char cost[256], tok[256], *out;
@@ -573,7 +490,7 @@ char *pic_usage_priced(const pic_model *m, const char *raw_usage) {
 
 /* ---- resolution ------------------------------------------------------- */
 
-int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap) {
+static int models_resolve(const char *name, pic_model *out, char *err, size_t errcap) {
     char path[1024] = "", *file, *prov_obj = NULL, *model_obj = NULL, *s;
     char *cat_obj = NULL;
     const provider_def *builtin = NULL;
@@ -652,7 +569,7 @@ int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap
         goto done;
     }
     if (builtin) {
-        out->api = builtin->api;
+        copy(out->api, sizeof out->api, builtin->api);
         copy(out->base_url, sizeof out->base_url, builtin->base_url);
         copy(out->key_env, sizeof out->key_env, builtin->key_env);
     }
@@ -692,7 +609,10 @@ int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap
             free(s);
         }
         if ((s = field(db, obj, "$.api"))) {
-            int bad = api_from_name(s, &out->api) != 0;
+            int bad = !api_known(s);
+            if (!bad) {
+                copy(out->api, sizeof out->api, s);
+            }
             if (bad) {
                 (void)snprintf(err, errcap, "%s: api %s is not supported (anthropic-messages, openai-completions, "
                                             "openai-responses, google-generative-ai)", path, s);
@@ -762,7 +682,7 @@ int pic_model_available(const char *provider) {
     char name[128], err[256];
     pic_model m;
     (void)snprintf(name, sizeof name, "%s/x", provider);
-    if (pic_model_resolve(name, &m, err, sizeof err) != 0) {
+    if (models_resolve(name, &m, err, sizeof err) != 0) {
         return 0;
     }
     if (m.key_literal[0] || !m.key_env[0]) {
@@ -778,7 +698,7 @@ void pic_provider_source(const char *provider, char *out, size_t cap) {
     char name[128], err[256];
     pic_model m;
     (void)snprintf(name, sizeof name, "%s/x", provider);
-    if (pic_model_resolve(name, &m, err, sizeof err) != 0) {
+    if (models_resolve(name, &m, err, sizeof err) != 0) {
         (void)snprintf(out, cap, "unknown");
         return;
     }
@@ -843,3 +763,5 @@ int pic_models_each_user(int (*fn)(void *ctx, const char *provider, const char *
     free(file);
     return 0;
 }
+
+const pic_model_source pic_models_source = {models_resolve, models_priced};

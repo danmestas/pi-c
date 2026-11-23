@@ -80,10 +80,10 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/prune.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/filelog.c src/rewind.c src/listings.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/inbox.c src/attach.c src/peer.c src/noise.c src/remote.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/toolpar.c src/search.c src/bash.c src/context.c src/prompts.c \
+PIC_SRC := src/store.c src/prune.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/filelog.c src/rewind.c src/listings.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/rpc_core.c src/inbox.c src/attach.c src/peer.c src/noise.c src/remote.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/toolpar.c src/search.c src/bash.c src/context.c src/prompts.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/gemini.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/provider_gemini.c src/http.c src/net.c src/xfer.c src/cred.c src/keyhealth.c src/keyprobe.c src/oauth.c src/oauth_openai.c src/oauth_openrouter.c src/webpush.c \
-	src/models.c src/transform.c src/help.c src/main.c
+	src/model.c src/models.c src/transform.c src/help.c src/main.c
 # Everything the generated pic.c is made from besides the .c list: every internal header and .inc.
 # The wildcard misses the two generated .inc on a clean tree, so they are named.
 PIC_HDR := $(wildcard src/*.h src/tui/*.h src/*.inc src/tui/*.inc) src/changelog.inc src/manual.inc
@@ -334,10 +334,10 @@ build/pic/dev/test_adapter: test/pic/test_adapter.c build/pic/dev/pic-lib.o $(PI
 test-adapter: build/pic/dev/test_adapter
 	ASAN_OPTIONS=detect_leaks=0 build/pic/dev/test_adapter
 
-build/pic/dev/test_models: test/pic/test_models.c src/models.c src/models.h src/userdb.c src/sqlar.c src/catalog.c src/catalog.h src/model_catalog.inc src/cred.c src/cred.h $(PIC_DEV_V) \
+build/pic/dev/test_models: test/pic/test_models.c src/model.c src/model.h src/models.c src/models.h src/userdb.c src/sqlar.c src/catalog.c src/catalog.h src/model_catalog.inc src/cred.c src/cred.h $(PIC_DEV_V) \
 		build/pic/dev/vendor/libbearssl.a
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_models.c src/models.c src/input.c src/platform.c src/catalog.c src/userdb.c src/sqlar.c \
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_models.c src/model.c src/models.c src/input.c src/platform.c src/catalog.c src/userdb.c src/sqlar.c \
 		src/cred.c $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
 test-models: build/pic/dev/test_models
@@ -476,7 +476,7 @@ PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pi
 	prompts:test/pic/prompts.sh skills:test/pic/skills.sh hooks!:test/pic/hooks.sh tui!:test/tui/tui.sh paste:test/tui/paste.sh themes:test/tui/themes.sh search:test/tui/search.sh replies:test/tui/replies.sh mouse!:test/tui/mouse.sh links!:test/tui/links.sh \
 	provider!:test/pic/provider.sh bench!:test/pic/bench.sh ps:test/pic/ps.sh print:test/pic/print.sh modelchoice:test/pic/modelchoice.sh toolset:test/pic/toolset.sh \
 	creds!:test/pic/creds.sh keysource!:test/pic/keysource.sh keys!:test/pic/keys.sh probes!:test/pic/probes.sh keyprompt!:test/tui/keyprompt.sh keyprobe:test/tui/keyprobe.sh modelpick:test/tui/modelchoice.sh lastmodel:test/tui/lastmodel.sh oauth!:test/pic/oauth.sh rpc:test/pic/rpc.sh help:test/pic/help.sh parallel!:test/pic/parallel.sh shared!:test/pic/shared.sh \
-	rewind!:test/pic/rewind.sh grapevine!:test/pic/grapevine.sh remote!:test/pic/remote.sh rc!:test/tui/rc.sh
+	rewind!:test/pic/rewind.sh grapevine!:test/pic/grapevine.sh remote!:test/pic/remote.sh agent:test/pic/remote-agent.sh rc!:test/tui/rc.sh
 PIC_SCRIPT_NAMES := $(foreach e,$(PIC_SCRIPTS),$(subst !,,$(firstword $(subst :, ,$(e)))))
 PIC_RUN_TARGETS := $(foreach n,$(PIC_SCRIPT_NAMES),run-$(n)-dev run-$(n)-rel)
 

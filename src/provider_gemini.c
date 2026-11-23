@@ -158,7 +158,7 @@ static char *build_contents(pic_store *s, const pge_state *st, int64_t submissio
     }
     sqlite3_bind_int64(q, 1, submission);
     sqlite3_bind_text(q, 2, st->model.provider, -1, SQLITE_STATIC);
-    sqlite3_bind_text(q, 3, pic_api_name(st->model.api), -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, st->model.api, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 4, st->model.id, -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 5, requires_id(st->model.id));
     sqlite3_str_appendall(out, "[");
@@ -304,7 +304,7 @@ static int gemini_reply(pic_provider *p, pic_store *s, int64_t submission, int64
     out->usage = d.dec.usage ? pic_strdup(d.dec.usage) : NULL;
     out->request_id = request_id[0] ? pic_strdup(request_id) : d.dec.response_id ? pic_strdup(d.dec.response_id) : NULL;
     out->provider = pic_strdup(st->model.provider);
-    out->api = pic_strdup(pic_api_name(st->model.api));
+    out->api = pic_strdup(st->model.api);
     out->model = pic_strdup(st->model.id);
     pge_dec_end(&d);
     if (!out->native || !out->neutral || !out->stop_reason || !out->provider || !out->api || !out->model) {
@@ -413,5 +413,5 @@ static const pic_provider_probe gemini_probe = {gemini_probe_request, NULL};
 
 /* Tool-call ids take the default rule, and no images are sent. */
 const pic_provider_adapter pic_gemini_adapter = {
-    PIC_API_GEMINI, "google-generative-ai", gemini_open, gemini_cache_long, NULL, NULL, 0, &gemini_probe,
+    "google-generative-ai", gemini_open, gemini_cache_long, NULL, NULL, 0, &gemini_probe,
 };

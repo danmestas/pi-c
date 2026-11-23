@@ -82,7 +82,7 @@ static char *build_input(pic_store *s, const pre_state *st, int64_t submission, 
     }
     sqlite3_bind_int64(q, 1, submission);
     sqlite3_bind_text(q, 2, st->model.provider, -1, SQLITE_STATIC);
-    sqlite3_bind_text(q, 3, pic_api_name(st->model.api), -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, st->model.api, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 4, st->model.id, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 5, st->model.reasoning && st->model.compat.supports_developer_role ? "developer" : "system", -1,
                       SQLITE_STATIC);
@@ -257,7 +257,7 @@ static int responses_reply(pic_provider *p, pic_store *s, int64_t submission, in
     out->usage = d.dec.usage ? pic_strdup(d.dec.usage) : NULL;
     out->request_id = request_id[0] ? pic_strdup(request_id) : d.dec.response_id ? pic_strdup(d.dec.response_id) : NULL;
     out->provider = pic_strdup(st->model.provider);
-    out->api = pic_strdup(pic_api_name(st->model.api));
+    out->api = pic_strdup(st->model.api);
     out->model = pic_strdup(st->model.id);
     dec_end(&d);
     if (!out->native || !out->neutral || !out->stop_reason || !out->provider || !out->api || !out->model) {
@@ -385,6 +385,6 @@ static void responses_probe_request(const pic_model *m, pic_probe_request *req) 
 static const pic_provider_probe responses_probe = {responses_probe_request, NULL};
 
 const pic_provider_adapter pic_responses_adapter = {
-    PIC_API_RESPONSES, "openai-responses", responses_open, responses_cache_long, responses_norm_id,
+    "openai-responses", responses_open, responses_cache_long, responses_norm_id,
     responses_shapes,  sizeof responses_shapes / sizeof responses_shapes[0], &responses_probe,
 };

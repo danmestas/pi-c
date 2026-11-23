@@ -154,12 +154,17 @@ both work beside the pic that runs it, the terminal included.
 - `pic remote devices [--json]`: the paired phones (id, name, paired, last seen) and whether `pic
   remote` is running.
 - `pic remote status [--json]`: whether `pic remote` runs, its process, whether it is connected or
-  reconnecting (the attempt, the next try, the last error), and how many phones are paired. No
-  passphrase.
+  reconnecting (the attempt, the next try, the last error), how many phones are paired, and whether
+  it starts at login. No passphrase.
 - `pic remote stop`: stop the running `pic remote` (one started by `/rc` too), waiting up to 10 s.
+- `pic remote install`: start `pic remote` whenever you log in (launchd on macOS, a systemd user unit
+  on Linux, else an `@reboot` line in your crontab), and now where the system can. The credential
+  store's key must be in the Keychain or the key file.
+- `pic remote uninstall`: stop starting `pic remote` at login, and stop the one the system started.
 - `pic remote unpair ID`: unpair the phone whose id starts with ID (at least 4 hex characters, from
   `devices`). No passphrase; a running `pic remote` drops it within a second.
-- `pic remote reset`: unpair every phone and delete pic's remote keys and the mailbox at the relay.
+- `pic remote reset`: stop a running `pic remote`, unpair every phone and delete pic's remote keys and
+  the mailbox at the relay.
 
 See [remote control](../manual/remote-control.md) for the relay.
 

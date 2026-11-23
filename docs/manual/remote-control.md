@@ -11,7 +11,12 @@ control on and shows a short panel: whether it is on and connected, this convers
 the phone with its QR code, and the paired phones. Scan the code with the phone's camera, or send
 yourself the link (`c` copies it): the phone's page opens at this conversation. Enter or Esc goes
 back to the conversation, and remote control keeps running; while it is connected the footer says
-`remote on`. `s` turns it off or on, `p` pairs another phone.
+`remote on`. `s` turns it off or on, `p` pairs another phone. The panel also says whether `pic
+remote` starts when you log in (see [Starting at login](#starting-at-login)).
+
+The link names the conversation by its id alone, with no path in it, so its QR code is small. The
+phone opens it when the conversation is among those it lists (the 50 most recent); otherwise it
+opens the list.
 
 With no phone paired, `/rc` goes straight to pairing one (see [Pairing](#pairing)).
 
@@ -167,6 +172,20 @@ says whether one runs and how it is connected, and `pic remote stop` stops it, w
 started. One `pic remote` runs per user: a second says one is running. With no phone paired it says
 so and waits for one. Either way, it says goodbye to each phone when stopped.
 
+### Starting at login
+
+`pic remote install` has the system start `pic remote` whenever you log in, so a phone reaches the
+computer again after a restart with no one at the keyboard: a LaunchAgent on macOS, a systemd user
+unit on Linux, and elsewhere a line in your crontab that starts it when the computer starts. It
+also starts it now where the system can, and starts it again if it crashes, but not after `pic
+remote stop`. Its messages go to `~/.pic/remote.log`. `pic remote uninstall` undoes it and stops
+the one the system started. `pic remote status` and `/rc` say whether it is set up.
+
+It needs the credential store's key in the Keychain or `~/.pic/master.key`, since no one is there
+to type a passphrase: `pic auth rekey keychain` (or `file`) moves it there. Installed before the
+first phone is paired, it waits for one. Over ssh with no one logged in at the screen, macOS starts
+it at the next login.
+
 ### Keeping the connection
 
 `pic remote` keeps its connection to the relay on its own. A connection that has carried nothing
@@ -224,12 +243,16 @@ phone can read it; the relay has no part in it.
 On an iPhone or iPad, notifications need iOS 16.4 or later and the page added to the Home Screen,
 paired from there.
 
+There is no notification when a request is waiting for an answer from you: questions answered from
+the phone are not built yet, and that notification comes with them.
+
 ### Unpairing
 
 `pic remote unpair ID` takes the first four or more hex characters of the id from `pic remote
 devices`. It needs no passphrase, and a running `pic remote` drops that phone within a second. In
 `/rc`, press `1` to `8` for the phone, then `y`. `pic remote reset` (in `/rc`, `R` then `y`)
-unpairs every phone and deletes pic's remote keys and the mailbox at the relay.
+stops a running `pic remote`, unpairs every phone and deletes pic's remote keys and the mailbox at
+the relay.
 
 ### What the relay can and cannot see
 

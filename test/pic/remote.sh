@@ -740,10 +740,19 @@ kill "$RP"
 gone "$RP"
 [ "$rc" = 0 ] || fail "stop: exit $rc"
 grep -qF 'pic remote: stopped' "$RO" || fail "stop: $(cat "$RO")"
+# Reset while one runs (no phone is paired now, so it waits for one): it is stopped first, not left
+# serving keys that are gone.
+"$PIC" remote > "$T/rwait.out" 2> "$T/rwait.err" &
+RP=$!
+bg $RP
+await "$T/rwait.out" 'waiting'
 "$PIC" remote reset > "$T/reset.out" 2> "$T/reset.err" || fail "reset: $(cat "$T/reset.err")"
+gone "$RP"
+[ "$rc" = 0 ] || fail "reset: the running pic remote: exit $rc"
+"$PIC" remote status | grep -qF 'is not running' || fail "reset: status: $("$PIC" remote status)"
 [ "$(uq "SELECT count(*) FROM picu_remote_key")" = 0 ] || fail "reset: keys"
 state | grep -qF 'mailboxes 0 ' || fail "reset: relay: $(state)"
-printf 'PASS: pic remote stops on SIGTERM; reset deletes the keys and the mailbox\n'
+printf 'PASS: pic remote stops on SIGTERM; reset stops a running one and deletes the keys and the mailbox\n'
 
 # ---- pairing against a reconnect, a second phone and odd names; a session that ignores bye ----
 codes_match() { # PHONE_OUT WHAT: the phone's code is the one pic showed

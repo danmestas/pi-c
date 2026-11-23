@@ -27,6 +27,10 @@ typedef struct {
     int no_tools, no_builtin_tools;    /* --no-tools, --no-builtin-tools */
     const char *key;                   /* --key: the label the model's provider uses this run; NULL: none */
     const char *model_note;            /* under the banner: why this model, or that there is no key; NULL: none */
+    /* Answers a command (Pi's RPC JSON, with pic's own commands) in this process, for the
+     * conversation SESSION ("" before one) on MODEL: Pi's response object, malloc'd, or NULL.
+     * The interface reaches components and core state only through it. */
+    char *(*ask)(const char *session, const char *model, const char *line);
 } pic_tui_options;
 
 /* Runs until the person quits; 0, or 1 when the terminal could not be used. */

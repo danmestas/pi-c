@@ -281,6 +281,8 @@ row and never asks again.
 
 ## What tether needs from it
 
+Tether has landed; its status, and what it defers, head [the remote protocol](remote-protocol.md).
+
 - **One write path.** Every command from a remote client becomes an inbox row with a key, a sender
   and an expiry before it acts, exactly as a local one does. Tether adds `remote:DEVICE` senders,
   not a second inbox.

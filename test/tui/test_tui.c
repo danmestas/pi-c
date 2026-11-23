@@ -1,4 +1,5 @@
 /* Unit tests for the terminal UI modules (width, term decoder, render, editor). */
+#include "ignore.h"
 #include "tui/atfile.h"
 #include "tui/editor.h"
 #include "tui/fuzzy.h"
@@ -2154,10 +2155,27 @@ static void put(const char *dir, const char *rel, const char *text)
     fclose(f);
 }
 
+/* What the interface gets from list_files: ignore.c's walk. */
+static size_t walk_list(void *ctx, const char *base, atfile_found **out)
+{
+    pic_ignore_entry *v = NULL;
+    size_t n = pic_ignore_walk(base, ATFILE_MAX_ENTRIES, ATFILE_MAX_DEPTH, &v);
+    (void)ctx;
+    *out = calloc(n ? n : 1, sizeof **out);
+    for (size_t i = 0; *out && i < n; i++) {
+        (*out)[i].path = v[i].path;
+        (*out)[i].is_dir = v[i].is_dir;
+        (*out)[i].depth = v[i].depth;
+        v[i].path = NULL;
+    }
+    pic_ignore_entries_free(v, n);
+    return *out ? n : 0;
+}
+
 static int offers(const char *root, const char *query, const char *value)
 {
     atfile_item it[64];
-    size_t n = atfile_candidates(root, query, 0, it, 64);
+    size_t n = atfile_candidates(root, query, 0, it, 64, walk_list, NULL);
     for (size_t i = 0; i < n; i++)
         if (strcmp(it[i].value, value) == 0)
             return 1;
@@ -2254,7 +2272,7 @@ static void test_atfile(void)
     if (!atfile_token("(@a", 3, &start, q, sizeof q, &quoted) || start != 1 || strcmp(q, "a") != 0)
         fail("atfile token", "wrapper: %zu '%s'", start, q);
 
-    n = atfile_candidates(root, "", 0, it, 8);
+    n = atfile_candidates(root, "", 0, it, 8, walk_list, NULL);
     if (n != 6 || strcmp(it[0].value, "@src/") != 0 || !it[0].is_dir || strcmp(it[1].value, "@\"a b.txt\"") != 0 ||
         strcmp(it[2].value, "@README.md") != 0 || strcmp(it[3].value, "@src/deep/") != 0 ||
         strcmp(it[4].value, "@src/main.c") != 0 || strcmp(it[5].value, "@src/deep/main.h") != 0)
@@ -2263,19 +2281,19 @@ static void test_atfile(void)
         if (strstr(it[i].value, ".git") || strstr(it[i].value, "node_modules"))
             fail("atfile skip", "%s", it[i].value);
 
-    n = atfile_candidates(root, "main", 0, it, 8);
+    n = atfile_candidates(root, "main", 0, it, 8, walk_list, NULL);
     if (n != 2 || strcmp(it[0].value, "@src/main.c") != 0 || strcmp(it[1].value, "@src/deep/main.h") != 0)
         fail("atfile filter", "n %zu first %s", n, n ? it[0].value : "");
-    n = atfile_candidates(root, "mnc", 0, it, 8);
+    n = atfile_candidates(root, "mnc", 0, it, 8, walk_list, NULL);
     if (n != 1 || strcmp(it[0].value, "@src/main.c") != 0)
         fail("atfile fuzzy", "n %zu", n);
-    n = atfile_candidates(root, "src/de", 0, it, 8);
+    n = atfile_candidates(root, "src/de", 0, it, 8, walk_list, NULL);
     if (n != 1 || strcmp(it[0].value, "@src/deep/") != 0 || !it[0].is_dir)
         fail("atfile scoped", "n %zu %s", n, n ? it[0].value : "");
-    n = atfile_candidates(root, "src/deep/", 0, it, 8);
+    n = atfile_candidates(root, "src/deep/", 0, it, 8, walk_list, NULL);
     if (n != 1 || strcmp(it[0].value, "@src/deep/main.h") != 0)
         fail("atfile scoped folder", "n %zu", n);
-    if (atfile_candidates(root, "nope/", 0, it, 8) != 0 || atfile_candidates(root, "zzzz", 0, it, 8) != 0)
+    if (atfile_candidates(root, "nope/", 0, it, 8, walk_list, NULL) != 0 || atfile_candidates(root, "zzzz", 0, it, 8, walk_list, NULL) != 0)
         fail("atfile none", "expected nothing");
     pass("@file token, candidates, filtering, skips");
 

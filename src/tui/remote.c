@@ -241,7 +241,7 @@ char *tui_remote_qr(const char *text, int light_blocks, int *rows) {
     size_t n = 0;
     int size, quiet = 4, side;
     *rows = 0;
-    if (!code || !tmp || !qrcodegen_encodeText(text, tmp, code, qrcodegen_Ecc_MEDIUM, qrcodegen_VERSION_MIN,
+    if (!code || !tmp || !qrcodegen_encodeText(text, tmp, code, qrcodegen_Ecc_LOW, qrcodegen_VERSION_MIN,
                                                  qrcodegen_VERSION_MAX, qrcodegen_Mask_AUTO, true)) {
         free(code);
         free(tmp);

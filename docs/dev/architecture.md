@@ -21,6 +21,17 @@ run](../manual/platforms.md) reachable.
 The terminal interface is a module in the pic binary (`src/tui/`). It runs each request as a child
 `pic --json` process and knows the run only through Pi's JSON events, so a fault in the interface
 cannot touch a run.
+Everything else it needs from a component or the user's state it asks as a command: the root hands
+it `ask` (`pic_tui_options`), which answers Pi's RPC JSON in its process with the RPC command
+registry (`pic_rpc_answer`), so whatever the interface asks, any RPC client can ask. Core's own
+commands for a client (settings, trust, the model scope, bug reports, phones, hooks, process
+records) are in `src/rpc_core.c`.
+
+## The model source
+
+Core holds the model a request uses (`pic_model`, `src/model.h`) and Pi's thinking-level rules; a
+registered source (`pic_model_source_register`; `src/models.c` by default) says what a name means
+and what a reply costs. The wire API is a name, and an adapter registers under it.
 
 ## The RPC command registry
 
