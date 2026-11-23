@@ -19,6 +19,20 @@ the models whose provider has a key, `--all` every one, and `--refresh` fetches 
 the terminal interface, Alt+P or `/model` opens the picker and Ctrl+P cycles models;
 `/scoped-models` (or `pic scoped-models --set PATTERN...`) chooses the models Ctrl+P cycles.
 
+With no saved default (or one whose provider has no key), pic starts on a provider's own default
+model, going down Pi's list of providers: the first whose key worked last time, else the first whose
+key has not failed, else any with a key. A key that was refused, is out of credit or is rate-limited
+is passed over. The terminal interface says which model and why on its first screen, `ask` and `-p`
+on stderr: `model openrouter/deepseek/deepseek-v4.1-flash (OPENROUTER_API_KEY is set; anthropic's
+key was refused)`. A saved default is always kept; when its key failed last time the line says so.
+
+The picker shows each model's price per million tokens, input/output, and marks a provider with no
+key, a refused key, no credit left, a rate limit or a ChatGPT plan. Models with no key appear once
+you type, after the ones you can use; exact and prefix matches come first. Choosing one with no key
+opens its login when you send. Saving a default says so, and if the new model does not offer the
+thinking level you had, the line names the level it uses instead. `pic models --json` carries the
+same mark as `key`.
+
 ## Thinking
 
 `--thinking LEVEL` takes off, minimal, low, medium, high, xhigh or max, as the model supports them.

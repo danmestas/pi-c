@@ -84,6 +84,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `-i` | | `attach` | each line of stdin is a steer while a request runs, else starts one (as `ask --session`); `/abort` aborts |
 | `--no-follow` | | `attach` | print what is committed, then exit |
 | `--help`, `-h` | | | print the usage text below |
+| `--version`, `-v` | | | print the version: the date of the newest change, `pic 2026-11-23` |
 
 ## Commands
 
@@ -156,6 +157,8 @@ See [remote control](../manual/remote-control.md) for the relay.
 ### Sessions and export
 
 - `pic sessions [--json]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.
+  `pic sessions` shows each conversation's id, name, time, requests, the model its last request
+  used, its first message, and `(last request failed)` when it did (`pic log ID` says why).
 - `pic tree --json [ID]`: the requests of ID's conversation tree, branches included.
 - `pic rewind [ID] --list`, `pic rewind [ID] --to ENTRY [--files | --conversation]
   [--force-partial] [--json]`, `pic rewind [ID] --undo`: back to before a message, restoring the
@@ -178,7 +181,8 @@ See [remote control](../manual/remote-control.md) for the relay.
 ### Models, keys and settings
 
 - `pic models [--json] [--all] [--refresh]`: models from Pi's catalog (and models.json) whose
-  provider has a key; `--all` every one. `pic models --default NAME` and
+  provider has a key; `--all` every one. `--json` rows carry `key`: none, unknown, ok, refused,
+  no credit, limited, signed in or ChatGPT plan. `pic models --default NAME` and
   `pic models --thinking-default LEVEL` save the defaults.
 - `pic scoped-models [--clear | --set PATTERN...]`: the models Ctrl+P cycles.
 - `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser]`: sign in with PROVIDER's

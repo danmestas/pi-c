@@ -42,6 +42,20 @@ here.
   saw it; writing again replaces it ([tools](tools.md#a-file-another-conversation-changed)). It
   cannot happen with one conversation at a time.
 
+## Models
+
+- With no saved default, Pi takes the first provider in its list that has a key; pic prefers one
+  whose key worked last time and passes over one that was refused, is out of credit or is
+  rate-limited ([models](models.md#choosing-a-model)). Pi starts OpenRouter on
+  `moonshotai/kimi-k2.7-code`, Moonshot on `kimi-k2.7-code` and DeepSeek on `deepseek-v4-pro`; pic
+  starts them on the inexpensive general `deepseek/deepseek-v4.1-flash`, `kimi-k2.6` and
+  `deepseek-flash`.
+- pic says which model it started on and why: on the terminal interface's first screen, and on
+  stderr for `ask` and `-p` (Pi prints nothing). `--mode json` and `--json` print nothing extra.
+- The model picker shows prices, marks keys, lists models with no key once you type, and ranks
+  exact and prefix matches first; Pi's shows only models with a key, in fuzzy order.
+- After a refused key, the model chosen next gets the same message back in the editor.
+
 ## Modes
 
 - `--mode json` is `-p --json`: Pi's JSON events, with the prompt from the arguments, with or

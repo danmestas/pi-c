@@ -1,6 +1,7 @@
 /* pic help; see help.h. */
 #include "help.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -13,6 +14,21 @@ typedef struct {
 #include "manual.inc"
 
 #define NTOPICS (sizeof help_topics / sizeof help_topics[0])
+
+const char *const pic_changelog[] = {
+#include "changelog.inc"
+};
+
+void pic_version(char *out, size_t cap) {
+    (void)snprintf(out, cap, "unknown");
+    for (size_t i = 0; pic_changelog[i]; i++) {
+        const char *at = strstr(pic_changelog[i], "\n## ");
+        if (at) {
+            (void)snprintf(out, cap, "%.10s", at + 4);
+            return;
+        }
+    }
+}
 
 size_t pic_help_count(void) { return NTOPICS; }
 const char *pic_help_name(size_t i) { return i < NTOPICS ? help_topics[i].name : NULL; }
