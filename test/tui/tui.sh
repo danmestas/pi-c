@@ -165,7 +165,7 @@ send \e[B
 wait 100
 send \r
 expect Hide thinking              true
-send \e[B\e[B\e[B\e[B\e[B\e[B
+send \e[B\e[B\e[B\e[B\e[B\e[B\e[B
 wait 100
 send \r
 expect Tool execution             sequential
@@ -1179,7 +1179,7 @@ expect Fullscreen exit output     transcript
 expect Fullscreen scrollbar       auto
 expect Fullscreen copy on select  true
 expect Fullscreen wheel scrolling auto
-expect Tool execution             parallel
+expect Mouse                      on
 send \e[B\e[B\e[B\e[B
 wait 200
 send \r

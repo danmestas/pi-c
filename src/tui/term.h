@@ -96,6 +96,8 @@ typedef struct {
     int da1;   /* a primary device attributes reply came: every query sent before it has been answered */
     int light; /* the OSC 11 background: 1 light, 0 dark, -1 no answer */
     int focus; /* 1 focused, 0 not, -1 never reported */
+    unsigned focus_in; /* focus-in reports so far */
+    int alt_scroll; /* the alternate scroll mode (DECRQM 1007): 1 on, 0 off, -1 not reported */
 } tui_term_replies;
 const tui_term_replies *tui_keys_replies(const tui_keys *k);
 /* While on, ESC ] (OSC) and ESC P, _, ^, X (DCS, APC, PM, SOS) open a terminal reply that is consumed up
@@ -107,9 +109,9 @@ void tui_keys_expect(tui_keys *k, int on);
  * #RGB to #RRRRGGGGBBBB): 1 when its perceived luminance is over a half, 0 when not, -1 when unreadable. */
 int tui_color_spec_light(const char *spec, size_t n);
 
-/* Asked once raw mode is on: the background colour, then DA1, which every terminal answers, in order, so
+/* Asked once raw mode is on: the alternate scroll mode (put back on exit), the background colour, then DA1, which every terminal answers, in order, so
  * its reply means nothing more is coming. */
-#define TUI_TERM_PROBE "\x1b]11;?\x1b\\\x1b[c"
+#define TUI_TERM_PROBE "\x1b[?1007$p\x1b]11;?\x1b\\\x1b[c"
 /* A turn shorter than this, with focus never reported, gets no done signal: the user is likely watching. */
 #define TUI_DONE_UNKNOWN_FOCUS_MS 10000
 /* The bytes that tell the terminal a turn is over and pic waits for the user, "what" the notification
@@ -126,10 +128,25 @@ size_t tui_term_done_signal(char *out, size_t cap, int focus, long turn_ms, cons
 int tui_term_raw(int fd);
 void tui_term_restore(void);
 /* Fullscreen on fd: the alternate screen, autowrap off, SGR mouse reporting
- * (buttons and drags), the screen cleared; off puts all of that back and
- * shows the cursor. tui_term_restore leaves it too, so an exit or a fatal
- * signal never strands the terminal on the alternate screen. */
+ * (buttons and drags) as tui_term_mouse wants it, the screen cleared; off puts
+ * all of that back and shows the cursor. tui_term_restore leaves it too, so an
+ * exit or a fatal signal never strands the terminal on the alternate screen. */
 void tui_term_alt(int fd, int on);
+/* Whether fullscreen tracks the mouse (on at first); while fullscreen, the
+ * change is written at once. Off also turns off the terminal's alternate
+ * scroll mode (DECSET 1007), which would make the wheel Up and Down keys;
+ * leaving fullscreen turns it back on when tui_term_alt_scroll_was said the
+ * terminal had it on. */
+void tui_term_mouse(int on);
+int tui_term_mouse_wanted(void);
+void tui_term_alt_scroll_was(int on);
+/* Text over this many bytes is not sent as OSC 52: terminals and tmux drop
+ * or cut long ones. */
+#define TUI_OSC52_MAX 75000
+/* T[0..n) as an OSC 52 clipboard write (BEL-terminated), wrapped in tmux's
+ * passthrough (DCS tmux; ...) when TMUX; malloc'd, its length in *len. NULL
+ * over TUI_OSC52_MAX. */
+char *tui_term_osc52(const char *t, size_t n, int tmux, size_t *len);
 /* Columns and rows of the terminal on fd; 80x24 when unknown. */
 void tui_term_size(int fd, int *cols, int *rows);
 

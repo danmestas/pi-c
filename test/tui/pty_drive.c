@@ -12,7 +12,8 @@
  *   bg SPEC         answer the background colour query (OSC 11) with SPEC
  *                   ("rgb:ffff/ffff/ffff"); unanswered by default
  * Like every terminal, it answers DA1 (ESC [ c) with ESC [ ?62;22c, in order
- * with the queries before it.
+ * with the queries before it, and the alternate scroll mode's DECRQM
+ * (ESC [ ? 1007 $ p) with "set", as Ghostty does.
  * Every byte the program writes is copied to TRANSCRIPT. Exits 0 when the
  * script finished and the program exited 0 (or died of the signal sent)
  * within 30 s afterwards (generous: CI machines run loaded).
@@ -47,7 +48,7 @@ static void reply(const char *s) {
 
 /* Answers the queries that arrived in the output, in order. */
 static void answer(void) {
-    static const char da1[] = "\x1b[c", osc11[] = "\x1b]11;?";
+    static const char da1[] = "\x1b[c", osc11[] = "\x1b]11;?", decrqm[] = "\x1b[?1007$p";
     while (scanned < seen_len) {
         size_t left = seen_len - scanned;
         const char *at = seen + scanned;
@@ -63,7 +64,12 @@ static void answer(void) {
                 reply(r);
             }
             scanned += sizeof osc11 - 1;
-        } else if (*at == '\x1b' && left < sizeof osc11 - 1) {
+        } else if (left >= sizeof decrqm - 1 && memcmp(at, decrqm, sizeof decrqm - 1) == 0) {
+            if (answering) {
+                reply("\x1b[?1007;1$y"); /* alternate scroll on, as Ghostty and others start */
+            }
+            scanned += sizeof decrqm - 1;
+        } else if (*at == '\x1b' && left < sizeof decrqm - 1) {
             break; /* perhaps the start of a query; wait for the rest */
         } else {
             scanned++;
