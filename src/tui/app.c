@@ -1092,9 +1092,9 @@ static void draw(app *a) {
                            a->interrupted ? "Stopping\xe2\x80\xa6" : a->retry_n > 0 ? retry : a->status[0] ? a->status : "Working\xe2\x80\xa6 (esc to interrupt)");
             bst = bbuf;
             bsgr = a->retry_n > 0 || a->status[0] ? YELLOW : DIM;
-        } else if (a->ext_running) { /* a request another pic runs: what typing and Esc do to it */
-            (void)snprintf(bbuf, sizeof bbuf, "%s Running in another pic\xe2\x80\xa6 (type to steer, esc to stop)", frames[a->spin % 10]);
-            bst = bbuf;
+        } else if (a->ext_running) { /* a request another pic runs: what typing and Esc do to it. Still, not
+                                       * a spinner: this one redraws nothing while that request is quiet */
+            bst = "\xe2\x97\x8f Running in another pic\xe2\x80\xa6 (type to steer, esc to stop)";
         } else if (a->status[0]) {
             bst = a->status;
             bsgr = YELLOW;
@@ -8580,7 +8580,7 @@ int pic_tui_main(const pic_tui_options *o) {
         if ((a.refreshing || a.keychk_on) && timeout < 0) {
             timeout = 250; /* notice the refresh ending */
         }
-        if (a.working || a.ext_running) {
+        if (a.working) {
             timeout = 80; /* the spinner */
         }
         if (a.bash.running) {

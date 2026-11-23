@@ -55,6 +55,7 @@ typedef struct {
     long long admitted; /* the conversation's admitted request at the last pass, or 0 */
     int shown_start;    /* the open request's agent_start went out */
     int interrupted;    /* its interrupted agent_end went out */
+    int owner_seen;     /* its lease was seen held: only then is a free lease a death, not a run starting */
     long long probe_ms, gone_ms;
     /* The reply streaming now (JSON, following): the owner's .live file, read as it grows. */
     int live_open;            /* its message_start went out */
@@ -276,14 +277,15 @@ static int att_owner(att_state *a) {
     a->probe_ms = now;
     if ((holder = pic_lease_holder(a->s, a->sid)) != 0) {
         a->gone_ms = 0;
+        a->owner_seen = 1;
         if (a->interrupted) { /* resumed by another pic */
             a->interrupted = a->open_ended = 0;
             return att_agent_start(a, a->open);
         }
         return 0;
     }
-    if (a->interrupted || a->open_ended) {
-        return 0;
+    if (a->interrupted || a->open_ended || !a->owner_seen) {
+        return 0; /* admitted and not yet taken (pic submit, then a pic run starting) is not a death */
     }
     if (!a->gone_ms) {
         a->gone_ms = now;
@@ -490,7 +492,7 @@ static int att_entries(att_state *a) {
                 break;
             }
             a->open = sub;
-            a->open_live = a->open_ended = a->shown_start = a->interrupted = 0;
+            a->open_live = a->open_ended = a->shown_start = a->interrupted = a->owner_seen = 0;
             a->nstarted = 0;
             a->gone_ms = 0;
             att_live_reset(a);
@@ -1044,7 +1046,7 @@ static int att_start(att_state *a) {
         /* --from end in the middle of a request another pic runs: it is shown as running, so a
          * client that came in now knows to steer it rather than start one. */
         if (a->o->from == -2 && a->open_live && pic_lease_holder(a->s, a->sid) != 0) {
-            a->shown_start = 1;
+            a->shown_start = a->owner_seen = 1;
             return att_agent_start(a, a->open) == 0 ? att_running_calls(a) : -1;
         }
     }

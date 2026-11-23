@@ -327,7 +327,9 @@ kill "$a1" "$a2" 2>/dev/null || :
 wait "$a1" 2>/dev/null || :
 wait "$a2" 2>/dev/null || :
 apids=
-types=$(sed -n 's/^{"type":"\([a-z_]*\)".*/\1/p' "$T/a1" | tr '\n' ' ')
+# The reply's streamed text (message_start and message_update for it) shows when a pass catches it.
+types=$(grep -v '^{"type":"message_update"\|^{"type":"message_start","message":{"role":"assistant"' "$T/a1" |
+    sed -n 's/^{"type":"\([a-z_]*\)".*/\1/p' | tr '\n' ' ')
 want="agent_start message_start message_end message_end tool_execution_start tool_execution_end message_end agent_end agent_start message_start message_end message_end agent_end "
 [ "$types" = "$want" ] || fail "attach: events: $types"
 grep -qF '{"type":"tool_execution_end","seq":3,"toolCallId":"toolu_hold","toolName":"bash","result":{"content":[{"type":"text","text":"held' "$T/a1" ||

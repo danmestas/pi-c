@@ -111,9 +111,9 @@ character cut at the end. When the reply's entry is shown, what its text blocks 
 was sent goes out as a last delta before its `message_end`.
 
 While the open request is admitted and its `agent_start` went out, the tick looks at its lease
-twice a second (`pic_lease_holder`, shared, an instant). Free for 2 s (the gap between `pic submit`
-and a spawned `pic run` is shorter), the request is reported `agent_end` with status
-`interrupted`; once the lease is held again, or an entry of it is shown, `agent_start` goes out
+twice a second (`pic_lease_holder`, shared, an instant). Once it has been seen held, a lease free
+for 2 s reports the request `agent_end` with status `interrupted` (a request admitted and not yet
+taken, as between `pic submit` and the `pic run` it spawns, is never reported); once the lease is held again, or an entry of it is shown, `agent_start` goes out
 again. Nothing is recovered or written: the next pic to take the lease does that.
 
 ## Peers and waking
