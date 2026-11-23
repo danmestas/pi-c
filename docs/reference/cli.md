@@ -12,7 +12,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--model` | MODEL | any command | the model, as `provider/id` |
 | `--thinking` | LEVEL | any command | off, minimal, low, medium, high, xhigh, max; the model's supported ones |
 | `--exec-timeout` | SECONDS | any command | the bash tool's default timeout (600) |
-| `--tools`, `-t` | LIST | any command | only these tools, or `+name`/`-name` entries that change the default four |
+| `--tools`, `-t` | LIST | any command | only these tools, or `+name`/`-name` entries that change the default set (Pi's four and send_message) |
 | `--exclude-tools`, `-xt` | LIST | any command | leave these tools out |
 | `--no-tools`, `-nt` | | any command | no tools |
 | `--no-builtin-tools`, `-nbt` | | any command | no built-in tools |
@@ -83,7 +83,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--wait` | | `send` | wait until the message is delivered, refused or expired, and print its response line |
 | `--from` | ENTRY | `attach` | show what came after this entry (0: the whole conversation; default: from the latest request) |
 | `--format` | json, text | `attach` | Pi's JSON events (the default), or short lines for a person |
-| `-i` | | `attach` | each line of stdin is a steer while a request runs, else starts one (as `ask --session`); `/abort` aborts |
+| `-i` | | `attach` | each line of stdin is a steer while a request runs, else starts one (as `ask --session`), as does Pi's `prompt` command; `/abort` aborts |
 | `--no-follow` | | `attach` | print what is committed, then exit |
 | `--link` | | `rc` | print the phone page's address for the conversation alone |
 | `--ssh` | | `rc` | print the ssh command and its checks instead of the phone's address |
@@ -125,18 +125,19 @@ interface in a terminal.
 See [remote control](../manual/remote-control.md). Neither command takes a conversation's lease;
 both work beside the pic that runs it, the terminal included.
 
-- `pic send [--session ID] [--key KEY] [--expires SECONDS] [--wait] steer|follow_up|abort [TEXT]`:
-  a message for the conversation (default: the latest) from outside the process running it. `pic
-  send ... '{"type":"steer","message":"..."}'` sends one Pi RPC command line instead. It prints the
-  message's state and key (`pending KEY`); the pic running a request there delivers it at once, as
-  if it had come on that process's stdin. A message to a conversation with no running request waits
-  until a request runs there, or expires.
+- `pic send [--session ID] [--key KEY] [--expires SECONDS] [--wait] prompt|steer|follow_up|abort
+  [TEXT]`: a message for the conversation (default: the latest) from outside the process running
+  it. `pic send ... '{"type":"steer","message":"..."}'` sends one Pi RPC command line instead. It
+  prints the message's state and key (`pending KEY`); the pic running a request there delivers it at
+  once, as if it had come on that process's stdin. A message to a conversation with no running
+  request waits until a request runs there, or expires; a prompt that waits runs after that
+  request.
 - `pic attach [--session ID | -c] [--from ENTRY | --from end] [--format json|text] [-i] [--no-follow]`: the
   conversation's events (Pi's JSON lines, with each entry's `seq`), rebuilt from the journal, then
-  followed as they are committed. Text being streamed is not shown until its message is complete.
-  `-i` sends each line typed as a steer while a request runs, and starts a request with it (a `pic
-  ask --session` child, which takes the lease) when none does; `/abort` aborts. `--from end`: only
-  what is committed from now on.
+  followed as they are committed, with the text of a reply as it streams (JSON only). `-i` sends
+  each line typed as a steer while a request runs, and starts a request with it (a `pic ask
+  --session` child, which takes the lease) when none does; `/abort` aborts. `--from end`: only what
+  is committed from now on, starting with `agent_start` when a request is running.
 
 - `pic remote-control [--session ID] [--ssh | --link]` (or `pic rc`): what `/remote-control` shows,
   on stdout: the phone page's address for the conversation (default: the latest) and its QR code
@@ -171,7 +172,8 @@ See [remote control](../manual/remote-control.md) for the relay.
 
 ### Sessions and export
 
-- `pic sessions [--json]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.
+- `pic sessions [--json | --all]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.
+  `--all`: the conversations of every workspace pic has opened, with the workspace first.
   `pic sessions` shows each conversation's id, time, requests, the model its last request used, its
   title, and `(last request failed)` when it did (`pic log ID` says why). `--json` adds `title`.
 - `pic tree --json [ID]`: the requests of ID's conversation tree, branches included.
@@ -285,9 +287,11 @@ Used by the terminal interface, the tests and scripts; not meant to be typed.
 
 ### Options in detail
 
-- `--tools`, `-t LIST`: a comma list of read, bash, edit, write, grep, find, ls: only these; `*`
-  patterns work. A list of only `+name`/`-name` entries changes the default four instead. The
-  `defaultTools` setting takes the same entries (default read,bash,edit,write).
+- `--tools`, `-t LIST`: a comma list of read, bash, edit, write, grep, find, ls, send_message: only
+  these; `*` patterns work. A list of only `+name`/`-name` entries changes the default set instead:
+  Pi's four and [peers](../manual/peers.md)' send_message (`-send_message` leaves it out). The
+  `defaultTools` setting takes the same entries (default read,bash,edit,write,send_message; without
+  send_message when `grapevine.sendMessage` is false).
 - `--thinking LEVEL`: the model's supported levels only. Default: the setting
   `thinkingLevel:MODEL`, then `defaultThinkingLevel`, else medium.
 - `--lapse on|off`: compact before a request when the conversation has been idle past the prompt

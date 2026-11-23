@@ -837,7 +837,7 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
     char name[48], *images = NULL;
     partial_ctx pctx = {s, call_id, tool, input};
     pic_tool_hooks hooks = {exec_seconds, commit_started, &ctx, plan, plan_len, name, &output, fetch_output, &image,
-                            emit_partial, &pctx, NULL};
+                            emit_partial, &pctx, NULL, sqlite3_db_filename(s->db, "main"), (long long)effect, input};
     pic_image attached;
     int is_error = 0, failed;
     char *result;
@@ -1695,7 +1695,8 @@ static int run_parallel(pic_store *s, const char *workspace, int exec_seconds, s
         it->partial = (partial_ctx){s, p->call_id ? p->call_id : "", p->tool, it->input};
         (void)snprintf(it->name, sizeof it->name, "pic:output/%lld", (long long)p->effect);
         it->hooks = (pic_tool_hooks){exec_seconds, commit_started, &it->started, p->plan, p->plan_len, it->name,
-                                     &it->output, fetch_output, &it->image, emit_partial, &it->partial, NULL};
+                                     &it->output, fetch_output, &it->image, emit_partial, &it->partial, NULL,
+                                     sqlite3_db_filename(s->db, "main"), (long long)p->effect, it->input};
         if (p->path && (strcmp(p->tool, "read") == 0 || strcmp(p->tool, "edit") == 0 || strcmp(p->tool, "write") == 0)) {
             it->key = pic_tool_path_key(workspace, p->path);
             it->started.path = strcmp(p->tool, "read") != 0 ? it->key : NULL;
@@ -1893,7 +1894,7 @@ static int record_reply(pic_store *s, sqlite3_int64 submission, sqlite3_int64 ge
                      " SELECT ?1, row_number() OVER (ORDER BY key) - 1,"
                      " coalesce(json_extract(value,'$.id'),''), coalesce(json_extract(value,'$.name'),''),"
                      " coalesce(json(json_extract(value,'$.arguments')),'null'),"
-                     " coalesce(json_extract(value,'$.name') IN ('read','write','edit','grep','find','ls'), 0), 'intent'"
+                     " coalesce(json_extract(value,'$.name') IN ('read','write','edit','grep','find','ls','send_message'), 0), 'intent'"
                      " FROM json_each(?2) WHERE json_extract(value,'$.type')='toolCall'",
                      "it", entry, r->neutral) != 0) {
             return -1;
@@ -4052,13 +4053,16 @@ int pic_sessions_json(pic_store *s, FILE *out) {
             "   'cacheWrite', coalesce(sum(json_extract(g.usage,'$.pic_cost.cacheWrite')), 0),"
             "   'total', coalesce(sum(json_extract(g.usage,'$.pic_cost.total')), 0))"
             "   FROM pic_generation g JOIN pic_submission u ON u.id = g.submission_id"
-            "   WHERE u.session_id = s.id AND g.state = 'done' AND json_valid(g.usage))))"
+            "   WHERE u.session_id = s.id AND g.state = 'done' AND json_valid(g.usage)))), s.id"
             " FROM pic_session s ORDER BY s.updated_ms DESC, s.rowid DESC",
             -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }
     while (sqlite3_step(q) == SQLITE_ROW) {
-        fprintf(out, "%s\n", (const char *)sqlite3_column_text(q, 0));
+        /* live: another pic process holds it now (running its request, as pic sessions says) */
+        const char *row = (const char *)sqlite3_column_text(q, 0);
+        long pid = pic_lease_holder(s, (const char *)sqlite3_column_text(q, 1));
+        fprintf(out, "%.*s,\"live\":%s}\n", (int)strlen(row) - 1, row, pid != 0 && pid != (long)getpid() ? "true" : "false");
     }
     sqlite3_finalize(q);
     return 0;

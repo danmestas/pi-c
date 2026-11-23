@@ -1246,6 +1246,9 @@ int pic_open(pic_store *s, const char *db_path) {
     }
     if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 ||
         pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('schema_version','" PIC_SCHEMA_VERSION "')") != 0 ||
+        /* the journal's identity, for a peer's sender and keys (docs/design/grapevine.md): random,
+         * so a copied file is told apart only by where it is, and never changed */
+        pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('journal_id', lower(hex(randomblob(8))))") != 0 ||
         schema_version_ok(s) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
         return -1;

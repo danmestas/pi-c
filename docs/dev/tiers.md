@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 50 |
-| bundled | 54 |
+| bundled | 56 |
 | client | 36 |
 | root | 1 |
 | data | 6 |
@@ -142,6 +142,8 @@ Generated; do not edit between the markers.
 | `src/openai_chat.h` | bundled | provider | vendor | chat adapter interface |
 | `src/openai_responses.c` | bundled | provider | vendor | OpenAI responses request shape and stream decoding |
 | `src/openai_responses.h` | bundled | provider | vendor | responses adapter interface |
+| `src/peer.c` | bundled | - | taste | the send_message tool, the frame a peer's message arrives in, and the wake component (grapevine stage 4) |
+| `src/peer.h` | bundled | - | taste | peer interface: the send_message tool, pic sessions --all |
 | `src/pic.h` | core | - | durability | the shared header: store, entries, generations |
 | `src/platform.c` | core | - | os | the OS seam |
 | `src/platform.h` | core | - | os | OS seam interface |

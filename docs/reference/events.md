@@ -6,12 +6,12 @@ one JSON object with a `type`.
 | Event | When |
 |---|---|
 | `agent_start` | a request starts |
-| `agent_end` | a request ends; `status` and, for a cut-short request, `stopReason` (such as `request_cap`) |
+| `agent_end` | a request ends; `status` and, for a cut-short request, `stopReason` (such as `request_cap`); from `pic attach`, `status` `interrupted` when the pic running it stopped before it ended (an `agent_start` follows if another takes it up) |
 | `agent_settled` | RPC mode: the request and everything it queued have finished |
 | `turn_start` | a reply request starts |
 | `turn_end` | a reply request and its tool calls have finished |
 | `message_start` | a message starts; a user message from elsewhere carries `origin` (`remote:DEVICE` for a phone, or an inbox sender) |
-| `message_update` | streamed text or thinking |
+| `message_update` | streamed text or thinking; `pic attach` sends the text (not thinking) of a reply another pic is streaming |
 | `message_end` | a message is complete |
 | `tool_execution_start` | a tool call starts |
 | `tool_execution_update` | a tool call's partial output |
