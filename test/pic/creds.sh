@@ -200,6 +200,60 @@ perl -0ne 'exit(/Saved the API key for fake.*Passphrase for/s ? 1 : 0)' "$T/out/
 [ "$(sent_key "$(requests)")" = "$SENTINEL" ] || fail "tui /login: the server got another key"
 printf 'PASS: /login in the terminal interface, then a request without a second prompt\n'
 
+# No terminal and a stored key: one sentence naming the ways out, printed once, and no
+# conversation journaled for a request never sent. Following the sentence works.
+before=$(requests)
+notty "$PIC" --db "$T/jlocked" --workspace "$T/ws" --model fake/m -p hello < /dev/null > "$T/out/locked.out" 2> "$T/out/locked.err" &&
+    fail "locked: the request ran"
+[ "$(cat "$T/out/locked.err")" = 'pic: the key for fake is sealed in the credential store and there is no terminal to ask for its passphrase: export FAKE_API_KEY and run `pic auth use fake env`, or see `pic help credentials`' ] ||
+    fail "locked: $(cat "$T/out/locked.err")"
+[ -z "$(notty "$PIC" --db "$T/jlocked" --workspace "$T/ws" sessions < /dev/null)" ] || fail "locked: a session was journaled"
+[ "$(requests)" = "$before" ] || fail "locked: a request reached the server"
+(FAKE_API_KEY="$OTHER" && export FAKE_API_KEY && pic useenv auth use fake env < /dev/null) || fail "useenv: $(cat "$T/out/useenv.err")"
+(FAKE_API_KEY="$OTHER" && export FAKE_API_KEY && pic envnow -p 'from the variable' < /dev/null) || fail "envnow: $(cat "$T/out/envnow.err")"
+[ "$(sent_key "$(requests)")" = "$OTHER" ] || fail "envnow: the variable was not sent"
+pic usedefault auth use fake default < /dev/null || fail "usedefault: $(cat "$T/out/usedefault.err")"
+printf 'PASS: with no terminal, a sealed key fails at once with the ways out, which work\n'
+
+# RPC never asks on the terminal, even with one: credential_locked and a failed prompt, at once;
+# unlock takes the passphrase over the protocol (the transcript holds it, so it is removed).
+mkdir -p "$T/tx"
+"$DRIVE" "$T/tx/rpc.tx" 200 24 "$PIC" --db "$T/j" --workspace "$T/ws" --model fake/m --mode rpc <<EOF || fail "rpc: $(screen "$T/tx/rpc.tx")"
+send {"id":"p1","type":"prompt","message":"hi"}\r
+expect {"type":"credential_locked","provider":"fake"}
+expect {"id":"p1","type":"response","command":"prompt","success":false
+send {"id":"u1","type":"unlock","passphrase":"not-$PASS"}\r
+expect wrong passphrase for the credential store
+send {"id":"u2","type":"unlock","passphrase":"$PASS"}\r
+expect {"id":"u2","type":"response","command":"unlock","success":true}
+send {"id":"p2","type":"prompt","message":"hi"}\r
+expect {"type":"agent_settled","aborted":false}
+send \x04
+EOF
+! grep -aq "Passphrase for" "$T/tx/rpc.tx" || fail "rpc: asked on the terminal"
+grep -aq 'Hello, \\"world\\"' "$T/tx/rpc.tx" || fail "rpc: no reply after unlock"
+[ "$(sent_key "$(requests)")" = "$SENTINEL" ] || fail "rpc: the server got another key"
+rm -rf "$T/tx"
+printf 'PASS: RPC reports a locked store instead of asking, and unlock opens it\n'
+
+# pic attach -i: a line typed while nothing runs starts a request; the passphrase is asked
+# once on attach's terminal and the key handed to the request.
+before=$(requests)
+drive attach attach -i -c --format text <<EOF || fail "attach: $(screen "$T/out/attach.tx")"
+send once more\r
+expect Passphrase for pic's credential store:
+send $PASS\r
+expect Hello, "world"
+send again\r
+expect (starting a request)
+expect Hello, "world"
+send \x04
+EOF
+[ "$(requests)" = $((before + 2)) ] || fail "attach: $(requests) requests"
+[ "$(grep -ac "Passphrase for" "$T/out/attach.tx")" = 1 ] || fail "attach: asked more than once"
+[ "$(sent_key "$(requests)")" = "$SENTINEL" ] || fail "attach: the server got another key"
+printf 'PASS: attach -i asks once on its terminal and hands the key to its requests\n'
+
 # pic keys: the name and dates, never the value.
 pic keys1 keys || fail "keys1: $(cat "$T/out/keys1.err")"
 grep -q '^fake  *added [0-9-]* [0-9:]*  last used ' "$T/out/keys1.out" || fail "keys1: $(cat "$T/out/keys1.out")"
@@ -245,3 +299,49 @@ printf 'PASS: with nothing stored, the models file apiKey, then the variable\n'
 
 scan removed
 printf 'PASS: after logout too, the key appears nowhere but the request\n'
+
+# pic auth reset: the escape from a forgotten passphrase. With no terminal it needs --yes;
+# on a terminal it asks first. It forgets the master key and every sealed row (keys,
+# sign-ins, remote control's keys and phones), keeps settings and trust, and the next login
+# makes a new store.
+drive relogin login fake <<EOT || fail "relogin: $(screen "$T/out/relogin.tx")"
+expect API key for fake:
+send $SENTINEL\r
+expect Passphrase for pic's credential store:
+send $PASS\r
+expect Saved the API key for fake
+EOT
+pic trust trust yes < /dev/null || fail "trust: $(cat "$T/out/trust.err")"
+(FAKE_API_KEY="$OTHER" && export FAKE_API_KEY && pic useenv2 auth use fake env < /dev/null) || fail "useenv2: $(cat "$T/out/useenv2.err")"
+pic reset0 auth reset < /dev/null && fail "reset0: reset without a terminal or --yes"
+grep -q -- '--yes' "$T/out/reset0.err" || fail "reset0: $(cat "$T/out/reset0.err")"
+pic keys3 keys < /dev/null
+grep -q '^fake ' "$T/out/keys3.out" || fail "reset0: removed something: $(cat "$T/out/keys3.out")"
+drive resetno auth reset <<EOT || fail "resetno: $(screen "$T/out/resetno.tx")"
+expect [y/N]
+send n\r
+expect Nothing was changed
+EOT
+pic keys4 keys < /dev/null
+grep -q '^fake ' "$T/out/keys4.out" || fail "resetno: removed something: $(cat "$T/out/keys4.out")"
+drive reset auth reset <<EOT || fail "reset: $(screen "$T/out/reset.tx")"
+expect [y/N]
+send y\r
+expect Forgot the credential store
+EOT
+pic keys5 keys < /dev/null
+grep -q 'No stored keys' "$T/out/keys5.out" || fail "reset: $(cat "$T/out/keys5.out")"
+pic trust2 trust < /dev/null
+[ "$(cat "$T/out/trust2.out")" = trusted ] || fail "reset: trust lost: $(cat "$T/out/trust2.out")"
+(FAKE_API_KEY="$OTHER" && export FAKE_API_KEY && pic status4 auth status < /dev/null) || fail "status4"
+grep -q '^fake  *env\*  *FAKE_API_KEY' "$T/out/status4.out" || fail "reset: the key choice was lost: $(cat "$T/out/status4.out")"
+drive fresh login fake <<EOT || fail "fresh: $(screen "$T/out/fresh.tx")"
+expect API key for fake:
+send $SENTINEL\r
+expect Saved the API key for fake
+EOT
+! grep -aq 'passphrase' "$T/out/fresh.tx" || fail "fresh: a new store asked for a passphrase"
+pic reset2 auth reset --yes < /dev/null || fail "reset2: $(cat "$T/out/reset2.err")"
+pic keys6 keys < /dev/null
+grep -q 'No stored keys' "$T/out/keys6.out" || fail "reset2: $(cat "$T/out/keys6.out")"
+printf 'PASS: auth reset asks, forgets the store and its sealed rows, keeps trust, and login starts afresh\n'

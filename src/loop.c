@@ -3692,7 +3692,11 @@ int pic_sessions(pic_store *s, FILE *out) {
             "SELECT s.id, coalesce(s.name, '-'), strftime('%Y-%m-%d %H:%M', s.updated_ms / 1000, 'unixepoch', 'localtime'),"
             " (SELECT count(*) FROM pic_submission u WHERE u.session_id = s.id),"
             " coalesce(replace(substr((SELECT u.content FROM pic_submission u WHERE u.session_id = s.id ORDER BY u.id LIMIT 1),"
-            "   1, 60), char(10), ' '), '(forked from ' || s.forked_from || ')', '')"
+            "   1, 60), char(10), ' '), '(forked from ' || s.forked_from || ')', ''),"
+            " coalesce((SELECT u.model FROM pic_submission u WHERE u.session_id = s.id AND u.model IS NOT NULL"
+            "   ORDER BY u.id DESC LIMIT 1), '-'),"
+            " coalesce((SELECT u.status = 'failed' AND coalesce(u.error, '') != 'cancelled' FROM pic_submission u"
+            "   WHERE u.session_id = s.id ORDER BY u.id DESC LIMIT 1), 0)"
             " FROM pic_session s ORDER BY s.updated_ms DESC, s.rowid DESC",
             -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
@@ -3706,9 +3710,10 @@ int pic_sessions(pic_store *s, FILE *out) {
         } else if (pid < 0) {
             (void)snprintf(who, sizeof who, "  (in use)");
         }
-        fprintf(out, "%s  %-16s %s  %3lld  %s%s\n", (const char *)sqlite3_column_text(q, 0),
+        fprintf(out, "%s  %-16s %s  %3lld  %s  %s%s%s\n", (const char *)sqlite3_column_text(q, 0),
                 (const char *)sqlite3_column_text(q, 1), (const char *)sqlite3_column_text(q, 2),
-                (long long)sqlite3_column_int64(q, 3), (const char *)sqlite3_column_text(q, 4), who);
+                (long long)sqlite3_column_int64(q, 3), (const char *)sqlite3_column_text(q, 5),
+                (const char *)sqlite3_column_text(q, 4), sqlite3_column_int(q, 6) ? "  (last request failed)" : "", who);
     }
     sqlite3_finalize(q);
     return 0;

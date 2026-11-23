@@ -1741,7 +1741,7 @@ printf 'PASS: /fork and /tree rows after a cancel and a ! command can be chosen\
 "$PIC" --db "$T/j19" --workspace "$T/ws9" models --default fake/m > /dev/null
 env -u ANTHROPIC_API_KEY OPENROUTER_API_KEY=pic-tui-test-key "$DRIVE" "$T/firstrun.tx" 80 24 "$PIC" --tui-mode regular \
     --db "$T/j19" --workspace "$T/ws9" <<'EOF2' ||
-expect pic openrouter/moonshotai/kimi-k2.7-code
+expect pic openrouter/deepseek/deepseek-v4.1-flash
 send \x04\x04
 EOF2
     fail "firstrun: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/firstrun.tx" | grep -v '^\s*$' | tail -8)"

@@ -53,7 +53,8 @@ terminal, `pic ask`, `--mode json` or `--mode rpc`.
 - When nothing is running, the line starts a request, as `pic ask --session ID TEXT` would: its
   reply and tool calls are shown as they are saved, and then `pic attach` goes back to following.
   `--model` and `--thinking` given before `attach` apply to it. The request runs in a process of
-  its own, so a dropped connection does not stop it.
+  its own, so a dropped connection does not stop it. When the key is sealed in the credential
+  store, the passphrase is asked once, on this terminal, and each request gets the key from it.
 - `/abort` cancels the running request, whichever process runs it.
 - If a request it started cannot run (an unknown model, another request already running), it says
   why, and lines sent to that request meanwhile are reported not delivered; the next line starts

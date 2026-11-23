@@ -10,6 +10,11 @@ Every Pi command is there with Pi's fields, responses and errors: [the RPC comma
 reference](../reference/rpc-commands.md) lists them, and [differences from
 Pi](differences-from-pi.md#rpc-mode) says where pic's answers differ.
 
+RPC mode never asks for the credential store's passphrase on a terminal, since the client owns
+stdin and the terminal. When the model's key is sealed and the store is locked, a prompt fails at
+once after a `credential_locked` event naming the provider; the client asks its user and sends
+`unlock` with the passphrase, then the prompt again.
+
 ## The journal
 
 The process holds the journal only while it works: for one command when idle, and for the length of

@@ -72,5 +72,27 @@ A passphrase can also come without a terminal: `--passphrase-fd N` reads it from
 the command in `PIC_PASSPHRASE_COMMAND` (or the setting `passphraseCommand`) prints it, for example
 `op read op://Private/pic/password`.
 
+## With no terminal
+
+Where nothing can ask for the passphrase (cron, CI, a git hook, `ssh -T`), a request whose key is
+sealed fails at once with one line naming the ways out, and nothing is saved for it:
+
+```sh
+export ANTHROPIC_API_KEY=...         # in the shell that has the key
+pic auth use anthropic env           # from now on, requests to anthropic use the variable
+```
+
+Once chosen, the variable is used wherever it is set, with no passphrase; where it is not set,
+requests fail and say so. `pic auth use anthropic default` goes back to the stored key. RPC mode
+never asks on a terminal either: see [RPC mode](rpc.md).
+
+## A forgotten passphrase
+
+The passphrase cannot be recovered, and nothing sealed under it can be opened without it.
+`pic auth reset` forgets it with everything sealed under it: the stored keys and sign-ins and the
+phones paired for remote control. Settings, sessions and trusted folders stay. It asks first; with
+no terminal to ask on it needs `--yes`. The next `pic login` sets a new passphrase, and phones pair
+again with `pic remote pair`.
+
 How the key is derived and where it is kept is in [the architecture
 notes](../dev/architecture.md#the-credential-store).

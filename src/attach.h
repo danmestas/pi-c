@@ -23,6 +23,9 @@ typedef struct {
      * --session ID TEXT, which takes the lease; NULL model or thinking:
      * ask's own default. */
     const char *self, *workspace, *model, *thinking;
+    /* The model such a request runs on: when its key is sealed, the passphrase is asked once on
+     * this terminal and the key handed to each child (cred.h, pic_cred_handoff). NULL: none. */
+    const char *key_model;
 } pic_attach_options;
 
 /* The process's exit status: 0, or 1 with a message on stderr. */

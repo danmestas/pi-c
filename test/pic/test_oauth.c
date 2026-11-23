@@ -268,6 +268,13 @@ static void test_store(void) {
     assert(pic_cred_get("acme", "", "", key, sizeof key, err, sizeof err) == 0 && strcmp(key, "acc-fresh-2") == 0);
     assert(refreshes == 2);
 
+    /* Near expiry, the early refresh fails (a dropped connection): the access token is still
+     * good, so it is served rather than the request failing. */
+    (void)snprintf(next_cred, sizeof next_cred, "{\"access\":\"acc-near\",\"refresh\":\"r-offline\",\"expires\":%lld}",
+                   now_ms() + 30000);
+    assert(pic_cred_oauth_login("acme", 0, err, sizeof err) == 0);
+    assert(pic_cred_get("acme", "", "", key, sizeof key, err, sizeof err) == 0 && strcmp(key, "acc-near") == 0);
+
     /* A refresh the provider refuses: an error naming the sign-in, no token in it. */
     (void)snprintf(next_cred, sizeof next_cred, "{\"access\":\"acc-dead\",\"refresh\":\"r-revoked\",\"expires\":%lld}", now_ms());
     assert(pic_cred_oauth_login("acme", 0, err, sizeof err) == 0);

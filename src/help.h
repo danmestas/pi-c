@@ -27,4 +27,10 @@ void pic_help_index(FILE *out);
  * stderr (1). */
 int pic_help_command(int argc, char **argv);
 
+/* CHANGELOG.md, compiled in (src/changelog.inc): its text in chunks, NULL-terminated. */
+extern const char *const pic_changelog[];
+
+/* pic's version: the date of the newest section of CHANGELOG.md ("2026-11-23"). */
+void pic_version(char *out, size_t cap);
+
 #endif

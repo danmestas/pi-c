@@ -32,6 +32,9 @@ static int unlocked;
 static unsigned char handed[PIC_CRED_KEY]; /* a key a parent handed over, not yet checked */
 static int have_handed;
 static int wipe_registered;
+static int no_terminal; /* the last ask for the passphrase failed for want of a terminal */
+static const char *given; /* a passphrase given by the caller (pic_cred_unlock_with), not asked */
+static size_t given_n;
 
 void pic_cred_wipe(void *p, size_t n) {
     volatile unsigned char *v = p;
@@ -168,6 +171,14 @@ static int source_key(const char *source, int fresh, const unsigned char *salt, 
     size_t len = 0;
     int got = PIC_SECRET_PASSPHRASE, rc = -1;
     char why[200] = "";
+    no_terminal = 0;
+    if (given && strcmp(source, "passphrase") == 0) { /* pic_cred_unlock_with's passphrase */
+        if (how) {
+            *how = PIC_SECRET_PASSPHRASE;
+        }
+        pic_cred_kdf(given, given_n, salt, saltn, iterations, key);
+        return 0;
+    }
     if (!p->secret_key) {
         (void)snprintf(err, errcap, "this build has no source for the credential store's key");
         return -1;
@@ -179,6 +190,7 @@ static int source_key(const char *source, int fresh, const unsigned char *salt, 
     ask.fd = pass_fd;
     ask.command = strcmp(source, "passphrase") == 0 && pass_fd < 0 ? pass_command() : NULL;
     if (p->secret_key(&ask, secret, sizeof secret, &len, &got, why, sizeof why) != 0) {
+        no_terminal = strcmp(why, PIC_NO_TERMINAL) == 0;
         (void)snprintf(err, errcap, "cannot unlock the credential store: %s", why[0] ? why : "no key");
     } else if (got != PIC_SECRET_KEY) {
         pic_cred_kdf(secret, len, salt, saltn, iterations, key);
@@ -216,7 +228,7 @@ static int make_key(const char *want, int quiet, new_master *nm, char *err, size
     memset(nm, 0, sizeof *nm);
     nm->how = PIC_SECRET_KEY;
     (void)pic_userdb_path(id, sizeof id);
-    if ((want && strcmp(want, "passphrase") == 0) || (!want && (pass_fd >= 0 || pass_command()))) {
+    if ((want && strcmp(want, "passphrase") == 0) || (!want && (given || pass_fd >= 0 || pass_command()))) {
         (void)snprintf(nm->source, sizeof nm->source, "passphrase");
     } else if (!p->secret_keep) {
         (void)snprintf(nm->source, sizeof nm->source, "passphrase");
@@ -758,6 +770,62 @@ int pic_cred_unlock(char *err, size_t errcap) {
     return rc;
 }
 
+int pic_cred_unlock_with(const char *pass, size_t n, int *created, char *err, size_t errcap) {
+    int fresh = pic_cred_state() == PIC_CRED_NEW, rc;
+    *created = 0;
+    if (unlocked) {
+        return 0;
+    }
+    if (n == 0 || n > SECRET_CAP) {
+        (void)snprintf(err, errcap, "the passphrase is empty or longer than %d bytes", SECRET_CAP);
+        return -1;
+    }
+    given = pass;
+    given_n = n;
+    rc = unlock(1, err, errcap);
+    given = NULL;
+    given_n = 0;
+    *created = rc == 0 && fresh;
+    return rc == 0 ? 0 : -1;
+}
+
+int pic_cred_reset(char *err, size_t errcap) {
+    sqlite3 *db = pic_userdb(err, errcap);
+    char source[32] = "";
+    if (!db) {
+        return -1;
+    }
+    (void)recorded_source(source, sizeof source); /* the key kept outside the database goes too */
+    /* Every row sealed under the master key goes with it: nothing could open them again. The
+     * health of stored rows and the choice of a stored key go too; a variable's stay. */
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+        return -1;
+    }
+    if (sqlite3_exec(db,
+                     "DELETE FROM picu_credential;"
+                     "DELETE FROM picu_credential_health WHERE name NOT LIKE 'env:%';"
+                     "DELETE FROM picu_setting WHERE key LIKE 'activeKey:%' AND value NOT IN ('env', 'file');"
+                     "DELETE FROM picu_setting WHERE key = 'cred.offer';"
+                     "DELETE FROM picu_remote_key;"
+                     "DELETE FROM picu_remote_device;",
+                     NULL, NULL, NULL) != SQLITE_OK) {
+        (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return -1;
+    }
+    if (sqlite3_exec(db, "DELETE FROM picu_credential_key; COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
+        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return -1;
+    }
+    if (source[0]) {
+        drop_key(source);
+    }
+    wipe_all();
+    return 0;
+}
+
 int pic_cred_box(const char *aad, const void *pt, size_t n, unsigned char *out, char *err, size_t errcap) {
     if (!unlocked) {
         (void)snprintf(err, errcap, "the credential store is locked");
@@ -1170,6 +1238,11 @@ static int stored_key(const char *provider, char *buf, size_t cap, char *err, si
             rc = -1;
         } else if (expires - cred_now_ms() <= OAUTH_MARGIN_MS) {
             rc = refresh_locked(provider, NULL, buf, cap, err, errcap);
+            /* An early refresh that fails (a dropped connection, say) leaves the token it was to
+             * replace: while that is still good it serves, and the next request refreshes again. */
+            if (rc != 0 && expires > cred_now_ms() && oauth_fields(plain, buf, cap, &expires) == 0) {
+                rc = header_safe("the access token", buf, PIC_CRED_TOKEN_CAP, err, errcap) == 0 ? 0 : -1;
+            }
         } else {
             rc = header_safe("the access token", buf, PIC_CRED_TOKEN_CAP, err, errcap) == 0 ? 0 : -1;
         }
@@ -1854,6 +1927,22 @@ void pic_cred_key_until(long long until_ms, long long now_ms, char *out, size_t 
     (void)snprintf(out, cap, "in %lld min", (until_ms - now_ms + 59999) / 60000);
 }
 
+/* What a request whose credential is sealed is told when there is no terminal to ask for the
+ * passphrase on: the ways out, in one sentence. */
+static void locked_sentence(const char *provider, const char *env, int oauth, char *err, size_t errcap) {
+    if (env && *env) {
+        (void)snprintf(err, errcap,
+                       "the %s for %s is sealed in the credential store and there is no terminal to ask for its"
+                       " passphrase: export %s and run `pic auth use %s env`, or see `pic help credentials`",
+                       oauth ? "sign-in" : "key", provider, env, provider);
+    } else {
+        (void)snprintf(err, errcap,
+                       "the %s for %s is sealed in the credential store and there is no terminal to ask for its"
+                       " passphrase: see `pic help credentials`",
+                       oauth ? "sign-in" : "key", provider);
+    }
+}
+
 int pic_cred_get_as(const char *provider, const char *env, const char *literal, char *buf, size_t cap, pic_cred_used *used,
                     char *err, size_t errcap) {
     cred_choice c;
@@ -1870,6 +1959,10 @@ int pic_cred_get_as(const char *provider, const char *env, const char *literal, 
     if (c.source == PIC_CRED_STORED_KEY || c.source == PIC_CRED_STORED_OAUTH) {
         char why[256] = "";
         int got = stored_key(c.row, buf, cap, why, sizeof why);
+        if (got < 0 && no_terminal && !unlocked) {
+            locked_sentence(provider, env, c.source == PIC_CRED_STORED_OAUTH, err, errcap);
+            return -1;
+        }
         if (got != 0) {
             /* a stored credential owns the provider: no fall back to the variable */
             (void)snprintf(err, errcap, "%s", got < 0 ? why : "the stored key went away while it was read");
@@ -1911,6 +2004,25 @@ int pic_cred_get_as(const char *provider, const char *env, const char *literal, 
 int pic_cred_get(const char *provider, const char *env, const char *literal, char *buf, size_t cap, char *err,
                  size_t errcap) {
     return pic_cred_get_as(provider, env, literal, buf, cap, NULL, err, errcap);
+}
+
+int pic_cred_ready(const char *provider, const char *env, const char *literal, char *err, size_t errcap) {
+    int oauth;
+    if (!pic_cred_needs_unlock(provider, env, literal)) {
+        return 0;
+    }
+    oauth = pic_cred_source_of(provider, env, literal) == PIC_CRED_STORED_OAUTH;
+    switch (unlock(0, err, errcap)) {
+    case 0:
+    case 1: /* rows but no master key record: the request's own read names the way out */
+        return 0;
+    default:
+        if (!no_terminal) {
+            return -1;
+        }
+        locked_sentence(provider, env, oauth, err, errcap);
+        return PIC_CRED_NO_TTY;
+    }
 }
 
 int pic_cred_needs_unlock(const char *provider, const char *env, const char *literal) {

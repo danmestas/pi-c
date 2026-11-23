@@ -43,6 +43,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--passphrase-fd` | N | any command | read the credential store's passphrase from descriptor N, a line per ask, instead of the terminal |
 | `--as` | LABEL | `auth login`, `login`, `auth import` | store the key as one of the provider's extra keys, named LABEL |
 | `--force` | | `auth import` | seal a variable that is not the provider's own (nor a variant such as `ANTHROPIC_API_KEY_2`) |
+| `--yes` | | `auth reset` | forget the credential store without asking (needed with no terminal) |
 | `--no-browser` | | `auth login` | print the sign-in address and take the pasted redirect; open no browser |
 | `--all` | | `models`, `ps` | every model, not only those with a key; finished processes too |
 | `--refresh` | | `models`, `auth status` | `models`: fetch the model catalog now; `auth status`: check the keys not checked in ten minutes, never asking for the passphrase |
@@ -84,6 +85,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `-i` | | `attach` | each line of stdin is a steer while a request runs, else starts one (as `ask --session`); `/abort` aborts |
 | `--no-follow` | | `attach` | print what is committed, then exit |
 | `--help`, `-h` | | | print the usage text below |
+| `--version`, `-v` | | | print the version: the date of the newest change, `pic 2026-11-23` |
 
 ## Commands
 
@@ -157,6 +159,8 @@ See [remote control](../manual/remote-control.md) for the relay.
 ### Sessions and export
 
 - `pic sessions [--json]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.
+  `pic sessions` shows each conversation's id, name, time, requests, the model its last request
+  used, its first message, and `(last request failed)` when it did (`pic log ID` says why).
 - `pic tree --json [ID]`: the requests of ID's conversation tree, branches included.
 - `pic rewind [ID] --list`, `pic rewind [ID] --to ENTRY [--files | --conversation]
   [--force-partial] [--json]`, `pic rewind [ID] --undo`: back to before a message, restoring the
@@ -179,7 +183,8 @@ See [remote control](../manual/remote-control.md) for the relay.
 ### Models, keys and settings
 
 - `pic models [--json] [--all] [--refresh]`: models from Pi's catalog (and models.json) whose
-  provider has a key; `--all` every one. `pic models --default NAME` and
+  provider has a key; `--all` every one. `--json` rows carry `key`: none, unknown, ok, refused,
+  no credit, limited, signed in or ChatGPT plan. `pic models --default NAME` and
   `pic models --thinking-default LEVEL` save the defaults.
 - `pic scoped-models [--clear | --set PATTERN...]`: the models Ctrl+P cycles.
 - `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser]`: sign in with PROVIDER's
@@ -194,6 +199,9 @@ See [remote control](../manual/remote-control.md) for the relay.
   (`ANTHROPIC_API_KEY_2`), unless named. Any other variable (`PATH`, a token for something else)
   needs `--force`.
 - `pic auth logout PROVIDER[:LABEL]`: remove the stored sign-in or key, or the key LABEL.
+- `pic auth reset [--yes]`: forget the store's passphrase and every key, sign-in and paired phone
+  sealed under it, keeping settings, sessions and trust; asks first (with no terminal, only with
+  `--yes`). See [a forgotten passphrase](../manual/credentials.md#a-forgotten-passphrase).
   `pic auth status [--check | --refresh] [--active] [PROVIDER]`: every key of every provider
   (stored, the variable, the models file's), the active one marked `*`, and what pic last learnt of
   each (`$4.12 left`, `valid, checked 2 min ago`, `out of credit since 14:02 (HTTP 402)`,

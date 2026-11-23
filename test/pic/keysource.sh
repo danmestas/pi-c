@@ -207,3 +207,9 @@ printf 'PASS: a typed passphrase is followed once by the offer; a no is remember
 pic devs remote devices < /dev/null || fail "devs: $(cat "$T/out/devs.err")"
 grep -q 'No phone is paired' "$T/out/devs.out" || fail "devs: $(cat "$T/out/devs.out")"
 printf 'PASS: pic remote opens a store whose key is in the keychain with no prompt\n'
+
+# pic auth reset clears the key kept outside the database too.
+[ "$(ls "$FAKE_KEYCHAIN_DIR/items" | wc -l | tr -d ' ')" = 1 ] || fail "reset: no keychain item before"
+pic reset auth reset --yes < /dev/null || fail "reset: $(cat "$T/out/reset.err")"
+[ "$(ls "$FAKE_KEYCHAIN_DIR/items" | wc -l | tr -d ' ')" = 0 ] || fail "reset: the keychain item was kept"
+printf 'PASS: pic auth reset clears the key in the keychain too\n'

@@ -98,6 +98,11 @@ long pic_tty_answer(const char *prompt, char *buf, size_t cap);
  * Keychain", "your keyring", "~/.pic/master.key", "a passphrase"); NULL: the
  * place a key moved off a passphrase goes (the keychain, else the file). */
 const char *pic_host_where(const char *source);
+/* The err pic_tty_secret gives when there is no terminal to ask on. */
+#define PIC_NO_TERMINAL "no terminal to ask on"
+/* From now on this process never asks on the terminal (RPC mode, whose client owns the terminal
+ * if there is one): pic_tty_secret fails with PIC_NO_TERMINAL. */
+void pic_tty_forbid(void);
 
 /* input.c's reader and lister of host files, the host platform's input_read and input_list. */
 char *pic_input_read_host(const char *path, size_t max, int flags, size_t *len, int *truncated);
