@@ -5,6 +5,10 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-22
 
+- Nothing user-facing: pic now builds without warnings with gcc on Linux (glibc), as it already did with clang on macOS.
+- `pic usage --by-tool [--json]` shows where a run's tool calls go: for each tool, its calls, its failures, and the tokens and cost of the requests that called it, next to `--by-trial`.
+- SessionEnd hooks now run when pic is stopped (SIGTERM, or the terminal closing) after SessionStart has fired but before the first prompt is sent; before, a hook that set something up at SessionStart was never told the conversation ended.
+- `--key` and the `set_credential` RPC command now say so when pic cannot keep the choice (more than 16 providers with a chosen key in one process) instead of reporting success and ignoring it.
 - Nothing user-facing: each provider's wire format (Anthropic, OpenAI Chat and Responses, Gemini) is now a separate adapter that plugs into pic's core, so a new provider can be added without touching the core; requests, replies, prompt caching and costs are unchanged. Conversation exports made with `--script` now say `"api":"script"`.
 - Keep several keys per provider and see which ones work: `pic auth login PROVIDER --api-key --as NAME` adds a named key, `pic auth use PROVIDER NAME` (or `/key`, Alt+K) picks the one in use, `--key NAME` picks one for a single run, and `pic auth import VAR` seals a variable's value once. pic now tells a dead key, an out-of-credit one and a rate limit apart in plain words, never retries them blindly, remembers each key's last state for `pic auth status` and the footer, and in the terminal interface stops with a prompt to switch key (showing the re-send cost), switch model, wait out a limit or log in again; it never switches keys on its own. See `pic help named-keys`.
 - Nothing user-facing: the RPC server now hands model listing, prompt templates and skills to components through a command registry; every RPC command answers as before.

@@ -33,7 +33,7 @@ enum phase { IDLE, RUN, BASH, COMPACT };
 typedef struct {
     char **v;
     size_t head, n, cap;
-} lines;
+} rpc_lines;
 
 /* A steer or follow-up sent while idle: Pi holds it for the next run. */
 typedef struct {
@@ -52,7 +52,7 @@ static struct {
     char *buf;
     size_t len, cap;
     int overlong, eof, pumping;
-    lines inbox, deferred;
+    rpc_lines inbox, deferred;
     held *held;
     size_t nheld;
     const char *bash_id; /* the bash command's id, for its updates */
@@ -165,7 +165,7 @@ static void fail(const char *line, const char *command, const char *error) { rpc
 
 /* ---- line queues ------------------------------------------------------------- */
 
-static void rpc_push(lines *l, const char *line) {
+static void rpc_push(rpc_lines *l, const char *line) {
     char *copy = strdup(line);
     if (!copy) {
         return;
@@ -189,7 +189,7 @@ static void rpc_push(lines *l, const char *line) {
     l->v[l->head + l->n++] = copy;
 }
 
-static char *pop(lines *l) {
+static char *pop(rpc_lines *l) {
     char *line;
     if (l->n == 0) {
         return NULL;

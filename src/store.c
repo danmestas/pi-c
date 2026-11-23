@@ -582,7 +582,9 @@ int pic_lease(pic_store *s, const char *session, int wait_ms) {
             char pid[32];
             int n = snprintf(pid, sizeof pid, "%ld\n", (long)getpid());
             if (write(fd, pid, (size_t)n) != n) {
-                (void)ftruncate(fd, 0);
+                if (ftruncate(fd, 0) != 0) {
+                    /* a lease file that cannot be emptied names no live pid: the lock decides */
+                }
             }
             close(fd);
         }

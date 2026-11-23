@@ -27,9 +27,9 @@ typedef struct {
     char *p;
     size_t n, cap;
     int err;
-} sb;
+} md_sb;
 
-static void md_sb_add(sb *b, const char *s, size_t n) {
+static void md_sb_add(md_sb *b, const char *s, size_t n) {
     if (b->err || n == 0) {
         return;
     }
@@ -51,7 +51,7 @@ static void md_sb_add(sb *b, const char *s, size_t n) {
     b->p[b->n] = '\0';
 }
 
-static void sb_puts(sb *b, const char *s) { md_sb_add(b, s, strlen(s)); }
+static void sb_puts(md_sb *b, const char *s) { md_sb_add(b, s, strlen(s)); }
 
 typedef struct {
     const char *p;
@@ -64,7 +64,7 @@ typedef struct {
     unsigned bold : 1, italic : 1, strike : 1, link : 1, code : 1;
 } istate;
 
-static void st_emit(sb *o, const char *base, istate s) {
+static void st_emit(md_sb *o, const char *base, istate s) {
     sb_puts(o, RESET);
     sb_puts(o, base);
     if (s.bold) {
@@ -212,11 +212,11 @@ static int parse_link(const char *s, size_t n, size_t i, size_t *te, size_t *us,
     return 1;
 }
 
-static void inl(sb *o, const char *s, size_t n, const tui_md_opts *c, const char *base, istate st, int depth);
+static void inl(md_sb *o, const char *s, size_t n, const tui_md_opts *c, const char *base, istate st, int depth);
 
 /* A link: its text rendered with the link style; the destination as an OSC 8
  * hyperlink or, without it, in parentheses after the text when it differs. */
-static void emit_link(sb *o, const char *txt, size_t tn, const char *url, size_t un, const tui_md_opts *c, const char *base,
+static void emit_link(md_sb *o, const char *txt, size_t tn, const char *url, size_t un, const tui_md_opts *c, const char *base,
                       istate st, int depth) {
     istate ls = st;
     char *clean = malloc(un + 1);
@@ -257,7 +257,7 @@ static void emit_link(sb *o, const char *txt, size_t tn, const char *url, size_t
     free(clean);
 }
 
-static void inl(sb *o, const char *s, size_t n, const tui_md_opts *c, const char *base, istate st, int depth) {
+static void inl(md_sb *o, const char *s, size_t n, const tui_md_opts *c, const char *base, istate st, int depth) {
     size_t i = 0;
     if (depth > MAX_DEPTH) {
         md_sb_add(o, s, n);
@@ -615,7 +615,7 @@ enum { T_SPACE, T_PARA, T_HEAD, T_CODE, T_LIST, T_TABLE, T_QUOTE, T_HR };
 typedef struct {
     int type;
     size_t a, b; /* lines [a, b) */
-} tok;
+} md_tok;
 
 typedef struct {
     size_t a, b; /* lines of the item */
@@ -703,12 +703,12 @@ static size_t list_scan(const span *L, size_t n, size_t i, md_item **items, size
     return j;
 }
 
-static size_t tokenize(const span *L, size_t n, tok **out) {
+static size_t tokenize(const span *L, size_t n, md_tok **out) {
     size_t i = 0, cnt = 0, cap = 0;
-    tok *v = NULL;
+    md_tok *v = NULL;
     *out = NULL;
     while (i < n) {
-        tok t = {T_PARA, i, i + 1};
+        md_tok t = {T_PARA, i, i + 1};
         marker lm;
         char ch;
         size_t cnt_f, info, at;
@@ -719,7 +719,7 @@ static size_t tokenize(const span *L, size_t n, tok **out) {
             if (cnt == 0 || i >= n) {
                 continue; /* leading and trailing blank lines make no block */
             }
-            t = (tok){T_SPACE, i - 1, i};
+            t = (md_tok){T_SPACE, i - 1, i};
         } else if (fence_open(L[i], &ch, &cnt_f, &info)) {
             size_t j = i + 1;
             while (j < n && !fence_close(L[j], ch, cnt_f)) {
@@ -768,7 +768,7 @@ static size_t tokenize(const span *L, size_t n, tok **out) {
             i = j;
         }
         if (cnt == cap) {
-            tok *g = realloc(v, (cap ? cap * 2 : 16) * sizeof *v);
+            md_tok *g = realloc(v, (cap ? cap * 2 : 16) * sizeof *v);
             if (!g) {
                 free(v);
                 return 0;
@@ -787,7 +787,7 @@ static size_t tokenize(const span *L, size_t n, tok **out) {
 static int render_blocks(const span *L, size_t n, size_t w, const tui_md_opts *c, const char *base, int item_mode, int depth,
                          tui_lines *out);
 
-static int add_text(tui_lines *out, sb *b, size_t w) {
+static int add_text(tui_lines *out, md_sb *b, size_t w) {
     int rc;
     if (b->err) {
         return -1;
@@ -797,7 +797,7 @@ static int add_text(tui_lines *out, sb *b, size_t w) {
 }
 
 static int render_para(const span *L, size_t a, size_t b, size_t w, const tui_md_opts *c, const char *base, tui_lines *out) {
-    sb t = {0}, o = {0};
+    md_sb t = {0}, o = {0};
     int rc;
     istate st = {0};
     for (size_t i = a; i < b; i++) {
@@ -822,7 +822,7 @@ static int render_heading(span l, size_t w, const tui_md_opts *c, const char *ba
     size_t at, e = l.n, s;
     int h = heading_of(l, &at), rc;
     char style[320];
-    sb o = {0};
+    md_sb o = {0};
     istate st = {0};
     (void)snprintf(style, sizeof style, "%s%s%s", base, h == 1 ? ESC "[1m" ESC "[4m" : ESC "[1m", tui_fg(TUI_T_MD_HEADING));
     while (e > at && l.p[e - 1] == ' ') {
@@ -861,7 +861,7 @@ static int render_code(const span *L, size_t a, size_t b, size_t w, tui_lines *o
     char ch;
     size_t cnt, info, lang_s, lang_e, last = b, first = a + 1;
     int rc = 0;
-    sb h = {0};
+    md_sb h = {0};
     (void)fence_open(L[a], &ch, &cnt, &info);
     lang_s = info;
     while (lang_s < L[a].n && L[a].p[lang_s] == ' ') {
@@ -897,7 +897,7 @@ static int render_code(const span *L, size_t a, size_t b, size_t w, tui_lines *o
         memcpy(lang, L[a].p + lang_s, lang_e - lang_s);
         lang[lang_e - lang_s] = '\0';
         if (tui_highlight_known(lang)) {
-            sb body = {0};
+            md_sb body = {0};
             char *hl = NULL;
             size_t hn = 0, s = 0;
             tui_hl_theme hlt;
@@ -915,7 +915,7 @@ static int render_code(const span *L, size_t a, size_t b, size_t w, tui_lines *o
             }
             while (s <= hn) { /* each highlighted line is self-contained */
                 size_t e = s;
-                sb t = {0};
+                md_sb t = {0};
                 while (e < hn && hl[e] != '\n') {
                     e++;
                 }
@@ -932,7 +932,7 @@ static int render_code(const span *L, size_t a, size_t b, size_t w, tui_lines *o
         free(lang);
     }
     for (size_t i = first; i < last; i++) {
-        sb t = {0};
+        md_sb t = {0};
         sb_puts(&t, "  ");
         sb_puts(&t, tui_fg(TUI_T_MD_CODE_BLOCK));
         md_sb_add(&t, L[i].p, L[i].n);
@@ -978,7 +978,7 @@ static int render_quote(const span *L, size_t a, size_t b, size_t w, const tui_m
             free(tmp.lines[--tmp.n]);
         }
         for (size_t i = 0; rc == 0 && i < tmp.n; i++) {
-            sb l = {0};
+            md_sb l = {0};
             sb_puts(&l, tui_fg(TUI_T_MD_QUOTE_BORDER));
             sb_puts(&l, "\xe2\x94\x82 " RESET);
             sb_puts(&l, tmp.lines[i]);
@@ -992,7 +992,7 @@ static int render_quote(const span *L, size_t a, size_t b, size_t w, const tui_m
 }
 
 static int add_item_line(tui_lines *out, const char *prefix, const char *line) {
-    sb l = {0};
+    md_sb l = {0};
     int rc;
     sb_puts(&l, prefix);
     sb_puts(&l, line);
@@ -1019,7 +1019,7 @@ static int render_list(const span *L, size_t a, size_t b, size_t w, const tui_md
         span *body = calloc(nb ? nb : 1, sizeof *body);
         char marker_s[40], task[8] = "", prefix[128], cont[128];
         size_t ind = 4 * (size_t)depth, mw, iw;
-        tok *toks = NULL;
+        md_tok *toks = NULL;
         size_t nt;
         int any = 0;
         if (!body) {
@@ -1124,7 +1124,7 @@ static int render_table(const span *L, size_t a, size_t b, size_t w, const tui_m
     border = 3 * ncols + 1;
     if (w < border + ncols || ncols == 0) { /* too narrow for a stable table: the raw lines */
         for (size_t i = a; i < b && rc == 0; i++) {
-            sb t = {0};
+            md_sb t = {0};
             md_sb_add(&t, L[i].p, L[i].n);
             rc = add_text(out, &t, w);
             free(t.p);
@@ -1142,7 +1142,7 @@ static int render_table(const span *L, size_t a, size_t b, size_t w, const tui_m
         size_t got = split_row(row, r == 0 ? hs : rs, MAX_COLS);
         span *cs = r == 0 ? hs : rs;
         for (size_t k = 0; k < ncols; k++) {
-            sb o = {0};
+            md_sb o = {0};
             if (k < got) {
                 inl(&o, cs[k].p, cs[k].n, c, base, st, 0);
             }
@@ -1221,7 +1221,7 @@ static int render_table(const span *L, size_t a, size_t b, size_t w, const tui_m
                                {"\xe2\x94\x9c", "\xe2\x94\xbc", "\xe2\x94\xa4"},
                                {"\xe2\x94\x94", "\xe2\x94\xb4", "\xe2\x94\x98"}};
         {
-            sb top = {0}, mid = {0}, bot = {0};
+            md_sb top = {0}, mid = {0}, bot = {0};
             sb_puts(&top, l[0][0]);
             sb_puts(&mid, l[1][0]);
             sb_puts(&bot, l[2][0]);
@@ -1247,7 +1247,7 @@ static int render_table(const span *L, size_t a, size_t b, size_t w, const tui_m
                     }
                 }
                 for (size_t y = 0; y < height && rc == 0; y++) {
-                    sb row = {0};
+                    md_sb row = {0};
                     sb_puts(&row, "\xe2\x94\x82 ");
                     for (size_t k = 0; k < ncols; k++) {
                         const char *txt = y < wrapped[k].n ? wrapped[k].lines[y] : "";
@@ -1289,7 +1289,7 @@ static int render_table(const span *L, size_t a, size_t b, size_t w, const tui_m
 
 static int render_blocks(const span *L, size_t n, size_t w, const tui_md_opts *c, const char *base, int item_mode, int depth,
                          tui_lines *out) {
-    tok *toks = NULL;
+    md_tok *toks = NULL;
     size_t nt = tokenize(L, n, &toks);
     int rc = 0;
     if (depth > MAX_DEPTH) {
@@ -1309,7 +1309,7 @@ static int render_blocks(const span *L, size_t n, size_t w, const tui_md_opts *c
         case T_TABLE: rc = render_table(L, a, b, w, c, base, out); break;
         case T_QUOTE: rc = render_quote(L, a, b, w, c, base, depth, out); break;
         case T_HR: {
-            sb h = {0};
+            md_sb h = {0};
             sb_puts(&h, tui_fg(TUI_T_MD_HR));
             for (size_t i = 0; i < (w < 80 ? w : 80); i++) {
                 sb_puts(&h, "\xe2\x94\x80");
@@ -1443,7 +1443,7 @@ int tui_markdown_line(const char *line, size_t len, int *fence, size_t cols, con
     span l = {line, len};
     char ch;
     size_t cnt, info;
-    sb t = {0};
+    md_sb t = {0};
     int rc;
     if (*fence) {
         if (fence_close(l, '`', 3) || fence_close(l, '~', 3)) {
@@ -1485,7 +1485,7 @@ int tui_user_message_lines(const char *text, size_t cols, int links, tui_lines *
     tui_lines tmp = {NULL, 0, 0};
     size_t inner = cols > 2 ? cols - 2 : 1;
     int rc = tui_markdown(text, strlen(text), inner, &o, &tmp);
-    sb row = {0};
+    md_sb row = {0};
     sb_puts(&row, bg);
     for (size_t q = 0; q < cols; q++) {
         sb_puts(&row, " ");
@@ -1496,7 +1496,7 @@ int tui_user_message_lines(const char *text, size_t cols, int links, tui_lines *
     }
     for (size_t i = 0; rc == 0 && i < tmp.n; i++) {
         size_t w = tui_width(tmp.lines[i], strlen(tmp.lines[i]));
-        sb line = {0};
+        md_sb line = {0};
         sb_puts(&line, base);
         sb_puts(&line, " ");
         sb_puts(&line, tmp.lines[i]);
