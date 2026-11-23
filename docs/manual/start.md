@@ -63,10 +63,10 @@ pic --json ask "..."         # Pi's JSON events on stdout
 pic --mode rpc               # Pi's RPC mode: JSONL commands on stdin, responses and events on stdout
 ```
 
-`ask` and `-p` name the model they use on stderr. `pic help` lists the topics of this manual and
-`pic help TOPIC` prints one (`/help TOPIC` in the terminal interface). `pic --help` is a short
-synopsis; [the command line reference](../reference/cli.md) (`pic help cli`) lists every command
-and flag. `pic --version` prints the version.
+`ask` and `-p` name the model on stderr when pic chose it (not when you gave `--model`). `pic help`
+lists the topics of this manual and `pic help TOPIC` prints one (`/help TOPIC` in the terminal
+interface). `pic --help` is a short synopsis; [the command line reference](../reference/cli.md)
+(`pic help cli`) lists every command and flag. `pic --version` prints the version.
 
 ## Where to go next
 

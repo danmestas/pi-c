@@ -680,16 +680,16 @@ static int model_with_key(const char *model, char *out, size_t cap) {
     return 1;
 }
 
-/* ask and -p: the model and why, on stderr; nothing for JSON or a terminal's
- * child, and nothing when its provider has no key (the request's own error
- * says how to get one). */
+/* ask and -p: the model and why, on stderr, when pic chose it; nothing for
+ * --model (the person named it), JSON or a terminal's child, and nothing when
+ * its provider has no key (the request's own error says how to get one). */
 static void model_notice(const char *model) {
     char name[256];
-    if (json_events || main_commands || !model_with_key(model, name, sizeof name)) {
+    if (json_events || main_commands || strcmp(model_why, "from --model") == 0 ||
+        !model_with_key(model, name, sizeof name)) {
         return;
     }
-    fprintf(stderr, "pic: model %s (%s%s)\n", name, model_why,
-            strcmp(model_why, "from --model") == 0 ? "" : "; --model or pic models --default to change");
+    fprintf(stderr, "pic: model %s (%s; --model or pic models --default to change)\n", name, model_why);
 }
 
 /* WORKSPACE/.pic/journal.sqlite, creating .pic if needed. */

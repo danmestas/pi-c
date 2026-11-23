@@ -74,11 +74,11 @@ grep -q 'anthropic/claude-opus-5-5 .*second.*(last request failed)' "$T/s.out" |
 [ "$(grep -c 'failed' "$T/s.out")" = 1 ] || fail "sessions: only the refused one failed: $(cat "$T/s.out")"
 printf 'PASS: pic sessions shows each conversation model and marks a failed one\n'
 
-# A saved default is kept, and named as such; --model says it came from the flag.
+# A saved default is kept, and named as such; with --model the person named it, so nothing is added.
 pic models --default openrouter/deepseek/deepseek-v4-flash > /dev/null
 ANTHROPIC_API_KEY=pic-mc-bad OPENROUTER_API_KEY=pic-mc-or pic -p 'x' < /dev/null > /dev/null 2> "$T/d.err" || :
 grep -qF 'pic: model openrouter/deepseek/deepseek-v4-flash (your saved default;' "$T/d.err" || fail "saved: $(cat "$T/d.err")"
 ANTHROPIC_API_KEY=pic-mc-bad pic --model anthropic/claude-haiku-5-5 -p 'x' < /dev/null > /dev/null 2> "$T/e.err" || :
-grep -qF 'pic: model anthropic/claude-haiku-5-5 (from --model)' "$T/e.err" || fail "--model: $(cat "$T/e.err")"
+! grep -qF 'pic: model ' "$T/e.err" || fail "--model: the model was echoed back: $(cat "$T/e.err")"
 pic settings --unset defaultModel > /dev/null
-printf 'PASS: a saved default and --model are named as the reason\n'
+printf 'PASS: a saved default is named as the reason; --model is not echoed\n'
