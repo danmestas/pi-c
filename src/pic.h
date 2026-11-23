@@ -474,6 +474,23 @@ char *pic_session_text(pic_store *s, int64_t submission, const char *column);
     " v(seq, fresh) AS (SELECT x.seq, x.seq > kk.cseq FROM pic_entry x JOIN p ON p.seq = x.seq, kk" \
     "   WHERE x.seq = kk.cseq OR (x.kind != 'compaction' AND x.seq >= kk.kept AND NOT EXISTS" \
     "   (SELECT 1 FROM pic_bash b WHERE b.entry_seq = x.seq AND b.exclude))) "
+/* Who sent a user entry, when it was not the person at this computer's terminal: the inbox row's
+ * sender for a delivered steer or follow-up, remote:DEVICE for a phone's prompt (its request key
+ * rc:DEVICE:KEY); NULL otherwise, which json_patch leaves out. E and U are the entry and its
+ * submission (pic attach and pic log --json). */
+#define PIC_ORIGIN_SQL                                                                                                     \
+    "coalesce((SELECT i.sender FROM pic_inbox i JOIN pic_queued k ON k.id = i.queued_id WHERE k.entry_seq = e.seq),"   \
+    " CASE WHEN u.request_key LIKE 'rc:%:%' AND e.seq = (SELECT min(x.seq) FROM pic_entry x WHERE x.submission_id = u.id)" \
+    " THEN 'remote:' || substr(u.request_key, 4, instr(substr(u.request_key, 4), ':') - 1) END)"
+/* A user entry's text as the model is sent it (SQL text; E a pic_entry alias): the journal's,
+ * and when it is the last entry of a request that was cancelled (a prompt or steer stopped before
+ * any reply), marked as Claude Code marks one, so the model does not answer it with the next
+ * prompt. Pi sends it unmarked. */
+#define PIC_USER_TEXT_SQL(e) \
+    "(" e ".body || CASE WHEN (SELECT u.status = 'failed' AND u.error = 'cancelled' FROM pic_submission u" \
+    " WHERE u.id = " e ".submission_id) AND NOT EXISTS (SELECT 1 FROM pic_entry n WHERE n.submission_id = " e ".submission_id" \
+    " AND n.seq > " e ".seq) THEN char(10) || char(10) || '" PIC_INTERRUPTED "' ELSE '' END)"
+#define PIC_INTERRUPTED "[Request interrupted by user]"
 /* Pi's wording for a compaction summary sent as a user message (SQL text). */
 #define PIC_SUMMARY_SQL(col) \
     "('The conversation history before this point was compacted into the following summary:' || char(10) ||" \

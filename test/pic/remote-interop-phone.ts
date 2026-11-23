@@ -3,7 +3,9 @@
 // script with esbuild; "relay-protocol" is $PIC_RELAY_DIR/src/protocol.
 // Usage: node phone.mjs ORIGIN OFFER_URL NAME DIR
 // Env: PIC_PHONE_PUSH, a file holding the `push` message `fake_phone pushkeys` prints: the page's
-// push subscription (a PushPort) is that message's.
+// push subscription (a PushPort) is that message's. PIC_PHONE_IMAGE, a PNG file: after the prompt
+// it sends one more with that image, then asks pic for the image back by the reference in the
+// message's event ("image N back"). Over 1 MiB, it needs both readers to acknowledge as they read.
 // It writes DIR/code when the pairing code is up and DIR/paired once paired, and prints one line per
 // step ("opened", "listed", "followed", "live N", "prompted"); it forgets the computer when
 // DIR/unpair appears. While the prompt's reply streams it samples the replica's live text: each value
@@ -88,6 +90,27 @@ try {
   say(`live ${seen.length} cleared`);
   say(`prompted ${replica.entries.slice(before).map((e) => e.event.type).join(",")}`);
 
+  if (process.env.PIC_PHONE_IMAGE) {
+    if (!conn.features.has("images")) die("images: pic did not say it takes them");
+    const data = readFileSync(process.env.PIC_PHONE_IMAGE).toString("base64");
+    const from = replica.entries.length;
+    const icmd = conn.say(info.session, "what is in this", [{ type: "image", data, mimeType: "image/png" }]);
+    await until(() => icmd.response !== undefined || icmd.error, 60_000, "the image prompt's answer");
+    if (icmd.error) die(`image prompt refused: ${JSON.stringify(icmd.error)}`);
+    type Part = { type?: string; index?: number; bytes?: number; data?: string };
+    const msg = await until(
+      () => replica.entries.slice(from).find((e) => e.event.type === "message_end" && (e.event as { message?: { role?: string } }).message?.role === "user"),
+      40_000,
+      "the image message",
+    );
+    const part = ((msg.event as { message: { content: Part[] } }).message.content ?? []).find((c) => c.type === "image");
+    if (!part || part.data !== undefined || typeof part.index !== "number") die(`image: the event's part: ${JSON.stringify(part)}`);
+    await until(() => replica.entries.length > from && replica.entries.at(-1)?.event.type === "agent_end", 40_000, "the image request's end");
+    const back = await conn.image(info.session, msg.seq, part!.index!, part!.bytes ?? 0);
+    if (!("data" in back) || back.data !== data || back.mimeType !== "image/png") die(`image: back: ${"error" in back ? back.error : back.data.length}`);
+    say(`image ${data.length} back`);
+  }
+
   // Controls: a level for the next request, in order with what is typed; questions answered from
   // the journal, never kept for later; the conversation's stats.
   const level = conn.command(info.session, { type: "set_thinking_level", level: "off" });
@@ -98,7 +121,7 @@ try {
   const sd = (state.response as { data?: { thinkingLevel?: string; model?: { id?: string } } }).data;
   if (sd?.thinkingLevel !== "off" || typeof sd.model?.id !== "string") die(`get_state: ${JSON.stringify(state.response)}`);
   const td = (stats.response as { data?: { userMessages?: number; tokens?: { total?: number } } }).data;
-  if (td?.userMessages !== 2 || !(td.tokens?.total! > 0)) die(`get_session_stats: ${JSON.stringify(stats.response)}`);
+  if (!(td?.userMessages! >= 2) || !(td.tokens?.total! > 0)) die(`get_session_stats: ${JSON.stringify(stats.response)}`);
   if (conn.commands.has(state.key)) die("a question was kept after its answer");
   say(`controls ${sd.model.id} ${sd.thinkingLevel} ${td.userMessages}`);
 

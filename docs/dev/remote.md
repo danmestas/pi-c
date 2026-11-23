@@ -59,11 +59,17 @@ interface exits.
 | `RMT_IDLE_S` | 45 | no byte for this long: the stream is dead (the relay comments every 15 s) |
 | `RMT_BACKOFF_MAX_MS` | 60000 | the reconnect wait doubles from 1 s to this, a fifth either way |
 | `RMT_JUMP_MS` | 10000 | a tick this late, or the wall clock this far ahead of the monotonic one: a sleep or a stop |
+| `RMT_ACK_BYTES`, `RMT_ACK_RECORDS`, `RMT_ACK_MS` | 256 KiB, 128, 5000 | read and not yet acknowledged: past any, a list request carries `Pic-Ack` on its own |
 
 On a jump the loop sets the stream's `kick` (the thread drops the connection at its next byte, or
 cuts its wait short) and restamps every lane's queue, so what waited is posted rather than dropped
 as 30 s stale. A relay that does not answer at the start is waited for on the same schedule; a
 refusal (an HTTP status) ends `pic remote`.
+
+The stream thread counts what it reads (atomics in `rmt_stream`); each tick the loop puts the last
+id in `Pic-Ack` on every call it makes, and when none carried it and too much waits, makes one
+(`GET /v1/m/M/c`), at most once a second. The relay holds a lane's records until they are
+acknowledged, 1 MiB at most, so a phone's image over that would otherwise stall for a minute.
 
 ## The reply as it streams
 
@@ -116,13 +122,17 @@ interface shows as `from NAME:` using `pic remote devices --json`.
 | Command | Commit |
 |---|---|
 | `steer`, `follow_up`, `abort` | an inbox row, key `rc:DEVICE:KEY`, sender `remote:DEVICE` |
-| `prompt`, conversation idle | keyed admission (`pic submit KEY`), then `pic run` in a `setsid` child holding the handed-down key (`PIC_KEY_FD`), so the request outlives `pic remote` |
+| `prompt`, conversation idle | keyed admission (`pic submit KEY`), then `pic run` in a `setsid` child holding the handed-down key (`PIC_KEY_FD`), so the request outlives `pic remote`; images reach the submit as `--images -` on stdin, a temporary file unlinked before the fork |
 | `prompt`, request running | the inbox, as a steer would |
 | `get_state`, `get_messages`, `get_session_stats`, `get_available_thinking_levels` | answered from the journal (the stats' context estimate by the policy the root hands over); no row |
 | `get_available_models` | the root's registry through `pic_remote_options.ask`, journal-free; no row |
 | `set_model`, `set_thinking_level` | no row: a choice per conversation in memory (`rmt_choice`, 32 at most), passed as `--model` and `--thinking` to the next `pic submit` and `pic run` there and dropped when that starts; `pic submit` with `--model` records both on the submission, as ask does |
 | `set_session_name` | `pic_session_name`, as RPC mode |
 | `compact` | `pic compact --now ID` in a `setsid` child holding the key, refused while a request runs; its answer is kept with the key (`CMD_DONE`) so a retry gets it again |
+
+Images are checked in `pic remote` first (`pic_image_prepare`), so a bad one is `bad_command`
+before anything is spawned. Events carry a person's images as references (`rmt_image_refs`; attach
+puts image K at content position K + 1) and `image` answers from `pic_attachment`.
 
 Retrying a key returns the first answer. A kill before the commit means the phone retries; a kill
 after it means the retry is recognised: delivered once either way.
