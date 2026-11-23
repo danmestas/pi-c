@@ -51,6 +51,10 @@ typedef struct pic_rpc_host {
                   const char *text, pic_image *images, size_t n, void (*admitted)(void *ctx), void *ctx);
     /* MODEL's provider at THINKING (0, or -1 with err). */
     int (*provider)(pic_provider *p, const char *model, const char *thinking, char *err, size_t errcap);
+    /* MODEL's credential, opened now if it is sealed (never asking on a terminal: RPC mode
+     * forbids that). 0 when it is ready; 1 when the store is locked and nothing here can ask,
+     * with PROVIDER named and err the way out; -1 with err otherwise. */
+    int (*key_ready)(const char *model, char *provider, size_t pcap, char *err, size_t errcap);
     /* The level MODEL starts at: --thinking, else the saved settings. */
     int (*level)(const char *model, char *out, size_t cap, char *err, size_t errcap);
     /* A template's or skill's expansion of TEXT (malloc'd), or NULL. */

@@ -487,7 +487,7 @@ static void print_usage(FILE *out) {
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
           "  pic models [--all] | models --default NAME | scoped-models --set PATTERN...\n"
           "  pic auth login PROVIDER [--api-key] [--no-browser] | auth logout PROVIDER | auth status [--check]\n"
-          "  pic login PROVIDER | logout PROVIDER | keys\n"
+          "  pic login PROVIDER | logout PROVIDER | keys | auth reset [--yes]\n"
           "  pic settings [KEY [VALUE] | --unset KEY] | trust [yes | no]\n"
           "  pic prompts | skills | hooks | ps [--all] | usage --by-trial|--by-tool|--lapse | prune | bug TEXT\n"
           "  pic help [TOPIC]           the manual and reference: pic help lists the topics\n"
@@ -1003,6 +1003,44 @@ static int logout_command(const char *name) {
     return 0;
 }
 
+/* pic auth reset [--yes]: the way out of a forgotten passphrase. Forgets the master key and
+ * every row sealed under it (cred.h, pic_cred_reset), after asking on the terminal; with no
+ * terminal, only with --yes. */
+static int reset_command(int argc, char **argv) {
+    char err[256];
+    if (argc > 1 || (argc == 1 && strcmp(argv[0], "--yes") != 0)) {
+        return usage();
+    }
+    if (argc == 0) {
+        FILE *tty = fopen("/dev/tty", "r+");
+        char answer[16] = "";
+        int yes;
+        if (!tty) {
+            fputs("pic: auth reset forgets every stored key, sign-in and paired phone; with no terminal to ask on, pass"
+                  " --yes\n",
+                  stderr);
+            return 1;
+        }
+        fputs("Forget the credential store's passphrase and every key, sign-in and paired phone sealed under it?\n"
+              "Settings, sessions and trust stay. [y/N] ",
+              tty);
+        (void)fflush(tty);
+        yes = fgets(answer, sizeof answer, tty) && (answer[0] == 'y' || answer[0] == 'Y');
+        (void)fclose(tty);
+        if (!yes) {
+            puts("Nothing was changed.");
+            return 0;
+        }
+    }
+    if (pic_cred_reset(err, sizeof err) != 0) {
+        fprintf(stderr, "pic: %s\n", err);
+        return 1;
+    }
+    puts("Forgot the credential store. `pic login PROVIDER` sets a new passphrase; phones pair again with"
+         " `pic remote pair`.");
+    return 0;
+}
+
 /* pic auth use PROVIDER LABEL: requests to PROVIDER use its key LABEL from now on. */
 static int use_command(const char *provider, const char *label) {
     pic_model m;
@@ -1269,6 +1307,9 @@ static int user_command(int argc, char **argv, const char *workspace) {
     }
     if (strcmp(argv[0], "auth") == 0 && argc == 3 && strcmp(argv[1], "logout") == 0) {
         return logout_command(argv[2]);
+    }
+    if (strcmp(argv[0], "auth") == 0 && argc >= 2 && strcmp(argv[1], "reset") == 0) {
+        return reset_command(argc - 2, argv + 2);
     }
     if (strcmp(argv[0], "auth") == 0 && argc == 4 && strcmp(argv[1], "use") == 0) {
         return use_command(argv[2], argv[3]);
@@ -1609,10 +1650,10 @@ static int send_message_command(const char *db, int argc, char **argv) {
  * [--no-follow]. With -i, a line typed while nothing runs starts a request
  * as pic ask --session would, with the --model and --thinking given here. */
 static const char *model_flag;
-static int attach_command(const char *argv0, const char *db, const char *workspace, const char *thinking, int argc,
-                          char **argv) {
+static int attach_command(const char *argv0, const char *db, const char *workspace, const char *thinking,
+                          const char *key_model, int argc, char **argv) {
     char self[PATH_MAX];
-    pic_attach_options o = {db, "latest", -1, 0, 0, 1, self, workspace, model_flag, thinking};
+    pic_attach_options o = {db, "latest", -1, 0, 0, 1, self, workspace, model_flag, thinking, key_model};
     self_path(argv0, self, sizeof self);
     for (int k = 0; k < argc; k++) {
         if (strcmp(argv[k], "-c") == 0 || strcmp(argv[k], "--continue") == 0) {
@@ -1827,6 +1868,14 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
         }
         return -1;
     }
+    { /* a sealed key is opened now: a request that cannot have it journals nothing */
+        pic_model m;
+        if (pic_model_resolve(built_model, &m, s->err, sizeof s->err) != 0 ||
+            pic_cred_ready(m.provider, m.key_env, m.key_literal, s->err, sizeof s->err) != 0) {
+            provider.free(&provider);
+            return -1;
+        }
+    }
     if (strncmp(text, "/skill:", 7) == 0) { /* a skill: submit its instructions and the arguments */
         pic_skills skills;
         int found = 0;
@@ -1965,6 +2014,17 @@ static int rpc_provider(pic_provider *p, const char *model, const char *thinking
         p->context_window = context_window;
     }
     return rc;
+}
+
+static int rpc_key_ready(const char *model, char *provider, size_t pcap, char *err, size_t errcap) {
+    pic_model m;
+    int rc;
+    if (pic_model_resolve(model, &m, err, errcap) != 0) {
+        return 0; /* the prompt reports it */
+    }
+    rc = pic_cred_ready(m.provider, m.key_env, m.key_literal, err, errcap);
+    (void)snprintf(provider, pcap, "%s", m.provider);
+    return rc == PIC_CRED_NO_TTY ? 1 : rc;
 }
 
 static int rpc_level(const char *model, char *out, size_t cap, char *err, size_t errcap) {
@@ -3229,7 +3289,7 @@ int main(int argc, char **argv) {
         return remote_command(argv[0], db, workspace, argc - i - 1, argv + i + 1);
     }
     if (i < argc && strcmp(argv[i], "attach") == 0) {
-        return attach_command(argv[0], db, workspace, thinking_opt, argc - i - 1, argv + i + 1);
+        return attach_command(argv[0], db, workspace, thinking_opt, model, argc - i - 1, argv + i + 1);
     }
     if (i < argc && strcmp(argv[i], "hooks") == 0 && argc - i == 1) {
         return pic_hooks_list(workspace, stdout) == 0 ? 0 : 1;
@@ -3250,6 +3310,7 @@ int main(int argc, char **argv) {
         h.open = open_store;
         h.prompt = rpc_prompt;
         h.provider = rpc_provider;
+        h.key_ready = rpc_key_ready;
         h.level = rpc_level;
         h.expand = expand_template;
         h.end = end_conversations;

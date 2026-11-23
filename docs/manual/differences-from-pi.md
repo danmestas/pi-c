@@ -77,7 +77,9 @@ from the next request; `set_auto_retry` is saved as Pi's `retry.enabled`, which 
 pic has no extensions, so `extension_ui_response` is answered with an error that says so. Pi has no
 RPC commands for credentials; pic's `login` runs the browser sign-in (its messages on stderr,
 nothing pasted), `logout` removes a credential, and `get_auth_status` lists them; `get_credentials`
-and `set_credential` list a provider's keys with their state and pick one.
+and `set_credential` list a provider's keys with their state and pick one. pic never asks for the
+credential store's passphrase on a terminal in RPC mode: a `credential_locked` event and `unlock`
+take its place.
 
 ## Keys
 

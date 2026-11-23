@@ -42,6 +42,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--api-key` | | `auth login` | store an API key instead of signing in |
 | `--as` | LABEL | `auth login`, `login`, `auth import` | store the key as one of the provider's extra keys, named LABEL |
 | `--force` | | `auth import` | seal a variable that is not the provider's own (nor a variant such as `ANTHROPIC_API_KEY_2`) |
+| `--yes` | | `auth reset` | forget the credential store without asking (needed with no terminal) |
 | `--no-browser` | | `auth login` | print the sign-in address and take the pasted redirect; open no browser |
 | `--all` | | `models`, `ps` | every model, not only those with a key; finished processes too |
 | `--refresh` | | `models`, `auth status` | `models`: fetch the model catalog now; `auth status`: check the keys not checked in ten minutes, never asking for the passphrase |
@@ -196,6 +197,9 @@ See [remote control](../manual/remote-control.md) for the relay.
   (`ANTHROPIC_API_KEY_2`), unless named. Any other variable (`PATH`, a token for something else)
   needs `--force`.
 - `pic auth logout PROVIDER[:LABEL]`: remove the stored sign-in or key, or the key LABEL.
+- `pic auth reset [--yes]`: forget the store's passphrase and every key, sign-in and paired phone
+  sealed under it, keeping settings, sessions and trust; asks first (with no terminal, only with
+  `--yes`). See [a forgotten passphrase](../manual/credentials.md#a-forgotten-passphrase).
   `pic auth status [--check | --refresh] [--active] [PROVIDER]`: every key of every provider
   (stored, the variable, the models file's), the active one marked `*`, and what pic last learnt of
   each (`$4.12 left`, `valid, checked 2 min ago`, `out of credit since 14:02 (HTTP 402)`,

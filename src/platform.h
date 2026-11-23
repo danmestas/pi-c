@@ -62,6 +62,11 @@ void pic_platform_set(const pic_platform *p);
  * after writing PROMPT to it; the newline is dropped. Its length, or -1 with
  * err (no terminal, too long, or interrupted). */
 long pic_tty_secret(const char *prompt, char *buf, size_t cap, char *err, size_t errcap);
+/* The err pic_tty_secret gives when there is no terminal to ask on. */
+#define PIC_NO_TERMINAL "no terminal to ask on"
+/* From now on this process never asks on the terminal (RPC mode, whose client owns the terminal
+ * if there is one): pic_tty_secret fails with PIC_NO_TERMINAL. */
+void pic_tty_forbid(void);
 
 /* input.c's reader and lister of host files, the host platform's input_read and input_list. */
 char *pic_input_read_host(const char *path, size_t max, int flags, size_t *len, int *truncated);
