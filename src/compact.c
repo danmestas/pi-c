@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "compact.h"
+#include "rpc.h"
 #include "userdb.h"
 
 const char pic_summary_system_prompt[] =
@@ -1224,3 +1225,25 @@ done:
     }
     return rc;
 }
+
+/* get_compaction_settings: Pi's compaction and branchSummary settings as the
+ * context policy reads them for MODEL (the command's model, else the process's). */
+static int settings_answer(pic_rpc_call *c) {
+    char *model = pic_rpc_text(c, "$.model"), buf[256];
+    pic_compaction_settings cs;
+    pic_branch_settings bs;
+    pic_compaction_settings_get(model ? model : c->model, &cs);
+    pic_branch_settings_get(&bs);
+    (void)snprintf(buf, sizeof buf,
+                   "{\"compaction\":{\"enabled\":%s,\"reserveTokens\":%ld,\"keepRecentTokens\":%ld},"
+                   "\"branchSummary\":{\"reserveTokens\":%ld,\"skipPrompt\":%s}}",
+                   cs.enabled ? "true" : "false", cs.reserve_tokens, cs.keep_recent_tokens, bs.reserve_tokens,
+                   bs.skip_prompt ? "true" : "false");
+    free(model);
+    c->data = strdup(buf);
+    return c->data ? 0 : -1;
+}
+
+const pic_rpc_command pic_compaction_settings_rpc = {"get_compaction_settings",
+                                                     "the compaction and branch-summary settings in effect",
+                                                     PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, settings_answer};

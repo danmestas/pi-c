@@ -25,19 +25,26 @@ a violation for each check in a temporary copy and requires the check to fail.
 |---|---|
 | 1 | a file under `src/` has no row, a row names no file, or a row has a bad tier or clock |
 | 2 | a core file includes a header whose tier is not core and `ci/tiers.allow` does not excuse it |
-| 3 | a `src/tui/` file includes a header outside `src/tui/` other than `pic.h`, `platform.h` and `input.h`, unexcused |
+| 3 | a `src/tui/` file includes a header outside `src/tui/` other than `pic.h`, `platform.h`, `input.h` and `image.h`, unexcused |
 | 4 | a core file names a vendor or model (`claude-`, `gpt-`, `gemini`, `deepseek`, `openrouter`, `anthropic`, `openai`, `sonnet`, `haiku`, `opus`, `grok`, `mistral`, `llama`, `qwen`), unexcused |
 | 5 | the core `.c` files, as one unit, linked with the vendored libraries and an empty `main` alone, leave a symbol undefined that `ci/tiers.stubs` does not list, or a listed one is defined or unused |
 | 6 | `ci/tiers.allow` has more lines than `# allowance:` in the header of `ci/tiers.tsv`, or a line excuses nothing; `ci/tiers.stubs` has more than `# stubs:` |
 | 7 | the table below differs from `ci/tiers.tsv` |
+| 8 | the core and client files, as one unit, linked the same way, leave a symbol undefined that `ci/tiers.stubs` does not list: the client called a component instead of asking a command |
 
 `ci/tiers.allow` lists today's leaks, one per line with a reason. It only shrinks: when a seam
 lands, delete its lines and lower `# allowance:`.
 
+The client's short list holds core headers with no state of their own to share: `pic.h`'s types,
+the operating-system seam, input helpers and the image limits. Everything else the terminal
+interface needs, a component's answer or the user's state, it asks as a command
+(`pic_tui_options.ask`, answered in its process by the same registry `pic --mode rpc` uses), and
+check 8 proves it: linked without the bundled files, the interface needs nothing core does not.
+
 `ci/tiers.stubs` lists the symbols core still takes from bundled files, found by linking: many are
 declared in `pic.h`, so no include shows them to check 2. It shrinks the same way, under
-`# stubs:`. Check 5 runs when `TIERS_CORE_LINK` names the vendored objects and libraries to link
-with; `make test-docs` sets it. It takes about half a second; the planted cases in `--selftest`
+`# stubs:`. Checks 5 and 8 run when `TIERS_CORE_LINK` names the vendored objects and libraries to
+link with; `make test-docs` sets it. They take a few seconds; the planted cases in `--selftest`
 take longer, since each compiles core again.
 
 ## Adding a file
@@ -60,7 +67,7 @@ Generated; do not edit between the markers.
 <!-- tiers:begin -->
 | Tier | Files |
 |---|---|
-| core | 47 |
+| core | 50 |
 | bundled | 51 |
 | client | 36 |
 | root | 1 |
@@ -91,13 +98,13 @@ Generated; do not edit between the markers.
 | `src/filelog.c` | core | - | durability | file history: pre- and post-images of write and edit, journaled restores finished after a crash |
 | `src/gemini.c` | bundled | provider | vendor | Gemini request shape and stream decoding |
 | `src/gemini.h` | bundled | provider | vendor | Gemini adapter interface |
-| `src/help.c` | bundled | - | taste | pic help over the compiled-in manual |
+| `src/help.c` | bundled | rpc-command | taste | pic help over the compiled-in manual; get_help and get_changelog |
 | `src/help.h` | bundled | - | taste | help interface |
 | `src/hooks.c` | core | - | pi | the component host: journaled hook runs with safe defaults |
 | `src/hooks.h` | core | - | pi | hook host interface |
 | `src/http.c` | core | - | os | HTTP over the transport |
 | `src/http.h` | core | - | os | HTTP interface |
-| `src/ignore.c` | bundled | - | taste | ignore-file matching for discovery and search |
+| `src/ignore.c` | bundled | - | taste | ignore-file matching and the ignore-aware walk, for discovery, search and @file |
 | `src/ignore.h` | bundled | - | taste | ignore interface |
 | `src/image.c` | core | - | durability | content-addressed image storage |
 | `src/image.h` | core | - | durability | image storage interface |
@@ -111,13 +118,15 @@ Generated; do not edit between the markers.
 | `src/keyhealth.h` | bundled | credential | vendor | key health interface; the root registers its classifier |
 | `src/keyprobe.c` | bundled | credential | vendor | free checks of a key: asks each provider's probe at once in worker threads and records the answers; what to ask is the adapters' |
 | `src/keyprobe.h` | bundled | credential | vendor | free key check interface; pic auth status and the terminal interface call it |
-| `src/listings.c` | bundled | rpc-command | pi | get_available_models and get_commands: the catalog, the models file, templates and skills in Pi's shapes |
+| `src/listings.c` | bundled | rpc-command | pi | listings as commands: models, providers, templates and skills, instruction files, a folder's files |
 | `src/listings.h` | bundled | rpc-command | pi | listings interface |
-| `src/loop.c` | core | - | durability | admission, effects, recovery, generations; runs the compaction it is told to; still holds pricing and error wording |
+| `src/loop.c` | core | - | durability | admission, effects, recovery, generations; runs the compaction it is told to; asks the model source for prices; still holds error wording |
 | `src/main.c` | root | - | durability | composition root: the one place allowed to name everything |
+| `src/model.c` | core | model | pi | the model seam: asks the registered model source what a name means and its price; Pi's thinking-level rules |
+| `src/model.h` | core | model | pi | model seam interface: the model core uses and the source a component registers |
 | `src/model_catalog.inc` | data | - | vendor | dated snapshot of the model catalog |
-| `src/models.c` | bundled | - | vendor | model registry, compat switches, thinking levels, cost formula |
-| `src/models.h` | bundled | - | vendor | model registry interface |
+| `src/models.c` | bundled | model | vendor | the model source: built-in providers, the catalog and models file, compat switches, the cost formula; registered by the root |
+| `src/models.h` | bundled | model | vendor | model source interface |
 | `src/net.c` | core | - | os | TLS transport |
 | `src/net.h` | core | - | os | transport interface |
 | `src/noise.c` | bundled | - | vendor | remote control's cryptography on BearSSL: Noise IK and IKpsk1 over P-256, records, the explicit counter, VAPID and RFC 8291 |
@@ -130,7 +139,7 @@ Generated; do not edit between the markers.
 | `src/openai_chat.h` | bundled | provider | vendor | chat adapter interface |
 | `src/openai_responses.c` | bundled | provider | vendor | OpenAI responses request shape and stream decoding |
 | `src/openai_responses.h` | bundled | provider | vendor | responses adapter interface |
-| `src/pic.h` | core | - | durability | the shared header: store, entries, generations; still includes models.h |
+| `src/pic.h` | core | - | durability | the shared header: store, entries, generations |
 | `src/platform.c` | core | - | os | the OS seam |
 | `src/platform.h` | core | - | os | OS seam interface |
 | `src/policy.h` | core | context-policy | durability | the context-policy seam: the question asked before a request and the plan core enforces |
@@ -155,6 +164,7 @@ Generated; do not edit between the markers.
 | `src/search.c` | bundled | - | pi | the grep, find and ls tools |
 | `src/skills.c` | bundled | - | pi | skill discovery and expansion |
 | `src/skills.h` | bundled | - | pi | skill interface |
+| `src/rpc_core.c` | core | rpc-command | pi | core's own commands for a client: settings, trust, the model scope, bug reports, phones, hooks, process records |
 | `src/sqlar.c` | core | - | durability | SQLite archive storage for blobs |
 | `src/sqlar.h` | core | - | durability | archive storage interface |
 | `src/sse.c` | core | - | os | server-sent-event framing |
@@ -165,7 +175,7 @@ Generated; do not edit between the markers.
 | `src/tools.c` | core | - | pi | the executor and the tool set |
 | `src/transform.c` | core | - | durability | neutral content form: id rewriting and content shapes, by the registered adapter's rules |
 | `src/tree.c` | core | - | durability | the conversation tree over entries |
-| `src/tui/app.c` | client | - | taste | the terminal interface's application; calls core and components directly |
+| `src/tui/app.c` | client | rpc-command | taste | the terminal interface's application; asks components and core state through the command registry |
 | `src/tui/atfile.c` | client | - | taste | @file completion |
 | `src/tui/atfile.h` | client | - | taste | @file completion interface |
 | `src/tui/clipboard.c` | client | - | os | clipboard access |

@@ -21,14 +21,25 @@ typedef struct {
  * cursor is not in one. */
 int atfile_token(const char *text, size_t cursor, size_t *start, char *query, size_t qcap, int *quoted);
 
+/* One listed entry: its path from the listed folder (malloc'd), whether it
+ * is a folder, and its depth (1 for the folder's own entries). */
+typedef struct {
+    char *path;
+    int is_dir;
+    int depth;
+} atfile_found;
+
+/* Lists BASE breadth-first, at most ATFILE_MAX_ENTRIES entries and
+ * ATFILE_MAX_DEPTH deep, without what the ignore files leave out: *OUT is
+ * malloc'd; the count. The interface asks pic's list_files command. */
+typedef size_t (*atfile_lister)(void *ctx, const char *base, atfile_found **out);
+
 /* Up to CAP completions of QUERY under ROOT, best first: names fuzzy-matched
- * (tui_fuzzy_match) anywhere in the tree, exact > prefix > substring >
- * fuzzy, folders ahead of equals, shallower first. A QUERY with a "/" scopes
- * the walk to that folder (relative to ROOT, absolute, or ~/). The walk is
- * breadth-first and bounded (ATFILE_MAX_ENTRIES / ATFILE_MAX_DEPTH), skips
- * .git, node_modules and Fossil/zit metadata, applies the ignore files of
- * ignore.h (per folder, plus the root's settings files), and follows symlinks. */
-size_t atfile_candidates(const char *root, const char *query, int quoted, atfile_item *out, size_t cap);
+ * (tui_fuzzy_match) anywhere in the tree LIST gives, exact > prefix >
+ * substring > fuzzy, folders ahead of equals, shallower first. A QUERY with a
+ * "/" scopes the listing to that folder (relative to ROOT, absolute, or ~/). */
+size_t atfile_candidates(const char *root, const char *query, int quoted, atfile_item *out, size_t cap,
+                         atfile_lister list, void *ctx);
 
 #define ATFILE_MAX_ENTRIES 20000
 #define ATFILE_MAX_DEPTH 8

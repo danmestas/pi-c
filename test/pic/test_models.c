@@ -39,36 +39,36 @@ int main(void) {
     pic_model m;
     const char *tmp = getenv("TMPDIR");
     (void)snprintf(path, sizeof path, "%s/pic-models-test-%ld.json", tmp && *tmp ? tmp : "/tmp", (long)getpid());
+    pic_model_source_register(&pic_models_source);
     setenv("PIC_MODELS_FILE", "/nonexistent/models.json", 1); /* no user file */
 
     /* Built-ins and naming. */
     m = resolve("anthropic/claude-opus-5-5");
-    assert(m.api == PIC_API_ANTHROPIC && m.context_window == 1000000 && m.reasoning);
+    assert(strcmp(m.api, "anthropic-messages") == 0 && m.context_window == 1000000 && m.reasoning);
     assert(strcmp(m.key_env, "ANTHROPIC_API_KEY") == 0);
     pic_model_url(&m, url, sizeof url);
     assert(strcmp(url, "https://api.anthropic.com/v1/messages") == 0);
     m = resolve("claude-haiku-4-5"); /* a bare Claude id means Anthropic */
     assert(strcmp(m.provider, "anthropic") == 0 && m.context_window == 200000);
     m = resolve("openai/gpt-5.1-codex");
-    assert(m.api == PIC_API_RESPONSES && strcmp(m.key_env, "OPENAI_API_KEY") == 0);
+    assert(strcmp(m.api, "openai-responses") == 0 && strcmp(m.key_env, "OPENAI_API_KEY") == 0);
     assert(m.context_window == 128000 && m.max_tokens == 16384); /* Pi's defaults */
     pic_model_url(&m, url, sizeof url);
     assert(strcmp(url, "https://api.openai.com/v1/responses") == 0);
     m = resolve("google/gemini-2.5-flash");
-    assert(m.api == PIC_API_GEMINI && strcmp(m.key_env, "GEMINI_API_KEY") == 0 && m.reasoning);
-    assert(strcmp(pic_api_name(m.api), "google-generative-ai") == 0);
+    assert(strcmp(m.api, "google-generative-ai") == 0 && strcmp(m.key_env, "GEMINI_API_KEY") == 0 && m.reasoning);
     pic_model_url(&m, url, sizeof url);
     assert(strcmp(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse") == 0);
     m = resolve("openrouter/qwen/qwen3-coder"); /* model ids keep their own slashes */
-    assert(m.api == PIC_API_CHAT && strcmp(m.id, "qwen/qwen3-coder") == 0);
+    assert(strcmp(m.api, "openai-completions") == 0 && strcmp(m.id, "qwen/qwen3-coder") == 0);
     pic_model_url(&m, url, sizeof url);
     assert(strcmp(url, "https://openrouter.ai/api/v1/chat/completions") == 0);
 
     /* Pi's compat detection. */
     assert(strcmp(m.compat.thinking_format, "openrouter") == 0 && !m.compat.supports_developer_role);
-    assert(!m.compat.anthropic_cache_control);
+    assert(!m.compat.cache_control);
     m = resolve("openrouter/anthropic/claude-opus-5-5");
-    assert(m.compat.anthropic_cache_control && m.compat.supports_developer_role);
+    assert(m.compat.cache_control && m.compat.supports_developer_role);
     m = resolve("deepseek/deepseek-reasoner");
     assert(m.compat.requires_reasoning_content && m.compat.max_tokens_field_legacy && !m.compat.supports_store);
     assert(strcmp(m.compat.thinking_format, "deepseek") == 0);
@@ -93,7 +93,7 @@ int main(void) {
                "}}");
     setenv("PIC_MODELS_FILE", path, 1);
     m = resolve("local/qwen3:32b");
-    assert(m.api == PIC_API_CHAT && strcmp(m.base_url, "http://127.0.0.1:11434/v1") == 0);
+    assert(strcmp(m.api, "openai-completions") == 0 && strcmp(m.base_url, "http://127.0.0.1:11434/v1") == 0);
     assert(strcmp(m.key_env, "LOCAL_KEY") == 0 && m.key_literal[0] == '\0');
     assert(m.reasoning && m.context_window == 40960 && m.max_tokens == 8192);
     assert(m.compat.max_tokens_field_legacy && !m.compat.supports_store);
@@ -102,7 +102,7 @@ int main(void) {
     assert(m.context_window == 128000 && m.compat.supports_store);
     m = resolve("openai/gpt-5");
     assert(strcmp(m.base_url, "https://proxy.example/v1") == 0 && m.context_window == 400000);
-    assert(m.api == PIC_API_RESPONSES && strcmp(m.key_env, "OPENAI_API_KEY") == 0);
+    assert(strcmp(m.api, "openai-responses") == 0 && strcmp(m.key_env, "OPENAI_API_KEY") == 0);
     refused("bad/x", "not supported");
     refused("cmd/x", "not supported");
     write_file(path, "{not json");

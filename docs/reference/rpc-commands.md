@@ -39,7 +39,7 @@ mode](../manual/rpc.md).
 | `get_tree` | the conversation's own path, as a tree |
 | `get_last_assistant_text` | the last reply's text |
 | `set_session_name` | name the conversation |
-| `get_commands` | prompt templates and skills |
+| `get_commands` | prompt templates and skills; pic adds a template's `argumentHint` and, given `contextWindow`, `skillsWarning`: what the skill listing's budget cuts |
 | `extension_ui_response` | answered with an error: pic has no extensions |
 | `login` | `provider`: its subscription sign-in in the browser; messages on stderr, the redirect completes it; a locked store is opened with `unlock` first |
 | `logout` | `provider`: remove its stored sign-in or key; `data.removed` |
@@ -47,3 +47,20 @@ mode](../manual/rpc.md).
 | `get_credentials` | pic's: `provider` (optional); `data.credentials`, each key's `provider`, `label`, `kind`, `active`, `state` (ok, invalid, credit, limited, unknown) and, when known, `status`, `until`, `checked`, `reason`; never a value |
 | `set_credential` | pic's: `provider`, `label`: this RPC process's requests to the provider use that key from the next one; the saved choice (`pic auth use`) is left alone |
 | `get_auth_status` | each stored credential's `provider`, `type`, `label`, `createdAt`, `lastUsedAt`; never a value |
+| `get_providers` | pic's: `data.providers`, every provider pic knows |
+| `get_context_files` | pic's: `data.files`, the instruction files every request reads |
+| `list_files` | pic's: `dir` (the workspace), `maxEntries` (20000), `maxDepth` (8); `data.entries`, each `[path, isFolder, depth]`, breadth first, without what the ignore files leave out |
+| `get_help` | pic's: `topic` (optional); `data.topics` and the topic's `text` (null when there is none) |
+| `get_changelog` | pic's: `data.text`, the changelog |
+| `get_compaction_settings` | pic's: `model` (optional); `data.compaction` and `data.branchSummary` as the settings apply |
+| `get_setting` | pic's: `key`; `data.value`, or null when unset |
+| `set_setting` | pic's: `key` and `value` (null removes it), or `key`, `path` and `json` for one field of a JSON setting |
+| `get_trust` | pic's: `path`; `data.trusted`: 1, 0, or -1 undecided |
+| `set_trust` | pic's: `path`, `trusted` |
+| `get_scoped_models` | pic's: `data.patterns`, Ctrl+P's scope |
+| `set_scoped_models` | pic's: `patterns` replaces the scope; `[]` clears it |
+| `report_bug` | pic's: `description` (and `workspace`, `session`, `model`); kept on this machine; `data.id` |
+| `get_remote_phones` | pic's: `data.count`, the phones paired for remote control |
+| `get_hooks` | pic's: `data.configured`, whether any hook is configured |
+| `proc_start` | pic's: `kind`, `command`, `pid` (and `pgid`, `workspace`, `session`): records a process a client started, for `pic ps`; `data.id` |
+| `proc_end` | pic's: `id`, `exitCode`, `signal`: marks it ended |

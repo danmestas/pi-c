@@ -9,5 +9,8 @@
 
 extern const pic_rpc_command pic_models_rpc;
 extern const pic_rpc_command pic_commands_rpc;
+extern const pic_rpc_command pic_providers_rpc;
+extern const pic_rpc_command pic_context_rpc;
+extern const pic_rpc_command pic_files_rpc;
 
 #endif

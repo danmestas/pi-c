@@ -11,8 +11,10 @@
 # 3 src/tui includes only tui headers and a short list; 4 no vendor or model name in core;
 # 5 the core files, as one unit, link with the vendored libraries alone, but for the symbols
 # ci/tiers.stubs lists; 6 tiers.allow and tiers.stubs never outgrow the counts in tiers.tsv's
-# header; 7 docs/dev/tiers.md is current. Check 5 runs when TIERS_CORE_LINK names the vendored
-# objects and libraries to link with (make test-docs sets it); CC is the compiler.
+# header; 7 docs/dev/tiers.md is current; 8 the core and client files link alone but for those
+# same symbols, so the client reaches components only through commands. Checks 5 and 8 run when
+# TIERS_CORE_LINK names the vendored objects and libraries to link with (make test-docs sets it);
+# CC is the compiler.
 set -eu
 SELF=$(cd "$(dirname -- "$0")" && pwd)/$(basename -- "$0")
 ROOT=${TIERS_ROOT:-$(cd "$(dirname -- "$0")/../.." && pwd)}
@@ -21,7 +23,7 @@ TSV=ci/tiers.tsv
 ALLOW=ci/tiers.allow
 STUBS=ci/tiers.stubs
 DOC=docs/dev/tiers.md
-TUI_OK="pic.h platform.h input.h"
+TUI_OK="pic.h platform.h input.h image.h"
 VENDORS='claude-|gpt-|gemini|deepseek|openrouter|anthropic|openai|sonnet|haiku|opus|grok|mistral|llama|qwen'
 GENERATED="changelog.inc manual.inc"
 
@@ -194,6 +196,25 @@ check() {
             done 2>> "$T/c5"
             [ ! -s "$T/c5" ] || { cat "$T/c5" >&2; failed=1; }
         fi
+        # Check 8: the client reaches components only through commands. The core and client
+        # files linked alone leave undefined only what core itself takes (the stubs).
+        rows | awk -F'\t' '($2 == "core" || $2 == "client") && $1 ~ /\.c$/ { print $1 }' > "$T/client.list"
+        sh tools/amalgamate.sh $(cat "$T/client.list") > "$T/client.c"
+        if ! ${CC:-cc} -std=c11 -O0 -w -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -D_GNU_SOURCE -Isrc -isystem vendor/libfossil \
+            -isystem vendor/zlib -isystem vendor/qrcodegen -DHAVE_LIBFOSSIL_CONFIG_H -isystem vendor/bearssl/inc \
+            -c -o "$T/client.o" "$T/client.c" > "$T/ccc.out" 2>&1; then
+            err "check 8: the core and client files do not compile alone:"; sed 's/^/  /' "$T/ccc.out" | head -20 >&2
+        else
+            # shellcheck disable=SC2086 # the lists are words
+            ( cd "${TIERS_LINK_ROOT:-$ROOT}" && ${CC:-cc} -o "$T/client" "$T/client.o" "$T/main.o" $TIERS_CORE_LINK ) > "$T/ldc.out" 2>&1 || true
+            sed -n -e 's/^[[:space:]]*"_\([A-Za-z0-9_]*\)", referenced from.*/\1/p' \
+                -e "s/.*undefined reference to \`\\([A-Za-z0-9_]*\\)'.*/\\1/p" \
+                -e 's/.*undefined symbol: \([A-Za-z0-9_]*\).*/\1/p' "$T/ldc.out" | sort -u > "$T/cneeds"
+            comm -23 "$T/cneeds" "$T/stubs" | while IFS= read -r sym; do
+                printf 'tiers: check 8: the client needs %s, defined outside core; ask a command for it\n' "$sym" >&2
+            done 2> "$T/c8"
+            [ ! -s "$T/c8" ] || { cat "$T/c8" >&2; failed=1; }
+        fi
         n=$(stub_lines | wc -l | tr -d ' ')
         max=$(sed -n 's/^# stubs: *\([0-9][0-9]*\).*/\1/p' "$TSV" | head -1)
         if [ -z "$max" ]; then
@@ -270,6 +291,7 @@ selftest() {
     if [ -n "${TIERS_CORE_LINK:-}" ]; then
         plant core-needs-bundled "check 5" 'printf "const char *pic_lapse_mode(void);\nconst char *pic_tiers_planted(void) { return pic_lapse_mode(); }\n" >> src/tree.c'
         plant stale-stub "no longer needs" 'echo "pic_tiers_planted planted" >> ci/tiers.stubs && sed "s/^# stubs: \([0-9]*\)/# stubs: 99/" ci/tiers.tsv > t && mv t ci/tiers.tsv'
+        plant client-needs-bundled "check 8" 'printf "unsigned long pic_help_count(void);\nunsigned long pic_tiers_client(void) { return pic_help_count(); }\n" >> src/tui/fuzzy.c'
         plant stubs-grow "check 6" 'sed "s/^# stubs: \([0-9]*\)/# stubs: 1/" ci/tiers.tsv > t && mv t ci/tiers.tsv'
     else
         printf 'skip check 5: TIERS_CORE_LINK is not set\n'

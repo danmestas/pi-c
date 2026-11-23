@@ -2940,8 +2940,19 @@ static const pic_rpc_command main_set_credential = {"set_credential", "the key t
                                                     PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_set_credential};
 
 /* The RPC command registry: the commands components answer. */
-static const pic_rpc_command *const rpc_commands[] = {&pic_rewind_rpc, &pic_models_rpc, &pic_commands_rpc, &main_get_credentials,
-                                                      &main_set_credential};
+static const pic_rpc_command *const rpc_commands[] = {
+    &pic_rewind_rpc,      &pic_models_rpc,      &pic_commands_rpc,    &main_get_credentials, &main_set_credential,
+    &pic_providers_rpc,   &pic_context_rpc,     &pic_files_rpc,       &pic_help_rpc,         &pic_changelog_rpc,
+    &pic_compaction_settings_rpc, &pic_get_setting_rpc, &pic_set_setting_rpc, &pic_get_trust_rpc, &pic_set_trust_rpc,
+    &pic_get_scoped_rpc,  &pic_set_scoped_rpc,  &pic_report_bug_rpc,  &pic_get_phones_rpc,   &pic_get_hooks_rpc,
+    &pic_proc_start_rpc,  &pic_proc_end_rpc};
+
+/* The terminal interface's commands: answered here, in this process, by the registry. */
+static pic_rpc_host tui_host;
+
+static char *tui_ask(const char *session, const char *model, const char *line) {
+    return pic_rpc_answer(&tui_host, session, model, line);
+}
 
 int main(int argc, char **argv) {
     const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL, *theme = NULL;
@@ -2970,6 +2981,7 @@ int main(int argc, char **argv) {
     pic_cred_offer_register(offer_keeper); /* after a typed passphrase: offer to stop asking for it */
     pic_cred_oauth_register(pic_oauth_ops()); /* the subscription sign-ins (oauth_*.c) */
     pic_cred_health_register(&pic_keyhealth_ops); /* what a refusal means for the key (keyhealth.c) */
+    pic_model_source_register(&pic_models_source); /* what a model name means, and its price (models.c) */
     /* the wire APIs (provider_*.c): request building, stream decoding, id rules, shapes, cache lifetimes */
     (void)pic_provider_register(&pic_anthropic_adapter);
     (void)pic_provider_register(&pic_chat_adapter);
@@ -3464,6 +3476,13 @@ int main(int argc, char **argv) {
         t.no_tools = no_tools_opt;
         t.no_builtin_tools = no_builtin_opt;
         t.key = key_opt;
+        tui_host.db = db;
+        tui_host.workspace = workspace;
+        tui_host.exec_seconds = exec_seconds;
+        tui_host.open = open_store;
+        tui_host.commands = rpc_commands;
+        tui_host.ncommands = sizeof rpc_commands / sizeof rpc_commands[0];
+        t.ask = tui_ask;
         { /* the line under the banner: no key yet, or why this model */
             static char note[512];
             char name[256];

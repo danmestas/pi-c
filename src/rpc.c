@@ -424,7 +424,7 @@ char *pic_rpc_model_json(const char *name, const char *display) {
     }
     sqlite3_bind_text(q, 1, m.id, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 2, display && *display ? display : m.id, -1, SQLITE_STATIC);
-    sqlite3_bind_text(q, 3, pic_api_name(m.api), -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, m.api, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 4, m.provider, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 5, m.base_url, -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 6, m.reasoning);
@@ -2023,4 +2023,127 @@ int pic_rpc_main(const pic_rpc_host *h, const char *model, const char *session) 
     free(R.buf);
     sqlite3_close(R.mem);
     return status;
+}
+
+/* ---- in-process answers (the terminal interface) ------------------------------ */
+
+void pic_rpc_quote(sqlite3_str *out, const char *s) {
+    sqlite3_str_appendchar(out, 1, '"');
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        switch (*p) {
+        case '"':
+            sqlite3_str_appendall(out, "\\\"");
+            break;
+        case '\\':
+            sqlite3_str_appendall(out, "\\\\");
+            break;
+        case '\n':
+            sqlite3_str_appendall(out, "\\n");
+            break;
+        case '\r':
+            sqlite3_str_appendall(out, "\\r");
+            break;
+        case '\t':
+            sqlite3_str_appendall(out, "\\t");
+            break;
+        default:
+            if (*p < 0x20) {
+                sqlite3_str_appendf(out, "\\u%04x", *p);
+            } else {
+                sqlite3_str_appendchar(out, 1, (char)*p);
+            }
+        }
+    }
+    sqlite3_str_appendchar(out, 1, '"');
+}
+
+char *pic_rpc_text(const pic_rpc_call *c, const char *path) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (sqlite3_open(":memory:", &db) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT CASE WHEN json_valid(?1) THEN json_extract(?1, ?2) END", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, c->line ? c->line : "", -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) != SQLITE_NULL) {
+            out = strdup((const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    return out;
+}
+
+char *pic_rpc_answer(const pic_rpc_host *h, const char *session, const char *model, const char *line) {
+    pic_rpc_call call;
+    pic_rpc_call probe = {0};
+    const pic_rpc_command *cmd = NULL;
+    pic_store s;
+    int opened = 0, rc = -1;
+    char *type, *id, *res;
+    sqlite3_str *t;
+    probe.line = line;
+    type = pic_rpc_text(&probe, "$.type");
+    id = pic_rpc_text(&probe, "$.id");
+    memset(&call, 0, sizeof call);
+    for (size_t i = 0; type && h && i < h->ncommands; i++) {
+        if (strcmp(h->commands[i]->type, type) == 0) {
+            cmd = h->commands[i];
+        }
+    }
+    call.session = session ? session : "";
+    call.model = model ? model : "";
+    call.workspace = h ? h->workspace : "";
+    call.line = line;
+    if (!cmd) {
+        (void)snprintf(call.err, sizeof call.err, "Unknown command: %s", type ? type : "(none)");
+    } else if (!(cmd->flags & PIC_RPC_JOURNAL_FREE) && (!h->open || h->open(&s, h->db) != 0)) {
+        (void)snprintf(call.err, sizeof call.err, "%s", h->open ? s.err : "no journal");
+        if (h->open) {
+            pic_close(&s);
+        }
+    } else {
+        opened = !(cmd->flags & PIC_RPC_JOURNAL_FREE);
+        call.s = opened ? &s : NULL;
+        rc = cmd->answer(&call);
+        if (rc != 0 && !call.err[0]) {
+            (void)snprintf(call.err, sizeof call.err, "%s", opened && s.err[0] ? s.err : "failed");
+        }
+        if (opened) {
+            pic_close(&s);
+        }
+    }
+    t = sqlite3_str_new(NULL);
+    sqlite3_str_appendall(t, "{");
+    if (id) {
+        sqlite3_str_appendall(t, "\"id\":");
+        pic_rpc_quote(t, id);
+        sqlite3_str_appendall(t, ",");
+    }
+    sqlite3_str_appendall(t, "\"type\":");
+    pic_rpc_quote(t, "response"); /* Pi's response, as rpc_respond writes it */
+    sqlite3_str_appendall(t, ",\"command\":");
+    pic_rpc_quote(t, type ? type : "");
+    if (rc == 0) {
+        sqlite3_str_appendall(t, ",\"success\":true");
+        if (call.data) {
+            sqlite3_str_appendf(t, ",\"data\":%s", call.data);
+        }
+    } else {
+        sqlite3_str_appendall(t, ",\"success\":false,\"error\":");
+        pic_rpc_quote(t, call.err);
+    }
+    sqlite3_str_appendall(t, "}");
+    res = sqlite3_str_finish(t);
+    free(type);
+    free(id);
+    free(call.data);
+    if (!res) {
+        return NULL;
+    }
+    {
+        char *out = strdup(res);
+        sqlite3_free(res);
+        return out;
+    }
 }

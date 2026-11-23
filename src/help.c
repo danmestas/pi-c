@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "rpc.h"
+
 typedef struct {
     const char *name, *title;
     int reference;
@@ -99,3 +101,51 @@ int pic_help_command(int argc, char **argv) {
     }
     return 0;
 }
+
+/* get_help: the topics' names, and TOPIC's text when the command names one
+ * ("text" is null for an unknown topic). */
+static int help_answer(pic_rpc_call *c) {
+    char *topic = pic_rpc_text(c, "$.topic"), *text = topic ? pic_help_text(topic) : NULL, *res;
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    sqlite3_str_appendall(t, "{\"topics\":[");
+    for (size_t i = 0; i < NTOPICS; i++) {
+        sqlite3_str_appendall(t, i ? "," : "");
+        pic_rpc_quote(t, help_topics[i].name);
+    }
+    sqlite3_str_appendall(t, "],\"text\":");
+    if (text) {
+        pic_rpc_quote(t, text);
+    } else {
+        sqlite3_str_appendall(t, "null");
+    }
+    sqlite3_str_appendall(t, "}");
+    res = sqlite3_str_finish(t);
+    c->data = res ? strdup(res) : NULL;
+    sqlite3_free(res);
+    free(topic);
+    free(text);
+    return c->data ? 0 : -1;
+}
+
+/* get_changelog: CHANGELOG.md's text, as compiled in. */
+static int changelog_answer(pic_rpc_call *c) {
+    sqlite3_str *all = sqlite3_str_new(NULL), *t = sqlite3_str_new(NULL);
+    char *text, *res;
+    for (size_t i = 0; pic_changelog[i]; i++) {
+        sqlite3_str_appendall(all, pic_changelog[i]);
+    }
+    text = sqlite3_str_finish(all);
+    sqlite3_str_appendall(t, "{\"text\":");
+    pic_rpc_quote(t, text ? text : "");
+    sqlite3_str_appendall(t, "}");
+    sqlite3_free(text);
+    res = sqlite3_str_finish(t);
+    c->data = res ? strdup(res) : NULL;
+    sqlite3_free(res);
+    return c->data ? 0 : -1;
+}
+
+const pic_rpc_command pic_help_rpc = {"get_help", "the manual's topics, and one topic's text",
+                                      PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, help_answer};
+const pic_rpc_command pic_changelog_rpc = {"get_changelog", "the changelog's text",
+                                           PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, changelog_answer};
