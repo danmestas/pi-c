@@ -7,6 +7,9 @@ here.
 
 - A session is a conversation in the journal, not a file; `pic export --pi` writes Pi session lines
   when you need them.
+- A conversation can message another with the `send_message` tool, which Pi does not have. It is
+  offered by default beside Pi's four; `pic settings grapevine.sendMessage false` or `--tools
+  -send_message` leaves it out ([peers](peers.md)).
 - pic has no extensions. Subscription sign-in covers OpenAI's Sign in with ChatGPT and OpenRouter;
   Pi's other sign-ins reuse first-party client ids or are refused by their providers' terms, so pic
   leaves them out ([subscription sign-in](sign-in.md)).
@@ -20,6 +23,9 @@ here.
 - `--session-id ID` takes Pi's id rules (letters, digits, `.`, `_`, `-`, at most 63 bytes here) and
   joins the conversation with exactly that id, or creates it. Without the flag pic's own ids are
   eight hex digits. In `-p` and the terminal interface only.
+- A conversation has a title, its name or else its first prompt's first line, shown in the footer
+  and at the right of the prompt box's top border (as Claude Code shows a session's name); Pi
+  shows only a name there.
 - `/import` and `pic import` keep the text of a Pi session's messages, not its tool calls, images or
   other entries.
 - Settings are pic's own, in `~/.pic/pic.sqlite`; there are no project-level settings files.
@@ -60,6 +66,9 @@ here.
 - The model picker shows prices, marks keys, lists models with no key once you type, and ranks
   exact and prefix matches first; Pi's shows only models with a key, in fuzzy order.
 - After a refused key, the model chosen next gets the same message back in the editor.
+- A server's address can be saved as an endpoint (`pic endpoints add`, or "Add an endpoint" in
+  `/model`) and its listed models used as `NAME/MODEL`; Pi takes such servers only in
+  `models.json`. See [saved endpoints](models.md#saved-endpoints).
 - A prompt stopped before its reply stays in the conversation, as in Pi, but pic sends it to the
   model followed by `[Request interrupted by user]`, as Claude Code does; Pi sends it unmarked, and
   a model may answer it in place of the next prompt.
@@ -106,8 +115,9 @@ refused key stops the terminal interface's request with a prompt to switch key, 
   covers ASCII, Latin, Greek and Cyrillic ([the terminal
   interface](tui.md#transcript-search-fullscreen)).
 - In fullscreen a right click hands the mouse to the terminal until the next key, and the `mouse`
-  setting (or `/mouse`, Alt+M) turns capture off; Pi always captures it ([the terminal
-  interface](tui.md#the-mouse)).
+  setting (or `/mouse`, Alt+M) turns capture off; by default it is off in Apple's Terminal, which
+  never passes Cmd-C to the program; Pi always captures it ([the terminal
+  interface](tui.md#copying)).
 - pic does not generate Pi's terminal-palette `system` theme ([themes](themes.md)).
 - `system` and `light/dark` ask the terminal for its background colour before falling back to Pi's
   `COLORFGBG` rule ([themes](themes.md)).

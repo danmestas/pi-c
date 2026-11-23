@@ -133,7 +133,7 @@ static void images(void) {
 static void read_image(const char *dir) {
     char path[600], *out;
     struct pic_tool_image image = {NULL, NULL, 0, 0, 0};
-    pic_tool_hooks h = {30, no_journal, NULL, NULL, 0, NULL, NULL, NULL, &image, NULL, NULL, NULL};
+    pic_tool_hooks h = {30, no_journal, NULL, NULL, 0, NULL, NULL, NULL, &image, NULL, NULL, NULL, NULL, 0, NULL};
     pic_tool_args a;
     int is_error = 0;
     FILE *f;

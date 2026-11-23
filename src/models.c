@@ -12,6 +12,7 @@
 #include "models.h"
 #include "catalog.h"
 #include "cred.h"
+#include "endpoints.h"
 #include "input.h"
 #include "sqlite3.h"
 
@@ -492,7 +493,7 @@ static char *models_priced(const pic_model *m, const char *raw_usage) {
 
 static int models_resolve(const char *name, pic_model *out, char *err, size_t errcap) {
     char path[1024] = "", *file, *prov_obj = NULL, *model_obj = NULL, *s;
-    char *cat_obj = NULL;
+    char *cat_obj = NULL, endpoint_url[PIC_ENDPOINT_URL_CAP] = "";
     const provider_def *builtin = NULL;
     size_t best = 0;
     sqlite3 *db = NULL;
@@ -554,6 +555,19 @@ static int models_resolve(const char *name, pic_model *out, char *err, size_t er
             }
         }
     }
+    /* A saved endpoint (endpoints.h): only when no provider has the name, which adding one
+     * refuses, so a provider added later to the models file takes it back. */
+    if (!best && strchr(name, '/')) {
+        size_t n = (size_t)(strchr(name, '/') - name);
+        char prefix[PIC_CRED_PROVIDER_CAP];
+        if (n < sizeof prefix) {
+            (void)snprintf(prefix, sizeof prefix, "%.*s", (int)n, name);
+            if (pic_endpoint_url(prefix, endpoint_url, sizeof endpoint_url)) {
+                best = n;
+                copy(out->provider, sizeof out->provider, prefix);
+            }
+        }
+    }
     if (best) {
         copy(out->id, sizeof out->id, name + best + 1);
     } else if (strncmp(name, "claude-", 7) == 0) {
@@ -568,7 +582,10 @@ static int models_resolve(const char *name, pic_model *out, char *err, size_t er
         (void)snprintf(err, errcap, "model name %s has no model after the provider", name);
         goto done;
     }
-    if (builtin) {
+    if (endpoint_url[0]) { /* an OpenAI-compatible server; its key is the store's row under its name */
+        copy(out->api, sizeof out->api, API_CHAT);
+        copy(out->base_url, sizeof out->base_url, endpoint_url);
+    } else if (builtin) {
         copy(out->api, sizeof out->api, builtin->api);
         copy(out->base_url, sizeof out->base_url, builtin->base_url);
         copy(out->key_env, sizeof out->key_env, builtin->key_env);
@@ -592,13 +609,13 @@ static int models_resolve(const char *name, pic_model *out, char *err, size_t er
             model_obj = sql_text(db, "SELECT json_extract(?1, '$.modelOverrides.\"' || ?2 || '\"')", prov_obj, out->id, NULL);
         }
     }
-    if (!builtin && !prov_obj) {
+    if (!builtin && !prov_obj && !endpoint_url[0]) {
         (void)snprintf(err, errcap, "unknown provider %s", out->provider);
         goto done;
     }
     /* Pi's catalog entry for the model (its API, endpoint, limits, compat),
      * then the models file: the provider's fields, then the model's own. */
-    cat_obj = pic_catalog_find(out->provider, out->id);
+    cat_obj = endpoint_url[0] ? NULL : pic_catalog_find(out->provider, out->id);
     for (int level = 0; level < 3; level++) {
         const char *obj = level == 0 ? cat_obj : level == 1 ? prov_obj : model_obj;
         if (!obj) {

@@ -244,6 +244,11 @@ typedef struct {
     void *partial_ctx;
     /* bash: what `pic ps` calls the command ("bash" when NULL). */
     const char *proc_kind;
+    /* The call's journal (its file), effect and JSON input, for a tool that reads its own call
+     * (send_message: its key and sender). NULL journal: not known. */
+    const char *journal;
+    long long effect;
+    const char *input;
 } pic_tool_hooks;
 /* Where the host executor reports the processes it starts, for `pic ps`
  * (procs.c has the implementation; a build or test without it reports

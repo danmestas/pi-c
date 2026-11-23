@@ -67,7 +67,8 @@ static char *tl_fail(int *is_error, const char *fmt, ...) {
 
 int pic_tool_replay_safe(const char *tool) {
     return strcmp(tool, "read") == 0 || strcmp(tool, "write") == 0 || strcmp(tool, "edit") == 0 ||
-           strcmp(tool, "grep") == 0 || strcmp(tool, "find") == 0 || strcmp(tool, "ls") == 0;
+           strcmp(tool, "grep") == 0 || strcmp(tool, "find") == 0 || strcmp(tool, "ls") == 0 ||
+           strcmp(tool, "send_message") == 0; /* keyed by its effect: a replay inserts nothing new */
 }
 
 #define SCHEMA_READ \

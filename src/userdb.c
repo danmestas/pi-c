@@ -87,6 +87,12 @@ static const char schema[] =
     " created_ms INTEGER NOT NULL);"
     "CREATE TABLE IF NOT EXISTS picu_remote_device(id BLOB PRIMARY KEY, sealed BLOB NOT NULL, paired_ms INTEGER NOT NULL,"
     " seen_ms INTEGER);"
+    /* Saved model endpoints (endpoints.c): a model server's URL and the model list
+     * its GET /models last gave (a JSON array of {id, owned_by}), when (fetched_ms, NULL: never)
+     * and why the last fetch failed (error, NULL when it worked). Its key is picu_credential's
+     * row under the same name. */
+    "CREATE TABLE IF NOT EXISTS picu_endpoint(name TEXT PRIMARY KEY, url TEXT NOT NULL, models TEXT NOT NULL,"
+    " added_ms INTEGER NOT NULL, fetched_ms INTEGER, error TEXT);"
     "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('schema_version', '" USERDB_VERSION "');";
 
 static int home_path(const char *name, char *out, size_t cap) {

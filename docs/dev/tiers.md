@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 50 |
-| bundled | 53 |
+| bundled | 58 |
 | client | 36 |
 | root | 1 |
 | data | 6 |
@@ -91,6 +91,9 @@ Generated; do not edit between the markers.
 | `src/context.c` | bundled | prompt-assembly | taste | system prompt wording and the instruction-file convention |
 | `src/cred.c` | core | - | os | sealed credential storage and unlocking |
 | `src/cred.h` | core | - | os | credential store interface |
+| `src/endpoints.c` | bundled | model | vendor | saved model endpoints: their rows and the checks on a name and a URL; models.c resolves NAME/MODEL through them |
+| `src/endpoints.h` | bundled | model | vendor | saved endpoints interface |
+| `src/endpoints_fetch.c` | bundled | rpc-command | vendor | fetches an endpoint's OpenAI-shaped model list when asked, and the endpoint RPC commands |
 | `src/events.c` | core | - | pi | the JSON event protocol |
 | `src/events.h` | core | - | pi | event protocol interface |
 | `src/export_html.c` | bundled | - | taste | HTML view of a conversation; a converter over a read view |
@@ -139,6 +142,8 @@ Generated; do not edit between the markers.
 | `src/openai_chat.h` | bundled | provider | vendor | chat adapter interface |
 | `src/openai_responses.c` | bundled | provider | vendor | OpenAI responses request shape and stream decoding |
 | `src/openai_responses.h` | bundled | provider | vendor | responses adapter interface |
+| `src/peer.c` | bundled | - | taste | the send_message tool, the frame a peer's message arrives in, and the wake component (grapevine stage 4) |
+| `src/peer.h` | bundled | - | taste | peer interface: the send_message tool, pic sessions --all |
 | `src/pic.h` | core | - | durability | the shared header: store, entries, generations |
 | `src/platform.c` | core | - | os | the OS seam |
 | `src/platform.h` | core | - | os | OS seam interface |

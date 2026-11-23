@@ -21,11 +21,13 @@
 #include "openai_responses.h"
 #include "compact.h"
 #include "cred.h"
+#include "endpoints.h"
 #include "keyhealth.h"
 #include "keyprobe.h"
 #include "help.h"
 #include "hooks.h"
 #include "inbox.h"
+#include "peer.h"
 #include "listings.h"
 #include "input.h"
 #include "net.h"
@@ -433,15 +435,18 @@ static int models_command(int argc, char **argv) {
     }
     if (sqlite3_open(":memory:", &db) != SQLITE_OK ||
         sqlite3_prepare_v2(db,
-                           "SELECT json_object('model', ?2 || '/' || json_extract(?1, '$.id'), 'provider', ?2,"
+                           "SELECT iif(e IS NULL, o, json_set(o, '$.endpoint', e)), t FROM (SELECT"
+                           " json_object('model', ?2 || '/' || json_extract(?1, '$.id'), 'provider', ?2,"
                            " 'id', json_extract(?1, '$.id'), 'name', coalesce(json_extract(?1, '$.name'), json_extract(?1, '$.id')),"
                            " 'contextWindow', json_extract(?1, '$.contextWindow'),"
                            " 'reasoning', json(iif(json_extract(?1, '$.reasoning'), 'true', 'false')), 'thinkingLevels', json(?4),"
                            " 'cost', json(coalesce(json_extract(?1, '$.cost'),"
                            "   '{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0}')),"
-                           " 'available', json(iif(?3, 'true', 'false')), 'key', ?5),"
+                           " 'available', json(iif(?3, 'true', 'false')), 'key', ?5) AS o,"
+                           " json_extract(?1, '$.endpoint') AS e,"
                            " printf('%-48s %s', ?2 || '/' || json_extract(?1, '$.id'),"
-                           "   coalesce(json_extract(?1, '$.name'), '') || CASE WHEN ?3 THEN '' ELSE '  (no key)' END)",
+                           "   coalesce(json_extract(?1, '$.name'), 'from ' || json_extract(?1, '$.endpoint'), '')"
+                           "   || CASE WHEN ?3 THEN '' ELSE '  (no key)' END) AS t)",
                            -1, &l.q, NULL) != SQLITE_OK) {
         sqlite3_close(db);
         return 1;
@@ -449,9 +454,125 @@ static int models_command(int argc, char **argv) {
     (void)pic_catalog_each(list_model, &l);
     l.provider[0] = '\0';
     (void)pic_models_each_user(list_model, &l);
+    l.provider[0] = '\0';
+    (void)pic_endpoint_models_each(list_model, &l);
     sqlite3_finalize(l.q);
     sqlite3_close(db);
     return 0;
+}
+
+/* ---- pic endpoints: saved model endpoints (endpoints.h) --------------------- */
+
+static long read_key(const char *prompt, char *key, size_t cap, char *err, size_t errcap);
+
+static int print_endpoint(void *ctx, const pic_endpoint *e) {
+    char when[32] = "never fetched";
+    int *n = ctx;
+    if (e->fetched_ms) {
+        time_t t = (time_t)(e->fetched_ms / 1000);
+        struct tm tm;
+        if (localtime_r(&t, &tm)) {
+            (void)strftime(when, sizeof when, "fetched %Y-%m-%d %H:%M", &tm);
+        }
+    }
+    printf("%-16s %s  %d model%s, %s%s\n", e->name, e->url, e->count, e->count == 1 ? "" : "s", when,
+           pic_cred_stored(e->name) ? ", key stored" : "");
+    if (e->error) {
+        printf("%-16s the last refresh failed, so this list is older: %s\n", "", e->error);
+    }
+    ++*n;
+    return 0;
+}
+
+static int endpoint_name(void *ctx, const pic_endpoint *e) {
+    char *out = ctx;
+    size_t used = strlen(out);
+    (void)snprintf(out + used, 4096 - used, "%s\n", e->name);
+    return 0;
+}
+
+/* pic endpoints [list] | add NAME URL [--key] | remove NAME | refresh [NAME]. */
+static int endpoints_command(int argc, char **argv) {
+    char err[PIC_ERR_CAP];
+    int count = 0;
+    if (argc == 0 || (argc == 1 && strcmp(argv[0], "list") == 0)) {
+        int n = 0;
+        if (pic_endpoints_each(print_endpoint, &n) != 0) {
+            fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
+            return 1;
+        }
+        if (n == 0) {
+            puts("No saved endpoints (pic endpoints add NAME URL saves one).");
+        }
+        return 0;
+    }
+    if (strcmp(argv[0], "add") == 0 && (argc == 3 || (argc == 4 && strcmp(argv[3], "--key") == 0))) {
+        char key[2 * PIC_CRED_KEY_CAP], prompt[160], norm[PIC_ENDPOINT_URL_CAP];
+        int rc;
+        if (pic_endpoint_name_check(argv[1], err, sizeof err) != 0 ||
+            pic_endpoint_url_check(argv[2], norm, sizeof norm, err, sizeof err) != 0) {
+            fprintf(stderr, "pic: %s\n", err);
+            return 2;
+        }
+        if (argc == 4) {
+            (void)snprintf(prompt, sizeof prompt, "API key for %s: ", argv[1]);
+            if (read_key(prompt, key, sizeof key, err, sizeof err) < 0) {
+                pic_cred_wipe(key, sizeof key);
+                fprintf(stderr, "pic: %s\n", err);
+                return 1;
+            }
+        }
+        rc = pic_endpoint_add(argv[1], norm, argc == 4 ? key : NULL, &count, err, sizeof err);
+        pic_cred_wipe(key, sizeof key);
+        if (rc < 0) {
+            fprintf(stderr, "pic: %s\n", err);
+            return 1;
+        }
+        printf("Saved the endpoint %s (%s)%s.\n", argv[1], norm, argc == 4 ? " with its key, sealed in ~/.pic/pic.sqlite" : "");
+        if (rc == 1) {
+            fprintf(stderr, "pic: its models could not be fetched: %s (pic endpoints refresh %s tries again)\n", err, argv[1]);
+            return 1;
+        }
+        printf("%d model%s, in /model as %s/MODEL. pic has not checked that each one answers.\n", count,
+               count == 1 ? "" : "s", argv[1]);
+        return 0;
+    }
+    if (strcmp(argv[0], "remove") == 0 && argc == 2) {
+        int r = pic_endpoint_remove(argv[1]);
+        if (r < 0) {
+            fputs("pic: cannot remove the endpoint from ~/.pic/pic.sqlite\n", stderr);
+            return 1;
+        }
+        if (r == 0) {
+            fprintf(stderr, "pic: no endpoint is saved as %s (pic endpoints list)\n", argv[1]);
+            return 1;
+        }
+        printf("Removed the endpoint %s and any key stored for it.\n", argv[1]);
+        return 0;
+    }
+    if (strcmp(argv[0], "refresh") == 0 && argc <= 2) {
+        char names[4096] = "";
+        int failed = 0;
+        if (argc == 2) {
+            (void)snprintf(names, sizeof names, "%s\n", argv[1]);
+        } else {
+            (void)pic_endpoints_each(endpoint_name, names);
+        }
+        for (char *name = names, *nl; (nl = strchr(name, '\n')); name = nl + 1) {
+            *nl = '\0';
+            if (pic_endpoint_refresh(name, &count, err, sizeof err) != 0) {
+                fprintf(stderr, "pic: %s: %s (the list it had is kept)\n", name, err);
+                failed = 1;
+            } else {
+                printf("%s: %d model%s\n", name, count, count == 1 ? "" : "s");
+            }
+        }
+        if (!names[0]) {
+            puts("No saved endpoints (pic endpoints add NAME URL saves one).");
+        }
+        return failed;
+    }
+    return usage();
 }
 
 /* This executable's path, for the TUI's child processes. */
@@ -493,6 +614,7 @@ static void print_usage(FILE *out) {
           "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
           "  pic models [--all] | models --default NAME | scoped-models --set PATTERN...\n"
+          "  pic endpoints | endpoints add NAME URL [--key] | endpoints refresh | endpoints remove NAME\n"
           "  pic auth login PROVIDER [--api-key] [--no-browser] | auth logout PROVIDER | auth status [--check]\n"
           "  pic auth rekey SOURCE      move the store's key: keychain, file or passphrase\n"
           "  pic login PROVIDER | logout PROVIDER | keys | auth reset [--yes]\n"
@@ -776,29 +898,18 @@ static int known_provider(const char *provider, pic_model *m) {
     return 0;
 }
 
-/* The key from the terminal with echo off, or from stdin when it is not a
- * terminal, sealed into the credential store (asking for the store's
- * passphrase, or a new one the first time). Pi's `pi auth login PROVIDER
- * --api-key`. */
-static int key_login(const char *provider, const char *label, const pic_model *mp) {
-    char key[2 * PIC_CRED_KEY_CAP], err[256];
-    pic_model m = *mp;
+/* A key typed with echo off after PROMPT on a terminal, else a line of stdin: its length, or
+ * -1 with err. */
+static long read_key(const char *prompt, char *key, size_t cap, char *err, size_t errcap) {
     long n;
-    int rc;
     if (isatty(STDIN_FILENO)) {
-        char prompt[160];
-        if (label) {
-            (void)snprintf(prompt, sizeof prompt, "API key \"%s\" for %s: ", label, provider);
-        } else {
-            (void)snprintf(prompt, sizeof prompt, "API key for %s: ", provider);
-        }
-        n = pic_tty_secret(prompt, key, sizeof key, err, sizeof err);
+        n = pic_tty_secret(prompt, key, cap, err, errcap);
     } else {
         /* read(2), not stdio: no copy of the key is left in a FILE buffer. */
         size_t got = 0;
         char c;
         ssize_t r;
-        while (got < sizeof key && ((r = read(STDIN_FILENO, &c, 1)) > 0 || (r < 0 && errno == EINTR))) {
+        while (got < cap && ((r = read(STDIN_FILENO, &c, 1)) > 0 || (r < 0 && errno == EINTR))) {
             if (r < 0) {
                 continue;
             }
@@ -808,9 +919,9 @@ static int key_login(const char *provider, const char *label, const pic_model *m
             key[got++] = c;
         }
         c = 0;
-        n = got < sizeof key ? (long)got : -1;
+        n = got < cap ? (long)got : -1;
         if (n < 0) {
-            (void)snprintf(err, sizeof err, "the key is longer than %zu bytes", sizeof key - 1);
+            (void)snprintf(err, errcap, "the key is longer than %zu bytes", cap - 1);
         } else {
             while (n > 0 && (key[n - 1] == '\r' || key[n - 1] == ' ' || key[n - 1] == '\t')) {
                 n--;
@@ -818,6 +929,24 @@ static int key_login(const char *provider, const char *label, const pic_model *m
             key[n] = '\0';
         }
     }
+    return n;
+}
+
+/* The key from the terminal with echo off, or from stdin when it is not a
+ * terminal, sealed into the credential store (asking for the store's
+ * passphrase, or a new one the first time). Pi's `pi auth login PROVIDER
+ * --api-key`. */
+static int key_login(const char *provider, const char *label, const pic_model *mp) {
+    char key[2 * PIC_CRED_KEY_CAP], err[256], prompt[160];
+    pic_model m = *mp;
+    long n;
+    int rc;
+    if (label) {
+        (void)snprintf(prompt, sizeof prompt, "API key \"%s\" for %s: ", label, provider);
+    } else {
+        (void)snprintf(prompt, sizeof prompt, "API key for %s: ", provider);
+    }
+    n = read_key(prompt, key, sizeof key, err, sizeof err);
     if (n < 0) {
         pic_cred_wipe(key, sizeof key);
         fprintf(stderr, "pic: %s\n", err);
@@ -1601,7 +1730,7 @@ static char *expand_template(void *workspace, const char *text) {
 
 /* pic_run, reading --commands from stdin meanwhile when asked to. */
 /* pic send [--session ID] [--key K] [--expires SECS] [--wait] COMMAND-JSON
- * | steer|follow_up|abort [TEXT...]: one message into the conversation's
+ * | prompt|steer|follow_up|abort [TEXT...]: one message into the conversation's
  * inbox, through the narrow open; delivered by the pic running it. */
 static int send_message_command(const char *db, int argc, char **argv) {
     const char *session = "latest", *key = NULL, *type = NULL;
@@ -1636,8 +1765,9 @@ static int send_message_command(const char *db, int argc, char **argv) {
     }
     if (argv[k][0] != '{') {
         type = argv[k];
-        if (strcmp(type, "steer") != 0 && strcmp(type, "follow_up") != 0 && strcmp(type, "abort") != 0) {
-            fprintf(stderr, "pic: send takes steer, follow_up or abort (or one RPC command as JSON), not %s\n", type);
+        if (strcmp(type, "prompt") != 0 && strcmp(type, "steer") != 0 && strcmp(type, "follow_up") != 0 &&
+            strcmp(type, "abort") != 0) {
+            fprintf(stderr, "pic: send takes prompt, steer, follow_up or abort (or one RPC command as JSON), not %s\n", type);
             return 2;
         }
         for (int j = k + 1; j < argc; j++) {
@@ -1649,7 +1779,7 @@ static int send_message_command(const char *db, int argc, char **argv) {
             (void)snprintf(text + n, sizeof text - n, "%s%s", n ? " " : "", argv[j]);
         }
         if ((strcmp(type, "abort") == 0) != !text[0]) {
-            fputs(strcmp(type, "abort") == 0 ? "pic: abort takes no text\n" : "pic: a steer or follow-up needs its text\n", stderr);
+            fputs(strcmp(type, "abort") == 0 ? "pic: abort takes no text\n" : "pic: a prompt, steer or follow-up needs its text\n", stderr);
             return 2;
         }
     } else if (k + 1 != argc) {
@@ -1920,7 +2050,7 @@ static int hook_conversation(pic_store *s, const char *session, char sid[64], in
     if (pic_hooks_session_start(s, sid, session ? "resume" : "startup") != 0) {
         return -1;
     }
-    return pic_hooks_prompt(s, sid, text, first) == 0 ? 0 : -1;
+    return pic_hooks_prompt(s, sid, text, NULL, first) == 0 ? 0 : -1;
 }
 
 /* A standalone process (not the line mode, not a terminal's child) ends the
@@ -2960,13 +3090,24 @@ static const pic_rpc_command *const rpc_commands[] = {
     &pic_providers_rpc,   &pic_context_rpc,     &pic_files_rpc,       &pic_help_rpc,         &pic_changelog_rpc,
     &pic_compaction_settings_rpc, &pic_get_setting_rpc, &pic_set_setting_rpc, &pic_get_trust_rpc, &pic_set_trust_rpc,
     &pic_get_scoped_rpc,  &pic_set_scoped_rpc,  &pic_report_bug_rpc,  &pic_get_phones_rpc,   &pic_get_hooks_rpc,
-    &pic_proc_start_rpc,  &pic_proc_end_rpc};
+    &pic_proc_start_rpc,  &pic_proc_end_rpc,    &pic_get_endpoints_rpc, &pic_add_endpoint_rpc, &pic_remove_endpoint_rpc,
+    &pic_refresh_endpoints_rpc};
 
 /* The terminal interface's commands: answered here, in this process, by the registry. */
 static pic_rpc_host tui_host;
 
 static char *tui_ask(const char *session, const char *model, const char *line) {
     return pic_rpc_answer(&tui_host, session, model, line);
+}
+
+/* pic remote's: a component's journal-free command, for a phone (no journal is opened). */
+static char *remote_ask(const char *workspace, const char *model, const char *line) {
+    pic_rpc_host h;
+    memset(&h, 0, sizeof h);
+    h.workspace = workspace;
+    h.commands = rpc_commands;
+    h.ncommands = sizeof rpc_commands / sizeof rpc_commands[0];
+    return pic_rpc_answer(&h, "", model, line);
 }
 
 int main(int argc, char **argv) {
@@ -3285,6 +3426,8 @@ int main(int argc, char **argv) {
         self_path(argv[0], self, sizeof self);
         ro.self = self;
         ro.show_qr = remote_show_qr;
+        ro.ask = remote_ask;
+        ro.policy = &pic_compact_policy;
         return pic_remote_main(&ro, argc - i - 1, argv + i + 1);
     }
     if (key_opt) { /* --key: the provider the model resolves to uses that key for this run, or nothing runs */
@@ -3310,6 +3453,9 @@ int main(int argc, char **argv) {
     pic_procs_init(!json_events);
     if (i < argc && strcmp(argv[i], "models") == 0) {
         return models_command(argc - i - 1, argv + i + 1);
+    }
+    if (i < argc && strcmp(argv[i], "endpoints") == 0) { /* picu_endpoint in ~/.pic/pic.sqlite */
+        return endpoints_command(argc - i - 1, argv + i + 1);
     }
     if (i < argc && strcmp(argv[i], "projects") == 0) { /* picu_project in ~/.pic/pic.sqlite */
         if (argc - i != 1) {
@@ -3535,6 +3681,11 @@ int main(int argc, char **argv) {
         }
         pic_proc_scope(ws, NULL);
     }
+    {
+        char self[PATH_MAX];
+        self_path(argv[0], self, sizeof self);
+        pic_peer_self(self); /* a peer's wake runs this pic */
+    }
     if (print_mode) {
         if (session_id && !rpc_session) { /* Pi: the conversation with this id, else a new one under it */
             if (session_id_exists(&s, session_id)) {
@@ -3575,6 +3726,9 @@ int main(int argc, char **argv) {
             }
             ask_new_id = argv[i + 4];
         }
+        /* with --model, the request records its model and level, as ask's does (pic remote's prompts) */
+        s.model = model_flag;
+        s.thinking = model_flag ? thinking_opt : NULL;
         /* --images: Pi's image content as a JSON array, from FILE or stdin (pic remote's) */
         if (images_from && !(images_json = strcmp(images_from, "-") == 0 ? read_piped_stdin()
                                                                          : pic_input_read(images_from, 64u << 20, 0, &ilen, NULL))) {
@@ -3593,6 +3747,7 @@ int main(int argc, char **argv) {
                      : pic_submit_hooked(&s, argv[i + 1], text, images, nimages, fresh ? NULL : sid[0] ? sid : session,
                                          fresh ? sid : !session ? ask_new_id : NULL, first, &duplicate, joined, sizeof joined);
         }
+        s.model = s.thinking = NULL;
         if (rc == 0) {
             puts(duplicate ? "duplicate: already admitted" : "admitted");
         }
@@ -3731,6 +3886,8 @@ int main(int argc, char **argv) {
         rc = pic_session_log_json(&s, argc - i == 3 ? argv[i + 2] : "latest", stdout);
     } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 1) {
         rc = pic_sessions(&s, stdout);
+    } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 2 && strcmp(argv[i + 1], "--all") == 0) {
+        rc = pic_peer_sessions_all(stdout, s.err, sizeof s.err); /* every workspace's: what send_message can reach */
     } else if (strcmp(argv[i], "log") == 0 && argc - i <= 2) {
         rc = pic_session_log(&s, argc - i == 2 ? argv[i + 1] : "latest", stdout);
     } else if (strcmp(argv[i], "name") == 0 && argc - i == 3) {
@@ -3846,9 +4003,16 @@ int main(int argc, char **argv) {
                 sqlite3_finalize(q);
             }
             s.session_only = 1;
-            if (rc == 0 && !s.running) {
-                (void)snprintf(s.err, sizeof s.err, "conversation %s has no unfinished request", sid);
-                rc = -1;
+            if (rc == 0 && !s.running) { /* a prompt waiting in its inbox: a wake (docs/design/grapevine.md) */
+                char *mw = pic_setting("grapevine.maxWakes");
+                int woke = pic_inbox_wake(&s, sid, mw ? strtol(mw, NULL, 10) : 0);
+                free(mw);
+                if (woke < 0) {
+                    rc = -1;
+                } else if (woke == 0) {
+                    (void)snprintf(s.err, sizeof s.err, "conversation %s has no unfinished request", sid);
+                    rc = -1;
+                }
             }
         }
         if (rc == 0) {

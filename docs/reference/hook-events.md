@@ -6,7 +6,7 @@ The Claude Code hook events pic fires. How hooks are configured and what their o
 | Event | When | Can block |
 |---|---|---|
 | `SessionStart` | a conversation opens; output becomes context | no |
-| `UserPromptSubmit` | before a message is sent; output becomes context | yes |
+| `UserPromptSubmit` | before a message is sent; output becomes context; its input's `origin` is `user`, or who sent it (`session:JOURNAL/CONVERSATION` for another conversation, `cli`, `attach`, `remote:DEVICE`) | yes |
 | `PreToolUse` | before a tool call; `permissionDecision` or exit 2 denies it | yes |
 | `PostToolUse` | after a tool call; output becomes context | yes |
 | `PreCompact` | before a compaction; output becomes context | no |

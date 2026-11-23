@@ -19,6 +19,7 @@ Where a change is documented is in [AGENTS.md](../AGENTS.md).
 [subscription sign-in](manual/sign-in.md),
 [prompts and skills](manual/prompts-and-skills.md), [hooks](manual/hooks.md),
 [processes](manual/processes.md), [remote control](manual/remote-control.md),
+[conversations messaging each other](manual/peers.md),
 [print mode and JSON](manual/print-and-json.md),
 [RPC mode](manual/rpc.md), [benchmarks](manual/benchmarks.md),
 [where pic can run](manual/platforms.md), [differences from Pi](manual/differences-from-pi.md).

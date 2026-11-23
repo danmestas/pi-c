@@ -113,7 +113,7 @@ expect pic fake/m
 send /rc\r
 expect Scan this with your phone's camera to pair it
 expect /#p1.
-expect add the page to the Home Screen
+expect in its menu
 send \e
 wait 500
 send /hotkeys\r
