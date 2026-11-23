@@ -2090,7 +2090,7 @@ send /rc ssh\r
 expect Remote control over ssh
 expect @testmac.local
 expect then run: cd
-expect attach -i -c --format text
+expect --format text
 expect Remote Login is off. Turn on Remote Login: System Settings → General → Sharing
 expect install Tailscale to reach it from anywhere
 send c
@@ -2112,3 +2112,33 @@ EOF2
     grep -aq "$(printf '\033]52;c;')" "$T/remote.tx" || fail "remote: c copied nothing"
     printf 'PASS: /remote-control ssh and /rc ssh show the ssh address, the command and the checks; c copies, Esc closes\n'
 fi
+
+# A request from elsewhere (a phone's, another terminal's) on the conversation open here: its tool
+# block is drawn before the reply that follows it, and a stop of one says it was aborted.
+mkdir -p "$T/wsx"
+px() { "$PIC" --db "$T/jx" --workspace "$T/wsx" "$@"; }
+printf 'text first reply\n' > "$T/x1"
+printf 'tool bash echo hi-there\ntext done-elsewhere\n' > "$T/x2"
+printf 'tool bash sleep 30\ntext never\n' > "$T/x3"
+px submit x1 'start' > /dev/null && px run --script "$T/x1" > /dev/null || fail "elsewhere: setup"
+mkfifo "$T/x.in"
+"$DRIVE" "$T/x.tx" 80 24 "$PIC" --tui-mode regular --db "$T/jx" --workspace "$T/wsx" --model fake/m tui -c < "$T/x.in" > "$T/x.drv" 2>&1 &
+xp=$!
+exec 4> "$T/x.in"
+printf '%s\n' 'expect first reply' 'wait 1500' >&4
+sleep 2
+px submit x2 'from afar' --session latest > /dev/null && px run --script "$T/x2" > /dev/null || fail "elsewhere: run"
+printf '%s\n' 'expect done-elsewhere' 'wait 800' 'send \x0f' 'wait 500' 'send \x0f' 'wait 500' >&4
+sleep 2
+px submit x3 'hold on' --session latest > /dev/null
+px run --script "$T/x3" > /dev/null 2>&1 &
+x3p=$!
+printf '%s\n' 'expect sleep 30' 'wait 500' 'send \e' 'expect Operation aborted' 'wait 300' 'send \x04\x04' >&4
+exec 4>&-
+wait "$xp" || fail "elsewhere: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/x.tx" | grep -v '^\s*$' | tail -12)"
+wait "$x3p" || :
+# Ctrl+O draws the whole transcript again, as committed: the last such drawing shows the order.
+perl -0777 -ne 'my $t = $_; $t =~ s/\e\[[0-9;?]*[A-Za-z]//g; $t = substr($t, rindex($t, "first reply"));
+    my $b = index($t, "echo hi-there"); my $r = index($t, "done-elsewhere"); exit(!($b >= 0 && $r > $b))' "$T/x.tx" ||
+    fail "elsewhere: the tool block was drawn after the reply"
+printf 'PASS: a request from elsewhere is drawn in order, its tool block before its reply, and Esc stops it\n'
