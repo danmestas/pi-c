@@ -294,6 +294,8 @@ typedef struct {
     long rcp_restart_at, rc_status_at;
     char rc_state[64], rc_relay[256], rc_err[256], rc_agent[16];
     int rc_on, rc_devices, rc_attempts;
+    int rc_watch;           /* phones showing this conversation now (pic remote's status) */
+    char rc_watch_name[48]; /* the first one's name */
     long rc_retry_ms;
     char rc_origin[8][48], rc_oname[8][80]; /* remote:DEVICE to the phone's name, for "from NAME:" */
     int rc_norigin;
@@ -1146,7 +1148,16 @@ static void draw(app *a) {
     /* footer: where (cwd, branch, conversation), and "remote on" while pic remote is connected
      * (Claude Code's "/rc active"; left out when narrow); then tokens, context, model */
     {
+        char watching[96];
         const char *mark = !a->rc_on ? NULL : strcmp(a->rc_state, "connected") == 0 ? "remote on" : "remote connecting";
+        if (mark && a->rc_watch && strcmp(a->rc_state, "connected") == 0) { /* a phone has this conversation open */
+            if (a->rc_watch == 1) {
+                (void)snprintf(watching, sizeof watching, "remote on \xc2\xb7 %.40s watching", a->rc_watch_name);
+            } else {
+                (void)snprintf(watching, sizeof watching, "remote on \xc2\xb7 %d phones watching", a->rc_watch);
+            }
+            mark = watching;
+        }
         int room = mark && a->cols >= 60 ? (int)strlen(mark) + 3 : 0;
         tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conv_title[0] ? a->conv_title : a->conversation[0] ? a->conversation : "new conversation",
                          a->cols - room > 0 ? (size_t)(a->cols - room) : 1, line, sizeof line);
@@ -5215,6 +5226,26 @@ static void rc_status_load(app *a) {
     v = jget(a, out, "$.loginAgent");
     (void)snprintf(a->rc_agent, sizeof a->rc_agent, "%s", v ? v : "");
     free(v);
+    a->rc_watch = 0;
+    for (int i = 0; i < 16 && a->conversation[0]; i++) { /* phones following this conversation, on screen */
+        char path[48], *name, *sess;
+        size_t sn, cn = strlen(a->conversation);
+        (void)snprintf(path, sizeof path, "$.phones[%d].name", i);
+        if (!(name = jget(a, out, path))) {
+            break;
+        }
+        (void)snprintf(path, sizeof path, "$.phones[%d].session", i);
+        sess = jget(a, out, path);
+        (void)snprintf(path, sizeof path, "$.phones[%d].visible", i);
+        sn = sess ? strlen(sess) : 0;
+        if (sn > cn && sess[sn - cn - 1] == '/' && strcmp(sess + sn - cn, a->conversation) == 0 && jnum(a, out, path) == 1) {
+            if (!a->rc_watch++) {
+                (void)snprintf(a->rc_watch_name, sizeof a->rc_watch_name, "%s", name);
+            }
+        }
+        free(name);
+        free(sess);
+    }
     free(out);
 }
 

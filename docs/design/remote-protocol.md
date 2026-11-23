@@ -413,7 +413,7 @@ receiver does not know are ignored; a `type` it does not know is answered with
 |---|---|---|
 | `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","running","seq","title","preview","state"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}],"features":["images"]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}`. `title`, `preview` and `state` are optional (below) |
 | `event` | `session`, `seq`, `key`, `origin`, `payload` | a Pi event rebuilt from committed rows |
-| `sync` | `session`, `seq`, `key`, `payload` | a mark: the phone has everything through `seq`; `{"running":BOOL}` |
+| `sync` | `session`, `seq`, `key`, `payload` | a mark: the phone has everything through `seq`; `{"running":BOOL,"earlier":SEQ}`, `earlier` absent when the follow shows the first request |
 | `fetch` | `session`, `seq`, `payload` | the end of a `fetch`: `{"done":true}` |
 | `live` | `session`, `seq`, `payload` | the reply being streamed, as one value (below) |
 | `ack` | `key`, `session` for `+W`, `payload` | the command is committed: `{"state":"pending"}` |
@@ -462,6 +462,11 @@ mark it received.
   Every other `event` that comes from a person's message carries `origin` `local`; events with no
   sender of their own (the assistant's, tools') need none. The page shows the user's messages in
   one timeline marked "this phone", "another phone" or "the terminal".
+- **Earlier requests.** Each mark carries `earlier`, the `seq` a `sync` would start from to show
+  five more of the conversation's requests than this follow does (the seq before the first entry
+  of the oldest of them), and leaves it out when the follow already starts at the first request.
+  The phone scrolls back by sending `sync` from it, under a new key: everything after it comes
+  again, and the phone keeps showing what it had until that sync's first mark.
 - **A request's end.** `agent_end` has no entry of its own: it carries the `seq` of its request's
   last entry. A request stopped before anything after its prompt was committed ends at a `seq` a
   mark has already closed, so the phone applies an `agent_end` at its cursor, once; any other
@@ -565,11 +570,14 @@ abort, a day for a follow-up.
 
 | Commands | How | From landing |
 |---|---|---|
-| `get_state`, `get_messages`, `get_entries`, `get_tree`, `get_session_stats`, `get_last_assistant_text`, `get_fork_messages`, `get_commands`, `get_available_models`, `get_available_thinking_levels` | answered from the journal through the narrow open; no row | 1: the first two; 2: the rest |
+| `get_state`, `get_messages`, `get_entries`, `get_tree`, `get_session_stats`, `get_last_assistant_text`, `get_fork_messages`, `get_commands`, `get_available_models`, `get_available_thinking_levels` | answered from the journal through the narrow open; no row | 1: the first two; 2: `get_session_stats` and the two `get_available_` lists; later: the rest |
 | `steer`, `follow_up`, `abort` | the inbox | 1 |
 | `prompt` | keyed admission, or the inbox while a request runs; `images` as above | 1; with `images`, 4 |
 | `new_session` then `prompt` | `prompt` with `session` `+W`; the response names the conversation | 2 |
-| `clear_queue`, `set_model`, `cycle_model`, `set_thinking_level`, `cycle_thinking_level`, `set_steering_mode`, `set_follow_up_mode`, `set_session_name`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`, `compact`, `bash`, `abort_bash`, `fork`, `clone`, `rewind` | the inbox, each added there as grapevine adds commands | 2 and later |
+| `set_model`, `set_thinking_level` | held by `pic remote` for the conversation's next request, as `pic --mode rpc` holds its own; that request records it | 2 |
+| `set_session_name` | the conversation's name, written as `pic --mode rpc` writes it | 2 |
+| `compact` | `pic compact --now` in a process of its own; refused while a request runs | 2 |
+| `clear_queue`, `cycle_model`, `cycle_thinking_level`, `set_steering_mode`, `set_follow_up_mode`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`, `bash`, `abort_bash`, `fork`, `clone`, `rewind` | the inbox, each added there as grapevine adds commands | later |
 | `switch_session` | not carried: the envelope's `session` selects the conversation | |
 | `export_html`, `extension_ui_response`, `login`, `logout`, `get_auth_status` | not carried; answered `not_available` | |
 
@@ -1080,6 +1088,17 @@ matches these.
 - The link `/rc` shows names the conversation by its id alone, `/#s=ID&c=DEVICE` (no journal path,
   so its QR code stays small and the link reveals no path); the page opens the conversation of
   its list whose name ends `/ID`. A notification's link still carries the full name (section 5).
+- Marks carry `earlier`, and a phone scrolls back with `sync` from it rather than `fetch`, which is
+  still not carried (section 4).
+- `get_session_stats`, `get_available_models` and `get_available_thinking_levels` are answered,
+  for the model the conversation's next request runs on. `set_model` (one of the available models)
+  and `set_thinking_level` are not rows: `pic remote` holds the choice in memory, reports it in
+  `get_state`, and passes it to the next request it starts there, which records it; a restart
+  before then forgets it. `set_session_name` writes the name. `compact` runs `pic compact --now` in
+  a child and answers when it ends, the same answer to its key again; while a request runs it is
+  refused, where Pi's would abort the request (section 4).
+- The phone sends the questions (`get_` commands) with a key and repeats them while a session is
+  open, but keeps them in no outbox and never orders them behind its other commands.
 - A conversation in `sessions` carries `title`, `preview` and `state`, all optional (section 4);
   the page lists by them, newest first, with a search, and heads a conversation with its title.
 - Images (section 4): `features` in `sessions`; `images` in a phone's `prompt`; image parts in a
