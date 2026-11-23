@@ -648,6 +648,57 @@ static int host_passphrase(const pic_secret_ask *ask, unsigned char *buf, size_t
     return 0;
 }
 
+int pic_host_open(const char *target) {
+#ifdef __APPLE__
+    static const char *const at[] = {"/usr/bin/open"};
+#else
+    static const char *const at[] = {"/usr/bin/xdg-open", "/bin/xdg-open", "/usr/local/bin/xdg-open"};
+#endif
+    static const char *const schemes[] = {"https://", "http://", "file://", "mailto:"};
+    const char *opener = NULL;
+    int known = 0;
+    pid_t pid;
+    for (size_t i = 0; i < sizeof schemes / sizeof schemes[0]; i++) {
+        known |= strncmp(target, schemes[i], strlen(schemes[i])) == 0;
+    }
+    for (const char *c = target; known && *c; c++) {
+        known = (unsigned char)*c > 0x20 && *c != 0x7f;
+    }
+    if (!known) {
+        return -1;
+    }
+#ifdef PIC_FAULTS
+    opener = getenv("PIC_TEST_BROWSER");
+    if (opener && !*opener) {
+        opener = NULL;
+    }
+#endif
+    for (size_t i = 0; !opener && i < sizeof at / sizeof at[0]; i++) {
+        if (access(at[i], X_OK) == 0) {
+            opener = at[i];
+        }
+    }
+    if (!opener || (pid = fork()) < 0) {
+        return -1;
+    }
+    if (pid == 0) { /* a grandchild runs it, so no zombie is left */
+        int null = open("/dev/null", O_RDWR);
+        (void)setsid();
+        if (null >= 0) {
+            (void)dup2(null, STDIN_FILENO);
+            (void)dup2(null, STDOUT_FILENO);
+            (void)dup2(null, STDERR_FILENO);
+        }
+        if (fork() == 0) {
+            execl(opener, opener, target, (char *)NULL);
+        }
+        _exit(0);
+    }
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+    }
+    return 0;
+}
+
 static int host_secret_key(const pic_secret_ask *ask, unsigned char *buf, size_t cap, size_t *len, int *how, char *err,
                            size_t errcap) {
     *how = PIC_SECRET_KEY;

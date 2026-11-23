@@ -116,6 +116,12 @@ long pic_tty_answer(const char *prompt, char *buf, size_t cap);
  * Keychain", "your keyring", "~/.pic/master.key", "a passphrase"); NULL: the
  * place a key moved off a passphrase goes (the keychain, else the file). */
 const char *pic_host_where(const char *source);
+/* Host only: opens TARGET, an http, https, file or mailto address, in the
+ * program the system gives it (open on macOS, xdg-open elsewhere), by its
+ * absolute path and never through a shell, detached and with its output
+ * dropped. 0 when the opener was started; -1 when there is none or TARGET is
+ * refused. Dev builds run PIC_TEST_BROWSER instead when it is set. */
+int pic_host_open(const char *target);
 /* The err pic_tty_secret gives when there is no terminal to ask on. */
 #define PIC_NO_TERMINAL "no terminal to ask on"
 /* From now on this process never asks on the terminal (RPC mode, whose client owns the terminal
