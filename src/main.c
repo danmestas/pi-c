@@ -509,17 +509,17 @@ static int usage(void) {
     return 2;
 }
 
-static const char default_model[] = "anthropic/claude-opus-5-5";
+static const char default_model[] = "anthropic/claude-sonnet-5-5";
 
 /* Pi's defaultModelPerProvider (model-resolver.ts), in its order: with no
  * usable saved default, the first of these whose provider has a key that
  * worked, else one not known to fail, else any. Where Pi starts on a costly
- * coding model (OpenRouter, Moonshot) or its provider's dearest (DeepSeek),
+ * coding model (OpenRouter, Moonshot) or its provider's dearest (DeepSeek, Anthropic),
  * pic starts on an inexpensive general one (docs/manual/differences-from-pi.md). */
 static const char *const default_per_provider[][2] = {
     {"amazon-bedrock", "us.anthropic.claude-opus-5-5"},
     {"ant-ling", "Ring-2.6-1T"},
-    {"anthropic", "claude-opus-5-5"},
+    {"anthropic", "claude-sonnet-5-5"},
     {"openai", "gpt-6.2-sol"},
     {"azure", "gpt-6.2-sol"},
     {"openai-codex", "gpt-6.2-sol"},

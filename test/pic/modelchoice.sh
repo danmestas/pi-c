@@ -51,7 +51,7 @@ printf 'PASS: with only an OpenRouter key, ask starts on an inexpensive model an
 rc=0
 ANTHROPIC_API_KEY=pic-mc-bad OPENROUTER_API_KEY=pic-mc-or-new pic -p 'second' < /dev/null > "$T/b.out" 2> "$T/b.err" || rc=$?
 [ "$rc" != 0 ] || fail "refused: exit 0"
-grep -qF 'pic: model anthropic/claude-opus-5-5 (ANTHROPIC_API_KEY is set;' "$T/b.err" || fail "-p notice: $(cat "$T/b.err")"
+grep -qF 'pic: model anthropic/claude-sonnet-5-5 (ANTHROPIC_API_KEY is set;' "$T/b.err" || fail "-p notice: $(cat "$T/b.err")"
 [ ! -s "$T/b.out" ] || fail "-p: the notice reached stdout"
 
 # Anthropic's key is now known to be refused: the OpenRouter key, whose last reply came back, wins, and the notice says why.
@@ -70,7 +70,7 @@ printf 'PASS: pic models marks each provider key as ok, refused or none\n'
 # pic sessions: the model each conversation last used, and a failed one marked.
 pic sessions > "$T/s.out"
 grep -q 'openrouter/deepseek/deepseek-v4.1-flash .*third' "$T/s.out" || fail "sessions: model: $(cat "$T/s.out")"
-grep -q 'anthropic/claude-opus-5-5 .*second.*(last request failed)' "$T/s.out" || fail "sessions: failed: $(cat "$T/s.out")"
+grep -q 'anthropic/claude-sonnet-5-5 .*second.*(last request failed)' "$T/s.out" || fail "sessions: failed: $(cat "$T/s.out")"
 [ "$(grep -c 'failed' "$T/s.out")" = 1 ] || fail "sessions: only the refused one failed: $(cat "$T/s.out")"
 printf 'PASS: pic sessions shows each conversation model and marks a failed one\n'
 

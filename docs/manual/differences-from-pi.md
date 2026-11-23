@@ -47,9 +47,9 @@ here.
 - With no saved default, Pi takes the first provider in its list that has a key; pic prefers one
   whose key worked last time and passes over one that was refused, is out of credit or is
   rate-limited ([models](models.md#choosing-a-model)). Pi starts OpenRouter on
-  `moonshotai/kimi-k2.7-code`, Moonshot on `kimi-k2.7-code` and DeepSeek on `deepseek-v4-pro`; pic
-  starts them on the inexpensive general `deepseek/deepseek-v4.1-flash`, `kimi-k2.6` and
-  `deepseek-flash`.
+  `moonshotai/kimi-k2.7-code`, Moonshot on `kimi-k2.7-code`, DeepSeek on `deepseek-v4-pro` and
+  Anthropic on `claude-opus-5-5`; pic starts them on `deepseek/deepseek-v4.1-flash`, `kimi-k2.6`,
+  `deepseek-flash` and `claude-sonnet-5-5`, which cost less.
 - pic says which model it started on and why: on the terminal interface's first screen, and on
   stderr for `ask` and `-p` (Pi prints nothing). `--mode json` and `--json` print nothing extra.
 - The model picker shows prices, marks keys, lists models with no key once you type, and ranks
