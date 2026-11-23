@@ -40,7 +40,15 @@
  *       After a gap it drops what came since its last mark and syncs from it in a new session.
  *       FAKE_PHONE_PING_MS: a ping that often, as the page does, so a lost record shows as a gap.
  *       FAKE_PHONE_IGNORE_BYE: a bye is printed and nothing else is done (a phone that ignores it).
- *       A session not answered in 3 s is tried again, as is one that got a reset. */
+ *       A session not answered in 3 s is tried again, as is one that got a reset.
+ *   fake_phone DIR pushkeys ENDPOINT [NOTIFY]
+ *       makes a push subscription for ENDPOINT, as the page's pushManager would (a P-256 key pair
+ *       and an auth secret, kept in DIR/push), and prints the push message that sends it up, with
+ *       NOTIFY when given.
+ *   fake_phone DIR pushread FILE
+ *       decrypts the push in FILE (a request the test push service saved: headers, then the
+ *       body) with DIR/push's keys, as the phone's browser does (RFC 8291), and prints the
+ *       plaintext; exit 1 when it does not open. */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -52,6 +60,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "bearssl.h"
 #include "http.h"
 #include "net.h"
 #include "noise.h"
@@ -894,6 +903,128 @@ static int run(const char *dir) {
     return 0;
 }
 
+/* ---- Web Push, as the phone's browser does it ----------------------------------------------- */
+
+static int pushkeys(const char *dir, const char *endpoint, const char *notify) {
+    pic_noise_keypair kp;
+    unsigned char auth[16];
+    char path[1100], priv[64], pub[100], au[32];
+    FILE *f;
+    if (pic_noise_keypair_make(&kp, NULL) != 0 || pic_platform_get()->entropy(auth, 16) != 0) {
+        die("entropy");
+    }
+    pic_b64u_enc(kp.priv, 32, priv);
+    pic_b64u_enc(kp.pub, 65, pub);
+    pic_b64u_enc(auth, 16, au);
+    (void)snprintf(path, sizeof path, "%s/push", dir);
+    if (!(f = fopen(path, "w"))) {
+        die("cannot write the push keys");
+    }
+    fprintf(f, "%s\n%s\n%s\n", priv, pub, au);
+    fclose(f);
+    printf("{\"type\":\"push\",\"payload\":{\"subscription\":{\"endpoint\":\"%s\",\"keys\":{\"p256dh\":\"%s\",\"auth\":\"%s\"}}", endpoint,
+           pub, au);
+    if (notify) {
+        printf(",\"notify\":\"%s\"", notify);
+    }
+    printf("}}\n");
+    return 0;
+}
+
+static void push_hmac(unsigned char out[32], const unsigned char *k, size_t kn, const void *a, size_t an) {
+    br_hmac_key_context kc;
+    br_hmac_context c;
+    br_hmac_key_init(&kc, &br_sha256_vtable, k, kn);
+    br_hmac_init(&c, &kc, 0);
+    br_hmac_update(&c, a, an);
+    br_hmac_out(&c, out);
+}
+
+static int pushread(const char *dir, const char *file) {
+    unsigned char priv[32], pub[65], auth[16], as_pub[65], shared[65], key[32], ikm[32], prk[32], cek[32], nonce[32];
+    unsigned char info[160], *body, *pt;
+    char path[1100], lines[3][128];
+    static char req[65536];
+    size_t n, o = 0, ctn;
+    char *cl, *start;
+    br_aes_ct_ctr_keys ac;
+    br_gcm_context g;
+    FILE *f;
+    (void)snprintf(path, sizeof path, "%s/push", dir);
+    if (!(f = fopen(path, "r"))) {
+        die("no push keys");
+    }
+    for (int i = 0; i < 3; i++) {
+        if (!fgets(lines[i], sizeof lines[i], f)) {
+            die("push keys");
+        }
+        lines[i][strcspn(lines[i], "\n")] = '\0';
+    }
+    fclose(f);
+    if (pic_b64u_dec(lines[0], strlen(lines[0]), priv, 32) != 32 || pic_b64u_dec(lines[1], strlen(lines[1]), pub, 65) != 65 ||
+        pic_b64u_dec(lines[2], strlen(lines[2]), auth, 16) != 16) {
+        die("push keys");
+    }
+    if (!(f = fopen(file, "rb"))) {
+        die("no request");
+    }
+    n = fread(req, 1, sizeof req - 1, f);
+    fclose(f);
+    req[n] = '\0';
+    start = strstr(req, "\r\n\r\n");
+    cl = strstr(req, "Content-Length: ");
+    if (!start || !cl) {
+        return 1;
+    }
+    body = (unsigned char *)start + 4;
+    n = (size_t)atol(cl + 16);
+    if (n < 86 + 17 || body + n > (unsigned char *)req + sizeof req || memcmp(body + 16, "\x00\x00\x10\x00\x41", 5) != 0) {
+        return 1;
+    }
+    memcpy(as_pub, body + 21, 65);
+    memcpy(shared, as_pub, 65);
+    if (!br_ec_p256_m31.mul(shared, 65, priv, 32, BR_EC_secp256r1)) {
+        return 1;
+    }
+    { /* HMAC(auth, ecdh_secret), then the IKM */
+        br_hmac_key_context kc;
+        br_hmac_context c;
+        br_hmac_key_init(&kc, &br_sha256_vtable, auth, 16);
+        br_hmac_init(&c, &kc, 0);
+        br_hmac_update(&c, shared + 1, 32);
+        br_hmac_out(&c, key);
+    }
+    memcpy(info, "WebPush: info", 14);
+    o = 14;
+    memcpy(info + o, pub, 65);
+    o += 65;
+    memcpy(info + o, as_pub, 65);
+    o += 65;
+    info[o++] = 1;
+    push_hmac(ikm, key, 32, info, o);
+    push_hmac(prk, body, 16, ikm, 32);
+    push_hmac(cek, prk, 32, "Content-Encoding: aes128gcm\0\1", 29);
+    push_hmac(nonce, prk, 32, "Content-Encoding: nonce\0\1", 25);
+    ctn = n - 86 - 16;
+    if (!(pt = malloc(ctn + 1))) {
+        die("memory");
+    }
+    memcpy(pt, body + 86, ctn);
+    br_aes_ct_ctr_init(&ac, cek, 16);
+    br_gcm_init(&g, &ac.vtable, br_ghash_ctmul32);
+    br_gcm_reset(&g, nonce, 12);
+    br_gcm_flip(&g);
+    br_gcm_run(&g, 0, pt, ctn);
+    if (!br_gcm_check_tag(&g, body + 86 + ctn) || ctn == 0 || pt[ctn - 1] != 0x02) {
+        free(pt);
+        return 1;
+    }
+    fwrite(pt, 1, ctn - 1, stdout);
+    putchar('\n');
+    free(pt);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -904,6 +1035,12 @@ int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[2], "run") == 0) {
         return run(argv[1]);
     }
-    fputs("usage: fake_phone DIR pair URL NAME [wrong-psk | late MS | resend | rival | rival-badchan] | fake_phone DIR run < SCRIPT\n", stderr);
+    if (argc >= 4 && strcmp(argv[2], "pushkeys") == 0) {
+        return pushkeys(argv[1], argv[3], argc > 4 ? argv[4] : NULL);
+    }
+    if (argc == 4 && strcmp(argv[2], "pushread") == 0) {
+        return pushread(argv[1], argv[3]);
+    }
+    fputs("usage: fake_phone DIR pair URL NAME [wrong-psk | late MS | resend | rival | rival-badchan] | fake_phone DIR run < SCRIPT | fake_phone DIR pushkeys ENDPOINT [NOTIFY] | fake_phone DIR pushread FILE\n", stderr);
     return 2;
 }

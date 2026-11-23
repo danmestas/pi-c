@@ -44,5 +44,7 @@ XDG_SESSION_TYPE clipboard tool choice, set by the desktop session
 text not an event: the content block type inside a message
 PIC_TEST_RC_IDLE test seam: pic remote's dead-stream timeout in seconds, for the soak test (dev builds only)
 PIC_TEST_RC_REKEY_MS test seam: how old a remote session is before bye asks it to start again, and the grace after (dev builds only)
+PIC_TEST_RC_PUSH_HTTP test seam: pic remote takes a push subscription at http://127.0.0.1, the tests' push service (dev builds only)
+PIC_TEST_RC_PUSH_GAP_MS test seam: the least time between two notifications for one conversation (dev builds only)
 --new-session internal: pic remote's pic submit for a new conversation with the id it chose
 --detached internal: /rc starts pic remote with the key on an inherited pipe

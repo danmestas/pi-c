@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-23
 
+- A phone paired through the relay shows the reply as it streams, and can get a notification on its lock screen when a request ends: the conversation's name and the reply's first line. Each phone chooses all requests or only its own, `remote.notify` (all, remote, off) limits it on the computer, and nothing is sent while the page is open on the phone.
 - Requests work again on macOS 26: every provider failed with "the name lookup … gave no answer", because the lookup ran in a forked child that macOS now aborts; it runs in a thread instead.
 - Nothing user-facing yet: pic can now encrypt and send a Web Push notification to a phone (VAPID and RFC 8291), for `pic remote` to use.
 - Rewind now tidies up after itself: when it deletes a file a write created, it also removes the folders that write made if they are empty (never one that was there before, or one that holds anything else), and `pic prune` drops the saved file contents that no rewind or undo can reach any more.
