@@ -306,6 +306,9 @@ grep -qF '"running":false' "$T/ph1.run" || fail "follow: no idle mark: $(cat "$T
 grep -qF '"origin":"local","payload":{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"first question"' "$T/ph1.run" ||
     fail "follow: the terminal's message has no origin local: $(grep -F 'first question' "$T/ph1.run")"
 grep -qF '"sessionId":"'"$SID"'"' "$T/ph1.run" || fail "follow: get_state: $(grep get_state "$T/ph1.run")"
+grep -qF '"session":"'"$SESS"'",' "$T/ph1.run" && grep -F '"session":"'"$SESS"'",' "$T/ph1.run" |
+    grep -qF '"title":"first question","preview":"Hello, \"world\"","state":"idle"' ||
+    fail "list: title, preview, state: $(grep -F '"type":"sessions"' "$T/ph1.run")"
 printf 'PASS: a phone lists conversations, follows one from the journal (its sync'"'"'s key on each event and mark, the terminal'"'"'s message local), and asks for its state\n'
 
 # A phone connected all along is seen now, not when its session began.

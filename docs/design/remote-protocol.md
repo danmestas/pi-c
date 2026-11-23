@@ -411,7 +411,7 @@ receiver does not know are ignored; a `type` it does not know is answered with
 
 | `type` | Members | Meaning |
 |---|---|---|
-| `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","running","seq"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}],"features":["images"]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}` |
+| `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","running","seq","title","preview","state"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}],"features":["images"]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}`. `title`, `preview` and `state` are optional (below) |
 | `event` | `session`, `seq`, `key`, `origin`, `payload` | a Pi event rebuilt from committed rows |
 | `sync` | `session`, `seq`, `key`, `payload` | a mark: the phone has everything through `seq`; `{"running":BOOL}` |
 | `fetch` | `session`, `seq`, `payload` | the end of a `fetch`: `{"done":true}` |
@@ -421,6 +421,20 @@ receiver does not know are ignored; a `type` it does not know is answered with
 | `error` | `key` if it answers a command, `payload` | `{"code","message"}` |
 | `image` | `session`, `seq`, `payload` | `{"index","mimeType","data"}`, or `{"index","error"}`: `no_image`, `removed` (pruned), `too_large` |
 | `pong`, `paired`, `unpaired`, `bye` | | |
+
+A conversation in `sessions` carries what tells it apart, the same as the terminal's `/resume` and
+`pic sessions` show:
+
+- `title`: its name, else the first line of its first prompt (of the conversation it was forked
+  from, when it has none of its own), at most 60 characters; absent when there is neither.
+- `preview`: the first line of its last message along its path, a reply's text else a prompt, at
+  most 120 characters; absent when it has none. Lines are cut as a notification's `B` is.
+- `state`: `running` while a request is admitted; `attention` when its last request failed (not
+  stopped by the person) or reached the request cap; else `idle`. `running` stays, and wins: a
+  mark's `running` is newer than the list.
+
+A page shows `title`, else `name`, else "Untitled", so an older pic is still understood; an older
+page ignores the three.
 
 ### Following and catching up
 
@@ -1066,6 +1080,8 @@ matches these.
 - The link `/rc` shows names the conversation by its id alone, `/#s=ID&c=DEVICE` (no journal path,
   so its QR code stays small and the link reveals no path); the page opens the conversation of
   its list whose name ends `/ID`. A notification's link still carries the full name (section 5).
+- A conversation in `sessions` carries `title`, `preview` and `state`, all optional (section 4);
+  the page lists by them, newest first, with a search, and heads a conversation with its title.
 - Images (section 4): `features` in `sessions`; `images` in a phone's `prompt`; image parts in a
   person's message without their bytes; up and down `image`. Readers acknowledge as they read, and
   a `POST` with no records only acknowledges (sections 3 and 6).

@@ -205,7 +205,9 @@ same way.
 ### What a phone can do
 
 - See the conversations of every workspace pic knows (the 50 most recent) and follow one: the same
-  events `pic attach` shows.
+  events `pic attach` shows. Each shows its [title](sessions.md), workspace, last activity and
+  the first line of its last message, marked Running, or Needs attention when its last request
+  failed; the list is newest first, narrowed by workspace, and searched by what you type.
 - Start a new conversation in any workspace pic knows, or go back to any earlier one.
 - Send a prompt. When the conversation is idle this starts a request, in a process of its own, so
   it keeps running if `pic remote` stops. Steer a running request, queue a follow-up, and stop it

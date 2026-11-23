@@ -172,8 +172,8 @@ See [remote control](../manual/remote-control.md) for the relay.
 ### Sessions and export
 
 - `pic sessions [--json]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.
-  `pic sessions` shows each conversation's id, name, time, requests, the model its last request
-  used, its first message, and `(last request failed)` when it did (`pic log ID` says why).
+  `pic sessions` shows each conversation's id, time, requests, the model its last request used, its
+  title, and `(last request failed)` when it did (`pic log ID` says why). `--json` adds `title`.
 - `pic tree --json [ID]`: the requests of ID's conversation tree, branches included.
 - `pic rewind [ID] --list`, `pic rewind [ID] --to ENTRY [--files | --conversation]
   [--force-partial] [--json]`, `pic rewind [ID] --undo`: back to before a message, restoring the
