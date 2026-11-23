@@ -16,7 +16,8 @@
  *       The pairing is kept in DIR/pairing.
  *   fake_phone DIR run < SCRIPT
  *       opens a session with the paired computer and runs SCRIPT, one command a line:
- *         send JSON          an envelope message (in it, $CURSOR is the last mark's seq)
+ *         send JSON          an envelope message (in it, $CURSOR is the last mark's seq, and $CODE
+ *                            the six digits of the last pair_request)
  *         cmd KEY JSON       a command, sent again every 2 s and on each new session until it
  *                            has an ack or a response for KEY
  *         cmdfile KEY FILE   cmd with the JSON in FILE (one too long for a line)
@@ -571,9 +572,17 @@ static void resume(void) {
     }
 }
 
+static char pair_code[8]; /* the six digits of the last pair_request, for $CODE */
+
 static void got_message(const char *json) {
     printf("<- %s\n", json);
     (void)fflush(stdout);
+    if (strncmp(json, "{\"type\":\"pair_request\"", 22) == 0) {
+        const char *c = strstr(json, "\"code\":\"");
+        if (c) {
+            (void)snprintf(pair_code, sizeof pair_code, "%.6s", c + 8);
+        }
+    }
     for (int i = 0; i < npend; i++) {
         char k[100];
         (void)snprintf(k, sizeof k, "\"key\":\"%s\"", pend[i].key);
@@ -712,11 +721,13 @@ static void pump(int ms) {
 
 static char *subst(const char *line) {
     static char out[65536];
-    const char *at = strstr(line, "$CURSOR");
-    if (!at) {
-        (void)snprintf(out, sizeof out, "%s", line);
-    } else {
+    const char *at = strstr(line, "$CURSOR"), *code = strstr(line, "$CODE");
+    if (at) {
         (void)snprintf(out, sizeof out, "%.*s%lld%s", (int)(at - line), line, cursor, at + 7);
+    } else if (code) {
+        (void)snprintf(out, sizeof out, "%.*s%s%s", (int)(code - line), line, pair_code, code + 5);
+    } else {
+        (void)snprintf(out, sizeof out, "%s", line);
     }
     return out;
 }

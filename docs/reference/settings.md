@@ -48,4 +48,5 @@ Settings live in `~/.pic/pic.sqlite`. Read and change them with `pic settings [K
 | `piSessionFiles` | 1, 0 | 0 | also write `~/.pic/sessions` files when exporting Pi session lines |
 | `remote.relay` | URL | https://remote.zeitforge.app | the relay `pic remote` and pairing use |
 | `remote.invite` | string | unset | the invitation the relay needs to make this computer's mailbox; `pic settings remote.invite INVITE` |
+| `remote.phonePairing` | on, off | on | whether a paired phone may add a device (Add a device, approved on that phone); off: pairing at the computer only |
 | `remote.notify` | all, remote, off | all | which finished requests notify paired phones: every one, only those a phone started or steered, or none |
