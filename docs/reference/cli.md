@@ -84,6 +84,8 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--format` | json, text | `attach` | Pi's JSON events (the default), or short lines for a person |
 | `-i` | | `attach` | each line of stdin is a steer while a request runs, else starts one (as `ask --session`); `/abort` aborts |
 | `--no-follow` | | `attach` | print what is committed, then exit |
+| `--link` | | `rc` | print the phone page's address for the conversation alone |
+| `--ssh` | | `rc` | print the ssh command and its checks instead of the phone's address |
 | `--help`, `-h` | | | print the usage text below |
 | `--version`, `-v` | | | print the version: the date of the newest change, `pic 2026-11-23` |
 
@@ -135,9 +137,12 @@ both work beside the pic that runs it, the terminal included.
   ask --session` child, which takes the lease) when none does; `/abort` aborts. `--from end`: only
   what is committed from now on.
 
-- `pic remote-control [--session ID]` (or `pic rc`): what `/remote-control` shows, on stdout: the
-  `ssh://` address and its QR code (white on black on a terminal, dark on the page when piped), what
-  to run once logged in, the whole ssh command, and whether Remote Login and Tailscale are on.
+- `pic remote-control [--session ID] [--ssh | --link]` (or `pic rc`): what `/remote-control` shows,
+  on stdout: the phone page's address for the conversation (default: the latest) and its QR code
+  (white on black on a terminal, dark on the page when piped), and whether `pic remote` runs; or
+  that no phone is paired. `--link`: the address alone (exit 1 with no phone paired). `--ssh`: the
+  `ssh://` address, what to run once logged in, the whole ssh command, and whether Remote Login and
+  Tailscale are on, as text.
 
 - `pic remote`: serve every paired phone through the relay, in the foreground, until Ctrl-C. Opens
   the credential store at every start: with no prompt when its key is in the Keychain or the key

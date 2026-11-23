@@ -169,7 +169,7 @@ send \e[B\e[B\e[B\e[B\e[B\e[B\e[B
 wait 100
 send \r
 expect Tool execution             sequential
-send \e[B
+send \e[B\e[B
 wait 100
 send \r
 expect Auto-compact               false
@@ -615,9 +615,9 @@ while [ ! -s "$T/port3" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server 3";
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"q","contextWindow":200000},{"id":"r","contextWindow":200000}]}}}' \
     "$(cat "$T/port3")" > "$T/models3.json"
 export PIC_MODELS_FILE="$T/models3.json" PIC_NO_NATIVE_CLIPBOARD=1
-# A terminal that is known to draw no hyperlinks, whatever the developer's own is.
-unset TMUX STY KITTY_WINDOW_ID WEZTERM_PANE ITERM_SESSION_ID WT_SESSION ALACRITTY_WINDOW_ID GHOSTTY_RESOURCES_DIR WARP_SESSION_ID TERM_PROGRAM
-export TERM=xterm-256color
+# A terminal that is known to draw no hyperlinks (Apple's Terminal), whatever the developer's own is.
+unset TMUX STY TERM_PROGRAM_VERSION
+export TERM=xterm-256color TERM_PROGRAM=Apple_Terminal
 drive3() { # NAME [pic args]: the third journal and workspace
     name=$1
     shift
@@ -780,8 +780,8 @@ expect Some italic and bold with a
 wait 200
 send \x04\x04
 EOF2
-unset TERM_PROGRAM
-grep -aq "$(printf '\033')\]8;;https://example.com/page" "$T/links.tx" || fail "links: no OSC 8 hyperlink"
+export TERM_PROGRAM=Apple_Terminal
+grep -aqE "$(printf '\033')\]8;id=pic[0-9a-f]+;https://example.com/page" "$T/links.tx" || fail "links: no OSC 8 hyperlink"
 printf 'PASS: links are OSC 8 hyperlinks where the terminal draws them\n'
 
 # Pi parity, round 3: steering over the child's command pipe, live tool output,
@@ -2048,18 +2048,19 @@ EOF2
 p12 check > /dev/null || fail "rewind: integrity"
 printf 'PASS: /rewind and Esc Esc pick a message and restore conversation and files; refusals ask first\n'
 
-# /remote-control (and /rc): the phone's ssh address, its QR code, the command, the checks with
-# their fixes; c copies the command (OSC 52 here), Esc closes. The host lookups are faked.
+# /remote-control ssh (and /rc ssh): the phone's ssh address, the command, the checks with their
+# fixes, as text; c copies the command (OSC 52 here), Esc closes. The host lookups are faked. /rc
+# itself, the relay's, is test/tui/rc.sh.
 if [ "$FAULTS" = yes ]; then
     export PIC_TEST_RC="-|testmac.local|0"
-    drive40() { # NAME [pic args]: 100 by 40, room for the QR code
+    drive40() { # NAME [pic args]: 100 by 40
         "$DRIVE" "$T/$1.tx" 100 40 "$PIC" --db "$T/j8" --workspace "$T/ws8" --model fake/m ||
             fail "$1: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$1.tx" | grep -v '^\s*$' | tail -8)"
     }
     drive40 remote <<'EOF2'
 expect pic fake/m
-send /rc\r
-expect Remote control
+send /rc ssh\r
+expect Remote control over ssh
 expect @testmac.local
 expect then run: cd
 expect attach -i -c --format text
@@ -2069,36 +2070,18 @@ send c
 expect Copied the command
 send \x1b
 wait 300
-send /remote-control\r
+send /remote-control ssh\r
 expect then run:
 send \x1b
 wait 300
+send /rc sh\r
+expect /rc takes nothing, or ssh
 send /hotkeys\r
 expect Other:
 send \x04\x04
 EOF2
     unset PIC_TEST_RC
-    grep -q '▀' "$T/remote.tx" || fail "remote: no QR code drawn"
+    ! grep -q '▀' "$T/remote.tx" || fail "remote: a QR code drawn for ssh"
     grep -aq "$(printf '\033]52;c;')" "$T/remote.tx" || fail "remote: c copied nothing"
-    printf 'PASS: /remote-control and /rc show the ssh address, a QR code, the command and the checks; c copies, Esc closes\n'
-    # A short window: the QR code is left out, not cut; the rest is all there.
-    export PIC_TEST_RC="-|testmac.local|0"
-    "$DRIVE" "$T/remote24.tx" 100 24 "$PIC" --db "$T/j8" --workspace "$T/ws8" --model fake/m <<'EOF2' ||
-expect pic fake/m
-send /rc\r
-expect Make the window taller to show the QR code
-expect then run: cd
-expect Remote Login is off
-expect install Tailscale
-send c
-expect Copied the command
-send \x1b
-wait 300
-send \x04\x04
-EOF2
-        fail "remote24: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/remote24.tx" | grep -v '^\s*$' | tail -8)"
-    unset PIC_TEST_RC
-    ! grep -q '▀' "$T/remote24.tx" || fail "remote24: a QR code drawn in 24 rows"
-    grep -q 'Remote control' "$T/remote24.tx" || fail "remote24: the title was cut off"
-    printf 'PASS: /rc in a short window leaves out the QR code and keeps the rest\n'
+    printf 'PASS: /remote-control ssh and /rc ssh show the ssh address, the command and the checks; c copies, Esc closes\n'
 fi

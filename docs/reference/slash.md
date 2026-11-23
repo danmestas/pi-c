@@ -22,7 +22,7 @@ Typed in the terminal interface's editor. `/` opens the command menu: Tab comple
 | `/export` | [FILE.html or DIR] | write this conversation as a web page (or Pi session files into DIR) |
 | `/import` | FILE | import a Pi session file as a conversation |
 | `/share` | | share this conversation as a secret gist |
-| `/remote-control` | | how to watch and steer this conversation from a phone: the ssh command, a QR code, checks, and the phones paired through the relay; `c` copies the ssh command, `p` pairs a phone, `s` turns remote control on or off, `1`-`8` then `y` unpairs one, `R` then `y` resets remote control; with a phone paired, it turns remote control on |
+| `/remote-control` | `[ssh]` | with a phone paired, turns remote control on and shows this conversation's link and its QR code for the phone, and the paired phones; with none, pairs one; `c` copies the link, `s` turns remote control off or on, `p` pairs a phone, `1`-`8` then `y` unpairs one, `R` then `y` resets remote control; `ssh`: the ssh command and its checks instead |
 | `/rc` | | the same as `/remote-control` |
 | `/reload` | | reload project instructions, skills, prompt templates, the model catalog, keybindings and themes |
 | `/trust` | [yes or no] | save the workspace trust decision |

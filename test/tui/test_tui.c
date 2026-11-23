@@ -1653,7 +1653,7 @@ static void test_markdown(void)
     md_has("italic is SGR 3", "*i*", 40, 0, "\x1b[3m" "i");
     md_has_tok("inline code is the mdCode colour", "`c`", 40, TUI_T_MD_CODE, "c");
     md_has_tok("a link is the mdLink colour, underlined", "[t](http://u)", 40, TUI_T_MD_LINK, "\x1b[4m");
-    md_has("a link becomes an OSC 8 hyperlink", "[docs](https://x.dev/a)", 60, 1, "\x1b]8;;https://x.dev/a\x1b\\");
+    md_has("a link becomes an OSC 8 hyperlink", "[docs](https://x.dev/a)", 60, 1, ";https://x.dev/a\x1b\\");
     {
         char *with = md_plain("[docs](https://x.dev/a)", 60, 1);
         check_str("OSC 8: the url is not printed", with, "docs");
@@ -1664,7 +1664,7 @@ static void test_markdown(void)
         tui_lines l = {0};
         tui_markdown("[aaa bbb ccc](https://x.dev/a)", 30, 8, &o, &l);
         check_int("a hyperlink wrapped over two lines", (long)l.n, 2);
-        if (!strstr(l.lines[0], "\x1b]8;;\x1b\\") || strncmp(l.lines[1], "\x1b[", 2) != 0 || !strstr(l.lines[1], "\x1b]8;;https://x.dev/a"))
+        if (!strstr(l.lines[0], "\x1b]8;;\x1b\\") || strncmp(l.lines[1], "\x1b[", 2) != 0 || !strstr(l.lines[1], ";https://x.dev/a\x1b\\"))
             fail("hyperlink across a wrap", "line 0 closes it and line 1 reopens it");
         tui_lines_clear(&l);
     }
@@ -1730,6 +1730,267 @@ static void test_markdown(void)
         tui_lines_clear(&l);
     }
     pass("markdown: user messages on a background");
+}
+
+/* ---- hyperlinks -------------------------------------------------------- */
+
+/* The opening OSC 8 sequence's parameters (between "ESC ] 8 ;" and the next
+ * ";") of the first link in s, or "" when s opens none; static. */
+static const char *link_params(const char *s)
+{
+    static char p[256];
+    const char *o = strstr(s, "\x1b]8;"), *e;
+    p[0] = '\0';
+    while (o && o[4] == ';' && o[5] == '\x1b') /* a closing sequence */
+        o = strstr(o + 4, "\x1b]8;");
+    if (!o || !(e = strchr(o + 4, ';')) || (size_t)(e - o - 4) >= sizeof p)
+        return p;
+    memcpy(p, o + 4, (size_t)(e - o - 4));
+    p[e - o - 4] = '\0';
+    return p;
+}
+
+static void links_env(const char *term, const char *program, const char *version, const char *tmux)
+{
+    term ? setenv("TERM", term, 1) : unsetenv("TERM");
+    program ? setenv("TERM_PROGRAM", program, 1) : unsetenv("TERM_PROGRAM");
+    version ? setenv("TERM_PROGRAM_VERSION", version, 1) : unsetenv("TERM_PROGRAM_VERSION");
+    tmux ? setenv("TMUX", tmux, 1) : unsetenv("TMUX");
+    unsetenv("STY");
+}
+
+static void test_links(void)
+{
+    char dir[] = "/tmp/pic-links.XXXXXX", path[512], want[600], *u, *s;
+    size_t n;
+    if (!mkdtemp(dir))
+        fail("links", "mkdtemp");
+    (void)snprintf(path, sizeof path, "%s/src", dir);
+    (void)mkdir(path, 0755);
+    (void)snprintf(path, sizeof path, "%s/src/foo.c", dir);
+    {
+        FILE *f = fopen(path, "w");
+        if (f)
+            fclose(f);
+    }
+    (void)snprintf(path, sizeof path, "%s/a b.md", dir);
+    {
+        FILE *f = fopen(path, "w");
+        if (f)
+            fclose(f);
+    }
+    tui_links_set(1, dir);
+
+    /* targets */
+    u = tui_link_url("https://x.dev/a?b=1#c", 21);
+    check_str("an https target stays as it is", u ? u : "(null)", "https://x.dev/a?b=1#c");
+    free(u);
+    u = tui_link_url("mailto:me@x.dev", 15);
+    check_str("a mailto target stays as it is", u ? u : "(null)", "mailto:me@x.dev");
+    free(u);
+    u = tui_link_url("docs/design/flak.md", 19);
+    (void)snprintf(want, sizeof want, "file://%s/docs/design/flak.md", dir);
+    check_str("a relative path resolves against the workspace", u ? u : "(null)", want);
+    free(u);
+    u = tui_link_url("./src/../src/foo.c:42:7", 23);
+    (void)snprintf(want, sizeof want, "file://%s/src/foo.c", dir);
+    check_str("dot segments fold and :LINE:COL is left out", u ? u : "(null)", want);
+    free(u);
+    u = tui_link_url("/etc/a b%.txt#L3", 16);
+    check_str("an absolute path is percent-encoded, its fragment dropped", u ? u : "(null)", "file:///etc/a%20b%25.txt");
+    free(u);
+    u = tui_link_url("t.txt:10-20", 11);
+    (void)snprintf(want, sizeof want, "file://%s/t.txt", dir);
+    check_str("a line range is left out", u ? u : "(null)", want);
+    free(u);
+    u = tui_link_url("#section", 8);
+    check_str("an anchor alone is no link", u ? u : "(null)", "(null)");
+    free(u);
+    pass("links: targets are URLs a terminal opens (file:// for paths)");
+
+    /* markdown links */
+    {
+        tui_md_opts o = {NULL, 1, 0};
+        tui_lines l = {0};
+        tui_markdown("[design doc](docs/design/flak.md)", 33, 60, &o, &l);
+        (void)snprintf(want, sizeof want, ";file://%s/docs/design/flak.md\x1b\\", dir);
+        if (l.n != 1 || !strstr(l.lines[0], want) || strncmp(link_params(l.lines[0]), "id=", 3) != 0)
+            fail("a relative markdown link", "one line opening an OSC 8 link with an id to %s", want + 1);
+        tui_lines_clear(&l);
+    }
+    {
+        char *p = md_plain("[design doc](docs/design/flak.md)", 60, 1);
+        check_str("a markdown link shows only its text", p, "design doc");
+        free(p);
+    }
+
+    {
+        tui_md_opts o = {NULL, 1, 0};
+        tui_lines l = {0};
+        const char *p;
+        size_t opens = 0;
+        tui_markdown("see https://x.dev/a", 19, 60, &o, &l);
+        for (p = l.n ? l.lines[0] : ""; (p = strstr(p, "\x1b]8;id=")); p++)
+            opens++;
+        check_int("a bare url in a reply opens one link, not one inside another", (long)opens, 1);
+        tui_lines_clear(&l);
+    }
+
+    /* bare URLs and paths */
+    s = tui_linkify("see https://x.dev/a. and (src/foo.c:12) or nope/missing.c", 57, &n);
+    if (!s)
+        fail("linkify", "found nothing");
+    else {
+        char *plain = tui_line_plain(s, 0, (size_t)-1);
+        check_str("linkify keeps the visible text", plain ? plain : "", "see https://x.dev/a. and (src/foo.c:12) or nope/missing.c");
+        free(plain);
+        if (!strstr(s, ";https://x.dev/a\x1b\\https://x.dev/a\x1b]8;;\x1b\\."))
+            fail("a bare url", "is linked without its trailing period: %s", s);
+        (void)snprintf(want, sizeof want, ";file://%s/src/foo.c\x1b\\src/foo.c:12\x1b]8;;\x1b\\)", dir);
+        if (!strstr(s, want))
+            fail("a bare path that exists", "is linked with its :LINE, without the parenthesis");
+        if (strstr(s, "missing"))
+            if (strstr(s, "nope/missing.c\x1b]8;;"))
+                fail("a path that does not exist", "is not linked");
+        check_int("linkify's length", (long)n, (long)strlen(s));
+        free(s);
+    }
+    s = tui_linkify("\x1b]8;;https://a.b\x1b\\https://a.b/c\x1b]8;;\x1b\\", 33, &n);
+    check_str("text inside a link is left alone", s ? "changed" : "(null)", "(null)");
+    free(s);
+    s = tui_linkify("plain words only", 16, &n);
+    check_str("no link, no copy", s ? "changed" : "(null)", "(null)");
+    free(s);
+
+    /* a long URL wrapped by pic stays one link: every segment opens it with the same id */
+    {
+        const char *url = "https://example.com/a/very/long/path/that/wraps/over/several/lines/of/the/screen";
+        tui_md_opts o = {NULL, 1, 0};
+        tui_lines l = {0};
+        char text[256], first[256];
+        (void)snprintf(text, sizeof text, "see %s now", url);
+        tui_markdown(text, strlen(text), 30, &o, &l);
+        if (l.n < 3)
+            fail("a long url", "wraps over at least 3 lines, got %zu", l.n);
+        first[0] = '\0';
+        {
+            size_t linked = 0;
+            for (size_t i = 0; i < l.n; i++) {
+                const char *p = link_params(l.lines[i]);
+                if (!*p)
+                    continue;
+                if (!linked++)
+                    (void)snprintf(first, sizeof first, "%s", p);
+                else if (strcmp(p, first) != 0)
+                    fail("a wrapped url", "line %zu opens it with another id", i);
+                if (!strstr(l.lines[i], url))
+                    fail("a wrapped url", "line %zu links somewhere else", i);
+            }
+            if (linked < 3 || strncmp(first, "id=", 3) != 0)
+                fail("a wrapped url", "%zu segments, id %s", linked, first);
+        }
+        tui_lines_clear(&l);
+    }
+
+    /* tool output and titles */
+    {
+        tui_tool t = {"read", "src/foo.c:3-9", NULL, "see src/foo.c for more", TUI_TOOL_OK, 10, NULL};
+        tui_lines l = {0};
+        int head = 0, body = 0;
+        (void)snprintf(want, sizeof want, ";file://%s/src/foo.c\x1b\\", dir);
+        tui_tool_lines(&t, 0, 60, &l);
+        for (size_t i = 0; i < l.n; i++) {
+            if (strstr(l.lines[i], want))
+                *(strstr(l.lines[i], "for more") ? &body : &head) = 1;
+        }
+        if (!head || !body)
+            fail("tool paths", "the title (%d) and the output (%d) link to %s", head, body, want + 1);
+        tui_lines_clear(&l);
+    }
+    tui_links_set(0, dir);
+    {
+        tui_tool t = {"read", "src/foo.c", NULL, "src/foo.c", TUI_TOOL_OK, 10, NULL};
+        tui_lines l = {0};
+        tui_tool_lines(&t, 0, 60, &l);
+        for (size_t i = 0; i < l.n; i++)
+            if (strstr(l.lines[i], "\x1b]8;"))
+                fail("links off", "a tool line has a link");
+        tui_lines_clear(&l);
+    }
+
+    /* what a click may open */
+    check_int("an https link may be opened", tui_link_safe("https://x.dev/a"), 1);
+    check_int("a bare scheme may not", tui_link_safe("https://"), 0);
+    check_int("another scheme may not", tui_link_safe("ssh://x"), 0);
+    (void)snprintf(want, sizeof want, "file://%s/src/foo.c", dir);
+    check_int("a plain file may be opened", tui_link_safe(want), 1);
+    (void)snprintf(want, sizeof want, "file://%s/src", dir);
+    check_int("a directory may be opened", tui_link_safe(want), 1);
+    (void)snprintf(want, sizeof want, "file://%s/a%%20b.md", dir);
+    check_int("a percent-encoded path is decoded", tui_link_safe(want), 1);
+    (void)snprintf(want, sizeof want, "file://%s/nope.c", dir);
+    check_int("a missing file may not", tui_link_safe(want), 0);
+    (void)snprintf(path, sizeof path, "%s/run.command", dir);
+    {
+        FILE *f = fopen(path, "w");
+        if (f)
+            fclose(f);
+    }
+    (void)snprintf(want, sizeof want, "file://%s/run.command", dir);
+    check_int("a file the opener would run may not", tui_link_safe(want), 0);
+    (void)snprintf(path, sizeof path, "%s/src/foo.c", dir);
+    (void)chmod(path, 0755);
+    (void)snprintf(want, sizeof want, "file://%s/src/foo.c", dir);
+    check_int("an executable file may not", tui_link_safe(want), 0);
+    (void)chmod(path, 0644);
+    check_int("a file URL with a host may not", tui_link_safe("file://host/etc/hosts"), 0);
+
+    /* the link under a cell */
+    u = tui_line_link_at("ab\x1b]8;id=1;https://x\x1b\\c\xe4\xb8\xad" "d\x1b]8;;\x1b\\e", 4);
+    check_str("the link at a wide character's second cell", u ? u : "(null)", "https://x");
+    free(u);
+    u = tui_line_link_at("ab\x1b]8;id=1;https://x\x1b\\cd\x1b]8;;\x1b\\e", 4);
+    check_str("no link after it closes", u ? u : "(null)", "(null)");
+    free(u);
+    pass("links: bare URLs and paths, wrapped URLs keep one id, tool lines");
+
+    /* detection */
+    {
+        char *saved[5];
+        const char *names[5] = {"TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TMUX", "STY"};
+        for (int i = 0; i < 5; i++)
+            saved[i] = getenv(names[i]) ? strdup(getenv(names[i])) : NULL;
+        links_env("xterm-ghostty", "ghostty", NULL, NULL);
+        check_int("ghostty", tui_hyperlinks_supported("auto"), 1);
+        links_env("xterm-256color", NULL, NULL, NULL);
+        check_int("an unknown terminal is on", tui_hyperlinks_supported(NULL), 1);
+        links_env("xterm-256color", "Apple_Terminal", NULL, NULL);
+        check_int("Apple Terminal is off", tui_hyperlinks_supported("auto"), 0);
+        links_env("dumb", NULL, NULL, NULL);
+        check_int("TERM=dumb is off", tui_hyperlinks_supported("auto"), 0);
+        links_env("linux", NULL, NULL, NULL);
+        check_int("the Linux console is off", tui_hyperlinks_supported("auto"), 0);
+        links_env("tmux-256color", "tmux", "3.4", "/tmp/tmux-501/default,1,0");
+        check_int("tmux 3.4 is on", tui_hyperlinks_supported("auto"), 1);
+        links_env("tmux-256color", "tmux", "3.3a", "/tmp/tmux-501/default,1,0");
+        check_int("tmux 3.3a is off", tui_hyperlinks_supported("auto"), 0);
+        links_env("screen-256color", "tmux", "next-3.6", "/tmp/tmux-501/default,1,0");
+        check_int("tmux next-3.6 is on", tui_hyperlinks_supported("auto"), 1);
+        links_env("screen-256color", "ghostty", NULL, "/tmp/tmux-501/default,1,0");
+        check_int("tmux without its version is off", tui_hyperlinks_supported("auto"), 0);
+        check_int("on forces it", tui_hyperlinks_supported("on"), 1);
+        links_env("xterm-ghostty", "ghostty", NULL, NULL);
+        check_int("off forces it", tui_hyperlinks_supported("off"), 0);
+        setenv("STY", "1.pts-0", 1);
+        check_int("screen is off", tui_hyperlinks_supported("auto"), 0);
+        for (int i = 0; i < 5; i++) {
+            saved[i] ? setenv(names[i], saved[i], 1) : unsetenv(names[i]);
+            free(saved[i]);
+        }
+    }
+    pass("links: on unless the terminal is known not to draw them; tmux 3.4+");
+    (void)snprintf(path, sizeof path, "rm -rf '%s'", dir);
+    (void)system(path);
 }
 
 static void test_border(void)
@@ -3792,6 +4053,7 @@ int main(void)
     test_editor_images();
     test_editor_paste_unchanged();
     test_markdown();
+    test_links();
     test_view2();
     test_border();
     test_viewport();

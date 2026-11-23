@@ -461,6 +461,18 @@ int pic_install_id(char out[37]) {
     return rc;
 }
 
+int pic_remote_phones(void) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int n = 0;
+    if (db && sqlite3_prepare_v2(db, "SELECT count(*) FROM picu_remote_device", -1, &q, NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW) {
+        n = sqlite3_column_int(q, 0);
+    }
+    sqlite3_finalize(q);
+    return n;
+}
+
 int pic_workspace_touch(const char *workspace, const char *journal) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;

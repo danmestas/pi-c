@@ -25,17 +25,11 @@ PIC_CLIPBOARD_FILES_FILE test seam: a file standing in for the clipboard's file 
 PIC_CLIPBOARD_IMAGE_FILE test seam: a file standing in for the clipboard's image
 PIC_CLIPBOARD_TEXT_FILE test seam: a file standing in for the clipboard's text
 ps.noticed_ms internal setting: when pic last printed the running-processes notice
-ALACRITTY_WINDOW_ID terminal detection (whether links are clickable), set by the terminal itself
-GHOSTTY_RESOURCES_DIR terminal detection (whether links are clickable), set by the terminal itself
-ITERM_SESSION_ID terminal detection (whether links are clickable), set by the terminal itself
-KITTY_WINDOW_ID terminal detection (whether links are clickable), set by the terminal itself
-WARP_SESSION_ID terminal detection (whether links are clickable), set by the terminal itself
-WEZTERM_PANE terminal detection (whether links are clickable), set by the terminal itself
-WT_SESSION terminal detection (whether links are clickable), set by the terminal itself
 TERM terminal detection (whether links are clickable), set by the terminal itself
 TERM_PROGRAM terminal detection (whether links are clickable), set by the terminal itself
 VTE_VERSION terminal detection (which desktop notification a VTE terminal understands), set by the terminal itself
-TMUX terminal detection (no links inside tmux), set by tmux
+TERM_PROGRAM_VERSION terminal detection (links inside tmux from 3.4), set by tmux and the terminal
+TMUX terminal detection (links inside tmux only from 3.4), set by tmux
 STY terminal detection (no links inside screen), set by screen
 SSH_CLIENT session detection, set by ssh: whether the terminal already accelerates the wheel
 SSH_CONNECTION session detection, set by ssh: whether the terminal already accelerates the wheel
