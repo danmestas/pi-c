@@ -65,8 +65,11 @@ In fullscreen pic reports the mouse to itself, so a terminal's own Cmd-click nee
 (Shift+Cmd-click in Ghostty). A plain click on a link opens it instead, with `open` on macOS or
 `xdg-open` elsewhere, as Claude Code's fullscreen does; like Ghostty, it will not open a file the
 opener would run (an executable, an app, a script). Over ssh that opener would run on the wrong
-machine, so a click says to Shift+Cmd-click instead (Shift+Ctrl-click on Linux). Regular mode leaves
-the mouse to the terminal.
+machine, so a click copies the link to your clipboard and hands the mouse to your terminal until
+the next key: Cmd-click (Ctrl-click on Linux) the link again and your terminal opens it on your
+computer. A file link names a file on the remote machine, so a click there copies its path instead.
+Under mosh, which passes the copy (from mosh 1.4) but not the link itself, paste the address.
+Regular mode leaves the mouse to the terminal.
 
 Links are on unless the terminal is known to print the sequence or drop it: TERM `dumb` or `linux`,
 Apple's Terminal, and GNU screen show the link's address after its text instead. Inside tmux they
