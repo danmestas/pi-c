@@ -4535,8 +4535,8 @@ static void rc_render(app *a) {
             rc_page_qr(&page, &len, a->rc_url);
             (void)snprintf(line, sizeof line, "%s\n", a->rc_url);
             rc_page_add(&page, &len, line);
-            rc_page_add(&page, &len, "On an iPhone or iPad, open it, add the page to the Home Screen (Share, then Add to Home "
-                                "Screen), open it from there and tap Pair; then check the six digits here.\n");
+            rc_page_add(&page, &len, "Open it on the phone and tap Pair this phone; then check the six digits here. Once a phone "
+                                "is paired, it can add your other devices: Add a device, in its menu.\n");
         }
     } else if (a->rc_devices == 0) {
         (void)snprintf(a->ov_title, sizeof a->ov_title, "Remote control  (p: pair a phone \xc2\xb7 esc: close)");

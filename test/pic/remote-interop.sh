@@ -7,7 +7,7 @@
 # (pic-relay src/protocol, test/pic/remote-interop-phone.ts) as the phone: pair, list, follow,
 # subscribe to a loopback push service, prompt a slow scripted model (the page sees the reply's live
 # text grow and the committed reply clear it; the push for the request opens and says its first
-# line), unpair. Skips (exit 0) without node, the relay checkout or its
+# line), add a device by link and by typed code and unpair it, unpair. Skips (exit 0) without node, the relay checkout or its
 # wrangler, and with --no-faults. Usage: test/pic/remote-interop.sh [--no-faults]
 # Env: PIC, PHONE, SERVER (required), SQLITE3, PIC_RELAY_DIR (default $HOME/pic-relay), PIC_NODE,
 # PIC_INTEROP_DEADLINE (seconds the whole run may take, default 420).
@@ -274,6 +274,9 @@ printf 'PASS: the page module pairs with pic: matching codes, a yes, two device 
 serve
 await "$T/page.out" 'followed' 900
 await "$T/page.out" 'prompted' 900
+await "$T/page.out" 'added code' 900
+grep -qx 'added link' "$T/page.out" || fail "page phone: no device added by link: $(cat "$T/page.out")"
+await "$T/remote.out" 'Page Phone, Safari paired Added by code'
 touch "$DRV/unpair"
 gone $PG
 [ "$rc" = 0 ] || fail "page phone: exit $rc"
@@ -285,6 +288,7 @@ await "$T/plog/1.req" 'Content-Length'
 [ "$(ls "$T/plog" | grep -c '\.req$')" = 1 ] || fail "page push: $(ls "$T/plog")"
 printf 'PASS: the page module saw the reply'"'"'s live text grow and the committed reply clear it; one push opened with the reply'"'"'s first line\n'
 printf 'PASS: the page module: opened a session, listed, followed (sync) and prompted the scripted model\n'
+printf 'PASS: the page module adds a device by link and by typed code: pic asks it, the digits match, its approval pairs, it unpairs it\n'
 i=0
 until [ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ]; do
     i=$((i + 1))
