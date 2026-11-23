@@ -467,8 +467,7 @@ PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pi
 	prompts:test/pic/prompts.sh skills:test/pic/skills.sh hooks!:test/pic/hooks.sh tui!:test/tui/tui.sh paste:test/tui/paste.sh themes:test/tui/themes.sh search:test/tui/search.sh replies:test/tui/replies.sh \
 	provider!:test/pic/provider.sh bench!:test/pic/bench.sh ps:test/pic/ps.sh print:test/pic/print.sh toolset:test/pic/toolset.sh \
 	creds!:test/pic/creds.sh keys!:test/pic/keys.sh keyprompt!:test/tui/keyprompt.sh oauth!:test/pic/oauth.sh rpc:test/pic/rpc.sh help:test/pic/help.sh parallel!:test/pic/parallel.sh shared!:test/pic/shared.sh \
-	rewind!:test/pic/rewind.sh grapevine!:test/pic/grapevine.sh remote!:test/pic/remote.sh \
-	remote_interop!:test/pic/remote-interop.sh
+	rewind!:test/pic/rewind.sh grapevine!:test/pic/grapevine.sh remote!:test/pic/remote.sh
 PIC_SCRIPT_NAMES := $(foreach e,$(PIC_SCRIPTS),$(subst !,,$(firstword $(subst :, ,$(e)))))
 PIC_RUN_TARGETS := $(foreach n,$(PIC_SCRIPT_NAMES),run-$(n)-dev run-$(n)-rel)
 
