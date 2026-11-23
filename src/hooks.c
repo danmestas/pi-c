@@ -350,7 +350,11 @@ static void judge(pic_store *s, const char *event, const pic_spawn_result *p, in
                                " THEN json_extract(?1,'$.hookSpecificOutput.additionalContext') END,"
                                " json_extract(?1,'$.hookSpecificOutput.permissionDecision'),"
                                " json_extract(?1,'$.hookSpecificOutput.permissionDecisionReason'),"
-                               " json_extract(?1,'$.decision'), json_extract(?1,'$.reason'), json_extract(?1,'$.systemMessage')"
+                               " json_extract(?1,'$.decision'), json_extract(?1,'$.reason'), json_extract(?1,'$.systemMessage'),"
+                               " CASE WHEN json_type(?1,'$.hookSpecificOutput.updatedInput') = 'object'"
+                               " THEN json_extract(?1,'$.hookSpecificOutput.updatedInput') END,"
+                               " CASE WHEN json_type(?1,'$.hookSpecificOutput.updatedToolOutput') = 'object'"
+                               " THEN json_extract(?1,'$.hookSpecificOutput.updatedToolOutput') END"
                                " WHERE json_valid(?1) AND json_type(?1) = 'object'",
                                -1, &q, NULL) == SQLITE_OK) {
             sqlite3_bind_text(q, 1, out, -1, SQLITE_STATIC);
@@ -361,8 +365,19 @@ static void judge(pic_store *s, const char *event, const pic_spawn_result *p, in
                 const char *decision = (const char *)sqlite3_column_text(q, 3);
                 const char *reason = (const char *)sqlite3_column_text(q, 4);
                 const char *message = (const char *)sqlite3_column_text(q, 5);
+                const char *new_input = (const char *)sqlite3_column_text(q, 6);
+                const char *new_output = (const char *)sqlite3_column_text(q, 7);
                 if (context && *context && context_events) {
                     r->context = dup_str(context);
+                }
+                /* What the call should be given, and what it should show: the two
+                 * fields a policy needs to rewrite a call or a result. They are
+                 * honoured only on an allow, below. */
+                if (new_input && is(event, "PreToolUse")) {
+                    r->updated_input = dup_str(new_input);
+                }
+                if (new_output && is(event, "PostToolUse")) {
+                    r->updated_output = dup_str(new_output);
                 }
                 if (is(event, "PreToolUse")) {
                     /* "ask" runs the call: pic has no permission prompts. */
@@ -645,6 +660,8 @@ void pic_hook_fire_free(pic_hook_fire *f) {
         free(f->runs[i].error);
         free(f->runs[i].reason);
         free(f->runs[i].context);
+        free(f->runs[i].updated_input);
+        free(f->runs[i].updated_output);
     }
     free(f->runs);
     free(f->reason);
@@ -874,6 +891,76 @@ char *pic_hooks_tool_extra(pic_store *s, const char *tool, const char *input, co
     return out;
 }
 
+/* A PostToolUse hook may replace what the model sees of a finished call:
+ * Claude Code's hookSpecificOutput.updatedToolOutput. The text parts of its
+ * content are written over the call's result and the tool_result entry, in
+ * one transaction, so a resumed run and the next request agree. A result
+ * with no text part shows nothing rather than the text the hook removed.
+ * Returns 1 when a hook replaced it, 0 when none did, -1 on error. */
+static int apply_updated_output(pic_store *s, const pic_hook_fire *f, int64_t effect) {
+    const char *json = NULL;
+    char *text = NULL;
+    sqlite3_stmt *q = NULL;
+    int rc = 0;
+    for (size_t i = 0; i < f->n; i++) {
+        if (f->runs[i].updated_output) {
+            json = f->runs[i].updated_output; /* the last replacing hook wins */
+        }
+    }
+    if (!json) {
+        return 0;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT COALESCE((SELECT group_concat(json_extract(j.value,'$.text'), char(10))"
+                           " FROM json_each(?1,'$.content') j WHERE json_extract(j.value,'$.type') = 'text'), '')",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return hk_sql_fail(s);
+    }
+    sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        text = dup_str((const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    if (!text) {
+        return -1;
+    }
+    if (pic_begin(s) != 0) {
+        free(text);
+        return -1;
+    }
+    {
+        static const char *const updates[] = {
+            "UPDATE pic_effect SET result = ?1 WHERE id = ?2",
+            "UPDATE pic_entry SET body = ?1 WHERE kind = 'tool_result' AND effect_id = ?2",
+        };
+        sqlite3_stmt *u = NULL;
+        int ok = 1;
+        q = NULL;
+        for (size_t k = 0; ok && k < sizeof updates / sizeof updates[0]; k++) {
+            if (sqlite3_prepare_v2(s->db, updates[k], -1, &u, NULL) != SQLITE_OK) {
+                ok = 0;
+                break;
+            }
+            sqlite3_bind_text(u, 1, text, -1, SQLITE_STATIC);
+            sqlite3_bind_int64(u, 2, effect);
+            ok = sqlite3_step(u) == SQLITE_DONE && sqlite3_changes(s->db) == 1;
+            sqlite3_finalize(u);
+            u = NULL;
+        }
+        if (!ok) {
+            (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
+        }
+        if (!ok || pic_commit(s) != 0) {
+            pic_rollback(s);
+            rc = -1;
+        } else {
+            rc = 1;
+        }
+    }
+    free(text);
+    return rc;
+}
+
 int pic_hooks_post_tools(pic_store *s, int64_t submission) {
     sqlite3_stmt *q = NULL;
     struct call {
@@ -923,6 +1010,9 @@ int pic_hooks_post_tools(pic_store *s, int64_t submission) {
             fire_init(&f, "PostToolUse", session, submission, c->effect);
             rc = extra ? pic_hook_fire_run(s, &f, names, extra) : -1;
             free(extra);
+            if (rc == 0 && apply_updated_output(s, &f, c->effect) < 0) {
+                rc = -1;
+            }
             pic_hook_fire_free(&f);
         }
         free(c->tool);

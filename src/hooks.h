@@ -52,6 +52,8 @@ typedef struct {
     const char *outcome; /* "allow", "ask", "deny", "block" or NULL */
     char *reason;       /* a deny's or block's reason */
     char *context;      /* additionalContext (or plain stdout where it counts) */
+    char *updated_input;  /* PreToolUse: the input to run instead, a JSON object, or NULL */
+    char *updated_output; /* PostToolUse: the result to show instead, JSON, or NULL */
     int interrupted;    /* cut off by Ctrl-C: journaled as interrupted */
 } pic_hook_run;
 
