@@ -16,6 +16,7 @@
  *   drop-down   drops the next record posted to any down lane (the phone sees a gap)
  *   dup-up      delivers the next record posted to any up lane twice (a replay)
  *   state       200 with "mailboxes N channels N held N"
+ *   channel?ID  204 when a channel with that id (b64u) exists in any mailbox, else 404
  *   down?MS     closes every connection and refuses new ones for MS (the network went away)
  *   mute?MS     open streams get nothing for MS, not even the keepalive (a connection that died
  *               without a word); they stay open
@@ -519,6 +520,18 @@ static void handle(conn *c, const char *method, const char *path, const char *he
         } else if (strncmp(act, "mute?", 5) == 0) {
             mute_until = now_ms() + atoll(act + 5);
             reply(c, 204, "No Content", NULL, NULL);
+        } else if (strncmp(act, "channel?", 8) == 0) {
+            int found = 0;
+            if (pic_b64u_dec(act + 8, strlen(act + 8), cid, sizeof cid) == 16) {
+                for (int i = 0; i < MAX_MB && !found; i++) {
+                    found = mbs[i].used && find_ch(i, cid) != NULL;
+                }
+            }
+            if (found) {
+                reply(c, 204, "No Content", NULL, NULL);
+            } else {
+                err_reply(c, 404, "not_found");
+            }
         } else if (strcmp(act, "state") == 0) {
             char s[128];
             int nm = 0, nc = 0, nh = 0;

@@ -103,7 +103,7 @@ Run `/rc` in the terminal interface, or `pic remote pair` in a shell. Either sho
 an address, good once and for ten minutes. Scan it with the phone's camera. When the phone
 answers, pic shows its name and six digits:
 
-    Pair Dan's phone? It should show 333 054. [y/N]
+    Pair "Dan's phone"? It should show 333 054. [y/N]
 
 The phone shows six digits too. Say `y` only if they match; the default is no. In `/rc`, `p`
 starts pairing (it asks for the credential store's passphrase first if it is locked) and Esc

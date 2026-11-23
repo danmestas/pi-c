@@ -2,13 +2,17 @@
  * protocol on pic's own Noise module, over the relay's HTTP API, as the phone page does it.
  *
  * Usage:
- *   fake_phone DIR pair URL NAME [wrong-psk | late MS]
+ *   fake_phone DIR pair URL NAME [wrong-psk | late MS | resend | rival | rival-badchan]
  *       pairs with the offer at URL (the QR code's address): prints "code NNN NNN" once the
  *       handshake is done, sends pair_ready, then "paired" (exit 0) or "refused" (exit 3); an
  *       expired offer prints "expired" (exit 5), one whose channel is gone "gone" (exit 4), and no
  *       answer in 5 s "no answer" (exit 6). wrong-psk sends a first message under another secret.
  *       late MS stops reading its down lane once pair_ready is sent (the test relay's cut ends the
  *       stream), prints "away", and reads again MS later, with its Last-Event-ID.
+ *       resend posts its first message again once it has the second (a reconnect). rival and
+ *       rival-badchan have a second phone, which scanned the same code, post its own valid first
+ *       message then, with a 16-byte channel or a 12-byte one.
+ *       Once paired it prints "channel B64U", its device channel's id.
  *       The pairing is kept in DIR/pairing.
  *   fake_phone DIR run < SCRIPT
  *       opens a session with the paired computer and runs SCRIPT, one command a line:
@@ -33,6 +37,7 @@
  *       Each message received is printed as "<- JSON"; a gap as "gap"; a new session as "session".
  *       After a gap it drops what came since its last mark and syncs from it in a new session.
  *       FAKE_PHONE_PING_MS: a ping that often, as the page does, so a lost record shows as a gap.
+ *       FAKE_PHONE_IGNORE_BYE: a bye is printed and nothing else is done (a phone that ignores it).
  *       A session not answered in 3 s is tried again, as is one that got a reset. */
 #include <errno.h>
 #include <fcntl.h>
@@ -274,10 +279,31 @@ static void relay_test(const char *action) {
     pic_net_free(net);
 }
 
-static int pair(const char *dir, const char *url, const char *name, int wrong, int late) {
+static void post_m1(const char *pc, const char *pt, const unsigned char *psk, const unsigned char *prologue, int chan_len) {
+    pic_noise_keypair kp;
+    pic_noise_hs h2;
+    unsigned char s2[8], tok[32], ch[16], m[1024], rec[PIC_NOISE_RECORD_CAP];
+    char payload[256], dc[32];
+    size_t mn;
+    if (pic_noise_keypair_make(&kp, NULL) != 0 || pic_platform_get()->entropy(s2, 8) != 0 ||
+        pic_platform_get()->entropy(tok, 32) != 0) {
+        die("entropy");
+    }
+    pic_noise_id(ch, "pic-rc/1 channel", tok);
+    pic_b64u_enc(ch, (size_t)chan_len, dc);
+    (void)snprintf(payload, sizeof payload, "{\"v\":1,\"name\":\"Rival\",\"channel\":\"%s\"}", dc);
+    pic_noise_hs_init(&h2, 1, &kp, P.pic_pub, psk, prologue, 41);
+    if (pic_noise_write1(&h2, payload, strlen(payload), m, sizeof m, &mn) != 0) {
+        die("write1");
+    }
+    (void)post_record(pc, pt, rec, pic_noise_head(PIC_NOISE_REC_M1, s2, m, mn, rec));
+}
+
+static int pair(const char *dir, const char *url, const char *name, int wrong, int late, const char *mode) {
     const char *frag = strstr(url, "/#p1.");
     unsigned char offer[200], ps[32], psk[32], ptok[32], pchan[16], prologue[41], sid[8], m[1024], rec[PIC_NOISE_RECORD_CAP];
-    unsigned char out[PIC_NOISE_CHUNK];
+    unsigned char out[PIC_NOISE_CHUNK], m1rec[PIC_NOISE_RECORD_CAP];
+    size_t m1n;
     char pc[32], pt[64], payload[256], dc[32];
     uint64_t expires = 0;
     long n;
@@ -317,6 +343,8 @@ static int pair(const char *dir, const char *url, const char *name, int wrong, i
         die("write1");
     }
     rn = pic_noise_head(PIC_NOISE_REC_M1, sid, m, mn, rec);
+    memcpy(m1rec, rec, rn);
+    m1n = rn;
     {
         int st = post_record(pc, pt, rec, rn);
         if (st == 404 || st == 401) {
@@ -359,6 +387,11 @@ static int pair(const char *dir, const char *url, const char *name, int wrong, i
             pic_noise_sas(hs.h, sas);
             printf("code %.3s %.3s\n", sas, sas + 3);
             (void)fflush(stdout);
+            if (strcmp(mode, "resend") == 0) {
+                (void)post_record(pc, pt, m1rec, m1n);
+            } else if (strcmp(mode, "rival") == 0 || strcmp(mode, "rival-badchan") == 0) {
+                post_m1(pc, pt, psk, prologue, strcmp(mode, "rival") == 0 ? 16 : 12);
+            }
             rn = pic_noise_record(&t, 1, "{\"type\":\"pair_ready\"}", 21, rec);
             (void)post_record(pc, pt, rec, rn);
             if (late) {
@@ -395,6 +428,7 @@ static int pair(const char *dir, const char *url, const char *name, int wrong, i
         if (strstr((char *)out, "\"type\":\"paired\"")) {
             save(dir);
             puts("paired");
+            printf("channel %s\n", dc);
             return 0;
         }
         if (strstr((char *)out, "pair_refused")) {
@@ -527,7 +561,7 @@ static void got_message(const char *json) {
         (void)sprintf(one, "%lld\t%s", s ? atoll(s + 6) : -1, pl ? pl + 10 : json);
         list_add(&tent_ev, &ntent, &captent, one);
     }
-    if (strstr(json, "\"type\":\"bye\"")) {
+    if (strstr(json, "\"type\":\"bye\"") && !getenv("FAKE_PHONE_IGNORE_BYE")) {
         have_session = 0;
         waiting_m2 = 0;
         m1_ms = 0; /* a new handshake at once */
@@ -823,11 +857,11 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc >= 5 && strcmp(argv[2], "pair") == 0) {
         return pair(argv[1], argv[3], argv[4], argc > 5 && strcmp(argv[5], "wrong-psk") == 0,
-                    argc > 6 && strcmp(argv[5], "late") == 0 ? atoi(argv[6]) : 0);
+                    argc > 6 && strcmp(argv[5], "late") == 0 ? atoi(argv[6]) : 0, argc > 5 ? argv[5] : "");
     }
     if (argc == 3 && strcmp(argv[2], "run") == 0) {
         return run(argv[1]);
     }
-    fputs("usage: fake_phone DIR pair URL NAME [wrong-psk | late MS] | fake_phone DIR run < SCRIPT\n", stderr);
+    fputs("usage: fake_phone DIR pair URL NAME [wrong-psk | late MS | resend | rival | rival-badchan] | fake_phone DIR run < SCRIPT\n", stderr);
     return 2;
 }

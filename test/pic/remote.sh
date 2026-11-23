@@ -562,6 +562,98 @@ grep -qF 'pic remote: stopped' "$RO" || fail "stop: $(cat "$RO")"
 state | grep -qF 'mailboxes 0 ' || fail "reset: relay: $(state)"
 printf 'PASS: pic remote stops on SIGTERM; reset deletes the keys and the mailbox\n'
 
+# ---- pairing against a reconnect, a second phone and odd names; a session that ignores bye ----
+codes_match() { # PHONE_OUT WHAT: the phone's code is the one pic showed
+    await "$1" 'code '
+    want=$(sed -n 's/^code //p' "$1")
+    grep -qF "\"code\":\"$want\"" "$PO" || fail "$2: the codes differ: $(cat "$PO") / $want"
+}
+refuse() { # PHONE_OUT WHAT: answer no; the phone hears it under the keys it made
+    echo n >&3
+    gone $PH
+    [ "$rc" = 3 ] || fail "$2: phone exit $rc: $(cat "$1")"
+    gone $PP
+    exec 3>&-
+}
+# The phone sends its first message again after it has the second (its stream reconnected): pic
+# answers with the second it made, and does not make new keys the phone never sees.
+offer
+phone_pair "$T/pr1" "Phone Resend" resend
+await "$PO" '"type":"code"'
+codes_match "$T/pr1.out" resend
+refuse "$T/pr1.out" resend
+printf 'PASS: a first message sent again gets the same answer, and the pairing goes on\n'
+
+# A second phone that scanned the same code posts its first message mid-pairing: it is ignored.
+offer
+phone_pair "$T/pr2" "Phone First" rival
+await "$PO" '"type":"code"'
+codes_match "$T/pr2.out" rival
+grep -qF '"name":"Phone First"' "$PO" || fail "rival: name: $(cat "$PO")"
+grep -qF 'Rival' "$PO" && fail "rival: the second phone was heard: $(cat "$PO")"
+refuse "$T/pr2.out" rival
+printf 'PASS: a second phone'"'"'s first message cannot take over a pairing under way\n'
+
+# A second first message whose channel is 12 bytes leaves the paired phone's channel as it was.
+offer
+phone_pair "$T/pr3" "Phone Chan" rival-badchan
+await "$PO" '"type":"code"'
+echo y >&3
+gone $PH
+[ "$rc" = 0 ] || fail "short channel: phone exit $rc: $(cat "$T/pr3.out")"
+gone $PP
+exec 3>&-
+chan=$(sed -n 's/^channel //p' "$T/pr3.out")
+[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/_test/channel?$chan")" = 204 ] ||
+    fail "short channel: the phone's channel $chan is not at the relay"
+printf 'PASS: the device channel is the paired phone'"'"'s; a short one in a second message changes nothing\n'
+
+# A name with C1 and bidi controls is shown with them replaced, and quoted at the terminal.
+offer
+phone_pair "$T/pr4" 'Odd‮Name\u0085⁦x'
+await "$PO" '"type":"code"'
+grep -qF '"name":"Odd?Name??x"' "$PO" || fail "name: $(cat "$PO")"
+refuse "$T/pr4.out" name
+if [ -n "${DRIVE:-}" ]; then
+    # At the terminal: a y typed before the question is not its answer, and the name is quoted.
+    mkfifo "$T/pr5.in"
+    "$DRIVE" "$T/pr5.tx" 200 60 "$PIC" remote pair < "$T/pr5.in" > "$T/pr5.drv" 2>&1 &
+    DP=$!
+    bg $DP
+    exec 4> "$T/pr5.in"
+    printf '%s\n' 'expect notifications only reach' 'send y\r' >&4
+    await "$T/pr5.tx" 'notifications only reach'
+    URL=$(grep -ao "$BASE/#p1\.[A-Za-z0-9_-]*" "$T/pr5.tx" | awk '{ if (length($0) > length(u)) u = $0 } END { print u }')
+    phone_pair "$T/pr5" 'Odd‏Name'
+    printf '%s\n' 'expect [y/N]' 'wait 1000' 'send n\r' 'wait 500' >&4
+    exec 4>&-
+    gone $PH
+    [ "$rc" = 3 ] || fail "typeahead: phone exit $rc: $(cat "$T/pr5.out")"
+    gone $DP
+    grep -aqF 'Pair "Odd?Name"? It should show' "$T/pr5.tx" || fail "name: prompt: $(cat "$T/pr5.tx")"
+fi
+printf 'PASS: a name'"'"'s control and bidi characters are replaced, and the prompt quotes it\n'
+
+# A phone that ignores bye (asked to start again) loses its session after the grace.
+export PIC_TEST_RC_REKEY_MS=1500
+remote
+unset PIC_TEST_RC_REKEY_MS
+export FAKE_PHONE_IGNORE_BYE=1
+script "$T/pr3" <<EOS
+expect "type":"pong"
+expect "type":"bye"
+sleep 3500
+send {"type":"ping"}
+sleep 1500
+EOS
+unset FAKE_PHONE_IGNORE_BYE
+done_ok $PR "bye ignored"
+sed -n '/"type":"bye"/,$p' "$T/pr3.run" | grep -qx reset || fail "bye ignored: the session lived on: $(cat "$T/pr3.run")"
+kill "$RP"
+gone "$RP"
+"$PIC" remote reset > "$T/reset2.out" 2> "$T/reset2.err" || fail "reset: $(cat "$T/reset2.err")"
+printf 'PASS: a phone that ignores bye loses its session: its next record is answered with a reset\n'
+
 # /rc in the terminal interface: the list, then p pairs a phone (asking for the store's passphrase
 # first, the pairing running as pic remote pair --pipe with the key handed down), Esc cancels a
 # pairing, a number then y unpairs, R then y resets. Driven on a pseudo-terminal.
@@ -595,7 +687,7 @@ if [ -n "${DRIVE:-}" ]; then
     phone_pair "$T/pht" "Phone TUI"
     await "$T/pht.out" 'code '
     code=$(sed -n 's/^code //p' "$T/pht.out")
-    say "expect Pair Phone TUI? It should show $code. [y/N]" 'send y' 'expect Paired Phone TUI. Run pic remote'
+    say "expect Pair \"Phone TUI\"? It should show $code. [y/N]" 'send y' 'expect Paired Phone TUI. Run pic remote'
     tx 'Paired Phone TUI. Run pic remote'
     gone $PH
     [ "$rc" = 0 ] || fail "tui pair: phone exit $rc: $(cat "$T/pht.out")"

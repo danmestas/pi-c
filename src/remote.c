@@ -15,6 +15,7 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include "attach.h"
@@ -33,11 +34,13 @@
 
 #define RMT_PAIR_TTL 600          /* an offer's lifetime, seconds */
 #define RMT_PAIR_FAILS 5          /* first messages that fail to verify before an offer ends */
+#define RMT_PAIR_AGAIN 16         /* the same first message answered again (the phone reconnected) */
 #define RMT_LAST_WORD_MS 30000LL  /* how long paired (or a refusal) waits for the phone to read it */
 #define RMT_NO_PEER_MS 2000LL     /* the wait when the relay does not say whether it reads */
 #define RMT_UNCONFIRMED_MS 30000LL
 #define RMT_SILENT_MS 600000LL    /* a session silent this long is dropped */
 #define RMT_REKEY_MS 86400000LL   /* a session older than this is asked to start again */
+#define RMT_BYE_GRACE_MS 60000LL  /* and dropped if it has not, this long after */
 #define RMT_POST_WAIT_MS 30000LL  /* a record that waited this long to be posted is dropped */
 #define RMT_MSG_CAP (4u << 20)    /* an envelope message */
 #define RMT_POST_RECORDS 32
@@ -847,9 +850,27 @@ typedef struct {
     int dev;            /* index of its device */
     unsigned char ch[16];
     pic_noise_transport t;
-    long long started_ms, heard_ms, reset_ms;
+    long long started_ms, heard_ms, reset_ms, bye_ms;
     rmt_buf msg; /* a message being assembled from its records */
 } rmt_sess;
+
+/* Equal in time that does not depend on where they differ. */
+static int rmt_same(const unsigned char *a, const unsigned char *b, size_t n) {
+    volatile unsigned char d = 0;
+    for (size_t i = 0; i < n; i++) {
+        d |= a[i] ^ b[i];
+    }
+    return d == 0;
+}
+
+static long long rmt_rekey_ms(void) {
+#ifdef PIC_FAULTS
+    if (getenv("PIC_TEST_RC_REKEY_MS")) { /* the tests' seam: a session asked to start again in seconds */
+        return atoll(getenv("PIC_TEST_RC_REKEY_MS"));
+    }
+#endif
+    return RMT_REKEY_MS;
+}
 
 /* An envelope message to a session: records of 16383 bytes at most, the last flagged 0x01. */
 static int rmt_sess_send(rmt_sess *s, rmt_lane *l, const char *json) {
@@ -1926,8 +1947,7 @@ static void rmt_handshake(rmt_state *st, const unsigned char ch[16], const unsig
     }
     rmt_prologue(st->k.mailbox, ch, prologue);
     pic_noise_hs_init(&hs, 0, &st->k.stat, NULL, NULL, prologue, sizeof prologue);
-    if (pic_noise_read1(&hs, rec + 9, n - 9, pl, sizeof pl, &pn) != 0 ||
-        memcmp(hs.rs, st->devs[di].d.stat, PIC_NOISE_PUB) != 0) {
+    if (pic_noise_read1(&hs, rec + 9, n - 9, pl, sizeof pl, &pn) != 0 || !rmt_same(hs.rs, st->devs[di].d.stat, PIC_NOISE_PUB)) {
         pic_noise_hs_wipe(&hs);
         return;
     }
@@ -2265,18 +2285,21 @@ static void rmt_serve_tick(rmt_state *st) {
         if (!s->used) {
             continue;
         }
-        if ((!s->confirmed && now - s->started_ms > RMT_UNCONFIRMED_MS) || now - s->heard_ms > RMT_SILENT_MS) {
+        /* A phone that did not start again after bye, or a session at the counters' end, is dropped. */
+        int ignored_bye = s->bye_ms && now - s->bye_ms > (rmt_rekey_ms() < RMT_BYE_GRACE_MS ? rmt_rekey_ms() : RMT_BYE_GRACE_MS);
+        int spent = s->t.send_n >= (1ull << 32) - 1024 || s->t.last >= (int64_t)((1ll << 32) - 1024);
+        if ((!s->confirmed && now - s->started_ms > RMT_UNCONFIRMED_MS) || now - s->heard_ms > RMT_SILENT_MS || ignored_bye || spent) {
             if (st->devs[s->dev].sess == i) {
                 st->devs[s->dev].sess = -1;
             }
             free(s->msg.buf);
             memset(s, 0, sizeof *s);
-        } else if (s->confirmed && (now - s->started_ms > RMT_REKEY_MS || s->t.send_n >= 0xfff00000u ||
-                                    s->t.last >= (int64_t)0xfff00000u)) {
+        } else if (s->confirmed && !s->bye_ms &&
+                   (now - s->started_ms > rmt_rekey_ms() || s->t.send_n >= 0xfff00000u || s->t.last >= (int64_t)0xfff00000u)) {
             rmt_dev *d = &st->devs[s->dev];
             if (d->sess == i) {
                 rmt_send_free(st, d, strdup("{\"type\":\"bye\",\"payload\":{\"reason\":\"rekey\"}}"));
-                s->started_ms = now; /* asked once a day */
+                s->bye_ms = now; /* asked once */
             }
         }
     }
@@ -2573,6 +2596,43 @@ static void rmt_pair_last_word(rmt_relay *r, rmt_lane *lane, int fd, int said) {
     }
 }
 
+/* A phone's name, for a terminal: each control character (C0, DEL, C1), bidi control and byte
+ * that is not UTF-8 becomes '?', in place. */
+static void rmt_name_clean(char *s) {
+    const unsigned char *in = (const unsigned char *)s;
+    char *out = s;
+    while (*in) {
+        unsigned cp = *in;
+        size_t len = 1, k;
+        if (cp >= 0xc2 && cp <= 0xdf) {
+            len = 2, cp &= 0x1f;
+        } else if (cp >= 0xe0 && cp <= 0xef) {
+            len = 3, cp &= 0x0f;
+        } else if (cp >= 0xf0 && cp <= 0xf4) {
+            len = 4, cp &= 0x07;
+        } else if (cp >= 0x80) {
+            len = 0; /* a stray continuation byte or an invalid lead */
+        }
+        for (k = 1; k < len; k++) {
+            if ((in[k] & 0xc0) != 0x80) {
+                break;
+            }
+            cp = (cp << 6) | (in[k] & 0x3f);
+        }
+        if (len == 0 || k < len || (len == 3 && cp < 0x800) || (len == 4 && (cp < 0x10000 || cp > 0x10ffff)) ||
+            (cp >= 0xd800 && cp <= 0xdfff) || cp < 0x20 || (cp >= 0x7f && cp <= 0x9f) || cp == 0x061c || cp == 0x200e ||
+            cp == 0x200f || (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069)) {
+            *out++ = '?';
+            in += len && k == len ? len : 1;
+            continue;
+        }
+        memmove(out, in, len);
+        out += len;
+        in += len;
+    }
+    *out = '\0';
+}
+
 static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
     rmt_keys k;
     rmt_relay r;
@@ -2588,7 +2648,9 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
     pic_noise_transport t;
     rmt_device d;
     char sas[7] = "", name[72] = "";
-    unsigned char sid[8];
+    unsigned char sid[8], m1[PIC_NOISE_RECORD_CAP], m2rec[600];
+    size_t m1n = 0, m2n = 0;
+    int again = 0;
     rmt_buf msg = {NULL, 0, 0};
     memset(&lane, 0, sizeof lane);
     memset(&d, 0, sizeof d);
@@ -2726,7 +2788,7 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
             }
             for (;;) {
                 int kind, got;
-                unsigned char ch[16], rec[PIC_NOISE_RECORD_CAP], pl[1024], m2[512], out[600];
+                unsigned char ch[16], rec[PIC_NOISE_RECORD_CAP], pl[1024], m2[512];
                 size_t n, pn, mn;
                 got = rmt_pipe_read(pfd[0], &kind, ch, rec, &n);
                 if (got <= 0) {
@@ -2740,8 +2802,18 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
                     stage = 3;
                     break;
                 }
-                if (n > 9 && rec[0] == PIC_NOISE_REC_M1 && stage < 2) {
+                if (n > 9 && rec[0] == PIC_NOISE_REC_M1 && stage >= 1) {
+                    /* One handshake an offer: the same first message again (the phone's stream
+                     * reconnected) gets the same answer; any other, a second phone's, nothing. */
+                    if (stage == 1 && n == m1n && memcmp(rec, m1, n) == 0 && ++again <= RMT_PAIR_AGAIN) {
+                        (void)rmt_lane_add(&lane, m2rec, m2n);
+                        (void)rmt_lane_flush(&r, &lane);
+                    }
+                    continue;
+                }
+                if (n > 9 && rec[0] == PIC_NOISE_REC_M1) {
                     char *payload, *pname, *pchan, *pv, idb[32], *reply;
+                    unsigned char chan[32];
                     pic_noise_hs_init(&hs, 0, &k.stat, NULL, psk, prologue, sizeof prologue);
                     if (pic_noise_read1(&hs, rec + 9, n - 9, pl, sizeof pl - 1, &pn) != 0) {
                         pic_noise_hs_wipe(&hs);
@@ -2761,31 +2833,31 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
                     pname = rmt_q("SELECT CASE json_type(?1, '$.name') WHEN 'text' THEN json_extract(?1, '$.name') END", 1, payload);
                     pchan = rmt_q("SELECT CASE json_type(?1, '$.channel') WHEN 'text' THEN json_extract(?1, '$.channel') END", 1, payload);
                     if (!pv || strcmp(pv, "1") != 0 || !pname || strlen(pname) > 64 || !*pname || !pchan ||
-                        pic_b64u_dec(pchan, strlen(pchan), d.channel, sizeof d.channel) != 16) {
+                        pic_b64u_dec(pchan, strlen(pchan), chan, sizeof chan) != 16) {
                         free(pv);
                         free(pname);
                         free(pchan);
                         pic_noise_hs_wipe(&hs);
                         continue;
                     }
-                    for (char *c = pname; *c; c++) { /* a name for a terminal: no control characters */
-                        if ((unsigned char)*c < 0x20 || *c == 0x7f) {
-                            *c = '?';
-                        }
-                    }
-                    (void)snprintf(name, sizeof name, "%s", pname);
-                    memcpy(d.stat, hs.rs, PIC_NOISE_PUB);
+                    rmt_name_clean(pname);
                     free(pv);
-                    free(pname);
                     free(pchan);
                     pic_b64u_enc(dev_id, 16, idb);
                     reply = rmt_q("SELECT json_object('v', 1, 'device', ?1, 'name', ?2, 'vapid', ?3)", 3, idb, host, vapid_b64);
                     if (!reply || pic_noise_write2(&hs, reply, strlen(reply), m2, sizeof m2, &mn) != 0) {
                         free(reply);
+                        free(pname);
                         pic_noise_hs_wipe(&hs);
                         continue;
                     }
                     free(reply);
+                    (void)snprintf(name, sizeof name, "%s", pname);
+                    free(pname);
+                    memcpy(d.stat, hs.rs, PIC_NOISE_PUB);
+                    memcpy(d.channel, chan, 16);
+                    memcpy(m1, rec, n);
+                    m1n = n;
                     memcpy(sid, rec + 1, 8);
                     {
                         unsigned char up[32], down[32];
@@ -2796,7 +2868,8 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
                         pic_cred_wipe(down, sizeof down);
                     }
                     pic_noise_hs_wipe(&hs);
-                    (void)rmt_lane_add(&lane, out, pic_noise_head(PIC_NOISE_REC_M2, sid, m2, mn, out));
+                    m2n = pic_noise_head(PIC_NOISE_REC_M2, sid, m2, mn, m2rec);
+                    (void)rmt_lane_add(&lane, m2rec, m2n);
                     (void)rmt_lane_flush(&r, &lane);
                     stage = 1;
                     msg.len = 0;
@@ -2808,7 +2881,7 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
                     if (pic_noise_open_record(&t, rec, n, &flag, data, &dn, &gap) != 0) {
                         continue;
                     }
-                    if (gap) {
+                    if (gap || msg.len + dn > RMT_MSG_CAP) { /* a gap, or longer than any message */
                         msg.len = 0;
                     }
                     (void)rmt_buf_add(&msg, data, dn);
@@ -2822,7 +2895,10 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
                         (void)snprintf(shown, sizeof shown, "%.3s %.3s", sas, sas + 3);
                         rmt_say(pipe_mode, "code", "name", name, "code", shown);
                         if (!pipe_mode) {
-                            printf("Pair %s? It should show %s. [y/N] ", name, shown);
+                            if (isatty(STDIN_FILENO)) { /* a key pressed before the question is not its answer */
+                                (void)tcflush(STDIN_FILENO, TCIFLUSH);
+                            }
+                            printf("Pair \"%s\"? It should show %s. [y/N] ", name, shown);
                             (void)fflush(stdout);
                         }
                         stage = 2;

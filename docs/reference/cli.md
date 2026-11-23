@@ -135,7 +135,7 @@ both work beside the pic that runs it, the terminal included.
 
 - `pic remote`: serve every paired phone through the relay, in the foreground, until Ctrl-C. Asks
   for the credential store's passphrase on the terminal at every start; one runs per user.
-- `pic remote pair`: show a QR code and address (good once, for ten minutes), then ask `Pair NAME?
+- `pic remote pair`: show a QR code and address (good once, for ten minutes), then ask `Pair "NAME"?
   It should show 333 054. [y/N]` when the phone answers; the digits must match the phone's.
 - `pic remote devices [--json]`: the paired phones (id, name, paired, last seen) and whether `pic
   remote` is running.

@@ -471,7 +471,7 @@ int pic_noise_open_record(pic_noise_transport *t, const unsigned char *rec, size
     for (int i = 0; i < 8; i++) {
         c = (c << 8) | rec[1 + PIC_NOISE_SID + (size_t)i];
     }
-    if (c >= (1ull << 62) || (int64_t)c <= t->last) { /* a replay or a duplicate, dropped before decryption */
+    if (c >= (1ull << 32) || (int64_t)c <= t->last) { /* past 2^32, as the page, a replay or a duplicate: dropped unread */
         return -1;
     }
     body = len - head - 16;

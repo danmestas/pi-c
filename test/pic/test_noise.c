@@ -231,6 +231,12 @@ static void test_session(void) {
         }
     }
     assert(pic_noise_open_record(&pic, rec, rn, &flag, out, &n, &gap) == 0);
+    /* counters stop at 2^32, as the page's do: 2^32 - 1 is taken, 2^32 is dropped */
+    phone.send_n = (1ull << 32) - 1;
+    rn = pic_noise_record(&phone, 1, "{}", 2, rec);
+    assert(pic_noise_open_record(&pic, rec, rn, &flag, out, &n, &gap) == 0);
+    rn = pic_noise_record(&phone, 1, "{}", 2, rec);
+    assert(pic_noise_open_record(&pic, rec, rn, &flag, out, &n, &gap) == -1);
     unhex(v("$.session.sid"), sid);
     rn = pic_noise_head(PIC_NOISE_REC_RESET, sid, NULL, 0, rec);
     same_hex("reset", rec, rn, "$.session.reset");

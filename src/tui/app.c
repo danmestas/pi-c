@@ -4005,7 +4005,7 @@ static void rc_render(app *a) {
         } else if (a->rc_stage == RC_ANSWERED) {
             rc_page_add(&page, &len, "Telling the phone\xe2\x80\xa6\n");
         } else if (a->rc_stage == RC_CODE) {
-            (void)snprintf(line, sizeof line, "Pair %s? It should show %s. [y/N]\n", a->rc_name, a->rc_code);
+            (void)snprintf(line, sizeof line, "Pair \"%s\"? It should show %s. [y/N]\n", a->rc_name, a->rc_code);
             rc_page_add(&page, &len, line);
             rc_page_add(&page, &len, "Say y only if the phone shows the same six digits.\n");
         } else if (!a->rc_url[0]) {

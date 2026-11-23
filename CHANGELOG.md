@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-23
+
+- Remote control pairing is harder to interfere with: a phone that reconnects mid-pairing still pairs, a second phone scanning the same code cannot take the pairing over, a key pressed before `Pair "NAME"? [y/N]` is not taken as its answer, and the phone's name is shown quoted with control and bidi characters replaced; a phone that does not start a new session when asked is disconnected.
+
 ## 2026-11-22
 
 - Pair a phone with `/rc` or `pic remote pair` and drive pic from it through a relay with `pic remote`: list your conversations, follow one, send a prompt, steer, follow up and stop. Everything is end-to-end encrypted; the relay at remote.zeitforge.app is by invitation. See `pic help remote-control`. The ssh QR code of `/rc` and `pic rc` now holds the Mac's Tailscale address, for a phone that does not use Tailscale's DNS. `/rc` turns remote control on, keeping it running after pic exits, and shows whether it is connected; `pic remote status` and `pic remote stop` do the same in a shell. The Mac and the phone drive a conversation at once, the phone's messages marked with its name; the phone can start a new conversation in any workspace; and `pic remote` reconnects on its own after sleep, a lost network or a relay restart, losing and repeating nothing.
