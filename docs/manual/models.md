@@ -38,6 +38,23 @@ opens its login when you send. If the new model does not offer the
 thinking level you had, the line names the level it uses instead. `pic models --json` carries the
 same mark as `key`.
 
+## Saved endpoints
+
+An OpenAI-compatible server you run or reach, such as a local proxy, can be saved by its address
+instead of written into `models.json`: `pic endpoints add proxy http://127.0.0.1:8317/v1`, or "Add
+an endpoint" in `/model`. pic fetches the server's model list (`URL/models`) then, and again only
+when you ask, with `pic endpoints refresh [NAME]` or "Refresh endpoint models" in the picker. Its
+models join the picker, `pic models` and RPC as `NAME/MODEL`, marked "from NAME", and requests to
+them go to the server's chat completions. A key, if the server needs one, is typed with `--key`
+(echo off, or a line of stdin) and sealed in the credential store under the endpoint's name.
+
+An endpoint never replaces a provider: its name cannot be one pic already has, and adding one
+changes no other model, key or your default. Choosing one of its models is like choosing any
+other: with `rememberModel` on, new conversations start on it. A failed refresh keeps the list
+it had and `pic endpoints list` says why. pic lists what the server says it has and does not
+check that each model answers; one it cannot serve fails when you send to it. `pic endpoints
+remove NAME` forgets the endpoint and its key.
+
 ## Thinking
 
 `--thinking LEVEL` takes off, minimal, low, medium, high, xhigh or max, as the model supports them.

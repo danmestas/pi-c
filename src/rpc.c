@@ -410,16 +410,21 @@ char *pic_rpc_model_json(const char *name, const char *display) {
     pic_model m;
     char err[PIC_ERR_CAP];
     sqlite3_stmt *q = NULL;
+    sqlite3 *db = R.mem, *own = NULL; /* outside the RPC server (pic remote), a connection of its own */
     char *out = NULL;
-    if (!R.mem || pic_model_resolve(name, &m, err, sizeof err) != 0) {
+    if (pic_model_resolve(name, &m, err, sizeof err) != 0) {
         return NULL;
     }
-    if (sqlite3_prepare_v2(R.mem,
+    if (!db && sqlite3_open(":memory:", &own) == SQLITE_OK) {
+        db = own;
+    }
+    if (!db || sqlite3_prepare_v2(db,
                            "SELECT json_object('id', ?1, 'name', ?2, 'api', ?3, 'provider', ?4, 'baseUrl', ?5,"
                            " 'reasoning', json(iif(?6, 'true', 'false')), 'input', json(iif(?7, '[\"text\",\"image\"]', '[\"text\"]')),"
                            " 'contextWindow', ?8, 'maxTokens', ?9, 'cost', json_object('input', ?10, 'output', ?11,"
                            " 'cacheRead', ?12, 'cacheWrite', ?13))",
                            -1, &q, NULL) != SQLITE_OK) {
+        sqlite3_close(own);
         return NULL;
     }
     sqlite3_bind_text(q, 1, m.id, -1, SQLITE_STATIC);
@@ -439,6 +444,7 @@ char *pic_rpc_model_json(const char *name, const char *display) {
         out = strdup((const char *)sqlite3_column_text(q, 0));
     }
     sqlite3_finalize(q);
+    sqlite3_close(own);
     return out;
 }
 
@@ -550,13 +556,13 @@ static void rpc_use_model(const char *name) {
     free(saved);
 }
 
-static int levels_json(char *out, size_t cap) {
+int pic_rpc_levels(const char *model, char *out, size_t cap) {
     pic_model m;
     char err[PIC_ERR_CAP];
     const char *levels[PIC_THINKING_LEVELS];
     int n;
     size_t used = 0;
-    if (pic_model_resolve(R.model, &m, err, sizeof err) != 0) {
+    if (pic_model_resolve(model, &m, err, sizeof err) != 0) {
         n = PIC_THINKING_LEVELS;
         for (int i = 0; i < n; i++) {
             levels[i] = pic_thinking_names[i];
@@ -573,6 +579,8 @@ static int levels_json(char *out, size_t cap) {
     }
     return n;
 }
+
+static int levels_json(char *out, size_t cap) { return pic_rpc_levels(R.model, out, cap); }
 
 /* ---- scoped models (Ctrl+P's scope, as the terminal cycles it) -------------- */
 
@@ -673,15 +681,12 @@ static void get_state(pic_store *s, const char *line) {
 
 /* Pi's getSessionStats over the conversation's path: message counts, the
  * tokens and cost of its replies and summaries, and the context in use. */
-static void session_stats(pic_store *s, const char *line) {
-    char *e = rpc_entries(s), *base = NULL, *data = NULL, usage[160] = "";
+/* get_session_stats' data over E (pic_pi_entries' array) for SESSION and MODEL; takes E. */
+static char *stats_of(pic_store *s, char *e, const char *session, const char *model) {
+    char *base = NULL, *data = NULL, usage[160] = "";
     pic_model m;
     char err[PIC_ERR_CAP];
-    if (!e) {
-        fail(line, "get_session_stats", s->err);
-        return;
-    }
-    base = sqlv("WITH e(i, v) AS (SELECT key, value FROM json_each(?1)),"
+    base = sqlv_on(s->db, "WITH e(i, v) AS (SELECT key, value FROM json_each(?1)),"
                 " m(r, msg) AS (SELECT json_extract(v, '$.message.role'), json_extract(v, '$.message') FROM e"
                 "   WHERE json_extract(v, '$.type') = 'message'),"
                 " u(x) AS (SELECT json_extract(msg, '$.usage') FROM m WHERE r = 'assistant' UNION ALL"
@@ -701,10 +706,10 @@ static void session_stats(pic_store *s, const char *line) {
                 "   'total', coalesce(sum(json_extract(x, '$.input')), 0) + coalesce(sum(json_extract(x, '$.output')), 0)"
                 "     + coalesce(sum(json_extract(x, '$.cacheRead')), 0) + coalesce(sum(json_extract(x, '$.cacheWrite')), 0)),"
                 " 'cost', coalesce(sum(json_extract(x, '$.cost.total')), 0)) FROM u",
-                e, R.sid);
+                e, session);
     /* contextUsage: unknown (null) after a compaction until a reply comes back. */
-    if (pic_model_resolve(R.model, &m, err, sizeof err) == 0 && m.context_window > 0) {
-        char *fresh = sqlv("WITH e(i, v) AS (SELECT key, value FROM json_each(?1)),"
+    if (pic_model_resolve(model, &m, err, sizeof err) == 0 && m.context_window > 0) {
+        char *fresh = sqlv_on(s->db, "WITH e(i, v) AS (SELECT key, value FROM json_each(?1)),"
                            " c(ci) AS (SELECT max(i) FROM e WHERE json_extract(v, '$.type') = 'compaction')"
                            " SELECT (SELECT ci FROM c) IS NULL OR EXISTS (SELECT 1 FROM e, c WHERE e.i > c.ci"
                            "  AND json_extract(v, '$.message.role') = 'assistant'"
@@ -716,7 +721,7 @@ static void session_stats(pic_store *s, const char *line) {
         sqlite3_stmt *q = NULL;
         if (sqlite3_prepare_v2(s->db, "SELECT coalesce(max(id), 0) FROM pic_submission WHERE session_id = ?", -1, &q, NULL) ==
             SQLITE_OK) {
-            sqlite3_bind_text(q, 1, R.sid, -1, SQLITE_STATIC);
+            sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
             own = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int64(q, 0) : 0;
         }
         sqlite3_finalize(q);
@@ -732,12 +737,33 @@ static void session_stats(pic_store *s, const char *line) {
         free(fresh);
     }
     if (base && usage[0]) {
-        data = sqlv("SELECT json_set(?1, '$.contextUsage', json(?2))", base, usage);
+        data = sqlv_on(s->db, "SELECT json_set(?1, '$.contextUsage', json(?2))", base, usage);
     }
-    ok(line, "get_session_stats", data ? data : base ? base : "{}");
-    free(data);
-    free(base);
     free(e);
+    if (data) {
+        free(base);
+        return data;
+    }
+    if (!base) {
+        (void)snprintf(s->err, sizeof s->err, "out of memory");
+    }
+    return base;
+}
+
+char *pic_rpc_session_stats(pic_store *s, const char *session, const char *model) {
+    char *e = pic_pi_entries(s, session);
+    return e ? stats_of(s, e, session, model) : NULL;
+}
+
+static void session_stats(pic_store *s, const char *line) {
+    char *e = rpc_entries(s), *data;
+    if (!e) {
+        fail(line, "get_session_stats", s->err);
+        return;
+    }
+    data = stats_of(s, e, R.sid, R.model);
+    ok(line, "get_session_stats", data ? data : "{}");
+    free(data);
 }
 
 static void get_entries(pic_store *s, const char *line) {
