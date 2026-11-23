@@ -76,7 +76,7 @@ pic ask 'first question' > /dev/null 2> "$T/ask.err" || fail "ask: $(cat "$T/ask
 pic rc --ssh > "$T/ssh.out" || fail "pic rc --ssh: exit $?"
 grep -qF 'ssh -t ' "$T/ssh.out" || fail "pic rc --ssh: no command: $(cat "$T/ssh.out")"
 grep -qF 'Remote Login' "$T/ssh.out" || fail "pic rc --ssh: no checks: $(cat "$T/ssh.out")"
-! grep -q '[▀▄█]' "$T/ssh.out" || fail "pic rc --ssh: a QR code"
+! grep -qF -e '▀' -e '▄' -e '█' "$T/ssh.out" || fail "pic rc --ssh: a QR code"
 drive ssh 100 40 <<'EOF2'
 expect pic fake/m
 send /rc ssh\r
@@ -152,7 +152,7 @@ LINK=$(pic rc --link) || fail "pic rc --link: exit $?"
 case "$LINK" in "$BASE/#s="*"/$SID&c="*) ;; *) fail "pic rc --link: $LINK (session $SID)" ;; esac
 pic rc > "$T/paired.out"
 grep -qF "$LINK" "$T/paired.out" || fail "pic rc: no link: $(cat "$T/paired.out")"
-grep -q '[▀▄█]' "$T/paired.out" || fail "pic rc: no QR code"
+grep -qF -e '▀' -e '▄' -e '█' "$T/paired.out" || fail "pic rc: no QR code"
 grep -qF 'pic remote is not running' "$T/paired.out" || fail "pic rc: running: $(cat "$T/paired.out")"
 printf 'PASS: pic rc prints the phone page address for the conversation and its QR code\n'
 
