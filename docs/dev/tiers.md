@@ -61,7 +61,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 47 |
-| bundled | 49 |
+| bundled | 51 |
 | client | 36 |
 | root | 1 |
 | data | 6 |
@@ -205,6 +205,8 @@ Generated; do not edit between the markers.
 | `src/tui/width.h` | client | - | os | width interface |
 | `src/userdb.c` | core | - | durability | the user database |
 | `src/userdb.h` | core | - | durability | user database interface |
+| `src/webpush.c` | bundled | - | vendor | Web Push to a phone: the VAPID token and the request on noise.c's cryptography, and its outcome (pic remote) |
+| `src/webpush.h` | bundled | - | vendor | Web Push interface |
 | `src/xfer.c` | core | - | os | transfer of the store between machines |
 | `src/xfer.h` | core | - | os | transfer interface |
 <!-- tiers:end -->
