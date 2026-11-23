@@ -82,7 +82,7 @@ in_order "$T/off.tx" '\e[?1049h' '\e[?1007l' '\e[?1007h' '\e[?1049l' > /dev/null
 printf 'PASS: the mouse setting off draws fullscreen without tracking or alternate scroll\n'
 
 # Apple's Terminal never passes Cmd-C to the program, and copies only its own selection: the mouse setting's
-# default (auto) leaves the mouse to it there, says so at start, and /mouse on still takes it; on overrides auto.
+# default (auto) leaves the mouse to it there, says so the first time, and /mouse on still takes it; on overrides auto.
 (
     export TERM_PROGRAM=Apple_Terminal
     drive apple 24 <<'EOF'
@@ -94,6 +94,11 @@ send \e
 wait 200
 send /mouse on\r
 expect Mouse on for this session
+send \x04\x04
+EOF
+    [ "$(pic settings mouseNoticeShown)" = true ] || fail "Terminal.app: the notice was not recorded"
+    drive apple_again 24 <<'EOF'
+expect pic fake/m
 send \x04\x04
 EOF
     pic settings mouse on
@@ -109,8 +114,9 @@ in_order "$T/apple.tx" '\e[?1049h' '\e[?1007l' 'Terminal.app: the mouse' 'Mouse 
 in_order "$T/apple.tx" 'Terminal.app: the mouse' '\e[?1000h' 'Mouse on' > /dev/null ||
     fail "Terminal.app: /mouse on did not take the mouse"
 in_order "$T/apple_on.tx" '\e[?1049h' '\e[?1000h\e[?1002h\e[?1006h' > /dev/null || fail "Terminal.app, mouse on: no tracking"
-[ "$(count "$T/apple_on.tx" 'Terminal.app: the mouse')" -eq 0 ] || fail "Terminal.app, mouse on: the notice was shown"
-printf 'PASS: in Terminal.app the mouse is left to the terminal by default, with a notice at start; on takes it\n'
+[ "$(count "$T/apple_again.tx" 'Terminal.app: the mouse')" -eq 0 ] || fail "Terminal.app: the notice was shown twice"
+[ "$(count "$T/apple_again.tx" '\e[?1000h')" -eq 0 ] || fail "Terminal.app, second start: tracking was on"
+printf 'PASS: in Terminal.app the mouse is left to the terminal by default, with a notice the first time; on takes it\n'
 
 # /mouse and Alt+M toggle it for the session; /mouse on|off sets it.
 drive toggle 24 <<'EOF'

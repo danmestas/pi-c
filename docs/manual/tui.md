@@ -54,7 +54,7 @@ reply whole. The copy is pic's, not the terminal's, so the terminal's own Cmd-C 
   Ghostty has a selection and otherwise passes the key to the program instead of failing.
 - **iTerm2**: Option-drag makes iTerm2's own selection.
 - **Terminal.app** never passes Cmd-C to the program, so pic leaves the mouse to it by default (the
-  `mouse` setting's auto) and says so once at start: Terminal's selection, Cmd-C and
+  `mouse` setting's auto) and says so the first time: Terminal's selection, Cmd-C and
   Cmd-double-click on a URL work as anywhere else, and the scroll keys move the transcript.
   `/mouse on` gives pic the wheel and drag-to-copy for the session, and Fn-drag then still makes
   Terminal's own selection; `pic settings mouse on` keeps it.

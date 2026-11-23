@@ -8520,11 +8520,13 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)tui_git_branch(o->workspace, a.branch, sizeof a.branch);
     startup_header(&a);
     warn_flush(&a);
-    if (full && mouse_left) {
+    char *told = full && mouse_left ? cl_setting("mouseNoticeShown") : NULL;
+    if (full && mouse_left && !(told && strcmp(told, "true") == 0) && cl_setting_set("mouseNoticeShown", "true") == 0) {
         notice(&a, DIM,
                "Terminal.app: the mouse is left to the terminal, so its selection and Cmd-C work; /mouse on gives pic "
                "the wheel and drag-to-copy. pic settings mouse on keeps it.");
     }
+    free(told);
     if (o->resume) {
         const char *args[] = {"sessions", "--json", NULL};
         char *out = NULL;
