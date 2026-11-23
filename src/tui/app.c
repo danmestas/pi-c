@@ -1034,7 +1034,7 @@ static const char *editor_border(app *a) {
 #else
 #define LINK_CLICK "Ctrl-click"
 #endif
-static void mouse_apply(app *a);
+static int mouse_apply(app *a);
 static void mouse_set(app *a, int on);
 static void mouse_take_back(app *a);
 
@@ -3751,8 +3751,9 @@ static const struct {
     {"fullscreenScrollbar", "Fullscreen scrollbar", {"auto", "always", "hidden"}},
     {"fullscreenCopyOnSelect", "Fullscreen copy on select", {"true", "false"}},
     {"fullscreenWheelScrollLines", "Fullscreen wheel scrolling", {"auto", "1", "2", "3", "5", "10"}},
-    /* pic's: fullscreen tracks the mouse, or leaves it to the terminal (Alt+M, /mouse for a session) */
-    {"mouse", "Mouse", {"on", "off"}},
+    /* pic's: fullscreen tracks the mouse, or leaves it to the terminal (Alt+M, /mouse for a session); auto is
+     * on except in Apple's Terminal (mouse_auto) */
+    {"mouse", "Mouse", {"auto", "on", "off"}},
     /* Not a fullscreen setting, but cycled the same way: Pi's toolExecution. */
     {"toolExecution", "Tool execution", {"parallel", "sequential"}},
     {"hyperlinks", "Hyperlinks", {"auto", "on", "off"}},
@@ -3826,7 +3827,7 @@ static void fs_cycle(app *a, const char *key) {
         free(cur);
         (void)cl_setting_set(key, fs_settings[i].values[(j + 1) % n]);
         if (strcmp(key, "mouse") == 0) {
-            mouse_apply(a);
+            (void)mouse_apply(a);
         }
         if (strcmp(key, "tuiMode") == 0) {
             int full = strcmp(fs_settings[i].values[(j + 1) % n], "fullscreen") == 0;
@@ -7707,13 +7708,23 @@ static void mouse_take_back(app *a) {
     }
 }
 
-/* The mouse setting, at start and when /settings changes it. */
-static void mouse_apply(app *a) {
+/* The mouse setting auto: on, except in Apple's Terminal, which never passes Cmd-C to the program and copies only
+ * its own selection, so with the mouse taken Cmd-C beeps; left to it, its selection, Cmd-C and Cmd-double-click
+ * work. Inside tmux TERM_PROGRAM is tmux's. */
+static int mouse_auto(void) {
+    const char *tp = getenv("TERM_PROGRAM");
+    return !(tp && strcmp(tp, "Apple_Terminal") == 0);
+}
+
+/* The mouse setting, at start and when /settings changes it. 1 when auto left the mouse to the terminal. */
+static int mouse_apply(app *a) {
     char *v = fs_setting("mouse");
-    a->mouse_on = !v || strcmp(v, "off") != 0;
+    int automatic = !v || strcmp(v, "auto") == 0;
+    a->mouse_on = automatic ? mouse_auto() : strcmp(v, "off") != 0;
     a->mouse_released = 0;
     free(v);
     mouse_sync(a);
+    return automatic && !a->mouse_on;
 }
 
 /* Alt+M and /mouse: capture on or off for this session (ON -1: the other way). */
@@ -8505,17 +8516,25 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)signal(SIGINT, SIG_IGN); /* raw mode sends Ctrl+C as a key; a stray SIGINT is ignored */
     tui_term_size(STDOUT_FILENO, &a.cols, &a.rows);
     fs_apply(&a);
-    mouse_apply(&a);
+    int mouse_left = mouse_apply(&a), full;
     {
         char *mode = o->tui_mode ? strdup(o->tui_mode) : fs_setting("tuiMode");
         const char *term = getenv("TERM");
         int dumb = term && strcmp(term, "dumb") == 0; /* no alternate screen to draw on: inline */
-        (void)tui_render_fullscreen(a.r, !dumb && (!mode || strcmp(mode, "regular") != 0), a.cols, a.rows);
+        full = !dumb && (!mode || strcmp(mode, "regular") != 0);
+        (void)tui_render_fullscreen(a.r, full, a.cols, a.rows);
         free(mode);
     }
     (void)tui_git_branch(o->workspace, a.branch, sizeof a.branch);
     startup_header(&a);
     warn_flush(&a);
+    char *told = full && mouse_left ? cl_setting("mouseNoticeShown") : NULL;
+    if (full && mouse_left && !(told && strcmp(told, "true") == 0) && cl_setting_set("mouseNoticeShown", "true") == 0) {
+        notice(&a, DIM,
+               "Terminal.app: the mouse is left to the terminal, so its selection and Cmd-C work; /mouse on gives pic "
+               "the wheel and drag-to-copy. pic settings mouse on keeps it.");
+    }
+    free(told);
     if (o->resume) {
         const char *args[] = {"sessions", "--json", NULL};
         char *out = NULL;

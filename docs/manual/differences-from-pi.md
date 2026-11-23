@@ -106,8 +106,9 @@ refused key stops the terminal interface's request with a prompt to switch key, 
   covers ASCII, Latin, Greek and Cyrillic ([the terminal
   interface](tui.md#transcript-search-fullscreen)).
 - In fullscreen a right click hands the mouse to the terminal until the next key, and the `mouse`
-  setting (or `/mouse`, Alt+M) turns capture off; Pi always captures it ([the terminal
-  interface](tui.md#the-mouse)).
+  setting (or `/mouse`, Alt+M) turns capture off; by default it is off in Apple's Terminal, which
+  never passes Cmd-C to the program; Pi always captures it ([the terminal
+  interface](tui.md#copying)).
 - pic does not generate Pi's terminal-palette `system` theme ([themes](themes.md)).
 - `system` and `light/dark` ask the terminal for its background colour before falling back to Pi's
   `COLORFGBG` rule ([themes](themes.md)).
