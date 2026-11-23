@@ -58,6 +58,9 @@ int pic_install_id(char out[37]);
 /* Records that WORKSPACE uses the journal at JOURNAL (now). */
 int pic_workspace_touch(const char *workspace, const char *journal);
 
+/* How many phones are paired for remote control (picu_remote_device rows, counted unopened). */
+int pic_remote_phones(void);
+
 /* Ctrl+P's scope (picu_scoped_model): model patterns ("provider/model", or
  * with * and ?), in cycling order. Replaces the whole list; N 0 clears it. */
 int pic_scoped_set(const char *const *patterns, size_t n);

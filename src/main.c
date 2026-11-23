@@ -481,7 +481,7 @@ static void print_usage(FILE *out) {
           "  pic bash COMMAND           run and journal a command, as ! does in the terminal\n"
           "  pic attach [-i] [-c | --session ID] [--format text]   watch (and steer) a running conversation\n"
           "  pic send [--session ID] steer TEXT   steer a conversation run elsewhere (or follow_up, abort)\n"
-          "  pic remote-control | rc [--session ID]   the ssh command and QR code to drive it from a phone\n"
+          "  pic remote-control | rc [--session ID] [--ssh | --link]   open it on a paired phone (or over ssh)\n"
           "  pic remote [pair | devices | status | stop | unpair ID | reset]   phones through the relay\n"
           "\n"
           "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
@@ -1744,22 +1744,31 @@ static int attach_command(const char *argv0, const char *db, const char *workspa
     return pic_attach_main(&o);
 }
 
-/* pic remote-control | rc [--session ID]: what /remote-control shows, on
- * stdout. The conversation: --session's, else the latest when there is a
- * journal (none: the command continues the latest, -c). On a terminal the
- * QR code is drawn white on black; elsewhere dark on the page. */
+static void remote_show_qr(const char *text);
+
+/* pic remote-control | rc [--session ID] [--ssh | --link]: what /remote-control shows, on stdout:
+ * the phone page's address for the conversation and its QR code, or how to pair a phone; --link
+ * the address alone; --ssh the ssh command and its checks. The conversation: --session's, else
+ * the latest when there is a journal (none: the command continues the latest, -c). */
 static int remote_command(const char *argv0, const char *db, const char *workspace, int argc, char **argv) {
-    char self[PATH_MAX], real[PATH_MAX], sid[64] = "";
-    const char *session = NULL;
-    tui_remote r;
-    char *page;
-    int tty = isatty(STDOUT_FILENO), qr_done = 0;
-    if (argc == 2 && strcmp(argv[0], "--session") == 0) {
-        session = argv[1];
-    } else if (argc != 0) {
+    char self[PATH_MAX], real[PATH_MAX], sid[64] = "", link[2048];
+    const char *session = NULL, *ws;
+    int ssh = 0, only_link = 0, phones;
+    for (int k = 0; k < argc; k++) {
+        if (strcmp(argv[k], "--session") == 0 && k + 1 < argc) {
+            session = argv[++k];
+        } else if (strcmp(argv[k], "--ssh") == 0) {
+            ssh = 1;
+        } else if (strcmp(argv[k], "--link") == 0) {
+            only_link = 1;
+        } else {
+            return usage();
+        }
+    }
+    if (ssh && only_link) {
         return usage();
     }
-    {
+    if (!session || *session) { /* --session "": no conversation yet (the terminal's new one) */
         pic_store s;
         struct stat st;
         if (stat(db, &st) == 0 && pic_open_narrow(&s, db) == 0) {
@@ -1776,27 +1785,46 @@ static int remote_command(const char *argv0, const char *db, const char *workspa
             (void)snprintf(sid, sizeof sid, "%s", session);
         }
     }
-    self_path(argv0, self, sizeof self);
-    tui_remote_info(&r, self, realpath(workspace, real) ? real : workspace, sid);
-    if (!(page = tui_remote_page(&r))) {
-        fputs("pic: out of memory\n", stderr);
+    ws = realpath(workspace, real) ? real : workspace;
+    if (ssh) {
+        tui_remote r;
+        char *page;
+        self_path(argv0, self, sizeof self);
+        tui_remote_info(&r, self, ws, sid);
+        if (!(page = tui_remote_page(&r))) {
+            fputs("pic: out of memory\n", stderr);
+            return 1;
+        }
+        fputs(page, stdout);
+        free(page);
+        return 0;
+    }
+    {
+        char jr[PATH_MAX];
+        phones = pic_remote_link(ws, realpath(db, jr) ? jr : db, sid, link, sizeof link);
+    }
+    if (phones < 0) {
+        fputs("pic: the phone's address is too long\n", stderr);
         return 1;
     }
-    for (char *at = page, *nl; (nl = strchr(at, '\n')) != NULL; at = nl + 1) {
-        *nl = '\0';
-        if (at[0] != TUI_REMOTE_QR) {
-            puts(at);
-        } else if (tty) {
-            printf("\x1b[38;5;231;48;5;16m%s\x1b[0m\n", at + 1);
-        } else if (!qr_done) { /* dark modules as the blocks, for a light page */
-            int rows = 0;
-            char *qr = tui_remote_qr(r.url, 0, &rows);
-            fputs(qr ? qr : "", stdout);
-            free(qr);
-            qr_done = 1;
+    if (only_link) {
+        if (phones == 0) {
+            fputs("pic: no phone is paired: pic remote pair\n", stderr);
+            return 1;
         }
+        puts(link);
+        return 0;
     }
-    free(page);
+    if (phones == 0) {
+        puts("No phone is paired yet. Pair one with pic remote pair (or /rc in pic), then run pic rc again.");
+        puts("ssh instead: pic rc --ssh");
+        return 0;
+    }
+    puts(sid[0] ? "Open this conversation on your phone: scan the code with its camera, or open the address."
+                : "Open pic on your phone: scan the code with its camera, or open the address.");
+    remote_show_qr(link);
+    puts(link);
+    puts(pic_remote_running() ? "pic remote is running." : "pic remote is not running: start it with pic remote (or /rc in pic).");
     return 0;
 }
 

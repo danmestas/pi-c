@@ -270,6 +270,9 @@ typedef struct {
     tui_remote rc_info;
     app_child rc_child;
     int rc_pairing, rc_stage, rc_confirm, rc_ndev, rc_running;
+    int rc_ssh;  /* /rc ssh: the ssh page, nothing of the relay */
+    int rc_auto; /* /rc with no phone paired went straight to pairing: Esc there closes */
+    char rc_link[2048]; /* the phone page's address for this conversation, "" with no phone paired */
     long rc_cancel_ms;
     char rc_after;    /* the key that waits for the store's passphrase */
     char rc_url[1024], rc_name[80], rc_code[16], rc_note[300];
@@ -824,9 +827,18 @@ static void draw(app *a) {
         }
         menu_lines(a, &tail);
     }
-    /* footer: where (cwd, branch, conversation); then tokens, context, model */
-    tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conversation[0] ? a->conversation : "new conversation",
-                     a->cols > 0 ? (size_t)a->cols : 1, line, sizeof line);
+    /* footer: where (cwd, branch, conversation), and "remote on" while pic remote is connected
+     * (Claude Code's "/rc active"; left out when narrow); then tokens, context, model */
+    {
+        const char *mark = !a->rc_on ? NULL : strcmp(a->rc_state, "connected") == 0 ? "remote on" : "remote connecting";
+        int room = mark && a->cols >= 60 ? (int)strlen(mark) + 3 : 0;
+        tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conversation[0] ? a->conversation : "new conversation",
+                         a->cols - room > 0 ? (size_t)(a->cols - room) : 1, line, sizeof line);
+        if (room) {
+            size_t n = strlen(line);
+            (void)snprintf(line + n, sizeof line - n, " \xc2\xb7 %s", mark);
+        }
+    }
     add_fit(&tail, DIM, line, a->cols);
     ensure_level(a);
     {
@@ -4072,11 +4084,12 @@ static int run_piped(const char *const *argv, const char *input, char **out) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
 }
 
-/* /remote-control (/rc): how to reach this conversation from a phone over
- * ssh, and the phones paired through the relay. The page is the overlay's
- * data; its one row's id is the ssh command. Pairing, unpairing and reset
- * run pic remote in a child, with the store's key handed down: the store is
- * unlocked here first, as for a request. */
+/* /remote-control (/rc): remote control in one step, as Claude Code's /remote-control: with a
+ * phone paired it turns pic remote on and shows the phone page's address for this conversation
+ * and its QR code; with none it goes straight to pairing one. /rc ssh is the ssh page instead.
+ * The page is the overlay's data; its one row's id is what c copies. Pairing, unpairing and reset
+ * run pic remote in a child, with the store's key handed down: the store is unlocked here first,
+ * as for a request. */
 enum { RC_OFFER, RC_CODE, RC_ANSWERED };
 static void login_end(app *a);
 static void rc_status_load(app *a);
@@ -4136,11 +4149,45 @@ static void rc_devices_load(app *a) {
     free(out);
 }
 
-/* The overlay's page and title for where /rc is: the ssh page and the phones, or a pairing. */
+/* Appends TEXT's QR code to the page, each line marked for overlay_lines to colour. */
+static void rc_page_qr(char **page, size_t *len, const char *text) {
+    int rows = 0;
+    char *qr = tui_remote_qr(text, 1, &rows);
+    for (char *at = qr, *nl; at && (nl = strchr(at, '\n')) != NULL; at = nl + 1) {
+        char mark[2] = {TUI_REMOTE_QR, '\0'};
+        *nl = '\0';
+        rc_page_add(page, len, mark);
+        rc_page_add(page, len, at);
+        rc_page_add(page, len, "\n");
+    }
+    free(qr);
+}
+
+/* The phone page's address for this conversation, from pic rc --link (no passphrase). */
+static void rc_link_load(app *a) {
+    const char *args[] = {"rc", "--link", "--session", a->conversation, NULL};
+    char *out = NULL;
+    a->rc_link[0] = '\0';
+    if (run_sync(a, args, &out) == 0 && out) {
+        out[strcspn(out, "\r\n")] = '\0';
+        (void)snprintf(a->rc_link, sizeof a->rc_link, "%s", out);
+    }
+    free(out);
+}
+
+/* The overlay's page and title for where /rc is: the phone's address and the phones, a pairing,
+ * or the ssh page. */
 static void rc_render(app *a) {
-    char *page = NULL, line[1400];
+    char *page = NULL, line[2200];
     size_t len = 0;
-    if (a->rc_pairing) {
+    if (a->rc_ssh) {
+        char *ssh = tui_remote_page(&a->rc_info);
+        (void)snprintf(a->ov_title, sizeof a->ov_title, "Remote control over ssh  (c: copy the ssh command \xc2\xb7 esc: close)");
+        if (ssh) {
+            rc_page_add(&page, &len, ssh);
+            free(ssh);
+        }
+    } else if (a->rc_pairing) {
         (void)snprintf(a->ov_title, sizeof a->ov_title, "Pair a phone  (%s)",
                        a->rc_stage == RC_CODE ? "y: pair \xc2\xb7 n: no \xc2\xb7 esc: cancel" : "esc: cancel");
         a->ov_hint[0] = '\0';
@@ -4155,69 +4202,62 @@ static void rc_render(app *a) {
         } else if (!a->rc_url[0]) {
             rc_page_add(&page, &len, "Making the pairing offer\xe2\x80\xa6\n");
         } else {
-            int rows = 0;
-            char *qr = tui_remote_qr(a->rc_url, 1, &rows);
             rc_page_add(&page, &len, "Scan this with your phone's camera to pair it with this computer (it works once, for ten "
                                 "minutes):\n");
-            for (char *at = qr, *nl; at && (nl = strchr(at, '\n')) != NULL; at = nl + 1) {
-                char mark[2] = {TUI_REMOTE_QR, '\0'};
-                *nl = '\0';
-                rc_page_add(&page, &len, mark);
-                rc_page_add(&page, &len, at);
-                rc_page_add(&page, &len, "\n");
-            }
-            free(qr);
+            rc_page_qr(&page, &len, a->rc_url);
             (void)snprintf(line, sizeof line, "%s\n", a->rc_url);
             rc_page_add(&page, &len, line);
             rc_page_add(&page, &len, "On an iPhone or iPad, open it, add the page to the Home Screen (Share, then Add to Home "
-                                "Screen), and pair from the Home Screen's page: notifications only reach a page installed "
-                                "there.\n");
+                                "Screen), open it from there and tap Pair; then check the six digits here.\n");
         }
+    } else if (a->rc_devices == 0) {
+        (void)snprintf(a->ov_title, sizeof a->ov_title, "Remote control  (p: pair a phone \xc2\xb7 esc: close)");
+        rc_page_add(&page, &len, "No phone is paired. p pairs one: the phone then opens this conversation from a link.\n");
+        rc_page_add(&page, &len, "ssh instead: /rc ssh\n");
     } else {
-        char *ssh = tui_remote_page(&a->rc_info);
-        (void)snprintf(a->ov_title, sizeof a->ov_title, "Remote control  (c: copy the ssh command \xc2\xb7 p: pair a phone \xc2\xb7 esc: close)");
-        if (ssh) {
-            rc_page_add(&page, &len, ssh);
-            free(ssh);
-        }
-        if (a->rc_on) {
-            if (strcmp(a->rc_state, "reconnecting") == 0) {
-                (void)snprintf(line, sizeof line,
-                               "\xe2\x97\x8f Remote control is on: reconnecting to %s (attempt %d, next try in %ld s)%s%s. s turns "
-                               "it off.\n",
-                               a->rc_relay, a->rc_attempts, (a->rc_retry_ms + 999) / 1000, a->rc_err[0] ? ": " : "", a->rc_err);
-            } else {
-                (void)snprintf(line, sizeof line, "\xe2\x97\x8f Remote control is on: %s%s%s. s turns it off.\n", a->rc_state,
-                               strcmp(a->rc_state, "connected") == 0 ? " to " : "",
-                               strcmp(a->rc_state, "connected") == 0 ? a->rc_relay : "");
-            }
-            rc_page_add(&page, &len, line);
+        int connected = a->rc_on && strcmp(a->rc_state, "connected") == 0;
+        (void)snprintf(a->ov_title, sizeof a->ov_title,
+                       "Remote control  (c: copy the link \xc2\xb7 s: turn %s \xc2\xb7 p: pair a phone \xc2\xb7 esc: close)",
+                       a->rc_on ? "off" : "on");
+        if (!a->rc_on) {
+            (void)snprintf(line, sizeof line, "\xe2\x97\x8b Remote control is off; s turns it on.\n");
+        } else if (strcmp(a->rc_state, "reconnecting") == 0) {
+            (void)snprintf(line, sizeof line, "\xe2\x97\x8c Remote control is on, reconnecting (attempt %d, next try in %ld s)%s%s\n",
+                           a->rc_attempts, (a->rc_retry_ms + 999) / 1000, a->rc_err[0] ? ": " : "", a->rc_err);
+        } else if (connected) {
+            (void)snprintf(line, sizeof line, "\xe2\x97\x8f Remote control is on\n");
         } else {
-            rc_page_add(&page, &len, a->rc_devices ? "\xe2\x97\x8b Remote control is off; s turns it on.\n"
-                                              : "\xe2\x97\x8b Remote control is off; pair a phone (p) to turn it on.\n");
+            (void)snprintf(line, sizeof line, "\xe2\x97\x8c Remote control is on, %s\xe2\x80\xa6\n", a->rc_state[0] ? a->rc_state : "starting");
+        }
+        rc_page_add(&page, &len, line);
+        if (a->rc_link[0]) {
+            rc_page_add(&page, &len, a->conversation[0] ? "Open this conversation on your phone: scan the code with its camera, or open the link.\n"
+                                                  : "Open pic on your phone: scan the code with its camera, or open the link.\n");
+            rc_page_qr(&page, &len, a->rc_link);
+            (void)snprintf(line, sizeof line, "%s\n", a->rc_link);
+            rc_page_add(&page, &len, line);
         }
         if (a->rc_ndev < 0) {
-            rc_page_add(&page, &len, "Phones paired through the relay: unlock the credential store to list them (p, R or a "
-                                "number asks for its passphrase)\n");
-        } else if (a->rc_ndev == 0) {
-            (void)snprintf(line, sizeof line, "No phone is paired through the relay; p pairs one. pic remote is %s.\n",
-                           a->rc_running ? "running" : "not running");
+            (void)snprintf(line, sizeof line, "%d phone%s paired (unlock the credential store to see which: p, R or a number)\n",
+                           a->rc_devices, a->rc_devices == 1 ? "" : "s");
             rc_page_add(&page, &len, line);
-        } else {
-            (void)snprintf(line, sizeof line, "Phones paired through the relay (pic remote is %s; 1-%d then y unpairs one, R "
-                           "then y resets):\n", a->rc_running ? "running" : "not running", a->rc_ndev);
-            rc_page_add(&page, &len, line);
+        } else if (a->rc_ndev > 0) {
+            rc_page_add(&page, &len, a->rc_ndev == 1 ? "Paired (1 then y unpairs it, R then y resets):\n"
+                                                   : "Paired (a number then y unpairs one, R then y resets):\n");
             for (int i = 0; i < a->rc_ndev; i++) {
-                (void)snprintf(line, sizeof line, "  %d  %.8s  %s, %s\n", i + 1, a->rc_dev[i], a->rc_devname[i], a->rc_devseen[i]);
+                (void)snprintf(line, sizeof line, "  %d  %s, %s\n", i + 1, a->rc_devname[i], a->rc_devseen[i]);
                 rc_page_add(&page, &len, line);
             }
         }
+        rc_page_add(&page, &len, "ssh instead: /rc ssh\n");
+    }
+    if (!a->rc_ssh && !a->rc_pairing) {
         if (a->rc_confirm >= 1 && a->rc_confirm <= a->rc_ndev) {
             (void)snprintf(a->ov_hint, sizeof a->ov_hint, "Unpair %s? [y/N]", a->rc_devname[a->rc_confirm - 1]);
         } else if (a->rc_confirm == 9) {
             (void)snprintf(a->ov_hint, sizeof a->ov_hint,
                            "Reset remote control: unpair every phone and delete its keys and mailbox? [y/N]");
-        } else if (a->ov_hint[0] != 'C') { /* "Copied the command" stays */
+        } else if (a->ov_hint[0] != 'C') { /* "Copied ..." stays */
             a->ov_hint[0] = '\0';
         }
     }
@@ -4231,23 +4271,43 @@ static void rc_render(app *a) {
 
 static void rc_key(app *a, char c);
 
-static void remote_open(app *a) {
+static void remote_open(app *a, const char *arg) {
     char real[PATH_MAX];
-    tui_remote_info(&a->rc_info, a->o->self, realpath(a->o->workspace, real) ? real : a->o->workspace, a->conversation);
-    ov_open(a, OV_REMOTE, "Remote control", "");
-    ov_add(a, "", a->rc_info.command, 0);
-    ov_refilter(a);
+    if (*arg && strcmp(arg, "ssh") != 0) {
+        notice(a, RED, "/rc takes nothing, or ssh");
+        return;
+    }
+    a->rc_ssh = *arg != '\0';
+    a->rc_auto = 0;
     a->rc_confirm = 0;
     a->rc_note[0] = '\0';
-    rc_devices_load(a);
-    rc_status_load(a);
+    a->rc_link[0] = '\0';
+    if (a->rc_ssh) {
+        tui_remote_info(&a->rc_info, a->o->self, realpath(a->o->workspace, real) ? real : a->o->workspace, a->conversation);
+    }
+    ov_open(a, OV_REMOTE, "Remote control", "");
+    ov_add(a, "", a->rc_ssh ? a->rc_info.command : "", 0);
+    ov_refilter(a);
+    if (!a->rc_ssh) {
+        rc_status_load(a);
+        rc_devices_load(a);
+        if (a->rc_devices > 0) {
+            rc_link_load(a);
+        }
+    }
     rc_render(a);
     if (!a->ov_data) {
         ov_free(a);
         notice(a, RED, "out of memory");
         return;
     }
-    if (!a->rc_on && a->rc_devices > 0) { /* /rc turns remote control on */
+    if (a->rc_ssh) {
+        return;
+    }
+    if (a->rc_devices == 0) { /* nothing to turn on yet: pairing is the one step */
+        a->rc_auto = 1;
+        rc_key(a, 'p');
+    } else if (!a->rc_on) { /* /rc turns remote control on */
         rc_key(a, 'S');
     }
 }
@@ -4392,8 +4452,7 @@ static void rc_pump(app *a) {
                 free(name);
                 free(code);
             } else if (type && strcmp(type, "paired") == 0) {
-                (void)snprintf(a->rc_note, sizeof a->rc_note, "Paired %s. Run pic remote to reach this computer from it.",
-                               a->rc_name);
+                (void)snprintf(a->rc_note, sizeof a->rc_note, "Paired %s.", a->rc_name);
             } else if (type && strcmp(type, "refused") == 0) {
                 (void)snprintf(a->rc_note, sizeof a->rc_note, "Not paired.");
             } else if (type && strcmp(type, "expired") == 0) {
@@ -4428,18 +4487,27 @@ static void rc_pump(app *a) {
         memset(c, 0, sizeof *c);
         c->in = c->out = c->err = -1;
         a->rc_pairing = 0;
-        a->rc_cancel_ms = 0;
         if (a->ov == OV_REMOTE) {
-            int paired = strncmp(a->rc_note, "Paired ", 7) == 0;
+            int paired = strncmp(a->rc_note, "Paired ", 7) == 0, auto_cancelled = a->rc_auto && a->rc_cancel_ms;
             char said[sizeof a->rc_note];
+            a->rc_cancel_ms = 0;
+            a->rc_auto = 0;
             rc_devices_load(a);
             rc_status_load(a);
+            if (auto_cancelled && a->rc_devices == 0) { /* Esc on /rc's own pairing: back to the conversation */
+                ov_free(a);
+                return;
+            }
             if (paired && !a->rc_on) { /* the first phone: remote control goes on */
                 (void)snprintf(said, sizeof said, "%s", a->rc_note);
                 rc_toggle(a, 1);
                 (void)snprintf(a->rc_note, sizeof a->rc_note, "%s Remote control is on.", said);
             }
+            if (a->rc_devices > 0) {
+                rc_link_load(a);
+            }
         }
+        a->rc_cancel_ms = 0;
     }
     if (a->ov == OV_REMOTE) {
         rc_render(a);
@@ -4562,9 +4630,16 @@ static void rcp_tick(app *a) {
             a->rcp_restart_at = now + 30000;
         }
     }
-    if (a->ov == OV_REMOTE && !a->rc_pairing && !a->lg && now - a->rc_status_at > 2000) {
+    if (a->ov == OV_REMOTE && !a->rc_ssh && !a->rc_pairing && !a->lg && now - a->rc_status_at > 2000) {
         rc_status_load(a);
         rc_render(a);
+    } else if (a->ov != OV_REMOTE && now - a->rc_status_at > 10000) { /* the footer's "remote on" */
+        a->rc_status_at = now;
+        if (a->rc_on || a->rcp_want || pic_remote_phones() > 0) {
+            rc_status_load(a);
+        } else {
+            a->rc_on = 0;
+        }
     }
 }
 
@@ -5078,10 +5153,11 @@ static void overlay_key(app *a, const tui_key *k) {
         if (a->ov == OV_REMOTE) {
             if (a->rc_pairing) {
                 rc_pair_key(a, k->text[0]);
-            } else if (!a->rc_confirm && (k->text[0] == 'c' || k->text[0] == 'C') && a->ov_n) {
-                copy_text(a->ov_id[0]);
-                (void)snprintf(a->ov_hint, sizeof a->ov_hint, "Copied the command to the clipboard");
-            } else {
+            } else if (!a->rc_confirm && (k->text[0] == 'c' || k->text[0] == 'C') && (a->rc_ssh || a->rc_link[0])) {
+                copy_text(a->rc_ssh ? a->rc_info.command : a->rc_link);
+                (void)snprintf(a->ov_hint, sizeof a->ov_hint, a->rc_ssh ? "Copied the command to the clipboard"
+                                                                        : "Copied the link to the clipboard");
+            } else if (!a->rc_ssh) {
                 rc_key(a, k->text[0]);
             }
         } else if (a->ov == OV_SHARE) { /* y / N */
@@ -5170,7 +5246,7 @@ static const struct {
     {"export", "[FILE.html | DIR]", "write this conversation as a web page (or Pi session files into DIR)"},
     {"import", "FILE", "import a Pi session file as a conversation"},
     {"share", "", "share this conversation as a secret gist"},
-    {"remote-control", "", "watch and steer this conversation from a phone over ssh (also /rc)"},
+    {"remote-control", "[ssh]", "open this conversation on your phone: a link and QR code, or pairing (also /rc)"},
     {"reload", "", "reload project instructions, skills, prompt templates, the model catalog, keybindings and themes"},
     {"trust", "[yes|no]", "save the workspace trust decision"},
     {"changelog", "", "show what changed"},
@@ -6878,7 +6954,7 @@ static void app_command(app *a, char *line) {
             notice(a, DIM, "bug %lld recorded in ~/.pic/pic.sqlite (table picu_bug); nothing was sent", id);
         }
     } else if (strcmp(line, "/remote-control") == 0 || strcmp(line, "/rc") == 0) {
-        remote_open(a);
+        remote_open(a, arg);
     } else if (strcmp(line, "/login") == 0) {
         login(a, arg);
     } else if (strcmp(line, "/logout") == 0) {
@@ -7965,7 +8041,7 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.fw_on && a.fw.out >= 0) {
             p[n++] = (struct pollfd){a.fw.out, POLLIN, 0};
         }
-        if ((a.fw_on || a.rcp_want || a.ov == OV_REMOTE || (!a.working && a.conversation[0])) && (timeout < 0 || timeout > 500)) {
+        if ((a.fw_on || a.rcp_want || a.rc_on || a.ov == OV_REMOTE || (!a.working && a.conversation[0])) && (timeout < 0 || timeout > 500)) {
             timeout = 500; /* the follower's start and end, pic remote's, /rc's state */
         }
         if ((a.refreshing || a.keychk_on) && timeout < 0) {

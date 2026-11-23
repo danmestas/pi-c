@@ -12,7 +12,12 @@
 /* Body bytes as they arrive. Nonzero stops the response; feed returns it. */
 typedef int (*pic_http_body_fn)(void *ctx, const char *bytes, size_t n);
 
-typedef struct {
+typedef struct pic_http_resp pic_http_resp;
+/* The final response's headers are in (R's status and headers set), before any body byte.
+ * Nonzero stops the response; feed returns it. */
+typedef int (*pic_http_head_fn)(void *ctx, const pic_http_resp *r);
+
+struct pic_http_resp {
     int state;               /* internal */
     int status;              /* final status code, once headers are done */
     char retry_after[32];    /* Retry-After value, if any */
@@ -26,6 +31,7 @@ typedef struct {
      * lowercased; what does not fit is dropped whole. */
     char ratelimit[1024];
     pic_http_body_fn on_body;
+    pic_http_head_fn on_head; /* NULL unless set after pic_http_resp_init; gets ctx too */
     void *ctx;
     char line[8192];
     size_t line_len;
@@ -33,7 +39,7 @@ typedef struct {
     unsigned long long remaining; /* bytes left of the body or chunk */
     int chunked, has_length, body_started;
     char err[160];
-} pic_http_resp;
+};
 
 void pic_http_resp_init(pic_http_resp *r, pic_http_body_fn on_body, void *ctx);
 /* 0, a callback's nonzero value, or -1 on a malformed response (r->err). */

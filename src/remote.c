@@ -658,6 +658,16 @@ static int rmt_stream_body(void *ctx, const char *bytes, size_t n) {
     return rc < 0 ? 1 : rc;
 }
 
+/* A 200 to the stream's GET is a connection, though the relay may say nothing for 15 s. */
+static int rmt_stream_head(void *ctx, const pic_http_resp *r) {
+    rmt_stream *s = ((void **)ctx)[0];
+    if (r->status == 200 && atomic_load(&s->state) != RMT_CONN_CONNECTED) {
+        atomic_store(&s->attempts, 0);
+        atomic_store(&s->state, RMT_CONN_CONNECTED);
+    }
+    return 0;
+}
+
 static int rmt_idle_s(void) {
 #ifdef PIC_FAULTS
     if (getenv("PIC_TEST_RC_IDLE")) { /* the soak test's seam: a dead stream noticed in seconds */
@@ -690,6 +700,7 @@ static void *rmt_stream_main(void *arg) {
             break;
         }
         pic_http_resp_init(&r, rmt_stream_body, ctx);
+        r.on_head = rmt_stream_head;
         atomic_store(&s->state, RMT_CONN_CONNECTING);
         rc = pic_http_get(net, s->url, hdrs, s->last[0] ? 3 : 2, &r, rmt_idle_s(), 900, err, sizeof err);
         pic_sse_free(&p);
@@ -2997,16 +3008,72 @@ static char *rmt_status_read(void) {
     return n ? strdup(buf) : NULL;
 }
 
-/* How many phones are paired: the rows, counted without opening them. */
-static int rmt_device_count(void) {
+static int rmt_device_count(void) { return pic_remote_phones(); }
+
+int pic_remote_running(void) { return rmt_running_now() == 1; }
+
+/* Appends S to OUT percent-encoded but for unreserved characters and '/'; 0, or -1 when it does not fit. */
+static int rmt_link_add(char *out, size_t cap, size_t *len, const char *s, int encode) {
+    static const char hex[] = "0123456789ABCDEF";
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        int plain = !encode || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                    strchr("-._~/", c) != NULL;
+        if (*len + (plain ? 1 : 3) >= cap) {
+            return -1;
+        }
+        if (plain) {
+            out[(*len)++] = (char)c;
+        } else {
+            out[(*len)++] = '%';
+            out[(*len)++] = hex[c >> 4];
+            out[(*len)++] = hex[c & 15];
+        }
+    }
+    out[*len] = '\0';
+    return 0;
+}
+
+int pic_remote_link(const char *workspace, const char *journal, const char *session, char *out, size_t cap) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;
-    int n = 0;
-    if (db && sqlite3_prepare_v2(db, "SELECT count(*) FROM picu_remote_device", -1, &q, NULL) == SQLITE_OK &&
-        sqlite3_step(q) == SQLITE_ROW) {
-        n = sqlite3_column_int(q, 0);
+    rmt_relay r;
+    char jp[PATH_MAX], phone[32] = "";
+    size_t len = 0;
+    int n = rmt_device_count();
+    if (!cap) {
+        return -1;
+    }
+    out[0] = '\0';
+    rmt_relay_init(&r, NULL);
+    if (n == 1 && db && sqlite3_prepare_v2(db, "SELECT id FROM picu_remote_device", -1, &q, NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW && sqlite3_column_bytes(q, 0) == 16) {
+        pic_b64u_enc(sqlite3_column_blob(q, 0), 16, phone);
     }
     sqlite3_finalize(q);
+    q = NULL;
+    /* The phone names a conversation as pic remote lists it: the journal's path as picu_workspace has it. */
+    (void)snprintf(jp, sizeof jp, "%s", journal ? journal : "");
+    if (db && workspace && sqlite3_prepare_v2(db, "SELECT journal FROM picu_workspace WHERE path = ?1", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, workspace, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            (void)snprintf(jp, sizeof jp, "%s", (const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    if (rmt_link_add(out, cap, &len, r.base, 0) != 0 || rmt_link_add(out, cap, &len, "/", 0) != 0) {
+        return -1;
+    }
+    if (session && *session && jp[0]) {
+        if (rmt_link_add(out, cap, &len, "#s=", 0) != 0 || rmt_link_add(out, cap, &len, jp, 1) != 0 ||
+            rmt_link_add(out, cap, &len, "/", 0) != 0 || rmt_link_add(out, cap, &len, session, 1) != 0) {
+            return -1;
+        }
+    }
+    if (phone[0] && (rmt_link_add(out, cap, &len, strchr(out, '#') ? "&c=" : "#c=", 0) != 0 ||
+                     rmt_link_add(out, cap, &len, phone, 0) != 0)) {
+        return -1;
+    }
     return n;
 }
 
