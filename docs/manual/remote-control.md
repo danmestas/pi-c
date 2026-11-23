@@ -125,18 +125,31 @@ the invitation you were given.
 
 Run `/rc` in the terminal interface (with no phone paired it starts here; `p` pairs another), or
 `pic remote pair` in a shell. Either shows a QR code and an address, good once and for ten
-minutes. Scan it with the phone's camera. When the phone answers, pic shows its name and six
-digits:
+minutes. Scan it with the phone's camera and tap Pair this phone. When the phone answers, pic shows
+its name and six digits:
 
-    Pair "Dan's phone"? It should show 333 054. [y/N]
+    Pair "Dan's phone"? It should show 333 054.
 
-The phone shows six digits too. Say `y` only if they match; the default is no. `/rc` asks for the
-credential store's passphrase first if it has one and is locked, and Esc cancels. If the relay wants
-an invitation and `remote.invite` is not set, pairing stops and says so.
+The phone shows six digits too. Press `y` only if they match; any other key says no. `/rc` asks
+for the credential store's passphrase first if it has one and is locked, and Esc cancels. If the
+relay wants an invitation and `remote.invite` is not set, pairing stops and says so. Once paired,
+the phone opens this computer.
 
-On an iPhone or iPad, open the address in Safari, add the page to the Home Screen, and pair from
-the Home Screen page. Notifications only reach an installed page, and its storage is separate from
-Safari's, so a phone paired in Safari would have to pair again.
+On an iPhone or iPad this works in Safari. Notifications only reach the page added to the Home
+Screen, whose storage is separate from Safari's: add it there, open it, and pair it from the phone
+as a new device (below), typing the code.
+
+### Adding a device from a paired phone
+
+Nobody needs to be at the computer to add a device. On a paired phone, Add a device (in the page's
+menu) shows a QR code, its link and a code of ten letters and digits, good once and for five
+minutes, while `pic remote` runs. On the new device, scan the code, open the link, or type the code
+where the page asks for a pairing link, and tap Pair this phone. The paired phone then shows the new
+device's name and six digits; tap Approve only if the new device shows the same six digits. One
+wrong answer ends the offer.
+
+Any paired phone can do this. If a phone is lost, unpair every device (below) and pair again the
+ones you still have. `pic settings remote.phonePairing off` keeps pairing to the computer.
 
 A relay keeps up to 8 phones for one computer. `pic remote devices` lists the paired phones with
 their ids, names, when they were paired and last seen, and says whether `pic remote` is running
@@ -206,15 +219,30 @@ same way.
 - Ask for the conversation's state and messages.
 - Watch the reply as it is written, a few times a second; once it is complete the saved reply takes
   its place.
+- Scroll back: a conversation opens at its latest request, and scrolling to the top (or "Earlier
+  messages") loads five more requests at a time, back to the first.
+- Choose the model and the thinking level the next request runs on, from the buttons above the box
+  you type in. The choice lasts until a request starts with it, which then records it, so the
+  conversation goes on with it as at the terminal; restarting `pic remote` before then forgets it.
+  The models offered are the ones with a key on the computer.
+- See how full the context is, the tokens used and the cost so far, beside those buttons; they
+  update when a request ends.
+- Rename the conversation, and compact it now (the menu at the top right). Compacting waits for no
+  request: while one runs it is refused, where Pi's `/compact` would stop the request first.
+- Copy a reply.
+
+While a phone has a conversation open on its screen, pic's footer for that conversation says so:
+`remote on · NAME watching`.
 
 A paired phone can do what you can at the terminal. It can see every conversation of every
 workspace, and a prompt from it runs the model's tools as you, without any approval step a prompt
 typed here would not have: it can run shell commands. Pair only a phone you would hand the
 keyboard to, and unpair it if it is lost. Hooks run as they do locally and see where a prompt came
-from. A phone cannot sign in or out of a provider, change settings, or pair or unpair devices.
+from. A phone can add a device and unpair devices (see above and below); it cannot sign in or out of
+a provider or change settings.
 
-Other commands are not carried yet; they come later. A `pic remote` from before images were
-carried does not say it takes them, and the page then offers no attach button.
+`bash`, forking and the other commands are not carried yet; they come later. A `pic remote` from
+before images were carried does not say it takes them, and the page then offers no attach button.
 
 ### Notifications
 
@@ -243,10 +271,15 @@ the phone are not built yet, and that notification comes with them.
 ### Unpairing
 
 `pic remote unpair ID` takes the first four or more hex characters of the id from `pic remote
-devices`. It needs no passphrase, and a running `pic remote` drops that phone within a second. In
-`/rc`, press `1` to `8` for the phone, then `y`. `pic remote reset` (in `/rc`, `R` then `y`)
-unpairs every phone (a running `pic remote` tells each connected one, as unpair does), stops
-`pic remote` and deletes pic's remote keys and the mailbox at the relay.
+devices`, and `pic remote unpair --all` unpairs every phone. Neither needs a passphrase, and a
+running `pic remote` drops those phones within a second. In `/rc`, press `1` to `8` for the phone,
+then `y`. `pic remote reset` (in `/rc`, `R` then `y`) unpairs every phone (a running `pic remote`
+tells each connected one, as unpair does), stops `pic remote` and deletes pic's remote keys and the
+mailbox at the relay.
+
+On a paired phone, Devices (in the page's menu) lists the paired devices, unpairs any one of them,
+or unpairs every device, that phone included: what to do when a phone is lost and another is at
+hand.
 
 ### What the relay can and cannot see
 

@@ -149,7 +149,8 @@ both work beside the pic that runs it, the terminal included.
   the credential store at every start: with no prompt when its key is in the Keychain or the key
   file, else asking for the passphrase on the terminal; one runs per user.
 - `pic remote pair`: show a QR code and address (good once, for ten minutes), then ask `Pair "NAME"?
-  It should show 333 054. [y/N]` when the phone answers; the digits must match the phone's.
+  It should show 333 054.` when the phone answers: `y` pairs, any other key does not; the digits
+  must match the phone's.
 - `pic remote devices [--json]`: the paired phones (id, name, paired, last seen) and whether `pic
   remote` is running.
 - `pic remote status [--json]`: whether `pic remote` runs, its process, whether it is connected or
@@ -162,6 +163,7 @@ both work beside the pic that runs it, the terminal included.
 - `pic remote uninstall`: stop starting `pic remote` at login, and stop the one the system started.
 - `pic remote unpair ID`: unpair the phone whose id starts with ID (at least 4 hex characters, from
   `devices`). No passphrase; a running `pic remote` drops it within a second.
+- `pic remote unpair --all`: unpair every phone, keeping pic's remote keys and the mailbox.
 - `pic remote reset`: stop a running `pic remote`, unpair every phone and delete pic's remote keys and
   the mailbox at the relay.
 
@@ -198,6 +200,11 @@ See [remote control](../manual/remote-control.md) for the relay.
   no credit, limited, signed in or ChatGPT plan. `pic models --default NAME` and
   `pic models --thinking-default LEVEL` save the defaults.
 - `pic scoped-models [--clear | --set PATTERN...]`: the models Ctrl+P cycles.
+- `pic endpoints [list]`, `pic endpoints add NAME URL [--key]`, `pic endpoints remove NAME`,
+  `pic endpoints refresh [NAME]`: saved OpenAI-compatible servers, whose models are listed as
+  `NAME/MODEL` ([saved endpoints](../manual/models.md#saved-endpoints)). `add` fetches
+  `URL/models`; `--key` reads a key (echo off, or a line of stdin) and seals it under NAME; a
+  failed `refresh` keeps the list and exits 1.
 - `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser]`: sign in with PROVIDER's
   subscription (OpenAI: Sign in with ChatGPT) in the browser, or store an API key with `--api-key`
   (and for a provider with no sign-in). `--as LABEL` stores another API key beside the provider's

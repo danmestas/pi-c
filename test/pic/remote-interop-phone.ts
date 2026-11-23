@@ -7,11 +7,14 @@
 // it sends one more with that image, then asks pic for the image back by the reference in the
 // message's event ("image N back"). Over 1 MiB, it needs both readers to acknowledge as they read.
 // It writes DIR/code when the pairing code is up and DIR/paired once paired, and prints one line per
-// step ("opened", "listed", "followed", "live N", "prompted"); it forgets the computer when
-// DIR/unpair appears. While the prompt's reply streams it samples the replica's live text: each value
+// step ("opened", "listed", "followed", "live N", "prompted", "added link", "added code"); it forgets
+// the computer when DIR/unpair appears. Added: as a paired phone it asks pic for an offer, a second
+// device pairs with its link (then a third with a typed code, through the Worker's box), this phone
+// approves the six digits that device shows, the device opens a session, and this phone unpairs it. While the prompt's reply streams it samples the replica's live text: each value
 // must be the start of the committed reply, and the committed reply must clear it ("live N cleared").
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
-import { Connection, MemoryStore, pair } from "relay-protocol/client.js";
+import { type ClientEvent, Connection, MemoryStore, pair } from "relay-protocol/client.js";
+import { formatCode, linkOf, makeCode, offerFromCode, offerOf, sealOffer, storeBox } from "relay-protocol/code.js";
 
 const [origin, link, name, dir] = process.argv.slice(2) as [string, string, string, string];
 const say = (s: string) => process.stdout.write(s + "\n");
@@ -52,8 +55,10 @@ try {
   say(`paired ${pairing.picName}`);
 
   const errors: string[] = [];
+  const evs: ClientEvent[] = [];
   const conn = new Connection(deps, pairing, (e) => {
     if (e.kind === "error") errors.push(`${e.code} ${e.message ?? ""}`);
+    evs.push(e);
   });
   await conn.start();
   await until(() => conn.phase === "open", 40_000, "an open session");
@@ -110,7 +115,73 @@ try {
     if (!("data" in back) || back.data !== data || back.mimeType !== "image/png") die(`image: back: ${"error" in back ? back.error : back.data.length}`);
     say(`image ${data.length} back`);
   }
+
+  // Controls: a level for the next request, in order with what is typed; questions answered from
+  // the journal, never kept for later; the conversation's stats.
+  const level = conn.command(info.session, { type: "set_thinking_level", level: "off" });
+  await until(() => level.response, 20_000, "set_thinking_level's answer");
+  const state = conn.query(info.session, { type: "get_state" });
+  const stats = conn.query(info.session, { type: "get_session_stats" });
+  await until(() => state.response && stats.response, 20_000, "the questions' answers");
+  const sd = (state.response as { data?: { thinkingLevel?: string; model?: { id?: string } } }).data;
+  if (sd?.thinkingLevel !== "off" || typeof sd.model?.id !== "string") die(`get_state: ${JSON.stringify(state.response)}`);
+  const td = (stats.response as { data?: { userMessages?: number; tokens?: { total?: number } } }).data;
+  if (!(td?.userMessages! >= 2) || !(td.tokens?.total! > 0)) die(`get_session_stats: ${JSON.stringify(stats.response)}`);
+  if (conn.commands.has(state.key)) die("a question was kept after its answer");
+  say(`controls ${sd.model.id} ${sd.thinkingLevel} ${td.userMessages}`);
+
+  // History: opened again, the conversation shows its latest request and says where the earlier
+  // one starts; loading it keeps every event once, the first question included.
+  conn.unfollow();
+  conn.follow(info.session);
+  const again = await until(() => (conn.replica?.synced ? conn.replica : null), 20_000, "the mark after following again");
+  if (again.earlier === undefined) die("follow: no earlier point for a conversation of two requests");
+  const latest = again.entries.length;
+  if (!conn.loadEarlier()) die("loadEarlier refused");
+  await until(() => again.synced && again.entries.length > latest, 20_000, "the earlier request");
+  const texts = again.entries.map((e) => JSON.stringify(e.event));
+  if (!texts.some((t) => t.includes("first question"))) die(`earlier: no first question in ${texts.length} events`);
+  if (new Set(again.entries.map((e, i) => `${e.seq}:${texts[i]}`)).size !== again.entries.length) die("earlier: an event twice");
+  if (again.earlier !== undefined) die(`earlier: still more before the first request: ${again.earlier}`);
+  say(`earlier ${latest} ${again.entries.length}`);
   if (errors.length) die(`errors: ${errors.join("; ")}`);
+
+  const find = <K extends ClientEvent["kind"]>(from: number, kind: K) =>
+    evs.slice(from).find((e): e is Extract<ClientEvent, { kind: K }> => e.kind === kind);
+  for (const via of ["link", "code"] as const) {
+    const from = evs.length;
+    conn.askOffer();
+    const offer = await until(() => find(from, "pair_offer"), 20_000, "pair_offer");
+    let link = offer.url;
+    if (via === "code") {
+      const code = makeCode();
+      const sealed = await sealOffer(code, offerOf(link)!);
+      const rd = { fetch: deps.fetch, origin };
+      if (!(await storeBox(rd, pairing.mailbox, pairing.channelToken, sealed.id, sealed.box, offer.expires - Date.now() / 1000))) die("code: the relay did not take the box");
+      const got = await offerFromCode(rd, formatCode(code).toLowerCase());
+      if (!("offer" in got)) die(`code: ${got.error}`);
+      link = linkOf(origin, got.offer);
+    }
+    let shown = "";
+    const store2 = new MemoryStore();
+    const deps2 = { ...deps, store: store2, push: { current: async () => null } };
+    const paired2 = pair(deps2, link, `Added by ${via}`, (s) => {
+      if (s.step === "code") shown = s.code;
+    });
+    const req = await until(() => find(from, "pair_request"), 30_000, "pair_request");
+    await until(() => shown, 10_000, "the new device's code");
+    if (req.code !== shown || req.name !== `Added by ${via}`) die(`${via}: the approving phone shows ${req.name} ${req.code}, the new device ${shown}`);
+    conn.approve(req.code);
+    const p2 = await paired2;
+    const end = await until(() => find(from, "pair_end"), 20_000, "pair_end");
+    if (end.result !== "paired" || !end.device) die(`${via}: pair_end ${JSON.stringify(end)}`);
+    const c2 = new Connection(deps2, p2, () => {});
+    await c2.start();
+    await until(() => c2.phase === "open", 40_000, `${via}: the new device's session`);
+    conn.unpairDevice(end.device);
+    await until(() => c2.phase === "unpaired", 20_000, `${via}: the new device told it is unpaired`);
+    say(`added ${via}`);
+  }
 
   await until(() => existsSync(`${dir}/unpair`), 60_000, "the go-ahead to unpair");
   await conn.forget();

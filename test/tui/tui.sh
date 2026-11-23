@@ -1187,7 +1187,7 @@ expect Fullscreen exit output     transcript
 expect Fullscreen scrollbar       auto
 expect Fullscreen copy on select  true
 expect Fullscreen wheel scrolling auto
-expect Mouse                      on
+expect Mouse                      auto
 send \e[B\e[B\e[B\e[B
 wait 200
 send \r

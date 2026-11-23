@@ -413,7 +413,7 @@ receiver does not know are ignored; a `type` it does not know is answered with
 |---|---|---|
 | `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","running","seq","title","preview","state"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}],"features":["images"]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}`. `title`, `preview` and `state` are optional (below) |
 | `event` | `session`, `seq`, `key`, `origin`, `payload` | a Pi event rebuilt from committed rows |
-| `sync` | `session`, `seq`, `key`, `payload` | a mark: the phone has everything through `seq`; `{"running":BOOL}` |
+| `sync` | `session`, `seq`, `key`, `payload` | a mark: the phone has everything through `seq`; `{"running":BOOL,"earlier":SEQ}`, `earlier` absent when the follow shows the first request |
 | `fetch` | `session`, `seq`, `payload` | the end of a `fetch`: `{"done":true}` |
 | `live` | `session`, `seq`, `payload` | the reply being streamed, as one value (below) |
 | `ack` | `key`, `session` for `+W`, `payload` | the command is committed: `{"state":"pending"}` |
@@ -462,6 +462,11 @@ mark it received.
   Every other `event` that comes from a person's message carries `origin` `local`; events with no
   sender of their own (the assistant's, tools') need none. The page shows the user's messages in
   one timeline marked "this phone", "another phone" or "the terminal".
+- **Earlier requests.** Each mark carries `earlier`, the `seq` a `sync` would start from to show
+  five more of the conversation's requests than this follow does (the seq before the first entry
+  of the oldest of them), and leaves it out when the follow already starts at the first request.
+  The phone scrolls back by sending `sync` from it, under a new key: everything after it comes
+  again, and the phone keeps showing what it had until that sync's first mark.
 - **A request's end.** `agent_end` has no entry of its own: it carries the `seq` of its request's
   last entry. A request stopped before anything after its prompt was committed ends at a `seq` a
   mark has already closed, so the phone applies an `agent_end` at its cursor, once; any other
@@ -565,11 +570,14 @@ abort, a day for a follow-up.
 
 | Commands | How | From landing |
 |---|---|---|
-| `get_state`, `get_messages`, `get_entries`, `get_tree`, `get_session_stats`, `get_last_assistant_text`, `get_fork_messages`, `get_commands`, `get_available_models`, `get_available_thinking_levels` | answered from the journal through the narrow open; no row | 1: the first two; 2: the rest |
+| `get_state`, `get_messages`, `get_entries`, `get_tree`, `get_session_stats`, `get_last_assistant_text`, `get_fork_messages`, `get_commands`, `get_available_models`, `get_available_thinking_levels` | answered from the journal through the narrow open; no row | 1: the first two; 2: `get_session_stats` and the two `get_available_` lists; later: the rest |
 | `steer`, `follow_up`, `abort` | the inbox | 1 |
 | `prompt` | keyed admission, or the inbox while a request runs; `images` as above | 1; with `images`, 4 |
 | `new_session` then `prompt` | `prompt` with `session` `+W`; the response names the conversation | 2 |
-| `clear_queue`, `set_model`, `cycle_model`, `set_thinking_level`, `cycle_thinking_level`, `set_steering_mode`, `set_follow_up_mode`, `set_session_name`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`, `compact`, `bash`, `abort_bash`, `fork`, `clone`, `rewind` | the inbox, each added there as grapevine adds commands | 2 and later |
+| `set_model`, `set_thinking_level` | held by `pic remote` for the conversation's next request, as `pic --mode rpc` holds its own; that request records it | 2 |
+| `set_session_name` | the conversation's name, written as `pic --mode rpc` writes it | 2 |
+| `compact` | `pic compact --now` in a process of its own; refused while a request runs | 2 |
+| `clear_queue`, `cycle_model`, `cycle_thinking_level`, `set_steering_mode`, `set_follow_up_mode`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`, `bash`, `abort_bash`, `fork`, `clone`, `rewind` | the inbox, each added there as grapevine adds commands | later |
 | `switch_session` | not carried: the envelope's `session` selects the conversation | |
 | `export_html`, `extension_ui_response`, `login`, `logout`, `get_auth_status` | not carried; answered `not_available` | |
 
@@ -1081,6 +1089,17 @@ matches these.
 - The link `/rc` shows names the conversation by its id alone, `/#s=ID&c=DEVICE` (no journal path,
   so its QR code stays small and the link reveals no path); the page opens the conversation of
   its list whose name ends `/ID`. A notification's link still carries the full name (section 5).
+- Marks carry `earlier`, and a phone scrolls back with `sync` from it rather than `fetch`, which is
+  still not carried (section 4).
+- `get_session_stats`, `get_available_models` and `get_available_thinking_levels` are answered,
+  for the model the conversation's next request runs on. `set_model` (one of the available models)
+  and `set_thinking_level` are not rows: `pic remote` holds the choice in memory, reports it in
+  `get_state`, and passes it to the next request it starts there, which records it; a restart
+  before then forgets it. `set_session_name` writes the name. `compact` runs `pic compact --now` in
+  a child and answers when it ends, the same answer to its key again; while a request runs it is
+  refused, where Pi's would abort the request (section 4).
+- The phone sends the questions (`get_` commands) with a key and repeats them while a session is
+  open, but keeps them in no outbox and never orders them behind its other commands.
 - A conversation in `sessions` carries `title`, `preview` and `state`, all optional (section 4);
   the page lists by them, newest first, with a search, and heads a conversation with its title.
 - A notification's `T` is the conversation's `title`, the list's, so a lock screen shows the line
@@ -1088,3 +1107,93 @@ matches these.
 - Images (section 4): `features` in `sessions`; `images` in a phone's `prompt`; image parts in a
   person's message without their bytes; up and down `image`. Readers acknowledge as they read, and
   a `POST` with no records only acknowledges (sections 3 and 6).
+
+### Pairing from a paired phone
+
+Status: accepted, 2026-11-23. A paired phone may let a new device pair, with nobody at the
+computer; the remedy for a lost phone is unpairing every device, from the computer or from any
+paired phone. The new device's side is the pairing of section 2, unchanged; the person at the
+terminal is replaced by the paired phone that asked for the offer, over its confirmed session.
+
+Tier: bundled (in `pic remote`). Clock: os. Record: a device row, as `/rc`'s. Default: on;
+`remote.phonePairing off` refuses every request below.
+
+Up, on a confirmed session:
+
+| Message | Payload | Does |
+|---|---|---|
+| `pair_offer` | none | asks for an offer: pic makes one as `/rc` does, open 300 seconds |
+| `pair_approve` | `{"code":"NNNNNN"}` | pairs the device that is waiting, if `code` is its six digits |
+| `pair_deny` | none | refuses, or withdraws the offer |
+| `devices` | none | asks for the list of paired devices |
+| `unpair_device` | `{"device":ID}` | unpairs that device; ID is `b64u` of its 16-byte id |
+| `unpair_all` | none | unpairs every device, this one included |
+
+Down:
+
+| Message | Payload | When |
+|---|---|---|
+| `pair_offer` | `{"url","expires"}` | the offer's address (section 2's QR code), `expires` in Unix seconds |
+| `pair_request` | `{"name","code"}` | the new device has made the handshake and sent `pair_ready`; sent again on each new session of the asking phone while it waits |
+| `pair_end` | `{"result"[, "name", "device"]}` | the offer is over: `paired`, `refused`, `expired`, `failed` (5 first messages did not verify, or the relay refused), `busy` (another offer is open), `off` (the setting), `full` (8 devices) |
+| `devices` | `{"devices":[{"id","name","pairedMs","seenMs","self"}]}` | the answer to `devices`, and after each pairing or unpairing to every phone that has asked for it in its session |
+
+An unpaired device gets `unpaired`, as from the terminal. An old pic answers `error` `unknown_type`
+to each of these; the page then says the computer's pic is too old to add a device from a phone.
+
+pic keeps one offer at a time (the relay holds one pairing channel a mailbox). It belongs to the
+device that asked: `pair_approve` and `pair_deny` from any other device, or with no device
+waiting, are answered `error` `no_offer` and change nothing. A `code` that is not the waiting
+device's six digits refuses the offer: there is one try. On approval pic commits the device row,
+registers its channel and sends the new device `paired`, in section 2's order.
+
+Why this holds:
+
+- **Only a paired device can approve.** The approval arrives inside a Noise `IK` session whose
+  static key is a row in the table (section 3); an unpaired device cannot make one, and the relay
+  cannot forge or alter a transport record.
+- **A replayed approval does nothing.** A record is accepted once (the counter rule); a new
+  session has new keys; the approval names the six digits of one handshake, and an offer admits
+  one handshake and ends with it.
+- **A rival device is caught as at the terminal.** Whoever uses the offer first holds it; the
+  approving phone then shows that device's name and six digits, which the new device in the
+  owner's hand is not showing, and the owner taps no. The digits come from the handshake hash of
+  the new device's own handshake with pic, so the approving phone shows exactly what pic would.
+- **The offer's secret** travels to the approving phone inside its session, so the relay sees it no
+  more than the terminal's QR code; it is shown on the phone's screen for the new device to scan.
+- **The trade.** A paired phone can now add a device; before, only the computer could. A stolen,
+  unlocked phone could already run commands as the owner (section 9), so this adds no power it
+  lacked, but the device it adds outlives the stolen phone's own unpairing. The remedy is
+  `unpair_all` from any paired phone or `pic remote unpair --all` at the computer, then pairing
+  the phones that remain; `remote.phonePairing off` keeps adding devices at the computer only.
+
+**A code to type.** For a device that cannot scan the paired phone's screen (the same iPhone's
+Home Screen page, a laptop), the approving phone also shows a code of 10 symbols from Crockford's
+base32 (`0-9 A-Z` without `I L O U`), shown `XXXXX-XXXXX`, read case-insensitively with `I` and
+`L` as `1`, `O` as `0`, and hyphens and spaces ignored: 50 bits. pic has no part in it:
+
+    out  = PBKDF2-HMAC-SHA256(password = the 10 symbols in upper case, salt = "pic-rc/1 code",
+                              iterations = 200000, 64 bytes)
+    I    = out[0..16]                     the lookup id, shown to the relay
+    k    = out[32..64]                    an AES-256-GCM key
+    box  = AES-256-GCM(k, iv = 12 zero bytes, aad = "pic-rc/1 code", the 122-byte offer)
+
+The approving phone stores the box with `PUT /v1/m/M/c/C/code` (its own channel's token; body
+`{"id":b64u(I),"box":b64u(box),"ttl":SECONDS}`, at most 600 seconds; only a device channel may)
+and the new device takes it with `GET /v1/code/b64u(I)`, no token: the first read answers 200
+`{"box"}` and deletes it, a miss is 404 and counts against the address as a failed token does.
+The relay holds a box in memory only, at most 600 seconds, and 1000 boxes at once (then 429). The
+key is used once, so the zero iv is safe. A relay that wanted the offer would have to search the
+code's 2^50 values at 200000 HMAC pairs each within the offer's five minutes, and an offer it
+won would still face the six digits on the approving phone: the code adds nothing a leaked QR
+code does not.
+
+The page's pairing takes fewer steps; none of this changes the wire:
+
+- A pairing link still waits for one tap ("Pair this phone") before message 1: a link is a request
+  from whoever sent it. After a pairing begun with that tap, the page opens the new computer at
+  once, with no second tap.
+- On an iPhone or iPad the page pairs in Safari directly, with no Home Screen step first. Once
+  paired it says, once, that notifications need the page on the Home Screen, and that the Home
+  Screen page is added as a new device with a code typed from this one's "Add a device".
+- Both phones show the six digits large.

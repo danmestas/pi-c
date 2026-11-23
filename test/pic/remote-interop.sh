@@ -7,7 +7,8 @@
 # (pic-relay src/protocol, test/pic/remote-interop-phone.ts) as the phone: pair, list, follow,
 # subscribe to a loopback push service, prompt a slow scripted model (the page sees the reply's live
 # text grow and the committed reply clear it; the push for the request opens and says its first
-# line), send an image over 1 MiB and get it back by its reference, unpair. Skips (exit 0) without node, the relay checkout or its
+# line), add a device by link and by typed code and unpair it, send an image over 1 MiB and get it
+# back by its reference, unpair. Skips (exit 0) without node, the relay checkout or its
 # wrangler, and with --no-faults. Usage: test/pic/remote-interop.sh [--no-faults]
 # Env: PIC, PHONE, SERVER (required), SQLITE3, PIC_RELAY_DIR (default $HOME/pic-relay), PIC_NODE,
 # PIC_INTEROP_DEADLINE (seconds the whole run may take, default 420).
@@ -278,6 +279,10 @@ printf 'PASS: the page module pairs with pic: matching codes, a yes, two device 
 serve
 await "$T/page.out" 'followed' 900
 await "$T/page.out" 'prompted' 900
+await "$T/page.out" 'earlier ' 900
+await "$T/page.out" 'added code' 900
+grep -qx 'added link' "$T/page.out" || fail "page phone: no device added by link: $(cat "$T/page.out")"
+await "$T/remote.out" 'Page Phone, Safari paired Added by code'
 await "$T/page.out" 'back' 1800
 touch "$DRV/unpair"
 gone $PG
@@ -291,6 +296,11 @@ await "$T/plog/2.req" 'Content-Length' # the image's request ends too: one push 
 [ "$(ls "$T/plog" | grep -c '\.req$')" = 2 ] || fail "page push: $(ls "$T/plog")"
 printf 'PASS: the page module saw the reply'"'"'s live text grow and the committed reply clear it; one push opened with the reply'"'"'s first line\n'
 printf 'PASS: the page module: opened a session, listed, followed (sync) and prompted the scripted model\n'
+grep -Eq '^controls [^ ]+ off [0-9]+$' "$T/page.out" || fail "page controls: $(cat "$T/page.out")"
+printf 'PASS: the page module set the level for the next request and asked the state and stats, which were not kept\n'
+grep -Eq '^earlier [0-9]+ [0-9]+$' "$T/page.out" || fail "page earlier: $(cat "$T/page.out")"
+printf 'PASS: the page module, following again, loaded the earlier request: every event once\n'
+printf 'PASS: the page module adds a device by link and by typed code: pic asks it, the digits match, its approval pairs, it unpairs it\n'
 [ "$("$SQLITE3" "$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT journal FROM picu_workspace")" "SELECT i.sz FROM pic_attachment a JOIN pic_image i ON i.hash = a.image JOIN pic_entry e ON e.seq = a.entry_seq WHERE e.body = 'what is in this'")" = "$(wc -c < "$DRV/big.png" | tr -d ' ')" ] ||
     fail "page image: not kept whole: $(cat "$T/page.out")"
 printf 'PASS: the page module sends an image over 1 MiB through the Worker, pic keeps it, and it comes back by its reference\n'
