@@ -64,7 +64,7 @@ static char *build_messages(pic_store *s, const anth_state *st, int64_t submissi
     }
     sqlite3_bind_int64(q, 1, submission);
     sqlite3_bind_text(q, 2, st->model.provider, -1, SQLITE_STATIC);
-    sqlite3_bind_text(q, 3, pic_api_name(st->model.api), -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, st->model.api, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 4, st->model.id, -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 5, st->model.image_input);
     sqlite3_bind_int64(q, 9, pic_image_budget(s, submission));
@@ -286,7 +286,7 @@ static int anthropic_reply(pic_provider *p, pic_store *s, int64_t submission, in
     out->usage = d.dec.msg.usage ? pic_strdup(d.dec.msg.usage) : NULL;
     out->request_id = request_id[0] ? pic_strdup(request_id) : NULL;
     out->provider = pic_strdup(st->model.provider);
-    out->api = pic_strdup(pic_api_name(st->model.api));
+    out->api = pic_strdup(st->model.api);
     out->model = pic_strdup(st->model.id);
     pan_dec_end(&d);
     if (!out->native || !out->neutral || !out->provider || !out->api || !out->model) {
@@ -443,6 +443,6 @@ static const pic_provider_probe anthropic_probe = {anthropic_probe_request, NULL
 
 /* Tool-call ids take the default rule: [A-Za-z0-9_-], at most 64. */
 const pic_provider_adapter pic_anthropic_adapter = {
-    PIC_API_ANTHROPIC, "anthropic-messages", anthropic_open, anthropic_cache_long, NULL,
+    "anthropic-messages", anthropic_open, anthropic_cache_long, NULL,
     anthropic_shapes,  sizeof anthropic_shapes / sizeof anthropic_shapes[0], &anthropic_probe,
 };

@@ -424,7 +424,7 @@ char *pic_rpc_model_json(const char *name, const char *display) {
     }
     sqlite3_bind_text(q, 1, m.id, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 2, display && *display ? display : m.id, -1, SQLITE_STATIC);
-    sqlite3_bind_text(q, 3, pic_api_name(m.api), -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, m.api, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 4, m.provider, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 5, m.base_url, -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 6, m.reasoning);

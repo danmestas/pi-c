@@ -7,6 +7,7 @@
 
 #include "catalog.h"
 #include "listings.h"
+#include "models.h"
 #include "prompts.h"
 #include "skills.h"
 #include "userdb.h"

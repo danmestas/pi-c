@@ -3,8 +3,6 @@
 #   name FILE WORD reason        a core file names a vendor or model (lower case)
 # Each line must still excuse something, and the line count never exceeds "# allowance:" in
 # ci/tiers.tsv. A seam that lands deletes its lines and lowers the number.
-include src/pic.h src/models.h pic.h carries pic_model in the store's request types; split a component-facing header when the first seam is cut
-include src/loop.c src/models.h loop.c prices replies and reads thinking levels from the registry; leaves with catalog rows
 include src/tui/app.c src/compact.h the client runs compaction directly; needs an RPC command
 include src/tui/app.c src/cred.h the client unlocks and stores credentials directly; unlocking stays local, the rest needs RPC commands
 include src/tui/app.c src/help.h the client shows pic help topics directly

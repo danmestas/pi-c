@@ -60,7 +60,7 @@ Generated; do not edit between the markers.
 <!-- tiers:begin -->
 | Tier | Files |
 |---|---|
-| core | 47 |
+| core | 49 |
 | bundled | 51 |
 | client | 36 |
 | root | 1 |
@@ -113,11 +113,13 @@ Generated; do not edit between the markers.
 | `src/keyprobe.h` | bundled | credential | vendor | free key check interface; pic auth status and the terminal interface call it |
 | `src/listings.c` | bundled | rpc-command | pi | get_available_models and get_commands: the catalog, the models file, templates and skills in Pi's shapes |
 | `src/listings.h` | bundled | rpc-command | pi | listings interface |
-| `src/loop.c` | core | - | durability | admission, effects, recovery, generations; runs the compaction it is told to; still holds pricing and error wording |
+| `src/loop.c` | core | - | durability | admission, effects, recovery, generations; runs the compaction it is told to; asks the model source for prices; still holds error wording |
 | `src/main.c` | root | - | durability | composition root: the one place allowed to name everything |
+| `src/model.c` | core | model | pi | the model seam: asks the registered model source what a name means and its price; Pi's thinking-level rules |
+| `src/model.h` | core | model | pi | model seam interface: the model core uses and the source a component registers |
 | `src/model_catalog.inc` | data | - | vendor | dated snapshot of the model catalog |
-| `src/models.c` | bundled | - | vendor | model registry, compat switches, thinking levels, cost formula |
-| `src/models.h` | bundled | - | vendor | model registry interface |
+| `src/models.c` | bundled | model | vendor | the model source: built-in providers, the catalog and models file, compat switches, the cost formula; registered by the root |
+| `src/models.h` | bundled | model | vendor | model source interface |
 | `src/net.c` | core | - | os | TLS transport |
 | `src/net.h` | core | - | os | transport interface |
 | `src/noise.c` | bundled | - | vendor | remote control's cryptography on BearSSL: Noise IK and IKpsk1 over P-256, records, the explicit counter, VAPID and RFC 8291 |
@@ -130,7 +132,7 @@ Generated; do not edit between the markers.
 | `src/openai_chat.h` | bundled | provider | vendor | chat adapter interface |
 | `src/openai_responses.c` | bundled | provider | vendor | OpenAI responses request shape and stream decoding |
 | `src/openai_responses.h` | bundled | provider | vendor | responses adapter interface |
-| `src/pic.h` | core | - | durability | the shared header: store, entries, generations; still includes models.h |
+| `src/pic.h` | core | - | durability | the shared header: store, entries, generations |
 | `src/platform.c` | core | - | os | the OS seam |
 | `src/platform.h` | core | - | os | OS seam interface |
 | `src/policy.h` | core | context-policy | durability | the context-policy seam: the question asked before a request and the plan core enforces |

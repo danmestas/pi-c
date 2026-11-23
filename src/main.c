@@ -2973,6 +2973,7 @@ int main(int argc, char **argv) {
     pic_cred_offer_register(offer_keeper); /* after a typed passphrase: offer to stop asking for it */
     pic_cred_oauth_register(pic_oauth_ops()); /* the subscription sign-ins (oauth_*.c) */
     pic_cred_health_register(&pic_keyhealth_ops); /* what a refusal means for the key (keyhealth.c) */
+    pic_model_source_register(&pic_models_source); /* what a model name means, and its price (models.c) */
     /* the wire APIs (provider_*.c): request building, stream decoding, id rules, shapes, cache lifetimes */
     (void)pic_provider_register(&pic_anthropic_adapter);
     (void)pic_provider_register(&pic_chat_adapter);
