@@ -132,7 +132,7 @@ chmod +x "$T/opener"
 export PIC_TEST_BROWSER="$T/opener" TERM_PROGRAM=ghostty
 # Where the link lands depends on the header above it: every row is clicked (and dragged over first).
 drags= clicks=
-for r in 1 2 3 4 5 6 7 8; do
+for r in 1 2 3 4 5 6 7 8 9 10 11; do
     drags="$drags
 send \e[<0;12;${r}M
 send \e[<32;20;${r}M
