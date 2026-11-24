@@ -80,7 +80,7 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/prune.c src/trash.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/filelog.c src/rewind.c src/listings.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/rpc_core.c src/settings.c src/inbox.c src/attach.c src/peer.c src/noise.c src/remote.c src/doctor.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/tui/panel.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/toolpar.c src/search.c src/bash.c src/context.c src/prompts.c src/verify.c \
+PIC_SRC := src/store.c src/prune.c src/trash.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/filelog.c src/rewind.c src/listings.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/rpc_core.c src/settings.c src/inbox.c src/attach.c src/peer.c src/noise.c src/remote.c src/doctor.c src/folder.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/tui/panel.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/toolpar.c src/toolreg.c src/search.c src/bash.c src/context.c src/prompts.c src/verify.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/gemini.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/provider_gemini.c src/http.c src/net.c src/xfer.c src/cred.c src/keyhealth.c src/keyprobe.c src/oauth.c src/oauth_openai.c src/oauth_openrouter.c src/webpush.c \
 	src/model.c src/models.c src/endpoints.c src/endpoints_fetch.c src/transform.c src/help.c src/main.c
@@ -476,16 +476,16 @@ PIC_DEV_ENV := ASAN_OPTIONS=detect_leaks=0 PIC="$(CURDIR)/build/pic/dev/pic" REL
 PIC_REL_ENV := PIC="$(CURDIR)/build/pic/release/pic" RELAY="$(CURDIR)/build/pic/fake_relay" PHONE="$(CURDIR)/build/pic/fake_phone" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" OAUTH="$(CURDIR)/build/pic/fake_oauth"
 
 # name:script, with a "!" suffix on the name when the release run takes --no-faults.
-PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pic/migrate.sh holders!:test/pic/holders.sh \
+PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pic/migrate.sh holders!:test/pic/holders.sh folder!:test/pic/folder.sh \
 	sessions!:test/pic/sessions.sh compact!:test/pic/compact.sh images!:test/pic/images.sh \
 	branch!:test/pic/branch.sh compact_settings:test/pic/compact_settings.sh \
 	events:test/pic/events.sh interrupt:test/pic/interrupt.sh steer:test/pic/steer.sh \
 	bash:test/pic/bash.sh chat:test/pic/chat.sh export_pi:test/pic/export_pi.sh import_claude:test/pic/import_claude.sh \
 	catalog:test/pic/catalog.sh cost:test/pic/cost.sh slash:test/pic/slash.sh projects:test/pic/projects.sh \
-	prompts:test/pic/prompts.sh skills:test/pic/skills.sh hooks!:test/pic/hooks.sh tui!:test/tui/tui.sh paste:test/tui/paste.sh themes:test/tui/themes.sh search:test/tui/search.sh settings:test/tui/settings.sh replies:test/tui/replies.sh mouse!:test/tui/mouse.sh links!:test/tui/links.sh \
+	prompts:test/pic/prompts.sh skills:test/pic/skills.sh hooks!:test/pic/hooks.sh guard!:test/pic/guard.sh tui!:test/tui/tui.sh paste:test/tui/paste.sh themes:test/tui/themes.sh search:test/tui/search.sh settings:test/tui/settings.sh replies:test/tui/replies.sh mouse!:test/tui/mouse.sh links!:test/tui/links.sh \
 	provider!:test/pic/provider.sh bench!:test/pic/bench.sh ps:test/pic/ps.sh print:test/pic/print.sh modelchoice:test/pic/modelchoice.sh endpoints!:test/pic/endpoints.sh toolset:test/pic/toolset.sh \
 	creds!:test/pic/creds.sh keysource!:test/pic/keysource.sh keys!:test/pic/keys.sh probes!:test/pic/probes.sh keyprompt!:test/tui/keyprompt.sh keyprobe:test/tui/keyprobe.sh modelpick:test/tui/modelchoice.sh lastmodel:test/tui/lastmodel.sh oauth!:test/pic/oauth.sh rpc:test/pic/rpc.sh help:test/pic/help.sh parallel!:test/pic/parallel.sh shared!:test/pic/shared.sh \
-	rewind!:test/pic/rewind.sh grapevine!:test/pic/grapevine.sh remote!:test/pic/remote.sh agent:test/pic/remote-agent.sh rc!:test/tui/rc.sh
+	rewind!:test/pic/rewind.sh registry!:test/pic/registry.sh grapevine!:test/pic/grapevine.sh remote!:test/pic/remote.sh agent:test/pic/remote-agent.sh rc!:test/tui/rc.sh
 PIC_SCRIPT_NAMES := $(foreach e,$(PIC_SCRIPTS),$(subst !,,$(firstword $(subst :, ,$(e)))))
 PIC_RUN_TARGETS := $(foreach n,$(PIC_SCRIPT_NAMES),run-$(n)-dev run-$(n)-rel)
 

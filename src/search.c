@@ -1,7 +1,7 @@
-/* The tool selection (Pi's --tools, --exclude-tools, --no-tools, --no-builtin-tools
- * and the defaultTools setting) and Pi's optional read-only tools: grep, find
- * and ls. They walk and read through the executor's list, stat and read, so
- * they work with any executor and shell out to nothing (Pi runs rg and fd).
+/* Pi's optional read-only tools: grep, find and ls, which the composition root
+ * registers (toolreg.h). They walk and read through the executor's list, stat
+ * and read, so they work with any executor and shell out to nothing (Pi runs
+ * rg and fd).
  * Only .picignore is read (ignore.c's pic_agent_excluded): the VCS ignore files
  * keep files out of commits, not out of a search. Every result is Pi's own text, limits and notices (packages/coding-agent/src/core/tools/{grep,find,ls,truncate}.ts).
  *
@@ -34,260 +34,13 @@
 #include <string.h>
 
 #include "ignore.h"
-#include "peer.h"
 #include "pic.h"
+#include "search.h"
 
 #define MAX_BYTES 51200
 #define GREP_LINE_MAX 500
 #define WALK_DEPTH 64
 #define FILE_CAP (64u << 20)
-
-/* ---- the tool selection ------------------------------------------------------ */
-
-#define NTOOLS 8
-static const char *const sr_builtin[NTOOLS] = {"read", "bash", "edit", "write", "grep", "find", "ls", "send_message"};
-static const char *const default_tools[] = {"read", "bash", "edit", "write"};
-
-static int builtin_index(const char *name);
-
-/* The default set: Pi's four, and send_message unless grapevine.sendMessage is false. */
-static void default_set(int *sel, size_t *n) {
-    *n = 0;
-    for (size_t i = 0; i < sizeof default_tools / sizeof default_tools[0]; i++) {
-        sel[(*n)++] = builtin_index(default_tools[i]);
-    }
-    if (pic_peer_default()) {
-        sel[(*n)++] = builtin_index("send_message");
-    }
-}
-
-static int configured;
-static size_t nactive;
-static int active[NTOOLS]; /* indexes into builtin, in the order tools are declared */
-
-static int builtin_index(const char *name) {
-    for (int i = 0; i < NTOOLS; i++) {
-        if (strcmp(sr_builtin[i], name) == 0) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-typedef struct {
-    char buf[2048];
-    const char *v[96];
-    size_t n;
-} search_names;
-
-/* Pi's comma list: trimmed, empty entries dropped. -1 when too long. */
-static int split_names(const char *csv, search_names *out) {
-    char *p;
-    out->n = 0;
-    if (strlen(csv) >= sizeof out->buf) {
-        return -1;
-    }
-    (void)snprintf(out->buf, sizeof out->buf, "%s", csv);
-    for (p = out->buf; *p;) {
-        char *end = strchr(p, ','), *e;
-        if (end) {
-            *end = '\0';
-        }
-        while (*p == ' ' || *p == '\t') {
-            p++;
-        }
-        e = p + strlen(p);
-        while (e > p && (e[-1] == ' ' || e[-1] == '\t')) {
-            *--e = '\0';
-        }
-        if (*p && out->n < sizeof out->v / sizeof out->v[0]) {
-            out->v[out->n++] = p;
-        }
-        if (!end) {
-            break;
-        }
-        p = end + 1;
-    }
-    return 0;
-}
-
-/* Pi's createToolNameMatcher: an entry is a name, or a pattern when it has '*'. */
-static int star_match(const char *pat, const char *s) {
-    if (!*pat) {
-        return !*s;
-    }
-    if (*pat == '*') {
-        for (;; s++) {
-            if (star_match(pat + 1, s)) {
-                return 1;
-            }
-            if (!*s) {
-                return 0;
-            }
-        }
-    }
-    return *pat == *s && star_match(pat + 1, s + 1);
-}
-
-static int entry_matches(const char *entry, const char *name) {
-    return strchr(entry, '*') ? star_match(entry, name) : strcmp(entry, name) == 0;
-}
-
-static int is_modifier(const char *e) { return e[0] == '+' || e[0] == '-'; }
-
-/* Pi's applyToolModifiers over builtin indexes in SEL. */
-static void apply_modifiers(const search_names *entries, int sel[NTOOLS], size_t *n) {
-    for (size_t i = 0; i < entries->n; i++) {
-        const char *e = entries->v[i];
-        int b;
-        size_t at;
-        if (!is_modifier(e)) {
-            continue;
-        }
-        b = builtin_index(e + 1);
-        for (at = 0; at < *n && sel[at] != b; at++) {
-        }
-        if (b < 0) {
-            continue; /* not a built-in: nothing to add or remove */
-        }
-        if (e[0] == '+' && at == *n) {
-            sel[(*n)++] = b;
-        } else if (e[0] == '-' && at < *n) {
-            memmove(sel + at, sel + at + 1, (*n - at - 1) * sizeof sel[0]);
-            (*n)--;
-        }
-    }
-}
-
-/* Pi's getToolListError. */
-static const char *list_error(const search_names *l, char *buf, size_t cap) {
-    size_t mods = 0;
-    for (size_t i = 0; i < l->n; i++) {
-        mods += is_modifier(l->v[i]) ? 1u : 0u;
-    }
-    if (mods == 0) {
-        return NULL;
-    }
-    if (mods < l->n) {
-        return "tool names cannot be mixed with +name or -name entries";
-    }
-    for (size_t i = 0; i < l->n; i++) {
-        if (strchr(l->v[i], '*')) {
-            (void)snprintf(buf, cap, "+name and -name entries take exact tool names, not patterns: %s", l->v[i]);
-            return buf;
-        }
-    }
-    return NULL;
-}
-
-int pic_toolset_configure(const char *tools, const char *exclude, int no_tools, int no_builtin, const char *saved,
-                          char *err, size_t errcap) {
-    search_names t, x, d;
-    int sel[NTOOLS], seen[NTOOLS] = {0};
-    size_t nsel = 0, mods = 0;
-    const char *why;
-    char detail[256];
-    t.n = x.n = d.n = 0;
-    if ((tools && split_names(tools, &t) != 0) || (exclude && split_names(exclude, &x) != 0) ||
-        (saved && split_names(saved, &d) != 0)) {
-        (void)snprintf(err, errcap, "tool list is too long");
-        return -1;
-    }
-    if (tools && (why = list_error(&t, detail, sizeof detail))) {
-        (void)snprintf(err, errcap, "--tools: %s", why);
-        return -1;
-    }
-    for (size_t i = 0; i < t.n; i++) {
-        mods += is_modifier(t.v[i]) ? 1u : 0u;
-    }
-    if (tools && !mods) {
-        /* A plain list replaces the selection, patterns included; its order is
-         * the order the tools are declared in. */
-        for (size_t i = 0; i < t.n; i++) {
-            for (int b = 0; b < NTOOLS; b++) {
-                if (entry_matches(t.v[i], sr_builtin[b]) && !seen[b]) {
-                    seen[b] = 1;
-                    sel[nsel++] = b;
-                }
-            }
-        }
-    } else {
-        /* The defaults: none under --no-tools or --no-builtin-tools; else the
-         * defaultTools setting (plain names replace Pi's four, +name and -name
-         * change them), else the four. --tools +name/-name changes those. */
-        if (!no_tools && !no_builtin) {
-            size_t plain = 0;
-            for (size_t i = 0; i < d.n; i++) {
-                plain += is_modifier(d.v[i]) ? 0u : 1u;
-            }
-            if (saved && (plain > 0 || d.n == 0)) {
-                for (size_t i = 0; i < d.n; i++) {
-                    int b = is_modifier(d.v[i]) ? -1 : builtin_index(d.v[i]);
-                    if (b >= 0 && !seen[b]) {
-                        seen[b] = 1;
-                        sel[nsel++] = b;
-                    }
-                }
-            } else {
-                default_set(sel, &nsel);
-            }
-            if (saved) {
-                apply_modifiers(&d, sel, &nsel);
-            }
-        }
-        if (tools) {
-            apply_modifiers(&t, sel, &nsel);
-        }
-    }
-    nactive = 0;
-    for (size_t i = 0; i < nsel; i++) {
-        int drop = 0;
-        for (size_t k = 0; k < x.n; k++) {
-            drop |= entry_matches(x.v[k], sr_builtin[sel[i]]);
-        }
-        if (!drop) {
-            active[nactive++] = sel[i];
-        }
-    }
-    configured = 1;
-    return 0;
-}
-
-static void ensure_default(void) {
-    if (!configured) {
-        default_set(active, &nactive);
-        configured = 1;
-    }
-}
-
-int pic_toolset_on(const char *name) {
-    ensure_default();
-    for (size_t i = 0; i < nactive; i++) {
-        if (strcmp(sr_builtin[active[i]], name) == 0) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/* Pi's executionMode per tool, by builtin index: Pi's built-in tools all
- * leave it unset ("parallel"), and edits and writes to one file wait for each
- * other instead (Pi's file mutation queue; pic_par_run). */
-static const unsigned char sequential[NTOOLS] = {0};
-
-int pic_toolset_sequential(const char *name) {
-    int i = builtin_index(name);
-    return i >= 0 && sequential[i];
-}
-
-size_t pic_toolset_names(const char **out, size_t cap) {
-    size_t n;
-    ensure_default();
-    for (n = 0; n < nactive && n < cap; n++) {
-        out[n] = sr_builtin[active[n]];
-    }
-    return n;
-}
 
 static const char schema_grep[] =
     "{\"name\":\"grep\",\"description\":\"Search file contents for a pattern. Returns matching lines with file paths "
@@ -319,34 +72,6 @@ static const char schema_ls[] =
     "first).\",\"input_schema\":{\"type\":\"object\",\"properties\":{"
     "\"path\":{\"type\":\"string\",\"description\":\"Directory to list (default: current directory)\"},"
     "\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of entries to return (default: 500)\"}}}}";
-
-char *pic_toolset_schemas(void) {
-    const char *frag[NTOOLS] = {pic_tool_schema_read, pic_tool_schema_bash, pic_tool_schema_edit,
-                                pic_tool_schema_write, schema_grep,         schema_find,
-                                schema_ls,           pic_peer_schema};
-    size_t len = 3;
-    char *out, *p;
-    ensure_default();
-    for (size_t i = 0; i < nactive; i++) {
-        len += strlen(frag[active[i]]) + 1;
-    }
-    if (!(out = malloc(len))) {
-        return NULL;
-    }
-    p = out;
-    *p++ = '[';
-    for (size_t i = 0; i < nactive; i++) {
-        size_t n = strlen(frag[active[i]]);
-        if (i) {
-            *p++ = ',';
-        }
-        memcpy(p, frag[active[i]], n);
-        p += n;
-    }
-    *p++ = ']';
-    *p = '\0';
-    return out;
-}
 
 /* ---- text buffer, paths, truncation ------------------------------------------- */
 
@@ -1462,23 +1187,10 @@ static char *tool_grep(const char *workspace, const pic_tool_args *a, int *is_er
 
 /* ---- dispatch ---------------------------------------------------------------- */
 
-char *pic_toolset_run(const char *workspace, const char *tool, const pic_tool_args *args, const pic_tool_hooks *hooks,
-                      int *is_error) {
-    int search = strcmp(tool, "grep") == 0 || strcmp(tool, "find") == 0 || strcmp(tool, "ls") == 0;
+static char *sr_run(void *state, const char *workspace, const char *tool, const pic_tool_args *args,
+                    const pic_tool_hooks *hooks, int *is_error) {
     char *out;
-    if (!pic_toolset_on(tool)) {
-        *is_error = 0;
-        if (hooks->started == NULL || hooks->started(hooks->ctx, NULL, 0) != 0) {
-            return NULL;
-        }
-        return fail_(is_error, "Tool %s not found%s", tool, "");
-    }
-    if (strcmp(tool, "send_message") == 0) {
-        return pic_peer_send(workspace, args, hooks, is_error);
-    }
-    if (!search) {
-        return pic_tool_run(workspace, tool, args, hooks, is_error);
-    }
+    (void)state;
     *is_error = 0;
     if (hooks->started == NULL || hooks->started(hooks->ctx, NULL, 0) != 0) {
         return NULL;
@@ -1495,3 +1207,10 @@ char *pic_toolset_run(const char *workspace, const char *tool, const pic_tool_ar
     }
     return out ? out : fail_(is_error, "out of memory%s%s", "", "");
 }
+
+/* Pi's optional tools: off unless chosen, and they only read, so a replay is safe. */
+const pic_tool_def pic_search_tools[PIC_SEARCH_NTOOLS] = {
+    {"grep", schema_grep, 1, 0, PIC_TIER_BUNDLED, 1, NULL, sr_run, NULL},
+    {"find", schema_find, 1, 0, PIC_TIER_BUNDLED, 1, NULL, sr_run, NULL},
+    {"ls", schema_ls, 1, 0, PIC_TIER_BUNDLED, 1, NULL, sr_run, NULL},
+};
