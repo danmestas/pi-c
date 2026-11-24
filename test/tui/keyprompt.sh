@@ -6,7 +6,7 @@
 # with the other key and the journal records which key each reply used; w
 # waits instead of asking again; l opens the login; Esc stops; nothing is
 # sent again until a choice; the footer names the key and warns of a dead
-# one; /key lists the keys with their state. --no-faults (the release
+# one; /key (/auth) lists the keys with their state. --no-faults (the release
 # build): skipped, since the keys are stored with PIC_TEST_PASSPHRASE, which
 # only the dev build reads.
 set -eu
@@ -98,8 +98,8 @@ wait 300
 send \e
 expect interrupted request dropped
 send /key\r
-expect Keys
-expect default    API key              out of credit since
+expect Auth
+expect API key · ! out of credit since
 expect refused since
 send \e
 wait 200

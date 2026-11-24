@@ -350,7 +350,9 @@ expect What's New
 send /login nosuch\r
 expect unknown provider nosuch
 send /logout\r
-expect No stored credentials to remove
+expect d removes the selected key or sign-in
+send \e
+wait 200
 send /reload\r
 expect project instructions found
 send \x04\x04
