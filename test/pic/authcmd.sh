@@ -4,7 +4,8 @@
 # (check_credentials, pic auth status --check --json), list keys with what is left
 # (get_credentials, pic auth status --json), make a key the provider's (set_credential with
 # persist, pic auth use --json), switch model and key (set_model with credential, pic models use
-# --json), remove a key (logout with label, pic auth logout --json). Running one twice changes
+# --json), bind a model family to a key (--for, set_model_credential), remove a key (logout with
+# label, pic auth logout --json). Running one twice changes
 # nothing and says so; no output carries a key. Against a fake server, with a private HOME.
 # --no-faults (the release build): skipped, since the passphrase comes from PIC_TEST_PASSPHRASE,
 # which only the dev build reads.
@@ -115,6 +116,48 @@ rc=0
 pic mu3 models use fake/n --key nosuch --json || rc=$?
 [ "$rc" = 1 ] || fail "models use with a missing key: exit $rc"
 printf 'PASS: set_model with credential and pic models use --json switch model and key\n'
+
+# Rules: a model family to a key. The provider's own key stays for the rest; --key still wins.
+pic r0 auth use fake default || fail "use default: $(cat "$T/out/r0.err")"
+pic r1 auth use fake second --for 'fake/n*' --json || fail "rule: $(cat "$T/out/r1.err")"
+grep -qxF '{"pattern":"fake/n*","provider":"fake","label":"second","changed":true}' "$T/out/r1.out" || fail "rule: $(cat "$T/out/r1.out")"
+pic r2 auth use fake second --for 'fake/n*' --json || fail "rule again: $(cat "$T/out/r2.err")"
+grep -qF '"changed":false' "$T/out/r2.out" || fail "rule again: $(cat "$T/out/r2.out")"
+rc=0
+pic r3 auth use fake nosuch --for 'fake/m' || rc=$?
+[ "$rc" = 1 ] && grep -qF 'no key named "nosuch"' "$T/out/r3.err" || fail "rule with a missing key: exit $rc $(cat "$T/out/r3.err")"
+rc=0
+pic r4 auth use fake second --for 'other/x' || rc=$?
+[ "$rc" = 1 ] || fail "a rule for another provider's models was taken"
+rc=0
+pic r5 auth use fake default --for 'fake/*n' || rc=$?
+[ "$rc" = 1 ] && grep -qF 'fake/n*' "$T/out/r5.err" || fail "a rule as long as one it overlaps: exit $rc $(cat "$T/out/r5.err")"
+pic r6 --model fake/n -p 'by rule' || fail "by rule: $(cat "$T/out/r6.err")"
+last=$(ls "$T/log" | sort -n | tail -1)
+grep -q "^x-api-key: $K2" "$T/log/$last" || fail "by rule: the rule's key was not sent"
+pic r7 --model fake/m -p 'no rule' || fail "no rule: $(cat "$T/out/r7.err")"
+last=$(ls "$T/log" | sort -n | tail -1)
+grep -q "^x-api-key: $K1" "$T/log/$last" || fail "no rule: the provider's key was not sent"
+pic r8 --model fake/n --key default -p 'flag' || fail "--key over a rule: $(cat "$T/out/r8.err")"
+last=$(ls "$T/log" | sort -n | tail -1)
+grep -q "^x-api-key: $K1" "$T/log/$last" || fail "--key did not win over the rule"
+pic r9 models --json || fail "models --json: $(cat "$T/out/r9.err")"
+grep '"model":"fake/n"' "$T/out/r9.out" | grep -qF '"credential":"fake:second","bound_by":"rule","rule":"fake/n*"' ||
+    fail "models --json fake/n: $(grep '"model":"fake/n"' "$T/out/r9.out")"
+grep '"model":"fake/m"' "$T/out/r9.out" | grep -qF '"credential":"fake:default","bound_by":"provider"' ||
+    fail "models --json fake/m: $(grep '"model":"fake/m"' "$T/out/r9.out")"
+pic r10 auth status --json || fail "status: $(cat "$T/out/r10.err")"
+grep -qF '"bindings":[{"pattern":"fake/n*","provider":"fake","label":"second"}]' "$T/out/r10.out" || fail "bindings: $(cat "$T/out/r10.out")"
+rpc rb '{"id":"b1","type":"set_model_credential","pattern":"fake/m","label":"second"}' \
+    '{"id":"b2","type":"set_model_credential","pattern":"fake/m","label":null}' \
+    '{"id":"b3","type":"set_model_credential","pattern":"fake/m","label":null}' '{"id":"b4","type":"get_credentials"}'
+reply rb b1 | grep -qF '"data":{"pattern":"fake/m","provider":"fake","label":"second","changed":true}' || fail "rpc rule: $(cat "$T/out/rb.out")"
+reply rb b2 | grep -qF '"label":null,"changed":true' || fail "rpc rule removed: $(cat "$T/out/rb.out")"
+reply rb b3 | grep -qF '"changed":false' || fail "rpc rule removed again: $(cat "$T/out/rb.out")"
+reply rb b4 | grep -qF '"bindings":[{"pattern":"fake/n*"' || fail "rpc bindings: $(cat "$T/out/rb.out")"
+pic r11 auth use fake --for 'fake/n*' --clear --json || fail "clear: $(cat "$T/out/r11.err")"
+grep -qxF '{"pattern":"fake/n*","provider":"fake","label":null,"changed":true}' "$T/out/r11.out" || fail "clear: $(cat "$T/out/r11.out")"
+printf 'PASS: rules bind a model family to a key: shell, RPC, requests, pic models --json; --key still wins\n'
 
 # Remove a key: logout with label, and pic auth logout --json; twice says removed false.
 rpc out '{"id":"o","type":"logout","provider":"fake","label":"second"}' '{"id":"q","type":"logout","provider":"fake","label":"second"}'

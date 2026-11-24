@@ -36,7 +36,7 @@ i=0
 while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
 cat > "$T/models.json" <<EOM
 {"providers":{
- "fake":{"baseUrl":"http://127.0.0.1:$(cat "$T/port")","api":"anthropic-messages","apiKey":"\$FAKE_API_KEY","models":[{"id":"m","contextWindow":200000}]},
+ "fake":{"baseUrl":"http://127.0.0.1:$(cat "$T/port")","api":"anthropic-messages","apiKey":"\$FAKE_API_KEY","models":[{"id":"m","contextWindow":200000},{"id":"n","contextWindow":200000}]},
  "bare":{"baseUrl":"http://127.0.0.1:$(cat "$T/port")","api":"anthropic-messages","apiKey":"\$BARE_API_KEY","models":[{"id":"b","contextWindow":200000}]}}}
 EOM
 printf '%s\n' "$K1" | "$PIC" --db "$T/j" --workspace "$T/ws" login fake > /dev/null 2> "$T/login.err" || fail "login: $(cat "$T/login.err")"
@@ -59,7 +59,7 @@ expect Auth
 expect model fake/m · key default · store not opened yet
 expect default*  ← this model
 expect second
-expect enter: fix · a: add · d: remove · c: check · m: models · esc: close
+expect enter: fix · a: add · b: models for a key · d: remove
 send \e[B
 expect enter: use this key
 send \r
@@ -70,6 +70,34 @@ send \x04\x04
 EOF
 [ "$(active)" = second ] || fail "enter: not the active key: $(active)"
 printf 'PASS: /auth lists every key, marks the model'"'"'s, and Enter makes another the provider'"'"'s\n'
+
+# b gives a key a family of models: the rule is saved, the row says so, and the model picker's key
+# column names the key each model uses.
+drive bind regular --model fake/m <<'EOF'
+expect pic fake/m
+send /auth\r
+expect Auth
+send \e[A
+expect enter: use this key · b: models for this key
+send b
+expect Models for "default": fake/_
+send n*
+expect fake/n*_
+send \r
+expect For fake/n* by rule
+expect fake/n* uses "default" from the next request
+send \e
+wait 200
+send /model\r
+expect by rule
+send \e
+wait 200
+send \x04\x04
+EOF
+[ "$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT value FROM picu_setting WHERE key = 'keyFor:fake/n*'")" = default ] ||
+    fail "bind: the rule was not saved"
+grep -aq 'default by rule' "$T/bind.tx" || fail "bind: the picker's key column: $(screen "$T/bind.tx")"
+printf 'PASS: b gives a key a family of models, and the model picker names each model'"'"'s key\n'
 
 # A refused key: red, its reason whole, and Enter opens its login under its label.
 "$SQLITE3" "$HOME/.pic/pic.sqlite" "INSERT OR REPLACE INTO picu_credential_health(name, state, reason, status, checked_ms)

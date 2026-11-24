@@ -262,6 +262,9 @@ typedef struct {
     sqlite3_stmt *q;
     int json, all, available;
     char provider[64], key[16];
+    char label[PIC_CRED_LABEL_CAP]; /* the provider's key, with no rule */
+    pic_cred_rule *rules;           /* keyFor:PATTERN */
+    int nrules;
 } main_listing;
 
 /* How PROVIDER's key stands, as a request would use it: KEY_WORKS when its
@@ -353,6 +356,7 @@ static int list_model(void *ctx, const char *provider, const char *json) {
         char what[64];
         int signed_in, standing;
         (void)snprintf(l->provider, sizeof l->provider, "%s", provider);
+        l->label[0] = '\0';
         l->available = pic_model_available(provider);
         standing = key_standing(provider, NULL, 0, what, sizeof what, &signed_in);
         (void)snprintf(l->key, sizeof l->key, "%s",
@@ -368,6 +372,38 @@ static int list_model(void *ctx, const char *provider, const char *json) {
     }
     if (!l->all && !l->available) {
         return 0;
+    }
+    if (strcmp(provider, l->provider) == 0 && !l->label[0] && l->available) {
+        pic_model pm;
+        pic_cred_used u;
+        char probe[128], err[256];
+        (void)snprintf(probe, sizeof probe, "%s/x", provider);
+        pic_cred_model(NULL);
+        if (pic_model_resolve(probe, &pm, err, sizeof err) == 0 && pic_cred_active(provider, pm.key_env, pm.key_literal, &u) == 0) {
+            (void)snprintf(l->label, sizeof l->label, "%s", u.label);
+        }
+    }
+    { /* which key the model would use, and why: a rule, else the provider's */
+        char model[PIC_CRED_RULE_CAP], cred[PIC_CRED_NAME_CAP] = "";
+        sqlite3_stmt *id = NULL;
+        const pic_cred_rule *r = NULL;
+        sqlite3 *mem = sqlite3_db_handle(l->q);
+        if (sqlite3_prepare_v2(mem, "SELECT json_extract(?1, '$.id')", -1, &id, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(id, 1, json, -1, SQLITE_STATIC);
+            if (sqlite3_step(id) == SQLITE_ROW && sqlite3_column_text(id, 0)) {
+                (void)snprintf(model, sizeof model, "%s/%s", provider, (const char *)sqlite3_column_text(id, 0));
+                r = pic_cred_rule_for(l->rules, l->nrules, model);
+            }
+        }
+        sqlite3_finalize(id);
+        if (r) {
+            (void)snprintf(cred, sizeof cred, "%s:%s", provider, r->label);
+        } else if (l->label[0]) {
+            (void)snprintf(cred, sizeof cred, "%s:%s", provider, l->label);
+        }
+        sqlite3_bind_text(l->q, 6, cred[0] ? cred : NULL, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(l->q, 7, r ? "rule" : cred[0] ? "provider" : NULL, -1, SQLITE_STATIC);
+        sqlite3_bind_text(l->q, 8, r ? r->pattern : NULL, -1, SQLITE_TRANSIENT);
     }
     sqlite3_bind_text(l->q, 5, l->key, -1, SQLITE_STATIC);
     sqlite3_bind_text(l->q, 1, json, -1, SQLITE_STATIC);
@@ -449,7 +485,8 @@ static int models_command(int argc, char **argv) {
                            " 'reasoning', json(iif(json_extract(?1, '$.reasoning'), 'true', 'false')), 'thinkingLevels', json(?4),"
                            " 'cost', json(coalesce(json_extract(?1, '$.cost'),"
                            "   '{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0}')),"
-                           " 'available', json(iif(?3, 'true', 'false')), 'key', ?5) AS o,"
+                           " 'available', json(iif(?3, 'true', 'false')), 'key', ?5, 'credential', ?6, 'bound_by', ?7,"
+                           " 'rule', ?8) AS o,"
                            " json_extract(?1, '$.endpoint') AS e,"
                            " printf('%-48s %s', ?2 || '/' || json_extract(?1, '$.id'),"
                            "   coalesce(json_extract(?1, '$.name'), 'from ' || json_extract(?1, '$.endpoint'), '')"
@@ -458,11 +495,13 @@ static int models_command(int argc, char **argv) {
         sqlite3_close(db);
         return 1;
     }
+    l.nrules = pic_cred_rules(&l.rules);
     (void)pic_catalog_each(list_model, &l);
     l.provider[0] = '\0';
     (void)pic_models_each_user(list_model, &l);
     l.provider[0] = '\0';
     (void)pic_endpoint_models_each(list_model, &l);
+    free(l.rules);
     sqlite3_finalize(l.q);
     sqlite3_close(db);
     return 0;
@@ -1296,6 +1335,39 @@ static int reset_command(int argc, char **argv) {
     return 0;
 }
 
+/* pic auth use PROVIDER LABEL --for PATTERN | PROVIDER --for PATTERN --clear: the rule that the models
+ * PATTERN matches use PROVIDER's key LABEL, or none. */
+static int rule_command(const char *provider, const char *label, const char *pattern) {
+    pic_model m;
+    char err[300];
+    int rc;
+    if (known_provider(provider, &m) != 0) {
+        return 1;
+    }
+    if ((rc = pic_cred_rule_set(provider, pattern, label, m.key_env, m.key_literal, err, sizeof err)) < 0) {
+        fprintf(stderr, "pic: %s\n", err);
+        return 1;
+    }
+    if (auth_json) {
+        fputs("{\"pattern\":", stdout);
+        json_text(stdout, pattern);
+        fputs(",\"provider\":", stdout);
+        json_text(stdout, provider);
+        fputs(",\"label\":", stdout);
+        if (label) {
+            json_text(stdout, label);
+        } else {
+            fputs("null", stdout);
+        }
+        printf(",\"changed\":%s}\n", rc ? "true" : "false");
+    } else if (label) {
+        printf("Models matching %s use %s's key \"%s\".\n", pattern, provider, label);
+    } else {
+        printf(rc ? "Removed the rule for %s.\n" : "No rule for %s.\n", pattern);
+    }
+    return 0;
+}
+
 /* pic auth use PROVIDER LABEL: requests to PROVIDER use its key LABEL from now on. */
 static int use_command(const char *provider, const char *label) {
     pic_model m;
@@ -1559,6 +1631,16 @@ static int auth_status(int argc, char **argv) {
     if (c.stored == 0) {
         puts("No stored credentials (pic auth login PROVIDER signs in or stores a key).");
     }
+    { /* the rules: a model family to a key */
+        pic_cred_rule *rules = NULL;
+        int n = pic_cred_rules(&rules);
+        for (int i = 0; i < n; i++) {
+            if (!c.only || (strncmp(rules[i].pattern, c.only, strlen(c.only)) == 0 && rules[i].pattern[strlen(c.only)] == '/')) {
+                printf("rule %-36s uses \"%s\"\n", rules[i].pattern, rules[i].label);
+            }
+        }
+        free(rules);
+    }
     return 0;
 }
 
@@ -1649,10 +1731,29 @@ static int user_command(int argc, char **argv, const char *workspace) {
     if (strcmp(argv[0], "auth") == 0 && argc >= 2 && strcmp(argv[1], "reset") == 0) {
         return reset_command(argc - 2, argv + 2);
     }
-    if (strcmp(argv[0], "auth") == 0 && (argc == 4 || (argc == 5 && strcmp(argv[4], "--json") == 0)) &&
-        strcmp(argv[1], "use") == 0) {
-        auth_json = argc == 5;
-        return use_command(argv[2], argv[3]);
+    if (strcmp(argv[0], "auth") == 0 && argc >= 4 && strcmp(argv[1], "use") == 0) {
+        /* PROVIDER LABEL [--for PATTERN] [--json] | PROVIDER --for PATTERN --clear [--json] */
+        const char *label = NULL, *pattern = NULL;
+        int clear = 0, bad = 0;
+        for (int k = 3; k < argc; k++) {
+            if (strcmp(argv[k], "--json") == 0) {
+                auth_json = 1;
+            } else if (strcmp(argv[k], "--clear") == 0) {
+                clear = 1;
+            } else if (strcmp(argv[k], "--for") == 0 && k + 1 < argc) {
+                pattern = argv[++k];
+            } else if (k == 3 && argv[k][0] != '-') {
+                label = argv[k];
+            } else {
+                bad = 1;
+            }
+        }
+        if (bad || (clear && (label || !pattern)) || (!clear && !label)) {
+            fputs("usage: pic auth use PROVIDER LABEL [--for PATTERN] [--json] | PROVIDER --for PATTERN --clear [--json]\n",
+                  stderr);
+            return 2;
+        }
+        return pattern ? rule_command(argv[2], label, pattern) : use_command(argv[2], label);
     }
     if (strcmp(argv[0], "auth") == 0 && argc >= 3 && strcmp(argv[1], "import") == 0) {
         return import_command(argc - 2, argv + 2);
@@ -1808,6 +1909,7 @@ static int model_provider(pic_provider *p, const char *name, const char *url, co
     }
     (void)snprintf(built_model, sizeof built_model, "%s/%s", m.provider, m.id);
     (void)snprintf(built_thinking, sizeof built_thinking, "%s", level);
+    pic_cred_model(built_model); /* its provider's key follows the rules (keyFor:PATTERN) */
     built_url = url;
     built_workspace = workspace;
     return 0;
@@ -3197,6 +3299,27 @@ static char *credentials_json(const char *only, int checked) {
     }
     sqlite3_str_appendall(k.out, "\"credentials\":[");
     (void)pic_providers_each(rpc_key_provider, &k);
+    sqlite3_str_appendall(k.out, "],\"bindings\":[");
+    { /* the rules, by pattern: a model family to a provider's key */
+        pic_cred_rule *rules = NULL;
+        int n = pic_cred_rules(&rules), shown = 0;
+        for (int i = 0; i < n; i++) {
+            size_t pn = strcspn(rules[i].pattern, "/");
+            char provider[PIC_CRED_PROVIDER_CAP];
+            (void)snprintf(provider, sizeof provider, "%.*s", (int)pn, rules[i].pattern);
+            if (only && strcmp(only, provider) != 0) {
+                continue;
+            }
+            sqlite3_str_appendall(k.out, shown++ ? ",{\"pattern\":" : "{\"pattern\":");
+            rpc_keys_str(k.out, rules[i].pattern);
+            sqlite3_str_appendall(k.out, ",\"provider\":");
+            rpc_keys_str(k.out, provider);
+            sqlite3_str_appendall(k.out, ",\"label\":");
+            rpc_keys_str(k.out, rules[i].label);
+            sqlite3_str_appendchar(k.out, 1, '}');
+        }
+        free(rules);
+    }
     sqlite3_str_appendall(k.out, "]}");
     json = sqlite3_str_finish(k.out);
     out = json ? pic_strdup(json) : NULL;
@@ -3473,6 +3596,46 @@ static const pic_rpc_command main_get_credentials = {"get_credentials", "every p
                                                      PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_get_credentials};
 static const pic_rpc_command main_set_credential = {"set_credential", "the key this process's requests to a provider use",
                                                     PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_set_credential};
+/* set_model_credential pattern label: the models PATTERN matches use that key of their provider (label
+ * null: no rule). Saved. data: pattern, provider, label, changed. */
+static int rpc_set_model_credential(pic_rpc_call *c) {
+    sqlite3 *udb = pic_userdb(c->err, sizeof c->err);
+    char *pattern = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.pattern')", 1, c->line) : NULL;
+    char *label = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.label')", 1, c->line) : NULL;
+    char provider[PIC_CRED_PROVIDER_CAP];
+    pic_model m;
+    int rc = -1, changed;
+    (void)snprintf(provider, sizeof provider, "%.*s", pattern ? (int)strcspn(pattern, "/") : 0, pattern ? pattern : "");
+    if (!pattern || !strchr(pattern, '/')) {
+        (void)snprintf(c->err, sizeof c->err, "set_model_credential needs pattern (provider/model, '*' for any part)");
+    } else if (auth_provider(provider, &m, c->err, sizeof c->err) != 0) {
+        /* said */
+    } else if ((changed = pic_cred_rule_set(provider, pattern, label, m.key_env, m.key_literal, c->err, sizeof c->err)) >= 0) {
+        sqlite3_str *o = sqlite3_str_new(NULL);
+        char *json;
+        sqlite3_str_appendall(o, "{\"pattern\":");
+        rpc_keys_str(o, pattern);
+        sqlite3_str_appendall(o, ",\"provider\":");
+        rpc_keys_str(o, provider);
+        sqlite3_str_appendall(o, ",\"label\":");
+        if (label) {
+            rpc_keys_str(o, label);
+        } else {
+            sqlite3_str_appendall(o, "null");
+        }
+        sqlite3_str_appendf(o, ",\"changed\":%s}", changed ? "true" : "false");
+        json = sqlite3_str_finish(o);
+        c->data = json ? pic_strdup(json) : NULL;
+        sqlite3_free(json);
+        rc = 0;
+    }
+    free(pattern);
+    free(label);
+    return rc;
+}
+
+static const pic_rpc_command main_set_model_credential = {"set_model_credential", "the key a family of models uses: a saved rule",
+                                                          PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_set_model_credential};
 static const pic_rpc_command main_add_credential = {"add_credential", "store an API key, sealed; the same key again changes nothing",
                                                     PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_add_credential};
 static const pic_rpc_command main_check_credentials = {"check_credentials", "run the free checks, then every key with what is left",
@@ -3480,7 +3643,7 @@ static const pic_rpc_command main_check_credentials = {"check_credentials", "run
 
 /* The RPC command registry: the commands components answer. */
 static const pic_rpc_command *const rpc_commands[] = {
-    &pic_rewind_rpc,      &pic_models_rpc,      &pic_commands_rpc,    &main_get_credentials, &main_set_credential, &main_add_credential, &main_check_credentials,
+    &pic_rewind_rpc,      &pic_models_rpc,      &pic_commands_rpc,    &main_get_credentials, &main_set_credential, &main_add_credential, &main_check_credentials, &main_set_model_credential,
     &pic_providers_rpc,   &pic_context_rpc,     &pic_files_rpc,       &pic_help_rpc,         &pic_changelog_rpc,
     &pic_compaction_settings_rpc, &pic_get_setting_rpc, &pic_set_setting_rpc, &pic_get_settings_rpc, &pic_get_trust_rpc, &pic_set_trust_rpc,
     &pic_get_scoped_rpc,  &pic_set_scoped_rpc,  &pic_get_recent_rpc,  &pic_report_bug_rpc,  &pic_get_phones_rpc,   &pic_get_hooks_rpc,

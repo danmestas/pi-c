@@ -1300,6 +1300,151 @@ int pic_cred_override(const char *provider, const char *label) {
     return 0;
 }
 
+/* ---- rules ---------------------------------------------------------------- */
+
+static char cred_model[PIC_CRED_RULE_CAP];
+
+void pic_cred_model(const char *model) { (void)snprintf(cred_model, sizeof cred_model, "%s", model ? model : ""); }
+
+/* Whether TEXT matches PATTERN, '*' any run of characters. */
+static int rule_match(const char *pattern, const char *text) {
+    if (!*pattern) {
+        return !*text;
+    }
+    if (*pattern == '*') {
+        for (;; text++) {
+            if (rule_match(pattern + 1, text)) {
+                return 1;
+            }
+            if (!*text) {
+                return 0;
+            }
+        }
+    }
+    return *text && *pattern == *text && rule_match(pattern + 1, text + 1);
+}
+
+/* Whether some text could match both A and B ('*' in either). */
+static int rule_overlap(const char *a, const char *b) {
+    if (!*a && !*b) {
+        return 1;
+    }
+    if (*a == '*') {
+        return rule_overlap(a + 1, b) || (*b && rule_overlap(a, b + 1));
+    }
+    if (*b == '*') {
+        return rule_overlap(a, b + 1) || (*a && rule_overlap(a + 1, b));
+    }
+    return *a && *b && *a == *b && rule_overlap(a + 1, b + 1);
+}
+
+typedef struct {
+    pic_cred_rule *r;
+    int n, cap;
+} rule_list;
+
+static int rule_collect(void *ctx, const char *key, const char *value) {
+    rule_list *l = ctx;
+    if (strncmp(key, "keyFor:", 7) != 0 || !value || !*value) {
+        return 0;
+    }
+    if (l->n == l->cap) {
+        int cap = l->cap ? 2 * l->cap : 8;
+        pic_cred_rule *r = realloc(l->r, (size_t)cap * sizeof *r);
+        if (!r) {
+            return 1;
+        }
+        l->r = r;
+        l->cap = cap;
+    }
+    (void)snprintf(l->r[l->n].pattern, sizeof l->r[l->n].pattern, "%s", key + 7);
+    (void)snprintf(l->r[l->n].label, sizeof l->r[l->n].label, "%s", value);
+    l->n++;
+    return 0;
+}
+
+int pic_cred_rules(pic_cred_rule **out) {
+    rule_list l = {NULL, 0, 0};
+    if (pic_settings_each(rule_collect, &l) != 0) {
+        free(l.r);
+        *out = NULL;
+        return -1;
+    }
+    *out = l.r;
+    return l.n;
+}
+
+const pic_cred_rule *pic_cred_rule_for(const pic_cred_rule *rules, int n, const char *model) {
+    const pic_cred_rule *best = NULL;
+    for (int i = 0; model && i < n; i++) {
+        if (strcmp(rules[i].pattern, model) == 0) {
+            return &rules[i];
+        }
+        if (rule_match(rules[i].pattern, model) && (!best || strlen(rules[i].pattern) > strlen(best->pattern))) {
+            best = &rules[i];
+        }
+    }
+    return best;
+}
+
+int pic_cred_rule_set(const char *provider, const char *pattern, const char *label, const char *env, const char *literal,
+                      char *err, size_t errcap) {
+    char key[PIC_CRED_RULE_CAP + 16], *was;
+    pic_cred_rule *rules = NULL;
+    size_t pn = provider ? strlen(provider) : 0;
+    int n, changed;
+    if (!provider || !*provider || !pattern || strncmp(pattern, provider, pn) != 0 || pattern[pn] != '/' || !pattern[pn + 1] ||
+        strlen(pattern) >= PIC_CRED_RULE_CAP) {
+        (void)snprintf(err, errcap, "a rule's pattern is %.64s/ and a model id, '*' for any part (%.64s/name-*)",
+                       provider ? provider : "PROVIDER", provider ? provider : "PROVIDER");
+        return -1;
+    }
+    if (label && !pic_cred_has(provider, label, env, literal)) {
+        (void)snprintf(err, errcap, "%s has no key named \"%.40s\": pic auth status lists its keys", provider, label);
+        return -1;
+    }
+    if (label && (n = pic_cred_rules(&rules)) > 0) {
+        for (int i = 0; i < n; i++) {
+            if (strcmp(rules[i].pattern, pattern) != 0 && strlen(rules[i].pattern) == strlen(pattern) &&
+                rule_overlap(rules[i].pattern, pattern)) {
+                (void)snprintf(err, errcap, "the rule %.150s already decides models this one would: remove it first, or make one longer",
+                               rules[i].pattern);
+                free(rules);
+                return -1;
+            }
+        }
+    }
+    free(rules);
+    (void)snprintf(key, sizeof key, "keyFor:%s", pattern);
+    was = pic_setting(key);
+    changed = label ? !was || strcmp(was, label) != 0 : was != NULL;
+    free(was);
+    if (changed && pic_setting_set(key, label) != 0) {
+        (void)snprintf(err, errcap, "cannot save the rule in ~/.pic/pic.sqlite");
+        return -1;
+    }
+    return changed;
+}
+
+/* The rule's label for PROVIDER's requests: the model given to pic_cred_model, when it is PROVIDER's. */
+static int cred_rule_of(const char *provider, char *label, size_t lcap, char *pattern, size_t pcap) {
+    size_t pn = strlen(provider);
+    pic_cred_rule *rules = NULL;
+    const pic_cred_rule *r;
+    int n, found = 0;
+    if (!cred_model[0] || strncmp(cred_model, provider, pn) != 0 || cred_model[pn] != '/' || (n = pic_cred_rules(&rules)) <= 0) {
+        free(rules);
+        return 0;
+    }
+    if ((r = pic_cred_rule_for(rules, n, cred_model)) != NULL) {
+        (void)snprintf(label, lcap, "%s", r->label);
+        (void)snprintf(pattern, pcap, "%s", r->pattern);
+        found = 1;
+    }
+    free(rules);
+    return found;
+}
+
 /* PROVIDER's label for this process, or NULL. */
 static const char *cred_override_of(const char *provider) {
     for (int i = 0; i < CRED_OVERRIDES; i++) {
@@ -1493,11 +1638,12 @@ typedef struct {
     char label[PIC_CRED_LABEL_CAP];
     const char *value;             /* the literal's or the variable's value */
     char missing[200];             /* a chosen label PROVIDER does not have: why */
+    char rule[PIC_CRED_RULE_CAP];  /* the rule that chose label, or "" */
 } cred_choice;
 
 static void cred_choose(const char *provider, const char *env, const char *literal, cred_choice *c) {
     const char *v = env && *env ? getenv(env) : NULL, *kind;
-    char setting[160], *chosen = NULL;
+    char setting[160], *chosen = NULL, ruled[PIC_CRED_LABEL_CAP];
     const char *label = NULL;
     memset(c, 0, sizeof *c);
     v = v && *v ? v : NULL;
@@ -1505,6 +1651,8 @@ static void cred_choose(const char *provider, const char *env, const char *liter
         provider = "";
     } else if (cred_override_of(provider)) {
         label = cred_override_of(provider);
+    } else if (cred_rule_of(provider, ruled, sizeof ruled, c->rule, sizeof c->rule)) {
+        label = ruled;
     } else {
         (void)snprintf(setting, sizeof setting, "activeKey:%s", provider);
         label = chosen = pic_setting(setting);
@@ -1578,6 +1726,7 @@ int pic_cred_active(const char *provider, const char *env, const char *literal, 
     }
     cred_choice_name(&c, provider, env, out->name, sizeof out->name);
     (void)snprintf(out->label, sizeof out->label, "%s", c.label);
+    (void)snprintf(out->rule, sizeof out->rule, "%s", c.rule);
     return 0;
 }
 
