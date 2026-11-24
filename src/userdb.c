@@ -101,6 +101,16 @@ static const char schema[] =
      * row under the same name. */
     "CREATE TABLE IF NOT EXISTS picu_endpoint(name TEXT PRIMARY KEY, url TEXT NOT NULL, models TEXT NOT NULL,"
     " added_ms INTEGER NOT NULL, fetched_ms INTEGER, error TEXT);"
+    /* MCP servers (mcp.c): how to reach one (url, or command as a JSON argv and cwd), the names of
+     * its headers and environment variables, their values sealed whole under the credential
+     * store's key (sealed, the AAD mcp-server:NAME, bound to the server's origin inside), and the
+     * tool list its last tools/list gave (tools, a JSON array), the MCP revision it spoke (era),
+     * when (listed_ms) and why the last listing failed (error, NULL when it worked). */
+    "CREATE TABLE IF NOT EXISTS picu_mcp_server(name TEXT PRIMARY KEY, transport TEXT NOT NULL"
+    " CHECK(transport IN ('http', 'stdio')), url TEXT, command TEXT, cwd TEXT, header_names TEXT NOT NULL DEFAULT '[]',"
+    " env_names TEXT NOT NULL DEFAULT '[]', sealed BLOB, description TEXT, exposure TEXT,"
+    " timeout INTEGER NOT NULL DEFAULT 60, enabled INTEGER NOT NULL DEFAULT 1, era TEXT, tools TEXT NOT NULL DEFAULT '[]',"
+    " added_ms INTEGER NOT NULL, listed_ms INTEGER, error TEXT);"
     "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('schema_version', '" USERDB_VERSION "');";
 
 static int home_path(const char *name, char *out, size_t cap) {

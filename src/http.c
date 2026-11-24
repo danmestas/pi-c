@@ -145,6 +145,8 @@ static int parse_header(pic_http_resp *r, const char *l, size_t n) {
         }
     } else if (IS("pic-peer")) {
         copy_value(r->peer, sizeof r->peer, v, vn);
+    } else if (r->want && name_len == strlen(r->want) && strncasecmp(l, r->want, name_len) == 0) {
+        copy_value(r->wanted, sizeof r->wanted, v, vn);
     }
 #undef IS
     return 0;
