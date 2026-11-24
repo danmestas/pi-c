@@ -59,7 +59,7 @@ expect Auth
 expect model fake/m · key default · store not opened yet
 expect default*  ← this model
 expect second
-expect enter: fix · a: add · b: models for a key · d: remove
+expect enter: fix · a: add · b: models for a key · e: expiry
 send \e[B
 expect enter: use this key
 send \r
@@ -138,6 +138,24 @@ EOF
 n=$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_credential WHERE name = 'fake'")
 [ "$n" = 0 ] || fail "remove: the key is still stored"
 printf 'PASS: d asks, y removes a stored key, any other key keeps it\n'
+
+# An expiry: past is red with its date and source, and e records a new one.
+"$PIC" --db "$T/j" --workspace "$T/ws" auth expires fake:second 2020-01-01 > /dev/null 2> "$T/exp.err" || fail "expires: $(cat "$T/exp.err")"
+drive expiry regular --model fake/m <<'EOF'
+expect pic fake/m
+send /auth\r
+expect Auth
+expect ! expired 01 Jan (recorded)
+send e
+expect expires: _
+send 30d\r
+expect expires in 30 days
+expect The expiry of "second" is recorded.
+send \e
+wait 200
+send \x04\x04
+EOF
+printf 'PASS: an expired key says so with its date and source, and e records a new expiry\n'
 
 # A model whose provider has no key: a row to add one; a, m, /login and /logout open what they say.
 drive nokey regular --model bare/b <<'EOF'

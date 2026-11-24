@@ -99,6 +99,33 @@ int pic_cred_get_as(const char *provider, const char *env, const char *literal, 
  * set_credential); a NULL label clears PROVIDER's, a NULL provider all.
  * -1 when it cannot be kept (every slot taken, or a name too long), else 0. */
 int pic_cred_override(const char *provider, const char *label);
+/* ---- keys from a command ----------------------------------------------------
+ * A stored key of kind "command" holds, sealed, a command whose first line of output is the key
+ * (a secret manager's: pass show ..., op read ...). It runs when a request needs the key, through
+ * the platform's key_command; the value is held in memory for five minutes and never written. A
+ * refused request (401, 403) runs it again: a new value is sent once more, the same one is a real
+ * refusal. A new value starts with no health and no expiry, and is noted as rotated. */
+/* Seals COMMAND as PROVIDER's key LABEL (NULL or "default": its own row). 0, or -1 with err. */
+int pic_cred_login_command(const char *provider, const char *label, const char *command, char *err, size_t errcap);
+/* For a request PROVIDER is about to send again after a refusal: when its key is a command, runs it
+ * again; 1 with the new value in buf when it changed, 0 when it is not a command key or printed the
+ * same, -1 with err. */
+int pic_cred_rerun(const char *provider, const char *env, const char *literal, char *buf, size_t cap, char *err,
+                   size_t errcap);
+
+/* ---- expiry ------------------------------------------------------------------
+ * A key's expiry: read from the provider where its free check says (provider), else recorded once
+ * (pic auth expires, --expires). Kept by the credential's name (its health name); a new value, or
+ * the key's removal, clears it. */
+/* Sets NAME's expiry to MS (0 removes it), from SOURCE ("provider" or "recorded"). 0 or -1. */
+int pic_cred_expiry_set(const char *name, long long ms, const char *source);
+/* NAME's expiry into *MS and SOURCE (cap bytes), and when its command last printed a new value into
+ * *ROTATED (may be NULL; 0 never): 1, or 0 when none is recorded. */
+int pic_cred_expiry_of(const char *name, long long *ms, char *source, size_t cap, long long *rotated);
+/* WHEN as an expiry: YYYY-MM-DD (the end of that day, UTC), a full RFC 3339 time, Nd from NOW_MS, or
+ * never (0). 0 with *MS, or -1. */
+int pic_cred_expiry_parse(const char *when, long long now_ms, long long *ms);
+
 /* ---- rules: a model family to a key ----------------------------------------
  * A rule (the setting keyFor:PATTERN, its value a label) says which of a provider's keys the models
  * matching PATTERN use: a model id with '*' standing for any run of characters (vendor/big-*).
@@ -169,6 +196,7 @@ typedef struct {
     int has_remaining;
     char currency[8];         /* remaining's unit: "$", "\xc2\xa5", a code; "" is "$" */
     long long probed_ms;      /* when a free check last ran, whatever it learnt; 0 never */
+    long long expires_ms;     /* a free check's word on when the key expires; 0 none (not stored here) */
     long long answered_ms;    /* when a request's reply last came back; 0 never */
     long long valid_ms;       /* when a free check last said the key is valid; 0 never */
     char reason[200];         /* the provider's words, short */

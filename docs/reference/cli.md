@@ -81,6 +81,9 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--key` | KEY, LABEL | `send`; any other command | `send`: the message's idempotency key (default: a random one), the same key and command again being one message; before a command: the provider the model resolves to uses its key LABEL for this run, and a key it does not have is an error |
 | `--hold-key-failures` | | `ask`, `run` | a reply refused for its key leaves the request unfinished instead of failed (the terminal interface's swap prompt) |
 | `--expires` | SECONDS | `send` | not delivered after this (default 600 for steer and abort, 86400 for follow_up; at most 604800) |
+| `--expires` | DATE, Nd, never | `auth login --api-key`, `auth import` | record when the key expires ([expiry](../manual/named-keys.md#expiry)) |
+| `--command` | COMMAND | `auth login` | the key is what COMMAND prints, run when a request needs it ([keys from a command](../manual/named-keys.md#keys-from-a-command)) |
+| `--expiring` | DAYS | `auth status` | exit 1 when a key in use expires within DAYS |
 | `--wait` | | `send` | wait until the message is delivered, refused or expired, and print its response line |
 | `--from` | ENTRY | `attach` | show what came after this entry (0: the whole conversation; default: from the latest request) |
 | `--format` | json, text | `attach` | Pi's JSON events (the default), or short lines for a person |
@@ -232,6 +235,10 @@ See [remote control](../manual/remote-control.md) for the relay.
   PATTERN matches (`anthropic/claude-opus-*`) use LABEL; `pic auth use PROVIDER --for PATTERN
   --clear` removes it. `--json`: `pattern`, `provider`, `label`, `changed`
   ([rules](../manual/named-keys.md#a-key-for-a-family-of-models)).
+- `pic auth expires PROVIDER[:LABEL] DATE|Nd|never [--json]`: record when that key expires (a date is
+  the end of that day, UTC); `--json`: `provider`, `label`, `expires_at`, `expiry_source`.
+- `pic auth login PROVIDER [--as LABEL] --command COMMAND`: store COMMAND, sealed, as the key: what it
+  prints is the key, run when a request needs it ([keys from a command](../manual/named-keys.md#keys-from-a-command)).
 - `pic auth import VAR [PROVIDER] [--as LABEL] [--force]`: seal the variable's value once, as the
   provider's own key or as LABEL; the provider is the one whose variable VAR is, or starts with
   (`ANTHROPIC_API_KEY_2`), unless named. Any other variable (`PATH`, a token for something else)
@@ -241,7 +248,7 @@ See [remote control](../manual/remote-control.md) for the relay.
 - `pic auth reset [--yes]`: forget the store's passphrase and every key, sign-in and paired phone
   sealed under it, keeping settings, sessions and trust; asks first (with no terminal, only with
   `--yes`). See [a forgotten passphrase](../manual/credentials.md#a-forgotten-passphrase).
-  `pic auth status [--check | --refresh] [--active] [--json] [PROVIDER]`: every key of every
+  `pic auth status [--check | --refresh] [--active] [--expiring DAYS] [--json] [PROVIDER]`: every key of every
   provider
   (stored, the variable, the models file's), the active one marked `*`, and what pic last learnt of
   each (`$4.12 left`, `valid, checked 2 min ago`, `out of credit since 14:02 (HTTP 402)`,

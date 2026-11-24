@@ -882,6 +882,39 @@ static int apply_key_opt(const char *model) {
 }
 
 static const char *model_flag; /* --model, as given; NULL without one */
+static long expiry_warn_days(void);
+
+/* -p and ask: the key MODEL's request will use expires within keyExpiryWarnDays, or has: said once on
+ * stderr (never in JSON or a terminal's child). The request still goes: a recorded date can be wrong. */
+static void expiry_notice(const char *model) {
+    pic_model m;
+    pic_cred_used u;
+    long long exp = 0, now = (long long)(pic_platform_get()->wall_ns() / 1000000), left;
+    char src[16], err[PIC_ERR_CAP], day[16];
+    time_t t;
+    struct tm tm;
+    if (json_events || main_commands || pic_model_resolve(model, &m, err, sizeof err) != 0) {
+        return;
+    }
+    pic_cred_model(model);
+    if (pic_cred_active(m.provider, m.key_env, m.key_literal, &u) != 0 || !pic_cred_expiry_of(u.name, &exp, src, sizeof src, NULL)) {
+        return;
+    }
+    left = exp - now;
+    if (left > expiry_warn_days() * 86400000LL) {
+        return;
+    }
+    t = (time_t)(exp / 1000);
+    (void)strftime(day, sizeof day, "%d %b", gmtime_r(&t, &tm));
+    if (left <= 0) {
+        fprintf(stderr, "pic: the key \"%s\" for %s expired %s (%s); pic auth status shows it, pic auth expires %s:%s DATE if the date is wrong\n",
+                u.label, m.provider, day, src, m.provider, u.label);
+    } else {
+        long long d = (left + 86399999LL) / 86400000LL;
+        fprintf(stderr, "pic: the key \"%s\" for %s expires in %lld day%s (%s, %s); pic auth status shows it\n", u.label, m.provider, d,
+                d == 1 ? "" : "s", day, src);
+    }
+}
 
 /* -p and ask going on with SESSION (NULL: a new conversation): with no --model, the conversation's
  * own model, key and thinking level, said on stderr; a model or key that cannot be had now stops
@@ -931,6 +964,7 @@ static int resume_choice(pic_store *s, const char *session, const char **model) 
     } else if (!json_events && !main_commands) {
         fprintf(stderr, "pic: model %s%s (%s; --model to change)\n", *model, named, model_why);
     }
+    expiry_notice(*model);
     return 0;
 }
 
@@ -1062,6 +1096,11 @@ static void active_label(const pic_model *m, char *out, size_t cap);
 static void json_text(FILE *out, const char *v);
 /* --json on an auth command: one JSON object on stdout instead of the sentences. */
 static int auth_json;
+static void iso_ms(long long ms, char *out, size_t cap);
+static int record_expiry(const pic_model *m, const char *label, const char *when, long long *ms, char *err, size_t errcap);
+
+/* --expires WHEN on auth login and auth import, recorded once the key is stored. */
+static const char *login_expires;
 
 static int key_login(const char *provider, const char *label, const pic_model *mp) {
     char key[2 * PIC_CRED_KEY_CAP], err[256], prompt[160];
@@ -1082,8 +1121,12 @@ static int key_login(const char *provider, const char *label, const pic_model *m
     if (auth_json) { /* the same key again changes nothing, and says so */
         int changed, in_use;
         char *json;
+        long long ms;
         rc = add_key(provider, label, key, 0, &changed, &in_use, err, sizeof err);
         pic_cred_wipe(key, sizeof key);
+        if (rc == 0 && login_expires && record_expiry(&m, label, login_expires, &ms, err, sizeof err) != 0) {
+            rc = -1;
+        }
         if (rc != 0 || !(json = added_json(provider, label, changed, in_use))) {
             fprintf(stderr, "pic: %s\n", rc ? err : "out of memory");
             return 1;
@@ -1094,6 +1137,10 @@ static int key_login(const char *provider, const char *label, const pic_model *m
     }
     rc = pic_cred_login_as(provider, label, key, err, sizeof err);
     pic_cred_wipe(key, sizeof key);
+    if (rc == 0 && login_expires) {
+        long long ms;
+        rc = record_expiry(&m, label, login_expires, &ms, err, sizeof err);
+    }
     if (rc != 0) {
         fprintf(stderr, "pic: %s\n", err);
         return 1;
@@ -1205,7 +1252,7 @@ static int login_command(int argc, char **argv) {
  * account sign-in unless --api-key asks for a key; a provider without one
  * takes a key. --as names an extra API key. */
 static int auth_login(int argc, char **argv) {
-    const char *provider = NULL, *as = NULL;
+    const char *provider = NULL, *as = NULL, *command = NULL;
     int api_key = 0, flags = 0, named = 0;
     pic_model m;
     for (int k = 0; k < argc; k++) {
@@ -1213,6 +1260,10 @@ static int auth_login(int argc, char **argv) {
             api_key = 1;
         } else if (strcmp(argv[k], "--json") == 0) {
             auth_json = 1;
+        } else if (strcmp(argv[k], "--expires") == 0 && k + 1 < argc) {
+            login_expires = argv[++k];
+        } else if (strcmp(argv[k], "--command") == 0 && k + 1 < argc) {
+            command = argv[++k];
         } else if (strcmp(argv[k], "--no-browser") == 0) {
             flags |= PIC_CRED_NO_BROWSER;
         } else if (strcmp(argv[k], "--pipe") == 0) {
@@ -1247,6 +1298,26 @@ static int auth_login(int argc, char **argv) {
     if (flags & PIC_CRED_PIPE && (api_key || named || !pic_cred_oauth_label(provider))) {
         fprintf(stderr, "pic: %s has no subscription sign-in\n", provider);
         return 1;
+    }
+    if (command) { /* a key from a command: the command is stored, sealed; no key is */
+        char err[300];
+        long long ms;
+        if (pic_cred_login_command(provider, as, command, err, sizeof err) != 0 ||
+            (login_expires && record_expiry(&m, as, login_expires, &ms, err, sizeof err) != 0)) {
+            fprintf(stderr, "pic: %s\n", err);
+            return 1;
+        }
+        if (auth_json) {
+            fputs("{\"provider\":", stdout);
+            json_text(stdout, provider);
+            fputs(",\"label\":", stdout);
+            json_text(stdout, as ? as : "default");
+            puts(",\"kind\":\"command\",\"changed\":true}");
+        } else {
+            printf("Saved a key command as \"%s\" for %s, sealed; it runs when a request needs the key.\n", as ? as : "default",
+                   provider);
+        }
+        return 0;
     }
     if (api_key || named || !pic_cred_oauth_label(provider)) {
         return key_login(provider, as, &m);
@@ -1332,6 +1403,61 @@ static int reset_command(int argc, char **argv) {
     }
     puts("Forgot the credential store. `pic login PROVIDER` sets a new passphrase; phones pair again with"
          " `pic remote pair`.");
+    return 0;
+}
+
+/* pic auth expires PROVIDER[:LABEL] WHEN [--json]: records when that key expires. */
+static int expires_command(int argc, char **argv) {
+    char provider[PIC_CRED_PROVIDER_CAP], err[300], iso[40] = "";
+    const char *colon, *label = "default", *what = NULL, *when = NULL;
+    pic_model m;
+    long long ms = 0;
+    for (int k = 0; k < argc; k++) {
+        if (strcmp(argv[k], "--json") == 0) {
+            auth_json = 1;
+        } else if (!what) {
+            what = argv[k];
+        } else if (!when) {
+            when = argv[k];
+        } else {
+            what = NULL;
+            break;
+        }
+    }
+    if (!what || !when) {
+        fputs("usage: pic auth expires PROVIDER[:LABEL] DATE|30d|never [--json]\n", stderr);
+        return 2;
+    }
+    colon = strchr(what, ':');
+    (void)snprintf(provider, sizeof provider, "%.*s", colon ? (int)(colon - what) : (int)strlen(what), what);
+    if (colon) {
+        label = colon + 1;
+    }
+    if (known_provider(provider, &m) != 0) {
+        return 1;
+    }
+    if (record_expiry(&m, label, when, &ms, err, sizeof err) != 0) {
+        fprintf(stderr, "pic: %s\n", err);
+        return 1;
+    }
+    if (ms) {
+        iso_ms(ms, iso, sizeof iso);
+    }
+    if (auth_json) {
+        fputs("{\"provider\":", stdout);
+        json_text(stdout, provider);
+        fputs(",\"label\":", stdout);
+        json_text(stdout, label);
+        if (ms) {
+            printf(",\"expires_at\":\"%s\",\"expiry_source\":\"recorded\"}\n", iso);
+        } else {
+            puts(",\"expires_at\":null}");
+        }
+    } else if (ms) {
+        printf("The key \"%s\" for %s expires %s (recorded).\n", label, provider, iso);
+    } else {
+        printf("No expiry is recorded for the key \"%s\" for %s.\n", label, provider);
+    }
     return 0;
 }
 
@@ -1429,6 +1555,8 @@ static int import_command(int argc, char **argv) {
     for (int k = 0; k < argc; k++) {
         if (strcmp(argv[k], "--force") == 0) {
             force = 1;
+        } else if (strcmp(argv[k], "--expires") == 0 && k + 1 < argc) {
+            login_expires = argv[++k];
         } else if (strcmp(argv[k], "--as") == 0 && k + 1 < argc) {
             if ((as = as_label(argv[++k])) && !*as) {
                 return 2;
@@ -1481,6 +1609,13 @@ static int import_command(int argc, char **argv) {
         fprintf(stderr, "pic: %s\n", err);
         return 1;
     }
+    if (login_expires) {
+        long long ms;
+        if (record_expiry(&m, as, login_expires, &ms, err, sizeof err) != 0) {
+            fprintf(stderr, "pic: %s\n", err);
+            return 1;
+        }
+    }
     printf("Sealed %s as the key \"%s\" for %s in ~/.pic/pic.sqlite; the variable can go.\n", var, as ? as : "default",
            provider);
     return 0;
@@ -1490,6 +1625,7 @@ static int import_command(int argc, char **argv) {
 
 typedef struct {
     int n;
+    int expiring, soon; /* --expiring DAYS (-1: not asked); the keys in use that expire within it */
     int stored_active; /* the provider's key in use is a stored one */
     long long now;
     int stored; /* stored credentials seen */
@@ -1516,6 +1652,29 @@ static int status_entry(void *ctx, const pic_cred_entry *e) {
         (void)snprintf(state, sizeof state, "not used: a stored key wins");
     } else {
         pic_keyhealth_phrase(&h, c->now, state, sizeof state);
+    }
+    if (strcmp(e->kind, "command") == 0) {
+        (void)snprintf(how, sizeof how, "command");
+    }
+    {
+        long long exp = 0;
+        char src[16], day[16];
+        if (pic_cred_expiry_of(e->name, &exp, src, sizeof src, NULL)) {
+            long long left = exp - c->now;
+            time_t t = (time_t)(exp / 1000);
+            struct tm tm;
+            size_t used = strlen(state);
+            (void)strftime(day, sizeof day, "%d %b", gmtime_r(&t, &tm));
+            if (left <= 0) {
+                (void)snprintf(state + used, sizeof state - used, " \xc2\xb7 expired %s (%s)", day, src);
+            } else {
+                (void)snprintf(state + used, sizeof state - used, " \xc2\xb7 expires in %lld day%s (%s, %s)",
+                               (left + 86399999LL) / 86400000LL, left <= 86400000LL ? "" : "s", day, src);
+            }
+            if (c->expiring >= 0 && e->active && left <= (long long)c->expiring * 86400000LL) {
+                c->soon++;
+            }
+        }
     }
     printf("%-12s %-10s %-22s %s\n", e->provider, label, how, state);
     c->n++;
@@ -1570,11 +1729,45 @@ static int status_orphan(void *ctx, const char *name, const char *kind, long lon
     return 0;
 }
 
+typedef struct {
+    long long by; /* expiring before this (ms) */
+    int n;
+} soon_ctx;
+
+static int soon_entry(void *ctx, const pic_cred_entry *e) {
+    soon_ctx *c = ctx;
+    long long exp = 0;
+    char src[16];
+    c->n += e->active && pic_cred_expiry_of(e->name, &exp, src, sizeof src, NULL) && exp <= c->by;
+    return 0;
+}
+
+static int soon_provider(void *ctx, const char *provider) {
+    pic_model m;
+    char probe[128], err[256];
+    (void)snprintf(probe, sizeof probe, "%s/x", provider);
+    if (pic_model_resolve(probe, &m, err, sizeof err) == 0 && strcmp(m.provider, provider) == 0) {
+        (void)pic_cred_entries(provider, m.key_env, m.key_literal, soon_entry, ctx);
+    }
+    return 0;
+}
+
+/* How many keys in use (ONLY's, or every provider's) expire within DAYS. */
+static int keys_expiring(const char *only, int days) {
+    soon_ctx c = {(long long)(pic_platform_get()->wall_ns() / 1000000) + (long long)days * 86400000LL, 0};
+    if (only) {
+        (void)soon_provider(&c, only);
+    } else {
+        (void)pic_providers_each(soon_provider, &c);
+    }
+    return c.n;
+}
+
 /* pic auth status [--check | --refresh] [--active] [PROVIDER]: the table of keys; with --check
  * every key is first asked its provider's free check, with --refresh only those not checked in
  * ten minutes, and without ever asking for the passphrase (what the terminal interface runs). */
 static int auth_status(int argc, char **argv) {
-    status_ctx c = {0, 0, (long long)(pic_platform_get()->wall_ns() / 1000000), 0, NULL};
+    status_ctx c = {0, -1, 0, 0, (long long)(pic_platform_get()->wall_ns() / 1000000), 0, NULL};
     pic_keyprobe_opts probe;
     int check = 0;
     memset(&probe, 0, sizeof probe);
@@ -1587,6 +1780,8 @@ static int auth_status(int argc, char **argv) {
             probe.active_only = 1;
         } else if (strcmp(argv[i], "--json") == 0) {
             auth_json = 1;
+        } else if (strcmp(argv[i], "--expiring") == 0 && i + 1 < argc) {
+            c.expiring = (int)strtol(argv[++i], NULL, 10);
         } else if (argv[i][0] != '-' && !c.only) {
             c.only = probe.provider = argv[i];
         } else {
@@ -1615,7 +1810,7 @@ static int auth_status(int argc, char **argv) {
         }
         puts(json);
         free(json);
-        return 0;
+        return c.expiring >= 0 && keys_expiring(c.only, c.expiring) > 0 ? 1 : 0; /* --expiring: 1 when one does */
     }
     if (check && probe.force && pic_offline()) {
         fputs("pic: offline is on, so no key was checked (pic settings --unset offline)\n", stderr);
@@ -1641,7 +1836,7 @@ static int auth_status(int argc, char **argv) {
         }
         free(rules);
     }
-    return 0;
+    return c.soon > 0 ? 1 : 0; /* --expiring DAYS: 1 when a key in use expires within it */
 }
 
 static int print_key(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
@@ -1754,6 +1949,9 @@ static int user_command(int argc, char **argv, const char *workspace) {
             return 2;
         }
         return pattern ? rule_command(argv[2], label, pattern) : use_command(argv[2], label);
+    }
+    if (strcmp(argv[0], "auth") == 0 && argc >= 3 && strcmp(argv[1], "expires") == 0) {
+        return expires_command(argc - 2, argv + 2);
     }
     if (strcmp(argv[0], "auth") == 0 && argc >= 3 && strcmp(argv[1], "import") == 0) {
         return import_command(argc - 2, argv + 2);
@@ -3237,6 +3435,50 @@ typedef struct {
     long long now;
 } rpc_keys;
 
+/* MS as an RFC 3339 time in UTC, into out. */
+static void iso_ms(long long ms, char *out, size_t cap) {
+    time_t t = (time_t)(ms / 1000);
+    struct tm tm;
+    if (!gmtime_r(&t, &tm) || strftime(out, cap, "%Y-%m-%dT%H:%M:%SZ", &tm) == 0) {
+        out[0] = '\0';
+    }
+}
+
+/* keyExpiryWarnDays: how many days ahead an expiry is warned of (default 7). */
+static long expiry_warn_days(void) {
+    char *v = setting("keyExpiryWarnDays");
+    long d = v && *v ? strtol(v, NULL, 10) : 7;
+    free(v);
+    return d >= 0 ? d : 7;
+}
+
+/* The credential named NAME's expiry fields and what is left on it, appended to O. */
+static void key_extra_json(sqlite3_str *o, const char *name, const pic_key_health *h, long long now) {
+    long long exp = 0, rotated = 0, as_of = h->probed_ms > h->checked_ms ? h->probed_ms : h->checked_ms;
+    char src[16], iso[40];
+    if (pic_cred_expiry_of(name, &exp, src, sizeof src, &rotated)) {
+        long long left = exp - now;
+        iso_ms(exp, iso, sizeof iso);
+        sqlite3_str_appendf(o, ",\"expires_at\":\"%s\",\"days_left\":%lld,\"expiry_source\":\"%s\",\"expired\":%s", iso,
+                            left > 0 ? (left + 86399999LL) / 86400000LL : 0, src, left <= 0 ? "true" : "false");
+    }
+    if (rotated) {
+        iso_ms(rotated, iso, sizeof iso);
+        sqlite3_str_appendf(o, ",\"rotated_at\":\"%s\"", iso);
+    }
+    if (as_of) { /* what is left, with where it came from and how old it is */
+        iso_ms(as_of, iso, sizeof iso);
+        if (h->has_remaining) {
+            sqlite3_str_appendf(o, ",\"left\":{\"kind\":\"money\",\"amount\":%.2f,\"currency\":", h->remaining);
+            rpc_keys_str(o, h->currency[0] ? h->currency : "$");
+        } else {
+            sqlite3_str_appendall(o, ",\"left\":{\"kind\":\"none\"");
+        }
+        sqlite3_str_appendf(o, ",\"source\":\"%s\",\"as_of\":\"%s\",\"stale\":%s}", h->probed_ms >= h->checked_ms ? "check" : "reply",
+                            iso, now - as_of > 600000LL ? "true" : "false");
+    }
+}
+
 static int rpc_key_entry(void *ctx, const pic_cred_entry *e) {
     rpc_keys *k = ctx;
     pic_key_health h;
@@ -3273,6 +3515,7 @@ static int rpc_key_entry(void *ctx, const pic_cred_entry *e) {
         sqlite3_str_appendall(k->out, ",\"reason\":");
         rpc_keys_str(k->out, h.reason);
     }
+    key_extra_json(k->out, e->name, &h, k->now);
     sqlite3_str_appendchar(k->out, 1, '}');
     return 0;
 }
@@ -3370,6 +3613,48 @@ static int rpc_check_credentials(pic_rpc_call *c) {
     }
     c->data = credentials_json(only, n);
     free(only);
+    return 0;
+}
+
+typedef struct {
+    const char *label;
+    char name[PIC_CRED_NAME_CAP];
+} entry_find;
+
+static int entry_named(void *ctx, const pic_cred_entry *e) {
+    entry_find *f = ctx;
+    if (strcmp(e->label, f->label) == 0) {
+        (void)snprintf(f->name, sizeof f->name, "%s", e->name);
+        return 1;
+    }
+    return 0;
+}
+
+/* The name PROVIDER's key LABEL is kept under (its health and expiry), into out: 0, or -1 when it has none. */
+static int key_name(const pic_model *m, const char *label, char *out, size_t cap) {
+    entry_find f = {label && *label ? label : "default", ""};
+    (void)pic_cred_entries(m->provider, m->key_env, m->key_literal, entry_named, &f);
+    (void)snprintf(out, cap, "%s", f.name);
+    return f.name[0] ? 0 : -1;
+}
+
+/* Records WHEN (pic_cred_expiry_parse's forms) as the expiry of PROVIDER's key LABEL. 0, or -1 with err. */
+static int record_expiry(const pic_model *m, const char *label, const char *when, long long *ms, char *err, size_t errcap) {
+    char name[PIC_CRED_NAME_CAP];
+    long long now = (long long)(pic_platform_get()->wall_ns() / 1000000);
+    if (pic_cred_expiry_parse(when, now, ms) != 0) {
+        (void)snprintf(err, errcap, "an expiry is a date (2027-01-31), a time (RFC 3339), a number of days (30d) or never");
+        return -1;
+    }
+    if (key_name(m, label, name, sizeof name) != 0) {
+        (void)snprintf(err, errcap, "%s has no key named \"%.40s\": pic auth status lists its keys", m->provider,
+                       label && *label ? label : "default");
+        return -1;
+    }
+    if (pic_cred_expiry_set(name, *ms, "recorded") != 0) {
+        (void)snprintf(err, errcap, "cannot save the expiry in ~/.pic/pic.sqlite");
+        return -1;
+    }
     return 0;
 }
 
@@ -3529,10 +3814,17 @@ static int rpc_add_credential(pic_rpc_call *c) {
     char *key = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.key')", 1, c->line) : NULL;
     char *use = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.use')", 1, c->line) : NULL;
     int changed = 0, in_use = 0, rc = -1;
+    char *when = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.expires_at')", 1, c->line) : NULL;
     if (udb && add_key(provider, label, key, use && strcmp(use, "1") == 0, &changed, &in_use, c->err, sizeof c->err) == 0) {
-        c->data = added_json(provider, label, changed, in_use);
-        rc = 0;
+        pic_model m;
+        long long ms;
+        if (!when || (auth_provider(provider, &m, c->err, sizeof c->err) == 0 &&
+                      record_expiry(&m, label, when, &ms, c->err, sizeof c->err) == 0)) {
+            c->data = added_json(provider, label, changed, in_use);
+            rc = 0;
+        }
     }
+    free(when);
     if (key) {
         pic_cred_wipe(key, strlen(key));
     }
@@ -3634,6 +3926,43 @@ static int rpc_set_model_credential(pic_rpc_call *c) {
     return rc;
 }
 
+/* set_credential_expiry provider [label] expires_at: records when that key expires (a date, an RFC 3339
+ * time, Nd, or null for none). data: provider, label, expires_at, expiry_source. */
+static int rpc_set_credential_expiry(pic_rpc_call *c) {
+    sqlite3 *udb = pic_userdb(c->err, sizeof c->err);
+    char *provider = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.provider')", 1, c->line) : NULL;
+    char *label = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.label')", 1, c->line) : NULL;
+    char *when = udb ? pic_json_body(udb, "SELECT coalesce(json_extract(?1, '$.expires_at'), 'never')", 1, c->line) : NULL;
+    pic_model m;
+    long long ms = 0;
+    int rc = -1;
+    if (udb && auth_provider(provider, &m, c->err, sizeof c->err) == 0 &&
+        record_expiry(&m, label, when ? when : "never", &ms, c->err, sizeof c->err) == 0) {
+        sqlite3_str *o = sqlite3_str_new(NULL);
+        char iso[40], *json;
+        sqlite3_str_appendall(o, "{\"provider\":");
+        rpc_keys_str(o, provider);
+        sqlite3_str_appendall(o, ",\"label\":");
+        rpc_keys_str(o, label && *label ? label : "default");
+        if (ms) {
+            iso_ms(ms, iso, sizeof iso);
+            sqlite3_str_appendf(o, ",\"expires_at\":\"%s\",\"expiry_source\":\"recorded\"}", iso);
+        } else {
+            sqlite3_str_appendall(o, ",\"expires_at\":null}");
+        }
+        json = sqlite3_str_finish(o);
+        c->data = json ? pic_strdup(json) : NULL;
+        sqlite3_free(json);
+        rc = 0;
+    }
+    free(provider);
+    free(label);
+    free(when);
+    return rc;
+}
+
+static const pic_rpc_command main_set_credential_expiry = {"set_credential_expiry", "record when a key expires",
+                                                           PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_set_credential_expiry};
 static const pic_rpc_command main_set_model_credential = {"set_model_credential", "the key a family of models uses: a saved rule",
                                                           PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_set_model_credential};
 static const pic_rpc_command main_add_credential = {"add_credential", "store an API key, sealed; the same key again changes nothing",
@@ -3643,7 +3972,7 @@ static const pic_rpc_command main_check_credentials = {"check_credentials", "run
 
 /* The RPC command registry: the commands components answer. */
 static const pic_rpc_command *const rpc_commands[] = {
-    &pic_rewind_rpc,      &pic_models_rpc,      &pic_commands_rpc,    &main_get_credentials, &main_set_credential, &main_add_credential, &main_check_credentials, &main_set_model_credential,
+    &pic_rewind_rpc,      &pic_models_rpc,      &pic_commands_rpc,    &main_get_credentials, &main_set_credential, &main_add_credential, &main_check_credentials, &main_set_model_credential, &main_set_credential_expiry,
     &pic_providers_rpc,   &pic_context_rpc,     &pic_files_rpc,       &pic_help_rpc,         &pic_changelog_rpc,
     &pic_compaction_settings_rpc, &pic_get_setting_rpc, &pic_set_setting_rpc, &pic_get_settings_rpc, &pic_get_trust_rpc, &pic_set_trust_rpc,
     &pic_get_scoped_rpc,  &pic_set_scoped_rpc,  &pic_get_recent_rpc,  &pic_report_bug_rpc,  &pic_get_phones_rpc,   &pic_get_hooks_rpc,
