@@ -182,6 +182,17 @@ int pic_peer_default(void) {
     return !off;
 }
 
+static char *peer_run(void *state, const char *workspace, const char *tool, const pic_tool_args *args,
+                      const pic_tool_hooks *hooks, int *is_error) {
+    (void)state;
+    (void)tool;
+    return pic_peer_send(workspace, args, hooks, is_error);
+}
+
+/* Keyed by its effect, so a replay inserts nothing new. */
+const pic_tool_def pic_peer_tool = {"send_message", pic_peer_schema, 1, 0, PIC_TIER_BUNDLED, 1, pic_peer_default,
+                                    peer_run, NULL};
+
 char *pic_peer_send(const char *workspace, const pic_tool_args *args, const pic_tool_hooks *hooks, int *is_error) {
     pic_store own, dest;
     char *to = NULL, *message = NULL, *where = NULL, *jid = NULL, *sid = NULL, *name = NULL, *djid = NULL;

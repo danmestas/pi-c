@@ -1474,6 +1474,33 @@ static int schema_current(pic_store *s) {
     return current;
 }
 
+/* The journal, its write-ahead log and its shared memory hold the whole conversation: the user's
+ * alone. A new journal is made 0600 (SQLite gives -wal and -shm the mode of the file they belong
+ * to), and one an earlier pic made 0644 is tightened whenever it is opened. */
+static void journal_private(const char *db_path, int create) {
+    static const char *const suffix[3] = {"", "-wal", "-shm"};
+    char path[4200];
+    struct stat sb;
+    if (!host()) {
+        return;
+    }
+    for (int i = 0; i < 3; i++) {
+        if (snprintf(path, sizeof path, "%s%s", db_path, suffix[i]) >= (int)sizeof path) {
+            continue;
+        }
+        if (stat(path, &sb) == 0) {
+            if ((sb.st_mode & 077) && sb.st_uid == getuid()) {
+                (void)chmod(path, 0600);
+            }
+        } else if (create && i == 0) {
+            int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                close(fd);
+            }
+        }
+    }
+}
+
 int pic_open(pic_store *s, const char *db_path) {
     char *msg = NULL;
     int rc, alone = 0;
@@ -1485,6 +1512,7 @@ int pic_open(pic_store *s, const char *db_path) {
     if ((rc = journal_lock(s, 1, LOCK_WAIT_MS)) != 0) {
         return rc < 0 ? -1 : st_fail(s, "database is owned by another pic process");
     }
+    journal_private(db_path, 1);
     if (sqlite3_open_v2(db_path, &s->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, pic_platform_get()->vfs) !=
         SQLITE_OK) {
         return st_fail(s, "cannot open %s: %s", db_path, s->db ? sqlite3_errmsg(s->db) : "no memory");
@@ -1604,6 +1632,7 @@ int pic_open(pic_store *s, const char *db_path) {
             s->err[0] = '\0';
         }
     }
+    journal_private(db_path, 0);
     holder_register(s);
     return 0;
 }
@@ -1651,6 +1680,7 @@ int pic_open_narrow(pic_store *s, const char *db_path) {
     if ((rc = journal_lock(s, 1, LOCK_WAIT_MS)) != 0) {
         return rc < 0 ? -1 : st_fail(s, "the journal is being migrated by another pic process; try again");
     }
+    journal_private(db_path, 0);
     if (sqlite3_open_v2(db_path, &s->db, SQLITE_OPEN_READWRITE, pic_platform_get()->vfs) != SQLITE_OK) {
         return st_fail(s, "cannot open %s: %s", db_path, s->db ? sqlite3_errmsg(s->db) : "no memory");
     }

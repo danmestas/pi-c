@@ -59,6 +59,33 @@ Each wire API is a bundled adapter that the composition root registers with core
 (`pic_provider_register`, `src/provider_http.h`); core finds one by the model's API and speaks
 only the neutral form. [Provider adapters](providers.md) has the interface and how to add one.
 
+## The tool registry
+
+Every tool a request can offer is a registration (`pic_tool_def`, `src/toolreg.h`): its name, the
+definition providers are sent, whether a started call may run again after a crash, whether it runs
+alone (Pi's `sequential`), its tier, whether it is one of pic's built-in tools and on by default,
+and the function that runs it. Core registers read, bash, edit and write itself; the composition
+root registers grep, find and ls (`src/search.c`) and send_message (`src/peer.c`) after them, which
+is the order requests declare tools in. With nothing else registered, core offers its four.
+
+The run function follows `pic_tool_run`'s contract: `hooks->started()` exactly once before any
+external effect, then the result. The call's JSON input is `hooks->input`; `pic_tool_args` holds
+only the fields pic's own tools read. A call to a tool not in play answers "Tool X not found".
+
+Replay safety is recorded with each call when the reply is (`pic_effect.replay_safe`, from the
+registration), and recovery reads only that: a replay-safe call that started runs again, an unsafe
+one becomes "outcome unknown" and never runs again ([durability](durability.md)), even when the
+recovering pic has no such tool registered.
+
+The tool flags and the `defaultTools` setting are kept as given and applied, by Pi's rules, to
+whatever is registered when asked, so a component may register a tool at startup or later
+(`pic_tool_register`, `pic_tool_unregister`). A tool that is not built-in and is on by default
+joins the defaults, `--no-builtin-tools` keeps it and `--no-tools` drops it; names, patterns,
+`+name`, `-name` and `--exclude-tools` choose it like any tool. A session freezes the tools it
+declares at its first request, so a tool registered later reaches only sessions that start after
+it. The registry is plain C with no operating-system code. `PIC_TEST_TOOL` registers a tool in dev
+builds for `test/pic/registry.sh`.
+
 ## Where the manual's facts are kept
 
 - Lapse compaction: `pic_generation.reason` (`lapse`), `idle_seconds` and `context_tokens`. Every cold

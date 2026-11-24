@@ -65,12 +65,6 @@ static char *tl_fail(int *is_error, const char *fmt, ...) {
     return out;
 }
 
-int pic_tool_replay_safe(const char *tool) {
-    return strcmp(tool, "read") == 0 || strcmp(tool, "write") == 0 || strcmp(tool, "edit") == 0 ||
-           strcmp(tool, "grep") == 0 || strcmp(tool, "find") == 0 || strcmp(tool, "ls") == 0 ||
-           strcmp(tool, "send_message") == 0; /* keyed by its effect: a replay inserts nothing new */
-}
-
 #define SCHEMA_READ \
     "{\"name\":\"read\",\"description\":\"Read the contents of a file. Supports text files and images (jpg, png, gif, " \
     "webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 " \

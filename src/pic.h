@@ -386,7 +386,6 @@ const pic_executor *pic_executor_host(void);
 const pic_executor *pic_executor_get(void);
 void pic_executor_set(const pic_executor *e);
 
-int pic_tool_replay_safe(const char *tool);
 /* The file PATH names in WORKSPACE, by the tools' path rules, as one key for
  * every spelling of it (malloc'd; NULL when out of memory). */
 char *pic_tool_path_key(const char *workspace, const char *path);
@@ -401,22 +400,6 @@ extern const char pic_tool_schemas[];
 extern const char pic_tool_schema_read[], pic_tool_schema_bash[], pic_tool_schema_edit[], pic_tool_schema_write[];
 /* "ENOENT" and the like for an errno, as Node names them in its messages. */
 const char *pic_errno_name(int e);
-
-/* The tools in play (search.c): Pi's four by default; --tools, --exclude-tools,
- * --no-tools, --no-builtin-tools and the defaultTools setting (SAVED, a comma
- * list, or NULL) change them. Configure once before the first run; 0, or -1
- * with ERR set. pic_toolset_run is pic_tool_run for the tools in play plus
- * grep, find and ls; a tool not in play is "Tool X not found". */
-int pic_toolset_configure(const char *tools, const char *exclude, int no_tools, int no_builtin, const char *saved,
-                          char *err, size_t errcap);
-int pic_toolset_on(const char *name);
-/* Pi's per-tool executionMode "sequential": a reply with a call to such a
- * tool runs all its calls one by one. None of the built-in tools is. */
-int pic_toolset_sequential(const char *name);
-size_t pic_toolset_names(const char **out, size_t cap); /* in declaration order */
-char *pic_toolset_schemas(void);                        /* malloc'd JSON array */
-char *pic_toolset_run(const char *workspace, const char *tool, const pic_tool_args *args, const pic_tool_hooks *hooks,
-                      int *is_error);
 
 /* Loop. */
 /* SESSION: NULL starts a new session, "latest" continues the most recent,
@@ -510,9 +493,10 @@ int pic_export(pic_store *s, const char *workspace, sqlite3_int64 since, FILE *o
  * appended in DIR (NULL: ~/.pic/sessions/--<workspace>--/). */
 int pic_export_pi(pic_store *s, const char *workspace, const char *dir, const char *session);
 /* pic_export_pi of SESSION to ~/.pic/pic.sqlite (and its file, with
- * piSessionFiles=1) through its latest entry, a running request's included:
- * what a hook reads (hooks.h). */
-int pic_export_pi_head(pic_store *s, const char *workspace, const char *session);
+ * piSessionFiles=1) through its latest entry, a running request's included,
+ * and stopping before entry BEFORE when it is not 0: what a hook reads
+ * (hooks.h). */
+int pic_export_pi_head(pic_store *s, const char *workspace, const char *session, sqlite3_int64 before);
 /* SESSION's path, every entry through its head (a running request's too),
  * as a JSON array of Pi session entries (malloc'd), or NULL (s->err). */
 char *pic_pi_entries(pic_store *s, const char *session);
