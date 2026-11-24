@@ -20,6 +20,9 @@
  * Entries are only ever appended to a conversation's path, so a line
  * written early is the line a later export would write. */
 static int through_head;
+/* ...but none from this entry on (0: no limit): results a PostToolUse hook
+ * may still replace, which would leave the line written early wrong. */
+static sqlite3_int64 head_before;
 
 /* ~/.pic/sessions/--<cwd with / \ : as ->--, as Pi derives its folders. */
 static int default_dir(const char *cwd, char *out, size_t cap) {
@@ -153,7 +156,7 @@ static const char bash_cte[] =
 static const char entries_head[] =
     "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = ?1"
     " UNION ALL SELECT x.parent_seq FROM pic_entry x JOIN p ON x.seq = p.seq WHERE x.parent_seq IS NOT NULL),"
-    " cut(seq) AS (SELECT CASE WHEN ?3 THEN 9223372036854775807 ELSE coalesce((SELECT min(x.seq) FROM pic_entry x"
+    " cut(seq) AS (SELECT CASE WHEN ?3 THEN coalesce(nullif(?4, 0), 9223372036854775807) ELSE coalesce((SELECT min(x.seq) FROM pic_entry x"
     "   JOIN pic_submission y ON y.id = x.submission_id WHERE y.status = 'admitted'), 9223372036854775807) END),";
 
 static const char entries_tail[] =
@@ -334,6 +337,7 @@ static int export_lines(pic_store *s, pi_sink *k, const char *cwd, const char *i
         sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
         sqlite3_bind_int64(q, 2, k->last);
         sqlite3_bind_int(q, 3, through_head);
+        sqlite3_bind_int64(q, 4, head_before);
         while (rc == 0 && (step = sqlite3_step(q)) == SQLITE_ROW) {
             const char *line = (const char *)sqlite3_column_text(q, 1);
             char type[32] = "message";
@@ -501,11 +505,13 @@ int pic_export_pi(pic_store *s, const char *workspace, const char *dir, const ch
     return rc;
 }
 
-int pic_export_pi_head(pic_store *s, const char *workspace, const char *session) {
+int pic_export_pi_head(pic_store *s, const char *workspace, const char *session, sqlite3_int64 before) {
     int rc;
     through_head = 1;
+    head_before = before;
     rc = pic_export_pi(s, workspace, NULL, session);
     through_head = 0;
+    head_before = 0;
     return rc;
 }
 

@@ -481,9 +481,10 @@ int pic_export(pic_store *s, const char *workspace, sqlite3_int64 since, FILE *o
  * appended in DIR (NULL: ~/.pic/sessions/--<workspace>--/). */
 int pic_export_pi(pic_store *s, const char *workspace, const char *dir, const char *session);
 /* pic_export_pi of SESSION to ~/.pic/pic.sqlite (and its file, with
- * piSessionFiles=1) through its latest entry, a running request's included:
- * what a hook reads (hooks.h). */
-int pic_export_pi_head(pic_store *s, const char *workspace, const char *session);
+ * piSessionFiles=1) through its latest entry, a running request's included,
+ * and stopping before entry BEFORE when it is not 0: what a hook reads
+ * (hooks.h). */
+int pic_export_pi_head(pic_store *s, const char *workspace, const char *session, sqlite3_int64 before);
 /* SESSION's path, every entry through its head (a running request's too),
  * as a JSON array of Pi session entries (malloc'd), or NULL (s->err). */
 char *pic_pi_entries(pic_store *s, const char *session);
