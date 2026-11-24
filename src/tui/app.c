@@ -204,9 +204,13 @@ typedef struct {
         char q[256];
         long at;      /* the history entry shown, -1: none */
     } hs;
-    /* /resume picker */
+    /* /resume picker, and /trash's of deleted conversations (pick_trash: enter restores) */
     char **pick_ids, **pick_rows;
-    int npick, pick_at, picking;
+    char *pick_mark; /* rows marked with space, deleted together by d */
+    int npick, pick_at, picking, pick_trash;
+    char pick_msg[320];     /* what the last d or u did, under the picker's title */
+    char **pick_undo;       /* what the last d deleted, for u */
+    int npick_undo;
     /* the model picker */
     char **mp_models, **mp_names, **mp_search;
     char **mp_info; /* the row's price and key mark ("$3/$15 \xc2\xb7 key refused"), or "" */
@@ -1137,13 +1141,20 @@ static void draw(app *a) {
     } else if (a->ov) {
         overlay_lines(a, &tail);
     } else if (a->picking) {
-        add_fit(&tail, BOLD, "Resume a conversation (up/down, enter, esc):", a->cols);
+        add_fit(&tail, BOLD,
+                a->pick_trash ? "Deleted conversations (up/down, enter: restore, esc):"
+                              : "Resume a conversation (up/down, enter, d: delete, space: mark, esc):",
+                a->cols);
+        if (a->pick_msg[0]) {
+            add_fit(&tail, YELLOW, a->pick_msg, a->cols);
+        }
         for (int i = 0; i < a->npick && i < 12; i++) {
             int at = a->pick_at < 12 ? i : a->pick_at - 11 + i;
             if (at >= a->npick) {
                 break;
             }
-            (void)snprintf(line, sizeof line, "%s %s", at == a->pick_at ? ">" : " ", a->pick_rows[at]);
+            (void)snprintf(line, sizeof line, "%s%s %s", at == a->pick_at ? ">" : " ",
+                           a->pick_mark && a->pick_mark[at] ? "*" : " ", a->pick_rows[at]);
             add_fit(&tail, at == a->pick_at ? CYAN : "", line, a->cols);
         }
         if (a->npick > 12) { /* Pi's "(selected/total)" under a long list */
@@ -1492,11 +1503,15 @@ static int drain(app_child *c) {
 }
 
 /* Runs pic with ARGS to the end; its stdout in *out (malloc'd). The exit
- * status, or -1. Stderr lines are shown as notices. */
-static int run_sync(app *a, const char *const *args, char **out) {
+ * status, or -1. Stderr in *err (malloc'd) when ERR is given, else its first
+ * line is shown as a notice. */
+static int run_capture(app *a, const char *const *args, char **out, char **err) {
     app_child c;
     int status = 0;
     *out = NULL;
+    if (err) {
+        *err = NULL;
+    }
     if (spawn(a, &c, args) != 0) {
         return -1;
     }
@@ -1507,13 +1522,19 @@ static int run_sync(app *a, const char *const *args, char **out) {
     }
     while (waitpid(c.pid, &status, 0) < 0 && errno == EINTR) {
     }
-    if (c.errbuf.len) {
-        notice(a, RED, "%.*s", (int)strcspn(c.errbuf.buf, "\n"), c.errbuf.buf);
+    if (err) {
+        *err = c.errbuf.buf ? c.errbuf.buf : strdup("");
+    } else {
+        if (c.errbuf.len) {
+            notice(a, RED, "%.*s", (int)strcspn(c.errbuf.buf, "\n"), c.errbuf.buf);
+        }
+        free(c.errbuf.buf);
     }
-    free(c.errbuf.buf);
     *out = c.outbuf.buf ? c.outbuf.buf : strdup("");
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
+
+static int run_sync(app *a, const char *const *args, char **out) { return run_capture(a, args, out, NULL); }
 
 /* SessionEnd for the conversations this interface's children began, when
  * hooks are configured: on leaving them (/new, /resume) and on exit. */
@@ -2936,8 +2957,26 @@ static void pick_free(app *a) {
     }
     free(a->pick_ids);
     free(a->pick_rows);
+    free(a->pick_mark);
     a->pick_ids = a->pick_rows = NULL;
-    a->npick = a->pick_at = a->picking = 0;
+    a->pick_mark = NULL;
+    a->npick = a->pick_at = a->picking = a->pick_trash = 0;
+}
+
+static void pick_undo_free(app *a) {
+    for (int i = 0; i < a->npick_undo; i++) {
+        free(a->pick_undo[i]);
+    }
+    free(a->pick_undo);
+    a->pick_undo = NULL;
+    a->npick_undo = 0;
+}
+
+/* The picker closed: what d did can no longer be undone with u (/restore still can). */
+static void pick_close(app *a) {
+    pick_free(a);
+    pick_undo_free(a);
+    a->pick_msg[0] = '\0';
 }
 
 /* Pi's session selector shows forks under the conversation they came from
@@ -3051,8 +3090,10 @@ static void pick_tree(app *a, char **parents) {
     free(c.nrows);
 }
 
-static void open_picker(app *a) {
-    const char *args[] = {"sessions", "--json", NULL};
+/* The picker over the conversations (/resume), or over the deleted ones (TRASH, /trash); closed
+ * with a notice when there are none. */
+static void open_list(app *a, int trash) {
+    const char *args[] = {"sessions", trash ? "trash" : "--json", trash ? "--json" : NULL, NULL};
     char *out = NULL, **parents = NULL;
     pick_free(a);
     if (run_sync(a, args, &out) == 0) {
@@ -3064,7 +3105,7 @@ static void open_picker(app *a) {
             }
             id = jget(a, line, "$.id");
             title = jget(a, line, "$.title");
-            forked = jget(a, line, "$.forkedFrom");
+            forked = trash ? NULL : jget(a, line, "$.forkedFrom");
             ids = realloc(a->pick_ids, (size_t)(a->npick + 1) * sizeof *ids);
             if (ids) {
                 a->pick_ids = ids;
@@ -3078,8 +3119,18 @@ static void open_picker(app *a) {
                 parents = pp;
             }
             if (id && ids && rows && pp) {
-                (void)snprintf(row, sizeof row, "%s  %3lld  %s%s", id, jnum(a, line, "$.requests"), title ? title : "-",
-                               jnum(a, line, "$.live") == 1 ? "  \xe2\x97\x8f running in another pic" : "");
+                if (trash) {
+                    time_t t = (time_t)(jnum(a, line, "$.deletedMs") / 1000);
+                    char when[32] = "";
+                    struct tm tmv;
+                    if (localtime_r(&t, &tmv)) {
+                        (void)strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tmv);
+                    }
+                    (void)snprintf(row, sizeof row, "%s  deleted %s  %s", id, when, title ? title : "-");
+                } else {
+                    (void)snprintf(row, sizeof row, "%s  %3lld  %s%s", id, jnum(a, line, "$.requests"), title ? title : "-",
+                                   jnum(a, line, "$.live") == 1 ? "  \xe2\x97\x8f running in another pic" : "");
+                }
                 for (char *c = row; *c; c++) {
                     *c = *c == '\n' ? ' ' : *c;
                 }
@@ -3095,16 +3146,193 @@ static void open_picker(app *a) {
         }
     }
     free(out);
-    pick_tree(a, parents);
+    if (!trash) {
+        pick_tree(a, parents);
+    }
     for (int i = 0; i < a->npick; i++) {
         free(parents[i]);
     }
     free(parents);
-    if (a->npick == 0) {
-        notice(a, DIM, "no conversations yet");
+    if (a->npick == 0) { /* the last one deleted closes the picker: u goes with it */
+        char *undo = strstr(a->pick_msg, "u to undo");
+        if (undo) {
+            (void)snprintf(undo, sizeof a->pick_msg - (size_t)(undo - a->pick_msg), "%s",
+                           a->npick_undo > 1 ? "/trash brings them back." : "/restore brings it back.");
+        }
+        if (a->pick_msg[0]) {
+            notice(a, DIM, "%s", a->pick_msg);
+        }
+        notice(a, DIM, trash ? "no deleted conversations" : "no conversations yet");
+        pick_undo_free(a);
+        a->pick_msg[0] = '\0';
         return;
     }
+    a->pick_mark = calloc((size_t)a->npick, 1);
+    a->pick_trash = trash;
     a->picking = 1;
+}
+
+static void open_picker(app *a) { open_list(a, 0); }
+
+/* The conversation pic deleted or restored, from its line "VERB ID  TITLE  ...": 0, or -1. */
+static int done_line(const char *line, const char *verb, char *id, size_t idcap, char *title, size_t tcap) {
+    size_t v = strlen(verb), n;
+    const char *t, *end;
+    if (strncmp(line, verb, v) != 0 || line[v] != ' ') {
+        return -1;
+    }
+    line += v + 1;
+    n = strcspn(line, " \n");
+    (void)snprintf(id, idcap, "%.*s", (int)n, line);
+    t = line + n;
+    t += strspn(t, " ");
+    end = strstr(t, "  (");
+    n = end ? (size_t)(end - t) : strcspn(t, "\n");
+    (void)snprintf(title, tcap, "%.*s", (int)n, t);
+    return id[0] ? 0 : -1;
+}
+
+/* What pic said on stderr, as one line without its "pic: ". */
+static void err_line(const char *err, char *out, size_t cap) {
+    if (strncmp(err, "pic: ", 5) == 0) {
+        err += 5;
+    }
+    (void)snprintf(out, cap, "%.*s", (int)strcspn(err, "\n"), err);
+}
+
+/* This conversation was deleted: the next message starts a new one, as after /new. */
+static void deleted_current(app *a) {
+    a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
+    a->in = a->out = a->context = 0;
+    a->cost = 0;
+    notice(a, DIM, "\xe2\x94\x80 this conversation was deleted; your next message starts a new one \xe2\x94\x80");
+}
+
+/* The picker again after a change, the cursor near where it was (on ID when it is listed). */
+static void pick_reload(app *a, const char *id) {
+    int at = a->pick_at;
+    open_list(a, 0);
+    if (!a->picking) {
+        return;
+    }
+    a->pick_at = at < a->npick ? at : a->npick - 1;
+    for (int i = 0; id && i < a->npick; i++) {
+        a->pick_at = strcmp(a->pick_ids[i], id) == 0 ? i : a->pick_at;
+    }
+}
+
+/* d in the picker: the marked conversations, or the selected one, deleted; u undoes it. */
+static void pick_delete(app *a) {
+    const char **args = calloc((size_t)a->npick + 3, sizeof *args);
+    char *out = NULL, *err = NULL, id[64], title[200], why[256] = "";
+    int n = 0, marked = 0, current = 0;
+    if (!args) {
+        return;
+    }
+    args[n++] = "sessions";
+    args[n++] = "delete";
+    for (int i = 0; i < a->npick; i++) {
+        marked += a->pick_mark && a->pick_mark[i];
+    }
+    for (int i = 0; i < a->npick; i++) {
+        if (marked ? a->pick_mark[i] : i == a->pick_at) {
+            args[n++] = a->pick_ids[i];
+        }
+    }
+    (void)run_capture(a, args, &out, &err);
+    free(args);
+    pick_undo_free(a);
+    for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
+        char **grown;
+        nl = strchr(line, '\n');
+        if (done_line(line, "deleted", id, sizeof id, title, sizeof title) != 0 ||
+            !(grown = realloc(a->pick_undo, (size_t)(a->npick_undo + 1) * sizeof *grown))) {
+            continue;
+        }
+        a->pick_undo = grown;
+        a->pick_undo[a->npick_undo++] = strdup(id);
+        current |= strcmp(id, a->conversation) == 0;
+    }
+    if (err && *err) {
+        err_line(err, why, sizeof why);
+    }
+    if (a->npick_undo == 1) {
+        (void)snprintf(a->pick_msg, sizeof a->pick_msg, "Deleted \"%s\". u to undo%s%s", title, why[0] ? " \xc2\xb7 " : "", why);
+    } else if (a->npick_undo > 1) {
+        (void)snprintf(a->pick_msg, sizeof a->pick_msg, "Deleted %d conversations. u to undo%s%s", a->npick_undo,
+                       why[0] ? " \xc2\xb7 " : "", why);
+    } else {
+        (void)snprintf(a->pick_msg, sizeof a->pick_msg, "%s", why[0] ? why : "nothing was deleted");
+    }
+    free(out);
+    free(err);
+    if (current) {
+        deleted_current(a);
+    }
+    pick_reload(a, NULL);
+}
+
+/* u in the picker: what the last d deleted, back. */
+static void pick_restore(app *a) {
+    char id[64] = "", title[200] = "", why[256] = "", first[64] = "";
+    int restored = 0;
+    if (a->npick_undo == 0) {
+        (void)snprintf(a->pick_msg, sizeof a->pick_msg, "nothing to undo");
+        return;
+    }
+    for (int i = 0; i < a->npick_undo; i++) {
+        const char *args[] = {"sessions", "restore", a->pick_undo[i], NULL};
+        char *out = NULL, *err = NULL;
+        if (run_capture(a, args, &out, &err) == 0 && done_line(out, "restored", id, sizeof id, title, sizeof title) == 0) {
+            if (!restored++) {
+                (void)snprintf(first, sizeof first, "%s", id);
+            }
+        } else if (err && *err) {
+            err_line(err, why, sizeof why);
+        }
+        free(out);
+        free(err);
+    }
+    pick_undo_free(a);
+    if (restored == 1) {
+        (void)snprintf(a->pick_msg, sizeof a->pick_msg, "Restored \"%s\".", title);
+    } else if (restored > 1) {
+        (void)snprintf(a->pick_msg, sizeof a->pick_msg, "Restored %d conversations.", restored);
+    } else {
+        (void)snprintf(a->pick_msg, sizeof a->pick_msg, "%s", why[0] ? why : "nothing was restored");
+    }
+    pick_reload(a, first[0] ? first : NULL);
+}
+
+/* /delete [ID|NAME] (default: this conversation). */
+static void trash_delete(app *a, const char *what) {
+    const char *args[] = {"sessions", "delete", what, NULL};
+    char *out = NULL, *err = NULL, id[64], title[200], why[256];
+    if (run_capture(a, args, &out, &err) == 0 && done_line(out, "deleted", id, sizeof id, title, sizeof title) == 0) {
+        notice(a, DIM, "Deleted \"%s\". /restore brings it back.", title);
+        if (strcmp(id, a->conversation) == 0) {
+            deleted_current(a);
+        }
+    } else {
+        err_line(err ? err : "", why, sizeof why);
+        notice(a, RED, "%s", why[0] ? why : "could not delete it");
+    }
+    free(out);
+    free(err);
+}
+
+/* /restore [ID|NAME] (default: the one deleted last), and enter in /trash. */
+static void trash_restore(app *a, const char *what) {
+    const char *args[] = {"sessions", "restore", what && *what ? what : NULL, NULL};
+    char *out = NULL, *err = NULL, id[64], title[200], why[256];
+    if (run_capture(a, args, &out, &err) == 0 && done_line(out, "restored", id, sizeof id, title, sizeof title) == 0) {
+        notice(a, DIM, "Restored \"%s\". /resume %s opens it.", title, id);
+    } else {
+        err_line(err ? err : "", why, sizeof why);
+        notice(a, RED, "%s", why[0] ? why : "could not restore it");
+    }
+    free(out);
+    free(err);
 }
 
 static void resume(app *a, const char *id) {
@@ -6139,6 +6367,9 @@ static const struct {
     {"tree", "", "navigate the conversation tree (switch branches)"},
     {"new", "", "start a new conversation"},
     {"resume", "[ID]", "resume another conversation"},
+    {"delete", "[ID|NAME]", "delete this conversation, or another (/restore brings it back)"},
+    {"restore", "[ID|NAME]", "bring back the conversation deleted last, or that one"},
+    {"trash", "", "list deleted conversations; enter restores one"},
     {"name", "NAME", "name this conversation"},
     {"session", "", "show this conversation's info and stats"},
     {"fork", "[ENTRY]", "pick an earlier message to branch from (or give an ENTRY, see /log)"},
@@ -7806,6 +8037,16 @@ static void app_command(app *a, char *line) {
         } else {
             open_picker(a);
         }
+    } else if (strcmp(line, "/delete") == 0) {
+        if (*arg || a->conversation[0]) {
+            trash_delete(a, *arg ? arg : a->conversation);
+        } else {
+            notice(a, RED, "/delete needs a conversation: give its ID or name, or press d on one in /resume");
+        }
+    } else if (strcmp(line, "/restore") == 0) {
+        trash_restore(a, arg);
+    } else if (strcmp(line, "/trash") == 0) {
+        open_list(a, 1);
     } else if (strcmp(line, "/model") == 0) {
         /* An exact provider/model or bare id switches; otherwise the picker
          * opens with what was typed as its filter (Pi's /model ARG). */
@@ -8845,13 +9086,26 @@ static void on_key(app *a, tui_key *k) {
             a->pick_at++;
         } else if (k->kind == TUI_KEY_ENTER) {
             char *id = strdup(a->pick_ids[a->pick_at]);
-            pick_free(a);
-            if (id) {
+            int trash = a->pick_trash;
+            pick_close(a);
+            if (id && trash) {
+                trash_restore(a, id);
+            } else if (id) {
                 resume(a, id);
             }
             free(id);
         } else if (k->kind == TUI_KEY_ESC || k->kind == TUI_KEY_CTRL_C) {
-            pick_free(a);
+            pick_close(a);
+        } else if (!a->pick_trash && k->kind == TUI_KEY_CHAR && strcmp(k->text, " ") == 0 && a->pick_mark) {
+            a->pick_mark[a->pick_at] = !a->pick_mark[a->pick_at];
+            if (a->pick_at + 1 < a->npick) {
+                a->pick_at++;
+            }
+        } else if (!a->pick_trash && ((k->kind == TUI_KEY_CHAR && strcmp(k->text, "d") == 0) || k->kind == TUI_KEY_DELETE ||
+                                      k->kind == TUI_KEY_BACKSPACE)) {
+            pick_delete(a);
+        } else if (!a->pick_trash && k->kind == TUI_KEY_CHAR && strcmp(k->text, "u") == 0) {
+            pick_restore(a);
         }
         return;
     }
@@ -9555,7 +9809,7 @@ done:
         printf("pic: conversation %s (pic chat --session %s, or pic tui -c)\n", a.conversation, a.conversation);
         (void)fflush(stdout);
     }
-    pick_free(&a);
+    pick_close(&a);
     ov_free(&a);
     tui_settings_free(&a.sp.l);
     app_models_free(&a);

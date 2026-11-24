@@ -236,6 +236,16 @@ static const char verdict_sql[] =
     "  output TEXT,"
     "  created_ms INTEGER NOT NULL);";
 
+/* Deleted conversations (trash.c). */
+static const char trash_sql[] =
+    /* A conversation deleted at deleted_ms: listed nowhere until its row is removed (restored).
+     * purged_ms: when its text was emptied for good (pic_trash_purge); the row stays, so it
+     * resolves no more. */
+    "CREATE TABLE IF NOT EXISTS pic_trash("
+    "  session_id TEXT PRIMARY KEY,"
+    "  deleted_ms INTEGER NOT NULL,"
+    "  purged_ms INTEGER);";
+
 /* The inbox (inbox.c). */
 static const char inbox_sql[] =
     /* A message for a conversation from another process (inbox.c,
@@ -1361,6 +1371,9 @@ static int migrate_from_17(pic_store *s) {
 /* Version 18 kept no verdicts; the schema above has just created their table, empty. */
 static int migrate_from_18(pic_store *s) { return pic_exec(s, "UPDATE pic_meta SET value='19' WHERE key='schema_version'"); }
 
+/* Version 19 kept no deleted conversations; the schema above has just created their table, empty. */
+static int migrate_from_19(pic_store *s) { return pic_exec(s, "UPDATE pic_meta SET value='20' WHERE key='schema_version'"); }
+
 /* Steps an older journal up to the current version, one version at a time. */
 static int st_migrate(pic_store *s) {
     for (;;) {
@@ -1406,6 +1419,8 @@ static int st_migrate(pic_store *s) {
             rc = migrate_from_17(s);
         } else if (strcmp(version, "18") == 0) {
             rc = migrate_from_18(s);
+        } else if (strcmp(version, "19") == 0) {
+            rc = migrate_from_19(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }
@@ -1552,7 +1567,7 @@ int pic_open(pic_store *s, const char *db_path) {
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, verdict_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 ||
+    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, trash_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 ||
         pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('schema_version','" PIC_SCHEMA_VERSION "')") != 0 ||
         /* the journal's identity, for a peer's sender and keys (docs/design/grapevine.md): random,
          * so a copied file is told apart only by where it is, and never changed */
@@ -1582,6 +1597,7 @@ int pic_open(pic_store *s, const char *db_path) {
         }
         sqlite3_finalize(q);
         if (now - last >= 3600000LL || now < last) {
+            (void)pic_trash_purge(s, now - PIC_TRASH_DAYS * 86400000LL, &count);
             (void)pic_prune(s, 0, &count, &bytes);
             (void)pic_prune_files(s, 0, &count, &bytes);
             (void)pic_inbox_retain(s, now);
@@ -1915,6 +1931,9 @@ static const struct {
     {"inbox message's queued message missing or in another conversation",
      "SELECT count(*) FROM pic_inbox i WHERE i.queued_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pic_queued q"
      " WHERE q.id = i.queued_id AND q.session_id = i.session_id)"},
+    {"deleted conversation that does not exist, or purged before it was deleted",
+     "SELECT count(*) FROM pic_trash t WHERE NOT EXISTS (SELECT 1 FROM pic_session s WHERE s.id = t.session_id)"
+     " OR t.purged_ms < t.deleted_ms"},
     {"unfinished write or edit with an after-image, or finished restore without its outcomes",
      "SELECT (SELECT count(*) FROM pic_file_change c JOIN pic_effect f ON f.id=c.effect_id"
      " WHERE f.state IN ('intent','started') AND c.post_exists IS NOT NULL)"

@@ -278,6 +278,9 @@ same way.
   update when a request ends.
 - Rename the conversation, and compact it now (the menu at the top right). Compacting waits for no
   request: while one runs it is refused, where Pi's `/compact` would stop the request first.
+- Delete a conversation: swipe it left in the list, or choose Delete in its … menu or the
+  conversation's own menu. Undo on the notice brings it back; a running one is refused
+  ([deleting](sessions.md#deleting)).
 - Copy a reply.
 
 While a phone has a conversation open on its screen, pic's footer for that conversation says so:

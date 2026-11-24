@@ -210,12 +210,12 @@ static int choose_session(pic_store *s, const char *session, const char *new_id,
             sqlite3_bind_text(q, 1, new_id, -1, SQLITE_STATIC);
         }
     } else if (strcmp(session, "latest") == 0) {
-        if (sqlite3_prepare_v2(s->db, "SELECT id FROM pic_session ORDER BY updated_ms DESC, rowid DESC LIMIT 1", -1, &q,
+        if (sqlite3_prepare_v2(s->db, "SELECT s.id FROM pic_session s WHERE " PIC_LISTED_SQL("s") " ORDER BY s.updated_ms DESC, s.rowid DESC LIMIT 1", -1, &q,
                                NULL) != SQLITE_OK) {
             return sql_fail(s);
         }
     } else {
-        if (sqlite3_prepare_v2(s->db, "SELECT id FROM pic_session WHERE id = ?1 OR id LIKE ?1 || '%' LIMIT 2", -1, &q,
+        if (sqlite3_prepare_v2(s->db, "SELECT s.id FROM pic_session s WHERE (s.id = ?1 OR s.id LIKE ?1 || '%') AND NOT " PIC_PURGED_SQL("s") " LIMIT 2", -1, &q,
                                NULL) != SQLITE_OK) {
             return sql_fail(s);
         }
@@ -240,6 +240,19 @@ static int choose_session(pic_store *s, const char *session, const char *new_id,
     if (found > 1) {
         (void)snprintf(s->err, sizeof s->err, "session prefix %s is not unique", session);
         return -1;
+    }
+    if (session && strcmp(session, "latest") != 0) {
+        int deleted = 0;
+        if (sqlite3_prepare_v2(s->db, "SELECT NOT " PIC_LISTED_SQL("s") " FROM pic_session s WHERE s.id = ?", -1, &q, NULL) != SQLITE_OK) {
+            return sql_fail(s);
+        }
+        sqlite3_bind_text(q, 1, out, -1, SQLITE_STATIC);
+        deleted = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0);
+        sqlite3_finalize(q);
+        if (deleted) {
+            (void)snprintf(s->err, sizeof s->err, "conversation %s is deleted (pic sessions restore %s brings it back)", out, out);
+            return -1;
+        }
     }
     if (session) {
         if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM pic_submission WHERE session_id = ? AND status = 'admitted'",
@@ -502,7 +515,7 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
     if (own && pic_begin(s) != 0) {
         return -1;
     }
-    if (sqlite3_prepare_v2(s->db, "SELECT id FROM pic_session WHERE id = ?1 OR id LIKE ?1 || '%' LIMIT 2", -1, &q, NULL) !=
+    if (sqlite3_prepare_v2(s->db, "SELECT s.id FROM pic_session s WHERE (s.id = ?1 OR s.id LIKE ?1 || '%') AND NOT " PIC_PURGED_SQL("s") " LIMIT 2", -1, &q, NULL) !=
         SQLITE_OK) {
         rc = sql_fail(s);
         if (own) {
@@ -3938,8 +3951,8 @@ static int resolve_session(pic_store *s, const char *session, char *out, size_t 
     int n = 0;
     if (sqlite3_prepare_v2(s->db,
                            strcmp(session, "latest") == 0
-                               ? "SELECT id FROM pic_session ORDER BY updated_ms DESC, rowid DESC LIMIT 1"
-                               : "SELECT id FROM pic_session WHERE id = ?1 OR id LIKE ?1 || '%' LIMIT 2",
+                               ? "SELECT s.id FROM pic_session s WHERE " PIC_LISTED_SQL("s") " ORDER BY s.updated_ms DESC, s.rowid DESC LIMIT 1"
+                               : "SELECT s.id FROM pic_session s WHERE (s.id = ?1 OR s.id LIKE ?1 || '%') AND NOT " PIC_PURGED_SQL("s") " LIMIT 2",
                            -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }
@@ -3970,7 +3983,7 @@ int pic_sessions(pic_store *s, FILE *out) {
             "   ORDER BY u.id DESC LIMIT 1), '-'),"
             " coalesce((SELECT u.status = 'failed' AND coalesce(u.error, '') != 'cancelled' FROM pic_submission u"
             "   WHERE u.session_id = s.id ORDER BY u.id DESC LIMIT 1), 0)"
-            " FROM pic_session s ORDER BY s.updated_ms DESC, s.rowid DESC",
+            " FROM pic_session s WHERE " PIC_LISTED_SQL("s") " ORDER BY s.updated_ms DESC, s.rowid DESC",
             -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }
@@ -4196,7 +4209,7 @@ int pic_sessions_json(pic_store *s, FILE *out) {
             "   'total', coalesce(sum(json_extract(g.usage,'$.pic_cost.total')), 0))"
             "   FROM pic_generation g JOIN pic_submission u ON u.id = g.submission_id"
             "   WHERE u.session_id = s.id AND g.state = 'done' AND json_valid(g.usage)))), s.id"
-            " FROM pic_session s ORDER BY s.updated_ms DESC, s.rowid DESC",
+            " FROM pic_session s WHERE " PIC_LISTED_SQL("s") " ORDER BY s.updated_ms DESC, s.rowid DESC",
             -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }

@@ -36,6 +36,30 @@ what an edit or write that meets the other's change is told. Upgrading pic to a 
 journal format needs the other pics in that project closed first; pic says so and changes nothing
 until they are.
 
+## Deleting
+
+Deleting a conversation hides it from every list (`pic sessions`, `/resume`, `-c`, a paired
+phone) and is undone as easily:
+
+- In `/resume`, `d` (or Delete, or Backspace) deletes the selected conversation, and `u` brings it
+  back while the picker is open. Space marks several; `d` then deletes the marked ones together.
+- `/delete` deletes the conversation you are in (your next message starts a new one), `/delete
+  ID` or `/delete NAME` another. `/restore` brings back the one deleted last, `/restore ID` that
+  one, and `/trash` lists the deleted ones: Enter restores one.
+- `pic sessions delete ID|NAME...`, `pic sessions restore [ID|NAME]` and `pic sessions trash` do
+  the same in a shell.
+- On a paired phone, swipe a conversation left or open its … menu and choose Delete; Undo is on the
+  notice that follows.
+
+A conversation that is running, here or in another pic, cannot be deleted until it stops: pic says
+so and changes nothing. A request cannot be sent to a deleted conversation; restore it first.
+
+Thirty days after it was deleted, a conversation is purged for good: its prompts, replies, tool
+calls and their output, and its name are removed from the journal. `pic sessions empty-trash`
+purges every deleted one now. What it cost still counts in `pic usage`. A fork of a deleted
+conversation keeps the messages it shares with it; they go once the fork is deleted too. Copies
+made elsewhere before, such as an export or what ctx has archived, are not touched.
+
 ## Forking
 
 To go back to an earlier message and also put files back, use [rewind](rewind.md).

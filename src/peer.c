@@ -114,7 +114,7 @@ static int peer_resolve(pic_store *s, const char *to, char *out, size_t cap) {
     if (pic_session_resolve(s, to, out, cap) == 0) {
         return 0;
     }
-    if (sqlite3_prepare_v2(s->db, "SELECT id FROM pic_session WHERE name = ?1 LIMIT 2", -1, &q, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(s->db, "SELECT s.id FROM pic_session s WHERE s.name = ?1 AND " PIC_LISTED_SQL("s") " LIMIT 2", -1, &q, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(q, 1, to, -1, SQLITE_STATIC);
@@ -347,7 +347,7 @@ int pic_peer_sessions_all(FILE *out, char *err, size_t cap) {
                                "SELECT s.id, coalesce(s.name, '-'), (SELECT count(*) FROM pic_submission u WHERE u.session_id = s.id),"
                                " coalesce(replace(substr((SELECT u.content FROM pic_submission u WHERE u.session_id = s.id ORDER BY"
                                " u.id LIMIT 1), 1, 50), char(10), ' '), '')"
-                               " FROM pic_session s ORDER BY s.updated_ms DESC, s.rowid DESC",
+                               " FROM pic_session s WHERE " PIC_LISTED_SQL("s") " ORDER BY s.updated_ms DESC, s.rowid DESC",
                                -1, &c, NULL) == SQLITE_OK) {
             while (sqlite3_step(c) == SQLITE_ROW) {
                 const char *id = (const char *)sqlite3_column_text(c, 0);

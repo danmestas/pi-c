@@ -67,7 +67,7 @@ Generated; do not edit between the markers.
 <!-- tiers:begin -->
 | Tier | Files |
 |---|---|
-| core | 52 |
+| core | 53 |
 | bundled | 60 |
 | client | 38 |
 | root | 1 |
@@ -183,6 +183,7 @@ Generated; do not edit between the markers.
 | `src/toolpar.h` | core | - | durability | parallel tool interface |
 | `src/tools.c` | core | - | pi | the executor and the tool set |
 | `src/transform.c` | core | - | durability | neutral content form: id rewriting and content shapes, by the registered adapter's rules |
+| `src/trash.c` | core | - | durability | deleted conversations: hidden by a row, restored, and purged keeping the journal's invariants |
 | `src/tree.c` | core | - | durability | the conversation tree over entries |
 | `src/tui/app.c` | client | rpc-command | taste | the terminal interface's application; asks components and core state through the command registry |
 | `src/tui/atfile.c` | client | - | taste | @file completion |

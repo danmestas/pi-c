@@ -142,3 +142,91 @@ pic fork "$fork" --at "$bashed" > /dev/null 2> "$T/fork3.err" || fail "fork: ref
 if pic fork "$first" --at 1 2> /dev/null; then fail "fork: allowed at a prompt its reply follows"; fi
 pic check > /dev/null || fail "fork points: integrity"
 printf 'PASS: a cancelled prompt and a ! command are points to fork from\n'
+
+# Deleting: a deleted conversation is listed nowhere and is not "latest"; restoring brings it back;
+# a running one is refused; a purge empties it for good, but not what a fork still shows.
+SQL=${SQLITE3:-sqlite3}
+DB="$T/trash.sqlite"
+WS="$T/trash-ws"
+mkdir "$WS"
+script() { printf '%s\n' "$@" > "$T/tscript"; pic run --script "$T/tscript" > /dev/null 2>> "$T/stderr" || fail "run: $(tail -2 "$T/stderr")"; }
+pic submit t1 'beta question' > /dev/null
+script 'text beta-reply'
+beta=$("$SQL" "$DB" "SELECT session_id FROM pic_submission WHERE request_key = 't1'")
+pic submit t2 'alpha-secret question' > /dev/null
+script 'tool write a.txt alpha-secret-file' 'tool exec echo alpha-secret-out' 'text alpha-secret-reply'
+alpha=$("$SQL" "$DB" "SELECT session_id FROM pic_submission WHERE request_key = 't2'")
+pic name "$alpha" alpha
+pic sessions delete alpha > "$T/del.out" || fail "delete by name"
+grep -q "^deleted $alpha  alpha  (pic sessions restore $alpha brings it back)\$" "$T/del.out" || fail "delete: $(cat "$T/del.out")"
+if pic sessions | grep -q "$alpha"; then fail "delete: still listed: $(pic sessions)"; fi
+if pic sessions --json | grep -q "$alpha"; then fail "delete: still in json"; fi
+pic sessions trash | grep -q "^$alpha  deleted [0-9-]* [0-9:]*  alpha  (gone for good in 30 days)\$" || fail "trash: $(pic sessions trash)"
+pic sessions trash --json | grep -q "\"id\":\"$alpha\",\"name\":\"alpha\",\"title\":\"alpha\",\"deletedMs\":[0-9]*,\"purgeMs\":[0-9]*}" ||
+    fail "trash json: $(pic sessions trash --json)"
+pic submit t3 'to latest' --session latest > /dev/null
+[ "$("$SQL" "$DB" "SELECT session_id FROM pic_submission WHERE request_key = 't3'")" = "$beta" ] || fail "latest: went to a deleted one"
+pic cancel t3 > /dev/null
+if pic submit t4 'into deleted' --session "$alpha" 2> "$T/sub.err"; then fail "submit: a deleted conversation took a request"; fi
+grep -q "conversation $alpha is deleted (pic sessions restore $alpha brings it back)" "$T/sub.err" || fail "submit: $(cat "$T/sub.err")"
+pic sessions delete "$alpha" > /dev/null || fail "delete: a repeat by id is not a no-op"
+pic sessions restore > "$T/res.out" || fail "restore"
+grep -q "^restored $alpha  alpha\$" "$T/res.out" || fail "restore: $(cat "$T/res.out")"
+pic sessions | grep -q "^$alpha " || fail "restore: not listed: $(pic sessions)"
+[ -z "$(pic sessions trash)" ] || fail "restore: still in the trash"
+if pic sessions restore 2> "$T/res.err"; then fail "restore: an empty trash restored something"; fi
+grep -q 'no deleted conversation to restore' "$T/res.err" || fail "restore: $(cat "$T/res.err")"
+pic check > /dev/null || fail "delete and restore: integrity"
+printf 'PASS: a deleted conversation is hidden everywhere and restored by undo\n'
+
+# Running: an unfinished request, or another pic holding it, refuses; the request is untouched.
+pic submit t5 'pending' --session "$beta" > /dev/null
+if pic sessions delete "$beta" 2> "$T/run.err"; then fail "delete: an unfinished request was deleted"; fi
+grep -qx 'pic: "beta question" is running. Stop it, then delete it.' "$T/run.err" || fail "running: $(cat "$T/run.err")"
+pic sessions | grep -q "^$beta " || fail "running: not listed"
+HOLD='i=0; while [ ! -e release ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done'
+printf 'tool exec touch holding; %s\ntext held\n' "$HOLD" > "$T/slow"
+pic run --script "$T/slow" > /dev/null 2>&1 &
+holder=$!
+i=0; while [ ! -e "$WS/holding" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || { touch "$WS/release"; fail "hold: never started"; }; sleep 0.1; done
+if pic sessions delete "$beta" 2> "$T/run2.err"; then touch "$WS/release"; fail "delete: a running conversation was deleted"; fi
+grep -q 'is running. Stop it, then delete it.' "$T/run2.err" || { touch "$WS/release"; fail "running: $(cat "$T/run2.err")"; }
+touch "$WS/release"
+wait "$holder" || fail "hold: the run failed"
+pic sessions delete "$beta" > /dev/null || fail "delete: refused once stopped"
+pic sessions restore "$beta" > /dev/null || fail "restore by id"
+printf 'PASS: a running conversation cannot be deleted until it stops\n'
+
+# Purge: a fork keeps what it shares; once nothing listed shows it, the text is gone for good.
+answer=$("$SQL" "$DB" "SELECT max(e.seq) FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id WHERE u.request_key = 't2'")
+fork=$(pic fork "$alpha" --at "$answer")
+pic submit t6 'fork question' --session "$fork" > /dev/null
+script 'text fork-reply'
+pic sessions delete "$alpha" > /dev/null
+[ "$(pic sessions empty-trash)" = "purged 1 conversation for good" ] || fail "empty-trash: count"
+pic check > /dev/null || fail "purge: integrity"
+pic log "$fork" | grep -q 'you: alpha-secret question' || fail "purge: the fork lost what it shares: $(pic log "$fork")"
+if pic sessions restore "$alpha" 2> /dev/null; then fail "purge: a purged conversation came back"; fi
+if pic log "$alpha" > /dev/null 2>&1; then fail "purge: a purged conversation still resolves"; fi
+[ -z "$(pic sessions trash)" ] || fail "purge: still in the trash"
+pic sessions delete "$fork" > /dev/null
+pic sessions empty-trash > /dev/null
+pic check > /dev/null || fail "purge: integrity after the fork"
+"$SQL" "$DB" 'PRAGMA wal_checkpoint(TRUNCATE)' > /dev/null
+if "$SQL" "$DB" .dump | grep -q 'alpha-secret\|fork-reply\|fork question'; then
+    fail "purge: text left: $("$SQL" "$DB" .dump | grep 'alpha-secret\|fork-reply\|fork question' | head -3)"
+fi
+"$SQL" "$DB" .dump | grep -q 'beta-reply' || fail "purge: touched a conversation not deleted"
+[ "$(pic sessions | wc -l | tr -d ' ')" = 1 ] || fail "purge: $(pic sessions)"
+printf 'PASS: a purge keeps a fork whole, then leaves no text and a sound journal\n'
+
+# Thirty days on, the next pic to open the journal purges by itself; a newer one is kept.
+pic sessions delete "$beta" > /dev/null
+"$SQL" "$DB" "UPDATE pic_trash SET deleted_ms = deleted_ms - 31 * 86400000 WHERE session_id = '$beta';
+  DELETE FROM pic_meta WHERE key = 'last_prune_ms'"
+pic sessions > /dev/null
+[ -n "$("$SQL" "$DB" "SELECT purged_ms FROM pic_trash WHERE session_id = '$beta'")" ] || fail "retention: not purged after 30 days"
+"$SQL" "$DB" 'PRAGMA wal_checkpoint(TRUNCATE)' > /dev/null
+if "$SQL" "$DB" .dump | grep -q 'beta-reply'; then fail "retention: text left"; fi
+pic check > /dev/null || fail "retention: integrity"
+printf 'PASS: deleted conversations are purged after 30 days\n'
