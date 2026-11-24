@@ -109,10 +109,11 @@ EOF
 printf 'PASS: the picker ranks exact and prefix matches first, marks keys and prices, and says what it saved\n'
 
 # ---- the panel during a reply ---------------------------------------------------
-# A reply of 40 lines sent slowly; /model typed while it streams opens the panel at once (nothing is
-# queued). A paste and keys go to the panel's filter only; no match says so; Ctrl+C closes it without
-# stopping the reply. Enter on another model says the running reply stays on its own and the next
-# message goes to the new one; the reply ends whole, and the next request asks for the new model.
+# A reply of 40 lines sent slowly, long enough to outlast the keys under load; /model typed while it
+# streams opens the panel at once (nothing is queued). A paste and keys go to the panel's filter
+# only; no match says so; Ctrl+C closes it without stopping the reply. Enter on another model says
+# the running reply stays on its own and the next message goes to the new one; the reply ends whole,
+# and the next request asks for the new model.
 {
     printf 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_long","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":25,"output_tokens":1}}}\n\n'
     printf 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
@@ -148,7 +149,7 @@ mdrive() {
 reqs() { ls "$T/log-$1" | grep -c '\.req$' || true; }
 big=$(awk 'BEGIN { while (n++ < 2000) printf "q" }')
 for mode in regular fullscreen; do
-    mserve "reply-$mode" "slow:$T/long.sse:60" "sse:$S/text.sse"
+    mserve "reply-$mode" "slow:$T/long.sse:150" "sse:$S/text.sse"
     mdrive "reply-$mode" "$mode" <<EOF
 expect pic fake/m
 send \e[O
