@@ -204,6 +204,7 @@ int main(int argc, char **argv) {
         /* A free key check of the interface's own would take a scripted server's connection:
          * off unless a test sets the variable (to nothing, to turn them on). */
         (void)setenv("PIC_NO_KEY_CHECKS", "1", 0);
+        (void)setenv("PIC_NO_NATIVE_CLIPBOARD", "1", 0); /* a driven pic never writes the real clipboard */
         execvp(argv[4], argv + 4);
         _exit(127);
     }

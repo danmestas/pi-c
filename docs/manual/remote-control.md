@@ -6,24 +6,43 @@ and ssh (below).
 
 ## /rc in one step
 
-`/remote-control` (or `/rc`) works as Claude Code's does. With a phone paired, it turns remote
-control on and shows a short panel: whether it is on and connected, this conversation's link for
-the phone with its QR code, and the paired phones. Scan the code with the phone's camera, or send
-yourself the link (`c` copies it): the phone's page opens at this conversation. Enter or Esc goes
-back to the conversation, and remote control keeps running; while it is connected the footer says
-`remote on`. `s` turns it off or on, `p` pairs another phone. The panel also says whether `pic
-remote` starts when you log in (see [Starting at login](#starting-at-login)).
+`/remote-control` (or `/rc`) works as Claude Code's does, which shows the session's address when
+remote control starts and keeps its QR code behind a key
+(https://code.claude.com/docs/en/remote-control). With a phone paired, it turns remote control on
+and shows two lines and a line of keys:
 
-The link names the conversation by its id alone, with no path in it, so its QR code is small. The
-phone opens it when the conversation is among those it lists (the 50 most recent); otherwise it
-opens the list.
+    ● Remote control is on · link copied to the clipboard
+    https://remote.example/#s=4636aa61&c=e4_cx9EtYN9IDSHtKNcByw
+    c copy · q QR code · p pair · d devices · s turn off · /rc ssh · esc close
+
+The link opens this conversation on a paired phone, or on any device a phone has added. It is
+already on the clipboard, so paste it wherever you want it; Esc, Enter or any other key goes back
+to the conversation, and remote control keeps running. While it is connected the footer says
+`remote on`.
+
+- `c` copies the link again, `s` turns remote control off or on.
+- `q` shows the link's QR code for a phone's camera (`/rc qr` opens it directly). A window too
+  short for the code says so and shows the link.
+- `d` lists the paired phones, where a number then `y` unpairs one and `R` then `y` resets
+  remote control, and says whether `pic remote` starts when you log in (see
+  [Starting at login](#starting-at-login)); `/rc devices` opens it directly.
+- `p` pairs another phone (`/rc pair`), and `/rc off` turns remote control off without the panel.
+
+On this computer the link is copied with the system's clipboard command (`pbcopy` on macOS;
+`wl-copy`, `xclip` or `xsel` on Linux), which works in every terminal, Terminal.app included. Over
+ssh that command would fill the wrong computer's clipboard, so pic asks your terminal to copy
+instead (OSC 52) and says "sent to the terminal's clipboard": most terminals take it, Terminal.app
+does not. The link is also drawn as one unbroken line, however narrow the window, so the
+terminal's own selection takes it whole: triple-click it (with `/mouse on`, the terminal's
+selection needs its usual modifier key).
+
+The link names the conversation by its id alone, with no path in it. The phone opens it when the
+conversation is among those it lists (the 50 most recent); otherwise it opens the list.
 
 With no phone paired, `/rc` goes straight to pairing one (see [Pairing](#pairing)).
 
 In a shell, `pic rc` prints the same link and QR code for the latest conversation (`--session ID`
 for another), and `pic rc --link` the link alone.
-
-A window too short for a QR code leaves it out and shows the rest, the link included.
 
 A conversation another pic is running can be watched and steered from a second process: another
 terminal, a script, an editor, or a phone over ssh. `pic attach` shows it and `pic send` messages
@@ -153,7 +172,7 @@ ones you still have. `pic settings remote.phonePairing off` keeps pairing to the
 
 A relay keeps up to 8 phones for one computer. `pic remote devices` lists the paired phones with
 their ids, names, when they were paired and last seen, and says whether `pic remote` is running
-(`--json` for scripts). `/rc` shows their names and when each was last seen, numbered.
+(`--json` for scripts). In `/rc`, `d` shows their names and when each was last seen, numbered.
 
 ### Turning it on
 
@@ -179,7 +198,7 @@ computer again after a restart with no one at the keyboard: a LaunchAgent on mac
 unit on Linux, and elsewhere a line in your crontab that starts it when the computer starts. It
 also starts it now where the system can, and starts it again if it crashes, but not after `pic
 remote stop`. Its messages go to `~/.pic/remote.log`. `pic remote uninstall` undoes it and stops
-the one the system started. `pic remote status` and `/rc` say whether it is set up.
+the one the system started. `pic remote status` and `/rc devices` say whether it is set up.
 
 It needs the credential store's key in the Keychain or `~/.pic/master.key`, since no one is there
 to type a passphrase: `pic auth rekey keychain` (or `file`) moves it there. Installed before the
@@ -258,8 +277,9 @@ the phone are not built yet, and that notification comes with them.
 
 `pic remote unpair ID` takes the first four or more hex characters of the id from `pic remote
 devices`, and `pic remote unpair --all` unpairs every phone. Neither needs a passphrase, and a
-running `pic remote` drops those phones within a second. In `/rc`, press `1` to `8` for the phone,
-then `y`. `pic remote reset` (in `/rc`, `R` then `y`) unpairs every phone (a running `pic remote`
+running `pic remote` drops those phones within a second. In `/rc devices`, press `1` to `8` for the
+phone, then `y`. `pic remote reset` (in `/rc devices`, `R` then `y`) unpairs every phone (a running
+`pic remote`
 tells each connected one, as unpair does), stops `pic remote` and deletes pic's remote keys and the
 mailbox at the relay.
 

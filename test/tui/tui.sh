@@ -1183,7 +1183,7 @@ expect Fullscreen exit output     transcript
 expect Fullscreen scrollbar       auto
 expect Fullscreen copy on select  true
 expect Fullscreen wheel scrolling auto
-expect Mouse                      on
+expect Mouse                      auto
 send \e[B\e[B\e[B\e[B
 wait 200
 send \r
@@ -2096,7 +2096,7 @@ expect --format text
 expect Remote Login is off. Turn on Remote Login: System Settings → General → Sharing
 expect install Tailscale to reach it from anywhere
 send c
-expect Copied the command
+expect Sent the command to the terminal's clipboard
 send \x1b
 wait 300
 send /remote-control ssh\r
@@ -2104,7 +2104,7 @@ expect then run:
 send \x1b
 wait 300
 send /rc sh\r
-expect /rc takes nothing, or ssh
+expect /rc takes nothing, or pair, devices, qr, off or ssh
 send /hotkeys\r
 expect Other:
 send \x04\x04

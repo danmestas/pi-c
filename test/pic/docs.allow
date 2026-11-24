@@ -17,6 +17,7 @@ PIC_TEST_OPENROUTER_SITE test seam: OpenRouter's sign-in site (dev builds only)
 PIC_TEST_OAUTH_PORT test seam: the sign-in's callback port, 0 for a free one (dev builds only)
 --pipe internal: the terminal interface runs pic auth login through pipes (JSON lines out, a pasted redirect in)
 PIC_TEST_BROWSER test seam: the program that opens a sign-in address or a clicked link (dev builds only)
+PIC_TEST_CLIPBOARD_CMD test seam: a program standing in for the system clipboard command, fed the copied text (dev builds only)
 PIC_KEY_FD internal: the terminal hands the sealing key to its request children through this pipe
 PIC_SKILLS_NOW_MS test seam: the clock for skill use and its decay, in ms since the epoch
 PIC_IDLE_SECONDS test seam: shortens how long a stream may pause (120 s)

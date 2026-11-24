@@ -213,6 +213,11 @@ typedef struct {
     size_t *mp_order, mp_n;
     int nmodels, mp_open, mp_sel;
     int mp_all; /* the list holds models with no key too (the picker's) */
+    /* /model's "Add an endpoint": the form's step (EP_*), the field being typed, what was typed
+     * before it, and the key while the store opens */
+    int ep;
+    char ep_field[1024], ep_name[40], ep_url[256], ep_key[1024], ep_err[256];
+    size_t ep_len;
     int told_remember; /* the line saying new conversations start on the model has been shown */
     int kp_model; /* m at the swap prompt: the model chosen next takes the refused message */
     char *last_msg; /* the last message sent, for a refused one to go to another model */
@@ -277,6 +282,9 @@ typedef struct {
     app_child rc_child;
     int rc_pairing, rc_stage, rc_confirm, rc_ndev, rc_running;
     int rc_ssh;  /* /rc ssh: the ssh page, nothing of the relay */
+    int rc_view; /* RC_MAIN, or RC_DEVICES or RC_QR behind their keys */
+    int rc_direct; /* /rc devices or /rc qr: Esc there closes, rather than going back to /rc */
+    int rc_copied; /* how the link reached a clipboard: COPY_* */
     int rc_auto; /* /rc with no phone paired went straight to pairing: Esc there closes */
     char rc_link[2048]; /* the phone page's address for this conversation, "" with no phone paired */
     long rc_cancel_ms;
@@ -1034,7 +1042,7 @@ static const char *editor_border(app *a) {
 #else
 #define LINK_CLICK "Ctrl-click"
 #endif
-static void mouse_apply(app *a);
+static int mouse_apply(app *a);
 static void mouse_set(app *a, int on);
 static void mouse_take_back(app *a);
 
@@ -1043,6 +1051,8 @@ static void mouse_take_back(app *a);
 /* Over ssh a link click releases the mouse so the next click is the local terminal's, which opens the link on the
  * user's computer (whose platform pic cannot see from here). */
 #define MOUSE_RELEASED_LINK "Cmd- or Ctrl-click the link again to open it on this computer (copied)"
+
+static void ep_lines(app *a, tui_lines *tail);
 
 static void draw(app *a) {
     static const char *const frames[] = {"\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9", "\xe2\xa0\xb8", "\xe2\xa0\xbc",
@@ -1055,6 +1065,8 @@ static void draw(app *a) {
     /* Below the reply: status, queue, editor and its menu (or a picker), footer. */
     if (a->lg) {
         login_lines(a, &tail);
+    } else if (a->ep) {
+        ep_lines(a, &tail);
     } else if (a->mp_open) {
         picker_lines(a, &tail);
     } else if (a->ov) {
@@ -1632,7 +1644,7 @@ static void reset_screen(app *a);
  * unlocked it: the passphrase is asked in place (the request child has no
  * terminal, and gets the key by pic_cred_handoff), and the request, held
  * meanwhile, starts once the store opens. 1 when it is held. */
-enum { AFTER_SEND, AFTER_RESUME, AFTER_COMPACT, AFTER_RC }; /* what waits for the store: a message, /resume's request, /compact, /rc */
+enum { AFTER_SEND, AFTER_RESUME, AFTER_COMPACT, AFTER_RC, AFTER_ENDPOINT }; /* what waits for the store: a message, /resume's request, /compact, /rc, a new endpoint's key */
 static void login_hold(app *a, const char *provider, int after, const char *msg, const tui_attachment *images,
                        size_t nimages);
 
@@ -3112,7 +3124,7 @@ static void load_models_in(app *a, int ranked, int all) {
         id = jget(a, line, "$.id");
         if (m && name && provider && id) {
             char search[1024], info[160] = "", in[16], outp[16];
-            char *key = jget(a, line, "$.key"), *avail = jget(a, line, "$.available");
+            char *key = jget(a, line, "$.key"), *avail = jget(a, line, "$.available"), *ep = jget(a, line, "$.endpoint");
             char *cin = jget(a, line, "$.cost.input"), *cout = jget(a, line, "$.cost.output");
             double ci = cin ? strtod(cin, NULL) : 0, co = cout ? strtod(cout, NULL) : 0;
             const char *mark = key_mark(key);
@@ -3123,7 +3135,10 @@ static void load_models_in(app *a, int ranked, int all) {
                 k += (size_t)snprintf(info, sizeof info, "%s/%s", in, outp);
             }
             if (mark && k < sizeof info) {
-                (void)snprintf(info + k, sizeof info - k, "%s%s", k ? " \xc2\xb7 " : "", mark);
+                k += (size_t)snprintf(info + k, sizeof info - k, "%s%s", k ? " \xc2\xb7 " : "", mark);
+            }
+            if (ep && k < sizeof info) { /* a saved endpoint's list: not checked to answer */
+                (void)snprintf(info + k, sizeof info - k, "%sfrom %s", k ? " \xc2\xb7 " : "", ep);
             }
             (void)snprintf(search, sizeof search, "%s %s %s %s", id, provider, m, name);
             a->mp_models[a->nmodels] = m;
@@ -3136,6 +3151,7 @@ static void load_models_in(app *a, int ranked, int all) {
             m = name = NULL;
             free(key);
             free(avail);
+            free(ep);
             free(cin);
             free(cout);
         }
@@ -3293,8 +3309,64 @@ static int refresh_catalog(app *a) {
     return a->refreshing;
 }
 
+/* The picker's own rows after the models: add an endpoint, and refresh the saved ones' lists
+ * when there are any. Their ids start with \x01, which no model's does. */
+static void picker_extra(app *a, const char *id, const char *label) {
+    size_t n = (size_t)a->nmodels + 1;
+    char **m1 = realloc(a->mp_models, n * sizeof *m1), **m2, **m3, **m4;
+    int *av;
+    long *w;
+    size_t *o;
+    if (m1) {
+        a->mp_models = m1;
+    }
+    if ((m2 = realloc(a->mp_names, n * sizeof *m2))) {
+        a->mp_names = m2;
+    }
+    if ((m3 = realloc(a->mp_search, n * sizeof *m3))) {
+        a->mp_search = m3;
+    }
+    if ((m4 = realloc(a->mp_info, n * sizeof *m4))) {
+        a->mp_info = m4;
+    }
+    if ((av = realloc(a->mp_avail, n * sizeof *av))) {
+        a->mp_avail = av;
+    }
+    if ((w = realloc(a->mp_window, n * sizeof *w))) {
+        a->mp_window = w;
+    }
+    if ((o = realloc(a->mp_order, (n + 1) * sizeof *o))) {
+        a->mp_order = o;
+    }
+    if (!m1 || !m2 || !m3 || !m4 || !av || !w || !o) {
+        return;
+    }
+    a->mp_models[a->nmodels] = strdup(id);
+    a->mp_names[a->nmodels] = strdup(label);
+    a->mp_search[a->nmodels] = strdup(label);
+    a->mp_info[a->nmodels] = strdup("");
+    a->mp_avail[a->nmodels] = 1;
+    a->mp_window[a->nmodels] = 0;
+    if (a->mp_models[a->nmodels] && a->mp_names[a->nmodels] && a->mp_search[a->nmodels] && a->mp_info[a->nmodels]) {
+        a->nmodels++;
+    }
+}
+
+static void picker_extras(app *a) {
+    char *data = cl_ask("get_endpoints", "", NULL, 0);
+    picker_extra(a, "\x01" "add", "+ Add an endpoint\xe2\x80\xa6 (a server's URL; its models join this list)");
+    if (data && strstr(data, "\"name\":")) {
+        picker_extra(a, "\x01" "refresh", "\xe2\x86\xbb Refresh endpoint models (fetch each saved endpoint's list again)");
+    }
+    free(data);
+}
+
+static void ep_begin(app *a);
+static void ep_refresh(app *a);
+
 static void open_models(app *a, const char *filter) {
     load_models_in(a, 1, 1);
+    picker_extras(a);
     (void)snprintf(a->mp_filter, sizeof a->mp_filter, "%s", filter ? filter : "");
     filter_models(a);
     a->mp_open = 1;
@@ -3323,6 +3395,7 @@ static void pump_refresh(app *a) {
     if (a->mp_open) {
         char *selected = a->mp_n ? strdup(a->mp_models[a->mp_order[a->mp_sel]]) : NULL;
         load_models_in(a, 1, 1);
+        picker_extras(a);
         filter_models(a);
         for (size_t i = 0; selected && i < a->mp_n; i++) {
             if (strcmp(a->mp_models[a->mp_order[i]], selected) == 0) {
@@ -3345,6 +3418,11 @@ static void picker_lines(app *a, tui_lines *tail) {
         const char *m = a->mp_models[i], *slash = strchr(m, '/');
         char provider[64];
         int sel = first + r == a->mp_sel;
+        if (m[0] == '\x01') {
+            (void)snprintf(line, sizeof line, "%s   %s", sel ? "\xe2\x86\x92" : " ", a->mp_names[i]);
+            add_fit(tail, sel ? CYAN : DIM, line, a->cols);
+            continue;
+        }
         (void)snprintf(provider, sizeof provider, "%.*s", slash ? (int)(slash - m) : 0, m);
         (void)snprintf(line, sizeof line, "%s %s %s%s%s%s [%s]%s%s%s", sel ? "\xe2\x86\x92" : " ",
                        strcmp(m, a->model) == 0 ? "\xe2\x9c\x93" : " ", slash ? slash + 1 : m,
@@ -3363,7 +3441,7 @@ static void picker_lines(app *a, tui_lines *tail) {
         add_fit(tail, DIM, line, a->cols);
     }
     add_fit(tail, DIM,
-            "Prices: $ per million tokens in/out. Models with no key show once you type (pic models --all lists them).",
+            "Prices: $ per million tokens in/out. Models with no key show once you type; type endpoint to add a server's.",
             a->cols);
 }
 
@@ -3384,6 +3462,15 @@ static void picker_key(app *a, const tui_key *k) {
         break;
     case TUI_KEY_ENTER:
     case TUI_KEY_CTRL_S:
+        if (a->mp_n && a->mp_models[a->mp_order[a->mp_sel]][0] == '\x01') {
+            if (strcmp(a->mp_models[a->mp_order[a->mp_sel]] + 1, "add") == 0) {
+                a->mp_open = 0;
+                ep_begin(a);
+            } else {
+                ep_refresh(a);
+            }
+            break;
+        }
         if (a->mp_n) {
             use_model(a, (int)a->mp_order[a->mp_sel], k->kind == TUI_KEY_CTRL_S);
         }
@@ -3410,6 +3497,230 @@ static void picker_key(app *a, const tui_key *k) {
         break;
     default:
         break;
+    }
+}
+
+/* ---- /model's "Add an endpoint": a name, a URL and an optional key ---------------
+ * Asked as add_endpoint (endpoints.h), which saves it and fetches its list; a key goes to the
+ * credential store under the endpoint's name, so a locked store is opened first, through the
+ * login panel's passphrase field. Nothing here changes the model in use or the default. */
+
+enum { EP_NONE, EP_NAME, EP_URL, EP_KEY };
+
+static void ep_clear(app *a) {
+    pic_cred_wipe(a->ep_field, sizeof a->ep_field);
+    a->ep_len = 0;
+}
+
+static void ep_end(app *a) {
+    ep_clear(a);
+    pic_cred_wipe(a->ep_key, sizeof a->ep_key);
+    a->ep = EP_NONE;
+    a->ep_err[0] = '\0';
+}
+
+static void ep_begin(app *a) {
+    ep_end(a);
+    a->ep_name[0] = a->ep_url[0] = '\0';
+    a->ep = EP_NAME;
+}
+
+/* Asks add_endpoint with what the form holds, then says what came of it. */
+static void ep_save(app *a) {
+    char err[512] = "", *n = cl_member("name", a->ep_name), *u = cl_member("url", a->ep_url),
+         *k = a->ep_key[0] ? cl_member("key", a->ep_key) : NULL, *data, *fetch_err, *count;
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *members;
+    sqlite3_str_appendf(t, "%s,%s%s%s", n ? n : "", u ? u : "", k ? "," : "", k ? k : "");
+    members = sqlite3_str_finish(t);
+    data = cl_ask("add_endpoint", members ? members : "", err, sizeof err);
+    if (members) {
+        pic_cred_wipe(members, strlen(members));
+    }
+    sqlite3_free(members);
+    if (k) {
+        pic_cred_wipe(k, strlen(k));
+    }
+    free(k);
+    free(n);
+    free(u);
+    pic_cred_wipe(a->ep_key, sizeof a->ep_key);
+    a->ep = EP_NONE;
+    draw(a);
+    if (!data) {
+        notice(a, RED, "pic: %s", err);
+        return;
+    }
+    fetch_err = cl_get(data, "$.error");
+    count = cl_get(data, "$.count");
+    if (fetch_err) {
+        notice(a, YELLOW, "Saved the endpoint %s, but its models could not be fetched: %s. Refresh endpoint models in /model tries again.",
+               a->ep_name, fetch_err);
+    } else {
+        notice(a, DIM, "Saved the endpoint %s: %s model%s, in /model as %s/MODEL. pic has not checked that each one answers.",
+               a->ep_name, count ? count : "0", count && strcmp(count, "1") == 0 ? "" : "s", a->ep_name);
+    }
+    free(fetch_err);
+    free(count);
+    free(data);
+}
+
+/* The key step's Enter: an empty field is no key; a key needs the store open first. */
+static void ep_key_done(app *a) {
+    char err[256] = "";
+    int st, q;
+    if (!a->ep_key[0]) {
+        ep_save(a);
+        return;
+    }
+    st = pic_cred_state();
+    q = st == PIC_CRED_OPEN ? 0 : pic_cred_quiet(err, sizeof err);
+    if (q < 0) {
+        ep_end(a);
+        draw(a);
+        notice(a, RED, "pic: %s", err);
+        return;
+    }
+    if (q == 0) {
+        ep_save(a);
+        return;
+    }
+    a->ep = EP_NONE; /* the key waits in ep_key while the passphrase is typed */
+    login_hold(a, a->ep_name, AFTER_ENDPOINT, "", NULL, 0);
+    a->lg = st == PIC_CRED_NEW ? LG_PASS_NEW : LG_PASS;
+}
+
+static void ep_submit(app *a) {
+    char err[256] = "";
+    a->ep_field[a->ep_len] = '\0';
+    a->ep_err[0] = '\0';
+    if (a->ep == EP_NAME) {
+        if (!a->ep_len || a->ep_len >= sizeof a->ep_name) {
+            (void)snprintf(a->ep_err, sizeof a->ep_err, "a short name, such as proxy: its models are NAME/MODEL");
+            return;
+        }
+        memcpy(a->ep_name, a->ep_field, a->ep_len + 1);
+        ep_clear(a);
+        a->ep = EP_URL;
+    } else if (a->ep == EP_URL) {
+        if (!a->ep_len || a->ep_len >= sizeof a->ep_url) {
+            (void)snprintf(a->ep_err, sizeof a->ep_err, "the server's base URL, such as http://127.0.0.1:8317/v1");
+            return;
+        }
+        memcpy(a->ep_url, a->ep_field, a->ep_len + 1);
+        ep_clear(a);
+        a->ep = EP_KEY;
+    } else if (a->ep == EP_KEY) {
+        if (a->ep_len && pic_cred_check("the key", a->ep_field, err, sizeof err) != 0) {
+            (void)snprintf(a->ep_err, sizeof a->ep_err, "%s", err);
+            return;
+        }
+        memcpy(a->ep_key, a->ep_field, a->ep_len + 1);
+        ep_clear(a);
+        ep_key_done(a);
+    }
+}
+
+static void ep_type(app *a, const char *text, size_t n) {
+    for (size_t i = 0; i < n && a->ep_len + 1 < sizeof a->ep_field; i++) {
+        if ((unsigned char)text[i] >= ' ' && text[i] != 0x7f) {
+            a->ep_field[a->ep_len++] = text[i];
+        }
+    }
+}
+
+static void ep_key_in(app *a, const tui_key *k) {
+    switch (k->kind) {
+    case TUI_KEY_ESC:
+    case TUI_KEY_CTRL_C:
+        ep_end(a);
+        draw(a);
+        notice(a, DIM, "No endpoint added.");
+        break;
+    case TUI_KEY_ENTER:
+        ep_submit(a);
+        break;
+    case TUI_KEY_BACKSPACE:
+        while (a->ep_len > 0 && ((unsigned char)a->ep_field[a->ep_len - 1] & 0xC0) == 0x80) {
+            a->ep_len--;
+        }
+        if (a->ep_len > 0) {
+            a->ep_len--;
+        }
+        break;
+    case TUI_KEY_CHAR:
+        ep_type(a, k->text, strlen(k->text));
+        break;
+    case TUI_KEY_PASTE:
+        if (k->paste) {
+            ep_type(a, k->paste, k->paste_len);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void ep_lines(app *a, tui_lines *tail) {
+    char line[1400];
+    add_fit(tail, BOLD, "Add an endpoint  (an OpenAI-compatible server; its models join /model)", a->cols);
+    if (a->ep > EP_NAME) {
+        (void)snprintf(line, sizeof line, "Name: %s", a->ep_name);
+        add_fit(tail, DIM, line, a->cols);
+    }
+    if (a->ep > EP_URL) {
+        (void)snprintf(line, sizeof line, "URL: %s", a->ep_url);
+        add_fit(tail, DIM, line, a->cols);
+    }
+    if (a->ep == EP_KEY) {
+        char dots[3 * 48 + 1] = "";
+        size_t shown = 0;
+        for (size_t i = 0; i < a->ep_len && shown < 48; i++) {
+            if (((unsigned char)a->ep_field[i] & 0xC0) != 0x80) {
+                memcpy(dots + 3 * shown++, "\xe2\x80\xa2", 3);
+            }
+        }
+        dots[3 * shown] = '\0';
+        (void)snprintf(line, sizeof line, "API key (Enter for none): %s", dots);
+    } else {
+        (void)snprintf(line, sizeof line, "%s %.*s", a->ep == EP_NAME ? "Name (its models are NAME/MODEL):" : "URL:",
+                       (int)a->ep_len, a->ep_field);
+    }
+    add_fit(tail, "", line, a->cols);
+    if (a->ep_err[0]) {
+        add_fit(tail, RED, a->ep_err, a->cols);
+    }
+    add_fit(tail, DIM,
+            a->ep == EP_NAME  ? "enter: next \xc2\xb7 esc: cancel \xc2\xb7 a-z, 0-9, - _ . ; not a provider pic has"
+            : a->ep == EP_URL ? "enter: next \xc2\xb7 esc: cancel \xc2\xb7 the base, such as http://127.0.0.1:8317/v1; pic fetches URL/models"
+                              : "enter: save and fetch its models \xc2\xb7 esc: cancel \xc2\xb7 the key is sealed in ~/.pic/pic.sqlite",
+            a->cols);
+}
+
+/* "Refresh endpoint models": each saved endpoint's list fetched again, the picker reloaded. */
+static void ep_refresh(app *a) {
+    char err[512] = "", *data = cl_ask("refresh_endpoints", "", err, sizeof err);
+    char *rows = data ? cl_sql("SELECT group_concat(json_extract(value, '$.name') || ': ' ||"
+                               " coalesce('the list it had is kept: ' || json_extract(value, '$.error'),"
+                               " json_extract(value, '$.count') || ' models'), '; ')"
+                               " FROM json_each(?1, '$.endpoints')",
+                               data, NULL)
+                      : NULL;
+    char *failed = data ? cl_sql("SELECT 1 FROM json_each(?1, '$.endpoints') WHERE json_extract(value, '$.error') IS NOT NULL",
+                                 data, NULL)
+                        : NULL;
+    if (!data) {
+        notice(a, RED, "pic: %s", err);
+    } else {
+        notice(a, failed ? YELLOW : DIM, "Endpoints refreshed: %s", rows ? rows : "none saved");
+    }
+    free(rows);
+    free(failed);
+    free(data);
+    if (a->mp_open) {
+        load_models_in(a, 1, 1);
+        picker_extras(a);
+        filter_models(a);
     }
 }
 
@@ -3751,8 +4062,9 @@ static const struct {
     {"fullscreenScrollbar", "Fullscreen scrollbar", {"auto", "always", "hidden"}},
     {"fullscreenCopyOnSelect", "Fullscreen copy on select", {"true", "false"}},
     {"fullscreenWheelScrollLines", "Fullscreen wheel scrolling", {"auto", "1", "2", "3", "5", "10"}},
-    /* pic's: fullscreen tracks the mouse, or leaves it to the terminal (Alt+M, /mouse for a session) */
-    {"mouse", "Mouse", {"on", "off"}},
+    /* pic's: fullscreen tracks the mouse, or leaves it to the terminal (Alt+M, /mouse for a session); auto is
+     * on except in Apple's Terminal (mouse_auto) */
+    {"mouse", "Mouse", {"auto", "on", "off"}},
     /* Not a fullscreen setting, but cycled the same way: Pi's toolExecution. */
     {"toolExecution", "Tool execution", {"parallel", "sequential"}},
     {"hyperlinks", "Hyperlinks", {"auto", "on", "off"}},
@@ -3826,7 +4138,7 @@ static void fs_cycle(app *a, const char *key) {
         free(cur);
         (void)cl_setting_set(key, fs_settings[i].values[(j + 1) % n]);
         if (strcmp(key, "mouse") == 0) {
-            mouse_apply(a);
+            (void)mouse_apply(a);
         }
         if (strcmp(key, "tuiMode") == 0) {
             int full = strcmp(fs_settings[i].values[(j + 1) % n], "fullscreen") == 0;
@@ -4441,12 +4753,16 @@ static int run_piped(const char *const *argv, const char *input, char **out) {
 }
 
 /* /remote-control (/rc): remote control in one step, as Claude Code's /remote-control: with a
- * phone paired it turns pic remote on and shows the phone page's address for this conversation
- * and its QR code; with none it goes straight to pairing one. /rc ssh is the ssh page instead.
- * The page is the overlay's data; its one row's id is what c copies. Pairing, unpairing and reset
- * run pic remote in a child, with the store's key handed down: the store is unlocked here first,
- * as for a request. */
+ * phone paired it turns pic remote on and shows two lines, whether it is on and the phone page's
+ * address for this conversation, already copied; with none it goes straight to pairing one. The
+ * QR code, the phones and pairing are behind keys (and /rc qr, devices, pair); /rc ssh is the ssh
+ * page instead. The page is the overlay's data. Pairing, unpairing and reset run pic remote in a
+ * child, with the store's key handed down: the store is unlocked here first, as for a request. */
 enum { RC_OFFER, RC_CODE, RC_ANSWERED };
+enum { RC_MAIN, RC_DEVICES, RC_QR };
+enum { COPY_NONE, COPY_NATIVE, COPY_TERMINAL }; /* copy_text: nowhere, the system's clipboard, or asked of the terminal (OSC 52) */
+#define RC_LINK '\x03' /* a page line that is a link: never cut, wrapped by the terminal itself */
+#define RC_DIM '\x04'  /* a quiet page line */
 static void login_end(app *a);
 static void rc_status_load(app *a);
 static void rc_toggle(app *a, int on);
@@ -4531,11 +4847,35 @@ static void rc_link_load(app *a) {
     free(out);
 }
 
-/* The overlay's page and title for where /rc is: the phone's address and the phones, a pairing,
- * or the ssh page. */
+/* How the link got to a clipboard, for the first line of /rc. */
+static const char *rc_copy_said(int how, int ssh_command) {
+    return how == COPY_NATIVE     ? (ssh_command ? "Copied the command to the clipboard" : "link copied to the clipboard")
+           : how == COPY_TERMINAL ? (ssh_command ? "Sent the command to the terminal's clipboard" : "link sent to the terminal's clipboard")
+                                  : (ssh_command ? "Could not copy: select the command" : "select the link to copy it");
+}
+
+/* The link, on rows of its own from the first column so the terminal's own selection takes it. */
+static void rc_page_link(char **page, size_t *len, const char *link) {
+    char mark[2] = {RC_LINK, '\0'};
+    rc_page_add(page, len, mark);
+    rc_page_add(page, len, link);
+    rc_page_add(page, len, "\n");
+}
+
+static void rc_page_dim(char **page, size_t *len, const char *text) {
+    char mark[2] = {RC_DIM, '\0'};
+    rc_page_add(page, len, mark);
+    rc_page_add(page, len, text);
+    rc_page_add(page, len, "\n");
+}
+
+/* The overlay's title and page for where /rc is. With a phone paired that is two lines, whether
+ * it is on and the link, and one quiet line of keys; the phones, the QR code, a pairing and the
+ * ssh page are each a page of their own behind those keys. */
 static void rc_render(app *a) {
     char *page = NULL, line[2200];
     size_t len = 0;
+    a->ov_hint[0] = '\0';
     if (a->rc_ssh) {
         char *ssh = tui_remote_page(&a->rc_info);
         (void)snprintf(a->ov_title, sizeof a->ov_title, "Remote control over ssh  (c: copy the ssh command \xc2\xb7 esc: close)");
@@ -4543,10 +4883,12 @@ static void rc_render(app *a) {
             rc_page_add(&page, &len, ssh);
             free(ssh);
         }
+        if (a->rc_copied >= 0) {
+            (void)snprintf(a->ov_hint, sizeof a->ov_hint, "%s", rc_copy_said(a->rc_copied, 1));
+        }
     } else if (a->rc_pairing) {
         (void)snprintf(a->ov_title, sizeof a->ov_title, "Pair a phone  (%s)",
                        a->rc_stage == RC_CODE ? "y: pair \xc2\xb7 n: no \xc2\xb7 esc: cancel" : "esc: cancel");
-        a->ov_hint[0] = '\0';
         if (a->rc_cancel_ms) {
             rc_page_add(&page, &len, "Cancelling\xe2\x80\xa6\n");
         } else if (a->rc_stage == RC_ANSWERED) {
@@ -4558,103 +4900,144 @@ static void rc_render(app *a) {
         } else if (!a->rc_url[0]) {
             rc_page_add(&page, &len, "Making the pairing offer\xe2\x80\xa6\n");
         } else {
-            rc_page_add(&page, &len, "Scan this with your phone's camera to pair it with this computer (it works once, for ten "
-                                "minutes):\n");
+            rc_page_add(&page, &len, "Scan this with the phone's camera, or open the link on it (good once, for ten minutes):\n");
             rc_page_qr(&page, &len, a->rc_url);
-            (void)snprintf(line, sizeof line, "%s\n", a->rc_url);
-            rc_page_add(&page, &len, line);
-            rc_page_add(&page, &len, "Open it on the phone and tap Pair this phone; then check the six digits here. Once a phone "
-                                "is paired, it can add your other devices: Add a device, in its menu.\n");
+            rc_page_link(&page, &len, a->rc_url);
+            rc_page_add(&page, &len, "Then tap Pair this phone, and check its six digits here.\n");
         }
-    } else if (a->rc_devices == 0) {
-        (void)snprintf(a->ov_title, sizeof a->ov_title, "Remote control  (p: pair a phone \xc2\xb7 esc: close)");
-        rc_page_add(&page, &len, "No phone is paired. p pairs one: the phone then opens this conversation from a link.\n");
-        rc_page_add(&page, &len, "ssh instead: /rc ssh\n");
-    } else {
-        int connected = a->rc_on && strcmp(a->rc_state, "connected") == 0;
-        (void)snprintf(a->ov_title, sizeof a->ov_title,
-                       "Remote control  (c: copy the link \xc2\xb7 s: turn %s \xc2\xb7 p: pair a phone \xc2\xb7 esc: close)",
-                       a->rc_on ? "off" : "on");
-        if (!a->rc_on) {
-            (void)snprintf(line, sizeof line, "\xe2\x97\x8b Remote control is off; s turns it on.\n");
-        } else if (strcmp(a->rc_state, "reconnecting") == 0) {
-            (void)snprintf(line, sizeof line, "\xe2\x97\x8c Remote control is on, reconnecting (attempt %d, next try in %ld s)%s%s\n",
-                           a->rc_attempts, (a->rc_retry_ms + 999) / 1000, a->rc_err[0] ? ": " : "", a->rc_err);
-        } else if (connected) {
-            (void)snprintf(line, sizeof line, "\xe2\x97\x8f Remote control is on\n");
-        } else {
-            (void)snprintf(line, sizeof line, "\xe2\x97\x8c Remote control is on, %s\xe2\x80\xa6\n", a->rc_state[0] ? a->rc_state : "starting");
-        }
-        rc_page_add(&page, &len, line);
-        if (a->rc_agent[0]) {
-            (void)snprintf(line, sizeof line, "It starts when you log in (%s).\n", a->rc_agent);
-            rc_page_add(&page, &len, line);
-        } else {
-            rc_page_add(&page, &len, "It does not start when you log in; pic remote install in a shell sets that up.\n");
-        }
-        if (a->rc_link[0]) {
-            rc_page_add(&page, &len, a->conversation[0] ? "Open this conversation on your phone: scan the code with its camera, or open the link.\n"
-                                                  : "Open pic on your phone: scan the code with its camera, or open the link.\n");
-            rc_page_qr(&page, &len, a->rc_link);
-            (void)snprintf(line, sizeof line, "%s\n", a->rc_link);
-            rc_page_add(&page, &len, line);
-        }
+    } else if (a->rc_devices == 0 && a->rc_view != RC_DEVICES) {
+        (void)snprintf(a->ov_title, sizeof a->ov_title, "\xe2\x97\x8b No phone is paired");
+        rc_page_dim(&page, &len, "p pair a phone \xc2\xb7 /rc ssh \xc2\xb7 esc close");
+    } else if (a->rc_view == RC_QR) {
+        (void)snprintf(a->ov_title, sizeof a->ov_title, "%s  (esc: %s)", a->conversation[0] ? "This conversation, for a phone's camera" : "pic, for a phone's camera",
+                       a->rc_direct ? "close" : "back");
+        rc_page_qr(&page, &len, a->rc_link);
+        rc_page_link(&page, &len, a->rc_link);
+    } else if (a->rc_view == RC_DEVICES) {
+        (void)snprintf(a->ov_title, sizeof a->ov_title, "Paired phones  (%s \xc2\xb7 p: pair \xc2\xb7 esc: %s)",
+                       a->rc_ndev < 0 ? "u: unlock to list them" : a->rc_ndev == 0 ? "R then y: reset" : a->rc_ndev == 1 ? "1 then y: unpair \xc2\xb7 R then y: reset"
+                                                                                    : "1-8 then y: unpair \xc2\xb7 R then y: reset",
+                       a->rc_direct ? "close" : "back");
         if (a->rc_ndev < 0) {
-            (void)snprintf(line, sizeof line, "%d phone%s paired (unlock the credential store to see which: p, R or a number)\n",
-                           a->rc_devices, a->rc_devices == 1 ? "" : "s");
+            (void)snprintf(line, sizeof line, "%d phone%s paired; their names are sealed in pic's credential store.\n", a->rc_devices,
+                           a->rc_devices == 1 ? "" : "s");
             rc_page_add(&page, &len, line);
-        } else if (a->rc_ndev > 0) {
-            rc_page_add(&page, &len, a->rc_ndev == 1 ? "Paired (1 then y unpairs it, R then y resets):\n"
-                                                   : "Paired (a number then y unpairs one, R then y resets):\n");
-            for (int i = 0; i < a->rc_ndev; i++) {
-                (void)snprintf(line, sizeof line, "  %d  %s, %s\n", i + 1, a->rc_devname[i], a->rc_devseen[i]);
-                rc_page_add(&page, &len, line);
-            }
         }
-        rc_page_add(&page, &len, "ssh instead: /rc ssh\n");
-    }
-    if (!a->rc_ssh && !a->rc_pairing) {
+        for (int i = 0; i < a->rc_ndev; i++) {
+            (void)snprintf(line, sizeof line, "  %d  %s, %s\n", i + 1, a->rc_devname[i], a->rc_devseen[i]);
+            rc_page_add(&page, &len, line);
+        }
+        if (a->rc_ndev == 0) {
+            rc_page_add(&page, &len, "  none\n");
+        }
+        if (a->rc_agent[0]) {
+            (void)snprintf(line, sizeof line, "Remote control starts when you log in (%s).", a->rc_agent);
+            rc_page_dim(&page, &len, line);
+        } else {
+            rc_page_dim(&page, &len, "Remote control does not start when you log in; pic remote install in a shell sets that up.");
+        }
         if (a->rc_confirm >= 1 && a->rc_confirm <= a->rc_ndev) {
             (void)snprintf(a->ov_hint, sizeof a->ov_hint, "Unpair %s? [y/N]", a->rc_devname[a->rc_confirm - 1]);
         } else if (a->rc_confirm == 9) {
             (void)snprintf(a->ov_hint, sizeof a->ov_hint,
                            "Reset remote control: unpair every phone and delete its keys and mailbox? [y/N]");
-        } else if (a->ov_hint[0] != 'C') { /* "Copied ..." stays */
-            a->ov_hint[0] = '\0';
+        }
+    } else {
+        const char *mark = "\xe2\x97\x8c", *state = "Remote control is on, connecting\xe2\x80\xa6";
+        if (!a->rc_on) {
+            mark = "\xe2\x97\x8b";
+            state = "Remote control is off";
+        } else if (strcmp(a->rc_state, "connected") == 0) {
+            mark = "\xe2\x97\x8f";
+            state = "Remote control is on";
+        } else if (strcmp(a->rc_state, "reconnecting") == 0) {
+            state = "Remote control is on, reconnecting\xe2\x80\xa6";
+        }
+        if (a->rc_link[0] && a->rc_on) {
+            (void)snprintf(a->ov_title, sizeof a->ov_title, "%s %s \xc2\xb7 %s", mark, state, rc_copy_said(a->rc_copied, 0));
+        } else {
+            (void)snprintf(a->ov_title, sizeof a->ov_title, "%s %s", mark, state);
+        }
+        if (a->rc_link[0]) {
+            rc_page_link(&page, &len, a->rc_link);
+        }
+        if (a->rc_on && strcmp(a->rc_state, "reconnecting") == 0) {
+            (void)snprintf(line, sizeof line, "Attempt %d, next try in %ld s%s%s\n", a->rc_attempts, (a->rc_retry_ms + 999) / 1000,
+                           a->rc_err[0] ? ": " : "", a->rc_err);
+            rc_page_add(&page, &len, line);
         }
     }
     if (a->rc_note[0]) {
         (void)snprintf(line, sizeof line, "%s\n", a->rc_note);
         rc_page_add(&page, &len, line);
     }
+    if (!a->rc_ssh && !a->rc_pairing && a->rc_devices > 0 && a->rc_view == RC_MAIN) {
+        (void)snprintf(line, sizeof line,
+                       "c copy \xc2\xb7 q QR code \xc2\xb7 p pair \xc2\xb7 d devices \xc2\xb7 s turn %s \xc2\xb7 /rc ssh \xc2\xb7 esc close",
+                       a->rc_on ? "off" : "on");
+        rc_page_dim(&page, &len, line);
+    }
     free(a->ov_data);
     a->ov_data = page;
 }
 
+static int copy_text(const char *t);
+
+/* The link goes to the clipboard as /rc shows it, so the panel can be closed at once. */
+static void rc_copy(app *a) {
+    const char *t = a->rc_ssh ? a->rc_info.command : a->rc_link;
+    if (*t) {
+        a->rc_copied = copy_text(t);
+    }
+}
+
 static void rc_key(app *a, char c);
 
+/* /rc [ssh | pair | devices | qr | off]. */
 static void remote_open(app *a, const char *arg) {
     char real[PATH_MAX];
-    if (*arg && strcmp(arg, "ssh") != 0) {
-        notice(a, RED, "/rc takes nothing, or ssh");
+    static const char *const words[] = {"", "ssh", "pair", "devices", "qr", "off"};
+    int word = -1;
+    for (int i = 0; i < (int)(sizeof words / sizeof words[0]); i++) {
+        if (strcmp(arg, words[i]) == 0) {
+            word = i;
+        }
+    }
+    if (word < 0) {
+        notice(a, RED, "/rc takes nothing, or pair, devices, qr, off or ssh");
         return;
     }
-    a->rc_ssh = *arg != '\0';
+    if (word == 5) { /* off: no panel */
+        rc_status_load(a);
+        if (a->rc_on) {
+            rc_toggle(a, 0);
+        }
+        a->rc_note[0] = '\0';
+        notice(a, DIM, "Remote control is off");
+        return;
+    }
+    a->rc_ssh = word == 1;
+    a->rc_view = word == 3 ? RC_DEVICES : word == 4 ? RC_QR : RC_MAIN;
+    a->rc_direct = a->rc_view != RC_MAIN;
     a->rc_auto = 0;
     a->rc_confirm = 0;
+    a->rc_copied = -1;
     a->rc_note[0] = '\0';
     a->rc_link[0] = '\0';
     if (a->rc_ssh) {
         tui_remote_info(&a->rc_info, a->o->self, realpath(a->o->workspace, real) ? real : a->o->workspace, a->conversation);
     }
     ov_open(a, OV_REMOTE, "Remote control", "");
-    ov_add(a, "", a->rc_ssh ? a->rc_info.command : "", 0);
+    ov_add(a, "", "", 0);
     ov_refilter(a);
     if (!a->rc_ssh) {
         rc_status_load(a);
         rc_devices_load(a);
         if (a->rc_devices > 0) {
             rc_link_load(a);
+            if (a->rc_view == RC_MAIN && word == 0) {
+                rc_copy(a);
+            }
         }
     }
     rc_render(a);
@@ -4666,10 +5049,10 @@ static void remote_open(app *a, const char *arg) {
     if (a->rc_ssh) {
         return;
     }
-    if (a->rc_devices == 0) { /* nothing to turn on yet: pairing is the one step */
-        a->rc_auto = 1;
+    if (a->rc_devices == 0 || word == 2) { /* nothing to turn on yet: pairing is the one step */
+        a->rc_auto = a->rc_devices == 0;
         rc_key(a, 'p');
-    } else if (!a->rc_on) { /* /rc turns remote control on */
+    } else if (!a->rc_on && word == 0) { /* /rc turns remote control on */
         rc_key(a, 'S');
     }
 }
@@ -4710,6 +5093,7 @@ static void rc_confirmed(app *a, int n) {
     free(out);
     a->rc_confirm = 0;
     rc_devices_load(a);
+    rc_status_load(a); /* how many are left, and whether it still runs */
 }
 
 /* A key on /rc's page, out of a pairing: p, R, a phone's number, or a y for one of them. A key
@@ -4724,7 +5108,7 @@ static void rc_key(app *a, char c) {
         rc_render(a);
         return;
     }
-    if (c != 'p' && c != 'R' && c != 's' && c != 'S' && !(c >= '1' && c <= '8')) {
+    if (c != 'p' && c != 'R' && c != 's' && c != 'S' && c != 'u' && !(c >= '1' && c <= '8')) {
         return;
     }
     if (c == 's' && a->rc_on) { /* off needs no key */
@@ -4752,10 +5136,14 @@ static void rc_key(app *a, char c) {
         a->lg = pic_cred_state() == PIC_CRED_NEW ? LG_PASS_NEW : LG_PASS;
         return;
     }
-    a->ov_hint[0] = '\0';
     a->rc_note[0] = '\0';
     if (c == 'p') {
         rc_pair_start(a);
+        return;
+    }
+    if (c == 'u') {
+        rc_devices_load(a);
+        rc_render(a);
         return;
     }
     if (c == 's' || c == 'S') {
@@ -4863,10 +5251,14 @@ static void rc_pump(app *a) {
             if (paired && !a->rc_on) { /* the first phone: remote control goes on */
                 (void)snprintf(said, sizeof said, "%s", a->rc_note);
                 rc_toggle(a, 1);
-                (void)snprintf(a->rc_note, sizeof a->rc_note, "%s Remote control is on.", said);
+                (void)snprintf(a->rc_note, sizeof a->rc_note, "%s", said);
             }
             if (a->rc_devices > 0) {
+                int had = a->rc_link[0] != '\0';
                 rc_link_load(a);
+                if (!had && a->rc_view == RC_MAIN) { /* the first phone: its link, as /rc gives it */
+                    rc_copy(a);
+                }
             }
         }
         a->rc_cancel_ms = 0;
@@ -5016,7 +5408,6 @@ static void rc_toggle(app *a, int on) {
         a->rcp_want = 0;
         (void)run_sync(a, args, &out);
         free(out);
-        (void)snprintf(a->rc_note, sizeof a->rc_note, "Remote control is off.");
     } else if (a->rc_devices == 0) {
         (void)snprintf(a->rc_note, sizeof a->rc_note, "Pair a phone first (p).");
     } else if (rcp_start(a) != 0) {
@@ -5029,7 +5420,6 @@ static void rc_toggle(app *a, int on) {
             (void)nanosleep(&ts, NULL);
             rc_status_load(a);
         } while (!a->rc_on && ++i < 40);
-        (void)snprintf(a->rc_note, sizeof a->rc_note, "Remote control is on; it keeps running after pic exits (s turns it off).");
     }
     rc_status_load(a);
 }
@@ -5368,7 +5758,16 @@ static void ov_enter(app *a) {
 static void overlay_lines(app *a, tui_lines *tail) {
     char line[1024];
     int first = a->ov_sel < 10 ? 0 : a->ov_sel - 9;
-    add_fit(tail, BOLD, a->ov_title, a->cols);
+    if (a->ov == OV_REMOTE) { /* its first line says whether it is on and copied: it wraps rather than lose its end */
+        tui_lines w = {NULL, 0, 0};
+        (void)tui_wrap(a->ov_title, strlen(a->ov_title), a->cols > 2 ? (size_t)a->cols : 2, &w);
+        for (size_t i = 0; i < w.n; i++) {
+            add_fit(tail, BOLD, w.lines[i], a->cols);
+        }
+        tui_lines_clear(&w);
+    } else {
+        add_fit(tail, BOLD, a->ov_title, a->cols);
+    }
     if (a->ov == OV_REMOTE) { /* a page, not a list: the QR code white on black on any theme */
         /* Its rows, wrapped as they will be: a QR code that does not fit with
          * the rest (and the footer) is left out, never cut. */
@@ -5394,9 +5793,28 @@ static void overlay_lines(app *a, tui_lines *tail) {
                         add_fit(tail, DIM, "Make the window taller to show the QR code", a->cols);
                         noted = 1;
                     }
+                } else if (one[0] == RC_LINK) { /* whole rows of it, wrapped by the terminal: its selection takes it as one line */
+                    size_t cols = a->cols > 2 ? (size_t)a->cols : 2, left = n - 1;
+                    for (const char *l = one + 1; left > 0;) {
+                        size_t take = tui_fit(l, left, cols);
+                        app_text t = {NULL, 0, 0};
+                        take = take ? take : left;
+                        (void)text_add(&t, l, take);
+                        (void)text_add(&t, RESET, strlen(RESET));
+                        if (take < left) {
+                            (void)text_add(&t, TUI_ROW_WRAPS, strlen(TUI_ROW_WRAPS));
+                        }
+                        (void)tui_lines_add(tail, t.buf, t.len);
+                        free(t.buf);
+                        l += take;
+                        left -= take;
+                    }
                 } else { /* the command wraps rather than lose its end */
                     tui_lines w = {NULL, 0, 0};
-                    const char *style = strncmp(one, "\xe2\x9c\x97", 3) == 0 ? RED : "";
+                    const char *style = strncmp(one, "\xe2\x9c\x97", 3) == 0 ? RED : one[0] == RC_DIM ? DIM : "";
+                    if (one[0] == RC_DIM) {
+                        memmove(one, one + 1, strlen(one));
+                    }
                     (void)tui_wrap(one, strlen(one), a->cols > 2 ? (size_t)a->cols : 2, &w);
                     for (size_t i = 0; i < w.n; i++) {
                         add_fit(tail, style, w.lines[i], a->cols);
@@ -5447,7 +5865,69 @@ static void overlay_lines(app *a, tui_lines *tail) {
     }
 }
 
-static void copy_text(const char *t);
+/* A key on /rc out of a pairing. The two lines take c, q, p, d and s; any other key there goes
+ * back to the conversation. The phones' page takes p, R and the numbers; the QR code's, nothing. */
+static void rc_page_key(app *a, char c) {
+    if (a->rc_ssh) {
+        if (c == 'c' || c == 'C') {
+            rc_copy(a);
+            rc_render(a);
+        }
+        return;
+    }
+    if (a->rc_confirm) {
+        rc_key(a, c);
+        return;
+    }
+    if (a->rc_devices == 0 && a->rc_view != RC_DEVICES) {
+        if (c == 'p') {
+            rc_key(a, c);
+        } else {
+            ov_free(a);
+        }
+        return;
+    }
+    if (a->rc_view == RC_DEVICES) {
+        if (c == 'p') {
+            a->rc_view = RC_MAIN;
+            a->rc_direct = 0;
+        }
+        if (c == 'p' || c == 'R' || c == 'u' || (c >= '1' && c <= '8')) {
+            rc_key(a, c);
+        }
+        return;
+    }
+    if (a->rc_view == RC_QR) {
+        if (a->rc_direct) {
+            ov_free(a);
+            return;
+        }
+        a->rc_view = RC_MAIN;
+        rc_render(a);
+        return;
+    }
+    switch (c) {
+    case 'c':
+    case 'C':
+        rc_copy(a);
+        rc_render(a);
+        break;
+    case 'q':
+    case 'd':
+        a->rc_view = c == 'q' ? RC_QR : RC_DEVICES;
+        a->rc_direct = 0;
+        a->rc_note[0] = '\0';
+        rc_render(a);
+        break;
+    case 'p':
+    case 's':
+        rc_key(a, c);
+        break;
+    default:
+        ov_free(a);
+        break;
+    }
+}
 
 static void overlay_key(app *a, const tui_key *k) {
     size_t len = strlen(a->ov_filter);
@@ -5500,6 +5980,12 @@ static void overlay_key(app *a, const tui_key *k) {
             rc_render(a);
             break;
         }
+        if (a->ov == OV_REMOTE && !a->rc_ssh && a->rc_view != RC_MAIN && !a->rc_direct) { /* back to /rc's two lines */
+            a->rc_view = RC_MAIN;
+            a->rc_note[0] = '\0';
+            rc_render(a);
+            break;
+        }
         ov_free(a);
         break;
     case TUI_KEY_BACKSPACE:
@@ -5517,12 +6003,8 @@ static void overlay_key(app *a, const tui_key *k) {
         if (a->ov == OV_REMOTE) {
             if (a->rc_pairing) {
                 rc_pair_key(a, k->text[0]);
-            } else if (!a->rc_confirm && (k->text[0] == 'c' || k->text[0] == 'C') && (a->rc_ssh || a->rc_link[0])) {
-                copy_text(a->rc_ssh ? a->rc_info.command : a->rc_link);
-                (void)snprintf(a->ov_hint, sizeof a->ov_hint, a->rc_ssh ? "Copied the command to the clipboard"
-                                                                        : "Copied the link to the clipboard");
-            } else if (!a->rc_ssh) {
-                rc_key(a, k->text[0]);
+            } else {
+                rc_page_key(a, k->text[0]);
             }
         } else if (a->ov == OV_SHARE) { /* y / N */
             if (k->text[0] == 'y' || k->text[0] == 'Y') {
@@ -5610,7 +6092,7 @@ static const struct {
     {"export", "[FILE.html | DIR]", "write this conversation as a web page (or Pi session files into DIR)"},
     {"import", "FILE", "import a Pi session file as a conversation"},
     {"share", "", "share this conversation as a secret gist"},
-    {"remote-control", "[ssh]", "open this conversation on your phone: a link and QR code, or pairing (also /rc)"},
+    {"remote-control", "[pair|devices|qr|off|ssh]", "open this conversation on your phone: its link, copied, or pairing (also /rc)"},
     {"reload", "", "reload project instructions, skills, prompt templates, the model catalog, keybindings and themes"},
     {"trust", "[yes|no]", "save the workspace trust decision"},
     {"changelog", "", "show what changed"},
@@ -6017,18 +6499,26 @@ static int menu_key(app *a, const tui_key *k) {
     }
 }
 
-/* Copies TEXT: OSC 52 (works over ssh, in most terminals; through tmux's
- * passthrough inside it; not for very long text) and, where there is one, the
- * system's own clipboard command. */
-static void copy_text(const char *t) {
+static int over_ssh(void);
+
+/* Copies TEXT and says where it went. Here, the system's own clipboard command (clipboard.h),
+ * which is the one way a terminal that ignores OSC 52 (Terminal.app) gets it. Over ssh that
+ * command would fill the far machine's clipboard, so the terminal is asked instead with OSC 52
+ * (through tmux's passthrough inside it; not for very long text), as it is here when there is no
+ * such command. What the terminal did with OSC 52 cannot be known: COPY_TERMINAL is "asked". */
+static int copy_text(const char *t) {
     size_t n = strlen(t), len;
-    char *osc = tui_term_osc52(t, n, getenv("TMUX") != NULL, &len);
+    char *osc;
+    if (!over_ssh() && tui_clipboard_write(t, n) == 0) {
+        return COPY_NATIVE;
+    }
+    osc = tui_term_osc52(t, n, getenv("TMUX") != NULL, &len);
     if (osc) {
         ssize_t w = write(STDOUT_FILENO, osc, len);
-        (void)w;
         free(osc);
+        return w == (ssize_t)len ? COPY_TERMINAL : COPY_NONE;
     }
-    (void)tui_clipboard_write(t, n);
+    return COPY_NONE;
 }
 
 static void flash_for(app *a, const char *msg, long ms) {
@@ -6047,7 +6537,7 @@ static int copy_selection(app *a) {
     if (!t) {
         return 0;
     }
-    copy_text(t);
+    (void)copy_text(t);
     free(t);
     flash(a, "Copied!");
     return 1;
@@ -6055,8 +6545,11 @@ static int copy_selection(app *a) {
 
 static void copy_last(app *a) {
     if (a->last_reply && *a->last_reply) {
-        copy_text(a->last_reply);
-        notice(a, DIM, "Copied last agent message to clipboard");
+        if (copy_text(a->last_reply) != COPY_NONE) {
+            notice(a, DIM, "Copied last agent message to clipboard");
+        } else {
+            notice(a, RED, "Could not copy: this text is too long for the terminal's clipboard");
+        }
     } else {
         notice(a, RED, "Error: No agent messages to copy yet.");
     }
@@ -6761,6 +7254,9 @@ static void login_cancel(app *a) {
         return;
     }
     if (a->lg_request) { /* a held message goes back to the editor */
+        if (a->lg_after == AFTER_ENDPOINT) {
+            pic_cred_wipe(a->ep_key, sizeof a->ep_key);
+        }
         if (a->lg_pending && a->lg_after == AFTER_SEND) {
             tui_editor_set(a->ed, a->lg_pending);
         }
@@ -6860,6 +7356,8 @@ static void login_unlocked(app *a) {
             rc_after_unlock(a);
         } else if (after == AFTER_COMPACT) {
             compact_start(a, msg ? msg : "");
+        } else if (after == AFTER_ENDPOINT) {
+            ep_save(a);
         } else if (msg) {
             start_request(a, msg, img, n);
         }
@@ -7075,6 +7573,8 @@ static void login_lines(app *a, tui_lines *tail) {
         add_fit(tail, BOLD, a->lg == LG_KEY ? "Log in with an API key" : "pic's credential store", a->cols);
         if (a->lg_request && a->lg_after == AFTER_RC) {
             add_fit(tail, DIM, "Remote control's keys are sealed in pic's credential store; /rc goes on once it opens.", a->cols);
+        } else if (a->lg_request && a->lg_after == AFTER_ENDPOINT) {
+            add_fit(tail, DIM, "The endpoint's key is sealed in pic's credential store; it is saved once the store opens.", a->cols);
         } else if (a->lg_request) {
             (void)snprintf(line, sizeof line, "The key for %s is in pic's credential store; your message is sent once it opens.",
                            a->lg_provider);
@@ -7707,13 +8207,23 @@ static void mouse_take_back(app *a) {
     }
 }
 
-/* The mouse setting, at start and when /settings changes it. */
-static void mouse_apply(app *a) {
+/* The mouse setting auto: on, except in Apple's Terminal, which never passes Cmd-C to the program and copies only
+ * its own selection, so with the mouse taken Cmd-C beeps; left to it, its selection, Cmd-C and Cmd-double-click
+ * work. Inside tmux TERM_PROGRAM is tmux's. */
+static int mouse_auto(void) {
+    const char *tp = getenv("TERM_PROGRAM");
+    return !(tp && strcmp(tp, "Apple_Terminal") == 0);
+}
+
+/* The mouse setting, at start and when /settings changes it. 1 when auto left the mouse to the terminal. */
+static int mouse_apply(app *a) {
     char *v = fs_setting("mouse");
-    a->mouse_on = !v || strcmp(v, "off") != 0;
+    int automatic = !v || strcmp(v, "auto") == 0;
+    a->mouse_on = automatic ? mouse_auto() : strcmp(v, "off") != 0;
     a->mouse_released = 0;
     free(v);
     mouse_sync(a);
+    return automatic && !a->mouse_on;
 }
 
 /* Alt+M and /mouse: capture on or off for this session (ON -1: the other way). */
@@ -8055,6 +8565,11 @@ static void on_key(app *a, tui_key *k) {
     if (a->lg) {
         a->esc_at = 0; /* an Esc here cancels; it never starts an Esc Esc */
         login_key_in(a, k);
+        return;
+    }
+    if (a->ep) {
+        a->esc_at = 0;
+        ep_key_in(a, k);
         return;
     }
     if (a->ov) {
@@ -8505,17 +9020,25 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)signal(SIGINT, SIG_IGN); /* raw mode sends Ctrl+C as a key; a stray SIGINT is ignored */
     tui_term_size(STDOUT_FILENO, &a.cols, &a.rows);
     fs_apply(&a);
-    mouse_apply(&a);
+    int mouse_left = mouse_apply(&a), full;
     {
         char *mode = o->tui_mode ? strdup(o->tui_mode) : fs_setting("tuiMode");
         const char *term = getenv("TERM");
         int dumb = term && strcmp(term, "dumb") == 0; /* no alternate screen to draw on: inline */
-        (void)tui_render_fullscreen(a.r, !dumb && (!mode || strcmp(mode, "regular") != 0), a.cols, a.rows);
+        full = !dumb && (!mode || strcmp(mode, "regular") != 0);
+        (void)tui_render_fullscreen(a.r, full, a.cols, a.rows);
         free(mode);
     }
     (void)tui_git_branch(o->workspace, a.branch, sizeof a.branch);
     startup_header(&a);
     warn_flush(&a);
+    char *told = full && mouse_left ? cl_setting("mouseNoticeShown") : NULL;
+    if (full && mouse_left && !(told && strcmp(told, "true") == 0) && cl_setting_set("mouseNoticeShown", "true") == 0) {
+        notice(&a, DIM,
+               "Terminal.app: the mouse is left to the terminal, so its selection and Cmd-C work; /mouse on gives pic "
+               "the wheel and drag-to-copy. pic settings mouse on keeps it.");
+    }
+    free(told);
     if (o->resume) {
         const char *args[] = {"sessions", "--json", NULL};
         char *out = NULL;
