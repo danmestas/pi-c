@@ -30,7 +30,7 @@ the same job, and Pi's stays as an alternate where it can; everything is overrid
 | `app.screen.redraw` (pic's) | Ctrl+L | | Claude Code's Ctrl+L |
 | `app.exit` | Ctrl+D twice within 800 ms, on an empty editor | Ctrl+D once | Claude Code asks for the second press and says so ("press ctrl+d again to exit"); with text in the editor Ctrl+D still deletes forward |
 | `app.history.search` (pic's) | Ctrl+R | | Claude Code's Ctrl+R over this conversation's prompts (those of a resumed one included): type to filter (case-insensitive), Ctrl+R again for an older match, Enter takes the match into the editor (it is not sent), Esc cancels |
-| `app.credential.select` (pic's) | Alt+K | | the key picker (`/key`), beside Alt+P's model picker; every Ctrl letter is taken, and Option needs to be Meta in the terminal |
+| `app.credential.select` (pic's) | none | | `/auth`; bound to no key, since it opens by its slash command |
 | `app.mouse.toggle` (pic's) | Alt+M | | turns fullscreen mouse capture off and on for the session (`/mouse`); M for mouse, and Alt+M is free in Pi's defaults |
 | `app.settings.open` (pic's) | F2 | | opens and closes the [settings panel](../manual/settings-panel.md) over anything, a running reply included (`/settings`); Cmd+, never reaches a terminal program, and every Ctrl letter is taken |
 | `app.thinking.cycle` | Shift+Tab, Alt+T | Shift+Tab | Option+T is Claude Code's thinking toggle |
@@ -58,7 +58,7 @@ effect, your `keybindings.json` included.
 | `app.model.cycleForward` | ctrl+p | Cycle to next model |
 | `app.model.cycleBackward` | shift+ctrl+p, ctrl+n | Cycle to previous model |
 | `app.model.select` | alt+p | Open model selector |
-| `app.credential.select` | alt+k | Open key selector (pic) |
+| `app.credential.select` | none | Open /auth (pic; no key unless bound) |
 | `app.mouse.toggle` | alt+m | Capture the mouse or leave it to the terminal (pic) |
 | `app.settings.open` | f2 | Open or close the settings panel (pic) |
 | `app.history.search` | ctrl+r | Search prompt history (pic; Claude Code's Ctrl+R) |
