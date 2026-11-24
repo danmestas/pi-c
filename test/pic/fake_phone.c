@@ -28,7 +28,11 @@
  *         swapsend JSON      seals JSON, then a ping, and posts the ping first (a reordering: the
  *                            record with the lower counter arrives late)
  *         nosession MS       fails if a session is made within MS (a phone pic must not answer)
+ *         awaitgone          serves the session until the relay says the channel is gone ("gone",
+ *                            exit 4), 30 s at most
+ *         expectreset        waits up to 30 s for a reset record, if none came yet
  *         count TEXT N       fails unless exactly N received messages contain TEXT
+ *         waitcount TEXT N   count, once N have come or 30 s have passed
  *         mark NAME          creates DIR/NAME (or NAME when it is absolute), for the test to act on
  *         waitfor NAME       serves the session until DIR/NAME (or NAME) exists, 30 s at most
  *         skip               leaves a counter unused (a gap)
@@ -42,7 +46,9 @@
  *       After a gap it drops what came since its last mark and syncs from it in a new session.
  *       FAKE_PHONE_PING_MS: a ping that often, as the page does, so a lost record shows as a gap.
  *       FAKE_PHONE_IGNORE_BYE: a bye is printed and nothing else is done (a phone that ignores it).
- *       A session not answered in 3 s is tried again, as is one that got a reset.
+ *       A session not answered in 3 s is tried again, as is one that got a reset. The ping that
+ *       confirms a new session is the phone's own: its pong is printed but no expect sees it.
+ *       PIC_TEST_SLOW: every wait for an answer (30 s, 5 s, 60 s here) is four times as long.
  *   fake_phone DIR pushkeys ENDPOINT [NOTIFY]
  *       makes a push subscription for ENDPOINT, as the page's pushManager would (a P-256 key pair
  *       and an auth secret, kept in DIR/push), and prints the push message that sends it up, with
@@ -84,6 +90,13 @@ static long long mono_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* How long to wait for an answer before giving up: MS, or four times it under PIC_TEST_SLOW (a
+ * loaded machine). Only failures wait the whole time. */
+static long long patience(long long ms) {
+    const char *s = getenv("PIC_TEST_SLOW");
+    return s && *s && strcmp(s, "0") != 0 ? ms * 4 : ms;
 }
 
 static void die(const char *what) {
@@ -368,7 +381,7 @@ static int pair(const char *dir, const char *url, const char *name, int wrong, i
             die("post");
         }
     }
-    until = mono_ms() + 5000;
+    until = mono_ms() + patience(5000);
     for (;;) {
         int kind;
         size_t len;
@@ -421,7 +434,7 @@ static int pair(const char *dir, const char *url, const char *name, int wrong, i
             break;
         }
     }
-    until = mono_ms() + 60000;
+    until = mono_ms() + patience(60000);
     for (;;) {
         int kind, flag, gap;
         size_t len, dn;
@@ -462,6 +475,10 @@ typedef struct {
 static pic_noise_hs hs;
 static pic_noise_transport T;
 static int have_session, waiting_m2;
+/* The ping that confirms a new session: its pong is not the script's, so expect never takes it for
+ * the answer to a ping the script sent. */
+static int auto_pong;
+static int resets; /* reset records seen */
 static unsigned char sid[8];
 static long long m1_ms, cursor = -1;
 static char follow[2048];
@@ -524,6 +541,7 @@ static void hello(void) {
     rn = pic_noise_head(PIC_NOISE_REC_M1, sid, m, mn, rec);
     have_session = 0;
     waiting_m2 = 1;
+    auto_pong = 0;
     m1_ms = mono_ms();
     if (post_record(chan_b64, tok_b64, rec, rn) == 404) {
         puts("gone");
@@ -615,6 +633,10 @@ static void got_message(const char *json) {
         (void)sprintf(one, "%lld\t%s", s ? atoll(s + 6) : -1, pl ? pl + 10 : json);
         list_add(&tent_ev, &ntent, &captent, one);
     }
+    if (auto_pong && strcmp(json, "{\"type\":\"pong\"}") == 0) {
+        auto_pong = 0;
+        return;
+    }
     if (strstr(json, "\"type\":\"bye\"") && !getenv("FAKE_PHONE_IGNORE_BYE")) {
         have_session = 0;
         waiting_m2 = 0;
@@ -677,11 +699,13 @@ static void pump(int ms) {
             (void)fflush(stdout);
             if (!follow[0] && !npend) {
                 send_raw("{\"type\":\"ping\"}"); /* the first message confirms the session */
+                auto_pong = 1;
             }
             resume();
         } else if (rec[0] == PIC_NOISE_REC_RESET) {
             puts("reset");
             (void)fflush(stdout);
+            resets++;
             if (have_session && now - m1_ms > 5000) { /* at most once every 5 s */
                 have_session = 0;
                 waiting_m2 = 0;
@@ -813,7 +837,7 @@ static int run(const char *dir) {
                 free(json);
             }
         } else if (strcmp(l, "expect") == 0 && arg) {
-            long long until = mono_ms() + 30000;
+            long long until = mono_ms() + patience(30000);
             int found = 0;
             while (!found && mono_ms() < until) {
                 for (; seen < ninbox && !found; seen++) {
@@ -828,7 +852,7 @@ static int run(const char *dir) {
                 return 1;
             }
         } else if (strcmp(l, "seen") == 0 && arg) { /* any message so far, in whatever order they came */
-            long long until = mono_ms() + 30000;
+            long long until = mono_ms() + patience(30000);
             int found = 0;
             while (!found && mono_ms() < until) {
                 for (int i = 0; i < ninbox && !found; i++) {
@@ -869,6 +893,22 @@ static int run(const char *dir) {
             body[3 + bn] = (unsigned char)an;
             memcpy(body + 4 + bn, a, an);
             (void)post(chan_b64, tok_b64, body, an + bn + 4);
+        } else if (strcmp(l, "awaitgone") == 0) { /* pump exits 4 once the channel is gone */
+            long long until = mono_ms() + patience(30000);
+            while (mono_ms() < until) {
+                pump(100);
+            }
+            puts("FAIL awaitgone: the channel is still there");
+            return 1;
+        } else if (strcmp(l, "expectreset") == 0) {
+            long long until = mono_ms() + patience(30000);
+            while (!resets && mono_ms() < until) {
+                pump(100);
+            }
+            if (!resets) {
+                puts("FAIL expectreset");
+                return 1;
+            }
         } else if (strcmp(l, "nosession") == 0 && arg) {
             pump(atoi(arg));
             if (have_session) {
@@ -892,6 +932,26 @@ static int run(const char *dir) {
                 printf("FAIL count %s: %d, not %d\n", arg, got, want);
                 return 1;
             }
+        } else if (strcmp(l, "waitcount") == 0 && arg && strrchr(arg, ' ')) { /* count, once that many came */
+            char *num = strrchr(arg, ' ');
+            long long until = mono_ms() + patience(30000);
+            int want, got = 0;
+            *num++ = '\0';
+            want = atoi(num);
+            for (;;) {
+                got = 0;
+                for (int i = 0; i < ninbox; i++) {
+                    got += strstr(inbox[i], arg) != NULL;
+                }
+                if (got >= want || mono_ms() >= until) {
+                    break;
+                }
+                pump(100);
+            }
+            if (got != want) {
+                printf("FAIL waitcount %s: %d, not %d\n", arg, got, want);
+                return 1;
+            }
         } else if (strcmp(l, "mark") == 0 && arg) {
             char path[1200];
             FILE *f;
@@ -902,7 +962,7 @@ static int run(const char *dir) {
             fclose(f);
         } else if (strcmp(l, "waitfor") == 0 && arg) {
             char path[1200];
-            long long until = mono_ms() + 30000;
+            long long until = mono_ms() + patience(30000);
             (void)snprintf(path, sizeof path, "%s%s%s", arg[0] == '/' ? "" : dir, arg[0] == '/' ? "" : "/", arg);
             while (access(path, F_OK) != 0) {
                 if (mono_ms() > until) {
