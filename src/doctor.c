@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "doctor.h"
+#include "folder.h"
 #include "pic.h"
 #include "platform.h"
 
@@ -130,7 +131,17 @@ static int doc_targets(const char *db, doc_target *t, int cap, doc_say *d) {
 
 static int doc_alive(long pid) { return kill((pid_t)pid, 0) == 0 || errno == EPERM; }
 
-static void doc_report(int json, int ok, const char *state, doc_say *d) {
+static void doc_report(int json, int ok, const char *state, doc_say *d, const char *db) {
+    char warn[1024], dir[4096];
+    const char *slash = strrchr(db, '/');
+    size_t n = slash ? (size_t)(slash - db) : 0;
+    if (n && n < sizeof dir && n >= 5 && strncmp(slash - 5, "/.pic", 5) == 0) { /* WORKSPACE/.pic/journal.sqlite */
+        memcpy(dir, db, n);
+        dir[n] = '\0';
+        if (pic_folder_advice(dir, warn, sizeof warn)) {
+            doc_line(d, "Note: %s.", warn);
+        }
+    }
     if (d->len && d->text[d->len - 1] == '\n') {
         d->text[--d->len] = '\0';
     }
@@ -165,43 +176,43 @@ int pic_doctor(const char *db, int json) {
     pic_store_role("pic doctor", 0);
     if (stat(db, &sb) != 0) {
         doc_line(&d, "There is no journal at %s, so there is nothing to fix.", db);
-        doc_report(json, 1, "none", &d);
+        doc_report(json, 1, "none", &d, db);
         return 0;
     }
     if ((v = doc_schema(db)) < 0) {
         doc_line(&d, "%s is not a pic journal, or it is damaged; pic doctor leaves it as it is.", db);
-        doc_report(json, 0, "damaged", &d);
+        doc_report(json, 0, "damaged", &d, db);
         return 1;
     }
     if (v > own) {
         doc_line(&d, "This workspace's journal was written by a newer pic; update pic (in pic's source: make install-pic).");
-        doc_report(json, 0, "newer", &d);
+        doc_report(json, 0, "newer", &d, db);
         return 1;
     }
     if (v == own) {
         if (doc_open(db, err, sizeof err) != 0) {
             doc_line(&d, "The journal is up to date, but it does not open: %s", err);
-            doc_report(json, 0, "damaged", &d);
+            doc_report(json, 0, "damaged", &d, db);
             return 1;
         }
         doc_line(&d, "The journal is up to date; nothing to fix.");
-        doc_report(json, 1, "current", &d);
+        doc_report(json, 1, "current", &d, db);
         return 0;
     }
     doc_line(&d, "This workspace's journal is from an older pic; updating it.");
     if (doc_open(db, err, sizeof err) == 0) { /* nobody in the way, or they stepped aside */
         doc_line(&d, "Updated the journal; pic works in this workspace again.");
-        doc_report(json, 1, "updated", &d);
+        doc_report(json, 1, "updated", &d, db);
         return 0;
     }
     if (pic_journal_unheld(db)) { /* not a holder: the migration itself failed */
         doc_line(&d, "The journal could not be updated: %s", err);
-        doc_report(json, 0, "damaged", &d);
+        doc_report(json, 0, "damaged", &d, db);
         return 1;
     }
     if (!(n = doc_targets(db, t, DOC_MAX, &d))) {
         doc_line(&d, "Something keeps the journal open that pic doctor cannot find or stop: %s", err);
-        doc_report(json, 0, "blocked", &d);
+        doc_report(json, 0, "blocked", &d, db);
         return 1;
     }
     for (int i = 0; i < n; i++) { /* the polite signal first */
@@ -227,13 +238,13 @@ int pic_doctor(const char *db, int json) {
     }
     if (doc_open(db, err, sizeof err) != 0) {
         doc_line(&d, "The journal is still not updated: %s", err);
-        doc_report(json, 0, "blocked", &d);
+        doc_report(json, 0, "blocked", &d, db);
         return 1;
     }
     doc_line(&d, "Updated the journal; pic works in this workspace again.");
     if (remote) {
         doc_line(&d, "pic remote was one of them: if it does not start again by itself, turn it on with /rc or pic remote.");
     }
-    doc_report(json, 1, "updated", &d);
+    doc_report(json, 1, "updated", &d, db);
     return 0;
 }

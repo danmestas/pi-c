@@ -9,6 +9,19 @@ same title shows in `pic sessions`, the terminal's `/resume`, its footer and the
 prompt box, a paired phone's list and its notifications, so a conversation is called the same
 everywhere. `/name` in the terminal names it.
 
+## The .pic folder
+
+`WORKSPACE/.pic/` holds the journal and keeps itself out of version control: pic writes
+`.pic/.gitignore` containing `*` when it is missing, so `git add -A` adds nothing from it. Your own
+ignore files are never touched. The journal and its `-wal` and `-shm` files are readable by you
+alone (mode 0600), and a journal an earlier pic made is tightened the next time it is opened.
+
+Fossil and zit read only project-level ignore settings, not `.gitignore`, and skip names beginning
+with a dot unless their `dotfiles` setting is on. When the workspace is a checkout of either with
+`dotfiles` on and no ignore rule covering `.pic`, pic says so once, the first time it writes
+`.pic/.gitignore`, with the line to add: `.pic/*` in `.fossil-settings/ignore-glob` or
+`.zit-settings/ignore-glob`. [`pic doctor`](doctor.md) says so whenever it is the case.
+
 ## Several pics in one project
 
 More than one pic can work in a project at the same time, each in its own conversation. While one

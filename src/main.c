@@ -47,6 +47,7 @@
 #include "tui/remote.h"
 #include "remote.h"
 #include "doctor.h"
+#include "folder.h"
 #include "tui/tui.h"
 
 /* --context-window: replaces the model's window for automatic compaction (-1: keep). */
@@ -824,6 +825,13 @@ static int default_db(const char *workspace, char *out, size_t cap) {
     }
     if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
         return -1;
+    }
+    /* .pic ignores itself; the first time a checkout of fossil or zit would list it anyway is said once */
+    if (pic_folder_seal(dir)) {
+        char warn[1024];
+        if (pic_folder_advice(dir, warn, sizeof warn)) {
+            fprintf(stderr, "pic: %s\n", warn);
+        }
     }
     return 0;
 }
