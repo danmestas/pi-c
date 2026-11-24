@@ -51,6 +51,7 @@ static const struct {
     {"doubleEscapeAction", PIC_APPLY_NOW},
     {"notifyWhenDone", PIC_APPLY_REPLY_END},
     {"cacheRetention", PIC_APPLY_NEXT_REQUEST},
+    {"offline", PIC_APPLY_NOW},
     {"branchSummary.skipPrompt", PIC_APPLY_NOW},
     {"compaction.enabled", PIC_APPLY_NEXT_REQUEST},
     {"compaction.reserveTokens", PIC_APPLY_NEXT_REQUEST},

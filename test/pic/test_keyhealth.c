@@ -53,6 +53,22 @@ static void test_classes(void) {
     assert(classify("anthropic", 529, "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}", "", "", &h) ==
            PIC_KEY_TRANSIENT);
     assert(classify("openai", 503, "", "", "", &h) == PIC_KEY_TRANSIENT);
+    /* Anthropic's spend limit, a 400 that names when access comes back (seen 2026-11-24) */
+    assert(classify("anthropic", 400,
+                    "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"You have reached"
+                    " your specified API usage limits. You will regain access on 2026-12-01 at 00:00 UTC.\"}}",
+                    "", "", &h) == PIC_KEY_LIMITED &&
+           h.until_ms == 1796083200000LL);
+    /* the same words with no time to wait for: waiting does not help */
+    assert(classify("anthropic", 400,
+                    "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"You have reached"
+                    " your specified API usage limits.\"}}",
+                    "", "", &h) == PIC_KEY_CREDIT);
+    /* OpenAI's spent prepaid credit, a 429 with a short Retry-After (seen 2026-11-24) */
+    assert(classify("openai", 429,
+                    "{\"error\":{\"message\":\"You have no credits remaining. Add credits to continue.\",\"type\":"
+                    "\"invalid_request_error\",\"param\":null,\"code\":\"credit_balance_exhausted\"}}",
+                    "x-ratelimit-reset-requests: 20ms\n", "1", &h) == PIC_KEY_CREDIT);
     /* other */
     assert(classify("anthropic", 400, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad\"}}", "", "", &h) ==
            PIC_KEY_OTHER);
@@ -117,6 +133,22 @@ static void test_words(void) {
     h.status = 402;
     pic_keyhealth_phrase(&h, NOW, out, sizeof out);
     assert(strncmp(out, "out of credit since ", 20) == 0 && strstr(out, "(HTTP 402)"));
+    /* a free check said valid after a request failed: both facts */
+    h.checked_ms = NOW - 3600000;
+    h.valid_ms = NOW - 60000;
+    pic_keyhealth_phrase(&h, NOW, out, sizeof out);
+    assert(strcmp(out, "valid \xc2\xb7 last request failed 10:06 (out of credit)") == 0);
+    h.state = PIC_KEY_LIMITED;
+    h.status = 400;
+    h.until_ms = 1796083200000LL;
+    pic_keyhealth_phrase(&h, NOW, out, sizeof out);
+    assert(strcmp(out, "valid \xc2\xb7 last request failed 10:06 (usage limit until Dec 1)") == 0);
+    h.until_ms = NOW + 38 * 60000LL;
+    pic_keyhealth_phrase(&h, NOW, out, sizeof out);
+    assert(strcmp(out, "valid \xc2\xb7 last request failed 10:06 (limited until 11:44)") == 0);
+    h.valid_ms = 0; /* no check since: as before */
+    pic_keyhealth_phrase(&h, NOW, out, sizeof out);
+    assert(strcmp(out, "limited until 11:44 (38 min)") == 0);
     puts("ok the words: headlines, messages, offers, phrases and the footer's warning");
 }
 

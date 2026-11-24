@@ -111,7 +111,7 @@ int pic_catalog_refresh(int force, char *err, size_t errcap) {
     char neterr[256];
     int rc = 0;
     err[0] = '\0';
-    if (mode && strcmp(mode, "offline") == 0) {
+    if ((mode && strcmp(mode, "offline") == 0) || pic_offline()) {
         return 0;
     }
     if (!(db = pic_userdb(err, errcap))) {
