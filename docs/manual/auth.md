@@ -1,7 +1,7 @@
 # Keys and sign-ins: /auth
 
 `/auth` opens one list of every key and sign-in pic has, grouped by provider, with what pic last
-learnt of each, which one the current model uses, and what Enter would do for it. `/key` is the same
+learnt of each and how long ago, when it expires, which one the current model uses, and what Enter would do for it. `/key` is the same
 command, and `/logout` with no provider opens it too. `/login` with no provider is its add step, the
 providers to choose from; with a provider, `/login` and `/logout` go straight to its login or remove
 its stored key, as before.
@@ -32,6 +32,7 @@ the list. When the model's provider has no key at all, it gets a row to add one.
 | a | add a key or sign in: the providers, as `/login` shows them |
 | d | remove the selected stored key or sign-in; y confirms, any other key keeps it |
 | b | the models for the selected key: type a pattern (`fake/claude-opus-*`), Enter saves it as a rule, or removes it when the key has it ([rules](named-keys.md#a-key-for-a-family-of-models)) |
+| e | when the selected key expires: a date (`2027-01-31`), a number of days (`30d`) or `never` |
 | c | run every key's free check now; the rows change as providers answer |
 | m | the model picker |
 | Esc, Ctrl+C | close |
