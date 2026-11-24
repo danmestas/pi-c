@@ -761,7 +761,7 @@ int pic_hooks_session_start(pic_store *s, const char *session, const char *sourc
     return rc;
 }
 
-int pic_hooks_prompt(pic_store *s, const char *session, const char *prompt, int64_t *first) {
+int pic_hooks_prompt(pic_store *s, const char *session, const char *prompt, const char *origin, int64_t *first) {
     pic_hook_fire f;
     char *extra;
     int rc;
@@ -770,7 +770,7 @@ int pic_hooks_prompt(pic_store *s, const char *session, const char *prompt, int6
         return 0;
     }
     fire_init(&f, "UserPromptSubmit", session, 0, 0);
-    extra = hk_sql_text(s, "SELECT json_object('prompt', ?1)", prompt, NULL, NULL, 0);
+    extra = hk_sql_text(s, "SELECT json_object('prompt', ?1, 'origin', ?2)", prompt, origin ? origin : "user", NULL, 0);
     rc = extra ? pic_hook_fire_run(s, &f, NULL, extra) : -1;
     free(extra);
     *first = f.first;
@@ -1307,7 +1307,7 @@ int pic_hooks_mark_pending(pic_store *s, int64_t queued) {
 /* The prompt hooks of pending row ROW, for queued message QUEUED. */
 static int run_one_pending(pic_store *s, int64_t row, int64_t queued) {
     sqlite3_stmt *q = NULL;
-    char session[64] = "", kind[16] = "", saved[PIC_ERR_CAP], *message = NULL, *reason = NULL;
+    char session[64] = "", kind[16] = "", saved[PIC_ERR_CAP], origin[300] = "user", *message = NULL, *reason = NULL;
     int64_t first = 0, delivered = 0;
     int state = 0, rc = 0, blocked = 0;
     (void)snprintf(saved, sizeof saved, "%s", s->err);
@@ -1315,7 +1315,9 @@ static int run_one_pending(pic_store *s, int64_t row, int64_t queued) {
      * context still goes to the request it became); 0: gone, nothing to run. */
     if (sqlite3_prepare_v2(s->db,
                            "SELECT session_id, kind, text, CASE state WHEN 'queued' THEN 1 WHEN 'delivered' THEN 2 ELSE 0 END,"
-                           " CASE WHEN state = 'delivered' THEN submission_id ELSE 0 END FROM pic_queued WHERE id = ?",
+                           " CASE WHEN state = 'delivered' THEN submission_id ELSE 0 END,"
+                           " coalesce((SELECT i.sender FROM pic_inbox i WHERE i.queued_id = pic_queued.id), 'user')"
+                           " FROM pic_queued WHERE id = ?",
                            -1, &q, NULL) != SQLITE_OK) {
         return hk_sql_fail(s);
     }
@@ -1326,12 +1328,13 @@ static int run_one_pending(pic_store *s, int64_t row, int64_t queued) {
         message = dup_str((const char *)sqlite3_column_text(q, 2));
         state = sqlite3_column_int(q, 3);
         delivered = sqlite3_column_int64(q, 4);
+        (void)snprintf(origin, sizeof origin, "%s", (const char *)sqlite3_column_text(q, 5));
     }
     sqlite3_finalize(q);
     if (state && message && s->hooks) {
         rc = pic_hooks_session_start(s, session, "resume");
         if (rc == 0) {
-            rc = pic_hooks_prompt(s, session, message, &first);
+            rc = pic_hooks_prompt(s, session, message, origin, &first);
         }
         if (rc == 1) {
             if (pic_interrupted) {

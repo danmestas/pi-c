@@ -14,6 +14,12 @@ marked as interrupted), and a new message drops it too. A request always finishe
 model and thinking level it was admitted with, whoever runs it (`pic run [--session ID]` from a
 shell does the same).
 
+A conversation another pic is running (a second terminal, an editor, a phone) can be opened here
+too: `/resume` marks it `● running in another pic`. Its request shows as it runs, the reply as it
+streams, and the status line says `Running in another pic… (type to steer, esc to stop)`: a line
+you type steers it and Esc stops it, through [the inbox](remote-control.md). If that pic dies before
+the request ends, this one says so, and Enter resumes the request here.
+
 The command menu shows five rows at a time, scrolling with the selection, and `(selected/total)`
 under them when more commands match, as Pi's does. `/resume` lists conversations most recent first,
 each by its [title](sessions.md), with a fork under the conversation it came from (`├─` and `└─`
@@ -43,6 +49,21 @@ whole session, use `/mouse` or Alt+M (they turn it back on, too); `pic settings 
 that way. Without the mouse, PageUp, PageDown and the other scroll keys move the transcript, and
 pic turns off the terminal's alternate scroll mode so the wheel does not walk through your prompt
 history; it is put back when pic exits.
+
+### Copying
+
+A drag in the transcript copies its text when you let go and says "Copied!"; Ctrl+X copies the last
+reply whole. The copy is pic's, not the terminal's, so the terminal's own Cmd-C has nothing selected:
+
+- **Ghostty** beeps. Shift-drag makes Ghostty's own selection instead, which Cmd-C copies. With
+  `keybind = performable:super+c=copy_to_clipboard` in Ghostty's config, Cmd-C copies only when
+  Ghostty has a selection and otherwise passes the key to the program instead of failing.
+- **iTerm2**: Option-drag makes iTerm2's own selection.
+- **Terminal.app** never passes Cmd-C to the program, so pic leaves the mouse to it by default (the
+  `mouse` setting's auto) and says so the first time: Terminal's selection, Cmd-C and
+  Cmd-double-click on a URL work as anywhere else, and the scroll keys move the transcript.
+  `/mouse on` gives pic the wheel and drag-to-copy for the session, and Fn-drag then still makes
+  Terminal's own selection; `pic settings mouse on` keeps it.
 
 pic puts the terminal back when it exits, crashes or is suspended with Ctrl+Z. Only a `kill -9`
 leaves no chance to: if the terminal is left on a blank screen, or clicks print strange characters,

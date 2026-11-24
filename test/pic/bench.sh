@@ -265,11 +265,83 @@ grep -qx '{"trial":null,"submissions":1,"requests":1,"input":25,"output":12,"cac
 pic usage --by-trial > "$T/usage.txt" || fail "usage --by-trial (text)"
 grep -q '^arm-a  *2  *2  *50  *24  *200  *80  *0.000870$' "$T/usage.txt" || fail "text: $(cat "$T/usage.txt")"
 grep -q '^(none)  *1  *1  *25 ' "$T/usage.txt" || fail "text unlabelled: $(cat "$T/usage.txt")"
+[ "$(head -1 "$T/usage.txt")" = "$(printf '%-24s %11s %8s %12s %12s %12s %12s %12s' trial submissions requests input output cacheRead cacheWrite cost)" ] ||
+    fail "text header with no verify command: $(head -1 "$T/usage.txt")"
+pic log | grep -q '(verify' && fail "a verdict with no verify command: $(pic log)"
 "$PIC" --trial "$(printf '%065d' 0)" dump > /dev/null 2>&1 && fail "a 65-byte label accepted"
 "$PIC" --trial "$(printf 'a\tb')" dump > /dev/null 2>&1 && fail "a label with a tab accepted"
 PIC_TRIAL="$(printf 'a\nb')" "$PIC" --db "$DB" dump > /dev/null 2>&1 && fail "PIC_TRIAL with a newline accepted"
 pic check > /dev/null || fail "integrity"
 printf 'PASS: the trial label is kept per request and pic usage --by-trial sums cost and tokens by arm\n'
+
+# ---- a verdict per request: the trusted workspace's verify command ------------
+# Two arms over the same two tasks; the verify command passes while the file pass exists.
+VWS="$T/vws"
+mkdir -p "$VWS/.pic"
+printf '{"command":"echo ran >> %s; test -f pass"}\n' "$T/vledger" > "$VWS/.pic/verify.json"
+ran() { [ -f "$T/vledger" ] && wc -l < "$T/vledger" | tr -d ' ' || echo 0; }
+DB="$T/verdict-untrusted.sqlite"
+vpic() { "$PIC" --db "$DB" --workspace "$VWS" "$@"; }
+vpic --model fake/priced --trial arm-a ask 'untrusted' > /dev/null 2>> "$T/stderr" || fail "ask: $(tail -2 "$T/stderr")"
+[ "$(ran)" = 0 ] || fail "the verify command ran in an untrusted workspace"
+[ "$(sqlite3 "$DB" 'SELECT count(*) FROM pic_verdict')" = 0 ] || fail "a verdict untrusted"
+vpic trust yes > /dev/null
+DB="$T/verdict.sqlite"
+task() { # ARM PASS TEXT
+    if [ "$2" = pass ]; then touch "$VWS/pass"; else rm -f "$VWS/pass"; fi
+    vpic --model fake/priced --trial "$1" ask "$3" > /dev/null 2>> "$T/stderr" || fail "ask $3: $(tail -2 "$T/stderr")"
+}
+task arm-a pass 'task one'
+task arm-a fail 'task two'
+task arm-b pass 'task one'
+rm -f "$VWS/pass"
+vpic --json --model fake/priced --trial arm-b ask 'task two' > "$T/verdict.jsonl" 2>> "$T/stderr" || fail "ask: $(tail -2 "$T/stderr")"
+[ "$(ran)" = 4 ] || fail "the verify command ran $(ran) times for 4 requests"
+grep -q '"type":"agent_end",.*"status":"answered".*"verdict":"fail"' "$T/verdict.jsonl" || fail "agent_end verdict: $(grep agent_end "$T/verdict.jsonl")"
+[ "$(sqlite3 "$DB" "SELECT group_concat(outcome || ':' || exit_code, ',') FROM (SELECT outcome, exit_code FROM pic_verdict ORDER BY submission_id)")" = 'pass:0,fail:1,pass:0,fail:1' ] ||
+    fail "verdicts: $(sqlite3 "$DB" 'SELECT * FROM pic_verdict')"
+vpic usage --by-trial --json > "$T/vusage.json" || fail "usage --by-trial"
+grep -qx '{"trial":"arm-a","submissions":2,"requests":2,"input":50,"output":24,"cacheRead":200,"cacheWrite":80,"cost":0.00087,"passed":1,"failed":1}' "$T/vusage.json" ||
+    fail "arm-a: $(cat "$T/vusage.json")"
+grep -qx '{"trial":"arm-b","submissions":2,"requests":2,"input":50,"output":24,"cacheRead":200,"cacheWrite":80,"cost":0.00087,"passed":1,"failed":1}' "$T/vusage.json" ||
+    fail "arm-b: $(cat "$T/vusage.json")"
+vpic usage --by-trial > "$T/vusage.txt" || fail "usage --by-trial (text)"
+head -1 "$T/vusage.txt" | grep -q ' cost  *passed  *failed$' || fail "text header: $(head -1 "$T/vusage.txt")"
+grep -q '^arm-a  *2  *2  *50  *24  *200  *80  *0.000870  *1  *1$' "$T/vusage.txt" || fail "text: $(cat "$T/vusage.txt")"
+for c in $(vpic sessions | awk '{print $1}'); do vpic log "$c"; done > "$T/vlog"
+[ "$(grep -c '(verify: passed)' "$T/vlog")" = 2 ] && [ "$(grep -c '(verify: failed, exit 1)' "$T/vlog")" = 2 ] || fail "log: $(cat "$T/vlog")"
+vpic check > /dev/null || fail "verdict: integrity"
+printf 'PASS: two trials over the same tasks report requests, tokens, cost, passed and failed per arm\n'
+
+if [ "$FAULTS" = yes ]; then
+    # A crash after the command ran, before its verdict commits: unknown, not run again.
+    # A crash after the verdict commits, before the request is answered: nothing lost.
+    touch "$VWS/pass"
+    for point in after-verdict-started after-verdict-run after-verdict; do
+        DB="$T/verdict-${point}.sqlite"
+        before=$(ran)
+        rc=0
+        PIC_CRASH_AT=$point:1 vpic --model fake/priced ask go > /dev/null 2>&1 || rc=$?
+        [ "$rc" = 77 ] || fail "$point: expected exit 77, got $rc"
+        vpic --model fake/priced run 2>> "$T/stderr" || fail "$point: recovery: $(tail -2 "$T/stderr")"
+        [ "$(sqlite3 "$DB" 'SELECT status FROM pic_submission')" = answered ] || fail "$point: not answered"
+        v=$(sqlite3 "$DB" "SELECT state || ' ' || coalesce(outcome, '-') FROM pic_verdict")
+        case $point in
+        after-verdict-started) [ "$v" = 'unknown -' ] && [ "$(ran)" = "$before" ] || fail "$point: $v, ran $(ran) after $before" ;;
+        after-verdict-run) [ "$v" = 'unknown -' ] && [ "$(ran)" = $((before + 1)) ] || fail "$point: $v, ran $(ran) after $before" ;;
+        *) [ "$v" = 'done pass' ] && [ "$(ran)" = $((before + 1)) ] || fail "$point: $v, ran $(ran) after $before" ;;
+        esac
+        vpic dump | grep -q "^verdict 1 entry=[0-9]* ${v%% *}" || fail "$point: dump: $(vpic dump | grep '^verdict')"
+        vpic check > /dev/null || fail "$point: integrity"
+    done
+    vpic usage --by-trial --json | grep -qx '{"trial":null,"submissions":1,"requests":1,.*"passed":1,"failed":0}' ||
+        fail "after a crash: $(vpic usage --by-trial --json)"
+    DB="$T/verdict-after-verdict-run.sqlite"
+    vpic usage --by-trial --json | grep -qx '{"trial":null,.*"passed":0,"failed":0,"unknown":1}' ||
+        fail "unknown: $(vpic usage --by-trial --json)"
+    vpic log | grep -q '(verify: unknown, interrupted; not run again)' || fail "unknown log: $(vpic log)"
+    printf 'PASS: a crash at the verdict never runs the verify command again and loses no verdict\n'
+fi
 kill "$spid" 2>/dev/null || :
 spid=
 

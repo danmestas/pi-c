@@ -50,7 +50,24 @@ typedef struct {
     size_t errlen;
     char *out; /* this pass's lines, written once its read transaction ends */
     size_t outlen, outcap;
+    /* The pic running the open request: its lease, looked at twice a second while the request is
+     * admitted and its agent_start went out. Gone for ATT_GONE_MS, the request is reported
+     * interrupted (agent_end, status "interrupted"); taken again, it is started again. */
+    long long admitted; /* the conversation's admitted request at the last pass, or 0 */
+    int shown_start;    /* the open request's agent_start went out */
+    int interrupted;    /* its interrupted agent_end went out */
+    int owner_seen;     /* its lease was seen held: only then is a free lease a death, not a run starting */
+    long long probe_ms, gone_ms;
+    /* The reply streaming now (JSON, following): the owner's .live file, read as it grows. */
+    int live_open;            /* its message_start went out */
+    unsigned long long live_ino, live_dev;
+    long long live_seq;       /* the journal's last entry when the reply began */
+    size_t live_head;         /* the file's header line */
+    char *live;               /* the text read so far: what went out, then a cut character */
+    size_t live_len, live_sent, live_cap;
 } att_state;
+
+#define ATT_GONE_MS 2000
 
 /* Output is collected and written after each pass's read transaction has
  * ended (att_flush): a reader that stops reading must not hold the
@@ -219,6 +236,206 @@ static int att_maybe_end(att_state *a) {
     return rc;
 }
 
+/* agent_start for request ID: at its first entry, for one already running at --from end, and
+ * again when a request reported interrupted is taken up. In text, a line saying it runs. */
+static int att_agent_start(att_state *a, long long id) {
+    sqlite3_stmt *q = NULL;
+    int rc = 0;
+    if (a->o->text) {
+        return att_out(a, "       (a request is running)");
+    }
+    if (sqlite3_prepare_v2(a->s->db,
+                           "SELECT json_patch('{}', json_object('type', 'agent_start', 'request', request_key, 'conversation',"
+                           " session_id, 'model', model)) FROM pic_submission WHERE id = ?",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return att_sql_fail(a);
+    }
+    sqlite3_bind_int64(q, 1, id);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        rc = att_out(a, (const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
+static void att_live_reset(att_state *a);
+
+static long long att_mono_ms(void) { return (long long)(pic_platform_get()->mono_ns() / 1000000); }
+
+/* The open request's owner: see att_state. Outside any read transaction. */
+static int att_owner(att_state *a) {
+    long long now = att_mono_ms();
+    long holder;
+    sqlite3_stmt *q = NULL;
+    int rc = 0;
+    if (!a->admitted || a->admitted != a->open || !a->shown_start) {
+        a->gone_ms = 0;
+        return 0;
+    }
+    if (now - a->probe_ms < 500) {
+        return 0;
+    }
+    a->probe_ms = now;
+    if ((holder = pic_lease_holder(a->s, a->sid)) != 0) {
+        a->gone_ms = 0;
+        a->owner_seen = 1;
+        if (a->interrupted) { /* resumed by another pic */
+            a->interrupted = a->open_ended = 0;
+            return att_agent_start(a, a->open);
+        }
+        return 0;
+    }
+    if (a->interrupted || a->open_ended || !a->owner_seen) {
+        return 0; /* admitted and not yet taken (pic submit, then a pic run starting) is not a death */
+    }
+    if (!a->gone_ms) {
+        a->gone_ms = now;
+        return 0;
+    }
+    if (now - a->gone_ms < ATT_GONE_MS) {
+        return 0;
+    }
+    a->interrupted = a->open_ended = 1;
+    att_live_reset(a); /* the next reply is a new one, though its file may reuse the inode */
+    if (a->o->text) {
+        return att_note(a, "       (interrupted: the pic running it stopped; pic run --session %s finishes it)%s", a->sid, NULL);
+    }
+    if (sqlite3_prepare_v2(a->s->db,
+                           "SELECT json_patch('{}', json_object('type', 'agent_end', 'messages', json('[]'), 'request', request_key,"
+                           " 'status', 'interrupted', 'model', model)) FROM pic_submission WHERE id = ?",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return att_sql_fail(a);
+    }
+    sqlite3_bind_int64(q, 1, a->open);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        rc = att_out(a, (const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
+/* message_update with N bytes of TEXT as Pi's text_delta. */
+static int att_delta(att_state *a, const char *text, size_t n) {
+    sqlite3_stmt *q = NULL;
+    int rc = 0;
+    if (sqlite3_prepare_v2(a->s->db,
+                           "SELECT json_object('type', 'message_update', 'assistantMessageEvent', json_object('type', 'text_delta',"
+                           " 'contentIndex', 0, 'delta', ?1))",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return att_sql_fail(a);
+    }
+    sqlite3_bind_text(q, 1, text, (int)n, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        rc = att_out(a, (const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
+static void att_live_reset(att_state *a) {
+    a->live_open = 0;
+    a->live_ino = a->live_dev = 0;
+    a->live_len = a->live_sent = 0;
+}
+
+/* The reply committed as FINAL (its text blocks joined): what streamed and did not reach this
+ * reader yet goes out as one last delta before its message_end. */
+static int att_live_finish(att_state *a, const char *final) {
+    int rc = 0;
+    if (a->live_open && final && strlen(final) > a->live_sent && strncmp(final, a->live, a->live_sent) == 0) {
+        rc = att_delta(a, final + a->live_sent, strlen(final) - a->live_sent);
+    }
+    att_live_reset(a);
+    return rc;
+}
+
+/* JSON, following: the owner's .live file (docs/dev/remote.md), read as it grows, as Pi's
+ * message_start and message_update events. Not durable; a reply may show only when committed. */
+static int att_live(att_state *a) {
+    char path[4096];
+    struct stat sb;
+    int fd, rc = 0;
+    if (a->o->text || !a->o->follow || !a->admitted || a->interrupted || a->admitted != a->open ||
+        pic_live_path(a->s, a->sid, path, sizeof path) != 0) {
+        return 0;
+    }
+    if ((fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)) < 0) {
+        return 0; /* none streams; one that ended is closed by its message_end */
+    }
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        close(fd);
+        return 0;
+    }
+    if ((unsigned long long)sb.st_ino != a->live_ino || (unsigned long long)sb.st_dev != a->live_dev ||
+        (long long)sb.st_size < (long long)(a->live_head + a->live_len)) { /* a new reply */
+        char head[64], *nl;
+        ssize_t n = pread(fd, head, sizeof head - 1, 0);
+        long long seq;
+        att_live_reset(a);
+        if (n <= 0 || !(nl = memchr(head, '\n', (size_t)n)) || (head[n] = '\0', sscanf(head, "pic-live 1 %lld", &seq) != 1)) {
+            close(fd); /* its head is not written yet */
+            return 0;
+        }
+        if (seq < a->last) { /* committed already (the entry it made is past its head), or a dead process's */
+            close(fd);
+            return 0;
+        }
+        a->live_ino = (unsigned long long)sb.st_ino;
+        a->live_dev = (unsigned long long)sb.st_dev;
+        a->live_head = (size_t)(nl - head) + 1;
+        a->live_seq = seq;
+    }
+    if ((long long)sb.st_size > (long long)(a->live_head + a->live_len)) {
+        size_t want = (size_t)((long long)sb.st_size - (long long)(a->live_head + a->live_len)), keep;
+        ssize_t got;
+        if (want > (1u << 20)) {
+            want = 1u << 20;
+        }
+        if (a->live_len + want + 1 > a->live_cap) {
+            size_t cap = a->live_cap ? a->live_cap : 8192;
+            char *grown;
+            while (cap < a->live_len + want + 1) {
+                cap *= 2;
+            }
+            if (!(grown = realloc(a->live, cap))) {
+                close(fd);
+                return -1;
+            }
+            a->live = grown;
+            a->live_cap = cap;
+        }
+        got = pread(fd, a->live + a->live_len, want, (off_t)(a->live_head + a->live_len));
+        if (got > 0) {
+            a->live_len += (size_t)got;
+            a->live[a->live_len] = '\0';
+            keep = a->live_len; /* a character cut off at the end waits for its other bytes */
+            for (size_t i = a->live_len, back = 0; i > a->live_sent && back < 4; i--, back++) {
+                unsigned char c = (unsigned char)a->live[i - 1];
+                if ((c & 0xC0) == 0xC0) {
+                    size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+                    keep = a->live_len - (i - 1) >= need ? a->live_len : i - 1;
+                    break;
+                }
+                if ((c & 0x80) == 0) {
+                    break;
+                }
+            }
+            if (keep > a->live_sent) {
+                if (!a->live_open) {
+                    a->live_open = 1;
+                    rc = att_out(a, "{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"content\":[]}}");
+                }
+                if (rc == 0) {
+                    rc = att_delta(a, a->live + a->live_sent, keep - a->live_sent);
+                }
+                a->live_sent = keep;
+            }
+        }
+    }
+    close(fd);
+    return rc;
+}
+
 
 /* A user entry's content as Pi sends it: its text, then each image pasted with it, in order (one
  * whose bytes were pruned as Pi's note). pic remote finds image K at position K + 1. */
@@ -254,7 +471,10 @@ static int att_entries(att_state *a) {
             "   json_valid(e.body) THEN e.body ELSE '[]' END) WHERE json_extract(value, '$.type') = 'text'), '') END,"
             " coalesce(f.is_error, 0), coalesce(f.entry_seq, 0),"
             " CASE WHEN e.kind = 'user' THEN json_patch(json_object('type', 'message_start', 'message', json_object('role', 'user',"
-            "   'content', " ATT_USER_CONTENT ")), json_object('origin', " PIC_ORIGIN_SQL ")) END"
+            "   'content', " ATT_USER_CONTENT ")), json_object('origin', " PIC_ORIGIN_SQL ")) END,"
+            " CASE WHEN e.kind IN ('assistant', 'answer') THEN coalesce((SELECT group_concat(json_extract(value, '$.text'), '')"
+            "   FROM json_each(CASE WHEN json_valid(e.body) THEN e.body ELSE '[]' END) WHERE json_extract(value, '$.type') = 'text'),"
+            "   '') END"
             " FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id LEFT JOIN pic_effect f ON f.id = e.effect_id"
             " AND e.kind = 'tool_result'"
             " WHERE u.session_id = ?1 AND e.seq > ?2 ORDER BY e.seq",
@@ -274,12 +494,18 @@ static int att_entries(att_state *a) {
                 break;
             }
             a->open = sub;
-            a->open_live = a->open_ended = 0;
+            a->open_live = a->open_ended = a->shown_start = a->interrupted = a->owner_seen = 0;
             a->nstarted = 0;
+            a->gone_ms = 0;
+            att_live_reset(a);
             a->last = seq; /* agent_start carries its first entry's seq */
-            if (first == seq && !a->o->text) {
-                rc = att_out(a, (const char *)sqlite3_column_text(q, 5));
+            if (first == seq) {
+                a->shown_start = 1;
+                rc = a->o->text ? 0 : att_out(a, (const char *)sqlite3_column_text(q, 5));
             }
+        } else if (a->interrupted) { /* taken up again before a look at its lease saw it */
+            a->interrupted = a->open_ended = 0;
+            rc = att_agent_start(a, sub);
         }
         a->open_live = 1;
         a->last = seq;
@@ -297,7 +523,13 @@ static int att_entries(att_state *a) {
                 }
             }
         } else if (strcmp(kind, "assistant") == 0 || strcmp(kind, "answer") == 0) {
-            rc = a->o->text ? (*text ? att_note(a, "%s pic: %s", tag, text) : 0) : att_out(a, (const char *)sqlite3_column_text(q, 7));
+            if (!a->o->text) {
+                rc = att_live_finish(a, (const char *)sqlite3_column_text(q, 12));
+            }
+            if (rc == 0) {
+                rc = a->o->text ? (*text ? att_note(a, "%s pic: %s", tag, text) : 0)
+                                : att_out(a, (const char *)sqlite3_column_text(q, 7));
+            }
             if (rc == 0) {
                 rc = att_tool_starts(a, seq, 0);
             }
@@ -331,14 +563,15 @@ static int att_sync(att_state *a) {
     if (rc == 0) {
         rc = att_maybe_end(a);
     }
-    if (rc == 0 && a->emit) {
+    if (rc == 0) {
         sqlite3_stmt *q = NULL;
-        if (sqlite3_prepare_v2(a->s->db, "SELECT EXISTS (SELECT 1 FROM pic_submission WHERE session_id = ? AND status = 'admitted')",
+        if (sqlite3_prepare_v2(a->s->db, "SELECT coalesce(max(id), 0) FROM pic_submission WHERE session_id = ? AND status = 'admitted'",
                                -1, &q, NULL) != SQLITE_OK) {
             rc = att_sql_fail(a);
         } else {
             sqlite3_bind_text(q, 1, a->sid, -1, SQLITE_STATIC);
-            a->running = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0);
+            a->admitted = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int64(q, 0) : 0;
+            a->running = a->admitted != 0;
         }
         sqlite3_finalize(q);
     }
@@ -578,8 +811,8 @@ static int att_reap(att_state *a) {
 }
 
 /* -i: one line of stdin to the inbox. "/abort" aborts; a JSON object is
- * sent as the RPC command it is; other text is a steer while a request
- * runs, a follow-up otherwise. */
+ * sent as the RPC command it is, but a prompt while nothing runs starts a
+ * request, as text does; other text is a steer while a request runs. */
 static int att_send(att_state *a, const char *text) {
     sqlite3_stmt *q = NULL;
     pic_inbox_msg m;
@@ -588,6 +821,27 @@ static int att_send(att_state *a, const char *text) {
     int rc;
     if (!*text) {
         return 0;
+    }
+    if (text[0] == '{' && !a->child) { /* Pi's prompt while nothing runs starts a request, as a line of text does */
+        char *message = NULL;
+        if (sqlite3_prepare_v2(a->s->db,
+                               "SELECT json_extract(?1, '$.message') WHERE json_valid(?1) AND json_extract(?1, '$.type') = 'prompt'"
+                               " AND json_type(?1, '$.message') = 'text' AND coalesce(json_array_length(?1, '$.images'), 0) = 0"
+                               " AND NOT EXISTS (SELECT 1 FROM pic_submission WHERE session_id = ?2 AND status = 'admitted')",
+                               -1, &q, NULL) != SQLITE_OK) {
+            return att_sql_fail(a);
+        }
+        sqlite3_bind_text(q, 1, text, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, a->sid, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            message = strdup((const char *)sqlite3_column_text(q, 0));
+        }
+        sqlite3_finalize(q);
+        if (message) {
+            int started = *message ? att_spawn(a, message) : 0;
+            free(message);
+            return started;
+        }
     }
     if (strcmp(text, "/abort") != 0 && text[0] != '{' && !a->child) {
         long long running = 0;
@@ -724,6 +978,35 @@ static long long att_data_version(att_state *a) {
     return v;
 }
 
+/* --from end in a running request: tool_execution_start for its calls running now (out of
+ * intent, no result yet), so their ends that follow have their starts. */
+static int att_running_calls(att_state *a) {
+    sqlite3_stmt *q = NULL;
+    int rc = 0;
+    if (sqlite3_prepare_v2(a->s->db,
+                           "SELECT f.id, json_object('type', 'tool_execution_start', 'toolCallId', f.call_id, 'toolName', f.tool,"
+                           " 'args', json(CASE WHEN json_valid(f.input) THEN f.input ELSE '{}' END)), f.tool,"
+                           " substr(replace(coalesce(json_extract(CASE WHEN json_valid(f.input) THEN f.input END, '$.command'),"
+                           " json_extract(CASE WHEN json_valid(f.input) THEN f.input END, '$.path'), ''), char(10), ' '), 1, 100)"
+                           " FROM pic_effect f JOIN pic_entry e ON e.seq = f.entry_seq"
+                           " WHERE e.submission_id = ?1 AND f.state != 'intent'"
+                           " AND NOT EXISTS (SELECT 1 FROM pic_entry r WHERE r.effect_id = f.id) ORDER BY f.entry_seq, f.ordinal",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return att_sql_fail(a);
+    }
+    sqlite3_bind_int64(q, 1, a->open);
+    while (rc == 0 && sqlite3_step(q) == SQLITE_ROW) {
+        rc = att_mark_started(a, sqlite3_column_int64(q, 0));
+        if (rc == 0) {
+            rc = a->o->text ? att_note(a, "       -> %s %s", (const char *)sqlite3_column_text(q, 2),
+                                       (const char *)sqlite3_column_text(q, 3))
+                            : att_out(a, (const char *)sqlite3_column_text(q, 1));
+        }
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
 /* Where to start: the latest request's first entry, unless --from says. A
  * request running at the start counts as shown, so its end is shown. */
 static int att_start(att_state *a) {
@@ -762,6 +1045,12 @@ static int att_start(att_state *a) {
             a->open_live = sqlite3_column_int(q, 1);
         }
         sqlite3_finalize(q);
+        /* --from end in the middle of a request another pic runs: it is shown as running, so a
+         * client that came in now knows to steer it rather than start one. */
+        if (a->o->from == -2 && a->open_live && pic_lease_holder(a->s, a->sid) != 0) {
+            a->shown_start = a->owner_seen = 1;
+            return att_agent_start(a, a->open) == 0 ? att_running_calls(a) : -1;
+        }
     }
     return 0;
 }
@@ -818,6 +1107,12 @@ int pic_attach_main(const pic_attach_options *o) {
                 rc = att_settled(&a);
             }
         }
+        if (rc == 0 && o->follow) {
+            rc = att_owner(&a);
+        }
+        if (rc == 0 && o->follow) {
+            rc = att_live(&a);
+        }
         if (rc == 0) {
             rc = att_flush(&a);
         }
@@ -849,6 +1144,7 @@ int pic_attach_main(const pic_attach_options *o) {
     free(a.started);
     free(a.in);
     free(a.out);
+    free(a.live);
     pic_close(a.s);
     return rc == 0 ? 0 : 1;
 }
@@ -893,6 +1189,7 @@ void pic_follow_free(pic_follow *f) {
     if (f) {
         free(f->a.started);
         free(f->a.out);
+        free(f->a.live);
         free(f);
     }
 }

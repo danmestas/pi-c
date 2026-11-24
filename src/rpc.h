@@ -92,6 +92,14 @@ char *pic_rpc_messages(sqlite3 *db, const char *entries_json);
  * id), as malloc'd JSON; NULL when NAME does not resolve. */
 char *pic_rpc_model_json(const char *name, const char *display);
 
+/* get_session_stats' data for the conversation SESSION of S, its context use measured against MODEL's
+ * window with S's policy (no policy: 0 tokens), malloc'd; NULL with s->err. */
+char *pic_rpc_session_stats(pic_store *s, const char *session, const char *model);
+
+/* get_available_thinking_levels' list for MODEL (every level when it does not resolve), as a JSON array
+ * in OUT. The number of levels. */
+int pic_rpc_levels(const char *model, char *out, size_t cap);
+
 /* Core's own commands for a client (rpc_core.c): settings, trust, the model
  * scope, bug reports, paired phones, hooks and process records. */
 extern const pic_rpc_command pic_get_setting_rpc, pic_set_setting_rpc, pic_get_trust_rpc, pic_set_trust_rpc,

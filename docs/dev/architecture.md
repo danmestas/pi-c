@@ -80,6 +80,11 @@ only the neutral form. [Provider adapters](providers.md) has the interface and h
 - Trial labels: `pic_submission.trial`.
 - The Pi lines hooks read: `picu_pi_session_line` in `~/.pic/pic.sqlite`.
 - Process records (`pic ps`): `picu_proc` in `~/.pic/pic.sqlite`.
+- Saved model endpoints (endpoints.c): `picu_endpoint(name, url, models, added_ms, fetched_ms,
+  error)` in `~/.pic/pic.sqlite`; `models` is the JSON array `[{id, owned_by}]` of the last fetch
+  that worked, `error` the last failure's reason. The key is `picu_credential`'s row named for
+  the endpoint. models.c resolves `NAME/MODEL` to the URL (`openai-completions`) only when no
+  built-in or models-file provider has the name.
 - Skill use, for ranking the skill list under its budget: `picu_skill_use(name, path, uses,
   last_ms)` in `~/.pic/pic.sqlite`, keyed by the skill's name and the path it was discovered at.
   skills.c adds a row on `/skill:NAME` and, through the tools' read observer

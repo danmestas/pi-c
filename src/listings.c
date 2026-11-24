@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "catalog.h"
+#include "endpoints.h"
 #include "ignore.h"
 #include "listings.h"
 #include "models.h"
@@ -60,7 +61,7 @@ typedef struct {
 static int ls_collect(void *ctx, const char *provider, const char *json) {
     ls_models *l = ctx;
     char *id = ls_sql(l->db, "SELECT json_extract(?1, '$.id')", json, NULL, NULL, NULL);
-    char *display = ls_sql(l->db, "SELECT json_extract(?1, '$.name')", json, NULL, NULL, NULL), name[320], *obj;
+    char *display = ls_sql(l->db, "SELECT json_extract(?1, '$.name')", json, NULL, NULL, NULL), name[320], *obj, *endpoint;
     if (strcmp(provider, l->provider) != 0) {
         (void)snprintf(l->provider, sizeof l->provider, "%s", provider);
         l->available = pic_model_available(provider);
@@ -84,6 +85,14 @@ static int ls_collect(void *ctx, const char *provider, const char *json) {
         }
     }
     obj = pic_rpc_model_json(name, display);
+    if (obj && (endpoint = ls_sql(l->db, "SELECT json_extract(?1, '$.endpoint')", json, NULL, NULL, NULL))) {
+        char *marked = ls_sql(l->db, "SELECT json_set(?1, '$.endpoint', ?2)", obj, endpoint, NULL, NULL); /* from NAME */
+        free(endpoint);
+        if (marked) {
+            free(obj);
+            obj = marked;
+        }
+    }
     if (obj) {
         char **nv = realloc(l->names, (l->n + 1) * sizeof *nv), **ov;
         if (nv) {
@@ -103,7 +112,8 @@ static int ls_collect(void *ctx, const char *provider, const char *json) {
     return 0;
 }
 
-/* Pi's available models: the catalog's and the models file's whose provider has a key. */
+/* Pi's available models: the catalog's and the models file's whose provider has a key, then the
+ * saved endpoints' (marked with "endpoint"). */
 static int ls_models_answer(pic_rpc_call *c) {
     ls_models l;
     sqlite3_str *t;
@@ -115,6 +125,8 @@ static int ls_models_answer(pic_rpc_call *c) {
     (void)pic_catalog_each(ls_collect, &l);
     l.provider[0] = '\0';
     (void)pic_models_each_user(ls_collect, &l);
+    l.provider[0] = '\0';
+    (void)pic_endpoint_models_each(ls_collect, &l);
     t = sqlite3_str_new(NULL);
     sqlite3_str_appendall(t, "{\"models\":[");
     for (size_t i = 0; i < l.n; i++) {

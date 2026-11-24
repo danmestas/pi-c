@@ -20,6 +20,9 @@ src/compact.h	bundled	context-policy	pi	compaction interface; the composition ro
 src/context.c	bundled	prompt-assembly	taste	system prompt wording and the instruction-file convention
 src/cred.c	core	-	os	sealed credential storage and unlocking
 src/cred.h	core	-	os	credential store interface
+src/endpoints.c	bundled	model	vendor	saved model endpoints: their rows and the checks on a name and a URL; models.c resolves NAME/MODEL through them
+src/endpoints.h	bundled	model	vendor	saved endpoints interface
+src/endpoints_fetch.c	bundled	rpc-command	vendor	fetches an endpoint's OpenAI-shaped model list when asked, and the endpoint RPC commands
 src/events.c	core	-	pi	the JSON event protocol
 src/events.h	core	-	pi	event protocol interface
 src/export_html.c	bundled	-	taste	HTML view of a conversation; a converter over a read view
@@ -68,6 +71,8 @@ src/openai_chat.c	bundled	provider	vendor	OpenAI-compatible chat request shape a
 src/openai_chat.h	bundled	provider	vendor	chat adapter interface
 src/openai_responses.c	bundled	provider	vendor	OpenAI responses request shape and stream decoding
 src/openai_responses.h	bundled	provider	vendor	responses adapter interface
+src/peer.c	bundled	-	taste	the send_message tool, the frame a peer's message arrives in, and the wake component (grapevine stage 4)
+src/peer.h	bundled	-	taste	peer interface: the send_message tool, pic sessions --all
 src/pic.h	core	-	durability	the shared header: store, entries, generations
 src/platform.c	core	-	os	the OS seam
 src/platform.h	core	-	os	OS seam interface
@@ -144,6 +149,8 @@ src/tui/width.c	client	-	os	character widths
 src/tui/width.h	client	-	os	width interface
 src/userdb.c	core	-	durability	the user database
 src/userdb.h	core	-	durability	user database interface
+src/verify.c	bundled	-	taste	the workspace's verify command: reads .pic/verify.json in a trusted workspace; core runs it and records the verdict
+src/verify.h	bundled	-	taste	verify command interface
 src/webpush.c	bundled	-	vendor	Web Push to a phone: the VAPID token and the request on noise.c's cryptography, and its outcome (pic remote)
 src/webpush.h	bundled	-	vendor	Web Push interface
 src/xfer.c	core	-	os	transfer of the store between machines

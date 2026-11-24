@@ -214,6 +214,26 @@ static const char schema_sql[] =
     "  created_ms INTEGER NOT NULL,"
     "  state TEXT NOT NULL DEFAULT 'done' CHECK(state IN ('started','done','interrupted','pending')));";
 
+/* Verdicts (loop.c). */
+static const char verdict_sql[] =
+    /* A request's verdict (docs/design/verdict.md): the workspace's verify
+     * command, run once as the request is about to end answered, after its
+     * Stop hooks let the reply stand (entry_seq). Journaled as started
+     * before the command runs and done with its outcome, pass by exit 0 and
+     * fail otherwise; a crash between the two leaves it unknown, and it is
+     * never run again. output: the first bytes of its stdout, then stderr. */
+    "CREATE TABLE IF NOT EXISTS pic_verdict("
+    "  submission_id INTEGER PRIMARY KEY,"
+    "  entry_seq INTEGER NOT NULL,"
+    "  command TEXT NOT NULL,"
+    "  state TEXT NOT NULL CHECK(state IN ('started','done','unknown')),"
+    "  outcome TEXT CHECK(outcome IN ('pass','fail')),"
+    "  exit_code INTEGER,"
+    "  duration_ms INTEGER,"
+    "  error TEXT,"
+    "  output TEXT,"
+    "  created_ms INTEGER NOT NULL);";
+
 /* The inbox (inbox.c). */
 static const char inbox_sql[] =
     /* A message for a conversation from another process (inbox.c,
@@ -723,6 +743,8 @@ static int recover_abandoned(pic_store *s) {
                            " WHERE g.state = 'started'"
                            " UNION SELECT coalesce(session_id, '') FROM pic_hook_run WHERE state = 'started'"
                            " UNION SELECT session_id FROM pic_restore WHERE state = 'started'"
+                           " UNION SELECT u.session_id FROM pic_verdict v JOIN pic_submission u ON u.id = v.submission_id"
+                           " WHERE v.state = 'started'"
                            /* an inbox abort delivered, its cancel not journaled (loop.c) */
                            " UNION SELECT u.session_id FROM pic_submission u JOIN pic_inbox i ON i.target = u.id"
                            " AND i.state = 'delivered' WHERE u.status = 'admitted'",
@@ -1083,6 +1105,9 @@ static int migrate_from_17(pic_store *s) {
     return pic_exec(s, "UPDATE pic_meta SET value='18' WHERE key='schema_version'");
 }
 
+/* Version 18 kept no verdicts; the schema above has just created their table, empty. */
+static int migrate_from_18(pic_store *s) { return pic_exec(s, "UPDATE pic_meta SET value='19' WHERE key='schema_version'"); }
+
 /* Steps an older journal up to the current version, one version at a time. */
 static int st_migrate(pic_store *s) {
     for (;;) {
@@ -1126,6 +1151,8 @@ static int st_migrate(pic_store *s) {
             rc = migrate_from_16(s);
         } else if (strcmp(version, "17") == 0) {
             rc = migrate_from_17(s);
+        } else if (strcmp(version, "18") == 0) {
+            rc = migrate_from_18(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }
@@ -1244,8 +1271,11 @@ int pic_open(pic_store *s, const char *db_path) {
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 ||
+    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, verdict_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 ||
         pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('schema_version','" PIC_SCHEMA_VERSION "')") != 0 ||
+        /* the journal's identity, for a peer's sender and keys (docs/design/grapevine.md): random,
+         * so a copied file is told apart only by where it is, and never changed */
+        pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('journal_id', lower(hex(randomblob(8))))") != 0 ||
         schema_version_ok(s) != 0 || pic_commit(s) != 0) {
         pic_rollback(s);
         return -1;
@@ -1563,6 +1593,14 @@ static const struct {
     {"hook run naming a missing hook entry",
      "SELECT count(*) FROM pic_hook_run r WHERE r.entry_seq IS NOT NULL AND NOT EXISTS"
      " (SELECT 1 FROM pic_entry e WHERE e.seq=r.entry_seq AND e.kind='hook')"},
+    {"verdict of a missing request, or on an entry not its reply",
+     "SELECT count(*) FROM pic_verdict v WHERE NOT EXISTS (SELECT 1 FROM pic_entry e WHERE e.seq=v.entry_seq"
+     " AND e.submission_id=v.submission_id AND e.kind IN ('assistant','answer'))"},
+    {"verdict whose outcome disagrees with its state",
+     "SELECT count(*) FROM pic_verdict WHERE (state='done') != (outcome IS NOT NULL)"},
+    {"verdict started under a finished request",
+     "SELECT count(*) FROM pic_verdict v JOIN pic_submission u ON u.id=v.submission_id WHERE v.state='started'"
+     " AND u.status != 'admitted'"},
     {"entry after answer",
      "SELECT count(*) FROM pic_entry a JOIN pic_entry b ON a.submission_id=b.submission_id WHERE a.kind='answer' AND b.seq > a.seq"
      " AND b.from_seq IS NULL"},

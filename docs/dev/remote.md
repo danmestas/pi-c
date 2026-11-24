@@ -35,11 +35,14 @@ a pipe; it never touches SQLite. The loop owns the database, the sessions and th
 A session is confirmed by the first message that verifies. Nothing is persisted but rows: no
 cursor, no session. A restart reconnects and each phone resyncs from its own cursor.
 
-`pic remote` takes no lease and writes no journal rows except inbox rows and keyed admissions.
-One per user: `~/.pic/remote.lock`. It writes `~/.pic/remote.status` (JSON: pid, state, relay,
-devices, attempts, the next try, the last error, `exe`, `exeStamp` and `startedMs`; replaced by a
-rename) when the stream's state changes and every 5 s; `pic remote status` trusts it only while the
-lock is held, and `pic remote stop` sends SIGTERM to its pid.
+`pic remote` takes no lease and writes no journal rows except inbox rows, keyed admissions and a
+conversation's name (`set_session_name`). One per user: `~/.pic/remote.lock`. It writes
+`~/.pic/remote.status` (JSON: pid, state, relay, devices, attempts, the next try, the last error,
+`exe`, `exeStamp`, `startedMs`, and `phones`, each phone in a session now with the `W/C` it follows
+or null and whether its page is showing; replaced by a rename) when the stream's state or the phones
+change and every 5 s; the interface's footer reads `phones` through `pic remote status --json`;
+`pic remote status` trusts it only while the lock is held, and `pic remote stop` sends SIGTERM to
+its pid.
 
 ## A newer pic installed
 
@@ -136,7 +139,11 @@ interface shows as `from NAME:` using `pic remote devices --json`.
 | `steer`, `follow_up`, `abort` | an inbox row, key `rc:DEVICE:KEY`, sender `remote:DEVICE` |
 | `prompt`, conversation idle | keyed admission (`pic submit KEY`), then `pic run` in a `setsid` child holding the handed-down key (`PIC_KEY_FD`), so the request outlives `pic remote`; images reach the submit as `--images -` on stdin, a temporary file unlinked before the fork |
 | `prompt`, request running | the inbox, as a steer would |
-| `get_state`, `get_messages` | answered from the journal; no row |
+| `get_state`, `get_messages`, `get_session_stats`, `get_available_thinking_levels` | answered from the journal (the stats' context estimate by the policy the root hands over); no row |
+| `get_available_models` | the root's registry through `pic_remote_options.ask`, journal-free; no row |
+| `set_model`, `set_thinking_level` | no row: a choice per conversation in memory (`rmt_choice`, 32 at most), passed as `--model` and `--thinking` to the next `pic submit` and `pic run` there and dropped when that starts; `pic submit` with `--model` records both on the submission, as ask does |
+| `set_session_name` | `pic_session_name`, as RPC mode |
+| `compact` | `pic compact --now ID` in a `setsid` child holding the key, refused while a request runs; its answer is kept with the key (`CMD_DONE`) so a retry gets it again |
 
 Images are checked in `pic remote` first (`pic_image_prepare`), so a bad one is `bad_command`
 before anything is spawned. Events carry a person's images as references (`rmt_image_refs`; attach
@@ -144,6 +151,13 @@ puts image K at content position K + 1) and `image` answers from `pic_attachment
 
 Retrying a key returns the first answer. A kill before the commit means the phone retries; a kill
 after it means the retry is recognised: delivered once either way.
+
+## Scrolling back
+
+Every mark of a follow carries `earlier`: computed once at the `sync` (`rmt_earlier`), the seq
+before the first entry of the oldest of the `RMT_EARLIER` (5) requests that have an entry at or
+before where the follow starts. A sync from it shows them; the page keeps showing its old entries
+until that sync's first mark (`Replica.rewind`).
 
 ## The pairing channel
 
