@@ -121,6 +121,14 @@ void tui_render_search_step(tui_render *r, int dir);
  * none) in *index. */
 size_t tui_render_search_hits(const tui_render *r, long *index);
 
+/* ---- a box over the transcript (fullscreen) ----------------------------------
+ * lines[0..n), each WIDTH columns wide, drawn by the next draws centred over
+ * the viewport, above the search box, with the cursor at line crow, column
+ * ccol of them (crow < 0: hidden); the dock's cursor is hidden while a box
+ * shows. A row of the viewport whose visible cells are unchanged is not
+ * written. n 0 takes the box away. Regular mode draws no box. 0 or -1. */
+int tui_render_box(tui_render *r, const char *const *lines, size_t n, size_t width, int crow, int ccol);
+
 /* Milliseconds until a redraw is due by itself (the auto scrollbar hiding
  * again), or -1. */
 long tui_render_wake(const tui_render *r);

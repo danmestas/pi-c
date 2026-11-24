@@ -1071,6 +1071,35 @@ static void ep_lines(app *a, tui_lines *tail);
 #define STG_LINE_COLS 40
 #define STG_LINE_ROWS 8
 #define STG_DOCK_LIST 10
+/* It floats in fullscreen with this much room for the transcript, at most STG_BOX_COLS wide, a margin
+ * of STG_BOX_MARGIN on each side, and a row above and below. */
+#define STG_FLOAT_COLS 64
+#define STG_FLOAT_ROWS 14
+#define STG_BOX_COLS 72
+#define STG_BOX_MARGIN 4
+
+/* The panel as a box over the transcript, when it is open, the screen is fullscreen and the transcript has
+ * room for one above a dock of DOCK rows: 1. Otherwise there is no box: 0. */
+static int stg_float(app *a, int dock) {
+    int area = a->rows - dock;
+    if (a->sp.on && tui_render_is_fullscreen(a->r) && a->cols >= STG_FLOAT_COLS && area >= STG_FLOAT_ROWS) {
+        size_t w = (size_t)a->cols - 2 * STG_BOX_MARGIN, len = tui_panel_list_len(&a->sp.p, &a->sp.l), h = (size_t)area - 2;
+        tui_lines box = {NULL, 0, 0};
+        int r = -1, c = 0;
+        if (w > STG_BOX_COLS) {
+            w = STG_BOX_COLS;
+        }
+        if (h > len + TUI_PANEL_CHROME) {
+            h = len + TUI_PANEL_CHROME;
+        }
+        (void)tui_panel_lines(&a->sp.p, &a->sp.l, TUI_PANEL_BOX, w, h - TUI_PANEL_CHROME, &box, &r, &c);
+        (void)tui_render_box(a->r, (const char *const *)box.lines, box.n, w, r, c);
+        tui_lines_clear(&box);
+        return 1;
+    }
+    (void)tui_render_box(a->r, NULL, 0, 0, -1, 0);
+    return 0;
+}
 
 /* The panel docked above the footer (regular mode, a small window), or its one line in a tiny one; the
  * cursor at line *crow (of tail), column *ccol. */
@@ -1098,10 +1127,8 @@ static void draw(app *a) {
     char line[1024], mdl[1024];
     const char *home = getenv("HOME");
     const char *ws = a->o->workspace;
-    /* Below the reply: status, queue, editor and its menu (or a picker, or the settings panel), footer. */
-    if (a->sp.on) {
-        stg_lines(a, &tail, &crow, &ccol);
-    } else if (a->lg) {
+    /* Below the reply: status, queue, editor and its menu (or a picker), footer. */
+    if (a->lg) {
         login_lines(a, &tail);
     } else if (a->ep) {
         ep_lines(a, &tail);
@@ -1219,6 +1246,18 @@ static void draw(app *a) {
         f.alert = a->key_alert;
         tui_footer_stats(&f, a->cols > 0 ? (size_t)a->cols : 1, mdl, sizeof mdl);
         (void)tui_lines_add(&tail, mdl, strlen(mdl));
+    }
+    /* The settings panel: a box over the transcript where there is room, everything above it as it
+     * was; otherwise it takes the place of what is above the footer. */
+    if (!stg_float(a, (int)tail.n) && a->sp.on) {
+        tui_lines dock = tail;
+        tail = (tui_lines){NULL, 0, 0};
+        crow = -1;
+        stg_lines(a, &tail, &crow, &ccol);
+        for (size_t i = dock.n >= 2 ? dock.n - 2 : 0; i < dock.n; i++) {
+            (void)tui_lines_add(&tail, dock.lines[i], strlen(dock.lines[i]));
+        }
+        tui_lines_clear(&dock);
     }
     /* Above: the reply being written. When it no longer fits, its finished
      * lines (ending in a newline) go to the scrollback for good. */
@@ -8435,6 +8474,7 @@ static void stg_apply(app *a, const tui_setting *was, const tui_setting *now) {
     } else if (strcmp(id, "theme") == 0) {
         if (!a->theme_cli[0]) {
             theme_use(a, v);
+            redraw_transcript(a); /* what is on screen takes the new colours too */
         }
     } else if (strcmp(id, "mouse") == 0) {
         (void)mouse_apply(a);

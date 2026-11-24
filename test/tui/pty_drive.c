@@ -111,6 +111,30 @@ static int pump(int ms) {
     return 1;
 }
 
+/* Writes S[0..n) to the program, reading what it writes meanwhile: a long send
+ * fills the terminal's input while the program, busy drawing, fills its output,
+ * and neither may wait on the other (a terminal always reads). 0 or -1. */
+static int send_all(const char *s, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        struct pollfd p = {master, POLLIN | POLLOUT, 0};
+        if (poll(&p, 1, 1000) < 0 && errno != EINTR) {
+            return -1;
+        }
+        if (p.revents & POLLIN) {
+            (void)pump(0);
+        }
+        if (p.revents & POLLOUT) {
+            ssize_t w = write(master, s + off, n - off < 256 ? n - off : 256);
+            if (w < 0 && errno != EAGAIN && errno != EINTR) {
+                return -1;
+            }
+            off += w > 0 ? (size_t)w : 0;
+        }
+    }
+    return 0;
+}
+
 static size_t unescape(const char *s, char *out) {
     size_t n = 0;
     for (; *s; s++) {
@@ -208,12 +232,13 @@ int main(int argc, char **argv) {
         execvp(argv[4], argv + 4);
         _exit(127);
     }
+    (void)fcntl(master, F_SETFL, fcntl(master, F_GETFL) | O_NONBLOCK); /* send_all never blocks on a full input */
     (void)alarm(120); /* the whole run, however it goes */
     while (fgets(line, sizeof line, stdin)) {
         line[strcspn(line, "\n")] = '\0';
         if (strncmp(line, "send ", 5) == 0) {
             size_t n = unescape(line + 5, out);
-            if (write(master, out, n) != (ssize_t)n) {
+            if (send_all(out, n) != 0) {
                 fprintf(stderr, "pty_drive: write failed\n");
                 return 1;
             }

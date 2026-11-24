@@ -2617,7 +2617,9 @@ static void test_keys_fullscreen(void)
 
 /* ---- render: fullscreen --------------------------------------------- */
 
-#define ROW(n, s) "\x1b[" #n ";1H\x1b[2K" s "\x1b[0m"
+/* a row written over what is there, then cleared to its end; ROWF: one as wide as the screen, not cleared */
+#define ROW(n, s) "\x1b[" #n ";1H" s "\x1b[0m\x1b[K"
+#define ROWF(n, s) "\x1b[" #n ";1H" s "\x1b[0m"
 
 static char fs_got[65536];
 
@@ -2735,8 +2737,8 @@ static void test_render_fullscreen(void)
     tui_render_draw_split(r, dock, 2, 0, -1, 0, 6);
     got = fs_read();
     fs_has("resize clears", got, "\x1b[2J");
-    fs_has("resize wraps 1", got, ROW(3, "hello"));
-    fs_has("resize wraps 2", got, ROW(4, "world"));
+    fs_has("resize wraps 1", got, ROWF(3, "hello"));
+    fs_has("resize wraps 2", got, ROWF(4, "world"));
 
     /* pause and resume keep the transcript, print nothing */
     check_int("pause", tui_render_pause(r), 0);
@@ -2746,7 +2748,7 @@ static void test_render_fullscreen(void)
     check_int("resume", tui_render_resume(r), 0);
     fs_has("resume enters", fs_read(), "\x1b[?1049h");
     tui_render_draw_split(r, dock, 2, 0, -1, 0, 6);
-    fs_has("resume redraws", fs_read(), ROW(3, "hello"));
+    fs_has("resume redraws", fs_read(), ROWF(3, "hello"));
 
     /* finish: leave, then the transcript and the dock on the normal screen */
     tui_render_size(r, 40, 6);
@@ -2898,9 +2900,11 @@ static void test_render_fullwidth(void)
     (void)fs_read();
     tui_render_draw_split(r, dock, 1, 0, -1, 0, 3);
     got = fs_read();
-    fs_has("full-width row", got, ROW(1, "abcd"));
-    fs_has("full-width dock row", got, ROW(3, "wxyz"));
-    fs_lacks("no erase after a row", got, "\x1b[K");
+    fs_has("full-width row", got, ROWF(1, "abcd"));
+    fs_has("full-width dock row", got, ROWF(3, "wxyz"));
+    fs_lacks("no erase after a full-width row", got, "abcd\x1b[0m\x1b[K");
+    fs_lacks("no erase after a full-width dock row", got, "wxyz\x1b[0m\x1b[K");
+    fs_lacks("no row cleared before it is written", got, "\x1b[2K");
     (void)tui_render_finish(r);
     tui_render_free(r);
     tui_term_restore();
@@ -2944,6 +2948,49 @@ static void plain_has(const char *what, const char *got, const char *want, int y
 {
     if ((strstr(got, want) != NULL) != yes)
         fail(what, "%s \"%s\" in:\n%s", yes ? "no" : "unexpected", want, got);
+}
+
+/* The settings panel's box: centred over the viewport, above it; the cursor in it; an unchanged frame
+ * writes no row; gone, the rows under it come back. */
+static void test_render_box(void)
+{
+    const char *hist[] = {"h1", "h2", "h3", "h4", "h5", "h6"}, *dock[] = {"ed", "ft"};
+    const char *box[] = {"+--------+", "|  box   |", "+--------+"};
+    const char *got;
+    if (pipe(rfd) != 0)
+        fail("render box", "pipe");
+    fcntl(rfd[0], F_SETFL, fcntl(rfd[0], F_GETFL) | O_NONBLOCK);
+    tui_render *r = tui_render_new(rfd[1]);
+    tui_render_commit(r, hist, 6);
+    tui_render_options(r, TUI_BAR_HIDDEN, 0);
+    (void)tui_render_fullscreen(r, 1, 20, 8);
+    (void)tui_render_draw_split(r, dock, 2, 0, 0, 2, 8);
+    (void)fs_read();
+    check_int("box", tui_render_box(r, box, 3, 10, 1, 3), 0);
+    (void)tui_render_draw_split(r, dock, 2, 0, 0, 2, 8);
+    got = fs_read();
+    /* six viewport rows: the box on rows 2 to 4, from column 6 */
+    fs_has("box top", got, ROW(2, "h2   \x1b[0m+--------+\x1b[0m"));
+    fs_has("box middle", got, ROW(3, "h3   \x1b[0m|  box   |\x1b[0m"));
+    fs_has("box bottom", got, ROW(4, "h4   \x1b[0m+--------+\x1b[0m"));
+    fs_lacks("rows beside the box unchanged", got, "\x1b[1;1H");
+    fs_lacks("the dock unchanged", got, "\x1b[7;1H");
+    fs_has("the cursor in the box", got, "\x1b[3;9H" SHOW);
+    fs_lacks("no full clear", got, "\x1b[2J");
+    (void)tui_render_draw_split(r, dock, 2, 0, 0, 2, 8);
+    got = fs_read();
+    fs_lacks("an unchanged frame writes no row", got, ";1H");
+    check_int("no box", tui_render_box(r, NULL, 0, 0, -1, 0), 0);
+    (void)tui_render_draw_split(r, dock, 2, 0, 0, 2, 8);
+    got = fs_read();
+    fs_has("row 3 back", got, ROW(3, "h3"));
+    fs_has("the editor's cursor back", got, "\x1b[7;3H" SHOW);
+    (void)tui_render_finish(r);
+    tui_render_free(r);
+    tui_term_restore();
+    close(rfd[0]);
+    close(rfd[1]);
+    pass("render: a box over the viewport, centred, with its cursor; unchanged rows are not written");
 }
 
 static void test_transcript(void)
@@ -4485,6 +4532,7 @@ int main(void)
     test_render_fullscreen();
     test_mouse_modes();
     test_render_fullwidth();
+    test_render_box();
     test_transcript();
     test_render_replace();
     test_search();

@@ -1,30 +1,42 @@
 #!/bin/sh
-# The settings panel (docs/manual/settings.md) on a pseudo-terminal against a
-# fake server: it opens at any time, a running reply or tool included, without
-# interrupting it; it takes every key while open and gives back exactly what
-# was under it; its fields cannot save a bad value; a change made elsewhere
-# shows within a second. MODE (regular, the default, or fullscreen) is the
-# first argument; --no-faults, which the release run passes, is accepted.
+# The settings panel (docs/manual/settings-panel.md) on a pseudo-terminal
+# against a fake server: it opens at any time, a running reply or tool
+# included, without interrupting it; it takes every key while open and gives
+# back exactly what was under it; its fields cannot save a bad value; a change
+# made elsewhere shows within a second. Cases A to H run in regular mode (the
+# panel above the footer) and in fullscreen (a box over the transcript); I to K
+# are fullscreen's: resizing, how frames are written, the scroll position, the
+# search box and when changes apply. The release run's --no-faults is accepted.
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
 SERVER=${SERVER:?set SERVER to the fake_server binary}
 DRIVE=${DRIVE:?set DRIVE to the pty_drive binary}
-MODE=regular
-for arg in "$@"; do
-    case $arg in regular | fullscreen) MODE=$arg ;; esac
-done
 S=$(cd "$(dirname "$0")/../pic/streams" && pwd)
 V=$(cd "$(dirname "$0")/streams" && pwd)
-T=$(mktemp -d "${TMPDIR:-/tmp}/pic-settings.XXXXXX")
+HERE=$(cd "$(dirname "$0")" && pwd)
+T0=$(mktemp -d "${TMPDIR:-/tmp}/pic-settings.XXXXXX")
+T=$T0
+MODE=regular
 spids=
 rpids=
-cleanup() { [ -n "$spids$rpids" ] && kill $spids $rpids 2>/dev/null || :; rm -rf -- "$T"; }
+cleanup() { [ -n "$spids$rpids" ] && kill $spids $rpids 2>/dev/null || :; rm -rf -- "$T0"; }
 trap cleanup EXIT HUP INT TERM
-fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
-mkdir "$T/home"
+fail() { printf 'FAIL: %s: %s\n' "$MODE" "$*" >&2; exit 1; }
 unset SSH_CONNECTION SSH_CLIENT SSH_TTY TMUX TERM_PROGRAM
 TERM=xterm-256color # a real terminal always sets it; CI runners do not
-export TERM HOME="$T/home" ANTHROPIC_API_KEY=pic-settings-test-key PIC_MODEL_CATALOG=offline PIC_NO_NATIVE_CLIPBOARD=1
+export TERM ANTHROPIC_API_KEY=pic-settings-test-key PIC_MODEL_CATALOG=offline PIC_NO_NATIVE_CLIPBOARD=1
+# mode T: a directory and a HOME of its own for each pass
+mode() {
+    MODE=$1
+    T=$T0/$1
+    mkdir -p "$T/home"
+    HOME=$T/home
+    export HOME
+}
+# Script lines for what only one mode shows: regular mode's live area holds the
+# reply while the panel is open; fullscreen's box covers it until it closes.
+open_sees() { if [ "$MODE" = regular ]; then printf 'expect %s' "$*"; else printf 'wait 1'; fi; }
+closed_sees() { if [ "$MODE" = fullscreen ]; then printf 'expect %s' "$*"; else printf 'wait 1'; fi; }
 F2='\eOQ'
 DRIVE_ENV=
 
@@ -101,14 +113,15 @@ event: message_stop
 data: {"type":"message_stop"}
 
 EOF
-} > "$T/long.sse"
+} > "$T0/long.sse"
 
+cases() {
 # ---- A. during a reply --------------------------------------------------------
 # F2 while the reply streams: the panel is on screen, the reply's last words
 # still arrive, and the server saw one whole request and no cancel. Then with
 # TERM unset and LC_ALL=C, as the forge runs.
 case_a() {
-    serve "$1" "slow:$T/long.sse:60"
+    serve "$1" "slow:$T0/long.sse:60"
     drive "$1" <<EOF
 expect pic fake/m
 send go\r
@@ -116,7 +129,7 @@ expect row 05
 send $F2
 expect type to filter
 expect Default model
-expect row 40
+$(open_sees row 40)
 expect ↓99
 send \e
 wait 150
@@ -146,9 +159,12 @@ send go\r
 expect out-alpha
 send $F2
 expect type to filter
-expect out-beta
-expect All done.
+$(open_sees out-beta)
+waitfile $T/log-b/2.req
+$(open_sees All done.)
+wait 500
 send \e
+$(closed_sees All done.)
 wait 150
 send \x04\x04
 expect pic: conversation
@@ -199,7 +215,8 @@ send $F2
 expect type to filter
 send \e
 wait 150
-expect > fak
+send e
+expect > fake
 send \e
 wait 150
 send /trust\r
@@ -210,7 +227,8 @@ send $F2
 expect type to filter
 send \e
 wait 150
-expect →   Do not trust this workspace
+send \e[A
+expect →   Trust this workspace
 send \e
 wait 150
 send \x04\x04
@@ -219,7 +237,7 @@ printf 'PASS: D. %s: a picker and a prompt under the panel come back as they wer
 
 # ---- E. /settings during a reply ------------------------------------------------------
 # It opens at once; nothing is queued, and no second request follows.
-serve e "slow:$T/long.sse:60" "sse:$S/text.sse"
+serve e "slow:$T0/long.sse:60" "sse:$S/text.sse"
 drive e <<EOF
 expect pic fake/m
 send go\r
@@ -239,7 +257,7 @@ printf 'PASS: E. %s: /settings during a reply opens at once and queues nothing\n
 # ---- F. input -----------------------------------------------------------------------
 # A 2000-character paste and a burst of keys with the panel open reach neither
 # the editor nor the request; Ctrl+C and Esc close it and the reply runs on.
-serve f "slow:$T/long.sse:60" "sse:$S/text.sse"
+serve f "slow:$T0/long.sse:60" "sse:$S/text.sse"
 big=$(awk 'BEGIN { while (n++ < 2000) printf "q" }')
 drive f <<EOF
 expect pic fake/m
@@ -347,3 +365,141 @@ EOF
 grep -aq '"success":true' "$T/h-rpc.out" || fail "H: set_setting over RPC: $(cat "$T/h-rpc.out")"
 [ "$(setting compaction.reserveTokens)" = 4096 ] || fail "H: reserveTokens is $(setting compaction.reserveTokens)"
 printf 'PASS: H. %s: changes made elsewhere show in the open panel\n' "$MODE"
+}
+
+mode regular
+cases
+mode fullscreen
+cases
+
+# ---- I. resize ----------------------------------------------------------------------
+# While open and streaming: 120x36, 80x24, 60x12, 34x7, 8x2 and back to 80x24.
+# No crash; what the frames after that leave on the screen equals a fresh 80x24
+# frame (a resize away and back draws one), in the screen model.
+serve i "slow:$T0/long.sse:60"
+drive i <<EOF
+expect pic fake/m
+send go\r
+expect row 03
+send $F2
+expect type to filter
+send \e[B\e[B
+size 120 36
+wait 300
+size 80 24
+wait 300
+size 60 12
+wait 300
+size 34 7
+wait 300
+send \e[B
+size 8 2
+wait 300
+size 80 24
+expect ↓99
+wait 500
+size 81 24
+wait 300
+size 80 24
+wait 500
+send \e
+wait 150
+send \x04\x04
+expect pic: conversation
+EOF
+whole i
+T=$T perl -e '
+    local $/; binmode STDIN; my $t = <STDIN>;
+    my $leave = rindex($t, "\e[?1049l"); $t = substr($t, 0, $leave) if $leave > 0;
+    my $close = rindex($t, "Settings"); # the last frame with the panel: Esc closes it after
+    my $cut = index($t, "\e[?2026l", $close); $t = substr($t, 0, $cut + 8) if $close > 0 && $cut > 0;
+    my @p = split /\e\[2J/, $t, -1;
+    die "too few repaints\n" if @p < 4;
+    open my $a, ">", "$ENV{T}/i-after.tx" or die; print $a $p[-3]; close $a;
+    open my $b, ">", "$ENV{T}/i-fresh.tx" or die; print $b $p[-1]; close $b;
+' < "$T/i.tx" || fail "I: the transcript"
+perl "$HERE/screen.pl" 80 24 < "$T/i-after.tx" > "$T/i-after.screen"
+perl "$HERE/screen.pl" 80 24 < "$T/i-fresh.tx" > "$T/i-fresh.screen"
+grep -q 'Settings' "$T/i-after.screen" || fail "I: no panel on the screen after the resizes"
+cmp -s "$T/i-after.screen" "$T/i-fresh.screen" ||
+    fail "I: the screen after resizing differs from a fresh one: $(diff "$T/i-after.screen" "$T/i-fresh.screen" | head -12)"
+printf 'PASS: I. resizing while open and streaming, down to 8x2 and back, leaves what a fresh frame draws\n'
+
+# ---- J. redraw ----------------------------------------------------------------------
+# Case A's fullscreen frames, the reply streaming behind the box: no clear after
+# the first frame, every frame one synchronized update, no row written whose
+# cells did not change.
+perl "$HERE/frames.pl" 80 24 < "$T/a.tx" > "$T/a.frames" || fail "J: $(cat "$T/a.frames")"
+printf 'PASS: J. %s\n' "$(cat "$T/a.frames")"
+
+# ---- K. scroll, search, when a change applies ----------------------------------------------
+# Scrolled up, open and close: the view is where it was. The search box open
+# under the panel keeps its query and takes keys again after.
+serve k1 "sse:$T0/long.sse"
+drive k1 <<EOF
+expect pic fake/m
+send go\r
+expect ↓99
+send \e[5~
+expect row 15 of the reply
+send $F2
+expect type to filter
+send \e
+wait 200
+expect row 15 of the reply
+send \x06
+send row 3
+expect 1/10
+send $F2
+expect type to filter
+send \e
+wait 200
+expect row 3
+send 9
+expect 1/1
+send \e
+wait 150
+send \x04\x04
+expect pic: conversation
+EOF
+printf 'PASS: K. the scroll position and the search box under the panel come back as they were\n'
+
+# A change to cache retention during a reply leaves that request as it was; the
+# next one has it. A theme set elsewhere applies at once, to what is on screen.
+serve k2 "slow:$T0/long.sse:60" "sse:$S/text.sse"
+light_bg='48;2;223;231;236'
+when "$T/k2.tx" "✓ none" "$PIC" settings theme light
+DRIVE_ENV="COLORTERM=truecolor"
+drive k2 <<EOF
+expect pic fake/m
+send go\r
+expect row 03
+send $F2
+expect type to filter
+send cache retention
+expect ✓ short
+send \e[D
+expect ✓ none
+wait 1200
+expect ↓99
+send \e
+wait 150
+send \e
+wait 150
+send next\r
+expect Hello
+send \x04\x04
+expect pic: conversation
+EOF
+DRIVE_ENV=
+# the box's border takes the light theme's colour before the panel closes
+perl -e 'local $/; my $t = <STDIN>; $t = substr($t, 0, rindex($t, "type to filter")); my %c;
+    $c{$1} = 1 while $t =~ /\e\[([0-9;]*)m\x{e2}\x{94}\x{8c}/g; exit(keys %c >= 2 ? 0 : 1);' < "$T/k2.tx" ||
+    fail "K: the theme set elsewhere did not apply while the panel was open"
+has_light() { grep -aqF "$(printf '\033[%sm' "$light_bg")" "$T/k2.tx"; }
+has_light || fail "K: the light theme was not used"
+grep -aq cache_control "$T/log-k2/1.req" || fail "K: the running request lost its cache retention"
+if grep -aq cache_control "$T/log-k2/2.req"; then fail "K: the next request still asked for the cache"; fi
+"$PIC" settings --unset cacheRetention
+"$PIC" settings --unset theme
+printf 'PASS: K. a running request keeps its settings and the next takes the change; a theme applies at once\n'

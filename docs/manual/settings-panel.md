@@ -42,9 +42,12 @@ reference](../reference/settings.md) has each one.
 
 ## Where it shows
 
-The panel takes the rows above the footer: a title, the filter, ten settings, the description and
-its keys. In a shorter window it shows fewer settings, and under 40 columns or 8 rows it is one
-line: the setting and its value, Up and Down to step, Left and Right to change.
+In fullscreen the panel is a box over the transcript, centred, at most 72 columns wide and as tall
+as the window allows; the reply keeps arriving around and behind it, and the editor below stays as
+it is. It needs 64 columns and 14 rows of transcript. In a smaller window, and always in regular
+mode (where the lines above belong to the terminal's history), it takes the rows above the footer
+instead: a title, the filter, up to ten settings, the description and its keys. Under 40 columns or
+8 rows it is one line: the setting and its value, Up and Down to step, Left and Right to change.
 
 ## A key for it
 
