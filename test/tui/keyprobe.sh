@@ -56,12 +56,12 @@ expect pic fake/m
 waitfile \$T/log/1.req
 wait 800
 send /key\r
-expect Keys
+expect Auth
 expect \$4.12 left
 send \e
 wait 300
 send /key\r
-expect Keys
+expect Auth
 expect \$4.12 left
 send \e
 wait 200
@@ -83,7 +83,7 @@ t0=$(date +%s)
 drive hang <<EOF
 expect pic fake/m
 send /key\r
-expect Keys
+expect Auth
 send \e
 wait 200
 send \x04\x04

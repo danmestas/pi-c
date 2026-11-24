@@ -16,7 +16,7 @@ a subscription sign-in can use that instead of a key: see [subscription sign-in]
 
 As in Pi, a stored credential owns its provider. A request uses the first of these that exists:
 
-1. the key chosen for the provider, with `--key` for one run or `pic auth use` (or `/key`) from now
+1. the key chosen for the provider, with `--key` for one run or `pic auth use` (or `/auth`) from now
    on; see [several keys](named-keys.md);
 2. the credential stored with `pic login` or `pic auth login` (an API key or a sign-in), else the
    provider's oldest key stored with `--as`;

@@ -135,3 +135,32 @@ expect model good/n (your saved default;
 send \x04\x04
 EOF2
 printf 'PASS: rememberModel false keeps a fixed default; Ctrl+S saves it\n'
+
+# A conversation taken up goes on with its own model, whatever the saved default, and says so; one
+# whose key is gone says which model it ran on, and what the next message goes to.
+pic models --default fake/m > /dev/null
+pic --model good/n --session-id conv-t -p 'kept' < /dev/null > /dev/null 2> "$T/kept.err" || fail "kept: $(cat "$T/kept.err")"
+drive own tui --session conv-t <<'EOF2'
+expect continuing conv-t
+expect model good/n (this conversation's own; /model to change)
+send \x04\x04
+EOF2
+! grep -q '(your saved default;' "$T/own.tx" || fail "own: the saved default was given as the reason: $(screen "$T/own.tx")"
+drive owncont tui -c <<'EOF2'
+expect model good/n (this conversation's own;
+send \x04\x04
+EOF2
+(
+    unset GOOD_API_KEY
+    drive gone tui --session conv-t <<'EOF2'
+expect this conversation ran on good/n, and good has no key now; it goes on with fake/m
+expect /model picks another model
+send \x04\x04
+EOF2
+)
+drive flagged --model fake/m tui --session conv-t <<'EOF2'
+expect continuing conv-t
+send \x04\x04
+EOF2
+! grep -q "this conversation's own" "$T/flagged.tx" || fail "--model: the conversation's model replaced it: $(screen "$T/flagged.tx")"
+printf 'PASS: a conversation taken up in the terminal goes on with its own model, and says so\n'
