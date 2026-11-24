@@ -96,6 +96,13 @@ typedef struct pic_platform {
      * installed (STATE, INSTALL) or was removed (REMOVE), 0 when none, or -1 with err. NULL: this
      * platform has no way to start a program at login. */
     int (*login_agent)(int op, pic_login_agent *agent, char *err, size_t errcap);
+    /* The absolute path of the program this process runs, as it was started (macOS's
+     * _NSGetExecutablePath, Linux's /proc/self/exe): 0, or -1. NULL: this platform cannot tell. */
+    int (*self_path)(char *out, size_t cap);
+    /* A word for the file now at PATH that changes when it is replaced or rewritten (its device,
+     * inode, size and modification time): 0, or -1 when there is none. A long-running pic compares
+     * it with its own at start to learn that a newer pic was installed over it. NULL: no files. */
+    int (*file_stamp)(const char *path, char *out, size_t cap);
 } pic_platform;
 
 /* This machine's: POSIX clocks, getentropy, flock, the filesystem. */
@@ -122,6 +129,8 @@ const char *pic_host_where(const char *source);
  * dropped. 0 when the opener was started; -1 when there is none or TARGET is
  * refused. Dev builds run PIC_TEST_BROWSER instead when it is set. */
 int pic_host_open(const char *target);
+/* Host only: 1 when HOME is the account's own home directory (the password database's), else 0. */
+int pic_host_own_home(void);
 /* The err pic_tty_secret gives when there is no terminal to ask on. */
 #define PIC_NO_TERMINAL "no terminal to ask on"
 /* From now on this process never asks on the terminal (RPC mode, whose client owns the terminal

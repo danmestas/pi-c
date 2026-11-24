@@ -838,6 +838,11 @@ relay outside pairing.
   path still holds that journal, opened with `pic_open_narrow`: the user's own file, this build's
   schema, no recovery, no migration. A journal the narrow open refuses is listed as unavailable
   with its reason. `sessions` lists the 50 most recently active conversations across them.
+  Amended 2026-11-23: a row whose directory or journal is gone is not listed and is deleted; one
+  whose journal is the user database is pointed at `PATH/.pic/journal.sqlite` when that exists,
+  else deleted; a file that is no journal (no `pic_meta`) is not listed. An older journal's reason
+  is "open pic in NAME once to update it", a newer one's "a newer pic wrote it; update pic on this
+  computer"; no other store error reaches a phone in place of these.
 - **Following.** One read connection per journal that has a followed conversation, and the
   `pic attach` pass per followed conversation, each pass one read transaction whose output is
   queued and sent after the transaction ends, so a slow phone never pins a WAL.
@@ -1076,6 +1081,11 @@ matches these.
 - Down `event` carries `origin`: `remote:DEVICE` or `local` (section 4).
 - Down `sessions` carries `workspaces` `[{"id","workspace"}]` and `unavailable`; up `sessions` may
   carry `{"workspace":W}`, answered once with `{"workspace":W,"sessions":[...]}` (section 4).
+- Down `sessions` (2026-11-23): each of `workspaces` and `unavailable` carries `name`, and each
+  conversation `workspaceName`: the directory's name, or `PARENT/NAME` when another workspace listed
+  has a directory of that name. A page shows it instead of the path's last part.
+- `bye` with `reason` `restart` (2026-11-23): `pic remote` is starting a newer pic in its place;
+  the phone starts a new session, as after `rekey`.
 - `ack` and `response` to a `+W` command carry the new conversation in `session` (section 4).
 - The phone orders its commands per conversation, keeps unanswered ones in an IndexedDB outbox,
   and sends typed text as `prompt` with `streamingBehavior` (section 4).

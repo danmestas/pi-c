@@ -22,7 +22,7 @@ Typed in the terminal interface's editor. `/` opens the command menu: Tab comple
 | `/export` | [FILE.html or DIR] | write this conversation as a web page (or Pi session files into DIR) |
 | `/import` | FILE | import a Pi session file as a conversation |
 | `/share` | | share this conversation as a secret gist |
-| `/remote-control` | `[pair\|devices\|qr\|off\|ssh]` | with a phone paired, turns remote control on and shows whether it is on and this conversation's link, already copied; with none, pairs one; `c` copies the link again, `q` shows its QR code, `d` the paired phones, `p` pairs a phone, `s` turns remote control off or on, any other key closes; `pair`, `devices` and `qr` open those directly, `off` turns it off, `ssh`: the ssh command and its checks instead |
+| `/remote-control` | `[pair\|devices\|qr\|off\|ssh]` | with a phone paired, turns remote control on and shows whether it is on and this conversation's link, already copied; with none, pairs one; `c` copies the link again, `q` shows its QR code, `d` the paired phones, `p` pairs a phone, `s` turns remote control off or on, `r` restarts a `pic remote` older than the pic installed, any other key closes; `pair`, `devices` and `qr` open those directly, `off` turns it off, `ssh`: the ssh command and its checks instead |
 | `/rc` | | the same as `/remote-control` |
 | `/reload` | | reload project instructions, skills, prompt templates, the model catalog, keybindings and themes |
 | `/trust` | [yes or no] | save the workspace trust decision |

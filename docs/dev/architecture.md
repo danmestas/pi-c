@@ -12,7 +12,8 @@ keys and paired phones of the relay.
 ## The operating system seams
 
 What touches the operating system sits behind two interfaces: `pic_platform` (clocks, entropy, the
-locks, input files, the SQLite VFS) and `pic_executor` (file operations and running commands).
+locks, input files, the SQLite VFS, this program's path and a file's stamp) and `pic_executor` (file
+operations and running commands).
 Host-only code stays behind them, which is what makes the targets in [where pic can
 run](../manual/platforms.md) reachable.
 

@@ -494,10 +494,38 @@ int pic_remote_phones(void) {
     return n;
 }
 
-int pic_workspace_touch(const char *workspace, const char *journal) {
+int pic_userdb_is(const char *path) {
+    char own[PATH_MAX];
+    struct stat a, b;
+    if (!path || pic_userdb_path(own, sizeof own) != 0) {
+        return 0;
+    }
+    if (stat(path, &a) == 0 && stat(own, &b) == 0) {
+        return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    }
+    return strcmp(path, own) == 0;
+}
+
+int pic_workspace_forget(const char *workspace) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;
     int rc = -1;
+    if (db && sqlite3_prepare_v2(db, "DELETE FROM picu_workspace WHERE path = ?1", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, workspace, -1, SQLITE_STATIC);
+        rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
+int pic_workspace_touch(const char *workspace, const char *journal) {
+    sqlite3 *db;
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    if (pic_userdb_is(journal)) {
+        return -1;
+    }
+    db = pic_userdb(NULL, 0);
     if (db && sqlite3_prepare_v2(db,
                                  "INSERT INTO picu_workspace(path, journal, last_used_ms) VALUES(?1, ?2, ?3)"
                                  " ON CONFLICT(path) DO UPDATE SET journal = excluded.journal, last_used_ms = excluded.last_used_ms",

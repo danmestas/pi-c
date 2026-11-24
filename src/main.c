@@ -47,9 +47,6 @@
 #include "tui/remote.h"
 #include "remote.h"
 #include "tui/tui.h"
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
 
 /* --context-window: replaces the model's window for automatic compaction (-1: keep). */
 static long context_window = -1;
@@ -578,19 +575,10 @@ static int endpoints_command(int argc, char **argv) {
 
 /* This executable's path, for the TUI's child processes. */
 static void self_path(const char *argv0, char *out, size_t cap) {
-#ifdef __APPLE__
-    uint32_t size = (uint32_t)cap;
-    char raw[PATH_MAX];
-    if (_NSGetExecutablePath(raw, &size) == 0 && realpath(raw, out)) {
+    const pic_platform *p = pic_platform_get();
+    if (p->self_path && p->self_path(out, cap) == 0) {
         return;
     }
-#else
-    ssize_t n = readlink("/proc/self/exe", out, cap - 1);
-    if (n > 0) {
-        out[n] = '\0';
-        return;
-    }
-#endif
     if (!realpath(argv0, out)) {
         (void)snprintf(out, cap, "%s", argv0);
     }
@@ -3127,6 +3115,12 @@ int main(int argc, char **argv) {
     char *print_argv[] = {"ask", NULL};
     const char *tools_opt = NULL, *exclude_opt = NULL;
     int no_tools_opt = 0, no_builtin_opt = 0;
+    /* A test (test/run-logged.sh sets this) never reaches the account's own ~/.pic. */
+    if (getenv("PIC_TEST_PRIVATE_HOME") && pic_host_own_home()) {
+        fputs("pic: PIC_TEST_PRIVATE_HOME is set and HOME is your own home directory: a test must set a private HOME\n",
+              stderr);
+        return 70;
+    }
     /* A reader that goes away (a closed pipe) does not stop a run. */
     (void)signal(SIGPIPE, SIG_IGN);
     { /* the terminal's token for its children: theirs alone, not their tools' */
@@ -3558,6 +3552,13 @@ int main(int argc, char **argv) {
             return 1;
         }
         db = db_path;
+    }
+    /* Opened as a journal, the user database would gain a journal's tables and be registered as
+     * the workspace's journal. */
+    if (pic_userdb_is(db)) {
+        fprintf(stderr, "pic: %s is pic's user database, not a journal; --db names a workspace's journal "
+                        "(WORKSPACE/.pic/journal.sqlite)\n", db);
+        return 1;
     }
     /* Another process's conversation: the narrow open, no lease, no hooks. */
     if (i < argc && strcmp(argv[i], "send") == 0) {

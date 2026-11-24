@@ -520,6 +520,60 @@ grep -qF '"running":true' "$T/status.json" && grep -qF '"state":"connected"' "$T
     fail "status --json: $(cat "$T/status.json")"
 printf 'PASS: pic remote status says it runs, connected, with the phones paired\n'
 
+# A newer pic installed over a running pic remote: status says it is older, pic remote restart
+# starts the new one in its place (the same pid), and on its own it does so once the file has kept
+# still and nothing is under way; a phone is served again after.
+kill "$RP"
+gone "$RP"
+mkdir -p "$T/bin"
+cp "$PIC" "$T/bin/pic"
+install_new() { cp "$PIC" "$T/bin/pic.new" && mv -f "$T/bin/pic.new" "$T/bin/pic"; } # a new file, as an install makes
+nr=$((nr + 1))
+RO="$T/remote$nr.out"
+PIC_TEST_RC_SETTLE_MS=600000 "$T/bin/pic" remote > "$RO" 2> "$T/remote$nr.err" &
+RP=$!
+bg $RP
+await "$RO" 'pic remote: connected'
+"$PIC" remote status --json > "$T/stale0.json"
+grep -qF '"stale":false' "$T/stale0.json" || fail "stale: a fresh one: $(cat "$T/stale0.json")"
+install_new
+"$PIC" remote status --json > "$T/stale1.json"
+grep -qF '"stale":true' "$T/stale1.json" || fail "stale: after the install: $(cat "$T/stale1.json")"
+"$PIC" remote status > "$T/stale1.out"
+grep -qF 'older pic than the one installed now: pic remote restart' "$T/stale1.out" || fail "stale: status: $(cat "$T/stale1.out")"
+"$PIC" remote restart > "$T/restart.out" 2>&1 || fail "restart: $(cat "$T/restart.out")"
+grep -qF 'pic remote: restarted' "$T/restart.out" || fail "restart: $(cat "$T/restart.out")"
+grep -qF 'pic remote: asked to restart' "$RO" || fail "restart: what it said: $(cat "$RO")"
+"$PIC" remote status --json > "$T/stale2.json"
+grep -qF '"stale":false' "$T/stale2.json" && grep -qF "\"pid\":$RP," "$T/stale2.json" || fail "restart: status: $(cat "$T/stale2.json")"
+kill "$RP"
+gone "$RP"
+nr=$((nr + 1))
+RO="$T/remote$nr.out"
+"$T/bin/pic" remote > "$RO" 2> "$T/remote$nr.err" &
+RP=$!
+bg $RP
+await "$RO" 'pic remote: connected'
+install_new
+await "$RO" 'pic remote: a newer pic was installed; starting /'
+i=0
+until [ "$(grep -c 'pic remote: connected' "$RO")" -ge 2 ]; do
+    i=$((i + 1))
+    [ "$i" -lt 600 ] || fail "restart: the new one did not connect: $(cat "$RO" "$T/remote$nr.err")"
+    sleep 0.05
+done
+"$PIC" remote status --json > "$T/stale3.json"
+grep -qF "\"pid\":$RP," "$T/stale3.json" && grep -qF '"stale":false' "$T/stale3.json" || fail "restart: status: $(cat "$T/stale3.json")"
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "session":"$SESS"
+EOS
+done_ok $PR "after the restart"
+kill "$RP"
+gone "$RP"
+remote
+printf 'PASS: a newer pic installed over pic remote: status says it is older; it restarts itself when quiet, or on pic remote restart, and serves again\n'
+
 # A new conversation from the phone: every workspace is listed, even one with no conversation, and
 # a prompt to +W starts one there; its key again names the same conversation and starts nothing.
 SAVE_DB=$DB SAVE_WS=$WS SAVE_LOG=$LOG SAVE_SPID=$spid SAVE_MODELS=$PIC_MODELS_FILE
@@ -550,6 +604,59 @@ named=$(grep -F '"key":"k-newconv-00000001"' "$T/ph1.run" | grep -o "\"session\"
 [ "$named" = "\"session\":\"$W2/$NEW\"" ] || fail "new conversation: the responses name $named, not $NEW"
 [ "$(q "SELECT count(*) FROM pic_submission WHERE request_key LIKE 'rc:%'")" = 1 ] || fail "new conversation: two requests"
 printf 'PASS: a phone starts a new conversation in any workspace pic knows; its key again starts nothing; one workspace is listed on its own\n'
+
+# The phone's workspace list: a workspace whose directory is gone is not listed and its row is
+# forgotten; a row naming the user database is mended to the workspace's own journal, or not
+# listed; a file that is no journal is not listed; a journal at an older schema gets one plain
+# line; two workspaces of one name are told apart by their parent's.
+for d in "$T/a/proj" "$T/b/proj" "$T/nojournal"; do
+    mkdir -p "$d"
+    "$PIC" --workspace "$d" check > /dev/null 2>&1 || fail "workspaces: check in $d"
+done
+mkdir -p "$T/mend" "$T/old" "$T/home2"
+for d in "$T/mend" "$T/old"; do # journals pic remote has not seen yet
+    HOME="$T/home2" "$PIC" --workspace "$d" check > /dev/null 2>&1 || fail "workspaces: check in $d"
+done
+mkdir -p "$T/userdb-only" "$T/notj/.pic"
+"$SQLITE3" "$T/notj/.pic/journal.sqlite" "CREATE TABLE t(x)"
+"$SQLITE3" "$T/old/.pic/journal.sqlite" "UPDATE pic_meta SET value = '17' WHERE key = 'schema_version'"
+rm -f "$T/nojournal/.pic/journal.sqlite"
+RT=$(cd "$T" && pwd -P) # the registry keeps real paths
+uq "INSERT INTO picu_workspace VALUES('$RT/gone/ws3', '$RT/gone/ws3/.pic/journal.sqlite', 1);
+    INSERT OR REPLACE INTO picu_workspace VALUES('$RT/userdb-only', '$HOME/.pic/pic.sqlite', 2);
+    INSERT OR REPLACE INTO picu_workspace VALUES('$RT/notj', '$RT/notj/.pic/journal.sqlite', 3);
+    INSERT OR REPLACE INTO picu_workspace VALUES('$RT/mend', '$HOME/.pic/pic.sqlite', 4);
+    INSERT OR REPLACE INTO picu_workspace VALUES('$RT/old', '$RT/old/.pic/journal.sqlite', 5)"
+sleep 1.5 # pic remote reads the registry again within a second of a change
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+seen {"workspace":"$RT/old","reason":"open pic in old once to update it","name":"old"}
+seen "workspace":"$RT/a/proj","name":"a/proj"
+EOS
+done_ok $PR "workspace list"
+last=$(grep -F '"unavailable":' "$T/ph1.run" | tail -1)
+for want in "\"id\":\"$RT/mend/.pic/journal.sqlite\",\"workspace\":\"$RT/mend\",\"name\":\"mend\"" \
+    "\"workspace\":\"$RT/a/proj\",\"name\":\"a/proj\"" "\"workspace\":\"$RT/b/proj\",\"name\":\"b/proj\""; do
+    case $last in *"$want"*) ;; *) fail "workspaces: no $want in $last" ;; esac
+done
+for gone_ws in "$RT/gone/ws3" "$RT/userdb-only\"" "$RT/notj\"" "$RT/nojournal\"" "schema 18" "pic.sqlite"; do
+    case $last in *"$gone_ws"*) fail "workspaces: $gone_ws is listed: $last" ;; esac
+done
+[ "$(uq "SELECT count(*) FROM picu_workspace WHERE path IN ('$RT/gone/ws3', '$RT/nojournal')")" = 0 ] || fail "workspaces: gone rows kept"
+[ "$(uq "SELECT journal FROM picu_workspace WHERE path = '$RT/mend'")" = "$RT/mend/.pic/journal.sqlite" ] || fail "workspaces: not mended"
+printf 'PASS: the workspace list leaves out and forgets workspaces that are gone, mends or hides rows naming the user database, hides non-journals, says an old journal needs pic opened once, and tells two of one name apart\n'
+
+# pic run with --db naming the user database (what registered it as a workspace's journal) is
+# refused: the user database gains no journal tables and no workspace row.
+mkdir "$T/ctxlike"
+if (cd "$T/ctxlike" && "$PIC" --db "$HOME/.pic/pic.sqlite" usage --lapse > "$T/udb.out" 2> "$T/udb.err"); then
+    fail "userdb as journal: ran: $(cat "$T/udb.out")"
+fi
+grep -qF "is pic's user database, not a journal" "$T/udb.err" || fail "userdb as journal: $(cat "$T/udb.err")"
+[ "$(uq "SELECT count(*) FROM sqlite_master WHERE name LIKE 'pic\\_%' ESCAPE '\\'")" = 0 ] || fail "userdb as journal: journal tables made"
+[ "$(uq "SELECT count(*) FROM picu_workspace WHERE path = '$T/ctxlike' OR journal = '$HOME/.pic/pic.sqlite'")" = 0 ] ||
+    fail "userdb as journal: registered"
+printf 'PASS: --db naming the user database is refused: no journal tables, no workspace row\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 

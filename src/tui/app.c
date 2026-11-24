@@ -297,6 +297,7 @@ typedef struct {
     int rcp_want, rcp_crashes;
     long rcp_restart_at, rc_status_at;
     char rc_state[64], rc_relay[256], rc_err[256], rc_agent[16];
+    int rc_stale; /* the running pic remote runs an older pic than the one installed */
     int rc_on, rc_devices, rc_attempts;
     int rc_watch;           /* phones showing this conversation now (pic remote's status) */
     char rc_watch_name[48]; /* the first one's name */
@@ -5039,6 +5040,9 @@ static void rc_render(app *a) {
                            a->rc_err[0] ? ": " : "", a->rc_err);
             rc_page_add(&page, &len, line);
         }
+        if (a->rc_on && a->rc_stale) {
+            rc_page_add(&page, &len, "! It runs an older pic than the one installed now; r restarts it.\n");
+        }
     }
     if (a->rc_note[0]) {
         (void)snprintf(line, sizeof line, "%s\n", a->rc_note);
@@ -5181,7 +5185,10 @@ static void rc_key(app *a, char c) {
         rc_render(a);
         return;
     }
-    if (c != 'p' && c != 'R' && c != 's' && c != 'S' && c != 'u' && !(c >= '1' && c <= '8')) {
+    if (c != 'p' && c != 'R' && c != 's' && c != 'S' && c != 'u' && c != 'r' && !(c >= '1' && c <= '8')) {
+        return;
+    }
+    if (c == 'r' && !(a->rc_on && a->rc_stale)) {
         return;
     }
     if (c == 's' && a->rc_on) { /* off needs no key */
@@ -5223,6 +5230,20 @@ static void rc_key(app *a, char c) {
         if (!a->rc_on) {
             rc_toggle(a, 1);
         }
+        rc_render(a);
+        return;
+    }
+    if (c == 'r') { /* a pic remote too old to restart itself is stopped and started here */
+        const char *args[] = {"remote", "restart", NULL};
+        char *out = NULL;
+        int ok = run_sync(a, args, &out) == 0;
+        free(out);
+        if (!ok) {
+            rc_toggle(a, 0);
+            rc_toggle(a, 1);
+        }
+        rc_status_load(a);
+        (void)snprintf(a->rc_note, sizeof a->rc_note, a->rc_on && !a->rc_stale ? "pic remote restarted." : "\xe2\x9c\x97 pic remote did not restart");
         rc_render(a);
         return;
     }
@@ -5359,6 +5380,7 @@ static void rc_status_load(app *a) {
     a->rc_devices = (int)jnum(a, out, "$.devices");
     a->rc_attempts = (int)jnum(a, out, "$.attempts");
     a->rc_retry_ms = (long)jnum(a, out, "$.retryInMs");
+    a->rc_stale = (int)jnum(a, out, "$.stale");
     v = jget(a, out, "$.state");
     (void)snprintf(a->rc_state, sizeof a->rc_state, "%s", v ? v : "");
     free(v);
@@ -5986,7 +6008,7 @@ static void overlay_lines(app *a, tui_lines *tail) {
     }
 }
 
-/* A key on /rc out of a pairing. The two lines take c, q, p, d and s; any other key there goes
+/* A key on /rc out of a pairing. The two lines take c, q, p, d and s (and r for an older pic remote); any other key there goes
  * back to the conversation. The phones' page takes p, R and the numbers; the QR code's, nothing. */
 static void rc_page_key(app *a, char c) {
     if (a->rc_ssh) {
@@ -6043,6 +6065,13 @@ static void rc_page_key(app *a, char c) {
     case 'p':
     case 's':
         rc_key(a, c);
+        break;
+    case 'r':
+        if (a->rc_on && a->rc_stale) {
+            rc_key(a, c);
+            break;
+        }
+        ov_free(a);
         break;
     default:
         ov_free(a);

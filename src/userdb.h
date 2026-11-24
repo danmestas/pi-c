@@ -61,8 +61,15 @@ int pic_settings_each(int (*fn)(void *ctx, const char *key, const char *value), 
  * name the installation use it. 0, or -1. */
 int pic_install_id(char out[37]);
 
-/* Records that WORKSPACE uses the journal at JOURNAL (now). */
+/* 1 when PATH names the user database itself (the same file, or its path when it does not exist
+ * yet), else 0. It is never a journal. */
+int pic_userdb_is(const char *path);
+
+/* Records that WORKSPACE uses the journal at JOURNAL (now); a JOURNAL that is the user database
+ * is refused (-1). */
 int pic_workspace_touch(const char *workspace, const char *journal);
+/* Forgets WORKSPACE (a directory gone, or a row that names no journal). 0 or -1. */
+int pic_workspace_forget(const char *workspace);
 
 /* How many phones are paired for remote control (picu_remote_device rows, counted unopened). */
 int pic_remote_phones(void);

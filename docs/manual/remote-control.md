@@ -204,6 +204,16 @@ says whether one runs and how it is connected, and `pic remote stop` stops it, w
 started. One `pic remote` runs per user: a second says one is running. With no phone paired it says
 so and waits for one. Either way, it says goodbye to each phone when stopped.
 
+When you install a newer pic, a running `pic remote` notices and starts the new one in its place
+as soon as nothing is under way (no command waiting, nothing still to send). Your phone connects
+again by itself. `pic remote status` and `/rc` say when the one running is older than the pic
+installed, which is the case for one started before this check existed; `pic remote restart`, or
+`r` in `/rc`, restarts it.
+
+The phone lists every workspace you have used pic in, by its folder's name, or with its parent
+folder's too when two share a name. A folder that is gone is left out and forgotten. A workspace
+last used with an older pic shows "open pic in NAME once to update it" until you do.
+
 ### Starting at login
 
 `pic remote install` has the system start `pic remote` whenever you log in, so a phone reaches the

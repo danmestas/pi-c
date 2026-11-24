@@ -15,6 +15,8 @@ REF=docs/reference
 ALLOW=test/pic/docs.allow
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-docs.XXXXXX")
 trap 'rm -rf -- "$T"' EXIT HUP INT TERM
+export HOME="$T/home" PIC_TEST_PRIVATE_HOME=1 # pic --help below: never the real ~/.pic
+mkdir "$HOME"
 failed=0
 err() { printf 'docs: %s\n' "$*" >&2; failed=1; }
 
@@ -220,9 +222,23 @@ if [ -x "$PIC" ]; then
         grep -qE "pic $n([^a-z-]|$)" README.md docs/reference/cli.md docs/manual/*.md ||
             err "subcommand pic $n is named nowhere in README.md, docs/manual/ or docs/reference/cli.md"
     done < "$T/subs"
+    # No test reaches the real ~/.pic: with PIC_TEST_PRIVATE_HOME (test/run-logged.sh sets it) a pic
+    # whose HOME is the account's own refuses to start, before it opens anything.
+    own=$(eval echo "~$(id -un)")
+    rc=0
+    HOME="$own" PIC_TEST_PRIVATE_HOME=1 "$PIC" --version > "$T/own.out" 2>&1 || rc=$?
+    [ "$rc" = 70 ] && grep -qF 'a test must set a private HOME' "$T/own.out" ||
+        err "a pic under PIC_TEST_PRIVATE_HOME with HOME=$own started (exit $rc): $(cat "$T/own.out")"
+    PIC_TEST_PRIVATE_HOME=1 "$PIC" --version > /dev/null 2>&1 || err "a pic under PIC_TEST_PRIVATE_HOME with a private HOME refused"
 else
     err "$PIC is not built, so pic --help cannot be checked (make pic)"
 fi
+# Every test script that runs pic gives it a HOME of its own.
+for f in test/pic/*.sh test/tui/*.sh; do
+    if grep -qE '"\$PIC"|\$PIC ' "$f" && ! grep -qE '(^|[ ;(])(export )?HOME=' "$f"; then
+        err "$f runs pic without setting a private HOME"
+    fi
+done
 
 [ "$failed" -eq 0 ] || exit 1
 printf 'PASS: docs reference matches src/ (%s flags, %s settings, %s variables, %s slash, %s RPC, %s events, %s hook events), README budget, links, key table\n' \

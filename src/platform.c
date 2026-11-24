@@ -15,6 +15,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/random.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
 #include <sys/event.h>
 #define PLAT_KQUEUE 1
@@ -335,8 +338,7 @@ static int key_of_hex(const char *text, unsigned char *key) {
     return 0;
 }
 
-/* Whether HOME is the account's own home directory. */
-static int own_home(void) {
+int pic_host_own_home(void) {
     const char *home = getenv("HOME");
     struct passwd *pw = getpwuid(getuid());
     char a[PATH_MAX], b[PATH_MAX];
@@ -366,7 +368,7 @@ static int keystore(char *prog, size_t cap, char *err, size_t errcap) {
         (void)snprintf(prog, cap, "%s", seam);
         return 0;
     }
-    if (!own_home()) {
+    if (!pic_host_own_home()) {
         (void)snprintf(err, errcap, "the keychain keeps only the key of the store in your own home directory");
         return -1;
     }
@@ -546,7 +548,7 @@ static int file_keep(const char *id, const unsigned char *key, char *err, size_t
         return -1;
     }
 #if defined(__APPLE__)
-    if (own_home() && !getenv("PIC_TEST_KEYCHAIN")) { /* best effort: keep it out of Time Machine */
+    if (pic_host_own_home() && !getenv("PIC_TEST_KEYCHAIN")) { /* best effort: keep it out of Time Machine */
         const char *argv[] = {"/usr/bin/tmutil", "addexclusion", path, NULL};
         (void)plat_run(argv, NULL, 0, NULL, 0, 0);
     }
@@ -910,7 +912,7 @@ static int agent_pick(pic_login_agent *a, char *prog, size_t cap, char *err, siz
         }
         return 0;
     }
-    if (!own_home()) {
+    if (!pic_host_own_home()) {
         (void)snprintf(err, errcap, "a login agent is kept only for your own home directory, and HOME is another");
         return -1;
     }
@@ -1179,9 +1181,49 @@ static int host_login_agent(int op, pic_login_agent *a, char *err, size_t errcap
     return agent_cron(op, a, prog, err, errcap);
 }
 
+/* ---- host only: this program's file ---------------------------------------------------- */
+
+static int host_self_path(char *out, size_t cap) {
+#ifdef __APPLE__
+    uint32_t size = (uint32_t)cap;
+    char raw[PATH_MAX];
+    if (cap > PATH_MAX) {
+        size = PATH_MAX;
+    }
+    if (_NSGetExecutablePath(raw, &size) == 0 && realpath(raw, out)) {
+        return 0;
+    }
+#else
+    ssize_t n = readlink("/proc/self/exe", out, cap - 1);
+    if (n > 0 && (size_t)n < cap - 1) {
+        out[n] = '\0';
+        return out[0] == '/' ? 0 : -1;
+    }
+#endif
+    return -1;
+}
+
+static int host_file_stamp(const char *path, char *out, size_t cap) {
+    struct stat sb;
+    long long nsec;
+    if (stat(path, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        return -1;
+    }
+#ifdef __APPLE__
+    nsec = (long long)sb.st_mtimespec.tv_sec * 1000000000LL + sb.st_mtimespec.tv_nsec;
+#else
+    nsec = (long long)sb.st_mtim.tv_sec * 1000000000LL + sb.st_mtim.tv_nsec;
+#endif
+    return snprintf(out, cap, "%llx:%llx:%llx:%llx", (unsigned long long)sb.st_dev, (unsigned long long)sb.st_ino,
+                    (unsigned long long)sb.st_size, (unsigned long long)nsec) < (int)cap
+               ? 0
+               : -1;
+}
+
 static const pic_platform plat_host = {
     host_wall_ns, host_mono_ns, host_entropy, host_lock, host_unlock, pic_input_read_host, pic_input_list_host, NULL,
     host_secret_key, host_secret_keep, host_secret_drop, host_watch, host_watch_clear, host_watch_end, host_login_agent,
+    host_self_path, host_file_stamp,
 };
 
 static const pic_platform *plat_current = &plat_host;

@@ -67,6 +67,11 @@
 #define RMT_ACK_MS 5000LL          /* or after this long with no post to carry it */
 
 static volatile sig_atomic_t rmt_stop;
+static volatile sig_atomic_t rmt_restart_asked; /* SIGUSR1: pic remote restart */
+/* The program this pic remote runs and its file's stamp when it started (platform.h's file_stamp):
+ * a newer pic installed over it starts in its place at a quiet moment. */
+static char rmt_exe[PATH_MAX], rmt_exe_stamp[128];
+static long long rmt_started_ms;
 
 static long long rmt_wall_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
 static long long rmt_mono_ms(void) { return (long long)(pic_platform_get()->mono_ns() / 1000000); }
@@ -1421,6 +1426,7 @@ typedef struct {
     pthread_cond_t cv;
     rmt_push *todo[RMT_PUSH_QUEUE], *done[RMT_PUSH_QUEUE];
     int ntodo, ndone, started;
+    int sending; /* one taken from todo and not yet done */
     pic_webpush_vapid vapid;
     char subject[512];
 } rmt_pusher;
@@ -1482,24 +1488,73 @@ static long long rmt_data_version(sqlite3 *db) {
 
 static void rmt_push_watch(rmt_journal *j);
 
-/* Every picu_workspace row whose path still holds that journal, opened narrowly once each. */
+/* The schema version a journal at PATH says it has (pic_meta), or -1 when it is no journal. */
+static long rmt_journal_schema(const char *path) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    long v = -1;
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, pic_platform_get()->vfs) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT CAST(value AS INTEGER) FROM pic_meta WHERE key = 'schema_version'", -1, &q, NULL) ==
+            SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW) {
+        v = sqlite3_column_int(q, 0);
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    return v;
+}
+
+/* Whether a workspace's directory or its journal is gone (a test's, a deleted checkout). */
+static int rmt_gone(const char *ws, const char *jp) {
+    struct stat sb;
+    return stat(ws, &sb) != 0 || !S_ISDIR(sb.st_mode) || stat(jp, &sb) != 0 || !S_ISREG(sb.st_mode);
+}
+
+/* The rows of picu_workspace to forget (their directory or journal gone, or a journal that is the
+ * user database) or mend (to the workspace's own journal, when it has one), found while reading. */
+typedef struct {
+    char *ws, *jp; /* jp NULL: forget */
+} rmt_heal;
+
+/* Every picu_workspace row whose path still holds that journal, opened narrowly once each. A row
+ * whose directory or journal is gone is forgotten, so the registry heals as it is read; one that
+ * names the user database is mended or forgotten; a file that is no journal is never listed. */
 static void rmt_journals_scan(rmt_state *st) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;
+    rmt_heal fix[64];
+    int nfix = 0;
     if (!db || sqlite3_prepare_v2(db, "SELECT path, journal FROM picu_workspace ORDER BY last_used_ms DESC", -1, &q, NULL) !=
                    SQLITE_OK) {
         return;
     }
     while (sqlite3_step(q) == SQLITE_ROW) {
         const char *ws = (const char *)sqlite3_column_text(q, 0), *jp = (const char *)sqlite3_column_text(q, 1);
-        struct stat sb;
+        char own[PATH_MAX];
         int known = 0;
+        long sv;
         rmt_journal **grown, *j;
-        if (!ws || !jp || stat(jp, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        if (!ws || !jp) {
+            continue;
+        }
+        if (pic_userdb_is(jp)) { /* registered by a pic run with --db naming the user database */
+            if (nfix < 64) {
+                int mend = snprintf(own, sizeof own, "%s/.pic/journal.sqlite", ws) < (int)sizeof own && !rmt_gone(ws, own) &&
+                           !pic_userdb_is(own);
+                fix[nfix].ws = strdup(ws);
+                fix[nfix++].jp = mend ? strdup(own) : NULL;
+            }
+            continue;
+        }
+        if (rmt_gone(ws, jp)) {
+            if (nfix < 64) {
+                fix[nfix].ws = strdup(ws);
+                fix[nfix++].jp = NULL;
+            }
             continue;
         }
         for (int i = 0; i < st->njs; i++) {
-            known = known || strcmp(st->js[i]->path, jp) == 0;
+            known = known || strcmp(st->js[i]->path, jp) == 0 || strcmp(st->js[i]->workspace, ws) == 0;
         }
         if (known || !(grown = realloc(st->js, (size_t)(st->njs + 1) * sizeof *grown))) {
             continue;
@@ -1523,13 +1578,43 @@ static void rmt_journals_scan(rmt_state *st) {
             j->s.policy = st->o->policy; /* get_session_stats' context estimate */
             j->version = rmt_data_version(j->s.db);
             rmt_push_watch(j);
+        } else if ((sv = rmt_journal_schema(jp)) < 0) { /* not a journal: nothing to show */
+            pic_close(&j->s);
+            free(j->path);
+            free(j->workspace);
+            free(j);
+            continue;
         } else {
-            (void)snprintf(j->why, sizeof j->why, "%s", j->s.err[0] ? j->s.err : "cannot open the journal");
+            const char *base = strrchr(ws, '/');
+            base = base && base[1] ? base + 1 : ws;
+            if (sv < atol(PIC_SCHEMA_VERSION)) { /* a phone has no use for the store's words */
+                (void)snprintf(j->why, sizeof j->why, "open pic in %s once to update it", base);
+            } else if (sv > atol(PIC_SCHEMA_VERSION)) {
+                (void)snprintf(j->why, sizeof j->why, "a newer pic wrote it; update pic on this computer");
+            } else {
+                (void)snprintf(j->why, sizeof j->why, "%s", j->s.err[0] ? j->s.err : "cannot open the journal");
+            }
             pic_close(&j->s);
         }
         st->njs++;
     }
     sqlite3_finalize(q);
+    {
+        int mended = 0;
+        for (int i = 0; i < nfix; i++) {
+            if (fix[i].ws) {
+                mended += fix[i].jp && pic_workspace_touch(fix[i].ws, fix[i].jp) == 0;
+                if (!fix[i].jp) {
+                    (void)pic_workspace_forget(fix[i].ws);
+                }
+            }
+            free(fix[i].ws);
+            free(fix[i].jp);
+        }
+        if (mended) { /* the mended rows, read again (once: a mended row names a journal) */
+            rmt_journals_scan(st);
+        }
+    }
 }
 
 /* SESSION as the phone names it, W/C: the journal and the conversation's id. 0, or -1. */
@@ -1559,6 +1644,46 @@ static int rmt_resolve(rmt_state *st, const char *session, int *jx, char conv[64
     return -1;
 }
 
+/* Whether journal I is shown: read now, or worth a line, with its directory and file still there. */
+static int rmt_shown(rmt_state *st, int i) { return !rmt_gone(st->js[i]->workspace, st->js[i]->path); }
+
+static const char *rmt_base(const char *p, size_t *n) {
+    const char *end = p + strlen(p), *b;
+    while (end > p + 1 && end[-1] == '/') {
+        end--;
+    }
+    for (b = end; b > p && b[-1] != '/'; b--) {
+    }
+    *n = (size_t)(end - b);
+    return b;
+}
+
+/* What a phone calls workspace I: its directory's name, or parent/name when another workspace shown
+ * has a directory of that name too. */
+static void rmt_ws_name(rmt_state *st, int i, char *out, size_t cap) {
+    const char *w = st->js[i]->workspace, *b;
+    size_t n, m;
+    int twin = 0;
+    b = rmt_base(w, &n);
+    for (int k = 0; k < st->njs && !twin; k++) {
+        const char *o;
+        if (k == i || !rmt_shown(st, k)) {
+            continue;
+        }
+        o = rmt_base(st->js[k]->workspace, &m);
+        twin = m == n && memcmp(o, b, n) == 0;
+    }
+    if (twin && b > w + 1) {
+        const char *pe = b - 1, *ps = pe;
+        while (ps > w && ps[-1] != '/') {
+            ps--;
+        }
+        (void)snprintf(out, cap, "%.*s/%.*s", (int)(pe - ps), ps, (int)n, b);
+    } else {
+        (void)snprintf(out, cap, "%.*s", (int)n, b);
+    }
+}
+
 typedef struct {
     int jx;
     char id[64];
@@ -1583,7 +1708,7 @@ static char *rmt_list(rmt_state *st, int only) {
     (void)rmt_buf_add(&b, "[", 1);
     for (int i = 0; i < st->njs; i++) {
         sqlite3_stmt *q = NULL;
-        if (!st->js[i]->open || (only >= 0 && i != only) ||
+        if (!st->js[i]->open || (only >= 0 && i != only) || !rmt_shown(st, i) ||
             sqlite3_prepare_v2(st->js[i]->s.db,
                                "SELECT s.id, coalesce(s.name, ''), s.updated_ms,"
                                " EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'),"
@@ -1624,8 +1749,9 @@ static char *rmt_list(rmt_state *st, int only) {
         qsort(items, n, sizeof *items, rmt_item_cmp);
     }
     for (size_t i = 0; i < n && i < most; i++) {
-        char *sess = NULL, ms[32], seq[32], *one, *preview;
+        char *sess = NULL, ms[32], seq[32], *one, *preview, wname[256];
         rmt_journal *j = st->js[items[i].jx];
+        rmt_ws_name(st, items[i].jx, wname, sizeof wname);
         size_t pn = strlen(j->path) + strlen(items[i].id) + 2;
         if ((sess = malloc(pn))) {
             (void)snprintf(sess, pn, "%s/%s", j->path, items[i].id);
@@ -1634,9 +1760,10 @@ static char *rmt_list(rmt_state *st, int only) {
         (void)snprintf(seq, sizeof seq, "%lld", items[i].seq);
         preview = pic_session_last_line(&j->s, items[i].id, 120);
         one = rmt_q("SELECT json_patch(json_object('session', ?1, 'name', ?2, 'workspace', ?3, 'lastMs', CAST(?4 AS INTEGER),"
-                    " 'running', json(?5), 'seq', CAST(?6 AS INTEGER)), json_object('title', ?7, 'preview', ?8, 'state', ?9))",
-                    9, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq,
-                    items[i].title, preview, items[i].running ? "running" : items[i].attention ? "attention" : "idle");
+                    " 'running', json(?5), 'seq', CAST(?6 AS INTEGER)), json_object('title', ?7, 'preview', ?8, 'state', ?9,"
+                    " 'workspaceName', ?10))",
+                    10, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq,
+                    items[i].title, preview, items[i].running ? "running" : items[i].attention ? "attention" : "idle", wname);
         free(preview);
         if (one) {
             if (b.len > 1) {
@@ -1663,11 +1790,13 @@ static char *rmt_list(rmt_state *st, int only) {
         rmt_buf u = {NULL, 0, 0};
         (void)rmt_buf_add(&u, "[", 1);
         for (int i = 0; i < st->njs; i++) {
-            char *one;
-            if (st->js[i]->open) {
+            char *one, wname[256];
+            if (st->js[i]->open || !rmt_shown(st, i)) {
                 continue;
             }
-            one = rmt_q("SELECT json_object('workspace', ?1, 'reason', ?2)", 2, st->js[i]->workspace, st->js[i]->why);
+            rmt_ws_name(st, i, wname, sizeof wname);
+            one = rmt_q("SELECT json_object('workspace', ?1, 'reason', ?2, 'name', ?3)", 3, st->js[i]->workspace, st->js[i]->why,
+                        wname);
             if (one) {
                 if (u.len > 1) {
                     (void)rmt_buf_add(&u, ",", 1);
@@ -1682,17 +1811,19 @@ static char *rmt_list(rmt_state *st, int only) {
             (void)rmt_buf_add(&w, "[", 1);
             for (int i = 0; i < st->njs; i++) {
                 rmt_journal *j = st->js[i];
-                char ms[32] = "0", *one;
+                char ms[32] = "0", *one, wname[256];
                 sqlite3_stmt *q = NULL;
-                if (!j->open) {
+                if (!j->open || !rmt_shown(st, i)) {
                     continue;
                 }
+                rmt_ws_name(st, i, wname, sizeof wname);
                 if (sqlite3_prepare_v2(j->s.db, "SELECT coalesce(max(updated_ms), 0) FROM pic_session", -1, &q, NULL) == SQLITE_OK &&
                     sqlite3_step(q) == SQLITE_ROW) {
                     (void)snprintf(ms, sizeof ms, "%lld", (long long)sqlite3_column_int64(q, 0));
                 }
                 sqlite3_finalize(q);
-                one = rmt_q("SELECT json_object('id', ?1, 'workspace', ?2, 'lastMs', CAST(?3 AS INTEGER))", 3, j->path, j->workspace, ms);
+                one = rmt_q("SELECT json_object('id', ?1, 'workspace', ?2, 'lastMs', CAST(?3 AS INTEGER), 'name', ?4)", 4, j->path,
+                            j->workspace, ms, wname);
                 if (one) {
                     if (w.len > 1) {
                         (void)rmt_buf_add(&w, ",", 1);
@@ -2984,6 +3115,7 @@ static void *rmt_pusher_main(void *arg) {
         p = pu->todo[0];
         memmove(pu->todo, pu->todo + 1, (size_t)(pu->ntodo - 1) * sizeof *pu->todo);
         pu->ntodo--;
+        pu->sending = 1;
         (void)pthread_mutex_unlock(&pu->mu);
         memset(&p->res, 0, sizeof p->res);
         if (!net) {
@@ -2997,6 +3129,7 @@ static void *rmt_pusher_main(void *arg) {
             (void)pic_webpush_send(net, &sub, &pu->vapid, p->topic, p->payload, strlen(p->payload), RMT_PUSH_TTL, &p->res);
         }
         (void)pthread_mutex_lock(&pu->mu);
+        pu->sending = 0;
         if (pu->ndone < RMT_PUSH_QUEUE) {
             pu->done[pu->ndone++] = p;
             p = NULL;
@@ -4005,8 +4138,11 @@ static int rmt_reconcile(rmt_state *st, char *err, size_t cap) {
 /* ---- pic remote ------------------------------------------------------------------------------ */
 
 static void rmt_on_signal(int sig) {
-    (void)sig;
-    rmt_stop = 1;
+    if (sig == SIGUSR1) {
+        rmt_restart_asked = 1;
+    } else {
+        rmt_stop = 1;
+    }
 }
 
 static int rmt_lock(void) {
@@ -4054,12 +4190,13 @@ static char *rmt_phones;
 /* The running one's state, replaced whole (a rename), so a reader never sees half of it. */
 static void rmt_status_write(const char *state, const char *relay, int devices, int attempts, long long retry_at,
                              const char *why) {
-    char path[PATH_MAX], tmp[PATH_MAX], pid[24], n[24], a[24], r[24], now[24];
-    char *json;
+    char path[PATH_MAX], tmp[PATH_MAX], pid[24], n[24], a[24], r[24], now[24], started[24];
+    char *json, *with;
     FILE *f;
     if (rmt_status_path(path, sizeof path, "") != 0 || rmt_status_path(tmp, sizeof tmp, ".tmp") != 0) {
         return;
     }
+    (void)snprintf(started, sizeof started, "%lld", rmt_started_ms);
     (void)snprintf(pid, sizeof pid, "%ld", (long)getpid());
     (void)snprintf(n, sizeof n, "%d", devices);
     (void)snprintf(a, sizeof a, "%d", attempts);
@@ -4070,6 +4207,12 @@ static void rmt_status_write(const char *state, const char *relay, int devices, 
                  " 'phones', json(?9))",
                  9, pid, state, relay ? relay : "", n, a, r, why ? why : "", now,
                  rmt_phones && strcmp(state, "connected") == 0 ? rmt_phones : "[]");
+    /* what it runs, for status to tell an older pic remote from this pic */
+    with = json ? rmt_q("SELECT json_set(?1, '$.exe', ?2, '$.exeStamp', ?3, '$.startedMs', CAST(?4 AS INTEGER))", 4, json, rmt_exe,
+                        rmt_exe_stamp, started)
+                : NULL;
+    free(json);
+    json = with;
     if (json && (f = fopen(tmp, "w")) != NULL) {
         int ok = fputs(json, f) >= 0 && fputc('\n', f) != EOF;
         ok = fclose(f) == 0 && ok;
@@ -4265,6 +4408,102 @@ static void rmt_serve_tick(rmt_state *st) {
  * failure is started again. */
 enum { RMT_TERMINAL, RMT_DETACHED, RMT_LOGIN };
 
+/* ---- a newer pic installed over this one --------------------------------------------------- */
+
+/* 1 when this pic remote should start again: pic remote restart asked, or the file it runs was
+ * replaced and has then kept still for 2 s (an install is not caught halfway). */
+static int rmt_exe_changed(void) {
+    static long long checked_ms, new_ms;
+    static char seen[128];
+    const pic_platform *p = pic_platform_get();
+    char now[128];
+    long long t = rmt_mono_ms();
+    if (rmt_restart_asked) {
+        return 1;
+    }
+    if (!p->file_stamp || !rmt_exe[0] || !rmt_exe_stamp[0] || t - checked_ms < 500) {
+        return 0;
+    }
+    checked_ms = t;
+    if (p->file_stamp(rmt_exe, now, sizeof now) != 0 || strcmp(now, rmt_exe_stamp) == 0 || access(rmt_exe, X_OK) != 0) {
+        seen[0] = '\0';
+        return 0;
+    }
+    if (strcmp(now, seen) != 0) {
+        (void)snprintf(seen, sizeof seen, "%s", now);
+        new_ms = t;
+        return 0;
+    }
+    {
+        long long settle = 2000;
+#ifdef PIC_FAULTS
+        if (getenv("PIC_TEST_RC_SETTLE_MS")) { /* the tests' seam: a replaced file noticed and not acted on */
+            settle = atoll(getenv("PIC_TEST_RC_SETTLE_MS"));
+        }
+#endif
+        return t - new_ms >= settle;
+    }
+}
+
+/* Nothing in hand that a restart would lose: no command waiting for its row or its child, no
+ * record waiting to be posted, no message half received, no pairing open, no push on its way. */
+static int rmt_quiet(rmt_state *st) {
+    int busy;
+    if (st->offer) {
+        return 0;
+    }
+    for (int i = 0; i < st->ndevs; i++) {
+        if (st->devs[i].alive && (st->devs[i].ncmds > 0 || st->devs[i].lane.qlen > 0)) {
+            return 0;
+        }
+    }
+    for (int i = 0; i < RMT_SESSIONS; i++) {
+        if (st->sess[i].used && st->sess[i].msg.len > 0) {
+            return 0;
+        }
+    }
+    (void)pthread_mutex_lock(&st->push.mu);
+    busy = st->push.ntodo > 0 || st->push.ndone > 0 || st->push.sending;
+    (void)pthread_mutex_unlock(&st->push.mu);
+    return !busy;
+}
+
+/* This process becomes the pic now at rmt_exe, keeping its pid (/rc's watch and the login agent see
+ * one process throughout): a bye to each session (the phone starts a new one, as after any
+ * restart; nothing else lives only in memory), then exec. The store's key goes on as /rc hands it
+ * over; the login agent's opens the store itself. Returns only when exec failed. */
+static void rmt_restart(rmt_state *st, int mode) {
+    int keyfd = -1;
+    for (int i = 0; i < st->ndevs; i++) {
+        rmt_dev *d = &st->devs[i];
+        if (d->alive && d->sess >= 0) {
+            rmt_send_free(st, d, strdup("{\"type\":\"bye\",\"payload\":{\"reason\":\"restart\"}}"));
+            d->lane.retry_ms = 0;
+            (void)rmt_lane_flush(&st->r, &d->lane);
+        }
+    }
+    rmt_status_write("restarting", st->r.base, 0, 0, 0, NULL);
+    printf("pic remote: %s; starting %s\n", rmt_restart_asked ? "asked to restart" : "a newer pic was installed", rmt_exe);
+    (void)fflush(stdout);
+    (void)fflush(stderr);
+    if (mode != RMT_LOGIN) {
+        char num[16];
+        if ((keyfd = pic_cred_handoff()) < 0) {
+            fputs("pic remote: cannot hand the store's key to the new pic; going on as this one\n", stderr);
+            return;
+        }
+        (void)fcntl(keyfd, F_SETFD, 0);
+        (void)snprintf(num, sizeof num, "%d", keyfd);
+        (void)setenv("PIC_KEY_FD", num, 1);
+    }
+    execl(rmt_exe, rmt_exe, "remote", mode == RMT_LOGIN ? "--login" : "--detached", (char *)NULL);
+    fprintf(stderr, "pic remote: cannot start %s: %s; going on as this one\n", rmt_exe, strerror(errno));
+    (void)unsetenv("PIC_KEY_FD");
+    if (keyfd >= 0) {
+        close(keyfd);
+    }
+}
+
 /* What pic remote install and --login say of a store that asks for a passphrase. */
 #define RMT_NEEDS_QUIET                                                                                                \
     "pic remote: the credential store asks for a passphrase, and no one is there to type it at login; move its key "  \
@@ -4288,6 +4527,14 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
     }
     st.lockfd = lock;
     (void)fcntl(lock, F_SETFD, FD_CLOEXEC);
+    {
+        const pic_platform *p = pic_platform_get();
+        rmt_started_ms = rmt_wall_ms();
+        if (!p->self_path || p->self_path(rmt_exe, sizeof rmt_exe) != 0 || !p->file_stamp ||
+            p->file_stamp(rmt_exe, rmt_exe_stamp, sizeof rmt_exe_stamp) != 0) {
+            rmt_exe[0] = rmt_exe_stamp[0] = '\0';
+        }
+    }
     rmt_status_write("starting", NULL, 0, 0, 0, NULL);
     /* At the terminal the key comes from the store's source every time (a passphrase store asks).
      * Started by /rc (detached), the key is
@@ -4297,6 +4544,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
     sigemptyset(&sa.sa_mask);
     (void)sigaction(SIGINT, &sa, NULL);
     (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGUSR1, &sa, NULL);
     (void)signal(SIGPIPE, SIG_IGN);
     if (mode == RMT_LOGIN) { /* no one to ask: a store that needs a passphrase, or none yet, is not a failure */
         int q = pic_cred_state() == PIC_CRED_NEW ? 2 : pic_cred_quiet(err, sizeof err);
@@ -4525,6 +4773,12 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             st.r.ack[0] = '\0';
         }
         rmt_offer_tick(&st);
+        if (!rmt_stop && rmt_exe_changed() && rmt_quiet(&st)) {
+            const pic_platform *p = pic_platform_get();
+            rmt_restart(&st, mode); /* back only when it failed: not tried again for this file */
+            rmt_restart_asked = 0;
+            (void)p->file_stamp(rmt_exe, rmt_exe_stamp, sizeof rmt_exe_stamp);
+        }
     }
     if (st.offer) { /* stopped with an offer open: the new device hears no, the channel goes */
         rmt_offer_refuse(st.offer, &st.r);
@@ -4978,6 +5232,30 @@ static void rmt_agent_kind(char *kind, size_t cap) {
     }
 }
 
+/* Whether the running pic remote, by what its status file says, runs an older pic than the one now
+ * at its path: 1, or 0 when it is the same or cannot be told. A status without a stamp was written
+ * by a pic from before stamps, older than any that has them. */
+static int rmt_status_stale(const char *st) {
+    const pic_platform *p = pic_platform_get();
+    char *exe = st ? rmt_q("SELECT json_extract(?1, '$.exe')", 1, st) : NULL;
+    char *stamp = st ? rmt_q("SELECT json_extract(?1, '$.exeStamp')", 1, st) : NULL;
+    char now[128];
+    int stale = 0;
+    if (st && !stamp) {
+        char *v = rmt_q("SELECT json_valid(?1) AND json_type(?1, '$.exeStamp') IS NULL", 1, st);
+        stale = v && strcmp(v, "1") == 0;
+        free(v);
+        free(exe);
+        return stale;
+    }
+    if (exe && *exe && stamp && *stamp && p->file_stamp && p->file_stamp(exe, now, sizeof now) == 0) {
+        stale = strcmp(now, stamp) != 0;
+    }
+    free(exe);
+    free(stamp);
+    return stale;
+}
+
 /* pic remote status [--json]: whether one runs (its lock), and what it last wrote of itself. */
 static int rmt_status_cmd(int json) {
     int running = rmt_running_now(), devices = rmt_device_count();
@@ -4994,6 +5272,7 @@ static int rmt_status_cmd(int json) {
         in_ms = 0;
     }
     char agent[16];
+    int stale = running == 1 && rmt_status_stale(st);
     rmt_agent_kind(agent, sizeof agent);
     if (running == 1 && (!state || !*state)) {
         free(state);
@@ -5006,9 +5285,9 @@ static int rmt_status_cmd(int json) {
         (void)snprintf(ms, sizeof ms, "%lld", in_ms);
         out = rmt_q("SELECT json_object('type', 'status', 'running', json(?1), 'pid', CAST(?2 AS INTEGER), 'state', ?3,"
                     " 'relay', ?4, 'devices', CAST(?5 AS INTEGER), 'attempts', CAST(?6 AS INTEGER), 'retryInMs', CAST(?7 AS INTEGER),"
-                    " 'error', ?8, 'loginAgent', ?9, 'phones', json(coalesce(?10, '[]')))",
-                    10, running == 1 ? "true" : "false", pid, running == 1 ? state : "off", relay, devs, att ? att : "0", ms,
-                    why ? why : "", agent, phones);
+                    " 'error', ?8, 'loginAgent', ?9, 'phones', json(coalesce(?10, '[]')), 'stale', json(?11))",
+                    11, running == 1 ? "true" : "false", pid, running == 1 ? state : "off", relay, devs, att ? att : "0", ms,
+                    why ? why : "", agent, phones, stale ? "true" : "false");
         puts(out ? out : "{}");
         free(out);
     } else if (running != 1) {
@@ -5020,6 +5299,9 @@ static int rmt_status_cmd(int json) {
     } else {
         printf("pic remote is running (pid %s): %s%s%s; %d phone%s paired\n", pid ? pid : "?", state ? state : "starting",
                relay && *relay ? " to " : "", relay ? relay : "", devices, devices == 1 ? "" : "s");
+    }
+    if (!json && stale) {
+        puts("It runs an older pic than the one installed now: pic remote restart starts the new one.");
     }
     if (!json && agent[0]) {
         printf("It starts at login (%s).\n", agent);
@@ -5064,6 +5346,52 @@ static int rmt_stop_cmd(void) {
         return 1;
     }
     puts("pic remote: stopped");
+    return 0;
+}
+
+/* pic remote restart: the running one starts again as the pic now installed (SIGUSR1), at its next
+ * quiet moment; waits up to 30 s for the new one's first word. One from before restarts were
+ * possible is only told how. */
+static int rmt_restart_cmd(void) {
+    char *st, *pid, *was, *v;
+    long p;
+    int done = 0;
+    if (rmt_running_now() != 1) {
+        puts("pic remote is not running");
+        return 1;
+    }
+    st = rmt_status_read();
+    pid = st ? rmt_q("SELECT json_extract(?1, '$.pid')", 1, st) : NULL;
+    was = st ? rmt_q("SELECT json_extract(?1, '$.startedMs')", 1, st) : NULL;
+    p = pid ? atol(pid) : 0;
+    free(st);
+    free(pid);
+    if (!was) {
+        fputs("pic remote: the one running is too old to restart itself: pic remote stop, then turn it on again with /rc "
+              "(s) or pic remote\n",
+              stderr);
+        return 1;
+    }
+    if (p <= 1 || kill((pid_t)p, SIGUSR1) != 0) {
+        free(was);
+        fputs("pic remote: cannot tell which process is pic remote (no ~/.pic/remote.status)\n", stderr);
+        return 1;
+    }
+    for (int i = 0; i < 600 && !done; i++) {
+        struct timespec ts = {0, 50000000L};
+        (void)nanosleep(&ts, NULL);
+        st = rmt_status_read();
+        v = st ? rmt_q("SELECT json_extract(?1, '$.startedMs')", 1, st) : NULL;
+        done = v && strcmp(v, was) != 0;
+        free(v);
+        free(st);
+    }
+    free(was);
+    if (!done) {
+        fputs("pic remote: it has not restarted within 30 s (it waits for what it is doing to finish)\n", stderr);
+        return 1;
+    }
+    puts("pic remote: restarted");
     return 0;
 }
 
@@ -5166,6 +5494,9 @@ int pic_remote_main(const pic_remote_options *o, int argc, char **argv) {
     if (strcmp(argv[0], "stop") == 0 && argc == 1) {
         return rmt_stop_cmd();
     }
+    if (strcmp(argv[0], "restart") == 0 && argc == 1) {
+        return rmt_restart_cmd();
+    }
     if (strcmp(argv[0], "pair") == 0 && (argc == 1 || (argc == 2 && strcmp(argv[1], "--pipe") == 0))) {
         if (argc == 1 && !isatty(STDIN_FILENO)) {
             fputs("pic remote: pair asks for a yes on the terminal\n", stderr);
@@ -5182,6 +5513,6 @@ int pic_remote_main(const pic_remote_options *o, int argc, char **argv) {
     if (strcmp(argv[0], "reset") == 0 && argc == 1) {
         return rmt_reset();
     }
-    fputs("usage: pic remote [pair | devices | status | stop | install | uninstall | unpair ID | unpair --all | reset]\n", stderr);
+    fputs("usage: pic remote [pair | devices | status | stop | restart | install | uninstall | unpair ID | unpair --all | reset]\n", stderr);
     return 2;
 }
