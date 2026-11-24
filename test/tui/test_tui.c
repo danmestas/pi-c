@@ -532,6 +532,21 @@ static void test_render(void)
     render_expect("finish", "\r\n" SHOW);
     tui_render_free(r);
 
+    /* A row that wraps: no line break after it, and it is rewritten with the row it runs into. */
+    r = tui_render_new(rfd[1]);
+    {
+        const char *w1[] = {"t", ("aaaa" TUI_ROW_WRAPS), "bb", "k"};
+        const char *w2[] = {"t", ("aaaa" TUI_ROW_WRAPS), "cc", "k"};
+        tui_render_draw(r, w1, 4, -1, 0, 24);
+        render_expect("a wrapping row has no line break after it", SYNC_ON HIDE "t\r\naaaa" TUI_ROW_WRAPS "bb\r\nk" SYNC_OFF);
+        tui_render_draw(r, w2, 4, -1, 0, 24);
+        render_expect("its continuation changed: both rows are written again",
+                      SYNC_ON HIDE "\x1b[2A" "\r\x1b[J" "aaaa" TUI_ROW_WRAPS "cc\r\nk" SYNC_OFF);
+    }
+    tui_render_finish(r);
+    render_expect("finish after a wrapped row", "\r\n" SHOW);
+    tui_render_free(r);
+
     /* An empty live area: commit just writes the lines. */
     r = tui_render_new(rfd[1]);
     tui_render_commit(r, done, 1);

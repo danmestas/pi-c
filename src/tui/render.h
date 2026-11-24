@@ -22,6 +22,11 @@ void tui_render_free(tui_render *r);
  * the terminal has rows: only the last rows-1 are drawn. 0, or -1 on a
  * write error. */
 int tui_render_draw(tui_render *r, const char *const *lines, size_t n, int crow, int ccol, int rows);
+/* A line ending in this (a reset) fills the whole width and runs into the
+ * next one: no line break is written between them, the terminal wraps them
+ * itself, so its own selection takes them as one line (a link too long for
+ * the window). The dock's rows in fullscreen, any row in regular mode. */
+#define TUI_ROW_WRAPS "\x1b[0;0m"
 
 /* Writes lines[0..n) permanently above the live area (they scroll into the
  * terminal's history and are never redrawn), then redraws the live area

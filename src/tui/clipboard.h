@@ -30,7 +30,8 @@ int tui_clipboard_read(tui_clip *c);
 void tui_clip_free(tui_clip *c);
 /* Puts T[0..n) on the system clipboard with the platform's own command
  * (pbcopy on macOS; wl-copy, else xclip or xsel, on Linux): 0, or -1 when
- * there is none (or PIC_NO_NATIVE_CLIPBOARD is set). */
+ * there is none (or PIC_NO_NATIVE_CLIPBOARD is set) or it failed. Dev builds
+ * run PIC_TEST_CLIPBOARD_CMD instead, the tests' stand-in. */
 int tui_clipboard_write(const char *t, size_t n);
 
 #endif

@@ -2,9 +2,11 @@
 # /rc (/remote-control) in the terminal interface, against the test relay (test/pic/fake_relay.c)
 # and a scripted phone (test/pic/fake_phone.c). With no phone paired, /rc goes straight to pairing:
 # the pairing QR code, nothing of ssh, and the invite setting named only when pairing needs it.
-# With a phone paired, /rc turns pic remote on and shows the phone page's address for this
-# conversation and its QR code, and the footer says "remote on". /rc ssh and pic rc --ssh are the
-# ssh path, as text. pic rc prints the phone's address.
+# With a phone paired, /rc turns pic remote on and is two lines and a line of keys: on or off, and
+# the phone page's address for this conversation, already on the clipboard (a stand-in command
+# here; OSC 52 over ssh) and whole for the terminal's own selection in a narrow window. The
+# phones, the QR code and pairing are behind d, q and p, and the footer says "remote on". /rc ssh
+# and pic rc --ssh are the ssh path, as text. pic rc prints the phone's address.
 # Usage: test/tui/rc.sh [--no-faults]
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
@@ -20,6 +22,8 @@ export HOME="$T/home"
 mkdir -p "$HOME/.pic" "$T/ws" "$T/slog"
 export ANTHROPIC_API_KEY=pic-rc-test-key PIC_MODEL_CATALOG=offline PIC_PI_EXPORT=0
 export PIC_NO_NATIVE_CLIPBOARD=1 # never the real clipboard
+export TERM=xterm-256color # a real terminal always sets it; CI runners do not
+unset SSH_CONNECTION SSH_CLIENT SSH_TTY TMUX
 export FAKE_RELAY_BEAT_MS=60000 # a quiet relay: connected must not wait for its first comment
 unset PIC_TEST_PASSPHRASE PIC_KEY_FD PIC_TEST_KEYCHAIN # a test's HOME: the store's key is a file there, no passphrase
 pids=
@@ -63,7 +67,7 @@ pic() { "$PIC" --db "$T/j.sqlite" --workspace "$T/ws" --model fake/m "$@"; }
 drive() { # NAME COLS ROWS [pic args]: the terminal interface on the script on stdin
     name=$1 cols=$2 rows=$3
     shift 3
-    "$DRIVE" "$T/$name.tx" "$cols" "$rows" "$PIC" --tui-mode regular --db "$T/j.sqlite" --workspace "$T/ws" --model fake/m "$@" ||
+    "$DRIVE" "$T/$name.tx" "$cols" "$rows" "$PIC" --tui-mode "${MODE:-regular}" --db "$T/j.sqlite" --workspace "$T/ws" --model fake/m "$@" ||
         fail "$name: $(plain "$T/$name.tx" | grep -v '^\s*$' | tail -12)"
 }
 "$PIC" settings remote.relay "$BASE" > /dev/null
@@ -84,7 +88,7 @@ expect Remote control over ssh
 expect then run: cd
 expect Remote Login
 send c
-expect Copied the command
+expect Sent the command to the terminal's clipboard
 send \e
 wait 300
 send \x04\x04
@@ -111,9 +115,9 @@ EOF2
 drive pairing 100 50 <<EOF2
 expect pic fake/m
 send /rc\r
-expect Scan this with your phone's camera to pair it
+expect Scan this with the phone's camera
 expect /#p1.
-expect in its menu
+expect check its six digits here
 send \e
 wait 500
 send /hotkeys\r
@@ -160,38 +164,132 @@ qrows=$(grep -c -e '▀' -e '▄' -e '█' "$T/paired.out")
 grep -qF 'pic remote is not running' "$T/paired.out" || fail "pic rc: running: $(cat "$T/paired.out")"
 printf 'PASS: pic rc prints the phone page address for the conversation and its QR code\n'
 
+# The clipboard here is a command that keeps what it is given.
+printf '#!/bin/sh\ncat > "%s/clip"\n' "$T" > "$T/clipcmd"
+chmod +x "$T/clipcmd"
+export PIC_TEST_CLIPBOARD_CMD="$T/clipcmd" # exported, not set on a call: sh keeps a function call's assignments
+sgr() { perl -pe 's/\e\[[0-9;]*m//g' "$1"; } # the colours out, the cursor's moves and line breaks kept
+
 drive paired 120 50 -c <<EOF2
 expect pic fake/m
 send /rc\r
-expect ● Remote control is on
-expect It does not start when you log in
-expect Open this conversation on your phone
+expect ● Remote control is on · link copied to the clipboard
 expect /#s=
+expect c copy · q QR code · p pair · d devices · s turn off · /rc ssh · esc close
+send d
+expect Paired phones
 expect Test Phone
-expect ssh instead: /rc ssh
-send c
-expect Copied the link
+expect does not start when you log in
+send \e
+expect c copy
+send q
+expect for a phone's camera
+send x
+expect c copy
 send \r
 wait 300
 expect remote on
 send \x04\x04
 EOF2
 plain "$T/paired.tx" > "$T/paired.txt"
-grep -q '▀' "$T/paired.tx" || fail "paired: no QR code drawn"
+[ "$(cat "$T/clip")" = "$LINK" ] || fail "paired: the clipboard has $(cat "$T/clip"), not $LINK"
+grep -q '▀' "$T/paired.tx" || fail "paired: q drew no QR code"
 ! grep -qE 'ssh://|Remote Login|then run:' "$T/paired.txt" || fail "paired: ssh on the screen"
 ! grep -qF 'Run pic remote' "$T/paired.txt" || fail "paired: tells to run pic remote while it runs"
+! grep -aq "$(printf '\033]52;c;')" "$T/paired.tx" || fail "paired: OSC 52 sent though the clipboard command worked"
 "$PIC" remote status > "$T/status.out"
 grep -qF 'connected to' "$T/status.out" || fail "status: $(cat "$T/status.out")"
-printf 'PASS: /rc with a phone paired: remote on and connected at once, the link and its QR code, no ssh\n'
+printf 'PASS: /rc with a phone paired: remote on and connected at once, and the link, copied through the clipboard command\n'
+printf 'PASS: the phones and the login advice are behind d, the QR code behind q; Esc and any key come back\n'
 printf 'PASS: the footer says remote on while pic remote is connected\n'
 
-# Again, with remote on: s turns it off, and the footer marker goes.
+# The two lines alone: no phones, no login advice, no QR code, and it fits a short window. The link
+# is wider than the window: no line break is written inside it, the terminal wraps it itself.
+drive short 40 12 -c <<EOF2
+expect pic fake/m
+send /rc\r
+expect ● Remote control is on
+expect close
+send z
+wait 300
+send \x04\x04
+EOF2
+plain "$T/short.tx" > "$T/short.txt"
+! grep -qF -e 'Test Phone' -e 'log in' -e 'taller' "$T/short.txt" || fail "short: more than the two lines: $(cat "$T/short.txt")"
+! grep -q '▀' "$T/short.tx" || fail "short: a QR code on /rc itself"
+[ "${#LINK}" -gt 40 ] || fail "short: the link ($LINK) fits the window, so nothing is tested"
+sgr "$T/short.tx" | grep -qF -- "$LINK" || fail "short: the link is broken across lines by pic"
+(MODE=fullscreen && drive shortfs 40 12 -c) <<EOF2 || exit 1
+expect fake/m
+send /rc\r
+expect ● Remote control is on
+expect close
+send z
+wait 300
+send \x04\x04
+EOF2
+sgr "$T/shortfs.tx" | grep -qF -- "$(printf '\033[?7h%s\033[?7l' "$LINK")" ||
+    fail "fullscreen: the link is not written as one line for the terminal to wrap"
+printf 'PASS: /rc is two lines and a line of keys in a 40x12 window; any other key closes it\n'
+printf 'PASS: a link wider than the window is one line to the terminal, inline and fullscreen\n'
+
+# Over ssh the clipboard command would fill the wrong machine's clipboard: OSC 52, and said so.
+rm -f "$T/clip"
+(export SSH_CONNECTION='10.0.0.2 5000 10.0.0.1 22' && drive overssh 120 30 -c) <<EOF2 || exit 1
+expect pic fake/m
+send /rc\r
+expect ● Remote control is on · link sent to the terminal's clipboard
+send \e
+wait 300
+send \x04\x04
+EOF2
+[ ! -e "$T/clip" ] || fail "over ssh: the far machine's clipboard command ran"
+grep -aq "$(printf '\033]52;c;')" "$T/overssh.tx" || fail "over ssh: no OSC 52"
+# A clipboard command that fails: the terminal is asked, and /rc does not say copied.
+printf '#!/bin/sh\nexit 1\n' > "$T/noclip"
+chmod +x "$T/noclip"
+(export PIC_TEST_CLIPBOARD_CMD="$T/noclip" && drive noclip 120 30 -c) <<EOF2 || exit 1
+expect pic fake/m
+send /rc\r
+expect link sent to the terminal's clipboard
+send c
+wait 300
+send \e
+wait 300
+send \x04\x04
+EOF2
+grep -aq "$(printf '\033]52;c;')" "$T/noclip.tx" || fail "noclip: no OSC 52"
+if plain "$T/noclip.tx" | grep -qF 'link copied to the clipboard'; then fail "noclip: said copied though the command failed"; fi
+printf 'PASS: over ssh, or with no working clipboard command, the link goes to the terminal by OSC 52 and /rc says so\n'
+
+# /rc devices and /rc qr open those pages directly; /rc off turns it off with no panel.
+drive words 120 50 -c <<'EOF2'
+expect pic fake/m
+send /rc devices\r
+expect Paired phones
+expect Test Phone
+send \e
+wait 300
+send /rc qr\r
+expect for a phone's camera
+send \e
+wait 300
+send /rc nope\r
+expect /rc takes nothing, or pair, devices, qr, off or ssh
+send \x04\x04
+EOF2
+grep -q '▀' "$T/words.tx" || fail "/rc qr: no QR code drawn"
+[ ! -e "$T/clip" ] || fail "/rc devices or /rc qr copied the link unasked"
+printf 'PASS: /rc devices and /rc qr open the phones and the QR code\n'
+
+# Again, with remote on: s turns it off, and /rc off does too.
 drive off 120 50 -c <<'EOF2'
 expect pic fake/m
 send /rc\r
 expect ● Remote control is on
 send s
-expect Remote control is off
+expect ○ Remote control is off
+expect s turn on
 send \e
 wait 300
 send \x04\x04
@@ -199,3 +297,16 @@ EOF2
 "$PIC" remote status > "$T/status2.out"
 grep -qF 'not running' "$T/status2.out" || fail "s: $(cat "$T/status2.out")"
 printf 'PASS: s on /rc turns remote control off\n'
+drive offword 120 50 -c <<'EOF2'
+expect pic fake/m
+send /rc\r
+expect ● Remote control is on
+send \e
+wait 300
+send /rc off\r
+expect Remote control is off
+send \x04\x04
+EOF2
+"$PIC" remote status > "$T/status3.out"
+grep -qF 'not running' "$T/status3.out" || fail "/rc off: $(cat "$T/status3.out")"
+printf 'PASS: /rc off turns remote control off without the panel\n'
