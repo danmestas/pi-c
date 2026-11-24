@@ -15,6 +15,8 @@ pic auth status                                  # every key, the active one mar
 
 `--key` names a key of the provider the model belongs to (a bare `claude-` model id is
 Anthropic's); a key that provider does not have is an error, never a quiet fall back to another.
+A conversation keeps the key its replies went with: going on with it later uses that key,
+whichever is active then ([a conversation keeps its own](models.md#a-conversation-keeps-its-own)).
 
 The key `pic login` has always stored is the provider's own, named `default`. `env` is the
 provider's environment variable and `file` the key written in `models.json`, so either can be
@@ -74,7 +76,8 @@ pic never checks on its own except in the terminal interface: at start it checks
 filling in as answers arrive. A key checked in the last ten minutes, or that answered a request
 then, is not checked again unless you run `--check`; `pic auth status --refresh` is what the
 interface runs. The store's passphrase is never asked for by a background check, so a stored key is
-checked there only once a request has opened the store. Print, JSON and RPC modes never check.
+checked there only once a request has opened the store. Print, JSON and RPC modes never check on
+their own; `check_credentials` over RPC and `pic auth status --check` do when asked.
 
 ## In the terminal interface
 
@@ -106,8 +109,24 @@ never ask: the request fails with the same plain sentence, such as
 A choice in `/key` or at the prompt also replaces what `--key` chose for that provider when the
 terminal interface was started.
 
-RPC clients can list keys with `get_credentials` and choose one for their own process with
-`set_credential` ([RPC commands](../reference/rpc-commands.md)).
+## For scripts and agents
+
+Everything `/login` and `/key` do has a command with JSON out that needs no terminal. Each can be
+run again safely: a second run changes nothing and says `"changed":false`. No answer carries a key.
+
+| To | Shell | RPC |
+|---|---|---|
+| store an API key | `pic auth login P --api-key [--as L] --json`, key on stdin | `add_credential` |
+| list keys and what is left | `pic auth status --json` | `get_credentials` |
+| run the free checks | `pic auth status --check --json` | `check_credentials` |
+| make a key the provider's | `pic auth use P L --json` | `set_credential` with `persist` |
+| switch model, and key | `pic models use M [--key L] --json` | `set_model` with `credential` |
+| remove a key | `pic auth logout P[:L] --json` | `logout` with `label` |
+
+Without `persist`, `set_credential` and `set_model`'s `credential` hold for that RPC process only.
+A store behind a passphrase is opened over RPC with `unlock` first; until then its keys are not
+checked. The arguments are in [the CLI reference](../reference/cli.md) and [RPC
+commands](../reference/rpc-commands.md).
 
 A provider's error that quotes a key, whole or in part (its first eight or last four characters), is
 shown and kept with that part replaced by `[key]`. Provider names may not contain `:`, which

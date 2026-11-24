@@ -225,6 +225,7 @@ typedef struct {
     char ep_field[1024], ep_name[40], ep_url[256], ep_key[1024], ep_err[256];
     size_t ep_len;
     int told_remember; /* the line saying new conversations start on the model has been shown */
+    int told_model;    /* the line under the banner saying why this model has been shown */
     int kp_model; /* m at the swap prompt: the model chosen next takes the refused message */
     char *last_msg; /* the last message sent, for a refused one to go to another model */
     char mp_filter[128], default_model[160];
@@ -3335,9 +3336,48 @@ static void trash_restore(app *a, const char *what) {
     free(err);
 }
 
+static int key_model_provider(const char *model, char *out, size_t cap, pic_model *m);
+
+/* A conversation taken up goes on with its own model, key and thinking level (from pic sessions
+ * --json), unless --model was given; one that cannot be had now is said, with the model it goes on
+ * with and how to change it: never another model in silence. */
+static void tui_resume_choice(app *a, const char *model, const char *credential, const char *thinking) {
+    char why[400], label[PIC_CRED_LABEL_CAP] = "", named[PIC_CRED_LABEL_CAP + 16] = "";
+    const char *colon = credential ? strchr(credential, ':') : NULL;
+    pic_model m;
+    pic_cred_used inuse;
+    if (a->o->model_named || !model || !*model) {
+        if (a->o->model_note && !a->told_model) {
+            a->told_model = 1;
+            notice(a, strncmp(a->o->model_note, "No key", 6) == 0 ? YELLOW : DIM, "%s", a->o->model_note);
+        }
+        return;
+    }
+    a->told_model = 1;
+    if (colon) {
+        (void)snprintf(label, sizeof label, "%s", colon + 1);
+    }
+    if (pic_model_usable(model, label, why, sizeof why) != PIC_MODEL_USABLE) {
+        notice(a, YELLOW, "%s; it goes on with %s: /model picks another model, /login adds a key", why, a->model);
+        return;
+    }
+    (void)snprintf(a->model, sizeof a->model, "%s", model);
+    if (thinking && *thinking) {
+        (void)snprintf(a->think_level, sizeof a->think_level, "%s", thinking);
+    }
+    if (label[0] && key_model_provider(model, a->key_run_provider, sizeof a->key_run_provider, &m) == 0) {
+        if (pic_cred_active(m.provider, m.key_env, m.key_literal, &inuse) != 0 || strcmp(inuse.label, label) != 0) {
+            (void)snprintf(named, sizeof named, ", key \"%s\"", label);
+        }
+        (void)snprintf(a->key_run, sizeof a->key_run, "%s", label);
+        (void)pic_cred_override(m.provider, label);
+    }
+    notice(a, DIM, "model %s%s (this conversation's own; /model to change)", model, named);
+}
+
 static void resume(app *a, const char *id) {
     const char *args[] = {"sessions", "--json", NULL};
-    char *out = NULL;
+    char *out = NULL, *own_model = NULL, *own_key = NULL, *own_level = NULL;
     if (a->conversation[0] && strcmp(a->conversation, id) != 0 && !a->working) {
         hook_end(a, "other");
     }
@@ -3361,6 +3401,11 @@ static void resume(app *a, const char *id) {
             if (lid && strcmp(lid, id) == 0 && title) {
                 (void)snprintf(a->conv_title, sizeof a->conv_title, "%s", title);
             }
+            if (lid && strcmp(lid, id) == 0 && !own_model) {
+                own_model = jget(a, line, "$.model");
+                own_key = jget(a, line, "$.credential");
+                own_level = jget(a, line, "$.thinking");
+            }
             if (lid && strcmp(lid, id) == 0 && pending && !a->working && jnum(a, line, "$.live") != 1) {
                 /* not one another pic is running now: the follower shows that one running */
                 (void)snprintf(a->unfinished, sizeof a->unfinished, "%s", pending);
@@ -3375,6 +3420,10 @@ static void resume(app *a, const char *id) {
     }
     free(out);
     notice(a, DIM, "\xe2\x94\x80 continuing %s \xe2\x94\x80", id);
+    tui_resume_choice(a, own_model, own_key, own_level);
+    free(own_model);
+    free(own_key);
+    free(own_level);
     app_show_history(a);
     if (a->unfinished[0]) { /* a crash cut it off: "a run that dies is picked up by the next pic" */
         notice(a, YELLOW, "the last request was interrupted: Enter to resume, Esc to drop it");
@@ -9402,7 +9451,8 @@ static void startup_header(app *a) {
     char *ctx = cl_ask("get_context_files", "", NULL, 0);
     size_t n = 0, cap;
     notice(a, BOLD, "pic %s", a->model);
-    if (a->o->model_note) {
+    if (a->o->model_note && !(a->o->resume && !a->o->model_named)) { /* resume says why, from the conversation */
+        a->told_model = 1;
         notice(a, strncmp(a->o->model_note, "No key", 6) == 0 ? YELLOW : DIM, "%s", a->o->model_note);
     }
     tui_startup_hints(hints, sizeof hints);
