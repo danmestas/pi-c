@@ -4,7 +4,8 @@
 # entered to where it is last left). Fails, naming the frame, when
 #   - the screen is cleared (ED 2) after the first frame;
 #   - anything that draws (text, a cursor move) is written outside a
-#     synchronized update (DECSET 2026);
+#     synchronized update (DECSET 2026); a bell, an OSC (the title, a desktop
+#     notification) and mode changes draw nothing and may be anywhere;
 #   - a row is written whose cells (character and style) come out as they were,
 #     in a frame that did not clear the screen.
 # Cells are modelled as screen.pl does: cursor moves (CUP, CR), EL, ED 2,
@@ -74,6 +75,8 @@ while (length $in) {
         $style =~ s/^;//;
     } elsif ($in =~ s/^\e\[[0-9;?<>=!\$ ]*[\@-~]// || $in =~ s/^\e\][^\a\e]*(?:\a|\e\\)// || $in =~ s/^\e[^\[\]]//) {
         # not modelled
+    } elsif ($in =~ s/^[\x00-\x09\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]//) {
+        # a control that draws nothing (the bell of a reply's end), wherever it is written
     } elsif ($in =~ s/^\r//) {
         ($x, $pending) = (0, 0);
     } elsif ($in =~ s/^\n//) {

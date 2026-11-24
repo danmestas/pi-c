@@ -119,11 +119,15 @@ cases() {
 # ---- A. during a reply --------------------------------------------------------
 # F2 while the reply streams: the panel is on screen, the reply's last words
 # still arrive, and the server saw one whole request and no cancel. Then with
-# TERM unset and LC_ALL=C, as the forge runs.
+# TERM unset and LC_ALL=C, as the forge runs. The window has lost focus, so the
+# reply's end rings the bell and asks for a notification (on a slow machine a
+# turn over ten seconds does that anyway), written outside any frame: waiting
+# for it is waiting for the request to end, and case J sees it.
 case_a() {
     serve "$1" "slow:$T0/long.sse:60"
     drive "$1" <<EOF
 expect pic fake/m
+send \e[O
 send go\r
 expect row 05
 send $F2
@@ -131,6 +135,7 @@ expect type to filter
 expect Default model
 $(open_sees row 40)
 expect ↓99
+expect reply ready
 send \e
 wait 150
 send Xtyped-later
@@ -429,6 +434,7 @@ printf 'PASS: I. resizing while open and streaming, down to 8x2 and back, leaves
 # Case A's fullscreen frames, the reply streaming behind the box: no clear after
 # the first frame, every frame one synchronized update, no row written whose
 # cells did not change.
+grep -aqF "$(printf '\a\033]9;pic: reply ready')" "$T/a.tx" || fail "J: no done signal to check frames around"
 perl "$HERE/frames.pl" 80 24 < "$T/a.tx" > "$T/a.frames" || fail "J: $(cat "$T/a.frames")"
 printf 'PASS: J. %s\n' "$(cat "$T/a.frames")"
 
