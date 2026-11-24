@@ -14,7 +14,8 @@ mode](../manual/rpc.md).
 | `new_session` | start a new conversation |
 | `get_state` | the session's state |
 | `get_messages` | the conversation's messages |
-| `set_model` | switch model; applies from the next request; `persist: true` also saves it as the model new conversations start on; pic's `credential`: a key label of the model's provider, used from the next request (saved too with `persist`) |
+| `set_model` | switch model; applies from the next request; `persist: true` also saves it as the model new conversations start on; pic's `credential`: a key label of the model's provider, used from the next request (saved too with `persist`); pic's `profile`: a profile's name in place of `provider` and `modelId`, with its key and thinking level |
+| `get_profiles` | pic's: `data.profiles`, each one's `name`, `model`, `credential` (`provider:label` or null) and `thinking` |
 | `cycle_model` | the next model |
 | `get_available_models` | models whose provider has a key, then the saved endpoints' models, which carry `endpoint` |
 | `set_thinking_level` | set the thinking level; applies from the next request |

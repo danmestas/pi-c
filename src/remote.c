@@ -1369,6 +1369,7 @@ typedef struct {
     int jx;
     char conv[64];
     char model[256], thinking[32];
+    char key[PIC_CRED_LABEL_CAP]; /* the key, by label, of the model's provider (set_credential); "" none */
 } rmt_choice;
 
 typedef struct {
@@ -2300,6 +2301,25 @@ static void rmt_query(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char 
             }
         }
         sqlite3_finalize(q);
+        if (data) { /* the key the next request goes with: the phone's choice, else the conversation's own */
+            rmt_choice *c = rmt_choice_find(st, jx, conv);
+            char model[256], thinking[16], label[PIC_CRED_LABEL_CAP], cred[PIC_CRED_NAME_CAP] = "", *patched;
+            int own = pic_session_choice(s, conv, model, sizeof model, thinking, sizeof thinking, label, sizeof label) == 1;
+            if (c && c->model[0]) {
+                (void)snprintf(model, sizeof model, "%s", c->model);
+            }
+            if (c && c->key[0]) {
+                (void)snprintf(label, sizeof label, "%s", c->key);
+            }
+            if ((own || (c && c->model[0])) && label[0] && strchr(model, '/')) {
+                (void)snprintf(cred, sizeof cred, "%.*s:%s", (int)(strchr(model, '/') - model), model, label);
+            }
+            patched = cred[0] ? rmt_q("SELECT json_set(?1, '$.credential', ?2)", 2, data, cred) : NULL;
+            if (patched) {
+                free(data);
+                data = patched;
+            }
+        }
         if (data && rmt_choice_find(st, jx, conv)) { /* what the next request runs on */
             char model[256], thinking[32], *patched;
             rmt_next_model(st, jx, conv, 0, model, sizeof model, thinking, sizeof thinking);
@@ -2430,7 +2450,7 @@ static void rmt_prompt(rmt_state *st, rmt_dev *d, const char *key, int jx, const
     extern char **environ;
     rmt_journal *j = st->js[jx];
     const char *sub[20], *run[16];
-    char row[96], keyenv[32], model[256] = "", thinking[32] = "";
+    char row[96], keyenv[32], model[256] = "", thinking[32] = "", keylabel[PIC_CRED_LABEL_CAP] = "";
     char **env = NULL;
     size_t ne = 0;
     int errp[2], keyfd, null, imgfd = -1;
@@ -2451,6 +2471,14 @@ static void rmt_prompt(rmt_state *st, rmt_dev *d, const char *key, int jx, const
         if (thinking[0]) {
             sub[a++] = run[b++] = "--thinking";
             sub[a++] = run[b++] = thinking;
+        }
+        {
+            rmt_choice *ch = fresh ? NULL : rmt_choice_find(st, jx, conv);
+            if (ch && ch->key[0]) { /* the phone's key for this conversation: the run's, as --key */
+                (void)snprintf(keylabel, sizeof keylabel, "%s", ch->key);
+                run[b++] = "--key";
+                run[b++] = keylabel;
+            }
         }
         sub[a++] = "submit";
         sub[a++] = row;
@@ -2714,6 +2742,14 @@ static void rmt_compact(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const cha
     (void)snprintf(c->conv, sizeof c->conv, "%s", conv);
 }
 
+/* Whether SQL (one ?1, the payload) answers 1. */
+static int rmt_q_bool(const char *sql, const char *payload) {
+    char *v = rmt_q(sql, 1, payload);
+    int yes = v && strcmp(v, "1") == 0;
+    free(v);
+    return yes;
+}
+
 /* Answers that need no row: the conversation's stats, the levels and models a phone can pick. */
 static void rmt_ask(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *conv) {
     char model[256], thinking[32], *line = NULL;
@@ -2748,7 +2784,14 @@ static void rmt_set(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *c
         char *name = rmt_q("SELECT CASE WHEN json_type(?1, '$.provider') = 'text' AND json_type(?1, '$.modelId') = 'text' THEN"
                            " json_extract(?1, '$.provider') || '/' || json_extract(?1, '$.modelId') END",
                            1, e->payload);
+        char *profile = rmt_q("SELECT CASE json_type(?1, '$.profile') WHEN 'text' THEN json_extract(?1, '$.profile') END", 1, e->payload);
+        char pmodel[200] = "", pkey[PIC_CRED_LABEL_CAP] = "", plevel[16] = "";
         char *obj = NULL;
+        if (profile && pic_profile_get(profile, pmodel, sizeof pmodel, pkey, sizeof pkey, plevel, sizeof plevel)) {
+            free(name); /* pic's: a profile's model, key and level */
+            name = strdup(pmodel);
+        }
+        free(profile);
         if (name && st->o->ask) { /* one of the available models, as Pi's set_model requires */
             char *all = st->o->ask(st->js[jx]->workspace, name, "{\"type\":\"get_available_models\"}");
             obj = all ? rmt_q("SELECT value FROM json_each(?1, '$.data.models') WHERE json_extract(value, '$.provider') || '/' ||"
@@ -2768,10 +2811,41 @@ static void rmt_set(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *c
         } else {
             rmt_choice *c = rmt_choice_get(st, jx, conv);
             (void)snprintf(c->model, sizeof c->model, "%s", name);
+            (void)snprintf(c->key, sizeof c->key, "%s", pkey); /* a model alone: its provider's key, by its rules */
+            if (plevel[0]) {
+                (void)snprintf(c->thinking, sizeof c->thinking, "%s", plevel);
+            }
             line = rmt_pi_response(e->payload, t, 1, obj, NULL);
         }
         free(obj);
         free(name);
+    } else if (strcmp(t, "set_credential") == 0) {
+        /* the key this conversation's next requests use; persist: the provider's saved key, as pic auth use */
+        char *provider = rmt_q("SELECT CASE json_type(?1, '$.provider') WHEN 'text' THEN json_extract(?1, '$.provider') END", 1, e->payload);
+        char *label = rmt_q("SELECT CASE json_type(?1, '$.label') WHEN 'text' THEN json_extract(?1, '$.label') END", 1, e->payload);
+        char probe[128], err[PIC_ERR_CAP], model[256], thinking[32];
+        pic_model m;
+        (void)snprintf(probe, sizeof probe, "%s/x", provider ? provider : "");
+        rmt_next_model(st, jx, conv, 0, model, sizeof model, thinking, sizeof thinking);
+        if (!provider || !label || pic_model_resolve(probe, &m, err, sizeof err) != 0 || strcmp(m.provider, provider) != 0) {
+            line = rmt_pi_response(e->payload, t, 0, NULL, "set_credential needs a provider pic knows and a label");
+        } else if (!pic_cred_has(provider, label, m.key_env, m.key_literal)) {
+            (void)snprintf(err, sizeof err, "%.64s has no key named \"%.40s\"", provider, label);
+            line = rmt_pi_response(e->payload, t, 0, NULL, err);
+        } else if (rmt_q_bool("SELECT json_extract(?1, '$.persist')", e->payload) && st->o->ask) {
+            line = st->o->ask(st->js[jx]->workspace, model, e->payload);
+        } else {
+            rmt_choice *c = rmt_choice_get(st, jx, conv);
+            char data[200];
+            if (!c->model[0] && strncmp(model, provider, strlen(provider)) == 0 && model[strlen(provider)] == '/') {
+                (void)snprintf(c->model, sizeof c->model, "%s", model);
+            }
+            (void)snprintf(c->key, sizeof c->key, "%s", label);
+            (void)snprintf(data, sizeof data, "{\"provider\":\"%s\",\"label\":\"%s\",\"persist\":false}", provider, label);
+            line = rmt_pi_response(e->payload, t, 1, data, NULL);
+        }
+        free(provider);
+        free(label);
     } else if (strcmp(t, "set_thinking_level") == 0) {
         char *level = rmt_q("SELECT CASE json_type(?1, '$.level') WHEN 'text' THEN json_extract(?1, '$.level') END", 1, e->payload);
         if (!level || pic_thinking_index(level) < 0) {
@@ -2930,9 +3004,11 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
         free(behavior);
         free(images);
     } else if (strcmp(t, "get_session_stats") == 0 || strcmp(t, "get_available_thinking_levels") == 0 ||
-               strcmp(t, "get_available_models") == 0) {
-        rmt_ask(st, d, e, jx, conv);
-    } else if (strcmp(t, "set_model") == 0 || strcmp(t, "set_thinking_level") == 0 || strcmp(t, "set_session_name") == 0) {
+               strcmp(t, "get_available_models") == 0 || strcmp(t, "get_credentials") == 0 ||
+               strcmp(t, "check_credentials") == 0 || strcmp(t, "get_profiles") == 0) {
+        rmt_ask(st, d, e, jx, conv); /* get_credentials and the rest: names, kinds, states and numbers, never a key */
+    } else if (strcmp(t, "set_model") == 0 || strcmp(t, "set_thinking_level") == 0 || strcmp(t, "set_session_name") == 0 ||
+               strcmp(t, "set_credential") == 0) {
         rmt_set(st, d, e, jx, conv);
     } else if (strcmp(t, "compact") == 0) {
         rmt_compact(st, d, e, jx, conv);

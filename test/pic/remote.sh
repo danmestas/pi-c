@@ -786,6 +786,7 @@ SESSC="$DB/$SIDC"
 sed 's/"models":\[{"id":"m"}\]/"models":[{"id":"m"},{"id":"m2","reasoning":true}]/' "$PIC_MODELS_FILE" > "$T/models-c.json"
 export PIC_MODELS_FILE="$T/models-c.json"
 E2=$(q "SELECT min(seq) - 1 FROM pic_entry WHERE submission_id = (SELECT min(id) + 1 FROM pic_submission)")
+pic profiles set quick --model fake/m --thinking low > /dev/null 2> "$T/prof.err" || fail "profile: $(cat "$T/prof.err")"
 kill "$RP"
 gone "$RP"
 remote
@@ -839,6 +840,21 @@ expect "command":"prompt","success":true
 expect "status":"answered"
 cmd k-ctl-state-000002 {"type":"command","session":"$SESSC","key":"k-ctl-state-000002","payload":{"type":"get_state"}}
 expect "model":{"provider":"fake","id":"m2"},"thinkingLevel":"high"
+cmd k-ctl-creds-000001 {"type":"command","session":"$SESSC","key":"k-ctl-creds-000001","payload":{"type":"get_credentials"}}
+expect "command":"get_credentials","success":true,"data":{"credentials":[
+seen "provider":"fake","label":"env","kind":"env"
+cmd k-ctl-setkey-00001 {"type":"command","session":"$SESSC","key":"k-ctl-setkey-00001","payload":{"type":"set_credential","provider":"fake","label":"env"}}
+expect "command":"set_credential","success":true,"data":{"provider":"fake","label":"env","persist":false}
+cmd k-ctl-badkey-00001 {"type":"command","session":"$SESSC","key":"k-ctl-badkey-00001","payload":{"type":"set_credential","provider":"fake","label":"nosuch"}}
+expect "error":"fake has no key named \"nosuch\""
+cmd k-ctl-state-000003 {"type":"command","session":"$SESSC","key":"k-ctl-state-000003","payload":{"type":"get_state"}}
+expect "credential":"fake:env"
+cmd k-ctl-profs-000001 {"type":"command","session":"$SESSC","key":"k-ctl-profs-000001","payload":{"type":"get_profiles"}}
+expect "profiles":[{"name":"quick","model":"fake/m","credential":null,"thinking":"low"}]
+cmd k-ctl-setprof-0001 {"type":"command","session":"$SESSC","key":"k-ctl-setprof-0001","payload":{"type":"set_model","profile":"quick"}}
+expect "command":"set_model","success":true,"data":{"id":"m"
+cmd k-ctl-state-000004 {"type":"command","session":"$SESSC","key":"k-ctl-state-000004","payload":{"type":"get_state"}}
+expect "model":{"provider":"fake","id":"m"},"thinkingLevel":"low"
 EOS
 i=0
 until [ -e "$T/ph1/go-status" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "controls: $(cat "$T/ph1.run")"; sleep 0.05; done
@@ -853,7 +869,8 @@ done_ok $PR controls
 [ "$(q "SELECT model || ' ' || thinking FROM pic_submission WHERE request_key LIKE 'rc:%:k-ctl-prompt-00001'")" = 'fake/m2 high' ] ||
     fail "controls: the request's model: $(q "SELECT model, thinking FROM pic_submission WHERE request_key LIKE 'rc:%'")"
 [ "$(q "SELECT model FROM pic_submission WHERE request_key NOT LIKE 'rc:%' ORDER BY id DESC LIMIT 1")" = fake/m ] || fail "controls: earlier requests"
-printf 'PASS: controls from the phone: models and levels, a choice the next request records, stats, the name, delete and undo, compaction once; marks say where earlier requests start; the status names the phone and its conversation\n'
+! grep -aqF "$ANTHROPIC_API_KEY" "$T/ph1.run" || fail "controls: a key reached the phone"
+printf 'PASS: controls from the phone: models and levels, a choice the next request records, stats, the name, delete and undo, compaction once; the keys with their state and a key for the conversation, never a key itself; profiles; marks say where earlier requests start; the status names the phone and its conversation\n'
 kill "$spid" 2> /dev/null
 export PIC_MODELS_FILE="$T/models$n.json"
 
