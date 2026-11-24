@@ -74,6 +74,30 @@ reaches the model with its middle cut out, and the whole text is kept: the notic
 Under the `offline` setting MCP servers are still called: a server is something you added, not a
 request pic makes on its own.
 
+## A project's servers
+
+In a [trusted](prompts-and-skills.md#trust) workspace pic also reads the project's own servers from
+`.mcp.json` (Claude Code's file) and `.pic/mcp.json`, in the `mcpServers` shape; a server in
+`.pic/mcp.json` wins over one of the same name in `.mcp.json`, and either replaces a server of yours
+with that name. An entry with no `command`, `url` or `type` changes only your server of its name:
+`"enabled": false` turns it off in this project, and `exposure` sets how its tools are offered. pic
+never writes these files, and its own commands cannot remove or turn off a project's server: change
+the file. Their headers and environment are the file's, so keep secrets out of them with `${NAME}`
+references, read when the server is called. In a workspace that is not trusted they are ignored.
+
+A project's server is listed, and its tools saved for that workspace, by `pic mcp list` or `r` in
+`/mcp`; until then, and again after its entry changes, its tools are not offered.
+
+## The /mcp screen
+
+`/mcp` in the terminal interface shows the servers in the settings panel's frame: those that need
+attention first, then the connected ones with their tool count and MCP revision, then those turned
+off. Opening it connects to each server again in the background, and the rows change as they
+answer. Enter lists the selected server's tools, `r` reconnects every server, `e` turns one off or
+on (its tools leave or join requests from the next one), `d` removes one after `y`, and `a` (or the
+last row) puts `/mcp add ` in the editor: `/mcp add` takes the same arguments as `pic mcp add` and
+waits while it connects.
+
 ## Commands
 
 - `pic mcp list` connects to each server, lists its tools again and prints its state; it exits 1

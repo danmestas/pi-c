@@ -111,6 +111,11 @@ across calls. Its tools are `sequential`, so a reply's calls to it run in pic it
 on one process kept for the rest of the request and stopped at exit (stdin closed, then SIGTERM and
 SIGKILL to its group); it is reported to `pic ps` as kind `mcp`.
 
+`/mcp` (`src/tui/app.c`) is the settings panel's frame with rows from `get_mcp_servers`. It
+reconnects through a `pic mcp list` child, so a slow server never holds the screen, and asks
+`set_mcp_server_enabled`, `remove_mcp_server` and `add_mcp_server` in process; the interface never
+links mcp.c.
+
 ## Where the manual's facts are kept
 
 - Lapse compaction: `pic_generation.reason` (`lapse`), `idle_seconds` and `context_tokens`. Every cold
@@ -143,7 +148,10 @@ SIGKILL to its group); it is reported to `pic ps` as kind `mcp`.
   `env_names` are JSON arrays of names only. `sealed` is one JSON object, `{"origin", "headers":
   [[name, value]], "env": [[name, value]]}`, sealed under the AAD `mcp-server:NAME`; `pic auth
   rekey` reseals it and `pic auth reset` clears it. `tools` is the last `tools/list` as given,
-  `era` the revision spoken.
+  `era` the revision spoken. A trusted project's servers are read from its files each time and
+  their listings kept in `picu_mcp_project(workspace, name, entry, era, tools, listed_ms, error)`,
+  keyed by the workspace's real path; the cached `tools` count only while `entry` (the file's
+  entry, as `json()` normalises it) is unchanged.
 - Skill use, for ranking the skill list under its budget: `picu_skill_use(name, path, uses,
   last_ms)` in `~/.pic/pic.sqlite`, keyed by the skill's name and the path it was discovered at.
   skills.c adds a row on `/skill:NAME` and, through the tools' read observer

@@ -104,6 +104,10 @@ static const char schema[] =
     " env_names TEXT NOT NULL DEFAULT '[]', sealed BLOB, description TEXT, exposure TEXT,"
     " timeout INTEGER NOT NULL DEFAULT 60, enabled INTEGER NOT NULL DEFAULT 1, era TEXT, tools TEXT NOT NULL DEFAULT '[]',"
     " added_ms INTEGER NOT NULL, listed_ms INTEGER, error TEXT);"
+    /* A trusted project's MCP servers (mcp.c): the tool list its entry (as the project file has it)
+     * last gave, per workspace; listed again when the entry changes. */
+    "CREATE TABLE IF NOT EXISTS picu_mcp_project(workspace TEXT NOT NULL, name TEXT NOT NULL, entry TEXT NOT NULL,"
+    " era TEXT, tools TEXT NOT NULL DEFAULT '[]', listed_ms INTEGER, error TEXT, PRIMARY KEY(workspace, name));"
     "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('schema_version', '" USERDB_VERSION "');";
 
 static int home_path(const char *name, char *out, size_t cap) {

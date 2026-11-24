@@ -265,3 +265,54 @@ if [ "$FAULTS" = yes ]; then
     done
     printf 'PASS: a crashed stdio write is outcome unknown, and its server ends with pic\n'
 fi
+
+# ---- a trusted project's own servers: read, never written; untrusted, ignored ------------------
+mkdir -p "$T/ws/.pic" "$T/sp"
+printf '{"mcpServers":{"proj":{"command":"%s","args":["--stdio","%s",120,"modern"],"env":{"FAKE_MCP_TOKEN":"${PROJ_TOKEN}"}},"old":{"enabled":false}}}\n' \
+    "$MCP" "$T/sp" > "$T/ws/.mcp.json"
+printf '{"mcpServers":{"proj":{"command":"%s","args":["--stdio","%s","120","modern"],"env":{"FAKE_MCP_TOKEN":"${PROJ_TOKEN}"},"description":"from pic'"'"'s file"}}}\n' \
+    "$MCP" "$T/sp" > "$T/ws/.pic/mcp.json"
+cp "$T/ws/.mcp.json" "$T/before.mcp.json"
+cp "$T/ws/.pic/mcp.json" "$T/before.pic.json"
+pic mcp list > "$T/l" 2>&1 || :
+grep -q '^proj ' "$T/l" && fail "an untrusted project's server was listed"
+grep -q '^old .*disabled' "$T/l" && fail "an untrusted project's override was applied"
+pic trust yes > /dev/null || fail "trust"
+PROJ_TOKEN=proj-token-1 pic mcp list > "$T/l" 2>&1 || :
+grep -q '^proj  *stdio  *2026-07-28  *project  *7 tools  connected' "$T/l" || fail "the project's server: $(cat "$T/l")"
+grep -q '^old .*disabled' "$T/l" || fail "the project's override did not turn old off: $(cat "$T/l")"
+grep -qx proj-token-1 "$T/sp/env" || fail "the project's \${PROJ_TOKEN} did not reach its server"
+pic mcp get proj | grep -q "from: .*/\.pic/mcp\.json" || fail "the later file did not win: $(pic mcp get proj)"
+pic mcp remove proj 2> "$T/e" && fail "a project's server was removed"
+grep -q "pic does not change that file" "$T/e" || fail "remove proj said: $(cat "$T/e")"
+fresh
+printf 'tool raw mcp__proj__echo {"text":"p"}\ntext done\n' > "$T/s11"
+pic submit job 'project' > /dev/null
+PROJ_TOKEN=proj-token-2 pic run --script "$T/s11" > /dev/null 2> "$T/e" || fail "run project: $(cat "$T/e")"
+declared | grep -q 'mcp__proj__echo' || fail "the project's tools were not declared: $(declared)"
+declared | grep -q 'mcp__old__' && fail "a server the project turned off was declared: $(declared)"
+pic dump | grep -q '^effect 1 .* mcp__proj__echo done safe=1 ' || fail "project call: $(pic dump | grep '^effect')"
+cmp -s "$T/ws/.mcp.json" "$T/before.mcp.json" && cmp -s "$T/ws/.pic/mcp.json" "$T/before.pic.json" ||
+    fail "a project file was written"
+pic trust no > /dev/null
+rm -rf "$T/ws/.mcp.json" "$T/ws/.pic/mcp.json"
+printf 'PASS: a trusted project'"'"'s .mcp.json and .pic/mcp.json are read, never written\n'
+
+# ---- the RPC commands behind /mcp ---------------------------------------------------------------
+rpc() { printf '%s\n' "$1" | "$PIC" --db "$DB" --workspace "$T/ws" --mode rpc 2>/dev/null | grep '"type":"response"'; }
+rpc '{"id":"g","type":"get_mcp_servers"}' > "$T/r"
+grep -q '"success":true' "$T/r" || fail "get_mcp_servers: $(cat "$T/r")"
+grep -q '"name":"files","source":"user","transport":"stdio"' "$T/r" || fail "get_mcp_servers files: $(cat "$T/r")"
+grep -q '"env":\["FAKE_MCP_TOKEN"\]' "$T/r" || fail "get_mcp_servers env names: $(cat "$T/r")"
+grep -q '"name":"mcp__files__echo","tool":"echo","readOnly":true' "$T/r" || fail "get_mcp_servers tools: $(cat "$T/r")"
+grep -c "$SECRET2" "$T/r" | grep -qv '^0$' && fail "get_mcp_servers showed a secret"
+mkdir "$T/sr"
+rpc "{\"id\":\"a\",\"type\":\"add_mcp_server\",\"args\":[\"viarpc\",\"--\",\"$MCP\",\"--stdio\",\"$T/sr\",\"120\",\"legacy\"]}" > "$T/r"
+grep -q '"servers":\[{"name":"viarpc","count":7,"era":"2025-11-25","error":null}\]' "$T/r" || fail "add_mcp_server: $(cat "$T/r")"
+rpc '{"id":"e","type":"set_mcp_server_enabled","name":"viarpc","enabled":false}' | grep -q '"enabled":false' ||
+    fail "set_mcp_server_enabled"
+pic mcp get viarpc | grep -q '  disabled' || fail "viarpc not disabled"
+rpc '{"id":"f","type":"refresh_mcp_servers","name":"files"}' > "$T/r"
+grep -q '"name":"files","count":7,"era":"2026-07-28","error":null' "$T/r" || fail "refresh_mcp_servers: $(cat "$T/r")"
+rpc '{"id":"r","type":"remove_mcp_server","name":"viarpc"}' | grep -q '"removed":true' || fail "remove_mcp_server"
+printf 'PASS: get, add, set_enabled, refresh and remove over RPC\n'
