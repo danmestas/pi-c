@@ -35,6 +35,7 @@ struct tui_render {
     char *out;       /* output being built */
     size_t out_n, out_cap;
     int oom;
+    int hide_links;  /* drop OSC 8 from the output (tui_render_hide_links) */
     tui_lines hist;  /* every committed line, as given */
     /* fullscreen */
     int full;
@@ -74,7 +75,7 @@ struct tui_render {
     int box_crow, box_ccol;
 };
 
-static void out_add(tui_render *r, const char *s, size_t n)
+static void out_raw(tui_render *r, const char *s, size_t n)
 {
     if (r->oom)
         return;
@@ -91,6 +92,29 @@ static void out_add(tui_render *r, const char *s, size_t n)
     }
     memcpy(r->out + r->out_n, s, n);
     r->out_n += n;
+}
+
+/* s[0..n) to the output, without its OSC 8 sequences when links are hidden.
+ * Lines hold whole sequences, so one never spans two calls. */
+static void out_add(tui_render *r, const char *s, size_t n)
+{
+    const char *e = s + n, *p = s, *q;
+    if (!r->hide_links) {
+        out_raw(r, s, n);
+        return;
+    }
+    while ((q = memchr(p, 0x1b, (size_t)(e - p))) != NULL) {
+        if (e - q < 4 || memcmp(q, "\x1b]8;", 4) != 0) {
+            out_raw(r, p, (size_t)(q + 1 - p));
+            p = q + 1;
+            continue;
+        }
+        out_raw(r, p, (size_t)(q - p));
+        for (p = q + 4; p < e && *p != 0x07 && !(*p == 0x1b && p + 1 < e && p[1] == '\\'); p++)
+            ;
+        p = p == e ? e : p + (*p == 0x07 ? 1 : 2);
+    }
+    out_raw(r, p, (size_t)(e - p));
 }
 
 static void out_str(tui_render *r, const char *s)
@@ -904,6 +928,11 @@ void tui_render_options(tui_render *r, int bar, int exit_transcript)
         r->repaint = 1;
     r->bar = bar;
     r->exit_transcript = exit_transcript;
+}
+
+void tui_render_hide_links(tui_render *r, int hide)
+{
+    r->hide_links = hide;
 }
 
 /* After the view moved: the auto scrollbar shows for a while. */
