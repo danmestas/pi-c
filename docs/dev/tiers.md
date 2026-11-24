@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 57 |
-| bundled | 63 |
+| bundled | 65 |
 | client | 40 |
 | root | 1 |
 | data | 6 |
@@ -134,6 +134,8 @@ Generated; do not edit between the markers.
 | `src/model_catalog.inc` | data | - | vendor | dated snapshot of the model catalog |
 | `src/models.c` | bundled | model | vendor | the model source: built-in providers, the catalog and models file, compat switches, the cost formula; registered by the root |
 | `src/models.h` | bundled | model | vendor | model source interface |
+| `src/monitor.c` | bundled | wake | os | the monitor runner: a monitor's command detached with its spool, pid and exit files; its liveness and output for core |
+| `src/monitor.h` | bundled | wake | os | monitor runner interface; the root registers it |
 | `src/net.c` | core | - | os | TLS transport |
 | `src/net.h` | core | - | os | transport interface |
 | `src/noise.c` | bundled | - | vendor | remote control's cryptography on BearSSL: Noise IK and IKpsk1 over P-256, records, the explicit counter, VAPID and RFC 8291 |

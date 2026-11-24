@@ -29,17 +29,38 @@
 /* The wall clock wakes keep time by, in ms (dev builds: PIC_WAKE_NOW_MS when set, for tests). */
 long long pic_wake_now_ms(void);
 
+/* What core asks of the monitor runner (monitor.c, registered by the composition root): a
+ * monitor's command started detached in a session of its own, holding none of the starter's
+ * descriptors, its output appended to SPOOL; SPOOL.pid names it and SPOOL.exit gets its status. */
+typedef struct pic_wake_monitor_ops {
+    int (*start)(const char *command, const char *cwd, const char *spool, long *pid, long long *token); /* 0 or -1 */
+    int (*alive)(long pid, long long token);       /* that process, still running */
+    long long (*size)(const char *spool);          /* -1: no spool */
+    char *(*read)(const char *spool, long long from, long long to, size_t *len); /* malloc'd */
+    int (*exit_status)(const char *spool);         /* 0..255, or -1 when it has not exited so */
+    long (*pidfile)(const char *spool);            /* the pid SPOOL.pid names, or -1 */
+    void (*stop)(long pid, long long token);       /* SIGTERM to its group, if it is still that process */
+    long long (*token)(long pid);                  /* a process's start token (procs.h), 0 when unknown */
+} pic_wake_monitor_ops;
+void pic_wake_monitors(const pic_wake_monitor_ops *ops);
+
+#define PIC_WAKE_MONITOR_BYTES 8192 /* the most of a monitor's new output one fire sends */
+
 /* A new wake. */
 typedef struct {
     const char *session;  /* its conversation; NULL or "": a new, empty one */
-    const char *kind;     /* "loop" */
+    const char *kind;     /* "loop" or "monitor" */
+    const char *command;  /* a monitor's, run with /bin/sh -c in WORKSPACE */
+    const char *workspace;
+    int done, restart;    /* a monitor: wake once when the command exits; start it again when it died with the computer */
     const char *prompt;   /* what each fire sends */
     long long every_ms;   /* a loop's interval; 0: PIC_WAKE_SELF_PACED_MS */
     const char *creator;  /* "user" (the terminal), "cli", "remote:DEVICE", "model" */
     const char *model;    /* "provider/id" its runs use while the conversation has run none (NULL: the default) */
 } pic_wake_new;
 
-/* Makes W, due at once. 0 with its id in *ID and its conversation in SESSION_OUT; 1 refused
+/* Makes W: a loop due at once; a monitor with its command started (fault point monitor_started:
+ * the command runs, its process not yet recorded). 0 with its id in *ID and its conversation in SESSION_OUT; 1 refused
  * (s->err: a bad interval, too many in the conversation, no such conversation); -1. */
 int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *session_out, size_t cap);
 

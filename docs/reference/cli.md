@@ -75,6 +75,8 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--list` | | `bug`, `rewind` | the bug reports kept; a conversation's messages to rewind to |
 | `--by-trial` | | `usage` | requests, tokens and cost by trial label, and verdicts passed and failed once there are any |
 | `--by-tool` | | `usage` | each tool's calls and failures, and the tokens and cost of the requests that called it |
+| `--done` | | `monitor` | wake the conversation once, when the command exits, with its status and last output |
+| `--restart` | | `monitor` | run the command again when it was killed without exiting (it is safe to run twice) |
 | `--by-wake` | | `usage` | each loop's runs, the requests they made, and their tokens and cost |
 | `--dry-run` | | `prune` | report what would be dropped |
 | `--kill` | ID or `--all` | `ps` | stop a process pic started, by process group |
@@ -138,6 +140,10 @@ works beside the pic that runs it, the terminal included.
   conversation or a new one, for 7 days. `pic loop [--session ID] [--all] [--json]` lists them;
   `pic loop pause|resume|stop ID` acts on one (`L1`); `pic loop fire` fires what is due now and
   starts its requests, as an open terminal and `pic remote` do on their own.
+- `pic monitor [--session ID] [--done] [--restart] COMMAND`: a monitor
+  ([monitors](../manual/loops.md#monitors)): COMMAND runs in the workspace, detached, and each new
+  line it prints wakes the conversation (`--done`: once, when it exits). `pic loop` lists monitors
+  with the loops, and `pic loop stop M2` stops one and its command.
 - `pic attach [--session ID | -c] [--from ENTRY | --from end] [--format json|text] [-i] [--no-follow]`: the
   conversation's events (Pi's JSON lines, with each entry's `seq`), rebuilt from the journal, then
   followed as they are committed, with the text of a reply as it streams (JSON only). `-i` sends

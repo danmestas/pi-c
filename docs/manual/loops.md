@@ -1,8 +1,9 @@
-# Loops
+# Loops and monitors
 
 A loop sends a conversation the same prompt on a clock: "check the deploy every 5 minutes and tell
-me if it is unhealthy". pic saves it in the journal, so a loop outlives the terminal it was started
-in and a crash never sends a run twice.
+me if it is unhealthy". A monitor wakes it when a command prints something: "tell me when an error
+shows up in the log", or "tell me when the build finishes". pic saves both in the journal, so they
+outlive the terminal they were started in and a crash never sends a run twice.
 
 ## Starting one
 
@@ -36,7 +37,7 @@ it missed; that run says how many came due.
 ## Stopping one
 
 - Esc during a loop's run stops the run and pauses the loop. `/loop resume L1` starts it again.
-- `/stop` pauses every loop of the conversation and shows the list.
+- `/stop` pauses every loop and monitor of the conversation and shows the list.
 - `/loop` shows the list: `p` pauses the chosen loop, `r` resumes it, `s` stops it for good, `a`
   pauses them all.
 - `/loop pause L1`, `/loop resume L1`, `/loop stop L1`; from a shell, `pic loop pause L1` and the
@@ -44,6 +45,26 @@ it missed; that run says how many came due.
 
 A loop ends on its own 7 days after it started; its last run says so. Paused loops are kept until
 you stop them.
+
+## Monitors
+
+`/monitor tail -f log/app.log | grep --line-buffered ERROR` runs the command in the workspace, apart
+from pic, and each new line it prints wakes the conversation with that line. Lines that come while
+a run is going are sent together with the next one, at most 8 KB of the newest, with a count of
+what was left out and where the whole output is kept. A line still being written waits until it
+ends. `/monitor --done make test` wakes the conversation once, when the command exits, with its
+exit status and the last of what it printed: "tell me when the build finishes".
+
+The command outlives the terminal and pic itself; a pic that starts later reads on from where the
+last one stopped, so no line is sent twice. When the command exits, the monitor sends what was
+left and ends. If it was killed without exiting (the computer restarted), the monitor ends saying
+so, unless you started it with `--restart`, which says the command is safe to run again: then pic
+starts it again. Stopping the monitor (`/loop stop M2`, or `s` in the list) stops the command;
+pausing it leaves the command running and holds its output until you resume. From a shell, `pic
+monitor --session ID [--done] [--restart] COMMAND`.
+
+Use a command that flushes each line (`grep --line-buffered`, not plain `grep`), or its lines
+arrive in bursts.
 
 ## What a loop costs
 

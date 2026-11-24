@@ -2,8 +2,8 @@
 
 Status: signed off 2026-11-24 (the proposal, with the owner's answers, is at
 https://artifacts.craftdesign.group/v/JPi1WSWo57ggWxSnlNBtW#55b0e7bfbb4fe47e8b1ba9a173a7749e230ed87432e0dacceb5570c0dfb079b2).
-Step 1, the record and `/loop`, built 2026-11-24; step 2, pic remote and the phone, built
-2026-11-24. Steps 3 and 4 (`/monitor`, `/goal` with the stop policy and the model's tool) follow.
+Step 1, the record and `/loop`, built 2026-11-24; step 2, pic remote and the phone, and step 3,
+`/monitor`, built 2026-11-24. Step 4 (`/goal` with the stop policy and the model's tool) follows.
 
 ## The shape
 
@@ -50,6 +50,30 @@ session of its own (`pic_peer_start` in `src/peer.c`, registered by the composit
 wake starter), with every descriptor past stderr closed so it holds nothing of its starter's. One
 start per conversation per 30 seconds per process, so a run that cannot take the fire up (its
 model has no key) is not started on every look.
+
+## Monitors
+
+Tier: bundled (`src/monitor.c`, seam `pic_wake_monitor_ops` in `src/wake.h`). Clock: os. Record:
+the monitor's `pic_wake` row: `command`, `spool`, `read_offset`, `pid`, `pid_started_ms` (the
+process's start token, procs.h), `exit_code`. Default: on.
+
+Making a monitor commits its row, with its spool `<journal>.pic-monitors/ID.log`, then starts the
+command (fault point `monitor_started`), then records its process in a second transaction. The
+runner starts `/bin/sh -c` in a session of its own, with every descriptor past stderr closed (it
+inherits no lease), under a wrapper that writes its own pid to `SPOOL.pid` first, appends the
+command's output to the spool, and writes its exit status to `SPOOL.exit` last.
+
+Each look at an active monitor, outside any transaction until it fires: a row with no pid adopts
+the process `SPOOL.pid` names when it is alive, and after 30 seconds with none ends as "did not
+start"; a process gone with no status is started again with `--restart`; otherwise the bytes past
+`read_offset` up to the last newline are its new lines. The fire is one transaction that checks
+the offset and fire count it read from are still the row's, inserts the inbox row, and moves the
+offset to where it read, so a line is sent once whoever looks and however a crash falls. A fire
+sends the newest 8 KB from a line's start, counting the lines left out. While a fire waits, the
+offset stays and the lines gather. A command that has exited (its status in `SPOOL.exit`) or is
+gone, or a monitor past its 7 days, fires once more with the rest and ends; `--done` fires only
+then, with the newest 8 KB. Stopping a monitor, or its expiry, signals the command's process group,
+only while its pid still has its recorded start token.
 
 ## Missed and overlapping ticks
 

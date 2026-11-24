@@ -48,6 +48,71 @@ static int wake_int(pic_store *s, const char *sql, long long a, const char *b, l
     return rc == SQLITE_ROW || rc == SQLITE_DONE ? 0 : wake_sql_fail(s);
 }
 
+/* SQL with ?1 the integer A and ?2 the text B (NULL: unbound), run once. 0 or -1. */
+static int wake_exec1(pic_store *s, const char *sql, long long a, const char *b) {
+    sqlite3_stmt *q = NULL;
+    int rc;
+    if (sqlite3_prepare_v2(s->db, sql, -1, &q, NULL) != SQLITE_OK) {
+        return wake_sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, a);
+    if (b) {
+        sqlite3_bind_text(q, 2, b, -1, SQLITE_TRANSIENT);
+    }
+    rc = sqlite3_step(q);
+    sqlite3_finalize(q);
+    return rc == SQLITE_DONE ? 0 : wake_sql_fail(s);
+}
+
+/* Wake ID's state STATE, with WHY, changed at NOW. 0 or -1. */
+static int wake_state(pic_store *s, long long id, const char *state, const char *why, long long now) {
+    sqlite3_stmt *q = NULL;
+    int rc;
+    if (sqlite3_prepare_v2(s->db, "UPDATE pic_wake SET state = ?2, why = ?3, updated_ms = ?4 WHERE id = ?1", -1, &q, NULL) != SQLITE_OK) {
+        return wake_sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, id);
+    sqlite3_bind_text(q, 2, state, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, why, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(q, 4, now);
+    rc = sqlite3_step(q);
+    sqlite3_finalize(q);
+    return rc == SQLITE_DONE ? 0 : wake_sql_fail(s);
+}
+
+static const pic_wake_monitor_ops *wake_mon;
+
+void pic_wake_monitors(const pic_wake_monitor_ops *ops) { wake_mon = ops; }
+
+/* Monitor ID's spool, beside the journal's leases: <journal>.pic-monitors/ID.log ("" when the
+ * path is too long). */
+static void wake_spool(pic_store *s, long long id, char *out, size_t cap) {
+    size_t n = s->lock_path ? strlen(s->lock_path) : 0, suffix = strlen(".pic-lock");
+    out[0] = '\0';
+    if (n > suffix && n - suffix + 48 < cap) {
+        (void)snprintf(out, cap, "%.*s.pic-monitors/%lld.log", (int)(n - suffix), s->lock_path, id);
+    }
+}
+
+/* Monitor ID's command started, in WORKSPACE, and its process recorded in a transaction of its
+ * own. A crash between the two leaves the row with no pid: the next look adopts the process
+ * SPOOL.pid names, or ends the monitor as "did not start". 0, or -1. */
+static int wake_monitor_start(pic_store *s, long long id, const char *command, const char *workspace) {
+    char spool[4200], tok[32];
+    long pid = 0;
+    long long token = 0;
+    wake_spool(s, id, spool, sizeof spool);
+    if (wake_mon->start(command, workspace, spool, &pid, &token) != 0) {
+        return wake_state(s, id, "ended", "its command did not start", pic_wake_now_ms());
+    }
+    pic_fault("monitor_started");
+    (void)snprintf(tok, sizeof tok, "%ld %lld", pid, token);
+    return wake_exec1(s,
+                      "UPDATE pic_wake SET pid = CAST(substr(?2, 1, instr(?2, ' ') - 1) AS INTEGER),"
+                      " pid_started_ms = CAST(substr(?2, instr(?2, ' ') + 1) AS INTEGER) WHERE id = ?1 AND pid IS NULL",
+                      id, tok);
+}
+
 /* ---- intervals -------------------------------------------------------------------------------- */
 
 int pic_wake_parse_every(const char *text, long long *ms) {
@@ -114,12 +179,22 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
     long long every = w->every_ms ? w->every_ms : PIC_WAKE_SELF_PACED_MS, now = pic_wake_now_ms(), live = 0;
     char sid[64] = "";
     int rc;
+    int monitor = w->kind && strcmp(w->kind, "monitor") == 0;
     *id = 0;
-    if (!w->kind || strcmp(w->kind, "loop") != 0) {
-        return wake_fail(s, 1, "only loops are made here");
+    if (!w->kind || (strcmp(w->kind, "loop") != 0 && !monitor)) {
+        return wake_fail(s, 1, "only loops and monitors are made here");
     }
-    if (!w->prompt || !*w->prompt) {
+    if (monitor && (!w->command || !*w->command)) {
+        return wake_fail(s, 1, "a monitor needs a command");
+    }
+    if (monitor && !wake_mon) {
+        return wake_fail(s, 1, "this pic cannot run a monitor's command");
+    }
+    if (!monitor && (!w->prompt || !*w->prompt)) {
         return wake_fail(s, 1, "a loop needs a prompt");
+    }
+    if (monitor) {
+        every = PIC_WAKE_MIN_EVERY_MS; /* not on the clock; checked only below */
     }
     if (every < PIC_WAKE_MIN_EVERY_MS) {
         return wake_fail(s, 1, "the shortest interval is 1m");
@@ -167,8 +242,9 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
     }
     if (sqlite3_prepare_v2(s->db,
                            "INSERT INTO pic_wake(session_id, kind, prompt, every_ms, state, creator, due_ms, created_ms,"
-                           " expires_ms, updated_ms, options) VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, ?6, ?7, ?6,"
-                           " CASE WHEN ?8 IS NOT NULL THEN json_object('model', ?8) END)",
+                           " expires_ms, updated_ms, options, command) VALUES (?1, ?2, ?3, iif(?10, NULL, ?4), 'active', ?5,"
+                           " iif(?10, NULL, ?6), ?6, ?7, ?6, nullif(json_patch('{}', json_object('model', ?8, 'done',"
+                           " iif(?11, json('true'), NULL), 'restart', iif(?12, json('true'), NULL))), '{}'), ?9)",
                            -1, &q, NULL) != SQLITE_OK) {
         rc = wake_sql_fail(s);
         pic_rollback(s);
@@ -176,7 +252,7 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
     }
     sqlite3_bind_text(q, 1, sid, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 2, w->kind, -1, SQLITE_STATIC);
-    sqlite3_bind_text(q, 3, w->prompt, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, w->prompt ? w->prompt : "", -1, SQLITE_STATIC);
     sqlite3_bind_int64(q, 4, every);
     sqlite3_bind_text(q, 5, w->creator ? w->creator : "user", -1, SQLITE_STATIC);
     sqlite3_bind_int64(q, 6, now);
@@ -184,6 +260,12 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
     if (w->model && *w->model) {
         sqlite3_bind_text(q, 8, w->model, -1, SQLITE_STATIC);
     }
+    if (monitor) {
+        sqlite3_bind_text(q, 9, w->command, -1, SQLITE_STATIC);
+    }
+    sqlite3_bind_int(q, 10, monitor);
+    sqlite3_bind_int(q, 11, w->done);
+    sqlite3_bind_int(q, 12, w->restart);
     rc = sqlite3_step(q);
     sqlite3_finalize(q);
     if (rc != SQLITE_DONE) {
@@ -192,12 +274,20 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
         return rc;
     }
     *id = sqlite3_last_insert_rowid(s->db);
+    if (monitor) { /* its spool, beside the journal */
+        char spool[4200];
+        wake_spool(s, *id, spool, sizeof spool);
+        if (!spool[0] || wake_exec1(s, "UPDATE pic_wake SET spool = ?2 WHERE id = ?1", *id, spool) != 0) {
+            pic_rollback(s);
+            return spool[0] ? -1 : wake_fail(s, -1, "journal path too long");
+        }
+    }
     if (pic_commit(s) != 0) {
         pic_rollback(s);
         return -1;
     }
     (void)snprintf(session_out, cap, "%s", sid);
-    return 0;
+    return monitor ? wake_monitor_start(s, *id, w->command, w->workspace) : 0;
 }
 
 int pic_wake_resolve(pic_store *s, const char *name, long long *id) {
@@ -232,13 +322,15 @@ int pic_wake_resolve(pic_store *s, const char *name, long long *id) {
 int pic_wake_set(pic_store *s, long long id, const char *action, const char *why) {
     sqlite3_stmt *q = NULL;
     char state[16] = "";
-    long long now = pic_wake_now_ms(), expires = 0;
+    long long now = pic_wake_now_ms(), expires = 0, token = 0;
+    long pid = 0;
     const char *to, *sql;
     int rc;
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (sqlite3_prepare_v2(s->db, "SELECT state, expires_ms FROM pic_wake WHERE id = ?", -1, &q, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(s->db, "SELECT state, expires_ms, coalesce(pid, 0), coalesce(pid_started_ms, 0) FROM pic_wake WHERE id = ?",
+                           -1, &q, NULL) != SQLITE_OK) {
         rc = wake_sql_fail(s);
         pic_rollback(s);
         return rc;
@@ -247,6 +339,8 @@ int pic_wake_set(pic_store *s, long long id, const char *action, const char *why
     if (sqlite3_step(q) == SQLITE_ROW) {
         (void)snprintf(state, sizeof state, "%s", (const char *)sqlite3_column_text(q, 0));
         expires = sqlite3_column_int64(q, 1);
+        pid = (long)sqlite3_column_int64(q, 2);
+        token = sqlite3_column_int64(q, 3);
     }
     sqlite3_finalize(q);
     if (state[0] && strcmp(state, "ended") == 0 && strcmp(action, "stop") == 0) { /* stopped already: the same answer */
@@ -296,7 +390,14 @@ int pic_wake_set(pic_store *s, long long id, const char *action, const char *why
         pic_rollback(s);
         return rc;
     }
-    return pic_commit(s) == 0 ? 0 : (pic_rollback(s), -1);
+    if (pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    if (strcmp(to, "ended") == 0 && pid > 0 && wake_mon) { /* a monitor's command ends with it */
+        wake_mon->stop(pid, token);
+    }
+    return 0;
 }
 
 int pic_wake_pause_all(pic_store *s, const char *session, const char *why, int *count) {
@@ -354,7 +455,7 @@ int pic_wake_cancelled(pic_store *s, long long submission) {
 /* A wake whose time has come at NOW (?1): a loop at or past its due time, or with its last fire
  * ahead of the clock (the clock stepped back), or any wake past its expiry. */
 #define WAKE_DUE_SQL(W)                                                                                                \
-    "(" W ".state = 'active' AND ((" W ".kind = 'loop' AND (" W ".due_ms <= ?1 OR " W ".fired_ms > ?1))"               \
+    "(" W ".state = 'active' AND " W ".kind = 'loop' AND (" W ".due_ms <= ?1 OR " W ".fired_ms > ?1"                   \
     " OR " W ".expires_ms <= ?1))"
 
 static char *wake_message(pic_store *s, long long id, long long every, long long fires, long long ticks, int last,
@@ -528,6 +629,272 @@ out:
     return rc;
 }
 
+/* ---- monitors ---------------------------------------------------------------------------------- */
+
+/* Monitor ID at NOW: its command adopted when a crash left it unrecorded, started again when it
+ * died with the computer and the person said that is safe (--restart), and its new output (whole
+ * lines, at most PIC_WAKE_MONITOR_BYTES of the newest) fired with the read offset advanced in the
+ * same transaction; a command that has exited, or a monitor past its 7 days, fires once more
+ * and ends. 1 fired, 0 nothing to do, -1 (rolled back). */
+static int wake_monitor(pic_store *s, long long id, long long now, const char *workspace) {
+    sqlite3_stmt *q = NULL;
+    char session[64] = "", *command = NULL, *spool = NULL, *bytes = NULL, *line = NULL, key[96], sender[48], got[96], st[16];
+    long long offset = 0, token = 0, fires = 0, expires = 0, created = 0, size, end;
+    long pid = 0;
+    int done = 0, restart = 0, waiting = 0, alive, status, expired, final, rc = 0, ok = 0;
+    size_t len = 0;
+    pic_inbox_msg m;
+    if (!wake_mon) {
+        return 0;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT session_id, command, spool, read_offset, coalesce(pid, 0), coalesce(pid_started_ms, 0), fires,"
+                           " expires_ms, created_ms, coalesce(json_extract(options, '$.done'), 0), coalesce(json_extract(options,"
+                           " '$.restart'), 0), " WAKE_WAITING_SQL("w") " FROM pic_wake w WHERE id = ?1 AND state = 'active'"
+                           " AND kind = 'monitor' AND command IS NOT NULL AND spool IS NOT NULL",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return wake_sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, id);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        ok = 1;
+        (void)snprintf(session, sizeof session, "%s", (const char *)sqlite3_column_text(q, 0));
+        command = strdup((const char *)sqlite3_column_text(q, 1));
+        spool = strdup((const char *)sqlite3_column_text(q, 2));
+        offset = sqlite3_column_int64(q, 3);
+        pid = (long)sqlite3_column_int64(q, 4);
+        token = sqlite3_column_int64(q, 5);
+        fires = sqlite3_column_int64(q, 6);
+        expires = sqlite3_column_int64(q, 7);
+        created = sqlite3_column_int64(q, 8);
+        done = sqlite3_column_int(q, 9);
+        restart = sqlite3_column_int(q, 10);
+        waiting = sqlite3_column_int(q, 11);
+    }
+    sqlite3_finalize(q);
+    if (!ok || !command || !spool) {
+        goto out;
+    }
+    if (!pid) { /* started, not recorded: the process SPOOL.pid names is adopted, or it never started */
+        long named = wake_mon->pidfile(spool);
+        if (named > 0 && wake_mon->alive(named, 0)) {
+            char tok[48];
+            (void)snprintf(tok, sizeof tok, "%ld %lld", named, wake_mon->token(named));
+            rc = wake_exec1(s,
+                            "UPDATE pic_wake SET pid = CAST(substr(?2, 1, instr(?2, ' ') - 1) AS INTEGER),"
+                            " pid_started_ms = CAST(substr(?2, instr(?2, ' ') + 1) AS INTEGER) WHERE id = ?1 AND pid IS NULL",
+                            id, tok);
+        } else if (now - created > 30000 && named <= 0) {
+            char at[24];
+            (void)snprintf(at, sizeof at, "%lld", now);
+            rc = wake_exec1(s, "UPDATE pic_wake SET state = 'ended', why = 'its command did not start', updated_ms = CAST(?2 AS INTEGER)"
+                               " WHERE id = ?1 AND pid IS NULL", id, at);
+        } else if (named > 0) { /* it started and has gone already: the next look reads what it wrote, and ends it */
+            char n[24];
+            (void)snprintf(n, sizeof n, "%ld", named);
+            rc = wake_exec1(s, "UPDATE pic_wake SET pid = CAST(?2 AS INTEGER) WHERE id = ?1 AND pid IS NULL", id, n);
+        }
+        goto out;
+    }
+    status = wake_mon->exit_status(spool);
+    alive = status < 0 && wake_mon->alive(pid, token);
+    expired = now >= expires;
+    if (waiting && !expired) { /* the output that comes meanwhile goes with the next fire */
+        goto out;
+    }
+    if (!alive && restart && status < 0 && !expired) { /* it died with the computer: the person said it may run again */
+        long npid = 0;
+        long long ntok = 0;
+        if (wake_mon->start(command, workspace, spool, &npid, &ntok) == 0) {
+            char tok[48];
+            (void)snprintf(tok, sizeof tok, "%ld %lld", npid, ntok);
+            rc = wake_exec1(s,
+                            "UPDATE pic_wake SET pid = CAST(substr(?2, 1, instr(?2, ' ') - 1) AS INTEGER),"
+                            " pid_started_ms = CAST(substr(?2, instr(?2, ' ') + 1) AS INTEGER) WHERE id = ?1",
+                            id, tok);
+            goto out;
+        }
+    }
+    size = wake_mon->size(spool);
+    size = size < offset ? offset : size;
+    end = size;
+    final = !alive || expired;
+    if (!final) {
+        const char *nl;
+        if (done || size <= offset) {
+            goto out;
+        }
+        if (!(bytes = wake_mon->read(spool, offset, size, &len))) {
+            goto out;
+        }
+        for (nl = bytes + len; nl > bytes && nl[-1] != '\n'; nl--) {
+        }
+        if (nl == bytes) { /* a line still being written */
+            goto out;
+        }
+        end = offset + (long long)(nl - bytes);
+        len = (size_t)(nl - bytes);
+    } else {
+        long long from = done && size - offset > PIC_WAKE_MONITOR_BYTES ? size - PIC_WAKE_MONITOR_BYTES : offset;
+        if (waiting) { /* expired with a fire waiting: ended, its command stopped, no more fires */
+            if (alive) {
+                wake_mon->stop(pid, token);
+            }
+            {
+                char at[24];
+                (void)snprintf(at, sizeof at, "%lld", now);
+                rc = wake_exec1(s, "UPDATE pic_wake SET state = 'ended', why = 'expired', updated_ms = CAST(?2 AS INTEGER) WHERE id = ?1",
+                                id, at);
+            }
+            goto out;
+        }
+        bytes = size > from ? wake_mon->read(spool, from, size, &len) : strdup("");
+        if (!bytes) {
+            goto out;
+        }
+    }
+    if (expired && alive) {
+        wake_mon->stop(pid, token);
+    }
+    {
+        /* the newest PIC_WAKE_MONITOR_BYTES of it, from a line's start, with a count of the lines left out */
+        const char *text = bytes;
+        long long dropped = 0;
+        char note[900], *shown;
+        if (len > PIC_WAKE_MONITOR_BYTES) {
+            const char *cut = bytes + len - PIC_WAKE_MONITOR_BYTES;
+            while (cut < bytes + len && cut[-1] != '\n') {
+                cut++;
+            }
+            for (const char *p = bytes; p < cut; p++) {
+                dropped += *p == '\n';
+            }
+            text = cut;
+        }
+        shown = pic_one_line(command, 60);
+        {
+            size_t n = (size_t)snprintf(note, sizeof note, "[Monitor M%lld (`%s`): %s, sent by a monitor the user set up, not typed just now.",
+                                        id, shown ? shown : "", done ? "its command has ended" : final ? "the last of its output" : "new output");
+            if (dropped && n < sizeof note) {
+                n += (size_t)snprintf(note + n, sizeof note - n, " %lld earlier lines were left out; all of it is in %s.", dropped, spool);
+            }
+            if (final && n < sizeof note) {
+                if (expired) {
+                    n += (size_t)snprintf(note + n, sizeof note - n, " The monitor has ended: 7 days are up.");
+                } else if (status >= 0) {
+                    n += (size_t)snprintf(note + n, sizeof note - n, " Its command exited with status %d; the monitor has ended.", status);
+                } else {
+                    n += (size_t)snprintf(note + n, sizeof note - n, " Its command is no longer running; the monitor has ended.");
+                }
+            }
+            if (n < sizeof note) {
+                (void)snprintf(note + n, sizeof note - n, "]");
+            }
+        }
+        free(shown);
+        if (sqlite3_prepare_v2(s->db,
+                               "SELECT json_object('type', 'prompt', 'streamingBehavior', 'followUp', 'message',"
+                               " CASE WHEN length(?1) THEN ?1 || iif(substr(?1, -1) = char(10), '', char(10)) || char(10) ELSE '' END"
+                               " || ?2)",
+                               -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, text, -1, SQLITE_STATIC);
+            sqlite3_bind_text(q, 2, note, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                line = strdup((const char *)sqlite3_column_text(q, 0));
+            }
+        }
+        sqlite3_finalize(q);
+        q = NULL;
+    }
+    if (!line) {
+        rc = wake_fail(s, -1, "out of memory");
+        goto out;
+    }
+    /* the fire: the offset it read from must still be the row's, and no fire may have come since */
+    if (pic_begin_outer(s) != 0) {
+        rc = -1;
+        goto out;
+    }
+    {
+        long long same = 0;
+        if (sqlite3_prepare_v2(s->db,
+                               "SELECT count(*) FROM pic_wake w WHERE id = ?1 AND state = 'active' AND read_offset = ?2 AND fires = ?3"
+                               " AND NOT " WAKE_WAITING_SQL("w"),
+                               -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(q, 1, id);
+            sqlite3_bind_int64(q, 2, offset);
+            sqlite3_bind_int64(q, 3, fires);
+            same = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int64(q, 0) : 0;
+        }
+        sqlite3_finalize(q);
+        q = NULL;
+        if (!same) {
+            pic_rollback(s);
+            goto out;
+        }
+    }
+    (void)snprintf(key, sizeof key, "wake:%lld:%lld", id, fires + 1);
+    (void)snprintf(sender, sizeof sender, "wake:%lld", id);
+    memset(&m, 0, sizeof m);
+    m.session = session;
+    m.key = key;
+    m.line = line;
+    m.sender = sender;
+    rc = pic_inbox_accept(s, &m, got, sizeof got, st, sizeof st);
+    if (rc != 0) {
+        char why[PIC_ERR_CAP + 40];
+        if (rc < 0) {
+            pic_rollback(s);
+            goto out;
+        }
+        (void)snprintf(why, sizeof why, "its message was refused: %s", s->err);
+        rc = wake_state(s, id, "needs", why, now);
+        if (rc != 0 || pic_commit(s) != 0) {
+            pic_rollback(s);
+            rc = -1;
+        }
+        goto out;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "UPDATE pic_wake SET fires = fires + 1, fired_ms = ?2, updated_ms = ?2, read_offset = ?3,"
+                           " state = iif(?4, 'ended', state), why = iif(?4, CASE WHEN ?5 THEN 'expired' WHEN ?6 >= 0"
+                           " THEN 'its command exited with status ' || ?6 ELSE 'its command is no longer running' END, why),"
+                           " exit_code = iif(?6 >= 0, ?6, exit_code) WHERE id = ?1",
+                           -1, &q, NULL) != SQLITE_OK) {
+        rc = wake_sql_fail(s);
+        pic_rollback(s);
+        goto out;
+    }
+    sqlite3_bind_int64(q, 1, id);
+    sqlite3_bind_int64(q, 2, now);
+    sqlite3_bind_int64(q, 3, final ? size : end);
+    sqlite3_bind_int(q, 4, final);
+    sqlite3_bind_int(q, 5, expired);
+    sqlite3_bind_int(q, 6, final ? status : -1);
+    rc = sqlite3_step(q) == SQLITE_DONE ? 0 : wake_sql_fail(s);
+    sqlite3_finalize(q);
+    q = NULL;
+    if (rc != 0) {
+        pic_rollback(s);
+        goto out;
+    }
+    pic_fault("wake_fire");
+    if (pic_commit(s) != 0) {
+        pic_rollback(s);
+        rc = -1;
+        goto out;
+    }
+    pic_fault("wake_fire");
+    pic_inbox_ring(s, session);
+    rc = 1;
+out:
+    free(command);
+    free(spool);
+    free(bytes);
+    free(line);
+    return rc;
+}
+
 /* ---- the due check ---------------------------------------------------------------------------- */
 
 static int (*wake_start)(const char *db, const char *workspace, const char *session);
@@ -610,6 +977,31 @@ int pic_wake_due(pic_store *s, const char *workspace, const char *session, int s
             *fired += one;
         }
     }
+    /* Monitors: each one's spool and process looked at, in no transaction until it fires. */
+    if (rc == 0 && wake_mon) {
+        long long mids[64];
+        size_t nm = 0;
+        if (sqlite3_prepare_v2(s->db,
+                               "SELECT id FROM pic_wake WHERE kind = 'monitor' AND state = 'active' AND (?1 IS NULL OR session_id = ?1)"
+                               " ORDER BY id LIMIT 64",
+                               -1, &q, NULL) == SQLITE_OK) {
+            if (session) {
+                sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
+            }
+            while (sqlite3_step(q) == SQLITE_ROW && nm < 64) {
+                mids[nm++] = sqlite3_column_int64(q, 0);
+            }
+        }
+        sqlite3_finalize(q);
+        for (size_t i = 0; i < nm && rc == 0; i++) {
+            int one = wake_monitor(s, mids[i], now, workspace);
+            if (one < 0) {
+                rc = -1;
+            } else {
+                *fired += one;
+            }
+        }
+    }
     /* A fire waiting in a conversation nobody works: a pic run there takes it up. */
     if (rc == 0 && start && wake_start) {
         char db[4096], (*sids)[64] = NULL;
@@ -652,7 +1044,7 @@ char *pic_wake_list(pic_store *s, const char *session, int all) {
     if (sqlite3_prepare_v2(
             s->db,
             "SELECT json_group_array(json_object('id', w.id, 'name', upper(substr(w.kind, 1, 1)) || w.id, 'kind', w.kind,"
-            " 'session', w.session_id, 'prompt', w.prompt, 'everyMs', w.every_ms, 'state', w.state, 'why', w.why,"
+            " 'session', w.session_id, 'prompt', w.prompt, 'command', w.command, 'everyMs', w.every_ms, 'state', w.state, 'why', w.why,"
             " 'creator', w.creator, 'fires', w.fires, 'dueMs', w.due_ms, 'firedMs', w.fired_ms, 'createdMs', w.created_ms,"
             " 'expiresMs', w.expires_ms, 'cost', " WAKE_SPEND_SQL("w", "pic_cost.total") ", 'tokens',"
             " " WAKE_SPEND_SQL("w", "pic_tokens.totalTokens") ", 'waiting', json(iif(" WAKE_WAITING_SQL("w") ", 'true', 'false')),"
@@ -825,7 +1217,7 @@ static int rpc_create_wake(pic_rpc_call *c) {
     pic_store s;
     pic_wake_new w;
     char *prompt = pic_rpc_text(c, "$.prompt"), *every = pic_rpc_text(c, "$.every"), *kind = pic_rpc_text(c, "$.kind"),
-         *session = pic_rpc_text(c, "$.session"), sid[64] = "";
+         *session = pic_rpc_text(c, "$.session"), *command = pic_rpc_text(c, "$.command"), sid[64] = "";
     long long id = 0, ms = 0;
     int rc = -1;
     memset(&w, 0, sizeof w);
@@ -838,6 +1230,10 @@ static int rpc_create_wake(pic_rpc_call *c) {
         w.every_ms = ms;
         w.creator = "user";
         w.model = c->model;
+        w.command = command;
+        w.workspace = c->workspace;
+        w.done = wake_flag(c, "$.done");
+        w.restart = wake_flag(c, "$.restart");
         rc = pic_wake_create(&s, &w, &id, sid, sizeof sid);
         if (rc != 0) {
             (void)snprintf(c->err, sizeof c->err, "%s", s.err);
@@ -851,6 +1247,7 @@ static int rpc_create_wake(pic_rpc_call *c) {
     free(every);
     free(kind);
     free(session);
+    free(command);
     return rc;
 }
 
@@ -912,7 +1309,7 @@ static int rpc_pause_wakes(pic_rpc_call *c) {
 
 const pic_rpc_command pic_get_wakes_rpc = {"get_wakes", "the conversation's loops, monitors and goals; fire: true fires what is due",
                                            PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_get_wakes};
-const pic_rpc_command pic_create_wake_rpc = {"create_wake", "start a loop in the conversation: prompt, every",
+const pic_rpc_command pic_create_wake_rpc = {"create_wake", "start a loop (prompt, every) or a monitor (kind monitor, command, done, restart)",
                                              PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_create_wake};
 const pic_rpc_command pic_pause_wake_rpc = {"pause_wake", "pause a loop, monitor or goal by id",
                                             PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_pause_wake};
