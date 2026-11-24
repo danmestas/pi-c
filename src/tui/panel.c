@@ -516,19 +516,17 @@ static const char *pnl_hints(const tui_panel *p, const tui_setting *s, char *buf
            "esc: close";
 }
 
-/* Which items are shown in LIST rows with SEL selected: the first item shown, how many, and whether the
- * first and last rows say how many more there are. The selection keeps a row of margin. */
-static void pnl_window(tui_panel *p, size_t n, long sel, size_t list, size_t *first, size_t *k, int *up, int *down) {
-    size_t f = p->top, at = sel >= 0 ? (size_t)sel : 0;
+void tui_panel_scroll(size_t *top, size_t n, long sel, size_t list, size_t *first, size_t *k, int *up, int *down) {
+    size_t f = *top, at = sel >= 0 ? (size_t)sel : 0;
     *up = *down = 0;
     if (n <= list) {
-        *first = p->top = 0;
+        *first = *top = 0;
         *k = n;
         return;
     }
     if (list < 3) { /* no room to say how many more */
         f = at < f ? at : at >= f + list ? at + 1 - list : f;
-        *first = p->top = f;
+        *first = *top = f;
         *k = list;
         return;
     }
@@ -556,7 +554,11 @@ static void pnl_window(tui_panel *p, size_t n, long sel, size_t list, size_t *fi
             break;
         }
     }
-    *first = p->top = f;
+    *first = *top = f;
+}
+
+static void pnl_window(tui_panel *p, size_t n, long sel, size_t list, size_t *first, size_t *k, int *up, int *down) {
+    tui_panel_scroll(&p->top, n, sel, list, first, k, up, down);
 }
 
 /* The content lines (no border): the filter, the list, the description's three rows. The filter's
@@ -667,28 +669,48 @@ static void pnl_count(const tui_panel *p, const tui_settings *l, char *out, size
     free(it);
 }
 
-static int pnl_box(tui_panel *p, const tui_settings *l, size_t width, size_t list, tui_lines *out, int *crow,
-                   int *ccol) {
-    tui_lines c = {NULL, 0, 0};
-    size_t inner = width - 2, cw = width - 4, w, base = out->n;
-    int fcol = 0, vcol = -1, rc;
-    char count[40], hints[1300];
+int tui_panel_frame(int form, const char *title, const char *count, const tui_lines *c, size_t sep, const char *hints,
+                    size_t width, tui_lines *out) {
+    size_t inner = width - 2, cw = width - 4, w, tw = tui_width(title, strlen(title));
     const char *border = tui_fg(TUI_T_BORDER);
-    const tui_setting *s;
     pnl_buf b = {{0}, 0};
-    rc = pnl_content(p, l, cw, list, &c, &fcol, &vcol);
-    s = tui_settings_get(l, p->sel);
-    pnl_count(p, l, count, sizeof count);
+    int rc = 0;
+    if (form == TUI_PANEL_DOCK) {
+        pb_str(&b, PNL_BOLD);
+        pb_str(&b, title);
+        pb_str(&b, PNL_RESET "  ");
+        pb_str(&b, tui_fg(TUI_T_DIM));
+        pb_fit(&b, count, width > tw + 2 ? width - tw - 2 : 0, &w);
+        pb_str(&b, PNL_RESET);
+        rc |= tui_lines_add(out, b.b, b.n);
+        for (size_t i = 0; i < c->n; i++) {
+            b.n = 0;
+            pb_str(&b, i == 0 ? "" : " "); /* the filter at the left edge, as Pi's lists have it */
+            pb_str(&b, c->lines[i]);
+            rc |= tui_lines_add(out, b.b, b.n);
+        }
+        if (hints && *hints) {
+            b.n = 0;
+            pb_str(&b, " ");
+            pb_str(&b, tui_fg(TUI_T_DIM));
+            pb_fit(&b, hints, width > 1 ? width - 1 : 1, &w);
+            pb_str(&b, PNL_RESET);
+            rc |= tui_lines_add(out, b.b, b.n);
+        }
+        return rc ? -1 : 0;
+    }
     /* top: ┌─ Settings ──── 9 of 36 ─┐ */
     pb_str(&b, border);
     pb_str(&b, "\xe2\x94\x8c\xe2\x94\x80 ");
-    pb_str(&b, PNL_RESET PNL_BOLD "Settings" PNL_RESET);
+    pb_str(&b, PNL_RESET PNL_BOLD);
+    pb_str(&b, title);
+    pb_str(&b, PNL_RESET);
     pb_str(&b, border);
     pb_str(&b, " ");
     {
         size_t cwid = strlen(count);
-        if (inner >= 15 + cwid) { /* "┌─ Settings " RULE " 9 of 36 ─┐" */
-            pb_rule(&b, inner - 14 - cwid);
+        if (inner >= tw + 7 + cwid) { /* "┌─ Settings " RULE " 9 of 36 ─┐" */
+            pb_rule(&b, inner - tw - 6 - cwid);
             pb_str(&b, " ");
             pb_str(&b, PNL_RESET);
             pb_str(&b, tui_fg(TUI_T_DIM));
@@ -696,15 +718,15 @@ static int pnl_box(tui_panel *p, const tui_settings *l, size_t width, size_t lis
             pb_str(&b, PNL_RESET);
             pb_str(&b, border);
             pb_str(&b, " \xe2\x94\x80");
-        } else if (inner > 11) {
-            pb_rule(&b, inner - 11);
+        } else if (inner > tw + 3) {
+            pb_rule(&b, inner - tw - 3);
         }
     }
     pb_str(&b, "\xe2\x94\x90" PNL_RESET);
     rc |= tui_lines_add(out, b.b, b.n);
-    for (size_t i = 0; i < c.n; i++) {
-        size_t lw = tui_width(c.lines[i], strlen(c.lines[i]));
-        if (i == 1 + list) { /* ├────┤ above the description */
+    for (size_t i = 0; i < c->n; i++) {
+        size_t lw = tui_width(c->lines[i], strlen(c->lines[i]));
+        if (sep && i == sep) { /* ├────┤ above the description */
             b.n = 0;
             pb_str(&b, border);
             pb_str(&b, "\xe2\x94\x9c");
@@ -715,7 +737,7 @@ static int pnl_box(tui_panel *p, const tui_settings *l, size_t width, size_t lis
         b.n = 0;
         pb_str(&b, border);
         pb_str(&b, "\xe2\x94\x82" PNL_RESET " ");
-        pb_str(&b, c.lines[i]);
+        pb_str(&b, c->lines[i]);
         pb_str(&b, PNL_RESET);
         pb_spaces(&b, lw < cw ? cw - lw : 0);
         pb_str(&b, " ");
@@ -726,15 +748,33 @@ static int pnl_box(tui_panel *p, const tui_settings *l, size_t width, size_t lis
     /* bottom: └─ keys ───┘ */
     b.n = 0;
     pb_str(&b, border);
-    pb_str(&b, "\xe2\x94\x94\xe2\x94\x80 " PNL_RESET);
-    pb_str(&b, tui_fg(TUI_T_DIM));
-    pb_fit(&b, pnl_hints(p, s, hints, sizeof hints), inner > 4 ? inner - 4 : 0, &w);
-    pb_str(&b, PNL_RESET);
-    pb_str(&b, border);
-    pb_str(&b, " ");
-    pb_rule(&b, inner > 3 + w ? inner - 3 - w : 0);
+    if (hints && *hints) {
+        pb_str(&b, "\xe2\x94\x94\xe2\x94\x80 " PNL_RESET);
+        pb_str(&b, tui_fg(TUI_T_DIM));
+        pb_fit(&b, hints, inner > 4 ? inner - 4 : 0, &w);
+        pb_str(&b, PNL_RESET);
+        pb_str(&b, border);
+        pb_str(&b, " ");
+        pb_rule(&b, inner > 3 + w ? inner - 3 - w : 0);
+    } else {
+        pb_str(&b, "\xe2\x94\x94");
+        pb_rule(&b, inner);
+    }
     pb_str(&b, "\xe2\x94\x98" PNL_RESET);
     rc |= tui_lines_add(out, b.b, b.n);
+    return rc ? -1 : 0;
+}
+
+static int pnl_box(tui_panel *p, const tui_settings *l, size_t width, size_t list, tui_lines *out, int *crow,
+                   int *ccol) {
+    tui_lines c = {NULL, 0, 0};
+    size_t base = out->n;
+    int fcol = 0, vcol = -1, rc;
+    char count[40], hints[1300];
+    rc = pnl_content(p, l, width - 4, list, &c, &fcol, &vcol);
+    pnl_count(p, l, count, sizeof count);
+    rc |= tui_panel_frame(TUI_PANEL_BOX, "Settings", count, &c, 1 + list,
+                          pnl_hints(p, tui_settings_get(l, p->sel), hints, sizeof hints), width, out);
     if (p->field && vcol >= 0) {
         *crow = (int)(base + 1 + 1 + list + 1 + 2);
         *ccol = 2 + vcol;
@@ -749,29 +789,13 @@ static int pnl_box(tui_panel *p, const tui_settings *l, size_t width, size_t lis
 static int pnl_dock(tui_panel *p, const tui_settings *l, size_t width, size_t list, tui_lines *out, int *crow,
                     int *ccol) {
     tui_lines c = {NULL, 0, 0};
-    size_t cw = width > 1 ? width - 1 : 1, base = out->n, w;
+    size_t base = out->n;
     int fcol = 0, vcol = -1, rc;
     char count[40], hints[1300];
-    pnl_buf b = {{0}, 0};
-    rc = pnl_content(p, l, cw, list, &c, &fcol, &vcol);
+    rc = pnl_content(p, l, width > 1 ? width - 1 : 1, list, &c, &fcol, &vcol);
     pnl_count(p, l, count, sizeof count);
-    pb_str(&b, PNL_BOLD "Settings" PNL_RESET "  ");
-    pb_str(&b, tui_fg(TUI_T_DIM));
-    pb_fit(&b, count, width > 10 ? width - 10 : 0, &w);
-    pb_str(&b, PNL_RESET);
-    rc |= tui_lines_add(out, b.b, b.n);
-    for (size_t i = 0; i < c.n; i++) {
-        b.n = 0;
-        pb_str(&b, i == 0 ? "" : " "); /* the filter at the left edge, as Pi's lists have it */
-        pb_str(&b, c.lines[i]);
-        rc |= tui_lines_add(out, b.b, b.n);
-    }
-    b.n = 0;
-    pb_str(&b, " ");
-    pb_str(&b, tui_fg(TUI_T_DIM));
-    pb_fit(&b, pnl_hints(p, tui_settings_get(l, p->sel), hints, sizeof hints), cw, &w);
-    pb_str(&b, PNL_RESET);
-    rc |= tui_lines_add(out, b.b, b.n);
+    rc |= tui_panel_frame(TUI_PANEL_DOCK, "Settings", count, &c, 0,
+                          pnl_hints(p, tui_settings_get(l, p->sel), hints, sizeof hints), width, out);
     if (p->field && vcol >= 0) {
         *crow = (int)(base + 1 + 1 + list + 2);
         *ccol = 1 + vcol;

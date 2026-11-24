@@ -57,6 +57,18 @@ enum { TUI_PANEL_BOX, TUI_PANEL_DOCK, TUI_PANEL_LINE };
 /* A box's list rows are its height less this: borders, filter, separator, description. */
 #define TUI_PANEL_CHROME 7
 
+/* The frame the settings panel and the model picker share, around CONTENT (lines WIDTH - 4 columns wide in
+ * a box, WIDTH - 1 docked). BOX: ┌─ TITLE ── COUNT ─┐, the lines in borders with ├──┤ before line SEP
+ * (0: none), └─ HINTS ──┘ (a plain rule without hints). DOCK: TITLE and COUNT, the lines (all but the first
+ * one column in), then HINTS when there are any. 0 or -1. */
+int tui_panel_frame(int form, const char *title, const char *count, const tui_lines *content, size_t sep,
+                    const char *hints, size_t width, tui_lines *out);
+
+/* Which of N list items show in LIST rows with item SEL (-1: none) selected: from *first, *k of them, and
+ * whether the first and last rows say how many more there are (*up, *down). *TOP is where the window was
+ * and is kept; the selection keeps a row of margin. */
+void tui_panel_scroll(size_t *top, size_t n, long sel, size_t list, size_t *first, size_t *k, int *up, int *down);
+
 /* The rows of the list for the current filter: group headings and settings with no filter, the matching
  * settings best first with one. */
 size_t tui_panel_list_len(const tui_panel *p, const tui_settings *l);

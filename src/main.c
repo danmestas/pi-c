@@ -3741,7 +3741,7 @@ int main(int argc, char **argv) {
                 (void)snprintf(note, sizeof note,
                                "No key yet: /login, or export a provider key such as OPENROUTER_API_KEY.");
             } else if (strcmp(model_why, "from --model") != 0) {
-                (void)snprintf(note, sizeof note, "model %s (%s; Alt+P to change)", name, model_why);
+                (void)snprintf(note, sizeof note, "model %s (%s; /model to change)", name, model_why);
             }
             t.model_note = note[0] ? note : NULL;
         }

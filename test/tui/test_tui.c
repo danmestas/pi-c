@@ -4,6 +4,7 @@
 #include "tui/editor.h"
 #include "tui/fuzzy.h"
 #include "tui/markdown.h"
+#include "tui/modelpanel.h"
 #include "tui/panel.h"
 #include "tui/render.h"
 #include "tui/term.h"
@@ -4536,6 +4537,176 @@ static void test_panel(void)
     pass("settings panel: rows, box, dock and line at every size, filter, choices, fields, clicks");
 }
 
+/* The column a plain line has TEXT at, in columns; -1 when it has none. */
+static long plain_col(const tui_lines *l, size_t i, const char *text)
+{
+    char p[1024], *at;
+    plain(l->lines[i], p, sizeof p);
+    at = strstr(p, text);
+    return at ? (long)tui_width(p, (size_t)(at - p)) : -1;
+}
+
+/* The line of L whose plain text has TEXT, or -1. */
+static long plain_find(const tui_lines *l, const char *text)
+{
+    char p[1024];
+    for (size_t i = 0; i < l->n; i++) {
+        plain(l->lines[i], p, sizeof p);
+        if (strstr(p, text))
+            return (long)i;
+    }
+    return -1;
+}
+
+static void test_mpanel(void)
+{
+    static const tui_mrow rows[] = {
+        {"anthropic/claude-opus-5-5", "Claude Opus 5.5", "$5/$25", "", NULL, NULL, 200000, 1, 0},
+        {"anthropic/claude-haiku-5-5", "Claude Haiku 5.5", "$1/$5", "default", NULL, NULL, 200000, 1, 0},
+        {"openrouter/deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "$0.1/$0.4", "key refused", NULL, NULL, 128000, 1, 1},
+        {"\x01" "add", "+ Add an endpoint\xe2\x80\xa6", "", "", NULL, "a server's URL; its models join this list", 0, 1, 0},
+    };
+    static const size_t order[] = {0, 1, 2, 3};
+    const char *hints = "type to filter \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 enter: use \xc2\xb7 esc: close \xc2\xb7 "
+                        "prices are $ per million tokens in/out \xc2\xb7 models with no key show once you type";
+    tui_mlist m = {rows, order, 4, 0, 1, "", "anthropic/claude-opus-5-5",
+                   "enter: the next message goes to anthropic/claude-opus-5-5", hints, NULL};
+    tui_mview v = {0, 0, 0};
+    tui_lines out = {NULL, 0, 0};
+    int crow, ccol;
+    long h, o, d, c;
+    char *all;
+
+    check_int("mpanel list grouped", (long)tui_mpanel_list_len(&m), 4 + 3);
+
+    /* a box 80 wide: every line 80 columns, the title and the count in the top border */
+    check_int("mpanel box", tui_mpanel_lines(&v, &m, TUI_PANEL_BOX, 80, 7, &out, &crow, &ccol), 0);
+    check_int("mpanel box lines", (long)out.n, (long)(7 + tui_mpanel_chrome(&m, 80)));
+    panel_widths("mpanel box 80", &out, 80, 1);
+    all = plain_join(&out);
+    plain_has("mpanel title", all, "\xe2\x94\x8c\xe2\x94\x80 Select a model ", 1);
+    plain_has("mpanel count", all, " 1 of 3 \xe2\x94\x80\xe2\x94\x90", 1);
+    plain_has("mpanel filter", all, "\xe2\x94\x82 > type to filter", 1);
+    plain_has("mpanel heading", all, "\xe2\x94\x82 anthropic", 1);
+    plain_has("mpanel endpoints heading", all, "\xe2\x94\x82 Endpoints", 1);
+    plain_has("mpanel selected and current", all, "\xe2\x86\x92 \xe2\x9c\x93 claude-opus-5-5 ", 1);
+    plain_has("mpanel id without provider", all, "    anthropic/claude", 0);
+    plain_has("mpanel status", all, "key refused", 1);
+    plain_has("mpanel action", all, "+ Add an endpoint", 1);
+    plain_has("mpanel description", all, "Claude Opus 5.5 \xc2\xb7 200k context \xc2\xb7 $5/$25", 1);
+    plain_has("mpanel enter", all, "enter: the next message goes to anthropic/claude-opus-5-5", 1);
+    plain_has("mpanel hints wrapped whole", all, "show once you type", 1);
+    plain_has("mpanel separator", all, "\xe2\x94\x9c\xe2\x94\x80", 1);
+    /* aligned: names, prices and statuses each start in one column */
+    o = plain_find(&out, "claude-opus-5-5");
+    h = plain_find(&out, "claude-haiku-5-5");
+    d = plain_find(&out, "deepseek-v4.1-flash");
+    check_int("mpanel names aligned", plain_col(&out, (size_t)o, "Claude Opus"), plain_col(&out, (size_t)h, "Claude Haiku"));
+    check_int("mpanel names aligned 2", plain_col(&out, (size_t)o, "Claude Opus"), plain_col(&out, (size_t)d, "DeepSeek"));
+    check_int("mpanel prices aligned", plain_col(&out, (size_t)o, "$5/$25"), plain_col(&out, (size_t)d, "$0.1/$0.4"));
+    check_int("mpanel status aligned", plain_col(&out, (size_t)h, "default"), plain_col(&out, (size_t)d, "key refused"));
+    /* secondary text is muted; a key problem is a warning */
+    plain_has("mpanel muted name", out.lines[h], tui_fg(TUI_T_MUTED), 1);
+    plain_has("mpanel warning", out.lines[d], tui_fg(TUI_T_WARNING), 1);
+    check_int("mpanel cursor row", crow, 1);
+    check_int("mpanel cursor col", ccol, 4);
+    /* clicks: the first list line is the heading, the next the first model */
+    check_int("mpanel click heading", tui_mpanel_click(&v, &m, 2), -1);
+    check_int("mpanel click row", tui_mpanel_click(&v, &m, 3), 0);
+    check_int("mpanel click deepseek", tui_mpanel_click(&v, &m, (size_t)d), 2);
+    check_int("mpanel click filter", tui_mpanel_click(&v, &m, 1), -1);
+    free(all);
+    tui_lines_clear(&out);
+
+    /* a narrow box drops the name before cutting the id */
+    (void)tui_mpanel_lines(&v, &m, TUI_PANEL_BOX, 56, 7, &out, &crow, &ccol);
+    panel_widths("mpanel box 56", &out, 56, 1);
+    all = plain_join(&out);
+    plain_has("mpanel narrow id whole", all, "deepseek/deepseek-v4.1-flash", 1);
+    plain_has("mpanel narrow hints whole", all, "show once you type", 1);
+    free(all);
+    tui_lines_clear(&out);
+
+    /* a short list scrolls and says how many more */
+    m.sel = 2;
+    (void)tui_mpanel_lines(&v, &m, TUI_PANEL_BOX, 80, 3, &out, &crow, &ccol);
+    panel_widths("mpanel scrolled", &out, 80, 1);
+    all = plain_join(&out);
+    plain_has("mpanel scrolled selected", all, "\xe2\x86\x92   deepseek", 1);
+    plain_has("mpanel scrolled more", all, " more", 1);
+    plain_has("mpanel scrolled count", all, " 3 of 3 ", 1);
+    c = plain_find(&out, "deepseek");
+    check_int("mpanel scrolled click", tui_mpanel_click(&v, &m, (size_t)c), 2);
+    free(all);
+    tui_lines_clear(&out);
+    m.sel = 0;
+
+    /* filtered: one ranked list, ids with their provider, no headings */
+    m.grouped = 0;
+    m.filter = "deep";
+    check_int("mpanel list flat", (long)tui_mpanel_list_len(&m), 4);
+    (void)tui_mpanel_lines(&v, &m, TUI_PANEL_BOX, 80, 4, &out, &crow, &ccol);
+    all = plain_join(&out);
+    plain_has("mpanel flat filter", all, "\xe2\x94\x82 > deep", 1);
+    plain_has("mpanel flat ids", all, "openrouter/deepseek/deepseek-v4.1-flash", 1);
+    plain_has("mpanel flat no heading", all, "\xe2\x94\x82 anthropic ", 0);
+    check_int("mpanel flat cursor col", ccol, 8);
+    free(all);
+    tui_lines_clear(&out);
+
+    /* no match says so */
+    m.n = 0;
+    m.filter = "zzz";
+    (void)tui_mpanel_lines(&v, &m, TUI_PANEL_BOX, 80, 3, &out, &crow, &ccol);
+    panel_widths("mpanel none", &out, 80, 1);
+    all = plain_join(&out);
+    plain_has("mpanel none says", all, "No model matches \"zzz\".", 1);
+    plain_has("mpanel none count", all, " 0 of 0 ", 1);
+    free(all);
+    tui_lines_clear(&out);
+    m.n = 4;
+    m.filter = "";
+    m.grouped = 1;
+
+    /* docked: a title, the filter, the list, the description, the keys wrapped */
+    (void)tui_mpanel_lines(&v, &m, TUI_PANEL_DOCK, 60, 7, &out, &crow, &ccol);
+    panel_widths("mpanel dock", &out, 60, 0);
+    plain_line_is("mpanel dock title", &out, 0, "Select a model  1 of 3");
+    plain_line_is("mpanel dock filter", &out, 1, "> type to filter");
+    all = plain_join(&out);
+    plain_has("mpanel dock hints whole", all, "once you type", 1);
+    check_int("mpanel dock click row", tui_mpanel_click(&v, &m, 3), 0);
+    check_int("mpanel dock cursor", crow, 1);
+    free(all);
+    tui_lines_clear(&out);
+
+    /* one line */
+    (void)tui_mpanel_lines(&v, &m, TUI_PANEL_LINE, 39, 0, &out, &crow, &ccol);
+    check_int("mpanel line lines", (long)out.n, 2);
+    panel_widths("mpanel line", &out, 39, 0);
+    plain_line_is("mpanel line", &out, 0, "Model 1/3 claude-opus-5-5 $5/$25");
+    tui_lines_clear(&out);
+
+    /* the key column (#73) shows only when rows carry one */
+    {
+        tui_mrow k[2];
+        memcpy(k, rows, sizeof k);
+        k[0].key = "work";
+        k[1].key = "";
+        m.rows = k;
+        m.n = 2;
+        (void)tui_mpanel_lines(&v, &m, TUI_PANEL_BOX, 80, 4, &out, &crow, &ccol);
+        panel_widths("mpanel key column", &out, 80, 1);
+        all = plain_join(&out);
+        plain_has("mpanel key column", all, "work", 1);
+        free(all);
+        tui_lines_clear(&out);
+        m.rows = rows;
+        m.n = 4;
+    }
+    pass("model picker: grouped and flat rows, aligned columns, muted text, wrapped keys, clicks, box, dock and line");
+}
+
 int main(void)
 {
     test_width();
@@ -4574,5 +4745,6 @@ int main(void)
     test_replies();
     test_remote_qr();
     test_panel();
+    test_mpanel();
     return 0;
 }

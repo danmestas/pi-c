@@ -5,6 +5,9 @@
 # instead of being dropped; the picker shows prices and key marks, ranks
 # exact and prefix matches first, shows models with no key once something is
 # typed, says when the pick is saved and when the thinking level changes.
+# The picker is a panel (docs/manual/models.md): it opens during a reply
+# without touching it, takes every key while open, and a model chosen then
+# is the next request's; /model NAME switches at once on one clear match.
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
 SERVER=${SERVER:?set SERVER to the fake_server binary}
@@ -16,6 +19,10 @@ spid=
 cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+unset SSH_CONNECTION SSH_CLIENT SSH_TTY TMUX TERM_PROGRAM
+TERM=xterm-256color # a real terminal always sets it; CI runners do not
+export TERM
+HERE=$(cd "$(dirname "$0")" && pwd)
 for v in $(env | sed -nE 's/^([A-Za-z0-9_]*_(API_KEY|TOKEN))=.*/\1/p'); do unset "$v"; done
 unset PIC_TEST_PASSPHRASE
 mkdir "$T/ws" "$T/log" "$T/home"
@@ -54,18 +61,18 @@ printf 'PASS: with no key, the first screen says how to get one\n'
 # One key: the first screen names the model and why.
 GOOD_API_KEY=pic-tui-good drive why <<'EOF'
 expect pic good/m
-expect model good/m (GOOD_API_KEY is set; Alt+P to change)
+expect model good/m (GOOD_API_KEY is set; /model to change)
 send \x04\x04
 EOF
 printf 'PASS: the first screen names the model and why it was chosen\n'
 
-# A refused key: Alt+P picks another model, and Enter sends the same message to it.
+# A refused key: /model picks another model, and Enter sends the same message to it.
 GOOD_API_KEY=pic-tui-good FAKE_API_KEY=pic-tui-fake drive refused --model fake/m <<'EOF'
 expect pic fake/m
 send hello there\r
 expect fake refused the key "env"
-expect or Alt+P to pick another model
-send \ep
+expect or /model to pick another model
+send /model\r
 expect Select a model
 expect $3/$15 · key refused
 send good/m
@@ -77,7 +84,7 @@ expect Hello, "world"
 send \x04\x04
 EOF
 grep -q 'hello there' "$T/log/2.req" || fail "refused: the message did not go to the new model"
-printf 'PASS: after a refused key, Alt+P picks another model and Enter sends the message to it\n'
+printf 'PASS: after a refused key, /model picks another model and Enter sends the message to it\n'
 
 # The picker: exact and prefix matches first, models with no key once typed,
 # the saved default said plainly, a thinking level the model lacks said.
@@ -85,9 +92,9 @@ GOOD_API_KEY=pic-tui-good drive picker --model good/m <<'EOF'
 expect pic good/m
 send \ep
 expect Select a model
-expect Prices: $ per million tokens in/out
+expect prices are $ per million tokens in/out
 send flash-latest
-expect →   flash-latest [good]
+expect →   good/flash-latest
 send \r
 expect model good/flash-latest; new conversations start on it
 expect thinking level high: this model does not offer medium
@@ -100,3 +107,164 @@ send \x04\x04
 EOF
 [ "$("$PIC" --db "$T/j" --workspace "$T/ws" settings defaultModel)" = good/flash-latest ] || fail "picker: default not saved"
 printf 'PASS: the picker ranks exact and prefix matches first, marks keys and prices, and says what it saved\n'
+
+# ---- the panel during a reply ---------------------------------------------------
+# A reply of 40 lines sent slowly; /model typed while it streams opens the panel at once (nothing is
+# queued). A paste and keys go to the panel's filter only; no match says so; Ctrl+C closes it without
+# stopping the reply. Enter on another model says the running reply stays on its own and the next
+# message goes to the new one; the reply ends whole, and the next request asks for the new model.
+{
+    printf 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_long","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":25,"output_tokens":1}}}\n\n'
+    printf 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+    n=1
+    while [ "$n" -le 40 ]; do
+        printf 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"row %02d of the reply\\n"}}\n\n' "$n"
+        n=$((n + 1))
+    done
+    printf 'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+    printf 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":99}}\n\n'
+    printf 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+} > "$T/long.sse"
+plain() { perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\e\][^\a\e]*(\a|\e\\)//g; s/\eO.//g' "$1"; }
+mspids=
+# mserve NAME SPEC...: a fake server whose models file, $T/NAME.json, has fake/m and fake/other
+mserve() {
+    name=$1
+    shift
+    mkdir "$T/log-$name"
+    "$SERVER" "$T/port-$name" "$T/log-$name" 300 "$@" &
+    mspids="$mspids $!"
+    i=0
+    while [ ! -s "$T/port-$name" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server $name"; sleep 0.05; done
+    printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$FAKE_API_KEY","models":[{"id":"m","contextWindow":200000,"cost":{"input":3,"output":15}},{"id":"other","name":"Other Model","contextWindow":100000}]}}}' \
+        "$(cat "$T/port-$name")" > "$T/$name.json"
+}
+trap 'cleanup; [ -n "$mspids" ] && kill $mspids 2>/dev/null || :' EXIT HUP INT TERM
+# mdrive NAME MODE [COLS ROWS]: pic against server NAME in MODE, the script on stdin
+mdrive() {
+    FAKE_API_KEY=pic-tui-fake PIC_MODELS_FILE="$T/$1.json" "$DRIVE" "$T/$1.tx" "${3:-120}" "${4:-30}" "$PIC" --tui-mode "$2" \
+        --db "$T/j-$1" --workspace "$T/ws" --model fake/m || fail "$1: $(plain "$T/$1.tx" | grep -av '^\s*$' | tail -12)"
+}
+reqs() { ls "$T/log-$1" | grep -c '\.req$' || true; }
+big=$(awk 'BEGIN { while (n++ < 2000) printf "q" }')
+for mode in regular fullscreen; do
+    mserve "reply-$mode" "slow:$T/long.sse:60" "sse:$S/text.sse"
+    mdrive "reply-$mode" "$mode" <<EOF
+expect pic fake/m
+send \e[O
+send go\r
+expect row 05
+send /model\r
+expect Select a model
+expect In use now.
+send \e[200~$big\e[201~
+expect No model matches
+send zz\r\r\x7f\x7f\tqq
+send \x15
+expect type to filter
+send \x03
+wait 200
+send /model\r
+expect Select a model
+send oth
+expect →   fake/other
+expect The reply running now stays on fake/m. enter: the next message goes to fake/other
+send \r
+expect the next message goes to fake/other.
+expect ↓99
+expect reply ready
+send Xtyped-later
+expect Xtyped-later
+send \x15
+send next\r
+expect Hello
+send \x04\x04
+expect pic: conversation
+EOF
+    tx="$T/reply-$mode.tx"
+    plain "$tx" | grep -aq 'Operation aborted' && fail "reply $mode: the reply was aborted"
+    plain "$tx" | grep -aq 'Stopping' && fail "reply $mode: the reply was stopped"
+    plain "$tx" | grep -aq 'Follow-up' && fail "reply $mode: a key or /model was queued"
+    [ "$(reqs "reply-$mode")" = 2 ] || fail "reply $mode: $(reqs "reply-$mode") requests, want 2"
+    grep -aq '"model":"m"' "$T/log-reply-$mode/1.req" || fail "reply $mode: the first request's model changed"
+    grep -aq '"model":"other"' "$T/log-reply-$mode/2.req" || fail "reply $mode: the next request is not on the new model"
+    grep -aq qqqq "$T/log-reply-$mode/1.req" && fail "reply $mode: the paste reached the request"
+    grep -aq qqqq "$T/log-reply-$mode/2.req" && fail "reply $mode: the paste reached the editor"
+    printf 'PASS: %s: /model during a reply opens the panel at once; the reply ends whole and the next request takes the new model\n' "$mode"
+done
+
+# The fullscreen frames with the reply streaming behind the box: no clear after the first frame, every
+# frame one synchronized update, no row written whose cells did not change.
+perl "$HERE/frames.pl" 120 30 < "$T/reply-fullscreen.tx" > "$T/reply.frames" || fail "frames: $(cat "$T/reply.frames")"
+grep -aq 'Select a model' "$T/reply-fullscreen.tx" || fail "frames: no box in fullscreen"
+printf 'PASS: the panel'"'"'s frames: %s\n' "$(cat "$T/reply.frames")"
+
+# Resizing with the panel open, down to one line and back, leaves what a fresh frame draws.
+mserve resize "sse:$S/text.sse"
+mdrive resize fullscreen 80 24 <<'EOF'
+expect pic fake/m
+send /model\r
+expect Select a model
+send \e[B
+size 120 36
+wait 300
+size 60 12
+wait 300
+size 30 6
+wait 300
+size 80 24
+wait 500
+size 81 24
+wait 300
+size 80 24
+wait 500
+send \e
+wait 150
+send \x04\x04
+wait 300
+EOF
+T=$T perl -e '
+    local $/; binmode STDIN; my $t = <STDIN>;
+    my $leave = rindex($t, "\e[?1049l"); $t = substr($t, 0, $leave) if $leave > 0;
+    my $close = rindex($t, "Select a model");
+    my $cut = index($t, "\e[?2026l", $close); $t = substr($t, 0, $cut + 8) if $close > 0 && $cut > 0;
+    my @p = split /\e\[2J/, $t, -1;
+    die "too few repaints\n" if @p < 4;
+    open my $a, ">", "$ENV{T}/r-after.tx" or die; print $a $p[-3]; close $a;
+    open my $b, ">", "$ENV{T}/r-fresh.tx" or die; print $b $p[-1]; close $b;
+' < "$T/resize.tx" || fail "resize: the transcript"
+perl "$HERE/screen.pl" 80 24 < "$T/r-after.tx" > "$T/r-after.screen"
+perl "$HERE/screen.pl" 80 24 < "$T/r-fresh.tx" > "$T/r-fresh.screen"
+grep -q 'Select a model' "$T/r-after.screen" || fail "resize: no panel on the screen after the resizes"
+cmp -s "$T/r-after.screen" "$T/r-fresh.screen" ||
+    fail "resize: the screen after resizing differs from a fresh one: $(diff "$T/r-after.screen" "$T/r-fresh.screen" | head -12)"
+printf 'PASS: resizing with the panel open, down to one line and back, leaves what a fresh frame draws\n'
+
+# /model NAME: one clear match switches at once, with no panel; several open it on them; none says so
+# and stays open through Enter. One Enter on a model the slash menu offers switches to it.
+mserve name "sse:$S/text.sse"
+mdrive name regular <<'EOF'
+expect pic fake/m
+send /model oth\r
+expect model fake/other
+send /model fake\r
+expect > fake
+expect →   fake/
+send \e
+wait 200
+send /model qqqj\r
+expect No model matches "qqqj".
+send \r
+wait 200
+send x
+expect > qqqjx
+send \e
+wait 200
+send /model fake/m
+expect [fake]
+send \r
+expect model fake/m
+send \x04\x04
+EOF
+plain "$T/name.tx" | grep -aq '> oth' && fail "name: /model oth opened the panel"
+printf 'PASS: /model NAME switches on one clear match, opens the panel on several, and says when none matches\n'
