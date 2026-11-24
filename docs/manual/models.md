@@ -43,7 +43,7 @@ one, or --model NAME goes on with another
 ```
 
 The terminal interface says the same in one line, with the model the next message goes to and
-Alt+P to pick another; RPC says it on stderr and keeps its model until `set_model`. `pic sessions
+`/model` to pick another; RPC says it on stderr and keeps its model until `set_model`. `pic sessions
 --json` gives each conversation's own as `model`, `credential` (`provider:label`) and `thinking`.
 
 ## With no saved default

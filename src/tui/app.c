@@ -3358,7 +3358,7 @@ static void tui_resume_choice(app *a, const char *model, const char *credential,
         (void)snprintf(label, sizeof label, "%s", colon + 1);
     }
     if (pic_model_usable(model, label, why, sizeof why) != PIC_MODEL_USABLE) {
-        notice(a, YELLOW, "%s; it goes on with %s: Alt+P picks another model, /login adds a key", why, a->model);
+        notice(a, YELLOW, "%s; it goes on with %s: /model picks another model, /login adds a key", why, a->model);
         return;
     }
     (void)snprintf(a->model, sizeof a->model, "%s", model);
@@ -3372,7 +3372,7 @@ static void tui_resume_choice(app *a, const char *model, const char *credential,
         (void)snprintf(a->key_run, sizeof a->key_run, "%s", label);
         (void)pic_cred_override(m.provider, label);
     }
-    notice(a, DIM, "model %s%s (this conversation's own; Alt+P to change)", model, named);
+    notice(a, DIM, "model %s%s (this conversation's own; /model to change)", model, named);
 }
 
 static void resume(app *a, const char *id) {

@@ -142,7 +142,7 @@ pic models --default fake/m > /dev/null
 pic --model good/n --session-id conv-t -p 'kept' < /dev/null > /dev/null 2> "$T/kept.err" || fail "kept: $(cat "$T/kept.err")"
 drive own tui --session conv-t <<'EOF2'
 expect continuing conv-t
-expect model good/n (this conversation's own; Alt+P to change)
+expect model good/n (this conversation's own; /model to change)
 send \x04\x04
 EOF2
 ! grep -q '(your saved default;' "$T/own.tx" || fail "own: the saved default was given as the reason: $(screen "$T/own.tx")"
@@ -154,6 +154,7 @@ EOF2
     unset GOOD_API_KEY
     drive gone tui --session conv-t <<'EOF2'
 expect this conversation ran on good/n, and good has no key now; it goes on with fake/m
+expect /model picks another model
 send \x04\x04
 EOF2
 )
