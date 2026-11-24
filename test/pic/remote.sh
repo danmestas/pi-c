@@ -54,7 +54,7 @@ gone() { # PID: wait up to 30 s for it to exit; its status in rc
     rc=0
     wait "$1" || rc=$?
 }
-uq() { "$SQLITE3" "$HOME/.pic/pic.sqlite" "$1"; }
+uq() { "$SQLITE3" -cmd ".timeout 10000" "$HOME/.pic/pic.sqlite" "$1"; }
 
 if [ "$FAULTS" = 0 ]; then
     # The release build: pic remote with no store yet says to pair first, and pairs nothing. The
@@ -229,7 +229,7 @@ serve() { # SPEC...: a fresh scripted model, journal and workspace
     export PIC_MODELS_FILE="$T/models$n.json"
 }
 pic() { "$PIC" --db "$DB" --workspace "$WS" --model fake/m "$@"; }
-q() { "$SQLITE3" "$DB" "$1"; }
+q() { "$SQLITE3" -cmd ".timeout 10000" "$DB" "$1"; }
 until_sql() { # SQL VALUE: wait up to 30 s for the query to print VALUE
     i=0
     until [ "$(q "$1")" = "$2" ]; do
@@ -669,8 +669,8 @@ for d in "$T/mend" "$T/old"; do # journals pic remote has not seen yet
     HOME="$T/home2" "$PIC" --workspace "$d" check > /dev/null 2>&1 || fail "workspaces: check in $d"
 done
 mkdir -p "$T/userdb-only" "$T/notj/.pic"
-"$SQLITE3" "$T/notj/.pic/journal.sqlite" "CREATE TABLE t(x)"
-"$SQLITE3" "$T/old/.pic/journal.sqlite" "UPDATE pic_meta SET value = '17' WHERE key = 'schema_version'"
+"$SQLITE3" -cmd ".timeout 10000" "$T/notj/.pic/journal.sqlite" "CREATE TABLE t(x)"
+"$SQLITE3" -cmd ".timeout 10000" "$T/old/.pic/journal.sqlite" "UPDATE pic_meta SET value = '17' WHERE key = 'schema_version'"
 rm -f "$T/nojournal/.pic/journal.sqlite"
 RT=$(cd "$T" && pwd -P) # the registry keeps real paths
 uq "INSERT INTO picu_workspace VALUES('$RT/gone/ws3', '$RT/gone/ws3/.pic/journal.sqlite', 1);
