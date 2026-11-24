@@ -97,7 +97,11 @@ grep -ohE '"--?[a-z][a-z0-9-]*"' src/main.c src/procs.c | tr -d '"' | LC_ALL=C s
     grep -rhoE '"thinkingLevel:%s"' src | sed 's/%s"/MODEL/; s/^"//'
     grep -rhoE '"activeKey:%s"' src | sed 's/%s"/PROVIDER/; s/^"//'
     grep -rhoE '#define [A-Z_]+_KEY "[a-z._]+"' src | sed -E 's/.* "//; s/"$//'
+    sed -n 's/^    {"\([A-Za-z.]*\)", "[^"]*", .*/\1/p' src/settings.c
 } | LC_ALL=C sort -u > "$T/settings"
+# The settings list (src/settings.c): each row's id and default; the default
+# must be the one settings.md gives (a worked-out default, "", is not compared).
+sed -n 's/^    {"\([A-Za-z.]*\)", "\([^"]*\)", .*/\1	\2/p' src/settings.c > "$T/list"
 {
     grep -rhoE 'getenv\("[A-Za-z_0-9]+"\)' src | sed -E 's/getenv\("//; s/"\)//'
     grep -rhoE '"PIC?_[A-Z_0-9]+"' src | tr -d '"'
@@ -130,6 +134,12 @@ check "slash command" "$REF/slash.md" "$T/slash"
 check "RPC command" "$REF/rpc-commands.md" "$T/rpc"
 check event "$REF/events.md" "$T/events"
 check "hook event" "$REF/hook-events.md" "$T/hooks"
+[ "$(wc -l < "$T/list" | tr -d ' ')" -ge 30 ] || err "found no settings list in src/settings.c: the search is out of date"
+while IFS='	' read -r n def; do
+    [ -n "$def" ] || continue
+    doc=$(awk -F' [|] ' -v n="$n" 'index($1, "| `" n "`") == 1 && length($1) == length(n) + 4 { print $3 }' "$REF/settings.md")
+    [ "$doc" = "$def" ] || err "$REF/settings.md gives $n the default '$doc'; the settings list (src/settings.c) has '$def'"
+done < "$T/list"
 
 # An allow line must name something src/ still has, and give a reason.
 while read -r n reason; do

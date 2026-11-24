@@ -1,0 +1,238 @@
+/* The settings list (settings.c): every row's check against the values its
+ * readers take, the defaults against the constants the code uses, field
+ * writes as JSON of the type the readers expect, a bad stored value read as
+ * the default, and the change counter. HOME must be a private directory. */
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "compact.h"
+#include "model.h"
+#include "pic.h"
+#include "remote.h"
+#include "settings.h"
+#include "userdb.h"
+
+static int ok(const pic_setting_def *d, const char *v) {
+    char err[256];
+    return pic_settings_check(d, v, err, sizeof err) == 0;
+}
+
+static const pic_setting_def *row(const char *id) {
+    const pic_setting_def *d = pic_settings_find(id);
+    if (!d) {
+        fprintf(stderr, "no row %s\n", id);
+        abort();
+    }
+    return d;
+}
+
+/* When each row applies, as the code that reads it does (see settings.h). */
+static const struct {
+    const char *id;
+    pic_setting_applies applies;
+} when[] = {
+    {"defaultModel", PIC_APPLY_NEW_CONVERSATION},
+    {"defaultThinkingLevel", PIC_APPLY_NEXT_REQUEST},
+    {"rememberModel", PIC_APPLY_NOW},
+    {"scopedModels", PIC_APPLY_NOW},
+    {"defaultTools", PIC_APPLY_NEXT_REQUEST},
+    {"theme", PIC_APPLY_NOW},
+    {"tuiMode", PIC_APPLY_NOW},
+    {"hideThinking", PIC_APPLY_NOW},
+    {"hyperlinks", PIC_APPLY_NOW},
+    {"fullscreenScrollbar", PIC_APPLY_NOW},
+    {"fullscreenExitOutput", PIC_APPLY_EXIT},
+    {"mouse", PIC_APPLY_NOW},
+    {"fullscreenCopyOnSelect", PIC_APPLY_NOW},
+    {"fullscreenWheelScrollLines", PIC_APPLY_NOW},
+    {"toolExecution", PIC_APPLY_NEXT_REQUEST},
+    {"doubleEscapeAction", PIC_APPLY_NOW},
+    {"notifyWhenDone", PIC_APPLY_REPLY_END},
+    {"cacheRetention", PIC_APPLY_NEXT_REQUEST},
+    {"branchSummary.skipPrompt", PIC_APPLY_NOW},
+    {"compaction.enabled", PIC_APPLY_NEXT_REQUEST},
+    {"compaction.reserveTokens", PIC_APPLY_NEXT_REQUEST},
+    {"compaction.keepRecentTokens", PIC_APPLY_NEXT_REQUEST},
+    {"lapseCompaction", PIC_APPLY_NEXT_REQUEST},
+    {"lapseMode", PIC_APPLY_NEXT_REQUEST},
+    {"lapseSeconds", PIC_APPLY_NEXT_REQUEST},
+    {"lapseFloorTokens", PIC_APPLY_NEXT_REQUEST},
+    {"skillBudget", PIC_APPLY_NEXT_REQUEST},
+    {"rewindMaxBytes", PIC_APPLY_NEXT_REQUEST},
+    {"imageRetentionDays", PIC_APPLY_NEXT_USE},
+    {"piSessionFiles", PIC_APPLY_NEXT_USE},
+    {"remote.relay", PIC_APPLY_NEXT_USE},
+    {"remote.invite", PIC_APPLY_NEXT_USE},
+    {"remote.phonePairing", PIC_APPLY_NEXT_USE},
+    {"remote.notify", PIC_APPLY_REPLY_END},
+    {"passphraseCommand", PIC_APPLY_NEXT_USE},
+};
+
+static void every_row(void) {
+    static const char *const groups[] = {"Model", "Display", "Mouse", "Behaviour", "Context", "Files", "Phones", "Sign-in"};
+    size_t g = 0, n = pic_settings_count();
+    char buf[64];
+    assert(n == sizeof when / sizeof when[0]);
+    for (size_t i = 0; i < n; i++) {
+        const pic_setting_def *d = pic_settings_at(i);
+        assert(strcmp(d->id, when[i].id) == 0 && d->applies == when[i].applies);
+        assert(pic_settings_find(d->id) == d);
+        /* groups come in order, each once */
+        while (g < 8 && strcmp(d->group, groups[g]) != 0) {
+            g++;
+        }
+        assert(g < 8);
+        assert(*d->name && strlen(d->name) <= 26 && *d->description && strlen(d->description) <= 120);
+        assert(!d->field || (strncmp(d->id, d->key, strlen(d->key)) == 0 && d->id[strlen(d->key)] == '.' &&
+                             strcmp(d->id + strlen(d->key) + 1, d->field) == 0));
+        if (d->field) {
+            (void)snprintf(buf, sizeof buf, "$.%s", d->field);
+            assert(pic_settings_find_path(d->key, buf) == d);
+        }
+        /* the default is allowed, or worked out (and then said how) */
+        assert(*d->def ? ok(d, d->def) : d->def_label != NULL);
+        assert(ok(d, NULL));
+        switch (d->kind) {
+        case PIC_SET_CHOICE:
+            assert(d->values[0] && d->values[1]);
+            for (size_t k = 0; k < PIC_SETTING_VALUES && d->values[k]; k++) {
+                assert(ok(d, d->values[k]));
+                (void)snprintf(buf, sizeof buf, "%s ", d->values[k]);
+                assert(!ok(d, buf));
+                assert(!d->labels[0] || d->labels[k]);
+            }
+            assert(!ok(d, "") && !ok(d, "bogus") && !ok(d, "TRUE"));
+            break;
+        case PIC_SET_NUMBER:
+            (void)snprintf(buf, sizeof buf, "%lld", d->min);
+            assert(ok(d, buf));
+            (void)snprintf(buf, sizeof buf, "%lld", d->max);
+            assert(ok(d, buf));
+            (void)snprintf(buf, sizeof buf, "%lld", d->max + 1);
+            assert(!ok(d, buf));
+            (void)snprintf(buf, sizeof buf, "%lld", d->min - 1);
+            assert(!ok(d, buf));
+            assert(!ok(d, "") && !ok(d, "12a") && !ok(d, " 5") && !ok(d, "5 ") && !ok(d, "+5") && !ok(d, "0x10") &&
+                   !ok(d, "99999999999999999999"));
+            assert(d->unit && *d->unit);
+            break;
+        case PIC_SET_TEXT:
+        case PIC_SET_PICKER:
+            assert(!ok(d, "a\nb") && !ok(d, "a\tb\x1b"));
+            break;
+        }
+    }
+    assert(g == 7);
+    assert(!pic_settings_find("lastModel") && !pic_settings_find("retry") && !pic_settings_find("lapseHoldout") &&
+           !pic_settings_find("branchSummary.reserveTokens") && !pic_settings_find("compaction.modelOverrides"));
+    printf("PASS: every row's check takes its values and refuses others (%zu rows)\n", n);
+}
+
+static void defaults_match_the_code(void) {
+    char b[32];
+    const pic_setting_def *t = row("defaultThinkingLevel");
+    for (int i = 0; i < PIC_THINKING_LEVELS; i++) {
+        assert(strcmp(t->values[i], pic_thinking_names[i]) == 0);
+    }
+    assert(!t->values[PIC_THINKING_LEVELS]);
+    (void)snprintf(b, sizeof b, "%d", PIC_RESERVE_TOKENS);
+    assert(strcmp(row("compaction.reserveTokens")->def, b) == 0);
+    (void)snprintf(b, sizeof b, "%d", PIC_KEEP_RECENT_TOKENS);
+    assert(strcmp(row("compaction.keepRecentTokens")->def, b) == 0);
+    (void)snprintf(b, sizeof b, "%d", PIC_LAPSE_FLOOR);
+    assert(strcmp(row("lapseFloorTokens")->def, b) == 0);
+    (void)snprintf(b, sizeof b, "%lld", PIC_REWIND_MAX_BYTES);
+    assert(strcmp(row("rewindMaxBytes")->def, b) == 0);
+    assert(strcmp(row("remote.relay")->def, PIC_REMOTE_RELAY) == 0);
+    assert(row("lapseSeconds")->min == 1 && row("lapseFloorTokens")->min == 0 && row("skillBudget")->min == 0);
+    printf("PASS: the defaults are the code's constants\n");
+}
+
+static void text_checks(void) {
+    assert(ok(row("defaultModel"), "fake/m") && !ok(row("defaultModel"), "m") && !ok(row("defaultModel"), "/m") &&
+           !ok(row("defaultModel"), "a/") && !ok(row("defaultModel"), "a b/c"));
+    assert(ok(row("defaultTools"), "read,bash") && ok(row("defaultTools"), "+grep,-write") &&
+           ok(row("defaultTools"), "read") && ok(row("defaultTools"), "") && !ok(row("defaultTools"), "read,,bash") &&
+           !ok(row("defaultTools"), "+") && !ok(row("defaultTools"), "re;ad"));
+    assert(ok(row("remote.relay"), "https://relay.example") && ok(row("remote.relay"), "http://127.0.0.1:9") &&
+           !ok(row("remote.relay"), "ftp://x") && !ok(row("remote.relay"), "https://") &&
+           !ok(row("remote.relay"), "https://a b"));
+    assert(ok(row("theme"), "light/dark") && !ok(row("theme"), ""));
+    assert(ok(row("passphraseCommand"), "security find-generic-password -w -s pic"));
+    assert(!ok(row("scopedModels"), "anything"));
+    printf("PASS: text rows check their kind\n");
+}
+
+static void writes(void) {
+    char err[256], *v, *json;
+    int valid = -1;
+    long long v0 = pic_settings_version(), v1;
+    assert(v0 >= 0);
+    assert(pic_settings_write(row("compaction.enabled"), "false", err, sizeof err) == 0);
+    json = pic_setting("compaction");
+    assert(json && strcmp(json, "{\"enabled\":false}") == 0);
+    free(json);
+    assert(pic_settings_write(row("compaction.reserveTokens"), "5000", err, sizeof err) == 0);
+    json = pic_setting("compaction");
+    assert(json && strcmp(json, "{\"enabled\":false,\"reserveTokens\":5000}") == 0);
+    free(json);
+    v = pic_settings_effective(row("compaction.reserveTokens"), &valid);
+    assert(strcmp(v, "5000") == 0 && valid == 1);
+    free(v);
+    v = pic_settings_effective(row("compaction.enabled"), &valid);
+    assert(strcmp(v, "false") == 0 && valid == 1);
+    free(v);
+    assert(pic_settings_write(row("compaction.reserveTokens"), "50x", err, sizeof err) != 0 && strstr(err, "from 0"));
+    assert(pic_settings_write(row("compaction.enabled"), NULL, err, sizeof err) == 0);
+    json = pic_setting("compaction");
+    assert(json && strcmp(json, "{\"reserveTokens\":5000}") == 0);
+    free(json);
+    v1 = pic_settings_version();
+    assert(v1 > v0);
+    /* a value written past the list (an older pic, a script) reads as the default, marked not valid */
+    assert(pic_setting_set("lapseMode", "sideways") == 0);
+    v = pic_settings_effective(row("lapseMode"), &valid);
+    assert(strcmp(v, "trim") == 0 && valid == 0);
+    free(v);
+    assert(pic_setting_set("compaction", "{\"enabled\":\"no\",\"reserveTokens\":1.5}") == 0);
+    v = pic_settings_effective(row("compaction.enabled"), &valid);
+    assert(strcmp(v, "true") == 0 && valid == 0);
+    free(v);
+    v = pic_settings_effective(row("compaction.reserveTokens"), &valid);
+    assert(strcmp(v, "16384") == 0 && valid == 0);
+    free(v);
+    v = pic_settings_effective(row("compaction.keepRecentTokens"), &valid);
+    assert(strcmp(v, "20000") == 0 && valid == 1);
+    free(v);
+    /* whole objects: the fields the list knows are checked, others pass */
+    assert(pic_settings_check_object("compaction", "{\"keepRecentTokens\":1,\"modelOverrides\":{}}", err, sizeof err) == 0);
+    assert(pic_settings_check_object("compaction", "{\"reserveTokens\":\"big\"}", err, sizeof err) != 0);
+    assert(pic_settings_check_object("compaction", "{\"enabled\":1}", err, sizeof err) != 0);
+    assert(pic_settings_check_object("compaction", "[]", err, sizeof err) != 0);
+    assert(pic_settings_check_object("branchSummary", "{\"reserveTokens\":9,\"skipPrompt\":true}", err, sizeof err) == 0);
+    assert(pic_settings_check_object("retry", "{\"enabled\":true}", err, sizeof err) == 0);
+    assert(pic_settings_check_object("anything", "not json", err, sizeof err) == 0);
+    /* the stored text of a plain key, and of a choice with labels */
+    assert(pic_settings_write(row("piSessionFiles"), "1", err, sizeof err) == 0);
+    v = pic_settings_stored(row("piSessionFiles"));
+    assert(v && strcmp(v, "1") == 0);
+    free(v);
+    v = pic_settings_effective(row("scopedModels"), &valid);
+    assert(v && strcmp(v, "") == 0 && valid == 1);
+    free(v);
+    assert(pic_settings_write(row("scopedModels"), "x", err, sizeof err) != 0);
+    printf("PASS: writes go in as the readers take them; a bad stored value reads as the default\n");
+}
+
+int main(void) {
+    const char *home = getenv("HOME");
+    assert(home && strstr(home, "settings-home"));
+    every_row();
+    defaults_match_the_code();
+    text_checks();
+    writes();
+    pic_userdb_close();
+    return 0;
+}

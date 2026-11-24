@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-pic-run test-docs test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-cred test-keyhealth test-noise test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-pic-run test-docs test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -80,7 +80,7 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/prune.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/filelog.c src/rewind.c src/listings.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/rpc_core.c src/inbox.c src/attach.c src/peer.c src/noise.c src/remote.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/toolpar.c src/search.c src/bash.c src/context.c src/prompts.c src/verify.c \
+PIC_SRC := src/store.c src/prune.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/filelog.c src/rewind.c src/listings.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/rpc_core.c src/settings.c src/inbox.c src/attach.c src/peer.c src/noise.c src/remote.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/toolpar.c src/search.c src/bash.c src/context.c src/prompts.c src/verify.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/gemini.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/provider_gemini.c src/http.c src/net.c src/xfer.c src/cred.c src/keyhealth.c src/keyprobe.c src/oauth.c src/oauth_openai.c src/oauth_openrouter.c src/webpush.c \
 	src/model.c src/models.c src/endpoints.c src/endpoints_fetch.c src/transform.c src/help.c src/main.c
@@ -414,6 +414,15 @@ test-xfer: build/pic/dev/test_xfer
 	rm -rf build/pic/xfer-home && mkdir -p build/pic/xfer-home
 	HOME="$(CURDIR)/build/pic/xfer-home" build/pic/dev/test_xfer
 
+build/pic/dev/test_settings: test/pic/test_settings.c src/settings.c src/settings.h src/userdb.c src/userdb.h src/procs.c src/sqlar.c src/platform.c src/input.c src/model.c $(PIC_DEV_V)
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) -o $@ test/pic/test_settings.c src/settings.c src/userdb.c src/procs.c src/sqlar.c src/input.c src/platform.c src/model.c $(PIC_DEV_V) $(PIC_LIBS)
+
+# The settings list's checks and writes, in a HOME of its own.
+test-settings: build/pic/dev/test_settings
+	rm -rf build/pic/settings-home && mkdir -p build/pic/settings-home
+	HOME="$(CURDIR)/build/pic/settings-home" build/pic/dev/test_settings
+
 # A HOME of its own: the busy and contention cases need a fresh pic.sqlite.
 test-userdb: build/pic/dev/test_userdb
 	rm -rf build/pic/userdb-home && mkdir -p build/pic/userdb-home
@@ -505,7 +514,7 @@ test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a build/pic/release/
 	sh test/pic/tiers.sh
 	sh test/pic/tiers.sh --selftest
 
-test-pic-run: test-docs test-amal test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-cred test-keyhealth test-noise test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
+test-pic-run: test-docs test-amal test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)

@@ -183,11 +183,18 @@ void tui_render_free(tui_render *r)
     free(r);
 }
 
-/* Writes lines[from..n) separated by "\r\n"; the cursor ends on row n-1. */
+static int row_wraps(const char *line)
+{
+    size_t n = strlen(line), m = sizeof TUI_ROW_WRAPS - 1;
+    return n >= m && memcmp(line + n - m, TUI_ROW_WRAPS, m) == 0;
+}
+
+/* Writes lines[from..n) separated by "\r\n"; the cursor ends on row n-1. A row that wraps
+ * (TUI_ROW_WRAPS) has no break after it: the terminal wraps into the next row itself. */
 static void write_lines(tui_render *r, const char *const *lines, size_t from, size_t n)
 {
     for (size_t i = from; i < n; i++) {
-        if (i > from)
+        if (i > from && !row_wraps(lines[i - 1]))
             out_str(r, "\r\n");
         out_str(r, lines[i]);
     }
@@ -208,6 +215,8 @@ int tui_render_draw(tui_render *r, const char *const *lines, size_t n, int crow,
     if (!r->invalid)
         while (d < common && strcmp(r->prev[d], lines[d]) == 0)
             d++;
+    while (d > 0 && d < n && row_wraps(lines[d - 1]))
+        d--; /* a wrapped row and the rows it runs into are written together */
 
     out_str(r, SYNC_ON);
     out_str(r, CURSOR_HIDE);
@@ -682,14 +691,33 @@ static int paint(tui_render *r)
     if (r->repaint || r->nscreen != rows)
         out_str(r, "\x1b[2J");
     for (size_t y = 0; y < rows; y++) {
-        if (!r->repaint && r->nscreen == rows && strcmp(r->screen[y], next[y]) == 0)
-            continue;
+        size_t e = y; /* the last row of a run that wraps (TUI_ROW_WRAPS): written as one line, autowrap on */
+        int changed = r->repaint || r->nscreen != rows;
         char pos[32];
+        while (e + 1 < rows && row_wraps(next[e]))
+            e++;
+        for (size_t k = y; !changed && k <= e; k++)
+            changed = strcmp(r->screen[k], next[k]) != 0;
+        if (!changed) {
+            y = e;
+            continue;
+        }
+        for (size_t k = e; k > y; k--) {
+            (void)snprintf(pos, sizeof pos, "\x1b[%zu;1H", k + 1);
+            out_str(r, pos);
+            out_str(r, ROW_START);
+        }
         (void)snprintf(pos, sizeof pos, "\x1b[%zu;1H", y + 1);
         out_str(r, pos);
         out_str(r, ROW_START);
-        out_str(r, next[y]);
+        if (e > y)
+            out_str(r, "\x1b[?7h");
+        for (size_t k = y; k <= e; k++)
+            out_str(r, next[k]);
         out_str(r, ROW_END);
+        if (e > y)
+            out_str(r, "\x1b[?7l");
+        y = e;
     }
     free_screen(r);
     r->screen = next;

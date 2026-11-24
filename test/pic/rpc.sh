@@ -447,6 +447,81 @@ rm -f "$WS/AGENTS.md" "$WS/.gitignore" "$WS/skip.log"
 rm -rf "$WS/sub"
 printf 'PASS: the client commands: settings, compaction settings, scope, help, files, context, providers, trust\n'
 
+# get_settings: the settings list with each value; set_setting refuses what the list does not allow.
+"$PIC" settings --unset lapseMode; "$PIC" settings --unset compaction
+start
+r=$(send '{"id":"g1","type":"get_settings","setting":"lapseMode"}'; resp g1)
+v=$(get "$r" '$.data.version')
+[ -n "$v" ] && [ "$v" -ge 0 ] || fail "get_settings: no version: $r"
+want='{"id":"lapseMode","key":"lapseMode","field":null,"group":"Context","name":"Lapse mode","kind":"choice","values":["trim","summary"],"labels":["trim","summary"],"unit":null,"default":"trim","defaultLabel":"trim","description":"How a lapse compacts: drop older context with no request, or write Pi'"'"'s summary.","applies":"next request","stored":null,"value":"trim","valid":true}'
+[ "$(get "$r" '$.data.settings[0]')" = "$want" ] || fail "get_settings: the row: $(get "$r" '$.data.settings[0]')"
+r=$(send '{"id":"g2","type":"get_settings","setting":"compaction.reserveTokens"}'; resp g2)
+[ "$(keys "$r" '$.data.settings[0]')" = "applies,default,defaultLabel,description,field,group,id,key,kind,max,min,name,stored,unit,valid,value" ] ||
+    fail "get_settings: a number row's fields: $(keys "$r" '$.data.settings[0]')"
+[ "$(get "$r" '$.data.settings[0].field')" = reserveTokens ] && [ "$(get "$r" '$.data.settings[0].key')" = compaction ] ||
+    fail "get_settings: a field row: $r"
+r=$(send '{"id":"g3","type":"get_settings"}'; resp g3)
+[ "$(keys "$r" '$.data')" = settings,version ] || fail "get_settings: $(keys "$r" '$.data')"
+printf '%s' "$r" > "$T/all.json"
+[ "$("$SQL" :memory: "SELECT json_array_length(CAST(readfile('$T/all.json') AS TEXT), '\$.data.settings')")" = 35 ] || fail "get_settings: not 35 rows"
+# Every row refuses a value it does not allow, with a message naming what it does; nothing is stored.
+"$SQL" :memory: "SELECT json_extract(value, '\$.id') || ' ' || json_extract(value, '\$.kind') FROM json_each(CAST(readfile('$T/all.json') AS TEXT), '\$.data.settings')" > "$T/rows"
+k=0
+while read -r sid kind; do
+    k=$((k + 1))
+    case $kind in
+    choice) bad=bogus want='is one of' ;;
+    number) bad=12x want='is a whole number' ;;
+    *) bad='two\nlines' want=' is ' ;;
+    esac
+    before=$("$PIC" settings "$sid" 2>/dev/null || :)
+    r=$(send "{\"id\":\"b$k\",\"type\":\"set_setting\",\"key\":\"$sid\",\"value\":\"$bad\"}"; resp "b$k")
+    [ "$(get "$r" '$.success')" = 0 ] || fail "set_setting took $bad for $sid: $r"
+    case $(get "$r" '$.error') in *"$want"*) ;; *) fail "set_setting $sid: the message: $r" ;; esac
+    [ "$("$PIC" settings "$sid" 2>/dev/null || :)" = "$before" ] || fail "set_setting $sid: a refused value was stored"
+done < "$T/rows"
+[ "$k" = 35 ] || fail "set_setting: tried $k rows"
+r=$(send '{"id":"p1","type":"set_setting","key":"compaction","path":"$.reserveTokens","json":"-5"}'; resp p1)
+[ "$(get "$r" '$.success')" = 0 ] || fail "set_setting path: took -5: $r"
+r=$(send '{"id":"p2","type":"set_setting","key":"compaction","value":"{\"enabled\":\"no\"}"}'; resp p2)
+[ "$(get "$r" '$.success')" = 0 ] || fail "set_setting object: took enabled no: $r"
+# Allowed values save, a field by its dotted name inside its object; unknown keys pass as before.
+r=$(send '{"id":"o1","type":"set_setting","key":"compaction.reserveTokens","value":"5000"}'; resp o1)
+[ "$(get "$r" '$.success')" = 1 ] && [ "$("$PIC" settings compaction)" = '{"reserveTokens":5000}' ] || fail "set_setting field: $r $("$PIC" settings compaction)"
+r=$(send '{"id":"o2","type":"set_setting","key":"compaction.reserveTokens","value":null}'; resp o2)
+[ "$(get "$r" '$.success')" = 1 ] && [ "$("$PIC" settings compaction)" = '{}' ] || fail "set_setting field unset: $r"
+r=$(send '{"id":"o3","type":"set_setting","key":"thinkingLevel:fake/m","value":"high"}'; resp o3)
+[ "$(get "$r" '$.success')" = 1 ] || fail "set_setting: a per-model level: $r"
+r=$(send '{"id":"o4","type":"set_setting","key":"somethingNew","value":"anything at all"}'; resp o4)
+[ "$(get "$r" '$.success')" = 1 ] || fail "set_setting: an unknown key: $r"
+r=$(send '{"id":"o5","type":"set_setting","key":"compaction","value":"{\"keepRecentTokens\":1,\"modelOverrides\":{}}"}'; resp o5)
+[ "$(get "$r" '$.success')" = 1 ] || fail "set_setting: an allowed object: $r"
+"$PIC" settings --unset compaction; "$PIC" settings --unset thinkingLevel:fake/m; "$PIC" settings --unset somethingNew
+# since: unchanged while nothing is written, the new rows once another process writes.
+r=$(send '{"id":"v1","type":"get_settings"}'; resp v1)
+v=$(get "$r" '$.data.version')
+r=$(send "{\"id\":\"v2\",\"type\":\"get_settings\",\"since\":$v}"; resp v2)
+[ "$(get "$r" '$.data')" = "{\"version\":$v,\"unchanged\":true}" ] || fail "get_settings since: $r"
+"$PIC" settings lapseMode summary
+r=$(send "{\"id\":\"v3\",\"type\":\"get_settings\",\"since\":$v,\"setting\":\"lapseMode\"}"; resp v3)
+[ "$(get "$r" '$.data.version')" -gt "$v" ] && [ "$(get "$r" '$.data.settings[0].value')" = summary ] || fail "get_settings since a change: $r"
+# A value stored past the list reads as the default, marked not valid.
+"$SQL" "$HOME/.pic/pic.sqlite" "INSERT INTO picu_setting(key, value, updated_ms) VALUES('toolExecution', 'sideways', 0)"
+r=$(send '{"id":"v4","type":"get_settings","setting":"toolExecution"}'; resp v4)
+[ "$(get "$r" '$.data.settings[0].stored')" = sideways ] && [ "$(get "$r" '$.data.settings[0].value')" = parallel ] &&
+    [ "$(get "$r" '$.data.settings[0].valid')" = 0 ] || fail "get_settings: a bad stored value: $r"
+r=$(send '{"id":"v5","type":"get_settings","setting":"nope"}'; resp v5)
+[ "$(get "$r" '$.success')" = 0 ] || fail "get_settings: an unknown setting: $r"
+finish
+"$PIC" settings --unset lapseMode; "$PIC" settings --unset toolExecution
+# pic settings runs the same check.
+if "$PIC" settings tuiMode wide 2> "$T/cli.err"; then fail "pic settings took tuiMode wide"; fi
+grep -qF 'tuiMode is one of fullscreen, regular, not wide' "$T/cli.err" || fail "pic settings: $(cat "$T/cli.err")"
+"$PIC" settings compaction.keepRecentTokens 3000 && [ "$("$PIC" settings compaction.keepRecentTokens)" = 3000 ] ||
+    fail "pic settings: a field by its dotted name"
+"$PIC" settings --unset compaction
+printf 'PASS: get_settings lists every setting with its value and the change counter; set_setting and pic settings refuse bad values, unknown keys pass\n'
+
 # A crash mid-prompt: the journal recovers as any pic run's; a new RPC
 # process continues the conversation once the request is finished.
 serve "sse:$S/bash_hold.sse" "sse:$S/text.sse"

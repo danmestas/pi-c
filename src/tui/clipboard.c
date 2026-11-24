@@ -378,6 +378,15 @@ static int feed(char *const *argv, const char *t, size_t n)
 
 int tui_clipboard_write(const char *t, size_t n)
 {
+#ifdef PIC_FAULTS
+    {
+        char *fake = getenv("PIC_TEST_CLIPBOARD_CMD");
+        if (fake && *fake) {
+            char *const av[] = {fake, NULL};
+            return feed(av, t, n);
+        }
+    }
+#endif
     if (getenv("PIC_NO_NATIVE_CLIPBOARD"))
         return -1;
 #ifdef __APPLE__

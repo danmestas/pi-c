@@ -48,8 +48,11 @@ int pic_setting_set(const char *key, const char *value);
 int pic_model_remember(const char *model);
 /* Sets PATH ("$.enabled") inside KEY's JSON object to the JSON value JSON,
  * as Pi writes one field of a nested setting (compaction.enabled); a value
- * that is not an object becomes one. 0 or -1. */
+ * that is not an object becomes one. JSON NULL removes the field. 0 or -1. */
 int pic_setting_set_json(const char *key, const char *path, const char *json);
+/* How many setting writes this process has made (PRAGMA data_version counts
+ * only other connections' commits). */
+long long pic_setting_writes(void);
 /* Calls fn for each setting, by key. */
 int pic_settings_each(int (*fn)(void *ctx, const char *key, const char *value), void *ctx);
 

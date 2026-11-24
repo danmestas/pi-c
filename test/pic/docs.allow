@@ -17,6 +17,7 @@ PIC_TEST_OPENROUTER_SITE test seam: OpenRouter's sign-in site (dev builds only)
 PIC_TEST_OAUTH_PORT test seam: the sign-in's callback port, 0 for a free one (dev builds only)
 --pipe internal: the terminal interface runs pic auth login through pipes (JSON lines out, a pasted redirect in)
 PIC_TEST_BROWSER test seam: the program that opens a sign-in address or a clicked link (dev builds only)
+PIC_TEST_CLIPBOARD_CMD test seam: a program standing in for the system clipboard command, fed the copied text (dev builds only)
 PIC_KEY_FD internal: the terminal hands the sealing key to its request children through this pipe
 PIC_SKILLS_NOW_MS test seam: the clock for skill use and its decay, in ms since the epoch
 PIC_IDLE_SECONDS test seam: shortens how long a stream may pause (120 s)
@@ -52,3 +53,4 @@ PIC_TEST_RC_PUSH_GAP_MS test seam: the least time between two notifications for 
 PIC_TEST_AGENT test seam: KIND:DIR, the login agent's mechanism and a directory of stand-ins for launchctl, systemctl and crontab, so no test touches the real ones
 PIC_TEST_PRIVATE_HOME test seam: set by test/run-logged.sh; pic refuses to start when HOME is the account's own home directory, so no test reaches the real ~/.pic
 PIC_TEST_RC_SETTLE_MS test seam: how long a replaced pic must keep still before pic remote starts it instead of 2000 ms, so a test can see it stale (dev builds only)
+scopedModels the settings list's row for Ctrl+P's scope, which set_scoped_models and /scoped-models keep, not a stored setting
