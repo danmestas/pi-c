@@ -158,27 +158,29 @@ pic() { "$PIC" --db "$T/j" --workspace "$T/ws" "$@"; }
 drive settings <<'EOF'
 expect pic fake/m
 send /settings\r
-expect Default thinking level
-send \e[B
-wait 100
+expect type to filter
+send default thinking
+expect → Default thinking level     medium
+send \e[C
+expect → Default thinking level     high
+send \x15pi session
+expect → Pi session files           false
 send \r
-expect high
-send \e[B
-wait 100
+expect → Pi session files           true
+send \x15hide thinking
+expect → Hide thinking              false
 send \r
-expect Pi session files           true
-send \e[B
-wait 100
+expect → Hide thinking              true
+send \x15tool execution
+expect → Tool execution             parallel
 send \r
-expect Hide thinking              true
-send \e[B\e[B\e[B\e[B\e[B\e[B\e[B
-wait 100
+expect → Tool execution             sequential
+send \x15auto-compact
+expect → Auto-compact               true
 send \r
-expect Tool execution             sequential
-send \e[B\e[B
-wait 100
-send \r
-expect Auto-compact               false
+expect → Auto-compact               false
+send \e
+wait 150
 send \e
 wait 400
 send \x04\x04
@@ -1182,16 +1184,12 @@ grep -q 'Valid values: regular, fullscreen' "$T/badmode.out" || fail "--tui-mode
 drive5 settings 24 <<'EOF2'
 expect pic fake/m
 send /settings\r
-expect TUI mode                   fullscreen
-expect Fullscreen exit output     transcript
-expect Fullscreen scrollbar       auto
-expect Fullscreen copy on select  true
-expect Fullscreen wheel scrolling auto
-expect Mouse                      auto
-send \e[B\e[B\e[B\e[B
-wait 200
+send tui mode
+expect → TUI mode                   fullscreen
 send \r
-wait 300
+expect → TUI mode                   regular
+send \e
+wait 150
 send \e
 expect TUI mode: regular
 send \x04\x04
@@ -1608,13 +1606,14 @@ printf 'PASS: long paths are shortened on the left in the header and footer\n'
 drive8 themeesc 120 --tui-mode regular <<'EOF2'
 expect pic fake/m
 send /settings\r
-expect Hide thinking              false
-send \e[A
-wait 100
+send hide
+expect → Hide thinking              false
+send \x15theme
+expect → Theme
 send \r
 expect Theme  (up/down: preview
 send \e
-expect Settings  (up/down
+expect type to filter
 send \e
 wait 300
 send \x04\x04

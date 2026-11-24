@@ -68,6 +68,10 @@ struct tui_render {
         int mode;        /* TUI_PICK_*: how the next refresh selects */
         char prev[32], next[32]; /* the keys shown in the box */
     } sr;
+    /* a box over the viewport (tui_render_box): its lines, width and cursor */
+    tui_lines box;
+    size_t box_w;
+    int box_crow, box_ccol;
 };
 
 static void out_add(tui_render *r, const char *s, size_t n)
@@ -178,6 +182,7 @@ void tui_render_free(tui_render *r)
     tui_lines_clear(&r->view);
     tui_lines_clear(&r->body);
     tui_lines_clear(&r->dock);
+    tui_lines_clear(&r->box);
     tui_found_free(&r->sr.f);
     free(r->out);
     free(r);
@@ -362,10 +367,13 @@ int tui_render_finish(tui_render *r)
 
 /* ---- fullscreen ---------------------------------------------------------- */
 
-/* A row is cleared before it is written, as Pi does (\x1b[2K): an erase after
- * it would take the last column of a full-width row, where the cursor stays. */
-#define ROW_START "\x1b[2K"
+/* A row is written over what is there and then cleared to its end (after a
+ * reset, so the erase takes the default background), never cleared first: a
+ * terminal that draws as bytes arrive, with no synchronized output, then never
+ * shows the row blank. A row as wide as the screen gets no erase: the cursor
+ * stays on its last column, which the erase would take. */
 #define ROW_END "\x1b[0m"
+#define ROW_CLEAR "\x1b[K"
 /* Pi's scrollbar: a dim track, a lighter thumb (ScrollView's default styles). */
 /* Pi's scrollToEndIndicator, on its selected-row background. */
 /* The jump button: a reversed " \u2193 " at the right of the viewport's last row (a chat app's scroll-to-bottom
@@ -657,6 +665,60 @@ static void search_overlay(tui_render *r, char **next, size_t rows)
     tui_lines_clear(&box);
 }
 
+/* The box (tui_render_box) centred over the H viewport rows of next: where its first row and column are. */
+static void box_place(const tui_render *r, size_t h, size_t *top, size_t *left)
+{
+    size_t cols = r->cols > 0 ? (size_t)r->cols : 1;
+    *top = r->box.n < h ? (h - r->box.n) / 2 : 0;
+    *left = r->box_w < cols ? (cols - r->box_w) / 2 : 0;
+}
+
+static void box_overlay(tui_render *r, char **next, size_t h)
+{
+    size_t top, left;
+    box_place(r, h, &top, &left);
+    for (size_t k = 0; k < r->box.n && top + k < h; k++) {
+        char *line = tui_line_splice(next[top + k], left, r->box_w, r->box.lines[k]);
+        if (line) {
+            free(next[top + k]);
+            next[top + k] = line;
+        }
+    }
+}
+
+int tui_render_box(tui_render *r, const char *const *lines, size_t n, size_t width, int crow, int ccol)
+{
+    tui_lines_clear(&r->box);
+    r->box_w = width;
+    r->box_crow = crow;
+    r->box_ccol = ccol;
+    for (size_t i = 0; i < n; i++)
+        if (tui_lines_add(&r->box, lines[i], strlen(lines[i])) != 0)
+            return -1;
+    return 0;
+}
+
+int tui_render_hit(const tui_render *r, int x, int y, int *line, int *col)
+{
+    size_t top, left, skip;
+    *line = *col = -1;
+    if (!r->full || x < 0 || y < 0)
+        return TUI_HIT_VIEW;
+    (void)dock_rows(r, &skip);
+    if ((size_t)y >= r->vh) {
+        *line = (int)(skip + (size_t)y - r->vh);
+        *col = x;
+        return TUI_HIT_DOCK;
+    }
+    box_place(r, r->vh, &top, &left);
+    if (r->box.n && (size_t)y >= top && (size_t)y < top + r->box.n && (size_t)x >= left && (size_t)x < left + r->box_w) {
+        *line = (int)((size_t)y - top);
+        *col = (int)((size_t)x - left);
+        return TUI_HIT_BOX;
+    }
+    return TUI_HIT_VIEW;
+}
+
 /* Draws the frame: each row that changed, at its place. */
 static int paint(tui_render *r)
 {
@@ -686,6 +748,8 @@ static int paint(tui_render *r)
     }
     if (r->sr.on)
         search_overlay(r, next, rows);
+    if (r->box.n)
+        box_overlay(r, next, h);
     out_str(r, SYNC_ON);
     out_str(r, CURSOR_HIDE);
     if (r->repaint || r->nscreen != rows)
@@ -702,28 +766,33 @@ static int paint(tui_render *r)
             y = e;
             continue;
         }
-        for (size_t k = e; k > y; k--) {
-            (void)snprintf(pos, sizeof pos, "\x1b[%zu;1H", k + 1);
-            out_str(r, pos);
-            out_str(r, ROW_START);
-        }
         (void)snprintf(pos, sizeof pos, "\x1b[%zu;1H", y + 1);
         out_str(r, pos);
-        out_str(r, ROW_START);
         if (e > y)
             out_str(r, "\x1b[?7h");
         for (size_t k = y; k <= e; k++)
-            out_str(r, next[k]);
+            out_str(r, next[k]); /* the rows before e fill the width: nothing of them is left to clear */
         out_str(r, ROW_END);
         if (e > y)
             out_str(r, "\x1b[?7l");
+        if (tui_width(next[e], strlen(next[e])) < (r->cols > 0 ? (size_t)r->cols : 1))
+            out_str(r, ROW_CLEAR);
         y = e;
     }
     free_screen(r);
     r->screen = next;
     r->nscreen = rows;
     r->repaint = 0;
-    if (!r->sr.on && r->dcrow >= 0 && (size_t)r->dcrow >= skip && (size_t)r->dcrow - skip < nd) {
+    if (r->box.n) { /* the box has the cursor, or nobody does */
+        size_t top, left;
+        box_place(r, h, &top, &left);
+        if (r->box_crow >= 0 && top + (size_t)r->box_crow < h) {
+            char pos[48];
+            (void)snprintf(pos, sizeof pos, "\x1b[%zu;%zuH", top + (size_t)r->box_crow + 1, left + (size_t)r->box_ccol + 1);
+            out_str(r, pos);
+            out_str(r, CURSOR_SHOW);
+        }
+    } else if (!r->sr.on && r->dcrow >= 0 && (size_t)r->dcrow >= skip && (size_t)r->dcrow - skip < nd) {
         char pos[48];
         (void)snprintf(pos, sizeof pos, "\x1b[%zu;%dH", h + (size_t)r->dcrow - skip + 1, r->dccol + 1);
         out_str(r, pos);

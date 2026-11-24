@@ -115,16 +115,18 @@ printf 'PASS: project themes need trust, and /reload picks them up\n'
 drive settings truecolor <<'EOF2'
 expect pic fake/m
 send /settings\r
-expect Default thinking level
-send \e[A
-wait 100
-expect Theme
+expect type to filter
+send theme
+expect → Theme
 send \r
 expect Theme  (up/down: preview
 send \e[B\e[B\e[B
 wait 200
 send \r
 expect theme: light
+expect type to filter
+send \e
+wait 200
 send hello\r
 expect Hello, "world"
 send \x04\x04

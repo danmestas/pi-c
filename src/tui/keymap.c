@@ -43,6 +43,7 @@ static const action_def defs[] = {
     {"app.model.select", {"alt+p"}, "Open model selector", TUI_KEY_CTRL_L, 0},
     {"app.credential.select", {"alt+k"}, "Open key selector (pic)", TUI_KEY_ACTION, TUI_ACT_CREDENTIAL_SELECT},
     {"app.mouse.toggle", {"alt+m"}, "Capture the mouse or leave it to the terminal (pic)", TUI_KEY_ACTION, TUI_ACT_MOUSE_TOGGLE},
+    {"app.settings.open", {"f2"}, "Open or close the settings panel (pic)", TUI_KEY_ACTION, TUI_ACT_SETTINGS_OPEN},
     {"app.history.search", {"ctrl+r"}, "Search prompt history (pic; Claude Code's Ctrl+R)", TUI_KEY_ACTION, TUI_ACT_HISTORY_SEARCH},
     {"app.screen.redraw", {"ctrl+l"}, "Redraw the screen (pic; Claude Code's Ctrl+L)", TUI_KEY_ACTION, TUI_ACT_REDRAW},
     {"app.tools.expand", {"ctrl+o"}, "Toggle tool output", TUI_KEY_CTRL_O, 0},

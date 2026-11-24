@@ -71,7 +71,7 @@ pic settings mouse off
 drive off 24 <<'EOF'
 expect pic fake/m
 send /settings\r
-expect Mouse
+expect type to filter
 send \e
 wait 200
 send \x04\x04
@@ -89,7 +89,10 @@ printf 'PASS: the mouse setting off draws fullscreen without tracking or alterna
 expect pic fake/m
 expect Terminal.app: the mouse is left to the terminal
 send /settings\r
+send mouse
 expect Mouse                      auto
+send \e
+wait 200
 send \e
 wait 200
 send /mouse on\r
@@ -163,6 +166,43 @@ EOF
 [ "$(count "$T/dumb.tx" '\e[?1049h')" -eq 0 ] || fail "TERM=dumb: the alternate screen was entered"
 [ "$(count "$T/dumb.tx" '\e[?1000h')" -eq 0 ] || fail "TERM=dumb: mouse tracking was turned on"
 printf 'PASS: TERM=dumb draws inline\n'
+
+# The settings panel's box takes the wheel and clicks: the wheel moves its selection, a click selects a row,
+# a click outside it does nothing, and a text selection made behind it before it opened is still there after.
+drive panel 24 <<'EOF'
+expect pic fake/m
+send hello\r
+expect Hello, "world"
+send \e[<0;3;2M
+send \e[<32;20;2M
+send \e[<0;20;2m
+expect Copied!
+send \eOQ
+expect type to filter
+send \e[<65;40;10M
+send \e[<65;40;10M
+expect → Remember chosen model
+send \e[<64;40;10M
+expect → Default thinking level
+send \e[<0;40;11M
+send \e[<0;40;11m
+expect → Theme
+send \e[<0;1;11M
+send \e[<0;1;11m
+send \e[<65;1;11M
+wait 200
+send \e[B
+expect → TUI mode
+send \e
+wait 200
+send \x04\x04
+expect pic: conversation
+EOF
+# the row the selection is on, written again as the panel closes, is still reversed
+perl -0777 -e 'local $/; my $t = <STDIN>; my $c = rindex($t, "TUI mode"); my $r = index($t, "\e[2;1H", $c);
+    exit 1 if $r < 0; my $n = index($t, "\e[", $r + 6); $n = index($t, ";1H", $r + 6); exit(substr($t, $r, $n - $r) =~ /\e\[7m/ ? 0 : 1)' \
+    < "$T/panel.tx" || fail "panel: the selection behind the panel did not survive it"
+printf 'PASS: the settings panel takes the wheel and clicks; a click outside does nothing and the selection behind survives\n'
 
 [ "$FAULTS" = yes ] || exit 0
 # A plain click on a link opens it with the system's opener (PIC_TEST_BROWSER, a script here); a drag over it
