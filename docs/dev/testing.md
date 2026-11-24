@@ -8,7 +8,9 @@ make bench-pic     # compare timings with bench/baselines/<OS>-<arch>.tsv
 
 `make test-pic` runs every suite in parallel, one job per core (`JOBS=1` for the serial order); each
 script keeps its output in `build/pic/logs` and prints it only when it fails. Tests never touch the
-real `~/.pic`: they run with a private `HOME` and `PIC_MODEL_CATALOG=offline`. `make install-pic`
+real `~/.pic`: they run with a private `HOME` and `PIC_MODEL_CATALOG=offline`. `test/run-logged.sh`
+sets `PIC_TEST_PRIVATE_HOME`, under which a pic whose `HOME` is the account's own refuses to start,
+and `make test-docs` fails for a test script that runs pic and never sets `HOME`. `make install-pic`
 runs the whole suite before it installs.
 
 CI runs the same suite on every check-in and gates trunk. [Landing](landing.md) has the details.

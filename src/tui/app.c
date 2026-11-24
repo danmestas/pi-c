@@ -288,6 +288,7 @@ typedef struct {
     int rcp_want, rcp_crashes;
     long rcp_restart_at, rc_status_at;
     char rc_state[64], rc_relay[256], rc_err[256], rc_agent[16];
+    int rc_stale; /* the running pic remote runs an older pic than the one installed */
     int rc_on, rc_devices, rc_attempts;
     long rc_retry_ms;
     char rc_origin[8][48], rc_oname[8][80]; /* remote:DEVICE to the phone's name, for "from NAME:" */
@@ -4586,6 +4587,9 @@ static void rc_render(app *a) {
             (void)snprintf(line, sizeof line, "\xe2\x97\x8c Remote control is on, %s\xe2\x80\xa6\n", a->rc_state[0] ? a->rc_state : "starting");
         }
         rc_page_add(&page, &len, line);
+        if (a->rc_on && a->rc_stale) {
+            rc_page_add(&page, &len, "! It runs an older pic than the one installed now; u restarts it.\n");
+        }
         if (a->rc_agent[0]) {
             (void)snprintf(line, sizeof line, "It starts when you log in (%s).\n", a->rc_agent);
             rc_page_add(&page, &len, line);
@@ -4724,7 +4728,10 @@ static void rc_key(app *a, char c) {
         rc_render(a);
         return;
     }
-    if (c != 'p' && c != 'R' && c != 's' && c != 'S' && !(c >= '1' && c <= '8')) {
+    if (c != 'p' && c != 'R' && c != 's' && c != 'S' && c != 'u' && !(c >= '1' && c <= '8')) {
+        return;
+    }
+    if (c == 'u' && !(a->rc_on && a->rc_stale)) {
         return;
     }
     if (c == 's' && a->rc_on) { /* off needs no key */
@@ -4762,6 +4769,20 @@ static void rc_key(app *a, char c) {
         if (!a->rc_on) {
             rc_toggle(a, 1);
         }
+        rc_render(a);
+        return;
+    }
+    if (c == 'u') { /* a pic remote too old to restart itself is stopped and started here */
+        const char *args[] = {"remote", "restart", NULL};
+        char *out = NULL;
+        int ok = run_sync(a, args, &out) == 0;
+        free(out);
+        if (!ok) {
+            rc_toggle(a, 0);
+            rc_toggle(a, 1);
+        }
+        rc_status_load(a);
+        (void)snprintf(a->rc_note, sizeof a->rc_note, a->rc_on && !a->rc_stale ? "pic remote restarted." : "\xe2\x9c\x97 pic remote did not restart");
         rc_render(a);
         return;
     }
@@ -4894,6 +4915,7 @@ static void rc_status_load(app *a) {
     a->rc_devices = (int)jnum(a, out, "$.devices");
     a->rc_attempts = (int)jnum(a, out, "$.attempts");
     a->rc_retry_ms = (long)jnum(a, out, "$.retryInMs");
+    a->rc_stale = (int)jnum(a, out, "$.stale");
     v = jget(a, out, "$.state");
     (void)snprintf(a->rc_state, sizeof a->rc_state, "%s", v ? v : "");
     free(v);

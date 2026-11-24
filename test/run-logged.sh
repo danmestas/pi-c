@@ -3,13 +3,15 @@
 # Runs the command with its output in LOGDIR/NAME.log. Prints one line with
 # the result and the time taken; prints the whole log only when it fails, so
 # parallel jobs keep their output apart. Exits with the command's status.
+# PIC_TEST_PRIVATE_HOME: a pic the command runs with HOME left at the account's own home directory
+# refuses to start, so no test reaches the real ~/.pic.
 dir=$1
 name=$2
 shift 2
 mkdir -p "$dir"
 log=$dir/$name.log
 start=$(date +%s)
-env "$@" > "$log" 2>&1
+env PIC_TEST_PRIVATE_HOME=1 "$@" > "$log" 2>&1
 rc=$?
 secs=$(($(date +%s) - start))
 if [ "$rc" = 0 ]; then

@@ -37,9 +37,23 @@ cursor, no session. A restart reconnects and each phone resyncs from its own cur
 
 `pic remote` takes no lease and writes no journal rows except inbox rows and keyed admissions.
 One per user: `~/.pic/remote.lock`. It writes `~/.pic/remote.status` (JSON: pid, state, relay,
-devices, attempts, the next try, the last error; replaced by a rename) when the stream's state
-changes and every 5 s; `pic remote status` trusts it only while the lock is held, and `pic remote
-stop` sends SIGTERM to its pid.
+devices, attempts, the next try, the last error, `exe`, `exeStamp` and `startedMs`; replaced by a
+rename) when the stream's state changes and every 5 s; `pic remote status` trusts it only while the
+lock is held, and `pic remote stop` sends SIGTERM to its pid.
+
+## A newer pic installed
+
+At start it records its program's path (`pic_platform.self_path`) and that file's stamp
+(`file_stamp`: device, inode, size, mtime). Twice a second the loop stamps the path again; a new
+stamp that has held for 2 s (`PIC_TEST_RC_SETTLE_MS` in dev builds), or SIGUSR1 from `pic remote
+restart`, restarts it at the first quiet tick (`rmt_quiet`: no command, no queued record, no half
+message, no offer, no push queued or in flight). It sends `bye` `restart` to each session, writes
+`restarting`, and `exec`s the path as `remote --detached`, the key handed on through `PIC_KEY_FD`
+(`--login` for the login agent's, which opens the store itself). The pid is kept, so `/rc`'s reaper
+and the login agent see one process; the lock goes with the closed descriptor. A failed exec goes
+on as it was and does not try that file again. `pic remote status` calls it stale when the file at
+`exe` no longer has `exeStamp`, or when the status has no `exeStamp` at all (a pic from before
+this). `restart` refuses one without `startedMs`, which would die of SIGUSR1.
 
 ## Started by /rc
 
