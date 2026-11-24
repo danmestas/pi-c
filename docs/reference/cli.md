@@ -280,6 +280,9 @@ See [remote control](../manual/remote-control.md) for the relay.
   older than `imageRetentionDays` (default 30, 0 never), and the saved file contents (for
   [rewind](../manual/rewind.md)) that no rewind or undo can reach. pic also prunes at open, hourly.
 - `pic bug [--list | TEXT]`: a bug report kept in `~/.pic/pic.sqlite`, sent nowhere.
+- `pic doctor [--json]`: update the workspace's journal when older pics keep it open: names each,
+  stops the older pics in the way and migrates it; a journal a newer pic wrote is only reported. See
+  [pic doctor](../manual/doctor.md).
 
 ### Internal commands
 

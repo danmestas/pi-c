@@ -70,6 +70,21 @@ Every open store also holds `journal.sqlite.pic-lock` shared. Creating or migrat
 takes it exclusive, so a journal is never migrated under a running pic; a pic from before journals
 were shared takes it exclusive for its whole run and so never runs beside these.
 
+Every open store also says who it is in `journal.sqlite.pic-holders/PID.N`, a file it holds locked
+exclusive while it is open: its pid, its parent's, when it opened the journal, whether it yields,
+the schema its build reads, and its role (`pic remote`, `pic attach`, `pic ask`). A file nobody holds is a dead process's,
+removed by the next open once it is two seconds old. A pic that needs the lock exclusive and cannot
+have it holds `journal.sqlite.pic-migrate` locked, naming the schema it would migrate to; the
+holders that yield (`pic remote`, `pic attach`) look each second and, when that schema is newer than
+theirs and nothing they started is under way, close the journal (pic remote opens it again once no
+migration waits). The migrating pic waits up to 15 seconds while a yielding holder is there, two
+otherwise, and then fails naming each holder with the command that ends it. A pic from before
+holders said who they are is described instead, with the `lsof` of the lock that lists it.
+`pic doctor` (src/doctor.c) acts on the same records: it lets the yielding holders go, then sends
+SIGTERM and after five seconds SIGKILL to the rest, each checked against the platform's
+`file_users` (lsof) so a reused pid is never signalled, plus the pics `file_users` finds that keep
+the lock without a holder file; never itself or its parent, never a process that is not a pic.
+
 Writers queue on SQLite's write lock (every write transaction begins `IMMEDIATE`; a fair busy
 handler waits up to 30 seconds). No write may begin while a statement of the same connection is
 mid-row: another process's commit since that row would fail it with `SQLITE_BUSY_SNAPSHOT`, which no

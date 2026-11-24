@@ -207,7 +207,7 @@ cp "$DB" "$T/old.sqlite"
 "$SQLITE3" "$T/old.sqlite" "UPDATE pic_meta SET value = '99' WHERE key = 'schema_version'"
 before=$("$SQLITE3" "$T/old.sqlite" "SELECT count(*) FROM pic_inbox")
 if "$PIC" --db "$T/old.sqlite" --workspace "$WS" send --session "$SID" steer x 2> "$T/schema"; then fail "schema: accepted"; fi
-grep -qF 'not at schema' "$T/schema" || fail "schema: $(cat "$T/schema")"
+grep -qF 'written by a newer pic' "$T/schema" || fail "schema: $(cat "$T/schema")"
 [ "$("$SQLITE3" "$T/old.sqlite" "SELECT count(*) || value FROM pic_inbox, pic_meta WHERE key = 'schema_version'")" = "${before}99" ] ||
     fail "schema: the journal was changed"
 printf 'PASS: a full inbox, another schema and an unsupported command are refused\n'

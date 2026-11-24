@@ -309,7 +309,7 @@ while [ ! -e "$T/held" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "held: the o
 if pic check > /dev/null 2> "$T/held.err"; then touch "$T/release"; fail "held: migrated under another pic"; fi
 touch "$T/release"
 wait "$other"
-grep -q 'needs migrating to schema .* and another pic process has it open' "$T/held.err" || fail "held: $(cat "$T/held.err")"
+grep -q 'needs updating for this pic and another pic process has it open' "$T/held.err" || fail "held: $(cat "$T/held.err")"
 [ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 3 ] || fail "held: the journal was changed"
 pic check > /dev/null || fail "held: not migrated once the other pic had gone"
 printf 'PASS: a journal is not migrated under another pic, and is once it has gone\n'
