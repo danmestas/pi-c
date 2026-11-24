@@ -16,7 +16,7 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `passphraseCommand` | shell command | none | prints the credential store's passphrase (its first line) instead of asking on the terminal; `PIC_PASSPHRASE_COMMAND` wins |
 | `activeKey:PROVIDER` | label | none | the key PROVIDER's requests use (`default`, a stored name, `env`, `file`); `pic auth use` and `/key` set it |
 | `hideThinking` | true, false | false | show a one-line marker instead of the reply's thinking (Ctrl+T toggles it) |
-| `defaultTools` | comma list | read,bash,edit,write | the tools a request offers; same entries as `--tools` |
+| `defaultTools` | comma list | read,bash,edit,write,send_message | the tools a request offers; same entries as `--tools` (send_message unless `grapevine.sendMessage` is false) |
 | `toolExecution` | parallel, sequential | parallel | whether a reply's tool calls run at once or one by one, as Pi's; Tool execution in `/settings` |
 | `cacheRetention` | short, long, none | short | the prompt cache retention: long is 1 hour (OpenAI 24 hours); `PI_CACHE_RETENTION=long` too |
 | `theme` | name | system | the terminal interface's colour theme: dark, light, light/dark, system or a custom theme |
@@ -27,7 +27,8 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `fullscreenCopyOnSelect` | true, false | true | copy a mouse selection to the clipboard |
 | `hyperlinks` | auto, on, off | auto | links in the terminal interface; auto is on except where the terminal is known to show or drop them, and inside tmux before 3.4 |
 | `fullscreenWheelScrollLines` | auto, 1, 2, 3, 5, 10 | auto | lines per mouse wheel step |
-| `mouse` | on, off | on | fullscreen captures the mouse (wheel, selection, link clicks); off leaves it to the terminal; `/mouse` or Alt+M for one session |
+| `mouse` | auto, on, off | auto | fullscreen captures the mouse (wheel, selection, link clicks); off leaves it to the terminal; auto is on except in Apple's Terminal; `/mouse` or Alt+M for one session |
+| `mouseNoticeShown` | true | unset | set when pic has said once that it leaves the mouse to Apple's Terminal; unset it to see the line again |
 | `skillBudget` | characters | 1% of the model's context window x 4 | the most the system prompt's skill list may take; 0 is no limit; see Skills in `pic help prompts-and-skills` |
 | `compaction` | object | see below | Pi's compaction settings |
 | `compaction.enabled` | boolean | true | automatic compaction, overflow recovery included; not `pic compact` |
@@ -49,5 +50,9 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `piSessionFiles` | 1, 0 | 0 | also write `~/.pic/sessions` files when exporting Pi session lines |
 | `remote.relay` | URL | https://remote.zeitforge.app | the relay `pic remote` and pairing use |
 | `remote.invite` | string | unset | the invitation the relay needs to make this computer's mailbox; `pic settings remote.invite INVITE` |
+| `grapevine.sendMessage` | true, false | true | `send_message` is among the default tools; false leaves it out (`--tools +send_message` still adds it) |
+| `grapevine.wake` | true, false | false | a `send_message` to a conversation with nothing running starts a `pic run` there; off, it waits for a request ([peers](../manual/peers.md)) |
+| `grapevine.maxHops` | number | 8 | a message that has passed through more conversations than this is refused |
+| `grapevine.maxWakes` | number | 3 | requests messages may start in a conversation since a person last prompted there; more are refused |
 | `remote.phonePairing` | on, off | on | whether a paired phone may add a device (Add a device, approved on that phone); off: pairing at the computer only |
 | `remote.notify` | all, remote, off | all | which finished requests notify paired phones: every one, only those a phone started or steered, or none |

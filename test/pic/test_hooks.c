@@ -73,7 +73,7 @@ int main(void) {
     s.hooks = pic_hooks_load(path, NULL, NULL);
     expect(s.hooks != NULL, "hooks.json loads");
     expect(pic_hooks_session_start(&s, "abcd1234", "startup") == 0, "SessionStart goes on without a spawn");
-    expect(pic_hooks_prompt(&s, "abcd1234", "hi", &first) == 0, "UserPromptSubmit neither blocks nor fails");
+    expect(pic_hooks_prompt(&s, "abcd1234", "hi", NULL, &first) == 0, "UserPromptSubmit neither blocks nor fails");
     expect(count(&s, "SELECT count(*) FROM pic_hook_run WHERE command IS NOT NULL") == 2, "one failure row per firing");
     expect(count(&s, "SELECT count(*) FROM pic_hook_run WHERE command IS NOT NULL AND state = 'done'"
                      " AND error LIKE 'hooks are unavailable%'") == 2,

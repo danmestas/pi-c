@@ -43,12 +43,16 @@ drive first <<'EOF'
 expect pic fake/m
 send hello\r
 expect Hello, "world"
+expect hello ──
+expect • hello
 expect ↑25 ↓12
 send write it\r
 expect ✓ write t.txt
 expect >
 send /name main\r
 expect named main
+expect main ──
+expect • main
 send /bogus\r
 expect unknown command /bogus
 size 60 18
@@ -1183,7 +1187,7 @@ expect Fullscreen exit output     transcript
 expect Fullscreen scrollbar       auto
 expect Fullscreen copy on select  true
 expect Fullscreen wheel scrolling auto
-expect Mouse                      on
+expect Mouse                      auto
 send \e[B\e[B\e[B\e[B
 wait 200
 send \r

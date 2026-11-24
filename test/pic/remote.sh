@@ -611,6 +611,84 @@ rseq=$(printf '%s' "$reply" | sed 's/.*"seq":\([0-9]*\),"key".*/\1/')
 ls "$(dirname "$DB")/$(basename "$DB").pic-leases/"*.live > /dev/null 2>&1 && fail "live: the file outlived the reply"
 printf 'PASS: the reply streams to the phone as live values: rev rising, the last 8 KiB, gone when it is committed\n'
 kill "$spid" 2> /dev/null
+# Controls from the phone: the models and levels it can pick, a model and level for the next
+# request (held by pic remote, then recorded by the request), the conversation's stats, its name,
+# compaction (answered once, the same answer to its key again); a mark says where a sync starts to
+# show five more requests; the status file names the phone and what it follows.
+spid=
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" \
+    "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse"
+for k in 1 2 3 4 5 6 7; do
+    if [ "$k" = 1 ]; then pic ask "turn $k" > /dev/null 2> "$T/askc.err" || fail "ask: $(cat "$T/askc.err")"
+    else pic ask --session "$(q 'SELECT id FROM pic_session')" "turn $k" > /dev/null 2> "$T/askc.err" || fail "ask $k: $(cat "$T/askc.err")"; fi
+done
+SIDC=$(q "SELECT id FROM pic_session")
+SESSC="$DB/$SIDC"
+sed 's/"models":\[{"id":"m"}\]/"models":[{"id":"m"},{"id":"m2","reasoning":true}]/' "$PIC_MODELS_FILE" > "$T/models-c.json"
+export PIC_MODELS_FILE="$T/models-c.json"
+E2=$(q "SELECT min(seq) - 1 FROM pic_entry WHERE submission_id = (SELECT min(id) + 1 FROM pic_submission)")
+kill "$RP"
+gone "$RP"
+remote
+script "$T/ph1" <<EOS
+send {"type":"sync","session":"$SESSC","seq":-1}
+expect {"type":"sync","session":"$SESSC","seq":
+seen "payload":{"running":false,"earlier":$E2}
+send {"type":"sync","session":"$SESSC","seq":$E2}
+expect "text":"turn 2"
+seen "payload":{"running":false,"earlier":0}
+send {"type":"sync","session":"$SESSC","seq":0}
+expect "text":"turn 1"
+expect "payload":{"running":false}}
+cmd k-ctl-models-00001 {"type":"command","session":"$SESSC","key":"k-ctl-models-00001","payload":{"type":"get_available_models","id":"am"}}
+expect "id":"m2"
+cmd k-ctl-levels-00001 {"type":"command","session":"$SESSC","key":"k-ctl-levels-00001","payload":{"type":"get_available_thinking_levels"}}
+expect "command":"get_available_thinking_levels","success":true,"data":{"levels":[
+cmd k-ctl-setmod-00001 {"type":"command","session":"$SESSC","key":"k-ctl-setmod-00001","payload":{"type":"set_model","provider":"fake","modelId":"m2"}}
+expect "command":"set_model","success":true,"data":{"id":"m2"
+cmd k-ctl-badmod-00001 {"type":"command","session":"$SESSC","key":"k-ctl-badmod-00001","payload":{"type":"set_model","provider":"fake","modelId":"nope"}}
+expect "error":"Model not found: fake/nope"
+cmd k-ctl-level-000001 {"type":"command","session":"$SESSC","key":"k-ctl-level-000001","payload":{"type":"set_thinking_level","level":"high"}}
+expect "command":"set_thinking_level","success":true
+cmd k-ctl-badlvl-00001 {"type":"command","session":"$SESSC","key":"k-ctl-badlvl-00001","payload":{"type":"set_thinking_level","level":"loud"}}
+expect "error":"Invalid thinking level: loud
+cmd k-ctl-state-000001 {"type":"command","session":"$SESSC","key":"k-ctl-state-000001","payload":{"type":"get_state"}}
+expect "model":{"provider":"fake","id":"m2"},"thinkingLevel":"high"
+cmd k-ctl-stats-000001 {"type":"command","session":"$SESSC","key":"k-ctl-stats-000001","payload":{"type":"get_session_stats"}}
+expect "command":"get_session_stats","success":true,"data":{"sessionId":"$SIDC","userMessages":7
+cmd k-ctl-name-0000001 {"type":"command","session":"$SESSC","key":"k-ctl-name-0000001","payload":{"type":"set_session_name","name":"  named from the phone "}}
+expect "command":"set_session_name","success":true
+cmd k-ctl-name-0000002 {"type":"command","session":"$SESSC","key":"k-ctl-name-0000002","payload":{"type":"set_session_name","name":"  "}}
+expect "error":"Session name cannot be empty"
+cmd k-ctl-compact-0001 {"type":"command","session":"$SESSC","key":"k-ctl-compact-0001","payload":{"type":"compact"}}
+expect "key":"k-ctl-compact-0001","payload":{"type":"response","command":"compact"
+send {"type":"command","session":"$SESSC","key":"k-ctl-compact-0001","payload":{"type":"compact"}}
+sleep 500
+count "key":"k-ctl-compact-0001","payload":{"type":"response","command":"compact" 2
+mark go-status
+waitfor go-status-done
+cmd k-ctl-prompt-00001 {"type":"command","session":"$SESSC","key":"k-ctl-prompt-00001","payload":{"type":"prompt","message":"on the chosen model"}}
+expect "command":"prompt","success":true
+expect "status":"answered"
+cmd k-ctl-state-000002 {"type":"command","session":"$SESSC","key":"k-ctl-state-000002","payload":{"type":"get_state"}}
+expect "model":{"provider":"fake","id":"m2"},"thinkingLevel":"high"
+EOS
+i=0
+until [ -e "$T/ph1/go-status" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "controls: $(cat "$T/ph1.run")"; sleep 0.05; done
+i=0
+until "$PIC" remote status --json > /dev/null && grep -qF "\"phones\":[{\"name\":\"Phone One\",\"session\":\"$SESSC\",\"visible\"" "$HOME/.pic/remote.status"; do
+    i=$((i + 1)); [ "$i" -lt 300 ] || fail "controls: the status file: $(cat "$HOME/.pic/remote.status")"; sleep 0.05
+done
+"$PIC" remote status --json | grep -qF "\"session\":\"$SESSC\"" || fail "controls: status --json: $("$PIC" remote status --json)"
+touch "$T/ph1/go-status-done"
+done_ok $PR controls
+[ "$(q "SELECT name FROM pic_session WHERE id = '$SIDC'")" = 'named from the phone' ] || fail "controls: name: $(q 'SELECT name FROM pic_session')"
+[ "$(q "SELECT model || ' ' || thinking FROM pic_submission WHERE request_key LIKE 'rc:%:k-ctl-prompt-00001'")" = 'fake/m2 high' ] ||
+    fail "controls: the request's model: $(q "SELECT model, thinking FROM pic_submission WHERE request_key LIKE 'rc:%'")"
+[ "$(q "SELECT model FROM pic_submission WHERE request_key NOT LIKE 'rc:%' ORDER BY id DESC LIMIT 1")" = fake/m ] || fail "controls: earlier requests"
+printf 'PASS: controls from the phone: models and levels, a choice the next request records, stats, the name, compaction once; marks say where earlier requests start; the status names the phone and its conversation\n'
+kill "$spid" 2> /dev/null
+export PIC_MODELS_FILE="$T/models$n.json"
 
 # Images from the phone: pic says it takes them; a prompt with an image is admitted with it (the
 # model gets it, the journal keeps it as a pasted one); the phone's events carry each image without
@@ -760,9 +838,9 @@ uq "SELECT sealed FROM picu_remote_device" | grep -qF 'push/ph1' && fail "push: 
 pic ask --session "$SIDP" 'from the desk' > /dev/null 2> "$T/askp2.err" || fail "ask: $(cat "$T/askp2.err")"
 await "$T/plog/1.req" 'Content-Length'
 "$PHONE" "$T/ph1" pushread "$T/plog/1.req" > "$T/push1.json" || fail "push: does not open"
-WSB=$(basename "$WS")
+# The title is the conversation's: its first prompt's first line, as no name was given.
 [ "$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/push1.json'), '\$.v') || '|' || json_extract(readfile('$T/push1.json'), '\$.title') || '|' ||
-    json_extract(readfile('$T/push1.json'), '\$.body') || '|' || json_extract(readfile('$T/push1.json'), '\$.session')")" = "1|$WSB|Hello, \"world\"|$SESSP" ] ||
+    json_extract(readfile('$T/push1.json'), '\$.body') || '|' || json_extract(readfile('$T/push1.json'), '\$.session')")" = "1|push first|Hello, \"world\"|$SESSP" ] ||
     fail "push: plaintext: $(cat "$T/push1.json")"
 [ "$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/push1.json'), '\$.seq') = (SELECT 0)")" = 0 ] || fail "push: no seq"
 grep -qF 'TTL: 3600' "$T/plog/1.req" && grep -qF 'Urgency: normal' "$T/plog/1.req" && grep -q '^Topic: [A-Za-z0-9_-]\{22\}' "$T/plog/1.req" &&
@@ -1297,6 +1375,16 @@ EOF2
     until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-v2-prompt-000001'" answered
     tx 'world'
     printf 'PASS: a prompt from the phone shows in the interface, marked with the phone'"'"'s name, and its reply\n'
+    # The phone opens this conversation, on screen: the footer names it.
+    script "$T/phv" <<EOF2
+send {"type":"presence","payload":{"visible":true}}
+send {"type":"sync","session":"$SESS2","seq":-1}
+expect "type":"sync"
+EOF2
+    done_ok $PR "v2 watch"
+    say 'expect Phone V2 watching'
+    tx 'Phone V2 watching' # the footer's cells that changed: "remote on · Phone V2 watching"
+    printf 'PASS: the footer names the phone that has this conversation open\n'
     # The phone starts a request that waits; a line typed in the interface meanwhile steers it.
     rm -f "$WS/started" "$WS/release"
     script "$T/phv" <<EOF2

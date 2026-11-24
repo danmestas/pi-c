@@ -279,6 +279,7 @@ printf 'PASS: the page module pairs with pic: matching codes, a yes, two device 
 serve
 await "$T/page.out" 'followed' 900
 await "$T/page.out" 'prompted' 900
+await "$T/page.out" 'earlier ' 900
 await "$T/page.out" 'added code' 900
 grep -qx 'added link' "$T/page.out" || fail "page phone: no device added by link: $(cat "$T/page.out")"
 await "$T/remote.out" 'Page Phone, Safari paired Added by code'
@@ -295,6 +296,10 @@ await "$T/plog/2.req" 'Content-Length' # the image's request ends too: one push 
 [ "$(ls "$T/plog" | grep -c '\.req$')" = 2 ] || fail "page push: $(ls "$T/plog")"
 printf 'PASS: the page module saw the reply'"'"'s live text grow and the committed reply clear it; one push opened with the reply'"'"'s first line\n'
 printf 'PASS: the page module: opened a session, listed, followed (sync) and prompted the scripted model\n'
+grep -Eq '^controls [^ ]+ off [0-9]+$' "$T/page.out" || fail "page controls: $(cat "$T/page.out")"
+printf 'PASS: the page module set the level for the next request and asked the state and stats, which were not kept\n'
+grep -Eq '^earlier [0-9]+ [0-9]+$' "$T/page.out" || fail "page earlier: $(cat "$T/page.out")"
+printf 'PASS: the page module, following again, loaded the earlier request: every event once\n'
 printf 'PASS: the page module adds a device by link and by typed code: pic asks it, the digits match, its approval pairs, it unpairs it\n'
 [ "$("$SQLITE3" "$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT journal FROM picu_workspace")" "SELECT i.sz FROM pic_attachment a JOIN pic_image i ON i.hash = a.image JOIN pic_entry e ON e.seq = a.entry_seq WHERE e.body = 'what is in this'")" = "$(wc -c < "$DRV/big.png" | tr -d ' ')" ] ||
     fail "page image: not kept whole: $(cat "$T/page.out")"

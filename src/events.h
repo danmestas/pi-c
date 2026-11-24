@@ -34,9 +34,11 @@ struct pic_store;
  * additions to Pi's event, for clients. */
 void pic_ev_agent_start(struct pic_store *s, const char *request_key, const char *text, const char *images,
                         const char *conversation, const char *model, long context_window, const char *thinking);
-/* status: answered, failed (error) or stopped (stop_reason: request_cap). */
+/* status: answered, failed (error) or stopped (stop_reason: request_cap).
+ * verdict: an answered request's verify outcome (pass, fail, unknown), or
+ * NULL when none was taken. */
 void pic_ev_agent_end(struct pic_store *s, const char *request_key, const char *status, const char *error,
-                      const char *stop_reason);
+                      const char *stop_reason, const char *verdict);
 void pic_ev_turn_start(struct pic_store *s);
 /* A reply's text or thinking as it streams (decoders call it). */
 void pic_ev_delta(void *store, int thinking, const char *text, size_t len);

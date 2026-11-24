@@ -16,7 +16,7 @@ mode](../manual/rpc.md).
 | `get_messages` | the conversation's messages |
 | `set_model` | switch model; applies from the next request; `persist: true` also saves it as the model new conversations start on |
 | `cycle_model` | the next model |
-| `get_available_models` | models whose provider has a key |
+| `get_available_models` | models whose provider has a key, then the saved endpoints' models, which carry `endpoint` |
 | `set_thinking_level` | set the thinking level; applies from the next request |
 | `cycle_thinking_level` | the next thinking level |
 | `get_available_thinking_levels` | the model's supported levels |
@@ -48,6 +48,10 @@ mode](../manual/rpc.md).
 | `set_credential` | pic's: `provider`, `label`: this RPC process's requests to the provider use that key from the next one; the saved choice (`pic auth use`) is left alone |
 | `get_auth_status` | each stored credential's `provider`, `type`, `label`, `createdAt`, `lastUsedAt`; never a value |
 | `get_providers` | pic's: `data.providers`, every provider pic knows |
+| `get_endpoints` | pic's: `data.endpoints`, each saved endpoint's `name`, `url`, `hasKey`, `models` (`id`, `owned_by`), `fetchedAt` and the last failed fetch's `error` |
+| `add_endpoint` | pic's: `name`, `url` (and `key`, sealed under the name): save it and fetch its models; `data.count`, or `data.error` when the fetch failed (the endpoint is kept) |
+| `remove_endpoint` | pic's: `name`: forget it and its key; `data.removed` |
+| `refresh_endpoints` | pic's: `name` (optional: every one): fetch the lists again; `data.endpoints`, each `name`, `count` and `error` (null when it worked; a failure keeps the old list) |
 | `get_context_files` | pic's: `data.files`, the instruction files every request reads |
 | `list_files` | pic's: `dir` (the workspace), `maxEntries` (20000), `maxDepth` (8); `data.entries`, each `[path, isFolder, depth]`, breadth first, without what the ignore files leave out |
 | `get_help` | pic's: `topic` (optional); `data.topics` and the topic's `text` (null when there is none) |

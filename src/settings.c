@@ -51,9 +51,9 @@ static const pic_setting_def pst_rows[] = {
      NULL, "every model with a key",
      "The models Ctrl+P cycles through. Enter opens the list of patterns.", PIC_APPLY_NOW},
     /* main.c, search.c pic_toolset_configure */
-    {"defaultTools", "read,bash,edit,write", "defaultTools", NULL, G_MODEL, "Default tools", PIC_SET_TEXT, {NULL}, {NULL},
+    {"defaultTools", "read,bash,edit,write,send_message", "defaultTools", NULL, G_MODEL, "Default tools", PIC_SET_TEXT, {NULL}, {NULL},
      0, 0, T_TOOLS, NULL,
-     "The tools a request offers, as --tools takes them: names, or +name and -name to change the four; empty is none.",
+     "The tools a request offers, as --tools takes them: names, or +name and -name to change the default; empty is none.",
      PIC_APPLY_NEXT_REQUEST},
 
     /* app.c theme_setting */
@@ -82,9 +82,9 @@ static const pic_setting_def pst_rows[] = {
      "What fullscreen leaves in the terminal when pic exits: the transcript, or only how to resume.",
      PIC_APPLY_EXIT},
 
-    /* app.c mouse_apply */
-    {"mouse", "on", "mouse", NULL, G_MOUSE, "Mouse", PIC_SET_CHOICE, ON_OFF, {NULL}, 0, 0, NULL, NULL,
-     "Fullscreen takes the mouse for the wheel, selection and link clicks; off leaves it to the terminal.",
+    /* app.c mouse_apply: auto is on except in Apple's Terminal (mouse_auto) */
+    {"mouse", "auto", "mouse", NULL, G_MOUSE, "Mouse", PIC_SET_CHOICE, {"auto", "on", "off"}, {NULL}, 0, 0, NULL, NULL,
+     "Fullscreen takes the mouse for the wheel, selection and link clicks; auto is on except in Apple's Terminal.",
      PIC_APPLY_NOW},
     /* app.c fs_apply: anything but false is on */
     {"fullscreenCopyOnSelect", "true", "fullscreenCopyOnSelect", NULL, G_MOUSE, "Copy on select", PIC_SET_CHOICE,

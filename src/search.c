@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "ignore.h"
+#include "peer.h"
 #include "pic.h"
 
 #define MAX_BYTES 51200
@@ -41,9 +42,22 @@
 
 /* ---- the tool selection ------------------------------------------------------ */
 
-#define NTOOLS 7
-static const char *const sr_builtin[NTOOLS] = {"read", "bash", "edit", "write", "grep", "find", "ls"};
+#define NTOOLS 8
+static const char *const sr_builtin[NTOOLS] = {"read", "bash", "edit", "write", "grep", "find", "ls", "send_message"};
 static const char *const default_tools[] = {"read", "bash", "edit", "write"};
+
+static int builtin_index(const char *name);
+
+/* The default set: Pi's four, and send_message unless grapevine.sendMessage is false. */
+static void default_set(int *sel, size_t *n) {
+    *n = 0;
+    for (size_t i = 0; i < sizeof default_tools / sizeof default_tools[0]; i++) {
+        sel[(*n)++] = builtin_index(default_tools[i]);
+    }
+    if (pic_peer_default()) {
+        sel[(*n)++] = builtin_index("send_message");
+    }
+}
 
 static int configured;
 static size_t nactive;
@@ -213,9 +227,7 @@ int pic_toolset_configure(const char *tools, const char *exclude, int no_tools, 
                     }
                 }
             } else {
-                for (size_t i = 0; i < sizeof default_tools / sizeof default_tools[0]; i++) {
-                    sel[nsel++] = builtin_index(default_tools[i]);
-                }
+                default_set(sel, &nsel);
             }
             if (saved) {
                 apply_modifiers(&d, sel, &nsel);
@@ -241,10 +253,7 @@ int pic_toolset_configure(const char *tools, const char *exclude, int no_tools, 
 
 static void ensure_default(void) {
     if (!configured) {
-        nactive = 0;
-        for (size_t i = 0; i < sizeof default_tools / sizeof default_tools[0]; i++) {
-            active[nactive++] = builtin_index(default_tools[i]);
-        }
+        default_set(active, &nactive);
         configured = 1;
     }
 }
@@ -312,7 +321,7 @@ static const char schema_ls[] =
 char *pic_toolset_schemas(void) {
     const char *frag[NTOOLS] = {pic_tool_schema_read, pic_tool_schema_bash, pic_tool_schema_edit,
                                 pic_tool_schema_write, schema_grep,         schema_find,
-                                schema_ls};
+                                schema_ls,           pic_peer_schema};
     size_t len = 3;
     char *out, *p;
     ensure_default();
@@ -1459,6 +1468,9 @@ char *pic_toolset_run(const char *workspace, const char *tool, const pic_tool_ar
             return NULL;
         }
         return fail_(is_error, "Tool %s not found%s", tool, "");
+    }
+    if (strcmp(tool, "send_message") == 0) {
+        return pic_peer_send(workspace, args, hooks, is_error);
     }
     if (!search) {
         return pic_tool_run(workspace, tool, args, hooks, is_error);

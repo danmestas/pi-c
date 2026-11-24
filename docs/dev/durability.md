@@ -25,6 +25,9 @@ them at a time (below). pic commits to it before and after every step:
   what it goes back to, before it writes any; then its outcomes, and the conversation's fork when it
   asked for one, in one transaction.
 - **A hook run** is committed before it starts and with its outcome.
+- **A verdict** (`pic_verdict`, [the design](../design/verdict.md)) is committed as started before
+  the verify command runs and with its outcome after, each in its own transaction, while the
+  request is still admitted; the request is answered in a transaction after that.
 - **A component's answer** (PreRequest, below) is committed, as a done hook run, before it takes
   effect, in a transaction of its own; the component is asked outside any transaction.
 - **A compaction** and its summary request commit together; one with no request (lapseMode trim)
@@ -89,6 +92,8 @@ anything else, in every conversation whose lease is free; one a live pic holds i
 | a replay-safe effect started (read, write, edit) | run again: write's bytes come from its input, and edit journals the new content as its plan before it starts, so a replay writes the same bytes |
 | a replay-unsafe effect started (bash) | marked unknown, with the result "outcome unknown (interrupted before its result was recorded); not re-run" for the model |
 | a hook run started | interrupted; never run again, its output not used; a tool call whose PreToolUse hook was cut off does not run |
+| a verdict started | unknown; the verify command is never run again, and the request goes on to be answered |
+| a verdict done, its request not answered | nothing to redo: the Stop hooks' journaled decision and the verdict stand, and the request is answered |
 | a PreRequest answer to compact, no compaction for that turn | the compaction runs, from the answer; the component is not asked again |
 | a PreRequest answer being made, nothing committed | the next pic asks again; the answer is drawn afresh (a holdout arm too) |
 | an effect with its result | nothing to do; the result is used |

@@ -28,7 +28,8 @@ A window too short for a QR code leaves it out and shows the rest, the link incl
 A conversation another pic is running can be watched and steered from a second process: another
 terminal, a script, an editor, or a phone over ssh. `pic attach` shows it and `pic send` messages
 it. Neither takes the conversation over: the pic running it keeps running it, and nothing listens
-on a port.
+on a port. The terminal interface does both for you: open the conversation with `/resume` (it is
+marked `● running in another pic`) or `pic -c`, and type to steer it ([the terminal](tui.md)).
 
 ## Watching: pic attach
 
@@ -44,8 +45,14 @@ request, then each message, tool call and result as it is saved, and keeps going
 - `--no-follow` prints what is saved and exits.
 - When its standard input is a pipe or a socket, as under `ssh host pic attach`, it exits once
   that input closes, so a watcher whose other end has gone does not run on.
+- `--from end` shows only what comes from now on; when a request is running it starts with that
+  request's `agent_start` and its tool calls under way, so a client knows to steer it.
 
-Text the model is still streaming is not shown: a reply appears when it is complete.
+The JSON output shows a reply's text as the model streams it (`message_update`), read from the pic
+running it; the text format shows a reply when it is complete. If the pic running a request dies
+before the request ends, `pic attach` says so after two seconds (`agent_end` with status
+`interrupted`), and shows the request again if another pic takes it up (`pic run --session ID`, or
+Enter in the terminal).
 
 ## Steering: pic send
 
@@ -54,6 +61,11 @@ delivered after the running tool calls finish, as a steer typed into that pic wo
 follow_up TEXT` runs after the request ends, and `pic send abort` cancels it, even if the pic
 running it dies before it has stopped. A whole Pi RPC
 command works too: `pic send '{"type":"steer","message":"look at the tests"}'`.
+
+`pic send prompt TEXT` follows Pi's rules for a prompt sent while the agent is busy: with
+`"streamingBehavior":"steer"` (or `"followUp"`) in the JSON form it is a steer (or a follow-up), and
+without it, it is refused while a request runs. Sent while nothing runs, it waits like a follow-up
+and runs after the next request that runs there; pic starts nothing to run it.
 
 `pic send` prints the message's state and its key, and returns as soon as the message is saved;
 `--wait` waits for it to be delivered and prints the response the running pic gave. The pic running
@@ -72,8 +84,9 @@ terminal, `pic ask`, `--mode json` or `--mode rpc`.
 `pic attach -i` follows the conversation and acts on each line you type:
 
 - While a request is running (started here or anywhere else), the line is a steer for it.
-- When nothing is running, the line starts a request, as `pic ask --session ID TEXT` would: its
-  reply and tool calls are shown as they are saved, and then `pic attach` goes back to following.
+- When nothing is running, the line (or Pi's `prompt` command as JSON) starts a request, as `pic
+  ask --session ID TEXT` would: its reply and tool calls are shown as they are saved, and then `pic
+  attach` goes back to following.
   `--model` and `--thinking` given before `attach` apply to it. The request runs in a process of
   its own, so a dropped connection does not stop it. When the key is sealed in the credential
   store, the passphrase is asked once, on this terminal, and each request gets the key from it.
@@ -219,6 +232,20 @@ same way.
 - Ask for the conversation's state and messages.
 - Watch the reply as it is written, a few times a second; once it is complete the saved reply takes
   its place.
+- Scroll back: a conversation opens at its latest request, and scrolling to the top (or "Earlier
+  messages") loads five more requests at a time, back to the first.
+- Choose the model and the thinking level the next request runs on, from the buttons above the box
+  you type in. The choice lasts until a request starts with it, which then records it, so the
+  conversation goes on with it as at the terminal; restarting `pic remote` before then forgets it.
+  The models offered are the ones with a key on the computer.
+- See how full the context is, the tokens used and the cost so far, beside those buttons; they
+  update when a request ends.
+- Rename the conversation, and compact it now (the menu at the top right). Compacting waits for no
+  request: while one runs it is refused, where Pi's `/compact` would stop the request first.
+- Copy a reply.
+
+While a phone has a conversation open on its screen, pic's footer for that conversation says so:
+`remote on · NAME watching`.
 
 A paired phone can do what you can at the terminal. It can see every conversation of every
 workspace, and a prompt from it runs the model's tools as you, without any approval step a prompt
@@ -227,15 +254,15 @@ keyboard to, and unpair it if it is lost. Hooks run as they do locally and see w
 from. A phone can add a device and unpair devices (see above and below); it cannot sign in or out of
 a provider or change settings.
 
-Other commands are not carried yet; they come later. A `pic remote` from before images were
-carried does not say it takes them, and the page then offers no attach button.
+`bash`, forking and the other commands are not carried yet; they come later. A `pic remote` from
+before images were carried does not say it takes them, and the page then offers no attach button.
 
 ### Notifications
 
 When notifications are on in the phone's page, the phone gets one when a request ends: its lock
-screen shows the conversation's name (or the workspace's folder) and the first line of the reply,
-or how the request ended ("Stopped", "Failed: ..."). Nothing else is in it: no prompt, tool output
-or path. `pic remote` sends it straight to the phone's push service, encrypted so that only the
+screen shows the conversation's [title](sessions.md) (or the workspace's folder) and the first
+line of the reply, or how the request ended ("Stopped", "Failed: ..."). Nothing else is in it: no
+prompt beyond the line that titles the conversation, no tool output or path. `pic remote` sends it straight to the phone's push service, encrypted so that only the
 phone can read it; the relay has no part in it.
 
 - On the phone, choose every request, or only those a phone started or steered. `pic settings

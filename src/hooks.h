@@ -86,10 +86,11 @@ void pic_hooks_tool_names(const char *tool, const char *names[4]);
 /* SessionStart for SESSION (source "startup" or "resume"), once per
  * conversation and owner. */
 int pic_hooks_session_start(struct pic_store *s, const char *session, const char *source);
-/* UserPromptSubmit: 1 when a hook rejects the prompt (s->err says why).
+/* UserPromptSubmit: 1 when a hook rejects the prompt (s->err says why). ORIGIN (NULL: "user") is
+ * who sent it: an inbox sender such as session:JOURNAL/CONVERSATION, in the input as origin.
  * *first is the firing's first row: the admission that takes the prompt
  * claims its context (pic_hooks_claim); unclaimed, it is never sent. */
-int pic_hooks_prompt(struct pic_store *s, const char *session, const char *prompt, int64_t *first);
+int pic_hooks_prompt(struct pic_store *s, const char *session, const char *prompt, const char *origin, int64_t *first);
 /* Inside a transaction: the unclaimed UserPromptSubmit runs from FIRST on
  * become SUBMISSION's, or (SUBMISSION 0) queued message QUEUED's, whose
  * delivery hands them on (pic_hooks_claim_queued). */

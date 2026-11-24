@@ -115,6 +115,35 @@ try {
     if (!("data" in back) || back.data !== data || back.mimeType !== "image/png") die(`image: back: ${"error" in back ? back.error : back.data.length}`);
     say(`image ${data.length} back`);
   }
+
+  // Controls: a level for the next request, in order with what is typed; questions answered from
+  // the journal, never kept for later; the conversation's stats.
+  const level = conn.command(info.session, { type: "set_thinking_level", level: "off" });
+  await until(() => level.response, 20_000, "set_thinking_level's answer");
+  const state = conn.query(info.session, { type: "get_state" });
+  const stats = conn.query(info.session, { type: "get_session_stats" });
+  await until(() => state.response && stats.response, 20_000, "the questions' answers");
+  const sd = (state.response as { data?: { thinkingLevel?: string; model?: { id?: string } } }).data;
+  if (sd?.thinkingLevel !== "off" || typeof sd.model?.id !== "string") die(`get_state: ${JSON.stringify(state.response)}`);
+  const td = (stats.response as { data?: { userMessages?: number; tokens?: { total?: number } } }).data;
+  if (!(td?.userMessages! >= 2) || !(td.tokens?.total! > 0)) die(`get_session_stats: ${JSON.stringify(stats.response)}`);
+  if (conn.commands.has(state.key)) die("a question was kept after its answer");
+  say(`controls ${sd.model.id} ${sd.thinkingLevel} ${td.userMessages}`);
+
+  // History: opened again, the conversation shows its latest request and says where the earlier
+  // one starts; loading it keeps every event once, the first question included.
+  conn.unfollow();
+  conn.follow(info.session);
+  const again = await until(() => (conn.replica?.synced ? conn.replica : null), 20_000, "the mark after following again");
+  if (again.earlier === undefined) die("follow: no earlier point for a conversation of two requests");
+  const latest = again.entries.length;
+  if (!conn.loadEarlier()) die("loadEarlier refused");
+  await until(() => again.synced && again.entries.length > latest, 20_000, "the earlier request");
+  const texts = again.entries.map((e) => JSON.stringify(e.event));
+  if (!texts.some((t) => t.includes("first question"))) die(`earlier: no first question in ${texts.length} events`);
+  if (new Set(again.entries.map((e, i) => `${e.seq}:${texts[i]}`)).size !== again.entries.length) die("earlier: an event twice");
+  if (again.earlier !== undefined) die(`earlier: still more before the first request: ${again.earlier}`);
+  say(`earlier ${latest} ${again.entries.length}`);
   if (errors.length) die(`errors: ${errors.join("; ")}`);
 
   const find = <K extends ClientEvent["kind"]>(from: number, kind: K) =>
