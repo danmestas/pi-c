@@ -1072,6 +1072,7 @@ int pic_attach_main(const pic_attach_options *o) {
     pic_store st;
     long long seen = -2;
     int rc = 0;
+    unsigned polls = 0;
     memset(&a, 0, sizeof a);
     a.o = o;
     a.s = &st;
@@ -1122,6 +1123,13 @@ int pic_attach_main(const pic_attach_options *o) {
         /* Done: --no-follow once caught up; -i once stdin has ended and
          * every message it sent has settled. */
         if (o->interactive ? a.in_eof && !att_waiting(&a) : !o->follow) {
+            break;
+        }
+        /* A newer pic waits to migrate the journal: a follower lets go of it, once nothing it
+         * started runs (a.child), and says so; attaching again works once it has migrated. */
+        if (o->follow && !a.child && ++polls % 10 == 0 && pic_migration_wanted(a.s)) {
+            fprintf(stderr, "pic: attach: a newer pic is updating this journal; attach again with it\n");
+            rc = 1;
             break;
         }
         if (att_wait(in, 100)) {

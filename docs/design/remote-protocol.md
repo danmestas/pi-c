@@ -405,13 +405,14 @@ receiver does not know are ignored; a `type` it does not know is answered with
 | `presence` | `payload` | `{"visible":true}` or `false` |
 | `push` | `payload` | `{"subscription":{...},"notify":"all"\|"remote"}` or `{"subscription":null}` (section 5) |
 | `image` | `session`, `seq`, `payload` | `{"index":I}`: the bytes of image `I` of the person's message at entry `seq` (below) |
+| `repair` | `key`, `payload` | `{"workspace":W}`, `W` an `unavailable` entry's `workspace` that has `fix`: run `pic doctor` for it on the computer |
 | `ping`, `unpair`, `pair_ready` | | |
 
 ### Down: pic to phone
 
 | `type` | Members | Meaning |
 |---|---|---|
-| `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","running","seq","title","preview","state"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}],"features":["images"]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}`. `title`, `preview` and `state` are optional (below) |
+| `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","running","seq","title","preview","state"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason","fix"}],"features":["images"]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}`. `title`, `preview` and `state` are optional (below) |
 | `event` | `session`, `seq`, `key`, `origin`, `payload` | a Pi event rebuilt from committed rows |
 | `sync` | `session`, `seq`, `key`, `payload` | a mark: the phone has everything through `seq`; `{"running":BOOL,"earlier":SEQ}`, `earlier` absent when the follow shows the first request |
 | `fetch` | `session`, `seq`, `payload` | the end of a `fetch`: `{"done":true}` |
@@ -420,6 +421,7 @@ receiver does not know are ignored; a `type` it does not know is answered with
 | `response` | `key`, `session` for `+W`, `payload` | the Pi RPC response line |
 | `error` | `key` if it answers a command, `payload` | `{"code","message"}` |
 | `image` | `session`, `seq`, `payload` | `{"index","mimeType","data"}`, or `{"index","error"}`: `no_image`, `removed` (pruned), `too_large` |
+| `repair` | `key`, `payload` | the end of a `repair`: `{"workspace":W,"ok":BOOL,"message":TEXT}`, `TEXT` what `pic doctor` did, in sentences |
 | `pong`, `paired`, `unpaired`, `bye` | | |
 
 A conversation in `sessions` carries what tells it apart, the same as the terminal's `/resume` and
@@ -841,8 +843,9 @@ relay outside pairing.
   Amended 2026-11-23: a row whose directory or journal is gone is not listed and is deleted; one
   whose journal is the user database is pointed at `PATH/.pic/journal.sqlite` when that exists,
   else deleted; a file that is no journal (no `pic_meta`) is not listed. An older journal's reason
-  is "open pic in NAME once to update it", a newer one's "a newer pic wrote it; update pic on this
-  computer"; no other store error reaches a phone in place of these.
+  is "it was last used with an older pic", with `fix` (amended 2026-11-24), a newer one's "a newer
+  pic wrote it; update pic on this computer"; no other store error reaches a phone in place of
+  these.
 - **Following.** One read connection per journal that has a followed conversation, and the
   `pic attach` pass per followed conversation, each pass one read transaction whose output is
   queued and sent after the transaction ends, so a slow phone never pins a WAL.
@@ -1086,6 +1089,12 @@ matches these.
   has a directory of that name. A page shows it instead of the path's last part.
 - `bye` with `reason` `restart` (2026-11-23): `pic remote` is starting a newer pic in its place;
   the phone starts a new session, as after `rekey`.
+- Repair (2026-11-24): an `unavailable` entry an older pic last used carries `fix`: `true`; up
+  `repair` `{"workspace":W}` runs `pic doctor` for it on the computer, one at a time, answered by a
+  down `repair` with `ok` and `message` when it ends (an `error` `no_session`, `busy` or `failed`
+  when it cannot run), and the list is sent again as it changes. A page shows the entry's reason
+  with a Fix it action. While a newer pic updates a journal, `pic remote` lets go of it and lists it
+  as unavailable ("a newer pic is updating NAME"), and serves it again after.
 - `ack` and `response` to a `+W` command carry the new conversation in `session` (section 4).
 - The phone orders its commands per conversation, keeps unanswered ones in an IndexedDB outbox,
   and sends typed text as `prompt` with `streamingBehavior` (section 4).

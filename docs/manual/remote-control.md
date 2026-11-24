@@ -210,9 +210,16 @@ again by itself. `pic remote status` and `/rc` say when the one running is older
 installed, which is the case for one started before this check existed; `pic remote restart`, or
 `r` in `/rc`, restarts it.
 
+A newer pic sometimes has to update a workspace's journal, which it can do only with no other pic
+in it. `pic remote` lets go of the workspace when that happens, once nothing it is doing needs it,
+and serves it again when the update is done; the terminal pic's follower of an open conversation
+steps aside the same way. Anything else that holds the journal is named in the error, with its
+pid; `pic doctor` stops it and updates the journal ([pic doctor](doctor.md)).
+
 The phone lists every workspace you have used pic in, by its folder's name, or with its parent
 folder's too when two share a name. A folder that is gone is left out and forgotten. A workspace
-last used with an older pic shows "open pic in NAME once to update it" until you do.
+last used with an older pic says so, with Fix it: that runs `pic doctor` there on the computer,
+which updates it, and the workspace's conversations show again.
 
 ### Starting at login
 

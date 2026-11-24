@@ -52,5 +52,6 @@ PIC_TEST_RC_PUSH_GAP_MS test seam: the least time between two notifications for 
 --login internal: the login agent (pic remote install) starts pic remote, which then waits or leaves instead of failing
 PIC_TEST_AGENT test seam: KIND:DIR, the login agent's mechanism and a directory of stand-ins for launchctl, systemctl and crontab, so no test touches the real ones
 PIC_TEST_PRIVATE_HOME test seam: set by test/run-logged.sh; pic refuses to start when HOME is the account's own home directory, so no test reaches the real ~/.pic
+PIC_TEST_HOLDER_SCHEMA test seam: the schema a journal's holder takes itself to be at, so a test's pic remote or pic attach stands in for an older pic that lets go of a journal a newer one migrates (dev builds only)
 PIC_TEST_RC_SETTLE_MS test seam: how long a replaced pic must keep still before pic remote starts it instead of 2000 ms, so a test can see it stale (dev builds only)
 scopedModels the settings list's row for Ctrl+P's scope, which set_scoped_models and /scoped-models keep, not a stored setting
