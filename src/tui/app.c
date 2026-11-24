@@ -290,7 +290,8 @@ typedef struct {
         tui_settings l;
         long at;
         char head[400], confirm[200];
-        char bind[200], text[PIC_CRED_RULE_CAP]; /* b: the row whose models are being typed, and the pattern */
+        char bind[200], text[PIC_CRED_RULE_CAP]; /* b or e: the row being typed for, and what is typed */
+        char mode;                                /* 'b' a pattern, 'e' an expiry */
         pic_cred_rule *rules;                     /* keyFor:PATTERN, read with the rows */
         int nrules;
     } au;
@@ -7759,6 +7760,31 @@ typedef struct {
     long long now;
 } key_scan;
 
+/* NAME's recorded or reported expiry in words ("expires in 6 days (29 Nov, recorded)", "expired 22 Nov
+ * (recorded)") into out, "" with none: 2 expired, 1 within keyExpiryWarnDays, 0 otherwise. */
+static int key_expiry_words(const char *name, long long now, char *out, size_t cap) {
+    long long exp = 0, left;
+    char src[16], day[16], *w = cl_setting("keyExpiryWarnDays");
+    long warn = w && *w ? strtol(w, NULL, 10) : 7;
+    time_t t;
+    struct tm tm;
+    free(w);
+    out[0] = '\0';
+    if (!pic_cred_expiry_of(name, &exp, src, sizeof src, NULL)) {
+        return 0;
+    }
+    left = exp - now;
+    t = (time_t)(exp / 1000);
+    (void)strftime(day, sizeof day, "%d %b", gmtime_r(&t, &tm));
+    if (left <= 0) {
+        (void)snprintf(out, cap, "expired %s (%s)", day, src);
+        return 2;
+    }
+    (void)snprintf(out, cap, "expires in %lld day%s (%s, %s)", (left + 86399999LL) / 86400000LL, left <= 86400000LL ? "" : "s", day,
+                   src);
+    return left <= (long long)warn * 86400000LL;
+}
+
 static int key_scan_entry(void *ctx, const pic_cred_entry *e) {
     key_scan *k = ctx;
     pic_key_health h;
@@ -7766,6 +7792,12 @@ static int key_scan_entry(void *ctx, const pic_cred_entry *e) {
     k->n++;
     (void)pic_cred_health_of(e->name, &h);
     pic_cred_key_alert(&h, k->now, al, sizeof al);
+    if (!al[0] && e->active) { /* a key in use that expires soon, or has */
+        char when[96];
+        if (key_expiry_words(e->name, k->now, when, sizeof when)) {
+            (void)snprintf(al, sizeof al, "! %.80s", when);
+        }
+    }
     if (e->active) {
         (void)snprintf(k->label, sizeof k->label, "%s", e->label);
         k->env_active = strcmp(e->kind, "env") == 0;
@@ -7966,7 +7998,26 @@ static int au_entry(void *ctx, const pic_cred_entry *e) {
     row->group = strdup(e->provider);
     (void)snprintf(buf, sizeof buf, "%s%s%s", e->label, e->active ? "*" : "", own ? "  \xe2\x86\x90 this model" : "");
     row->name = strdup(buf);
-    (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 %s%s", how, bad ? "! " : "", state);
+    {
+        char when[96], age[48] = "";
+        int near = key_expiry_words(e->name, r->now, when, sizeof when);
+        long long as_of = h.probed_ms > h.checked_ms ? h.probed_ms : h.checked_ms;
+        if (strcmp(e->kind, "command") == 0) {
+            (void)snprintf(how, sizeof how, "command");
+        }
+        if (h.has_remaining && as_of) { /* a number is never shown without its age */
+            long long mins = (r->now - as_of) / 60000;
+            if (mins >= 1440) {
+                (void)snprintf(age, sizeof age, " \xc2\xb7 last known");
+            } else if (mins >= 1) {
+                (void)snprintf(age, sizeof age, " \xc2\xb7 checked %lld min ago", mins);
+            }
+        }
+        /* the expiry first: a date to act on outranks a reading */
+        (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 %s%s%s%s%s%s", how, near ? "! " : "", when, when[0] ? " \xc2\xb7 " : "",
+                       bad ? "! " : "", state, age);
+        bad |= near == 2;
+    }
     row->value = strdup(buf);
     row->valid = !bad;
     if (r->a->au.nrules > 0) { /* the families a rule gives this key */
@@ -8001,9 +8052,9 @@ static int au_entry(void *ctx, const pic_cred_entry *e) {
         (void)snprintf(buf, sizeof buf, "%s%s",
                        strcmp(e->kind, "oauth") == 0 ? "enter: sign in again" : stored ? "enter: replace this key"
                                                                                      : "enter: store a key instead",
-                       stored ? " \xc2\xb7 d: remove" : "");
+                       stored ? " \xc2\xb7 e: expiry \xc2\xb7 d: remove" : " \xc2\xb7 e: expiry");
     } else {
-        (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 b: models for this key%s \xc2\xb7 c: check",
+        (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 b: models for this key \xc2\xb7 e: expiry%s \xc2\xb7 c: check",
                        e->active ? "in use" : "enter: use this key", stored ? " \xc2\xb7 d: remove" : "");
     }
     row->applies = strdup(buf);
@@ -8082,8 +8133,8 @@ static void au_open(app *a, const char *note) {
     memset(&a->au.p, 0, sizeof a->au.p);
     a->au.p.title = "Auth";
     a->au.p.head = a->au.head;
-    a->au.p.hint = "\xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 enter: fix \xc2\xb7 a: add \xc2\xb7 b: models for a key \xc2\xb7 d: remove "
-                   "\xc2\xb7 c: check \xc2\xb7 m: models \xc2\xb7 esc: close";
+    a->au.p.hint = "\xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 enter: fix \xc2\xb7 a: add \xc2\xb7 b: models for a key \xc2\xb7 e: expiry \xc2\xb7 "
+                   "d: remove \xc2\xb7 c: check \xc2\xb7 m: models \xc2\xb7 esc: close";
     a->au.confirm[0] = '\0';
     a->au.on = 1;
     au_build(a);
@@ -8184,12 +8235,31 @@ static void au_remove(app *a, int confirmed) {
     au_build(a);
 }
 
+typedef struct {
+    const char *label;
+    char name[PIC_CRED_NAME_CAP];
+} entry_name_find;
+
+static int entry_name_of(void *ctx, const pic_cred_entry *e) {
+    entry_name_find *f = ctx;
+    if (strcmp(e->label, f->label) == 0) {
+        (void)snprintf(f->name, sizeof f->name, "%s", e->name);
+        return 1;
+    }
+    return 0;
+}
+
 /* b's line: the pattern typed so far. */
 static void au_bind_note(app *a) {
     const char *label = strchr(a->au.bind, ' ');
     char note[sizeof a->au.p.note];
-    (void)snprintf(note, sizeof note, "Models for \"%s\": %s_   enter: save (a rule it has: remove) \xc2\xb7 esc: cancel",
-                   label ? label + 1 : "", a->au.text);
+    if (a->au.mode == 'e') {
+        (void)snprintf(note, sizeof note, "\"%s\" expires: %s_   a date (2027-01-31), 30d or never \xc2\xb7 enter: save \xc2\xb7 esc: cancel",
+                       label ? label + 1 : "", a->au.text);
+    } else {
+        (void)snprintf(note, sizeof note, "Models for \"%s\": %s_   enter: save (a rule it has: remove) \xc2\xb7 esc: cancel",
+                       label ? label + 1 : "", a->au.text);
+    }
     (void)snprintf(a->au.p.note, sizeof a->au.p.note, "%s", note);
     a->au.p.note_err = 0;
 }
@@ -8221,6 +8291,35 @@ static void au_bind_save(app *a) {
     }
 }
 
+/* Enter on e's line: the expiry recorded for the row's key. */
+static void au_expiry_save(app *a) {
+    char provider[PIC_CRED_PROVIDER_CAP], label[PIC_CRED_LABEL_CAP];
+    const char *sp = strchr(a->au.bind, ' ');
+    const tui_setting *row = tui_settings_get(&a->au.l, a->au.bind);
+    pic_model m;
+    entry_name_find f;
+    long long ms = 0;
+    (void)snprintf(provider, sizeof provider, "%.*s", sp ? (int)(sp - a->au.bind) : 0, a->au.bind);
+    (void)snprintf(label, sizeof label, "%s", sp ? sp + 1 : "");
+    a->au.bind[0] = '\0';
+    (void)row;
+    memset(&f, 0, sizeof f);
+    f.label = label;
+    if (key_provider_model(provider, &m) != 0 ||
+        pic_cred_expiry_parse(a->au.text, key_wall_ms(), &ms) != 0) {
+        au_note(a, 1, "%s%snot saved: a date (2027-01-31), a number of days (30d) or never", "", "");
+        return;
+    }
+    (void)pic_cred_entries(provider, m.key_env, m.key_literal, entry_name_of, &f);
+    if (!f.name[0] || pic_cred_expiry_set(f.name, ms, "recorded") != 0) {
+        au_note(a, 1, "%s%snot saved: pic could not write ~/.pic/pic.sqlite", "", "");
+        return;
+    }
+    a->key_seg_at = 0;
+    au_build(a);
+    au_note(a, 0, ms ? "The expiry of \"%s\" is recorded%s." : "No expiry is recorded for \"%s\"%s.", label, "");
+}
+
 static void au_bind_key(app *a, const tui_key *k) {
     size_t n = strlen(a->au.text);
     if (k->kind == TUI_KEY_ESC || k->kind == TUI_KEY_CTRL_C) {
@@ -8229,7 +8328,11 @@ static void au_bind_key(app *a, const tui_key *k) {
         return;
     }
     if (k->kind == TUI_KEY_ENTER) {
-        au_bind_save(a);
+        if (a->au.mode == 'e') {
+            au_expiry_save(a);
+        } else {
+            au_bind_save(a);
+        }
         return;
     }
     if (k->kind == TUI_KEY_BACKSPACE && n > 0) {
@@ -8307,6 +8410,17 @@ static void au_key(app *a, const tui_key *k) {
         } else {
             (void)snprintf(a->au.bind, sizeof a->au.bind, "%s", row->id);
             (void)snprintf(a->au.text, sizeof a->au.text, "%.*s/", (int)(sp - row->id), row->id);
+            a->au.mode = 'b';
+            au_bind_note(a);
+        }
+    } else if (c == 'e') {
+        const tui_setting *row = tui_settings_get(&a->au.l, a->au.p.sel);
+        if (!row || !strchr(row->id, ' ')) {
+            au_note(a, 0, "%s%sChoose a key first: e records when it expires.", "", "");
+        } else {
+            (void)snprintf(a->au.bind, sizeof a->au.bind, "%s", row->id);
+            a->au.text[0] = '\0';
+            a->au.mode = 'e';
             au_bind_note(a);
         }
     }

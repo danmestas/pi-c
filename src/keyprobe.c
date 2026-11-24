@@ -146,6 +146,9 @@ static void kp_apply(kp_job *j) {
         }
         h.valid_ms = now;
         (void)pic_cred_health_note(j->name, &h);
+        if (h.expires_ms > 0) { /* read from the provider: it outranks a recorded date */
+            (void)pic_cred_expiry_set(j->name, h.expires_ms, "provider");
+        }
         return;
     }
     kp_message(j->body, msg, sizeof msg);

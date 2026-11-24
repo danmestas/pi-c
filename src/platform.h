@@ -108,6 +108,11 @@ typedef struct pic_platform {
      * when this cannot tell. pic doctor finds a pic that does not say it holds a journal so. NULL:
      * never. */
     int (*file_users)(const char *path, long *pids, char (*names)[32], int cap);
+    /* A key from a command (cred.h, "keys from a command"): runs COMMAND through the shell, as
+     * this user, with nothing on stdin, and gives the first line of its output in OUT. 0; -1 with
+     * err (the first line of what it wrote to stderr, or why: its exit status, no output, ten seconds
+     * without an answer). NULL: this platform starts no processes, and such a key is refused. */
+    int (*key_command)(const char *command, char *out, size_t cap, char *err, size_t errcap);
 } pic_platform;
 
 /* This machine's: POSIX clocks, getentropy, flock, the filesystem. */
