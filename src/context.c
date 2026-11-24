@@ -15,6 +15,7 @@
 #include "input.h"
 #include "pic.h"
 #include "skills.h"
+#include "toolreg.h"
 #include "userdb.h"
 
 #define INSTRUCTIONS_CAP (256u * 1024u) /* bytes kept from one instructions file */

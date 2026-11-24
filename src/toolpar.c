@@ -27,6 +27,7 @@
 #endif
 
 #include "net.h"
+#include "toolreg.h"
 
 #define NONE UINT64_MAX
 #define FRAME_MAX ((uint64_t)64 << 20)

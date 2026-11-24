@@ -67,8 +67,8 @@ Generated; do not edit between the markers.
 <!-- tiers:begin -->
 | Tier | Files |
 |---|---|
-| core | 53 |
-| bundled | 60 |
+| core | 55 |
+| bundled | 61 |
 | client | 38 |
 | root | 1 |
 | data | 6 |
@@ -144,7 +144,7 @@ Generated; do not edit between the markers.
 | `src/openai_chat.h` | bundled | provider | vendor | chat adapter interface |
 | `src/openai_responses.c` | bundled | provider | vendor | OpenAI responses request shape and stream decoding |
 | `src/openai_responses.h` | bundled | provider | vendor | responses adapter interface |
-| `src/peer.c` | bundled | - | taste | the send_message tool, the frame a peer's message arrives in, and the wake component (grapevine stage 4) |
+| `src/peer.c` | bundled | tool | taste | the send_message tool, the frame a peer's message arrives in, and the wake component (grapevine stage 4) |
 | `src/peer.h` | bundled | - | taste | peer interface: the send_message tool, pic sessions --all |
 | `src/pic.h` | core | - | durability | the shared header: store, entries, generations |
 | `src/platform.c` | core | - | os | the OS seam |
@@ -168,7 +168,8 @@ Generated; do not edit between the markers.
 | `src/rewind.h` | bundled | rpc-command | taste | rewind interface |
 | `src/rpc.c` | core | - | pi | the RPC server; dispatches components' commands through its registry |
 | `src/rpc.h` | core | - | pi | RPC server interface and the RPC command registry |
-| `src/search.c` | bundled | - | pi | the grep, find and ls tools |
+| `src/search.c` | bundled | tool | pi | the grep, find and ls tools |
+| `src/search.h` | bundled | tool | pi | the grep, find and ls registrations |
 | `src/settings.c` | core | - | pi | the settings list: what each setting is and allows |
 | `src/settings.h` | core | - | pi | the settings list: what each setting is and allows |
 | `src/skills.c` | bundled | - | pi | skill discovery and expansion |
@@ -181,7 +182,9 @@ Generated; do not edit between the markers.
 | `src/store.c` | core | - | durability | journal, schema, leases, migrations |
 | `src/toolpar.c` | core | - | durability | parallel tool-call execution |
 | `src/toolpar.h` | core | - | durability | parallel tool interface |
-| `src/tools.c` | core | - | pi | the executor and the tool set |
+| `src/toolreg.c` | core | - | durability | the tool registry: each tool's schema, replay safety, tier and executor, and the tools in play |
+| `src/toolreg.h` | core | - | durability | tool registry interface |
+| `src/tools.c` | core | - | pi | the executor and core's tools: read, bash, edit and write |
 | `src/transform.c` | core | - | durability | neutral content form: id rewriting and content shapes, by the registered adapter's rules |
 | `src/trash.c` | core | - | durability | deleted conversations: hidden by a row, restored, and purged keeping the journal's invariants |
 | `src/tree.c` | core | - | durability | the conversation tree over entries |
