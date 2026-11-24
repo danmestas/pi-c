@@ -171,15 +171,15 @@ grep -q 'is out of credit (HTTP 400: Your credit balance is too low' "$T/out/low
 serve "head:429:$T/rate.json:retry-after: 900"
 pic limited -p x && fail "limited: succeeded"
 [ "$(requests)" = 1 ] || fail "limited: $(requests) requests (a long limit was retried)"
-grep -q 'The key "second" for fake is limited until [0-9:]* (15 min) (HTTP 429' "$T/out/limited.err" ||
+grep -Eq 'The key "second" for fake is limited until ([0-9]{4}-[0-9]{2}-[0-9]{2} )?[0-9:]+ \(15 min\) \(HTTP 429' "$T/out/limited.err" ||
     fail "limited: $(cat "$T/out/limited.err")"
 status st5
-grep -q '^fake  *second\*  *API key  *limited until [0-9:]* (15 min)' "$T/out/st5.out" || fail "st5: $(cat "$T/out/st5.out")"
+grep -Eq '^fake  *second\*  *API key  *limited until ([0-9]{4}-[0-9]{2}-[0-9]{2} )?[0-9:]+ \(15 min\)' "$T/out/st5.out" || fail "st5: $(cat "$T/out/st5.out")"
 reset=$(perl -MPOSIX=strftime -e 'print strftime("%Y-%m-%dT%H:%M:%SZ", gmtime(time + 3600))')
 serve "head:429:$T/rate.json:anthropic-ratelimit-tokens-reset: $reset|anthropic-ratelimit-tokens-remaining: 0"
 pic header -p x && fail "header: succeeded"
 [ "$(requests)" = 1 ] || fail "header: $(requests) requests"
-grep -q 'is limited until [0-9:]* (60 min)' "$T/out/header.err" || fail "header: $(cat "$T/out/header.err")"
+grep -Eq 'is limited until ([0-9]{4}-[0-9]{2}-[0-9]{2} )?[0-9:]+ \(60 min\)' "$T/out/header.err" || fail "header: $(cat "$T/out/header.err")"
 serve "head:429:$T/rate.json:retry-after: 0" "sse:$S/text.sse"
 pic short -p x || fail "short: $(cat "$T/out/short.err")"
 [ "$(requests)" = 2 ] || fail "short: $(requests) requests (a short 429 is retried as before)"
