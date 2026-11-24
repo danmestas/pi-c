@@ -208,35 +208,43 @@ See [remote control](../manual/remote-control.md) for the relay.
 - `pic models [--json] [--all] [--refresh]`: models from Pi's catalog (and models.json) whose
   provider has a key; `--all` every one. `--json` rows carry `key`: none, unknown, ok, refused,
   no credit, limited, signed in or ChatGPT plan. `pic models --default NAME` and
-  `pic models --thinking-default LEVEL` save the defaults.
+  `pic models --thinking-default LEVEL` save the defaults. `pic models use NAME [--key LABEL]
+  [--json]` saves NAME as the default and, with `--key`, LABEL as its provider's key; `--json`:
+  `model`, `credential`, `changed`.
 - `pic scoped-models [--clear | --set PATTERN...]`: the models Ctrl+P cycles.
 - `pic endpoints [list]`, `pic endpoints add NAME URL [--key]`, `pic endpoints remove NAME`,
   `pic endpoints refresh [NAME]`: saved OpenAI-compatible servers, whose models are listed as
   `NAME/MODEL` ([saved endpoints](../manual/models.md#saved-endpoints)). `add` fetches
   `URL/models`; `--key` reads a key (echo off, or a line of stdin) and seals it under NAME; a
   failed `refresh` keeps the list and exits 1.
-- `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser]`: sign in with PROVIDER's
-  subscription (OpenAI: Sign in with ChatGPT) in the browser, or store an API key with `--api-key`
-  (and for a provider with no sign-in). `--as LABEL` stores another API key beside the provider's
+- `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser] [--json]`: sign in with
+  PROVIDER's subscription (OpenAI: Sign in with ChatGPT) in the browser, or store an API key with
+  `--api-key` (and for a provider with no sign-in). `--as LABEL` stores another API key beside the provider's
   own. `--no-browser` prints the address and takes the pasted redirect instead of opening a browser.
+  `--json` (an API key): `provider`, `label`, `kind`, `changed` (false when that key was stored
+  already) and `active`.
   See [subscription sign-in](../manual/sign-in.md) and [several keys](../manual/named-keys.md).
-- `pic auth use PROVIDER LABEL`: requests to PROVIDER use its key LABEL (`default`, a name given
-  with `--as`, `env` for the variable, `file` for the models file's key) from now on.
+- `pic auth use PROVIDER LABEL [--json]`: requests to PROVIDER use its key LABEL (`default`, a name
+  given with `--as`, `env` for the variable, `file` for the models file's key) from now on.
+  `--json`: `provider`, `label`, `changed`.
 - `pic auth import VAR [PROVIDER] [--as LABEL] [--force]`: seal the variable's value once, as the
   provider's own key or as LABEL; the provider is the one whose variable VAR is, or starts with
   (`ANTHROPIC_API_KEY_2`), unless named. Any other variable (`PATH`, a token for something else)
   needs `--force`.
-- `pic auth logout PROVIDER[:LABEL]`: remove the stored sign-in or key, or the key LABEL.
+- `pic auth logout PROVIDER[:LABEL] [--json]`: remove the stored sign-in or key, or the key LABEL.
+  `--json`: `provider`, `label`, `removed`.
 - `pic auth reset [--yes]`: forget the store's passphrase and every key, sign-in and paired phone
   sealed under it, keeping settings, sessions and trust; asks first (with no terminal, only with
   `--yes`). See [a forgotten passphrase](../manual/credentials.md#a-forgotten-passphrase).
-  `pic auth status [--check | --refresh] [--active] [PROVIDER]`: every key of every provider
+  `pic auth status [--check | --refresh] [--active] [--json] [PROVIDER]`: every key of every
+  provider
   (stored, the variable, the models file's), the active one marked `*`, and what pic last learnt of
   each (`$4.12 left`, `valid, checked 2 min ago`, `out of credit since 14:02 (HTTP 402)`,
   `limited until 15:45`, `not used: a stored key wins`); never a value. `--check` first asks each
   provider's free check, all at once; `--refresh` does so only for keys not checked in ten minutes
   and never asks for the passphrase (a locked store's keys are skipped); `--active` narrows either to
-  the key each provider uses; PROVIDER to one provider. See
+  the key each provider uses; PROVIDER to one provider. `--json` prints RPC's `get_credentials`
+  answer (with `--check`, `check_credentials`'s). See
   [free checks](../manual/named-keys.md#free-checks).
 - `pic login PROVIDER [--as LABEL]`: store PROVIDER's API key (typed with echo off, or piped on stdin) in
   `~/.pic/pic.sqlite`, sealed under the store's key (in the Keychain, `~/.pic/master.key` or behind

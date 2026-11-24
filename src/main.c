@@ -381,10 +381,15 @@ static int list_model(void *ctx, const char *provider, const char *json) {
 
 /* pic models: the catalog (Pi's) plus the models file, for providers with a
  * key unless --all; --refresh fetches fresher lists first. */
+static int models_use(int argc, char **argv);
+
 static int models_command(int argc, char **argv) {
     main_listing l;
     sqlite3 *db = NULL;
     int refresh = 0;
+    if (argc >= 1 && strcmp(argv[0], "use") == 0) {
+        return models_use(argc - 1, argv + 1);
+    }
     memset(&l, 0, sizeof l);
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--json") == 0) {
@@ -998,6 +1003,16 @@ static long read_key(const char *prompt, char *key, size_t cap, char *err, size_
  * terminal, sealed into the credential store (asking for the store's
  * passphrase, or a new one the first time). Pi's `pi auth login PROVIDER
  * --api-key`. */
+static int add_key(const char *provider, const char *label, const char *key, int use, int *changed, int *in_use, char *err,
+                   size_t errcap);
+static char *added_json(const char *provider, const char *label, int changed, int in_use);
+static char *credentials_json(const char *only, int checked);
+static int run_checks(const char *only, int active_only);
+static void active_label(const pic_model *m, char *out, size_t cap);
+static void json_text(FILE *out, const char *v);
+/* --json on an auth command: one JSON object on stdout instead of the sentences. */
+static int auth_json;
+
 static int key_login(const char *provider, const char *label, const pic_model *mp) {
     char key[2 * PIC_CRED_KEY_CAP], err[256], prompt[160];
     pic_model m = *mp;
@@ -1013,6 +1028,19 @@ static int key_login(const char *provider, const char *label, const pic_model *m
         pic_cred_wipe(key, sizeof key);
         fprintf(stderr, "pic: %s\n", err);
         return 1;
+    }
+    if (auth_json) { /* the same key again changes nothing, and says so */
+        int changed, in_use;
+        char *json;
+        rc = add_key(provider, label, key, 0, &changed, &in_use, err, sizeof err);
+        pic_cred_wipe(key, sizeof key);
+        if (rc != 0 || !(json = added_json(provider, label, changed, in_use))) {
+            fprintf(stderr, "pic: %s\n", rc ? err : "out of memory");
+            return 1;
+        }
+        puts(json);
+        free(json);
+        return 0;
     }
     rc = pic_cred_login_as(provider, label, key, err, sizeof err);
     pic_cred_wipe(key, sizeof key);
@@ -1133,6 +1161,8 @@ static int auth_login(int argc, char **argv) {
     for (int k = 0; k < argc; k++) {
         if (strcmp(argv[k], "--api-key") == 0) {
             api_key = 1;
+        } else if (strcmp(argv[k], "--json") == 0) {
+            auth_json = 1;
         } else if (strcmp(argv[k], "--no-browser") == 0) {
             flags |= PIC_CRED_NO_BROWSER;
         } else if (strcmp(argv[k], "--pipe") == 0) {
@@ -1171,6 +1201,10 @@ static int auth_login(int argc, char **argv) {
     if (api_key || named || !pic_cred_oauth_label(provider)) {
         return key_login(provider, as, &m);
     }
+    if (auth_json) {
+        fputs("pic: --json stores an API key (--api-key); a sign-in is RPC's login\n", stderr);
+        return 2;
+    }
     return sign_in(provider, &m, flags);
 }
 
@@ -1192,6 +1226,14 @@ static int logout_command(const char *name) {
     if (rc < 0) {
         fputs("pic: cannot write ~/.pic/pic.sqlite\n", stderr);
         return 1;
+    }
+    if (auth_json) {
+        fputs("{\"provider\":", stdout);
+        json_text(stdout, provider);
+        fputs(",\"label\":", stdout);
+        json_text(stdout, colon ? colon + 1 : "default");
+        printf(",\"removed\":%s}\n", rc ? "true" : "false");
+        return 0;
     }
     if (colon) {
         printf(rc ? "Removed the API key \"%s\" for %s.\n" : "No key named \"%s\" is stored for %s.\n", colon + 1, provider);
@@ -1247,12 +1289,22 @@ static int reset_command(int argc, char **argv) {
 static int use_command(const char *provider, const char *label) {
     pic_model m;
     char err[256];
+    char before[PIC_CRED_LABEL_CAP];
     if (known_provider(provider, &m) != 0) {
         return 1;
     }
+    active_label(&m, before, sizeof before);
     if (pic_cred_use(provider, label, m.key_env, m.key_literal, err, sizeof err) != 0) {
         fprintf(stderr, "pic: %s\n", err);
         return 1;
+    }
+    if (auth_json) {
+        fputs("{\"provider\":", stdout);
+        json_text(stdout, provider);
+        fputs(",\"label\":", stdout);
+        json_text(stdout, label);
+        printf(",\"changed\":%s}\n", strcmp(before, label) != 0 ? "true" : "false");
+        return 0;
     }
     printf("Requests to %s use the key \"%s\".\n", provider, label);
     return 0;
@@ -1450,6 +1502,8 @@ static int auth_status(int argc, char **argv) {
             check = probe.no_prompt = 1;
         } else if (strcmp(argv[i], "--active") == 0) {
             probe.active_only = 1;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            auth_json = 1;
         } else if (argv[i][0] != '-' && !c.only) {
             c.only = probe.provider = argv[i];
         } else {
@@ -1464,6 +1518,21 @@ static int auth_status(int argc, char **argv) {
     if (!pic_userdb(NULL, 0)) {
         fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
         return 1;
+    }
+    if (auth_json) { /* get_credentials's answer, or check_credentials's with --check */
+        int n = check ? (probe.force ? run_checks(c.only, probe.active_only) : pic_keyprobe(&probe)) : -1;
+        char *json;
+        if (check && n < 0) {
+            fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
+            return 1;
+        }
+        if (!(json = credentials_json(c.only, n))) {
+            fputs("pic: out of memory\n", stderr);
+            return 1;
+        }
+        puts(json);
+        free(json);
+        return 0;
     }
     if (check && pic_keyprobe(&probe) < 0) {
         fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
@@ -1558,13 +1627,17 @@ static int user_command(int argc, char **argv, const char *workspace) {
     if (strcmp(argv[0], "auth") == 0 && argc >= 2 && strcmp(argv[1], "login") == 0) {
         return auth_login(argc - 2, argv + 2);
     }
-    if (strcmp(argv[0], "auth") == 0 && argc == 3 && strcmp(argv[1], "logout") == 0) {
+    if (strcmp(argv[0], "auth") == 0 && (argc == 3 || (argc == 4 && strcmp(argv[3], "--json") == 0)) &&
+        strcmp(argv[1], "logout") == 0) {
+        auth_json = argc == 4;
         return logout_command(argv[2]);
     }
     if (strcmp(argv[0], "auth") == 0 && argc >= 2 && strcmp(argv[1], "reset") == 0) {
         return reset_command(argc - 2, argv + 2);
     }
-    if (strcmp(argv[0], "auth") == 0 && argc == 4 && strcmp(argv[1], "use") == 0) {
+    if (strcmp(argv[0], "auth") == 0 && (argc == 4 || (argc == 5 && strcmp(argv[4], "--json") == 0)) &&
+        strcmp(argv[1], "use") == 0) {
+        auth_json = argc == 5;
         return use_command(argv[2], argv[3]);
     }
     if (strcmp(argv[0], "auth") == 0 && argc >= 3 && strcmp(argv[1], "import") == 0) {
@@ -3070,7 +3143,11 @@ static int rpc_key_entry(void *ctx, const pic_cred_entry *e) {
         sqlite3_str_appendf(k->out, ",\"checked\":%lld", h.checked_ms);
     }
     if (h.has_remaining) {
-        sqlite3_str_appendf(k->out, ",\"remaining\":%.2f", h.remaining);
+        sqlite3_str_appendf(k->out, ",\"remaining\":%.2f,\"currency\":", h.remaining);
+        rpc_keys_str(k->out, h.currency[0] ? h.currency : "$");
+    }
+    if (h.probed_ms) {
+        sqlite3_str_appendf(k->out, ",\"probed\":%lld", h.probed_ms);
     }
     if (e->env) {
         sqlite3_str_appendall(k->out, ",\"env\":");
@@ -3095,56 +3172,286 @@ static int rpc_key_provider(void *ctx, const char *provider) {
     return pic_cred_entries(provider, m.key_env, m.key_literal, rpc_key_entry, k) != 0;
 }
 
+/* get_credentials's data for ONLY (NULL: every provider), led by "checked":CHECKED when it is not
+ * negative; malloc'd, NULL out of memory. Never a value. */
+static char *credentials_json(const char *only, int checked) {
+    rpc_keys k = {sqlite3_str_new(NULL), only, 0, (long long)(pic_platform_get()->wall_ns() / 1000000)};
+    char *json, *out;
+    sqlite3_str_appendall(k.out, "{");
+    if (checked >= 0) {
+        sqlite3_str_appendf(k.out, "\"checked\":%d,", checked);
+    }
+    sqlite3_str_appendall(k.out, "\"credentials\":[");
+    (void)pic_providers_each(rpc_key_provider, &k);
+    sqlite3_str_appendall(k.out, "]}");
+    json = sqlite3_str_finish(k.out);
+    out = json ? pic_strdup(json) : NULL;
+    sqlite3_free(json);
+    return out;
+}
+
+/* The free checks of ONLY's keys (NULL: every provider's), opening the store as a request would
+ * (RPC never asks on a terminal: a locked store is opened with unlock first): how many were
+ * checked, or -1. */
+static int run_checks(const char *only, int active_only) {
+    pic_keyprobe_opts probe;
+    memset(&probe, 0, sizeof probe);
+    probe.force = 1;
+    probe.active_only = active_only;
+    probe.provider = only;
+    return pic_keyprobe(&probe);
+}
+
 /* get_credentials [provider]: every key of every provider (or one), with what pic knows of it; never a value. */
 static int rpc_get_credentials(pic_rpc_call *c) {
     sqlite3 *udb = pic_userdb(c->err, sizeof c->err);
     char *only = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.provider')", 1, c->line) : NULL;
-    rpc_keys k = {sqlite3_str_new(NULL), NULL, 0, (long long)(pic_platform_get()->wall_ns() / 1000000)};
-    char *json;
     if (!udb) {
-        sqlite3_free(sqlite3_str_finish(k.out));
         return -1;
     }
-    k.only = only;
-    sqlite3_str_appendall(k.out, "{\"credentials\":[");
-    (void)pic_providers_each(rpc_key_provider, &k);
-    sqlite3_str_appendall(k.out, "]}");
-    json = sqlite3_str_finish(k.out);
-    c->data = json ? pic_strdup(json) : NULL;
-    sqlite3_free(json);
+    c->data = credentials_json(only, -1);
     free(only);
     return 0;
 }
 
-/* set_credential provider label: this RPC process's requests to provider use its key label from the next one; the saved choice (pic auth use) is left alone. */
+/* check_credentials [provider] [active]: the free checks now (nothing sent but each key to its own
+ * provider's check), then get_credentials's answer with "checked". */
+static int rpc_check_credentials(pic_rpc_call *c) {
+    sqlite3 *udb = pic_userdb(c->err, sizeof c->err);
+    char *only = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.provider')", 1, c->line) : NULL;
+    char *act = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.active')", 1, c->line) : NULL;
+    int n;
+    if (!udb) {
+        return -1;
+    }
+    n = run_checks(only, act && strcmp(act, "1") == 0);
+    free(act);
+    if (n < 0) {
+        free(only);
+        (void)snprintf(c->err, sizeof c->err, "cannot read ~/.pic/pic.sqlite");
+        return -1;
+    }
+    c->data = credentials_json(only, n);
+    free(only);
+    return 0;
+}
+
+/* PROVIDER as a provider pic knows, into m: 0, or -1 with err. */
+static int auth_provider(const char *provider, pic_model *m, char *err, size_t errcap) {
+    char name[128];
+    (void)snprintf(name, sizeof name, "%s/x", provider ? provider : "");
+    if (!provider || !*provider || strchr(provider, ':') || pic_model_resolve(name, m, err, errcap) != 0 ||
+        strcmp(m->provider, provider) != 0) {
+        (void)snprintf(err, errcap, "unknown provider %.64s (pic models --all lists them)", provider ? provider : "");
+        return -1;
+    }
+    return 0;
+}
+
+/* The label PROVIDER's requests use now, into out ("" when none). */
+static void active_label(const pic_model *m, char *out, size_t cap) {
+    pic_cred_used u;
+    (void)snprintf(out, cap, "%s", pic_cred_active(m->provider, m->key_env, m->key_literal, &u) == 0 ? u.label : "");
+}
+
+/* Stores KEY as PROVIDER's key LABEL (NULL: its own), unless that key is already there (*changed 0);
+ * USE also makes it the provider's saved choice. *active: whether requests use it now. 0, or -1
+ * with err. The key is never written anywhere else. */
+static int add_key(const char *provider, const char *label, const char *key, int use, int *changed, int *in_use, char *err,
+                   size_t errcap) {
+    pic_model m;
+    char now[PIC_CRED_LABEL_CAP];
+    const char *l = label && *label ? label : "default";
+    int same;
+    *changed = *in_use = 0;
+    if (auth_provider(provider, &m, err, errcap) != 0) {
+        return -1;
+    }
+    if (strcmp(l, "default") != 0 && pic_cred_label_check(l, err, errcap) != 0) {
+        return -1;
+    }
+    if (!key || !*key) {
+        (void)snprintf(err, errcap, "no key given");
+        return -1;
+    }
+    if ((same = pic_cred_same(provider, l, key, err, errcap)) < 0) {
+        return -1;
+    }
+    if (!same) {
+        if (pic_cred_login_as(provider, l, key, err, errcap) != 0) {
+            return -1;
+        }
+        *changed = 1;
+    }
+    if (use) {
+        active_label(&m, now, sizeof now);
+        if (strcmp(now, l) != 0) {
+            if (pic_cred_use(provider, l, m.key_env, m.key_literal, err, errcap) != 0) {
+                return -1;
+            }
+            *changed = 1;
+        }
+    }
+    active_label(&m, now, sizeof now);
+    *in_use = strcmp(now, l) == 0;
+    return 0;
+}
+
+static char *added_json(const char *provider, const char *label, int changed, int in_use) {
+    sqlite3_str *o = sqlite3_str_new(NULL);
+    char *json, *out;
+    sqlite3_str_appendall(o, "{\"provider\":");
+    rpc_keys_str(o, provider);
+    sqlite3_str_appendall(o, ",\"label\":");
+    rpc_keys_str(o, label && *label ? label : "default");
+    sqlite3_str_appendf(o, ",\"kind\":\"api_key\",\"changed\":%s,\"active\":%s}", changed ? "true" : "false",
+                        in_use ? "true" : "false");
+    json = sqlite3_str_finish(o);
+    out = json ? pic_strdup(json) : NULL;
+    sqlite3_free(json);
+    return out;
+}
+
+static void json_text(FILE *out, const char *v) {
+    sqlite3_str *o = sqlite3_str_new(NULL);
+    char *json;
+    rpc_keys_str(o, v);
+    json = sqlite3_str_finish(o);
+    fputs(json ? json : "\"\"", out);
+    sqlite3_free(json);
+}
+
+/* pic models use MODEL [--key LABEL] [--json]: MODEL is the model new conversations start on, and
+ * with --key its provider's saved key is LABEL; a key it does not have changes nothing (exit 1).
+ * Again changes nothing and says so. */
+static int models_use(int argc, char **argv) {
+    const char *model = NULL, *label = NULL;
+    int json = 0, changed = 0;
+    pic_model m;
+    char err[PIC_ERR_CAP], name[200], before[PIC_CRED_LABEL_CAP] = "", *def;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--json") == 0) {
+            json = 1;
+        } else if (strcmp(argv[i], "--key") == 0 && i + 1 < argc) {
+            label = argv[++i];
+        } else if (argv[i][0] != '-' && !model) {
+            model = argv[i];
+        } else {
+            return usage();
+        }
+    }
+    if (!model) {
+        return usage();
+    }
+    if (pic_model_resolve(model, &m, err, sizeof err) != 0) {
+        fprintf(stderr, "pic: %s\n", err);
+        return 1;
+    }
+    (void)snprintf(name, sizeof name, "%s/%s", m.provider, m.id);
+    if (label && !pic_cred_has(m.provider, label, m.key_env, m.key_literal)) {
+        fprintf(stderr, "pic: no key \"%s\" for %s (pic auth status lists its keys)\n", label, m.provider);
+        return 1;
+    }
+    def = setting("defaultModel");
+    changed = !def || strcmp(def, name) != 0;
+    free(def);
+    if (changed && (set_setting("defaultModel", name) != 0 || set_setting("lastModel", NULL) != 0)) {
+        fputs("pic: cannot save the setting in ~/.pic/pic.sqlite\n", stderr);
+        return 1;
+    }
+    if (label) {
+        active_label(&m, before, sizeof before);
+        if (pic_cred_use(m.provider, label, m.key_env, m.key_literal, err, sizeof err) != 0) {
+            fprintf(stderr, "pic: %s\n", err);
+            return 1;
+        }
+        changed |= strcmp(before, label) != 0;
+    }
+    if (json) {
+        fputs("{\"model\":", stdout);
+        json_text(stdout, name);
+        if (label) {
+            char cred[PIC_CRED_NAME_CAP];
+            (void)snprintf(cred, sizeof cred, "%s:%s", m.provider, label);
+            fputs(",\"credential\":", stdout);
+            json_text(stdout, cred);
+        }
+        printf(",\"changed\":%s}\n", changed ? "true" : "false");
+    } else {
+        printf(label ? "default model: %s, key \"%s\"\n" : "default model: %s\n", name, label);
+    }
+    return 0;
+}
+
+/* add_credential provider [label] key [use]: stores an API key, sealed; the same key again changes
+ * nothing. data: provider, label, kind, changed, active. Never echoes the key. */
+static int rpc_add_credential(pic_rpc_call *c) {
+    sqlite3 *udb = pic_userdb(c->err, sizeof c->err);
+    char *provider = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.provider')", 1, c->line) : NULL;
+    char *label = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.label')", 1, c->line) : NULL;
+    char *key = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.key')", 1, c->line) : NULL;
+    char *use = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.use')", 1, c->line) : NULL;
+    int changed = 0, in_use = 0, rc = -1;
+    if (udb && add_key(provider, label, key, use && strcmp(use, "1") == 0, &changed, &in_use, c->err, sizeof c->err) == 0) {
+        c->data = added_json(provider, label, changed, in_use);
+        rc = 0;
+    }
+    if (key) {
+        pic_cred_wipe(key, strlen(key));
+    }
+    free(provider);
+    free(label);
+    free(key);
+    free(use);
+    return rc;
+}
+
+/* set_credential provider label [persist]: this RPC process's requests to provider use its key
+ * label from the next one; with persist also the saved choice (pic auth use). data: provider,
+ * label, persist, changed. */
 static int rpc_set_credential(pic_rpc_call *c) {
     sqlite3 *udb = pic_userdb(c->err, sizeof c->err);
     char *provider = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.provider')", 1, c->line) : NULL;
     char *label = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.label')", 1, c->line) : NULL;
+    char *persist = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.persist')", 1, c->line) : NULL;
+    int save = persist && strcmp(persist, "1") == 0, changed = 0;
     pic_model m;
-    char name[128];
+    char before[PIC_CRED_LABEL_CAP], *saved = NULL, key[PIC_CRED_PROVIDER_CAP + 16];
     int rc = -1;
     c->data = NULL;
-    (void)snprintf(name, sizeof name, "%s/x", provider ? provider : "");
     if (!provider || !label) {
         (void)snprintf(c->err, sizeof c->err, "set_credential needs provider and label");
-    } else if (pic_model_resolve(name, &m, c->err, sizeof c->err) != 0 || strcmp(m.provider, provider) != 0) {
-        (void)snprintf(c->err, sizeof c->err, "unknown provider %s", provider);
+    } else if (auth_provider(provider, &m, c->err, sizeof c->err) != 0) {
+        /* said */
+    } else if (!pic_cred_has(provider, label, m.key_env, m.key_literal)) {
+        (void)snprintf(c->err, sizeof c->err, "%s has no key named \"%.40s\": pic auth status lists its keys", provider, label);
     } else {
-        if (pic_cred_has(provider, label, m.key_env, m.key_literal)) {
-            /* this process's requests only; pic auth use saves a choice */
-            if (pic_cred_override(provider, label) == 0) {
-                rc = 0;
-            } else {
-                (void)snprintf(c->err, sizeof c->err, "too many providers with a chosen key in this process");
-            }
+        (void)snprintf(key, sizeof key, "activeKey:%s", provider);
+        saved = pic_setting(key);
+        active_label(&m, before, sizeof before);
+        if (save && pic_cred_use(provider, label, m.key_env, m.key_literal, c->err, sizeof c->err) != 0) {
+            /* said */
+        } else if (pic_cred_override(provider, label) != 0) { /* this process's requests */
+            (void)snprintf(c->err, sizeof c->err, "too many providers with a chosen key in this process");
         } else {
-            (void)snprintf(c->err, sizeof c->err, "%s has no key named \"%.40s\": pic auth status lists its keys", provider,
-                           label);
+            sqlite3_str *o = sqlite3_str_new(NULL);
+            char *json;
+            changed = strcmp(before, label) != 0 || (save && !(saved && strcmp(saved, label) == 0));
+            sqlite3_str_appendall(o, "{\"provider\":");
+            rpc_keys_str(o, provider);
+            sqlite3_str_appendall(o, ",\"label\":");
+            rpc_keys_str(o, label);
+            sqlite3_str_appendf(o, ",\"persist\":%s,\"changed\":%s}", save ? "true" : "false", changed ? "true" : "false");
+            json = sqlite3_str_finish(o);
+            c->data = json ? pic_strdup(json) : NULL;
+            sqlite3_free(json);
+            rc = 0;
         }
     }
+    free(saved);
     free(provider);
     free(label);
+    free(persist);
     return rc;
 }
 
@@ -3152,10 +3459,14 @@ static const pic_rpc_command main_get_credentials = {"get_credentials", "every p
                                                      PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_get_credentials};
 static const pic_rpc_command main_set_credential = {"set_credential", "the key this process's requests to a provider use",
                                                     PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_set_credential};
+static const pic_rpc_command main_add_credential = {"add_credential", "store an API key, sealed; the same key again changes nothing",
+                                                    PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_add_credential};
+static const pic_rpc_command main_check_credentials = {"check_credentials", "run the free checks, then every key with what is left",
+                                                       PIC_RPC_JOURNAL_FREE, rpc_check_credentials};
 
 /* The RPC command registry: the commands components answer. */
 static const pic_rpc_command *const rpc_commands[] = {
-    &pic_rewind_rpc,      &pic_models_rpc,      &pic_commands_rpc,    &main_get_credentials, &main_set_credential,
+    &pic_rewind_rpc,      &pic_models_rpc,      &pic_commands_rpc,    &main_get_credentials, &main_set_credential, &main_add_credential, &main_check_credentials,
     &pic_providers_rpc,   &pic_context_rpc,     &pic_files_rpc,       &pic_help_rpc,         &pic_changelog_rpc,
     &pic_compaction_settings_rpc, &pic_get_setting_rpc, &pic_set_setting_rpc, &pic_get_settings_rpc, &pic_get_trust_rpc, &pic_set_trust_rpc,
     &pic_get_scoped_rpc,  &pic_set_scoped_rpc,  &pic_report_bug_rpc,  &pic_get_phones_rpc,   &pic_get_hooks_rpc,

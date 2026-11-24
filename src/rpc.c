@@ -891,10 +891,20 @@ static void set_model(const char *line) {
     for (size_t i = 0; i < l.n && found < 0; i++) {
         found = strcmp(l.names[i], name) == 0 ? (int)i : -1;
     }
+    char *label = jtext(line, "$.credential"), msg[400];
+    pic_model m;
     if (found < 0) {
-        char msg[400];
         (void)snprintf(msg, sizeof msg, "Model not found: %s", name);
         fail(line, "set_model", msg);
+    } else if (label && (pic_model_resolve(name, &m, msg, sizeof msg) != 0 ||
+                         !pic_cred_has(m.provider, label, m.key_env, m.key_literal))) {
+        /* credential: the key, by label, this model's requests use from the next one */
+        (void)snprintf(msg, sizeof msg, "%s has no key named \"%.40s\": get_credentials lists its keys", provider, label);
+        fail(line, "set_model", msg);
+    } else if (label && (pic_cred_override(m.provider, label) != 0 ||
+                         (jbool(line, "$.persist") == 1 &&
+                          pic_cred_use(m.provider, label, m.key_env, m.key_literal, msg, sizeof msg) != 0))) {
+        fail(line, "set_model", "cannot keep that key");
     } else {
         rpc_use_model(name);
         if (jbool(line, "$.persist") == 1) {
@@ -902,6 +912,7 @@ static void set_model(const char *line) {
         }
         ok(line, "set_model", l.objects[found]);
     }
+    free(label);
     models_free(&l);
     free(provider);
     free(id);
@@ -1055,8 +1066,13 @@ static void rpc_auth_login(const char *line) {
 
 /* logout {provider}: removes its stored sign-in or key; data.removed says whether there was one. */
 static void rpc_auth_logout(const char *line) {
-    char *provider = jtext(line, "$.provider");
-    int rc = provider && *provider ? pic_cred_logout(provider) : -2;
+    char *provider = jtext(line, "$.provider"), *label = jtext(line, "$.label"), name[160];
+    int rc;
+    /* label: one of its keys (default: its own row) */
+    (void)snprintf(name, sizeof name, label && *label && strcmp(label, "default") != 0 ? "%s:%s" : "%s",
+                   provider ? provider : "", label ? label : "");
+    rc = provider && *provider && !strchr(provider, ':') ? pic_cred_logout(name) : -2;
+    free(label);
     if (rc == -2) {
         fail(line, "logout", "logout needs a provider");
     } else if (rc < 0) {
