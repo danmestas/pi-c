@@ -134,7 +134,7 @@ static int peer_resolve(pic_store *s, const char *to, char *out, size_t cap) {
 /* The wake component: a pic run for the conversation, in a session of its own, outliving this
  * process, its output discarded. The run takes the lease and admits the waiting prompt (or finds
  * it gone, or refused). */
-static int peer_wake(const char *db, const char *ws, const char *conv) {
+int pic_peer_start(const char *db, const char *ws, const char *conv) {
     pid_t pid;
     int status = 0;
     if (!peer_exe[0]) {
@@ -145,7 +145,7 @@ static int peer_wake(const char *db, const char *ws, const char *conv) {
         return -1;
     }
     if (pid == 0) {
-        const char *argv[] = {peer_exe, "--db", db, "--workspace", ws, "run", "--session", conv, NULL};
+        const char *argv[] = {peer_exe, "--db", db, "--workspace", ws && *ws ? ws : ".", "run", "--session", conv, NULL};
         int null = open("/dev/null", O_RDWR);
         (void)setsid();
         if (fork() != 0) {
@@ -153,6 +153,9 @@ static int peer_wake(const char *db, const char *ws, const char *conv) {
         }
         if (null < 0 || dup2(null, STDIN_FILENO) < 0 || dup2(null, STDOUT_FILENO) < 0 || dup2(null, STDERR_FILENO) < 0) {
             _exit(127);
+        }
+        for (int fd = 3; fd < 1024; fd++) { /* none of the starter's pipes or locks: a lease is the run's own */
+            (void)close(fd);
         }
         execv(peer_exe, (char *const *)(void *)argv);
         _exit(127);
@@ -307,7 +310,7 @@ char *pic_peer_send(const char *workspace, const pic_tool_args *args, const pic_
         res = peer_fmt(is_error, strcmp(state, "delivered") != 0, "Message to conversation %s: %s.", conv, state);
     } else if (admitted || pic_lease_holder(&dest, conv) != 0) {
         res = peer_fmt(is_error, 0, "Sent to conversation %s: it runs there after the request running now.", conv);
-    } else if (peer_on(pic_setting("grapevine.wake")) && peer_wake(db, ws, conv) == 0) {
+    } else if (peer_on(pic_setting("grapevine.wake")) && pic_peer_start(db, ws, conv) == 0) {
         res = peer_fmt(is_error, 0, "Sent to conversation %s, which had nothing running: pic started a request there for it.", conv);
     } else {
         res = peer_fmt(is_error, 0,

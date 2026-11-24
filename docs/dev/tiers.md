@@ -67,7 +67,7 @@ Generated; do not edit between the markers.
 <!-- tiers:begin -->
 | Tier | Files |
 |---|---|
-| core | 55 |
+| core | 57 |
 | bundled | 63 |
 | client | 40 |
 | root | 1 |
@@ -236,6 +236,8 @@ Generated; do not edit between the markers.
 | `src/userdb.h` | core | - | durability | user database interface |
 | `src/verify.c` | bundled | - | taste | the workspace's verify command: reads .pic/verify.json in a trusted workspace; core runs it and records the verdict |
 | `src/verify.h` | bundled | - | taste | verify command interface |
+| `src/wake.c` | core | - | durability | loops, monitors and goals: the pic_wake record, the fire through the inbox in one transaction, the due check |
+| `src/wake.h` | core | - | durability | wake interface: the record, the fire, the due check and its RPC commands |
 | `src/webpush.c` | bundled | - | vendor | Web Push to a phone: the VAPID token and the request on noise.c's cryptography, and its outcome (pic remote) |
 | `src/webpush.h` | bundled | - | vendor | Web Push interface |
 | `src/xfer.c` | core | - | os | transfer of the store between machines |

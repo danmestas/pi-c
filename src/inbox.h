@@ -40,6 +40,9 @@ typedef struct {
  * another command, a command the inbox does not take, a full inbox, no
  * such conversation. -1: an error (s->err). */
 int pic_inbox_accept(pic_store *s, const pic_inbox_msg *m, char *key, size_t key_cap, char *state, size_t state_cap);
+/* Rings SESSION's bell: a sender that committed a row inside a transaction of its own (a wake's
+ * fire) rings once that transaction has committed. */
+void pic_inbox_ring(pic_store *s, const char *session);
 /* KEY's state, and its response line (malloc'd, NULL while pending or
  * pruned) when RESPONSE is not NULL. 0; 1 when no row has the key; -1. */
 int pic_inbox_status(pic_store *s, const char *key, char *state, size_t cap, char **response);
@@ -67,7 +70,8 @@ long long pic_inbox_hops(pic_store *s, long long submission);
  * oldest pending prompt becomes a request, keyed inbox:KEY, after the UserPromptSubmit hooks see
  * it with its sender as origin. Refused instead (on its row, with the reason) when a hook blocks it
  * or MAX_WAKES (0: PIC_INBOX_MAX_WAKES) requests were started this way since a person's last
- * prompt; expired when its time has passed. 1: admitted, its request in s->running; 0: none to
+ * prompt (a wake's fires, sender wake:ID, are bounded by their own limits and pass); expired when
+ * its time has passed. 1: admitted, its request in s->running; 0: none to
  * admit; -1: an error (s->err). */
 int pic_inbox_wake(pic_store *s, const char *session, long max_wakes);
 
