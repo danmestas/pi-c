@@ -33,6 +33,25 @@ them at a time (below). pic commits to it before and after every step:
 - **A compaction** and its summary request commit together; one with no request (lapseMode trim)
   commits its generation, entry and cleared request in one transaction.
 
+## The workspace folder
+
+`WORKSPACE/.pic/` is made 0700. The journal, `-wal`, `-shm`, the lock, holder, migrate and lease
+files are 0600: `pic_open` creates `journal.sqlite` 0600 before SQLite opens it (SQLite gives `-wal`
+and `-shm` the mode of the file they belong to) and tightens any of the three that an earlier pic
+left wider, in `pic_open` and `pic_open_narrow`; the others come from the platform's `lock`.
+`journal_private` in store.c does both, and does nothing without a filesystem.
+
+`default_db` in main.c, which runs before every open of the default journal, asks folder.c to
+write `.pic/.gitignore` (`*`, as Pi does for its install root) when it is missing, and never
+touches the project's own ignore files. A checkout of fossil or zit lists only what its
+project-level ignore rules leave out and skips dot-paths unless `dotfiles` is on, so when the
+workspace is one with `dotfiles` on (a versioned `.fossil-settings/dotfiles` or
+`.zit-settings/dotfiles`, else what `zit settings --value dotfiles` or `fossil settings dotfiles`
+says in the checkout) and no `.zitignore`, `.fslignore` or `ignore-glob` covers `.pic`, the same
+code warns once, when it writes the file, and `pic doctor` warns each time.
+
+Tier: bundled (folder.c). Clock: vendor. Record: none; the `.gitignore` is the record. Default: on.
+
 ## Asking a component
 
 Core records and enforces; a component decides ([the keel note](../design/keel.md)). Before each

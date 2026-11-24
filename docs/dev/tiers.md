@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 53 |
-| bundled | 60 |
+| bundled | 62 |
 | client | 38 |
 | root | 1 |
 | data | 6 |
@@ -101,6 +101,8 @@ Generated; do not edit between the markers.
 | `src/export_html.c` | bundled | - | taste | HTML view of a conversation; a converter over a read view |
 | `src/export_pi.c` | bundled | - | pi | Pi session lines; hooks and ctx read them, so it may become core |
 | `src/filelog.c` | core | - | durability | file history: pre- and post-images of write and edit, journaled restores finished after a crash |
+| `src/folder.c` | bundled | - | vendor | the workspace's .pic folder: its own .gitignore, and the warning when a fossil or zit checkout would list it |
+| `src/folder.h` | bundled | - | vendor | workspace folder interface |
 | `src/gemini.c` | bundled | provider | vendor | Gemini request shape and stream decoding |
 | `src/gemini.h` | bundled | provider | vendor | Gemini adapter interface |
 | `src/help.c` | bundled | rpc-command | taste | pic help over the compiled-in manual; get_help and get_changelog |
