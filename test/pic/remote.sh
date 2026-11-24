@@ -1549,7 +1549,7 @@ expect "type":"sync"
 EOF2
     done_ok $PR "v2 watch"
     say 'expect Phone V2 watching'
-    tx 'Phone V2 watching' # the footer's cells that changed: "remote on · Phone V2 watching"
+    tx 'Phone V2 watching' # the footer's cells that changed: "Phone V2 watching"
     printf 'PASS: the footer names the phone that has this conversation open\n'
     # The phone starts a request that waits; a line typed in the interface meanwhile steers it.
     rm -f "$WS/started" "$WS/release"

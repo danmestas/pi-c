@@ -17,8 +17,7 @@ and shows two lines and a line of keys:
 
 The link opens this conversation on a paired phone, or on any device a phone has added. It is
 already on the clipboard, so paste it wherever you want it; Esc, Enter or any other key goes back
-to the conversation, and remote control keeps running. While it is connected the footer says
-`remote on`.
+to the conversation, and remote control keeps running. While it is connected the footer shows a green `/rc` at its right end.
 
 - `c` copies the link again, `s` turns remote control off or on.
 - `q` shows the link's QR code for a phone's camera (`/rc qr` opens it directly). A window too
@@ -192,7 +191,7 @@ their ids, names, when they were paired and last seen, and says whether `pic rem
 A paired phone reaches pic only while `pic remote` runs. `/rc` turns it on: with a phone paired, it
 starts `pic remote` in the background, where it keeps running after you leave pic, and pairing the
 first phone does the same. `/rc` shows whether it is connected or reconnecting, `s` turns it off or
-on again, and the footer says `remote on` while it is connected, checked every 10 seconds. It needs
+on again, and the footer shows `/rc` at its right end, green while it is connected and dim while `pic remote` is down or offline (checked every 10 seconds; a click on it opens `/rc` when the mouse is on, and it is left out of a window under 40 columns). It needs
 the credential store unlocked, so `/rc` asks for the passphrase if the store has one and is locked;
 the key is passed to `pic remote` privately, never on its command line. Its messages go to
 `~/.pic/remote.log`. If it crashes while pic is open, pic starts it again.
@@ -284,7 +283,7 @@ same way.
 - Copy a reply.
 
 While a phone has a conversation open on its screen, pic's footer for that conversation says so:
-`remote on · NAME watching`.
+`NAME watching`.
 
 A paired phone can do what you can at the terminal. It can see every conversation of every
 workspace, and a prompt from it runs the model's tools as you, without any approval step a prompt

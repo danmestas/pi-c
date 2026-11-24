@@ -358,6 +358,7 @@ typedef struct {
         int late, waiting;
     } wk[8];
     /* A newer pic installed over this one (up_tick): its file as it was at start, and the stamp last seen. */
+    int rc_x;             /* the footer's "/rc" starts at this column; -1: not drawn (a click there opens /rc) */
     char up_exe[PATH_MAX], up_stamp[128], up_seen[128];
     long up_next, up_since;
     int up_ready;         /* the notice is up, for good */
@@ -1315,12 +1316,14 @@ static void draw(app *a) {
      * (Claude Code's "/rc active"; left out when narrow); then tokens, context, model */
     {
         char watching[96];
-        const char *mark = !a->rc_on ? NULL : strcmp(a->rc_state, "connected") == 0 ? "remote on" : "remote connecting";
-        if (mark && a->rc_watch && strcmp(a->rc_state, "connected") == 0) { /* a phone has this conversation open */
+        const char *mark = NULL;
+        int rc_up = a->rc_on && strcmp(a->rc_state, "connected") == 0;
+        int rc_show = (a->rc_on || a->rc_devices > 0) && a->cols >= 40; /* Claude Code's "/rc": green connected, dim otherwise */
+        if (rc_up && a->rc_watch) { /* a phone has this conversation open */
             if (a->rc_watch == 1) {
-                (void)snprintf(watching, sizeof watching, "remote on \xc2\xb7 %.40s watching", a->rc_watch_name);
+                (void)snprintf(watching, sizeof watching, "%.40s watching", a->rc_watch_name);
             } else {
-                (void)snprintf(watching, sizeof watching, "remote on \xc2\xb7 %d phones watching", a->rc_watch);
+                (void)snprintf(watching, sizeof watching, "%d phones watching", a->rc_watch);
             }
             mark = watching;
         }
@@ -1331,17 +1334,40 @@ static void draw(app *a) {
             mark = both;
         }
         int room = mark && a->cols >= 60 ? (int)strlen(mark) + 3 : 0;
+        int rcw = rc_show ? 4 : 0;
         tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conv_title[0] ? a->conv_title : a->conversation[0] ? a->conversation : "new conversation",
-                         a->cols - room > 0 ? (size_t)(a->cols - room) : 1, line, sizeof line);
+                         a->cols - room - rcw > 0 ? (size_t)(a->cols - room - rcw) : 1, line, sizeof line);
         if (room) {
             size_t n = strlen(line);
             (void)snprintf(line + n, sizeof line - n, " \xc2\xb7 %s", mark);
+        }
+        a->rc_x = -1;
+        if (rc_show) { /* "/rc" at the right edge of this row */
+            app_text t = {NULL, 0, 0};
+            size_t fit = tui_fit(line, strlen(line), (size_t)a->cols - 4), w = tui_width(line, fit);
+            (void)text_add(&t, DIM, strlen(DIM));
+            (void)text_add(&t, line, fit);
+            for (size_t i = w; i + 3 < (size_t)a->cols; i++) {
+                (void)text_add(&t, " ", 1);
+            }
+            (void)text_add(&t, RESET, strlen(RESET));
+            (void)text_add(&t, rc_up ? GREEN : DIM, strlen(rc_up ? GREEN : DIM));
+            (void)text_add(&t, "/rc", 3);
+            (void)text_add(&t, RESET, strlen(RESET));
+            a->rc_x = a->cols - 3;
+            if (a->up_ready) {
+                add_fit(&tail, GREEN, a->up_want ? "\xe2\x9c\x94 Update installed \xc2\xb7 restarting after this reply" : "\xe2\x9c\x94 Update installed \xc2\xb7 /restart to update", a->cols);
+            }
+            (void)tui_lines_add(&tail, t.buf, t.len);
+            free(t.buf);
+            goto footer_done;
         }
     }
     if (a->up_ready) { /* Claude Code's "Update installed", above where this is */
         add_fit(&tail, GREEN, a->up_want ? "\xe2\x9c\x94 Update installed \xc2\xb7 restarting after this reply" : "\xe2\x9c\x94 Update installed \xc2\xb7 /restart to update", a->cols);
     }
     add_fit(&tail, DIM, line, a->cols);
+footer_done:
     ensure_level(a);
     {
         tui_footer f = {a->in, a->out, a->cache_read, a->cache_write, a->context, a->window, a->model,
@@ -9851,7 +9877,10 @@ static void app_on_mouse(app *a, const tui_key *k) {
         } else if (k->mouse == TUI_MOUSE_RELEASE) {
             int click = !sel && a->press_x == k->mx && a->press_y == k->my;
             a->press_x = -1;
-            if (click) {
+            if (click && a->rc_x >= 0 && k->mx >= a->rc_x && k->my == a->rows - 2 && tui_render_is_fullscreen(a->r)) {
+                char cmd[] = "/rc"; /* the footer's "/rc" */
+                submit(a, cmd);
+            } else if (click) {
                 link_click(a, k->mx, k->my);
             }
         }
