@@ -8601,7 +8601,17 @@ static void stg_key(app *a, const tui_key *k) {
     tui_panel_act act;
     a->esc_at = 0;
     a->ctrl_c_armed = 0;
-    if (k->kind == TUI_KEY_MOUSE) {
+    if (k->kind == TUI_KEY_MOUSE) { /* the wheel moves the selection and a click selects, on the panel only */
+        int line, col, hit = tui_render_hit(a->r, k->mx, k->my, &line, &col);
+        if (hit == TUI_HIT_VIEW) {
+            return; /* a click outside does nothing; the selection behind stays */
+        }
+        if (k->mouse == TUI_MOUSE_WHEEL) {
+            tui_key step = {.kind = k->button < 0 ? TUI_KEY_UP : TUI_KEY_DOWN};
+            (void)tui_panel_key(&a->sp.p, &a->sp.l, &step, &act);
+        } else if (k->mouse == TUI_MOUSE_PRESS && k->button == 0 && line >= 0) {
+            (void)tui_panel_click(&a->sp.p, &a->sp.l, (size_t)line);
+        }
         return;
     }
     if (a->km && tui_keymap_has(a->km, "app.settings.open", k)) {

@@ -26,6 +26,9 @@ you changed is in normal text.
 Space changes a value only while the filter is empty. Esc and Ctrl+C close the panel and never stop
 a reply; the next Esc does what it always does.
 
+Where fullscreen has [the mouse](tui.md#the-mouse), the wheel over the panel moves the selection and a click
+selects a setting. A click outside the panel does nothing, and a text selection behind it stays.
+
 Numbers and text are typed into a field under the description. A number field takes digits only and
 saves only inside its range; text is checked by pic before it is kept (a model as provider/id, a
 tool list, an address), and a value pic refuses stays in the field with the reason in red. Default

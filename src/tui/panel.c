@@ -833,6 +833,8 @@ int tui_panel_lines(tui_panel *p, const tui_settings *l, int form, size_t width,
                     int *ccol) {
     *crow = -1;
     *ccol = 0;
+    p->form = form == TUI_PANEL_BOX && width >= 24 ? TUI_PANEL_BOX : form == TUI_PANEL_DOCK && width >= 12 ? TUI_PANEL_DOCK
+                                                                                                          : TUI_PANEL_LINE;
     if (form == TUI_PANEL_BOX && width >= 24) {
         return pnl_box(p, l, width, list ? list : 1, out, crow, ccol);
     }
@@ -840,6 +842,37 @@ int tui_panel_lines(tui_panel *p, const tui_settings *l, int form, size_t width,
         return pnl_dock(p, l, width, list ? list : 1, out, crow, ccol);
     }
     return pnl_one(p, l, width ? width : 1, out, crow, ccol);
+}
+
+/* The box and the dock have the list from their third line: the title (or top border) and the filter
+ * above it. */
+#define PNL_LIST_LINE 2
+
+int tui_panel_click(tui_panel *p, const tui_settings *l, size_t line) {
+    pnl_item *it;
+    size_t n, first, k, at;
+    long sel;
+    int up, down, done = 0;
+    if (p->form == TUI_PANEL_LINE || line < PNL_LIST_LINE || line >= PNL_LIST_LINE + p->page) {
+        return 0;
+    }
+    if (!(it = calloc(2 * l->n + 1, sizeof *it))) {
+        return 0;
+    }
+    n = pnl_items(p, l, it);
+    sel = pnl_sel(p, l, it, n);
+    pnl_window(p, n, sel, p->page, &first, &k, &up, &down); /* as last drawn */
+    at = line - PNL_LIST_LINE;
+    if (!(up && at == 0) && at >= (size_t)up && at - (size_t)up < k) {
+        size_t i = first + at - (size_t)up;
+        if (i < n && !it[i].heading) {
+            pnl_set_sel(p, l, it, (long)i);
+            p->field = 0;
+            done = 1;
+        }
+    }
+    free(it);
+    return done;
 }
 
 /* ---- keys --------------------------------------------------------------------------- */

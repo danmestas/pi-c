@@ -698,6 +698,27 @@ int tui_render_box(tui_render *r, const char *const *lines, size_t n, size_t wid
     return 0;
 }
 
+int tui_render_hit(const tui_render *r, int x, int y, int *line, int *col)
+{
+    size_t top, left, skip;
+    *line = *col = -1;
+    if (!r->full || x < 0 || y < 0)
+        return TUI_HIT_VIEW;
+    (void)dock_rows(r, &skip);
+    if ((size_t)y >= r->vh) {
+        *line = (int)(skip + (size_t)y - r->vh);
+        *col = x;
+        return TUI_HIT_DOCK;
+    }
+    box_place(r, r->vh, &top, &left);
+    if (r->box.n && (size_t)y >= top && (size_t)y < top + r->box.n && (size_t)x >= left && (size_t)x < left + r->box_w) {
+        *line = (int)((size_t)y - top);
+        *col = (int)((size_t)x - left);
+        return TUI_HIT_BOX;
+    }
+    return TUI_HIT_VIEW;
+}
+
 /* Draws the frame: each row that changed, at its place. */
 static int paint(tui_render *r)
 {

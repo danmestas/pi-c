@@ -2976,6 +2976,16 @@ static void test_render_box(void)
     fs_lacks("rows beside the box unchanged", got, "\x1b[1;1H");
     fs_lacks("the dock unchanged", got, "\x1b[7;1H");
     fs_has("the cursor in the box", got, "\x1b[3;9H" SHOW);
+    {
+        int line, col;
+        check_int("a click in the box", tui_render_hit(r, 6, 2, &line, &col), TUI_HIT_BOX);
+        check_int("its line", line, 1);
+        check_int("its column", col, 1);
+        check_int("beside the box", tui_render_hit(r, 4, 2, &line, &col), TUI_HIT_VIEW);
+        check_int("above the box", tui_render_hit(r, 6, 0, &line, &col), TUI_HIT_VIEW);
+        check_int("on the dock", tui_render_hit(r, 0, 7, &line, &col), TUI_HIT_DOCK);
+        check_int("the dock's line", line, 1);
+    }
     fs_lacks("no full clear", got, "\x1b[2J");
     (void)tui_render_draw_split(r, dock, 2, 0, 0, 2, 8);
     got = fs_read();
@@ -4501,9 +4511,29 @@ static void test_panel(void)
     free(all);
     tui_lines_clear(&out);
 
+    /* a click selects the setting on its line; a heading, a border or a "more" line selects nothing */
+    memset(&p, 0, sizeof p);
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_BOX, 72, 11, &out, &crow, &ccol);
+    tui_lines_clear(&out);
+    check_int("panel click on the border", tui_panel_click(&p, &l, 0), 0);
+    check_int("panel click on the filter", tui_panel_click(&p, &l, 1), 0);
+    check_int("panel click on a heading", tui_panel_click(&p, &l, 2), 0);
+    check_int("panel click on a row", tui_panel_click(&p, &l, 4), 1);
+    check_str("panel click selects", p.sel, "defaultThinkingLevel");
+    check_int("panel click below the list", tui_panel_click(&p, &l, 2 + 11), 0);
+    tui_panel_select(&p, &l, "remote.notify");
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_BOX, 72, 11, &out, &crow, &ccol);
+    tui_lines_clear(&out);
+    check_int("panel click on \"more\"", tui_panel_click(&p, &l, 2), 0);
+    check_int("panel click after scrolling", tui_panel_click(&p, &l, 3), 1);
+    check_int("panel click moved off the row", strcmp(p.sel, "remote.notify") != 0, 1);
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_LINE, 39, 0, &out, &crow, &ccol);
+    tui_lines_clear(&out);
+    check_int("panel click on the one line", tui_panel_click(&p, &l, 0), 0);
+
     tui_settings_free(&l);
     free(json);
-    pass("settings panel: rows, box, dock and line at every size, filter, choices, fields");
+    pass("settings panel: rows, box, dock and line at every size, filter, choices, fields, clicks");
 }
 
 int main(void)

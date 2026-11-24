@@ -128,6 +128,10 @@ size_t tui_render_search_hits(const tui_render *r, long *index);
  * shows. A row of the viewport whose visible cells are unchanged is not
  * written. n 0 takes the box away. Regular mode draws no box. 0 or -1. */
 int tui_render_box(tui_render *r, const char *const *lines, size_t n, size_t width, int crow, int ccol);
+/* What column x, row y (0-based) of the last frame shows: TUI_HIT_BOX, with *line and *col inside the
+ * box; TUI_HIT_DOCK, with *line the dock's line (counting those cut off above); else TUI_HIT_VIEW. */
+enum { TUI_HIT_VIEW, TUI_HIT_BOX, TUI_HIT_DOCK };
+int tui_render_hit(const tui_render *r, int x, int y, int *line, int *col);
 
 /* Milliseconds until a redraw is due by itself (the auto scrollbar hiding
  * again), or -1. */

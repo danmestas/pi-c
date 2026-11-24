@@ -47,7 +47,8 @@ typedef struct {
     char note[300];    /* a line under the description: an error, or a change made elsewhere */
     int note_err;
     size_t top;        /* the first list row shown */
-    size_t page;       /* list rows last drawn (PageUp, PageDown) */
+    size_t page;       /* list rows last drawn (PageUp, PageDown, a click) */
+    int form;          /* TUI_PANEL_* last drawn */
 } tui_panel;
 
 /* Where the lines go: a bordered box, the rows above the footer, or a line and its keys. */
@@ -85,6 +86,10 @@ typedef struct {
  * field's. A field stays open after TUI_PANEL_SET: the caller closes it (field = 0) once the value is
  * saved, or leaves it open with a note. 0, with ACT filled. */
 int tui_panel_key(tui_panel *p, const tui_settings *l, const tui_key *k, tui_panel_act *act);
+
+/* A click on line LINE of the lines tui_panel_lines last gave: selects the setting drawn there (and leaves a
+ * field). 1 when it did. */
+int tui_panel_click(tui_panel *p, const tui_settings *l, size_t line);
 
 /* Selects row ID (no-op when the list has no such row) and closes any field. */
 void tui_panel_select(tui_panel *p, const tui_settings *l, const char *id);

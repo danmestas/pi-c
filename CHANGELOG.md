@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-24
 
+- With the mouse on in fullscreen, the wheel moves the settings panel's selection and a click selects a setting; a click outside the panel does nothing and keeps the text you had selected behind it.
 - In fullscreen the settings panel floats as a box over the conversation, which keeps streaming around it; a small window or regular mode keeps it above the footer. Fullscreen rows are now written over and then cleared, so a terminal without synchronized output no longer flashes a blank row as the screen changes.
 - `/settings` (or `/config`) opens a new settings panel that works at any time, even while a reply streams or a tool runs, without stopping it; what was behind it (half a message, an open picker) is there again when it closes. Settings are grouped with a description, their choices, the default and when a change applies; type to filter, Left and Right to change, Ctrl+R for the default. Numbers and text are typed into a field that will not save a value pic does not take, and a change made with `pic settings` or from a phone shows within a second.
 
