@@ -8,6 +8,3 @@ pic_export_pi_head export_pi.c: hooks.c hands hooks the Pi session line; export_
 pic_pi_entries export_pi.c: rpc.c answers get_messages in Pi's form; moves to the command registry
 pic_project_instructions context.c: loop.c reads instruction files; needs the prompt-assembly seam
 pic_system_prompt context.c: loop.c builds the system prompt; needs the prompt-assembly seam
-pic_toolset_run search.c: loop.c and toolpar.c run grep, find and ls directly; needs a tool registry
-pic_toolset_schemas search.c: loop.c sends the search tools' schemas; needs a tool registry
-pic_toolset_sequential search.c: loop.c asks whether a search tool runs alone; needs a tool registry

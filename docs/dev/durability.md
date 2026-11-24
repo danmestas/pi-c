@@ -24,7 +24,12 @@ them at a time (below). pic commits to it before and after every step:
 - **A rewind's file restore** commits with every file it will touch, each with what it is now and
   what it goes back to, before it writes any; then its outcomes, and the conversation's fork when it
   asked for one, in one transaction.
-- **A hook run** is committed before it starts and with its outcome.
+- **A hook run** is committed before it starts and with its outcome. Where a required PostToolUse
+  hook matches a call, the call's result and its `tool_result` entry are replaced by the withheld
+  notice, and its whole output (`pic_output`) is removed, in a transaction of its own before the
+  first hook run starts; the result (or a hook's replacement) is written back only after every
+  required hook has finished cleanly. A user's `pic bash` output is hooked before it is journaled
+  at all.
 - **A verdict** (`pic_verdict`, [the design](../design/verdict.md)) is committed as started before
   the verify command runs and with its outcome after, each in its own transaction, while the
   request is still admitted; the request is answered in a transaction after that.
@@ -32,6 +37,32 @@ them at a time (below). pic commits to it before and after every step:
   effect, in a transaction of its own; the component is asked outside any transaction.
 - **A compaction** and its summary request commit together; one with no request (lapseMode trim)
   commits its generation, entry and cleared request in one transaction.
+
+## The workspace folder
+
+`WORKSPACE/.pic/` is made 0700. The journal, `-wal`, `-shm`, the lock, holder, migrate and lease
+files are 0600: `pic_open` creates `journal.sqlite` 0600 before SQLite opens it (SQLite gives `-wal`
+and `-shm` the mode of the file they belong to) and tightens any of the three that an earlier pic
+left wider, in `pic_open` and `pic_open_narrow`; the others come from the platform's `lock`.
+`journal_private` in store.c does both, and does nothing without a filesystem.
+
+`default_db` in main.c, which runs before every open of the default journal, asks folder.c for two
+things. `pic_folder_seal` writes `.pic/.gitignore` (`*`, as Pi does for its install root) when it is
+missing. `pic_folder_vcs` finds the checkout root above the workspace (`.zit-checkout`, `.fslckout`
+or `_FOSSIL_`) and, when `.zitignore`, `.fslignore` or the versioned `ignore-glob` do not already
+cover the folder, adds the folder's path from the root: `PATH/` to the root `.zitignore`, `PATH/*`
+to `.fossil-settings/ignore-glob`. Each tool reads only its own project-level ignore file, never
+`.gitignore`. The addition is append-only (`fld_add`): a new line, or after the last entry of a list
+kept on one comma-separated line; no other byte moves. It says so once on stderr. It does not write
+when a fossil repository holds its own `ignore-glob` setting (`fossil settings ignore-glob`) and no
+versioned file exists, because a new versioned file replaces that setting; nor when the file cannot
+be written. Those cases give the plain warning with the exact line, on the run that wrote
+`.pic/.gitignore`. These entries only keep the journal out of commits: `src/ignore.c` is unchanged
+and pic's tools still read every ignore file. `pic_folder_report` is what `pic doctor` prints: one line
+per version control present (a `.git` above the workspace counts for git) and the fix when
+uncovered. All of it is a no-op on a platform with no filesystem.
+
+Tier: bundled (folder.c). Clock: vendor. Record: none; the `.gitignore` is the record. Default: on.
 
 ## Asking a component
 
@@ -107,6 +138,7 @@ anything else, in every conversation whose lease is free; one a live pic holds i
 | a replay-safe effect started (read, write, edit) | run again: write's bytes come from its input, and edit journals the new content as its plan before it starts, so a replay writes the same bytes |
 | a replay-unsafe effect started (bash) | marked unknown, with the result "outcome unknown (interrupted before its result was recorded); not re-run" for the model |
 | a hook run started | interrupted; never run again, its output not used; a tool call whose PreToolUse hook was cut off does not run |
+| a result withheld for a required PostToolUse hook, not given back | stays withheld: the model sees the notice; a firing that had not started runs on the notice |
 | a verdict started | unknown; the verify command is never run again, and the request goes on to be answered |
 | a verdict done, its request not answered | nothing to redo: the Stop hooks' journaled decision and the verdict stand, and the request is answered |
 | a PreRequest answer to compact, no compaction for that turn | the compaction runs, from the answer; the component is not asked again |
@@ -143,6 +175,9 @@ tree; at `restore-checked` it changes a file with `PIC_RUN_AT=point:COMMAND` (de
 COMMAND there) to show a file changed after the check is left alone. `test/pic/crash.sh` crashes at each point, reopens, finishes the run, and checks that the journal
 and the outside world agree: a ledger file outside the workspace counts how often a replay-unsafe
 command really ran. The release build has no fault points; its run of the suite takes `--no-faults`.
+`test/pic/guard.sh` crashes before, during and after a required PostToolUse hook (`after-result`,
+`after-withhold`, `after-hook-run`, `after-hook-row`) and checks that no request the fake provider
+logged, the journal, nor the hook's `transcript_path` rows hold the output.
 `test/pic/shared.sh` does the same with a second pic alive: it crashes one pic at each point while
 another holds a running call, kills one of two working pics, races four for one request and two
 into one conversation, and checks each time that the live pic's work is untouched and every command

@@ -23,6 +23,7 @@
 #include "platform.h"
 #include "policy.h"
 #include "toolpar.h"
+#include "toolreg.h"
 #include "userdb.h"
 
 static int sql_fail(pic_store *s) {
@@ -1864,6 +1865,45 @@ static int stop_submission(pic_store *s, sqlite3_int64 submission, const char *r
                : 0;
 }
 
+/* Inside a transaction: replay_safe for each call of reply ENTRY whose tool's
+ * registration allows a replay (toolreg.h); the rest stay 0. */
+static int mark_replay_safe(pic_store *s, sqlite3_int64 entry) {
+    sqlite3_stmt *q = NULL;
+    sqlite3_int64 *safe = NULL;
+    size_t n = 0, cap = 0;
+    int step, rc = 0;
+    if (sqlite3_prepare_v2(s->db, "SELECT id, tool FROM pic_effect WHERE entry_seq = ?", -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, entry);
+    while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+        if (!pic_tool_replay_safe((const char *)sqlite3_column_text(q, 1))) {
+            continue;
+        }
+        if (n == cap) {
+            sqlite3_int64 *grown = realloc(safe, (cap = cap ? cap * 2 : 8) * sizeof *safe);
+            if (!grown) {
+                step = SQLITE_NOMEM;
+                break;
+            }
+            safe = grown;
+        }
+        safe[n++] = sqlite3_column_int64(q, 0);
+    }
+    if (step == SQLITE_NOMEM) {
+        (void)snprintf(s->err, sizeof s->err, "out of memory");
+        rc = -1;
+    } else if (step != SQLITE_DONE) {
+        rc = sql_fail(s);
+    }
+    sqlite3_finalize(q);
+    for (size_t i = 0; rc == 0 && i < n; i++) {
+        rc = run_stmt(s, "UPDATE pic_effect SET replay_safe = 1 WHERE id = ?", "i", safe[i]);
+    }
+    free(safe);
+    return rc;
+}
+
 /* Records the provider's reply: the assistant entry, its tool calls, and the
  * generation, in one transaction. A reply without tool calls is the answer,
  * except pause_turn (the model continues) and refusal (the submission fails). */
@@ -1907,15 +1947,16 @@ static int record_reply(pic_store *s, sqlite3_int64 submission, sqlite3_int64 ge
     if (!refusal && calls > 0) {
         /* Tool calls in content order, from the neutral form, the same for
          * every provider. Arguments that are not an object still make an
-         * effect; the tool reports the bad input. */
+         * effect; the tool reports the bad input. Each records whether its
+         * tool's registration lets it run again after a crash. */
         if (run_stmt(s,
                      "INSERT INTO pic_effect(entry_seq,ordinal,call_id,tool,input,replay_safe,state)"
                      " SELECT ?1, row_number() OVER (ORDER BY key) - 1,"
                      " coalesce(json_extract(value,'$.id'),''), coalesce(json_extract(value,'$.name'),''),"
-                     " coalesce(json(json_extract(value,'$.arguments')),'null'),"
-                     " coalesce(json_extract(value,'$.name') IN ('read','write','edit','grep','find','ls','send_message'), 0), 'intent'"
+                     " coalesce(json(json_extract(value,'$.arguments')),'null'), 0, 'intent'"
                      " FROM json_each(?2) WHERE json_extract(value,'$.type')='toolCall'",
-                     "it", entry, r->neutral) != 0) {
+                     "it", entry, r->neutral) != 0 ||
+            mark_replay_safe(s, entry) != 0) {
             return -1;
         }
     }
