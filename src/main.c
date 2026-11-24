@@ -22,6 +22,7 @@
 #include "compact.h"
 #include "cred.h"
 #include "endpoints.h"
+#include "mcp.h"
 #include "keyhealth.h"
 #include "keyprobe.h"
 #include "help.h"
@@ -613,6 +614,7 @@ static void print_usage(FILE *out) {
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
           "  pic models [--all] | models --default NAME | scoped-models --set PATTERN...\n"
           "  pic endpoints | endpoints add NAME URL [--key] | endpoints refresh | endpoints remove NAME\n"
+          "  pic mcp add NAME URL | mcp add NAME -- COMMAND | mcp list | mcp get NAME | mcp remove NAME\n"
           "  pic auth login PROVIDER [--api-key] [--no-browser] | auth logout PROVIDER | auth status [--check]\n"
           "  pic auth rekey SOURCE      move the store's key: keychain, file or passphrase\n"
           "  pic login PROVIDER | logout PROVIDER | keys | auth reset [--yes]\n"
@@ -3852,6 +3854,7 @@ int main(int argc, char **argv) {
     if (bench_options() != 0) {
         return 2;
     }
+    (void)pic_mcp_register(); /* the MCP servers' tools, from their saved lists (mcp.c) */
     { /* Pi's tool selection: --tools, --exclude-tools, --no-tools, --no-builtin-tools, the defaultTools setting */
         char *saved = setting("defaultTools"), err[256];
         int bad = pic_toolset_configure(tools_opt, exclude_opt, no_tools_opt, no_builtin_opt, saved, err, sizeof err);
@@ -3902,6 +3905,9 @@ int main(int argc, char **argv) {
     pic_procs_init(!json_events);
     if (i < argc && strcmp(argv[i], "models") == 0) {
         return models_command(argc - i - 1, argv + i + 1);
+    }
+    if (i < argc && strcmp(argv[i], "mcp") == 0) { /* picu_mcp_server in ~/.pic/pic.sqlite */
+        return pic_mcp_command(argc - i - 1, argv + i + 1);
     }
     if (i < argc && strcmp(argv[i], "endpoints") == 0) { /* picu_endpoint in ~/.pic/pic.sqlite */
         return endpoints_command(argc - i - 1, argv + i + 1);
