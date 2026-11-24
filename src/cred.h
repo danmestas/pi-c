@@ -70,6 +70,8 @@ void pic_cred_describe(const char *provider, const char *env, const char *litera
  * activeKey:PROVIDER, else the provider's own row, else its oldest named row,
  * else the models file's literal, else the variable. */
 #define PIC_CRED_NAME_CAP 160
+/* A rule's pattern (a model id, "provider/id", with any number of '*') is at most this less one. */
+#define PIC_CRED_RULE_CAP 160
 #define PIC_CRED_LABEL_CAP 40
 /* A provider name is at most PIC_CRED_PROVIDER_CAP - 1 bytes and has no ':'
  * (pic_model's provider field is this size). */
@@ -88,6 +90,7 @@ int pic_cred_same(const char *provider, const char *label, const char *key, char
 typedef struct {
     char name[PIC_CRED_NAME_CAP];
     char label[PIC_CRED_LABEL_CAP];
+    char rule[PIC_CRED_RULE_CAP]; /* the rule that chose it (pic_cred_model's), "" when none did */
 } pic_cred_used;
 /* pic_cred_get, saying which credential it gave (USED may be NULL). */
 int pic_cred_get_as(const char *provider, const char *env, const char *literal, char *buf, size_t cap, pic_cred_used *used,
@@ -96,6 +99,30 @@ int pic_cred_get_as(const char *provider, const char *env, const char *literal, 
  * set_credential); a NULL label clears PROVIDER's, a NULL provider all.
  * -1 when it cannot be kept (every slot taken, or a name too long), else 0. */
 int pic_cred_override(const char *provider, const char *label);
+/* ---- rules: a model family to a key ----------------------------------------
+ * A rule (the setting keyFor:PATTERN, its value a label) says which of a provider's keys the models
+ * matching PATTERN use: a model id with '*' standing for any run of characters (vendor/big-*).
+ * It names a key of that provider only; a rule never sends a model elsewhere. Which key a
+ * request uses: the label for this process (pic_cred_override: --key, a conversation's own, RPC's
+ * set_credential), else the rule for the model given to pic_cred_model (an exact pattern, then the
+ * longest that matches), else activeKey:PROVIDER and the rest of the order above. */
+typedef struct {
+    char pattern[PIC_CRED_RULE_CAP];
+    char label[PIC_CRED_LABEL_CAP];
+} pic_cred_rule;
+/* The model this process's next requests are for ("provider/id"; NULL: none), so its provider's key
+ * follows the rules. */
+void pic_cred_model(const char *model);
+/* Every rule, by pattern, into *out (malloc'd; free it): how many, or -1. */
+int pic_cred_rules(pic_cred_rule **out);
+/* The rule of RULES[0..N) for MODEL: an exact pattern, else the longest that matches; NULL. */
+const pic_cred_rule *pic_cred_rule_for(const pic_cred_rule *rules, int n, const char *model);
+/* Sets PATTERN's rule to LABEL (NULL removes it) for PROVIDER, whose key LABEL must be (ENV and
+ * LITERAL as a request has them). PATTERN must be PROVIDER/..., and a pattern of the same length that
+ * could match the same models is refused, naming it. 1 changed, 0 already so, -1 with err. */
+int pic_cred_rule_set(const char *provider, const char *pattern, const char *label, const char *env, const char *literal,
+                      char *err, size_t errcap);
+
 /* Whether PROVIDER has the key LABEL (default, a stored name, env when ENV is
  * set, file when LITERAL is given): 1 or 0. */
 int pic_cred_has(const char *provider, const char *label, const char *env, const char *literal);
