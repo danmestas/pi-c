@@ -41,6 +41,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--unset` | KEY | `settings` | remove a setting |
 | `--api-key` | | `auth login` | store an API key instead of signing in |
 | `--passphrase-fd` | N | any command | read the credential store's passphrase from descriptor N, a line per ask, instead of the terminal |
+| `--for` | PATTERN | `auth use` | make the choice a rule for the models PATTERN matches (`provider/id`, `*` any part) |
 | `--as` | LABEL | `auth login`, `login`, `auth import` | store the key as one of the provider's extra keys, named LABEL |
 | `--force` | | `auth import` | seal a variable that is not the provider's own (nor a variant such as `ANTHROPIC_API_KEY_2`) |
 | `--yes` | | `auth reset` | forget the credential store without asking (needed with no terminal) |
@@ -70,7 +71,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--claude` | PATH | `import` | a Claude Code transcript as a new conversation |
 | `--until` | UUID | `import --claude` | stop before this record |
 | `--count` | | `import --claude` | also count pic's first request on it by the provider's counter |
-| `--clear` | | `scoped-models` | cycle every model again |
+| `--clear` | | `scoped-models`, `auth use --for` | cycle every model again; remove the rule |
 | `--set` | PATTERN... | `scoped-models` | the models Ctrl+P cycles |
 | `--list` | | `bug`, `rewind` | the bug reports kept; a conversation's messages to rewind to |
 | `--by-trial` | | `usage` | requests, tokens and cost by trial label, and verdicts passed and failed once there are any |
@@ -213,8 +214,9 @@ See [remote control](../manual/remote-control.md) for the relay.
 
 - `pic models [--json] [--all] [--refresh]`: models from Pi's catalog (and models.json) whose
   provider has a key; `--all` every one. `--json` rows carry `key`: none, unknown, ok, refused,
-  no credit, limited, signed in or ChatGPT plan. `pic models --default NAME` and
-  `pic models --thinking-default LEVEL` save the defaults. `pic models use NAME [--key LABEL]
+  no credit, limited, signed in or ChatGPT plan, and the key the model uses: `credential`
+  (`provider:label`), `bound_by` (`rule` or `provider`) and the `rule`'s pattern.
+  `pic models --default NAME` and `pic models --thinking-default LEVEL` save the defaults. `pic models use NAME [--key LABEL]
   [--json]` saves NAME as the default and, with `--key`, LABEL as its provider's key; `--json`:
   `model`, `credential`, `changed`.
 - `pic scoped-models [--clear | --set PATTERN...]`: the models Ctrl+P cycles.
@@ -223,6 +225,13 @@ See [remote control](../manual/remote-control.md) for the relay.
   `NAME/MODEL` ([saved endpoints](../manual/models.md#saved-endpoints)). `add` fetches
   `URL/models`; `--key` reads a key (echo off, or a line of stdin) and seals it under NAME; a
   failed `refresh` keeps the list and exits 1.
+- `pic mcp add NAME URL | NAME --url URL | NAME -- COMMAND [ARGS...]`, with `--transport`/`-t`
+  http, `--header`/`-H` "Name: value" or Name=value, `--env`/`-e` NAME=value,
+  `--bearer-token-env-var NAME`, `--timeout SECONDS`, `--description TEXT`, `--exposure MODE`,
+  `--scope`/`-s` user or local; `pic mcp add JSON` (an `mcpServers` snippet), `pic mcp add-json NAME
+  JSON`: save an MCP server, sealing its headers and environment, and list its tools
+  ([MCP servers](../manual/mcp.md)). `pic mcp list` connects to each and exits 1 when one is not
+  connected; `pic mcp get NAME`, `pic mcp remove NAME`, `pic mcp call SERVER TOOL [JSON]`.
 - `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser] [--json]`: sign in with
   PROVIDER's subscription (OpenAI: Sign in with ChatGPT) in the browser, or store an API key with
   `--api-key` (and for a provider with no sign-in). `--as LABEL` stores another API key beside the provider's
@@ -232,7 +241,10 @@ See [remote control](../manual/remote-control.md) for the relay.
   See [subscription sign-in](../manual/sign-in.md) and [several keys](../manual/named-keys.md).
 - `pic auth use PROVIDER LABEL [--json]`: requests to PROVIDER use its key LABEL (`default`, a name
   given with `--as`, `env` for the variable, `file` for the models file's key) from now on.
-  `--json`: `provider`, `label`, `changed`.
+  `--json`: `provider`, `label`, `changed`. `--for PATTERN` makes it a rule instead: only the models
+  PATTERN matches (`anthropic/claude-opus-*`) use LABEL; `pic auth use PROVIDER --for PATTERN
+  --clear` removes it. `--json`: `pattern`, `provider`, `label`, `changed`
+  ([rules](../manual/named-keys.md#a-key-for-a-family-of-models)).
 - `pic auth import VAR [PROVIDER] [--as LABEL] [--force]`: seal the variable's value once, as the
   provider's own key or as LABEL; the provider is the one whose variable VAR is, or starts with
   (`ANTHROPIC_API_KEY_2`), unless named. Any other variable (`PATH`, a token for something else)

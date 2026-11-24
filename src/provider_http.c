@@ -188,6 +188,11 @@ static int request_headers(pic_store *s, const pic_model *m, const char *url, pi
     int keyed;
     /* A subscription's token goes only where its sign-in was granted: never to
      * an endpoint the models file (or anything else) put in its place. */
+    { /* the model this request is for: its provider's key follows the rules (cred.h) */
+        char model[PIC_CRED_RULE_CAP];
+        (void)snprintf(model, sizeof model, "%s/%s", m->provider, m->id);
+        pic_cred_model(model);
+    }
     if (pic_cred_source_of(m->provider, m->key_env, m->key_literal) == PIC_CRED_STORED_OAUTH) {
         const char *origin = pic_cred_oauth_origin(m->provider);
         if (!origin || strncmp(url, origin, strlen(origin)) != 0) {
