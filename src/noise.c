@@ -171,8 +171,11 @@ static void nz_mix_key_and_hash(pic_noise_hs *hs, const unsigned char *ikm, size
 /* AES-256-GCM with Noise's nonce (12.4): four zero bytes, then N big-endian. ENCRYPT 1 seals
  * LEN bytes of BUF in place and writes the tag after them; 0 opens them in place and checks the
  * tag at BUF + LEN (1 when it verifies). */
-static int nz_gcm(const unsigned char k[32], size_t klen, const unsigned char nonce[12], const unsigned char *aad,
-                  size_t aadn, unsigned char *buf, size_t len, int encrypt) {
+/* Encrypt LEN bytes of BUF in place and write its tag after them; or decrypt them in place and check
+ * TAG (the 16 bytes after BUF when TAG is NULL). BUF is never written past LEN, except the tag on
+ * encrypt. */
+static int nz_gcm_tag(const unsigned char k[32], size_t klen, const unsigned char nonce[12], const unsigned char *aad,
+                      size_t aadn, unsigned char *buf, size_t len, int encrypt, const unsigned char *tag_in) {
     br_aes_ct_ctr_keys bc;
     br_gcm_context g;
     int ok = 1;
@@ -188,13 +191,19 @@ static int nz_gcm(const unsigned char k[32], size_t klen, const unsigned char no
         br_gcm_get_tag(&g, buf + len);
     } else {
         unsigned char tag[16];
-        memcpy(tag, buf + len, 16);
+        memcpy(tag, tag_in ? tag_in : buf + len, 16);
         br_gcm_run(&g, 0, buf, len);
         ok = br_gcm_check_tag(&g, tag) == 1;
+        nz_wipe(tag, sizeof tag);
     }
     nz_wipe(&bc, sizeof bc);
     nz_wipe(&g, sizeof g);
     return ok;
+}
+
+static int nz_gcm(const unsigned char k[32], size_t klen, const unsigned char nonce[12], const unsigned char *aad,
+                  size_t aadn, unsigned char *buf, size_t len, int encrypt) {
+    return nz_gcm_tag(k, klen, nonce, aad, aadn, buf, len, encrypt, NULL);
 }
 
 static void nz_nonce(unsigned char out[12], uint64_t n) {
@@ -223,7 +232,7 @@ static size_t nz_encrypt_and_hash(pic_noise_hs *hs, const void *pt, size_t len, 
 /* DecryptAndHash of LEN bytes of CT (its tag included when there is a key) into OUT. The
  * plaintext's length, or -1. */
 static long nz_decrypt_and_hash(pic_noise_hs *hs, const unsigned char *ct, size_t len, unsigned char *out) {
-    unsigned char nonce[12], h[32];
+    unsigned char nonce[12], h[32], tag[16];
     size_t pn;
     if (!hs->has_k) {
         memmove(out, ct, len);
@@ -235,15 +244,14 @@ static long nz_decrypt_and_hash(pic_noise_hs *hs, const unsigned char *ct, size_
     }
     pn = len - 16;
     memcpy(h, hs->h, 32);
+    memcpy(tag, ct + pn, 16);
     nz_mix_hash(hs, ct, len); /* the hash covers the ciphertext, so take it before OUT may overwrite it */
-    memmove(out, ct, len);
+    /* Only the plaintext's bytes go to OUT: a caller sizes OUT for the plaintext alone. */
+    memmove(out, ct, pn);
     nz_nonce(nonce, hs->n);
-    {
-        unsigned char *aad = h;
-        if (!nz_gcm(hs->k, 32, nonce, aad, 32, out, pn, 0)) {
-            nz_wipe(out, pn);
-            return -1;
-        }
+    if (!nz_gcm_tag(hs->k, 32, nonce, h, 32, out, pn, 0, tag)) {
+        nz_wipe(out, pn);
+        return -1;
     }
     hs->n++;
     return (long)pn;
