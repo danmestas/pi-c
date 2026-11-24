@@ -269,3 +269,33 @@ send \x04\x04
 EOF
 plain "$T/name.tx" | grep -aq '> oth' && fail "name: /model oth opened the panel"
 printf 'PASS: /model NAME switches on one clear match, opens the panel on several, and says when none matches\n'
+
+# With nothing typed the picker suggests a short list and ends with how to search the rest: a provider
+# of other labs' models (ids with a lab before a slash) shows only its flagships and models used lately.
+# After a message to one of its models, that model is under "In use and recent".
+mserve suggest "sse:$S/text.sse"
+port=$(cat "$T/port-suggest")
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$FAKE_API_KEY","models":[{"id":"m","contextWindow":200000}]},"agg":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$FAKE_API_KEY","models":[{"id":"acme/widget-1","contextWindow":100000},{"id":"acme/widget-2","contextWindow":100000}]}}}' \
+    "$port" "$port" > "$T/suggest.json"
+mdrive suggest regular <<'EOF'
+expect pic fake/m
+send /model\r
+expect type to search all
+send \e
+wait 200
+send /model acme/widget-1\r
+expect model agg/acme/widget-1
+send hi\r
+expect Hello
+send /model\r
+expect In use and recent
+expect agg/acme/widget-1
+send \e
+wait 200
+send \x04\x04
+expect pic: conversation
+EOF
+first=$(plain "$T/suggest.tx" | awk '/type to search all/ { print; exit } { print }')
+printf '%s' "$first" | grep -aq 'acme/widget' && fail "suggest: a model of another lab was suggested before it was used"
+plain "$T/suggest.tx" | grep -aq 'acme/widget-2  ' && fail "suggest: an unused model of another lab was suggested"
+printf 'PASS: with nothing typed the picker suggests a short list, models used lately first, and says how to search all\n'

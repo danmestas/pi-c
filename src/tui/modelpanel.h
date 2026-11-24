@@ -17,6 +17,7 @@ typedef struct {
     const char *status; /* "default", "no key", "key refused", "from proxy", ... joined, or "" */
     const char *key;    /* which key the model uses (#73); NULL in every row: no column */
     const char *about;  /* an action row's description */
+    const char *group;  /* the heading it goes under; NULL: its provider's (then the id is shown without it) */
     long window;        /* its context window in tokens, 0 when unknown */
     int avail;          /* its provider has a key */
     int warn;           /* the status is a problem with the key (refused, no credit, rate-limited) */
@@ -53,5 +54,21 @@ int tui_mpanel_lines(tui_mview *v, const tui_mlist *m, int form, size_t width, s
 /* Line LINE of the lines last drawn: the index into ORDER of the row there, or -1 (a heading, a border,
  * the filter, a "more" line). */
 long tui_mpanel_click(const tui_mview *v, const tui_mlist *m, size_t line);
+
+/* Which models the picker suggests with nothing typed (docs/manual/models.md, "Which models the picker
+ * suggests"): MODELS[0..N) as listed (provider/id; AVAIL its provider has a key, WARN that key failed),
+ * RECENT the models used lately, the latest first. Into OUT (room for N): the current model, the default,
+ * the recent ones, then for each provider whose key works (in list order) the newest model of each family,
+ * a few per provider; for a provider of other labs' models (ids with a lab before a slash, as
+ * OpenRouter's) only a few well-known flagships. Models whose key failed only when current. Dated
+ * snapshots, "latest" aliases and variants (":batch") collapse into their family. How many; *LEAD of
+ * them, first, are the current, default and recent ones. */
+size_t tui_models_suggest(const char *const *models, const int *avail, const int *warn, size_t n, const char *current,
+                          const char *def, const char *const *recent, size_t nrecent, size_t *out, size_t *lead);
+
+/* MODEL's family (lower case, versions and dates taken out: "claude-opus" for claude-opus-4-6) into KEY,
+ * its version numbers into VER (up to 6), its snapshot date into *DATE (0: none). -1 for a variant
+ * (an id with a ':'), which is never suggested. */
+int tui_model_family(const char *model, char *key, size_t cap, long ver[6], long *date);
 
 #endif

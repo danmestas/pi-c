@@ -40,15 +40,29 @@ next message, and the picker says so before you press Enter. While it is open yo
 alone, never to the editor or the reply; Esc or Ctrl+C closes it without stopping anything. Where
 fullscreen has the mouse, the wheel moves the selection and a click selects a model.
 
-With nothing typed, models are grouped by provider, the providers whose key works first, and the
-model in use is ticked and selected. Each row has the model's id, its name, its price per million
-tokens (input/output) and a mark: default, no key, key refused, out of credit, rate-limited, ChatGPT
-plan, or the endpoint it came from. Under the list are the selected model's context size and what
-Enter will do. Type to filter: models with no key appear then, after the ones you can use, and exact
-and prefix matches come first. When nothing matches the picker says so and stays open. Enter uses
-the selected model; choosing one with no key opens its login when you send. If the new model does
-not offer the thinking level you had, the line names the level it uses instead. `pic models --json`
-carries the same mark as `key`.
+With nothing typed, the picker shows a short list of suggestions (below), the model in use ticked
+and selected, and ends with "type to search all N models". Each row has the model's id, its name,
+its price per million tokens (input/output) and a mark: default, no key, key refused, out of credit,
+rate-limited, ChatGPT plan, or the endpoint it came from. Under the list are the selected model's
+context size and what Enter will do. Typing searches every model, those with no key too, after the
+ones you can use; exact and prefix matches come first. When nothing matches the picker says so and
+stays open. Enter uses the selected model; choosing one with no key opens its login when you send.
+If the new model does not offer the thinking level you had, the line names the level it uses
+instead. `pic models --json` carries the same mark as `key`.
+
+### Which models the picker suggests
+
+1. The model in use and your default, then the models you sent to lately, newest first, from this
+   workspace's conversations and those of the workspaces you used last ("In use and recent").
+2. Then, for each provider whose key works, the newest model of each family, a few per provider:
+   dated snapshots and "latest" names count as one model, and an older generation gives way to the
+   newer one (Claude Opus 4.6, not 4.5).
+3. A provider that offers other labs' models, as OpenRouter does, shows only its well-known
+   flagships (Claude Opus and Sonnet, GPT, Gemini Pro, DeepSeek Flash, Grok, Kimi and GLM, each at
+   its newest) and the ones you used.
+
+Models whose key was refused, is out of credit or is rate-limited show only when you type, unless
+one is the model in use.
 
 `/model NAME` switches at once when one model clearly matches: the only one named exactly, or the
 only one with a key whose name has NAME in it (`/model haiku-5-5`). With several it opens the picker

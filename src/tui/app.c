@@ -223,6 +223,8 @@ typedef struct {
     int nmodels, mp_open, mp_sel;
     int mp_all; /* the list holds models with no key too (the picker's) */
     tui_mview mpv;   /* the picker's box or dock as last drawn (tui/modelpanel.h) */
+    char *mp_recent[10]; /* the models used lately, the latest first */
+    size_t mp_nrecent, mp_lead; /* how many; the suggestions' first rows: current, default, recent */
     int mp_remember; /* rememberModel as the picker opened: what Enter says it does */
     /* /model's "Add an endpoint": the form's step (EP_*), the field being typed, what was typed
      * before it, and the key while the store opens */
@@ -3626,76 +3628,55 @@ static int filter_rank(const app *a, size_t i, const char *filter) {
     return r + (a->mp_avail[i] ? 0 : 3);
 }
 
-/* Model I's provider: the first LEN bytes of its name. */
-static size_t provider_len(const app *a, size_t i) {
-    const char *m = a->mp_models[i], *slash = strchr(m, '/');
-    return slash ? (size_t)(slash - m) : 0;
-}
-
-/* With nothing typed, the order of row I's group: providers whose key works (the current model's first,
- * as the list is loaded), then those whose key failed, then the picker's own rows. */
-static size_t group_rank(const app *a, size_t i, const size_t *first) {
-    size_t n = (size_t)a->nmodels;
-    if (a->mp_models[i][0] == '\x01') {
-        return 2 * n + i;
+/* The models used lately (get_recent_models), the latest first, for the picker's suggestions. */
+static void load_recent(app *a) {
+    char *data = cl_ask("get_recent_models", "\"limit\":10", NULL, 0);
+    for (size_t i = 0; i < a->mp_nrecent; i++) {
+        free(a->mp_recent[i]);
     }
-    return (a->mp_warn[i] ? n : 0) + first[i];
-}
-
-/* The picker's rows: Pi's fuzzy order, then exact and prefix matches first and
- * models with no key last; those only once something is typed. With nothing
- * typed, grouped by provider, the current model selected. */
-static void filter_models(app *a) {
-    size_t n = 0, *first = NULL;
-    int typed = a->mp_filter[strspn(a->mp_filter, " ")] != '\0';
-    a->mp_n = a->mp_order ? tui_fuzzy_filter(a->mp_filter, (const char *const *)a->mp_search, (size_t)a->nmodels, a->mp_order) : 0;
-    for (size_t i = 0; i < a->mp_n; i++) {
-        if (a->mp_avail[a->mp_order[i]] || typed) {
-            a->mp_order[n++] = a->mp_order[i];
+    a->mp_nrecent = 0;
+    for (size_t i = 0; data && i < sizeof a->mp_recent / sizeof *a->mp_recent; i++) {
+        char path[48], *m;
+        (void)snprintf(path, sizeof path, "$.models[%zu].model", i);
+        if (!(m = cl_get(data, path))) {
+            break;
         }
+        a->mp_recent[a->mp_nrecent++] = m;
     }
-    a->mp_n = n;
+    free(data);
+}
+
+/* The picker's rows: with something typed, Pi's fuzzy order over every model, then exact and prefix
+ * matches first and models with no key last. With nothing typed, the suggested models
+ * (tui_models_suggest), the current one selected, then the picker's own rows. */
+static void filter_models(app *a) {
     a->mp_sel = 0;
-    if (typed) {
-        for (size_t i = 1; i < a->mp_n; i++) { /* stable: the fuzzy order within a rank */
-            size_t at = a->mp_order[i];
-            int r = filter_rank(a, at, a->mp_filter);
-            size_t j = i;
-            while (j > 0 && filter_rank(a, a->mp_order[j - 1], a->mp_filter) > r) {
-                a->mp_order[j] = a->mp_order[j - 1];
-                j--;
+    a->mp_lead = 0;
+    if (!a->mp_order) {
+        a->mp_n = 0;
+        return;
+    }
+    if (a->mp_filter[strspn(a->mp_filter, " ")] == '\0') {
+        a->mp_n = tui_models_suggest((const char *const *)a->mp_models, a->mp_avail, a->mp_warn, (size_t)a->nmodels, a->model,
+                                     a->default_model, (const char *const *)a->mp_recent, a->mp_nrecent, a->mp_order,
+                                     &a->mp_lead);
+        for (int i = 0; i < a->nmodels; i++) {
+            if (a->mp_models[i][0] == '\x01') {
+                a->mp_order[a->mp_n++] = (size_t)i;
             }
-            a->mp_order[j] = at;
         }
         return;
     }
-    /* each row's provider by where it first appears, to keep a provider's models together */
-    if (a->nmodels && (first = malloc((size_t)a->nmodels * sizeof *first)) != NULL) {
-        for (size_t i = 0; i < (size_t)a->nmodels; i++) {
-            size_t len = provider_len(a, i);
-            first[i] = i;
-            for (size_t j = 0; j < i; j++) {
-                if (provider_len(a, j) == len && strncmp(a->mp_models[j], a->mp_models[i], len) == 0) {
-                    first[i] = first[j];
-                    break;
-                }
-            }
+    a->mp_n = tui_fuzzy_filter(a->mp_filter, (const char *const *)a->mp_search, (size_t)a->nmodels, a->mp_order);
+    for (size_t i = 1; i < a->mp_n; i++) { /* stable: the fuzzy order within a rank */
+        size_t at = a->mp_order[i];
+        int r = filter_rank(a, at, a->mp_filter);
+        size_t j = i;
+        while (j > 0 && filter_rank(a, a->mp_order[j - 1], a->mp_filter) > r) {
+            a->mp_order[j] = a->mp_order[j - 1];
+            j--;
         }
-        for (size_t i = 1; i < a->mp_n; i++) {
-            size_t at = a->mp_order[i], r = group_rank(a, at, first), j = i;
-            while (j > 0 && group_rank(a, a->mp_order[j - 1], first) > r) {
-                a->mp_order[j] = a->mp_order[j - 1];
-                j--;
-            }
-            a->mp_order[j] = at;
-        }
-        free(first);
-    }
-    for (size_t i = 0; i < a->mp_n; i++) {
-        if (strcmp(a->mp_models[a->mp_order[i]], a->model) == 0) {
-            a->mp_sel = (int)i;
-            break;
-        }
+        a->mp_order[j] = at;
     }
 }
 
@@ -3823,6 +3804,7 @@ static void ep_refresh(app *a);
 
 static void open_models(app *a, const char *filter) {
     load_models_in(a, 1, 1);
+    load_recent(a);
     picker_extras(a);
     (void)snprintf(a->mp_filter, sizeof a->mp_filter, "%s", filter ? filter : "");
     filter_models(a);
@@ -3896,8 +3878,8 @@ static void picker_enter(app *a, char *out, size_t cap) {
 
 /* With the view's rows in ROWS (room for mp_n), the panel's list as it is now. */
 static void picker_list(app *a, tui_mrow *rows, tui_mlist *m, char *enter, size_t enter_cap) {
-    static char hints[400], dstatus[240]; /* one model is the default */
-    int remember = a->mp_remember;
+    static char hints[400], dstatus[240], more[80]; /* one model is the default */
+    int remember = a->mp_remember, all = 0;
     for (size_t k = 0; k < a->mp_n; k++) {
         size_t i = a->mp_order[k];
         const char *st = a->mp_status[i];
@@ -3911,6 +3893,7 @@ static void picker_list(app *a, tui_mrow *rows, tui_mlist *m, char *enter, size_
         r->avail = a->mp_avail[i];
         r->warn = a->mp_warn[i];
         r->key = NULL; /* which key the model uses: #73 fills this column */
+        r->group = k < a->mp_lead && a->mp_filter[strspn(a->mp_filter, " ")] == '\0' ? "In use and recent" : NULL;
         if (strcmp(r->model, "\x01" "add") == 0) {
             r->about = "An OpenAI-compatible server you run or reach, such as a local proxy.";
         } else if (r->model[0] == '\x01') {
@@ -3923,8 +3906,12 @@ static void picker_list(app *a, tui_mrow *rows, tui_mlist *m, char *enter, size_
     }
     (void)snprintf(hints, sizeof hints,
                    "type to filter \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 enter: use%s \xc2\xb7 esc: close \xc2\xb7 "
-                   "prices are $ per million tokens in/out \xc2\xb7 models with no key show once you type",
+                   "prices are $ per million tokens in/out",
                    remember ? "" : " \xc2\xb7 ctrl+s: use and save as the default");
+    for (int i = 0; i < a->nmodels; i++) {
+        all += a->mp_models[i][0] != '\x01';
+    }
+    (void)snprintf(more, sizeof more, "type to search all %d models", all);
     picker_enter(a, enter, enter_cap);
     memset(m, 0, sizeof *m);
     m->rows = rows;
@@ -3936,6 +3923,7 @@ static void picker_list(app *a, tui_mrow *rows, tui_mlist *m, char *enter, size_
     m->current = a->model;
     m->enter = enter;
     m->hints = hints;
+    m->more = m->grouped ? more : NULL;
 }
 
 /* The picker as a box over the transcript (fullscreen, room for it) or in the rows above the footer, as
@@ -4131,6 +4119,7 @@ static void model_command(app *a, const char *arg) {
         return;
     }
     load_models_in(a, 1, 1);
+    load_recent(a);
     picker_extras(a);
     (void)snprintf(a->mp_filter, sizeof a->mp_filter, "%s", arg);
     filter_models(a);

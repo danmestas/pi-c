@@ -427,6 +427,8 @@ r=$(send '{"id":"s5","type":"get_compaction_settings"}'; resp s5)
 r=$(send '{"id":"s6","type":"set_scoped_models","patterns":["fake/*"]}'; resp s6)
 r=$(send '{"id":"s7","type":"get_scoped_models"}'; resp s7)
 [ "$(get "$r" '$.data.patterns')" = '["fake/*"]' ] || fail "client: scoped models: $r"
+r=$(send '{"id":"s8","type":"get_recent_models","limit":3}'; resp s8)
+[ "$(get "$r" '$.data.models[0].model')" = fake/m ] || fail "client: recent models: $r"
 r=$(send '{"id":"h1","type":"get_help","topic":"rpc"}'; resp h1)
 case "$(get "$r" '$.data.text')" in "# "*) ;; *) fail "client: get_help text: $r" ;; esac
 r=$(send '{"id":"h2","type":"get_help","topic":"nope"}'; resp h2)

@@ -210,17 +210,17 @@ drive modelpanel 24 <<'EOF'
 expect pic fake/m
 send /model\r
 expect Select a model
-expect → ✓ m
+expect → ✓ fake/m
 send \e[<65;40;10M
-expect →   claude-
+expect →   anthropic/claude-
 send \e[<0;40;5M
 send \e[<0;40;5m
-expect → ✓ m
+expect → ✓ fake/m
 send \e[<0;1;21M
 send \e[<0;1;21m
 wait 200
 send \e[B
-expect →   claude-
+expect →   anthropic/claude-
 send \e
 wait 200
 send \x04\x04

@@ -90,8 +90,8 @@ static int mp_action(const tui_mrow *r) { return r->model[0] == '\x01'; }
 /* The provider of row R, as LEN bytes of *P; an action's heading is its own. */
 static void mp_provider(const tui_mrow *r, const char **p, size_t *len) {
     const char *slash = strchr(r->model, '/');
-    if (mp_action(r)) {
-        *p = "Endpoints";
+    if (mp_action(r) || r->group) {
+        *p = r->group ? r->group : "Endpoints";
         *len = strlen(*p);
         return;
     }
@@ -132,7 +132,7 @@ size_t tui_mpanel_list_len(const tui_mlist *m) {
 /* The id shown: without its provider under a heading. */
 static const char *mp_id(const tui_mlist *m, const tui_mrow *r) {
     const char *slash = strchr(r->model, '/');
-    return m->grouped && slash ? slash + 1 : r->model;
+    return m->grouped && slash && !r->group ? slash + 1 : r->model;
 }
 
 /* The name shown: none when it only repeats the id. */
@@ -534,4 +534,250 @@ long tui_mpanel_click(const tui_mview *v, const tui_mlist *m, size_t line) {
     }
     free(it);
     return hit;
+}
+
+/* ---- which models are suggested ------------------------------------------------------- */
+
+/* Of a provider whose key works, at most this many families are suggested. */
+#define MP_SUGGEST_PER_PROVIDER 5
+/* The suggestions stop growing here, the current, default and recent ones aside. */
+#define MP_SUGGEST_MAX 25
+/* Recent models suggested at most. */
+#define MP_SUGGEST_RECENT 8
+
+/* The families of other labs' models suggested from a provider that resells them (OpenRouter's ids are
+ * lab/model): a few well-known flagships, each as its newest version. */
+static const char *const mp_flagships[] = {
+    "anthropic/claude-opus", "anthropic/claude-sonnet", "openai/gpt",        "google/gemini-pro",
+    "deepseek/deepseek-flash", "x-ai/grok",            "moonshotai/kimi-k", "z-ai/glm",
+};
+
+/* A token of digits and dots only: its numbers appended to VER. 1 when it was one. */
+static int mp_numbers(const char *t, size_t len, long *ver, int *nver) {
+    size_t i = 0;
+    if (!len || t[0] == '.') {
+        return 0;
+    }
+    for (size_t k = 0; k < len; k++) {
+        if (!(t[k] >= '0' && t[k] <= '9') && t[k] != '.') {
+            return 0;
+        }
+    }
+    while (i < len) {
+        long v = 0;
+        while (i < len && t[i] != '.') {
+            v = v * 10 + (t[i++] - '0');
+        }
+        if (*nver < 6) {
+            ver[(*nver)++] = v;
+        }
+        i++;
+    }
+    return 1;
+}
+
+int tui_model_family(const char *model, char *key, size_t cap, long ver[6], long *date) {
+    const char *t = model;
+    size_t kn = 0;
+    int nver = 0, year = 0;
+    for (int i = 0; i < 6; i++) {
+        ver[i] = -1;
+    }
+    *date = 0;
+    if (cap) {
+        key[0] = '\0';
+    }
+    if (strchr(model, ':')) {
+        return -1;
+    }
+    while (*t) {
+        size_t len = strcspn(t, "-"), digits = strspn(t, "0123456789");
+        const char *word = t;
+        int keep = 0;
+        t += len + (t[len] == '-');
+        if (year && len == 2 && digits == 2) { /* the month and day of a date written 2024-08-06 */
+            *date = *date * 100 + strtol(word, NULL, 10);
+            continue;
+        }
+        if (len == 2 && digits == 2 && word[2] == '-' && strspn(t, "0123456789") == 4 && t[0] == '2' && t[1] == '0' &&
+            (t[4] == '\0' || t[4] == '-')) { /* a month and year: 04-2026 */
+            *date = strtol(t, NULL, 10) * 100 + strtol(word, NULL, 10);
+            t += 4 + (t[4] == '-');
+            year = 0;
+            continue;
+        }
+        year = 0;
+        if (digits == len && len >= 4) { /* a snapshot's date: 20251001, 0731, or a year with its month and day after it */
+            *date = strtol(word, NULL, 10);
+            year = len == 4 && word[0] == '2' && word[1] == '0';
+        } else if (mp_numbers(word, len, ver, &nver)) {
+        } else if (len >= 2 && ((word[0] >= 'a' && word[0] <= 'z') || (word[0] >= 'A' && word[0] <= 'Z')) &&
+                   word[1] >= '0' && word[1] <= '9' && mp_numbers(word + 1, len - 1, ver, &nver)) {
+            len = 1; /* k2.5, o3: the letter is the family's, the number its version; v4.1's v is neither */
+            keep = word[0] != 'v' && word[0] != 'V';
+        } else if (!((len == 6 && strncmp(word, "latest", 6) == 0) || (len == 7 && strncmp(word, "preview", 7) == 0) ||
+                     (len == 3 && strncmp(word, "exp", 3) == 0) || (len == 12 && strncmp(word, "experimental", 12) == 0))) {
+            keep = 1;
+        }
+        if (keep && kn + len + 2 < cap) {
+            if (kn) {
+                key[kn++] = '-';
+            }
+            for (size_t k = 0; k < len; k++) {
+                char c = word[k];
+                key[kn++] = (char)(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+            }
+            key[kn] = '\0';
+        }
+    }
+    return 0;
+}
+
+/* -1, 0 or 1 as version A is older, the same or newer than B (a missing number is 0). */
+static int mp_vercmp(const long *a, const long *b) {
+    for (int i = 0; i < 6; i++) {
+        long x = a[i] < 0 ? 0 : a[i], y = b[i] < 0 ? 0 : b[i];
+        if (x != y) {
+            return x < y ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    char key[128];
+    long ver[6], date;
+    int ok; /* suggestible: its key works and it is no variant */
+} mp_fam;
+
+static size_t mp_provider_len(const char *m) {
+    const char *slash = strchr(m, '/');
+    return slash ? (size_t)(slash - m) : 0;
+}
+
+static int mp_same_prov(const char *a, const char *b) {
+    size_t la = mp_provider_len(a);
+    return la == mp_provider_len(b) && strncmp(a, b, la) == 0;
+}
+
+static int mp_in(const size_t *out, size_t k, size_t i) {
+    for (size_t j = 0; j < k; j++) {
+        if (out[j] == i) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static long mp_find(const char *const *models, size_t n, const char *m) {
+    for (size_t i = 0; m && *m && i < n; i++) {
+        if (strcmp(models[i], m) == 0) {
+            return (long)i;
+        }
+    }
+    return -1;
+}
+
+/* C is newer than B, in the same family: a later version, else no date (an alias of the newest) over a
+ * date, else the later date. */
+static int mp_newer(const mp_fam *c, const mp_fam *b) {
+    int v = mp_vercmp(c->ver, b->ver);
+    return v > 0 || (v == 0 && b->date && (!c->date || c->date > b->date));
+}
+
+/* Row I is one a provider of other labs' models (its id has a lab before a slash) may suggest. */
+static int mp_flagship(const char *const *models, const mp_fam *f, size_t i) {
+    const char *id = models[i] + mp_provider_len(models[i]);
+    id += *id == '/';
+    if (!strchr(id, '/')) {
+        return 1;
+    }
+    for (size_t j = 0; j < sizeof mp_flagships / sizeof *mp_flagships; j++) {
+        if (strcmp(f[i].key, mp_flagships[j]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+size_t tui_models_suggest(const char *const *models, const int *avail, const int *warn, size_t n, const char *current,
+                          const char *def, const char *const *recent, size_t nrecent, size_t *out, size_t *lead) {
+    mp_fam *f = calloc(n + 1, sizeof *f);
+    size_t *best = calloc(n + 1, sizeof *best), k = 0, nr = 0;
+    long at;
+    *lead = 0;
+    if (!f || !best) {
+        free(f);
+        free(best);
+        return 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        const char *id = models[i] + mp_provider_len(models[i]);
+        id += *id == '/';
+        f[i].ok = avail[i] && !warn[i] && models[i][0] != '\x01' &&
+                  tui_model_family(id, f[i].key, sizeof f[i].key, f[i].ver, &f[i].date) == 0;
+    }
+    /* the current model, the default, the recent ones */
+    if ((at = mp_find(models, n, current)) >= 0) {
+        out[k++] = (size_t)at;
+    }
+    if ((at = mp_find(models, n, def)) >= 0 && avail[at] && !warn[at] && !mp_in(out, k, (size_t)at)) {
+        out[k++] = (size_t)at;
+    }
+    for (size_t r = 0; r < nrecent && nr < MP_SUGGEST_RECENT; r++) {
+        if ((at = mp_find(models, n, recent[r])) >= 0 && avail[at] && !warn[at] && !mp_in(out, k, (size_t)at)) {
+            out[k++] = (size_t)at;
+            nr++;
+        }
+    }
+    *lead = k;
+    /* each provider whose key works, in list order: the newest model of each family, newest families first */
+    for (size_t p = 0; p < n && k < *lead + MP_SUGGEST_MAX; p++) {
+        size_t nb = 0, shown = 0;
+        int first = 1;
+        for (size_t q = 0; q < p && first; q++) {
+            first = !mp_same_prov(models[q], models[p]);
+        }
+        if (!first) {
+            continue;
+        }
+        for (size_t i = p; i < n; i++) { /* each family's newest */
+            size_t b = 0;
+            if (!f[i].ok || !mp_same_prov(models[i], models[p]) || !mp_flagship(models, f, i)) {
+                continue;
+            }
+            while (b < nb && strcmp(f[best[b]].key, f[i].key) != 0) {
+                b++;
+            }
+            if (b == nb) {
+                best[nb++] = i;
+            } else if (mp_newer(&f[i], &f[best[b]])) {
+                best[b] = i;
+            }
+        }
+        while (shown < MP_SUGGEST_PER_PROVIDER && nb > 0 && k < *lead + MP_SUGGEST_MAX) {
+            size_t top = 0;
+            for (size_t b = 1; b < nb; b++) { /* the newest family; the first listed of equals */
+                if (mp_vercmp(f[best[b]].ver, f[best[top]].ver) > 0) {
+                    top = b;
+                }
+            }
+            if (!mp_in(out, *lead, best[top])) {
+                out[k++] = best[top];
+                shown++;
+            }
+            best[top] = best[--nb];
+            /* keep the list order among those left */
+            for (size_t b = top; b + 1 < nb; b++) {
+                if (best[b] > best[b + 1]) {
+                    size_t t = best[b];
+                    best[b] = best[b + 1];
+                    best[b + 1] = t;
+                }
+            }
+        }
+    }
+    free(f);
+    free(best);
+    return k;
 }

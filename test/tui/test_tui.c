@@ -4561,10 +4561,10 @@ static long plain_find(const tui_lines *l, const char *text)
 static void test_mpanel(void)
 {
     static const tui_mrow rows[] = {
-        {"anthropic/claude-opus-5-5", "Claude Opus 5.5", "$5/$25", "", NULL, NULL, 200000, 1, 0},
-        {"anthropic/claude-haiku-5-5", "Claude Haiku 5.5", "$1/$5", "default", NULL, NULL, 200000, 1, 0},
-        {"openrouter/deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "$0.1/$0.4", "key refused", NULL, NULL, 128000, 1, 1},
-        {"\x01" "add", "+ Add an endpoint\xe2\x80\xa6", "", "", NULL, "a server's URL; its models join this list", 0, 1, 0},
+        {"anthropic/claude-opus-5-5", "Claude Opus 5.5", "$5/$25", "", NULL, NULL, NULL, 200000, 1, 0},
+        {"anthropic/claude-haiku-5-5", "Claude Haiku 5.5", "$1/$5", "default", NULL, NULL, NULL, 200000, 1, 0},
+        {"openrouter/deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "$0.1/$0.4", "key refused", NULL, NULL, NULL, 128000, 1, 1},
+        {"\x01" "add", "+ Add an endpoint\xe2\x80\xa6", "", "", NULL, "a server's URL; its models join this list", NULL, 0, 1, 0},
     };
     static const size_t order[] = {0, 1, 2, 3};
     const char *hints = "type to filter \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 enter: use \xc2\xb7 esc: close \xc2\xb7 "
@@ -4707,6 +4707,66 @@ static void test_mpanel(void)
     pass("model picker: grouped and flat rows, aligned columns, muted text, wrapped keys, clicks, box, dock and line");
 }
 
+static void family_is(const char *model, const char *key, long v0, long v1, long date)
+{
+    char k[128], what[200];
+    long ver[6], d;
+    (void)snprintf(what, sizeof what, "family %s", model);
+    check_int(what, tui_model_family(model, k, sizeof k, ver, &d), 0);
+    check_str(what, k, key);
+    check_int(what, ver[0], v0);
+    check_int(what, ver[1], v1);
+    check_int(what, d, date);
+}
+
+static void test_suggest(void)
+{
+    static const char *const models[] = {
+        "anthropic/claude-opus-4-5",          /* 0: superseded by 4-6 */
+        "anthropic/claude-opus-4-6",          /* 1 */
+        "anthropic/claude-haiku-4-5",         /* 2: the alias */
+        "anthropic/claude-haiku-4-5-20251001",/* 3: its snapshot */
+        "anthropic/claude-3-5-haiku-latest",  /* 4: an older generation of haiku */
+        "openrouter/anthropic/claude-opus-4.6",       /* 5: a flagship */
+        "openrouter/anthropic/claude-opus-4.6:batch", /* 6: a variant */
+        "openrouter/meta-llama/llama-4-scout",        /* 7: neither used nor a flagship */
+        "openrouter/qwen/qwen3-coder",                /* 8: used */
+        "fake/refused-1",                     /* 9: its key was refused */
+        "nokey/m",                            /* 10: no key */
+        "fake/current",                       /* 11 */
+    };
+    static const int avail[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1};
+    static const int warn[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1};
+    static const char *const recent[] = {"openrouter/qwen/qwen3-coder", "fake/refused-1", "gone/model"};
+    size_t out[12], lead = 0, n;
+    char got[400] = "";
+
+    family_is("claude-opus-4-6", "claude-opus", 4, 6, 0);
+    family_is("claude-haiku-4-5-20251001", "claude-haiku", 4, 5, 20251001);
+    family_is("claude-3-5-haiku-latest", "claude-haiku", 3, 5, 0);
+    family_is("gpt-5.4-mini", "gpt-mini", 5, 4, 0);
+    family_is("gpt-4o-2024-08-06", "gpt-4o", -1, -1, 20240806);
+    family_is("deepseek/deepseek-v4.1-flash-1017", "deepseek/deepseek-flash", 4, 1, 1017);
+    family_is("google/gemini-3.1-pro-preview", "google/gemini-pro", 3, 1, 0);
+    family_is("moonshotai/kimi-k2.5", "moonshotai/kimi-k", 2, 5, 0);
+    family_is("deep-research-preview-04-2026", "deep-research", -1, -1, 202604);
+    {
+        char k[64];
+        long v[6], d;
+        check_int("family variant", tui_model_family("anthropic/claude-opus-4.6:batch", k, sizeof k, v, &d), -1);
+    }
+
+    n = tui_models_suggest(models, avail, warn, 12, "fake/current", "anthropic/claude-haiku-4-5", recent, 3, out, &lead);
+    for (size_t i = 0; i < n; i++) {
+        size_t k = strlen(got);
+        (void)snprintf(got + k, sizeof got - k, "%s%zu", i ? " " : "", out[i]);
+    }
+    /* current (refused, still shown), default, recent; anthropic's newest per family; OpenRouter's flagship */
+    check_str("suggest", got, "11 2 8 1 5");
+    check_int("suggest lead", (long)lead, 3);
+    pass("model picker suggestions: current, default, recent, the newest of each family, flagships only from OpenRouter");
+}
+
 int main(void)
 {
     test_width();
@@ -4746,5 +4806,6 @@ int main(void)
     test_remote_qr();
     test_panel();
     test_mpanel();
+    test_suggest();
     return 0;
 }
