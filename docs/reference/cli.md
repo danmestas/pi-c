@@ -177,7 +177,9 @@ See [remote control](../manual/remote-control.md) for the relay.
 - `pic sessions [--json | --all]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.
   `--all`: the conversations of every workspace pic has opened, with the workspace first.
   `pic sessions` shows each conversation's id, time, requests, the model its last request used, its
-  title, and `(last request failed)` when it did (`pic log ID` says why). `--json` adds `title`.
+  title, and `(last request failed)` when it did (`pic log ID` says why). `--json` adds `title`,
+  and the conversation's own `model`, `credential` (`provider:label`) and `thinking`, which going
+  on with it uses ([a conversation keeps its own](../manual/models.md#a-conversation-keeps-its-own)).
 - `pic sessions delete ID|NAME...`, `pic sessions restore [ID|NAME]`, `pic sessions trash [--json]`,
   `pic sessions empty-trash`: delete conversations (by id, id prefix or name), bring back one (by
   default the one deleted last), list the deleted ones, or purge them for good now

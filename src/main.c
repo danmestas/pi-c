@@ -815,6 +815,78 @@ static void model_notice(const char *model) {
     fprintf(stderr, "pic: model %s (%s; --model or pic models --default to change)\n", name, model_why);
 }
 
+/* --key: the provider MODEL resolves to uses that key for this run, or nothing runs. 0, or -1 said. */
+static int apply_key_opt(const char *model) {
+    pic_model km;
+    char why[256];
+    if (pic_model_resolve(model, &km, why, sizeof why) != 0) {
+        fprintf(stderr, "pic: --key: %s\n", why);
+        return -1;
+    }
+    if (!pic_cred_has(km.provider, key_opt, km.key_env, km.key_literal)) {
+        fprintf(stderr, "pic: no key \"%s\" for %s (pic auth status lists its keys)\n", key_opt, km.provider);
+        return -1;
+    }
+    if (pic_cred_override(km.provider, key_opt) != 0) {
+        fprintf(stderr, "pic: --key: cannot keep \"%s\" for %s\n", key_opt, km.provider);
+        return -1;
+    }
+    return 0;
+}
+
+static const char *model_flag; /* --model, as given; NULL without one */
+
+/* -p and ask going on with SESSION (NULL: a new conversation): with no --model, the conversation's
+ * own model, key and thinking level, said on stderr; a model or key that cannot be had now stops
+ * the run with one line naming it and the way on, never another model in its place. Then --key,
+ * and the notice of a model pic chose. 0, or -1 said. */
+static int resume_choice(pic_store *s, const char *session, const char **model) {
+    static char own[200], level[16];
+    char label[PIC_CRED_LABEL_CAP], why[400], named[PIC_CRED_LABEL_CAP + 16] = "";
+    int found = model_flag || !session ? 0 : pic_session_choice(s, session, own, sizeof own, level, sizeof level, label, sizeof label);
+    if (found < 0) {
+        fprintf(stderr, "pic: %s\n", s->err);
+        return -1;
+    }
+    if (found == 1) {
+        pic_model m;
+        char err[PIC_ERR_CAP];
+        pic_cred_used inuse;
+        int bad = pic_model_usable(own, key_opt ? NULL : label, why, sizeof why);
+        if (bad != PIC_MODEL_USABLE) {
+            fprintf(stderr, "pic: %s; %s\n", why,
+                    bad == PIC_MODEL_KEY_GONE ? "pic auth status lists its keys, or --key LABEL goes on with another"
+                    : bad == PIC_MODEL_NO_KEY ? "pic auth login adds one, or --model NAME goes on with another"
+                                              : "--model NAME goes on with another");
+            return -1;
+        }
+        *model = own;
+        (void)snprintf(model_why, sizeof model_why, "this conversation's own");
+        if (!thinking_opt && level[0]) {
+            thinking_opt = level;
+        }
+        if (!key_opt && label[0] && pic_model_resolve(own, &m, err, sizeof err) == 0) {
+            /* named when it is not the one the provider would use anyway */
+            if (pic_cred_active(m.provider, m.key_env, m.key_literal, &inuse) != 0 || strcmp(inuse.label, label) != 0) {
+                (void)snprintf(named, sizeof named, ", key \"%s\"", label);
+            }
+            if (pic_cred_override(m.provider, label) != 0) {
+                fprintf(stderr, "pic: cannot keep the key \"%s\" for %s\n", label, m.provider);
+                return -1;
+            }
+        }
+    }
+    if (key_opt && !model_flag && apply_key_opt(*model) != 0) {
+        return -1;
+    }
+    if (found != 1) {
+        model_notice(*model);
+    } else if (!json_events && !main_commands) {
+        fprintf(stderr, "pic: model %s%s (%s; --model to change)\n", *model, named, model_why);
+    }
+    return 0;
+}
+
 /* WORKSPACE/.pic/journal.sqlite, creating .pic if needed. */
 static int default_db(const char *workspace, char *out, size_t cap) {
     char dir[PATH_MAX];
@@ -1834,7 +1906,6 @@ static int send_message_command(const char *db, int argc, char **argv) {
 /* pic attach [--session ID | -c] [--from SEQ] [--format json|text] [-i]
  * [--no-follow]. With -i, a line typed while nothing runs starts a request
  * as pic ask --session would, with the --model and --thinking given here. */
-static const char *model_flag;
 static int attach_command(const char *argv0, const char *db, const char *workspace, const char *thinking,
                           const char *key_model, int argc, char **argv) {
     char self[PATH_MAX];
@@ -2334,6 +2405,10 @@ static int ask_command(pic_store *s, const char *workspace, const char *model, i
             goto done;
         }
     }
+    if (resume_choice(s, session, &model) != 0) {
+        rc = 125; /* said */
+        goto done;
+    }
     rc = ask(s, workspace, model, NULL, exec_seconds, session, argv[argc - 1], images, n);
 done:
     for (size_t k = 0; k < n; k++) {
@@ -2514,6 +2589,9 @@ static int print_command(pic_store *s, const char *workspace, const char *model,
     if (rc == 0 && print_nmessages > 0) {
         first = 1;
         rc = grow_text(&text, &len, &cap, print_messages[0], strlen(print_messages[0]));
+    }
+    if (rc == 0 && resume_choice(s, session, &model) != 0) {
+        rc = 125; /* said */
     }
     if (rc == 0 && text) {
         rc = ask(s, workspace, model, NULL, exec_seconds, session, text, images, nimages);
@@ -3428,21 +3506,9 @@ int main(int argc, char **argv) {
         pic_store_role("pic remote", 1); /* it closes a journal a newer pic waits to migrate */
         return pic_remote_main(&ro, argc - i - 1, argv + i + 1);
     }
-    if (key_opt) { /* --key: the provider the model resolves to uses that key for this run, or nothing runs */
-        pic_model km;
-        char why[256];
-        if (pic_model_resolve(model, &km, why, sizeof why) != 0) {
-            fprintf(stderr, "pic: --key: %s\n", why);
-            return 2;
-        }
-        if (!pic_cred_has(km.provider, key_opt, km.key_env, km.key_literal)) {
-            fprintf(stderr, "pic: no key \"%s\" for %s (pic auth status lists its keys)\n", key_opt, km.provider);
-            return 2;
-        }
-        if (pic_cred_override(km.provider, key_opt) != 0) {
-            fprintf(stderr, "pic: --key: cannot keep \"%s\" for %s\n", key_opt, km.provider);
-            return 2;
-        }
+    /* -p and ask with no --model may go on with a conversation's own model: --key waits for it */
+    if (key_opt && (model_flag || !(print_mode || (i < argc && strcmp(argv[i], "ask") == 0))) && apply_key_opt(model) != 0) {
+        return 2;
     }
     if (i < argc && strcmp(argv[i], "ps") == 0) { /* picu_proc in ~/.pic/pic.sqlite */
         return pic_ps_command(argc - i - 1, argv + i + 1);
@@ -3594,6 +3660,7 @@ int main(int argc, char **argv) {
         h.db = db;
         h.workspace = workspace;
         h.exec_seconds = exec_seconds;
+        h.model_named = model_flag != NULL;
         h.open = open_store;
         h.prompt = rpc_prompt;
         h.provider = rpc_provider;
@@ -3656,6 +3723,7 @@ int main(int argc, char **argv) {
         t.no_tools = no_tools_opt;
         t.no_builtin_tools = no_builtin_opt;
         t.key = key_opt;
+        t.model_named = model_flag != NULL;
         tui_host.db = db;
         tui_host.workspace = workspace;
         tui_host.exec_seconds = exec_seconds;
@@ -3717,18 +3785,20 @@ int main(int argc, char **argv) {
                 ask_new_id = session_id;
             }
         }
-        model_notice(model);
         rc = print_command(&s, workspace, model, exec_seconds, rpc_session);
         if (rc == 125) { /* the message is out already */
             pic_close(&s);
             return 1;
         }
     } else if (strcmp(argv[i], "ask") == 0) {
-        model_notice(model);
         rc = ask_command(&s, workspace, model, exec_seconds, argc - i - 1, argv + i + 1);
         if (rc == 2) {
             pic_close(&s);
             return usage();
+        }
+        if (rc == 125) { /* said already */
+            pic_close(&s);
+            return 1;
         }
     } else if (strcmp(argv[i], "submit") == 0 && submit_args(argc - i, argv + i)) {
         int duplicate = 0, fresh = 0, a = argc - i;

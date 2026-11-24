@@ -16,13 +16,37 @@ signed in to with a subscription ([sign-in](sign-in.md)). Other providers go in 
 `--model provider/id` picks the model for one command and saves nothing. In the terminal interface,
 Alt+P or `/model` opens the picker, `/model NAME` switches, and Ctrl+P cycles models; whichever you
 choose, the next new conversation, `pic ask` and `pic -p` start on it, and the first line says so
-(`your last choice`). pic says this once, not at every Ctrl+P step. Resuming a conversation keeps
-that conversation's own model. A model changed by a client of `pic --mode rpc`, or from a phone
-through `pic remote`, saves nothing. To keep a fixed default instead, set `rememberModel` to false
-and save the default yourself with `pic models --default NAME`, or with Ctrl+S in the picker (which
-with `rememberModel` on only says it is already saved). `pic models` lists the models whose
-provider has a key, `--all` every one, and `--refresh` fetches Pi's catalog now;
-`/scoped-models` (or `pic scoped-models --set PATTERN...`) chooses the models Ctrl+P cycles.
+(`your last choice`). pic says this once, not at every Ctrl+P step. A model changed by a client of
+`pic --mode rpc`, or from a phone through `pic remote`, saves nothing. To keep a fixed default
+instead, set `rememberModel` to false and save the default yourself with `pic models --default
+NAME`, or with Ctrl+S in the picker (which with `rememberModel` on only says it is already saved).
+`pic models` lists the models whose provider has a key, `--all` every one, and `--refresh` fetches
+Pi's catalog now; `/scoped-models` (or `pic scoped-models --set PATTERN...`) chooses the models
+Ctrl+P cycles.
+
+## A conversation keeps its own
+
+Going on with a conversation (`pic -p -c`, `--session`, `--session-id`, `pic ask --session`,
+`pic tui -c`, `/resume`, and `--session` or `switch_session` over RPC) uses the model, key and
+thinking level its last request ran with, not the saved default, and says so: `model
+openrouter/deepseek/deepseek-v4.1-flash (this conversation's own; --model to change)`, naming the
+key when it is not the provider's active one. A fork goes on with the conversation it came from.
+`--model` and `--key` still win for one run, and that run becomes the conversation's own.
+
+When its model or key cannot be had now (the provider has no key, the named key was removed, or pic
+no longer knows the model), pic never moves it to another model in silence. `-p` and `ask` stop
+with one line that names it and the way on, and send nothing:
+
+```
+pic: this conversation ran on openai/o4-mini, and openai has no key now; pic auth login adds
+one, or --model NAME goes on with another
+```
+
+The terminal interface says the same in one line, with the model the next message goes to and
+Alt+P to pick another; RPC says it on stderr and keeps its model until `set_model`. `pic sessions
+--json` gives each conversation's own as `model`, `credential` (`provider:label`) and `thinking`.
+
+## With no saved default
 
 With no saved default (or one whose provider has no key), pic starts on a provider's own default
 model, going down Pi's list of providers: the first whose key worked last time, else the first whose

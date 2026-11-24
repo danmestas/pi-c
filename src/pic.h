@@ -462,6 +462,13 @@ int pic_session_log_json(pic_store *s, const char *session, FILE *out);
 int pic_session_name(pic_store *s, const char *session, const char *name);
 /* A conversation id from an id, a unique prefix or "latest". */
 int pic_session_resolve(pic_store *s, const char *session, char *out, size_t cap);
+/* What SESSION (an id, a prefix or "latest") last ran with, or the conversation it was forked
+ * from when it has run nothing yet: its latest request's model ("provider/id") and thinking level
+ * ("" when none was kept), and the label of the key its replies to that model's provider last went
+ * with ("default", a stored key's label, "env" or "file"; "" when none is known). 1, 0 when it has
+ * none (a new conversation, or no such one), -1 with s->err. */
+int pic_session_choice(pic_store *s, const char *session, char *model, size_t mcap, char *thinking, size_t tcap,
+                       char *label, size_t lcap);
 int pic_session_log(pic_store *s, const char *session, FILE *out);
 /* Deleted conversations (trash.c, docs/design/session-delete.md). A pic_trash row hides one from
  * every list and from "latest"; removing it restores it. A purge empties the text of what it

@@ -26,6 +26,7 @@ typedef struct {
     const char *tools, *exclude_tools; /* --tools, --exclude-tools; NULL: none */
     int no_tools, no_builtin_tools;    /* --no-tools, --no-builtin-tools */
     const char *key;                   /* --key: the label the model's provider uses this run; NULL: none */
+    int model_named;                   /* --model was given: a conversation taken up keeps this model */
     const char *model_note;            /* under the banner: why this model, or that there is no key; NULL: none */
     /* Answers a command (Pi's RPC JSON, with pic's own commands) in this process, for the
      * conversation SESSION ("" before one) on MODEL: Pi's response object, malloc'd, or NULL.

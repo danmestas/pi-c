@@ -15,6 +15,8 @@ pic auth status                                  # every key, the active one mar
 
 `--key` names a key of the provider the model belongs to (a bare `claude-` model id is
 Anthropic's); a key that provider does not have is an error, never a quiet fall back to another.
+A conversation keeps the key its replies went with: going on with it later uses that key,
+whichever is active then ([a conversation keeps its own](models.md#a-conversation-keeps-its-own)).
 
 The key `pic login` has always stored is the provider's own, named `default`. `env` is the
 provider's environment variable and `file` the key written in `models.json`, so either can be
