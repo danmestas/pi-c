@@ -55,8 +55,8 @@ static const char goal_schema[] =
     "background; each new line it prints wakes you with that line (done: true wakes you once, when it exits, with its status: "
     "'tell me when the build finishes'). action loop: send prompt to this conversation every interval (every: '5m', 1m to 7d; "
     "none: you pace it with loop_next). action goal: keep working in rounds until condition is true; check is a shell command "
-    "that exits 0 once it is (without one, you end it with goal_done). Before a loop or a goal, ask the user in this "
-    "conversation and set user_agreed only after they said yes. action loop_next: the loop that sent this request runs next "
+    "that exits 0 once it is (without one, you end it with goal_done). A loop or a goal waits for the user's OK, which pic "
+    "asks for itself: it starts only if they approve, and a message tells you their answer. action loop_next: the loop that sent this request runs next "
     "in seconds (60 to 3600). action goal_done or goal_blocked: this conversation's goal is met, or cannot be met, with "
     "reason.\",\"input_schema\":{\"type\":\"object\",\"properties\":{"
     "\"action\":{\"type\":\"string\",\"enum\":[\"monitor\",\"loop\",\"goal\",\"loop_next\",\"goal_done\",\"goal_blocked\"]},"
@@ -67,8 +67,7 @@ static const char goal_schema[] =
     "\"condition\":{\"type\":\"string\",\"description\":\"goal: what is true when it is met\"},"
     "\"check\":{\"type\":\"string\",\"description\":\"goal: a command that exits 0 when it is met\"},"
     "\"seconds\":{\"type\":\"integer\",\"description\":\"loop_next: when the loop runs next\"},"
-    "\"reason\":{\"type\":\"string\",\"description\":\"goal_done, goal_blocked: why\"},"
-    "\"user_agreed\":{\"type\":\"boolean\",\"description\":\"loop, goal: the user said yes to it in this conversation\"}},"
+    "\"reason\":{\"type\":\"string\",\"description\":\"goal_done, goal_blocked: why\"}},"
     "\"required\":[\"action\"]}}";
 
 static int goal_default(void) {
@@ -140,7 +139,6 @@ static char *goal_run(void *state, const char *workspace, const char *tool, cons
         res = rc == 0 ? goal_say(is_error, 0, "The loop runs next then.") : goal_say(is_error, 1, s.err);
         free(sec);
     } else if (strcmp(action, "monitor") == 0 || strcmp(action, "loop") == 0 || strcmp(action, "goal") == 0) {
-        char *agreed = goal_text(s.db, "SELECT json_extract(?1, '$.user_agreed')", hooks->input);
         char *session = NULL;
         char *every = goal_text(s.db, "SELECT json_extract(?1, '$.every')", hooks->input);
         char *text = goal_text(s.db, strcmp(action, "goal") == 0 ? "SELECT json_extract(?1, '$.condition')" : "SELECT json_extract(?1, '$.prompt')",
@@ -156,11 +154,7 @@ static char *goal_run(void *state, const char *workspace, const char *tool, cons
             }
         }
         sqlite3_finalize(q);
-        if (strcmp(action, "monitor") != 0 && !(agreed && strcmp(agreed, "1") == 0)) {
-            res = goal_say(is_error, 1,
-                           "Not started: ask the user in this conversation first, and call again with user_agreed true once they "
-                           "say yes. A monitor needs no question.");
-        } else {
+        {
             pic_wake_new w;
             long long id = 0, ms = 0;
             char sid[64], msg[400];
@@ -169,6 +163,7 @@ static char *goal_run(void *state, const char *workspace, const char *tool, cons
             w.kind = action;
             w.creator = "model";
             w.workspace = workspace;
+            w.ask = strcmp(action, "monitor") != 0; /* a loop or a goal waits for the person's OK */
             if (strcmp(action, "monitor") == 0) {
                 w.command = command;
                 w.done = done && strcmp(done, "1") == 0;
@@ -186,15 +181,18 @@ static char *goal_run(void *state, const char *workspace, const char *tool, cons
                 res = goal_say(is_error, 1, "every is an interval: 5m, 90s, 2h, 1d");
             } else if (pic_wake_create(&s, &w, &id, sid, sizeof sid) != 0) {
                 res = goal_say(is_error, 1, s.err);
+            } else if (w.ask) {
+                (void)snprintf(msg, sizeof msg,
+                               "%s %c%lld is waiting for the user's OK: pic asks them, and it starts only if they approve. A message"
+                               " tells you their answer; do not ask again or start it another way.",
+                               action[0] == 'l' ? "Loop" : "Goal", action[0] == 'l' ? 'L' : 'G', id);
+                res = goal_say(is_error, 0, msg);
             } else {
-                (void)snprintf(msg, sizeof msg, "%s %c%lld started. The user sees it in the footer and stops it with /loop stop %c%lld.",
-                               strcmp(action, "monitor") == 0 ? "Monitor" : strcmp(action, "loop") == 0 ? "Loop" : "Goal",
-                               action[0] == 'm' ? 'M' : action[0] == 'l' ? 'L' : 'G', id, action[0] == 'm' ? 'M' : action[0] == 'l' ? 'L' : 'G',
-                               id);
+                (void)snprintf(msg, sizeof msg, "Monitor M%lld started. The user sees it in the footer and stops it with /loop stop M%lld.",
+                               id, id);
                 res = goal_say(is_error, 0, msg);
             }
         }
-        free(agreed);
         free(session);
         free(every);
         free(text);

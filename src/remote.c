@@ -2846,8 +2846,10 @@ static void rmt_wake(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *
             sqlite3_finalize(q);
             if (strcmp(owner, conv) != 0) {
                 (void)snprintf(why, sizeof why, "no loop %s in this conversation", id);
-            } else if (pic_wake_set(s, wid, strcmp(t, "pause_wake") == 0 ? "pause" : strcmp(t, "resume_wake") == 0 ? "resume" : "stop",
-                                    strcmp(t, "pause_wake") == 0 ? "paused from a phone" : NULL) != 0) {
+            } else if ((strcmp(t, "approve_wake") == 0 || strcmp(t, "decline_wake") == 0
+                            ? pic_wake_decide(s, wid, t[0] == 'a')
+                            : pic_wake_set(s, wid, strcmp(t, "pause_wake") == 0 ? "pause" : strcmp(t, "resume_wake") == 0 ? "resume" : "stop",
+                                           strcmp(t, "pause_wake") == 0 ? "paused from a phone" : NULL)) != 0) {
                 (void)snprintf(why, sizeof why, "%s", s->err);
             }
         }
@@ -3005,7 +3007,8 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
     } else if (strcmp(t, "delete_session") == 0 || strcmp(t, "restore_session") == 0) {
         rmt_trash(st, d, e, jx, conv);
     } else if (strcmp(t, "get_wakes") == 0 || strcmp(t, "pause_wake") == 0 || strcmp(t, "resume_wake") == 0 ||
-               strcmp(t, "stop_wake") == 0 || strcmp(t, "pause_wakes") == 0) {
+               strcmp(t, "stop_wake") == 0 || strcmp(t, "pause_wakes") == 0 || strcmp(t, "approve_wake") == 0 ||
+               strcmp(t, "decline_wake") == 0) {
         rmt_wake(st, d, e, jx, conv);
     } else if (strcmp(t, "switch_session") == 0) {
         rmt_error(st, d, e->key, "not_available", "the envelope's session selects the conversation");

@@ -151,6 +151,8 @@ anything else, in every conversation whose lease is free; one a live pic holds i
 | a monitor's command started, its process not recorded | the next look adopts the process its pid file names; with none, after 30 seconds, the monitor ends as "did not start" |
 | a monitor whose command is still running | reading resumes at the journaled offset: nothing lost, nothing sent twice |
 | a monitor whose command is gone | it ends, sending what its spool still holds, once; its command is started again only with `--restart` |
+| the person's OK to a loop or goal, not committed | it still waits for the OK; nothing was sent |
+| the person's OK committed | it is approved (or declined) once, with its one message to the conversation |
 | a goal's check started, no outcome | interrupted; never run again; the policy is asked with its status unknown, a stall |
 | a goal's policy answer journaled, its request not answered | the answer stands: the next owner acts on it as the request is answered, and asks nothing again |
 | a loop's fire committed, its inbox row pending | delivered once by the inbox; the next look starts a `pic run` for it when no pic works the conversation |

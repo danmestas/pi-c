@@ -107,8 +107,13 @@ continue, a stall when the request changed no file and ran no command, or the ch
 said last time or was cut off.
 
 The `wake` tool (not replay-safe: a call cut off by a crash may have started its monitor) starts a
-monitor freely; a loop or a goal only with `user_agreed`, its description telling the model to ask
-in the conversation first; paces a loop given no interval (`loop_next`, 60 to 3600 seconds; every
+monitor freely. A loop or a goal it makes is created waiting for the person's OK: state `needs`,
+why "waiting for your OK", `options.approval` `asked`; nothing fires and resume refuses it. The
+person answers in the terminal's one-line prompt, `/loop approve|decline`, the phone's Start and
+No, or `pic loop approve|decline`; `pic_wake_decide` is one transaction that makes it active (due
+now) or ended "declined", sets `options.approval`, and inserts a steer from `approval:ID` (key
+`approval:ID`, kept 7 days) that tells the model at its next request (fault point `wake_decide`,
+arrivals 1 and 2 around the commit). A repeat of the same answer changes nothing. The tool also paces a loop given no interval (`loop_next`, 60 to 3600 seconds; every
 such loop's fire says so, and without it the loop runs again in 10 minutes); and records
 `goal_done` or `goal_blocked` with a reason in the goal's `options`, read by that request's policy
 answer.

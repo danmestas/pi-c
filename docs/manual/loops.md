@@ -85,8 +85,11 @@ shell, `pic goal --session ID [--check CMD] [--rounds N] CONDITION`.
 ## When the model starts one
 
 The model can start these too, with its `wake` tool: a monitor whenever it helps ("tell me when the
-build finishes" in plain words works), a loop or a goal only after asking you in the conversation
-and hearing yes. It can also pace a loop you started without an interval (each run it chooses
+build finishes" in plain words works). A loop or a goal it asks for waits, firing nothing, until
+you answer: the terminal asks in one line, `The model wants to start loop L2: every 10m 'check
+CI'.`, where `y` starts it and `n` refuses it (Esc leaves it waiting; `/loop approve L2` or `/loop
+decline L2` answers later, and `y` or `n` in the `/loop` list). A paired phone shows it with Start
+and No and sends a notification. Either way the model is told your answer. It can also pace a loop you started without an interval (each run it chooses
 when the next comes, from a minute to an hour; otherwise every 10 minutes) and say a goal is done
 or blocked. Whoever started them, they show in the footer and in `/loop`, and stop the same way.
 `pic settings loops.tool false` takes the tool away from new conversations.

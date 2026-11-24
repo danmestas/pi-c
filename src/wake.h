@@ -57,6 +57,7 @@ typedef struct {
     int done, restart;    /* a monitor: wake once when the command exits; start it again when it died with the computer */
     const char *check;    /* a goal's check command (NULL: the model says when it is met) */
     long rounds;          /* a goal's most rounds (0: PIC_WAKE_GOAL_ROUNDS) */
+    int ask;              /* made waiting for the person's OK (the model's loop or goal): it fires only once approved */
     const char *prompt;   /* what each fire sends */
     long long every_ms;   /* a loop's interval; 0: PIC_WAKE_SELF_PACED_MS */
     const char *creator;  /* "user" (the terminal), "cli", "remote:DEVICE", "model" */
@@ -95,6 +96,13 @@ int pic_wake_resolve(pic_store *s, const char *name, long long *id);
  * done; 1 refused (ended, or no such wake; s->err); -1. */
 int pic_wake_set(pic_store *s, long long id, const char *action, const char *why);
 
+/* The person's answer to a wake made waiting for their OK: APPROVE starts it (a loop or a goal
+ * runs now), else it ends, declined. One transaction with the message that tells the conversation
+ * (a steer from approval:ID, key approval:ID, kept for 7 days: it joins the next request there).
+ * Fault point wake_decide: arrival 1 before the commit, 2 after. 0; 1 when it is not waiting for
+ * an OK (s->err); -1. */
+int pic_wake_decide(pic_store *s, long long id, int approve);
+
 /* /stop: every active wake of SESSION paused, how many in *count. 0 or -1. */
 int pic_wake_pause_all(pic_store *s, const char *session, const char *why, int *count);
 
@@ -127,7 +135,7 @@ void pic_wake_every_text(long long ms, char *out, size_t cap);
 /* The RPC commands (core's, for every client): get_wakes, create_wake, pause_wake, resume_wake,
  * stop_wake, pause_wakes. */
 extern const pic_rpc_command pic_get_wakes_rpc, pic_create_wake_rpc, pic_pause_wake_rpc, pic_resume_wake_rpc,
-    pic_stop_wake_rpc, pic_pause_wakes_rpc;
+    pic_stop_wake_rpc, pic_pause_wakes_rpc, pic_approve_wake_rpc, pic_decline_wake_rpc;
 
 /* pic usage --by-wake: fires, requests, tokens and cost per wake. */
 int pic_usage_by_wake(pic_store *s, int json, FILE *out);

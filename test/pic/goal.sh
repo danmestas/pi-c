@@ -4,7 +4,7 @@
 # needs; core enforces the rounds and stalls. A check that passes ends it; rounds that make no
 # progress stop at 3; --rounds caps them; without a check the model's goal_done ends it; a check
 # cut off by a crash is never run again and counts as a stall. The model's wake tool starts a
-# monitor freely and a loop or goal only once the user agreed. Usage: test/pic/goal.sh [--no-faults]
+# monitor freely; its loop or goal waits for the person's OK, journaled, and fires nothing before. Usage: test/pic/goal.sh [--no-faults]
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
 SERVER=${SERVER:?set SERVER to the fake_server binary}
@@ -187,24 +187,45 @@ idle
 grep -qF 'When it is met, call the wake tool with action goal_done and say why' "$LOG/2.req" || fail "declared: round 1: $(cat "$LOG/2.req")"
 printf 'PASS: without a check, the model'"'"'s goal_done ends the goal, declared, not checked\n'
 
-# The wake tool: a loop is refused until the user agreed; a monitor needs no question.
+# The wake tool: a loop or a goal waits for the person's OK and fires nothing until then; approved,
+# it starts and the conversation is told; declined, it ends and the conversation is told. A
+# monitor needs no OK.
 tool_sse wake '{"action":"loop","prompt":"look again","every":"5m"}' > "$T/ask.sse"
-tool_sse wake '{"action":"loop","prompt":"look again","every":"5m","user_agreed":true}' > "$T/agreed.sse"
 tool_sse wake '{"action":"monitor","command":"exec sleep 600"}' > "$T/mon.sse"
-serve "sse:$T/ask.sse" "sse:$S/text.sse" "sse:$T/agreed.sse" "sse:$S/text.sse" "sse:$T/mon.sse" "sse:$S/text.sse"
+tool_sse wake '{"action":"goal","condition":"it is green","check":"exit 1"}' > "$T/goalask.sse"
+serve "sse:$T/ask.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$T/mon.sse" "sse:$S/text.sse" "sse:$T/goalask.sse" "sse:$S/text.sse" "sse:$S/text.sse"
 pic ask 'watch it' > /dev/null 2> "$T/err" || fail "tool: $(cat "$T/err")"
-q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1" | grep -qF 'Not started: ask the user in this conversation first' ||
-    fail "tool: not refused: $(q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1")"
-[ "$(q "SELECT count(*) FROM pic_wake")" = 0 ] || fail "tool: made one"
 SID=$(q "SELECT id FROM pic_session ORDER BY updated_ms DESC LIMIT 1")
-pic ask --session "$SID" 'yes, do' > /dev/null 2> "$T/err" || fail "tool: agreed: $(cat "$T/err")"
-[ "$(q "SELECT kind, creator, every_ms FROM pic_wake WHERE id = 1")" = "loop|model|300000" ] || fail "tool: agreed: $(q 'SELECT kind, creator, every_ms FROM pic_wake')"
-# the loop's first run (a follow-up in the same pic) asks for a monitor, which needs no question
-[ "$(q "SELECT kind, creator FROM pic_wake WHERE id = 2")" = "monitor|model" ] || fail "tool: monitor: $(q 'SELECT kind, creator FROM pic_wake')"
+q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1" | grep -qF "Loop L1 is waiting for the user's OK" ||
+    fail "tool: result: $(q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1")"
+[ "$(q "SELECT kind, creator, state, why FROM pic_wake")" = "loop|model|needs|waiting for your OK" ] || fail "tool: asked: $(q 'SELECT * FROM pic_wake')"
+[ "$(pic loop fire)" = "0 fired" ] || fail "tool: fired before the OK"
+if pic loop resume L1 2> "$T/err"; then fail "tool: resumed without the OK"; fi
+grep -qF 'it waits for your OK' "$T/err" || fail "tool: resume: $(cat "$T/err")"
+[ "$(pic loop --json | grep -c '"asking":true')" = 1 ] || fail "tool: list: $(pic loop --json)"
+[ "$(pic loop approve L1)" = "approved L1" ] || fail "tool: approve"
+[ "$(pic loop approve L1)" = "approved L1" ] || fail "tool: approve again"
+[ "$(q "SELECT state, json_extract(options, '\$.approval') FROM pic_wake WHERE id = 1")" = "active|approved" ] || fail "tool: approved: $(q 'SELECT state, options FROM pic_wake')"
+[ "$(pic loop fire)" = "1 fired" ] || fail "tool: not fired once approved"
+until_sql "SELECT status FROM pic_submission WHERE request_key = 'inbox:wake:1:1'" answered
+idle
+[ "$(q "SELECT state FROM pic_inbox WHERE msg_key = 'approval:1'")" = delivered ] || fail "tool: the message: $(q "SELECT state FROM pic_inbox WHERE msg_key = 'approval:1'")"
+grep -lF '[The user approved loop L1, every 5m: it starts now.]' "$LOG"/*.req > /dev/null || fail "tool: the model was not told"
 pic loop stop L1 > /dev/null
+pic ask --session "$SID" 'and watch' > /dev/null 2> "$T/err" || fail "tool: monitor: $(cat "$T/err")"
+[ "$(q "SELECT kind, creator, state FROM pic_wake WHERE id = 2")" = "monitor|model|active" ] || fail "tool: monitor $(q 'SELECT kind, state FROM pic_wake')"
 pic loop stop M2 > /dev/null
+pic ask --session "$SID" 'and a goal' > /dev/null 2> "$T/err" || fail "tool: goal: $(cat "$T/err")"
+[ "$(q "SELECT kind, state FROM pic_wake WHERE id = 3")" = "goal|needs" ] || fail "tool: goal asked: $(q 'SELECT kind, state FROM pic_wake')"
+[ "$(pic loop decline G3)" = "declined G3" ] || fail "tool: decline"
+[ "$(q "SELECT state, why FROM pic_wake WHERE id = 3")" = "ended|declined" ] || fail "tool: declined: $(q 'SELECT state, why FROM pic_wake WHERE id = 3')"
+[ "$(pic loop fire)" = "0 fired" ] || fail "tool: a declined goal fired"
+[ "$(q "SELECT state FROM pic_inbox WHERE msg_key = 'approval:3'")" = pending ] || fail "tool: the decline's message"
+pic ask --session "$SID" 'next' > /dev/null 2> "$T/err" || fail "tool: next: $(cat "$T/err")"
+[ "$(q "SELECT state FROM pic_inbox WHERE msg_key = 'approval:3'")" = delivered ] || fail "tool: the decline did not reach the next request"
+grep -lF '[The user declined goal G3: it was not started.' "$LOG"/*.req > /dev/null || fail "tool: the model was not told of the decline"
 pic check > /dev/null || fail "tool: integrity"
-printf 'PASS: the wake tool starts a loop only once the user agreed, and a monitor without asking\n'
+printf 'PASS: the model'"'"'s loop or goal waits for the person'"'"'s OK and fires nothing before it; the answer reaches the model; a monitor needs none\n'
 
 [ "$FAULTS" = 1 ] || { printf 'PASS: goal (release: the fault points are dev-only)\n'; exit 0; }
 
@@ -231,4 +252,23 @@ until_goal needs
 grep -qF 'it was interrupted, so its result is unknown.' "$LOG/3.req" || fail "crash: round 2 was not told"
 pic check > /dev/null || fail "crash: integrity"
 printf 'PASS: a check cut off by a crash is never run again, counts as a stall, and the goal goes on\n'
+# A crash on either side of the decision's commit: before, it is still waiting and nothing was
+# sent; after, it is approved once, its message once.
+for at in 1 2; do
+    serve "sse:$T/ask.sse" "sse:$S/text.sse"
+    pic ask 'watch it' > /dev/null 2> "$T/err" || fail "decide $at: $(cat "$T/err")"
+    rc=0
+    env PIC_CRASH_AT="wake_decide:$at" "$PIC" --db "$DB" --workspace "$WS" loop approve L1 > /dev/null 2>&1 || rc=$?
+    [ "$rc" = 77 ] || fail "decide $at: exit $rc"
+    if [ "$at" = 1 ]; then
+        [ "$(q "SELECT state || ' ' || (SELECT count(*) FROM pic_inbox WHERE msg_key = 'approval:1') FROM pic_wake")" = "needs 0" ] || fail "decide 1: $(q 'SELECT state FROM pic_wake')"
+    else
+        [ "$(q "SELECT state || ' ' || (SELECT count(*) FROM pic_inbox WHERE msg_key = 'approval:1') FROM pic_wake")" = "active 1" ] || fail "decide 2: $(q 'SELECT state FROM pic_wake')"
+    fi
+    pic check > /dev/null || fail "decide $at: integrity"
+    [ "$(pic loop approve L1)" = "approved L1" ] || fail "decide $at: again"
+    [ "$(q "SELECT state || ' ' || (SELECT count(*) FROM pic_inbox WHERE msg_key = 'approval:1') FROM pic_wake")" = "active 1" ] || fail "decide $at: after"
+    pic loop stop L1 > /dev/null
+done
+printf 'PASS: a crash at the decision approves once and tells the model once\n'
 printf 'PASS: goal\n'

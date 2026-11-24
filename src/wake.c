@@ -267,9 +267,9 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
     if (sqlite3_prepare_v2(s->db,
                            "INSERT INTO pic_wake(session_id, kind, prompt, every_ms, state, creator, due_ms, created_ms,"
                            " expires_ms, updated_ms, options, command, max_rounds, max_stalls) VALUES (?1, ?2, ?3,"
-                           " iif(?2 = 'loop', ?4, NULL), 'active', ?5, iif(?10, NULL, ?6), ?6, ?7, ?6, nullif(json_patch('{}',"
+                           " iif(?2 = 'loop', ?4, NULL), iif(?16, 'needs', 'active'), ?5, iif(?10, NULL, ?6), ?6, ?7, ?6, nullif(json_patch('{}',"
                            " json_object('model', ?8, 'done', iif(?11, json('true'), NULL), 'restart', iif(?12, json('true'), NULL),"
-                           " 'selfPaced', iif(?15, json('true'), NULL))),"
+                           " 'selfPaced', iif(?15, json('true'), NULL), 'approval', iif(?16, 'asked', NULL))),"
                            " '{}'), ?9, iif(?2 = 'goal', ?13, NULL), iif(?2 = 'goal', ?14, NULL))",
                            -1, &q, NULL) != SQLITE_OK) {
         rc = wake_sql_fail(s);
@@ -294,6 +294,7 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
     sqlite3_bind_int64(q, 13, w->rounds > 0 ? w->rounds : PIC_WAKE_GOAL_ROUNDS);
     sqlite3_bind_int64(q, 14, PIC_WAKE_GOAL_STALLS);
     sqlite3_bind_int(q, 15, !monitor && !goal && !w->every_ms);
+    sqlite3_bind_int(q, 16, w->ask && !monitor);
     sqlite3_bind_int(q, 10, monitor);
     sqlite3_bind_int(q, 11, w->done);
     sqlite3_bind_int(q, 12, w->restart);
@@ -305,6 +306,10 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
         return rc;
     }
     *id = sqlite3_last_insert_rowid(s->db);
+    if (w->ask && !monitor && wake_exec1(s, "UPDATE pic_wake SET why = ?2 WHERE id = ?1", *id, "waiting for your OK") != 0) {
+        pic_rollback(s);
+        return -1;
+    }
     if (monitor) { /* its spool, beside the journal */
         char spool[4200];
         wake_spool(s, *id, spool, sizeof spool);
@@ -356,11 +361,13 @@ int pic_wake_set(pic_store *s, long long id, const char *action, const char *why
     long long now = pic_wake_now_ms(), expires = 0, token = 0;
     long pid = 0;
     const char *to, *sql;
-    int rc;
+    int rc, asked = 0;
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (sqlite3_prepare_v2(s->db, "SELECT state, expires_ms, coalesce(pid, 0), coalesce(pid_started_ms, 0) FROM pic_wake WHERE id = ?",
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT state, expires_ms, coalesce(pid, 0), coalesce(pid_started_ms, 0), state = 'needs' AND"
+                           " coalesce(json_extract(options, '$.approval'), '') = 'asked' FROM pic_wake WHERE id = ?",
                            -1, &q, NULL) != SQLITE_OK) {
         rc = wake_sql_fail(s);
         pic_rollback(s);
@@ -372,6 +379,7 @@ int pic_wake_set(pic_store *s, long long id, const char *action, const char *why
         expires = sqlite3_column_int64(q, 1);
         pid = (long)sqlite3_column_int64(q, 2);
         token = sqlite3_column_int64(q, 3);
+        asked = sqlite3_column_int(q, 4);
     }
     sqlite3_finalize(q);
     if (state[0] && strcmp(state, "ended") == 0 && strcmp(action, "stop") == 0) { /* stopped already: the same answer */
@@ -388,6 +396,10 @@ int pic_wake_set(pic_store *s, long long id, const char *action, const char *why
         why = why ? why : "paused";
         sql = "UPDATE pic_wake SET state = ?2, why = ?3, updated_ms = ?4 WHERE id = ?1";
     } else if (strcmp(action, "resume") == 0) {
+        if (asked) {
+            pic_rollback(s);
+            return wake_fail(s, 1, "it waits for your OK: approve or decline it");
+        }
         if (now >= expires) {
             pic_rollback(s);
             return wake_fail(s, 1, "it has expired: loops, monitors and goals end after 7 days");
@@ -435,6 +447,107 @@ int pic_wake_set(pic_store *s, long long id, const char *action, const char *why
         wake_mon->stop(pid, token);
     }
     return 0;
+}
+
+int pic_wake_decide(pic_store *s, long long id, int approve) {
+    sqlite3_stmt *q = NULL;
+    char session[64] = "", kind[16] = "", *line = NULL, key[64], sender[64], got[64], st[16];
+    long long now = pic_wake_now_ms(), every = 0;
+    int asked = 0, done = 0, rc = -1;
+    pic_inbox_msg m;
+    if (pic_begin_outer(s) != 0) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT session_id, kind, coalesce(every_ms, 0), state = 'needs' AND coalesce(json_extract(options,"
+                           " '$.approval'), '') = 'asked', coalesce(json_extract(options, '$.approval'), '') FROM pic_wake WHERE id = ?",
+                           -1, &q, NULL) != SQLITE_OK) {
+        rc = wake_sql_fail(s);
+        goto out;
+    }
+    sqlite3_bind_int64(q, 1, id);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        (void)snprintf(session, sizeof session, "%s", (const char *)sqlite3_column_text(q, 0));
+        (void)snprintf(kind, sizeof kind, "%s", (const char *)sqlite3_column_text(q, 1));
+        every = sqlite3_column_int64(q, 2);
+        asked = sqlite3_column_int(q, 3);
+        done = strcmp((const char *)sqlite3_column_text(q, 4), approve ? "approved" : "declined") == 0;
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (done) { /* decided so already: the same answer */
+        pic_rollback(s);
+        return 0;
+    }
+    if (!asked) {
+        rc = wake_fail(s, 1, "it is not waiting for an OK");
+        goto out;
+    }
+    {
+        char text[300], ev[24];
+        pic_wake_every_text(every, ev, sizeof ev);
+        if (approve) {
+            (void)snprintf(text, sizeof text, "[The user approved %s %c%lld%s%s: it starts now.]", kind, kind[0] == 'g' ? 'G' : 'L', id,
+                           kind[0] == 'l' ? ", every " : "", kind[0] == 'l' ? ev : "");
+        } else {
+            (void)snprintf(text, sizeof text, "[The user declined %s %c%lld: it was not started. Do not start it again unless they ask.]",
+                           kind, kind[0] == 'g' ? 'G' : 'L', id);
+        }
+        if (sqlite3_prepare_v2(s->db, "SELECT json_object('type', 'steer', 'message', ?1)", -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, text, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                line = strdup((const char *)sqlite3_column_text(q, 0));
+            }
+        }
+        sqlite3_finalize(q);
+        q = NULL;
+    }
+    if (!line) {
+        rc = wake_fail(s, -1, "out of memory");
+        goto out;
+    }
+    (void)snprintf(key, sizeof key, "approval:%lld", id);
+    (void)snprintf(sender, sizeof sender, "approval:%lld", id);
+    memset(&m, 0, sizeof m);
+    m.session = session;
+    m.key = key;
+    m.line = line;
+    m.sender = sender;
+    m.expires_s = PIC_INBOX_MAX_SECONDS; /* it joins the next request there, whenever that is */
+    if ((rc = pic_inbox_accept(s, &m, got, sizeof got, st, sizeof st)) != 0) {
+        rc = rc < 0 ? -1 : 1;
+        goto out;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "UPDATE pic_wake SET state = iif(?2, 'active', 'ended'), why = iif(?2, NULL, 'declined'), updated_ms = ?3,"
+                           " due_ms = iif(?2 AND kind IN ('loop', 'goal'), ?3, due_ms), options = json_set(options, '$.approval',"
+                           " iif(?2, 'approved', 'declined')) WHERE id = ?1",
+                           -1, &q, NULL) != SQLITE_OK) {
+        rc = wake_sql_fail(s);
+        goto out;
+    }
+    sqlite3_bind_int64(q, 1, id);
+    sqlite3_bind_int(q, 2, approve);
+    sqlite3_bind_int64(q, 3, now);
+    rc = sqlite3_step(q) == SQLITE_DONE ? 0 : wake_sql_fail(s);
+    sqlite3_finalize(q);
+    q = NULL;
+    if (rc != 0) {
+        goto out;
+    }
+    pic_fault("wake_decide");
+    if (pic_commit(s) != 0) {
+        rc = -1;
+        goto out;
+    }
+    pic_fault("wake_decide");
+    pic_inbox_ring(s, session);
+    free(line);
+    return 0;
+out:
+    pic_rollback(s);
+    free(line);
+    return rc;
 }
 
 int pic_wake_pause_all(pic_store *s, const char *session, const char *why, int *count) {
@@ -1471,7 +1584,8 @@ char *pic_wake_list(pic_store *s, const char *session, int all) {
             "SELECT json_group_array(json_object('id', w.id, 'name', upper(substr(w.kind, 1, 1)) || w.id, 'kind', w.kind,"
             " 'session', w.session_id, 'prompt', w.prompt, 'command', w.command, 'everyMs', w.every_ms, 'state', w.state, 'why', w.why,"
             " 'creator', w.creator, 'fires', w.fires, 'dueMs', w.due_ms, 'firedMs', w.fired_ms, 'createdMs', w.created_ms,"
-            " 'expiresMs', w.expires_ms, 'rounds', w.rounds, 'maxRounds', w.max_rounds, 'stalls', w.stalls, 'cost', " WAKE_SPEND_SQL("w", "pic_cost.total") ", 'tokens',"
+            " 'expiresMs', w.expires_ms, 'asking', json(iif(w.state = 'needs' AND coalesce(json_extract(w.options, '$.approval'), '')"
+            " = 'asked', 'true', 'false')), 'rounds', w.rounds, 'maxRounds', w.max_rounds, 'stalls', w.stalls, 'cost', " WAKE_SPEND_SQL("w", "pic_cost.total") ", 'tokens',"
             " " WAKE_SPEND_SQL("w", "pic_tokens.totalTokens") ", 'waiting', json(iif(" WAKE_WAITING_SQL("w") ", 'true', 'false')),"
             " 'late', json(iif(w.state = 'active' AND NOT " WAKE_WAITING_SQL("w") " AND w.due_ms < ?1 - ?3, 'true', 'false'))))"
             " FROM (SELECT * FROM pic_wake WHERE (?2 IS NULL OR session_id = ?2) AND (?4 OR state != 'ended') ORDER BY id) w",
@@ -1691,7 +1805,9 @@ static int wake_action(pic_rpc_call *c, const char *action) {
         return -1;
     }
     if (wake_open(c, &s, 0) == 0) {
-        if (pic_wake_resolve(&s, name, &id) != 0 || pic_wake_set(&s, id, action, NULL) != 0) {
+        if (pic_wake_resolve(&s, name, &id) != 0 ||
+            (strcmp(action, "approve") == 0 || strcmp(action, "decline") == 0 ? pic_wake_decide(&s, id, action[0] == 'a')
+                                                                                : pic_wake_set(&s, id, action, NULL)) != 0) {
             (void)snprintf(c->err, sizeof c->err, "%s", s.err);
         } else {
             sqlite3_stmt *q = NULL;
@@ -1713,6 +1829,8 @@ static int wake_action(pic_rpc_call *c, const char *action) {
 static int rpc_pause_wake(pic_rpc_call *c) { return wake_action(c, "pause"); }
 static int rpc_resume_wake(pic_rpc_call *c) { return wake_action(c, "resume"); }
 static int rpc_stop_wake(pic_rpc_call *c) { return wake_action(c, "stop"); }
+static int rpc_approve_wake(pic_rpc_call *c) { return wake_action(c, "approve"); }
+static int rpc_decline_wake(pic_rpc_call *c) { return wake_action(c, "decline"); }
 
 static int rpc_pause_wakes(pic_rpc_call *c) {
     pic_store s;
@@ -1747,5 +1865,9 @@ const pic_rpc_command pic_resume_wake_rpc = {"resume_wake", "resume a paused loo
                                              PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_resume_wake};
 const pic_rpc_command pic_stop_wake_rpc = {"stop_wake", "end a loop, monitor or goal by id",
                                            PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_stop_wake};
+const pic_rpc_command pic_approve_wake_rpc = {"approve_wake", "start a loop or goal the model asked for, by id",
+                                              PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_approve_wake};
+const pic_rpc_command pic_decline_wake_rpc = {"decline_wake", "refuse a loop or goal the model asked for, by id",
+                                              PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_decline_wake};
 const pic_rpc_command pic_pause_wakes_rpc = {"pause_wakes", "pause every loop, monitor and goal of the conversation (/stop)",
                                              PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_pause_wakes};

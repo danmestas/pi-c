@@ -139,7 +139,8 @@ works beside the pic that runs it, the terminal included.
 - `pic loop [--session ID] [EVERY] PROMPT`: a loop ([loops](../manual/loops.md)): PROMPT now, then
   every EVERY (`90s`, `5m`, `1h30m`, `1d`; at least a minute; 10 minutes when not given), in that
   conversation or a new one, for 7 days. `pic loop [--session ID] [--all] [--json]` lists them;
-  `pic loop pause|resume|stop ID` acts on one (`L1`); `pic loop fire` fires what is due now and
+  `pic loop pause|resume|stop ID` acts on one (`L1`), and `pic loop approve|decline ID` answers one
+  the model asked for; `pic loop fire` fires what is due now and
   starts its requests, as an open terminal and `pic remote` do on their own.
 - `pic monitor [--session ID] [--done] [--restart] COMMAND`: a monitor
   ([monitors](../manual/loops.md#monitors)): COMMAND runs in the workspace, detached, and each new

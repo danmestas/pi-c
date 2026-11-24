@@ -77,4 +77,6 @@ mode](../manual/rpc.md).
 | `pause_wake` | pic's: `id` (`L1`); `data.wake`, `data.wakes` |
 | `resume_wake` | pic's: `id`; it keeps its due time, so one paused past it runs at once |
 | `stop_wake` | pic's: `id`; it ends for good |
+| `approve_wake` | pic's: `id`: a loop or goal the model asked for (listed with `asking` true) starts, and the conversation is told |
+| `decline_wake` | pic's: `id`: it ends, declined, and the conversation is told |
 | `pause_wakes` | pic's: `session`: every loop of the conversation paused (`/stop`); `data.paused`, `data.wakes` |

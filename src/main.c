@@ -2113,12 +2113,16 @@ static int loop_command(const char *db, const char *workspace, const char *model
             printf("%d fired\n", fired);
             rc = 0;
         }
-    } else if (argc - k == 2 && (strcmp(argv[k], "pause") == 0 || strcmp(argv[k], "resume") == 0 || strcmp(argv[k], "stop") == 0)) {
+    } else if (argc - k == 2 && (strcmp(argv[k], "pause") == 0 || strcmp(argv[k], "resume") == 0 || strcmp(argv[k], "stop") == 0 ||
+                                 strcmp(argv[k], "approve") == 0 || strcmp(argv[k], "decline") == 0)) {
         long long id = 0;
-        if (pic_wake_resolve(&s, argv[k + 1], &id) != 0 || pic_wake_set(&s, id, argv[k], NULL) != 0) {
+        int decide = strcmp(argv[k], "approve") == 0 || strcmp(argv[k], "decline") == 0;
+        if (pic_wake_resolve(&s, argv[k + 1], &id) != 0 ||
+            (decide ? pic_wake_decide(&s, id, argv[k][0] == 'a') : pic_wake_set(&s, id, argv[k], NULL)) != 0) {
             fprintf(stderr, "pic: %s: %s\n", argv[k + 1], s.err);
         } else {
-            printf("%s %s\n", strcmp(argv[k], "pause") == 0 ? "paused" : strcmp(argv[k], "resume") == 0 ? "resumed" : "stopped",
+            printf("%s %s\n", strcmp(argv[k], "pause") == 0 ? "paused" : strcmp(argv[k], "resume") == 0 ? "resumed"
+                               : strcmp(argv[k], "approve") == 0 ? "approved" : strcmp(argv[k], "decline") == 0 ? "declined" : "stopped",
                    argv[k + 1]);
             rc = 0;
         }
@@ -3666,7 +3670,7 @@ static const pic_rpc_command *const rpc_commands[] = {
     &pic_get_scoped_rpc,  &pic_set_scoped_rpc,  &pic_get_recent_rpc,  &pic_report_bug_rpc,  &pic_get_phones_rpc,   &pic_get_hooks_rpc,
     &pic_proc_start_rpc,  &pic_proc_end_rpc,    &pic_get_endpoints_rpc, &pic_add_endpoint_rpc, &pic_remove_endpoint_rpc,
     &pic_refresh_endpoints_rpc, &pic_get_wakes_rpc, &pic_create_wake_rpc, &pic_pause_wake_rpc, &pic_resume_wake_rpc,
-    &pic_stop_wake_rpc,   &pic_pause_wakes_rpc};
+    &pic_stop_wake_rpc,   &pic_pause_wakes_rpc, &pic_approve_wake_rpc, &pic_decline_wake_rpc};
 
 /* The terminal interface's commands: answered here, in this process, by the registry. */
 static pic_rpc_host tui_host;

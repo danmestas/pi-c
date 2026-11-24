@@ -350,8 +350,9 @@ typedef struct {
         char name[16], kind[12], state[12], why[160], prompt[96];
         long long every, due, fires, rounds, max_rounds;
         double cost;
-        int late, waiting;
+        int late, waiting, asking;
     } wk[8];
+    char wk_asked[8][16]; /* the wakes whose OK was asked for here already (OV_APPROVE) */
     int wk_n, wk_seen;    /* wk_seen: the list has been read once, so a change is news */
     long wk_at;           /* when it was read (monotonic ms) */
     long long wk_skew;    /* the wakes' clock less this monotonic one */
@@ -396,7 +397,7 @@ typedef struct {
 #define QUIT_WINDOW_MS 800
 
 enum { OV_NONE, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK, OV_LOGIN, OV_LOGIN_PROVIDER,
-       OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM, OV_REMOTE, OV_WAKES };
+       OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM, OV_REMOTE, OV_WAKES, OV_APPROVE };
 /* /login's steps after the overlays: a key, the store's passphrase (new, and again), a sign-in. */
 enum { LG_NONE, LG_KEY, LG_PASS, LG_PASS_NEW, LG_PASS_AGAIN, LG_WAIT, LG_OFFER };
 
@@ -6407,6 +6408,8 @@ static void wk_load(app *a, const char *data, int tell) {
         w->late = jnum(a, data, path) != 0;
         (void)snprintf(path, sizeof path, "$.wakes[%d].waiting", i);
         w->waiting = jnum(a, data, path) != 0;
+        (void)snprintf(path, sizeof path, "$.wakes[%d].asking", i);
+        w->asking = jnum(a, data, path) != 0;
         (void)snprintf(path, sizeof path, "$.wakes[%d].cost", i);
         if ((v = jget(a, data, path))) {
             w->cost = strtod(v, NULL);
@@ -6425,6 +6428,32 @@ static void wk_load(app *a, const char *data, int tell) {
         if (strcmp(was, "active") == 0 && strcmp(w->state, "paused") == 0 && strstr(w->why, "during its run")) {
             notice(a, YELLOW, "\xe2\x96\xa0 Stopped. %s %s is paused.  /loop resume %s \xc2\xb7 /loop stop %s", wk_Word(w->kind), w->name,
                    w->name, w->name);
+        } else if (w->asking) {
+            /* the model asked for it: the person says yes or no, once, in a one-line prompt */
+            int seen = 0;
+            for (int k = 0; k < 8; k++) {
+                seen |= strcmp(a->wk_asked[k], w->name) == 0;
+            }
+            if (!seen && !a->ov && !a->sp.on && !a->au.on && !a->mp_open) {
+                char title[300], every[16];
+                for (int k = 0; k < 8; k++) {
+                    if (!a->wk_asked[k][0] || k == 7) {
+                        (void)snprintf(a->wk_asked[k], sizeof a->wk_asked[k], "%s", w->name);
+                        break;
+                    }
+                }
+                wk_every(w->every, every, sizeof every);
+                if (strcmp(w->kind, "goal") == 0) {
+                    (void)snprintf(title, sizeof title, "The model wants to start goal %s: '%.120s'.", w->name, w->prompt);
+                } else {
+                    (void)snprintf(title, sizeof title, "The model wants to start loop %s: every %s '%.120s'.", w->name, every, w->prompt);
+                }
+                ov_open(a, OV_APPROVE, title, "y start \xc2\xb7 n no \xc2\xb7 esc later (/loop approve or decline it)");
+                ov_add(a, "Yes, start it", "yes", 0);
+                ov_add(a, "No", "no", 0);
+                ov_refilter(a);
+                a->ov_data = strdup(w->name);
+            }
         } else if (strcmp(w->state, "needs") == 0 && strcmp(was, "needs") != 0) {
             notice(a, YELLOW, "\xe2\x96\xa0 %s %s needs you: %s.  /loop resume %s \xc2\xb7 /loop stop %s", wk_Word(w->kind), w->name,
                    w->why, w->name, w->name);
@@ -6485,7 +6514,7 @@ static void wk_mark(const app *a, char *out, size_t cap) {
         return;
     }
     if (!next && a->wk_n == 1) {
-        (void)snprintf(out, cap, "%s %s %s", wk_word(a->wk[0].kind), a->wk[0].name, a->wk[0].state);
+        (void)snprintf(out, cap, "%s %s %s", wk_word(a->wk[0].kind), a->wk[0].name, a->wk[0].asking ? "waits for your OK" : a->wk[0].state);
     } else if (!next) {
         (void)snprintf(out, cap, "%d loops paused", a->wk_n);
     } else {
@@ -6525,7 +6554,7 @@ static void wk_open(app *a) {
     if (cost >= 0.005) {
         (void)snprintf(title, sizeof title, "Running on their own   $%.2f spent", cost);
     }
-    ov_open(a, OV_WAKES, title, "p pause \xc2\xb7 r resume \xc2\xb7 s stop \xc2\xb7 a pause all \xc2\xb7 esc close");
+    ov_open(a, OV_WAKES, title, "p pause \xc2\xb7 r resume \xc2\xb7 s stop \xc2\xb7 a pause all \xc2\xb7 y/n answer the model \xc2\xb7 esc close");
     for (int i = 0; i < a->wk_n; i++) {
         const struct app_wake *w = &a->wk[i];
         char row[320], every[16], when[64];
@@ -6557,9 +6586,24 @@ static void wk_open(app *a) {
     ov_refilter(a);
 }
 
+/* The person's answer to a loop or goal the model asked for. */
+static void wk_decide(app *a, const char *name, int yes) {
+    char err[PIC_ERR_CAP] = "", *m = cl_member("id", name), *data = cl_ask(yes ? "approve_wake" : "decline_wake", m ? m : "", err, sizeof err);
+    free(m);
+    if (!data) {
+        notice(a, RED, "%s: %s", name, err);
+        return;
+    }
+    wk_load(a, data, 0);
+    free(data);
+    a->wk_at = 0; /* approved: its first run, at the next tick */
+    notice(a, DIM, yes ? "%s approved: it starts now." : "%s declined: it will not run.", name);
+}
+
 /* p, r, s on the list's chosen row; a for all of them. */
 static void wk_key(app *a, char c) {
-    const char *type = c == 'p' ? "pause_wake" : c == 'r' ? "resume_wake" : c == 's' ? "stop_wake" : c == 'a' ? "pause_wakes" : NULL;
+    const char *type = c == 'p' ? "pause_wake" : c == 'r' ? "resume_wake" : c == 's' ? "stop_wake" : c == 'a' ? "pause_wakes"
+                       : c == 'y' ? "approve_wake" : c == 'n' ? "decline_wake" : NULL;
     char err[PIC_ERR_CAP] = "", *data, *m;
     int sel = a->ov_sel;
     if (!type || (c != 'a' && !a->ov_m)) {
@@ -6595,6 +6639,13 @@ static void wk_command(app *a, const char *arg) {
         } else {
             wk_open(a);
         }
+        return;
+    }
+    if (sp && !strchr(sp + 1, ' ') && sp[1] &&
+        ((first == 7 && (strncmp(arg, "approve", 7) == 0 || strncmp(arg, "decline", 7) == 0)))) {
+        char name[32];
+        (void)snprintf(name, sizeof name, "%s", sp + 1);
+        wk_decide(a, name, arg[0] == 'a');
         return;
     }
     if (sp && !strchr(sp + 1, ' ') && sp[1] &&
@@ -6717,7 +6768,8 @@ static void wk_goal(app *a, const char *arg) {
         wk_command(a, "");
         return;
     }
-    if (strcmp(arg, "pause") == 0 || strcmp(arg, "resume") == 0 || strcmp(arg, "clear") == 0) {
+    if (strcmp(arg, "pause") == 0 || strcmp(arg, "resume") == 0 || strcmp(arg, "clear") == 0 || strcmp(arg, "approve") == 0 ||
+        strcmp(arg, "decline") == 0) {
         char line[64];
         if (!goal) {
             notice(a, RED, "this conversation has no goal: /goal CONDITION starts one");
@@ -6857,6 +6909,13 @@ static void ov_enter(app *a) {
     }
     if (a->ov == OV_WAKES) {
         ov_free(a);
+        return;
+    }
+    if (a->ov == OV_APPROVE) {
+        char name[16];
+        (void)snprintf(name, sizeof name, "%s", a->ov_data ? a->ov_data : "");
+        ov_free(a);
+        wk_decide(a, name, row == 0); /* "Yes, start it" is the first row */
         return;
     }
     if (a->ov == OV_REWIND) {
@@ -7191,6 +7250,13 @@ static void overlay_key(app *a, const tui_key *k) {
             }
         } else if (a->ov == OV_WAKES) {
             wk_key(a, k->text[0]);
+        } else if (a->ov == OV_APPROVE) { /* y / n */
+            char name[16];
+            (void)snprintf(name, sizeof name, "%s", a->ov_data ? a->ov_data : "");
+            if (k->text[0] == 'y' || k->text[0] == 'Y' || k->text[0] == 'n' || k->text[0] == 'N') {
+                ov_free(a);
+                wk_decide(a, name, k->text[0] == 'y' || k->text[0] == 'Y');
+            }
         } else if (a->ov == OV_SHARE) { /* y / N */
             if (k->text[0] == 'y' || k->text[0] == 'Y') {
                 share_run(a);
