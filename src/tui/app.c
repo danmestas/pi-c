@@ -3663,11 +3663,14 @@ static void use_model(app *a, int i, int explicit_save) {
 /* Opens the picker; a fresher catalog is fetched in the background, as Pi
  * does when its selector opens. */
 /* Starts the background catalog refresh unless one runs or the catalog is
- * offline (PIC_MODEL_CATALOG=offline, where the child would do nothing).
+ * offline (the setting, or PIC_MODEL_CATALOG=offline, where the child would do nothing).
  * 1 when one is running now. */
 static int refresh_catalog(app *a) {
     const char *mode = getenv("PIC_MODEL_CATALOG");
-    if (!a->refreshing && !(mode && strcmp(mode, "offline") == 0)) {
+    char *offline = a->refreshing ? NULL : cl_setting("offline");
+    int off = (mode && strcmp(mode, "offline") == 0) || (offline && strcmp(offline, "true") == 0);
+    free(offline);
+    if (!a->refreshing && !off) {
         const char *args[] = {"models", "--refresh", "--json", NULL};
         if (spawn(a, &a->refresh, args) == 0) {
             a->refreshing = 1;
@@ -7069,7 +7072,10 @@ static int key_pick_provider(void *ctx, const char *provider) {
  * ten minutes; starting up checks the active one, and gives up on it after two seconds. */
 static int keychk_start(app *a, const char *const *args, long limit_ms) {
     const char *off = getenv("PIC_NO_KEY_CHECKS");
-    if (off && *off) { /* a test seam: no check goes out on its own */
+    char *offline = cl_setting("offline");
+    int none = (off && *off) || (offline && strcmp(offline, "true") == 0); /* PIC_NO_KEY_CHECKS: a test seam */
+    free(offline);
+    if (none) { /* no check goes out on its own */
         return 0;
     }
     if (a->keychk_on) {
@@ -7211,23 +7217,29 @@ static void key_chosen(app *a, const char *id) {
 typedef struct {
     const char *skip;
     char best[PIC_CRED_LABEL_CAP];
-    int best_bad;
+    long long best_rank;
     long long now;
 } kp_pick;
 
-/* The key the prompt offers instead: another of the provider's, one not known to be bad first. */
+/* The key the prompt offers instead: another of the provider's, the one whose request was
+ * answered last first, then one a check said valid, then one never checked; never one whose
+ * last request failed (refused, no credit, limited still). The first in the store's order
+ * wins a tie. */
 static int kp_pick_entry(void *ctx, const pic_cred_entry *e) {
     kp_pick *k = ctx;
     pic_key_health h;
-    int bad;
+    long long rank;
     if (strcmp(e->label, k->skip) == 0) {
         return 0;
     }
     (void)pic_cred_health_of(e->name, &h);
-    bad = pic_cred_key_bad(&h, k->now);
-    if (!k->best[0] || (k->best_bad && !bad)) {
+    if (pic_cred_key_bad(&h, k->now)) {
+        return 0;
+    }
+    rank = h.answered_ms > 0 ? 2 + h.answered_ms : h.state == PIC_KEY_OK ? 1 : 0;
+    if (!k->best[0] || rank > k->best_rank) {
         (void)snprintf(k->best, sizeof k->best, "%s", e->label);
-        k->best_bad = bad;
+        k->best_rank = rank;
     }
     return 0;
 }

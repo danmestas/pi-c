@@ -140,9 +140,11 @@ static void kp_apply(kp_job *j) {
         /* A models list cannot say that credit came back or a limit lifted: what a real
          * failure taught stays until a reply, or a check that reports a balance, says otherwise. */
         if (!h.has_remaining && (before.state == PIC_KEY_CREDIT || (before.state == PIC_KEY_LIMITED && before.until_ms > now))) {
-            (void)pic_cred_health_probed(j->name, now, 0, "");
+            before.probed_ms = before.valid_ms = now; /* both facts kept: valid, and the failure */
+            (void)pic_cred_health_note(j->name, &before);
             return;
         }
+        h.valid_ms = now;
         (void)pic_cred_health_note(j->name, &h);
         return;
     }
@@ -257,6 +259,9 @@ int pic_keyprobe(const pic_keyprobe_opts *o) {
     int *taken;
     if (!pic_userdb(NULL, 0)) {
         return -1;
+    }
+    if (pic_offline()) {
+        return 0;
     }
     memset(&g, 0, sizeof g);
     g.o = o;

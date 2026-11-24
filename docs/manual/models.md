@@ -65,7 +65,8 @@ Shift+Tab cycles levels in the terminal interface.
 ## The catalog and models.json
 
 The model list is Pi's catalog: a snapshot built into pic, refreshed from pi.dev when it is newer.
-`PIC_MODEL_CATALOG=offline` never fetches it. Models and providers of your own go in
+`PIC_MODEL_CATALOG=offline` never fetches it, and neither does the setting `offline` (`pic settings
+offline true`), which also stops the free checks of keys. Models and providers of your own go in
 `~/.pic/models.json` (Pi's `~/.pi/agent/models.json` is read when pic has none), in Pi's format;
 `PIC_MODELS_FILE` names another file. A key written there comes before the provider's variable and
 the credential store ([credentials](credentials.md)).

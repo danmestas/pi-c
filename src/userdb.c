@@ -78,7 +78,8 @@ static const char schema[] =
      * never holding key text. */
     "CREATE TABLE IF NOT EXISTS picu_credential_health(name TEXT PRIMARY KEY, state TEXT NOT NULL"
     " CHECK(state IN ('ok', 'invalid', 'credit', 'limited', 'transient', 'other')), reason TEXT, status INTEGER,"
-    " until_ms INTEGER, checked_ms INTEGER NOT NULL, remaining REAL, unit TEXT, probed_ms INTEGER);"
+    " until_ms INTEGER, checked_ms INTEGER NOT NULL, remaining REAL, unit TEXT, probed_ms INTEGER, answered_ms INTEGER,"
+    " valid_ms INTEGER);"
     /* Remote control (docs/design/remote-protocol.md): pic's keys (static, vapid, mailbox; the
      * public half in the clear, the secret sealed under the credential store's key with the AAD
      * remote-key:NAME) and the paired phones (a JSON object sealed with the AAD remote-device:
@@ -188,10 +189,13 @@ static int credential_kinds(sqlite3 *db) {
 }
 
 /* A picu_credential_health made before free checks has no unit (what
- * remaining is counted in) or probed_ms (when a check last ran). */
+ * remaining is counted in) or probed_ms (when a check last ran); one made
+ * before the swap prompt ordered keys, no answered_ms (a request's reply
+ * came back) or valid_ms (a check said valid). */
 static int health_columns(sqlite3 *db) {
-    static const char *const cols[][2] = {{"unit", "TEXT"}, {"probed_ms", "INTEGER"}};
-    for (size_t i = 0; i < 2; i++) {
+    static const char *const cols[][2] = {
+        {"unit", "TEXT"}, {"probed_ms", "INTEGER"}, {"answered_ms", "INTEGER"}, {"valid_ms", "INTEGER"}};
+    for (size_t i = 0; i < sizeof cols / sizeof cols[0]; i++) {
         sqlite3_stmt *q = NULL;
         int have = 0;
         if (sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info('picu_credential_health') WHERE name = ?1", -1, &q,
@@ -382,6 +386,13 @@ char *pic_setting(const char *key) {
     }
     sqlite3_finalize(q);
     return out;
+}
+
+int pic_offline(void) {
+    char *v = pic_setting("offline");
+    int on = v && strcmp(v, "true") == 0;
+    free(v);
+    return on;
 }
 
 int pic_model_remember(const char *model) {

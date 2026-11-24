@@ -82,7 +82,7 @@ expect ! out of credit: default
 send again\r
 expect Limited until
 expect w  wait and continue
-expect s  switch key
+expect m  another model
 send w
 expect Waiting until
 wait 800
@@ -106,6 +106,7 @@ wait 200
 send \x04\x04
 expect pic: conversation
 EOF
+grep -aq 's  switch key' "$T/prompt.tx" && fail "prompt: offered a key that is out of credit"
 [ "$(requests)" = 4 ] || fail "prompt: $(requests) requests (a refusal was sent again without a choice)"
 [ "$(sent_key 1)" = "$K1" ] && [ "$(sent_key 2)" = "$K2" ] || fail "prompt: s did not retry with the other key"
 [ "$("$SQLITE3" "$T/j" "SELECT group_concat(state || ':' || coalesce(credential, '-'), ',') FROM (SELECT * FROM pic_generation ORDER BY id)")" = \
@@ -116,6 +117,53 @@ EOF
 ! grep -aqF -- "$K1" "$T/prompt.tx" && ! grep -aqF -- "$K2" "$T/prompt.tx" || fail "a key reached the screen"
 printf 'PASS: the swap prompt: s retries with the other key, w waits, l opens the login, Esc stops; never on its own\n'
 printf 'PASS: the footer names the key and warns of a dead one; /key lists the keys with their state\n'
+
+# The key the prompt offers: the one whose request was answered last, before one never checked,
+# never one whose last request failed (here Anthropic's usage limit, which once read as nothing).
+kill "$spid" 2>/dev/null || :
+wait "$spid" 2>/dev/null || :
+rm -rf "$T/log" "$T/port"
+mkdir "$T/log"
+regain=$(perl -MPOSIX=strftime -e 'print strftime("%Y-%m-%d", gmtime(time + 9 * 86400))')
+printf '{"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits. You will regain access on %s at 00:00 UTC."}}' \
+    "$regain" > "$T/usage.json"
+# 1 default's usage limit, 2 good's reply, 3 last's spent credit, 4 good's reply after s
+"$SERVER" "$T/port" "$T/log" 120 "status:400:$T/usage.json" "sse:$S/text.sse" "status:402:$T/billing.json" "sse:$S/text.sse" &
+spid=$!
+i=0
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
+printf '{"providers":{"spare":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$SPARE_API_KEY","models":[{"id":"m","contextWindow":200000,"cost":{"input":3,"output":15}}]}}}' \
+    "$(cat "$T/port")" > "$T/models.json"
+for k in default fresh good last; do
+    printf 'pic-keyprompt-%s-%s\n' "$k" "$$" | PIC_TEST_PASSPHRASE="$PASS" "$PIC" --db "$T/j2" --workspace "$T/ws" auth login spare \
+        --api-key $([ "$k" = default ] || echo "--as $k") > /dev/null 2> "$T/login.err" || fail "login spare $k: $(cat "$T/login.err")"
+done
+for k in default good; do
+    PIC_TEST_PASSPHRASE="$PASS" "$PIC" --db "$T/j2" --workspace "$T/ws" --model spare/m --key "$k" -p x > /dev/null 2> "$T/$k.err" < /dev/null || :
+done
+grep -q 'The key "default" for spare is limited until' "$T/default.err" || fail "usage limit: $(cat "$T/default.err")"
+PIC_TEST_PASSPHRASE="$PASS" "$PIC" --db "$T/j2" --workspace "$T/ws" auth use spare last > /dev/null || fail "auth use last"
+"$DRIVE" "$T/order.tx" 100 30 "$PIC" --tui-mode regular --db "$T/j2" --workspace "$T/ws" --model spare/m <<EOF ||
+expect pic spare/m
+send hello\r
+expect Passphrase for pic's credential store:
+send $PASS\r
+expect The key "last" is out of credit. Nothing was lost.
+expect s  retry with "good"
+expect esc  stop
+waitfile \$T/log/3.req
+wait 300
+send s
+expect Requests to spare use the key "good" now.
+expect Hello, "world"
+send \x04\x04
+expect pic: conversation
+EOF
+    fail "order: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/order.tx" | grep -v '^\s*$' | tail -12)"
+[ "$(requests)" = 4 ] || fail "order: $(requests) requests"
+[ "$(sent_key 4)" = "pic-keyprompt-good-$$" ] || fail "order: s did not retry with the key that answered last"
+! grep -aq 'retry with "default"' "$T/order.tx" && ! grep -aq 'retry with "fresh"' "$T/order.tx" || fail "order: offered the wrong key"
+printf 'PASS: the prompt offers the key that answered last, never one whose last request failed\n'
 
 # A model named by its bare claude- id: the footer and /key find its provider (anthropic).
 "$DRIVE" "$T/bare.tx" 100 30 "$PIC" --tui-mode regular --db "$T/j" --workspace "$T/ws" --model claude-sonnet-4-5 <<EOF ||

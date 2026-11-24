@@ -43,6 +43,9 @@ int pic_projects_each(int (*fn)(void *ctx, const pic_project *p), void *ctx);
 char *pic_setting(const char *key);
 /* Sets KEY (VALUE NULL removes it). 0 or -1. */
 int pic_setting_set(const char *key, const char *value);
+/* Whether the setting offline is true: no request goes out but a provider's
+ * replies (no model catalog fetch, no free check of a key). */
+int pic_offline(void);
 /* Saves MODEL as the model new conversations start on, and remembers that it was a choice
  * (setting lastModel) so the first screen can say so. 0 or -1. */
 int pic_model_remember(const char *model);

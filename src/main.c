@@ -1393,6 +1393,9 @@ static int auth_status(int argc, char **argv) {
         fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
         return 1;
     }
+    if (check && probe.force && pic_offline()) {
+        fputs("pic: offline is on, so no key was checked (pic settings --unset offline)\n", stderr);
+    }
     if (check && pic_keyprobe(&probe) < 0) {
         fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
         return 1;

@@ -187,6 +187,55 @@ status st6
 grep -q '^fake  *second\*  *API key  *valid, checked just now' "$T/out/st6.out" || fail "st6: $(cat "$T/out/st6.out")"
 printf 'PASS: refused, out of credit (402, quota 429, 400) and limited are not retried; a short 429 is\n'
 
+# Spent keys as the providers word it (seen 2026-11-24): Anthropic's spend limit, a 400 naming the
+# day access comes back (limited until then), and OpenAI's spent prepaid credit, a 429 with a short
+# Retry-After (out of credit). Neither is retried. A free check that says valid since keeps both.
+regain=$(perl -MPOSIX=strftime -e 'print strftime("%Y-%m-%d", gmtime(time + 9 * 86400))')
+day=$(LC_ALL=C perl -MPOSIX=strftime -e '@t = gmtime(time + 9 * 86400); print strftime("%b ", @t), $t[3]')
+printf '{"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits. You will regain access on %s at 00:00 UTC."},"request_id":"req_011"}' \
+    "$regain" > "$T/usage.json"
+printf '{"error":{"message":"You have no credits remaining. Add credits to continue using the API.","type":"invalid_request_error","param":null,"code":"credit_balance_exhausted"}}' \
+    > "$T/nocredit.json"
+printf '{"data":[{"id":"m1","type":"model"}],"has_more":false}' > "$T/list.json"
+anthropic() { # NAME ARGS...: a request to anthropic, in UTC
+    name=$1
+    shift
+    TZ=UTC "$PIC" --db "$T/j" --workspace "$T/ws" --model claude-sonnet-4-5 "$@" > "$T/out/$name.out" 2> "$T/out/$name.err" < /dev/null
+}
+pic usework auth use anthropic work || fail "usework: $(cat "$T/out/usework.err")"
+serve "status:400:$T/usage.json"
+anthropic usage -p x && fail "usage: succeeded"
+[ "$(requests)" = 1 ] || fail "usage: $(requests) requests (a usage limit was retried)"
+grep -Eq "The key \"work\" for anthropic is limited until $regain 00:00 \([0-9]+ h\) \(HTTP 400: You have reached your specified API usage limits" \
+    "$T/out/usage.err" || fail "usage: $(cat "$T/out/usage.err")"
+TZ=UTC status st11
+grep -Eq "^anthropic  *work\*  *API key  *limited until $regain 00:00" "$T/out/st11.out" || fail "st11: $(cat "$T/out/st11.out")"
+serve "status:200:$T/list.json"
+TZ=UTC pic check11 auth status --check --active anthropic || fail "check11: $(cat "$T/out/check11.err")"
+[ "$(requests)" = 1 ] || fail "check11: $(requests) requests"
+grep -Eq "^anthropic  *work\*  *API key  *valid · last request failed [0-9:]+ \(usage limit until $day\)" "$T/out/check11.out" ||
+    fail "check11: $(cat "$T/out/check11.out")"
+serve "head:429:$T/nocredit.json:retry-after: 1" "sse:$S/text.sse"
+anthropic nocredit --key default -p x && fail "nocredit: succeeded"
+[ "$(requests)" = 1 ] || fail "nocredit: $(requests) requests (no credit was retried)"
+grep -q 'The key "default" for anthropic is out of credit (HTTP 429: You have no credits remaining' "$T/out/nocredit.err" ||
+    fail "nocredit: $(cat "$T/out/nocredit.err")"
+status st12
+grep -Eq '^anthropic  *default  *API key  *out of credit since [0-9:]+ \(HTTP 429\)' "$T/out/st12.out" || fail "st12: $(cat "$T/out/st12.out")"
+printf 'PASS: a usage limit is limited until the day it names, spent credit is out of credit; neither retried\n'
+
+# offline: no key check and no model catalog fetch; PIC_MODEL_CATALOG=offline works as before.
+pic offon settings offline true || fail "offon: $(cat "$T/out/offon.err")"
+serve "status:200:$T/list.json"
+pic offchk auth status --check || fail "offchk: $(cat "$T/out/offchk.err")"
+[ "$(requests)" = 0 ] || fail "offchk: $(requests) checks went out while offline"
+grep -q 'offline' "$T/out/offchk.err" || fail "offchk: $(cat "$T/out/offchk.err")"
+(unset PIC_MODEL_CATALOG && pic offcat models --refresh) || fail "offcat: $(cat "$T/out/offcat.err")"
+[ ! -s "$T/out/offcat.err" ] || fail "offcat: $(cat "$T/out/offcat.err")"
+[ "$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_catalog")" = 0 ] || fail "offcat: the catalog was fetched"
+pic offoff settings --unset offline || fail "offoff: $(cat "$T/out/offoff.err")"
+printf 'PASS: offline makes no key check and fetches no model catalog\n'
+
 # The variable: chosen by name, its state under its variable and a salted
 # hash of the value, so a new value starts fresh.
 serve "status:401:$T/auth.json"
