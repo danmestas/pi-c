@@ -8,6 +8,12 @@
 #include "platform.h"
 #include "wake.h"
 
+/* SQL: wake W.id has a fire not yet taken up: its inbox row pending, or delivered as a follow-up
+ * still queued behind a running request. */
+#define WAKE_WAITING_SQL(W)                                                                                            \
+    "EXISTS (SELECT 1 FROM pic_inbox w_p WHERE w_p.sender = 'wake:' || " W ".id AND (w_p.state = 'pending'"            \
+    " OR (w_p.state = 'delivered' AND w_p.queued_id IN (SELECT w_q.id FROM pic_queued w_q WHERE w_q.state = 'queued'))))"
+
 long long pic_wake_now_ms(void) {
 #ifdef PIC_FAULTS
     const char *at = getenv("PIC_WAKE_NOW_MS"); /* tests: the wall clock at a chosen time */
@@ -179,10 +185,16 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
     long long every = w->every_ms ? w->every_ms : PIC_WAKE_SELF_PACED_MS, now = pic_wake_now_ms(), live = 0;
     char sid[64] = "";
     int rc;
-    int monitor = w->kind && strcmp(w->kind, "monitor") == 0;
+    int monitor = w->kind && strcmp(w->kind, "monitor") == 0, goal = w->kind && strcmp(w->kind, "goal") == 0;
     *id = 0;
-    if (!w->kind || (strcmp(w->kind, "loop") != 0 && !monitor)) {
-        return wake_fail(s, 1, "only loops and monitors are made here");
+    if (!w->kind || (strcmp(w->kind, "loop") != 0 && !monitor && !goal)) {
+        return wake_fail(s, 1, "a loop, a monitor or a goal");
+    }
+    if (goal && (!w->prompt || !*w->prompt)) {
+        return wake_fail(s, 1, "a goal needs what is to be true when it is met");
+    }
+    if (goal && w->rounds < 0) {
+        return wake_fail(s, 1, "a goal's rounds are at least 1");
     }
     if (monitor && (!w->command || !*w->command)) {
         return wake_fail(s, 1, "a monitor needs a command");
@@ -193,7 +205,7 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
     if (!monitor && (!w->prompt || !*w->prompt)) {
         return wake_fail(s, 1, "a loop needs a prompt");
     }
-    if (monitor) {
+    if (monitor || goal) {
         every = PIC_WAKE_MIN_EVERY_MS; /* not on the clock; checked only below */
     }
     if (every < PIC_WAKE_MIN_EVERY_MS) {
@@ -233,6 +245,18 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
         pic_rollback(s);
         return -1;
     }
+    if (goal) {
+        long long goals = 0;
+        if (wake_int(s, "SELECT count(*) FROM pic_wake WHERE session_id = ?2 AND kind = 'goal' AND state != 'ended' AND ?1 = ?1", 0, sid,
+                     &goals) != 0) {
+            pic_rollback(s);
+            return -1;
+        }
+        if (goals) {
+            pic_rollback(s);
+            return wake_fail(s, 1, "this conversation has a goal already: /goal clear ends it");
+        }
+    }
     if (live >= PIC_WAKE_MAX) {
         pic_rollback(s);
         (void)snprintf(s->err, sizeof s->err,
@@ -242,9 +266,11 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
     }
     if (sqlite3_prepare_v2(s->db,
                            "INSERT INTO pic_wake(session_id, kind, prompt, every_ms, state, creator, due_ms, created_ms,"
-                           " expires_ms, updated_ms, options, command) VALUES (?1, ?2, ?3, iif(?10, NULL, ?4), 'active', ?5,"
-                           " iif(?10, NULL, ?6), ?6, ?7, ?6, nullif(json_patch('{}', json_object('model', ?8, 'done',"
-                           " iif(?11, json('true'), NULL), 'restart', iif(?12, json('true'), NULL))), '{}'), ?9)",
+                           " expires_ms, updated_ms, options, command, max_rounds, max_stalls) VALUES (?1, ?2, ?3,"
+                           " iif(?2 = 'loop', ?4, NULL), 'active', ?5, iif(?10, NULL, ?6), ?6, ?7, ?6, nullif(json_patch('{}',"
+                           " json_object('model', ?8, 'done', iif(?11, json('true'), NULL), 'restart', iif(?12, json('true'), NULL),"
+                           " 'selfPaced', iif(?15, json('true'), NULL))),"
+                           " '{}'), ?9, iif(?2 = 'goal', ?13, NULL), iif(?2 = 'goal', ?14, NULL))",
                            -1, &q, NULL) != SQLITE_OK) {
         rc = wake_sql_fail(s);
         pic_rollback(s);
@@ -262,7 +288,12 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
     }
     if (monitor) {
         sqlite3_bind_text(q, 9, w->command, -1, SQLITE_STATIC);
+    } else if (goal && w->check && *w->check) {
+        sqlite3_bind_text(q, 9, w->check, -1, SQLITE_STATIC);
     }
+    sqlite3_bind_int64(q, 13, w->rounds > 0 ? w->rounds : PIC_WAKE_GOAL_ROUNDS);
+    sqlite3_bind_int64(q, 14, PIC_WAKE_GOAL_STALLS);
+    sqlite3_bind_int(q, 15, !monitor && !goal && !w->every_ms);
     sqlite3_bind_int(q, 10, monitor);
     sqlite3_bind_int(q, 11, w->done);
     sqlite3_bind_int(q, 12, w->restart);
@@ -363,7 +394,13 @@ int pic_wake_set(pic_store *s, long long id, const char *action, const char *why
         }
         to = "active";
         why = NULL;
-        sql = "UPDATE pic_wake SET state = ?2, why = ?3, updated_ms = ?4, due_ms = coalesce(due_ms, ?4) WHERE id = ?1";
+        /* a loop keeps its due time; a goal runs its next round now unless one waits or runs; a goal
+         * that reached its rounds gets 10 more, and its stalls start again */
+        sql = "UPDATE pic_wake SET state = ?2, why = ?3, updated_ms = ?4, due_ms = CASE kind WHEN 'loop' THEN coalesce(due_ms, ?4)"
+              " WHEN 'goal' THEN CASE WHEN " WAKE_WAITING_SQL("pic_wake") " OR EXISTS (SELECT 1 FROM pic_submission u WHERE"
+              " u.session_id = pic_wake.session_id AND u.status = 'admitted' AND " PIC_WAKE_OF_SQL("u") " = pic_wake.id)"
+              " THEN NULL ELSE ?4 END ELSE due_ms END, stalls = iif(kind = 'goal', 0, stalls),"
+              " max_rounds = iif(kind = 'goal' AND fires >= coalesce(max_rounds, 0), fires + 10, max_rounds) WHERE id = ?1";
     } else if (strcmp(action, "stop") == 0) {
         to = "ended";
         why = why ? why : "stopped";
@@ -446,23 +483,18 @@ int pic_wake_cancelled(pic_store *s, long long submission) {
 
 /* ---- the fire --------------------------------------------------------------------------------- */
 
-/* SQL: wake W.id has a fire not yet taken up: its inbox row pending, or delivered as a follow-up
- * still queued behind a running request. */
-#define WAKE_WAITING_SQL(W)                                                                                            \
-    "EXISTS (SELECT 1 FROM pic_inbox w_p WHERE w_p.sender = 'wake:' || " W ".id AND (w_p.state = 'pending'"            \
-    " OR (w_p.state = 'delivered' AND w_p.queued_id IN (SELECT w_q.id FROM pic_queued w_q WHERE w_q.state = 'queued'))))"
-
 /* A wake whose time has come at NOW (?1): a loop at or past its due time, or with its last fire
  * ahead of the clock (the clock stepped back), or any wake past its expiry. */
 #define WAKE_DUE_SQL(W)                                                                                                \
-    "(" W ".state = 'active' AND " W ".kind = 'loop' AND (" W ".due_ms <= ?1 OR " W ".fired_ms > ?1"                   \
-    " OR " W ".expires_ms <= ?1))"
+    "(" W ".state = 'active' AND ((" W ".kind = 'loop' AND (" W ".due_ms <= ?1 OR " W ".fired_ms > ?1"                 \
+    " OR " W ".expires_ms <= ?1)) OR (" W ".kind = 'goal' AND (" W ".due_ms <= ?1 OR " W ".expires_ms <= ?1))))"
 
 static char *wake_message(pic_store *s, long long id, long long every, long long fires, long long ticks, int last,
                           const char *prompt) {
     sqlite3_stmt *q = NULL;
-    char head[400], ev[32];
+    char head[600], ev[32];
     char *out = NULL;
+    long long paced = 0;
     size_t n;
     pic_wake_every_text(every, ev, sizeof ev);
     n = (size_t)snprintf(head, sizeof head, "[Loop L%lld, every %s, run %lld: sent by a loop the user set up, not typed just now.", id,
@@ -472,6 +504,11 @@ static char *wake_message(pic_store *s, long long id, long long every, long long
     }
     if (last && n < sizeof head) {
         n += (size_t)snprintf(head + n, sizeof head - n, " This is its last run: loops end 7 days after they start.");
+    } else if (n < sizeof head && wake_int(s, "SELECT coalesce(json_extract(options, '$.selfPaced'), 0) FROM pic_wake WHERE id = ?1", id,
+                                            NULL, &paced) == 0 && paced) {
+        n += (size_t)snprintf(head + n, sizeof head - n,
+                              " It paces itself: call the wake tool with action loop_next and seconds (60 to 3600) for when it runs"
+                              " next; otherwise it runs again in %s.", ev);
     }
     if (n < sizeof head) {
         (void)snprintf(head + n, sizeof head - n, "]");
@@ -487,6 +524,61 @@ static char *wake_message(pic_store *s, long long id, long long every, long long
         }
     }
     sqlite3_finalize(q);
+    return out;
+}
+
+/* A goal's round ROUND: the goal, then the harness's line saying what the round is for and how it
+ * ends; after a check, what the check said (CHECK its command, EXIT its status, -1 unknown, OUTPUT
+ * its last bytes). Pi's prompt command line, malloc'd. */
+static char *wake_goal_round(pic_store *s, long long id, long long round, long long max_rounds, const char *goal,
+                             const char *check, long long exit, const char *output) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (sqlite3_prepare_v2(
+            s->db,
+            "SELECT json_object('type', 'prompt', 'streamingBehavior', 'followUp', 'message', ?1 || char(10) || char(10) ||"
+            " '[Goal G' || ?2 || ', round ' || ?3 || ' of ' || ?4 || ': keep working until this is true; the user set this goal,'"
+            " || ' this was not typed just now.' || CASE WHEN ?5 IS NULL THEN ' When it is met, call the wake tool with action'"
+            " || ' goal_done and say why; if it cannot be met, goal_blocked.' WHEN ?6 IS NULL THEN ' After each round pic runs `' ||"
+            " ?5 || '`; the goal is met when it exits 0.' ELSE ' pic ran `' || ?5 || '` after the last round: ' || CASE WHEN ?6 < 0"
+            " THEN 'it was interrupted, so its result is unknown.' ELSE 'it exited ' || ?6 || '.' END || ' The goal is met when it'"
+            " || ' exits 0; if it cannot be, call the wake tool with action goal_blocked.' END || ']' || CASE WHEN length(?7)"
+            " THEN char(10) || char(10) || 'Its output ended:' || char(10) || ?7 ELSE '' END)",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, goal, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 2, id);
+        sqlite3_bind_int64(q, 3, round);
+        sqlite3_bind_int64(q, 4, max_rounds);
+        if (check && *check) {
+            sqlite3_bind_text(q, 5, check, -1, SQLITE_STATIC);
+        }
+        if (output || exit != -2) {
+            sqlite3_bind_int64(q, 6, exit);
+        }
+        sqlite3_bind_text(q, 7, output ? output : "", -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            out = strdup((const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
+/* A goal's first round: no check has run yet. */
+static char *wake_goal_message(pic_store *s, long long id, long long round, const char *goal) {
+    long long max = 0;
+    char *check = NULL, *out;
+    sqlite3_stmt *q = NULL;
+    if (sqlite3_prepare_v2(s->db, "SELECT coalesce(max_rounds, 0), command FROM pic_wake WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, id);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            max = sqlite3_column_int64(q, 0);
+            check = sqlite3_column_text(q, 1) ? strdup((const char *)sqlite3_column_text(q, 1)) : NULL;
+        }
+    }
+    sqlite3_finalize(q);
+    out = wake_goal_round(s, id, round, max, goal, check, -2, NULL);
+    free(check);
     return out;
 }
 
@@ -539,7 +631,7 @@ static int wake_fire(pic_store *s, long long id, long long now, char *session, s
         rc = 0;
         goto out;
     }
-    if (waiting || strcmp(kind, "loop") != 0) { /* expired with a fire waiting, or a kind this build cannot fire */
+    if (waiting || (strcmp(kind, "loop") != 0 && (strcmp(kind, "goal") != 0 || last))) { /* expired: ended, no fire */
         if (sqlite3_prepare_v2(s->db, "UPDATE pic_wake SET state = 'ended', why = 'expired', updated_ms = ?2 WHERE id = ?1", -1, &q,
                                NULL) != SQLITE_OK) {
             (void)wake_sql_fail(s);
@@ -555,13 +647,19 @@ static int wake_fire(pic_store *s, long long id, long long now, char *session, s
         }
         goto out;
     }
-    if (fired > now || due > now) { /* the clock stepped back past the last fire: fire once, anchored anew */
-        next = now + every;
+    if (strcmp(kind, "goal") == 0) { /* a goal's round: its next comes from the stop gate, not the clock */
+        next = 0;
+        line = wake_goal_message(s, id, fires + 1, prompt);
     } else {
-        ticks = (now - due) / every + 1;
-        next = due + ticks * every;
+        if (fired > now || due > now) { /* the clock stepped back past the last fire: fire once, anchored anew */
+            next = now + every;
+        } else {
+            ticks = (now - due) / every + 1;
+            next = due + ticks * every;
+        }
+        line = wake_message(s, id, every, fires + 1, ticks, last, prompt);
     }
-    if (!(line = wake_message(s, id, every, fires + 1, ticks, last, prompt))) {
+    if (!line) {
         (void)wake_fail(s, -1, "out of memory");
         goto out;
     }
@@ -596,8 +694,9 @@ static int wake_fire(pic_store *s, long long id, long long now, char *session, s
         goto out;
     }
     if (sqlite3_prepare_v2(s->db,
-                           "UPDATE pic_wake SET fires = fires + 1, fired_ms = ?2, due_ms = ?3, updated_ms = ?2,"
-                           " state = iif(?4, 'ended', state), why = iif(?4, 'expired', why) WHERE id = ?1",
+                           "UPDATE pic_wake SET fires = fires + 1, rounds = iif(kind = 'goal', fires + 1, rounds), fired_ms = ?2,"
+                           " due_ms = nullif(?3, 0), updated_ms = ?2, state = iif(?4, 'ended', state), why = iif(?4, 'expired', why)"
+                           " WHERE id = ?1",
                            -1, &q, NULL) != SQLITE_OK) {
         rc = wake_sql_fail(s);
         goto out;
@@ -1030,6 +1129,332 @@ int pic_wake_due(pic_store *s, const char *workspace, const char *session, int s
     return rc == 0 ? wake_next(s, session, next_ms) : rc;
 }
 
+/* ---- goals: the stop gate ------------------------------------------------------------------------ */
+
+/* The active goal of SUBMISSION's conversation, 0 when it has none. */
+static long long wake_goal_of(pic_store *s, long long submission) {
+    long long id = 0;
+    return wake_int(s,
+                    "SELECT coalesce((SELECT w.id FROM pic_wake w JOIN pic_submission u ON u.session_id = w.session_id WHERE"
+                    " u.id = ?1 AND w.kind = 'goal' AND w.state = 'active' ORDER BY w.id DESC LIMIT 1), 0)",
+                    submission, NULL, &id) == 0
+               ? id
+               : -1;
+}
+
+static int wake_check_cancelled(void *ctx) {
+    (void)ctx;
+    return pic_interrupted != 0;
+}
+
+int pic_wake_goal_active(pic_store *s, long long submission) { return wake_goal_of(s, submission) > 0; }
+
+int pic_wake_goal_judge(pic_store *s, long long submission, const char *workspace, int exec_seconds) {
+    long long goal = 0, had = 0;
+    char *check = NULL, *facts = NULL;
+    sqlite3_stmt *q = NULL;
+    pic_hook_answer a;
+    int rc = 0;
+    if (!s->stop_policy || (goal = wake_goal_of(s, submission)) <= 0) {
+        return goal < 0 ? -1 : 0;
+    }
+    if (sqlite3_prepare_v2(s->db, "SELECT command FROM pic_wake WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, goal);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            check = strdup((const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    /* The check: journaled as a hook run, started before it runs and done after; once a request. */
+    if (check) {
+        char ref[24];
+        (void)snprintf(ref, sizeof ref, "%lld", goal);
+        if (wake_int(s, "SELECT count(*) FROM pic_hook_run WHERE event = 'GoalCheck' AND submission_id = ?1 AND ref = CAST(?2 AS INTEGER)",
+                     submission, ref, &had) != 0) {
+            free(check);
+            return -1;
+        }
+        if (!had && !pic_interrupted) {
+            const pic_executor *ex = pic_executor_get();
+            static const char *const env[] = {"PIC_GOAL_CHECK=1", NULL};
+            pic_spawn_result p;
+            int64_t row = 0;
+            if (pic_begin(s) != 0) {
+                free(check);
+                return -1;
+            }
+            if (sqlite3_prepare_v2(s->db,
+                                   "INSERT INTO pic_hook_run(event, session_id, submission_id, ref, command, state, created_ms)"
+                                   " SELECT 'GoalCheck', session_id, id, ?2, ?3, 'started', ?4 FROM pic_submission WHERE id = ?1",
+                                   -1, &q, NULL) != SQLITE_OK) {
+                rc = wake_sql_fail(s);
+            } else {
+                sqlite3_bind_int64(q, 1, submission);
+                sqlite3_bind_int64(q, 2, goal);
+                sqlite3_bind_text(q, 3, check, -1, SQLITE_STATIC);
+                sqlite3_bind_int64(q, 4, pic_wake_now_ms());
+                rc = sqlite3_step(q) == SQLITE_DONE ? 0 : wake_sql_fail(s);
+                row = sqlite3_last_insert_rowid(s->db);
+            }
+            sqlite3_finalize(q);
+            q = NULL;
+            if (rc != 0 || pic_commit(s) != 0) {
+                pic_rollback(s);
+                free(check);
+                return -1;
+            }
+            pic_fault("after-goal-check-started");
+            memset(&p, 0, sizeof p);
+            if (ex->spawn) {
+                pic_spawn_req r = {check, workspace, "", 0, env, exec_seconds, 0, PIC_WAKE_MONITOR_BYTES, wake_check_cancelled, NULL};
+                (void)ex->spawn(ex->state, &r, &p);
+            } else {
+                (void)snprintf(p.why, sizeof p.why, "this build's executor runs no commands");
+            }
+            if (pic_begin(s) != 0) {
+                free(p.out);
+                free(p.err);
+                free(check);
+                return -1;
+            }
+            if (sqlite3_prepare_v2(s->db,
+                                   "UPDATE pic_hook_run SET state = iif(?5, 'interrupted', 'done'), exit_code = nullif(?2, -1),"
+                                   " duration_ms = ?3, context = ?4, error = CASE WHEN ?5 THEN 'cancelled before it finished'"
+                                   " WHEN ?2 = -1 THEN nullif(?6, '') END WHERE id = ?1 AND state = 'started'",
+                                   -1, &q, NULL) != SQLITE_OK) {
+                rc = wake_sql_fail(s);
+            } else {
+                size_t no = p.out ? strlen(p.out) : 0, ne = p.err ? strlen(p.err) : 0;
+                char *both = malloc(no + ne + 2);
+                if (both) {
+                    (void)snprintf(both, no + ne + 2, "%s%s%s", p.out ? p.out : "", no && ne ? "\n" : "", p.err ? p.err : "");
+                }
+                sqlite3_bind_int64(q, 1, row);
+                sqlite3_bind_int64(q, 2, p.exited ? p.code : -1);
+                sqlite3_bind_int64(q, 3, p.ms);
+                sqlite3_bind_text(q, 4, both ? both : "", -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int(q, 5, p.cancelled);
+                sqlite3_bind_text(q, 6, p.timed_out ? "timed out" : p.why, -1, SQLITE_TRANSIENT);
+                rc = sqlite3_step(q) == SQLITE_DONE ? 0 : wake_sql_fail(s);
+                free(both);
+            }
+            sqlite3_finalize(q);
+            q = NULL;
+            free(p.out);
+            free(p.err);
+            if (rc != 0 || pic_commit(s) != 0) {
+                pic_rollback(s);
+                free(check);
+                return -1;
+            }
+        }
+    }
+    free(check);
+    if (pic_interrupted) {
+        return 0; /* the request is cancelled, and its goal paused */
+    }
+    /* The facts the policy decides with: all from the journal. */
+    if (sqlite3_prepare_v2(
+            s->db,
+            "SELECT json_object('goal', w.prompt, 'round', w.fires, 'maxRounds', coalesce(w.max_rounds, 0), 'stalls', w.stalls,"
+            " 'maxStalls', coalesce(w.max_stalls, 0), 'worked', json(iif(EXISTS (SELECT 1 FROM pic_effect f JOIN pic_entry e"
+            " ON e.seq = f.entry_seq WHERE e.submission_id = ?1 AND f.tool IN ('write', 'edit', 'bash') AND f.state IN ('done', 'unknown')),"
+            " 'true', 'false')), 'check', json(CASE WHEN w.command IS NULL THEN 'null' ELSE (SELECT json_object('command', w.command,"
+            " 'exitCode', iif(r.state = 'done', r.exit_code, NULL), 'output', substr(coalesce(r.context, ''), -2000), 'same',"
+            " json(iif(coalesce(r.context, '') = coalesce((SELECT p.context FROM pic_hook_run p WHERE p.event = 'GoalCheck'"
+            " AND p.ref = w.id AND p.submission_id < ?1 ORDER BY p.id DESC LIMIT 1), char(1)) AND r.exit_code IS"
+            " (SELECT p.exit_code FROM pic_hook_run p WHERE p.event = 'GoalCheck' AND p.ref = w.id AND p.submission_id < ?1"
+            " ORDER BY p.id DESC LIMIT 1), 'true', 'false')))"
+            " FROM pic_hook_run r WHERE r.event = 'GoalCheck' AND r.submission_id = ?1 AND r.ref = w.id ORDER BY r.id DESC LIMIT 1) END),"
+            " 'declared', json(CASE WHEN json_extract(w.options, '$.declared.submission') = ?1 THEN json_object('state',"
+            " json_extract(w.options, '$.declared.state'), 'reason', json_extract(w.options, '$.declared.reason')) ELSE 'null' END))"
+            " FROM pic_wake w WHERE w.id = ?2",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, submission);
+        sqlite3_bind_int64(q, 2, goal);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            facts = strdup((const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    if (!facts) {
+        return wake_sql_fail(s);
+    }
+    rc = pic_hooks_ask(s, "StopPolicy", submission, goal, s->stop_policy->name, s->stop_policy->answer, facts, &a);
+    pic_hook_answer_free(&a);
+    free(facts);
+    return rc;
+}
+
+int pic_wake_goal_apply(pic_store *s, long long submission, int *fired) {
+    sqlite3_stmt *q = NULL;
+    char act[16] = "", *reason = NULL, *prompt = NULL, *check = NULL, *output = NULL, *line = NULL, session[64] = "";
+    long long goal, fires = 0, stalls = 0, max_rounds = 0, max_stalls = 0, exit = -1;
+    int stall = 0, rc = 0, ok = 0;
+    *fired = 0;
+    if ((goal = wake_goal_of(s, submission)) <= 0) {
+        return goal < 0 ? -1 : 0;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT json_extract(r.context, '$.goal'), coalesce(json_extract(r.context, '$.stall'), 0), r.reason,"
+                           " w.prompt, w.command, w.fires, w.stalls, coalesce(w.max_rounds, 0), coalesce(w.max_stalls, 0),"
+                           " w.session_id, (SELECT coalesce(c.exit_code, -1) FROM pic_hook_run c WHERE c.event = 'GoalCheck'"
+                           "  AND c.submission_id = ?1 AND c.ref = w.id ORDER BY c.id DESC LIMIT 1),"
+                           " (SELECT substr(coalesce(c.context, ''), -2000) FROM pic_hook_run c WHERE c.event = 'GoalCheck'"
+                           "  AND c.submission_id = ?1 AND c.ref = w.id ORDER BY c.id DESC LIMIT 1)"
+                           " FROM pic_hook_run r JOIN pic_wake w ON w.id = r.ref WHERE r.event = 'StopPolicy' AND r.submission_id = ?1"
+                           " AND r.ref = ?2 AND r.state = 'done' ORDER BY r.id LIMIT 1",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return wake_sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, submission);
+    sqlite3_bind_int64(q, 2, goal);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        ok = 1;
+        (void)snprintf(act, sizeof act, "%s", sqlite3_column_text(q, 0) ? (const char *)sqlite3_column_text(q, 0) : "");
+        stall = sqlite3_column_int(q, 1);
+        reason = sqlite3_column_text(q, 2) ? strdup((const char *)sqlite3_column_text(q, 2)) : NULL;
+        prompt = strdup((const char *)sqlite3_column_text(q, 3));
+        check = sqlite3_column_text(q, 4) ? strdup((const char *)sqlite3_column_text(q, 4)) : NULL;
+        fires = sqlite3_column_int64(q, 5);
+        stalls = sqlite3_column_int64(q, 6);
+        max_rounds = sqlite3_column_int64(q, 7);
+        max_stalls = sqlite3_column_int64(q, 8);
+        (void)snprintf(session, sizeof session, "%s", (const char *)sqlite3_column_text(q, 9));
+        exit = sqlite3_column_type(q, 10) == SQLITE_NULL ? -1 : sqlite3_column_int64(q, 10);
+        output = sqlite3_column_text(q, 11) ? strdup((const char *)sqlite3_column_text(q, 11)) : NULL;
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (!ok || !prompt) { /* no answer (no policy, or it said nothing): the request just ends */
+        goto out;
+    }
+    if (strcmp(act, "done") == 0) {
+        rc = wake_state(s, goal, "ended", reason ? reason : "met", pic_wake_now_ms());
+    } else if (strcmp(act, "needs") == 0) {
+        rc = wake_state(s, goal, "needs", reason ? reason : "it needs you", pic_wake_now_ms());
+    } else if (strcmp(act, "continue") == 0) {
+        long long now_stalls = stall ? stalls + 1 : 0;
+        char why[160];
+        if (max_stalls && now_stalls >= max_stalls) { /* the bounds are core's: they stop a runaway whatever the policy says */
+            (void)snprintf(why, sizeof why, "%lld rounds in a row made no progress", now_stalls);
+            rc = wake_state(s, goal, "needs", why, pic_wake_now_ms());
+            if (rc == 0) {
+                char n[24];
+                (void)snprintf(n, sizeof n, "%lld", now_stalls);
+                rc = wake_exec1(s, "UPDATE pic_wake SET stalls = CAST(?2 AS INTEGER) WHERE id = ?1", goal, n);
+            }
+        } else if (max_rounds && fires >= max_rounds) {
+            (void)snprintf(why, sizeof why, "reached %lld rounds; the goal is not met yet", fires);
+            rc = wake_state(s, goal, "needs", why, pic_wake_now_ms());
+        } else {
+            char key[96], sender[48], got[96], st[16];
+            pic_inbox_msg m;
+            if (!(line = wake_goal_round(s, goal, fires + 1, max_rounds, prompt, check, check ? exit : -2, output))) {
+                rc = wake_fail(s, -1, "out of memory");
+                goto out;
+            }
+            (void)snprintf(key, sizeof key, "wake:%lld:%lld", goal, fires + 1);
+            (void)snprintf(sender, sizeof sender, "wake:%lld", goal);
+            memset(&m, 0, sizeof m);
+            m.session = session;
+            m.key = key;
+            m.line = line;
+            m.sender = sender;
+            rc = pic_inbox_accept(s, &m, got, sizeof got, st, sizeof st);
+            if (rc == 1) {
+                char refused[PIC_ERR_CAP + 40];
+                (void)snprintf(refused, sizeof refused, "its message was refused: %s", s->err);
+                rc = wake_state(s, goal, "needs", refused, pic_wake_now_ms());
+            } else if (rc == 0) {
+                char n[24];
+                (void)snprintf(n, sizeof n, "%lld", now_stalls);
+                rc = wake_exec1(s,
+                                "UPDATE pic_wake SET fires = fires + 1, rounds = fires + 1, stalls = CAST(?2 AS INTEGER),"
+                                " fired_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER), updated_ms = CAST(unixepoch('subsec') * 1000"
+                                " AS INTEGER) WHERE id = ?1",
+                                goal, n);
+                *fired = rc == 0;
+            }
+        }
+    }
+out:
+    free(reason);
+    free(prompt);
+    free(check);
+    free(output);
+    free(line);
+    return rc;
+}
+
+int pic_wake_loop_next(pic_store *s, long long submission, long long ms) {
+    long long id = 0;
+    sqlite3_stmt *q = NULL;
+    int rc;
+    if (ms < 60000 || ms > 3600000) {
+        return wake_fail(s, 1, "seconds is 60 to 3600");
+    }
+    if (wake_int(s,
+                 "SELECT coalesce((SELECT w.id FROM pic_submission u JOIN pic_wake w ON w.id = " PIC_WAKE_OF_SQL("u")
+                 " WHERE u.id = ?1 AND w.kind = 'loop' AND w.state = 'active'), 0)",
+                 submission, NULL, &id) != 0) {
+        return -1;
+    }
+    if (!id) {
+        return wake_fail(s, 1, "this request was not started by a loop that is running");
+    }
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(s->db, "UPDATE pic_wake SET due_ms = ?2, updated_ms = ?3 WHERE id = ?1", -1, &q, NULL) != SQLITE_OK) {
+        rc = wake_sql_fail(s);
+        pic_rollback(s);
+        return rc;
+    }
+    sqlite3_bind_int64(q, 1, id);
+    sqlite3_bind_int64(q, 2, pic_wake_now_ms() + ms);
+    sqlite3_bind_int64(q, 3, pic_wake_now_ms());
+    rc = sqlite3_step(q) == SQLITE_DONE ? 0 : wake_sql_fail(s);
+    sqlite3_finalize(q);
+    if (rc != 0 || pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    return 0;
+}
+
+int pic_wake_goal_declare(pic_store *s, long long submission, const char *state, const char *reason) {
+    long long goal = wake_goal_of(s, submission);
+    sqlite3_stmt *q = NULL;
+    int rc;
+    if (goal <= 0) {
+        return goal < 0 ? -1 : wake_fail(s, 1, "this conversation has no goal running");
+    }
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "UPDATE pic_wake SET options = json_set(coalesce(options, '{}'), '$.declared', json_object('state', ?2,"
+                           " 'reason', ?3, 'submission', ?4)) WHERE id = ?1",
+                           -1, &q, NULL) != SQLITE_OK) {
+        rc = wake_sql_fail(s);
+        pic_rollback(s);
+        return rc;
+    }
+    sqlite3_bind_int64(q, 1, goal);
+    sqlite3_bind_text(q, 2, state, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, reason ? reason : "", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 4, submission);
+    rc = sqlite3_step(q) == SQLITE_DONE ? 0 : wake_sql_fail(s);
+    sqlite3_finalize(q);
+    if (rc != 0 || pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    return 0;
+}
+
 /* ---- listing ---------------------------------------------------------------------------------- */
 
 /* SQL: wake W's spend, summed from the journal's usage rows of the requests it started. */
@@ -1046,7 +1471,7 @@ char *pic_wake_list(pic_store *s, const char *session, int all) {
             "SELECT json_group_array(json_object('id', w.id, 'name', upper(substr(w.kind, 1, 1)) || w.id, 'kind', w.kind,"
             " 'session', w.session_id, 'prompt', w.prompt, 'command', w.command, 'everyMs', w.every_ms, 'state', w.state, 'why', w.why,"
             " 'creator', w.creator, 'fires', w.fires, 'dueMs', w.due_ms, 'firedMs', w.fired_ms, 'createdMs', w.created_ms,"
-            " 'expiresMs', w.expires_ms, 'cost', " WAKE_SPEND_SQL("w", "pic_cost.total") ", 'tokens',"
+            " 'expiresMs', w.expires_ms, 'rounds', w.rounds, 'maxRounds', w.max_rounds, 'stalls', w.stalls, 'cost', " WAKE_SPEND_SQL("w", "pic_cost.total") ", 'tokens',"
             " " WAKE_SPEND_SQL("w", "pic_tokens.totalTokens") ", 'waiting', json(iif(" WAKE_WAITING_SQL("w") ", 'true', 'false')),"
             " 'late', json(iif(w.state = 'active' AND NOT " WAKE_WAITING_SQL("w") " AND w.due_ms < ?1 - ?3, 'true', 'false'))))"
             " FROM (SELECT * FROM pic_wake WHERE (?2 IS NULL OR session_id = ?2) AND (?4 OR state != 'ended') ORDER BY id) w",
@@ -1217,7 +1642,8 @@ static int rpc_create_wake(pic_rpc_call *c) {
     pic_store s;
     pic_wake_new w;
     char *prompt = pic_rpc_text(c, "$.prompt"), *every = pic_rpc_text(c, "$.every"), *kind = pic_rpc_text(c, "$.kind"),
-         *session = pic_rpc_text(c, "$.session"), *command = pic_rpc_text(c, "$.command"), sid[64] = "";
+         *session = pic_rpc_text(c, "$.session"), *command = pic_rpc_text(c, "$.command"), *check = pic_rpc_text(c, "$.check"),
+         *rounds = pic_rpc_text(c, "$.rounds"), sid[64] = "";
     long long id = 0, ms = 0;
     int rc = -1;
     memset(&w, 0, sizeof w);
@@ -1234,6 +1660,8 @@ static int rpc_create_wake(pic_rpc_call *c) {
         w.workspace = c->workspace;
         w.done = wake_flag(c, "$.done");
         w.restart = wake_flag(c, "$.restart");
+        w.check = check;
+        w.rounds = rounds ? strtol(rounds, NULL, 10) : 0;
         rc = pic_wake_create(&s, &w, &id, sid, sizeof sid);
         if (rc != 0) {
             (void)snprintf(c->err, sizeof c->err, "%s", s.err);
@@ -1248,6 +1676,8 @@ static int rpc_create_wake(pic_rpc_call *c) {
     free(kind);
     free(session);
     free(command);
+    free(check);
+    free(rounds);
     return rc;
 }
 

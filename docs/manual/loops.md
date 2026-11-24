@@ -1,9 +1,10 @@
-# Loops and monitors
+# Loops, monitors and goals
 
 A loop sends a conversation the same prompt on a clock: "check the deploy every 5 minutes and tell
 me if it is unhealthy". A monitor wakes it when a command prints something: "tell me when an error
-shows up in the log", or "tell me when the build finishes". pic saves both in the journal, so they
-outlive the terminal they were started in and a crash never sends a run twice.
+shows up in the log", or "tell me when the build finishes". A goal keeps it working, round after
+round, until something is true: "every suite in make test-pic passes". pic saves them in the
+journal, so they outlive the terminal they were started in and a crash never sends a run twice.
 
 ## Starting one
 
@@ -65,6 +66,30 @@ monitor --session ID [--done] [--restart] COMMAND`.
 
 Use a command that flushes each line (`grep --line-buffered`, not plain `grep`), or its lines
 arrive in bursts.
+
+## Goals
+
+`/goal every suite in make test-pic passes --check "make test-pic"` starts round 1 now. When a round
+(a request) ends, pic runs the check; exit 0 ends the goal as met. Otherwise the next round starts,
+telling the model how the check exited and the end of what it printed. Without `--check`, the goal
+ends when the model says it is met, and the list says "declared done, not checked", so nobody takes
+it for a pass. One goal at a time per conversation.
+
+A goal stops and waits for you after 50 rounds (`--rounds N` from a shell), after 3 rounds in a row
+that made no progress (changed no file, ran no command, or left the check saying what it said the
+round before), or when the model says it cannot be met. `/goal resume` goes on, with 10 more
+rounds if it reached its limit; `/goal pause` and `/goal clear` pause and end it. If pic stops while
+the check runs, the check is not run again: that round counts as one with no progress. From a
+shell, `pic goal --session ID [--check CMD] [--rounds N] CONDITION`.
+
+## When the model starts one
+
+The model can start these too, with its `wake` tool: a monitor whenever it helps ("tell me when the
+build finishes" in plain words works), a loop or a goal only after asking you in the conversation
+and hearing yes. It can also pace a loop you started without an interval (each run it chooses
+when the next comes, from a minute to an hour; otherwise every 10 minutes) and say a goal is done
+or blocked. Whoever started them, they show in the footer and in `/loop`, and stop the same way.
+`pic settings loops.tool false` takes the tool away from new conversations.
 
 ## What a loop costs
 

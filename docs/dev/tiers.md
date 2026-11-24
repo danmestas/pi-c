@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 57 |
-| bundled | 65 |
+| bundled | 67 |
 | client | 40 |
 | root | 1 |
 | data | 6 |
@@ -105,6 +105,8 @@ Generated; do not edit between the markers.
 | `src/folder.h` | bundled | - | vendor | workspace folder interface |
 | `src/gemini.c` | bundled | provider | vendor | Gemini request shape and stream decoding |
 | `src/gemini.h` | bundled | provider | vendor | Gemini adapter interface |
+| `src/goal.c` | bundled | stop-policy | taste | goals: the stop policy that says whether a goal is met, and the wake tool the model starts monitors, loops and goals with |
+| `src/goal.h` | bundled | stop-policy | taste | goal interface; the root registers its policy and its tool |
 | `src/help.c` | bundled | rpc-command | taste | pic help over the compiled-in manual; get_help and get_changelog |
 | `src/help.h` | bundled | - | taste | help interface |
 | `src/hooks.c` | core | - | pi | the component host: journaled hook runs with safe defaults |

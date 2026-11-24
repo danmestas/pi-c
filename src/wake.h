@@ -44,6 +44,8 @@ typedef struct pic_wake_monitor_ops {
 } pic_wake_monitor_ops;
 void pic_wake_monitors(const pic_wake_monitor_ops *ops);
 
+#define PIC_WAKE_GOAL_ROUNDS 50 /* a goal's rounds before it needs the person */
+#define PIC_WAKE_GOAL_STALLS 3  /* rounds in a row with no progress before it does */
 #define PIC_WAKE_MONITOR_BYTES 8192 /* the most of a monitor's new output one fire sends */
 
 /* A new wake. */
@@ -53,6 +55,8 @@ typedef struct {
     const char *command;  /* a monitor's, run with /bin/sh -c in WORKSPACE */
     const char *workspace;
     int done, restart;    /* a monitor: wake once when the command exits; start it again when it died with the computer */
+    const char *check;    /* a goal's check command (NULL: the model says when it is met) */
+    long rounds;          /* a goal's most rounds (0: PIC_WAKE_GOAL_ROUNDS) */
     const char *prompt;   /* what each fire sends */
     long long every_ms;   /* a loop's interval; 0: PIC_WAKE_SELF_PACED_MS */
     const char *creator;  /* "user" (the terminal), "cli", "remote:DEVICE", "model" */
@@ -63,6 +67,26 @@ typedef struct {
  * the command runs, its process not yet recorded). 0 with its id in *ID and its conversation in SESSION_OUT; 1 refused
  * (s->err: a bad interval, too many in the conversation, no such conversation); -1. */
 int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *session_out, size_t cap);
+
+/* At the stop gate of SUBMISSION, whose reply stands, outside any transaction: when its
+ * conversation has an active goal and S has a stop policy, the goal's check runs (once, journaled
+ * as a GoalCheck hook run; fault point after-goal-check-started) and the policy is asked
+ * (StopPolicy, pic_hooks_ask: the first answer stands). 0 or -1. */
+int pic_wake_goal_judge(pic_store *s, long long submission, const char *workspace, int exec_seconds);
+/* Whether SUBMISSION's conversation has an active goal, so its reply waits for the stop gate. */
+int pic_wake_goal_active(pic_store *s, long long submission);
+/* Inside the transaction that makes SUBMISSION's reply the answer: the journaled answer acted on.
+ * The goal ends (met, or declared done), needs the person (blocked, its rounds or stalls reached),
+ * or fires its next round (the inbox row wake:ID:N). *FIRED 1 when it fired. 0 or -1. */
+int pic_wake_goal_apply(pic_store *s, long long submission, int *fired);
+/* The wake tool's mark (goal.c): the active goal of SUBMISSION's conversation declared done or
+ * blocked, with REASON, for the stop policy to read at that request's end. 0; 1 when there is no
+ * active goal (s->err); -1. */
+int pic_wake_goal_declare(pic_store *s, long long submission, const char *state, const char *reason);
+
+/* The wake tool's loop_next: the loop that started SUBMISSION runs next in MS (60 s to an hour). 0;
+ * 1 when no loop started it, or MS is out of range (s->err); -1. */
+int pic_wake_loop_next(pic_store *s, long long submission, long long ms);
 
 /* ID (as "L1", "1") of S's journal, into *ID. 0, or 1 when it names none (s->err). */
 int pic_wake_resolve(pic_store *s, const char *name, long long *id);

@@ -16,7 +16,7 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `passphraseCommand` | shell command | none | prints the credential store's passphrase (its first line) instead of asking on the terminal; `PIC_PASSPHRASE_COMMAND` wins |
 | `activeKey:PROVIDER` | label | none | the key PROVIDER's requests use (`default`, a stored name, `env`, `file`); `pic auth use` and `/auth` set it |
 | `hideThinking` | true, false | false | show a one-line marker instead of the reply's thinking (Ctrl+T toggles it) |
-| `defaultTools` | comma list | read,bash,edit,write,send_message | the tools a request offers; same entries as `--tools` (send_message unless `grapevine.sendMessage` is false) |
+| `defaultTools` | comma list | read,bash,edit,write,send_message,wake | the tools a request offers; same entries as `--tools` (send_message unless `grapevine.sendMessage` is false, wake unless `loops.tool` is) |
 | `toolExecution` | parallel, sequential | parallel | whether a reply's tool calls run at once or one by one, as Pi's; Tool execution in `/settings` |
 | `cacheRetention` | short, long, none | short | the prompt cache retention: long is 1 hour (OpenAI 24 hours); `PI_CACHE_RETENTION=long` too |
 | `offline` | true, false | false | send nothing but requests to the model: no model catalog fetch from pi.dev and no free check of a key; `PIC_MODEL_CATALOG=offline` stops only the catalog |
@@ -51,6 +51,7 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `piSessionFiles` | 1, 0 | 0 | also write `~/.pic/sessions` files when exporting Pi session lines |
 | `remote.relay` | URL | https://remote.zeitforge.app | the relay `pic remote` and pairing use |
 | `remote.invite` | string | unset | the invitation the relay needs to make this computer's mailbox; `pic settings remote.invite INVITE` |
+| `loops.tool` | true, false | true | `wake` is among the default tools: the model may start a monitor, and a loop or a goal once you agree ([loops](../manual/loops.md)); false leaves it out |
 | `grapevine.sendMessage` | true, false | true | `send_message` is among the default tools; false leaves it out (`--tools +send_message` still adds it) |
 | `grapevine.wake` | true, false | false | a `send_message` to a conversation with nothing running starts a `pic run` there; off, it waits for a request ([peers](../manual/peers.md)) |
 | `grapevine.maxHops` | number | 8 | a message that has passed through more conversations than this is refused |

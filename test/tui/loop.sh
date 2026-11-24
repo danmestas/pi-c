@@ -80,3 +80,17 @@ send \x04\x04
 EOF2
 [ "$(q "SELECT state, why FROM pic_wake WHERE id = 2")" = "ended|its command exited with status 0" ] || fail "monitor: row $(q 'SELECT * FROM pic_wake WHERE id = 2')"
 printf 'PASS: /monitor --done wakes the conversation once, when its command exits\n'
+
+# /goal with a check that passes: one round, then the goal ends.
+touch "$T/ws/ok"
+drive goal -c <<'EOF2'
+expect pic fake/m
+send /goal the file is there --check "test -e ok"\r
+expect goal G3 · checked with test -e ok after each round
+expect Goal G3 is running here
+expect Hello
+send \x04\x04
+EOF2
+i=0; until [ "$(q "SELECT state FROM pic_wake WHERE id = 3")" = ended ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "goal: $(q 'SELECT state, why FROM pic_wake WHERE id = 3')"; sleep 0.05; done
+[ "$(q "SELECT why FROM pic_wake WHERE id = 3")" = 'met: `test -e ok` passed' ] || fail "goal: $(q 'SELECT why FROM pic_wake WHERE id = 3')"
+printf 'PASS: /goal runs a round and ends when its check passes\n'
