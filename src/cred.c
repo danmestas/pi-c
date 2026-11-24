@@ -524,6 +524,8 @@ static const struct {
     {"SELECT name, sealed FROM picu_credential", "UPDATE picu_credential SET sealed = ?2 WHERE name = ?1", KEY_AAD, 0},
     {"SELECT name, sealed FROM picu_remote_key", "UPDATE picu_remote_key SET sealed = ?2 WHERE name = ?1", "remote-key:", 0},
     {"SELECT id, sealed FROM picu_remote_device", "UPDATE picu_remote_device SET sealed = ?2 WHERE id = ?1", "remote-device:", 1},
+    {"SELECT name, sealed FROM picu_mcp_server WHERE sealed IS NOT NULL",
+     "UPDATE picu_mcp_server SET sealed = ?2 WHERE name = ?1", "mcp-server:", 0},
 };
 
 static void rows_free(sealed_row *rows, size_t n) {
@@ -808,7 +810,8 @@ int pic_cred_reset(char *err, size_t errcap) {
                      "DELETE FROM picu_setting WHERE key LIKE 'activeKey:%' AND value NOT IN ('env', 'file');"
                      "DELETE FROM picu_setting WHERE key = 'cred.offer';"
                      "DELETE FROM picu_remote_key;"
-                     "DELETE FROM picu_remote_device;",
+                     "DELETE FROM picu_remote_device;"
+                     "UPDATE picu_mcp_server SET sealed = NULL WHERE sealed IS NOT NULL;",
                      NULL, NULL, NULL) != SQLITE_OK) {
         (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
         (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
