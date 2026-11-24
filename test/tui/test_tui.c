@@ -2275,24 +2275,21 @@ static void test_atfile_ignore(void)
     put(root, "sub/.fslignore", "subgone.txt *.o");
     /* the "quoted one.txt" pattern names a file that does not exist: assert it again below */
     touch(root, "quoted one.txt");
+    /* ignore files keep files out of commits, not out of a listing */
     if (!offers(root, "keepme", "@keepme.txt") || !offers(root, "keepme", "@sub/keepme.txt"))
         fail("atfile ignore", "kept files missing");
-    if (offers(root, "gitgone", "@gitgone.txt") || offers(root, "inner", "@gi/inner.txt") || offers(root, "gi", "@gi/"))
-        fail("atfile ignore", ".gitignore not applied");
-    if (offers(root, "zitgone", "@zitgone.txt") || offers(root, "inner", "@zi/inner.txt"))
-        fail("atfile ignore", ".zitignore not applied");
-    if (offers(root, "fslgone", "@fslgone.txt") || offers(root, "quoted", "@\"quoted one.txt\"") ||
-        offers(root, "comma1", "@comma1.txt") || offers(root, "comma2", "@comma2.txt") || offers(root, "wsp", "@wsp.txt"))
-        fail("atfile ignore", ".fslignore (quotes, commas, white space) not applied");
-    if (!offers(root, "one", "@one.txt"))
-        fail("atfile ignore", "a quoted pattern must not split at its space");
-    if (offers(root, "subgone", "@sub/subgone.txt") ||
-        offers(root, "rel", "@sub/rel.o"))
-        fail("atfile ignore", "sub/.fslignore not applied under sub/");
-    if (!offers(root, "subgone", "@sub/deep/subgone.txt")) /* Fossil globs match the whole relative path */
-        fail("atfile ignore", "a bare glob must not match in nested folders");
-    if (offers(root, "settgone", "@settgone.txt") || offers(root, "zsettgone", "@zsettgone.txt"))
-        fail("atfile ignore", "settings ignore-glob not applied at the root");
+    if (!offers(root, "gitgone", "@gitgone.txt") || !offers(root, "inner", "@gi/inner.txt") || !offers(root, "gi", "@gi/"))
+        fail("atfile ignore", ".gitignore leaves files out");
+    if (!offers(root, "zitgone", "@zitgone.txt") || !offers(root, "inner", "@zi/inner.txt"))
+        fail("atfile ignore", ".zitignore leaves files out");
+    if (!offers(root, "fslgone", "@fslgone.txt") || !offers(root, "quoted", "@\"quoted one.txt\"") ||
+        !offers(root, "comma1", "@comma1.txt") || !offers(root, "comma2", "@comma2.txt") || !offers(root, "wsp", "@wsp.txt"))
+        fail("atfile ignore", ".fslignore leaves files out");
+    if (!offers(root, "subgone", "@sub/subgone.txt") || !offers(root, "rel", "@sub/rel.o") ||
+        !offers(root, "subgone", "@sub/deep/subgone.txt"))
+        fail("atfile ignore", "sub/.fslignore leaves files out");
+    if (!offers(root, "settgone", "@settgone.txt") || !offers(root, "zsettgone", "@zsettgone.txt"))
+        fail("atfile ignore", "settings ignore-glob leaves files out");
     if (offers(root, "", "@.zit/") || offers(root, "", "@.fossil-settings/") || offers(root, "", "@.zit-settings/") ||
         offers(root, "fslckout", "@.fslckout") || offers(root, "FOSSIL", "@_FOSSIL_") || offers(root, "x", "@.zit/x"))
         fail("atfile ignore", "version-control metadata offered");
@@ -3758,7 +3755,7 @@ static void test_keymap(void)
     tui_keymap_keys(m, (size_t)tui_keymap_find("app.session.new"), keys, sizeof keys);
     check_str("app.session.new has none", keys, "");
     tui_keymap_keys(m, (size_t)tui_keymap_find("app.credential.select"), keys, sizeof keys);
-    check_str("app.credential.select default", keys, "alt+k");
+    check_str("app.credential.select default", keys, "");
     tui_keymap_keys(m, (size_t)tui_keymap_find("app.mouse.toggle"), keys, sizeof keys);
     check_str("app.mouse.toggle default", keys, "alt+m");
     tui_keymap_keys(m, (size_t)tui_keymap_find("app.settings.open"), keys, sizeof keys);
@@ -4241,6 +4238,67 @@ static tui_panel_act panel_ctrl(tui_panel *p, const tui_settings *l, const char 
     (void)snprintf(k.base, sizeof k.base, "%s", base);
     (void)tui_panel_key(p, l, &k, &act);
     return act;
+}
+
+/* The panel dressed for another list (/auth): its title, a line in the filter's place, its own keys,
+ * and "info" rows that show their value as it is and their own keys under the description. */
+static void panel_info_row(tui_setting *r, const char *id, const char *group, const char *name, const char *value,
+                           int valid, const char *desc, const char *keys)
+{
+    memset(r, 0, sizeof *r);
+    r->id = strdup(id);
+    r->key = strdup("");
+    r->group = strdup(group);
+    r->name = strdup(name);
+    r->kind = strdup("info");
+    r->def = strdup("");
+    r->def_label = strdup("");
+    r->description = strdup(desc);
+    r->applies = strdup(keys);
+    r->value = strdup(value);
+    r->valid = valid;
+}
+
+static void test_panel_skin(void)
+{
+    tui_settings l = {NULL, 0, -1};
+    tui_panel p;
+    tui_lines out = {NULL, 0, 0};
+    int crow, ccol;
+    char *all;
+    l.s = calloc(2, sizeof *l.s);
+    l.n = 2;
+    panel_info_row(&l.s[0], "fake default", "fake", "default*", "API key \xc2\xb7 ok", 1, "for fake/*", "enter: in use");
+    panel_info_row(&l.s[1], "fake second", "fake", "second", "API key \xc2\xb7 ! out of credit", 0,
+                   "Your credit balance is too low.", "enter: replace this key");
+    memset(&p, 0, sizeof p);
+    p.title = "Auth";
+    p.head = "model fake/m \xc2\xb7 key default";
+    p.hint = "enter: fix \xc2\xb7 esc: close";
+    (void)snprintf(p.sel, sizeof p.sel, "fake second");
+    check_int("skin box", tui_panel_lines(&p, &l, TUI_PANEL_BOX, 60, 3, &out, &crow, &ccol), 0);
+    panel_widths("skin box 60", &out, 60, 1);
+    all = plain_join(&out);
+    plain_has("skin title", all, "\xe2\x94\x8c\xe2\x94\x80 Auth \xe2\x94\x80", 1);
+    plain_has("skin count", all, "2 of 2 \xe2\x94\x80\xe2\x94\x90", 1);
+    plain_has("skin head", all, "\xe2\x94\x82 model fake/m \xc2\xb7 key default", 1);
+    plain_has("skin no filter", all, "type to filter", 0);
+    plain_has("skin bad value shown", all, "second                     API key \xc2\xb7 ! out of credit", 1);
+    plain_has("skin not settings words", all, "not valid", 0);
+    plain_has("skin row keys", all, "enter: replace this key", 1);
+    plain_has("skin no default", all, "default none", 0);
+    plain_has("skin keys", all, "\xe2\x94\x94\xe2\x94\x80 enter: fix \xc2\xb7 esc: close", 1);
+    check_int("skin no cursor", crow, -1);
+    free(all);
+    tui_lines_clear(&out);
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_DOCK, 80, 3, &out, &crow, &ccol);
+    plain_line_is("skin dock title", &out, 0, "Auth  2 of 2");
+    check_int("skin dock no cursor", crow, -1);
+    tui_lines_clear(&out);
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_LINE, 60, 0, &out, &crow, &ccol);
+    plain_line_is("skin line", &out, 0, "Auth 2/2 second: API key \xc2\xb7 ! out of credit");
+    tui_lines_clear(&out);
+    tui_settings_free(&l);
 }
 
 static void test_panel(void)
@@ -4805,6 +4863,7 @@ int main(void)
     test_replies();
     test_remote_qr();
     test_panel();
+    test_panel_skin();
     test_mpanel();
     test_suggest();
     return 0;

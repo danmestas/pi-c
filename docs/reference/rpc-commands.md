@@ -14,7 +14,7 @@ mode](../manual/rpc.md).
 | `new_session` | start a new conversation |
 | `get_state` | the session's state |
 | `get_messages` | the conversation's messages |
-| `set_model` | switch model; applies from the next request; `persist: true` also saves it as the model new conversations start on |
+| `set_model` | switch model; applies from the next request; `persist: true` also saves it as the model new conversations start on; pic's `credential`: a key label of the model's provider, used from the next request (saved too with `persist`) |
 | `cycle_model` | the next model |
 | `get_available_models` | models whose provider has a key, then the saved endpoints' models, which carry `endpoint` |
 | `set_thinking_level` | set the thinking level; applies from the next request |
@@ -42,10 +42,12 @@ mode](../manual/rpc.md).
 | `get_commands` | prompt templates and skills; pic adds a template's `argumentHint` and, given `contextWindow`, `skillsWarning`: what the skill listing's budget cuts |
 | `extension_ui_response` | answered with an error: pic has no extensions |
 | `login` | `provider`: its subscription sign-in in the browser; messages on stderr, the redirect completes it; a locked store is opened with `unlock` first |
-| `logout` | `provider`: remove its stored sign-in or key; `data.removed` |
+| `logout` | `provider`: remove its stored sign-in or key, or pic's `label`: that key; `data.removed` |
 | `unlock` | pic's: `passphrase`: open the credential store (RPC never asks on a terminal); a store with no passphrase yet is made with it, and `data.created` is true |
-| `get_credentials` | pic's: `provider` (optional); `data.credentials`, each key's `provider`, `label`, `kind`, `active`, `state` (ok, invalid, credit, limited, unknown) and, when known, `status`, `until`, `checked`, `reason`; never a value |
-| `set_credential` | pic's: `provider`, `label`: this RPC process's requests to the provider use that key from the next one; the saved choice (`pic auth use`) is left alone |
+| `get_credentials` | pic's: `provider` (optional); `data.credentials`, each key's `provider`, `label`, `kind`, `active`, `state` (ok, invalid, credit, limited, unknown) and, when known, `status`, `until`, `checked`, `remaining` with `currency`, `probed` (the last free check), `reason`; never a value |
+| `set_credential` | pic's: `provider`, `label`: this RPC process's requests to the provider use that key from the next one; `persist: true` also saves it as `pic auth use` does; `data.provider`, `label`, `persist`, `changed` |
+| `add_credential` | pic's: `provider`, `label` (optional: the provider's own), `key`, `use` (optional: also make it the provider's): store an API key, sealed; the same key again changes nothing; `data.provider`, `label`, `kind`, `changed`, `active`; never the key |
+| `check_credentials` | pic's: `provider`, `active` (optional): run the free checks now; `data.checked` and `get_credentials`'s `credentials` |
 | `get_auth_status` | each stored credential's `provider`, `type`, `label`, `createdAt`, `lastUsedAt`; never a value |
 | `get_providers` | pic's: `data.providers`, every provider pic knows |
 | `get_endpoints` | pic's: `data.endpoints`, each saved endpoint's `name`, `url`, `hasKey`, `models` (`id`, `owned_by`), `fetchedAt` and the last failed fetch's `error` |

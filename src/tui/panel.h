@@ -49,6 +49,10 @@ typedef struct {
     size_t top;        /* the first list row shown */
     size_t page;       /* list rows last drawn (PageUp, PageDown, a click) */
     int form;          /* TUI_PANEL_* last drawn */
+    /* Another list in the same panel (/auth): its title, a line in the filter's place (no filtering,
+     * no cursor), its keys line. NULL: the settings panel's. Its rows are kind "info": the value as
+     * given (red when not valid), and under the description the row's own keys (applies). */
+    const char *title, *head, *hint;
 } tui_panel;
 
 /* Where the lines go: a bordered box, the rows above the footer, or a line and its keys. */

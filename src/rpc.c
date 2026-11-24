@@ -556,6 +556,29 @@ static void rpc_use_model(const char *name) {
     free(saved);
 }
 
+/* A conversation taken up (--session, switch_session) goes on with its own model, key and level,
+ * unless --model was given; one that cannot be had now is said on stderr, and the model stays. */
+static void adopt_choice(pic_store *s) {
+    char own[200], level[16], label[PIC_CRED_LABEL_CAP], why[400], err[PIC_ERR_CAP];
+    pic_model m;
+    if (R.h->model_named || pic_session_choice(s, R.sid, own, sizeof own, level, sizeof level, label, sizeof label) != 1) {
+        return;
+    }
+    if (pic_model_usable(own, label, why, sizeof why) != PIC_MODEL_USABLE) {
+        fprintf(stderr, "pic: %s; it stays on %s until set_model picks another\n", why, R.model);
+        return;
+    }
+    (void)snprintf(R.model, sizeof R.model, "%s", own);
+    if (pic_model_resolve(own, &m, err, sizeof err) == 0) {
+        if (level[0]) {
+            (void)snprintf(R.thinking, sizeof R.thinking, "%s", pic_model_thinking_clamp(&m, level));
+        }
+        if (label[0]) {
+            (void)pic_cred_override(m.provider, label);
+        }
+    }
+}
+
 int pic_rpc_levels(const char *model, char *out, size_t cap) {
     pic_model m;
     char err[PIC_ERR_CAP];
@@ -868,10 +891,20 @@ static void set_model(const char *line) {
     for (size_t i = 0; i < l.n && found < 0; i++) {
         found = strcmp(l.names[i], name) == 0 ? (int)i : -1;
     }
+    char *label = jtext(line, "$.credential"), msg[400];
+    pic_model m;
     if (found < 0) {
-        char msg[400];
         (void)snprintf(msg, sizeof msg, "Model not found: %s", name);
         fail(line, "set_model", msg);
+    } else if (label && (pic_model_resolve(name, &m, msg, sizeof msg) != 0 ||
+                         !pic_cred_has(m.provider, label, m.key_env, m.key_literal))) {
+        /* credential: the key, by label, this model's requests use from the next one */
+        (void)snprintf(msg, sizeof msg, "%s has no key named \"%.40s\": get_credentials lists its keys", provider, label);
+        fail(line, "set_model", msg);
+    } else if (label && (pic_cred_override(m.provider, label) != 0 ||
+                         (jbool(line, "$.persist") == 1 &&
+                          pic_cred_use(m.provider, label, m.key_env, m.key_literal, msg, sizeof msg) != 0))) {
+        fail(line, "set_model", "cannot keep that key");
     } else {
         rpc_use_model(name);
         if (jbool(line, "$.persist") == 1) {
@@ -879,6 +912,7 @@ static void set_model(const char *line) {
         }
         ok(line, "set_model", l.objects[found]);
     }
+    free(label);
     models_free(&l);
     free(provider);
     free(id);
@@ -1032,8 +1066,13 @@ static void rpc_auth_login(const char *line) {
 
 /* logout {provider}: removes its stored sign-in or key; data.removed says whether there was one. */
 static void rpc_auth_logout(const char *line) {
-    char *provider = jtext(line, "$.provider");
-    int rc = provider && *provider ? pic_cred_logout(provider) : -2;
+    char *provider = jtext(line, "$.provider"), *label = jtext(line, "$.label"), name[160];
+    int rc;
+    /* label: one of its keys (default: its own row) */
+    (void)snprintf(name, sizeof name, label && *label && strcmp(label, "default") != 0 ? "%s:%s" : "%s",
+                   provider ? provider : "", label ? label : "");
+    rc = provider && *provider && !strchr(provider, ':') ? pic_cred_logout(name) : -2;
+    free(label);
     if (rc == -2) {
         fail(line, "logout", "logout needs a provider");
     } else if (rc < 0) {
@@ -1702,6 +1741,7 @@ static void session_change(pic_store *s, const char *line, const char *type) {
                     end_owned(s, "other");
                 }
                 (void)snprintf(R.sid, sizeof R.sid, "%s", id);
+                adopt_choice(s);
                 ok(line, type, "{\"cancelled\":false}");
             }
         }
@@ -2012,6 +2052,7 @@ int pic_rpc_main(const pic_rpc_host *h, const char *model, const char *session) 
                 sqlite3_close(R.mem);
                 return 1;
             }
+            adopt_choice(&s);
         } else {
             fresh_sid(&s);
         }

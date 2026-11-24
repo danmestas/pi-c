@@ -4203,6 +4203,90 @@ int pic_session_resolve(pic_store *s, const char *session, char *out, size_t cap
     return resolve_session(s, session, out, cap);
 }
 
+int pic_model_usable(const char *model, const char *label, char *why, size_t cap) {
+    pic_model m;
+    char err[256];
+    why[0] = '\0';
+    if (pic_model_resolve(model, &m, err, sizeof err) != 0) {
+        (void)snprintf(why, cap, "this conversation ran on %s, which pic no longer knows", model);
+        return PIC_MODEL_UNKNOWN;
+    }
+    /* a server that needs no key (no variable, no literal) is always usable */
+    if ((m.key_env[0] || m.key_literal[0]) && pic_cred_source_of(m.provider, m.key_env, m.key_literal) == PIC_CRED_NONE) {
+        (void)snprintf(why, cap, "this conversation ran on %s, and %s has no key now", model, m.provider);
+        return PIC_MODEL_NO_KEY;
+    }
+    if (label && *label && !pic_cred_has(m.provider, label, m.key_env, m.key_literal)) {
+        (void)snprintf(why, cap, "this conversation ran on %s with the key \"%s\", which %s no longer has", model, label,
+                       m.provider);
+        return PIC_MODEL_KEY_GONE;
+    }
+    return PIC_MODEL_USABLE;
+}
+
+/* The latest request with a model along the conversation and the ones it was forked from (the
+ * nearest first), and the credential of the last reply to that model's provider. */
+static const char choice_sql[] =
+    "WITH RECURSIVE f(id, n) AS (SELECT ?1, 0 UNION ALL SELECT s.forked_from, f.n + 1 FROM f JOIN pic_session s"
+    "  ON s.id = f.id WHERE s.forked_from IS NOT NULL AND f.n < 32),"
+    " c AS (SELECT u.model, u.thinking FROM f JOIN pic_submission u ON u.session_id = f.id"
+    "  WHERE u.model IS NOT NULL ORDER BY f.n, u.id DESC LIMIT 1)"
+    " SELECT c.model, c.thinking, (SELECT g.credential FROM f JOIN pic_submission v ON v.session_id = f.id"
+    "  JOIN pic_generation g ON g.submission_id = v.id WHERE g.credential IS NOT NULL"
+    "  AND substr(v.model, 1, instr(v.model, '/')) = substr(c.model, 1, instr(c.model, '/'))"
+    "  ORDER BY f.n, g.id DESC LIMIT 1) FROM c";
+
+/* The label of the credential named NAME (cred.h's names) for PROVIDER, or "". */
+static void choice_label(const char *provider, const char *name, char *out, size_t cap) {
+    size_t n = strlen(provider);
+    out[0] = '\0';
+    if (strcmp(name, provider) == 0) {
+        (void)snprintf(out, cap, "default");
+    } else if (strncmp(name, provider, n) == 0 && name[n] == ':') {
+        (void)snprintf(out, cap, "%s", name + n + 1);
+    } else if (strncmp(name, "env:", 4) == 0) {
+        (void)snprintf(out, cap, "env");
+    } else if (strncmp(name, "file:", 5) == 0) {
+        (void)snprintf(out, cap, "file");
+    }
+}
+
+static int session_choice(pic_store *s, const char *id, char *model, size_t mcap, char *thinking, size_t tcap,
+                          char *label, size_t lcap) {
+    sqlite3_stmt *q = NULL;
+    int found = 0;
+    model[0] = thinking[0] = label[0] = '\0';
+    if (sqlite3_prepare_v2(s->db, choice_sql, -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+        const char *m = (const char *)sqlite3_column_text(q, 0), *slash = strchr(m, '/');
+        found = 1;
+        (void)snprintf(model, mcap, "%s", m);
+        (void)snprintf(thinking, tcap, "%s", sqlite3_column_text(q, 1) ? (const char *)sqlite3_column_text(q, 1) : "");
+        if (slash && sqlite3_column_text(q, 2)) {
+            char provider[64];
+            (void)snprintf(provider, sizeof provider, "%.*s", (int)(slash - m), m);
+            choice_label(provider, (const char *)sqlite3_column_text(q, 2), label, lcap);
+        }
+    }
+    sqlite3_finalize(q);
+    return found;
+}
+
+int pic_session_choice(pic_store *s, const char *session, char *model, size_t mcap, char *thinking, size_t tcap,
+                       char *label, size_t lcap) {
+    char id[64], saved[PIC_ERR_CAP];
+    model[0] = thinking[0] = label[0] = '\0';
+    (void)snprintf(saved, sizeof saved, "%s", s->err);
+    if (resolve_session(s, session, id, sizeof id) != 0) {
+        (void)snprintf(s->err, sizeof s->err, "%s", saved); /* no such conversation: the request says so */
+        return 0;
+    }
+    return session_choice(s, id, model, mcap, thinking, tcap, label, lcap);
+}
+
 char *pic_session_last_line(pic_store *s, const char *session, size_t max) {
     sqlite3_stmt *q = NULL;
     char *line = NULL;
@@ -4229,7 +4313,7 @@ char *pic_session_last_line(pic_store *s, const char *session, size_t max) {
 
 /* pic sessions --json: one object per conversation, most recent first. */
 int pic_sessions_json(pic_store *s, FILE *out) {
-    sqlite3_stmt *q = NULL;
+    sqlite3_stmt *q = NULL, *j = NULL;
     if (sqlite3_prepare_v2(
             s->db,
             "SELECT json_object('id', s.id, 'name', s.name, 'title', " PIC_TITLE_SQL("s") ", 'updatedMs', s.updated_ms,"
@@ -4254,12 +4338,33 @@ int pic_sessions_json(pic_store *s, FILE *out) {
             -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }
+    if (sqlite3_prepare_v2(s->db, "SELECT json_object('model', ?1, 'credential', ?2, 'thinking', ?3)", -1, &j, NULL) !=
+        SQLITE_OK) {
+        j = NULL;
+    }
     while (sqlite3_step(q) == SQLITE_ROW) {
         /* live: another pic process holds it now (running its request, as pic sessions says) */
         const char *row = (const char *)sqlite3_column_text(q, 0);
         long pid = pic_lease_holder(s, (const char *)sqlite3_column_text(q, 1));
-        fprintf(out, "%.*s,\"live\":%s}\n", (int)strlen(row) - 1, row, pid != 0 && pid != (long)getpid() ? "true" : "false");
+        char model[200], thinking[16], label[PIC_CRED_LABEL_CAP], credential[PIC_CRED_NAME_CAP] = "";
+        const char *own = NULL;
+        /* the conversation's own model, key and level: what it goes on with */
+        if (j && session_choice(s, (const char *)sqlite3_column_text(q, 1), model, sizeof model, thinking, sizeof thinking,
+                                label, sizeof label) == 1) {
+            const char *slash = strchr(model, '/');
+            if (label[0] && slash) {
+                (void)snprintf(credential, sizeof credential, "%.*s:%s", (int)(slash - model), model, label);
+            }
+            sqlite3_reset(j);
+            sqlite3_bind_text(j, 1, model, -1, SQLITE_STATIC);
+            sqlite3_bind_text(j, 2, credential[0] ? credential : NULL, -1, SQLITE_STATIC);
+            sqlite3_bind_text(j, 3, thinking[0] ? thinking : NULL, -1, SQLITE_STATIC);
+            own = sqlite3_step(j) == SQLITE_ROW ? (const char *)sqlite3_column_text(j, 0) : NULL;
+        }
+        fprintf(out, "%.*s%s%.*s,\"live\":%s}\n", (int)strlen(row) - 1, row, own ? "," : "", own ? (int)strlen(own) - 2 : 0,
+                own ? own + 1 : "", pid != 0 && pid != (long)getpid() ? "true" : "false");
     }
+    sqlite3_finalize(j);
     sqlite3_finalize(q);
     return 0;
 }

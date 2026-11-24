@@ -161,6 +161,8 @@ const tui_setting *tui_settings_get(const tui_settings *l, const char *id) {
 
 static int pnl_is(const tui_setting *s, const char *kind) { return strcmp(s->kind, kind) == 0; }
 
+static const char *pnl_title(const tui_panel *p) { return p->title ? p->title : "Settings"; }
+
 void tui_setting_shown(const tui_setting *s, char *out, size_t cap) {
     if (!s->value[0]) {
         (void)snprintf(out, cap, "%s", s->def_label);
@@ -373,7 +375,14 @@ static int pnl_setting_line(tui_lines *out, const tui_setting *s, int sel, size_
     pb_fit(&b, s->name, name_w - 1, &w);
     pb_spaces(&b, name_w - w);
     used = 2 + name_w;
-    if (!s->valid) {
+    if (pnl_is(s, "info")) {
+        (void)snprintf(shown, sizeof shown, "%s", s->value);
+        if (!s->valid) {
+            pb_str(&b, tui_fg(TUI_T_ERROR));
+        } else if (!sel) {
+            pb_str(&b, tui_fg(TUI_T_TEXT));
+        }
+    } else if (!s->valid) {
         (void)snprintf(shown, sizeof shown, "not valid, using the default");
         pb_str(&b, tui_fg(TUI_T_ERROR));
     } else {
@@ -397,6 +406,13 @@ static int pnl_value_line(tui_lines *out, const tui_panel *p, const tui_setting 
     char right[400], shown[1200], lab[40];
     size_t lw = 0, rw;
     const char *applies = strcmp(s->applies, "now") == 0 ? "applies now" : s->applies;
+    if (pnl_is(s, "info")) { /* the row's own keys */
+        pb_str(&b, tui_fg(TUI_T_DIM));
+        pb_str(&b, "  ");
+        pb_fit(&b, s->applies, cols > 2 ? cols - 2 : 0, &lw);
+        pb_str(&b, PNL_RESET);
+        return tui_lines_add(out, b.b, b.n);
+    }
     if (s->def[0] || !s->def_label[0]) {
         const char *d = s->def;
         for (size_t i = 0; i < s->nvalues; i++) {
@@ -503,6 +519,9 @@ static int pnl_desc(tui_lines *out, const tui_panel *p, const tui_setting *s, si
 }
 
 static const char *pnl_hints(const tui_panel *p, const tui_setting *s, char *buf, size_t cap) {
+    if (p->hint && !p->field) {
+        return p->hint;
+    }
     if (p->field && s) {
         char shown[1100];
         tui_setting_shown(s, shown, sizeof shown);
@@ -579,8 +598,14 @@ static int pnl_content(tui_panel *p, const tui_settings *l, size_t cols, size_t 
     pnl_set_sel(p, l, it, sel);
     s = sel >= 0 ? &l->s[it[sel].row] : NULL;
     p->page = list;
-    /* the filter */
-    if (p->filter[0]) {
+    /* the filter, or the line in its place */
+    if (p->head) {
+        size_t w;
+        pnl_buf b = {{0}, 0};
+        pb_fit(&b, p->head, cols, &w);
+        rc |= tui_lines_add(out, b.b, b.n);
+        *fcol = -1;
+    } else if (p->filter[0]) {
         (void)snprintf(line, sizeof line, "> %s", p->filter);
         rc |= pnl_line(out, "", line, cols);
         *fcol = (int)tui_width(line, strlen(line));
@@ -594,7 +619,7 @@ static int pnl_content(tui_panel *p, const tui_settings *l, size_t cols, size_t 
         rc |= tui_lines_add(out, b.b, b.n);
         *fcol = 2;
     }
-    if (*fcol >= (int)cols) {
+    if (*fcol >= (int)cols && cols) {
         *fcol = cols ? (int)cols - 1 : 0;
     }
     /* the list */
@@ -773,12 +798,12 @@ static int pnl_box(tui_panel *p, const tui_settings *l, size_t width, size_t lis
     char count[40], hints[1300];
     rc = pnl_content(p, l, width - 4, list, &c, &fcol, &vcol);
     pnl_count(p, l, count, sizeof count);
-    rc |= tui_panel_frame(TUI_PANEL_BOX, "Settings", count, &c, 1 + list,
+    rc |= tui_panel_frame(TUI_PANEL_BOX, pnl_title(p), count, &c, 1 + list,
                           pnl_hints(p, tui_settings_get(l, p->sel), hints, sizeof hints), width, out);
     if (p->field && vcol >= 0) {
         *crow = (int)(base + 1 + 1 + list + 1 + 2);
         *ccol = 2 + vcol;
-    } else {
+    } else if (fcol >= 0) {
         *crow = (int)(base + 1);
         *ccol = 2 + fcol;
     }
@@ -794,12 +819,12 @@ static int pnl_dock(tui_panel *p, const tui_settings *l, size_t width, size_t li
     char count[40], hints[1300];
     rc = pnl_content(p, l, width > 1 ? width - 1 : 1, list, &c, &fcol, &vcol);
     pnl_count(p, l, count, sizeof count);
-    rc |= tui_panel_frame(TUI_PANEL_DOCK, "Settings", count, &c, 0,
+    rc |= tui_panel_frame(TUI_PANEL_DOCK, pnl_title(p), count, &c, 0,
                           pnl_hints(p, tui_settings_get(l, p->sel), hints, sizeof hints), width, out);
     if (p->field && vcol >= 0) {
         *crow = (int)(base + 1 + 1 + list + 2);
         *ccol = 1 + vcol;
-    } else {
+    } else if (fcol >= 0) {
         *crow = (int)(base + 1);
         *ccol = fcol;
     }
@@ -826,7 +851,7 @@ static int pnl_one(tui_panel *p, const tui_settings *l, size_t width, tui_lines 
     }
     s = sel >= 0 ? &l->s[it[sel].row] : NULL;
     if (!s) {
-        (void)snprintf(head, sizeof head, "Settings 0/%zu: no match for \"%s\"", l->n, p->filter);
+        (void)snprintf(head, sizeof head, "%s 0/%zu: no match for \"%s\"", pnl_title(p), l->n, p->filter);
         rc |= pnl_line(out, "", head, width);
     } else if (p->field) {
         size_t tw;
@@ -839,7 +864,7 @@ static int pnl_one(tui_panel *p, const tui_settings *l, size_t width, tui_lines 
         rc |= tui_lines_add(out, b.b, b.n);
     } else {
         tui_setting_shown(s, shown, sizeof shown);
-        (void)snprintf(head, sizeof head, "Settings %zu/%zu %s: %s", at, l->n, s->name, shown);
+        (void)snprintf(head, sizeof head, "%s %zu/%zu %s: %s", pnl_title(p), at, l->n, s->name, shown);
         pb_str(&b, PNL_BOLD);
         pb_fit(&b, head, width, &w);
         pb_str(&b, PNL_RESET);

@@ -41,7 +41,7 @@ static const action_def defs[] = {
     {"app.model.cycleForward", {"ctrl+p"}, "Cycle to next model", TUI_KEY_CTRL_P, 0},
     {"app.model.cycleBackward", {"shift+ctrl+p", "ctrl+n"}, "Cycle to previous model", TUI_KEY_CTRL_P_BACK, 0},
     {"app.model.select", {"alt+p"}, "Open model selector", TUI_KEY_CTRL_L, 0},
-    {"app.credential.select", {"alt+k"}, "Open key selector (pic)", TUI_KEY_ACTION, TUI_ACT_CREDENTIAL_SELECT},
+    {"app.credential.select", {NULL}, "Open /auth (pic; no key unless bound)", TUI_KEY_ACTION, TUI_ACT_CREDENTIAL_SELECT},
     {"app.mouse.toggle", {"alt+m"}, "Capture the mouse or leave it to the terminal (pic)", TUI_KEY_ACTION, TUI_ACT_MOUSE_TOGGLE},
     {"app.settings.open", {"f2"}, "Open or close the settings panel (pic)", TUI_KEY_ACTION, TUI_ACT_SETTINGS_OPEN},
     {"app.history.search", {"ctrl+r"}, "Search prompt history (pic; Claude Code's Ctrl+R)", TUI_KEY_ACTION, TUI_ACT_HISTORY_SEARCH},

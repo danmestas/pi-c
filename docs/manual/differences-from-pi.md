@@ -50,6 +50,13 @@ here.
   text, when another conversation running in the same project changed the file after this one last
   saw it; writing again replaces it ([tools](tools.md#a-file-another-conversation-changed)). It
   cannot happen with one conversation at a time.
+- `grep` and `find` return files that ignore files list. Pi's run rg and fd, which honour
+  `.gitignore`, `.ignore` and `.fdignore`; pic's also read what `.zitignore`, `.fslignore` and the
+  ignore-glob settings list, because those files keep files out of commits, not out of a search.
+  Version-control folders (`.git`, `.zit`, `_FOSSIL_`, `.fslckout`) are still skipped. The RPC
+  command `list_files`, which feeds file pickers and completion, lists ignored files too
+  A `.picignore` (gitignore syntax) is the one ignore file they honour, and Pi has none
+  ([tools](tools.md#search-ignores-nothing)).
 
 ## Models
 

@@ -445,6 +445,18 @@ int pic_session_log_json(pic_store *s, const char *session, FILE *out);
 int pic_session_name(pic_store *s, const char *session, const char *name);
 /* A conversation id from an id, a unique prefix or "latest". */
 int pic_session_resolve(pic_store *s, const char *session, char *out, size_t cap);
+/* Whether a conversation can go on with MODEL ("provider/id") and its key LABEL ("" or NULL: any
+ * of its provider's) without asking anyone: PIC_MODEL_USABLE, else what stops it, with why its
+ * first words ("this conversation ran on X, and P has no key now"), the way on left to the caller. */
+enum { PIC_MODEL_USABLE, PIC_MODEL_UNKNOWN, PIC_MODEL_NO_KEY, PIC_MODEL_KEY_GONE };
+int pic_model_usable(const char *model, const char *label, char *why, size_t cap);
+/* What SESSION (an id, a prefix or "latest") last ran with, or the conversation it was forked
+ * from when it has run nothing yet: its latest request's model ("provider/id") and thinking level
+ * ("" when none was kept), and the label of the key its replies to that model's provider last went
+ * with ("default", a stored key's label, "env" or "file"; "" when none is known). 1, 0 when it has
+ * none (a new conversation, or no such one), -1 with s->err. */
+int pic_session_choice(pic_store *s, const char *session, char *model, size_t mcap, char *thinking, size_t tcap,
+                       char *label, size_t lcap);
 int pic_session_log(pic_store *s, const char *session, FILE *out);
 /* Deleted conversations (trash.c, docs/design/session-delete.md). A pic_trash row hides one from
  * every list and from "latest"; removing it restores it. A purge empties the text of what it
@@ -481,9 +493,10 @@ int pic_export(pic_store *s, const char *workspace, sqlite3_int64 since, FILE *o
  * appended in DIR (NULL: ~/.pic/sessions/--<workspace>--/). */
 int pic_export_pi(pic_store *s, const char *workspace, const char *dir, const char *session);
 /* pic_export_pi of SESSION to ~/.pic/pic.sqlite (and its file, with
- * piSessionFiles=1) through its latest entry, a running request's included:
- * what a hook reads (hooks.h). */
-int pic_export_pi_head(pic_store *s, const char *workspace, const char *session);
+ * piSessionFiles=1) through its latest entry, a running request's included,
+ * and stopping before entry BEFORE when it is not 0: what a hook reads
+ * (hooks.h). */
+int pic_export_pi_head(pic_store *s, const char *workspace, const char *session, sqlite3_int64 before);
 /* SESSION's path, every entry through its head (a running request's too),
  * as a JSON array of Pi session entries (malloc'd), or NULL (s->err). */
 char *pic_pi_entries(pic_store *s, const char *session);
