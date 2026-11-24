@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 50 |
-| bundled | 56 |
+| bundled | 58 |
 | client | 36 |
 | root | 1 |
 | data | 6 |
@@ -220,6 +220,8 @@ Generated; do not edit between the markers.
 | `src/tui/width.h` | client | - | os | width interface |
 | `src/userdb.c` | core | - | durability | the user database |
 | `src/userdb.h` | core | - | durability | user database interface |
+| `src/verify.c` | bundled | - | taste | the workspace's verify command: reads .pic/verify.json in a trusted workspace; core runs it and records the verdict |
+| `src/verify.h` | bundled | - | taste | verify command interface |
 | `src/webpush.c` | bundled | - | vendor | Web Push to a phone: the VAPID token and the request on noise.c's cryptography, and its outcome (pic remote) |
 | `src/webpush.h` | bundled | - | vendor | Web Push interface |
 | `src/xfer.c` | core | - | os | transfer of the store between machines |

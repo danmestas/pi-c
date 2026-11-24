@@ -6,7 +6,7 @@ one JSON object with a `type`.
 | Event | When |
 |---|---|
 | `agent_start` | a request starts |
-| `agent_end` | a request ends; `status` and, for a cut-short request, `stopReason` (such as `request_cap`); from `pic attach`, `status` `interrupted` when the pic running it stopped before it ended (an `agent_start` follows if another takes it up) |
+| `agent_end` | a request ends; `status` and, for a cut-short request, `stopReason` (such as `request_cap`); from `pic attach`, `status` `interrupted` when the pic running it stopped before it ended (an `agent_start` follows if another takes it up); pic's `verdict` (`pass`, `fail`, `unknown`) when the workspace's verify command judged an answered request |
 | `agent_settled` | RPC mode: the request and everything it queued have finished |
 | `turn_start` | a reply request starts |
 | `turn_end` | a reply request and its tool calls have finished |

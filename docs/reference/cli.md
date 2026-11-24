@@ -73,7 +73,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--clear` | | `scoped-models` | cycle every model again |
 | `--set` | PATTERN... | `scoped-models` | the models Ctrl+P cycles |
 | `--list` | | `bug`, `rewind` | the bug reports kept; a conversation's messages to rewind to |
-| `--by-trial` | | `usage` | requests, tokens and cost by trial label |
+| `--by-trial` | | `usage` | requests, tokens and cost by trial label, and verdicts passed and failed once there are any |
 | `--by-tool` | | `usage` | each tool's calls and failures, and the tokens and cost of the requests that called it |
 | `--dry-run` | | `prune` | report what would be dropped |
 | `--kill` | ID or `--all` | `ps` | stop a process pic started, by process group |
@@ -265,7 +265,8 @@ See [remote control](../manual/remote-control.md) for the relay.
 ### Housekeeping
 
 - `pic help [TOPIC]`: the manual and this reference, compiled in. `pic help` lists the topics.
-- `pic usage --by-trial [--json]`: requests, tokens (cache reads and writes too) and cost by trial.
+- `pic usage --by-trial [--json]`: requests, tokens (cache reads and writes too) and cost by trial, and
+  how many requests passed and failed the verify command once any has a verdict.
 - `pic usage --by-tool [--json]`: per tool, its calls, its failures, and the requests that called it with their
   tokens and cost.
 - `pic usage --lapse [--json]`: what lapse compaction saved, compacted lapses against held-out ones.

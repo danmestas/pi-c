@@ -2512,6 +2512,14 @@ static void on_event(app *a, const char *ev) {
             char *why = jget(a, ev, "$.stopReason");
             notice(a, YELLOW, "request stopped (%s); send a message to continue", why ? why : "");
             free(why);
+        } else {
+            /* The workspace's verify command, when it has one: one quiet line. */
+            char *verdict = jget(a, ev, "$.verdict");
+            if (verdict) {
+                int pass = strcmp(verdict, "pass") == 0, fail = strcmp(verdict, "fail") == 0;
+                notice(a, pass ? DIM : YELLOW, "verify: %s", pass ? "passed" : fail ? "failed" : "unknown (not run again)");
+            }
+            free(verdict);
         }
         a->status[0] = '\0';
         a->retry_n = 0;
