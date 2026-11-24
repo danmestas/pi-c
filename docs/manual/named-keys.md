@@ -114,6 +114,55 @@ never ask: the request fails with the same plain sentence, such as
 A choice in `/auth` or at the prompt also replaces what `--key` chose for that provider when the
 terminal interface was started.
 
+## Expiry
+
+A key made with an end date (most consoles offer one) says so before it stops working. OpenRouter's
+free check reports its key's date; for the rest, record it once:
+
+```sh
+pic auth login anthropic --api-key --as second --expires 2027-01-31
+pic auth expires anthropic:second 30d        # a date, a number of days, or never
+pic auth status --expiring 7 || notify-me     # exit 1 when a key in use expires within 7 days
+```
+
+Each key shows when it expires and where the date came from, `recorded` or `provider`. Within
+`keyExpiryWarnDays` (7) days of it, `-p` and `ask` say so once on stderr, the footer warns in red,
+and `/auth` marks the row; past it, the row is red. The request still goes, since a recorded date can
+be wrong. A new value for a key forgets the old one's date; the same key stored again keeps it.
+
+## Keys from a command
+
+A key kept in a secret manager is best rotated there. Store the command that prints it instead:
+
+```sh
+pic auth login openai --as work --command 'pass show api/openai-work'
+```
+
+pic stores the command, sealed, and no key. It runs when a request needs the key, its first line of
+output is the key, and that is held in memory for five minutes, never written. When the key is
+refused (401 or 403) the command runs again: a new value goes once more, and the row says when it
+rotated; the same value is a real refusal. A new value starts with no health and no expiry. A
+command that fails (a non-zero exit, no output, ten seconds without an answer) stops the request
+with its first line of error, and pic does not fall back to another key. A phone or RPC client
+cannot add one.
+
+## A key for a family of models
+
+A rule sends a family of models to one of their provider's keys: the o-series to a work key,
+Opus to a key with a higher limit. A pattern is a model id with `*` for any part:
+
+```sh
+pic auth use anthropic second --for 'anthropic/claude-opus-*'
+pic auth use anthropic --for 'anthropic/claude-opus-*' --clear     # remove it
+```
+
+In `/auth`, `b` on a key asks for its pattern (Enter on a pattern the key already has removes it).
+Which key a request uses: `--key` (or the conversation's own, or RPC's `set_credential`), then the
+rule for its model, an exact pattern before the longest that matches, then the provider's key. A
+rule names a key of the model's own provider and never sends a model elsewhere; a rule as long as
+one it could share models with is refused, naming it. The model picker's key column and `pic models
+--json` say which key each model uses, and when a rule chose it.
+
 ## For scripts and agents
 
 Everything `/login` and `/auth` do has a command with JSON out that needs no terminal. Each can be
@@ -126,6 +175,7 @@ run again safely: a second run changes nothing and says `"changed":false`. No an
 | run the free checks | `pic auth status --check --json` | `check_credentials` |
 | make a key the provider's | `pic auth use P L --json` | `set_credential` with `persist` |
 | switch model, and key | `pic models use M [--key L] --json` | `set_model` with `credential` |
+| give a family of models a key | `pic auth use P L --for PATTERN --json` | `set_model_credential` |
 | remove a key | `pic auth logout P[:L] --json` | `logout` with `label` |
 
 Without `persist`, `set_credential` and `set_model`'s `credential` hold for that RPC process only.

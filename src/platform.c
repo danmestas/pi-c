@@ -4,6 +4,7 @@
 #include <pwd.h>
 #include <spawn.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1280,10 +1281,102 @@ static int host_file_users(const char *path, long *pids, char (*names)[32], int 
     return n < cap ? n : cap;
 }
 
+/* platform.h key_command: /bin/sh -c COMMAND, stdout and stderr read until it exits or ten seconds
+ * pass (then it is killed). */
+static int host_key_command(const char *command, char *out, size_t cap, char *err, size_t errcap) {
+    int op[2] = {-1, -1}, ep[2] = {-1, -1}, status = 0, done = 0;
+    char ebuf[512];
+    size_t got = 0, egot = 0;
+    pid_t pid;
+    uint64_t deadline = host_mono_ns() + 10ull * 1000000000ull;
+    out[0] = '\0';
+    if (pipe(op) != 0 || pipe(ep) != 0) {
+        (void)snprintf(err, errcap, "cannot start the key command: %s", strerror(errno));
+        goto fail;
+    }
+    if ((pid = fork()) < 0) {
+        (void)snprintf(err, errcap, "cannot start the key command: %s", strerror(errno));
+        goto fail;
+    }
+    if (pid == 0) {
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            (void)dup2(dn, 0);
+        }
+        (void)dup2(op[1], 1);
+        (void)dup2(ep[1], 2);
+        close(op[0]);
+        close(ep[0]);
+        execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+        _exit(127);
+    }
+    close(op[1]);
+    close(ep[1]);
+    op[1] = ep[1] = -1;
+    while (!done) {
+        struct pollfd p[2] = {{op[0], POLLIN, 0}, {ep[0], POLLIN, 0}};
+        uint64_t now = host_mono_ns();
+        int left = now >= deadline ? 0 : (int)((deadline - now) / 1000000ull), n;
+        if (left == 0) {
+            (void)kill(pid, SIGKILL);
+            (void)waitpid(pid, NULL, 0);
+            (void)snprintf(err, errcap, "the key command gave no answer in ten seconds");
+            goto fail;
+        }
+        n = poll(p, 2, left);
+        if (n < 0 && errno != EINTR) {
+            break;
+        }
+        done = 1;
+        for (int i = 0; i < 2; i++) {
+            if (p[i].revents & (POLLIN | POLLHUP)) {
+                char *b = i ? ebuf : out;
+                size_t *g = i ? &egot : &got, c = i ? sizeof ebuf : cap;
+                ssize_t r = *g + 1 < c ? read(p[i].fd, b + *g, c - 1 - *g) : read(p[i].fd, (char[64]){0}, 64);
+                if (r > 0) {
+                    if (*g + 1 < c) {
+                        *g += (size_t)r;
+                    }
+                    done = 0;
+                }
+            }
+        }
+    }
+    out[got < cap ? got : cap - 1] = '\0';
+    ebuf[egot < sizeof ebuf ? egot : sizeof ebuf - 1] = '\0';
+    (void)waitpid(pid, &status, 0);
+    close(op[0]);
+    close(ep[0]);
+    out[strcspn(out, "\r\n")] = '\0';
+    ebuf[strcspn(ebuf, "\r\n")] = '\0';
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        plat_wipe(out, cap);
+        (void)snprintf(err, errcap, "the key command failed (%s %d)%s%s", WIFEXITED(status) ? "exit" : "signal",
+                       WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status), ebuf[0] ? ": " : "", ebuf);
+        return -1;
+    }
+    if (!out[0]) {
+        (void)snprintf(err, errcap, "the key command gave no key%s%s", ebuf[0] ? ": " : "", ebuf);
+        return -1;
+    }
+    return 0;
+fail:
+    for (int i = 0; i < 2; i++) {
+        if (op[i] >= 0) {
+            close(op[i]);
+        }
+        if (ep[i] >= 0) {
+            close(ep[i]);
+        }
+    }
+    plat_wipe(out, cap);
+    return -1;
+}
+
 static const pic_platform plat_host = {
     host_wall_ns, host_mono_ns, host_entropy, host_lock, host_unlock, pic_input_read_host, pic_input_list_host, NULL,
     host_secret_key, host_secret_keep, host_secret_drop, host_watch, host_watch_clear, host_watch_end, host_login_agent,
-    host_self_path, host_file_stamp, host_file_users,
+    host_self_path, host_file_stamp, host_file_users, host_key_command,
 };
 
 static const pic_platform *plat_current = &plat_host;
