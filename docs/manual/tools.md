@@ -20,6 +20,20 @@ either changes it (Pi queues only edits and writes to one file; pic also keeps a
 in its place). `pic settings toolExecution sequential` (or Tool execution in `/settings`) runs the
 calls one by one instead.
 
+## Search ignores nothing
+
+`grep`, `find` and the file lists behind `@` completion and file pickers (the RPC command
+`list_files`) return files that `.gitignore`, `.ignore`, `.fdignore`, `.zitignore`, `.fslignore` and
+the `ignore-glob` settings list. Those files keep files out of commits; they do not keep them out
+of what the agent can look at, so the tools' descriptions no longer say "Respects .gitignore".
+Version-control folders (`.git`, `.zit`, `_FOSSIL_`, `.fslckout`) are not project files and stay
+out. Pi's limits and result text are unchanged.
+
+To keep something from the agent, list it in a `.picignore`: gitignore syntax, in any folder, and a
+nested one covers only its own folder. It is read by `grep`, `find` and `list_files`, and nothing is
+left out unless one says so. The same rule will apply to full-text search. [Differences from Pi](differences-from-pi.md) lists
+this.
+
 ## A file another conversation changed
 
 When [several pics work in one project](sessions.md#several-pics-in-one-project), two conversations

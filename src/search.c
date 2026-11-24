@@ -2,8 +2,8 @@
  * registers (toolreg.h). They walk and read through the executor's list, stat
  * and read, so they work with any executor and shell out to nothing (Pi runs
  * rg and fd).
- * Ignore files come from ignore.c; every result is Pi's own text, limits and
- * notices (packages/coding-agent/src/core/tools/{grep,find,ls,truncate}.ts).
+ * Only .picignore is read (ignore.c's pic_agent_excluded): the VCS ignore files
+ * keep files out of commits, not out of a search. Every result is Pi's own text, limits and notices (packages/coding-agent/src/core/tools/{grep,find,ls,truncate}.ts).
  *
  * Differences from Pi, all in the walk and the regex:
  *  - ripgrep's Rust regex becomes POSIX ERE (REG_ENHANCED on macOS): \d \D \w \W
@@ -13,9 +13,11 @@
  *    are not there. An invalid pattern reports regcomp's message under a
  *    "regex parse error" heading, not rg's own.
  *  - Files come in sorted path order (rg and fd are parallel and unordered).
- *  - .git folders are never entered (rg and fd with --hidden do enter them).
- *    Ignore files are read in the search folder and below, always, as rg and fd
- *    read them only inside a git repository and also read the folders above.
+ *  - Ignore files (.gitignore, .ignore, .fdignore, .zitignore, .fslignore, the
+ *    ignore-glob settings) leave nothing out: rg and fd honour them, grep and
+ *    find here return ignored files too. Only pic's own .picignore (gitignore
+ *    syntax, nested files scoped to their folder) excludes anything. Version-control folders (.git, .zit,
+ *    _FOSSIL_, .fslckout) are never entered (rg and fd with --hidden do enter .git).
  *  - Symlinks are followed (the executor cannot tell a link from its target); a
  *    walk stops at 64 folders deep. Files over 64 MB and binary files (a NUL
  *    byte) are skipped, a file that cannot be read too.
@@ -42,7 +44,7 @@
 
 static const char schema_grep[] =
     "{\"name\":\"grep\",\"description\":\"Search file contents for a pattern. Returns matching lines with file paths "
-    "and line numbers. Respects .gitignore. Output is truncated to 100 matches or 50KB (whichever is hit first). Long "
+    "and line numbers. Output is truncated to 100 matches or 50KB (whichever is hit first). Long "
     "lines are truncated to 500 chars.\",\"input_schema\":{\"type\":\"object\",\"properties\":{"
     "\"pattern\":{\"type\":\"string\",\"description\":\"Search pattern (regex or literal string)\"},"
     "\"path\":{\"type\":\"string\",\"description\":\"Directory or file to search (default: current directory)\"},"
@@ -57,7 +59,7 @@ static const char schema_grep[] =
     "\"required\":[\"pattern\"]}}";
 static const char schema_find[] =
     "{\"name\":\"find\",\"description\":\"Search for files by glob pattern. Returns matching file paths relative to the "
-    "search directory. Respects .gitignore. Output is truncated to 1000 results or 50KB (whichever is hit "
+    "search directory. Output is truncated to 1000 results or 50KB (whichever is hit "
     "first).\",\"input_schema\":{\"type\":\"object\",\"properties\":{"
     "\"pattern\":{\"type\":\"string\",\"description\":\"Glob pattern relative to the search directory, e.g. "
     "'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth\"},"
@@ -555,27 +557,31 @@ static int collect(void *state, const char *entry) {
 
 static int sr_by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
-static void load_ignores(walker *w, const char *dir, const char *rel, int root) {
-    char path[4096], prefix[4096];
-    if (snprintf(prefix, sizeof prefix, "%s%s", rel, *rel ? "/" : "") >= (int)sizeof prefix) {
+/* Reads DIR/.picignore through the executor, the one ignore file search honours. */
+static void load_picignore(walker *w, const char *dir, const char *rel) {
+    char path[4096];
+    char *txt = NULL;
+    size_t len = 0;
+    if (snprintf(path, sizeof path, "%s/%s", strcmp(dir, "/") == 0 ? "" : dir, PIC_AGENT_IGNORE) >= (int)sizeof path) {
         return;
     }
-    for (size_t i = 0; i < PIC_IGNORE_NAMES + (root ? PIC_IGNORE_SETTINGS : 0); i++) {
-        int settings = i >= PIC_IGNORE_NAMES;
-        const char *name = settings ? pic_ignore_settings[i - PIC_IGNORE_NAMES] : pic_ignore_names[i];
-        char *txt = NULL;
-        size_t len = 0;
-        if (snprintf(path, sizeof path, "%s/%s", strcmp(dir, "/") == 0 ? "" : dir, name) >= (int)sizeof path) {
-            continue;
+    if (w->ex->read(w->ex->state, path, PIC_IGNORE_MAX, 0, &txt, &len) == 0 && txt) {
+        if (pic_agent_ignore_add(&w->ig, txt, len, rel) != 0) {
+            w->oom = 1;
         }
-        if (w->ex->read(w->ex->state, path, PIC_IGNORE_MAX, 0, &txt, &len) == 0 && txt) {
-            if ((settings ? pic_ignore_add_glob(&w->ig, txt, len, "")
-                          : pic_ignore_add_named(&w->ig, name, txt, len, prefix)) != 0) {
-                w->oom = 1;
-            }
-            free(txt);
+        free(txt);
+    }
+}
+
+/* Version-control metadata is not project content, ignore files or not. */
+static int vcs_internal(const char *name) {
+    static const char *const skip[] = {".git", ".zit", "_FOSSIL_", ".fslckout"};
+    for (size_t i = 0; i < sizeof skip / sizeof *skip; i++) {
+        if (strcmp(name, skip[i]) == 0) {
+            return 1;
         }
     }
+    return 0;
 }
 
 /* Visits what is under ABSDIR in sorted order, folders before their contents. */
@@ -587,12 +593,12 @@ static int walk_dir(walker *w, const char *absdir, const char *rel, int depth, v
         return 0;
     }
     qsort(list.v, list.n, sizeof *list.v, sr_by_name);
-    load_ignores(w, absdir, rel, depth == 0);
+    load_picignore(w, absdir, rel);
     for (size_t i = 0; i < list.n && rc == 0; i++) {
         char child_rel[4096], child_abs[4096];
         pic_file_stat st;
         int is_dir, r;
-        if (strcmp(list.v[i], ".git") == 0) {
+        if (vcs_internal(list.v[i])) {
             continue;
         }
         if (snprintf(child_rel, sizeof child_rel, "%s%s%s", rel, *rel ? "/" : "", list.v[i]) >= (int)sizeof child_rel ||
@@ -604,7 +610,7 @@ static int walk_dir(walker *w, const char *absdir, const char *rel, int depth, v
             continue; /* a broken link, or gone since the listing */
         }
         is_dir = st.is_dir;
-        if (pic_ignore_ignored(&w->ig, child_rel, is_dir)) {
+        if (pic_agent_excluded(&w->ig, child_rel, is_dir)) {
             continue;
         }
         r = fn(ctx, child_rel, child_abs, is_dir);
@@ -776,7 +782,6 @@ static char *tool_find(const char *workspace, const pic_tool_args *a, int *is_er
     memset(&w, 0, sizeof w);
     w.ex = ex;
     (void)walk_dir(&w, root, "", 0, find_visit, &f);
-    pic_ignore_free(&w.ig);
     globs_free(&f.g);
     free(root);
     if (f.found == 0) {
@@ -1156,7 +1161,6 @@ static char *tool_grep(const char *workspace, const pic_tool_args *a, int *is_er
             free(data);
         }
     }
-    pic_ignore_free(&w.ig);
     globs_free(&g.gl);
     if (g.use_re) {
         regfree(&g.re);

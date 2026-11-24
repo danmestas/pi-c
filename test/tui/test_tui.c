@@ -2274,24 +2274,21 @@ static void test_atfile_ignore(void)
     put(root, "sub/.fslignore", "subgone.txt *.o");
     /* the "quoted one.txt" pattern names a file that does not exist: assert it again below */
     touch(root, "quoted one.txt");
+    /* ignore files keep files out of commits, not out of a listing */
     if (!offers(root, "keepme", "@keepme.txt") || !offers(root, "keepme", "@sub/keepme.txt"))
         fail("atfile ignore", "kept files missing");
-    if (offers(root, "gitgone", "@gitgone.txt") || offers(root, "inner", "@gi/inner.txt") || offers(root, "gi", "@gi/"))
-        fail("atfile ignore", ".gitignore not applied");
-    if (offers(root, "zitgone", "@zitgone.txt") || offers(root, "inner", "@zi/inner.txt"))
-        fail("atfile ignore", ".zitignore not applied");
-    if (offers(root, "fslgone", "@fslgone.txt") || offers(root, "quoted", "@\"quoted one.txt\"") ||
-        offers(root, "comma1", "@comma1.txt") || offers(root, "comma2", "@comma2.txt") || offers(root, "wsp", "@wsp.txt"))
-        fail("atfile ignore", ".fslignore (quotes, commas, white space) not applied");
-    if (!offers(root, "one", "@one.txt"))
-        fail("atfile ignore", "a quoted pattern must not split at its space");
-    if (offers(root, "subgone", "@sub/subgone.txt") ||
-        offers(root, "rel", "@sub/rel.o"))
-        fail("atfile ignore", "sub/.fslignore not applied under sub/");
-    if (!offers(root, "subgone", "@sub/deep/subgone.txt")) /* Fossil globs match the whole relative path */
-        fail("atfile ignore", "a bare glob must not match in nested folders");
-    if (offers(root, "settgone", "@settgone.txt") || offers(root, "zsettgone", "@zsettgone.txt"))
-        fail("atfile ignore", "settings ignore-glob not applied at the root");
+    if (!offers(root, "gitgone", "@gitgone.txt") || !offers(root, "inner", "@gi/inner.txt") || !offers(root, "gi", "@gi/"))
+        fail("atfile ignore", ".gitignore leaves files out");
+    if (!offers(root, "zitgone", "@zitgone.txt") || !offers(root, "inner", "@zi/inner.txt"))
+        fail("atfile ignore", ".zitignore leaves files out");
+    if (!offers(root, "fslgone", "@fslgone.txt") || !offers(root, "quoted", "@\"quoted one.txt\"") ||
+        !offers(root, "comma1", "@comma1.txt") || !offers(root, "comma2", "@comma2.txt") || !offers(root, "wsp", "@wsp.txt"))
+        fail("atfile ignore", ".fslignore leaves files out");
+    if (!offers(root, "subgone", "@sub/subgone.txt") || !offers(root, "rel", "@sub/rel.o") ||
+        !offers(root, "subgone", "@sub/deep/subgone.txt"))
+        fail("atfile ignore", "sub/.fslignore leaves files out");
+    if (!offers(root, "settgone", "@settgone.txt") || !offers(root, "zsettgone", "@zsettgone.txt"))
+        fail("atfile ignore", "settings ignore-glob leaves files out");
     if (offers(root, "", "@.zit/") || offers(root, "", "@.fossil-settings/") || offers(root, "", "@.zit-settings/") ||
         offers(root, "fslckout", "@.fslckout") || offers(root, "FOSSIL", "@_FOSSIL_") || offers(root, "x", "@.zit/x"))
         fail("atfile ignore", "version-control metadata offered");

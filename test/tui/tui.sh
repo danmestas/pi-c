@@ -1027,19 +1027,22 @@ send \x04\x04
 EOF2
 printf 'PASS: @file completion lists workspace paths, Tab accepts, folders continue, Esc dismisses\n'
 
-# An ignored file is not offered: .fslignore hides zzh-hidden.md, zzh-shown.md still completes.
+# .picignore hides zzh-hidden.md from completion; .fslignore does not hide zzh-fsl.md.
 : > "$T/ws/zzh-hidden.md"
 : > "$T/ws/zzh-shown.md"
-printf 'zzh-hid*\n' > "$T/ws/.fslignore"
+: > "$T/ws/zzh-fsl.md"
+printf 'zzh-hid*\n' > "$T/ws/.picignore"
+printf 'zzh-fsl*\n' > "$T/ws/.fslignore"
 drive atignore <<'EOF2'
 expect pic fake/m
 send @zzh
+expect zzh-fsl.md
 expect zzh-shown.md
 send \x03
 send \x04\x04
 EOF2
 if grep -q 'zzh-hidden' "$T/atignore.tx"; then fail "an ignored file was offered by @file completion"; fi
-printf 'PASS: @file completion omits files named by .fslignore\n'
+printf 'PASS: @file completion omits files named by .picignore, not .fslignore\n'
 
 # ---- fullscreen, Pi's default tuiMode ------------------------------------
 # The alternate screen: a transcript viewport over a pinned editor and footer.

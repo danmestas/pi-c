@@ -413,6 +413,10 @@ mkdir -p "$WS/sub/deep"
 printf 'x\n' > "$WS/sub/deep/f.txt"
 printf 'x\n' > "$WS/skip.log"
 printf '*.log\n' > "$WS/.gitignore"
+mkdir -p "$WS/.git" "$WS/.zit" "$WS/.fossil-settings"
+printf 'x\n' > "$WS/zit.txt"; printf 'x\n' > "$WS/glob.txt"; printf 'x\n' > "$WS/.git/h.txt"; printf 'x\n' > "$WS/.zit/z.txt"
+printf 'agent.txt\n' > "$WS/.picignore"; printf 'x\n' > "$WS/agent.txt"
+printf 'zit.txt\n' > "$WS/.zitignore"; printf 'glob.txt\n' > "$WS/.fossil-settings/ignore-glob"
 printf 'Be brief.\n' > "$WS/AGENTS.md"
 start
 r=$(send '{"id":"s1","type":"set_setting","key":"hideThinking","value":"true"}'; resp s1)
@@ -433,7 +437,10 @@ r=$(send '{"id":"h2","type":"get_help","topic":"nope"}'; resp h2)
 [ "$(get "$r" '$.data.text')" = "" ] && printf '%s' "$r" | grep -q '"topics":\["' || fail "client: get_help unknown: $r"
 r=$(send '{"id":"f1","type":"list_files"}'; resp f1)
 printf '%s' "$r" | grep -qF '["sub/deep/f.txt",false,3]' || fail "client: list_files: $r"
-printf '%s' "$r" | grep -q 'skip.log' && fail "client: list_files kept an ignored file: $r"
+printf '%s' "$r" | grep -qF '["skip.log",false,1]' || fail "client: list_files left out an ignored file: $r"
+for f in zit.txt glob.txt; do printf '%s' "$r" | grep -qF "[\"$f\",false,1]" || fail "client: list_files left out $f: $r"; done
+printf '%s' "$r" | grep -q 'agent.txt' && fail "client: list_files kept a .picignore entry: $r"
+printf '%s' "$r" | grep -qE '"\.git/|"\.zit/' && fail "client: list_files entered version-control metadata: $r"
 r=$(send '{"id":"c1","type":"get_context_files"}'; resp c1)
 printf '%s' "$r" | grep -q 'AGENTS.md' || fail "client: get_context_files: $r"
 r=$(send '{"id":"p1","type":"get_providers"}'; resp p1)
@@ -443,7 +450,8 @@ r=$(send '{"id":"t1","type":"get_trust","path":"/nowhere/at/all"}'; resp t1)
 r=$(send '{"id":"g1","type":"get_setting"}'; resp g1)
 [ "$(get "$r" '$.success')" = 0 ] || fail "client: get_setting without a key: $r"
 finish
-rm -f "$WS/AGENTS.md" "$WS/.gitignore" "$WS/skip.log"
+rm -f "$WS/AGENTS.md" "$WS/.gitignore" "$WS/skip.log" "$WS/.zitignore" "$WS/.picignore" "$WS/agent.txt" "$WS/zit.txt" "$WS/glob.txt"
+rm -rf "$WS/.git" "$WS/.zit" "$WS/.fossil-settings"
 rm -rf "$WS/sub"
 printf 'PASS: the client commands: settings, compaction settings, scope, help, files, context, providers, trust\n'
 

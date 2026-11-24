@@ -195,6 +195,31 @@ int pic_ignore_load_dir(pic_ignore *ig, const char *dir, const char *rel, int ro
     return rc;
 }
 
+int pic_agent_ignore_add(pic_ignore *ig, const char *text, size_t len, const char *rel_dir) {
+    char pre[4096];
+    if (snprintf(pre, sizeof pre, "%s%s", rel_dir, *rel_dir ? "/" : "") >= (int)sizeof pre) {
+        return 0;
+    }
+    return pic_ignore_add(ig, text, len, pre);
+}
+
+int pic_agent_ignore_load_dir(pic_ignore *ig, const char *dir, const char *rel_dir) {
+    char path[4096];
+    size_t len;
+    char *txt;
+    int rc = 0;
+    if (snprintf(path, sizeof path, "%s/%s", dir, PIC_AGENT_IGNORE) >= (int)sizeof path) {
+        return 0;
+    }
+    if ((txt = pic_input_read(path, PIC_IGNORE_MAX, 0, &len, NULL))) {
+        rc = pic_agent_ignore_add(ig, txt, len, rel_dir);
+        free(txt);
+    }
+    return rc;
+}
+
+int pic_agent_excluded(const pic_ignore *ig, const char *rel, int isdir) { return pic_ignore_ignored(ig, rel, isdir); }
+
 int pic_ignore_add(pic_ignore *ig, const char *text, size_t len, const char *prefix) {
     size_t plen = strlen(prefix), at = 0;
     while (at < len) {
@@ -342,9 +367,8 @@ static void walk_scan(const char *base, const char *rel_dir, int depth, walk_lis
     if (!(d = opendir(dir))) {
         return;
     }
-    /* The folder's own ignore files join the rules; BFS scans a folder before
-     * its children, and their paths are prefixed, so the rules never need to leave. */
-    if (pic_ignore_load_dir(ig, dir, rel_dir, depth == 0) != 0) {
+    /* BFS scans a folder before its children, and a rule's path is prefixed, so rules never need to leave. */
+    if (pic_agent_ignore_load_dir(ig, dir, rel_dir) != 0) {
         closedir(d);
         return;
     }
@@ -363,7 +387,7 @@ static void walk_scan(const char *base, const char *rel_dir, int depth, walk_lis
         } else if (de->d_type != DT_DIR && de->d_type != DT_REG) {
             continue;
         }
-        if (walk_skip(de->d_name) || pic_ignore_ignored(ig, rel, is_dir)) {
+        if (walk_skip(de->d_name) || pic_agent_excluded(ig, rel, is_dir)) {
             continue;
         }
         if (walk_add(l, rel, is_dir, depth + 1) != 0) {

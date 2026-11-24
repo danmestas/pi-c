@@ -282,8 +282,8 @@ const pic_rpc_command pic_context_rpc = {"get_context_files", "the instruction f
 
 /* ---- list_files ------------------------------------------------------------- */
 
-/* pic's: a folder's entries, breadth-first, without what its ignore files
- * leave out (ignore.c's walk): "dir" (the workspace when absent), at most
+/* pic's: a folder's entries, breadth-first, ignored files
+ * included (ignore.c's walk, which skips only version-control metadata): "dir" (the workspace when absent), at most
  * "maxEntries" (20000) entries and "maxDepth" (8) folders deep. Each entry is
  * [path from dir, is a folder, depth]. */
 static int ls_files_answer(pic_rpc_call *c) {
@@ -310,5 +310,5 @@ static int ls_files_answer(pic_rpc_call *c) {
     return c->data ? 0 : -1;
 }
 
-const pic_rpc_command pic_files_rpc = {"list_files", "a folder's files and folders, without the ignored",
+const pic_rpc_command pic_files_rpc = {"list_files", "a folder's files and folders, ignored files too",
                                        PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, ls_files_answer};

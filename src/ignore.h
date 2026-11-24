@@ -55,6 +55,19 @@ void pic_ignore_free(pic_ignore *ig);
 /* 1 when REL (slash separated, relative to the walk's root) is ignored. */
 int pic_ignore_ignored(const pic_ignore *ig, const char *rel, int isdir);
 
+/* pic's own ignore file, the only one search honours: .picignore, gitignore
+ * syntax, in any folder, scoped to it. Nothing is excluded unless one says so;
+ * the VCS ignore files above are not read for search (they keep files out of
+ * commits, not out of what an agent can look at). pic_agent_ignore_add adds
+ * the lines of a .picignore found in folder REL ("" for the walk's root);
+ * pic_agent_ignore_load_dir reads DIR/.picignore itself; pic_agent_excluded
+ * answers whether REL is excluded for agents. Grep, find and list_files use
+ * them, and so will full-text search. */
+#define PIC_AGENT_IGNORE ".picignore"
+int pic_agent_ignore_add(pic_ignore *ig, const char *text, size_t len, const char *rel_dir);
+int pic_agent_ignore_load_dir(pic_ignore *ig, const char *dir, const char *rel_dir);
+int pic_agent_excluded(const pic_ignore *ig, const char *rel, int isdir);
+
 /* One entry of a walk: its path from the walk's base, whether it is a folder,
  * and its depth (1 for the base's own entries). */
 typedef struct {
@@ -65,9 +78,8 @@ typedef struct {
 
 /* Lists BASE breadth-first (so a cap keeps the shallow entries): at most
  * MAX_ENTRIES entries, MAX_DEPTH folders deep, following symlinks, skipping
- * version-control metadata (.git, node_modules, Fossil and zit files) and
- * whatever the ignore files say (each folder's, plus the base's settings
- * files). *OUT is malloc'd (pic_ignore_entries_free); the count. */
+ * version-control metadata (.git, node_modules, Fossil and zit files) and what
+ * a .picignore excludes (pic_agent_excluded). *OUT is malloc'd (pic_ignore_entries_free); the count. */
 size_t pic_ignore_walk(const char *base, size_t max_entries, int max_depth, pic_ignore_entry **out);
 void pic_ignore_entries_free(pic_ignore_entry *v, size_t n);
 
