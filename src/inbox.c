@@ -1018,6 +1018,15 @@ int pic_inbox_wake(pic_store *s, const char *session, long max_wakes) {
             }
         }
         sqlite3_finalize(m);
+        if (!model[0] && strncmp(sender, "wake:", 5) == 0 && /* a loop in a conversation that has run nothing: its model */
+            sqlite3_prepare_v2(s->db, "SELECT json_extract(options, '$.model') FROM pic_wake WHERE id = CAST(substr(?1, 6) AS INTEGER)",
+                               -1, &m, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(m, 1, sender, -1, SQLITE_STATIC);
+            if (sqlite3_step(m) == SQLITE_ROW && sqlite3_column_text(m, 0)) {
+                (void)snprintf(model, sizeof model, "%s", (const char *)sqlite3_column_text(m, 0));
+            }
+            sqlite3_finalize(m);
+        }
         if (model[0]) {
             s->model = model;
             s->thinking = thinking[0] ? thinking : NULL;

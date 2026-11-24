@@ -1075,6 +1075,55 @@ done_ok $PR "push: after gone"
 until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-push-00000000006'" answered
 none_for 1.5 4
 printf 'PASS: a subscription the push service says is gone ends; nothing more is sent to it\n'
+# Loops with the terminal closed (docs/design/wakes.md): pic remote fires a due loop and starts its
+# request; the phone sees how many loops a conversation has, lists them and pauses, resumes and
+# stops one; one of another conversation is refused; a loop that comes to need a person is one
+# notification.
+mkdir "$T/plog2"
+"$SERVER" "$T/pport2" "$T/plog2" 300 status:201:- status:201:- status:201:- &
+bg $!
+i=0; until [ -s "$T/pport2" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "push service 2 did not start"; sleep 0.05; done
+EP2="http://127.0.0.1:$(cat "$T/pport2")/push/ph1"
+script "$T/ph1" <<EOS
+send $("$PHONE" "$T/ph1" pushkeys "$EP2")
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR "loops: subscribe"
+pic loop 5m loop from the remote > "$T/loop.out" 2>&1 || fail "loops: create: $(cat "$T/loop.out")"
+SIDL=$(q "SELECT session_id FROM pic_wake")
+SESSL="$DB/$SIDL"
+until_sql "SELECT status FROM pic_submission WHERE request_key = 'inbox:wake:1:1'" answered
+await "$T/plog2/1.req" 'Content-Length'
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "title":"loop from the remote","preview":"Hello, \\"world\\"","state":"idle","workspaceName":"$(basename "$WS")","loops":1}
+cmd k-loop-list-000001 {"type":"command","session":"$SESSL","key":"k-loop-list-000001","payload":{"type":"get_wakes"}}
+expect "command":"get_wakes","success":true,"data":{"wakes":[{"id":1,"name":"L1","kind":"loop"
+cmd k-loop-pause-00001 {"type":"command","session":"$SESSL","key":"k-loop-pause-00001","payload":{"type":"pause_wake","id":"L1"}}
+expect "state":"paused","why":"paused from a phone"
+cmd k-loop-other-00001 {"type":"command","session":"$SESSP","key":"k-loop-other-00001","payload":{"type":"stop_wake","id":"L1"}}
+expect "error":"no loop L1 in this conversation"
+cmd k-loop-resume-0001 {"type":"command","session":"$SESSL","key":"k-loop-resume-0001","payload":{"type":"resume_wake","id":"L1"}}
+expect "command":"resume_wake","success":true,"data":{"wakes":[{"id":1,"name":"L1","kind":"loop"
+EOS
+done_ok $PR "loops: phone"
+[ "$(q "SELECT state FROM pic_wake")" = active ] || fail "loops: resume: $(q 'SELECT state, why FROM pic_wake')"
+q "UPDATE pic_wake SET state = 'needs', why = 'its message was refused: a test', updated_ms = updated_ms + 1000"
+await "$T/plog2/2.req" 'Content-Length'
+"$PHONE" "$T/ph1" pushread "$T/plog2/2.req" | grep -qF '"body":"Loop L1 needs you: its message was refused: a test"' ||
+    fail "loops: push: $("$PHONE" "$T/ph1" pushread "$T/plog2/2.req")"
+script "$T/ph1" <<EOS
+cmd k-loop-stop-000001 {"type":"command","session":"$SESSL","key":"k-loop-stop-000001","payload":{"type":"stop_wake","id":"L1"}}
+expect "command":"stop_wake","success":true,"data":{"wakes":[],"nowMs":
+cmd k-loop-stop-000002 {"type":"command","session":"$SESSL","key":"k-loop-stop-000002","payload":{"type":"stop_wake","id":"L1"}}
+expect "command":"stop_wake","success":true
+EOS
+done_ok $PR "loops: stop"
+sleep 1.5
+[ "$(ls "$T/plog2" | grep -c '\.req$')" = 2 ] || fail "loops: $(ls "$T/plog2") pushes, not 2"
+pic check > /dev/null || fail "loops: integrity"
+printf 'PASS: pic remote fires loops with the terminal closed; the phone lists, pauses, resumes and stops them; one that needs you is a notification\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 
