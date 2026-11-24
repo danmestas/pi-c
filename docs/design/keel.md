@@ -1,9 +1,9 @@
 # Keel: what pic builds and what it hosts
 
 Status: complete 2026-11-23. Adopted 2026-11-21; context policy, RPC command registry and provider
-registration cut 2026-11-22; the model seam and the client seam cut 2026-11-23. Two allowance lines
-remain, each for a reason that holds (below), and nine core stubs name three seams keel did not
-plan: prompt assembly, a tool registry and export.
+registration cut 2026-11-22; the model seam and the client seam cut 2026-11-23; the tool registry,
+which keel did not plan, cut 2026-11-24. Two allowance lines remain, each for a reason that holds
+(below), and six core stubs name two seams keel did not plan: prompt assembly and export.
 
 The full study, with the sorting test, the hard cases and the first audit, is at
 https://artifacts.craftdesign.group/v/7AcFU37QOBvcGyD3TEMpp#8b97a2dfe17cd12d8d19f2b890bd60dc80e77ed6cfa7b22a13851a27c01d9630.
@@ -176,7 +176,20 @@ rpc` child instead of in process.
   directly; `get_credentials` carries most of those facts and could carry the rest, which would
   leave only the unlock.
 - `src/store.c` names Anthropic in the frozen version-3 migration, kept until that step is retired.
-- Nine stubs: `rpc.c` exports through export_html.c and export_pi.c and `hooks.c` hands hooks the
+- Six stubs: `rpc.c` exports through export_html.c and export_pi.c and `hooks.c` hands hooks the
   Pi line (an export seam, or export_pi.c becoming core); `loop.c` builds the system prompt through
-  context.c (a prompt-assembly seam); `loop.c` and `toolpar.c` run the search tools directly (a tool
-  registry). None was in keel's plan; each is named in `ci/tiers.stubs`.
+  context.c (a prompt-assembly seam). Neither was in keel's plan; each is named in
+  `ci/tiers.stubs`. The three stubs for the search tools went with the tool registry (below).
+
+## The sixth seam: the tool registry
+
+Status: landed 2026-11-24. Tier: core (`src/toolreg.h`, `src/toolreg.c`). Clock: durability.
+Record: none new; each call's replay safety is recorded with it as before, now from its tool's
+registration. Default: core's read, bash, edit and write; the composition root registers grep,
+find and ls (`src/search.c`) and send_message (`src/peer.c`).
+
+A tool is a registration: its definition, replay safety, whether it runs alone, its tier and the
+function that runs it. The tool flags and the defaultTools setting choose among whatever is
+registered, so a component can add tools at startup or for a session; MCP, web fetch and UTCP will
+reach core this way. The stubs fell from 9 to 6. [Architecture](../dev/architecture.md) has the
+interface and its rules.

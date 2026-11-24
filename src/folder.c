@@ -124,11 +124,6 @@ static char *fld_tool(const fld_checkout *c, const char *name) {
     return s ? strdup(s) : NULL;
 }
 
-static int fld_truthy(const char *s) {
-    return s && (strncasecmp(s, "on", 2) == 0 || strncasecmp(s, "yes", 3) == 0 || strncasecmp(s, "true", 4) == 0 ||
-                 *s == '1');
-}
-
 /* The versioned file .fossil-settings/NAME, else .zit-settings/NAME, in the root (Fossil's wins). */
 static char *fld_versioned(const fld_checkout *c, const char *name) {
     static const char *const dirs[2] = {".fossil-settings", ".zit-settings"};
@@ -144,13 +139,10 @@ static char *fld_versioned(const fld_checkout *c, const char *name) {
     return NULL;
 }
 
-/* The setting in force: a versioned file, else what the tool reports. */
-static char *fld_setting(const fld_checkout *c, const char *name) {
-    char *v = fld_versioned(c, name);
-    return v ? v : fld_tool(c, name);
-}
-
-static int fld_covered(const fld_checkout *c, const char *rel) {
+/* Whether the project's own ignore rules cover REL (a folder): .zitignore, .fslignore, and the
+ * versioned ignore-glob; with ASK, the setting the tool reports when no file gives one. *HELD is set
+ * when that setting is not empty. */
+static int fld_covered(const fld_checkout *c, const char *rel, int ask, int *held) {
     pic_ignore ig = {0};
     char path[PATH_MAX], *t;
     size_t len;
@@ -163,7 +155,11 @@ static int fld_covered(const fld_checkout *c, const char *rel) {
             free(t);
         }
     }
-    if ((t = fld_setting(c, "ignore-glob"))) {
+    if (!(t = fld_versioned(c, "ignore-glob")) && ask) {
+        t = fld_tool(c, "ignore-glob");
+    }
+    if (t) {
+        *held = strspn(t, " \t\r\n,") < strlen(t);
         (void)pic_ignore_add_glob(&ig, t, strlen(t), "");
         free(t);
     }
@@ -175,25 +171,132 @@ static int fld_covered(const fld_checkout *c, const char *rel) {
     return hit;
 }
 
-int pic_folder_advice(const char *dir, char *out, size_t cap) {
+/* The checkout's root and DIR's path from it, for a workspace's .pic folder DIR. */
+static int fld_where(const char *dir, fld_checkout *c, char *rel, size_t cap) {
+    char real[PATH_MAX];
+    if (!fld_find(dir, c) || !realpath(dir, real) || strncmp(real, c->root, strlen(c->root)) != 0 ||
+        real[strlen(c->root)] != '/') {
+        return 0;
+    }
+    return snprintf(rel, cap, "%s", real + strlen(c->root) + 1) < (int)cap;
+}
+
+/* The line to add and the file it goes in, relative to the root. */
+static void fld_line(const fld_checkout *c, const char *rel, char *line, size_t lcap, const char **file) {
+    int zit = strcmp(c->tool, "zit") == 0;
+    (void)snprintf(line, lcap, zit ? "%s/" : "%s/*", rel);
+    *file = zit ? ".zitignore" : ".fossil-settings/ignore-glob";
+}
+
+/* Adds LINE to the file at PATH once, leaving every other byte as it is: on a new line, or, in a
+ * list kept on one comma-separated line, after the last entry. Creates the file when absent. */
+static int fld_add(const char *path, const char *line) {
+    char *t = NULL;
+    size_t len = 0, at;
+    char add[PATH_MAX + 4];
+    int fd, ok, comma;
+    struct stat sb;
+    if (stat(path, &sb) == 0 && (!S_ISREG(sb.st_mode) || sb.st_size > PIC_IGNORE_MAX)) {
+        return 0;
+    }
+    if (stat(path, &sb) == 0 && !(t = pic_input_read(path, PIC_IGNORE_MAX, 0, &len, NULL)) && sb.st_size > 0) {
+        return 0;
+    }
+    at = len;
+    while (at && (t[at - 1] == '\n' || t[at - 1] == '\r')) {
+        at--;
+    }
+    comma = t && memchr(t, ',', at) && !memchr(t, '\n', at);
+    if (comma) {
+        snprintf(add, sizeof add, ",%s\n", line);
+    } else {
+        snprintf(add, sizeof add, "%s%s\n", len && t[len - 1] != '\n' ? "\n" : "", line);
+        at = len;
+    }
+    free(t);
+    if ((fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644)) < 0) {
+        return 0;
+    }
+    ok = pwrite(fd, add, strlen(add), (off_t)at) == (ssize_t)strlen(add);
+    if (ok && ftruncate(fd, (off_t)(at + strlen(add))) != 0) {
+        ok = 0;
+    }
+    close(fd);
+    return ok;
+}
+
+int pic_folder_vcs(const char *dir, int first, char *out, size_t cap) {
     fld_checkout c;
-    char real[PATH_MAX], rel[PATH_MAX], *v;
-    int on;
-    if (!fld_fs() || !fld_find(dir, &c) || !realpath(dir, real) ||
-        strncmp(real, c.root, strlen(c.root)) != 0 || real[strlen(c.root)] != '/') {
+    char rel[PATH_MAX], line[PATH_MAX + 4], path[PATH_MAX];
+    const char *file;
+    int held = 0, ok;
+    if (!fld_fs() || !fld_where(dir, &c, rel, sizeof rel) || fld_covered(&c, rel, 0, &held)) {
         return 0;
     }
-    (void)snprintf(rel, sizeof rel, "%s", real + strlen(c.root) + 1);
-    v = fld_setting(&c, "dotfiles");
-    on = fld_truthy(v);
-    free(v);
-    if (!on || fld_covered(&c, rel)) {
+    fld_line(&c, rel, line, sizeof line, &file);
+    ok = snprintf(path, sizeof path, "%s/%s", c.root, file) < (int)sizeof path;
+    if (ok && strcmp(c.tool, "fossil") == 0 && !fld_file(c.root, file)) {
+        /* a new versioned ignore-glob replaces what the repository's own setting holds */
+        (void)fld_covered(&c, rel, 1, &held);
+        if (held) {
+            ok = 0;
+        } else {
+            (void)snprintf(path, sizeof path, "%s/.fossil-settings", c.root);
+            (void)mkdir(path, 0755);
+            (void)snprintf(path, sizeof path, "%s/%s", c.root, file);
+        }
+    }
+    if (ok && fld_add(path, line)) {
+        (void)snprintf(out, cap, "added %s to %s, so %s leaves the .pic folder out of commits", line, file, c.tool);
+        return 1;
+    }
+    if (!first) {
         return 0;
     }
-    (void)snprintf(out, cap,
-                   "this folder is a %s checkout with the dotfiles setting on, so %s will list %s/ as new files to "
-                   "add; %s reads only project-level ignore rules, not .gitignore. Add the line %s/* to "
-                   ".%s-settings/ignore-glob",
-                   c.tool, c.tool, rel, c.tool, rel, c.tool);
-    return 1;
+    (void)snprintf(out, cap, "this folder is a %s checkout, and %s will list %s/ as new files to add; add the line %s to %s",
+                   c.tool, c.tool, rel, line, file);
+    return -1;
+}
+
+int pic_folder_report(const char *dir, char *out, size_t cap) {
+    char real[PATH_MAX], cur[PATH_MAX], rel[PATH_MAX], line[PATH_MAX + 4];
+    const char *file;
+    fld_checkout c;
+    size_t n = 0;
+    int git = 0, found = 0, held;
+    out[0] = '\0';
+    if (!fld_fs() || !realpath(dir, real)) {
+        return 0;
+    }
+    (void)snprintf(cur, sizeof cur, "%s", real);
+    for (char *slash;;) {
+        if (fld_file(cur, ".git")) {
+            git = 1;
+            break;
+        }
+        if (!(slash = strrchr(cur, '/')) || slash == cur) {
+            break;
+        }
+        *slash = '\0';
+    }
+    if (git) {
+        int on = fld_file(real, ".gitignore");
+        n += (size_t)snprintf(out + n, cap - n, "git: .pic/ is %s\n",
+                              on ? "covered by .pic/.gitignore" : "not covered; add .pic/.gitignore holding *");
+        found = 1;
+    }
+    if (fld_where(dir, &c, rel, sizeof rel) && n < cap) {
+        int hit = fld_covered(&c, rel, 1, &held);
+        fld_line(&c, rel, line, sizeof line, &file);
+        if (hit) {
+            n += (size_t)snprintf(out + n, cap - n, "%s: .pic/ is covered\n", c.tool);
+        } else {
+            n += (size_t)snprintf(out + n, cap - n, "%s: .pic/ is not covered; add the line %s to %s\n", c.tool, line, file);
+        }
+        found = 1;
+    }
+    if (n && out[n - 1] == '\n') {
+        out[n - 1] = '\0';
+    }
+    return found;
 }

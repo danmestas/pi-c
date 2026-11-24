@@ -41,6 +41,7 @@
 #include "prompts.h"
 #include "rewind.h"
 #include "rpc.h"
+#include "search.h"
 #include "settings.h"
 #include "skills.h"
 #include "platform.h"
@@ -48,6 +49,7 @@
 #include "remote.h"
 #include "doctor.h"
 #include "folder.h"
+#include "toolreg.h"
 #include "tui/tui.h"
 
 /* --context-window: replaces the model's window for automatic compaction (-1: keep). */
@@ -826,11 +828,12 @@ static int default_db(const char *workspace, char *out, size_t cap) {
     if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
         return -1;
     }
-    /* .pic ignores itself; the first time a checkout of fossil or zit would list it anyway is said once */
-    if (pic_folder_seal(dir)) {
-        char warn[1024];
-        if (pic_folder_advice(dir, warn, sizeof warn)) {
-            fprintf(stderr, "pic: %s\n", warn);
+    /* .pic ignores itself in git, and is added to a fossil or zit checkout's own ignore file, said once */
+    {
+        char say[1024];
+        int first = pic_folder_seal(dir);
+        if (pic_folder_vcs(dir, first, say, sizeof say)) {
+            fprintf(stderr, "pic: %s\n", say);
         }
     }
     return 0;
@@ -3109,6 +3112,58 @@ static char *remote_ask(const char *workspace, const char *model, const char *li
     return pic_rpc_answer(&h, "", model, line);
 }
 
+#ifdef PIC_FAULTS
+/* PIC_TEST_TOOL=NAME:safe|unsafe:LEDGER (dev builds only): a component's tool, on by default,
+ * that appends its input to LEDGER and answers "NAME ran: INPUT" (test/pic/registry.sh). */
+static char main_test_name[64], main_test_schema[256], main_test_ledger[4096];
+static pic_tool_def main_test_tool;
+
+static int main_test_on(void) { return 1; }
+
+static char *main_test_run(void *state, const char *workspace, const char *tool, const pic_tool_args *args,
+                           const pic_tool_hooks *h, int *is_error) {
+    const char *input = h->input ? h->input : "null";
+    size_t n = strlen(tool) + strlen(input) + 8;
+    char *out;
+    FILE *f;
+    (void)state;
+    (void)workspace;
+    (void)args;
+    *is_error = 0;
+    if (h->started == NULL || h->started(h->ctx, NULL, 0) != 0) {
+        return NULL;
+    }
+    if (!(out = malloc(n))) {
+        return NULL;
+    }
+    if (!(f = fopen(main_test_ledger, "a")) || fprintf(f, "%s\n", input) < 0 || fclose(f) != 0) {
+        *is_error = 1;
+        (void)snprintf(out, n, "%s failed", tool);
+        return out;
+    }
+    (void)snprintf(out, n, "%s ran: %s", tool, input);
+    return out;
+}
+
+static void main_test_tool_register(void) {
+    const char *spec = getenv("PIC_TEST_TOOL"), *c1, *c2;
+    size_t len;
+    if (!spec || !(c1 = strchr(spec, ':')) || !(c2 = strchr(c1 + 1, ':')) || (len = (size_t)(c1 - spec)) == 0 ||
+        len >= sizeof main_test_name || strspn(spec, "abcdefghijklmnopqrstuvwxyz_") < len) {
+        return;
+    }
+    (void)snprintf(main_test_name, sizeof main_test_name, "%.*s", (int)len, spec);
+    (void)snprintf(main_test_ledger, sizeof main_test_ledger, "%s", c2 + 1);
+    (void)snprintf(main_test_schema, sizeof main_test_schema,
+                   "{\"name\":\"%s\",\"description\":\"Records its input.\",\"input_schema\":{\"type\":\"object\","
+                   "\"properties\":{}}}",
+                   main_test_name);
+    main_test_tool = (pic_tool_def){main_test_name, main_test_schema, strncmp(c1 + 1, "safe:", 5) == 0, 0,
+                                    PIC_TIER_EXTERNAL, 0, main_test_on, main_test_run, NULL};
+    (void)pic_tool_register(&main_test_tool);
+}
+#endif
+
 int main(int argc, char **argv) {
     const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL, *theme = NULL;
     char cwd[PATH_MAX], db_path[PATH_MAX], claude_cwd[PATH_MAX];
@@ -3148,6 +3203,14 @@ int main(int argc, char **argv) {
     (void)pic_provider_register(&pic_chat_adapter);
     (void)pic_provider_register(&pic_responses_adapter);
     (void)pic_provider_register(&pic_gemini_adapter);
+    /* the bundled tools, after core's read, bash, edit and write: grep, find, ls (search.c), send_message (peer.c) */
+    for (size_t t = 0; t < PIC_SEARCH_NTOOLS; t++) {
+        (void)pic_tool_register(&pic_search_tools[t]);
+    }
+    (void)pic_tool_register(&pic_peer_tool);
+#ifdef PIC_FAULTS
+    main_test_tool_register();
+#endif
     if (argc > 1 && strcmp(argv[1], "help") == 0) { /* the manual, compiled in */
         return pic_help_command(argc - 2, argv + 2);
     }
