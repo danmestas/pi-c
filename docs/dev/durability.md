@@ -101,6 +101,13 @@ anything else, in every conversation whose lease is free; one a live pic holds i
 | a restore started, not done | finished by the conversation's next owner, outside any transaction: a file already as the restore leaves it counts as restored, one still as it found it is written, any other is left alone; then the folders its deleted files made, if empty, then its fork, once |
 | a restore's bytes stored, no restore journaled | nothing to finish: the bytes are unnamed, and `pic prune` drops them once an hour has passed |
 
+## Deleted conversations
+
+A deleted conversation is a `pic_trash` row, committed alone; restoring removes it. Its purge (30
+days on, or `pic sessions empty-trash`) is one transaction under the conversation's lease, so a
+crash leaves it whole or untouched; it keeps every row `pic check` counts and empties their text,
+and touches no request another conversation's path reaches ([the design](../design/session-delete.md)).
+
 ## A refreshed sign-in
 
 A subscription's refresh (`cred.c`, under `~/.pic/credential.lock`) is not journaled and cannot be

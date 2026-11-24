@@ -1718,7 +1718,7 @@ static char *rmt_list(rmt_state *st, int only) {
                                " coalesce((SELECT (u.status = 'failed' AND coalesce(u.error, '') != 'cancelled')"
                                "  OR coalesce(u.stop_reason, '') = 'request_cap' FROM pic_submission u WHERE u.session_id = s.id"
                                "  ORDER BY u.id DESC LIMIT 1), 0)"
-                               " FROM pic_session s ORDER BY s.updated_ms DESC LIMIT ?",
+                               " FROM pic_session s WHERE " PIC_LISTED_SQL("s") " ORDER BY s.updated_ms DESC LIMIT ?",
                                -1, &q, NULL) != SQLITE_OK) {
             sqlite3_finalize(q);
             continue;
@@ -2789,6 +2789,18 @@ static void rmt_set(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *c
     free(line);
 }
 
+/* delete_session and restore_session (pic's own): the conversation deleted, or brought back, as pic
+ * sessions delete and restore do; the list the phone gets next leaves it out, or has it again. */
+static void rmt_trash(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *conv) {
+    pic_store *s = &st->js[jx]->s;
+    char id[64], title[160], *line;
+    int rc = strcmp(e->ptype, "delete_session") == 0 ? pic_trash_delete(s, conv, id, sizeof id, title, sizeof title)
+                                                      : pic_trash_restore(s, conv, id, sizeof id, title, sizeof title);
+    line = rmt_pi_response(e->payload, e->ptype, rc == 0, NULL, rc == 0 ? NULL : s->err);
+    rmt_response(st, d, e->key, line);
+    free(line);
+}
+
 static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
     int jx;
     char conv[64];
@@ -2910,6 +2922,8 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
         rmt_set(st, d, e, jx, conv);
     } else if (strcmp(t, "compact") == 0) {
         rmt_compact(st, d, e, jx, conv);
+    } else if (strcmp(t, "delete_session") == 0 || strcmp(t, "restore_session") == 0) {
+        rmt_trash(st, d, e, jx, conv);
     } else if (strcmp(t, "switch_session") == 0) {
         rmt_error(st, d, e->key, "not_available", "the envelope's session selects the conversation");
     } else {

@@ -28,6 +28,9 @@ here.
   shows only a name there.
 - `/import` and `pic import` keep the text of a Pi session's messages, not its tool calls, images or
   other entries.
+- Deleting a conversation in the picker is `d`, Delete or Backspace with no question asked, where Pi
+  asks to confirm Ctrl+D and removes the file; pic hides it, `u` undoes it, and it is purged for good
+  30 days later or with `pic sessions empty-trash` ([deleting](sessions.md#deleting)).
 - Settings are pic's own, in `~/.pic/pic.sqlite`; there are no project-level settings files.
 
 - Pi has no rewind. pic's `/rewind`, `pic rewind` and the RPC command `rewind` go back to an earlier

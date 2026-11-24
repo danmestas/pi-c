@@ -488,7 +488,7 @@ int pic_export_pi(pic_store *s, const char *workspace, const char *dir, const ch
         char id[64];
         return pic_session_resolve(s, session, id, sizeof id) == 0 ? export_one(s, dir, cwd, id) : -1;
     }
-    if (sqlite3_prepare_v2(s->db, "SELECT id FROM pic_session WHERE head_seq IS NOT NULL ORDER BY created_ms, id", -1,
+    if (sqlite3_prepare_v2(s->db, "SELECT s.id FROM pic_session s WHERE s.head_seq IS NOT NULL AND " PIC_LISTED_SQL("s") " ORDER BY s.created_ms, s.id", -1,
                            &q, NULL) != SQLITE_OK) {
         return -1;
     }

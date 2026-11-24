@@ -11,7 +11,7 @@
 #include "model.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "19"
+#define PIC_SCHEMA_VERSION "20"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -437,6 +437,28 @@ int pic_session_name(pic_store *s, const char *session, const char *name);
 /* A conversation id from an id, a unique prefix or "latest". */
 int pic_session_resolve(pic_store *s, const char *session, char *out, size_t cap);
 int pic_session_log(pic_store *s, const char *session, FILE *out);
+/* Deleted conversations (trash.c, docs/design/session-delete.md). A pic_trash row hides one from
+ * every list and from "latest"; removing it restores it. A purge empties the text of what it
+ * deleted (prompts, replies, tool input and output, its name) and keeps the rows the journal's
+ * invariants and its costs need, so it stays deleted for good; never one another pic works or with
+ * a request unfinished. */
+#define PIC_TRASH_DAYS 30
+/* In SQL: pic_session row S is not deleted. */
+#define PIC_LISTED_SQL(S) "NOT EXISTS (SELECT 1 FROM pic_trash t_t WHERE t_t.session_id = " S ".id)"
+/* In SQL: pic_session row S was purged (it resolves no more). */
+#define PIC_PURGED_SQL(S) "EXISTS (SELECT 1 FROM pic_trash t_t WHERE t_t.session_id = " S ".id AND t_t.purged_ms IS NOT NULL)"
+/* Deletes SESSION (an id, a unique prefix or a name); its id and title (or "") into ID and TITLE.
+ * 0; 1 when it is running here or in another pic (s->err says so, in one sentence); -1. */
+int pic_trash_delete(pic_store *s, const char *session, char *id, size_t idcap, char *title, size_t tcap);
+/* Restores SESSION (an id, a unique prefix or a name, among the deleted; NULL: the one deleted
+ * last). 0 or -1. */
+int pic_trash_restore(pic_store *s, const char *session, char *id, size_t idcap, char *title, size_t tcap);
+/* The deleted conversations, deleted last first; JSON lines with JSON. */
+int pic_trash_list(pic_store *s, int json, FILE *out);
+/* Purges the conversations deleted at or before BEFORE_MS (wall ms; LLONG_MAX: all), but one
+ * another process holds or with a request unfinished; how many in *count. Its own transaction,
+ * under each one's lease. */
+int pic_trash_purge(pic_store *s, long long before_ms, long long *count);
 /* Asks for SESSION to be compacted before its next request (the id joined in out). */
 int pic_compact_request(pic_store *s, const char *session, const char *instructions, char *out, size_t cap);
 /* Pi's compact: SESSION compacted now, outside any request (loop.c); the

@@ -3889,6 +3889,38 @@ int main(int argc, char **argv) {
         char real[PATH_MAX];
         rc = pic_export(&s, realpath(workspace, real) ? real : workspace, argc - i == 3 ? strtoll(argv[i + 2], NULL, 10) : 0,
                         stdout);
+    } else if (strcmp(argv[i], "sessions") == 0 && argc - i >= 3 && strcmp(argv[i + 1], "delete") == 0) {
+        for (int j = i + 2; j < argc; j++) { /* each on its own: one that cannot be deleted leaves the rest */
+            char id[64], title[160];
+            if (pic_trash_delete(&s, argv[j], id, sizeof id, title, sizeof title) == 0) {
+                printf("deleted %s  %s  (pic sessions restore %s brings it back)\n", id, *title ? title : "-", id);
+            } else {
+                fprintf(stderr, "pic: %s\n", s.err);
+                rc = 1;
+            }
+        }
+        s.err[0] = '\0';
+        if (rc != 0) {
+            pic_close(&s);
+            return 1;
+        }
+    } else if (strcmp(argv[i], "sessions") == 0 && argc - i <= 3 && argc - i >= 2 && strcmp(argv[i + 1], "restore") == 0) {
+        char id[64], title[160];
+        rc = pic_trash_restore(&s, argc - i == 3 ? argv[i + 2] : NULL, id, sizeof id, title, sizeof title);
+        if (rc == 0) {
+            printf("restored %s  %s\n", id, *title ? title : "-");
+        }
+    } else if (strcmp(argv[i], "sessions") == 0 && argc - i >= 2 && argc - i <= 3 && strcmp(argv[i + 1], "trash") == 0 &&
+               (argc - i == 2 || strcmp(argv[i + 2], "--json") == 0)) {
+        rc = pic_trash_list(&s, argc - i == 3, stdout);
+    } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 2 && strcmp(argv[i + 1], "empty-trash") == 0) {
+        long long count = 0, n = 0, bytes = 0;
+        rc = pic_trash_purge(&s, LLONG_MAX, &count);
+        if (rc == 0) { /* what they alone held goes now too */
+            (void)pic_prune(&s, 0, &n, &bytes);
+            s.err[0] = '\0';
+            printf("purged %lld conversation%s for good\n", count, count == 1 ? "" : "s");
+        }
     } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 2 && strcmp(argv[i + 1], "--json") == 0) {
         rc = pic_sessions_json(&s, stdout);
     } else if (strcmp(argv[i], "log") == 0 && argc - i >= 2 && argc - i <= 3 && strcmp(argv[i + 1], "--json") == 0) {

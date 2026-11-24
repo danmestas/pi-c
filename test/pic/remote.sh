@@ -721,7 +721,7 @@ printf 'PASS: the reply streams to the phone as live values: rev rising, the las
 kill "$spid" 2> /dev/null
 # Controls from the phone: the models and levels it can pick, a model and level for the next
 # request (held by pic remote, then recorded by the request), the conversation's stats, its name,
-# compaction (answered once, the same answer to its key again); a mark says where a sync starts to
+# deleting it and undoing that, compaction (answered once, the same answer to its key again); a mark says where a sync starts to
 # show five more requests; the status file names the phone and what it follows.
 spid=
 serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" \
@@ -768,6 +768,14 @@ cmd k-ctl-name-0000001 {"type":"command","session":"$SESSC","key":"k-ctl-name-00
 expect "command":"set_session_name","success":true
 cmd k-ctl-name-0000002 {"type":"command","session":"$SESSC","key":"k-ctl-name-0000002","payload":{"type":"set_session_name","name":"  "}}
 expect "error":"Session name cannot be empty"
+cmd k-ctl-delete-00001 {"type":"command","session":"$SESSC","key":"k-ctl-delete-00001","payload":{"type":"delete_session"}}
+expect "key":"k-ctl-delete-00001","payload":{"type":"response","command":"delete_session","success":true}}
+send {"type":"sessions","payload":{"workspace":"$DB"}}
+expect {"type":"sessions","payload":{"workspace":"$DB","sessions":[]}}
+cmd k-ctl-restore-0001 {"type":"command","session":"$SESSC","key":"k-ctl-restore-0001","payload":{"type":"restore_session"}}
+expect "key":"k-ctl-restore-0001","payload":{"type":"response","command":"restore_session","success":true}}
+send {"type":"sessions","payload":{"workspace":"$DB"}}
+expect {"type":"sessions","payload":{"workspace":"$DB","sessions":[{"session":"$SESSC"
 cmd k-ctl-compact-0001 {"type":"command","session":"$SESSC","key":"k-ctl-compact-0001","payload":{"type":"compact"}}
 expect "key":"k-ctl-compact-0001","payload":{"type":"response","command":"compact"
 send {"type":"command","session":"$SESSC","key":"k-ctl-compact-0001","payload":{"type":"compact"}}
@@ -794,7 +802,7 @@ done_ok $PR controls
 [ "$(q "SELECT model || ' ' || thinking FROM pic_submission WHERE request_key LIKE 'rc:%:k-ctl-prompt-00001'")" = 'fake/m2 high' ] ||
     fail "controls: the request's model: $(q "SELECT model, thinking FROM pic_submission WHERE request_key LIKE 'rc:%'")"
 [ "$(q "SELECT model FROM pic_submission WHERE request_key NOT LIKE 'rc:%' ORDER BY id DESC LIMIT 1")" = fake/m ] || fail "controls: earlier requests"
-printf 'PASS: controls from the phone: models and levels, a choice the next request records, stats, the name, compaction once; marks say where earlier requests start; the status names the phone and its conversation\n'
+printf 'PASS: controls from the phone: models and levels, a choice the next request records, stats, the name, delete and undo, compaction once; marks say where earlier requests start; the status names the phone and its conversation\n'
 kill "$spid" 2> /dev/null
 export PIC_MODELS_FILE="$T/models$n.json"
 

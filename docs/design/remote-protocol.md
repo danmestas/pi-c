@@ -577,6 +577,7 @@ abort, a day for a follow-up.
 | `set_model`, `set_thinking_level` | held by `pic remote` for the conversation's next request, as `pic --mode rpc` holds its own; that request records it | 2 |
 | `set_session_name` | the conversation's name, written as `pic --mode rpc` writes it | 2 |
 | `compact` | `pic compact --now` in a process of its own; refused while a request runs | 2 |
+| `delete_session`, `restore_session` | pic's own, not Pi's: the conversation deleted (hidden from every list) or brought back, as `pic sessions delete` and `restore` do; deleting a running one is refused | amendment, 2026-11-24 |
 | `clear_queue`, `cycle_model`, `cycle_thinking_level`, `set_steering_mode`, `set_follow_up_mode`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`, `bash`, `abort_bash`, `fork`, `clone`, `rewind` | the inbox, each added there as grapevine adds commands | later |
 | `switch_session` | not carried: the envelope's `session` selects the conversation | |
 | `export_html`, `extension_ui_response`, `login`, `logout`, `get_auth_status` | not carried; answered `not_available` | |
@@ -1087,6 +1088,16 @@ matches these.
 - `bye` with `reason` `restart` (2026-11-23): `pic remote` is starting a newer pic in its place;
   the phone starts a new session, as after `rekey`.
 - `ack` and `response` to a `+W` command carry the new conversation in `session` (section 4).
+- `delete_session` and `restore_session` (2026-11-24), pic's own commands: `command` to a `W/C`
+  with payload `{"type":"delete_session"}` or `{"type":"restore_session"}`, answered with a Pi
+  response line, `{"type":"response","command":"delete_session","success":true}`, or `success`
+  `false` with `error` a sentence for the person (`"NAME" is running. Stop it, then delete it.`).
+  Both are idempotent: a repeat of either on a conversation already so answers `success` again.
+  The next `sessions` leaves a deleted conversation out and lists a restored one again. A
+  conversation deleted 30 days ago is purged for good and can no longer be restored. The page hides
+  the row at once, offers Undo (a `restore_session`) for a few seconds, and puts the row back when
+  the delete is refused; an older pic answers `error` `not_available`, and the page says to update
+  pic on the computer.
 - The phone orders its commands per conversation, keeps unanswered ones in an IndexedDB outbox,
   and sends typed text as `prompt` with `streamingBehavior` (section 4).
 - Up `push` carries `notify`, `all` or `remote`, the device's own choice; pic applies it with

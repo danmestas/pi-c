@@ -92,6 +92,43 @@ send \x04\x04
 EOF
 printf 'PASS: pic tui -c shows the history; /resume picks a conversation\n'
 
+# Deleting in the picker: d (or Delete, Backspace) deletes the selected conversation and u undoes
+# it; space marks several for one d; the last one gone closes the picker; /restore and /trash bring
+# them back.
+drive trash <<'EOF'
+expect pic fake/m
+send /resume\r
+expect d: delete
+expect   1  wait for me
+send d
+expect Deleted "wait for me". u to undo
+send u
+expect Restored "wait for me".
+expect   1  wait for me
+send \x7f
+expect Deleted "wait for me". u to undo
+send u
+expect Restored "wait for me".
+send \x20\x20
+wait 200
+send d
+expect Deleted 2 conversations. /trash brings them back.
+expect no conversations yet
+send /restore\r
+expect /resume
+send /trash\r
+expect Deleted conversations (up/down, enter: restore, esc):
+send \r
+expect /resume
+send /trash\r
+expect no deleted conversations
+send \x04\x04
+EOF
+[ "$("$PIC" --db "$T/j" --workspace "$T/ws" sessions | wc -l | tr -d ' ')" = 2 ] ||
+    fail "trash: not both back: $("$PIC" --db "$T/j" --workspace "$T/ws" sessions)"
+"$PIC" --db "$T/j" --workspace "$T/ws" check > /dev/null || fail "trash: integrity"
+printf 'PASS: d deletes in /resume, u undoes it; /restore and /trash bring conversations back\n'
+
 # Quitting while a request is stuck: Ctrl-C twice leaves promptly, the
 # request is cancelled and the journal is whole.
 drive quit <<'EOF2'
