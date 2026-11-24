@@ -30,19 +30,19 @@ pic
 ```
 
 The first screen names the model and why pic chose it, for example `model
-openrouter/deepseek/deepseek-v4.1-flash (OPENROUTER_API_KEY is set; Alt+P to change)`. Type a
+openrouter/deepseek/deepseek-v4.1-flash (OPENROUTER_API_KEY is set; /model to change)`. Type a
 message and press Enter. With no key yet, it says so and how to get one.
 
 ## 3. Choose a model
 
-Alt+P opens the model picker: type to filter, Enter uses a model, and the next conversation
+`/model` opens the model picker: type to filter, Enter uses a model, and the next conversation
 starts on it too. Each row shows its price per million tokens (in/out) and marks a provider with no
 key, a refused key or a ChatGPT plan. In a shell, `pic models` lists models and
 `pic models --default NAME` saves the default. [Models](models.md) says how pic picks one when you
 have not.
 
-If a provider refuses your key, the message says so; Alt+P picks another model and Enter sends the
-same message to it.
+If a provider refuses your key, the message says so; `/model` picks another model and Enter sends
+the same message to it.
 
 ## More ways to run it
 

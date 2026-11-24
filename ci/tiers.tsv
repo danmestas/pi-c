@@ -109,7 +109,7 @@ src/settings.c	core	-	pi	the settings list: what each setting is and allows
 src/settings.h	core	-	pi	the settings list: what each setting is and allows
 src/skills.c	bundled	-	pi	skill discovery and expansion
 src/skills.h	bundled	-	pi	skill interface
-src/rpc_core.c	core	rpc-command	pi	core's own commands for a client: settings, trust, the model scope, bug reports, phones, hooks, process records
+src/rpc_core.c	core	rpc-command	pi	core's own commands for a client: settings, trust, the model scope, recent models, bug reports, phones, hooks, process records
 src/sqlar.c	core	-	durability	SQLite archive storage for blobs
 src/sqlar.h	core	-	durability	archive storage interface
 src/sse.c	core	-	os	server-sent-event framing
@@ -140,7 +140,9 @@ src/tui/markdown.c	client	-	taste	markdown rendering
 src/tui/markdown.h	client	-	taste	markdown interface
 src/tui/mjson.c	client	-	taste	JSON reader for themes and keybindings
 src/tui/mjson.h	client	-	taste	JSON reader interface
-src/tui/panel.c	client	-	taste	the settings panel's lines
+src/tui/modelpanel.c	client	-	taste	the model picker's lines, in the settings panel's frame, and which models it suggests
+src/tui/modelpanel.h	client	-	taste	the model picker's lines
+src/tui/panel.c	client	-	taste	the settings panel's lines and the frame it shares with the model picker
 src/tui/panel.h	client	-	taste	the settings panel's lines
 src/tui/remote.c	client	-	os	/remote-control: the ssh command, host lookups, port 22 and the QR code
 src/tui/remote.h	client	-	os	remote-control interface

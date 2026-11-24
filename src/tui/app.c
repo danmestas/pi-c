@@ -37,6 +37,7 @@
 #include "tui/clipboard.h"
 #include "tui/fuzzy.h"
 #include "tui/markdown.h"
+#include "tui/modelpanel.h"
 #include "tui/panel.h"
 #include "tui/render.h"
 #include "tui/term.h"
@@ -213,12 +214,18 @@ typedef struct {
     int npick_undo;
     /* the model picker */
     char **mp_models, **mp_names, **mp_search;
-    char **mp_info; /* the row's price and key mark ("$3/$15 \xc2\xb7 key refused"), or "" */
-    int *mp_avail;  /* its provider has a key */
+    char **mp_price;  /* "$3/$15", or "" */
+    char **mp_status; /* the key's mark and where the list came from ("key refused", "from proxy"), or "" */
+    int *mp_avail;    /* its provider has a key */
+    int *mp_warn;     /* that key failed: refused, out of credit or rate-limited */
     long *mp_window;
     size_t *mp_order, mp_n;
     int nmodels, mp_open, mp_sel;
     int mp_all; /* the list holds models with no key too (the picker's) */
+    tui_mview mpv;   /* the picker's box or dock as last drawn (tui/modelpanel.h) */
+    char *mp_recent[10]; /* the models used lately, the latest first */
+    size_t mp_nrecent, mp_lead; /* how many; the suggestions' first rows: current, default, recent */
+    int mp_remember; /* rememberModel as the picker opened: what Enter says it does */
     /* /model's "Add an endpoint": the form's step (EP_*), the field being typed, what was typed
      * before it, and the key while the store opens */
     int ep;
@@ -1034,7 +1041,9 @@ static void cycle_level(app *a) {
     set_level(a, a->lvls[(at + 1) % a->nlvl]);
 }
 
-static void picker_lines(app *a, tui_lines *tail);
+static void picker_draw(app *a, int form, size_t width, size_t list, tui_lines *out, int *crow, int *ccol);
+static size_t picker_box_list(app *a, size_t w, size_t h);
+static void picker_key(app *a, const tui_key *k);
 static void stg_open(app *a, const char *id);
 static void stg_lines(app *a, tui_lines *tail, int *crow, int *ccol);
 static void overlay_lines(app *a, tui_lines *tail);
@@ -1092,29 +1101,41 @@ static void ep_lines(app *a, tui_lines *tail);
 #define STG_BOX_COLS 72
 #define STG_BOX_MARGIN 4
 
-/* The panel as a box over the transcript, when it is open, the screen is fullscreen and the transcript has
- * room for one above a dock of DOCK rows: 1. Otherwise there is no box: 0. */
+/* The model picker's box is at most this wide: its columns need more room than the settings. */
+#define MP_BOX_COLS 100
+
 /* The panel on screen: the settings panel over /auth, or NULL when neither is open. */
 static tui_panel *stg_panel(app *a, tui_settings **l) {
     *l = a->sp.on ? &a->sp.l : &a->au.l;
     return a->sp.on ? &a->sp.p : a->au.on ? &a->au.p : NULL;
 }
 
+/* The layer over everything, the settings panel or /auth (stg_panel) or else the model picker, as a box
+ * over the transcript when it is open, the screen is fullscreen and the transcript has room for one above
+ * a dock of DOCK rows: 1. Otherwise there is no box: 0. */
 static int stg_float(app *a, int dock) {
     int area = a->rows - dock;
     tui_settings *pl;
     tui_panel *pp = stg_panel(a, &pl);
-    if (pp && tui_render_is_fullscreen(a->r) && a->cols >= STG_FLOAT_COLS && area >= STG_FLOAT_ROWS) {
-        size_t w = (size_t)a->cols - 2 * STG_BOX_MARGIN, len = tui_panel_list_len(pp, pl), h = (size_t)area - 2;
+    if ((pp || a->mp_open) && tui_render_is_fullscreen(a->r) && a->cols >= STG_FLOAT_COLS && area >= STG_FLOAT_ROWS) {
+        size_t w = (size_t)a->cols - 2 * STG_BOX_MARGIN, h = (size_t)area - 2;
         tui_lines box = {NULL, 0, 0};
         int r = -1, c = 0;
-        if (w > STG_BOX_COLS) {
-            w = STG_BOX_COLS;
+        if (pp) {
+            size_t len = tui_panel_list_len(pp, pl);
+            if (w > STG_BOX_COLS) {
+                w = STG_BOX_COLS;
+            }
+            if (h > len + TUI_PANEL_CHROME) {
+                h = len + TUI_PANEL_CHROME;
+            }
+            (void)tui_panel_lines(pp, pl, TUI_PANEL_BOX, w, h - TUI_PANEL_CHROME, &box, &r, &c);
+        } else {
+            if (w > MP_BOX_COLS) {
+                w = MP_BOX_COLS;
+            }
+            picker_draw(a, TUI_PANEL_BOX, w, picker_box_list(a, w, h), &box, &r, &c);
         }
-        if (h > len + TUI_PANEL_CHROME) {
-            h = len + TUI_PANEL_CHROME;
-        }
-        (void)tui_panel_lines(pp, pl, TUI_PANEL_BOX, w, h - TUI_PANEL_CHROME, &box, &r, &c);
         (void)tui_render_box(a->r, (const char *const *)box.lines, box.n, w, r, c);
         tui_lines_clear(&box);
         return 1;
@@ -1146,6 +1167,24 @@ static void stg_lines(app *a, tui_lines *tail, int *crow, int *ccol) {
     *ccol = c;
 }
 
+/* The model picker docked above the footer, or its one line, as the settings panel's. */
+static void picker_dock(app *a, tui_lines *tail, int *crow, int *ccol) {
+    size_t base = tail->n, cols = a->cols > 0 ? (size_t)a->cols : 1, list;
+    int r = -1, c = 0, room = a->rows - 2 - 1; /* the footer and a row to spare */
+    /* the dock's own rows are the box's but its two borders, the box as wide as these columns' */
+    list = room > 0 ? picker_box_list(a, cols + 3, (size_t)room + 2) : 1;
+    if (list > STG_DOCK_LIST) {
+        list = STG_DOCK_LIST;
+    }
+    if (a->cols < STG_LINE_COLS || a->rows < STG_LINE_ROWS || list < 2) {
+        picker_draw(a, TUI_PANEL_LINE, cols, 0, tail, &r, &c);
+    } else {
+        picker_draw(a, TUI_PANEL_DOCK, cols, list, tail, &r, &c);
+    }
+    *crow = r >= (int)base ? r : -1;
+    *ccol = c;
+}
+
 static void draw(app *a) {
     static const char *const frames[] = {"\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9", "\xe2\xa0\xb8", "\xe2\xa0\xbc",
                                          "\xe2\xa0\xb4", "\xe2\xa0\xa6", "\xe2\xa0\xa7", "\xe2\xa0\x87", "\xe2\xa0\x8f"};
@@ -1159,8 +1198,6 @@ static void draw(app *a) {
         login_lines(a, &tail);
     } else if (a->ep) {
         ep_lines(a, &tail);
-    } else if (a->mp_open) {
-        picker_lines(a, &tail);
     } else if (a->ov) {
         overlay_lines(a, &tail);
     } else if (a->picking) {
@@ -1283,11 +1320,15 @@ static void draw(app *a) {
     }
     /* The settings panel: a box over the transcript where there is room, everything above it as it
      * was; otherwise it takes the place of what is above the footer. */
-    if (!stg_float(a, (int)tail.n) && (a->sp.on || a->au.on)) {
+    if (!stg_float(a, (int)tail.n) && (a->sp.on || a->au.on || a->mp_open)) {
         tui_lines dock = tail;
         tail = (tui_lines){NULL, 0, 0};
         crow = -1;
-        stg_lines(a, &tail, &crow, &ccol);
+        if (a->sp.on || a->au.on) {
+            stg_lines(a, &tail, &crow, &ccol);
+        } else {
+            picker_dock(a, &tail, &crow, &ccol);
+        }
         for (size_t i = dock.n >= 2 ? dock.n - 2 : 0; i < dock.n; i++) {
             (void)tui_lines_add(&tail, dock.lines[i], strlen(dock.lines[i]));
         }
@@ -1810,7 +1851,7 @@ static int needs_login(app *a, const char *model) {
         return 0;
     }
     (void)snprintf(why, sizeof why, "%s has no credential: %s is not set and nothing is stored.", m.provider, m.key_env);
-    notice(a, YELLOW, "%s has no key yet: log in below, or Esc then Alt+P to pick another model (your message stays).",
+    notice(a, YELLOW, "%s has no key yet: log in below, or Esc then /model to pick another model (your message stays).",
            m.provider);
     login_open(a, m.provider, why);
     return 1;
@@ -3453,24 +3494,29 @@ static void resume(app *a, const char *id) {
     }
 }
 
-/* ---- the model picker (Pi's, see model-selector.ts) ---------------------- */
+/* ---- the model picker (Pi's, see model-selector.ts) ----------------------
+ * A layer over everything but the settings panel, as that panel is (tui/modelpanel.h): it opens while a
+ * reply runs, takes every key while open, and a model chosen in it applies from the next request. */
 
 static void app_models_free(app *a) {
     for (int i = 0; i < a->nmodels; i++) {
         free(a->mp_models[i]);
         free(a->mp_names[i]);
         free(a->mp_search[i]);
-        free(a->mp_info[i]);
+        free(a->mp_price[i]);
+        free(a->mp_status[i]);
     }
     free(a->mp_models);
     free(a->mp_names);
     free(a->mp_search);
-    free(a->mp_info);
+    free(a->mp_price);
+    free(a->mp_status);
     free(a->mp_avail);
+    free(a->mp_warn);
     free(a->mp_window);
     free(a->mp_order);
-    a->mp_models = a->mp_names = a->mp_search = a->mp_info = NULL;
-    a->mp_avail = NULL;
+    a->mp_models = a->mp_names = a->mp_search = a->mp_price = a->mp_status = NULL;
+    a->mp_avail = a->mp_warn = NULL;
     a->mp_window = NULL;
     a->mp_order = NULL;
     a->nmodels = 0;
@@ -3504,13 +3550,49 @@ static const char *key_mark(const char *key) {
                                                : NULL;
 }
 
+/* Room for CAP rows in every row array; 0, or -1 with the arrays as they were. */
+static int models_grow(app *a, size_t cap) {
+    char **m1 = realloc(a->mp_models, cap * sizeof *m1), **m2, **m3, **m4, **m5;
+    int *av, *wr;
+    long *w;
+    size_t *o;
+    if (m1) {
+        a->mp_models = m1;
+    }
+    if ((m2 = realloc(a->mp_names, cap * sizeof *m2))) {
+        a->mp_names = m2;
+    }
+    if ((m3 = realloc(a->mp_search, cap * sizeof *m3))) {
+        a->mp_search = m3;
+    }
+    if ((m4 = realloc(a->mp_price, cap * sizeof *m4))) {
+        a->mp_price = m4;
+    }
+    if ((m5 = realloc(a->mp_status, cap * sizeof *m5))) {
+        a->mp_status = m5;
+    }
+    if ((av = realloc(a->mp_avail, cap * sizeof *av))) {
+        a->mp_avail = av;
+    }
+    if ((wr = realloc(a->mp_warn, cap * sizeof *wr))) {
+        a->mp_warn = wr;
+    }
+    if ((w = realloc(a->mp_window, cap * sizeof *w))) {
+        a->mp_window = w;
+    }
+    if ((o = realloc(a->mp_order, (cap + 1) * sizeof *o))) {
+        a->mp_order = o;
+    }
+    return m1 && m2 && m3 && m4 && m5 && av && wr && w && o ? 0 : -1;
+}
+
 /* RANKED: the picker's order (model_rank); otherwise pic models' own, Pi's
  * registry order, which Ctrl+P cycles through. ALL: models whose provider has
  * no key too (pic models --all), which the picker shows once something is typed. */
 static void load_models_in(app *a, int ranked, int all) {
     const char *args[] = {"models", "--json", all ? "--all" : NULL, NULL};
     char *out = NULL;
-    int cap = 0;
+    size_t cap = 0;
     app_models_free(a);
     a->mp_all = all;
     if (run_sync(a, args, &out) != 0 || !out) {
@@ -3524,67 +3606,39 @@ static void load_models_in(app *a, int ranked, int all) {
             break;
         }
         *nl = '\0';
-        if (a->nmodels == cap) {
-            int c = cap ? cap * 2 : 128;
-            char **m1 = realloc(a->mp_models, (size_t)c * sizeof *m1), **m2, **m3, **m4;
-            int *av;
-            long *w;
-            if (m1) {
-                a->mp_models = m1;
-            }
-            m2 = realloc(a->mp_names, (size_t)c * sizeof *m2);
-            if (m2) {
-                a->mp_names = m2;
-            }
-            m3 = realloc(a->mp_search, (size_t)c * sizeof *m3);
-            if (m3) {
-                a->mp_search = m3;
-            }
-            m4 = realloc(a->mp_info, (size_t)c * sizeof *m4);
-            if (m4) {
-                a->mp_info = m4;
-            }
-            av = realloc(a->mp_avail, (size_t)c * sizeof *av);
-            if (av) {
-                a->mp_avail = av;
-            }
-            w = realloc(a->mp_window, (size_t)c * sizeof *w);
-            if (w) {
-                a->mp_window = w;
-            }
-            if (!m1 || !m2 || !m3 || !m4 || !av || !w) {
+        if ((size_t)a->nmodels == cap) {
+            if (models_grow(a, cap ? cap * 2 : 128) != 0) {
                 break;
             }
-            cap = c;
+            cap = cap ? cap * 2 : 128;
         }
         m = jget(a, line, "$.model");
         name = jget(a, line, "$.name");
         provider = jget(a, line, "$.provider");
         id = jget(a, line, "$.id");
         if (m && name && provider && id) {
-            char search[1024], info[160] = "", in[16], outp[16];
+            char search[1024], price[40] = "", status[160] = "", in[16], outp[16];
             char *key = jget(a, line, "$.key"), *avail = jget(a, line, "$.available"), *ep = jget(a, line, "$.endpoint");
             char *cin = jget(a, line, "$.cost.input"), *cout = jget(a, line, "$.cost.output");
             double ci = cin ? strtod(cin, NULL) : 0, co = cout ? strtod(cout, NULL) : 0;
             const char *mark = key_mark(key);
-            size_t k = 0;
             if (ci > 0 || co > 0) {
                 fmt_price(ci, in, sizeof in);
                 fmt_price(co, outp, sizeof outp);
-                k += (size_t)snprintf(info, sizeof info, "%s/%s", in, outp);
+                (void)snprintf(price, sizeof price, "%s/%s", in, outp);
             }
-            if (mark && k < sizeof info) {
-                k += (size_t)snprintf(info + k, sizeof info - k, "%s%s", k ? " \xc2\xb7 " : "", mark);
-            }
-            if (ep && k < sizeof info) { /* a saved endpoint's list: not checked to answer */
-                (void)snprintf(info + k, sizeof info - k, "%sfrom %s", k ? " \xc2\xb7 " : "", ep);
-            }
+            /* a saved endpoint's list is not checked to answer */
+            (void)snprintf(status, sizeof status, "%s%s%s%s", mark ? mark : "", mark && ep ? " \xc2\xb7 " : "",
+                           ep ? "from " : "", ep ? ep : "");
             (void)snprintf(search, sizeof search, "%s %s %s %s", id, provider, m, name);
             a->mp_models[a->nmodels] = m;
             a->mp_names[a->nmodels] = name;
             a->mp_search[a->nmodels] = strdup(search);
-            a->mp_info[a->nmodels] = strdup(info);
+            a->mp_price[a->nmodels] = strdup(price);
+            a->mp_status[a->nmodels] = strdup(status);
             a->mp_avail[a->nmodels] = !avail || strcmp(avail, "1") == 0 || strcmp(avail, "true") == 0;
+            a->mp_warn[a->nmodels] = key && (strcmp(key, "refused") == 0 || strcmp(key, "no credit") == 0 ||
+                                             strcmp(key, "limited") == 0);
             a->mp_window[a->nmodels] = jnum(a, line, "$.contextWindow");
             a->nmodels++;
             m = name = NULL;
@@ -3609,12 +3663,16 @@ static void load_models_in(app *a, int ranked, int all) {
             t = a->mp_models[j], a->mp_models[j] = a->mp_models[j - 1], a->mp_models[j - 1] = t;
             t = a->mp_names[j], a->mp_names[j] = a->mp_names[j - 1], a->mp_names[j - 1] = t;
             t = a->mp_search[j], a->mp_search[j] = a->mp_search[j - 1], a->mp_search[j - 1] = t;
-            t = a->mp_info[j], a->mp_info[j] = a->mp_info[j - 1], a->mp_info[j - 1] = t;
+            t = a->mp_price[j], a->mp_price[j] = a->mp_price[j - 1], a->mp_price[j - 1] = t;
+            t = a->mp_status[j], a->mp_status[j] = a->mp_status[j - 1], a->mp_status[j - 1] = t;
             av = a->mp_avail[j], a->mp_avail[j] = a->mp_avail[j - 1], a->mp_avail[j - 1] = av;
+            av = a->mp_warn[j], a->mp_warn[j] = a->mp_warn[j - 1], a->mp_warn[j - 1] = av;
             w = a->mp_window[j], a->mp_window[j] = a->mp_window[j - 1], a->mp_window[j - 1] = w;
         }
     }
-    a->mp_order = malloc(((size_t)a->nmodels + 1) * sizeof *a->mp_order);
+    if (!a->mp_order) {
+        a->mp_order = malloc(((size_t)a->nmodels + 1) * sizeof *a->mp_order);
+    }
 }
 
 /* How well the picker's FILTER names model I: 0 exactly (the whole name or
@@ -3642,17 +3700,46 @@ static int filter_rank(const app *a, size_t i, const char *filter) {
     return r + (a->mp_avail[i] ? 0 : 3);
 }
 
-/* The picker's rows: Pi's fuzzy order, then exact and prefix matches first and
- * models with no key last; those only once something is typed. */
-static void filter_models(app *a) {
-    size_t n = 0;
-    a->mp_n = a->mp_order ? tui_fuzzy_filter(a->mp_filter, (const char *const *)a->mp_search, (size_t)a->nmodels, a->mp_order) : 0;
-    for (size_t i = 0; i < a->mp_n; i++) {
-        if (a->mp_avail[a->mp_order[i]] || a->mp_filter[strspn(a->mp_filter, " ")]) {
-            a->mp_order[n++] = a->mp_order[i];
-        }
+/* The models used lately (get_recent_models), the latest first, for the picker's suggestions. */
+static void load_recent(app *a) {
+    char *data = cl_ask("get_recent_models", "\"limit\":10", NULL, 0);
+    for (size_t i = 0; i < a->mp_nrecent; i++) {
+        free(a->mp_recent[i]);
     }
-    a->mp_n = n;
+    a->mp_nrecent = 0;
+    for (size_t i = 0; data && i < sizeof a->mp_recent / sizeof *a->mp_recent; i++) {
+        char path[48], *m;
+        (void)snprintf(path, sizeof path, "$.models[%zu].model", i);
+        if (!(m = cl_get(data, path))) {
+            break;
+        }
+        a->mp_recent[a->mp_nrecent++] = m;
+    }
+    free(data);
+}
+
+/* The picker's rows: with something typed, Pi's fuzzy order over every model, then exact and prefix
+ * matches first and models with no key last. With nothing typed, the suggested models
+ * (tui_models_suggest), the current one selected, then the picker's own rows. */
+static void filter_models(app *a) {
+    a->mp_sel = 0;
+    a->mp_lead = 0;
+    if (!a->mp_order) {
+        a->mp_n = 0;
+        return;
+    }
+    if (a->mp_filter[strspn(a->mp_filter, " ")] == '\0') {
+        a->mp_n = tui_models_suggest((const char *const *)a->mp_models, a->mp_avail, a->mp_warn, (size_t)a->nmodels, a->model,
+                                     a->default_model, (const char *const *)a->mp_recent, a->mp_nrecent, a->mp_order,
+                                     &a->mp_lead);
+        for (int i = 0; i < a->nmodels; i++) {
+            if (a->mp_models[i][0] == '\x01') {
+                a->mp_order[a->mp_n++] = (size_t)i;
+            }
+        }
+        return;
+    }
+    a->mp_n = tui_fuzzy_filter(a->mp_filter, (const char *const *)a->mp_search, (size_t)a->nmodels, a->mp_order);
     for (size_t i = 1; i < a->mp_n; i++) { /* stable: the fuzzy order within a rank */
         size_t at = a->mp_order[i];
         int r = filter_rank(a, at, a->mp_filter);
@@ -3663,7 +3750,6 @@ static void filter_models(app *a) {
         }
         a->mp_order[j] = at;
     }
-    a->mp_sel = 0;
 }
 
 /* rememberModel (default true): a model chosen here is the one new conversations start on. */
@@ -3676,12 +3762,13 @@ static int remember_model(void) {
 
 /* Switches the conversation to model I. With rememberModel on the pick is also saved, so the next
  * conversation starts on it (`pic models --last`); EXPLICIT is Ctrl+S, which with it off saves the
- * default, as it always did. */
+ * default, as it always did. A reply running now keeps its model: the change is from the next request. */
 static void use_model(app *a, int i, int explicit_save) {
-    char before[16];
+    char before[16], was[sizeof a->model];
     int offered = 0, remember = remember_model();
     ensure_level(a);
     (void)snprintf(before, sizeof before, "%s", a->level);
+    (void)snprintf(was, sizeof was, "%s", a->model);
     (void)snprintf(a->model, sizeof a->model, "%s", a->mp_models[i]);
     a->window = a->mp_window[i];
     if (remember || explicit_save) {
@@ -3705,6 +3792,9 @@ static void use_model(app *a, int i, int explicit_save) {
         free(out);
     } else {
         notice(a, DIM, "model %s", a->model);
+    }
+    if (a->working && strcmp(was, a->model) != 0) {
+        notice(a, DIM, "The reply running now stays on %s; the next message goes to %s.", was, a->model);
     }
     if (!a->mp_avail[i]) {
         char provider[PIC_CRED_PROVIDER_CAP];
@@ -3732,8 +3822,6 @@ static void use_model(app *a, int i, int explicit_save) {
     }
 }
 
-/* Opens the picker; a fresher catalog is fetched in the background, as Pi
- * does when its selector opens. */
 /* Starts the background catalog refresh unless one runs or the catalog is
  * offline (the setting, or PIC_MODEL_CATALOG=offline, where the child would do nothing).
  * 1 when one is running now. */
@@ -3754,51 +3842,34 @@ static int refresh_catalog(app *a) {
 /* The picker's own rows after the models: add an endpoint, and refresh the saved ones' lists
  * when there are any. Their ids start with \x01, which no model's does. */
 static void picker_extra(app *a, const char *id, const char *label) {
-    size_t n = (size_t)a->nmodels + 1;
-    char **m1 = realloc(a->mp_models, n * sizeof *m1), **m2, **m3, **m4;
-    int *av;
-    long *w;
-    size_t *o;
-    if (m1) {
-        a->mp_models = m1;
-    }
-    if ((m2 = realloc(a->mp_names, n * sizeof *m2))) {
-        a->mp_names = m2;
-    }
-    if ((m3 = realloc(a->mp_search, n * sizeof *m3))) {
-        a->mp_search = m3;
-    }
-    if ((m4 = realloc(a->mp_info, n * sizeof *m4))) {
-        a->mp_info = m4;
-    }
-    if ((av = realloc(a->mp_avail, n * sizeof *av))) {
-        a->mp_avail = av;
-    }
-    if ((w = realloc(a->mp_window, n * sizeof *w))) {
-        a->mp_window = w;
-    }
-    if ((o = realloc(a->mp_order, (n + 1) * sizeof *o))) {
-        a->mp_order = o;
-    }
-    if (!m1 || !m2 || !m3 || !m4 || !av || !w || !o) {
+    int at = a->nmodels;
+    if (models_grow(a, (size_t)at + 1) != 0) {
         return;
     }
-    a->mp_models[a->nmodels] = strdup(id);
-    a->mp_names[a->nmodels] = strdup(label);
-    a->mp_search[a->nmodels] = strdup(label);
-    a->mp_info[a->nmodels] = strdup("");
-    a->mp_avail[a->nmodels] = 1;
-    a->mp_window[a->nmodels] = 0;
-    if (a->mp_models[a->nmodels] && a->mp_names[a->nmodels] && a->mp_search[a->nmodels] && a->mp_info[a->nmodels]) {
+    a->mp_models[at] = strdup(id);
+    a->mp_names[at] = strdup(label);
+    a->mp_search[at] = strdup(label);
+    a->mp_price[at] = strdup("");
+    a->mp_status[at] = strdup("");
+    a->mp_avail[at] = 1;
+    a->mp_warn[at] = 0;
+    a->mp_window[at] = 0;
+    if (a->mp_models[at] && a->mp_names[at] && a->mp_search[at] && a->mp_price[at] && a->mp_status[at]) {
         a->nmodels++;
+    } else {
+        free(a->mp_models[at]);
+        free(a->mp_names[at]);
+        free(a->mp_search[at]);
+        free(a->mp_price[at]);
+        free(a->mp_status[at]);
     }
 }
 
 static void picker_extras(app *a) {
     char *data = cl_ask("get_endpoints", "", NULL, 0);
-    picker_extra(a, "\x01" "add", "+ Add an endpoint\xe2\x80\xa6 (a server's URL; its models join this list)");
+    picker_extra(a, "\x01" "add", "+ Add an endpoint\xe2\x80\xa6");
     if (data && strstr(data, "\"name\":")) {
-        picker_extra(a, "\x01" "refresh", "\xe2\x86\xbb Refresh endpoint models (fetch each saved endpoint's list again)");
+        picker_extra(a, "\x01" "refresh", "\xe2\x86\xbb Refresh endpoint models");
     }
     free(data);
 }
@@ -3808,11 +3879,19 @@ static void ep_refresh(app *a);
 
 static void open_models(app *a, const char *filter) {
     load_models_in(a, 1, 1);
+    load_recent(a);
     picker_extras(a);
     (void)snprintf(a->mp_filter, sizeof a->mp_filter, "%s", filter ? filter : "");
     filter_models(a);
+    memset(&a->mpv, 0, sizeof a->mpv);
+    a->mp_remember = remember_model();
     a->mp_open = 1;
     (void)refresh_catalog(a);
+}
+
+static void picker_close(app *a) {
+    a->mp_open = 0;
+    a->mp_filter[0] = '\0';
 }
 
 /* The background catalog refresh: when it ends, the open picker reloads. */
@@ -3848,47 +3927,196 @@ static void pump_refresh(app *a) {
     }
 }
 
-static void picker_lines(app *a, tui_lines *tail) {
-    char line[1024];
-    int first = a->mp_sel < 10 ? 0 : a->mp_sel - 9;
-    add_fit(tail, BOLD, remember_model() ? "Select a model  (type to filter \xc2\xb7 enter: use; new conversations start on it \xc2\xb7 esc)"
-                       : "Select a model  (type to filter \xc2\xb7 enter: use \xc2\xb7 ctrl+s: use and save as default \xc2\xb7 esc)", a->cols);
-    (void)snprintf(line, sizeof line, "> %s", a->mp_filter);
-    add_fit(tail, "", line, a->cols);
-    for (int r = 0; r < 10 && first + r < (int)a->mp_n; r++) {
-        int i = (int)a->mp_order[first + r];
-        const char *m = a->mp_models[i], *slash = strchr(m, '/');
-        char provider[64];
-        int sel = first + r == a->mp_sel;
-        if (m[0] == '\x01') {
-            (void)snprintf(line, sizeof line, "%s   %s", sel ? "\xe2\x86\x92" : " ", a->mp_names[i]);
-            add_fit(tail, sel ? CYAN : DIM, line, a->cols);
-            continue;
-        }
-        (void)snprintf(provider, sizeof provider, "%.*s", slash ? (int)(slash - m) : 0, m);
-        (void)snprintf(line, sizeof line, "%s %s %s%s%s%s [%s]%s%s%s", sel ? "\xe2\x86\x92" : " ",
-                       strcmp(m, a->model) == 0 ? "\xe2\x9c\x93" : " ", slash ? slash + 1 : m,
-                       strcmp(a->mp_names[i], slash ? slash + 1 : m) != 0 ? " (" : "",
-                       strcmp(a->mp_names[i], slash ? slash + 1 : m) != 0 ? a->mp_names[i] : "",
-                       strcmp(a->mp_names[i], slash ? slash + 1 : m) != 0 ? ")" : "", provider,
-                       strcmp(m, a->default_model) == 0 ? " \xc2\xb7 default" : "", a->mp_info[i][0] ? " \xc2\xb7 " : "",
-                       a->mp_info[i]);
-        add_fit(tail, sel ? CYAN : a->mp_avail[i] ? "" : DIM, line, a->cols);
+/* What Enter does on the selected row, for the panel's description. */
+static void picker_enter(app *a, char *out, size_t cap) {
+    const char *m;
+    if (!a->mp_n) {
+        out[0] = '\0';
+        return;
     }
-    if (a->mp_n == 0) {
-        add_fit(tail, DIM, a->mp_filter[0] ? "  no model matches" : "  no provider has a key yet: type a name to see its models", a->cols);
+    m = a->mp_models[a->mp_order[a->mp_sel]];
+    if (strcmp(m, "\x01" "add") == 0) {
+        (void)snprintf(out, cap, "enter: add an OpenAI-compatible server by its URL; its models join this list");
+    } else if (m[0] == '\x01') {
+        (void)snprintf(out, cap, "enter: fetch each saved endpoint's list of models again");
+    } else if (a->working && strcmp(m, a->model) != 0) {
+        (void)snprintf(out, cap, "The reply running now stays on %s. enter: the next message goes to %s", a->model, m);
+    } else if (strcmp(m, a->model) == 0) {
+        (void)snprintf(out, cap, "In use now. enter: keep it%s", a->mp_remember ? "; new conversations start on it" : "");
+    } else if (!a->mp_avail[a->mp_order[a->mp_sel]]) {
+        (void)snprintf(out, cap, "enter: the next message goes to %s; it has no key yet, so that message opens its login", m);
     } else {
-        (void)snprintf(line, sizeof line, "  (%d/%zu)%s", a->mp_sel + 1, a->mp_n,
-                       a->refreshing ? "  refreshing the catalog\xe2\x80\xa6" : "");
-        add_fit(tail, DIM, line, a->cols);
+        (void)snprintf(out, cap, "enter: the next message goes to %s%s", m,
+                       a->mp_remember ? "; new conversations start on it" : "");
     }
-    add_fit(tail, DIM,
-            "Prices: $ per million tokens in/out. Models with no key show once you type; type endpoint to add a server's.",
-            a->cols);
 }
 
+/* With the view's rows in ROWS (room for mp_n), the panel's list as it is now. */
+static void picker_list(app *a, tui_mrow *rows, tui_mlist *m, char *enter, size_t enter_cap) {
+    static char hints[400], dstatus[240], more[80]; /* one model is the default */
+    int remember = a->mp_remember, all = 0;
+    for (size_t k = 0; k < a->mp_n; k++) {
+        size_t i = a->mp_order[k];
+        const char *st = a->mp_status[i];
+        tui_mrow *r = &rows[i];
+        memset(r, 0, sizeof *r);
+        r->model = a->mp_models[i];
+        r->name = a->mp_names[i];
+        r->price = a->mp_price[i];
+        r->status = st;
+        r->window = a->mp_window[i];
+        r->avail = a->mp_avail[i];
+        r->warn = a->mp_warn[i];
+        r->key = NULL; /* which key the model uses: #73 fills this column */
+        r->group = k < a->mp_lead && a->mp_filter[strspn(a->mp_filter, " ")] == '\0' ? "In use and recent" : NULL;
+        if (strcmp(r->model, "\x01" "add") == 0) {
+            r->about = "An OpenAI-compatible server you run or reach, such as a local proxy.";
+        } else if (r->model[0] == '\x01') {
+            r->about = "Each saved endpoint's list of models, fetched again.";
+        }
+        if (strcmp(r->model, a->default_model) == 0) {
+            (void)snprintf(dstatus, sizeof dstatus, "default%s%s", st[0] ? " \xc2\xb7 " : "", st);
+            r->status = dstatus;
+        }
+    }
+    (void)snprintf(hints, sizeof hints,
+                   "type to filter \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 enter: use%s \xc2\xb7 esc: close \xc2\xb7 "
+                   "prices are $ per million tokens in/out",
+                   remember ? "" : " \xc2\xb7 ctrl+s: use and save as the default");
+    for (int i = 0; i < a->nmodels; i++) {
+        all += a->mp_models[i][0] != '\x01';
+    }
+    (void)snprintf(more, sizeof more, "type to search all %d models", all);
+    picker_enter(a, enter, enter_cap);
+    memset(m, 0, sizeof *m);
+    m->rows = rows;
+    m->order = a->mp_order;
+    m->n = a->mp_n;
+    m->sel = (size_t)a->mp_sel;
+    m->grouped = a->mp_filter[strspn(a->mp_filter, " ")] == '\0';
+    m->filter = a->mp_filter;
+    m->current = a->model;
+    m->enter = enter;
+    m->hints = hints;
+    m->more = m->grouped ? more : NULL;
+}
+
+/* The picker as a box over the transcript (fullscreen, room for it) or in the rows above the footer, as
+ * the settings panel is: FORM, WIDTH and LIST rows of list, appended to OUT. */
+static void picker_draw(app *a, int form, size_t width, size_t list, tui_lines *out, int *crow, int *ccol) {
+    tui_mrow *rows = calloc((size_t)a->nmodels + 1, sizeof *rows);
+    tui_mlist m;
+    char enter[600];
+    if (!rows) {
+        return;
+    }
+    picker_list(a, rows, &m, enter, sizeof enter);
+    (void)tui_mpanel_lines(&a->mpv, &m, form, width, list, out, crow, ccol);
+    free(rows);
+}
+
+/* The box's size for the window: its list rows and its whole height, from the list's length. */
+static size_t picker_box_list(app *a, size_t w, size_t h) {
+    tui_mrow *rows = calloc((size_t)a->nmodels + 1, sizeof *rows);
+    tui_mlist m;
+    char enter[600];
+    size_t len, chrome, list = 1;
+    if (!rows) {
+        return 1;
+    }
+    picker_list(a, rows, &m, enter, sizeof enter);
+    len = tui_mpanel_list_len(&m);
+    chrome = tui_mpanel_chrome(&m, w);
+    len = len < 3 ? 3 : len; /* room to say there is no match */
+    if (h > chrome) {
+        list = h - chrome < len ? h - chrome : len;
+    }
+    free(rows);
+    return list;
+}
+
+static void picker_type(app *a, const char *text, size_t n) {
+    size_t len = strlen(a->mp_filter);
+    for (size_t i = 0; i < n && len + 1 < sizeof a->mp_filter; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c < 0x20 || c == 0x7f) {
+            continue;
+        }
+        a->mp_filter[len++] = (char)c;
+    }
+    a->mp_filter[len] = '\0';
+    { /* no half a character at the end, when the filter is full */
+        size_t at = len;
+        while (at > 0 && ((unsigned char)a->mp_filter[at - 1] & 0xC0) == 0x80) {
+            at--;
+        }
+        if (at > 0 && (unsigned char)a->mp_filter[at - 1] >= 0xC0) {
+            unsigned char c = (unsigned char)a->mp_filter[at - 1];
+            size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+            if (len - (at - 1) < need) {
+                a->mp_filter[at - 1] = '\0';
+            }
+        }
+    }
+    filter_models(a);
+}
+
+/* Enter (or Ctrl+S) on the selected row. With no row nothing happens: the panel says nothing matches. */
+static void picker_choose(app *a, int save) {
+    const char *m;
+    if (!a->mp_n) {
+        return;
+    }
+    m = a->mp_models[a->mp_order[a->mp_sel]];
+    if (m[0] == '\x01') {
+        if (strcmp(m + 1, "add") == 0) {
+            picker_close(a);
+            ep_begin(a);
+        } else {
+            ep_refresh(a);
+        }
+        return;
+    }
+    {
+        int i = (int)a->mp_order[a->mp_sel];
+        picker_close(a);
+        use_model(a, i, save);
+    }
+}
+
+/* Every key and paste while the picker is open, as decoded: none reaches the editor or the running
+ * request. Esc and Ctrl+C close it and never interrupt; the wheel and a click work on it alone. */
 static void picker_key(app *a, const tui_key *k) {
     size_t len = strlen(a->mp_filter);
+    a->esc_at = 0;
+    a->ctrl_c_armed = 0;
+    if (k->kind == TUI_KEY_MOUSE) {
+        int line, col, hit = tui_render_hit(a->r, k->mx, k->my, &line, &col);
+        if (hit == TUI_HIT_VIEW) {
+            return; /* a click outside does nothing; the selection behind stays */
+        }
+        if (k->mouse == TUI_MOUSE_WHEEL && a->mp_n) {
+            a->mp_sel = (a->mp_sel + (int)a->mp_n + (k->button < 0 ? -1 : 1)) % (int)a->mp_n;
+        } else if (k->mouse == TUI_MOUSE_PRESS && k->button == 0 && line >= 0) {
+            tui_mrow *rows = calloc((size_t)a->nmodels + 1, sizeof *rows);
+            tui_mlist m;
+            char enter[600];
+            if (rows) {
+                long at;
+                picker_list(a, rows, &m, enter, sizeof enter);
+                at = tui_mpanel_click(&a->mpv, &m, (size_t)line);
+                free(rows);
+                if (at >= 0) {
+                    a->mp_sel = (int)at;
+                }
+            }
+        }
+        return;
+    }
+    if (a->km && tui_keymap_has(a->km, "app.model.select", k)) {
+        picker_close(a);
+        return;
+    }
     switch (k->kind) {
     case TUI_KEY_UP:
         a->mp_sel = a->mp_n ? (a->mp_sel + (int)a->mp_n - 1) % (int)a->mp_n : 0;
@@ -3902,25 +4130,21 @@ static void picker_key(app *a, const tui_key *k) {
     case TUI_KEY_PAGEDOWN:
         a->mp_sel = a->mp_n ? (a->mp_sel + 10 < (int)a->mp_n ? a->mp_sel + 10 : (int)a->mp_n - 1) : 0;
         break;
+    case TUI_KEY_HOME:
+    case TUI_KEY_CTRL_HOME:
+        a->mp_sel = 0;
+        break;
+    case TUI_KEY_END:
+    case TUI_KEY_CTRL_END:
+        a->mp_sel = a->mp_n ? (int)a->mp_n - 1 : 0;
+        break;
     case TUI_KEY_ENTER:
     case TUI_KEY_CTRL_S:
-        if (a->mp_n && a->mp_models[a->mp_order[a->mp_sel]][0] == '\x01') {
-            if (strcmp(a->mp_models[a->mp_order[a->mp_sel]] + 1, "add") == 0) {
-                a->mp_open = 0;
-                ep_begin(a);
-            } else {
-                ep_refresh(a);
-            }
-            break;
-        }
-        if (a->mp_n) {
-            use_model(a, (int)a->mp_order[a->mp_sel], k->kind == TUI_KEY_CTRL_S);
-        }
-        a->mp_open = 0;
+        picker_choose(a, k->kind == TUI_KEY_CTRL_S);
         break;
     case TUI_KEY_ESC:
     case TUI_KEY_CTRL_C:
-        a->mp_open = 0;
+        picker_close(a);
         break;
     case TUI_KEY_BACKSPACE:
         while (len > 0 && ((unsigned char)a->mp_filter[len - 1] & 0xC0) == 0x80) {
@@ -3931,15 +4155,81 @@ static void picker_key(app *a, const tui_key *k) {
         }
         filter_models(a);
         break;
-    case TUI_KEY_CHAR:
-        if (len + strlen(k->text) < sizeof a->mp_filter) {
-            memcpy(a->mp_filter + len, k->text, strlen(k->text) + 1);
-        }
+    case TUI_KEY_KILL_START:
+    case TUI_KEY_DELETE_WORD:
+        a->mp_filter[0] = '\0';
         filter_models(a);
+        break;
+    case TUI_KEY_CHAR:
+        picker_type(a, k->text, strlen(k->text));
+        break;
+    case TUI_KEY_PASTE:
+        if (k->paste) {
+            picker_type(a, k->paste, k->paste_len);
+        }
         break;
     default:
         break;
     }
+}
+
+/* HAY has NEEDLE in it, ignoring case. */
+static int has_text(const char *hay, const char *needle) {
+    size_t n = strlen(needle);
+    for (; *hay; hay++) {
+        if (strncasecmp(hay, needle, n) == 0) {
+            return 1;
+        }
+    }
+    return n == 0;
+}
+
+/* /model NAME: one clear match switches at once (the one exact match among models with a key, else
+ * among all; else the only model with a key whose name has NAME in it, else the only model that matches);
+ * several open the picker on them, ranked; none opens it saying so. /model alone opens it. */
+static void model_command(app *a, const char *arg) {
+    int pick = -1, keyed = 0, any = 0, models = 0, keyed_at = -1, any_at = -1, only = -1, usable = 0, usable_at = -1;
+    if (!*arg) {
+        open_models(a, NULL);
+        return;
+    }
+    load_models_in(a, 1, 1);
+    load_recent(a);
+    picker_extras(a);
+    (void)snprintf(a->mp_filter, sizeof a->mp_filter, "%s", arg);
+    filter_models(a);
+    for (size_t k = 0; k < a->mp_n; k++) {
+        size_t i = a->mp_order[k];
+        int r;
+        if (a->mp_models[i][0] == '\x01') {
+            continue;
+        }
+        models++;
+        only = (int)i;
+        if (a->mp_avail[i] && has_text(a->mp_models[i], a->mp_filter)) {
+            usable++;
+            usable_at = (int)i;
+        }
+        r = filter_rank(a, i, a->mp_filter);
+        if (r == 0) {
+            keyed++;
+            keyed_at = (int)i;
+        } else if (r == 3) {
+            any++;
+            any_at = (int)i;
+        }
+    }
+    pick = keyed == 1 ? keyed_at : keyed == 0 && any == 1 ? any_at : keyed + any == 0 && usable == 1 ? usable_at
+                                                                   : models == 1 ? only : -1;
+    if (pick >= 0) {
+        a->mp_filter[0] = '\0';
+        use_model(a, pick, 0);
+        return;
+    }
+    memset(&a->mpv, 0, sizeof a->mpv);
+    a->mp_remember = remember_model();
+    a->mp_open = 1;
+    (void)refresh_catalog(a);
 }
 
 /* ---- /model's "Add an endpoint": a name, a URL and an optional key ---------------
@@ -6735,7 +7025,7 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
         *is_command = 1;
         return shown;
     }
-    if (strncmp(s, "/model ", 7) == 0) {
+    if (strncmp(s, "/model ", 7) == 0 && !a->mp_open) { /* the open picker's rows are the models' arrays */
         const char *q = s + 7;
         size_t *ord;
         while (*q == ' ') {
@@ -6840,6 +7130,19 @@ static int menu_key(app *a, const tui_key *k) {
             a->menu_sel = 0;
         } else if (is_command) {
             char *v = strdup(values[a->menu_sel]);
+            tui_editor_clear(a->ed);
+            a->menu_sel = 0;
+            if (v) {
+                submit(a, v);
+            }
+            free(v);
+        } else if (strncmp(values[a->menu_sel], "/model ", 7) == 0) {
+            /* one Enter: the only model offered, or one chosen with the arrows; else what is typed, which
+             * switches on one clear match and otherwise opens the picker on the matches */
+            const char *typed = tui_editor_text(a->ed);
+            char *v;
+            typed += strspn(typed, " ");
+            v = strdup(n == 1 || a->menu_sel > 0 ? values[a->menu_sel] : typed);
             tui_editor_clear(a->ed);
             a->menu_sel = 0;
             if (v) {
@@ -7609,7 +7912,7 @@ static void kp_show(app *a) {
         (void)snprintf(line + n, sizeof line - n, "  esc  stop");
         notice(a, YELLOW, "%s", line);
         if (!strchr(offers, 'm')) {
-            notice(a, DIM, "  or Alt+P to pick another model: your message goes back in the editor for it");
+            notice(a, DIM, "  or /model to pick another model: your message goes back in the editor for it");
         }
         if (strchr(offers, 's') && cost[0]) {
             notice(a, DIM, "  another key%s", cost);
@@ -8363,23 +8666,7 @@ static void app_command(app *a, char *line) {
     } else if (strcmp(line, "/trash") == 0) {
         open_list(a, 1);
     } else if (strcmp(line, "/model") == 0) {
-        /* An exact provider/model or bare id switches; otherwise the picker
-         * opens with what was typed as its filter (Pi's /model ARG). */
-        int found = -1;
-        if (*arg) {
-            load_models(a);
-            for (int i = 0; i < a->nmodels && found < 0; i++) {
-                const char *m = a->mp_models[i], *slash = strchr(m, '/');
-                if (strcasecmp(m, arg) == 0 || (slash && strcasecmp(slash + 1, arg) == 0)) {
-                    found = i;
-                }
-            }
-        }
-        if (found >= 0) {
-            use_model(a, found, 0);
-        } else {
-            open_models(a, arg);
-        }
+        model_command(a, arg);
     } else if (strcmp(line, "/copy") == 0) {
         copy_last(a);
     } else if (strcmp(line, "/settings") == 0 || strcmp(line, "/config") == 0) {
@@ -8598,6 +8885,14 @@ static void submit_mode(app *a, char *msg, int follow, const tui_attachment *ima
     }
     if (strcmp(msg, "/settings") == 0 || strcmp(msg, "/config") == 0) { /* at once, even while a reply runs */
         stg_open(a, NULL);
+        return;
+    }
+    if (strcmp(msg, "/model") == 0 || strncmp(msg, "/model ", 7) == 0) { /* at once too: it applies from the next request */
+        char *line = strdup(msg);
+        if (line) {
+            app_command(a, line);
+        }
+        free(line);
         return;
     }
     if (run_bang(a, msg)) {
@@ -9392,10 +9687,6 @@ static void on_key(app *a, tui_key *k) {
         summary_open(a);
         return;
     }
-    if (a->mp_open) {
-        picker_key(a, k);
-        return;
-    }
     if (a->picking) {
         if (k->kind == TUI_KEY_UP && a->pick_at > 0) {
             a->pick_at--;
@@ -10016,6 +10307,12 @@ int pic_tui_main(const pic_tui_options *o) {
             if (a.km && tui_keymap_has(a.km, "app.settings.open", &k)) {
                 a.esc_at = 0;
                 stg_open(&a, NULL);
+                free(k.paste);
+                continue;
+            }
+            /* The model picker is the layer under it: every key is its own while it is open. */
+            if (a.mp_open) {
+                picker_key(&a, &k);
                 free(k.paste);
                 continue;
             }

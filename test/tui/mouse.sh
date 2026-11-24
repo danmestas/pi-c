@@ -204,6 +204,30 @@ perl -0777 -e 'local $/; my $t = <STDIN>; my $c = rindex($t, "TUI mode"); my $r 
     < "$T/panel.tx" || fail "panel: the selection behind the panel did not survive it"
 printf 'PASS: the settings panel takes the wheel and clicks; a click outside does nothing and the selection behind survives\n'
 
+# The model picker's box takes the wheel and clicks as the settings panel's does: the wheel moves its
+# selection, a click on a model selects it, and a click outside does nothing and leaves it open.
+drive modelpanel 24 <<'EOF'
+expect pic fake/m
+send /model\r
+expect Select a model
+expect → ✓ fake/m
+send \e[<65;40;10M
+expect →   anthropic/claude-
+send \e[<0;40;5M
+send \e[<0;40;5m
+expect → ✓ fake/m
+send \e[<0;1;21M
+send \e[<0;1;21m
+wait 200
+send \e[B
+expect →   anthropic/claude-
+send \e
+wait 200
+send \x04\x04
+wait 300
+EOF
+printf 'PASS: the model picker takes the wheel and clicks; a click outside does nothing\n'
+
 [ "$FAULTS" = yes ] || exit 0
 # A plain click on a link opens it with the system's opener (PIC_TEST_BROWSER, a script here); a drag over it
 # selects instead; over ssh the click says how the terminal opens it.
