@@ -349,6 +349,18 @@ typedef struct {
     char fw_conv[64];
     long fw_retry_at;
     char *ext_sent[8]; /* steers sent to it from here, whose user message is not shown twice */
+    /* loops, monitors and goals of this conversation, as get_wakes last said (its fire: true fires
+     * what is due in the journal: this interface is one of the processes that keep time) */
+    struct app_wake {
+        char name[16], kind[12], state[12], why[160], prompt[96];
+        long long every, due, fires;
+        double cost;
+        int late, waiting;
+    } wk[8];
+    int wk_n, wk_seen;    /* wk_seen: the list has been read once, so a change is news */
+    long wk_at;           /* when it was read (monotonic ms) */
+    long long wk_skew;    /* the wakes' clock less this monotonic one */
+    char wk_conv[64];     /* the conversation it was read for */
     int next_sent;
     /* /tree: the entry chosen (and a conversation that ends there) while Pi's
      * "Summarize branch?" is asked; custom: the editor's next line is the
@@ -389,7 +401,7 @@ typedef struct {
 #define QUIT_WINDOW_MS 800
 
 enum { OV_NONE, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK, OV_LOGIN, OV_LOGIN_PROVIDER,
-       OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM, OV_REMOTE };
+       OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM, OV_REMOTE, OV_WAKES };
 /* /login's steps after the overlays: a key, the store's passphrase (new, and again), a sign-in. */
 enum { LG_NONE, LG_KEY, LG_PASS, LG_PASS_NEW, LG_PASS_AGAIN, LG_WAIT, LG_OFFER };
 
@@ -399,6 +411,7 @@ static int wake_pipe[2] = {-1, -1};
 
 static long now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000); }
 static void key_footer(app *a);
+static void wk_mark(const app *a, char *out, size_t cap);
 
 static void on_winch(int sig) {
     (void)sig;
@@ -1303,6 +1316,12 @@ static void draw(app *a) {
                 (void)snprintf(watching, sizeof watching, "remote on \xc2\xb7 %d phones watching", a->rc_watch);
             }
             mark = watching;
+        }
+        char wakes[160], both[300];
+        wk_mark(a, wakes, sizeof wakes);
+        if (wakes[0]) { /* the loops, before remote control's mark */
+            (void)snprintf(both, sizeof both, "%s%s%s", wakes, mark ? " \xc2\xb7 " : "", mark ? mark : "");
+            mark = both;
         }
         int room = mark && a->cols >= 60 ? (int)strlen(mark) + 3 : 0;
         tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conv_title[0] ? a->conv_title : a->conversation[0] ? a->conversation : "new conversation",
@@ -6183,10 +6202,14 @@ static void fw_event(app *a, const char *ev) {
         if (req && strcmp(req, a->unfinished) == 0) { /* another pic took the interrupted request up */
             a->unfinished[0] = '\0';
         }
-        free(req);
         a->ext_running = 1;
         a->finishing = 0;
-        notice(a, DIM, "A request from elsewhere is running here: type to steer it, Esc stops it.");
+        if (req && strncmp(req, "inbox:wake:", 11) == 0) { /* a loop's run: Esc stops it and pauses the loop */
+            notice(a, DIM, "Loop L%ld is running here: type to steer it, Esc stops it and pauses the loop.", strtol(req + 11, NULL, 10));
+        } else {
+            notice(a, DIM, "A request from elsewhere is running here: type to steer it, Esc stops it.");
+        }
+        free(req);
     } else if (strcmp(type, "agent_end") == 0 && jget_is(a, ev, "$.status", "interrupted")) {
         /* the pic running it is gone: what it streamed is not in the conversation; it can be resumed */
         char *req = jget(a, ev, "$.request"), *model = jget(a, ev, "$.model");
@@ -6283,6 +6306,358 @@ static int ext_send(app *a, const char *type, const char *msg) {
     return 0;
 }
 
+/* ---- loops, monitors and goals --------------------------------------------------------------
+ * A wake (pic's word; people see loop, monitor and goal) is a journal row that sends this
+ * conversation its prompt when its time comes. This interface reads them every 2 seconds through
+ * get_wakes with fire: true, which also fires what is due in the journal and starts its request
+ * there; the request shows here through the follower, as any from elsewhere does. */
+
+static long long wk_now(const app *a) { return (long long)now_ms() + a->wk_skew; }
+
+static const char *wk_word(const char *kind) {
+    return strcmp(kind, "monitor") == 0 ? "monitor" : strcmp(kind, "goal") == 0 ? "goal" : "loop";
+}
+
+static const char *wk_Word(const char *kind) {
+    return strcmp(kind, "monitor") == 0 ? "Monitor" : strcmp(kind, "goal") == 0 ? "Goal" : "Loop";
+}
+
+static void wk_open(app *a);
+
+/* "3:12" (minutes and seconds) up to an hour, then "2h05m", then "3d", until MS from now. */
+static void wk_until(long long ms, char *out, size_t cap) {
+    long long sec = ms > 0 ? (ms + 999) / 1000 : 0;
+    if (sec < 3600) {
+        (void)snprintf(out, cap, "%lld:%02lld", sec / 60, sec % 60);
+    } else if (sec < 86400) {
+        (void)snprintf(out, cap, "%lldh%02lldm", sec / 3600, sec % 3600 / 60);
+    } else {
+        (void)snprintf(out, cap, "%lldd", sec / 86400);
+    }
+}
+
+static void wk_every(long long ms, char *out, size_t cap) {
+    if (ms > 0 && ms % 86400000LL == 0) {
+        (void)snprintf(out, cap, "%lldd", ms / 86400000LL);
+    } else if (ms > 0 && ms % 3600000LL == 0) {
+        (void)snprintf(out, cap, "%lldh", ms / 3600000LL);
+    } else {
+        (void)snprintf(out, cap, "%lldm", ms / 60000LL);
+    }
+}
+
+/* Whether WORD is an interval as /loop takes one: digits with s, m, h or d after each run ("90s",
+ * "5m", "1h30m"). A word that is not stays part of the prompt. */
+static int wk_is_every(const char *word, size_t n) {
+    size_t i = 0;
+    if (!n) {
+        return 0;
+    }
+    while (i < n) {
+        size_t d = i;
+        while (i < n && word[i] >= '0' && word[i] <= '9') {
+            i++;
+        }
+        if (i == d || i == n || !strchr("smhd", word[i])) {
+            return 0;
+        }
+        i++;
+    }
+    return 1;
+}
+
+/* This conversation's wakes from DATA (get_wakes' answer, or an action's). With TELL, what changed
+ * since the last read is said once: a run stopped with Esc paused its loop; one needs a person. */
+static void wk_load(app *a, const char *data, int tell) {
+    struct app_wake old[8];
+    int nold = a->wk_n;
+    long long now = jnum(a, data, "$.nowMs");
+    memcpy(old, a->wk, sizeof old);
+    if (now) {
+        a->wk_skew = now - (long long)now_ms();
+    }
+    a->wk_n = 0;
+    for (int i = 0; i < 8; i++) {
+        char path[48], *v;
+        struct app_wake *w = &a->wk[a->wk_n];
+        (void)snprintf(path, sizeof path, "$.wakes[%d].name", i);
+        if (!(v = jget(a, data, path))) {
+            break;
+        }
+        memset(w, 0, sizeof *w);
+        (void)snprintf(w->name, sizeof w->name, "%s", v);
+        free(v);
+#define WK_TEXT(field, member)                                                                                         \
+    (void)snprintf(path, sizeof path, "$.wakes[%d]." field, i);                                                        \
+    if ((v = jget(a, data, path))) {                                                                                   \
+        (void)snprintf(w->member, sizeof w->member, "%s", v);                                                         \
+        free(v);                                                                                                       \
+    }
+        WK_TEXT("kind", kind)
+        WK_TEXT("state", state)
+        WK_TEXT("why", why)
+        WK_TEXT("prompt", prompt)
+#undef WK_TEXT
+        (void)snprintf(path, sizeof path, "$.wakes[%d].everyMs", i);
+        w->every = jnum(a, data, path);
+        (void)snprintf(path, sizeof path, "$.wakes[%d].dueMs", i);
+        w->due = jnum(a, data, path);
+        (void)snprintf(path, sizeof path, "$.wakes[%d].fires", i);
+        w->fires = jnum(a, data, path);
+        (void)snprintf(path, sizeof path, "$.wakes[%d].late", i);
+        w->late = jnum(a, data, path) != 0;
+        (void)snprintf(path, sizeof path, "$.wakes[%d].waiting", i);
+        w->waiting = jnum(a, data, path) != 0;
+        (void)snprintf(path, sizeof path, "$.wakes[%d].cost", i);
+        if ((v = jget(a, data, path))) {
+            w->cost = strtod(v, NULL);
+            free(v);
+        }
+        a->wk_n++;
+    }
+    for (int i = 0; tell && a->wk_seen && i < a->wk_n; i++) {
+        const struct app_wake *w = &a->wk[i];
+        const char *was = "";
+        for (int j = 0; j < nold; j++) {
+            if (strcmp(old[j].name, w->name) == 0) {
+                was = old[j].state;
+            }
+        }
+        if (strcmp(was, "active") == 0 && strcmp(w->state, "paused") == 0 && strstr(w->why, "during its run")) {
+            notice(a, YELLOW, "\xe2\x96\xa0 Stopped. %s %s is paused.  /loop resume %s \xc2\xb7 /loop stop %s", wk_Word(w->kind), w->name,
+                   w->name, w->name);
+        } else if (strcmp(w->state, "needs") == 0 && strcmp(was, "needs") != 0) {
+            notice(a, YELLOW, "\xe2\x96\xa0 %s %s needs you: %s.  /loop resume %s \xc2\xb7 /loop stop %s", wk_Word(w->kind), w->name,
+                   w->why, w->name, w->name);
+        }
+    }
+    a->wk_seen = 1;
+}
+
+/* get_wakes for this conversation; FIRE fires what is due in the journal first. */
+static void wk_refresh(app *a, int fire, int tell) {
+    char *m = cl_member("session", a->conversation), members[200], *data;
+    (void)snprintf(members, sizeof members, "%s%s", m ? m : "\"session\":\"\"", fire ? ",\"fire\":true" : "");
+    free(m);
+    a->wk_at = now_ms();
+    if (strcmp(a->wk_conv, a->conversation) != 0) { /* another conversation: its list is not news */
+        (void)snprintf(a->wk_conv, sizeof a->wk_conv, "%s", a->conversation);
+        a->wk_n = 0;
+        a->wk_seen = 0;
+    }
+    if ((data = cl_ask("get_wakes", members, NULL, 0))) {
+        wk_load(a, data, tell);
+        free(data);
+    }
+}
+
+static void wk_tick(app *a) {
+    /* every 2 s while this conversation has loops (the footer counts down); else every 15 s, which is
+     * how soon another conversation's due loop fires here when nothing else is open */
+    if (now_ms() - a->wk_at >= (a->wk_n ? 2000 : 15000) || strcmp(a->wk_conv, a->conversation) != 0) {
+        wk_refresh(a, 1, 1);
+        if (a->ov == OV_WAKES) {
+            int sel = a->ov_sel;
+            wk_open(a);
+            a->ov_sel = sel < (int)a->ov_m ? sel : 0;
+        }
+    }
+}
+
+/* The footer's words for the wakes: the next active one and when, how many, what they spent. */
+static void wk_mark(const app *a, char *out, size_t cap) {
+    const struct app_wake *next = NULL;
+    double cost = 0;
+    int active = 0;
+    char when[32];
+    out[0] = '\0';
+    for (int i = 0; i < a->wk_n; i++) {
+        cost += a->wk[i].cost;
+        if (strcmp(a->wk[i].state, "active") == 0) {
+            active++;
+            if (!next || a->wk[i].due < next->due) {
+                next = &a->wk[i];
+            }
+        }
+    }
+    if (!a->wk_n) {
+        return;
+    }
+    if (!next && a->wk_n == 1) {
+        (void)snprintf(out, cap, "%s %s %s", wk_word(a->wk[0].kind), a->wk[0].name, a->wk[0].state);
+    } else if (!next) {
+        (void)snprintf(out, cap, "%d loops paused", a->wk_n);
+    } else {
+        if (next->late) {
+            (void)snprintf(when, sizeof when, "not firing: open pic or turn on remote control");
+        } else if (next->waiting || next->due <= wk_now(a)) {
+            (void)snprintf(when, sizeof when, "running");
+        } else {
+            char t[16];
+            wk_until(next->due - wk_now(a), t, sizeof t);
+            (void)snprintf(when, sizeof when, "in %s", t);
+        }
+        if (active == 1) {
+            (void)snprintf(out, cap, "%s %s %s", wk_word(next->kind), next->name, when);
+        } else {
+            (void)snprintf(out, cap, "%d loops \xc2\xb7 %s %s", active, next->name, when);
+        }
+    }
+    if (cost >= 0.005) {
+        size_t n = strlen(out);
+        (void)snprintf(out + n, cap - n, " \xc2\xb7 $%.2f", cost);
+    }
+}
+
+/* The list: /loop, /stop. p pauses, r resumes, s stops the chosen one; a pauses them all. */
+static void wk_open(app *a) {
+    double cost = 0;
+    char title[160];
+    for (int i = 0; i < a->wk_n; i++) {
+        cost += a->wk[i].cost;
+    }
+    (void)snprintf(title, sizeof title, "Running on their own");
+    if (cost >= 0.005) {
+        (void)snprintf(title, sizeof title, "Running on their own   $%.2f spent", cost);
+    }
+    ov_open(a, OV_WAKES, title, "p pause \xc2\xb7 r resume \xc2\xb7 s stop \xc2\xb7 a pause all \xc2\xb7 esc close");
+    for (int i = 0; i < a->wk_n; i++) {
+        const struct app_wake *w = &a->wk[i];
+        char row[320], every[16], when[64];
+        wk_every(w->every, every, sizeof every);
+        if (strcmp(w->state, "active") != 0) {
+            (void)snprintf(when, sizeof when, "%s%s%s", w->state, w->why[0] ? ": " : "", w->why);
+        } else if (w->late) {
+            (void)snprintf(when, sizeof when, "not firing");
+        } else if (w->waiting || w->due <= wk_now(a)) {
+            (void)snprintf(when, sizeof when, "running");
+        } else {
+            char t[16];
+            wk_until(w->due - wk_now(a), t, sizeof t);
+            (void)snprintf(when, sizeof when, "next %s", t);
+        }
+        (void)snprintf(row, sizeof row, "%-4s %-7s every %-4s %-22s %3lld runs  $%.2f  %s", w->name, wk_word(w->kind), every, when,
+                       w->fires, w->cost, w->prompt);
+        ov_add(a, row, w->name, 0);
+    }
+    ov_refilter(a);
+}
+
+/* p, r, s on the list's chosen row; a for all of them. */
+static void wk_key(app *a, char c) {
+    const char *type = c == 'p' ? "pause_wake" : c == 'r' ? "resume_wake" : c == 's' ? "stop_wake" : c == 'a' ? "pause_wakes" : NULL;
+    char err[PIC_ERR_CAP] = "", *data, *m;
+    int sel = a->ov_sel;
+    if (!type || (c != 'a' && !a->ov_m)) {
+        return;
+    }
+    m = c == 'a' ? cl_member("session", a->conversation) : cl_member("id", a->ov_id[a->ov_order[a->ov_sel]]);
+    data = cl_ask(type, m ? m : "", err, sizeof err);
+    free(m);
+    if (!data) {
+        notice(a, RED, "%s", err);
+        return;
+    }
+    wk_load(a, data, 0);
+    free(data);
+    if (!a->wk_n) {
+        ov_free(a);
+        notice(a, DIM, "no loops in this conversation now");
+        return;
+    }
+    wk_open(a);
+    a->ov_sel = sel < (int)a->ov_m ? sel : 0;
+}
+
+/* /loop [EVERY] PROMPT, /loop pause|resume|stop ID, and /loop alone (the list). */
+static void wk_command(app *a, const char *arg) {
+    const char *sp = strchr(arg, ' ');
+    size_t first = sp ? (size_t)(sp - arg) : strlen(arg);
+    char err[PIC_ERR_CAP] = "", *data;
+    if (!*arg) {
+        wk_refresh(a, 0, 0);
+        if (!a->wk_n) {
+            notice(a, DIM, "no loops in this conversation: /loop 5m PROMPT starts one");
+        } else {
+            wk_open(a);
+        }
+        return;
+    }
+    if (sp && !strchr(sp + 1, ' ') && sp[1] &&
+        ((first == 5 && strncmp(arg, "pause", 5) == 0) || (first == 6 && strncmp(arg, "resume", 6) == 0) ||
+         (first == 4 && strncmp(arg, "stop", 4) == 0))) {
+        const char *type = arg[0] == 'p' ? "pause_wake" : arg[0] == 'r' ? "resume_wake" : "stop_wake";
+        char *m = cl_member("id", sp + 1);
+        data = cl_ask(type, m ? m : "", err, sizeof err);
+        free(m);
+        if (!data) {
+            notice(a, RED, "%s: %s", sp + 1, err);
+            return;
+        }
+        wk_load(a, data, 0);
+        free(data);
+        notice(a, DIM, "%s %s", sp + 1, arg[0] == 'p' ? "is paused" : arg[0] == 'r' ? "runs again" : "has ended");
+        return;
+    }
+    {
+        int every = sp && sp[1] && wk_is_every(arg, first);
+        char ev[24] = "", *m1, *m2, *m3 = NULL, members[16384];
+        if (every) {
+            (void)snprintf(ev, sizeof ev, "%.*s", (int)first, arg);
+        }
+        m1 = cl_member("prompt", every ? sp + 1 : arg);
+        m2 = cl_member("every", every ? ev : NULL);
+        if (a->conversation[0]) {
+            m3 = cl_member("session", a->conversation);
+        }
+        (void)snprintf(members, sizeof members, "%s,%s%s%s", m1 ? m1 : "", m2 ? m2 : "", m3 ? "," : "", m3 ? m3 : "");
+        free(m1);
+        free(m2);
+        free(m3);
+        if (!(data = cl_ask("create_wake", members, err, sizeof err))) {
+            notice(a, RED, "%s", err);
+            return;
+        }
+    }
+    {
+        char *sid = jget(a, data, "$.session"), *name = jget(a, data, "$.wake.name"), every[16], tokens[48] = "";
+        wk_every(jnum(a, data, "$.wake.everyMs"), every, sizeof every);
+        if (sid && !a->conversation[0]) { /* a loop in a new conversation: this is it now */
+            (void)snprintf(a->conversation, sizeof a->conversation, "%s", sid);
+        }
+        if (a->context > 0) {
+            (void)snprintf(tokens, sizeof tokens, " \xc2\xb7 about %lldk tokens a run", (a->context + 999) / 1000);
+        }
+        notice(a, DIM, "\xe2\x97\x8f loop %s every %s \xc2\xb7 first run now%s \xc2\xb7 ends in 7 days", name ? name : "?", every, tokens);
+        notice(a, DIM, "  fires while pic is open here or pic remote runs \xc2\xb7 Esc during its run pauses it \xc2\xb7 /loop lists it");
+        wk_load(a, data, 0);
+        a->wk_at = 0; /* the first run: at the next tick */
+        free(sid);
+        free(name);
+        free(data);
+    }
+}
+
+/* /stop: every loop, monitor and goal of this conversation paused, and the list. */
+static void wk_stop_all(app *a) {
+    char err[PIC_ERR_CAP] = "", *m = cl_member("session", a->conversation), *data = cl_ask("pause_wakes", m ? m : "", err, sizeof err);
+    long long n;
+    free(m);
+    if (!data) {
+        notice(a, RED, "%s", err);
+        return;
+    }
+    n = jnum(a, data, "$.paused");
+    wk_load(a, data, 0);
+    free(data);
+    if (!a->wk_n) {
+        notice(a, DIM, "nothing runs on its own here: no loops, monitors or goals");
+        return;
+    }
+    notice(a, DIM, "\xe2\x96\xa0 Paused %lld. r on a row resumes it.", n);
+    wk_open(a);
+}
+
 /* A key while pairing: y or n once the code is up; Esc cancels. 1 when it was taken. */
 static void rc_pair_key(app *a, char c) {
     if (a->rc_stage == RC_CODE && (c == 'y' || c == 'Y' || c == 'n' || c == 'N')) {
@@ -6336,6 +6711,10 @@ static void ov_enter(app *a) {
     }
     if (a->ov == OV_FORK) {
         fork_go(a);
+        return;
+    }
+    if (a->ov == OV_WAKES) {
+        ov_free(a);
         return;
     }
     if (a->ov == OV_REWIND) {
@@ -6668,6 +7047,8 @@ static void overlay_key(app *a, const tui_key *k) {
             } else {
                 rc_page_key(a, k->text[0]);
             }
+        } else if (a->ov == OV_WAKES) {
+            wk_key(a, k->text[0]);
         } else if (a->ov == OV_SHARE) { /* y / N */
             if (k->text[0] == 'y' || k->text[0] == 'Y') {
                 share_run(a);
@@ -6758,6 +7139,8 @@ static const struct {
     {"export", "[FILE.html | DIR]", "write this conversation as a web page (or Pi session files into DIR)"},
     {"import", "FILE", "import a Pi session file as a conversation"},
     {"share", "", "share this conversation as a secret gist"},
+    {"loop", "[EVERY] PROMPT", "send PROMPT now and every 5m, 1h, ... (10m when not given); alone: the list"},
+    {"stop", "", "pause every loop of this conversation, and list them"},
     {"remote-control", "[pair|devices|qr|off|ssh]", "open this conversation on your phone: its link, copied, or pairing (also /rc)"},
     {"reload", "", "reload project instructions, skills, prompt templates, the model catalog, keybindings and themes"},
     {"trust", "[yes|no]", "save the workspace trust decision"},
@@ -9025,6 +9408,10 @@ static void app_command(app *a, char *line) {
         logout(a, arg);
     } else if (strcmp(line, "/auth") == 0 || strcmp(line, "/key") == 0) {
         au_open(a, NULL);
+    } else if (strcmp(line, "/loop") == 0) {
+        wk_command(a, arg);
+    } else if (strcmp(line, "/stop") == 0) {
+        wk_stop_all(a);
     } else if (!a->conversation[0]) {
         if (strcmp(line, "/compact") == 0) {
             compact_start(a, arg); /* Pi's "Nothing to compact (session too small)" */
@@ -10459,6 +10846,9 @@ int pic_tui_main(const pic_tui_options *o) {
         if ((a.fw_on || a.rcp_want || a.rc_on || a.ov == OV_REMOTE || (!a.working && a.conversation[0])) && (timeout < 0 || timeout > 500)) {
             timeout = 500; /* the follower's start and end, pic remote's, /rc's state */
         }
+        if (a.wk_n && (timeout < 0 || timeout > 1000)) {
+            timeout = 1000; /* the footer's countdown */
+        }
         if ((a.refreshing || a.keychk_on) && timeout < 0) {
             timeout = 250; /* notice the refresh ending */
         }
@@ -10584,6 +10974,7 @@ int pic_tui_main(const pic_tui_options *o) {
         }
         rcp_tick(&a);
         fw_tick(&a);
+        wk_tick(&a);
         kp_tick(&a);
         stg_tick(&a);
         au_tick(&a);

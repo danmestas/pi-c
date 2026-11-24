@@ -1837,6 +1837,7 @@ static int component_call(const pic_rpc_command *c, pic_store *s, const char *li
     call->session = R.sid;
     call->model = R.model;
     call->workspace = R.h->workspace;
+    call->db = R.h->db;
     call->line = line;
     if (s) {
         s->err[0] = '\0';
@@ -2161,6 +2162,7 @@ char *pic_rpc_answer(const pic_rpc_host *h, const char *session, const char *mod
     call.session = session ? session : "";
     call.model = model ? model : "";
     call.workspace = h ? h->workspace : "";
+    call.db = h ? h->db : NULL;
     call.line = line;
     if (!cmd) {
         (void)snprintf(call.err, sizeof call.err, "Unknown command: %s", type ? type : "(none)");

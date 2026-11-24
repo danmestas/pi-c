@@ -8,4 +8,5 @@ to a process that is still the one recorded (its pid is alive and its start time
 reused pid is never signaled). The records live in `~/.pic/pic.sqlite`, so they span workspaces. At
 startup pic prints one line to stderr, at most once an hour, if processes of earlier runs are still
 running. It is not a watcher: it lists what pic recorded. Processes a hook script starts on its own
-are not tracked.
+are not tracked. After the processes, `pic ps` lists the workspace's [loops](loops.md) that have not
+ended.
