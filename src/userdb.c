@@ -388,6 +388,11 @@ int pic_model_remember(const char *model) {
     return pic_setting_set("defaultModel", model) == 0 && pic_setting_set("lastModel", model) == 0 ? 0 : -1;
 }
 
+/* This process's own setting writes: PRAGMA data_version does not count them. */
+static long long setting_writes;
+
+long long pic_setting_writes(void) { return setting_writes; }
+
 int pic_setting_set(const char *key, const char *value) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;
@@ -405,6 +410,7 @@ int pic_setting_set(const char *key, const char *value) {
         rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
     }
     sqlite3_finalize(q);
+    setting_writes++;
     return rc;
 }
 
@@ -413,18 +419,23 @@ int pic_setting_set_json(const char *key, const char *path, const char *json) {
     sqlite3_stmt *q = NULL;
     int rc = -1;
     if (db && sqlite3_prepare_v2(db,
-                                 "INSERT INTO picu_setting(key, value, updated_ms) VALUES(?1, json_set('{}', ?2, json(?3)), ?4)"
-                                 " ON CONFLICT(key) DO UPDATE SET value = json_set(CASE WHEN json_valid(value)"
-                                 " AND json_type(value) = 'object' THEN value ELSE '{}' END, ?2, json(?3)),"
-                                 " updated_ms = excluded.updated_ms",
+                                 json ? "INSERT INTO picu_setting(key, value, updated_ms) VALUES(?1, json_set('{}', ?2, json(?3)), ?4)"
+                                        " ON CONFLICT(key) DO UPDATE SET value = json_set(CASE WHEN json_valid(value)"
+                                        " AND json_type(value) = 'object' THEN value ELSE '{}' END, ?2, json(?3)),"
+                                        " updated_ms = excluded.updated_ms"
+                                      : "UPDATE picu_setting SET value = json_remove(value, ?2), updated_ms = ?4"
+                                        " WHERE key = ?1 AND json_valid(value) AND json_type(value) = 'object'",
                                  -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
         sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
-        sqlite3_bind_text(q, 3, json, -1, SQLITE_STATIC);
+        if (json) {
+            sqlite3_bind_text(q, 3, json, -1, SQLITE_STATIC);
+        }
         sqlite3_bind_int64(q, 4, udb_now_ms());
         rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
     }
     sqlite3_finalize(q);
+    setting_writes++;
     return rc;
 }
 

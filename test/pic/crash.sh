@@ -223,6 +223,27 @@ pic dump | grep -q '^effect 1 2\.0 write done' || fail "parallel: first call"
 pic dump | grep -q '^effect 2 2\.1 bash done' || fail "parallel: second call"
 verify parallel 1 done
 
+# A setting is one statement in a write-ahead-logged database with full sync:
+# pic killed at any point of a run of writes leaves the old value or the new
+# one, always one the settings list allows, and the database whole.
+k=0
+while [ "$k" -lt 30 ]; do
+    k=$((k + 1))
+    "$PIC" settings compaction.reserveTokens "$((1000 + k))" 2> /dev/null &
+    victim=$!
+    [ $((k % 3)) = 0 ] || sleep "0.0$((k % 10))"
+    kill -9 "$victim" 2> /dev/null || :
+    wait "$victim" 2> /dev/null || :
+    v=$("$PIC" settings compaction.reserveTokens 2> /dev/null || :)
+    case $v in "" | 10[0-9][0-9]) ;; *) fail "settings crash: compaction.reserveTokens is $v after a kill" ;; esac
+    [ "$("$PIC" settings compaction)" = "" ] || "$PIC" settings compaction | grep -qE '^\{"reserveTokens":10[0-9][0-9]\}$' ||
+        fail "settings crash: compaction is $("$PIC" settings compaction)"
+done
+[ "$(sqlite3 "$HOME/.pic/pic.sqlite" 'PRAGMA integrity_check')" = ok ] || fail "settings crash: pic.sqlite is damaged"
+"$PIC" settings compaction.reserveTokens 4242 && [ "$("$PIC" settings compaction.reserveTokens)" = 4242 ] ||
+    fail "settings crash: cannot write after the kills"
+printf 'PASS: pic killed during setting writes leaves an allowed value and a whole database\n'
+
 [ "$FAULTS" = yes ] || exit 0
 
 # point:n  expected-ledger-lines  expected-exec-state  failed-generations
@@ -484,3 +505,4 @@ if [ -n "${SERVER:-}" ]; then
     wait "$aspid" 2>/dev/null || true
     printf 'PASS: a pic ask leaves another conversation'"'"'s unfinished request alone\n'
 fi
+
