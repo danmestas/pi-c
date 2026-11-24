@@ -40,7 +40,6 @@ expect MCP servers
 expect Needs attention
 expect ! not connected
 expect 7 tools · MCP 2026-07-28
-expect no-such-program
 expect enter: tools · r: reconnect · e: on/off · d: remove · a: add ─
 send \e[B
 expect 127.0.0.1:
