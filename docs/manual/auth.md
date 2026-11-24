@@ -31,6 +31,7 @@ the list. When the model's provider has no key at all, it gets a row to add one.
 | Enter | what the row needs: use a healthy key, replace a refused one (its login, under its name), sign in again, or add one where there is none |
 | a | add a key or sign in: the providers, as `/login` shows them |
 | d | remove the selected stored key or sign-in; y confirms, any other key keeps it |
+| b | the models for the selected key: type a pattern (`fake/claude-opus-*`), Enter saves it as a rule, or removes it when the key has it ([rules](named-keys.md#a-key-for-a-family-of-models)) |
 | c | run every key's free check now; the rows change as providers answer |
 | m | the model picker |
 | Esc, Ctrl+C | close |

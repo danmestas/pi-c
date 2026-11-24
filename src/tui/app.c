@@ -216,6 +216,7 @@ typedef struct {
     char **mp_models, **mp_names, **mp_search;
     char **mp_price;  /* "$3/$15", or "" */
     char **mp_status; /* the key's mark and where the list came from ("key refused", "from proxy"), or "" */
+    char **mp_key;    /* the key the model uses ("second", "work by rule"), "" with no key */
     int *mp_avail;    /* its provider has a key */
     int *mp_warn;     /* that key failed: refused, out of credit or rate-limited */
     long *mp_window;
@@ -289,6 +290,9 @@ typedef struct {
         tui_settings l;
         long at;
         char head[400], confirm[200];
+        char bind[200], text[PIC_CRED_RULE_CAP]; /* b: the row whose models are being typed, and the pattern */
+        pic_cred_rule *rules;                     /* keyFor:PATTERN, read with the rows */
+        int nrules;
     } au;
     /* an overlay: /scoped-models, /thinking, /tree, /trust, /share, the theme picker */
     int ov;
@@ -3505,17 +3509,19 @@ static void app_models_free(app *a) {
         free(a->mp_search[i]);
         free(a->mp_price[i]);
         free(a->mp_status[i]);
+        free(a->mp_key[i]);
     }
     free(a->mp_models);
     free(a->mp_names);
     free(a->mp_search);
     free(a->mp_price);
     free(a->mp_status);
+    free(a->mp_key);
     free(a->mp_avail);
     free(a->mp_warn);
     free(a->mp_window);
     free(a->mp_order);
-    a->mp_models = a->mp_names = a->mp_search = a->mp_price = a->mp_status = NULL;
+    a->mp_models = a->mp_names = a->mp_search = a->mp_price = a->mp_status = a->mp_key = NULL;
     a->mp_avail = a->mp_warn = NULL;
     a->mp_window = NULL;
     a->mp_order = NULL;
@@ -3571,6 +3577,9 @@ static int models_grow(app *a, size_t cap) {
     if ((m5 = realloc(a->mp_status, cap * sizeof *m5))) {
         a->mp_status = m5;
     }
+    if ((m5 = realloc(a->mp_key, cap * sizeof *m5))) {
+        a->mp_key = m5;
+    }
     if ((av = realloc(a->mp_avail, cap * sizeof *av))) {
         a->mp_avail = av;
     }
@@ -3619,6 +3628,7 @@ static void load_models_in(app *a, int ranked, int all) {
         if (m && name && provider && id) {
             char search[1024], price[40] = "", status[160] = "", in[16], outp[16];
             char *key = jget(a, line, "$.key"), *avail = jget(a, line, "$.available"), *ep = jget(a, line, "$.endpoint");
+            char *cred = jget(a, line, "$.credential"), *rule = jget(a, line, "$.rule"), keyed[80] = "";
             char *cin = jget(a, line, "$.cost.input"), *cout = jget(a, line, "$.cost.output");
             double ci = cin ? strtod(cin, NULL) : 0, co = cout ? strtod(cout, NULL) : 0;
             const char *mark = key_mark(key);
@@ -3636,6 +3646,12 @@ static void load_models_in(app *a, int ranked, int all) {
             a->mp_search[a->nmodels] = strdup(search);
             a->mp_price[a->nmodels] = strdup(price);
             a->mp_status[a->nmodels] = strdup(status);
+            if (cred && strchr(cred, ':')) { /* the key column: its label, and whether a rule chose it */
+                (void)snprintf(keyed, sizeof keyed, "%s%s", strchr(cred, ':') + 1, rule ? " by rule" : "");
+            }
+            a->mp_key[a->nmodels] = strdup(keyed);
+            free(cred);
+            free(rule);
             a->mp_avail[a->nmodels] = !avail || strcmp(avail, "1") == 0 || strcmp(avail, "true") == 0;
             a->mp_warn[a->nmodels] = key && (strcmp(key, "refused") == 0 || strcmp(key, "no credit") == 0 ||
                                              strcmp(key, "limited") == 0);
@@ -3665,6 +3681,7 @@ static void load_models_in(app *a, int ranked, int all) {
             t = a->mp_search[j], a->mp_search[j] = a->mp_search[j - 1], a->mp_search[j - 1] = t;
             t = a->mp_price[j], a->mp_price[j] = a->mp_price[j - 1], a->mp_price[j - 1] = t;
             t = a->mp_status[j], a->mp_status[j] = a->mp_status[j - 1], a->mp_status[j - 1] = t;
+            t = a->mp_key[j], a->mp_key[j] = a->mp_key[j - 1], a->mp_key[j - 1] = t;
             av = a->mp_avail[j], a->mp_avail[j] = a->mp_avail[j - 1], a->mp_avail[j - 1] = av;
             av = a->mp_warn[j], a->mp_warn[j] = a->mp_warn[j - 1], a->mp_warn[j - 1] = av;
             w = a->mp_window[j], a->mp_window[j] = a->mp_window[j - 1], a->mp_window[j - 1] = w;
@@ -3851,10 +3868,11 @@ static void picker_extra(app *a, const char *id, const char *label) {
     a->mp_search[at] = strdup(label);
     a->mp_price[at] = strdup("");
     a->mp_status[at] = strdup("");
+    a->mp_key[at] = strdup("");
     a->mp_avail[at] = 1;
     a->mp_warn[at] = 0;
     a->mp_window[at] = 0;
-    if (a->mp_models[at] && a->mp_names[at] && a->mp_search[at] && a->mp_price[at] && a->mp_status[at]) {
+    if (a->mp_models[at] && a->mp_names[at] && a->mp_search[at] && a->mp_price[at] && a->mp_status[at] && a->mp_key[at]) {
         a->nmodels++;
     } else {
         free(a->mp_models[at]);
@@ -3862,6 +3880,7 @@ static void picker_extra(app *a, const char *id, const char *label) {
         free(a->mp_search[at]);
         free(a->mp_price[at]);
         free(a->mp_status[at]);
+        free(a->mp_key[at]);
     }
 }
 
@@ -3967,7 +3986,7 @@ static void picker_list(app *a, tui_mrow *rows, tui_mlist *m, char *enter, size_
         r->window = a->mp_window[i];
         r->avail = a->mp_avail[i];
         r->warn = a->mp_warn[i];
-        r->key = NULL; /* which key the model uses: #73 fills this column */
+        r->key = a->mp_key && a->mp_key[i][0] ? a->mp_key[i] : NULL; /* which key the model uses (#73) */
         r->group = k < a->mp_lead && a->mp_filter[strspn(a->mp_filter, " ")] == '\0' ? "In use and recent" : NULL;
         if (strcmp(r->model, "\x01" "add") == 0) {
             r->about = "An OpenAI-compatible server you run or reach, such as a local proxy.";
@@ -7386,6 +7405,7 @@ static void key_footer(app *a) {
     }
     a->key_seg_at = now_ms();
     a->key_seg[0] = a->key_alert[0] = '\0';
+    pic_cred_model(a->model); /* the model's key follows its rule */
     if (key_model_provider(a->model, provider, sizeof provider, &m) != 0) {
         return;
     }
@@ -7566,22 +7586,42 @@ static int au_entry(void *ctx, const pic_cred_entry *e) {
     (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 %s%s", how, bad ? "! " : "", state);
     row->value = strdup(buf);
     row->valid = !bad;
-    if (e->active) {
+    if (r->a->au.nrules > 0) { /* the families a rule gives this key */
+        size_t pn = strlen(e->provider), used = 0;
+        char fams[400] = "";
+        for (int i = 0; i < r->a->au.nrules; i++) {
+            const pic_cred_rule *k = &r->a->au.rules[i];
+            if (strncmp(k->pattern, e->provider, pn) == 0 && k->pattern[pn] == '/' && strcmp(k->label, e->label) == 0 &&
+                used < sizeof fams) {
+                used += (size_t)snprintf(fams + used, sizeof fams - used, "%s%s", used ? ", " : "", k->pattern);
+            }
+        }
+        if (fams[0]) {
+            (void)snprintf(buf, sizeof buf, "%s%sFor %s by rule%s", h.reason[0] && bad ? h.reason : "",
+                           h.reason[0] && bad ? " " : "", fams, e->active ? ", and the rest of its provider's models." : ".");
+            row->description = strdup(buf);
+        }
+    }
+    if (row->description) {
+        /* said: its rules */
+    } else if (e->active) {
         (void)snprintf(buf, sizeof buf, "%s%sFor %s's models.", h.reason[0] && bad ? h.reason : "", h.reason[0] && bad ? " " : "",
                        e->provider);
     } else {
         (void)snprintf(buf, sizeof buf, "%s%sNot used: %s's requests use \"%s\".", h.reason[0] && bad ? h.reason : "",
                        h.reason[0] && bad ? " " : "", e->provider, active_label[0] ? active_label : "another");
     }
-    row->description = strdup(buf);
+    if (!row->description) {
+        row->description = strdup(buf);
+    }
     if (bad) {
         (void)snprintf(buf, sizeof buf, "%s%s",
                        strcmp(e->kind, "oauth") == 0 ? "enter: sign in again" : stored ? "enter: replace this key"
                                                                                      : "enter: store a key instead",
                        stored ? " \xc2\xb7 d: remove" : "");
     } else {
-        (void)snprintf(buf, sizeof buf, "%s%s \xc2\xb7 c: check", e->active ? "in use" : "enter: use this key",
-                       stored ? " \xc2\xb7 d: remove" : "");
+        (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 b: models for this key%s \xc2\xb7 c: check",
+                       e->active ? "in use" : "enter: use this key", stored ? " \xc2\xb7 d: remove" : "");
     }
     row->applies = strdup(buf);
     return 0;
@@ -7606,6 +7646,9 @@ static void au_build(app *a) {
     pic_cred_used u;
     int state = pic_cred_state();
     tui_settings_free(&a->au.l);
+    free(a->au.rules);
+    a->au.nrules = pic_cred_rules(&a->au.rules);
+    pic_cred_model(a->model); /* the model's key follows its rule */
     if (key_model_provider(a->model, mprov, sizeof mprov, &m) == 0) {
         r.mprov = mprov;
         before = a->au.l.n;
@@ -7640,8 +7683,11 @@ static void au_build(app *a) {
 
 static void au_close(app *a) {
     a->au.on = 0;
-    a->au.confirm[0] = '\0';
+    a->au.confirm[0] = a->au.bind[0] = '\0';
     tui_settings_free(&a->au.l);
+    free(a->au.rules);
+    a->au.rules = NULL;
+    a->au.nrules = 0;
 }
 
 /* /auth (and /key, and /logout with no provider): NOTE, when given, under the description. /login
@@ -7653,8 +7699,8 @@ static void au_open(app *a, const char *note) {
     memset(&a->au.p, 0, sizeof a->au.p);
     a->au.p.title = "Auth";
     a->au.p.head = a->au.head;
-    a->au.p.hint = "\xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 enter: fix \xc2\xb7 a: add \xc2\xb7 d: remove \xc2\xb7 c: check \xc2\xb7 m: models "
-                   "\xc2\xb7 esc: close";
+    a->au.p.hint = "\xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 enter: fix \xc2\xb7 a: add \xc2\xb7 b: models for a key \xc2\xb7 d: remove "
+                   "\xc2\xb7 c: check \xc2\xb7 m: models \xc2\xb7 esc: close";
     a->au.confirm[0] = '\0';
     a->au.on = 1;
     au_build(a);
@@ -7755,6 +7801,62 @@ static void au_remove(app *a, int confirmed) {
     au_build(a);
 }
 
+/* b's line: the pattern typed so far. */
+static void au_bind_note(app *a) {
+    const char *label = strchr(a->au.bind, ' ');
+    char note[sizeof a->au.p.note];
+    (void)snprintf(note, sizeof note, "Models for \"%s\": %s_   enter: save (a rule it has: remove) \xc2\xb7 esc: cancel",
+                   label ? label + 1 : "", a->au.text);
+    (void)snprintf(a->au.p.note, sizeof a->au.p.note, "%s", note);
+    a->au.p.note_err = 0;
+}
+
+/* Enter on b's line: the rule saved, or removed when the key has that rule already. */
+static void au_bind_save(app *a) {
+    char provider[PIC_CRED_PROVIDER_CAP], label[PIC_CRED_LABEL_CAP], err[300];
+    const char *sp = strchr(a->au.bind, ' ');
+    int has = 0, rc;
+    pic_model m;
+    (void)snprintf(provider, sizeof provider, "%.*s", sp ? (int)(sp - a->au.bind) : 0, a->au.bind);
+    (void)snprintf(label, sizeof label, "%s", sp ? sp + 1 : "");
+    a->au.bind[0] = '\0';
+    for (int i = 0; i < a->au.nrules; i++) {
+        has |= strcmp(a->au.rules[i].pattern, a->au.text) == 0 && strcmp(a->au.rules[i].label, label) == 0;
+    }
+    if (key_provider_model(provider, &m) != 0) {
+        return;
+    }
+    rc = pic_cred_rule_set(provider, a->au.text, has ? NULL : label, m.key_env, m.key_literal, err, sizeof err);
+    au_build(a);
+    a->key_seg_at = 0;
+    if (rc < 0) {
+        au_note(a, 1, "%s%s", err, "");
+    } else if (has) {
+        au_note(a, 0, "Removed the rule for %s.%s", a->au.text, "");
+    } else {
+        au_note(a, 0, "%s uses \"%s\" from the next request.", a->au.text, label);
+    }
+}
+
+static void au_bind_key(app *a, const tui_key *k) {
+    size_t n = strlen(a->au.text);
+    if (k->kind == TUI_KEY_ESC || k->kind == TUI_KEY_CTRL_C) {
+        a->au.bind[0] = '\0';
+        a->au.p.note[0] = '\0';
+        return;
+    }
+    if (k->kind == TUI_KEY_ENTER) {
+        au_bind_save(a);
+        return;
+    }
+    if (k->kind == TUI_KEY_BACKSPACE && n > 0) {
+        a->au.text[n - 1] = '\0';
+    } else if (k->kind == TUI_KEY_CHAR && n + strlen(k->text) < sizeof a->au.text && (unsigned char)k->text[0] > ' ') {
+        (void)snprintf(a->au.text + n, sizeof a->au.text - n, "%s", k->text);
+    }
+    au_bind_note(a);
+}
+
 /* Every key while /auth is open: none reaches the editor or the running request. */
 static void au_key(app *a, const tui_key *k) {
     tui_panel_act act;
@@ -7772,6 +7874,10 @@ static void au_key(app *a, const tui_key *k) {
         } else if (k->mouse == TUI_MOUSE_PRESS && k->button == 0 && line >= 0) {
             (void)tui_panel_click(&a->au.p, &a->au.l, (size_t)line);
         }
+        return;
+    }
+    if (a->au.bind[0]) { /* b: typing a pattern */
+        au_bind_key(a, k);
         return;
     }
     if (a->au.confirm[0]) { /* d asked: y removes, anything else keeps */
@@ -7810,6 +7916,16 @@ static void au_key(app *a, const tui_key *k) {
     } else if (c == 'm') {
         au_close(a);
         open_models(a, NULL);
+    } else if (c == 'b') {
+        const tui_setting *row = tui_settings_get(&a->au.l, a->au.p.sel);
+        const char *sp = row ? strchr(row->id, ' ') : NULL;
+        if (!sp) {
+            au_note(a, 0, "%s%sChoose a key first: b gives it a family of models.", "", "");
+        } else {
+            (void)snprintf(a->au.bind, sizeof a->au.bind, "%s", row->id);
+            (void)snprintf(a->au.text, sizeof a->au.text, "%.*s/", (int)(sp - row->id), row->id);
+            au_bind_note(a);
+        }
     }
 }
 

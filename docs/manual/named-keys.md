@@ -114,6 +114,23 @@ never ask: the request fails with the same plain sentence, such as
 A choice in `/auth` or at the prompt also replaces what `--key` chose for that provider when the
 terminal interface was started.
 
+## A key for a family of models
+
+A rule sends a family of models to one of their provider's keys: the o-series to a work key,
+Opus to a key with a higher limit. A pattern is a model id with `*` for any part:
+
+```sh
+pic auth use anthropic second --for 'anthropic/claude-opus-*'
+pic auth use anthropic --for 'anthropic/claude-opus-*' --clear     # remove it
+```
+
+In `/auth`, `b` on a key asks for its pattern (Enter on a pattern the key already has removes it).
+Which key a request uses: `--key` (or the conversation's own, or RPC's `set_credential`), then the
+rule for its model, an exact pattern before the longest that matches, then the provider's key. A
+rule names a key of the model's own provider and never sends a model elsewhere; a rule as long as
+one it could share models with is refused, naming it. The model picker's key column and `pic models
+--json` say which key each model uses, and when a rule chose it.
+
 ## For scripts and agents
 
 Everything `/login` and `/auth` do has a command with JSON out that needs no terminal. Each can be
@@ -126,6 +143,7 @@ run again safely: a second run changes nothing and says `"changed":false`. No an
 | run the free checks | `pic auth status --check --json` | `check_credentials` |
 | make a key the provider's | `pic auth use P L --json` | `set_credential` with `persist` |
 | switch model, and key | `pic models use M [--key L] --json` | `set_model` with `credential` |
+| give a family of models a key | `pic auth use P L --for PATTERN --json` | `set_model_credential` |
 | remove a key | `pic auth logout P[:L] --json` | `logout` with `label` |
 
 Without `persist`, `set_credential` and `set_model`'s `credential` hold for that RPC process only.
