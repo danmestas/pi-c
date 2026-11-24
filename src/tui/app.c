@@ -357,6 +357,12 @@ typedef struct {
         double cost;
         int late, waiting;
     } wk[8];
+    /* A newer pic installed over this one (up_tick): its file as it was at start, and the stamp last seen. */
+    char up_exe[PATH_MAX], up_stamp[128], up_seen[128];
+    long up_next, up_since;
+    int up_ready;         /* the notice is up, for good */
+    int up_want;          /* /restart: 1 waits for the reply to end; the loop then quits and restarts */
+    int restart;          /* the loop ended to start the new pic on this conversation */
     int wk_n, wk_seen;    /* wk_seen: the list has been read once, so a change is news */
     long wk_at;           /* when it was read (monotonic ms) */
     long long wk_skew;    /* the wakes' clock less this monotonic one */
@@ -411,6 +417,7 @@ static int wake_pipe[2] = {-1, -1};
 
 static long now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000); }
 static void key_footer(app *a);
+static void up_restart_ask(app *a);
 static void wk_mark(const app *a, char *out, size_t cap);
 
 static void on_winch(int sig) {
@@ -1330,6 +1337,9 @@ static void draw(app *a) {
             size_t n = strlen(line);
             (void)snprintf(line + n, sizeof line - n, " \xc2\xb7 %s", mark);
         }
+    }
+    if (a->up_ready) { /* Claude Code's "Update installed", above where this is */
+        add_fit(&tail, GREEN, a->up_want ? "\xe2\x9c\x94 Update installed \xc2\xb7 restarting after this reply" : "\xe2\x9c\x94 Update installed \xc2\xb7 /restart to update", a->cols);
     }
     add_fit(&tail, DIM, line, a->cols);
     ensure_level(a);
@@ -7145,6 +7155,7 @@ static const struct {
     {"reload", "", "reload project instructions, skills, prompt templates, the model catalog, keybindings and themes"},
     {"trust", "[yes|no]", "save the workspace trust decision"},
     {"changelog", "", "show what changed"},
+    {"restart", "", "start the newer pic that was installed, on this conversation"},
     {"bug", "TEXT", "record a bug report (kept locally, sent nowhere)"},
     {"auth", "", "every key and sign-in: what is left, which the model uses; enter fixes the selected one"},
     {"login", "[PROVIDER]", "sign in or store an API key for PROVIDER; without one, choose the provider (/auth's a)"},
@@ -9221,6 +9232,8 @@ static void app_command(app *a, char *line) {
     }
     if (strcmp(line, "/quit") == 0 || strcmp(line, "/exit") == 0) {
         a->quit = 1;
+    } else if (strcmp(line, "/restart") == 0) {
+        up_restart_ask(a);
     } else if (strcmp(line, "/mouse") == 0) {
         if (*arg && strcmp(arg, "on") != 0 && strcmp(arg, "off") != 0) {
             notice(a, RED, "Usage: /mouse [on|off]");
@@ -9510,6 +9523,10 @@ static void submit_mode(app *a, char *msg, int follow, const tui_attachment *ima
             app_command(a, line);
         }
         free(line);
+        return;
+    }
+    if (strcmp(msg, "/restart") == 0) { /* at once: while a reply runs it says it waits for it */
+        up_restart_ask(a);
         return;
     }
     if (run_bang(a, msg)) {
@@ -10690,6 +10707,124 @@ static void startup_header(app *a) {
     free(ctx);
 }
 
+/* ---- a newer pic: the notice and /restart ----------------------------------------------------
+ * The file this pic started from is looked at every 30 s while idle (platform.h's file_stamp, as
+ * pic remote does). A changed file that has stayed put for 2 s has been installed, not just
+ * written: the footer says so for good. /restart ends this loop when no reply is running and
+ * starts the file again on this conversation, handing the credential store's key over. */
+
+#define UP_EVERY_MS 30000
+#define UP_SETTLE_MS 2000
+#define UP_DRAFT_MAX 16384 /* a longer draft is left behind, not carried in the environment */
+
+static long up_ms(long normal) {
+#ifdef PIC_FAULTS
+    const char *v = getenv("PIC_TEST_UPDATE_MS"); /* the tests' seam: how often, and how long a file must stay put */
+    if (v && *v) {
+        return atol(v);
+    }
+#endif
+    return normal;
+}
+
+static void up_start(app *a) {
+    const pic_platform *p = pic_platform_get();
+    if (p->self_path && p->file_stamp && p->self_path(a->up_exe, sizeof a->up_exe) == 0 &&
+        p->file_stamp(a->up_exe, a->up_stamp, sizeof a->up_stamp) == 0) {
+        a->up_next = now_ms() + up_ms(UP_EVERY_MS);
+        return;
+    }
+    a->up_exe[0] = a->up_stamp[0] = '\0'; /* no way to tell: nothing to watch */
+}
+
+static void up_tick(app *a) {
+    char now[128];
+    long t;
+    if (!a->up_stamp[0] || a->up_ready || a->working || a->bash.running || (t = now_ms()) < a->up_next) {
+        return;
+    }
+    a->up_next = t + up_ms(UP_EVERY_MS);
+    if (pic_platform_get()->file_stamp(a->up_exe, now, sizeof now) != 0 || strcmp(now, a->up_stamp) == 0 ||
+        access(a->up_exe, X_OK) != 0) {
+        a->up_seen[0] = '\0';
+        return;
+    }
+    if (strcmp(now, a->up_seen) != 0) { /* new: look again once it has settled */
+        (void)snprintf(a->up_seen, sizeof a->up_seen, "%s", now);
+        a->up_since = t;
+        a->up_next = t + up_ms(UP_SETTLE_MS);
+        return;
+    }
+    if (t - a->up_since >= up_ms(UP_SETTLE_MS)) {
+        a->up_ready = 1;
+    }
+}
+
+static void up_restart_ask(app *a) {
+    if (!a->up_stamp[0]) {
+        notice(a, RED, "/restart is not available here: this platform cannot find pic's own file");
+    } else if (a->up_want) {
+        notice(a, DIM, "Already restarting after this reply");
+    } else if (a->working || a->bash.running || a->nqueue) {
+        a->up_want = 1;
+        notice(a, DIM, "restarting after this reply");
+    } else {
+        a->up_want = 1;
+    }
+}
+
+/* The loop's end: a restart asked for and nothing left running. */
+static void up_pump(app *a) {
+    if (a->up_want && !a->working && !a->bash.running && !a->nqueue) {
+        const char *draft = a->ed ? tui_editor_text(a->ed) : NULL; /* the editor is freed before the exec */
+        if (draft && *draft && strlen(draft) <= UP_DRAFT_MAX) {
+            (void)setenv("PIC_RESTART_DRAFT", draft, 1);
+        }
+        a->restart = 1;
+        a->quit = 1;
+    }
+}
+
+/* Starts the file again on the conversation (the draft is already in PIC_RESTART_DRAFT), with the store's key
+ * in a pipe (cred.h's pic_cred_handoff, as pic remote does). Returns only when it could not. */
+static void up_exec(const app *a) {
+    const pic_tui_options *o = a->o;
+    const char *argv[16];
+    int n = 0, keyfd;
+    argv[n++] = a->up_exe;
+    if (o->tui_mode) {
+        argv[n++] = "--tui-mode";
+        argv[n++] = o->tui_mode;
+    }
+    if (o->theme) {
+        argv[n++] = "--theme";
+        argv[n++] = o->theme;
+    }
+    argv[n++] = "--db";
+    argv[n++] = o->db;
+    argv[n++] = "--workspace";
+    argv[n++] = o->workspace;
+    argv[n++] = "tui";
+    if (a->conversation[0]) {
+        argv[n++] = "--session";
+        argv[n++] = a->conversation;
+    }
+    argv[n] = NULL;
+    if ((keyfd = pic_cred_handoff()) >= 0) {
+        char num[16];
+        (void)fcntl(keyfd, F_SETFD, 0);
+        (void)snprintf(num, sizeof num, "%d", keyfd);
+        (void)setenv("PIC_KEY_FD", num, 1);
+    }
+    execv(a->up_exe, (char *const *)(void *)(uintptr_t)argv);
+    fprintf(stderr, "pic: cannot start %s: %s\n", a->up_exe, strerror(errno));
+    (void)unsetenv("PIC_KEY_FD");
+    (void)unsetenv("PIC_RESTART_DRAFT");
+    if (keyfd >= 0) {
+        close(keyfd);
+    }
+}
+
 /* ---- main loop -------------------------------------------------------- */
 
 int pic_tui_main(const pic_tui_options *o) {
@@ -10799,6 +10934,14 @@ int pic_tui_main(const pic_tui_options *o) {
         open_picker(&a);
     }
     keychk_startup(&a);
+    up_start(&a);
+    {
+        const char *draft = getenv("PIC_RESTART_DRAFT"); /* a restart's: the editor as it was */
+        if (draft && *draft) {
+            tui_editor_set(a.ed, draft);
+        }
+        (void)unsetenv("PIC_RESTART_DRAFT");
+    }
     while (!a.quit) {
         struct pollfd p[8]; /* stdin, wake, the request's two pipes, the catalog refresh, a "!" command, a sign-in */
         int n = 0, timeout = -1;
@@ -10848,6 +10991,12 @@ int pic_tui_main(const pic_tui_options *o) {
         }
         if (a.wk_n && (timeout < 0 || timeout > 1000)) {
             timeout = 1000; /* the footer's countdown */
+        }
+        if (a.up_stamp[0] && !a.up_ready) {
+            long w = a.up_next - now_ms() + 1; /* the next look at pic's own file */
+            if (timeout < 0 || w < timeout) {
+                timeout = w < 1 ? 1 : (int)w;
+            }
         }
         if ((a.refreshing || a.keychk_on) && timeout < 0) {
             timeout = 250; /* notice the refresh ending */
@@ -10978,6 +11127,8 @@ int pic_tui_main(const pic_tui_options *o) {
         kp_tick(&a);
         stg_tick(&a);
         au_tick(&a);
+        up_tick(&a);
+        up_pump(&a);
     }
     if (a.lg == LG_WAIT) { /* quitting under a sign-in: it closes its listener and ends */
         (void)kill(a.lg_child.pid, SIGTERM);
@@ -11047,7 +11198,7 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)tui_render_finish(a.r);
 done:
     tui_term_restore();
-    if (a.conversation[0] && rc == 0) { /* first, and flushed: what follows may be slow on a busy machine */
+    if (a.conversation[0] && rc == 0 && !a.restart) { /* first, and flushed: what follows may be slow on a busy machine */
         printf("pic: conversation %s (pic chat --session %s, or pic tui -c)\n", a.conversation, a.conversation);
         (void)fflush(stdout);
     }
@@ -11086,5 +11237,10 @@ done:
     tui_transcript_free(a.tr);
     sqlite3_finalize(a.get);
     sqlite3_close(a.db);
+    if (a.restart) {
+        up_exec(&a);
+        fputs("pic: could not start the newer pic; the conversation is saved: pic tui -c\n", stderr);
+        rc = 1;
+    }
     return rc;
 }
