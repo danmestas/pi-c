@@ -69,7 +69,7 @@ Generated; do not edit between the markers.
 |---|---|
 | core | 52 |
 | bundled | 58 |
-| client | 36 |
+| client | 38 |
 | root | 1 |
 | data | 6 |
 
@@ -199,6 +199,8 @@ Generated; do not edit between the markers.
 | `src/tui/markdown.h` | client | - | taste | markdown interface |
 | `src/tui/mjson.c` | client | - | taste | JSON reader for themes and keybindings |
 | `src/tui/mjson.h` | client | - | taste | JSON reader interface |
+| `src/tui/panel.c` | client | - | taste | the settings panel's lines |
+| `src/tui/panel.h` | client | - | taste | the settings panel's lines |
 | `src/tui/remote.c` | client | - | os | /remote-control: the ssh command, host lookups, port 22 and the QR code |
 | `src/tui/remote.h` | client | - | os | remote-control interface |
 | `src/tui/render.c` | client | - | taste | screen rendering |

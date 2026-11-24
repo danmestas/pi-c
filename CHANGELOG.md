@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-24
+
+- `/settings` (or `/config`) opens a new settings panel that works at any time, even while a reply streams or a tool runs, without stopping it; what was behind it (half a message, an open picker) is there again when it closes. Settings are grouped with a description, their choices, the default and when a change applies; type to filter, Left and Right to change, Ctrl+R for the default. Numbers and text are typed into a field that will not save a value pic does not take, and a change made with `pic settings` or from a phone shows within a second.
+
 ## 2026-11-23
 
 - Remote control keeps up with new installs: a running `pic remote` restarts itself as the newly installed pic once it is idle, and `pic remote status` and `/rc` say when the one running is older, with `pic remote restart` (or `r` in `/rc`) to restart it. The phone no longer lists workspaces whose folder is gone or tests' temporary folders, tells two workspaces of the same name apart by their parent folder, and says "open pic in NAME once to update it" instead of a raw error for a workspace last used with an older pic. `pic --db ~/.pic/pic.sqlite` is now refused instead of turning the user database into a journal.

@@ -71,7 +71,7 @@ pic settings mouse off
 drive off 24 <<'EOF'
 expect pic fake/m
 send /settings\r
-expect Mouse
+expect type to filter
 send \e
 wait 200
 send \x04\x04
@@ -89,7 +89,10 @@ printf 'PASS: the mouse setting off draws fullscreen without tracking or alterna
 expect pic fake/m
 expect Terminal.app: the mouse is left to the terminal
 send /settings\r
+send mouse
 expect Mouse                      auto
+send \e
+wait 200
 send \e
 wait 200
 send /mouse on\r

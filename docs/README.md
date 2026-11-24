@@ -13,7 +13,8 @@ Where a change is documented is in [AGENTS.md](../AGENTS.md).
 ## Manual topics
 
 [Getting started](manual/start.md), [coming from Claude Code](manual/from-claude-code.md),
-[the terminal interface](manual/tui.md), [themes](manual/themes.md), [sessions](manual/sessions.md),
+[the terminal interface](manual/tui.md), [the settings panel](manual/settings-panel.md),
+[themes](manual/themes.md), [sessions](manual/sessions.md),
 [rewind](manual/rewind.md), [models](manual/models.md), [tools](manual/tools.md),
 [credentials](manual/credentials.md), [several keys and their health](manual/named-keys.md),
 [subscription sign-in](manual/sign-in.md),

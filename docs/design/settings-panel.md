@@ -1,6 +1,6 @@
 # The settings panel
 
-Status: approved 2026-11-23; landing 1 (the settings list in core) built.
+Status: approved 2026-11-23; landing 1 (the settings list in core) and landing 2 (the panel, docked above the footer) built.
 
 Tier: core for the settings list (`settings.c`) and its commands (`get_settings`, the checked
 `set_setting`, `pic settings`); client for the panel (`tui/panel.c`) and the renderer's box. Clock:

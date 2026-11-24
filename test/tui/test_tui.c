@@ -4,6 +4,7 @@
 #include "tui/editor.h"
 #include "tui/fuzzy.h"
 #include "tui/markdown.h"
+#include "tui/panel.h"
 #include "tui/render.h"
 #include "tui/term.h"
 #include "tui/theme.h"
@@ -3688,7 +3689,7 @@ static void test_keymap(void)
     pass("keymap: Pi's key syntax");
 
     /* Pi's action names and defaults */
-    check_int("every action Pi defines, and pic's redraw, history search, key selector and mouse toggle", (long)tui_keymap_count(), 94);
+    check_int("every action Pi defines, and pic's redraw, history search, key selector, mouse toggle and settings", (long)tui_keymap_count(), 95);
     i = tui_keymap_find("app.exit");
     tui_keymap_keys(m, (size_t)i, keys, sizeof keys);
     check_str("app.exit default", keys, "ctrl+d");
@@ -3702,6 +3703,19 @@ static void test_keymap(void)
     check_str("app.credential.select default", keys, "alt+k");
     tui_keymap_keys(m, (size_t)tui_keymap_find("app.mouse.toggle"), keys, sizeof keys);
     check_str("app.mouse.toggle default", keys, "alt+m");
+    tui_keymap_keys(m, (size_t)tui_keymap_find("app.settings.open"), keys, sizeof keys);
+    check_str("app.settings.open default", keys, "f2");
+    {
+        tui_keys *dec = tui_keys_new();
+        tui_key f2;
+        tui_keys_feed(dec, "\x1bOQ\x1b[12~", 8);
+        check_int("F2 as SS3 Q", tui_keys_next(dec, &f2), 1);
+        check_int("F2 is the settings key", tui_keymap_has(m, "app.settings.open", &f2), 1);
+        check_int("F2 maps to the action", tui_keymap_apply(m, &f2) && f2.kind == TUI_KEY_ACTION && f2.action == TUI_ACT_SETTINGS_OPEN, 1);
+        check_int("F2 as CSI 12~", tui_keys_next(dec, &f2), 1);
+        check_int("CSI 12~ is the settings key", tui_keymap_has(m, "app.settings.open", &f2), 1);
+        tui_keys_free(dec);
+    }
     tui_keymap_keys(m, (size_t)tui_keymap_find("tui.editor.cursorWordLeft"), keys, sizeof keys);
     check_str("tui.editor.cursorWordLeft defaults", keys, "alt+left, ctrl+left, alt+b");
     check_str("a description", tui_keymap_desc((size_t)tui_keymap_find("app.tools.expand")), "Toggle tool output");
@@ -4115,6 +4129,336 @@ static void test_remote_qr(void) {
     free(got);
 }
 
+/* ---- the settings panel ------------------------------------------------------ */
+
+static char *slurp_file(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    char *buf;
+    long n;
+    if (!f)
+        fail("slurp", "cannot open %s", path);
+    (void)fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    (void)fseek(f, 0, SEEK_SET);
+    buf = calloc((size_t)n + 1, 1);
+    if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n)
+        fail("slurp", "cannot read %s", path);
+    fclose(f);
+    return buf;
+}
+
+/* Every line exactly WIDTH columns (exact) or at most (not). */
+static void panel_widths(const char *what, const tui_lines *l, size_t width, int exact)
+{
+    for (size_t i = 0; i < l->n; i++) {
+        size_t w = tui_width(l->lines[i], strlen(l->lines[i]));
+        if (exact ? w != width : w > width) {
+            char p[1024];
+            plain(l->lines[i], p, sizeof p);
+            fail(what, "line %zu is %zu columns, want %s%zu: \"%s\"", i, w, exact ? "" : "at most ", width, p);
+        }
+    }
+}
+
+static tui_panel_act panel_send(tui_panel *p, const tui_settings *l, tui_key_kind kind, const char *text)
+{
+    tui_key k;
+    tui_panel_act act;
+    memset(&k, 0, sizeof k);
+    k.kind = kind;
+    if (text)
+        (void)snprintf(k.text, sizeof k.text, "%s", text);
+    (void)tui_panel_key(p, l, &k, &act);
+    return act;
+}
+
+static tui_panel_act panel_ctrl(tui_panel *p, const tui_settings *l, const char *base)
+{
+    tui_key k;
+    tui_panel_act act;
+    memset(&k, 0, sizeof k);
+    k.kind = TUI_KEY_OTHER;
+    k.mods = TUI_MOD_CTRL;
+    (void)snprintf(k.base, sizeof k.base, "%s", base);
+    (void)tui_panel_key(p, l, &k, &act);
+    return act;
+}
+
+static void test_panel(void)
+{
+    char *json = slurp_file("test/tui/fixtures/settings.json"), *all;
+    tui_settings l = {NULL, 0, -1};
+    tui_panel p;
+    tui_lines out = {NULL, 0, 0};
+    tui_panel_act act;
+    int crow, ccol;
+    char line[1024];
+    tui_setting *wide;
+
+    check_int("panel parse", tui_settings_parse(json, &l), 0);
+    check_int("panel rows", (long)l.n, 35);
+    check_int("panel unchanged", tui_settings_parse("{\"version\":7,\"unchanged\":true}", &l), 1);
+    check_int("panel unchanged keeps the rows", (long)l.n, 35);
+    check_int("panel not an answer", tui_settings_parse("[1]", &l), -1);
+    check_str("panel row", tui_settings_get(&l, "hyperlinks")->name, "Hyperlinks");
+    check_int("panel choice values", (long)tui_settings_get(&l, "hyperlinks")->nvalues, 3);
+    check_int("panel number range", (long)tui_settings_get(&l, "lapseSeconds")->min, 1);
+    check_int("panel groups and rows", (long)tui_panel_list_len(&(tui_panel){0}, &l), 35 + 8);
+
+    /* 80x24: a box 72 wide, 11 list rows, 18 lines, the cursor in the filter */
+    memset(&p, 0, sizeof p);
+    check_int("panel box", tui_panel_lines(&p, &l, TUI_PANEL_BOX, 72, 11, &out, &crow, &ccol), 0);
+    check_int("panel box lines", (long)out.n, 18);
+    panel_widths("panel box 72", &out, 72, 1);
+    plain_line_is("panel box title", &out, 0,
+                  "\xe2\x94\x8c\xe2\x94\x80 Settings \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80 1 of 35 \xe2\x94\x80\xe2\x94\x90");
+    all = plain_join(&out);
+    plain_has("panel box filter", all, "\xe2\x94\x82 > type to filter", 1);
+    plain_has("panel box heading", all, "\xe2\x94\x82 Model ", 1);
+    plain_has("panel box selected", all, "\xe2\x94\x82 \xe2\x86\x92 Default model              pic's own", 1);
+    plain_has("panel box value column", all, "\xe2\x94\x82   Default thinking level     medium", 1);
+    plain_has("panel box more", all, "\xe2\x86\x93 ", 1);
+    plain_has("panel box keys", all,
+              "\xe2\x94\x94\xe2\x94\x80 \xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 \xe2\x86\x90\xe2\x86\x92 enter: change \xc2\xb7 ^R: default \xc2\xb7 esc: close", 1);
+    plain_has("panel box applies", all, "default pic's own \xc2\xb7 next conversation", 1);
+    plain_has("panel box separator", all, "\xe2\x94\x9c\xe2\x94\x80", 1);
+    check_int("panel box cursor row", crow, 1);
+    check_int("panel box cursor col", ccol, 4);
+    free(all);
+    tui_lines_clear(&out);
+
+    /* 120x36: still 72 wide; taller */
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_BOX, 72, 23, &out, &crow, &ccol);
+    check_int("panel 120x36 lines", (long)out.n, 30);
+    panel_widths("panel box 120x36", &out, 72, 1);
+    tui_lines_clear(&out);
+    /* 64x14: the smallest box, 56 wide */
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_BOX, 56, 5, &out, &crow, &ccol);
+    check_int("panel 64x14 lines", (long)out.n, 12);
+    panel_widths("panel box 64x14", &out, 56, 1);
+    tui_lines_clear(&out);
+
+    /* docked: a title, the filter, ten rows, the description, the keys */
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_DOCK, 80, 10, &out, &crow, &ccol);
+    check_int("panel dock lines", (long)out.n, 16);
+    panel_widths("panel dock 80", &out, 80, 0);
+    plain_line_is("panel dock title", &out, 0, "Settings  1 of 35");
+    plain_line_is("panel dock filter", &out, 1, "> type to filter");
+    check_int("panel dock cursor", crow, 1);
+    check_int("panel dock cursor col", ccol, 2);
+    tui_lines_clear(&out);
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_DOCK, 40, 4, &out, &crow, &ccol);
+    panel_widths("panel dock 40", &out, 40, 0);
+    tui_lines_clear(&out);
+
+    /* one line, at 39x7 and 10x2 */
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_LINE, 39, 0, &out, &crow, &ccol);
+    check_int("panel line lines", (long)out.n, 2);
+    panel_widths("panel line 39", &out, 39, 0);
+    plain_line_is("panel line", &out, 0, "Settings 1/35 Default model: pic's own");
+    tui_lines_clear(&out);
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_LINE, 10, 0, &out, &crow, &ccol);
+    panel_widths("panel line 10", &out, 10, 0);
+    tui_lines_clear(&out);
+
+    /* moving keeps a row of margin and says how many more */
+    for (int i = 0; i < 13; i++)
+        (void)panel_send(&p, &l, TUI_KEY_DOWN, NULL);
+    check_str("panel down", p.sel, "fullscreenWheelScrollLines");
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_BOX, 72, 11, &out, &crow, &ccol);
+    all = plain_join(&out);
+    plain_has("panel scrolled up count", all, "\xe2\x86\x91 ", 1);
+    plain_has("panel scrolled selected", all, "\xe2\x86\x92 Wheel scrolling", 1);
+    plain_has("panel scrolled count", all, "14 of 35", 1);
+    plain_has("panel choices with a tick", all, "   \xe2\x9c\x93 auto   1   2   3   5   10", 1);
+    free(all);
+    tui_lines_clear(&out);
+    (void)panel_send(&p, &l, TUI_KEY_UP, NULL);
+    check_str("panel up", p.sel, "fullscreenCopyOnSelect");
+    (void)panel_send(&p, &l, TUI_KEY_END, NULL);
+    check_str("panel end", p.sel, "passphraseCommand");
+    (void)panel_send(&p, &l, TUI_KEY_DOWN, NULL);
+    check_str("panel down wraps", p.sel, "defaultModel");
+
+    /* a long value and a wide one are cut to the box */
+    wide = NULL;
+    for (size_t i = 0; i < l.n; i++)
+        if (strcmp(l.s[i].id, "remote.relay") == 0)
+            wide = &l.s[i];
+    free(wide->value);
+    wide->value = strdup("https://\xe4\xb8\xad\xe6\x96\x87\xe4\xb8\xad\xe6\x96\x87\xe4\xb8\xad\xe6\x96\x87\xe4\xb8\xad\xe6\x96\x87\xe4\xb8\xad\xe6\x96\x87\xe4\xb8\xad\xe6\x96\x87\xe4\xb8\xad\xe6\x96\x87\xe4\xb8\xad\xe6\x96\x87\xe4\xb8\xad\xe6\x96\x87\xe4\xb8\xad\xe6\x96\x87.example/a-very-long-path");
+    tui_panel_select(&p, &l, "remote.relay");
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_BOX, 56, 5, &out, &crow, &ccol);
+    panel_widths("panel wide value", &out, 56, 1);
+    all = plain_join(&out);
+    plain_has("panel wide value cut", all, "\xe2\x80\xa6", 1);
+    free(all);
+    tui_lines_clear(&out);
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_DOCK, 41, 3, &out, &crow, &ccol);
+    panel_widths("panel wide value docked", &out, 41, 0);
+    tui_lines_clear(&out);
+
+    /* the filter: names that start with it, then names that have it, then descriptions */
+    memset(&p, 0, sizeof p);
+    (void)panel_send(&p, &l, TUI_KEY_CHAR, "m");
+    (void)panel_send(&p, &l, TUI_KEY_CHAR, "o");
+    check_str("panel filter best", p.sel, "mouse");
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_DOCK, 80, 10, &out, &crow, &ccol);
+    plain_line_is("panel filter row", &out, 1, "> mo");
+    plain_line_is("panel filter first", &out, 2, " \xe2\x86\x92 Mouse                      auto");
+    plain_line_is("panel filter then contains", &out, 3, "   Default model              pic's own");
+    check_int("panel filter cursor", ccol, 4);
+    tui_lines_clear(&out);
+    (void)panel_send(&p, &l, TUI_KEY_CHAR, " ");
+    check_str("panel space types with a filter", p.filter, "mo ");
+    act = panel_send(&p, &l, TUI_KEY_ESC, NULL);
+    check_int("panel esc clears the filter", act.what, TUI_PANEL_NONE);
+    check_str("panel esc cleared", p.filter, "");
+    check_str("panel the found row stays", p.sel, "mouse");
+    act = panel_send(&p, &l, TUI_KEY_ESC, NULL);
+    check_int("panel esc closes", act.what, TUI_PANEL_CLOSE);
+    act = panel_send(&p, &l, TUI_KEY_CTRL_C, NULL);
+    check_int("panel ctrl+c closes", act.what, TUI_PANEL_CLOSE);
+    (void)panel_send(&p, &l, TUI_KEY_CHAR, "z");
+    (void)panel_send(&p, &l, TUI_KEY_CHAR, "z");
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_BOX, 72, 11, &out, &crow, &ccol);
+    check_int("panel no match keeps the size", (long)out.n, 18);
+    panel_widths("panel no match", &out, 72, 1);
+    all = plain_join(&out);
+    plain_has("panel no match says so", all, "No setting matches \"zz\".", 1);
+    plain_has("panel no match count", all, "0 of 35", 1);
+    plain_has("panel no match keys", all, "esc: clear the filter", 1);
+    free(all);
+    tui_lines_clear(&out);
+    act = panel_send(&p, &l, TUI_KEY_ENTER, NULL);
+    check_int("panel enter on nothing", act.what, TUI_PANEL_NONE);
+    p.filter[0] = '\0';
+
+    /* a paste goes into the filter, control characters dropped, cut to its room */
+    {
+        char big[2101];
+        tui_key k;
+        memset(big, 'x', 2000);
+        memcpy(big + 10, "\x1b[31m\n\t", 7);
+        big[2000] = '\0';
+        memset(&k, 0, sizeof k);
+        k.kind = TUI_KEY_PASTE;
+        k.paste = big;
+        k.paste_len = 2000;
+        (void)tui_panel_key(&p, &l, &k, &act);
+        check_int("panel paste action", act.what, TUI_PANEL_NONE);
+        check_int("panel paste cut", (long)strlen(p.filter), (long)sizeof p.filter - 1);
+        check_int("panel paste no controls", strchr(p.filter, '\x1b') == NULL && strchr(p.filter, '\n') == NULL, 1);
+        p.filter[0] = '\0';
+    }
+
+    /* choices: Right, Space and Enter step on, Left back; Ctrl+R is the default */
+    tui_panel_select(&p, &l, "hyperlinks");
+    act = panel_send(&p, &l, TUI_KEY_RIGHT, NULL);
+    check_int("panel right", act.what, TUI_PANEL_SET);
+    check_str("panel right id", act.id, "hyperlinks");
+    check_str("panel right value", act.value, "on");
+    act = panel_send(&p, &l, TUI_KEY_LEFT, NULL);
+    check_str("panel left wraps", act.value, "off");
+    act = panel_send(&p, &l, TUI_KEY_CHAR, " ");
+    check_str("panel space", act.value, "on");
+    act = panel_send(&p, &l, TUI_KEY_ENTER, NULL);
+    check_str("panel enter on a choice", act.value, "on");
+    act = panel_ctrl(&p, &l, "r");
+    check_int("panel ctrl+r", act.what, TUI_PANEL_RESET);
+    check_str("panel ctrl+r id", act.id, "hyperlinks");
+    /* every choice row cycles through exactly its list */
+    for (size_t i = 0; i < l.n; i++) {
+        tui_setting *s = &l.s[i];
+        char *was = s->value;
+        size_t at = 0;
+        if (!s->nvalues)
+            continue;
+        while (at < s->nvalues && strcmp(s->values[at], was) != 0)
+            at++;
+        check_int("panel cycle starts on a value", at < s->nvalues, 1);
+        tui_panel_select(&p, &l, s->id);
+        for (size_t j = 1; j <= s->nvalues; j++) {
+            act = panel_send(&p, &l, TUI_KEY_RIGHT, NULL);
+            (void)snprintf(line, sizeof line, "panel cycle %s", s->id);
+            check_str(line, act.value, s->values[(at + j) % s->nvalues]);
+            s->value = s->values[(at + j) % s->nvalues];
+        }
+        check_str("panel cycle back to the start", s->value, was);
+        s->value = was;
+    }
+    tui_panel_select(&p, &l, "defaultModel");
+    act = panel_send(&p, &l, TUI_KEY_ENTER, NULL);
+    check_int("panel enter on a picker", act.what, TUI_PANEL_PICK);
+    check_str("panel picker id", act.id, "defaultModel");
+
+    /* a number field: digits only, saved only in range, Ctrl+R puts the default in */
+    tui_panel_select(&p, &l, "lapseSeconds");
+    act = panel_send(&p, &l, TUI_KEY_ENTER, NULL);
+    check_int("panel enter opens a field", p.field, 1);
+    check_str("panel field starts empty for a worked-out default", p.text, "");
+    (void)panel_send(&p, &l, TUI_KEY_CHAR, "a");
+    (void)panel_send(&p, &l, TUI_KEY_CHAR, "0");
+    check_str("panel letters ignored", p.text, "0");
+    act = panel_send(&p, &l, TUI_KEY_ENTER, NULL);
+    check_int("panel out of range not saved", act.what, TUI_PANEL_NONE);
+    check_int("panel field stays", p.field, 1);
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_BOX, 72, 11, &out, &crow, &ccol);
+    all = plain_join(&out);
+    plain_has("panel field says what is wrong", all, "Seconds: 0   at least 1", 1);
+    plain_has("panel field keys", all, "enter: save \xc2\xb7 ^R: default \xc2\xb7 esc: keep cache lifetime", 1);
+    check_int("panel field cursor row", crow, 1 + 1 + 11 + 1 + 2);
+    check_int("panel field cursor col", ccol, 2 + (int)strlen("  Seconds: 0"));
+    free(all);
+    tui_lines_clear(&out);
+    (void)panel_send(&p, &l, TUI_KEY_BACKSPACE, NULL);
+    (void)panel_send(&p, &l, TUI_KEY_CHAR, "9");
+    (void)panel_send(&p, &l, TUI_KEY_CHAR, "0");
+    act = panel_send(&p, &l, TUI_KEY_ENTER, NULL);
+    check_int("panel in range saves", act.what, TUI_PANEL_SET);
+    check_str("panel saved id", act.id, "lapseSeconds");
+    check_str("panel saved value", act.value, "90");
+    (void)panel_send(&p, &l, TUI_KEY_HOME, NULL);
+    (void)panel_send(&p, &l, TUI_KEY_CHAR, "1");
+    check_str("panel field cursor home", p.text, "190");
+    act = panel_send(&p, &l, TUI_KEY_ESC, NULL);
+    check_int("panel esc leaves the field", p.field, 0);
+    check_int("panel esc in a field does not close", act.what, TUI_PANEL_NONE);
+    tui_panel_select(&p, &l, "compaction.reserveTokens");
+    (void)panel_send(&p, &l, TUI_KEY_ENTER, NULL);
+    check_str("panel field starts with the value", p.text, "16384");
+    for (int i = 0; i < 5; i++)
+        (void)panel_send(&p, &l, TUI_KEY_BACKSPACE, NULL);
+    (void)panel_ctrl(&p, &l, "r");
+    check_str("panel ctrl+r in a field", p.text, "16384");
+    p.field = 0;
+    /* a text field takes any line; core checks it */
+    tui_panel_select(&p, &l, "defaultTools");
+    (void)panel_send(&p, &l, TUI_KEY_ENTER, NULL);
+    check_int("panel text field", p.field, 1);
+    (void)panel_send(&p, &l, TUI_KEY_CHAR, "x");
+    act = panel_send(&p, &l, TUI_KEY_ENTER, NULL);
+    check_int("panel text saves", act.what, TUI_PANEL_SET);
+    check_str("panel text value", act.value, "read,bash,edit,write,send_messagex");
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_LINE, 39, 0, &out, &crow, &ccol);
+    panel_widths("panel line field", &out, 39, 0);
+    check_int("panel line field cursor", crow, 0);
+    tui_lines_clear(&out);
+    p.note_err = 1;
+    (void)snprintf(p.note, sizeof p.note, "not saved: defaultTools is a comma list of tool names");
+    (void)tui_panel_lines(&p, &l, TUI_PANEL_BOX, 72, 11, &out, &crow, &ccol);
+    panel_widths("panel note", &out, 72, 1);
+    all = plain_join(&out);
+    plain_has("panel note shown", all, "not saved: defaultTools", 1);
+    free(all);
+    tui_lines_clear(&out);
+
+    tui_settings_free(&l);
+    free(json);
+    pass("settings panel: rows, box, dock and line at every size, filter, choices, fields");
+}
+
 int main(void)
 {
     test_width();
@@ -4151,5 +4495,6 @@ int main(void)
     test_key_ids();
     test_replies();
     test_remote_qr();
+    test_panel();
     return 0;
 }

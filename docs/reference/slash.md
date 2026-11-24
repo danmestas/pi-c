@@ -4,7 +4,8 @@ Typed in the terminal interface's editor. `/` opens the command menu: Tab comple
 
 | Command | Arguments | What it does |
 |---|---|---|
-| `/settings` | | open the settings menu |
+| `/settings` | | open the [settings panel](../manual/settings-panel.md), even while a reply runs |
+| `/config` | | the same, by Claude Code's name |
 | `/model` | [provider/model] | select a model |
 | `/scoped-models` | | choose the models Ctrl+P cycles |
 | `/thinking` | [level] | set the thinking level |

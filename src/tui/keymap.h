@@ -20,6 +20,7 @@ enum {
     TUI_ACT_HISTORY_SEARCH,
     TUI_ACT_CREDENTIAL_SELECT,
     TUI_ACT_MOUSE_TOGGLE,
+    TUI_ACT_SETTINGS_OPEN,
 };
 
 /* A key as Pi writes it: modifiers and one base key ("shift+ctrl+p", "pageUp", "]"). */

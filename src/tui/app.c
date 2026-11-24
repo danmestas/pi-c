@@ -37,6 +37,7 @@
 #include "tui/clipboard.h"
 #include "tui/fuzzy.h"
 #include "tui/markdown.h"
+#include "tui/panel.h"
 #include "tui/render.h"
 #include "tui/term.h"
 #include "tui/theme.h"
@@ -258,7 +259,17 @@ typedef struct {
     int nlvl;
     char level[16];                          /* the level requests use ('' when the model has none) */
     int hide_thinking;
-    /* an overlay: /settings, /scoped-models, /thinking, /tree, /trust, /share, the theme picker */
+    /* The settings panel (tui/panel.h): a layer of its own over whatever else is open, which it never
+     * touches; the list as get_settings last answered, re-read now and then while open. back: the row a
+     * picker opened from it was on, to come back to when that picker closes. */
+    struct {
+        int on;
+        tui_panel p;
+        tui_settings l;
+        long at; /* the list was last asked for then (ms) */
+        char back[64];
+    } sp;
+    /* an overlay: /scoped-models, /thinking, /tree, /trust, /share, the theme picker */
     int ov;
     char ov_title[160], ov_hint[200], ov_filter[128];
     char **ov_label, **ov_id;
@@ -351,7 +362,7 @@ typedef struct {
 /* Claude Code: Ctrl+D on an empty editor exits only when pressed twice within this long. */
 #define QUIT_WINDOW_MS 800
 
-enum { OV_NONE, OV_SETTINGS, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK, OV_LOGIN, OV_LOGIN_PROVIDER, OV_KEY,
+enum { OV_NONE, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK, OV_LOGIN, OV_LOGIN_PROVIDER, OV_KEY,
        OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM, OV_REMOTE };
 /* /login's steps after the overlays: a key, the store's passphrase (new, and again), a sign-in. */
 enum { LG_NONE, LG_KEY, LG_PASS, LG_PASS_NEW, LG_PASS_AGAIN, LG_WAIT, LG_OFFER };
@@ -590,13 +601,6 @@ static int cl_setting_set(const char *key, const char *value) {
     return data ? 0 : -1;
 }
 
-/* Sets PATH inside KEY's JSON object to the JSON value JSON. 0 or -1. */
-static int cl_setting_set_json(const char *key, const char *path, const char *json) {
-    char *data = cl_ask3("set_setting", "key", key, "path", path, "json", json);
-    free(data);
-    return data ? 0 : -1;
-}
-
 /* Whether PATH (a real path) is trusted: 1, 0, or -1 undecided. */
 static int cl_trust_get(const char *path) {
     char *v = cl_field("get_trust", "path", path, "$.trusted");
@@ -710,14 +714,6 @@ static void cl_proc_end(long long id, int exit_code, int sig) {
     (void)snprintf(members, sizeof members, "\"id\":%lld,\"exitCode\":%d,\"signal\":%d", id, exit_code, sig);
     data = cl_ask("proc_end", members, NULL, 0);
     free(data);
-}
-
-/* Whether compaction is automatic for MODEL (Pi's compaction.enabled, as the context policy reads it). */
-static int cl_compaction_enabled(const char *model) {
-    char *v = cl_field("get_compaction_settings", "model", model, "$.compaction.enabled");
-    int on = !v || strcmp(v, "1") == 0;
-    free(v);
-    return on;
 }
 
 /* Pi's branchSummary.skipPrompt. */
@@ -1025,6 +1021,8 @@ static void cycle_level(app *a) {
 }
 
 static void picker_lines(app *a, tui_lines *tail);
+static void stg_open(app *a, const char *id);
+static void stg_lines(app *a, tui_lines *tail, int *crow, int *ccol);
 static void overlay_lines(app *a, tui_lines *tail);
 static void login_lines(app *a, tui_lines *tail);
 static void overlay_key(app *a, const tui_key *k);
@@ -1066,6 +1064,32 @@ static void mouse_take_back(app *a);
 
 static void ep_lines(app *a, tui_lines *tail);
 
+/* How often the open panel asks whether a setting changed (pic settings, a phone, another pic). */
+#define STG_POLL_MS 500
+
+/* The rows docked above the footer, or the panel's one line under STG_LINE_COLS x STG_LINE_ROWS. */
+#define STG_LINE_COLS 40
+#define STG_LINE_ROWS 8
+#define STG_DOCK_LIST 10
+
+/* The panel docked above the footer (regular mode, a small window), or its one line in a tiny one; the
+ * cursor at line *crow (of tail), column *ccol. */
+static void stg_lines(app *a, tui_lines *tail, int *crow, int *ccol) {
+    size_t base = tail->n;
+    int list = a->rows - 2 - (TUI_PANEL_CHROME - 1) - 1; /* the footer, the panel's own rows, a row to spare */
+    int r = -1, c = 0;
+    if (list > STG_DOCK_LIST) {
+        list = STG_DOCK_LIST;
+    }
+    if (a->cols < STG_LINE_COLS || a->rows < STG_LINE_ROWS || list < 2) {
+        (void)tui_panel_lines(&a->sp.p, &a->sp.l, TUI_PANEL_LINE, a->cols > 0 ? (size_t)a->cols : 1, 0, tail, &r, &c);
+    } else {
+        (void)tui_panel_lines(&a->sp.p, &a->sp.l, TUI_PANEL_DOCK, (size_t)a->cols, (size_t)list, tail, &r, &c);
+    }
+    *crow = r >= (int)base ? r : -1;
+    *ccol = c;
+}
+
 static void draw(app *a) {
     static const char *const frames[] = {"\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9", "\xe2\xa0\xb8", "\xe2\xa0\xbc",
                                          "\xe2\xa0\xb4", "\xe2\xa0\xa6", "\xe2\xa0\xa7", "\xe2\xa0\x87", "\xe2\xa0\x8f"};
@@ -1074,8 +1098,10 @@ static void draw(app *a) {
     char line[1024], mdl[1024];
     const char *home = getenv("HOME");
     const char *ws = a->o->workspace;
-    /* Below the reply: status, queue, editor and its menu (or a picker), footer. */
-    if (a->lg) {
+    /* Below the reply: status, queue, editor and its menu (or a picker, or the settings panel), footer. */
+    if (a->sp.on) {
+        stg_lines(a, &tail, &crow, &ccol);
+    } else if (a->lg) {
         login_lines(a, &tail);
     } else if (a->ep) {
         ep_lines(a, &tail);
@@ -4119,69 +4145,22 @@ static int scope_matches(const char *pattern, const char *model) {
     return fnmatch(p, m, 0) == 0 || (slash && !strchr(p, '/') && fnmatch(p, m + (slash - model) + 1, 0) == 0);
 }
 
-static int count_pattern(void *ctx, const char *pattern) {
-    (void)pattern;
-    ++*(int *)ctx;
-    return 0;
-}
-
-/* Pi's fullscreen settings, as its /settings lists them: the values Enter
- * cycles through, the first the default. */
-static const struct {
-    const char *key, *label;
-    const char *values[8];
-} fs_settings[] = {
-    {"tuiMode", "TUI mode", {"fullscreen", "regular"}},
-    {"fullscreenExitOutput", "Fullscreen exit output", {"transcript", "resume-hint"}},
-    {"fullscreenScrollbar", "Fullscreen scrollbar", {"auto", "always", "hidden"}},
-    {"fullscreenCopyOnSelect", "Fullscreen copy on select", {"true", "false"}},
-    {"fullscreenWheelScrollLines", "Fullscreen wheel scrolling", {"auto", "1", "2", "3", "5", "10"}},
-    /* pic's: fullscreen tracks the mouse, or leaves it to the terminal (Alt+M, /mouse for a session); auto is
-     * on except in Apple's Terminal (mouse_auto) */
-    {"mouse", "Mouse", {"auto", "on", "off"}},
-    /* Not a fullscreen setting, but cycled the same way: Pi's toolExecution. */
-    {"toolExecution", "Tool execution", {"parallel", "sequential"}},
-    {"hyperlinks", "Hyperlinks", {"auto", "on", "off"}},
-};
-
-/* A fullscreen setting's value as Pi reads it (settings-manager.ts): an
- * unknown or missing value is the default. malloc'd. */
-static char *fs_setting(const char *key) {
-    char *v = cl_setting(key), buf[16];
-    for (size_t i = 0; i < sizeof fs_settings / sizeof fs_settings[0]; i++) {
-        if (strcmp(fs_settings[i].key, key) != 0) {
-            continue;
-        }
-        if (strcmp(key, "fullscreenWheelScrollLines") == 0) {
-            int n = tui_wheel_lines(v);
-            free(v);
-            if (n == 0) {
-                return strdup("auto");
-            }
-            (void)snprintf(buf, sizeof buf, "%d", n);
-            return strdup(buf);
-        }
-        for (size_t j = 1; fs_settings[i].values[j]; j++) {
-            if (v && strcmp(v, fs_settings[i].values[j]) == 0) {
-                return v;
-            }
-        }
-        free(v);
-        return strdup(fs_settings[i].values[0]);
-    }
-    return v;
+/* A setting's value in effect, as the settings list has it (an unset or disallowed one is its default);
+ * malloc'd, NULL when the list has no such row. */
+static char *cl_effective(const char *id) {
+    return cl_field("get_settings", "setting", id, "$.settings[0].value");
 }
 
 /* Applies the fullscreen settings to the renderer and the input. */
 static void fs_apply(app *a) {
-    char *bar = fs_setting("fullscreenScrollbar"), *out = fs_setting("fullscreenExitOutput"),
-         *copy = fs_setting("fullscreenCopyOnSelect"), *wheel = fs_setting("fullscreenWheelScrollLines");
+    char *bar = cl_effective("fullscreenScrollbar"), *out = cl_effective("fullscreenExitOutput"),
+         *copy = cl_effective("fullscreenCopyOnSelect"), *wheel = cl_effective("fullscreenWheelScrollLines");
     int accelerate = 1;
 #ifdef __APPLE__
     /* Pi's terminalAcceleratesWheel: local macOS terminals already do it */
     accelerate = getenv("SSH_CONNECTION") || getenv("SSH_CLIENT") || getenv("SSH_TTY");
 #endif
-    char *links = fs_setting("hyperlinks");
+    char *links = cl_effective("hyperlinks");
     tui_render_options(a->r, tui_scrollbar_mode(bar), !out || strcmp(out, "transcript") == 0);
     a->copy_on_select = !copy || strcmp(copy, "false") != 0;
     a->links = tui_hyperlinks_supported(links);
@@ -4192,78 +4171,6 @@ static void fs_apply(app *a) {
     free(out);
     free(copy);
     free(wheel);
-}
-
-/* Enter on a fullscreen setting: its next value, saved; the mode switches at once. */
-static void fs_cycle(app *a, const char *key) {
-    for (size_t i = 0; i < sizeof fs_settings / sizeof fs_settings[0]; i++) {
-        char *cur;
-        size_t j = 0, n = 0;
-        if (strcmp(fs_settings[i].key, key) != 0) {
-            continue;
-        }
-        cur = fs_setting(key);
-        while (fs_settings[i].values[n]) {
-            n++;
-        }
-        while (j < n && cur && strcmp(cur, fs_settings[i].values[j]) != 0) {
-            j++;
-        }
-        free(cur);
-        (void)cl_setting_set(key, fs_settings[i].values[(j + 1) % n]);
-        if (strcmp(key, "mouse") == 0) {
-            (void)mouse_apply(a);
-        }
-        if (strcmp(key, "tuiMode") == 0) {
-            int full = strcmp(fs_settings[i].values[(j + 1) % n], "fullscreen") == 0;
-            (void)tui_render_fullscreen(a->r, full, a->cols, a->rows);
-            (void)snprintf(a->status, sizeof a->status, "TUI mode: %s", full ? "fullscreen" : "regular");
-        }
-        fs_apply(a);
-        return;
-    }
-}
-
-static void settings_open(app *a, int sel) {
-    char label[320], *v;
-    int scoped = 0;
-    ov_open(a, OV_SETTINGS, "Settings  (up/down \xc2\xb7 enter: change \xc2\xb7 esc: close)",
-            "Kept in ~/.pic/pic.sqlite; a new request picks them up.");
-    (void)snprintf(label, sizeof label, "%-26s %s", "Default model", a->default_model);
-    ov_add(a, label, "defaultModel", 0);
-    v = cl_setting("defaultThinkingLevel");
-    (void)snprintf(label, sizeof label, "%-26s %s", "Default thinking level", pic_thinking_index(v) >= 0 ? v : "medium");
-    free(v);
-    ov_add(a, label, "defaultThinkingLevel", 0);
-    v = cl_setting("piSessionFiles");
-    (void)snprintf(label, sizeof label, "%-26s %s", "Pi session files", v && strcmp(v, "1") == 0 ? "true" : "false");
-    free(v);
-    ov_add(a, label, "piSessionFiles", 0);
-    (void)snprintf(label, sizeof label, "%-26s %s", "Hide thinking", a->hide_thinking ? "true" : "false");
-    ov_add(a, label, "hideThinking", 0);
-    for (size_t i = 0; i < sizeof fs_settings / sizeof fs_settings[0]; i++) {
-        char *val = fs_setting(fs_settings[i].key);
-        (void)snprintf(label, sizeof label, "%-26s %s", fs_settings[i].label, val ? val : "");
-        free(val);
-        ov_add(a, label, fs_settings[i].key, 0);
-    }
-    {
-        (void)snprintf(label, sizeof label, "%-26s %s", "Auto-compact", cl_compaction_enabled(a->model) ? "true" : "false");
-        ov_add(a, label, "autocompact", 0);
-    }
-    (void)cl_scoped_each(count_pattern, &scoped);
-    if (scoped) {
-        (void)snprintf(label, sizeof label, "%-26s %d patterns", "Scoped models (Ctrl+P)", scoped);
-    } else {
-        (void)snprintf(label, sizeof label, "%-26s every model with a key", "Scoped models (Ctrl+P)");
-    }
-    ov_add(a, label, "scopedModels", 0);
-    v = theme_setting(a);
-    (void)snprintf(label, sizeof label, "%-26s %s", "Theme", v && *v ? v : "system");
-    free(v);
-    ov_add(a, label, "theme", 0);
-    ov_refilter(a);
-    a->ov_sel = sel;
 }
 
 /* The theme picker: moving over a row previews that theme at once; enter keeps it (saved as the `theme`
@@ -5770,7 +5677,7 @@ static void share_run(app *a) {
 
 /* Enter on the chosen row. */
 static void ov_enter(app *a) {
-    int row = a->ov_m ? (int)a->ov_order[a->ov_sel] : -1, sel = a->ov_sel;
+    int row = a->ov_m ? (int)a->ov_order[a->ov_sel] : -1;
     char id[200];
     if (row < 0) {
         return;
@@ -5794,40 +5701,6 @@ static void ov_enter(app *a) {
     }
     (void)snprintf(id, sizeof id, "%s", a->ov_id[row]);
     switch (a->ov) {
-    case OV_SETTINGS:
-        if (strcmp(id, "defaultModel") == 0) {
-            ov_free(a);
-            notice(a, DIM, remember_model() ? "pick a model; new conversations start on the one you last chose"
-                                         : "pick a model; ctrl+s in the picker saves it as the default");
-            open_models(a, NULL);
-            return;
-        } else if (strcmp(id, "defaultThinkingLevel") == 0) {
-            char *v = cl_setting("defaultThinkingLevel");
-            int at = pic_thinking_index(v) >= 0 ? pic_thinking_index(v) : pic_thinking_index("medium");
-            free(v);
-            (void)cl_setting_set("defaultThinkingLevel", pic_thinking_names[(at + 1) % PIC_THINKING_LEVELS]);
-        } else if (strcmp(id, "piSessionFiles") == 0) {
-            char *v = cl_setting("piSessionFiles");
-            (void)cl_setting_set("piSessionFiles", v && strcmp(v, "1") == 0 ? "0" : "1");
-            free(v);
-        } else if (strcmp(id, "hideThinking") == 0) {
-            a->hide_thinking = !a->hide_thinking;
-            (void)cl_setting_set("hideThinking", a->hide_thinking ? "true" : "false");
-            redraw_transcript(a);
-        } else if (strcmp(id, "autocompact") == 0) { /* Pi's compaction.enabled */
-            (void)cl_setting_set_json("compaction", "$.enabled", cl_compaction_enabled(a->model) ? "false" : "true");
-        } else if (strcmp(id, "scopedModels") == 0) {
-            scoped_open(a);
-            return;
-        } else if (strcmp(id, "theme") == 0) {
-            theme_open(a);
-            return;
-        } else {
-            fs_cycle(a, id);
-        }
-        a->lvl_for[0] = '\0';
-        settings_open(a, sel);
-        break;
     case OV_SCOPED:
         a->ov_on[row] = (unsigned char)!a->ov_on[row];
         break;
@@ -6105,15 +5978,9 @@ static void overlay_key(app *a, const tui_key *k) {
         break;
     case TUI_KEY_ESC:
     case TUI_KEY_CTRL_C:
-        if (a->ov == OV_THEME) { /* the earlier theme comes back, and Pi's settings list */
+        if (a->ov == OV_THEME) { /* the earlier theme comes back (and the settings panel, when it opened this) */
             theme_use(a, a->theme_prev);
             ov_free(a);
-            settings_open(a, 0);
-            for (int i = 0; i < (int)a->ov_m; i++) {
-                if (strcmp(a->ov_id[a->ov_order[i]], "theme") == 0) {
-                    a->ov_sel = i;
-                }
-            }
             break;
         }
         if (a->ov == OV_SUMMARY) { /* Pi: back to the tree */
@@ -6225,7 +6092,8 @@ static void cycle_model(app *a, int dir) {
 static const struct {
     const char *name, *hint, *what;
 } commands[] = {
-    {"settings", "", "open the settings menu"},
+    {"settings", "", "open the settings, even while a reply runs"},
+    {"config", "", "open the settings (Claude Code's name for /settings)"},
     {"model", "[provider/model]", "select a model"},
     {"scoped-models", "", "choose the models Ctrl+P cycles"},
     {"thinking", "[level]", "set the thinking level"},
@@ -7919,8 +7787,8 @@ static void app_command(app *a, char *line) {
         }
     } else if (strcmp(line, "/copy") == 0) {
         copy_last(a);
-    } else if (strcmp(line, "/settings") == 0) {
-        settings_open(a, 0);
+    } else if (strcmp(line, "/settings") == 0 || strcmp(line, "/config") == 0) {
+        stg_open(a, NULL);
     } else if (strcmp(line, "/scoped-models") == 0) {
         scoped_open(a);
     } else if (strcmp(line, "/thinking") == 0) {
@@ -8129,6 +7997,10 @@ static void submit_mode(app *a, char *msg, int follow, const tui_attachment *ima
     if (a->branch_custom) { /* the custom prompt for a branch summary */
         a->branch_custom = 0;
         tree_go(a, 1, msg);
+        return;
+    }
+    if (strcmp(msg, "/settings") == 0 || strcmp(msg, "/config") == 0) { /* at once, even while a reply runs */
+        stg_open(a, NULL);
         return;
     }
     if (run_bang(a, msg)) {
@@ -8367,7 +8239,7 @@ static int mouse_auto(void) {
 
 /* The mouse setting, at start and when /settings changes it. 1 when auto left the mouse to the terminal. */
 static int mouse_apply(app *a) {
-    char *v = fs_setting("mouse");
+    char *v = cl_effective("mouse");
     int automatic = !v || strcmp(v, "auto") == 0;
     a->mouse_on = automatic ? mouse_auto() : strcmp(v, "off") != 0;
     a->mouse_released = 0;
@@ -8538,6 +8410,186 @@ static void clipboard_paste(app *a) {
         break;
     }
     tui_clip_free(&c);
+}
+
+/* ---- the settings panel (tui/panel.h) ------------------------------------------ */
+
+/* A change to a setting the interface applies at once: made in the panel or, while it is open, elsewhere. */
+static void stg_apply(app *a, const tui_setting *was, const tui_setting *now) {
+    const char *id = now->id, *v = now->value;
+    if (was && strcmp(was->value, now->value) == 0) {
+        return;
+    }
+    if (strcmp(id, "hideThinking") == 0) {
+        int hide = strcmp(v, "true") == 0;
+        if (hide != a->hide_thinking) {
+            a->hide_thinking = hide;
+            redraw_transcript(a);
+        }
+    } else if (strcmp(id, "tuiMode") == 0) {
+        int full = strcmp(v, "fullscreen") == 0;
+        if (full != tui_render_is_fullscreen(a->r)) {
+            (void)tui_render_fullscreen(a->r, full, a->cols, a->rows);
+            (void)snprintf(a->status, sizeof a->status, "TUI mode: %s", full ? "fullscreen" : "regular");
+        }
+    } else if (strcmp(id, "theme") == 0) {
+        if (!a->theme_cli[0]) {
+            theme_use(a, v);
+        }
+    } else if (strcmp(id, "mouse") == 0) {
+        (void)mouse_apply(a);
+    } else if (strcmp(id, "hyperlinks") == 0 || strncmp(id, "fullscreen", 10) == 0) {
+        fs_apply(a);
+    } else if (strcmp(id, "defaultThinkingLevel") == 0) {
+        a->lvl_for[0] = '\0'; /* worked out again for the model */
+    }
+}
+
+/* Reads the list again (only when it changed, unless all): applies what changed, and tells an open field
+ * when its setting changed under it. */
+static void stg_load(app *a, int all) {
+    char members[64] = "", *data;
+    tui_settings fresh = {NULL, 0, -1};
+    int rc;
+    if (!all && a->sp.l.version >= 0) {
+        (void)snprintf(members, sizeof members, "\"since\":%lld", a->sp.l.version);
+    }
+    a->sp.at = now_ms();
+    data = cl_ask("get_settings", members, NULL, 0);
+    rc = tui_settings_parse(data, &fresh);
+    free(data);
+    if (rc != 0) {
+        return;
+    }
+    for (size_t i = 0; i < fresh.n; i++) {
+        tui_setting *s = &fresh.s[i];
+        const tui_setting *was = tui_settings_get(&a->sp.l, s->id);
+        if (strcmp(s->id, "defaultModel") == 0 && !s->value[0] && a->default_model[0]) { /* pic's own, named */
+            free(s->value);
+            s->value = strdup(a->default_model);
+            if (!s->value) {
+                tui_settings_free(&fresh);
+                return;
+            }
+        }
+        if (a->sp.l.n) {
+            stg_apply(a, was, s);
+        }
+        if (a->sp.p.field && was && strcmp(s->id, a->sp.p.sel) == 0 && strcmp(was->value, s->value) != 0) {
+            char shown[200];
+            tui_setting_shown(s, shown, sizeof shown);
+            (void)snprintf(a->sp.p.note, sizeof a->sp.p.note, "changed elsewhere to %s; enter saves yours", shown);
+            a->sp.p.note_err = 0;
+        }
+    }
+    tui_settings_free(&a->sp.l);
+    a->sp.l = fresh;
+}
+
+/* Opens the panel on row ID (NULL: where it was last), over whatever is open; nothing under it changes. */
+static void stg_open(app *a, const char *id) {
+    char sel[64];
+    (void)snprintf(sel, sizeof sel, "%s", id ? id : a->sp.p.sel);
+    tui_settings_free(&a->sp.l);
+    a->sp.l.version = -1;
+    memset(&a->sp.p, 0, sizeof a->sp.p);
+    stg_load(a, 1);
+    if (!a->sp.l.n) {
+        notice(a, RED, "the settings could not be read");
+        return;
+    }
+    tui_panel_select(&a->sp.p, &a->sp.l, sel);
+    a->sp.on = 1;
+}
+
+static void stg_close(app *a) {
+    a->sp.on = 0;
+    a->sp.p.field = 0;
+    a->sp.p.filter[0] = '\0';
+    a->sp.p.note[0] = '\0';
+    tui_settings_free(&a->sp.l);
+}
+
+/* Saves ID (VALUE NULL: back to the default) and shows what a re-read gives, never what was hoped. */
+static void stg_save(app *a, const char *id, const char *value) {
+    char err[300] = "", *k = cl_member("key", id), *v = cl_member("value", value), *members = NULL, *data = NULL;
+    if (strcmp(id, "scopedModels") == 0 && !value) { /* its patterns are kept on their own */
+        data = cl_scoped_set(NULL, 0) == 0 ? strdup("null") : NULL;
+        (void)snprintf(err, sizeof err, "could not clear the scoped models");
+    } else if (k && v && (members = malloc(strlen(k) + strlen(v) + 2)) != NULL) {
+        (void)snprintf(members, strlen(k) + strlen(v) + 2, "%s,%s", k, v);
+        if (strcmp(id, "theme") == 0) {
+            a->theme_cli[0] = '\0'; /* a theme chosen here outlasts --theme */
+        }
+        data = cl_ask("set_setting", members, err, sizeof err);
+    }
+    if (data) {
+        a->sp.p.field = 0;
+        a->sp.p.note[0] = '\0';
+    } else {
+        (void)snprintf(a->sp.p.note, sizeof a->sp.p.note, "not saved: %s", err[0] ? err : "pic could not answer");
+        a->sp.p.note_err = 1;
+    }
+    free(data);
+    free(members);
+    free(k);
+    free(v);
+    stg_load(a, 0);
+}
+
+/* A row whose value is chosen in a picker of its own: the panel closes for it, and comes back on that row
+ * when the picker closes (stg_tick). */
+static void stg_pick(app *a, const char *id) {
+    (void)snprintf(a->sp.back, sizeof a->sp.back, "%s", id);
+    stg_close(a);
+    if (strcmp(id, "defaultModel") == 0) {
+        notice(a, DIM, remember_model() ? "pick a model; new conversations start on the one you last chose"
+                                       : "pick a model; ctrl+s in the picker saves it as the default");
+        open_models(a, NULL);
+    } else if (strcmp(id, "scopedModels") == 0) {
+        scoped_open(a);
+    } else if (strcmp(id, "theme") == 0) {
+        theme_open(a);
+    } else {
+        a->sp.back[0] = '\0';
+    }
+}
+
+/* Every key and paste while the panel is open, as decoded: none reaches the editor, a picker or the
+ * running request. Esc and Ctrl+C close it and never interrupt. */
+static void stg_key(app *a, const tui_key *k) {
+    tui_panel_act act;
+    a->esc_at = 0;
+    a->ctrl_c_armed = 0;
+    if (k->kind == TUI_KEY_MOUSE) {
+        return;
+    }
+    if (a->km && tui_keymap_has(a->km, "app.settings.open", k)) {
+        stg_close(a);
+        return;
+    }
+    (void)tui_panel_key(&a->sp.p, &a->sp.l, k, &act);
+    switch (act.what) {
+    case TUI_PANEL_CLOSE: stg_close(a); break;
+    case TUI_PANEL_SET: stg_save(a, act.id, act.value); break;
+    case TUI_PANEL_RESET: stg_save(a, act.id, NULL); break;
+    case TUI_PANEL_PICK: stg_pick(a, act.id); break;
+    default: break;
+    }
+}
+
+/* Each turn of the loop: the open panel re-reads a changed list; a picker it opened, once closed, gives the
+ * panel back. */
+static void stg_tick(app *a) {
+    if (a->sp.on && now_ms() - a->sp.at >= STG_POLL_MS) {
+        stg_load(a, 0);
+    }
+    if (!a->sp.on && a->sp.back[0] && !a->mp_open && !a->ov && !a->ep && !a->lg) {
+        char id[64];
+        (void)snprintf(id, sizeof id, "%s", a->sp.back);
+        a->sp.back[0] = '\0';
+        stg_open(a, id);
+    }
 }
 
 /* ---- Ctrl+R: reverse search through the prompt history ---------------------- */
@@ -8949,6 +9001,10 @@ static void on_key(app *a, tui_key *k) {
             }
             return;
         }
+        if (k->action == TUI_ACT_SETTINGS_OPEN) { /* the loop opens it first; a key bound here alone */
+            stg_open(a, NULL);
+            return;
+        }
         if (k->action == TUI_ACT_MOUSE_TOGGLE) { /* pic's alt+m */
             mouse_set(a, -1);
             return;
@@ -9172,7 +9228,7 @@ int pic_tui_main(const pic_tui_options *o) {
     fs_apply(&a);
     int mouse_left = mouse_apply(&a), full;
     {
-        char *mode = o->tui_mode ? strdup(o->tui_mode) : fs_setting("tuiMode");
+        char *mode = o->tui_mode ? strdup(o->tui_mode) : cl_effective("tuiMode");
         const char *term = getenv("TERM");
         int dumb = term && strcmp(term, "dumb") == 0; /* no alternate screen to draw on: inline */
         full = !dumb && (!mode || strcmp(mode, "regular") != 0);
@@ -9263,6 +9319,9 @@ int pic_tui_main(const pic_tui_options *o) {
         if ((a.refreshing || a.keychk_on) && timeout < 0) {
             timeout = 250; /* notice the refresh ending */
         }
+        if (a.sp.on && (timeout < 0 || timeout > STG_POLL_MS)) {
+            timeout = STG_POLL_MS; /* a setting changed elsewhere */
+        }
         if (a.working) {
             timeout = 80; /* the spinner */
         }
@@ -9320,6 +9379,19 @@ int pic_tui_main(const pic_tui_options *o) {
             if (a.mouse_released && k.kind != TUI_KEY_MOUSE && !(a.km && tui_keymap_has(a.km, "app.mouse.toggle", &k))) {
                 mouse_take_back(&a); /* and the key does what it does */
             }
+            /* The settings panel is above everything: it takes every key while open, and its key opens it
+             * over anything, a running reply, a picker or the search box included. */
+            if (a.sp.on) {
+                stg_key(&a, &k);
+                free(k.paste);
+                continue;
+            }
+            if (a.km && tui_keymap_has(a.km, "app.settings.open", &k)) {
+                a.esc_at = 0;
+                stg_open(&a, NULL);
+                free(k.paste);
+                continue;
+            }
             if (tui_render_search_active(a.r) && search_key(&a, &k)) {
                 free(k.paste);
                 continue;
@@ -9359,6 +9431,7 @@ int pic_tui_main(const pic_tui_options *o) {
         rcp_tick(&a);
         fw_tick(&a);
         kp_tick(&a);
+        stg_tick(&a);
     }
     if (a.lg == LG_WAIT) { /* quitting under a sign-in: it closes its listener and ends */
         (void)kill(a.lg_child.pid, SIGTERM);
@@ -9434,6 +9507,7 @@ done:
     }
     pick_free(&a);
     ov_free(&a);
+    tui_settings_free(&a.sp.l);
     app_models_free(&a);
     free(a.last_reply);
     bash_settle(&a);
