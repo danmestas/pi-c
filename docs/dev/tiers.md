@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 55 |
-| bundled | 67 |
+| bundled | 69 |
 | client | 40 |
 | root | 1 |
 | data | 6 |
@@ -131,6 +131,8 @@ Generated; do not edit between the markers.
 | `src/main.c` | root | - | durability | composition root: the one place allowed to name everything |
 | `src/mcp.c` | bundled | tool | vendor | the MCP client: servers as rows with sealed values, their tools in the registry, pic mcp |
 | `src/mcp.h` | bundled | tool | vendor | MCP client interface |
+| `src/mcp_stdio.c` | bundled | tool | os | the MCP stdio transport on a host: a server program in its own process group, lines on its pipes |
+| `src/mcp_stdio.h` | bundled | tool | os | MCP stdio transport interface |
 | `src/mcp_wire.c` | bundled | tool | vendor | the MCP protocol: the 2026-07-28 revision, the 2025 handshake, streamable HTTP, the stdio seam |
 | `src/mcp_wire.h` | bundled | tool | vendor | MCP protocol interface |
 | `src/model.c` | core | model | pi | the model seam: asks the registered model source what a name means and its price; Pi's thinking-level rules |

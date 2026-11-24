@@ -23,6 +23,7 @@
 #include "cred.h"
 #include "endpoints.h"
 #include "mcp.h"
+#include "mcp_stdio.h"
 #include "keyhealth.h"
 #include "keyprobe.h"
 #include "help.h"
@@ -3854,6 +3855,7 @@ int main(int argc, char **argv) {
     if (bench_options() != 0) {
         return 2;
     }
+    pic_mcp_pipe_register(&pic_mcp_host_pipes); /* stdio MCP servers, as programs (mcp_stdio.c) */
     (void)pic_mcp_register(); /* the MCP servers' tools, from their saved lists (mcp.c) */
     { /* Pi's tool selection: --tools, --exclude-tools, --no-tools, --no-builtin-tools, the defaultTools setting */
         char *saved = setting("defaultTools"), err[256];

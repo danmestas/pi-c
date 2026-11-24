@@ -104,6 +104,13 @@ revision's errors (-32020, -32021, -32022); a cached current revision that a ser
 speaks is noticed on the refused request, which is then asked again. A 2025 session id is kept for
 the connection only (`pic_http_resp.want`) and ended with DELETE.
 
+A stdio server goes through the pipe seam in `mcp_wire.h` (`pic_mcp_pipe_ops`), which the
+composition root fills with `mcp_stdio.c` on a host; without it a stdio server is refused.
+`pic_executor` is not used: its `run` and `spawn` are one-shot, and a server needs a pipe held
+across calls. Its tools are `sequential`, so a reply's calls to it run in pic itself, one by one,
+on one process kept for the rest of the request and stopped at exit (stdin closed, then SIGTERM and
+SIGKILL to its group); it is reported to `pic ps` as kind `mcp`.
+
 ## Where the manual's facts are kept
 
 - Lapse compaction: `pic_generation.reason` (`lapse`), `idle_seconds` and `context_tokens`. Every cold
