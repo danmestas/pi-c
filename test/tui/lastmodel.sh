@@ -75,8 +75,6 @@ printf 'PASS: --model saves nothing\n'
 drive slash <<'EOF2'
 expect pic fake/m
 send /model good/n\r
-wait 200
-send \r
 expect model good/n; new conversations start on it
 send \x10
 expect model

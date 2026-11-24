@@ -156,19 +156,17 @@ send \t
 send haiku-5-5
 expect claude-haiku-5-5  [anthropic]
 send \r
-wait 200
-send \r
 expect model anthropic/claude-haiku-5-5
 send \ep
 expect Select a model
 send fake
-expect m [fake]
+expect →   fake/m
 send \r
 expect model fake/m
 send \ep
 expect Select a model
 send fake
-expect ✓ m [fake]
+expect ✓ fake/m
 send \x13
 expect already saved
 send /copy\r
@@ -607,7 +605,7 @@ expect model
 send \ep
 expect Select a model
 send fake/m
-expect m [fake]
+expect →   fake/m
 send \r
 expect model fake/m
 expect fake/m

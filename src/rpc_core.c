@@ -1,13 +1,15 @@
 /* Core's own RPC commands for a client (rpc.h): the user's settings, trust,
- * Ctrl+P's scope, bug reports, paired phones, whether hooks are configured
- * and process records. The terminal interface reaches core state only
+ * Ctrl+P's scope, the models used lately, bug reports, paired phones, whether
+ * hooks are configured and process records. The terminal interface reaches core state only
  * through these and the other registered commands. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "hooks.h"
+#include "pic.h"
 #include "procs.h"
 #include "rpc.h"
 #include "settings.h"
@@ -229,6 +231,65 @@ static int rc_get_scoped(pic_rpc_call *c) {
     return rc_done(c, t);
 }
 
+/* The workspaces whose journals say which models were used lately: the most recently used ones. */
+#define RC_RECENT_WORKSPACES 10
+
+/* get_recent_models [limit]: {"models": [{"model", "usedMs"}]}, the models conversations were sent to,
+ * the latest use first, from the journals of the workspaces used last (this one among them). */
+static int rc_get_recent(pic_rpc_call *c) {
+    char *lim = pic_rpc_text(c, "$.limit"), err[256];
+    long limit = lim ? strtol(lim, NULL, 10) : 10;
+    sqlite3 *u = pic_userdb(err, sizeof err), *mem = NULL;
+    sqlite3_stmt *q = NULL, *add = NULL, *out = NULL;
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    int n = 0;
+    free(lim);
+    sqlite3_str_appendall(t, "{\"models\":[");
+    if (u && sqlite3_open(":memory:", &mem) == SQLITE_OK &&
+        sqlite3_exec(mem, "CREATE TABLE r(model TEXT PRIMARY KEY, ms INTEGER NOT NULL)", NULL, NULL, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(mem, "INSERT INTO r VALUES(?1, ?2) ON CONFLICT(model) DO UPDATE SET ms = max(ms, excluded.ms)", -1,
+                           &add, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(u, "SELECT journal FROM picu_workspace ORDER BY last_used_ms DESC LIMIT ?1", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int(q, 1, RC_RECENT_WORKSPACES);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *db = (const char *)sqlite3_column_text(q, 0);
+            pic_store s;
+            sqlite3_stmt *m = NULL;
+            if (!db || access(db, R_OK) != 0) {
+                continue; /* gone */
+            }
+            if (pic_open_narrow(&s, db) == 0 &&
+                sqlite3_prepare_v2(s.db,
+                                   "SELECT u.model, max(s.updated_ms) FROM pic_submission u JOIN pic_session s ON s.id = u.session_id"
+                                   " WHERE u.model IS NOT NULL GROUP BY u.model",
+                                   -1, &m, NULL) == SQLITE_OK) {
+                while (sqlite3_step(m) == SQLITE_ROW) {
+                    sqlite3_bind_text(add, 1, (const char *)sqlite3_column_text(m, 0), -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_int64(add, 2, sqlite3_column_int64(m, 1));
+                    (void)sqlite3_step(add);
+                    sqlite3_reset(add);
+                }
+            }
+            sqlite3_finalize(m);
+            pic_close(&s);
+        }
+        if (sqlite3_prepare_v2(mem, "SELECT model, ms FROM r ORDER BY ms DESC, model LIMIT ?1", -1, &out, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(out, 1, limit > 0 ? limit : 10);
+            while (sqlite3_step(out) == SQLITE_ROW) {
+                sqlite3_str_appendall(t, n++ ? ",{\"model\":" : "{\"model\":");
+                pic_rpc_quote(t, (const char *)sqlite3_column_text(out, 0));
+                sqlite3_str_appendf(t, ",\"usedMs\":%lld}", (long long)sqlite3_column_int64(out, 1));
+            }
+        }
+    }
+    sqlite3_finalize(out);
+    sqlite3_finalize(add);
+    sqlite3_finalize(q);
+    sqlite3_close(mem);
+    sqlite3_str_appendall(t, "]}");
+    return rc_done(c, t);
+}
+
 /* set_scoped_models patterns: replaces the scope ([] clears it). */
 static int rc_set_scoped(pic_rpc_call *c) {
     const char **v = NULL;
@@ -345,6 +406,7 @@ const pic_rpc_command pic_get_trust_rpc = {"get_trust", "whether a folder is tru
 const pic_rpc_command pic_set_trust_rpc = {"set_trust", "trusts a folder or not", CORE, rc_set_trust};
 const pic_rpc_command pic_get_scoped_rpc = {"get_scoped_models", "Ctrl+P's model scope", CORE, rc_get_scoped};
 const pic_rpc_command pic_set_scoped_rpc = {"set_scoped_models", "replaces Ctrl+P's model scope", CORE, rc_set_scoped};
+const pic_rpc_command pic_get_recent_rpc = {"get_recent_models", "the models used lately", CORE, rc_get_recent};
 const pic_rpc_command pic_report_bug_rpc = {"report_bug", "keeps a bug report", CORE, rc_report_bug};
 const pic_rpc_command pic_get_phones_rpc = {"get_remote_phones", "how many phones are paired", CORE, rc_get_phones};
 const pic_rpc_command pic_get_hooks_rpc = {"get_hooks", "whether hooks are configured", CORE, rc_get_hooks};

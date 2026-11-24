@@ -3483,7 +3483,7 @@ static const pic_rpc_command *const rpc_commands[] = {
     &pic_rewind_rpc,      &pic_models_rpc,      &pic_commands_rpc,    &main_get_credentials, &main_set_credential, &main_add_credential, &main_check_credentials,
     &pic_providers_rpc,   &pic_context_rpc,     &pic_files_rpc,       &pic_help_rpc,         &pic_changelog_rpc,
     &pic_compaction_settings_rpc, &pic_get_setting_rpc, &pic_set_setting_rpc, &pic_get_settings_rpc, &pic_get_trust_rpc, &pic_set_trust_rpc,
-    &pic_get_scoped_rpc,  &pic_set_scoped_rpc,  &pic_report_bug_rpc,  &pic_get_phones_rpc,   &pic_get_hooks_rpc,
+    &pic_get_scoped_rpc,  &pic_set_scoped_rpc,  &pic_get_recent_rpc,  &pic_report_bug_rpc,  &pic_get_phones_rpc,   &pic_get_hooks_rpc,
     &pic_proc_start_rpc,  &pic_proc_end_rpc,    &pic_get_endpoints_rpc, &pic_add_endpoint_rpc, &pic_remove_endpoint_rpc,
     &pic_refresh_endpoints_rpc};
 
@@ -4123,7 +4123,7 @@ int main(int argc, char **argv) {
                 (void)snprintf(note, sizeof note,
                                "No key yet: /login, or export a provider key such as OPENROUTER_API_KEY.");
             } else if (strcmp(model_why, "from --model") != 0) {
-                (void)snprintf(note, sizeof note, "model %s (%s; Alt+P to change)", name, model_why);
+                (void)snprintf(note, sizeof note, "model %s (%s; /model to change)", name, model_why);
             }
             t.model_note = note[0] ? note : NULL;
         }

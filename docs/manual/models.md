@@ -14,7 +14,7 @@ signed in to with a subscription ([sign-in](sign-in.md)). Other providers go in 
 ## Choosing a model
 
 `--model provider/id` picks the model for one command and saves nothing. In the terminal interface,
-Alt+P or `/model` opens the picker, `/model NAME` switches, and Ctrl+P cycles models; whichever you
+`/model` opens the picker, `/model NAME` switches, and Ctrl+P cycles models; whichever you
 choose, the next new conversation, `pic ask` and `pic -p` start on it, and the first line says so
 (`your last choice`). pic says this once, not at every Ctrl+P step. A model changed by a client of
 `pic --mode rpc`, or from a phone through `pic remote`, saves nothing. To keep a fixed default
@@ -55,12 +55,43 @@ is passed over. The terminal interface says which model and why on its first scr
 on stderr: `model openrouter/deepseek/deepseek-v4.1-flash (OPENROUTER_API_KEY is set; anthropic's
 key was refused)`. A saved default or last choice is always kept; when its key failed last time the line says so.
 
-The picker shows each model's price per million tokens, input/output, and marks a provider with no
-key, a refused key, no credit left, a rate limit or a ChatGPT plan. Models with no key appear once
-you type, after the ones you can use; exact and prefix matches come first. Choosing one with no key
-opens its login when you send. If the new model does not offer the
-thinking level you had, the line names the level it uses instead. `pic models --json` carries the
-same mark as `key`.
+## The picker
+
+The picker opens in the same place as [the settings panel](settings-panel.md): a box over the
+conversation in fullscreen, the rows above the footer otherwise. It opens at any time, while a reply
+streams too. The reply keeps arriving and keeps its model; a model you choose then is used from the
+next message, and the picker says so before you press Enter. While it is open your keys go to it
+alone, never to the editor or the reply; Esc or Ctrl+C closes it without stopping anything. Where
+fullscreen has the mouse, the wheel moves the selection and a click selects a model.
+
+With nothing typed, the picker shows a short list of suggestions (below), the model in use ticked
+and selected, and ends with "type to search all N models". Each row has the model's id, its name,
+its price per million tokens (input/output) and a mark: default, no key, key refused, out of credit,
+rate-limited, ChatGPT plan, or the endpoint it came from. Under the list are the selected model's
+context size and what Enter will do. Typing searches every model, those with no key too, after the
+ones you can use; exact and prefix matches come first. When nothing matches the picker says so and
+stays open. Enter uses the selected model; choosing one with no key opens its login when you send.
+If the new model does not offer the thinking level you had, the line names the level it uses
+instead. `pic models --json` carries the same mark as `key`.
+
+### Which models the picker suggests
+
+1. The model in use and your default, then the models you sent to lately, newest first, from this
+   workspace's conversations and those of the workspaces you used last ("In use and recent").
+2. Then, for each provider whose key works, the newest model of each family, a few per provider:
+   dated snapshots and "latest" names count as one model, and an older generation gives way to the
+   newer one (Claude Opus 4.6, not 4.5).
+3. A provider that offers other labs' models, as OpenRouter does, shows only its well-known
+   flagships (Claude Opus and Sonnet, GPT, Gemini Pro, DeepSeek Flash, Grok, Kimi and GLM, each at
+   its newest) and the ones you used.
+
+Models whose key was refused, is out of credit or is rate-limited show only when you type, unless
+one is the model in use.
+
+`/model NAME` switches at once when one model clearly matches: the only one named exactly, or the
+only one with a key whose name has NAME in it (`/model haiku-5-5`). With several it opens the picker
+on them; with none it opens the picker saying so. In the slash menu, Enter on the only model it
+offers, or on one chosen with the arrows, switches to it.
 
 ## Saved endpoints
 

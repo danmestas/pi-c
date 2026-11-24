@@ -66,6 +66,7 @@ mode](../manual/rpc.md).
 | `set_trust` | pic's: `path`, `trusted` |
 | `get_scoped_models` | pic's: `data.patterns`, Ctrl+P's scope |
 | `set_scoped_models` | pic's: `patterns` replaces the scope; `[]` clears it |
+| `get_recent_models` | pic's: `limit` (10); `data.models`, each `model` and `usedMs`, the latest use first, from the journals of the workspaces used last |
 | `report_bug` | pic's: `description` (and `workspace`, `session`, `model`); kept on this machine; `data.id` |
 | `get_remote_phones` | pic's: `data.count`, the phones paired for remote control |
 | `get_hooks` | pic's: `data.configured`, whether any hook is configured |
