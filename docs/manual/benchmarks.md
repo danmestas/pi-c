@@ -20,6 +20,18 @@ Three switches help compare runs of pic against each other:
   request the invocation admits. `pic usage --by-trial [--json]` sums each arm's requests, input,
   output, cache read and cache write tokens, and cost, summary requests included. Pi's session
   format has no place for it on a message, so the Pi export leaves it out.
+- **A verdict per request.** A trusted workspace's `.pic/verify.json`, `{"command": "make test"}`,
+  names a command that says whether the work passed. pic runs it once when a request is about to
+  end answered, after its Stop hooks let the reply stand: in the workspace with `/bin/sh -c`, with
+  `PIC_VERIFY=1` added to pic's environment, for at most `--exec-timeout` (600 s), killed with its
+  process group on Ctrl-C or when pic dies. Exit 0 is a pass, anything else a fail;
+  a request that did not end answered has no verdict. The verdict is kept with the request, and a
+  crash while the command runs leaves it unknown: the command is never run again for that request.
+  Once any request has a verdict, `pic usage --by-trial` adds `passed` and `failed` per arm (and
+  `unknown` when there is one), so a cheaper arm that fails more shows it; without a verify command
+  its output is as before. `pic log` ends a judged request with a line such as `(verify: failed,
+  exit 1)`, the terminal interface shows `verify: passed` under the reply, and `agent_end` carries
+  `"verdict"`. pic never writes the file; an untrusted workspace's is ignored.
 - **Tools.** `pic usage --by-tool [--json]` shows where a run's tool calls go: per tool, its calls and
   failures, and the requests that called it with their tokens and cost. A request that called two
   tools counts toward both, so the rows do not add up to the total.

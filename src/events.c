@@ -139,7 +139,7 @@ void pic_ev_line(pic_store *s, const char *json) {
 }
 
 void pic_ev_agent_end(pic_store *s, const char *request_key, const char *status, const char *error,
-                      const char *stop_reason) {
+                      const char *stop_reason, const char *verdict) {
     pic_events *e = s->events;
     if (!e) {
         return;
@@ -160,6 +160,10 @@ void pic_ev_agent_end(pic_store *s, const char *request_key, const char *status,
     if (stop_reason) {
         fputs(",\"stopReason\":", e->out);
         js(e->out, stop_reason);
+    }
+    if (verdict) {
+        fputs(",\"verdict\":", e->out);
+        js(e->out, verdict);
     }
     fputc('}', e->out);
     line_end(e);

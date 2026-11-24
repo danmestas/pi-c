@@ -43,6 +43,7 @@ Pi. See [the lookup order](../manual/credentials.md#the-lookup-order).
 | `PIC_NO_NATIVE_CLIPBOARD` | any | the terminal interface does not use the system clipboard tools |
 | `PIC_HOOK_OWNER` | id | set by the terminal interface for its request children, so `pic hooks end` ends what it began |
 | `PIC_HOOK` | 1 | set by pic in a hook's environment |
+| `PIC_VERIFY` | 1 | set by pic in the verify command's environment |
 | `PI_CACHE_RETENTION` | long | as Pi's: the prompt cache retention when the `cacheRetention` setting is not set |
 
 ## System

@@ -7,6 +7,9 @@ here.
 
 - A session is a conversation in the journal, not a file; `pic export --pi` writes Pi session lines
   when you need them.
+- A conversation can message another with the `send_message` tool, which Pi does not have. It is
+  offered by default beside Pi's four; `pic settings grapevine.sendMessage false` or `--tools
+  -send_message` leaves it out ([peers](peers.md)).
 - pic has no extensions. Subscription sign-in covers OpenAI's Sign in with ChatGPT and OpenRouter;
   Pi's other sign-ins reuse first-party client ids or are refused by their providers' terms, so pic
   leaves them out ([subscription sign-in](sign-in.md)).
@@ -20,6 +23,9 @@ here.
 - `--session-id ID` takes Pi's id rules (letters, digits, `.`, `_`, `-`, at most 63 bytes here) and
   joins the conversation with exactly that id, or creates it. Without the flag pic's own ids are
   eight hex digits. In `-p` and the terminal interface only.
+- A conversation has a title, its name or else its first prompt's first line, shown in the footer
+  and at the right of the prompt box's top border (as Claude Code shows a session's name); Pi
+  shows only a name there.
 - `/import` and `pic import` keep the text of a Pi session's messages, not its tool calls, images or
   other entries.
 - Settings are pic's own, in `~/.pic/pic.sqlite`; there are no project-level settings files.

@@ -35,11 +35,15 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 export ANTHROPIC_API_KEY=pic-grapevine-test-key PIC_PI_EXPORT=0
 n=0
 serve() { # SPEC...: a fresh server, journal and workspace
+    mkdir "$T/ws$((n + 1))"
+    DB="$T/j$((n + 1)).sqlite"
+    WS="$T/ws$((n + 1))"
+    reserve "$@"
+}
+reserve() { # SPEC...: a fresh server for the same journal and workspace
     [ -n "$spid" ] && kill "$spid" 2>/dev/null
     n=$((n + 1))
-    mkdir "$T/log$n" "$T/ws$n"
-    DB="$T/j$n.sqlite"
-    WS="$T/ws$n"
+    mkdir "$T/log$n"
     LOG="$T/log$n"
     "$SERVER" "$T/port$n" "$LOG" 90 "$@" &
     spid=$!
@@ -70,7 +74,7 @@ exists() { # FILE: wait up to 30s for it
         sleep 0.05
     done
 }
-q() { "$SQLITE3" "$DB" "$1"; }
+q() { "$SQLITE3" -cmd ".timeout 10000" "$DB" "$1"; } # waits out a pic's write lock instead of failing
 SQLITE3=${SQLITE3:-sqlite3}
 until_sql() { # SQL VALUE: wait up to 30s for the query to print VALUE
     i=0
@@ -93,6 +97,9 @@ finish() { # wait for pic; its status in rc
     pid=
 }
 count() { grep -cF -- "$2" "$1" || true; }
+# The bytes of text.sse up to its first text delta ("Hello"): served, then held, a reply that
+# streams and never ends.
+cut=$(awk '/text_delta/ { print total + length($0) + 2; exit } { total += length($0) + 1 }' "$S/text.sse")
 
 # A steer from another process reaches the running request once, after the
 # tool result; the same key and command again is the same row; the same key
@@ -194,8 +201,8 @@ while read -r line; do
 done < "$T/many"
 if pic send --session "$SID" steer 'one more' 2> "$T/full"; then fail "full: accepted the 101st"; fi
 grep -qF 'is full' "$T/full" || fail "full: $(cat "$T/full")"
-if pic send --session "$SID" '{"type":"prompt","message":"x"}' 2> "$T/kind"; then fail "kind: a prompt was accepted"; fi
-grep -qF 'the inbox takes steer, follow_up and abort, not prompt' "$T/kind" || fail "kind: $(cat "$T/kind")"
+if pic send --session "$SID" '{"type":"get_state"}' 2> "$T/kind"; then fail "kind: get_state was accepted"; fi
+grep -qF 'the inbox takes prompt, steer, follow_up and abort, not get_state' "$T/kind" || fail "kind: $(cat "$T/kind")"
 cp "$DB" "$T/old.sqlite"
 "$SQLITE3" "$T/old.sqlite" "UPDATE pic_meta SET value = '99' WHERE key = 'schema_version'"
 before=$("$SQLITE3" "$T/old.sqlite" "SELECT count(*) FROM pic_inbox")
@@ -204,6 +211,42 @@ grep -qF 'not at schema' "$T/schema" || fail "schema: $(cat "$T/schema")"
 [ "$("$SQLITE3" "$T/old.sqlite" "SELECT count(*) || value FROM pic_inbox, pic_meta WHERE key = 'schema_version'")" = "${before}99" ] ||
     fail "schema: the journal was changed"
 printf 'PASS: a full inbox, another schema and an unsupported command are refused\n'
+
+# A prompt through the inbox follows Pi's rules while a request runs: without streamingBehavior it
+# is refused at once, with "steer" it is a steer. Sent while nothing runs, it waits, and the next
+# request run there takes it as a follow-up: it runs after that request, once.
+serve "sse:$S/bash_hold.sse" "sse:$S/text.sse"
+hold
+[ "$(pic send --key p1 prompt 'no behavior')" = "refused p1" ] || fail "prompt: accepted while running with no behavior"
+q "SELECT response FROM pic_inbox WHERE msg_key = 'p1'" | grep -qF '"command":"prompt","success":false,"error":"Agent is already processing.' ||
+    fail "prompt: refusal $(q "SELECT response FROM pic_inbox WHERE msg_key = 'p1'")"
+pic send --key p2 '{"type":"prompt","message":"as a steer","streamingBehavior":"steer"}' > /dev/null || fail "prompt: steer send"
+until_sql "SELECT state FROM pic_inbox WHERE msg_key = 'p2'" delivered
+q "SELECT response FROM pic_inbox WHERE msg_key = 'p2'" | grep -qF '"command":"prompt","success":true' ||
+    fail "prompt: steer response $(q "SELECT response FROM pic_inbox WHERE msg_key = 'p2'")"
+touch "$WS/release"
+finish
+[ "$rc" = 0 ] || fail "prompt: exit $rc: $(cat "$T/err$n")"
+[ "$(count "$LOG/2.req" '{"role":"user","content":"as a steer"}')" = 1 ] || fail "prompt: steer not in request 2"
+[ "$(pic send --key p3 prompt 'while idle')" = "pending p3" ] || fail "prompt: idle send"
+[ "$(q "SELECT expires_ms - created_ms FROM pic_inbox WHERE msg_key = 'p3'")" = 86400000 ] || fail "prompt: idle expiry"
+pic --model fake/m ask --session "$SID" 'next' > /dev/null 2> "$T/next" || fail "prompt: next request: $(cat "$T/next")"
+[ "$(q "SELECT state FROM pic_inbox WHERE msg_key = 'p3'")" = delivered ] || fail "prompt: idle not delivered"
+[ "$(count "$LOG/4.req" '{"role":"user","content":"while idle"}')" = 1 ] || fail "prompt: idle prompt not run after: $(ls "$LOG")"
+[ "$(count "$LOG/3.req" 'while idle')" = 0 ] || fail "prompt: idle prompt ran inside the next request"
+[ "$(q "SELECT count(*) FROM pic_entry WHERE kind = 'user' AND body = 'while idle'")" = 1 ] || fail "prompt: idle entries"
+[ ! -e "$LOG/5.req" ] || fail "prompt: an extra request"
+pic check > /dev/null || fail "prompt: integrity"
+# pic --mode rpc delivers what waits when it next runs a request, as any pic does.
+[ "$(pic send --key p4 prompt 'for rpc')" = "pending p4" ] || fail "prompt: rpc send"
+printf '{"type":"prompt","message":"rpc asks"}\n' | pic --model fake/m --mode rpc --session "$SID" > "$T/rpc" 2> "$T/rpc.err" &
+rpid=$!
+until_sql "SELECT state FROM pic_inbox WHERE msg_key = 'p4'" delivered
+until_sql "SELECT count(*) FROM pic_entry WHERE kind = 'user' AND body = 'for rpc'" 1
+until_sql "SELECT count(*) FROM pic_submission WHERE status = 'admitted'" 0
+kill "$rpid" 2>/dev/null || :
+wait "$rpid" 2>/dev/null || :
+printf 'PASS: a prompt through the inbox: refused or a steer while a request runs, the next request after it when sent idle (pic --mode rpc too)\n'
 
 # With the watch disabled, the stat fallback still delivers during a tool call.
 serve "sse:$S/bash_hold.sse" "sse:$S/text.sse"
@@ -284,7 +327,9 @@ kill "$a1" "$a2" 2>/dev/null || :
 wait "$a1" 2>/dev/null || :
 wait "$a2" 2>/dev/null || :
 apids=
-types=$(sed -n 's/^{"type":"\([a-z_]*\)".*/\1/p' "$T/a1" | tr '\n' ' ')
+# The reply's streamed text (message_start and message_update for it) shows when a pass catches it.
+types=$(grep -v '^{"type":"message_update"\|^{"type":"message_start","message":{"role":"assistant"' "$T/a1" |
+    sed -n 's/^{"type":"\([a-z_]*\)".*/\1/p' | tr '\n' ' ')
 want="agent_start message_start message_end message_end tool_execution_start tool_execution_end message_end agent_end agent_start message_start message_end message_end agent_end "
 [ "$types" = "$want" ] || fail "attach: events: $types"
 grep -qF '{"type":"tool_execution_end","seq":3,"toolCallId":"toolu_hold","toolName":"bash","result":{"content":[{"type":"text","text":"held' "$T/a1" ||
@@ -386,8 +431,11 @@ apids=
 grep -qF '(abort delivered)' "$T/ab" || fail "idle -i abort: $(cat "$T/ab")"
 [ "$(q "SELECT status || ' ' || error FROM pic_submission ORDER BY id DESC LIMIT 1")" = "failed cancelled" ] || fail "idle -i abort: status"
 touch "$WS/release"
+printf '{"type":"prompt","message":"third"}\n' | pic --model fake/m attach -i --format text > "$T/jp" 2> "$T/jp.err" || fail "idle -i prompt: $(cat "$T/jp.err")"
+grep -qF '(starting a request)' "$T/jp" && grep -qF 'you: third' "$T/jp" && grep -qF '(done)' "$T/jp" || fail "idle -i prompt: $(cat "$T/jp")"
+[ "$(q "SELECT count(*) FROM pic_inbox WHERE json_extract(command, '\$.message') = 'third'")" = 0 ] || fail "idle -i prompt: went to the inbox"
 pic check > /dev/null || fail "idle -i: integrity"
-printf 'PASS: pic attach -i starts a request on an idle conversation, shows it, and /abort cancels it\n'
+printf 'PASS: pic attach -i starts a request on an idle conversation (from a line or Pi'"'"'s prompt), shows it, and /abort cancels it\n'
 
 # A request attach -i started that fails (here: no such model) is reported,
 # and what was sent to it meanwhile is not left waiting: attach exits.
@@ -408,10 +456,215 @@ grep -qF '(the request did not finish' "$T/fail" || fail "failed start: no error
     fail "failed start: a message left pending: $(q "SELECT msg_key, command FROM pic_inbox WHERE state = 'pending'")"
 printf 'PASS: a request attach -i started that fails is reported, and nothing is left waiting for it\n'
 
+# A follower that comes in mid-request (--from end) is told a request runs; the reply's text
+# streams to it from the owner's .live file before it is committed; the owner killed mid-reply is
+# reported interrupted, and when pic run takes the request up it is started again and ends.
+serve "sse:$S/bash_hold.sse" "hang:$S/text.sse:$cut" "sse:$S/text.sse"
+hold
+"$PIC" --db "$DB" --workspace "$WS" attach --session "$SID" --from end > "$T/live" 2> "$T/live.err" &
+apids=$!
+await "$T/live" '"type":"agent_start"'
+grep -qF "\"conversation\":\"$SID\"" "$T/live" || fail "live: agent_start: $(cat "$T/live")"
+pic sessions --json | grep -qF '"live":true' || fail "live: pic sessions --json: $(pic sessions --json)"
+touch "$WS/release"
+await "$T/live" '"delta":"Hello"'
+[ "$(sed -n 's/^{"type":"\([a-z_]*\)".*/\1/p' "$T/live" | tr '\n' ' ')" = "agent_start tool_execution_start tool_execution_end message_start message_update " ] ||
+    fail "live: events before the reply is committed: $(cat "$T/live")"
+grep -qF '{"type":"message_start","message":{"role":"assistant","content":[]}}' "$T/live" || fail "live: message_start"
+kill -9 "$pid"
+finish
+await "$T/live" '"status":"interrupted"'
+grep -qF '{"type":"agent_end","messages":[],"request":' "$T/live" || fail "live: interrupted: $(grep agent_end "$T/live")"
+"$PIC" --db "$DB" --workspace "$WS" --model fake/m run --session "$SID" > /dev/null 2> "$T/resume" || fail "live: resume: $(cat "$T/resume")"
+await "$T/live" '"status":"answered"'
+kill "$apids" 2>/dev/null || :
+wait "$apids" 2>/dev/null || :
+apids=
+[ "$(grep -c '^{"type":"agent_start"' "$T/live")" = 2 ] || fail "live: taken up again: $(cat "$T/live")"
+[ ! -s "$T/live.err" ] || fail "live: stderr: $(cat "$T/live.err")"
+pic check > /dev/null || fail "live: integrity"
+printf 'PASS: a follower from the end sees the running request, its streamed text, its owner'"'"'s death and its resumption\n'
+
+# The terminal on a conversation another pic is running: it shows the request running, a line
+# typed steers it, the reply streams in before it is committed, and when the owner is killed the
+# terminal offers to resume the request, which Enter does, here.
+if [ -n "${DRIVE:-}" ]; then
+    serve "sse:$S/bash_hold.sse" "hang:$S/text.sse:$cut" "sse:$S/text.sse"
+    hold
+    rm -f "$T/tui.in"
+    mkfifo "$T/tui.in"
+    "$DRIVE" "$T/tui.tx" 120 40 "$PIC" --db "$DB" --workspace "$WS" --model fake/m --tui-mode regular -c \
+        < "$T/tui.in" > "$T/tui.out" 2>&1 &
+    tp=$!
+    apids=$tp
+    exec 4> "$T/tui.in"
+    say() { printf '%s\n' "$@" >&4; }
+    say 'expect Running in another pic' 'send /resume\r' 'expect running in another pic' 'send \e' 'send steer from the terminal\r'
+    until_sql "SELECT state FROM pic_inbox WHERE json_extract(command, '\$.message') = 'steer from the terminal'" delivered
+    touch "$WS/release"
+    say 'expect Hello'
+    await "$LOG/2.req" 'steer from the terminal'
+    [ "$(q "SELECT count(*) FROM pic_submission")" = 1 ] || fail "tui: the steer started a request of its own"
+    kill -9 "$pid"
+    finish
+    say 'expect Enter to resume it here' 'send \r' 'expect world' 'send \x04\x04'
+    exec 4>&-
+    trc=0
+    wait "$tp" || trc=$?
+    apids=
+    [ "$trc" = 0 ] || fail "tui: driver exit $trc: $(cat "$T/tui.out")"
+    [ "$(q "SELECT status FROM pic_submission")" = answered ] || fail "tui: not resumed: $(q 'SELECT status FROM pic_submission')"
+    [ "$(count "$LOG/3.req" 'steer from the terminal')" = 1 ] || fail "tui: the resumed request lost the steer"
+    pic check > /dev/null || fail "tui: integrity"
+    printf 'PASS: the terminal on a conversation another pic runs shows it running and streaming, steers it, and resumes it when that pic dies\n'
+fi
+
+# Peers (stage 4). tool_sse NAME INPUT: a reply that calls tool NAME with the JSON INPUT.
+tool_sse() {
+    esc=$(printf '%s' "$2" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    printf 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":25,"output_tokens":1}}}\n\n'
+    printf 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_send","name":"%s","input":{}}}\n\n' "$1"
+    printf 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"%s"}}\n\n' "$esc"
+    printf 'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+    printf 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":40}}\n\n'
+    printf 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+}
+tool_sse send_message '{"to":"peer-b","message":"found it"}' > "$T/send_b.sse"
+tool_sse send_message '{"to":"peer-a","message":"thanks"}' > "$T/send_a.sse"
+peer() { "$PIC" --db "$DB" --workspace "$WS" --model fake/m "$@"; } # send_message is a default tool
+# A UserPromptSubmit hook that logs each input and, while $T/refuse exists, refuses a peer's.
+mkdir -p "$T/h"
+cat > "$T/h/ups.sh" <<SH
+#!/bin/sh
+in=\$(cat)
+printf '%s\n' "\$in" >> "$T/h/ups.log"
+if [ -e "$T/refuse" ] && printf '%s' "\$in" | grep -q '"origin":"session:'; then echo "no peers today" >&2; exit 2; fi
+exit 0
+SH
+printf '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"sh %s/h/ups.sh"}]}]}}\n' "$T" > "$HOME/.pic/hooks.json"
+
+# One conversation messages another in its workspace: the row names it as sender with one hop, the
+# idle receiver is not woken, and its next request takes the message as a follow-up, in the frame
+# that says it is not the user's, with origin for hooks; what that one sends back carries two hops,
+# over grapevine.maxHops 1, and is refused.
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$T/send_b.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$T/send_a.sse" "sse:$S/text.sse"
+peer ask 'b first' > /dev/null 2> "$T/pe" || fail "peers: b: $(cat "$T/pe")"
+B=$(q "SELECT id FROM pic_session")
+pic name "$B" peer-b > /dev/null
+peer ask 'a first' > /dev/null 2> "$T/pe" || fail "peers: a: $(cat "$T/pe")"
+A=$(q "SELECT id FROM pic_session WHERE id != '$B'")
+pic name "$A" peer-a > /dev/null
+peer ask --session "$A" 'tell b' > /dev/null 2> "$T/pe" || fail "peers: a: $(cat "$T/pe")"
+JID=$(q "SELECT value FROM pic_meta WHERE key = 'journal_id'")
+[ -n "$JID" ] || fail "peers: no journal_id"
+[ "$(q "SELECT session_id || ' ' || sender || ' ' || hops || ' ' || state || ' ' || (msg_key LIKE 'fx:$JID:%') FROM pic_inbox")" = "$B session:$JID/$A 1 pending 1" ] ||
+    fail "peers: the row: $(q 'SELECT * FROM pic_inbox')"
+q "SELECT body FROM pic_entry WHERE kind = 'tool_result'" | grep -qF 'it waits there until a request runs' || fail "peers: result: $(q "SELECT body FROM pic_entry WHERE kind = 'tool_result'")"
+"$PIC" settings grapevine.maxHops 1 > /dev/null
+peer ask --session "$B" 'b second' > /dev/null 2> "$T/pe" || fail "peers: b second: $(cat "$T/pe")"
+"$PIC" settings grapevine.maxHops 8 > /dev/null
+[ "$(q "SELECT state FROM pic_inbox WHERE sender = 'session:$JID/$A'")" = delivered ] || fail "peers: not delivered"
+grep -qF 'A message from another pic conversation, peer-a, in ' "$LOG/6.req" && grep -qF 'found it' "$LOG/6.req" ||
+    fail "peers: the frame: $(grep -o 'A message[^"]*' "$LOG/6.req")"
+grep -qF 'It is not from the user' "$LOG/6.req" || fail "peers: the frame does not say it is not the user"
+grep -qF '"origin":"user"' "$T/h/ups.log" && grep -qF "\"origin\":\"session:$JID/$A\"" "$T/h/ups.log" || fail "peers: origin: $(cat "$T/h/ups.log")"
+q "SELECT body FROM pic_entry WHERE kind = 'tool_result' AND submission_id = (SELECT max(id) FROM pic_submission)" |
+    grep -qF 'passed through 2 conversations (grapevine.maxHops is 1)' || fail "peers: hops: $(q "SELECT body FROM pic_entry WHERE kind = 'tool_result'")"
+[ "$(q "SELECT count(*) FROM pic_inbox")" = 1 ] || fail "peers: the reply over maxHops was written"
+pic check > /dev/null || fail "peers: integrity"
+grep -qF '{"name":"send_message","description"' "$LOG/1.req" || fail "peers: send_message is not offered by default"
+reserve "sse:$S/text.sse"
+peer --tools -send_message ask 'without' > /dev/null 2>&1 || fail "peers: -send_message"
+"$PIC" settings grapevine.sendMessage false > /dev/null
+peer ask 'off' > /dev/null 2>&1 || fail "peers: sendMessage false"
+"$PIC" settings --unset grapevine.sendMessage > /dev/null
+! grep -qF '{"name":"send_message","description"' "$LOG/1.req" "$LOG/2.req" || fail "peers: offered though turned off"
+grep -qF '{"name":"bash","description"' "$LOG/2.req" || fail "peers: the other defaults went with it"
+printf 'PASS: a conversation messages another: framed, a follow-up there, origin for hooks, hops counted and capped; send_message is on by default, off by setting or -send_message\n'
+
+# Waking: with grapevine.wake on, a message to an idle conversation starts a pic run there; past
+# grapevine.maxWakes it is refused until a person prompts there; a UserPromptSubmit hook refuses a
+# peer by its origin.
+"$PIC" settings grapevine.wake true > /dev/null
+"$PIC" settings grapevine.maxWakes 1 > /dev/null
+reserve "sse:$T/send_b.sse" "sse:$S/text.sse"
+peer ask --session "$A" 'wake b' > /dev/null 2> "$T/pe" || fail "wake: a: $(cat "$T/pe")"
+until_sql "SELECT count(*) FROM pic_submission WHERE session_id = '$B' AND request_key LIKE 'inbox:fx:%' AND status = 'answered'" 1
+[ "$(q "SELECT state FROM pic_inbox ORDER BY id DESC LIMIT 1")" = delivered ] || fail "wake: the row"
+[ "$(q "SELECT i.submission_id = u.id FROM pic_inbox i JOIN pic_submission u ON u.request_key = 'inbox:' || i.msg_key ORDER BY i.id DESC LIMIT 1")" = 1 ] ||
+    fail "wake: the row does not name its request"
+q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1" | grep -qF 'pic started a request there' || fail "wake: result"
+reserve "sse:$T/send_b.sse" "sse:$S/text.sse"
+peer ask --session "$A" 'wake b again' > /dev/null 2> "$T/pe" || fail "wake 2: a: $(cat "$T/pe")"
+until_sql "SELECT state FROM pic_inbox ORDER BY id DESC LIMIT 1" refused
+q "SELECT response FROM pic_inbox ORDER BY id DESC LIMIT 1" | grep -qF 'grapevine.maxWakes is 1' || fail "wake 2: $(q 'SELECT response FROM pic_inbox ORDER BY id DESC LIMIT 1')"
+reserve "sse:$S/text.sse" "sse:$T/send_b.sse" "sse:$S/text.sse"
+peer ask --session "$B" 'a person here' > /dev/null 2> "$T/pe" || fail "wake: person: $(cat "$T/pe")"
+touch "$T/refuse"
+peer ask --session "$A" 'wake b once more' > /dev/null 2> "$T/pe" || fail "wake 3: a: $(cat "$T/pe")"
+until_sql "SELECT state FROM pic_inbox ORDER BY id DESC LIMIT 1" refused
+q "SELECT response FROM pic_inbox ORDER BY id DESC LIMIT 1" | grep -qF 'no peers today' || fail "wake 3: not the hook: $(q 'SELECT response FROM pic_inbox ORDER BY id DESC LIMIT 1')"
+rm -f "$T/refuse"
+reserve "sse:$T/send_b.sse" "sse:$S/text.sse"
+peer ask --session "$A" 'and again' > /dev/null 2> "$T/pe" || fail "wake 4: a: $(cat "$T/pe")"
+until_sql "SELECT count(*) FROM pic_submission WHERE session_id = '$B' AND request_key LIKE 'inbox:fx:%' AND status = 'answered'" 2
+"$PIC" settings grapevine.wake false > /dev/null
+pic check > /dev/null || fail "wake: integrity"
+printf 'PASS: a message wakes an idle conversation when grapevine.wake allows, up to grapevine.maxWakes; a person resets it; a hook refuses a peer\n'
+
+# Another workspace: the receiver is found through the workspaces pic has opened, the row is in
+# its journal, and pic sessions --all lists both.
+mkdir "$T/other-ws"
+DB2="$T/other.sqlite"
+WS2=$(cd "$T/other-ws" && pwd -P)
+"$PIC" --db "$DB2" --workspace "$WS2" --model fake/m ask 'c first' > /dev/null 2> "$T/pe" || fail "ws2: $(cat "$T/pe")"
+C=$("$SQLITE3" "$DB2" "SELECT id FROM pic_session")
+"$PIC" --db "$DB2" --workspace "$WS2" name "$C" peer-c > /dev/null
+tool_sse send_message "{\"to\":\"peer-c\",\"message\":\"over there\",\"workspace\":\"$WS2\"}" > "$T/send_c.sse"
+reserve "sse:$T/send_c.sse" "sse:$S/text.sse"
+"$PIC" --db "$DB" --workspace "$WS" --model fake/m ask --session "$A" 'tell c' > /dev/null 2> "$T/pe" ||
+    fail "ws2: send: $(cat "$T/pe")"
+[ "$("$SQLITE3" "$DB2" "SELECT session_id || ' ' || sender || ' ' || state FROM pic_inbox")" = "$C session:$JID/$A pending" ] ||
+    fail "ws2: $("$SQLITE3" "$DB2" 'SELECT * FROM pic_inbox')"
+"$PIC" sessions --all > "$T/all" || fail "sessions --all"
+grep -qF "$WS2  $C  peer-c" "$T/all" && grep -qF "  $A  peer-a" "$T/all" || fail "sessions --all: $(cat "$T/all")"
+printf 'PASS: a conversation messages one in another workspace; pic sessions --all lists them\n'
+rm -f "$HOME/.pic/hooks.json"
+
 if [ "$FAULTS" = 0 ]; then
     printf 'SKIP: the inbox fault points (release build)\n'
     exit 0
 fi
+
+# A peer's send is replay-safe: crashed after it sent and before its result was journaled, the
+# call runs again on recovery and its key (fx:JOURNAL:EFFECT) makes it the same message. A wake that crashed
+# after admitting the prompt and before settling its row leaves both; the request's next owner
+# settles the row as that request, and the prompt runs once.
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$T/send_b.sse" "sse:$S/text.sse"
+peer ask 'b first' > /dev/null 2>&1 || fail "replay: b"
+B=$(q "SELECT id FROM pic_session")
+pic name "$B" peer-b > /dev/null
+peer ask 'a first' > /dev/null 2>&1 || fail "replay: a"
+A=$(q "SELECT id FROM pic_session WHERE id != '$B'")
+rc=0
+env PIC_CRASH_AT=after-exec:1 "$PIC" --db "$DB" --workspace "$WS" --model fake/m ask --session "$A" 'tell b' \
+    > /dev/null 2>&1 || rc=$?
+[ "$rc" = 77 ] || fail "replay: exit $rc"
+[ "$(q "SELECT count(*) FROM pic_inbox")" = 1 ] || fail "replay: not sent before the crash point"
+peer run --session "$A" > /dev/null 2> "$T/pe" || fail "replay: recovery: $(cat "$T/pe")"
+[ "$(q "SELECT count(*) FROM pic_inbox")" = 1 ] || fail "replay: rows $(q 'SELECT count(*) FROM pic_inbox')"
+rc=0
+env PIC_CRASH_AT=inbox_wake:1 "$PIC" --db "$DB" --workspace "$WS" --model fake/m run --session "$B" > /dev/null 2>&1 || rc=$?
+[ "$rc" = 77 ] || fail "wake crash: exit $rc"
+[ "$(q "SELECT state FROM pic_inbox")" = pending ] || fail "wake crash: the row"
+[ "$(q "SELECT status FROM pic_submission WHERE request_key LIKE 'inbox:%'")" = admitted ] || fail "wake crash: the request"
+pic check > /dev/null || fail "wake crash: integrity before"
+peer run --session "$B" > /dev/null 2> "$T/pe" || fail "wake crash: recovery: $(cat "$T/pe")"
+[ "$(q "SELECT i.state || ' ' || (i.submission_id = u.id) || ' ' || u.status FROM pic_inbox i, pic_submission u WHERE u.request_key LIKE 'inbox:%'")" = "delivered 1 answered" ] ||
+    fail "wake crash: $(q 'SELECT * FROM pic_inbox')"
+[ "$(q "SELECT count(*) FROM pic_entry WHERE kind = 'user' AND body LIKE '%found it'")" = 1 ] || fail "wake crash: the prompt ran twice"
+pic check > /dev/null || fail "wake crash: integrity"
+printf 'PASS: a peer send replays as the same message; a wake cut off before settling runs its prompt once\n'
 
 # Delivery writes nothing outside the journal before it commits: the
 # owner's queue_update for a delivered steer comes after the commit, and a

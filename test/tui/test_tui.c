@@ -2037,6 +2037,50 @@ static void test_border(void)
     pass("border: editor border rows");
 }
 
+/* The conversation's title at the right of the editor's top border, dim, cut with an ellipsis,
+ * never over the status (Claude Code's session name in its prompt box). */
+static void test_border_title(void)
+{
+    static const size_t widths[] = {2, 6, 10, 18, 40, 80};
+    tui_lines l = {0};
+    char *p;
+    setenv("COLORTERM", "truecolor", 1);
+    unsetenv("COLORFGBG");
+    for (size_t k = 0; k < 6; k++) {
+        tui_border_line_titled(NULL, NULL, "Working", "fix the login bug", widths[k], &l);
+        check_int("border title: row width", (long)tui_width(l.lines[0], strlen(l.lines[0])), (long)widths[k]);
+        tui_lines_clear(&l);
+        tui_border_line_titled(NULL, NULL, NULL, "fix the login bug", widths[k], &l);
+        check_int("border title: row width, no status", (long)tui_width(l.lines[0], strlen(l.lines[0])), (long)widths[k]);
+        tui_lines_clear(&l);
+    }
+    tui_border_line_titled(NULL, NULL, NULL, "main", 20, &l);
+    p = plain_lines(&l);
+    check_str("border title: at the right", p, "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80 main \xe2\x94\x80\xe2\x94\x80");
+    free(p);
+    if (!strstr(l.lines[0], tui_fg(TUI_T_DIM)))
+        fail("border title", "is dim");
+    tui_lines_clear(&l);
+    tui_border_line_titled(NULL, NULL, "Working", "a title much too long to fit beside it", 30, &l);
+    p = plain_lines(&l);
+    check_str("border title: cut with an ellipsis after the status", p,
+              "\xe2\x94\x80\xe2\x94\x80 Working \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80 a title muc\xe2\x80\xa6 \xe2\x94\x80\xe2\x94\x80");
+    free(p);
+    tui_lines_clear(&l);
+    tui_border_line_titled(NULL, NULL, "a status that takes the whole row", "main", 30, &l);
+    p = plain_lines(&l);
+    if (strstr(p, "main"))
+        fail("border title", "left out when the status leaves no room");
+    free(p);
+    tui_lines_clear(&l);
+    tui_border_line_titled(NULL, NULL, NULL, "", 20, &l);
+    p = plain_lines(&l);
+    check_str("border title: none, a plain row", p, "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80");
+    free(p);
+    tui_lines_clear(&l);
+    pass("border title: the conversation's title at the right of the editor's border");
+}
+
 static void test_view2(void)
 {
     tui_lines l = {0};
@@ -4091,6 +4135,7 @@ int main(void)
     test_links();
     test_view2();
     test_border();
+    test_border_title();
     test_viewport();
     test_keys_fullscreen();
     test_render_fullscreen();

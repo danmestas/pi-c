@@ -129,6 +129,7 @@ typedef struct {
     const pic_tui_options *o;
     char model[160], conversation[64], name[128];
     char conv_title[192]; /* the conversation's title, as pic sessions shows it, when it has no name */
+    int title_guess;      /* conv_title is the first prompt's line until the request ends and pic says */
     long window;
     sqlite3 *db; /* in-memory, for reading JSON */
     sqlite3_stmt *get;
@@ -297,6 +298,8 @@ typedef struct {
     long rcp_restart_at, rc_status_at;
     char rc_state[64], rc_relay[256], rc_err[256], rc_agent[16];
     int rc_on, rc_devices, rc_attempts;
+    int rc_watch;           /* phones showing this conversation now (pic remote's status) */
+    char rc_watch_name[48]; /* the first one's name */
     long rc_retry_ms;
     char rc_origin[8][48], rc_oname[8][80]; /* remote:DEVICE to the phone's name, for "from NAME:" */
     int rc_norigin;
@@ -438,6 +441,14 @@ static int jget_has(app *a, const char *doc, const char *path) {
     char *s = jget(a, doc, path);
     free(s);
     return s != NULL;
+}
+
+/* Whether DOC's PATH is the string WANT. */
+static int jget_is(app *a, const char *doc, const char *path, const char *want) {
+    char *s = jget(a, doc, path);
+    int is = s && strcmp(s, want) == 0;
+    free(s);
+    return is;
 }
 
 static long long jnum(app *a, const char *doc, const char *path) {
@@ -1101,6 +1112,9 @@ static void draw(app *a) {
                            a->interrupted ? "Stopping\xe2\x80\xa6" : a->retry_n > 0 ? retry : a->status[0] ? a->status : "Working\xe2\x80\xa6 (esc to interrupt)");
             bst = bbuf;
             bsgr = a->retry_n > 0 || a->status[0] ? YELLOW : DIM;
+        } else if (a->ext_running) { /* a request another pic runs: what typing and Esc do to it. Still, not
+                                       * a spinner: this one redraws nothing while that request is quiet */
+            bst = "\xe2\x97\x8f Running in another pic\xe2\x80\xa6 (type to steer, esc to stop)";
         } else if (a->status[0]) {
             bst = a->status;
             bsgr = YELLOW;
@@ -1125,7 +1139,8 @@ static void draw(app *a) {
             size_t before, cols = a->cols > 2 ? (size_t)a->cols : 2;
             int er = 0, ec = 0;
             const char *bc = editor_border(a);
-            (void)tui_border_line_in(bc, bsgr, bst, cols, &tail); /* Pi's editor: status in the top border */
+            /* Pi's editor: status in the top border; Claude Code's: the session's name at its right */
+            (void)tui_border_line_titled(bc, bsgr, bst, a->name[0] ? a->name : a->conv_title, cols, &tail);
             before = tail.n;
             if (a->hs.on) { /* readline's prompt: the entry found, the query at the cursor */
                 const char *pre = a->hs.fail ? "(failed reverse-i-search)`" : "(reverse-i-search)`";
@@ -1149,7 +1164,16 @@ static void draw(app *a) {
     /* footer: where (cwd, branch, conversation), and "remote on" while pic remote is connected
      * (Claude Code's "/rc active"; left out when narrow); then tokens, context, model */
     {
+        char watching[96];
         const char *mark = !a->rc_on ? NULL : strcmp(a->rc_state, "connected") == 0 ? "remote on" : "remote connecting";
+        if (mark && a->rc_watch && strcmp(a->rc_state, "connected") == 0) { /* a phone has this conversation open */
+            if (a->rc_watch == 1) {
+                (void)snprintf(watching, sizeof watching, "remote on \xc2\xb7 %.40s watching", a->rc_watch_name);
+            } else {
+                (void)snprintf(watching, sizeof watching, "remote on \xc2\xb7 %d phones watching", a->rc_watch);
+            }
+            mark = watching;
+        }
         int room = mark && a->cols >= 60 ? (int)strlen(mark) + 3 : 0;
         tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conv_title[0] ? a->conv_title : a->conversation[0] ? a->conversation : "new conversation",
                          a->cols - room > 0 ? (size_t)(a->cols - room) : 1, line, sizeof line);
@@ -1707,6 +1731,14 @@ static void start_request(app *a, const char *msg, const tui_attachment *images,
     if (request_locked(a, a->model, AFTER_SEND, msg, images, nimages)) {
         return;
     }
+    if (!a->conversation[0] && !a->name[0] && !a->conv_title[0]) { /* pic's rule, until it says (load_title) */
+        char *line = pic_one_line(msg, 60);
+        if (line && *line) {
+            (void)snprintf(a->conv_title, sizeof a->conv_title, "%s", line);
+            a->title_guess = 1;
+        }
+        free(line);
+    }
     args[n++] = "--json";
     args[n++] = "--commands";
     args[n++] = "ask";
@@ -2170,6 +2202,34 @@ static void restore_held(app *a, int announce) {
 
 static const char *rc_origin_name(app *a, const char *origin);
 
+/* The title pic gives the conversation (pic sessions), for the footer and the editor's border, in
+ * place of the one guessed from its first prompt. Only between requests: pic sessions settles work
+ * no process holds yet. */
+static void load_title(app *a) {
+    const char *args[] = {"sessions", "--json", NULL};
+    char *out = NULL;
+    a->title_guess = 0;
+    if (!a->conversation[0] || a->name[0] || run_sync(a, args, &out) != 0) {
+        free(out);
+        return;
+    }
+    for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
+        char *id, *title;
+        nl = strchr(line, '\n');
+        if (nl) {
+            *nl = '\0';
+        }
+        id = jget(a, line, "$.id");
+        title = id && strcmp(id, a->conversation) == 0 ? jget(a, line, "$.title") : NULL;
+        if (title) {
+            (void)snprintf(a->conv_title, sizeof a->conv_title, "%s", title);
+        }
+        free(id);
+        free(title);
+    }
+    free(out);
+}
+
 static void on_event(app *a, const char *ev) {
     char *type = jget(a, ev, "$.type");
     if (!type) {
@@ -2432,6 +2492,9 @@ static void on_event(app *a, const char *ev) {
         free(state);
     } else if (strcmp(type, "agent_end") == 0) {
         char *status = jget(a, ev, "$.status"), *err = jget(a, ev, "$.errorMessage");
+        if (a->title_guess) {
+            load_title(a);
+        }
         blocks_flush(a, 1);
         commit_stream(a);
         a->seen_end = 1;
@@ -2452,6 +2515,14 @@ static void on_event(app *a, const char *ev) {
             char *why = jget(a, ev, "$.stopReason");
             notice(a, YELLOW, "request stopped (%s); send a message to continue", why ? why : "");
             free(why);
+        } else {
+            /* The workspace's verify command, when it has one: one quiet line. */
+            char *verdict = jget(a, ev, "$.verdict");
+            if (verdict) {
+                int pass = strcmp(verdict, "pass") == 0, fail = strcmp(verdict, "fail") == 0;
+                notice(a, pass ? DIM : YELLOW, "verify: %s", pass ? "passed" : fail ? "failed" : "unknown (not run again)");
+            }
+            free(verdict);
         }
         a->status[0] = '\0';
         a->retry_n = 0;
@@ -2941,7 +3012,8 @@ static void open_picker(app *a) {
                 parents = pp;
             }
             if (id && ids && rows && pp) {
-                (void)snprintf(row, sizeof row, "%s  %3lld  %s", id, jnum(a, line, "$.requests"), title ? title : "-");
+                (void)snprintf(row, sizeof row, "%s  %3lld  %s%s", id, jnum(a, line, "$.requests"), title ? title : "-",
+                               jnum(a, line, "$.live") == 1 ? "  \xe2\x97\x8f running in another pic" : "");
                 for (char *c = row; *c; c++) {
                     *c = *c == '\n' ? ' ' : *c;
                 }
@@ -2995,7 +3067,8 @@ static void resume(app *a, const char *id) {
             if (lid && strcmp(lid, id) == 0 && title) {
                 (void)snprintf(a->conv_title, sizeof a->conv_title, "%s", title);
             }
-            if (lid && strcmp(lid, id) == 0 && pending && !a->working) {
+            if (lid && strcmp(lid, id) == 0 && pending && !a->working && jnum(a, line, "$.live") != 1) {
+                /* not one another pic is running now: the follower shows that one running */
                 (void)snprintf(a->unfinished, sizeof a->unfinished, "%s", pending);
                 (void)snprintf(a->unfinished_model, sizeof a->unfinished_model, "%s", model ? model : "");
             }
@@ -5298,6 +5371,26 @@ static void rc_status_load(app *a) {
     v = jget(a, out, "$.loginAgent");
     (void)snprintf(a->rc_agent, sizeof a->rc_agent, "%s", v ? v : "");
     free(v);
+    a->rc_watch = 0;
+    for (int i = 0; i < 16 && a->conversation[0]; i++) { /* phones following this conversation, on screen */
+        char path[48], *name, *sess;
+        size_t sn, cn = strlen(a->conversation);
+        (void)snprintf(path, sizeof path, "$.phones[%d].name", i);
+        if (!(name = jget(a, out, path))) {
+            break;
+        }
+        (void)snprintf(path, sizeof path, "$.phones[%d].session", i);
+        sess = jget(a, out, path);
+        (void)snprintf(path, sizeof path, "$.phones[%d].visible", i);
+        sn = sess ? strlen(sess) : 0;
+        if (sn > cn && sess[sn - cn - 1] == '/' && strcmp(sess + sn - cn, a->conversation) == 0 && jnum(a, out, path) == 1) {
+            if (!a->rc_watch++) {
+                (void)snprintf(a->rc_watch_name, sizeof a->rc_watch_name, "%s", name);
+            }
+        }
+        free(name);
+        free(sess);
+    }
     free(out);
 }
 
@@ -5505,9 +5598,37 @@ static void fw_event(app *a, const char *ev) {
         return;
     }
     if (strcmp(type, "agent_start") == 0) { /* not this interface's: its model and window stay */
+        char *req = jget(a, ev, "$.request");
+        if (req && strcmp(req, a->unfinished) == 0) { /* another pic took the interrupted request up */
+            a->unfinished[0] = '\0';
+        }
+        free(req);
         a->ext_running = 1;
         a->finishing = 0;
         notice(a, DIM, "A request from elsewhere is running here: type to steer it, Esc stops it.");
+    } else if (strcmp(type, "agent_end") == 0 && jget_is(a, ev, "$.status", "interrupted")) {
+        /* the pic running it is gone: what it streamed is not in the conversation; it can be resumed */
+        char *req = jget(a, ev, "$.request"), *model = jget(a, ev, "$.model");
+        a->ext_running = 0;
+        blocks_flush(a, 1);
+        if (a->stream.len || a->stream_off > 0) {
+            notice(a, YELLOW, "(the reply above was cut off)");
+        }
+        text_clear(&a->stream);
+        text_clear(&a->thinking);
+        a->stream_off = 0;
+        a->stream_fence = 0;
+        if (req && !a->working) {
+            (void)snprintf(a->unfinished, sizeof a->unfinished, "%s", req);
+            (void)snprintf(a->unfinished_model, sizeof a->unfinished_model, "%s", model ? model : "");
+            notice(a, YELLOW, "the pic running that request stopped: Enter to resume it here, Esc to drop it");
+        }
+        for (int i = 0; i < 8; i++) {
+            free(a->ext_sent[i]);
+            a->ext_sent[i] = NULL;
+        }
+        free(req);
+        free(model);
     } else {
         on_event(a, ev);
         if (strcmp(type, "agent_end") == 0) {
