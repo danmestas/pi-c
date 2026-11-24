@@ -113,6 +113,10 @@ static const pic_setting_def pst_rows[] = {
      {"short", "long", "none"}, {NULL}, 0, 0, NULL, NULL,
      "How long the provider keeps the prompt cache: long is an hour or more, none asks for no cache.",
      PIC_APPLY_NEXT_REQUEST},
+    /* userdb.c pic_offline (catalog_fetch.c, keyprobe.c), app.c: only true is on */
+    {"offline", "false", "offline", NULL, G_BEHAVIOUR, "Offline", PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,
+     "Send nothing but requests to the model: no model catalog fetch from pi.dev, no free check of a key.",
+     PIC_APPLY_NOW},
     /* compact.c pic_branch_settings_get: only true skips */
     {"branchSummary.skipPrompt", "false", "branchSummary", "skipPrompt", G_BEHAVIOUR, "Skip branch summary prompt",
      PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,

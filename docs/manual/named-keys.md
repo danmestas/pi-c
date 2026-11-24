@@ -37,8 +37,9 @@ anthropic    env        ANTHROPIC_API_KEY      not used: a stored key wins
 
 - **refused**: the provider turned the key down (401, 403). It may be revoked or mistyped.
 - **out of credit**: the account has no credit or quota left (Anthropic's billing error, OpenAI's
-  quota error, OpenRouter's 402). Waiting does not help.
-- **limited until a time**: a rate limit that says to wait a minute or more.
+  quota error or spent prepaid credit, OpenRouter's 402). Waiting does not help.
+- **limited until a time**: a rate limit that says to wait a minute or more, or Anthropic's usage
+  limit for the account, until the day it names.
 - A short rate limit or an overloaded server is retried, as before, and changes nothing.
 
 None of these is retried blindly, and pic never moves to another key on its own: a swap costs money
@@ -65,7 +66,8 @@ deepseek     env*       DEEPSEEK_API_KEY       ¥110.00 left
 - Anthropic, OpenAI, Google and the other providers have no balance for an API key to ask for, so
   the check says only that the key is valid or refused (or limited, for a rate limit that lasts).
   A valid answer never clears what a failed request taught: a key that ran out of credit stays so
-  until a request succeeds, since the check cannot say credit came back.
+  until a request succeeds, since the check cannot say credit came back. The row then says both,
+  as `valid · last request failed 03:20 (usage limit until Dec 1)`.
 - A check sends the key only to the address your requests to that provider use, and nothing of any
   conversation. A provider that does not answer in time, or answers with a status that says nothing
   about the key (a 404, a server error), changes nothing: the row shows `check failed`.
@@ -77,7 +79,8 @@ filling in as answers arrive. A key checked in the last ten minutes, or that ans
 then, is not checked again unless you run `--check`; `pic auth status --refresh` is what the
 interface runs. The store's passphrase is never asked for by a background check, so a stored key is
 checked there only once a request has opened the store. Print, JSON and RPC modes never check on
-their own; `check_credentials` over RPC and `pic auth status --check` do when asked.
+their own; `check_credentials` over RPC and `pic auth status --check` do when asked. With the
+setting `offline` on nothing checks, `--check` and `check_credentials` included.
 
 ## In the terminal interface
 
@@ -96,7 +99,9 @@ The key "default" is out of credit. Nothing was lost.
 ```
 
 - `s` makes the other key active and asks again; another key may not share the prompt cache, so
-  the price shown is the conversation sent again uncached.
+  the price shown is the conversation sent again uncached. The key offered is the one that last
+  answered a request, else one a check said is valid, else one never checked; never one whose last
+  request failed, so with none left `s` is not offered.
 - `m` stops the request and opens the model picker; send a message to go on.
 - `w`, for a limit, waits until it lifts and goes on.
 - `l`, for a refused key, opens the login for it; then Enter retries.

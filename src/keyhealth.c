@@ -23,6 +23,11 @@ typedef struct {
 static const kh_row kh_rows[] = {
     /* OpenAI: the quota is spent, sent as a 429 that waiting will not cure. */
     {0, "insufficient_quota", PIC_KEY_CREDIT},
+    /* OpenAI: prepaid credit spent ("You have no credits remaining"), a 429 too. */
+    {0, "credit_balance_exhausted", PIC_KEY_CREDIT},
+    /* Anthropic: the spend limit set on the account, a 400 that says when access
+     * comes back ("You will regain access on 2026-12-01 at 00:00 UTC"). */
+    {0, "specified API usage limits", PIC_KEY_LIMITED},
     /* Anthropic: a billing error, and "Your credit balance is too low", seen as 400 and as 402. */
     {0, "billing_error", PIC_KEY_CREDIT},
     {0, "credit balance is too low", PIC_KEY_CREDIT},
@@ -67,6 +72,21 @@ static long long kh_rfc3339(const char *v) {
     tm.tm_sec = 0;
     t = timegm(&tm);
     return t == (time_t)-1 ? 0 : (long long)t * 1000 + (long long)(sec * 1000.0 + 0.5);
+}
+
+/* "regain access on 2026-12-01 at 00:00 UTC" anywhere in TEXT, as ms, or 0. */
+static long long kh_regain(const char *text) {
+    static const char lead[] = "regain access on ";
+    char at[32];
+    int y, mo, d, h, mi;
+    for (const char *p = text; p && *p; p++) {
+        if (strncasecmp(p, lead, sizeof lead - 1) == 0 &&
+            sscanf(p + sizeof lead - 1, "%4d-%2d-%2d at %2d:%2d UTC", &y, &mo, &d, &h, &mi) == 5) {
+            (void)snprintf(at, sizeof at, "%04d-%02d-%02dT%02d:%02d:00Z", y, mo, d, h, mi);
+            return kh_rfc3339(at);
+        }
+    }
+    return 0;
 }
 
 /* OpenAI's "6m0s", "1s", "20ms", "1h2m3.5s" as ms, or -1. */
@@ -145,6 +165,12 @@ void pic_keyhealth_classify(const char *provider, int status, const char *body, 
         if ((r->status == 0 || r->status == status) &&
             (!*r->text || kh_has(body ? body : "", r->text) || kh_has(message ? message : "", r->text))) {
             h->state = r->state;
+            if (h->state == PIC_KEY_LIMITED) { /* until the time the words name; none named, waiting will not help */
+                long long until = kh_regain(message ? message : "");
+                h->until_ms = until ? until : kh_regain(body ? body : "");
+                h->state = h->until_ms > now_ms ? PIC_KEY_LIMITED : PIC_KEY_CREDIT;
+                h->until_ms = h->state == PIC_KEY_LIMITED ? h->until_ms : 0;
+            }
             return;
         }
     }
@@ -234,10 +260,41 @@ int pic_keyhealth_bad(const pic_key_health *h, long long now_ms) {
     return h->state == PIC_KEY_INVALID || h->state == PIC_KEY_CREDIT || (h->state == PIC_KEY_LIMITED && h->until_ms > now_ms);
 }
 
+/* A failure a free check has said valid since: both facts, "valid · last request failed 03:20
+ * (usage limit until Dec 1)". A limit a day or more away is named by its day. */
+static void kh_failed_since(const pic_key_health *h, long long now_ms, char *out, size_t cap) {
+    static const char *const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    char at[32], what[64];
+    kh_clock(h->checked_ms, now_ms, at, sizeof at);
+    if (h->state == PIC_KEY_LIMITED && h->until_ms > now_ms) {
+        if (h->until_ms - now_ms >= 24 * 3600000LL) {
+            time_t t = (time_t)(h->until_ms / 1000);
+            struct tm tm;
+            (void)localtime_r(&t, &tm);
+            (void)snprintf(what, sizeof what, "usage limit until %s %d", months[tm.tm_mon], tm.tm_mday);
+        } else {
+            char until[32];
+            kh_clock(h->until_ms, now_ms, until, sizeof until);
+            (void)snprintf(what, sizeof what, "limited until %s", until);
+        }
+    } else {
+        (void)snprintf(what, sizeof what, "%s", h->state == PIC_KEY_CREDIT    ? "out of credit"
+                                                : h->state == PIC_KEY_INVALID ? "refused"
+                                                                              : "limited");
+    }
+    (void)snprintf(out, cap, "valid \xc2\xb7 last request failed %s (%s)", at, what);
+}
+
 void pic_keyhealth_phrase(const pic_key_health *h, long long now_ms, char *out, size_t cap) {
     char at[32];
     long long ago = (now_ms - h->checked_ms) / 60000;
     kh_clock(h->checked_ms, now_ms, at, sizeof at);
+    if ((h->state == PIC_KEY_CREDIT || h->state == PIC_KEY_INVALID || h->state == PIC_KEY_LIMITED) &&
+        h->valid_ms > h->checked_ms) {
+        kh_failed_since(h, now_ms, out, cap);
+        return;
+    }
     switch (h->state) {
     case PIC_KEY_OK:
         if (h->has_remaining) {

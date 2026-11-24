@@ -142,6 +142,8 @@ typedef struct {
     int has_remaining;
     char currency[8];         /* remaining's unit: "$", "\xc2\xa5", a code; "" is "$" */
     long long probed_ms;      /* when a free check last ran, whatever it learnt; 0 never */
+    long long answered_ms;    /* when a request's reply last came back; 0 never */
+    long long valid_ms;       /* when a free check last said the key is valid; 0 never */
     char reason[200];         /* the provider's words, short */
 } pic_key_health;
 /* "ok", "invalid", "credit", "limited", "transient", "other" or "unknown". */

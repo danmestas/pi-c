@@ -117,6 +117,7 @@ static void key_answered(pic_store *s) {
     memset(&h, 0, sizeof h);
     h.state = PIC_KEY_OK;
     h.status = 200;
+    h.answered_ms = phttp_now_ms();
     if (s->credential[0]) {
         (void)pic_cred_health_note(s->credential, &h);
     }
