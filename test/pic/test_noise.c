@@ -180,6 +180,39 @@ static void transport_pair(const char *pfx, const char *name, pic_noise_transpor
     assert(pic_noise_open_record(reader, rec, rn, &flag, out, &n, &gap) == -1);
 }
 
+/* A reader writes only the plaintext's bytes: OUT sized exactly for the payload (on the heap, so
+ * AddressSanitizer sees one byte past it) must hold, for both handshake messages. */
+static void test_exact_capacity(void) {
+    pic_noise_keypair pic, phone;
+    pic_noise_hs I, R;
+    unsigned char picp[32], php[32], ie[32], re[32], m[1024], prologue[9] = "exact-ca";
+    char p1[300], p2[200];
+    size_t mn, n;
+    unsigned char *out;
+    seqkey(picp, 0x41);
+    seqkey(php, 0x61);
+    seqkey(ie, 0x11);
+    seqkey(re, 0x31);
+    memset(p1, 'a', sizeof p1);
+    memset(p2, 'b', sizeof p2);
+    assert(pic_noise_keypair_make(&pic, picp) == 0 && pic_noise_keypair_make(&phone, php) == 0);
+    pic_noise_hs_init(&I, 1, &phone, pic.pub, NULL, prologue, sizeof prologue - 1);
+    pic_noise_hs_init(&R, 0, &pic, NULL, NULL, prologue, sizeof prologue - 1);
+    assert(pic_noise_hs_ephemeral(&I, ie) == 0 && pic_noise_hs_ephemeral(&R, re) == 0);
+    assert(pic_noise_write1(&I, p1, sizeof p1, m, sizeof m, &mn) == 0);
+    out = malloc(sizeof p1);
+    assert(out && pic_noise_read1(&R, m, mn, out, sizeof p1, &n) == 0);
+    assert(n == sizeof p1 && memcmp(out, p1, n) == 0);
+    free(out);
+    assert(pic_noise_write2(&R, p2, sizeof p2, m, sizeof m, &mn) == 0);
+    out = malloc(sizeof p2);
+    assert(out && pic_noise_read2(&I, m, mn, out, sizeof p2, &n) == 0);
+    assert(n == sizeof p2 && memcmp(out, p2, n) == 0);
+    free(out);
+    pic_noise_hs_wipe(&I);
+    pic_noise_hs_wipe(&R);
+}
+
 static void test_pairing(void) {
     pic_noise_transport phone, pic;
     handshake("$.pairing", 1, &phone, &pic);
@@ -384,6 +417,7 @@ static void test_b64u(void) {
 }
 
 int main(int argc, char **argv) {
+    test_exact_capacity();
     FILE *f;
     long n;
     assert(argc == 2);
