@@ -66,7 +66,7 @@ other exit, a crash of the hook or of pic, Ctrl-C, or stdout that is not JSON me
 Elsewhere `required` has no effect.
 
 ```json
-{"hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": "ctx guard",
+{"hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": "ctx guard post",
                                        "required": true}]}]}}
 ```
 
@@ -80,6 +80,46 @@ follower that reads the journal (`pic attach`, the phone) shows the result as it
 it, which is the raw text only if it read it before the hooks began. Opening the conversation again
 shows what the hooks left. For `!COMMAND` the output streams as it runs, and once it ends pic shows
 and records what the hooks left.
+
+## Keeping secrets out of the model
+
+Whatever a tool reads goes to the model, and stays in every later request of the conversation. A
+guard on file names alone is easy to get around (`cat .env`, a script, `env`). The dependable place
+to stop a secret is the output, after the tool has run and before the model sees it, and a required
+hook makes that hold even if the hook fails.
+
+ctx, the session archive, ships such a guard, `ctx guard`, which works with
+pic and with Claude Code. In `~/.pic/hooks.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Read|Grep|Bash",
+        "hooks": [ { "type": "command", "command": "ctx guard", "timeout": 3 } ] }
+    ],
+    "PostToolUse": [
+      { "matcher": "*",
+        "hooks": [ { "type": "command", "command": "ctx guard post", "timeout": 5,
+                     "required": true } ] }
+    ]
+  }
+}
+```
+
+- **After a tool runs** (`ctx guard post`): it replaces every secret in the output before the model
+  sees it, however the secret was read. Because the hook is required, output it could not check
+  (it timed out, failed, or the output was over 16 MB) is withheld, not sent. It covers `!COMMAND`
+  and `pic bash` too.
+- **Before a tool runs** (`ctx guard`): it refuses a direct read of a secret file, such as `.env`
+  but not `.env.example`, keys, `~/.aws/credentials` or `.netrc`, and says why. This is a courtesy,
+  not the protection: an agent that wants the file can reach it another way, and the PostToolUse
+  hook is what stops it there.
+- In Claude Code only the PreToolUse half applies, since Claude Code cannot replace the output of
+  its own tools.
+
+What you watch while a call runs can still show the raw output; see
+[what you can still see](#what-you-can-still-see).
 
 ## Lifetime and crashes
 
