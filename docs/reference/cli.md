@@ -320,6 +320,10 @@ See [remote control](../manual/remote-control.md) for the relay.
   stops the older pics in the way and migrates it; a journal a newer pic wrote is only reported. See
   [pic doctor](../manual/doctor.md).
 
+- `pic update [--status] [--force] [--full]`: pull trunk into a source checkout, build the release binary, run
+  a smoke set of the release tests (`--full`: all of them) and, only if all of it passed, install the binary over this pic. `--status` says
+  what happened last. See [updates](../manual/updates.md).
+
 ### Internal commands
 
 Used by the terminal interface, the tests and scripts; not meant to be typed.

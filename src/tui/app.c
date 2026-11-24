@@ -361,6 +361,7 @@ typedef struct {
     int rc_x;             /* the footer's "/rc" starts at this column; -1: not drawn (a click there opens /rc) */
     char up_exe[PATH_MAX], up_stamp[128], up_seen[128];
     long up_next, up_since;
+    long up_kick;         /* when pic update --auto is next started (monotonic ms) */
     int up_ready;         /* the notice is up, for good */
     int up_want;          /* /restart: 1 waits for the reply to end; the loop then quits and restarts */
     int restart;          /* the loop ended to start the new pic on this conversation */
@@ -10761,14 +10762,47 @@ static void up_start(app *a) {
     if (p->self_path && p->file_stamp && p->self_path(a->up_exe, sizeof a->up_exe) == 0 &&
         p->file_stamp(a->up_exe, a->up_stamp, sizeof a->up_stamp) == 0) {
         a->up_next = now_ms() + up_ms(UP_EVERY_MS);
+        a->up_kick = now_ms() + 5000; /* a few seconds after the screen is up */
         return;
     }
     a->up_exe[0] = a->up_stamp[0] = '\0'; /* no way to tell: nothing to watch */
 }
 
+/* pic update --auto, detached (a grandchild, so nothing is left to reap): it pulls trunk, builds, tests and
+ * installs over this file when it is green. It decides for itself whether autoUpdate, offline or the last
+ * look says to do nothing; started now and every ten minutes. */
+static void up_kick(app *a) {
+    pid_t pid;
+    if (getenv("PIC_NO_AUTO_UPDATE")) { /* the tests' seam: no clone or build from a test's pic */
+        return;
+    }
+    a->up_kick = now_ms() + 600000;
+    pid = fork();
+    if (pid == 0) {
+        if (fork() == 0) {
+            int dn = open("/dev/null", O_RDWR);
+            const char *argv[] = {a->o->self, "update", "--auto", NULL};
+            (void)setsid();
+            if (dn >= 0) {
+                (void)dup2(dn, 0);
+                (void)dup2(dn, 1);
+                (void)dup2(dn, 2);
+            }
+            execv(a->o->self, (char *const *)(void *)(uintptr_t)argv);
+        }
+        _exit(0);
+    }
+    if (pid > 0) {
+        (void)waitpid(pid, NULL, 0);
+    }
+}
+
 static void up_tick(app *a) {
     char now[128];
     long t;
+    if (a->up_kick && now_ms() >= a->up_kick && !a->working && !a->bash.running) {
+        up_kick(a);
+    }
     if (!a->up_stamp[0] || a->up_ready || a->working || a->bash.running || (t = now_ms()) < a->up_next) {
         return;
     }
@@ -11020,6 +11054,9 @@ int pic_tui_main(const pic_tui_options *o) {
         }
         if (a.wk_n && (timeout < 0 || timeout > 1000)) {
             timeout = 1000; /* the footer's countdown */
+        }
+        if (a.up_kick && (timeout < 0 || timeout > 1000)) {
+            timeout = 1000; /* the next pic update --auto */
         }
         if (a.up_stamp[0] && !a.up_ready) {
             long w = a.up_next - now_ms() + 1; /* the next look at pic's own file */
