@@ -1220,10 +1220,70 @@ static int host_file_stamp(const char *path, char *out, size_t cap) {
                : -1;
 }
 
+/* lsof -F pc: a "p" line per process and a "c" line with its command. */
+static int host_file_users(const char *path, long *pids, char (*names)[32], int cap) {
+    const char *lsof = access("/usr/sbin/lsof", X_OK) == 0 ? "/usr/sbin/lsof" : access("/usr/bin/lsof", X_OK) == 0 ? "/usr/bin/lsof" : NULL;
+    char file[4096], a0[] = "lsof", a1[] = "-n", a2[] = "-w", a3[] = "-F", a4[] = "pc", a5[] = "--";
+    char *argv[] = {a0, a1, a2, a3, a4, a5, file, NULL};
+    char buf[8192];
+    size_t len = 0;
+    int fds[2], st = 0, n = 0;
+    posix_spawn_file_actions_t fa;
+    pid_t pid;
+    ssize_t r;
+    if (!lsof || snprintf(file, sizeof file, "%s", path) >= (int)sizeof file || pipe(fds) != 0) {
+        return -1;
+    }
+    (void)posix_spawn_file_actions_init(&fa);
+    (void)posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+    (void)posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    (void)posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    (void)posix_spawn_file_actions_addclose(&fa, fds[0]);
+    if (posix_spawn(&pid, lsof, &fa, NULL, argv, NULL) != 0) {
+        (void)posix_spawn_file_actions_destroy(&fa);
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    (void)posix_spawn_file_actions_destroy(&fa);
+    close(fds[1]);
+    for (;;) { /* to the end, past what fits, so lsof never waits on a full pipe */
+        char spill[512];
+        r = len < sizeof buf - 1 ? read(fds[0], buf + len, sizeof buf - 1 - len) : read(fds[0], spill, sizeof spill);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            break;
+        }
+        len += len < sizeof buf - 1 ? (size_t)r : 0;
+    }
+    close(fds[0]);
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    buf[len] = '\0';
+    for (char *line = buf, *nl; *line; line = nl ? nl + 1 : line + strlen(line)) {
+        nl = strchr(line, '\n');
+        if (nl) {
+            *nl = '\0';
+        }
+        if (line[0] == 'p') {
+            if (n < cap) {
+                pids[n] = strtol(line + 1, NULL, 10);
+                names[n][0] = '\0';
+            }
+            n++;
+        } else if (line[0] == 'c' && n > 0 && n <= cap) {
+            (void)snprintf(names[n - 1], sizeof names[n - 1], "%s", line + 1);
+        }
+    }
+    return n < cap ? n : cap;
+}
+
 static const pic_platform plat_host = {
     host_wall_ns, host_mono_ns, host_entropy, host_lock, host_unlock, pic_input_read_host, pic_input_list_host, NULL,
     host_secret_key, host_secret_keep, host_secret_drop, host_watch, host_watch_clear, host_watch_end, host_login_agent,
-    host_self_path, host_file_stamp,
+    host_self_path, host_file_stamp, host_file_users,
 };
 
 static const pic_platform *plat_current = &plat_host;

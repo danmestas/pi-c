@@ -1,6 +1,7 @@
 /* Storage: one libfossil-hosted SQLite database, shared by the pic processes
  * of a workspace; each conversation is worked by one of them at a time
  * (docs/design/shared-store.md). */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -8,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "libfossil.h"
@@ -422,6 +424,9 @@ int pic_begin_outer(pic_store *s) {
  * holder that is on its way out (a killed pic's command supervisor) lets go
  * within moments. */
 #define LOCK_WAIT_MS 1000
+/* How long a migration waits for the holders that let go when asked: pic
+ * remote looks each second, and lets go once nothing it does is under way. */
+#define MIGRATE_YIELD_MS 15000
 
 static int host(void) { return pic_platform_get() == pic_platform_host(); }
 
@@ -487,6 +492,254 @@ static int lock_paths(pic_store *s, const char *db_path) {
     (void)snprintf(s->lock_path, n, "%s.pic-lock", db_path);
     (void)snprintf(s->lease_dir, n, "%s.pic-leases", db_path);
     return 0;
+}
+
+/* ---- who has the journal open ------------------------------------------ */
+
+/* <journal>SUFFIX, beside the journal lock. */
+static int side_path(pic_store *s, const char *suffix, char *out, size_t cap) {
+    size_t n = strlen(s->lock_path) - (sizeof ".pic-lock" - 1);
+    return snprintf(out, cap, "%.*s%s", (int)n, s->lock_path, suffix) < (int)cap ? 0 : -1;
+}
+
+static char store_role[48] = "pic";
+static int store_yields;
+
+void pic_store_role(const char *role, int yields) {
+    (void)snprintf(store_role, sizeof store_role, "%s", role && *role ? role : "pic");
+    store_yields = yields != 0;
+}
+
+/* <journal>.pic-holders/PID.N, held locked while the store is open, says what this process is,
+ * for the message a pic that cannot migrate the journal gives. The lock is the truth: a file
+ * nobody holds is a dead process's. Best effort: a store opens without it. */
+static int holders_scan(pic_store *s, pic_holder *out, int cap);
+
+static void holder_register(pic_store *s) {
+    static unsigned seq;
+    char dir[4096], path[4200], line[160];
+    int h, fd, n;
+    if (!host() || s->holder_path || side_path(s, ".pic-holders", dir, sizeof dir) != 0 ||
+        (mkdir(dir, 0700) != 0 && errno != EEXIST) ||
+        snprintf(path, sizeof path, "%s/%ld.%u", dir, (long)getpid(), ++seq) >= (int)sizeof path ||
+        (h = pic_platform_get()->lock(path, 0)) < 0) {
+        return;
+    }
+    (void)holders_scan(s, NULL, 0); /* the files killed processes left */
+    n = snprintf(line, sizeof line, "%ld %ld %lld %d %s %s\n", (long)getpid(), (long)getppid(),
+                 (long long)(pic_platform_get()->wall_ns() / 1000000), store_yields, PIC_SCHEMA_VERSION, store_role);
+    if ((fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC)) >= 0) {
+        if (write(fd, line, (size_t)n) != n) {
+            /* a file that says nothing still counts: the lock does */
+        }
+        close(fd);
+    }
+    if (!(s->holder_path = strdup(path))) {
+        (void)unlink(path);
+        pic_platform_get()->unlock(h);
+        return;
+    }
+    s->holder_h = h;
+}
+
+static void holder_unregister(pic_store *s) {
+    if (s->holder_path) {
+        (void)unlink(s->holder_path);
+        pic_platform_get()->unlock(s->holder_h);
+        free(s->holder_path);
+        s->holder_path = NULL;
+    }
+}
+
+/* The live holders of S's journal but this process's, up to CAP in OUT; how many. A file nobody
+ * holds that is older than a moment (a crashed process's) is removed. */
+static int holders_scan(pic_store *s, pic_holder *out, int cap) {
+    char dir[4096], path[4400], buf[160];
+    struct dirent *e;
+    struct stat sb;
+    DIR *d;
+    int n = 0;
+    if (!host() || side_path(s, ".pic-holders", dir, sizeof dir) != 0 || !(d = opendir(dir))) {
+        return 0;
+    }
+    while ((e = readdir(d))) {
+        pic_holder h;
+        int lk, fd;
+        ssize_t got = 0;
+        if (e->d_name[0] == '.' || snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path ||
+            strtol(e->d_name, NULL, 10) == (long)getpid()) {
+            continue;
+        }
+        if ((lk = pic_platform_get()->lock(path, 1)) >= 0) {
+            pic_platform_get()->unlock(lk);
+            if (stat(path, &sb) == 0 && sb.st_mtime + 2 < time(NULL)) {
+                (void)unlink(path);
+            }
+            continue;
+        }
+        if (lk == -1 || errno != EWOULDBLOCK) {
+            continue;
+        }
+        memset(&h, 0, sizeof h);
+        h.pid = strtol(e->d_name, NULL, 10);
+        if ((fd = open(path, O_RDONLY | O_CLOEXEC)) >= 0) {
+            got = read(fd, buf, sizeof buf - 1);
+            close(fd);
+        }
+        buf[got > 0 ? got : 0] = '\0';
+        if (sscanf(buf, "%ld %ld %lld %d %ld %47[^\n]", &h.pid, &h.ppid, &h.since_ms, &h.yields, &h.schema, h.role) != 6) {
+            (void)snprintf(h.role, sizeof h.role, "pic");
+        }
+        if (n < cap) {
+            out[n] = h;
+        }
+        n++;
+    }
+    closedir(d);
+    return n;
+}
+
+int pic_holders(const char *db_path, pic_holder *out, int cap) {
+    pic_store t;
+    int n = 0;
+    memset(&t, 0, sizeof t);
+    if (lock_paths(&t, db_path) == 0) {
+        n = holders_scan(&t, out, cap);
+    }
+    free(t.lock_path);
+    free(t.lease_dir);
+    return n;
+}
+
+int pic_journal_unheld(const char *db_path) {
+    pic_store t;
+    int free_now = 0;
+    memset(&t, 0, sizeof t);
+    t.lock_fd = -1;
+    if (lock_paths(&t, db_path) == 0 && journal_lock(&t, 0, 0) == 0) {
+        free_now = 1;
+        journal_unlock(&t);
+    }
+    free(t.lock_path);
+    free(t.lease_dir);
+    return free_now;
+}
+
+int pic_journal_users(const char *db_path, long *pids, char (*names)[32], int cap) {
+    pic_store t;
+    int n = -1;
+    memset(&t, 0, sizeof t);
+    if (pic_platform_get()->file_users && lock_paths(&t, db_path) == 0) {
+        n = pic_platform_get()->file_users(t.lock_path, pids, names, cap);
+    }
+    free(t.lock_path);
+    free(t.lease_dir);
+    return n;
+}
+
+/* <journal>.pic-migrate, held locked by a pic waiting to migrate the journal, names the schema it
+ * would migrate to: the holders that yield see it (pic_migration_wanted) and close the journal. A
+ * handle, or -1 when another pic is asking already. */
+static int migrate_ask(pic_store *s) {
+    char path[4200], line[64];
+    int h, fd, n;
+    if (!host() || side_path(s, ".pic-migrate", path, sizeof path) != 0 || (h = pic_platform_get()->lock(path, 0)) < 0) {
+        return -1;
+    }
+    n = snprintf(line, sizeof line, "%s %ld\n", PIC_SCHEMA_VERSION, (long)getpid());
+    if ((fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC)) >= 0) {
+        if (write(fd, line, (size_t)n) != n) {
+            /* an empty one asks nothing; the wait then ends as it would have */
+        }
+        close(fd);
+    }
+    return h;
+}
+
+static void migrate_unask(pic_store *s, int *h) {
+    char path[4200];
+    if (*h >= 0) {
+        if (side_path(s, ".pic-migrate", path, sizeof path) == 0) {
+            (void)unlink(path);
+        }
+        pic_platform_get()->unlock(*h);
+        *h = -1;
+    }
+}
+
+int pic_migration_wanted(pic_store *s) {
+    char path[4200], buf[64];
+    struct stat sb;
+    ssize_t got = 0;
+    int h, fd;
+    if (!host() || !s->lock_path || side_path(s, ".pic-migrate", path, sizeof path) != 0 || stat(path, &sb) != 0) {
+        return 0;
+    }
+    if ((h = pic_platform_get()->lock(path, 1)) >= 0) { /* nobody is waiting: left by a crash */
+        pic_platform_get()->unlock(h);
+        return 0;
+    }
+    if (h == -1 || errno != EWOULDBLOCK || (fd = open(path, O_RDONLY | O_CLOEXEC)) < 0) {
+        return 0;
+    }
+    got = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    buf[got > 0 ? got : 0] = '\0';
+    {
+        long own = atol(PIC_SCHEMA_VERSION);
+#ifdef PIC_FAULTS
+        if (getenv("PIC_TEST_HOLDER_SCHEMA")) { /* the tests' seam: this holder stands in for an older pic */
+            own = atol(getenv("PIC_TEST_HOLDER_SCHEMA"));
+        }
+#endif
+        return strtol(buf, NULL, 10) > own;
+    }
+}
+
+/* When a holder opened the journal, as a person reads it: today's by the time alone. */
+static void since_text(long long ms, char *out, size_t cap) {
+    time_t t = (time_t)(ms / 1000), now = time(NULL);
+    struct tm tm, today;
+    if (ms <= 0 || !localtime_r(&t, &tm) || !localtime_r(&now, &today)) {
+        (void)snprintf(out, cap, "an unknown time");
+        return;
+    }
+    (void)strftime(out, cap, tm.tm_year == today.tm_year && tm.tm_yday == today.tm_yday ? "%H:%M" : "%b %d %H:%M", &tm);
+}
+
+/* s->err when the journal needs migrating and other processes keep it: each one named, with the
+ * command that ends it. -1. */
+static int migrate_blocked(pic_store *s) {
+    pic_holder h[4];
+    int n = holders_scan(s, h, 4);
+    size_t at;
+    at = (size_t)snprintf(s->err, sizeof s->err, "this journal needs updating for this pic and %s it open; pic doctor %s and updates it",
+                          n > 1 ? "other pic processes have" : "another pic process has", n > 1 ? "stops them" : "stops it");
+    if (n == 0) {
+        (void)snprintf(s->err + at, sizeof s->err - at,
+                       ". It is a pic from before this one that does not say which: if pic remote runs, pic remote restart"
+                       " restarts it (lsof %s lists them all)",
+                       s->lock_path);
+        return -1;
+    }
+    for (int i = 0; i < n && i < 4 && at < sizeof s->err; i++) {
+        char since[32], by[40] = "", fix[48];
+        since_text(h[i].since_ms, since, sizeof since);
+        if (h[i].ppid > 1) {
+            (void)snprintf(by, sizeof by, " (started by pid %ld)", h[i].ppid);
+        }
+        if (strcmp(h[i].role, "pic remote") == 0) {
+            (void)snprintf(fix, sizeof fix, "pic remote restart");
+        } else {
+            (void)snprintf(fix, sizeof fix, "kill %ld", h[i].pid);
+        }
+        at += (size_t)snprintf(s->err + at, sizeof s->err - at, "\n  pid %ld, %s%s, open since %s: %s", h[i].pid, h[i].role,
+                               strcmp(h[i].role, "pic remote") == 0 ? "" : by, since, fix);
+    }
+    if (n > 4 && at < sizeof s->err) {
+        (void)snprintf(s->err + at, sizeof s->err - at, "\n  and %d more", n - 4);
+    }
+    return -1;
 }
 
 /* ---- conversation leases ----------------------------------------------- */
@@ -1162,6 +1415,17 @@ static int st_migrate(pic_store *s) {
     }
 }
 
+/* s->err for a journal of schema V that this pic cannot use, in words a person acts on. -1. */
+static int schema_refused(pic_store *s, long v) {
+    if (v > atol(PIC_SCHEMA_VERSION)) {
+        return st_fail(s, PIC_JOURNAL_NEWER);
+    }
+    if (v > 0) {
+        return st_fail(s, "this journal is from an older pic: pic doctor in its workspace updates it");
+    }
+    return st_fail(s, "this is not a pic journal, or it is damaged");
+}
+
 static int schema_version_ok(pic_store *s) {
     sqlite3_stmt *q = NULL;
     int rc = 0;
@@ -1172,7 +1436,7 @@ static int schema_version_ok(pic_store *s) {
     if (sqlite3_step(q) == SQLITE_ROW) {
         const char *v = (const char *)sqlite3_column_text(q, 0);
         if (!v || strcmp(v, PIC_SCHEMA_VERSION) != 0) {
-            rc = st_fail(s, "unsupported schema version %s", v ? v : "(null)");
+            rc = schema_refused(s, v ? atol(v) : 0);
         }
     }
     sqlite3_finalize(q);
@@ -1243,22 +1507,39 @@ int pic_open(pic_store *s, const char *db_path) {
     }
     /* A journal to create or migrate: with no other pic in it. Another pic
      * may be doing just that, and then have it open for as long as it runs:
-     * so each try for the lock alone looks again, shared, at what is there. */
-    for (int waited = 0; !alone && !schema_current(s); waited += 20) {
+     * so each try for the lock alone looks again, shared, at what is there.
+     * The holders that keep a journal open for long are asked to let go
+     * (migrate_ask), and waited for while one of them is there; the others
+     * are named, with what ends each. */
+    for (int waited = 0, ask = -1, yielders = 0; !alone && !schema_current(s); waited += 20) {
         journal_unlock(s);
         if ((rc = journal_lock(s, 0, 0)) < 0) {
+            migrate_unask(s, &ask);
             return -1;
         }
         if (rc == 0) {
+            migrate_unask(s, &ask); /* none can come back: they wait for the lock shared */
             alone = 1;
             break;
         }
-        if (waited >= 2 * LOCK_WAIT_MS) {
-            return st_fail(s, "this journal needs migrating to schema " PIC_SCHEMA_VERSION
-                           " and another pic process has it open; let it finish, then run pic again");
+        if (ask < 0 && waited == 0) {
+            ask = migrate_ask(s);
+        }
+        if (waited % 500 == 0) {
+            pic_holder h[16];
+            int n = holders_scan(s, h, 16);
+            yielders = 0;
+            for (int i = 0; i < n && i < 16; i++) {
+                yielders += h[i].yields;
+            }
+        }
+        if (waited >= 2 * LOCK_WAIT_MS && !(yielders && waited < MIGRATE_YIELD_MS)) {
+            migrate_unask(s, &ask);
+            return migrate_blocked(s);
         }
         (void)usleep(20000);
         if ((rc = journal_lock(s, 1, LOCK_WAIT_MS)) != 0) {
+            migrate_unask(s, &ask);
             return rc < 0 ? -1 : st_fail(s, "database is owned by another pic process");
         }
     }
@@ -1307,10 +1588,12 @@ int pic_open(pic_store *s, const char *db_path) {
             s->err[0] = '\0';
         }
     }
+    holder_register(s);
     return 0;
 }
 
 void pic_close(pic_store *s) {
+    holder_unregister(s);
     pic_live_end(s);
     while (s->nleases) {
         pic_unlease(s, s->leases[0].session);
@@ -1360,12 +1643,21 @@ int pic_open_narrow(pic_store *s, const char *db_path) {
         return -1;
     }
     if (!schema_current(s)) {
-        return st_fail(s, "the journal is not at schema " PIC_SCHEMA_VERSION "; run pic in it once to bring it up to date");
+        sqlite3_stmt *q = NULL;
+        long v = 0;
+        if (sqlite3_prepare_v2(s->db, "SELECT CAST(value AS INTEGER) FROM pic_meta WHERE key='schema_version'", -1, &q, NULL) ==
+                SQLITE_OK &&
+            sqlite3_step(q) == SQLITE_ROW) {
+            v = sqlite3_column_int(q, 0);
+        }
+        sqlite3_finalize(q);
+        return schema_refused(s, v);
     }
     /* A list of conversations shows their titles (PIC_TITLE_SQL). */
     if (sqlite3_create_function(s->db, "pic_line", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, line_fn, NULL, NULL) != SQLITE_OK) {
         return st_fail(s, "cannot register pic_line: %s", sqlite3_errmsg(s->db));
     }
+    holder_register(s);
     return 0;
 }
 

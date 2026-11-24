@@ -15,6 +15,8 @@
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
+/* What a person is told about a journal a newer pic wrote. */
+#define PIC_JOURNAL_NEWER "this journal was written by a newer pic; update pic (in pic's source: make install-pic)"
 
 struct pic_provider;
 struct pic_context_policy;
@@ -23,6 +25,8 @@ typedef struct pic_store {
     sqlite3 *db;
     int lock_fd;                /* the journal lock, held shared */
     char *lock_path, *lease_dir;
+    char *holder_path;          /* this process's entry in <journal>.pic-holders, or NULL */
+    int holder_h;               /* its lock, held while the store is open */
     struct pic_lease *leases;   /* the conversations this store may advance */
     size_t nleases;
     struct pic_events *events; /* live events while running (events.h), or NULL */
@@ -85,6 +89,28 @@ int pic_open(pic_store *s, const char *db_path);
  * refuses a journal of another schema or another user. pic_close closes it. */
 int pic_open_narrow(pic_store *s, const char *db_path);
 void pic_close(pic_store *s);
+/* What this process is ("pic remote"), for another pic's list of the processes that have a journal
+ * open, and whether it closes a journal that a newer pic waits to migrate: set before opening. */
+void pic_store_role(const char *role, int yields);
+/* 1 when a pic with a newer schema waits for this store's journal to be let go of, to migrate it:
+ * a process that keeps a journal open for long (pic remote, pic attach) closes it then. */
+int pic_migration_wanted(pic_store *s);
+/* A process that has a journal open, as it said when it opened it. */
+typedef struct {
+    long pid, ppid;     /* and the process that started it */
+    long long since_ms; /* wall clock, when it opened the journal */
+    int yields;         /* it closes the journal when a migration waits (pic_store_role) */
+    long schema;        /* the schema its build reads (0: not known) */
+    char role[48];
+} pic_holder;
+/* The live processes other than this one that have the journal at DB_PATH open and say so (a pic
+ * from before holders said so does not): up to CAP of them in OUT; how many there are. */
+int pic_holders(const char *db_path, pic_holder *out, int cap);
+/* 1 when no process has the journal at DB_PATH open: its lock could be taken alone just now. */
+int pic_journal_unheld(const char *db_path);
+/* Every process that has the journal at DB_PATH open, whether it says so or not, as the platform
+ * sees it (file_users): up to CAP pids and command names; how many, or -1 when it cannot tell. */
+int pic_journal_users(const char *db_path, long *pids, char (*names)[32], int cap);
 /* SESSION's bell, <journal>.pic-leases/ID.bell (inbox.c rings it). */
 int pic_bell_path(pic_store *s, const char *session, char *out, size_t cap);
 /* SESSION's streamed reply, <journal>.pic-leases/ID.live (docs/dev/remote.md): made at the reply's

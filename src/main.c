@@ -46,6 +46,7 @@
 #include "platform.h"
 #include "tui/remote.h"
 #include "remote.h"
+#include "doctor.h"
 #include "tui/tui.h"
 
 /* --context-window: replaces the model's window for automatic compaction (-1: keep). */
@@ -2625,6 +2626,7 @@ static void end_conversations(const char *db, const char *reason) {
 static int repl(const char *db, const char *workspace, const char *model, int exec_seconds, const char *resume) {
     char current[64] = "", modelbuf[128];
     char *in;
+    pic_store_role("pic chat", 0);
     (void)snprintf(modelbuf, sizeof modelbuf, "%s", model);
     quiet = 1;
     catch_interrupt();
@@ -3423,6 +3425,7 @@ int main(int argc, char **argv) {
         ro.show_qr = remote_show_qr;
         ro.ask = remote_ask;
         ro.policy = &pic_compact_policy;
+        pic_store_role("pic remote", 1); /* it closes a journal a newer pic waits to migrate */
         return pic_remote_main(&ro, argc - i - 1, argv + i + 1);
     }
     if (key_opt) { /* --key: the provider the model resolves to uses that key for this run, or nothing runs */
@@ -3567,7 +3570,11 @@ int main(int argc, char **argv) {
     if (i < argc && (strcmp(argv[i], "remote-control") == 0 || strcmp(argv[i], "rc") == 0)) {
         return remote_command(argv[0], db, workspace, argc - i - 1, argv + i + 1);
     }
+    if (i < argc && strcmp(argv[i], "doctor") == 0 && (argc - i == 1 || (argc - i == 2 && strcmp(argv[i + 1], "--json") == 0))) {
+        return pic_doctor(db, json_events || argc - i == 2);
+    }
     if (i < argc && strcmp(argv[i], "attach") == 0) {
+        pic_store_role("pic attach", 1); /* a follower: it ends when a newer pic waits to migrate */
         return attach_command(argv[0], db, workspace, thinking_opt, model, argc - i - 1, argv + i + 1);
     }
     if (i < argc && strcmp(argv[i], "hooks") == 0 && argc - i == 1) {
@@ -3596,6 +3603,7 @@ int main(int argc, char **argv) {
         h.end = end_conversations;
         h.commands = rpc_commands;
         h.ncommands = sizeof rpc_commands / sizeof rpc_commands[0];
+        pic_store_role("pic --mode rpc", 0);
         rc = pic_rpc_main(&h, model, rpc_session);
         pic_hooks_free(hooks);
         free(verify_command);
@@ -3676,6 +3684,11 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[i], "chat") == 0 && argc - i == 3 && strcmp(argv[i + 1], "--session") == 0) {
         return repl(db, workspace, model, exec_seconds, argv[i + 2]);
+    }
+    {
+        char role[48];
+        (void)snprintf(role, sizeof role, "pic %s", print_mode ? "-p" : argv[i]);
+        pic_store_role(role, 0);
     }
     if (open_store(&s, db) != 0) {
         fprintf(stderr, "pic: %s\n", s.err);

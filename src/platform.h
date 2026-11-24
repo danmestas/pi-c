@@ -103,6 +103,11 @@ typedef struct pic_platform {
      * inode, size and modification time): 0, or -1 when there is none. A long-running pic compares
      * it with its own at start to learn that a newer pic was installed over it. NULL: no files. */
     int (*file_stamp)(const char *path, char *out, size_t cap);
+    /* The processes that have the file PATH open, any process this user may see (lsof, where the
+     * system has it): up to CAP pids in PIDS with their command names in NAMES; how many, or -1
+     * when this cannot tell. pic doctor finds a pic that does not say it holds a journal so. NULL:
+     * never. */
+    int (*file_users)(const char *path, long *pids, char (*names)[32], int cap);
 } pic_platform;
 
 /* This machine's: POSIX clocks, getentropy, flock, the filesystem. */

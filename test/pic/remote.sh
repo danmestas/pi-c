@@ -54,7 +54,7 @@ gone() { # PID: wait up to 30 s for it to exit; its status in rc
     rc=0
     wait "$1" || rc=$?
 }
-uq() { "$SQLITE3" "$HOME/.pic/pic.sqlite" "$1"; }
+uq() { "$SQLITE3" -cmd ".timeout 10000" "$HOME/.pic/pic.sqlite" "$1"; }
 
 if [ "$FAULTS" = 0 ]; then
     # The release build: pic remote with no store yet says to pair first, and pairs nothing. The
@@ -229,7 +229,7 @@ serve() { # SPEC...: a fresh scripted model, journal and workspace
     export PIC_MODELS_FILE="$T/models$n.json"
 }
 pic() { "$PIC" --db "$DB" --workspace "$WS" --model fake/m "$@"; }
-q() { "$SQLITE3" "$DB" "$1"; }
+q() { "$SQLITE3" -cmd ".timeout 10000" "$DB" "$1"; }
 until_sql() { # SQL VALUE: wait up to 30 s for the query to print VALUE
     i=0
     until [ "$(q "$1")" = "$2" ]; do
@@ -574,6 +574,57 @@ gone "$RP"
 remote
 printf 'PASS: a newer pic installed over pic remote: status says it is older; it restarts itself when quiet, or on pic remote restart, and serves again\n'
 
+# A newer pic waiting to migrate a journal pic remote has open (an older pic remote: the seam
+# PIC_TEST_HOLDER_SCHEMA): it lets go of the journal, the migration goes ahead instead of failing,
+# and it serves the workspace again after.
+kill "$RP"
+gone "$RP"
+nr=$((nr + 1))
+RO="$T/remote$nr.out"
+PIC_TEST_HOLDER_SCHEMA=18 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+RP=$!
+bg $RP
+await "$RO" 'pic remote: connected'
+cur=$(q "SELECT value FROM pic_meta WHERE key='schema_version'")
+q "DROP TABLE pic_verdict; UPDATE pic_meta SET value='18' WHERE key='schema_version'"
+pic check > /dev/null 2> "$T/yield.err" || fail "yield: not migrated: $(cat "$T/yield.err")"
+[ "$(q "SELECT value FROM pic_meta WHERE key='schema_version'")" = "$cur" ] || fail "yield: version not $cur"
+await "$RO" "pic remote: let go of "
+await "$RO" "pic remote: serving "
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "session":"$SESS"
+EOS
+done_ok $PR "after the migration"
+kill "$RP"
+gone "$RP"
+remote
+printf 'PASS: pic remote lets go of a journal a newer pic waits to migrate, and serves it again after\n'
+
+# A workspace an older pic last used: the phone is told so in one sentence with a fix, and the
+# repair it asks for runs pic doctor on the computer, which updates it; the workspace is served
+# again. A repair of a workspace that needs none, or of no workspace, is refused.
+kill "$RP"
+gone "$RP"
+q "DROP TABLE pic_verdict; UPDATE pic_meta SET value='18' WHERE key='schema_version'"
+remote
+WSR=$(cd "$WS" && pwd -P)
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect {"workspace":"$WSR","reason":"it was last used with an older pic","name":"$(basename "$WS")","fix":true}
+send {"type":"repair","key":"k-repair-00000001","payload":{"workspace":"$T/nowhere"}}
+expect {"type":"error","key":"k-repair-00000001","payload":{"code":"no_session"
+send {"type":"repair","key":"k-repair-00000002","payload":{"workspace":"$WSR"}}
+expect {"type":"repair","key":"k-repair-00000002","payload":{"workspace":"$WSR","ok":true,"message":"
+expect "session":"$SESS"
+send {"type":"repair","key":"k-repair-00000003","payload":{"workspace":"$WSR"}}
+expect {"type":"error","key":"k-repair-00000003","payload":{"code":"failed","message":"nothing to fix"}}
+EOS
+done_ok $PR "repair"
+[ "$(q "SELECT value FROM pic_meta WHERE key='schema_version'")" = "$cur" ] || fail "repair: version not $cur"
+grep -qF "pic remote: the fix of $DB worked" "$RO" || fail "repair: $(cat "$RO")"
+printf 'PASS: a phone fixes a workspace an older pic last used: pic doctor updates it and it is served again\n'
+
 # A new conversation from the phone: every workspace is listed, even one with no conversation, and
 # a prompt to +W starts one there; its key again names the same conversation and starts nothing.
 SAVE_DB=$DB SAVE_WS=$WS SAVE_LOG=$LOG SAVE_SPID=$spid SAVE_MODELS=$PIC_MODELS_FILE
@@ -618,8 +669,8 @@ for d in "$T/mend" "$T/old"; do # journals pic remote has not seen yet
     HOME="$T/home2" "$PIC" --workspace "$d" check > /dev/null 2>&1 || fail "workspaces: check in $d"
 done
 mkdir -p "$T/userdb-only" "$T/notj/.pic"
-"$SQLITE3" "$T/notj/.pic/journal.sqlite" "CREATE TABLE t(x)"
-"$SQLITE3" "$T/old/.pic/journal.sqlite" "UPDATE pic_meta SET value = '17' WHERE key = 'schema_version'"
+"$SQLITE3" -cmd ".timeout 10000" "$T/notj/.pic/journal.sqlite" "CREATE TABLE t(x)"
+"$SQLITE3" -cmd ".timeout 10000" "$T/old/.pic/journal.sqlite" "UPDATE pic_meta SET value = '17' WHERE key = 'schema_version'"
 rm -f "$T/nojournal/.pic/journal.sqlite"
 RT=$(cd "$T" && pwd -P) # the registry keeps real paths
 uq "INSERT INTO picu_workspace VALUES('$RT/gone/ws3', '$RT/gone/ws3/.pic/journal.sqlite', 1);
@@ -630,7 +681,7 @@ uq "INSERT INTO picu_workspace VALUES('$RT/gone/ws3', '$RT/gone/ws3/.pic/journal
 sleep 1.5 # pic remote reads the registry again within a second of a change
 script "$T/ph1" <<EOS
 send {"type":"sessions"}
-seen {"workspace":"$RT/old","reason":"open pic in old once to update it","name":"old"}
+seen {"workspace":"$RT/old","reason":"it was last used with an older pic","name":"old","fix":true}
 seen "workspace":"$RT/a/proj","name":"a/proj"
 EOS
 done_ok $PR "workspace list"
