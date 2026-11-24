@@ -274,6 +274,15 @@ typedef struct {
         long at; /* the list was last asked for then (ms) */
         char back[64];
     } sp;
+    /* /auth: every key and sign-in in the settings panel's frame (tui/panel.h), its rows built here from
+     * what pic knows of each; rebuilt while open as checks answer. confirm: the row d asked to remove. */
+    struct {
+        int on;
+        tui_panel p;
+        tui_settings l;
+        long at;
+        char head[400], confirm[200];
+    } au;
     /* an overlay: /scoped-models, /thinking, /tree, /trust, /share, the theme picker */
     int ov;
     char ov_title[160], ov_hint[200], ov_filter[128];
@@ -367,7 +376,7 @@ typedef struct {
 /* Claude Code: Ctrl+D on an empty editor exits only when pressed twice within this long. */
 #define QUIT_WINDOW_MS 800
 
-enum { OV_NONE, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK, OV_LOGIN, OV_LOGIN_PROVIDER, OV_KEY,
+enum { OV_NONE, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK, OV_LOGIN, OV_LOGIN_PROVIDER,
        OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM, OV_REMOTE };
 /* /login's steps after the overlays: a key, the store's passphrase (new, and again), a sign-in. */
 enum { LG_NONE, LG_KEY, LG_PASS, LG_PASS_NEW, LG_PASS_AGAIN, LG_WAIT, LG_OFFER };
@@ -1085,10 +1094,18 @@ static void ep_lines(app *a, tui_lines *tail);
 
 /* The panel as a box over the transcript, when it is open, the screen is fullscreen and the transcript has
  * room for one above a dock of DOCK rows: 1. Otherwise there is no box: 0. */
+/* The panel on screen: the settings panel over /auth, or NULL when neither is open. */
+static tui_panel *stg_panel(app *a, tui_settings **l) {
+    *l = a->sp.on ? &a->sp.l : &a->au.l;
+    return a->sp.on ? &a->sp.p : a->au.on ? &a->au.p : NULL;
+}
+
 static int stg_float(app *a, int dock) {
     int area = a->rows - dock;
-    if (a->sp.on && tui_render_is_fullscreen(a->r) && a->cols >= STG_FLOAT_COLS && area >= STG_FLOAT_ROWS) {
-        size_t w = (size_t)a->cols - 2 * STG_BOX_MARGIN, len = tui_panel_list_len(&a->sp.p, &a->sp.l), h = (size_t)area - 2;
+    tui_settings *pl;
+    tui_panel *pp = stg_panel(a, &pl);
+    if (pp && tui_render_is_fullscreen(a->r) && a->cols >= STG_FLOAT_COLS && area >= STG_FLOAT_ROWS) {
+        size_t w = (size_t)a->cols - 2 * STG_BOX_MARGIN, len = tui_panel_list_len(pp, pl), h = (size_t)area - 2;
         tui_lines box = {NULL, 0, 0};
         int r = -1, c = 0;
         if (w > STG_BOX_COLS) {
@@ -1097,7 +1114,7 @@ static int stg_float(app *a, int dock) {
         if (h > len + TUI_PANEL_CHROME) {
             h = len + TUI_PANEL_CHROME;
         }
-        (void)tui_panel_lines(&a->sp.p, &a->sp.l, TUI_PANEL_BOX, w, h - TUI_PANEL_CHROME, &box, &r, &c);
+        (void)tui_panel_lines(pp, pl, TUI_PANEL_BOX, w, h - TUI_PANEL_CHROME, &box, &r, &c);
         (void)tui_render_box(a->r, (const char *const *)box.lines, box.n, w, r, c);
         tui_lines_clear(&box);
         return 1;
@@ -1112,13 +1129,18 @@ static void stg_lines(app *a, tui_lines *tail, int *crow, int *ccol) {
     size_t base = tail->n;
     int list = a->rows - 2 - (TUI_PANEL_CHROME - 1) - 1; /* the footer, the panel's own rows, a row to spare */
     int r = -1, c = 0;
+    tui_settings *pl;
+    tui_panel *pp = stg_panel(a, &pl);
+    if (!pp) {
+        return;
+    }
     if (list > STG_DOCK_LIST) {
         list = STG_DOCK_LIST;
     }
     if (a->cols < STG_LINE_COLS || a->rows < STG_LINE_ROWS || list < 2) {
-        (void)tui_panel_lines(&a->sp.p, &a->sp.l, TUI_PANEL_LINE, a->cols > 0 ? (size_t)a->cols : 1, 0, tail, &r, &c);
+        (void)tui_panel_lines(pp, pl, TUI_PANEL_LINE, a->cols > 0 ? (size_t)a->cols : 1, 0, tail, &r, &c);
     } else {
-        (void)tui_panel_lines(&a->sp.p, &a->sp.l, TUI_PANEL_DOCK, (size_t)a->cols, (size_t)list, tail, &r, &c);
+        (void)tui_panel_lines(pp, pl, TUI_PANEL_DOCK, (size_t)a->cols, (size_t)list, tail, &r, &c);
     }
     *crow = r >= (int)base ? r : -1;
     *ccol = c;
@@ -1261,7 +1283,7 @@ static void draw(app *a) {
     }
     /* The settings panel: a box over the transcript where there is room, everything above it as it
      * was; otherwise it takes the place of what is above the footer. */
-    if (!stg_float(a, (int)tail.n) && a->sp.on) {
+    if (!stg_float(a, (int)tail.n) && (a->sp.on || a->au.on)) {
         tui_lines dock = tail;
         tail = (tui_lines){NULL, 0, 0};
         crow = -1;
@@ -1575,7 +1597,8 @@ static void bash_settle(app *a) {
 
 static int drop_unfinished(app *a);
 static void kp_show(app *a);
-static void key_picker(app *a);
+static void au_open(app *a, const char *note);
+static void au_build(app *a);
 static void key_chosen(app *a, const char *id);
 
 static int bash_start(app *a, const char *cmd, int no_context) {
@@ -4191,7 +4214,7 @@ static void ov_add(app *a, const char *label, const char *id, int on) {
     a->ov_n++;
 }
 
-static int ov_filterable(const app *a) { return a->ov == OV_SCOPED || a->ov == OV_TREE || a->ov == OV_LOGIN_PROVIDER || a->ov == OV_KEY; }
+static int ov_filterable(const app *a) { return a->ov == OV_SCOPED || a->ov == OV_TREE || a->ov == OV_LOGIN_PROVIDER; }
 
 /* The rows that match the filter, best first (all, in order, with none). */
 static void ov_refilter(app *a) {
@@ -6062,13 +6085,6 @@ static void ov_enter(app *a) {
             login_begin(a, id, 0);
         }
         break;
-    case OV_KEY: {
-        char chosen[200];
-        (void)snprintf(chosen, sizeof chosen, "%s", id);
-        ov_free(a);
-        key_chosen(a, chosen);
-        break;
-    }
     case OV_REMOTE:
         if (a->rc_pairing) {
             rc_cancel(a);
@@ -6434,9 +6450,10 @@ static const struct {
     {"trust", "[yes|no]", "save the workspace trust decision"},
     {"changelog", "", "show what changed"},
     {"bug", "TEXT", "record a bug report (kept locally, sent nowhere)"},
-    {"login", "[PROVIDER]", "sign in with a subscription or store an API key, sealed (default: the model's provider)"},
-    {"logout", "[PROVIDER]", "remove a stored sign-in or API key"},
-    {"key", "", "choose the key each provider uses, with what pic knows of each (alt+k)"},
+    {"auth", "", "every key and sign-in: what is left, which the model uses; enter fixes the selected one"},
+    {"login", "[PROVIDER]", "sign in or store an API key for PROVIDER; without one, choose the provider (/auth's a)"},
+    {"logout", "[PROVIDER]", "remove PROVIDER's stored sign-in or API key; without one, /auth"},
+    {"key", "", "the same as /auth"},
     {"mouse", "[on|off]", "capture the mouse in fullscreen or leave it to the terminal, for this session (alt+m)"},
     {"hotkeys", "", "show keyboard shortcuts"},
     {"help", "[TOPIC]", "keys and commands, or a topic of the manual (pic help)"},
@@ -7075,41 +7092,6 @@ static void key_footer(app *a) {
     (void)snprintf(a->key_alert, sizeof a->key_alert, "%s", k.alert[0] ? k.alert : k.other_alert);
 }
 
-typedef struct {
-    app *a;
-    long long now;
-} key_rows;
-
-static int key_pick_entry(void *ctx, const pic_cred_entry *e) {
-    key_rows *r = ctx;
-    pic_key_health h;
-    char row[300], state[160], id[200], how[64];
-    (void)pic_cred_health_of(e->name, &h);
-    pic_cred_key_phrase(&h, r->now, state, sizeof state);
-    if (strcmp(e->kind, "env") == 0) {
-        (void)snprintf(how, sizeof how, "%s", e->env);
-    } else if (strcmp(e->kind, "oauth") == 0) {
-        (void)snprintf(how, sizeof how, "%s", pic_cred_oauth_label(e->provider) ? pic_cred_oauth_label(e->provider) : "sign-in");
-    } else {
-        (void)snprintf(how, sizeof how, "%s", strcmp(e->kind, "file") == 0 ? "models.json" : "API key");
-    }
-    {
-        char label[PIC_CRED_LABEL_CAP + 2];
-        (void)snprintf(label, sizeof label, "%s%s", e->label, e->active ? "*" : "");
-        (void)snprintf(row, sizeof row, "%-12s %-10s %-20s %s", e->provider, label, how, state);
-    }
-    (void)snprintf(id, sizeof id, "%s %s", e->provider, e->label);
-    ov_add(r->a, row, id, e->active);
-    return 0;
-}
-
-static int key_pick_provider(void *ctx, const char *provider) {
-    pic_model m;
-    if (key_provider_model(provider, &m) == 0) {
-        (void)pic_cred_entries(provider, m.key_env, m.key_literal, key_pick_entry, ctx);
-    }
-    return 0;
-}
 
 /* ---- free checks of keys, in a child ----------------------------------------
  * `pic auth status --refresh` runs in a child of its own (it holds no terminal and never asks for
@@ -7144,14 +7126,12 @@ static void keychk_startup(app *a) {
     }
 }
 
-static void key_rows_refresh(app *a);
-
 /* The check running: its rows fill in as answers arrive; when it ends the footer rereads. */
 static void pump_keychk(app *a) {
     int status;
     (void)drain(&a->keychk);
-    if (a->ov == OV_KEY) {
-        key_rows_refresh(a);
+    if (a->au.on) {
+        au_build(a);
     }
     if (waitpid(a->keychk.pid, &status, WNOHANG) != a->keychk.pid) {
         if (now_ms() - a->keychk_at > a->keychk_limit_ms) {
@@ -7173,8 +7153,8 @@ static void pump_keychk(app *a) {
     a->keychk.out = a->keychk.err = -1;
     a->keychk_on = 0;
     a->key_seg_at = 0;
-    if (a->ov == OV_KEY) {
-        key_rows_refresh(a);
+    if (a->au.on) {
+        au_build(a);
     }
     if (a->keychk_more) {
         const char *args[] = {"auth", "status", "--refresh", NULL};
@@ -7183,57 +7163,6 @@ static void pump_keychk(app *a) {
     }
 }
 
-/* All of the picker's rows, from what pic knows now. */
-static void key_fill(app *a) {
-    key_rows r = {a, key_wall_ms()};
-    (void)cl_each("get_providers", "$.providers", key_pick_provider, &r);
-}
-
-/* The rows again, as an answer arrived: the filter and the selected key stay. */
-static void key_rows_refresh(app *a) {
-    char selected[200] = "";
-    if (a->ov_m && a->ov_order) {
-        (void)snprintf(selected, sizeof selected, "%s", a->ov_id[a->ov_order[a->ov_sel]]);
-    }
-    for (int i = 0; i < a->ov_n; i++) {
-        free(a->ov_label[i]);
-        free(a->ov_id[i]);
-    }
-    a->ov_n = 0;
-    key_fill(a);
-    ov_refilter(a);
-    for (size_t i = 0; selected[0] && i < a->ov_m; i++) {
-        if (strcmp(a->ov_id[a->ov_order[i]], selected) == 0) {
-            a->ov_sel = (int)i;
-        }
-    }
-}
-
-/* /key (alt+k): every provider's keys with what pic knows of each; the active ones marked. */
-static void key_picker(app *a) {
-    char current[PIC_CRED_PROVIDER_CAP + 1];
-    const char *refresh[] = {"auth", "status", "--refresh", NULL};
-    pic_model cm;
-    (void)key_model_provider(a->model, current, sizeof current - 1, &cm);
-    (void)strncat(current, " ", sizeof current - strlen(current) - 1);
-    ov_open(a, OV_KEY, "Keys  (type to filter \xc2\xb7 up/down \xc2\xb7 enter: use this key \xc2\xb7 esc)",
-            "The marked key is each provider's active one; pic auth login PROVIDER --api-key --as LABEL adds one.");
-    key_fill(a);
-    if (a->ov_n == 0) {
-        ov_free(a);
-        notice(a, DIM, "No keys yet: /login stores one.");
-        return;
-    }
-    ov_refilter(a);
-    for (size_t i = 0; i < a->ov_m; i++) { /* the model's provider's active key first in view */
-        size_t at = a->ov_order[i];
-        if (strncmp(a->ov_id[at], current, strlen(current)) == 0 && a->ov_on[at]) {
-            a->ov_sel = (int)i;
-            break;
-        }
-    }
-    (void)keychk_start(a, refresh, 12000);
-}
 
 /* Makes the key ID ("provider label") its provider's active one. */
 static void key_chosen(app *a, const char *id) {
@@ -7255,6 +7184,331 @@ static void key_chosen(app *a, const char *id) {
     key_run_replace(a, provider, label);
     a->key_seg_at = 0;
     notice(a, DIM, "Requests to %s use the key \"%s\" from the next one.", provider, label);
+}
+
+/* ---- /auth: every key and sign-in, in the settings panel's frame -----------------------------
+ * One row a key or sign-in, grouped by provider (the model's first), with what pic last learnt of
+ * it, which models it serves and the row's own keys; a row for the model's provider when it has no
+ * key; and one to add a key or sign in. Enter does what the row needs: use a healthy key, replace a
+ * refused one, sign in again, add where there is none. Plain keys only: a adds, d removes (after y),
+ * c checks, m opens the models. Opening it runs the free checks, and its rows fill in as they answer. */
+
+static void login(app *a, const char *arg);
+
+typedef struct {
+    app *a;
+    tui_settings *l;
+    size_t cap;
+    long long now;
+    const char *mprov; /* the model's provider */
+} au_rows;
+
+static tui_setting *au_row(au_rows *r) {
+    tui_setting *row;
+    if (r->l->n == r->cap) {
+        size_t cap = r->cap ? 2 * r->cap : 16;
+        tui_setting *s = realloc(r->l->s, cap * sizeof *s);
+        if (!s) {
+            return NULL;
+        }
+        r->l->s = s;
+        r->cap = cap;
+    }
+    row = &r->l->s[r->l->n++];
+    memset(row, 0, sizeof *row);
+    row->key = strdup("");
+    row->kind = strdup("info");
+    row->def = strdup("");
+    row->def_label = strdup("");
+    row->valid = 1;
+    return row;
+}
+
+static int au_entry(void *ctx, const pic_cred_entry *e) {
+    au_rows *r = ctx;
+    pic_key_health h;
+    tui_setting *row = au_row(r);
+    char buf[700], how[64], state[200], active_label[PIC_CRED_LABEL_CAP] = "";
+    int bad, own = strcmp(e->provider, r->mprov) == 0 && e->active, stored = strcmp(e->kind, "env") != 0 &&
+                                                                              strcmp(e->kind, "file") != 0;
+    pic_model m;
+    pic_cred_used u;
+    if (!row) {
+        return 1;
+    }
+    (void)pic_cred_health_of(e->name, &h);
+    bad = pic_cred_key_bad(&h, r->now);
+    pic_cred_key_phrase(&h, r->now, state, sizeof state);
+    if (strcmp(e->kind, "env") == 0) {
+        (void)snprintf(how, sizeof how, "%s", e->env);
+    } else if (strcmp(e->kind, "oauth") == 0) {
+        (void)snprintf(how, sizeof how, "%s", pic_cred_oauth_label(e->provider) ? pic_cred_oauth_label(e->provider) : "sign-in");
+    } else {
+        (void)snprintf(how, sizeof how, "%s", strcmp(e->kind, "file") == 0 ? "models.json key" : "API key");
+    }
+    if (key_provider_model(e->provider, &m) == 0 && pic_cred_active(e->provider, m.key_env, m.key_literal, &u) == 0) {
+        (void)snprintf(active_label, sizeof active_label, "%s", u.label);
+    }
+    (void)snprintf(buf, sizeof buf, "%s %s", e->provider, e->label);
+    row->id = strdup(buf);
+    row->group = strdup(e->provider);
+    (void)snprintf(buf, sizeof buf, "%s%s%s", e->label, e->active ? "*" : "", own ? "  \xe2\x86\x90 this model" : "");
+    row->name = strdup(buf);
+    (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 %s%s", how, bad ? "! " : "", state);
+    row->value = strdup(buf);
+    row->valid = !bad;
+    if (e->active) {
+        (void)snprintf(buf, sizeof buf, "%s%sFor %s's models.", h.reason[0] && bad ? h.reason : "", h.reason[0] && bad ? " " : "",
+                       e->provider);
+    } else {
+        (void)snprintf(buf, sizeof buf, "%s%sNot used: %s's requests use \"%s\".", h.reason[0] && bad ? h.reason : "",
+                       h.reason[0] && bad ? " " : "", e->provider, active_label[0] ? active_label : "another");
+    }
+    row->description = strdup(buf);
+    if (bad) {
+        (void)snprintf(buf, sizeof buf, "%s%s",
+                       strcmp(e->kind, "oauth") == 0 ? "enter: sign in again" : stored ? "enter: replace this key"
+                                                                                     : "enter: store a key instead",
+                       stored ? " \xc2\xb7 d: remove" : "");
+    } else {
+        (void)snprintf(buf, sizeof buf, "%s%s \xc2\xb7 c: check", e->active ? "in use" : "enter: use this key",
+                       stored ? " \xc2\xb7 d: remove" : "");
+    }
+    row->applies = strdup(buf);
+    return 0;
+}
+
+static int au_provider(void *ctx, const char *provider) {
+    au_rows *r = ctx;
+    pic_model m;
+    if (strcmp(provider, r->mprov) != 0 && key_provider_model(provider, &m) == 0) {
+        (void)pic_cred_entries(provider, m.key_env, m.key_literal, au_entry, ctx);
+    }
+    return 0;
+}
+
+/* The rows and the line above them again, from what pic knows now; the selected row stays. */
+static void au_build(app *a) {
+    au_rows r = {a, &a->au.l, 0, key_wall_ms(), ""};
+    char mprov[PIC_CRED_PROVIDER_CAP] = "", key[PIC_CRED_LABEL_CAP] = "";
+    pic_model m;
+    size_t before;
+    tui_setting *row;
+    pic_cred_used u;
+    int state = pic_cred_state();
+    tui_settings_free(&a->au.l);
+    if (key_model_provider(a->model, mprov, sizeof mprov, &m) == 0) {
+        r.mprov = mprov;
+        before = a->au.l.n;
+        (void)pic_cred_entries(mprov, m.key_env, m.key_literal, au_entry, &r);
+        if (a->au.l.n == before && (row = au_row(&r)) != NULL) { /* the model's provider has none */
+            char buf[300];
+            row->id = strdup(mprov);
+            row->group = strdup(mprov);
+            row->name = strdup("none  \xe2\x86\x90 this model");
+            row->value = strdup("no key");
+            (void)snprintf(buf, sizeof buf, "The model %s needs a key or a sign-in for %s.", a->model, mprov);
+            row->description = strdup(buf);
+            row->applies = strdup("enter: add a key or sign in");
+        }
+        if (pic_cred_active(mprov, m.key_env, m.key_literal, &u) == 0) {
+            (void)snprintf(key, sizeof key, "%s", u.label);
+        }
+    }
+    (void)cl_each("get_providers", "$.providers", au_provider, &r);
+    if ((row = au_row(&r)) != NULL) {
+        row->id = strdup("+");
+        row->group = strdup("");
+        row->name = strdup("+ add a key or sign in");
+        row->value = strdup("");
+        row->description = strdup("Store an API key, sealed, or sign in with a subscription.");
+        row->applies = strdup("enter: choose a provider");
+    }
+    (void)snprintf(a->au.head, sizeof a->au.head, "model %s%s%s \xc2\xb7 store %s", a->model, key[0] ? " \xc2\xb7 key " : "",
+                   key, state == PIC_CRED_OPEN ? "open" : state == PIC_CRED_LOCKED ? "not opened yet" : "not made yet");
+    a->au.at = now_ms();
+}
+
+static void au_close(app *a) {
+    a->au.on = 0;
+    a->au.confirm[0] = '\0';
+    tui_settings_free(&a->au.l);
+}
+
+/* /auth (and /key, and /logout with no provider): NOTE, when given, under the description. /login
+ * with none is /auth's add step, the providers. */
+static void au_open(app *a, const char *note) {
+    const char *refresh[] = {"auth", "status", "--refresh", NULL};
+    char mprov[PIC_CRED_PROVIDER_CAP] = "";
+    pic_model m;
+    memset(&a->au.p, 0, sizeof a->au.p);
+    a->au.p.title = "Auth";
+    a->au.p.head = a->au.head;
+    a->au.p.hint = "\xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 enter: fix \xc2\xb7 a: add \xc2\xb7 d: remove \xc2\xb7 c: check \xc2\xb7 m: models "
+                   "\xc2\xb7 esc: close";
+    a->au.confirm[0] = '\0';
+    a->au.on = 1;
+    au_build(a);
+    (void)key_model_provider(a->model, mprov, sizeof mprov, &m);
+    for (size_t i = 0; i < a->au.l.n; i++) { /* the model's key, or the first refused one */
+        if (strcmp(a->au.l.s[i].group, mprov) == 0 && strstr(a->au.l.s[i].name, "this model")) {
+            (void)snprintf(a->au.p.sel, sizeof a->au.p.sel, "%s", a->au.l.s[i].id);
+        }
+    }
+    if (note) {
+        (void)snprintf(a->au.p.note, sizeof a->au.p.note, "%s", note);
+    }
+    (void)keychk_start(a, refresh, 12000);
+}
+
+static void au_note(app *a, int err, const char *fmt, const char *x, const char *y) {
+    (void)snprintf(a->au.p.note, sizeof a->au.p.note, fmt, x, y);
+    a->au.p.note_err = err;
+}
+
+/* Enter: what the selected row needs. */
+static void au_fix(app *a) {
+    const tui_setting *row = tui_settings_get(&a->au.l, a->au.p.sel);
+    char provider[PIC_CRED_PROVIDER_CAP], id[200];
+    const char *label;
+    if (!row) {
+        return;
+    }
+    (void)snprintf(id, sizeof id, "%s", row->id);
+    if (strcmp(id, "+") == 0) {
+        au_close(a);
+        login_picker(a);
+        return;
+    }
+    label = strchr(id, ' ');
+    (void)snprintf(provider, sizeof provider, "%.*s", label ? (int)(label - id) : (int)strlen(id), id);
+    if (!label) { /* the model's provider, with no key */
+        au_close(a);
+        login(a, provider);
+        return;
+    }
+    label++;
+    if (!row->valid) {
+        int again = strstr(row->applies, "sign in again") != NULL;
+        au_close(a); /* row is gone with the list */
+        if (again) {
+            login_open(a, provider, "Signing in stores the subscription's tokens, sealed, in ~/.pic/pic.sqlite.");
+        } else {
+            login_begin(a, provider, 0);
+            if (strcmp(label, "default") != 0 && strcmp(label, "env") != 0 && strcmp(label, "file") != 0) {
+                (void)snprintf(a->lg_label, sizeof a->lg_label, "%s", label); /* stored again under its label */
+            }
+        }
+        return;
+    }
+    if (strstr(row->name, "*")) {
+        au_note(a, 0, "\"%s\" is already the key %s's requests use.", label, provider);
+        return;
+    }
+    key_chosen(a, id);
+    au_build(a);
+    au_note(a, 0, "%s's requests use \"%s\" from the next one.", provider, label);
+}
+
+/* d, then y: removes the selected stored key or sign-in. */
+static void au_remove(app *a, int confirmed) {
+    const tui_setting *row = tui_settings_get(&a->au.l, a->au.p.sel);
+    char provider[PIC_CRED_PROVIDER_CAP], name[PIC_CRED_NAME_CAP];
+    const char *label = row ? strchr(row->id, ' ') : NULL;
+    if (!label) {
+        au_note(a, 0, "%s%sChoose a key to remove.", "", "");
+        return;
+    }
+    (void)snprintf(provider, sizeof provider, "%.*s", (int)(label - row->id), row->id);
+    label++;
+    if (strcmp(label, "env") == 0 || strcmp(label, "file") == 0) {
+        au_note(a, 0, "\"%s\" is not stored by pic: %s", label,
+                strcmp(label, "env") == 0 ? "unset the variable in the shell that starts pic." : "remove it from models.json.");
+        return;
+    }
+    if (!confirmed) {
+        (void)snprintf(a->au.confirm, sizeof a->au.confirm, "%s", row->id);
+        au_note(a, 0, "Remove %s's \"%s\"? y: remove \xc2\xb7 any other key: keep", provider, label);
+        return;
+    }
+    (void)snprintf(name, sizeof name, strcmp(label, "default") == 0 ? "%s" : "%s:%s", provider, label);
+    switch (pic_cred_logout(name)) {
+    case 1:
+        au_note(a, 0, "Removed %s's \"%s\".", provider, label);
+        break;
+    case 0:
+        au_note(a, 0, "%s's \"%s\" was already gone.", provider, label);
+        break;
+    default:
+        au_note(a, 1, "%s%scould not write ~/.pic/pic.sqlite", "", "");
+    }
+    a->key_seg_at = 0;
+    au_build(a);
+}
+
+/* Every key while /auth is open: none reaches the editor or the running request. */
+static void au_key(app *a, const tui_key *k) {
+    tui_panel_act act;
+    char c = k->kind == TUI_KEY_CHAR && k->text[1] == '\0' ? k->text[0] : 0;
+    a->esc_at = 0;
+    a->ctrl_c_armed = 0;
+    if (k->kind == TUI_KEY_MOUSE) {
+        int line, col, hit = tui_render_hit(a->r, k->mx, k->my, &line, &col);
+        if (hit == TUI_HIT_VIEW) {
+            return;
+        }
+        if (k->mouse == TUI_MOUSE_WHEEL) {
+            tui_key step = {.kind = k->button < 0 ? TUI_KEY_UP : TUI_KEY_DOWN};
+            (void)tui_panel_key(&a->au.p, &a->au.l, &step, &act);
+        } else if (k->mouse == TUI_MOUSE_PRESS && k->button == 0 && line >= 0) {
+            (void)tui_panel_click(&a->au.p, &a->au.l, (size_t)line);
+        }
+        return;
+    }
+    if (a->au.confirm[0]) { /* d asked: y removes, anything else keeps */
+        int yes = c == 'y' && strcmp(a->au.confirm, a->au.p.sel) == 0;
+        a->au.confirm[0] = '\0';
+        a->au.p.note[0] = '\0';
+        if (yes) {
+            au_remove(a, 1);
+        }
+        return;
+    }
+    a->au.p.note[0] = '\0';
+    switch (k->kind) {
+    case TUI_KEY_UP:
+    case TUI_KEY_DOWN:
+    case TUI_KEY_PAGEUP:
+    case TUI_KEY_PAGEDOWN:
+    case TUI_KEY_HOME:
+    case TUI_KEY_END:
+    case TUI_KEY_CTRL_HOME:
+    case TUI_KEY_CTRL_END: (void)tui_panel_key(&a->au.p, &a->au.l, k, &act); return;
+    case TUI_KEY_ESC:
+    case TUI_KEY_CTRL_C: au_close(a); return;
+    case TUI_KEY_ENTER: au_fix(a); return;
+    default: break;
+    }
+    if (c == 'a') {
+        au_close(a);
+        login_picker(a);
+    } else if (c == 'd') {
+        au_remove(a, 0);
+    } else if (c == 'c') {
+        const char *check[] = {"auth", "status", "--check", "--refresh", NULL};
+        (void)keychk_start(a, check, 12000);
+        au_note(a, 0, "%s%sChecking every key; rows change as providers answer.", "", "");
+    } else if (c == 'm') {
+        au_close(a);
+        open_models(a, NULL);
+    }
+}
+
+/* Each turn of the loop: the open list is read again now and then, as checks answer. */
+static void au_tick(app *a) {
+    if (a->au.on && now_ms() - a->au.at >= 1000) {
+        au_build(a);
+    }
 }
 
 typedef struct {
@@ -8234,12 +8488,14 @@ static void app_command(app *a, char *line) {
         }
     } else if (strcmp(line, "/remote-control") == 0 || strcmp(line, "/rc") == 0) {
         remote_open(a, arg);
+    } else if (strcmp(line, "/logout") == 0 && !*arg) {
+        au_open(a, "d removes the selected key or sign-in");
     } else if (strcmp(line, "/login") == 0) {
         login(a, arg);
     } else if (strcmp(line, "/logout") == 0) {
         logout(a, arg);
-    } else if (strcmp(line, "/key") == 0) {
-        key_picker(a);
+    } else if (strcmp(line, "/auth") == 0 || strcmp(line, "/key") == 0) {
+        au_open(a, NULL);
     } else if (!a->conversation[0]) {
         if (strcmp(line, "/compact") == 0) {
             compact_start(a, arg); /* Pi's "Nothing to compact (session too small)" */
@@ -9338,8 +9594,8 @@ static void on_key(app *a, tui_key *k) {
             hs_open(a);
             return;
         }
-        if (k->action == TUI_ACT_CREDENTIAL_SELECT) { /* pic's alt+k: the key picker */
-            key_picker(a);
+        if (k->action == TUI_ACT_CREDENTIAL_SELECT) { /* pic's: /auth, bound to no key by default */
+            au_open(a, NULL);
             return;
         }
         if (k->action == TUI_ACT_SEARCH_TOGGLE) { /* Pi's alt-screen search: fullscreen only */
@@ -9740,6 +9996,11 @@ int pic_tui_main(const pic_tui_options *o) {
                 free(k.paste);
                 continue;
             }
+            if (a.au.on) {
+                au_key(&a, &k);
+                free(k.paste);
+                continue;
+            }
             if (a.km && tui_keymap_has(a.km, "app.settings.open", &k)) {
                 a.esc_at = 0;
                 stg_open(&a, NULL);
@@ -9786,6 +10047,7 @@ int pic_tui_main(const pic_tui_options *o) {
         fw_tick(&a);
         kp_tick(&a);
         stg_tick(&a);
+        au_tick(&a);
     }
     if (a.lg == LG_WAIT) { /* quitting under a sign-in: it closes its listener and ends */
         (void)kill(a.lg_child.pid, SIGTERM);

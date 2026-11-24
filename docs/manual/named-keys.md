@@ -72,7 +72,7 @@ deepseek     env*       DEEPSEEK_API_KEY       ¥110.00 left
 - A subscription sign-in is never checked this way.
 
 pic never checks on its own except in the terminal interface: at start it checks the key in use
-(waiting at most two seconds, in the background), and opening `/key` checks the rest, the rows
+(waiting at most two seconds, in the background), and opening `/auth` checks the rest, the rows
 filling in as answers arrive. A key checked in the last ten minutes, or that answered a request
 then, is not checked again unless you run `--check`; `pic auth status --refresh` is what the
 interface runs. The store's passphrase is never asked for by a background check, so a stored key is
@@ -81,8 +81,8 @@ their own; `check_credentials` over RPC and `pic auth status --check` do when as
 
 ## In the terminal interface
 
-`/key` (Alt+K) lists every provider's keys with their state; Enter makes one its provider's active
-key, from the next request. The footer names the key (`· key second`) when the provider has more
+`/auth` (or `/key`) lists every provider's keys with their state; Enter makes one its provider's
+active key, from the next request, or replaces a refused one ([/auth](auth.md)). The footer names the key (`· key second`) when the provider has more
 than one or uses its variable, and warns in red when one is known to be bad (`! out of credit`,
 `! limited until 15:45`).
 
@@ -106,12 +106,12 @@ A choice applies from the next reply request, never to one already sent. Print m
 never ask: the request fails with the same plain sentence, such as
 `The key "default" for anthropic is out of credit (HTTP 402: ...)`.
 
-A choice in `/key` or at the prompt also replaces what `--key` chose for that provider when the
+A choice in `/auth` or at the prompt also replaces what `--key` chose for that provider when the
 terminal interface was started.
 
 ## For scripts and agents
 
-Everything `/login` and `/key` do has a command with JSON out that needs no terminal. Each can be
+Everything `/login` and `/auth` do has a command with JSON out that needs no terminal. Each can be
 run again safely: a second run changes nothing and says `"changed":false`. No answer carries a key.
 
 | To | Shell | RPC |

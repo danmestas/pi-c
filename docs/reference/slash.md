@@ -32,9 +32,10 @@ Typed in the terminal interface's editor. `/` opens the command menu: Tab comple
 | `/trust` | [yes or no] | save the workspace trust decision |
 | `/changelog` | | show what changed |
 | `/bug` | TEXT | record a bug report (kept locally, sent nowhere) |
-| `/login` | [PROVIDER] | sign in with a subscription or store an API key, sealed (default: the model's provider) |
-| `/logout` | [PROVIDER] | remove a stored sign-in or API key |
-| `/key` | | every provider's keys with what pic knows of each; Enter makes one the provider's active key (Alt+K) |
+| `/login` | [PROVIDER] | sign in with PROVIDER's subscription or store its API key, sealed; without one, the providers to choose from (`a` in `/auth`) |
+| `/logout` | [PROVIDER] | remove PROVIDER's stored sign-in or API key; without one, `/auth` |
+| `/auth` | | every key and sign-in with what pic knows of each and which the model uses; Enter fixes the selected one, `a` adds, `d` removes, `c` checks, `m` opens the models ([/auth](../manual/auth.md)) |
+| `/key` | | the same as `/auth` |
 | `/hotkeys` | | show keyboard shortcuts |
 | `/help` | [TOPIC] | the keyboard shortcuts and this list, or a topic of the manual (`pic help` lists them) |
 | `/quit` | | quit pic |
