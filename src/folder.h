@@ -10,11 +10,17 @@
  * with no filesystem. */
 int pic_folder_seal(const char *dir);
 
-/* When DIR (a workspace's .pic, or the folder holding a journal named .pic/journal.sqlite) is in a
- * fossil or zit checkout whose `dotfiles` setting is on and whose project-level ignore settings
- * do not cover it, writes the plain warning, with the exact line to add, to OUT: 1. Otherwise 0.
- * Fossil and zit read only project-level ignore rules, not .gitignore, and list dot-paths only
- * with `dotfiles` on. */
-int pic_folder_advice(const char *dir, char *out, size_t cap);
+/* In a fossil or zit checkout above DIR (a workspace's .pic), makes sure the project's own ignore
+ * rules cover it: adds ".pic/" (relative to the checkout root) to the root .zitignore, or
+ * the glob .pic/ then a star, to .fossil-settings/ignore-glob, once, creating the file when absent and leaving every
+ * other line as it is. A fossil repository that holds its own ignore-glob setting is not given a
+ * file that would replace it. 1 when it added the line (OUT says what and where); -1 when it could
+ * not and FIRST is set (OUT is the plain warning with the exact line); 0 otherwise, and on a
+ * platform with no filesystem. */
+int pic_folder_vcs(const char *dir, int first, char *out, size_t cap);
+
+/* One line per version control present (git, and zit or fossil) saying whether .pic/ is covered,
+ * and the fix when not; lines are separated by newlines. 1 when there is any, else 0 and "". */
+int pic_folder_report(const char *dir, char *out, size_t cap);
 
 #endif

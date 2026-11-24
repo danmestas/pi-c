@@ -132,14 +132,16 @@ static int doc_targets(const char *db, doc_target *t, int cap, doc_say *d) {
 static int doc_alive(long pid) { return kill((pid_t)pid, 0) == 0 || errno == EPERM; }
 
 static void doc_report(int json, int ok, const char *state, doc_say *d, const char *db) {
-    char warn[1024], dir[4096];
+    char warn[2048], dir[4096];
     const char *slash = strrchr(db, '/');
     size_t n = slash ? (size_t)(slash - db) : 0;
     if (n && n < sizeof dir && n >= 5 && strncmp(slash - 5, "/.pic", 5) == 0) { /* WORKSPACE/.pic/journal.sqlite */
         memcpy(dir, db, n);
         dir[n] = '\0';
-        if (pic_folder_advice(dir, warn, sizeof warn)) {
-            doc_line(d, "Note: %s.", warn);
+        if (pic_folder_report(dir, warn, sizeof warn)) {
+            for (char *l = strtok(warn, "\n"); l; l = strtok(NULL, "\n")) {
+                doc_line(d, "%s", l);
+            }
         }
     }
     if (d->len && d->text[d->len - 1] == '\n') {

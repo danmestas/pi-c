@@ -41,14 +41,21 @@ and `-shm` the mode of the file they belong to) and tightens any of the three th
 left wider, in `pic_open` and `pic_open_narrow`; the others come from the platform's `lock`.
 `journal_private` in store.c does both, and does nothing without a filesystem.
 
-`default_db` in main.c, which runs before every open of the default journal, asks folder.c to
-write `.pic/.gitignore` (`*`, as Pi does for its install root) when it is missing, and never
-touches the project's own ignore files. A checkout of fossil or zit lists only what its
-project-level ignore rules leave out and skips dot-paths unless `dotfiles` is on, so when the
-workspace is one with `dotfiles` on (a versioned `.fossil-settings/dotfiles` or
-`.zit-settings/dotfiles`, else what `zit settings --value dotfiles` or `fossil settings dotfiles`
-says in the checkout) and no `.zitignore`, `.fslignore` or `ignore-glob` covers `.pic`, the same
-code warns once, when it writes the file, and `pic doctor` warns each time.
+`default_db` in main.c, which runs before every open of the default journal, asks folder.c for two
+things. `pic_folder_seal` writes `.pic/.gitignore` (`*`, as Pi does for its install root) when it is
+missing. `pic_folder_vcs` finds the checkout root above the workspace (`.zit-checkout`, `.fslckout`
+or `_FOSSIL_`) and, when `.zitignore`, `.fslignore` or the versioned `ignore-glob` do not already
+cover the folder, adds the folder's path from the root: `PATH/` to the root `.zitignore`, `PATH/*`
+to `.fossil-settings/ignore-glob`. Each tool reads only its own project-level ignore file, never
+`.gitignore`. The addition is append-only (`fld_add`): a new line, or after the last entry of a list
+kept on one comma-separated line; no other byte moves. It says so once on stderr. It does not write
+when a fossil repository holds its own `ignore-glob` setting (`fossil settings ignore-glob`) and no
+versioned file exists, because a new versioned file replaces that setting; nor when the file cannot
+be written. Those cases give the plain warning with the exact line, on the run that wrote
+`.pic/.gitignore`. These entries only keep the journal out of commits: `src/ignore.c` is unchanged
+and pic's tools still read every ignore file. `pic_folder_report` is what `pic doctor` prints: one line
+per version control present (a `.git` above the workspace counts for git) and the fix when
+uncovered. All of it is a no-op on a platform with no filesystem.
 
 Tier: bundled (folder.c). Clock: vendor. Record: none; the `.gitignore` is the record. Default: on.
 

@@ -826,11 +826,12 @@ static int default_db(const char *workspace, char *out, size_t cap) {
     if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
         return -1;
     }
-    /* .pic ignores itself; the first time a checkout of fossil or zit would list it anyway is said once */
-    if (pic_folder_seal(dir)) {
-        char warn[1024];
-        if (pic_folder_advice(dir, warn, sizeof warn)) {
-            fprintf(stderr, "pic: %s\n", warn);
+    /* .pic ignores itself in git, and is added to a fossil or zit checkout's own ignore file, said once */
+    {
+        char say[1024];
+        int first = pic_folder_seal(dir);
+        if (pic_folder_vcs(dir, first, say, sizeof say)) {
+            fprintf(stderr, "pic: %s\n", say);
         }
     }
     return 0;
