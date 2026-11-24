@@ -31,6 +31,7 @@
 typedef struct {
     char *event, *matcher, *command, *file;
     int seconds, async;
+    int required; /* fails closed: waited for, and its failure denies or withholds */
     int any;   /* no matcher, or "*" */
     int exact; /* names separated by |, compared whole */
     int bad;   /* a pattern that does not compile: matches nothing */
@@ -159,7 +160,8 @@ static int hk_load_file(pic_hooks *h, const char *path, FILE *warn) {
              * where an object belongs is passed over, not an error. */
             "SELECT ev.key, CASE WHEN json_type(m.value,'$.matcher') = 'text' THEN json_extract(m.value,'$.matcher') ELSE '' END,"
             " json_extract(h.value,'$.command'), json_extract(h.value,'$.timeout'),"
-            " coalesce(json_extract(h.value,'$.async') IN (1, 'true'), 0)"
+            " coalesce(json_extract(h.value,'$.async') IN (1, 'true'), 0),"
+            " coalesce(json_extract(h.value,'$.required') IN (1, 'true'), 0)"
             " FROM json_each(?1,'$.hooks') ev,"
             " json_each(CASE WHEN ev.type = 'array' THEN ev.value ELSE '[]' END) m,"
             " json_each(coalesce(CASE WHEN m.type = 'object' THEN CASE WHEN json_type(m.value,'$.hooks') = 'array'"
@@ -208,7 +210,8 @@ static int hk_load_file(pic_hooks *h, const char *path, FILE *warn) {
         k->seconds = sqlite3_column_type(q, 3) == SQLITE_NULL || t <= 0 ? HOOK_DEFAULT_SECONDS
                      : t >= HOOK_MAX_SECONDS                            ? HOOK_MAX_SECONDS
                                                                         : (int)(t + 0.999);
-        k->async = sqlite3_column_int(q, 4);
+        k->required = sqlite3_column_int(q, 5);
+        k->async = !k->required && sqlite3_column_int(q, 4); /* a required hook is always waited for */
         if (!k->event || !k->matcher || !k->command || !k->file) {
             k->any = 1;
             hook_clear(k);
@@ -272,7 +275,7 @@ int pic_hooks_list(const char *workspace, FILE *out) {
     }
     for (size_t i = 0; i < h->n; i++) {
         const hook *k = &h->list[i];
-        fprintf(out, "%s\t%s\t%d\t%s\t%s\t%s\n", k->event, k->matcher, k->seconds, k->async ? "async" : "sync", k->command,
+        fprintf(out, "%s\t%s\t%d\t%s\t%s\t%s\n", k->event, k->matcher, k->seconds, k->required ? "required" : k->async ? "async" : "sync", k->command,
                 k->file);
     }
     pic_hooks_free(h);
@@ -321,7 +324,7 @@ static void note(pic_store *s, const char *event, const char *text) {
 }
 
 /* How one run ended, read as Claude Code reads it. */
-static void judge(pic_store *s, const char *event, const pic_spawn_result *p, int seconds, pic_hook_run *r) {
+static void judge(pic_store *s, const char *event, const pic_spawn_result *p, int seconds, int required, pic_hook_run *r) {
     char *out = NULL, *err = trimmed(p->err);
     int blocks = is(event, "UserPromptSubmit") || is(event, "Stop") || is(event, "PostToolUse");
     int context_events = is(event, "SessionStart") || is(event, "UserPromptSubmit") || is(event, "PostToolUse") ||
@@ -405,6 +408,8 @@ static void judge(pic_store *s, const char *event, const pic_spawn_result *p, in
         sqlite3_finalize(q);
     } else if (out && *out && (is(event, "SessionStart") || is(event, "UserPromptSubmit"))) {
         r->context = dup_str(out); /* plain stdout is context for these two */
+    } else if (out && *out && required && (is(event, "PreToolUse") || is(event, "PostToolUse"))) {
+        r->error = dup_str("stdout is not JSON"); /* a required hook's answer must be read, or it did not finish */
     }
     if (r->error) {
         note(s, event, r->error);
@@ -518,18 +523,36 @@ static int row_finish(pic_store *s, int64_t id, const pic_hook_run *r) {
     return 0;
 }
 
+static int hk_sql_fail(pic_store *s);
+static int64_t sql_int(pic_store *s, const char *sql, const char *a, const char *b, int64_t i, int64_t j);
+
 /* SESSION's Pi lines exported through its latest entry, when it exists yet
- * (a new conversation's first prompt has no entries to read). */
+ * (a new conversation's first prompt has no entries to read). A line is
+ * never rewritten, so it stops before the first result of the latest turn
+ * whose PostToolUse firing has not ended: a hook may still replace it. */
 static int exported(pic_store *s, const char *session) {
     sqlite3_stmt *q = NULL;
     int exists = 0;
+    int64_t before = 0;
+    if (pic_hooks_has(s->hooks, "PostToolUse")) {
+        before = sql_int(s,
+                         "SELECT coalesce(min(r.seq), 0) FROM pic_entry r JOIN pic_effect f ON f.id = r.effect_id"
+                         " WHERE r.kind = 'tool_result' AND f.entry_seq = (SELECT max(e.seq) FROM pic_entry e"
+                         "   JOIN pic_submission u ON u.id = e.submission_id WHERE u.session_id = ?1 AND e.kind = 'assistant')"
+                         " AND NOT EXISTS (SELECT 1 FROM pic_hook_run h WHERE h.event = 'PostToolUse' AND h.ref = f.id"
+                         "   AND h.command IS NULL)",
+                         session, NULL, 0, 0);
+        if (before < 0) {
+            return hk_sql_fail(s);
+        }
+    }
     if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM pic_session WHERE id = ? AND head_seq IS NOT NULL", -1, &q, NULL) ==
         SQLITE_OK) {
         sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
         exists = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0) > 0;
     }
     sqlite3_finalize(q);
-    return exists ? pic_export_pi_head(s, s->hooks->workspace, session) : 0;
+    return exists ? pic_export_pi_head(s, s->hooks->workspace, session, before) : 0;
 }
 
 static int matches_any(const hook *k, const char *const *names) {
@@ -623,10 +646,16 @@ int pic_hook_fire_run(pic_store *s, pic_hook_fire *f, const char *const *names, 
                 r->error = p.started ? dup_str("async: not waited for") : fmt("async: %s", p.why);
             } else {
                 pic_fault("after-hook-run");
-                judge(s, f->event, &p, k->seconds, r);
+                judge(s, f->event, &p, k->seconds, k->required, r);
+                r->clean = !r->error && !r->interrupted;
             }
             free(p.out);
             free(p.err);
+        }
+        if (k->required && !r->clean && is(f->event, "PreToolUse")) { /* fails closed: journaled as a deny */
+            r->outcome = "deny";
+            free(r->reason);
+            r->reason = fmt("the required hook %.200s did not finish: %.200s", k->command, r->error ? r->error : "interrupted");
         }
         if (unexported[0]) { /* the hook ran without the conversation it may read */
             char *joined = r->error ? fmt("%s; %s", r->error, unexported) : dup_str(unexported);
@@ -643,6 +672,22 @@ int pic_hook_fire_run(pic_store *s, pic_hook_fire *f, const char *const *names, 
         }
     }
     free(input);
+    /* A required hook that matched and has no clean run: cut off above, or
+     * failed. */
+    for (size_t i = 0; h && i < h->n && !f->unfinished; i++) {
+        const hook *k = &h->list[i];
+        int ok = 0;
+        if (!k->required || !is(k->event, f->event) || !matches_any(k, names)) {
+            continue;
+        }
+        for (size_t j = 0; j < f->n; j++) {
+            ok |= f->runs[j].clean && is(f->runs[j].command, k->command);
+        }
+        if (!ok && !(f->unfinished = dup_str(k->command))) {
+            (void)snprintf(s->err, sizeof s->err, "out of memory");
+            rc = -1;
+        }
+    }
     /* The firing's end: a row without a command. A firing with runs but no
      * end was cut off (a crash, Ctrl-C) between them; its event's safe
      * default applies (pic_hooks_complete). */
@@ -665,8 +710,10 @@ void pic_hook_fire_free(pic_hook_fire *f) {
     }
     free(f->runs);
     free(f->reason);
+    free(f->unfinished);
     f->runs = NULL;
     f->reason = NULL;
+    f->unfinished = NULL;
     f->n = 0;
 }
 
@@ -891,71 +938,136 @@ char *pic_hooks_tool_extra(pic_store *s, const char *tool, const char *input, co
     return out;
 }
 
+/* The first required hook of EVENT that takes one of NAMES, or NULL. */
+static const hook *required_for(const pic_hooks *h, const char *event, const char *const *names) {
+    for (size_t i = 0; h && i < h->n; i++) {
+        if (h->list[i].required && is(h->list[i].event, event) && matches_any(&h->list[i], names)) {
+            return &h->list[i];
+        }
+    }
+    return NULL;
+}
+
+/* What the model sees in place of an output a required hook did not pass. */
+static char *withheld(const char *command) { return fmt("[output withheld: the required hook %.200s did not finish]", command); }
+
 /* A PostToolUse hook may replace what the model sees of a finished call:
- * Claude Code's hookSpecificOutput.updatedToolOutput. The text parts of its
- * content are written over the call's result and the tool_result entry, in
- * one transaction, so a resumed run and the next request agree. A result
- * with no text part shows nothing rather than the text the hook removed.
- * Returns 1 when a hook replaced it, 0 when none did, -1 on error. */
-static int apply_updated_output(pic_store *s, const pic_hook_fire *f, int64_t effect) {
+ * Claude Code's hookSpecificOutput.updatedToolOutput. The text parts of the
+ * last replacing hook's content (malloc'd), or NULL when none replaced it; a
+ * result with no text part shows nothing rather than the text the hook
+ * removed. *FAILED on a store error. */
+static char *updated_text(pic_store *s, const pic_hook_fire *f, int *failed) {
     const char *json = NULL;
     char *text = NULL;
-    sqlite3_stmt *q = NULL;
-    int rc = 0;
+    *failed = 0;
     for (size_t i = 0; i < f->n; i++) {
         if (f->runs[i].updated_output) {
             json = f->runs[i].updated_output; /* the last replacing hook wins */
         }
     }
-    if (!json) {
-        return 0;
+    if (json && !(text = hk_sql_text(s,
+                                     "SELECT COALESCE((SELECT group_concat(json_extract(j.value,'$.text'), char(10))"
+                                     " FROM json_each(?1,'$.content') j WHERE json_extract(j.value,'$.type') = 'text'), '')",
+                                     json, NULL, NULL, 0))) {
+        *failed = hk_sql_fail(s);
     }
-    if (sqlite3_prepare_v2(s->db,
-                           "SELECT COALESCE((SELECT group_concat(json_extract(j.value,'$.text'), char(10))"
-                           " FROM json_each(?1,'$.content') j WHERE json_extract(j.value,'$.type') = 'text'), '')",
-                           -1, &q, NULL) != SQLITE_OK) {
+    return text;
+}
+
+/* A call's whole output (read's pic:output/N), as its compressed row holds it. */
+typedef struct {
+    void *data;
+    int len;
+    int64_t sz;
+} kept_output;
+
+static int keep_output(pic_store *s, int64_t effect, kept_output *k) {
+    sqlite3_stmt *q = NULL;
+    memset(k, 0, sizeof *k);
+    if (sqlite3_prepare_v2(s->db, "SELECT sz, data FROM pic_output WHERE effect_id = ?1", -1, &q, NULL) != SQLITE_OK) {
         return hk_sql_fail(s);
     }
-    sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
-    if (sqlite3_step(q) == SQLITE_ROW) {
-        text = dup_str((const char *)sqlite3_column_text(q, 0));
+    sqlite3_bind_int64(q, 1, effect);
+    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_bytes(q, 1) > 0) {
+        k->sz = sqlite3_column_int64(q, 0);
+        k->len = sqlite3_column_bytes(q, 1);
+        if ((k->data = malloc((size_t)k->len))) {
+            memcpy(k->data, sqlite3_column_blob(q, 1), (size_t)k->len);
+        }
     }
     sqlite3_finalize(q);
-    if (!text) {
+    if (k->len && !k->data) {
+        (void)snprintf(s->err, sizeof s->err, "out of memory");
         return -1;
     }
+    return 0;
+}
+
+/* In a transaction of its own: what the model sees of call EFFECT, in the
+ * call and its tool_result entry, becomes TEXT, so a resumed run and the next
+ * request agree. Its whole output goes too, unless KEEP gives it back. */
+static int set_result(pic_store *s, int64_t effect, const char *text, const kept_output *keep) {
+    static const char *const steps[] = {
+        "UPDATE pic_effect SET result = ?1 WHERE id = ?2",
+        "UPDATE pic_entry SET body = ?1 WHERE kind = 'tool_result' AND effect_id = ?2",
+        "DELETE FROM pic_output WHERE effect_id = ?2",
+        "INSERT INTO pic_output(effect_id, sz, data) VALUES(?2, ?3, ?4)",
+    };
+    int ok = 1;
     if (pic_begin(s) != 0) {
-        free(text);
         return -1;
     }
-    {
-        static const char *const updates[] = {
-            "UPDATE pic_effect SET result = ?1 WHERE id = ?2",
-            "UPDATE pic_entry SET body = ?1 WHERE kind = 'tool_result' AND effect_id = ?2",
-        };
+    for (size_t k = 0; ok && k < sizeof steps / sizeof steps[0]; k++) {
         sqlite3_stmt *u = NULL;
-        int ok = 1;
-        q = NULL;
-        for (size_t k = 0; ok && k < sizeof updates / sizeof updates[0]; k++) {
-            if (sqlite3_prepare_v2(s->db, updates[k], -1, &u, NULL) != SQLITE_OK) {
-                ok = 0;
-                break;
-            }
+        if (k == 3 && !(keep && keep->data)) {
+            break;
+        }
+        if (sqlite3_prepare_v2(s->db, steps[k], -1, &u, NULL) != SQLITE_OK) {
+            ok = 0;
+            break;
+        }
+        if (k < 2) {
             sqlite3_bind_text(u, 1, text, -1, SQLITE_STATIC);
-            sqlite3_bind_int64(u, 2, effect);
-            ok = sqlite3_step(u) == SQLITE_DONE && sqlite3_changes(s->db) == 1;
-            sqlite3_finalize(u);
-            u = NULL;
         }
-        if (!ok) {
-            (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
+        sqlite3_bind_int64(u, 2, effect);
+        if (k == 3) {
+            sqlite3_bind_int64(u, 3, keep->sz);
+            sqlite3_bind_blob(u, 4, keep->data, keep->len, SQLITE_STATIC);
         }
-        if (!ok || pic_commit(s) != 0) {
-            pic_rollback(s);
-            rc = -1;
-        } else {
-            rc = 1;
+        ok = sqlite3_step(u) == SQLITE_DONE && (k >= 2 || sqlite3_changes(s->db) == 1);
+        sqlite3_finalize(u);
+    }
+    if (!ok) {
+        (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
+    }
+    if (!ok || pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    return 0;
+}
+
+/* After call EFFECT's PostToolUse firing F: a required hook that did not
+ * finish leaves (or names) the notice; else a hook's replacement is written,
+ * or, where a required hook held the result back (REQUIRED), ORIGINAL and
+ * its whole output (KEEP) are given back. */
+static int post_settle(pic_store *s, const pic_hook_fire *f, int64_t effect, const hook *required, const char *original,
+                       const kept_output *keep) {
+    int failed, rc = 0;
+    char *text = updated_text(s, f, &failed);
+    if (failed) {
+        return -1;
+    }
+    if (f->unfinished) {
+        if (!required || !is(f->unfinished, required->command)) {
+            char *notice = withheld(f->unfinished);
+            rc = notice ? set_result(s, effect, notice, NULL) : -1;
+            free(notice);
         }
+    } else if (text) {
+        rc = set_result(s, effect, text, NULL);
+    } else if (required) {
+        rc = set_result(s, effect, original, keep);
     }
     free(text);
     return rc;
@@ -1004,15 +1116,28 @@ int pic_hooks_post_tools(pic_store *s, int64_t submission) {
         struct call *c = &calls[i];
         if (rc == 0 && c->tool && c->input && c->call_id && c->result) {
             pic_hook_fire f;
+            kept_output keep = {NULL, 0, 0};
             char *extra = pic_hooks_tool_extra(s, c->tool, c->input, c->call_id, c->result, c->is_error);
             const char *names[4];
+            const hook *required;
             pic_hooks_tool_names(c->tool, names);
+            /* Held back before any hook runs: a crash from here on leaves the
+             * notice in the journal, never the output. */
+            if ((required = required_for(s->hooks, "PostToolUse", names))) {
+                char *notice = withheld(required->command);
+                rc = !notice || keep_output(s, c->effect, &keep) != 0 || set_result(s, c->effect, notice, NULL) != 0 ? -1 : 0;
+                free(notice);
+                pic_fault("after-withhold");
+            }
             fire_init(&f, "PostToolUse", session, submission, c->effect);
-            rc = extra ? pic_hook_fire_run(s, &f, names, extra) : -1;
+            if (rc == 0) {
+                rc = extra ? pic_hook_fire_run(s, &f, names, extra) : -1;
+            }
             free(extra);
-            if (rc == 0 && apply_updated_output(s, &f, c->effect) < 0) {
+            if (rc == 0 && post_settle(s, &f, c->effect, required, c->result, &keep) != 0) {
                 rc = -1;
             }
+            free(keep.data);
             pic_hook_fire_free(&f);
         }
         free(c->tool);
@@ -1021,6 +1146,38 @@ int pic_hooks_post_tools(pic_store *s, int64_t submission) {
         free(c->result);
     }
     free(calls);
+    return rc;
+}
+
+int pic_hooks_post_bash(pic_store *s, const char *command, char **output, int is_error, int *replaced) {
+    pic_hook_fire f;
+    const char *names[4];
+    char *input, *extra = NULL, *text = NULL;
+    int rc, failed = 0;
+    *replaced = 0;
+    if (!s->hooks || !pic_hooks_has(s->hooks, "PostToolUse")) {
+        return 0;
+    }
+    pic_hooks_tool_names("bash", names);
+    input = hk_sql_text(s, "SELECT json_object('command', ?1)", command, NULL, NULL, 0);
+    extra = input ? pic_hooks_tool_extra(s, "bash", input, "", *output, is_error) : NULL;
+    free(input);
+    /* Not journaled yet, so nothing to hold back: what the hooks leave is
+     * what is journaled. Their runs belong to no call (ref 0). */
+    fire_init(&f, "PostToolUse", "", 0, 0);
+    rc = extra ? pic_hook_fire_run(s, &f, names, extra) : -1;
+    free(extra);
+    if (rc == 0) {
+        text = f.unfinished ? withheld(f.unfinished) : updated_text(s, &f, &failed);
+        if (failed || (f.unfinished && !text)) {
+            rc = -1;
+        } else if (text) {
+            free(*output);
+            *output = text;
+            *replaced = 1;
+        }
+    }
+    pic_hook_fire_free(&f);
     return rc;
 }
 

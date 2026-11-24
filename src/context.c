@@ -15,6 +15,7 @@
 #include "input.h"
 #include "pic.h"
 #include "skills.h"
+#include "toolreg.h"
 #include "userdb.h"
 
 #define INSTRUCTIONS_CAP (256u * 1024u) /* bytes kept from one instructions file */
@@ -68,8 +69,8 @@ static const struct {
       "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and "
       "non-overlapping; merge nearby changes without including large unchanged regions."}},
     {"write", "Create or overwrite files", {"Use write only for new files or complete rewrites."}},
-    {"grep", "Search file contents for patterns (respects .gitignore)", {NULL}},
-    {"find", "Find files by glob pattern (respects .gitignore)", {NULL}},
+    {"grep", "Search file contents for patterns", {NULL}},
+    {"find", "Find files by glob pattern", {NULL}},
     {"ls", "List directory contents", {NULL}},
 };
 

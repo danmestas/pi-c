@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "hooks.h"
 #include "pic.h"
 #include "procs.h"
 
@@ -136,6 +137,21 @@ int pic_bash_run(pic_store *s, const char *workspace, const char *session, const
     }
     out->truncated = strstr(result, "\n\n[Showing ") != NULL || strstr(result, "[Showing last ") != NULL;
     clean(result);
+    /* PostToolUse, as Bash, before anything is journaled: what its hooks
+     * leave (a redaction, or a required hook's notice) is all the journal
+     * ever holds, and the whole output goes with the original. */
+    {
+        int replaced = 0;
+        if (pic_hooks_post_bash(s, command, &result, is_error, &replaced) != 0) {
+            free(result);
+            free(full.data);
+            return -1;
+        }
+        if (replaced) {
+            free(full.data);
+            full = (pic_tool_output){NULL, 0};
+        }
+    }
     out->output = result;
     if (full.data) {
         full_copy = malloc(full.len + 1); /* the supervisor's copy has no terminator */

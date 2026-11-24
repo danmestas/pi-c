@@ -170,8 +170,8 @@ printf 'hello\n' > "$WS/.hidden"
 printf 'a\0b hello\n' > "$WS/bin.dat"
 printf 'skip/\n' > "$WS/.gitignore"
 call grep '{"pattern":"hello"}'
-printf '.hidden:1: hello\na.txt:1: hello World\na.txt:3: hello again\nsub/b.ts:1: x hello\nsub/c.md:1: hello\n' |
-    expect 'grep: sorted, relative, dotfiles in, .git, ignored and binary files out' 0
+printf '.hidden:1: hello\na.txt:1: hello World\na.txt:3: hello again\nskip/d.txt:1: hello\nsub/b.ts:1: x hello\nsub/c.md:1: hello\n' |
+    expect 'grep: sorted, relative, dotfiles and ignored files in, .git and binary files out' 0
 call grep '{"pattern":"nomatch"}'
 printf 'No matches found\n' | expect 'grep: no match' 0
 call grep '{"pattern":"hello","path":"a.txt"}'
@@ -239,7 +239,7 @@ setup; mkdir -p "$WS/src/deep" "$WS/node_modules/p" "$WS/.git"
 : > "$WS/node_modules/p/i.ts"; : > "$WS/.git/h.ts"; : > "$WS/.dot.ts"
 printf 'node_modules\n' > "$WS/.gitignore"
 call find '{"pattern":"*.ts"}'
-printf '.dot.ts\nsrc/a.ts\nsrc/deep/b.ts\ntop.ts\n' | expect 'find: a name pattern matches at any depth; ignored folders and .git out' 0
+printf '.dot.ts\nnode_modules/p/i.ts\nsrc/a.ts\nsrc/deep/b.ts\ntop.ts\n' | expect 'find: a name pattern matches at any depth; ignored folders in, .git out' 0
 call find '{"pattern":"src/**/*.ts"}'
 printf 'src/a.ts\nsrc/deep/b.ts\n' | expect 'find: a path pattern is relative to the search folder' 0
 call find '{"pattern":"*.ts","path":"src"}'
@@ -255,20 +255,39 @@ printf 'readme.txt\n' | expect 'find: a leading ./ is dropped' 0
 call find '{"pattern":"*.zzz"}'
 printf 'No files found matching pattern\n' | expect 'find: no match' 0
 call find '{"pattern":"*.ts","limit":2}'
-printf '.dot.ts\nsrc/a.ts\n\n[2 results limit reached. Use limit=4 for more, or refine pattern]\n' | expect 'find: limit notice' 0
+printf '.dot.ts\nnode_modules/p/i.ts\n\n[2 results limit reached. Use limit=4 for more, or refine pattern]\n' | expect 'find: limit notice' 0
 call find '{"pattern":"*.ts","path":"nope"}'
 contains 'find: missing path' "Path not found: $(printf '%s' "$WS/nope" | tr -s /)"
 call find '{}'
 printf 'find needs a string input pattern\n' | expect 'find: missing pattern' 1
 printf 'src/\n' > "$WS/.fdignore"
 call find '{"pattern":"*.ts"}'
-printf '.dot.ts\ntop.ts\n' | expect 'find: .fdignore' 0
+printf '.dot.ts\nnode_modules/p/i.ts\nsrc/a.ts\nsrc/deep/b.ts\ntop.ts\n' | expect 'find: .fdignore leaves nothing out' 0
 setup; : > "$WS/keep.log"; : > "$WS/drop.log"; printf 'drop.log\n' > "$WS/.ignore"
 call find '{"pattern":"*.log"}'
-printf 'keep.log\n' | expect 'find: .ignore' 0
+printf 'drop.log\nkeep.log\n' | expect 'find: .ignore leaves nothing out' 0
 setup; : > "$WS/keep.log"; : > "$WS/drop.log"; printf 'keep.log\n' > "$WS/.fslignore"
 call find '{"pattern":"*.log"}'
-printf 'drop.log\n' | expect 'find: .fslignore' 0
+printf 'drop.log\nkeep.log\n' | expect 'find: .fslignore leaves nothing out' 0
+# every kind of ignore file, and the settings lists, leave nothing out; version-control folders stay out
+setup; mkdir -p "$WS/.git" "$WS/.zit" "$WS/.fossil-settings"
+for f in a.log b.log c.log d.log; do printf 'needle\n' > "$WS/$f"; done
+printf 'needle\n' > "$WS/.git/g.log"; printf 'needle\n' > "$WS/.zit/z.log"
+printf 'a.log\n' > "$WS/.gitignore"; printf 'b.log\n' > "$WS/.zitignore"; printf 'c.log\n' > "$WS/.fslignore"
+printf 'd.log\n' > "$WS/.fossil-settings/ignore-glob"
+call find '{"pattern":"*.log"}'
+printf 'a.log\nb.log\nc.log\nd.log\n' | expect 'find: .gitignore, .zitignore, .fslignore and ignore-glob leave nothing out; .git and .zit stay out' 0
+call grep '{"pattern":"needle"}'
+printf 'a.log:1: needle\nb.log:1: needle\nc.log:1: needle\nd.log:1: needle\n' | expect 'grep: every ignore file leaves nothing out; .git and .zit stay out' 0
+
+# .picignore alone excludes: gitignore syntax, scoped to its folder; a .gitignore entry is found
+setup; mkdir -p "$WS/sub/inner" "$WS/other"
+for f in keep.txt agent.txt git.txt sub/agent.txt sub/keep.txt sub/inner/deep.txt sub/inner/keep.txt other/deep.txt; do printf 'needle\n' > "$WS/$f"; done
+printf 'agent.txt\n' > "$WS/.picignore"; printf 'git.txt\n' > "$WS/.gitignore"; printf 'inner/\n' > "$WS/sub/.picignore"
+call find '{"pattern":"*.txt"}'
+printf 'git.txt\nkeep.txt\nother/deep.txt\nsub/keep.txt\n' | expect 'find: .picignore excludes (nested, scoped to its folder), .gitignore does not' 0
+call grep '{"pattern":"needle"}'
+printf 'git.txt:1: needle\nkeep.txt:1: needle\nother/deep.txt:1: needle\nsub/keep.txt:1: needle\n' | expect 'grep: .picignore excludes, .gitignore does not' 0
 
 # ---- ls
 setup; mkdir "$WS/Zdir" "$WS/adir"; : > "$WS/b.txt"; : > "$WS/.dot"; : > "$WS/A.txt"

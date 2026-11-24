@@ -128,8 +128,8 @@ grep -q 'Use bash for file operations like ls, rg, find' "$LOG/1.req" || fail "p
 FLAGS='--tools read,bash,grep,find,ls'
 case_ "sse:$STREAMS/text.sse"
 run > /dev/null || fail "prompt grep: run failed"
-grep -q -- '- grep: Search file contents for patterns (respects .gitignore)' "$LOG/1.req" || fail "prompt: grep not listed"
-grep -q -- '- find: Find files by glob pattern (respects .gitignore)' "$LOG/1.req" || fail "prompt: find not listed"
+grep -q -- '- grep: Search file contents for patterns' "$LOG/1.req" || fail "prompt: grep not listed"
+grep -q -- '- find: Find files by glob pattern' "$LOG/1.req" || fail "prompt: find not listed"
 grep -q -- '- ls: List directory contents' "$LOG/1.req" || fail "prompt: ls not listed"
 grep -q 'Use bash for file operations like ls, rg, find' "$LOG/1.req" && fail "prompt: bash rule kept with grep, find and ls"
 grep -q 'Use edit for targeted changes' "$LOG/1.req" && fail "prompt: edit rule kept without edit"

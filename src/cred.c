@@ -1336,6 +1336,26 @@ static int cred_row_name(const char *provider, const char *label, char *out, siz
     return 0;
 }
 
+int pic_cred_same(const char *provider, const char *label, const char *key, char *err, size_t errcap) {
+    char name[PIC_CRED_NAME_CAP], *plain = NULL;
+    const char *kind;
+    size_t n = 0, klen = strlen(key);
+    unsigned char diff;
+    int rc;
+    if (cred_row_name(provider, label, name, sizeof name) != 0) {
+        return 0;
+    }
+    if ((rc = open_row(name, &kind, &plain, &n, err, errcap)) != 0) {
+        return rc == 1 ? 0 : -1;
+    }
+    diff = (unsigned char)(strcmp(kind, "api_key") != 0 || n != klen);
+    for (size_t i = 0; i < n && i < klen; i++) { /* every byte, whatever differs first */
+        diff |= (unsigned char)(plain[i] ^ key[i]);
+    }
+    free_plain(plain, n);
+    return diff == 0;
+}
+
 int pic_cred_login_as(const char *provider, const char *label, const char *key, char *err, size_t errcap) {
     char name[PIC_CRED_NAME_CAP];
     if (!provider || !*provider || strchr(provider, ':')) {

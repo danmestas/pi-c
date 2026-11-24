@@ -9,9 +9,11 @@
 #include <stdio.h>
 
 #include "pic.h"
+#include "toolreg.h"
 
-/* The tool's definition sent to providers. */
+/* The tool's definition sent to providers, and its registration (toolreg.h). */
 extern const char pic_peer_schema[];
+extern const pic_tool_def pic_peer_tool;
 
 /* send_message: HOOKS->journal, effect and input name the call (its key is
  * fx:JOURNAL_ID:EFFECT, so a replay after a crash sends nothing new). */

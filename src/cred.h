@@ -78,6 +78,10 @@ void pic_cred_describe(const char *provider, const char *env, const char *litera
 int pic_cred_label_check(const char *label, char *err, size_t errcap);
 /* Seals KEY as PROVIDER's key LABEL (NULL or "default": its own row), as pic_cred_login does. */
 int pic_cred_login_as(const char *provider, const char *label, const char *key, char *err, size_t errcap);
+/* Whether PROVIDER's key LABEL (NULL or "default": its own row) is stored and is KEY, opening
+ * the store to compare (never handing the value out): 1, 0 (not stored, or another key), or -1
+ * with err when the store cannot be opened. */
+int pic_cred_same(const char *provider, const char *label, const char *key, char *err, size_t errcap);
 /* Which credential a request used: its name (the health key: a row's name,
  * env:VAR:HASH or file:PROVIDER:HASH, HASH twelve hex digits of a salted
  * hash of the value) and its label. */

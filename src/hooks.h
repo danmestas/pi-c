@@ -13,7 +13,9 @@
  * pic dump lists them); one a crash interrupted is never run again, and its
  * event's safe default applies (a PreToolUse call does not run). A hook that
  * fails in any other way than its event's blocking exit 2 is ignored for the
- * run and recorded. */
+ * run and recorded, unless it is "required": true, which fails closed: a
+ * required PreToolUse hook that does not finish cleanly denies the call, and
+ * a required PostToolUse hook that does not withholds the output. */
 #ifndef PIC_HOOKS_H
 #define PIC_HOOKS_H
 
@@ -55,6 +57,7 @@ typedef struct {
     char *updated_input;  /* PreToolUse: the input to run instead, a JSON object, or NULL */
     char *updated_output; /* PostToolUse: the result to show instead, JSON, or NULL */
     int interrupted;    /* cut off by Ctrl-C: journaled as interrupted */
+    int clean;          /* it ran to the end and its answer was read */
 } pic_hook_run;
 
 /* A firing: every matching command of one event, run in order. */
@@ -68,6 +71,7 @@ typedef struct {
     int blocked;  /* a deny (PreToolUse) or block (UserPromptSubmit, PostToolUse, Stop) */
     char *reason; /* the reasons, one per line */
     int64_t first; /* the firing's first pic_hook_run row (0: none) */
+    char *unfinished; /* the first required hook that did not finish cleanly, or NULL */
 } pic_hook_fire;
 
 /* Runs EVENT's hooks whose matcher takes one of NAMES (NULL-terminated; NULL
@@ -113,8 +117,16 @@ int pic_hooks_session_end(struct pic_store *s, const char *session, const char *
 /* SessionEnd for every conversation this owner started and has not ended. */
 int pic_hooks_end_owned(struct pic_store *s, const char *reason);
 /* PostToolUse for SUBMISSION's finished calls of its latest turn that have
- * not had it yet. */
+ * not had it yet. Where a required hook matches a call, the call's result is
+ * withheld in the journal before any hook runs, and given back (or the
+ * hook's replacement written) only when every required hook finished
+ * cleanly: a crash or a failure leaves the notice, never the output. */
 int pic_hooks_post_tools(struct pic_store *s, int64_t submission);
+/* PostToolUse, as tool Bash, for the output of a command the user ran (pic
+ * bash, the terminal's !) before it is journaled: *OUTPUT (malloc'd) becomes
+ * a hook's replacement, or the withheld notice when a required hook did not
+ * finish cleanly, and *REPLACED is then 1. 0, or -1 on a store error. */
+int pic_hooks_post_bash(struct pic_store *s, const char *command, char **output, int is_error, int *replaced);
 /* SessionStart with source "compact" after a compaction of SUBMISSION's
  * current turn, once. */
 int pic_hooks_compact_start(struct pic_store *s, int64_t submission);
