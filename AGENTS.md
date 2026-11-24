@@ -21,6 +21,10 @@ pic is a durable coding agent in C11. Read [the architecture notes](docs/dev/arc
    `Tier: … Clock: … Record: … Default: …`, and a new file under `src/` gets a row in
    `ci/tiers.tsv` in the same change; `make test-docs` fails without it
    ([keel](docs/design/keel.md), [tiers](docs/dev/tiers.md)). The default is not core.
+7. **Check-in comments are one short line,** as Fossil's are: a summary under about 70
+   characters, no body. Anything longer goes in the check-in's wiki page
+   (`zit wiki commit "checkin/FULLHASH" -R REPO --mimetype text/x-markdown < notes`). Fix an
+   over-long comment with `zit amend HASH --comment "…"`; history is never rewritten.
 
 ## Where documentation goes
 
