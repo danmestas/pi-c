@@ -33,6 +33,32 @@ them at a time (below). pic commits to it before and after every step:
 - **A compaction** and its summary request commit together; one with no request (lapseMode trim)
   commits its generation, entry and cleared request in one transaction.
 
+## The workspace folder
+
+`WORKSPACE/.pic/` is made 0700. The journal, `-wal`, `-shm`, the lock, holder, migrate and lease
+files are 0600: `pic_open` creates `journal.sqlite` 0600 before SQLite opens it (SQLite gives `-wal`
+and `-shm` the mode of the file they belong to) and tightens any of the three that an earlier pic
+left wider, in `pic_open` and `pic_open_narrow`; the others come from the platform's `lock`.
+`journal_private` in store.c does both, and does nothing without a filesystem.
+
+`default_db` in main.c, which runs before every open of the default journal, asks folder.c for two
+things. `pic_folder_seal` writes `.pic/.gitignore` (`*`, as Pi does for its install root) when it is
+missing. `pic_folder_vcs` finds the checkout root above the workspace (`.zit-checkout`, `.fslckout`
+or `_FOSSIL_`) and, when `.zitignore`, `.fslignore` or the versioned `ignore-glob` do not already
+cover the folder, adds the folder's path from the root: `PATH/` to the root `.zitignore`, `PATH/*`
+to `.fossil-settings/ignore-glob`. Each tool reads only its own project-level ignore file, never
+`.gitignore`. The addition is append-only (`fld_add`): a new line, or after the last entry of a list
+kept on one comma-separated line; no other byte moves. It says so once on stderr. It does not write
+when a fossil repository holds its own `ignore-glob` setting (`fossil settings ignore-glob`) and no
+versioned file exists, because a new versioned file replaces that setting; nor when the file cannot
+be written. Those cases give the plain warning with the exact line, on the run that wrote
+`.pic/.gitignore`. These entries only keep the journal out of commits: `src/ignore.c` is unchanged
+and pic's tools still read every ignore file. `pic_folder_report` is what `pic doctor` prints: one line
+per version control present (a `.git` above the workspace counts for git) and the fix when
+uncovered. All of it is a no-op on a platform with no filesystem.
+
+Tier: bundled (folder.c). Clock: vendor. Record: none; the `.gitignore` is the record. Default: on.
+
 ## Asking a component
 
 Core records and enforces; a component decides ([the keel note](../design/keel.md)). Before each

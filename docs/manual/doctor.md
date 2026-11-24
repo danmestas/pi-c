@@ -19,6 +19,9 @@ it.
   seconds), and says which it stopped;
 - finds older pics that do not say they hold the journal, with `lsof` where the system has it, and
   stops them too when they are pics; anything else holding the file is named and left alone;
+- reports, for each of git, zit and fossil that the project uses, whether `.pic/` is covered by
+  that version control's ignore file, and the line to add when it is not
+  ([the `.pic` folder](sessions.md));
 - reports a journal written by a newer pic than this one, which it cannot read: update pic.
 
 It never stops itself or the process that started it. `pic doctor --json` prints one line,
