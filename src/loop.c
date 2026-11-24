@@ -4162,6 +4162,27 @@ int pic_session_resolve(pic_store *s, const char *session, char *out, size_t cap
     return resolve_session(s, session, out, cap);
 }
 
+int pic_model_usable(const char *model, const char *label, char *why, size_t cap) {
+    pic_model m;
+    char err[256];
+    why[0] = '\0';
+    if (pic_model_resolve(model, &m, err, sizeof err) != 0) {
+        (void)snprintf(why, cap, "this conversation ran on %s, which pic no longer knows", model);
+        return PIC_MODEL_UNKNOWN;
+    }
+    /* a server that needs no key (no variable, no literal) is always usable */
+    if ((m.key_env[0] || m.key_literal[0]) && pic_cred_source_of(m.provider, m.key_env, m.key_literal) == PIC_CRED_NONE) {
+        (void)snprintf(why, cap, "this conversation ran on %s, and %s has no key now", model, m.provider);
+        return PIC_MODEL_NO_KEY;
+    }
+    if (label && *label && !pic_cred_has(m.provider, label, m.key_env, m.key_literal)) {
+        (void)snprintf(why, cap, "this conversation ran on %s with the key \"%s\", which %s no longer has", model, label,
+                       m.provider);
+        return PIC_MODEL_KEY_GONE;
+    }
+    return PIC_MODEL_USABLE;
+}
+
 /* The latest request with a model along the conversation and the ones it was forked from (the
  * nearest first), and the credential of the last reply to that model's provider. */
 static const char choice_sql[] =

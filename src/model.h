@@ -81,11 +81,6 @@ void pic_model_source_register(const pic_model_source *s);
 /* The registered source's answers; -1 ("no model source") and NULL with none. */
 int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap);
 char *pic_usage_priced(const pic_model *m, const char *raw_usage);
-/* Whether a conversation can go on with MODEL ("provider/id") and its key LABEL ("" or NULL: any
- * of its provider's) without asking anyone: PIC_MODEL_USABLE, else what stops it, with why its
- * first words ("this conversation ran on X, and P has no key now"), the way on left to the caller. */
-enum { PIC_MODEL_USABLE, PIC_MODEL_UNKNOWN, PIC_MODEL_NO_KEY, PIC_MODEL_KEY_GONE };
-int pic_model_usable(const char *model, const char *label, char *why, size_t cap);
 
 /* The index of LEVEL in pic_thinking_names, or -1. */
 int pic_thinking_index(const char *level);

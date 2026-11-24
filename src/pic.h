@@ -462,6 +462,11 @@ int pic_session_log_json(pic_store *s, const char *session, FILE *out);
 int pic_session_name(pic_store *s, const char *session, const char *name);
 /* A conversation id from an id, a unique prefix or "latest". */
 int pic_session_resolve(pic_store *s, const char *session, char *out, size_t cap);
+/* Whether a conversation can go on with MODEL ("provider/id") and its key LABEL ("" or NULL: any
+ * of its provider's) without asking anyone: PIC_MODEL_USABLE, else what stops it, with why its
+ * first words ("this conversation ran on X, and P has no key now"), the way on left to the caller. */
+enum { PIC_MODEL_USABLE, PIC_MODEL_UNKNOWN, PIC_MODEL_NO_KEY, PIC_MODEL_KEY_GONE };
+int pic_model_usable(const char *model, const char *label, char *why, size_t cap);
 /* What SESSION (an id, a prefix or "latest") last ran with, or the conversation it was forked
  * from when it has run nothing yet: its latest request's model ("provider/id") and thinking level
  * ("" when none was kept), and the label of the key its replies to that model's provider last went

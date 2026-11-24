@@ -3,7 +3,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "cred.h"
 #include "model.h"
 
 const char *const pic_thinking_names[PIC_THINKING_LEVELS] = {"off", "minimal", "low", "medium", "high", "xhigh", "max"};
@@ -23,27 +22,6 @@ int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap
 
 char *pic_usage_priced(const pic_model *m, const char *raw_usage) {
     return registered && registered->priced && raw_usage ? registered->priced(m, raw_usage) : NULL;
-}
-
-int pic_model_usable(const char *model, const char *label, char *why, size_t cap) {
-    pic_model m;
-    char err[256];
-    why[0] = '\0';
-    if (pic_model_resolve(model, &m, err, sizeof err) != 0) {
-        (void)snprintf(why, cap, "this conversation ran on %s, which pic no longer knows", model);
-        return PIC_MODEL_UNKNOWN;
-    }
-    /* a server that needs no key (no variable, no literal) is always usable */
-    if ((m.key_env[0] || m.key_literal[0]) && pic_cred_source_of(m.provider, m.key_env, m.key_literal) == PIC_CRED_NONE) {
-        (void)snprintf(why, cap, "this conversation ran on %s, and %s has no key now", model, m.provider);
-        return PIC_MODEL_NO_KEY;
-    }
-    if (label && *label && !pic_cred_has(m.provider, label, m.key_env, m.key_literal)) {
-        (void)snprintf(why, cap, "this conversation ran on %s with the key \"%s\", which %s no longer has", model, label,
-                       m.provider);
-        return PIC_MODEL_KEY_GONE;
-    }
-    return PIC_MODEL_USABLE;
 }
 
 int pic_thinking_index(const char *level) {
