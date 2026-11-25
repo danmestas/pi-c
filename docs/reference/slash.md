@@ -35,6 +35,7 @@ Typed in the terminal interface's editor. `/` opens the command menu: Tab comple
 | `/reload` | | reload project instructions, skills, prompt templates, the model catalog, keybindings and themes |
 | `/trust` | [yes or no] | save the workspace trust decision |
 | `/changelog` | | show what changed |
+| `/restart` | | start the newer pic that was installed over this one, on this conversation, once no reply is running; the draft stays in the editor |
 | `/bug` | TEXT | record a bug report (kept locally, sent nowhere) |
 | `/login` | [PROVIDER] | sign in with PROVIDER's subscription or store its API key, sealed; without one, the providers to choose from (`a` in `/auth`) |
 | `/logout` | [PROVIDER] | remove PROVIDER's stored sign-in or API key; without one, `/auth` |
