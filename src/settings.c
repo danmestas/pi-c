@@ -50,10 +50,6 @@ static const pic_setting_def pst_rows[] = {
     {"scopedModels", "", "scopedModels", NULL, G_MODEL, "Scoped models (Ctrl+P)", PIC_SET_PICKER, {NULL}, {NULL}, 0, 0,
      NULL, "every model with a key",
      "The models Ctrl+P cycles through. Enter opens the list of patterns.", PIC_APPLY_NOW},
-    /* codemode.c cm_on: only true is on (PIC_CODEMODE, the terminal's /codemode, wins) */
-    {"codemode", "false", "codemode", NULL, G_MODEL, "Code mode", PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,
-     "Offer the codemode tool: the model writes a script that calls the other tools. /codemode switches it for this session.",
-     PIC_APPLY_NEW_CONVERSATION},
     /* main.c, search.c pic_toolset_configure */
     {"defaultTools", "read,bash,edit,write,send_message,wake", "defaultTools", NULL, G_MODEL, "Default tools", PIC_SET_TEXT, {NULL}, {NULL},
      0, 0, T_TOOLS, NULL,
@@ -103,6 +99,10 @@ static const pic_setting_def pst_rows[] = {
     {"toolExecution", "parallel", "toolExecution", NULL, G_BEHAVIOUR, "Tool execution", PIC_SET_CHOICE,
      {"parallel", "sequential"}, {NULL}, 0, 0, NULL, NULL,
      "Whether a reply's tool calls run at once or one by one.", PIC_APPLY_NEXT_REQUEST},
+    /* codemode.c cm_on: only true is on (PIC_CODEMODE, the terminal's /codemode, wins) */
+    {"codemode", "false", "codemode", NULL, G_BEHAVIOUR, "Code mode", PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,
+     "Offer the codemode tool: the model writes a script that calls the other tools. /codemode switches it for this session.",
+     PIC_APPLY_NEW_CONVERSATION},
     /* app.c on_key: Esc twice on an empty editor */
     {"doubleEscapeAction", "rewind", "doubleEscapeAction", NULL, G_BEHAVIOUR, "Esc twice opens", PIC_SET_CHOICE,
      {"rewind", "tree", "fork", "none"}, {NULL}, 0, 0, NULL, NULL,
