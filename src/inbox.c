@@ -976,9 +976,9 @@ int pic_inbox_wake(pic_store *s, const char *session, long max_wakes) {
                          " AND p.request_key NOT LIKE 'inbox:%' AND p.request_key NOT LIKE 'queued-%'), 0)",
                          session, &wakes) != 0) {
         rc = -1;
-    } else if (wakes >= (max_wakes > 0 ? max_wakes : PIC_INBOX_MAX_WAKES)) { /* a fan-out: a person's prompt resets it */
+    } else if (max_wakes > 0 && wakes >= max_wakes) { /* a fan-out: a person's prompt resets it */
         (void)snprintf(err, sizeof err, "refused: %lld requests were started by messages since a person's last prompt"
-                       " (grapevine.maxWakes is %ld)", wakes, max_wakes > 0 ? max_wakes : (long)PIC_INBOX_MAX_WAKES);
+                       " (grapevine.maxWakes is %ld)", wakes, max_wakes);
         rc = inbox_settle_alone(s, id, "refused", err, 0);
     } else if ((rc = pic_hooks_prompt(s, session, message, sender, &first)) != 0) {
         if (rc == 1) { /* the receiver's policy: a hook refused the peer */

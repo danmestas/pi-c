@@ -118,6 +118,10 @@ int pic_bell_path(pic_store *s, const char *session, char *out, size_t cap);
  * then the reply's text, appended as it arrives; removed when the reply ends. Not durable: it
  * promises nothing. pic_live_begin removes one a dead process left. */
 int pic_live_path(pic_store *s, const char *session, char *out, size_t cap);
+/* An interface that follows SESSION says so while it does (pic attach on a lifeline): 0, or -1 when
+ * it cannot. pic_watched: 1 when some process is following SESSION now. */
+int pic_watch_hold(pic_store *s, const char *session);
+int pic_watched(pic_store *s, const char *session);
 void pic_live_begin(pic_store *s, const char *session, long long seq);
 void pic_live_text(pic_store *s, const char *text, size_t len);
 void pic_live_end(pic_store *s);

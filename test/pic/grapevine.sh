@@ -21,6 +21,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/pic-grapevine.XXXXXX")
 export HOME="$T/home"
 mkdir -p "$HOME/.pic"
 "$PIC" settings cacheRetention none > /dev/null
+"$PIC" settings grapevine.wake false > /dev/null # on by default: the sections that test waking unset it
 spid=
 pid=
 apids=
@@ -41,7 +42,7 @@ serve() { # SPEC...: a fresh server, journal and workspace
     reserve "$@"
 }
 reserve() { # SPEC...: a fresh server for the same journal and workspace
-    [ -n "$spid" ] && kill "$spid" 2>/dev/null
+    [ -n "$spid" ] && { kill "$spid" 2>/dev/null || true; } # it may have ended already
     n=$((n + 1))
     mkdir "$T/log$n"
     LOG="$T/log$n"
@@ -106,8 +107,9 @@ cut=$(awk '/text_delta/ { print total + length($0) + 2; exit } { total += length
 # with another command is refused and writes nothing.
 serve "sse:$S/bash_hold.sse" "sse:$S/text.sse"
 hold
-out=$(pic send --key k1 steer 'steer one') || fail "send: $out"
+out=$(pic send --key k1 steer 'steer one' 2> "$T/k1.err") || fail "send: $out"
 [ "$out" = "pending k1" ] || fail "send: printed $out"
+grep -qF "Delivered into the request running in conversation $SID" "$T/k1.err" || fail "send: standing: $(cat "$T/k1.err")"
 until_sql "SELECT state FROM pic_inbox WHERE msg_key = 'k1'" delivered
 out=$(pic send --key k1 steer 'steer one') || fail "retry: $out"
 [ "$out" = "delivered k1" ] || fail "retry: printed $out"
@@ -228,7 +230,9 @@ touch "$WS/release"
 finish
 [ "$rc" = 0 ] || fail "prompt: exit $rc: $(cat "$T/err$n")"
 [ "$(count "$LOG/2.req" '{"role":"user","content":"as a steer"}')" = 1 ] || fail "prompt: steer not in request 2"
-[ "$(pic send --key p3 prompt 'while idle')" = "pending p3" ] || fail "prompt: idle send"
+[ "$(pic send --key p3 prompt 'while idle' 2> "$T/p3.err")" = "pending p3" ] || fail "prompt: idle send"
+grep -qF "Waiting: nothing is running in conversation $SID and no request was started as grapevine.wake is off" "$T/p3.err" ||
+    fail "prompt: idle standing: $(cat "$T/p3.err")"
 [ "$(q "SELECT expires_ms - created_ms FROM pic_inbox WHERE msg_key = 'p3'")" = 86400000 ] || fail "prompt: idle expiry"
 pic --model fake/m ask --session "$SID" 'next' > /dev/null 2> "$T/next" || fail "prompt: next request: $(cat "$T/next")"
 [ "$(q "SELECT state FROM pic_inbox WHERE msg_key = 'p3'")" = delivered ] || fail "prompt: idle not delivered"
@@ -544,7 +548,7 @@ SH
 printf '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"sh %s/h/ups.sh"}]}]}}\n' "$T" > "$HOME/.pic/hooks.json"
 
 # One conversation messages another in its workspace: the row names it as sender with one hop, the
-# idle receiver is not woken, and its next request takes the message as a follow-up, in the frame
+# idle receiver is not woken (grapevine.wake off here; on is the default, tested below), and its next request takes the message as a follow-up, in the frame
 # that says it is not the user's, with origin for hooks; what that one sends back carries two hops,
 # over grapevine.maxHops 1, and is refused.
 serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$T/send_b.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$T/send_a.sse" "sse:$S/text.sse"
@@ -554,12 +558,13 @@ pic name "$B" peer-b > /dev/null
 peer ask 'a first' > /dev/null 2> "$T/pe" || fail "peers: a: $(cat "$T/pe")"
 A=$(q "SELECT id FROM pic_session WHERE id != '$B'")
 pic name "$A" peer-a > /dev/null
+"$PIC" settings grapevine.wake false > /dev/null
 peer ask --session "$A" 'tell b' > /dev/null 2> "$T/pe" || fail "peers: a: $(cat "$T/pe")"
 JID=$(q "SELECT value FROM pic_meta WHERE key = 'journal_id'")
 [ -n "$JID" ] || fail "peers: no journal_id"
 [ "$(q "SELECT session_id || ' ' || sender || ' ' || hops || ' ' || state || ' ' || (msg_key LIKE 'fx:$JID:%') FROM pic_inbox")" = "$B session:$JID/$A 1 pending 1" ] ||
     fail "peers: the row: $(q 'SELECT * FROM pic_inbox')"
-q "SELECT body FROM pic_entry WHERE kind = 'tool_result'" | grep -qF 'it waits there until a request runs' || fail "peers: result: $(q "SELECT body FROM pic_entry WHERE kind = 'tool_result'")"
+q "SELECT body FROM pic_entry WHERE kind = 'tool_result'" | grep -qF 'Waiting: nothing is running in conversation' || fail "peers: result: $(q "SELECT body FROM pic_entry WHERE kind = 'tool_result'")"
 "$PIC" settings grapevine.maxHops 1 > /dev/null
 peer ask --session "$B" 'b second' > /dev/null 2> "$T/pe" || fail "peers: b second: $(cat "$T/pe")"
 "$PIC" settings grapevine.maxHops 8 > /dev/null
@@ -578,14 +583,15 @@ peer --tools -send_message ask 'without' > /dev/null 2>&1 || fail "peers: -send_
 "$PIC" settings grapevine.sendMessage false > /dev/null
 peer ask 'off' > /dev/null 2>&1 || fail "peers: sendMessage false"
 "$PIC" settings --unset grapevine.sendMessage > /dev/null
+"$PIC" settings --unset grapevine.wake > /dev/null
 ! grep -qF '{"name":"send_message","description"' "$LOG/1.req" "$LOG/2.req" || fail "peers: offered though turned off"
 grep -qF '{"name":"bash","description"' "$LOG/2.req" || fail "peers: the other defaults went with it"
 printf 'PASS: a conversation messages another: framed, a follow-up there, origin for hooks, hops counted and capped; send_message is on by default, off by setting or -send_message\n'
 
-# Waking: with grapevine.wake on, a message to an idle conversation starts a pic run there; past
+"$PIC" settings --unset grapevine.wake > /dev/null
+# Waking, on by default: a message to an idle conversation starts a pic run there; past
 # grapevine.maxWakes it is refused until a person prompts there; a UserPromptSubmit hook refuses a
-# peer by its origin.
-"$PIC" settings grapevine.wake true > /dev/null
+# peer by its origin. Each outcome is said in the sender's tool result.
 "$PIC" settings grapevine.maxWakes 1 > /dev/null
 reserve "sse:$T/send_b.sse" "sse:$S/text.sse"
 peer ask --session "$A" 'wake b' > /dev/null 2> "$T/pe" || fail "wake: a: $(cat "$T/pe")"
@@ -593,27 +599,78 @@ until_sql "SELECT count(*) FROM pic_submission WHERE session_id = '$B' AND reque
 [ "$(q "SELECT state FROM pic_inbox ORDER BY id DESC LIMIT 1")" = delivered ] || fail "wake: the row"
 [ "$(q "SELECT i.submission_id = u.id FROM pic_inbox i JOIN pic_submission u ON u.request_key = 'inbox:' || i.msg_key ORDER BY i.id DESC LIMIT 1")" = 1 ] ||
     fail "wake: the row does not name its request"
-q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1" | grep -qF 'pic started a request there' || fail "wake: result"
+q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1" | grep -qF 'Woke conversation' || fail "wake: result"
 reserve "sse:$T/send_b.sse" "sse:$S/text.sse"
 peer ask --session "$A" 'wake b again' > /dev/null 2> "$T/pe" || fail "wake 2: a: $(cat "$T/pe")"
 until_sql "SELECT state FROM pic_inbox ORDER BY id DESC LIMIT 1" refused
 q "SELECT response FROM pic_inbox ORDER BY id DESC LIMIT 1" | grep -qF 'grapevine.maxWakes is 1' || fail "wake 2: $(q 'SELECT response FROM pic_inbox ORDER BY id DESC LIMIT 1')"
+q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1" | grep -qF 'Refused, not delivered: 1 requests were started by messages' ||
+    fail "wake 2: result: $(q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1")"
+q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1" | grep -qF "A person must prompt conversation $B" || fail "wake 2: result names no conversation"
 reserve "sse:$S/text.sse" "sse:$T/send_b.sse" "sse:$S/text.sse"
 peer ask --session "$B" 'a person here' > /dev/null 2> "$T/pe" || fail "wake: person: $(cat "$T/pe")"
 touch "$T/refuse"
 peer ask --session "$A" 'wake b once more' > /dev/null 2> "$T/pe" || fail "wake 3: a: $(cat "$T/pe")"
 until_sql "SELECT state FROM pic_inbox ORDER BY id DESC LIMIT 1" refused
 q "SELECT response FROM pic_inbox ORDER BY id DESC LIMIT 1" | grep -qF 'no peers today' || fail "wake 3: not the hook: $(q 'SELECT response FROM pic_inbox ORDER BY id DESC LIMIT 1')"
+q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1" | grep -qF 'Not delivered to conversation' || fail "wake 3: result"
 rm -f "$T/refuse"
 reserve "sse:$T/send_b.sse" "sse:$S/text.sse"
 peer ask --session "$A" 'and again' > /dev/null 2> "$T/pe" || fail "wake 4: a: $(cat "$T/pe")"
 until_sql "SELECT count(*) FROM pic_submission WHERE session_id = '$B' AND request_key LIKE 'inbox:fx:%' AND status = 'answered'" 2
+# maxWakes 0 is no limit: the cap of 1 is reached, and the next message still wakes it.
+"$PIC" settings grapevine.maxWakes 0 > /dev/null
+reserve "sse:$T/send_b.sse" "sse:$S/text.sse"
+peer ask --session "$A" 'no limit' > /dev/null 2> "$T/pe" || fail "wake 5: a: $(cat "$T/pe")"
+until_sql "SELECT count(*) FROM pic_submission WHERE session_id = '$B' AND request_key LIKE 'inbox:fx:%' AND status = 'answered'" 3
+# pic send wakes too: its stdout is the state and key, its stderr says what happened.
+reserve "sse:$S/text.sse"
+out=$(pic send --session "$B" --key sw prompt 'from the command line' 2> "$T/sw.err") || fail "send wake: $out"
+[ "$out" = "pending sw" ] || fail "send wake: printed $out"
+# the earlier wake's run may still hold the conversation: delivered into it is as right an outcome
+grep -qE "^(Woke conversation $B|Delivered into the request running in conversation $B)" "$T/sw.err" || fail "send wake: stderr: $(cat "$T/sw.err")"
+until_sql "SELECT state FROM pic_inbox WHERE msg_key = 'sw'" delivered
+# the woken run must be over before the next section starts its own request in B
+until_sql "SELECT count(*) FROM pic_submission WHERE session_id = '$B' AND status = 'admitted'" 0
+i=0; while pgrep -f "run --session $B" > /dev/null 2>&1; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "send wake: the woken run did not end"; sleep 0.05; done
+# The sender is told where a message went when the receiver is running a request...
+reserve "sse:$S/bash_hold.sse" "sse:$T/send_b.sse" "sse:$S/text.sse" "sse:$S/text.sse"
+hold --session "$B"
+peer ask --session "$A" 'to a running b' > /dev/null 2> "$T/pe" || fail "running: a: $(cat "$T/pe")"
+q "SELECT body FROM pic_entry WHERE kind = 'tool_result' AND body LIKE '%conversation%' ORDER BY seq DESC LIMIT 1" |
+    grep -qF "Delivered into the request running in conversation $B, which takes it as a follow-up" ||
+    fail "running: result: $(q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1")"
+touch "$WS/release"
+finish
+[ "$rc" = 0 ] || fail "running: exit $rc: $(cat "$T/err$n")"
+# An idle terminal open on the receiver: the wake starts a request there, but whether the
+# terminal draws the peer message is not yet tested (see the ticket for the idle-TUI case).
+# ...and when wake is off: nothing is running there, or it is open in a terminal (a follower holds its watch).
 "$PIC" settings grapevine.wake false > /dev/null
+reserve "sse:$T/send_b.sse" "sse:$S/text.sse"
+peer ask --session "$A" 'wake is off' > /dev/null 2> "$T/pe" || fail "off: a: $(cat "$T/pe")"
+q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1" | grep -qF 'and no request was started as grapevine.wake is off' ||
+    fail "off: result: $(q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1")"
+rm -f "$T/follow.in"
+mkfifo "$T/follow.in"
+"$PIC" --db "$DB" --workspace "$WS" attach --session "$B" --from end --format json < "$T/follow.in" > /dev/null 2>&1 &
+apids=$!
+exec 5> "$T/follow.in"
+exists "$DB.pic-leases/$B.watch"
+sleep 0.3
+reserve "sse:$T/send_b.sse" "sse:$S/text.sse"
+peer ask --session "$A" 'it is open' > /dev/null 2> "$T/pe" || fail "open: a: $(cat "$T/pe")"
+q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1" | grep -qF "Waiting: conversation $B is open in a terminal and will see the message on its next turn" ||
+    fail "open: result: $(q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1")"
+exec 5>&-
+wait "$apids" 2>/dev/null || :
+apids=
 pic check > /dev/null || fail "wake: integrity"
 printf 'PASS: a message wakes an idle conversation when grapevine.wake allows, up to grapevine.maxWakes; a person resets it; a hook refuses a peer\n'
 
 # Another workspace: the receiver is found through the workspaces pic has opened, the row is in
 # its journal, and pic sessions --all lists both.
+reserve "sse:$S/text.sse"
 mkdir "$T/other-ws"
 DB2="$T/other.sqlite"
 WS2=$(cd "$T/other-ws" && pwd -P)

@@ -1985,7 +1985,7 @@ static char *expand_template(void *workspace, const char *text) {
 /* pic send [--session ID] [--key K] [--expires SECS] [--wait] COMMAND-JSON
  * | prompt|steer|follow_up|abort [TEXT...]: one message into the conversation's
  * inbox, through the narrow open; delivered by the pic running it. */
-static int send_message_command(const char *db, int argc, char **argv) {
+static int send_message_command(const char *argv0, const char *db, const char *workspace, int argc, char **argv) {
     const char *session = "latest", *key = NULL, *type = NULL;
     long expires = 0;
     int wait = 0, k = 0, rc;
@@ -2068,10 +2068,33 @@ static int send_message_command(const char *db, int argc, char **argv) {
         pic_close(&s);
         return 1;
     }
-    if (!wait) {
-        printf("%s %s\n", state, got);
-        pic_close(&s);
-        return 0;
+    {
+        char *standing = NULL, self[PATH_MAX], ws[PATH_MAX];
+        int bad = 0, prompt = type && strcmp(type, "prompt") == 0;
+        if (!type) { /* a whole RPC command: its type */
+            sqlite3_stmt *t = NULL;
+            if (sqlite3_prepare_v2(s.db, "SELECT json_extract(?1, '$.type') = 'prompt'", -1, &t, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(t, 1, argv[k], -1, SQLITE_STATIC);
+                prompt = sqlite3_step(t) == SQLITE_ROW && sqlite3_column_int(t, 0) == 1;
+            }
+            sqlite3_finalize(t);
+        }
+        if (strcmp(state, "pending") == 0) { /* nothing running there: a prompt wakes it, as send_message's does */
+            self_path(argv0, self, sizeof self);
+            pic_peer_self(self);
+            standing = pic_peer_standing(&s, db, realpath(workspace, ws) ? ws : workspace, sid, got, prompt, &bad);
+        }
+        if (!wait) {
+            printf("%s %s\n", state, got);
+        }
+        if (standing) { /* stderr: scripts read the state and key on stdout */
+            fprintf(stderr, "%s\n", standing);
+        }
+        free(standing);
+        if (!wait) {
+            pic_close(&s);
+            return 0;
+        }
     }
     for (;;) { /* --wait: until it is delivered, refused or expired; its response line */
         char *response = NULL;
@@ -4185,7 +4208,7 @@ int main(int argc, char **argv) {
     }
     /* Another process's conversation: the narrow open, no lease, no hooks. */
     if (i < argc && strcmp(argv[i], "send") == 0) {
-        return send_message_command(db, argc - i - 1, argv + i + 1);
+        return send_message_command(argv[0], db, workspace, argc - i - 1, argv + i + 1);
     }
     if (i < argc && (strcmp(argv[i], "remote-control") == 0 || strcmp(argv[i], "rc") == 0)) {
         return remote_command(argv[0], db, workspace, argc - i - 1, argv + i + 1);

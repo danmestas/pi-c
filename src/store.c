@@ -1716,6 +1716,41 @@ int pic_bell_path(pic_store *s, const char *session, char *out, size_t cap) {
     return n + sizeof ".bell" <= cap ? (memcpy(out + n, ".bell", sizeof ".bell"), 0) : st_fail(s, "database path too long");
 }
 
+/* SESSION's watch file, <journal>.pic-leases/ID.watch: an interface that follows the conversation
+ * (the terminal's idle attach, an ssh client) holds it shared for as long as it follows. */
+static int watch_path(pic_store *s, const char *session, char *out, size_t cap) {
+    size_t n;
+    if (lease_path(s, session, out, cap) != 0) {
+        return -1;
+    }
+    n = strlen(out);
+    return n + sizeof ".watch" <= cap ? (memcpy(out + n, ".watch", sizeof ".watch"), 0) : st_fail(s, "database path too long");
+}
+
+int pic_watch_hold(pic_store *s, const char *session) {
+    char path[4096];
+    if (!host() || watch_path(s, session, path, sizeof path) != 0 ||
+        (mkdir(s->lease_dir, 0700) != 0 && errno != EEXIST)) {
+        return -1;
+    }
+    return pic_platform_get()->lock(path, 1) >= 0 ? 0 : -1; /* let go when this process ends */
+}
+
+int pic_watched(pic_store *s, const char *session) {
+    char path[4096];
+    struct stat st;
+    int h;
+    if (!host() || watch_path(s, session, path, sizeof path) != 0 || stat(path, &st) != 0) {
+        return 0;
+    }
+    h = pic_platform_get()->lock(path, 0);
+    if (h >= 0) {
+        pic_platform_get()->unlock(h);
+        return 0;
+    }
+    return h == -2 && errno == EWOULDBLOCK;
+}
+
 int pic_live_path(pic_store *s, const char *session, char *out, size_t cap) {
     size_t n;
     if (lease_path(s, session, out, cap) != 0) {

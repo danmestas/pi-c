@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "inbox.h"
@@ -16,8 +17,9 @@
 const char pic_peer_schema[] =
     "{\"name\":\"send_message\",\"description\":\"Send a message to another pic conversation of this user, in this "
     "workspace or (with workspace) another. It reaches that conversation's model as a message from you, not from the "
-    "user: after its current request when one is running; otherwise it waits until a request runs there, unless "
-    "the user lets messages start one (grapevine.wake). Name the conversation by its id, an id prefix or its "
+    "user: after its current request when one is running; otherwise pic starts a request there for it, unless "
+    "the user turned that off (grapevine.wake) or messages have started too many there (grapevine.maxWakes); "
+    "the result says which happened. Name the conversation by its id, an id prefix or its "
     "name.\",\"input_schema\":{\"type\":\"object\",\"properties\":{"
     "\"to\":{\"type\":\"string\",\"description\":\"The conversation: its id, a unique id prefix, or its name\"},"
     "\"message\":{\"type\":\"string\",\"description\":\"What to tell it\"},"
@@ -162,11 +164,66 @@ static int peer_wake(const char *db, const char *ws, const char *conv) {
     return 0;
 }
 
-/* A setting's value V (pic_setting's, freed here) as on or off, and as a count (0: unset). */
-static int peer_on(char *v) {
-    int on = v && (strcmp(v, "true") == 0 || strcmp(v, "on") == 0 || strcmp(v, "1") == 0);
+/* What became of the message KEY after peer_wake started a run for it: that run settles the row as
+ * it admits the prompt, or refuses it (the wake cap, a hook), within moments. */
+static char *peer_woken(pic_store *dest, const char *key, const char *conv, int *is_error) {
+    char state[16] = "pending";
+    char *response = NULL, *res;
+    const char *why;
+    for (int i = 0; i < 250; i++) { /* 5 s: the run opens the journal and runs the hooks first */
+        struct timespec ts = {0, 20000000L};
+        free(response);
+        response = NULL;
+        if (pic_inbox_status(dest, key, state, sizeof state, &response) != 0 || strcmp(state, "pending") != 0) {
+            break;
+        }
+        (void)nanosleep(&ts, NULL);
+    }
+    if (response && *response == '{') { /* the RPC response a refusal settles with: its error */
+        sqlite3_stmt *q = NULL;
+        char *err = NULL;
+        if (sqlite3_prepare_v2(dest->db, "SELECT json_extract(?1, '$.error')", -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, response, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+                err = strdup((const char *)sqlite3_column_text(q, 0));
+            }
+        }
+        sqlite3_finalize(q);
+        if (err) {
+            free(response);
+            response = err;
+        }
+    }
+    why = response && strncmp(response, "refused: ", 9) == 0 ? response + 9 : response;
+    if (strcmp(state, "delivered") == 0) {
+        res = peer_fmt(is_error, 0,
+                       "Woke conversation %s: nothing was running there, so a request started for the message. Any answer"
+                       " comes later as a message from that conversation.",
+                       conv);
+    } else if (strcmp(state, "pending") == 0) {
+        res = peer_fmt(is_error, 0,
+                       "Woke conversation %s: a request is starting there for the message. Any answer comes later as a"
+                       " message from that conversation.",
+                       conv);
+    } else if (response && strstr(response, "grapevine.maxWakes")) { /* the cap's text, inbox.c's pic_inbox_wake */
+        res = peer_fmt(is_error, 1,
+                       "Refused, not delivered: %s. A person must prompt conversation %s before messages can start requests"
+                       " there again; do not expect an answer.",
+                       why, conv);
+    } else {
+        res = peer_fmt(is_error, 1, "Not delivered to conversation %s: %s%s%s. Do not expect an answer.", conv, state,
+                       why && *why ? ": " : "", why ? why : "");
+    }
+    free(response);
+    return res;
+}
+
+/* A setting's value V (pic_setting's, freed here) as on unless it says off (grapevine.wake,
+ * grapevine.sendMessage), and as a count (0: unset). */
+static int peer_not_off(char *v) {
+    int off = v && (strcmp(v, "false") == 0 || strcmp(v, "off") == 0 || strcmp(v, "0") == 0);
     free(v);
-    return on;
+    return !off;
 }
 
 static long peer_count(char *v) {
@@ -175,12 +232,7 @@ static long peer_count(char *v) {
     return n > 0 ? n : 0;
 }
 
-int pic_peer_default(void) {
-    char *v = pic_setting("grapevine.sendMessage");
-    int off = v && (strcmp(v, "false") == 0 || strcmp(v, "off") == 0 || strcmp(v, "0") == 0);
-    free(v);
-    return !off;
-}
+int pic_peer_default(void) { return peer_not_off(pic_setting("grapevine.sendMessage")); }
 
 static char *peer_run(void *state, const char *workspace, const char *tool, const pic_tool_args *args,
                       const pic_tool_hooks *hooks, int *is_error) {
@@ -198,7 +250,7 @@ char *pic_peer_send(const char *workspace, const pic_tool_args *args, const pic_
     char *to = NULL, *message = NULL, *where = NULL, *jid = NULL, *sid = NULL, *name = NULL, *djid = NULL;
     char *line = NULL, *res = NULL, *sub = NULL;
     char ws[PATH_MAX], db[PATH_MAX], conv[64], key[128], sender[200], state[16], got[128], err[PIC_ERR_CAP];
-    long long hops = 0, admitted = 0;
+    long long hops = 0;
     int own_open = 0, dest_open = 0, rc;
     pic_inbox_msg m;
     *is_error = 0;
@@ -294,26 +346,10 @@ char *pic_peer_send(const char *workspace, const pic_tool_args *args, const pic_
         res = peer_fmt(is_error, 1, "not sent: %s", dest.err);
         goto out;
     }
-    {
-        sqlite3_stmt *q = NULL;
-        if (sqlite3_prepare_v2(dest.db, "SELECT count(*) FROM pic_submission WHERE session_id = ? AND status = 'admitted'", -1, &q,
-                               NULL) == SQLITE_OK) {
-            sqlite3_bind_text(q, 1, conv, -1, SQLITE_STATIC);
-            admitted = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int64(q, 0) : 0;
-        }
-        sqlite3_finalize(q);
-    }
     if (strcmp(state, "pending") != 0) {
         res = peer_fmt(is_error, strcmp(state, "delivered") != 0, "Message to conversation %s: %s.", conv, state);
-    } else if (admitted || pic_lease_holder(&dest, conv) != 0) {
-        res = peer_fmt(is_error, 0, "Sent to conversation %s: it runs there after the request running now.", conv);
-    } else if (peer_on(pic_setting("grapevine.wake")) && peer_wake(db, ws, conv) == 0) {
-        res = peer_fmt(is_error, 0, "Sent to conversation %s, which had nothing running: pic started a request there for it.", conv);
     } else {
-        res = peer_fmt(is_error, 0,
-                       "Sent to conversation %s, which has nothing running: it waits there until a request runs (pic"
-                       " starts none, as grapevine.wake is off).",
-                       conv);
+        res = pic_peer_standing(&dest, db, ws, conv, got, 1, is_error);
     }
 out:
     if (dest_open) {
@@ -373,4 +409,42 @@ int pic_peer_sessions_all(FILE *out, char *err, size_t cap) {
     }
     sqlite3_finalize(q);
     return 0;
+}
+
+int pic_peer_running(pic_store *s, const char *conv) {
+    sqlite3_stmt *q = NULL;
+    long long admitted = 0;
+    if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM pic_submission WHERE session_id = ? AND status = 'admitted'", -1, &q, NULL) ==
+        SQLITE_OK) {
+        sqlite3_bind_text(q, 1, conv, -1, SQLITE_STATIC);
+        admitted = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int64(q, 0) : 0;
+    }
+    sqlite3_finalize(q);
+    return admitted || pic_lease_holder(s, conv) != 0;
+}
+
+char *pic_peer_standing(pic_store *s, const char *db, const char *ws, const char *conv, const char *key, int prompt,
+                       int *is_error) {
+    int wake = prompt && peer_not_off(pic_setting("grapevine.wake"));
+    const char *why;
+    *is_error = 0;
+    if (pic_peer_running(s, conv)) {
+        return peer_fmt(is_error, 0,
+                        "Delivered into the request running in conversation %s, which takes it as a follow-up. Any answer"
+                        " comes later as a message from that conversation.",
+                        conv);
+    }
+    if (wake && peer_wake(db, ws, conv) == 0) {
+        return peer_woken(s, key, conv, is_error);
+    }
+    why = !prompt ? "as only a prompt starts one" : wake ? "as pic could not start one" : "as grapevine.wake is off";
+    return pic_watched(s, conv)
+               ? peer_fmt(is_error, 0,
+                          "Waiting: conversation %s is open in a terminal and will see the message on its next turn; no"
+                          " request was started %s. Do not expect an answer before then.",
+                          conv, why)
+               : peer_fmt(is_error, 0,
+                          "Waiting: nothing is running in conversation %s and no request was started %s, so the message"
+                          " waits until a request runs there. Do not expect an answer before then.",
+                          conv, why);
 }

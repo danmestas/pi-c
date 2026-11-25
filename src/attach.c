@@ -1088,6 +1088,9 @@ int pic_attach_main(const pic_attach_options *o) {
     struct stat sb;
     int lifeline = !o->interactive && o->follow && fstat(STDIN_FILENO, &sb) == 0 &&
                    (S_ISFIFO(sb.st_mode) || S_ISSOCK(sb.st_mode));
+    if (lifeline) {
+        (void)pic_watch_hold(a.s, a.sid); /* advisory: a sender's tool result says it is open somewhere */
+    }
     if (o->text) {
         rc = att_note(&a, "pic: attached to %s (%s)", a.sid, o->interactive ? "lines you type are sent to it" : "read-only");
     }

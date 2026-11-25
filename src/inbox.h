@@ -20,7 +20,6 @@
 #define PIC_INBOX_PENDING_BYTES (64LL << 20) /* per conversation */
 #define PIC_INBOX_KEEP_MS (7LL * 86400000LL) /* a settled row's command and response */
 #define PIC_INBOX_MAX_HOPS 8                 /* grapevine.maxHops's default */
-#define PIC_INBOX_MAX_WAKES 3                /* grapevine.maxWakes's default */
 /* Pi's answer to a prompt that does not say how to join the running request */
 #define PIC_INBOX_BUSY "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
 
@@ -66,7 +65,7 @@ long long pic_inbox_hops(pic_store *s, long long submission);
 /* pic run --session SESSION with nothing admitted there (waking, docs/design/grapevine.md): the
  * oldest pending prompt becomes a request, keyed inbox:KEY, after the UserPromptSubmit hooks see
  * it with its sender as origin. Refused instead (on its row, with the reason) when a hook blocks it
- * or MAX_WAKES (0: PIC_INBOX_MAX_WAKES) requests were started this way since a person's last
+ * or MAX_WAKES (0: no limit) requests were started this way since a person's last
  * prompt; expired when its time has passed. 1: admitted, its request in s->running; 0: none to
  * admit; -1: an error (s->err). */
 int pic_inbox_wake(pic_store *s, const char *session, long max_wakes);

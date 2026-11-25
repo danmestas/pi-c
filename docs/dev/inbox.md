@@ -130,10 +130,19 @@ started it (`submission_id`), joined it (a `pic_queued` row of it) or became it 
 message over the limit (`grapevine.maxHops`, the sender passes it) is refused at accept, writing
 nothing.
 
+The sender's result line is made by `pic_peer_standing`, called where the row is saved (`pic_peer_send`, `pic send`): a running request (an
+`admitted` submission or a lease) is "delivered into"; otherwise, with the wake spawned, it polls the
+row for up to 5 s, since the run settles it as it admits the prompt: `delivered` is "woke",
+`refused` names the cap (the text of `pic_inbox_wake`'s refusal) or the hook. Without a wake, a
+conversation that a follower holds `journal.sqlite.pic-leases/ID.watch` shared (`pic_watch_hold`:
+`pic attach` with a lifeline on stdin, which the terminal runs while idle; `pic_watched` tries it
+exclusive) is "open in a terminal". `pic send` calls the same `pic_peer_standing` for a prompt and says on stderr where the message
+stands; stdout stays the state and key.
+
 The wake component, after a row stays `pending` in a conversation with nothing admitted and no
 lease, spawns `pic --db J --workspace W run --session ID` in a session of its own when
-`grapevine.wake` is on. `pic run --session` with nothing admitted calls `pic_inbox_wake`: the oldest
-pending prompt is refused when `grapevine.maxWakes` requests keyed `inbox:` came after the last
+`grapevine.wake` is not false. `pic run --session` with nothing admitted calls `pic_inbox_wake`: the oldest
+pending prompt is refused when `grapevine.maxWakes` (when above 0) requests keyed `inbox:` came after the last
 request a person made there, or when a `UserPromptSubmit` hook blocks it (origin: its sender);
 otherwise it is admitted with `pic_submit_hooked` as `inbox:KEY` on the conversation's last model,
 and then settled `delivered` with that `submission_id`. Fault point `inbox_wake` (arrival 1) is
