@@ -985,11 +985,14 @@ int pic_lease(pic_store *s, const char *session, int wait_ms) {
  * still hold the lock on it. */
 void pic_unlease(pic_store *s, const char *session) {
     struct pic_lease *l = lease_find(s, session);
+    char sid[64];
     if (!l) {
         return;
     }
+    (void)snprintf(sid, sizeof sid, "%s", session); /* SESSION may be the entry let go below */
     pic_platform_get()->unlock(l->handle);
     *l = s->leases[--s->nleases];
+    pic_inbox_released(s, sid);
 }
 
 /* The first line of TEXT that is not blank, its runs of white space made one space and its control
