@@ -105,7 +105,7 @@ until_sql "SELECT status FROM pic_submission WHERE request_key = 'inbox:wake:1:1
 idle
 [ "$(q "SELECT msg_key, sender, state FROM pic_inbox")" = "wake:1:1|wake:1|delivered" ] || fail "fire: inbox $(q 'SELECT msg_key, sender, state FROM pic_inbox')"
 [ "$(q "SELECT fires, due_ms - created_ms FROM pic_wake")" = "1|300000" ] || fail "fire: row $(q 'SELECT fires, due_ms, created_ms FROM pic_wake')"
-grep -qF '[Loop L1, every 5m, run 1: sent by a loop the user set up, not typed just now.]\n\ncheck the deploy' "$LOG/2.req" ||
+grep -qF 'check the deploy\n\n[Loop L1, every 5m, run 1: sent by a loop the user set up, not typed just now.]' "$LOG/2.req" ||
     fail "fire: request $(cat "$LOG/2.req")"
 pic check > /dev/null || fail "fire: integrity"
 printf 'PASS: a loop fires once through the inbox and a pic run takes it up\n'

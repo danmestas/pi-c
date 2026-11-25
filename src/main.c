@@ -23,6 +23,7 @@
 #include "cred.h"
 #include "endpoints.h"
 #include "mcp.h"
+#include "mcp_stdio.h"
 #include "keyhealth.h"
 #include "keyprobe.h"
 #include "help.h"
@@ -53,6 +54,8 @@
 #include "folder.h"
 #include "toolreg.h"
 #include "wake.h"
+#include "monitor.h"
+#include "goal.h"
 #include "tui/tui.h"
 
 /* --context-window: replaces the model's window for automatic compaction (-1: keep). */
@@ -109,6 +112,7 @@ static int open_store(pic_store *s, const char *db) {
     s->trial = bench.trial;
     s->max_requests = bench.max_requests;
     s->policy = &pic_compact_policy;
+    s->stop_policy = &pic_goal_policy; /* whether a goal is met when a request ends (goal.c) */
     s->hold_key_failures = hold_key_failures_opt;
     pic_lapse_configure(bench.lapse, bench.lapse_seconds, bench.lapse_floor);
     return rc;
@@ -2317,7 +2321,9 @@ static int print_wakes(pic_store *s, const char *session, int all, int json, con
                            "SELECT json_extract(value, '$.name'), json_extract(value, '$.state'), json_extract(value, '$.everyMs'),"
                            " json_extract(value, '$.dueMs'), json_extract(value, '$.fires'), json_extract(value, '$.cost'),"
                            " json_extract(value, '$.session'), coalesce(json_extract(value, '$.why'), ''),"
-                           " pic_line(json_extract(value, '$.prompt'), 50), json_extract(value, '$.late')"
+                           " pic_line(coalesce(nullif(json_extract(value, '$.prompt'), ''), json_extract(value, '$.command')), 50),"
+                           " json_extract(value, '$.late'), json_extract(value, '$.kind') = 'monitor',"
+                           " json_extract(value, '$.kind') = 'goal', json_extract(value, '$.rounds'), json_extract(value, '$.maxRounds')"
                            " FROM json_each(?1)",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, list, -1, SQLITE_STATIC);
@@ -2329,8 +2335,18 @@ static int print_wakes(pic_store *s, const char *session, int all, int json, con
                 printf("%s\n", heading);
             }
             pic_wake_every_text(sqlite3_column_int64(q, 2), every, sizeof every);
+            if (sqlite3_column_int(q, 10)) {
+                (void)snprintf(every, sizeof every, "line");
+            } else if (sqlite3_column_int(q, 11)) {
+                (void)snprintf(every, sizeof every, "round");
+            }
             if (strcmp(state, "active") != 0) {
                 (void)snprintf(when, sizeof when, "%s", state);
+            } else if (sqlite3_column_int(q, 10)) {
+                (void)snprintf(when, sizeof when, "watching");
+            } else if (sqlite3_column_int(q, 11)) {
+                (void)snprintf(when, sizeof when, "round %lld of %lld", (long long)sqlite3_column_int64(q, 12),
+                               (long long)sqlite3_column_int64(q, 13));
             } else if (sqlite3_column_int(q, 9)) {
                 (void)snprintf(when, sizeof when, "not firing");
             } else if (due <= now) {
@@ -2351,9 +2367,12 @@ static int print_wakes(pic_store *s, const char *session, int all, int json, con
 /* pic loop: loops (wake.h). [--session ID] [EVERY] PROMPT starts one (in a new conversation without
  * --session); alone, the list ([--all] the ended too, [--json]); pause, resume or stop ID; fire: what
  * is due now, as the terminal and pic remote do on their own. The narrow open: no lease. */
-static int loop_command(const char *db, const char *workspace, int argc, char **argv) {
+static int loop_command(const char *db, const char *workspace, const char *model, const char *kind, int argc, char **argv) {
     const char *session = NULL;
-    int json = 0, all = 0, k = 0, rc = 1;
+    int json = 0, all = 0, k = 0, rc = 1, done = 0, restart = 0;
+    int monitor = strcmp(kind, "monitor") == 0, goal = strcmp(kind, "goal") == 0;
+    const char *check = NULL;
+    long rounds = 0;
     pic_store s;
     for (; k < argc && argv[k][0] == '-' && argv[k][1] == '-'; k++) {
         if (strcmp(argv[k], "--json") == 0) {
@@ -2362,6 +2381,18 @@ static int loop_command(const char *db, const char *workspace, int argc, char **
             all = 1;
         } else if (strcmp(argv[k], "--session") == 0 && k + 1 < argc) {
             session = argv[++k];
+        } else if (monitor && strcmp(argv[k], "--done") == 0) {
+            done = 1;
+        } else if (monitor && strcmp(argv[k], "--restart") == 0) {
+            restart = 1;
+        } else if (goal && strcmp(argv[k], "--check") == 0 && k + 1 < argc) {
+            check = argv[++k];
+        } else if (goal && strcmp(argv[k], "--rounds") == 0 && k + 1 < argc) {
+            rounds = strtol(argv[++k], NULL, 10);
+            if (rounds < 1) {
+                fputs("pic: --rounds is at least 1\n", stderr);
+                return 2;
+            }
         } else {
             return usage();
         }
@@ -2388,20 +2419,24 @@ static int loop_command(const char *db, const char *workspace, int argc, char **
             printf("%d fired\n", fired);
             rc = 0;
         }
-    } else if (argc - k == 2 && (strcmp(argv[k], "pause") == 0 || strcmp(argv[k], "resume") == 0 || strcmp(argv[k], "stop") == 0)) {
+    } else if (argc - k == 2 && (strcmp(argv[k], "pause") == 0 || strcmp(argv[k], "resume") == 0 || strcmp(argv[k], "stop") == 0 ||
+                                 strcmp(argv[k], "approve") == 0 || strcmp(argv[k], "decline") == 0)) {
         long long id = 0;
-        if (pic_wake_resolve(&s, argv[k + 1], &id) != 0 || pic_wake_set(&s, id, argv[k], NULL) != 0) {
+        int decide = strcmp(argv[k], "approve") == 0 || strcmp(argv[k], "decline") == 0;
+        if (pic_wake_resolve(&s, argv[k + 1], &id) != 0 ||
+            (decide ? pic_wake_decide(&s, id, argv[k][0] == 'a') : pic_wake_set(&s, id, argv[k], NULL)) != 0) {
             fprintf(stderr, "pic: %s: %s\n", argv[k + 1], s.err);
         } else {
-            printf("%s %s\n", strcmp(argv[k], "pause") == 0 ? "paused" : strcmp(argv[k], "resume") == 0 ? "resumed" : "stopped",
+            printf("%s %s\n", strcmp(argv[k], "pause") == 0 ? "paused" : strcmp(argv[k], "resume") == 0 ? "resumed"
+                               : strcmp(argv[k], "approve") == 0 ? "approved" : strcmp(argv[k], "decline") == 0 ? "declined" : "stopped",
                    argv[k + 1]);
             rc = 0;
         }
-    } else { /* a new loop: [EVERY] PROMPT */
+    } else { /* a new loop, [EVERY] PROMPT, or monitor, COMMAND */
         pic_wake_new w;
         long long id = 0, every = 0;
         char text[8192] = "", sid[64] = "", ev[24];
-        if (argc - k >= 2 && pic_wake_parse_every(argv[k], &every) == 0) {
+        if (!monitor && !goal && argc - k >= 2 && pic_wake_parse_every(argv[k], &every) == 0) {
             k++;
         }
         for (int j = k; j < argc; j++) {
@@ -2415,13 +2450,26 @@ static int loop_command(const char *db, const char *workspace, int argc, char **
         }
         memset(&w, 0, sizeof w);
         w.session = session;
-        w.kind = "loop";
-        w.prompt = text;
+        w.kind = kind;
+        w.prompt = monitor ? "" : text;
+        w.command = monitor ? text : NULL;
+        w.workspace = workspace;
+        w.done = done;
+        w.restart = restart;
+        w.check = check;
+        w.rounds = rounds;
         w.every_ms = every;
         w.creator = "cli";
+        w.model = model;
         if ((rc = pic_wake_create(&s, &w, &id, sid, sizeof sid)) != 0) {
             fprintf(stderr, "pic: %s\n", s.err);
             rc = 1;
+        } else if (goal) {
+            printf("goal G%lld in conversation %s: round 1 now; %s; stops at %ld rounds or 3 rounds with no progress\n", id, sid,
+                   check ? "met when its check exits 0" : "met when the model says so", rounds ? rounds : (long)PIC_WAKE_GOAL_ROUNDS);
+        } else if (monitor) {
+            printf("monitor M%lld in conversation %s: %s, while pic is open here or pic remote runs; ends in 7 days\n", id, sid,
+                   done ? "wakes it once, when the command exits" : "each new line of the command's output wakes it");
         } else {
             pic_wake_every_text(every ? every : PIC_WAKE_SELF_PACED_MS, ev, sizeof ev);
             printf("loop L%lld every %s in conversation %s: first run now, while pic is open here or pic remote runs; ends in 7 days\n",
@@ -4119,8 +4167,10 @@ static const pic_rpc_command *const rpc_commands[] = {
     &pic_compaction_settings_rpc, &pic_get_setting_rpc, &pic_set_setting_rpc, &pic_get_settings_rpc, &pic_get_trust_rpc, &pic_set_trust_rpc,
     &pic_get_scoped_rpc,  &pic_set_scoped_rpc,  &pic_get_recent_rpc,  &pic_report_bug_rpc,  &pic_get_phones_rpc,   &pic_get_hooks_rpc,
     &pic_proc_start_rpc,  &pic_proc_end_rpc,    &pic_get_endpoints_rpc, &pic_add_endpoint_rpc, &pic_remove_endpoint_rpc,
-    &pic_refresh_endpoints_rpc, &pic_get_wakes_rpc, &pic_create_wake_rpc, &pic_pause_wake_rpc, &pic_resume_wake_rpc,
-    &pic_stop_wake_rpc,   &pic_pause_wakes_rpc};
+    &pic_refresh_endpoints_rpc, &pic_get_mcp_servers_rpc, &pic_add_mcp_server_rpc,
+    &pic_remove_mcp_server_rpc, &pic_refresh_mcp_servers_rpc, &pic_set_mcp_server_enabled_rpc,
+    &pic_get_wakes_rpc, &pic_create_wake_rpc, &pic_pause_wake_rpc, &pic_resume_wake_rpc,
+    &pic_stop_wake_rpc, &pic_pause_wakes_rpc, &pic_approve_wake_rpc, &pic_decline_wake_rpc};
 
 /* The terminal interface's commands: answered here, in this process, by the registry. */
 static pic_rpc_host tui_host;
@@ -4235,6 +4285,7 @@ int main(int argc, char **argv) {
         (void)pic_tool_register(&pic_search_tools[t]);
     }
     (void)pic_tool_register(&pic_peer_tool);
+    (void)pic_tool_register(&pic_wake_tool); /* loops, monitors and goals the model starts (goal.c) */
 #ifdef PIC_FAULTS
     main_test_tool_register();
 #endif
@@ -4487,7 +4538,7 @@ int main(int argc, char **argv) {
     if (bench_options() != 0) {
         return 2;
     }
-    (void)pic_mcp_register(); /* the MCP servers' tools, from their saved lists (mcp.c) */
+    pic_mcp_pipe_register(&pic_mcp_host_pipes); /* stdio MCP servers, as programs (mcp_stdio.c) */
     { /* Pi's tool selection: --tools, --exclude-tools, --no-tools, --no-builtin-tools, the defaultTools setting */
         char *saved = setting("defaultTools"), err[256];
         int bad = pic_toolset_configure(tools_opt, exclude_opt, no_tools_opt, no_builtin_opt, saved, err, sizeof err);
@@ -4521,6 +4572,7 @@ int main(int argc, char **argv) {
         self_path(argv[0], self, sizeof self);
         pic_peer_self(self);              /* a peer's wake, and a loop's fire, runs this pic */
         pic_wake_starter(pic_peer_start); /* a fire nobody works gets a pic run */
+        pic_wake_monitors(&pic_monitor_ops); /* a monitor's command, detached */
     }
     if (i < argc && strcmp(argv[i], "remote") == 0) { /* remote control through the relay */
         char self[PATH_MAX];
@@ -4557,7 +4609,7 @@ int main(int argc, char **argv) {
         return models_command(argc - i - 1, argv + i + 1);
     }
     if (i < argc && strcmp(argv[i], "mcp") == 0) { /* picu_mcp_server in ~/.pic/pic.sqlite */
-        return pic_mcp_command(argc - i - 1, argv + i + 1);
+        return pic_mcp_command(argc - i - 1, argv + i + 1, workspace);
     }
     if (i < argc && strcmp(argv[i], "endpoints") == 0) { /* picu_endpoint in ~/.pic/pic.sqlite */
         return endpoints_command(argc - i - 1, argv + i + 1);
@@ -4638,6 +4690,7 @@ int main(int argc, char **argv) {
         }
         workspace = cwd;
     }
+    (void)pic_mcp_register(workspace); /* the MCP servers' tools, from their saved lists (mcp.c) */
     /* A missing workspace would otherwise be recorded as a permanent tool error. */
     if (stat(workspace, &st) != 0 || !S_ISDIR(st.st_mode)) {
         fprintf(stderr, "pic: workspace is not a directory: %s\n", workspace);
@@ -4674,8 +4727,8 @@ int main(int argc, char **argv) {
     if (i < argc && strcmp(argv[i], "send") == 0) {
         return send_message_command(db, argc - i - 1, argv + i + 1);
     }
-    if (i < argc && strcmp(argv[i], "loop") == 0) {
-        return loop_command(db, workspace, argc - i - 1, argv + i + 1);
+    if (i < argc && (strcmp(argv[i], "loop") == 0 || strcmp(argv[i], "monitor") == 0 || strcmp(argv[i], "goal") == 0)) {
+        return loop_command(db, workspace, model, argv[i], argc - i - 1, argv + i + 1);
     }
     if (i < argc && (strcmp(argv[i], "remote-control") == 0 || strcmp(argv[i], "rc") == 0)) {
         return remote_command(argv[0], db, workspace, argc - i - 1, argv + i + 1);

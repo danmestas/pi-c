@@ -148,6 +148,13 @@ anything else, in every conversation whose lease is free; one a live pic holds i
 | a PreRequest answer being made, nothing committed | the next pic asks again; the answer is drawn afresh (a holdout arm too) |
 | an effect with its result | nothing to do; the result is used |
 | a loop due, no fire committed | whoever looks next fires it, once, standing for every run that came due |
+| a monitor's command started, its process not recorded | the next look adopts the process its pid file names; with none, after 30 seconds, the monitor ends as "did not start" |
+| a monitor whose command is still running | reading resumes at the journaled offset: nothing lost, nothing sent twice |
+| a monitor whose command is gone | it ends, sending what its spool still holds, once; its command is started again only with `--restart` |
+| the person's OK to a loop or goal, not committed | it still waits for the OK; nothing was sent |
+| the person's OK committed | it is approved (or declined) once, with its one message to the conversation |
+| a goal's check started, no outcome | interrupted; never run again; the policy is asked with its status unknown, a stall |
+| a goal's policy answer journaled, its request not answered | the answer stands: the next owner acts on it as the request is answered, and asks nothing again |
 | a loop's fire committed, its inbox row pending | delivered once by the inbox; the next look starts a `pic run` for it when no pic works the conversation |
 | an inbox abort delivered, its request still admitted | the request is cancelled, as its owner would have ([the inbox](inbox.md)) |
 | a restore started, not done | finished by the conversation's next owner, outside any transaction: a file already as the restore leaves it counts as restored, one still as it found it is written, any other is left alone; then the folders its deleted files made, if empty, then its fork, once |
@@ -173,8 +180,9 @@ before pic gives up. The window is one row write after one HTTP reply; nothing e
 
 Dev builds (`make pic-dev`, `PIC_FAULTS`) have named fault points at every commit and effect
 boundary. `PIC_CRASH_AT=point:n` exits abruptly (status 77) on the nth arrival at that point.
-`wake_fire` is reached twice per fire of a loop, just before and just after its commit
-(`test/pic/wake.sh`).
+`wake_fire` is reached twice per fire of a loop or a monitor, just before and just after its commit
+(`test/pic/wake.sh`, `test/pic/monitor.sh`); `monitor_started` between a monitor's command starting
+and its process being recorded.
 The restore has four of its own (`restore-bytes-stored`, `restore-planned`, `restore-wrote`,
 `restore-done`; a crash at the first leaves only stored bytes that prune removes), which
 `test/pic/rewind.sh` crashes at, with a write's own points, before it rewinds and compares the

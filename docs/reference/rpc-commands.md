@@ -56,6 +56,11 @@ mode](../manual/rpc.md).
 | `add_endpoint` | pic's: `name`, `url` (and `key`, sealed under the name): save it and fetch its models; `data.count`, or `data.error` when the fetch failed (the endpoint is kept) |
 | `remove_endpoint` | pic's: `name`: forget it and its key; `data.removed` |
 | `refresh_endpoints` | pic's: `name` (optional: every one): fetch the lists again; `data.endpoints`, each `name`, `count` and `error` (null when it worked; a failure keeps the old list) |
+| `get_mcp_servers` | pic's: `data.servers`, each MCP server's `name`, `source` (`user`, or the project file), `transport`, `url` or `command`, `cwd`, `headers` and `env` (names only), `description`, `exposure`, `timeout`, `enabled`, `era`, `error`, `listedAt` and `tools` (`name`, `tool`, `readOnly`), as saved; nothing is connected |
+| `add_mcp_server` | pic's: `args`, `pic mcp add`'s arguments as strings: save the server (sealing its values) and list its tools; `data.servers`, each `name`, `count`, `era` and `error` (null when it was reached; one not reached is kept) |
+| `remove_mcp_server` | pic's: `name`: forget it and its sealed values; `data.removed`; a project's server is an error |
+| `refresh_mcp_servers` | pic's: `name` (optional: every enabled one): connect and list the tools again; `data.servers`, each `name`, `count`, `era` and `error` |
+| `set_mcp_server_enabled` | pic's: `name`, `enabled`: turn the server on or off from the next request; `data.name`, `data.enabled`; a project's server is an error |
 | `get_context_files` | pic's: `data.files`, the instruction files every request reads |
 | `list_files` | pic's: `dir` (the workspace), `maxEntries` (20000), `maxDepth` (8); `data.entries`, each `[path, isFolder, depth]`, breadth first, without what the ignore files leave out |
 | `get_help` | pic's: `topic` (optional); `data.topics` and the topic's `text` (null when there is none) |
@@ -75,8 +80,10 @@ mode](../manual/rpc.md).
 | `proc_start` | pic's: `kind`, `command`, `pid` (and `pgid`, `workspace`, `session`): records a process a client started, for `pic ps`; `data.id` |
 | `proc_end` | pic's: `id`, `exitCode`, `signal`: marks it ended |
 | `get_wakes` | pic's: `session` (the conversation; `all` for the journal's), `fire` (fire what is due first, and start its requests); `data.wakes`, each `id`, `name` (`L1`), `kind`, `session`, `prompt`, `everyMs`, `state`, `why`, `creator`, `fires`, `dueMs`, `firedMs`, `createdMs`, `expiresMs`, `cost`, `tokens`, `waiting`, `late`; `data.fired`, `data.nextDueMs`, `data.nowMs` ([loops](../manual/loops.md)) |
-| `create_wake` | pic's: `prompt`, `every` (`5m`; none: 10 minutes), `session` (none: a new, empty conversation); the loop starts now; `data.wake`, `data.session`, `data.wakes` |
+| `create_wake` | pic's: `prompt`, `every` (`5m`; none: 10 minutes), `session` (none: a new, empty conversation); the loop starts now; or `kind` `monitor` with `command`, `done`, `restart`, its command started now; or `kind` `goal` with `prompt` (what is true when it is met), `check`, `rounds`, its first round now; `data.wake`, `data.session`, `data.wakes` |
 | `pause_wake` | pic's: `id` (`L1`); `data.wake`, `data.wakes` |
 | `resume_wake` | pic's: `id`; it keeps its due time, so one paused past it runs at once |
 | `stop_wake` | pic's: `id`; it ends for good |
+| `approve_wake` | pic's: `id`: a loop or goal the model asked for (listed with `asking` true) starts, and the conversation is told |
+| `decline_wake` | pic's: `id`: it ends, declined, and the conversation is told |
 | `pause_wakes` | pic's: `session`: every loop of the conversation paused (`/stop`); `data.paused`, `data.wakes` |

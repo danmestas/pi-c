@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 57 |
-| bundled | 69 |
+| bundled | 75 |
 | client | 40 |
 | root | 1 |
 | data | 6 |
@@ -107,6 +107,8 @@ Generated; do not edit between the markers.
 | `src/folder.h` | bundled | - | vendor | workspace folder interface |
 | `src/gemini.c` | bundled | provider | vendor | Gemini request shape and stream decoding |
 | `src/gemini.h` | bundled | provider | vendor | Gemini adapter interface |
+| `src/goal.c` | bundled | stop-policy | taste | goals: the stop policy that says whether a goal is met, and the wake tool the model starts monitors, loops and goals with |
+| `src/goal.h` | bundled | stop-policy | taste | goal interface; the root registers its policy and its tool |
 | `src/help.c` | bundled | rpc-command | taste | pic help over the compiled-in manual; get_help and get_changelog |
 | `src/help.h` | bundled | - | taste | help interface |
 | `src/hooks.c` | core | - | pi | the component host: journaled hook runs with safe defaults |
@@ -133,6 +135,8 @@ Generated; do not edit between the markers.
 | `src/main.c` | root | - | durability | composition root: the one place allowed to name everything |
 | `src/mcp.c` | bundled | tool | vendor | the MCP client: servers as rows with sealed values, their tools in the registry, pic mcp |
 | `src/mcp.h` | bundled | tool | vendor | MCP client interface |
+| `src/mcp_stdio.c` | bundled | tool | os | the MCP stdio transport on a host: a server program in its own process group, lines on its pipes |
+| `src/mcp_stdio.h` | bundled | tool | os | MCP stdio transport interface |
 | `src/mcp_wire.c` | bundled | tool | vendor | the MCP protocol: the 2026-07-28 revision, the 2025 handshake, streamable HTTP, the stdio seam |
 | `src/mcp_wire.h` | bundled | tool | vendor | MCP protocol interface |
 | `src/model.c` | core | model | pi | the model seam: asks the registered model source what a name means and its price; Pi's thinking-level rules |
@@ -140,6 +144,8 @@ Generated; do not edit between the markers.
 | `src/model_catalog.inc` | data | - | vendor | dated snapshot of the model catalog |
 | `src/models.c` | bundled | model | vendor | the model source: built-in providers, the catalog and models file, compat switches, the cost formula; registered by the root |
 | `src/models.h` | bundled | model | vendor | model source interface |
+| `src/monitor.c` | bundled | wake | os | the monitor runner: a monitor's command detached with its spool, pid and exit files; its liveness and output for core |
+| `src/monitor.h` | bundled | wake | os | monitor runner interface; the root registers it |
 | `src/net.c` | core | - | os | TLS transport |
 | `src/net.h` | core | - | os | transport interface |
 | `src/noise.c` | bundled | - | vendor | remote control's cryptography on BearSSL: Noise IK and IKpsk1 over P-256, records, the explicit counter, VAPID and RFC 8291 |

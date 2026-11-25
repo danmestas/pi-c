@@ -2011,8 +2011,9 @@ static const struct {
      "SELECT count(*) FROM pic_wake w WHERE w.fires != (SELECT count(*) FROM pic_inbox i WHERE i.sender = 'wake:' || w.id)"
      " OR EXISTS (SELECT 1 FROM pic_inbox i WHERE i.sender = 'wake:' || w.id AND (CAST(substr(i.msg_key, length('wake:' || w.id) + 2)"
      " AS INTEGER) NOT BETWEEN 1 AND w.fires OR i.msg_key NOT LIKE 'wake:' || w.id || ':%'))"},
-    {"active loop with no time to fire, or a wake not active without a reason",
+    {"active loop with no time to fire, active monitor with no command or spool, or a wake not active without a reason",
      "SELECT count(*) FROM pic_wake WHERE (state = 'active' AND kind = 'loop' AND (due_ms IS NULL OR every_ms IS NULL))"
+     " OR (state = 'active' AND kind = 'monitor' AND (command IS NULL OR spool IS NULL))"
      " OR (state != 'active' AND why IS NULL)"},
     {"deleted conversation that does not exist, or purged before it was deleted",
      "SELECT count(*) FROM pic_trash t WHERE NOT EXISTS (SELECT 1 FROM pic_session s WHERE s.id = t.session_id)"

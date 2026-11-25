@@ -218,8 +218,9 @@ static int parse_link(const char *s, size_t n, size_t i, size_t *te, size_t *us,
 static void inl(md_sb *o, const char *s, size_t n, const tui_md_opts *c, const char *base, istate st, int depth);
 
 /* A link: its text rendered with the link style; the destination as an OSC 8
- * hyperlink (a path as a file:// URL) or, without it, in parentheses after the
- * text when it differs. */
+ * hyperlink (a path as a file:// URL), in parentheses after the text when it
+ * differs and the terminal does not draw the hyperlink (TUI_LINKS_TEXT: inside
+ * it, TUI_LINKS_OFF: with no hyperlink at all). */
 static void emit_link(md_sb *o, const char *txt, size_t tn, const char *url, size_t un, const tui_md_opts *c, const char *base,
                       istate st, int depth) {
     istate ls = st;
@@ -247,10 +248,7 @@ static void emit_link(md_sb *o, const char *txt, size_t tn, const char *url, siz
     st_emit(o, base, ls);
     inl(o, txt, tn, c, base, ls, depth + 1);
     st_emit(o, base, st);
-    if (open) {
-        sb_puts(o, ESC "]8;;" ESC "\\");
-        free(open);
-    } else {
+    if (!open || c->links != TUI_LINKS_DRAWN) {
         const char *cmp = strncmp(clean, "mailto:", 7) == 0 ? clean + 7 : clean;
         same = (tn == cn && memcmp(txt, clean, cn) == 0) || (tn == strlen(cmp) && memcmp(txt, cmp, tn) == 0);
         if (!same && cn > 0) {
@@ -258,8 +256,17 @@ static void emit_link(md_sb *o, const char *txt, size_t tn, const char *url, siz
             sb_puts(o, " (");
             md_sb_add(o, clean, cn);
             sb_puts(o, ")");
+            if (open) { /* the url is part of the link: a click on it opens it too */
+                sb_puts(o, ESC "]8;;" ESC "\\");
+                free(open);
+                open = NULL;
+            }
             st_emit(o, base, st);
         }
+    }
+    if (open) {
+        sb_puts(o, ESC "]8;;" ESC "\\");
+        free(open);
     }
     free(clean);
 }
@@ -1567,21 +1574,23 @@ static int tmux_passes_links(const char *v) {
 int tui_hyperlinks_supported(const char *mode) {
     const char *tp = getenv("TERM_PROGRAM"), *term = getenv("TERM");
     if (mode && strcmp(mode, "on") == 0) {
-        return 1;
+        return TUI_LINKS_DRAWN;
     }
     if (mode && strcmp(mode, "off") == 0) {
-        return 0;
+        return TUI_LINKS_OFF;
     }
     if (!term || !*term || strcmp(term, "dumb") == 0 || strcmp(term, "linux") == 0) {
-        return 0;
+        return TUI_LINKS_OFF;
     }
     if (getenv("TMUX")) { /* tmux sets TERM_PROGRAM=tmux and its version in each pane */
-        return tp && strcmp(tp, "tmux") == 0 && tmux_passes_links(getenv("TERM_PROGRAM_VERSION"));
+        return tp && strcmp(tp, "tmux") == 0 && tmux_passes_links(getenv("TERM_PROGRAM_VERSION")) ? TUI_LINKS_DRAWN
+                                                                                                   : TUI_LINKS_OFF;
     }
     if (getenv("STY") || strncmp(term, "screen", 6) == 0) {
-        return 0;
+        return TUI_LINKS_OFF;
     }
-    return !(tp && strcmp(tp, "Apple_Terminal") == 0);
+    /* Terminal 2.15 (macOS 26) swallows OSC 8 and opens only a URL it sees, on Cmd-double-click */
+    return tp && strcmp(tp, "Apple_Terminal") == 0 ? TUI_LINKS_TEXT : TUI_LINKS_DRAWN;
 }
 
 static int url_scheme(const char *s, size_t n) {

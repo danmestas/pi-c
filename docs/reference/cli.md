@@ -48,7 +48,8 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--no-browser` | | `auth login` | print the sign-in address and take the pasted redirect; open no browser |
 | `--all` | | `models`, `ps`, `loop` | every model, not only those with a key; finished processes too; ended loops too |
 | `--refresh` | | `models`, `auth status` | `models`: fetch the model catalog now; `auth status`: check the keys not checked in ten minutes, never asking for the passphrase |
-| `--check` | | `auth status` | first ask each provider's free check about every key, all at once |
+| `--check` | CMD, or none | `goal`, `auth status` | `goal`: the command that exits 0 once the goal is met, run after each round; `auth status`: first ask each provider's free check about every key, all at once |
+| `--rounds` | N | `goal` | the most rounds before the goal needs you (default 50) |
 | `--active` | | `auth status` | with `--check` or `--refresh`: only the key each provider uses |
 | `--default` | NAME | `models` | save the default model (setting `defaultModel`) |
 | `--last` | NAME | `models` | save NAME as your last choice, as picking a model in the terminal interface does |
@@ -76,6 +77,8 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--list` | | `bug`, `rewind` | the bug reports kept; a conversation's messages to rewind to |
 | `--by-trial` | | `usage` | requests, tokens and cost by trial label, and verdicts passed and failed once there are any |
 | `--by-tool` | | `usage` | each tool's calls and failures, and the tokens and cost of the requests that called it |
+| `--done` | | `monitor` | wake the conversation once, when the command exits, with its status and last output |
+| `--restart` | | `monitor` | run the command again when it was killed without exiting (it is safe to run twice) |
 | `--by-wake` | | `usage` | each loop's runs, the requests they made, and their tokens and cost |
 | `--dry-run` | | `prune` | report what would be dropped |
 | `--kill` | ID or `--all` | `ps` | stop a process pic started, by process group |
@@ -140,8 +143,17 @@ works beside the pic that runs it, the terminal included.
 - `pic loop [--session ID] [EVERY] PROMPT`: a loop ([loops](../manual/loops.md)): PROMPT now, then
   every EVERY (`90s`, `5m`, `1h30m`, `1d`; at least a minute; 10 minutes when not given), in that
   conversation or a new one, for 7 days. `pic loop [--session ID] [--all] [--json]` lists them;
-  `pic loop pause|resume|stop ID` acts on one (`L1`); `pic loop fire` fires what is due now and
+  `pic loop pause|resume|stop ID` acts on one (`L1`), and `pic loop approve|decline ID` answers one
+  the model asked for; `pic loop fire` fires what is due now and
   starts its requests, as an open terminal and `pic remote` do on their own.
+- `pic monitor [--session ID] [--done] [--restart] COMMAND`: a monitor
+  ([monitors](../manual/loops.md#monitors)): COMMAND runs in the workspace, detached, and each new
+  line it prints wakes the conversation (`--done`: once, when it exits). `pic loop` lists monitors
+  with the loops, and `pic loop stop M2` stops one and its command.
+- `pic goal [--session ID] [--check CMD] [--rounds N] CONDITION`: a goal
+  ([goals](../manual/loops.md#goals)): rounds of requests until CONDITION is true, checked by CMD
+  after each (exit 0 ends it), or, without one, until the model says it is met. `pic loop` lists it;
+  `pic loop pause|resume|stop G3` acts on it.
 - `pic attach [--session ID | -c] [--from ENTRY | --from end] [--format json|text] [-i] [--no-follow]`: the
   conversation's events (Pi's JSON lines, with each entry's `seq`), rebuilt from the journal, then
   followed as they are committed, with the text of a reply as it streams (JSON only). `-i` sends
@@ -229,11 +241,11 @@ See [remote control](../manual/remote-control.md) for the relay.
   `URL/models`; `--key` reads a key (echo off, or a line of stdin) and seals it under NAME; a
   failed `refresh` keeps the list and exits 1.
 - `pic mcp add NAME URL | NAME --url URL | NAME -- COMMAND [ARGS...]`, with `--transport`/`-t`
-  http, `--header`/`-H` "Name: value" or Name=value, `--env`/`-e` NAME=value,
+  http or stdio, `--header`/`-H` "Name: value" or Name=value, `--env`/`-e` NAME=value, `--cwd DIR`,
   `--bearer-token-env-var NAME`, `--timeout SECONDS`, `--description TEXT`, `--exposure MODE`,
-  `--scope`/`-s` user or local; `pic mcp add JSON` (an `mcpServers` snippet), `pic mcp add-json NAME
-  JSON`: save an MCP server, sealing its headers and environment, and list its tools
-  ([MCP servers](../manual/mcp.md)). `pic mcp list` connects to each and exits 1 when one is not
+  `--scope`/`-s` user or local; `pic mcp add JSON` (an `mcpServers` snippet), `pic mcp add-json
+  NAME JSON`: save an MCP server, sealing its headers and environment, and list its tools ([MCP
+  servers](../manual/mcp.md)). `pic mcp list` connects to each and exits 1 when one is not
   connected; `pic mcp get NAME`, `pic mcp remove NAME`, `pic mcp call SERVER TOOL [JSON]`.
 - `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser] [--json]`: sign in with
   PROVIDER's subscription (OpenAI: Sign in with ChatGPT) in the browser, or store an API key with
