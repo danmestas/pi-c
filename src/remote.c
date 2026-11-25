@@ -1335,7 +1335,7 @@ typedef struct {
 
 typedef struct {
     char *path, *workspace;
-    char *real; /* path, resolved: what a helper's parent (pic_session.parent) names it by */
+    char *real; /* path, resolved: what a helper's parent (pic_session_origin.parent) names it by */
     pic_store s;
     int open;
     int yielded; /* closed for a newer pic to migrate it: opened again after */
@@ -1812,9 +1812,11 @@ static size_t rmt_helpers_count(rmt_state *st, rmt_helpers **out) {
         sqlite3_stmt *q = NULL;
         if (!st->js[i]->open ||
             sqlite3_prepare_v2(st->js[i]->s.db,
-                               "SELECT c.parent, count(*) FROM pic_session c WHERE c.parent IS NOT NULL AND " PIC_LISTED_SQL("c")
+                               /* a journal no pic of this build has opened has no origins: no helpers */
+                               "SELECT o.parent, count(*) FROM pic_session_origin o JOIN pic_session c ON c.id = o.session_id"
+                               " WHERE o.parent IS NOT NULL AND " PIC_LISTED_SQL("c")
                                " AND EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = c.id AND u.status = 'admitted')"
-                               " GROUP BY c.parent",
+                               " GROUP BY o.parent",
                                -1, &q, NULL) != SQLITE_OK) {
             sqlite3_finalize(q);
             continue;
@@ -1850,6 +1852,22 @@ static int rmt_item_cmp(const void *a, const void *b) {
     return x->ms < y->ms ? 1 : x->ms > y->ms ? -1 : 0;
 }
 
+/* A journal's conversations for the list, newest first, with FILTER (SQL) on s: id, name, last
+ * activity, running, last seq, title, attention, loops. */
+#define RMT_LIST_SQL(FILTER)                                                                                         \
+    "SELECT s.id, coalesce(s.name, ''), s.updated_ms,"                                                               \
+    " EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'),"                  \
+    " coalesce((SELECT max(e.seq) FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id"                  \
+    " WHERE u.session_id = s.id), 0), " PIC_TITLE_SQL("s") ","                                                        \
+    /* attention: the last request failed, not stopped by the person, or hit the request cap */                     \
+    " coalesce((SELECT (u.status = 'failed' AND coalesce(u.error, '') != 'cancelled')"                               \
+    "  OR coalesce(u.stop_reason, '') = 'request_cap' FROM pic_submission u WHERE u.session_id = s.id"               \
+    "  ORDER BY u.id DESC LIMIT 1), 0)"                                                                              \
+    /* or a loop of it needs a person; and how many loops it has */                                                  \
+    " OR EXISTS (SELECT 1 FROM pic_wake w WHERE w.session_id = s.id AND w.state = 'needs'),"                         \
+    " (SELECT count(*) FROM pic_wake w WHERE w.session_id = s.id AND w.state != 'ended')"                            \
+    " FROM pic_session s WHERE " PIC_LISTED_SQL("s") FILTER " ORDER BY s.updated_ms DESC LIMIT ?"
+
 /* The sessions message: the 50 most recently active conversations across the journals, every
  * workspace and those that cannot be read. With ONLY (a journal's index), every conversation of
  * that workspace alone, as {"workspace":W,"sessions":[...]}. */
@@ -1862,23 +1880,14 @@ static char *rmt_list(rmt_state *st, int only) {
     (void)rmt_buf_add(&b, "[", 1);
     for (int i = 0; i < st->njs; i++) {
         sqlite3_stmt *q = NULL;
-        if (!st->js[i]->open || (only >= 0 && i != only) || !rmt_shown(st, i) ||
-            sqlite3_prepare_v2(st->js[i]->s.db,
-                               "SELECT s.id, coalesce(s.name, ''), s.updated_ms,"
-                               " EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'),"
-                               " coalesce((SELECT max(e.seq) FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id"
-                               " WHERE u.session_id = s.id), 0), " PIC_TITLE_SQL("s") ","
-                               /* attention: the last request failed, not stopped by the person, or hit the request cap */
-                               " coalesce((SELECT (u.status = 'failed' AND coalesce(u.error, '') != 'cancelled')"
-                               "  OR coalesce(u.stop_reason, '') = 'request_cap' FROM pic_submission u WHERE u.session_id = s.id"
-                               "  ORDER BY u.id DESC LIMIT 1), 0)"
-                               /* or a loop of it needs a person; and how many loops it has */
-                               " OR EXISTS (SELECT 1 FROM pic_wake w WHERE w.session_id = s.id AND w.state = 'needs'),"
-                               " (SELECT count(*) FROM pic_wake w WHERE w.session_id = s.id AND w.state != 'ended')"
-                               /* a person's alone: not an agent's, a loop's or a headless run's */
-                               " FROM pic_session s WHERE " PIC_LISTED_SQL("s") " AND coalesce(s.origin, 'person') IN ('person', 'phone')"
-                               " ORDER BY s.updated_ms DESC LIMIT ?",
-                               -1, &q, NULL) != SQLITE_OK) {
+        if (!st->js[i]->open || (only >= 0 && i != only) || !rmt_shown(st, i)) {
+            continue;
+        }
+        /* a person's alone: not an agent's, a loop's or a headless run's; a journal no pic of
+         * this build has opened says nothing of origins, and is a person's */
+        if (sqlite3_prepare_v2(st->js[i]->s.db, RMT_LIST_SQL(" AND " PIC_STARTED_BY_SQL("s") " IN ('person', 'phone')"), -1, &q, NULL) !=
+                SQLITE_OK &&
+            (sqlite3_finalize(q), q = NULL, sqlite3_prepare_v2(st->js[i]->s.db, RMT_LIST_SQL(""), -1, &q, NULL)) != SQLITE_OK) {
             sqlite3_finalize(q);
             continue;
         }
@@ -3537,6 +3546,21 @@ static void rmt_push_watch(rmt_journal *j) {
 /* Requests of J that ended since the last look (section 5's When): ones running when pic remote
  * first read the journal, and ones admitted after, each once. A request that asked no model
  * (a command the user ran) or was imported ends nothing. One read transaction. */
+
+/* The requests of J that ended above ?1 or among ?2 (a JSON array), with FILTER (SQL) on u: id,
+ * conversation, status, error, stop reason, whether a phone asked, title, last seq, reply text. */
+#define RMT_ENDED_SQL(FILTER)                                                                                         \
+    "SELECT u.id, u.session_id, u.status, coalesce(u.error, ''), coalesce(u.stop_reason, ''),"                       \
+    " u.request_key LIKE 'rc:%' OR EXISTS (SELECT 1 FROM pic_inbox i WHERE i.submission_id = u.id AND i.sender LIKE 'remote:%')," \
+    " coalesce((SELECT " PIC_TITLE_SQL("t") " FROM pic_session t WHERE t.id = u.session_id), ''),"                  \
+    " coalesce((SELECT max(seq) FROM pic_entry WHERE submission_id = u.id), 0),"                                     \
+    " (SELECT t FROM (SELECT e.seq AS seq, (SELECT group_concat(json_extract(c.value, '$.text'), '') FROM json_each(e.body) c" \
+    "   WHERE json_extract(c.value, '$.type') = 'text') AS t FROM pic_entry e WHERE e.submission_id = u.id"            \
+    "   AND e.kind IN ('assistant', 'answer') AND json_valid(e.body)) WHERE trim(coalesce(t, '')) != '' ORDER BY seq DESC LIMIT 1)" \
+    " FROM pic_submission u WHERE u.status != 'admitted' AND u.session_id IS NOT NULL"                              \
+    " AND (u.id > ?1 OR u.id IN (SELECT value FROM json_each(?2))) AND u.request_key NOT LIKE 'import-%'" FILTER      \
+    " AND EXISTS (SELECT 1 FROM pic_generation g WHERE g.submission_id = u.id) ORDER BY u.id"
+
 static void rmt_push_check(rmt_state *st, rmt_journal *j) {
     sqlite3_stmt *q = NULL;
     rmt_buf open = {NULL, 0, 0};
@@ -3552,21 +3576,12 @@ static void rmt_push_check(rmt_state *st, rmt_journal *j) {
         (void)rmt_buf_add(&open, one, (size_t)k);
     }
     (void)rmt_buf_add(&open, "]", 2);
-    if (sqlite3_prepare_v2(
-            j->s.db,
-            "SELECT u.id, u.session_id, u.status, coalesce(u.error, ''), coalesce(u.stop_reason, ''),"
-            " u.request_key LIKE 'rc:%' OR EXISTS (SELECT 1 FROM pic_inbox i WHERE i.submission_id = u.id AND i.sender LIKE 'remote:%'),"
-            " coalesce((SELECT " PIC_TITLE_SQL("t") " FROM pic_session t WHERE t.id = u.session_id), ''),"
-            " coalesce((SELECT max(seq) FROM pic_entry WHERE submission_id = u.id), 0),"
-            " (SELECT t FROM (SELECT e.seq AS seq, (SELECT group_concat(json_extract(c.value, '$.text'), '') FROM json_each(e.body) c"
-            "   WHERE json_extract(c.value, '$.type') = 'text') AS t FROM pic_entry e WHERE e.submission_id = u.id"
-            "   AND e.kind IN ('assistant', 'answer') AND json_valid(e.body)) WHERE trim(coalesce(t, '')) != '' ORDER BY seq DESC LIMIT 1)"
-            " FROM pic_submission u WHERE u.status != 'admitted' AND u.session_id IS NOT NULL"
-            " AND (u.id > ?1 OR u.id IN (SELECT value FROM json_each(?2))) AND u.request_key NOT LIKE 'import-%'"
-            /* a person's conversations alone (rmt_list), so no other's words leave the computer */
-            " AND coalesce((SELECT t.origin FROM pic_session t WHERE t.id = u.session_id), 'person') IN ('person', 'phone')"
-            " AND EXISTS (SELECT 1 FROM pic_generation g WHERE g.submission_id = u.id) ORDER BY u.id",
-            -1, &q, NULL) == SQLITE_OK) {
+    /* a person's conversations alone (rmt_list), so no other's words leave the computer */
+    if (sqlite3_prepare_v2(j->s.db,
+                           RMT_ENDED_SQL(" AND (SELECT " PIC_STARTED_BY_SQL("t") " FROM pic_session t WHERE t.id = u.session_id)"
+                                         " IN ('person', 'phone')"),
+                           -1, &q, NULL) == SQLITE_OK ||
+        (sqlite3_finalize(q), q = NULL, sqlite3_prepare_v2(j->s.db, RMT_ENDED_SQL(""), -1, &q, NULL)) == SQLITE_OK) {
         sqlite3_bind_int64(q, 1, j->push_cut);
         sqlite3_bind_text(q, 2, open.buf, -1, SQLITE_STATIC);
         while (sqlite3_step(q) == SQLITE_ROW) {

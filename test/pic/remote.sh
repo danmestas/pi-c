@@ -706,7 +706,7 @@ NEW=$(q "SELECT session_id FROM pic_submission WHERE request_key LIKE 'rc:%:k-ne
 named=$(grep -F '"key":"k-newconv-00000001"' "$T/ph1.run" | grep -o "\"session\":\"$W2/[a-z0-9]*\"" | sort -u)
 [ "$named" = "\"session\":\"$W2/$NEW\"" ] || fail "new conversation: the responses name $named, not $NEW"
 [ "$(q "SELECT count(*) FROM pic_submission WHERE request_key LIKE 'rc:%'")" = 1 ] || fail "new conversation: two requests"
-[ "$(q "SELECT origin FROM pic_session WHERE id = '$NEW'")" = phone ] || fail "new conversation: origin $(q "SELECT origin FROM pic_session WHERE id = '$NEW'")"
+[ "$(q "SELECT origin FROM pic_session_origin WHERE session_id = '$NEW'")" = phone ] || fail "new conversation: origin $(q "SELECT origin FROM pic_session_origin WHERE session_id = '$NEW'")"
 printf 'PASS: a phone starts a new conversation in any workspace pic knows; its key again starts nothing; one workspace is listed on its own\n'
 
 # The phone's workspace list: a workspace whose directory is gone is not listed and its row is
@@ -781,19 +781,19 @@ printf '"%s" --db "%s" --workspace "%s" --model fake/m ask helper > child.out 2>
 pic ask 'the parent' > /dev/null 2> "$T/askp.err" || fail "origin: parent: $(cat "$T/askp.err")"
 PSID=$(q "SELECT id FROM pic_session WHERE id IN (SELECT session_id FROM pic_submission WHERE id = 1)")
 RDB="$(cd "$(dirname "$DB")" && pwd -P)/$(basename "$DB")"
-[ "$(q "SELECT origin FROM pic_session WHERE id = '$PSID'")" = person ] || fail "origin: parent $(q "SELECT origin FROM pic_session")"
-[ "$(q "SELECT origin || ' ' || parent FROM pic_session WHERE id != '$PSID'")" = "agent $RDB/$PSID" ] ||
-    fail "origin: child $(q "SELECT id, origin, parent FROM pic_session") $(cat "$WS/child.out")"
+[ "$(q "SELECT origin FROM pic_session_origin WHERE session_id = '$PSID'")" = person ] || fail "origin: parent $(q "SELECT * FROM pic_session_origin")"
+[ "$(q "SELECT origin || ' ' || parent FROM pic_session_origin WHERE session_id != '$PSID'")" = "agent $RDB/$PSID" ] ||
+    fail "origin: child $(q "SELECT * FROM pic_session_origin") $(cat "$WS/child.out")"
 env -u PIC_ORIGIN "$PIC" --db "$DB" --workspace "$WS" --model fake/m ask headless < /dev/null > /dev/null 2> "$T/askh.err" ||
     fail "origin: headless: $(cat "$T/askh.err")"
 HSID=$(q "SELECT session_id FROM pic_submission ORDER BY id DESC LIMIT 1")
-[ "$(q "SELECT origin FROM pic_session WHERE id = '$HSID'")" = headless ] || fail "origin: headless $(q "SELECT id, origin FROM pic_session")"
+[ "$(q "SELECT origin FROM pic_session_origin WHERE session_id = '$HSID'")" = headless ] || fail "origin: headless $(q "SELECT * FROM pic_session_origin")"
 rm -f "$WS/started" "$WS/release"
 for k in 1 2; do
     PIC_ORIGIN=agent PIC_PARENT="$RDB/$PSID" "$PIC" --db "$DB" --workspace "$WS" --model fake/m ask "helper $k" > /dev/null 2>&1 &
     bg $!
 done
-until_sql "SELECT count(*) FROM pic_submission u JOIN pic_session s ON s.id = u.session_id WHERE s.parent = '$RDB/$PSID' AND u.status = 'admitted'" 2
+until_sql "SELECT count(*) FROM pic_submission u JOIN pic_session_origin o ON o.session_id = u.session_id WHERE o.parent = '$RDB/$PSID' AND u.status = 'admitted'" 2
 mkdir -p "$T/tmp/3f9a1c07" "$T/tmpx"
 "$PIC" --workspace "$T/tmp/3f9a1c07" check > /dev/null 2>&1 || fail "origin: check in a temporary directory"
 "$PIC" --workspace "$T/tmpx" check > /dev/null 2>&1 || fail "origin: check beside it"
@@ -820,8 +820,16 @@ expect "session":"$DB/$PSID"
 EOS
 done_ok $PR "helpers done"
 grep -F "\"session\":\"$DB/$PSID\"" "$T/ph1.run" | tail -1 | grep -qF '"helpers"' && fail "helpers: still counted after they ended"
+# A journal only older pics have opened has no record of origins: its conversations are a person's.
+q "DROP TABLE pic_session_origin"
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "session":"$DB/$HSID"
+EOS
+done_ok $PR "no origins"
 pic check > /dev/null || fail "origin: integrity"
-printf 'PASS: the phone lists the conversations a person drives, with their running helpers counted, and no workspace under a temporary directory\n'
+[ "$(q "SELECT count(*) FROM pic_session_origin")" = 0 ] || fail "origin: the table is not made again on open"
+printf 'PASS: the phone lists the conversations a person drives, with their running helpers counted, and no workspace under a temporary directory; with no record of origins, every conversation\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 

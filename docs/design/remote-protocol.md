@@ -1106,8 +1106,8 @@ matches these.
   `message`; `busy` is no longer sent. Tier: client. Clock: none. Record: journal schema.
   Default: on.
 - A person's conversations alone (2026-11-25): `sessions` lists only conversations a person
-  started, at a terminal or from a phone. pic records what started each one (`pic_session.origin`,
-  schema 22); those an agent, a hook, a loop no person made, or a run with no one at a terminal
+  started, at a terminal or from a phone. pic records what started each one (a table of its own,
+  `pic_session_origin`, with no schema change; no row reads as a person's); those an agent, a hook, a loop no person made, or a run with no one at a terminal
   started are never sent, nor notified (section 5), and no workspace under a temporary directory
   (`$TMPDIR`, `/tmp`, `/var/folders`) is listed. A conversation in `sessions` carries `helpers`, how many conversations
   its tool calls or hooks started are running now (absent for none); a page shows it on the row,
