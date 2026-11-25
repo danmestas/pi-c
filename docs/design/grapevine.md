@@ -233,7 +233,8 @@ deliver twice. A kept key costs under 100 bytes.
 ## Waking an idle conversation
 
 Through stage 3, a message never starts a request. Stage 4 adds one receiver setting,
-`grapevine.wake` (default off), read by the wake component, not by core's delivery. When the
+`grapevine.wake` (default off; on from 2026-11-24, when two sessions messaging each other found
+nothing happened), read by the wake component, not by core's delivery. When the
 receiver allows it and a `prompt` arrives for an idle conversation, the sender spawns `pic run
 --session ID` detached, since there is no daemon to do it; `pic run` takes the lease, admits the
 prompt, and runs it like any request. If the spawned run dies, the row stays pending and the next
