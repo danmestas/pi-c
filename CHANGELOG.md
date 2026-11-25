@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-25
 
+- A table in a long reply is no longer printed as raw `|` lines: while a reply streams, a table that outgrows the screen is held and drawn whole, and in a very narrow window each row shows as "Heading: value" lines.
 - When `pic remote` stalls, `~/.pic/remote.log` now names the step it is stuck in (which workspace's journal, which phone, posting to the relay, and so on) and how long ago that step began.
 - A prompt sent with `pic send` or by another conversation just as the receiving conversation's request finished is no longer told it went into that request and then left waiting: the finishing run starts the next one for it.
 - A remote-control test that is killed partway no longer leaves a `pic remote` running: the ones the tests start end by themselves after half an hour.
