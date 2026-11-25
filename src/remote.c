@@ -5304,6 +5304,11 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
     memset(&st, 0, sizeof st);
     st.o = o;
     st.lockfd = -1;
+#ifdef PIC_FAULTS
+    if (getenv("PIC_TEST_RC_DEADLINE_S")) { /* the tests' seam: a pic remote a killed test left ends by itself */
+        (void)alarm((unsigned)atoi(getenv("PIC_TEST_RC_DEADLINE_S"))); /* kept across a restart's exec */
+    }
+#endif
     if ((lock = rmt_lock()) < 0) {
         rmt_log(stderr, "%s",
                 lock == -2 ? "pic remote: one is already running for this user\n" : "pic remote: cannot take ~/.pic/remote.lock\n");
