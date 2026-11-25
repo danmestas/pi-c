@@ -1,5 +1,5 @@
-/* The JavaScript engine seam (jsengine.h) on Bellard's QuickJS (vendor/quickjs), for hosted
- * builds: codemode runs it in its worker process, never in the process that holds the journal. */
+/* The JavaScript engine seam (jsengine.h) on Bellard's QuickJS (vendor/quickjs): in codemode's
+ * worker process on hosted builds, in pic's own process on the no-OS build. */
 #include "jsengine.h"
 
 #include <stdint.h>
@@ -113,9 +113,14 @@ int pic_js_pump(pic_js *js) {
     return 0;
 }
 
-/* The heap a cut-off script left half built goes with the worker process; freeing it would
- * prove nothing, so the runtime is not torn down. */
-void pic_js_free(pic_js *js) { free(js); }
+void pic_js_free(pic_js *js) {
+    if (!js) {
+        return;
+    }
+    JS_FreeContext(js->ctx);
+    JS_FreeRuntime(js->rt);
+    free(js);
+}
 
 int pic_js_async(void) { return 1; }
 

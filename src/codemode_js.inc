@@ -1,5 +1,5 @@
 /* The JavaScript codemode's scripts run with (codemode.c), on either engine (jsengine.h), so it is
- * ES5: Micro QuickJS has no let, arrows, templates or promises. As C strings in chunks of at most
+ * ES5, so it leans on nothing an engine might lack. As C strings in chunks of at most
  * 3500 bytes (C11 promises 4095 per literal), joined when a script starts. Ported from Pi's prelude
  * (packages/codemode/src/runtime/prelude-source.ts) and source format (source.ts), with pic's
  * synchronous calls: a tool call returns its value, parallel([...]) runs calls at once. The input

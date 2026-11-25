@@ -1,8 +1,7 @@
-/* The JavaScript engine codemode runs scripts with: one per build. Hosted builds compile
- * jsengine_quickjs.c (Bellard's QuickJS, run in codemode's worker process); the no-OS build
- * compiles jsengine_micro.c (Micro QuickJS, in pic's own process, ES5 and no promises). The
- * script reaches its host through one global function, __host(KIND, ...), whose arguments and
- * answer are strings, so the codemode prelude and the host are the same on both. */
+/* The JavaScript engine codemode runs scripts with, behind a seam so codemode does not depend on
+ * it: jsengine_quickjs.c (Bellard's QuickJS), run in codemode's worker process on hosted builds and
+ * in pic's own process on the no-OS build. The script reaches its host through one global
+ * function, __host(KIND, ...), whose arguments and answer are strings. */
 #ifndef PIC_JSENGINE_H
 #define PIC_JSENGINE_H
 

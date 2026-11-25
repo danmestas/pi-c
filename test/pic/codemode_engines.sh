@@ -1,11 +1,9 @@
 #!/bin/sh
-# The same codemode scripts on both engines (src/jsengine.h): QuickJS, out of process ($PIC), and
-# Micro QuickJS, in process ($PIC_MICRO, the no-OS build's engine). Scripts in the subset both
-# run (ES5, for...of, **, calls that return values, parallel()) give the same result on each; what
-# Micro QuickJS lacks fails there with a SyntaxError and runs on QuickJS.
+# The same codemode scripts on QuickJS in its worker process ($PIC, hosted builds) and in pic's own
+# process ($PIC_INPROC, the no-OS build's shape, PIC_CODEMODE_INPROC): each gives the same result.
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
-PIC_MICRO=${PIC_MICRO:?set PIC_MICRO to the micro build of pic}
+PIC_INPROC=${PIC_INPROC:?set PIC_INPROC to the in-process build of pic}
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-engines.XXXXXX")
 export HOME="$T/home" PIC_CODEMODE=on
 mkdir -p "$HOME"
@@ -25,11 +23,11 @@ run() {
 }
 same() { # same NAME JSON: both engines give one result
     a=$(run "$PIC" "$2")
-    b=$(run "$PIC_MICRO" "$2")
+    b=$(run "$PIC_INPROC" "$2")
     [ "$a" = "$b" ] || fail "$1: the engines differ:
-QuickJS:
+in its worker:
 $a
-Micro QuickJS:
+in process:
 $b"
     printf 'PASS: %s\n' "$1"
 }
@@ -45,8 +43,5 @@ same 'discovery' '{"script":"return [typeof searchTools(\"read file\")[0].name, 
 same 'exit' '{"script":"text(\"a\"); exit(); text(\"b\")"}'
 same 'the deadline' '{"script":"// @options: {\"timeout_ms\": 300}\nwhile (true) {}"}'
 same 'a script cannot start a script' '{"script":"return \"codemode\" in tools"}'
-# Past the subset: Micro QuickJS refuses the syntax; QuickJS runs it.
-es6='{"script":"const xs = [1, 2, 3];\nreturn xs.map((x) => `${x * 2}`)"}'
-run "$PIC" "$es6" | grep -q '^0 ' || fail "ES2015 on QuickJS: $(run "$PIC" "$es6")"
-run "$PIC_MICRO" "$es6" | grep -q 'SyntaxError' || fail "ES2015 on Micro QuickJS: $(run "$PIC_MICRO" "$es6")"
-printf 'PASS: past the subset, Micro QuickJS refuses the syntax and QuickJS runs it\n'
+same 'ES2015, async and await' '{"script":"const xs = [1, 2, 3];\nconst [a] = await Promise.all([tools.read({path: \"notes.txt\"})]);\nreturn xs.map((x) => `${x * 2}`).concat([a.length])"}'
+same 'out of memory' '{"script":"const a = []; for (;;) a.push(\"x\".repeat(1e6))"}'

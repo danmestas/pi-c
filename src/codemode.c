@@ -3,7 +3,7 @@
  * The script runs on the build's JavaScript engine (jsengine.h). Hosted builds run Bellard's
  * QuickJS in a worker, pic itself exec'd as `pic __codemode-worker` with no environment, no
  * database handle and nothing open but descriptor 3, a socket to the call; the no-OS build
- * (PIC_CODEMODE_MICRO) runs Micro QuickJS in pic's own process. Either way: 256 MB of heap, a 1 MB
+ * (PIC_CODEMODE_INPROC) runs it in pic's own process. Either way: 256 MB of heap, a 1 MB
  * stack, the script's deadline and Ctrl-C through the engine's interrupt, no timers, network or
  * files. Every call the script makes goes to the call's pic_tool_hooks.call, so the loop
  * journals, gates and runs it as a call nested in this one (loop.c), in program order. Only the
@@ -83,7 +83,7 @@ static void cm_put(cm_buf *b, const void *src, size_t n) {
 
 static void cm_puts(cm_buf *b, const char *s) { cm_put(b, s, strlen(s)); }
 
-#ifndef PIC_CODEMODE_MICRO /* the worker's frames */
+#ifndef PIC_CODEMODE_INPROC /* the worker's frames */
 static void cm_put_u64(cm_buf *b, uint64_t v) { cm_put(b, &v, sizeof v); }
 
 static void cm_put_bytes(cm_buf *b, const void *src, size_t n) {
@@ -488,11 +488,6 @@ void pic_codemode_prepare(void) {
         }
     }
     cm_puts(&desc, cm_intro);
-    if (!pic_js_async()) {
-        cm_puts(&desc, "\n- Scripts run on Micro QuickJS: ES5 with for...of and **. No let or const, arrow functions, template "
-                       "literals, destructuring, spread, classes, Map, Set, async, await or promises: write `var` and "
-                       "`function`.");
-    }
     if (k) {
         const char *ns = NULL;
         cm_puts(&desc, "\n\nNested tools:");
@@ -896,7 +891,7 @@ static int cm_on(void) {
 
 static int cm_by_default(void) { return cm_on(); }
 
-#ifndef PIC_CODEMODE_MICRO
+#ifndef PIC_CODEMODE_INPROC
 /* ---- hosted: the script in a worker process ------------------------------------------------------- */
 
 /* The worker, started: its pid and pic's end of its socket. */

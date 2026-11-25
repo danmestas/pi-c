@@ -95,16 +95,16 @@ applied: its description lists the tools then in play (Pi's declarations, render
 schema, within Pi's 3000-token inline budget), and the same list is the script's `ALL_TOOLS`.
 
 The engine is a seam, `src/jsengine.h` (make, evaluate, pump promise jobs, an interrupt, one
-`__host(KIND, ...)` function of strings), with one backend per build: `jsengine_quickjs.c` on hosted
-builds, `jsengine_micro.c` (Micro QuickJS) on the no-OS build. The prelude, `src/codemode_js.inc`,
-is ES5 so it runs on both, and gives scripts calls that return values (the host blocks while pic
-runs them) and `parallel()`. On a hosted build a call forks and execs `pic __codemode-worker` with
+`__host(KIND, ...)` function of strings); `jsengine_quickjs.c` is its backend. The prelude,
+`src/codemode_js.inc`, is ES5 and engine-neutral, and gives scripts calls that return values (the
+host blocks while pic runs them) and `parallel()`. On a hosted build a call forks and execs `pic __codemode-worker` with
 an empty environment and every descriptor closed but 3, a socket; the worker holds the engine (256
 MB heap, 1 MB stack, the deadline and SIGINT through the interrupt) and sends each call or
 `parallel()` round as a C frame, which the call hands to `hooks->call` with the script's deadline
 and answers. A worker dies with its call (SIGIO on the socket's EOF). Codemode is `sequential`, so
-a pic runs one worker at a time. The no-OS build runs the engine in pic itself and calls
-`hooks->call` from `__host`. The call truncates the output to `max_output_tokens`, the whole kept as
+a pic runs one worker at a time. The no-OS build (`PIC_CODEMODE_INPROC`, `make pic-inproc` builds
+its shape on a host) runs the engine in pic itself, with the same limits, and calls `hooks->call`
+from `__host`. The call truncates the output to `max_output_tokens`, the whole kept as
 `pic:output/N`.
 
 Replay safety is recorded with each call when the reply is (`pic_effect.replay_safe`, from the

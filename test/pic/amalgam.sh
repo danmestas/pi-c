@@ -15,8 +15,6 @@ cd "$(dirname "$0")/../.."
 rc=0
 
 for f in src/*.c src/tui/*.c; do
-	# The micro build's engine goes in its own unit, in place of jsengine_quickjs.c (Makefile).
-	[ "$f" != src/jsengine_micro.c ] || continue
 	case " $* " in *" $f "*) ;; *) echo "amalgam: $f is not in PIC_SRC, so it is not in pic.c"; rc=1 ;; esac
 done
 

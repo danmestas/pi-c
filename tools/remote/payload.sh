@@ -192,8 +192,8 @@ case "$mode" in
         step test_prompts "$STEP_SECONDS" run/test_prompts
         step test_skills "$STEP_SECONDS" run/test_skills
         step test_hooks "$STEP_SECONDS" run/test_hooks
-        # Not test/pic/codemode.sh: QuickJS (and Micro QuickJS) stop under Fil-C at their tagged
-        # pointers (docs/dev/vendoring.md), so codemode's scripts cannot run here until one is patched.
+        # Not test/pic/codemode.sh: QuickJS stops under Fil-C at its tagged
+        # pointers (docs/dev/vendoring.md), so codemode's scripts cannot run here until it is patched.
         step crash "$STEP_SECONDS" PIC="$PWD/run/pic" sh test/pic/crash.sh
         step tools "$STEP_SECONDS" PIC="$PWD/run/pic" sh test/pic/tools.sh
         step migrate "$STEP_SECONDS" PIC="$PWD/run/pic" sh test/pic/migrate.sh
