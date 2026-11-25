@@ -229,6 +229,10 @@ static int peer_not_off(char *v) {
     return !off;
 }
 
+int pic_peer_wake(const char *db, const char *ws, const char *conv) {
+    return peer_not_off(pic_setting("grapevine.wake")) ? pic_peer_start(db, ws, conv) : -1;
+}
+
 static long peer_count(char *v) {
     long n = v ? strtol(v, NULL, 10) : 0;
     free(v);

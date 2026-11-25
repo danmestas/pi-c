@@ -109,8 +109,9 @@ EOF
 printf 'PASS: the picker ranks exact and prefix matches first, marks keys and prices, and says what it saved\n'
 
 # ---- the panel during a reply ---------------------------------------------------
-# A reply of 40 lines sent slowly, long enough to outlast the keys under load; /model typed while it
-# streams opens the panel at once (nothing is queued). A paste and keys go to the panel's filter
+# A reply of 40 lines held after its eighth (fake_server's gate) until the script has done with the
+# panel, so it is still streaming however slowly the machine runs; /model typed while it streams
+# opens the panel at once (nothing is queued). A paste and keys go to the panel's filter
 # only; no match says so; Ctrl+C closes it without stopping the reply. Enter on another model says
 # the running reply stays on its own and the next message goes to the new one; the reply ends whole,
 # and the next request asks for the new model.
@@ -120,6 +121,7 @@ printf 'PASS: the picker ranks exact and prefix matches first, marks keys and pr
     n=1
     while [ "$n" -le 40 ]; do
         printf 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"row %02d of the reply\\n"}}\n\n' "$n"
+        [ "$n" = 8 ] && wc -c < "$T/long.sse" | tr -d ' ' > "$T/long.gate"
         n=$((n + 1))
     done
     printf 'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
@@ -149,7 +151,7 @@ mdrive() {
 reqs() { ls "$T/log-$1" | grep -c '\.req$' || true; }
 big=$(awk 'BEGIN { while (n++ < 2000) printf "q" }')
 for mode in regular fullscreen; do
-    mserve "reply-$mode" "slow:$T/long.sse:150" "sse:$S/text.sse"
+    mserve "reply-$mode" "gate:$T/long.sse:$(cat "$T/long.gate"):$T/release-$mode" "sse:$S/text.sse"
     mdrive "reply-$mode" "$mode" <<EOF
 expect pic fake/m
 send \e[O
@@ -172,8 +174,9 @@ expect →   fake/other
 expect The reply running now stays on fake/m. enter: the next message goes to fake/other
 send \r
 expect the next message goes to fake/other.
+touch $T/release-$mode
 expect ↓99
-expect reply ready
+seen reply ready
 send Xtyped-later
 expect Xtyped-later
 send \x15
@@ -200,7 +203,10 @@ perl "$HERE/frames.pl" 120 30 < "$T/reply-fullscreen.tx" > "$T/reply.frames" || 
 grep -aq 'Select a model' "$T/reply-fullscreen.tx" || fail "frames: no box in fullscreen"
 printf 'PASS: the panel'"'"'s frames: %s\n' "$(cat "$T/reply.frames")"
 
-# Resizing with the panel open, down to one line and back, leaves what a fresh frame draws.
+# Resizing with the panel open, down to one line and back, leaves what a fresh frame draws. Each
+# size waits for its own full repaint (a resize clears the screen once) before the next, so the last
+# three repaints are the one after the resizes, the 81-column one and the fresh one, however late
+# each comes.
 mserve resize "sse:$S/text.sse"
 mdrive resize fullscreen 80 24 <<'EOF'
 expect pic fake/m
@@ -208,17 +214,18 @@ send /model\r
 expect Select a model
 send \e[B
 size 120 36
-wait 300
+expectraw \e[2J
 size 60 12
-wait 300
+expectraw \e[2J
 size 30 6
-wait 300
+expectraw \e[2J
 size 80 24
-wait 500
+expectraw \e[2J
 size 81 24
-wait 300
+expectraw \e[2J
 size 80 24
-wait 500
+expectraw \e[2J
+expect Select a model
 send \e
 wait 150
 send \x04\x04
