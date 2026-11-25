@@ -1937,10 +1937,12 @@ static int record_reply(pic_store *s, sqlite3_int64 submission, sqlite3_int64 ge
         calls = sqlite3_column_int64(q, 1);
         sqlite3_finalize(q);
     }
-    /* With Stop hooks or a verify command, a finished reply stays an
+    /* With Stop hooks, a verify command or a goal being worked, a finished reply stays an
      * assistant turn until they have had their say (stop_gate). */
-    kind = refusal || calls > 0 || strcmp(stop, "pause") == 0 || pic_hooks_has(s->hooks, "Stop") || s->verify ? "assistant"
-                                                                                                             : "answer";
+    kind = refusal || calls > 0 || strcmp(stop, "pause") == 0 || pic_hooks_has(s->hooks, "Stop") || s->verify ||
+                   (s->stop_policy && pic_wake_goal_active(s, submission))
+               ? "assistant"
+               : "answer";
     if (run_stmt(s, "INSERT INTO pic_entry(submission_id,kind,body,native,provider,api,model) VALUES(?,?,?,?,?,?,?)",
                  "itttttt", submission, kind, r->neutral, r->native, r->provider, r->api, r->model) != 0) {
         return -1;
@@ -3397,7 +3399,7 @@ static int verdict(pic_store *s, sqlite3_int64 submission, sqlite3_int64 seq, co
 static int stop_gate(pic_store *s, sqlite3_int64 submission, const char *workspace, int exec_seconds) {
     sqlite3_int64 seq = 0, before = 0, rows = 0, entry = 0, next = 0;
     char *reason = NULL;
-    int rc = 0, guard = 0;
+    int rc = 0, guard = 0, goal_fired = 0;
     if (query_int(s,
                   "SELECT e.seq FROM pic_entry e JOIN pic_generation g ON g.entry_seq = e.seq AND g.state = 'done'"
                   " WHERE e.submission_id = ?1 AND e.kind = 'assistant'"
@@ -3457,7 +3459,17 @@ static int stop_gate(pic_store *s, sqlite3_int64 submission, const char *workspa
         free(reason);
         return 0; /* pic_run cancels the request */
     }
-    if (pic_begin(s) != 0) {
+    /* The reply stands: a goal of the conversation is checked and judged (policy.h), and acted on
+     * in the transaction that makes it the answer. */
+    if ((!reason || guard) && pic_wake_goal_judge(s, submission, workspace, exec_seconds) != 0) {
+        free(reason);
+        return -1;
+    }
+    if (pic_interrupted) {
+        free(reason);
+        return 0;
+    }
+    if (pic_begin_outer(s) != 0) { /* the goal's next round goes to the inbox inside it */
         free(reason);
         return -1;
     }
@@ -3476,7 +3488,7 @@ static int stop_gate(pic_store *s, sqlite3_int64 submission, const char *workspa
                                 "i", seq) != 0) ||
              run_stmt(s, "UPDATE pic_entry SET kind = 'answer' WHERE seq = ?", "i", seq) != 0 ||
              run_stmt(s, "UPDATE pic_submission SET status = 'answered' WHERE id = ?", "i", submission) != 0 ||
-             admit_next(s, submission, &next) < 0;
+             admit_next(s, submission, &next) < 0 || pic_wake_goal_apply(s, submission, &goal_fired) != 0;
     }
     free(reason);
     if (rc != 0 || pic_commit(s) != 0) {
@@ -3487,6 +3499,13 @@ static int stop_gate(pic_store *s, sqlite3_int64 submission, const char *workspa
     if (next) {
         s->running = next;
         pic_queue_event(s);
+    } else if (goal_fired) { /* the goal's next round: this process holds the lease, so it runs it */
+        char sid[64];
+        session_id_of(s, submission, sid);
+        pic_inbox_ring(s, sid);
+        if (sid[0] && pic_inbox_wake(s, sid, 0) < 0) {
+            return -1;
+        }
     }
     return 0;
 }

@@ -69,6 +69,9 @@ void tui_render_size(tui_render *r, int cols, int rows);
 /* bar: TUI_BAR_* (Pi's fullscreenScrollbar); exit_transcript: finish prints
  * the transcript (else only leaves the screen: Pi's "resume-hint"). */
 void tui_render_options(tui_render *r, int bar, int exit_transcript);
+/* hide: the terminal gets no OSC 8 sequences (TUI_LINKS_TEXT); the lines keep
+ * them, so tui_render_link_at still finds the link under a click. */
+void tui_render_hide_links(tui_render *r, int hide);
 
 /* tui_render_draw with lines[0..split) the live end of the transcript and
  * lines[split..n) the dock (crow counts from lines[0] as there). Regular

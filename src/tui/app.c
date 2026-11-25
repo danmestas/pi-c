@@ -254,8 +254,10 @@ typedef struct {
     int at_valid;
     char *last_reply; /* for /copy and ctrl+x */
     int quit;
-    int links;        /* the terminal draws OSC 8 hyperlinks */
+    int links;        /* TUI_LINKS_*: how the terminal shows links */
     int press_x, press_y; /* where the left button went down (fullscreen) */
+    int link_x, link_y;   /* the last link click: where, and when (ms) */
+    long link_at;
     char title[320];  /* the terminal title last written */
     long esc_at;      /* an Escape on an empty editor was pressed at this time (ms): a second one opens /tree */
     /* a "!" or "!!" command the user ran: its output is drawn live, then committed */
@@ -295,6 +297,17 @@ typedef struct {
         pic_cred_rule *rules;                     /* keyFor:PATTERN, read with the rows */
         int nrules;
     } au;
+    /* /mcp: the MCP servers in the same frame, rows from get_mcp_servers; while busy, a `pic mcp list`
+     * child connects each one and the rows are read again as it goes. confirm: the row d asked to
+     * remove. */
+    struct {
+        int on, busy;
+        tui_panel p;
+        tui_settings l;
+        long at;
+        char head[300], confirm[200];
+        app_child c;
+    } mc;
     /* an overlay: /scoped-models, /thinking, /tree, /trust, /share, the theme picker */
     int ov;
     char ov_title[160], ov_hint[200], ov_filter[128];
@@ -353,10 +366,19 @@ typedef struct {
      * what is due in the journal: this interface is one of the processes that keep time) */
     struct app_wake {
         char name[16], kind[12], state[12], why[160], prompt[96];
-        long long every, due, fires;
+        long long every, due, fires, rounds, max_rounds;
         double cost;
-        int late, waiting;
+        int late, waiting, asking;
     } wk[8];
+    /* A newer pic installed over this one (up_tick): its file as it was at start, and the stamp last seen. */
+    int rc_x;             /* the footer's "/rc" starts at this column; -1: not drawn (a click there opens /rc) */
+    char up_exe[PATH_MAX], up_stamp[128], up_seen[128];
+    long up_next, up_since;
+    long up_kick;         /* when pic update --auto is next started (monotonic ms) */
+    int up_ready;         /* the notice is up, for good */
+    int up_want;          /* /restart: 1 waits for the reply to end; the loop then quits and restarts */
+    int restart;          /* the loop ended to start the new pic on this conversation */
+    char wk_asked[8][16]; /* the wakes whose OK was asked for here already (OV_APPROVE) */
     int wk_n, wk_seen;    /* wk_seen: the list has been read once, so a change is news */
     long wk_at;           /* when it was read (monotonic ms) */
     long long wk_skew;    /* the wakes' clock less this monotonic one */
@@ -401,7 +423,7 @@ typedef struct {
 #define QUIT_WINDOW_MS 800
 
 enum { OV_NONE, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK, OV_LOGIN, OV_LOGIN_PROVIDER,
-       OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM, OV_REMOTE, OV_WAKES };
+       OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM, OV_REMOTE, OV_WAKES, OV_APPROVE };
 /* /login's steps after the overlays: a key, the store's passphrase (new, and again), a sign-in. */
 enum { LG_NONE, LG_KEY, LG_PASS, LG_PASS_NEW, LG_PASS_AGAIN, LG_WAIT, LG_OFFER };
 
@@ -411,7 +433,10 @@ static int wake_pipe[2] = {-1, -1};
 
 static long now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000); }
 static void key_footer(app *a);
+static void up_restart_ask(app *a);
 static void wk_mark(const app *a, char *out, size_t cap);
+static const char *wk_word(const char *kind);
+static const char *wk_Word(const char *kind);
 
 static void on_winch(int sig) {
     (void)sig;
@@ -1122,10 +1147,10 @@ static void ep_lines(app *a, tui_lines *tail);
 /* The model picker's box is at most this wide: its columns need more room than the settings. */
 #define MP_BOX_COLS 100
 
-/* The panel on screen: the settings panel over /auth, or NULL when neither is open. */
+/* The panel on screen: the settings panel over /auth over /mcp, or NULL when none is open. */
 static tui_panel *stg_panel(app *a, tui_settings **l) {
-    *l = a->sp.on ? &a->sp.l : &a->au.l;
-    return a->sp.on ? &a->sp.p : a->au.on ? &a->au.p : NULL;
+    *l = a->sp.on ? &a->sp.l : a->au.on ? &a->au.l : &a->mc.l;
+    return a->sp.on ? &a->sp.p : a->au.on ? &a->au.p : a->mc.on ? &a->mc.p : NULL;
 }
 
 /* The layer over everything, the settings panel or /auth (stg_panel) or else the model picker, as a box
@@ -1308,12 +1333,14 @@ static void draw(app *a) {
      * (Claude Code's "/rc active"; left out when narrow); then tokens, context, model */
     {
         char watching[96];
-        const char *mark = !a->rc_on ? NULL : strcmp(a->rc_state, "connected") == 0 ? "remote on" : "remote connecting";
-        if (mark && a->rc_watch && strcmp(a->rc_state, "connected") == 0) { /* a phone has this conversation open */
+        const char *mark = NULL;
+        int rc_up = a->rc_on && strcmp(a->rc_state, "connected") == 0;
+        int rc_show = (a->rc_on || a->rc_devices > 0) && a->cols >= 40; /* Claude Code's "/rc": green connected, dim otherwise */
+        if (rc_up && a->rc_watch) { /* a phone has this conversation open */
             if (a->rc_watch == 1) {
-                (void)snprintf(watching, sizeof watching, "remote on \xc2\xb7 %.40s watching", a->rc_watch_name);
+                (void)snprintf(watching, sizeof watching, "%.40s watching", a->rc_watch_name);
             } else {
-                (void)snprintf(watching, sizeof watching, "remote on \xc2\xb7 %d phones watching", a->rc_watch);
+                (void)snprintf(watching, sizeof watching, "%d phones watching", a->rc_watch);
             }
             mark = watching;
         }
@@ -1324,14 +1351,40 @@ static void draw(app *a) {
             mark = both;
         }
         int room = mark && a->cols >= 60 ? (int)strlen(mark) + 3 : 0;
+        int rcw = rc_show ? 4 : 0;
         tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conv_title[0] ? a->conv_title : a->conversation[0] ? a->conversation : "new conversation",
-                         a->cols - room > 0 ? (size_t)(a->cols - room) : 1, line, sizeof line);
+                         a->cols - room - rcw > 0 ? (size_t)(a->cols - room - rcw) : 1, line, sizeof line);
         if (room) {
             size_t n = strlen(line);
             (void)snprintf(line + n, sizeof line - n, " \xc2\xb7 %s", mark);
         }
+        a->rc_x = -1;
+        if (rc_show) { /* "/rc" at the right edge of this row */
+            app_text t = {NULL, 0, 0};
+            size_t fit = tui_fit(line, strlen(line), (size_t)a->cols - 4), w = tui_width(line, fit);
+            (void)text_add(&t, DIM, strlen(DIM));
+            (void)text_add(&t, line, fit);
+            for (size_t i = w; i + 3 < (size_t)a->cols; i++) {
+                (void)text_add(&t, " ", 1);
+            }
+            (void)text_add(&t, RESET, strlen(RESET));
+            (void)text_add(&t, rc_up ? GREEN : DIM, strlen(rc_up ? GREEN : DIM));
+            (void)text_add(&t, "/rc", 3);
+            (void)text_add(&t, RESET, strlen(RESET));
+            a->rc_x = a->cols - 3;
+            if (a->up_ready) {
+                add_fit(&tail, GREEN, a->up_want ? "\xe2\x9c\x94 Update installed \xc2\xb7 restarting after this reply" : "\xe2\x9c\x94 Update installed \xc2\xb7 /restart to update", a->cols);
+            }
+            (void)tui_lines_add(&tail, t.buf, t.len);
+            free(t.buf);
+            goto footer_done;
+        }
+    }
+    if (a->up_ready) { /* Claude Code's "Update installed", above where this is */
+        add_fit(&tail, GREEN, a->up_want ? "\xe2\x9c\x94 Update installed \xc2\xb7 restarting after this reply" : "\xe2\x9c\x94 Update installed \xc2\xb7 /restart to update", a->cols);
     }
     add_fit(&tail, DIM, line, a->cols);
+footer_done:
     ensure_level(a);
     {
         tui_footer f = {a->in, a->out, a->cache_read, a->cache_write, a->context, a->window, a->model,
@@ -1344,11 +1397,11 @@ static void draw(app *a) {
     }
     /* The settings panel: a box over the transcript where there is room, everything above it as it
      * was; otherwise it takes the place of what is above the footer. */
-    if (!stg_float(a, (int)tail.n) && (a->sp.on || a->au.on || a->mp_open)) {
+    if (!stg_float(a, (int)tail.n) && (a->sp.on || a->au.on || a->mc.on || a->mp_open)) {
         tui_lines dock = tail;
         tail = (tui_lines){NULL, 0, 0};
         crow = -1;
-        if (a->sp.on || a->au.on) {
+        if (a->sp.on || a->au.on || a->mc.on) {
             stg_lines(a, &tail, &crow, &ccol);
         } else {
             picker_dock(a, &tail, &crow, &ccol);
@@ -1663,6 +1716,9 @@ static void bash_settle(app *a) {
 static int drop_unfinished(app *a);
 static void kp_show(app *a);
 static void au_open(app *a, const char *note);
+static void mc_command(app *a, const char *arg);
+static void mc_key(app *a, const tui_key *k);
+static void mc_tick(app *a);
 static void au_build(app *a);
 static void key_chosen(app *a, const char *id);
 
@@ -4881,7 +4937,8 @@ static void fs_apply(app *a) {
     tui_render_options(a->r, tui_scrollbar_mode(bar), !out || strcmp(out, "transcript") == 0);
     a->copy_on_select = !copy || strcmp(copy, "false") != 0;
     a->links = tui_hyperlinks_supported(links);
-    tui_links_set(a->links, a->o->workspace);
+    tui_links_set(a->links != TUI_LINKS_OFF, a->o->workspace);
+    tui_render_hide_links(a->r, a->links == TUI_LINKS_TEXT);
     free(links);
     tui_wheel_init(&a->wheel, tui_wheel_lines(wheel), accelerate);
     free(bar);
@@ -6251,7 +6308,17 @@ static void fw_event(app *a, const char *ev) {
         a->ext_running = 1;
         a->finishing = 0;
         if (req && strncmp(req, "inbox:wake:", 11) == 0) { /* a loop's run: Esc stops it and pauses the loop */
-            notice(a, DIM, "Loop L%ld is running here: type to steer it, Esc stops it and pauses the loop.", strtol(req + 11, NULL, 10));
+            long id = strtol(req + 11, NULL, 10);
+            const char *kind = "loop";
+            char name[24];
+            (void)snprintf(name, sizeof name, "L%ld", id);
+            for (int i = 0; i < a->wk_n; i++) {
+                if (strtol(a->wk[i].name + 1, NULL, 10) == id) {
+                    kind = a->wk[i].kind;
+                    (void)snprintf(name, sizeof name, "%s", a->wk[i].name);
+                }
+            }
+            notice(a, DIM, "%s %s is running here: type to steer it, Esc stops it and pauses the %s.", wk_Word(kind), name, wk_word(kind));
         } else {
             notice(a, DIM, "A request from elsewhere is running here: type to steer it, Esc stops it.");
         }
@@ -6443,6 +6510,9 @@ static void wk_load(app *a, const char *data, int tell) {
         WK_TEXT("state", state)
         WK_TEXT("why", why)
         WK_TEXT("prompt", prompt)
+        if (!w->prompt[0]) { /* a monitor: its command */
+            WK_TEXT("command", prompt)
+        }
 #undef WK_TEXT
         (void)snprintf(path, sizeof path, "$.wakes[%d].everyMs", i);
         w->every = jnum(a, data, path);
@@ -6450,10 +6520,16 @@ static void wk_load(app *a, const char *data, int tell) {
         w->due = jnum(a, data, path);
         (void)snprintf(path, sizeof path, "$.wakes[%d].fires", i);
         w->fires = jnum(a, data, path);
+        (void)snprintf(path, sizeof path, "$.wakes[%d].rounds", i);
+        w->rounds = jnum(a, data, path);
+        (void)snprintf(path, sizeof path, "$.wakes[%d].maxRounds", i);
+        w->max_rounds = jnum(a, data, path);
         (void)snprintf(path, sizeof path, "$.wakes[%d].late", i);
         w->late = jnum(a, data, path) != 0;
         (void)snprintf(path, sizeof path, "$.wakes[%d].waiting", i);
         w->waiting = jnum(a, data, path) != 0;
+        (void)snprintf(path, sizeof path, "$.wakes[%d].asking", i);
+        w->asking = jnum(a, data, path) != 0;
         (void)snprintf(path, sizeof path, "$.wakes[%d].cost", i);
         if ((v = jget(a, data, path))) {
             w->cost = strtod(v, NULL);
@@ -6472,6 +6548,32 @@ static void wk_load(app *a, const char *data, int tell) {
         if (strcmp(was, "active") == 0 && strcmp(w->state, "paused") == 0 && strstr(w->why, "during its run")) {
             notice(a, YELLOW, "\xe2\x96\xa0 Stopped. %s %s is paused.  /loop resume %s \xc2\xb7 /loop stop %s", wk_Word(w->kind), w->name,
                    w->name, w->name);
+        } else if (w->asking) {
+            /* the model asked for it: the person says yes or no, once, in a one-line prompt */
+            int seen = 0;
+            for (int k = 0; k < 8; k++) {
+                seen |= strcmp(a->wk_asked[k], w->name) == 0;
+            }
+            if (!seen && !a->ov && !a->sp.on && !a->au.on && !a->mp_open) {
+                char title[300], every[16];
+                for (int k = 0; k < 8; k++) {
+                    if (!a->wk_asked[k][0] || k == 7) {
+                        (void)snprintf(a->wk_asked[k], sizeof a->wk_asked[k], "%s", w->name);
+                        break;
+                    }
+                }
+                wk_every(w->every, every, sizeof every);
+                if (strcmp(w->kind, "goal") == 0) {
+                    (void)snprintf(title, sizeof title, "The model wants to start goal %s: '%.120s'.", w->name, w->prompt);
+                } else {
+                    (void)snprintf(title, sizeof title, "The model wants to start loop %s: every %s '%.120s'.", w->name, every, w->prompt);
+                }
+                ov_open(a, OV_APPROVE, title, "y start \xc2\xb7 n no \xc2\xb7 esc later (/loop approve or decline it)");
+                ov_add(a, "Yes, start it", "yes", 0);
+                ov_add(a, "No", "no", 0);
+                ov_refilter(a);
+                a->ov_data = strdup(w->name);
+            }
         } else if (strcmp(w->state, "needs") == 0 && strcmp(was, "needs") != 0) {
             notice(a, YELLOW, "\xe2\x96\xa0 %s %s needs you: %s.  /loop resume %s \xc2\xb7 /loop stop %s", wk_Word(w->kind), w->name,
                    w->why, w->name, w->name);
@@ -6521,7 +6623,9 @@ static void wk_mark(const app *a, char *out, size_t cap) {
         cost += a->wk[i].cost;
         if (strcmp(a->wk[i].state, "active") == 0) {
             active++;
-            if (!next || a->wk[i].due < next->due) {
+            /* the loop due soonest; a monitor, which has no time, only when there is no loop */
+            if (!next || (strcmp(next->kind, "loop") != 0 && strcmp(a->wk[i].kind, "loop") == 0) ||
+                (strcmp(next->kind, "loop") == 0 && strcmp(a->wk[i].kind, "loop") == 0 && a->wk[i].due < next->due)) {
                 next = &a->wk[i];
             }
         }
@@ -6530,11 +6634,15 @@ static void wk_mark(const app *a, char *out, size_t cap) {
         return;
     }
     if (!next && a->wk_n == 1) {
-        (void)snprintf(out, cap, "%s %s %s", wk_word(a->wk[0].kind), a->wk[0].name, a->wk[0].state);
+        (void)snprintf(out, cap, "%s %s %s", wk_word(a->wk[0].kind), a->wk[0].name, a->wk[0].asking ? "waits for your OK" : a->wk[0].state);
     } else if (!next) {
         (void)snprintf(out, cap, "%d loops paused", a->wk_n);
     } else {
-        if (next->late) {
+        if (strcmp(next->kind, "monitor") == 0) {
+            (void)snprintf(when, sizeof when, next->waiting ? "running" : "watching");
+        } else if (strcmp(next->kind, "goal") == 0) {
+            (void)snprintf(when, sizeof when, "round %lld of %lld", next->rounds, next->max_rounds);
+        } else if (next->late) {
             (void)snprintf(when, sizeof when, "not firing: open pic or turn on remote control");
         } else if (next->waiting || next->due <= wk_now(a)) {
             (void)snprintf(when, sizeof when, "running");
@@ -6546,7 +6654,7 @@ static void wk_mark(const app *a, char *out, size_t cap) {
         if (active == 1) {
             (void)snprintf(out, cap, "%s %s %s", wk_word(next->kind), next->name, when);
         } else {
-            (void)snprintf(out, cap, "%d loops \xc2\xb7 %s %s", active, next->name, when);
+            (void)snprintf(out, cap, "%d running on their own \xc2\xb7 %s %s", active, next->name, when);
         }
     }
     if (cost >= 0.005) {
@@ -6566,13 +6674,22 @@ static void wk_open(app *a) {
     if (cost >= 0.005) {
         (void)snprintf(title, sizeof title, "Running on their own   $%.2f spent", cost);
     }
-    ov_open(a, OV_WAKES, title, "p pause \xc2\xb7 r resume \xc2\xb7 s stop \xc2\xb7 a pause all \xc2\xb7 esc close");
+    ov_open(a, OV_WAKES, title, "p pause \xc2\xb7 r resume \xc2\xb7 s stop \xc2\xb7 a pause all \xc2\xb7 y/n answer the model \xc2\xb7 esc close");
     for (int i = 0; i < a->wk_n; i++) {
         const struct app_wake *w = &a->wk[i];
         char row[320], every[16], when[64];
         wk_every(w->every, every, sizeof every);
+        if (strcmp(w->kind, "monitor") == 0) {
+            (void)snprintf(every, sizeof every, "line");
+        } else if (strcmp(w->kind, "goal") == 0) {
+            (void)snprintf(every, sizeof every, "round");
+        }
         if (strcmp(w->state, "active") != 0) {
             (void)snprintf(when, sizeof when, "%s%s%s", w->state, w->why[0] ? ": " : "", w->why);
+        } else if (strcmp(w->kind, "monitor") == 0) {
+            (void)snprintf(when, sizeof when, w->waiting ? "running" : "watching");
+        } else if (strcmp(w->kind, "goal") == 0) {
+            (void)snprintf(when, sizeof when, "round %lld of %lld", w->rounds, w->max_rounds);
         } else if (w->late) {
             (void)snprintf(when, sizeof when, "not firing");
         } else if (w->waiting || w->due <= wk_now(a)) {
@@ -6589,9 +6706,24 @@ static void wk_open(app *a) {
     ov_refilter(a);
 }
 
+/* The person's answer to a loop or goal the model asked for. */
+static void wk_decide(app *a, const char *name, int yes) {
+    char err[PIC_ERR_CAP] = "", *m = cl_member("id", name), *data = cl_ask(yes ? "approve_wake" : "decline_wake", m ? m : "", err, sizeof err);
+    free(m);
+    if (!data) {
+        notice(a, RED, "%s: %s", name, err);
+        return;
+    }
+    wk_load(a, data, 0);
+    free(data);
+    a->wk_at = 0; /* approved: its first run, at the next tick */
+    notice(a, DIM, yes ? "%s approved: it starts now." : "%s declined: it will not run.", name);
+}
+
 /* p, r, s on the list's chosen row; a for all of them. */
 static void wk_key(app *a, char c) {
-    const char *type = c == 'p' ? "pause_wake" : c == 'r' ? "resume_wake" : c == 's' ? "stop_wake" : c == 'a' ? "pause_wakes" : NULL;
+    const char *type = c == 'p' ? "pause_wake" : c == 'r' ? "resume_wake" : c == 's' ? "stop_wake" : c == 'a' ? "pause_wakes"
+                       : c == 'y' ? "approve_wake" : c == 'n' ? "decline_wake" : NULL;
     char err[PIC_ERR_CAP] = "", *data, *m;
     int sel = a->ov_sel;
     if (!type || (c != 'a' && !a->ov_m)) {
@@ -6627,6 +6759,13 @@ static void wk_command(app *a, const char *arg) {
         } else {
             wk_open(a);
         }
+        return;
+    }
+    if (sp && !strchr(sp + 1, ' ') && sp[1] &&
+        ((first == 7 && (strncmp(arg, "approve", 7) == 0 || strncmp(arg, "decline", 7) == 0)))) {
+        char name[32];
+        (void)snprintf(name, sizeof name, "%s", sp + 1);
+        wk_decide(a, name, arg[0] == 'a');
         return;
     }
     if (sp && !strchr(sp + 1, ' ') && sp[1] &&
@@ -6678,6 +6817,135 @@ static void wk_command(app *a, const char *arg) {
         notice(a, DIM, "  fires while pic is open here or pic remote runs \xc2\xb7 Esc during its run pauses it \xc2\xb7 /loop lists it");
         wk_load(a, data, 0);
         a->wk_at = 0; /* the first run: at the next tick */
+        free(sid);
+        free(name);
+        free(data);
+    }
+}
+
+/* /monitor [--done] [--restart] COMMAND: each new line of COMMAND's output wakes this conversation
+ * (--done: once, when it exits). */
+static void wk_monitor(app *a, const char *arg) {
+    int done = 0, restart = 0;
+    char err[PIC_ERR_CAP] = "", *data, *m1, *m2 = NULL, members[16384];
+    for (;;) {
+        if (strncmp(arg, "--done ", 7) == 0) {
+            done = 1;
+            arg += 7;
+        } else if (strncmp(arg, "--restart ", 10) == 0) {
+            restart = 1;
+            arg += 10;
+        } else {
+            break;
+        }
+        while (*arg == ' ') {
+            arg++;
+        }
+    }
+    if (!*arg) {
+        notice(a, RED, "/monitor needs a command: /monitor tail -f log/app.log | grep --line-buffered ERROR");
+        return;
+    }
+    m1 = cl_member("command", arg);
+    if (a->conversation[0]) {
+        m2 = cl_member("session", a->conversation);
+    }
+    (void)snprintf(members, sizeof members, "\"kind\":\"monitor\",%s%s%s%s%s", m1 ? m1 : "", m2 ? "," : "", m2 ? m2 : "",
+                   done ? ",\"done\":true" : "", restart ? ",\"restart\":true" : "");
+    free(m1);
+    free(m2);
+    if (!(data = cl_ask("create_wake", members, err, sizeof err))) {
+        notice(a, RED, "%s", err);
+        return;
+    }
+    {
+        char *sid = jget(a, data, "$.session"), *name = jget(a, data, "$.wake.name");
+        if (sid && !a->conversation[0]) {
+            (void)snprintf(a->conversation, sizeof a->conversation, "%s", sid);
+        }
+        notice(a, DIM, "\xe2\x97\x8f monitor %s \xc2\xb7 %s \xc2\xb7 ends in 7 days or when the command does", name ? name : "?",
+               done ? "wakes this conversation once, when the command exits" : "each new line wakes this conversation");
+        notice(a, DIM, "  runs while pic is open here or pic remote runs \xc2\xb7 Esc during its run pauses it \xc2\xb7 /loop lists it");
+        wk_load(a, data, 0);
+        a->wk_at = 0;
+        free(sid);
+        free(name);
+        free(data);
+    }
+}
+
+/* /goal CONDITION [--check CMD]: rounds until it is true (the check exits 0, or the model says so);
+ * /goal pause, resume, clear on the conversation's goal; /goal alone, the list. */
+static void wk_goal(app *a, const char *arg) {
+    const char *goal = NULL, *chk;
+    char err[PIC_ERR_CAP] = "", *data, cond[8192], check[4096] = "";
+    for (int i = 0; i < a->wk_n; i++) {
+        if (strcmp(a->wk[i].kind, "goal") == 0) {
+            goal = a->wk[i].name;
+        }
+    }
+    if (!*arg) {
+        wk_command(a, "");
+        return;
+    }
+    if (strcmp(arg, "pause") == 0 || strcmp(arg, "resume") == 0 || strcmp(arg, "clear") == 0 || strcmp(arg, "approve") == 0 ||
+        strcmp(arg, "decline") == 0) {
+        char line[64];
+        if (!goal) {
+            notice(a, RED, "this conversation has no goal: /goal CONDITION starts one");
+            return;
+        }
+        (void)snprintf(line, sizeof line, "%s %s", arg[0] == 'c' ? "stop" : arg, goal);
+        wk_command(a, line);
+        return;
+    }
+    (void)snprintf(cond, sizeof cond, "%s", arg);
+    if ((chk = strstr(arg, " --check ")) != NULL) {
+        size_t n = (size_t)(chk - arg);
+        const char *c = chk + 9;
+        size_t cl;
+        cond[n < sizeof cond ? n : sizeof cond - 1] = '\0';
+        while (*c == ' ') {
+            c++;
+        }
+        cl = strlen(c);
+        if (cl >= 2 && (c[0] == '"' || c[0] == '\'') && c[cl - 1] == c[0]) { /* a quoted command */
+            (void)snprintf(check, sizeof check, "%.*s", (int)(cl - 2), c + 1);
+        } else {
+            (void)snprintf(check, sizeof check, "%s", c);
+        }
+    }
+    {
+        char *m1 = cl_member("prompt", cond), *m2 = check[0] ? cl_member("check", check) : NULL, *m3 = NULL, members[16384];
+        if (a->conversation[0]) {
+            m3 = cl_member("session", a->conversation);
+        }
+        (void)snprintf(members, sizeof members, "\"kind\":\"goal\",%s%s%s%s%s", m1 ? m1 : "", m2 ? "," : "", m2 ? m2 : "", m3 ? "," : "",
+                       m3 ? m3 : "");
+        free(m1);
+        free(m2);
+        free(m3);
+        if (!(data = cl_ask("create_wake", members, err, sizeof err))) {
+            notice(a, RED, "%s", err);
+            return;
+        }
+    }
+    {
+        char *sid = jget(a, data, "$.session"), *name = jget(a, data, "$.wake.name");
+        long long rounds = jnum(a, data, "$.wake.maxRounds");
+        if (sid && !a->conversation[0]) {
+            (void)snprintf(a->conversation, sizeof a->conversation, "%s", sid);
+        }
+        if (check[0]) {
+            notice(a, DIM, "\xe2\x97\x8f goal %s \xc2\xb7 checked with %s after each round \xc2\xb7 stops at %lld rounds or 3 with no progress",
+                   name ? name : "?", check, rounds);
+        } else {
+            notice(a, DIM, "\xe2\x97\x8f goal %s \xc2\xb7 ends when the model says it is met (not checked) \xc2\xb7 stops at %lld rounds or 3 with no progress",
+                   name ? name : "?", rounds);
+        }
+        notice(a, DIM, "  round 1 now \xc2\xb7 Esc during a round pauses it \xc2\xb7 /goal pause, resume, clear");
+        wk_load(a, data, 0);
+        a->wk_at = 0;
         free(sid);
         free(name);
         free(data);
@@ -6761,6 +7029,13 @@ static void ov_enter(app *a) {
     }
     if (a->ov == OV_WAKES) {
         ov_free(a);
+        return;
+    }
+    if (a->ov == OV_APPROVE) {
+        char name[16];
+        (void)snprintf(name, sizeof name, "%s", a->ov_data ? a->ov_data : "");
+        ov_free(a);
+        wk_decide(a, name, row == 0); /* "Yes, start it" is the first row */
         return;
     }
     if (a->ov == OV_REWIND) {
@@ -7095,6 +7370,13 @@ static void overlay_key(app *a, const tui_key *k) {
             }
         } else if (a->ov == OV_WAKES) {
             wk_key(a, k->text[0]);
+        } else if (a->ov == OV_APPROVE) { /* y / n */
+            char name[16];
+            (void)snprintf(name, sizeof name, "%s", a->ov_data ? a->ov_data : "");
+            if (k->text[0] == 'y' || k->text[0] == 'Y' || k->text[0] == 'n' || k->text[0] == 'N') {
+                ov_free(a);
+                wk_decide(a, name, k->text[0] == 'y' || k->text[0] == 'Y');
+            }
         } else if (a->ov == OV_SHARE) { /* y / N */
             if (k->text[0] == 'y' || k->text[0] == 'Y') {
                 share_run(a);
@@ -7186,16 +7468,20 @@ static const struct {
     {"import", "FILE", "import a Pi session file as a conversation"},
     {"share", "", "share this conversation as a secret gist"},
     {"loop", "[EVERY] PROMPT", "send PROMPT now and every 5m, 1h, ... (10m when not given); alone: the list"},
-    {"stop", "", "pause every loop of this conversation, and list them"},
+    {"monitor", "[--done] COMMAND", "each new line of COMMAND's output wakes this conversation (--done: once, when it exits)"},
+    {"goal", "CONDITION [--check CMD]", "work in rounds until CONDITION is true (CMD exits 0, or the model says so); pause, resume, clear"},
+    {"stop", "", "pause every loop, monitor and goal of this conversation, and list them"},
     {"remote-control", "[pair|devices|qr|off|ssh]", "open this conversation on your phone: its link, copied, or pairing (also /rc)"},
     {"reload", "", "reload project instructions, skills, prompt templates, the model catalog, keybindings and themes"},
     {"trust", "[yes|no]", "save the workspace trust decision"},
     {"changelog", "", "show what changed"},
+    {"restart", "", "start the newer pic that was installed, on this conversation"},
     {"bug", "TEXT", "record a bug report (kept locally, sent nowhere)"},
     {"auth", "", "every key and sign-in: what is left, which the model uses; enter fixes the selected one"},
     {"login", "[PROVIDER]", "sign in or store an API key for PROVIDER; without one, choose the provider (/auth's a)"},
     {"logout", "[PROVIDER]", "remove PROVIDER's stored sign-in or API key; without one, /auth"},
     {"key", "", "the same as /auth"},
+    {"mcp", "[add ARGS]", "the MCP servers, their state and tools; add takes pic mcp add's arguments"},
     {"mouse", "[on|off]", "capture the mouse in fullscreen or leave it to the terminal, for this session (alt+m)"},
     {"hotkeys", "", "show keyboard shortcuts"},
     {"help", "[TOPIC]", "keys and commands, or a topic of the manual (pic help)"},
@@ -8479,6 +8765,417 @@ static void au_tick(app *a) {
     }
 }
 
+/* ---- /mcp: the MCP servers, in the settings panel's frame -------------------------------------
+ * One row a server, those that need attention first, then the connected ones, then the ones turned
+ * off, each with its tool count and MCP revision or its error, and the row's keys; and a row to add
+ * one. Every answer is an RPC command (get_mcp_servers and the rest), so another client can show the
+ * same. Opening it lists every server again in a `pic mcp list` child; the rows fill in as it goes. */
+
+static void mc_note(app *a, int err, const char *fmt, const char *x, const char *y) {
+    (void)snprintf(a->mc.p.note, sizeof a->mc.p.note, fmt, x, y);
+    a->mc.p.note_err = err;
+}
+
+/* The rows again from get_mcp_servers; the selected row stays. */
+static void mc_build(app *a) {
+    char *data = cl_ask("get_mcp_servers", "", NULL, 0);
+    sqlite3_stmt *q = NULL;
+    size_t cap = 0;
+    int servers = 0, tools = 0, bad = 0;
+    tui_settings_free(&a->mc.l);
+    if (data && cl_db && sqlite3_prepare_v2(cl_db,
+                                            "SELECT json_extract(value, '$.name'), json_extract(value, '$.source'),"
+                                            " json_extract(value, '$.transport'),"
+                                            " coalesce(json_extract(value, '$.url'), json_extract(value, '$.command'), ''),"
+                                            " json_extract(value, '$.enabled'), json_extract(value, '$.error'),"
+                                            " coalesce(json_extract(value, '$.era'), ''), json_array_length(value, '$.tools'),"
+                                            " json_extract(value, '$.description')"
+                                            " FROM json_each(?1, '$.servers')"
+                                            " ORDER BY CASE WHEN json_extract(value, '$.enabled') AND json_extract(value, '$.error')"
+                                            " IS NOT NULL THEN 0 WHEN json_extract(value, '$.enabled') THEN 1 ELSE 2 END,"
+                                            " json_extract(value, '$.name')",
+                                            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, data, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *name = (const char *)sqlite3_column_text(q, 0), *source = (const char *)sqlite3_column_text(q, 1),
+                       *where = (const char *)sqlite3_column_text(q, 3), *error = (const char *)sqlite3_column_text(q, 5),
+                       *era = (const char *)sqlite3_column_text(q, 6), *desc = (const char *)sqlite3_column_text(q, 8);
+            int on = sqlite3_column_int(q, 4), n = sqlite3_column_int(q, 7), project = source && strcmp(source, "user") != 0;
+            char buf[700];
+            tui_setting *row;
+            if (!name) {
+                continue;
+            }
+            if (a->mc.l.n == cap) {
+                size_t more = cap ? 2 * cap : 8;
+                tui_setting *grown = realloc(a->mc.l.s, more * sizeof *grown);
+                if (!grown) {
+                    break;
+                }
+                a->mc.l.s = grown;
+                cap = more;
+            }
+            row = &a->mc.l.s[a->mc.l.n++];
+            memset(row, 0, sizeof *row);
+            row->id = strdup(name);
+            row->key = strdup("");
+            row->kind = strdup("info");
+            row->def = strdup("");
+            row->def_label = strdup("");
+            row->group = strdup(on && error ? "Needs attention" : on ? "Servers" : "Turned off");
+            (void)snprintf(buf, sizeof buf, "%s%s", name, project ? "  (project)" : "");
+            row->name = strdup(buf);
+            if (!on) {
+                (void)snprintf(buf, sizeof buf, "off \xc2\xb7 %d tool%s", n, n == 1 ? "" : "s");
+            } else if (error) {
+                (void)snprintf(buf, sizeof buf, "! not connected \xc2\xb7 %d tool%s saved", n, n == 1 ? "" : "s");
+            } else {
+                (void)snprintf(buf, sizeof buf, "%d tool%s \xc2\xb7 MCP %s", n, n == 1 ? "" : "s", era[0] ? era : "?");
+            }
+            row->value = strdup(buf);
+            row->valid = !(on && error);
+            (void)snprintf(buf, sizeof buf, "%s%s%s%s%s", where, error && on ? ": " : desc ? ": " : "",
+                           error && on ? error : desc ? desc : "", project ? " From " : "", project ? source : "");
+            row->description = strdup(buf);
+            row->applies = strdup(project ? "enter: its tools \xc2\xb7 r: reconnect (the project's file decides the rest)"
+                                          : on ? "enter: its tools \xc2\xb7 r: reconnect \xc2\xb7 e: turn off \xc2\xb7 d: remove"
+                                               : "e: turn on \xc2\xb7 d: remove");
+            servers++;
+            tools += on ? n : 0;
+            bad += on && error;
+        }
+    }
+    sqlite3_finalize(q);
+    free(data);
+    if (a->mc.l.n == cap) {
+        tui_setting *grown = realloc(a->mc.l.s, (cap + 1) * sizeof *grown);
+        if (grown) {
+            a->mc.l.s = grown;
+            cap++;
+        }
+    }
+    if (a->mc.l.n < cap) {
+        tui_setting *row = &a->mc.l.s[a->mc.l.n++];
+        memset(row, 0, sizeof *row);
+        row->id = strdup("+");
+        row->key = strdup("");
+        row->kind = strdup("info");
+        row->def = strdup("");
+        row->def_label = strdup("");
+        row->group = strdup("");
+        row->name = strdup("+ add a server");
+        row->value = strdup("");
+        row->valid = 1;
+        row->description = strdup("A URL, a command or an mcpServers snippet, as pic mcp add takes them.");
+        row->applies = strdup("enter: type /mcp add ...");
+    }
+    {
+        char bad_s[48] = "";
+        if (bad) {
+            (void)snprintf(bad_s, sizeof bad_s, " \xc2\xb7 %d not connected", bad);
+        }
+        (void)snprintf(a->mc.head, sizeof a->mc.head, "%d server%s \xc2\xb7 %d tool%s%s%s", servers,
+                       servers == 1 ? "" : "s", tools, tools == 1 ? "" : "s", bad_s,
+                       a->mc.busy ? " \xc2\xb7 connecting\xe2\x80\xa6" : "");
+    }
+    a->mc.at = now_ms();
+}
+
+/* Lists every server again in the background: a pic mcp list child. */
+static void mc_refresh(app *a) {
+    const char *args[] = {"mcp", "list", NULL};
+    if (a->mc.busy) {
+        return;
+    }
+    if (spawn(a, &a->mc.c, args) == 0) {
+        a->mc.busy = 1;
+    }
+    mc_build(a);
+}
+
+static void mc_close(app *a) {
+    a->mc.on = 0;
+    a->mc.confirm[0] = '\0';
+    tui_settings_free(&a->mc.l);
+}
+
+static void mc_open(app *a) {
+    memset(&a->mc.p, 0, sizeof a->mc.p);
+    a->mc.p.title = "MCP servers";
+    a->mc.p.head = a->mc.head;
+    a->mc.p.hint = "enter: tools \xc2\xb7 r: reconnect \xc2\xb7 e: on/off \xc2\xb7 d: remove \xc2\xb7 a: add";
+    a->mc.confirm[0] = '\0';
+    a->mc.on = 1;
+    mc_refresh(a);
+}
+
+/* The words of ARG as a shell splits them (quotes and backslashes), as a JSON array, malloc'd. */
+static char *mc_split(const char *arg) {
+    sqlite3_str *t = sqlite3_str_new(NULL), *w = NULL;
+    char *res, *out;
+    int any = 0;
+    sqlite3_str_appendall(t, "[");
+    for (const char *p = arg;;) {
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        w = sqlite3_str_new(NULL);
+        while (*p && *p != ' ' && *p != '\t') {
+            if (*p == '\'') {
+                for (p++; *p && *p != '\''; p++) {
+                    sqlite3_str_appendchar(w, 1, *p);
+                }
+                p += *p == '\'';
+            } else if (*p == '"') {
+                for (p++; *p && *p != '"'; p++) {
+                    if (*p == '\\' && (p[1] == '"' || p[1] == '\\')) {
+                        p++;
+                    }
+                    sqlite3_str_appendchar(w, 1, *p);
+                }
+                p += *p == '"';
+            } else {
+                if (*p == '\\' && p[1]) {
+                    p++;
+                }
+                sqlite3_str_appendchar(w, 1, *p++);
+            }
+        }
+        res = sqlite3_str_finish(w);
+        if (any) {
+            sqlite3_str_appendchar(t, 1, ',');
+        }
+        cl_quote_to(t, res ? res : "");
+        sqlite3_free(res);
+        any = 1;
+    }
+    sqlite3_str_appendall(t, "]");
+    res = sqlite3_str_finish(t);
+    out = res ? strdup(res) : NULL;
+    sqlite3_free(res);
+    return out;
+}
+
+/* /mcp add ARGS: saved and listed, as pic mcp add does it (this waits for the server). */
+static void mc_add(app *a, const char *args) {
+    char err[PIC_ERR_CAP] = "", *words = mc_split(args), *members = NULL, *data = NULL, *say = NULL;
+    size_t n;
+    if (!words) {
+        return;
+    }
+    n = strlen(words) + 16;
+    if ((members = malloc(n))) {
+        (void)snprintf(members, n, "\"args\":%s", words);
+        data = cl_ask("add_mcp_server", members, err, sizeof err);
+    }
+    if (!data) {
+        notice(a, RED, "pic: %s", err[0] ? err : "the server was not added");
+    } else if ((say = cl_sql("SELECT group_concat(CASE WHEN json_extract(value, '$.error') IS NULL THEN 'Added ' ||"
+                             " json_extract(value, '$.name') || ': ' || json_extract(value, '$.count') || ' tools, MCP ' ||"
+                             " json_extract(value, '$.era') ELSE 'Added ' || json_extract(value, '$.name') ||"
+                             " ', but it could not be reached: ' || json_extract(value, '$.error') END, '; ')"
+                             " FROM json_each(?1, '$.servers')",
+                             data, NULL))) {
+        notice(a, strstr(say, "could not be reached") ? RED : DIM, "%s. Its tools reach requests from the next one.", say);
+    }
+    free(say);
+    free(data);
+    free(members);
+    free(words);
+    if (a->mc.on) {
+        mc_build(a);
+    }
+}
+
+static void mc_command(app *a, const char *arg) {
+    if (strncmp(arg, "add", 3) == 0 && (arg[3] == ' ' || arg[3] == '\0')) {
+        if (!arg[3] || !arg[4 + strspn(arg + 4, " ")]) {
+            notice(a, RED, "/mcp add takes pic mcp add's arguments: NAME URL, or NAME -- COMMAND [ARGS...]");
+            return;
+        }
+        mc_add(a, arg + 4);
+        return;
+    }
+    if (*arg) {
+        notice(a, RED, "/mcp opens the MCP servers; /mcp add NAME URL adds one");
+        return;
+    }
+    mc_open(a);
+}
+
+/* d, then y: forgets the selected server. */
+static void mc_remove(app *a, int confirmed) {
+    const tui_setting *row = tui_settings_get(&a->mc.l, a->mc.p.sel);
+    char err[PIC_ERR_CAP] = "", id[200], *data;
+    if (!row || strcmp(row->id, "+") == 0) {
+        mc_note(a, 0, "%s%sChoose a server to remove.", "", "");
+        return;
+    }
+    (void)snprintf(id, sizeof id, "%s", row->id);
+    if (!confirmed) {
+        (void)snprintf(a->mc.confirm, sizeof a->mc.confirm, "%s", id);
+        mc_note(a, 0, "Remove %s and its sealed values? y: remove \xc2\xb7 any other key: keep%s", id, "");
+        return;
+    }
+    {
+        char *m = cl_member("name", id);
+        data = m ? cl_ask("remove_mcp_server", m, err, sizeof err) : NULL;
+        free(m);
+    }
+    if (!data) {
+        mc_note(a, 1, "%s%s", err[0] ? err : "pic could not answer", "");
+    } else {
+        mc_note(a, 0, "Removed %s.%s", id, "");
+    }
+    free(data);
+    mc_build(a);
+}
+
+/* e: turns the selected server on or off. */
+static void mc_toggle(app *a) {
+    const tui_setting *row = tui_settings_get(&a->mc.l, a->mc.p.sel);
+    char err[PIC_ERR_CAP] = "", members[300], *data;
+    sqlite3_str *t;
+    char *m;
+    int off;
+    if (!row || strcmp(row->id, "+") == 0) {
+        return;
+    }
+    off = strcmp(row->group, "Turned off") != 0;
+    t = sqlite3_str_new(NULL);
+    sqlite3_str_appendall(t, "\"name\":");
+    cl_quote_to(t, row->id);
+    sqlite3_str_appendf(t, ",\"enabled\":%s", off ? "false" : "true");
+    m = sqlite3_str_finish(t);
+    (void)snprintf(members, sizeof members, "%s", m ? m : "");
+    sqlite3_free(m);
+    if ((data = cl_ask("set_mcp_server_enabled", members, err, sizeof err))) {
+        mc_note(a, 0, off ? "%s is off: its tools are not offered from the next request.%s"
+                          : "%s is on: its tools are offered from the next request.%s",
+                row->id, "");
+    } else {
+        mc_note(a, 1, "%s%s", err, "");
+    }
+    free(data);
+    mc_build(a);
+}
+
+/* Enter: the selected server's tools, or the add step. */
+static void mc_enter(app *a) {
+    const tui_setting *row = tui_settings_get(&a->mc.l, a->mc.p.sel);
+    char *data, *names = NULL;
+    if (!row) {
+        return;
+    }
+    if (strcmp(row->id, "+") == 0) {
+        mc_close(a);
+        tui_editor_set(a->ed, "/mcp add ");
+        return;
+    }
+    if ((data = cl_ask("get_mcp_servers", "", NULL, 0))) {
+        names = cl_sql("SELECT group_concat(json_extract(t.value, '$.tool') ||"
+                       " CASE WHEN json_extract(t.value, '$.readOnly') THEN ' (read-only)' ELSE '' END, ', ')"
+                       " FROM json_each(?1, '$.servers') s, json_each(s.value, '$.tools') t"
+                       " WHERE json_extract(s.value, '$.name') = ?2",
+                       data, row->id);
+    }
+    mc_note(a, 0, "%s: %s", row->id, names ? names : "no tools saved; r lists them");
+    free(names);
+    free(data);
+}
+
+/* Every key while /mcp is open: none reaches the editor or the running request. */
+static void mc_key(app *a, const tui_key *k) {
+    tui_panel_act act;
+    char c = k->kind == TUI_KEY_CHAR && k->text[1] == '\0' ? k->text[0] : 0;
+    a->esc_at = 0;
+    a->ctrl_c_armed = 0;
+    if (k->kind == TUI_KEY_MOUSE) {
+        int line, col, hit = tui_render_hit(a->r, k->mx, k->my, &line, &col);
+        if (hit == TUI_HIT_VIEW) {
+            return;
+        }
+        if (k->mouse == TUI_MOUSE_WHEEL) {
+            tui_key step = {.kind = k->button < 0 ? TUI_KEY_UP : TUI_KEY_DOWN};
+            (void)tui_panel_key(&a->mc.p, &a->mc.l, &step, &act);
+        } else if (k->mouse == TUI_MOUSE_PRESS && k->button == 0 && line >= 0) {
+            (void)tui_panel_click(&a->mc.p, &a->mc.l, (size_t)line);
+        }
+        return;
+    }
+    if (a->mc.confirm[0]) { /* d asked: y removes, anything else keeps */
+        int yes = c == 'y' && strcmp(a->mc.confirm, a->mc.p.sel) == 0;
+        a->mc.confirm[0] = '\0';
+        a->mc.p.note[0] = '\0';
+        if (yes) {
+            mc_remove(a, 1);
+        }
+        return;
+    }
+    a->mc.p.note[0] = '\0';
+    switch (k->kind) {
+    case TUI_KEY_UP:
+    case TUI_KEY_DOWN:
+    case TUI_KEY_PAGEUP:
+    case TUI_KEY_PAGEDOWN:
+    case TUI_KEY_HOME:
+    case TUI_KEY_END:
+    case TUI_KEY_CTRL_HOME:
+    case TUI_KEY_CTRL_END: (void)tui_panel_key(&a->mc.p, &a->mc.l, k, &act); return;
+    case TUI_KEY_ESC:
+    case TUI_KEY_CTRL_C: mc_close(a); return;
+    case TUI_KEY_ENTER: mc_enter(a); return;
+    default: break;
+    }
+    if (c == 'a') {
+        mc_close(a);
+        tui_editor_set(a->ed, "/mcp add ");
+    } else if (c == 'd') {
+        mc_remove(a, 0);
+    } else if (c == 'e') {
+        mc_toggle(a);
+    } else if (c == 'r') {
+        if (a->mc.busy) {
+            mc_note(a, 0, "%s%sStill connecting; the rows change as servers answer.", "", "");
+        } else {
+            mc_refresh(a);
+            mc_note(a, 0, "%s%sConnecting to every server; the rows change as they answer.", "", "");
+        }
+    }
+}
+
+/* Each turn of the loop: the listing child read and reaped, and the open list read again. */
+static void mc_tick(app *a) {
+    int status;
+    if (a->mc.busy) {
+        (void)drain(&a->mc.c);
+        if (waitpid(a->mc.c.pid, &status, WNOHANG) == a->mc.c.pid) {
+            (void)drain(&a->mc.c);
+            if (a->mc.c.out >= 0) {
+                close(a->mc.c.out);
+            }
+            if (a->mc.c.err >= 0) {
+                close(a->mc.c.err);
+            }
+            free(a->mc.c.outbuf.buf);
+            free(a->mc.c.errbuf.buf);
+            memset(&a->mc.c, 0, sizeof a->mc.c);
+            a->mc.c.out = a->mc.c.err = -1;
+            a->mc.busy = 0;
+            if (a->mc.on) {
+                mc_build(a);
+            }
+            return;
+        }
+    }
+    if (a->mc.on && now_ms() - a->mc.at >= 1000) {
+        mc_build(a);
+    }
+}
+
 typedef struct {
     const char *skip;
     char best[PIC_CRED_LABEL_CAP];
@@ -9267,6 +9964,8 @@ static void app_command(app *a, char *line) {
     }
     if (strcmp(line, "/quit") == 0 || strcmp(line, "/exit") == 0) {
         a->quit = 1;
+    } else if (strcmp(line, "/restart") == 0) {
+        up_restart_ask(a);
     } else if (strcmp(line, "/mouse") == 0) {
         if (*arg && strcmp(arg, "on") != 0 && strcmp(arg, "off") != 0) {
             notice(a, RED, "Usage: /mouse [on|off]");
@@ -9454,10 +10153,16 @@ static void app_command(app *a, char *line) {
         logout(a, arg);
     } else if (strcmp(line, "/auth") == 0 || strcmp(line, "/key") == 0) {
         au_open(a, NULL);
+    } else if (strcmp(line, "/mcp") == 0) {
+        mc_command(a, arg);
     } else if (strcmp(line, "/loop") == 0) {
         wk_command(a, arg);
     } else if (strcmp(line, "/stop") == 0) {
         wk_stop_all(a);
+    } else if (strcmp(line, "/monitor") == 0) {
+        wk_monitor(a, arg);
+    } else if (strcmp(line, "/goal") == 0) {
+        wk_goal(a, arg);
     } else if (!a->conversation[0]) {
         if (strcmp(line, "/compact") == 0) {
             compact_start(a, arg); /* Pi's "Nothing to compact (session too small)" */
@@ -9556,6 +10261,10 @@ static void submit_mode(app *a, char *msg, int follow, const tui_attachment *ima
             app_command(a, line);
         }
         free(line);
+        return;
+    }
+    if (strcmp(msg, "/restart") == 0) { /* at once: while a reply runs it says it waits for it */
+        up_restart_ask(a);
         return;
     }
     if (run_bang(a, msg)) {
@@ -9823,9 +10532,15 @@ static void mouse_set(app *a, int on) {
  * wrong one) a hint for the terminal's own way. */
 static void link_click(app *a, int x, int y) {
     char *url = tui_render_link_at(a->r, x, y);
+    long t = now_ms();
     if (!url) {
         return;
     }
+    if (x == a->link_x && y == a->link_y && t - a->link_at < 500) { /* a double click (Terminal's Cmd-double-click) */
+        free(url);
+        return;
+    }
+    a->link_x = x, a->link_y = y, a->link_at = t;
     if (over_ssh() && strncmp(url, "file://", 7) == 0) {
         /* a path on this machine, which the user's terminal cannot open: the path, decoded and copied */
         char *o = url;
@@ -9880,7 +10595,10 @@ static void app_on_mouse(app *a, const tui_key *k) {
         } else if (k->mouse == TUI_MOUSE_RELEASE) {
             int click = !sel && a->press_x == k->mx && a->press_y == k->my;
             a->press_x = -1;
-            if (click) {
+            if (click && a->rc_x >= 0 && k->mx >= a->rc_x && k->my == a->rows - 2 && tui_render_is_fullscreen(a->r)) {
+                char cmd[] = "/rc"; /* the footer's "/rc" */
+                submit(a, cmd);
+            } else if (click) {
                 link_click(a, k->mx, k->my);
             }
         }
@@ -10736,6 +11454,157 @@ static void startup_header(app *a) {
     free(ctx);
 }
 
+/* ---- a newer pic: the notice and /restart ----------------------------------------------------
+ * The file this pic started from is looked at every 30 s while idle (platform.h's file_stamp, as
+ * pic remote does). A changed file that has stayed put for 2 s has been installed, not just
+ * written: the footer says so for good. /restart ends this loop when no reply is running and
+ * starts the file again on this conversation, handing the credential store's key over. */
+
+#define UP_EVERY_MS 30000
+#define UP_SETTLE_MS 2000
+#define UP_DRAFT_MAX 16384 /* a longer draft is left behind, not carried in the environment */
+
+static long up_ms(long normal) {
+#ifdef PIC_FAULTS
+    const char *v = getenv("PIC_TEST_UPDATE_MS"); /* the tests' seam: how often, and how long a file must stay put */
+    if (v && *v) {
+        return atol(v);
+    }
+#endif
+    return normal;
+}
+
+static void up_start(app *a) {
+    const pic_platform *p = pic_platform_get();
+    if (p->self_path && p->file_stamp && p->self_path(a->up_exe, sizeof a->up_exe) == 0 &&
+        p->file_stamp(a->up_exe, a->up_stamp, sizeof a->up_stamp) == 0) {
+        a->up_next = now_ms() + up_ms(UP_EVERY_MS);
+        a->up_kick = now_ms() + 5000; /* a few seconds after the screen is up */
+        return;
+    }
+    a->up_exe[0] = a->up_stamp[0] = '\0'; /* no way to tell: nothing to watch */
+}
+
+/* pic update --auto, detached (a grandchild, so nothing is left to reap): it pulls trunk, builds, tests and
+ * installs over this file when it is green. It decides for itself whether autoUpdate, offline or the last
+ * look says to do nothing; started now and every ten minutes. */
+static void up_kick(app *a) {
+    pid_t pid;
+    if (getenv("PIC_NO_AUTO_UPDATE")) { /* the tests' seam: no clone or build from a test's pic */
+        return;
+    }
+    a->up_kick = now_ms() + 600000;
+    pid = fork();
+    if (pid == 0) {
+        if (fork() == 0) {
+            int dn = open("/dev/null", O_RDWR);
+            const char *argv[] = {a->o->self, "update", "--auto", NULL};
+            (void)setsid();
+            if (dn >= 0) {
+                (void)dup2(dn, 0);
+                (void)dup2(dn, 1);
+                (void)dup2(dn, 2);
+            }
+            execv(a->o->self, (char *const *)(void *)(uintptr_t)argv);
+        }
+        _exit(0);
+    }
+    if (pid > 0) {
+        (void)waitpid(pid, NULL, 0);
+    }
+}
+
+static void up_tick(app *a) {
+    char now[128];
+    long t;
+    if (a->up_kick && now_ms() >= a->up_kick && !a->working && !a->bash.running) {
+        up_kick(a);
+    }
+    if (!a->up_stamp[0] || a->up_ready || a->working || a->bash.running || (t = now_ms()) < a->up_next) {
+        return;
+    }
+    a->up_next = t + up_ms(UP_EVERY_MS);
+    if (pic_platform_get()->file_stamp(a->up_exe, now, sizeof now) != 0 || strcmp(now, a->up_stamp) == 0 ||
+        access(a->up_exe, X_OK) != 0) {
+        a->up_seen[0] = '\0';
+        return;
+    }
+    if (strcmp(now, a->up_seen) != 0) { /* new: look again once it has settled */
+        (void)snprintf(a->up_seen, sizeof a->up_seen, "%s", now);
+        a->up_since = t;
+        a->up_next = t + up_ms(UP_SETTLE_MS);
+        return;
+    }
+    if (t - a->up_since >= up_ms(UP_SETTLE_MS)) {
+        a->up_ready = 1;
+    }
+}
+
+static void up_restart_ask(app *a) {
+    if (!a->up_stamp[0]) {
+        notice(a, RED, "/restart is not available here: this platform cannot find pic's own file");
+    } else if (a->up_want) {
+        notice(a, DIM, "Already restarting after this reply");
+    } else if (a->working || a->bash.running || a->nqueue) {
+        a->up_want = 1;
+        notice(a, DIM, "restarting after this reply");
+    } else {
+        a->up_want = 1;
+    }
+}
+
+/* The loop's end: a restart asked for and nothing left running. */
+static void up_pump(app *a) {
+    if (a->up_want && !a->working && !a->bash.running && !a->nqueue) {
+        const char *draft = a->ed ? tui_editor_text(a->ed) : NULL; /* the editor is freed before the exec */
+        if (draft && *draft && strlen(draft) <= UP_DRAFT_MAX) {
+            (void)setenv("PIC_RESTART_DRAFT", draft, 1);
+        }
+        a->restart = 1;
+        a->quit = 1;
+    }
+}
+
+/* Starts the file again on the conversation (the draft is already in PIC_RESTART_DRAFT), with the store's key
+ * in a pipe (cred.h's pic_cred_handoff, as pic remote does). Returns only when it could not. */
+static void up_exec(const app *a) {
+    const pic_tui_options *o = a->o;
+    const char *argv[16];
+    int n = 0, keyfd;
+    argv[n++] = a->up_exe;
+    if (o->tui_mode) {
+        argv[n++] = "--tui-mode";
+        argv[n++] = o->tui_mode;
+    }
+    if (o->theme) {
+        argv[n++] = "--theme";
+        argv[n++] = o->theme;
+    }
+    argv[n++] = "--db";
+    argv[n++] = o->db;
+    argv[n++] = "--workspace";
+    argv[n++] = o->workspace;
+    argv[n++] = "tui";
+    if (a->conversation[0]) {
+        argv[n++] = "--session";
+        argv[n++] = a->conversation;
+    }
+    argv[n] = NULL;
+    if ((keyfd = pic_cred_handoff()) >= 0) {
+        char num[16];
+        (void)fcntl(keyfd, F_SETFD, 0);
+        (void)snprintf(num, sizeof num, "%d", keyfd);
+        (void)setenv("PIC_KEY_FD", num, 1);
+    }
+    execv(a->up_exe, (char *const *)(void *)(uintptr_t)argv);
+    fprintf(stderr, "pic: cannot start %s: %s\n", a->up_exe, strerror(errno));
+    (void)unsetenv("PIC_KEY_FD");
+    (void)unsetenv("PIC_RESTART_DRAFT");
+    if (keyfd >= 0) {
+        close(keyfd);
+    }
+}
+
 /* ---- main loop -------------------------------------------------------- */
 
 int pic_tui_main(const pic_tui_options *o) {
@@ -10845,6 +11714,14 @@ int pic_tui_main(const pic_tui_options *o) {
         open_picker(&a);
     }
     keychk_startup(&a);
+    up_start(&a);
+    {
+        const char *draft = getenv("PIC_RESTART_DRAFT"); /* a restart's: the editor as it was */
+        if (draft && *draft) {
+            tui_editor_set(a.ed, draft);
+        }
+        (void)unsetenv("PIC_RESTART_DRAFT");
+    }
     while (!a.quit) {
         struct pollfd p[8]; /* stdin, wake, the request's two pipes, the catalog refresh, a "!" command, a sign-in */
         int n = 0, timeout = -1;
@@ -10895,7 +11772,16 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.wk_n && (timeout < 0 || timeout > 1000)) {
             timeout = 1000; /* the footer's countdown */
         }
-        if ((a.refreshing || a.keychk_on) && timeout < 0) {
+        if (a.up_kick && (timeout < 0 || timeout > 1000)) {
+            timeout = 1000; /* the next pic update --auto */
+        }
+        if (a.up_stamp[0] && !a.up_ready) {
+            long w = a.up_next - now_ms() + 1; /* the next look at pic's own file */
+            if (timeout < 0 || w < timeout) {
+                timeout = w < 1 ? 1 : (int)w;
+            }
+        }
+        if ((a.refreshing || a.keychk_on || a.mc.busy) && timeout < 0) {
             timeout = 250; /* notice the refresh ending */
         }
         if (a.sp.on && (timeout < 0 || timeout > STG_POLL_MS)) {
@@ -10970,6 +11856,11 @@ int pic_tui_main(const pic_tui_options *o) {
                 free(k.paste);
                 continue;
             }
+            if (a.mc.on) {
+                mc_key(&a, &k);
+                free(k.paste);
+                continue;
+            }
             if (a.km && tui_keymap_has(a.km, "app.settings.open", &k)) {
                 a.esc_at = 0;
                 stg_open(&a, NULL);
@@ -11024,6 +11915,9 @@ int pic_tui_main(const pic_tui_options *o) {
         kp_tick(&a);
         stg_tick(&a);
         au_tick(&a);
+        up_tick(&a);
+        up_pump(&a);
+        mc_tick(&a);
     }
     if (a.lg == LG_WAIT) { /* quitting under a sign-in: it closes its listener and ends */
         (void)kill(a.lg_child.pid, SIGTERM);
@@ -11081,6 +11975,12 @@ int pic_tui_main(const pic_tui_options *o) {
         free(a.refresh.outbuf.buf);
         free(a.refresh.errbuf.buf);
     }
+    if (a.mc.busy && a.mc.c.pid > 0) { /* /mcp's listing: not worth waiting for */
+        (void)kill(a.mc.c.pid, SIGTERM);
+        (void)waitpid(a.mc.c.pid, NULL, 0);
+        free(a.mc.c.outbuf.buf);
+        free(a.mc.c.errbuf.buf);
+    }
     if (a.keychk_on && a.keychk.pid > 0) { /* a free check: not worth waiting for */
         (void)kill(a.keychk.pid, SIGTERM);
         (void)waitpid(a.keychk.pid, NULL, 0);
@@ -11093,7 +11993,7 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)tui_render_finish(a.r);
 done:
     tui_term_restore();
-    if (a.conversation[0] && rc == 0) { /* first, and flushed: what follows may be slow on a busy machine */
+    if (a.conversation[0] && rc == 0 && !a.restart) { /* first, and flushed: what follows may be slow on a busy machine */
         printf("pic: conversation %s (pic chat --session %s, or pic tui -c)\n", a.conversation, a.conversation);
         (void)fflush(stdout);
     }
@@ -11132,5 +12032,10 @@ done:
     tui_transcript_free(a.tr);
     sqlite3_finalize(a.get);
     sqlite3_close(a.db);
+    if (a.restart) {
+        up_exec(&a);
+        fputs("pic: could not start the newer pic; the conversation is saved: pic tui -c\n", stderr);
+        rc = 1;
+    }
     return rc;
 }

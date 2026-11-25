@@ -2,7 +2,7 @@
 
 Status: complete 2026-11-23. Adopted 2026-11-21; context policy, RPC command registry and provider
 registration cut 2026-11-22; the model seam and the client seam cut 2026-11-23; the tool registry,
-which keel did not plan, cut 2026-11-24. Two allowance lines remain, each for a reason that holds
+which keel did not plan, cut 2026-11-24, and the stop policy, nor planned, the same day. Two allowance lines remain, each for a reason that holds
 (below), and six core stubs name two seams keel did not plan: prompt assembly and export.
 
 The full study, with the sorting test, the hard cases and the first audit, is at
@@ -193,3 +193,16 @@ function that runs it. The tool flags and the defaultTools setting choose among 
 registered, so a component can add tools at startup or for a session; MCP, web fetch and UTCP will
 reach core this way. The stubs fell from 9 to 6. [Architecture](../dev/architecture.md) has the
 interface and its rules.
+
+## The seventh seam: the stop policy
+
+Status: landed 2026-11-24 ([loops, monitors and goals](wakes.md)). Tier: core (`src/policy.h`).
+Clock: durability. Record: a `pic_hook_run` row per answer. Default: no policy; requests end as
+they do now; the composition root registers the goal component (`src/goal.c`).
+
+When a request is about to end answered in a conversation with an active goal, core runs the goal's
+check command journaled as a hook run, asks the policy one question (done, continue or needs the
+person) with facts from the journal, journals the answer before acting on it, and acts in the
+transaction that makes the reply the answer. Core enforces the rounds and stalls that bound a goal;
+the component decides whether it is met. A judge model can answer on the same seam later.
+

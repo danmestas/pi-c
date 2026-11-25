@@ -19,6 +19,10 @@ mkdir "$T/home"
 export HOME="$T/home" PIC_MODEL_CATALOG=offline ANTHROPIC_API_KEY=pic-test-key OPENROUTER_API_KEY=pic-test-key OPENAI_API_KEY=pic-test-key GEMINI_API_KEY=pic-test-key
 n=0
 FLAGS=
+# The wake tool (loops.tool) is pic's own default beside Pi's four; off here, so the cases below
+# are Pi's, and on again for the last one.
+mkdir -p "$HOME/.pic"
+"$PIC" settings loops.tool false > /dev/null
 
 # case_ SPEC...: a fresh journal, workspace and fake server, one submission.
 case_() {
@@ -118,6 +122,8 @@ check '--tools replaces defaultTools' 'find' --tools find
 check '--no-tools beats defaultTools' '' --no-tools
 "$PIC" settings --unset defaultTools > /dev/null
 check 'unset defaultTools is Pi'"'"'s four again' 'read bash edit write'
+"$PIC" settings --unset loops.tool > /dev/null
+check 'with loops.tool on, the default tools add wake' 'read bash edit write wake'
 
 # The system prompt follows the tools in play.
 FLAGS=

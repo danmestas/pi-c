@@ -63,4 +63,21 @@ typedef struct pic_context_policy {
     int (*tokens)(sqlite3 *db, int64_t submission, long *tokens);
 } pic_context_policy;
 
+/* The stop-policy seam (docs/design/wakes.md): when a request is about to end answered in a
+ * conversation with an active goal, core runs the goal's check command, if it has one, journaled
+ * as a hook run (event GoalCheck: started, then done; a started one found after a crash is
+ * interrupted, never run again, and its outcome unknown), then asks this one question through the
+ * hook host (event StopPolicy, pic_hooks_ask), and acts on the journaled answer in the transaction
+ * that makes the reply the answer. The first answer for a request stands. With no policy
+ * (pic_store.stop_policy NULL) requests end as they always have and goals never continue. */
+typedef struct pic_stop_policy {
+    const char *name; /* the answering run's command in the journal */
+    /* FACTS: {"goal":TEXT,"round":N,"maxRounds":N,"stalls":N,"maxStalls":N,"worked":BOOL (a file
+     * changed or a command ran in this request),"check":null or {"command","exitCode" (null:
+     * unknown),"output","same" (as the last round's)},"declared":null or {"state":"done"|
+     * "blocked","reason"}}. The answer's context is {"goal":"done"|"continue"|"needs","stall":BOOL}
+     * and its reason the words for done and needs. 0, or -1. */
+    int (*answer)(sqlite3 *db, int64_t submission, int64_t ref, const char *facts, pic_hook_answer *a);
+} pic_stop_policy;
+
 #endif

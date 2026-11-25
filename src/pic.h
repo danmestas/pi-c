@@ -20,6 +20,7 @@
 
 struct pic_provider;
 struct pic_context_policy;
+struct pic_stop_policy;
 
 typedef struct pic_store {
     sqlite3 *db;
@@ -61,6 +62,9 @@ typedef struct pic_store {
      * request whether to compact, and plans it; NULL: none, so pic never
      * compacts on its own. */
     const struct pic_context_policy *policy;
+    /* The stop policy (policy.h) that says whether a goal is met when a request ends; NULL:
+     * none, so goals never continue. */
+    const struct pic_stop_policy *stop_policy;
     /* The credential the last provider request used (cred.h's name, and its
      * label; "" for none), and what a refusal said of it: cred.h's
      * pic_key_state (0: nothing) and, for a limit, when it lifts. */
@@ -118,6 +122,10 @@ int pic_bell_path(pic_store *s, const char *session, char *out, size_t cap);
  * then the reply's text, appended as it arrives; removed when the reply ends. Not durable: it
  * promises nothing. pic_live_begin removes one a dead process left. */
 int pic_live_path(pic_store *s, const char *session, char *out, size_t cap);
+/* An interface that follows SESSION says so while it does (pic attach on a lifeline): 0, or -1 when
+ * it cannot. pic_watched: 1 when some process is following SESSION now. */
+int pic_watch_hold(pic_store *s, const char *session);
+int pic_watched(pic_store *s, const char *session);
 void pic_live_begin(pic_store *s, const char *session, long long seq);
 void pic_live_text(pic_store *s, const char *text, size_t len);
 void pic_live_end(pic_store *s);

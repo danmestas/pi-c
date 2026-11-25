@@ -51,7 +51,7 @@ static const pic_setting_def pst_rows[] = {
      NULL, "every model with a key",
      "The models Ctrl+P cycles through. Enter opens the list of patterns.", PIC_APPLY_NOW},
     /* main.c, search.c pic_toolset_configure */
-    {"defaultTools", "read,bash,edit,write,send_message", "defaultTools", NULL, G_MODEL, "Default tools", PIC_SET_TEXT, {NULL}, {NULL},
+    {"defaultTools", "read,bash,edit,write,send_message,wake", "defaultTools", NULL, G_MODEL, "Default tools", PIC_SET_TEXT, {NULL}, {NULL},
      0, 0, T_TOOLS, NULL,
      "The tools a request offers, as --tools takes them: names, or +name and -name to change the default; empty is none.",
      PIC_APPLY_NEXT_REQUEST},
@@ -113,6 +113,14 @@ static const pic_setting_def pst_rows[] = {
      {"short", "long", "none"}, {NULL}, 0, 0, NULL, NULL,
      "How long the provider keeps the prompt cache: long is an hour or more, none asks for no cache.",
      PIC_APPLY_NEXT_REQUEST},
+    /* update.c, app.c update_kick: only false is off */
+    {"autoUpdate", "true", "autoUpdate", NULL, G_BEHAVIOUR, "Auto update", PIC_SET_CHOICE, TRUE_FALSE, {NULL}, 0, 0, NULL, NULL,
+     "Build trunk in the background, test it, and install it over this pic when it passes; the terminal then says to /restart.",
+     PIC_APPLY_NEXT_USE},
+    /* update.c upd_source */
+    {"autoUpdate.source", "", "autoUpdate.source", NULL, G_BEHAVIOUR, "Auto update source", PIC_SET_TEXT, {NULL}, {NULL}, 0, 0,
+     T_LINE, "pic's own clone in ~/.pic/src", "A checkout of pic's trunk to build from, which update pulls and builds in.",
+     PIC_APPLY_NEXT_USE},
     /* userdb.c pic_offline (catalog_fetch.c, keyprobe.c), app.c: only true is on */
     {"offline", "false", "offline", NULL, G_BEHAVIOUR, "Offline", PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,
      "Send nothing but requests to the model: no model catalog fetch from pi.dev, no free check of a key.",

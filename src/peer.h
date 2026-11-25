@@ -22,6 +22,15 @@ char *pic_peer_send(const char *workspace, const pic_tool_args *args, const pic_
 /* Whether send_message is in the default tool set: yes unless grapevine.sendMessage is false. */
 int pic_peer_default(void);
 
+/* Whether a request runs in CONV of S, or a pic holds its lease. */
+int pic_peer_running(pic_store *s, const char *conv);
+
+/* One plain line, malloc'd, on where the message KEY just saved pending in CONV of S stands, after
+ * starting a request there when nothing runs, PROMPT is set and grapevine.wake is not false (DB and
+ * WS are what the run is started on). The sender's tool result, and pic send's stderr. */
+char *pic_peer_standing(pic_store *s, const char *db, const char *ws, const char *conv, const char *key, int prompt,
+                        int *is_error);
+
 /* A pic run for conversation CONV of journal DB in workspace WS, in a session of its own, outliving
  * this process, its output discarded: the run takes the lease and admits the waiting prompt. The
  * starter for grapevine.wake and for loops (wake.h). 0 when it was started. */

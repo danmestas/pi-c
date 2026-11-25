@@ -98,6 +98,12 @@ are on from tmux 3.4, which passes them on when the outer terminal has the `hype
 (`set -as terminal-features '*:hyperlinks'`). The `hyperlinks` setting (`auto`, `on`, `off`, also in
 `/settings`) overrides the guess.
 
+Apple's Terminal drops OSC 8 and leaves the text under it dead, so there pic prints each link's
+address (a markdown link's after its text) and Terminal opens a URL you Cmd-double-click; a single
+Cmd-click does nothing in Terminal. It cannot open a file path, or an address pic wrapped over two
+lines. With the mouse on (`/mouse`) pic still knows every link, paths included: a click opens it,
+and a Cmd-double-click opens it once.
+
 ## When a reply is ready
 
 When a reply finishes (or a request fails) and pic is waiting for you, it rings the terminal's bell
@@ -107,6 +113,19 @@ window lost focus, or, in a terminal that never reports focus, after a turn of 1
 Nothing is sent after Esc stops a reply. Ghostty, iTerm2, kitty and WezTerm show the notification;
 foot and VTE terminals get theirs in the form they understand; Terminal.app and others ring the bell
 only. `pic settings notifyWhenDone false` turns it off.
+
+## When a newer pic is installed
+
+New builds of pic arrive often. The terminal interface looks at its own file every half minute
+while it is idle, and when a newer pic has been installed over it, a green line above the footer
+says `✔ Update installed · /restart to update`. It stays until you restart.
+
+`/restart` starts the new pic on the same conversation, as `pic tui --session ID` would: your
+draft is still in the editor, and a credential store that asks for a passphrase does not ask again.
+When a reply is running the line says `restarting after this reply`, and pic restarts once it has
+finished. The conversation is in the journal, so nothing is lost either way. On a system where pic
+cannot tell which file it was started from, nothing is shown and `/restart` says so. What changed
+is in `/changelog` once you are back.
 
 ## Transcript search (fullscreen)
 

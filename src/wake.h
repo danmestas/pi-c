@@ -29,19 +29,65 @@
 /* The wall clock wakes keep time by, in ms (dev builds: PIC_WAKE_NOW_MS when set, for tests). */
 long long pic_wake_now_ms(void);
 
+/* What core asks of the monitor runner (monitor.c, registered by the composition root): a
+ * monitor's command started detached in a session of its own, holding none of the starter's
+ * descriptors, its output appended to SPOOL; SPOOL.pid names it and SPOOL.exit gets its status. */
+typedef struct pic_wake_monitor_ops {
+    int (*start)(const char *command, const char *cwd, const char *spool, long *pid, long long *token); /* 0 or -1 */
+    int (*alive)(long pid, long long token);       /* that process, still running */
+    long long (*size)(const char *spool);          /* -1: no spool */
+    char *(*read)(const char *spool, long long from, long long to, size_t *len); /* malloc'd */
+    int (*exit_status)(const char *spool);         /* 0..255, or -1 when it has not exited so */
+    long (*pidfile)(const char *spool);            /* the pid SPOOL.pid names, or -1 */
+    void (*stop)(long pid, long long token);       /* SIGTERM to its group, if it is still that process */
+    long long (*token)(long pid);                  /* a process's start token (procs.h), 0 when unknown */
+} pic_wake_monitor_ops;
+void pic_wake_monitors(const pic_wake_monitor_ops *ops);
+
+#define PIC_WAKE_GOAL_ROUNDS 50 /* a goal's rounds before it needs the person */
+#define PIC_WAKE_GOAL_STALLS 3  /* rounds in a row with no progress before it does */
+#define PIC_WAKE_MONITOR_BYTES 8192 /* the most of a monitor's new output one fire sends */
+
 /* A new wake. */
 typedef struct {
     const char *session;  /* its conversation; NULL or "": a new, empty one */
-    const char *kind;     /* "loop" */
+    const char *kind;     /* "loop" or "monitor" */
+    const char *command;  /* a monitor's, run with /bin/sh -c in WORKSPACE */
+    const char *workspace;
+    int done, restart;    /* a monitor: wake once when the command exits; start it again when it died with the computer */
+    const char *check;    /* a goal's check command (NULL: the model says when it is met) */
+    long rounds;          /* a goal's most rounds (0: PIC_WAKE_GOAL_ROUNDS) */
+    int ask;              /* made waiting for the person's OK (the model's loop or goal): it fires only once approved */
     const char *prompt;   /* what each fire sends */
     long long every_ms;   /* a loop's interval; 0: PIC_WAKE_SELF_PACED_MS */
     const char *creator;  /* "user" (the terminal), "cli", "remote:DEVICE", "model" */
     const char *model;    /* "provider/id" its runs use while the conversation has run none (NULL: the default) */
 } pic_wake_new;
 
-/* Makes W, due at once. 0 with its id in *ID and its conversation in SESSION_OUT; 1 refused
+/* Makes W: a loop due at once; a monitor with its command started (fault point monitor_started:
+ * the command runs, its process not yet recorded). 0 with its id in *ID and its conversation in SESSION_OUT; 1 refused
  * (s->err: a bad interval, too many in the conversation, no such conversation); -1. */
 int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *session_out, size_t cap);
+
+/* At the stop gate of SUBMISSION, whose reply stands, outside any transaction: when its
+ * conversation has an active goal and S has a stop policy, the goal's check runs (once, journaled
+ * as a GoalCheck hook run; fault point after-goal-check-started) and the policy is asked
+ * (StopPolicy, pic_hooks_ask: the first answer stands). 0 or -1. */
+int pic_wake_goal_judge(pic_store *s, long long submission, const char *workspace, int exec_seconds);
+/* Whether SUBMISSION's conversation has an active goal, so its reply waits for the stop gate. */
+int pic_wake_goal_active(pic_store *s, long long submission);
+/* Inside the transaction that makes SUBMISSION's reply the answer: the journaled answer acted on.
+ * The goal ends (met, or declared done), needs the person (blocked, its rounds or stalls reached),
+ * or fires its next round (the inbox row wake:ID:N). *FIRED 1 when it fired. 0 or -1. */
+int pic_wake_goal_apply(pic_store *s, long long submission, int *fired);
+/* The wake tool's mark (goal.c): the active goal of SUBMISSION's conversation declared done or
+ * blocked, with REASON, for the stop policy to read at that request's end. 0; 1 when there is no
+ * active goal (s->err); -1. */
+int pic_wake_goal_declare(pic_store *s, long long submission, const char *state, const char *reason);
+
+/* The wake tool's loop_next: the loop that started SUBMISSION runs next in MS (60 s to an hour). 0;
+ * 1 when no loop started it, or MS is out of range (s->err); -1. */
+int pic_wake_loop_next(pic_store *s, long long submission, long long ms);
 
 /* ID (as "L1", "1") of S's journal, into *ID. 0, or 1 when it names none (s->err). */
 int pic_wake_resolve(pic_store *s, const char *name, long long *id);
@@ -49,6 +95,13 @@ int pic_wake_resolve(pic_store *s, const char *name, long long *id);
 /* ACTION "pause", "resume" or "stop" on wake ID, with WHY (NULL: the action's own words). 0
  * done; 1 refused (ended, or no such wake; s->err); -1. */
 int pic_wake_set(pic_store *s, long long id, const char *action, const char *why);
+
+/* The person's answer to a wake made waiting for their OK: APPROVE starts it (a loop or a goal
+ * runs now), else it ends, declined. One transaction with the message that tells the conversation
+ * (a steer from approval:ID, key approval:ID, kept for 7 days: it joins the next request there).
+ * Fault point wake_decide: arrival 1 before the commit, 2 after. 0; 1 when it is not waiting for
+ * an OK (s->err); -1. */
+int pic_wake_decide(pic_store *s, long long id, int approve);
 
 /* /stop: every active wake of SESSION paused, how many in *count. 0 or -1. */
 int pic_wake_pause_all(pic_store *s, const char *session, const char *why, int *count);
@@ -82,7 +135,7 @@ void pic_wake_every_text(long long ms, char *out, size_t cap);
 /* The RPC commands (core's, for every client): get_wakes, create_wake, pause_wake, resume_wake,
  * stop_wake, pause_wakes. */
 extern const pic_rpc_command pic_get_wakes_rpc, pic_create_wake_rpc, pic_pause_wake_rpc, pic_resume_wake_rpc,
-    pic_stop_wake_rpc, pic_pause_wakes_rpc;
+    pic_stop_wake_rpc, pic_pause_wakes_rpc, pic_approve_wake_rpc, pic_decline_wake_rpc;
 
 /* pic usage --by-wake: fires, requests, tokens and cost per wake. */
 int pic_usage_by_wake(pic_store *s, int json, FILE *out);
