@@ -61,6 +61,11 @@ int pic_inbox_withdraw(pic_store *s, const char *key, const char *why);
 void pic_inbox_poll(pic_store *s);
 /* Stops the watch; pic_run calls it as it returns. */
 void pic_inbox_stop(void);
+/* pic_unlease's last word on SESSION: a prompt sent while this process held it, after its last look
+ * at the inbox, gets a run started for it (START, registered by the composition root with the
+ * workspace runs start in), so it is taken by a run and never left waiting. */
+void pic_inbox_starter(int (*start)(const char *db, const char *workspace, const char *session), const char *workspace);
+void pic_inbox_released(pic_store *s, const char *session);
 /* The hops of request SUBMISSION: the most of the messages that started or joined it (0 when
  * none did), so what it sends carries one more. -1 on an error. */
 long long pic_inbox_hops(pic_store *s, long long submission);

@@ -633,6 +633,22 @@ until_sql "SELECT state FROM pic_inbox WHERE msg_key = 'sw'" delivered
 # the woken run must be over before the next section starts its own request in B
 until_sql "SELECT count(*) FROM pic_submission WHERE session_id = '$B' AND status = 'admitted'" 0
 i=0; while pgrep -f "run --session $B" > /dev/null 2>&1; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "send wake: the woken run did not end"; sleep 0.05; done
+# A prompt sent after the run's last look at the inbox but while it still holds the conversation
+# (PIC_RUN_AT at run-end sends it then, every time) is told it went into the running request. The
+# run lets go and starts the next one for it, so it is answered, never left pending (#102).
+if [ "$FAULTS" = 1 ]; then
+    reserve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse"
+    PIC_RUN_AT="run-end:'$PIC' --db '$DB' --workspace '$WS' send --session $B --key race1 prompt 'sent at the end' >> '$T/race.out' 2>&1" \
+        pic send --session "$B" --key race0 prompt 'the run that ends' > /dev/null 2> "$T/race0.err" || fail "race: $(cat "$T/race0.err")"
+    until_sql "SELECT count(*) FROM pic_inbox WHERE msg_key = 'race1'" 1
+    grep -qF 'Delivered into the request running' "$T/race.out" || fail "race: the late prompt was not sent into a running request: $(cat "$T/race.out")"
+    until_sql "SELECT state FROM pic_inbox WHERE msg_key = 'race1'" delivered
+    until_sql "SELECT count(*) FROM pic_submission WHERE session_id = '$B' AND status = 'admitted'" 0
+    [ "$(q "SELECT count(*) FROM pic_submission u JOIN pic_inbox i ON i.submission_id = u.id WHERE i.msg_key = 'race1' AND u.status = 'answered'")" = 1 ] ||
+        fail "race: the late prompt was not answered: $(q "SELECT state, response FROM pic_inbox WHERE msg_key = 'race1'")"
+    i=0; while pgrep -f "run --session $B" > /dev/null 2>&1; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "race: the run did not end"; sleep 0.05; done
+    printf 'PASS: a prompt sent as the run takes its last look is answered by the next run, not left pending\n'
+fi
 # The sender is told where a message went when the receiver is running a request...
 reserve "sse:$S/bash_hold.sse" "sse:$T/send_b.sse" "sse:$S/text.sse" "sse:$S/text.sse"
 hold --session "$B"
