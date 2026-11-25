@@ -2724,7 +2724,7 @@ static void rmt_query(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char 
     char *entries = NULL, *msgs = NULL, *data = NULL, *line, count[24] = "0";
     s->err[0] = '\0';
     if (!state) {
-        entries = rmt_entries_ok(s) ? pic_pi_entries_recent(s, conv, RMT_PATH_MOST) : NULL;
+        entries = rmt_entries_ok(s) ? pic_pi_entries(s, conv, RMT_PATH_MOST) : NULL;
         msgs = entries ? pic_rpc_messages(s->db, entries) : NULL;
     } else {
         sqlite3_stmt *q = NULL;

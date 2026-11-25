@@ -154,7 +154,7 @@ static const char bash_cte[] =
  * ?3, every entry on its path: pic_export_pi_head): the SQL is entries_head,
  * bash_cte, entries_tail, entries_tail2 (a string literal has a size limit). */
 static const char entries_head[] =
-    /* ?5: at most that many entries back from the head (pic_pi_entries_recent); unset, the whole path */
+    /* ?5: at most that many entries back from the head (pic_pi_entries' MOST); unset, the whole path */
     "WITH RECURSIVE p(seq, n) AS (SELECT head_seq, 1 FROM pic_session WHERE id = ?1"
     " UNION ALL SELECT x.parent_seq, p.n + 1 FROM pic_entry x JOIN p ON x.seq = p.seq WHERE x.parent_seq IS NOT NULL"
     " AND (coalesce(?5, 0) = 0 OR p.n < ?5)),"
@@ -517,9 +517,7 @@ int pic_export_pi_head(pic_store *s, const char *workspace, const char *session,
     return rc;
 }
 
-char *pic_pi_entries(pic_store *s, const char *session) { return pic_pi_entries_recent(s, session, 0); }
-
-char *pic_pi_entries_recent(pic_store *s, const char *session, int most) {
+char *pic_pi_entries(pic_store *s, const char *session, int most) {
     sqlite3_stmt *q = NULL;
     sqlite3_str *out;
     int step, first = 1;
