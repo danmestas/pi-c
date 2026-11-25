@@ -1192,6 +1192,15 @@ int pic_codemode_worker(void) {
         if (cm_done) {
             break;
         }
+        r = cm_method(ctx, api, "pending", 0, NULL);
+        if (!JS_IsNumber(r) || JS_VALUE_GET_INT(r) == 0) { /* nothing to wait on, and no result: the VM failed */
+            static const char lost[] = "{\"ok\":false,\"body\":\"Script error:\\nScript sandbox failed: the script "
+                                       "ended without a result\",\"images\":[]}";
+            JS_FreeValue(ctx, r);
+            (void)cm_send(cm_fd, 'D', lost, sizeof lost - 1);
+            break;
+        }
+        JS_FreeValue(ctx, r);
         /* Waiting on the calls it made: pic runs them as a round and answers each. */
         if (cm_send(cm_fd, 'W', NULL, 0) != 0 || cm_recv(cm_fd, &type, &payload, &len) != 0 || type != 'R') {
             return 1;
