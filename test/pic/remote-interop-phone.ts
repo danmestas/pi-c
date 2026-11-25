@@ -12,6 +12,7 @@
 // device pairs with its link (then a third with a typed code, through the Worker's box), this phone
 // approves the six digits that device shows, the device opens a session, and this phone unpairs it. While the prompt's reply streams it samples the replica's live text: each value
 // must be the start of the committed reply, and the committed reply must clear it ("live N cleared").
+// PIC_PHONE_JUST_PAIRED: once paired, it only opens a session and prints the link states it showed.
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { type ClientEvent, Connection, MemoryStore, pair } from "relay-protocol/client.js";
 import { formatCode, linkOf, makeCode, offerFromCode, offerOf, sealOffer, storeBox } from "relay-protocol/code.js";
@@ -53,6 +54,23 @@ try {
   });
   writeFileSync(`${dir}/paired`, pairing.picName);
   say(`paired ${pairing.picName}`);
+  if (process.env.PIC_PHONE_JUST_PAIRED) {
+    // Paired while pic remote runs: what the page says from here until a session opens, each state
+    // once, and how long it took ("states A,B,C in N ms"). A page that says "never" tells a person
+    // to start pic remote, which is running.
+    const c = new Connection(deps, pairing, () => {});
+    const states: string[] = [];
+    const t0 = Date.now();
+    const look = setInterval(() => {
+      const st = c.link().state;
+      if (states[states.length - 1] !== st) states.push(st);
+    }, 20);
+    await c.start();
+    await until(() => c.phase === "open", 60_000, "an open session after pairing");
+    clearInterval(look);
+    say(`states ${states.join(",")} in ${Date.now() - t0} ms`);
+    process.exit(0);
+  }
 
   const errors: string[] = [];
   const evs: ClientEvent[] = [];

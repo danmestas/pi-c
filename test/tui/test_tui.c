@@ -1125,7 +1125,7 @@ static void test_view(void)
     pass("view: tool blocks");
 
     {
-        tui_footer f = {1500, 200, 300, 40, 140000, 200000, "m", "high", 0, 0, NULL, NULL};
+        tui_footer f = {1500, 200, 300, 40, 140000, 200000, "m", "high", 0, 0, NULL, NULL, NULL};
         tui_footer_stats(&f, 60, buf, sizeof buf);
         {
             char p[512];
@@ -1183,7 +1183,7 @@ static void test_view(void)
     check_str("fit path that fits", buf, "/srv/x");
     {
         /* the provider prefix goes before the model name is cut */
-        tui_footer f = {0, 0, 0, 0, 0, 200000, "openrouter/deepseek/deepseek-v4-pro", "xhigh", 0, 0, NULL, NULL};
+        tui_footer f = {0, 0, 0, 0, 0, 200000, "openrouter/deepseek/deepseek-v4-pro", "xhigh", 0, 0, NULL, NULL, NULL};
         char p[512];
         tui_footer_stats(&f, 50, buf, sizeof buf);
         plain(buf, p, sizeof p);
@@ -1192,7 +1192,7 @@ static void test_view(void)
     }
     {
         /* the key in use after the model, and a key's warning in red at the end */
-        tui_footer f = {0, 0, 0, 0, 0, 200000, "fake/m", NULL, 0, 0, "second", "! out of credit: default"};
+        tui_footer f = {0, 0, 0, 0, 0, 200000, "fake/m", NULL, 0, 0, "second", "! out of credit: default", NULL};
         char p[512];
         tui_footer_stats(&f, 70, buf, sizeof buf);
         plain(buf, p, sizeof p);
@@ -1203,6 +1203,20 @@ static void test_view(void)
         plain(buf, p, sizeof p);
         if (tui_width(p, strlen(p)) > 40 || !strstr(p, "! out of credit"))
             fail("footer: narrow, the warning stays", "%s", p);
+    }
+    {
+        /* where the model, the level and the key are drawn, so a click can find them */
+        int h[6];
+        tui_footer f = {0, 0, 0, 0, 0, 200000, "fake/r", "medium", 0, 0, "default", NULL, h};
+        char p[512];
+        tui_footer_stats(&f, 60, buf, sizeof buf);
+        plain(buf, p, sizeof p);
+        if (strncmp(p + 60 - 29, "fake/r \xe2\x80\xa2 medium \xc2\xb7 key default", 6) != 0 || h[0] != 31 || h[1] != 37 ||
+            h[2] != 40 || h[3] != 46 || h[4] != 49 || h[5] != 60)
+            fail("footer: hits", "%d-%d %d-%d %d-%d in %s", h[0], h[1], h[2], h[3], h[4], h[5], p);
+        tui_footer_stats(&f, 20, buf, sizeof buf); /* the provider goes, then the end is cut: what is cut is no target */
+        if (h[0] != 11 || h[1] != 12 || h[2] != 15 || h[3] != 20 || h[4] != -1 || h[5] != -1)
+            fail("footer: hits, narrow", "%d-%d %d-%d %d-%d", h[0], h[1], h[2], h[3], h[4], h[5]);
     }
     pass("view: footer");
 
@@ -1600,6 +1614,54 @@ static void md_has_tok(const char *what, const char *text, size_t cols, tui_toke
     md_has(what, text, cols, 0, n);
 }
 
+static const char *const md_long_table =
+    "| Item | Fix and evidence |\n|---|---|\n"
+    "| 1. Renewal deadline | `dispatch_renewal_reserve` verifies that CGI and the timer refuse a renewal with less than **1,000 ms** left, without claiming, marking, or calling the issuer. `revoke_and_cancel` verifies a post-send 503\xe2\x80\x94" "even a ledger-close failure after a 2xx\xe2\x80\x94" "does not mean it failed. |\n"
+    "| 2. App revocation | `dispatch_grant_revoke_windows` covers `GRANT_READY` / `LEDGER_SAVED`; Alice's next request is denied and `f.retired=0` holds. |\n";
+
+/* Every output line of a rendered table is a box row, never a raw pipe line. */
+static void md_no_raw(const char *what, const char *text, size_t cols)
+{
+    char *got = md_plain(text, cols, 0);
+    if (strstr(got, "|---") || strstr(got, "| Item"))
+        fail(what, "raw table lines in \"%s\"", got);
+    if (!strstr(got, "\xe2\x94\x82"))
+        fail(what, "no box rows in \"%s\"", got);
+    free(got);
+}
+
+static void md_table_cases(void)
+{
+    char buf[4096];
+    md_no_raw("long table at 100", md_long_table, 100);
+    md_no_raw("long table at 60", md_long_table, 60);
+    md_no_raw("long table at 30", md_long_table, 30);
+    (void)snprintf(buf, sizeof buf, "Here is the table:\n%s", md_long_table);
+    md_no_raw("table right after a paragraph", buf, 80);
+    (void)snprintf(buf, sizeof buf, "- a list line\n%s", md_long_table);
+    md_no_raw("table right after a list", buf, 80);
+    md_no_raw("pipe in a code span", "| a | b |\n|---|---|\n| `x|y` | z |\n", 40);
+    md_no_raw("escaped pipe", "| Item | b |\n|---|---|\n| x\\|y | z |\n", 40);
+    md_no_raw("short row", "| Item | b |\n|---|---|\n| x |\n", 40);
+    md_no_raw("long row", "| Item | b |\n|---|---|\n| x | y | z |\n", 40);
+    md_no_raw("no outer pipes", "Item | b\n--- | ---\nx | y\n", 40);
+    md_is("narrow window: one Header: cell line per cell", "| Item | b |\n|---|---|\n| xxxx | yyyy |\n| p | q |\n", 6,
+          "Item:\nxxxx\nb:\nyyyy\n\nItem:\np\nb: q");
+    {
+        const char *t = "| A | B |\n|---|---|\n| 1 | 2 |\n";
+        char two[128];
+        check_int("streaming: header alone is held", tui_markdown_table_open("intro\n| A | B |\n"), 1);
+        check_int("streaming: table so far is held", tui_markdown_table_open(t), 1);
+        check_int("streaming: table so far is not a block", (int)tui_markdown_block_len(t), 0);
+        check_int("streaming: a partial row is held", tui_markdown_table_open("| A | B |\n|---|---|\n| 1 | 2"), 1);
+        check_int("streaming: plain lines are not held", tui_markdown_table_open("one\ntwo\n"), 0);
+        (void)snprintf(two, sizeof two, "%safter\nmore\n", t);
+        check_int("streaming: a table ends at the first non-row line", (int)tui_markdown_block_len(two), (int)strlen(t));
+        (void)snprintf(two, sizeof two, "%s\nafter\n", t);
+        check_int("streaming: a table ends at a blank line", (int)tui_markdown_block_len(two), (int)strlen(t) + 1);
+    }
+}
+
 static void test_markdown(void)
 {
     md_is("paragraph and heading", "# Title\n\nSome text.", 40, "Title\n\nSome text.");
@@ -1658,6 +1720,7 @@ static void test_markdown(void)
           "\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xa4\n"
           "\xe2\x94\x82 33 \xe2\x94\x82 4  \xe2\x94\x82\n"
           "\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xb4\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x98");
+    md_table_cases();
     pass("markdown: blocks (headings, lists, quotes, rules, fences, tables)");
 
     md_is("inline markers are consumed", "a **b** *c* ~~d~~ `e` f", 40, "a b c d e f");
