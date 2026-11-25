@@ -235,6 +235,10 @@ See [remote control](../manual/remote-control.md) for the relay.
   `pic models --default NAME` and `pic models --thinking-default LEVEL` save the defaults. `pic models use NAME [--key LABEL]
   [--json]` saves NAME as the default and, with `--key`, LABEL as its provider's key; `--json`:
   `model`, `credential`, `changed`.
+- `pic profiles [list] [--json]`, `pic profiles set NAME --model MODEL [--key LABEL]
+  [--thinking LEVEL] [--json]`, `pic profiles remove NAME [--json]`: a name for a model, one of its
+  provider's keys and a thinking level, taken by `--model NAME` and `/model NAME`
+  ([profiles](../manual/models.md#profiles)).
 - `pic scoped-models [--clear | --set PATTERN...]`: the models Ctrl+P cycles.
 - `pic endpoints [list]`, `pic endpoints add NAME URL [--key]`, `pic endpoints remove NAME`,
   `pic endpoints refresh [NAME]`: saved OpenAI-compatible servers, whose models are listed as
@@ -332,6 +336,10 @@ See [remote control](../manual/remote-control.md) for the relay.
 - `pic doctor [--json]`: update the workspace's journal when older pics keep it open: names each,
   stops the older pics in the way and migrates it; a journal a newer pic wrote is only reported. See
   [pic doctor](../manual/doctor.md).
+
+- `pic update [--status] [--force] [--full]`: pull trunk into a source checkout, build the release binary, run
+  a smoke set of the release tests (`--full`: all of them) and, only if all of it passed, install the binary over this pic. `--status` says
+  what happened last. See [updates](../manual/updates.md).
 
 ### Internal commands
 

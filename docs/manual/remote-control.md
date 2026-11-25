@@ -82,8 +82,9 @@ command works too: `pic send '{"type":"steer","message":"look at the tests"}'`.
 
 `pic send prompt TEXT` follows Pi's rules for a prompt sent while the agent is busy: with
 `"streamingBehavior":"steer"` (or `"followUp"`) in the JSON form it is a steer (or a follow-up), and
-without it, it is refused while a request runs. Sent while nothing runs, it waits like a follow-up
-and runs after the next request that runs there; pic starts nothing to run it.
+without it, it is refused while a request runs. Sent while nothing runs, pic starts a request there
+for it, unless `grapevine.wake` is false, and then it waits like a follow-up and runs after the next
+request that runs there ([peers](peers.md)).
 
 `pic send` prints the message's state and its key, and returns as soon as the message is saved;
 `--wait` waits for it to be delivered and prints the response the running pic gave. The pic running
@@ -279,6 +280,11 @@ same way.
   The models offered are the ones with a key on the computer.
 - See how full the context is, the tokens used and the cost so far, beside those buttons; they
   update when a request ends.
+- See every key and sign-in on the computer, as `/auth` lists them: their state, what is left and
+  how old that is, when they expire, and which one the conversation uses. Choose the key the
+  conversation's next request goes with, or make one the provider's for every conversation; run
+  the free checks; and choose a [profile](models.md#profiles). The phone never sees a key: it
+  cannot read, add or remove one, nor change a rule or an expiry.
 - Rename the conversation, and compact it now (the menu at the top right). Compacting waits for no
   request: while one runs it is refused, where Pi's `/compact` would stop the request first.
 - Delete a conversation: swipe it left in the list, or choose Delete in its … menu or the

@@ -15,6 +15,7 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `thinkingLevel:MODEL` | level | none | the thinking level saved for one model, used before `defaultThinkingLevel` |
 | `passphraseCommand` | shell command | none | prints the credential store's passphrase (its first line) instead of asking on the terminal; `PIC_PASSPHRASE_COMMAND` wins |
 | `activeKey:PROVIDER` | label | none | the key PROVIDER's requests use (`default`, a stored name, `env`, `file`); `pic auth use` and `/auth` set it |
+| `profile:NAME` | JSON | none | a profile: `{"model": "provider/id", "key": LABEL, "thinking": LEVEL}`, the last two optional; `pic profiles set` writes it |
 | `keyExpiryWarnDays` | number | 7 | how many days before a key's expiry pic warns of it |
 | `keyFor:PATTERN` | label | none | a rule: the models PATTERN (`provider/id`, `*` for any part) matches use that key of their provider; `pic auth use … --for`, `b` in `/auth` and `set_model_credential` set it |
 | `hideThinking` | true, false | false | show a one-line marker instead of the reply's thinking (Ctrl+T toggles it) |
@@ -30,6 +31,8 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `fullscreenCopyOnSelect` | true, false | true | copy a mouse selection to the clipboard |
 | `hyperlinks` | auto, on, off | auto | links in the terminal interface; auto is on except where the terminal is known to show or drop them, and inside tmux before 3.4; in Apple's Terminal the address is printed and a mouse click still opens it |
 | `fullscreenWheelScrollLines` | auto, 1, 2, 3, 5, 10 | auto | lines per mouse wheel step |
+| `autoUpdate` | true, false | true | the terminal interface starts `pic update --auto` in the background: [updates](../manual/updates.md) |
+| `autoUpdate.source` | path | pic's own clone in `~/.pic/src` | the trunk checkout `pic update` pulls and builds in |
 | `mouse` | auto, on, off | auto | fullscreen captures the mouse (wheel, selection, link clicks); off leaves it to the terminal; auto is on except in Apple's Terminal; `/mouse` or Alt+M for one session |
 | `mouseNoticeShown` | true | unset | set when pic has said once that it leaves the mouse to Apple's Terminal; unset it to see the line again |
 | `skillBudget` | characters | 1% of the model's context window x 4 | the most the system prompt's skill list may take; 0 is no limit; see Skills in `pic help prompts-and-skills` |
@@ -55,8 +58,8 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `remote.invite` | string | unset | the invitation the relay needs to make this computer's mailbox; `pic settings remote.invite INVITE` |
 | `loops.tool` | true, false | true | `wake` is among the default tools: the model may start a monitor, and a loop or a goal once you agree ([loops](../manual/loops.md)); false leaves it out |
 | `grapevine.sendMessage` | true, false | true | `send_message` is among the default tools; false leaves it out (`--tools +send_message` still adds it) |
-| `grapevine.wake` | true, false | false | a `send_message` to a conversation with nothing running starts a `pic run` there; off, it waits for a request ([peers](../manual/peers.md)) |
+| `grapevine.wake` | true, false | true | a `send_message` to a conversation with nothing running starts a request there; false, it waits for one ([peers](../manual/peers.md)) |
 | `grapevine.maxHops` | number | 8 | a message that has passed through more conversations than this is refused |
-| `grapevine.maxWakes` | number | 3 | requests messages may start in a conversation since a person last prompted there; more are refused |
+| `grapevine.maxWakes` | number | 0 | requests messages may start in a conversation since a person last prompted there; more are refused; 0, unset or a huge number: no limit |
 | `remote.phonePairing` | on, off | on | whether a paired phone may add a device (Add a device, approved on that phone); off: pairing at the computer only |
 | `remote.notify` | all, remote, off | all | which finished requests notify paired phones: every one, only those a phone started or steered, or none |

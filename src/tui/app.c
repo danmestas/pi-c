@@ -374,6 +374,7 @@ typedef struct {
     int rc_x;             /* the footer's "/rc" starts at this column; -1: not drawn (a click there opens /rc) */
     char up_exe[PATH_MAX], up_stamp[128], up_seen[128];
     long up_next, up_since;
+    long up_kick;         /* when pic update --auto is next started (monotonic ms) */
     int up_ready;         /* the notice is up, for good */
     int up_want;          /* /restart: 1 waits for the reply to end; the loop then quits and restarts */
     int restart;          /* the loop ended to start the new pic on this conversation */
@@ -4281,10 +4282,56 @@ static int has_text(const char *hay, const char *needle) {
 /* /model NAME: one clear match switches at once (the one exact match among models with a key, else
  * among all; else the only model with a key whose name has NAME in it, else the only model that matches);
  * several open the picker on them, ranked; none opens it saying so. /model alone opens it. */
+/* /model NAME for a profile's NAME: its model, and its key and thinking level. 1 when it was one. */
+static int model_profile(app *a, const char *name) {
+    char *data = strchr(name, '/') ? NULL : cl_ask("get_profiles", "", NULL, 0), path[96], *model = NULL, *cred = NULL, *level = NULL;
+    int found = 0;
+    for (int i = 0; data && i < 256 && !found; i++) {
+        char *n;
+        (void)snprintf(path, sizeof path, "$.profiles[%d].name", i);
+        if (!(n = cl_get(data, path))) {
+            break;
+        }
+        if (strcmp(n, name) == 0) {
+            found = 1;
+            (void)snprintf(path, sizeof path, "$.profiles[%d].model", i);
+            model = cl_get(data, path);
+            (void)snprintf(path, sizeof path, "$.profiles[%d].credential", i);
+            cred = cl_get(data, path);
+            (void)snprintf(path, sizeof path, "$.profiles[%d].thinking", i);
+            level = cl_get(data, path);
+        }
+        free(n);
+    }
+    if (found && model) {
+        const char *colon = cred ? strchr(cred, ':') : NULL;
+        (void)snprintf(a->model, sizeof a->model, "%s", model);
+        if (colon) {
+            (void)snprintf(a->key_run_provider, sizeof a->key_run_provider, "%.*s", (int)(colon - cred), cred);
+            (void)snprintf(a->key_run, sizeof a->key_run, "%s", colon + 1);
+            (void)pic_cred_override(a->key_run_provider, a->key_run);
+        }
+        if (level && *level) {
+            (void)snprintf(a->think_level, sizeof a->think_level, "%s", level);
+        }
+        a->key_seg_at = 0;
+        notice(a, DIM, "profile %s: %s%s%s%s%s, from the next message", name, model, colon ? ", key " : "", colon ? colon + 1 : "",
+               level && *level ? ", thinking " : "", level && *level ? level : "");
+    }
+    free(model);
+    free(cred);
+    free(level);
+    free(data);
+    return found;
+}
+
 static void model_command(app *a, const char *arg) {
     int pick = -1, keyed = 0, any = 0, models = 0, keyed_at = -1, any_at = -1, only = -1, usable = 0, usable_at = -1;
     if (!*arg) {
         open_models(a, NULL);
+        return;
+    }
+    if (model_profile(a, arg)) {
         return;
     }
     load_models_in(a, 1, 1);
@@ -11432,14 +11479,47 @@ static void up_start(app *a) {
     if (p->self_path && p->file_stamp && p->self_path(a->up_exe, sizeof a->up_exe) == 0 &&
         p->file_stamp(a->up_exe, a->up_stamp, sizeof a->up_stamp) == 0) {
         a->up_next = now_ms() + up_ms(UP_EVERY_MS);
+        a->up_kick = now_ms() + 5000; /* a few seconds after the screen is up */
         return;
     }
     a->up_exe[0] = a->up_stamp[0] = '\0'; /* no way to tell: nothing to watch */
 }
 
+/* pic update --auto, detached (a grandchild, so nothing is left to reap): it pulls trunk, builds, tests and
+ * installs over this file when it is green. It decides for itself whether autoUpdate, offline or the last
+ * look says to do nothing; started now and every ten minutes. */
+static void up_kick(app *a) {
+    pid_t pid;
+    if (getenv("PIC_NO_AUTO_UPDATE")) { /* the tests' seam: no clone or build from a test's pic */
+        return;
+    }
+    a->up_kick = now_ms() + 600000;
+    pid = fork();
+    if (pid == 0) {
+        if (fork() == 0) {
+            int dn = open("/dev/null", O_RDWR);
+            const char *argv[] = {a->o->self, "update", "--auto", NULL};
+            (void)setsid();
+            if (dn >= 0) {
+                (void)dup2(dn, 0);
+                (void)dup2(dn, 1);
+                (void)dup2(dn, 2);
+            }
+            execv(a->o->self, (char *const *)(void *)(uintptr_t)argv);
+        }
+        _exit(0);
+    }
+    if (pid > 0) {
+        (void)waitpid(pid, NULL, 0);
+    }
+}
+
 static void up_tick(app *a) {
     char now[128];
     long t;
+    if (a->up_kick && now_ms() >= a->up_kick && !a->working && !a->bash.running) {
+        up_kick(a);
+    }
     if (!a->up_stamp[0] || a->up_ready || a->working || a->bash.running || (t = now_ms()) < a->up_next) {
         return;
     }
@@ -11691,6 +11771,9 @@ int pic_tui_main(const pic_tui_options *o) {
         }
         if (a.wk_n && (timeout < 0 || timeout > 1000)) {
             timeout = 1000; /* the footer's countdown */
+        }
+        if (a.up_kick && (timeout < 0 || timeout > 1000)) {
+            timeout = 1000; /* the next pic update --auto */
         }
         if (a.up_stamp[0] && !a.up_ready) {
             long w = a.up_next - now_ms() + 1; /* the next look at pic's own file */
