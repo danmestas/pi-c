@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "ask.h"
 #include "attach.h"
 #include "cred.h"
 #include "inbox.h"
@@ -67,6 +68,8 @@ typedef struct {
     size_t live_head;         /* the file's header line */
     char *live;               /* the text read so far: what went out, then a cut character */
     size_t live_len, live_sent, live_cap;
+    /* asks (ask.h): the newest version shown; -1 until the first pass shows the open ones */
+    long long ask_version;
 } att_state;
 
 #define ATT_GONE_MS 2000
@@ -555,6 +558,66 @@ static int att_entries(att_state *a) {
     return rc;
 }
 
+/* The questions this conversation waits on a person for, opened since the last pass (the open
+ * ones at the first), in this pass's read transaction: Pi's extension_ui_request for each in
+ * JSON, a line in text. Bounded by the version index; pic remote has its own (rmt_ask_check). */
+static int att_asks(att_state *a) {
+    sqlite3_stmt *q = NULL;
+    char *list;
+    int rc = 0;
+    if (a->emit) {
+        return 0;
+    }
+    list = a->ask_version < 0 ? pic_ask_list(a->s, a->sid, -1, 100) : pic_ask_list(a->s, NULL, a->ask_version, 100);
+    if (!list) {
+        return att_sql_fail(a);
+    }
+    if (sqlite3_prepare_v2(a->s->db,
+                           "SELECT json_patch(json_object('type', 'extension_ui_request', 'id', CAST(json_extract(value, '$.id') AS TEXT),"
+                           " 'method', json_extract(value, '$.kind'), 'title', json_extract(value, '$.title')), json_object('message',"
+                           " json_extract(value, '$.body'), 'options', json_extract(value, '$.options'), 'placeholder',"
+                           " json_extract(value, '$.placeholder'), 'expiresMs', json_extract(value, '$.expiresMs'))),"
+                           " json_extract(value, '$.id'), json_extract(value, '$.title'), json_extract(value, '$.version')"
+                           " FROM json_each(?1) WHERE json_extract(value, '$.session') = ?2 AND json_extract(value, '$.state') = 'open'",
+                           -1, &q, NULL) != SQLITE_OK) {
+        free(list);
+        return att_sql_fail(a);
+    }
+    sqlite3_bind_text(q, 1, list, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 2, a->sid, -1, SQLITE_STATIC);
+    while (rc == 0 && sqlite3_step(q) == SQLITE_ROW) {
+        if (a->o->text) {
+            char id[24];
+            (void)snprintf(id, sizeof id, "%lld", (long long)sqlite3_column_int64(q, 1));
+            rc = att_note(a, "  ?    %s  (pic answer %s VALUE)", (const char *)sqlite3_column_text(q, 2), id);
+        } else {
+            rc = att_out(a, (const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    {
+        long long top = a->ask_version < 0 ? 0 : a->ask_version;
+        if (sqlite3_prepare_v2(a->s->db, "SELECT coalesce(max(json_extract(value, '$.version')), 0) FROM json_each(?1)", -1, &q, NULL) ==
+            SQLITE_OK) {
+            sqlite3_bind_text(q, 1, list, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int64(q, 0) > top) {
+                top = sqlite3_column_int64(q, 0);
+            }
+        }
+        sqlite3_finalize(q);
+        if (a->ask_version < 0) { /* the open ones shown: what changes from now on, by version */
+            if (sqlite3_prepare_v2(a->s->db, "SELECT coalesce(max(version), 0) FROM pic_ask", -1, &q, NULL) == SQLITE_OK &&
+                sqlite3_step(q) == SQLITE_ROW) {
+                top = sqlite3_column_int64(q, 0);
+            }
+            sqlite3_finalize(q);
+        }
+        a->ask_version = top;
+    }
+    free(list);
+    return rc;
+}
+
 /* One pass over what was committed since the last. */
 static int att_sync(att_state *a) {
     int rc;
@@ -568,6 +631,9 @@ static int att_sync(att_state *a) {
     }
     if (rc == 0 && !a->capped) {
         rc = att_maybe_end(a);
+    }
+    if (rc == 0) {
+        rc = att_asks(a);
     }
     if (rc == 0) {
         sqlite3_stmt *q = NULL;
@@ -828,6 +894,37 @@ static int att_send(att_state *a, const char *text) {
     if (!*text) {
         return 0;
     }
+    if (text[0] == '{') { /* Pi's extension_ui_response answers the ask with its id (ask.h) */
+        long long ask = 0;
+        char *value = NULL, *standing = NULL;
+        if (sqlite3_prepare_v2(a->s->db,
+                               "SELECT CAST(json_extract(?1, '$.id') AS INTEGER), CASE WHEN json_type(?1, '$.cancelled') = 'true' THEN 'null'"
+                               " WHEN json_type(?1, '$.confirmed') IN ('true', 'false') THEN json_type(?1, '$.confirmed')"
+                               " ELSE ?1 -> '$.value' END WHERE json_valid(?1) AND json_extract(?1, '$.type') = 'extension_ui_response'",
+                               -1, &q, NULL) != SQLITE_OK) {
+            return att_sql_fail(a);
+        }
+        sqlite3_bind_text(q, 1, text, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            ask = sqlite3_column_int64(q, 0);
+            value = sqlite3_column_type(q, 1) == SQLITE_NULL ? NULL : strdup((const char *)sqlite3_column_text(q, 1));
+            if (!value) {
+                value = strdup("");
+            }
+        }
+        sqlite3_finalize(q);
+        if (value) {
+            rc = pic_ask_answer(a->s, ask, value, "attach", &standing);
+            if (rc == PIC_ASK_ALREADY) {
+                fprintf(stderr, "pic: attach: question %lld was answered already: %s\n", ask, standing ? standing : "");
+            } else if (rc != PIC_ASK_ANSWERED) {
+                fprintf(stderr, "pic: attach: %s\n", a->s->err);
+            }
+            free(standing);
+            free(value);
+            return rc < 0 ? -1 : 0;
+        }
+    }
     if (text[0] == '{' && !a->child) { /* Pi's prompt while nothing runs starts a request, as a line of text does */
         char *message = NULL;
         if (sqlite3_prepare_v2(a->s->db,
@@ -1082,6 +1179,7 @@ int pic_attach_main(const pic_attach_options *o) {
     memset(&a, 0, sizeof a);
     a.o = o;
     a.s = &st;
+    a.ask_version = -1;
     if (pic_open_narrow(a.s, o->db) != 0 || pic_sqlar_register(a.s->db) != 0 || pic_transform_register(a.s->db) != 0 ||
         pic_session_resolve(a.s, o->session, a.sid, sizeof a.sid) != 0 || att_start(&a) != 0) {
         fprintf(stderr, "pic: attach: %s\n", a.s->err[0] ? a.s->err : "cannot read the journal");

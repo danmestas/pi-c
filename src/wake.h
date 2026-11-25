@@ -102,6 +102,9 @@ int pic_wake_set(pic_store *s, long long id, const char *action, const char *why
  * Fault point wake_decide: arrival 1 before the commit, 2 after. 0; 1 when it is not waiting for
  * an OK (s->err); -1. */
 int pic_wake_decide(pic_store *s, long long id, int approve);
+/* The same, by BY ("user", "cli", "remote:DEVICE"), which closes its ask (ask.h, key wake:ID) in
+ * that transaction: 0 decided by this call; 2 decided so already; 1 not waiting (s->err); -1. */
+int pic_wake_answer(pic_store *s, long long id, int approve, const char *by);
 
 /* /stop: every active wake of SESSION paused, how many in *count. 0 or -1. */
 int pic_wake_pause_all(pic_store *s, const char *session, const char *why, int *count);

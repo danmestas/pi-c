@@ -391,6 +391,9 @@ typedef struct {
     int up_want;          /* /restart: 1 waits for the reply to end; the loop then quits and restarts */
     int restart;          /* the loop ended to start the new pic on this conversation */
     char wk_asked[8][16]; /* the wakes whose OK was asked for here already (OV_APPROVE) */
+    long long ask_shown[16]; /* the asks (get_asks) put to the person here already (OV_ASK) */
+    char ask_kind[16];       /* the open OV_ASK's: confirm, select or input */
+    long ask_at;             /* when the asks were read (monotonic ms) */
     int wk_n, wk_seen;    /* wk_seen: the list has been read once, so a change is news */
     long wk_at;           /* when it was read (monotonic ms) */
     long long wk_skew;    /* the wakes' clock less this monotonic one */
@@ -435,7 +438,7 @@ typedef struct {
 #define QUIT_WINDOW_MS 800
 
 enum { OV_NONE, OV_SCOPED, OV_THINKING, OV_TREE, OV_TRUST, OV_SHARE, OV_SUMMARY, OV_THEME, OV_FORK, OV_LOGIN, OV_LOGIN_PROVIDER,
-       OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM, OV_REMOTE, OV_WAKES, OV_APPROVE };
+       OV_REWIND, OV_REWIND_MODE, OV_REWIND_CONFIRM, OV_REMOTE, OV_WAKES, OV_APPROVE, OV_ASK };
 /* /login's steps after the overlays: a key, the store's passphrase (new, and again), a sign-in. */
 enum { LG_NONE, LG_KEY, LG_PASS, LG_PASS_NEW, LG_PASS_AGAIN, LG_WAIT, LG_OFFER };
 
@@ -4785,7 +4788,9 @@ static void ov_add(app *a, const char *label, const char *id, int on) {
     a->ov_n++;
 }
 
-static int ov_filterable(const app *a) { return a->ov == OV_SCOPED || a->ov == OV_TREE || a->ov == OV_LOGIN_PROVIDER; }
+static int ov_filterable(const app *a) {
+    return a->ov == OV_SCOPED || a->ov == OV_TREE || a->ov == OV_LOGIN_PROVIDER || (a->ov == OV_ASK && strcmp(a->ask_kind, "confirm") != 0);
+}
 
 /* The rows that match the filter, best first (all, in order, with none). */
 static void ov_refilter(app *a) {
@@ -6736,6 +6741,112 @@ static void wk_refresh(app *a, int fire, int tell) {
     }
 }
 
+/* ---- asks: a question the conversation waits on a person for (get_asks, answer_ask) ---------- */
+
+/* The person's answer to ask ID: VALUE is JSON. */
+static void ask_answer(app *a, const char *id, const char *value) {
+    char err[PIC_ERR_CAP] = "", *members, *data, *state;
+    size_t n = strlen(id) + strlen(value) + 24;
+    if (!(members = malloc(n))) {
+        return;
+    }
+    (void)snprintf(members, n, "\"ask\":%s,\"value\":%s", id, value);
+    data = cl_ask("answer_ask", members, err, sizeof err);
+    free(members);
+    if (!data) {
+        notice(a, RED, "question %s: %s", id, err);
+        return;
+    }
+    state = jget(a, data, "$.state");
+    if (state && strcmp(state, "already_answered") == 0) {
+        char *by = jget(a, data, "$.standing.answeredBy");
+        notice(a, YELLOW, "question %s was answered already%s%s", id, by ? " by " : "", by ? by : "");
+        free(by);
+    } else {
+        notice(a, DIM, "answered");
+    }
+    free(state);
+    free(data);
+    a->ask_at = 0;
+}
+
+/* The asks of this conversation, every 2 s: one not put to the person here yet opens OV_ASK when
+ * nothing else is open. A loop's or goal's OK has its own prompt (OV_APPROVE). */
+static void ask_tick(app *a) {
+    char *m, *data, path[64];
+    if (now_ms() - a->ask_at < 2000 || !a->conversation[0] || a->ov || a->sp.on || a->au.on || a->mp_open) {
+        return;
+    }
+    a->ask_at = now_ms();
+    m = cl_member("session", a->conversation);
+    data = m ? cl_ask("get_asks", m, NULL, 0) : NULL;
+    free(m);
+    if (!data) {
+        return;
+    }
+    for (int i = 0; i < 100; i++) {
+        char *id, *kind, *title, *wake, *body;
+        long long aid;
+        int seen = 0;
+        (void)snprintf(path, sizeof path, "$.asks[%d].id", i);
+        if (!(id = jget(a, data, path))) {
+            break;
+        }
+        aid = strtoll(id, NULL, 10);
+        (void)snprintf(path, sizeof path, "$.asks[%d].wake", i);
+        wake = jget(a, data, path);
+        for (int k = 0; k < 16; k++) {
+            seen |= a->ask_shown[k] == aid;
+        }
+        if (wake || seen) {
+            free(wake);
+            free(id);
+            continue;
+        }
+        memmove(a->ask_shown + 1, a->ask_shown, 15 * sizeof a->ask_shown[0]);
+        a->ask_shown[0] = aid;
+        (void)snprintf(path, sizeof path, "$.asks[%d].kind", i);
+        kind = jget(a, data, path);
+        (void)snprintf(path, sizeof path, "$.asks[%d].title", i);
+        title = jget(a, data, path);
+        (void)snprintf(path, sizeof path, "$.asks[%d].body", i);
+        body = jget(a, data, path);
+        (void)snprintf(a->ask_kind, sizeof a->ask_kind, "%s", kind ? kind : "");
+        {
+            char head[300];
+            (void)snprintf(head, sizeof head, "%.150s%s%.140s", title ? title : "", body ? ": " : "", body ? body : "");
+            ov_open(a, OV_ASK, head,
+                    strcmp(a->ask_kind, "confirm") == 0  ? "y yes \xc2\xb7 n no \xc2\xb7 esc later (pic answer, or the phone)"
+                    : strcmp(a->ask_kind, "select") == 0 ? "type to filter \xc2\xb7 enter choose \xc2\xb7 esc later (pic answer, or the phone)"
+                                                         : "type the answer \xc2\xb7 enter send \xc2\xb7 esc later (pic answer, or the phone)");
+        }
+        if (strcmp(a->ask_kind, "confirm") == 0) {
+            ov_add(a, "Yes", "true", 0);
+            ov_add(a, "No", "false", 0);
+        } else if (strcmp(a->ask_kind, "select") == 0) {
+            for (int o = 0; o < 32; o++) {
+                char *opt, *quoted;
+                (void)snprintf(path, sizeof path, "$.asks[%d].options[%d]", i, o);
+                if (!(opt = jget(a, data, path))) {
+                    break;
+                }
+                quoted = cl_member("v", opt); /* "v":"OPTION": the option as JSON after the colon */
+                ov_add(a, opt, quoted ? quoted + 4 : opt, 0);
+                free(quoted);
+                free(opt);
+            }
+        }
+        ov_refilter(a);
+        a->ov_data = strdup(id);
+        free(kind);
+        free(title);
+        free(body);
+        free(id);
+        break;
+    }
+    free(data);
+}
+
 static void wk_tick(app *a) {
     /* every 2 s while this conversation has loops (the footer counts down); else every 15 s, which is
      * how soon another conversation's due loop fires here when nothing else is open */
@@ -7157,6 +7268,23 @@ static void share_run(app *a) {
 static void ov_enter(app *a) {
     int row = a->ov_m ? (int)a->ov_order[a->ov_sel] : -1;
     char id[200];
+    if (a->ov == OV_ASK && (row >= 0 || strcmp(a->ask_kind, "input") == 0)) {
+        char ask[24], *value = NULL;
+        (void)snprintf(ask, sizeof ask, "%s", a->ov_data ? a->ov_data : "0");
+        if (strcmp(a->ask_kind, "input") == 0) {
+            char *m = cl_member("v", a->ov_filter);
+            value = m ? strdup(m + 4) : NULL;
+            free(m);
+        } else {
+            value = strdup(a->ov_id[row]);
+        }
+        ov_free(a);
+        if (value) {
+            ask_answer(a, ask, value);
+        }
+        free(value);
+        return;
+    }
     if (row < 0) {
         return;
     }
@@ -7347,7 +7475,7 @@ static void overlay_lines(app *a, tui_lines *tail) {
             add_fit(tail, DIM, line, a->cols);
         }
     }
-    if (a->ov_m == 0) {
+    if (a->ov_m == 0 && !(a->ov == OV_ASK && !a->ov_n)) {
         add_fit(tail, DIM, a->ov_n ? "  nothing matches" : "  nothing to show", a->cols);
     } else if (a->ov_m > 10) {
         (void)snprintf(line, sizeof line, "  (%d/%zu)", a->ov_sel + 1, a->ov_m);
@@ -7507,6 +7635,13 @@ static void overlay_key(app *a, const tui_key *k) {
             }
         } else if (a->ov == OV_WAKES) {
             wk_key(a, k->text[0]);
+        } else if (a->ov == OV_ASK && strcmp(a->ask_kind, "confirm") == 0) { /* y / n */
+            char ask[24];
+            (void)snprintf(ask, sizeof ask, "%s", a->ov_data ? a->ov_data : "0");
+            if (k->text[0] == 'y' || k->text[0] == 'Y' || k->text[0] == 'n' || k->text[0] == 'N') {
+                ov_free(a);
+                ask_answer(a, ask, k->text[0] == 'y' || k->text[0] == 'Y' ? "true" : "false");
+            }
         } else if (a->ov == OV_APPROVE) { /* y / n */
             char name[16];
             (void)snprintf(name, sizeof name, "%s", a->ov_data ? a->ov_data : "");
@@ -12082,6 +12217,7 @@ int pic_tui_main(const pic_tui_options *o) {
         rcp_tick(&a);
         fw_tick(&a);
         wk_tick(&a);
+        ask_tick(&a);
         kp_tick(&a);
         stg_tick(&a);
         au_tick(&a);

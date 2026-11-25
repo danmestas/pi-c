@@ -1257,7 +1257,7 @@ PNG_B64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH
 GIF_B64='R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
 script "$T/ph1" <<EOS
 send {"type":"sessions"}
-expect "features":["images"]
+expect "features":["images","asks"]
 send {"type":"sync","session":"$SESSI","seq":-1}
 expect "running":false
 cmd k-img-bad-00000001 {"type":"command","session":"$SESSI","key":"k-img-bad-00000001","payload":{"type":"prompt","message":"not one","images":[{"type":"image","data":"aGVsbG8=","mimeType":"image/png"}]}}
@@ -1461,7 +1461,7 @@ printf 'PASS: a subscription the push service says is gone ends; nothing more is
 # stops one; one of another conversation is refused; a loop that comes to need a person is one
 # notification.
 mkdir "$T/plog2"
-"$SERVER" "$T/pport2" "$T/plog2" 300 status:201:- status:201:- status:201:- &
+"$SERVER" "$T/pport2" "$T/plog2" 300 status:201:- status:201:- status:201:- status:201:- status:201:- &
 bg $!
 i=0; until [ -s "$T/pport2" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "push service 2 did not start"; sleep 0.05; done
 EP2="http://127.0.0.1:$(cat "$T/pport2")/push/ph1"
@@ -1513,6 +1513,34 @@ sleep 1.5
 [ "$(ls "$T/plog2" | grep -c '\.req$')" = 2 ] || fail "loops: $(ls "$T/plog2") pushes, not 2"
 pic check > /dev/null || fail "loops: integrity"
 printf 'PASS: pic remote fires loops with the terminal closed; the phone lists, pauses, resumes and stops them; one that needs you is a notification\n'
+# Asks (docs/dev/asks.md): a question the conversation waits on reaches the phone as an ask record
+# and one notification, and is in get_state's asks; the phone answers it once: an answer that is
+# not one is refused, a second is already_answered with the first, and the close is an ask record.
+NOW=$(($(date +%s) * 1000))
+q "INSERT INTO pic_ask(ask_key, session_id, kind, title, spec, created_ms, expires_ms, state, version) VALUES('test:1', '$SIDL', 'select', 'Which branch?', '{\"options\":[\"main\",\"dev\"]}', $NOW, $NOW + 600000, 'open', (SELECT coalesce(max(version), 0) + 1 FROM pic_ask))"
+AID=$(q "SELECT id FROM pic_ask WHERE ask_key = 'test:1'")
+await "$T/plog2/3.req" 'Content-Length'
+"$PHONE" "$T/ph1" pushread "$T/plog2/3.req" | grep -qF '"body":"Waits for you: Which branch?"' ||
+    fail "asks: push: $("$PHONE" "$T/ph1" pushread "$T/plog2/3.req")"
+script "$T/ph1" <<EOS
+seen {"type":"ask","session":"$SESSL","payload":{"id":$AID,"kind":"select","title":"Which branch?"
+cmd k-ask-state-000001 {"type":"command","session":"$SESSL","key":"k-ask-state-000001","payload":{"type":"get_state"}}
+expect "asks":[{"id":$AID,
+send {"type":"answer","session":"$SESSL","key":"k-ask-answer-00000","payload":{"id":999999,"value":"dev"}}
+expect "code":"no_ask"
+send {"type":"answer","session":"$SESSL","key":"k-ask-answer-00001","payload":{"id":$AID,"value":"other"}}
+expect "code":"bad_answer"
+send {"type":"answer","session":"$SESSL","key":"k-ask-answer-00002","payload":{"id":$AID,"value":"dev"}}
+expect {"type":"answered","key":"k-ask-answer-00002","session":"$SESSL","payload":{"id":$AID,"value":"dev"}}
+send {"type":"answer","session":"$SESSL","key":"k-ask-answer-00003","payload":{"id":$AID,"value":"main"}}
+expect {"type":"already_answered","key":"k-ask-answer-00003","session":"$SESSL","payload":{"id":$AID,"state":"answered","value":"dev","answeredBy":"remote:
+seen "state":"answered","version":
+EOS
+done_ok $PR "asks: phone"
+[ "$(q "SELECT state, answer, answered_by LIKE 'remote:%' FROM pic_ask WHERE id = $AID")" = 'answered|"dev"|1' ] || fail "asks: row: $(q "SELECT * FROM pic_ask WHERE id = $AID")"
+sleep 1.5
+[ "$(ls "$T/plog2" | grep -c '\.req$')" = 3 ] || fail "asks: $(ls "$T/plog2") pushes, not 3"
+printf 'PASS: a question reaches the phone as an ask and a notification, is in get_state, and is answered once from the phone\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 

@@ -146,6 +146,10 @@ works beside the pic that runs it, the terminal included.
   `pic loop pause|resume|stop ID` acts on one (`L1`), and `pic loop approve|decline ID` answers one
   the model asked for; `pic loop fire` fires what is due now and
   starts its requests, as an open terminal and `pic remote` do on their own.
+- `pic answer [--json]`: the questions conversations here wait on a person for
+  ([questions](../manual/questions.md)), one a line: id, conversation, kind, title and options.
+  `pic answer ID VALUE` answers one; VALUE is `true`, `false`, one of the options, or text. A
+  question answered already is refused with the answer that stands.
 - `pic monitor [--session ID] [--done] [--restart] COMMAND`: a monitor
   ([monitors](../manual/loops.md#monitors)): COMMAND runs in the workspace, detached, and each new
   line it prints wakes the conversation (`--done`: once, when it exits). `pic loop` lists monitors

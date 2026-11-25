@@ -67,7 +67,7 @@ Generated; do not edit between the markers.
 <!-- tiers:begin -->
 | Tier | Files |
 |---|---|
-| core | 57 |
+| core | 59 |
 | bundled | 82 |
 | client | 40 |
 | root | 1 |
@@ -77,6 +77,8 @@ Generated; do not edit between the markers.
 |---|---|---|---|---|
 | `src/anthropic.c` | bundled | provider | vendor | Anthropic stream decoding, its neutral form and cache_control; pure over a provider interface |
 | `src/anthropic.h` | bundled | provider | vendor | Anthropic adapter interface |
+| `src/ask.c` | core | - | durability | asks: a question a conversation puts to a person, kept in pic_ask, answered once by any client; a wake's OK is one |
+| `src/ask.h` | core | - | durability | ask interface: open, answer once, wait, the list and its commands |
 | `src/attach.c` | bundled | inbox | pi | pic attach: a read-only view of a conversation rebuilt from committed rows, and its stdin to the inbox |
 | `src/attach.h` | bundled | inbox | pi | pic attach interface |
 | `src/bash.c` | core | - | os | the bash tool: launches and supervises a command, records it |

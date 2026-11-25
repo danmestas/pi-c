@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "anthropic.h"
+#include "ask.h"
 #include "attach.h"
 #include "commands.h"
 #include "gemini.h"
@@ -2495,6 +2496,75 @@ static int print_wakes(pic_store *s, const char *session, int all, int json, con
     return 0;
 }
 
+/* pic answer: the questions conversations wait on a person for (ask.h). Alone, the open ones of
+ * every conversation ([--json]); ID VALUE answers one, VALUE read as JSON (true, false, null,
+ * "text") when it is JSON and as text otherwise. The narrow open: no lease. */
+static int answer_command(const char *db, int argc, char **argv) {
+    pic_store s;
+    int json = argc >= 1 && strcmp(argv[0], "--json") == 0, rc = 1;
+    if ((argc != 2 || argv[0][0] == '-') && !(argc == 0 || (argc == 1 && json))) {
+        return usage();
+    }
+    if (pic_open_narrow(&s, db) != 0) {
+        fprintf(stderr, "pic: %s\n", s.err);
+        pic_close(&s);
+        return 1;
+    }
+    if (argc < 2) {
+        char *list = pic_ask_list(&s, NULL, -1, 100);
+        sqlite3_stmt *q = NULL;
+        if (!list) {
+            fprintf(stderr, "pic: %s\n", s.err);
+        } else if (json) {
+            printf("%s\n", list);
+            rc = 0;
+        } else if (sqlite3_prepare_v2(s.db,
+                                      "SELECT json_extract(value, '$.id'), json_extract(value, '$.session'), json_extract(value, '$.kind'),"
+                                      " json_extract(value, '$.title'), coalesce((SELECT group_concat(o.value, ' | ') FROM"
+                                      " json_each(value, '$.options') o), '') FROM json_each(?1)",
+                                      -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, list, -1, SQLITE_STATIC);
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                const char *opts = (const char *)sqlite3_column_text(q, 4);
+                printf("%lld  %s  %s  %s%s%s\n", (long long)sqlite3_column_int64(q, 0), (const char *)sqlite3_column_text(q, 1),
+                       (const char *)sqlite3_column_text(q, 2), (const char *)sqlite3_column_text(q, 3), *opts ? "  " : "", opts);
+            }
+            rc = 0;
+        }
+        sqlite3_finalize(q);
+        free(list);
+    } else {
+        char *end, *standing = NULL, *value = NULL;
+        long long id = strtoll(argv[0], &end, 10);
+        sqlite3_stmt *q = NULL;
+        if (*end || id <= 0) {
+            fprintf(stderr, "pic: %s is not an ask's id (pic answer lists them)\n", argv[0]);
+            pic_close(&s);
+            return 2;
+        }
+        if (sqlite3_prepare_v2(s.db, "SELECT iif(json_valid(?1), json(?1), json_quote(?1))", -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, argv[1], -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                value = strdup((const char *)sqlite3_column_text(q, 0));
+            }
+        }
+        sqlite3_finalize(q);
+        rc = value ? pic_ask_answer(&s, id, value, "cli", &standing) : -1;
+        if (rc == PIC_ASK_ANSWERED) {
+            printf("answered %lld\n", id);
+        } else if (rc == PIC_ASK_ALREADY) {
+            fprintf(stderr, "pic: ask %lld was answered already: %s\n", id, standing ? standing : "");
+        } else {
+            fprintf(stderr, "pic: %s\n", s.err[0] ? s.err : "out of memory");
+        }
+        rc = rc == PIC_ASK_ANSWERED ? 0 : 1;
+        free(standing);
+        free(value);
+    }
+    pic_close(&s);
+    return rc;
+}
+
 /* pic loop: loops (wake.h). [--session ID] [EVERY] PROMPT starts one (in a new conversation without
  * --session); alone, the list ([--all] the ended too, [--json]); pause, resume or stop ID; fire: what
  * is due now, as the terminal and pic remote do on their own. The narrow open: no lease. */
@@ -2554,8 +2624,8 @@ static int loop_command(const char *db, const char *workspace, const char *model
                                  strcmp(argv[k], "approve") == 0 || strcmp(argv[k], "decline") == 0)) {
         long long id = 0;
         int decide = strcmp(argv[k], "approve") == 0 || strcmp(argv[k], "decline") == 0;
-        if (pic_wake_resolve(&s, argv[k + 1], &id) != 0 ||
-            (decide ? pic_wake_decide(&s, id, argv[k][0] == 'a') : pic_wake_set(&s, id, argv[k], NULL)) != 0) {
+        if (pic_wake_resolve(&s, argv[k + 1], &id) != 0 || /* % 2: decided so already (2) is done too */
+            (decide ? pic_wake_answer(&s, id, argv[k][0] == 'a', "cli") % 2 : pic_wake_set(&s, id, argv[k], NULL)) != 0) {
             fprintf(stderr, "pic: %s: %s\n", argv[k + 1], s.err);
         } else {
             printf("%s %s\n", strcmp(argv[k], "pause") == 0 ? "paused" : strcmp(argv[k], "resume") == 0 ? "resumed"
@@ -4347,7 +4417,8 @@ static const pic_rpc_command *const rpc_commands[] = {
     &pic_refresh_endpoints_rpc, &pic_get_mcp_servers_rpc, &pic_add_mcp_server_rpc,
     &pic_remove_mcp_server_rpc, &pic_refresh_mcp_servers_rpc, &pic_set_mcp_server_enabled_rpc,
     &pic_get_wakes_rpc, &pic_create_wake_rpc, &pic_pause_wake_rpc, &pic_resume_wake_rpc,
-    &pic_stop_wake_rpc, &pic_pause_wakes_rpc, &pic_approve_wake_rpc, &pic_decline_wake_rpc, &pic_set_codemode_rpc};
+    &pic_stop_wake_rpc, &pic_pause_wakes_rpc, &pic_approve_wake_rpc, &pic_decline_wake_rpc, &pic_set_codemode_rpc,
+    &pic_get_asks_rpc, &pic_answer_ask_rpc};
 
 /* The terminal interface's commands: answered here, in this process, by the registry. */
 static pic_rpc_host tui_host;
@@ -4484,6 +4555,73 @@ static char *main_nest_run(void *state, const char *workspace, const char *tool,
     return out ? out : strdup("no calls");
 }
 
+/* PIC_TEST_ASK (dev builds only): a tool "ask_person", replay-safe, that puts its input {"kind",
+ * "title", "body", "options", "placeholder"} to the person as an ask keyed by its call (ask.h) and
+ * waits for it: "answered: VALUE", or how it closed (test/pic/ask.sh). A replay after a crash finds
+ * the same ask, answered or still open. */
+static pic_tool_def main_ask_tool;
+
+static char *main_ask_run(void *state, const char *workspace, const char *tool, const pic_tool_args *args,
+                          const pic_tool_hooks *h, int *is_error) {
+    pic_store s;
+    sqlite3_stmt *q = NULL;
+    char key[64], sid[64] = "", st[16] = "", *value = NULL, *out = NULL;
+    char *f[5] = {NULL, NULL, NULL, NULL, NULL};
+    long long id = 0;
+    int rc;
+    (void)state;
+    (void)workspace;
+    (void)tool;
+    (void)args;
+    *is_error = 1;
+    if (!h->journal || h->started == NULL || h->started(h->ctx, NULL, 0) != 0) {
+        return NULL;
+    }
+    if (pic_open_narrow(&s, h->journal) != 0) {
+        pic_close(&s);
+        return strdup("ask_person cannot open the journal");
+    }
+    if (sqlite3_prepare_v2(s.db,
+                           "SELECT u.session_id, json_extract(?2, '$.kind'), json_extract(?2, '$.title'), json_extract(?2, '$.body'),"
+                           " json(json_extract(?2, '$.options')), json_extract(?2, '$.placeholder') FROM pic_effect f"
+                           " JOIN pic_entry e ON e.seq = f.entry_seq JOIN pic_submission u ON u.id = e.submission_id WHERE f.id = ?1",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, h->effect);
+        sqlite3_bind_text(q, 2, h->input ? h->input : "{}", -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            (void)snprintf(sid, sizeof sid, "%s", (const char *)sqlite3_column_text(q, 0));
+            for (int i = 0; i < 5; i++) {
+                if (sqlite3_column_type(q, i + 1) != SQLITE_NULL) {
+                    f[i] = strdup((const char *)sqlite3_column_text(q, i + 1));
+                }
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    (void)snprintf(key, sizeof key, "fx:%lld", h->effect);
+    pic_ask_new a = {key, sid, f[0], f[1], f[2], f[3], f[4], 0};
+    if ((rc = pic_ask_open(&s, &a, &id)) != 0) {
+        out = strdup(s.err);
+    } else if ((rc = pic_ask_wait(&s, id, st, sizeof st, &value)) == 1) {
+        (void)pic_ask_withdraw(&s, key);
+        out = strdup("interrupted: the question was withdrawn");
+    } else if (rc == 0) {
+        size_t n = strlen(st) + (value ? strlen(value) : 0) + 16;
+        if ((out = malloc(n))) {
+            (void)snprintf(out, n, "%s: %s", st, value ? value : "null");
+        }
+        *is_error = 0;
+    } else {
+        out = strdup(s.err);
+    }
+    for (int i = 0; i < 5; i++) {
+        free(f[i]);
+    }
+    free(value);
+    pic_close(&s);
+    return out;
+}
+
 static void main_test_tool_register(void) {
     const char *spec = getenv("PIC_TEST_TOOL"), *c1, *c2;
     size_t len;
@@ -4493,6 +4631,13 @@ static void main_test_tool_register(void) {
                                         "{\"type\":\"object\",\"properties\":{}}}",
                                         0, 0, PIC_TIER_EXTERNAL, 0, main_test_on, main_nest_run, NULL};
         (void)pic_tool_register(&main_nest_tool);
+    }
+    if (getenv("PIC_TEST_ASK")) {
+        main_ask_tool = (pic_tool_def){"ask_person",
+                                       "{\"name\":\"ask_person\",\"description\":\"Asks the person.\",\"input_schema\":"
+                                       "{\"type\":\"object\",\"properties\":{}}}",
+                                       1, 0, PIC_TIER_EXTERNAL, 0, main_test_on, main_ask_run, NULL};
+        (void)pic_tool_register(&main_ask_tool);
     }
     if (!spec || !(c1 = strchr(spec, ':')) || !(c2 = strchr(c1 + 1, ':')) || (len = (size_t)(c1 - spec)) == 0 ||
         len >= sizeof main_test_name || strspn(spec, "abcdefghijklmnopqrstuvwxyz_") < len) {
@@ -5036,6 +5181,9 @@ int main(int argc, char **argv) {
     /* Another process's conversation: the narrow open, no lease, no hooks. */
     if (i < argc && strcmp(argv[i], "send") == 0) {
         return send_message_command(argv[0], db, workspace, argc - i - 1, argv + i + 1);
+    }
+    if (i < argc && strcmp(argv[i], "answer") == 0) {
+        return answer_command(db, argc - i - 1, argv + i + 1);
     }
     if (i < argc && (strcmp(argv[i], "loop") == 0 || strcmp(argv[i], "monitor") == 0 || strcmp(argv[i], "goal") == 0)) {
         return loop_command(db, workspace, model, argv[i], argc - i - 1, argv + i + 1);

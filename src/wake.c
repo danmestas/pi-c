@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ask.h"
 #include "inbox.h"
 #include "platform.h"
 #include "wake.h"
@@ -214,7 +215,7 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
     if (every > PIC_WAKE_EXPIRY_MS) {
         return wake_fail(s, 1, "the longest interval is 7d, when a loop ends");
     }
-    if (pic_begin(s) != 0) {
+    if ((s->nest ? pic_begin(s) : pic_begin_outer(s)) != 0) { /* the ask, below, is a savepoint in it */
         return -1;
     }
     if (!w->session || !*w->session) { /* a new, empty conversation for it */
@@ -315,6 +316,30 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
         pic_rollback(s);
         return -1;
     }
+    if (w->ask && !monitor) { /* the person's OK is an ask (ask.h): any client answers it, once */
+        pic_ask_new a;
+        char key[40], title[120], ev[24];
+        long long ask_id = 0;
+        pic_wake_every_text(every, ev, sizeof ev);
+        (void)snprintf(key, sizeof key, "wake:%lld", *id);
+        if (goal) {
+            (void)snprintf(title, sizeof title, "Start goal G%lld?", *id);
+        } else {
+            (void)snprintf(title, sizeof title, "Start loop L%lld, every %s?", *id, ev);
+        }
+        memset(&a, 0, sizeof a);
+        a.key = key;
+        a.session = sid;
+        a.kind = "confirm";
+        a.title = title;
+        a.body = w->prompt;
+        a.expires_ms = now + PIC_WAKE_EXPIRY_MS;
+        if ((rc = pic_ask_open(s, &a, &ask_id)) < 0) {
+            pic_rollback(s);
+            return -1;
+        }
+        s->err[0] = '\0'; /* a journal that keeps no asks: the wake waits as before */
+    }
     if (monitor) { /* its spool, beside the journal */
         char spool[4200];
         wake_spool(s, *id, spool, sizeof spool);
@@ -367,7 +392,7 @@ int pic_wake_set(pic_store *s, long long id, const char *action, const char *why
     long pid = 0;
     const char *to, *sql;
     int rc, asked = 0;
-    if (pic_begin(s) != 0) {
+    if ((s->nest ? pic_begin(s) : pic_begin_outer(s)) != 0) {
         return -1;
     }
     if (sqlite3_prepare_v2(s->db,
@@ -444,6 +469,14 @@ int pic_wake_set(pic_store *s, long long id, const char *action, const char *why
         pic_rollback(s);
         return rc;
     }
+    if (strcmp(to, "ended") == 0 && asked) { /* stopped while it waited for the OK: nobody need answer */
+        char key[40];
+        (void)snprintf(key, sizeof key, "wake:%lld", id);
+        if (pic_ask_withdraw(s, key) != 0) {
+            pic_rollback(s);
+            return -1;
+        }
+    }
     if (pic_commit(s) != 0) {
         pic_rollback(s);
         return -1;
@@ -455,6 +488,11 @@ int pic_wake_set(pic_store *s, long long id, const char *action, const char *why
 }
 
 int pic_wake_decide(pic_store *s, long long id, int approve) {
+    int rc = pic_wake_answer(s, id, approve, "user");
+    return rc == 2 ? 0 : rc;
+}
+
+int pic_wake_answer(pic_store *s, long long id, int approve, const char *by) {
     sqlite3_stmt *q = NULL;
     char session[64] = "", kind[16] = "", *line = NULL, key[64], sender[64], got[64], st[16];
     long long now = pic_wake_now_ms(), every = 0;
@@ -482,7 +520,7 @@ int pic_wake_decide(pic_store *s, long long id, int approve) {
     q = NULL;
     if (done) { /* decided so already: the same answer */
         pic_rollback(s);
-        return 0;
+        return 2;
     }
     if (!asked) {
         rc = wake_fail(s, 1, "it is not waiting for an OK");
@@ -538,6 +576,10 @@ int pic_wake_decide(pic_store *s, long long id, int approve) {
     sqlite3_finalize(q);
     q = NULL;
     if (rc != 0) {
+        goto out;
+    }
+    (void)snprintf(key, sizeof key, "wake:%lld", id);
+    if ((rc = pic_ask_settle(s, key, approve ? "true" : "false", by ? by : "user")) != 0) {
         goto out;
     }
     pic_fault("wake_decide");

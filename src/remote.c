@@ -19,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "ask.h"
 #include "attach.h"
 #include "cred.h"
 #include "http.h"
@@ -61,6 +62,7 @@
 #define RMT_BUSY_MS 250           /* the longest the loop waits for a journal another pic is writing */
 #define RMT_STALL_MS 10000LL      /* a loop tick this long is a stall: logged, and status says so */
 #define RMT_PAGE 200              /* the most journal entries one follow pass sends; the rest next tick */
+#define RMT_ASKS 50               /* the most asks one look reads from a journal; the rest next tick */
 #define RMT_BACKOFF_MAX_MS 60000LL
 #define RMT_JUMP_MS 10000LL       /* a tick this late, or a wall clock this far ahead: a sleep or a stop */
 #define RMT_LIVE_MS 250LL         /* at most one live value this often per phone */
@@ -1488,6 +1490,9 @@ typedef struct {
      * a loop that comes to need a person is told once (and a restart repeats nothing) */
     long long wake_at, wake_seen;
     int wake_init;
+    /* asks: the newest version told, and the data_version it was read at (rmt_ask_check) */
+    long long ask_version, ask_dv;
+    int ask_init;
 } rmt_journal;
 
 enum { CMD_INBOX = 1, CMD_PROMPT = 2, CMD_COMPACT = 3, CMD_DONE = 4 };
@@ -1698,6 +1703,8 @@ static int rmt_serve_open(rmt_state *st, rmt_journal *j, int again) {
         j->version = rmt_data_version(j->s.db);
         j->push_open.n = 0;
         rmt_push_watch(j);
+        j->ask_init = 0; /* what was asked before is not news: sent only to a phone's new session */
+        j->ask_dv = -1;
         return 0;
     }
     pic_close(&j->s);
@@ -2282,7 +2289,7 @@ static char *rmt_list(rmt_state *st, int only) {
                 }
             }
             out = rmt_q("SELECT json_object('type', 'sessions', 'payload', json_object('sessions', json(?1), 'workspaces', json(?3),"
-                        " 'unavailable', json(?2), 'features', json_array('images')))",
+                        " 'unavailable', json(?2), 'features', json_array('images', 'asks')))",
                         3, b.buf ? b.buf : "[]", u.buf ? u.buf : "[]", w.buf ? w.buf : "[]");
             free(w.buf);
         }
@@ -2806,6 +2813,14 @@ static void rmt_query(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char 
                 free(data);
                 data = patched;
             }
+        }
+        if (data) { /* the questions it waits on a person for (ask.h) */
+            char *asks = pic_ask_list(s, conv, -1, RMT_ASKS), *patched = asks ? rmt_q("SELECT json_set(?1, '$.asks', json(?2))", 2, data, asks) : NULL;
+            if (patched) {
+                free(data);
+                data = patched;
+            }
+            free(asks);
         }
         if (data && rmt_choice_find(st, jx, conv)) { /* what the next request runs on */
             char model[256], thinking[32], *patched;
@@ -3377,9 +3392,10 @@ static void rmt_wake(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *
     pic_store *s = &st->js[jx]->s;
     const char *t = e->ptype;
     char *id = rmt_q("SELECT CASE json_type(?1, '$.id') WHEN 'text' THEN json_extract(?1, '$.id') END", 1, e->payload);
-    char *list = NULL, *data = NULL, *line, why[PIC_ERR_CAP] = "";
+    char *list = NULL, *data = NULL, *line, why[PIC_ERR_CAP] = "", by[48];
     long long wid = 0;
     int count = 0;
+    (void)snprintf(by, sizeof by, "remote:%s", d->idb);
     if (strcmp(t, "pause_wakes") == 0) {
         if (pic_wake_pause_all(s, conv, "paused from a phone", &count) != 0) {
             (void)snprintf(why, sizeof why, "%s", s->err);
@@ -3402,7 +3418,7 @@ static void rmt_wake(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *
             if (strcmp(owner, conv) != 0) {
                 (void)snprintf(why, sizeof why, "no loop %s in this conversation", id);
             } else if ((strcmp(t, "approve_wake") == 0 || strcmp(t, "decline_wake") == 0
-                            ? pic_wake_decide(s, wid, t[0] == 'a')
+                            ? pic_wake_answer(s, wid, t[0] == 'a', by) % 2 /* decided so already (2) is done too */
                             : pic_wake_set(s, wid, strcmp(t, "pause_wake") == 0 ? "pause" : strcmp(t, "resume_wake") == 0 ? "resume" : "stop",
                                            strcmp(t, "pause_wake") == 0 ? "paused from a phone" : NULL)) != 0) {
                 (void)snprintf(why, sizeof why, "%s", s->err);
@@ -4223,6 +4239,8 @@ static int rmt_budget_spent(void *arg) {
 }
 
 static void rmt_message_one(rmt_state *st, int si, const char *json);
+static void rmt_asks_open(rmt_state *st, rmt_dev *d);
+static void rmt_answer(rmt_state *st, rmt_dev *d, rmt_env *e);
 
 static void rmt_message(rmt_state *st, int si, const char *json) {
     rmt_budget b = {0, rmt_mono_ms() + RMT_MESSAGE_MS};
@@ -4269,6 +4287,7 @@ static void rmt_message_one(rmt_state *st, int si, const char *json) {
         if (st->offer && st->offer_dev == s->dev && st->offer->stage == OFFER_ASKING) {
             rmt_offer_tell(st); /* still waiting for this phone's answer */
         }
+        rmt_asks_open(st, d); /* the questions waiting now, whatever an earlier session was told */
         d->seen_wr_ms = rmt_mono_ms();
     } else if (rmt_mono_ms() - d->seen_wr_ms >= rmt_seen_every_ms()) { /* connected all along: seen now */
         rmt_device_seen(d->d.id);
@@ -4327,6 +4346,8 @@ static void rmt_message_one(rmt_state *st, int si, const char *json) {
         }
     } else if (strcmp(e.type, "command") == 0) {
         rmt_command(st, d, &e);
+    } else if (strcmp(e.type, "answer") == 0) {
+        rmt_answer(st, d, &e);
     } else if (strcmp(e.type, "image") == 0) {
         rmt_image(st, d, &e);
     } else if (strcmp(e.type, "repair") == 0) {
@@ -5193,6 +5214,9 @@ static void rmt_wake_tick(rmt_state *st, rmt_journal *j) {
                            " coalesce((SELECT " PIC_TITLE_SQL("t") " FROM pic_session t WHERE t.id = w.session_id), ''),"
                            " coalesce((SELECT t.head_seq FROM pic_session t WHERE t.id = w.session_id), 0), w.updated_ms"
                            " FROM pic_wake w WHERE w.updated_ms > ?1 AND (w.state = 'needs' OR (w.state = 'ended' AND w.why = 'expired'))"
+                           /* waiting for an OK: an ask, told by rmt_ask_check */
+                           " AND NOT (coalesce(json_extract(w.options, '$.approval'), '') = 'asked' AND w.state = 'needs'"
+                           " AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'pic_ask'))"
                            " ORDER BY w.updated_ms",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(q, 1, j->wake_seen);
@@ -5217,6 +5241,164 @@ static void rmt_wake_tick(rmt_state *st, rmt_journal *j) {
         }
     }
     sqlite3_finalize(q);
+}
+
+/* ---- asks (ask.h): a question a conversation waits on a person for ------------------------- */
+
+/* Each ask of LIST (pic_ask_list's array) of journal J as a down ask record to D, or (D NULL) to
+ * every device with a confirmed session; with TELL, an open one is also a notification. */
+static void rmt_asks_send(rmt_state *st, rmt_dev *d, rmt_journal *j, const char *list, int tell) {
+    sqlite3_stmt *q = NULL;
+    if (!list || sqlite3_prepare_v2(rmt_mem(),
+                                    "SELECT json_object('type', 'ask', 'session', ?2 || '/' || json_extract(value, '$.session'), 'payload',"
+                                    " json_remove(value, '$.session')), json_extract(value, '$.session'), json_extract(value, '$.state') = 'open',"
+                                    " json_extract(value, '$.title') FROM json_each(?1)",
+                                    -1, &q, NULL) != SQLITE_OK) {
+        return;
+    }
+    sqlite3_bind_text(q, 1, list, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 2, j->path, -1, SQLITE_STATIC);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *rec = (const char *)sqlite3_column_text(q, 0);
+        for (int i = 0; i < st->ndevs; i++) {
+            rmt_dev *o = &st->devs[i];
+            if ((d ? o == d : o->alive && o->sess >= 0 && st->sess[o->sess].confirmed)) {
+                (void)rmt_send(st, o, rec);
+            }
+        }
+        if (tell && sqlite3_column_int(q, 2)) {
+            const char *conv = (const char *)sqlite3_column_text(q, 1);
+            sqlite3_stmt *t = NULL;
+            char *ctitle = NULL, body[300];
+            long long seq = 0;
+            if (sqlite3_prepare_v2(j->s.db, "SELECT " PIC_TITLE_SQL("t") ", coalesce(t.head_seq, 0) FROM pic_session t WHERE t.id = ?1", -1, &t,
+                                   NULL) == SQLITE_OK) {
+                sqlite3_bind_text(t, 1, conv, -1, SQLITE_STATIC);
+                if (sqlite3_step(t) == SQLITE_ROW) {
+                    ctitle = sqlite3_column_type(t, 0) == SQLITE_NULL ? NULL : strdup((const char *)sqlite3_column_text(t, 0));
+                    seq = sqlite3_column_int64(t, 1);
+                }
+            }
+            sqlite3_finalize(t);
+            (void)snprintf(body, sizeof body, "Waits for you: %s", (const char *)sqlite3_column_text(q, 3));
+            {
+                char *line = pic_one_line(body, 200);
+                if (line) {
+                    rmt_notify(st, j, conv, ctitle, 1, seq, line);
+                }
+                free(line);
+            }
+            free(ctitle);
+        }
+    }
+    sqlite3_finalize(q);
+}
+
+/* A phone's new session: the open asks of every journal, whatever it was told before. */
+static void rmt_asks_open(rmt_state *st, rmt_dev *d) {
+    for (int i = 0; i < st->njs; i++) {
+        if (st->js[i]->open) {
+            char *list = pic_ask_list(&st->js[i]->s, NULL, -1, RMT_ASKS);
+            rmt_asks_send(st, d, st->js[i], list, 0);
+            free(list);
+        }
+    }
+}
+
+/* The asks of J opened or closed since the last look, by version (an index), when the journal
+ * changed: each to every phone, an open one notified. The first look only learns where it is. */
+static void rmt_ask_check(rmt_state *st, rmt_journal *j) {
+    long long v = rmt_data_version(j->s.db);
+    char *list;
+    if (v == j->ask_dv) {
+        return;
+    }
+    j->ask_dv = v;
+    if (!j->ask_init) {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(j->s.db, "SELECT coalesce(max(version), 0) FROM pic_ask", -1, &q, NULL) == SQLITE_OK &&
+            sqlite3_step(q) == SQLITE_ROW) {
+            j->ask_version = sqlite3_column_int64(q, 0);
+        } else {
+            j->ask_version = 0; /* no asks yet: every one made from now on is news */
+        }
+        sqlite3_finalize(q);
+        j->ask_init = 1;
+        return;
+    }
+    if (!(list = pic_ask_list(&j->s, NULL, j->ask_version, RMT_ASKS))) {
+        j->s.err[0] = '\0';
+        j->ask_dv = -1; /* busy, say: looked at again next tick */
+        return;
+    }
+    rmt_asks_send(st, NULL, j, list, 1);
+    {
+        char *top = rmt_q("SELECT coalesce(max(json_extract(value, '$.version')), 0) FROM json_each(?1)", 1, list);
+        if (top && atoll(top) > j->ask_version) {
+            j->ask_version = atoll(top);
+            j->ask_dv = -1; /* there may be more than one page */
+        }
+        free(top);
+    }
+    free(list);
+}
+
+/* Up answer {id, value}: the ask of the conversation answered, first writer wins; answered or
+ * already_answered with the answer that stands. */
+static void rmt_answer(rmt_state *st, rmt_dev *d, rmt_env *e) {
+    int jx;
+    char conv[64], by[48], owner[64] = "";
+    char *id = e->payload ? rmt_q("SELECT CASE json_type(?1, '$.id') WHEN 'integer' THEN json_extract(?1, '$.id') END", 1, e->payload) : NULL;
+    char *value = e->payload ? rmt_q("SELECT ?1 -> '$.value' WHERE json_type(?1, '$.value') IS NOT NULL", 1, e->payload) : NULL;
+    char *standing = NULL, *out = NULL;
+    pic_store *s;
+    long long aid = id ? atoll(id) : 0;
+    int rc;
+    if (rmt_resolve(st, e->session, &jx, conv) != 0) {
+        rmt_error(st, d, e->key, "no_session", "no such conversation");
+        goto done;
+    }
+    if (!aid || !value) {
+        rmt_error(st, d, e->key, "bad_message", "an answer is {\"id\":N,\"value\":V}");
+        goto done;
+    }
+    s = &st->js[jx]->s;
+    {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(s->db, "SELECT session_id FROM pic_ask WHERE id = ?1", -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(q, 1, aid);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                (void)snprintf(owner, sizeof owner, "%s", (const char *)sqlite3_column_text(q, 0));
+            }
+        }
+        sqlite3_finalize(q);
+    }
+    if (strcmp(owner, conv) != 0) {
+        rmt_error(st, d, e->key, "no_ask", "no such question in this conversation");
+        goto done;
+    }
+    (void)snprintf(by, sizeof by, "remote:%s", d->idb);
+    s->err[0] = '\0';
+    rc = pic_ask_answer(s, aid, value, by, &standing);
+    st->js[jx]->ask_dv = -1; /* its own write does not change its data_version: the close is told next tick */
+    if (rc == PIC_ASK_ANSWERED) {
+        out = rmt_q("SELECT json_patch('{}', json_object('type', 'answered', 'key', nullif(?1, ''), 'session', ?2, 'payload',"
+                    " json_object('id', CAST(?3 AS INTEGER), 'value', json(?4))))",
+                    4, e->key, e->session, id, value);
+    } else if (rc == PIC_ASK_ALREADY) {
+        out = rmt_q("SELECT json_patch('{}', json_object('type', 'already_answered', 'key', nullif(?1, ''), 'session', ?2, 'payload',"
+                    " json_patch(json_object('id', CAST(?3 AS INTEGER)), coalesce(?4, '{}'))))",
+                    4, e->key, e->session, id, standing);
+    } else if (rc == PIC_ASK_REFUSED) {
+        rmt_error(st, d, e->key, "bad_answer", s->err);
+    } else {
+        rmt_error(st, d, e->key, rmt_busy(s) ? "busy" : "failed", rmt_busy(s) ? RMT_BUSY_TEXT : s->err);
+    }
+    rmt_send_free(st, d, out);
+done:
+    free(standing);
+    free(id);
+    free(value);
 }
 
 static void rmt_serve_tick(rmt_state *st) {
@@ -5275,6 +5457,8 @@ static void rmt_serve_tick(rmt_state *st) {
             rmt_doing("looking for finished requests to notify in", st->js[i]->path);
             rmt_push_check(st, st->js[i]);
             rmt_wake_tick(st, st->js[i]);
+            rmt_doing("looking for questions in", st->js[i]->path);
+            rmt_ask_check(st, st->js[i]);
         }
     }
     rmt_doing("taking the push service's answers", NULL);

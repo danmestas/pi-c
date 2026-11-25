@@ -1173,6 +1173,24 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
 - Images (section 4): `features` in `sessions`; `images` in a phone's `prompt`; image parts in a
   person's message without their bytes; up and down `image`. Readers acknowledge as they read, and
   a `POST` with no records only acknowledges (sections 3 and 6).
+- Questions (2026-11-25, [questions](../manual/questions.md)): when a conversation waits on a
+  person (a loop or goal the model asked for, and later a permission), pic sends every phone with a
+  confirmed session a down `ask` when it is asked and again when it closes, and every open one at
+  the start of each session: `{"type":"ask","session":S,"payload":{"id","kind","title",
+  "createdMs","expiresMs","state","version"}}`, with `body`, `options`, `placeholder`, `value`,
+  `answeredBy` and `wake` when they apply. `kind` is `confirm`, `select` (with `options`) or
+  `input` (with `placeholder`); `state` is `open`, `answered`, `expired` or `withdrawn`; `wake`
+  names the loop or goal (`L1`) whose OK it asks. Up `answer`, `{"type":"answer","session":S,
+  "key":K,"payload":{"id":N,"value":V}}`, `V` `true` or `false` to a confirm, one of the options,
+  text, or `null` to dismiss it: the first answer from anywhere stands, committed before it is
+  answered with down `answered` (`key`, `session`, `{"id","value"}`), or with `already_answered`
+  and the answer that stands (`{"id","state","value","answeredBy"}`); a device repeating its own
+  answer gets `answered` again. `error` `no_ask` (no such question in that conversation),
+  `bad_answer` (not an answer to it) or `busy`. `get_state` carries `asks`, the conversation's open
+  ones. A new question is one notification (section 5) whose `B` is `Waits for you: ` and its
+  title; a loop's OK is told this way, not as "needs you". `features` in `sessions` lists `asks`;
+  an older pic answers `answer` with `unknown_type`, and the page shows no questions. Tier: core
+  (`src/ask.c`). Clock: durability. Record: `pic_ask`. Default: on.
 
 ### Pairing from a paired phone
 
