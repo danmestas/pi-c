@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-25
+
+- A URL in a highlighted code block is no longer coloured piece by piece, so macOS Terminal's Cmd-double-click opens all of it.
+
 ## 2026-11-24
 
 - In macOS Terminal with the mouse on, a click on a link opens it (it did nothing, since Terminal cannot draw pic's links), and a Cmd-double-click opens it once; `pic help tui` says what Terminal itself opens with the mouse off.
