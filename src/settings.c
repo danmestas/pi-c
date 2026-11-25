@@ -181,6 +181,9 @@ static const pic_setting_def pst_rows[] = {
      "Which finished requests notify paired phones: all, those a phone started or steered, or none.",
      PIC_APPLY_REPLY_END},
 
+    /* main.c expiry_notice, app.c: how many days ahead a key's expiry is warned of */
+    {"keyExpiryWarnDays", "7", "keyExpiryWarnDays", NULL, G_SIGNIN, "Warn of expiry", PIC_SET_NUMBER, {NULL}, {NULL}, 0, 3650,
+     "days", NULL, "How many days before a key's recorded or reported expiry pic warns of it.", PIC_APPLY_NEXT_USE},
     /* cred.c: PIC_PASSPHRASE_COMMAND wins */
     {"passphraseCommand", "", "passphraseCommand", NULL, G_SIGNIN, "Passphrase command", PIC_SET_TEXT, {NULL}, {NULL}, 0, 0,
      T_LINE, "ask", "A command whose first line of output opens the credential store, instead of asking.",

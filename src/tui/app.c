@@ -216,6 +216,7 @@ typedef struct {
     char **mp_models, **mp_names, **mp_search;
     char **mp_price;  /* "$3/$15", or "" */
     char **mp_status; /* the key's mark and where the list came from ("key refused", "from proxy"), or "" */
+    char **mp_key;    /* the key the model uses ("second", "work by rule"), "" with no key */
     int *mp_avail;    /* its provider has a key */
     int *mp_warn;     /* that key failed: refused, out of credit or rate-limited */
     long *mp_window;
@@ -289,7 +290,22 @@ typedef struct {
         tui_settings l;
         long at;
         char head[400], confirm[200];
+        char bind[200], text[PIC_CRED_RULE_CAP]; /* b or e: the row being typed for, and what is typed */
+        char mode;                                /* 'b' a pattern, 'e' an expiry */
+        pic_cred_rule *rules;                     /* keyFor:PATTERN, read with the rows */
+        int nrules;
     } au;
+    /* /mcp: the MCP servers in the same frame, rows from get_mcp_servers; while busy, a `pic mcp list`
+     * child connects each one and the rows are read again as it goes. confirm: the row d asked to
+     * remove. */
+    struct {
+        int on, busy;
+        tui_panel p;
+        tui_settings l;
+        long at;
+        char head[300], confirm[200];
+        app_child c;
+    } mc;
     /* an overlay: /scoped-models, /thinking, /tree, /trust, /share, the theme picker */
     int ov;
     char ov_title[160], ov_hint[200], ov_filter[128];
@@ -1120,10 +1136,10 @@ static void ep_lines(app *a, tui_lines *tail);
 /* The model picker's box is at most this wide: its columns need more room than the settings. */
 #define MP_BOX_COLS 100
 
-/* The panel on screen: the settings panel over /auth, or NULL when neither is open. */
+/* The panel on screen: the settings panel over /auth over /mcp, or NULL when none is open. */
 static tui_panel *stg_panel(app *a, tui_settings **l) {
-    *l = a->sp.on ? &a->sp.l : &a->au.l;
-    return a->sp.on ? &a->sp.p : a->au.on ? &a->au.p : NULL;
+    *l = a->sp.on ? &a->sp.l : a->au.on ? &a->au.l : &a->mc.l;
+    return a->sp.on ? &a->sp.p : a->au.on ? &a->au.p : a->mc.on ? &a->mc.p : NULL;
 }
 
 /* The layer over everything, the settings panel or /auth (stg_panel) or else the model picker, as a box
@@ -1342,11 +1358,11 @@ static void draw(app *a) {
     }
     /* The settings panel: a box over the transcript where there is room, everything above it as it
      * was; otherwise it takes the place of what is above the footer. */
-    if (!stg_float(a, (int)tail.n) && (a->sp.on || a->au.on || a->mp_open)) {
+    if (!stg_float(a, (int)tail.n) && (a->sp.on || a->au.on || a->mc.on || a->mp_open)) {
         tui_lines dock = tail;
         tail = (tui_lines){NULL, 0, 0};
         crow = -1;
-        if (a->sp.on || a->au.on) {
+        if (a->sp.on || a->au.on || a->mc.on) {
             stg_lines(a, &tail, &crow, &ccol);
         } else {
             picker_dock(a, &tail, &crow, &ccol);
@@ -1661,6 +1677,9 @@ static void bash_settle(app *a) {
 static int drop_unfinished(app *a);
 static void kp_show(app *a);
 static void au_open(app *a, const char *note);
+static void mc_command(app *a, const char *arg);
+static void mc_key(app *a, const tui_key *k);
+static void mc_tick(app *a);
 static void au_build(app *a);
 static void key_chosen(app *a, const char *id);
 
@@ -3527,17 +3546,19 @@ static void app_models_free(app *a) {
         free(a->mp_search[i]);
         free(a->mp_price[i]);
         free(a->mp_status[i]);
+        free(a->mp_key[i]);
     }
     free(a->mp_models);
     free(a->mp_names);
     free(a->mp_search);
     free(a->mp_price);
     free(a->mp_status);
+    free(a->mp_key);
     free(a->mp_avail);
     free(a->mp_warn);
     free(a->mp_window);
     free(a->mp_order);
-    a->mp_models = a->mp_names = a->mp_search = a->mp_price = a->mp_status = NULL;
+    a->mp_models = a->mp_names = a->mp_search = a->mp_price = a->mp_status = a->mp_key = NULL;
     a->mp_avail = a->mp_warn = NULL;
     a->mp_window = NULL;
     a->mp_order = NULL;
@@ -3593,6 +3614,9 @@ static int models_grow(app *a, size_t cap) {
     if ((m5 = realloc(a->mp_status, cap * sizeof *m5))) {
         a->mp_status = m5;
     }
+    if ((m5 = realloc(a->mp_key, cap * sizeof *m5))) {
+        a->mp_key = m5;
+    }
     if ((av = realloc(a->mp_avail, cap * sizeof *av))) {
         a->mp_avail = av;
     }
@@ -3641,6 +3665,7 @@ static void load_models_in(app *a, int ranked, int all) {
         if (m && name && provider && id) {
             char search[1024], price[40] = "", status[160] = "", in[16], outp[16];
             char *key = jget(a, line, "$.key"), *avail = jget(a, line, "$.available"), *ep = jget(a, line, "$.endpoint");
+            char *cred = jget(a, line, "$.credential"), *rule = jget(a, line, "$.rule"), keyed[80] = "";
             char *cin = jget(a, line, "$.cost.input"), *cout = jget(a, line, "$.cost.output");
             double ci = cin ? strtod(cin, NULL) : 0, co = cout ? strtod(cout, NULL) : 0;
             const char *mark = key_mark(key);
@@ -3658,6 +3683,12 @@ static void load_models_in(app *a, int ranked, int all) {
             a->mp_search[a->nmodels] = strdup(search);
             a->mp_price[a->nmodels] = strdup(price);
             a->mp_status[a->nmodels] = strdup(status);
+            if (cred && strchr(cred, ':')) { /* the key column: its label, and whether a rule chose it */
+                (void)snprintf(keyed, sizeof keyed, "%s%s", strchr(cred, ':') + 1, rule ? " by rule" : "");
+            }
+            a->mp_key[a->nmodels] = strdup(keyed);
+            free(cred);
+            free(rule);
             a->mp_avail[a->nmodels] = !avail || strcmp(avail, "1") == 0 || strcmp(avail, "true") == 0;
             a->mp_warn[a->nmodels] = key && (strcmp(key, "refused") == 0 || strcmp(key, "no credit") == 0 ||
                                              strcmp(key, "limited") == 0);
@@ -3687,6 +3718,7 @@ static void load_models_in(app *a, int ranked, int all) {
             t = a->mp_search[j], a->mp_search[j] = a->mp_search[j - 1], a->mp_search[j - 1] = t;
             t = a->mp_price[j], a->mp_price[j] = a->mp_price[j - 1], a->mp_price[j - 1] = t;
             t = a->mp_status[j], a->mp_status[j] = a->mp_status[j - 1], a->mp_status[j - 1] = t;
+            t = a->mp_key[j], a->mp_key[j] = a->mp_key[j - 1], a->mp_key[j - 1] = t;
             av = a->mp_avail[j], a->mp_avail[j] = a->mp_avail[j - 1], a->mp_avail[j - 1] = av;
             av = a->mp_warn[j], a->mp_warn[j] = a->mp_warn[j - 1], a->mp_warn[j - 1] = av;
             w = a->mp_window[j], a->mp_window[j] = a->mp_window[j - 1], a->mp_window[j - 1] = w;
@@ -3873,10 +3905,11 @@ static void picker_extra(app *a, const char *id, const char *label) {
     a->mp_search[at] = strdup(label);
     a->mp_price[at] = strdup("");
     a->mp_status[at] = strdup("");
+    a->mp_key[at] = strdup("");
     a->mp_avail[at] = 1;
     a->mp_warn[at] = 0;
     a->mp_window[at] = 0;
-    if (a->mp_models[at] && a->mp_names[at] && a->mp_search[at] && a->mp_price[at] && a->mp_status[at]) {
+    if (a->mp_models[at] && a->mp_names[at] && a->mp_search[at] && a->mp_price[at] && a->mp_status[at] && a->mp_key[at]) {
         a->nmodels++;
     } else {
         free(a->mp_models[at]);
@@ -3884,6 +3917,7 @@ static void picker_extra(app *a, const char *id, const char *label) {
         free(a->mp_search[at]);
         free(a->mp_price[at]);
         free(a->mp_status[at]);
+        free(a->mp_key[at]);
     }
 }
 
@@ -3989,7 +4023,7 @@ static void picker_list(app *a, tui_mrow *rows, tui_mlist *m, char *enter, size_
         r->window = a->mp_window[i];
         r->avail = a->mp_avail[i];
         r->warn = a->mp_warn[i];
-        r->key = NULL; /* which key the model uses: #73 fills this column */
+        r->key = a->mp_key && a->mp_key[i][0] ? a->mp_key[i] : NULL; /* which key the model uses (#73) */
         r->group = k < a->mp_lead && a->mp_filter[strspn(a->mp_filter, " ")] == '\0' ? "In use and recent" : NULL;
         if (strcmp(r->model, "\x01" "add") == 0) {
             r->about = "An OpenAI-compatible server you run or reach, such as a local proxy.";
@@ -7360,6 +7394,7 @@ static const struct {
     {"login", "[PROVIDER]", "sign in or store an API key for PROVIDER; without one, choose the provider (/auth's a)"},
     {"logout", "[PROVIDER]", "remove PROVIDER's stored sign-in or API key; without one, /auth"},
     {"key", "", "the same as /auth"},
+    {"mcp", "[add ARGS]", "the MCP servers, their state and tools; add takes pic mcp add's arguments"},
     {"mouse", "[on|off]", "capture the mouse in fullscreen or leave it to the terminal, for this session (alt+m)"},
     {"hotkeys", "", "show keyboard shortcuts"},
     {"help", "[TOPIC]", "keys and commands, or a topic of the manual (pic help)"},
@@ -7970,6 +8005,31 @@ typedef struct {
     long long now;
 } key_scan;
 
+/* NAME's recorded or reported expiry in words ("expires in 6 days (29 Nov, recorded)", "expired 22 Nov
+ * (recorded)") into out, "" with none: 2 expired, 1 within keyExpiryWarnDays, 0 otherwise. */
+static int key_expiry_words(const char *name, long long now, char *out, size_t cap) {
+    long long exp = 0, left;
+    char src[16], day[16], *w = cl_setting("keyExpiryWarnDays");
+    long warn = w && *w ? strtol(w, NULL, 10) : 7;
+    time_t t;
+    struct tm tm;
+    free(w);
+    out[0] = '\0';
+    if (!pic_cred_expiry_of(name, &exp, src, sizeof src, NULL)) {
+        return 0;
+    }
+    left = exp - now;
+    t = (time_t)(exp / 1000);
+    (void)strftime(day, sizeof day, "%d %b", gmtime_r(&t, &tm));
+    if (left <= 0) {
+        (void)snprintf(out, cap, "expired %s (%s)", day, src);
+        return 2;
+    }
+    (void)snprintf(out, cap, "expires in %lld day%s (%s, %s)", (left + 86399999LL) / 86400000LL, left <= 86400000LL ? "" : "s", day,
+                   src);
+    return left <= (long long)warn * 86400000LL;
+}
+
 static int key_scan_entry(void *ctx, const pic_cred_entry *e) {
     key_scan *k = ctx;
     pic_key_health h;
@@ -7977,6 +8037,12 @@ static int key_scan_entry(void *ctx, const pic_cred_entry *e) {
     k->n++;
     (void)pic_cred_health_of(e->name, &h);
     pic_cred_key_alert(&h, k->now, al, sizeof al);
+    if (!al[0] && e->active) { /* a key in use that expires soon, or has */
+        char when[96];
+        if (key_expiry_words(e->name, k->now, when, sizeof when)) {
+            (void)snprintf(al, sizeof al, "! %.80s", when);
+        }
+    }
     if (e->active) {
         (void)snprintf(k->label, sizeof k->label, "%s", e->label);
         k->env_active = strcmp(e->kind, "env") == 0;
@@ -7999,6 +8065,7 @@ static void key_footer(app *a) {
     }
     a->key_seg_at = now_ms();
     a->key_seg[0] = a->key_alert[0] = '\0';
+    pic_cred_model(a->model); /* the model's key follows its rule */
     if (key_model_provider(a->model, provider, sizeof provider, &m) != 0) {
         return;
     }
@@ -8176,25 +8243,64 @@ static int au_entry(void *ctx, const pic_cred_entry *e) {
     row->group = strdup(e->provider);
     (void)snprintf(buf, sizeof buf, "%s%s%s", e->label, e->active ? "*" : "", own ? "  \xe2\x86\x90 this model" : "");
     row->name = strdup(buf);
-    (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 %s%s", how, bad ? "! " : "", state);
+    {
+        char when[96], age[48] = "";
+        int near = key_expiry_words(e->name, r->now, when, sizeof when);
+        long long as_of = h.probed_ms > h.checked_ms ? h.probed_ms : h.checked_ms;
+        if (strcmp(e->kind, "command") == 0) {
+            (void)snprintf(how, sizeof how, "command");
+        }
+        if (h.has_remaining && as_of) { /* a number is never shown without its age */
+            long long mins = (r->now - as_of) / 60000;
+            if (mins >= 1440) {
+                (void)snprintf(age, sizeof age, " \xc2\xb7 last known");
+            } else if (mins >= 1) {
+                (void)snprintf(age, sizeof age, " \xc2\xb7 checked %lld min ago", mins);
+            }
+        }
+        /* the expiry first: a date to act on outranks a reading */
+        (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 %s%s%s%s%s%s", how, near ? "! " : "", when, when[0] ? " \xc2\xb7 " : "",
+                       bad ? "! " : "", state, age);
+        bad |= near == 2;
+    }
     row->value = strdup(buf);
     row->valid = !bad;
-    if (e->active) {
+    if (r->a->au.nrules > 0) { /* the families a rule gives this key */
+        size_t pn = strlen(e->provider), used = 0;
+        char fams[400] = "";
+        for (int i = 0; i < r->a->au.nrules; i++) {
+            const pic_cred_rule *k = &r->a->au.rules[i];
+            if (strncmp(k->pattern, e->provider, pn) == 0 && k->pattern[pn] == '/' && strcmp(k->label, e->label) == 0 &&
+                used < sizeof fams) {
+                used += (size_t)snprintf(fams + used, sizeof fams - used, "%s%s", used ? ", " : "", k->pattern);
+            }
+        }
+        if (fams[0]) {
+            (void)snprintf(buf, sizeof buf, "%s%sFor %s by rule%s", h.reason[0] && bad ? h.reason : "",
+                           h.reason[0] && bad ? " " : "", fams, e->active ? ", and the rest of its provider's models." : ".");
+            row->description = strdup(buf);
+        }
+    }
+    if (row->description) {
+        /* said: its rules */
+    } else if (e->active) {
         (void)snprintf(buf, sizeof buf, "%s%sFor %s's models.", h.reason[0] && bad ? h.reason : "", h.reason[0] && bad ? " " : "",
                        e->provider);
     } else {
         (void)snprintf(buf, sizeof buf, "%s%sNot used: %s's requests use \"%s\".", h.reason[0] && bad ? h.reason : "",
                        h.reason[0] && bad ? " " : "", e->provider, active_label[0] ? active_label : "another");
     }
-    row->description = strdup(buf);
+    if (!row->description) {
+        row->description = strdup(buf);
+    }
     if (bad) {
         (void)snprintf(buf, sizeof buf, "%s%s",
                        strcmp(e->kind, "oauth") == 0 ? "enter: sign in again" : stored ? "enter: replace this key"
                                                                                      : "enter: store a key instead",
-                       stored ? " \xc2\xb7 d: remove" : "");
+                       stored ? " \xc2\xb7 e: expiry \xc2\xb7 d: remove" : " \xc2\xb7 e: expiry");
     } else {
-        (void)snprintf(buf, sizeof buf, "%s%s \xc2\xb7 c: check", e->active ? "in use" : "enter: use this key",
-                       stored ? " \xc2\xb7 d: remove" : "");
+        (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 b: models for this key \xc2\xb7 e: expiry%s \xc2\xb7 c: check",
+                       e->active ? "in use" : "enter: use this key", stored ? " \xc2\xb7 d: remove" : "");
     }
     row->applies = strdup(buf);
     return 0;
@@ -8219,6 +8325,9 @@ static void au_build(app *a) {
     pic_cred_used u;
     int state = pic_cred_state();
     tui_settings_free(&a->au.l);
+    free(a->au.rules);
+    a->au.nrules = pic_cred_rules(&a->au.rules);
+    pic_cred_model(a->model); /* the model's key follows its rule */
     if (key_model_provider(a->model, mprov, sizeof mprov, &m) == 0) {
         r.mprov = mprov;
         before = a->au.l.n;
@@ -8253,8 +8362,11 @@ static void au_build(app *a) {
 
 static void au_close(app *a) {
     a->au.on = 0;
-    a->au.confirm[0] = '\0';
+    a->au.confirm[0] = a->au.bind[0] = '\0';
     tui_settings_free(&a->au.l);
+    free(a->au.rules);
+    a->au.rules = NULL;
+    a->au.nrules = 0;
 }
 
 /* /auth (and /key, and /logout with no provider): NOTE, when given, under the description. /login
@@ -8266,8 +8378,8 @@ static void au_open(app *a, const char *note) {
     memset(&a->au.p, 0, sizeof a->au.p);
     a->au.p.title = "Auth";
     a->au.p.head = a->au.head;
-    a->au.p.hint = "\xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 enter: fix \xc2\xb7 a: add \xc2\xb7 d: remove \xc2\xb7 c: check \xc2\xb7 m: models "
-                   "\xc2\xb7 esc: close";
+    a->au.p.hint = "\xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 enter: fix \xc2\xb7 a: add \xc2\xb7 b: models for a key \xc2\xb7 e: expiry \xc2\xb7 "
+                   "d: remove \xc2\xb7 c: check \xc2\xb7 m: models \xc2\xb7 esc: close";
     a->au.confirm[0] = '\0';
     a->au.on = 1;
     au_build(a);
@@ -8368,6 +8480,114 @@ static void au_remove(app *a, int confirmed) {
     au_build(a);
 }
 
+typedef struct {
+    const char *label;
+    char name[PIC_CRED_NAME_CAP];
+} entry_name_find;
+
+static int entry_name_of(void *ctx, const pic_cred_entry *e) {
+    entry_name_find *f = ctx;
+    if (strcmp(e->label, f->label) == 0) {
+        (void)snprintf(f->name, sizeof f->name, "%s", e->name);
+        return 1;
+    }
+    return 0;
+}
+
+/* b's line: the pattern typed so far. */
+static void au_bind_note(app *a) {
+    const char *label = strchr(a->au.bind, ' ');
+    char note[sizeof a->au.p.note];
+    if (a->au.mode == 'e') {
+        (void)snprintf(note, sizeof note, "\"%s\" expires: %s_   a date (2027-01-31), 30d or never \xc2\xb7 enter: save \xc2\xb7 esc: cancel",
+                       label ? label + 1 : "", a->au.text);
+    } else {
+        (void)snprintf(note, sizeof note, "Models for \"%s\": %s_   enter: save (a rule it has: remove) \xc2\xb7 esc: cancel",
+                       label ? label + 1 : "", a->au.text);
+    }
+    (void)snprintf(a->au.p.note, sizeof a->au.p.note, "%s", note);
+    a->au.p.note_err = 0;
+}
+
+/* Enter on b's line: the rule saved, or removed when the key has that rule already. */
+static void au_bind_save(app *a) {
+    char provider[PIC_CRED_PROVIDER_CAP], label[PIC_CRED_LABEL_CAP], err[300];
+    const char *sp = strchr(a->au.bind, ' ');
+    int has = 0, rc;
+    pic_model m;
+    (void)snprintf(provider, sizeof provider, "%.*s", sp ? (int)(sp - a->au.bind) : 0, a->au.bind);
+    (void)snprintf(label, sizeof label, "%s", sp ? sp + 1 : "");
+    a->au.bind[0] = '\0';
+    for (int i = 0; i < a->au.nrules; i++) {
+        has |= strcmp(a->au.rules[i].pattern, a->au.text) == 0 && strcmp(a->au.rules[i].label, label) == 0;
+    }
+    if (key_provider_model(provider, &m) != 0) {
+        return;
+    }
+    rc = pic_cred_rule_set(provider, a->au.text, has ? NULL : label, m.key_env, m.key_literal, err, sizeof err);
+    au_build(a);
+    a->key_seg_at = 0;
+    if (rc < 0) {
+        au_note(a, 1, "%s%s", err, "");
+    } else if (has) {
+        au_note(a, 0, "Removed the rule for %s.%s", a->au.text, "");
+    } else {
+        au_note(a, 0, "%s uses \"%s\" from the next request.", a->au.text, label);
+    }
+}
+
+/* Enter on e's line: the expiry recorded for the row's key. */
+static void au_expiry_save(app *a) {
+    char provider[PIC_CRED_PROVIDER_CAP], label[PIC_CRED_LABEL_CAP];
+    const char *sp = strchr(a->au.bind, ' ');
+    const tui_setting *row = tui_settings_get(&a->au.l, a->au.bind);
+    pic_model m;
+    entry_name_find f;
+    long long ms = 0;
+    (void)snprintf(provider, sizeof provider, "%.*s", sp ? (int)(sp - a->au.bind) : 0, a->au.bind);
+    (void)snprintf(label, sizeof label, "%s", sp ? sp + 1 : "");
+    a->au.bind[0] = '\0';
+    (void)row;
+    memset(&f, 0, sizeof f);
+    f.label = label;
+    if (key_provider_model(provider, &m) != 0 ||
+        pic_cred_expiry_parse(a->au.text, key_wall_ms(), &ms) != 0) {
+        au_note(a, 1, "%s%snot saved: a date (2027-01-31), a number of days (30d) or never", "", "");
+        return;
+    }
+    (void)pic_cred_entries(provider, m.key_env, m.key_literal, entry_name_of, &f);
+    if (!f.name[0] || pic_cred_expiry_set(f.name, ms, "recorded") != 0) {
+        au_note(a, 1, "%s%snot saved: pic could not write ~/.pic/pic.sqlite", "", "");
+        return;
+    }
+    a->key_seg_at = 0;
+    au_build(a);
+    au_note(a, 0, ms ? "The expiry of \"%s\" is recorded%s." : "No expiry is recorded for \"%s\"%s.", label, "");
+}
+
+static void au_bind_key(app *a, const tui_key *k) {
+    size_t n = strlen(a->au.text);
+    if (k->kind == TUI_KEY_ESC || k->kind == TUI_KEY_CTRL_C) {
+        a->au.bind[0] = '\0';
+        a->au.p.note[0] = '\0';
+        return;
+    }
+    if (k->kind == TUI_KEY_ENTER) {
+        if (a->au.mode == 'e') {
+            au_expiry_save(a);
+        } else {
+            au_bind_save(a);
+        }
+        return;
+    }
+    if (k->kind == TUI_KEY_BACKSPACE && n > 0) {
+        a->au.text[n - 1] = '\0';
+    } else if (k->kind == TUI_KEY_CHAR && n + strlen(k->text) < sizeof a->au.text && (unsigned char)k->text[0] > ' ') {
+        (void)snprintf(a->au.text + n, sizeof a->au.text - n, "%s", k->text);
+    }
+    au_bind_note(a);
+}
+
 /* Every key while /auth is open: none reaches the editor or the running request. */
 static void au_key(app *a, const tui_key *k) {
     tui_panel_act act;
@@ -8385,6 +8605,10 @@ static void au_key(app *a, const tui_key *k) {
         } else if (k->mouse == TUI_MOUSE_PRESS && k->button == 0 && line >= 0) {
             (void)tui_panel_click(&a->au.p, &a->au.l, (size_t)line);
         }
+        return;
+    }
+    if (a->au.bind[0]) { /* b: typing a pattern */
+        au_bind_key(a, k);
         return;
     }
     if (a->au.confirm[0]) { /* d asked: y removes, anything else keeps */
@@ -8423,6 +8647,27 @@ static void au_key(app *a, const tui_key *k) {
     } else if (c == 'm') {
         au_close(a);
         open_models(a, NULL);
+    } else if (c == 'b') {
+        const tui_setting *row = tui_settings_get(&a->au.l, a->au.p.sel);
+        const char *sp = row ? strchr(row->id, ' ') : NULL;
+        if (!sp) {
+            au_note(a, 0, "%s%sChoose a key first: b gives it a family of models.", "", "");
+        } else {
+            (void)snprintf(a->au.bind, sizeof a->au.bind, "%s", row->id);
+            (void)snprintf(a->au.text, sizeof a->au.text, "%.*s/", (int)(sp - row->id), row->id);
+            a->au.mode = 'b';
+            au_bind_note(a);
+        }
+    } else if (c == 'e') {
+        const tui_setting *row = tui_settings_get(&a->au.l, a->au.p.sel);
+        if (!row || !strchr(row->id, ' ')) {
+            au_note(a, 0, "%s%sChoose a key first: e records when it expires.", "", "");
+        } else {
+            (void)snprintf(a->au.bind, sizeof a->au.bind, "%s", row->id);
+            a->au.text[0] = '\0';
+            a->au.mode = 'e';
+            au_bind_note(a);
+        }
     }
 }
 
@@ -8430,6 +8675,417 @@ static void au_key(app *a, const tui_key *k) {
 static void au_tick(app *a) {
     if (a->au.on && now_ms() - a->au.at >= 1000) {
         au_build(a);
+    }
+}
+
+/* ---- /mcp: the MCP servers, in the settings panel's frame -------------------------------------
+ * One row a server, those that need attention first, then the connected ones, then the ones turned
+ * off, each with its tool count and MCP revision or its error, and the row's keys; and a row to add
+ * one. Every answer is an RPC command (get_mcp_servers and the rest), so another client can show the
+ * same. Opening it lists every server again in a `pic mcp list` child; the rows fill in as it goes. */
+
+static void mc_note(app *a, int err, const char *fmt, const char *x, const char *y) {
+    (void)snprintf(a->mc.p.note, sizeof a->mc.p.note, fmt, x, y);
+    a->mc.p.note_err = err;
+}
+
+/* The rows again from get_mcp_servers; the selected row stays. */
+static void mc_build(app *a) {
+    char *data = cl_ask("get_mcp_servers", "", NULL, 0);
+    sqlite3_stmt *q = NULL;
+    size_t cap = 0;
+    int servers = 0, tools = 0, bad = 0;
+    tui_settings_free(&a->mc.l);
+    if (data && cl_db && sqlite3_prepare_v2(cl_db,
+                                            "SELECT json_extract(value, '$.name'), json_extract(value, '$.source'),"
+                                            " json_extract(value, '$.transport'),"
+                                            " coalesce(json_extract(value, '$.url'), json_extract(value, '$.command'), ''),"
+                                            " json_extract(value, '$.enabled'), json_extract(value, '$.error'),"
+                                            " coalesce(json_extract(value, '$.era'), ''), json_array_length(value, '$.tools'),"
+                                            " json_extract(value, '$.description')"
+                                            " FROM json_each(?1, '$.servers')"
+                                            " ORDER BY CASE WHEN json_extract(value, '$.enabled') AND json_extract(value, '$.error')"
+                                            " IS NOT NULL THEN 0 WHEN json_extract(value, '$.enabled') THEN 1 ELSE 2 END,"
+                                            " json_extract(value, '$.name')",
+                                            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, data, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *name = (const char *)sqlite3_column_text(q, 0), *source = (const char *)sqlite3_column_text(q, 1),
+                       *where = (const char *)sqlite3_column_text(q, 3), *error = (const char *)sqlite3_column_text(q, 5),
+                       *era = (const char *)sqlite3_column_text(q, 6), *desc = (const char *)sqlite3_column_text(q, 8);
+            int on = sqlite3_column_int(q, 4), n = sqlite3_column_int(q, 7), project = source && strcmp(source, "user") != 0;
+            char buf[700];
+            tui_setting *row;
+            if (!name) {
+                continue;
+            }
+            if (a->mc.l.n == cap) {
+                size_t more = cap ? 2 * cap : 8;
+                tui_setting *grown = realloc(a->mc.l.s, more * sizeof *grown);
+                if (!grown) {
+                    break;
+                }
+                a->mc.l.s = grown;
+                cap = more;
+            }
+            row = &a->mc.l.s[a->mc.l.n++];
+            memset(row, 0, sizeof *row);
+            row->id = strdup(name);
+            row->key = strdup("");
+            row->kind = strdup("info");
+            row->def = strdup("");
+            row->def_label = strdup("");
+            row->group = strdup(on && error ? "Needs attention" : on ? "Servers" : "Turned off");
+            (void)snprintf(buf, sizeof buf, "%s%s", name, project ? "  (project)" : "");
+            row->name = strdup(buf);
+            if (!on) {
+                (void)snprintf(buf, sizeof buf, "off \xc2\xb7 %d tool%s", n, n == 1 ? "" : "s");
+            } else if (error) {
+                (void)snprintf(buf, sizeof buf, "! not connected \xc2\xb7 %d tool%s saved", n, n == 1 ? "" : "s");
+            } else {
+                (void)snprintf(buf, sizeof buf, "%d tool%s \xc2\xb7 MCP %s", n, n == 1 ? "" : "s", era[0] ? era : "?");
+            }
+            row->value = strdup(buf);
+            row->valid = !(on && error);
+            (void)snprintf(buf, sizeof buf, "%s%s%s%s%s", where, error && on ? ": " : desc ? ": " : "",
+                           error && on ? error : desc ? desc : "", project ? " From " : "", project ? source : "");
+            row->description = strdup(buf);
+            row->applies = strdup(project ? "enter: its tools \xc2\xb7 r: reconnect (the project's file decides the rest)"
+                                          : on ? "enter: its tools \xc2\xb7 r: reconnect \xc2\xb7 e: turn off \xc2\xb7 d: remove"
+                                               : "e: turn on \xc2\xb7 d: remove");
+            servers++;
+            tools += on ? n : 0;
+            bad += on && error;
+        }
+    }
+    sqlite3_finalize(q);
+    free(data);
+    if (a->mc.l.n == cap) {
+        tui_setting *grown = realloc(a->mc.l.s, (cap + 1) * sizeof *grown);
+        if (grown) {
+            a->mc.l.s = grown;
+            cap++;
+        }
+    }
+    if (a->mc.l.n < cap) {
+        tui_setting *row = &a->mc.l.s[a->mc.l.n++];
+        memset(row, 0, sizeof *row);
+        row->id = strdup("+");
+        row->key = strdup("");
+        row->kind = strdup("info");
+        row->def = strdup("");
+        row->def_label = strdup("");
+        row->group = strdup("");
+        row->name = strdup("+ add a server");
+        row->value = strdup("");
+        row->valid = 1;
+        row->description = strdup("A URL, a command or an mcpServers snippet, as pic mcp add takes them.");
+        row->applies = strdup("enter: type /mcp add ...");
+    }
+    {
+        char bad_s[48] = "";
+        if (bad) {
+            (void)snprintf(bad_s, sizeof bad_s, " \xc2\xb7 %d not connected", bad);
+        }
+        (void)snprintf(a->mc.head, sizeof a->mc.head, "%d server%s \xc2\xb7 %d tool%s%s%s", servers,
+                       servers == 1 ? "" : "s", tools, tools == 1 ? "" : "s", bad_s,
+                       a->mc.busy ? " \xc2\xb7 connecting\xe2\x80\xa6" : "");
+    }
+    a->mc.at = now_ms();
+}
+
+/* Lists every server again in the background: a pic mcp list child. */
+static void mc_refresh(app *a) {
+    const char *args[] = {"mcp", "list", NULL};
+    if (a->mc.busy) {
+        return;
+    }
+    if (spawn(a, &a->mc.c, args) == 0) {
+        a->mc.busy = 1;
+    }
+    mc_build(a);
+}
+
+static void mc_close(app *a) {
+    a->mc.on = 0;
+    a->mc.confirm[0] = '\0';
+    tui_settings_free(&a->mc.l);
+}
+
+static void mc_open(app *a) {
+    memset(&a->mc.p, 0, sizeof a->mc.p);
+    a->mc.p.title = "MCP servers";
+    a->mc.p.head = a->mc.head;
+    a->mc.p.hint = "enter: tools \xc2\xb7 r: reconnect \xc2\xb7 e: on/off \xc2\xb7 d: remove \xc2\xb7 a: add";
+    a->mc.confirm[0] = '\0';
+    a->mc.on = 1;
+    mc_refresh(a);
+}
+
+/* The words of ARG as a shell splits them (quotes and backslashes), as a JSON array, malloc'd. */
+static char *mc_split(const char *arg) {
+    sqlite3_str *t = sqlite3_str_new(NULL), *w = NULL;
+    char *res, *out;
+    int any = 0;
+    sqlite3_str_appendall(t, "[");
+    for (const char *p = arg;;) {
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        w = sqlite3_str_new(NULL);
+        while (*p && *p != ' ' && *p != '\t') {
+            if (*p == '\'') {
+                for (p++; *p && *p != '\''; p++) {
+                    sqlite3_str_appendchar(w, 1, *p);
+                }
+                p += *p == '\'';
+            } else if (*p == '"') {
+                for (p++; *p && *p != '"'; p++) {
+                    if (*p == '\\' && (p[1] == '"' || p[1] == '\\')) {
+                        p++;
+                    }
+                    sqlite3_str_appendchar(w, 1, *p);
+                }
+                p += *p == '"';
+            } else {
+                if (*p == '\\' && p[1]) {
+                    p++;
+                }
+                sqlite3_str_appendchar(w, 1, *p++);
+            }
+        }
+        res = sqlite3_str_finish(w);
+        if (any) {
+            sqlite3_str_appendchar(t, 1, ',');
+        }
+        cl_quote_to(t, res ? res : "");
+        sqlite3_free(res);
+        any = 1;
+    }
+    sqlite3_str_appendall(t, "]");
+    res = sqlite3_str_finish(t);
+    out = res ? strdup(res) : NULL;
+    sqlite3_free(res);
+    return out;
+}
+
+/* /mcp add ARGS: saved and listed, as pic mcp add does it (this waits for the server). */
+static void mc_add(app *a, const char *args) {
+    char err[PIC_ERR_CAP] = "", *words = mc_split(args), *members = NULL, *data = NULL, *say = NULL;
+    size_t n;
+    if (!words) {
+        return;
+    }
+    n = strlen(words) + 16;
+    if ((members = malloc(n))) {
+        (void)snprintf(members, n, "\"args\":%s", words);
+        data = cl_ask("add_mcp_server", members, err, sizeof err);
+    }
+    if (!data) {
+        notice(a, RED, "pic: %s", err[0] ? err : "the server was not added");
+    } else if ((say = cl_sql("SELECT group_concat(CASE WHEN json_extract(value, '$.error') IS NULL THEN 'Added ' ||"
+                             " json_extract(value, '$.name') || ': ' || json_extract(value, '$.count') || ' tools, MCP ' ||"
+                             " json_extract(value, '$.era') ELSE 'Added ' || json_extract(value, '$.name') ||"
+                             " ', but it could not be reached: ' || json_extract(value, '$.error') END, '; ')"
+                             " FROM json_each(?1, '$.servers')",
+                             data, NULL))) {
+        notice(a, strstr(say, "could not be reached") ? RED : DIM, "%s. Its tools reach requests from the next one.", say);
+    }
+    free(say);
+    free(data);
+    free(members);
+    free(words);
+    if (a->mc.on) {
+        mc_build(a);
+    }
+}
+
+static void mc_command(app *a, const char *arg) {
+    if (strncmp(arg, "add", 3) == 0 && (arg[3] == ' ' || arg[3] == '\0')) {
+        if (!arg[3] || !arg[4 + strspn(arg + 4, " ")]) {
+            notice(a, RED, "/mcp add takes pic mcp add's arguments: NAME URL, or NAME -- COMMAND [ARGS...]");
+            return;
+        }
+        mc_add(a, arg + 4);
+        return;
+    }
+    if (*arg) {
+        notice(a, RED, "/mcp opens the MCP servers; /mcp add NAME URL adds one");
+        return;
+    }
+    mc_open(a);
+}
+
+/* d, then y: forgets the selected server. */
+static void mc_remove(app *a, int confirmed) {
+    const tui_setting *row = tui_settings_get(&a->mc.l, a->mc.p.sel);
+    char err[PIC_ERR_CAP] = "", id[200], *data;
+    if (!row || strcmp(row->id, "+") == 0) {
+        mc_note(a, 0, "%s%sChoose a server to remove.", "", "");
+        return;
+    }
+    (void)snprintf(id, sizeof id, "%s", row->id);
+    if (!confirmed) {
+        (void)snprintf(a->mc.confirm, sizeof a->mc.confirm, "%s", id);
+        mc_note(a, 0, "Remove %s and its sealed values? y: remove \xc2\xb7 any other key: keep%s", id, "");
+        return;
+    }
+    {
+        char *m = cl_member("name", id);
+        data = m ? cl_ask("remove_mcp_server", m, err, sizeof err) : NULL;
+        free(m);
+    }
+    if (!data) {
+        mc_note(a, 1, "%s%s", err[0] ? err : "pic could not answer", "");
+    } else {
+        mc_note(a, 0, "Removed %s.%s", id, "");
+    }
+    free(data);
+    mc_build(a);
+}
+
+/* e: turns the selected server on or off. */
+static void mc_toggle(app *a) {
+    const tui_setting *row = tui_settings_get(&a->mc.l, a->mc.p.sel);
+    char err[PIC_ERR_CAP] = "", members[300], *data;
+    sqlite3_str *t;
+    char *m;
+    int off;
+    if (!row || strcmp(row->id, "+") == 0) {
+        return;
+    }
+    off = strcmp(row->group, "Turned off") != 0;
+    t = sqlite3_str_new(NULL);
+    sqlite3_str_appendall(t, "\"name\":");
+    cl_quote_to(t, row->id);
+    sqlite3_str_appendf(t, ",\"enabled\":%s", off ? "false" : "true");
+    m = sqlite3_str_finish(t);
+    (void)snprintf(members, sizeof members, "%s", m ? m : "");
+    sqlite3_free(m);
+    if ((data = cl_ask("set_mcp_server_enabled", members, err, sizeof err))) {
+        mc_note(a, 0, off ? "%s is off: its tools are not offered from the next request.%s"
+                          : "%s is on: its tools are offered from the next request.%s",
+                row->id, "");
+    } else {
+        mc_note(a, 1, "%s%s", err, "");
+    }
+    free(data);
+    mc_build(a);
+}
+
+/* Enter: the selected server's tools, or the add step. */
+static void mc_enter(app *a) {
+    const tui_setting *row = tui_settings_get(&a->mc.l, a->mc.p.sel);
+    char *data, *names = NULL;
+    if (!row) {
+        return;
+    }
+    if (strcmp(row->id, "+") == 0) {
+        mc_close(a);
+        tui_editor_set(a->ed, "/mcp add ");
+        return;
+    }
+    if ((data = cl_ask("get_mcp_servers", "", NULL, 0))) {
+        names = cl_sql("SELECT group_concat(json_extract(t.value, '$.tool') ||"
+                       " CASE WHEN json_extract(t.value, '$.readOnly') THEN ' (read-only)' ELSE '' END, ', ')"
+                       " FROM json_each(?1, '$.servers') s, json_each(s.value, '$.tools') t"
+                       " WHERE json_extract(s.value, '$.name') = ?2",
+                       data, row->id);
+    }
+    mc_note(a, 0, "%s: %s", row->id, names ? names : "no tools saved; r lists them");
+    free(names);
+    free(data);
+}
+
+/* Every key while /mcp is open: none reaches the editor or the running request. */
+static void mc_key(app *a, const tui_key *k) {
+    tui_panel_act act;
+    char c = k->kind == TUI_KEY_CHAR && k->text[1] == '\0' ? k->text[0] : 0;
+    a->esc_at = 0;
+    a->ctrl_c_armed = 0;
+    if (k->kind == TUI_KEY_MOUSE) {
+        int line, col, hit = tui_render_hit(a->r, k->mx, k->my, &line, &col);
+        if (hit == TUI_HIT_VIEW) {
+            return;
+        }
+        if (k->mouse == TUI_MOUSE_WHEEL) {
+            tui_key step = {.kind = k->button < 0 ? TUI_KEY_UP : TUI_KEY_DOWN};
+            (void)tui_panel_key(&a->mc.p, &a->mc.l, &step, &act);
+        } else if (k->mouse == TUI_MOUSE_PRESS && k->button == 0 && line >= 0) {
+            (void)tui_panel_click(&a->mc.p, &a->mc.l, (size_t)line);
+        }
+        return;
+    }
+    if (a->mc.confirm[0]) { /* d asked: y removes, anything else keeps */
+        int yes = c == 'y' && strcmp(a->mc.confirm, a->mc.p.sel) == 0;
+        a->mc.confirm[0] = '\0';
+        a->mc.p.note[0] = '\0';
+        if (yes) {
+            mc_remove(a, 1);
+        }
+        return;
+    }
+    a->mc.p.note[0] = '\0';
+    switch (k->kind) {
+    case TUI_KEY_UP:
+    case TUI_KEY_DOWN:
+    case TUI_KEY_PAGEUP:
+    case TUI_KEY_PAGEDOWN:
+    case TUI_KEY_HOME:
+    case TUI_KEY_END:
+    case TUI_KEY_CTRL_HOME:
+    case TUI_KEY_CTRL_END: (void)tui_panel_key(&a->mc.p, &a->mc.l, k, &act); return;
+    case TUI_KEY_ESC:
+    case TUI_KEY_CTRL_C: mc_close(a); return;
+    case TUI_KEY_ENTER: mc_enter(a); return;
+    default: break;
+    }
+    if (c == 'a') {
+        mc_close(a);
+        tui_editor_set(a->ed, "/mcp add ");
+    } else if (c == 'd') {
+        mc_remove(a, 0);
+    } else if (c == 'e') {
+        mc_toggle(a);
+    } else if (c == 'r') {
+        if (a->mc.busy) {
+            mc_note(a, 0, "%s%sStill connecting; the rows change as servers answer.", "", "");
+        } else {
+            mc_refresh(a);
+            mc_note(a, 0, "%s%sConnecting to every server; the rows change as they answer.", "", "");
+        }
+    }
+}
+
+/* Each turn of the loop: the listing child read and reaped, and the open list read again. */
+static void mc_tick(app *a) {
+    int status;
+    if (a->mc.busy) {
+        (void)drain(&a->mc.c);
+        if (waitpid(a->mc.c.pid, &status, WNOHANG) == a->mc.c.pid) {
+            (void)drain(&a->mc.c);
+            if (a->mc.c.out >= 0) {
+                close(a->mc.c.out);
+            }
+            if (a->mc.c.err >= 0) {
+                close(a->mc.c.err);
+            }
+            free(a->mc.c.outbuf.buf);
+            free(a->mc.c.errbuf.buf);
+            memset(&a->mc.c, 0, sizeof a->mc.c);
+            a->mc.c.out = a->mc.c.err = -1;
+            a->mc.busy = 0;
+            if (a->mc.on) {
+                mc_build(a);
+            }
+            return;
+        }
+    }
+    if (a->mc.on && now_ms() - a->mc.at >= 1000) {
+        mc_build(a);
     }
 }
 
@@ -9408,6 +10064,8 @@ static void app_command(app *a, char *line) {
         logout(a, arg);
     } else if (strcmp(line, "/auth") == 0 || strcmp(line, "/key") == 0) {
         au_open(a, NULL);
+    } else if (strcmp(line, "/mcp") == 0) {
+        mc_command(a, arg);
     } else if (strcmp(line, "/loop") == 0) {
         wk_command(a, arg);
     } else if (strcmp(line, "/stop") == 0) {
@@ -10853,7 +11511,7 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.wk_n && (timeout < 0 || timeout > 1000)) {
             timeout = 1000; /* the footer's countdown */
         }
-        if ((a.refreshing || a.keychk_on) && timeout < 0) {
+        if ((a.refreshing || a.keychk_on || a.mc.busy) && timeout < 0) {
             timeout = 250; /* notice the refresh ending */
         }
         if (a.sp.on && (timeout < 0 || timeout > STG_POLL_MS)) {
@@ -10928,6 +11586,11 @@ int pic_tui_main(const pic_tui_options *o) {
                 free(k.paste);
                 continue;
             }
+            if (a.mc.on) {
+                mc_key(&a, &k);
+                free(k.paste);
+                continue;
+            }
             if (a.km && tui_keymap_has(a.km, "app.settings.open", &k)) {
                 a.esc_at = 0;
                 stg_open(&a, NULL);
@@ -10982,6 +11645,7 @@ int pic_tui_main(const pic_tui_options *o) {
         kp_tick(&a);
         stg_tick(&a);
         au_tick(&a);
+        mc_tick(&a);
     }
     if (a.lg == LG_WAIT) { /* quitting under a sign-in: it closes its listener and ends */
         (void)kill(a.lg_child.pid, SIGTERM);
@@ -11038,6 +11702,12 @@ int pic_tui_main(const pic_tui_options *o) {
         }
         free(a.refresh.outbuf.buf);
         free(a.refresh.errbuf.buf);
+    }
+    if (a.mc.busy && a.mc.c.pid > 0) { /* /mcp's listing: not worth waiting for */
+        (void)kill(a.mc.c.pid, SIGTERM);
+        (void)waitpid(a.mc.c.pid, NULL, 0);
+        free(a.mc.c.outbuf.buf);
+        free(a.mc.c.errbuf.buf);
     }
     if (a.keychk_on && a.keychk.pid > 0) { /* a free check: not worth waiting for */
         (void)kill(a.keychk.pid, SIGTERM);

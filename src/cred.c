@@ -524,6 +524,8 @@ static const struct {
     {"SELECT name, sealed FROM picu_credential", "UPDATE picu_credential SET sealed = ?2 WHERE name = ?1", KEY_AAD, 0},
     {"SELECT name, sealed FROM picu_remote_key", "UPDATE picu_remote_key SET sealed = ?2 WHERE name = ?1", "remote-key:", 0},
     {"SELECT id, sealed FROM picu_remote_device", "UPDATE picu_remote_device SET sealed = ?2 WHERE id = ?1", "remote-device:", 1},
+    {"SELECT name, sealed FROM picu_mcp_server WHERE sealed IS NOT NULL",
+     "UPDATE picu_mcp_server SET sealed = ?2 WHERE name = ?1", "mcp-server:", 0},
 };
 
 static void rows_free(sealed_row *rows, size_t n) {
@@ -808,7 +810,8 @@ int pic_cred_reset(char *err, size_t errcap) {
                      "DELETE FROM picu_setting WHERE key LIKE 'activeKey:%' AND value NOT IN ('env', 'file');"
                      "DELETE FROM picu_setting WHERE key = 'cred.offer';"
                      "DELETE FROM picu_remote_key;"
-                     "DELETE FROM picu_remote_device;",
+                     "DELETE FROM picu_remote_device;"
+                     "UPDATE picu_mcp_server SET sealed = NULL WHERE sealed IS NOT NULL;",
                      NULL, NULL, NULL) != SQLITE_OK) {
         (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
         (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
@@ -877,7 +880,12 @@ int pic_cred_check(const char *what, const char *key, char *err, size_t errcap) 
     return header_safe(what, key, PIC_CRED_KEY_CAP, err, errcap);
 }
 
-/* The kind of PROVIDER's stored row ("api_key" or "oauth"), or NULL. */
+/* A row's kind as one of the static names. */
+static const char *cred_kind_of(const char *k) {
+    return k && strcmp(k, "oauth") == 0 ? "oauth" : k && strcmp(k, "command") == 0 ? "command" : "api_key";
+}
+
+/* The kind of PROVIDER's stored row ("api_key", "oauth" or "command"), or NULL. */
 static const char *stored_kind(const char *provider) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;
@@ -885,7 +893,7 @@ static const char *stored_kind(const char *provider) {
     if (db && sqlite3_prepare_v2(db, "SELECT kind FROM picu_credential WHERE name = ?1", -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, provider, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW) {
-            kind = strcmp((const char *)sqlite3_column_text(q, 0), "oauth") == 0 ? "oauth" : "api_key";
+            kind = cred_kind_of((const char *)sqlite3_column_text(q, 0));
         }
     }
     sqlite3_finalize(q);
@@ -951,6 +959,125 @@ static void cred_row_parts(const char *name, char *provider, size_t pcap, char *
     (void)snprintf(label, lcap, "%s", colon ? colon + 1 : "default");
 }
 
+/* ---- what pic records of a key besides its health (picu_credential_meta) ---- */
+
+static void cred_meta_forget(const char *name) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    if (db && sqlite3_prepare_v2(db, "DELETE FROM picu_credential_meta WHERE name = ?1", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        (void)sqlite3_step(q);
+    }
+    sqlite3_finalize(q);
+}
+
+int pic_cred_expiry_set(const char *name, long long ms, const char *source) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    if (!name || !*name) {
+        return -1;
+    }
+    if (db && sqlite3_prepare_v2(db,
+                                 "INSERT INTO picu_credential_meta(name, expires_ms, expiry_source) VALUES(?1, nullif(?2, 0),"
+                                 " CASE WHEN ?2 = 0 THEN NULL ELSE ?3 END) ON CONFLICT(name) DO UPDATE SET"
+                                 " expires_ms = excluded.expires_ms, expiry_source = excluded.expiry_source",
+                                 -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 2, ms);
+        sqlite3_bind_text(q, 3, source && strcmp(source, "provider") == 0 ? "provider" : "recorded", -1, SQLITE_STATIC);
+        rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
+int pic_cred_expiry_of(const char *name, long long *ms, char *source, size_t cap, long long *rotated) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int found = 0;
+    *ms = 0;
+    if (cap) {
+        source[0] = '\0';
+    }
+    if (rotated) {
+        *rotated = 0;
+    }
+    if (db && name && sqlite3_prepare_v2(db, "SELECT coalesce(expires_ms, 0), coalesce(expiry_source, ''), coalesce(rotated_ms, 0)"
+                                             " FROM picu_credential_meta WHERE name = ?1",
+                                         -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            *ms = sqlite3_column_int64(q, 0);
+            if (cap) {
+                (void)snprintf(source, cap, "%s", (const char *)sqlite3_column_text(q, 1));
+            }
+            if (rotated) {
+                *rotated = sqlite3_column_int64(q, 2);
+            }
+            found = *ms > 0;
+        }
+    }
+    sqlite3_finalize(q);
+    return found;
+}
+
+/* Days from 1970-01-01 to Y-M-D (proleptic Gregorian). */
+static long long days_from_civil(long long y, unsigned m, unsigned d) {
+    long long era;
+    unsigned yoe, doy, doe;
+    y -= m <= 2;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = (unsigned)(y - era * 400);
+    doy = (153 * (m + (m > 2 ? (unsigned)-3 : 9)) + 2) / 5 + d - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (long long)doe - 719468;
+}
+
+int pic_cred_expiry_parse(const char *when, long long now_ms, long long *ms) {
+    int y, mo, d, h = 0, mi = 0, sec = 0, n = 0;
+    char *end = NULL;
+    if (!when || !*when) {
+        return -1;
+    }
+    if (strcmp(when, "never") == 0) {
+        *ms = 0;
+        return 0;
+    }
+    if (when[strlen(when) - 1] == 'd') {
+        long v = strtol(when, &end, 10);
+        if (end && *end == 'd' && end[1] == '\0' && v > 0 && v <= 36500) {
+            *ms = now_ms + (long long)v * 86400000LL;
+            return 0;
+        }
+        return -1;
+    }
+    if (sscanf(when, "%4d-%2d-%2d%n", &y, &mo, &d, &n) != 3 || mo < 1 || mo > 12 || d < 1 || d > 31) {
+        return -1;
+    }
+    if (when[n] == '\0') {
+        *ms = (days_from_civil(y, (unsigned)mo, (unsigned)d) + 1) * 86400000LL - 1000; /* the end of that day */
+        return 0;
+    }
+    if ((when[n] != 'T' && when[n] != ' ') || sscanf(when + n + 1, "%2d:%2d:%2d", &h, &mi, &sec) != 3) {
+        return -1;
+    }
+    *ms = (days_from_civil(y, (unsigned)mo, (unsigned)d) * 86400LL + h * 3600LL + mi * 60LL + sec) * 1000LL;
+    { /* an offset after the seconds (Z, +02:00); fractions are dropped */
+        const char *z = when + n + 9;
+        while (*z == '.' || (*z >= '0' && *z <= '9')) {
+            z++;
+        }
+        if (*z == '+' || *z == '-') {
+            int oh = 0, om = 0;
+            if (sscanf(z + 1, "%2d:%2d", &oh, &om) >= 1) {
+                *ms -= (*z == '+' ? 1 : -1) * (oh * 3600LL + om * 60LL) * 1000LL;
+            }
+        }
+    }
+    return 0;
+}
+
 static void cred_health_forget(const char *name) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;
@@ -974,6 +1101,7 @@ int pic_cred_logout(const char *provider) {
         char prov[128], label[PIC_CRED_LABEL_CAP], setting[160], *v;
         cred_row_parts(provider, prov, sizeof prov, label, sizeof label);
         cred_health_forget(provider);
+        cred_meta_forget(provider);
         (void)snprintf(setting, sizeof setting, "activeKey:%s", prov);
         if ((v = pic_setting(setting)) && strcmp(v, label) == 0) {
             (void)pic_setting_set(setting, NULL);
@@ -1030,7 +1158,7 @@ static int open_row(const char *provider, const char **kind, char **plain, size_
         rc = 1;
     } else {
         size_t len = (size_t)sqlite3_column_bytes(q, 0);
-        *kind = strcmp((const char *)sqlite3_column_text(q, 1), "oauth") == 0 ? "oauth" : "api_key";
+        *kind = cred_kind_of((const char *)sqlite3_column_text(q, 1));
         if (len < PIC_CRED_OVERHEAD || len - PIC_CRED_OVERHEAD > PIC_CRED_OAUTH_CAP ||
             !(*plain = malloc(len - PIC_CRED_OVERHEAD + 1))) {
             (void)snprintf(err, errcap, "the stored key for %s is damaged: run `pic login %s` again", provider, provider);
@@ -1223,6 +1351,111 @@ int pic_cred_oauth_login(const char *provider, int flags, char *err, size_t errc
 /* PROVIDER's stored credential as a key into buf: an API key as it is, a
  * sign-in's access token (refreshed first near its expiry). 0; 1 none
  * stored; -1 with err. */
+static void cred_outside_name(const char *prefix, const char *what, const char *value, char *out, size_t cap);
+
+/* ---- keys from a command: the value, held five minutes ----------------------- */
+
+#define CMD_CACHE 8
+#define CMD_FRESH_MS 300000LL
+static struct {
+    char name[PIC_CRED_NAME_CAP];
+    char value[PIC_CRED_KEY_CAP];
+    long long at_ms;
+} cmd_cache[CMD_CACHE];
+
+static int cmd_slot(const char *name, int make) {
+    int oldest = 0;
+    for (int i = 0; i < CMD_CACHE; i++) {
+        if (strcmp(cmd_cache[i].name, name) == 0) {
+            return i;
+        }
+        if (cmd_cache[i].at_ms < cmd_cache[oldest].at_ms) {
+            oldest = i;
+        }
+    }
+    if (!make) {
+        return -1;
+    }
+    pic_cred_wipe(&cmd_cache[oldest], sizeof cmd_cache[oldest]);
+    (void)snprintf(cmd_cache[oldest].name, sizeof cmd_cache[oldest].name, "%s", name);
+    return oldest;
+}
+
+/* After NAME's command printed VALUE: a value whose hash differs from the one recorded is a rotated
+ * key, which starts with no health and no expiry. */
+static void cmd_note_value(const char *name, const char *value) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    char hashed[PIC_CRED_NAME_CAP], was[64] = "";
+    const char *hex;
+    cred_outside_name("cmd", "v", value, hashed, sizeof hashed);
+    hex = strrchr(hashed, ':') ? strrchr(hashed, ':') + 1 : "";
+    if (!db || !*hex) {
+        return;
+    }
+    if (sqlite3_prepare_v2(db, "SELECT coalesce(value_hash, '') FROM picu_credential_meta WHERE name = ?1", -1, &q, NULL) ==
+        SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            (void)snprintf(was, sizeof was, "%s", (const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (strcmp(was, hex) == 0) {
+        return;
+    }
+    if (was[0]) { /* rotated: what pic knew was of the old value */
+        cred_health_forget(name);
+    }
+    if (sqlite3_prepare_v2(db,
+                           "INSERT INTO picu_credential_meta(name, value_hash, rotated_ms) VALUES(?1, ?2, ?3)"
+                           " ON CONFLICT(name) DO UPDATE SET value_hash = excluded.value_hash, rotated_ms = excluded.rotated_ms,"
+                           " expires_ms = NULL, expiry_source = NULL",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, hex, -1, SQLITE_STATIC);
+        if (was[0]) {
+            sqlite3_bind_int64(q, 3, cred_now_ms());
+        } else {
+            sqlite3_bind_null(q, 3);
+        }
+        (void)sqlite3_step(q);
+    }
+    sqlite3_finalize(q);
+}
+
+/* NAME's key from its COMMAND into buf: the value held, unless FRESH or older than five minutes. */
+static int cmd_key(const char *name, const char *command, int fresh, char *buf, size_t cap, char *err, size_t errcap) {
+    const pic_platform *pf = pic_platform_get();
+    int i = cmd_slot(name, 0);
+    char value[PIC_CRED_KEY_CAP], why[300] = "";
+    if (!fresh && i >= 0 && cmd_cache[i].value[0] && cred_now_ms() - cmd_cache[i].at_ms < CMD_FRESH_MS) {
+        (void)snprintf(buf, cap, "%s", cmd_cache[i].value);
+        return 0;
+    }
+    if (!pf->key_command) {
+        (void)snprintf(err, errcap, "the key for %s comes from a command, and this build starts no processes", name);
+        return -1;
+    }
+    if (pf->key_command(command, value, sizeof value, why, sizeof why) != 0) {
+        (void)snprintf(err, errcap, "the key for %s: %s", name, why);
+        pic_cred_wipe(value, sizeof value);
+        return -1;
+    }
+    if (pic_cred_check("the key command's output", value, err, errcap) != 0) {
+        pic_cred_wipe(value, sizeof value);
+        return -1;
+    }
+    cmd_note_value(name, value);
+    i = cmd_slot(name, 1);
+    (void)snprintf(cmd_cache[i].value, sizeof cmd_cache[i].value, "%s", value);
+    cmd_cache[i].at_ms = cred_now_ms();
+    (void)snprintf(buf, cap, "%s", value);
+    pic_cred_wipe(value, sizeof value);
+    return 0;
+}
+
 static int stored_key(const char *provider, char *buf, size_t cap, char *err, size_t errcap) {
     char *plain = NULL;
     const char *kind;
@@ -1232,7 +1465,9 @@ static int stored_key(const char *provider, char *buf, size_t cap, char *err, si
     if (rc != 0) {
         return rc;
     }
-    if (strcmp(kind, "oauth") == 0) {
+    if (strcmp(kind, "command") == 0) {
+        rc = cmd_key(provider, plain, 0, buf, cap, err, errcap);
+    } else if (strcmp(kind, "oauth") == 0) {
         if (oauth_fields(plain, buf, cap, &expires) != 0) {
             (void)snprintf(err, errcap, "the stored sign-in for %s is damaged: run `pic auth login %s`", provider, provider);
             rc = -1;
@@ -1261,6 +1496,9 @@ static int stored_key(const char *provider, char *buf, size_t cap, char *err, si
     }
     return rc;
 }
+
+int pic_cred_rerun(const char *provider, const char *env, const char *literal, char *buf, size_t cap, char *err,
+                   size_t errcap);
 
 /* ---- named keys and which one a request uses ------------------------------ */
 
@@ -1298,6 +1536,151 @@ int pic_cred_override(const char *provider, const char *label) {
         (void)snprintf(cred_overrides[free_slot].label, sizeof cred_overrides[free_slot].label, "%s", label);
     }
     return 0;
+}
+
+/* ---- rules ---------------------------------------------------------------- */
+
+static char cred_model[PIC_CRED_RULE_CAP];
+
+void pic_cred_model(const char *model) { (void)snprintf(cred_model, sizeof cred_model, "%s", model ? model : ""); }
+
+/* Whether TEXT matches PATTERN, '*' any run of characters. */
+static int rule_match(const char *pattern, const char *text) {
+    if (!*pattern) {
+        return !*text;
+    }
+    if (*pattern == '*') {
+        for (;; text++) {
+            if (rule_match(pattern + 1, text)) {
+                return 1;
+            }
+            if (!*text) {
+                return 0;
+            }
+        }
+    }
+    return *text && *pattern == *text && rule_match(pattern + 1, text + 1);
+}
+
+/* Whether some text could match both A and B ('*' in either). */
+static int rule_overlap(const char *a, const char *b) {
+    if (!*a && !*b) {
+        return 1;
+    }
+    if (*a == '*') {
+        return rule_overlap(a + 1, b) || (*b && rule_overlap(a, b + 1));
+    }
+    if (*b == '*') {
+        return rule_overlap(a, b + 1) || (*a && rule_overlap(a + 1, b));
+    }
+    return *a && *b && *a == *b && rule_overlap(a + 1, b + 1);
+}
+
+typedef struct {
+    pic_cred_rule *r;
+    int n, cap;
+} rule_list;
+
+static int rule_collect(void *ctx, const char *key, const char *value) {
+    rule_list *l = ctx;
+    if (strncmp(key, "keyFor:", 7) != 0 || !value || !*value) {
+        return 0;
+    }
+    if (l->n == l->cap) {
+        int cap = l->cap ? 2 * l->cap : 8;
+        pic_cred_rule *r = realloc(l->r, (size_t)cap * sizeof *r);
+        if (!r) {
+            return 1;
+        }
+        l->r = r;
+        l->cap = cap;
+    }
+    (void)snprintf(l->r[l->n].pattern, sizeof l->r[l->n].pattern, "%s", key + 7);
+    (void)snprintf(l->r[l->n].label, sizeof l->r[l->n].label, "%s", value);
+    l->n++;
+    return 0;
+}
+
+int pic_cred_rules(pic_cred_rule **out) {
+    rule_list l = {NULL, 0, 0};
+    if (pic_settings_each(rule_collect, &l) != 0) {
+        free(l.r);
+        *out = NULL;
+        return -1;
+    }
+    *out = l.r;
+    return l.n;
+}
+
+const pic_cred_rule *pic_cred_rule_for(const pic_cred_rule *rules, int n, const char *model) {
+    const pic_cred_rule *best = NULL;
+    for (int i = 0; model && i < n; i++) {
+        if (strcmp(rules[i].pattern, model) == 0) {
+            return &rules[i];
+        }
+        if (rule_match(rules[i].pattern, model) && (!best || strlen(rules[i].pattern) > strlen(best->pattern))) {
+            best = &rules[i];
+        }
+    }
+    return best;
+}
+
+int pic_cred_rule_set(const char *provider, const char *pattern, const char *label, const char *env, const char *literal,
+                      char *err, size_t errcap) {
+    char key[PIC_CRED_RULE_CAP + 16], *was;
+    pic_cred_rule *rules = NULL;
+    size_t pn = provider ? strlen(provider) : 0;
+    int n, changed;
+    if (!provider || !*provider || !pattern || strncmp(pattern, provider, pn) != 0 || pattern[pn] != '/' || !pattern[pn + 1] ||
+        strlen(pattern) >= PIC_CRED_RULE_CAP) {
+        (void)snprintf(err, errcap, "a rule's pattern is %.64s/ and a model id, '*' for any part (%.64s/name-*)",
+                       provider ? provider : "PROVIDER", provider ? provider : "PROVIDER");
+        return -1;
+    }
+    if (label && !pic_cred_has(provider, label, env, literal)) {
+        (void)snprintf(err, errcap, "%s has no key named \"%.40s\": pic auth status lists its keys", provider, label);
+        return -1;
+    }
+    if (label && (n = pic_cred_rules(&rules)) > 0) {
+        for (int i = 0; i < n; i++) {
+            if (strcmp(rules[i].pattern, pattern) != 0 && strlen(rules[i].pattern) == strlen(pattern) &&
+                rule_overlap(rules[i].pattern, pattern)) {
+                (void)snprintf(err, errcap, "the rule %.150s already decides models this one would: remove it first, or make one longer",
+                               rules[i].pattern);
+                free(rules);
+                return -1;
+            }
+        }
+    }
+    free(rules);
+    (void)snprintf(key, sizeof key, "keyFor:%s", pattern);
+    was = pic_setting(key);
+    changed = label ? !was || strcmp(was, label) != 0 : was != NULL;
+    free(was);
+    if (changed && pic_setting_set(key, label) != 0) {
+        (void)snprintf(err, errcap, "cannot save the rule in ~/.pic/pic.sqlite");
+        return -1;
+    }
+    return changed;
+}
+
+/* The rule's label for PROVIDER's requests: the model given to pic_cred_model, when it is PROVIDER's. */
+static int cred_rule_of(const char *provider, char *label, size_t lcap, char *pattern, size_t pcap) {
+    size_t pn = strlen(provider);
+    pic_cred_rule *rules = NULL;
+    const pic_cred_rule *r;
+    int n, found = 0;
+    if (!cred_model[0] || strncmp(cred_model, provider, pn) != 0 || cred_model[pn] != '/' || (n = pic_cred_rules(&rules)) <= 0) {
+        free(rules);
+        return 0;
+    }
+    if ((r = pic_cred_rule_for(rules, n, cred_model)) != NULL) {
+        (void)snprintf(label, lcap, "%s", r->label);
+        (void)snprintf(pattern, pcap, "%s", r->pattern);
+        found = 1;
+    }
+    free(rules);
+    return found;
 }
 
 /* PROVIDER's label for this process, or NULL. */
@@ -1376,7 +1759,43 @@ int pic_cred_login_as(const char *provider, const char *label, const char *key, 
         (void)snprintf(err, errcap, "the key's name is too long");
         return -1;
     }
-    return put_row(name, "api_key", key, strlen(key), 1, err, errcap);
+    if (put_row(name, "api_key", key, strlen(key), 1, err, errcap) != 0) {
+        return -1;
+    }
+    cred_meta_forget(name); /* a new value: the old one's expiry is not this one's */
+    return 0;
+}
+
+int pic_cred_login_command(const char *provider, const char *label, const char *command, char *err, size_t errcap) {
+    char name[PIC_CRED_NAME_CAP];
+    if (!provider || !*provider || strchr(provider, ':') || strlen(provider) >= PIC_CRED_PROVIDER_CAP) {
+        (void)snprintf(err, errcap, "no provider named, or a provider name with a ':'");
+        return -1;
+    }
+    if (label && *label && strcmp(label, "default") != 0 && pic_cred_label_check(label, err, errcap) != 0) {
+        return -1;
+    }
+    if (!command || !*command || strlen(command) >= 1024 || strchr(command, '\n')) {
+        (void)snprintf(err, errcap, "the key command is one line, at most 1023 bytes");
+        return -1;
+    }
+    if (!pic_platform_get()->key_command) {
+        (void)snprintf(err, errcap, "this build starts no processes, so a key cannot come from a command");
+        return -1;
+    }
+    if (unlock(1, err, errcap) != 0) {
+        return -1;
+    }
+    if (cred_row_name(provider, label, name, sizeof name) != 0) {
+        (void)snprintf(err, errcap, "the key's name is too long");
+        return -1;
+    }
+    if (put_row(name, "command", command, strlen(command), 1, err, errcap) != 0) {
+        return -1;
+    }
+    cred_health_forget(name);
+    cred_meta_forget(name);
+    return 0;
 }
 
 /* This installation's salt for hashing a variable's value (picu_meta), made
@@ -1493,11 +1912,12 @@ typedef struct {
     char label[PIC_CRED_LABEL_CAP];
     const char *value;             /* the literal's or the variable's value */
     char missing[200];             /* a chosen label PROVIDER does not have: why */
+    char rule[PIC_CRED_RULE_CAP];  /* the rule that chose label, or "" */
 } cred_choice;
 
 static void cred_choose(const char *provider, const char *env, const char *literal, cred_choice *c) {
     const char *v = env && *env ? getenv(env) : NULL, *kind;
-    char setting[160], *chosen = NULL;
+    char setting[160], *chosen = NULL, ruled[PIC_CRED_LABEL_CAP];
     const char *label = NULL;
     memset(c, 0, sizeof *c);
     v = v && *v ? v : NULL;
@@ -1505,6 +1925,8 @@ static void cred_choose(const char *provider, const char *env, const char *liter
         provider = "";
     } else if (cred_override_of(provider)) {
         label = cred_override_of(provider);
+    } else if (cred_rule_of(provider, ruled, sizeof ruled, c->rule, sizeof c->rule)) {
+        label = ruled;
     } else {
         (void)snprintf(setting, sizeof setting, "activeKey:%s", provider);
         label = chosen = pic_setting(setting);
@@ -1569,6 +1991,36 @@ static void cred_choice_name(const cred_choice *c, const char *provider, const c
     }
 }
 
+int pic_cred_rerun(const char *provider, const char *env, const char *literal, char *buf, size_t cap, char *err,
+                   size_t errcap) {
+    cred_choice c;
+    const char *kind;
+    char *plain = NULL, was[PIC_CRED_KEY_CAP] = "";
+    size_t n = 0;
+    int rc, i;
+    cred_choose(provider, env, literal, &c);
+    if (c.source != PIC_CRED_STORED_KEY || !c.row[0] || !(kind = stored_kind(c.row)) || strcmp(kind, "command") != 0) {
+        return 0;
+    }
+    if ((i = cmd_slot(c.row, 0)) >= 0) {
+        (void)snprintf(was, sizeof was, "%s", cmd_cache[i].value);
+    }
+    if ((rc = open_row(c.row, &kind, &plain, &n, err, errcap)) != 0) {
+        pic_cred_wipe(was, sizeof was);
+        return rc == 1 ? 0 : -1;
+    }
+    rc = cmd_key(c.row, plain, 1, buf, cap, err, errcap);
+    free_plain(plain, n);
+    if (rc == 0) {
+        rc = strcmp(was, buf) != 0; /* a new value: the key was rotated, so the request goes once more */
+        if (!rc) {
+            pic_cred_wipe(buf, cap);
+        }
+    }
+    pic_cred_wipe(was, sizeof was);
+    return rc;
+}
+
 int pic_cred_active(const char *provider, const char *env, const char *literal, pic_cred_used *out) {
     cred_choice c;
     cred_choose(provider, env, literal, &c);
@@ -1578,6 +2030,7 @@ int pic_cred_active(const char *provider, const char *env, const char *literal, 
     }
     cred_choice_name(&c, provider, env, out->name, sizeof out->name);
     (void)snprintf(out->label, sizeof out->label, "%s", c.label);
+    (void)snprintf(out->rule, sizeof out->rule, "%s", c.rule);
     return 0;
 }
 
@@ -1712,7 +2165,7 @@ int pic_cred_entries(const char *provider, const char *env, const char *literal,
         e.provider = provider;
         e.name = row;
         e.label = colon ? colon + 1 : "default";
-        e.kind = strcmp((const char *)sqlite3_column_text(q, 1), "oauth") == 0 ? "oauth" : "api_key";
+        e.kind = cred_kind_of((const char *)sqlite3_column_text(q, 1));
         e.active = (c.source == PIC_CRED_STORED_KEY || c.source == PIC_CRED_STORED_OAUTH) && strcmp(c.row, row) == 0;
         e.created_ms = sqlite3_column_int64(q, 2);
         e.used_ms = sqlite3_column_int64(q, 3);

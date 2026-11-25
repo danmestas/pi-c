@@ -16,7 +16,8 @@
  * (ESC [ ? 1007 $ p) with "set", as Ghostty does.
  * Every byte the program writes is copied to TRANSCRIPT. Exits 0 when the
  * script finished and the program exited 0 (or died of the signal sent)
- * within 30 s afterwards (generous: CI machines run loaded).
+ * within 30 s afterwards (generous: CI machines run loaded). PIC_TEST_SLOW makes each 30 s two
+ * minutes.
  * Usage: pty_drive TRANSCRIPT COLS ROWS PROGRAM [ARGS...] < script */
 #include <errno.h>
 #include <fcntl.h>
@@ -81,6 +82,12 @@ static long now_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* MS, or four times it under PIC_TEST_SLOW (a loaded machine): how long to wait before failing. */
+static long patience(long ms) {
+    const char *s = getenv("PIC_TEST_SLOW");
+    return s && *s && strcmp(s, "0") != 0 ? ms * 4 : ms;
 }
 
 /* Reads what the program wrote, waiting up to ms. 0 at EOF. */
@@ -243,7 +250,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
         } else if (strncmp(line, "expect ", 7) == 0) {
-            long until = now_ms() + 30000;
+            long until = now_ms() + patience(30000);
             while (!contains(line + 7)) {
                 if (now_ms() > until || !pump(100)) {
                     fprintf(stderr, "pty_drive: never saw \"%s\"\n", line + 7);
@@ -255,7 +262,7 @@ int main(int argc, char **argv) {
             char path[4096];
             const char *want = line + 9, *slash = strchr(want, '/');
             const char *val = want[0] == '$' && slash ? getenv(strndup(want + 1, (size_t)(slash - want - 1))) : NULL;
-            long until = now_ms() + 30000;
+            long until = now_ms() + patience(30000);
             if (val) {
                 (void)snprintf(path, sizeof path, "%s%s", val, slash);
             } else {
@@ -287,7 +294,7 @@ int main(int argc, char **argv) {
         }
     }
     {
-        long until = now_ms() + 30000;
+        long until = now_ms() + patience(30000);
         while (now_ms() < until && waitpid(pid, &status, WNOHANG) == 0) {
             (void)pump(50);
         }

@@ -32,6 +32,10 @@ struct pic_http_resp {
     char ratelimit[1024];
     pic_http_body_fn on_body;
     pic_http_head_fn on_head; /* NULL unless set after pic_http_resp_init; gets ctx too */
+    /* One more header the caller names (NULL unless set after pic_http_resp_init; any case),
+     * its value in wanted (MCP's Mcp-Session-Id). */
+    const char *want;
+    char wanted[256];
     void *ctx;
     char line[8192];
     size_t line_len;
