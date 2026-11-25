@@ -385,7 +385,9 @@ static const char link_sql[] =
  * (docs/dev/durability.md); made after the migrations, which add the columns they name. */
 static const char index_sql[] =
     "CREATE INDEX IF NOT EXISTS pic_entry_submission ON pic_entry(submission_id, seq);"
-    "CREATE INDEX IF NOT EXISTS pic_submission_session ON pic_submission(session_id, id);";
+    "CREATE INDEX IF NOT EXISTS pic_submission_session ON pic_submission(session_id, id);"
+    /* a reply's generation, by its entry: without it a join to it copies the whole table */
+    "CREATE INDEX IF NOT EXISTS pic_generation_entry ON pic_generation(entry_seq);";
 
 /* A tool's own tool calls (a tool calling a tool, pic_tool_hooks.call; codemode's script): one row
  * per inner call, keyed by the calling effect (parent_id) and the order it made them (position,

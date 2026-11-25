@@ -1158,7 +1158,7 @@ static void test_view(void)
     pass("view: tool blocks");
 
     {
-        tui_footer f = {1500, 200, 300, 40, 140000, 200000, "m", "high", 0, 0, NULL, NULL};
+        tui_footer f = {1500, 200, 300, 40, 140000, 200000, "m", "high", 0, 0, NULL, NULL, NULL};
         tui_footer_stats(&f, 60, buf, sizeof buf);
         {
             char p[512];
@@ -1216,7 +1216,7 @@ static void test_view(void)
     check_str("fit path that fits", buf, "/srv/x");
     {
         /* the provider prefix goes before the model name is cut */
-        tui_footer f = {0, 0, 0, 0, 0, 200000, "openrouter/deepseek/deepseek-v4-pro", "xhigh", 0, 0, NULL, NULL};
+        tui_footer f = {0, 0, 0, 0, 0, 200000, "openrouter/deepseek/deepseek-v4-pro", "xhigh", 0, 0, NULL, NULL, NULL};
         char p[512];
         tui_footer_stats(&f, 50, buf, sizeof buf);
         plain(buf, p, sizeof p);
@@ -1225,7 +1225,7 @@ static void test_view(void)
     }
     {
         /* the key in use after the model, and a key's warning in red at the end */
-        tui_footer f = {0, 0, 0, 0, 0, 200000, "fake/m", NULL, 0, 0, "second", "! out of credit: default"};
+        tui_footer f = {0, 0, 0, 0, 0, 200000, "fake/m", NULL, 0, 0, "second", "! out of credit: default", NULL};
         char p[512];
         tui_footer_stats(&f, 70, buf, sizeof buf);
         plain(buf, p, sizeof p);
@@ -1236,6 +1236,20 @@ static void test_view(void)
         plain(buf, p, sizeof p);
         if (tui_width(p, strlen(p)) > 40 || !strstr(p, "! out of credit"))
             fail("footer: narrow, the warning stays", "%s", p);
+    }
+    {
+        /* where the model, the level and the key are drawn, so a click can find them */
+        int h[6];
+        tui_footer f = {0, 0, 0, 0, 0, 200000, "fake/r", "medium", 0, 0, "default", NULL, h};
+        char p[512];
+        tui_footer_stats(&f, 60, buf, sizeof buf);
+        plain(buf, p, sizeof p);
+        if (strncmp(p + 60 - 29, "fake/r \xe2\x80\xa2 medium \xc2\xb7 key default", 6) != 0 || h[0] != 31 || h[1] != 37 ||
+            h[2] != 40 || h[3] != 46 || h[4] != 49 || h[5] != 60)
+            fail("footer: hits", "%d-%d %d-%d %d-%d in %s", h[0], h[1], h[2], h[3], h[4], h[5], p);
+        tui_footer_stats(&f, 20, buf, sizeof buf); /* the provider goes, then the end is cut: what is cut is no target */
+        if (h[0] != 11 || h[1] != 12 || h[2] != 15 || h[3] != 20 || h[4] != -1 || h[5] != -1)
+            fail("footer: hits, narrow", "%d-%d %d-%d %d-%d", h[0], h[1], h[2], h[3], h[4], h[5]);
     }
     pass("view: footer");
 

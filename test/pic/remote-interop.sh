@@ -258,6 +258,31 @@ mkdir "$T/pk" "$T/plog"
 bg $!
 exists "$T/pport"
 "$PHONE" "$T/pk" pushkeys "http://127.0.0.1:$(cat "$T/pport")/push/page" > "$DRV/sub.json"
+# Paired at the terminal while pic remote runs (as /rc does): the running pic remote serves the new
+# device at once, and the page never says to start pic remote meanwhile.
+serve
+offer
+mkdir "$DRV/fresh"
+PIC_PHONE_JUST_PAIRED=1 node "$DRV/phone.mjs" "$BASE" "$URL" "Fresh Phone" "$DRV/fresh" > "$T/fresh.out" 2> "$T/fresh.err" &
+PF=$!
+bg $PF
+exists "$DRV/fresh/code"
+await "$PO" '"type":"code"'
+echo y >&3
+gone $PP
+exec 3>&-
+gone $PF
+[ "$rc" = 0 ] || fail "paired while serving: phone exit $rc: $(cat "$T/fresh.err")"
+grep -q '^states ' "$T/fresh.out" || fail "paired while serving: $(cat "$T/fresh.out")"
+case "$(cat "$T/fresh.out")" in *never*) fail "paired while serving: the page said to start pic remote: $(cat "$T/fresh.out")" ;; esac
+ms=$(sed -n 's/^states .* in \([0-9]*\) ms$/\1/p' "$T/fresh.out")
+[ "${ms:-99999}" -lt 10000 ] || fail "paired while serving: a session took $ms ms: $(cat "$T/fresh.out")"
+printf 'PASS: a phone paired while pic remote runs is served at once: %s\n' "$(sed -n 's/^states //p' "$T/fresh.out")"
+unserve
+FRESH=$(uq "SELECT lower(hex(id)) FROM picu_remote_device ORDER BY paired_ms DESC LIMIT 1")
+"$PIC" remote unpair "$(printf %.8s "$FRESH")" < /dev/null > /dev/null 2>&1 || fail "paired while serving: unpair"
+[ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ] || fail "paired while serving: rows after unpairing it"
+
 offer
 # An image over the 1 MiB a lane holds: a PNG's header, then filler, which pic takes as a PNG.
 B64=$(command -v base64)

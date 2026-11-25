@@ -547,7 +547,9 @@ int pic_export_pi(pic_store *s, const char *workspace, const char *dir, const ch
 int pic_export_pi_head(pic_store *s, const char *workspace, const char *session, sqlite3_int64 before);
 /* SESSION's path, every entry through its head (a running request's too),
  * as a JSON array of Pi session entries (malloc'd), or NULL (s->err). */
-char *pic_pi_entries(pic_store *s, const char *session);
+/* MOST: the newest that many entries of the path alone (0: all), so the work is bounded by MOST,
+ * not by the conversation's length. */
+char *pic_pi_entries(pic_store *s, const char *session, int most);
 /* SESSION as one self-contained HTML page (export_html.c). */
 int pic_export_html(pic_store *s, const char *session, FILE *out);
 /* The requests of SESSION's conversation tree as JSON lines (tree.c). */

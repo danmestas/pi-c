@@ -2718,13 +2718,57 @@ static void rmt_next_model(rmt_state *st, int jx, const char *conv, int fresh, c
     }
 }
 
-/* get_state and get_messages, answered from the journal; no row. */
+/* The newest entries of a conversation's path a phone's question reads (get_messages,
+ * get_session_stats, get_state's messageCount): its work is bounded by this, not by how long the
+ * conversation is. */
+#define RMT_PATH_MOST 300
+
+/* Whether S may build Pi entries for a phone: only with the index of generations by entry, which
+ * every pic since it makes when it opens the journal. Without it the build copies all of
+ * pic_generation (tens of megabytes) into a temporary index on the loop; then S->err says so. */
+static int rmt_entries_ok(pic_store *s) {
+    sqlite3_stmt *q = NULL;
+    int ok = 0;
+    if (sqlite3_prepare_v2(s->db, "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'pic_generation_entry'", -1, &q,
+                           NULL) == SQLITE_OK) {
+        ok = sqlite3_step(q) == SQLITE_ROW;
+    }
+    sqlite3_finalize(q);
+    if (!ok) {
+        (void)snprintf(s->err, sizeof s->err, "open pic in this workspace once on the computer, then ask again");
+    }
+    return ok;
+}
+
+/* get_state and get_messages, answered from the journal; no row. get_state reads no entries:
+ * messageCount counts the messages among the newest RMT_PATH_MOST of the path. */
 static void rmt_query(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *conv) {
     pic_store *s = &st->js[jx]->s;
-    char *entries = pic_pi_entries(s, conv), *msgs = entries ? pic_rpc_messages(s->db, entries) : NULL, *data = NULL, *line;
-    if (msgs && strcmp(e->ptype, "get_messages") == 0) {
+    int state = strcmp(e->ptype, "get_state") == 0;
+    char *entries = NULL, *msgs = NULL, *data = NULL, *line, count[24] = "0";
+    s->err[0] = '\0';
+    if (!state) {
+        entries = rmt_entries_ok(s) ? pic_pi_entries(s, conv, RMT_PATH_MOST) : NULL;
+        msgs = entries ? pic_rpc_messages(s->db, entries) : NULL;
+    } else {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(s->db,
+                               "WITH RECURSIVE p(seq, n) AS (SELECT head_seq, 1 FROM pic_session WHERE id = ?1"
+                               " UNION ALL SELECT x.parent_seq, p.n + 1 FROM pic_entry x JOIN p ON x.seq = p.seq"
+                               " WHERE x.parent_seq IS NOT NULL AND p.n < ?2)"
+                               " SELECT count(*) FROM p JOIN pic_entry e ON e.seq = p.seq WHERE e.kind IN ('user', 'assistant', 'tool_result')",
+                               -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, conv, -1, SQLITE_STATIC);
+            sqlite3_bind_int(q, 2, RMT_PATH_MOST);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                (void)snprintf(count, sizeof count, "%lld", (long long)sqlite3_column_int64(q, 0));
+            }
+        }
+        sqlite3_finalize(q);
+    }
+    if (msgs && !state) {
         data = rmt_q("SELECT json_object('messages', json(?1))", 1, msgs);
-    } else if (msgs) {
+    } else if (state) {
         sqlite3_stmt *q = NULL;
         if (sqlite3_prepare_v2(s->db,
                                "SELECT json_object('model', json((SELECT CASE WHEN instr(model, '/') THEN json_object('provider',"
@@ -2734,11 +2778,11 @@ static void rmt_query(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char 
                                " ORDER BY id DESC LIMIT 1),"
                                " 'isStreaming', json(iif(EXISTS (SELECT 1 FROM pic_submission WHERE session_id = ?1 AND"
                                " status = 'admitted'), 'true', 'false')), 'isCompacting', json('false'), 'sessionId', ?1,"
-                               " 'sessionName', (SELECT name FROM pic_session WHERE id = ?1), 'messageCount', json_array_length(?2),"
+                               " 'sessionName', (SELECT name FROM pic_session WHERE id = ?1), 'messageCount', CAST(?2 AS INTEGER),"
                                " 'pendingMessageCount', (SELECT count(*) FROM pic_inbox WHERE session_id = ?1 AND state = 'pending'))",
                                -1, &q, NULL) == SQLITE_OK) {
             sqlite3_bind_text(q, 1, conv, -1, SQLITE_STATIC);
-            sqlite3_bind_text(q, 2, msgs, -1, SQLITE_STATIC);
+            sqlite3_bind_text(q, 2, count, -1, SQLITE_STATIC);
             if (sqlite3_step(q) == SQLITE_ROW) {
                 data = strdup((const char *)sqlite3_column_text(q, 0));
             }
@@ -2775,7 +2819,7 @@ static void rmt_query(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char 
             }
         }
     }
-    line = rmt_pi_response(e->payload, e->ptype, data != NULL, data, data ? NULL : !entries && s->err[0] ? s->err : "cannot read the conversation");
+    line = rmt_pi_response(e->payload, e->ptype, data != NULL, data, data ? NULL : s->err[0] ? s->err : "cannot read the conversation");
     rmt_response(st, d, e->key, line);
     free(line);
     free(data);
@@ -3203,7 +3247,7 @@ static void rmt_ask(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *c
     const char *t = e->ptype;
     rmt_next_model(st, jx, conv, 0, model, sizeof model, thinking, sizeof thinking);
     if (strcmp(t, "get_session_stats") == 0) {
-        char *data = pic_rpc_session_stats(&st->js[jx]->s, conv, model);
+        char *data = rmt_entries_ok(&st->js[jx]->s) ? pic_rpc_session_stats_recent(&st->js[jx]->s, conv, model, RMT_PATH_MOST) : NULL;
         line = rmt_pi_response(e->payload, t, data != NULL, data, data ? NULL : st->js[jx]->s.err);
         free(data);
     } else if (strcmp(t, "get_available_thinking_levels") == 0) {
@@ -4159,7 +4203,50 @@ static void rmt_offer_answer(rmt_state *st, int di, int yes, const char *code);
 static char *rmt_devices_json(rmt_state *st, int self);
 static void rmt_devices_tell(rmt_state *st);
 
+/* What a phone's message is (its type and command), for the tests' count of the work it took. */
+static char rmt_answering[80];
+
+/* The most work one phone message may do in the journals, and for how long: past either its
+ * statement is interrupted and the phone is told it failed, so no question about a long
+ * conversation holds the loop that serves every phone. */
+#define RMT_MESSAGE_STEPS 50000000LL
+#define RMT_MESSAGE_MS 2000
+
+typedef struct {
+    long long steps, deadline;
+} rmt_budget;
+
+static int rmt_budget_spent(void *arg) {
+    rmt_budget *b = arg;
+    b->steps += 100;
+    return b->steps > RMT_MESSAGE_STEPS || rmt_mono_ms() > b->deadline;
+}
+
+static void rmt_message_one(rmt_state *st, int si, const char *json);
+
 static void rmt_message(rmt_state *st, int si, const char *json) {
+    rmt_budget b = {0, rmt_mono_ms() + RMT_MESSAGE_MS};
+    rmt_answering[0] = '\0';
+    for (int i = 0; i < st->njs; i++) {
+        if (st->js[i]->open) {
+            sqlite3_progress_handler(st->js[i]->s.db, 100, rmt_budget_spent, &b);
+        }
+    }
+    rmt_message_one(st, si, json);
+    for (int i = 0; i < st->njs; i++) { /* the journals open now: a message may have opened or closed one */
+        if (st->js[i]->open) {
+            sqlite3_progress_handler(st->js[i]->s.db, 0, NULL, NULL);
+        }
+    }
+#ifdef PIC_FAULTS
+    if (getenv("PIC_TEST_RC_MESSAGE_STEPS") && rmt_answering[0]) { /* the tests' seam: the work each message took */
+        printf("pic remote: answered %s in %lld steps\n", rmt_answering, b.steps);
+        (void)fflush(stdout);
+    }
+#endif
+}
+
+static void rmt_message_one(rmt_state *st, int si, const char *json) {
     rmt_sess *s = &st->sess[si];
     rmt_dev *d = &st->devs[s->dev];
     rmt_env e;
@@ -4195,6 +4282,7 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
         char what[160];
         (void)snprintf(what, sizeof what, "%s's %s%s%s", d->d.name, e.type, e.ptype[0] ? " " : "", e.ptype);
         rmt_doing("answering", what);
+        (void)snprintf(rmt_answering, sizeof rmt_answering, "%s%s%s", e.type, e.ptype[0] ? " " : "", e.ptype);
     }
     if (strcmp(e.type, "sessions") == 0) {
         char *w = e.payload ? rmt_q("SELECT CASE json_type(?1, '$.workspace') WHEN 'text' THEN json_extract(?1, '$.workspace') END",
@@ -4326,8 +4414,23 @@ static int rmt_dev_by_channel(rmt_state *st, const unsigned char ch[16]) {
 
 /* Message 1 of a session: the static key it carries must be a device in the table, and that
  * device's channel the channel it came on; otherwise it is dropped without an answer. */
+static int rmt_devices_sync(rmt_state *st, int quiet);
+
+/* The device of channel CH, or -1. A channel no device has may be a phone paired a moment ago (by
+ * /rc or pic remote pair, in another process): when the user database has changed since this
+ * process last read it, the devices are read again first, so the phone's first message is answered
+ * now rather than dropped and asked again. The once-a-second look reads the rest of it as before. */
+static int rmt_dev_for_record(rmt_state *st, const unsigned char ch[16]) {
+    int di = rmt_dev_by_channel(st, ch);
+    if (di < 0 && rmt_data_version(pic_userdb(NULL, 0)) != st->user_version) {
+        (void)rmt_devices_sync(st, 0);
+        di = rmt_dev_by_channel(st, ch);
+    }
+    return di;
+}
+
 static void rmt_handshake(rmt_state *st, const unsigned char ch[16], const unsigned char *rec, size_t n) {
-    int di = rmt_dev_by_channel(st, ch), slot = -1, unconfirmed = 0;
+    int di = rmt_dev_for_record(st, ch), slot = -1, unconfirmed = 0;
     unsigned char prologue[41], pl[512], m2[256], out[300];
     size_t pn, mn;
     pic_noise_hs hs;
@@ -4398,7 +4501,7 @@ static void rmt_record(rmt_state *st, const unsigned char ch[16], const unsigned
     if (rec[0] != PIC_NOISE_REC_DATA) {
         return;
     }
-    if ((di = rmt_dev_by_channel(st, ch)) < 0) {
+    if ((di = rmt_dev_for_record(st, ch)) < 0) {
         if (rmt_tally_due(&st->dropped_unknown)) {
             char id[24];
             pic_b64u_enc(ch, 16, id);

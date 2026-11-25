@@ -72,6 +72,8 @@ typedef struct {
     double cost;       /* the session's cost in dollars; <= 0: not shown */
     const char *key;   /* " · key LABEL" after the model; NULL or "": not shown */
     const char *alert; /* a warning about a key, in red at the end ("! out of credit"); NULL or "": none */
+    int *hits;         /* NULL, or 6 ints filled in: the first and one-past-last column drawn for the model,
+                          the thinking level and the key; both -1 for one not drawn (cut or absent) */
 } tui_footer;
 
 /* Footer line 1: "~/dir (branch) • name"; ws is shortened to ~ under home.

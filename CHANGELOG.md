@@ -6,6 +6,9 @@ here with each landing; `/changelog` shows this file.
 ## 2026-11-25
 
 - Codemode, off by default: turn it on with `/codemode` or `pic settings codemode true`, and the model can write a JavaScript script that calls the other tools at once and returns only what matters. Scripts run in a sandbox of their own with no files, network or timers; each call a script makes is journaled and hooked like any other, and a script cut off by a crash is never run again.
+- The phone no longer freezes `pic remote` when it opens a long conversation: its questions about one (its state, stats and messages) read only the newest part, and no phone message can hold `pic remote` for more than two seconds.
+- A phone paired while `pic remote` is running connects at once; it no longer waits several seconds for a second try.
+- With the mouse on, a click on the model, the thinking level or the key at the right end of the footer opens the model picker, the thinking selector or `/auth`, also while a reply streams.
 - A table in a long reply is no longer printed as raw `|` lines: while a reply streams, a table that outgrows the screen is held and drawn whole, and in a very narrow window each row shows as "Heading: value" lines.
 - When `pic remote` stalls, `~/.pic/remote.log` now names the step it is stuck in (which workspace's journal, which phone, posting to the relay, and so on) and how long ago that step began.
 - A prompt sent with `pic send` or by another conversation just as the receiving conversation's request finished is no longer told it went into that request and then left waiting: the finishing run starts the next one for it.
