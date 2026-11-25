@@ -176,9 +176,10 @@ works beside the pic that runs it, the terminal included.
   must match the phone's.
 - `pic remote devices [--json]`: the paired phones (id, name, paired, last seen) and whether `pic
   remote` is running.
-- `pic remote status [--json]`: whether `pic remote` runs, its process, whether it is connected or
-  reconnecting (the attempt, the next try, the last error), how many phones are paired, whether it
-  starts at login, and whether it runs an older pic than the one installed (`stale`). No passphrase.
+- `pic remote status [--json]`: whether `pic remote` runs, its process, whether it is connected,
+  reconnecting (the attempt, the next try, the last error) or stalled, how many phones are paired,
+  whether it starts at login, and whether it runs an older pic than the one installed (`stale`). No
+  passphrase.
 - `pic remote stop`: stop the running `pic remote` (one started by `/rc` too), waiting up to 10 s.
 - `pic remote restart`: have the running `pic remote` start again as the pic installed now, once it
   has finished what it is doing, waiting up to 30 s.
@@ -234,6 +235,10 @@ See [remote control](../manual/remote-control.md) for the relay.
   `pic models --default NAME` and `pic models --thinking-default LEVEL` save the defaults. `pic models use NAME [--key LABEL]
   [--json]` saves NAME as the default and, with `--key`, LABEL as its provider's key; `--json`:
   `model`, `credential`, `changed`.
+- `pic profiles [list] [--json]`, `pic profiles set NAME --model MODEL [--key LABEL]
+  [--thinking LEVEL] [--json]`, `pic profiles remove NAME [--json]`: a name for a model, one of its
+  provider's keys and a thinking level, taken by `--model NAME` and `/model NAME`
+  ([profiles](../manual/models.md#profiles)).
 - `pic scoped-models [--clear | --set PATTERN...]`: the models Ctrl+P cycles.
 - `pic endpoints [list]`, `pic endpoints add NAME URL [--key]`, `pic endpoints remove NAME`,
   `pic endpoints refresh [NAME]`: saved OpenAI-compatible servers, whose models are listed as

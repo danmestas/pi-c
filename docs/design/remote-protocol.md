@@ -405,14 +405,14 @@ receiver does not know are ignored; a `type` it does not know is answered with
 | `presence` | `payload` | `{"visible":true}` or `false` |
 | `push` | `payload` | `{"subscription":{...},"notify":"all"\|"remote"}` or `{"subscription":null}` (section 5) |
 | `image` | `session`, `seq`, `payload` | `{"index":I}`: the bytes of image `I` of the person's message at entry `seq` (below) |
-| `repair` | `key`, `payload` | `{"workspace":W}`, `W` an `unavailable` entry's `workspace` that has `fix`: run `pic doctor` for it on the computer |
+| `repair` | `key`, `payload` | `{"workspace":W}`, from a page before 2026-11-25: update `W` now if pic can (Amendments) |
 | `ping`, `unpair`, `pair_ready` | | |
 
 ### Down: pic to phone
 
 | `type` | Members | Meaning |
 |---|---|---|
-| `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","running","seq","title","preview","state"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason","fix"}],"features":["images"]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}`. `title`, `preview` and `state` are optional (below) |
+| `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","running","seq","title","preview","state"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}],"features":["images"]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}`. `title`, `preview` and `state` are optional (below) |
 | `event` | `session`, `seq`, `key`, `origin`, `payload` | a Pi event rebuilt from committed rows |
 | `sync` | `session`, `seq`, `key`, `payload` | a mark: the phone has everything through `seq`; `{"running":BOOL,"earlier":SEQ}`, `earlier` absent when the follow shows the first request |
 | `fetch` | `session`, `seq`, `payload` | the end of a `fetch`: `{"done":true}` |
@@ -421,7 +421,7 @@ receiver does not know are ignored; a `type` it does not know is answered with
 | `response` | `key`, `session` for `+W`, `payload` | the Pi RPC response line |
 | `error` | `key` if it answers a command, `payload` | `{"code","message"}` |
 | `image` | `session`, `seq`, `payload` | `{"index","mimeType","data"}`, or `{"index","error"}`: `no_image`, `removed` (pruned), `too_large` |
-| `repair` | `key`, `payload` | the end of a `repair`: `{"workspace":W,"ok":BOOL,"message":TEXT}`, `TEXT` what `pic doctor` did, in sentences |
+| `repair` | `key`, `payload` | the answer to a `repair`: `{"workspace":W,"ok":BOOL,"message":TEXT}`, `TEXT` a sentence for the person |
 | `pong`, `paired`, `unpaired`, `bye` | | |
 
 A conversation in `sessions` carries what tells it apart, the same as the terminal's `/resume` and
@@ -554,6 +554,9 @@ Every command that changes anything is a committed journal row before `pic remot
   when a session opens, after a reload too. It is deleted on its `response` or `error`. One that
   waited longer than the inbox would keep it (10 minutes for a steer or a stop, a day for anything
   else) is not sent and is shown as not delivered.
+- **Busy.** pic waits at most a quarter of a second for a journal another pic is writing. A
+  command it cannot commit in that time is answered `error` `busy` ("this conversation is busy on
+  the computer; try again"); the page shows it, and sending it again may succeed.
 - **What the page sends for typed text.** `prompt` with `streamingBehavior` `steer` when the
   conversation was running as it was typed, `followUp` otherwise, so the command is still right if
   the request ended, or another started, before it arrived.
@@ -578,6 +581,8 @@ abort, a day for a follow-up.
 | `new_session` then `prompt` | `prompt` with `session` `+W`; the response names the conversation | 2 |
 | `set_model`, `set_thinking_level` | held by `pic remote` for the conversation's next request, as `pic --mode rpc` holds its own; that request records it | 2 |
 | `set_session_name` | the conversation's name, written as `pic --mode rpc` writes it | 2 |
+| `get_credentials`, `check_credentials`, `get_profiles` | pic's: answered by `pic remote` as `pic --mode rpc` answers them: names, kinds, states, what is left, expiry, rules and profiles, never a key | amendment, 2026-11-24 |
+| `set_credential` | pic's: the conversation's next requests go with that key of the model's provider, held as `set_model` is; with `persist`, the provider's saved key (`pic auth use`) | amendment, 2026-11-24 |
 | `compact` | `pic compact --now` in a process of its own; refused while a request runs | 2 |
 | `delete_session`, `restore_session` | pic's own, not Pi's: the conversation deleted (hidden from every list) or brought back, as `pic sessions delete` and `restore` do; deleting a running one is refused | amendment, 2026-11-24 |
 | `clear_queue`, `cycle_model`, `cycle_thinking_level`, `set_steering_mode`, `set_follow_up_mode`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`, `bash`, `abort_bash`, `fork`, `clone`, `rewind` | the inbox, each added there as grapevine adds commands | later |
@@ -845,10 +850,10 @@ relay outside pairing.
   with its reason. `sessions` lists the 50 most recently active conversations across them.
   Amended 2026-11-23: a row whose directory or journal is gone is not listed and is deleted; one
   whose journal is the user database is pointed at `PATH/.pic/journal.sqlite` when that exists,
-  else deleted; a file that is no journal (no `pic_meta`) is not listed. An older journal's reason
-  is "it was last used with an older pic", with `fix` (amended 2026-11-24), a newer one's "a newer
-  pic wrote it; update pic on this computer"; no other store error reaches a phone in place of
-  these.
+  else deleted; a file that is no journal (no `pic_meta`) is not listed. An older journal is
+  updated by `pic remote` itself (amended 2026-11-25); while an older pic has it open its reason
+  is "open in an older pic; it updates when that pic closes". A newer one's is "a newer pic wrote
+  it; update pic on this computer"; no other store error reaches a phone in place of these.
 - **Following.** One read connection per journal that has a followed conversation, and the
   `pic attach` pass per followed conversation, each pass one read transaction whose output is
   queued and sent after the transaction ends, so a slow phone never pins a WAL.
@@ -1098,6 +1103,22 @@ matches these.
   when it cannot run), and the list is sent again as it changes. A page shows the entry's reason
   with a Fix it action. While a newer pic updates a journal, `pic remote` lets go of it and lists it
   as unavailable ("a newer pic is updating NAME"), and serves it again after.
+- Updating by itself (2026-11-25): `pic remote` updates a journal an older pic last used, as
+  pic's own open does, whenever no process has it open: when it starts (so after an install's
+  restart too), on each tick, and when a phone sends `repair` for it. One an older pic has open
+  is listed in `unavailable` with the reason "open in an older pic; it updates when that pic
+  closes"; that pic is never stopped. `unavailable` entries no longer carry `fix`, and a page
+  shows no action for them, only the reason. `repair` is still answered for pages from before:
+  `ok` `true` when the workspace is served now, else `false` with the entry's reason as
+  `message`; `busy` is no longer sent. Tier: client. Clock: none. Record: journal schema.
+  Default: on.
+- A person's conversations alone (2026-11-25): `sessions` lists only conversations a person
+  started, at a terminal or from a phone. pic records what started each one (a table of its own,
+  `pic_session_origin`, with no schema change; no row reads as a person's); those an agent, a hook, a loop no person made, or a run with no one at a terminal
+  started are never sent, nor notified (section 5), and no workspace under a temporary directory
+  (`$TMPDIR`, `/tmp`, `/var/folders`) is listed. A conversation in `sessions` carries `helpers`, how many conversations
+  its tool calls or hooks started are running now (absent for none); a page shows it on the row,
+  as "2 helpers running". Tier: client. Clock: none. Record: `pic_session` origin. Default: on.
 - `ack` and `response` to a `+W` command carry the new conversation in `session` (section 4).
 - `delete_session` and `restore_session` (2026-11-24), pic's own commands: `command` to a `W/C`
   with payload `{"type":"delete_session"}` or `{"type":"restore_session"}`, answered with a Pi
@@ -1242,3 +1263,23 @@ The page's pairing takes fewer steps; none of this changes the wire:
   paired it says, once, that notifications need the page on the Home Screen, and that the Home
   Screen page is added as a new device with a code typed from this one's "Add a device".
 - Both phones show the six digits large.
+
+### Keys and profiles
+
+Added with pic's `/auth` (2026-11-24). A phone sees the keys and switches between them; it never
+reads one. No change to the envelope, the records or the relay.
+
+- `get_credentials` answers every key of every provider: its `provider`, `label`, `kind`,
+  whether it is `active`, its `state`, what is `left` and how old that is, its expiry, and the
+  rules (`bindings`) that give a family of models a key. `check_credentials` runs the free
+  checks first, on the computer; the phone never talks to a provider. `get_profiles` lists the
+  profiles, each a name for a model, a key and a thinking level.
+- `set_credential` (`provider`, `label`) is held by `pic remote` for the conversation, as
+  `set_model` is, and passed to its next request as the key to use; `get_state` reports it as
+  `credential` (`provider:label`), or the conversation's own when the phone chose none. With
+  `persist: true` it is the provider's saved key instead, for every conversation.
+- `set_model` takes `profile` in place of `provider` and `modelId`: the profile's model, and its
+  key and thinking level when it names them.
+- Not carried, and answered `not_available`: storing a key (`add_credential`), a key from a
+  command, removing a key, rules (`set_model_credential`), expiry (`set_credential_expiry`) and
+  `unlock`. A key, a command or a passphrase never crosses the relay.

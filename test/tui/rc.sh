@@ -19,6 +19,7 @@ FAULTS=yes # --no-faults (the release build): the ssh lookups and the paired cas
 S=$(cd "$(dirname "$0")/../pic/streams" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-rc.XXXXXX")
 export HOME="$T/home"
+export PIC_ORIGIN=person PIC_TEST_RC_TEMP="$T/tmp" # a person's conversations, in workspaces pic remote lists
 mkdir -p "$HOME/.pic" "$T/ws" "$T/slog"
 export ANTHROPIC_API_KEY=pic-rc-test-key PIC_MODEL_CATALOG=offline PIC_PI_EXPORT=0
 export PIC_NO_NATIVE_CLIPBOARD=1 # never the real clipboard

@@ -85,6 +85,17 @@ pic never compacts on its own. Whatever a plan depends on beyond the journal goe
 trim measures with the answer's `calibration` (real tokens per chars/4 token, from the last reply's
 reported input), so a recovered plan cuts where the first would have.
 
+## The schema
+
+`pic_meta.schema_version` changes only when an existing table changes, or when journals need their
+rows rewritten: a step in `st_migrate`, which takes the journal lock exclusive, so every older pic
+must close the journal first (a session that runs for days blocks it for days). Additive tables
+and indexes don't bump the schema. A table of its own, or an index, made `IF NOT EXISTS` on every
+`pic_open` (which runs under the shared lock beside other pics), is invisible to older pics, and
+its readers take a missing table or row as the old behaviour: `pic_session_origin` is one, and the
+indexes readers look up by, `pic_entry_submission` and `pic_submission_session`, are others. A
+narrow open never creates them, so a query from one falls back, or is slower, when they are absent.
+
 ## Who may work a conversation
 
 A process advances a conversation (runs its request, journals work under way for it, cancels or
@@ -114,7 +125,9 @@ theirs and nothing they started is under way, close the journal (pic remote open
 migration waits). The migrating pic waits up to 15 seconds while a yielding holder is there, two
 otherwise, and then fails naming each holder with the command that ends it. A pic from before
 holders said who they are is described instead, with the `lsof` of the lock that lists it.
-`pic doctor` (src/doctor.c) acts on the same records: it lets the yielding holders go, then sends
+`pic remote` updates a journal an older pic last used itself, with `pic_open`, only when
+`pic_journal_unheld` says no process has it open; it never signals a holder, and looks again each
+second. `pic doctor` (src/doctor.c) acts on the same records: it lets the yielding holders go, then sends
 SIGTERM and after five seconds SIGKILL to the rest, each checked against the platform's
 `file_users` (lsof) so a reused pid is never signalled, plus the pics `file_users` finds that keep
 the lock without a holder file; never itself or its parent, never a process that is not a pic.

@@ -24,6 +24,21 @@ NAME`, or with Ctrl+S in the picker (which with `rememberModel` on only says it 
 Pi's catalog now; `/scoped-models` (or `pic scoped-models --set PATTERN...`) chooses the models
 Ctrl+P cycles.
 
+## Profiles
+
+A profile is a name for a model, one of its provider's keys and a thinking level, so one word
+switches all three:
+
+```sh
+pic profiles set work --model openai/o4-mini --key work --thinking high
+pic --model work -p 'read the diff'
+```
+
+`--model NAME`, `/model NAME` in the terminal interface, RPC's `set_model` with `profile` and a
+phone take a profile's name wherever they take a model. `--key` and `--thinking` given with it
+win; a level the model does not take becomes the nearest one it does. A profile's name may not be a
+provider's. `pic profiles` lists them, and `pic profiles remove NAME` forgets one.
+
 ## A conversation keeps its own
 
 Going on with a conversation (`pic -p -c`, `--session`, `--session-id`, `pic ask --session`,

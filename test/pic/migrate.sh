@@ -305,6 +305,17 @@ pic check > /dev/null || fail "v20: migrated journal fails pic check"
 [ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 21 ] || fail "v20: version not 21"
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_wake")" = 0 ] || fail "v20: wakes not empty"
 printf 'PASS: a schema-20 journal gets the table of loops\n'
+# A journal without the table of origins (an older pic's): it is made on the next open, with no
+# version change, empty; the conversations it had read as a person's and are still listed.
+DB="$T/noorigin.sqlite"
+sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
+pic check > /dev/null || fail "origins: setup"
+sqlite3 "$DB" "DROP TABLE pic_session_origin"
+pic check > /dev/null || fail "origins: journal fails pic check"
+[ "$(sqlite3 "$DB" "SELECT value FROM pic_meta WHERE key='schema_version'")" = 21 ] || fail "origins: version not 21"
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_session_origin")" = 0 ] || fail "origins: table not made, or not empty"
+[ "$(pic sessions | wc -l | tr -d ' ')" -ge 1 ] || fail "origins: conversations hidden"
+printf 'PASS: a journal without the table of origins gets it on open, with no version change\n'
 # A migration needs every other pic out of the journal (each holds the journal
 # lock shared while it has it open): refused while one is there, done once it
 # has gone.

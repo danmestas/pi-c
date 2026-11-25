@@ -42,6 +42,8 @@ Pi. See [the lookup order](../manual/credentials.md#the-lookup-order).
 | `PIC_CA` | builtin | `builtin` skips the system certificate bundles and trusts only pic's built-in roots |
 | `PIC_NO_NATIVE_CLIPBOARD` | any | the terminal interface does not use the system clipboard tools |
 | `PIC_HOOK_OWNER` | id | set by the terminal interface for its request children, so `pic hooks end` ends what it began |
+| `PIC_ORIGIN` | person, phone, agent, wake, headless | what starts this pic's conversations; unset, a person when one is at a terminal, else headless. pic sets it for what it starts, and only a person's and a phone's are listed on a phone |
+| `PIC_PARENT` | JOURNAL/ID | with `PIC_ORIGIN=agent`, the conversation that started this pic; set by pic for its tool calls and hooks |
 | `PIC_HOOK` | 1 | set by pic in a hook's environment |
 | `PIC_VERIFY` | 1 | set by pic in the verify command's environment |
 | `PI_CACHE_RETENTION` | long | as Pi's: the prompt cache retention when the `cacheRetention` setting is not set |
@@ -53,7 +55,7 @@ Pi. See [the lookup order](../manual/credentials.md#the-lookup-order).
 | `HOME` | `~/.pic` is under it |
 | `USER` | the login name in `/remote-control`'s ssh command and address |
 | `XDG_CONFIG_HOME` | where `pic remote install` writes its systemd user unit, instead of `~/.config` |
-| `TMPDIR` | where the external editor's file and RPC mode's full output of a truncated bash command go |
+| `TMPDIR` | where the external editor's file and RPC mode's full output of a truncated bash command go; `pic remote` lists no workspace under it |
 | `VISUAL` | the external editor (Ctrl+G), before `EDITOR` |
 | `EDITOR` | the external editor when `VISUAL` is not set |
 | `SSL_CERT_FILE` | an absolute path to a certificate bundle, read before the system bundles |

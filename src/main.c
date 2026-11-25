@@ -425,6 +425,112 @@ static int list_model(void *ctx, const char *provider, const char *json) {
     return 0;
 }
 
+/* ---- pic profiles: a name for a model, a key and a thinking level --------- */
+
+static int print_profile(void *ctx, const char *name, const char *model, const char *key, const char *thinking) {
+    int *json = ctx;
+    if (*json) {
+        printf("{\"profile\":\"%s\",\"model\":\"%s\",\"key\":%s%s%s,\"thinking\":%s%s%s}\n", name, model, *key ? "\"" : "",
+               *key ? key : "null", *key ? "\"" : "", *thinking ? "\"" : "", *thinking ? thinking : "null", *thinking ? "\"" : "");
+    } else {
+        printf("%-16s %s%s%s%s%s\n", name, model, *key ? "  key " : "", key, *thinking ? "  thinking " : "", thinking);
+    }
+    return 0;
+}
+
+/* A profile's name: 1-32 of a-z, 0-9, '-' and '_', and not a model or provider pic knows. 0, or -1 said. */
+static int profile_name_ok(const char *name) {
+    pic_model m;
+    char err[PIC_ERR_CAP], probe[80];
+    size_t n = strlen(name);
+    if (n < 1 || n > 32 || strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789-_") != n) {
+        fputs("pic: a profile's name is 1-32 of a-z, 0-9, - and _\n", stderr);
+        return -1;
+    }
+    (void)snprintf(probe, sizeof probe, "%s/x", name);
+    if ((pic_model_resolve(probe, &m, err, sizeof err) == 0 && strcmp(m.provider, name) == 0)) {
+        fprintf(stderr, "pic: %s is a provider's name; a profile needs another\n", name);
+        return -1;
+    }
+    return 0;
+}
+
+/* pic profiles [list] [--json] | set NAME --model M [--key L] [--thinking T] [--json] | remove NAME [--json]. */
+static int profiles_command(int argc, char **argv) {
+    const char *name = NULL, *model = NULL, *key = NULL, *thinking = NULL, *verb = argc ? argv[0] : "list";
+    int json = 0, rc;
+    pic_model m;
+    char err[PIC_ERR_CAP], full[200];
+    for (int i = argc ? 1 : 0; i < argc; i++) {
+        if (strcmp(argv[i], "--json") == 0) {
+            json = 1;
+        } else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
+            model = argv[++i];
+        } else if (strcmp(argv[i], "--key") == 0 && i + 1 < argc) {
+            key = argv[++i];
+        } else if (strcmp(argv[i], "--thinking") == 0 && i + 1 < argc) {
+            thinking = argv[++i];
+        } else if (!name && argv[i][0] != '-') {
+            name = argv[i];
+        } else {
+            return usage();
+        }
+    }
+    if (strcmp(verb, "--json") == 0) {
+        json = 1;
+        verb = "list";
+    }
+    if (strcmp(verb, "list") == 0 && !name) {
+        return pic_profiles_each(print_profile, &json) == 0 ? 0 : 1;
+    }
+    if (strcmp(verb, "remove") == 0 && name) {
+        if ((rc = pic_profile_set(name, NULL, NULL, NULL)) < 0) {
+            fputs("pic: cannot write ~/.pic/pic.sqlite\n", stderr);
+            return 1;
+        }
+        if (json) {
+            printf("{\"profile\":\"%s\",\"removed\":%s}\n", name, rc ? "true" : "false");
+        } else {
+            printf(rc ? "Removed the profile %s.\n" : "No profile named %s.\n", name);
+        }
+        return 0;
+    }
+    if (strcmp(verb, "set") != 0 || !name || !model) {
+        fputs("usage: pic profiles [list] | set NAME --model MODEL [--key LABEL] [--thinking LEVEL] | remove NAME [--json]\n",
+              stderr);
+        return 2;
+    }
+    if (profile_name_ok(name) != 0) {
+        return 2;
+    }
+    if (pic_model_resolve(model, &m, err, sizeof err) != 0) {
+        fprintf(stderr, "pic: %s\n", err);
+        return 1;
+    }
+    (void)snprintf(full, sizeof full, "%s/%s", m.provider, m.id);
+    if (key && !pic_cred_has(m.provider, key, m.key_env, m.key_literal)) {
+        fprintf(stderr, "pic: no key \"%s\" for %s (pic auth status lists its keys)\n", key, m.provider);
+        return 1;
+    }
+    if (thinking && pic_thinking_index(thinking) < 0) {
+        fprintf(stderr, "pic: unknown thinking level %s\n", thinking);
+        return 1;
+    }
+    if ((rc = pic_profile_set(name, full, key, thinking)) < 0) {
+        fputs("pic: cannot write ~/.pic/pic.sqlite\n", stderr);
+        return 1;
+    }
+    if (json) {
+        printf("{\"profile\":\"%s\",\"model\":\"%s\",\"credential\":%s%s%s%s%s,\"thinking\":%s%s%s,\"changed\":%s}\n", name, full,
+               key ? "\"" : "null", key ? m.provider : "", key ? ":" : "", key ? key : "", key ? "\"" : "", thinking ? "\"" : "",
+               thinking ? thinking : "null", thinking ? "\"" : "", rc ? "true" : "false");
+    } else {
+        printf("Profile %s: %s%s%s%s%s.\n", name, full, key ? ", key " : "", key ? key : "", thinking ? ", thinking " : "",
+               thinking ? thinking : "");
+    }
+    return 0;
+}
+
 /* pic models: the catalog (Pi's) plus the models file, for providers with a
  * key unless --all; --refresh fetches fresher lists first. */
 static int models_use(int argc, char **argv);
@@ -4174,6 +4280,52 @@ static int rpc_set_credential_expiry(pic_rpc_call *c) {
     return rc;
 }
 
+static int profile_json(void *ctx, const char *name, const char *model, const char *key, const char *thinking) {
+    sqlite3_str *o = ctx;
+    const char *slash = strchr(model, '/');
+    char cred[PIC_CRED_NAME_CAP] = "";
+    if (*key && slash) {
+        (void)snprintf(cred, sizeof cred, "%.*s:%s", (int)(slash - model), model, key);
+    }
+    sqlite3_str_appendall(o, sqlite3_str_length(o) > 13 ? ",{\"name\":" : "{\"name\":");
+    rpc_keys_str(o, name);
+    sqlite3_str_appendall(o, ",\"model\":");
+    rpc_keys_str(o, model);
+    sqlite3_str_appendall(o, ",\"credential\":");
+    if (cred[0]) {
+        rpc_keys_str(o, cred);
+    } else {
+        sqlite3_str_appendall(o, "null");
+    }
+    sqlite3_str_appendall(o, ",\"thinking\":");
+    if (*thinking) {
+        rpc_keys_str(o, thinking);
+    } else {
+        sqlite3_str_appendall(o, "null");
+    }
+    sqlite3_str_appendchar(o, 1, '}');
+    return 0;
+}
+
+/* get_profiles: each profile's name, model, credential (provider:label or null) and thinking. */
+static int rpc_get_profiles(pic_rpc_call *c) {
+    sqlite3_str *o = sqlite3_str_new(NULL);
+    char *json;
+    sqlite3_str_appendall(o, "{\"profiles\":[");
+    if (pic_profiles_each(profile_json, o) != 0) {
+        sqlite3_free(sqlite3_str_finish(o));
+        (void)snprintf(c->err, sizeof c->err, "cannot read ~/.pic/pic.sqlite");
+        return -1;
+    }
+    sqlite3_str_appendall(o, "]}");
+    json = sqlite3_str_finish(o);
+    c->data = json ? pic_strdup(json) : NULL;
+    sqlite3_free(json);
+    return 0;
+}
+
+static const pic_rpc_command main_get_profiles = {"get_profiles", "the profiles: a name for a model, a key and a thinking level",
+                                                  PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_get_profiles};
 static const pic_rpc_command main_set_credential_expiry = {"set_credential_expiry", "record when a key expires",
                                                            PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_set_credential_expiry};
 static const pic_rpc_command main_set_model_credential = {"set_model_credential", "the key a family of models uses: a saved rule",
@@ -4185,7 +4337,7 @@ static const pic_rpc_command main_check_credentials = {"check_credentials", "run
 
 /* The RPC command registry: the commands components answer. */
 static const pic_rpc_command *const rpc_commands[] = {
-    &pic_rewind_rpc,      &pic_models_rpc,      &pic_commands_rpc,    &main_get_credentials, &main_set_credential, &main_add_credential, &main_check_credentials, &main_set_model_credential, &main_set_credential_expiry,
+    &pic_rewind_rpc,      &pic_models_rpc,      &pic_commands_rpc,    &main_get_credentials, &main_set_credential, &main_add_credential, &main_check_credentials, &main_set_model_credential, &main_set_credential_expiry, &main_get_profiles,
     &pic_providers_rpc,   &pic_context_rpc,     &pic_files_rpc,       &pic_help_rpc,         &pic_changelog_rpc,
     &pic_compaction_settings_rpc, &pic_get_setting_rpc, &pic_set_setting_rpc, &pic_get_settings_rpc, &pic_get_trust_rpc, &pic_set_trust_rpc,
     &pic_get_scoped_rpc,  &pic_set_scoped_rpc,  &pic_get_recent_rpc,  &pic_report_bug_rpc,  &pic_get_phones_rpc,   &pic_get_hooks_rpc,
@@ -4292,6 +4444,20 @@ int main(int argc, char **argv) {
         const char *owner = getenv("PIC_HOOK_OWNER");
         (void)snprintf(main_hook_owner, sizeof main_hook_owner, "%s", owner ? owner : "");
         (void)unsetenv("PIC_HOOK_OWNER");
+    }
+    { /* what starts this process's conversations: said by the pic that started it, else a person when
+       * one is at a terminal; neither passes on to what it starts (pic_session_env says that) */
+        static const char *const known[] = {"person", "phone", "agent", "wake", "headless"};
+        const char *origin = getenv("PIC_ORIGIN"), *parent = getenv("PIC_PARENT"), *chosen = NULL;
+        for (size_t k = 0; origin && k < sizeof known / sizeof known[0]; k++) {
+            chosen = strcmp(origin, known[k]) == 0 ? known[k] : chosen;
+        }
+        if (!chosen) {
+            chosen = isatty(STDIN_FILENO) && isatty(STDERR_FILENO) ? "person" : "headless";
+        }
+        pic_store_origin(chosen, strcmp(chosen, "agent") == 0 ? parent : NULL);
+        (void)unsetenv("PIC_ORIGIN");
+        (void)unsetenv("PIC_PARENT");
     }
     pic_cred_adopt(); /* the master key a parent pic handed over, before anything can spawn */
     pic_cred_offer_register(offer_keeper); /* after a typed passphrase: offer to stop asking for it */
@@ -4583,6 +4749,20 @@ int main(int argc, char **argv) {
         (void)snprintf(default_saved, sizeof default_saved, "%s", def && *def ? def : default_model);
         free(def);
     }
+    if (model && !strchr(model, '/')) { /* a profile's name: its model, and its key and level unless given */
+        static char pmodel[200], pkey[PIC_CRED_LABEL_CAP], plevel[16];
+        if (pic_profile_get(model, pmodel, sizeof pmodel, pkey, sizeof pkey, plevel, sizeof plevel)) {
+            model = model_flag = pmodel;
+            if (!key_opt && pkey[0]) {
+                key_opt = pkey;
+            }
+            if (!thinking_opt && plevel[0]) { /* the nearest level the model takes, as a model switch does */
+                pic_model pm;
+                char perr[PIC_ERR_CAP];
+                thinking_opt = pic_model_resolve(pmodel, &pm, perr, sizeof perr) == 0 ? pic_model_thinking_clamp(&pm, plevel) : plevel;
+            }
+        }
+    }
     if (!model) {
         static char saved[256];
         initial_model(saved, sizeof saved, model_why, sizeof model_why);
@@ -4606,6 +4786,8 @@ int main(int argc, char **argv) {
         ro.ask = remote_ask;
         ro.policy = &pic_compact_policy;
         pic_store_role("pic remote", 1); /* it closes a journal a newer pic waits to migrate */
+        pic_store_origin("phone", NULL); /* what it starts, a phone asked for */
+        (void)setenv("PIC_ORIGIN", "phone", 1);
         return pic_remote_main(&ro, argc - i - 1, argv + i + 1);
     }
     /* -p and ask with no --model may go on with a conversation's own model: --key waits for it */
@@ -4628,6 +4810,9 @@ int main(int argc, char **argv) {
     }
     pic_proc_sink_set(&pic_procs_sink);
     pic_procs_init(!json_events);
+    if (i < argc && strcmp(argv[i], "profiles") == 0) { /* profile:NAME in ~/.pic/pic.sqlite */
+        return profiles_command(argc - i - 1, argv + i + 1);
+    }
     if (i < argc && strcmp(argv[i], "models") == 0) {
         return models_command(argc - i - 1, argv + i + 1);
     }

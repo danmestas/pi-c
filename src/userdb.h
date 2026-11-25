@@ -46,6 +46,15 @@ int pic_setting_set(const char *key, const char *value);
 /* Whether the setting offline is true: no request goes out but a provider's
  * replies (no model catalog fetch, no free check of a key). */
 int pic_offline(void);
+/* A profile (the setting profile:NAME, a JSON object): a name for a model ("provider/id"), and
+ * optionally one of its provider's keys and a thinking level, accepted wherever a model is. Its
+ * parts into the buffers ("" for one it does not set): 1, or 0 when there is no such profile. */
+int pic_profile_get(const char *name, char *model, size_t mcap, char *key, size_t kcap, char *thinking, size_t tcap);
+/* Saves (MODEL non-NULL) or removes profile NAME. 1 changed, 0 already so, -1. */
+int pic_profile_set(const char *name, const char *model, const char *key, const char *thinking);
+/* Calls fn for each profile, by name, with its parts, until it returns nonzero. 0 or -1. */
+int pic_profiles_each(int (*fn)(void *ctx, const char *name, const char *model, const char *key, const char *thinking), void *ctx);
+
 /* Saves MODEL as the model new conversations start on, and remembers that it was a choice
  * (setting lastModel) so the first screen can say so. 0 or -1. */
 int pic_model_remember(const char *model);
