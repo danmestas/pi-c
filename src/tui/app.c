@@ -254,8 +254,10 @@ typedef struct {
     int at_valid;
     char *last_reply; /* for /copy and ctrl+x */
     int quit;
-    int links;        /* the terminal draws OSC 8 hyperlinks */
+    int links;        /* TUI_LINKS_*: how the terminal shows links */
     int press_x, press_y; /* where the left button went down (fullscreen) */
+    int link_x, link_y;   /* the last link click: where, and when (ms) */
+    long link_at;
     char title[320];  /* the terminal title last written */
     long esc_at;      /* an Escape on an empty editor was pressed at this time (ms): a second one opens /tree */
     /* a "!" or "!!" command the user ran: its output is drawn live, then committed */
@@ -4852,7 +4854,8 @@ static void fs_apply(app *a) {
     tui_render_options(a->r, tui_scrollbar_mode(bar), !out || strcmp(out, "transcript") == 0);
     a->copy_on_select = !copy || strcmp(copy, "false") != 0;
     a->links = tui_hyperlinks_supported(links);
-    tui_links_set(a->links, a->o->workspace);
+    tui_links_set(a->links != TUI_LINKS_OFF, a->o->workspace);
+    tui_render_hide_links(a->r, a->links == TUI_LINKS_TEXT);
     free(links);
     tui_wheel_init(&a->wheel, tui_wheel_lines(wheel), accelerate);
     free(bar);
@@ -10439,9 +10442,15 @@ static void mouse_set(app *a, int on) {
  * wrong one) a hint for the terminal's own way. */
 static void link_click(app *a, int x, int y) {
     char *url = tui_render_link_at(a->r, x, y);
+    long t = now_ms();
     if (!url) {
         return;
     }
+    if (x == a->link_x && y == a->link_y && t - a->link_at < 500) { /* a double click (Terminal's Cmd-double-click) */
+        free(url);
+        return;
+    }
+    a->link_x = x, a->link_y = y, a->link_at = t;
     if (over_ssh() && strncmp(url, "file://", 7) == 0) {
         /* a path on this machine, which the user's terminal cannot open: the path, decoded and copied */
         char *o = url;

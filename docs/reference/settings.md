@@ -28,7 +28,7 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `fullscreenExitOutput` | transcript, resume-hint | transcript | what fullscreen leaves in the scrollback on exit |
 | `fullscreenScrollbar` | auto, always, hidden | auto | the fullscreen scrollbar |
 | `fullscreenCopyOnSelect` | true, false | true | copy a mouse selection to the clipboard |
-| `hyperlinks` | auto, on, off | auto | links in the terminal interface; auto is on except where the terminal is known to show or drop them, and inside tmux before 3.4 |
+| `hyperlinks` | auto, on, off | auto | links in the terminal interface; auto is on except where the terminal is known to show or drop them, and inside tmux before 3.4; in Apple's Terminal the address is printed and a mouse click still opens it |
 | `fullscreenWheelScrollLines` | auto, 1, 2, 3, 5, 10 | auto | lines per mouse wheel step |
 | `mouse` | auto, on, off | auto | fullscreen captures the mouse (wheel, selection, link clicks); off leaves it to the terminal; auto is on except in Apple's Terminal; `/mouse` or Alt+M for one session |
 | `mouseNoticeShown` | true | unset | set when pic has said once that it leaves the mouse to Apple's Terminal; unset it to see the line again |
