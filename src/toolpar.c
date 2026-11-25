@@ -266,7 +266,7 @@ static void child_main(const char *workspace, const pic_par_call *c, int fd, pid
     const pic_tool_hooks *h = c->hooks;
     pic_tool_hooks mine = {h->exec_seconds, child_started, NULL, h->plan, h->plan_len, h->output_name,
                            h->output ? &output : NULL, h->fetch ? child_fetch : NULL, h->image ? &image : NULL,
-                           h->partial ? child_partial : NULL, NULL, h->proc_kind, h->journal, h->effect, h->input};
+                           h->partial ? child_partial : NULL, NULL, h->proc_kind, h->journal, h->effect, h->input, NULL, NULL, NULL};
     tp_buf b = {NULL, 0, 0, 0};
     int is_error = 0;
     char *result, flag;

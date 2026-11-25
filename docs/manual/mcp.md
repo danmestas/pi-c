@@ -60,8 +60,9 @@ written for Claude Code and `--tools 'mcp__docs__*'` match them. Characters othe
 digits and `_` become `_`, and a name that would be longer than 64 characters, or that two of a
 server's tools would share, ends in a short hash. They are on by default and the tool flags and
 `defaultTools` choose among them as among any tools; `--exposure hidden` leaves a server's tools
-out. pic uses the tool list the server gave when it was added or last listed, so starting a request
-connects to nothing; a call connects to its server.
+out, and `--exposure deferred` keeps them out of requests until the model asks for them
+([deferred tools](#deferred-tools)). pic uses the tool list the server gave when it was added or
+last listed, so starting a request connects to nothing; a call connects to its server.
 
 A call is journaled like any tool call, and PreToolUse and PostToolUse hooks, required ones
 included, run on it ([hooks](hooks.md)). A tool the server marks read-only runs again if pic
@@ -70,6 +71,28 @@ because the server may already have acted on it. A server's error, a tool's own 
 that gets no answer in time all reach the model as the tool's error. A result longer than 20 KB
 reaches the model with its middle cut out, and the whole text is kept: the notice names it, and the
 `read` tool reads it.
+
+### Deferred tools
+
+A server with many tools costs every request the schema of each one. Add it with `--exposure
+deferred` (or `"exposure": "deferred"` in a project's file) and none of its tools is declared. The
+model gets one more tool instead, `tool_search`, which takes a `query` and an optional `limit`
+(8 by default), ranks the deferred tools by how well their names, descriptions and parameter names
+match, and declares the best ones. The result names them, and they are callable from the model's
+next request on:
+
+```sh
+pic mcp add github --url https://example.com/mcp --exposure deferred
+```
+
+What `tool_search` found stays declared for the rest of that branch of the conversation: later
+requests, a conversation you resume, and a fork made after it declare the same tools, and a branch
+from before the search does not have them. A search skips the tools already declared, so asking
+again finds more. `tool_search` is offered whenever a deferred server has tools, and `--tools
+read,tool_search` still reaches them; `--exclude-tools 'mcp__github__*'` hides them from the search,
+and a `--tools` list with an `mcp__` entry chooses among them as it does among direct tools. The
+search is journaled with its result, so a search cut short by a crash is run again, and one that
+finished is not.
 
 Under the `offline` setting MCP servers are still called: a server is something you added, not a
 request pic makes on its own.

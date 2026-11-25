@@ -243,6 +243,13 @@ static const char verdict_sql[] =
     "  output TEXT,"
     "  created_ms INTEGER NOT NULL);";
 
+/* The deferred tools a tool_search result declared (toolsearch.c), in the result's transaction: a
+ * request declares the session's frozen tools and these, for the effects on its branch. Additive:
+ * an older pic reads none and declares only the frozen tools. */
+static const char reveal_sql[] =
+    "CREATE TABLE IF NOT EXISTS pic_tool_reveal(effect_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, name TEXT NOT NULL,"
+    "  PRIMARY KEY(effect_id, ordinal)) WITHOUT ROWID;";
+
 /* Deleted conversations (trash.c). */
 static const char trash_sql[] =
     /* A conversation deleted at deleted_ms: listed nowhere until its row is removed (restored).
@@ -1690,7 +1697,7 @@ int pic_open(pic_store *s, const char *db_path) {
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, trash_sql) != 0 || pic_exec(s, wake_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 || pic_exec(s, index_sql) != 0 ||
+    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, reveal_sql) != 0 || pic_exec(s, trash_sql) != 0 || pic_exec(s, wake_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 || pic_exec(s, index_sql) != 0 ||
         pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('schema_version','" PIC_SCHEMA_VERSION "')") != 0 ||
         /* the journal's identity, for a peer's sender and keys (docs/design/grapevine.md): random,
          * so a copied file is told apart only by where it is, and never changed */

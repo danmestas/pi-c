@@ -29,6 +29,27 @@ static const pic_tool_def tr_write = {"write", pic_tool_schema_write, 1, 0, PIC_
 static const pic_tool_def *tr_tools[TR_MAX] = {&tr_read, &tr_bash, &tr_edit, &tr_write};
 static size_t tr_n = 4;
 static unsigned long tr_gen = 1; /* bumped by every change to the registry or the selection */
+static const pic_tool_def *tr_deferred[TR_MAX]; /* the registered tools marked deferred */
+static size_t tr_ndeferred;
+
+static int tr_is_deferred(const pic_tool_def *d) {
+    for (size_t i = 0; i < tr_ndeferred; i++) {
+        if (tr_deferred[i] == d) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void tr_undefer(const pic_tool_def *d) {
+    for (size_t i = 0; i < tr_ndeferred; i++) {
+        if (tr_deferred[i] == d) {
+            memmove(tr_deferred + i, tr_deferred + i + 1, (tr_ndeferred - i - 1) * sizeof tr_deferred[0]);
+            tr_ndeferred--;
+            return;
+        }
+    }
+}
 
 int pic_tool_register(const pic_tool_def *def) {
     if (!def || !def->name || !*def->name || !def->schema || !def->run) {
@@ -36,6 +57,7 @@ int pic_tool_register(const pic_tool_def *def) {
     }
     for (size_t i = 0; i < tr_n; i++) {
         if (strcmp(tr_tools[i]->name, def->name) == 0) {
+            tr_undefer(tr_tools[i]);
             tr_tools[i] = def;
             tr_gen++;
             return 0;
@@ -52,6 +74,7 @@ int pic_tool_register(const pic_tool_def *def) {
 int pic_tool_unregister(const char *name) {
     for (size_t i = 0; name && i < tr_n; i++) {
         if (strcmp(tr_tools[i]->name, name) == 0) {
+            tr_undefer(tr_tools[i]);
             memmove(tr_tools + i, tr_tools + i + 1, (tr_n - i - 1) * sizeof tr_tools[0]);
             tr_n--;
             tr_gen++;
@@ -60,6 +83,22 @@ int pic_tool_unregister(const char *name) {
     }
     return -1;
 }
+
+int pic_tool_defer(const pic_tool_def *def) {
+    size_t i;
+    for (i = 0; i < tr_n && tr_tools[i] != def; i++) {
+    }
+    if (i == tr_n || tr_ndeferred == TR_MAX) {
+        return -1;
+    }
+    if (!tr_is_deferred(def)) {
+        tr_deferred[tr_ndeferred++] = def;
+        tr_gen++;
+    }
+    return 0;
+}
+
+int pic_tool_has_deferred(void) { return tr_ndeferred > 0; }
 
 static int tr_index(const char *name) {
     for (size_t i = 0; name && i < tr_n; i++) {
@@ -283,6 +322,26 @@ static void tr_select(void) {
             tr_active[tr_nactive++] = tr_tools[sel[i]];
         }
     }
+    /* A deferred tool is reachable through tool_search whatever the tool list names (Pi), unless
+     * it is excluded, or the list has an mcp__ entry and so filters MCP tools too. */
+    if (!tr_spec_no_tools) {
+        int filtered = 0;
+        for (size_t i = 0; i < t.n; i++) {
+            filtered |= strncmp(t.v[i] + (tr_is_modifier(t.v[i]) ? 1 : 0), "mcp__", 5) == 0;
+        }
+        for (size_t b = 0; b < tr_n && !filtered; b++) {
+            int in = 0, drop = 0;
+            for (size_t i = 0; i < tr_nactive; i++) {
+                in |= tr_active[i] == tr_tools[b];
+            }
+            for (size_t k = 0; k < x.n; k++) {
+                drop |= tr_matches(x.v[k], tr_tools[b]->name);
+            }
+            if (tr_is_deferred(tr_tools[b]) && !in && !drop && tr_nactive < TR_MAX) {
+                tr_active[tr_nactive++] = tr_tools[b];
+            }
+        }
+    }
     tr_active_gen = tr_gen;
 }
 
@@ -332,6 +391,17 @@ int pic_toolset_on(const char *name) {
     return 0;
 }
 
+size_t pic_toolset_deferred(const pic_tool_def **out, size_t cap) {
+    size_t n = 0;
+    tr_select();
+    for (size_t i = 0; i < tr_nactive && n < cap; i++) {
+        if (tr_is_deferred(tr_active[i])) {
+            out[n++] = tr_active[i];
+        }
+    }
+    return n;
+}
+
 int pic_toolset_sequential(const char *name) {
     const pic_tool_def *d = pic_tool_named(name);
     return d && d->sequential;
@@ -358,11 +428,15 @@ char *pic_toolset_schemas(void) {
     }
     p = out;
     *p++ = '[';
-    for (size_t i = 0; i < tr_nactive; i++) {
+    for (size_t i = 0, first = 1; i < tr_nactive; i++) {
         size_t n = strlen(tr_active[i]->schema);
-        if (i) {
+        if (tr_is_deferred(tr_active[i])) {
+            continue;
+        }
+        if (!first) {
             *p++ = ',';
         }
+        first = 0;
         memcpy(p, tr_active[i]->schema, n);
         p += n;
     }

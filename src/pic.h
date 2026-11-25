@@ -296,6 +296,14 @@ typedef struct {
     const char *journal;
     long long effect;
     const char *input;
+    /* tool_search: the deferred tools already declared on this call's branch, one name per line
+     * (malloc'd), or NULL for none or not known. */
+    char *(*declared)(void *ctx);
+    void *declared_ctx;
+    /* tool_search: the deferred tools this call declares for the requests after it, one name per
+     * line, in ->data (malloc'd; the caller frees it). Journaled in the result's transaction
+     * (pic_tool_reveal), so a branch declares exactly what its results revealed. NULL: not kept. */
+    struct pic_tool_output *reveal;
 } pic_tool_hooks;
 /* Where the host executor reports the processes it starts, for `pic ps`
  * (procs.c has the implementation; a build or test without it reports

@@ -841,6 +841,66 @@ typedef struct {
     const char *call_id, *tool, *input;
 } partial_ctx;
 
+/* The tools that results on SUBMISSION's branch have revealed (pic_tool_reveal), by the name's
+ * first reveal: its entries are the branch's, from the conversation's head up. ?1 is the
+ * submission. */
+#define REVEALED_SQL                                                                                                   \
+    "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = (SELECT session_id FROM pic_submission"    \
+    " WHERE id = ?1) UNION ALL SELECT x.parent_seq FROM pic_entry x JOIN p ON x.seq = p.seq"                         \
+    " WHERE x.parent_seq IS NOT NULL)"                                                                                \
+    " SELECT r.name FROM pic_tool_reveal r JOIN pic_effect f ON f.id = r.effect_id JOIN p ON p.seq = f.entry_seq"     \
+    " GROUP BY r.name ORDER BY min(r.effect_id), min(r.ordinal)"
+
+typedef struct {
+    pic_store *s;
+    sqlite3_int64 submission;
+} declared_ctx;
+
+/* pic_tool_hooks.declared: the revealed names, one per line (malloc'd); NULL when there are none. */
+static char *declared_names(void *p) {
+    const declared_ctx *c = p;
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    size_t len = 0;
+    if (sqlite3_prepare_v2(c->s->db, REVEALED_SQL, -1, &q, NULL) != SQLITE_OK) {
+        return NULL; /* a journal opened narrowly has no such table */
+    }
+    sqlite3_bind_int64(q, 1, c->submission);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *name = (const char *)sqlite3_column_text(q, 0);
+        size_t n = name ? strlen(name) : 0;
+        char *grown = n ? realloc(out, len + n + 2) : out;
+        if (!grown) {
+            break;
+        }
+        out = grown;
+        memcpy(out + len, name, n);
+        out[len + n] = '\n';
+        out[len + n + 1] = '\0';
+        len += n + 1;
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
+/* Inside the result's transaction: journals the tools a call revealed, one per line of NAMES. */
+static int store_reveals(pic_store *s, sqlite3_int64 effect, const char *names) {
+    int ordinal = 0;
+    while (*names) {
+        size_t n = strcspn(names, "\n");
+        char name[256];
+        if (n > 0 && n < sizeof name) {
+            (void)snprintf(name, sizeof name, "%.*s", (int)n, names);
+            if (run_stmt(s, "INSERT INTO pic_tool_reveal(effect_id, ordinal, name) VALUES(?,?,?)", "iit", effect,
+                         (sqlite3_int64)ordinal++, name) != 0) {
+                return -1;
+            }
+        }
+        names += n + (names[n] ? 1 : 0);
+    }
+    return 0;
+}
+
 static void emit_partial(void *p, const char *text) {
     partial_ctx *c = p;
     pic_ev_tool_update(c->s, c->call_id, c->tool, c->input, text);
@@ -859,8 +919,11 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
     struct pic_tool_image image = {NULL, NULL, 0, 0, 0};
     char name[48], *images = NULL;
     partial_ctx pctx = {s, call_id, tool, input};
+    declared_ctx dctx = {s, submission};
+    pic_tool_output revealed = {NULL, 0};
     pic_tool_hooks hooks = {exec_seconds, commit_started, &ctx, plan, plan_len, name, &output, fetch_output, &image,
-                            emit_partial, &pctx, NULL, sqlite3_db_filename(s->db, "main"), (long long)effect, input};
+                            emit_partial, &pctx, NULL, sqlite3_db_filename(s->db, "main"), (long long)effect, input,
+                            declared_names, &dctx, &revealed};
     pic_image attached;
     int is_error = 0, failed;
     char *result;
@@ -876,6 +939,7 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
         free(changed);
         free(output.data);
         free(image.data);
+        free(revealed.data);
         if (ctx.started) {
             (void)snprintf(s->err, sizeof s->err, "lost the result of %s; recovery will settle it", tool);
         } else if (!s->err[0]) {
@@ -891,9 +955,11 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
                       "tii", result, (sqlite3_int64)is_error, effect) != 0 ||
              sqlite3_changes(s->db) != 1 || append_result(s, submission, result, effect) != 0 ||
              pic_attach_images(s, sqlite3_last_insert_rowid(s->db), 0, &attached, image.data ? 1 : 0) != 0 ||
-             (output.data && store_output(s, effect, &output) != 0) || flush_results(s, effect) != 0 ||
+             (output.data && store_output(s, effect, &output) != 0) ||
+             (revealed.data && !is_error && store_reveals(s, effect, revealed.data) != 0) || flush_results(s, effect) != 0 ||
              (changed && pic_filelog_after(s, effect, &post) != 0) || pic_commit(s) != 0;
     free(changed);
+    free(revealed.data);
     free(output.data);
     if (!failed && image.data && s->events && s->events->json) {
         images = image_blocks(s, image.mime, image.data, image.len);
@@ -1719,7 +1785,7 @@ static int run_parallel(pic_store *s, const char *workspace, int exec_seconds, s
         (void)snprintf(it->name, sizeof it->name, "pic:output/%lld", (long long)p->effect);
         it->hooks = (pic_tool_hooks){exec_seconds, commit_started, &it->started, p->plan, p->plan_len, it->name,
                                      &it->output, fetch_output, &it->image, emit_partial, &it->partial, NULL,
-                                     sqlite3_db_filename(s->db, "main"), (long long)p->effect, it->input};
+                                     sqlite3_db_filename(s->db, "main"), (long long)p->effect, it->input, NULL, NULL, NULL};
         if (p->path && (strcmp(p->tool, "read") == 0 || strcmp(p->tool, "edit") == 0 || strcmp(p->tool, "write") == 0)) {
             it->key = pic_tool_path_key(workspace, p->path);
             it->started.path = strcmp(p->tool, "read") != 0 ? it->key : NULL;
@@ -4000,6 +4066,38 @@ int pic_usage_by_tool(pic_store *s, int json, FILE *out) {
 
 /* The frozen system prompt or tools of a submission's session (malloc'd).
  * column is "system_prompt" or "tools"; set by the first generation. */
+/* The frozen tools TOOLS (a JSON array, freed) and the deferred tools its branch's tool_search
+ * results revealed that the registry still has, in the order they were revealed (malloc'd). */
+static char *with_revealed(pic_store *s, int64_t submission, char *tools) {
+    sqlite3_stmt *q = NULL;
+    if (!tools || sqlite3_prepare_v2(s->db, REVEALED_SQL, -1, &q, NULL) != SQLITE_OK) {
+        return tools; /* a journal opened narrowly has no such table */
+    }
+    sqlite3_bind_int64(q, 1, submission);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const pic_tool_def *d = pic_tool_named((const char *)sqlite3_column_text(q, 0));
+        sqlite3_stmt *m = NULL;
+        if (d && sqlite3_prepare_v2(s->db,
+                                    "SELECT json_insert(?1, '$[#]', json(?2)) WHERE NOT EXISTS"
+                                    " (SELECT 1 FROM json_each(?1) WHERE json_extract(value, '$.name') = ?3)",
+                                    -1, &m, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(m, 1, tools, -1, SQLITE_STATIC);
+            sqlite3_bind_text(m, 2, d->schema, -1, SQLITE_STATIC);
+            sqlite3_bind_text(m, 3, d->name, -1, SQLITE_STATIC);
+            if (sqlite3_step(m) == SQLITE_ROW && sqlite3_column_text(m, 0)) {
+                char *grown = dup_col(m, 0);
+                if (grown) {
+                    free(tools);
+                    tools = grown;
+                }
+            }
+        }
+        sqlite3_finalize(m);
+    }
+    sqlite3_finalize(q);
+    return tools;
+}
+
 char *pic_session_text(pic_store *s, int64_t submission, const char *column) {
     sqlite3_stmt *q = NULL;
     char *out = NULL;
@@ -4017,7 +4115,7 @@ char *pic_session_text(pic_store *s, int64_t submission, const char *column) {
         out = dup_col(q, 0);
     }
     sqlite3_finalize(q);
-    return out;
+    return strcmp(column, "tools") == 0 ? with_revealed(s, submission, out) : out;
 }
 
 /* Resolves a session id or unique prefix ("latest": the most recent). */

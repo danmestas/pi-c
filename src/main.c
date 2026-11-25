@@ -30,6 +30,7 @@
 #include "hooks.h"
 #include "inbox.h"
 #include "peer.h"
+#include "toolsearch.h"
 #include "listings.h"
 #include "input.h"
 #include "net.h"
@@ -4899,6 +4900,7 @@ int main(int argc, char **argv) {
         workspace = cwd;
     }
     (void)pic_mcp_register(workspace); /* the MCP servers' tools, from their saved lists (mcp.c) */
+    (void)pic_tool_register(&pic_toolsearch_tool); /* on when some of those are deferred (toolsearch.c) */
     /* A missing workspace would otherwise be recorded as a permanent tool error. */
     if (stat(workspace, &st) != 0 || !S_ISDIR(st.st_mode)) {
         fprintf(stderr, "pic: workspace is not a directory: %s\n", workspace);
