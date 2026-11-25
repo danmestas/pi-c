@@ -926,7 +926,7 @@ static int commit_head_line(app *a) {
         a->stream_off += n;
         return 1;
     }
-    if (!(nl = strchr(s, '\n'))) {
+    if (!(nl = strchr(s, '\n')) || (!a->stream_fence && tui_markdown_table_open(s))) {
         return 0;
     }
     (void)tui_markdown_line(s, (size_t)(nl - s), &a->stream_fence, cols, &o, &l);
