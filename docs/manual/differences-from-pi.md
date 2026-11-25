@@ -96,6 +96,19 @@ here.
   are read in place of Pi's `.pi/mcp.json`; a project server's tools are offered once it has been
   listed. Not yet: sign-in (OAuth), resources, exposure other than `hidden` (every other tool is
   declared, as Pi's `direct`), and `--no-mcp` ([MCP servers](mcp.md)).
+- Codemode's input is `{"script": ...}` JSON, where Pi takes the raw source. It is off until the
+  setting `codemode` or `/codemode` turns it on, where Pi adds it to `defaultTools`. Each call a
+  script makes is journaled and hooked as a call nested in the script's, and a script interrupted
+  by a crash is never run again: its result lists its calls. Its description lists every tool in
+  play (Pi's `codemode.mode` `only` listing, with the tools still declared). Calls return their
+  values, where Pi's return promises: `parallel([...])` runs calls at once, and `await` or
+  `Promise.all` over calls still works but runs them one after another (so `Promise.allSettled`
+  over failing calls throws; use `parallel(..., { settled: true })`). Every tool returns its text
+  (bash its text, not Pi's object), an image read an image block; `store()` keeps values for the
+  script only, not across calls; `models` (classifiers, image models) is not there; only the first
+  image is attached to the result, and nothing is written to temporary files: the whole of a long
+  output is `pic:output/N`. A pic runs one script at a time, where Pi runs two workers. A build for
+  a platform with no processes runs QuickJS in pic's own process ([codemode](codemode.md)).
 - Pi's RPC mode is reachable only by the process that started it. pic also takes steers, follow-ups
   and aborts from any process (`pic send`) and shows a running conversation to any number of
   watchers (`pic attach`), through the journal; `/remote-control` (`/rc`, Claude Code's name)

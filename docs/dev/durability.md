@@ -24,6 +24,14 @@ them at a time (below). pic commits to it before and after every step:
 - **A rewind's file restore** commits with every file it will touch, each with what it is now and
   what it goes back to, before it writes any; then its outcomes, and the conversation's fork when it
   asked for one, in one transaction.
+- **A call a tool makes** (a tool calling tools, `pic_tool_hooks.call`: codemode's script) is a row
+  of `pic_nested_effect`, keyed by the calling effect and its position: each round's calls commit as
+  intents together, then each as started and with its result, as the model's calls do; the result
+  goes back to the calling tool, never into the transcript. Its PreToolUse runs are journaled under
+  `ref` minus the row's id, and its file history (`pic_file_change.effect_id`) and whole output
+  (`pic_output.effect_id`, read as `pic:nested/N`) under minus the row's id too. Codemode's calls
+  return values, so a script's inner calls are journaled in program order (one `parallel()` is one
+  round, in its items' order): the order a replay would have to reproduce.
 - **A hook run** is committed before it starts and with its outcome. Where a required PostToolUse
   hook matches a call, the call's result and its `tool_result` entry are replaced by the withheld
   notice, and its whole output (`pic_output`) is removed, in a transaction of its own before the
@@ -155,6 +163,7 @@ anything else, in every conversation whose lease is free; one a live pic holds i
 | a generation refused for its key, its request held (`--hold-key-failures`) | the attempt is failed with its error and credential; the request stays admitted, and whatever runs it next asks the turn again with the key active then |
 | a replay-safe effect started (read, write, edit) | run again: write's bytes come from its input, and edit journals the new content as its plan before it starts, so a replay writes the same bytes |
 | a replay-unsafe effect started (bash) | marked unknown, with the result "outcome unknown (interrupted before its result was recorded); not re-run" for the model |
+| a calling effect started with inner calls (codemode) | unknown, never run again, as any unsafe effect; its inner calls first: a done one stands, a started one is unknown, an intent is skipped; the calling effect's result lists each by position and what became of it |
 | a hook run started | interrupted; never run again, its output not used; a tool call whose PreToolUse hook was cut off does not run |
 | a result withheld for a required PostToolUse hook, not given back | stays withheld: the model sees the notice; a firing that had not started runs on the notice |
 | a verdict started | unknown; the verify command is never run again, and the request goes on to be answered |
@@ -199,6 +208,10 @@ boundary. `PIC_CRASH_AT=point:n` exits abruptly (status 77) on the nth arrival a
 `wake_fire` is reached twice per fire of a loop or a monitor, just before and just after its commit
 (`test/pic/wake.sh`, `test/pic/monitor.sh`); `monitor_started` between a monitor's command starting
 and its process being recorded.
+A tool's inner calls have five (`after-nested-intent`, `after-nested-gate`, `after-nested-started`,
+`after-nested-exec`, `after-nested-result`), which `test/pic/crash.sh` crashes at with
+`PIC_TEST_NESTED`'s `nest` tool, in a reply alone and in a parallel batch, checking that every inner
+command ran at most once and the caller's result lists them.
 The restore has four of its own (`restore-bytes-stored`, `restore-planned`, `restore-wrote`,
 `restore-done`; a crash at the first leaves only stored bytes that prune removes), which
 `test/pic/rewind.sh` crashes at, with a write's own points, before it rewinds and compares the

@@ -222,7 +222,10 @@ static const char purging_sql[] =
 
 #define PURGED_SESSIONS "(SELECT session_id FROM pic_trash WHERE purged_ms IS NOT NULL)"
 #define PURGING_ENTRIES "(SELECT seq FROM pic_entry WHERE submission_id IN (SELECT id FROM temp.pic_purging))"
-#define PURGING_EFFECTS "(SELECT id FROM pic_effect WHERE entry_seq IN " PURGING_ENTRIES ")"
+/* The purged calls' keys: their effects, and minus the rows of the calls those made (loop.c). */
+#define PURGING_EFFECTS                                                                                                \
+    "(SELECT id FROM pic_effect WHERE entry_seq IN " PURGING_ENTRIES " UNION ALL SELECT -n.id FROM pic_nested_effect n"  \
+    " JOIN pic_effect f ON f.id = n.parent_id WHERE f.entry_seq IN " PURGING_ENTRIES ")"
 /* File changes to forget: the purged requests' writes and edits, and the finished restores of a
  * purged conversation that made no fork still listed. */
 #define PURGING_CHANGES                                                                                                     \
@@ -246,6 +249,8 @@ static const char *const scrub_sql[] = {
     "DELETE FROM pic_file_dir WHERE change_id IN " PURGING_CHANGES,
     "UPDATE pic_file_change SET path = '', pre_kept = 0, pre_hash = NULL, post_hash = NULL WHERE id IN " PURGING_CHANGES,
     "UPDATE pic_effect SET input = '{}', result = NULL, plan = NULL WHERE entry_seq IN " PURGING_ENTRIES,
+    "UPDATE pic_nested_effect SET input = '{}', result = NULL, plan = NULL WHERE parent_id IN (SELECT id FROM pic_effect"
+    " WHERE entry_seq IN " PURGING_ENTRIES ")",
     "UPDATE pic_bash SET command = '', output = '', full = NULL, full_sz = NULL WHERE entry_seq IN " PURGING_ENTRIES,
     "UPDATE pic_hook_run SET context = NULL, reason = NULL, error = NULL WHERE submission_id IN (SELECT id FROM temp.pic_purging)"
     " OR entry_seq IN " PURGING_ENTRIES " OR (submission_id IS NULL AND session_id IN " PURGED_SESSIONS ")",

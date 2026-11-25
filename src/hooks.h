@@ -72,6 +72,7 @@ typedef struct {
     char *reason; /* the reasons, one per line */
     int64_t first; /* the firing's first pic_hook_run row (0: none) */
     char *unfinished; /* the first required hook that did not finish cleanly, or NULL */
+    int ordinary; /* run only the hooks that are not required */
 } pic_hook_fire;
 
 /* Runs EVENT's hooks whose matcher takes one of NAMES (NULL-terminated; NULL
@@ -122,6 +123,12 @@ int pic_hooks_end_owned(struct pic_store *s, const char *reason);
  * hook's replacement written) only when every required hook finished
  * cleanly: a crash or a failure leaves the notice, never the output. */
 int pic_hooks_post_tools(struct pic_store *s, int64_t submission);
+/* PostToolUse for a call another call made (pic_tool_hooks.call): its ordinary hooks only (a
+ * required one runs on the calling tool's own result), journaled under REF (minus the inner
+ * call's row), with the caller's PARENT_CALL id in the input as parent_tool_use_id. *RESULT
+ * (malloc'd) becomes a hook's replacement. 0, or -1 on a store error. */
+int pic_hooks_post_nested(struct pic_store *s, int64_t submission, int64_t ref, const char *tool, const char *input,
+                          const char *call_id, const char *parent_call, char **result, int is_error);
 /* PostToolUse, as tool Bash, for the output of a command the user ran (pic
  * bash, the terminal's !) before it is journaled: *OUTPUT (malloc'd) becomes
  * a hook's replacement, or the withheld notice when a required hook did not

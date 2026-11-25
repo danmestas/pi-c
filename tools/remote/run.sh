@@ -45,10 +45,10 @@ source_list() {
 }
 repo_sources() {
     if [ "$mode" = pic ]; then
-        (cd "$ROOT" && find src vendor/zlib vendor/qrcodegen vendor/bearssl/inc vendor/bearssl/src test/pic test/tui -type f \
+        (cd "$ROOT" && find src vendor/zlib vendor/qrcodegen vendor/quickjs vendor/bearssl/inc vendor/bearssl/src test/pic test/tui -type f \
             \( -name '*.c' -o -name '*.h' -o -name '*.inc' -o -name '*.sh' -o -name '*.sse' -o -name '*.want' -o -name '*.sql' -o -name '*.jsonl' -o -name '*.json' -o -name '*.pl' -o -name '*.t0' -o -name '*.txt' -o -name README \) | LC_ALL=C sort)
         printf '%s\n' vendor/libfossil/sqlite3.c vendor/libfossil/sqlite3.h vendor/libfossil/shell.c vendor/libfossil/libfossil.c \
-            vendor/libfossil/libfossil.h vendor/libfossil/libfossil-config.h tools/remote/payload.sh
+            vendor/libfossil/libfossil.h vendor/libfossil/libfossil-config.h vendor/quickjs/VERSION tools/remote/payload.sh tools/amalgamate.sh
         return
     fi
     printf '%s\n' test/qualification/qual.h test/qualification/fixture.c \
@@ -80,7 +80,8 @@ prepare() {
     mkdir "$run/snapshot" "$run/control"
     # Generated sources are not committed; build them so the snapshot has them.
     if [ "$mode" = pic ]; then
-        make -s -C "$ROOT" src/changelog.inc src/manual.inc >&2 || fail 'cannot generate src/changelog.inc and src/manual.inc'
+        make -s -C "$ROOT" src/changelog.inc src/manual.inc src/pic-src.txt >&2 ||
+            fail 'cannot generate src/changelog.inc, src/manual.inc and src/pic-src.txt'
     fi
     repo_sources | while IFS= read -r path; do
         [ -f "$ROOT/$path" ] && [ ! -L "$ROOT/$path" ] || fail "invalid source: $path"

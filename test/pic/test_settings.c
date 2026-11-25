@@ -48,6 +48,7 @@ static const struct {
     {"fullscreenCopyOnSelect", PIC_APPLY_NOW},
     {"fullscreenWheelScrollLines", PIC_APPLY_NOW},
     {"toolExecution", PIC_APPLY_NEXT_REQUEST},
+    {"codemode", PIC_APPLY_NEW_CONVERSATION},
     {"doubleEscapeAction", PIC_APPLY_NOW},
     {"notifyWhenDone", PIC_APPLY_REPLY_END},
     {"cacheRetention", PIC_APPLY_NEXT_REQUEST},

@@ -113,6 +113,10 @@ case "$mode" in
             # shellcheck disable=SC2086
             bg cc $vflags -c -o "run/obj/$(printf '%s' "$src" | tr / _).o" "$src"
         done
+        for src in vendor/quickjs/*.c; do
+            # shellcheck disable=SC2086
+            bg cc -O1 -g -w -fwrapv -D_GNU_SOURCE -DCONFIG_VERSION="\"$(cat vendor/quickjs/VERSION)\"" -c -o "run/obj/$(printf '%s' "$src" | tr / _).o" "$src"
+        done
         for src in vendor/bearssl/src/*.c vendor/bearssl/src/*/*.c; do
             # shellcheck disable=SC2086
             bg cc $brflags -c -o "run/obj/$(printf '%s' "$src" | tr / _).o" "$src"
@@ -127,19 +131,21 @@ case "$mode" in
         SQLITE3="$PWD/run/sqlite3"
         export PATH SQLITE3
         printf 'compiled %s vendored objects\n' "$(ls run/obj | wc -l)"
-        inc="-Isrc -isystem vendor/libfossil -isystem vendor/zlib -isystem vendor/qrcodegen -DHAVE_LIBFOSSIL_CONFIG_H -isystem vendor/bearssl/inc"
+        inc="-Isrc -isystem vendor/libfossil -isystem vendor/zlib -isystem vendor/qrcodegen -isystem vendor/quickjs -DHAVE_LIBFOSSIL_CONFIG_H -isystem vendor/bearssl/inc"
         # shellcheck disable=SC2086
-        cc $warn -DPIC_FAULTS $inc -o run/pic src/store.c src/prune.c src/image.c src/loop.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/inbox.c src/attach.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/provider_fake.c \
-            src/provider_anthropic.c src/tools.c src/toolpar.c src/search.c src/bash.c src/context.c src/prompts.c src/verify.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/sse.c src/anthropic.c src/http.c src/net.c src/xfer.c src/input.c src/platform.c src/cred.c src/models.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/transform.c src/help.c src/openai_chat.c src/provider_http.c src/provider_chat.c src/openai_responses.c src/provider_responses.c src/gemini.c src/provider_gemini.c \
-            src/main.c run/obj/*.o -lm -lpthread
+        # pic as the Makefile builds it: its sources (src/pic-src.txt, PIC_SRC as prepare wrote it)
+        # joined into one unit by tools/amalgamate.sh, and the same without main.c for test_hooks.
+        # shellcheck disable=SC2046
+        sh tools/amalgamate.sh -l $(cat src/pic-src.txt) > run/pic.c
+        # shellcheck disable=SC2046
+        sh tools/amalgamate.sh -l $(grep -v '^src/main.c$' src/pic-src.txt) > run/pic-lib.c
+        cc $warn -DPIC_FAULTS $inc -o run/pic run/pic.c run/obj/*.o -lm -lpthread
         # shellcheck disable=SC2086
-        cc $warn -DPIC_FAULTS $inc -o run/test_hooks test/pic/test_hooks.c src/store.c src/prune.c src/image.c src/loop.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/inbox.c src/attach.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/provider_fake.c \
-            src/provider_anthropic.c src/tools.c src/toolpar.c src/search.c src/bash.c src/context.c src/prompts.c src/verify.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/sse.c src/anthropic.c src/http.c src/net.c src/xfer.c src/input.c src/platform.c src/cred.c src/models.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/transform.c src/help.c src/openai_chat.c src/provider_http.c src/provider_chat.c src/openai_responses.c src/provider_responses.c src/gemini.c src/provider_gemini.c \
-            run/obj/*.o -lm -lpthread
+        cc $warn -DPIC_FAULTS $inc -o run/test_hooks test/pic/test_hooks.c run/pic-lib.c run/obj/*.o -lm -lpthread
         # shellcheck disable=SC2086
         cc $warn -Isrc -o run/test_sse test/pic/test_sse.c src/sse.c
         cc $warn -Isrc -o run/test_highlight test/tui/test_highlight.c src/tui/highlight.c src/tui/width.c
-        cc $warn -Isrc -isystem vendor/libfossil -isystem vendor/qrcodegen -o run/test_tui test/tui/test_tui.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/ignore.c src/input.c src/platform.c run/obj/vendor_libfossil_sqlite3.c.o run/obj/vendor_qrcodegen_qrcodegen.c.o -lm -lpthread
+        cc $warn -Isrc -isystem vendor/libfossil -isystem vendor/qrcodegen -o run/test_tui test/tui/test_tui.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/tui/panel.c src/tui/modelpanel.c src/ignore.c src/input.c src/platform.c run/obj/vendor_libfossil_sqlite3.c.o run/obj/vendor_qrcodegen_qrcodegen.c.o -lm -lpthread
         # shellcheck disable=SC2086
         cc $warn $inc -o run/decode_stream test/pic/decode_stream.c src/anthropic.c src/openai_chat.c \
             src/openai_responses.c src/gemini.c src/sse.c \
@@ -151,7 +157,7 @@ case "$mode" in
         cc $warn $inc -o run/test_files test/pic/test_files.c src/tools.c src/image.c src/net.c src/input.c src/platform.c \
             run/obj/vendor_bearssl_src_*.o -lm -lpthread
         # shellcheck disable=SC2086
-        cc $warn $inc -o run/test_models test/pic/test_models.c src/models.c src/input.c src/platform.c src/catalog.c src/userdb.c src/sqlar.c \
+        cc $warn $inc -o run/test_models test/pic/test_models.c src/models.c src/model.c src/endpoints.c src/input.c src/platform.c src/catalog.c src/userdb.c src/sqlar.c \
             src/cred.c run/obj/vendor_libfossil_sqlite3.c.o run/obj/vendor_zlib_*.o run/obj/vendor_bearssl_src_*.o -lm -lpthread
         # shellcheck disable=SC2086
         cc $warn $inc -o run/test_cred test/pic/test_cred.c src/cred.c src/userdb.c src/sqlar.c src/input.c src/platform.c \
@@ -167,7 +173,7 @@ case "$mode" in
         # shellcheck disable=SC2086
         cc $warn -Isrc -o run/test_prompts test/pic/test_prompts.c src/prompts.c src/input.c src/platform.c
         # shellcheck disable=SC2086
-        cc $warn -Isrc -isystem vendor/libfossil -o run/test_skills test/pic/test_skills.c src/skills.c src/ignore.c src/prompts.c src/input.c src/platform.c run/obj/vendor_libfossil_sqlite3.c.o -lm -lpthread
+        cc $warn -Isrc -isystem vendor/libfossil -o run/test_skills test/pic/test_skills.c src/skills.c src/ignore.c src/prompts.c src/procs.c src/sqlar.c src/userdb.c src/input.c src/platform.c run/obj/vendor_libfossil_sqlite3.c.o run/obj/vendor_zlib_*.o -lm -lpthread
         cc -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -O1 -o run/fake_server test/pic/fake_server.c
         cc -std=c11 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=600 -O1 -o run/pty_drive test/tui/pty_drive.c
         stamp "PHASE END build"
@@ -186,6 +192,8 @@ case "$mode" in
         step test_prompts "$STEP_SECONDS" run/test_prompts
         step test_skills "$STEP_SECONDS" run/test_skills
         step test_hooks "$STEP_SECONDS" run/test_hooks
+        # Not test/pic/codemode.sh: QuickJS stops under Fil-C at its tagged
+        # pointers (docs/dev/vendoring.md), so codemode's scripts cannot run here until it is patched.
         step crash "$STEP_SECONDS" PIC="$PWD/run/pic" sh test/pic/crash.sh
         step tools "$STEP_SECONDS" PIC="$PWD/run/pic" sh test/pic/tools.sh
         step migrate "$STEP_SECONDS" PIC="$PWD/run/pic" sh test/pic/migrate.sh

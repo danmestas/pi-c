@@ -315,8 +315,16 @@ void pic_ev_key_failure(pic_store *s, const char *request_key, const char *provi
 
 void pic_ev_message_aborted(pic_store *s) { message_failed(s, "aborted", "interrupted", 0, 0, 0); }
 
-void pic_ev_tool_start(pic_store *s, const char *call_id, const char *tool, const char *args_json,
-                       const char *summary) {
+/* Pi's parentToolCallId: the call a nested call was made by (NULL: the model's own call). */
+static void parent_field(FILE *out, const char *parent) {
+    if (parent) {
+        fputs(",\"parentToolCallId\":", out);
+        js(out, parent);
+    }
+}
+
+static void ev_tool_start(pic_store *s, const char *call_id, const char *tool, const char *args_json, const char *summary,
+                       const char *parent) {
     pic_events *e = s->events;
     if (!e) {
         return;
@@ -329,6 +337,7 @@ void pic_ev_tool_start(pic_store *s, const char *call_id, const char *tool, cons
         js(e->out, tool);
         fputs(",\"args\":", e->out);
         fputs(args_json && *args_json ? args_json : "{}", e->out);
+        parent_field(e->out, parent);
         fputc('}', e->out);
         line_end(e);
     } else if (e->notes) {
@@ -338,8 +347,17 @@ void pic_ev_tool_start(pic_store *s, const char *call_id, const char *tool, cons
     }
 }
 
-void pic_ev_tool_update(pic_store *s, const char *call_id, const char *tool, const char *args_json,
-                        const char *text) {
+void pic_ev_tool_start(pic_store *s, const char *call_id, const char *tool, const char *args_json,
+                       const char *summary) {
+    ev_tool_start(s, call_id, tool, args_json, summary, NULL);
+}
+
+void pic_ev_nested_start(pic_store *s, const char *call_id, const char *tool, const char *args_json, const char *parent) {
+    ev_tool_start(s, call_id, tool, args_json, NULL, parent);
+}
+
+static void ev_tool_update(pic_store *s, const char *call_id, const char *tool, const char *args_json, const char *text,
+                        const char *parent) {
     pic_events *e = s->events;
     if (!e || !e->json) {
         return;
@@ -352,8 +370,20 @@ void pic_ev_tool_update(pic_store *s, const char *call_id, const char *tool, con
     fputs(args_json && *args_json ? args_json : "{}", e->out);
     fputs(",\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":", e->out);
     js(e->out, text);
-    fputs("}],\"details\":{}}}", e->out);
+    fputs("}],\"details\":{}}", e->out);
+    parent_field(e->out, parent);
+    fputc('}', e->out);
     line_end(e);
+}
+
+void pic_ev_tool_update(pic_store *s, const char *call_id, const char *tool, const char *args_json,
+                        const char *text) {
+    ev_tool_update(s, call_id, tool, args_json, text, NULL);
+}
+
+void pic_ev_nested_update(pic_store *s, const char *call_id, const char *tool, const char *args_json, const char *text,
+                          const char *parent) {
+    ev_tool_update(s, call_id, tool, args_json, text, parent);
 }
 
 /* A transport retry about to wait delay_ms. */
@@ -369,8 +399,8 @@ void pic_ev_retry_wait(pic_store *s, int attempt, int max_attempts, long delay_m
     line_end(e);
 }
 
-void pic_ev_tool_end(pic_store *s, const char *call_id, const char *tool, const char *result, const char *images,
-                     int is_error) {
+static void ev_tool_end(pic_store *s, const char *call_id, const char *tool, const char *result, const char *images,
+                     int is_error, const char *parent) {
     pic_events *e = s->events;
     if (!e || !e->json) {
         return;
@@ -383,8 +413,20 @@ void pic_ev_tool_end(pic_store *s, const char *call_id, const char *tool, const 
     js(e->out, result);
     fputc('}', e->out);
     more_blocks(e->out, images);
-    fprintf(e->out, "]},\"isError\":%s}", is_error ? "true" : "false");
+    fprintf(e->out, "]},\"isError\":%s", is_error ? "true" : "false");
+    parent_field(e->out, parent);
+    fputc('}', e->out);
     line_end(e);
+}
+
+void pic_ev_tool_end(pic_store *s, const char *call_id, const char *tool, const char *result, const char *images,
+                     int is_error) {
+    ev_tool_end(s, call_id, tool, result, images, is_error, NULL);
+}
+
+void pic_ev_nested_end(pic_store *s, const char *call_id, const char *tool, const char *result, int is_error,
+                       const char *parent) {
+    ev_tool_end(s, call_id, tool, result, NULL, is_error, parent);
 }
 
 void pic_ev_compaction_start(pic_store *s, const char *reason, long long tokens) {

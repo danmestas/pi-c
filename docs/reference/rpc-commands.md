@@ -61,6 +61,7 @@ mode](../manual/rpc.md).
 | `add_mcp_server` | pic's: `args`, `pic mcp add`'s arguments as strings: save the server (sealing its values) and list its tools; `data.servers`, each `name`, `count`, `era` and `error` (null when it was reached; one not reached is kept) |
 | `remove_mcp_server` | pic's: `name`: forget it and its sealed values; `data.removed`; a project's server is an error |
 | `refresh_mcp_servers` | pic's: `name` (optional: every enabled one): connect and list the tools again; `data.servers`, each `name`, `count`, `era` and `error` |
+| `set_codemode` | pic's: `enabled`: the codemode tool on or off for this process and what it starts, and for the open conversation, whose tools change with it; `data.enabled` |
 | `set_mcp_server_enabled` | pic's: `name`, `enabled`: turn the server on or off from the next request; `data.name`, `data.enabled`; a project's server is an error |
 | `get_context_files` | pic's: `data.files`, the instruction files every request reads |
 | `list_files` | pic's: `dir` (the workspace), `maxEntries` (20000), `maxDepth` (8); `data.entries`, each `[path, isFolder, depth]`, breadth first, without what the ignore files leave out |

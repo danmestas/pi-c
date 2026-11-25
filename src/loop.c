@@ -658,9 +658,26 @@ int pic_recover_session(pic_store *s, const char *session) {
 static int cancel_submission(pic_store *s, sqlite3_int64 submission);
 
 /* Inside a transaction. */
+/* The inner calls of a calling effect left started: finished ones stand, a started one's outcome
+ * is unknown, one not started never runs; and the calling effect's own result lists them. */
+#define NESTED_OF_STARTED "parent_id IN (SELECT id FROM pic_effect WHERE state='started' AND " EFFECT_SESSION ")"
+#define NESTED_LISTING                                                                                                 \
+    "coalesce((SELECT char(10) || char(10) || 'Its inner calls:' || group_concat(char(10) || n.position || '. '"       \
+    " || n.tool || ': ' || CASE WHEN n.state = 'done' AND n.is_error THEN 'finished with an error'"                   \
+    " WHEN n.state = 'done' THEN 'finished' WHEN n.state = 'unknown' THEN 'outcome unknown, not re-run'"              \
+    " ELSE 'not run' END, '' ORDER BY n.position) FROM pic_nested_effect n WHERE n.parent_id = pic_effect.id), '')"
 static int settle_session(pic_store *s, const char *session) {
     sqlite3_int64 aborted = 0;
-    if (run_stmt(s, "UPDATE pic_effect SET state='intent' WHERE state='started' AND replay_safe=1 AND " EFFECT_SESSION, "t",
+    if (run_stmt(s,
+                 "UPDATE pic_nested_effect SET state='unknown', is_error=1, result="
+                 "'error: outcome unknown (interrupted before its result was recorded); not re-run'"
+                 " WHERE state='started' AND " NESTED_OF_STARTED,
+                 "t", session) != 0 ||
+        run_stmt(s,
+                 "UPDATE pic_nested_effect SET state='skipped', is_error=1, result='error: not run: its caller was interrupted'"
+                 " WHERE state='intent' AND " NESTED_OF_STARTED,
+                 "t", session) != 0 ||
+        run_stmt(s, "UPDATE pic_effect SET state='intent' WHERE state='started' AND replay_safe=1 AND " EFFECT_SESSION, "t",
                  session) != 0 ||
         run_stmt(s,
                  "UPDATE pic_hook_run SET state='interrupted', error='interrupted before its outcome was recorded; not run again'"
@@ -676,7 +693,7 @@ static int settle_session(pic_store *s, const char *session) {
                  "t", session) != 0 ||
         run_stmt(s,
                  "UPDATE pic_effect SET state='unknown', is_error=1, result="
-                 "'error: outcome unknown (interrupted before its result was recorded); not re-run'"
+                 "'error: outcome unknown (interrupted before its result was recorded); not re-run' || " NESTED_LISTING
                  " WHERE state='started' AND replay_safe=0 AND " EFFECT_SESSION,
                  "t", session) != 0 ||
         run_stmt(s, FLUSH_SQL("a.submission_id IN (SELECT id FROM pic_submission WHERE session_id = ?1) AND"), "t", session) !=
@@ -780,11 +797,15 @@ static char *fetch_output(void *p, const char *name, size_t *len) {
     sqlite3_stmt *q = NULL;
     char *end, *out = NULL;
     long long id;
-    int bash = strncmp(name, "pic:bash/", 9) == 0, skip = bash ? 9 : 11;
-    if ((!bash && strncmp(name, "pic:output/", 11) != 0) || name[skip] < '0' || name[skip] > '9') {
+    int bash = strncmp(name, "pic:bash/", 9) == 0, nested = strncmp(name, "pic:nested/", 11) == 0,
+        skip = bash ? 9 : 11;
+    if ((!bash && !nested && strncmp(name, "pic:output/", 11) != 0) || name[skip] < '0' || name[skip] > '9') {
         return NULL;
     }
     id = strtoll(name + skip, &end, 10);
+    if (nested) {
+        id = -id; /* an inner call's whole output, under minus its row's id */
+    }
     if (*end || sqlite3_prepare_v2(c->s->db,
                                    bash ? "SELECT sqlar_uncompress(full, full_sz) FROM pic_bash WHERE entry_seq=?"
                                         : "SELECT sqlar_uncompress(data, sz) FROM pic_output WHERE effect_id=?",
@@ -849,6 +870,17 @@ static void emit_partial(void *p, const char *text) {
 static void stale_edit_note(pic_store *s, sqlite3_int64 submission, const char *workspace, const char *tool, const char *path,
                             char **result, int is_error);
 
+/* What a calling tool's inner calls run under (nested_call, below). */
+typedef struct {
+    pic_store *s;
+    const char *workspace;
+    int exec_seconds;
+    sqlite3_int64 submission, parent;
+    const char *parent_call, *parent_tool;
+} nest_ctx;
+
+static int nested_call(void *ctx, pic_nested_call *calls, size_t n);
+
 static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 effect,
                       sqlite3_int64 submission, const char *tool, const pic_tool_args *args, const char *plan,
                       size_t plan_len, const char *call_id, const char *input) {
@@ -859,8 +891,10 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
     struct pic_tool_image image = {NULL, NULL, 0, 0, 0};
     char name[48], *images = NULL;
     partial_ctx pctx = {s, call_id, tool, input};
+    nest_ctx nctx = {s, workspace, exec_seconds, submission, effect, call_id ? call_id : "", tool};
     pic_tool_hooks hooks = {exec_seconds, commit_started, &ctx, plan, plan_len, name, &output, fetch_output, &image,
-                            emit_partial, &pctx, NULL, sqlite3_db_filename(s->db, "main"), (long long)effect, input};
+                            emit_partial, &pctx, NULL, sqlite3_db_filename(s->db, "main"), (long long)effect, input,
+                            nested_call, &nctx, 0};
     pic_image attached;
     int is_error = 0, failed;
     char *result;
@@ -1010,7 +1044,7 @@ static void session_id_of(pic_store *s, sqlite3_int64 submission, char out[64]) 
  * call, so a resumed run uses the rewritten input and not the original; a
  * file_path the hook sent (Claude Code's name for it) becomes pic's path.
  * Returns 1 when the input changed, 0 when it did not, -1 on error. */
-static int apply_updated_input(pic_store *s, const pic_hook_fire *f, sqlite3_int64 effect) {
+static int apply_updated_input(pic_store *s, const pic_hook_fire *f, sqlite3_int64 effect, int nested) {
     const char *patch = NULL;
     if (f->blocked) {
         return 0; /* the call is not run; there is nothing to rewrite */
@@ -1026,12 +1060,12 @@ static int apply_updated_input(pic_store *s, const pic_hook_fire *f, sqlite3_int
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (run_stmt(s,
-                 "UPDATE pic_effect SET input = json_patch("
-                 " CASE WHEN json_type(input,'$.path') IS NULL AND json_type(?1,'$.file_path') = 'text'"
-                 " THEN json_set(input,'$.path',json_extract(?1,'$.file_path')) ELSE input END,"
-                 " json_remove(?1,'$.file_path')) WHERE id = ?2 AND json_valid(input)",
-                 "ti", patch, effect) != 0 ||
+#define UPDATED_INPUT(table)                                                                                           \
+    "UPDATE " table " SET input = json_patch("                                                                         \
+    " CASE WHEN json_type(input,'$.path') IS NULL AND json_type(?1,'$.file_path') = 'text'"                            \
+    " THEN json_set(input,'$.path',json_extract(?1,'$.file_path')) ELSE input END,"                                    \
+    " json_remove(?1,'$.file_path')) WHERE id = ?2 AND json_valid(input)"
+    if (run_stmt(s, nested ? UPDATED_INPUT("pic_nested_effect") : UPDATED_INPUT("pic_effect"), "ti", patch, effect) != 0 ||
         sqlite3_changes(s->db) != 1 || pic_commit(s) != 0) {
         pic_rollback(s);
         return -1;
@@ -1046,27 +1080,60 @@ static int apply_updated_input(pic_store *s, const pic_hook_fire *f, sqlite3_int
  * undecided, and an undecided call does not run. A deny commits with the
  * call's skipped result. 0: run it; 1: not run (journaled, or Ctrl-C);
  * 2: run it with the input a hook rewrote; -1 on error. */
+/* EXTRA (malloc'd, taken) with the calling call's id as parent_tool_use_id (malloc'd). */
+static char *with_parent(pic_store *s, char *extra, const char *parent_call) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (extra && sqlite3_prepare_v2(s->db, "SELECT json_set(?1, '$.parent_tool_use_id', ?2)", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, extra, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, parent_call, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            out = dup_col(q, 0);
+        }
+    }
+    sqlite3_finalize(q);
+    free(extra);
+    return out;
+}
+
+/* A call to gate: a call of the model's (its pic_effect row), or one a tool made (its
+ * pic_nested_effect row, journaled in pic_hook_run as minus its id, PARENT_CALL its caller's). */
+typedef struct {
+    sqlite3_int64 row;
+    const char *tool, *call_id, *summary, *parent_call;
+} gate_call;
+
+static int tool_gate(pic_store *s, sqlite3_int64 submission, const gate_call *g, const char *input);
+
 static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const loop_pending *p, const char *input) {
-    sqlite3_int64 rows = 0, interrupted = 0;
+    gate_call g = {p->effect, p->tool, p->call_id ? p->call_id : "", p->command ? p->command : p->path, NULL};
+    return tool_gate(s, submission, &g, input);
+}
+
+static int tool_gate(pic_store *s, sqlite3_int64 submission, const gate_call *g, const char *input) {
+    sqlite3_int64 rows = 0, interrupted = 0, ref = g->parent_call ? -g->row : g->row;
     char *reason = NULL;
     int rc = 0, rewritten = 0;
-    if (query_int(s, "SELECT count(*) FROM pic_hook_run WHERE event = 'PreToolUse' AND ref = ?", p->effect, &rows) != 0) {
+    if (query_int(s, "SELECT count(*) FROM pic_hook_run WHERE event = 'PreToolUse' AND ref = ?", ref, &rows) != 0) {
         return -1;
     }
     if (!rows && pic_hooks_has(s->hooks, "PreToolUse")) {
         pic_hook_fire f;
         const char *names[4];
-        char *extra = pic_hooks_tool_extra(s, p->tool, input, p->call_id ? p->call_id : "", NULL, 0);
+        char *extra = pic_hooks_tool_extra(s, g->tool, input, g->call_id, NULL, 0);
+        if (g->parent_call) {
+            extra = with_parent(s, extra, g->parent_call);
+        }
         memset(&f, 0, sizeof f);
         f.event = "PreToolUse";
         f.submission = submission;
-        f.ref = p->effect;
+        f.ref = ref;
         session_id_of(s, submission, f.session);
-        pic_hooks_tool_names(p->tool, names);
+        pic_hooks_tool_names(g->tool, names);
         rc = extra ? pic_hook_fire_run(s, &f, names, extra) : -1;
         free(extra);
         if (rc == 0) {
-            int w = apply_updated_input(s, &f, p->effect);
+            int w = apply_updated_input(s, &f, g->row, g->parent_call != NULL);
             if (w < 0) {
                 rc = -1;
             } else {
@@ -1093,7 +1160,7 @@ static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const loop_pend
                                -1, &q, NULL) != SQLITE_OK) {
             return sql_fail(s);
         }
-        sqlite3_bind_int64(q, 1, p->effect);
+        sqlite3_bind_int64(q, 1, ref);
         if (sqlite3_step(q) == SQLITE_ROW) {
             interrupted = sqlite3_column_int64(q, 0);
             reason = dup_col(q, 1);
@@ -1106,15 +1173,22 @@ static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const loop_pend
     }
     if (reason) {
         if (pic_begin(s) != 0 ||
-            run_stmt(s, "UPDATE pic_effect SET state='skipped', result=?, is_error=1 WHERE id=? AND state='intent'", "ti", reason,
-                     p->effect) != 0 ||
-            sqlite3_changes(s->db) != 1 || flush_results(s, p->effect) != 0 || pic_commit(s) != 0) {
+            run_stmt(s,
+                     g->parent_call
+                         ? "UPDATE pic_nested_effect SET state='skipped', result=?, is_error=1 WHERE id=? AND state='intent'"
+                         : "UPDATE pic_effect SET state='skipped', result=?, is_error=1 WHERE id=? AND state='intent'",
+                     "ti", reason, g->row) != 0 ||
+            sqlite3_changes(s->db) != 1 || (!g->parent_call && flush_results(s, g->row) != 0) || pic_commit(s) != 0) {
             pic_rollback(s);
             free(reason);
             return -1;
         }
-        pic_ev_tool_start(s, p->call_id ? p->call_id : "", p->tool, input, p->command ? p->command : p->path);
-        pic_ev_tool_end(s, p->call_id ? p->call_id : "", p->tool, reason, NULL, 1);
+        if (g->parent_call) { /* its start was told when it was made */
+            pic_ev_nested_end(s, g->call_id, g->tool, reason, 1, g->parent_call);
+        } else {
+            pic_ev_tool_start(s, g->call_id, g->tool, input, g->summary);
+            pic_ev_tool_end(s, g->call_id, g->tool, reason, NULL, 1);
+        }
         rc = 1;
     }
     free(reason);
@@ -1124,9 +1198,24 @@ static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const loop_pend
 
 /* The call's input as the journal now holds it, after a PreToolUse hook
  * rewrote it: the parsed fields come from that JSON again. */
+static int parse_pending_input(pic_store *s, loop_pending *p, char *fresh, char **input);
 static int reload_pending_input(pic_store *s, loop_pending *p, char **input) {
     sqlite3_stmt *q = NULL;
     char *fresh = NULL;
+    if (sqlite3_prepare_v2(s->db, "SELECT input FROM pic_effect WHERE id = ?", -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, p->effect);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        fresh = dup_col(q, 0);
+    }
+    sqlite3_finalize(q);
+    return fresh ? parse_pending_input(s, p, fresh, input) : -1;
+}
+
+/* P's argument fields from FRESH (malloc'd, taken), which replaces *INPUT. */
+static int parse_pending_input(pic_store *s, loop_pending *p, char *fresh, char **input) {
+    sqlite3_stmt *q = NULL;
     int rc = 0;
     for (size_t i = 0; i < p->nedits; i++) {
         free(p->old_text[i]);
@@ -1145,17 +1234,6 @@ static int reload_pending_input(pic_store *s, loop_pending *p, char **input) {
     p->args.has_offset = p->args.has_limit = p->args.has_timeout = 0;
     p->args.has_context = 0;
     p->args.ignore_case = p->args.literal = 0;
-    if (sqlite3_prepare_v2(s->db, "SELECT input FROM pic_effect WHERE id = ?", -1, &q, NULL) != SQLITE_OK) {
-        return sql_fail(s);
-    }
-    sqlite3_bind_int64(q, 1, p->effect);
-    if (sqlite3_step(q) == SQLITE_ROW) {
-        fresh = dup_col(q, 0);
-    }
-    sqlite3_finalize(q);
-    if (!fresh) {
-        return -1;
-    }
     if (sqlite3_prepare_v2(s->db,
                            "SELECT CASE json_type(?1,'$.path') WHEN 'text' THEN json_extract(?1,'$.path') END,"
                            " CASE json_type(?1,'$.content') WHEN 'text' THEN json_extract(?1,'$.content') END,"
@@ -1379,6 +1457,376 @@ static int stale_write_gate(pic_store *s, sqlite3_int64 submission, const char *
     return 1;
 }
 
+static void pending_args(loop_pending *p);
+
+/* ---- a tool calling tools ---------------------------------------------------
+ * A call of the model's whose tool calls tools (codemode's script) runs each round of its calls
+ * here, through pic_tool_hooks.call: every inner call is journaled as an intent in
+ * pic_nested_effect under the calling effect, gated by PreToolUse (with the caller's id as
+ * parent_tool_use_id), started and finished as the model's own calls are, at once where they may
+ * run together, and given its ordinary PostToolUse hooks; its result goes back to the caller and
+ * never into the transcript. A crash leaves the calling effect started; recovery makes it
+ * unknown with its inner calls listed, and never runs it or them again (settle_session). */
+typedef struct {
+    started_ctx st; /* first: fetch_output reads it as its context */
+    nest_ctx *nc;
+    sqlite3_int64 id;
+    int position, runnable, ended, lost;
+    char call_id[200], name[48];
+    loop_pending p;
+    char *input, *key, *result;
+    int is_error;
+    struct pic_tool_image image;
+    pic_tool_output output;
+    pic_tool_hooks hooks;
+} nest_item;
+
+/* An inner call's journal key where the model's calls use their effect id (file history,
+ * whole outputs): minus its row's id. */
+#define NESTED_KEY(it) (-(it)->id)
+
+static int nested_started(void *ctx, const char *plan, size_t plan_len) {
+    nest_item *it = ctx;
+    pic_store *s = it->nc->s;
+    sqlite3_stmt *q = NULL;
+    pic_file_state pre;
+    char *made = NULL;
+    int step, before = 0;
+    /* An inner write or edit keeps the file as found, for rewind, as a call of the model's does. */
+    memset(&pre, 0, sizeof pre);
+    if (it->st.path) {
+        if ((before = pic_filelog_recorded(s, NESTED_KEY(it))) < 0) {
+            return -1;
+        }
+        before = !before;
+        if (before) {
+            pic_file_state_read(it->st.path, pic_filelog_cap(), &pre);
+            made = pic_filelog_new_dirs(it->st.path);
+        }
+    }
+    if (pic_begin(s) != 0) {
+        pic_file_state_free(&pre);
+        free(made);
+        return -1;
+    }
+    if (sqlite3_prepare_v2(s->db, "UPDATE pic_nested_effect SET state='started', plan=coalesce(?, plan) WHERE id=? AND state='intent'",
+                           -1, &q, NULL) != SQLITE_OK) {
+        sql_fail(s);
+        pic_rollback(s);
+        return -1;
+    }
+    if (plan) {
+        sqlite3_bind_blob64(q, 1, plan, (sqlite3_uint64)plan_len, SQLITE_STATIC);
+    }
+    sqlite3_bind_int64(q, 2, it->id);
+    step = sqlite3_step(q);
+    sqlite3_finalize(q);
+    if (step != SQLITE_DONE || sqlite3_changes(s->db) != 1 ||
+        (before && pic_filelog_before(s, NESTED_KEY(it), it->st.path, &pre, made) != 0) || pic_commit(s) != 0) {
+        if (step != SQLITE_DONE) {
+            sql_fail(s);
+        }
+        pic_rollback(s);
+        pic_file_state_free(&pre);
+        free(made);
+        return -1;
+    }
+    pic_file_state_free(&pre);
+    free(made);
+    it->st.started = 1;
+    pic_fault("after-nested-started");
+    return 0;
+}
+
+static void nested_partial(void *ctx, const char *text) {
+    nest_item *it = ctx;
+    pic_ev_nested_update(it->nc->s, it->call_id, it->p.tool, it->input, text, it->nc->parent_call);
+}
+
+/* An inner call has ended (its result malloc'd, NULL when lost): journaled now. */
+static void nested_done(void *ctx, char *result, int is_error) {
+    nest_item *it = ctx;
+    pic_store *s = it->nc->s;
+    pic_file_state post;
+    it->ended = 1;
+    if (!result) {
+        it->lost = 1;
+        return;
+    }
+    pic_fault("after-nested-exec");
+    memset(&post, 0, sizeof post);
+    if (it->st.path) {
+        pic_file_state_read(it->st.path, -1, &post); /* outside the result's transaction */
+    }
+    if (pic_begin(s) != 0 ||
+        run_stmt(s, "UPDATE pic_nested_effect SET state='done', result=?, is_error=? WHERE id=? AND state='started'", "tii",
+                 result, (sqlite3_int64)is_error, it->id) != 0 ||
+        sqlite3_changes(s->db) != 1 || (it->output.data && store_output(s, NESTED_KEY(it), &it->output) != 0) ||
+        (it->st.path && pic_filelog_after(s, NESTED_KEY(it), &post) != 0) || pic_commit(s) != 0) {
+        pic_rollback(s);
+        free(result);
+        it->lost = 1;
+        return;
+    }
+    it->result = result;
+    it->is_error = is_error;
+    pic_fault("after-nested-result");
+}
+
+/* Whether TEXT is a JSON object. */
+static int json_object_text(pic_store *s, const char *text) {
+    sqlite3_stmt *q = NULL;
+    int ok = 0;
+    if (text && sqlite3_prepare_v2(s->db, "SELECT json_valid(?1) AND json_type(?1) = 'object'", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, text, -1, SQLITE_STATIC);
+        ok = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0);
+    }
+    sqlite3_finalize(q);
+    return ok;
+}
+
+/* Why a call cannot be made at all (malloc'd), or NULL. */
+static char *nested_refusal(pic_store *s, const nest_ctx *nc, const pic_nested_call *c) {
+    char *why = NULL;
+    size_t n = (c->tool ? strlen(c->tool) : 0) + 64;
+    if (!c->tool || !pic_tool_named(c->tool) || !pic_toolset_on(c->tool)) {
+        if ((why = malloc(n))) {
+            (void)snprintf(why, n, "Tool %s not found", c->tool ? c->tool : "");
+        }
+    } else if (strcmp(c->tool, "codemode") == 0 || strcmp(c->tool, nc->parent_tool) == 0) {
+        if ((why = malloc(n))) {
+            (void)snprintf(why, n, "error: %s cannot be called from inside a tool call", c->tool);
+        }
+    } else if (!json_object_text(s, c->input)) {
+        why = strdup("Tool input is not a JSON object.");
+    }
+    return why;
+}
+
+static long long nested_now_ms(void) {
+    struct timespec t;
+    (void)clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static int nested_call(void *ctx, pic_nested_call *calls, size_t n) {
+    nest_ctx *nc = ctx;
+    pic_store *s = nc->s;
+    nest_item *items;
+    pic_par_call *par = NULL;
+    sqlite3_int64 first = 0;
+    size_t nrun = 0;
+    int rc = 0, together, cut = 0;
+    char *mode;
+    if (n == 0) {
+        return 0;
+    }
+    if (!(items = calloc(n, sizeof *items))) {
+        return -1;
+    }
+    /* Every call of the round is journaled before any is gated or run. */
+    if (query_int(s, "SELECT coalesce(max(position), 0) FROM pic_nested_effect WHERE parent_id = ?", nc->parent, &first) != 0 ||
+        pic_begin(s) != 0) {
+        free(items);
+        return -1;
+    }
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        nest_item *it = &items[i];
+        char *why = nested_refusal(s, nc, &calls[i]);
+        it->nc = nc;
+        it->position = (int)first + (int)i + 1;
+        (void)snprintf(it->call_id, sizeof it->call_id, "%s/%d", nc->parent_call, it->position);
+        it->input = strdup(calls[i].input && json_object_text(s, calls[i].input) ? calls[i].input : "{}");
+        it->p.tool = strdup(calls[i].tool ? calls[i].tool : "");
+        if (!it->input || !it->p.tool) {
+            free(why);
+            rc = -1;
+            break;
+        }
+        rc = run_stmt(s,
+                      "INSERT INTO pic_nested_effect(parent_id, position, call_id, tool, input, replay_safe, state, result, is_error)"
+                      " VALUES(?, ?, ?, ?, ?, ?, CASE WHEN ?7 IS NULL THEN 'intent' ELSE 'skipped' END, ?7, ?7 IS NOT NULL)",
+                      "iitttit", nc->parent, (sqlite3_int64)it->position, it->call_id, it->p.tool, it->input,
+                      (sqlite3_int64)pic_tool_replay_safe(it->p.tool), why);
+        it->id = sqlite3_last_insert_rowid(s->db);
+        it->runnable = !why;
+        if (why) {
+            it->result = why;
+            it->is_error = 1;
+        }
+    }
+    if (rc != 0 || pic_commit(s) != 0) {
+        pic_rollback(s);
+        rc = -1;
+        goto out;
+    }
+    pic_fault("after-nested-intent");
+    for (size_t i = 0; i < n; i++) {
+        pic_ev_nested_start(s, items[i].call_id, items[i].p.tool, items[i].input, nc->parent_call);
+        if (!items[i].runnable) {
+            pic_ev_nested_end(s, items[i].call_id, items[i].p.tool, items[i].result, 1, nc->parent_call);
+        }
+    }
+    /* PreToolUse, call by call in order, as the model's calls are gated. */
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        nest_item *it = &items[i];
+        gate_call g = {it->id, it->p.tool, it->call_id, NULL, nc->parent_call};
+        int gate;
+        if (!it->runnable) {
+            continue;
+        }
+        if (pic_interrupted) {
+            it->runnable = 0;
+            continue;
+        }
+        gate = tool_gate(s, nc->submission, &g, it->input);
+        if (gate < 0) {
+            rc = -1;
+        } else if (gate == 1) {
+            sqlite3_stmt *q = NULL;
+            it->runnable = 0;
+            it->is_error = 1;
+            if (sqlite3_prepare_v2(s->db, "SELECT result FROM pic_nested_effect WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(q, 1, it->id);
+                if (sqlite3_step(q) == SQLITE_ROW) {
+                    it->result = dup_col(q, 0);
+                }
+            }
+            sqlite3_finalize(q);
+        } else {
+            sqlite3_stmt *q = NULL;
+            char *fresh = NULL;
+            if (sqlite3_prepare_v2(s->db, "SELECT input FROM pic_nested_effect WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(q, 1, it->id);
+                if (sqlite3_step(q) == SQLITE_ROW) {
+                    fresh = dup_col(q, 0); /* as a hook may have rewritten it */
+                }
+            }
+            sqlite3_finalize(q);
+            if (!fresh || parse_pending_input(s, &it->p, fresh, &it->input) != 0) {
+                rc = -1;
+            }
+        }
+    }
+    if (rc != 0) {
+        goto out;
+    }
+    pic_fault("after-nested-gate");
+    mode = pic_setting("toolExecution");
+    together = pic_executor_get() == pic_executor_host() && !(mode && strcmp(mode, "sequential") == 0);
+    free(mode);
+    if (!(par = calloc(n, sizeof *par))) {
+        rc = -1;
+        goto out;
+    }
+    for (size_t i = 0; i < n; i++) {
+        nest_item *it = &items[i];
+        if (!it->runnable) {
+            continue;
+        }
+        together &= !pic_toolset_sequential(it->p.tool);
+        pending_args(&it->p);
+        it->st = (started_ctx){s, nc->parent, 0, NULL};
+        (void)snprintf(it->name, sizeof it->name, "pic:nested/%lld", (long long)it->id);
+        it->hooks = (pic_tool_hooks){nc->exec_seconds, nested_started, it, NULL, 0, it->name, &it->output, fetch_output,
+                                     &it->image, nested_partial, it, NULL, sqlite3_db_filename(s->db, "main"),
+                                     (long long)nc->parent, it->input, NULL, NULL, it->position};
+        if (it->p.path && (strcmp(it->p.tool, "read") == 0 || strcmp(it->p.tool, "edit") == 0 ||
+                           strcmp(it->p.tool, "write") == 0)) {
+            it->key = pic_tool_path_key(nc->workspace, it->p.path);
+            it->st.path = strcmp(it->p.tool, "read") != 0 ? it->key : NULL;
+        }
+        par[nrun++] = (pic_par_call){it->p.tool, &it->p.args, &it->hooks, it->key, strcmp(it->p.tool, "read") != 0,
+                                     nested_done, it, calls[i].deadline_ms};
+        cut |= calls[i].deadline_ms != 0;
+    }
+    /* With a deadline even one call runs in a child, which the deadline can stop (toolpar.h). */
+    if ((nrun > 1 || cut) && together) {
+        pic_par_run(nc->workspace, par, nrun);
+    } else {
+        for (size_t k = 0; k < nrun && !pic_interrupted; k++) {
+            int is_error = 0;
+            char *result;
+            if (par[k].deadline_ms) { /* run here (a tool that runs alone): a command's timeout is the deadline */
+                long long left = (par[k].deadline_ms - nested_now_ms() + 999) / 1000;
+                nest_item *it = par[k].ctx;
+                it->hooks.exec_seconds = left < 1 ? 1 : left < nc->exec_seconds ? (int)left : nc->exec_seconds;
+            }
+            result = pic_toolset_run(nc->workspace, par[k].tool, par[k].args, par[k].hooks, &is_error);
+            nested_done(par[k].ctx, result, is_error);
+        }
+    }
+    /* Each finished call: its ordinary PostToolUse hooks, then its end, in call order. */
+    for (size_t i = 0; i < n; i++) {
+        nest_item *it = &items[i];
+        if (it->lost) {
+            if (!s->err[0]) {
+                (void)snprintf(s->err, sizeof s->err, "lost the result of %s inside a tool call; recovery will settle it",
+                               it->p.tool);
+            }
+            rc = -1;
+        } else if (it->runnable && it->ended) {
+            char *before = strdup(it->result);
+            if (!before || pic_hooks_post_nested(s, nc->submission, it->id, it->p.tool, it->input, it->call_id,
+                                                 nc->parent_call, &it->result, it->is_error) != 0) {
+                rc = -1;
+            } else if (strcmp(before, it->result) != 0 &&
+                       (pic_begin(s) != 0 ||
+                        run_stmt(s, "UPDATE pic_nested_effect SET result = ? WHERE id = ?", "ti", it->result, it->id) != 0 ||
+                        pic_commit(s) != 0)) {
+                pic_rollback(s);
+                rc = -1;
+            }
+            free(before);
+            pic_ev_nested_end(s, it->call_id, it->p.tool, it->result, it->is_error, nc->parent_call);
+        }
+    }
+    /* What a Ctrl-C kept from running is skipped, so nothing is left under way. */
+    if (pic_begin(s) != 0 ||
+        run_stmt(s,
+                 "UPDATE pic_nested_effect SET state='skipped', result='error: cancelled before it ran', is_error=1"
+                 " WHERE parent_id = ? AND state = 'intent'",
+                 "i", nc->parent) != 0 ||
+        pic_commit(s) != 0) {
+        pic_rollback(s);
+        rc = -1;
+    }
+out:
+    for (size_t i = 0; i < n; i++) {
+        nest_item *it = &items[i];
+        if (rc == 0) {
+            calls[i].result = it->result ? it->result : strdup("error: cancelled before it ran");
+            calls[i].is_error = it->result ? it->is_error : 1;
+            calls[i].mime = it->image.mime;
+            calls[i].image = it->image.data;
+            calls[i].image_len = it->image.len;
+            if (!calls[i].result) {
+                rc = -1;
+            }
+        } else {
+            free(it->result);
+            free(it->image.data);
+        }
+        free(it->input);
+        free(it->key);
+        free(it->output.data);
+        pending_free(&it->p);
+    }
+    if (rc != 0) {
+        for (size_t i = 0; i < n; i++) {
+            if (calls[i].result) {
+                free(calls[i].result);
+                free(calls[i].image);
+                calls[i].result = NULL;
+                calls[i].image = NULL;
+            }
+        }
+    }
+    free(par);
+    free(items);
+    return rc;
+}
+
 /* The unfinished tool calls of a submission, in call order. */
 #define PENDING_SQL                                                                                                    \
     "SELECT f.id, f.tool, f.input, f.plan,"                                                                             \
@@ -1526,6 +1974,7 @@ typedef struct {
     char *input, *key;
     started_ctx started;
     partial_ctx partial;
+    nest_ctx nest;
     char name[48];
     pic_tool_output output;
     struct pic_tool_image image;
@@ -1717,15 +2166,17 @@ static int run_parallel(pic_store *s, const char *workspace, int exec_seconds, s
         it->started = (started_ctx){s, p->effect, 0, NULL};
         it->partial = (partial_ctx){s, p->call_id ? p->call_id : "", p->tool, it->input};
         (void)snprintf(it->name, sizeof it->name, "pic:output/%lld", (long long)p->effect);
+        it->nest = (nest_ctx){s, workspace, exec_seconds, submission, p->effect, p->call_id ? p->call_id : "", p->tool};
         it->hooks = (pic_tool_hooks){exec_seconds, commit_started, &it->started, p->plan, p->plan_len, it->name,
                                      &it->output, fetch_output, &it->image, emit_partial, &it->partial, NULL,
-                                     sqlite3_db_filename(s->db, "main"), (long long)p->effect, it->input};
+                                     sqlite3_db_filename(s->db, "main"), (long long)p->effect, it->input,
+                                     nested_call, &it->nest, 0};
         if (p->path && (strcmp(p->tool, "read") == 0 || strcmp(p->tool, "edit") == 0 || strcmp(p->tool, "write") == 0)) {
             it->key = pic_tool_path_key(workspace, p->path);
             it->started.path = strcmp(p->tool, "read") != 0 ? it->key : NULL;
         }
         calls[ncalls++] = (pic_par_call){p->tool, &p->args, &it->hooks, it->key,
-                                         strcmp(p->tool, "read") != 0, par_done, it};
+                                         strcmp(p->tool, "read") != 0, par_done, it, 0};
         it->ran = 1;
         pic_ev_tool_start(s, p->call_id ? p->call_id : "", p->tool, it->input, p->command ? p->command : p->path);
     }
@@ -3839,6 +4290,8 @@ int pic_dump(pic_store *s) {
          " || coalesce(' max=' || max_requests, ''), content || coalesce(' error=' || error, '') FROM pic_submission ORDER BY id"),
         "SELECT 'entry', seq, submission_id, kind || coalesce(' effect=' || effect_id, ''), body FROM pic_entry ORDER BY seq",
         "SELECT 'effect', id, entry_seq || '.' || ordinal, tool || ' ' || state || ' safe=' || replay_safe, coalesce(result,'') FROM pic_effect ORDER BY id",
+        ("SELECT 'nested', id, parent_id || '.' || position, tool || ' ' || state || ' safe=' || replay_safe,"
+         " coalesce(result,'') FROM pic_nested_effect ORDER BY id"),
         ("SELECT 'generation', id, submission_id || '.' || turn || '.' || attempt,"
          " state || coalesce(' stop=' || stop_reason, '') || CASE WHEN purpose != 'reply' THEN ' ' || purpose ELSE '' END"
          " || coalesce(' reason=' || reason, '') || coalesce(' idle=' || idle_seconds, '') || coalesce(' tokens=' || context_tokens, ''),"
