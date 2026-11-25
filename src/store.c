@@ -387,6 +387,27 @@ static const char index_sql[] =
     "CREATE INDEX IF NOT EXISTS pic_entry_submission ON pic_entry(submission_id, seq);"
     "CREATE INDEX IF NOT EXISTS pic_submission_session ON pic_submission(session_id, id);";
 
+/* A tool's own tool calls (a tool calling a tool, pic_tool_hooks.call; codemode's script): one row
+ * per inner call, keyed by the calling effect (parent_id) and the order it made them (position,
+ * from 1), with pic_effect's columns and states. Journaled as an intent, then started and done
+ * like any call, but its result goes back to the calling tool, never into the transcript. A
+ * calling effect left started has its unfinished inner calls settled with it (loop.c): started
+ * ones unknown, intents skipped, never run again. Additive, so no schema version. */
+static const char nested_sql[] =
+    "CREATE TABLE IF NOT EXISTS pic_nested_effect("
+    "  id INTEGER PRIMARY KEY,"
+    "  parent_id INTEGER NOT NULL,"
+    "  position INTEGER NOT NULL,"
+    "  call_id TEXT NOT NULL,"
+    "  tool TEXT NOT NULL,"
+    "  input TEXT NOT NULL,"
+    "  replay_safe INTEGER NOT NULL CHECK(replay_safe IN (0,1)),"
+    "  state TEXT NOT NULL CHECK(state IN ('intent','started','done','unknown','skipped')),"
+    "  result TEXT,"
+    "  is_error INTEGER NOT NULL DEFAULT 0 CHECK(is_error IN (0,1)),"
+    "  plan BLOB,"
+    "  UNIQUE(parent_id, position));";
+
 static void sha3_fn(sqlite3_context *ctx, int argc, sqlite3_value **argv);
 
 static int st_fail(pic_store *s, const char *fmt, ...) {
@@ -1690,7 +1711,7 @@ int pic_open(pic_store *s, const char *db_path) {
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, trash_sql) != 0 || pic_exec(s, wake_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 || pic_exec(s, index_sql) != 0 ||
+    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, trash_sql) != 0 || pic_exec(s, wake_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 || pic_exec(s, index_sql) != 0 || pic_exec(s, nested_sql) != 0 ||
         pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('schema_version','" PIC_SCHEMA_VERSION "')") != 0 ||
         /* the journal's identity, for a peer's sender and keys (docs/design/grapevine.md): random,
          * so a copied file is told apart only by where it is, and never changed */
@@ -1958,6 +1979,15 @@ static const struct {
      "SELECT count(*) FROM (SELECT entry_seq FROM pic_effect GROUP BY entry_seq HAVING min(ordinal) != 0 OR max(ordinal) != count(*) - 1)"},
     /* Under an unfinished request a started call, reply or hook run is one a
      * live process is at, or one its conversation's next owner will settle. */
+    {"nested call without its calling effect",
+     "SELECT count(*) FROM pic_nested_effect n WHERE NOT EXISTS (SELECT 1 FROM pic_effect f WHERE f.id = n.parent_id)"},
+    {"nested call positions not 1..n per calling effect",
+     "SELECT count(*) FROM (SELECT parent_id FROM pic_nested_effect GROUP BY parent_id HAVING min(position) != 1"
+     " OR max(position) != count(*))"},
+    /* Only a calling effect still under way may have inner calls under way. */
+    {"nested call unfinished under a settled calling effect",
+     "SELECT count(*) FROM pic_nested_effect n JOIN pic_effect f ON f.id = n.parent_id"
+     " WHERE n.state IN ('intent','started') AND f.state != 'started'"},
     {"effect left started in a finished request",
      "SELECT count(*) FROM pic_effect f JOIN pic_entry e ON e.seq=f.entry_seq JOIN pic_submission u ON u.id=e.submission_id"
      " WHERE f.state='started' AND u.status != 'admitted'"},

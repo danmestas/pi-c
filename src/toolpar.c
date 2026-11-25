@@ -7,6 +7,9 @@
  *   P    partial output text
  *   B/E  a process started / ended, for `pic ps`
  *   R    the result: is_error, result, full output, image
+ *   C    calls the tool makes of other tools (pic_tool_hooks.call): their count, then each
+ *        one's name and JSON input; pic answers K, a 64-bit length and the outcome (0 or 1
+ *        when lost) and, for each call, is_error, its result and its image type and bytes
  * pic sends a child only those answers and 'c' (abort); a child reads EOF
  * as pic gone, and aborts too. */
 #include "toolpar.h"
@@ -232,6 +235,72 @@ static char *child_fetch(void *ctx, const char *name, size_t *len) {
     return out;
 }
 
+/* The answer to a C frame into CALLS: 0, or -1 (lost, or pic gone). */
+static int read_calls(const char *p, size_t len, pic_nested_call *calls, size_t n) {
+    tp_rd r = {p, len, 0, 0};
+    int rc;
+    if (len < 1) {
+        return -1;
+    }
+    rc = p[0] == 0 ? 0 : -1;
+    r.at = 1;
+    for (size_t i = 0; rc == 0 && i < n; i++) {
+        size_t got = 0;
+        calls[i].is_error = r.at < r.n && r.p[r.at] != 0;
+        r.at++;
+        calls[i].result = get_bytes(&r, NULL);
+        {
+            char *mime = get_bytes(&r, NULL);
+            static const char *const mimes[] = {"image/png", "image/jpeg", "image/gif", "image/webp"};
+            calls[i].mime = NULL;
+            for (size_t k = 0; mime && k < sizeof mimes / sizeof mimes[0]; k++) {
+                if (strcmp(mime, mimes[k]) == 0) {
+                    calls[i].mime = mimes[k];
+                }
+            }
+            free(mime);
+        }
+        calls[i].image = (unsigned char *)get_bytes(&r, &got);
+        calls[i].image_len = got;
+        if (r.bad || !calls[i].result) {
+            rc = -1;
+        }
+    }
+    if (rc != 0) {
+        for (size_t i = 0; i < n; i++) {
+            free(calls[i].result);
+            free(calls[i].image);
+            calls[i].result = NULL;
+            calls[i].image = NULL;
+        }
+    }
+    return rc;
+}
+
+static int child_call(void *ctx, pic_nested_call *calls, size_t n) {
+    tp_buf b = {NULL, 0, 0, 0};
+    uint64_t len = 0;
+    char *payload;
+    int rc;
+    (void)ctx;
+    put_u64(&b, (uint64_t)n);
+    for (size_t i = 0; i < n; i++) {
+        put_bytes(&b, calls[i].tool, calls[i].tool ? strlen(calls[i].tool) : 0);
+        put_bytes(&b, calls[i].input, calls[i].input ? strlen(calls[i].input) : 0);
+    }
+    rc = b.bad || send_frame(child_fd, 'C', b.p, b.n) != 0 || child_answer() != 'K' ||
+                 read_all(child_fd, &len, sizeof len) != 0 || len > FRAME_MAX
+             ? -1
+             : 0;
+    free(b.p);
+    if (rc != 0 || !(payload = malloc((size_t)len + 1))) {
+        return -1;
+    }
+    rc = read_all(child_fd, payload, (size_t)len) == 0 ? read_calls(payload, (size_t)len, calls, n) : -1;
+    free(payload);
+    return rc;
+}
+
 static void child_partial(void *ctx, const char *text) {
     (void)ctx;
     (void)send_frame(child_fd, 'P', text, strlen(text));
@@ -266,7 +335,8 @@ static void child_main(const char *workspace, const pic_par_call *c, int fd, pid
     const pic_tool_hooks *h = c->hooks;
     pic_tool_hooks mine = {h->exec_seconds, child_started, NULL, h->plan, h->plan_len, h->output_name,
                            h->output ? &output : NULL, h->fetch ? child_fetch : NULL, h->image ? &image : NULL,
-                           h->partial ? child_partial : NULL, NULL, h->proc_kind, h->journal, h->effect, h->input};
+                           h->partial ? child_partial : NULL, NULL, h->proc_kind, h->journal, h->effect, h->input,
+                           h->call ? child_call : NULL, NULL, h->nested};
     tp_buf b = {NULL, 0, 0, 0};
     int is_error = 0;
     char *result, flag;
@@ -434,6 +504,41 @@ static int serve(par_slot *sl, pic_par_call *c) {
         uint64_t n = data ? (uint64_t)got : NONE;
         (void)(tp_write_all(sl->fd, "D", 1) || tp_write_all(sl->fd, &n, sizeof n) || (data && tp_write_all(sl->fd, data, got)));
         free(data);
+        break;
+    }
+    case 'C': { /* calls the tool makes, run in pic; the answer may take as long as they do */
+        uint64_t count = get_u64(&r);
+        pic_nested_call *calls = NULL;
+        tp_buf out = {NULL, 0, 0, 0};
+        char ok = 1;
+        uint64_t n64;
+        if (!r.bad && count <= 4096 && (calls = calloc(count ? (size_t)count : 1, sizeof *calls))) {
+            ok = 0;
+            for (uint64_t i = 0; i < count; i++) {
+                calls[i].tool = get_bytes(&r, NULL);
+                calls[i].input = get_bytes(&r, NULL);
+            }
+            ok = r.bad || !h->call || h->call(h->call_ctx, calls, (size_t)count) != 0 ? 1 : 0;
+        }
+        tp_put(&out, &ok, 1);
+        for (uint64_t i = 0; calls && !ok && i < count; i++) {
+            char e = (char)(calls[i].is_error != 0);
+            tp_put(&out, &e, 1);
+            put_bytes(&out, calls[i].result, strlen(calls[i].result));
+            put_bytes(&out, calls[i].mime, calls[i].mime ? strlen(calls[i].mime) : 0);
+            put_bytes(&out, calls[i].image, calls[i].image_len);
+        }
+        for (uint64_t i = 0; calls && i < count; i++) {
+            free((char *)(uintptr_t)calls[i].tool);
+            free((char *)(uintptr_t)calls[i].input);
+            free(calls[i].result);
+            free(calls[i].image);
+        }
+        free(calls);
+        n64 = out.bad ? 1 : (uint64_t)out.n;
+        (void)(tp_write_all(sl->fd, "K", 1) || tp_write_all(sl->fd, &n64, sizeof n64) ||
+               tp_write_all(sl->fd, out.bad ? "\1" : out.p, (size_t)n64));
+        free(out.p);
         break;
     }
     case 'P':

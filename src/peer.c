@@ -335,7 +335,11 @@ char *pic_peer_send(const char *workspace, const pic_tool_args *args, const pic_
         res = peer_fmt(is_error, 1, "out of memory");
         goto out;
     }
-    (void)snprintf(key, sizeof key, "fx:%s:%lld", jid, hooks->effect);
+    if (hooks->nested) { /* a script's call: its caller's effect, and where among its calls */
+        (void)snprintf(key, sizeof key, "fx:%s:%lld/%d", jid, hooks->effect, hooks->nested);
+    } else {
+        (void)snprintf(key, sizeof key, "fx:%s:%lld", jid, hooks->effect);
+    }
     (void)snprintf(sender, sizeof sender, "session:%s/%s", jid, sid);
     memset(&m, 0, sizeof m);
     m.session = conv;

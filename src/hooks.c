@@ -594,7 +594,7 @@ int pic_hook_fire_run(pic_store *s, pic_hook_fire *f, const char *const *names, 
         int64_t id;
         pic_hook_run *r;
         pic_spawn_result p;
-        if (!is(k->event, f->event) || !matches_any(k, names)) {
+        if (!is(k->event, f->event) || !matches_any(k, names) || (f->ordinary && k->required)) {
             continue;
         }
         for (size_t j = 0; j < f->n; j++) { /* the same command twice runs once, as in Claude Code */
@@ -674,7 +674,7 @@ int pic_hook_fire_run(pic_store *s, pic_hook_fire *f, const char *const *names, 
     free(input);
     /* A required hook that matched and has no clean run: cut off above, or
      * failed. */
-    for (size_t i = 0; h && i < h->n && !f->unfinished; i++) {
+    for (size_t i = 0; h && i < h->n && !f->unfinished && !f->ordinary; i++) {
         const hook *k = &h->list[i];
         int ok = 0;
         if (!k->required || !is(k->event, f->event) || !matches_any(k, names)) {
@@ -1147,6 +1147,32 @@ int pic_hooks_post_tools(pic_store *s, int64_t submission) {
     }
     free(calls);
     return rc;
+}
+
+int pic_hooks_post_nested(pic_store *s, int64_t submission, int64_t ref, const char *tool, const char *input,
+                          const char *call_id, const char *parent_call, char **result, int is_error) {
+    pic_hook_fire f;
+    const char *names[4];
+    char session[64], *extra, *with, *text = NULL;
+    int rc, failed = 0;
+    if (!s->hooks || !pic_hooks_has(s->hooks, "PostToolUse")) {
+        return 0;
+    }
+    pic_hooks_tool_names(tool, names);
+    extra = pic_hooks_tool_extra(s, tool, input, call_id, *result, is_error);
+    with = extra ? hk_sql_text(s, "SELECT json_set(?1, '$.parent_tool_use_id', ?2)", extra, parent_call, NULL, 0) : NULL;
+    free(extra);
+    session_of(s, submission, session);
+    fire_init(&f, "PostToolUse", session, submission, -ref);
+    f.ordinary = 1;
+    rc = with ? pic_hook_fire_run(s, &f, names, with) : -1;
+    free(with);
+    if (rc == 0 && (text = updated_text(s, &f, &failed)) != NULL) {
+        free(*result);
+        *result = text;
+    }
+    pic_hook_fire_free(&f);
+    return rc == 0 && !failed ? 0 : -1;
 }
 
 int pic_hooks_post_bash(pic_store *s, const char *command, char **output, int is_error, int *replaced) {

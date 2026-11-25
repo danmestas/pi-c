@@ -72,6 +72,17 @@ The run function follows `pic_tool_run`'s contract: `hooks->started()` exactly o
 external effect, then the result. The call's JSON input is `hooks->input`; `pic_tool_args` holds
 only the fields pic's own tools read. A call to a tool not in play answers "Tool X not found".
 
+A tool may call tools: after it has started, `hooks->call` runs one round of inner calls
+(`pic_nested_call`, a name and JSON input each) and returns when every one has its result. The loop
+(`nested_call` in loop.c) refuses a tool not in play, codemode itself and the caller's own tool, and
+input that is not an object; journals the round in `pic_nested_effect` (durability.md); gates each
+call with PreToolUse, `parent_tool_use_id` in the hook's input; runs them on the normal path, at
+once through `pic_par_run` when the reply's calls could be; and fires each one's ordinary
+PostToolUse hooks. A required PostToolUse hook runs only on the calling call's own result. Inner
+calls get Pi's `tool_execution_*` events with `parentToolCallId` and the id `CALLER/N`. A caller
+running in a forked child asks pic for the round over toolpar's `C` frame. An inner write or edit
+keeps no file history for rewind, and an inner bash's whole output is not kept.
+
 Replay safety is recorded with each call when the reply is (`pic_effect.replay_safe`, from the
 registration), and recovery reads only that: a replay-safe call that started runs again, an unsafe
 one becomes "outcome unknown" and never runs again ([durability](durability.md)), even when the

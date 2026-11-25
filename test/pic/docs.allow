@@ -8,6 +8,7 @@ PIC_TEST_PAIR_TTL test seam: a pairing offer's lifetime in seconds instead of 60
 PIC_NO_KEY_CHECKS test seam: the terminal interface starts no free check of a key on its own (pty_drive sets it; empty turns the checks on)
 PIC_PROBE_DEADLINE test seam: seconds a free check of a key may take, to test one that gets no answer
 PIC_NO_WATCH test seam: stands in for a platform with no file watch, so the inbox's stat fallback runs
+PIC_TEST_NESTED test seam: registers "nest", a tool that calls the tools its input names round by round through pic_tool_hooks.call, for the nested-call crash tests (dev builds only)
 PIC_TEST_TOOL test seam: NAME:safe|unsafe:LEDGER, a registered tool that appends its input to LEDGER, for the tool registry's tests (dev builds only)
 PIC_RUN_AT test seam: runs a command at a fault point, a change made at an exact moment (dev builds only)
 PIC_TEST_PASSPHRASE test seam: the credential store's passphrase without a terminal; a new store then takes a passphrase (dev builds only)

@@ -4397,9 +4397,101 @@ static char *main_test_run(void *state, const char *workspace, const char *tool,
     return out;
 }
 
+/* PIC_TEST_NESTED (dev builds only): a tool "nest", replay-unsafe and on by default, that calls
+ * tools: its input {"rounds": [[{"tool", "input"}, ...], ...]} is run round by round through
+ * hooks->call, and it answers one line per inner call, "ROUND.I TOOL ok|error: RESULT"
+ * (test/pic/nested.sh). */
+static pic_tool_def main_nest_tool;
+
+static char *main_nest_run(void *state, const char *workspace, const char *tool, const pic_tool_args *args,
+                           const pic_tool_hooks *h, int *is_error) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    size_t len = 0, cap = 0;
+    int rounds = 0, lost = 0;
+    (void)state;
+    (void)workspace;
+    (void)tool;
+    (void)args;
+    *is_error = 0;
+    if (h->started == NULL || h->started(h->ctx, NULL, 0) != 0) {
+        return NULL;
+    }
+    if (!h->call) {
+        *is_error = 1;
+        return strdup("nest cannot call tools here");
+    }
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK ||
+        sqlite3_prepare_v2(db, "SELECT coalesce(json_array_length(?1, '$.rounds'), 0)", -1, &q, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return NULL;
+    }
+    sqlite3_bind_text(q, 1, h->input ? h->input : "{}", -1, SQLITE_STATIC);
+    rounds = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int(q, 0) : 0;
+    sqlite3_finalize(q);
+    for (int r = 0; r < rounds && !lost; r++) {
+        pic_nested_call calls[16];
+        size_t n = 0;
+        memset(calls, 0, sizeof calls);
+        if (sqlite3_prepare_v2(db,
+                               "SELECT json_extract(value, '$.tool'), json(json_extract(value, '$.input'))"
+                               " FROM json_each(?1, '$.rounds[' || ?2 || ']') ORDER BY key",
+                               -1, &q, NULL) != SQLITE_OK) {
+            break;
+        }
+        sqlite3_bind_text(q, 1, h->input, -1, SQLITE_STATIC);
+        sqlite3_bind_int(q, 2, r);
+        while (n < 16 && sqlite3_step(q) == SQLITE_ROW) {
+            const char *t = (const char *)sqlite3_column_text(q, 0), *in = (const char *)sqlite3_column_text(q, 1);
+            calls[n].tool = strdup(t ? t : "");
+            calls[n].input = strdup(in ? in : "{}");
+            n++;
+        }
+        sqlite3_finalize(q);
+        if (h->call(h->call_ctx, calls, n) != 0) {
+            lost = 1;
+        }
+        for (size_t i = 0; i < n; i++) {
+            if (!lost) {
+                size_t need = strlen(calls[i].tool) + strlen(calls[i].result) + 48;
+                if (len + need >= cap) {
+                    char *grown = realloc(out, cap = (len + need) * 2);
+                    if (!grown) {
+                        lost = 1;
+                    } else {
+                        out = grown;
+                    }
+                }
+                if (!lost) {
+                    len += (size_t)snprintf(out + len, cap - len, "%d.%zu %s %s: %s\n", r + 1, i + 1, calls[i].tool,
+                                            calls[i].is_error ? "error" : "ok", calls[i].result);
+                }
+            }
+            free((char *)(uintptr_t)calls[i].tool);
+            free((char *)(uintptr_t)calls[i].input);
+            free(calls[i].result);
+            free(calls[i].image);
+        }
+    }
+    sqlite3_close(db);
+    if (lost) {
+        free(out);
+        return NULL;
+    }
+    return out ? out : strdup("no calls");
+}
+
 static void main_test_tool_register(void) {
     const char *spec = getenv("PIC_TEST_TOOL"), *c1, *c2;
     size_t len;
+    if (getenv("PIC_TEST_NESTED")) {
+        main_nest_tool = (pic_tool_def){"nest",
+                                        "{\"name\":\"nest\",\"description\":\"Calls tools.\",\"input_schema\":"
+                                        "{\"type\":\"object\",\"properties\":{}}}",
+                                        0, 0, PIC_TIER_EXTERNAL, 0, main_test_on, main_nest_run, NULL};
+        (void)pic_tool_register(&main_nest_tool);
+    }
     if (!spec || !(c1 = strchr(spec, ':')) || !(c2 = strchr(c1 + 1, ':')) || (len = (size_t)(c1 - spec)) == 0 ||
         len >= sizeof main_test_name || strspn(spec, "abcdefghijklmnopqrstuvwxyz_") < len) {
         return;

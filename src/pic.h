@@ -261,6 +261,17 @@ typedef struct pic_tool_output {
     char *data;
     size_t len;
 } pic_tool_output;
+/* One call a tool makes of another tool (pic_tool_hooks.call): the name and JSON input it asks
+ * for, and what comes back, as the caller's own result would: text (malloc'd), whether it is an
+ * error, and an image read returned (data malloc'd, NULL when none). */
+typedef struct pic_nested_call {
+    const char *tool, *input;
+    char *result;
+    int is_error;
+    const char *mime;
+    unsigned char *image;
+    size_t image_len;
+} pic_nested_call;
 typedef struct {
     int exec_seconds; /* bash's default timeout */
     /* plan: bytes the tool will write, journaled with "started" so a replay
@@ -296,6 +307,16 @@ typedef struct {
     const char *journal;
     long long effect;
     const char *input;
+    /* A tool that calls tools (codemode): runs the N calls of one round as calls nested in this
+     * one, after this call has started, each validated, journaled and hooked as the loop does a
+     * call of the model's, at once where they may run together; returns once every one has its
+     * result, which goes back to the caller and never to the transcript. 0, or -1 when an inner
+     * call's outcome was lost (the caller then returns NULL). NULL: this call cannot call tools. */
+    int (*call)(void *ctx, pic_nested_call *calls, size_t n);
+    void *call_ctx;
+    /* For an inner call: its position among its caller's calls (from 1), so a tool keyed by its
+     * effect (send_message) tells them apart; effect is then the caller's. 0: a call of the model's. */
+    int nested;
 } pic_tool_hooks;
 /* Where the host executor reports the processes it starts, for `pic ps`
  * (procs.c has the implementation; a build or test without it reports
