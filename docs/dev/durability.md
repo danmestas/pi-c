@@ -114,7 +114,9 @@ theirs and nothing they started is under way, close the journal (pic remote open
 migration waits). The migrating pic waits up to 15 seconds while a yielding holder is there, two
 otherwise, and then fails naming each holder with the command that ends it. A pic from before
 holders said who they are is described instead, with the `lsof` of the lock that lists it.
-`pic doctor` (src/doctor.c) acts on the same records: it lets the yielding holders go, then sends
+`pic remote` updates a journal an older pic last used itself, with `pic_open`, only when
+`pic_journal_unheld` says no process has it open; it never signals a holder, and looks again each
+second. `pic doctor` (src/doctor.c) acts on the same records: it lets the yielding holders go, then sends
 SIGTERM and after five seconds SIGKILL to the rest, each checked against the platform's
 `file_users` (lsof) so a reused pid is never signalled, plus the pics `file_users` finds that keep
 the lock without a holder file; never itself or its parent, never a process that is not a pic.

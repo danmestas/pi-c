@@ -24,6 +24,7 @@ S=$here/streams
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-soak.XXXXXX")
 # pic keeps user state under HOME: never the real one.
 export HOME="$T/home"
+export PIC_ORIGIN=person PIC_TEST_RC_TEMP="$T/tmp" # a person's conversations, in workspaces pic remote lists
 mkdir -p "$HOME/.pic"
 unset PIC_KEY_FD
 export ANTHROPIC_API_KEY=pic-soak-test-key PIC_PI_EXPORT=0 PIC_TEST_PASSPHRASE=soak-test-pass

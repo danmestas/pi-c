@@ -135,6 +135,15 @@ links mcp.c.
   none has no usage. It is written after the import's own chars/4 estimate, so that figure stays a
   pure estimate. No schema change: `imported` is a key of the usage JSON.
 - Trial labels: `pic_submission.trial`.
+- What started a conversation (schema 22): `pic_session.origin`, one of `person`, `phone`, `agent`,
+  `wake` and `headless`, and for an agent's `pic_session.parent`, `JOURNAL/ID` with the journal's
+  resolved path. A process takes its origin from `PIC_ORIGIN` and `PIC_PARENT` at start, else
+  `person` with a terminal on stdin and stderr, else `headless` (`pic_store_origin`), and unsets
+  both; new conversations record it (`pic_session_stamp`). A loop's own new conversation records
+  `wake` unless a person or a phone made the loop. When a request starts, its process sets both
+  to `agent` and the conversation (`pic_session_env`), so what its tool calls and hooks start
+  records it as parent; the terminal hands its own to its request children, and `pic remote` sets
+  `phone`. NULL: made before 22; `pic remote` lists those.
 - The Pi lines hooks read: `picu_pi_session_line` in `~/.pic/pic.sqlite`.
 - Process records (`pic ps`): `picu_proc` in `~/.pic/pic.sqlite`.
 - Saved model endpoints (endpoints.c): `picu_endpoint(name, url, models, added_ms, fetched_ms,

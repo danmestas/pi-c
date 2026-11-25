@@ -328,6 +328,7 @@ static int ensure_sid(pic_store *s) {
         rc = sqlite3_step(q) == SQLITE_DONE;
     }
     sqlite3_finalize(q);
+    rc = rc && pic_session_stamp(s, R.sid, NULL) == 0;
     if (!rc || pic_commit(s) != 0) {
         (void)snprintf(s->err, sizeof s->err, "cannot record conversation %s: %s", R.sid, sqlite3_errmsg(s->db));
         pic_rollback(s);

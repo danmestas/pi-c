@@ -232,6 +232,11 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
         }
         sqlite3_finalize(q);
         q = NULL;
+        const char *by = pic_store_origin_get(); /* a person's own loop is theirs; else no person drives it */
+        if (sid[0] && pic_session_stamp(s, sid, strcmp(by, "person") == 0 || strcmp(by, "phone") == 0 ? NULL : "wake") != 0) {
+            pic_rollback(s);
+            return -1;
+        }
     } else if (pic_session_resolve(s, w->session, sid, sizeof sid) != 0) {
         pic_rollback(s);
         return 1;

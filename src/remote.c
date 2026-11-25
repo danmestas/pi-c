@@ -1335,10 +1335,12 @@ typedef struct {
 
 typedef struct {
     char *path, *workspace;
+    char *real; /* path, resolved: what a helper's parent (pic_session.parent) names it by */
     pic_store s;
     int open;
     int yielded; /* closed for a newer pic to migrate it: opened again after */
-    int fix;     /* not open because an older pic last used it: pic doctor can update it (repair) */
+    int older;   /* not open because an older pic last used it: updated here once no pic has it (rmt_update) */
+    long long update_failed_ms; /* when updating it last failed with no pic in it (monotonic) */
     char why[256];
     long long version;
     /* requests seen ending (section 5's When): every one above cut or in open ends here once */
@@ -1460,11 +1462,6 @@ typedef struct {
     rmt_stream *offer_str;
     int offer_dev, offer_posted, offer_reading;
     long long offer_close_ms;
-    /* a phone's repair: pic doctor for one workspace, in a child, one at a time */
-    pid_t repair_pid;
-    int repair_fd, repair_dev, repair_jx;
-    char repair_key[48];
-    rmt_buf repair_out;
 } rmt_state;
 
 static int rmt_send(rmt_state *st, rmt_dev *d, const char *json) {
@@ -1516,18 +1513,109 @@ static long rmt_journal_schema(const char *path) {
     return v;
 }
 
-/* Why J is not open, for a phone, by its schema SV (rmt_journal_schema): one a phone can fix
- * (repair) when an older pic last used it. */
+#define RMT_HELD_OLDER "open in an older pic; it updates when that pic closes"
+
+/* Why J is not open, for a phone, by its schema SV (rmt_journal_schema). One an older pic last used
+ * is updated here (rmt_update); until then an older pic has it open. */
 static void rmt_why(rmt_journal *j, long sv) {
-    j->fix = 0;
+    j->older = 0;
     if (sv >= 0 && sv < atol(PIC_SCHEMA_VERSION)) { /* a phone has no use for the store's words */
-        (void)snprintf(j->why, sizeof j->why, "it was last used with an older pic");
-        j->fix = 1;
+        (void)snprintf(j->why, sizeof j->why, RMT_HELD_OLDER);
+        j->older = 1;
     } else if (sv > atol(PIC_SCHEMA_VERSION)) {
         (void)snprintf(j->why, sizeof j->why, "a newer pic wrote it; update pic on this computer");
     } else {
         (void)snprintf(j->why, sizeof j->why, "%s", j->s.err[0] ? j->s.err : "cannot open the journal");
     }
+}
+
+/* J opened narrowly to be served: 0, or -1 with it closed. AGAIN: one let go of for a newer pic,
+ * not opened while a migration still waits. */
+static int rmt_serve_open(rmt_state *st, rmt_journal *j, int again) {
+    if (pic_open_narrow(&j->s, j->path) == 0 && !(again && pic_migration_wanted(&j->s)) && pic_sqlar_register(j->s.db) == 0 &&
+        pic_transform_register(j->s.db) == 0) { /* the functions get_messages' queries call */
+        j->open = 1;
+        j->yielded = 0;
+        j->older = 0;
+        j->why[0] = '\0';
+        j->s.policy = st->o->policy; /* get_session_stats' context estimate */
+        j->version = rmt_data_version(j->s.db);
+        j->push_open.n = 0;
+        rmt_push_watch(j);
+        return 0;
+    }
+    pic_close(&j->s);
+    return -1;
+}
+
+/* A journal an older pic last used, brought up to date as pic's own open does it, when no process
+ * has it open; one an older pic has open is left alone (never stopped) and looked at again on each
+ * tick, its reason saying so. 1 when J is served now. */
+static int rmt_update(rmt_state *st, rmt_journal *j) {
+    pic_store m;
+    long long now = rmt_mono_ms();
+    if (j->open || !j->older) {
+        return j->open;
+    }
+    if (!pic_journal_unheld(j->path)) {
+        (void)snprintf(j->why, sizeof j->why, RMT_HELD_OLDER);
+        return 0;
+    }
+    if (j->update_failed_ms && now - j->update_failed_ms < 60000) {
+        return 0;
+    }
+    if (pic_open(&m, j->path) != 0) {
+        if (pic_journal_unheld(j->path)) { /* the update itself failed: tried again in a minute */
+            (void)snprintf(j->why, sizeof j->why, "pic could not update it: %s", m.err);
+            j->update_failed_ms = now;
+            printf("pic remote: could not update %s: %s\n", j->path, m.err);
+            (void)fflush(stdout);
+        } else { /* an older pic opened it meanwhile */
+            (void)snprintf(j->why, sizeof j->why, RMT_HELD_OLDER);
+        }
+        pic_close(&m);
+        return 0;
+    }
+    pic_close(&m);
+    j->update_failed_ms = 0;
+    printf("pic remote: updated %s\n", j->path);
+    (void)fflush(stdout);
+    if (rmt_serve_open(st, j, 0) != 0) {
+        rmt_why(j, rmt_journal_schema(j->path));
+        return 0;
+    }
+    return 1;
+}
+
+/* Whether workspace WS is under a temporary directory ($TMPDIR, /tmp, /var/folders): an agent's or
+ * a test's scratch, never shown to a phone. */
+static int rmt_temporary(const char *ws) {
+    const char *roots[] = {getenv("TMPDIR"), "/tmp", "/private/tmp", "/var/folders", "/private/var/folders"};
+    char real[PATH_MAX], rroot[PATH_MAX];
+    const char *forms[2] = {ws, realpath(ws, real) ? real : ws};
+    int nroots = (int)(sizeof roots / sizeof roots[0]);
+#ifdef PIC_FAULTS
+    if (getenv("PIC_TEST_RC_TEMP")) { /* the tests' seam: the temporary directories, instead */
+        roots[0] = getenv("PIC_TEST_RC_TEMP");
+        nroots = 1;
+    }
+#endif
+    for (int i = 0; i < nroots; i++) {
+        const char *r = roots[i];
+        for (int form = 0; r && *r && form < 2; form++) {
+            const char *rt = form ? (realpath(r, rroot) ? rroot : r) : r;
+            size_t n = strlen(rt);
+            while (n > 1 && rt[n - 1] == '/') {
+                n--;
+            }
+            for (int k = 0; k < 2; k++) {
+                if (strncmp(forms[k], rt, n) == 0 && (forms[k][n] == '/' || forms[k][n] == '\0')) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
 }
 
 /* Whether a workspace's directory or its journal is gone (a test's, a deleted checkout). */
@@ -1579,6 +1667,9 @@ static void rmt_journals_scan(rmt_state *st) {
             }
             continue;
         }
+        if (rmt_temporary(ws)) { /* kept in the registry; never shown */
+            continue;
+        }
         for (int i = 0; i < st->njs; i++) {
             known = known || strcmp(st->js[i]->path, jp) == 0 || strcmp(st->js[i]->workspace, ws) == 0;
         }
@@ -1591,28 +1682,25 @@ static void rmt_journals_scan(rmt_state *st) {
         }
         j->path = strdup(jp);
         j->workspace = strdup(ws);
-        if (!j->path || !j->workspace) {
+        j->real = realpath(jp, own) ? strdup(own) : strdup(jp);
+        if (!j->path || !j->workspace || !j->real) {
             free(j->path);
             free(j->workspace);
+            free(j->real);
             free(j);
             continue;
         }
         st->js[st->njs] = j;
-        if (pic_open_narrow(&j->s, jp) == 0 && pic_sqlar_register(j->s.db) == 0 &&
-            pic_transform_register(j->s.db) == 0) { /* the functions get_messages' queries call */
-            j->open = 1;
-            j->s.policy = st->o->policy; /* get_session_stats' context estimate */
-            j->version = rmt_data_version(j->s.db);
-            rmt_push_watch(j);
+        if (rmt_serve_open(st, j, 0) == 0) {
         } else if ((sv = rmt_journal_schema(jp)) < 0) { /* not a journal: nothing to show */
-            pic_close(&j->s);
             free(j->path);
             free(j->workspace);
+            free(j->real);
             free(j);
             continue;
         } else {
             rmt_why(j, sv);
-            pic_close(&j->s);
+            (void)rmt_update(st, j); /* an older pic's, at start and on an install's restart */
         }
         st->njs++;
     }
@@ -1710,6 +1798,53 @@ typedef struct {
     int running, attention, loops;
 } rmt_item;
 
+typedef struct {
+    char *parent; /* JOURNAL/ID */
+    int n;
+} rmt_helpers;
+
+/* The helpers running in every journal served (conversations an agent started, with a request
+ * under way), counted by the conversation that started them; how many parents in *OUT. */
+static size_t rmt_helpers_count(rmt_state *st, rmt_helpers **out) {
+    size_t n = 0, cap = 0;
+    *out = NULL;
+    for (int i = 0; i < st->njs; i++) {
+        sqlite3_stmt *q = NULL;
+        if (!st->js[i]->open ||
+            sqlite3_prepare_v2(st->js[i]->s.db,
+                               "SELECT c.parent, count(*) FROM pic_session c WHERE c.parent IS NOT NULL AND " PIC_LISTED_SQL("c")
+                               " AND EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = c.id AND u.status = 'admitted')"
+                               " GROUP BY c.parent",
+                               -1, &q, NULL) != SQLITE_OK) {
+            sqlite3_finalize(q);
+            continue;
+        }
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *pa = (const char *)sqlite3_column_text(q, 0);
+            size_t k = 0;
+            while (k < n && strcmp((*out)[k].parent, pa) != 0) {
+                k++;
+            }
+            if (k == n) {
+                if (n == cap) {
+                    rmt_helpers *grown = realloc(*out, (cap = cap ? cap * 2 : 8) * sizeof *grown);
+                    if (!grown) {
+                        break;
+                    }
+                    *out = grown;
+                }
+                if (!((*out)[n].parent = strdup(pa))) {
+                    break;
+                }
+                (*out)[n++].n = 0;
+            }
+            (*out)[k].n += sqlite3_column_int(q, 1);
+        }
+        sqlite3_finalize(q);
+    }
+    return n;
+}
+
 static int rmt_item_cmp(const void *a, const void *b) {
     const rmt_item *x = a, *y = b;
     return x->ms < y->ms ? 1 : x->ms > y->ms ? -1 : 0;
@@ -1720,7 +1855,8 @@ static int rmt_item_cmp(const void *a, const void *b) {
  * that workspace alone, as {"workspace":W,"sessions":[...]}. */
 static char *rmt_list(rmt_state *st, int only) {
     rmt_item *items = NULL;
-    size_t n = 0, cap = 0, most = only >= 0 ? 2000 : RMT_LIST;
+    rmt_helpers *helpers = NULL;
+    size_t n = 0, cap = 0, most = only >= 0 ? 2000 : RMT_LIST, nh = 0;
     rmt_buf b = {NULL, 0, 0};
     char *out;
     (void)rmt_buf_add(&b, "[", 1);
@@ -1739,7 +1875,9 @@ static char *rmt_list(rmt_state *st, int only) {
                                /* or a loop of it needs a person; and how many loops it has */
                                " OR EXISTS (SELECT 1 FROM pic_wake w WHERE w.session_id = s.id AND w.state = 'needs'),"
                                " (SELECT count(*) FROM pic_wake w WHERE w.session_id = s.id AND w.state != 'ended')"
-                               " FROM pic_session s WHERE " PIC_LISTED_SQL("s") " ORDER BY s.updated_ms DESC LIMIT ?",
+                               /* a person's alone: not an agent's, a loop's or a headless run's */
+                               " FROM pic_session s WHERE " PIC_LISTED_SQL("s") " AND coalesce(s.origin, 'person') IN ('person', 'phone')"
+                               " ORDER BY s.updated_ms DESC LIMIT ?",
                                -1, &q, NULL) != SQLITE_OK) {
             sqlite3_finalize(q);
             continue;
@@ -1769,10 +1907,18 @@ static char *rmt_list(rmt_state *st, int only) {
     }
     if (n) {
         qsort(items, n, sizeof *items, rmt_item_cmp);
+        nh = rmt_helpers_count(st, &helpers);
     }
     for (size_t i = 0; i < n && i < most; i++) {
-        char *sess = NULL, ms[32], seq[32], *one, *preview, wname[256], loops[16];
+        char *sess = NULL, ms[32], seq[32], *one, *preview, wname[256], loops[16], nhelp[16] = "0";
         rmt_journal *j = st->js[items[i].jx];
+        for (size_t k = 0; k < nh; k++) {
+            size_t rn = strlen(j->real);
+            if (strncmp(helpers[k].parent, j->real, rn) == 0 && helpers[k].parent[rn] == '/' &&
+                strcmp(helpers[k].parent + rn + 1, items[i].id) == 0) {
+                (void)snprintf(nhelp, sizeof nhelp, "%d", helpers[k].n);
+            }
+        }
         rmt_ws_name(st, items[i].jx, wname, sizeof wname);
         size_t pn = strlen(j->path) + strlen(items[i].id) + 2;
         if ((sess = malloc(pn))) {
@@ -1784,9 +1930,10 @@ static char *rmt_list(rmt_state *st, int only) {
         preview = pic_session_last_line(&j->s, items[i].id, 120);
         one = rmt_q("SELECT json_patch(json_object('session', ?1, 'name', ?2, 'workspace', ?3, 'lastMs', CAST(?4 AS INTEGER),"
                     " 'running', json(?5), 'seq', CAST(?6 AS INTEGER)), json_object('title', ?7, 'preview', ?8, 'state', ?9,"
-                    " 'workspaceName', ?10, 'loops', nullif(CAST(?11 AS INTEGER), 0)))",
-                    11, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq,
-                    items[i].title, preview, items[i].running ? "running" : items[i].attention ? "attention" : "idle", wname, loops);
+                    " 'workspaceName', ?10, 'loops', nullif(CAST(?11 AS INTEGER), 0), 'helpers', nullif(CAST(?12 AS INTEGER), 0)))",
+                    12, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq,
+                    items[i].title, preview, items[i].running ? "running" : items[i].attention ? "attention" : "idle", wname, loops,
+                    nhelp);
         free(preview);
         if (one) {
             if (b.len > 1) {
@@ -1802,6 +1949,10 @@ static char *rmt_list(rmt_state *st, int only) {
         free(items[i].title);
     }
     free(items);
+    for (size_t k = 0; k < nh; k++) {
+        free(helpers[k].parent);
+    }
+    free(helpers);
     (void)rmt_buf_add(&b, "]", 1);
     if (only >= 0) {
         out = rmt_q("SELECT json_object('type', 'sessions', 'payload', json_object('workspace', ?1, 'sessions', json(?2)))", 2,
@@ -1818,9 +1969,8 @@ static char *rmt_list(rmt_state *st, int only) {
                 continue;
             }
             rmt_ws_name(st, i, wname, sizeof wname);
-            one = rmt_q("SELECT json_patch(json_object('workspace', ?1, 'reason', ?2, 'name', ?3), CASE ?4 WHEN '1' THEN"
-                        " '{\"fix\":true}' ELSE '{}' END)",
-                        4, st->js[i]->workspace, st->js[i]->why, wname, st->js[i]->fix ? "1" : "0");
+            one = rmt_q("SELECT json_object('workspace', ?1, 'reason', ?2, 'name', ?3)", 3, st->js[i]->workspace, st->js[i]->why,
+                        wname);
             if (one) {
                 if (u.len > 1) {
                     (void)rmt_buf_add(&u, ",", 1);
@@ -3413,6 +3563,8 @@ static void rmt_push_check(rmt_state *st, rmt_journal *j) {
             "   AND e.kind IN ('assistant', 'answer') AND json_valid(e.body)) WHERE trim(coalesce(t, '')) != '' ORDER BY seq DESC LIMIT 1)"
             " FROM pic_submission u WHERE u.status != 'admitted' AND u.session_id IS NOT NULL"
             " AND (u.id > ?1 OR u.id IN (SELECT value FROM json_each(?2))) AND u.request_key NOT LIKE 'import-%'"
+            /* a person's conversations alone (rmt_list), so no other's words leave the computer */
+            " AND coalesce((SELECT t.origin FROM pic_session t WHERE t.id = u.session_id), 'person') IN ('person', 'phone')"
             " AND EXISTS (SELECT 1 FROM pic_generation g WHERE g.submission_id = u.id) ORDER BY u.id",
             -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(q, 1, j->push_cut);
@@ -3598,16 +3750,16 @@ static void rmt_push_set(rmt_state *st, rmt_dev *d, const char *payload) {
     d->push_hold_ms = 0;
 }
 
-/* ---- repair: pic doctor from a phone ---------------------------------------------------- */
+/* ---- repair: an older page's Fix ------------------------------------------------------- */
 
-/* repair {"workspace":W}: pic doctor --json for W's journal in a child, when it is one an older pic
- * last used (fix); the answer when it ends (rmt_repair_tick). */
+/* repair {"workspace":W}, which pages from before pic updated journals itself send: W is updated
+ * now when it can be (rmt_update), and the answer says whether it is served. Nothing is offered
+ * for it any more. */
 static void rmt_repair(rmt_state *st, rmt_dev *d, rmt_env *e) {
     char *w = e->payload ? rmt_q("SELECT CASE json_type(?1, '$.workspace') WHEN 'text' THEN json_extract(?1, '$.workspace') END", 1,
                                  e->payload)
                          : NULL;
-    int jx = -1, out[2], null;
-    pid_t pid;
+    int jx = -1, ok;
     for (int i = 0; w && i < st->njs && jx < 0; i++) {
         jx = strcmp(st->js[i]->workspace, w) == 0 ? i : -1; /* as unavailable names it */
     }
@@ -3620,107 +3772,12 @@ static void rmt_repair(rmt_state *st, rmt_dev *d, rmt_env *e) {
         rmt_error(st, d, e->key, "no_session", "no such workspace");
         return;
     }
-    if (!st->js[jx]->fix) {
-        rmt_error(st, d, e->key, "failed", st->js[jx]->open ? "nothing to fix" : "pic on this computer cannot fix this one");
-        return;
-    }
-    if (st->repair_pid > 0) {
-        rmt_error(st, d, e->key, "busy", "another fix is running");
-        return;
-    }
-    if (pipe(out) != 0) {
-        rmt_error(st, d, e->key, "failed", strerror(errno));
-        return;
-    }
-    if ((null = open("/dev/null", O_RDWR)) < 0) {
-        close(out[0]);
-        close(out[1]);
-        rmt_error(st, d, e->key, "failed", strerror(errno));
-        return;
-    }
-    {
-        const char *argv[] = {st->o->self, "--db", st->js[jx]->path, "--workspace", st->js[jx]->workspace, "doctor", "--json", NULL};
-        pid = fork();
-        if (pid == 0) { /* nothing that allocates: the stream thread may hold the allocator's lock */
-            if (st->lockfd >= 0) {
-                close(st->lockfd);
-            }
-            (void)setsid();
-            (void)signal(SIGINT, SIG_DFL);
-            (void)signal(SIGTERM, SIG_DFL);
-            (void)signal(SIGPIPE, SIG_DFL);
-            (void)dup2(null, STDIN_FILENO);
-            (void)dup2(out[1], STDOUT_FILENO);
-            (void)dup2(null, STDERR_FILENO);
-            close(out[0]);
-            close(out[1]);
-            execv(st->o->self, (char *const *)(void *)argv);
-            _exit(127);
-        }
-    }
-    close(null);
-    close(out[1]);
-    if (pid < 0) {
-        close(out[0]);
-        rmt_error(st, d, e->key, "failed", strerror(errno));
-        return;
-    }
-    (void)fcntl(out[0], F_SETFD, FD_CLOEXEC);
-    (void)fcntl(out[0], F_SETFL, O_NONBLOCK);
-    st->repair_pid = pid;
-    st->repair_fd = out[0];
-    st->repair_dev = (int)(d - st->devs);
-    st->repair_jx = jx;
-    (void)snprintf(st->repair_key, sizeof st->repair_key, "%s", e->key);
-    st->repair_out.len = 0;
-    printf("pic remote: a phone asked to fix %s\n", st->js[jx]->path);
-    (void)fflush(stdout);
-}
-
-/* The repair's child, read and reaped: its answer to the phone that asked, and its journal opened
- * again on the next tick (rmt_yield_tick) when it was fixed. */
-static void rmt_repair_tick(rmt_state *st) {
-    char chunk[1024];
-    ssize_t r;
-    int status;
-    pid_t done;
-    if (st->repair_pid <= 0) {
-        return;
-    }
-    while ((r = read(st->repair_fd, chunk, sizeof chunk)) > 0) {
-        (void)rmt_buf_add(&st->repair_out, chunk, (size_t)r);
-    }
-    if ((done = waitpid(st->repair_pid, &status, WNOHANG)) == 0 || (done < 0 && errno == EINTR)) {
-        return;
-    }
-    while ((r = read(st->repair_fd, chunk, sizeof chunk)) > 0) {
-        (void)rmt_buf_add(&st->repair_out, chunk, (size_t)r);
-    }
-    close(st->repair_fd);
-    st->repair_fd = -1;
-    st->repair_pid = 0;
-    {
-        rmt_journal *j = st->js[st->repair_jx];
-        const char *got = st->repair_out.buf && st->repair_out.len ? st->repair_out.buf : "{}";
-        char *ok = rmt_q("SELECT CASE json_valid(?1) AND json_extract(?1, '$.ok') WHEN 1 THEN 'true' ELSE 'false' END", 1, got);
-        char *msg = rmt_q("SELECT CASE WHEN json_valid(?1) THEN json_extract(?1, '$.message') END", 1, got);
-        rmt_dev *d = st->repair_dev < st->ndevs ? &st->devs[st->repair_dev] : NULL;
-        int fixed = ok && strcmp(ok, "true") == 0;
-        printf("pic remote: the fix of %s %s\n", j->path, fixed ? "worked" : "did not work");
-        (void)fflush(stdout);
-        if (fixed) {
-            j->yielded = 1; /* opened again, or its new reason, on the next tick */
-        }
-        if (d && d->alive) {
-            rmt_send_free(st, d,
-                          rmt_q("SELECT json_object('type', 'repair', 'key', ?1, 'payload', json_object('workspace', ?2, 'ok', json(?3),"
-                                " 'message', ?4))",
-                                4, st->repair_key, j->workspace, fixed ? "true" : "false",
-                                msg && *msg ? msg : "pic doctor did not answer on the computer"));
-        }
-        free(ok);
-        free(msg);
-    }
+    ok = rmt_update(st, st->js[jx]);
+    rmt_send_free(st, d,
+                  rmt_q("SELECT json_object('type', 'repair', 'key', ?1, 'payload', json_object('workspace', ?2, 'ok', json(?3),"
+                        " 'message', ?4))",
+                        4, e->key, st->js[jx]->workspace, ok ? "true" : "false",
+                        ok ? "It is up to date; its conversations show again." : st->js[jx]->why));
 }
 
 static void rmt_unpair_device(rmt_state *st, int di, int tell);
@@ -4734,7 +4791,7 @@ static int rmt_exe_changed(void) {
  * record waiting to be posted, no message half received, no pairing open, no push on its way. */
 static int rmt_quiet(rmt_state *st) {
     int busy;
-    if (st->offer || st->repair_pid > 0) {
+    if (st->offer) {
         return 0;
     }
     for (int i = 0; i < st->ndevs; i++) {
@@ -4779,16 +4836,7 @@ static void rmt_yield_tick(rmt_state *st) {
             (void)fflush(stdout);
         } else if (!j->open && j->yielded) {
             long sv;
-            if (pic_open_narrow(&j->s, j->path) == 0 && !pic_migration_wanted(&j->s) && pic_sqlar_register(j->s.db) == 0 &&
-                pic_transform_register(j->s.db) == 0) {
-                j->open = 1;
-                j->yielded = 0;
-                j->fix = 0;
-                j->why[0] = '\0';
-                j->s.policy = st->o->policy;
-                j->version = rmt_data_version(j->s.db);
-                j->push_open.n = 0;
-                rmt_push_watch(j);
+            if (rmt_serve_open(st, j, 1) == 0) {
                 printf("pic remote: serving %s again\n", j->path);
                 (void)fflush(stdout);
                 continue;
@@ -4797,7 +4845,8 @@ static void rmt_yield_tick(rmt_state *st) {
                 j->yielded = 0; /* not this pic's: a newer one's (a restart as it can read it), or still older */
                 rmt_why(j, sv);
             }
-            pic_close(&j->s);
+        } else if (!j->open && j->older) { /* an older pic's: updated once nothing has it open */
+            (void)rmt_update(st, j);
         }
     }
 }
@@ -5107,7 +5156,6 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             st.r.ack[0] = '\0';
         }
         rmt_offer_tick(&st);
-        rmt_repair_tick(&st);
         if (now - last_yield >= 1000) {
             last_yield = now;
             rmt_yield_tick(&st);

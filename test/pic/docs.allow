@@ -43,6 +43,7 @@ DISPLAY clipboard tool choice, set by the desktop session
 WAYLAND_DISPLAY clipboard tool choice, set by the desktop session
 XDG_SESSION_TYPE clipboard tool choice, set by the desktop session
 text not an event: the content block type inside a message
+PIC_TEST_RC_TEMP test seam: the temporary directory pic remote lists no workspace under, instead of $TMPDIR, /tmp and /var/folders (dev builds only)
 PIC_TEST_RC_IDLE test seam: pic remote's dead-stream timeout in seconds, for the soak test (dev builds only)
 PIC_TEST_RC_REKEY_MS test seam: how old a remote session is before bye asks it to start again, and the grace after (dev builds only)
 PIC_TEST_RC_SEEN_MS test seam: how often pic remote writes a connected phone's last-seen time again (dev builds only)

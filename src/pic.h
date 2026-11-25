@@ -11,7 +11,7 @@
 #include "model.h"
 #include "sqlite3.h"
 
-#define PIC_SCHEMA_VERSION "21"
+#define PIC_SCHEMA_VERSION "22"
 #define PIC_GENERATION_ATTEMPTS 3 /* provider requests per turn before the submission fails */
 #define PIC_ERR_CAP 512
 #define PIC_OUTPUT_CAP 65536 /* tool output kept in the journal, bytes */
@@ -99,6 +99,19 @@ void pic_store_role(const char *role, int yields);
 /* 1 when a pic with a newer schema waits for this store's journal to be let go of, to migrate it:
  * a process that keeps a journal open for long (pic remote, pic attach) closes it then. */
 int pic_migration_wanted(pic_store *s);
+/* What starts the conversations this process makes, as pic_session.origin records it: "person" (at a
+ * terminal), "phone", "agent" (a pic a tool call or a hook of another started), "wake" (a loop or a
+ * goal) or "headless"; PARENT, an agent's, the conversation whose tool call started it, as
+ * JOURNAL/ID. main sets it from PIC_ORIGIN and PIC_PARENT, before anything opens a journal. */
+void pic_store_origin(const char *origin, const char *parent);
+const char *pic_store_origin_get(void);
+const char *pic_store_parent_get(void);
+/* Inside the caller's transaction: new conversation ID records what started it, ORIGIN, or this
+ * process's when NULL, and its parent. 0, or -1 with s->err. */
+int pic_session_stamp(pic_store *s, const char *id, const char *origin);
+/* What the commands this process starts for conversation ID (its tool calls, its hooks) are: an
+ * agent of it. Sets PIC_ORIGIN and PIC_PARENT in this process's environment. */
+void pic_session_env(pic_store *s, const char *id);
 /* A process that has a journal open, as it said when it opened it. */
 typedef struct {
     long pid, ppid;     /* and the process that started it */

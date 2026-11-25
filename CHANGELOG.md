@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-25
 
+- The phone lists only the conversations you drive: not the helpers an agent or a hook started inside another, a conversation a loop made for itself when no one at a terminal asked, a `pic -p` run from a script, or any workspace under a temporary folder. A conversation with helpers running says how many. `pic remote` also updates a workspace an older pic last used by itself, with no Fix to press; one still open in an older pic says so and is updated once that pic closes, without pic stopping it.
 - A URL in a highlighted code block is no longer coloured piece by piece, so macOS Terminal's Cmd-double-click opens all of it.
 
 ## 2026-11-24
