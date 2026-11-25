@@ -1966,6 +1966,10 @@ static void rmt_helpers_free(rmt_helpers *h, size_t n) {
 
 static int rmt_list_deadline(void *arg) { return rmt_mono_ms() > *(long long *)arg; }
 
+/* The virtual machine steps the last list build's statements took: the tests' measure of work
+ * done, which a loaded machine's clock is not. */
+static long long rmt_list_steps;
+
 /* Journal I's part of the list: its MOST newest conversations a person drives, each with its
  * title and last line (ITEMS), and its running helpers by parent (HELPERS). 0, or -1 (none given
  * back) when it failed or took longer than BUDGET_MS. */
@@ -1984,6 +1988,7 @@ static int rmt_list_build(rmt_state *st, int i, size_t most, long long budget_ms
     *items = NULL;
     *helpers = NULL;
     *n = *nh = 0;
+    rmt_list_steps = 0;
     sqlite3_progress_handler(j->s.db, 1000, rmt_list_deadline, &deadline);
     /* a person's alone: not an agent's, a loop's or a headless run's; a journal no pic of this
      * build has opened says nothing of origins, and is a person's */
@@ -2018,6 +2023,7 @@ static int rmt_list_build(rmt_state *st, int i, size_t most, long long budget_ms
         }
         rc = rc == 0 && step == SQLITE_DONE ? 0 : -1;
     }
+    rmt_list_steps += q ? sqlite3_stmt_status(q, SQLITE_STMTSTATUS_VM_STEP, 0) : 0;
     sqlite3_finalize(q);
     q = NULL;
     for (size_t k = 0; rc == 0 && k < *n; k++) {
@@ -2050,6 +2056,7 @@ static int rmt_list_build(rmt_state *st, int i, size_t most, long long budget_ms
         }
         rc = rc == 0 && step == SQLITE_DONE ? 0 : -1;
     }
+    rmt_list_steps += q ? sqlite3_stmt_status(q, SQLITE_STMTSTATUS_VM_STEP, 0) : 0;
     sqlite3_finalize(q);
     sqlite3_progress_handler(j->s.db, 0, NULL, NULL);
     if (rc != 0) {
@@ -2094,8 +2101,8 @@ static void rmt_list_part(rmt_state *st, int i) {
     j->list_tc = tc;
     j->list_slow = 0;
 #ifdef PIC_FAULTS
-    if (getenv("PIC_TEST_RC_LIST_TIMES")) { /* the tests' seam: how long each part took */
-        printf("pic remote: listed %s in %lld ms\n", j->path, rmt_mono_ms() - t0);
+    if (getenv("PIC_TEST_RC_LIST_TIMES")) { /* the tests' seam: how long each part took, and its work */
+        printf("pic remote: listed %s in %lld ms, %lld steps\n", j->path, rmt_mono_ms() - t0, rmt_list_steps);
         (void)fflush(stdout);
     }
 #else
