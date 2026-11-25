@@ -143,7 +143,8 @@ PIC_WARN := -std=c11 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion \
 # compilers accept the flag silently. _GNU_SOURCE is what glibc needs to
 # declare strptime (Darwin ignores it; it has _DARWIN_C_SOURCE already).
 PIC_WARN += -Wno-format-truncation -D_GNU_SOURCE
-PIC_INC := -Isrc -isystem $(PIC_VENDOR) -isystem vendor/zlib -isystem vendor/qrcodegen -DHAVE_LIBFOSSIL_CONFIG_H
+PIC_INC := -Isrc -isystem $(PIC_VENDOR) -isystem vendor/zlib -isystem vendor/qrcodegen -isystem vendor/quickjs \
+	-DHAVE_LIBFOSSIL_CONFIG_H
 PIC_SAN := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
 PIC_LIBS := -lm -lpthread
 PIC_ZLIB := adler32 compress crc32 deflate inffast inflate inftrees trees uncompr zutil
@@ -173,10 +174,24 @@ build/pic/dev/vendor/qrcodegen/%.o: vendor/qrcodegen/%.c
 	@mkdir -p $(@D)
 	$(CC) $(PIC_SAN) -w -c -o $@ $<
 
+# Bellard's QuickJS (vendor/quickjs): the codemode tool's JavaScript engine, which runs only in its
+# own worker process. Its Makefile builds it with -fwrapv and these two defines.
+PIC_QJS := quickjs cutils dtoa libregexp libunicode
+PIC_QJSFLAGS := -w -fwrapv -D_GNU_SOURCE -DCONFIG_VERSION=\"$(shell cat vendor/quickjs/VERSION)\"
+build/pic/release/vendor/quickjs/%.o: vendor/quickjs/%.c
+	@mkdir -p $(@D)
+	$(CC) -O2 $(PIC_QJSFLAGS) -c -o $@ $<
+
+build/pic/dev/vendor/quickjs/%.o: vendor/quickjs/%.c
+	@mkdir -p $(@D)
+	$(CC) $(PIC_SAN) $(PIC_QJSFLAGS) -c -o $@ $<
+
 PIC_REL_V := build/pic/release/vendor/sqlite3.o build/pic/release/vendor/libfossil.o \
-	$(PIC_ZLIB:%=build/pic/release/vendor/zlib/%.o) build/pic/release/vendor/qrcodegen/qrcodegen.o
+	$(PIC_ZLIB:%=build/pic/release/vendor/zlib/%.o) build/pic/release/vendor/qrcodegen/qrcodegen.o \
+	$(PIC_QJS:%=build/pic/release/vendor/quickjs/%.o)
 PIC_DEV_V := build/pic/dev/vendor/sqlite3.o build/pic/dev/vendor/libfossil.o \
-	$(PIC_ZLIB:%=build/pic/dev/vendor/zlib/%.o) build/pic/dev/vendor/qrcodegen/qrcodegen.o
+	$(PIC_ZLIB:%=build/pic/dev/vendor/zlib/%.o) build/pic/dev/vendor/qrcodegen/qrcodegen.o \
+	$(PIC_QJS:%=build/pic/dev/vendor/quickjs/%.o)
 
 # BearSSL makes no system call of its own: net.c seeds it and gives it the date.
 PIC_BRFLAGS := -w -Ivendor/bearssl/inc -Ivendor/bearssl/src -DBR_RDRAND=0 -DBR_USE_URANDOM=0 \

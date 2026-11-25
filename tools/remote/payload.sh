@@ -113,6 +113,10 @@ case "$mode" in
             # shellcheck disable=SC2086
             bg cc $vflags -c -o "run/obj/$(printf '%s' "$src" | tr / _).o" "$src"
         done
+        for src in vendor/quickjs/*.c; do
+            # shellcheck disable=SC2086
+            bg cc -O1 -g -w -fwrapv -D_GNU_SOURCE -DCONFIG_VERSION="\"$(cat vendor/quickjs/VERSION)\"" -c -o "run/obj/$(printf '%s' "$src" | tr / _).o" "$src"
+        done
         for src in vendor/bearssl/src/*.c vendor/bearssl/src/*/*.c; do
             # shellcheck disable=SC2086
             bg cc $brflags -c -o "run/obj/$(printf '%s' "$src" | tr / _).o" "$src"
@@ -127,7 +131,7 @@ case "$mode" in
         SQLITE3="$PWD/run/sqlite3"
         export PATH SQLITE3
         printf 'compiled %s vendored objects\n' "$(ls run/obj | wc -l)"
-        inc="-Isrc -isystem vendor/libfossil -isystem vendor/zlib -isystem vendor/qrcodegen -DHAVE_LIBFOSSIL_CONFIG_H -isystem vendor/bearssl/inc"
+        inc="-Isrc -isystem vendor/libfossil -isystem vendor/zlib -isystem vendor/qrcodegen -isystem vendor/quickjs -DHAVE_LIBFOSSIL_CONFIG_H -isystem vendor/bearssl/inc"
         # shellcheck disable=SC2086
         cc $warn -DPIC_FAULTS $inc -o run/pic src/store.c src/prune.c src/image.c src/loop.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/inbox.c src/attach.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/provider_fake.c \
             src/provider_anthropic.c src/tools.c src/toolpar.c src/search.c src/bash.c src/context.c src/prompts.c src/verify.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/sse.c src/anthropic.c src/http.c src/net.c src/xfer.c src/input.c src/platform.c src/cred.c src/models.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/transform.c src/help.c src/openai_chat.c src/provider_http.c src/provider_chat.c src/openai_responses.c src/provider_responses.c src/gemini.c src/provider_gemini.c \
