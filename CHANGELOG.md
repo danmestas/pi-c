@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-25
 
+- `pic remote` no longer leaves a phone unanswered while the relay keeps its connection open but stops passing the phone's messages: it reconnects when an open phone has sent nothing for two minutes, and starts a fresh session when a phone's messages keep failing to decrypt. Each line of `~/.pic/remote.log` now starts with the time (UTC) and it logs every reconnect with the reason, and the messages it drops or resets.
 - A URL in a highlighted code block is no longer coloured piece by piece, so macOS Terminal's Cmd-double-click opens all of it.
 
 ## 2026-11-24

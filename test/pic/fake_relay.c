@@ -20,6 +20,8 @@
  *   down?MS     closes every connection and refuses new ones for MS (the network went away)
  *   mute?MS     open streams get nothing for MS, not even the keepalive (a connection that died
  *               without a word); they stay open
+ *   deaf        the open mailbox streams keep their keepalive but get no more records, which
+ *               are held for a new stream (a reader the relay no longer writes to)
  * Environment: FAKE_RELAY_PORT binds that port (to restart a killed relay where it was);
  * FAKE_RELAY_STATE keeps the mailboxes and channels in that file, as the Worker keeps them in
  * storage (held records are memory only, so a restart is a gap); FAKE_RELAY_BEAT_MS is the
@@ -83,6 +85,7 @@ typedef struct {
     unsigned char ch[16];
     unsigned long long sent; /* the last record id this stream sent */
     long long beat_ms;
+    int deaf; /* /_test/deaf: keepalives only */
     int closing;
 } conn;
 
@@ -517,6 +520,11 @@ static void handle(conn *c, const char *method, const char *path, const char *he
                 }
             }
             reply(c, 204, "No Content", NULL, NULL);
+        } else if (strcmp(act, "deaf") == 0) {
+            for (int i = 0; i < MAX_CONN; i++) {
+                conns[i].deaf = conns[i].fd >= 0 && conns[i].stream == ST_MAILBOX_UP;
+            }
+            reply(c, 204, "No Content", NULL, NULL);
         } else if (strncmp(act, "mute?", 5) == 0) {
             mute_until = now_ms() + atoll(act + 5);
             reply(c, 204, "No Content", NULL, NULL);
@@ -900,7 +908,9 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (c->stream != ST_NONE && now >= mute_until) {
-                send_held(c);
+                if (!c->deaf) {
+                    send_held(c);
+                }
                 if (now - c->beat_ms > beat_ms) {
                     out_str(c, ": beat\n\n");
                     c->beat_ms = now;

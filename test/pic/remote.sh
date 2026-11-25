@@ -352,6 +352,59 @@ EOS
 done_ok $PR replay
 printf 'PASS: a replayed record and one that arrives after a later one are dropped\n'
 
+# Records a confirmed session cannot open, three in a row, reset it, so the phone makes a new one
+# instead of waiting; a stream that keeps its keepalive while records stop is opened again once a
+# phone on screen has been quiet that long (PIC_TEST_RC_QUIET_MS); and each line of the log says
+# when, and why it reconnected, dropped or reset. (The phone takes a reset 5 s after its handshake.)
+if [ "$FAULTS" = 1 ]; then
+    kill "$RP"
+    gone "$RP"
+    nr=$((nr + 1))
+    RO="$T/remote$nr.out"
+    PIC_TEST_RC_QUIET_MS=1500 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+    RP=$!
+    bg $RP
+    await "$RO" 'pic remote: connected'
+    script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+sleep 5500
+garble 3
+expectreset
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+    done_ok $PR garble
+    [ "$(grep -c '^session$' "$T/ph1.run")" -ge 2 ] || fail "garble: no new session: $(cat "$T/ph1.run")"
+    cat "$RO" "$T/remote$nr.err" > "$T/garble.log"
+    grep -qF 'did not open (2 in a row)' "$T/garble.log" || fail "garble: no drop line: $(cat "$T/garble.log")"
+    grep -qF '3 records in a row did not open' "$T/garble.log" || fail "garble: no reset line: $(cat "$T/garble.log")"
+    printf 'PASS: records a session cannot open, three in a row, reset it, and the phone starts a new one\n'
+
+    script "$T/ph1" <<EOS
+send {"type":"presence","payload":{"visible":true}}
+send {"type":"ping"}
+expect {"type":"pong"}
+mark go-deaf
+waitfor at-deaf
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+    i=0; until [ -e "$T/ph1/go-deaf" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "deaf: $(cat "$T/ph1.run")"; sleep 0.05; done
+    ctl deaf
+    touch "$T/ph1/at-deaf"
+    done_ok $PR deaf
+    cat "$RO" "$T/remote$nr.err" > "$T/deaf.log"
+    grep -qF 'reconnecting' "$T/deaf.log" || fail "deaf: no reconnect line: $(cat "$T/deaf.log")"
+    grep -qF 'the stream ended (asked to reconnect)' "$T/deaf.log" || fail "deaf: no reason: $(cat "$T/deaf.log")"
+    stamp='^[0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z pic remote: '
+    [ "$(grep -vc "$stamp" "$T/deaf.log")" = 0 ] || fail "log: a line without its time: $(grep -v "$stamp" "$T/deaf.log")"
+    printf 'PASS: a stream that brings keepalives but no records is opened again; each log line has its time\n'
+    kill "$RP"
+    gone "$RP"
+    remote
+fi
+
 # A key from another phone's static key on this phone's channel: no answer.
 mkdir -p "$T/thief"
 { sed -n 1p "$T/ph4/pairing"; sed -n 2,4p "$T/ph4/pairing"; sed -n 5p "$T/ph1/pairing"; sed -n 6p "$T/ph4/pairing"; } > "$T/thief/pairing"

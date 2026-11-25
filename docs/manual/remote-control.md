@@ -194,7 +194,8 @@ first phone does the same. `/rc` shows whether it is connected or reconnecting, 
 on again, and the footer shows `/rc` at its right end, green while it is connected and dim while `pic remote` is down or offline (checked every 10 seconds; a click on it opens `/rc` when the mouse is on, and it is left out of a window under 40 columns). It needs
 the credential store unlocked, so `/rc` asks for the passphrase if the store has one and is locked;
 the key is passed to `pic remote` privately, never on its command line. Its messages go to
-`~/.pic/remote.log`. If it crashes while pic is open, pic starts it again.
+`~/.pic/remote.log`, each line starting with the time in UTC, including each time it reconnects to
+the relay and why. If it crashes while pic is open, pic starts it again.
 
 In a shell, `pic remote` runs in the foreground until Ctrl-C. With the store's key in the Keychain
 or `~/.pic/master.key` it starts with no prompt; a store with a passphrase asks for it on the
