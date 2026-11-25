@@ -15,7 +15,8 @@ its SHA-256) and `SHA256SUMS`, then run `make test-pic` and [Fil-C](filc.md). Th
 as its own Makefile does, with `-fwrapv`, `_GNU_SOURCE` and `CONFIG_VERSION` from `VERSION`,
 warnings off; `tools/amalgamation.sh` writes the two defines into the bundle's copies, and the
 bundle's line carries `-fwrapv`. It adds about 950 KB to the release binary. It runs only in the
-codemode worker, an exec of pic itself, never in the process that holds the journal.
+codemode worker, an exec of pic itself, never in the process that holds the journal
+([codemode](../manual/codemode.md)).
 
 Under [Fil-C](filc.md) (0.687) the release as vendored stops in `JS_NewContext`: QuickJS keeps a
 context pointer and a 2-bit id in one integer (`realm_and_id`, the lazily made properties), and

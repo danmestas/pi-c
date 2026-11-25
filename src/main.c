@@ -56,6 +56,7 @@
 #include "wake.h"
 #include "monitor.h"
 #include "goal.h"
+#include "codemode.h"
 #include "tui/tui.h"
 
 /* --context-window: replaces the model's window for automatic compaction (-1: keep). */
@@ -4524,6 +4525,10 @@ int main(int argc, char **argv) {
     char *print_argv[] = {"ask", NULL};
     const char *tools_opt = NULL, *exclude_opt = NULL;
     int no_tools_opt = 0, no_builtin_opt = 0;
+    /* A codemode script's worker: no environment, no journal, descriptor 3 its socket (codemode.c). */
+    if (argc == 2 && strcmp(argv[1], "__codemode-worker") == 0) {
+        return pic_codemode_worker();
+    }
     /* A test (test/run-logged.sh sets this) never reaches the account's own ~/.pic. */
     if (getenv("PIC_TEST_PRIVATE_HOME") && pic_host_own_home()) {
         fputs("pic: PIC_TEST_PRIVATE_HOME is set and HOME is your own home directory: a test must set a private HOME\n",
@@ -4567,6 +4572,7 @@ int main(int argc, char **argv) {
     }
     (void)pic_tool_register(&pic_peer_tool);
     (void)pic_tool_register(&pic_wake_tool); /* loops, monitors and goals the model starts (goal.c) */
+    (void)pic_tool_register(&pic_codemode_tool); /* scripts that call the other tools, off by default (codemode.c) */
 #ifdef PIC_FAULTS
     main_test_tool_register();
 #endif
@@ -4828,6 +4834,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "pic: %s\n", err);
             return 2;
         }
+        pic_codemode_prepare(); /* its description lists the tools now in play */
     }
     if (main_commands && (!json_events || i >= argc || (strcmp(argv[i], "ask") != 0 && strcmp(argv[i], "run") != 0))) {
         fputs("pic: --commands takes Pi's command lines on stdin for ask or run, with --json\n", stderr);

@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 57 |
-| bundled | 75 |
+| bundled | 78 |
 | client | 40 |
 | root | 1 |
 | data | 6 |
@@ -84,6 +84,9 @@ Generated; do not edit between the markers.
 | `src/catalog.c` | data | - | vendor | reads model-catalog rows from the user database; the facts are data |
 | `src/catalog.h` | data | - | vendor | catalog row interface |
 | `src/catalog_fetch.c` | bundled | - | vendor | fetches a third party's catalog from inside pic; should become an explicit command |
+| `src/codemode.c` | bundled | tool | pi | the codemode tool: Pi's scripts on QuickJS in a worker process of their own, calling the other tools through the nested-call seam; an effect per script and a nested effect per inner call, off by default |
+| `src/codemode.h` | bundled | tool | pi | codemode interface; the root registers the tool and runs the worker |
+| `src/codemode_js.inc` | bundled | tool | pi | the JavaScript the codemode worker runs: Pi's prelude and source format, ported |
 | `src/commands.c` | core | - | pi | the RPC command table |
 | `src/commands.h` | core | - | pi | RPC command table interface |
 | `src/compact.c` | bundled | context-policy | pi | the context policy: when to compact (threshold, lapse and its holdout), the cut and the summary prompts |

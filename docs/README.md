@@ -16,7 +16,7 @@ Where a change is documented is in [AGENTS.md](../AGENTS.md).
 [the terminal interface](manual/tui.md), [the settings panel](manual/settings-panel.md),
 [themes](manual/themes.md), [sessions](manual/sessions.md),
 [rewind](manual/rewind.md), [models](manual/models.md), [tools](manual/tools.md),
-[MCP servers](manual/mcp.md),
+[MCP servers](manual/mcp.md), [codemode](manual/codemode.md),
 [credentials](manual/credentials.md), [several keys and their health](manual/named-keys.md), [/auth](manual/auth.md),
 [subscription sign-in](manual/sign-in.md),
 [prompts and skills](manual/prompts-and-skills.md), [hooks](manual/hooks.md),

@@ -20,6 +20,7 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `keyFor:PATTERN` | label | none | a rule: the models PATTERN (`provider/id`, `*` for any part) matches use that key of their provider; `pic auth use … --for`, `b` in `/auth` and `set_model_credential` set it |
 | `hideThinking` | true, false | false | show a one-line marker instead of the reply's thinking (Ctrl+T toggles it) |
 | `defaultTools` | comma list | read,bash,edit,write,send_message,wake | the tools a request offers; same entries as `--tools` (send_message unless `grapevine.sendMessage` is false, wake unless `loops.tool` is) |
+| `codemode` | true, false | false | offer the codemode tool, scripts that call the other tools ([codemode](../manual/codemode.md)); `/codemode` switches it for the session, `PIC_CODEMODE` for one process |
 | `toolExecution` | parallel, sequential | parallel | whether a reply's tool calls run at once or one by one, as Pi's; Tool execution in `/settings` |
 | `cacheRetention` | short, long, none | short | the prompt cache retention: long is 1 hour (OpenAI 24 hours); `PI_CACHE_RETENTION=long` too |
 | `offline` | true, false | false | send nothing but requests to the model: no model catalog fetch from pi.dev and no free check of a key; `PIC_MODEL_CATALOG=offline` stops only the catalog |

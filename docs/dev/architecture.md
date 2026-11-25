@@ -83,6 +83,21 @@ calls get Pi's `tool_execution_*` events with `parentToolCallId` and the id `CAL
 running in a forked child asks pic for the round over toolpar's `C` frame. An inner write or edit
 keeps no file history for rewind, and an inner bash's whole output is not kept.
 
+### Codemode
+
+Tier: bundled (`src/codemode.c`, `vendor/quickjs`), on the tool registry and the nested-call seam.
+Clock: pi. Record: an effect per script and a nested effect per inner call. Default: off.
+
+The root registers `pic_codemode_tool` last and calls `pic_codemode_prepare` once the tool flags are
+applied: its description lists the tools then in play (Pi's declarations, rendered from each
+schema, within Pi's 3000-token inline budget), and the same list is the script's `ALL_TOOLS`. A
+call forks and execs `pic __codemode-worker` with an empty environment and every descriptor closed
+but 3, a socket; the worker holds the QuickJS VM (256 MB heap, 1 MB stack, the deadline and SIGINT
+through the interrupt handler) and runs `src/codemode_js.inc`, Pi's prelude ported. Its frames
+(codemode.c's header) carry the script's tool calls out in rounds, which the call hands to
+`hooks->call`, and the formatted output back. A worker dies with its call (SIGIO on the socket's
+EOF). The call truncates the output to `max_output_tokens`, the whole kept as `pic:output/N`.
+
 Replay safety is recorded with each call when the reply is (`pic_effect.replay_safe`, from the
 registration), and recovery reads only that: a replay-safe call that started runs again, an unsafe
 one becomes "outcome unknown" and never runs again ([durability](durability.md)), even when the
