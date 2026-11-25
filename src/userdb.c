@@ -100,7 +100,10 @@ static const char schema[] =
      * and why the last fetch failed (error, NULL when it worked). Its key is picu_credential's
      * row under the same name. */
     "CREATE TABLE IF NOT EXISTS picu_endpoint(name TEXT PRIMARY KEY, url TEXT NOT NULL, models TEXT NOT NULL,"
-    " added_ms INTEGER NOT NULL, fetched_ms INTEGER, error TEXT);"
+    " added_ms INTEGER NOT NULL, fetched_ms INTEGER, error TEXT);";
+
+/* The rest of the schema, run after schema: C11 caps a string literal near 4 KB. */
+static const char schema_more[] =
     /* MCP servers (mcp.c): how to reach one (url, or command as a JSON argv and cwd), the names of
      * its headers and environment variables, their values sealed whole under the credential
      * store's key (sealed, the AAD mcp-server:NAME, bound to the server's origin inside), and the
@@ -111,6 +114,10 @@ static const char schema[] =
     " env_names TEXT NOT NULL DEFAULT '[]', sealed BLOB, description TEXT, exposure TEXT,"
     " timeout INTEGER NOT NULL DEFAULT 60, enabled INTEGER NOT NULL DEFAULT 1, era TEXT, tools TEXT NOT NULL DEFAULT '[]',"
     " added_ms INTEGER NOT NULL, listed_ms INTEGER, error TEXT);"
+    /* A trusted project's MCP servers (mcp.c): the tool list its entry (as the project file has it)
+     * last gave, per workspace; listed again when the entry changes. */
+    "CREATE TABLE IF NOT EXISTS picu_mcp_project(workspace TEXT NOT NULL, name TEXT NOT NULL, entry TEXT NOT NULL,"
+    " era TEXT, tools TEXT NOT NULL DEFAULT '[]', listed_ms INTEGER, error TEXT, PRIMARY KEY(workspace, name));"
     "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('schema_version', '" USERDB_VERSION "');";
 
 static int home_path(const char *name, char *out, size_t cap) {
@@ -371,7 +378,8 @@ sqlite3 *pic_userdb(char *err, size_t errcap) {
     }
     if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, pic_platform_get()->vfs) != SQLITE_OK ||
         pic_userdb_settings(db) != 0 || sqlite3_exec(db, "PRAGMA journal_mode=WAL", NULL, NULL, NULL) != SQLITE_OK ||
-        pic_sqlar_register(db) != 0 || sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK || credential_kinds(db) != 0 || health_columns(db) != 0 || migrate(db) != 0) {
+        pic_sqlar_register(db) != 0 || sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK ||
+        sqlite3_exec(db, schema_more, NULL, NULL, NULL) != SQLITE_OK || credential_kinds(db) != 0 || health_columns(db) != 0 || migrate(db) != 0) {
         if (err) {
             (void)snprintf(err, errcap, "%s: %s", path, db ? sqlite3_errmsg(db) : "cannot open");
         }

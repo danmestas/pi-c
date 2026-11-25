@@ -23,6 +23,7 @@
 #include "cred.h"
 #include "endpoints.h"
 #include "mcp.h"
+#include "mcp_stdio.h"
 #include "keyhealth.h"
 #include "keyprobe.h"
 #include "help.h"
@@ -4117,8 +4118,10 @@ static const pic_rpc_command *const rpc_commands[] = {
     &pic_compaction_settings_rpc, &pic_get_setting_rpc, &pic_set_setting_rpc, &pic_get_settings_rpc, &pic_get_trust_rpc, &pic_set_trust_rpc,
     &pic_get_scoped_rpc,  &pic_set_scoped_rpc,  &pic_get_recent_rpc,  &pic_report_bug_rpc,  &pic_get_phones_rpc,   &pic_get_hooks_rpc,
     &pic_proc_start_rpc,  &pic_proc_end_rpc,    &pic_get_endpoints_rpc, &pic_add_endpoint_rpc, &pic_remove_endpoint_rpc,
-    &pic_refresh_endpoints_rpc, &pic_get_wakes_rpc, &pic_create_wake_rpc, &pic_pause_wake_rpc, &pic_resume_wake_rpc,
-    &pic_stop_wake_rpc,   &pic_pause_wakes_rpc};
+    &pic_refresh_endpoints_rpc, &pic_get_mcp_servers_rpc, &pic_add_mcp_server_rpc,
+    &pic_remove_mcp_server_rpc, &pic_refresh_mcp_servers_rpc, &pic_set_mcp_server_enabled_rpc,
+    &pic_get_wakes_rpc, &pic_create_wake_rpc, &pic_pause_wake_rpc, &pic_resume_wake_rpc,
+    &pic_stop_wake_rpc, &pic_pause_wakes_rpc};
 
 /* The terminal interface's commands: answered here, in this process, by the registry. */
 static pic_rpc_host tui_host;
@@ -4485,7 +4488,7 @@ int main(int argc, char **argv) {
     if (bench_options() != 0) {
         return 2;
     }
-    (void)pic_mcp_register(); /* the MCP servers' tools, from their saved lists (mcp.c) */
+    pic_mcp_pipe_register(&pic_mcp_host_pipes); /* stdio MCP servers, as programs (mcp_stdio.c) */
     { /* Pi's tool selection: --tools, --exclude-tools, --no-tools, --no-builtin-tools, the defaultTools setting */
         char *saved = setting("defaultTools"), err[256];
         int bad = pic_toolset_configure(tools_opt, exclude_opt, no_tools_opt, no_builtin_opt, saved, err, sizeof err);
@@ -4555,7 +4558,7 @@ int main(int argc, char **argv) {
         return models_command(argc - i - 1, argv + i + 1);
     }
     if (i < argc && strcmp(argv[i], "mcp") == 0) { /* picu_mcp_server in ~/.pic/pic.sqlite */
-        return pic_mcp_command(argc - i - 1, argv + i + 1);
+        return pic_mcp_command(argc - i - 1, argv + i + 1, workspace);
     }
     if (i < argc && strcmp(argv[i], "endpoints") == 0) { /* picu_endpoint in ~/.pic/pic.sqlite */
         return endpoints_command(argc - i - 1, argv + i + 1);
@@ -4636,6 +4639,7 @@ int main(int argc, char **argv) {
         }
         workspace = cwd;
     }
+    (void)pic_mcp_register(workspace); /* the MCP servers' tools, from their saved lists (mcp.c) */
     /* A missing workspace would otherwise be recorded as a permanent tool error. */
     if (stat(workspace, &st) != 0 || !S_ISDIR(st.st_mode)) {
         fprintf(stderr, "pic: workspace is not a directory: %s\n", workspace);

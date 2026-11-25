@@ -38,6 +38,7 @@ Typed in the terminal interface's editor. `/` opens the command menu: Tab comple
 | `/logout` | [PROVIDER] | remove PROVIDER's stored sign-in or API key; without one, `/auth` |
 | `/auth` | | every key and sign-in with what pic knows of each and which the model uses; Enter fixes the selected one, `a` adds, `d` removes, `c` checks, `m` opens the models ([/auth](../manual/auth.md)) |
 | `/key` | | the same as `/auth` |
+| `/mcp` | [add ARGS] | the MCP servers, those needing attention first, with their tools and revision; Enter lists a server's tools, `r` reconnects, `e` turns one off or on, `d` removes, `a` adds; `/mcp add` takes `pic mcp add`'s arguments ([MCP servers](../manual/mcp.md)) |
 | `/hotkeys` | | show keyboard shortcuts |
 | `/help` | [TOPIC] | the keyboard shortcuts and this list, or a topic of the manual (`pic help` lists them) |
 | `/quit` | | quit pic |
