@@ -38,7 +38,7 @@ while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sl
 port=$(cat "$T/port")
 cat > "$T/models.json" <<EOM
 {"providers":{"fake":{"baseUrl":"http://127.0.0.1:$port","api":"anthropic-messages","apiKey":"\$FAKE_API_KEY","models":[
-  {"id":"m","contextWindow":200000},{"id":"n","contextWindow":200000}]}}}
+  {"id":"m","contextWindow":200000},{"id":"n","contextWindow":200000,"reasoning":true}]}}}
 EOM
 pic() { # NAME ARGS...: stdout and stderr in $T/out/NAME.{out,err}
     name=$1
@@ -158,6 +158,34 @@ reply rb b4 | grep -qF '"bindings":[{"pattern":"fake/n*"' || fail "rpc bindings:
 pic r11 auth use fake --for 'fake/n*' --clear --json || fail "clear: $(cat "$T/out/r11.err")"
 grep -qxF '{"pattern":"fake/n*","provider":"fake","label":null,"changed":true}' "$T/out/r11.out" || fail "clear: $(cat "$T/out/r11.out")"
 printf 'PASS: rules bind a model family to a key: shell, RPC, requests, pic models --json; --key still wins\n'
+
+# Profiles: a name for a model, a key and a thinking level, accepted wherever a model is.
+pic p1 profiles set work --model fake/n --key second --thinking high --json || fail "profile: $(cat "$T/out/p1.err")"
+grep -qxF '{"profile":"work","model":"fake/n","credential":"fake:second","thinking":"high","changed":true}' "$T/out/p1.out" ||
+    fail "profile: $(cat "$T/out/p1.out")"
+pic p2 profiles set work --model fake/n --key second --thinking high --json || fail "profile again: $(cat "$T/out/p2.err")"
+grep -qF '"changed":false' "$T/out/p2.out" || fail "profile again: $(cat "$T/out/p2.out")"
+rc=0
+pic p3 profiles set fake --model fake/m || rc=$?
+[ "$rc" = 2 ] || fail "a profile named as a provider was taken"
+rc=0
+pic p4 profiles set bad --model fake/m --key nosuch || rc=$?
+[ "$rc" = 1 ] || fail "a profile with a missing key was taken"
+pic p5 profiles --json || fail "profiles: $(cat "$T/out/p5.err")"
+grep -qxF '{"profile":"work","model":"fake/n","key":"second","thinking":"high"}' "$T/out/p5.out" || fail "profiles: $(cat "$T/out/p5.out")"
+pic r0p auth use fake default || fail "use default: $(cat "$T/out/r0p.err")"
+pic p6 --model work -p 'by profile' || fail "--model work: $(cat "$T/out/p6.err")"
+last=$(ls "$T/log" | sort -n | tail -1)
+grep -q '"model":"n"' "$T/log/$last" && grep -q "^x-api-key: $K2" "$T/log/$last" || fail "--model work: the profile's model and key were not used"
+rpc pr '{"id":"g","type":"get_profiles"}' '{"id":"s","type":"set_model","profile":"work"}' '{"id":"t","type":"get_state"}' \
+    '{"id":"x","type":"set_model","profile":"nosuch"}'
+reply pr g | grep -qF '"profiles":[{"name":"work","model":"fake/n","credential":"fake:second","thinking":"high"}]' || fail "get_profiles: $(cat "$T/out/pr.out")"
+reply pr s | grep -qF '"success":true' || fail "set_model profile: $(cat "$T/out/pr.out")"
+reply pr t | grep -qF '"id":"n"' && reply pr t | grep -qF '"thinkingLevel":"high"' || fail "set_model profile state: $(cat "$T/out/pr.out")"
+reply pr x | grep -qF '"success":false' || fail "set_model unknown profile: $(cat "$T/out/pr.out")"
+pic p7 profiles remove work --json || fail "remove: $(cat "$T/out/p7.err")"
+grep -qxF '{"profile":"work","removed":true}' "$T/out/p7.out" || fail "remove: $(cat "$T/out/p7.out")"
+printf 'PASS: profiles name a model, key and thinking level for --model, RPC set_model and get_profiles\n'
 
 # Remove a key: logout with label, and pic auth logout --json; twice says removed false.
 rpc out '{"id":"o","type":"logout","provider":"fake","label":"second"}' '{"id":"q","type":"logout","provider":"fake","label":"second"}'

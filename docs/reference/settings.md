@@ -15,6 +15,7 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `thinkingLevel:MODEL` | level | none | the thinking level saved for one model, used before `defaultThinkingLevel` |
 | `passphraseCommand` | shell command | none | prints the credential store's passphrase (its first line) instead of asking on the terminal; `PIC_PASSPHRASE_COMMAND` wins |
 | `activeKey:PROVIDER` | label | none | the key PROVIDER's requests use (`default`, a stored name, `env`, `file`); `pic auth use` and `/auth` set it |
+| `profile:NAME` | JSON | none | a profile: `{"model": "provider/id", "key": LABEL, "thinking": LEVEL}`, the last two optional; `pic profiles set` writes it |
 | `keyExpiryWarnDays` | number | 7 | how many days before a key's expiry pic warns of it |
 | `keyFor:PATTERN` | label | none | a rule: the models PATTERN (`provider/id`, `*` for any part) matches use that key of their provider; `pic auth use … --for`, `b` in `/auth` and `set_model_credential` set it |
 | `hideThinking` | true, false | false | show a one-line marker instead of the reply's thinking (Ctrl+T toggles it) |

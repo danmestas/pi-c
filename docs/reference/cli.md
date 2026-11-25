@@ -234,6 +234,10 @@ See [remote control](../manual/remote-control.md) for the relay.
   `pic models --default NAME` and `pic models --thinking-default LEVEL` save the defaults. `pic models use NAME [--key LABEL]
   [--json]` saves NAME as the default and, with `--key`, LABEL as its provider's key; `--json`:
   `model`, `credential`, `changed`.
+- `pic profiles [list] [--json]`, `pic profiles set NAME --model MODEL [--key LABEL]
+  [--thinking LEVEL] [--json]`, `pic profiles remove NAME [--json]`: a name for a model, one of its
+  provider's keys and a thinking level, taken by `--model NAME` and `/model NAME`
+  ([profiles](../manual/models.md#profiles)).
 - `pic scoped-models [--clear | --set PATTERN...]`: the models Ctrl+P cycles.
 - `pic endpoints [list]`, `pic endpoints add NAME URL [--key]`, `pic endpoints remove NAME`,
   `pic endpoints refresh [NAME]`: saved OpenAI-compatible servers, whose models are listed as
