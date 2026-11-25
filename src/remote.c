@@ -3892,8 +3892,23 @@ static int rmt_dev_by_channel(rmt_state *st, const unsigned char ch[16]) {
 
 /* Message 1 of a session: the static key it carries must be a device in the table, and that
  * device's channel the channel it came on; otherwise it is dropped without an answer. */
+static int rmt_devices_sync(rmt_state *st, int quiet);
+
+/* The device of channel CH, or -1. A channel no device has may be a phone paired a moment ago (by
+ * /rc or pic remote pair, in another process): when the user database has changed since this
+ * process last read it, the devices are read again first, so the phone's first message is answered
+ * now rather than dropped and asked again. The once-a-second look reads the rest of it as before. */
+static int rmt_dev_for_record(rmt_state *st, const unsigned char ch[16]) {
+    int di = rmt_dev_by_channel(st, ch);
+    if (di < 0 && rmt_data_version(pic_userdb(NULL, 0)) != st->user_version) {
+        (void)rmt_devices_sync(st, 0);
+        di = rmt_dev_by_channel(st, ch);
+    }
+    return di;
+}
+
 static void rmt_handshake(rmt_state *st, const unsigned char ch[16], const unsigned char *rec, size_t n) {
-    int di = rmt_dev_by_channel(st, ch), slot = -1, unconfirmed = 0;
+    int di = rmt_dev_for_record(st, ch), slot = -1, unconfirmed = 0;
     unsigned char prologue[41], pl[512], m2[256], out[300];
     size_t pn, mn;
     pic_noise_hs hs;
@@ -3961,7 +3976,7 @@ static void rmt_record(rmt_state *st, const unsigned char ch[16], const unsigned
         rmt_handshake(st, ch, rec, n);
         return;
     }
-    if (rec[0] != PIC_NOISE_REC_DATA || (di = rmt_dev_by_channel(st, ch)) < 0) {
+    if (rec[0] != PIC_NOISE_REC_DATA || (di = rmt_dev_for_record(st, ch)) < 0) {
         return;
     }
     for (int i = 0; i < RMT_SESSIONS; i++) {
