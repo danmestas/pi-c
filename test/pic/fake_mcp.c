@@ -10,7 +10,8 @@
  *   sse:        requests are answered with an SSE stream (a progress notification, then the
  *               response) instead of JSON.
  * Requests are saved as LOG_DIR/k.req (HTTP: headers and body) or appended to LOG_DIR/stdio.log
- * (one line each). LOG_DIR/ledger gets a line per call of a tool that is not read-only, written
+ * (one line each). A stdio server appends its pid to LOG_DIR/pids and its working directory to
+ * LOG_DIR/cwd when it starts, and FAKE_MCP_TOKEN's value, when set, to LOG_DIR/env. LOG_DIR/ledger gets a line per call of a tool that is not read-only, written
  * before it answers. Its tools (tools/list in two pages):
  *   echo        read-only: "echo: ARGUMENTS"
  *   write_note  appends to the ledger: "noted"
@@ -351,6 +352,26 @@ static int stdio_main(void) {
     size_t cap = 0;
     ssize_t n;
     FILE *logf;
+    {
+        char cwd[1024];
+        const char *token = getenv("FAKE_MCP_TOKEN");
+        FILE *f;
+        (void)snprintf(path, sizeof path, "%s/pids", log_dir);
+        if ((f = fopen(path, "a"))) {
+            fprintf(f, "%ld\n", (long)getpid());
+            fclose(f);
+        }
+        (void)snprintf(path, sizeof path, "%s/cwd", log_dir);
+        if (getcwd(cwd, sizeof cwd) && (f = fopen(path, "a"))) {
+            fprintf(f, "%s\n", cwd);
+            fclose(f);
+        }
+        (void)snprintf(path, sizeof path, "%s/env", log_dir);
+        if (token && (f = fopen(path, "a"))) {
+            fprintf(f, "%s\n", token);
+            fclose(f);
+        }
+    }
     (void)snprintf(path, sizeof path, "%s/stdio.log", log_dir);
     while ((n = getline(&line, &cap, stdin)) > 0 && time(NULL) < deadline) {
         int status, session;

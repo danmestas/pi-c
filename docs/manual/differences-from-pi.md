@@ -91,8 +91,10 @@ here.
   are kept in pic's database with their headers sealed, not in `mcp.json`, and the tool list is the
   one saved when a server was added or listed, so a request connects to nothing until a call. pic
   speaks the current MCP revision (2026-07-28) first and Pi's 2025 handshake as the fallback. A
-  read-only tool runs again after a crash and any other becomes "outcome unknown". Not yet: stdio
-  servers, `/mcp`, sign-in (OAuth), resources, exposure other than `hidden` (every other tool is
+  read-only tool runs again after a crash and any other becomes "outcome unknown". A stdio server
+  runs for one request, not for the session. A trusted project's `.mcp.json` and `.pic/mcp.json`
+  are read in place of Pi's `.pi/mcp.json`; a project server's tools are offered once it has been
+  listed. Not yet: sign-in (OAuth), resources, exposure other than `hidden` (every other tool is
   declared, as Pi's `direct`), and `--no-mcp` ([MCP servers](mcp.md)).
 - Pi's RPC mode is reachable only by the process that started it. pic also takes steers, follow-ups
   and aborts from any process (`pic send`) and shows a running conversation to any number of

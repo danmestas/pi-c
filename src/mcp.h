@@ -11,11 +11,18 @@
 
 #include "rpc.h"
 
-/* Registers the tools of every enabled server from their saved lists, with the tool registry.
- * The number registered, or -1 when ~/.pic/pic.sqlite cannot be read. */
-int pic_mcp_register(void);
+/* Registers the tools of every enabled server from their saved lists, with the tool registry: the
+ * user's, and a trusted WORKSPACE's own (.mcp.json, then .pic/mcp.json; NULL: none), which replace
+ * the user's of the same name. The number registered, or -1 when ~/.pic/pic.sqlite cannot be read. */
+int pic_mcp_register(const char *workspace);
 
-/* pic mcp add | add-json | list | get | remove | call: the process's exit status. */
-int pic_mcp_command(int argc, char **argv);
+/* pic mcp add | add-json | list | get | remove | call in WORKSPACE (NULL: the current directory):
+ * the process's exit status. */
+int pic_mcp_command(int argc, char **argv, const char *workspace);
+
+/* The RPC commands: get_mcp_servers, add_mcp_server, remove_mcp_server, refresh_mcp_servers,
+ * set_mcp_server_enabled. */
+extern const pic_rpc_command pic_get_mcp_servers_rpc, pic_add_mcp_server_rpc, pic_remove_mcp_server_rpc,
+    pic_refresh_mcp_servers_rpc, pic_set_mcp_server_enabled_rpc;
 
 #endif

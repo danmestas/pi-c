@@ -9,9 +9,15 @@
 
 #include "width.h"
 
+/* How links reach the terminal (tui_md_opts.links, tui_hyperlinks_supported). DRAWN: the link text is an OSC 8
+ * hyperlink and a markdown link's url is not printed. TEXT, for a terminal with no OSC 8 that opens a URL it can
+ * see (Apple's Terminal): the url is printed after the text and both are marked with OSC 8 all the same, so pic
+ * knows the link under a click; the renderer drops the sequences (tui_render_hide_links). OFF: neither. */
+enum { TUI_LINKS_OFF, TUI_LINKS_DRAWN, TUI_LINKS_TEXT };
+
 typedef struct {
     const char *base; /* SGR set again after every style change; NULL or "": none */
-    int links;        /* link text is an OSC 8 hyperlink (and the url is not printed) */
+    int links;        /* TUI_LINKS_* */
     int preserve;     /* a user message: list markers and backslashes stay as typed */
 } tui_md_opts;
 
@@ -33,14 +39,15 @@ int tui_markdown_line(const char *line, size_t len, int *fence, size_t cols, con
  * below, every row padded to cols. */
 int tui_user_message_lines(const char *text, size_t cols, int links, tui_lines *out);
 
-/* Whether to draw OSC 8 hyperlinks. MODE is the hyperlinks setting: "on",
- * "off", or "auto" (NULL too): on unless the terminal is known to show the
- * sequence or to drop it (TERM dumb or linux, Apple Terminal, GNU screen);
- * inside tmux only from tmux 3.4, which passes links on. */
+/* How to draw links, a TUI_LINKS_*. MODE is the hyperlinks setting: "on"
+ * (DRAWN), "off", or "auto" (NULL too): DRAWN unless the terminal is known to
+ * show the sequence or to drop it (TERM dumb or linux, GNU screen: OFF; Apple
+ * Terminal, which swallows it: TEXT); inside tmux only from tmux 3.4, which
+ * passes links on. */
 int tui_hyperlinks_supported(const char *mode);
 
-/* Turns links in tool output and bare URLs and paths on or off, and sets the
- * directory relative paths resolve against (the workspace; NULL: the current
+/* Turns the marking of links in tool output and bare URLs and paths on or off
+ * (their visible text is the same either way), and sets the directory relative paths resolve against (the workspace; NULL: the current
  * directory). Markdown links follow tui_md_opts.links. */
 void tui_links_set(int on, const char *base);
 int tui_links_on(void);
