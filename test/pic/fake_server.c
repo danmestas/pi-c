@@ -11,6 +11,8 @@
  *   cut:FILE:N          200, chunked, the first N bytes of FILE, then close
  *   hang:FILE:N         200, chunked, the first N bytes of FILE, then hold
  *   slow:FILE:MS        200, chunked, FILE in 97-byte chunks MS apart
+ *   gate:FILE:N:PATH    200, chunked, the first N bytes of FILE, then the rest once PATH exists
+ *                       (a reply that lasts until the test says, not for a time)
  *   at:PATH=SPEC        SPEC (any of the above) for every request whose path is PATH,
  *                       before and apart from the numbered specs: free checks such as
  *                       GET /api/v1/key, /user/balance and /v1/models, which arrive together
@@ -209,10 +211,22 @@ static void respond(int fd, const char *spec) {
         size_t limit = (size_t)-1;
         int gap_ms = 0;
         const char *last = strrchr(rest, ':');
+        char gate[1024] = "";
+        size_t whole;
         static const char head[] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nrequest-id: req_fake\r\n"
                                    "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
         if (strcmp(kind, "sse") == 0) {
             (void)snprintf(file, sizeof file, "%s", rest);
+        } else if (strcmp(kind, "gate") == 0) {
+            const char *mid;
+            (void)snprintf(gate, sizeof gate, "%s", last ? last + 1 : "");
+            for (mid = last ? last - 1 : rest; mid > rest && *mid != ':'; mid--) {
+            }
+            if (!last || mid <= rest) {
+                die("bad spec");
+            }
+            (void)snprintf(file, sizeof file, "%.*s", (int)(mid - rest), rest);
+            limit = strtoul(mid + 1, NULL, 10);
         } else {
             if (!last) {
                 die("bad spec");
@@ -225,12 +239,26 @@ static void respond(int fd, const char *spec) {
             }
         }
         body = slurp(file, &len);
+        whole = len;
         if (limit < len) {
             len = limit;
         }
         if (send_all(fd, head, sizeof head - 1) != 0 || send_chunks(fd, body, len, gap_ms) != 0) {
             free(body);
             return;
+        }
+        if (gate[0]) {
+            while (access(gate, F_OK) != 0 && time(NULL) < deadline) {
+                char sink[256];
+                struct pollfd p = {fd, POLLIN, 0};
+                if (poll(&p, 1, 50) > 0 && recv(fd, sink, sizeof sink, 0) <= 0) {
+                    free(body);
+                    return; /* the client went away */
+                }
+            }
+            if (send_chunks(fd, body + len, whole - len, 0) == 0) {
+                (void)send_all(fd, "0\r\n\r\n", 5);
+            }
         }
         free(body);
         if (strcmp(kind, "sse") == 0 || strcmp(kind, "slow") == 0) {

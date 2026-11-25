@@ -3770,6 +3770,7 @@ static int run_requests(pic_store *s, const char *workspace, pic_provider *provi
             }
         }
         if (submission == 0) {
+            pic_fault("run-end"); /* the last look at the inbox was taken; the conversation is still held */
             if (any_failed) {
                 (void)snprintf(s->err, sizeof s->err, "%s", failure);
             } else if (nskip) {

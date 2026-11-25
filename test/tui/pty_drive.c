@@ -3,9 +3,15 @@
  *   send TEXT       write TEXT (\r \n \t \e \xHH escapes) to the terminal
  *   expect TEXT     wait (up to 30 s) until TEXT appears in the output
  *                   received since the last expect; fail otherwise
+ *   expectraw TEXT  expect, on the bytes as written, escapes included (\e \xHH as for send):
+ *                   "expectraw \e[2J" waits for the next full repaint
+ *   seen TEXT       wait (up to 30 s) until TEXT has appeared anywhere in the output, before
+ *                   the last expect too; what the next expect looks at is unchanged (two
+ *                   things that both happen, in either order)
  *   wait MS         pause
  *   waitfile PATH   wait (up to 30 s) until PATH exists; a leading $NAME/
  *                   is that environment variable (a condition, not a pause)
+ *   touch PATH      create PATH, for a helper waiting on it (a gate: fake_server)
  *   size COLS ROWS  resize the terminal (SIGWINCH reaches the program)
  *   signal NUM      send the program signal NUM; it is then expected to die of it
  *   answer off      stop answering queries: a terminal that answers nothing
@@ -258,6 +264,41 @@ int main(int argc, char **argv) {
                     return 1;
                 }
             }
+        } else if (strncmp(line, "expectraw ", 10) == 0) {
+            long until = now_ms() + patience(30000);
+            size_t wn = unescape(line + 10, out);
+            for (;;) {
+                size_t at = mark;
+                while (wn && at + wn <= seen_len && memcmp(seen + at, out, wn) != 0) {
+                    at++;
+                }
+                if (wn && at + wn <= seen_len) {
+                    mark = at + wn;
+                    break;
+                }
+                if (now_ms() > until || !pump(100)) {
+                    fprintf(stderr, "pty_drive: never saw \"%s\"\n", line + 10);
+                    kill(pid, SIGKILL);
+                    return 1;
+                }
+            }
+        } else if (strncmp(line, "seen ", 5) == 0) {
+            long until = now_ms() + patience(30000);
+            size_t was = mark;
+            for (;;) {
+                int hit;
+                mark = 0;
+                hit = contains(line + 5);
+                mark = was;
+                if (hit) {
+                    break;
+                }
+                if (now_ms() > until || !pump(100)) {
+                    fprintf(stderr, "pty_drive: never saw \"%s\"\n", line + 5);
+                    kill(pid, SIGKILL);
+                    return 1;
+                }
+            }
         } else if (strncmp(line, "waitfile ", 9) == 0) {
             char path[4096];
             const char *want = line + 9, *slash = strchr(want, '/');
@@ -275,6 +316,14 @@ int main(int argc, char **argv) {
                     return 1;
                 }
             }
+        } else if (strncmp(line, "touch ", 6) == 0) {
+            int fd = open(line + 6, O_WRONLY | O_CREAT, 0600);
+            if (fd < 0) {
+                fprintf(stderr, "pty_drive: cannot create \"%s\"\n", line + 6);
+                kill(pid, SIGKILL);
+                return 1;
+            }
+            close(fd);
         } else if (strncmp(line, "wait ", 5) == 0) {
             long until = now_ms() + atol(line + 5);
             while (now_ms() < until) {

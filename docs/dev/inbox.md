@@ -57,6 +57,16 @@ rollback also puts back `pic_store.running`, which a follow-up's admission may h
 follow-up with no admitted request (and no just-answered one of this process) stays pending, and so
 do the rows behind it, keeping commit order.
 
+A sender that finds the conversation running (a request admitted, or its lease held) starts no
+run: the running one takes the message. One accepted after the run's last look and before it lets
+go would then wait for good, so `pic_unlease` ends with `pic_inbox_released`: each delivery look
+records the last row it saw (`pic_store.inbox_seen`, read in the look's own transaction), and when
+a process that ran a request of the conversation lets go, a pending prompt after that row (not a
+loop's fire, which has its own start) gets a `pic run --session` through the starter the
+composition root registers (`pic_peer_wake`, off with `grapevine.wake`). Any sender after the
+release sees nothing running and starts one itself; two starts find one lease, and the second run
+finds nothing to do.
+
 A crash before the delivery commits leaves the row pending for the conversation's next owner; after
 it, the queued message recovers as any does. A delivered abort is itself the record of a cancel to
 make: until the loop journals the cancel, the row (`state` delivered, `target` the admitted
