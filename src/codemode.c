@@ -34,6 +34,7 @@
 #include "image.h"
 #include "platform.h"
 #include "quickjs.h"
+#include "rpc.h"
 #include "sqlite3.h"
 #include "userdb.h"
 
@@ -870,6 +871,54 @@ static char *cm_run(void *state, const char *workspace, const char *tool, const 
 }
 
 static int cm_by_default(void) { return cm_on(); }
+
+/* set_codemode {enabled}: on or off for this process and what it starts (PIC_CODEMODE), and for the
+ * open conversation, whose tools were fixed at its first request: codemode joins them or leaves. */
+static int cm_rpc_set(pic_rpc_call *c) {
+    char *v = pic_rpc_text(c, "$.enabled");
+    int on = v && (strcmp(v, "1") == 0 || strcmp(v, "true") == 0), rc = 0;
+    free(v);
+    if (setenv("PIC_CODEMODE", on ? "on" : "off", 1) != 0) {
+        (void)snprintf(c->err, sizeof c->err, "cannot set PIC_CODEMODE");
+        return -1;
+    }
+    if (c->s && c->session && c->session[0]) {
+        sqlite3_stmt *q = NULL;
+        if (pic_begin(c->s) != 0) {
+            (void)snprintf(c->err, sizeof c->err, "%s", c->s->err);
+            return -1;
+        }
+        rc = sqlite3_prepare_v2(c->s->db,
+                                on ? "UPDATE pic_session SET tools = json_insert(tools, '$[#]', json(?2)) WHERE id = ?1"
+                                     " AND tools IS NOT NULL AND NOT EXISTS (SELECT 1 FROM json_each(tools)"
+                                     " WHERE json_extract(value, '$.name') = 'codemode')"
+                                   : "UPDATE pic_session SET tools = (SELECT json_group_array(json(value)) FROM json_each(tools)"
+                                     " WHERE json_extract(value, '$.name') IS NOT 'codemode') WHERE id = ?1 AND tools IS NOT NULL",
+                                -1, &q, NULL) == SQLITE_OK
+                 ? 0
+                 : -1;
+        if (rc == 0) {
+            sqlite3_bind_text(q, 1, c->session, -1, SQLITE_STATIC);
+            if (on) {
+                sqlite3_bind_text(q, 2, pic_codemode_tool.schema, -1, SQLITE_STATIC);
+            }
+            rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
+        }
+        if (rc != 0) {
+            (void)snprintf(c->err, sizeof c->err, "sql: %s", sqlite3_errmsg(c->s->db));
+        }
+        sqlite3_finalize(q);
+        if (rc != 0 || pic_commit(c->s) != 0) {
+            pic_rollback(c->s);
+            return -1;
+        }
+    }
+    c->data = strdup(on ? "{\"enabled\":true}" : "{\"enabled\":false}");
+    return c->data ? 0 : -1;
+}
+
+const pic_rpc_command pic_set_codemode_rpc = {"set_codemode", "codemode on or off for this session, the open conversation included",
+                                              0, cm_rpc_set};
 
 pic_tool_def pic_codemode_tool = {"codemode", cm_schema_bare, 0, 0, PIC_TIER_BUNDLED, 0, cm_by_default, cm_run, NULL};
 

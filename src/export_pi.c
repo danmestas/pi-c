@@ -169,10 +169,16 @@ static const char entries_tail[] =
     "   coalesce(json(pic_content(e.seq,e.body,'pi',1,0)),json_array(json_object('type','text','text',e.body))),"
     "   'timestamp',e.created_ms)) END"
     " WHEN 'tool_result' THEN json_object('type','message','id',CAST(e.seq AS TEXT),'parentId',CAST(e.parent_seq AS TEXT),"
-    "   'timestamp'," ISO("e.created_ms") ",'message',json_object('role','toolResult','toolCallId',f.call_id,"
+    "   'timestamp'," ISO("e.created_ms") ",'message',json_patch(json_object('role','toolResult','toolCallId',f.call_id,"
     "   'toolName',f.tool,'content',coalesce(json(pic_content(e.seq,e.body,'pi',1,0)),"
     "   json_array(json_object('type','text','text',e.body))),"
-    "   'isError',json(iif(f.is_error,'true','false')),'timestamp',e.created_ms))"
+    "   'isError',json(iif(f.is_error,'true','false')),'timestamp',e.created_ms),"
+    /* Pi's nestedCalls: the calls a tool made (codemode's script), when it made any. */
+    "   coalesce((SELECT json_object('nestedCalls',json_object('calls',json_group_array(json_object('id',n.call_id,"
+    "   'name',n.tool,'status',CASE WHEN n.state='done' AND NOT n.is_error THEN 'ok' WHEN n.state IN"
+    "   ('intent','started','unknown') THEN 'unfinished' ELSE 'error' END)),'complete',"
+    "   json(iif(sum(n.state IN ('intent','started','unknown'))=0,'true','false'))))"
+    "   FROM (SELECT * FROM pic_nested_effect WHERE parent_id=f.id ORDER BY position) n HAVING count(*)>0),'{}')))"
     " WHEN 'instructions' THEN json_object('type','custom_message','id',CAST(e.seq AS TEXT),"
     "   'parentId',CAST(e.parent_seq AS TEXT),'timestamp'," ISO("e.created_ms") ",'customType','pic.' || e.kind,"
     "   'content',e.body,'display',json('false'))"
@@ -202,6 +208,24 @@ static const char entries_tail2[] =
     " WHERE e.seq > ?2 AND e.seq < (SELECT seq FROM cut) ORDER BY e.seq";
 
 static char entries_sql[sizeof entries_head + sizeof bash_cte + sizeof entries_tail + sizeof entries_tail2];
+
+/* A journal a narrow open reads (pic remote) may have no pic_nested_effect (store.c makes it
+ * additively): an empty one of this connection stands in, so the entries read none. */
+static void pi_nested_table(sqlite3 *db) {
+    sqlite3_stmt *q = NULL;
+    int has = 1;
+    if (sqlite3_prepare_v2(db, "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'pic_nested_effect'", -1, &q,
+                           NULL) == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW) {
+        has = sqlite3_column_int(q, 0) > 0;
+    }
+    sqlite3_finalize(q);
+    if (!has) {
+        (void)sqlite3_exec(db,
+                           "CREATE TEMP TABLE IF NOT EXISTS pic_nested_effect(parent_id INTEGER, position INTEGER, call_id TEXT,"
+                           " tool TEXT, state TEXT, is_error INTEGER)",
+                           NULL, NULL, NULL);
+    }
+}
 
 /* Where the lines go: a file (appended), standard output, or rows of
  * picu_pi_session_line in ~/.pic/pic.sqlite. Each knows what it already
@@ -328,6 +352,7 @@ static int export_lines(pic_store *s, pi_sink *k, const char *cwd, const char *i
             sqlite3_finalize(h);
         }
     }
+    pi_nested_table(s->db);
     (void)snprintf(entries_sql, sizeof entries_sql, "%s%s%s%s", entries_head, bash_cte, entries_tail, entries_tail2);
     if (rc == 0 && sqlite3_prepare_v2(s->db, entries_sql, -1, &q, NULL) != SQLITE_OK) {
         (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
@@ -519,6 +544,7 @@ char *pic_pi_entries(pic_store *s, const char *session) {
     sqlite3_stmt *q = NULL;
     sqlite3_str *out;
     int step, first = 1;
+    pi_nested_table(s->db);
     (void)snprintf(entries_sql, sizeof entries_sql, "%s%s%s%s", entries_head, bash_cte, entries_tail, entries_tail2);
     if (sqlite3_prepare_v2(s->db, entries_sql, -1, &q, NULL) != SQLITE_OK) {
         (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));

@@ -52,7 +52,29 @@ printf '%s' "$desc" | grep -q '^Run JavaScript that calls other tools' || fail "
 printf '%s' "$desc" | grep -qF 'read(args: { limit?: number; offset?: number; path: string; }): Promise<string>;' ||
     printf '%s' "$desc" | grep -qF 'read(args: {' || fail "on: no read declaration: $desc"
 printf '%s' "$desc" | grep -qF '### `codemode`' && fail "on: codemode lists itself"
+"$PIC" settings | grep -q '^codemode' || fail "on: codemode is not among the settings"
 "$PIC" settings --unset codemode
+
+# set_codemode (the terminal's /codemode): this process and what it starts, and the open
+# conversation, whose frozen tools gain codemode or lose it.
+fresh switch
+printf 'text first\n' > "$T/switch.script"
+pic submit job-1 'go' > /dev/null
+pic run --script "$T/switch.script" 2> /dev/null || fail "switch: run"
+sid=$(sqlite3 "$DB" 'SELECT session_id FROM pic_submission')
+declared() { sqlite3 "$DB" "SELECT count(*) FROM pic_session, json_each(tools) WHERE json_extract(value, '\$.name') = 'codemode'"; }
+[ "$(declared)" = 0 ] || fail "switch: declared before"
+printf '{"id":"c1","type":"set_codemode","enabled":true}\n' | perl -e 'alarm 30; exec @ARGV' \
+    "$PIC" --db "$DB" --workspace "$WS" --mode rpc --session "$sid" > "$T/switch.out" 2>&1 || true
+grep -q '"id":"c1","type":"response","command":"set_codemode","success":true,"data":{"enabled":true}' "$T/switch.out" ||
+    fail "switch: on: $(cat "$T/switch.out")"
+[ "$(declared)" = 1 ] || fail "switch: not declared after set_codemode"
+printf '{"id":"c2","type":"set_codemode","enabled":false}\n' | perl -e 'alarm 30; exec @ARGV' \
+    "$PIC" --db "$DB" --workspace "$WS" --mode rpc --session "$sid" > "$T/switch.out" 2>&1 || true
+grep -q '"success":true,"data":{"enabled":false}' "$T/switch.out" || fail "switch: off: $(cat "$T/switch.out")"
+[ "$(declared)" = 0 ] || fail "switch: still declared after set_codemode off"
+pic check > /dev/null || fail "switch: integrity"
+printf 'PASS: set_codemode switches the open conversation\n'
 export PIC_CODEMODE=on
 printf 'PASS: the setting turns it on, and it lists the tools in play\n'
 
@@ -68,7 +90,12 @@ has "$(printf '<console_output>\nn number\n</console_output>')" basic
 [ "$(sqlite3 "$DB" "SELECT group_concat(position || ' ' || tool || ' ' || state || ' ' || call_id, ',') FROM pic_nested_effect")" = \
     '1 bash done toolu_fake_0_0/1,2 read done toolu_fake_0_0/2' ] || fail "basic: nested: $(sqlite3 "$DB" 'SELECT * FROM pic_nested_effect')"
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_entry WHERE kind = 'tool_result'")" = 1 ] || fail "basic: inner results reached the transcript"
-printf 'PASS: a script runs its calls nested, at once, with Pi'"'"'s result\n'
+sid=$(sqlite3 "$DB" 'SELECT session_id FROM pic_submission')
+printf '{"id":"m1","type":"get_messages"}\n' | perl -e 'alarm 30; exec @ARGV' \
+    "$PIC" --db "$DB" --workspace "$WS" --mode rpc --session "$sid" > "$T/basic.rpc" 2>&1 || true
+grep -qF '"nestedCalls":{"calls":[{"id":"toolu_fake_0_0/1","name":"bash","status":"ok"},{"id":"toolu_fake_0_0/2","name":"read","status":"ok"}],"complete":true}' \
+    "$T/basic.rpc" || fail "basic: no nestedCalls on the tool result: $(grep -o 'toolResult.\{0,300\}' "$T/basic.rpc" | head -1)"
+printf 'PASS: a script runs its calls nested, at once, with Pi'"'"'s result and nestedCalls\n'
 
 # Events: the inner calls with Pi's parentToolCallId.
 fresh events

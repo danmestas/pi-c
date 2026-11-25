@@ -102,10 +102,21 @@ static void text_clear(app_text *t) {
     }
 }
 
+/* A call a codemode script made (its parentToolCallId is the block's): one line of the block. */
+typedef struct {
+    char id[128];
+    char *what; /* the tool and its arguments, cut for the row */
+    int state;
+    long start_ms, ms;
+} nestcall;
+
 /* A tool call: shown as a block from its start until it is committed. */
 typedef struct {
     char id[96], name[32];
-    char *title, *diff, *output, *content; /* content: write's text */
+    char *title, *diff, *output, *content; /* content: write's text, codemode's script */
+    char *calls;                           /* codemode: its calls' lines, from nested */
+    nestcall *nested;
+    int nnested;
     int state;
     long start_ms, took_ms;
 } toolblk;
@@ -2169,12 +2180,17 @@ static void block_free(toolblk *b) {
     free(b->diff);
     free(b->output);
     free(b->content);
+    free(b->calls);
+    for (int i = 0; i < b->nnested; i++) {
+        free(b->nested[i].what);
+    }
+    free(b->nested);
     memset(b, 0, sizeof *b);
 }
 
 static void block_lines(const toolblk *b, int expanded, size_t cols, tui_lines *out) {
     tui_tool t = {b->name, b->title ? b->title : "", b->diff, b->output, b->state,
-                  b->state == TUI_TOOL_PENDING ? now_ms() - b->start_ms : b->took_ms, b->content};
+                  b->state == TUI_TOOL_PENDING ? now_ms() - b->start_ms : b->took_ms, b->content, b->calls};
     (void)tui_tool_lines(&t, expanded, cols > 2 ? cols : 2, out);
 }
 
@@ -2186,7 +2202,7 @@ static void blocks_flush(app *a, int force) {
     while (n < a->nblocks && (a->blocks[n].state != TUI_TOOL_PENDING || force)) {
         if (a->blocks[n].state != TUI_TOOL_PENDING) {
             const toolblk *b = &a->blocks[n];
-            tui_tool t = {b->name, b->title ? b->title : "", b->diff, b->output, b->state, b->took_ms, b->content};
+            tui_tool t = {b->name, b->title ? b->title : "", b->diff, b->output, b->state, b->took_ms, b->content, b->calls};
             commit_tool(a, &t);
         }
         block_free(&a->blocks[n]);
@@ -2351,9 +2367,112 @@ static char *edit_diff(app *a, const char *ev) {
     return all.buf;
 }
 
+/* The pending block of call ID, or NULL. */
+static toolblk *pending_block(app *a, const char *id) {
+    for (int i = 0; id && i < a->nblocks; i++) {
+        if (a->blocks[i].state == TUI_TOOL_PENDING && strcmp(a->blocks[i].id, id) == 0) {
+            return &a->blocks[i];
+        }
+    }
+    return NULL;
+}
+
+/* B's calls as lines (Pi's codemode row): a mark, the tool and its arguments, how long it took. */
+static void nested_lines(toolblk *b) {
+    app_text t = {NULL, 0, 0};
+    for (int i = 0; i < b->nnested; i++) {
+        const nestcall *c = &b->nested[i];
+        char dur[32] = "";
+        static const char *const marks[] = {"\xe2\x80\xa6", "\xe2\x9c\x93", "\xe2\x9c\x97"};
+        if (c->state != TUI_TOOL_PENDING) {
+            if (c->ms < 1000) {
+                (void)snprintf(dur, sizeof dur, " %ldms", c->ms);
+            } else {
+                (void)snprintf(dur, sizeof dur, " %.1fs", (double)c->ms / 1000.0);
+            }
+        }
+        (void)(text_add(&t, marks[c->state], strlen(marks[c->state])) || text_add(&t, " ", 1) ||
+               text_add(&t, c->what, strlen(c->what)) || text_add(&t, dur, strlen(dur)) || text_add(&t, "\n", 1));
+    }
+    free(b->calls);
+    b->calls = t.buf;
+}
+
+/* A call a script made: a line of its script's block, not a block of its own (Pi's renderer). */
+static int nested_event(app *a, const char *ev, int start) {
+    char *parent = jget(a, ev, "$.parentToolCallId"), *id = jget(a, ev, "$.toolCallId");
+    toolblk *b = pending_block(a, parent);
+    int handled = parent != NULL;
+    if (b && id && start) {
+        nestcall *grown = realloc(b->nested, (size_t)(b->nnested + 1) * sizeof *grown);
+        char *name = jget(a, ev, "$.toolName"), *args = jget(a, ev, "$.args"), what[200];
+        if (grown) {
+            nestcall *c = &grown[b->nnested];
+            b->nested = grown;
+            memset(c, 0, sizeof *c);
+            (void)snprintf(c->id, sizeof c->id, "%s", id);
+            (void)snprintf(what, sizeof what, "%s %.80s%s", name ? name : "tool", args ? args : "",
+                           args && strlen(args) > 80 ? "..." : "");
+            c->what = strdup(what);
+            c->start_ms = now_ms();
+            if (c->what) {
+                b->nnested++;
+            }
+        }
+        free(name);
+        free(args);
+    } else if (b && id) {
+        for (int i = 0; i < b->nnested; i++) {
+            if (strcmp(b->nested[i].id, id) == 0 && b->nested[i].state == TUI_TOOL_PENDING) {
+                b->nested[i].state = jnum(a, ev, "$.isError") ? TUI_TOOL_ERROR : TUI_TOOL_OK;
+                b->nested[i].ms = now_ms() - b->nested[i].start_ms;
+            }
+        }
+    }
+    if (b) {
+        nested_lines(b);
+    }
+    free(parent);
+    free(id);
+    return handled;
+}
+
+/* /codemode [on|off]: switches the codemode tool for this session (PIC_CODEMODE for the requests
+ * this terminal starts) and the open conversation (set_codemode). */
+static void codemode_switch(app *a, const char *arg) {
+    const char *env = getenv("PIC_CODEMODE");
+    char err[256], *data;
+    int on;
+    if (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0) {
+        on = strcmp(arg, "on") == 0;
+    } else if (*arg) {
+        notice(a, RED, "/codemode takes on or off, or nothing to switch it");
+        return;
+    } else if (env && *env) {
+        on = !(strcmp(env, "on") == 0 || strcmp(env, "true") == 0);
+    } else {
+        char *set = cl_setting("codemode");
+        on = !(set && strcmp(set, "true") == 0);
+        free(set);
+    }
+    if (!(data = cl_ask("set_codemode", on ? "\"enabled\":true" : "\"enabled\":false", err, sizeof err))) {
+        notice(a, RED, "codemode: %s", err);
+        return;
+    }
+    free(data);
+    notice(a, DIM, on ? "codemode on for this session: the model can run scripts that call the other tools"
+                      : "codemode off for this session");
+}
+
 static void tool_start(app *a, const char *ev) {
-    char *name = jget(a, ev, "$.toolName"), *id = jget(a, ev, "$.toolCallId"), title[1024];
-    toolblk *grown = realloc(a->blocks, (size_t)(a->nblocks + 1) * sizeof *grown), *b;
+    char *name, *id, title[1024];
+    toolblk *grown, *b;
+    if (nested_event(a, ev, 1)) {
+        return;
+    }
+    name = jget(a, ev, "$.toolName");
+    id = jget(a, ev, "$.toolCallId");
+    grown = realloc(a->blocks, (size_t)(a->nblocks + 1) * sizeof *grown);
     if (grown) {
         a->blocks = grown;
         b = &a->blocks[a->nblocks++];
@@ -2363,7 +2482,9 @@ static void tool_start(app *a, const char *ev) {
         tool_title(a, ev, b->name, title, sizeof title);
         b->title = strdup(title);
         b->diff = strcmp(b->name, "edit") == 0 ? edit_diff(a, ev) : NULL;
-        b->content = strcmp(b->name, "write") == 0 ? jget(a, ev, "$.args.content") : NULL;
+        b->content = strcmp(b->name, "write") == 0      ? jget(a, ev, "$.args.content")
+                     : strcmp(b->name, "codemode") == 0 ? jget(a, ev, "$.args.script")
+                                                        : NULL;
         b->start_ms = now_ms();
     }
     free(name);
@@ -2371,8 +2492,13 @@ static void tool_start(app *a, const char *ev) {
 }
 
 static void tool_end(app *a, const char *ev) {
-    char *id = jget(a, ev, "$.toolCallId"), *result = jget(a, ev, "$.result.content[0].text");
+    char *id, *result;
     toolblk *b = NULL;
+    if (nested_event(a, ev, 0)) {
+        return;
+    }
+    id = jget(a, ev, "$.toolCallId");
+    result = jget(a, ev, "$.result.content[0].text");
     for (int i = 0; i < a->nblocks; i++) {
         if (a->blocks[i].state == TUI_TOOL_PENDING && (!id || !a->blocks[i].id[0] || strcmp(a->blocks[i].id, id) == 0)) {
             b = &a->blocks[i];
@@ -2671,7 +2797,13 @@ static void on_event(app *a, const char *ev) {
         }
         free(cmd);
     } else if (strcmp(type, "tool_execution_update") == 0) {
-        char *id = jget(a, ev, "$.toolCallId"), *part = jget(a, ev, "$.partialResult.content[0].text");
+        char *id = jget(a, ev, "$.toolCallId"), *part = jget(a, ev, "$.partialResult.content[0].text"),
+             *parent = jget(a, ev, "$.parentToolCallId");
+        if (parent) { /* a script's call: its row is a line of the script's */
+            free(part);
+            part = NULL;
+        }
+        free(parent);
         for (int i = 0; part && i < a->nblocks; i++) {
             if (a->blocks[i].state == TUI_TOOL_PENDING && (!id || !a->blocks[i].id[0] || strcmp(a->blocks[i].id, id) == 0)) {
                 free(a->blocks[i].output);
@@ -7486,6 +7618,7 @@ static const struct {
     {"logout", "[PROVIDER]", "remove PROVIDER's stored sign-in or API key; without one, /auth"},
     {"key", "", "the same as /auth"},
     {"mcp", "[add ARGS]", "the MCP servers, their state and tools; add takes pic mcp add's arguments"},
+    {"codemode", "[on|off]", "switch the codemode tool (scripts that call the other tools) for this session"},
     {"mouse", "[on|off]", "capture the mouse in fullscreen or leave it to the terminal, for this session (alt+m)"},
     {"hotkeys", "", "show keyboard shortcuts"},
     {"help", "[TOPIC]", "keys and commands, or a topic of the manual (pic help)"},
@@ -10159,6 +10292,8 @@ static void app_command(app *a, char *line) {
         au_open(a, NULL);
     } else if (strcmp(line, "/mcp") == 0) {
         mc_command(a, arg);
+    } else if (strcmp(line, "/codemode") == 0) {
+        codemode_switch(a, arg);
     } else if (strcmp(line, "/loop") == 0) {
         wk_command(a, arg);
     } else if (strcmp(line, "/stop") == 0) {

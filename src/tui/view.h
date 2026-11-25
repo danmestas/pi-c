@@ -46,7 +46,9 @@ typedef struct {
     const char *output; /* the result text; NULL while pending */
     int state;
     long ms; /* elapsed so far (pending) or how long it took; < 0: unknown */
-    const char *content; /* write: the text written, shown in place of the result (Pi's write renderer) */
+    const char *content; /* write: the text written, shown in place of the result (Pi's write renderer);
+                          * codemode: its script */
+    const char *calls;   /* codemode: one line per call its script made, "MARK NAME ARGS DURATION", or NULL */
 } tui_tool;
 
 /* A tool call as a block of lines for cols columns, appended to out: a header
@@ -56,6 +58,10 @@ typedef struct {
  * the first 10 of other output (24 of a diff), with "... (N more lines, ctrl+o
  * to expand)" (", T total" for content). 0, or -1 (out of memory). */
 int tui_tool_lines(const tui_tool *t, int expanded, size_t cols, tui_lines *out);
+/* Pi's codemode row (tui_tool_lines gives a codemode call to it): its script (10 lines collapsed),
+ * the calls it made with their status (the last 8), its output without the "Script completed"
+ * header (5 lines), and Elapsed or Took. */
+int tui_codemode_lines(const tui_tool *t, int expanded, size_t cols, tui_lines *out);
 
 typedef struct {
     long long in, out, cache_read, cache_write, context;

@@ -14,5 +14,7 @@ void pic_codemode_prepare(void);
 /* The worker: `pic __codemode-worker`, exec'd by a script's call with no environment and nothing
  * open but descriptor 3, its socket to the call. Returns the exit status. */
 int pic_codemode_worker(void);
+/* set_codemode {"enabled": true|false}: the terminal's /codemode. */
+extern const struct pic_rpc_command pic_set_codemode_rpc;
 
 #endif

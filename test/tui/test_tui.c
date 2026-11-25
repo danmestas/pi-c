@@ -1000,6 +1000,7 @@ static void plain(const char *s, char *out, size_t cap)
     out[o] = '\0';
 }
 
+static char *plain_lines(const tui_lines *l);
 static void plain_line_is(const char *what, const tui_lines *l, size_t i, const char *want)
 {
     char p[512];
@@ -1055,7 +1056,7 @@ static void test_view(void)
     pass("view: edit diff");
 
     {
-        tui_tool t = {"edit", "t.txt", "-x\n+y", "Successfully replaced 1 block(s) in t.txt.", TUI_TOOL_OK, 4200, NULL};
+        tui_tool t = {"edit", "t.txt", "-x\n+y", "Successfully replaced 1 block(s) in t.txt.", TUI_TOOL_OK, 4200, NULL, NULL};
         tui_tool_lines(&t, 0, 40, &l);
         plain_line_is("edit header", &l, 0, "\xe2\x9c\x93 edit t.txt");
         plain_line_is("diff removed", &l, 1, "  -x");
@@ -1067,7 +1068,7 @@ static void test_view(void)
         tui_lines_clear(&l);
     }
     {
-        tui_tool t = {"bash", "$ seq 1 12", NULL, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n", TUI_TOOL_OK, 300, NULL};
+        tui_tool t = {"bash", "$ seq 1 12", NULL, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n", TUI_TOOL_OK, 300, NULL, NULL};
         tui_tool_lines(&t, 0, 60, &l);
         plain_line_is("bash header", &l, 0, "\xe2\x9c\x93 $ seq 1 12");
         plain_line_is("bash hint", &l, 1, "  ... (7 earlier lines, ctrl+o to expand)");
@@ -1081,7 +1082,7 @@ static void test_view(void)
         tui_lines_clear(&l);
     }
     {
-        tui_tool t = {"read", "f.c", NULL, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n", TUI_TOOL_OK, -1, NULL};
+        tui_tool t = {"read", "f.c", NULL, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n", TUI_TOOL_OK, -1, NULL, NULL};
         tui_tool_lines(&t, 0, 60, &l);
         plain_line_is("read keeps the first lines", &l, 1, "  1");
         plain_line_is("read hint", &l, 11, "  ... (3 more lines, ctrl+o to expand)");
@@ -1089,14 +1090,46 @@ static void test_view(void)
         tui_lines_clear(&l);
     }
     {
-        tui_tool t = {"bash", "$ false", NULL, "boom", TUI_TOOL_ERROR, 10, NULL};
+        tui_tool t = {"bash", "$ false", NULL, "boom", TUI_TOOL_ERROR, 10, NULL, NULL};
         tui_tool_lines(&t, 0, 60, &l);
         plain_line_is("error header", &l, 0, "\xe2\x9c\x97 $ false");
         if (!strstr(l.lines[0], tui_fg(TUI_T_ERROR)) || !strstr(l.lines[1], tui_fg(TUI_T_ERROR)))
             fail("error colour", "%s | %s", l.lines[0], l.lines[1]);
-        tui_tool_lines(&(tui_tool){"bash", "$ sleep 5", NULL, NULL, TUI_TOOL_PENDING, 1200, NULL}, 0, 60, &l);
+        tui_tool_lines(&(tui_tool){"bash", "$ sleep 5", NULL, NULL, TUI_TOOL_PENDING, 1200, NULL, NULL}, 0, 60, &l);
         plain_line_is("pending header", &l, 3, "\xe2\x97\x8f $ sleep 5");
         plain_line_is("pending elapsed", &l, 4, "  Elapsed 1.2s");
+        tui_lines_clear(&l);
+    }
+    {
+        /* codemode, as Pi's renderer: the script (10 lines), the calls with their status (the last
+         * 8), the output without the "Script completed" header (5 lines), then Took. */
+        char script[200] = "", calls[400] = "";
+        for (int i = 1; i <= 12; i++)
+            snprintf(script + strlen(script), sizeof script - strlen(script), "s%d\n", i);
+        for (int i = 1; i <= 10; i++)
+            snprintf(calls + strlen(calls), sizeof calls - strlen(calls), "\xe2\x9c\x93 read {\"path\":\"f%d\"} 3ms\n", i);
+        tui_tool c = {"codemode", "", NULL, "Script completed\nWall time 0.1 seconds\nOutput:\nout1\nout2", TUI_TOOL_OK, 4200,
+                      script, calls};
+        char *all;
+        tui_lines_clear(&l);
+        tui_tool_lines(&c, 0, 60, &l);
+        all = plain_lines(&l);
+        plain_line_is("codemode header", &l, 0, "\xe2\x9c\x93 codemode");
+        plain_line_is("codemode script", &l, 1, "  s1");
+        plain_line_is("codemode script cut", &l, 11, "  ... (2 more lines, ctrl+o to expand)");
+        plain_line_is("codemode earlier calls", &l, 13, "  ... (2 earlier calls, ctrl+o to expand)");
+        plain_line_is("codemode last calls", &l, 14, "  \xe2\x9c\x93 read {\"path\":\"f3\"} 3ms");
+        plain_line_is("codemode output", &l, 23, "  out1");
+        plain_line_is("codemode took", &l, l.n - 1, "  Took 4.2s");
+        if (strstr(all, "Script completed") || strstr(all, "Wall time"))
+            fail("codemode header kept", "%s", all);
+        free(all);
+        tui_lines_clear(&l);
+        tui_tool_lines(&c, 1, 60, &l);
+        all = plain_lines(&l);
+        if (!strstr(all, "s12") || !strstr(all, "f1\"} 3ms"))
+            fail("codemode expanded", "%s", all);
+        free(all);
         tui_lines_clear(&l);
     }
     {
@@ -1105,7 +1138,7 @@ static void test_view(void)
         char content[200] = "";
         for (int i = 1; i <= 12; i++)
             snprintf(content + strlen(content), sizeof content - strlen(content), "w%d\n", i);
-        tui_tool w = {"write", "f.txt (12 lines, 36B)", NULL, "Successfully wrote to f.txt", TUI_TOOL_OK, -1, content};
+        tui_tool w = {"write", "f.txt (12 lines, 36B)", NULL, "Successfully wrote to f.txt", TUI_TOOL_OK, -1, content, NULL};
         tui_lines_clear(&l);
         tui_tool_lines(&w, 0, 60, &l);
         plain_line_is("write: first line", &l, 1, "  w1");
@@ -1917,7 +1950,7 @@ static void test_links(void)
 
     /* tool output and titles */
     {
-        tui_tool t = {"read", "src/foo.c:3-9", NULL, "see src/foo.c for more", TUI_TOOL_OK, 10, NULL};
+        tui_tool t = {"read", "src/foo.c:3-9", NULL, "see src/foo.c for more", TUI_TOOL_OK, 10, NULL, NULL};
         tui_lines l = {0};
         int head = 0, body = 0;
         (void)snprintf(want, sizeof want, ";file://%s/src/foo.c\x1b\\", dir);
@@ -1932,7 +1965,7 @@ static void test_links(void)
     }
     tui_links_set(0, dir);
     {
-        tui_tool t = {"read", "src/foo.c", NULL, "src/foo.c", TUI_TOOL_OK, 10, NULL};
+        tui_tool t = {"read", "src/foo.c", NULL, "src/foo.c", TUI_TOOL_OK, 10, NULL, NULL};
         tui_lines l = {0};
         tui_tool_lines(&t, 0, 60, &l);
         for (size_t i = 0; i < l.n; i++)
@@ -3014,7 +3047,7 @@ static void test_transcript(void)
     tui_lines l = {NULL, 0, 0};
     for (int i = 1; i <= 30; i++)
         snprintf(out + strlen(out), sizeof out - strlen(out), "line %d\n", i);
-    tui_tool tool = {"read", "f.txt", NULL, out, TUI_TOOL_OK, -1, NULL};
+    tui_tool tool = {"read", "f.txt", NULL, out, TUI_TOOL_OK, -1, NULL, NULL};
     tui_bash bash = {"seq 30", out, TUI_BASH_DONE, 0, 0};
     if (!t || tui_transcript_lines(t, head, 2) || tui_transcript_thinking(t, "pondering the answer") ||
         tui_transcript_tool(t, &tool) || tui_transcript_bash(t, &bash))
