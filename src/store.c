@@ -2103,8 +2103,9 @@ static const struct {
      "SELECT count(*) FROM pic_entry a JOIN pic_entry b ON a.submission_id=b.submission_id WHERE a.kind='answer' AND b.seq > a.seq"
      " AND b.from_seq IS NULL"},
     {"file change of no write, edit or restore",
-     "SELECT count(*) FROM pic_file_change c WHERE (c.effect_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pic_effect f"
-     " WHERE f.id=c.effect_id AND f.tool IN ('write','edit'))) OR (c.restore_id IS NOT NULL AND NOT EXISTS"
+     "SELECT count(*) FROM pic_file_change c WHERE (c.effect_id > 0 AND NOT EXISTS (SELECT 1 FROM pic_effect f"
+     " WHERE f.id=c.effect_id AND f.tool IN ('write','edit'))) OR (c.effect_id < 0 AND NOT EXISTS (SELECT 1 FROM"
+     " pic_nested_effect n WHERE n.id=-c.effect_id AND n.tool IN ('write','edit'))) OR (c.restore_id IS NOT NULL AND NOT EXISTS"
      " (SELECT 1 FROM pic_restore r WHERE r.id=c.restore_id))"},
     {"kept pre-image without its bytes",
      "SELECT count(*) FROM pic_file_change c WHERE c.pre_kept=1 AND c.pre_exists=1 AND c.pre_hash IS NOT NULL"
@@ -2138,6 +2139,8 @@ static const struct {
     {"unfinished write or edit with an after-image, or finished restore without its outcomes",
      "SELECT (SELECT count(*) FROM pic_file_change c JOIN pic_effect f ON f.id=c.effect_id"
      " WHERE f.state IN ('intent','started') AND c.post_exists IS NOT NULL)"
+     " + (SELECT count(*) FROM pic_file_change c JOIN pic_nested_effect n ON n.id=-c.effect_id"
+     " WHERE n.state IN ('intent','started') AND c.post_exists IS NOT NULL)"
      " + (SELECT count(*) FROM pic_file_change c JOIN pic_restore r ON r.id=c.restore_id WHERE r.state='done' AND c.outcome IS NULL)"},
 };
 

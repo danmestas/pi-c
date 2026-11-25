@@ -1,20 +1,21 @@
-/* The codemode tool: Pi's codemode (packages/coding-agent/src/extensions/codemode) on Bellard's
- * QuickJS. A call's script runs in a worker, pic itself exec'd as `pic __codemode-worker` with no
- * environment, no database handle and nothing open but descriptor 3, a socket to the call. The
- * worker owns the VM: 256 MB of heap, a 1 MB stack, the script's deadline and Ctrl-C through
- * QuickJS's interrupt handler, no timers, network or files. Every tool call the script makes comes
- * back to the call over the socket, and the call runs each round of them through
- * pic_tool_hooks.call, so the loop journals, gates and runs them as calls nested in this one
- * (loop.c). Only the script's output is the call's result.
+/* The codemode tool: Pi's codemode (packages/coding-agent/src/extensions/codemode), with one
+ * synchronous script API: a tool call returns its value, and parallel([...]) runs calls at once.
+ * The script runs on the build's JavaScript engine (jsengine.h). Hosted builds run Bellard's
+ * QuickJS in a worker, pic itself exec'd as `pic __codemode-worker` with no environment, no
+ * database handle and nothing open but descriptor 3, a socket to the call; the no-OS build
+ * (PIC_CODEMODE_MICRO) runs Micro QuickJS in pic's own process. Either way: 256 MB of heap, a 1 MB
+ * stack, the script's deadline and Ctrl-C through the engine's interrupt, no timers, network or
+ * files. Every call the script makes goes to the call's pic_tool_hooks.call, so the loop
+ * journals, gates and runs it as a call nested in this one (loop.c), in program order. Only the
+ * script's output is the call's result.
  *
- * Frames both ways are a type byte, a 64-bit length and that many bytes (toolpar.c's shape):
+ * Frames between the call and its worker are a type byte, a 64-bit length and that many bytes
+ * (toolpar.c's shape):
  *   to the worker:  I  the call's JSON input and the tool catalog (JSON), as two byte strings
- *                   R  a round's results: a count, then for each its id, ok and payload (the
- *                      value as JSON, or the error's text)
+ *                   R  the answers to a C frame, a JSON array of {ok, value} or {ok: false, error}
  *   from it:        T  the script's options, "TIMEOUT_MS MAX_OUTPUT_TOKENS" (-1: not given)
- *                   C  a tool call: its id, the tool's name and its arguments as JSON
- *                   W  the script waits on the calls sent since the last W
- *                   D  the end: {ok, body, images, calls}, or {invalid} for input it refused */
+ *                   C  calls to run, at once: one "NAME\tARGS_JSON" line each; the worker waits for R
+ *                   D  the end: {ok, body, images}, or {invalid} for input it refused */
 #include "codemode.h"
 
 #include <errno.h>
@@ -33,7 +34,8 @@
 
 #include "image.h"
 #include "platform.h"
-#include "quickjs.h"
+#include "jsengine.h"
+#include "net.h"
 #include "rpc.h"
 #include "sqlite3.h"
 #include "userdb.h"
@@ -364,9 +366,10 @@ static const char cm_intro[] =
     "Run JavaScript that calls other tools. The input is {\"script\": SOURCE}: raw JavaScript as a JSON string (no code "
     "fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file "
     "system, network, or timers.\n"
-    "- `await tools.<name>({ ...args })` resolves to the tool's text output (an image read resolves to an image block "
-    "for `image()`), and rejects with an Error carrying the tool's error text on failure. Calls still running when the "
-    "script ends are cancelled.\n"
+    "- Calls return values: `tools.<name>({ ...args })` returns the tool's text output (an image read returns an image "
+    "block for `image()`) and throws an Error carrying the tool's error text on failure. Use `parallel([() => tools.a({...}), "
+    "() => tools.b({...})])` for concurrency: the calls run at once and their results come back in order (`{ settled: true }` "
+    "gives `{ status, value | reason }` each instead of throwing). `await` and `Promise.all` work but run calls one by one.\n"
     "- Optional first line of the script: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`\n\n"
     "Globals:\n"
     "- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends "
@@ -527,46 +530,151 @@ void pic_codemode_prepare(void) {
     sqlite3_close(db);
 }
 
-/* ---- the call ------------------------------------------------------------------------------------ */
+/* ---- the script, on either engine ---------------------------------------------------------------- */
 
+/* One script's run on the engine (jsengine.h): the prelude, the script, and its __host. How its
+ * calls reach pic, its options and its end are the caller's: a socket to the call in the worker,
+ * the call's own hooks in process. */
 typedef struct {
-    uint64_t id;
-    char *name, *args;
-} cm_pending;
+    const char *input, *catalog;
+    /* A round of calls, "NAME\tARGS" lines: their answers as a JSON array of {ok, value} or
+     * {ok: false, error} (malloc'd); NULL when an outcome was lost (the script ends, unanswered). */
+    char *(*call)(void *ctx, const char *lines);
+    void (*options)(void *ctx, long long timeout_ms, long long max_tokens);
+    void (*finish)(void *ctx, const char *result_json);
+    void *ctx;
+    volatile sig_atomic_t *stop; /* Ctrl-C */
+    long long deadline, timeout;
+    int quiet, done, lost;
+} cm_script;
 
-/* The worker, started: its pid and pic's end of its socket. */
-static int cm_spawn(int *fd, pid_t *pid) {
-    const pic_platform *pl = pic_platform_get();
-    char self[4096];
-    int sv[2];
-    if (!pl || !pl->self_path || pl->self_path(self, sizeof self) != 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
-        return -1;
-    }
-    (void)fcntl(sv[0], F_SETFD, FD_CLOEXEC);
-    *pid = fork();
-    if (*pid == 0) {
-        char *const argv[] = {self, (char *)(uintptr_t) "__codemode-worker", NULL};
-        char *const envp[] = {NULL};
-        long max = sysconf(_SC_OPEN_MAX);
-        if (sv[1] != 3 && dup2(sv[1], 3) != 3) {
-            _exit(127);
-        }
-        for (long f = 4; f < (max > 0 && max < 65536 ? max : 65536); f++) {
-            (void)close((int)f);
-        }
-        (void)fcntl(3, F_SETFD, 0);
-        (void)signal(SIGPIPE, SIG_DFL);
-        execve(self, argv, envp);
-        _exit(127);
-    }
-    close(sv[1]);
-    if (*pid < 0) {
-        close(sv[0]);
-        return -1;
-    }
-    *fd = sv[0];
-    return 0;
+/* Past the deadline, after Ctrl-C or a lost call, the script gets an error it cannot catch; while
+ * the failure is written, JavaScript may run. */
+static int cm_interrupt(void *ctx) {
+    cm_script *sc = ctx;
+    return !sc->quiet && ((sc->stop && *sc->stop) || sc->lost || (sc->deadline && cm_now_ms() > sc->deadline));
 }
+
+/* Why the script was cut off, as its error {kind, message} (JSON, malloc'd), or NULL. */
+static char *cm_why(cm_script *sc) {
+    char out[160];
+    if (sc->stop && *sc->stop) {
+        (void)snprintf(out, sizeof out, "{\"kind\":\"aborted\",\"message\":\"Execution aborted\"}");
+    } else if (sc->deadline && cm_now_ms() > sc->deadline) {
+        (void)snprintf(out, sizeof out, "{\"kind\":\"timeout\",\"message\":\"Execution timed out after %lld ms\"}", sc->timeout);
+    } else {
+        return NULL;
+    }
+    sc->quiet = 1;
+    return strdup(out);
+}
+
+static char *cm_host(void *ctx, int argc, const char *const *argv, int *thrown) {
+    cm_script *sc = ctx;
+    const char *kind = argc > 0 && argv[0] ? argv[0] : "", *a = argc > 1 ? argv[1] : NULL, *b = argc > 2 ? argv[2] : NULL;
+    char *out = NULL;
+    *thrown = 0;
+    if (strcmp(kind, "input") == 0) {
+        out = strdup(sc->input);
+    } else if (strcmp(kind, "catalog") == 0) {
+        out = strdup(sc->catalog);
+    } else if (strcmp(kind, "options") == 0) {
+        long long timeout = a ? atoll(a) : -1, tokens = b ? atoll(b) : -1;
+        if (timeout > 0) {
+            sc->timeout = timeout;
+            sc->deadline = cm_now_ms() + timeout;
+        }
+        sc->options(sc->ctx, timeout, tokens);
+    } else if (strcmp(kind, "call") == 0 && a && !sc->lost) {
+        if (!(out = sc->call(sc->ctx, a))) {
+            sc->lost = 1; /* the interrupt ends the script; nothing it says now counts */
+            *thrown = 1;
+            out = strdup("interrupted");
+        } else if ((sc->stop && *sc->stop) || (sc->deadline && cm_now_ms() > sc->deadline)) {
+            free(out); /* the calls ended at the deadline or Ctrl-C: so does the script */
+            *thrown = 1;
+            out = strdup("interrupted");
+        }
+    } else if (strcmp(kind, "done") == 0 && a) {
+        sc->done = 1;
+        if (!sc->lost) {
+            sc->finish(sc->ctx, a);
+        }
+    } else if (strcmp(kind, "why") == 0) {
+        out = cm_why(sc);
+    }
+    return out;
+}
+
+/* A chunked script from codemode_js.inc, appended. */
+static void cm_put_chunks(cm_buf *b, const char *const *chunks) {
+    for (; *chunks; chunks++) {
+        cm_puts(b, *chunks);
+    }
+}
+
+/* The script cut off (the interrupt, an engine failure): it fails with what it had made. */
+static void cm_cut(pic_js *js, cm_script *sc) {
+    const char *kind = sc->stop && *sc->stop ? "aborted" : sc->deadline && cm_now_ms() > sc->deadline ? "timeout" : "sandbox";
+    char src[200], *err = NULL;
+    sc->quiet = 1;
+    if (strcmp(kind, "timeout") == 0) {
+        (void)snprintf(src, sizeof src, "__pic.cut(\"timeout\", \"Execution timed out after %lld ms\")", sc->timeout);
+    } else {
+        (void)snprintf(src, sizeof src, "__pic.cut(\"%s\", \"%s\")", kind,
+                       strcmp(kind, "aborted") == 0 ? "Execution aborted" : "the engine failed");
+    }
+    (void)pic_js_eval(js, src, "codemode-run.js", &err);
+    free(err);
+}
+
+/* Runs the script to its end: 0 when it reported one (sc->finish), -1 when it could not run or a
+ * call was lost. */
+static int cm_script_run(cm_script *sc) {
+    pic_js *js = pic_js_new(CM_HEAP, CM_STACK, cm_interrupt, cm_host, sc);
+    cm_buf prelude = {NULL, 0, 0, 0};
+    char *err = NULL;
+    if (!js) {
+        return -1;
+    }
+    cm_put_chunks(&prelude, cm_source_js);
+    cm_puts(&prelude, "\nvar __pic = ");
+    cm_put_chunks(&prelude, cm_prelude_js);
+    cm_puts(&prelude, pic_js_async() ? "(__host, true);\n" : "(__host, false);\n");
+    if (prelude.bad || pic_js_eval(js, prelude.p, "codemode-prelude.js", &err) != 0) {
+        free(prelude.p);
+        free(err);
+        pic_js_free(js);
+        return -1;
+    }
+    free(prelude.p);
+    if (pic_js_eval(js, "var __fn = __pic.start(); if (__fn) __pic.run(__fn);", "codemode-run.js", &err) != 0) {
+        cm_cut(js, sc);
+    }
+    free(err);
+    err = NULL;
+    while (!sc->done && !sc->lost) {
+        if (pic_js_pump(js) != 0) {
+            cm_cut(js, sc);
+            continue;
+        }
+        if (!sc->done && pic_js_eval(js, "__pic.stalled()", "codemode-run.js", &err) != 0) {
+            cm_cut(js, sc);
+        }
+        free(err);
+        err = NULL;
+        if (!sc->done && !sc->lost) { /* nothing left to run and no result: the engine failed */
+            static const char lost[] = "{\"ok\":false,\"body\":\"Script error:\\nScript sandbox failed: the script ended "
+                                       "without a result\",\"images\":[]}";
+            sc->done = 1;
+            sc->finish(sc->ctx, lost);
+        }
+    }
+    pic_js_free(js);
+    return sc->lost ? -1 : 0;
+}
+
+/* ---- the calls -------------------------------------------------------------------------------- */
 
 /* The value a script gets for a finished call, as JSON (malloc'd): the text, or for an image an
  * image block with the text as its note. */
@@ -596,52 +704,72 @@ static char *cm_value(sqlite3 *db, const pic_nested_call *c) {
     return out;
 }
 
-/* Runs a round of the script's calls and answers them: 0, or -1 when an outcome was lost. */
-static int cm_round(int fd, sqlite3 *db, const pic_tool_hooks *h, cm_pending *round, size_t n, size_t *made) {
-    pic_nested_call *calls = calloc(n ? n : 1, sizeof *calls);
-    size_t *slot = calloc(n ? n : 1, sizeof *slot), m = 0;
+/* Runs a round of the script's calls ("NAME\tARGS" lines) through H->call, at most CM_MAX_CALLS a
+ * script, each cut at DEADLINE (0: none). The answers as a JSON array (malloc'd), or NULL when
+ * an outcome was lost. */
+static char *cm_answers(sqlite3 *db, const pic_tool_hooks *h, const char *lines, size_t *made, long long deadline) {
+    size_t n = 1, m = 0;
+    pic_nested_call *calls;
+    char **names, **args, *copy = strdup(lines), *line, *save = NULL;
     cm_buf b = {NULL, 0, 0, 0};
-    int rc = 0;
-    if (!calls || !slot) {
-        free(calls);
-        free(slot);
-        return -1;
+    int lost = 0;
+    for (const char *c = lines; *c; c++) {
+        n += *c == '\n';
     }
-    for (size_t i = 0; i < n; i++) {
-        if (*made + m < CM_MAX_CALLS) {
-            calls[m].tool = round[i].name;
-            calls[m].input = round[i].args;
-            slot[i] = ++m;
+    calls = calloc(n, sizeof *calls);
+    names = calloc(n, sizeof *names);
+    args = calloc(n, sizeof *args);
+    if (!copy || !calls || !names || !args) {
+        free(copy);
+        free(calls);
+        free(names);
+        free(args);
+        return NULL;
+    }
+    n = 0;
+    for (line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        char *tab = strchr(line, '\t');
+        if (tab) {
+            *tab = '\0';
         }
+        names[n] = line;
+        args[n++] = tab ? tab + 1 : "{}";
+    }
+    for (size_t i = 0; i < n && *made + m < CM_MAX_CALLS; i++, m++) {
+        calls[m].tool = names[i];
+        calls[m].input = args[i];
+        calls[m].deadline_ms = deadline;
     }
     if (m && h->call(h->call_ctx, calls, m) != 0) {
-        rc = -1;
+        lost = 1;
     }
     *made += m;
-    cm_put_u64(&b, (uint64_t)n);
-    for (size_t i = 0; rc == 0 && i < n; i++) {
-        const pic_nested_call *c = slot[i] ? &calls[slot[i] - 1] : NULL;
-        char *value = c && !c->is_error ? cm_value(db, c) : NULL;
-        char ok = value != NULL;
-        const char *text = value ? value
-                           : c   ? (c->result && *c->result ? c->result : "the tool failed")
-                                 : "a script may make at most 256 tool calls";
-        cm_put_u64(&b, round[i].id);
-        cm_put(&b, &ok, 1);
-        cm_put_bytes(&b, text, strlen(text));
+    cm_puts(&b, "[");
+    for (size_t i = 0; !lost && i < n; i++) {
+        const pic_nested_call *c = i < m ? &calls[i] : NULL;
+        char *value = c && !c->is_error ? cm_value(db, c) : NULL, *item;
+        const char *error = c ? (c->result && *c->result ? c->result : "the tool failed") : "a script may make at most 256 tool calls";
+        item = value ? cm_sql_text(db, "SELECT json_object('ok', json('true'), 'value', json(?1))", value, NULL)
+                     : cm_sql_text(db, "SELECT json_object('ok', json('false'), 'error', ?1)", error, NULL);
+        cm_puts(&b, i ? "," : "");
+        cm_puts(&b, item ? item : "{\"ok\":false,\"error\":\"out of memory\"}");
+        free(item);
         free(value);
     }
+    cm_puts(&b, "]");
     for (size_t i = 0; i < m; i++) {
         free(calls[i].result);
         free(calls[i].image);
     }
     free(calls);
-    free(slot);
-    if (rc == 0 && (b.bad || cm_send(fd, 'R', b.p, b.n) != 0)) {
-        rc = 1; /* the worker is gone: the script ends as the worker's end says */
+    free(names);
+    free(args);
+    free(copy);
+    if (lost || b.bad) {
+        free(b.p);
+        return NULL;
     }
-    free(b.p);
-    return rc < 0 ? -1 : 0;
+    return b.p;
 }
 
 /* Keeps the start and end of TEXT within MAX_TOKENS (Pi's truncateOutput); the whole goes to the
@@ -758,11 +886,49 @@ static int cm_on(void) {
     return on;
 }
 
+static int cm_by_default(void) { return cm_on(); }
+
+#ifndef PIC_CODEMODE_MICRO
+/* ---- hosted: the script in a worker process ------------------------------------------------------- */
+
+/* The worker, started: its pid and pic's end of its socket. */
+static int cm_spawn(int *fd, pid_t *pid) {
+    const pic_platform *pl = pic_platform_get();
+    char self[4096];
+    int sv[2];
+    if (!pl || !pl->self_path || pl->self_path(self, sizeof self) != 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        return -1;
+    }
+    (void)fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+    *pid = fork();
+    if (*pid == 0) {
+        char *const argv[] = {self, (char *)(uintptr_t) "__codemode-worker", NULL};
+        char *const envp[] = {NULL};
+        long max = sysconf(_SC_OPEN_MAX);
+        if (sv[1] != 3 && dup2(sv[1], 3) != 3) {
+            _exit(127);
+        }
+        for (long f = 4; f < (max > 0 && max < 65536 ? max : 65536); f++) {
+            (void)close((int)f);
+        }
+        (void)fcntl(3, F_SETFD, 0);
+        (void)signal(SIGPIPE, SIG_DFL);
+        execve(self, argv, envp);
+        _exit(127);
+    }
+    close(sv[1]);
+    if (*pid < 0) {
+        close(sv[0]);
+        return -1;
+    }
+    *fd = sv[0];
+    return 0;
+}
+
 static char *cm_run(void *state, const char *workspace, const char *tool, const pic_tool_args *args, const pic_tool_hooks *h,
                     int *is_error) {
     long long started_ms = cm_now_ms(), deadline = 0, max_tokens = CM_DEFAULT_TOKENS;
-    cm_pending *round = NULL;
-    size_t nround = 0, made = 0;
+    size_t made = 0;
     cm_buf init = {NULL, 0, 0, 0};
     sqlite3 *db = NULL;
     char *result = NULL, *done = NULL, *why = NULL;
@@ -792,7 +958,6 @@ static char *cm_run(void *state, const char *workspace, const char *tool, const 
     free(init.p);
     while (!why && !done && !lost) {
         struct pollfd p = {fd, POLLIN, 0};
-        long long now = cm_now_ms();
         char type = 0, *payload = NULL;
         size_t len = 0;
         if (pic_interrupted && !told) { /* Ctrl-C, or an abort the inbox delivered: the VM is interrupted */
@@ -800,7 +965,7 @@ static char *cm_run(void *state, const char *workspace, const char *tool, const 
             told = 1;
         }
         /* The worker keeps the deadline itself; past it by five seconds, it is not listening. */
-        if (deadline && now > deadline + 5000) {
+        if (deadline && cm_now_ms() > deadline + 5000) {
             why = strdup("Script timed out: the worker did not stop at its deadline");
             break;
         }
@@ -814,42 +979,25 @@ static char *cm_run(void *state, const char *workspace, const char *tool, const 
         if (type == 'T') {
             long long timeout = -1, tokens = -1;
             if (sscanf(payload, "%lld %lld", &timeout, &tokens) == 2) {
-                deadline = timeout > 0 ? started_ms + timeout : 0;
+                /* From now: never before the worker's own, so a call cut here finds the script past it. */
+                deadline = timeout > 0 ? cm_now_ms() + timeout : 0;
                 max_tokens = tokens >= 0 ? tokens : CM_DEFAULT_TOKENS;
             }
         } else if (type == 'C') {
-            cm_rd r = {payload, len, 0, 0};
-            cm_pending *grown = realloc(round, (nround + 1) * sizeof *grown);
-            if (grown) {
-                round = grown;
-                round[nround].id = cm_get_u64(&r);
-                round[nround].name = cm_get_bytes(&r, NULL);
-                round[nround].args = cm_get_bytes(&r, NULL);
-                if (!r.bad && round[nround].name && round[nround].args) {
-                    nround++;
-                } else {
-                    free(round[nround].name);
-                    free(round[nround].args);
-                }
+            /* The script waits while pic runs its calls; each is cut at the script's deadline. */
+            char *answers = cm_answers(db, h, payload, &made, deadline);
+            if (!answers) {
+                lost = 1;
+            } else {
+                (void)cm_send(fd, 'R', answers, strlen(answers)); /* a worker gone ends as its EOF says */
+                free(answers);
             }
-        } else if (type == 'W') {
-            lost = cm_round(fd, db, h, round, nround, &made) != 0;
-            for (size_t i = 0; i < nround; i++) {
-                free(round[i].name);
-                free(round[i].args);
-            }
-            nround = 0;
         } else if (type == 'D') {
             done = payload;
             payload = NULL;
         }
         free(payload);
     }
-    for (size_t i = 0; i < nround; i++) {
-        free(round[i].name);
-        free(round[i].args);
-    }
-    free(round);
     if (fd >= 0) {
         close(fd);
     }
@@ -870,7 +1018,169 @@ static char *cm_run(void *state, const char *workspace, const char *tool, const 
     return result; /* NULL when an inner call's outcome was lost: the loop settles the script */
 }
 
-static int cm_by_default(void) { return cm_on(); }
+/* The worker's side of a script: its calls, options and end go to the call over descriptor 3. */
+static volatile sig_atomic_t cm_stop;
+static const int cm_fd = 3;
+
+static void cm_on_signal(int sig) {
+    (void)sig;
+    cm_stop = 1;
+}
+
+/* The call gone (its end of the socket closed, pic killed): the worker goes too, whatever the
+ * script is doing. SIGIO comes on every arrival; only EOF ends it. */
+static void cm_on_io(int sig) {
+    char c;
+    int saved = errno;
+    (void)sig;
+    if (recv(cm_fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
+        _exit(0);
+    }
+    errno = saved;
+}
+
+static char *cm_worker_call(void *ctx, const char *lines) {
+    char type = 0, *payload = NULL;
+    size_t len = 0;
+    (void)ctx;
+    if (cm_send(cm_fd, 'C', lines, strlen(lines)) != 0 || cm_recv(cm_fd, &type, &payload, &len) != 0 || type != 'R') {
+        free(payload);
+        _exit(1); /* the call is gone, or lost an outcome: it settles the script */
+    }
+    return payload;
+}
+
+static void cm_worker_options(void *ctx, long long timeout_ms, long long max_tokens) {
+    char opts[64];
+    (void)ctx;
+    (void)snprintf(opts, sizeof opts, "%lld %lld", timeout_ms > 0 ? timeout_ms : -1, max_tokens);
+    if (cm_send(cm_fd, 'T', opts, strlen(opts)) != 0) {
+        _exit(1);
+    }
+}
+
+static void cm_worker_finish(void *ctx, const char *json) {
+    (void)ctx;
+    if (cm_send(cm_fd, 'D', json, strlen(json)) != 0) {
+        _exit(1);
+    }
+}
+
+int pic_codemode_worker(void) {
+    struct sigaction sa;
+    cm_script sc;
+    char type = 0, *payload = NULL, *input, *catalog;
+    size_t len = 0;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = cm_on_signal;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)signal(SIGPIPE, SIG_IGN);
+    sa.sa_handler = cm_on_io;
+    sa.sa_flags = SA_RESTART;
+    (void)sigaction(SIGIO, &sa, NULL);
+    (void)fcntl(cm_fd, F_SETOWN, getpid());
+    (void)fcntl(cm_fd, F_SETFL, fcntl(cm_fd, F_GETFL) | O_ASYNC);
+    cm_on_io(0);
+    if (cm_recv(cm_fd, &type, &payload, &len) != 0 || type != 'I') {
+        return 1;
+    }
+    {
+        cm_rd r = {payload, len, 0, 0};
+        input = cm_get_bytes(&r, NULL);
+        catalog = cm_get_bytes(&r, NULL);
+        free(payload);
+        if (r.bad || !input || !catalog) {
+            return 1;
+        }
+    }
+    memset(&sc, 0, sizeof sc);
+    sc.input = input;
+    sc.catalog = catalog;
+    sc.call = cm_worker_call;
+    sc.options = cm_worker_options;
+    sc.finish = cm_worker_finish;
+    sc.stop = &cm_stop;
+    return cm_script_run(&sc) == 0 ? 0 : 1;
+}
+
+#else
+/* ---- no-OS: the script in pic's own process --------------------------------------------------- */
+
+typedef struct {
+    sqlite3 *db;
+    const pic_tool_hooks *h;
+    size_t made;
+    long long max_tokens;
+    cm_script *sc;
+    char *done;
+} cm_inproc;
+
+static char *cm_inproc_call(void *ctx, const char *lines) {
+    cm_inproc *ip = ctx;
+    return cm_answers(ip->db, ip->h, lines, &ip->made, ip->sc->deadline);
+}
+
+static void cm_inproc_options(void *ctx, long long timeout_ms, long long max_tokens) {
+    cm_inproc *ip = ctx;
+    (void)timeout_ms;
+    ip->max_tokens = max_tokens >= 0 ? max_tokens : CM_DEFAULT_TOKENS;
+}
+
+static void cm_inproc_finish(void *ctx, const char *json) {
+    cm_inproc *ip = ctx;
+    free(ip->done);
+    ip->done = strdup(json);
+}
+
+static char *cm_run(void *state, const char *workspace, const char *tool, const pic_tool_args *args, const pic_tool_hooks *h,
+                    int *is_error) {
+    long long started_ms = cm_now_ms();
+    cm_script sc;
+    cm_inproc ip;
+    char *result = NULL;
+    int rc;
+    (void)state;
+    (void)workspace;
+    (void)tool;
+    (void)args;
+    *is_error = 0;
+    if (h->started(h->ctx, NULL, 0) != 0) {
+        return NULL;
+    }
+    if (!h->call) {
+        *is_error = 1;
+        return strdup("codemode cannot run here: its calls have nowhere to go");
+    }
+    memset(&ip, 0, sizeof ip);
+    memset(&sc, 0, sizeof sc);
+    if (sqlite3_open(":memory:", &ip.db) != SQLITE_OK) {
+        sqlite3_close(ip.db);
+        return NULL;
+    }
+    ip.h = h;
+    ip.max_tokens = CM_DEFAULT_TOKENS;
+    ip.sc = &sc;
+    sc.input = h->input ? h->input : "{}";
+    sc.catalog = cm_catalog ? cm_catalog : "[]";
+    sc.call = cm_inproc_call;
+    sc.options = cm_inproc_options;
+    sc.finish = cm_inproc_finish;
+    sc.ctx = &ip;
+    sc.stop = &pic_interrupted;
+    rc = cm_script_run(&sc);
+    if (rc == 0 || !sc.lost) {
+        result = ip.done ? cm_finish(ip.db, ip.done, started_ms, ip.max_tokens, h, is_error)
+                         : cm_ended("Script sandbox failed: the engine could not start", started_ms, is_error);
+    }
+    free(ip.done);
+    sqlite3_close(ip.db);
+    return result;
+}
+
+int pic_codemode_worker(void) { return 1; } /* nothing to exec on a platform with no processes */
+#endif
 
 /* set_codemode {enabled}: on or off for this process and what it starts (PIC_CODEMODE), and for the
  * open conversation, whose tools were fixed at its first request: codemode joins them or leaves. */
@@ -920,326 +1230,6 @@ static int cm_rpc_set(pic_rpc_call *c) {
 const pic_rpc_command pic_set_codemode_rpc = {"set_codemode", "codemode on or off for this session, the open conversation included",
                                               0, cm_rpc_set};
 
-pic_tool_def pic_codemode_tool = {"codemode", cm_schema_bare, 0, 0, PIC_TIER_BUNDLED, 0, cm_by_default, cm_run, NULL};
-
-/* ---- the worker ---------------------------------------------------------------------------------- */
-
-static volatile sig_atomic_t cm_stop;
-static long long cm_deadline, cm_timeout;
-static int cm_quiet, cm_fd = 3, cm_done;
-
-static void cm_on_signal(int sig) {
-    (void)sig;
-    cm_stop = 1;
-}
-
-/* The call gone (its end of the socket closed, pic killed): the worker goes too, whatever the
- * script is doing. SIGIO comes on every arrival; only EOF ends it. */
-static void cm_on_io(int sig) {
-    char c;
-    int saved = errno;
-    (void)sig;
-    if (recv(cm_fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
-        _exit(0);
-    }
-    errno = saved;
-}
-
-/* QuickJS polls this while the script runs: past the deadline or after Ctrl-C the script gets an
- * uncatchable error. While the worker writes the failure, it lets JavaScript run. */
-static int cm_interrupt(JSRuntime *rt, void *opaque) {
-    (void)rt;
-    (void)opaque;
-    return !cm_quiet && (cm_stop || (cm_deadline && cm_now_ms() > cm_deadline));
-}
-
-/* Why the VM was cut off, as the script's error {kind, message} (JSON, into OUT); "" when it was
- * not. From here on the worker lets JavaScript run, to write the failure. */
-static void cm_why(char *out, size_t cap) {
-    out[0] = '\0';
-    if (cm_stop) {
-        (void)snprintf(out, cap, "{\"kind\":\"aborted\",\"message\":\"Execution aborted\"}");
-    } else if (cm_deadline && cm_now_ms() > cm_deadline) {
-        (void)snprintf(out, cap, "{\"kind\":\"timeout\",\"message\":\"Execution timed out after %lld ms\"}", cm_timeout);
-    } else {
-        return;
-    }
-    cm_quiet = 1;
-}
-
-static JSValue cm_bridge(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    const char *kind = argc > 0 ? JS_ToCString(ctx, argv[0]) : NULL;
-    (void)this_val;
-    if (kind && strcmp(kind, "why") == 0) {
-        char why[128];
-        cm_why(why, sizeof why);
-        JS_FreeCString(ctx, kind);
-        return JS_NewString(ctx, why);
-    }
-    if (kind && strcmp(kind, "call") == 0 && argc >= 4) {
-        cm_buf b = {NULL, 0, 0, 0};
-        int64_t id = 0;
-        const char *name = JS_ToCString(ctx, argv[2]), *json = JS_ToCString(ctx, argv[3]);
-        (void)JS_ToInt64(ctx, &id, argv[1]);
-        cm_put_u64(&b, (uint64_t)id);
-        cm_put_bytes(&b, name ? name : "", name ? strlen(name) : 0);
-        cm_put_bytes(&b, json ? json : "{}", json ? strlen(json) : 2);
-        if (b.bad || cm_send(cm_fd, 'C', b.p, b.n) != 0) {
-            _exit(1); /* the call is gone */
-        }
-        free(b.p);
-        JS_FreeCString(ctx, name);
-        JS_FreeCString(ctx, json);
-    } else if (kind && strcmp(kind, "done") == 0 && argc >= 2) {
-        size_t len = 0;
-        const char *json = JS_ToCStringLen(ctx, &len, argv[1]);
-        if (!json || cm_send(cm_fd, 'D', json, len) != 0) {
-            _exit(1);
-        }
-        JS_FreeCString(ctx, json);
-        cm_done = 1;
-    }
-    JS_FreeCString(ctx, kind);
-    return JS_UNDEFINED;
-}
-
-/* A chunked script from codemode_js.inc as one string (malloc'd). */
-static char *cm_joined(const char *const *chunks) {
-    cm_buf b = {NULL, 0, 0, 0};
-    for (; *chunks; chunks++) {
-        cm_puts(&b, *chunks);
-    }
-    return b.bad ? (free(b.p), NULL) : b.p;
-}
-
-static JSValue cm_eval(JSContext *ctx, const char *const *chunks, const char *file) {
-    char *src = cm_joined(chunks);
-    JSValue v = src ? JS_Eval(ctx, src, strlen(src), file, JS_EVAL_TYPE_GLOBAL) : JS_EXCEPTION;
-    free(src);
-    return v;
-}
-
-static JSValue cm_method(JSContext *ctx, JSValueConst api, const char *name, int argc, JSValueConst *argv) {
-    JSValue fn = JS_GetPropertyStr(ctx, api, name), out = JS_Call(ctx, fn, api, argc, argv);
-    JS_FreeValue(ctx, fn);
-    return out;
-}
-
-/* The VM was cut off (its interrupt, or an error no script can catch): the script fails with
- * what it had made so far. */
-static void cm_cut(JSContext *ctx, JSValueConst api) {
-    const char *kind = cm_stop ? "aborted" : cm_deadline && cm_now_ms() > cm_deadline ? "timeout" : "sandbox";
-    char message[96];
-    JSValue argv[2], r;
-    JS_FreeValue(ctx, JS_GetException(ctx));
-    if (strcmp(kind, "timeout") == 0) {
-        (void)snprintf(message, sizeof message, "Execution timed out after %lld ms", cm_timeout);
-    } else {
-        (void)snprintf(message, sizeof message, "%s", strcmp(kind, "aborted") == 0 ? "Execution aborted" : "the VM failed");
-    }
-    cm_quiet = 1;
-    argv[0] = JS_NewString(ctx, kind);
-    argv[1] = JS_NewString(ctx, message);
-    r = cm_method(ctx, api, "fail", 2, argv);
-    JS_FreeValue(ctx, r);
-    JS_FreeValue(ctx, argv[0]);
-    JS_FreeValue(ctx, argv[1]);
-}
-
-/* Runs promise jobs until none is left: 0, or -1 when the VM was cut off. */
-static int cm_drain(JSRuntime *rt) {
-    JSContext *job;
-    int r, jobs = 0;
-    while ((r = JS_ExecutePendingJob(rt, &job)) != 0) {
-        if (r < 0 || (++jobs % 50 == 0 && cm_interrupt(rt, NULL))) {
-            return -1;
-        }
-    }
-    return 0;
-}
-
-int pic_codemode_worker(void) {
-    struct sigaction sa;
-    JSRuntime *rt;
-    JSContext *ctx;
-    JSValue parse, parsed, prelude, api, script = JS_UNDEFINED, argv[3];
-    char type = 0, *payload = NULL, *input = NULL, *catalog = NULL, *code = NULL, opts[64];
-    size_t len = 0;
-    long long tokens = -1;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = cm_on_signal;
-    sigemptyset(&sa.sa_mask);
-    (void)sigaction(SIGINT, &sa, NULL);
-    (void)sigaction(SIGTERM, &sa, NULL);
-    (void)signal(SIGPIPE, SIG_IGN);
-    sa.sa_handler = cm_on_io;
-    sa.sa_flags = SA_RESTART;
-    (void)sigaction(SIGIO, &sa, NULL);
-    (void)fcntl(cm_fd, F_SETOWN, getpid());
-    (void)fcntl(cm_fd, F_SETFL, fcntl(cm_fd, F_GETFL) | O_ASYNC);
-    if (cm_on_io(0), cm_recv(cm_fd, &type, &payload, &len) != 0 || type != 'I') {
-        return 1;
-    }
-    {
-        cm_rd r = {payload, len, 0, 0};
-        input = cm_get_bytes(&r, NULL);
-        catalog = cm_get_bytes(&r, NULL);
-        free(payload);
-        if (r.bad || !input || !catalog) {
-            return 1;
-        }
-    }
-    if (!(rt = JS_NewRuntime())) {
-        return 1;
-    }
-    JS_SetMemoryLimit(rt, CM_HEAP);
-    JS_SetMaxStackSize(rt, CM_STACK);
-    JS_SetInterruptHandler(rt, cm_interrupt, NULL);
-    if (!(ctx = JS_NewContext(rt))) {
-        return 1;
-    }
-    /* The input and its options line, before anything runs. */
-    parse = cm_eval(ctx, cm_source_js, "codemode-source.js");
-    argv[0] = JS_NewString(ctx, input);
-    parsed = JS_Call(ctx, parse, JS_UNDEFINED, 1, argv);
-    JS_FreeValue(ctx, argv[0]);
-    JS_FreeValue(ctx, parse);
-    {
-        JSValue error = JS_GetPropertyStr(ctx, parsed, "error"), c = JS_GetPropertyStr(ctx, parsed, "code"),
-                t = JS_GetPropertyStr(ctx, parsed, "timeoutMs"), m = JS_GetPropertyStr(ctx, parsed, "maxOutputTokens");
-        int64_t v = 0;
-        if (JS_IsString(error)) {
-            JSValue wrap = JS_NewObject(ctx), json;
-            const char *s;
-            size_t n = 0;
-            JS_SetPropertyStr(ctx, wrap, "invalid", JS_DupValue(ctx, error));
-            json = JS_JSONStringify(ctx, wrap, JS_UNDEFINED, JS_UNDEFINED);
-            s = JS_ToCStringLen(ctx, &n, json);
-            (void)(s && cm_send(cm_fd, 'D', s, n));
-            JS_FreeCString(ctx, s);
-            JS_FreeValue(ctx, json);
-            JS_FreeValue(ctx, wrap);
-            return 0;
-        }
-        if (JS_IsString(c)) {
-            const char *s = JS_ToCString(ctx, c);
-            code = s ? strdup(s) : NULL;
-            JS_FreeCString(ctx, s);
-        }
-        if (JS_IsNumber(t) && JS_ToInt64(ctx, &v, t) == 0 && v > 0) {
-            cm_timeout = v;
-            cm_deadline = cm_now_ms() + v;
-        }
-        if (JS_IsNumber(m) && JS_ToInt64(ctx, &v, m) == 0) {
-            tokens = v;
-        }
-        JS_FreeValue(ctx, error);
-        JS_FreeValue(ctx, c);
-        JS_FreeValue(ctx, t);
-        JS_FreeValue(ctx, m);
-        JS_FreeValue(ctx, parsed);
-    }
-    (void)snprintf(opts, sizeof opts, "%lld %lld", cm_timeout > 0 ? cm_timeout : -1, tokens);
-    if (!code || cm_send(cm_fd, 'T', opts, strlen(opts)) != 0) {
-        return 1;
-    }
-    prelude = cm_eval(ctx, cm_prelude_js, "codemode-prelude.js");
-    argv[0] = JS_NewCFunction(ctx, cm_bridge, "bridge", 2);
-    argv[1] = JS_NewString(ctx, catalog);
-    argv[2] = JS_NewString(ctx, "{}");
-    api = JS_Call(ctx, prelude, JS_UNDEFINED, 3, argv);
-    for (int i = 0; i < 3; i++) {
-        JS_FreeValue(ctx, argv[i]);
-    }
-    JS_FreeValue(ctx, prelude);
-    if (JS_IsException(api)) {
-        return 1;
-    }
-    /* The prefix shares the first line with the script, so its line numbers are the script's. */
-    {
-        size_t n = strlen(code) + 64;
-        char *wrapped = malloc(n);
-        if (!wrapped) {
-            return 1;
-        }
-        (void)snprintf(wrapped, n, "(async (tools, console) => {%s\n})", code);
-        script = JS_Eval(ctx, wrapped, strlen(wrapped), "codemode.js", JS_EVAL_TYPE_GLOBAL);
-        free(wrapped);
-    }
-    if (JS_IsException(script)) {
-        JSValue e = JS_GetException(ctx), a[2];
-        a[0] = JS_NewString(ctx, "script");
-        a[1] = e;
-        JS_FreeValue(ctx, cm_method(ctx, api, "fail", 2, a));
-        JS_FreeValue(ctx, a[0]);
-        JS_FreeValue(ctx, e);
-    } else {
-        JSValue r = cm_method(ctx, api, "run", 1, &script);
-        if (JS_IsException(r)) {
-            cm_cut(ctx, api);
-        }
-        JS_FreeValue(ctx, r);
-    }
-    JS_FreeValue(ctx, script);
-    while (!cm_done) {
-        JSValue r;
-        if (cm_drain(rt) != 0) {
-            cm_cut(ctx, api);
-            continue;
-        }
-        r = cm_method(ctx, api, "stalled", 0, NULL);
-        JS_FreeValue(ctx, r);
-        if (cm_done) {
-            break;
-        }
-        r = cm_method(ctx, api, "pending", 0, NULL);
-        if (!JS_IsNumber(r) || JS_VALUE_GET_INT(r) == 0) { /* nothing to wait on, and no result: the VM failed */
-            static const char lost[] = "{\"ok\":false,\"body\":\"Script error:\\nScript sandbox failed: the script "
-                                       "ended without a result\",\"images\":[]}";
-            JS_FreeValue(ctx, r);
-            (void)cm_send(cm_fd, 'D', lost, sizeof lost - 1);
-            break;
-        }
-        JS_FreeValue(ctx, r);
-        /* Waiting on the calls it made: pic runs them as a round and answers each. */
-        if (cm_send(cm_fd, 'W', NULL, 0) != 0 || cm_recv(cm_fd, &type, &payload, &len) != 0 || type != 'R') {
-            return 1;
-        }
-        {
-            cm_rd rd = {payload, len, 0, 0};
-            uint64_t n = cm_get_u64(&rd);
-            for (uint64_t i = 0; i < n && !rd.bad; i++) {
-                uint64_t id = cm_get_u64(&rd);
-                char ok = rd.at < rd.n ? rd.p[rd.at] : 0;
-                char *text;
-                JSValue a[3];
-                rd.at++;
-                if (!(text = cm_get_bytes(&rd, NULL))) {
-                    break;
-                }
-                a[0] = JS_NewInt64(ctx, (int64_t)id);
-                a[1] = JS_NewBool(ctx, ok != 0);
-                a[2] = JS_NewString(ctx, text);
-                r = cm_method(ctx, api, "settle", 3, a);
-                if (JS_IsException(r)) {
-                    cm_cut(ctx, api);
-                }
-                JS_FreeValue(ctx, r);
-                for (int k = 0; k < 3; k++) {
-                    JS_FreeValue(ctx, a[k]);
-                }
-                free(text);
-            }
-            free(payload);
-            payload = NULL;
-        }
-        if (cm_stop || (cm_deadline && cm_now_ms() > cm_deadline)) {
-            cm_cut(ctx, api); /* calls answered after the deadline or a Ctrl-C end the script */
-        }
-    }
-    /* The VM goes with the process: freeing a heap a cut-off script left half built proves nothing. */
-    free(input);
-    free(catalog);
-    free(code);
-    return 0;
-}
+/* Sequential: one script at a time in a pic process, so one worker; a script's own calls run at
+ * once through parallel(). */
+pic_tool_def pic_codemode_tool = {"codemode", cm_schema_bare, 0, 1, PIC_TIER_BUNDLED, 0, cm_by_default, cm_run, NULL};

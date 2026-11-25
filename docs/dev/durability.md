@@ -28,7 +28,10 @@ them at a time (below). pic commits to it before and after every step:
   of `pic_nested_effect`, keyed by the calling effect and its position: each round's calls commit as
   intents together, then each as started and with its result, as the model's calls do; the result
   goes back to the calling tool, never into the transcript. Its PreToolUse runs are journaled under
-  `ref` minus the row's id.
+  `ref` minus the row's id, and its file history (`pic_file_change.effect_id`) and whole output
+  (`pic_output.effect_id`, read as `pic:nested/N`) under minus the row's id too. Codemode's calls
+  return values, so a script's inner calls are journaled in program order (one `parallel()` is one
+  round, in its items' order): the order a replay would have to reproduce.
 - **A hook run** is committed before it starts and with its outcome. Where a required PostToolUse
   hook matches a call, the call's result and its `tool_result` entry are replaced by the withheld
   notice, and its whole output (`pic_output`) is removed, in a transaction of its own before the

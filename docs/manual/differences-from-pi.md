@@ -100,13 +100,14 @@ here.
   setting `codemode` or `/codemode` turns it on, where Pi adds it to `defaultTools`. Each call a
   script makes is journaled and hooked as a call nested in the script's, and a script interrupted
   by a crash is never run again: its result lists its calls. Its description lists every tool in
-  play (Pi's `codemode.mode` `only` listing, with the tools still declared). Every tool resolves to
-  its text (bash to its text, not Pi's object), an image read to an image block; `store()` keeps
-  values for the script only, not across calls; `models` (classifiers, image models) is not there;
-  only the first image is attached to the result, and nothing is written to temporary files: the
-  whole of a long output is `pic:output/N`. A script's calls run in rounds: those it makes before it
-  waits run together, and their results come back together. A tool call running at the deadline
-  finishes first. One script's worker is one process, with no limit on how many run at once
+  play (Pi's `codemode.mode` `only` listing, with the tools still declared). Calls return their
+  values, where Pi's return promises: `parallel([...])` runs calls at once, and `await` or
+  `Promise.all` over calls still works but runs them one after another (so `Promise.allSettled`
+  over failing calls throws; use `parallel(..., { settled: true })`). Every tool returns its text
+  (bash its text, not Pi's object), an image read an image block; `store()` keeps values for the
+  script only, not across calls; `models` (classifiers, image models) is not there; only the first
+  image is attached to the result, and nothing is written to temporary files: the whole of a long
+  output is `pic:output/N`. A pic runs one script at a time, where Pi runs two workers
   ([codemode](codemode.md)).
 - Pi's RPC mode is reachable only by the process that started it. pic also takes steers, follow-ups
   and aborts from any process (`pic send`) and shows a running conversation to any number of

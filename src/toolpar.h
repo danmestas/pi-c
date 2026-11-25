@@ -36,6 +36,9 @@ typedef struct {
      * call that never started because of an abort gets no done at all. */
     void (*done)(void *ctx, char *result, int is_error);
     void *ctx;
+    /* Past this CLOCK_MONOTONIC time (ms) the call is told to abort, as Ctrl-C tells every call
+     * (a codemode script's deadline); 0: never. */
+    long long deadline_ms;
 } pic_par_call;
 
 /* Runs the calls at once, each as soon as no earlier call on its file is

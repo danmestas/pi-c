@@ -80,8 +80,10 @@ call with PreToolUse, `parent_tool_use_id` in the hook's input; runs them on the
 once through `pic_par_run` when the reply's calls could be; and fires each one's ordinary
 PostToolUse hooks. A required PostToolUse hook runs only on the calling call's own result. Inner
 calls get Pi's `tool_execution_*` events with `parentToolCallId` and the id `CALLER/N`. A caller
-running in a forked child asks pic for the round over toolpar's `C` frame. An inner write or edit
-keeps no file history for rewind, and an inner bash's whole output is not kept.
+running in a forked child asks pic for the round over toolpar's `C` frame. A call's `deadline_ms`
+runs it in a child even alone, which `pic_par_run` tells to abort at the deadline (a tool that runs
+alone gets the rest as its command timeout). An inner write or edit records its file history and an
+inner bash its whole output, keyed by minus the row's id, so rewind and read reach them.
 
 ### Codemode
 
@@ -90,13 +92,20 @@ Clock: pi. Record: an effect per script and a nested effect per inner call. Defa
 
 The root registers `pic_codemode_tool` last and calls `pic_codemode_prepare` once the tool flags are
 applied: its description lists the tools then in play (Pi's declarations, rendered from each
-schema, within Pi's 3000-token inline budget), and the same list is the script's `ALL_TOOLS`. A
-call forks and execs `pic __codemode-worker` with an empty environment and every descriptor closed
-but 3, a socket; the worker holds the QuickJS VM (256 MB heap, 1 MB stack, the deadline and SIGINT
-through the interrupt handler) and runs `src/codemode_js.inc`, Pi's prelude ported. Its frames
-(codemode.c's header) carry the script's tool calls out in rounds, which the call hands to
-`hooks->call`, and the formatted output back. A worker dies with its call (SIGIO on the socket's
-EOF). The call truncates the output to `max_output_tokens`, the whole kept as `pic:output/N`.
+schema, within Pi's 3000-token inline budget), and the same list is the script's `ALL_TOOLS`.
+
+The engine is a seam, `src/jsengine.h` (make, evaluate, pump promise jobs, an interrupt, one
+`__host(KIND, ...)` function of strings), with one backend per build: `jsengine_quickjs.c` on hosted
+builds, `jsengine_micro.c` (Micro QuickJS) on the no-OS build. The prelude, `src/codemode_js.inc`,
+is ES5 so it runs on both, and gives scripts calls that return values (the host blocks while pic
+runs them) and `parallel()`. On a hosted build a call forks and execs `pic __codemode-worker` with
+an empty environment and every descriptor closed but 3, a socket; the worker holds the engine (256
+MB heap, 1 MB stack, the deadline and SIGINT through the interrupt) and sends each call or
+`parallel()` round as a C frame, which the call hands to `hooks->call` with the script's deadline
+and answers. A worker dies with its call (SIGIO on the socket's EOF). Codemode is `sequential`, so
+a pic runs one worker at a time. The no-OS build runs the engine in pic itself and calls
+`hooks->call` from `__host`. The call truncates the output to `max_output_tokens`, the whole kept as
+`pic:output/N`.
 
 Replay safety is recorded with each call when the reply is (`pic_effect.replay_safe`, from the
 registration), and recovery reads only that: a replay-safe call that started runs again, an unsafe

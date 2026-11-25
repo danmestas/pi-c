@@ -8,7 +8,7 @@
  *   B/E  a process started / ended, for `pic ps`
  *   R    the result: is_error, result, full output, image
  *   C    calls the tool makes of other tools (pic_tool_hooks.call): their count, then each
- *        one's name and JSON input; pic answers K, a 64-bit length and the outcome (0 or 1
+ *        one's name, JSON input and deadline; pic answers K, a 64-bit length and the outcome (0 or 1
  *        when lost) and, for each call, is_error, its result and its image type and bytes
  * pic sends a child only those answers and 'c' (abort); a child reads EOF
  * as pic gone, and aborts too. */
@@ -24,6 +24,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/prctl.h>
@@ -287,6 +288,7 @@ static int child_call(void *ctx, pic_nested_call *calls, size_t n) {
     for (size_t i = 0; i < n; i++) {
         put_bytes(&b, calls[i].tool, calls[i].tool ? strlen(calls[i].tool) : 0);
         put_bytes(&b, calls[i].input, calls[i].input ? strlen(calls[i].input) : 0);
+        put_u64(&b, (uint64_t)calls[i].deadline_ms);
     }
     rc = b.bad || send_frame(child_fd, 'C', b.p, b.n) != 0 || child_answer() != 'K' ||
                  read_all(child_fd, &len, sizeof len) != 0 || len > FRAME_MAX
@@ -390,6 +392,12 @@ typedef struct {
     long long *procs; /* the sink's ids, by the child's numbers (1-based) */
     size_t nprocs;
 } par_slot;
+
+static long long tp_now_ms(void) {
+    struct timespec t;
+    (void)clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
 
 static int conflicts(const pic_par_call *a, const pic_par_call *b) {
     return a->key && b->key && (a->mutates || b->mutates) && strcmp(a->key, b->key) == 0;
@@ -517,6 +525,7 @@ static int serve(par_slot *sl, pic_par_call *c) {
             for (uint64_t i = 0; i < count; i++) {
                 calls[i].tool = get_bytes(&r, NULL);
                 calls[i].input = get_bytes(&r, NULL);
+                calls[i].deadline_ms = (long long)get_u64(&r);
             }
             ok = r.bad || !h->call || h->call(h->call_ctx, calls, (size_t)count) != 0 ? 1 : 0;
         }
@@ -660,6 +669,10 @@ void pic_par_run(const char *workspace, pic_par_call *calls, size_t n) {
                 continue;
             }
             running++;
+            if (!slots[i].told && calls[i].deadline_ms && tp_now_ms() > calls[i].deadline_ms) {
+                slots[i].told = tp_write_all(slots[i].fd, "c", 1) == 0; /* its caller's deadline: aborted */
+                (void)kill(slots[i].pid, SIGINT);
+            }
             if (pic_interrupted && !slots[i].told) {
                 /* 'c' for a command's supervisor to kill it and report;
                  * SIGINT ends a wait a tool is blocked in (EINTR). */

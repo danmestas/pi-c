@@ -436,8 +436,9 @@ static char *tool_read(const char *workspace, const pic_tool_args *a, const pic_
     if (!a->path) {
         return tl_fail(is_error, "read needs a string input path");
     }
-    if (h->fetch && (strncmp(a->path, "pic:output/", 11) == 0 || strncmp(a->path, "pic:bash/", 9) == 0)) {
-        /* A command's full output, kept in the journal. */
+    if (h->fetch && (strncmp(a->path, "pic:output/", 11) == 0 || strncmp(a->path, "pic:bash/", 9) == 0 ||
+                     strncmp(a->path, "pic:nested/", 11) == 0)) {
+        /* A command's full output, kept in the journal (pic:nested/N: a call a script made). */
         path = strdup(a->path);
         data = path ? h->fetch(h->ctx, a->path, &len) : NULL;
         err = ENOENT;
@@ -455,7 +456,7 @@ static char *tool_read(const char *workspace, const pic_tool_args *a, const pic_
     if (tl_read_seen && strncmp(a->path, "pic:", 4) != 0) {
         tl_read_seen(path);
     }
-    if (!h->fetch || strncmp(a->path, "pic:output/", 11) != 0) {
+    if (!h->fetch || (strncmp(a->path, "pic:output/", 11) != 0 && strncmp(a->path, "pic:nested/", 11) != 0)) {
         /* An image goes back as an attachment after a note, as Pi's read
          * sends it; Pi sniffs the first 4100 bytes. */
         const char *mime = pic_image_sniff((const unsigned char *)data, len < 4100 ? len : 4100);

@@ -266,6 +266,7 @@ typedef struct pic_tool_output {
  * error, and an image read returned (data malloc'd, NULL when none). */
 typedef struct pic_nested_call {
     const char *tool, *input;
+    long long deadline_ms; /* in: cut the call (as Ctrl-C would) past this CLOCK_MONOTONIC time; 0: never */
     char *result;
     int is_error;
     const char *mime;

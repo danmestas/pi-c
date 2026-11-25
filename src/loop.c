@@ -797,11 +797,15 @@ static char *fetch_output(void *p, const char *name, size_t *len) {
     sqlite3_stmt *q = NULL;
     char *end, *out = NULL;
     long long id;
-    int bash = strncmp(name, "pic:bash/", 9) == 0, skip = bash ? 9 : 11;
-    if ((!bash && strncmp(name, "pic:output/", 11) != 0) || name[skip] < '0' || name[skip] > '9') {
+    int bash = strncmp(name, "pic:bash/", 9) == 0, nested = strncmp(name, "pic:nested/", 11) == 0,
+        skip = bash ? 9 : 11;
+    if ((!bash && !nested && strncmp(name, "pic:output/", 11) != 0) || name[skip] < '0' || name[skip] > '9') {
         return NULL;
     }
     id = strtoll(name + skip, &end, 10);
+    if (nested) {
+        id = -id; /* an inner call's whole output, under minus its row's id */
+    }
     if (*end || sqlite3_prepare_v2(c->s->db,
                                    bash ? "SELECT sqlar_uncompress(full, full_sz) FROM pic_bash WHERE entry_seq=?"
                                         : "SELECT sqlar_uncompress(data, sz) FROM pic_output WHERE effect_id=?",
@@ -1468,20 +1472,41 @@ typedef struct {
     nest_ctx *nc;
     sqlite3_int64 id;
     int position, runnable, ended, lost;
-    char call_id[200];
+    char call_id[200], name[48];
     loop_pending p;
     char *input, *key, *result;
     int is_error;
     struct pic_tool_image image;
+    pic_tool_output output;
     pic_tool_hooks hooks;
 } nest_item;
+
+/* An inner call's journal key where the model's calls use their effect id (file history,
+ * whole outputs): minus its row's id. */
+#define NESTED_KEY(it) (-(it)->id)
 
 static int nested_started(void *ctx, const char *plan, size_t plan_len) {
     nest_item *it = ctx;
     pic_store *s = it->nc->s;
     sqlite3_stmt *q = NULL;
-    int step;
+    pic_file_state pre;
+    char *made = NULL;
+    int step, before = 0;
+    /* An inner write or edit keeps the file as found, for rewind, as a call of the model's does. */
+    memset(&pre, 0, sizeof pre);
+    if (it->st.path) {
+        if ((before = pic_filelog_recorded(s, NESTED_KEY(it))) < 0) {
+            return -1;
+        }
+        before = !before;
+        if (before) {
+            pic_file_state_read(it->st.path, pic_filelog_cap(), &pre);
+            made = pic_filelog_new_dirs(it->st.path);
+        }
+    }
     if (pic_begin(s) != 0) {
+        pic_file_state_free(&pre);
+        free(made);
         return -1;
     }
     if (sqlite3_prepare_v2(s->db, "UPDATE pic_nested_effect SET state='started', plan=coalesce(?, plan) WHERE id=? AND state='intent'",
@@ -1496,13 +1521,18 @@ static int nested_started(void *ctx, const char *plan, size_t plan_len) {
     sqlite3_bind_int64(q, 2, it->id);
     step = sqlite3_step(q);
     sqlite3_finalize(q);
-    if (step != SQLITE_DONE || sqlite3_changes(s->db) != 1 || pic_commit(s) != 0) {
+    if (step != SQLITE_DONE || sqlite3_changes(s->db) != 1 ||
+        (before && pic_filelog_before(s, NESTED_KEY(it), it->st.path, &pre, made) != 0) || pic_commit(s) != 0) {
         if (step != SQLITE_DONE) {
             sql_fail(s);
         }
         pic_rollback(s);
+        pic_file_state_free(&pre);
+        free(made);
         return -1;
     }
+    pic_file_state_free(&pre);
+    free(made);
     it->st.started = 1;
     pic_fault("after-nested-started");
     return 0;
@@ -1517,16 +1547,22 @@ static void nested_partial(void *ctx, const char *text) {
 static void nested_done(void *ctx, char *result, int is_error) {
     nest_item *it = ctx;
     pic_store *s = it->nc->s;
+    pic_file_state post;
     it->ended = 1;
     if (!result) {
         it->lost = 1;
         return;
     }
     pic_fault("after-nested-exec");
+    memset(&post, 0, sizeof post);
+    if (it->st.path) {
+        pic_file_state_read(it->st.path, -1, &post); /* outside the result's transaction */
+    }
     if (pic_begin(s) != 0 ||
         run_stmt(s, "UPDATE pic_nested_effect SET state='done', result=?, is_error=? WHERE id=? AND state='started'", "tii",
                  result, (sqlite3_int64)is_error, it->id) != 0 ||
-        sqlite3_changes(s->db) != 1 || pic_commit(s) != 0) {
+        sqlite3_changes(s->db) != 1 || (it->output.data && store_output(s, NESTED_KEY(it), &it->output) != 0) ||
+        (it->st.path && pic_filelog_after(s, NESTED_KEY(it), &post) != 0) || pic_commit(s) != 0) {
         pic_rollback(s);
         free(result);
         it->lost = 1;
@@ -1567,6 +1603,12 @@ static char *nested_refusal(pic_store *s, const nest_ctx *nc, const pic_nested_c
     return why;
 }
 
+static long long nested_now_ms(void) {
+    struct timespec t;
+    (void)clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 static int nested_call(void *ctx, pic_nested_call *calls, size_t n) {
     nest_ctx *nc = ctx;
     pic_store *s = nc->s;
@@ -1574,7 +1616,7 @@ static int nested_call(void *ctx, pic_nested_call *calls, size_t n) {
     pic_par_call *par = NULL;
     sqlite3_int64 first = 0;
     size_t nrun = 0;
-    int rc = 0, together;
+    int rc = 0, together, cut = 0;
     char *mode;
     if (n == 0) {
         return 0;
@@ -1685,22 +1727,32 @@ static int nested_call(void *ctx, pic_nested_call *calls, size_t n) {
         together &= !pic_toolset_sequential(it->p.tool);
         pending_args(&it->p);
         it->st = (started_ctx){s, nc->parent, 0, NULL};
-        it->hooks = (pic_tool_hooks){nc->exec_seconds, nested_started, it, NULL, 0, NULL, NULL, fetch_output, &it->image,
-                                     nested_partial, it, NULL, sqlite3_db_filename(s->db, "main"), (long long)nc->parent,
-                                     it->input, NULL, NULL, it->position};
+        (void)snprintf(it->name, sizeof it->name, "pic:nested/%lld", (long long)it->id);
+        it->hooks = (pic_tool_hooks){nc->exec_seconds, nested_started, it, NULL, 0, it->name, &it->output, fetch_output,
+                                     &it->image, nested_partial, it, NULL, sqlite3_db_filename(s->db, "main"),
+                                     (long long)nc->parent, it->input, NULL, NULL, it->position};
         if (it->p.path && (strcmp(it->p.tool, "read") == 0 || strcmp(it->p.tool, "edit") == 0 ||
                            strcmp(it->p.tool, "write") == 0)) {
             it->key = pic_tool_path_key(nc->workspace, it->p.path);
+            it->st.path = strcmp(it->p.tool, "read") != 0 ? it->key : NULL;
         }
         par[nrun++] = (pic_par_call){it->p.tool, &it->p.args, &it->hooks, it->key, strcmp(it->p.tool, "read") != 0,
-                                     nested_done, it};
+                                     nested_done, it, calls[i].deadline_ms};
+        cut |= calls[i].deadline_ms != 0;
     }
-    if (nrun > 1 && together) {
+    /* With a deadline even one call runs in a child, which the deadline can stop (toolpar.h). */
+    if ((nrun > 1 || cut) && together) {
         pic_par_run(nc->workspace, par, nrun);
     } else {
         for (size_t k = 0; k < nrun && !pic_interrupted; k++) {
             int is_error = 0;
-            char *result = pic_toolset_run(nc->workspace, par[k].tool, par[k].args, par[k].hooks, &is_error);
+            char *result;
+            if (par[k].deadline_ms) { /* run here (a tool that runs alone): a command's timeout is the deadline */
+                long long left = (par[k].deadline_ms - nested_now_ms() + 999) / 1000;
+                nest_item *it = par[k].ctx;
+                it->hooks.exec_seconds = left < 1 ? 1 : left < nc->exec_seconds ? (int)left : nc->exec_seconds;
+            }
+            result = pic_toolset_run(nc->workspace, par[k].tool, par[k].args, par[k].hooks, &is_error);
             nested_done(par[k].ctx, result, is_error);
         }
     }
@@ -1757,6 +1809,7 @@ out:
         }
         free(it->input);
         free(it->key);
+        free(it->output.data);
         pending_free(&it->p);
     }
     if (rc != 0) {
@@ -2123,7 +2176,7 @@ static int run_parallel(pic_store *s, const char *workspace, int exec_seconds, s
             it->started.path = strcmp(p->tool, "read") != 0 ? it->key : NULL;
         }
         calls[ncalls++] = (pic_par_call){p->tool, &p->args, &it->hooks, it->key,
-                                         strcmp(p->tool, "read") != 0, par_done, it};
+                                         strcmp(p->tool, "read") != 0, par_done, it, 0};
         it->ran = 1;
         pic_ev_tool_start(s, p->call_id ? p->call_id : "", p->tool, it->input, p->command ? p->command : p->path);
     }

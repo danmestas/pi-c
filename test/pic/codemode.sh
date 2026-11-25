@@ -97,6 +97,53 @@ grep -qF '"nestedCalls":{"calls":[{"id":"toolu_fake_0_0/1","name":"bash","status
     "$T/basic.rpc" || fail "basic: no nestedCalls on the tool result: $(grep -o 'toolResult.\{0,300\}' "$T/basic.rpc" | head -1)"
 printf 'PASS: a script runs its calls nested, at once, with Pi'"'"'s result and nestedCalls\n'
 
+# An inner write or edit keeps the file as found, so /rewind puts back what a script changed; an
+# inner bash keeps its whole output for read, as a call of the model's does.
+run history '{"script":"tools.write({path: \"new.txt\", content: \"made\\n\"});\ntools.edit({path: \"notes.txt\", edits: [{oldText: \"hello\", newText: \"bye\"}]});\nreturn tools.bash({command: \"seq 1 5000\"})"}'
+[ "$(cat "$WS/notes.txt")" = bye ] && [ -f "$WS/new.txt" ] || fail "history: the script did not change the files"
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_file_change WHERE effect_id < 0")" = 2 ] || fail "history: no file history for inner calls"
+n=$(sqlite3 "$DB" "SELECT id FROM pic_nested_effect WHERE tool = 'bash'")
+sqlite3 "$DB" "SELECT result FROM pic_nested_effect WHERE id = $n" | grep -q "pic:nested/$n" || fail "history: bash does not name its whole output"
+[ "$(sqlite3 "$DB" "SELECT sqlar_uncompress(data, sz) FROM pic_output WHERE effect_id = -$n" | grep -c .)" = 5000 ] ||
+    fail "history: the inner bash's whole output is not kept"
+script history2 "{\"script\":\"return tools.read({path: \\\"pic:nested/$n\\\", offset: 4999})\"}"
+printf 'tool raw codemode %s\ntext done\n' "$(head -1 "$T/history2.script" | sed 's/^tool raw codemode //')" > "$T/history2.script"
+pic submit job-2 'more' > /dev/null
+pic run --script "$T/history2.script" 2> /dev/null || fail "history: second run"
+sqlite3 "$DB" "SELECT result FROM pic_effect ORDER BY id DESC LIMIT 1" | grep -q '^5000' ||
+    fail "history: read of the whole output: $(sqlite3 "$DB" 'SELECT result FROM pic_effect ORDER BY id DESC LIMIT 1')"
+sid=$(sqlite3 "$DB" "SELECT session_id FROM pic_submission WHERE request_key = 'job-1'")
+pic rewind "$sid" --list | grep -q '"text":"go","files":2' || fail "history: rewind does not count the script's files: $(pic rewind "$sid" --list | tr '\n' ' ') $(sqlite3 "$DB" 'SELECT id, effect_id, path FROM pic_file_change' | tr '\n' ' ')"
+pic rewind "$sid" --to "$(sqlite3 "$DB" "SELECT min(seq) FROM pic_entry WHERE kind = 'user'")" --files > /dev/null ||
+    fail "history: rewind"
+[ "$(cat "$WS/notes.txt")" = hello ] && [ ! -e "$WS/new.txt" ] || fail "history: rewind missed the script's files"
+pic check > /dev/null || fail "history: integrity"
+printf 'PASS: inner writes and edits rewind; an inner bash keeps its whole output\n'
+
+# Calls return values; parallel() runs them at once, results in order; Pi-style await and
+# Promise.all of values still work, one call after another; the journal has them in program order.
+run sync '{"script":"const t0 = Date.now();\nconst [a, b] = parallel([() => tools.bash({command: \"sleep 1; echo a\"}), {tool: \"bash\", args: {command: \"sleep 1; echo b\"}}]);\nconst together = Date.now() - t0;\nconst c = tools.read({path: \"notes.txt\"});\nconst [d] = await Promise.all([tools.bash({command: \"echo d\"})]);\nconst settled = parallel([{tool: \"bash\", args: {command: \"exit 2\"}}, {tool: \"read\", args: {path: \"notes.txt\"}}], {settled: true}).map((r) => r.status);\nreturn [a, b, c.trim(), d, together < 1900, settled]"}'
+has '["a","b","hello","d",true,["rejected","fulfilled"]]' sync
+[ "$(sqlite3 "$DB" "SELECT group_concat(position || tool, ' ') FROM (SELECT * FROM pic_nested_effect ORDER BY position)")" = \
+    '1bash 2bash 3read 4bash 5bash 6read' ] || fail "sync: program order: $(sqlite3 "$DB" 'SELECT position, tool FROM pic_nested_effect')"
+run parbad '{"script":"parallel([() => 1])"}'
+has 'must make exactly one tool call and return it' parbad
+printf 'PASS: calls return values; parallel() runs them at once, in order\n'
+
+# The deadline cuts a running inner call, as the bash deadline does, and the script times out.
+fresh cut
+script cut '{"script":"// @options: {\"timeout_ms\": 1000}\ntools.bash({command: \"sleep 20; touch late\"}); text(\"after\")"}'
+pic submit job-1 'go' > /dev/null
+start=$(date +%s)
+pic run --script "$T/cut.script" 2> /dev/null || fail "cut: run"
+[ $(( $(date +%s) - start )) -lt 10 ] || fail "cut: the inner call ran past the deadline"
+has 'Script timed out: Execution timed out after 1000 ms' cut
+result | grep -qx after && fail "cut: the script went on past its deadline"
+sleep 1
+[ ! -e "$WS/late" ] || fail "cut: the inner command outlived the deadline"
+pic check > /dev/null || fail "cut: integrity"
+printf 'PASS: the deadline cuts a running inner call\n'
+
 # Events: the inner calls with Pi's parentToolCallId.
 fresh events
 script events '{"script":"await tools.read({path: \"notes.txt\"})"}'
@@ -151,13 +198,13 @@ printf 'PASS: no timers, network, files or nested scripts\n'
 
 # At most 256 recorded inner calls; the rest reject.
 "$PIC" settings toolExecution sequential
-run many '{"script":"const r = await Promise.allSettled(Array.from({length: 260}, () => tools.read({path: \"notes.txt\"})));\nreturn r.filter((x) => x.status === \"rejected\").map((x) => x.reason.message)"}'
+run many '{"script":"const r = parallel(Array.from({length: 260}, () => ({tool: \"read\", args: {path: \"notes.txt\"}})), {settled: true});\nreturn r.filter((x) => x.status === \"rejected\").map((x) => x.reason.message)"}'
 "$PIC" settings --unset toolExecution
 [ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_nested_effect")" = 256 ] || fail "many: $(sqlite3 "$DB" 'SELECT count(*) FROM pic_nested_effect') inner calls"
 has '["a script may make at most 256 tool calls","a script may make at most 256 tool calls","a script may make at most 256 tool calls","a script may make at most 256 tool calls"]' many
 printf 'PASS: 256 recorded inner calls\n'
 
-# In a parallel batch the script runs in a forked child and its calls still nest.
+# Beside another call of the same reply (codemode runs alone: one worker at a time), its calls still nest.
 fresh par
 printf 'tool raw codemode {"script":"return await tools.bash({command: \\"echo inner\\"})"}\tbash echo top\ntext done\n' > "$T/par.script"
 pic submit job-1 'go' > /dev/null
