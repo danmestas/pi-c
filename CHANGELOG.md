@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-25
 
+- With the mouse on, a click on the model, the thinking level or the key at the right end of the footer opens the model picker, the thinking selector or `/auth`, also while a reply streams.
 - `pic remote` no longer stalls for a minute or more on a large, busy workspace: the phone's list is built only when a workspace changes, from what the journal already keeps, and never holds up the phones for more than a quarter second.
 - The phone lists only the conversations you drive: not the helpers an agent or a hook started inside another, a conversation a loop made for itself when no one at a terminal asked, a `pic -p` run from a script, or any workspace under a temporary folder. A conversation with helpers running says how many. `pic remote` also updates a workspace an older pic last used by itself, with no Fix to press; one still open in an older pic says so and is updated once that pic closes, without pic stopping it.
 - `pic remote` no longer stops answering your phone for minutes when another pic is writing the same conversation (a loop round, a running request): it waits at most a quarter of a second, and a message from the phone it cannot commit is answered "this conversation is busy on the computer; try again". A long history reaches the phone in pages, so it cannot hold everything else up. If `pic remote` does get stuck, `~/.pic/remote.log` says what it was doing and `pic remote status` says stalled instead of connected.

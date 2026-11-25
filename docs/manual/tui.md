@@ -42,6 +42,10 @@ exit, the scrollbar, copy on select and the mouse wheel's step; see
 In fullscreen pic takes the mouse: the wheel scrolls the transcript, a drag selects and copies, and
 a click opens a link ([links](#links)).
 
+A click on the model at the right end of the footer opens the model picker, on the thinking level
+the thinking selector, and on `key NAME` the key list of [/auth](auth.md), all while a reply streams
+too; a click on `/rc` opens [/rc](remote-control.md).
+
 A right click hands the mouse back to the terminal until you press a key or come back to the window:
 the terminal's own menu (Ghostty's splits), its selection and its Cmd-click work as they do
 anywhere else. The status row says so while it lasts. To leave the mouse to the terminal for the
