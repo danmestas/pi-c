@@ -12,6 +12,7 @@ The Claude Code hook events pic fires. How hooks are configured and what their o
 | `PreCompact` | before a compaction; output becomes context | no |
 | `PreRequest` | before a reply request; answered by pic's compaction component, which may compact first; no command hook runs | no |
 | `Stop` | when a reply ends with no tool calls | yes |
+| `StopPolicy` | when a request ends in a conversation with a goal, after `Stop` and its check (`GoalCheck`); answered by pic's goal component: done, continue or needs you; no command hook runs ([goals](../manual/loops.md#goals)) | no |
 | `SessionEnd` | when a conversation closes | no |
 
 A PreToolUse answer may also rewrite the call it allows (`hookSpecificOutput.updatedInput`), and a

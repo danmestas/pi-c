@@ -31,6 +31,7 @@
 #include "sqlar.h"
 #include "sse.h"
 #include "userdb.h"
+#include "wake.h"
 #include "webpush.h"
 
 #define RMT_PAIR_TTL 600          /* an offer's lifetime, seconds */
@@ -1344,6 +1345,10 @@ typedef struct {
     long long push_cut, push_version;
     rmt_ids push_open; /* admitted when this journal was first read */
     rmt_ids push_told; /* above cut, already notified */
+    /* loops: when the journal was last asked what is due, and the newest change of a loop seen, so
+     * a loop that comes to need a person is told once (and a restart repeats nothing) */
+    long long wake_at, wake_seen;
+    int wake_init;
 } rmt_journal;
 
 enum { CMD_INBOX = 1, CMD_PROMPT = 2, CMD_COMPACT = 3, CMD_DONE = 4 };
@@ -1702,7 +1707,7 @@ typedef struct {
     char id[64];
     char *name, *title;
     long long ms, seq;
-    int running, attention;
+    int running, attention, loops;
 } rmt_item;
 
 static int rmt_item_cmp(const void *a, const void *b) {
@@ -1731,6 +1736,9 @@ static char *rmt_list(rmt_state *st, int only) {
                                " coalesce((SELECT (u.status = 'failed' AND coalesce(u.error, '') != 'cancelled')"
                                "  OR coalesce(u.stop_reason, '') = 'request_cap' FROM pic_submission u WHERE u.session_id = s.id"
                                "  ORDER BY u.id DESC LIMIT 1), 0)"
+                               /* or a loop of it needs a person; and how many loops it has */
+                               " OR EXISTS (SELECT 1 FROM pic_wake w WHERE w.session_id = s.id AND w.state = 'needs'),"
+                               " (SELECT count(*) FROM pic_wake w WHERE w.session_id = s.id AND w.state != 'ended')"
                                " FROM pic_session s WHERE " PIC_LISTED_SQL("s") " ORDER BY s.updated_ms DESC LIMIT ?",
                                -1, &q, NULL) != SQLITE_OK) {
             sqlite3_finalize(q);
@@ -1755,6 +1763,7 @@ static char *rmt_list(rmt_state *st, int only) {
             it->seq = sqlite3_column_int64(q, 4);
             it->title = sqlite3_column_type(q, 5) == SQLITE_NULL ? NULL : strdup((const char *)sqlite3_column_text(q, 5));
             it->attention = sqlite3_column_int(q, 6);
+            it->loops = sqlite3_column_int(q, 7);
         }
         sqlite3_finalize(q);
     }
@@ -1762,7 +1771,7 @@ static char *rmt_list(rmt_state *st, int only) {
         qsort(items, n, sizeof *items, rmt_item_cmp);
     }
     for (size_t i = 0; i < n && i < most; i++) {
-        char *sess = NULL, ms[32], seq[32], *one, *preview, wname[256];
+        char *sess = NULL, ms[32], seq[32], *one, *preview, wname[256], loops[16];
         rmt_journal *j = st->js[items[i].jx];
         rmt_ws_name(st, items[i].jx, wname, sizeof wname);
         size_t pn = strlen(j->path) + strlen(items[i].id) + 2;
@@ -1771,12 +1780,13 @@ static char *rmt_list(rmt_state *st, int only) {
         }
         (void)snprintf(ms, sizeof ms, "%lld", items[i].ms);
         (void)snprintf(seq, sizeof seq, "%lld", items[i].seq);
+        (void)snprintf(loops, sizeof loops, "%d", items[i].loops);
         preview = pic_session_last_line(&j->s, items[i].id, 120);
         one = rmt_q("SELECT json_patch(json_object('session', ?1, 'name', ?2, 'workspace', ?3, 'lastMs', CAST(?4 AS INTEGER),"
                     " 'running', json(?5), 'seq', CAST(?6 AS INTEGER)), json_object('title', ?7, 'preview', ?8, 'state', ?9,"
-                    " 'workspaceName', ?10))",
-                    10, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq,
-                    items[i].title, preview, items[i].running ? "running" : items[i].attention ? "attention" : "idle", wname);
+                    " 'workspaceName', ?10, 'loops', nullif(CAST(?11 AS INTEGER), 0)))",
+                    11, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq,
+                    items[i].title, preview, items[i].running ? "running" : items[i].attention ? "attention" : "idle", wname, loops);
         free(preview);
         if (one) {
             if (b.len > 1) {
@@ -2805,6 +2815,64 @@ static void rmt_set(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *c
 
 /* delete_session and restore_session (pic's own): the conversation deleted, or brought back, as pic
  * sessions delete and restore do; the list the phone gets next leaves it out, or has it again. */
+/* A conversation's loops (wake.h), pic's own commands: get_wakes lists them; pause_wake,
+ * resume_wake and stop_wake act on one of the conversation's by id; pause_wakes on all. Each
+ * action is committed before the answer, and a repeat answers the same. */
+static void rmt_wake(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *conv) {
+    pic_store *s = &st->js[jx]->s;
+    const char *t = e->ptype;
+    char *id = rmt_q("SELECT CASE json_type(?1, '$.id') WHEN 'text' THEN json_extract(?1, '$.id') END", 1, e->payload);
+    char *list = NULL, *data = NULL, *line, why[PIC_ERR_CAP] = "";
+    long long wid = 0;
+    int count = 0;
+    if (strcmp(t, "pause_wakes") == 0) {
+        if (pic_wake_pause_all(s, conv, "paused from a phone", &count) != 0) {
+            (void)snprintf(why, sizeof why, "%s", s->err);
+        }
+    } else if (strcmp(t, "get_wakes") != 0) {
+        char owner[64] = "";
+        if (!id) {
+            (void)snprintf(why, sizeof why, "id is required (L1)");
+        } else if (pic_wake_resolve(s, id, &wid) != 0) {
+            (void)snprintf(why, sizeof why, "%s", s->err);
+        } else {
+            sqlite3_stmt *q = NULL;
+            if (sqlite3_prepare_v2(s->db, "SELECT session_id FROM pic_wake WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(q, 1, wid);
+                if (sqlite3_step(q) == SQLITE_ROW) {
+                    (void)snprintf(owner, sizeof owner, "%s", (const char *)sqlite3_column_text(q, 0));
+                }
+            }
+            sqlite3_finalize(q);
+            if (strcmp(owner, conv) != 0) {
+                (void)snprintf(why, sizeof why, "no loop %s in this conversation", id);
+            } else if ((strcmp(t, "approve_wake") == 0 || strcmp(t, "decline_wake") == 0
+                            ? pic_wake_decide(s, wid, t[0] == 'a')
+                            : pic_wake_set(s, wid, strcmp(t, "pause_wake") == 0 ? "pause" : strcmp(t, "resume_wake") == 0 ? "resume" : "stop",
+                                           strcmp(t, "pause_wake") == 0 ? "paused from a phone" : NULL)) != 0) {
+                (void)snprintf(why, sizeof why, "%s", s->err);
+            }
+        }
+    }
+    if (!why[0] && !(list = pic_wake_list(s, conv, 0))) {
+        (void)snprintf(why, sizeof why, "%s", s->err);
+    }
+    if (!why[0]) {
+        char n[16], now[32];
+        (void)snprintf(n, sizeof n, "%d", count);
+        (void)snprintf(now, sizeof now, "%lld", pic_wake_now_ms());
+        data = rmt_q("SELECT json_patch(json_object('wakes', json(?1), 'nowMs', CAST(?4 AS INTEGER)), json_object('paused',"
+                     " CASE WHEN ?2 = 'pause_wakes' THEN CAST(?3 AS INTEGER) END))",
+                     4, list, t, n, now);
+    }
+    line = rmt_pi_response(e->payload, t, !why[0], data, why[0] ? why : NULL);
+    rmt_response(st, d, e->key, line);
+    free(line);
+    free(data);
+    free(list);
+    free(id);
+}
+
 static void rmt_trash(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *conv) {
     pic_store *s = &st->js[jx]->s;
     char id[64], title[160], *line;
@@ -2938,6 +3006,10 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
         rmt_compact(st, d, e, jx, conv);
     } else if (strcmp(t, "delete_session") == 0 || strcmp(t, "restore_session") == 0) {
         rmt_trash(st, d, e, jx, conv);
+    } else if (strcmp(t, "get_wakes") == 0 || strcmp(t, "pause_wake") == 0 || strcmp(t, "resume_wake") == 0 ||
+               strcmp(t, "stop_wake") == 0 || strcmp(t, "pause_wakes") == 0 || strcmp(t, "approve_wake") == 0 ||
+               strcmp(t, "decline_wake") == 0) {
+        rmt_wake(st, d, e, jx, conv);
     } else if (strcmp(t, "switch_session") == 0) {
         rmt_error(st, d, e->key, "not_available", "the envelope's session selects the conversation");
     } else {
@@ -4507,6 +4579,63 @@ static void rmt_list_check(rmt_state *st, rmt_dev *d) {
     }
 }
 
+/* Loops with the terminal closed: every 5 seconds this journal is asked what is due (wake.h),
+ * which fires it and starts its request; and a loop that came to need a person since the last
+ * look (its message refused, its 7 days up) is a notification, once. */
+static void rmt_wake_tick(rmt_state *st, rmt_journal *j) {
+    long long now = rmt_mono_ms(), next = 0;
+    sqlite3_stmt *q = NULL;
+    int fired = 0;
+    if (j->wake_at && now - j->wake_at < 5000 && now >= j->wake_at) {
+        return;
+    }
+    j->wake_at = now ? now : 1;
+    if (pic_wake_due(&j->s, j->workspace, NULL, 1, &fired, &next) != 0) {
+        j->s.err[0] = '\0';
+    }
+    if (!j->wake_init) { /* what came before this pic remote is not news */
+        if (sqlite3_prepare_v2(j->s.db, "SELECT coalesce(max(updated_ms), 0) FROM pic_wake", -1, &q, NULL) == SQLITE_OK &&
+            sqlite3_step(q) == SQLITE_ROW) {
+            j->wake_seen = sqlite3_column_int64(q, 0);
+            j->wake_init = 1;
+        }
+        sqlite3_finalize(q);
+        return;
+    }
+    if (sqlite3_prepare_v2(j->s.db,
+                           "SELECT w.session_id, upper(substr(w.kind, 1, 1)) || substr(w.kind, 2) || ' ' || upper(substr(w.kind, 1, 1))"
+                           " || w.id || CASE WHEN w.state = 'needs' THEN ' needs you: ' || coalesce(w.why, '')"
+                           " ELSE ' has ended: its 7 days are up' END,"
+                           " coalesce((SELECT " PIC_TITLE_SQL("t") " FROM pic_session t WHERE t.id = w.session_id), ''),"
+                           " coalesce((SELECT max(e.seq) FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id"
+                           "  WHERE u.session_id = w.session_id), 0), w.updated_ms"
+                           " FROM pic_wake w WHERE w.updated_ms > ?1 AND (w.state = 'needs' OR (w.state = 'ended' AND w.why = 'expired'))"
+                           " ORDER BY w.updated_ms",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, j->wake_seen);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            char *body = pic_one_line((const char *)sqlite3_column_text(q, 1), 200);
+            if (body) {
+                rmt_notify(st, j, (const char *)sqlite3_column_text(q, 0), (const char *)sqlite3_column_text(q, 2), 1,
+                           sqlite3_column_int64(q, 3), body);
+            }
+            free(body);
+            if (sqlite3_column_int64(q, 4) > j->wake_seen) {
+                j->wake_seen = sqlite3_column_int64(q, 4);
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    /* changes since, of any loop: a later look need not read them again */
+    if (sqlite3_prepare_v2(j->s.db, "SELECT coalesce(max(updated_ms), 0) FROM pic_wake WHERE updated_ms > ?1", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, j->wake_seen);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int64(q, 0) > j->wake_seen) {
+            j->wake_seen = sqlite3_column_int64(q, 0);
+        }
+    }
+    sqlite3_finalize(q);
+}
+
 static void rmt_serve_tick(rmt_state *st) {
     long long now = rmt_mono_ms();
     for (int i = 0; i < RMT_SESSIONS; i++) {
@@ -4553,6 +4682,7 @@ static void rmt_serve_tick(rmt_state *st) {
     for (int i = 0; i < st->njs; i++) {
         if (st->js[i]->open) {
             rmt_push_check(st, st->js[i]);
+            rmt_wake_tick(st, st->js[i]);
         }
     }
     rmt_push_results(st);

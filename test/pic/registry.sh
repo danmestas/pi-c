@@ -11,6 +11,8 @@ FAULTS=yes
 [ "${1:-}" = --no-faults ] && FAULTS=no
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-registry.XXXXXX")
 export HOME="$T/home"
+mkdir -p "$HOME/.pic"
+"$PIC" settings loops.tool false > /dev/null # the wake tool: not one of these cases
 mkdir -p "$HOME"
 trap 'rm -rf -- "$T"' EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }

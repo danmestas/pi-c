@@ -28,6 +28,11 @@ mkdir -p "$HOME/.pic"
 unset PIC_KEY_FD
 export ANTHROPIC_API_KEY=pic-remote-test-key PIC_PI_EXPORT=0
 export PIC_NO_NATIVE_CLIPBOARD=1 # /rc copies its link: never the real clipboard
+# Every wait below is for an event, a record or a state, with a deadline only a failure waits out:
+# 120 s at 50 ms a try, here and in the phone and the pty driver (PIC_TEST_SLOW), since the suite
+# runs beside others on a loaded machine.
+TRIES=2400
+export PIC_TEST_SLOW=1
 pids=
 cleanup() {
     exec 2> /dev/null # the shell's notes on the jobs it kills
@@ -42,15 +47,15 @@ fail() {
     exit 1
 }
 bg() { pids="$pids $1"; }
-await() { # FILE PATTERN [TRIES]: wait for the fixed string PATTERN in FILE (50 ms a try, 30 s by default)
+await() { # FILE PATTERN [TRIES]: wait for the fixed string PATTERN in FILE (50 ms a try, 120 s by default)
     i=0
     until grep -qF -- "$2" "$1" 2>/dev/null; do
         i=$((i + 1))
-        [ "$i" -lt "${3:-600}" ] || fail "timed out waiting for $2 in $1"
+        [ "$i" -lt "${3:-$TRIES}" ] || fail "timed out waiting for $2 in $1"
         sleep 0.05
     done
 }
-gone() { # PID: wait up to 30 s for it to exit; its status in rc
+gone() { # PID: wait for it to exit; its status in rc
     rc=0
     wait "$1" || rc=$?
 }
@@ -69,12 +74,12 @@ export PIC_TEST_PASSPHRASE=remote-test-pass
 export PIC_TEST_RC_PUSH_HTTP=1 PIC_TEST_RC_PUSH_GAP_MS=0
 
 # One relay for the whole run; its deadline outlives the script.
-"$RELAY" "$T/relay.port" 600 test-invite > "$T/relay.out" 2> "$T/relay.err" &
+"$RELAY" "$T/relay.port" 3600 test-invite > "$T/relay.out" 2> "$T/relay.err" &
 bg $!
 i=0
 while [ ! -s "$T/relay.port" ]; do
     i=$((i + 1))
-    [ "$i" -lt 600 ] || fail "relay did not start"
+    [ "$i" -lt $TRIES ] || fail "relay did not start"
     sleep 0.05
 done
 BASE="http://127.0.0.1:$(cat "$T/relay.port")"
@@ -215,13 +220,13 @@ serve() { # SPEC...: a fresh scripted model, journal and workspace
     DB="$T/j$n.sqlite"
     WS="$T/ws$n"
     LOG="$T/log$n"
-    "$SERVER" "$T/sport$n" "$LOG" 300 "$@" &
+    "$SERVER" "$T/sport$n" "$LOG" 3600 "$@" &
     spid=$!
     bg $spid
     i=0
     while [ ! -s "$T/sport$n" ]; do
         i=$((i + 1))
-        [ "$i" -lt 600 ] || fail "model server did not start"
+        [ "$i" -lt $TRIES ] || fail "model server did not start"
         sleep 0.05
     done
     printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m"}]}}}' \
@@ -230,11 +235,11 @@ serve() { # SPEC...: a fresh scripted model, journal and workspace
 }
 pic() { "$PIC" --db "$DB" --workspace "$WS" --model fake/m "$@"; }
 q() { "$SQLITE3" -cmd ".timeout 10000" "$DB" "$1"; }
-until_sql() { # SQL VALUE: wait up to 30 s for the query to print VALUE
+until_sql() { # SQL VALUE: wait up to 120 s for the query to print VALUE
     i=0
     until [ "$(q "$1")" = "$2" ]; do
         i=$((i + 1))
-        [ "$i" -lt 600 ] || fail "timed out waiting for [$1] = $2: $(q "$1")"
+        [ "$i" -lt $TRIES ] || fail "timed out waiting for [$1] = $2: $(q "$1")"
         sleep 0.05
     done
 }
@@ -318,12 +323,14 @@ if [ "$FAULTS" = 1 ]; then
 send {"type":"ping"}
 expect {"type":"pong"}
 mark go-seen
-sleep 600
+waitfor at-seen
+sleep 300
 send {"type":"ping"}
 expect {"type":"pong"}
 EOS
-    i=0; until [ -e "$T/ph1/go-seen" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "seen: $(cat "$T/ph1.run")"; sleep 0.05; done
+    i=0; until [ -e "$T/ph1/go-seen" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "seen: $(cat "$T/ph1.run")"; sleep 0.05; done
     uq "UPDATE picu_remote_device SET seen_ms = 1000"
+    touch "$T/ph1/at-seen" # the next ping is 0.3 s on, past PIC_TEST_RC_SEEN_MS
     done_ok $PR seen
     [ "$(uq "SELECT count(*) FROM picu_remote_device WHERE seen_ms > 1000")" -ge 1 ] || fail "seen: a connected phone's last seen did not move"
     printf 'PASS: a connected phone'"'"'s last seen follows its messages\n'
@@ -334,10 +341,12 @@ script "$T/ph1" <<EOS
 send {"type":"sessions"}
 expect "type":"sessions"
 replay
-expectnot "type":"sessions" 1500
+send {"type":"ping"}
+expect {"type":"pong"}
 swapsend {"type":"sessions"}
-expectnot "type":"sessions" 1500
-count {"type":"pong"} 2
+expect {"type":"pong"}
+send {"type":"ping"}
+expect {"type":"pong"}
 count "type":"sessions" 1
 EOS
 done_ok $PR replay
@@ -359,8 +368,8 @@ send {"type":"sync","session":"$SESS","seq":-1}
 expect "running":false
 cmd k-prompt-000000001 {"type":"command","session":"$SESS","key":"k-prompt-000000001","payload":{"type":"prompt","message":"from the phone"}}
 expect "command":"prompt","success":true
-expect "status":"answered"
-count "text":"from the phone" 2
+seen :k-prompt-000000001","status":"answered"
+waitcount "text":"from the phone" 2
 send {"type":"command","session":"$SESS","key":"k-prompt-000000001","payload":{"type":"prompt","message":"from the phone"}}
 expect "command":"prompt","success":true
 sleep 1000
@@ -383,7 +392,7 @@ pic ask --session "$SID" 'hold on' > "$T/hold.out" 2> "$T/hold.err" &
 HP=$!
 bg $HP
 i=0
-until [ -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "hold: did not start"; sleep 0.05; done
+until [ -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "hold: did not start"; sleep 0.05; done
 script "$T/ph1" <<EOS
 send {"type":"sync","session":"$SESS","seq":-1}
 expect "running":true
@@ -395,12 +404,14 @@ cmd k-prompt-000000003 {"type":"command","session":"$SESS","key":"k-prompt-00000
 expect {"type":"ack","key":"k-prompt-000000003"
 mark go-release
 expect "status":"answered"
+waitcount "key":"k-steer-0000000001","payload":{"type":"response","command":"steer","success":true 1
+waitcount "message":{"role":"user","content":[{"type":"text","text":"steer from the phone"}]},"origin":"remote:$DEV1B"} 2
 sleep 500
 count "key":"k-steer-0000000001","payload":{"type":"response","command":"steer","success":true 1
 count "message":{"role":"user","content":[{"type":"text","text":"steer from the phone"}]},"origin":"remote:$DEV1B"} 2
 EOS
 i=0
-until [ -e "$T/ph1/go-release" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "steer: the phone did not get its ack: $(cat "$T/ph1.run")"; sleep 0.05; done
+until [ -e "$T/ph1/go-release" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "steer: the phone did not get its ack: $(cat "$T/ph1.run")"; sleep 0.05; done
 touch "$WS/release"
 done_ok $PR steer
 gone $HP
@@ -419,7 +430,7 @@ hold() { # a request in SESS whose bash call waits for $WS/release
     HP=$!
     bg $HP
     i=0
-    until [ -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "hold: did not start: $(cat "$T/hold.err")"; sleep 0.05; done
+    until [ -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "hold: did not start: $(cat "$T/hold.err")"; sleep 0.05; done
 }
 
 # An abort from the phone cancels the running request.
@@ -469,7 +480,7 @@ newsession
 expect "type":"agent_end"
 expect "running":false
 EOS
-i=0; until [ -e "$T/ph1/go-cut" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "cut: $(cat "$T/ph1.run")"; sleep 0.05; done
+i=0; until [ -e "$T/ph1/go-cut" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "cut: $(cat "$T/ph1.run")"; sleep 0.05; done
 ctl cut
 kill -9 "$RP"
 gone "$RP"
@@ -559,7 +570,7 @@ await "$RO" 'pic remote: a newer pic was installed; starting /'
 i=0
 until [ "$(grep -c 'pic remote: connected' "$RO")" -ge 2 ]; do
     i=$((i + 1))
-    [ "$i" -lt 600 ] || fail "restart: the new one did not connect: $(cat "$RO" "$T/remote$nr.err")"
+    [ "$i" -lt $TRIES ] || fail "restart: the new one did not connect: $(cat "$RO" "$T/remote$nr.err")"
     sleep 0.05
 done
 "$PIC" remote status --json > "$T/stale3.json"
@@ -830,21 +841,20 @@ expect {"type":"sessions","payload":{"workspace":"$DB","sessions":[{"session":"$
 cmd k-ctl-compact-0001 {"type":"command","session":"$SESSC","key":"k-ctl-compact-0001","payload":{"type":"compact"}}
 expect "key":"k-ctl-compact-0001","payload":{"type":"response","command":"compact"
 send {"type":"command","session":"$SESSC","key":"k-ctl-compact-0001","payload":{"type":"compact"}}
-sleep 500
-count "key":"k-ctl-compact-0001","payload":{"type":"response","command":"compact" 2
+waitcount "key":"k-ctl-compact-0001","payload":{"type":"response","command":"compact" 2
 mark go-status
 waitfor go-status-done
 cmd k-ctl-prompt-00001 {"type":"command","session":"$SESSC","key":"k-ctl-prompt-00001","payload":{"type":"prompt","message":"on the chosen model"}}
-expect "command":"prompt","success":true
-expect "status":"answered"
+seen "command":"prompt","success":true
+seen :k-ctl-prompt-00001","status":"answered"
 cmd k-ctl-state-000002 {"type":"command","session":"$SESSC","key":"k-ctl-state-000002","payload":{"type":"get_state"}}
 expect "model":{"provider":"fake","id":"m2"},"thinkingLevel":"high"
 EOS
 i=0
-until [ -e "$T/ph1/go-status" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "controls: $(cat "$T/ph1.run")"; sleep 0.05; done
+until [ -e "$T/ph1/go-status" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "controls: $(cat "$T/ph1.run")"; sleep 0.05; done
 i=0
 until "$PIC" remote status --json > /dev/null && grep -qF "\"phones\":[{\"name\":\"Phone One\",\"session\":\"$SESSC\",\"visible\"" "$HOME/.pic/remote.status"; do
-    i=$((i + 1)); [ "$i" -lt 300 ] || fail "controls: the status file: $(cat "$HOME/.pic/remote.status")"; sleep 0.05
+    i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "controls: the status file: $(cat "$HOME/.pic/remote.status")"; sleep 0.05
 done
 "$PIC" remote status --json | grep -qF "\"session\":\"$SESSC\"" || fail "controls: status --json: $("$PIC" remote status --json)"
 touch "$T/ph1/go-status-done"
@@ -883,8 +893,8 @@ cmd k-img-bad-00000001 {"type":"command","session":"$SESSI","key":"k-img-bad-000
 expect {"type":"error","key":"k-img-bad-00000001","payload":{"code":"bad_command"
 cmd k-img-0000000000001 {"type":"command","session":"$SESSI","key":"k-img-0000000000001","payload":{"type":"prompt","message":"look at this","images":[{"type":"image","data":"$PNG_B64","mimeType":"image/png"}]}}
 expect {"type":"text","text":"look at this"},{"type":"image","mimeType":"image/png","index":0,"bytes":70}]
-expect "command":"prompt","success":true
-expect "status":"answered"
+seen "command":"prompt","success":true
+seen :k-img-0000000000001","status":"answered"
 sleep 300
 EOS
 done_ok $PR "image prompt"
@@ -914,7 +924,7 @@ pic ask --session "$SIDI" 'hold on' > "$T/holdi.out" 2> "$T/holdi.err" &
 HP=$!
 bg $HP
 i=0
-until [ -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "hold: did not start: $(cat "$T/holdi.err")"; sleep 0.05; done
+until [ -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "hold: did not start: $(cat "$T/holdi.err")"; sleep 0.05; done
 script "$T/ph1" <<EOS
 send {"type":"sync","session":"$SESSI","seq":-1}
 expect "running":true
@@ -924,7 +934,7 @@ mark go-release
 expect "status":"answered"
 EOS
 i=0
-until [ -e "$T/ph1/go-release" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "image steer: no ack: $(cat "$T/ph1.run")"; sleep 0.05; done
+until [ -e "$T/ph1/go-release" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "image steer: no ack: $(cat "$T/ph1.run")"; sleep 0.05; done
 touch "$WS/release"
 done_ok $PR "image steer"
 gone $HP
@@ -950,7 +960,7 @@ until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-img-
 i=0
 until state | grep -qF ' up 0"'; do
     i=$((i + 1))
-    [ "$i" -lt 200 ] || fail "big image: the relay still holds what pic read: $(state)"
+    [ "$i" -lt $TRIES ] || fail "big image: the relay still holds what pic read: $(state)"
     sleep 0.05
 done
 printf 'PASS: an image over many records arrives whole, and pic acknowledges what it read\n'
@@ -979,9 +989,9 @@ kill "$RP"
 gone "$RP"
 remote
 mkdir "$T/plog"
-"$SERVER" "$T/pport" "$T/plog" 300 status:201:- status:201:- status:201:- status:410:- status:201:- &
+"$SERVER" "$T/pport" "$T/plog" 3600 status:201:- status:201:- status:201:- status:410:- status:201:- &
 bg $!
-i=0; until [ -s "$T/pport" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "push service did not start"; sleep 0.05; done
+i=0; until [ -s "$T/pport" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "push service did not start"; sleep 0.05; done
 EP="http://127.0.0.1:$(cat "$T/pport")/push/ph1"
 pushes() { ls "$T/plog" | grep -c '\.req$' || true; }
 none_for() { # MS: no push arrives for that long
@@ -1075,6 +1085,63 @@ done_ok $PR "push: after gone"
 until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-push-00000000006'" answered
 none_for 1.5 4
 printf 'PASS: a subscription the push service says is gone ends; nothing more is sent to it\n'
+# Loops with the terminal closed (docs/design/wakes.md): pic remote fires a due loop and starts its
+# request; the phone sees how many loops a conversation has, lists them and pauses, resumes and
+# stops one; one of another conversation is refused; a loop that comes to need a person is one
+# notification.
+mkdir "$T/plog2"
+"$SERVER" "$T/pport2" "$T/plog2" 300 status:201:- status:201:- status:201:- &
+bg $!
+i=0; until [ -s "$T/pport2" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "push service 2 did not start"; sleep 0.05; done
+EP2="http://127.0.0.1:$(cat "$T/pport2")/push/ph1"
+script "$T/ph1" <<EOS
+send $("$PHONE" "$T/ph1" pushkeys "$EP2")
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR "loops: subscribe"
+pic loop 5m loop from the remote > "$T/loop.out" 2>&1 || fail "loops: create: $(cat "$T/loop.out")"
+SIDL=$(q "SELECT session_id FROM pic_wake")
+SESSL="$DB/$SIDL"
+until_sql "SELECT status FROM pic_submission WHERE request_key = 'inbox:wake:1:1'" answered
+await "$T/plog2/1.req" 'Content-Length'
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "title":"loop from the remote","preview":"Hello, \\"world\\"","state":"idle","workspaceName":"$(basename "$WS")","loops":1}
+cmd k-loop-list-000001 {"type":"command","session":"$SESSL","key":"k-loop-list-000001","payload":{"type":"get_wakes"}}
+expect "command":"get_wakes","success":true,"data":{"wakes":[{"id":1,"name":"L1","kind":"loop"
+cmd k-loop-pause-00001 {"type":"command","session":"$SESSL","key":"k-loop-pause-00001","payload":{"type":"pause_wake","id":"L1"}}
+expect "state":"paused","why":"paused from a phone"
+cmd k-loop-other-00001 {"type":"command","session":"$SESSP","key":"k-loop-other-00001","payload":{"type":"stop_wake","id":"L1"}}
+expect "error":"no loop L1 in this conversation"
+cmd k-loop-resume-0001 {"type":"command","session":"$SESSL","key":"k-loop-resume-0001","payload":{"type":"resume_wake","id":"L1"}}
+expect "command":"resume_wake","success":true,"data":{"wakes":[{"id":1,"name":"L1","kind":"loop"
+EOS
+done_ok $PR "loops: phone"
+[ "$(q "SELECT state FROM pic_wake")" = active ] || fail "loops: resume: $(q 'SELECT state, why FROM pic_wake')"
+q "UPDATE pic_wake SET state = 'needs', why = 'its message was refused: a test', updated_ms = updated_ms + 1000"
+await "$T/plog2/2.req" 'Content-Length'
+"$PHONE" "$T/ph1" pushread "$T/plog2/2.req" | grep -qF '"body":"Loop L1 needs you: its message was refused: a test"' ||
+    fail "loops: push: $("$PHONE" "$T/ph1" pushread "$T/plog2/2.req")"
+# a loop the model asked for: the phone starts it
+q "UPDATE pic_wake SET state = 'needs', why = 'waiting for your OK', options = json_set(coalesce(options, '{}'), '\$.approval', 'asked')"
+script "$T/ph1" <<EOS
+cmd k-loop-approve-001 {"type":"command","session":"$SESSL","key":"k-loop-approve-001","payload":{"type":"approve_wake","id":"L1"}}
+expect "command":"approve_wake","success":true,"data":{"wakes":[{"id":1,"name":"L1","kind":"loop"
+EOS
+done_ok $PR "loops: approve"
+[ "$(q "SELECT state, json_extract(options, '\$.approval') FROM pic_wake")" = "active|approved" ] || fail "loops: approve: $(q 'SELECT state, options FROM pic_wake')"
+script "$T/ph1" <<EOS
+cmd k-loop-stop-000001 {"type":"command","session":"$SESSL","key":"k-loop-stop-000001","payload":{"type":"stop_wake","id":"L1"}}
+expect "command":"stop_wake","success":true,"data":{"wakes":[],"nowMs":
+cmd k-loop-stop-000002 {"type":"command","session":"$SESSL","key":"k-loop-stop-000002","payload":{"type":"stop_wake","id":"L1"}}
+expect "command":"stop_wake","success":true
+EOS
+done_ok $PR "loops: stop"
+sleep 1.5
+[ "$(ls "$T/plog2" | grep -c '\.req$')" = 2 ] || fail "loops: $(ls "$T/plog2") pushes, not 2"
+pic check > /dev/null || fail "loops: integrity"
+printf 'PASS: pic remote fires loops with the terminal closed; the phone lists, pauses, resumes and stops them; one that needs you is a notification\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 
@@ -1138,7 +1205,7 @@ A=$PR
 phone_offer "$T/ph1"
 phone_pair "$T/rv" "Rival"
 RV=$PH
-i=0; until [ -e "$T/ph1/go-rival" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "rival: $(cat "$T/ph1.run")"; sleep 0.05; done
+i=0; until [ -e "$T/ph1/go-rival" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "rival: $(cat "$T/ph1.run")"; sleep 0.05; done
 phone_pair "$T/own" "Owner's Phone"
 gone $PH
 [ "$rc" = 6 ] || fail "rival: the owner's device was answered: exit $rc: $(cat "$T/own.out")"
@@ -1166,7 +1233,7 @@ A=$PR
 phone_offer "$T/ph1"
 phone_pair "$T/ph7" "Phone Seven"
 await "$T/ph7.out" 'code '
-i=0; until [ -e "$T/ph1/go-asked" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "one try: $(cat "$T/ph1.run")"; sleep 0.05; done
+i=0; until [ -e "$T/ph1/go-asked" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "one try: $(cat "$T/ph1.run")"; sleep 0.05; done
 c7=$(sed -n 's/^code //p' "$T/ph7.out" | tr -d ' ')
 P1=$A
 script "$T/ph4" <<EOS
@@ -1206,7 +1273,7 @@ done_ok $PR "unpair another"
 grep '"type":"devices"' "$T/ph1.run" | tail -1 | grep -qF 'Phone Five' && fail "unpair another: still listed"
 await "$RO" 'Phone One unpaired Phone Five'
 script "$T/ph5" <<EOS
-nosession 3000
+awaitgone
 EOS
 gone $PR
 [ "$rc" = 4 ] || fail "unpair another: it came back: exit $rc: $(cat "$T/ph5.run")"
@@ -1217,7 +1284,7 @@ script "$T/ph4" <<EOS
 send {"type":"ping"}
 expect {"type":"pong"}
 send {"type":"unpair"}
-sleep 3000
+awaitgone
 EOS
 gone $PR
 [ "$rc" = 4 ] || fail "unpair from the phone: exit $rc: $(cat "$T/ph4.run")"
@@ -1232,9 +1299,9 @@ send {"type":"ping"}
 expect {"type":"pong"}
 mark go-unpair
 expect {"type":"unpaired"}
-sleep 3000
+awaitgone
 EOS
-i=0; until [ -e "$T/ph1/go-unpair" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "unpair: $(cat "$T/ph1.run")"; sleep 0.05; done
+i=0; until [ -e "$T/ph1/go-unpair" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "unpair: $(cat "$T/ph1.run")"; sleep 0.05; done
 env -u PIC_TEST_PASSPHRASE "$PIC" remote unpair "$(printf %.8s "$DEV1")" < /dev/null > "$T/unpair.out" 2> "$T/unpair.err" ||
     fail "unpair: $(cat "$T/unpair.err")"
 gone $PR
@@ -1243,7 +1310,7 @@ await "$RO" 'Phone One was unpaired'
 [ "$(uq "SELECT count(*) FROM picu_remote_device")" = 0 ] || fail "unpair: rows"
 state | grep -qF 'channels 0 ' || fail "unpair: relay channels: $(state)"
 script "$T/ph1" <<EOS
-nosession 3000
+awaitgone
 EOS
 gone $PR
 [ "$rc" = 4 ] || fail "unpair: the phone came back: exit $rc: $(cat "$T/ph1.run")"
@@ -1269,7 +1336,7 @@ expect "type":"pair_request"
 send {"type":"pair_approve","payload":{"code":"\$CODE"}}
 expect "result":"paired"
 expect {"type":"unpaired"}
-sleep 3000
+awaitgone
 EOS
 P9=$PR
 phone_offer "$T/ph9"
@@ -1279,7 +1346,7 @@ gone $PH
 script "$T/ph10" <<EOS
 send {"type":"unpair_all"}
 expect {"type":"unpaired"}
-sleep 3000
+awaitgone
 EOS
 gone $PR
 [ "$rc" = 4 ] || fail "unpair all: the asking phone: exit $rc: $(cat "$T/ph10.run")"
@@ -1398,11 +1465,12 @@ remote
 unset PIC_TEST_RC_REKEY_MS
 export FAKE_PHONE_IGNORE_BYE=1
 script "$T/pr3" <<EOS
+send {"type":"ping"}
 expect "type":"pong"
 expect "type":"bye"
 sleep 3500
 send {"type":"ping"}
-sleep 1500
+expectreset
 EOS
 unset FAKE_PHONE_IGNORE_BYE
 done_ok $PR "bye ignored"
@@ -1419,9 +1487,9 @@ send {"type":"ping"}
 expect {"type":"pong"}
 mark go-reset
 expect {"type":"unpaired"}
-sleep 3000
+awaitgone
 EOS
-i=0; until [ -e "$T/pr3/go-reset" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "reset: $(cat "$T/pr3.run")"; sleep 0.05; done
+i=0; until [ -e "$T/pr3/go-reset" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "reset: $(cat "$T/pr3.run")"; sleep 0.05; done
 "$PIC" remote reset > "$T/reset2.out" 2> "$T/reset2.err" || fail "reset: $(cat "$T/reset2.err")"
 gone $PR
 [ "$rc" = 4 ] && grep -qF '<- {"type":"unpaired"}' "$T/pr3.run" || fail "reset: the phone was not told: exit $rc: $(cat "$T/pr3.run")"
@@ -1442,11 +1510,11 @@ if [ -n "${DRIVE:-}" ]; then
     exec 4> "$T/tui.in"
     say() { printf '%s\n' "$@" >&4; }
     plain() { perl -pe 's/\e\][^\a]*\a//g; s/\e\[[0-9;?]*[HJK]/\n/g; s/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$TX"; }
-    tx() { # PATTERN: wait for the fixed string in the screen's text (30 s)
+    tx() { # PATTERN: wait for the fixed string in the screen's text (120 s)
         i=0
         until plain | grep -qF -- "$1"; do
             i=$((i + 1))
-            [ "$i" -lt 300 ] || fail "tui: never saw $1: $(plain | grep -v '^\s*$' | tail -15)"
+            [ "$i" -lt $((TRIES / 2)) ] || fail "tui: never saw $1: $(plain | grep -v '^\s*$' | tail -15)"
             kill -0 "$TP" 2> /dev/null || fail "tui: the driver ended: $(cat "$T"/tui*.out): $(plain | grep -v '^\s*$' | grep -v '▀' | tail -15)"
             sleep 0.1
         done
@@ -1558,7 +1626,7 @@ cmd k-v2-prompt-000002 {"type":"command","session":"$SESS2","key":"k-v2-prompt-0
 expect "command":"prompt","success":true
 EOF2
     done_ok $PR "v2 hold"
-    i=0; until [ -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "v2 hold: did not start"; sleep 0.05; done
+    i=0; until [ -e "$WS/started" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "v2 hold: did not start"; sleep 0.05; done
     say 'expect A request from elsewhere is running here' 'send steer from the mac\r'
     until_sql "SELECT count(*) FROM pic_inbox WHERE json_extract(command, '\$.message') = 'steer from the mac'" 1
     touch "$WS/release"
@@ -1573,7 +1641,7 @@ EOF2
     until "$PIC" remote status --json > "$T/v2status.json" && grep -qF '"state":"connected"' "$T/v2status.json" &&
         ! grep -qF "\"pid\":$RCP," "$T/v2status.json"; do
         i=$((i + 1))
-        [ "$i" -lt 300 ] || fail "v2 restart: $(cat "$T/v2status.json"): $(plain | grep -v "^\s*$" | tail -12)"
+        [ "$i" -lt $((TRIES / 2)) ] || fail "v2 restart: $(cat "$T/v2status.json"): $(plain | grep -v "^\s*$" | tail -12)"
         sleep 0.1
     done
     RCP2=$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/v2status.json'), '\$.pid')")

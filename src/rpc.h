@@ -25,6 +25,7 @@ typedef struct pic_rpc_call {
     const char *session;   /* the conversation's id, or "" before it has one */
     const char *model;     /* "provider/id" the process uses */
     const char *workspace; /* as given (not resolved) */
+    const char *db;        /* the journal's path, for a journal-free command that opens it itself */
     const char *line;      /* the command, a JSON object */
     char *data;            /* out: the response's data (malloc'd JSON), or NULL for none */
     int switched;          /* out: 1 to move to conversation next ("" a new, empty one) */

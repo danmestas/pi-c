@@ -36,7 +36,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--session-id` | ID | `-p`, `ask`, `tui` | the conversation with exactly this ID, or a new one created with it |
 | `--no-session` | | any command | keep nothing: a throwaway journal removed at exit |
 | `--continue`, `-c` | | `-p`, `ask`, `tui`, `chat`, `bash`, `--mode rpc` | continue the latest conversation |
-| `--session` | ID | `-p`, `ask`, `tui`, `chat`, `bash`, `submit`, `--mode rpc` | continue that conversation |
+| `--session` | ID | `-p`, `ask`, `tui`, `chat`, `bash`, `submit`, `--mode rpc`, `loop` | continue that conversation |
 | `--image` | PATH | `ask` | attach an image file (png, jpeg, gif, webp) after the text |
 | `--unset` | KEY | `settings` | remove a setting |
 | `--api-key` | | `auth login` | store an API key instead of signing in |
@@ -46,9 +46,10 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--force` | | `auth import` | seal a variable that is not the provider's own (nor a variant such as `ANTHROPIC_API_KEY_2`) |
 | `--yes` | | `auth reset` | forget the credential store without asking (needed with no terminal) |
 | `--no-browser` | | `auth login` | print the sign-in address and take the pasted redirect; open no browser |
-| `--all` | | `models`, `ps` | every model, not only those with a key; finished processes too |
+| `--all` | | `models`, `ps`, `loop` | every model, not only those with a key; finished processes too; ended loops too |
 | `--refresh` | | `models`, `auth status` | `models`: fetch the model catalog now; `auth status`: check the keys not checked in ten minutes, never asking for the passphrase |
-| `--check` | | `auth status` | first ask each provider's free check about every key, all at once |
+| `--check` | CMD, or none | `goal`, `auth status` | `goal`: the command that exits 0 once the goal is met, run after each round; `auth status`: first ask each provider's free check about every key, all at once |
+| `--rounds` | N | `goal` | the most rounds before the goal needs you (default 50) |
 | `--active` | | `auth status` | with `--check` or `--refresh`: only the key each provider uses |
 | `--default` | NAME | `models` | save the default model (setting `defaultModel`) |
 | `--last` | NAME | `models` | save NAME as your last choice, as picking a model in the terminal interface does |
@@ -76,11 +77,17 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--list` | | `bug`, `rewind` | the bug reports kept; a conversation's messages to rewind to |
 | `--by-trial` | | `usage` | requests, tokens and cost by trial label, and verdicts passed and failed once there are any |
 | `--by-tool` | | `usage` | each tool's calls and failures, and the tokens and cost of the requests that called it |
+| `--done` | | `monitor` | wake the conversation once, when the command exits, with its status and last output |
+| `--restart` | | `monitor` | run the command again when it was killed without exiting (it is safe to run twice) |
+| `--by-wake` | | `usage` | each loop's runs, the requests they made, and their tokens and cost |
 | `--dry-run` | | `prune` | report what would be dropped |
 | `--kill` | ID or `--all` | `ps` | stop a process pic started, by process group |
 | `--key` | KEY, LABEL | `send`; any other command | `send`: the message's idempotency key (default: a random one), the same key and command again being one message; before a command: the provider the model resolves to uses its key LABEL for this run, and a key it does not have is an error |
 | `--hold-key-failures` | | `ask`, `run` | a reply refused for its key leaves the request unfinished instead of failed (the terminal interface's swap prompt) |
 | `--expires` | SECONDS | `send` | not delivered after this (default 600 for steer and abort, 86400 for follow_up; at most 604800) |
+| `--expires` | DATE, Nd, never | `auth login --api-key`, `auth import` | record when the key expires ([expiry](../manual/named-keys.md#expiry)) |
+| `--command` | COMMAND | `auth login` | the key is what COMMAND prints, run when a request needs it ([keys from a command](../manual/named-keys.md#keys-from-a-command)) |
+| `--expiring` | DAYS | `auth status` | exit 1 when a key in use expires within DAYS |
 | `--wait` | | `send` | wait until the message is delivered, refused or expired, and print its response line |
 | `--from` | ENTRY | `attach` | show what came after this entry (0: the whole conversation; default: from the latest request) |
 | `--format` | json, text | `attach` | Pi's JSON events (the default), or short lines for a person |
@@ -123,8 +130,8 @@ interface in a terminal.
 
 ### Another process's conversation
 
-See [remote control](../manual/remote-control.md). Neither command takes a conversation's lease;
-both work beside the pic that runs it, the terminal included.
+See [remote control](../manual/remote-control.md). None of these takes a conversation's lease; each
+works beside the pic that runs it, the terminal included.
 
 - `pic send [--session ID] [--key KEY] [--expires SECONDS] [--wait] prompt|steer|follow_up|abort
   [TEXT]`: a message for the conversation (default: the latest) from outside the process running
@@ -133,6 +140,20 @@ both work beside the pic that runs it, the terminal included.
   once, as if it had come on that process's stdin. A message to a conversation with no running
   request waits until a request runs there, or expires; a prompt that waits runs after that
   request.
+- `pic loop [--session ID] [EVERY] PROMPT`: a loop ([loops](../manual/loops.md)): PROMPT now, then
+  every EVERY (`90s`, `5m`, `1h30m`, `1d`; at least a minute; 10 minutes when not given), in that
+  conversation or a new one, for 7 days. `pic loop [--session ID] [--all] [--json]` lists them;
+  `pic loop pause|resume|stop ID` acts on one (`L1`), and `pic loop approve|decline ID` answers one
+  the model asked for; `pic loop fire` fires what is due now and
+  starts its requests, as an open terminal and `pic remote` do on their own.
+- `pic monitor [--session ID] [--done] [--restart] COMMAND`: a monitor
+  ([monitors](../manual/loops.md#monitors)): COMMAND runs in the workspace, detached, and each new
+  line it prints wakes the conversation (`--done`: once, when it exits). `pic loop` lists monitors
+  with the loops, and `pic loop stop M2` stops one and its command.
+- `pic goal [--session ID] [--check CMD] [--rounds N] CONDITION`: a goal
+  ([goals](../manual/loops.md#goals)): rounds of requests until CONDITION is true, checked by CMD
+  after each (exit 0 ends it), or, without one, until the model says it is met. `pic loop` lists it;
+  `pic loop pause|resume|stop G3` acts on it.
 - `pic attach [--session ID | -c] [--from ENTRY | --from end] [--format json|text] [-i] [--no-follow]`: the
   conversation's events (Pi's JSON lines, with each entry's `seq`), rebuilt from the journal, then
   followed as they are committed, with the text of a reply as it streams (JSON only). `-i` sends
@@ -220,11 +241,11 @@ See [remote control](../manual/remote-control.md) for the relay.
   `URL/models`; `--key` reads a key (echo off, or a line of stdin) and seals it under NAME; a
   failed `refresh` keeps the list and exits 1.
 - `pic mcp add NAME URL | NAME --url URL | NAME -- COMMAND [ARGS...]`, with `--transport`/`-t`
-  http, `--header`/`-H` "Name: value" or Name=value, `--env`/`-e` NAME=value,
+  http or stdio, `--header`/`-H` "Name: value" or Name=value, `--env`/`-e` NAME=value, `--cwd DIR`,
   `--bearer-token-env-var NAME`, `--timeout SECONDS`, `--description TEXT`, `--exposure MODE`,
-  `--scope`/`-s` user or local; `pic mcp add JSON` (an `mcpServers` snippet), `pic mcp add-json NAME
-  JSON`: save an MCP server, sealing its headers and environment, and list its tools
-  ([MCP servers](../manual/mcp.md)). `pic mcp list` connects to each and exits 1 when one is not
+  `--scope`/`-s` user or local; `pic mcp add JSON` (an `mcpServers` snippet), `pic mcp add-json
+  NAME JSON`: save an MCP server, sealing its headers and environment, and list its tools ([MCP
+  servers](../manual/mcp.md)). `pic mcp list` connects to each and exits 1 when one is not
   connected; `pic mcp get NAME`, `pic mcp remove NAME`, `pic mcp call SERVER TOOL [JSON]`.
 - `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser] [--json]`: sign in with
   PROVIDER's subscription (OpenAI: Sign in with ChatGPT) in the browser, or store an API key with
@@ -239,6 +260,10 @@ See [remote control](../manual/remote-control.md) for the relay.
   PATTERN matches (`anthropic/claude-opus-*`) use LABEL; `pic auth use PROVIDER --for PATTERN
   --clear` removes it. `--json`: `pattern`, `provider`, `label`, `changed`
   ([rules](../manual/named-keys.md#a-key-for-a-family-of-models)).
+- `pic auth expires PROVIDER[:LABEL] DATE|Nd|never [--json]`: record when that key expires (a date is
+  the end of that day, UTC); `--json`: `provider`, `label`, `expires_at`, `expiry_source`.
+- `pic auth login PROVIDER [--as LABEL] --command COMMAND`: store COMMAND, sealed, as the key: what it
+  prints is the key, run when a request needs it ([keys from a command](../manual/named-keys.md#keys-from-a-command)).
 - `pic auth import VAR [PROVIDER] [--as LABEL] [--force]`: seal the variable's value once, as the
   provider's own key or as LABEL; the provider is the one whose variable VAR is, or starts with
   (`ANTHROPIC_API_KEY_2`), unless named. Any other variable (`PATH`, a token for something else)
@@ -248,7 +273,7 @@ See [remote control](../manual/remote-control.md) for the relay.
 - `pic auth reset [--yes]`: forget the store's passphrase and every key, sign-in and paired phone
   sealed under it, keeping settings, sessions and trust; asks first (with no terminal, only with
   `--yes`). See [a forgotten passphrase](../manual/credentials.md#a-forgotten-passphrase).
-  `pic auth status [--check | --refresh] [--active] [--json] [PROVIDER]`: every key of every
+  `pic auth status [--check | --refresh] [--active] [--expiring DAYS] [--json] [PROVIDER]`: every key of every
   provider
   (stored, the variable, the models file's), the active one marked `*`, and what pic last learnt of
   each (`$4.12 left`, `valid, checked 2 min ago`, `out of credit since 14:02 (HTTP 402)`,
@@ -298,6 +323,7 @@ See [remote control](../manual/remote-control.md) for the relay.
 - `pic usage --by-tool [--json]`: per tool, its calls, its failures, and the requests that called it with their
   tokens and cost.
 - `pic usage --lapse [--json]`: what lapse compaction saved, compacted lapses against held-out ones.
+- `pic usage --by-wake [--json]`: per loop, its runs, the requests they made, and their tokens and cost.
 - `pic prune [--dry-run]`: drop the bytes of images no request sends any more (compacted away) or
   older than `imageRetentionDays` (default 30, 0 never), and the saved file contents (for
   [rewind](../manual/rewind.md)) that no rewind or undo can reach. pic also prunes at open, hourly.

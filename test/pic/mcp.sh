@@ -149,6 +149,9 @@ pic submit job 'die' > /dev/null
 pic run --script "$T/s4" > /dev/null 2>&1 || fail "run die"
 [ "$(iserr mcp__dying__die)" = 1 ] || fail "die: $(pic dump | grep '^effect')"
 [ "$(ledger dying)" = 1 ] || fail "die ran $(ledger dying) times"
+pic mcp list > "$T/l" 2>&1 && fail "list exited 0 with a server down"
+grep -q "^dying .* not connected: " "$T/l" || fail "list did not say dying is down: $(cat "$T/l")"
+pic mcp remove dying > /dev/null || fail "remove dying"
 printf 'PASS: a server that dies mid-call gives an error, and the call is not repeated\n'
 
 # ---- hooks see MCP results ---------------------------------------------------------------------
@@ -170,7 +173,7 @@ if [ "$FAULTS" = yes ]; then
     before=$(ledger old)
     printf 'tool raw mcp__old__write_note {"note":"crash"}\ntext done\n' > "$T/s6"
     pic submit job 'crash' > /dev/null
-    if PIC_CRASH_AT=after-exec:1 pic run --script "$T/s6" > /dev/null 2>&1; then fail "did not crash"; fi
+    if env PIC_CRASH_AT=after-exec:1 "$PIC" --db "$DB" --workspace "$T/ws" run --script "$T/s6" > /dev/null 2>&1; then fail "did not crash"; fi
     [ "$("$SQLITE3" "$DB" "SELECT state || ' ' || replay_safe FROM pic_effect")" = "started 0" ] ||
         fail "the call was not left started"
     pic run --script "$T/s6" > /dev/null 2>&1 || fail "recovery run"
@@ -193,3 +196,123 @@ pic submit job 'after' > /dev/null
 pic run --script "$T/s1" > /dev/null 2>&1 || :
 declared | grep -q 'mcp__cur__' && fail "a removed server's tools were declared: $(declared)"
 printf 'PASS: pic mcp call runs a tool directly; remove forgets the server and its tools\n'
+
+# ---- stdio: Pi's shape with a sealed --env, Claude Code's with the command as positionals ------
+SECRET2=sk-stdio-SECRET-91bd2e
+mkdir "$T/sd" "$T/sl"
+pic mcp add files --env FAKE_MCP_TOKEN="$SECRET2" -- "$MCP" --stdio "$T/sd" 120 modern > "$T/o" 2> "$T/e" ||
+    fail "add stdio: $(cat "$T/e")"
+grep -q "Added files (stdio): 7 tools, MCP 2026-07-28" "$T/o" || fail "add stdio said: $(cat "$T/o")"
+grep -qx "$SECRET2" "$T/sd/env" || fail "the sealed environment did not reach the server"
+pic mcp add -t stdio -e X=1 old2 "$MCP" --stdio "$T/sl" 120 legacy > "$T/o" 2> "$T/e" || fail "add old2: $(cat "$T/e")"
+grep -q "MCP 2025-11-25" "$T/o" || fail "add old2 said: $(cat "$T/o")"
+grep -q '"method":"initialize"' "$T/sl/stdio.log" || fail "a 2025 stdio server was not sent initialize"
+pic mcp get files > "$T/g" 2>&1 || fail "get files"
+grep -q "FAKE_MCP_TOKEN (values sealed)" "$T/g" || fail "get files: $(cat "$T/g")"
+pic mcp list > "$T/l" 2>&1 || fail "list: $(cat "$T/l")"
+grep -c "$SECRET2" "$T/g" "$T/l" "$T/o" | grep -qv ':0$' && fail "the stdio secret was printed"
+cat "$HOME/.pic/pic.sqlite"* | grep -c "$SECRET2" > /dev/null && fail "the stdio secret is in pic.sqlite in plain text"
+for p in $(cat "$T/sd/pids" "$T/sl/pids"); do kill -0 "$p" 2> /dev/null && fail "a listed stdio server ($p) is still running"; done
+printf 'PASS: stdio servers are added in both shapes, their environment sealed, and stopped after listing\n'
+
+# A reply's calls to one stdio server share one process, started in the workspace and stopped at the end.
+fresh
+started=$(wc -l < "$T/sd/pids" | tr -d ' ')
+printf 'tool raw mcp__files__echo {"text":"one"}\traw mcp__files__write_note {"note":"two"}\ntext done\n' > "$T/s7"
+pic submit job 'stdio' > /dev/null
+pic run --script "$T/s7" > /dev/null 2> "$T/e" || fail "run stdio: $(cat "$T/e")"
+pic dump > "$T/d"
+grep -q '^effect 1 .* mcp__files__echo done safe=1 ' "$T/d" || fail "stdio echo: $(grep '^effect' "$T/d")"
+grep -q '^effect 2 .* mcp__files__write_note done safe=0 ' "$T/d" || fail "stdio note: $(grep '^effect' "$T/d")"
+grep -q 'echo: {\\"text\\":\\"one\\"}\|echo: {"text":"one"}' "$T/d" || fail "stdio echo result"
+[ "$(wc -l < "$T/sd/pids" | tr -d ' ')" = $((started + 1)) ] || fail "the calls did not share one server process"
+[ "$(tail -1 "$T/sd/cwd")" = "$T/ws" ] || fail "the server did not start in the workspace: $(tail -1 "$T/sd/cwd")"
+kill -0 "$(tail -1 "$T/sd/pids")" 2> /dev/null && fail "the stdio server outlived the request"
+grep -c "$SECRET2" "$T/d" "$DB" "$DB-wal" 2>/dev/null | grep -qv ':0$' && fail "the stdio secret reached the journal"
+printf 'PASS: stdio tools run through a request in one server process, stopped afterwards\n'
+
+# A stdio server that exits mid-call, and one that does not answer in time.
+mkdir "$T/sx"
+pic mcp add sdie --timeout 2 -- "$MCP" --stdio "$T/sx" 120 modern > /dev/null 2>&1 || fail "add sdie"
+fresh
+printf 'tool raw mcp__sdie__die {"x":2}\ntext done\n' > "$T/s8"
+pic submit job 'stdio die' > /dev/null
+pic run --script "$T/s8" > /dev/null 2>&1 || fail "run stdio die"
+[ "$(iserr mcp__sdie__die)" = 1 ] || fail "stdio die: $(pic dump | grep '^effect')"
+[ "$(ledger sx)" = 1 ] || fail "stdio die ran $(ledger sx) times"
+fresh
+printf 'tool raw mcp__sdie__slow {}\ntext done\n' > "$T/s9"
+pic submit job 'stdio slow' > /dev/null
+start=$(date +%s)
+pic run --script "$T/s9" > /dev/null 2>&1 || fail "run stdio slow"
+[ $(($(date +%s) - start)) -lt 20 ] || fail "the stdio timeout did not hold"
+pic dump | grep -q 'timed out' || fail "stdio slow: $(pic dump | grep '^effect')"
+kill -0 "$(tail -1 "$T/sx/pids")" 2> /dev/null && fail "the timed-out stdio server is still running"
+printf 'PASS: a stdio server that exits or stalls mid-call gives an error and is stopped\n'
+
+if [ "$FAULTS" = yes ]; then
+    fresh
+    before=$(ledger sd)
+    printf 'tool raw mcp__files__write_note {"note":"crash"}\ntext done\n' > "$T/s10"
+    pic submit job 'stdio crash' > /dev/null
+    if env PIC_CRASH_AT=after-exec:1 "$PIC" --db "$DB" --workspace "$T/ws" run --script "$T/s10" > /dev/null 2>&1; then fail "stdio: did not crash"; fi
+    pic run --script "$T/s10" > /dev/null 2>&1 || fail "stdio recovery run"
+    pic dump | grep -q '^effect 1 .* mcp__files__write_note unknown safe=0 ' || fail "stdio: not unknown"
+    [ "$(ledger sd)" = $((before + 1)) ] || fail "the stdio write ran again after the crash"
+    i=0
+    while kill -0 "$(tail -1 "$T/sd/pids")" 2> /dev/null; do
+        i=$((i + 1)); [ "$i" -lt 100 ] || fail "the crashed pic's stdio server is still running"; sleep 0.05
+    done
+    printf 'PASS: a crashed stdio write is outcome unknown, and its server ends with pic\n'
+fi
+
+# ---- a trusted project's own servers: read, never written; untrusted, ignored ------------------
+mkdir -p "$T/ws/.pic" "$T/sp"
+printf '{"mcpServers":{"proj":{"command":"%s","args":["--stdio","%s",120,"modern"],"env":{"FAKE_MCP_TOKEN":"${PROJ_TOKEN}"}},"old":{"enabled":false}}}\n' \
+    "$MCP" "$T/sp" > "$T/ws/.mcp.json"
+printf '{"mcpServers":{"proj":{"command":"%s","args":["--stdio","%s","120","modern"],"env":{"FAKE_MCP_TOKEN":"${PROJ_TOKEN}"},"description":"from pic'"'"'s file"}}}\n' \
+    "$MCP" "$T/sp" > "$T/ws/.pic/mcp.json"
+cp "$T/ws/.mcp.json" "$T/before.mcp.json"
+cp "$T/ws/.pic/mcp.json" "$T/before.pic.json"
+pic mcp list > "$T/l" 2>&1 || :
+grep -q '^proj ' "$T/l" && fail "an untrusted project's server was listed"
+grep -q '^old .*disabled' "$T/l" && fail "an untrusted project's override was applied"
+pic trust yes > /dev/null || fail "trust"
+PROJ_TOKEN=proj-token-1 pic mcp list > "$T/l" 2>&1 || :
+grep -q '^proj  *stdio  *2026-07-28  *project  *7 tools  connected' "$T/l" || fail "the project's server: $(cat "$T/l")"
+grep -q '^old .*disabled' "$T/l" || fail "the project's override did not turn old off: $(cat "$T/l")"
+grep -qx proj-token-1 "$T/sp/env" || fail "the project's \${PROJ_TOKEN} did not reach its server"
+pic mcp get proj | grep -q "from: .*/\.pic/mcp\.json" || fail "the later file did not win: $(pic mcp get proj)"
+pic mcp remove proj 2> "$T/e" && fail "a project's server was removed"
+grep -q "pic does not change that file" "$T/e" || fail "remove proj said: $(cat "$T/e")"
+fresh
+printf 'tool raw mcp__proj__echo {"text":"p"}\ntext done\n' > "$T/s11"
+pic submit job 'project' > /dev/null
+PROJ_TOKEN=proj-token-2 pic run --script "$T/s11" > /dev/null 2> "$T/e" || fail "run project: $(cat "$T/e")"
+declared | grep -q 'mcp__proj__echo' || fail "the project's tools were not declared: $(declared)"
+declared | grep -q 'mcp__old__' && fail "a server the project turned off was declared: $(declared)"
+pic dump | grep -q '^effect 1 .* mcp__proj__echo done safe=1 ' || fail "project call: $(pic dump | grep '^effect')"
+cmp -s "$T/ws/.mcp.json" "$T/before.mcp.json" && cmp -s "$T/ws/.pic/mcp.json" "$T/before.pic.json" ||
+    fail "a project file was written"
+pic trust no > /dev/null
+rm -rf "$T/ws/.mcp.json" "$T/ws/.pic/mcp.json"
+printf 'PASS: a trusted project'"'"'s .mcp.json and .pic/mcp.json are read, never written\n'
+
+# ---- the RPC commands behind /mcp ---------------------------------------------------------------
+rpc() { printf '%s\n' "$1" | "$PIC" --db "$DB" --workspace "$T/ws" --mode rpc 2>/dev/null | grep '"type":"response"'; }
+rpc '{"id":"g","type":"get_mcp_servers"}' > "$T/r"
+grep -q '"success":true' "$T/r" || fail "get_mcp_servers: $(cat "$T/r")"
+grep -q '"name":"files","source":"user","transport":"stdio"' "$T/r" || fail "get_mcp_servers files: $(cat "$T/r")"
+grep -q '"env":\["FAKE_MCP_TOKEN"\]' "$T/r" || fail "get_mcp_servers env names: $(cat "$T/r")"
+grep -q '"name":"mcp__files__echo","tool":"echo","readOnly":true' "$T/r" || fail "get_mcp_servers tools: $(cat "$T/r")"
+grep -c "$SECRET2" "$T/r" | grep -qv '^0$' && fail "get_mcp_servers showed a secret"
+mkdir "$T/sr"
+rpc "{\"id\":\"a\",\"type\":\"add_mcp_server\",\"args\":[\"viarpc\",\"--\",\"$MCP\",\"--stdio\",\"$T/sr\",\"120\",\"legacy\"]}" > "$T/r"
+grep -q '"servers":\[{"name":"viarpc","count":7,"era":"2025-11-25","error":null}\]' "$T/r" || fail "add_mcp_server: $(cat "$T/r")"
+rpc '{"id":"e","type":"set_mcp_server_enabled","name":"viarpc","enabled":false}' | grep -q '"enabled":false' ||
+    fail "set_mcp_server_enabled"
+pic mcp get viarpc | grep -q '  disabled' || fail "viarpc not disabled"
+rpc '{"id":"f","type":"refresh_mcp_servers","name":"files"}' > "$T/r"
+grep -q '"name":"files","count":7,"era":"2026-07-28","error":null' "$T/r" || fail "refresh_mcp_servers: $(cat "$T/r")"
+rpc '{"id":"r","type":"remove_mcp_server","name":"viarpc"}' | grep -q '"removed":true' || fail "remove_mcp_server"
+printf 'PASS: get, add, set_enabled, refresh and remove over RPC\n'

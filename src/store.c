@@ -246,6 +246,44 @@ static const char trash_sql[] =
     "  deleted_ms INTEGER NOT NULL,"
     "  purged_ms INTEGER);";
 
+/* Loops, monitors and goals (wake.c, docs/design/wakes.md). */
+static const char wake_sql[] =
+    /* A wake: "send conversation session_id this prompt when that happens". kind: a loop fires
+     * every every_ms, from due_ms; a monitor on new lines of its command's spool past
+     * read_offset; a goal when a request ends with it unmet, checked by command when there is one.
+     * Each fire raises fires and inserts the inbox row wake:ID:N (sender wake:ID) in the same
+     * transaction. state: active fires; paused and needs (a person has to look) do not; ended is
+     * for good. why: the words for any state but active. creator: user, cli, remote:DEVICE or
+     * model. expires_ms: it ends then, 7 days after it was made. options: a JSON object of flags. */
+    "CREATE TABLE IF NOT EXISTS pic_wake("
+    "  id INTEGER PRIMARY KEY,"
+    "  session_id TEXT NOT NULL,"
+    "  kind TEXT NOT NULL CHECK(kind IN ('loop','monitor','goal')),"
+    "  prompt TEXT NOT NULL,"
+    "  every_ms INTEGER,"
+    "  command TEXT,"
+    "  options TEXT,"
+    "  state TEXT NOT NULL CHECK(state IN ('active','paused','needs','ended')),"
+    "  why TEXT,"
+    "  creator TEXT NOT NULL,"
+    "  fires INTEGER NOT NULL DEFAULT 0,"
+    "  due_ms INTEGER,"
+    "  fired_ms INTEGER,"
+    "  created_ms INTEGER NOT NULL,"
+    "  expires_ms INTEGER NOT NULL,"
+    "  updated_ms INTEGER NOT NULL,"
+    "  spool TEXT,"
+    "  read_offset INTEGER NOT NULL DEFAULT 0,"
+    "  pid INTEGER,"
+    "  pid_started_ms INTEGER,"
+    "  exit_code INTEGER,"
+    "  rounds INTEGER NOT NULL DEFAULT 0,"
+    "  max_rounds INTEGER,"
+    "  stalls INTEGER NOT NULL DEFAULT 0,"
+    "  max_stalls INTEGER);"
+    "CREATE INDEX IF NOT EXISTS pic_wake_live ON pic_wake(state, due_ms);"
+    "CREATE INDEX IF NOT EXISTS pic_inbox_sender ON pic_inbox(sender, state);";
+
 /* The inbox (inbox.c). */
 static const char inbox_sql[] =
     /* A message for a conversation from another process (inbox.c,
@@ -1374,6 +1412,9 @@ static int migrate_from_18(pic_store *s) { return pic_exec(s, "UPDATE pic_meta S
 /* Version 19 kept no deleted conversations; the schema above has just created their table, empty. */
 static int migrate_from_19(pic_store *s) { return pic_exec(s, "UPDATE pic_meta SET value='20' WHERE key='schema_version'"); }
 
+/* Version 20 kept no loops, monitors or goals; the schema above has just created their table, empty. */
+static int migrate_from_20(pic_store *s) { return pic_exec(s, "UPDATE pic_meta SET value='21' WHERE key='schema_version'"); }
+
 /* Steps an older journal up to the current version, one version at a time. */
 static int st_migrate(pic_store *s) {
     for (;;) {
@@ -1421,6 +1462,8 @@ static int st_migrate(pic_store *s) {
             rc = migrate_from_18(s);
         } else if (strcmp(version, "19") == 0) {
             rc = migrate_from_19(s);
+        } else if (strcmp(version, "20") == 0) {
+            rc = migrate_from_20(s);
         } else {
             return 0; /* new, current, or a version schema_version_ok refuses */
         }
@@ -1595,7 +1638,7 @@ int pic_open(pic_store *s, const char *db_path) {
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, trash_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 ||
+    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, trash_sql) != 0 || pic_exec(s, wake_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 ||
         pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('schema_version','" PIC_SCHEMA_VERSION "')") != 0 ||
         /* the journal's identity, for a peer's sender and keys (docs/design/grapevine.md): random,
          * so a copied file is told apart only by where it is, and never changed */
@@ -1961,6 +2004,17 @@ static const struct {
     {"inbox message's queued message missing or in another conversation",
      "SELECT count(*) FROM pic_inbox i WHERE i.queued_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pic_queued q"
      " WHERE q.id = i.queued_id AND q.session_id = i.session_id)"},
+    /* Loops, monitors and goals (wake.c). A fire is its count and its inbox row together. */
+    {"wake of a missing conversation",
+     "SELECT count(*) FROM pic_wake w WHERE NOT EXISTS (SELECT 1 FROM pic_session s WHERE s.id = w.session_id)"},
+    {"wake whose fires disagree with its inbox messages",
+     "SELECT count(*) FROM pic_wake w WHERE w.fires != (SELECT count(*) FROM pic_inbox i WHERE i.sender = 'wake:' || w.id)"
+     " OR EXISTS (SELECT 1 FROM pic_inbox i WHERE i.sender = 'wake:' || w.id AND (CAST(substr(i.msg_key, length('wake:' || w.id) + 2)"
+     " AS INTEGER) NOT BETWEEN 1 AND w.fires OR i.msg_key NOT LIKE 'wake:' || w.id || ':%'))"},
+    {"active loop with no time to fire, active monitor with no command or spool, or a wake not active without a reason",
+     "SELECT count(*) FROM pic_wake WHERE (state = 'active' AND kind = 'loop' AND (due_ms IS NULL OR every_ms IS NULL))"
+     " OR (state = 'active' AND kind = 'monitor' AND (command IS NULL OR spool IS NULL))"
+     " OR (state != 'active' AND why IS NULL)"},
     {"deleted conversation that does not exist, or purged before it was deleted",
      "SELECT count(*) FROM pic_trash t WHERE NOT EXISTS (SELECT 1 FROM pic_session s WHERE s.id = t.session_id)"
      " OR t.purged_ms < t.deleted_ms"},

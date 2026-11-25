@@ -14,6 +14,8 @@ pic mcp add --transport http docs https://example.com/mcp -H "Authorization: Bea
 pic mcp add docs https://example.com/mcp                                    # a URL means HTTP
 pic mcp add '{"mcpServers":{"docs":{"url":"https://example.com/mcp"}}}'     # a pasted snippet
 pic mcp add-json docs '{"type":"http","url":"https://example.com/mcp"}'     # Claude Code's
+pic mcp add files -- npx -y @modelcontextprotocol/server-filesystem .       # a program (stdio)
+pic mcp add -e API_KEY=... tools uvx tools-mcp                              # Claude Code's stdio
 ```
 
 `add` connects once and prints how many tools the server has, so a wrong URL or a missing token
@@ -26,18 +28,27 @@ are sealed in the [credential store](credentials.md), bound to the server and it
 never printed: `pic mcp list` and `pic mcp get` name them and say they are sealed. A value may name
 a variable as `${NAME}`, read when the server is called; `--bearer-token-env-var NAME` is
 `Authorization: Bearer ${NAME}`. `--timeout SECONDS` (default 60) is how long a call may go without
-an answer, and `--description` keeps a line about the server.
+an answer, and `--description` keeps a line about the server. A program's arguments are kept as
+given, not sealed: give its secrets with `--env`.
 
 pic keeps servers for you, not per project: `-s user` and `-s local` are accepted, and `-s project`
 and Pi's `-l` are refused, since pic does not write a project's files.
 
 ## What pic speaks
 
-Streamable HTTP, answered with JSON or with an event stream. An address is `https://`, or `http://`
-to this machine only. pic speaks the current MCP revision (2026-07-28) first and the 2025
-handshake when the server does not, and remembers which one the server spoke. The old HTTP+SSE
-transport is refused (`--transport sse`); most servers that document it also offer streamable HTTP,
-often at `/mcp` instead of `/sse`. Servers run as a local program (stdio) are not connected yet.
+Streamable HTTP, answered with JSON or with an event stream: an address is `https://`, or `http://`
+to this machine only. And stdio: a program pic starts, given after `--` (or, in Claude Code's shape,
+after the name) with its arguments, `--env NAME=value` and `--cwd DIR` (a relative one is the
+workspace's; with none it starts in the workspace). A leading `~/` names your home directory. pic
+speaks the current MCP revision (2026-07-28) first and the 2025 handshake when the server does
+not, and remembers which one the server spoke. The old HTTP+SSE transport is refused (`--transport
+sse`); most servers that document it also offer streamable HTTP, often at `/mcp` instead of `/sse`.
+
+A stdio server is started when a request first calls one of its tools and stopped when the request
+ends: its stdin is closed, then its process group is sent SIGTERM and SIGKILL, so a server started
+through `npx` or `uvx` goes too. While it runs, `pic ps` lists it. The calls of one reply to a stdio
+server run one after another, since they share its pipe. A build of pic that cannot start programs
+refuses stdio servers.
 
 pic does not sign in to servers (OAuth) itself yet. A server that answers 401 needs a token given
 as a header; the message says so.
@@ -62,6 +73,30 @@ reaches the model with its middle cut out, and the whole text is kept: the notic
 
 Under the `offline` setting MCP servers are still called: a server is something you added, not a
 request pic makes on its own.
+
+## A project's servers
+
+In a [trusted](prompts-and-skills.md#trust) workspace pic also reads the project's own servers from
+`.mcp.json` (Claude Code's file) and `.pic/mcp.json`, in the `mcpServers` shape; a server in
+`.pic/mcp.json` wins over one of the same name in `.mcp.json`, and either replaces a server of yours
+with that name. An entry with no `command`, `url` or `type` changes only your server of its name:
+`"enabled": false` turns it off in this project, and `exposure` sets how its tools are offered. pic
+never writes these files, and its own commands cannot remove or turn off a project's server: change
+the file. Their headers and environment are the file's, so keep secrets out of them with `${NAME}`
+references, read when the server is called. In a workspace that is not trusted they are ignored.
+
+A project's server is listed, and its tools saved for that workspace, by `pic mcp list` or `r` in
+`/mcp`; until then, and again after its entry changes, its tools are not offered.
+
+## The /mcp screen
+
+`/mcp` in the terminal interface shows the servers in the settings panel's frame: those that need
+attention first, then the connected ones with their tool count and MCP revision, then those turned
+off. Opening it connects to each server again in the background, and the rows change as they
+answer. Enter lists the selected server's tools, `r` reconnects every server, `e` turns one off or
+on (its tools leave or join requests from the next one), `d` removes one after `y`, and `a` (or the
+last row) puts `/mcp add ` in the editor: `/mcp add` takes the same arguments as `pic mcp add` and
+waits while it connects.
 
 ## Commands
 
