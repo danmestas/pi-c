@@ -72,6 +72,9 @@ if [ "$FAULTS" = 0 ]; then
     exit 0
 fi
 export PIC_TEST_PASSPHRASE=remote-test-pass
+# The conversations here are a person's (PIC_ORIGIN), and their workspaces under $T are listed: the
+# temporary directories pic remote leaves out are, for this run, $T/tmp alone (a dev build's seam).
+export PIC_ORIGIN=person PIC_TEST_RC_TEMP="$T/tmp"
 # Notifications go to the test push service on loopback, as often as a test asks.
 export PIC_TEST_RC_PUSH_HTTP=1 PIC_TEST_RC_PUSH_GAP_MS=0
 
@@ -354,6 +357,132 @@ EOS
 done_ok $PR replay
 printf 'PASS: a replayed record and one that arrives after a later one are dropped\n'
 
+# Records a confirmed session cannot open, three in a row, reset it, so the phone makes a new one
+# instead of waiting; a stream that keeps its keepalive while records stop is opened again once a
+# phone on screen has been quiet that long (PIC_TEST_RC_QUIET_MS); and each line of the log says
+# when, and why it reconnected, dropped or reset. (The phone takes a reset 5 s after its handshake.)
+if [ "$FAULTS" = 1 ]; then
+    kill "$RP"
+    gone "$RP"
+    nr=$((nr + 1))
+    RO="$T/remote$nr.out"
+    PIC_TEST_RC_QUIET_MS=1500 PIC_TEST_RC_STALL_MS=1500 PIC_TEST_RC_STALL_FILE="$T/stall" PIC_TEST_RC_PAGE=2 \
+        "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+    RP=$!
+    bg $RP
+    await "$RO" 'pic remote: connected'
+    script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+sleep 5500
+garble 3
+expectreset
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+    done_ok $PR garble
+    [ "$(grep -c '^session$' "$T/ph1.run")" -ge 2 ] || fail "garble: no new session: $(cat "$T/ph1.run")"
+    cat "$RO" "$T/remote$nr.err" > "$T/garble.log"
+    grep -qF 'did not open (2 in a row)' "$T/garble.log" || fail "garble: no drop line: $(cat "$T/garble.log")"
+    grep -qF '3 records in a row did not open' "$T/garble.log" || fail "garble: no reset line: $(cat "$T/garble.log")"
+    printf 'PASS: records a session cannot open, three in a row, reset it, and the phone starts a new one\n'
+
+    script "$T/ph1" <<EOS
+send {"type":"presence","payload":{"visible":true}}
+send {"type":"ping"}
+expect {"type":"pong"}
+mark go-deaf
+waitfor at-deaf
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+    i=0; until [ -e "$T/ph1/go-deaf" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "deaf: $(cat "$T/ph1.run")"; sleep 0.05; done
+    ctl deaf
+    touch "$T/ph1/at-deaf"
+    done_ok $PR deaf
+    cat "$RO" "$T/remote$nr.err" > "$T/deaf.log"
+    grep -qF 'reconnecting' "$T/deaf.log" || fail "deaf: no reconnect line: $(cat "$T/deaf.log")"
+    grep -qF 'the stream ended (asked to reconnect)' "$T/deaf.log" || fail "deaf: no reason: $(cat "$T/deaf.log")"
+    stamp='^[0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z pic remote: '
+    [ "$(grep -vc "$stamp" "$T/deaf.log")" = 0 ] || fail "log: a line without its time: $(grep -v "$stamp" "$T/deaf.log")"
+    printf 'PASS: a stream that brings keepalives but no records is opened again; each log line has its time\n'
+
+    # Another pic holding the journal's write lock (a loop round, a running request) does not stop
+    # pic remote: a command that must write is answered busy at once, and everything else goes on.
+    rm -f "$T/hold.in"
+    mkfifo "$T/hold.in"
+    "$SQLITE3" "$DB" < "$T/hold.in" > "$T/hold.out" 2>&1 &
+    HOLD=$!
+    bg $HOLD
+    exec 4> "$T/hold.in"
+    printf 'BEGIN IMMEDIATE; UPDATE pic_session SET updated_ms = updated_ms;\nSELECT 1;\n' >&4
+    await "$T/hold.out" 1
+    t0=$(date +%s)
+    script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+send {"type":"command","session":"$SESS","key":"k-held-0000000001","payload":{"type":"follow_up","message":"held"}}
+expect "code":"busy"
+send {"type":"sync","session":"$SESS","seq":-1}
+expect {"type":"sync","session":"$SESS"
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+    done_ok $PR held
+    t1=$(date +%s)
+    printf 'COMMIT;\n' >&4
+    exec 4>&-
+    gone $HOLD
+    grep -qF 'busy on the computer' "$T/ph1.run" || fail "held: $(cat "$T/ph1.run")"
+    [ $((t1 - t0)) -lt 15 ] || fail "held: the phone waited $((t1 - t0)) s"
+    # held for the whole script, a loop that waited on the lock would be stuck seconds on end; a
+    # second's hiccup on a loaded machine (the stall seam is 1.5 s here) is not that
+    if grep -Eq '(moving again after|stuck for) ([5-9]|[1-9][0-9]+) s' "$RO"; then fail "held: the loop stalled: $(grep -F stall "$RO")"; fi
+    printf 'PASS: a journal another pic is writing: a command is answered busy and pic remote goes on\n'
+
+    # A long history goes a page at a time (PIC_TEST_RC_PAGE=2 entries), each page with its mark,
+    # and arrives whole: every entry once, in order.
+    script "$T/ph1" <<EOS
+send {"type":"sync","session":"$SESS","seq":0}
+expect "type":"agent_end"
+sleep 2000
+EOS
+    done_ok $PR pages
+    last=$(q "SELECT max(e.seq) FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id WHERE u.session_id = '$SID'")
+    marks=$(grep -c '^<- {"type":"sync","session":"'"$SESS"'"' "$T/ph1.run")
+    [ "$marks" -ge 2 ] || fail "pages: $marks marks: $(cat "$T/ph1.run")"
+    grep -qF '"type":"sync","session":"'"$SESS"'","seq":'"$last"',' "$T/ph1.run" || fail "pages: no mark at $last: $(grep '"type":"sync"' "$T/ph1.run")"
+    seqs=$(grep -o '"payload":{"type":"message_end","seq":[0-9]*' "$T/ph1.run" | grep -o '[0-9]*$')
+    [ "$(printf '%s\n' "$seqs" | sort -n | uniq -d)" = "" ] || fail "pages: an entry twice"
+    [ "$(printf '%s\n' "$seqs" | sort -n)" = "$seqs" ] || fail "pages: out of order"
+    [ "$(printf '%s\n' "$seqs" | wc -l | tr -d ' ')" = "$(q "SELECT count(*) FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id WHERE u.session_id = '$SID' AND e.kind IN ('user', 'assistant', 'answer')")" ] ||
+        fail "pages: messages: $seqs"
+    printf 'PASS: a long history goes in pages, each with its mark, every message once and in order\n'
+
+    # A loop that does not come back is logged by the watchdog, and pic remote status says stalled;
+    # once it moves again, both say so.
+    touch "$T/stall"
+    await "$RO" 'stalled: the loop has been stuck'
+    i=0
+    until PIC_TEST_RC_STALL_MS=1500 "$PIC" remote status > "$T/stalled.out" 2>&1 && grep -qF 'stalled for' "$T/stalled.out"; do
+        i=$((i + 1))
+        [ "$i" -lt "$TRIES" ] || fail "stall: status: $(cat "$T/stalled.out")"
+        sleep 0.05
+    done
+    rm -f "$T/stall"
+    await "$RO" 'the loop is moving again'
+    i=0
+    until PIC_TEST_RC_STALL_MS=1500 "$PIC" remote status > "$T/stalled.out" 2>&1 && grep -qF ': connected' "$T/stalled.out"; do
+        i=$((i + 1))
+        [ "$i" -lt "$TRIES" ] || fail "stall: status after: $(cat "$T/stalled.out")"
+        sleep 0.05
+    done
+    printf 'PASS: a stuck loop is logged with what it was doing, and status says stalled until it moves\n'
+    kill "$RP"
+    gone "$RP"
+    remote
+fi
+
 # A key from another phone's static key on this phone's channel: no answer.
 mkdir -p "$T/thief"
 { sed -n 1p "$T/ph4/pairing"; sed -n 2,4p "$T/ph4/pairing"; sed -n 5p "$T/ph1/pairing"; sed -n 6p "$T/ph4/pairing"; } > "$T/thief/pairing"
@@ -614,29 +743,67 @@ gone "$RP"
 remote
 printf 'PASS: pic remote lets go of a journal a newer pic waits to migrate, and serves it again after\n'
 
-# A workspace an older pic last used: the phone is told so in one sentence with a fix, and the
-# repair it asks for runs pic doctor on the computer, which updates it; the workspace is served
-# again. A repair of a workspace that needs none, or of no workspace, is refused.
+# A workspace an older pic last used and no pic has open: pic remote updates its journal itself when
+# it starts, and serves it, with nothing for the phone to press.
 kill "$RP"
 gone "$RP"
 q "DROP TABLE pic_verdict; UPDATE pic_meta SET value='18' WHERE key='schema_version'"
 remote
 WSR=$(cd "$WS" && pwd -P)
+await "$RO" "pic remote: updated $DB"
+[ "$(q "SELECT value FROM pic_meta WHERE key='schema_version'")" = "$cur" ] || fail "update at start: version not $cur"
 script "$T/ph1" <<EOS
 send {"type":"sessions"}
-expect {"workspace":"$WSR","reason":"it was last used with an older pic","name":"$(basename "$WS")","fix":true}
+expect "session":"$SESS"
+EOS
+done_ok $PR "update at start"
+grep -F '"unavailable":' "$T/ph1.run" | tail -1 | grep -qF '"unavailable":[]' || fail "update at start: still unavailable"
+printf 'PASS: pic remote updates a journal an older pic last used when it starts, with no one asking\n'
+
+# One an older pic has open (it holds the journal lock, and says nothing of itself): listed with a
+# plain reason and no fix; that pic is never stopped, and the journal is not touched under it. When
+# it lets go, pic remote updates the journal and serves it again; a phone's repair, which an older
+# page may still send, then answers that it is done.
+kill "$RP"
+gone "$RP"
+q "DROP TABLE pic_verdict; UPDATE pic_meta SET value='18' WHERE key='schema_version'"
+rm -f "$T/held" "$T/release"
+perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_SH) or die; open(my $g, ">", $ARGV[1]); close $g; sleep 1 while !-e $ARGV[2]' \
+    "$DB.pic-lock" "$T/held" "$T/release" &
+older=$!
+bg $older
+i=0
+while [ ! -e "$T/held" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "held: the older pic did not start"; sleep 0.05; done
+remote
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect {"workspace":"$WSR","reason":"open in an older pic; it updates when that pic closes","name":"$(basename "$WS")"}
 send {"type":"repair","key":"k-repair-00000001","payload":{"workspace":"$T/nowhere"}}
 expect {"type":"error","key":"k-repair-00000001","payload":{"code":"no_session"
 send {"type":"repair","key":"k-repair-00000002","payload":{"workspace":"$WSR"}}
-expect {"type":"repair","key":"k-repair-00000002","payload":{"workspace":"$WSR","ok":true,"message":"
+expect {"type":"repair","key":"k-repair-00000002","payload":{"workspace":"$WSR","ok":false,"message":"open in an older pic; it updates when that pic closes"}}
+EOS
+done_ok $PR "held by an older pic"
+grep -qF '"fix"' "$T/ph1.run" && fail "held: a fix was offered: $(grep -F '"fix"' "$T/ph1.run")"
+sleep 2
+kill -0 "$older" 2>/dev/null || fail "held: the older pic was stopped"
+[ "$(q "SELECT value FROM pic_meta WHERE key='schema_version'")" = 18 ] || fail "held: the journal was changed under the older pic"
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+seen "reason":"open in an older pic; it updates when that pic closes"
+mark listed-held
 expect "session":"$SESS"
 send {"type":"repair","key":"k-repair-00000003","payload":{"workspace":"$WSR"}}
-expect {"type":"error","key":"k-repair-00000003","payload":{"code":"failed","message":"nothing to fix"}}
+expect {"type":"repair","key":"k-repair-00000003","payload":{"workspace":"$WSR","ok":true,"message":"
 EOS
-done_ok $PR "repair"
-[ "$(q "SELECT value FROM pic_meta WHERE key='schema_version'")" = "$cur" ] || fail "repair: version not $cur"
-grep -qF "pic remote: the fix of $DB worked" "$RO" || fail "repair: $(cat "$RO")"
-printf 'PASS: a phone fixes a workspace an older pic last used: pic doctor updates it and it is served again\n'
+i=0
+while [ ! -e "$T/ph1/listed-held" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "held: the phone did not list it"; sleep 0.05; done
+touch "$T/release"
+gone "$older"
+done_ok $PR "the older pic closed"
+await "$RO" "pic remote: updated $DB"
+[ "$(q "SELECT value FROM pic_meta WHERE key='schema_version'")" = "$cur" ] || fail "held: version not $cur after the older pic closed"
+printf 'PASS: an older pic holding a journal is left alone; the phone reads why in plain words, with no fix; pic remote updates it once that pic closes\n'
 
 # A new conversation from the phone: every workspace is listed, even one with no conversation, and
 # a prompt to +W starts one there; its key again names the same conversation and starts nothing.
@@ -667,12 +834,13 @@ NEW=$(q "SELECT session_id FROM pic_submission WHERE request_key LIKE 'rc:%:k-ne
 named=$(grep -F '"key":"k-newconv-00000001"' "$T/ph1.run" | grep -o "\"session\":\"$W2/[a-z0-9]*\"" | sort -u)
 [ "$named" = "\"session\":\"$W2/$NEW\"" ] || fail "new conversation: the responses name $named, not $NEW"
 [ "$(q "SELECT count(*) FROM pic_submission WHERE request_key LIKE 'rc:%'")" = 1 ] || fail "new conversation: two requests"
+[ "$(q "SELECT origin FROM pic_session_origin WHERE session_id = '$NEW'")" = phone ] || fail "new conversation: origin $(q "SELECT origin FROM pic_session_origin WHERE session_id = '$NEW'")"
 printf 'PASS: a phone starts a new conversation in any workspace pic knows; its key again starts nothing; one workspace is listed on its own\n'
 
 # The phone's workspace list: a workspace whose directory is gone is not listed and its row is
 # forgotten; a row naming the user database is mended to the workspace's own journal, or not
-# listed; a file that is no journal is not listed; a journal at an older schema gets one plain
-# line; two workspaces of one name are told apart by their parent's.
+# listed; a file that is no journal is not listed; a journal at an older schema is updated and
+# listed; two workspaces of one name are told apart by their parent's.
 for d in "$T/a/proj" "$T/b/proj" "$T/nojournal"; do
     mkdir -p "$d"
     "$PIC" --workspace "$d" check > /dev/null 2>&1 || fail "workspaces: check in $d"
@@ -694,7 +862,7 @@ uq "INSERT INTO picu_workspace VALUES('$RT/gone/ws3', '$RT/gone/ws3/.pic/journal
 sleep 1.5 # pic remote reads the registry again within a second of a change
 script "$T/ph1" <<EOS
 send {"type":"sessions"}
-seen {"workspace":"$RT/old","reason":"it was last used with an older pic","name":"old","fix":true}
+seen "workspace":"$RT/old","name":"old"
 seen "workspace":"$RT/a/proj","name":"a/proj"
 EOS
 done_ok $PR "workspace list"
@@ -708,7 +876,9 @@ for gone_ws in "$RT/gone/ws3" "$RT/userdb-only\"" "$RT/notj\"" "$RT/nojournal\""
 done
 [ "$(uq "SELECT count(*) FROM picu_workspace WHERE path IN ('$RT/gone/ws3', '$RT/nojournal')")" = 0 ] || fail "workspaces: gone rows kept"
 [ "$(uq "SELECT journal FROM picu_workspace WHERE path = '$RT/mend'")" = "$RT/mend/.pic/journal.sqlite" ] || fail "workspaces: not mended"
-printf 'PASS: the workspace list leaves out and forgets workspaces that are gone, mends or hides rows naming the user database, hides non-journals, says an old journal needs pic opened once, and tells two of one name apart\n'
+[ "$("$SQLITE3" "$T/old/.pic/journal.sqlite" "SELECT value FROM pic_meta WHERE key = 'schema_version'")" = "$cur" ] || fail "workspaces: old not updated"
+case $last in *"\"workspace\":\"$RT/old\",\"reason\""*) fail "workspaces: old is unavailable: $last" ;; esac
+printf 'PASS: the workspace list leaves out and forgets workspaces that are gone, mends or hides rows naming the user database, hides non-journals, updates an old journal, and tells two of one name apart\n'
 
 # pic run with --db naming the user database (what registered it as a workspace's journal) is
 # refused: the user database gains no journal tables and no workspace row.
@@ -721,6 +891,147 @@ grep -qF "is pic's user database, not a journal" "$T/udb.err" || fail "userdb as
 [ "$(uq "SELECT count(*) FROM picu_workspace WHERE path = '$T/ctxlike' OR journal = '$HOME/.pic/pic.sqlite'")" = 0 ] ||
     fail "userdb as journal: registered"
 printf 'PASS: --db naming the user database is refused: no journal tables, no workspace row\n'
+kill "$spid" 2> /dev/null
+DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
+
+# A large journal written while phones are served: 60 conversations over 40,000 entries, the most
+# recent of them holding nearly all, and a worker adding entries all along. Each part of the list
+# is built again only when its journal changes, with work that does not grow with the entries (its
+# statements' steps: a walk of pic_entry would take millions; the clock of a loaded machine is no
+# measure), and the loop keeps answering pings.
+kill "$RP"
+gone "$RP"
+mkdir "$T/bigws"
+BIG="$T/big.sqlite"
+"$PIC" --db "$BIG" --workspace "$T/bigws" check > /dev/null 2>&1 || fail "big: check"
+pad=$(head -c 600 /dev/zero | tr '\0' x)
+"$SQLITE3" "$BIG" "BEGIN;
+  INSERT INTO pic_session(id, created_ms, updated_ms) SELECT printf('b%04d', value), 1, 1 FROM generate_series(1, 60);
+  INSERT INTO pic_submission(id, request_key, content, status, session_id)
+    SELECT value, 'big-' || value, 'question ' || value, 'answered', printf('b%04d', value) FROM generate_series(1, 60);
+  INSERT INTO pic_entry(submission_id, kind, body) SELECT 1 + (value % 59), 'user', 'early $pad' FROM generate_series(1, 2000);
+  INSERT INTO pic_entry(submission_id, kind, body) SELECT 60, 'user', 'late $pad' FROM generate_series(1, 38000);
+  COMMIT" || fail "big: rows"
+[ "$("$SQLITE3" "$BIG" "SELECT count(*) FROM pic_entry")" -ge 40000 ] || fail "big: entries"
+nr=$((nr + 1))
+RO="$T/remote$nr.out"
+PIC_TEST_RC_LIST_TIMES=1 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+RP=$!
+bg $RP
+await "$RO" 'pic remote: connected'
+( i=0; while [ $i -lt 60 ] && [ ! -e "$T/big.stop" ]; do
+    "$SQLITE3" -cmd ".timeout 10000" "$BIG" "INSERT INTO pic_entry(submission_id, kind, body) VALUES(60, 'user', 'more')" 2> /dev/null
+    sleep 0.05; i=$((i + 1)); done ) &
+bg $!
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "session":"$BIG/b0060"
+send {"type":"ping"}
+expect {"type":"pong"}
+sleep 1000
+send {"type":"ping"}
+expect {"type":"pong"}
+sleep 1000
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR "big journal"
+touch "$T/big.stop"
+await "$RO" "pic remote: listed $BIG in "
+heavy=$(sed -n "s|^pic remote: listed $BIG in [0-9]* ms, \([0-9]*\) steps\$|\1|p" "$RO" | awk '$1 >= 100000' | head -3)
+[ -z "$heavy" ] || fail "big: list parts took $heavy steps: $(grep -F 'listed' "$RO" | tail -5)"
+grep -q "^pic remote: listed $BIG in [0-9]* ms, [0-9]* steps\$" "$RO" || fail "big: no step count: $(grep -F listed "$RO")"
+[ "$(grep -c "listed $BIG in " "$RO")" -ge 2 ] || fail "big: built once only, though the journal changed: $(grep -F listed "$RO")"
+printf 'PASS: a large journal written all along: each list part a bounded amount of work, built again only on a change; the loop keeps answering (%s parts, at most %s steps)\n' \
+    "$(grep -c "listed $BIG in " "$RO")" "$(sed -n "s|^pic remote: listed $BIG in [0-9]* ms, \([0-9]*\) steps\$|\1|p" "$RO" | sort -n | tail -1)"
+# Out of time (a budget of 0 ms, a dev build's seam): the part is given up, said once, and the
+# phone is still answered at once.
+kill "$RP"
+gone "$RP"
+nr=$((nr + 1))
+RO="$T/remote$nr.out"
+PIC_TEST_RC_LIST_BUDGET_MS=0 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+RP=$!
+bg $RP
+await "$RO" 'pic remote: connected'
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "type":"sessions"
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR "big journal, no time"
+await "$RO" "pic remote: listing $BIG took over"
+[ "$(grep -c "listing $BIG took over" "$RO")" = 1 ] || fail "big: said more than once: $(grep -F 'took over' "$RO")"
+printf 'PASS: a list part out of time is given up and said once; the phone is still answered\n'
+kill "$RP"
+gone "$RP"
+remote
+
+# Only what a person drives is listed. A conversation records what started it: a person (here, as
+# PIC_ORIGIN says), a pic from inside another's tool call (an agent, its parent that conversation),
+# or a pic with no one at a terminal (headless). The phone lists the person's alone, with how many
+# helpers it has running, and no workspace under a temporary directory.
+SAVE_DB=$DB SAVE_WS=$WS SAVE_LOG=$LOG SAVE_SPID=$spid SAVE_MODELS=$PIC_MODELS_FILE
+spid=
+sed 's/touch started; i=0; while \[ ! -e release \] \&\& \[ $i -lt 1200 \]; do sleep 0.05; i=$((i+1)); done; echo held/sh child.sh/' \
+    "$S/bash_hold.sse" > "$T/child.sse"
+grep -qF 'sh child.sh' "$T/child.sse" || fail "origin: child.sse"
+serve "sse:$T/child.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/bash_hold.sse" \
+    "sse:$S/text.sse" "sse:$S/text.sse"
+printf '"%s" --db "%s" --workspace "%s" --model fake/m ask helper > child.out 2>&1\n' "$PIC" "$DB" "$WS" > "$WS/child.sh"
+pic ask 'the parent' > /dev/null 2> "$T/askp.err" || fail "origin: parent: $(cat "$T/askp.err")"
+PSID=$(q "SELECT id FROM pic_session WHERE id IN (SELECT session_id FROM pic_submission WHERE id = 1)")
+RDB="$(cd "$(dirname "$DB")" && pwd -P)/$(basename "$DB")"
+[ "$(q "SELECT origin FROM pic_session_origin WHERE session_id = '$PSID'")" = person ] || fail "origin: parent $(q "SELECT * FROM pic_session_origin")"
+[ "$(q "SELECT origin || ' ' || parent FROM pic_session_origin WHERE session_id != '$PSID'")" = "agent $RDB/$PSID" ] ||
+    fail "origin: child $(q "SELECT * FROM pic_session_origin") $(cat "$WS/child.out")"
+env -u PIC_ORIGIN "$PIC" --db "$DB" --workspace "$WS" --model fake/m ask headless < /dev/null > /dev/null 2> "$T/askh.err" ||
+    fail "origin: headless: $(cat "$T/askh.err")"
+HSID=$(q "SELECT session_id FROM pic_submission ORDER BY id DESC LIMIT 1")
+[ "$(q "SELECT origin FROM pic_session_origin WHERE session_id = '$HSID'")" = headless ] || fail "origin: headless $(q "SELECT * FROM pic_session_origin")"
+rm -f "$WS/started" "$WS/release"
+for k in 1 2; do
+    PIC_ORIGIN=agent PIC_PARENT="$RDB/$PSID" "$PIC" --db "$DB" --workspace "$WS" --model fake/m ask "helper $k" > /dev/null 2>&1 &
+    bg $!
+done
+until_sql "SELECT count(*) FROM pic_submission u JOIN pic_session_origin o ON o.session_id = u.session_id WHERE o.parent = '$RDB/$PSID' AND u.status = 'admitted'" 2
+mkdir -p "$T/tmp/3f9a1c07" "$T/tmpx"
+"$PIC" --workspace "$T/tmp/3f9a1c07" check > /dev/null 2>&1 || fail "origin: check in a temporary directory"
+"$PIC" --workspace "$T/tmpx" check > /dev/null 2>&1 || fail "origin: check beside it"
+RT=$(cd "$T" && pwd -P)
+sleep 1.5 # pic remote reads the registry again within a second of a change
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "helpers":2
+EOS
+done_ok $PR "helpers"
+grep -F '"helpers":2' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/last.json"
+[ "$("$SQLITE3" :memory: "SELECT json_extract(value, '\$.helpers') FROM json_each(json_extract(CAST(readfile('$T/last.json') AS TEXT),
+    '\$.payload.sessions')) WHERE json_extract(value, '\$.session') = '$DB/$PSID'")" = 2 ] || fail "helpers: not on the parent: $(cat "$T/last.json")"
+for id in $(q "SELECT id FROM pic_session WHERE id != '$PSID'"); do
+    grep -qF "/$id\"" "$T/last.json" && fail "helpers: $id is listed: $(cat "$T/last.json")"
+done
+grep -qF "$RT/tmp/3f9a1c07" "$T/last.json" && fail "temporary: listed: $(cat "$T/last.json")"
+grep -qF "\"workspace\":\"$RT/tmpx\"" "$T/last.json" || fail "temporary: its neighbour is not listed: $(cat "$T/last.json")"
+touch "$WS/release"
+until_sql "SELECT count(*) FROM pic_submission WHERE status = 'admitted'" 0
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "session":"$DB/$PSID"
+EOS
+done_ok $PR "helpers done"
+grep -F "\"session\":\"$DB/$PSID\"" "$T/ph1.run" | tail -1 | grep -qF '"helpers"' && fail "helpers: still counted after they ended"
+# A journal only older pics have opened has no record of origins: its conversations are a person's.
+q "DROP TABLE pic_session_origin"
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "session":"$DB/$HSID"
+EOS
+done_ok $PR "no origins"
+pic check > /dev/null || fail "origin: integrity"
+[ "$(q "SELECT count(*) FROM pic_session_origin")" = 0 ] || fail "origin: the table is not made again on open"
+printf 'PASS: the phone lists the conversations a person drives, with their running helpers counted, and no workspace under a temporary directory; with no record of origins, every conversation\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 
@@ -799,6 +1110,7 @@ SESSC="$DB/$SIDC"
 sed 's/"models":\[{"id":"m"}\]/"models":[{"id":"m"},{"id":"m2","reasoning":true}]/' "$PIC_MODELS_FILE" > "$T/models-c.json"
 export PIC_MODELS_FILE="$T/models-c.json"
 E2=$(q "SELECT min(seq) - 1 FROM pic_entry WHERE submission_id = (SELECT min(id) + 1 FROM pic_submission)")
+pic profiles set quick --model fake/m --thinking low > /dev/null 2> "$T/prof.err" || fail "profile: $(cat "$T/prof.err")"
 kill "$RP"
 gone "$RP"
 remote
@@ -851,6 +1163,21 @@ seen "command":"prompt","success":true
 seen :k-ctl-prompt-00001","status":"answered"
 cmd k-ctl-state-000002 {"type":"command","session":"$SESSC","key":"k-ctl-state-000002","payload":{"type":"get_state"}}
 expect "model":{"provider":"fake","id":"m2"},"thinkingLevel":"high"
+cmd k-ctl-creds-000001 {"type":"command","session":"$SESSC","key":"k-ctl-creds-000001","payload":{"type":"get_credentials"}}
+expect "command":"get_credentials","success":true,"data":{"credentials":[
+seen "provider":"fake","label":"env","kind":"env"
+cmd k-ctl-setkey-00001 {"type":"command","session":"$SESSC","key":"k-ctl-setkey-00001","payload":{"type":"set_credential","provider":"fake","label":"env"}}
+expect "command":"set_credential","success":true,"data":{"provider":"fake","label":"env","persist":false}
+cmd k-ctl-badkey-00001 {"type":"command","session":"$SESSC","key":"k-ctl-badkey-00001","payload":{"type":"set_credential","provider":"fake","label":"nosuch"}}
+expect "error":"fake has no key named \"nosuch\""
+cmd k-ctl-state-000003 {"type":"command","session":"$SESSC","key":"k-ctl-state-000003","payload":{"type":"get_state"}}
+expect "credential":"fake:env"
+cmd k-ctl-profs-000001 {"type":"command","session":"$SESSC","key":"k-ctl-profs-000001","payload":{"type":"get_profiles"}}
+expect "profiles":[{"name":"quick","model":"fake/m","credential":null,"thinking":"low"}]
+cmd k-ctl-setprof-0001 {"type":"command","session":"$SESSC","key":"k-ctl-setprof-0001","payload":{"type":"set_model","profile":"quick"}}
+expect "command":"set_model","success":true,"data":{"id":"m"
+cmd k-ctl-state-000004 {"type":"command","session":"$SESSC","key":"k-ctl-state-000004","payload":{"type":"get_state"}}
+expect "model":{"provider":"fake","id":"m"},"thinkingLevel":"low"
 EOS
 i=0
 until [ -e "$T/ph1/go-status" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "controls: $(cat "$T/ph1.run")"; sleep 0.05; done
@@ -865,7 +1192,8 @@ done_ok $PR controls
 [ "$(q "SELECT model || ' ' || thinking FROM pic_submission WHERE request_key LIKE 'rc:%:k-ctl-prompt-00001'")" = 'fake/m2 high' ] ||
     fail "controls: the request's model: $(q "SELECT model, thinking FROM pic_submission WHERE request_key LIKE 'rc:%'")"
 [ "$(q "SELECT model FROM pic_submission WHERE request_key NOT LIKE 'rc:%' ORDER BY id DESC LIMIT 1")" = fake/m ] || fail "controls: earlier requests"
-printf 'PASS: controls from the phone: models and levels, a choice the next request records, stats, the name, delete and undo, compaction once; marks say where earlier requests start; the status names the phone and its conversation\n'
+! grep -aqF "$ANTHROPIC_API_KEY" "$T/ph1.run" || fail "controls: a key reached the phone"
+printf 'PASS: controls from the phone: models and levels, a choice the next request records, stats, the name, delete and undo, compaction once; the keys with their state and a key for the conversation, never a key itself; profiles; marks say where earlier requests start; the status names the phone and its conversation\n'
 kill "$spid" 2> /dev/null
 export PIC_MODELS_FILE="$T/models$n.json"
 

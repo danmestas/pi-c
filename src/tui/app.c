@@ -1588,6 +1588,10 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
         (void)signal(SIGINT, SIG_DFL);
         (void)signal(SIGPIPE, SIG_DFL);
         (void)setenv("PIC_HOOK_OWNER", hook_owner, 1);
+        (void)setenv("PIC_ORIGIN", pic_store_origin_get(), 1); /* its conversations are this terminal's */
+        if (*pic_store_parent_get()) {
+            (void)setenv("PIC_PARENT", pic_store_parent_get(), 1);
+        }
         execv(a->o->self, (char *const *)(void *)argv);
         _exit(127);
     }
@@ -4282,10 +4286,56 @@ static int has_text(const char *hay, const char *needle) {
 /* /model NAME: one clear match switches at once (the one exact match among models with a key, else
  * among all; else the only model with a key whose name has NAME in it, else the only model that matches);
  * several open the picker on them, ranked; none opens it saying so. /model alone opens it. */
+/* /model NAME for a profile's NAME: its model, and its key and thinking level. 1 when it was one. */
+static int model_profile(app *a, const char *name) {
+    char *data = strchr(name, '/') ? NULL : cl_ask("get_profiles", "", NULL, 0), path[96], *model = NULL, *cred = NULL, *level = NULL;
+    int found = 0;
+    for (int i = 0; data && i < 256 && !found; i++) {
+        char *n;
+        (void)snprintf(path, sizeof path, "$.profiles[%d].name", i);
+        if (!(n = cl_get(data, path))) {
+            break;
+        }
+        if (strcmp(n, name) == 0) {
+            found = 1;
+            (void)snprintf(path, sizeof path, "$.profiles[%d].model", i);
+            model = cl_get(data, path);
+            (void)snprintf(path, sizeof path, "$.profiles[%d].credential", i);
+            cred = cl_get(data, path);
+            (void)snprintf(path, sizeof path, "$.profiles[%d].thinking", i);
+            level = cl_get(data, path);
+        }
+        free(n);
+    }
+    if (found && model) {
+        const char *colon = cred ? strchr(cred, ':') : NULL;
+        (void)snprintf(a->model, sizeof a->model, "%s", model);
+        if (colon) {
+            (void)snprintf(a->key_run_provider, sizeof a->key_run_provider, "%.*s", (int)(colon - cred), cred);
+            (void)snprintf(a->key_run, sizeof a->key_run, "%s", colon + 1);
+            (void)pic_cred_override(a->key_run_provider, a->key_run);
+        }
+        if (level && *level) {
+            (void)snprintf(a->think_level, sizeof a->think_level, "%s", level);
+        }
+        a->key_seg_at = 0;
+        notice(a, DIM, "profile %s: %s%s%s%s%s, from the next message", name, model, colon ? ", key " : "", colon ? colon + 1 : "",
+               level && *level ? ", thinking " : "", level && *level ? level : "");
+    }
+    free(model);
+    free(cred);
+    free(level);
+    free(data);
+    return found;
+}
+
 static void model_command(app *a, const char *arg) {
     int pick = -1, keyed = 0, any = 0, models = 0, keyed_at = -1, any_at = -1, only = -1, usable = 0, usable_at = -1;
     if (!*arg) {
         open_models(a, NULL);
+        return;
+    }
+    if (model_profile(a, arg)) {
         return;
     }
     load_models_in(a, 1, 1);

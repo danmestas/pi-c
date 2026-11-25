@@ -195,13 +195,17 @@ first phone does the same. `/rc` shows whether it is connected or reconnecting, 
 on again, and the footer shows `/rc` at its right end, green while it is connected and dim while `pic remote` is down or offline (checked every 10 seconds; a click on it opens `/rc` when the mouse is on, and it is left out of a window under 40 columns). It needs
 the credential store unlocked, so `/rc` asks for the passphrase if the store has one and is locked;
 the key is passed to `pic remote` privately, never on its command line. Its messages go to
-`~/.pic/remote.log`. If it crashes while pic is open, pic starts it again.
+`~/.pic/remote.log`, each line starting with the time in UTC, including each time it reconnects to
+the relay and why. If it crashes while pic is open, pic starts it again.
 
 In a shell, `pic remote` runs in the foreground until Ctrl-C. With the store's key in the Keychain
 or `~/.pic/master.key` it starts with no prompt; a store with a passphrase asks for it on the
 terminal every time it starts, and with no terminal it exits with a message. `pic remote status`
-says whether one runs and how it is connected, and `pic remote stop` stops it, wherever it was
-started. One `pic remote` runs per user: a second says one is running. With no phone paired it says
+says whether one runs and how it is connected, or that it is stalled when it has stopped answering
+for 15 seconds (`~/.pic/remote.log` then says what it was doing), and `pic remote stop` stops it,
+wherever it was started. While another pic is writing a conversation, a message from the phone that
+must change it is answered "this conversation is busy on the computer; try again" rather than
+waiting. One `pic remote` runs per user: a second says one is running. With no phone paired it says
 so and waits for one. Either way, it says goodbye to each phone when stopped.
 
 When you install a newer pic, a running `pic remote` notices and starts the new one in its place
@@ -217,9 +221,21 @@ steps aside the same way. Anything else that holds the journal is named in the e
 pid; `pic doctor` stops it and updates the journal ([pic doctor](doctor.md)).
 
 The phone lists every workspace you have used pic in, by its folder's name, or with its parent
-folder's too when two share a name. A folder that is gone is left out and forgotten. A workspace
-last used with an older pic says so, with Fix it: that runs `pic doctor` there on the computer,
-which updates it, and the workspace's conversations show again.
+folder's too when two share a name. A folder that is gone is left out and forgotten, and one under
+a temporary folder (`$TMPDIR`, `/tmp`, `/var/folders`), where agents and tests work, is never
+listed. A workspace last used with an older pic is updated by `pic remote` itself, when it starts,
+after you install a newer pic, and whenever a phone asks for it; there is nothing to press. While
+an older pic still has it open, the phone says "open in an older pic; it updates when that pic
+closes": `pic remote` never stops that pic, and updates the workspace once it has closed. The
+phone shows a reason only for what pic cannot fix itself, such as a workspace a newer pic wrote,
+with what to do.
+
+The phone lists only the conversations a person drives: those started at a terminal or from a
+phone. A conversation an agent or a hook started from inside another (a helper), one a loop made
+for itself when no person asked for the loop, and one run with no one at a terminal (`pic -p`
+from a script) stay on the computer. A conversation with helpers running says how many. pic records what started each
+conversation when it is made; `PIC_ORIGIN` ([environment](../reference/env.md)) says it for a pic
+that a script starts on a person's behalf. Conversations from before this was recorded are listed.
 
 ### Starting at login
 
@@ -253,10 +269,11 @@ same way.
 
 ### What a phone can do
 
-- See the conversations of every workspace pic knows (the 50 most recent) and follow one: the same
-  events `pic attach` shows. Each shows its [title](sessions.md), workspace, last activity and
-  the first line of its last message, marked Running, or Needs attention when its last request
-  failed; the list is newest first, narrowed by workspace, and searched by what you type.
+- See the conversations a person drives in every workspace pic knows (the 50 most recent) and
+  follow one: the same events `pic attach` shows. Each shows its [title](sessions.md), workspace,
+  last activity and the first line of its last message, marked Running, or Needs attention when
+  its last request failed, and how many helpers it has running; the list is newest first, narrowed
+  by workspace, and searched by what you type.
 - Start a new conversation in any workspace pic knows, or go back to any earlier one.
 - Send a prompt. When the conversation is idle this starts a request, in a process of its own, so
   it keeps running if `pic remote` stops. Steer a running request, queue a follow-up, and stop it
@@ -276,6 +293,11 @@ same way.
   The models offered are the ones with a key on the computer.
 - See how full the context is, the tokens used and the cost so far, beside those buttons; they
   update when a request ends.
+- See every key and sign-in on the computer, as `/auth` lists them: their state, what is left and
+  how old that is, when they expire, and which one the conversation uses. Choose the key the
+  conversation's next request goes with, or make one the provider's for every conversation; run
+  the free checks; and choose a [profile](models.md#profiles). The phone never sees a key: it
+  cannot read, add or remove one, nor change a rule or an expiry.
 - Rename the conversation, and compact it now (the menu at the top right). Compacting waits for no
   request: while one runs it is refused, where Pi's `/compact` would stop the request first.
 - Delete a conversation: swipe it left in the list, or choose Delete in its … menu or the

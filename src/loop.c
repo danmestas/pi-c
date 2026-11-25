@@ -243,6 +243,9 @@ static int choose_session(pic_store *s, const char *session, const char *new_id,
         (void)snprintf(s->err, sizeof s->err, "session prefix %s is not unique", session);
         return -1;
     }
+    if (!session && pic_session_stamp(s, out, NULL) != 0) {
+        return -1;
+    }
     if (session && strcmp(session, "latest") != 0) {
         int deleted = 0;
         if (sqlite3_prepare_v2(s->db, "SELECT NOT " PIC_LISTED_SQL("s") " FROM pic_session s WHERE s.id = ?", -1, &q, NULL) != SQLITE_OK) {
@@ -504,7 +507,7 @@ static int fork_session(pic_store *s, const char *source, sqlite3_int64 at, char
         rc = sql_fail(s);
     }
     sqlite3_finalize(q);
-    return rc;
+    return rc == 0 ? pic_session_stamp(s, out, NULL) : rc;
 }
 
 /* A new session that continues from entry AT of session FROM (default: its
@@ -3693,6 +3696,16 @@ static int run_requests(pic_store *s, const char *workspace, pic_provider *provi
             if (same) {
                 s->running = submission;
             }
+        }
+        if (submission && open != submission) { /* a pic its tool calls or hooks start is its agent */
+            sqlite3_stmt *q = NULL;
+            if (sqlite3_prepare_v2(s->db, "SELECT session_id FROM pic_submission WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(q, 1, submission);
+                if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+                    pic_session_env(s, (const char *)sqlite3_column_text(q, 0));
+                }
+            }
+            sqlite3_finalize(q);
         }
         if (open && open != submission) {
             request_event(s, provider, open, 0);
