@@ -841,7 +841,9 @@ relay outside pairing.
   like the inbox's watcher it never touches SQLite. The loop waits on that pipe and a 100 ms tick,
   as `pic attach` does.
 - **Devices.** It polls the user database's `PRAGMA data_version` each second. A new row (paired
-  in `/rc` meanwhile) is served from then on; a deleted row ends that device's sessions.
+  in `/rc` meanwhile) is served from then on; a deleted row ends that device's sessions. A record
+  on a channel no device has reads the devices again first when the database has changed
+  (amended 2026-11-25), so a phone paired a moment ago has its first message answered, not dropped.
 - **Workspaces.** The conversations a phone can see are those of every `picu_workspace` row whose
   path still holds that journal, opened with `pic_open_narrow`: the user's own file, this build's
   schema, no recovery, no migration. A journal the narrow open refuses is listed as unavailable
