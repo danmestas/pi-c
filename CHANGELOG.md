@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-25
 
+- The settings-panel tests wait for the reply and each repaint they check instead of for a fixed time, so they no longer fail on a busy machine.
 - The model-picker test holds its long reply until it has finished with the picker, instead of hoping the reply lasts long enough, so it no longer fails on a busy machine.
 - A URL in a highlighted code block is no longer coloured piece by piece, so macOS Terminal's Cmd-double-click opens all of it.
 
