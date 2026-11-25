@@ -775,7 +775,11 @@ static char *stats_of(pic_store *s, char *e, const char *session, const char *mo
 }
 
 char *pic_rpc_session_stats(pic_store *s, const char *session, const char *model) {
-    char *e = pic_pi_entries(s, session);
+    return pic_rpc_session_stats_recent(s, session, model, 0);
+}
+
+char *pic_rpc_session_stats_recent(pic_store *s, const char *session, const char *model, int most) {
+    char *e = pic_pi_entries_recent(s, session, most);
     return e ? stats_of(s, e, session, model) : NULL;
 }
 

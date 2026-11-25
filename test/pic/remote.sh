@@ -892,7 +892,7 @@ printf 'PASS: --db naming the user database is refused: no journal tables, no wo
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 
-# A large journal written while phones are served: 60 conversations over 40,000 entries, the most
+# A large journal written while phones are served: 60 conversations over 50,000 entries, the most
 # recent of them holding nearly all, and a worker adding entries all along. Each part of the list
 # is built again only when its journal changes, with work that does not grow with the entries (its
 # statements' steps: a walk of pic_entry would take millions; the clock of a loaded machine is no
@@ -908,12 +908,16 @@ pad=$(head -c 600 /dev/zero | tr '\0' x)
   INSERT INTO pic_submission(id, request_key, content, status, session_id)
     SELECT value, 'big-' || value, 'question ' || value, 'answered', printf('b%04d', value) FROM generate_series(1, 60);
   INSERT INTO pic_entry(submission_id, kind, body) SELECT 1 + (value % 59), 'user', 'early $pad' FROM generate_series(1, 2000);
-  INSERT INTO pic_entry(submission_id, kind, body) SELECT 60, 'user', 'late $pad' FROM generate_series(1, 38000);
+  INSERT INTO pic_entry(submission_id, kind, body) SELECT 60, iif(value % 2, 'user', 'assistant'),
+    iif(value % 2, 'late $pad', json_array(json_object('type', 'text', 'text', 'late $pad'))) FROM generate_series(1, 48000);
+  INSERT INTO pic_generation(submission_id, turn, attempt, state, entry_seq, usage)
+    SELECT 60, seq, 1, 'done', seq, json_object('input_tokens', 1000, 'output_tokens', 10, 'attribution', '$pad$pad$pad')
+    FROM pic_entry WHERE submission_id = 60 AND kind = 'assistant';
   COMMIT" || fail "big: rows"
-[ "$("$SQLITE3" "$BIG" "SELECT count(*) FROM pic_entry")" -ge 40000 ] || fail "big: entries"
+[ "$("$SQLITE3" "$BIG" "SELECT count(*) FROM pic_entry WHERE submission_id = 60")" -ge 48000 ] || fail "big: entries"
 nr=$((nr + 1))
 RO="$T/remote$nr.out"
-PIC_TEST_RC_LIST_TIMES=1 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+PIC_TEST_RC_LIST_TIMES=1 PIC_TEST_RC_MESSAGE_STEPS=1 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
 RP=$!
 bg $RP
 await "$RO" 'pic remote: connected'
@@ -939,6 +943,31 @@ await "$RO" "pic remote: listed $BIG in "
 heavy=$(sed -n "s|^pic remote: listed $BIG in [0-9]* ms, \([0-9]*\) steps\$|\1|p" "$RO" | awk '$1 >= 100000' | head -3)
 [ -z "$heavy" ] || fail "big: list parts took $heavy steps: $(grep -F 'listed' "$RO" | tail -5)"
 grep -q "^pic remote: listed $BIG in [0-9]* ms, [0-9]* steps\$" "$RO" || fail "big: no step count: $(grep -F listed "$RO")"
+# A phone's questions about its 48,000-entry conversation read only the newest of it: each takes
+# work far below what reading the conversation whole would (the steps its statements ran), and the
+# loop answers a ping right after.
+BS="$BIG/b0060"
+script "$T/ph1" <<EOS
+cmd k-big-state-000001 {"type":"command","session":"$BS","key":"k-big-state-000001","payload":{"type":"get_state"}}
+expect "command":"get_state","success":true
+cmd k-big-stats-000001 {"type":"command","session":"$BS","key":"k-big-stats-000001","payload":{"type":"get_session_stats"}}
+expect "command":"get_session_stats","success":true
+cmd k-big-msgs-0000001 {"type":"command","session":"$BS","key":"k-big-msgs-0000001","payload":{"type":"get_messages"}}
+expect "command":"get_messages","success":true
+cmd k-big-wakes-000001 {"type":"command","session":"$BS","key":"k-big-wakes-000001","payload":{"type":"get_wakes"}}
+expect "command":"get_wakes"
+send {"type":"ping"}
+expect {"type":"pong"}
+send {"type":"sync","session":"$BS","seq":-1,"key":"k-big-sync-0000001"}
+expect {"type":"sync","session":"$BS"
+EOS
+done_ok $PR "big: questions"
+for what in "command get_state" "command get_session_stats" "command get_messages" "command get_wakes" "sync"; do
+    n=$(sed -n "s|^pic remote: answered $what in \([0-9]*\) steps\$|\1|p" "$RO" | sort -n | tail -1)
+    [ -n "$n" ] || fail "big: no step count for $what: $(grep -F answered "$RO" | tail -8)"
+    [ "$n" -lt 2000000 ] || fail "big: $what took $n steps: $(grep -F answered "$RO" | tail -8)"
+    printf '  %s: %s steps\n' "$what" "$n"
+done
 [ "$(grep -c "listed $BIG in " "$RO")" -ge 2 ] || fail "big: built once only, though the journal changed: $(grep -F listed "$RO")"
 printf 'PASS: a large journal written all along: each list part a bounded amount of work, built again only on a change; the loop keeps answering (%s parts, at most %s steps)\n' \
     "$(grep -c "listed $BIG in " "$RO")" "$(sed -n "s|^pic remote: listed $BIG in [0-9]* ms, \([0-9]*\) steps\$|\1|p" "$RO" | sort -n | tail -1)"

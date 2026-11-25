@@ -98,6 +98,8 @@ char *pic_rpc_model_json(const char *name, const char *display);
 /* get_session_stats' data for the conversation SESSION of S, its context use measured against MODEL's
  * window with S's policy (no policy: 0 tokens), malloc'd; NULL with s->err. */
 char *pic_rpc_session_stats(pic_store *s, const char *session, const char *model);
+/* The same over the MOST newest entries of its path (pic_pi_entries_recent). */
+char *pic_rpc_session_stats_recent(pic_store *s, const char *session, const char *model, int most);
 
 /* get_available_thinking_levels' list for MODEL (every level when it does not resolve), as a JSON array
  * in OUT. The number of levels. */
