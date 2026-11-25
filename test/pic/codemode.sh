@@ -52,6 +52,8 @@ printf '%s' "$desc" | grep -q '^Run JavaScript that calls other tools' || fail "
 printf '%s' "$desc" | grep -qF 'read(args: { limit?: number; offset?: number; path: string; }): Promise<string>;' ||
     printf '%s' "$desc" | grep -qF 'read(args: {' || fail "on: no read declaration: $desc"
 printf '%s' "$desc" | grep -qF '### `codemode`' && fail "on: codemode lists itself"
+printf '%s' "$desc" | grep -qF 'Read the contents of a file' || fail "on: read is listed without its own description"
+printf '%s' "$desc" | grep -qF 'CREATE TABLE' && fail "on: a tool's description is not its own"
 "$PIC" settings | grep -q '^codemode' || fail "on: codemode is not among the settings"
 "$PIC" settings --unset codemode
 

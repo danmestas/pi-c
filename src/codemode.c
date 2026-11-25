@@ -279,7 +279,7 @@ static void cm_type(sqlite3 *db, const char *js_schema, int depth, cm_buf *out) 
     } else if (strcmp(type, "number") == 0 || strcmp(type, "integer") == 0) {
         cm_puts(out, "number");
     } else if (strcmp(type, "array") == 0) {
-        items = cm_sql_text(db, "SELECT json_extract(?1, '$.items')", schema, NULL);
+        items = cm_sql_text(db, "SELECT json_extract(?1, '$.items')", js_schema, NULL);
         cm_puts(out, "Array<");
         cm_type(db, items, depth + 1, out);
         cm_puts(out, ">");
@@ -346,7 +346,7 @@ static void cm_type(sqlite3 *db, const char *js_schema, int depth, cm_buf *out) 
 /* Pi's renderToolSample: the description, then the tool as a member of `tools`. */
 static char *cm_sample(sqlite3 *db, const char *name, const char *js_schema) {
     cm_buf b = {NULL, 0, 0, 0};
-    char id[128], *desc = cm_sql_text(db, "SELECT trim(json_extract(?1, '$.description'))", schema, NULL),
+    char id[128], *desc = cm_sql_text(db, "SELECT trim(json_extract(?1, '$.description'))", js_schema, NULL),
                   *input = cm_sql_text(db, "SELECT coalesce(json_extract(?1, '$.input_schema'), json_extract(?1, '$.parameters'))",
                                        js_schema, NULL);
     cm_identifier(name, id, sizeof id);
