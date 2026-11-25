@@ -38,14 +38,18 @@ with_defs vendor/libfossil/sqlite3.c SQLITE_THREADSAFE=1 SQLITE_ENABLE_FTS5 SQLI
 for f in vendor/zlib/*.c; do with_defs "$f" Z_HAVE_UNISTD_H; done
 cp vendor/bearssl/inc/*.h vendor/bearssl/src/*.h vendor/bearssl/src/*.c vendor/bearssl/src/*/*.c "$out/"
 cp vendor/qrcodegen/qrcodegen.c vendor/qrcodegen/qrcodegen.h "$out/"
+qjs_version=$(cat vendor/quickjs/VERSION)
+for f in vendor/quickjs/*.c; do with_defs "$f" _GNU_SOURCE "CONFIG_VERSION=\"$qjs_version\""; done
+cp vendor/quickjs/*.h "$out/"
 cp LICENSE "$out/licenses/pic"
 cp vendor/libfossil/LICENSE "$out/licenses/libfossil-and-sqlite"
 cp vendor/zlib/LICENSE "$out/licenses/zlib"
 cp vendor/bearssl/LICENSE.txt "$out/licenses/bearssl"
 cp vendor/qrcodegen/LICENSE "$out/licenses/qrcodegen"
+cp vendor/quickjs/LICENSE "$out/licenses/quickjs"
 
 # One directory, so two sources of the same name would silently overwrite each other.
-dups=$(for d in vendor/libfossil vendor/zlib vendor/qrcodegen vendor/bearssl/inc vendor/bearssl/src vendor/bearssl/src/*; do
+dups=$(for d in vendor/libfossil vendor/zlib vendor/qrcodegen vendor/quickjs vendor/bearssl/inc vendor/bearssl/src vendor/bearssl/src/*; do
 	[ -d "$d" ] && ls "$d" | grep '\.[ch]$' || true
 done | sort | uniq -d)
 [ -z "$dups" ] || { echo "amalgamation.sh: same name in two vendor directories: $dups" >&2; exit 1; }
@@ -54,16 +58,18 @@ cat > "$out/README" <<README
 $name
 
 pic, a durable coding agent in C11, as plain C sources. pic.c is all of pic's own code as one
-translation unit. libfossil.c, sqlite3.c, zlib's files, BearSSL's files and qrcodegen.c are the vendored
-dependencies, as vendored but for the #define lines the bundler wrote at the top of libfossil.c,
-sqlite3.c and zlib's .c files. Build with a C11 compiler, libc, libm and pthread; nothing else is linked:
+translation unit. libfossil.c, sqlite3.c, zlib's files, BearSSL's files, qrcodegen.c and QuickJS's
+files are the vendored dependencies, as vendored but for the #define lines the bundler wrote at the
+top of libfossil.c, sqlite3.c, zlib's and QuickJS's .c files. Build with a C11 compiler, libc, libm
+and pthread; nothing else is linked:
 
-    cc -O2 *.c -o pic -lm -lpthread
+    cc -O2 -fwrapv *.c -o pic -lm -lpthread
 
 Those defines are the build configuration: libfossil reads libfossil-config.h and is built without
 iconv, zlib includes unistd.h, and SQLite is built with FTS5, the math functions, no loadable
-extensions and serialized threading, as pic uses it. Each is guarded, so -DNAME=value on the cc line
-overrides it. Compiling all the files takes about half a minute.
+extensions and serialized threading, as pic uses it, and QuickJS gets its version and _GNU_SOURCE.
+Each is guarded, so -DNAME=value on the cc line overrides it. -fwrapv is QuickJS's: it counts on
+signed integer overflow wrapping, as its own Makefile builds it. Compiling all the files takes about half a minute.
 
 Licenses are in licenses/. SHA256SUMS lists every file.
 README

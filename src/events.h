@@ -64,6 +64,13 @@ void pic_ev_retry_wait(struct pic_store *s, int attempt, int max_attempts, long 
 /* images: a JSON array of Pi image blocks after the text, or NULL. */
 void pic_ev_tool_end(struct pic_store *s, const char *call_id, const char *tool, const char *result, const char *images,
                      int is_error);
+/* The same for a call another call made (pic_tool_hooks.call), with Pi's parentToolCallId. */
+void pic_ev_nested_start(struct pic_store *s, const char *call_id, const char *tool, const char *args_json,
+                         const char *parent);
+void pic_ev_nested_update(struct pic_store *s, const char *call_id, const char *tool, const char *args_json,
+                          const char *text, const char *parent);
+void pic_ev_nested_end(struct pic_store *s, const char *call_id, const char *tool, const char *result, int is_error,
+                       const char *parent);
 void pic_ev_compaction_start(struct pic_store *s, const char *reason, long long tokens);
 void pic_ev_compaction_end(struct pic_store *s, const char *reason, const char *summary, long long first_kept,
                            long long tokens_before, const char *error);

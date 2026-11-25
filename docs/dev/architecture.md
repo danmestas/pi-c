@@ -72,6 +72,41 @@ The run function follows `pic_tool_run`'s contract: `hooks->started()` exactly o
 external effect, then the result. The call's JSON input is `hooks->input`; `pic_tool_args` holds
 only the fields pic's own tools read. A call to a tool not in play answers "Tool X not found".
 
+A tool may call tools: after it has started, `hooks->call` runs one round of inner calls
+(`pic_nested_call`, a name and JSON input each) and returns when every one has its result. The loop
+(`nested_call` in loop.c) refuses a tool not in play, codemode itself and the caller's own tool, and
+input that is not an object; journals the round in `pic_nested_effect` (durability.md); gates each
+call with PreToolUse, `parent_tool_use_id` in the hook's input; runs them on the normal path, at
+once through `pic_par_run` when the reply's calls could be; and fires each one's ordinary
+PostToolUse hooks. A required PostToolUse hook runs only on the calling call's own result. Inner
+calls get Pi's `tool_execution_*` events with `parentToolCallId` and the id `CALLER/N`. A caller
+running in a forked child asks pic for the round over toolpar's `C` frame. A call's `deadline_ms`
+runs it in a child even alone, which `pic_par_run` tells to abort at the deadline (a tool that runs
+alone gets the rest as its command timeout). An inner write or edit records its file history and an
+inner bash its whole output, keyed by minus the row's id, so rewind and read reach them.
+
+### Codemode
+
+Tier: bundled (`src/codemode.c`, `vendor/quickjs`), on the tool registry and the nested-call seam.
+Clock: pi. Record: an effect per script and a nested effect per inner call. Default: off.
+
+The root registers `pic_codemode_tool` last and calls `pic_codemode_prepare` once the tool flags are
+applied: its description lists the tools then in play (Pi's declarations, rendered from each
+schema, within Pi's 3000-token inline budget), and the same list is the script's `ALL_TOOLS`.
+
+The engine is a seam, `src/jsengine.h` (make, evaluate, pump promise jobs, an interrupt, one
+`__host(KIND, ...)` function of strings); `jsengine_quickjs.c` is its backend. The prelude,
+`src/codemode_js.inc`, is ES5 and engine-neutral, and gives scripts calls that return values (the
+host blocks while pic runs them) and `parallel()`. On a hosted build a call forks and execs `pic __codemode-worker` with
+an empty environment and every descriptor closed but 3, a socket; the worker holds the engine (256
+MB heap, 1 MB stack, the deadline and SIGINT through the interrupt) and sends each call or
+`parallel()` round as a C frame, which the call hands to `hooks->call` with the script's deadline
+and answers. A worker dies with its call (SIGIO on the socket's EOF). Codemode is `sequential`, so
+a pic runs one worker at a time. The no-OS build (`PIC_CODEMODE_INPROC`, `make pic-inproc` builds
+its shape on a host) runs the engine in pic itself, with the same limits, and calls `hooks->call`
+from `__host`. The call truncates the output to `max_output_tokens`, the whole kept as
+`pic:output/N`.
+
 Replay safety is recorded with each call when the reply is (`pic_effect.replay_safe`, from the
 registration), and recovery reads only that: a replay-safe call that started runs again, an unsafe
 one becomes "outcome unknown" and never runs again ([durability](durability.md)), even when the

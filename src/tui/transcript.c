@@ -14,6 +14,7 @@ typedef struct {
     int kind;
     tui_lines lines, more; /* ITEM_LINES; ITEM_EXPANDABLE: collapsed, expanded */
     char *name, *title, *diff, *output, *text; /* tool strings (text: write's content); bash command and output; thinking */
+    char *calls; /* codemode: its calls */
     int state, exit_code, no_context;
     long ms;
 } transcript_item;
@@ -33,6 +34,7 @@ static void item_free(transcript_item *it) {
     free(it->name);
     free(it->title);
     free(it->diff);
+    free(it->calls);
     free(it->output);
     free(it->text);
 }
@@ -111,6 +113,7 @@ int tui_transcript_tool(tui_transcript *t, const tui_tool *tool) {
     it->diff = dup_or_null(tool->diff, &bad);
     it->output = dup_or_null(tool->output, &bad);
     it->text = dup_or_null(tool->content, &bad);
+    it->calls = dup_or_null(tool->calls, &bad);
     it->state = tool->state;
     it->ms = tool->ms;
     return bad ? pop_bad(t) : 0;
@@ -210,7 +213,7 @@ int tui_transcript_render(const tui_transcript *t, int expanded, int hide_thinki
                 rc = tui_lines_add(out, l->lines[j], strlen(l->lines[j]));
             }
         } else if (it->kind == ITEM_TOOL) {
-            tui_tool tool = {it->name, it->title, it->diff, it->output, it->state, it->ms, it->text};
+            tui_tool tool = {it->name, it->title, it->diff, it->output, it->state, it->ms, it->text, it->calls};
             rc = tui_tool_lines(&tool, expanded, cols, out);
         } else if (it->kind == ITEM_BASH) {
             tui_bash b = {it->title, it->output, it->state, it->exit_code, it->no_context};

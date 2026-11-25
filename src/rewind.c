@@ -16,6 +16,12 @@
     "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = ?1"                                       \
     " UNION ALL SELECT e.parent_seq FROM pic_entry e JOIN p ON e.seq = p.seq WHERE e.parent_seq IS NOT NULL) "
 
+/* The calls a file change can belong to, by the key it carries: the model's calls, and the calls
+ * those made (minus their row's id, loop.c), which belong to their caller's entry. */
+#define RW_CALLS                                                                                                       \
+    "(SELECT id, entry_seq FROM pic_effect UNION ALL SELECT -n.id, f.entry_seq FROM pic_nested_effect n"                \
+    " JOIN pic_effect f ON f.id = n.parent_id)"
+
 /* The user messages a rewind can go back to: on the path, not a "!" command. */
 #define RW_MESSAGE(e) e ".seq IN p AND " e ".kind = 'user' AND NOT EXISTS (SELECT 1 FROM pic_bash b WHERE b.entry_seq = " e ".seq)"
 
@@ -38,7 +44,7 @@ int pic_rewind_points(pic_store *s, const char *session, FILE *out) {
     }
     if (sqlite3_prepare_v2(s->db,
                            RW_PATH "SELECT json_object('entry', e.seq, 'text', e.body, 'files', (SELECT count(DISTINCT c.path)"
-                                   " FROM pic_file_change c JOIN pic_effect f ON f.id = c.effect_id"
+                                   " FROM pic_file_change c JOIN " RW_CALLS " f ON f.id = c.effect_id"
                                    " WHERE f.entry_seq IN p AND f.entry_seq > e.seq))"
                                    " FROM pic_entry e WHERE " RW_MESSAGE("e") " ORDER BY e.seq DESC",
                            -1, &q, NULL) != SQLITE_OK) {
@@ -147,7 +153,7 @@ static int rw_chain(pic_store *s, const char *sid, rw_files *f) {
                                RW_PATH "SELECT c.pre_exists, c.pre_hash, c.post_exists, c.post_hash,"
                                        " CASE WHEN c.restore_id IS NULL THEN 0 WHEN r.session_id = ?1 THEN 1 ELSE 2 END"
                                        " FROM pic_file_change c"
-                                       " LEFT JOIN pic_effect f ON f.id = c.effect_id LEFT JOIN pic_restore r ON r.id = c.restore_id"
+                                       " LEFT JOIN " RW_CALLS " f ON f.id = c.effect_id LEFT JOIN pic_restore r ON r.id = c.restore_id"
                                        " WHERE c.path = ?2 AND c.id >= ?3 AND ((f.id IS NOT NULL AND f.entry_seq IN p)"
                                        " OR (r.state = 'done' AND (r.session_id = ?1 OR r.forked = ?1)"
                                        " AND c.outcome IN ('restored','unchanged'))) ORDER BY c.id",
@@ -312,7 +318,7 @@ int pic_rewind(pic_store *s, const char *session, sqlite3_int64 entry, int mode,
     if (mode != PIC_REWIND_CONVERSATION) {
         if (sqlite3_prepare_v2(s->db,
                                RW_PATH "SELECT c.path, c.pre_exists, coalesce(c.pre_mode, 0), c.pre_hash, c.pre_kept,"
-                                       " c.post_exists, c.post_hash, c.id FROM pic_file_change c JOIN pic_effect f ON f.id = c.effect_id"
+                                       " c.post_exists, c.post_hash, c.id FROM pic_file_change c JOIN " RW_CALLS " f ON f.id = c.effect_id"
                                        " WHERE f.entry_seq IN p AND f.entry_seq > ?2 ORDER BY c.id",
                                -1, &q, NULL) != SQLITE_OK) {
             return rw_fail(s);

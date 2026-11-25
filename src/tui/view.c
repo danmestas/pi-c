@@ -291,6 +291,78 @@ static int body_lines(const tui_tool *t, size_t cols, tui_lines *body) {
     return 0;
 }
 
+/* The lines of S (its last newline dropped), each wrapped with STYLE: all of them, or the first
+ * (KEEP_START) or last N with a hint where the others were. */
+static int cm_section(tui_lines *out, const char *style, const char *s, size_t cols, size_t n, int keep_start,
+                      const char *noun) {
+    size_t len = s ? strlen(s) : 0, count = 0, skip, shown = 0;
+    const char *p;
+    int rc = 0;
+    while (len > 0 && s[len - 1] == '\n') {
+        len--;
+    }
+    if (len == 0) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        count += s[i] == '\n';
+    }
+    count++;
+    skip = n && count > n && !keep_start ? count - n : 0;
+    if (skip) {
+        char hint[96];
+        (void)snprintf(hint, sizeof hint, "... (%zu earlier %s, ctrl+o to expand)", skip, noun);
+        rc |= add_wrapped(out, DIM, hint, strlen(hint), cols, "  ");
+    }
+    p = s;
+    for (size_t i = 0; i < count && p < s + len; i++) {
+        const char *nl = memchr(p, '\n', (size_t)(s + len - p));
+        size_t k = nl ? (size_t)(nl - p) : (size_t)(s + len - p);
+        if (i >= skip && (!n || !keep_start || shown < n)) {
+            rc |= add_wrapped(out, style, p, k, cols, "  ");
+            shown++;
+        }
+        p += k + 1;
+    }
+    if (n && keep_start && count > n) {
+        char hint[96];
+        (void)snprintf(hint, sizeof hint, "... (%zu more %s, ctrl+o to expand)", count - n, noun);
+        rc |= add_wrapped(out, DIM, hint, strlen(hint), cols, "  ");
+    }
+    return rc;
+}
+
+int tui_codemode_lines(const tui_tool *t, int expanded, size_t cols, tui_lines *out) {
+    static const char *const marks[] = {"\xe2\x97\x8f", "\xe2\x9c\x93", "\xe2\x9c\x97"};
+    const char *color = t->state == TUI_TOOL_ERROR ? RED : t->state == TUI_TOOL_OK ? GREEN : YELLOW, *output = t->output;
+    char head[160], dur[32];
+    int rc;
+    (void)snprintf(head, sizeof head, "%s%s%s codemode%s", BOLD, color, marks[t->state], RESET);
+    rc = tui_lines_add(out, head, strlen(head));
+    rc |= cm_section(out, tui_fg(TUI_T_TOOL_OUTPUT), t->content, cols, expanded ? 0 : 10, 1, "lines");
+    if (t->calls && *t->calls) {
+        rc |= tui_lines_add(out, "", 0);
+        rc |= cm_section(out, DIM, t->calls, cols, expanded ? 0 : 8, 0, "calls");
+    }
+    /* Pi drops the "Script completed\nWall time N seconds\nOutput:\n" header. */
+    if (output && strncmp(output, "Script ", 7) == 0) {
+        const char *o = strstr(output, "\nOutput:\n");
+        output = o ? o + 9 : output;
+    }
+    if (t->state != TUI_TOOL_PENDING && output && *output) {
+        rc |= tui_lines_add(out, "", 0);
+        rc |= cm_section(out, t->state == TUI_TOOL_ERROR ? tui_fg(TUI_T_ERROR) : tui_fg(TUI_T_TOOL_OUTPUT), output, cols,
+                         expanded ? 0 : 5, 1, "lines");
+    }
+    if (t->ms >= 0) {
+        char line[64];
+        tui_fmt_duration(t->ms, dur, sizeof dur);
+        (void)snprintf(line, sizeof line, "%s %s", t->state == TUI_TOOL_PENDING ? "Elapsed" : "Took", dur);
+        rc |= add_wrapped(out, DIM, line, strlen(line), cols, "  ");
+    }
+    return rc ? -1 : 0;
+}
+
 int tui_tool_lines(const tui_tool *t, int expanded, size_t cols, tui_lines *out) {
     static const char *const marks[] = {"\xe2\x97\x8f", "\xe2\x9c\x93", "\xe2\x9c\x97"};
     const char *color = t->state == TUI_TOOL_ERROR ? RED : t->state == TUI_TOOL_OK ? GREEN : YELLOW;
@@ -299,6 +371,9 @@ int tui_tool_lines(const tui_tool *t, int expanded, size_t cols, tui_lines *out)
     size_t limit, shown, hidden = 0, from = 0;
     int bash = strcmp(t->name, "bash") == 0, rc = 0;
     char dur[32];
+    if (strcmp(t->name, "codemode") == 0) {
+        return tui_codemode_lines(t, expanded, cols, out);
+    }
     if (str_add(&h, marks[t->state], strlen(marks[t->state])) || str_add(&h, " ", 1)) {
         return -1;
     }

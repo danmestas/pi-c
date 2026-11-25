@@ -506,3 +506,109 @@ if [ -n "${SERVER:-}" ]; then
     printf 'PASS: a pic ask leaves another conversation'"'"'s unfinished request alone\n'
 fi
 
+
+# A tool calling tools (pic_tool_hooks.call; PIC_TEST_NESTED's "nest", replay-unsafe): its inner
+# calls are journaled under it (pic_nested_effect), and a crash at any nested boundary leaves the
+# calling call unknown with its inner calls listed, never run again. Round 1: an unsafe command
+# that counts in the ledger, then a read; round 2: another counted command. One after another,
+# so which call a crash point meets is fixed.
+printf 'tool raw nest {"rounds":[[{"tool":"bash","input":{"command":"echo one >> %s/ledger; echo one"}},{"tool":"read","input":{"path":"notes.txt"}}],[{"tool":"bash","input":{"command":"echo two >> %s/ledger2; echo two"}}]]}\ntext done\n' \
+    "$T" "$T" > "$T/nest.script"
+"$PIC" settings toolExecution sequential
+nested_case() { # nested_case POINT LEDGER LEDGER2 PARENT_STATE NESTED_STATES [LISTING]
+    name=nest-$(printf '%s' "$1" | tr ':' '-')
+    fresh "$name"
+    : > "$T/ledger2"
+    printf 'hello\n' > "$WS/notes.txt"
+    pic submit job-1 'make notes' > /dev/null
+    if [ "$1" = none ]; then
+        PIC_TEST_NESTED=1 pic run --script "$T/nest.script" || fail "$name: run"
+    else
+        if env PIC_TEST_NESTED=1 PIC_CRASH_AT="$1" "$PIC" --db "$DB" --workspace "$WS" run --script "$T/nest.script" \
+            2>/dev/null; then fail "$name: no crash"; fi
+        PIC_TEST_NESTED=1 pic run --script "$T/nest.script" || fail "$name: resume"
+    fi
+    pic check > /dev/null || fail "$name: integrity check"
+    pic dump | grep -q '^submission 1 job-1 answered ' || fail "$name: not answered"
+    pic dump | grep -q "^effect 1 .* nest $4 safe=0 " || fail "$name: calling effect not $4: $(pic dump | grep '^effect')"
+    got=$(sqlite3 "$DB" "SELECT group_concat(state, ' ') FROM (SELECT state FROM pic_nested_effect ORDER BY position)")
+    [ "$got" = "$5" ] || fail "$name: inner calls '$got', expected '$5'"
+    [ "$(lines)" = "$2" ] || fail "$name: first command ran $(lines) times, expected $2"
+    [ "$(wc -l < "$T/ledger2" | tr -d ' ')" = "$3" ] || fail "$name: second command ran, expected $3"
+    if [ -n "${6:-}" ]; then
+        sqlite3 "$DB" "SELECT result FROM pic_effect WHERE id = 1" | grep -qF "$6" ||
+            fail "$name: result does not list '$6': $(sqlite3 "$DB" 'SELECT result FROM pic_effect WHERE id = 1')"
+        sqlite3 "$DB" "SELECT body FROM pic_entry WHERE kind = 'tool_result'" | grep -qF "$6" || fail "$name: tool_result does not list '$6'"
+    fi
+    printf 'PASS: %s\n' "$name"
+}
+nested_case none 1 1 done 'done done done'
+nested_case after-started:1 0 0 unknown '' 'outcome unknown'
+nested_case after-nested-intent:1 0 0 unknown 'skipped skipped' '1. bash: not run'
+nested_case after-nested-gate:1 0 0 unknown 'skipped skipped' '2. read: not run'
+nested_case after-nested-started:1 0 0 unknown 'unknown skipped' '1. bash: outcome unknown, not re-run'
+nested_case after-nested-exec:1 1 0 unknown 'unknown skipped' '1. bash: outcome unknown, not re-run'
+nested_case after-nested-result:1 1 0 unknown 'done skipped' '1. bash: finished'
+nested_case after-nested-started:2 1 0 unknown 'done unknown' '2. read: outcome unknown'
+nested_case after-nested-result:2 1 0 unknown 'done done' '2. read: finished'
+nested_case after-nested-intent:2 1 0 unknown 'done done skipped' '3. bash: not run'
+nested_case after-nested-started:3 1 0 unknown 'done done unknown' '3. bash: outcome unknown'
+nested_case after-nested-exec:3 1 1 unknown 'done done unknown' '3. bash: outcome unknown'
+nested_case after-nested-result:3 1 1 unknown 'done done done' '3. bash: finished'
+nested_case after-exec:1 1 1 unknown 'done done done' '3. bash: finished'
+nested_case after-result:1 1 1 done 'done done done'
+"$PIC" settings --unset toolExecution
+
+# The calling call in a reply's parallel batch runs in a forked child, which asks pic to run its
+# inner calls (toolpar's C frame); a crash in pic while one runs settles it the same way.
+fresh nest-par
+printf 'tool raw nest {"rounds":[[{"tool":"bash","input":{"command":"echo one >> %s/ledger; echo one"}}]]}\tbash echo top\ntext done\n' \
+    "$T" > "$T/nestpar.script"
+pic submit job-1 'make notes' > /dev/null
+if env PIC_TEST_NESTED=1 PIC_CRASH_AT=after-nested-exec:1 "$PIC" --db "$DB" --workspace "$WS" run --script "$T/nestpar.script" \
+    2>/dev/null; then fail "nest-par: no crash"; fi
+PIC_TEST_NESTED=1 pic run --script "$T/nestpar.script" || fail "nest-par: resume"
+pic check > /dev/null || fail "nest-par: integrity check"
+pic dump | grep -q '^submission 1 job-1 answered ' || fail "nest-par: not answered"
+pic dump | grep -q '^effect 1 .* nest unknown safe=0 ' || fail "nest-par: calling effect: $(pic dump | grep '^effect')"
+pic dump | grep -q '^nested 1 1.1 bash unknown safe=0 ' || fail "nest-par: inner call: $(pic dump | grep '^nested')"
+[ "$(lines)" = 1 ] || fail "nest-par: the inner command ran $(lines) times"
+printf 'PASS: nest-par: an inner call of a call in a parallel batch\n'
+
+# Hooks: PreToolUse fires for each inner call with the caller's id as parent_tool_use_id and may
+# deny it; ordinary PostToolUse hooks fire for each inner call too; a required PostToolUse hook
+# runs on the calling call's own result only.
+fresh nest-hooks
+printf 'hello\n' > "$WS/notes.txt"
+mkdir -p "$HOME/.pic"
+cat > "$T/pre.sh" <<HOOK
+#!/bin/sh
+in=\$(cat); printf '%s\n' "\$in" >> "$T/pre.log"
+case \$in in *'"tool_name":"Bash"'*denyme*) echo 'not that one' >&2; exit 2 ;; esac
+exit 0
+HOOK
+cat > "$T/post.sh" <<HOOK
+#!/bin/sh
+in=\$(cat); printf '%s %s\n' "\$1" "\$in" >> "$T/post.log"
+HOOK
+chmod +x "$T/pre.sh" "$T/post.sh"
+cat > "$HOME/.pic/hooks.json" <<HOOK
+{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "$T/pre.sh"}]}],
+ "PostToolUse": [{"hooks": [{"type": "command", "command": "$T/post.sh ordinary"},
+                            {"type": "command", "command": "$T/post.sh required", "required": true}]}]}}
+HOOK
+printf 'tool raw nest {"rounds":[[{"tool":"bash","input":{"command":"echo denyme"}},{"tool":"read","input":{"path":"notes.txt"}}]]}\ntext done\n' \
+    > "$T/nesthooks.script"
+pic submit job-1 'make notes' > /dev/null
+PIC_TEST_NESTED=1 pic run --script "$T/nesthooks.script" || fail "nest-hooks: run"
+pic check > /dev/null || fail "nest-hooks: integrity check"
+[ "$(grep -c '"parent_tool_use_id":"toolu_fake_0_0"' "$T/pre.log")" = 2 ] || fail "nest-hooks: PreToolUse without the parent id: $(cat "$T/pre.log")"
+[ "$(sqlite3 "$DB" "SELECT state || ' ' || result FROM pic_nested_effect WHERE position = 1")" = 'skipped not that one' ] ||
+    fail "nest-hooks: the deny did not skip the inner call: $(sqlite3 "$DB" 'SELECT * FROM pic_nested_effect')"
+sqlite3 "$DB" "SELECT result FROM pic_effect WHERE id = 1" | grep -q '^1.1 bash error: not that one' || fail "nest-hooks: the caller did not get the deny"
+[ "$(grep -c '^ordinary .*"tool_name":"Read".*"parent_tool_use_id":"toolu_fake_0_0"' "$T/post.log")" = 1 ] ||
+    fail "nest-hooks: no ordinary PostToolUse for the inner read: $(cat "$T/post.log")"
+[ "$(grep -c '^required ' "$T/post.log")" = 1 ] && grep -q '^required .*"tool_name":"nest"' "$T/post.log" ||
+    fail "nest-hooks: the required PostToolUse hook did not run on the caller's result alone: $(cat "$T/post.log")"
+rm -f "$HOME/.pic/hooks.json"
+printf 'PASS: inner calls get PreToolUse and ordinary PostToolUse with their parent; required hooks the caller only\n'

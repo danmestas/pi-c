@@ -19,7 +19,7 @@ read, write or edit runs again, and a finished call keeps its one result. Esc, C
 `abort` abort every running call. Calls on the same file wait for each other in call order when
 either changes it (Pi queues only edits and writes to one file; pic also keeps a read of that file
 in its place). `pic settings toolExecution sequential` (or Tool execution in `/settings`) runs the
-calls one by one instead.
+calls one by one instead. A [codemode](codemode.md) script's calls run the same way.
 
 ## Search ignores nothing
 

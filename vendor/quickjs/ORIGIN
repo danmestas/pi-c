@@ -1,0 +1,7 @@
+Fabrice Bellard's QuickJS, release 2026-06-04 (https://bellard.org/quickjs/,
+quickjs-2026-06-04.tar.xz, SHA-256
+b376e839b322978313d929fd20663b11ba58b75df5a46c126dd19ea2fa70ad2a). The engine's files only,
+copied byte for byte: quickjs.c, cutils.c, dtoa.c, libregexp.c, libunicode.c, their headers,
+LICENSE and VERSION. Not quickjs-libc.c, qjs.c or qjsc.c: the codemode worker gives scripts no
+files, network, timers or OS access. SHA256SUMS pins every file. Replace to update, never edit.
+MIT license in LICENSE.

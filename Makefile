@@ -83,7 +83,7 @@ help:
 PIC_SRC := src/store.c src/prune.c src/trash.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/filelog.c src/rewind.c src/listings.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/rpc_core.c src/settings.c src/inbox.c src/wake.c src/monitor.c src/goal.c src/attach.c src/peer.c src/noise.c src/remote.c src/doctor.c src/folder.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/tui/panel.c src/tui/modelpanel.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/toolpar.c src/toolreg.c src/search.c src/bash.c src/context.c src/prompts.c src/verify.c src/update.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/gemini.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/provider_gemini.c src/http.c src/net.c src/xfer.c src/cred.c src/keyhealth.c src/keyprobe.c src/oauth.c src/oauth_openai.c src/oauth_openrouter.c src/webpush.c \
-	src/model.c src/models.c src/endpoints.c src/endpoints_fetch.c src/mcp.c src/mcp_wire.c src/mcp_stdio.c src/toolsearch.c src/transform.c src/help.c src/main.c
+	src/model.c src/models.c src/endpoints.c src/endpoints_fetch.c src/mcp.c src/mcp_wire.c src/mcp_stdio.c src/codemode.c src/jsengine_quickjs.c src/toolsearch.c src/transform.c src/help.c src/main.c
 # Everything the generated pic.c is made from besides the .c list: every internal header and .inc.
 # The wildcard misses the two generated .inc on a clean tree, so they are named.
 PIC_HDR := $(wildcard src/*.h src/tui/*.h src/*.inc src/tui/*.inc) src/changelog.inc src/manual.inc
@@ -93,6 +93,11 @@ PIC_HDR := $(wildcard src/*.h src/tui/*.h src/*.inc src/tui/*.inc) src/changelog
 # prerequisite, so a clean tree builds it first.
 src/changelog.inc: CHANGELOG.md tools/changelog-inc.sh
 	sh tools/changelog-inc.sh CHANGELOG.md > $@.tmp && mv -f $@.tmp $@
+
+# PIC_SRC, one per line, for the Fil-C run (tools/remote/payload.sh), which builds pic from it as
+# make does. Generated, never committed.
+src/pic-src.txt: Makefile
+	printf '%s\n' $(PIC_SRC) > $@.tmp && mv -f $@.tmp $@
 
 # pic help's topics: docs/manual and docs/reference, compiled in the same way.
 src/manual.inc: $(wildcard docs/manual/*.md docs/reference/*.md) tools/manual-inc.sh
@@ -143,7 +148,8 @@ PIC_WARN := -std=c11 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion \
 # compilers accept the flag silently. _GNU_SOURCE is what glibc needs to
 # declare strptime (Darwin ignores it; it has _DARWIN_C_SOURCE already).
 PIC_WARN += -Wno-format-truncation -D_GNU_SOURCE
-PIC_INC := -Isrc -isystem $(PIC_VENDOR) -isystem vendor/zlib -isystem vendor/qrcodegen -DHAVE_LIBFOSSIL_CONFIG_H
+PIC_INC := -Isrc -isystem $(PIC_VENDOR) -isystem vendor/zlib -isystem vendor/qrcodegen -isystem vendor/quickjs \
+	-DHAVE_LIBFOSSIL_CONFIG_H
 PIC_SAN := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
 PIC_LIBS := -lm -lpthread
 PIC_ZLIB := adler32 compress crc32 deflate inffast inflate inftrees trees uncompr zutil
@@ -173,10 +179,24 @@ build/pic/dev/vendor/qrcodegen/%.o: vendor/qrcodegen/%.c
 	@mkdir -p $(@D)
 	$(CC) $(PIC_SAN) -w -c -o $@ $<
 
+# Bellard's QuickJS (vendor/quickjs): the codemode tool's JavaScript engine, which runs only in its
+# own worker process. Its Makefile builds it with -fwrapv and these two defines.
+PIC_QJS := quickjs cutils dtoa libregexp libunicode
+PIC_QJSFLAGS := -w -fwrapv -D_GNU_SOURCE -DCONFIG_VERSION=\"$(shell cat vendor/quickjs/VERSION)\"
+build/pic/release/vendor/quickjs/%.o: vendor/quickjs/%.c
+	@mkdir -p $(@D)
+	$(CC) -O2 $(PIC_QJSFLAGS) -c -o $@ $<
+
+build/pic/dev/vendor/quickjs/%.o: vendor/quickjs/%.c
+	@mkdir -p $(@D)
+	$(CC) $(PIC_SAN) $(PIC_QJSFLAGS) -c -o $@ $<
+
 PIC_REL_V := build/pic/release/vendor/sqlite3.o build/pic/release/vendor/libfossil.o \
-	$(PIC_ZLIB:%=build/pic/release/vendor/zlib/%.o) build/pic/release/vendor/qrcodegen/qrcodegen.o
+	$(PIC_ZLIB:%=build/pic/release/vendor/zlib/%.o) build/pic/release/vendor/qrcodegen/qrcodegen.o \
+	$(PIC_QJS:%=build/pic/release/vendor/quickjs/%.o)
 PIC_DEV_V := build/pic/dev/vendor/sqlite3.o build/pic/dev/vendor/libfossil.o \
-	$(PIC_ZLIB:%=build/pic/dev/vendor/zlib/%.o) build/pic/dev/vendor/qrcodegen/qrcodegen.o
+	$(PIC_ZLIB:%=build/pic/dev/vendor/zlib/%.o) build/pic/dev/vendor/qrcodegen/qrcodegen.o \
+	$(PIC_QJS:%=build/pic/dev/vendor/quickjs/%.o)
 
 # BearSSL makes no system call of its own: net.c seeds it and gives it the date.
 PIC_BRFLAGS := -w -Ivendor/bearssl/inc -Ivendor/bearssl/src -DBR_RDRAND=0 -DBR_USE_URANDOM=0 \
@@ -462,6 +482,17 @@ test-sqlite3: build/pic/sqlite3
 pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
+# The no-OS build's codemode: QuickJS in pic's own process (PIC_CODEMODE_INPROC), since such a
+# platform has no processes to put a worker in. The same sources and engine, in a build of its own.
+build/pic/inproc/pic.o: build/pic/release/pic.c
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) -O2 -DPIC_CODEMODE_INPROC $(PIC_INC) $(PIC_NET_INC) -c -o $@ build/pic/release/pic.c
+
+build/pic/inproc/pic: build/pic/inproc/pic.o $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
+	$(CC) -O2 -o $@ build/pic/inproc/pic.o $(PIC_REL_V) build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
+
+pic-inproc: build/pic/inproc/pic
+
 # Tests and benchmarks never touch the real ~/.pic: a private HOME, no network catalog.
 test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-cred test-keyhealth test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
 test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
@@ -487,7 +518,7 @@ PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pi
 	bash:test/pic/bash.sh chat:test/pic/chat.sh export_pi:test/pic/export_pi.sh import_claude:test/pic/import_claude.sh \
 	catalog:test/pic/catalog.sh cost:test/pic/cost.sh slash:test/pic/slash.sh projects:test/pic/projects.sh \
 	prompts:test/pic/prompts.sh skills:test/pic/skills.sh hooks!:test/pic/hooks.sh guard!:test/pic/guard.sh tui!:test/tui/tui.sh paste:test/tui/paste.sh themes:test/tui/themes.sh search:test/tui/search.sh settings:test/tui/settings.sh replies:test/tui/replies.sh mouse!:test/tui/mouse.sh links!:test/tui/links.sh \
-	provider!:test/pic/provider.sh bench!:test/pic/bench.sh ps:test/pic/ps.sh print:test/pic/print.sh modelchoice:test/pic/modelchoice.sh sessionmodel:test/pic/sessionmodel.sh authcmd!:test/pic/authcmd.sh keyexpiry!:test/pic/keyexpiry.sh endpoints!:test/pic/endpoints.sh toolset:test/pic/toolset.sh \
+	provider!:test/pic/provider.sh bench!:test/pic/bench.sh ps:test/pic/ps.sh print:test/pic/print.sh modelchoice:test/pic/modelchoice.sh sessionmodel:test/pic/sessionmodel.sh authcmd!:test/pic/authcmd.sh keyexpiry!:test/pic/keyexpiry.sh endpoints!:test/pic/endpoints.sh toolset:test/pic/toolset.sh codemode!:test/pic/codemode.sh \
 	creds!:test/pic/creds.sh keysource!:test/pic/keysource.sh keys!:test/pic/keys.sh probes!:test/pic/probes.sh footerclick!:test/tui/footerclick.sh keyprompt!:test/tui/keyprompt.sh auth!:test/tui/auth.sh mcptui:test/tui/mcp.sh keyprobe:test/tui/keyprobe.sh modelpick:test/tui/modelchoice.sh lastmodel:test/tui/lastmodel.sh oauth!:test/pic/oauth.sh rpc:test/pic/rpc.sh help:test/pic/help.sh parallel!:test/pic/parallel.sh shared!:test/pic/shared.sh \
 	rewind!:test/pic/rewind.sh registry!:test/pic/registry.sh mcp!:test/pic/mcp.sh toolsearch!:test/pic/toolsearch.sh grapevine!:test/pic/grapevine.sh remote!:test/pic/remote.sh agent!:test/pic/remote-agent.sh rc!:test/tui/rc.sh wake!:test/pic/wake.sh monitor!:test/pic/monitor.sh goal!:test/pic/goal.sh loop!:test/tui/loop.sh update!:test/tui/update.sh autoupdate:test/pic/autoupdate.sh
 PIC_SCRIPT_NAMES := $(foreach e,$(PIC_SCRIPTS),$(subst !,,$(firstword $(subst :, ,$(e)))))
@@ -501,7 +532,7 @@ run-$(1)-rel: build/pic/release/pic build/pic/fake_server build/pic/fake_mcp bui
 endef
 $(foreach e,$(PIC_SCRIPTS),$(eval $(call pic_script_rules,$(subst !,,$(firstword $(subst :, ,$(e)))),$(lastword $(subst :, ,$(e))),$(if $(findstring !,$(firstword $(subst :, ,$(e)))),--no-faults))))
 
-.PHONY: $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev test-pic-run
+.PHONY: $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev test-pic-run run-engines pic-inproc
 test-pic:
 	@rm -rf $(PIC_LOGDIR) && mkdir -p $(PIC_LOGDIR)
 	$(MAKE) -k -j$(JOBS) test-pic-run PIC_RELAY_DIR="$(PIC_RELAY_DIR)" PIC_NODE="$(PIC_NODE)"
@@ -533,7 +564,11 @@ test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a build/pic/release/
 	sh test/pic/tiers.sh
 	sh test/pic/tiers.sh --selftest
 
-test-pic-run: test-docs test-amal test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
+# The same codemode scripts on QuickJS in its worker (the release build) and in process (the no-OS shape).
+run-engines: build/pic/release/pic build/pic/inproc/pic build/pic/sqlite3
+	@$(PIC_RUN) engines $(PIC_REL_ENV) PIC_INPROC="$(CURDIR)/build/pic/inproc/pic" sh test/pic/codemode_engines.sh
+
+test-pic-run: run-engines test-docs test-amal test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)

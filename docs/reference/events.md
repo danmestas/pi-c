@@ -13,9 +13,9 @@ one JSON object with a `type`.
 | `message_start` | a message starts; a user message from elsewhere carries `origin` (`remote:DEVICE` for a phone, or an inbox sender) |
 | `message_update` | streamed text or thinking; `pic attach` sends the text (not thinking) of a reply another pic is streaming |
 | `message_end` | a message is complete |
-| `tool_execution_start` | a tool call starts |
-| `tool_execution_update` | a tool call's partial output |
-| `tool_execution_end` | a tool call's result |
+| `tool_execution_start` | a tool call starts; a call a codemode script made carries `parentToolCallId`, its script's call, and the id `SCRIPT/N` |
+| `tool_execution_update` | a tool call's partial output (`parentToolCallId` as above) |
+| `tool_execution_end` | a tool call's result (`parentToolCallId` as above) |
 | `auto_retry_start` | a failed reply request will be retried |
 | `credential_locked` | pic's, RPC mode: the model's key is sealed in the credential store, which is locked; `provider`; the prompt or compaction fails at once, and `unlock` opens the store |
 | `key_failure` | pic's, with `--hold-key-failures`: a reply was refused for its key; `request`, `provider`, `credential`, `label`, `state` (invalid, credit, limited), `status`, `until`, `errorMessage`; the request stays unfinished |
