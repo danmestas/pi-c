@@ -2,8 +2,8 @@
 
 Status: signed off 2026-11-24 (the proposal, with the owner's answers, is at
 https://artifacts.craftdesign.group/v/JPi1WSWo57ggWxSnlNBtW#55b0e7bfbb4fe47e8b1ba9a173a7749e230ed87432e0dacceb5570c0dfb079b2).
-Step 1, the record and `/loop`, built 2026-11-24. Steps 2 to 4 (pic remote and the phone,
-`/monitor`, `/goal` with the stop policy and the model's tool) follow.
+Step 1, the record and `/loop`, built 2026-11-24; step 2, pic remote and the phone, built
+2026-11-24. Steps 3 and 4 (`/monitor`, `/goal` with the stop policy and the model's tool) follow.
 
 ## The shape
 
@@ -30,18 +30,20 @@ commit.
 
 A fire is a prompt with `streamingBehavior` `followUp`: with a request running it is a follow-up
 and becomes the next request; with none, a pic run takes it up as a request keyed
-`inbox:wake:ID:N`. Its text is the prompt under one bracketed line naming the loop, its interval
-and its run, and saying it was not typed just now; a fire that stands for missed runs says how
-many, and the last says it is the last.
+`inbox:wake:ID:N`. Its text is the prompt, then one bracketed line naming the loop, its interval
+and its run, and saying it was not typed just now (after the prompt, so a conversation a loop
+began is titled by the prompt); a fire that stands for missed runs says how many, and the last
+says it is the last.
 
 ## Who keeps time
 
 No timer. Whoever has the journal open asks what is due (`pic_wake_due`): a read first, then a fire
-per due wake. The terminal interface asks every 2 seconds through `get_wakes` with `fire: true`; a
-running request's inbox poll asks for its own conversation, so a due loop becomes its follow-up
-without starting anything; `pic loop fire` asks once. pic remote will ask for every journal it
-serves (step 2). With no pic running, nothing fires, and the list says "not firing" once a wake is
-90 seconds overdue.
+per due wake. The terminal interface asks through `get_wakes` with `fire: true`, every 2 seconds
+while its conversation has loops and every 15 otherwise; a running request's inbox poll asks for
+its own conversation, so a due loop becomes its follow-up without starting anything; `pic loop
+fire` asks once; `pic remote` asks for every journal it serves every 5 seconds, so loops fire with
+the terminal closed. With no pic running, nothing fires, and the list says "not firing" once a
+wake is 90 seconds overdue.
 
 After firing, a conversation with a fire pending and no lease held gets a `pic run --session` in a
 session of its own (`pic_peer_start` in `src/peer.c`, registered by the composition root as the
@@ -86,7 +88,16 @@ an interval and a due time; a wake not active has a reason. Fault point `wake_fi
 before the fire's commit, 2 just after. `test/pic/wake.sh` crashes at both and at `inbox_wake`,
 and counts the provider's requests to show each fire ran once.
 
+## The phone
+
+[The protocol](remote-protocol.md) (amendment "Loops") carries `get_wakes`, `pause_wake`,
+`resume_wake`, `stop_wake` and `pause_wakes` as pic's own commands to a conversation, answered by
+`pic remote` from the journal; the list of conversations carries each one's `loops`; a loop that
+comes to need the person is one notification, found by the change time of its row past the newest
+`pic remote` had seen when it started, so a restart repeats nothing.
+
 ## Not built here
 
 `pic send --wake`, the cost estimate from the price (the confirming line says the context's tokens),
-the cache-lifetime note on intervals, and the mock-up round for the list and the phone.
+the cache-lifetime note on intervals, the notification's own Resume and Stop actions (a tap opens
+the conversation, where they are), and the mock-up round for the list and the phone.

@@ -2349,7 +2349,7 @@ static int print_wakes(pic_store *s, const char *session, int all, int json, con
 /* pic loop: loops (wake.h). [--session ID] [EVERY] PROMPT starts one (in a new conversation without
  * --session); alone, the list ([--all] the ended too, [--json]); pause, resume or stop ID; fire: what
  * is due now, as the terminal and pic remote do on their own. The narrow open: no lease. */
-static int loop_command(const char *db, const char *workspace, int argc, char **argv) {
+static int loop_command(const char *db, const char *workspace, const char *model, int argc, char **argv) {
     const char *session = NULL;
     int json = 0, all = 0, k = 0, rc = 1;
     pic_store s;
@@ -2417,6 +2417,7 @@ static int loop_command(const char *db, const char *workspace, int argc, char **
         w.prompt = text;
         w.every_ms = every;
         w.creator = "cli";
+        w.model = model;
         if ((rc = pic_wake_create(&s, &w, &id, sid, sizeof sid)) != 0) {
             fprintf(stderr, "pic: %s\n", s.err);
             rc = 1;
@@ -4676,7 +4677,7 @@ int main(int argc, char **argv) {
         return send_message_command(db, argc - i - 1, argv + i + 1);
     }
     if (i < argc && strcmp(argv[i], "loop") == 0) {
-        return loop_command(db, workspace, argc - i - 1, argv + i + 1);
+        return loop_command(db, workspace, model, argc - i - 1, argv + i + 1);
     }
     if (i < argc && (strcmp(argv[i], "remote-control") == 0 || strcmp(argv[i], "rc") == 0)) {
         return remote_command(argv[0], db, workspace, argc - i - 1, argv + i + 1);

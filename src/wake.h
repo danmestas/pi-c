@@ -36,6 +36,7 @@ typedef struct {
     const char *prompt;   /* what each fire sends */
     long long every_ms;   /* a loop's interval; 0: PIC_WAKE_SELF_PACED_MS */
     const char *creator;  /* "user" (the terminal), "cli", "remote:DEVICE", "model" */
+    const char *model;    /* "provider/id" its runs use while the conversation has run none (NULL: the default) */
 } pic_wake_new;
 
 /* Makes W, due at once. 0 with its id in *ID and its conversation in SESSION_OUT; 1 refused

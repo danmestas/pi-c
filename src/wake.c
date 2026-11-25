@@ -167,7 +167,8 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
     }
     if (sqlite3_prepare_v2(s->db,
                            "INSERT INTO pic_wake(session_id, kind, prompt, every_ms, state, creator, due_ms, created_ms,"
-                           " expires_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, ?6, ?7, ?6)",
+                           " expires_ms, updated_ms, options) VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, ?6, ?7, ?6,"
+                           " CASE WHEN ?8 IS NOT NULL THEN json_object('model', ?8) END)",
                            -1, &q, NULL) != SQLITE_OK) {
         rc = wake_sql_fail(s);
         pic_rollback(s);
@@ -180,6 +181,9 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
     sqlite3_bind_text(q, 5, w->creator ? w->creator : "user", -1, SQLITE_STATIC);
     sqlite3_bind_int64(q, 6, now);
     sqlite3_bind_int64(q, 7, now + PIC_WAKE_EXPIRY_MS);
+    if (w->model && *w->model) {
+        sqlite3_bind_text(q, 8, w->model, -1, SQLITE_STATIC);
+    }
     rc = sqlite3_step(q);
     sqlite3_finalize(q);
     if (rc != SQLITE_DONE) {
@@ -245,6 +249,10 @@ int pic_wake_set(pic_store *s, long long id, const char *action, const char *why
         expires = sqlite3_column_int64(q, 1);
     }
     sqlite3_finalize(q);
+    if (state[0] && strcmp(state, "ended") == 0 && strcmp(action, "stop") == 0) { /* stopped already: the same answer */
+        pic_rollback(s);
+        return 0;
+    }
     if (!state[0] || strcmp(state, "ended") == 0) {
         pic_rollback(s);
         (void)snprintf(s->err, sizeof s->err, state[0] ? "it has ended" : "no such loop, monitor or goal");
@@ -369,7 +377,7 @@ static char *wake_message(pic_store *s, long long id, long long every, long long
     }
     if (sqlite3_prepare_v2(s->db,
                            "SELECT json_object('type', 'prompt', 'streamingBehavior', 'followUp', 'message',"
-                           " ?1 || char(10) || char(10) || ?2)",
+                           " ?2 || char(10) || char(10) || ?1)",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, head, -1, SQLITE_STATIC);
         sqlite3_bind_text(q, 2, prompt, -1, SQLITE_STATIC);
@@ -829,6 +837,7 @@ static int rpc_create_wake(pic_rpc_call *c) {
         w.prompt = prompt;
         w.every_ms = ms;
         w.creator = "user";
+        w.model = c->model;
         rc = pic_wake_create(&s, &w, &id, sid, sizeof sid);
         if (rc != 0) {
             (void)snprintf(c->err, sizeof c->err, "%s", s.err);
