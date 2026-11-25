@@ -367,6 +367,7 @@ if [ "$FAULTS" = 1 ]; then
     nr=$((nr + 1))
     RO="$T/remote$nr.out"
     PIC_TEST_RC_QUIET_MS=1500 PIC_TEST_RC_STALL_MS=1500 PIC_TEST_RC_STALL_FILE="$T/stall" PIC_TEST_RC_PAGE=2 \
+        PIC_TEST_RC_SLOW_PHASE="Phone One's command get_wakes:4000" \
         "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
     RP=$!
     bg $RP
@@ -478,6 +479,17 @@ EOS
         sleep 0.05
     done
     printf 'PASS: a stuck loop is logged with what it was doing, and status says stalled until it moves\n'
+
+    # A stall inside a named phase (PIC_TEST_RC_SLOW_PHASE sleeps in it) is logged with that phase,
+    # the phone and the command, and how long ago the phase began.
+    script "$T/ph1" <<EOS
+cmd k-wakes-000000001 {"type":"command","session":"$SESS","key":"k-wakes-000000001","payload":{"type":"get_wakes"}}
+expect "command":"get_wakes"
+EOS
+    done_ok $PR "slow phase"
+    grep -q "stalled: the loop has been stuck for [0-9]* s; its last phase, named [0-9]* s ago: answering Phone One's command get_wakes" "$RO" ||
+        fail "slow phase: $(grep stalled "$RO")"
+    printf 'PASS: a stall is logged with the phase it is in, the phone and the command, and since when\n'
     kill "$RP"
     gone "$RP"
     remote

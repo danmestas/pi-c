@@ -52,6 +52,7 @@ PIC_TEST_RC_REKEY_MS test seam: how old a remote session is before bye asks it t
 PIC_TEST_RC_SEEN_MS test seam: how often pic remote writes a connected phone's last-seen time again (dev builds only)
 PIC_TEST_RC_QUIET_MS test seam: how long pic remote waits for a record while a phone is on screen before reconnecting its stream (dev builds only)
 PIC_TEST_RC_STALL_MS test seam: how long a pic remote loop tick runs before the watchdog logs a stall and status says stalled (dev builds only)
+PIC_TEST_RC_SLOW_PHASE test seam: TEXT:MS, pic remote sleeps MS once in the first loop phase whose name has TEXT, to test the stall log (dev builds only)
 PIC_TEST_RC_STALL_FILE test seam: pic remote's loop is held while this file exists, so a test can make it stall (dev builds only)
 PIC_TEST_RC_PAGE test seam: the most journal entries one pic remote follow pass sends (dev builds only)
 PIC_TEST_RC_PUSH_HTTP test seam: pic remote takes a push subscription at http://127.0.0.1, the tests' push service (dev builds only)
