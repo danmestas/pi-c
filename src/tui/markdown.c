@@ -1143,12 +1143,24 @@ static int render_table(const span *L, size_t a, size_t b, size_t w, const tui_m
     int rc = 0;
     istate st = {0};
     border = 3 * ncols + 1;
-    if (w < border + ncols || ncols == 0) { /* too narrow for a stable table: the raw lines */
-        for (size_t i = a; i < b && rc == 0; i++) {
-            md_sb t = {0};
-            md_sb_add(&t, L[i].p, L[i].n);
-            rc = add_text(out, &t, w, c->links);
-            free(t.p);
+    if (ncols == 0) {
+        return 0;
+    }
+    if (w < border + ncols) { /* too narrow for a table: each row as "Header: cell" lines */
+        for (size_t r = 1; r <= nrows && rc == 0; r++) {
+            size_t got = split_row(L[a + 1 + r], rs, MAX_COLS);
+            for (size_t k = 0; k < ncols && k < got && rc == 0; k++) {
+                md_sb t = {0};
+                sb_puts(&t, BOLD);
+                inl(&t, hs[k].p, hs[k].n, c, base, st, 0);
+                sb_puts(&t, ": " RESET);
+                inl(&t, rs[k].p, rs[k].n, c, base, st, 0);
+                rc = add_text(out, &t, w, c->links);
+                free(t.p);
+            }
+            if (rc == 0 && r < nrows) {
+                rc = tui_lines_add(out, "", 0) != 0 ? -1 : 0;
+            }
         }
         return rc;
     }
@@ -1425,20 +1437,33 @@ int tui_markdown(const char *text, size_t len, size_t cols, const tui_md_opts *o
     return rc;
 }
 
-size_t tui_markdown_block_len(const char *s) {
-    size_t pos = 0;
-    int in_fence = 0, seen = 0;
+/* The complete line at pos (ending in a newline): its span, and the position after it; 0 when the
+ * text there is unfinished. */
+static size_t next_line(const char *s, size_t pos, span *l) {
+    const char *nl = strchr(s + pos, '\n');
+    if (!nl) {
+        return 0;
+    }
+    *l = (span){s + pos, (size_t)(nl - (s + pos))};
+    return (size_t)(nl - s) + 1;
+}
+
+/* Where the first finished block ends (see tui_markdown_block_len). *wait: the text so far ends in
+ * a table that is still arriving, or in a line that may become its header. */
+static size_t block_end(const char *s, int *wait) {
+    size_t pos = 0, nxt;
+    int in_fence = 0, seen = 0, last_pipe = 0;
     char fch = 0;
     size_t fcnt = 0;
+    span l;
+    *wait = 0;
     while (s[pos]) {
-        const char *nl = strchr(s + pos, '\n');
-        span l;
         char ch;
         size_t cnt, info;
-        if (!nl) {
-            return 0;
+        if (!(nxt = next_line(s, pos, &l))) {
+            break;
         }
-        l = (span){s + pos, (size_t)(nl - (s + pos))};
+        last_pipe = 0;
         if (in_fence) {
             if (fence_close(l, fch, fcnt)) {
                 in_fence = 0;
@@ -1450,14 +1475,46 @@ size_t tui_markdown_block_len(const char *s) {
             seen = 1;
         } else if (blank(l)) {
             if (seen) {
-                return (size_t)(nl - s) + 1;
+                return nxt;
             }
         } else {
+            span pair[2];
             seen = 1;
+            last_pipe = memchr(l.p, '|', l.n) != NULL;
+            pair[0] = l;
+            if (last_pipe && next_line(s, nxt, &pair[1]) && table_at(pair, 2, 0)) {
+                size_t at = next_line(s, nxt, &pair[1]); /* past the delimiter row */
+                for (;;) { /* the rows: a table ends at the first line that is not one */
+                    span row;
+                    size_t after = at < strlen(s) ? next_line(s, at, &row) : 0;
+                    if (!after) {
+                        *wait = 1;
+                        return 0;
+                    }
+                    if (blank(row)) {
+                        return after;
+                    }
+                    if (!memchr(row.p, '|', row.n)) {
+                        return at;
+                    }
+                    at = after;
+                }
+            }
         }
-        pos = (size_t)(nl - s) + 1;
+        pos = nxt;
     }
+    *wait = !in_fence && last_pipe && !strchr(s + pos, '\n');
     return 0;
+}
+
+size_t tui_markdown_block_len(const char *s) {
+    int wait;
+    return block_end(s, &wait);
+}
+
+int tui_markdown_table_open(const char *s) {
+    int wait;
+    return block_end(s, &wait) == 0 && wait;
 }
 
 int tui_markdown_line(const char *line, size_t len, int *fence, size_t cols, const tui_md_opts *o, tui_lines *out) {

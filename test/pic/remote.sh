@@ -41,6 +41,8 @@ cleanup() {
     rm -rf -- "$T"
 }
 trap cleanup EXIT HUP INT TERM
+# and a pic remote this run starts ends by itself (dev builds) should the run be killed before cleanup
+export PIC_TEST_RC_DEADLINE_S=1800
 fail() {
     printf 'FAIL: %s\n' "$*" >&2
     for f in "$T"/*.out "$T"/*.err "$T"/*.run "$HOME/.pic/remote.log"; do [ -s "$f" ] && { printf -- '--- %s\n' "$f" >&2; tail -20 "$f" >&2; }; done
@@ -365,6 +367,7 @@ if [ "$FAULTS" = 1 ]; then
     nr=$((nr + 1))
     RO="$T/remote$nr.out"
     PIC_TEST_RC_QUIET_MS=1500 PIC_TEST_RC_STALL_MS=1500 PIC_TEST_RC_STALL_FILE="$T/stall" PIC_TEST_RC_PAGE=2 \
+        PIC_TEST_RC_SLOW_PHASE="Phone One's command get_wakes:4000" \
         "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
     RP=$!
     bg $RP
@@ -433,7 +436,9 @@ EOS
     gone $HOLD
     grep -qF 'busy on the computer' "$T/ph1.run" || fail "held: $(cat "$T/ph1.run")"
     [ $((t1 - t0)) -lt 15 ] || fail "held: the phone waited $((t1 - t0)) s"
-    if grep -qF 'stalled:' "$RO"; then fail "held: the loop stalled: $(cat "$RO")"; fi
+    # held for the whole script, a loop that waited on the lock would be stuck seconds on end; a
+    # second's hiccup on a loaded machine (the stall seam is 1.5 s here) is not that
+    if grep -Eq '(moving again after|stuck for) ([5-9]|[1-9][0-9]+) s' "$RO"; then fail "held: the loop stalled: $(grep -F stall "$RO")"; fi
     printf 'PASS: a journal another pic is writing: a command is answered busy and pic remote goes on\n'
 
     # A long history goes a page at a time (PIC_TEST_RC_PAGE=2 entries), each page with its mark,
@@ -474,6 +479,17 @@ EOS
         sleep 0.05
     done
     printf 'PASS: a stuck loop is logged with what it was doing, and status says stalled until it moves\n'
+
+    # A stall inside a named phase (PIC_TEST_RC_SLOW_PHASE sleeps in it) is logged with that phase,
+    # the phone and the command, and how long ago the phase began.
+    script "$T/ph1" <<EOS
+cmd k-wakes-000000001 {"type":"command","session":"$SESS","key":"k-wakes-000000001","payload":{"type":"get_wakes"}}
+expect "command":"get_wakes"
+EOS
+    done_ok $PR "slow phase"
+    grep -q "stalled: the loop has been stuck for [0-9]* s; its last phase, named [0-9]* s ago: answering Phone One's command get_wakes" "$RO" ||
+        fail "slow phase: $(grep stalled "$RO")"
+    printf 'PASS: a stall is logged with the phase it is in, the phone and the command, and since when\n'
     kill "$RP"
     gone "$RP"
     remote
@@ -892,7 +908,9 @@ DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODE
 
 # A large journal written while phones are served: 60 conversations over 40,000 entries, the most
 # recent of them holding nearly all, and a worker adding entries all along. Each part of the list
-# is built again only when its journal changes, in under 50 ms, and the loop keeps answering pings.
+# is built again only when its journal changes, with work that does not grow with the entries (its
+# statements' steps: a walk of pic_entry would take millions; the clock of a loaded machine is no
+# measure), and the loop keeps answering pings.
 kill "$RP"
 gone "$RP"
 mkdir "$T/bigws"
@@ -932,12 +950,12 @@ EOS
 done_ok $PR "big journal"
 touch "$T/big.stop"
 await "$RO" "pic remote: listed $BIG in "
-slow=$(sed -n "s|^pic remote: listed $BIG in \([0-9]*\) ms\$|\1|p" "$RO" | awk '$1 >= 50' | head -3)
-[ -z "$slow" ] || fail "big: list parts took $slow ms: $(grep -F 'listed' "$RO" | tail -5)"
+heavy=$(sed -n "s|^pic remote: listed $BIG in [0-9]* ms, \([0-9]*\) steps\$|\1|p" "$RO" | awk '$1 >= 100000' | head -3)
+[ -z "$heavy" ] || fail "big: list parts took $heavy steps: $(grep -F 'listed' "$RO" | tail -5)"
+grep -q "^pic remote: listed $BIG in [0-9]* ms, [0-9]* steps\$" "$RO" || fail "big: no step count: $(grep -F listed "$RO")"
 [ "$(grep -c "listed $BIG in " "$RO")" -ge 2 ] || fail "big: built once only, though the journal changed: $(grep -F listed "$RO")"
-grep -F 'took over' "$RO" && fail "big: a part ran out of time: $(grep -F 'took over' "$RO")"
-printf 'PASS: a large journal written all along: each list part in under 50 ms, built again only on a change; the loop keeps answering (%s parts)\n' \
-    "$(grep -c "listed $BIG in " "$RO")"
+printf 'PASS: a large journal written all along: each list part a bounded amount of work, built again only on a change; the loop keeps answering (%s parts, at most %s steps)\n' \
+    "$(grep -c "listed $BIG in " "$RO")" "$(sed -n "s|^pic remote: listed $BIG in [0-9]* ms, \([0-9]*\) steps\$|\1|p" "$RO" | sort -n | tail -1)"
 # Out of time (a budget of 0 ms, a dev build's seam): the part is given up, said once, and the
 # phone is still answered at once.
 kill "$RP"

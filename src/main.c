@@ -4998,6 +4998,7 @@ int main(int argc, char **argv) {
         workspace = cwd;
     }
     (void)pic_mcp_register(workspace); /* the MCP servers' tools, from their saved lists (mcp.c) */
+    pic_inbox_starter(pic_peer_wake, workspace); /* a prompt sent as a run let go gets the next run */
     /* A missing workspace would otherwise be recorded as a permanent tool error. */
     if (stat(workspace, &st) != 0 || !S_ISDIR(st.st_mode)) {
         fprintf(stderr, "pic: workspace is not a directory: %s\n", workspace);
