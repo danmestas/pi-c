@@ -1607,7 +1607,10 @@ int pic_mcp_register(const char *workspace) {
         t->def.by_default = mcp_on;
         t->def.run = mcp_run;
         t->def.state = t;
-        (void)pic_tool_register(&t->def);
+        if (pic_tool_register(&t->def) == 0 && mcp_reg_rows[t->server].exposure &&
+            strcmp(mcp_reg_rows[t->server].exposure, "deferred") == 0) {
+            (void)pic_tool_defer(&t->def); /* declared only once tool_search returns it (toolsearch.c) */
+        }
     }
     return (int)mcp_reg_ntools;
 }

@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 57 |
-| bundled | 80 |
+| bundled | 82 |
 | client | 40 |
 | root | 1 |
 | data | 6 |
@@ -204,6 +204,8 @@ Generated; do not edit between the markers.
 | `src/toolreg.c` | core | - | durability | the tool registry: each tool's schema, replay safety, tier and executor, and the tools in play |
 | `src/toolreg.h` | core | - | durability | tool registry interface |
 | `src/tools.c` | core | - | pi | the executor and core's tools: read, bash, edit and write |
+| `src/toolsearch.c` | bundled | tool | pi | tool_search: BM25 over deferred MCP tools, declaring the matches for later requests |
+| `src/toolsearch.h` | bundled | tool | pi | tool_search interface |
 | `src/transform.c` | core | - | durability | neutral content form: id rewriting and content shapes, by the registered adapter's rules |
 | `src/trash.c` | core | - | durability | deleted conversations: hidden by a row, restored, and purged keeping the journal's invariants |
 | `src/tree.c` | core | - | durability | the conversation tree over entries |

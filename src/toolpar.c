@@ -335,10 +335,21 @@ static void child_main(const char *workspace, const pic_par_call *c, int fd, pid
     pic_tool_output output = {NULL, 0};
     struct pic_tool_image image = {NULL, NULL, 0, 0, 0};
     const pic_tool_hooks *h = c->hooks;
-    pic_tool_hooks mine = {h->exec_seconds, child_started, NULL, h->plan, h->plan_len, h->output_name,
-                           h->output ? &output : NULL, h->fetch ? child_fetch : NULL, h->image ? &image : NULL,
-                           h->partial ? child_partial : NULL, NULL, h->proc_kind, h->journal, h->effect, h->input,
-                           h->call ? child_call : NULL, NULL, h->nested};
+    pic_tool_hooks mine = {.exec_seconds = h->exec_seconds,
+                           .started = child_started,
+                           .plan = h->plan,
+                           .plan_len = h->plan_len,
+                           .output_name = h->output_name,
+                           .output = h->output ? &output : NULL,
+                           .fetch = h->fetch ? child_fetch : NULL,
+                           .image = h->image ? &image : NULL,
+                           .partial = h->partial ? child_partial : NULL,
+                           .proc_kind = h->proc_kind,
+                           .journal = h->journal,
+                           .effect = h->effect,
+                           .input = h->input,
+                           .call = h->call ? child_call : NULL,
+                           .nested = h->nested};
     tp_buf b = {NULL, 0, 0, 0};
     int is_error = 0;
     char *result, flag;

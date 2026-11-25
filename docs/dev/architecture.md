@@ -146,6 +146,29 @@ across calls. Its tools are `sequential`, so a reply's calls to it run in pic it
 on one process kept for the rest of the request and stopped at exit (stdin closed, then SIGTERM and
 SIGKILL to its group); it is reported to `pic ps` as kind `mcp`.
 
+A server saved with exposure `deferred` has its tools marked deferred in the registry
+(`pic_tool_defer`): they run and are chosen by the tool flags like any tool, but
+`pic_toolset_schemas` leaves them out of the tools a session freezes, and a deferred tool is in play
+whatever a plain `--tools` list names unless `--exclude-tools` or an `mcp__` entry removes it.
+
+### tool_search
+
+Tier: bundled (`src/toolsearch.c`), on the tool registry. Clock: pi. Record: an effect per call, and
+`pic_tool_reveal(effect_id, ordinal, name)` rows in the result's transaction. Default: on when some
+registered tool is deferred.
+
+`tool_search` is replay-safe and `sequential`, so it runs in pic itself, one call at a time. It
+ranks the deferred tools in play with Pi's BM25 (names weigh three times a term's IDF; a query that
+is a tool's name ranks it first), skipping those already declared on the branch
+(`pic_tool_hooks.declared`, from the journal), and hands the names it found back in
+`pic_tool_hooks.reveal`. `run_effect` writes them as `pic_tool_reveal` rows in the same transaction
+as the result, so a crash leaves both or neither. `pic_session_text(..., "tools")`, which every
+adapter's request reads, appends the schema of each tool revealed by an effect on the branch (the
+chain of entries from the conversation's head, so a fork made after a search has it and one made
+before does not) to the session's frozen tools, in the order they were revealed, and skips names
+already there or no longer registered. The frozen `pic_session.tools` is never rewritten, and a
+revealed tool's schema is read from the registry when the request is built.
+
 `/mcp` (`src/tui/app.c`) is the settings panel's frame with rows from `get_mcp_servers`. It
 reconnects through a `pic mcp list` child, so a slow server never holds the screen, and asks
 `set_mcp_server_enabled`, `remove_mcp_server` and `add_mcp_server` in process; the interface never

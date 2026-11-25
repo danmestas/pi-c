@@ -309,6 +309,14 @@ typedef struct {
     const char *journal;
     long long effect;
     const char *input;
+    /* tool_search: the deferred tools already declared on this call's branch, one name per line
+     * (malloc'd), or NULL for none or not known. */
+    char *(*declared)(void *ctx);
+    void *declared_ctx;
+    /* tool_search: the deferred tools this call declares for the requests after it, one name per
+     * line, in ->data (malloc'd; the caller frees it). Journaled in the result's transaction
+     * (pic_tool_reveal), so a branch declares exactly what its results revealed. NULL: not kept. */
+    struct pic_tool_output *reveal;
     /* A tool that calls tools (codemode): runs the N calls of one round as calls nested in this
      * one, after this call has started, each validated, journaled and hooked as the loop does a
      * call of the model's, at once where they may run together; returns once every one has its

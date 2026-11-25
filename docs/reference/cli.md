@@ -247,7 +247,7 @@ See [remote control](../manual/remote-control.md) for the relay.
   failed `refresh` keeps the list and exits 1.
 - `pic mcp add NAME URL | NAME --url URL | NAME -- COMMAND [ARGS...]`, with `--transport`/`-t`
   http or stdio, `--header`/`-H` "Name: value" or Name=value, `--env`/`-e` NAME=value, `--cwd DIR`,
-  `--bearer-token-env-var NAME`, `--timeout SECONDS`, `--description TEXT`, `--exposure MODE`,
+  `--bearer-token-env-var NAME`, `--timeout SECONDS`, `--description TEXT`, `--exposure MODE` (`direct`, `deferred`, `codemode` or `hidden`),
   `--scope`/`-s` user or local; `pic mcp add JSON` (an `mcpServers` snippet), `pic mcp add-json
   NAME JSON`: save an MCP server, sealing its headers and environment, and list its tools ([MCP
   servers](../manual/mcp.md)). `pic mcp list` connects to each and exits 1 when one is not
