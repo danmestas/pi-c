@@ -50,6 +50,7 @@
 #include "tui/remote.h"
 #include "remote.h"
 #include "doctor.h"
+#include "update.h"
 #include "folder.h"
 #include "toolreg.h"
 #include "wake.h"
@@ -665,6 +666,8 @@ static void print_usage(FILE *out) {
           "  pic login PROVIDER | logout PROVIDER | keys | auth reset [--yes]\n"
           "  pic settings [KEY [VALUE] | --unset KEY] | trust [yes | no]\n"
           "  pic prompts | skills | hooks | ps [--all] | usage --by-trial|--by-tool|--lapse | prune | bug TEXT\n"
+          "  pic update [--status]      build and test trunk, then install it over this pic\n"
+          "  pic update [--status]      build and test trunk, then install it over this pic\n"
           "  pic help [TOPIC]           the manual and reference: pic help lists the topics\n"
           "\n"
           "options:\n"
@@ -4755,6 +4758,14 @@ int main(int argc, char **argv) {
     }
     if (i < argc && strcmp(argv[i], "doctor") == 0 && (argc - i == 1 || (argc - i == 2 && strcmp(argv[i + 1], "--json") == 0))) {
         return pic_doctor(db, json_events || argc - i == 2);
+    }
+    if (i < argc && strcmp(argv[i], "update") == 0) {
+        char me[PATH_MAX];
+        const pic_platform *pf = pic_platform_get();
+        if (!pf->self_path || pf->self_path(me, sizeof me) != 0) {
+            (void)snprintf(me, sizeof me, "%s", "");
+        }
+        return pic_update_main(me, argc - i - 1, argv + i + 1);
     }
     if (i < argc && strcmp(argv[i], "attach") == 0) {
         pic_store_role("pic attach", 1); /* a follower: it ends when a newer pic waits to migrate */

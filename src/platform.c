@@ -1373,10 +1373,54 @@ fail:
     return -1;
 }
 
+/* platform.h run_program: its own process group, so a timeout takes the whole build with it. */
+static int host_run_program(const char *const *argv, const char *dir, const char *out, int append, int seconds, int *status) {
+    uint64_t deadline = seconds > 0 ? host_mono_ns() + (uint64_t)seconds * 1000000000ull : 0;
+    int st = 0, timed_out = 0;
+    pid_t pid = fork();
+    if (pid < 0) {
+        return -1;
+    }
+    if (pid == 0) {
+        int dn = open("/dev/null", O_RDONLY), fd = open(out, O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC), 0600);
+        (void)setpgid(0, 0);
+        if (fd < 0 || dn < 0 || (dir && chdir(dir) != 0)) {
+            _exit(126);
+        }
+        (void)dup2(dn, 0);
+        (void)dup2(fd, 1);
+        (void)dup2(fd, 2);
+        execvp(argv[0], (char *const *)(void *)(uintptr_t)argv);
+        _exit(127);
+    }
+    (void)setpgid(pid, pid);
+    for (;;) {
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid) {
+            break;
+        }
+        if (w < 0 && errno != EINTR) {
+            return -1;
+        }
+        if (deadline && host_mono_ns() >= deadline && !timed_out) {
+            timed_out = 1;
+            (void)kill(-pid, SIGKILL);
+        }
+        (void)poll(NULL, 0, 100);
+    }
+    if (timed_out) {
+        (void)kill(-pid, SIGKILL);
+        *status = 124;
+    } else {
+        *status = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+    }
+    return 0;
+}
+
 static const pic_platform plat_host = {
     host_wall_ns, host_mono_ns, host_entropy, host_lock, host_unlock, pic_input_read_host, pic_input_list_host, NULL,
     host_secret_key, host_secret_keep, host_secret_drop, host_watch, host_watch_clear, host_watch_end, host_login_agent,
-    host_self_path, host_file_stamp, host_file_users, host_key_command,
+    host_self_path, host_file_stamp, host_file_users, host_key_command, host_run_program,
 };
 
 static const pic_platform *plat_current = &plat_host;

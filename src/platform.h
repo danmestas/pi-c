@@ -113,6 +113,12 @@ typedef struct pic_platform {
      * err (the first line of what it wrote to stderr, or why: its exit status, no output, ten seconds
      * without an answer). NULL: this platform starts no processes, and such a key is refused. */
     int (*key_command)(const char *command, char *out, size_t cap, char *err, size_t errcap);
+    /* Runs the program ARGV (looked up on PATH) in directory DIR (NULL: here), with nothing on stdin and its
+     * standard output and error written to the file OUT, appended to when APPEND and else replaced. It waits
+     * at most SECONDS (0: without limit); then the program and what it started are killed. 0 with the exit
+     * status in *STATUS (124 when it timed out, 128 and the signal when it died of one), or -1 when it cannot
+     * be started. pic update builds and tests with it. NULL: this platform starts no programs. */
+    int (*run_program)(const char *const *argv, const char *dir, const char *out, int append, int seconds, int *status);
 } pic_platform;
 
 /* This machine's: POSIX clocks, getentropy, flock, the filesystem. */
