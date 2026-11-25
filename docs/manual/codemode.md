@@ -100,6 +100,16 @@ pic runs one script at a time.
 - Ctrl-C ends a running script with `Script aborted`, and the calls it was waiting on with it.
 - A script waiting on a promise that can never settle fails at once.
 
+## On a build without processes
+
+A build of pic for a platform with no processes runs scripts on Micro QuickJS, in pic's own process,
+and its codemode description says so. The script API is the same, but the language is ES5 with
+`for...of` over arrays and `**`: write `var` and `function`. It has no `let` or `const`, arrow
+functions, template literals, destructuring, spread, optional chaining, classes, `Map`, `Set`,
+promises, `async` or `await`, and few of the newer library methods (`Object.entries`, `Array.from`,
+`find`, `includes`, `startsWith`, `padStart`); `Date` has only `Date.now()`. A script that uses them
+fails with a `SyntaxError` or `TypeError`. `parallel()` still runs calls at once.
+
 ## After a crash
 
 A script is never run again. When pic dies while one runs, the next pic records its outcome as

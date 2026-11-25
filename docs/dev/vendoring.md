@@ -23,6 +23,21 @@ context pointer and a 2-bit id in one integer (`realm_and_id`, the lazily made p
 Fil-C refuses to read through the pointer made back from it. musl (zig cc, static, aarch64) builds
 and runs it unchanged.
 
+## Micro QuickJS
+
+The no-OS build's engine (`vendor/mquickjs`, commit 7dbcb77 of github.com/bellard/mquickjs, MIT),
+in `make pic-micro` (`build/pic/micro/pic`), which compiles `src/jsengine_micro.c` in place of
+`src/jsengine_quickjs.c` and runs codemode's scripts in pic's own process. Its standard library is
+C tables that `vendor/mquickjs/mquickjs_build.c` makes at build time from
+`tools/codemode-mqjs-stdlib.c` (the vendored `mqjs_stdlib.c` without console, print, load, gc and
+timers, with codemode's `__host`), as mquickjs's own Makefile does; `mquickjs_atom.h` comes from the
+same tool. It adds about 320 KB to the binary. To update, copy the files `ORIGIN` lists, rewrite
+`ORIGIN` and `SHA256SUMS`, carry any change to `mqjs_stdlib.c` into the derived file, and run
+`make test-pic`. It supports ES5 with `for...of` over arrays, `**` and getters; not `let`, `const`,
+arrow functions, template literals, destructuring, spread, classes, promises or `async`
+([codemode](../manual/codemode.md#on-a-build-without-processes)). Like QuickJS, it stops under Fil-C
+at its tagged values (in `JS_NewContext`).
+
 ## libfossil and SQLite
 
 Re-vendor on every libfossil cut:

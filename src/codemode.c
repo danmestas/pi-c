@@ -83,6 +83,7 @@ static void cm_put(cm_buf *b, const void *src, size_t n) {
 
 static void cm_puts(cm_buf *b, const char *s) { cm_put(b, s, strlen(s)); }
 
+#ifndef PIC_CODEMODE_MICRO /* the worker's frames */
 static void cm_put_u64(cm_buf *b, uint64_t v) { cm_put(b, &v, sizeof v); }
 
 static void cm_put_bytes(cm_buf *b, const void *src, size_t n) {
@@ -180,6 +181,8 @@ static char *cm_get_bytes(cm_rd *r, size_t *len) {
     }
     return out;
 }
+
+#endif
 
 static long long cm_now_ms(void) {
     struct timespec t;
@@ -485,6 +488,11 @@ void pic_codemode_prepare(void) {
         }
     }
     cm_puts(&desc, cm_intro);
+    if (!pic_js_async()) {
+        cm_puts(&desc, "\n- Scripts run on Micro QuickJS: ES5 with for...of and **. No let or const, arrow functions, template "
+                       "literals, destructuring, spread, classes, Map, Set, async, await or promises: write `var` and "
+                       "`function`.");
+    }
     if (k) {
         const char *ns = NULL;
         cm_puts(&desc, "\n\nNested tools:");

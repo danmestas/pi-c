@@ -477,6 +477,42 @@ test-sqlite3: build/pic/sqlite3
 pic: build/pic/release/pic
 pic-dev: build/pic/dev/pic
 
+# The no-OS build's engine, Micro QuickJS (vendor/mquickjs), in a build of its own: codemode runs
+# it in pic's own process (PIC_CODEMODE_MICRO, src/jsengine_micro.c in place of jsengine_quickjs.c).
+# Its standard library is C tables made at build time from tools/codemode-mqjs-stdlib.c by
+# vendor/mquickjs/mquickjs_build.c, as mquickjs's own Makefile makes them.
+PIC_MQJS := mquickjs cutils dtoa libm
+PIC_MICRO_SRC := $(subst src/jsengine_quickjs.c,src/jsengine_micro.c,$(PIC_SRC))
+PIC_MICRO_V := build/pic/release/vendor/sqlite3.o build/pic/release/vendor/libfossil.o \
+	$(PIC_ZLIB:%=build/pic/release/vendor/zlib/%.o) build/pic/release/vendor/qrcodegen/qrcodegen.o \
+	$(PIC_MQJS:%=build/pic/micro/vendor/%.o)
+build/pic/micro/stdlib-gen: tools/codemode-mqjs-stdlib.c vendor/mquickjs/mquickjs_build.c vendor/mquickjs/mquickjs_build.h
+	@mkdir -p $(@D)
+	$(CC) -O1 -w -Ivendor/mquickjs -o $@ tools/codemode-mqjs-stdlib.c vendor/mquickjs/mquickjs_build.c
+
+build/pic/micro/mquickjs_atom.h: build/pic/micro/stdlib-gen
+	build/pic/micro/stdlib-gen -a > $@.tmp && mv -f $@.tmp $@
+
+build/pic/micro/codemode_stdlib.h: build/pic/micro/stdlib-gen
+	build/pic/micro/stdlib-gen > $@.tmp && mv -f $@.tmp $@
+
+build/pic/micro/vendor/%.o: vendor/mquickjs/%.c build/pic/micro/mquickjs_atom.h
+	@mkdir -p $(@D)
+	$(CC) -O2 -w -D_GNU_SOURCE -Ibuild/pic/micro -Ivendor/mquickjs -c -o $@ $<
+
+build/pic/micro/pic.c: $(PIC_MICRO_SRC) $(PIC_HDR) tools/amalgamate.sh
+	@mkdir -p $(@D)
+	sh tools/amalgamate.sh $(PIC_MICRO_SRC) > $@.tmp && mv -f $@.tmp $@
+
+build/pic/micro/pic.o: build/pic/micro/pic.c build/pic/micro/codemode_stdlib.h
+	$(CC) $(PIC_WARN) -O2 -DPIC_CODEMODE_MICRO $(PIC_INC) $(PIC_NET_INC) -isystem vendor/mquickjs -isystem build/pic/micro \
+		-c -o $@ build/pic/micro/pic.c
+
+build/pic/micro/pic: build/pic/micro/pic.o $(PIC_MICRO_V) build/pic/release/vendor/libbearssl.a
+	$(CC) -O2 -o $@ build/pic/micro/pic.o $(PIC_MICRO_V) build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
+
+pic-micro: build/pic/micro/pic
+
 # Tests and benchmarks never touch the real ~/.pic: a private HOME, no network catalog.
 test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-cred test-keyhealth test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
 test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
@@ -516,7 +552,7 @@ run-$(1)-rel: build/pic/release/pic build/pic/fake_server build/pic/fake_mcp bui
 endef
 $(foreach e,$(PIC_SCRIPTS),$(eval $(call pic_script_rules,$(subst !,,$(firstword $(subst :, ,$(e)))),$(lastword $(subst :, ,$(e))),$(if $(findstring !,$(firstword $(subst :, ,$(e)))),--no-faults))))
 
-.PHONY: $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev test-pic-run
+.PHONY: $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev test-pic-run run-engines pic-micro
 test-pic:
 	@rm -rf $(PIC_LOGDIR) && mkdir -p $(PIC_LOGDIR)
 	$(MAKE) -k -j$(JOBS) test-pic-run PIC_RELAY_DIR="$(PIC_RELAY_DIR)" PIC_NODE="$(PIC_NODE)"
@@ -548,7 +584,11 @@ test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a build/pic/release/
 	sh test/pic/tiers.sh
 	sh test/pic/tiers.sh --selftest
 
-test-pic-run: test-docs test-amal test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
+# The same codemode scripts on QuickJS (the release build) and Micro QuickJS (the micro build).
+run-engines: build/pic/release/pic build/pic/micro/pic build/pic/sqlite3
+	@$(PIC_RUN) engines $(PIC_REL_ENV) PIC_MICRO="$(CURDIR)/build/pic/micro/pic" sh test/pic/codemode_engines.sh
+
+test-pic-run: run-engines test-docs test-amal test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)

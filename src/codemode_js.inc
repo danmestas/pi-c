@@ -131,7 +131,7 @@ static const char *const cm_prelude_js[] = {
     "        var head = error.message ? error.name + \": \" + error.message : String(error.name);\n"
     "        var frames = typeof error.stack === \"string\" ? error.stack.split(\"\\n\").filter(function (l) {\n",
     "            return l.replace(/\\s+/g, \"\") !== \"\" && l.indexOf(\"codemode-\") < 0 && l.indexOf(\"(native)\") < 0;\n"
-    "        }).map(function (l) { return l.replace(\"<input>\", \"codemode.js\"); }) : [];\n"
+    "        }).map(function (l) { return l.replace(\"<input>\", \"codemode.js\").replace(\"at  (\", \"at <anonymous> (\"); }) : [];\n"
     "        if (frames.length > 20) frames = frames.slice(0, 20).concat([\"    ... \" + (frames.length - 20) + \" more frames\"]);\n"
     "        return [head].concat(frames).join(\"\\n\");\n"
     "    }\n"

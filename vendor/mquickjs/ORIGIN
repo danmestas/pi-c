@@ -1,0 +1,6 @@
+Fabrice Bellard's Micro QuickJS (https://github.com/bellard/mquickjs), commit
+7dbcb772e3370951dda120de9ce38a749b5ca6eb (2026-11-21). The engine's files, copied byte for byte:
+mquickjs.c, cutils.c, dtoa.c, libm.c, mquickjs_build.c, their headers, mqjs_stdlib.c (the mqjs
+shell's standard library, which tools/codemode-mqjs-stdlib.c is derived from) and LICENSE. Not
+mqjs.c, readline*.c or the examples. SHA256SUMS pins every file. Replace to update, never edit.
+MIT license in LICENSE.

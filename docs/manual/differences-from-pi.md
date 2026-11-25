@@ -107,8 +107,8 @@ here.
   (bash its text, not Pi's object), an image read an image block; `store()` keeps values for the
   script only, not across calls; `models` (classifiers, image models) is not there; only the first
   image is attached to the result, and nothing is written to temporary files: the whole of a long
-  output is `pic:output/N`. A pic runs one script at a time, where Pi runs two workers
-  ([codemode](codemode.md)).
+  output is `pic:output/N`. A pic runs one script at a time, where Pi runs two workers. A build for
+  a platform with no processes runs scripts on Micro QuickJS, ES5 only ([codemode](codemode.md)).
 - Pi's RPC mode is reachable only by the process that started it. pic also takes steers, follow-ups
   and aborts from any process (`pic send`) and shows a running conversation to any number of
   watchers (`pic attach`), through the journal; `/remote-control` (`/rc`, Claude Code's name)

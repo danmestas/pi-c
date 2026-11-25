@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 57 |
-| bundled | 80 |
+| bundled | 81 |
 | client | 40 |
 | root | 1 |
 | data | 6 |
@@ -129,6 +129,7 @@ Generated; do not edit between the markers.
 | `src/input.c` | core | - | os | input and path helpers over the OS seam |
 | `src/input.h` | core | - | os | input helpers interface |
 | `src/jsengine.h` | bundled | tool | pi | the JavaScript engine seam codemode runs scripts with: make, evaluate, pump jobs, an interrupt and one host function |
+| `src/jsengine_micro.c` | bundled | tool | vendor | the engine seam on Micro QuickJS, for the no-OS build, in pic's own process |
 | `src/jsengine_quickjs.c` | bundled | tool | vendor | the engine seam on Bellard's QuickJS, for hosted builds, run in codemode's worker process |
 | `src/keyhealth.c` | bundled | credential | vendor | what a provider's refusal means for a key (vendor wording as data rows), and the words and swap choices for a key's state |
 | `src/keyhealth.h` | bundled | credential | vendor | key health interface; the root registers its classifier |
