@@ -107,12 +107,33 @@ static void rmt_log(FILE *f, const char *fmt, ...) {
 static atomic_llong rmt_beat_ms;
 static atomic_llong rmt_stuck_ms; /* the stamp of the tick the watchdog logged as stuck, or 0 */
 static pthread_mutex_t rmt_doing_mu = PTHREAD_MUTEX_INITIALIZER;
-static char rmt_doing_what[96] = "starting";
+static char rmt_doing_what[256] = "starting";
+static long long rmt_doing_ms; /* when the phase was named (mono), under rmt_doing_mu */
 
+/* Names the phase the loop enters: each call that may block is named just before it, with the
+ * journal or phone it is for, so a stall says where it is. */
 static void rmt_doing(const char *what, const char *detail) {
     pthread_mutex_lock(&rmt_doing_mu);
     (void)snprintf(rmt_doing_what, sizeof rmt_doing_what, "%s%s%s", what, detail ? " " : "", detail ? detail : "");
+    rmt_doing_ms = rmt_mono_ms();
     pthread_mutex_unlock(&rmt_doing_mu);
+#ifdef PIC_FAULTS
+    {
+        /* the tests' seam: "TEXT:MS" sleeps MS, once, in the first phase whose name has TEXT */
+        static int slept;
+        const char *v = getenv("PIC_TEST_RC_SLOW_PHASE"), *colon = v ? strrchr(v, ':') : NULL;
+        if (colon && !slept) {
+            char want[128];
+            (void)snprintf(want, sizeof want, "%.*s", (int)(colon - v), v);
+            if (strstr(rmt_doing_what, want)) {
+                long long ms = atoll(colon + 1);
+                struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L};
+                slept = 1;
+                (void)nanosleep(&ts, NULL);
+            }
+        }
+    }
+#endif
 }
 
 static long long rmt_stall_ms(void) {
@@ -135,12 +156,15 @@ static void *rmt_watch_main(void *arg) {
         /* the loop stamps its tick before it takes back the stuck mark: a stamp still unchanged
          * after the mark was looked at is a tick that has not ended */
         if (beat && now - beat > rmt_stall_ms() && atomic_load(&rmt_stuck_ms) != beat && atomic_load(&rmt_beat_ms) == beat) {
-            char what[96];
+            char what[256];
+            long long since;
             pthread_mutex_lock(&rmt_doing_mu);
             (void)snprintf(what, sizeof what, "%s", rmt_doing_what);
+            since = rmt_doing_ms;
             pthread_mutex_unlock(&rmt_doing_mu);
             atomic_store(&rmt_stuck_ms, beat);
-            rmt_log(stdout, "pic remote: stalled: the loop has been stuck for %lld s, %s\n", (now - beat) / 1000, what);
+            rmt_log(stdout, "pic remote: stalled: the loop has been stuck for %lld s; its last phase, named %lld s ago: %s\n",
+                    (now - beat) / 1000, (now - since) / 1000, what);
         }
     }
     return NULL;
@@ -5138,25 +5162,34 @@ static void rmt_serve_tick(rmt_state *st) {
             continue;
         }
         if (d->sess >= 0) {
+            rmt_doing("reading the version of the journal followed for", d->d.name);
             if (d->f && (d->follow_now || rmt_data_version(st->js[d->jx]->s.db) != d->fversion)) {
-                rmt_doing("sending a conversation to", d->d.name);
+                char what[160];
+                (void)snprintf(what, sizeof what, "%s, from %s", d->d.name, st->js[d->jx]->path);
+                rmt_doing("sending a conversation to", what);
                 d->follow_now = 0;
                 rmt_follow_pass(st, d);
             }
             if (d->want_list && !d->list_sent) { /* asked for now; looked at again each second */
+                rmt_doing("checking the conversation list for", d->d.name);
                 rmt_list_check(st, d);
             }
+            rmt_doing("reading the reply as it streams for", d->d.name);
             rmt_live(st, d);
         }
+        rmt_doing("looking at the commands of", d->d.name);
         rmt_commands_poll(st, d);
+        rmt_doing("posting to the relay for", d->d.name);
         (void)rmt_lane_flush(&st->r, &d->lane);
     }
     for (int i = 0; i < st->njs; i++) {
         if (st->js[i]->open) {
+            rmt_doing("looking for finished requests to notify in", st->js[i]->path);
             rmt_push_check(st, st->js[i]);
             rmt_wake_tick(st, st->js[i]);
         }
     }
+    rmt_doing("taking the push service's answers", NULL);
     rmt_push_results(st);
 }
 
@@ -5319,6 +5352,11 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
     memset(&st, 0, sizeof st);
     st.o = o;
     st.lockfd = -1;
+#ifdef PIC_FAULTS
+    if (getenv("PIC_TEST_RC_DEADLINE_S")) { /* the tests' seam: a pic remote a killed test left ends by itself */
+        (void)alarm((unsigned)atoi(getenv("PIC_TEST_RC_DEADLINE_S"))); /* kept across a restart's exec */
+    }
+#endif
     if ((lock = rmt_lock()) < 0) {
         rmt_log(stderr, "%s",
                 lock == -2 ? "pic remote: one is already running for this user\n" : "pic remote: cannot take ~/.pic/remote.lock\n");
@@ -5498,7 +5536,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
         long long stuck;
         atomic_store(&rmt_beat_ms, now);
         stuck = atomic_exchange(&rmt_stuck_ms, 0);
-        rmt_doing("in the loop", NULL);
+        rmt_doing("starting a tick", NULL);
         if (stuck) {
             rmt_log(stdout, "pic remote: the loop is moving again after %lld s\n", (now - stuck) / 1000);
         }
@@ -5526,14 +5564,17 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
         }
         tick_mono = now;
         tick_wall = wall;
+        rmt_doing("writing the status file", NULL);
         rmt_status_tick(&st, &str, 0);
         FD_ZERO(&rs);
         FD_SET(pfd[0], &rs);
+        rmt_doing("waiting on the stream pipe", NULL);
         if (select(pfd[0] + 1, &rs, NULL, NULL, &tv) > 0) {
             for (;;) {
                 int kind, got;
                 unsigned char ch[16], rec[PIC_NOISE_RECORD_CAP];
                 size_t n;
+                rmt_doing("reading the stream pipe", NULL);
                 got = rmt_pipe_read(pfd[0], &kind, ch, rec, &n);
                 if (got <= 0) {
                     if (got < 0) {
@@ -5542,6 +5583,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
                     break;
                 }
                 if (st.offer && memcmp(ch, st.offer->P, 16) == 0) {
+                    rmt_doing("pairing a new phone", NULL);
                     rmt_offer_event(&st, kind, rec, n);
                 } else if (kind == RMT_EV_FRAME) {
                     int di = rmt_dev_by_channel(&st, ch);
@@ -5574,7 +5616,9 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             }
         }
         if (now - last_user >= 1000) { /* devices paired or unpaired meanwhile, new workspaces */
-            long long v = rmt_data_version(pic_userdb(NULL, 0));
+            long long v;
+            rmt_doing("reading the user database's version", NULL);
+            v = rmt_data_version(pic_userdb(NULL, 0));
             last_user = now;
             if (v != st.user_version) {
                 st.user_version = v;
@@ -5587,6 +5631,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             last_list = now;
             for (int i = 0; i < st.ndevs; i++) {
                 if (st.devs[i].alive && st.devs[i].want_list && st.devs[i].list_sent && st.devs[i].sess >= 0) {
+                    rmt_doing("checking the conversation list for", st.devs[i].d.name);
                     rmt_list_check(&st, &st.devs[i]);
                 }
             }
@@ -5608,6 +5653,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
                 (recs - ack_recs >= RMT_ACK_RECORDS || bytes - ack_bytes >= RMT_ACK_BYTES || now - ack_since >= RMT_ACK_MS)) {
                 char path[64];
                 ack_try = now;
+                rmt_doing("acknowledging the stream to the relay", NULL);
                 (void)snprintf(path, sizeof path, "/v1/m/%s/c", st.r.mbx);
                 (void)rmt_call(&st.r, "GET", path, st.r.owner, NULL, 0, NULL, NULL, err, sizeof err);
             }
@@ -5619,13 +5665,17 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             }
             st.r.ack[0] = '\0';
         }
+        rmt_doing("pairing a new phone", NULL);
         rmt_offer_tick(&st);
         if (now - last_yield >= 1000) {
             last_yield = now;
+            rmt_doing("checking for journals to let go", NULL);
             rmt_yield_tick(&st);
         }
+        rmt_doing("checking for a newer pic", NULL);
         if (!rmt_stop && rmt_exe_changed() && rmt_quiet(&st)) {
             const pic_platform *p = pic_platform_get();
+            rmt_doing("starting the newer pic", NULL);
             rmt_restart(&st, mode); /* back only when it failed: not tried again for this file */
             rmt_restart_asked = 0;
             (void)p->file_stamp(rmt_exe, rmt_exe_stamp, sizeof rmt_exe_stamp);

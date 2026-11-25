@@ -6,7 +6,7 @@
 # anything runs. The store must open with no one there (a key in the keychain or the key file),
 # and pic remote --login, which the agent runs, waits for a pairing and leaves quietly when one
 # already runs or the store asks for a passphrase.
-# Usage: test/pic/remote-agent.sh [--no-faults]
+# Usage: test/pic/remote-agent.sh [--no-faults] (the release build: no deadline seam to test)
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-agent.XXXXXX")
@@ -21,6 +21,8 @@ cleanup() {
     rm -rf -- "$T"
 }
 trap cleanup EXIT HUP INT TERM
+# and a pic remote this run starts ends by itself (dev builds) should the run be killed before cleanup
+export PIC_TEST_RC_DEADLINE_S=1800
 fail() {
     printf 'FAIL: %s\n' "$*" >&2
     for f in "$T"/*.out "$T"/*.err "$T/calls"; do [ -s "$f" ] && { printf -- '--- %s\n' "$f" >&2; tail -20 "$f" >&2; }; done
@@ -180,3 +182,15 @@ rc=0
 wait "$WP" || rc=$?
 [ "$rc" = 0 ] || fail "--login: stopped with exit $rc"
 printf 'PASS: pic remote --login waits for a pairing, leaves quietly beside a running one, and stops\n'
+
+# A test killed before its cleanup cannot leave a pic remote behind: with the tests' deadline it
+# ends by itself (dev builds; a release build has no seam).
+if [ "${1:-}" != --no-faults ]; then
+    PIC_TEST_RC_DEADLINE_S=2 "$PIC" remote --login > "$T/dl.out" 2> "$T/dl.err" < /dev/null &
+    WP=$!
+    pids="$pids $WP"
+    await "$T/dl.out" 'waiting'
+    i=0
+    while kill -0 "$WP" 2> /dev/null; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "deadline: pic remote still runs"; sleep 0.05; done
+    printf 'PASS: a pic remote started by a test ends by itself at the tests'"'"' deadline\n'
+fi
