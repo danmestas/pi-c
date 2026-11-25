@@ -687,8 +687,29 @@ void tui_footer_where(const char *ws, const char *home, const char *branch, cons
     (void)snprintf(out, cap, "%s%s", path, rest);
 }
 
+/* The model's end of the footer: "model • level · key X", with the byte range of each part in seg. */
+static void footer_right(const char *model, const char *level, const char *key, char *out, size_t cap, size_t seg[6]) {
+    size_t n = (size_t)snprintf(out, cap, "%s", model);
+    memset(seg, 0, 6 * sizeof seg[0]);
+    n = n < cap ? n : cap - 1;
+    seg[1] = n;
+    if (level && *level) {
+        n += (size_t)snprintf(out + n, cap - n, " \xe2\x80\xa2 ");
+        seg[2] = n;
+        n += (size_t)snprintf(out + n, cap - n, "%s%s", strcmp(level, "off") == 0 ? "thinking " : "", level);
+        seg[3] = n;
+    }
+    if (key && *key) {
+        n += (size_t)snprintf(out + n, cap - n, " \xc2\xb7 ");
+        seg[4] = n;
+        n += (size_t)snprintf(out + n, cap - n, "key %s", key);
+        seg[5] = n;
+    }
+}
+
 void tui_footer_stats(const tui_footer *f, size_t cols, char *out, size_t cap) {
     char left[256], pct[48], tail[256], right[320], num[24];
+    size_t seg[6]; /* byte ranges of the model, level and key in right */
     size_t n = 0, lw, rw, aw = 0;
     double used = f->window > 0 ? 100.0 * (double)f->context / (double)f->window : 0;
     const char *hot = used > 90 ? RED : used > 70 ? YELLOW : NULL;
@@ -727,16 +748,7 @@ void tui_footer_stats(const tui_footer *f, size_t cols, char *out, size_t cap) {
     if (f->expanded) {
         (void)snprintf(tail, sizeof tail, " \xe2\x80\xa2 tools expanded");
     }
-    if (f->level && *f->level) {
-        (void)snprintf(right, sizeof right, "%s \xe2\x80\xa2 %s%s", f->model, strcmp(f->level, "off") == 0 ? "thinking " : "",
-                       f->level);
-    } else {
-        (void)snprintf(right, sizeof right, "%s", f->model);
-    }
-    if (f->key && *f->key) {
-        size_t rn = strlen(right);
-        (void)snprintf(right + rn, sizeof right - rn, " \xc2\xb7 key %s", f->key);
-    }
+    footer_right(f->model, f->level, f->key, right, sizeof right, seg);
     lw = tui_width(left, strlen(left)) + tui_width(pct, strlen(pct)) + tui_width(tail, strlen(tail));
     if (f->alert && *f->alert) { /* the warning keeps its room while the stats fit */
         aw = 2 + tui_width(f->alert, strlen(f->alert));
@@ -748,17 +760,7 @@ void tui_footer_stats(const tui_footer *f, size_t cols, char *out, size_t cap) {
     }
     rw = tui_width(right, strlen(right));
     if (lw + 2 + rw > cols && strchr(f->model, '/')) { /* Pi shows the model's id: the provider goes first */
-        const char *id = strchr(f->model, '/') + 1;
-        if (f->level && *f->level) {
-            (void)snprintf(right, sizeof right, "%s \xe2\x80\xa2 %s%s", id, strcmp(f->level, "off") == 0 ? "thinking " : "",
-                           f->level);
-        } else {
-            (void)snprintf(right, sizeof right, "%s", id);
-        }
-        if (f->key && *f->key) {
-            size_t rn = strlen(right);
-            (void)snprintf(right + rn, sizeof right - rn, " \xc2\xb7 key %s", f->key);
-        }
+        footer_right(strchr(f->model, '/') + 1, f->level, f->key, right, sizeof right, seg);
         rw = tui_width(right, strlen(right));
     }
     (void)str_add(&line, DIM, strlen(DIM));
@@ -790,6 +792,18 @@ void tui_footer_stats(const tui_footer *f, size_t cols, char *out, size_t cap) {
             if (fit == strlen(pct)) {
                 fit = tui_fit(tail, strlen(tail), room);
                 (void)str_add(&line, tail, fit);
+            }
+        }
+    }
+    if (f->hits) {
+        for (int i = 0; i < 6; i++) {
+            f->hits[i] = -1;
+        }
+        for (int i = 0; rw && i < 3; i++) {
+            size_t e = seg[2 * i + 1] < strlen(right) ? seg[2 * i + 1] : strlen(right);
+            if (seg[2 * i] < e) { /* what was cut is not a target */
+                f->hits[2 * i] = (int)(cols - rw + tui_width(right, seg[2 * i]));
+                f->hits[2 * i + 1] = (int)(cols - rw + tui_width(right, e));
             }
         }
     }
