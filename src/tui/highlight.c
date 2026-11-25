@@ -233,6 +233,16 @@ static void lex(out_t *o, const lang_t *L, const char *s, size_t n)
         }
         int was_bol = bol;
         bol = 0;
+        if ((c == 'h' || c == 'f') && (i == 0 || !is_id((unsigned char)s[i - 1])) &&
+            (starts(s + i, n - i, "https://") || starts(s + i, n - i, "http://") || starts(s + i, n - i, "file://"))) {
+            /* a URL is one run: a terminal that finds URLs in its text (Apple's Terminal) sees all of it */
+            while (i < n && !isspace((unsigned char)s[i]) && !strchr("\"'`<>()[]{}|", s[i]))
+                i++;
+            while (i > st && strchr(".,;:!?", s[i - 1]))
+                i--;
+            emit(o, NONE, s + st, i - st);
+            continue;
+        }
         if (L->bc_open && starts(s + i, n - i, L->bc_open)) {
             i += strlen(L->bc_open);
             size_t cl = strlen(L->bc_close);

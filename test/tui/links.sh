@@ -77,6 +77,16 @@ has off "(docs/design/flak.md)" || fail "hyperlinks off: the link's path is not 
 "$PIC" settings --unset hyperlinks > /dev/null
 printf 'PASS: the hyperlinks setting turns them off\n'
 
+# Apple's Terminal has no OSC 8 (it swallows the sequence, so link text is dead) and opens a URL on Cmd-double-click
+# only when the URL itself is on the screen, in one run of text.
+serve apple "sse:$V/links_reply.sse"
+ask 'The end.' | drive apple regular TERM_PROGRAM=Apple_Terminal
+has apple "$esc]8;" && fail "Apple's Terminal got OSC 8"
+has apple "(docs/design/flak.md)" || fail "Apple's Terminal: the link's path is not printed"
+has apple "https://example.com/a/very/long/path/that/wraps/over/several/lines/of/the/s" ||
+    fail "Apple's Terminal: the URL is split by escapes"
+printf "PASS: Apple's Terminal gets the addresses as text, with no OSC 8\n"
+
 TM="/tmp/tmux-501/default,1,0"
 serve old "sse:$V/links_reply.sse"
 ask 'The end.' | drive old regular TMUX="$TM" TERM=tmux-256color TERM_PROGRAM=tmux TERM_PROGRAM_VERSION=3.3a
@@ -112,3 +122,25 @@ grep -qxF "file://$WS/docs/design/flak.md" "$T/opened" || fail "a click on the m
 grep -vxF -e "file://$WS/docs/design/flak.md" -e "https://example.com/a/very/long/path/that/wraps/over/several/lines/of/the/screen/for/sure/yes" \
     "$T/opened" && fail "a click opened something that is not a link on the screen"
 printf 'PASS: fullscreen: a click on a link opens it\n'
+
+# The mouse on in Apple's Terminal: pic still knows where the links are, though it draws no OSC 8; a double click
+# (Cmd-double-click, as Terminal's own) opens a link once.
+rm -f "$T/opened"
+serve appleclick "sse:$V/links_reply.sse"
+"$PIC" settings mouse on > /dev/null
+{
+    printf 'expect pic fake/m\nsend hello\\r\nexpect The end.\nwait 300\n'
+    y=1
+    while [ "$y" -le 22 ]; do
+        printf 'send \\e[<0;6;%sM\nsend \\e[<0;6;%sm\nsend \\e[<0;6;%sM\nsend \\e[<0;6;%sm\n' "$y" "$y" "$y" "$y"
+        y=$((y + 1))
+    done
+    printf 'waitfile $T/opened\nwait 300\nsend /name x\\r\nexpect named x\nsend \\x04\\x04\nexpect pic: conversation\n'
+} | drive appleclick fullscreen T="$T" PIC_TEST_BROWSER="$T/bin/open" TERM_PROGRAM=Apple_Terminal
+"$PIC" settings --unset mouse > /dev/null
+has appleclick "$esc]8;" && fail "Apple's Terminal with the mouse on got OSC 8"
+[ "$(grep -cxF "file://$WS/docs/design/flak.md" "$T/opened")" = 1 ] ||
+    fail "Apple's Terminal: a double click on the markdown link did not open it once: $(cat "$T/opened")"
+grep -vxF -e "file://$WS/docs/design/flak.md" -e "https://example.com/a/very/long/path/that/wraps/over/several/lines/of/the/screen/for/sure/yes" \
+    "$T/opened" && fail "Apple's Terminal: a click opened something that is not a link on the screen"
+printf "PASS: Apple's Terminal with the mouse on: a click opens a link, a double click opens it once\n"

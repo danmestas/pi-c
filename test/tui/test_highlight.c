@@ -125,6 +125,11 @@ int main(void)
        E "2m#include" R " " E "8m<" R "x" E "9m." R "h" E "8m>" R " " E "1m// hi" R "\n" E "1m/* a" R "\n" E "1mb */" R);
     eq("c string escape", "cpp", "\"a\\\"b\"", E "5m\"a\\\"b\"" R);
     eq("shell variable and comment", "bash", "echo $HOME # c", E "2mecho" R " " E "4m$HOME" R " " E "1m# c" R);
+    eq("a URL is one run, so a terminal that finds URLs in its text (Apple's Terminal) sees it whole", "sh",
+       "curl https://x.dev/a-b/c.d?e=1&f=2#g, | jq .",
+       "curl https://x.dev/a-b/c.d?e=1&f=2#g" E "9m," R " " E "8m|" R " jq " E "9m." R);
+    eq("a URL after a paren keeps the paren and stops at the closing one", "python", "f(http://x.dev/a)",
+       E "3mf" R E "9m(" R "http://x.dev/a" E "9m)" R);
     eq("python triple string", "python", "\"\"\"a\nb\"\"\"", E "5m\"\"\"a" R "\n" E "5mb\"\"\"" R);
     eq("python keyword literal", "py", "def f(): pass\nNone",
        E "2mdef" R " " E "3mf" R E "9m(" R E "9m)" R E "8m:" R " " E "2mpass" R "\n" E "2mNone" R);

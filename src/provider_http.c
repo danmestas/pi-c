@@ -260,6 +260,18 @@ static int refresh_auth(const pic_model *m, pic_auth_style auth, char *auth_line
     return rc == 0 ? 1 : -1;
 }
 
+/* A 401 or 403 for a key that comes from a command (cred.h): the command runs again, and a new value
+ * rewrites the auth line. 1 to send again; 0 when it is no such key or printed the same; -1 with err. */
+static int rerun_key(const pic_model *m, pic_auth_style auth, char *auth_line, size_t auth_cap, char *err, size_t errcap) {
+    char key[KEY_CAP];
+    int rc = pic_cred_rerun(m->provider, m->key_env, m->key_literal, key, sizeof key, err, errcap);
+    if (rc == 1) {
+        pic_auth_line(auth, key, auth_line, auth_cap);
+    }
+    pic_cred_wipe(key, sizeof key);
+    return rc;
+}
+
 int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *url, pic_auth_style auth,
                     const char *const *extra, size_t nextra, const char *body, const pic_stream_decoder *dec,
                     char *request_id, size_t request_id_cap, int *retryable, char *err, size_t errcap) {
@@ -316,10 +328,13 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
         }
         pic_sse_free(&sse);
         dec->end(dec->ctx);
-        if (post == 0 && resp.status == 401 && !refreshed) {
+        if (post == 0 && (resp.status == 401 || resp.status == 403) && !refreshed) {
             int again;
             refreshed = 1;
-            if ((again = refresh_auth(m, auth, auth_line, sizeof auth_line, err, errcap)) != 0) {
+            if ((again = resp.status == 401 ? refresh_auth(m, auth, auth_line, sizeof auth_line, err, errcap) : 0) == 0) {
+                again = rerun_key(m, auth, auth_line, sizeof auth_line, err, errcap);
+            }
+            if (again != 0) {
                 if (again < 0) {
                     break;
                 }
@@ -408,10 +423,13 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
             rc = 0;
             break;
         }
-        if (post == 0 && resp.status == 401 && !refreshed) {
+        if (post == 0 && (resp.status == 401 || resp.status == 403) && !refreshed) {
             int again;
             refreshed = 1;
-            if ((again = refresh_auth(m, auth, auth_line, sizeof auth_line, err, errcap)) != 0) {
+            if ((again = resp.status == 401 ? refresh_auth(m, auth, auth_line, sizeof auth_line, err, errcap) : 0) == 0) {
+                again = rerun_key(m, auth, auth_line, sizeof auth_line, err, errcap);
+            }
+            if (again != 0) {
                 free(g.buf);
                 if (again < 0) {
                     break;

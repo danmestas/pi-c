@@ -31,6 +31,11 @@ int pic_peer_running(pic_store *s, const char *conv);
 char *pic_peer_standing(pic_store *s, const char *db, const char *ws, const char *conv, const char *key, int prompt,
                         int *is_error);
 
+/* A pic run for conversation CONV of journal DB in workspace WS, in a session of its own, outliving
+ * this process, its output discarded: the run takes the lease and admits the waiting prompt. The
+ * starter for grapevine.wake and for loops (wake.h). 0 when it was started. */
+int pic_peer_start(const char *db, const char *ws, const char *conv);
+
 /* This executable, which a wake runs as pic run; main sets it once. */
 void pic_peer_self(const char *path);
 

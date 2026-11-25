@@ -480,6 +480,10 @@ static void chat_probe_request(const pic_model *m, pic_probe_request *req) {
 static void chat_probe_read(const pic_model *m, const char *body, pic_key_health *h) {
     chat_probe_kind kind = chat_probe_of(m);
     char v[64], path[64];
+    if (kind == CHAT_PROBE_OPENROUTER && pic_json_get(body, "$.data.expires_at", v, sizeof v) == 0 && v[0] &&
+        strcmp(v, "null") != 0) { /* the key's own expiry, when its owner set one */
+        (void)pic_cred_expiry_parse(v, 0, &h->expires_ms);
+    }
     if (kind == CHAT_PROBE_OPENROUTER && pic_json_get(body, "$.data.limit_remaining", v, sizeof v) == 0) {
         h->remaining = strtod(v, NULL);
         h->has_remaining = 1;

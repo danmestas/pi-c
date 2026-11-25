@@ -19,6 +19,7 @@
 #include "libfossil.h"
 #include "net.h"
 #include "platform.h"
+#include "wake.h"
 
 static long long inbox_now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
 
@@ -305,6 +306,11 @@ int pic_inbox_accept(pic_store *s, const pic_inbox_msg *m, char *key, size_t key
     (void)snprintf(state, state_cap, "%s", refusal ? "refused" : "pending");
     inbox_bell(s, m->session, 1, path, sizeof path);
     return 0;
+}
+
+void pic_inbox_ring(pic_store *s, const char *session) {
+    char path[4096];
+    inbox_bell(s, session, 1, path, sizeof path);
 }
 
 int pic_inbox_status(pic_store *s, const char *key, char *state, size_t cap, char **response) {
@@ -753,6 +759,14 @@ void pic_inbox_poll(pic_store *s) {
     }
     inbox_watch(s, sid);
     (void)snprintf(saved, sizeof saved, "%s", s->err);
+    {
+        /* This conversation's loops that are due fire here, as a follow-up to the running request. */
+        int fired = 0;
+        long long next = 0;
+        if (pic_wake_due(s, NULL, sid, 0, &fired, &next) != 0) {
+            fprintf(stderr, "pic: loop: %s\n", s->err);
+        }
+    }
     while ((rc = inbox_deliver_one(s, sid)) == 1) {
     }
     if (rc < 0) { /* the message stays pending for the next look */
@@ -970,13 +984,14 @@ int pic_inbox_wake(pic_store *s, const char *session, long max_wakes) {
         rc = made < 0 ? -1 : inbox_settle_alone(s, id, "delivered", NULL, made) == 0 ? 2 : -1;
     } else if (expires <= inbox_now_ms()) {
         rc = inbox_settle_alone(s, id, "expired", "expired before it was delivered", 0);
-    } else if (inbox_int(s,
+    } else if (strncmp(sender, "wake:", 5) != 0 &&
+               inbox_int(s,
                          "SELECT count(*) FROM pic_submission u WHERE u.session_id = ?1 AND u.request_key LIKE 'inbox:%'"
-                         " AND u.id > coalesce((SELECT max(p.id) FROM pic_submission p WHERE p.session_id = ?1"
+                         " AND u.request_key NOT LIKE 'inbox:wake:%' AND u.id > coalesce((SELECT max(p.id) FROM pic_submission p WHERE p.session_id = ?1"
                          " AND p.request_key NOT LIKE 'inbox:%' AND p.request_key NOT LIKE 'queued-%'), 0)",
                          session, &wakes) != 0) {
         rc = -1;
-    } else if (max_wakes > 0 && wakes >= max_wakes) { /* a fan-out: a person's prompt resets it */
+    } else if (max_wakes > 0 && strncmp(sender, "wake:", 5) != 0 && wakes >= max_wakes) { /* a fan-out: a person's prompt resets it */
         (void)snprintf(err, sizeof err, "refused: %lld requests were started by messages since a person's last prompt"
                        " (grapevine.maxWakes is %ld)", wakes, max_wakes);
         rc = inbox_settle_alone(s, id, "refused", err, 0);
@@ -1003,6 +1018,15 @@ int pic_inbox_wake(pic_store *s, const char *session, long max_wakes) {
             }
         }
         sqlite3_finalize(m);
+        if (!model[0] && strncmp(sender, "wake:", 5) == 0 && /* a loop in a conversation that has run nothing: its model */
+            sqlite3_prepare_v2(s->db, "SELECT json_extract(options, '$.model') FROM pic_wake WHERE id = CAST(substr(?1, 6) AS INTEGER)",
+                               -1, &m, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(m, 1, sender, -1, SQLITE_STATIC);
+            if (sqlite3_step(m) == SQLITE_ROW && sqlite3_column_text(m, 0)) {
+                (void)snprintf(model, sizeof model, "%s", (const char *)sqlite3_column_text(m, 0));
+            }
+            sqlite3_finalize(m);
+        }
         if (model[0]) {
             s->model = model;
             s->thinking = thinking[0] ? thinking : NULL;

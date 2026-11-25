@@ -1134,6 +1134,19 @@ matches these.
   the page lists by them, newest first, with a search, and heads a conversation with its title.
 - A notification's `T` is the conversation's `title`, the list's, so a lock screen shows the line
   the owner asked for; the workspace only when there is none (section 5).
+- Loops (2026-11-24, [loops](../manual/loops.md)): a conversation in `sessions` carries `loops`,
+  how many loops, monitors and goals it has that have not ended (absent for none), and is
+  `attention` when one needs the person. pic's own commands to a `W/C`: `get_wakes` (the
+  conversation's, as pic's RPC `get_wakes` lists them), `pause_wake`, `resume_wake` and
+  `stop_wake` with `id` (`L1`), `approve_wake` and `decline_wake` (a loop or goal the model asked for,
+listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi response line whose `data` has
+  `wakes` (what is left of the conversation's after the change) and `nowMs` (the computer's clock,
+  for a countdown), and `paused` for `pause_wakes`. An action is committed before it is answered;
+  `stop_wake` on one already ended answers `success` again; an `id` of another conversation is
+  refused. `pic remote` asks each journal it serves what is due every 5 seconds, so loops fire with
+  the terminal closed, and a loop that comes to need the person (its message refused, its 7 days
+  up) is one notification (section 5) whose `B` says so: `Loop L1 needs you: …`. An older pic
+  answers `not_available`; the page then shows no loops.
 - Images (section 4): `features` in `sessions`; `images` in a phone's `prompt`; image parts in a
   person's message without their bytes; up and down `image`. Readers acknowledge as they read, and
   a `POST` with no records only acknowledges (sections 3 and 6).

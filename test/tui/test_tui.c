@@ -1676,6 +1676,11 @@ static void test_markdown(void)
         char *with = md_plain("[docs](https://x.dev/a)", 60, 1);
         check_str("OSC 8: the url is not printed", with, "docs");
         free(with);
+        with = md_plain("[docs](https://x.dev/a)", 60, TUI_LINKS_TEXT);
+        check_str("links as text: the url is printed", with, "docs (https://x.dev/a)");
+        free(with);
+        md_has("links as text: text and url are one link", "[docs](https://x.dev/a)", 60, TUI_LINKS_TEXT, ";https://x.dev/a\x1b\\");
+        md_has("links as text: the link closes after the url", "[docs](https://x.dev/a)", 60, TUI_LINKS_TEXT, "https://x.dev/a)\x1b]8;;\x1b\\");
     }
     {
         tui_md_opts o = {NULL, 1, 0};
@@ -1983,7 +1988,7 @@ static void test_links(void)
         links_env("xterm-256color", NULL, NULL, NULL);
         check_int("an unknown terminal is on", tui_hyperlinks_supported(NULL), 1);
         links_env("xterm-256color", "Apple_Terminal", NULL, NULL);
-        check_int("Apple Terminal is off", tui_hyperlinks_supported("auto"), 0);
+        check_int("Apple Terminal: the address as text, marked for pic's clicks", tui_hyperlinks_supported("auto"), TUI_LINKS_TEXT);
         links_env("dumb", NULL, NULL, NULL);
         check_int("TERM=dumb is off", tui_hyperlinks_supported("auto"), 0);
         links_env("linux", NULL, NULL, NULL);

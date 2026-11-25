@@ -51,7 +51,7 @@ static const pic_setting_def pst_rows[] = {
      NULL, "every model with a key",
      "The models Ctrl+P cycles through. Enter opens the list of patterns.", PIC_APPLY_NOW},
     /* main.c, search.c pic_toolset_configure */
-    {"defaultTools", "read,bash,edit,write,send_message", "defaultTools", NULL, G_MODEL, "Default tools", PIC_SET_TEXT, {NULL}, {NULL},
+    {"defaultTools", "read,bash,edit,write,send_message,wake", "defaultTools", NULL, G_MODEL, "Default tools", PIC_SET_TEXT, {NULL}, {NULL},
      0, 0, T_TOOLS, NULL,
      "The tools a request offers, as --tools takes them: names, or +name and -name to change the default; empty is none.",
      PIC_APPLY_NEXT_REQUEST},
@@ -181,6 +181,9 @@ static const pic_setting_def pst_rows[] = {
      "Which finished requests notify paired phones: all, those a phone started or steered, or none.",
      PIC_APPLY_REPLY_END},
 
+    /* main.c expiry_notice, app.c: how many days ahead a key's expiry is warned of */
+    {"keyExpiryWarnDays", "7", "keyExpiryWarnDays", NULL, G_SIGNIN, "Warn of expiry", PIC_SET_NUMBER, {NULL}, {NULL}, 0, 3650,
+     "days", NULL, "How many days before a key's recorded or reported expiry pic warns of it.", PIC_APPLY_NEXT_USE},
     /* cred.c: PIC_PASSPHRASE_COMMAND wins */
     {"passphraseCommand", "", "passphraseCommand", NULL, G_SIGNIN, "Passphrase command", PIC_SET_TEXT, {NULL}, {NULL}, 0, 0,
      T_LINE, "ask", "A command whose first line of output opens the credential store, instead of asking.",

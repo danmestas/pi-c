@@ -136,7 +136,7 @@ static int peer_resolve(pic_store *s, const char *to, char *out, size_t cap) {
 /* The wake component: a pic run for the conversation, in a session of its own, outliving this
  * process, its output discarded. The run takes the lease and admits the waiting prompt (or finds
  * it gone, or refused). */
-static int peer_wake(const char *db, const char *ws, const char *conv) {
+int pic_peer_start(const char *db, const char *ws, const char *conv) {
     pid_t pid;
     int status = 0;
     if (!peer_exe[0]) {
@@ -147,7 +147,7 @@ static int peer_wake(const char *db, const char *ws, const char *conv) {
         return -1;
     }
     if (pid == 0) {
-        const char *argv[] = {peer_exe, "--db", db, "--workspace", ws, "run", "--session", conv, NULL};
+        const char *argv[] = {peer_exe, "--db", db, "--workspace", ws && *ws ? ws : ".", "run", "--session", conv, NULL};
         int null = open("/dev/null", O_RDWR);
         (void)setsid();
         if (fork() != 0) {
@@ -155,6 +155,9 @@ static int peer_wake(const char *db, const char *ws, const char *conv) {
         }
         if (null < 0 || dup2(null, STDIN_FILENO) < 0 || dup2(null, STDOUT_FILENO) < 0 || dup2(null, STDERR_FILENO) < 0) {
             _exit(127);
+        }
+        for (int fd = 3; fd < 1024; fd++) { /* none of the starter's pipes or locks: a lease is the run's own */
+            (void)close(fd);
         }
         execv(peer_exe, (char *const *)(void *)argv);
         _exit(127);
@@ -164,7 +167,7 @@ static int peer_wake(const char *db, const char *ws, const char *conv) {
     return 0;
 }
 
-/* What became of the message KEY after peer_wake started a run for it: that run settles the row as
+/* What became of the message KEY after pic_peer_start started a run for it: that run settles the row as
  * it admits the prompt, or refuses it (the wake cap, a hook), within moments. */
 static char *peer_woken(pic_store *dest, const char *key, const char *conv, int *is_error) {
     char state[16] = "pending";
@@ -434,7 +437,7 @@ char *pic_peer_standing(pic_store *s, const char *db, const char *ws, const char
                         " comes later as a message from that conversation.",
                         conv);
     }
-    if (wake && peer_wake(db, ws, conv) == 0) {
+    if (wake && pic_peer_start(db, ws, conv) == 0) {
         return peer_woken(s, key, conv, is_error);
     }
     why = !prompt ? "as only a prompt starts one" : wake ? "as pic could not start one" : "as grapevine.wake is off";
