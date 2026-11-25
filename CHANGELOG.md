@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-25
+
+- A URL in a highlighted code block is no longer coloured piece by piece, so macOS Terminal's Cmd-double-click opens all of it.
+
 ## 2026-11-24
 
 - The terminal interface tells you when a newer pic was installed over the one you are running: a green "Update installed · /restart to update" in the footer. `/restart` starts the new pic on the same conversation (after a running reply finishes, with your draft still in the editor and the credential store's key handed over, so a passphrase is not asked again). Nothing shows on a system that cannot tell. The footer's "remote on" is now a compact `/rc` at its right end, green while remote control is connected and dim while `pic remote` is down; clicking it opens `/rc`.
