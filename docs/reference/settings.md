@@ -15,6 +15,8 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `thinkingLevel:MODEL` | level | none | the thinking level saved for one model, used before `defaultThinkingLevel` |
 | `passphraseCommand` | shell command | none | prints the credential store's passphrase (its first line) instead of asking on the terminal; `PIC_PASSPHRASE_COMMAND` wins |
 | `activeKey:PROVIDER` | label | none | the key PROVIDER's requests use (`default`, a stored name, `env`, `file`); `pic auth use` and `/auth` set it |
+| `keyExpiryWarnDays` | number | 7 | how many days before a key's expiry pic warns of it |
+| `keyFor:PATTERN` | label | none | a rule: the models PATTERN (`provider/id`, `*` for any part) matches use that key of their provider; `pic auth use … --for`, `b` in `/auth` and `set_model_credential` set it |
 | `hideThinking` | true, false | false | show a one-line marker instead of the reply's thinking (Ctrl+T toggles it) |
 | `defaultTools` | comma list | read,bash,edit,write,send_message | the tools a request offers; same entries as `--tools` (send_message unless `grapevine.sendMessage` is false) |
 | `toolExecution` | parallel, sequential | parallel | whether a reply's tool calls run at once or one by one, as Pi's; Tool execution in `/settings` |

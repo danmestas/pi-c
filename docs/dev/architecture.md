@@ -86,6 +86,36 @@ declares at its first request, so a tool registered later reaches only sessions 
 it. The registry is plain C with no operating-system code. `PIC_TEST_TOOL` registers a tool in dev
 builds for `test/pic/registry.sh`.
 
+### MCP servers
+
+Tier: bundled (`src/mcp.c`, `src/mcp_wire.c`), on the tool registry and the credential store's
+sealing (`pic_cred_box`). Clock: vendor. Record: an effect per call, as every tool's; each
+server's last tool list in its row. Default: on, with no servers.
+
+The composition root calls `pic_mcp_register` before the tool flags are applied: each enabled
+server's saved tool list becomes registrations named `mcp__SERVER__TOOL`, replay-safe only when
+the server marks the tool `readOnlyHint`, `sequential` for a stdio server. A call runs in the forked
+child like any tool's: it opens the server's sealed values quietly (`pic_cred_quiet`, never asking
+for a passphrase), checks they belong to the server's origin, connects and asks `tools/call`; the
+text, cut at 20 KB with the whole kept as the call's `pic:output/N`, is the result. `mcp_wire.c`
+speaks 2026-07-28 first (`server/discover`, `_meta` and `MCP-Protocol-Version`, `Mcp-Method` and
+`Mcp-Name` on every request) and falls back to the 2025 handshake when a refusal is not one of that
+revision's errors (-32020, -32021, -32022); a cached current revision that a server no longer
+speaks is noticed on the refused request, which is then asked again. A 2025 session id is kept for
+the connection only (`pic_http_resp.want`) and ended with DELETE.
+
+A stdio server goes through the pipe seam in `mcp_wire.h` (`pic_mcp_pipe_ops`), which the
+composition root fills with `mcp_stdio.c` on a host; without it a stdio server is refused.
+`pic_executor` is not used: its `run` and `spawn` are one-shot, and a server needs a pipe held
+across calls. Its tools are `sequential`, so a reply's calls to it run in pic itself, one by one,
+on one process kept for the rest of the request and stopped at exit (stdin closed, then SIGTERM and
+SIGKILL to its group); it is reported to `pic ps` as kind `mcp`.
+
+`/mcp` (`src/tui/app.c`) is the settings panel's frame with rows from `get_mcp_servers`. It
+reconnects through a `pic mcp list` child, so a slow server never holds the screen, and asks
+`set_mcp_server_enabled`, `remove_mcp_server` and `add_mcp_server` in process; the interface never
+links mcp.c.
+
 ## Where the manual's facts are kept
 
 - Lapse compaction: `pic_generation.reason` (`lapse`), `idle_seconds` and `context_tokens`. Every cold
@@ -112,6 +142,16 @@ builds for `test/pic/registry.sh`.
   that worked, `error` the last failure's reason. The key is `picu_credential`'s row named for
   the endpoint. models.c resolves `NAME/MODEL` to the URL (`openai-completions`) only when no
   built-in or models-file provider has the name.
+- MCP servers (mcp.c): `picu_mcp_server(name, transport, url, command, cwd, header_names,
+  env_names, sealed, description, exposure, timeout, enabled, era, tools, added_ms, listed_ms,
+  error)` in `~/.pic/pic.sqlite`. `command` is the stdio argv as a JSON array; `header_names` and
+  `env_names` are JSON arrays of names only. `sealed` is one JSON object, `{"origin", "headers":
+  [[name, value]], "env": [[name, value]]}`, sealed under the AAD `mcp-server:NAME`; `pic auth
+  rekey` reseals it and `pic auth reset` clears it. `tools` is the last `tools/list` as given,
+  `era` the revision spoken. A trusted project's servers are read from its files each time and
+  their listings kept in `picu_mcp_project(workspace, name, entry, era, tools, listed_ms, error)`,
+  keyed by the workspace's real path; the cached `tools` count only while `entry` (the file's
+  entry, as `json()` normalises it) is unchanged.
 - Skill use, for ranking the skill list under its budget: `picu_skill_use(name, path, uses,
   last_ms)` in `~/.pic/pic.sqlite`, keyed by the skill's name and the path it was discovered at.
   skills.c adds a row on `/skill:NAME` and, through the tools' read observer

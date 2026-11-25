@@ -17,11 +17,12 @@
 static sqlite3 *conn;
 static pid_t conn_pid;
 
-/* picu_credential: an API key, or a subscription sign-in's tokens (oauth: a
- * JSON object, sealed whole). The CHECK grew 'oauth'; credential_kinds
- * rebuilds a table made before that. */
+/* picu_credential: an API key, a subscription sign-in's tokens (oauth: a
+ * JSON object, sealed whole), or a command that prints a key (command: the
+ * command line, sealed). The CHECK grew 'oauth', then 'command';
+ * credential_kinds rebuilds a table made before either. */
 #define CREDENTIAL_TABLE(name)                                                                                         \
-    "CREATE TABLE IF NOT EXISTS " name "(name TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('api_key', 'oauth')),"\
+    "CREATE TABLE IF NOT EXISTS " name "(name TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('api_key', 'oauth', 'command')),"\
     " sealed BLOB NOT NULL, created_ms INTEGER NOT NULL, used_ms INTEGER)"
 
 static const char schema[] =
@@ -80,6 +81,12 @@ static const char schema[] =
     " CHECK(state IN ('ok', 'invalid', 'credit', 'limited', 'transient', 'other')), reason TEXT, status INTEGER,"
     " until_ms INTEGER, checked_ms INTEGER NOT NULL, remaining REAL, unit TEXT, probed_ms INTEGER, answered_ms INTEGER,"
     " valid_ms INTEGER);"
+    /* What pic records of a credential besides its health (cred.c), by its name: when it expires
+     * (expires_ms; source provider, read from it, or recorded, typed once), and for a command key
+     * a salted hash of the value it last printed and when that value last changed. Gone with the
+     * key, and with a new value. */
+    "CREATE TABLE IF NOT EXISTS picu_credential_meta(name TEXT PRIMARY KEY, expires_ms INTEGER,"
+    " expiry_source TEXT CHECK(expiry_source IN ('provider', 'recorded')), value_hash TEXT, rotated_ms INTEGER);"
     /* Remote control (docs/design/remote-protocol.md): pic's keys (static, vapid, mailbox; the
      * public half in the clear, the secret sealed under the credential store's key with the AAD
      * remote-key:NAME) and the paired phones (a JSON object sealed with the AAD remote-device:
@@ -93,7 +100,24 @@ static const char schema[] =
      * and why the last fetch failed (error, NULL when it worked). Its key is picu_credential's
      * row under the same name. */
     "CREATE TABLE IF NOT EXISTS picu_endpoint(name TEXT PRIMARY KEY, url TEXT NOT NULL, models TEXT NOT NULL,"
-    " added_ms INTEGER NOT NULL, fetched_ms INTEGER, error TEXT);"
+    " added_ms INTEGER NOT NULL, fetched_ms INTEGER, error TEXT);";
+
+/* The rest of the schema, run after schema: C11 caps a string literal near 4 KB. */
+static const char schema_more[] =
+    /* MCP servers (mcp.c): how to reach one (url, or command as a JSON argv and cwd), the names of
+     * its headers and environment variables, their values sealed whole under the credential
+     * store's key (sealed, the AAD mcp-server:NAME, bound to the server's origin inside), and the
+     * tool list its last tools/list gave (tools, a JSON array), the MCP revision it spoke (era),
+     * when (listed_ms) and why the last listing failed (error, NULL when it worked). */
+    "CREATE TABLE IF NOT EXISTS picu_mcp_server(name TEXT PRIMARY KEY, transport TEXT NOT NULL"
+    " CHECK(transport IN ('http', 'stdio')), url TEXT, command TEXT, cwd TEXT, header_names TEXT NOT NULL DEFAULT '[]',"
+    " env_names TEXT NOT NULL DEFAULT '[]', sealed BLOB, description TEXT, exposure TEXT,"
+    " timeout INTEGER NOT NULL DEFAULT 60, enabled INTEGER NOT NULL DEFAULT 1, era TEXT, tools TEXT NOT NULL DEFAULT '[]',"
+    " added_ms INTEGER NOT NULL, listed_ms INTEGER, error TEXT);"
+    /* A trusted project's MCP servers (mcp.c): the tool list its entry (as the project file has it)
+     * last gave, per workspace; listed again when the entry changes. */
+    "CREATE TABLE IF NOT EXISTS picu_mcp_project(workspace TEXT NOT NULL, name TEXT NOT NULL, entry TEXT NOT NULL,"
+    " era TEXT, tools TEXT NOT NULL DEFAULT '[]', listed_ms INTEGER, error TEXT, PRIMARY KEY(workspace, name));"
     "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('schema_version', '" USERDB_VERSION "');";
 
 static int home_path(const char *name, char *out, size_t cap) {
@@ -152,13 +176,13 @@ static int valid_json(sqlite3 *db, const char *text) {
     return valid;
 }
 
-/* A picu_credential made before 'oauth' was a kind, rebuilt with the new
+/* A picu_credential made before 'command' was a kind, rebuilt with the new
  * CHECK in one transaction (a CHECK cannot be altered in place). Checked
  * again inside the transaction, so two openers rebuild it once. */
 static int credential_old(sqlite3 *db) {
     sqlite3_stmt *q = NULL;
     int old = -1;
-    if (sqlite3_prepare_v2(db, "SELECT instr(sql, '''oauth''') = 0 FROM sqlite_master WHERE name = 'picu_credential'", -1,
+    if (sqlite3_prepare_v2(db, "SELECT instr(sql, '''command''') = 0 FROM sqlite_master WHERE name = 'picu_credential'", -1,
                            &q, NULL) == SQLITE_OK) {
         old = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0);
     }
@@ -354,7 +378,8 @@ sqlite3 *pic_userdb(char *err, size_t errcap) {
     }
     if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, pic_platform_get()->vfs) != SQLITE_OK ||
         pic_userdb_settings(db) != 0 || sqlite3_exec(db, "PRAGMA journal_mode=WAL", NULL, NULL, NULL) != SQLITE_OK ||
-        pic_sqlar_register(db) != 0 || sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK || credential_kinds(db) != 0 || health_columns(db) != 0 || migrate(db) != 0) {
+        pic_sqlar_register(db) != 0 || sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK ||
+        sqlite3_exec(db, schema_more, NULL, NULL, NULL) != SQLITE_OK || credential_kinds(db) != 0 || health_columns(db) != 0 || migrate(db) != 0) {
         if (err) {
             (void)snprintf(err, errcap, "%s: %s", path, db ? sqlite3_errmsg(db) : "cannot open");
         }

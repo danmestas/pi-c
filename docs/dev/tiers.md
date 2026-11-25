@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 57 |
-| bundled | 65 |
+| bundled | 71 |
 | client | 40 |
 | root | 1 |
 | data | 6 |
@@ -129,6 +129,12 @@ Generated; do not edit between the markers.
 | `src/listings.h` | bundled | rpc-command | pi | listings interface |
 | `src/loop.c` | core | - | durability | admission, effects, recovery, generations; runs the compaction it is told to; asks the model source for prices; still holds error wording |
 | `src/main.c` | root | - | durability | composition root: the one place allowed to name everything |
+| `src/mcp.c` | bundled | tool | vendor | the MCP client: servers as rows with sealed values, their tools in the registry, pic mcp |
+| `src/mcp.h` | bundled | tool | vendor | MCP client interface |
+| `src/mcp_stdio.c` | bundled | tool | os | the MCP stdio transport on a host: a server program in its own process group, lines on its pipes |
+| `src/mcp_stdio.h` | bundled | tool | os | MCP stdio transport interface |
+| `src/mcp_wire.c` | bundled | tool | vendor | the MCP protocol: the 2026-07-28 revision, the 2025 handshake, streamable HTTP, the stdio seam |
+| `src/mcp_wire.h` | bundled | tool | vendor | MCP protocol interface |
 | `src/model.c` | core | model | pi | the model seam: asks the registered model source what a name means and its price; Pi's thinking-level rules |
 | `src/model.h` | core | model | pi | model seam interface: the model core uses and the source a component registers |
 | `src/model_catalog.inc` | data | - | vendor | dated snapshot of the model catalog |
