@@ -114,6 +114,19 @@ Nothing is sent after Esc stops a reply. Ghostty, iTerm2, kitty and WezTerm show
 foot and VTE terminals get theirs in the form they understand; Terminal.app and others ring the bell
 only. `pic settings notifyWhenDone false` turns it off.
 
+## When a newer pic is installed
+
+New builds of pic arrive often. The terminal interface looks at its own file every half minute
+while it is idle, and when a newer pic has been installed over it, a green line above the footer
+says `✔ Update installed · /restart to update`. It stays until you restart.
+
+`/restart` starts the new pic on the same conversation, as `pic tui --session ID` would: your
+draft is still in the editor, and a credential store that asks for a passphrase does not ask again.
+When a reply is running the line says `restarting after this reply`, and pic restarts once it has
+finished. The conversation is in the journal, so nothing is lost either way. On a system where pic
+cannot tell which file it was started from, nothing is shown and `/restart` says so. What changed
+is in `/changelog` once you are back.
+
 ## Transcript search (fullscreen)
 
 Pi's `tui.altScreen.search` (Ctrl+F, or Ctrl+Shift+F in a terminal that reports Shift on a Ctrl

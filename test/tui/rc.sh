@@ -5,7 +5,7 @@
 # With a phone paired, /rc turns pic remote on and is two lines and a line of keys: on or off, and
 # the phone page's address for this conversation, already on the clipboard (a stand-in command
 # here; OSC 52 over ssh) and whole for the terminal's own selection in a narrow window. The
-# phones, the QR code and pairing are behind d, q and p, and the footer says "remote on". /rc ssh
+# phones, the QR code and pairing are behind d, q and p, and the footer shows "/rc" at the right. /rc ssh
 # and pic rc --ssh are the ssh path, as text. pic rc prints the phone's address.
 # Usage: test/tui/rc.sh [--no-faults]
 set -eu
@@ -188,7 +188,6 @@ send x
 expect c copy
 send \r
 wait 300
-expect remote on
 send \x04\x04
 EOF2
 plain "$T/paired.tx" > "$T/paired.txt"
@@ -201,7 +200,22 @@ grep -q '▀' "$T/paired.tx" || fail "paired: q drew no QR code"
 grep -qF 'connected to' "$T/status.out" || fail "status: $(cat "$T/status.out")"
 printf 'PASS: /rc with a phone paired: remote on and connected at once, and the link, copied through the clipboard command\n'
 printf 'PASS: the phones and the login advice are behind d, the QR code behind q; Esc and any key come back\n'
-printf 'PASS: the footer says remote on while pic remote is connected\n'
+grep -qE '• .* +/rc *$' "$T/paired.txt" || fail "paired: no /rc at the right of the footer: $(grep -F '•' "$T/paired.txt" | tail -3)"
+printf 'PASS: the footer shows /rc at the right while pic remote is connected\n'
+
+# A click on it, with the mouse on, opens /rc.
+"$PIC" settings mouse on > /dev/null
+(MODE=fullscreen && drive click 100 30 -c) <<'EOF2' || exit 1
+expect pic fake/m
+wait 800
+send \e[<0;99;29M
+send \e[<0;99;29m
+expect ● Remote control is on
+send \e
+send \x04\x04
+EOF2
+"$PIC" settings mouse auto > /dev/null
+printf 'PASS: a click on the footer'"'"'s /rc opens /rc\n'
 
 # The two lines alone: no phones, no login advice, no QR code, and it fits a short window. The link
 # is wider than the window: no line break is written inside it, the terminal wraps it itself.
