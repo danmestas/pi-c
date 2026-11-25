@@ -100,6 +100,7 @@ EOF
     n=1
     while [ "$n" -le 40 ]; do
         printf 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"row %02d of the reply\\n"}}\n\n' "$n"
+        [ "$n" = 8 ] && wc -c < "$T0/long.sse" | tr -d ' ' > "$T0/long.gate"
         n=$((n + 1))
     done
     cat <<'EOF'
@@ -119,12 +120,14 @@ cases() {
 # ---- A. during a reply --------------------------------------------------------
 # F2 while the reply streams: the panel is on screen, the reply's last words
 # still arrive, and the server saw one whole request and no cancel. Then with
-# TERM unset and LC_ALL=C, as the forge runs. The window has lost focus, so the
-# reply's end rings the bell and asks for a notification (on a slow machine a
-# turn over ten seconds does that anyway), written outside any frame: waiting
-# for it is waiting for the request to end, and case J sees it.
+# TERM unset and LC_ALL=C, as the forge runs. The reply is held after its
+# eighth row (fake_server's gate) until the panel is open, however slowly the
+# machine runs. The window has lost focus, so the reply's end rings the bell and
+# asks for a notification, written outside any frame and so before or after the
+# last frame: waiting for it (seen) is waiting for the request to end, and case
+# J sees it.
 case_a() {
-    serve "$1" "slow:$T0/long.sse:60"
+    serve "$1" "gate:$T0/long.sse:$(cat "$T0/long.gate"):$T/release-$1"
     drive "$1" <<EOF
 expect pic fake/m
 send \e[O
@@ -133,9 +136,10 @@ expect row 05
 send $F2
 expect type to filter
 expect Default model
+touch $T/release-$1
 $(open_sees row 40)
 expect ↓99
-expect reply ready
+seen reply ready
 send \e
 wait 150
 send Xtyped-later
@@ -380,33 +384,42 @@ cases
 # ---- I. resize ----------------------------------------------------------------------
 # While open and streaming: 120x36, 80x24, 60x12, 34x7, 8x2 and back to 80x24.
 # No crash; what the frames after that leave on the screen equals a fresh 80x24
-# frame (a resize away and back draws one), in the screen model.
-serve i "slow:$T0/long.sse:60"
+# frame (a resize away and back draws one), in the screen model. Each size waits
+# for its own full repaint (a resize clears the screen once) before the next, so
+# the last three repaints are the one after the resizes, the 81-column one and the
+# fresh one, however late each comes. The reply is held after its eighth row
+# through the resizes and let go back at 80x24; the window has lost focus, so its
+# end is signalled, and the frame after that signal is the finished screen.
+serve i "gate:$T0/long.sse:$(cat "$T0/long.gate"):$T/release-i"
 drive i <<EOF
 expect pic fake/m
+send \e[O
 send go\r
 expect row 03
 send $F2
 expect type to filter
 send \e[B\e[B
 size 120 36
-wait 300
+expectraw \e[2J
 size 80 24
-wait 300
+expectraw \e[2J
 size 60 12
-wait 300
+expectraw \e[2J
 size 34 7
-wait 300
+expectraw \e[2J
 send \e[B
 size 8 2
-wait 300
+expectraw \e[2J
 size 80 24
-expect ↓99
-wait 500
+expectraw \e[2J
+touch $T/release-i
+expectraw \x07\e]9;pic: reply ready
+expectraw \e[?2026l
 size 81 24
-wait 300
+expectraw \e[2J
 size 80 24
-wait 500
+expectraw \e[2J
+expect Settings
 send \e
 wait 150
 send \x04\x04

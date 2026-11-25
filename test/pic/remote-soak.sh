@@ -37,6 +37,8 @@ cleanup() {
     rm -rf -- "$T"
 }
 trap cleanup EXIT HUP INT TERM
+# and a pic remote this run starts ends by itself (dev builds) should the run be killed before cleanup
+export PIC_TEST_RC_DEADLINE_S=1800
 fail() {
     printf 'FAIL: %s\n' "$*" >&2
     for f in "$T"/*.out "$T"/*.err "$T"/*.run; do [ -s "$f" ] && { printf -- '--- %s\n' "$f" >&2; tail -25 "$f" >&2; }; done
