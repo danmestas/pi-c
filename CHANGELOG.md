@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-24
 
+- Monitors: `/monitor tail -f log/app.log | grep --line-buffered ERROR` wakes the conversation with each new line the command prints, and `/monitor --done make test` once, when it finishes, with its exit status. The command keeps running when the terminal closes, a later pic reads on from where the last stopped so no line is sent twice, and stopping the monitor stops the command. From a shell: `pic monitor`.
 - MCP servers: `pic mcp add` takes the line a server's README gives for Pi or Claude Code (or a pasted `mcpServers` snippet), connects once and lists the server's tools, which the model can then call as `mcp__SERVER__TOOL`, journaled and hooked like any tool. Servers over streamable HTTP or run as a program (stdio), current and 2025 servers alike; headers, tokens and environment values are sealed in the credential store and never shown. `pic mcp list`, `get`, `remove` and `call` manage and try servers, `/mcp` shows them in the terminal (reconnect, turn off, remove, add), and a trusted project's `.mcp.json` and `.pic/mcp.json` are read.
 - Loops keep running with the terminal closed while `pic remote` runs. On a paired phone the list shows how many loops a conversation has, and the conversation shows each with when it runs next and what it has spent, with Pause or Resume and Stop; a loop that needs you is a notification.
 - The remote-control tests wait for the answer, record or state they check instead of a fixed time, so they pass on a busy machine.

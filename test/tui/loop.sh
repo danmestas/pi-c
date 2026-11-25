@@ -1,5 +1,5 @@
 #!/bin/sh
-# /loop in the terminal interface (docs/manual/loops.md): /loop 5m PROMPT starts a loop and says
+# /loop and /monitor in the terminal interface (docs/manual/loops.md): /loop 5m PROMPT starts a loop and says
 # what it is; the interface fires it and its run shows here as a loop's; the footer names it; Esc
 # on its run stops the run and pauses the loop, and says so; /loop lists the loops, where r
 # resumes one and s stops it; /stop pauses them all.
@@ -68,3 +68,15 @@ EOF2
     fail "loop: the run $(q 'SELECT request_key, status FROM pic_submission')"
 "$PIC" --db "$T/j" --workspace "$T/ws" check > /dev/null || fail "loop: integrity"
 printf 'PASS: /loop starts a loop, its run shows here, Esc pauses it, /loop lists it, /stop pauses them all\n'
+
+# /monitor --done: the command's end wakes the conversation once, with what it printed.
+drive monitor -c <<'EOF2'
+expect pic fake/m
+send /monitor --done echo built with no warnings\r
+expect monitor M2 · wakes this conversation once
+expect built with no warnings
+expect Hello
+send \x04\x04
+EOF2
+[ "$(q "SELECT state, why FROM pic_wake WHERE id = 2")" = "ended|its command exited with status 0" ] || fail "monitor: row $(q 'SELECT * FROM pic_wake WHERE id = 2')"
+printf 'PASS: /monitor --done wakes the conversation once, when its command exits\n'

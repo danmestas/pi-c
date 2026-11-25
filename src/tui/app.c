@@ -6411,6 +6411,9 @@ static void wk_load(app *a, const char *data, int tell) {
         WK_TEXT("state", state)
         WK_TEXT("why", why)
         WK_TEXT("prompt", prompt)
+        if (!w->prompt[0]) { /* a monitor: its command */
+            WK_TEXT("command", prompt)
+        }
 #undef WK_TEXT
         (void)snprintf(path, sizeof path, "$.wakes[%d].everyMs", i);
         w->every = jnum(a, data, path);
@@ -6489,7 +6492,9 @@ static void wk_mark(const app *a, char *out, size_t cap) {
         cost += a->wk[i].cost;
         if (strcmp(a->wk[i].state, "active") == 0) {
             active++;
-            if (!next || a->wk[i].due < next->due) {
+            /* the loop due soonest; a monitor, which has no time, only when there is no loop */
+            if (!next || (strcmp(next->kind, "loop") != 0 && strcmp(a->wk[i].kind, "loop") == 0) ||
+                (strcmp(next->kind, "loop") == 0 && strcmp(a->wk[i].kind, "loop") == 0 && a->wk[i].due < next->due)) {
                 next = &a->wk[i];
             }
         }
@@ -6502,7 +6507,9 @@ static void wk_mark(const app *a, char *out, size_t cap) {
     } else if (!next) {
         (void)snprintf(out, cap, "%d loops paused", a->wk_n);
     } else {
-        if (next->late) {
+        if (strcmp(next->kind, "monitor") == 0) {
+            (void)snprintf(when, sizeof when, next->waiting ? "running" : "watching");
+        } else if (next->late) {
             (void)snprintf(when, sizeof when, "not firing: open pic or turn on remote control");
         } else if (next->waiting || next->due <= wk_now(a)) {
             (void)snprintf(when, sizeof when, "running");
@@ -6514,7 +6521,7 @@ static void wk_mark(const app *a, char *out, size_t cap) {
         if (active == 1) {
             (void)snprintf(out, cap, "%s %s %s", wk_word(next->kind), next->name, when);
         } else {
-            (void)snprintf(out, cap, "%d loops \xc2\xb7 %s %s", active, next->name, when);
+            (void)snprintf(out, cap, "%d running on their own \xc2\xb7 %s %s", active, next->name, when);
         }
     }
     if (cost >= 0.005) {
@@ -6539,8 +6546,13 @@ static void wk_open(app *a) {
         const struct app_wake *w = &a->wk[i];
         char row[320], every[16], when[64];
         wk_every(w->every, every, sizeof every);
+        if (strcmp(w->kind, "monitor") == 0) {
+            (void)snprintf(every, sizeof every, "line");
+        }
         if (strcmp(w->state, "active") != 0) {
             (void)snprintf(when, sizeof when, "%s%s%s", w->state, w->why[0] ? ": " : "", w->why);
+        } else if (strcmp(w->kind, "monitor") == 0) {
+            (void)snprintf(when, sizeof when, w->waiting ? "running" : "watching");
         } else if (w->late) {
             (void)snprintf(when, sizeof when, "not firing");
         } else if (w->waiting || w->due <= wk_now(a)) {
@@ -6646,6 +6658,57 @@ static void wk_command(app *a, const char *arg) {
         notice(a, DIM, "  fires while pic is open here or pic remote runs \xc2\xb7 Esc during its run pauses it \xc2\xb7 /loop lists it");
         wk_load(a, data, 0);
         a->wk_at = 0; /* the first run: at the next tick */
+        free(sid);
+        free(name);
+        free(data);
+    }
+}
+
+/* /monitor [--done] [--restart] COMMAND: each new line of COMMAND's output wakes this conversation
+ * (--done: once, when it exits). */
+static void wk_monitor(app *a, const char *arg) {
+    int done = 0, restart = 0;
+    char err[PIC_ERR_CAP] = "", *data, *m1, *m2 = NULL, members[16384];
+    for (;;) {
+        if (strncmp(arg, "--done ", 7) == 0) {
+            done = 1;
+            arg += 7;
+        } else if (strncmp(arg, "--restart ", 10) == 0) {
+            restart = 1;
+            arg += 10;
+        } else {
+            break;
+        }
+        while (*arg == ' ') {
+            arg++;
+        }
+    }
+    if (!*arg) {
+        notice(a, RED, "/monitor needs a command: /monitor tail -f log/app.log | grep --line-buffered ERROR");
+        return;
+    }
+    m1 = cl_member("command", arg);
+    if (a->conversation[0]) {
+        m2 = cl_member("session", a->conversation);
+    }
+    (void)snprintf(members, sizeof members, "\"kind\":\"monitor\",%s%s%s%s%s", m1 ? m1 : "", m2 ? "," : "", m2 ? m2 : "",
+                   done ? ",\"done\":true" : "", restart ? ",\"restart\":true" : "");
+    free(m1);
+    free(m2);
+    if (!(data = cl_ask("create_wake", members, err, sizeof err))) {
+        notice(a, RED, "%s", err);
+        return;
+    }
+    {
+        char *sid = jget(a, data, "$.session"), *name = jget(a, data, "$.wake.name");
+        if (sid && !a->conversation[0]) {
+            (void)snprintf(a->conversation, sizeof a->conversation, "%s", sid);
+        }
+        notice(a, DIM, "\xe2\x97\x8f monitor %s \xc2\xb7 %s \xc2\xb7 ends in 7 days or when the command does", name ? name : "?",
+               done ? "wakes this conversation once, when the command exits" : "each new line wakes this conversation");
+        notice(a, DIM, "  runs while pic is open here or pic remote runs \xc2\xb7 Esc during its run pauses it \xc2\xb7 /loop lists it");
+        wk_load(a, data, 0);
+        a->wk_at = 0;
         free(sid);
         free(name);
         free(data);
@@ -7154,7 +7217,8 @@ static const struct {
     {"import", "FILE", "import a Pi session file as a conversation"},
     {"share", "", "share this conversation as a secret gist"},
     {"loop", "[EVERY] PROMPT", "send PROMPT now and every 5m, 1h, ... (10m when not given); alone: the list"},
-    {"stop", "", "pause every loop of this conversation, and list them"},
+    {"monitor", "[--done] COMMAND", "each new line of COMMAND's output wakes this conversation (--done: once, when it exits)"},
+    {"stop", "", "pause every loop and monitor of this conversation, and list them"},
     {"remote-control", "[pair|devices|qr|off|ssh]", "open this conversation on your phone: its link, copied, or pairing (also /rc)"},
     {"reload", "", "reload project instructions, skills, prompt templates, the model catalog, keybindings and themes"},
     {"trust", "[yes|no]", "save the workspace trust decision"},
@@ -9840,6 +9904,8 @@ static void app_command(app *a, char *line) {
         wk_command(a, arg);
     } else if (strcmp(line, "/stop") == 0) {
         wk_stop_all(a);
+    } else if (strcmp(line, "/monitor") == 0) {
+        wk_monitor(a, arg);
     } else if (!a->conversation[0]) {
         if (strcmp(line, "/compact") == 0) {
             compact_start(a, arg); /* Pi's "Nothing to compact (session too small)" */
