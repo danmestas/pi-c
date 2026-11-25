@@ -58,6 +58,10 @@ src/listings.c	bundled	rpc-command	pi	listings as commands: models, providers, t
 src/listings.h	bundled	rpc-command	pi	listings interface
 src/loop.c	core	-	durability	admission, effects, recovery, generations; runs the compaction it is told to; asks the model source for prices; still holds error wording
 src/main.c	root	-	durability	composition root: the one place allowed to name everything
+src/mcp.c	bundled	tool	vendor	the MCP client: servers as rows with sealed values, their tools in the registry, pic mcp
+src/mcp.h	bundled	tool	vendor	MCP client interface
+src/mcp_wire.c	bundled	tool	vendor	the MCP protocol: the 2026-07-28 revision, the 2025 handshake, streamable HTTP, the stdio seam
+src/mcp_wire.h	bundled	tool	vendor	MCP protocol interface
 src/model.c	core	model	pi	the model seam: asks the registered model source what a name means and its price; Pi's thinking-level rules
 src/model.h	core	model	pi	model seam interface: the model core uses and the source a component registers
 src/model_catalog.inc	data	-	vendor	dated snapshot of the model catalog
@@ -165,6 +169,8 @@ src/userdb.c	core	-	durability	the user database
 src/userdb.h	core	-	durability	user database interface
 src/verify.c	bundled	-	taste	the workspace's verify command: reads .pic/verify.json in a trusted workspace; core runs it and records the verdict
 src/verify.h	bundled	-	taste	verify command interface
+src/wake.c	core	-	durability	loops, monitors and goals: the pic_wake record, the fire through the inbox in one transaction, the due check
+src/wake.h	core	-	durability	wake interface: the record, the fire, the due check and its RPC commands
 src/webpush.c	bundled	-	vendor	Web Push to a phone: the VAPID token and the request on noise.c's cryptography, and its outcome (pic remote)
 src/webpush.h	bundled	-	vendor	Web Push interface
 src/xfer.c	core	-	os	transfer of the store between machines

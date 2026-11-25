@@ -25,6 +25,7 @@
 #include "toolpar.h"
 #include "toolreg.h"
 #include "userdb.h"
+#include "wake.h"
 
 static int sql_fail(pic_store *s) {
     (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
@@ -1763,7 +1764,8 @@ static int cancel_submission(pic_store *s, sqlite3_int64 submission) {
                     "UPDATE pic_effect SET state='skipped', result='error: cancelled before it ran', is_error=1"
                     " WHERE state='intent' AND entry_seq IN (SELECT seq FROM pic_entry WHERE submission_id=?)",
                     "i", submission) != 0 ||
-                   flush_results(s, 0) != 0 || fail_submission(s, submission, "cancelled") != 0
+                   flush_results(s, 0) != 0 || fail_submission(s, submission, "cancelled") != 0 ||
+                   pic_wake_cancelled(s, submission) != 0 /* Esc on work a loop started pauses the loop */
                ? -1
                : 0;
 }

@@ -322,6 +322,15 @@ phone can read it; the relay has no part in it.
 On an iPhone or iPad, notifications need iOS 16.4 or later and the page added to the Home Screen,
 paired from there.
 
+A [loop](loops.md) that needs you (its message refused, or its 7 days up) is a notification too,
+saying so.
+
+### Loops on the phone
+
+While `pic remote` runs, it fires the loops of every workspace it serves, so they go on with the
+terminal closed. The list says how many loops a conversation has; in the conversation, each loop
+shows when it runs next, its runs and what they cost, with Pause or Resume and Stop.
+
 There is no notification when a request is waiting for an answer from you: questions answered from
 the phone are not built yet, and that notification comes with them.
 
