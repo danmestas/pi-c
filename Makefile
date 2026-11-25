@@ -94,6 +94,11 @@ PIC_HDR := $(wildcard src/*.h src/tui/*.h src/*.inc src/tui/*.inc) src/changelog
 src/changelog.inc: CHANGELOG.md tools/changelog-inc.sh
 	sh tools/changelog-inc.sh CHANGELOG.md > $@.tmp && mv -f $@.tmp $@
 
+# PIC_SRC, one per line, for the Fil-C run (tools/remote/payload.sh), which builds pic from it as
+# make does. Generated, never committed.
+src/pic-src.txt: Makefile
+	printf '%s\n' $(PIC_SRC) > $@.tmp && mv -f $@.tmp $@
+
 # pic help's topics: docs/manual and docs/reference, compiled in the same way.
 src/manual.inc: $(wildcard docs/manual/*.md docs/reference/*.md) tools/manual-inc.sh
 	sh tools/manual-inc.sh > $@.tmp && mv -f $@.tmp $@
