@@ -420,6 +420,84 @@ int pic_offline(void) {
     return on;
 }
 
+int pic_profile_get(const char *name, char *model, size_t mcap, char *key, size_t kcap, char *thinking, size_t tcap) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    char k[160];
+    int found = 0;
+    model[0] = key[0] = thinking[0] = '\0';
+    if (!name || !*name || strlen(name) > 64) {
+        return 0;
+    }
+    (void)snprintf(k, sizeof k, "profile:%s", name);
+    if (db && sqlite3_prepare_v2(db,
+                                 "SELECT json_extract(value, '$.model'), coalesce(json_extract(value, '$.key'), ''),"
+                                 " coalesce(json_extract(value, '$.thinking'), '') FROM picu_setting WHERE key = ?1 AND json_valid(value)",
+                                 -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, k, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            (void)snprintf(model, mcap, "%s", (const char *)sqlite3_column_text(q, 0));
+            (void)snprintf(key, kcap, "%s", (const char *)sqlite3_column_text(q, 1));
+            (void)snprintf(thinking, tcap, "%s", (const char *)sqlite3_column_text(q, 2));
+            found = 1;
+        }
+    }
+    sqlite3_finalize(q);
+    return found;
+}
+
+int pic_profile_set(const char *name, const char *model, const char *key, const char *thinking) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    char k[160], *was, *now = NULL;
+    int changed;
+    if (!db || !name || !*name || strlen(name) > 64) {
+        return -1;
+    }
+    (void)snprintf(k, sizeof k, "profile:%s", name);
+    if (model && sqlite3_prepare_v2(db, "SELECT json_object('model', ?1, 'key', nullif(?2, ''), 'thinking', nullif(?3, ''))", -1,
+                                    &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, model, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, key ? key : "", -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 3, thinking ? thinking : "", -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            now = strdup((const char *)sqlite3_column_text(q, 0));
+        }
+        sqlite3_finalize(q);
+        if (!now) {
+            return -1;
+        }
+    }
+    was = pic_setting(k);
+    changed = now ? !was || strcmp(was, now) != 0 : was != NULL;
+    free(was);
+    if (changed && pic_setting_set(k, now) != 0) {
+        free(now);
+        return -1;
+    }
+    free(now);
+    return changed;
+}
+
+int pic_profiles_each(int (*fn)(void *ctx, const char *name, const char *model, const char *key, const char *thinking), void *ctx) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    if (!db || sqlite3_prepare_v2(db,
+                                  "SELECT substr(key, 9), json_extract(value, '$.model'), coalesce(json_extract(value, '$.key'), ''),"
+                                  " coalesce(json_extract(value, '$.thinking'), '') FROM picu_setting"
+                                  " WHERE key LIKE 'profile:%' AND json_valid(value) AND json_extract(value, '$.model') IS NOT NULL"
+                                  " ORDER BY key",
+                                  -1, &q, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    while (sqlite3_step(q) == SQLITE_ROW &&
+           !fn(ctx, (const char *)sqlite3_column_text(q, 0), (const char *)sqlite3_column_text(q, 1),
+               (const char *)sqlite3_column_text(q, 2), (const char *)sqlite3_column_text(q, 3))) {
+    }
+    sqlite3_finalize(q);
+    return 0;
+}
+
 int pic_model_remember(const char *model) {
     return pic_setting_set("defaultModel", model) == 0 && pic_setting_set("lastModel", model) == 0 ? 0 : -1;
 }

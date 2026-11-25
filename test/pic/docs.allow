@@ -47,6 +47,10 @@ PIC_TEST_RC_TEMP test seam: the temporary directory pic remote lists no workspac
 PIC_TEST_RC_IDLE test seam: pic remote's dead-stream timeout in seconds, for the soak test (dev builds only)
 PIC_TEST_RC_REKEY_MS test seam: how old a remote session is before bye asks it to start again, and the grace after (dev builds only)
 PIC_TEST_RC_SEEN_MS test seam: how often pic remote writes a connected phone's last-seen time again (dev builds only)
+PIC_TEST_RC_QUIET_MS test seam: how long pic remote waits for a record while a phone is on screen before reconnecting its stream (dev builds only)
+PIC_TEST_RC_STALL_MS test seam: how long a pic remote loop tick runs before the watchdog logs a stall and status says stalled (dev builds only)
+PIC_TEST_RC_STALL_FILE test seam: pic remote's loop is held while this file exists, so a test can make it stall (dev builds only)
+PIC_TEST_RC_PAGE test seam: the most journal entries one pic remote follow pass sends (dev builds only)
 PIC_TEST_RC_PUSH_HTTP test seam: pic remote takes a push subscription at http://127.0.0.1, the tests' push service (dev builds only)
 PIC_TEST_RC_PUSH_GAP_MS test seam: the least time between two notifications for one conversation (dev builds only)
 --new-session internal: pic remote's pic submit for a new conversation with the id it chose
@@ -57,6 +61,7 @@ PIC_TEST_AGENT test seam: KIND:DIR, the login agent's mechanism and a directory 
 PIC_TEST_PRIVATE_HOME test seam: set by test/run-logged.sh; pic refuses to start when HOME is the account's own home directory, so no test reaches the real ~/.pic
 PIC_TEST_HOLDER_SCHEMA test seam: the schema a journal's holder takes itself to be at, so a test's pic remote or pic attach stands in for an older pic that lets go of a journal a newer one migrates (dev builds only)
 PIC_RESTART_DRAFT internal: /restart hands the unsent draft to the pic it starts, which clears it
+PIC_NO_AUTO_UPDATE test seam: set by the Makefile's script runs; the terminal interface then starts no pic update, so no test clones or builds pic's source
 PIC_TEST_UPDATE_MS test seam: how often the terminal interface looks at its own file for a newer pic, and how long a replaced file must keep still, instead of 30000 and 2000 ms (dev builds only)
 PIC_TEST_RC_SETTLE_MS test seam: how long a replaced pic must keep still before pic remote starts it instead of 2000 ms, so a test can see it stale (dev builds only)
 scopedModels the settings list's row for Ctrl+P's scope, which set_scoped_models and /scoped-models keep, not a stored setting

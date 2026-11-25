@@ -877,10 +877,33 @@ static void last_assistant_text(pic_store *s, const char *line) {
     free(m);
 }
 
+/* Whether a set_model line names a profile. */
+static int jtext_is_profile(const char *line) {
+    char *p = jtext(line, "$.profile");
+    int is = p != NULL;
+    free(p);
+    return is;
+}
+
 static void set_model(const char *line) {
-    char *provider = jtext(line, "$.provider"), *id = jtext(line, "$.modelId"), name[320];
+    char *provider = jtext(line, "$.provider"), *id = jtext(line, "$.modelId"), name[320], *profile = jtext(line, "$.profile");
+    char pmodel[200] = "", pkey[PIC_CRED_LABEL_CAP] = "", plevel[16] = "";
     model_list l;
     int found = -1;
+    if (profile) { /* pic's: a profile's model, and its key and level */
+        int have = pic_profile_get(profile, pmodel, sizeof pmodel, pkey, sizeof pkey, plevel, sizeof plevel);
+        free(profile);
+        if (!have || !strchr(pmodel, '/')) {
+            fail(line, "set_model", "no such profile (pic profiles lists them)");
+            free(provider);
+            free(id);
+            return;
+        }
+        free(provider);
+        free(id);
+        provider = strndup(pmodel, (size_t)(strchr(pmodel, '/') - pmodel));
+        id = strdup(strchr(pmodel, '/') + 1);
+    }
     if (!provider || !id) {
         fail(line, "set_model", "provider and modelId must be strings");
         free(provider);
@@ -894,6 +917,9 @@ static void set_model(const char *line) {
     }
     char *label = jtext(line, "$.credential"), msg[400];
     pic_model m;
+    if (!label && pmodel[0] && pkey[0] && jtext_is_profile(line)) {
+        label = strdup(pkey);
+    }
     if (found < 0) {
         (void)snprintf(msg, sizeof msg, "Model not found: %s", name);
         fail(line, "set_model", msg);
@@ -908,6 +934,9 @@ static void set_model(const char *line) {
         fail(line, "set_model", "cannot keep that key");
     } else {
         rpc_use_model(name);
+        if (plevel[0] && jtext_is_profile(line)) {
+            rpc_set_level(plevel);
+        }
         if (jbool(line, "$.persist") == 1) {
             (void)pic_model_remember(name);
         }

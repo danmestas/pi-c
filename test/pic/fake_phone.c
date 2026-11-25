@@ -25,6 +25,7 @@
  *         seen TEXT          waits up to 30 s for any message so far containing TEXT
  *         expectnot TEXT MS  fails if one containing TEXT arrives within MS
  *         replay             posts the last record again (a replay)
+ *         garble N           posts N pings whose tags are broken (records that never open)
  *         swapsend JSON      seals JSON, then a ping, and posts the ping first (a reordering: the
  *                            record with the lower counter arrives late)
  *         nosession MS       fails if a session is made within MS (a phone pic must not answer)
@@ -973,6 +974,16 @@ static int run(const char *dir) {
             }
         } else if (strcmp(l, "replay") == 0) {
             (void)post(chan_b64, tok_b64, last_rec, last_n);
+        } else if (strcmp(l, "garble") == 0 && arg) {
+            while (!have_session) {
+                pump(100);
+            }
+            for (int k = atoi(arg); k > 0; k--) {
+                unsigned char rec[PIC_NOISE_RECORD_CAP];
+                size_t rn = pic_noise_record(&T, 1, "{\"type\":\"ping\"}", 15, rec);
+                rec[rn - 1] ^= 0x5a;
+                (void)post_record(chan_b64, tok_b64, rec, rn);
+            }
         } else if (strcmp(l, "skip") == 0) {
             T.send_n++;
         } else if (strcmp(l, "newsession") == 0) {

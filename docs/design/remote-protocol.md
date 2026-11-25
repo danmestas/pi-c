@@ -554,6 +554,9 @@ Every command that changes anything is a committed journal row before `pic remot
   when a session opens, after a reload too. It is deleted on its `response` or `error`. One that
   waited longer than the inbox would keep it (10 minutes for a steer or a stop, a day for anything
   else) is not sent and is shown as not delivered.
+- **Busy.** pic waits at most a quarter of a second for a journal another pic is writing. A
+  command it cannot commit in that time is answered `error` `busy` ("this conversation is busy on
+  the computer; try again"); the page shows it, and sending it again may succeed.
 - **What the page sends for typed text.** `prompt` with `streamingBehavior` `steer` when the
   conversation was running as it was typed, `followUp` otherwise, so the command is still right if
   the request ended, or another started, before it arrived.
@@ -578,6 +581,8 @@ abort, a day for a follow-up.
 | `new_session` then `prompt` | `prompt` with `session` `+W`; the response names the conversation | 2 |
 | `set_model`, `set_thinking_level` | held by `pic remote` for the conversation's next request, as `pic --mode rpc` holds its own; that request records it | 2 |
 | `set_session_name` | the conversation's name, written as `pic --mode rpc` writes it | 2 |
+| `get_credentials`, `check_credentials`, `get_profiles` | pic's: answered by `pic remote` as `pic --mode rpc` answers them: names, kinds, states, what is left, expiry, rules and profiles, never a key | amendment, 2026-11-24 |
+| `set_credential` | pic's: the conversation's next requests go with that key of the model's provider, held as `set_model` is; with `persist`, the provider's saved key (`pic auth use`) | amendment, 2026-11-24 |
 | `compact` | `pic compact --now` in a process of its own; refused while a request runs | 2 |
 | `delete_session`, `restore_session` | pic's own, not Pi's: the conversation deleted (hidden from every list) or brought back, as `pic sessions delete` and `restore` do; deleting a running one is refused | amendment, 2026-11-24 |
 | `clear_queue`, `cycle_model`, `cycle_thinking_level`, `set_steering_mode`, `set_follow_up_mode`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`, `bash`, `abort_bash`, `fork`, `clone`, `rewind` | the inbox, each added there as grapevine adds commands | later |
@@ -1256,3 +1261,23 @@ The page's pairing takes fewer steps; none of this changes the wire:
   paired it says, once, that notifications need the page on the Home Screen, and that the Home
   Screen page is added as a new device with a code typed from this one's "Add a device".
 - Both phones show the six digits large.
+
+### Keys and profiles
+
+Added with pic's `/auth` (2026-11-24). A phone sees the keys and switches between them; it never
+reads one. No change to the envelope, the records or the relay.
+
+- `get_credentials` answers every key of every provider: its `provider`, `label`, `kind`,
+  whether it is `active`, its `state`, what is `left` and how old that is, its expiry, and the
+  rules (`bindings`) that give a family of models a key. `check_credentials` runs the free
+  checks first, on the computer; the phone never talks to a provider. `get_profiles` lists the
+  profiles, each a name for a model, a key and a thinking level.
+- `set_credential` (`provider`, `label`) is held by `pic remote` for the conversation, as
+  `set_model` is, and passed to its next request as the key to use; `get_state` reports it as
+  `credential` (`provider:label`), or the conversation's own when the phone chose none. With
+  `persist: true` it is the provider's saved key instead, for every conversation.
+- `set_model` takes `profile` in place of `provider` and `modelId`: the profile's model, and its
+  key and thinking level when it names them.
+- Not carried, and answered `not_available`: storing a key (`add_credential`), a key from a
+  command, removing a key, rules (`set_model_credential`), expiry (`set_credential_expiry`) and
+  `unlock`. A key, a command or a passphrase never crosses the relay.

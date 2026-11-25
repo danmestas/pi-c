@@ -72,6 +72,8 @@ interface exits.
 | Constant | Value | Why |
 |---|---|---|
 | `RMT_IDLE_S` | 45 | no byte for this long: the stream is dead (the relay comments every 15 s) |
+| `RMT_QUIET_MS` | 120000 | no record for this long while a phone is on screen (it pings each minute): reconnect |
+| `RMT_OPEN_FAILS` | 3 | records in a row that do not open on a confirmed session: it is reset |
 | `RMT_BACKOFF_MAX_MS` | 60000 | the reconnect wait doubles from 1 s to this, a fifth either way |
 | `RMT_JUMP_MS` | 10000 | a tick this late, or the wall clock this far ahead of the monotonic one: a sleep or a stop |
 | `RMT_ACK_BYTES`, `RMT_ACK_RECORDS`, `RMT_ACK_MS` | 256 KiB, 128, 5000 | read and not yet acknowledged: past any, a list request carries `Pic-Ack` on its own |
@@ -80,6 +82,26 @@ On a jump the loop sets the stream's `kick` (the thread drops the connection at 
 cuts its wait short) and restamps every lane's queue, so what waited is posted rather than dropped
 as 30 s stale. A relay that does not answer at the start is waited for on the same schedule; a
 refusal (an HTTP status) ends `pic remote`.
+
+Comments keep the stream within `RMT_IDLE_S` but say only that the connection is open: a relay
+can keep commenting on a reader it no longer writes records to. So the loop also kicks the stream
+when it has brought no record for `RMT_QUIET_MS` while a device with a confirmed session says it is
+visible (`presence`), since that phone pings each minute. A record that does not open is dropped;
+one whose counter was used already (a replay or a duplicate) says nothing against its session, but
+`RMT_OPEN_FAILS` others in a row on a confirmed session drop the session and answer a reset, as for
+a session pic does not have, so the phone makes a new one.
+
+The loop must never wait long: each journal it opens gets a busy wait of `RMT_BUSY_MS` (250 ms)
+instead of the store's 30 s, so a write another pic holds (a loop round, a running request) fails
+fast; a command that needed it is answered `busy` and a follow pass is tried again next tick. A
+follow pass reads at most `RMT_PAGE` (200) entries (`pic_follow_pass`'s `max`) and sends a mark
+after each page, the rest on the following ticks. A watchdog thread logs a tick that has not ended
+after `RMT_STALL_MS` (10 s) with what the loop was doing (`rmt_doing`); `pic remote status` says
+stalled when the status file, written at least every 5 s while connected, is 5 s older than that.
+
+Every line `pic remote` writes starts with the UTC time (`rmt_log`). The stream thread logs each
+reconnect with its reason (`why`); drops and resets are logged with a count, a kind at most once
+every 10 s (`rmt_tally`).
 
 The stream thread counts what it reads (atomics in `rmt_stream`); each tick the loop puts the last
 id in `Pic-Ack` on every call it makes, and when none carried it and too much waits, makes one

@@ -355,6 +355,130 @@ EOS
 done_ok $PR replay
 printf 'PASS: a replayed record and one that arrives after a later one are dropped\n'
 
+# Records a confirmed session cannot open, three in a row, reset it, so the phone makes a new one
+# instead of waiting; a stream that keeps its keepalive while records stop is opened again once a
+# phone on screen has been quiet that long (PIC_TEST_RC_QUIET_MS); and each line of the log says
+# when, and why it reconnected, dropped or reset. (The phone takes a reset 5 s after its handshake.)
+if [ "$FAULTS" = 1 ]; then
+    kill "$RP"
+    gone "$RP"
+    nr=$((nr + 1))
+    RO="$T/remote$nr.out"
+    PIC_TEST_RC_QUIET_MS=1500 PIC_TEST_RC_STALL_MS=1500 PIC_TEST_RC_STALL_FILE="$T/stall" PIC_TEST_RC_PAGE=2 \
+        "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+    RP=$!
+    bg $RP
+    await "$RO" 'pic remote: connected'
+    script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+sleep 5500
+garble 3
+expectreset
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+    done_ok $PR garble
+    [ "$(grep -c '^session$' "$T/ph1.run")" -ge 2 ] || fail "garble: no new session: $(cat "$T/ph1.run")"
+    cat "$RO" "$T/remote$nr.err" > "$T/garble.log"
+    grep -qF 'did not open (2 in a row)' "$T/garble.log" || fail "garble: no drop line: $(cat "$T/garble.log")"
+    grep -qF '3 records in a row did not open' "$T/garble.log" || fail "garble: no reset line: $(cat "$T/garble.log")"
+    printf 'PASS: records a session cannot open, three in a row, reset it, and the phone starts a new one\n'
+
+    script "$T/ph1" <<EOS
+send {"type":"presence","payload":{"visible":true}}
+send {"type":"ping"}
+expect {"type":"pong"}
+mark go-deaf
+waitfor at-deaf
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+    i=0; until [ -e "$T/ph1/go-deaf" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "deaf: $(cat "$T/ph1.run")"; sleep 0.05; done
+    ctl deaf
+    touch "$T/ph1/at-deaf"
+    done_ok $PR deaf
+    cat "$RO" "$T/remote$nr.err" > "$T/deaf.log"
+    grep -qF 'reconnecting' "$T/deaf.log" || fail "deaf: no reconnect line: $(cat "$T/deaf.log")"
+    grep -qF 'the stream ended (asked to reconnect)' "$T/deaf.log" || fail "deaf: no reason: $(cat "$T/deaf.log")"
+    stamp='^[0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z pic remote: '
+    [ "$(grep -vc "$stamp" "$T/deaf.log")" = 0 ] || fail "log: a line without its time: $(grep -v "$stamp" "$T/deaf.log")"
+    printf 'PASS: a stream that brings keepalives but no records is opened again; each log line has its time\n'
+
+    # Another pic holding the journal's write lock (a loop round, a running request) does not stop
+    # pic remote: a command that must write is answered busy at once, and everything else goes on.
+    rm -f "$T/hold.in"
+    mkfifo "$T/hold.in"
+    "$SQLITE3" "$DB" < "$T/hold.in" > "$T/hold.out" 2>&1 &
+    HOLD=$!
+    bg $HOLD
+    exec 4> "$T/hold.in"
+    printf 'BEGIN IMMEDIATE; UPDATE pic_session SET updated_ms = updated_ms;\nSELECT 1;\n' >&4
+    await "$T/hold.out" 1
+    t0=$(date +%s)
+    script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+send {"type":"command","session":"$SESS","key":"k-held-0000000001","payload":{"type":"follow_up","message":"held"}}
+expect "code":"busy"
+send {"type":"sync","session":"$SESS","seq":-1}
+expect {"type":"sync","session":"$SESS"
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+    done_ok $PR held
+    t1=$(date +%s)
+    printf 'COMMIT;\n' >&4
+    exec 4>&-
+    gone $HOLD
+    grep -qF 'busy on the computer' "$T/ph1.run" || fail "held: $(cat "$T/ph1.run")"
+    [ $((t1 - t0)) -lt 15 ] || fail "held: the phone waited $((t1 - t0)) s"
+    if grep -qF 'stalled:' "$RO"; then fail "held: the loop stalled: $(cat "$RO")"; fi
+    printf 'PASS: a journal another pic is writing: a command is answered busy and pic remote goes on\n'
+
+    # A long history goes a page at a time (PIC_TEST_RC_PAGE=2 entries), each page with its mark,
+    # and arrives whole: every entry once, in order.
+    script "$T/ph1" <<EOS
+send {"type":"sync","session":"$SESS","seq":0}
+expect "type":"agent_end"
+sleep 2000
+EOS
+    done_ok $PR pages
+    last=$(q "SELECT max(e.seq) FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id WHERE u.session_id = '$SID'")
+    marks=$(grep -c '^<- {"type":"sync","session":"'"$SESS"'"' "$T/ph1.run")
+    [ "$marks" -ge 2 ] || fail "pages: $marks marks: $(cat "$T/ph1.run")"
+    grep -qF '"type":"sync","session":"'"$SESS"'","seq":'"$last"',' "$T/ph1.run" || fail "pages: no mark at $last: $(grep '"type":"sync"' "$T/ph1.run")"
+    seqs=$(grep -o '"payload":{"type":"message_end","seq":[0-9]*' "$T/ph1.run" | grep -o '[0-9]*$')
+    [ "$(printf '%s\n' "$seqs" | sort -n | uniq -d)" = "" ] || fail "pages: an entry twice"
+    [ "$(printf '%s\n' "$seqs" | sort -n)" = "$seqs" ] || fail "pages: out of order"
+    [ "$(printf '%s\n' "$seqs" | wc -l | tr -d ' ')" = "$(q "SELECT count(*) FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id WHERE u.session_id = '$SID' AND e.kind IN ('user', 'assistant', 'answer')")" ] ||
+        fail "pages: messages: $seqs"
+    printf 'PASS: a long history goes in pages, each with its mark, every message once and in order\n'
+
+    # A loop that does not come back is logged by the watchdog, and pic remote status says stalled;
+    # once it moves again, both say so.
+    touch "$T/stall"
+    await "$RO" 'stalled: the loop has been stuck'
+    i=0
+    until PIC_TEST_RC_STALL_MS=1500 "$PIC" remote status > "$T/stalled.out" 2>&1 && grep -qF 'stalled for' "$T/stalled.out"; do
+        i=$((i + 1))
+        [ "$i" -lt "$TRIES" ] || fail "stall: status: $(cat "$T/stalled.out")"
+        sleep 0.05
+    done
+    rm -f "$T/stall"
+    await "$RO" 'the loop is moving again'
+    i=0
+    until PIC_TEST_RC_STALL_MS=1500 "$PIC" remote status > "$T/stalled.out" 2>&1 && grep -qF ': connected' "$T/stalled.out"; do
+        i=$((i + 1))
+        [ "$i" -lt "$TRIES" ] || fail "stall: status after: $(cat "$T/stalled.out")"
+        sleep 0.05
+    done
+    printf 'PASS: a stuck loop is logged with what it was doing, and status says stalled until it moves\n'
+    kill "$RP"
+    gone "$RP"
+    remote
+fi
+
 # A key from another phone's static key on this phone's channel: no answer.
 mkdir -p "$T/thief"
 { sed -n 1p "$T/ph4/pairing"; sed -n 2,4p "$T/ph4/pairing"; sed -n 5p "$T/ph1/pairing"; sed -n 6p "$T/ph4/pairing"; } > "$T/thief/pairing"
@@ -908,6 +1032,7 @@ SESSC="$DB/$SIDC"
 sed 's/"models":\[{"id":"m"}\]/"models":[{"id":"m"},{"id":"m2","reasoning":true}]/' "$PIC_MODELS_FILE" > "$T/models-c.json"
 export PIC_MODELS_FILE="$T/models-c.json"
 E2=$(q "SELECT min(seq) - 1 FROM pic_entry WHERE submission_id = (SELECT min(id) + 1 FROM pic_submission)")
+pic profiles set quick --model fake/m --thinking low > /dev/null 2> "$T/prof.err" || fail "profile: $(cat "$T/prof.err")"
 kill "$RP"
 gone "$RP"
 remote
@@ -960,6 +1085,21 @@ seen "command":"prompt","success":true
 seen :k-ctl-prompt-00001","status":"answered"
 cmd k-ctl-state-000002 {"type":"command","session":"$SESSC","key":"k-ctl-state-000002","payload":{"type":"get_state"}}
 expect "model":{"provider":"fake","id":"m2"},"thinkingLevel":"high"
+cmd k-ctl-creds-000001 {"type":"command","session":"$SESSC","key":"k-ctl-creds-000001","payload":{"type":"get_credentials"}}
+expect "command":"get_credentials","success":true,"data":{"credentials":[
+seen "provider":"fake","label":"env","kind":"env"
+cmd k-ctl-setkey-00001 {"type":"command","session":"$SESSC","key":"k-ctl-setkey-00001","payload":{"type":"set_credential","provider":"fake","label":"env"}}
+expect "command":"set_credential","success":true,"data":{"provider":"fake","label":"env","persist":false}
+cmd k-ctl-badkey-00001 {"type":"command","session":"$SESSC","key":"k-ctl-badkey-00001","payload":{"type":"set_credential","provider":"fake","label":"nosuch"}}
+expect "error":"fake has no key named \"nosuch\""
+cmd k-ctl-state-000003 {"type":"command","session":"$SESSC","key":"k-ctl-state-000003","payload":{"type":"get_state"}}
+expect "credential":"fake:env"
+cmd k-ctl-profs-000001 {"type":"command","session":"$SESSC","key":"k-ctl-profs-000001","payload":{"type":"get_profiles"}}
+expect "profiles":[{"name":"quick","model":"fake/m","credential":null,"thinking":"low"}]
+cmd k-ctl-setprof-0001 {"type":"command","session":"$SESSC","key":"k-ctl-setprof-0001","payload":{"type":"set_model","profile":"quick"}}
+expect "command":"set_model","success":true,"data":{"id":"m"
+cmd k-ctl-state-000004 {"type":"command","session":"$SESSC","key":"k-ctl-state-000004","payload":{"type":"get_state"}}
+expect "model":{"provider":"fake","id":"m"},"thinkingLevel":"low"
 EOS
 i=0
 until [ -e "$T/ph1/go-status" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "controls: $(cat "$T/ph1.run")"; sleep 0.05; done
@@ -974,7 +1114,8 @@ done_ok $PR controls
 [ "$(q "SELECT model || ' ' || thinking FROM pic_submission WHERE request_key LIKE 'rc:%:k-ctl-prompt-00001'")" = 'fake/m2 high' ] ||
     fail "controls: the request's model: $(q "SELECT model, thinking FROM pic_submission WHERE request_key LIKE 'rc:%'")"
 [ "$(q "SELECT model FROM pic_submission WHERE request_key NOT LIKE 'rc:%' ORDER BY id DESC LIMIT 1")" = fake/m ] || fail "controls: earlier requests"
-printf 'PASS: controls from the phone: models and levels, a choice the next request records, stats, the name, delete and undo, compaction once; marks say where earlier requests start; the status names the phone and its conversation\n'
+! grep -aqF "$ANTHROPIC_API_KEY" "$T/ph1.run" || fail "controls: a key reached the phone"
+printf 'PASS: controls from the phone: models and levels, a choice the next request records, stats, the name, delete and undo, compaction once; the keys with their state and a key for the conversation, never a key itself; profiles; marks say where earlier requests start; the status names the phone and its conversation\n'
 kill "$spid" 2> /dev/null
 export PIC_MODELS_FILE="$T/models$n.json"
 

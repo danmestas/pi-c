@@ -82,8 +82,9 @@ command works too: `pic send '{"type":"steer","message":"look at the tests"}'`.
 
 `pic send prompt TEXT` follows Pi's rules for a prompt sent while the agent is busy: with
 `"streamingBehavior":"steer"` (or `"followUp"`) in the JSON form it is a steer (or a follow-up), and
-without it, it is refused while a request runs. Sent while nothing runs, it waits like a follow-up
-and runs after the next request that runs there; pic starts nothing to run it.
+without it, it is refused while a request runs. Sent while nothing runs, pic starts a request there
+for it, unless `grapevine.wake` is false, and then it waits like a follow-up and runs after the next
+request that runs there ([peers](peers.md)).
 
 `pic send` prints the message's state and its key, and returns as soon as the message is saved;
 `--wait` waits for it to be delivered and prints the response the running pic gave. The pic running
@@ -194,13 +195,17 @@ first phone does the same. `/rc` shows whether it is connected or reconnecting, 
 on again, and the footer shows `/rc` at its right end, green while it is connected and dim while `pic remote` is down or offline (checked every 10 seconds; a click on it opens `/rc` when the mouse is on, and it is left out of a window under 40 columns). It needs
 the credential store unlocked, so `/rc` asks for the passphrase if the store has one and is locked;
 the key is passed to `pic remote` privately, never on its command line. Its messages go to
-`~/.pic/remote.log`. If it crashes while pic is open, pic starts it again.
+`~/.pic/remote.log`, each line starting with the time in UTC, including each time it reconnects to
+the relay and why. If it crashes while pic is open, pic starts it again.
 
 In a shell, `pic remote` runs in the foreground until Ctrl-C. With the store's key in the Keychain
 or `~/.pic/master.key` it starts with no prompt; a store with a passphrase asks for it on the
 terminal every time it starts, and with no terminal it exits with a message. `pic remote status`
-says whether one runs and how it is connected, and `pic remote stop` stops it, wherever it was
-started. One `pic remote` runs per user: a second says one is running. With no phone paired it says
+says whether one runs and how it is connected, or that it is stalled when it has stopped answering
+for 15 seconds (`~/.pic/remote.log` then says what it was doing), and `pic remote stop` stops it,
+wherever it was started. While another pic is writing a conversation, a message from the phone that
+must change it is answered "this conversation is busy on the computer; try again" rather than
+waiting. One `pic remote` runs per user: a second says one is running. With no phone paired it says
 so and waits for one. Either way, it says goodbye to each phone when stopped.
 
 When you install a newer pic, a running `pic remote` notices and starts the new one in its place
@@ -288,6 +293,11 @@ same way.
   The models offered are the ones with a key on the computer.
 - See how full the context is, the tokens used and the cost so far, beside those buttons; they
   update when a request ends.
+- See every key and sign-in on the computer, as `/auth` lists them: their state, what is left and
+  how old that is, when they expire, and which one the conversation uses. Choose the key the
+  conversation's next request goes with, or make one the provider's for every conversation; run
+  the free checks; and choose a [profile](models.md#profiles). The phone never sees a key: it
+  cannot read, add or remove one, nor change a rule or an expiry.
 - Rename the conversation, and compact it now (the menu at the top right). Compacting waits for no
   request: while one runs it is refused, where Pi's `/compact` would stop the request first.
 - Delete a conversation: swipe it left in the list, or choose Delete in its … menu or the
