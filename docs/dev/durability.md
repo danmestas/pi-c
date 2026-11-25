@@ -90,10 +90,11 @@ reported input), so a recovered plan cuts where the first would have.
 `pic_meta.schema_version` changes only when an existing table changes, or when journals need their
 rows rewritten: a step in `st_migrate`, which takes the journal lock exclusive, so every older pic
 must close the journal first (a session that runs for days blocks it for days). Additive tables
-don't bump the schema. A table of its own, made `IF NOT EXISTS` with the rest on every `pic_open`
-(which runs under the shared lock beside other pics), is invisible to older pics, and its readers
-take a missing table or row as the old behaviour; `pic_session_origin` is one. A narrow open never
-creates it, so a query from one falls back when the table is absent.
+and indexes don't bump the schema. A table of its own, or an index, made `IF NOT EXISTS` on every
+`pic_open` (which runs under the shared lock beside other pics), is invisible to older pics, and
+its readers take a missing table or row as the old behaviour: `pic_session_origin` is one, and the
+indexes readers look up by, `pic_entry_submission` and `pic_submission_session`, are others. A
+narrow open never creates them, so a query from one falls back, or is slower, when they are absent.
 
 ## Who may work a conversation
 

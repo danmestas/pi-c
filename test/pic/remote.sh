@@ -41,6 +41,8 @@ cleanup() {
     rm -rf -- "$T"
 }
 trap cleanup EXIT HUP INT TERM
+# and a pic remote this run starts ends by itself (dev builds) should the run be killed before cleanup
+export PIC_TEST_RC_DEADLINE_S=1800
 fail() {
     printf 'FAIL: %s\n' "$*" >&2
     for f in "$T"/*.out "$T"/*.err "$T"/*.run "$HOME/.pic/remote.log"; do [ -s "$f" ] && { printf -- '--- %s\n' "$f" >&2; tail -20 "$f" >&2; }; done
@@ -433,7 +435,9 @@ EOS
     gone $HOLD
     grep -qF 'busy on the computer' "$T/ph1.run" || fail "held: $(cat "$T/ph1.run")"
     [ $((t1 - t0)) -lt 15 ] || fail "held: the phone waited $((t1 - t0)) s"
-    if grep -qF 'stalled:' "$RO"; then fail "held: the loop stalled: $(cat "$RO")"; fi
+    # held for the whole script, a loop that waited on the lock would be stuck seconds on end; a
+    # second's hiccup on a loaded machine (the stall seam is 1.5 s here) is not that
+    if grep -Eq '(moving again after|stuck for) ([5-9]|[1-9][0-9]+) s' "$RO"; then fail "held: the loop stalled: $(grep -F stall "$RO")"; fi
     printf 'PASS: a journal another pic is writing: a command is answered busy and pic remote goes on\n'
 
     # A long history goes a page at a time (PIC_TEST_RC_PAGE=2 entries), each page with its mark,
@@ -889,6 +893,80 @@ grep -qF "is pic's user database, not a journal" "$T/udb.err" || fail "userdb as
 printf 'PASS: --db naming the user database is refused: no journal tables, no workspace row\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
+
+# A large journal written while phones are served: 60 conversations over 40,000 entries, the most
+# recent of them holding nearly all, and a worker adding entries all along. Each part of the list
+# is built again only when its journal changes, with work that does not grow with the entries (its
+# statements' steps: a walk of pic_entry would take millions; the clock of a loaded machine is no
+# measure), and the loop keeps answering pings.
+kill "$RP"
+gone "$RP"
+mkdir "$T/bigws"
+BIG="$T/big.sqlite"
+"$PIC" --db "$BIG" --workspace "$T/bigws" check > /dev/null 2>&1 || fail "big: check"
+pad=$(head -c 600 /dev/zero | tr '\0' x)
+"$SQLITE3" "$BIG" "BEGIN;
+  INSERT INTO pic_session(id, created_ms, updated_ms) SELECT printf('b%04d', value), 1, 1 FROM generate_series(1, 60);
+  INSERT INTO pic_submission(id, request_key, content, status, session_id)
+    SELECT value, 'big-' || value, 'question ' || value, 'answered', printf('b%04d', value) FROM generate_series(1, 60);
+  INSERT INTO pic_entry(submission_id, kind, body) SELECT 1 + (value % 59), 'user', 'early $pad' FROM generate_series(1, 2000);
+  INSERT INTO pic_entry(submission_id, kind, body) SELECT 60, 'user', 'late $pad' FROM generate_series(1, 38000);
+  COMMIT" || fail "big: rows"
+[ "$("$SQLITE3" "$BIG" "SELECT count(*) FROM pic_entry")" -ge 40000 ] || fail "big: entries"
+nr=$((nr + 1))
+RO="$T/remote$nr.out"
+PIC_TEST_RC_LIST_TIMES=1 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+RP=$!
+bg $RP
+await "$RO" 'pic remote: connected'
+( i=0; while [ $i -lt 60 ] && [ ! -e "$T/big.stop" ]; do
+    "$SQLITE3" -cmd ".timeout 10000" "$BIG" "INSERT INTO pic_entry(submission_id, kind, body) VALUES(60, 'user', 'more')" 2> /dev/null
+    sleep 0.05; i=$((i + 1)); done ) &
+bg $!
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "session":"$BIG/b0060"
+send {"type":"ping"}
+expect {"type":"pong"}
+sleep 1000
+send {"type":"ping"}
+expect {"type":"pong"}
+sleep 1000
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR "big journal"
+touch "$T/big.stop"
+await "$RO" "pic remote: listed $BIG in "
+heavy=$(sed -n "s|^pic remote: listed $BIG in [0-9]* ms, \([0-9]*\) steps\$|\1|p" "$RO" | awk '$1 >= 100000' | head -3)
+[ -z "$heavy" ] || fail "big: list parts took $heavy steps: $(grep -F 'listed' "$RO" | tail -5)"
+grep -q "^pic remote: listed $BIG in [0-9]* ms, [0-9]* steps\$" "$RO" || fail "big: no step count: $(grep -F listed "$RO")"
+[ "$(grep -c "listed $BIG in " "$RO")" -ge 2 ] || fail "big: built once only, though the journal changed: $(grep -F listed "$RO")"
+printf 'PASS: a large journal written all along: each list part a bounded amount of work, built again only on a change; the loop keeps answering (%s parts, at most %s steps)\n' \
+    "$(grep -c "listed $BIG in " "$RO")" "$(sed -n "s|^pic remote: listed $BIG in [0-9]* ms, \([0-9]*\) steps\$|\1|p" "$RO" | sort -n | tail -1)"
+# Out of time (a budget of 0 ms, a dev build's seam): the part is given up, said once, and the
+# phone is still answered at once.
+kill "$RP"
+gone "$RP"
+nr=$((nr + 1))
+RO="$T/remote$nr.out"
+PIC_TEST_RC_LIST_BUDGET_MS=0 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+RP=$!
+bg $RP
+await "$RO" 'pic remote: connected'
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "type":"sessions"
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR "big journal, no time"
+await "$RO" "pic remote: listing $BIG took over"
+[ "$(grep -c "listing $BIG took over" "$RO")" = 1 ] || fail "big: said more than once: $(grep -F 'took over' "$RO")"
+printf 'PASS: a list part out of time is given up and said once; the phone is still answered\n'
+kill "$RP"
+gone "$RP"
+remote
 
 # Only what a person drives is listed. A conversation records what started it: a person (here, as
 # PIC_ORIGIN says), a pic from inside another's tool call (an agent, its parent that conversation),

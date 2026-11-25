@@ -380,6 +380,13 @@ static const char link_sql[] =
     "    WHERE id = (SELECT session_id FROM pic_submission WHERE id = NEW.submission_id);"
     "END;";
 
+/* What the readers of a conversation look up by (pic remote's list, its notifications, a follow):
+ * a request's entries, a conversation's requests. Additive, so no schema version
+ * (docs/dev/durability.md); made after the migrations, which add the columns they name. */
+static const char index_sql[] =
+    "CREATE INDEX IF NOT EXISTS pic_entry_submission ON pic_entry(submission_id, seq);"
+    "CREATE INDEX IF NOT EXISTS pic_submission_session ON pic_submission(session_id, id);";
+
 static void sha3_fn(sqlite3_context *ctx, int argc, sqlite3_value **argv);
 
 static int st_fail(pic_store *s, const char *fmt, ...) {
@@ -1686,7 +1693,7 @@ int pic_open(pic_store *s, const char *db_path) {
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, trash_sql) != 0 || pic_exec(s, wake_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 ||
+    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, trash_sql) != 0 || pic_exec(s, wake_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 || pic_exec(s, index_sql) != 0 ||
         pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('schema_version','" PIC_SCHEMA_VERSION "')") != 0 ||
         /* the journal's identity, for a peer's sender and keys (docs/design/grapevine.md): random,
          * so a copied file is told apart only by where it is, and never changed */
