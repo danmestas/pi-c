@@ -55,8 +55,8 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `remote.invite` | string | unset | the invitation the relay needs to make this computer's mailbox; `pic settings remote.invite INVITE` |
 | `loops.tool` | true, false | true | `wake` is among the default tools: the model may start a monitor, and a loop or a goal once you agree ([loops](../manual/loops.md)); false leaves it out |
 | `grapevine.sendMessage` | true, false | true | `send_message` is among the default tools; false leaves it out (`--tools +send_message` still adds it) |
-| `grapevine.wake` | true, false | false | a `send_message` to a conversation with nothing running starts a `pic run` there; off, it waits for a request ([peers](../manual/peers.md)) |
+| `grapevine.wake` | true, false | true | a `send_message` to a conversation with nothing running starts a request there; false, it waits for one ([peers](../manual/peers.md)) |
 | `grapevine.maxHops` | number | 8 | a message that has passed through more conversations than this is refused |
-| `grapevine.maxWakes` | number | 3 | requests messages may start in a conversation since a person last prompted there; more are refused |
+| `grapevine.maxWakes` | number | 0 | requests messages may start in a conversation since a person last prompted there; more are refused; 0, unset or a huge number: no limit |
 | `remote.phonePairing` | on, off | on | whether a paired phone may add a device (Add a device, approved on that phone); off: pairing at the computer only |
 | `remote.notify` | all, remote, off | all | which finished requests notify paired phones: every one, only those a phone started or steered, or none |
