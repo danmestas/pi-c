@@ -1614,6 +1614,54 @@ static void md_has_tok(const char *what, const char *text, size_t cols, tui_toke
     md_has(what, text, cols, 0, n);
 }
 
+static const char *const md_long_table =
+    "| Item | Fix and evidence |\n|---|---|\n"
+    "| 1. Renewal deadline | `dispatch_renewal_reserve` verifies that CGI and the timer refuse a renewal with less than **1,000 ms** left, without claiming, marking, or calling the issuer. `revoke_and_cancel` verifies a post-send 503\xe2\x80\x94" "even a ledger-close failure after a 2xx\xe2\x80\x94" "does not mean it failed. |\n"
+    "| 2. App revocation | `dispatch_grant_revoke_windows` covers `GRANT_READY` / `LEDGER_SAVED`; Alice's next request is denied and `f.retired=0` holds. |\n";
+
+/* Every output line of a rendered table is a box row, never a raw pipe line. */
+static void md_no_raw(const char *what, const char *text, size_t cols)
+{
+    char *got = md_plain(text, cols, 0);
+    if (strstr(got, "|---") || strstr(got, "| Item"))
+        fail(what, "raw table lines in \"%s\"", got);
+    if (!strstr(got, "\xe2\x94\x82"))
+        fail(what, "no box rows in \"%s\"", got);
+    free(got);
+}
+
+static void md_table_cases(void)
+{
+    char buf[4096];
+    md_no_raw("long table at 100", md_long_table, 100);
+    md_no_raw("long table at 60", md_long_table, 60);
+    md_no_raw("long table at 30", md_long_table, 30);
+    (void)snprintf(buf, sizeof buf, "Here is the table:\n%s", md_long_table);
+    md_no_raw("table right after a paragraph", buf, 80);
+    (void)snprintf(buf, sizeof buf, "- a list line\n%s", md_long_table);
+    md_no_raw("table right after a list", buf, 80);
+    md_no_raw("pipe in a code span", "| a | b |\n|---|---|\n| `x|y` | z |\n", 40);
+    md_no_raw("escaped pipe", "| Item | b |\n|---|---|\n| x\\|y | z |\n", 40);
+    md_no_raw("short row", "| Item | b |\n|---|---|\n| x |\n", 40);
+    md_no_raw("long row", "| Item | b |\n|---|---|\n| x | y | z |\n", 40);
+    md_no_raw("no outer pipes", "Item | b\n--- | ---\nx | y\n", 40);
+    md_is("narrow window: one Header: cell line per cell", "| Item | b |\n|---|---|\n| xxxx | yyyy |\n| p | q |\n", 6,
+          "Item:\nxxxx\nb:\nyyyy\n\nItem:\np\nb: q");
+    {
+        const char *t = "| A | B |\n|---|---|\n| 1 | 2 |\n";
+        char two[128];
+        check_int("streaming: header alone is held", tui_markdown_table_open("intro\n| A | B |\n"), 1);
+        check_int("streaming: table so far is held", tui_markdown_table_open(t), 1);
+        check_int("streaming: table so far is not a block", (int)tui_markdown_block_len(t), 0);
+        check_int("streaming: a partial row is held", tui_markdown_table_open("| A | B |\n|---|---|\n| 1 | 2"), 1);
+        check_int("streaming: plain lines are not held", tui_markdown_table_open("one\ntwo\n"), 0);
+        (void)snprintf(two, sizeof two, "%safter\nmore\n", t);
+        check_int("streaming: a table ends at the first non-row line", (int)tui_markdown_block_len(two), (int)strlen(t));
+        (void)snprintf(two, sizeof two, "%s\nafter\n", t);
+        check_int("streaming: a table ends at a blank line", (int)tui_markdown_block_len(two), (int)strlen(t) + 1);
+    }
+}
+
 static void test_markdown(void)
 {
     md_is("paragraph and heading", "# Title\n\nSome text.", 40, "Title\n\nSome text.");
@@ -1672,6 +1720,7 @@ static void test_markdown(void)
           "\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xa4\n"
           "\xe2\x94\x82 33 \xe2\x94\x82 4  \xe2\x94\x82\n"
           "\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xb4\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x98");
+    md_table_cases();
     pass("markdown: blocks (headings, lists, quotes, rules, fences, tables)");
 
     md_is("inline markers are consumed", "a **b** *c* ~~d~~ `e` f", 40, "a b c d e f");

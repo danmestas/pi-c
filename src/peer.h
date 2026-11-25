@@ -35,6 +35,9 @@ char *pic_peer_standing(pic_store *s, const char *db, const char *ws, const char
  * this process, its output discarded: the run takes the lease and admits the waiting prompt. The
  * starter for grapevine.wake and for loops (wake.h). 0 when it was started. */
 int pic_peer_start(const char *db, const char *ws, const char *conv);
+/* pic_peer_start, unless grapevine.wake is off: a prompt the inbox found left over when a run let
+ * go of its conversation (pic_inbox_starter). */
+int pic_peer_wake(const char *db, const char *ws, const char *conv);
 
 /* This executable, which a wake runs as pic run; main sets it once. */
 void pic_peer_self(const char *path);

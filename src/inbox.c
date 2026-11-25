@@ -5,6 +5,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -601,9 +602,14 @@ static int inbox_deliver_one(pic_store *s, const char *session) {
     const char *state = NULL;
     int rc = -1, abort_now = 0;
     int64_t running_was = s->running;
+    long long last = 0;
     inbox_held held = {0};
     if (pic_begin_outer(s) != 0) {
         return -1;
+    }
+    /* What this look sees: a row after it was sent after the look, which pic_inbox_released answers. */
+    if (inbox_int(s, "SELECT coalesce(max(id), 0) FROM pic_inbox WHERE session_id = ?1", session, &last) != 0) {
+        goto out;
     }
     if (sqlite3_prepare_v2(s->db,
                            "SELECT id, command, expires_ms, coalesce(target, 0), json_extract(command, '$.type'), msg_key FROM pic_inbox"
@@ -623,6 +629,7 @@ static int inbox_deliver_one(pic_store *s, const char *session) {
     }
     sqlite3_finalize(q);
     if (!id) {
+        s->inbox_seen = last;
         rc = 0;
         goto out;
     }
@@ -668,6 +675,7 @@ static int inbox_deliver_one(pic_store *s, const char *session) {
             sqlite3_finalize(a);
         }
         if ((!running && !answered) || !pic_commands_active()) {
+            s->inbox_seen = last;
             rc = 0; /* it waits for a request */
             goto out;
         }
@@ -1048,4 +1056,51 @@ int pic_inbox_wake(pic_store *s, const char *session, long max_wakes) {
         return 1;
     }
     return rc < 0 ? -1 : 0;
+}
+
+/* ---- letting go ------------------------------------------------------------------------------- */
+
+static int (*inbox_start)(const char *db, const char *workspace, const char *session);
+static const char *inbox_workspace;
+
+void pic_inbox_starter(int (*start)(const char *db, const char *workspace, const char *session), const char *workspace) {
+    inbox_start = start;
+    inbox_workspace = workspace;
+}
+
+/* A sender that saw this process hold SESSION was told its prompt went into the running request.
+ * One sent after the run's last look and before this let go would wait for good: so, now that
+ * another can take the conversation, a prompt the look did not see starts a run for it. A sender
+ * that comes after this sees nothing running and starts one itself. */
+void pic_inbox_released(pic_store *s, const char *session) {
+    sqlite3_stmt *q = NULL;
+    long long later = 0, mine = 0;
+    char db[PATH_MAX];
+    size_t n, suffix = strlen(".pic-lock");
+    if (!inbox_start || !s->db || !s->running || !sqlite3_get_autocommit(s->db) || !s->lock_path) {
+        return;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT (SELECT session_id FROM pic_submission WHERE id = ?3) = ?1, EXISTS (SELECT 1 FROM pic_inbox"
+                           " WHERE session_id = ?1 AND state = 'pending' AND id > ?2 AND sender NOT LIKE 'wake:%'"
+                           " AND json_extract(command, '$.type') = 'prompt')",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return;
+    }
+    sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 2, (sqlite3_int64)s->inbox_seen);
+    sqlite3_bind_int64(q, 3, (sqlite3_int64)s->running);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        mine = sqlite3_column_int64(q, 0);
+        later = sqlite3_column_int64(q, 1);
+    }
+    sqlite3_finalize(q);
+    n = strlen(s->lock_path);
+    if (!mine || !later || n <= suffix || n - suffix >= sizeof db || pic_lease_holder(s, session) != 0) {
+        return;
+    }
+    memcpy(db, s->lock_path, n - suffix);
+    db[n - suffix] = '\0';
+    pic_fault("inbox-released");
+    (void)inbox_start(db, inbox_workspace && *inbox_workspace ? inbox_workspace : ".", session);
 }

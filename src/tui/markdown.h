@@ -27,8 +27,13 @@ int tui_markdown(const char *text, size_t len, size_t cols, const tui_md_opts *o
 
 /* A streamed reply is flushed block by block: the bytes of the first block of
  * s that is finished (it ends in a blank line outside a code fence), blank
- * line included; 0 when the first block is still open. */
+ * line included, or a table that a non-table line follows; 0 when the first
+ * block is still open. */
 size_t tui_markdown_block_len(const char *s);
+
+/* Whether the open block is a table (or a line that may become its header)
+ * still arriving: it is drawn whole, never a line at a time. */
+int tui_markdown_table_open(const char *s);
 
 /* One line of a block too long to wait for: inside a code fence (*fence) it is
  * code; a fence line opens or closes it; otherwise it is rendered as text. */

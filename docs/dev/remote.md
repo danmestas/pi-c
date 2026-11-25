@@ -96,7 +96,7 @@ instead of the store's 30 s, so a write another pic holds (a loop round, a runni
 fast; a command that needed it is answered `busy` and a follow pass is tried again next tick. A
 follow pass reads at most `RMT_PAGE` (200) entries (`pic_follow_pass`'s `max`) and sends a mark
 after each page, the rest on the following ticks. A watchdog thread logs a tick that has not ended
-after `RMT_STALL_MS` (10 s) with what the loop was doing (`rmt_doing`); `pic remote status` says
+after `RMT_STALL_MS` (10 s) with the loop's last phase and how long ago it began (`rmt_doing` names each call that may block, with the journal or phone it is for: status file, stream pipe, user database, each journal's follow, list, live text, commands, notifications and loops, posts and acknowledgements to the relay, pairing, the newer-pic check); `pic remote status` says
 stalled when the status file, written at least every 5 s while connected, is 5 s older than that.
 
 Every line `pic remote` writes starts with the UTC time (`rmt_log`). The stream thread logs each
