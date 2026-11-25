@@ -20,14 +20,16 @@ conversation). A conversation can have eight loops at once.
 
 ## While it runs
 
-Each run is a request of its own, with a first line saying a loop sent it, so the model knows you
+Each run is a request of its own, with a last line saying a loop sent it, so the model knows you
 did not just type it. If a request is running when a loop comes due, the loop's run waits and goes
 next, as a follow-up does. A loop never stacks up: while one run waits, the loop does not fire
 again. The footer names the next loop and when it runs (`loop L1 in 3:12`), and what loops have
 spent once they have spent anything.
 
 pic has no timer of its own. A loop fires while a pic is open in its workspace (the terminal
-interface, or a request running there), or while `pic remote` runs. When none is, nothing fires:
+interface, or a request running there), or while `pic remote` runs, which keeps loops going with
+the terminal closed and lets a paired phone pause, resume and stop them ([remote
+control](remote-control.md)). When none is, nothing fires:
 the list says "not firing", and the first pic to open the journal fires it once, however many runs
 it missed; that run says how many came due.
 
