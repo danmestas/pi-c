@@ -352,6 +352,130 @@ EOS
 done_ok $PR replay
 printf 'PASS: a replayed record and one that arrives after a later one are dropped\n'
 
+# Records a confirmed session cannot open, three in a row, reset it, so the phone makes a new one
+# instead of waiting; a stream that keeps its keepalive while records stop is opened again once a
+# phone on screen has been quiet that long (PIC_TEST_RC_QUIET_MS); and each line of the log says
+# when, and why it reconnected, dropped or reset. (The phone takes a reset 5 s after its handshake.)
+if [ "$FAULTS" = 1 ]; then
+    kill "$RP"
+    gone "$RP"
+    nr=$((nr + 1))
+    RO="$T/remote$nr.out"
+    PIC_TEST_RC_QUIET_MS=1500 PIC_TEST_RC_STALL_MS=1500 PIC_TEST_RC_STALL_FILE="$T/stall" PIC_TEST_RC_PAGE=2 \
+        "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+    RP=$!
+    bg $RP
+    await "$RO" 'pic remote: connected'
+    script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+sleep 5500
+garble 3
+expectreset
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+    done_ok $PR garble
+    [ "$(grep -c '^session$' "$T/ph1.run")" -ge 2 ] || fail "garble: no new session: $(cat "$T/ph1.run")"
+    cat "$RO" "$T/remote$nr.err" > "$T/garble.log"
+    grep -qF 'did not open (2 in a row)' "$T/garble.log" || fail "garble: no drop line: $(cat "$T/garble.log")"
+    grep -qF '3 records in a row did not open' "$T/garble.log" || fail "garble: no reset line: $(cat "$T/garble.log")"
+    printf 'PASS: records a session cannot open, three in a row, reset it, and the phone starts a new one\n'
+
+    script "$T/ph1" <<EOS
+send {"type":"presence","payload":{"visible":true}}
+send {"type":"ping"}
+expect {"type":"pong"}
+mark go-deaf
+waitfor at-deaf
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+    i=0; until [ -e "$T/ph1/go-deaf" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "deaf: $(cat "$T/ph1.run")"; sleep 0.05; done
+    ctl deaf
+    touch "$T/ph1/at-deaf"
+    done_ok $PR deaf
+    cat "$RO" "$T/remote$nr.err" > "$T/deaf.log"
+    grep -qF 'reconnecting' "$T/deaf.log" || fail "deaf: no reconnect line: $(cat "$T/deaf.log")"
+    grep -qF 'the stream ended (asked to reconnect)' "$T/deaf.log" || fail "deaf: no reason: $(cat "$T/deaf.log")"
+    stamp='^[0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z pic remote: '
+    [ "$(grep -vc "$stamp" "$T/deaf.log")" = 0 ] || fail "log: a line without its time: $(grep -v "$stamp" "$T/deaf.log")"
+    printf 'PASS: a stream that brings keepalives but no records is opened again; each log line has its time\n'
+
+    # Another pic holding the journal's write lock (a loop round, a running request) does not stop
+    # pic remote: a command that must write is answered busy at once, and everything else goes on.
+    rm -f "$T/hold.in"
+    mkfifo "$T/hold.in"
+    "$SQLITE3" "$DB" < "$T/hold.in" > "$T/hold.out" 2>&1 &
+    HOLD=$!
+    bg $HOLD
+    exec 4> "$T/hold.in"
+    printf 'BEGIN IMMEDIATE; UPDATE pic_session SET updated_ms = updated_ms;\nSELECT 1;\n' >&4
+    await "$T/hold.out" 1
+    t0=$(date +%s)
+    script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+send {"type":"command","session":"$SESS","key":"k-held-0000000001","payload":{"type":"follow_up","message":"held"}}
+expect "code":"busy"
+send {"type":"sync","session":"$SESS","seq":-1}
+expect {"type":"sync","session":"$SESS"
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+    done_ok $PR held
+    t1=$(date +%s)
+    printf 'COMMIT;\n' >&4
+    exec 4>&-
+    gone $HOLD
+    grep -qF 'busy on the computer' "$T/ph1.run" || fail "held: $(cat "$T/ph1.run")"
+    [ $((t1 - t0)) -lt 15 ] || fail "held: the phone waited $((t1 - t0)) s"
+    if grep -qF 'stalled:' "$RO"; then fail "held: the loop stalled: $(cat "$RO")"; fi
+    printf 'PASS: a journal another pic is writing: a command is answered busy and pic remote goes on\n'
+
+    # A long history goes a page at a time (PIC_TEST_RC_PAGE=2 entries), each page with its mark,
+    # and arrives whole: every entry once, in order.
+    script "$T/ph1" <<EOS
+send {"type":"sync","session":"$SESS","seq":0}
+expect "type":"agent_end"
+sleep 2000
+EOS
+    done_ok $PR pages
+    last=$(q "SELECT max(e.seq) FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id WHERE u.session_id = '$SID'")
+    marks=$(grep -c '^<- {"type":"sync","session":"'"$SESS"'"' "$T/ph1.run")
+    [ "$marks" -ge 2 ] || fail "pages: $marks marks: $(cat "$T/ph1.run")"
+    grep -qF '"type":"sync","session":"'"$SESS"'","seq":'"$last"',' "$T/ph1.run" || fail "pages: no mark at $last: $(grep '"type":"sync"' "$T/ph1.run")"
+    seqs=$(grep -o '"payload":{"type":"message_end","seq":[0-9]*' "$T/ph1.run" | grep -o '[0-9]*$')
+    [ "$(printf '%s\n' "$seqs" | sort -n | uniq -d)" = "" ] || fail "pages: an entry twice"
+    [ "$(printf '%s\n' "$seqs" | sort -n)" = "$seqs" ] || fail "pages: out of order"
+    [ "$(printf '%s\n' "$seqs" | wc -l | tr -d ' ')" = "$(q "SELECT count(*) FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id WHERE u.session_id = '$SID' AND e.kind IN ('user', 'assistant', 'answer')")" ] ||
+        fail "pages: messages: $seqs"
+    printf 'PASS: a long history goes in pages, each with its mark, every message once and in order\n'
+
+    # A loop that does not come back is logged by the watchdog, and pic remote status says stalled;
+    # once it moves again, both say so.
+    touch "$T/stall"
+    await "$RO" 'stalled: the loop has been stuck'
+    i=0
+    until PIC_TEST_RC_STALL_MS=1500 "$PIC" remote status > "$T/stalled.out" 2>&1 && grep -qF 'stalled for' "$T/stalled.out"; do
+        i=$((i + 1))
+        [ "$i" -lt "$TRIES" ] || fail "stall: status: $(cat "$T/stalled.out")"
+        sleep 0.05
+    done
+    rm -f "$T/stall"
+    await "$RO" 'the loop is moving again'
+    i=0
+    until PIC_TEST_RC_STALL_MS=1500 "$PIC" remote status > "$T/stalled.out" 2>&1 && grep -qF ': connected' "$T/stalled.out"; do
+        i=$((i + 1))
+        [ "$i" -lt "$TRIES" ] || fail "stall: status after: $(cat "$T/stalled.out")"
+        sleep 0.05
+    done
+    printf 'PASS: a stuck loop is logged with what it was doing, and status says stalled until it moves\n'
+    kill "$RP"
+    gone "$RP"
+    remote
+fi
+
 # A key from another phone's static key on this phone's channel: no answer.
 mkdir -p "$T/thief"
 { sed -n 1p "$T/ph4/pairing"; sed -n 2,4p "$T/ph4/pairing"; sed -n 5p "$T/ph1/pairing"; sed -n 6p "$T/ph4/pairing"; } > "$T/thief/pairing"

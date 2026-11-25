@@ -5,6 +5,8 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-25
 
+- `pic remote` no longer stops answering your phone for minutes when another pic is writing the same conversation (a loop round, a running request): it waits at most a quarter of a second, and a message from the phone it cannot commit is answered "this conversation is busy on the computer; try again". A long history reaches the phone in pages, so it cannot hold everything else up. If `pic remote` does get stuck, `~/.pic/remote.log` says what it was doing and `pic remote status` says stalled instead of connected.
+- `pic remote` no longer leaves a phone unanswered while the relay keeps its connection open but stops passing the phone's messages: it reconnects when an open phone has sent nothing for two minutes, and starts a fresh session when a phone's messages keep failing to decrypt. Each line of `~/.pic/remote.log` now starts with the time (UTC) and it logs every reconnect with the reason, and the messages it drops or resets.
 - A URL in a highlighted code block is no longer coloured piece by piece, so macOS Terminal's Cmd-double-click opens all of it.
 
 ## 2026-11-24
