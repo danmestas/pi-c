@@ -2,8 +2,8 @@
 
 Status: signed off 2026-11-24 (the proposal, with the owner's answers, is at
 https://artifacts.craftdesign.group/v/JPi1WSWo57ggWxSnlNBtW#55b0e7bfbb4fe47e8b1ba9a173a7749e230ed87432e0dacceb5570c0dfb079b2).
-Step 1, the record and `/loop`, built 2026-11-24; step 2, pic remote and the phone, and step 3,
-`/monitor`, built 2026-11-24. Step 4 (`/goal` with the stop policy and the model's tool) follows.
+Built 2026-11-24 in four steps: the record and `/loop`; pic remote and the phone; `/monitor`;
+`/goal` with the stop policy and the model's `wake` tool.
 
 ## The shape
 
@@ -75,6 +75,49 @@ gone, or a monitor past its 7 days, fires once more with the rest and ends; `--d
 then, with the newest 8 KB. Stopping a monitor, or its expiry, signals the command's process group,
 only while its pid still has its recorded start token.
 
+## Goals
+
+The stop policy seam. Tier: core (`src/policy.h`). Clock: durability. Record: a `pic_hook_run`
+row per answer (event `StopPolicy`, `ref` the goal). Default: no policy; requests end as they do
+now. The goal component and the wake tool. Tier: bundled (`src/goal.c`, registered by the
+composition root). Clock: taste. Record: none of their own. Default: on; `loops.tool` false takes
+the tool away.
+
+A goal is due once, when it is made or resumed (`due_ms`); its first round is a fire like a loop's.
+While a goal is active, a finished reply in its conversation stays an assistant turn so the stop
+gate sees it. At the gate, once the Stop hooks and any verdict let the reply stand,
+`pic_wake_goal_judge` runs the check, if there is one, as a hook run of event `GoalCheck`: committed
+as started before the command runs (fault point `after-goal-check-started`) and done with its exit
+status and the last 8 KB of its output after; recovery turns a started one interrupted, it is never
+run again, and its exit status is unknown. Then the policy is asked with facts from the journal
+alone (the round, the stalls, whether a file changed or a command ran in the request, the check's
+status and output and whether they equal the last round's, and what the model declared with the
+tool during the request), through `pic_hooks_ask`, so the first answer for a request stands.
+`pic_wake_goal_apply` acts in the transaction that makes the reply the answer: done ends the goal,
+needs pauses it for the person, continue raises the stall count or clears it and inserts the next
+round as the inbox row `wake:ID:N`, unless core's bounds (50 rounds, 3 stalls in a row) say it
+needs the person instead. The process that ran the round takes the next one up at once
+(`pic_inbox_wake`), as it holds the lease. Each round is a request of its own: its own usage, its
+own notification, its own clean stopping point; Esc on one pauses the goal. Resuming clears the
+stalls and gives a goal at its limit 10 more rounds.
+
+The bundled policy: a check that exits 0 meets the goal; without a check, the model's `goal_done`
+does, and the end says "declared done, not checked"; `goal_blocked` needs the person; otherwise
+continue, a stall when the request changed no file and ran no command, or the check said what it
+said last time or was cut off.
+
+The `wake` tool (not replay-safe: a call cut off by a crash may have started its monitor) starts a
+monitor freely. A loop or a goal it makes is created waiting for the person's OK: state `needs`,
+why "waiting for your OK", `options.approval` `asked`; nothing fires and resume refuses it. The
+person answers in the terminal's one-line prompt, `/loop approve|decline`, the phone's Start and
+No, or `pic loop approve|decline`; `pic_wake_decide` is one transaction that makes it active (due
+now) or ended "declined", sets `options.approval`, and inserts a steer from `approval:ID` (key
+`approval:ID`, kept 7 days) that tells the model at its next request (fault point `wake_decide`,
+arrivals 1 and 2 around the commit). A repeat of the same answer changes nothing. The tool also paces a loop given no interval (`loop_next`, 60 to 3600 seconds; every
+such loop's fire says so, and without it the loop runs again in 10 minutes); and records
+`goal_done` or `goal_blocked` with a reason in the goal's `options`, read by that request's policy
+answer.
+
 ## Missed and overlapping ticks
 
 A loop is due when its due time has passed, or when its last fire is ahead of the clock (the clock
@@ -122,6 +165,7 @@ comes to need the person is one notification, found by the change time of its ro
 
 ## Not built here
 
-`pic send --wake`, the cost estimate from the price (the confirming line says the context's tokens),
+A judge model for goals with no check (the seam takes one as a second component), `pic send
+--wake`, the cost estimate from the price (the confirming line says the context's tokens),
 the cache-lifetime note on intervals, the notification's own Resume and Stop actions (a tap opens
 the conversation, where they are), and the mock-up round for the list and the phone.

@@ -1138,7 +1138,8 @@ matches these.
   how many loops, monitors and goals it has that have not ended (absent for none), and is
   `attention` when one needs the person. pic's own commands to a `W/C`: `get_wakes` (the
   conversation's, as pic's RPC `get_wakes` lists them), `pause_wake`, `resume_wake` and
-  `stop_wake` with `id` (`L1`), and `pause_wakes`; each answers a Pi response line whose `data` has
+  `stop_wake` with `id` (`L1`), `approve_wake` and `decline_wake` (a loop or goal the model asked for,
+listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi response line whose `data` has
   `wakes` (what is left of the conversation's after the change) and `nowMs` (the computer's clock,
   for a countdown), and `paused` for `pause_wakes`. An action is committed before it is answered;
   `stop_wake` on one already ended answers `success` again; an `id` of another conversation is

@@ -80,3 +80,52 @@ send \x04\x04
 EOF2
 [ "$(q "SELECT state, why FROM pic_wake WHERE id = 2")" = "ended|its command exited with status 0" ] || fail "monitor: row $(q 'SELECT * FROM pic_wake WHERE id = 2')"
 printf 'PASS: /monitor --done wakes the conversation once, when its command exits\n'
+
+# /goal with a check that passes: one round, then the goal ends.
+touch "$T/ws/ok"
+drive goal -c <<'EOF2'
+expect pic fake/m
+send /goal the file is there --check "test -e ok"\r
+expect goal G3 · checked with test -e ok after each round
+expect Goal G3 is running here
+expect Hello
+send \x04\x04
+EOF2
+i=0; until [ "$(q "SELECT state FROM pic_wake WHERE id = 3")" = ended ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "goal: $(q 'SELECT state, why FROM pic_wake WHERE id = 3')"; sleep 0.05; done
+[ "$(q "SELECT why FROM pic_wake WHERE id = 3")" = 'met: `test -e ok` passed' ] || fail "goal: $(q 'SELECT why FROM pic_wake WHERE id = 3')"
+printf 'PASS: /goal runs a round and ends when its check passes\n'
+
+# The model asks for a loop with its wake tool: it waits, the interface asks in one line, y starts it.
+kill "$spid" 2> /dev/null || :
+esc='{\"action\":\"loop\",\"prompt\":\"check CI\",\"every\":\"10m\"}'
+{
+    printf 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":25,"output_tokens":1}}}\n\n'
+    printf 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_w","name":"wake","input":{}}}\n\n'
+    printf 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"%s"}}\n\n' "$esc"
+    printf 'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+    printf 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":40}}\n\n'
+    printf 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+} > "$T/askloop.sse"
+mkdir "$T/log2"
+rm -f "$T/port"
+"$SERVER" "$T/port" "$T/log2" 120 "at:/v1/models=status:404:-" "sse:$T/askloop.sse" "sse:$S/text.sse" &
+spid=$!
+i=0
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server 2"; sleep 0.05; done
+port=$(cat "$T/port")
+cat > "$T/models.json" <<EOM
+{"providers":{"fake":{"baseUrl":"http://127.0.0.1:$port","api":"anthropic-messages","apiKey":"\$FAKE_API_KEY","models":[
+  {"id":"m","contextWindow":200000}]}}}
+EOM
+drive ask -c <<'EOF2'
+expect pic fake/m
+send keep an eye on CI\r
+expect The model wants to start loop L4: every 10m 'check CI'.
+expect y start · n no
+send y
+expect L4 approved: it starts now.
+expect Loop L4 is running here
+send \x04\x04
+EOF2
+[ "$(q "SELECT state, json_extract(options, '\$.approval') FROM pic_wake WHERE id = 4")" = "active|approved" ] || fail "ask: $(q 'SELECT state, options FROM pic_wake WHERE id = 4')"
+printf 'PASS: a loop the model asks for waits; the interface asks in one line, and y starts it\n'

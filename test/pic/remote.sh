@@ -1123,6 +1123,14 @@ q "UPDATE pic_wake SET state = 'needs', why = 'its message was refused: a test',
 await "$T/plog2/2.req" 'Content-Length'
 "$PHONE" "$T/ph1" pushread "$T/plog2/2.req" | grep -qF '"body":"Loop L1 needs you: its message was refused: a test"' ||
     fail "loops: push: $("$PHONE" "$T/ph1" pushread "$T/plog2/2.req")"
+# a loop the model asked for: the phone starts it
+q "UPDATE pic_wake SET state = 'needs', why = 'waiting for your OK', options = json_set(coalesce(options, '{}'), '\$.approval', 'asked')"
+script "$T/ph1" <<EOS
+cmd k-loop-approve-001 {"type":"command","session":"$SESSL","key":"k-loop-approve-001","payload":{"type":"approve_wake","id":"L1"}}
+expect "command":"approve_wake","success":true,"data":{"wakes":[{"id":1,"name":"L1","kind":"loop"
+EOS
+done_ok $PR "loops: approve"
+[ "$(q "SELECT state, json_extract(options, '\$.approval') FROM pic_wake")" = "active|approved" ] || fail "loops: approve: $(q 'SELECT state, options FROM pic_wake')"
 script "$T/ph1" <<EOS
 cmd k-loop-stop-000001 {"type":"command","session":"$SESSL","key":"k-loop-stop-000001","payload":{"type":"stop_wake","id":"L1"}}
 expect "command":"stop_wake","success":true,"data":{"wakes":[],"nowMs":

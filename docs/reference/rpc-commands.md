@@ -80,8 +80,10 @@ mode](../manual/rpc.md).
 | `proc_start` | pic's: `kind`, `command`, `pid` (and `pgid`, `workspace`, `session`): records a process a client started, for `pic ps`; `data.id` |
 | `proc_end` | pic's: `id`, `exitCode`, `signal`: marks it ended |
 | `get_wakes` | pic's: `session` (the conversation; `all` for the journal's), `fire` (fire what is due first, and start its requests); `data.wakes`, each `id`, `name` (`L1`), `kind`, `session`, `prompt`, `everyMs`, `state`, `why`, `creator`, `fires`, `dueMs`, `firedMs`, `createdMs`, `expiresMs`, `cost`, `tokens`, `waiting`, `late`; `data.fired`, `data.nextDueMs`, `data.nowMs` ([loops](../manual/loops.md)) |
-| `create_wake` | pic's: `prompt`, `every` (`5m`; none: 10 minutes), `session` (none: a new, empty conversation); the loop starts now; or `kind` `monitor` with `command`, `done`, `restart`, its command started now; `data.wake`, `data.session`, `data.wakes` |
+| `create_wake` | pic's: `prompt`, `every` (`5m`; none: 10 minutes), `session` (none: a new, empty conversation); the loop starts now; or `kind` `monitor` with `command`, `done`, `restart`, its command started now; or `kind` `goal` with `prompt` (what is true when it is met), `check`, `rounds`, its first round now; `data.wake`, `data.session`, `data.wakes` |
 | `pause_wake` | pic's: `id` (`L1`); `data.wake`, `data.wakes` |
 | `resume_wake` | pic's: `id`; it keeps its due time, so one paused past it runs at once |
 | `stop_wake` | pic's: `id`; it ends for good |
+| `approve_wake` | pic's: `id`: a loop or goal the model asked for (listed with `asking` true) starts, and the conversation is told |
+| `decline_wake` | pic's: `id`: it ends, declined, and the conversation is told |
 | `pause_wakes` | pic's: `session`: every loop of the conversation paused (`/stop`); `data.paused`, `data.wakes` |

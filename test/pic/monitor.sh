@@ -25,6 +25,14 @@ pid=
 cleanup() {
     [ -n "$spid" ] && kill "$spid" 2>/dev/null
     [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
+    # every monitor's command still running, by the process group its row records, so a failed
+    # case leaves none behind
+    for j in "$T"/j*.sqlite; do
+        [ -e "$j" ] || continue
+        for g in $("${SQLITE3:-sqlite3}" "$j" "SELECT pid FROM pic_wake WHERE pid > 0" 2> /dev/null); do
+            ps -o command= -p "$g" 2> /dev/null | grep -qF '.pid"; (eval' && kill -TERM -- "-$g" 2> /dev/null
+        done
+    done
     rm -rf -- "$T"
 }
 trap cleanup EXIT HUP INT TERM
