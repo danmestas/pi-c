@@ -343,7 +343,7 @@ static char *rpc_entries(pic_store *s) {
     if (!sid_exists(s)) {
         return strdup("[]");
     }
-    return pic_pi_entries(s, R.sid);
+    return pic_pi_entries(s, R.sid, 0);
 }
 
 static char *leaf_id(pic_store *s) {
@@ -775,7 +775,11 @@ static char *stats_of(pic_store *s, char *e, const char *session, const char *mo
 }
 
 char *pic_rpc_session_stats(pic_store *s, const char *session, const char *model) {
-    char *e = pic_pi_entries(s, session);
+    return pic_rpc_session_stats_recent(s, session, model, 0);
+}
+
+char *pic_rpc_session_stats_recent(pic_store *s, const char *session, const char *model, int most) {
+    char *e = pic_pi_entries(s, session, most);
     return e ? stats_of(s, e, session, model) : NULL;
 }
 

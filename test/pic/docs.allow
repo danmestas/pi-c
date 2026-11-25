@@ -46,6 +46,7 @@ text not an event: the content block type inside a message
 PIC_TEST_RC_TEMP test seam: the temporary directory pic remote lists no workspace under, instead of $TMPDIR, /tmp and /var/folders (dev builds only)
 PIC_TEST_RC_LIST_BUDGET_MS test seam: how long building a journal's part of pic remote's list may take, instead of 250 ms (dev builds only)
 PIC_TEST_RC_LIST_TIMES test seam: pic remote prints how long each part of its list took to build, and its statements' steps (dev builds only)
+PIC_TEST_RC_MESSAGE_STEPS test seam: pic remote prints the work (statement steps) each phone message took (dev builds only)
 PIC_TEST_RC_IDLE test seam: pic remote's dead-stream timeout in seconds, for the soak test (dev builds only)
 PIC_TEST_RC_DEADLINE_S test seam: pic remote ends itself after this many seconds, so a test killed before its cleanup cannot leave one running (dev builds only)
 PIC_TEST_RC_REKEY_MS test seam: how old a remote session is before bye asks it to start again, and the grace after (dev builds only)
