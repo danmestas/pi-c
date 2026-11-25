@@ -154,8 +154,10 @@ static const char bash_cte[] =
  * ?3, every entry on its path: pic_export_pi_head): the SQL is entries_head,
  * bash_cte, entries_tail, entries_tail2 (a string literal has a size limit). */
 static const char entries_head[] =
-    "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = ?1"
-    " UNION ALL SELECT x.parent_seq FROM pic_entry x JOIN p ON x.seq = p.seq WHERE x.parent_seq IS NOT NULL),"
+    /* ?5: at most that many entries back from the head (pic_pi_entries' MOST); unset, the whole path */
+    "WITH RECURSIVE p(seq, n) AS (SELECT head_seq, 1 FROM pic_session WHERE id = ?1"
+    " UNION ALL SELECT x.parent_seq, p.n + 1 FROM pic_entry x JOIN p ON x.seq = p.seq WHERE x.parent_seq IS NOT NULL"
+    " AND (coalesce(?5, 0) = 0 OR p.n < ?5)),"
     " cut(seq) AS (SELECT CASE WHEN ?3 THEN coalesce(nullif(?4, 0), 9223372036854775807) ELSE coalesce((SELECT min(x.seq) FROM pic_entry x"
     "   JOIN pic_submission y ON y.id = x.submission_id WHERE y.status = 'admitted'), 9223372036854775807) END),";
 
@@ -515,7 +517,7 @@ int pic_export_pi_head(pic_store *s, const char *workspace, const char *session,
     return rc;
 }
 
-char *pic_pi_entries(pic_store *s, const char *session) {
+char *pic_pi_entries(pic_store *s, const char *session, int most) {
     sqlite3_stmt *q = NULL;
     sqlite3_str *out;
     int step, first = 1;
@@ -527,6 +529,7 @@ char *pic_pi_entries(pic_store *s, const char *session) {
     sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
     sqlite3_bind_int64(q, 2, 0);
     sqlite3_bind_int(q, 3, 1);
+    sqlite3_bind_int(q, 5, most);
     out = sqlite3_str_new(s->db);
     sqlite3_str_appendchar(out, 1, '[');
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {

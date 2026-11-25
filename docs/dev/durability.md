@@ -93,8 +93,10 @@ must close the journal first (a session that runs for days blocks it for days). 
 and indexes don't bump the schema. A table of its own, or an index, made `IF NOT EXISTS` on every
 `pic_open` (which runs under the shared lock beside other pics), is invisible to older pics, and
 its readers take a missing table or row as the old behaviour: `pic_session_origin` is one, and the
-indexes readers look up by, `pic_entry_submission` and `pic_submission_session`, are others. A
-narrow open never creates them, so a query from one falls back, or is slower, when they are absent.
+indexes readers look up by, `pic_entry_submission`, `pic_submission_session` and
+`pic_generation_entry`, are others. A narrow open never creates them, so a query from one falls
+back, is slower, or (`pic remote`'s Pi entries, which without `pic_generation_entry` copy all of
+`pic_generation`) is refused when they are absent.
 
 ## Who may work a conversation
 
@@ -170,6 +172,7 @@ anything else, in every conversation whose lease is free; one a live pic holds i
 | a goal's check started, no outcome | interrupted; never run again; the policy is asked with its status unknown, a stall |
 | a goal's policy answer journaled, its request not answered | the answer stands: the next owner acts on it as the request is answered, and asks nothing again |
 | a loop's fire committed, its inbox row pending | delivered once by the inbox; the next look starts a `pic run` for it when no pic works the conversation |
+| a prompt accepted while a run held its conversation, after the run's last look at the inbox | the run, letting go of the conversation, starts the next `pic run` for it (unless `grapevine.wake` is off); a run that dies first leaves it to the conversation's next owner |
 | an inbox abort delivered, its request still admitted | the request is cancelled, as its owner would have ([the inbox](inbox.md)) |
 | a restore started, not done | finished by the conversation's next owner, outside any transaction: a file already as the restore leaves it counts as restored, one still as it found it is written, any other is left alone; then the folders its deleted files made, if empty, then its fork, once |
 | a restore's bytes stored, no restore journaled | nothing to finish: the bytes are unnamed, and `pic prune` drops them once an hour has passed |

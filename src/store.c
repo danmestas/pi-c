@@ -392,7 +392,9 @@ static const char link_sql[] =
  * (docs/dev/durability.md); made after the migrations, which add the columns they name. */
 static const char index_sql[] =
     "CREATE INDEX IF NOT EXISTS pic_entry_submission ON pic_entry(submission_id, seq);"
-    "CREATE INDEX IF NOT EXISTS pic_submission_session ON pic_submission(session_id, id);";
+    "CREATE INDEX IF NOT EXISTS pic_submission_session ON pic_submission(session_id, id);"
+    /* a reply's generation, by its entry: without it a join to it copies the whole table */
+    "CREATE INDEX IF NOT EXISTS pic_generation_entry ON pic_generation(entry_seq);";
 
 static void sha3_fn(sqlite3_context *ctx, int argc, sqlite3_value **argv);
 
@@ -999,11 +1001,14 @@ int pic_lease(pic_store *s, const char *session, int wait_ms) {
  * still hold the lock on it. */
 void pic_unlease(pic_store *s, const char *session) {
     struct pic_lease *l = lease_find(s, session);
+    char sid[64];
     if (!l) {
         return;
     }
+    (void)snprintf(sid, sizeof sid, "%s", session); /* SESSION may be the entry let go below */
     pic_platform_get()->unlock(l->handle);
     *l = s->leases[--s->nleases];
+    pic_inbox_released(s, sid);
 }
 
 /* The first line of TEXT that is not blank, its runs of white space made one space and its control

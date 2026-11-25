@@ -371,6 +371,7 @@ typedef struct {
         int late, waiting, asking;
     } wk[8];
     /* A newer pic installed over this one (up_tick): its file as it was at start, and the stamp last seen. */
+    int ft_hit[6];        /* where the footer's model, thinking level and key were drawn (start, end columns; -1: not drawn) */
     int rc_x;             /* the footer's "/rc" starts at this column; -1: not drawn (a click there opens /rc) */
     char up_exe[PATH_MAX], up_stamp[128], up_seen[128];
     long up_next, up_since;
@@ -926,7 +927,7 @@ static int commit_head_line(app *a) {
         a->stream_off += n;
         return 1;
     }
-    if (!(nl = strchr(s, '\n'))) {
+    if (!(nl = strchr(s, '\n')) || (!a->stream_fence && tui_markdown_table_open(s))) {
         return 0;
     }
     (void)tui_markdown_line(s, (size_t)(nl - s), &a->stream_fence, cols, &o, &l);
@@ -1388,7 +1389,7 @@ footer_done:
     ensure_level(a);
     {
         tui_footer f = {a->in, a->out, a->cache_read, a->cache_write, a->context, a->window, a->model,
-                        a->nlvl > 1 ? a->level : "", a->expand_tools, a->cost, NULL, NULL};
+                        a->nlvl > 1 ? a->level : "", a->expand_tools, a->cost, NULL, NULL, a->ft_hit};
         key_footer(a);
         f.key = a->key_seg;
         f.alert = a->key_alert;
@@ -10576,6 +10577,34 @@ static void link_click(app *a, int x, int y) {
     free(url);
 }
 
+/* A click on the footer's model, thinking level or key opens what /model, /thinking or /auth would,
+ * at once, even while a reply streams. 1 when the click was on one of them. */
+static int footer_click(app *a, int x, int y) {
+    int part = -1;
+    if (y != a->rows - 1 || !tui_render_is_fullscreen(a->r) || !a->mouse_on || a->mouse_released) {
+        return 0;
+    }
+    for (int i = 0; i < 3; i++) {
+        if (a->ft_hit[2 * i] >= 0 && x >= a->ft_hit[2 * i] && x < a->ft_hit[2 * i + 1]) {
+            part = i;
+        }
+    }
+    if (part < 0) {
+        return 0;
+    }
+    if (a->ov || a->mp_open || a->sp.on || a->au.on || a->mc.on) { /* one panel at a time */
+        return 1;
+    }
+    if (part == 0) {
+        open_models(a, NULL);
+    } else if (part == 1) {
+        thinking_open(a);
+    } else {
+        au_open(a, NULL);
+    }
+    return 1;
+}
+
 /* Fullscreen mouse input: the wheel scrolls the transcript (Alt: five times
  * as far, as Pi's), the left button selects in it or opens a link it clicks,
  * the right button hands the mouse to the terminal (its menu, its selection,
@@ -10602,6 +10631,8 @@ static void app_on_mouse(app *a, const tui_key *k) {
             if (click && a->rc_x >= 0 && k->mx >= a->rc_x && k->my == a->rows - 2 && tui_render_is_fullscreen(a->r)) {
                 char cmd[] = "/rc"; /* the footer's "/rc" */
                 submit(a, cmd);
+            } else if (click && footer_click(a, k->mx, k->my)) {
+                (void)0;
             } else if (click) {
                 link_click(a, k->mx, k->my);
             }

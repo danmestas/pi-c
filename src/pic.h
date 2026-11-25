@@ -32,6 +32,7 @@ typedef struct pic_store {
     size_t nleases;
     struct pic_events *events; /* live events while running (events.h), or NULL */
     int64_t running;           /* the request pic_run drives, or last drove (0: none yet) */
+    int64_t inbox_seen;        /* the last inbox row of its conversation the delivery looked at (inbox.c) */
     int64_t run_since;         /* the journal's last entry when pic_run took that request up */
     int steer_all, follow_up_all; /* deliver every queued message at once, not one at a time */
     /* Pi's auto retry off (set_auto_retry false): a failed provider request is
@@ -532,7 +533,9 @@ int pic_export_pi(pic_store *s, const char *workspace, const char *dir, const ch
 int pic_export_pi_head(pic_store *s, const char *workspace, const char *session, sqlite3_int64 before);
 /* SESSION's path, every entry through its head (a running request's too),
  * as a JSON array of Pi session entries (malloc'd), or NULL (s->err). */
-char *pic_pi_entries(pic_store *s, const char *session);
+/* MOST: the newest that many entries of the path alone (0: all), so the work is bounded by MOST,
+ * not by the conversation's length. */
+char *pic_pi_entries(pic_store *s, const char *session, int most);
 /* SESSION as one self-contained HTML page (export_html.c). */
 int pic_export_html(pic_store *s, const char *session, FILE *out);
 /* The requests of SESSION's conversation tree as JSON lines (tree.c). */
