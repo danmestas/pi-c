@@ -221,9 +221,21 @@ steps aside the same way. Anything else that holds the journal is named in the e
 pid; `pic doctor` stops it and updates the journal ([pic doctor](doctor.md)).
 
 The phone lists every workspace you have used pic in, by its folder's name, or with its parent
-folder's too when two share a name. A folder that is gone is left out and forgotten. A workspace
-last used with an older pic says so, with Fix it: that runs `pic doctor` there on the computer,
-which updates it, and the workspace's conversations show again.
+folder's too when two share a name. A folder that is gone is left out and forgotten, and one under
+a temporary folder (`$TMPDIR`, `/tmp`, `/var/folders`), where agents and tests work, is never
+listed. A workspace last used with an older pic is updated by `pic remote` itself, when it starts,
+after you install a newer pic, and whenever a phone asks for it; there is nothing to press. While
+an older pic still has it open, the phone says "open in an older pic; it updates when that pic
+closes": `pic remote` never stops that pic, and updates the workspace once it has closed. The
+phone shows a reason only for what pic cannot fix itself, such as a workspace a newer pic wrote,
+with what to do.
+
+The phone lists only the conversations a person drives: those started at a terminal or from a
+phone. A conversation an agent or a hook started from inside another (a helper), one a loop made
+for itself when no person asked for the loop, and one run with no one at a terminal (`pic -p`
+from a script) stay on the computer. A conversation with helpers running says how many. pic records what started each
+conversation when it is made; `PIC_ORIGIN` ([environment](../reference/env.md)) says it for a pic
+that a script starts on a person's behalf. Conversations from before this was recorded are listed.
 
 ### Starting at login
 
@@ -257,10 +269,11 @@ same way.
 
 ### What a phone can do
 
-- See the conversations of every workspace pic knows (the 50 most recent) and follow one: the same
-  events `pic attach` shows. Each shows its [title](sessions.md), workspace, last activity and
-  the first line of its last message, marked Running, or Needs attention when its last request
-  failed; the list is newest first, narrowed by workspace, and searched by what you type.
+- See the conversations a person drives in every workspace pic knows (the 50 most recent) and
+  follow one: the same events `pic attach` shows. Each shows its [title](sessions.md), workspace,
+  last activity and the first line of its last message, marked Running, or Needs attention when
+  its last request failed, and how many helpers it has running; the list is newest first, narrowed
+  by workspace, and searched by what you type.
 - Start a new conversation in any workspace pic knows, or go back to any earlier one.
 - Send a prompt. When the conversation is idle this starts a request, in a process of its own, so
   it keeps running if `pic remote` stops. Steer a running request, queue a follow-up, and stop it

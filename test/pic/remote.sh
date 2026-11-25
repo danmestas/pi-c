@@ -70,6 +70,9 @@ if [ "$FAULTS" = 0 ]; then
     exit 0
 fi
 export PIC_TEST_PASSPHRASE=remote-test-pass
+# The conversations here are a person's (PIC_ORIGIN), and their workspaces under $T are listed: the
+# temporary directories pic remote leaves out are, for this run, $T/tmp alone (a dev build's seam).
+export PIC_ORIGIN=person PIC_TEST_RC_TEMP="$T/tmp"
 # Notifications go to the test push service on loopback, as often as a test asks.
 export PIC_TEST_RC_PUSH_HTTP=1 PIC_TEST_RC_PUSH_GAP_MS=0
 
@@ -736,29 +739,67 @@ gone "$RP"
 remote
 printf 'PASS: pic remote lets go of a journal a newer pic waits to migrate, and serves it again after\n'
 
-# A workspace an older pic last used: the phone is told so in one sentence with a fix, and the
-# repair it asks for runs pic doctor on the computer, which updates it; the workspace is served
-# again. A repair of a workspace that needs none, or of no workspace, is refused.
+# A workspace an older pic last used and no pic has open: pic remote updates its journal itself when
+# it starts, and serves it, with nothing for the phone to press.
 kill "$RP"
 gone "$RP"
 q "DROP TABLE pic_verdict; UPDATE pic_meta SET value='18' WHERE key='schema_version'"
 remote
 WSR=$(cd "$WS" && pwd -P)
+await "$RO" "pic remote: updated $DB"
+[ "$(q "SELECT value FROM pic_meta WHERE key='schema_version'")" = "$cur" ] || fail "update at start: version not $cur"
 script "$T/ph1" <<EOS
 send {"type":"sessions"}
-expect {"workspace":"$WSR","reason":"it was last used with an older pic","name":"$(basename "$WS")","fix":true}
+expect "session":"$SESS"
+EOS
+done_ok $PR "update at start"
+grep -F '"unavailable":' "$T/ph1.run" | tail -1 | grep -qF '"unavailable":[]' || fail "update at start: still unavailable"
+printf 'PASS: pic remote updates a journal an older pic last used when it starts, with no one asking\n'
+
+# One an older pic has open (it holds the journal lock, and says nothing of itself): listed with a
+# plain reason and no fix; that pic is never stopped, and the journal is not touched under it. When
+# it lets go, pic remote updates the journal and serves it again; a phone's repair, which an older
+# page may still send, then answers that it is done.
+kill "$RP"
+gone "$RP"
+q "DROP TABLE pic_verdict; UPDATE pic_meta SET value='18' WHERE key='schema_version'"
+rm -f "$T/held" "$T/release"
+perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_SH) or die; open(my $g, ">", $ARGV[1]); close $g; sleep 1 while !-e $ARGV[2]' \
+    "$DB.pic-lock" "$T/held" "$T/release" &
+older=$!
+bg $older
+i=0
+while [ ! -e "$T/held" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "held: the older pic did not start"; sleep 0.05; done
+remote
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect {"workspace":"$WSR","reason":"open in an older pic; it updates when that pic closes","name":"$(basename "$WS")"}
 send {"type":"repair","key":"k-repair-00000001","payload":{"workspace":"$T/nowhere"}}
 expect {"type":"error","key":"k-repair-00000001","payload":{"code":"no_session"
 send {"type":"repair","key":"k-repair-00000002","payload":{"workspace":"$WSR"}}
-expect {"type":"repair","key":"k-repair-00000002","payload":{"workspace":"$WSR","ok":true,"message":"
+expect {"type":"repair","key":"k-repair-00000002","payload":{"workspace":"$WSR","ok":false,"message":"open in an older pic; it updates when that pic closes"}}
+EOS
+done_ok $PR "held by an older pic"
+grep -qF '"fix"' "$T/ph1.run" && fail "held: a fix was offered: $(grep -F '"fix"' "$T/ph1.run")"
+sleep 2
+kill -0 "$older" 2>/dev/null || fail "held: the older pic was stopped"
+[ "$(q "SELECT value FROM pic_meta WHERE key='schema_version'")" = 18 ] || fail "held: the journal was changed under the older pic"
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+seen "reason":"open in an older pic; it updates when that pic closes"
+mark listed-held
 expect "session":"$SESS"
 send {"type":"repair","key":"k-repair-00000003","payload":{"workspace":"$WSR"}}
-expect {"type":"error","key":"k-repair-00000003","payload":{"code":"failed","message":"nothing to fix"}}
+expect {"type":"repair","key":"k-repair-00000003","payload":{"workspace":"$WSR","ok":true,"message":"
 EOS
-done_ok $PR "repair"
-[ "$(q "SELECT value FROM pic_meta WHERE key='schema_version'")" = "$cur" ] || fail "repair: version not $cur"
-grep -qF "pic remote: the fix of $DB worked" "$RO" || fail "repair: $(cat "$RO")"
-printf 'PASS: a phone fixes a workspace an older pic last used: pic doctor updates it and it is served again\n'
+i=0
+while [ ! -e "$T/ph1/listed-held" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "held: the phone did not list it"; sleep 0.05; done
+touch "$T/release"
+gone "$older"
+done_ok $PR "the older pic closed"
+await "$RO" "pic remote: updated $DB"
+[ "$(q "SELECT value FROM pic_meta WHERE key='schema_version'")" = "$cur" ] || fail "held: version not $cur after the older pic closed"
+printf 'PASS: an older pic holding a journal is left alone; the phone reads why in plain words, with no fix; pic remote updates it once that pic closes\n'
 
 # A new conversation from the phone: every workspace is listed, even one with no conversation, and
 # a prompt to +W starts one there; its key again names the same conversation and starts nothing.
@@ -789,12 +830,13 @@ NEW=$(q "SELECT session_id FROM pic_submission WHERE request_key LIKE 'rc:%:k-ne
 named=$(grep -F '"key":"k-newconv-00000001"' "$T/ph1.run" | grep -o "\"session\":\"$W2/[a-z0-9]*\"" | sort -u)
 [ "$named" = "\"session\":\"$W2/$NEW\"" ] || fail "new conversation: the responses name $named, not $NEW"
 [ "$(q "SELECT count(*) FROM pic_submission WHERE request_key LIKE 'rc:%'")" = 1 ] || fail "new conversation: two requests"
+[ "$(q "SELECT origin FROM pic_session_origin WHERE session_id = '$NEW'")" = phone ] || fail "new conversation: origin $(q "SELECT origin FROM pic_session_origin WHERE session_id = '$NEW'")"
 printf 'PASS: a phone starts a new conversation in any workspace pic knows; its key again starts nothing; one workspace is listed on its own\n'
 
 # The phone's workspace list: a workspace whose directory is gone is not listed and its row is
 # forgotten; a row naming the user database is mended to the workspace's own journal, or not
-# listed; a file that is no journal is not listed; a journal at an older schema gets one plain
-# line; two workspaces of one name are told apart by their parent's.
+# listed; a file that is no journal is not listed; a journal at an older schema is updated and
+# listed; two workspaces of one name are told apart by their parent's.
 for d in "$T/a/proj" "$T/b/proj" "$T/nojournal"; do
     mkdir -p "$d"
     "$PIC" --workspace "$d" check > /dev/null 2>&1 || fail "workspaces: check in $d"
@@ -816,7 +858,7 @@ uq "INSERT INTO picu_workspace VALUES('$RT/gone/ws3', '$RT/gone/ws3/.pic/journal
 sleep 1.5 # pic remote reads the registry again within a second of a change
 script "$T/ph1" <<EOS
 send {"type":"sessions"}
-seen {"workspace":"$RT/old","reason":"it was last used with an older pic","name":"old","fix":true}
+seen "workspace":"$RT/old","name":"old"
 seen "workspace":"$RT/a/proj","name":"a/proj"
 EOS
 done_ok $PR "workspace list"
@@ -830,7 +872,9 @@ for gone_ws in "$RT/gone/ws3" "$RT/userdb-only\"" "$RT/notj\"" "$RT/nojournal\""
 done
 [ "$(uq "SELECT count(*) FROM picu_workspace WHERE path IN ('$RT/gone/ws3', '$RT/nojournal')")" = 0 ] || fail "workspaces: gone rows kept"
 [ "$(uq "SELECT journal FROM picu_workspace WHERE path = '$RT/mend'")" = "$RT/mend/.pic/journal.sqlite" ] || fail "workspaces: not mended"
-printf 'PASS: the workspace list leaves out and forgets workspaces that are gone, mends or hides rows naming the user database, hides non-journals, says an old journal needs pic opened once, and tells two of one name apart\n'
+[ "$("$SQLITE3" "$T/old/.pic/journal.sqlite" "SELECT value FROM pic_meta WHERE key = 'schema_version'")" = "$cur" ] || fail "workspaces: old not updated"
+case $last in *"\"workspace\":\"$RT/old\",\"reason\""*) fail "workspaces: old is unavailable: $last" ;; esac
+printf 'PASS: the workspace list leaves out and forgets workspaces that are gone, mends or hides rows naming the user database, hides non-journals, updates an old journal, and tells two of one name apart\n'
 
 # pic run with --db naming the user database (what registered it as a workspace's journal) is
 # refused: the user database gains no journal tables and no workspace row.
@@ -843,6 +887,73 @@ grep -qF "is pic's user database, not a journal" "$T/udb.err" || fail "userdb as
 [ "$(uq "SELECT count(*) FROM picu_workspace WHERE path = '$T/ctxlike' OR journal = '$HOME/.pic/pic.sqlite'")" = 0 ] ||
     fail "userdb as journal: registered"
 printf 'PASS: --db naming the user database is refused: no journal tables, no workspace row\n'
+kill "$spid" 2> /dev/null
+DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
+
+# Only what a person drives is listed. A conversation records what started it: a person (here, as
+# PIC_ORIGIN says), a pic from inside another's tool call (an agent, its parent that conversation),
+# or a pic with no one at a terminal (headless). The phone lists the person's alone, with how many
+# helpers it has running, and no workspace under a temporary directory.
+SAVE_DB=$DB SAVE_WS=$WS SAVE_LOG=$LOG SAVE_SPID=$spid SAVE_MODELS=$PIC_MODELS_FILE
+spid=
+sed 's/touch started; i=0; while \[ ! -e release \] \&\& \[ $i -lt 1200 \]; do sleep 0.05; i=$((i+1)); done; echo held/sh child.sh/' \
+    "$S/bash_hold.sse" > "$T/child.sse"
+grep -qF 'sh child.sh' "$T/child.sse" || fail "origin: child.sse"
+serve "sse:$T/child.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/bash_hold.sse" \
+    "sse:$S/text.sse" "sse:$S/text.sse"
+printf '"%s" --db "%s" --workspace "%s" --model fake/m ask helper > child.out 2>&1\n' "$PIC" "$DB" "$WS" > "$WS/child.sh"
+pic ask 'the parent' > /dev/null 2> "$T/askp.err" || fail "origin: parent: $(cat "$T/askp.err")"
+PSID=$(q "SELECT id FROM pic_session WHERE id IN (SELECT session_id FROM pic_submission WHERE id = 1)")
+RDB="$(cd "$(dirname "$DB")" && pwd -P)/$(basename "$DB")"
+[ "$(q "SELECT origin FROM pic_session_origin WHERE session_id = '$PSID'")" = person ] || fail "origin: parent $(q "SELECT * FROM pic_session_origin")"
+[ "$(q "SELECT origin || ' ' || parent FROM pic_session_origin WHERE session_id != '$PSID'")" = "agent $RDB/$PSID" ] ||
+    fail "origin: child $(q "SELECT * FROM pic_session_origin") $(cat "$WS/child.out")"
+env -u PIC_ORIGIN "$PIC" --db "$DB" --workspace "$WS" --model fake/m ask headless < /dev/null > /dev/null 2> "$T/askh.err" ||
+    fail "origin: headless: $(cat "$T/askh.err")"
+HSID=$(q "SELECT session_id FROM pic_submission ORDER BY id DESC LIMIT 1")
+[ "$(q "SELECT origin FROM pic_session_origin WHERE session_id = '$HSID'")" = headless ] || fail "origin: headless $(q "SELECT * FROM pic_session_origin")"
+rm -f "$WS/started" "$WS/release"
+for k in 1 2; do
+    PIC_ORIGIN=agent PIC_PARENT="$RDB/$PSID" "$PIC" --db "$DB" --workspace "$WS" --model fake/m ask "helper $k" > /dev/null 2>&1 &
+    bg $!
+done
+until_sql "SELECT count(*) FROM pic_submission u JOIN pic_session_origin o ON o.session_id = u.session_id WHERE o.parent = '$RDB/$PSID' AND u.status = 'admitted'" 2
+mkdir -p "$T/tmp/3f9a1c07" "$T/tmpx"
+"$PIC" --workspace "$T/tmp/3f9a1c07" check > /dev/null 2>&1 || fail "origin: check in a temporary directory"
+"$PIC" --workspace "$T/tmpx" check > /dev/null 2>&1 || fail "origin: check beside it"
+RT=$(cd "$T" && pwd -P)
+sleep 1.5 # pic remote reads the registry again within a second of a change
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "helpers":2
+EOS
+done_ok $PR "helpers"
+grep -F '"helpers":2' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/last.json"
+[ "$("$SQLITE3" :memory: "SELECT json_extract(value, '\$.helpers') FROM json_each(json_extract(CAST(readfile('$T/last.json') AS TEXT),
+    '\$.payload.sessions')) WHERE json_extract(value, '\$.session') = '$DB/$PSID'")" = 2 ] || fail "helpers: not on the parent: $(cat "$T/last.json")"
+for id in $(q "SELECT id FROM pic_session WHERE id != '$PSID'"); do
+    grep -qF "/$id\"" "$T/last.json" && fail "helpers: $id is listed: $(cat "$T/last.json")"
+done
+grep -qF "$RT/tmp/3f9a1c07" "$T/last.json" && fail "temporary: listed: $(cat "$T/last.json")"
+grep -qF "\"workspace\":\"$RT/tmpx\"" "$T/last.json" || fail "temporary: its neighbour is not listed: $(cat "$T/last.json")"
+touch "$WS/release"
+until_sql "SELECT count(*) FROM pic_submission WHERE status = 'admitted'" 0
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "session":"$DB/$PSID"
+EOS
+done_ok $PR "helpers done"
+grep -F "\"session\":\"$DB/$PSID\"" "$T/ph1.run" | tail -1 | grep -qF '"helpers"' && fail "helpers: still counted after they ended"
+# A journal only older pics have opened has no record of origins: its conversations are a person's.
+q "DROP TABLE pic_session_origin"
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "session":"$DB/$HSID"
+EOS
+done_ok $PR "no origins"
+pic check > /dev/null || fail "origin: integrity"
+[ "$(q "SELECT count(*) FROM pic_session_origin")" = 0 ] || fail "origin: the table is not made again on open"
+printf 'PASS: the phone lists the conversations a person drives, with their running helpers counted, and no workspace under a temporary directory; with no record of origins, every conversation\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 

@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +55,12 @@ static const char schema_sql[] =
     "  tools TEXT,"
     "  instructions_hash TEXT,"
     "  compact_requested TEXT);" /* pic compact: NULL, or its instructions ("" for none) */
+    /* What started a conversation (pic_store_origin), and an agent's parent, JOURNAL/ID: a table
+     * of its own, so no schema version (docs/dev/durability.md); no row reads as a person's. */
+    "CREATE TABLE IF NOT EXISTS pic_session_origin("
+    "  session_id TEXT PRIMARY KEY,"
+    "  origin TEXT NOT NULL,"
+    "  parent TEXT);"
     /* user: the text; tool_result: the tool's output; assistant and answer:
      * Pi's neutral content array in body, the provider's content verbatim in
      * native, and the reply's origin (provider, api, model). */
@@ -552,6 +559,44 @@ static int side_path(pic_store *s, const char *suffix, char *out, size_t cap) {
 
 static char store_role[48] = "pic";
 static int store_yields;
+static char store_origin[16] = "headless", store_parent[4200];
+
+void pic_store_origin(const char *origin, const char *parent) {
+    (void)snprintf(store_origin, sizeof store_origin, "%s", origin && *origin ? origin : "headless");
+    (void)snprintf(store_parent, sizeof store_parent, "%s", parent ? parent : "");
+}
+
+const char *pic_store_origin_get(void) { return store_origin; }
+
+const char *pic_store_parent_get(void) { return store_parent; }
+
+int pic_session_stamp(pic_store *s, const char *id, const char *origin) {
+    sqlite3_stmt *q = NULL;
+    int rc;
+    if (sqlite3_prepare_v2(s->db, "INSERT OR IGNORE INTO pic_session_origin(session_id, origin, parent) VALUES(?1, ?2, nullif(?3, ''))",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return st_fail(s, "sql: %s", sqlite3_errmsg(s->db));
+    }
+    sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 2, origin ? origin : store_origin, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, origin ? "" : store_parent, -1, SQLITE_STATIC);
+    rc = sqlite3_step(q) == SQLITE_DONE ? 0 : st_fail(s, "sql: %s", sqlite3_errmsg(s->db));
+    sqlite3_finalize(q);
+    return rc;
+}
+
+void pic_session_env(pic_store *s, const char *id) {
+    char db[4096], real[PATH_MAX], parent[PATH_MAX + 80];
+    size_t n;
+    if (!s->lock_path || !id || (n = strlen(s->lock_path) - (sizeof ".pic-lock" - 1)) >= sizeof db) {
+        return;
+    }
+    memcpy(db, s->lock_path, n);
+    db[n] = '\0';
+    (void)snprintf(parent, sizeof parent, "%s/%s", realpath(db, real) ? real : db, id);
+    (void)setenv("PIC_ORIGIN", "agent", 1);
+    (void)setenv("PIC_PARENT", parent, 1);
+}
 
 void pic_store_role(const char *role, int yields) {
     (void)snprintf(store_role, sizeof store_role, "%s", role && *role ? role : "pic");

@@ -1588,6 +1588,10 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
         (void)signal(SIGINT, SIG_DFL);
         (void)signal(SIGPIPE, SIG_DFL);
         (void)setenv("PIC_HOOK_OWNER", hook_owner, 1);
+        (void)setenv("PIC_ORIGIN", pic_store_origin_get(), 1); /* its conversations are this terminal's */
+        if (*pic_store_parent_get()) {
+            (void)setenv("PIC_PARENT", pic_store_parent_get(), 1);
+        }
         execv(a->o->self, (char *const *)(void *)argv);
         _exit(127);
     }

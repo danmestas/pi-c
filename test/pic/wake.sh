@@ -180,11 +180,12 @@ reserve "sse:$S/text.sse" "sse:$S/text.sse"
 out=$(pic loop 10m first in a new one) || fail "new: $out"
 NEW=$(q "SELECT session_id FROM pic_wake WHERE prompt = 'first in a new one'")
 [ "$NEW" != "$SID" ] && [ -n "$NEW" ] || fail "new: conversation $NEW"
+[ "$(q "SELECT origin FROM pic_session_origin WHERE session_id = '$NEW'")" = wake ] || fail "new: origin $(q "SELECT origin FROM pic_session_origin WHERE session_id = '$NEW'")"
 pic loop fire > /dev/null || fail "new: fire"
 until_sql "SELECT count(*) FROM pic_submission WHERE session_id = '$NEW' AND status = 'answered'" 1
 pic loop stop "L$(q "SELECT id FROM pic_wake WHERE session_id = '$NEW'")" > /dev/null
 pic check > /dev/null || fail "new: integrity"
-printf 'PASS: a loop made with no conversation runs in a new one\n'
+printf 'PASS: a loop made with no conversation runs in a new one, which records that a loop started it\n'
 
 [ "$FAULTS" = 1 ] || { printf 'PASS: wake (release: the fault points and the clock are dev-only)\n'; exit 0; }
 

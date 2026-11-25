@@ -4445,6 +4445,20 @@ int main(int argc, char **argv) {
         (void)snprintf(main_hook_owner, sizeof main_hook_owner, "%s", owner ? owner : "");
         (void)unsetenv("PIC_HOOK_OWNER");
     }
+    { /* what starts this process's conversations: said by the pic that started it, else a person when
+       * one is at a terminal; neither passes on to what it starts (pic_session_env says that) */
+        static const char *const known[] = {"person", "phone", "agent", "wake", "headless"};
+        const char *origin = getenv("PIC_ORIGIN"), *parent = getenv("PIC_PARENT"), *chosen = NULL;
+        for (size_t k = 0; origin && k < sizeof known / sizeof known[0]; k++) {
+            chosen = strcmp(origin, known[k]) == 0 ? known[k] : chosen;
+        }
+        if (!chosen) {
+            chosen = isatty(STDIN_FILENO) && isatty(STDERR_FILENO) ? "person" : "headless";
+        }
+        pic_store_origin(chosen, strcmp(chosen, "agent") == 0 ? parent : NULL);
+        (void)unsetenv("PIC_ORIGIN");
+        (void)unsetenv("PIC_PARENT");
+    }
     pic_cred_adopt(); /* the master key a parent pic handed over, before anything can spawn */
     pic_cred_offer_register(offer_keeper); /* after a typed passphrase: offer to stop asking for it */
     pic_cred_oauth_register(pic_oauth_ops()); /* the subscription sign-ins (oauth_*.c) */
@@ -4772,6 +4786,8 @@ int main(int argc, char **argv) {
         ro.ask = remote_ask;
         ro.policy = &pic_compact_policy;
         pic_store_role("pic remote", 1); /* it closes a journal a newer pic waits to migrate */
+        pic_store_origin("phone", NULL); /* what it starts, a phone asked for */
+        (void)setenv("PIC_ORIGIN", "phone", 1);
         return pic_remote_main(&ro, argc - i - 1, argv + i + 1);
     }
     /* -p and ask with no --model may go on with a conversation's own model: --key waits for it */

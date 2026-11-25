@@ -28,9 +28,8 @@ It never stops itself or the process that started it. `pic doctor --json` prints
 `{"type":"doctor","ok":BOOL,"state":STATE,"message":TEXT}`, with STATE one of `none`, `current`,
 `updated`, `newer`, `blocked` and `damaged`.
 
-From a phone, a workspace an older pic last used shows "it was last used with an older pic" with
-Fix it, which runs `pic doctor` for that workspace on the computer; see
-[remote control](remote-control.md).
+`pic remote` updates a workspace an older pic last used by itself, without stopping anything: it
+waits for an older pic that has it open to close; see [remote control](remote-control.md).
 
 If `pic remote` was one of the processes stopped, it starts again by itself when it was installed
 to start at login (`pic remote install`); otherwise turn it on again with `/rc` or `pic remote`.
