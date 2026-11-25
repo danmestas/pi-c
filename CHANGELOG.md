@@ -6,6 +6,7 @@ here with each landing; `/changelog` shows this file.
 ## 2026-11-25
 
 - The phone no longer freezes `pic remote` when it opens a long conversation: its questions about one (its state, stats and messages) read only the newest part, and no phone message can hold `pic remote` for more than two seconds.
+- When `pic remote` stalls, `~/.pic/remote.log` now names the step it is stuck in (which workspace's journal, which phone, posting to the relay, and so on) and how long ago that step began.
 - A prompt sent with `pic send` or by another conversation just as the receiving conversation's request finished is no longer told it went into that request and then left waiting: the finishing run starts the next one for it.
 - A remote-control test that is killed partway no longer leaves a `pic remote` running: the ones the tests start end by themselves after half an hour.
 - The settings-panel tests wait for the reply and each repaint they check instead of for a fixed time, so they no longer fail on a busy machine.
