@@ -554,6 +554,9 @@ Every command that changes anything is a committed journal row before `pic remot
   when a session opens, after a reload too. It is deleted on its `response` or `error`. One that
   waited longer than the inbox would keep it (10 minutes for a steer or a stop, a day for anything
   else) is not sent and is shown as not delivered.
+- **Busy.** pic waits at most a quarter of a second for a journal another pic is writing. A
+  command it cannot commit in that time is answered `error` `busy` ("this conversation is busy on
+  the computer; try again"); the page shows it, and sending it again may succeed.
 - **What the page sends for typed text.** `prompt` with `streamingBehavior` `steer` when the
   conversation was running as it was typed, `followUp` otherwise, so the command is still right if
   the request ended, or another started, before it arrived.

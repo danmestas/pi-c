@@ -200,8 +200,11 @@ the relay and why. If it crashes while pic is open, pic starts it again.
 In a shell, `pic remote` runs in the foreground until Ctrl-C. With the store's key in the Keychain
 or `~/.pic/master.key` it starts with no prompt; a store with a passphrase asks for it on the
 terminal every time it starts, and with no terminal it exits with a message. `pic remote status`
-says whether one runs and how it is connected, and `pic remote stop` stops it, wherever it was
-started. One `pic remote` runs per user: a second says one is running. With no phone paired it says
+says whether one runs and how it is connected, or that it is stalled when it has stopped answering
+for 15 seconds (`~/.pic/remote.log` then says what it was doing), and `pic remote stop` stops it,
+wherever it was started. While another pic is writing a conversation, a message from the phone that
+must change it is answered "this conversation is busy on the computer; try again" rather than
+waiting. One `pic remote` runs per user: a second says one is running. With no phone paired it says
 so and waits for one. Either way, it says goodbye to each phone when stopped.
 
 When you install a newer pic, a running `pic remote` notices and starts the new one in its place

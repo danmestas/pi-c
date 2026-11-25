@@ -36,11 +36,12 @@ int pic_attach_main(const pic_attach_options *o);
  * after FROM (-1: the latest request's start). NULL with err. */
 typedef struct pic_follow pic_follow;
 pic_follow *pic_follow_new(pic_store *s, const char *session, long long from, char *err, size_t cap);
-/* One pass over what was committed since the last, in one read transaction; once it has ended,
- * EMIT gets each event in order with the seq of the entry it came from (nonzero stops). *LAST is
- * the highest seq the pass read and *RUNNING whether a request was running. 0, or -1. */
-int pic_follow_pass(pic_follow *f, int (*emit)(void *ctx, long long seq, const char *event), void *ctx, long long *last,
-                    int *running);
+/* One pass over what was committed since the last, at most MAX entries (0: all), in one read
+ * transaction; once it has ended, EMIT gets each event in order with the seq of the entry it came
+ * from (nonzero stops). *LAST is the highest seq the pass read, *RUNNING whether a request was
+ * running, and *MORE whether it stopped at MAX with more to read. 0, or -1. */
+int pic_follow_pass(pic_follow *f, int (*emit)(void *ctx, long long seq, const char *event), void *ctx, int max,
+                    long long *last, int *running, int *more);
 void pic_follow_free(pic_follow *f);
 
 #endif

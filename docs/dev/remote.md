@@ -91,6 +91,14 @@ one whose counter was used already (a replay or a duplicate) says nothing agains
 `RMT_OPEN_FAILS` others in a row on a confirmed session drop the session and answer a reset, as for
 a session pic does not have, so the phone makes a new one.
 
+The loop must never wait long: each journal it opens gets a busy wait of `RMT_BUSY_MS` (250 ms)
+instead of the store's 30 s, so a write another pic holds (a loop round, a running request) fails
+fast; a command that needed it is answered `busy` and a follow pass is tried again next tick. A
+follow pass reads at most `RMT_PAGE` (200) entries (`pic_follow_pass`'s `max`) and sends a mark
+after each page, the rest on the following ticks. A watchdog thread logs a tick that has not ended
+after `RMT_STALL_MS` (10 s) with what the loop was doing (`rmt_doing`); `pic remote status` says
+stalled when the status file, written at least every 5 s while connected, is 5 s older than that.
+
 Every line `pic remote` writes starts with the UTC time (`rmt_log`). The stream thread logs each
 reconnect with its reason (`why`); drops and resets are logged with a count, a kind at most once
 every 10 s (`rmt_tally`).

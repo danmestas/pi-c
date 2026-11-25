@@ -29,6 +29,8 @@ typedef struct {
     int (*emit)(void *ctx, long long seq, const char *event);
     void *emit_ctx;
     int running; /* pic_follow: a request was admitted at the pass's snapshot */
+    int limit;   /* pic_follow: the most entries one pass reads (0: no bound) */
+    int capped;  /* the last pass stopped at limit, with more to read */
     char sid[64];
     long long from, last;
     long long open;   /* the request whose events are open (0: none) */
@@ -449,7 +451,7 @@ static int att_live(att_state *a) {
  * with the events around them. */
 static int att_entries(att_state *a) {
     sqlite3_stmt *q = NULL;
-    int rc = 0, step;
+    int rc = 0, step, rows = 0;
     if (sqlite3_prepare_v2(
             a->s->db,
             "SELECT e.seq, e.kind, e.submission_id, coalesce(e.effect_id, 0),"
@@ -477,12 +479,14 @@ static int att_entries(att_state *a) {
             "   '') END"
             " FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id LEFT JOIN pic_effect f ON f.id = e.effect_id"
             " AND e.kind = 'tool_result'"
-            " WHERE u.session_id = ?1 AND e.seq > ?2 ORDER BY e.seq",
+            " WHERE u.session_id = ?1 AND e.seq > ?2 ORDER BY e.seq LIMIT ?3",
             -1, &q, NULL) != SQLITE_OK) {
         return att_sql_fail(a);
     }
     sqlite3_bind_text(q, 1, a->sid, -1, SQLITE_STATIC);
     sqlite3_bind_int64(q, 2, a->last);
+    sqlite3_bind_int(q, 3, a->limit > 0 ? a->limit : -1);
+    a->capped = 0;
     while (rc == 0 && (step = sqlite3_step(q)) == SQLITE_ROW) {
         long long seq = sqlite3_column_int64(q, 0), sub = sqlite3_column_int64(q, 2), effect = sqlite3_column_int64(q, 3);
         long long first = sqlite3_column_int64(q, 4), call_seq = sqlite3_column_int64(q, 10);
@@ -509,6 +513,7 @@ static int att_entries(att_state *a) {
         }
         a->open_live = 1;
         a->last = seq;
+        a->capped = a->limit > 0 && ++rows >= a->limit;
         (void)snprintf(tag, sizeof tag, "[%lld]", seq);
         if (rc != 0) {
             break;
@@ -557,10 +562,11 @@ static int att_sync(att_state *a) {
         return att_sql_fail(a);
     }
     rc = att_entries(a);
-    if (rc == 0 && a->open) {
+    /* A pass cut short at its limit is the middle of the conversation: what is open is not over */
+    if (rc == 0 && a->open && !a->capped) {
         rc = att_tool_starts(a, 0, 0);
     }
-    if (rc == 0) {
+    if (rc == 0 && !a->capped) {
         rc = att_maybe_end(a);
     }
     if (rc == 0) {
@@ -1181,15 +1187,17 @@ pic_follow *pic_follow_new(pic_store *s, const char *session, long long from, ch
     return f;
 }
 
-int pic_follow_pass(pic_follow *f, int (*emit)(void *ctx, long long seq, const char *event), void *ctx, long long *last,
-                    int *running) {
+int pic_follow_pass(pic_follow *f, int (*emit)(void *ctx, long long seq, const char *event), void *ctx, int max,
+                    long long *last, int *running, int *more) {
     int rc;
     f->a.emit = emit;
     f->a.emit_ctx = ctx;
     f->a.outlen = 0;
+    f->a.limit = max;
     rc = att_sync(&f->a);
     *last = f->a.last;
     *running = f->a.running;
+    *more = f->a.capped;
     return rc;
 }
 
