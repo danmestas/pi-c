@@ -1421,6 +1421,40 @@ grep '"type":"sessions","payload":{"sessions":\[' "$T/ph1.run" | tail -1 | grep 
 [ "$(q "SELECT count(*) FROM pic_archive")" = 0 ] || fail "unarchive: row left"
 printf 'PASS: lists carry startedMs; a phone archives a conversation out of its lists and back\n'
 
+# Deleted conversations from the phone (#108): a list asked with trash includes the deleted ones,
+# marked with when; restore_session brings one back and purge_session empties one for good, which
+# the lists then leave out.
+pic submit throwaway-1 "throwaway turn" > /dev/null 2> "$T/askt.err" || fail "submit: $(cat "$T/askt.err")"
+pic cancel throwaway-1 > /dev/null 2>&1 || fail "cancel"
+TID=$(q "SELECT session_id FROM pic_submission WHERE request_key = 'throwaway-1'")
+TSESS="$DB/$TID"
+script "$T/ph1" <<EOS
+cmd k-trash-0000000001 {"type":"command","session":"$TSESS","key":"k-trash-0000000001","payload":{"type":"delete_session"}}
+expect "command":"delete_session","success":true
+send {"type":"sessions","payload":{"workspace":"$DB","trash":true}}
+expect "deleted":true,"deletedMs":
+send {"type":"sessions","payload":{"trash":true}}
+expect "type":"sessions","payload":{"sessions":[
+cmd k-trash-0000000002 {"type":"command","session":"$TSESS","key":"k-trash-0000000002","payload":{"type":"restore_session"}}
+expect "command":"restore_session","success":true
+cmd k-trash-0000000003 {"type":"command","session":"$TSESS","key":"k-trash-0000000003","payload":{"type":"purge_session"}}
+expect "command":"purge_session","success":false,"error":"Delete it first"
+cmd k-trash-0000000004 {"type":"command","session":"$TSESS","key":"k-trash-0000000004","payload":{"type":"delete_session"}}
+expect "command":"delete_session","success":true
+cmd k-trash-0000000005 {"type":"command","session":"$TSESS","key":"k-trash-0000000005","payload":{"type":"purge_session"}}
+expect "command":"purge_session","success":true
+send {"type":"sessions","payload":{"workspace":"$DB","trash":true}}
+expect "type":"sessions","payload":{"workspace":"$DB","sessions":[
+EOS
+done_ok $PR "trash from the phone"
+# the list goes again on each change: one of them, before the purge, shows it deleted
+grep '"type":"sessions","payload":{"sessions":\[' "$T/ph1.run" | grep -F "\"session\":\"$TSESS\"" | grep -qF '"deleted":true,"deletedMs":' ||
+    fail "trash: not in the global list with trash: $(grep '"type":"sessions","payload":{"sessions"' "$T/ph1.run" | head -c 600)"
+grep "\"workspace\":\"$DB\",\"sessions\":" "$T/ph1.run" | tail -1 | grep -qF "$TSESS" && fail "purge: still listed"
+[ -n "$(q "SELECT purged_ms FROM pic_trash WHERE session_id = '$TID'")" ] || fail "purge: not purged"
+pic check > /dev/null || fail "purge: integrity"
+printf 'PASS: a phone lists deleted conversations, restores one, and purges one for good\n'
+
 # A phone renames a device (#111): the name as pairing cleans it (control characters out, trimmed),
 # the device list sent to every phone in a session, the terminal's list the same; an empty name or
 # an unknown device is refused.
