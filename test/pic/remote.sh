@@ -1447,8 +1447,9 @@ send {"type":"sessions","payload":{"workspace":"$DB","trash":true}}
 expect "type":"sessions","payload":{"workspace":"$DB","sessions":[
 EOS
 done_ok $PR "trash from the phone"
-grep '"type":"sessions","payload":{"sessions":\[' "$T/ph1.run" | tail -1 | grep -qF "\"session\":\"$TSESS\",\"name\":\"\"" ||
-    fail "trash: not in the global list with trash: $(grep '"type":"sessions"' "$T/ph1.run" | tail -1 | head -c 600)"
+# the list goes again on each change: one of them, before the purge, shows it deleted
+grep '"type":"sessions","payload":{"sessions":\[' "$T/ph1.run" | grep -F "\"session\":\"$TSESS\"" | grep -qF '"deleted":true,"deletedMs":' ||
+    fail "trash: not in the global list with trash: $(grep '"type":"sessions","payload":{"sessions"' "$T/ph1.run" | head -c 600)"
 grep "\"workspace\":\"$DB\",\"sessions\":" "$T/ph1.run" | tail -1 | grep -qF "$TSESS" && fail "purge: still listed"
 [ -n "$(q "SELECT purged_ms FROM pic_trash WHERE session_id = '$TID'")" ] || fail "purge: not purged"
 pic check > /dev/null || fail "purge: integrity"
