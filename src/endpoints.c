@@ -149,6 +149,69 @@ int pic_endpoint_note(const char *name, const char *models, const char *error) {
     return rc;
 }
 
+int pic_endpoint_basic_user(const char *name, char *user, size_t cap) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int found = 0;
+    if (db && sqlite3_prepare_v2(db, "SELECT basic_user FROM picu_endpoint WHERE name = ?1 AND basic_user IS NOT NULL", -1, &q,
+                                 NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            if (user && cap) {
+                (void)snprintf(user, cap, "%s", (const char *)sqlite3_column_text(q, 0));
+            }
+            found = 1;
+        }
+    }
+    sqlite3_finalize(q);
+    return found;
+}
+
+int pic_endpoint_basic_check(const char *user, const char *password, char *err, size_t errcap) {
+    if (!*user || strchr(user, ':')) {
+        (void)snprintf(err, errcap, "the user is not empty and has no ':' (HTTP Basic joins user and password with one)");
+        return -1;
+    }
+    if (!*password) {
+        (void)snprintf(err, errcap, "the password is empty");
+        return -1;
+    }
+    for (const char *p = user; *p; p++) {
+        if ((unsigned char)*p < ' ' || *p == 0x7f) {
+            (void)snprintf(err, errcap, "the user has a control character in it");
+            return -1;
+        }
+    }
+    for (const char *p = password; *p; p++) {
+        if ((unsigned char)*p < ' ' || *p == 0x7f) {
+            (void)snprintf(err, errcap, "the password has a control character in it");
+            return -1;
+        }
+    }
+    if (strlen(user) + 1 + strlen(password) >= PIC_CRED_KEY_CAP) {
+        (void)snprintf(err, errcap, "the user and password are longer than %d bytes together", PIC_CRED_KEY_CAP - 1);
+        return -1;
+    }
+    return 0;
+}
+
+int pic_endpoint_basic_set(const char *name, const char *user) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    if (db && sqlite3_prepare_v2(db, "UPDATE picu_endpoint SET basic_user = ?2 WHERE name = ?1", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        if (user) {
+            sqlite3_bind_text(q, 2, user, -1, SQLITE_STATIC);
+        } else {
+            sqlite3_bind_null(q, 2);
+        }
+        rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
 int pic_endpoint_remove(const char *name) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;

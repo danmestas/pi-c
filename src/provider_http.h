@@ -16,9 +16,10 @@
 #include "pic.h"
 #include "sse.h"
 
-typedef enum { PIC_AUTH_X_API_KEY, PIC_AUTH_BEARER, PIC_AUTH_X_GOOG_API_KEY } pic_auth_style;
+typedef enum { PIC_AUTH_X_API_KEY, PIC_AUTH_BEARER, PIC_AUTH_X_GOOG_API_KEY, PIC_AUTH_BASIC } pic_auth_style;
 
-/* The header line that carries KEY in AUTH's style, into out. */
+/* The header line that carries KEY in AUTH's style, into out (PIC_AUTH_BASIC: KEY is user:password,
+ * sent as Authorization: Basic BASE64). */
 void pic_auth_line(pic_auth_style auth, const char *key, char *out, size_t cap);
 /* The scalar at PATH ("$.data.limit_remaining") in JSON, as text, into out:
  * 0 when there is one (a number as SQLite prints it), -1 when the text is

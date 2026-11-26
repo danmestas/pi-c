@@ -83,6 +83,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--dry-run` | | `prune` | report what would be dropped |
 | `--kill` | ID or `--all` | `ps` | stop a process pic started, by process group |
 | `--key` | KEY, LABEL | `send`; any other command | `send`: the message's idempotency key (default: a random one), the same key and command again being one message; before a command: the provider the model resolves to uses its key LABEL for this run, and a key it does not have is an error |
+| `--basic` | | `endpoints add` | read a user and a password (echo off, or two lines of stdin) and seal them for HTTP Basic, instead of a bearer key |
 | `--hold-key-failures` | | `ask`, `run` | a reply refused for its key leaves the request unfinished instead of failed (the terminal interface's swap prompt) |
 | `--expires` | SECONDS | `send` | not delivered after this (default 600 for steer and abort, 86400 for follow_up; at most 604800) |
 | `--expires` | DATE, Nd, never | `auth login --api-key`, `auth import` | record when the key expires ([expiry](../manual/named-keys.md#expiry)) |
@@ -250,11 +251,12 @@ See [remote control](../manual/remote-control.md) for the relay.
   provider's keys and a thinking level, taken by `--model NAME` and `/model NAME`
   ([profiles](../manual/models.md#profiles)).
 - `pic scoped-models [--clear | --set PATTERN...]`: the models Ctrl+P cycles.
-- `pic endpoints [list]`, `pic endpoints add NAME URL [--key]`, `pic endpoints remove NAME`,
+- `pic endpoints [list]`, `pic endpoints add NAME URL [--key | --basic]`, `pic endpoints remove NAME`,
   `pic endpoints refresh [NAME]`: saved OpenAI-compatible servers, whose models are listed as
   `NAME/MODEL` ([saved endpoints](../manual/models.md#saved-endpoints)). `add` fetches
-  `URL/models`; `--key` reads a key (echo off, or a line of stdin) and seals it under NAME; a
-  failed `refresh` keeps the list and exits 1.
+  `URL/models`; `--key` reads a key (echo off, or a line of stdin) and seals it under NAME;
+  `--basic` reads a user and a password the same way (two lines of stdin) and seals them for HTTP
+  Basic; a failed `refresh` keeps the list and exits 1.
 - `pic mcp add NAME URL | NAME --url URL | NAME -- COMMAND [ARGS...]`, with `--transport`/`-t`
   http or stdio, `--header`/`-H` "Name: value" or Name=value, `--env`/`-e` NAME=value, `--cwd DIR`,
   `--bearer-token-env-var NAME`, `--timeout SECONDS`, `--description TEXT`, `--exposure MODE` (`direct`, `deferred`, `codemode` or `hidden`),
