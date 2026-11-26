@@ -58,6 +58,19 @@ byte on a pipe in the loop's `select`.
   answers `busy` itself for a command that runs `RMT_JOB_GRACE_MS` (1 s) past that (stuck outside
   SQLite, say on a slow disk) or waits `RMT_JOB_WAIT_MS` (10 s) in its lane's queue (then it never
   runs). A repeat of a key whose job is in hand joins it.
+- **Order of work.** Of the jobs whose lane is free, a phone's command goes first, from the device
+  after the one served last, each device's in the order it sent them: one phone's burst waits its
+  turn behind every other phone's commands. Background jobs (ticks, keeping, looks, last-seen
+  writes) go after the commands, or first once one has waited `RMT_BACKGROUND_MS` (500 ms), so
+  neither starves the other.
+- **Bursts.** A `get_state`, `get_messages` or `get_session_stats` for a conversation that the same
+  device asks again while the first is still queued is dropped, and its key gets the newer job's
+  answer. A `sync` replaces a queued `sync` of the same device unread. A device follows one
+  conversation at a time: a new `sync` closes the follow before it.
+- **Children.** A child forked while workers run may find the allocator's or SQLite's locks held,
+  so it calls only async-signal-safe functions before `exec` (`sigaction`, `setsid`, `dup2`,
+  `close`, `fork`, `waitpid`, `execve`); everything it needs is made before the fork. SQLite is
+  built `SQLITE_THREADSAFE=1`, and no connection is used by two threads at once.
 - **Ticks.** Each open journal gets a tick job at most every `RMT_TICK_JOB_MS` (100 ms): the
   follow passes of the phones following it, its part of the list while a phone wants the list, the
   inbox rows and admissions its commands wait on, ended requests, loops and questions to notify.
@@ -274,4 +287,6 @@ by `pic remote` itself does not change its own `data_version`, so it reads the t
 - `PIC_TEST_RC_JOB_MS="TEXT:MS"` sleeps MS in every job whose name has TEXT (a slow disk), and
   `PIC_TEST_RC_SLOW_PHASE` sleeps once in a job as in a loop phase. `remote.sh` queues 200
   commands behind slow jobs and checks that pings are answered within a second, each command once
-  and in order, and that a command whose job overruns is answered busy.
+  and in order, and that a command whose job overruns is answered busy; and has one phone ask
+  `get_state` of 20 conversations at once while a second phone's ping and `get_state` are each answered within a
+  second (`fake_phone`'s `timed`).

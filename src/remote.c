@@ -1670,6 +1670,7 @@ static int rmt_tally_due(rmt_tally *t) {
 #define RMT_TICK_JOB_MS 100LL    /* a journal's tick job (follows, notifications, asks) at most this often */
 #define RMT_TICK_MS 5000         /* the budget of a tick job's statements */
 #define RMT_USER_BUSY_MS 1000    /* a worker's wait for the user database another process writes */
+#define RMT_BACKGROUND_MS 500LL  /* a tick or keeping job queued this long goes before the phones' commands */
 
 /* The most work one phone message may do in the journals, and for how long: past either its
  * statement is interrupted and the phone is told busy. */
@@ -1724,6 +1725,9 @@ struct rmt_job {
     unsigned char dev[16];
     char idb[32], dname[72];
     char key[48];    /* a command's key: answered busy when it overruns; a repeat joins it */
+    char (*alias)[48]; /* the keys of the same question it took over (coalesced): answered with it */
+    int nalias;
+    int background;  /* tick, keeping and look jobs: after the phones' commands, unless they waited long */
     char *line;      /* that command, to tell a repeat from another command with the key */
     long long budget_ms, queued_ms;
     atomic_int state;
@@ -1739,6 +1743,7 @@ typedef struct {
     pthread_cond_t cv;
     rmt_job *head, *tail, *fin, *fin_tail;
     int user_busy; /* the user database's lane */
+    int last;      /* the device whose command was taken last (-1: none): the next goes to another */
     int started;
     int wake[2];   /* a byte when a job finishes: the loop's select wakes */
 } rmt_pool;
@@ -1777,7 +1782,7 @@ struct rmt_state {
     unsigned offer_serial; /* raised with each offer: an add job knows whether its offer is still the one */
     int offer_adding;      /* the approved device's row is being written */
     /* records dropped and sessions reset, for the log */
-    rmt_tally dropped_unknown, dropped_again, reset_unknown;
+    rmt_tally dropped_unknown, dropped_again, reset_unknown, kept_unknown;
     /* the work off the loop */
     rmt_pool pool;
     rmt_job *held; /* every job in hand, queued, running or finished and not yet applied */
@@ -1973,6 +1978,17 @@ static void rmt_job_seams(const rmt_job *jb) {
 }
 #endif
 
+#ifdef PIC_FAULTS
+/* The tests' seam: PIC_TEST_RC_JOBS_LOG=1 says each job's queueing, start and end. */
+static void rmt_job_trace(const char *what, const rmt_job *jb) {
+    if (getenv("PIC_TEST_RC_JOBS_LOG")) {
+        rmt_log(stdout, "pic remote: job %s %p lane %d bg %d dev %d: %s\n", what, (const void *)jb, jb->jx, jb->background, jb->di, jb->what);
+    }
+}
+#else
+#define rmt_job_trace(what, jb) ((void)0)
+#endif
+
 /* JB's work, on a worker (or on the loop before the workers start), within its budget. */
 static void rmt_job_run(rmt_job *jb) {
     rmt_budget b;
@@ -2003,27 +2019,58 @@ static void rmt_job_run(rmt_job *jb) {
     jb->steps = b.steps;
 }
 
-/* The first queued job whose lane is free, taken, its lane held. Under the pool's lock. */
+/* The next job to run, taken, its lane held. Under the pool's lock. Of the jobs whose lane is free,
+ * a phone's command goes first, from the device after the one served last (so one device's burst
+ * waits its turn behind every other device's), each device's in the order queued; background work
+ * (ticks, keeping, looks) goes after the commands, or first once it has waited RMT_BACKGROUND_MS,
+ * so neither starves the other. */
 static rmt_job *rmt_pool_take(rmt_pool *p) {
-    rmt_job *prev = NULL;
-    for (rmt_job *jb = p->head; jb; prev = jb, jb = jb->next) {
+    long long now = rmt_mono_ms(), best_rank = LLONG_MAX;
+    rmt_job *prev = NULL, *best = NULL, *best_prev = NULL, *bg = NULL, *bg_prev = NULL, *jb, *take, *take_prev;
+    for (jb = p->head; jb; prev = jb, jb = jb->next) {
         int *busy = jb->j ? &jb->j->busy : &p->user_busy;
+        long long d = jb->di + 1, last = p->last + 1, rank;
         if (*busy) {
             continue;
         }
-        *busy = 1;
-        if (prev) {
-            prev->next = jb->next;
-        } else {
-            p->head = jb->next;
+        if (jb->background) {
+            if (!bg) {
+                bg = jb;
+                bg_prev = prev;
+            }
+            continue;
         }
-        if (p->tail == jb) {
-            p->tail = prev;
+        rank = d > last ? d - last : d - last + 1000000; /* the devices after the last one first, round */
+        if (rank < best_rank) { /* the earliest of each device: its order holds */
+            best_rank = rank;
+            best = jb;
+            best_prev = prev;
         }
-        jb->next = NULL;
-        return jb;
     }
-    return NULL;
+    if (bg && (!best || now - bg->queued_ms >= RMT_BACKGROUND_MS)) {
+        take = bg;
+        take_prev = bg_prev;
+    } else {
+        take = best;
+        take_prev = best_prev;
+    }
+    if (!take) {
+        return NULL;
+    }
+    if (!take->background) {
+        p->last = take->di;
+    }
+    *(take->j ? &take->j->busy : &p->user_busy) = 1;
+    if (take_prev) {
+        take_prev->next = take->next;
+    } else {
+        p->head = take->next;
+    }
+    if (p->tail == take) {
+        p->tail = take_prev;
+    }
+    take->next = NULL;
+    return take;
 }
 
 static void *rmt_worker_main(void *arg) {
@@ -2050,6 +2097,7 @@ static void *rmt_worker_main(void *arg) {
         atomic_store(&jb->started_ms, rmt_mono_ms());
         atomic_store(&jb->state, RMT_JOB_RUNNING);
         (void)pthread_mutex_unlock(&p->mu);
+        rmt_job_trace("start", jb);
         for (int i = 0; i < ndead; i++) {
             rmt_follow_forget(jb->j, dead[i]);
         }
@@ -2079,6 +2127,7 @@ static int rmt_pool_start(rmt_state *st) {
     if (pthread_mutex_init(&p->mu, NULL) != 0 || pthread_cond_init(&p->cv, NULL) != 0 || pipe(p->wake) != 0) {
         return -1;
     }
+    p->last = -1;
     for (int k = 0; k < 2; k++) {
         (void)fcntl(p->wake[k], F_SETFL, O_NONBLOCK);
         (void)fcntl(p->wake[k], F_SETFD, FD_CLOEXEC);
@@ -2148,11 +2197,56 @@ static void rmt_job_reply(rmt_state *st, rmt_job *jb) {
     }
     if (jb->overran && jb->key[0]) {
         rmt_error(st, d, jb->key, "busy", RMT_BUSY_TEXT);
+        for (int k = 0; k < jb->nalias; k++) {
+            rmt_error(st, d, jb->alias[k], "busy", RMT_BUSY_TEXT);
+        }
         return;
     }
     for (int i = 0; i < jb->out.n; i++) {
+        for (int k = 0; k < jb->nalias; k++) { /* the same answer under each key it took over, in the order asked */
+            rmt_send_free(st, d, rmt_q("SELECT CASE WHEN json_extract(?1, '$.key') = ?2 THEN json_set(?1, '$.key', ?3) END", 3,
+                                       jb->out.v[i], jb->key, jb->alias[k]));
+        }
         (void)rmt_send(st, d, jb->out.v[i]);
     }
+}
+
+/* Whether JB answers KEY, its own or one it took over. */
+static int rmt_job_has_key(const rmt_job *jb, const char *key) {
+    if (jb->key[0] && strcmp(jb->key, key) == 0) {
+        return 1;
+    }
+    for (int k = 0; k < jb->nalias; k++) {
+        if (strcmp(jb->alias[k], key) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* JB, still queued, taken out of the pool's queue: 1, or 0 when a worker has it already. */
+static int rmt_job_unqueue(rmt_state *st, rmt_job *jb) {
+    int removed = 0;
+    (void)pthread_mutex_lock(&st->pool.mu);
+    if (atomic_load(&jb->state) == RMT_JOB_QUEUED) {
+        rmt_job *prev = NULL;
+        for (rmt_job *q = st->pool.head; q; prev = q, q = q->next) {
+            if (q == jb) {
+                if (prev) {
+                    prev->next = q->next;
+                } else {
+                    st->pool.head = q->next;
+                }
+                if (st->pool.tail == q) {
+                    st->pool.tail = prev;
+                }
+                removed = 1;
+                break;
+            }
+        }
+    }
+    (void)pthread_mutex_unlock(&st->pool.mu);
+    return removed;
 }
 
 static void rmt_done_reply(rmt_state *st, rmt_job *jb) { rmt_job_reply(st, jb); }
@@ -2163,6 +2257,7 @@ static void rmt_job_free(rmt_job *jb) {
     }
     rmt_lines_free(&jb->out);
     free(jb->line);
+    free(jb->alias);
     free(jb);
 }
 
@@ -2179,6 +2274,7 @@ static void rmt_lane_seen(rmt_state *st, rmt_job *jb);
 
 /* A finished job, on the loop: applied, its lane let go, freed. */
 static void rmt_job_finish(rmt_state *st, rmt_job *jb) {
+    rmt_job_trace("end", jb);
     rmt_job_unhold(st, jb);
     if (jb->slow_said) {
         rmt_log(stdout, "pic remote: %s ended after %lld s\n", jb->what, (rmt_mono_ms() - atomic_load(&jb->started_ms)) / 1000);
@@ -2217,6 +2313,7 @@ static void rmt_job_add(rmt_state *st, rmt_job *jb) {
     jb->queued_ms = rmt_mono_ms();
     jb->held = st->held;
     st->held = jb;
+    rmt_job_trace("queue", jb);
     if (!st->pool.started) {
         if (jb->j) {
             for (int i = 0; i < jb->j->ndead; i++) {
@@ -2270,30 +2367,13 @@ static void rmt_jobs_watch(rmt_state *st) {
         rmt_job *next = jb->held;
         int state = atomic_load(&jb->state);
         if (jb->key[0] && !jb->answered && state == RMT_JOB_QUEUED && now - jb->queued_ms > RMT_JOB_WAIT_MS) {
-            int removed = 0;
-            (void)pthread_mutex_lock(&st->pool.mu);
-            if (atomic_load(&jb->state) == RMT_JOB_QUEUED) {
-                rmt_job *prev = NULL;
-                for (rmt_job *q = st->pool.head; q; prev = q, q = q->next) {
-                    if (q == jb) {
-                        if (prev) {
-                            prev->next = q->next;
-                        } else {
-                            st->pool.head = q->next;
-                        }
-                        if (st->pool.tail == q) {
-                            st->pool.tail = prev;
-                        }
-                        removed = 1;
-                        break;
-                    }
-                }
-            }
-            (void)pthread_mutex_unlock(&st->pool.mu);
-            if (removed) {
+            if (rmt_job_unqueue(st, jb)) {
                 rmt_dev *d = rmt_job_dev(st, jb);
                 if (d) {
                     rmt_error(st, d, jb->key, "busy", RMT_BUSY_TEXT);
+                    for (int k = 0; k < jb->nalias; k++) {
+                        rmt_error(st, d, jb->alias[k], "busy", RMT_BUSY_TEXT);
+                    }
                 }
                 rmt_job_unhold(st, jb);
                 rmt_job_free(jb);
@@ -2304,6 +2384,9 @@ static void rmt_jobs_watch(rmt_state *st) {
                 rmt_dev *d = rmt_job_dev(st, jb);
                 if (d) {
                     rmt_error(st, d, jb->key, "busy", RMT_BUSY_TEXT);
+                    for (int k = 0; k < jb->nalias; k++) {
+                        rmt_error(st, d, jb->alias[k], "busy", RMT_BUSY_TEXT);
+                    }
                 }
                 jb->answered = 1;
             }
@@ -2320,7 +2403,7 @@ static void rmt_jobs_watch(rmt_state *st) {
 /* The job in hand for D's command KEY, or NULL. */
 static rmt_job *rmt_job_keyed(rmt_state *st, const rmt_dev *d, const char *key) {
     for (rmt_job *jb = st->held; jb; jb = jb->held) {
-        if (jb->key[0] && strcmp(jb->key, key) == 0 && memcmp(jb->dev, d->d.id, 16) == 0) {
+        if (rmt_job_has_key(jb, key) && memcmp(jb->dev, d->d.id, 16) == 0) {
             return jb;
         }
     }
@@ -4281,6 +4364,18 @@ static void rmt_cmd_run(rmt_job *jb) {
     }
 }
 
+/* In a forked child, before exec: SIGINT, SIGTERM and SIGPIPE back to their defaults with sigaction,
+ * which is async-signal-safe (signal is not), as everything a child calls before exec must be:
+ * the workers may hold the allocator's or SQLite's locks at the fork. */
+static void rmt_child_signals(void) {
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    (void)sigaction(SIGINT, &dfl, NULL);
+    (void)sigaction(SIGTERM, &dfl, NULL);
+    (void)sigaction(SIGPIPE, &dfl, NULL);
+}
+
 /* The environment for a child that gets the store's key (PIC_KEY_FD=KEYFD): ENV, ENVIRON without
  * a PIC_KEY_FD of its own; KEYENV holds the new one. Everything the child needs is made before
  * the fork: another thread may hold the allocator's lock at that moment. */
@@ -4382,9 +4477,7 @@ static void rmt_prompt_start(rmt_state *st, rmt_dev *d, int jx, rmt_cmdjob *c) {
             close(st->lockfd);
         }
         (void)setsid();
-        (void)signal(SIGINT, SIG_DFL);
-        (void)signal(SIGTERM, SIG_DFL);
-        (void)signal(SIGPIPE, SIG_DFL);
+        rmt_child_signals();
         (void)dup2(null, STDIN_FILENO);
         (void)dup2(null, STDOUT_FILENO);
         close(errp[0]);
@@ -4398,7 +4491,7 @@ static void rmt_prompt_start(rmt_state *st, rmt_dev *d, int jx, rmt_cmdjob *c) {
             if (imgfd >= 0) {
                 (void)dup2(imgfd, STDIN_FILENO);
             }
-            execv(st->o->self, (char *const *)(void *)sub);
+            execve(st->o->self, (char *const *)(void *)sub, environ);
             _exit(127);
         }
         while (g > 0 && waitpid(g, &status, 0) < 0 && errno == EINTR) {
@@ -4489,9 +4582,7 @@ static void rmt_compact_start(rmt_state *st, rmt_dev *d, int jx, rmt_cmdjob *c) 
             close(st->lockfd);
         }
         (void)setsid();
-        (void)signal(SIGINT, SIG_DFL);
-        (void)signal(SIGTERM, SIG_DFL);
-        (void)signal(SIGPIPE, SIG_DFL);
+        rmt_child_signals();
         (void)dup2(null, STDIN_FILENO);
         (void)dup2(null, STDOUT_FILENO);
         (void)dup2(errp[1], STDERR_FILENO);
@@ -4560,6 +4651,35 @@ static void rmt_cmd_done(rmt_state *st, rmt_job *jb) {
     rmt_job_reply(st, jb);
 }
 
+/* A question about a conversation (get_state, get_messages, get_session_stats) asked again by the same
+ * device: the same question still queued is dropped, its keys answered by JB, so a burst costs one
+ * answer per conversation rather than one per message. */
+static void rmt_coalesce(rmt_state *st, rmt_job *jb) {
+    rmt_cmdjob *c = jb->ctx;
+    rmt_job *o = st->held;
+    while (o) {
+        rmt_job *next = o->held;
+        rmt_cmdjob *oc = o->run == rmt_cmd_run ? o->ctx : NULL;
+        char (*g)[48];
+        if (oc && o != jb && memcmp(o->dev, jb->dev, 16) == 0 && o->j == jb->j && !oc->fresh &&
+            strcmp(oc->e.ptype, c->e.ptype) == 0 && strcmp(oc->conv, c->conv) == 0 &&
+            (g = realloc(jb->alias, (size_t)(jb->nalias + o->nalias + 1) * sizeof *g))) {
+            jb->alias = g;
+            if (!rmt_job_unqueue(st, o)) { /* running already: it answers for itself */
+                o = next;
+                continue;
+            }
+            for (int k = 0; k < o->nalias; k++) { /* oldest first, as they were asked */
+                (void)snprintf(jb->alias[jb->nalias++], sizeof jb->alias[0], "%s", o->alias[k]);
+            }
+            (void)snprintf(jb->alias[jb->nalias++], sizeof jb->alias[0], "%s", o->key);
+            rmt_job_unhold(st, o);
+            rmt_job_free(o);
+        }
+        o = next;
+    }
+}
+
 /* A command from D, on the loop: what needs no journal is answered here; the rest is a job on its
  * journal's lane, one per key at a time (a repeat while it is in hand joins it). */
 static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
@@ -4604,7 +4724,7 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
         }
     }
     if ((jb = rmt_job_keyed(st, d, e->key))) { /* in hand: this repeat gets its answer */
-        if (jb->line && strcmp(jb->line, e->payload) != 0) {
+        if (jb->line && strcmp(jb->key, e->key) == 0 && strcmp(jb->line, e->payload) != 0) {
             rmt_error(st, d, e->key, "refused", "that key was used for another command");
         } else {
             jb->answered = 0;
@@ -4659,6 +4779,9 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
     (void)snprintf(jb->key, sizeof jb->key, "%s", c->e.key);
     jb->line = strdup(c->e.payload);
     (void)snprintf(jb->answering, sizeof jb->answering, "command %s", t);
+    if (strcmp(t, "get_state") == 0 || strcmp(t, "get_messages") == 0 || strcmp(t, "get_session_stats") == 0) {
+        rmt_coalesce(st, jb);
+    }
     rmt_job_add(st, jb);
 }
 
@@ -4813,6 +4936,9 @@ static void rmt_seen(rmt_state *st, rmt_dev *d) {
     if (!d->seen_job) {
         rmt_job *jb = rmt_row_job(st, d, RMT_ROW_SEEN, &d->d, rmt_seen_done, "writing when a phone was last seen");
         d->seen_job = jb != NULL;
+        if (jb) {
+            jb->background = 1;
+        }
         rmt_job_add(st, jb);
     }
 }
@@ -5592,6 +5718,13 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
         } else {
             rmt_syncjob *y = calloc(1, sizeof *y);
             rmt_job *jb;
+            for (rmt_job *o = st->held, *next; o; o = next) { /* a sync still queued is replaced too, unread */
+                next = o->held;
+                if (o->run == rmt_syncjob_run && memcmp(o->dev, d->d.id, 16) == 0 && rmt_job_unqueue(st, o)) {
+                    rmt_job_unhold(st, o);
+                    rmt_job_free(o);
+                }
+            }
             rmt_unfollow(st, d); /* a new sync replaces the one before */
             (void)snprintf(d->skey, sizeof d->skey, "%s", e.key);
             d->jx = jx;
@@ -5807,6 +5940,12 @@ static void rmt_stash(rmt_state *st, const unsigned char ch[16], const unsigned 
     st->stash[st->nstash].rec = copy;
     st->stash[st->nstash++].n = n;
     st->user_force = 1;
+    if (rmt_tally_due(&st->kept_unknown)) {
+        char id[24];
+        pic_b64u_enc(ch, 16, id);
+        rmt_log(stdout, "pic remote: kept a record on channel %s, which no paired device has, until the devices are read again"
+                        " (%lld so far)\n", id, st->kept_unknown.n);
+    }
 }
 
 static void rmt_record_on(rmt_state *st, const unsigned char ch[16], const unsigned char *rec, size_t n, int kept);
@@ -5938,6 +6077,10 @@ static void rmt_record_on(rmt_state *st, const unsigned char ch[16], const unsig
 static void rmt_offer_closing(rmt_state *st);
 static int rmt_devices_sync(rmt_state *st, int quiet);
 
+static void rmt_unpaired_done(rmt_state *st, rmt_job *jb) {
+    rmt_delete_channel(&st->r, ((rmt_rowjob *)jb->ctx)->d.channel);
+}
+
 static void rmt_unpair_device(rmt_state *st, int di, int tell) {
     rmt_dev *d = &st->devs[di];
     if (tell && d->sess >= 0) {
@@ -5955,13 +6098,19 @@ static void rmt_unpair_device(rmt_state *st, int di, int tell) {
         rmt_offer_refuse(st->offer, &st->r);
         rmt_offer_closing(st);
     }
-    if (d->alive) {
-        rmt_job_add(st, rmt_row_job(st, NULL, RMT_ROW_DELETE, &d->d, NULL, "deleting an unpaired phone's row"));
+    if (d->alive) { /* the row first, the revocation; its channel at the relay once it is gone */
+        rmt_job *jb = rmt_row_job(st, NULL, RMT_ROW_DELETE, &d->d, rmt_unpaired_done, "deleting an unpaired phone's row");
+        if (jb) {
+            rmt_job_add(st, jb);
+        } else {
+            rmt_delete_channel(&st->r, d->d.channel);
+        }
+    } else { /* deleted at the terminal already */
+        rmt_delete_channel(&st->r, d->d.channel);
     }
     d->alive = 0;
     rmt_names_changed(st);
     rmt_unfollow(st, d);
-    rmt_delete_channel(&st->r, d->d.channel);
     d->lane.qlen = 0;
 }
 
@@ -6413,6 +6562,7 @@ static void rmt_user_look(rmt_state *st, int force) {
     jb = rmt_job_new(st, NULL, NULL, rmt_userjob_run, rmt_userjob_done, rmt_userjob_drop, u, "reading the paired devices and workspaces");
     if (jb) {
         jb->user = 1; /* opens sealed rows with the store's key, writes the registry */
+        jb->background = 1;
     }
     st->user_job = jb != NULL;
     st->user_force = 0;
@@ -7173,6 +7323,7 @@ static void rmt_tick_queue(rmt_state *st, int jx) {
     t->names = strdup(rmt_names(st));
     if ((jb = rmt_job_new(st, j, NULL, rmt_tick_run, rmt_tick_done, rmt_tick_drop, t, "following and watching a journal"))) {
         jb->budget_ms = RMT_TICK_MS;
+        jb->background = 1;
         (void)snprintf(jb->what, sizeof jb->what, "following and watching %s", j->path);
         j->ticking = 1;
         j->tick_ms = now;
@@ -7354,6 +7505,7 @@ static void rmt_yield_tick(rmt_state *st) {
         *q = quiet;
         if ((jb = rmt_job_new(st, j, NULL, rmt_keep_run, rmt_keep_done, free, q, "keeping a journal"))) {
             j->keeping = 1;
+            jb->background = 1;
         }
         rmt_job_add(st, jb);
     }

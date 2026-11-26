@@ -47,7 +47,7 @@
 #define MAX_CONN 64
 #define MAX_MB 8
 #define MAX_CH 16
-#define MAX_HELD 1024
+#define MAX_HELD 4096 /* every lane's records together; a full relay drops new ones (a gap) */
 #define RETAIN_MS 60000LL
 
 enum { K_DEVICE = 1, K_PAIR = 2 };
@@ -219,13 +219,20 @@ static int belongs(const conn *c, const held *h) {
     }
 }
 
+/* The records C has not been sent yet, in the order of their ids (a freed slot is used again, so
+ * the slots' order is not the records'). */
 static void send_held(conn *c) {
-    for (int i = 0; i < MAX_HELD; i++) {
-        held *h = &hold[i];
+    for (;;) {
+        held *h = NULL;
         char *data;
         size_t at = 0;
-        if (!belongs(c, h) || h->id <= c->sent) {
-            continue;
+        for (int i = 0; i < MAX_HELD; i++) {
+            if (belongs(c, &hold[i]) && hold[i].id > c->sent && (!h || hold[i].id < h->id)) {
+                h = &hold[i];
+            }
+        }
+        if (!h) {
+            break;
         }
         if (!(data = malloc(24 + 4 * (h->len / 3 + 2) + 1))) {
             die("malloc");

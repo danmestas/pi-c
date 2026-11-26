@@ -55,6 +55,7 @@ PIC_TEST_RC_SEEN_MS test seam: how often pic remote writes a connected phone's l
 PIC_TEST_RC_QUIET_MS test seam: how long pic remote waits for a record while a phone is on screen before reconnecting its stream (dev builds only)
 PIC_TEST_RC_STALL_MS test seam: how long a pic remote loop tick runs before the watchdog logs a stall and status says stalled (dev builds only)
 PIC_TEST_RC_SLOW_PHASE test seam: TEXT:MS, pic remote sleeps MS once in the first loop phase, and once in the first job, whose name has TEXT, to test the stall and slow-job logs (dev builds only)
+PIC_TEST_RC_JOBS_LOG test seam: pic remote logs each job's queueing, start and end, to see where work waits (dev builds only)
 PIC_TEST_RC_JOB_MS test seam: TEXT:MS, pic remote sleeps MS in every job whose name has TEXT, a slow disk for the tests (dev builds only)
 PIC_TEST_RC_STALL_FILE test seam: pic remote's loop is held while this file exists, so a test can make it stall (dev builds only)
 PIC_TEST_RC_PAGE test seam: the most journal entries one pic remote follow pass sends (dev builds only)
