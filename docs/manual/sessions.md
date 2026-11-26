@@ -55,6 +55,17 @@ what an edit or write that meets the other's change is told. Upgrading pic to a 
 journal format needs the other pics in that project closed first; pic says so and changes nothing
 until they are.
 
+## Archiving
+
+Archiving a conversation puts it away without deleting it: it leaves `pic sessions`, `/resume` and
+a paired phone's list, and comes back when it gets a new message or is unarchived.
+
+- In `/resume`, `a` archives the selected conversation. `/archived` lists the archived ones:
+  Enter resumes one, and `a` unarchives it.
+- `pic archive ID|NAME...` and `pic unarchive ID|NAME...` do the same in a shell, and `pic
+  sessions archived` lists them.
+- On a paired phone, swipe a conversation left and choose Archive; the Archived view lists them.
+
 ## Deleting
 
 Deleting a conversation hides it from every list (`pic sessions`, `/resume`, `-c`, a paired

@@ -216,10 +216,11 @@ typedef struct {
         char q[256];
         long at;      /* the history entry shown, -1: none */
     } hs;
-    /* /resume picker, and /trash's of deleted conversations (pick_trash: enter restores) */
+    /* /resume picker, /trash's of deleted conversations (pick_trash: enter restores), and /archived's
+     * of archived ones (pick_archived: a unarchives) */
     char **pick_ids, **pick_rows;
     char *pick_mark; /* rows marked with space, deleted together by d */
-    int npick, pick_at, picking, pick_trash;
+    int npick, pick_at, picking, pick_trash, pick_archived;
     char pick_msg[320];     /* what the last d or u did, under the picker's title */
     char **pick_undo;       /* what the last d deleted, for u */
     int npick_undo;
@@ -1261,8 +1262,9 @@ static void draw(app *a) {
         overlay_lines(a, &tail);
     } else if (a->picking) {
         add_fit(&tail, BOLD,
-                a->pick_trash ? "Deleted conversations (up/down, enter: restore, esc):"
-                              : "Resume a conversation (up/down, enter, d: delete, space: mark, esc):",
+                a->pick_trash      ? "Deleted conversations (up/down, enter: restore, esc):"
+                : a->pick_archived ? "Archived conversations (up/down, enter: resume, a: unarchive, esc):"
+                                   : "Resume a conversation (up/down, enter, d: delete, a: archive, space: mark, esc):",
                 a->cols);
         if (a->pick_msg[0]) {
             add_fit(&tail, YELLOW, a->pick_msg, a->cols);
@@ -3246,7 +3248,7 @@ static void pick_free(app *a) {
     free(a->pick_mark);
     a->pick_ids = a->pick_rows = NULL;
     a->pick_mark = NULL;
-    a->npick = a->pick_at = a->picking = a->pick_trash = 0;
+    a->npick = a->pick_at = a->picking = a->pick_trash = a->pick_archived = 0;
 }
 
 static void pick_undo_free(app *a) {
@@ -3376,10 +3378,13 @@ static void pick_tree(app *a, char **parents) {
     free(c.nrows);
 }
 
-/* The picker over the conversations (/resume), or over the deleted ones (TRASH, /trash); closed
- * with a notice when there are none. */
-static void open_list(app *a, int trash) {
-    const char *args[] = {"sessions", trash ? "trash" : "--json", trash ? "--json" : NULL, NULL};
+enum { LIST_RESUME, LIST_TRASH, LIST_ARCHIVED };
+
+/* The picker over the conversations (/resume), the deleted ones (/trash) or the archived ones
+ * (/archived), by MODE; closed with a notice when there are none. */
+static void open_list(app *a, int mode) {
+    int trash = mode == LIST_TRASH;
+    const char *args[] = {"sessions", trash ? "trash" : mode == LIST_ARCHIVED ? "archived" : "--json", mode ? "--json" : NULL, NULL};
     char *out = NULL, **parents = NULL;
     pick_free(a);
     if (run_sync(a, args, &out) == 0) {
@@ -3448,17 +3453,18 @@ static void open_list(app *a, int trash) {
         if (a->pick_msg[0]) {
             notice(a, DIM, "%s", a->pick_msg);
         }
-        notice(a, DIM, trash ? "no deleted conversations" : "no conversations yet");
+        notice(a, DIM, trash ? "no deleted conversations" : mode == LIST_ARCHIVED ? "no archived conversations" : "no conversations yet");
         pick_undo_free(a);
         a->pick_msg[0] = '\0';
         return;
     }
     a->pick_mark = calloc((size_t)a->npick, 1);
     a->pick_trash = trash;
+    a->pick_archived = mode == LIST_ARCHIVED;
     a->picking = 1;
 }
 
-static void open_picker(app *a) { open_list(a, 0); }
+static void open_picker(app *a) { open_list(a, LIST_RESUME); }
 
 /* The conversation pic deleted or restored, from its line "VERB ID  TITLE  ...": 0, or -1. */
 static int done_line(const char *line, const char *verb, char *id, size_t idcap, char *title, size_t tcap) {
@@ -3497,7 +3503,7 @@ static void deleted_current(app *a) {
 /* The picker again after a change, the cursor near where it was (on ID when it is listed). */
 static void pick_reload(app *a, const char *id) {
     int at = a->pick_at;
-    open_list(a, 0);
+    open_list(a, a->pick_archived ? LIST_ARCHIVED : LIST_RESUME);
     if (!a->picking) {
         return;
     }
@@ -3508,6 +3514,27 @@ static void pick_reload(app *a, const char *id) {
 }
 
 /* d in the picker: the marked conversations, or the selected one, deleted; u undoes it. */
+/* a in the picker: the selected conversation archived (in /resume) or unarchived (in /archived). */
+static void pick_archive(app *a) {
+    const char *args[] = {a->pick_archived ? "unarchive" : "archive", a->pick_ids[a->pick_at], NULL};
+    char *out = NULL, *err = NULL, id[64], title[200], why[256] = "";
+    char *at = a->npick > a->pick_at + 1 ? strdup(a->pick_ids[a->pick_at + 1]) : NULL;
+    (void)run_capture(a, args, &out, &err);
+    if (out && done_line(out, a->pick_archived ? "unarchived" : "archived", id, sizeof id, title, sizeof title) == 0) {
+        (void)snprintf(a->pick_msg, sizeof a->pick_msg, a->pick_archived ? "Unarchived \"%s\"." : "Archived \"%s\". /archived lists it.",
+                       *title && strcmp(title, "-") != 0 ? title : id);
+    } else {
+        if (err && *err) {
+            err_line(err, why, sizeof why);
+        }
+        (void)snprintf(a->pick_msg, sizeof a->pick_msg, "%s", why[0] ? why : "nothing changed");
+    }
+    free(out);
+    free(err);
+    pick_reload(a, at);
+    free(at);
+}
+
 static void pick_delete(app *a) {
     const char **args = calloc((size_t)a->npick + 3, sizeof *args);
     char *out = NULL, *err = NULL, id[64], title[200], why[256] = "";
@@ -7763,6 +7790,7 @@ static const struct {
     {"delete", "[ID|NAME]", "delete this conversation, or another (/restore brings it back)"},
     {"restore", "[ID|NAME]", "bring back the conversation deleted last, or that one"},
     {"trash", "", "list deleted conversations; enter restores one"},
+    {"archived", "", "list archived conversations; enter resumes one, a unarchives it"},
     {"name", "NAME", "name this conversation"},
     {"session", "", "show this conversation's info and stats"},
     {"fork", "[ENTRY]", "pick an earlier message to branch from (or give an ENTRY, see /log)"},
@@ -10329,7 +10357,9 @@ static void app_command(app *a, char *line) {
     } else if (strcmp(line, "/restore") == 0) {
         trash_restore(a, arg);
     } else if (strcmp(line, "/trash") == 0) {
-        open_list(a, 1);
+        open_list(a, LIST_TRASH);
+    } else if (strcmp(line, "/archived") == 0) {
+        open_list(a, LIST_ARCHIVED);
     } else if (strcmp(line, "/model") == 0) {
         model_command(a, arg);
     } else if (strcmp(line, "/copy") == 0) {
@@ -11424,15 +11454,18 @@ static void on_key(app *a, tui_key *k) {
             free(id);
         } else if (k->kind == TUI_KEY_ESC || k->kind == TUI_KEY_CTRL_C) {
             pick_close(a);
-        } else if (!a->pick_trash && k->kind == TUI_KEY_CHAR && strcmp(k->text, " ") == 0 && a->pick_mark) {
+        } else if (!a->pick_trash && k->kind == TUI_KEY_CHAR && strcmp(k->text, "a") == 0) {
+            pick_archive(a);
+        } else if (!a->pick_trash && !a->pick_archived && k->kind == TUI_KEY_CHAR && strcmp(k->text, " ") == 0 && a->pick_mark) {
             a->pick_mark[a->pick_at] = !a->pick_mark[a->pick_at];
             if (a->pick_at + 1 < a->npick) {
                 a->pick_at++;
             }
-        } else if (!a->pick_trash && ((k->kind == TUI_KEY_CHAR && strcmp(k->text, "d") == 0) || k->kind == TUI_KEY_DELETE ||
-                                      k->kind == TUI_KEY_BACKSPACE)) {
+        } else if (!a->pick_trash && !a->pick_archived &&
+                   ((k->kind == TUI_KEY_CHAR && strcmp(k->text, "d") == 0) || k->kind == TUI_KEY_DELETE ||
+                    k->kind == TUI_KEY_BACKSPACE)) {
             pick_delete(a);
-        } else if (!a->pick_trash && k->kind == TUI_KEY_CHAR && strcmp(k->text, "u") == 0) {
+        } else if (!a->pick_trash && !a->pick_archived && k->kind == TUI_KEY_CHAR && strcmp(k->text, "u") == 0) {
             pick_restore(a);
         }
         return;

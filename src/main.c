@@ -3576,7 +3576,7 @@ static int repl(const char *db, const char *workspace, const char *model, int ex
                 (void)snprintf(current, sizeof current, "%s", last_session);
             }
         } else if (strcmp(cmd, "/sessions") == 0) {
-            rc = pic_sessions(&s, stdout);
+            rc = pic_sessions(&s, 0, stdout);
         } else if (strcmp(cmd, "/log") == 0) {
             rc = pic_session_log(&s, *arg ? arg : current[0] ? current : "latest", stdout);
         } else if (strcmp(cmd, "/resume") == 0 && *arg) {
@@ -5580,11 +5580,35 @@ int main(int argc, char **argv) {
             printf("purged %lld conversation%s for good\n", count, count == 1 ? "" : "s");
         }
     } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 2 && strcmp(argv[i + 1], "--json") == 0) {
-        rc = pic_sessions_json(&s, stdout);
+        rc = pic_sessions_json(&s, 0, stdout);
+    } else if (strcmp(argv[i], "sessions") == 0 && argc - i >= 2 && argc - i <= 3 && strcmp(argv[i + 1], "archived") == 0 &&
+               (argc - i == 2 || strcmp(argv[i + 2], "--json") == 0)) {
+        rc = argc - i == 3 ? pic_sessions_json(&s, 1, stdout) : pic_sessions(&s, 1, stdout);
+    } else if ((strcmp(argv[i], "archive") == 0 || strcmp(argv[i], "unarchive") == 0) && argc - i >= 2) {
+        int on = strcmp(argv[i], "archive") == 0;
+        for (int j = i + 1; j < argc; j++) { /* each on its own: one not found leaves the rest */
+            char id[64], title[160];
+            long long ms;
+            if (pic_archive_set(&s, argv[j], on, id, sizeof id, title, sizeof title, &ms) == 0) {
+                if (on) {
+                    printf("archived %s  %s  (pic unarchive %s brings it back)\n", id, *title ? title : "-", id);
+                } else {
+                    printf("unarchived %s  %s\n", id, *title ? title : "-");
+                }
+            } else {
+                fprintf(stderr, "pic: %s\n", s.err);
+                rc = 1;
+            }
+        }
+        s.err[0] = '\0';
+        if (rc != 0) {
+            pic_close(&s);
+            return 1;
+        }
     } else if (strcmp(argv[i], "log") == 0 && argc - i >= 2 && argc - i <= 3 && strcmp(argv[i + 1], "--json") == 0) {
         rc = pic_session_log_json(&s, argc - i == 3 ? argv[i + 2] : "latest", stdout);
     } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 1) {
-        rc = pic_sessions(&s, stdout);
+        rc = pic_sessions(&s, 0, stdout);
     } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 2 && strcmp(argv[i + 1], "--all") == 0) {
         rc = pic_peer_sessions_all(stdout, s.err, sizeof s.err); /* every workspace's: what send_message can reach */
     } else if (strcmp(argv[i], "log") == 0 && argc - i <= 2) {

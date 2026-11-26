@@ -6,6 +6,10 @@ here with each landing; `/changelog` shows this file.
 ## 2026-11-26
 
 - `pic endpoints add NAME URL --basic` (and Tab at the key line in the picker's "Add an endpoint") saves a server that takes only HTTP Basic: the user and password are typed with echo off or read as two lines of stdin, sealed under the endpoint's name, sent as `Authorization: Basic` with the model fetch and every request, and shown as "user NAME, password set", never the secret.
+- Archive a conversation to put it away without deleting it: `a` in `/resume`, `/archived` to see them, `pic archive` and `pic unarchive` in a shell, or Archive on a paired phone. A new message brings it back.
+- A paired phone can rename any paired device, and every phone and the terminal see the new name.
+- A phone's conversation list says when each conversation began, so two with the same title can be told apart.
+- Turning phone notifications off, or to your phone's own requests only, applies to the next request that ends; `pic remote status` no longer briefly shows a connected stream with no start time.
 - A slow or busy workspace no longer holds up every phone: `pic remote` reads and writes the journals and its own database on worker threads, so it keeps answering pings and other conversations, and a command that cannot finish in a few seconds is answered "busy" instead of waiting.
 - `pic remote restart`, and the restart after you install a newer pic, no longer sometimes leave `pic remote` stopped with "one is already running for this user".
 - For programs that vendor pic's `noise.c`, such as flak: a Noise handshake of its own, `Noise_IKprekey_P256_AESGCM_SHA256` (started with `pic_noise_hs_init_prekey`), whose first message has an early tag and an optional rotating prekey, written with `pic_noise_write1_prekey` and read in two halves with `pic_noise_read1_begin` and `pic_noise_read1_finish`, so a server can check who is calling before it unseals the prekey. The existing handshake calls are unchanged.

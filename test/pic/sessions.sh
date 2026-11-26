@@ -179,6 +179,29 @@ grep -q 'no deleted conversation to restore' "$T/res.err" || fail "restore: $(ca
 pic check > /dev/null || fail "delete and restore: integrity"
 printf 'PASS: a deleted conversation is hidden everywhere and restored by undo\n'
 
+# Archived: out of pic sessions and its JSON, listed by pic sessions archived (with "archived":true),
+# a repeat a no-op; a new message brings it back; pic unarchive too.
+pic archive alpha > "$T/arc.out" || fail "archive by name"
+grep -q "^archived $alpha  alpha  (pic unarchive $alpha brings it back)\$" "$T/arc.out" || fail "archive: $(cat "$T/arc.out")"
+if pic sessions | grep -q "$alpha"; then fail "archive: still listed: $(pic sessions)"; fi
+if pic sessions --json | grep -q "$alpha"; then fail "archive: still in json"; fi
+pic sessions archived | grep -q "^$alpha " || fail "archived: $(pic sessions archived)"
+pic sessions archived --json | grep -q "\"id\":\"$alpha\",.*\"archived\":true" || fail "archived json: $(pic sessions archived --json)"
+pic archive "$alpha" > /dev/null || fail "archive: a repeat is not a no-op"
+[ "$("$SQL" "$DB" "SELECT count(*) FROM pic_archive")" = 1 ] || fail "archive: rows $("$SQL" "$DB" "SELECT * FROM pic_archive")"
+pic submit t3a 'back again' --session "$alpha" > /dev/null || fail "archive: a request into an archived conversation"
+pic cancel t3a > /dev/null
+pic sessions | grep -q "^$alpha " || fail "archive: a new message did not bring it back: $(pic sessions)"
+[ -z "$(pic sessions archived)" ] || fail "archive: still archived after a message"
+pic archive "$alpha" > /dev/null
+pic unarchive "$alpha" > "$T/unarc.out" || fail "unarchive"
+grep -q "^unarchived $alpha  alpha\$" "$T/unarc.out" || fail "unarchive: $(cat "$T/unarc.out")"
+pic sessions | grep -q "^$alpha " || fail "unarchive: not listed"
+if pic archive nosuchthing 2> "$T/arc.err"; then fail "archive: an unknown conversation"; fi
+grep -q 'no conversation nosuchthing' "$T/arc.err" || fail "archive: $(cat "$T/arc.err")"
+pic check > /dev/null || fail "archive: integrity"
+printf 'PASS: an archived conversation leaves the lists, is listed as archived, and comes back on a message or unarchive\n'
+
 # Running: an unfinished request, or another pic holding it, refuses; the request is untouched.
 pic submit t5 'pending' --session "$beta" > /dev/null
 if pic sessions delete "$beta" 2> "$T/run.err"; then fail "delete: an unfinished request was deleted"; fi
