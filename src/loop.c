@@ -366,6 +366,8 @@ int pic_submit_hooked(pic_store *s, const char *request_key, const char *content
     if (choose_session(s, session, new_id, chosen, sizeof chosen) != 0 ||
         /* a conversation made here is nobody else's yet; one named was leased above */
         pic_lease(s, chosen, 0) != 0 ||
+        /* a new message brings an archived conversation back to the lists */
+        pic_archive_wake(s, chosen) != 0 ||
         run_stmt(s,
                  "INSERT INTO pic_submission(request_key,content,status,session_id,trial,max_requests,model,thinking)"
                  " VALUES(?,?,'admitted',?,?,nullif(?,0),?,?)",
@@ -4636,7 +4638,7 @@ static int resolve_session(pic_store *s, const char *session, char *out, size_t 
     return 0;
 }
 
-int pic_sessions(pic_store *s, FILE *out) {
+int pic_sessions(pic_store *s, int archived, FILE *out) {
     sqlite3_stmt *q = NULL;
     if (sqlite3_prepare_v2(
             s->db,
@@ -4647,10 +4649,12 @@ int pic_sessions(pic_store *s, FILE *out) {
             "   ORDER BY u.id DESC LIMIT 1), '-'),"
             " coalesce((SELECT u.status = 'failed' AND coalesce(u.error, '') != 'cancelled' FROM pic_submission u"
             "   WHERE u.session_id = s.id ORDER BY u.id DESC LIMIT 1), 0)"
-            " FROM pic_session s WHERE " PIC_LISTED_SQL("s") " ORDER BY s.updated_ms DESC, s.rowid DESC",
+            " FROM pic_session s WHERE " PIC_LISTED_SQL("s") " AND (" PIC_ARCHIVED_SQL("s") ") = ?1"
+            " ORDER BY s.updated_ms DESC, s.rowid DESC",
             -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }
+    sqlite3_bind_int(q, 1, archived != 0);
     while (sqlite3_step(q) == SQLITE_ROW) {
         /* One another pic process is working says so, and which. */
         long pid = pic_lease_holder(s, (const char *)sqlite3_column_text(q, 0));
@@ -4935,12 +4939,12 @@ char *pic_session_last_line(pic_store *s, const char *session, size_t max) {
 }
 
 /* pic sessions --json: one object per conversation, most recent first. */
-int pic_sessions_json(pic_store *s, FILE *out) {
+int pic_sessions_json(pic_store *s, int archived, FILE *out) {
     sqlite3_stmt *q = NULL, *j = NULL;
     if (sqlite3_prepare_v2(
             s->db,
             "SELECT json_object('id', s.id, 'name', s.name, 'title', " PIC_TITLE_SQL("s") ", 'updatedMs', s.updated_ms,"
-            " 'createdMs', s.created_ms,"
+            " 'createdMs', s.created_ms, 'archived', json(iif(?1, 'true', 'false')),"
             " 'requests', (SELECT count(*) FROM pic_submission u WHERE u.session_id = s.id),"
             " 'running', json(iif(EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'),"
             "   'true', 'false')),"
@@ -4957,10 +4961,12 @@ int pic_sessions_json(pic_store *s, FILE *out) {
             "   'total', coalesce(sum(json_extract(g.usage,'$.pic_cost.total')), 0))"
             "   FROM pic_generation g JOIN pic_submission u ON u.id = g.submission_id"
             "   WHERE u.session_id = s.id AND g.state = 'done' AND json_valid(g.usage)))), s.id"
-            " FROM pic_session s WHERE " PIC_LISTED_SQL("s") " ORDER BY s.updated_ms DESC, s.rowid DESC",
+            " FROM pic_session s WHERE " PIC_LISTED_SQL("s") " AND (" PIC_ARCHIVED_SQL("s") ") = ?1"
+            " ORDER BY s.updated_ms DESC, s.rowid DESC",
             -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);
     }
+    sqlite3_bind_int(q, 1, archived != 0);
     if (sqlite3_prepare_v2(s->db, "SELECT json_object('model', ?1, 'credential', ?2, 'thinking', ?3)", -1, &j, NULL) !=
         SQLITE_OK) {
         j = NULL;

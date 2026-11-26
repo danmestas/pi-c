@@ -353,6 +353,20 @@ send '{"id":"sw2","type":"switch_session","sessionPath":"'"$sid"'"}'
 resp sw2 > /dev/null
 printf 'PASS: set_session_name, get_entries, get_tree, fork, switch_session, clone, new_session\n'
 
+# archive_session and unarchive_session (pic's): the current conversation, or session; the row's
+# archived and archivedMs; pic sessions leaves it out until it is unarchived.
+r=$(send '{"id":"arc1","type":"archive_session"}'; resp arc1)
+[ "$(get "$r" '$.data.session')" = "$sid" ] && [ "$(get "$r" '$.data.archived')" = 1 ] && [ -n "$(get "$r" '$.data.archivedMs')" ] ||
+    fail "archive_session: $r"
+if pic sessions | grep -q "^$sid "; then fail "archive_session: still listed"; fi
+pic sessions archived | grep -q "^$sid " || fail "archive_session: not archived: $(pic sessions archived)"
+r=$(send '{"id":"uarc1","type":"unarchive_session","session":"'"$sid"'"}'; resp uarc1)
+[ "$r" = '{"id":"uarc1","type":"response","command":"unarchive_session","success":true,"data":{"session":"'"$sid"'","archived":false,"archivedMs":null}}' ] ||
+    fail "unarchive_session: $r"
+r=$(send '{"id":"arcx","type":"archive_session","session":"nosuch"}'; resp arcx)
+[ "$(get "$r" '$.success')" = 0 ] || fail "archive_session unknown: $r"
+printf 'PASS: archive_session and unarchive_session\n'
+
 # export_html, get_commands, idle steering and clear_queue, the errors.
 r=$(send '{"id":"ex","type":"export_html","outputPath":"'"$T/out.html"'"}'; resp ex)
 [ "$r" = '{"id":"ex","type":"response","command":"export_html","success":true,"data":{"path":"'"$T/out.html"'"}}' ] || fail "export: $r"

@@ -258,7 +258,8 @@ static const char trash_sql[] =
     "CREATE TABLE IF NOT EXISTS pic_trash("
     "  session_id TEXT PRIMARY KEY,"
     "  deleted_ms INTEGER NOT NULL,"
-    "  purged_ms INTEGER);";
+    "  purged_ms INTEGER);"
+    PIC_ARCHIVE_TABLE_SQL;
 
 /* Loops, monitors and goals (wake.c, docs/design/wakes.md). */
 static const char wake_sql[] =

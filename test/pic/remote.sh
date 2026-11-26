@@ -1394,6 +1394,52 @@ done_ok $PR controls
 [ "$(q "SELECT model FROM pic_submission WHERE request_key NOT LIKE 'rc:%' ORDER BY id DESC LIMIT 1")" = fake/m ] || fail "controls: earlier requests"
 ! grep -aqF "$ANTHROPIC_API_KEY" "$T/ph1.run" || fail "controls: a key reached the phone"
 printf 'PASS: controls from the phone: models and levels, a choice the next request records, stats, the name, delete and undo, compaction once; the keys with their state and a key for the conversation, never a key itself; profiles; marks say where earlier requests start; the status names the phone and its conversation\n'
+
+# Lists carry each conversation's start (created_ms) as startedMs, unchanged by later messages
+# (#114). Archiving from the phone takes it out of the lists until it is unarchived; a list asked
+# with archived includes it, marked (#112).
+CREATED=$(q "SELECT created_ms FROM pic_session WHERE id = '$SIDC'")
+[ "$CREATED" != "$(q "SELECT updated_ms FROM pic_session WHERE id = '$SIDC'")" ] || fail "startedMs: no later message"
+script "$T/ph1" <<EOS
+send {"type":"sessions","payload":{"workspace":"$DB"}}
+expect "session":"$SESSC","name":"named from the phone","workspace":
+seen "startedMs":$CREATED
+cmd k-arc-000000000001 {"type":"command","session":"$SESSC","key":"k-arc-000000000001","payload":{"type":"archive_session"}}
+expect "command":"archive_session","success":true,"data":{"session":"$SESSC","archived":true,"archivedMs":
+send {"type":"sessions","payload":{"workspace":"$DB"}}
+expect {"type":"sessions","payload":{"workspace":"$DB","sessions":[]}}
+send {"type":"sessions","payload":{"workspace":"$DB","archived":true}}
+expect "archived":true
+cmd k-arc-000000000002 {"type":"command","session":"$SESSC","key":"k-arc-000000000002","payload":{"type":"unarchive_session"}}
+expect "command":"unarchive_session","success":true,"data":{"session":"$SESSC","archived":false,"archivedMs":null}
+send {"type":"sessions"}
+expect "type":"sessions","payload":{"sessions":[
+EOS
+done_ok $PR "archive from the phone"
+grep '"type":"sessions","payload":{"sessions":\[' "$T/ph1.run" | tail -1 | grep -qF "\"session\":\"$SESSC\"" || fail "unarchive: not in the list"
+grep '"type":"sessions","payload":{"sessions":\[' "$T/ph1.run" | tail -1 | grep -qF "\"startedMs\":$CREATED" || fail "startedMs: not in the global list"
+[ "$(q "SELECT count(*) FROM pic_archive")" = 0 ] || fail "unarchive: row left"
+printf 'PASS: lists carry startedMs; a phone archives a conversation out of its lists and back\n'
+
+# A phone renames a device (#111): the name as pairing cleans it (control characters out, trimmed),
+# the device list sent to every phone in a session, the terminal's list the same; an empty name or
+# an unknown device is refused.
+script "$T/ph1" <<EOS
+send {"type":"rename_device","payload":{"device":"remote:$DEV1B","name":"  Phone\u0007 Uno  "}}
+expect "name":"Phone Uno"
+send {"type":"rename_device","payload":{"device":"$DEV1B","name":"   "}}
+expect "code":"bad_message"
+send {"type":"rename_device","payload":{"device":"remote:AAAAAAAAAAAAAAAAAAAAAA","name":"x"}}
+expect "code":"no_device"
+EOS
+done_ok $PR "rename"
+"$PIC" remote devices | grep -q 'Phone Uno' || fail "rename: the terminal's list: $("$PIC" remote devices)"
+script "$T/ph1" <<EOS
+send {"type":"rename_device","payload":{"device":"$DEV1B","name":"Phone One"}}
+expect "name":"Phone One"
+EOS
+done_ok $PR "rename back"
+printf 'PASS: a phone renames a device; every phone and the terminal see the new name\n'
 kill "$spid" 2> /dev/null
 export PIC_MODELS_FILE="$T/models$n.json"
 

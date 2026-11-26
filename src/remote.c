@@ -1491,8 +1491,8 @@ typedef struct {
     int jx;
     char id[64];
     char *name, *title, *preview;
-    long long ms, seq;
-    int running, attention, loops, asks;
+    long long ms, seq, started; /* last activity, last entry, when it began (created_ms) */
+    int running, attention, loops, asks, archived;
 } rmt_item;
 
 typedef struct {
@@ -1595,6 +1595,7 @@ typedef struct {
     int follow_now;
     /* the conversation list it asked for */
     int want_list;
+    int list_archived; /* it asked for the archived conversations too */
     long long want_list_ms;
     char *list_sent;
     int seen_job;   /* its seen_ms is being written */
@@ -2836,9 +2837,10 @@ static int rmt_item_cmp(const void *a, const void *b) {
     return x->ms < y->ms ? 1 : x->ms > y->ms ? -1 : 0;
 }
 
-/* A journal's conversations for the list, newest first, with FILTER (SQL) on s: id, name, last
- * activity, running, last seq, title, attention, loops. */
-#define RMT_LIST_SQL(FILTER)                                                                                         \
+/* A journal's conversations for the list, newest first: id, name, last activity, running, last
+ * seq, title, attention, loops, start, archived, with ARCH (SQL) whether s is archived; then
+ * " FROM pic_session s WHERE " PIC_LISTED_SQL("s"), the filters, and RMT_LIST_TAIL. */
+#define RMT_LIST_HEAD(ARCH)                                                                                          \
     "SELECT s.id, coalesce(s.name, ''), s.updated_ms,"                                                               \
     " EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'),"                  \
     /* its newest entry: the head the store keeps, not a walk of pic_entry */                                     \
@@ -2849,8 +2851,10 @@ static int rmt_item_cmp(const void *a, const void *b) {
     "  ORDER BY u.id DESC LIMIT 1), 0)"                                                                              \
     /* or a loop of it needs a person; and how many loops it has */                                                  \
     " OR EXISTS (SELECT 1 FROM pic_wake w WHERE w.session_id = s.id AND w.state = 'needs'),"                         \
-    " (SELECT count(*) FROM pic_wake w WHERE w.session_id = s.id AND w.state != 'ended')"                            \
-    " FROM pic_session s WHERE " PIC_LISTED_SQL("s") FILTER " ORDER BY s.updated_ms DESC LIMIT ?"
+    " (SELECT count(*) FROM pic_wake w WHERE w.session_id = s.id AND w.state != 'ended'),"                           \
+    " s.created_ms, " ARCH                                                                                           \
+    " FROM pic_session s WHERE " PIC_LISTED_SQL("s")
+#define RMT_LIST_TAIL " ORDER BY s.updated_ms DESC LIMIT ?"
 
 static void rmt_items_free(rmt_item *items, size_t n) {
     for (size_t i = 0; i < n; i++) {
@@ -2898,37 +2902,57 @@ static int rmt_list_build(rmt_journal *j, int i, size_t most, long long budget_m
         rmt_budget_now->inner = deadline;
     }
     /* a person's alone: not an agent's, a loop's or a headless run's; a journal no pic of this
-     * build has opened says nothing of origins, and is a person's */
-    if (sqlite3_prepare_v2(j->s.db, RMT_LIST_SQL(" AND " PIC_STARTED_BY_SQL("s") " IN ('person', 'phone')"), -1, &q, NULL) !=
-            SQLITE_OK &&
-        (sqlite3_finalize(q), q = NULL, sqlite3_prepare_v2(j->s.db, RMT_LIST_SQL(""), -1, &q, NULL)) != SQLITE_OK) {
-        rc = -1;
-    }
-    if (rc == 0) {
-        sqlite3_bind_int64(q, 1, (sqlite3_int64)most);
-        while ((step = sqlite3_step(q)) == SQLITE_ROW) {
-            rmt_item *it;
-            if (*n == cap) {
-                rmt_item *grown = realloc(*items, (cap = cap ? cap * 2 : 64) * sizeof *grown);
-                if (!grown) {
+     * build has opened says nothing of origins, and is a person's. The unarchived and the archived
+     * MOST each, so the archived never crowd the rest out; a journal without pic_archive has none. */
+    {
+        int arch = pic_archive_known(&j->s);
+        for (int pass = 0; rc == 0 && pass < 1 + arch; pass++) {
+            const char *head = arch ? RMT_LIST_HEAD(PIC_ARCHIVED_SQL("s")) : RMT_LIST_HEAD("0");
+            const char *which = !arch ? "" : pass ? " AND " PIC_ARCHIVED_SQL("s") : " AND NOT " PIC_ARCHIVED_SQL("s");
+            char *sql = sqlite3_mprintf("%s AND %s IN ('person', 'phone')%s%s", head, PIC_STARTED_BY_SQL("s"), which, RMT_LIST_TAIL);
+            if (!sql || sqlite3_prepare_v2(j->s.db, sql, -1, &q, NULL) != SQLITE_OK) {
+                sqlite3_finalize(q);
+                q = NULL;
+                sqlite3_free(sql);
+                sql = sqlite3_mprintf("%s%s%s", head, which, RMT_LIST_TAIL);
+                if (!sql || sqlite3_prepare_v2(j->s.db, sql, -1, &q, NULL) != SQLITE_OK) {
                     rc = -1;
-                    break;
                 }
-                *items = grown;
             }
-            it = &(*items)[(*n)++];
-            memset(it, 0, sizeof *it);
-            it->jx = i;
-            (void)snprintf(it->id, sizeof it->id, "%s", (const char *)sqlite3_column_text(q, 0));
-            it->name = strdup((const char *)sqlite3_column_text(q, 1));
-            it->ms = sqlite3_column_int64(q, 2);
-            it->running = sqlite3_column_int(q, 3);
-            it->seq = sqlite3_column_int64(q, 4);
-            it->title = sqlite3_column_type(q, 5) == SQLITE_NULL ? NULL : strdup((const char *)sqlite3_column_text(q, 5));
-            it->attention = sqlite3_column_int(q, 6);
-            it->loops = sqlite3_column_int(q, 7);
+            sqlite3_free(sql);
+            if (rc != 0) {
+                break;
+            }
+            sqlite3_bind_int64(q, 1, (sqlite3_int64)most);
+            while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+                rmt_item *it;
+                if (*n == cap) {
+                    rmt_item *grown = realloc(*items, (cap = cap ? cap * 2 : 64) * sizeof *grown);
+                    if (!grown) {
+                        rc = -1;
+                        break;
+                    }
+                    *items = grown;
+                }
+                it = &(*items)[(*n)++];
+                memset(it, 0, sizeof *it);
+                it->jx = i;
+                (void)snprintf(it->id, sizeof it->id, "%s", (const char *)sqlite3_column_text(q, 0));
+                it->name = strdup((const char *)sqlite3_column_text(q, 1));
+                it->ms = sqlite3_column_int64(q, 2);
+                it->running = sqlite3_column_int(q, 3);
+                it->seq = sqlite3_column_int64(q, 4);
+                it->title = sqlite3_column_type(q, 5) == SQLITE_NULL ? NULL : strdup((const char *)sqlite3_column_text(q, 5));
+                it->attention = sqlite3_column_int(q, 6);
+                it->loops = sqlite3_column_int(q, 7);
+                it->started = sqlite3_column_int64(q, 8);
+                it->archived = sqlite3_column_int(q, 9);
+            }
+            rc = rc == 0 && step == SQLITE_DONE ? 0 : -1;
+            rmt_list_steps += sqlite3_stmt_status(q, SQLITE_STMTSTATUS_VM_STEP, 0);
+            sqlite3_finalize(q);
+            q = NULL;
         }
-        rc = rc == 0 && step == SQLITE_DONE ? 0 : -1;
     }
     rmt_list_steps += q ? sqlite3_stmt_status(q, SQLITE_STMTSTATUS_VM_STEP, 0) : 0;
     sqlite3_finalize(q);
@@ -2996,8 +3020,9 @@ static int rmt_list_build(rmt_journal *j, int i, size_t most, long long budget_m
 /* The sessions message: the 50 most recently active conversations across the journals, every
  * workspace and those that cannot be read, from each journal's part (built by its tick jobs). With
  * ONLY (a journal's index), every conversation of that workspace alone, as
- * {"workspace":W,"sessions":[...]}, from OWN and OWNH, which it takes. On the loop. */
-static char *rmt_list(rmt_state *st, int only, rmt_item *own, size_t nown, rmt_helpers *ownh, size_t nownh) {
+ * {"workspace":W,"sessions":[...]}, from OWN and OWNH, which it takes. ARCHIVED: archived
+ * conversations too, each marked "archived":true; without it they are left out. On the loop. */
+static char *rmt_list(rmt_state *st, int only, rmt_item *own, size_t nown, rmt_helpers *ownh, size_t nownh, int archived) {
     rmt_item *items = NULL;
     size_t n = 0, cap = 0, most = only >= 0 ? 2000 : RMT_LIST;
     rmt_buf b = {NULL, 0, 0};
@@ -3020,16 +3045,30 @@ static char *rmt_list(rmt_state *st, int only, rmt_item *own, size_t nown, rmt_h
                 items = grown;
             }
             for (size_t k = 0; k < j->nli; k++) { /* the journal's own, borrowed: freed with its part */
+                if (j->li[k].archived && !archived) {
+                    continue;
+                }
                 items[n] = j->li[k];
                 items[n++].jx = i;
             }
         }
     }
+    if (only >= 0 && !archived) { /* one workspace's, built with its archived ones */
+        size_t k = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (!items[i].archived) {
+                rmt_item t = items[k];
+                items[k++] = items[i];
+                items[i] = t;
+            }
+        }
+        n = k; /* the rest are still freed with OWN */
+    }
     if (n) {
         qsort(items, n, sizeof *items, rmt_item_cmp);
     }
     for (size_t i = 0; i < n && i < most; i++) {
-        char *sess = NULL, ms[32], seq[32], *one, wname[256], loops[16], nhelp[16] = "0", nasks[16];
+        char *sess = NULL, ms[32], seq[32], *one, wname[256], loops[16], nhelp[16] = "0", nasks[16], started[32];
         rmt_journal *j = st->js[items[i].jx];
         size_t rn = strlen(j->real);
         for (int h = 0; h < st->njs; h++) { /* a helper may run in any journal */
@@ -3053,15 +3092,17 @@ static char *rmt_list(rmt_state *st, int only, rmt_item *own, size_t nown, rmt_h
         (void)snprintf(seq, sizeof seq, "%lld", items[i].seq);
         (void)snprintf(loops, sizeof loops, "%d", items[i].loops);
         (void)snprintf(nasks, sizeof nasks, "%d", items[i].asks);
+        (void)snprintf(started, sizeof started, "%lld", items[i].started);
         /* a question waiting on the person is attention, running or not: "Needs you" */
         one = rmt_q("SELECT json_patch(json_object('session', ?1, 'name', ?2, 'workspace', ?3, 'lastMs', CAST(?4 AS INTEGER),"
-                    " 'running', json(?5), 'seq', CAST(?6 AS INTEGER)), json_object('title', ?7, 'preview', ?8, 'state', ?9,"
-                    " 'workspaceName', ?10, 'loops', nullif(CAST(?11 AS INTEGER), 0), 'helpers', nullif(CAST(?12 AS INTEGER), 0),"
-                    " 'asks', nullif(CAST(?13 AS INTEGER), 0)))",
-                    13, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq,
+                    " 'startedMs', CAST(?14 AS INTEGER), 'running', json(?5), 'seq', CAST(?6 AS INTEGER)), json_object('title', ?7,"
+                    " 'preview', ?8, 'state', ?9, 'workspaceName', ?10, 'loops', nullif(CAST(?11 AS INTEGER), 0), 'helpers',"
+                    " nullif(CAST(?12 AS INTEGER), 0), 'asks', nullif(CAST(?13 AS INTEGER), 0), 'archived', CASE WHEN ?15 = '1'"
+                    " THEN json('true') END))",
+                    15, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq,
                     items[i].title, items[i].preview,
                     items[i].asks ? "attention" : items[i].running ? "running" : items[i].attention ? "attention" : "idle", wname,
-                    loops, nhelp, nasks);
+                    loops, nhelp, nasks, started, items[i].archived ? "1" : "0");
         if (one) {
             if (b.len > 1) {
                 (void)rmt_buf_add(&b, ",", 1);
@@ -4257,6 +4298,28 @@ static void rmt_trash(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     free(line);
 }
 
+/* archive_session and unarchive_session (pic's own): the conversation out of the lists until it is
+ * unarchived, or by its next request; data {session, archived, archivedMs}. A repeat answers the
+ * same. */
+static void rmt_archive(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
+    rmt_env *e = &c->e;
+    char id[64], title[160], *line, *data = NULL, ms[32];
+    long long when = 0;
+    int on = strcmp(e->ptype, "archive_session") == 0;
+    if (pic_archive_set(&j->s, c->conv, on, id, sizeof id, title, sizeof title, &when) != 0) {
+        rmt_out_error(jb, e->key, rmt_busy(&j->s) ? "busy" : "failed", rmt_busy(&j->s) ? RMT_BUSY_TEXT : j->s.err);
+        return;
+    }
+    (void)snprintf(ms, sizeof ms, "%lld", when);
+    data = rmt_q("SELECT json_object('session', ?1 || '/' || ?2, 'archived', json(iif(?3 != '0', 'true', 'false')), 'archivedMs',"
+                 " CASE WHEN ?3 != '0' THEN CAST(?3 AS INTEGER) END)",
+                 3, j->path, id, ms);
+    line = data ? rmt_pi_response_keep(e->payload, e->ptype, data) : rmt_pi_response(e->payload, e->ptype, 0, NULL, "out of memory");
+    rmt_out_response(jb, e->key, line);
+    free(line);
+    free(data);
+}
+
 /* The command answer {id, value}, sent under the key ask-ID: the ask of the conversation answered,
  * first writer wins. data {result: answered, already_answered or expired, id, value, by} with the
  * answer that stands. A repeat of the key (or of the device's own answer) gets the same result:
@@ -4366,6 +4429,8 @@ static void rmt_cmd_run(rmt_job *jb) {
         rmt_compact(jb, j, c);
     } else if (strcmp(t, "delete_session") == 0 || strcmp(t, "restore_session") == 0) {
         rmt_trash(jb, j, c);
+    } else if (strcmp(t, "archive_session") == 0 || strcmp(t, "unarchive_session") == 0) {
+        rmt_archive(jb, j, c);
     } else if (strcmp(t, "answer") == 0) {
         rmt_answer(jb, j, c);
     } else if (rmt_asked(t)) {
@@ -4754,7 +4819,8 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
               strcmp(t, "check_credentials") == 0 || strcmp(t, "get_profiles") == 0 || strcmp(t, "set_model") == 0 ||
               strcmp(t, "set_session_name") == 0 || strcmp(t, "set_credential") == 0 || strcmp(t, "set_thinking_level") == 0 ||
               strcmp(t, "compact") == 0 ||
-              strcmp(t, "delete_session") == 0 || strcmp(t, "restore_session") == 0 || strcmp(t, "get_wakes") == 0 ||
+              strcmp(t, "delete_session") == 0 || strcmp(t, "restore_session") == 0 || strcmp(t, "archive_session") == 0 ||
+              strcmp(t, "unarchive_session") == 0 || strcmp(t, "get_wakes") == 0 ||
               strcmp(t, "pause_wake") == 0 || strcmp(t, "resume_wake") == 0 || strcmp(t, "stop_wake") == 0 ||
               strcmp(t, "pause_wakes") == 0 || strcmp(t, "approve_wake") == 0 || strcmp(t, "decline_wake") == 0 ||
               strcmp(t, "answer") == 0)) {
@@ -5479,6 +5545,7 @@ static void rmt_repair(rmt_state *st, rmt_dev *d, rmt_env *e) {
 }
 
 static void rmt_unpair_device(rmt_state *st, int di, int tell);
+static void rmt_rename(rmt_state *st, rmt_dev *d, const rmt_env *e);
 static void rmt_offer_tell(rmt_state *st);
 static void rmt_offer_ask(rmt_state *st, int di);
 static void rmt_offer_answer(rmt_state *st, int di, int yes, const char *code);
@@ -5493,6 +5560,7 @@ typedef struct {
     size_t nli;
     rmt_helpers *lh;
     size_t nlh;
+    int archived; /* the archived ones too, marked */
 } rmt_listjob;
 
 static void rmt_listjob_drop(void *p) {
@@ -5519,7 +5587,7 @@ static void rmt_listjob_done(rmt_state *st, rmt_job *jb) {
     rmt_listjob *l = jb->ctx;
     rmt_dev *d = rmt_job_dev(st, jb);
     if (d) {
-        rmt_send_free(st, d, rmt_list(st, jb->jx, l->li, l->nli, l->lh, l->nlh)); /* takes them */
+        rmt_send_free(st, d, rmt_list(st, jb->jx, l->li, l->nli, l->lh, l->nlh, l->archived)); /* takes them */
         l->li = NULL;
         l->lh = NULL;
         l->nli = l->nlh = 0;
@@ -5691,6 +5759,7 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
         char *w = e.payload ? rmt_q("SELECT CASE json_type(?1, '$.workspace') WHEN 'text' THEN json_extract(?1, '$.workspace') END",
                                     1, e.payload)
                             : NULL;
+        int archived = e.payload && rmt_q_bool("SELECT json_type(?1, '$.archived') = 'true'", e.payload);
         if (w) { /* one workspace's conversations, once */
             int jx = -1;
             for (int i = 0; i < st->njs && jx < 0; i++) {
@@ -5700,9 +5769,13 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
                 rmt_error(st, d, NULL, "no_session", "no such workspace");
             } else {
                 rmt_listjob *l = calloc(1, sizeof *l);
-                rmt_job *jb = l ? rmt_job_new(st, st->js[jx], d, rmt_listjob_run, rmt_listjob_done, rmt_listjob_drop, l,
-                                              "listing a workspace's conversations")
-                                : NULL;
+                rmt_job *jb;
+                if (l) {
+                    l->archived = archived;
+                }
+                jb = l ? rmt_job_new(st, st->js[jx], d, rmt_listjob_run, rmt_listjob_done, rmt_listjob_drop, l,
+                                     "listing a workspace's conversations")
+                       : NULL;
                 if (jb) {
                     (void)snprintf(jb->answering, sizeof jb->answering, "sessions");
                 }
@@ -5711,6 +5784,7 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
             free(w);
         } else {
             d->want_list = 1;
+            d->list_archived = archived;
             d->want_list_ms = rmt_mono_ms();
             free(d->list_sent);
             d->list_sent = NULL;
@@ -5833,6 +5907,8 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
                 return;
             }
         }
+    } else if (strcmp(e.type, "rename_device") == 0) {
+        rmt_rename(st, d, &e);
     } else if (strcmp(e.type, "unpair_all") == 0) {
         rmt_log(stdout, "pic remote: %s unpaired every device\n", d->d.name);
         (void)fflush(stdout);
@@ -6125,6 +6201,90 @@ static void rmt_unpair_device(rmt_state *st, int di, int tell) {
     rmt_names_changed(st);
     rmt_unfollow(st, d);
     d->lane.qlen = 0;
+}
+
+/* ---- renaming a device (#111) ---------------------------------------------------------------- */
+
+/* The device list to every phone in a session, as after a pairing. */
+static void rmt_devices_tell_all(rmt_state *st) {
+    for (int i = 0; i < st->ndevs; i++) {
+        if (st->devs[i].alive && st->devs[i].sess >= 0) {
+            rmt_send_free(st, &st->devs[i], rmt_devices_json(st, i));
+        }
+    }
+}
+
+/* The device's row, written with its new name: the name in memory too, and every phone told. */
+static void rmt_renamed(rmt_state *st, rmt_job *jb) {
+    rmt_rowjob *r = jb->ctx;
+    rmt_dev *by = rmt_job_dev(st, jb);
+    if (r->rc != 0) {
+        if (by) {
+            rmt_error(st, by, NULL, "failed", r->err);
+        }
+        return;
+    }
+    for (int i = 0; i < st->ndevs; i++) {
+        if (st->devs[i].alive && memcmp(st->devs[i].d.id, r->d.id, 16) == 0) {
+            (void)snprintf(st->devs[i].d.name, sizeof st->devs[i].d.name, "%s", r->d.name);
+        }
+    }
+    rmt_names_changed(st); /* later ask_settled says the new name in by.device */
+    rmt_devices_tell_all(st);
+}
+
+/* rename_device {"device":ID,"name":N} from D: any paired device, ID its b64u id or remote:ID; N by
+ * the rules a pairing's name follows (control characters taken out, others pic cannot show made ?,
+ * trimmed, 1 to 64 bytes). */
+static void rmt_rename(rmt_state *st, rmt_dev *d, const rmt_env *e) {
+    char *id = e->payload ? rmt_q("SELECT CASE json_type(?1, '$.device') WHEN 'text' THEN json_extract(?1, '$.device') END", 1,
+                                  e->payload)
+                          : NULL;
+    char *name = e->payload ? rmt_q("SELECT CASE json_type(?1, '$.name') WHEN 'text' THEN json_extract(?1, '$.name') END", 1,
+                                    e->payload)
+                            : NULL;
+    unsigned char raw[32];
+    const char *b = id && strncmp(id, "remote:", 7) == 0 ? id + 7 : id;
+    int di = -1;
+    if (b && pic_b64u_dec(b, strlen(b), raw, sizeof raw) == 16) {
+        for (int i = 0; i < st->ndevs && di < 0; i++) {
+            di = st->devs[i].alive && memcmp(st->devs[i].d.id, raw, 16) == 0 ? i : -1;
+        }
+    }
+    if (name) { /* control characters out (C0, DEL, C1), then pairing's cleaning, then the spaces trimmed */
+        unsigned char *in = (unsigned char *)name, *out = (unsigned char *)name;
+        size_t len;
+        while (*in) {
+            if (*in < 0x20 || *in == 0x7f) {
+                in++;
+            } else if (in[0] == 0xc2 && in[1] >= 0x80 && in[1] <= 0x9f) {
+                in += 2;
+            } else {
+                *out++ = *in++;
+            }
+        }
+        *out = '\0';
+        rmt_name_clean(name);
+        len = strlen(name);
+        while (len && name[len - 1] == ' ') {
+            name[--len] = '\0';
+        }
+        memmove(name, name + strspn(name, " "), strlen(name + strspn(name, " ")) + 1);
+    }
+    if (!name || !*name || strlen(name) > 64) {
+        rmt_error(st, d, NULL, "bad_message", "a device's name is 1 to 64 bytes of text");
+    } else if (di < 0) {
+        rmt_error(st, d, NULL, "no_device", "no such paired device");
+    } else {
+        rmt_device nd = st->devs[di].d;
+        (void)snprintf(nd.name, sizeof nd.name, "%s", name);
+        rmt_log(stdout, "pic remote: %s renamed %s to %s\n", d->d.name, st->devs[di].d.name, nd.name);
+        (void)fflush(stdout);
+        rmt_job_add(st, rmt_row_job(st, d, RMT_ROW_WRITE, &nd, rmt_renamed, "renaming a device"));
+        pic_cred_wipe(&nd, sizeof nd);
+    }
+    free(id);
+    free(name);
 }
 
 /* ---- pairing from a paired phone (Amendments) ------------------------------------------------- */
@@ -6825,7 +6985,7 @@ static void rmt_status_tick(rmt_state *st, rmt_stream *str, int force) {
 
 /* The conversation list to D when it differs from the one it has. */
 static void rmt_list_check(rmt_state *st, rmt_dev *d) {
-    char *list = rmt_list(st, -1, NULL, 0, NULL, 0);
+    char *list = rmt_list(st, -1, NULL, 0, NULL, 0, d->list_archived);
     if (list && (!d->list_sent || strcmp(list, d->list_sent) != 0)) {
         (void)rmt_send(st, d, list);
         free(d->list_sent);
