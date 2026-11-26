@@ -1285,7 +1285,7 @@ static int rmt_offer_frame(rmt_offer *o, rmt_relay *r, const rmt_keys *k, const 
     }
     if (rec[0] == PIC_NOISE_REC_M1) {
         char *payload, *pname, *pchan, *pv, idb[32], *reply;
-        unsigned char chan[32];
+        unsigned char chan[32], up[32], down[32];
         pic_noise_hs hs;
         pic_noise_hs_init(&hs, 0, &k->stat, NULL, o->psk, o->prologue, sizeof o->prologue);
         if (pic_noise_read1(&hs, rec + 9, n - 9, pl, sizeof pl - 1, &pn) != 0) {
@@ -1310,9 +1310,12 @@ static int rmt_offer_frame(rmt_offer *o, rmt_relay *r, const rmt_keys *k, const 
         free(pchan);
         pic_b64u_enc(o->d.id, 16, idb);
         reply = rmt_q("SELECT json_object('v', 1, 'device', ?1, 'name', ?2, 'vapid', ?3)", 3, idb, o->host, o->vapid);
-        if (!reply || pic_noise_write2(&hs, reply, strlen(reply), m2, sizeof m2, &mn) != 0) {
+        if (!reply || pic_noise_write2(&hs, reply, strlen(reply), m2, sizeof m2, &mn) != 0 ||
+            pic_noise_split(&hs, up, down) != 0) {
             free(reply);
             free(pname);
+            pic_cred_wipe(up, sizeof up);
+            pic_cred_wipe(down, sizeof down);
             pic_noise_hs_wipe(&hs);
             return OFFER_EV_NONE;
         }
@@ -1324,14 +1327,10 @@ static int rmt_offer_frame(rmt_offer *o, rmt_relay *r, const rmt_keys *k, const 
         memcpy(o->m1, rec, n);
         o->m1n = n;
         memcpy(o->sid, rec + 1, 8);
-        {
-            unsigned char up[32], down[32];
-            pic_noise_split(&hs, up, down);
-            pic_noise_transport_init(&o->t, 0, o->sid, up, down);
-            pic_noise_sas(hs.h, o->sas);
-            pic_cred_wipe(up, sizeof up);
-            pic_cred_wipe(down, sizeof down);
-        }
+        pic_noise_transport_init(&o->t, 0, o->sid, up, down);
+        pic_noise_sas(hs.h, o->sas);
+        pic_cred_wipe(up, sizeof up);
+        pic_cred_wipe(down, sizeof down);
         pic_noise_hs_wipe(&hs);
         o->m2n = pic_noise_head(PIC_NOISE_REC_M2, o->sid, m2, mn, o->m2rec);
         (void)rmt_lane_add(&o->lane, o->m2rec, o->m2n);
@@ -4554,7 +4553,7 @@ static int rmt_dev_for_record(rmt_state *st, const unsigned char ch[16]) {
 
 static void rmt_handshake(rmt_state *st, const unsigned char ch[16], const unsigned char *rec, size_t n) {
     int di = rmt_dev_for_record(st, ch), slot = -1, unconfirmed = 0;
-    unsigned char prologue[41], pl[512], m2[256], out[300];
+    unsigned char prologue[41], pl[512], m2[256], out[300], up[32], down[32];
     size_t pn, mn;
     pic_noise_hs hs;
     if (di < 0 || n < 9) {
@@ -4575,7 +4574,9 @@ static void rmt_handshake(rmt_state *st, const unsigned char ch[16], const unsig
         pic_noise_hs_wipe(&hs);
         return;
     }
-    if (pic_noise_write2(&hs, "{\"v\":1}", 7, m2, sizeof m2, &mn) != 0) {
+    if (pic_noise_write2(&hs, "{\"v\":1}", 7, m2, sizeof m2, &mn) != 0 || pic_noise_split(&hs, up, down) != 0) {
+        pic_cred_wipe(up, sizeof up);
+        pic_cred_wipe(down, sizeof down);
         pic_noise_hs_wipe(&hs);
         return;
     }
@@ -4591,18 +4592,18 @@ static void rmt_handshake(rmt_state *st, const unsigned char ch[16], const unsig
         }
     }
     if (slot < 0) {
+        pic_cred_wipe(up, sizeof up);
+        pic_cred_wipe(down, sizeof down);
         pic_noise_hs_wipe(&hs);
         return;
     }
     {
         rmt_sess *s = &st->sess[slot];
-        unsigned char up[32], down[32];
         free(s->msg.buf);
         memset(s, 0, sizeof *s);
         s->used = 1;
         s->dev = di;
         memcpy(s->ch, ch, 16);
-        pic_noise_split(&hs, up, down);
         pic_noise_transport_init(&s->t, 0, rec + 1, up, down);
         pic_cred_wipe(up, sizeof up);
         pic_cred_wipe(down, sizeof down);
