@@ -319,7 +319,7 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
     if (w->ask && !monitor) { /* the person's OK is an ask (ask.h): any client answers it, once */
         pic_ask_new a;
         char key[40], title[120], ev[24];
-        long long ask_id = 0;
+        char ask_id[PIC_ASK_ID_LEN + 1];
         pic_wake_every_text(every, ev, sizeof ev);
         (void)snprintf(key, sizeof key, "wake:%lld", *id);
         if (goal) {
@@ -334,7 +334,7 @@ int pic_wake_create(pic_store *s, const pic_wake_new *w, long long *id, char *se
         a.title = title;
         a.body = w->prompt;
         a.expires_ms = now + PIC_WAKE_EXPIRY_MS;
-        if ((rc = pic_ask_open(s, &a, &ask_id)) < 0) {
+        if ((rc = pic_ask_open(s, &a, ask_id)) < 0) {
             pic_rollback(s);
             return -1;
         }
@@ -488,7 +488,7 @@ int pic_wake_set(pic_store *s, long long id, const char *action, const char *why
 }
 
 int pic_wake_decide(pic_store *s, long long id, int approve) {
-    int rc = pic_wake_answer(s, id, approve, "user");
+    int rc = pic_wake_answer(s, id, approve, "terminal");
     return rc == 2 ? 0 : rc;
 }
 
@@ -579,7 +579,7 @@ int pic_wake_answer(pic_store *s, long long id, int approve, const char *by) {
         goto out;
     }
     (void)snprintf(key, sizeof key, "wake:%lld", id);
-    if ((rc = pic_ask_settle(s, key, approve ? "true" : "false", by ? by : "user")) != 0) {
+    if ((rc = pic_ask_settle(s, key, approve ? "true" : "false", by ? by : "terminal")) != 0) {
         goto out;
     }
     pic_fault("wake_decide");

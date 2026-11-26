@@ -129,16 +129,16 @@ send \x04\x04
 EOF2
 [ "$(q "SELECT state, json_extract(options, '\$.approval') FROM pic_wake WHERE id = 4")" = "active|approved" ] || fail "ask: $(q 'SELECT state, options FROM pic_wake WHERE id = 4')"
 printf 'PASS: a loop the model asks for waits; the interface asks in one line, and y starts it\n'
-[ "$(q "SELECT state, answer, answered_by FROM pic_ask WHERE ask_key = 'wake:4'")" = "answered|true|user" ] || fail "ask: its ask: $(q 'SELECT * FROM pic_ask')"
+[ "$(q "SELECT state, answer, answered_by FROM pic_ask WHERE ask_key = 'wake:4'")" = "answered|true|terminal" ] || fail "ask: its ask: $(q 'SELECT * FROM pic_ask')"
 # Any other question the conversation waits on (docs/dev/asks.md) is put to the person the same way:
 # a confirm with y or n, a select by its option, an input by typing.
 SIDA=$(q "SELECT session_id FROM pic_wake WHERE id = 4")
 NOW=$(($(date +%s) * 1000))
-for row in "c|confirm|Deploy now?|" "s|select|Which branch?|{\"options\":[\"main\",\"dev\"]}" "i|input|Name the release|{}"; do
+for row in "c|confirm|Deploy now?|" "s|select|Which branch?|{\"options\":[{\"label\":\"main\"},{\"label\":\"dev\"}]}" "i|input|Name the release|{}"; do
     IFS='|' read -r key kind title spec <<ROW
 $row
 ROW
-    q "INSERT INTO pic_ask(ask_key, session_id, kind, title, spec, created_ms, expires_ms, state, version) VALUES('tui:$key', '$SIDA', '$kind', '$title', nullif('$spec', ''), $NOW, $NOW + 600000, 'open', (SELECT coalesce(max(version), 0) + 1 FROM pic_ask))"
+    q "INSERT INTO pic_ask(id, ask_key, session_id, kind, title, spec, created_ms, expires_ms, state, version) VALUES('tuiasktuiasktuiasktui$key', 'tui:$key', '$SIDA', '$kind', '$title', nullif('$spec', ''), $NOW, $NOW + 600000, 'open', (SELECT coalesce(max(version), 0) + 1 FROM pic_ask))"
 done
 drive asks -c <<'EOF2'
 expect Deploy now?
@@ -154,6 +154,6 @@ send \r
 expect answered
 send \x04\x04
 EOF2
-[ "$(q "SELECT group_concat(ask_key || '=' || answer || ' ' || answered_by, ', ') FROM pic_ask WHERE ask_key LIKE 'tui:%'")" = 'tui:c=true user, tui:s="dev" user, tui:i="v1.2" user' ] ||
+[ "$(q "SELECT group_concat(ask_key || '=' || answer || ' ' || answered_by, ', ') FROM pic_ask WHERE ask_key LIKE 'tui:%'")" = 'tui:c=true terminal, tui:s="dev" terminal, tui:i="v1.2" terminal' ] ||
     fail "asks: $(q "SELECT ask_key, state, answer, answered_by FROM pic_ask")"
 printf 'PASS: a question the conversation waits on is put to the person in the interface and answered there\n'

@@ -9,7 +9,8 @@ that counts; any later one is refused and told what was answered, and by whom.
 A question is one of three kinds:
 
 - a yes or no (a confirm), such as "Start loop L2, every 10m?";
-- a choice from a short list (a select);
+- a choice from a short list of up to 10 (a select), where a choice that destroys something is
+  marked and one may be the default;
 - a line of text (an input).
 
 ## In the terminal
@@ -22,18 +23,20 @@ model asked for is asked as before ([loops](loops.md#when-the-model-starts-one))
 ## From a shell
 
 `pic answer` lists the questions every conversation of the workspace is waiting on: id,
-conversation, kind, title and the choices. `pic answer 3 true` answers question 3; a choice is
-given by its text (`pic answer 4 dev`), and text as it is. `pic loop approve L2` and `pic loop
+conversation, kind, title and the choices. `pic answer ID true` answers one; a choice is given by
+its label (`pic answer ID dev`), and text as it is, up to 4,000 characters. `pic loop approve L2` and `pic loop
 decline L2` answer a loop's OK too.
 
 `pic attach` shows a question of the conversation it follows as it is asked, as Pi's
 `extension_ui_request` in JSON and as a line in text. With `-i`, Pi's `extension_ui_response` line
-(`{"type":"extension_ui_response","id":"3","confirmed":true}`) answers it.
+(`{"type":"extension_ui_response","id":"ID","confirmed":true}`) answers it.
 
 ## On a phone
 
 With [remote control](remote-control.md#questions-on-the-phone) on, the phone shows each question as
-a card with its answers, and sends a notification when one is asked.
+a card with its answers, and sends a notification when one is asked. The notification says only
+"*conversation* needs your answer", never the question itself, so nothing it asks shows on a lock
+screen. Every phone shows how a question was settled, and by whom.
 
 ## In RPC mode
 
@@ -42,6 +45,7 @@ a card with its answers, and sends a notification when one is asked.
 
 ## When nobody answers
 
-A question waits for 7 days, then closes unanswered. A loop stopped while it waits for your OK
+A question waits for 7 days, then closes unanswered; an answer sent after that is told it came too
+late. A loop stopped while it waits for your OK
 takes its question with it. If pic stops while it waits, the question stays open: answer it, and
 the next pic to take up the conversation goes on with that answer, without asking again.

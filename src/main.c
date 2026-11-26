@@ -2520,13 +2520,13 @@ static int answer_command(const char *db, int argc, char **argv) {
             rc = 0;
         } else if (sqlite3_prepare_v2(s.db,
                                       "SELECT json_extract(value, '$.id'), json_extract(value, '$.session'), json_extract(value, '$.kind'),"
-                                      " json_extract(value, '$.title'), coalesce((SELECT group_concat(o.value, ' | ') FROM"
+                                      " json_extract(value, '$.title'), coalesce((SELECT group_concat(json_extract(o.value, '$.label'), ' | ') FROM"
                                       " json_each(value, '$.options') o), '') FROM json_each(?1)",
                                       -1, &q, NULL) == SQLITE_OK) {
             sqlite3_bind_text(q, 1, list, -1, SQLITE_STATIC);
             while (sqlite3_step(q) == SQLITE_ROW) {
                 const char *opts = (const char *)sqlite3_column_text(q, 4);
-                printf("%lld  %s  %s  %s%s%s\n", (long long)sqlite3_column_int64(q, 0), (const char *)sqlite3_column_text(q, 1),
+                printf("%s  %s  %s  %s%s%s\n", (const char *)sqlite3_column_text(q, 0), (const char *)sqlite3_column_text(q, 1),
                        (const char *)sqlite3_column_text(q, 2), (const char *)sqlite3_column_text(q, 3), *opts ? "  " : "", opts);
             }
             rc = 0;
@@ -2534,14 +2534,9 @@ static int answer_command(const char *db, int argc, char **argv) {
         sqlite3_finalize(q);
         free(list);
     } else {
-        char *end, *standing = NULL, *value = NULL;
-        long long id = strtoll(argv[0], &end, 10);
+        char *standing = NULL, *value = NULL;
+        const char *id = argv[0];
         sqlite3_stmt *q = NULL;
-        if (*end || id <= 0) {
-            fprintf(stderr, "pic: %s is not an ask's id (pic answer lists them)\n", argv[0]);
-            pic_close(&s);
-            return 2;
-        }
         if (sqlite3_prepare_v2(s.db, "SELECT iif(json_valid(?1), json(?1), json_quote(?1))", -1, &q, NULL) == SQLITE_OK) {
             sqlite3_bind_text(q, 1, argv[1], -1, SQLITE_STATIC);
             if (sqlite3_step(q) == SQLITE_ROW) {
@@ -2549,11 +2544,13 @@ static int answer_command(const char *db, int argc, char **argv) {
             }
         }
         sqlite3_finalize(q);
-        rc = value ? pic_ask_answer(&s, id, value, "cli", &standing) : -1;
+        rc = value ? pic_ask_answer(&s, id, value, "terminal", &standing) : -1;
         if (rc == PIC_ASK_ANSWERED) {
-            printf("answered %lld\n", id);
+            printf("answered %s\n", id);
         } else if (rc == PIC_ASK_ALREADY) {
-            fprintf(stderr, "pic: ask %lld was answered already: %s\n", id, standing ? standing : "");
+            fprintf(stderr, "pic: question %s was answered already: %s\n", id, standing ? standing : "");
+        } else if (rc == PIC_ASK_EXPIRED) {
+            fprintf(stderr, "pic: question %s expired unanswered\n", id);
         } else {
             fprintf(stderr, "pic: %s\n", s.err[0] ? s.err : "out of memory");
         }
@@ -2625,7 +2622,7 @@ static int loop_command(const char *db, const char *workspace, const char *model
         long long id = 0;
         int decide = strcmp(argv[k], "approve") == 0 || strcmp(argv[k], "decline") == 0;
         if (pic_wake_resolve(&s, argv[k + 1], &id) != 0 || /* % 2: decided so already (2) is done too */
-            (decide ? pic_wake_answer(&s, id, argv[k][0] == 'a', "cli") % 2 : pic_wake_set(&s, id, argv[k], NULL)) != 0) {
+            (decide ? pic_wake_answer(&s, id, argv[k][0] == 'a', "terminal") % 2 : pic_wake_set(&s, id, argv[k], NULL)) != 0) {
             fprintf(stderr, "pic: %s: %s\n", argv[k + 1], s.err);
         } else {
             printf("%s %s\n", strcmp(argv[k], "pause") == 0 ? "paused" : strcmp(argv[k], "resume") == 0 ? "resumed"
@@ -4565,9 +4562,9 @@ static char *main_ask_run(void *state, const char *workspace, const char *tool, 
                           const pic_tool_hooks *h, int *is_error) {
     pic_store s;
     sqlite3_stmt *q = NULL;
-    char key[64], sid[64] = "", st[16] = "", *value = NULL, *out = NULL;
+    char key[64], sid[64] = "", st[16] = "", *value = NULL, *out = NULL, id[PIC_ASK_ID_LEN + 1];
     char *f[5] = {NULL, NULL, NULL, NULL, NULL};
-    long long id = 0;
+    long long sub = 0;
     int rc;
     (void)state;
     (void)workspace;
@@ -4583,7 +4580,7 @@ static char *main_ask_run(void *state, const char *workspace, const char *tool, 
     }
     if (sqlite3_prepare_v2(s.db,
                            "SELECT u.session_id, json_extract(?2, '$.kind'), json_extract(?2, '$.title'), json_extract(?2, '$.body'),"
-                           " json(json_extract(?2, '$.options')), json_extract(?2, '$.placeholder') FROM pic_effect f"
+                           " json(json_extract(?2, '$.options')), json_extract(?2, '$.placeholder'), u.id FROM pic_effect f"
                            " JOIN pic_entry e ON e.seq = f.entry_seq JOIN pic_submission u ON u.id = e.submission_id WHERE f.id = ?1",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(q, 1, h->effect);
@@ -4595,12 +4592,13 @@ static char *main_ask_run(void *state, const char *workspace, const char *tool, 
                     f[i] = strdup((const char *)sqlite3_column_text(q, i + 1));
                 }
             }
+            sub = sqlite3_column_int64(q, 6);
         }
     }
     sqlite3_finalize(q);
     (void)snprintf(key, sizeof key, "fx:%lld", h->effect);
-    pic_ask_new a = {key, sid, f[0], f[1], f[2], f[3], f[4], 0};
-    if ((rc = pic_ask_open(&s, &a, &id)) != 0) {
+    pic_ask_new a = {key, sid, sub, f[0], f[1], f[2], f[3], f[4], 0};
+    if ((rc = pic_ask_open(&s, &a, id)) != 0) {
         out = strdup(s.err);
     } else if ((rc = pic_ask_wait(&s, id, st, sizeof st, &value)) == 1) {
         (void)pic_ask_withdraw(&s, key);

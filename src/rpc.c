@@ -1910,10 +1910,10 @@ static void ui_response(const char *line, const char *type) {
     sqlite3_stmt *q = NULL;
     char *ask = NULL;
     if (sqlite3_prepare_v2(R.mem,
-                           "SELECT json_object('type', 'answer_ask', 'ask', CAST(json_extract(?1, '$.id') AS INTEGER), 'value',"
+                           "SELECT json_object('type', 'answer_ask', 'ask', CAST(json_extract(?1, '$.id') AS TEXT), 'value',"
                            " CASE WHEN json_type(?1, '$.cancelled') = 'true' THEN json('null')"
                            " WHEN json_type(?1, '$.confirmed') IN ('true', 'false') THEN json(json_type(?1, '$.confirmed'))"
-                           " ELSE json(?1 -> '$.value') END) WHERE json_valid(?1) AND CAST(json_extract(?1, '$.id') AS INTEGER) > 0",
+                           " ELSE json(?1 -> '$.value') END) WHERE json_valid(?1) AND json_type(?1, '$.id') = 'text'",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, line, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW) {

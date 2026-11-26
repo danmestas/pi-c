@@ -391,7 +391,7 @@ typedef struct {
     int up_want;          /* /restart: 1 waits for the reply to end; the loop then quits and restarts */
     int restart;          /* the loop ended to start the new pic on this conversation */
     char wk_asked[8][16]; /* the wakes whose OK was asked for here already (OV_APPROVE) */
-    long long ask_shown[16]; /* the asks (get_asks) put to the person here already (OV_ASK) */
+    char ask_shown[16][24];  /* the asks (get_asks) put to the person here already (OV_ASK) */
     char ask_kind[16];       /* the open OV_ASK's: confirm, select or input */
     long ask_at;             /* when the asks were read (monotonic ms) */
     int wk_n, wk_seen;    /* wk_seen: the list has been read once, so a change is news */
@@ -6746,19 +6746,21 @@ static void wk_refresh(app *a, int fire, int tell) {
 /* The person's answer to ask ID: VALUE is JSON. */
 static void ask_answer(app *a, const char *id, const char *value) {
     char err[PIC_ERR_CAP] = "", *members, *data, *state;
-    size_t n = strlen(id) + strlen(value) + 24;
+    size_t n = strlen(id) + strlen(value) + 48;
     if (!(members = malloc(n))) {
         return;
     }
-    (void)snprintf(members, n, "\"ask\":%s,\"value\":%s", id, value);
+    (void)snprintf(members, n, "\"ask\":\"%s\",\"value\":%s,\"by\":\"terminal\"", id, value);
     data = cl_ask("answer_ask", members, err, sizeof err);
     free(members);
     if (!data) {
         notice(a, RED, "question %s: %s", id, err);
         return;
     }
-    state = jget(a, data, "$.state");
-    if (state && strcmp(state, "already_answered") == 0) {
+    state = jget(a, data, "$.result");
+    if (state && strcmp(state, "expired") == 0) {
+        notice(a, YELLOW, "question %s was not answered in time", id);
+    } else if (state && strcmp(state, "already_answered") == 0) {
         char *by = jget(a, data, "$.standing.answeredBy");
         notice(a, YELLOW, "question %s was answered already%s%s", id, by ? " by " : "", by ? by : "");
         free(by);
@@ -6786,17 +6788,15 @@ static void ask_tick(app *a) {
     }
     for (int i = 0; i < 100; i++) {
         char *id, *kind, *title, *wake, *body;
-        long long aid;
         int seen = 0;
         (void)snprintf(path, sizeof path, "$.asks[%d].id", i);
         if (!(id = jget(a, data, path))) {
             break;
         }
-        aid = strtoll(id, NULL, 10);
         (void)snprintf(path, sizeof path, "$.asks[%d].wake", i);
         wake = jget(a, data, path);
         for (int k = 0; k < 16; k++) {
-            seen |= a->ask_shown[k] == aid;
+            seen |= strcmp(a->ask_shown[k], id) == 0;
         }
         if (wake || seen) {
             free(wake);
@@ -6804,7 +6804,7 @@ static void ask_tick(app *a) {
             continue;
         }
         memmove(a->ask_shown + 1, a->ask_shown, 15 * sizeof a->ask_shown[0]);
-        a->ask_shown[0] = aid;
+        (void)snprintf(a->ask_shown[0], sizeof a->ask_shown[0], "%s", id);
         (void)snprintf(path, sizeof path, "$.asks[%d].kind", i);
         kind = jget(a, data, path);
         (void)snprintf(path, sizeof path, "$.asks[%d].title", i);
@@ -6826,7 +6826,7 @@ static void ask_tick(app *a) {
         } else if (strcmp(a->ask_kind, "select") == 0) {
             for (int o = 0; o < 32; o++) {
                 char *opt, *quoted;
-                (void)snprintf(path, sizeof path, "$.asks[%d].options[%d]", i, o);
+                (void)snprintf(path, sizeof path, "$.asks[%d].options[%d].label", i, o);
                 if (!(opt = jget(a, data, path))) {
                     break;
                 }

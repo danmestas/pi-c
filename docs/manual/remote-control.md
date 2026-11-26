@@ -352,9 +352,10 @@ shows when it runs next, its runs and what they cost, with Pause or Resume and S
 
 When a conversation waits on an answer from you ([questions](questions.md)), such as a loop the
 model wants to start, the phone shows the question as a card with its answers and sends a
-notification ("Waits for you: ..."), even while no page is open on it. The first answer from
-anywhere counts: when the terminal or another phone answered first, the phone says so and shows
-that answer.
+notification ("*conversation* needs your answer"; the question itself stays off the lock screen),
+and the list puts the conversation under the ones that need you. The first answer from anywhere
+counts: when the terminal or another phone answered first, the phone says so and shows that
+answer.
 
 ### Unpairing
 

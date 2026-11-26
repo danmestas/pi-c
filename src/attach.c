@@ -573,12 +573,13 @@ static int att_asks(att_state *a) {
         return att_sql_fail(a);
     }
     if (sqlite3_prepare_v2(a->s->db,
-                           "SELECT json_patch(json_object('type', 'extension_ui_request', 'id', CAST(json_extract(value, '$.id') AS TEXT),"
+                           "SELECT json_patch(json_object('type', 'extension_ui_request', 'id', json_extract(value, '$.id'),"
                            " 'method', json_extract(value, '$.kind'), 'title', json_extract(value, '$.title')), json_object('message',"
-                           " json_extract(value, '$.body'), 'options', json_extract(value, '$.options'), 'placeholder',"
+                           " json_extract(value, '$.body'), 'options', json((SELECT json_group_array(json_extract(o.value, '$.label'))"
+                           " FROM json_each(x.value, '$.options') o HAVING count(*) > 0)), 'placeholder',"
                            " json_extract(value, '$.placeholder'), 'expiresMs', json_extract(value, '$.expiresMs'))),"
                            " json_extract(value, '$.id'), json_extract(value, '$.title'), json_extract(value, '$.version')"
-                           " FROM json_each(?1) WHERE json_extract(value, '$.session') = ?2 AND json_extract(value, '$.state') = 'open'",
+                           " FROM json_each(?1) x WHERE json_extract(value, '$.session') = ?2 AND json_extract(value, '$.state') = 'open'",
                            -1, &q, NULL) != SQLITE_OK) {
         free(list);
         return att_sql_fail(a);
@@ -587,9 +588,8 @@ static int att_asks(att_state *a) {
     sqlite3_bind_text(q, 2, a->sid, -1, SQLITE_STATIC);
     while (rc == 0 && sqlite3_step(q) == SQLITE_ROW) {
         if (a->o->text) {
-            char id[24];
-            (void)snprintf(id, sizeof id, "%lld", (long long)sqlite3_column_int64(q, 1));
-            rc = att_note(a, "  ?    %s  (pic answer %s VALUE)", (const char *)sqlite3_column_text(q, 2), id);
+            rc = att_note(a, "  ?    %s  (pic answer %s VALUE)", (const char *)sqlite3_column_text(q, 2),
+                          (const char *)sqlite3_column_text(q, 1));
         } else {
             rc = att_out(a, (const char *)sqlite3_column_text(q, 0));
         }
@@ -895,10 +895,9 @@ static int att_send(att_state *a, const char *text) {
         return 0;
     }
     if (text[0] == '{') { /* Pi's extension_ui_response answers the ask with its id (ask.h) */
-        long long ask = 0;
-        char *value = NULL, *standing = NULL;
+        char ask[80] = "", *value = NULL, *standing = NULL;
         if (sqlite3_prepare_v2(a->s->db,
-                               "SELECT CAST(json_extract(?1, '$.id') AS INTEGER), CASE WHEN json_type(?1, '$.cancelled') = 'true' THEN 'null'"
+                               "SELECT CAST(json_extract(?1, '$.id') AS TEXT), CASE WHEN json_type(?1, '$.cancelled') = 'true' THEN 'null'"
                                " WHEN json_type(?1, '$.confirmed') IN ('true', 'false') THEN json_type(?1, '$.confirmed')"
                                " ELSE ?1 -> '$.value' END WHERE json_valid(?1) AND json_extract(?1, '$.type') = 'extension_ui_response'",
                                -1, &q, NULL) != SQLITE_OK) {
@@ -906,7 +905,7 @@ static int att_send(att_state *a, const char *text) {
         }
         sqlite3_bind_text(q, 1, text, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW) {
-            ask = sqlite3_column_int64(q, 0);
+            (void)snprintf(ask, sizeof ask, "%s", sqlite3_column_text(q, 0) ? (const char *)sqlite3_column_text(q, 0) : "");
             value = sqlite3_column_type(q, 1) == SQLITE_NULL ? NULL : strdup((const char *)sqlite3_column_text(q, 1));
             if (!value) {
                 value = strdup("");
@@ -915,8 +914,9 @@ static int att_send(att_state *a, const char *text) {
         sqlite3_finalize(q);
         if (value) {
             rc = pic_ask_answer(a->s, ask, value, "attach", &standing);
-            if (rc == PIC_ASK_ALREADY) {
-                fprintf(stderr, "pic: attach: question %lld was answered already: %s\n", ask, standing ? standing : "");
+            if (rc == PIC_ASK_ALREADY || rc == PIC_ASK_EXPIRED) {
+                fprintf(stderr, "pic: attach: question %s was %s: %s\n", ask, rc == PIC_ASK_EXPIRED ? "not answered in time" : "answered already",
+                        standing ? standing : "");
             } else if (rc != PIC_ASK_ANSWERED) {
                 fprintf(stderr, "pic: attach: %s\n", a->s->err);
             }

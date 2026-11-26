@@ -417,16 +417,18 @@ static const char nested_sql[] =
     "  plan BLOB,"
     "  UNIQUE(parent_id, position));";
 
-/* A question a conversation puts to a person (ask.c, docs/dev/asks.md): ask_key is the asker's, so
- * a replay finds its question; kind confirm, select (spec: {"options":[...]}) or input (spec:
- * {"placeholder"}). state: open until one answer (JSON, with who gave it), or withdrawn by its
+/* A question a conversation puts to a person (ask.c, docs/dev/asks.md): id is 22 random base64url
+ * characters; ask_key is the asker's, so a replay finds its question; submission_id the request
+ * whose run waits on it (NULL: none); kind confirm, select (spec: {"options":[{"label",
+ * "destructive","default"}]}) or input (spec: {"placeholder"}). state: open until one answer (JSON, with who gave it), or withdrawn by its
  * asker, or expired past expires_ms. version: a counter every open and close takes, so a reader
  * follows the changes by index. Additive, so no schema version. */
 static const char ask_sql[] =
     "CREATE TABLE IF NOT EXISTS pic_ask("
-    "  id INTEGER PRIMARY KEY,"
+    "  id TEXT PRIMARY KEY,"
     "  ask_key TEXT NOT NULL UNIQUE,"
     "  session_id TEXT NOT NULL,"
+    "  submission_id INTEGER,"
     "  kind TEXT NOT NULL CHECK(kind IN ('confirm','select','input')),"
     "  title TEXT NOT NULL,"
     "  body TEXT,"
@@ -2174,7 +2176,7 @@ static const struct {
      " without options",
      "SELECT count(*) FROM pic_ask a WHERE NOT EXISTS (SELECT 1 FROM pic_session s WHERE s.id = a.session_id)"
      " OR (a.state = 'answered' AND (a.answer IS NULL OR a.answered_by IS NULL)) OR (a.state != 'answered' AND a.answer IS NOT NULL)"
-     " OR (a.kind = 'select' AND coalesce(json_array_length(a.spec, '$.options'), 0) < 1)"},
+     " OR (a.kind = 'select' AND coalesce(json_array_length(a.spec, '$.options'), 0) NOT BETWEEN 1 AND 10)"},
     {"deleted conversation that does not exist, or purged before it was deleted",
      "SELECT count(*) FROM pic_trash t WHERE NOT EXISTS (SELECT 1 FROM pic_session s WHERE s.id = t.session_id)"
      " OR t.purged_ms < t.deleted_ms"},

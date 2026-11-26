@@ -1514,33 +1514,49 @@ sleep 1.5
 pic check > /dev/null || fail "loops: integrity"
 printf 'PASS: pic remote fires loops with the terminal closed; the phone lists, pauses, resumes and stops them; one that needs you is a notification\n'
 # Asks (docs/dev/asks.md): a question the conversation waits on reaches the phone as an ask record
-# and one notification, and is in get_state's asks; the phone answers it once: an answer that is
-# not one is refused, a second is already_answered with the first, and the close is an ask record.
+# and one notification in pic's own words; the list counts it and marks the row attention;
+# get_state carries it. The phone answers with the command answer under the key ask-ID: an answer
+# that is not one is bad_command, the first answer is answered and a resend of its key gets the
+# same, a later one already_answered with the one that stands; every phone hears ask_settled with
+# who answered. A question that expires unanswered is ask_settled as expired.
 NOW=$(($(date +%s) * 1000))
-q "INSERT INTO pic_ask(ask_key, session_id, kind, title, spec, created_ms, expires_ms, state, version) VALUES('test:1', '$SIDL', 'select', 'Which branch?', '{\"options\":[\"main\",\"dev\"]}', $NOW, $NOW + 600000, 'open', (SELECT coalesce(max(version), 0) + 1 FROM pic_ask))"
-AID=$(q "SELECT id FROM pic_ask WHERE ask_key = 'test:1'")
+AID=askaskaskaskaskaskask1
+q "INSERT INTO pic_ask(id, ask_key, session_id, kind, title, spec, created_ms, expires_ms, state, version) VALUES('$AID', 'test:1', '$SIDL', 'select', 'Which branch?', '{\"options\":[{\"label\":\"main\",\"default\":true},{\"label\":\"dev\"}]}', $NOW, $NOW + 600000, 'open', (SELECT coalesce(max(version), 0) + 1 FROM pic_ask))"
 await "$T/plog2/3.req" 'Content-Length'
-"$PHONE" "$T/ph1" pushread "$T/plog2/3.req" | grep -qF '"body":"Waits for you: Which branch?"' ||
+"$PHONE" "$T/ph1" pushread "$T/plog2/3.req" | grep -qF '"body":"loop from the remote needs your answer"' ||
     fail "asks: push: $("$PHONE" "$T/ph1" pushread "$T/plog2/3.req")"
 script "$T/ph1" <<EOS
-seen {"type":"ask","session":"$SESSL","payload":{"id":$AID,"kind":"select","title":"Which branch?"
+seen {"type":"ask","session":"$SESSL","payload":{"id":"$AID","kind":"select","title":"Which branch?"
+seen "options":[{"label":"main","default":true},{"label":"dev"}]
+send {"type":"sessions"}
+expect "state":"attention","workspaceName":"$(basename "$WS")","asks":1}
 cmd k-ask-state-000001 {"type":"command","session":"$SESSL","key":"k-ask-state-000001","payload":{"type":"get_state"}}
-expect "asks":[{"id":$AID,
-send {"type":"answer","session":"$SESSL","key":"k-ask-answer-00000","payload":{"id":999999,"value":"dev"}}
-expect "code":"no_ask"
-send {"type":"answer","session":"$SESSL","key":"k-ask-answer-00001","payload":{"id":$AID,"value":"other"}}
-expect "code":"bad_answer"
-send {"type":"answer","session":"$SESSL","key":"k-ask-answer-00002","payload":{"id":$AID,"value":"dev"}}
-expect {"type":"answered","key":"k-ask-answer-00002","session":"$SESSL","payload":{"id":$AID,"value":"dev"}}
-send {"type":"answer","session":"$SESSL","key":"k-ask-answer-00003","payload":{"id":$AID,"value":"main"}}
-expect {"type":"already_answered","key":"k-ask-answer-00003","session":"$SESSL","payload":{"id":$AID,"state":"answered","value":"dev","answeredBy":"remote:
-seen "state":"answered","version":
+expect "asks":[{"id":"$AID",
+send {"type":"command","session":"$SESSL","key":"k-ask-answer-00000","payload":{"type":"answer","id":"nosuchquestionatall000","value":"dev"}}
+expect "command":"answer","success":false,"error":"no such question in this conversation"
+send {"type":"command","session":"$SESSL","key":"k-ask-answer-00001","payload":{"type":"answer","id":"$AID","value":"other"}}
+expect "command":"answer","success":false,"error":"a select is answered with one of its labels"
+send {"type":"command","session":"$SESSL","key":"k-ask-answer-00002","payload":{"type":"answer","id":"$AID","value":"$(printf 'z%.0s' $(seq 1 4001))"}}
+expect "code":"bad_command"
+send {"type":"command","session":"$SESSL","key":"ask-$AID","payload":{"type":"answer","id":"$AID","value":"dev"}}
+expect "command":"answer","success":true,"data":{"result":"answered","id":"$AID","value":"dev","by":{"kind":"phone","device":"Phone One"}}
+send {"type":"command","session":"$SESSL","key":"ask-$AID","payload":{"type":"answer","id":"$AID","value":"dev"}}
+expect "command":"answer","success":true,"data":{"result":"answered","id":"$AID","value":"dev","by":{"kind":"phone","device":"Phone One"}}
+send {"type":"command","session":"$SESSL","key":"k-ask-answer-00003","payload":{"type":"answer","id":"$AID","value":"main"}}
+expect "data":{"result":"already_answered","id":"$AID","value":"dev","by":{"kind":"phone","device":"Phone One"}}
+seen {"type":"ask_settled","session":"$SESSL","payload":{"id":"$AID","value":"dev","by":{"kind":"phone","device":"Phone One"}}}
 EOS
 done_ok $PR "asks: phone"
-[ "$(q "SELECT state, answer, answered_by LIKE 'remote:%' FROM pic_ask WHERE id = $AID")" = 'answered|"dev"|1' ] || fail "asks: row: $(q "SELECT * FROM pic_ask WHERE id = $AID")"
+[ "$(q "SELECT state, answer, answered_by LIKE 'remote:%' FROM pic_ask WHERE id = '$AID'")" = 'answered|"dev"|1' ] || fail "asks: row: $(q "SELECT * FROM pic_ask WHERE id = '$AID'")"
+NOW=$(($(date +%s) * 1000))
+q "INSERT INTO pic_ask(id, ask_key, session_id, kind, title, created_ms, expires_ms, state, version) VALUES('askaskaskaskaskaskask2', 'test:2', '$SIDL', 'confirm', 'Soon gone?', $NOW, $NOW + 2000, 'open', (SELECT max(version) + 1 FROM pic_ask))"
+script "$T/ph1" <<EOS
+seen {"type":"ask_settled","session":"$SESSL","payload":{"id":"askaskaskaskaskaskask2","value":null,"by":{"kind":"expired","device":null}}}
+EOS
+done_ok $PR "asks: expired"
 sleep 1.5
-[ "$(ls "$T/plog2" | grep -c '\.req$')" = 3 ] || fail "asks: $(ls "$T/plog2") pushes, not 3"
-printf 'PASS: a question reaches the phone as an ask and a notification, is in get_state, and is answered once from the phone\n'
+[ "$(ls "$T/plog2" | grep -c '\.req$')" = 4 ] || fail "asks: $(ls "$T/plog2") pushes, not 4"
+printf 'PASS: a question reaches the phone as an ask and a notification, is counted in the list and in get_state, and is answered once from the phone; every phone hears how it settled\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 
