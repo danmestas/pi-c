@@ -234,6 +234,12 @@ int pic_archive_wake(pic_store *s, const char *session) {
     return pic_archive_known(s) ? tr_exec(s, "DELETE FROM pic_archive WHERE session_id = ?1", session, NULL) : 0;
 }
 
+static int tr_purge(pic_store *s, long long before_ms, const char *only, long long *count);
+
+int pic_trash_purge(pic_store *s, long long before_ms, long long *count) { return tr_purge(s, before_ms, NULL, count); }
+
+int pic_trash_purge_one(pic_store *s, const char *session, long long *count) { return tr_purge(s, LLONG_MAX, session, count); }
+
 int pic_trash_list(pic_store *s, int json, FILE *out) {
     sqlite3_stmt *q = NULL;
     if (sqlite3_prepare_v2(s->db,
@@ -311,7 +317,8 @@ static const char *const scrub_sql[] = {
     "UPDATE pic_session SET name = NULL, system_prompt = NULL, tools = NULL, compact_requested = NULL WHERE id IN " PURGED_SESSIONS,
 };
 
-int pic_trash_purge(pic_store *s, long long before_ms, long long *count) {
+/* The deleted conversations to purge: those deleted at or before BEFORE_MS, or ONLY alone. */
+static int tr_purge(pic_store *s, long long before_ms, const char *only, long long *count) {
     sqlite3_stmt *q = NULL;
     char (*ids)[64] = NULL, when[32];
     size_t n = 0, cap = 0, held = 0;
@@ -319,11 +326,15 @@ int pic_trash_purge(pic_store *s, long long before_ms, long long *count) {
     *count = 0;
     if (sqlite3_prepare_v2(s->db,
                            "SELECT t.session_id FROM pic_trash t WHERE t.purged_ms IS NULL AND t.deleted_ms <= ?1 AND NOT EXISTS"
-                           " (SELECT 1 FROM pic_submission u WHERE u.session_id = t.session_id AND u.status = 'admitted')",
+                           " (SELECT 1 FROM pic_submission u WHERE u.session_id = t.session_id AND u.status = 'admitted')"
+                           " AND (?2 IS NULL OR t.session_id = ?2)",
                            -1, &q, NULL) != SQLITE_OK) {
         return tr_fail(s);
     }
     sqlite3_bind_int64(q, 1, before_ms);
+    if (only) {
+        sqlite3_bind_text(q, 2, only, -1, SQLITE_STATIC);
+    }
     while (sqlite3_step(q) == SQLITE_ROW) {
         if (n == cap) {
             char (*grown)[64] = realloc(ids, (cap = cap ? cap * 2 : 8) * sizeof *ids);

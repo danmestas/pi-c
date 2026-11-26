@@ -79,7 +79,7 @@ phone) and is undone as easily:
 - `pic sessions delete ID|NAME...`, `pic sessions restore [ID|NAME]` and `pic sessions trash` do
   the same in a shell.
 - On a paired phone, swipe a conversation left or open its … menu and choose Delete; Undo is on the
-  notice that follows.
+  notice that follows. The phone's deleted view lists them, to restore one or purge it for good.
 
 A conversation that is running, here or in another pic, cannot be deleted until it stops: pic says
 so and changes nothing. A request cannot be sent to a deleted conversation; restore it first.

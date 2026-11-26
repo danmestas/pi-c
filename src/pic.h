@@ -551,6 +551,9 @@ int pic_trash_list(pic_store *s, int json, FILE *out);
  * another process holds or with a request unfinished; how many in *count. Its own transaction,
  * under each one's lease. */
 int pic_trash_purge(pic_store *s, long long before_ms, long long *count);
+/* Purges deleted conversation SESSION (its id) alone, as pic_trash_purge does; *COUNT 0 when it is
+ * not deleted, or is running or held. 0 or -1. */
+int pic_trash_purge_one(pic_store *s, const char *session, long long *count);
 /* Asks for SESSION to be compacted before its next request (the id joined in out). */
 int pic_compact_request(pic_store *s, const char *session, const char *instructions, char *out, size_t cap);
 /* Pi's compact: SESSION compacted now, outside any request (loop.c); the

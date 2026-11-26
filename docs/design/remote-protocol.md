@@ -399,7 +399,7 @@ receiver does not know are ignored; a `type` it does not know is answered with
 
 | `type` | Members | Meaning |
 |---|---|---|
-| `sessions` | `payload` optional | send the list of conversations, and again when it changes; with `{"workspace":W}`, once, every conversation of that workspace; with `"archived":true`, archived conversations too (Amendments) |
+| `sessions` | `payload` optional | send the list of conversations, and again when it changes; with `{"workspace":W}`, once, every conversation of that workspace; with `"archived":true`, archived conversations too; with `"trash":true`, deleted ones too (Amendments) |
 | `sync` | `session`, `seq`, `key` | follow this conversation from after `seq`; -1: from the start of its latest request. `key` names this follow (below) |
 | `fetch` | `session`, `payload` | `{"after":A,"to":B}`: the events in `(A, B]`; `{"before":X,"limit":N}`: the `N` entries before `X` |
 | `command` | `session`, `key`, `payload` | a Pi RPC command |
@@ -413,7 +413,7 @@ receiver does not know are ignored; a `type` it does not know is answered with
 
 | `type` | Members | Meaning |
 |---|---|---|
-| `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","startedMs","running","seq","title","preview","state","archived"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}],"features":["images"]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}`. `title`, `preview`, `state` and `archived` are optional (below) |
+| `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","startedMs","running","seq","title","preview","state","archived","deleted","deletedMs"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}],"features":["images"]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}`. `title`, `preview`, `state`, `archived`, `deleted` and `deletedMs` are optional (below) |
 | `event` | `session`, `seq`, `key`, `origin`, `payload` | a Pi event rebuilt from committed rows |
 | `sync` | `session`, `seq`, `key`, `payload` | a mark: the phone has everything through `seq`; `{"running":BOOL,"earlier":SEQ}`, `earlier` absent when the follow shows the first request |
 | `fetch` | `session`, `seq`, `payload` | the end of a `fetch`: `{"done":true}` |
@@ -587,6 +587,7 @@ abort, a day for a follow-up.
 | `compact` | `pic compact --now` in a process of its own; refused while a request runs | 2 |
 | `delete_session`, `restore_session` | pic's own, not Pi's: the conversation deleted (hidden from every list) or brought back, as `pic sessions delete` and `restore` do; deleting a running one is refused | amendment, 2026-11-24 |
 | `archive_session`, `unarchive_session` | pic's own, not Pi's: the conversation out of the lists until it is unarchived or sent a message, or back, as `pic archive` and `unarchive` do | amendment, 2026-11-26 |
+| `purge_session` | pic's own, not Pi's: a deleted conversation emptied for good now, as `pic sessions empty-trash` does for each | amendment, 2026-11-26 |
 | `clear_queue`, `cycle_model`, `cycle_thinking_level`, `set_steering_mode`, `set_follow_up_mode`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`, `bash`, `abort_bash`, `fork`, `clone`, `rewind` | the inbox, each added there as grapevine adds commands | later |
 | `switch_session` | not carried: the envelope's `session` selects the conversation | |
 | `export_html`, `extension_ui_response`, `login`, `logout`, `get_auth_status` | not carried; answered `not_available` | |
@@ -1145,6 +1146,15 @@ matches these.
   (absent on the rest). A prompt to an archived conversation, from anywhere, unarchives it. An
   older pic answers `error` `not_available`. Tier: client. Clock: none. Record: `pic_archive`.
   Default: on.
+- Deleted conversations (2026-11-26): a `sessions`, the list or a workspace's, with `"trash":true`
+  includes the deleted conversations that are not purged yet, at most 50 a workspace in the list,
+  each with `"deleted":true` and `deletedMs`, when it was deleted (absent on the rest); without it
+  they are left out, as before. `restore_session` brings one back. `purge_session`, pic's own
+  command, empties one for good now, as `pic sessions empty-trash` does: answered with a Pi
+  response line, `success` `true`, or `false` with `error` `Delete it first` for one not deleted,
+  or a sentence when it is running or open in a pic. A purged conversation is listed nowhere. An
+  older pic answers a `purge_session` `error` `not_available`, and ignores `trash`. Tier: client.
+  Clock: none. Record: `pic_trash`. Default: on.
 - `rename_device` (2026-11-26): up `{"type":"rename_device","payload":{"device":ID,"name":N}}`,
   from any paired phone for any paired device, since every one is the same person's. `N` follows
   the rules of a pairing's name: control characters are taken out, other characters pic will not
