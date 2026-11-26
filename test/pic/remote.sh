@@ -1667,6 +1667,20 @@ bg $!
 i=0; until [ -s "$T/pport" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "push service did not start"; sleep 0.05; done
 EP="http://127.0.0.1:$(cat "$T/pport")/push/ph1"
 pushes() { ls "$T/plog" | grep -c '\.req$' || true; }
+# Every request of this run's journals over, and pic remote past their ends: a request an earlier
+# case left running (its provider gone, retrying) would otherwise end here and be notified too.
+settle() {
+    for f in "$T"/*.sqlite $(find "$T" -path '*/.pic/journal.sqlite' 2> /dev/null); do
+        i=0
+        while :; do
+            running=$("$SQLITE3" -cmd ".timeout 10000" "$f" "SELECT count(*) FROM pic_submission WHERE status = 'admitted'" 2> /dev/null || :)
+            [ -z "$running" ] || [ "$running" = 0 ] && break
+            i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "settle: $f still runs a request"; sleep 0.05
+        done
+    done
+    sleep 2
+}
+settle
 none_for() { # MS: no push arrives for that long
     sleep "$1"
     [ "$(pushes)" = "$2" ] || fail "push: $(pushes) pushes, not $2"
@@ -1700,13 +1714,27 @@ grep -qF 'TTL: 3600' "$T/plog/1.req" && grep -qF 'Urgency: normal' "$T/plog/1.re
     grep -qF 'Authorization: vapid t=' "$T/plog/1.req" || fail "push: headers: $(head -12 "$T/plog/1.req")"
 grep -aqF 'from the desk' "$T/plog/1.req" && fail "push: the prompt reached the push service"
 printf 'PASS: a request that ends sends the phone one sealed line: the title, the reply'"'"'s first line, the conversation\n'
-# notify remote: a request at the terminal sends nothing; one from the phone does.
+# notify remote: a request at the terminal sends nothing; one from the phone does. The choice holds
+# from the message on, even while another process holds the user database past pic remote's write
+# of it (here 6 s): the write is tried again, the choice never put back.
+rm -f "$T/uhold.in"
+mkfifo "$T/uhold.in"
+"$SQLITE3" "$HOME/.pic/pic.sqlite" < "$T/uhold.in" > "$T/uhold.out" 2>&1 &
+UHOLD=$!
+bg $UHOLD
+exec 5> "$T/uhold.in"
+printf 'BEGIN IMMEDIATE; UPDATE picu_setting SET updated_ms = updated_ms;\nSELECT 1;\n' >&5
+await "$T/uhold.out" 1
 script "$T/ph1" <<EOS
 send $("$PHONE" "$T/ph1" pushkeys "$EP" remote)
 send {"type":"ping"}
 expect {"type":"pong"}
+sleep 6000
 EOS
 done_ok $PR "push: remote"
+printf 'COMMIT;\n' >&5
+exec 5>&-
+gone $UHOLD
 pic ask --session "$SIDP" 'desk again' > /dev/null 2> "$T/askp3.err" || fail "ask: $(cat "$T/askp3.err")"
 none_for 1.5 1
 script "$T/ph1" <<EOS

@@ -1703,7 +1703,7 @@ static int rmt_tally_due(rmt_tally *t) {
 #define RMT_JOB_GRACE_MS 1000LL  /* and one running this long past its budget, by the loop */
 #define RMT_TICK_JOB_MS 100LL    /* a journal's tick job (follows, notifications, asks) at most this often */
 #define RMT_TICK_MS 5000         /* the budget of a tick job's statements */
-#define RMT_USER_BUSY_MS 1000    /* a worker's wait for the user database another process writes */
+#define RMT_USER_BUSY_MS 10000   /* a worker's wait for the user database another process writes: off the loop */
 #define RMT_BACKGROUND_MS 500LL  /* a tick or keeping job queued this long goes before the phones' commands */
 
 /* The most work one phone message may do in the journals, and for how long: past either its
@@ -5091,7 +5091,7 @@ enum { RMT_ROW_SEEN, RMT_ROW_WRITE, RMT_ROW_DELETE, RMT_ROW_ADD };
 typedef struct {
     int op, rc;
     rmt_device d;
-    rmt_device was; /* RMT_ROW_WRITE of a subscription: the device as it was, to put back */
+    int tries;      /* RMT_ROW_WRITE of a subscription: writes tried so far */
     char err[256];
     unsigned offer; /* RMT_ROW_ADD: the offer it answers (st->offer_serial) */
 } rmt_rowjob;
@@ -5177,18 +5177,23 @@ static void rmt_push_apply(rmt_dev *d, const rmt_device *src) {
     d->push_hold_ms = 0;
 }
 
-/* push from the phone, its row written: in memory since the message came; put back if the write
- * failed, unless the phone sent another meanwhile. */
+/* push from the phone, its row written. Its choice is in force since the message came, and stays:
+ * a write that failed (the user database held by another process past the busy wait) is tried
+ * again, up to 5 times, unless the phone sent another choice meanwhile; never put back, which
+ * would notify a phone that asked not to be. */
 static void rmt_push_set_done(rmt_state *st, rmt_job *jb) {
     rmt_rowjob *r = jb->ctx;
     rmt_dev *d = rmt_job_dev(st, jb);
-    if (!d || r->rc == 0) {
+    rmt_job *again;
+    if (!d || r->rc == 0 || strcmp(d->d.endpoint, r->d.endpoint) != 0 || strcmp(d->d.notify, r->d.notify) != 0) {
         return;
     }
-    rmt_error(st, d, NULL, "failed", r->err);
-    if (strcmp(d->d.endpoint, r->d.endpoint) == 0 && strcmp(d->d.notify, r->d.notify) == 0) {
-        rmt_push_apply(d, &r->was);
+    if (r->tries >= 4 || !(again = rmt_row_job(st, d, RMT_ROW_WRITE, &d->d, rmt_push_set_done, "writing a phone's subscription"))) {
+        rmt_log(stderr, "pic remote: cannot save %s's notifications (in force until pic remote stops): %s\n", d->d.name, r->err);
+        return;
     }
+    ((rmt_rowjob *)again->ctx)->tries = r->tries + 1;
+    rmt_job_add(st, again);
 }
 
 /* ---- notifications (section 5) ------------------------------------------------------------ */
@@ -5653,8 +5658,7 @@ static void rmt_push_set(rmt_state *st, rmt_dev *d, const char *payload) {
             rmt_error(st, d, NULL, "failed", "out of memory");
             return;
         }
-        ((rmt_rowjob *)jb->ctx)->was = d->d; /* put back if the write fails */
-        rmt_push_apply(d, &nd);
+        rmt_push_apply(d, &nd); /* the phone's choice holds; a failed write is tried again (rmt_push_set_done) */
         rmt_job_add(st, jb);
     }
 }
