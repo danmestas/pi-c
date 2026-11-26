@@ -11,10 +11,11 @@ Typed in the terminal interface's editor. `/` opens the command menu: Tab comple
 | `/thinking` | [level] | set the thinking level |
 | `/tree` | | navigate the conversation tree (switch branches) |
 | `/new` | | start a new conversation |
-| `/resume` | [ID] | resume another conversation; in its picker `d` deletes, Space marks, `u` undoes |
+| `/resume` | [ID] | resume another conversation; in its picker `d` deletes, Space marks, `u` undoes, `a` archives |
 | `/delete` | [ID or NAME] | delete this conversation, or another ([deleting](../manual/sessions.md#deleting)) |
 | `/restore` | [ID or NAME] | bring back the conversation deleted last, or that one |
 | `/trash` | | list the deleted conversations; Enter restores one |
+| `/archived` | | list the archived conversations; Enter resumes one, `a` unarchives it |
 | `/name` | NAME | name this conversation |
 | `/session` | | show this conversation's info and stats |
 | `/rewind` | | go back to an earlier message: restore the conversation, the files, or both (Esc Esc) |

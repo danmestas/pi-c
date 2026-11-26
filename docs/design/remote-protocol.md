@@ -86,7 +86,8 @@ file. The relay's address is the setting `remote.relay`.
 pic's static public key, the mailbox id, the channel token, the device id, pic's VAPID public key
 and pic's name. `CryptoKey` objects are stored by structured clone; the private key's bytes never
 exist in script. A second store, `outbox`, holds commands not yet answered (section 4). Conversation content and cursors are held in memory only and are gone when the
-page closes.
+page closes. The phone page also keeps bounded, sealed copies of the list and recent history for
+offline reading; they carry no sync cursor and are never used to resume the protocol.
 
 ### Unpairing
 
@@ -398,7 +399,7 @@ receiver does not know are ignored; a `type` it does not know is answered with
 
 | `type` | Members | Meaning |
 |---|---|---|
-| `sessions` | `payload` optional | send the list of conversations, and again when it changes; with `{"workspace":W}`, once, every conversation of that workspace |
+| `sessions` | `payload` optional | send the list of conversations, and again when it changes; with `{"workspace":W}`, once, every conversation of that workspace; with `"archived":true`, archived conversations too (Amendments) |
 | `sync` | `session`, `seq`, `key` | follow this conversation from after `seq`; -1: from the start of its latest request. `key` names this follow (below) |
 | `fetch` | `session`, `payload` | `{"after":A,"to":B}`: the events in `(A, B]`; `{"before":X,"limit":N}`: the `N` entries before `X` |
 | `command` | `session`, `key`, `payload` | a Pi RPC command |
@@ -412,7 +413,7 @@ receiver does not know are ignored; a `type` it does not know is answered with
 
 | `type` | Members | Meaning |
 |---|---|---|
-| `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","running","seq","title","preview","state"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}],"features":["images"]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}`. `title`, `preview` and `state` are optional (below) |
+| `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","startedMs","running","seq","title","preview","state","archived"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}],"features":["images"]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}`. `title`, `preview`, `state` and `archived` are optional (below) |
 | `event` | `session`, `seq`, `key`, `origin`, `payload` | a Pi event rebuilt from committed rows |
 | `sync` | `session`, `seq`, `key`, `payload` | a mark: the phone has everything through `seq`; `{"running":BOOL,"earlier":SEQ}`, `earlier` absent when the follow shows the first request |
 | `fetch` | `session`, `seq`, `payload` | the end of a `fetch`: `{"done":true}` |
@@ -585,6 +586,7 @@ abort, a day for a follow-up.
 | `set_credential` | pic's: the conversation's next requests go with that key of the model's provider, held as `set_model` is; with `persist`, the provider's saved key (`pic auth use`) | amendment, 2026-11-24 |
 | `compact` | `pic compact --now` in a process of its own; refused while a request runs | 2 |
 | `delete_session`, `restore_session` | pic's own, not Pi's: the conversation deleted (hidden from every list) or brought back, as `pic sessions delete` and `restore` do; deleting a running one is refused | amendment, 2026-11-24 |
+| `archive_session`, `unarchive_session` | pic's own, not Pi's: the conversation out of the lists until it is unarchived or sent a message, or back, as `pic archive` and `unarchive` do | amendment, 2026-11-26 |
 | `clear_queue`, `cycle_model`, `cycle_thinking_level`, `set_steering_mode`, `set_follow_up_mode`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`, `bash`, `abort_bash`, `fork`, `clone`, `rewind` | the inbox, each added there as grapevine adds commands | later |
 | `switch_session` | not carried: the envelope's `session` selects the conversation | |
 | `export_html`, `extension_ui_response`, `login`, `logout`, `get_auth_status` | not carried; answered `not_available` | |
@@ -1130,6 +1132,27 @@ matches these.
   the row at once, offers Undo (a `restore_session`) for a few seconds, and puts the row back when
   the delete is refused; an older pic answers `error` `not_available`, and the page says to update
   pic on the computer.
+- `startedMs` (2026-11-26): a conversation in `sessions`, in the list and in a workspace's, carries
+  `startedMs`, when it began (milliseconds since the epoch), beside `lastMs`, its last activity. It
+  never changes, so two conversations with the same title are told apart by it. Tier: client.
+  Clock: none. Record: `pic_session.created_ms`. Default: on.
+- `archive_session` and `unarchive_session` (2026-11-26), pic's own commands: `command` to a `W/C`
+  with payload `{"type":"archive_session"}` or `{"type":"unarchive_session"}`, answered with a Pi
+  response line whose `data` is the conversation's row, `{"session":W/C,"archived":BOOL,
+  "archivedMs":MS}` (`archivedMs` `null` when not archived). Both are idempotent. An archived
+  conversation is left out of `sessions` and of a workspace's `sessions`, unless that `sessions`
+  carries `"archived":true`: then archived ones are listed too, each with `"archived":true`
+  (absent on the rest). A prompt to an archived conversation, from anywhere, unarchives it. An
+  older pic answers `error` `not_available`. Tier: client. Clock: none. Record: `pic_archive`.
+  Default: on.
+- `rename_device` (2026-11-26): up `{"type":"rename_device","payload":{"device":ID,"name":N}}`,
+  from any paired phone for any paired device, since every one is the same person's. `N` follows
+  the rules of a pairing's name: control characters are taken out, other characters pic will not
+  show become `?`, it is trimmed, and it is 1 to 64 bytes; otherwise `error` `bad_message`, and
+  an unknown device `error` `no_device`. pic writes the device's row and sends `devices` to every
+  phone with a session. Later `ask_settled` say the new name in `by.device`; `by.deviceId` is
+  unchanged. The terminal's device list shows it too. Tier: client. Clock: none. Record: device
+  table. Default: on.
 - The phone orders its commands per conversation, keeps unanswered ones in an IndexedDB outbox,
   and sends typed text as `prompt` with `streamingBehavior` (section 4).
 - Up `push` carries `notify`, `all` or `remote`, the device's own choice; pic applies it with
@@ -1205,7 +1228,8 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     {"kind","device","deviceId"}}}`, `kind` `terminal`, `phone`, `attach`, `rpc`, `expired` or
     `cancelled` (its asker stopped waiting), `device` the answering phone's name, and `deviceId` its
     pairing's id, `remote:` and the id `pic remote devices` lists; both are `null` unless `kind` is
-    `phone`. Two phones can share a name, never an id, so a page tells its own answer by `deviceId`.
+    `phone`. Two phones can share a name, never an id. A page may tell its own answer by
+    `deviceId`, or by its answer's reply.
     A confirm's `value` is `true` or `false`, as it was answered.
   - `get_state` carries `asks`, the conversation's open questions, and `settledAsks`, those settled
     while the run waiting on them is still running (`ask_settled`'s payloads).
@@ -1244,6 +1268,7 @@ Up, on a confirmed session:
 | `pair_deny` | none | refuses, or withdraws the offer |
 | `devices` | none | asks for the list of paired devices |
 | `unpair_device` | `{"device":ID}` | unpairs that device; ID is `b64u` of its 16-byte id |
+| `rename_device` | `{"device":ID,"name":N}` | renames that device, any paired one; ID as for `unpair_device`, or `remote:` and it (the `deviceId` of `ask_settled`) (Amendments) |
 | `unpair_all` | none | unpairs every device, this one included |
 
 Down:
@@ -1253,7 +1278,7 @@ Down:
 | `pair_offer` | `{"url","expires"}` | the offer's address (section 2's QR code), `expires` in Unix seconds |
 | `pair_request` | `{"name","code"}` | the new device has made the handshake and sent `pair_ready`; sent again on each new session of the asking phone while it waits |
 | `pair_end` | `{"result"[, "name", "device"]}` | the offer is over: `paired`, `refused`, `expired`, `failed` (5 first messages did not verify, or the relay refused), `busy` (another offer is open), `off` (the setting), `full` (8 devices) |
-| `devices` | `{"devices":[{"id","name","pairedMs","seenMs","self"}]}` | the answer to `devices`, and after each pairing or unpairing to every phone that has asked for it in its session |
+| `devices` | `{"devices":[{"id","name","pairedMs","seenMs","self"}]}` | the answer to `devices`, and after each pairing or unpairing to every phone that has asked for it in its session; after a rename, to every phone with a session |
 
 An unpaired device gets `unpaired`, as from the terminal. An old pic answers `error` `unknown_type`
 to each of these; the page then says the computer's pic is too old to add a device from a phone.

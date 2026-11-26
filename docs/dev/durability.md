@@ -189,6 +189,14 @@ anything else, in every conversation whose lease is free; one a live pic holds i
 | a restore started, not done | finished by the conversation's next owner, outside any transaction: a file already as the restore leaves it counts as restored, one still as it found it is written, any other is left alone; then the folders its deleted files made, if empty, then its fork, once |
 | a restore's bytes stored, no restore journaled | nothing to finish: the bytes are unnamed, and `pic prune` drops them once an hour has passed |
 
+## Archived conversations
+
+An archived conversation is a `pic_archive(session_id, archived_ms)` row, a table of its own, so no
+schema version: `pic_open` makes it, `pic_archive_set` too (a journal `pic remote` opened narrowly
+may not have it), and a reader that may find none asks `pic_archive_known` first. Archiving and
+unarchiving each commit alone. A request admitted into an archived conversation deletes its row in
+the admission's transaction.
+
 ## Deleted conversations
 
 A deleted conversation is a `pic_trash` row, committed alone; restoring removes it. Its purge (30

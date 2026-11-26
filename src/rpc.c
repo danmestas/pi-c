@@ -1147,6 +1147,28 @@ static void rpc_auth_status(const char *line) {
     sqlite3_free(data);
 }
 
+/* archive_session and unarchive_session (pic's): SESSION (an id, a unique prefix or a name), else
+ * the current conversation, out of the default lists or back; data {session, archived, archivedMs}. */
+static void archive_session(pic_store *s, const char *line, const char *type) {
+    char *session = jtext(line, "$.session"), id[64], title[160], *q = NULL, *data = NULL;
+    const char *target = session && *session ? session : R.sid[0] ? R.sid : NULL;
+    long long when = 0;
+    if (!target) {
+        fail(line, type, "No conversation to archive");
+    } else if (pic_archive_set(s, target, strcmp(type, "archive_session") == 0, id, sizeof id, title, sizeof title, &when) != 0) {
+        fail(line, type, s->err);
+    } else if (!(q = quote(id)) ||
+               !(data = when ? sqlite3_mprintf("{\"session\":%s,\"archived\":true,\"archivedMs\":%lld}", q, when)
+                             : sqlite3_mprintf("{\"session\":%s,\"archived\":false,\"archivedMs\":null}", q))) {
+        fail(line, type, "out of memory");
+    } else {
+        ok(line, type, data);
+    }
+    sqlite3_free(data);
+    free(q);
+    free(session);
+}
+
 static void set_session_name(pic_store *s, const char *line) {
     char *name = jtext(line, "$.name"), *trimmed = name ? sqlv("SELECT trim(?1, ' ' || char(9, 10, 13))", name, NULL) : NULL;
     if (!trimmed || !*trimmed) {
@@ -1254,7 +1276,8 @@ static int immediate(const char *type) {
                                         "get_entries", "get_tree", "set_model", "cycle_model",
                                         "set_thinking_level", "cycle_thinking_level", "set_steering_mode",
                                         "set_follow_up_mode", "set_auto_compaction", "set_auto_retry", "abort_retry",
-                                        "set_session_name", "export_html", "login", "logout", "unlock", "extension_ui_response"};
+                                        "set_session_name", "archive_session", "unarchive_session", "export_html", "login",
+                                        "logout", "unlock", "extension_ui_response"};
     const pic_rpc_command *c = component_command(type);
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
         if (strcmp(type, names[i]) == 0) {
@@ -1971,6 +1994,8 @@ static void with_journal(const char *line, const char *type) {
         get_tree(s, line);
     } else if (strcmp(type, "set_session_name") == 0) {
         set_session_name(s, line);
+    } else if (strcmp(type, "archive_session") == 0 || strcmp(type, "unarchive_session") == 0) {
+        archive_session(s, line, type);
     } else if (strcmp(type, "export_html") == 0) {
         export_html(s, line);
     } else if (strcmp(type, "prompt") == 0) {
