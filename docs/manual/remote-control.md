@@ -348,8 +348,14 @@ While `pic remote` runs, it fires the loops of every workspace it serves, so the
 terminal closed. The list says how many loops a conversation has; in the conversation, each loop
 shows when it runs next, its runs and what they cost, with Pause or Resume and Stop.
 
-There is no notification when a request is waiting for an answer from you: questions answered from
-the phone are not built yet, and that notification comes with them.
+### Questions on the phone
+
+When a conversation waits on an answer from you ([questions](questions.md)), such as a loop the
+model wants to start, the phone shows the question as a card with its answers and sends a
+notification ("*conversation* needs your answer"; the question itself stays off the lock screen),
+and the list puts the conversation under the ones that need you. The first answer from anywhere
+counts: when the terminal or another phone answered first, the phone says so and shows that
+answer.
 
 ### Unpairing
 

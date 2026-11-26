@@ -22,6 +22,8 @@
  *               without a word); they stay open
  *   deaf        the open mailbox streams keep their keepalive but get no more records, which
  *               are held for a new stream (a reader the relay no longer writes to)
+ *   life?MS     ends pic's mailbox stream cleanly once it has been open MS (0: never), as the
+ *               Worker ends every stream after 60 to 90 s
  * Environment: FAKE_RELAY_PORT binds that port (to restart a killed relay where it was);
  * FAKE_RELAY_STATE keeps the mailboxes and channels in that file, as the Worker keeps them in
  * storage (held records are memory only, so a restart is a gap); FAKE_RELAY_BEAT_MS is the
@@ -86,6 +88,7 @@ typedef struct {
     unsigned long long sent; /* the last record id this stream sent */
     long long beat_ms;
     int deaf; /* /_test/deaf: keepalives only */
+    long long opened_ms; /* when its stream began */
     int closing;
 } conn;
 
@@ -95,7 +98,7 @@ static conn conns[MAX_CONN];
 static unsigned long long next_id = 1, first_id = 1;
 static const char *invite;
 static int drop_down, dup_up;
-static long long beat_ms = 15000, down_until, mute_until;
+static long long beat_ms = 15000, down_until, mute_until, life_ms;
 static const char *state_file;
 
 static long long now_ms(void) {
@@ -349,6 +352,7 @@ static void start_stream(conn *c, int kind, int mb, const unsigned char *ch, con
         }
     }
     c->stream = kind;
+    c->opened_ms = now_ms();
     c->mb = mb;
     if (ch) {
         memcpy(c->ch, ch, 16);
@@ -519,6 +523,9 @@ static void handle(conn *c, const char *method, const char *path, const char *he
                     conns[i].outlen = 0; /* cut, not ended: nothing more is sent */
                 }
             }
+            reply(c, 204, "No Content", NULL, NULL);
+        } else if (strncmp(act, "life?", 5) == 0) {
+            life_ms = atoll(act + 5);
             reply(c, 204, "No Content", NULL, NULL);
         } else if (strcmp(act, "deaf") == 0) {
             for (int i = 0; i < MAX_CONN; i++) {
@@ -906,6 +913,10 @@ int main(int argc, char **argv) {
             conn *c = &conns[i];
             if (c->fd < 0) {
                 continue;
+            }
+            if (life_ms && c->stream == ST_MAILBOX_UP && !c->closing && now - c->opened_ms >= life_ms) {
+                c->closing = 1; /* ended, not cut: what is queued goes first */
+                stream_lost(c);
             }
             if (c->stream != ST_NONE && now >= mute_until) {
                 if (!c->deaf) {

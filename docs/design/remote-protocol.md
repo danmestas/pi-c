@@ -1173,6 +1173,43 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
 - Images (section 4): `features` in `sessions`; `images` in a phone's `prompt`; image parts in a
   person's message without their bytes; up and down `image`. Readers acknowledge as they read, and
   a `POST` with no records only acknowledges (sections 3 and 6).
+- Questions (2026-11-25, [questions](../manual/questions.md)): a conversation that waits on a
+  person (a loop or goal the model asked for, and later a permission) has a question, durable in
+  pic's journal, which any surface answers once. Tier: core (`src/ask.c`). Clock: durability.
+  Record: `pic_ask`. Default: on. `features` in `sessions` lists `asks`; an older pic answers the
+  command below `not_available`, and the page shows no questions.
+  - Down `ask`, to every phone with a confirmed session when a question is asked, and every open
+    one at the start of each session: `{"type":"ask","session":S,"payload":{"id","kind","title",
+    "createdMs","expiresMs","state"}}`, with `body`, `options`, `placeholder` and `wake` when they
+    apply. `id` is 22 characters of random base64url, unique across conversations and computers.
+    `kind` is `confirm`, `select` (with `options`) or `input` (with `placeholder`); `wake` names the
+    loop or goal (`L1`) whose OK it asks.
+  - Options are `[{"label","destructive","default"}]`, in pic's order and of equal weight, except
+    that one may carry `destructive: true` and at most one `default: true`.
+  - Limits: a title has at most 120 characters, a body 2,000, a label 60, and a select at most 10
+    options; pic cuts a longer text before it sends it. A text answer has at most 4,000 characters.
+  - Up: the command `{"type":"answer","id":ID,"value":V}` under the key `ask-ID`. `V` is `true` or
+    `false` to a confirm, one of the labels to a select, text to an input, or `null` to dismiss it.
+    The first answer from any surface stands, committed before it is answered. The response's
+    `data` is `{"result","id","value","by"}`: `result` `answered`, `already_answered` (another
+    answer stood first, or the question was withdrawn) or `expired` (it timed out unanswered),
+    with the answer that stands and who gave it. A resend of the key from the same device returns
+    the original result. Two phones sending the same key send two commands: the first wins and the
+    second gets `already_answered`. An answer over a limit is `error` `bad_command`. A question not
+    of that conversation (`no_ask`) and a value that is not an answer to it (`bad_answer`) are the
+    response's `success: false` with `error` a sentence; `busy` as for any command.
+  - Down `ask_settled` to every phone with a confirmed session when a question closes, so every
+    surface shows the outcome: `{"type":"ask_settled","session":S,"payload":{"id","value","by":
+    {"kind","device"}}}`, `kind` `terminal`, `phone`, `attach`, `rpc`, `expired` or `cancelled`
+    (its asker stopped waiting), and `device` the phone's name, or `null`.
+  - `get_state` carries `asks`, the conversation's open questions, and `settledAsks`, those settled
+    while the run waiting on them is still running (`ask_settled`'s payloads).
+  - A conversation in `sessions` carries `asks`, how many questions it has open (absent for none),
+    and is then `attention` whether or not it runs, so a page lists it under "Needs you" without
+    fetching each conversation.
+  - A new question is one notification (section 5) whose `B` is pic's fixed text, `T needs your
+    answer` with `T` the conversation's title, never the question's own words, so nothing it says
+    reaches a lock screen. A loop's OK is told this way, not as "needs you".
 
 ### Pairing from a paired phone
 

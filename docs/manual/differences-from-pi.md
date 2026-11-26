@@ -125,7 +125,8 @@ Where pic differs: a session is a conversation in the journal, so `sessionFile` 
 `switch_session` takes a conversation id (or a file `pic export --pi` wrote) as `sessionPath`, and
 `get_entries` and `get_tree` cover the conversation's own path; a model or thinking change applies
 from the next request; `set_auto_retry` is saved as Pi's `retry.enabled`, which only RPC mode reads.
-pic has no extensions, so `extension_ui_response` is answered with an error that says so. Pi has no
+pic has no extensions; `extension_ui_response` answers one of pic's own questions
+([questions](questions.md)) by its id, and `get_asks` lists them. Pi has no
 RPC commands for credentials; pic's `login` runs the browser sign-in (its messages on stderr,
 nothing pasted), `logout` removes a credential, and `get_auth_status` lists them; `get_credentials`
 and `set_credential` list a provider's keys with their state and pick one. pic never asks for the

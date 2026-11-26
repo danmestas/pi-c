@@ -668,7 +668,8 @@ printf 'PASS: pic remote killed before or after a command'"'"'s commit: the phon
 
 # pic remote status: running, connected, the phones counted without the passphrase.
 env -u PIC_TEST_PASSPHRASE "$PIC" remote status > "$T/status.out" 2>&1 || fail "status: $(cat "$T/status.out")"
-grep -qF "pic remote is running (pid $RP): connected to $BASE; 2 phones paired" "$T/status.out" || fail "status: $(cat "$T/status.out")"
+grep -qE "pic remote is running \(pid $RP\): connected to $BASE, stream open since [0-9]{2}:[0-9]{2}:[0-9]{2}, 0 recycles; 2 phones paired" "$T/status.out" ||
+    fail "status: $(cat "$T/status.out")"
 env -u PIC_TEST_PASSPHRASE "$PIC" remote status --json > "$T/status.json"
 grep -qF '"running":true' "$T/status.json" && grep -qF '"state":"connected"' "$T/status.json" && grep -qF '"devices":2' "$T/status.json" ||
     fail "status --json: $(cat "$T/status.json")"
@@ -754,6 +755,40 @@ kill "$RP"
 gone "$RP"
 remote
 printf 'PASS: pic remote lets go of a journal a newer pic waits to migrate, and serves it again after\n'
+
+# The relay ends every stream after a while: a clean end of one that lasted (30 s; the seam makes it
+# 1 s here, and the relay ends them after 1.5 s) is a recycle, reconnected at once with no line and
+# no attempt counted, and pic remote status says when the stream opened and how many recycles. A
+# stream that comes back after more than 10 s is logged.
+kill "$RP"
+gone "$RP"
+export PIC_TEST_RC_RECYCLE_MS=1000
+remote
+unset PIC_TEST_RC_RECYCLE_MS
+ctl 'life?1500'
+i=0
+until "$PIC" remote status --json > "$T/recycle.json" && [ "$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/recycle.json'), '\$.recycles') >= 2")" = 1 ]; do
+    i=$((i + 1)); [ "$i" -lt 300 ] || fail "recycle: $(cat "$T/recycle.json")"; sleep 0.1
+done
+ctl 'life?0'
+grep -qF 'the stream ended' "$RO" && fail "recycle: logged: $(grep -F 'the stream ended' "$RO")"
+[ "$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/recycle.json'), '\$.attempts')")" = 0 ] || fail "recycle: attempts: $(cat "$T/recycle.json")"
+await "$HOME/.pic/remote.status" '"state":"connected"'
+"$PIC" remote status --json | grep -qE '"streamOpenedAt":"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"' || fail "recycle: opened: $("$PIC" remote status --json)"
+"$PIC" remote status | grep -qE 'connected to .*, stream open since [0-9]{2}:[0-9]{2}:[0-9]{2}, [0-9]+ recycles;' || fail "recycle: status: $("$PIC" remote status)"
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "session":"$SESS"
+EOS
+done_ok $PR "recycle: the phone"
+ctl 'down?11000'
+await "$RO" 'the stream reopened '
+grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}.*pic remote: the stream reopened [0-9.]+ s after it ended' "$RO" > /dev/null || fail "recycle: slow: $(grep -F 'reopened' "$RO")"
+grep -qF 'the stream ended' "$RO" || fail "recycle: the cut stream was not logged"
+kill "$RP"
+gone "$RP"
+remote
+printf 'PASS: a stream the relay ends after it lasted is reconnected quietly and counted; a slow way back is logged\n'
 
 # A workspace an older pic last used and no pic has open: pic remote updates its journal itself when
 # it starts, and serves it, with nothing for the phone to press.
@@ -1257,7 +1292,7 @@ PNG_B64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH
 GIF_B64='R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
 script "$T/ph1" <<EOS
 send {"type":"sessions"}
-expect "features":["images"]
+expect "features":["images","asks"]
 send {"type":"sync","session":"$SESSI","seq":-1}
 expect "running":false
 cmd k-img-bad-00000001 {"type":"command","session":"$SESSI","key":"k-img-bad-00000001","payload":{"type":"prompt","message":"not one","images":[{"type":"image","data":"aGVsbG8=","mimeType":"image/png"}]}}
@@ -1461,7 +1496,7 @@ printf 'PASS: a subscription the push service says is gone ends; nothing more is
 # stops one; one of another conversation is refused; a loop that comes to need a person is one
 # notification.
 mkdir "$T/plog2"
-"$SERVER" "$T/pport2" "$T/plog2" 300 status:201:- status:201:- status:201:- &
+"$SERVER" "$T/pport2" "$T/plog2" 300 status:201:- status:201:- status:201:- status:201:- status:201:- &
 bg $!
 i=0; until [ -s "$T/pport2" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "push service 2 did not start"; sleep 0.05; done
 EP2="http://127.0.0.1:$(cat "$T/pport2")/push/ph1"
@@ -1513,6 +1548,50 @@ sleep 1.5
 [ "$(ls "$T/plog2" | grep -c '\.req$')" = 2 ] || fail "loops: $(ls "$T/plog2") pushes, not 2"
 pic check > /dev/null || fail "loops: integrity"
 printf 'PASS: pic remote fires loops with the terminal closed; the phone lists, pauses, resumes and stops them; one that needs you is a notification\n'
+# Asks (docs/dev/asks.md): a question the conversation waits on reaches the phone as an ask record
+# and one notification in pic's own words; the list counts it and marks the row attention;
+# get_state carries it. The phone answers with the command answer under the key ask-ID: an answer
+# that is not one is bad_command, the first answer is answered and a resend of its key gets the
+# same, a later one already_answered with the one that stands; every phone hears ask_settled with
+# who answered. A question that expires unanswered is ask_settled as expired.
+NOW=$(($(date +%s) * 1000))
+AID=askaskaskaskaskaskask1
+q "INSERT INTO pic_ask(id, ask_key, session_id, kind, title, spec, created_ms, expires_ms, state, version) VALUES('$AID', 'test:1', '$SIDL', 'select', 'Which branch?', '{\"options\":[{\"label\":\"main\",\"default\":true},{\"label\":\"dev\"}]}', $NOW, $NOW + 600000, 'open', (SELECT coalesce(max(version), 0) + 1 FROM pic_ask))"
+await "$T/plog2/3.req" 'Content-Length'
+"$PHONE" "$T/ph1" pushread "$T/plog2/3.req" | grep -qF '"body":"loop from the remote needs your answer"' ||
+    fail "asks: push: $("$PHONE" "$T/ph1" pushread "$T/plog2/3.req")"
+script "$T/ph1" <<EOS
+seen {"type":"ask","session":"$SESSL","payload":{"id":"$AID","kind":"select","title":"Which branch?"
+seen "options":[{"label":"main","default":true},{"label":"dev"}]
+send {"type":"sessions"}
+expect "state":"attention","workspaceName":"$(basename "$WS")","asks":1}
+cmd k-ask-state-000001 {"type":"command","session":"$SESSL","key":"k-ask-state-000001","payload":{"type":"get_state"}}
+expect "asks":[{"id":"$AID",
+send {"type":"command","session":"$SESSL","key":"k-ask-answer-00000","payload":{"type":"answer","id":"nosuchquestionatall000","value":"dev"}}
+expect "command":"answer","success":false,"error":"no such question in this conversation"
+send {"type":"command","session":"$SESSL","key":"k-ask-answer-00001","payload":{"type":"answer","id":"$AID","value":"other"}}
+expect "command":"answer","success":false,"error":"a select is answered with one of its labels"
+send {"type":"command","session":"$SESSL","key":"k-ask-answer-00002","payload":{"type":"answer","id":"$AID","value":"$(printf 'z%.0s' $(seq 1 4001))"}}
+expect "code":"bad_command"
+send {"type":"command","session":"$SESSL","key":"ask-$AID","payload":{"type":"answer","id":"$AID","value":"dev"}}
+expect "command":"answer","success":true,"data":{"result":"answered","id":"$AID","value":"dev","by":{"kind":"phone","device":"Phone One"}}
+send {"type":"command","session":"$SESSL","key":"ask-$AID","payload":{"type":"answer","id":"$AID","value":"dev"}}
+expect "command":"answer","success":true,"data":{"result":"answered","id":"$AID","value":"dev","by":{"kind":"phone","device":"Phone One"}}
+send {"type":"command","session":"$SESSL","key":"k-ask-answer-00003","payload":{"type":"answer","id":"$AID","value":"main"}}
+expect "data":{"result":"already_answered","id":"$AID","value":"dev","by":{"kind":"phone","device":"Phone One"}}
+seen {"type":"ask_settled","session":"$SESSL","payload":{"id":"$AID","value":"dev","by":{"kind":"phone","device":"Phone One"}}}
+EOS
+done_ok $PR "asks: phone"
+[ "$(q "SELECT state, answer, answered_by LIKE 'remote:%' FROM pic_ask WHERE id = '$AID'")" = 'answered|"dev"|1' ] || fail "asks: row: $(q "SELECT * FROM pic_ask WHERE id = '$AID'")"
+NOW=$(($(date +%s) * 1000))
+q "INSERT INTO pic_ask(id, ask_key, session_id, kind, title, created_ms, expires_ms, state, version) VALUES('askaskaskaskaskaskask2', 'test:2', '$SIDL', 'confirm', 'Soon gone?', $NOW, $NOW + 2000, 'open', (SELECT max(version) + 1 FROM pic_ask))"
+script "$T/ph1" <<EOS
+seen {"type":"ask_settled","session":"$SESSL","payload":{"id":"askaskaskaskaskaskask2","value":null,"by":{"kind":"expired","device":null}}}
+EOS
+done_ok $PR "asks: expired"
+sleep 1.5
+[ "$(ls "$T/plog2" | grep -c '\.req$')" = 4 ] || fail "asks: $(ls "$T/plog2") pushes, not 4"
+printf 'PASS: a question reaches the phone as an ask and a notification, is counted in the list and in get_state, and is answered once from the phone; every phone hears how it settled\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 
