@@ -58,6 +58,7 @@
 #define RMT_QUIET_MS 120000LL     /* no record this long while a phone is on screen (it pings each minute): reconnect */
 #define RMT_OPEN_FAILS 3          /* records in a row that do not open end a session */
 #define RMT_TALLY_MS 10000LL      /* a kind of drop or reset is logged at most this often */
+#define RMT_LOCK_WAIT_MS 5000     /* how long a starting pic remote waits for its lock to come free */
 #define RMT_BUSY_MS 250           /* the longest the loop waits for a journal another pic is writing */
 #define RMT_STALL_MS 10000LL      /* a loop tick this long is a stall: logged, and status says so */
 #define RMT_PAGE 200              /* the most journal entries one follow pass sends; the rest next tick */
@@ -5445,7 +5446,14 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
         (void)alarm((unsigned)atoi(getenv("PIC_TEST_RC_DEADLINE_S"))); /* kept across a restart's exec */
     }
 #endif
-    if ((lock = rmt_lock()) < 0) {
+    /* Held by someone for a moment is not held by a second pic remote: every pic remote status,
+     * /rc and terminal footer tries this lock for an instant to see whether one runs, and a
+     * restart's exec leaves it free while the new image starts. Waited for up to RMT_LOCK_WAIT_MS. */
+    for (int waited = 0; (lock = rmt_lock()) == -2 && waited < RMT_LOCK_WAIT_MS; waited += 50) {
+        struct timespec ts = {0, 50000000L};
+        (void)nanosleep(&ts, NULL);
+    }
+    if (lock < 0) {
         rmt_log(stderr, "%s",
                 lock == -2 ? "pic remote: one is already running for this user\n" : "pic remote: cannot take ~/.pic/remote.lock\n");
         return lock == -2 && mode == RMT_LOGIN ? 0 : 1;
