@@ -729,6 +729,33 @@ gone "$RP"
 remote
 printf 'PASS: a newer pic installed over pic remote: status says it is older; it restarts itself when quiet, or on pic remote restart, and serves again\n'
 
+# Twenty restarts in a row while other processes ask whether pic remote runs (pic remote status
+# tries its lock for an instant, as /rc and every terminal's footer do all the time). A probe that
+# holds the lock across the restart's exec stands in for the unlucky one, holding it 100 ms
+# whenever it gets it: the new pic waits it out rather than exiting as a second one, and it is
+# running after each restart, in the same process.
+rm -f "$T/probe.stop"
+perl -e 'use Fcntl qw(:flock); use Time::HiRes qw(sleep); until (-e $ARGV[1]) { open(my $f, ">>", $ARGV[0]) or die;
+    if (flock($f, LOCK_EX | LOCK_NB)) { sleep 0.1; } close $f; sleep 0.005; }' "$HOME/.pic/remote.lock" "$T/probe.stop" &
+PROBE=$!
+bg $PROBE
+for k in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    before=$(grep -c 'pic remote: connected' "$RO")
+    "$PIC" remote restart > "$T/restart$k.out" 2>&1 || { touch "$T/probe.stop"; fail "restart $k: $(cat "$T/restart$k.out" "$T/remote$nr.err")"; }
+    i=0
+    until [ "$(grep -c 'pic remote: connected' "$RO")" -gt "$before" ]; do
+        i=$((i + 1))
+        kill -0 "$RP" 2> /dev/null || { touch "$T/probe.stop"; fail "restart $k: pic remote exited: $(tail -5 "$RO" "$T/remote$nr.err")"; }
+        [ "$i" -lt $TRIES ] || { touch "$T/probe.stop"; fail "restart $k: not connected again: $(tail -5 "$RO")"; }
+        sleep 0.05
+    done
+done
+touch "$T/probe.stop"
+gone "$PROBE"
+grep -qF 'one is already running' "$RO" "$T/remote$nr.err" && fail "restarts: refused itself: $(grep -F 'already running' "$RO" "$T/remote$nr.err")"
+kill -0 "$RP" 2> /dev/null || fail "restarts: pic remote is not running"
+printf 'PASS: twenty restarts while status is asked all along: pic remote is running after each\n'
+
 # A newer pic waiting to migrate a journal pic remote has open (an older pic remote: the seam
 # PIC_TEST_HOLDER_SCHEMA): it lets go of the journal, the migration goes ahead instead of failing,
 # and it serves the workspace again after.

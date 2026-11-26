@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-26
+
+- `pic remote restart`, and the restart after you install a newer pic, no longer sometimes leave `pic remote` stopped with "one is already running for this user".
+
 ## 2026-11-25
 
 - A phone is told which paired device answered a question, by its id as well as its name, so two phones with the same name can be told apart, and a yes or no is sent as `true` or `false` instead of `1` or `0`.
