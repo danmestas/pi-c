@@ -41,7 +41,7 @@ mode](../manual/rpc.md).
 | `get_last_assistant_text` | the last reply's text |
 | `set_session_name` | name the conversation |
 | `get_commands` | prompt templates and skills; pic adds a template's `argumentHint` and, given `contextWindow`, `skillsWarning`: what the skill listing's budget cuts |
-| `extension_ui_response` | answered with an error: pic has no extensions |
+| `extension_ui_response` | `id`, and `value`, `confirmed` or `cancelled`: answers the question with that id, as `answer_ask` does ([questions](../manual/questions.md)) |
 | `login` | `provider`: its subscription sign-in in the browser; messages on stderr, the redirect completes it; a locked store is opened with `unlock` first |
 | `logout` | `provider`: remove its stored sign-in or key, or pic's `label`: that key; `data.removed` |
 | `unlock` | pic's: `passphrase`: open the credential store (RPC never asks on a terminal); a store with no passphrase yet is made with it, and `data.created` is true |
@@ -88,4 +88,6 @@ mode](../manual/rpc.md).
 | `stop_wake` | pic's: `id`; it ends for good |
 | `approve_wake` | pic's: `id`: a loop or goal the model asked for (listed with `asking` true) starts, and the conversation is told |
 | `decline_wake` | pic's: `id`: it ends, declined, and the conversation is told |
+| `get_asks` | pic's: `session` (none: the conversation), `all` (every conversation's); `data.asks`, the questions waiting on a person, each `id`, `session`, `kind` (`confirm`, `select`, `input`), `title`, `body`, `options` (each `label`, `destructive`, `default`), `placeholder`, `createdMs`, `expiresMs`, `state`, `version`, and `wake` (`L1`) for a loop's or goal's OK ([questions](../manual/questions.md)) |
+| `answer_ask` | pic's: `ask` (its id), `value` (`true` or `false`, a label, text of at most 4,000 characters, or `null` to dismiss it), `by` (`terminal` from the terminal interface; else `rpc`); `data.result` `answered`, `already_answered` or `expired`, and `data.standing` (`state`, `value`, `answeredBy`) when not this answer |
 | `pause_wakes` | pic's: `session`: every loop of the conversation paused (`/stop`); `data.paused`, `data.wakes` |

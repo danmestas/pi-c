@@ -146,6 +146,10 @@ works beside the pic that runs it, the terminal included.
   `pic loop pause|resume|stop ID` acts on one (`L1`), and `pic loop approve|decline ID` answers one
   the model asked for; `pic loop fire` fires what is due now and
   starts its requests, as an open terminal and `pic remote` do on their own.
+- `pic answer [--json]`: the questions conversations here wait on a person for
+  ([questions](../manual/questions.md)), one a line: id, conversation, kind, title and options.
+  `pic answer ID VALUE` answers one; VALUE is `true`, `false`, one of the labels, or text. A
+  question answered already is refused with the answer that stands, and one that expired says so.
 - `pic monitor [--session ID] [--done] [--restart] COMMAND`: a monitor
   ([monitors](../manual/loops.md#monitors)): COMMAND runs in the workspace, detached, and each new
   line it prints wakes the conversation (`--done`: once, when it exits). `pic loop` lists monitors
@@ -178,8 +182,10 @@ works beside the pic that runs it, the terminal included.
   remote` is running.
 - `pic remote status [--json]`: whether `pic remote` runs, its process, whether it is connected,
   reconnecting (the attempt, the next try, the last error) or stalled, how many phones are paired,
-  whether it starts at login, and whether it runs an older pic than the one installed (`stale`). No
-  passphrase.
+  whether it starts at login, and whether it runs an older pic than the one installed (`stale`).
+  Connected, it says when the relay stream opened ("stream open since HH:MM:SS", local time;
+  `streamOpenedAt` in UTC in JSON) and how many times the relay ended a stream that had lasted and
+  `pic remote` opened it again since it started (`recycles`). No passphrase.
 - `pic remote stop`: stop the running `pic remote` (one started by `/rc` too), waiting up to 10 s.
 - `pic remote restart`: have the running `pic remote` start again as the pic installed now, once it
   has finished what it is doing, waiting up to 30 s.

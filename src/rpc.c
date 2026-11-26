@@ -17,6 +17,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "ask.h"
 #include "commands.h"
 #include "cred.h"
 #include "hooks.h"
@@ -1903,6 +1904,39 @@ static void component_answer(pic_store *s, const char *line, const char *type, c
     free(call.data);
 }
 
+/* Pi's extension_ui_response, {id, value | confirmed | cancelled}, answers the ask with that id
+ * (ask.h) as answer_ask does. */
+static void ui_response(const char *line, const char *type) {
+    sqlite3_stmt *q = NULL;
+    char *ask = NULL;
+    if (sqlite3_prepare_v2(R.mem,
+                           "SELECT json_object('type', 'answer_ask', 'ask', CAST(json_extract(?1, '$.id') AS TEXT), 'value',"
+                           " CASE WHEN json_type(?1, '$.cancelled') = 'true' THEN json('null')"
+                           " WHEN json_type(?1, '$.confirmed') IN ('true', 'false') THEN json(json_type(?1, '$.confirmed'))"
+                           " ELSE json(?1 -> '$.value') END) WHERE json_valid(?1) AND json_type(?1, '$.id') = 'text'",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, line, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            ask = strdup((const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    if (!ask) {
+        fail(line, type, "no such question: get_asks lists them, each with its id");
+        return;
+    }
+    {
+        pic_rpc_call call;
+        if (component_call(&pic_answer_ask_rpc, NULL, ask, &call) != 0) {
+            fail(line, type, call.err);
+        } else {
+            ok(line, type, call.data);
+        }
+        free(call.data);
+    }
+    free(ask);
+}
+
 static void with_journal(const char *line, const char *type) {
     const pic_rpc_command *cmd = component_command(type);
     pic_store own, *s = R.cur;
@@ -2020,7 +2054,7 @@ static void command(const char *line) {
     } else if (strcmp(type, "get_auth_status") == 0) {
         rpc_auth_status(line);
     } else if (strcmp(type, "extension_ui_response") == 0) {
-        fail(line, type, "pic has no extensions, so there is no extension UI to answer");
+        ui_response(line, type);
     } else {
         component_answer(NULL, line, type, component_command(type));
     }

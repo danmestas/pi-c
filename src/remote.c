@@ -19,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "ask.h"
 #include "attach.h"
 #include "cred.h"
 #include "http.h"
@@ -62,6 +63,10 @@
 #define RMT_BUSY_MS 250           /* the longest the loop waits for a journal another pic is writing */
 #define RMT_STALL_MS 10000LL      /* a loop tick this long is a stall: logged, and status says so */
 #define RMT_PAGE 200              /* the most journal entries one follow pass sends; the rest next tick */
+#define RMT_ASKS 50               /* the most asks one look reads from a journal; the rest next tick */
+#define RMT_ASK_RING 64           /* the expired asks a journal remembers telling */
+#define RMT_RECYCLE_MS 30000      /* a stream this old that the relay ends cleanly is a recycle */
+#define RMT_SLOW_REOPEN_MS 10000  /* a stream back after longer than this is logged */
 #define RMT_BACKOFF_MAX_MS 60000LL
 #define RMT_JUMP_MS 10000LL       /* a tick this late, or a wall clock this far ahead: a sleep or a stop */
 #define RMT_LIVE_MS 250LL         /* at most one live value this often per phone */
@@ -705,6 +710,9 @@ typedef struct {
     atomic_int kick;      /* the loop saw a wake: drop this connection and reconnect at once */
     atomic_int state;     /* RMT_CONN_* */
     atomic_int attempts;  /* failed connections since the last one that worked */
+    atomic_llong opened_ms; /* wall ms the current stream opened, or 0 while there is none */
+    atomic_llong recycles;  /* streams the relay ended cleanly after RMT_RECYCLE_MS or more */
+    long long ended_ms;     /* mono ms the last stream ended (the stream's thread only), or 0 */
     atomic_llong retry_at; /* wall ms of the next try while waiting */
     char why[256];        /* the last failure, written before state changes */
     /* what the mailbox stream has read: the last event id, and records and bytes so far */
@@ -807,9 +815,25 @@ static int rmt_stream_head(void *ctx, const pic_http_resp *r) {
     }
     if (r->status == 200 && atomic_load(&s->state) != RMT_CONN_CONNECTED) {
         atomic_store(&s->attempts, 0);
+        atomic_store(&s->opened_ms, rmt_wall_ms());
         atomic_store(&s->state, RMT_CONN_CONNECTED);
+        if (s->mailbox && s->ended_ms && rmt_mono_ms() - s->ended_ms > RMT_SLOW_REOPEN_MS) { /* a slow way back is worth a line */
+            rmt_log(stdout, "pic remote: the stream reopened %.1f s after it ended\n", (double)(rmt_mono_ms() - s->ended_ms) / 1000);
+            (void)fflush(stdout);
+        }
+        s->ended_ms = 0;
     }
     return 0;
+}
+
+/* How long a stream lasts before a clean end of it by the relay is a recycle, not news. */
+static long long rmt_recycle_ms(void) {
+#ifdef PIC_FAULTS
+    if (getenv("PIC_TEST_RC_RECYCLE_MS")) { /* the tests' seam */
+        return atoll(getenv("PIC_TEST_RC_RECYCLE_MS"));
+    }
+#endif
+    return RMT_RECYCLE_MS;
 }
 
 static int rmt_idle_s(void) {
@@ -874,6 +898,18 @@ static void *rmt_stream_main(void *arg) {
         }
         if (rmt_mono_ms() - t0 >= 30000) {
             wait = 1000;
+        }
+        atomic_store(&s->opened_ms, 0);
+        if (!s->ended_ms) {
+            s->ended_ms = rmt_mono_ms() ? rmt_mono_ms() : 1;
+        }
+        /* The relay ends every stream after a while (60 to 90 s): a clean end of one that lasted is
+         * a recycle, reconnected at once, with no line and no attempt counted. */
+        if (!s->asked && rc == 0 && r.status == 200 && rmt_mono_ms() - t0 >= rmt_recycle_ms() && !atomic_load(&s->kick)) {
+            atomic_fetch_add(&s->recycles, 1);
+            atomic_store(&s->state, RMT_CONN_CONNECTING);
+            wait = 1000;
+            continue;
         }
         atomic_fetch_add(&s->attempts, 1);
         {
@@ -1456,7 +1492,7 @@ typedef struct {
     char id[64];
     char *name, *title, *preview;
     long long ms, seq;
-    int running, attention, loops;
+    int running, attention, loops, asks;
 } rmt_item;
 
 typedef struct {
@@ -1489,6 +1525,13 @@ typedef struct {
      * a loop that comes to need a person is told once (and a restart repeats nothing) */
     long long wake_at, wake_seen;
     int wake_init;
+    /* asks: the newest version told, and the data_version it was read at (rmt_ask_check) */
+    long long ask_version, ask_dv;
+    int ask_init;
+    /* asks that expired unanswered and were told so (rmt_ask_expiry), and when it last looked */
+    char ask_told[RMT_ASK_RING][PIC_ASK_ID_LEN + 1];
+    unsigned ask_told_at;
+    long long ask_expiry_ms;
 } rmt_journal;
 
 enum { CMD_INBOX = 1, CMD_PROMPT = 2, CMD_COMPACT = 3, CMD_DONE = 4 };
@@ -1638,6 +1681,34 @@ static void rmt_error(rmt_state *st, rmt_dev *d, const char *key, const char *co
                         3, key && *key ? key : NULL, code, message));
 }
 
+/* The paired devices' names by their b64u ids, as a JSON object (malloc'd): who answered. */
+static char *rmt_device_names(rmt_state *st) {
+    char *out = strdup("{}");
+    for (int i = 0; out && i < st->ndevs; i++) {
+        char *more;
+        if (!st->devs[i].alive) {
+            continue;
+        }
+        more = rmt_q("SELECT json_set(?1, '$.\"' || ?2 || '\"', ?3)", 3, out, st->devs[i].idb, st->devs[i].d.name);
+        free(out);
+        out = more;
+    }
+    return out;
+}
+
+/* SQL: the members of ask_settled's payload for V, an ask as pic_ask_list gives it, with MAP the
+ * device names: id, value, by: {kind: terminal|phone|attach|rpc|expired|cancelled, device: a name or
+ * null, deviceId: the pairing's remote:IDB or null}. Two phones can share a name, never an id. The
+ * value goes in as JSON (->), not json_extract's SQL value, so true is true and not 1. */
+#define RMT_SETTLED_MEMBERS(V, MAP)                                                                                    \
+    "'id', json_extract(" V ", '$.id'), 'value', json(" V " -> '$.value'), 'by', json_object('kind',"                     \
+    " CASE json_extract(" V ", '$.state') WHEN 'withdrawn' THEN 'cancelled' WHEN 'expired' THEN 'expired' ELSE"          \
+    " CASE WHEN json_extract(" V ", '$.answeredBy') LIKE 'remote:%' THEN 'phone' ELSE json_extract(" V ", '$.answeredBy')"\
+    " END END, 'device', CASE WHEN json_extract(" V ", '$.answeredBy') LIKE 'remote:%' THEN json_extract(" MAP ", '$.\"' ||" \
+    " substr(json_extract(" V ", '$.answeredBy'), 8) || '\"') END, 'deviceId', CASE WHEN json_extract(" V ", '$.answeredBy')" \
+    " LIKE 'remote:%' THEN json_extract(" V ", '$.answeredBy') END)"
+#define RMT_SETTLED_SQL(V, MAP) "json_object(" RMT_SETTLED_MEMBERS(V, MAP) ")"
+
 /* ---- journals and the conversation list --------------------------------------------------- */
 
 static long long rmt_data_version(sqlite3 *db) {
@@ -1699,6 +1770,8 @@ static int rmt_serve_open(rmt_state *st, rmt_journal *j, int again) {
         j->version = rmt_data_version(j->s.db);
         j->push_open.n = 0;
         rmt_push_watch(j);
+        j->ask_init = 0; /* what was asked before is not news: sent only to a phone's new session */
+        j->ask_dv = -1;
         return 0;
     }
     pic_close(&j->s);
@@ -2083,6 +2156,21 @@ static int rmt_list_build(rmt_state *st, int i, size_t most, long long budget_ms
     }
     rmt_list_steps += q ? sqlite3_stmt_status(q, SQLITE_STMTSTATUS_VM_STEP, 0) : 0;
     sqlite3_finalize(q);
+    q = NULL;
+    /* the questions each conversation waits on (ask.h), by index; a journal with none has no table */
+    if (rc == 0 && sqlite3_prepare_v2(j->s.db,
+                                      "SELECT session_id, count(*) FROM pic_ask WHERE state = 'open' AND expires_ms > ?1 GROUP BY session_id", -1,
+                                      &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, pic_wake_now_ms());
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            for (size_t k = 0; k < *n; k++) {
+                if (strcmp((*items)[k].id, (const char *)sqlite3_column_text(q, 0)) == 0) {
+                    (*items)[k].asks = sqlite3_column_int(q, 1);
+                }
+            }
+        }
+    }
+    sqlite3_finalize(q);
     sqlite3_progress_handler(j->s.db, 0, NULL, NULL);
     if (rc != 0) {
         rmt_items_free(*items, *n);
@@ -2175,7 +2263,7 @@ static char *rmt_list(rmt_state *st, int only) {
         qsort(items, n, sizeof *items, rmt_item_cmp);
     }
     for (size_t i = 0; i < n && i < most; i++) {
-        char *sess = NULL, ms[32], seq[32], *one, wname[256], loops[16], nhelp[16] = "0";
+        char *sess = NULL, ms[32], seq[32], *one, wname[256], loops[16], nhelp[16] = "0", nasks[16];
         rmt_journal *j = st->js[items[i].jx];
         size_t rn = strlen(j->real);
         for (int h = 0; h < st->njs; h++) { /* a helper may run in any journal */
@@ -2198,12 +2286,16 @@ static char *rmt_list(rmt_state *st, int only) {
         (void)snprintf(ms, sizeof ms, "%lld", items[i].ms);
         (void)snprintf(seq, sizeof seq, "%lld", items[i].seq);
         (void)snprintf(loops, sizeof loops, "%d", items[i].loops);
+        (void)snprintf(nasks, sizeof nasks, "%d", items[i].asks);
+        /* a question waiting on the person is attention, running or not: "Needs you" */
         one = rmt_q("SELECT json_patch(json_object('session', ?1, 'name', ?2, 'workspace', ?3, 'lastMs', CAST(?4 AS INTEGER),"
                     " 'running', json(?5), 'seq', CAST(?6 AS INTEGER)), json_object('title', ?7, 'preview', ?8, 'state', ?9,"
-                    " 'workspaceName', ?10, 'loops', nullif(CAST(?11 AS INTEGER), 0), 'helpers', nullif(CAST(?12 AS INTEGER), 0)))",
-                    12, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq,
-                    items[i].title, items[i].preview, items[i].running ? "running" : items[i].attention ? "attention" : "idle", wname,
-                    loops, nhelp);
+                    " 'workspaceName', ?10, 'loops', nullif(CAST(?11 AS INTEGER), 0), 'helpers', nullif(CAST(?12 AS INTEGER), 0),"
+                    " 'asks', nullif(CAST(?13 AS INTEGER), 0)))",
+                    13, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq,
+                    items[i].title, items[i].preview,
+                    items[i].asks ? "attention" : items[i].running ? "running" : items[i].attention ? "attention" : "idle", wname,
+                    loops, nhelp, nasks);
         if (one) {
             if (b.len > 1) {
                 (void)rmt_buf_add(&b, ",", 1);
@@ -2283,7 +2375,7 @@ static char *rmt_list(rmt_state *st, int only) {
                 }
             }
             out = rmt_q("SELECT json_object('type', 'sessions', 'payload', json_object('sessions', json(?1), 'workspaces', json(?3),"
-                        " 'unavailable', json(?2), 'features', json_array('images')))",
+                        " 'unavailable', json(?2), 'features', json_array('images', 'asks')))",
                         3, b.buf ? b.buf : "[]", u.buf ? u.buf : "[]", w.buf ? w.buf : "[]");
             free(w.buf);
         }
@@ -2657,6 +2749,13 @@ static char *rmt_pi_response(const char *payload, const char *command, int succe
                  5, payload, command, success ? "true" : "false", data, error);
 }
 
+/* A successful response whose DATA keeps its null members (json_patch, above, drops them): the answer's. */
+static char *rmt_pi_response_keep(const char *payload, const char *command, const char *data) {
+    return rmt_q("SELECT json_object('id', json_extract(?1, '$.id'), 'type', 'response', 'command', ?2, 'success', json('true'),"
+                 " 'data', json(?3))",
+                 3, payload, command, data);
+}
+
 static rmt_choice *rmt_choice_find(rmt_state *st, int jx, const char *conv) {
     for (int i = 0; i < st->nchoices; i++) {
         if (st->choices[i].jx == jx && strcmp(st->choices[i].conv, conv) == 0) {
@@ -2807,6 +2906,22 @@ static void rmt_query(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char 
                 free(data);
                 data = patched;
             }
+        }
+        if (data) { /* the questions it waits on a person for (ask.h) */
+            char *asks = pic_ask_list(s, conv, -1, RMT_ASKS), *settled = pic_ask_settled(s, conv), *names = rmt_device_names(st);
+            char *patched = asks && settled && names
+                                ? rmt_q("SELECT json_set(?1, '$.asks', json((SELECT json_group_array(json(json_remove(value, '$.session', '$.version')))"
+                                        " FROM json_each(?2))), '$.settledAsks', json((SELECT json_group_array(json(" RMT_SETTLED_SQL("value", "?4") "))"
+                                        " FROM json_each(?3))))",
+                                        4, data, asks, settled, names)
+                                : NULL;
+            free(settled);
+            free(names);
+            if (patched) {
+                free(data);
+                data = patched;
+            }
+            free(asks);
         }
         if (data && rmt_choice_find(st, jx, conv)) { /* what the next request runs on */
             char model[256], thinking[32], *patched;
@@ -3378,9 +3493,10 @@ static void rmt_wake(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *
     pic_store *s = &st->js[jx]->s;
     const char *t = e->ptype;
     char *id = rmt_q("SELECT CASE json_type(?1, '$.id') WHEN 'text' THEN json_extract(?1, '$.id') END", 1, e->payload);
-    char *list = NULL, *data = NULL, *line, why[PIC_ERR_CAP] = "";
+    char *list = NULL, *data = NULL, *line, why[PIC_ERR_CAP] = "", by[48];
     long long wid = 0;
     int count = 0;
+    (void)snprintf(by, sizeof by, "remote:%s", d->idb);
     if (strcmp(t, "pause_wakes") == 0) {
         if (pic_wake_pause_all(s, conv, "paused from a phone", &count) != 0) {
             (void)snprintf(why, sizeof why, "%s", s->err);
@@ -3403,7 +3519,7 @@ static void rmt_wake(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *
             if (strcmp(owner, conv) != 0) {
                 (void)snprintf(why, sizeof why, "no loop %s in this conversation", id);
             } else if ((strcmp(t, "approve_wake") == 0 || strcmp(t, "decline_wake") == 0
-                            ? pic_wake_decide(s, wid, t[0] == 'a')
+                            ? pic_wake_answer(s, wid, t[0] == 'a', by) % 2 /* decided so already (2) is done too */
                             : pic_wake_set(s, wid, strcmp(t, "pause_wake") == 0 ? "pause" : strcmp(t, "resume_wake") == 0 ? "resume" : "stop",
                                            strcmp(t, "pause_wake") == 0 ? "paused from a phone" : NULL)) != 0) {
                 (void)snprintf(why, sizeof why, "%s", s->err);
@@ -3441,6 +3557,8 @@ static void rmt_trash(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char 
     rmt_response(st, d, e->key, line);
     free(line);
 }
+
+static void rmt_answer(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *conv);
 
 static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
     int jx;
@@ -3571,6 +3689,8 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
                strcmp(t, "stop_wake") == 0 || strcmp(t, "pause_wakes") == 0 || strcmp(t, "approve_wake") == 0 ||
                strcmp(t, "decline_wake") == 0) {
         rmt_wake(st, d, e, jx, conv);
+    } else if (strcmp(t, "answer") == 0) {
+        rmt_answer(st, d, e, jx, conv);
     } else if (strcmp(t, "switch_session") == 0) {
         rmt_error(st, d, e->key, "not_available", "the envelope's session selects the conversation");
     } else {
@@ -4224,6 +4344,7 @@ static int rmt_budget_spent(void *arg) {
 }
 
 static void rmt_message_one(rmt_state *st, int si, const char *json);
+static void rmt_asks_open(rmt_state *st, rmt_dev *d);
 
 static void rmt_message(rmt_state *st, int si, const char *json) {
     rmt_budget b = {0, rmt_mono_ms() + RMT_MESSAGE_MS};
@@ -4270,6 +4391,7 @@ static void rmt_message_one(rmt_state *st, int si, const char *json) {
         if (st->offer && st->offer_dev == s->dev && st->offer->stage == OFFER_ASKING) {
             rmt_offer_tell(st); /* still waiting for this phone's answer */
         }
+        rmt_asks_open(st, d); /* the questions waiting now, whatever an earlier session was told */
         d->seen_wr_ms = rmt_mono_ms();
     } else if (rmt_mono_ms() - d->seen_wr_ms >= rmt_seen_every_ms()) { /* connected all along: seen now */
         rmt_device_seen(d->d.id);
@@ -5000,8 +5122,8 @@ static char *rmt_phones;
 
 /* The running one's state, replaced whole (a rename), so a reader never sees half of it. */
 static void rmt_status_write(const char *state, const char *relay, int devices, int attempts, long long retry_at,
-                             const char *why) {
-    char path[PATH_MAX], tmp[PATH_MAX], pid[24], n[24], a[24], r[24], now[24], started[24];
+                             const char *why, long long opened_ms, long long recycles) {
+    char path[PATH_MAX], tmp[PATH_MAX], pid[24], n[24], a[24], r[24], now[24], started[24], op[24], rc[24];
     char *json, *with;
     FILE *f;
     if (rmt_status_path(path, sizeof path, "") != 0 || rmt_status_path(tmp, sizeof tmp, ".tmp") != 0) {
@@ -5019,8 +5141,12 @@ static void rmt_status_write(const char *state, const char *relay, int devices, 
                  9, pid, state, relay ? relay : "", n, a, r, why ? why : "", now,
                  rmt_phones && strcmp(state, "connected") == 0 ? rmt_phones : "[]");
     /* what it runs, for status to tell an older pic remote from this pic */
-    with = json ? rmt_q("SELECT json_set(?1, '$.exe', ?2, '$.exeStamp', ?3, '$.startedMs', CAST(?4 AS INTEGER))", 4, json, rmt_exe,
-                        rmt_exe_stamp, started)
+    (void)snprintf(op, sizeof op, "%lld", opened_ms);
+    (void)snprintf(rc, sizeof rc, "%lld", recycles);
+    with = json ? rmt_q("SELECT json_set(?1, '$.exe', ?2, '$.exeStamp', ?3, '$.startedMs', CAST(?4 AS INTEGER), '$.streamOpenedAt',"
+                        " CASE WHEN CAST(?5 AS INTEGER) > 0 THEN strftime('%Y-%m-%dT%H:%M:%SZ', CAST(?5 AS INTEGER) / 1000, 'unixepoch') END,"
+                        " '$.recycles', CAST(?6 AS INTEGER))",
+                        6, json, rmt_exe, rmt_exe_stamp, started, op, rc)
                 : NULL;
     free(json);
     json = with;
@@ -5109,6 +5235,7 @@ int pic_remote_link(const char *session, char *out, size_t cap) {
 /* The stream's state into the status file when it changed, and every 5 s regardless. */
 static void rmt_status_tick(rmt_state *st, rmt_stream *str, int force) {
     static int last_state = -1, last_attempts = -1;
+    static long long last_recycles = -1;
     static long long last_ms;
     int state = atomic_load(&str->state), attempts = atomic_load(&str->attempts), alive = 0;
     long long now = rmt_mono_ms();
@@ -5137,7 +5264,7 @@ static void rmt_status_tick(rmt_state *st, rmt_stream *str, int force) {
     } else {
         free(phones);
     }
-    if (!force && state == last_state && attempts == last_attempts && now - last_ms < 5000) {
+    if (!force && state == last_state && attempts == last_attempts && atomic_load(&str->recycles) == last_recycles && now - last_ms < 5000) {
         return;
     }
     for (int i = 0; i < st->ndevs; i++) {
@@ -5145,10 +5272,12 @@ static void rmt_status_tick(rmt_state *st, rmt_stream *str, int force) {
     }
     last_state = state;
     last_attempts = attempts;
+    last_recycles = atomic_load(&str->recycles);
     last_ms = now;
     rmt_status_write(state == RMT_CONN_CONNECTED ? "connected" : attempts ? "reconnecting" : "connecting", st->r.base, alive,
                      attempts, state == RMT_CONN_WAITING ? atomic_load(&str->retry_at) : 0,
-                     state == RMT_CONN_CONNECTED ? "" : str->why);
+                     state == RMT_CONN_CONNECTED ? "" : str->why, state == RMT_CONN_CONNECTED ? atomic_load(&str->opened_ms) : 0,
+                     last_recycles);
 }
 
 /* The conversation list to D when it differs from the one it has. */
@@ -5194,6 +5323,9 @@ static void rmt_wake_tick(rmt_state *st, rmt_journal *j) {
                            " coalesce((SELECT " PIC_TITLE_SQL("t") " FROM pic_session t WHERE t.id = w.session_id), ''),"
                            " coalesce((SELECT t.head_seq FROM pic_session t WHERE t.id = w.session_id), 0), w.updated_ms"
                            " FROM pic_wake w WHERE w.updated_ms > ?1 AND (w.state = 'needs' OR (w.state = 'ended' AND w.why = 'expired'))"
+                           /* waiting for an OK: an ask, told by rmt_ask_check */
+                           " AND NOT (coalesce(json_extract(w.options, '$.approval'), '') = 'asked' AND w.state = 'needs'"
+                           " AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'pic_ask'))"
                            " ORDER BY w.updated_ms",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(q, 1, j->wake_seen);
@@ -5218,6 +5350,241 @@ static void rmt_wake_tick(rmt_state *st, rmt_journal *j) {
         }
     }
     sqlite3_finalize(q);
+}
+
+/* ---- asks (ask.h): a question a conversation waits on a person for ------------------------- */
+
+/* Each ask of LIST (pic_ask_list's array) of journal J to D, or (D NULL) to every device with a
+ * confirmed session: an open one as ask, a settled one as ask_settled. With TELL, an open one is
+ * also a notification, in pic's own words so nothing the question says reaches a lock screen. */
+static void rmt_asks_send(rmt_state *st, rmt_dev *d, rmt_journal *j, const char *list, int tell) {
+    sqlite3_stmt *q = NULL;
+    char *names = rmt_device_names(st);
+    if (!list || !names ||
+        sqlite3_prepare_v2(rmt_mem(),
+                           "SELECT CASE WHEN json_extract(value, '$.state') = 'open' THEN json_object('type', 'ask', 'session', ?2 || '/'"
+                           " || json_extract(value, '$.session'), 'payload', json_remove(value, '$.session', '$.version'))"
+                           " ELSE json_object('type', 'ask_settled', 'session', ?2 || '/' || json_extract(value, '$.session'), 'payload', "
+                           RMT_SETTLED_SQL("value", "?3") ") END, json_extract(value, '$.session'), json_extract(value, '$.state') = 'open'"
+                           " FROM json_each(?1)",
+                           -1, &q, NULL) != SQLITE_OK) {
+        free(names);
+        return;
+    }
+    sqlite3_bind_text(q, 1, list, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 2, j->path, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, names, -1, SQLITE_STATIC);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *rec = (const char *)sqlite3_column_text(q, 0);
+        for (int i = 0; i < st->ndevs; i++) {
+            rmt_dev *o = &st->devs[i];
+            if ((d ? o == d : o->alive && o->sess >= 0 && st->sess[o->sess].confirmed)) {
+                (void)rmt_send(st, o, rec);
+            }
+        }
+        if (tell && sqlite3_column_int(q, 2)) {
+            const char *conv = (const char *)sqlite3_column_text(q, 1);
+            sqlite3_stmt *t = NULL;
+            char *ctitle = NULL, *who = NULL, body[300];
+            long long seq = 0;
+            if (sqlite3_prepare_v2(j->s.db, "SELECT " PIC_TITLE_SQL("t") ", coalesce(t.head_seq, 0) FROM pic_session t WHERE t.id = ?1", -1, &t,
+                                   NULL) == SQLITE_OK) {
+                sqlite3_bind_text(t, 1, conv, -1, SQLITE_STATIC);
+                if (sqlite3_step(t) == SQLITE_ROW) {
+                    ctitle = sqlite3_column_type(t, 0) == SQLITE_NULL ? NULL : strdup((const char *)sqlite3_column_text(t, 0));
+                    seq = sqlite3_column_int64(t, 1);
+                }
+            }
+            sqlite3_finalize(t);
+            /* the title the notification shows: the conversation's, else the workspace's folder */
+            if (ctitle && *ctitle) {
+                who = pic_one_line(ctitle, 60);
+            } else if ((who = strdup(j->workspace))) {
+                size_t e = strlen(who);
+                while (e > 1 && who[e - 1] == '/') {
+                    who[--e] = '\0';
+                }
+                if (strrchr(who, '/')) {
+                    memmove(who, strrchr(who, '/') + 1, strlen(strrchr(who, '/') + 1) + 1);
+                }
+            }
+            (void)snprintf(body, sizeof body, "%s needs your answer", who ? who : "A conversation");
+            rmt_notify(st, j, conv, ctitle, 1, seq, body);
+            free(who);
+            free(ctitle);
+        }
+    }
+    sqlite3_finalize(q);
+    free(names);
+}
+
+/* A phone's new session: the open asks of every journal, whatever it was told before. */
+static void rmt_asks_open(rmt_state *st, rmt_dev *d) {
+    for (int i = 0; i < st->njs; i++) {
+        if (st->js[i]->open) {
+            char *list = pic_ask_list(&st->js[i]->s, NULL, -1, RMT_ASKS);
+            rmt_asks_send(st, d, st->js[i], list, 0);
+            free(list);
+        }
+    }
+}
+
+/* Asks of J that expired unanswered with nobody answering, looked at every 5 s by index: each is
+ * ask_settled with kind expired, once (the ring of those told). */
+static void rmt_ask_expiry(rmt_state *st, rmt_journal *j) {
+    long long now = rmt_mono_ms();
+    sqlite3_stmt *q = NULL;
+    rmt_buf b = {NULL, 0, 0};
+    if (j->ask_expiry_ms && now - j->ask_expiry_ms < 5000 && now >= j->ask_expiry_ms) {
+        return;
+    }
+    j->ask_expiry_ms = now ? now : 1;
+    if (sqlite3_prepare_v2(j->s.db, "SELECT id, session_id FROM pic_ask WHERE state = 'open' AND expires_ms <= ?1 ORDER BY rowid LIMIT ?2",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return;
+    }
+    sqlite3_bind_int64(q, 1, pic_wake_now_ms());
+    sqlite3_bind_int(q, 2, RMT_ASKS);
+    (void)rmt_buf_add(&b, "[", 1);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *id = (const char *)sqlite3_column_text(q, 0);
+        int told = 0;
+        for (int k = 0; k < RMT_ASK_RING; k++) {
+            told |= strcmp(j->ask_told[k], id) == 0;
+        }
+        if (told) {
+            continue;
+        }
+        (void)snprintf(j->ask_told[j->ask_told_at++ % RMT_ASK_RING], sizeof j->ask_told[0], "%s", id);
+        if (j->ask_init) {
+            char *one = rmt_q("SELECT json_object('id', ?1, 'session', ?2, 'state', 'expired')", 2, id,
+                              (const char *)sqlite3_column_text(q, 1));
+            if (one) {
+                if (b.len > 1) {
+                    (void)rmt_buf_add(&b, ",", 1);
+                }
+                (void)rmt_buf_add(&b, one, strlen(one));
+            }
+            free(one);
+        }
+    }
+    sqlite3_finalize(q);
+    (void)rmt_buf_add(&b, "]", 2);
+    if (b.buf && b.len > 2) {
+        rmt_asks_send(st, NULL, j, b.buf, 0);
+    }
+    free(b.buf);
+}
+
+/* The asks of J opened or closed since the last look, by version (an index), when the journal
+ * changed: each to every phone, an open one notified. The first look only learns where it is. */
+static void rmt_ask_check(rmt_state *st, rmt_journal *j) {
+    long long v = rmt_data_version(j->s.db);
+    char *list;
+    rmt_ask_expiry(st, j);
+    if (v == j->ask_dv) {
+        return;
+    }
+    j->ask_dv = v;
+    if (!j->ask_init) {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(j->s.db, "SELECT coalesce(max(version), 0) FROM pic_ask", -1, &q, NULL) == SQLITE_OK &&
+            sqlite3_step(q) == SQLITE_ROW) {
+            j->ask_version = sqlite3_column_int64(q, 0);
+        } else {
+            j->ask_version = 0; /* no asks yet: every one made from now on is news */
+        }
+        sqlite3_finalize(q);
+        j->ask_init = 1;
+        return;
+    }
+    if (!(list = pic_ask_list(&j->s, NULL, j->ask_version, RMT_ASKS))) {
+        j->s.err[0] = '\0';
+        j->ask_dv = -1; /* busy, say: looked at again next tick */
+        return;
+    }
+    rmt_asks_send(st, NULL, j, list, 1);
+    {
+        char *top = rmt_q("SELECT coalesce(max(json_extract(value, '$.version')), 0) FROM json_each(?1)", 1, list);
+        if (top && atoll(top) > j->ask_version) {
+            j->ask_version = atoll(top);
+            j->ask_dv = -1; /* there may be more than one page */
+        }
+        free(top);
+    }
+    free(list);
+}
+
+/* The command answer {id, value}, sent under the key ask-ID: the ask of the conversation answered,
+ * first writer wins. data {result: answered, already_answered or expired, id, value, by} with the
+ * answer that stands. A repeat of the key (or of the device's own answer) gets the same result:
+ * it is read from the row. Not an answer, or over a limit: bad_command. */
+static void rmt_answer(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char *conv) {
+    char by[48], owner[64] = "";
+    char *id = rmt_q("SELECT CASE json_type(?1, '$.id') WHEN 'text' THEN json_extract(?1, '$.id') END", 1, e->payload);
+    char *value = rmt_q("SELECT ?1 -> '$.value' WHERE json_type(?1, '$.value') IS NOT NULL", 1, e->payload);
+    char *standing = NULL, *data = NULL, *names = NULL, *line;
+    pic_store *s = &st->js[jx]->s;
+    int rc;
+    if (!id || !value || strlen(id) > 64) {
+        rmt_error(st, d, e->key, "bad_command", "an answer is {\"type\":\"answer\",\"id\":ID,\"value\":V}");
+        goto done;
+    }
+    {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(s->db, "SELECT session_id FROM pic_ask WHERE id = ?1", -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                (void)snprintf(owner, sizeof owner, "%s", (const char *)sqlite3_column_text(q, 0));
+            }
+        }
+        sqlite3_finalize(q);
+    }
+    if (strcmp(owner, conv) != 0) { /* no_ask, as the response's error */
+        line = rmt_pi_response(e->payload, "answer", 0, NULL, "no such question in this conversation");
+        rmt_response(st, d, e->key, line);
+        free(line);
+        goto done;
+    }
+    {
+        char *len = rmt_q("SELECT iif(json_type(?1) = 'text', length(json_extract(?1, '$')), 0)", 1, value);
+        int over = len && atoll(len) > PIC_ASK_TEXT_MAX;
+        free(len);
+        if (over) {
+            rmt_error(st, d, e->key, "bad_command", "an answer has at most 4000 characters");
+            goto done;
+        }
+    }
+    (void)snprintf(by, sizeof by, "remote:%s", d->idb);
+    s->err[0] = '\0';
+    rc = pic_ask_answer(s, id, value, by, &standing);
+    st->js[jx]->ask_dv = -1; /* its own write does not change its data_version: the close is told next tick */
+    if (rc == PIC_ASK_REFUSED) { /* bad_answer, as the response's error */
+        line = rmt_pi_response(e->payload, "answer", 0, NULL, s->err);
+        rmt_response(st, d, e->key, line);
+        free(line);
+        goto done;
+    }
+    if (rc < 0) {
+        rmt_error(st, d, e->key, rmt_busy(s) ? "busy" : "failed", rmt_busy(s) ? RMT_BUSY_TEXT : s->err);
+        goto done;
+    }
+    names = rmt_device_names(st);
+    if (rc == PIC_ASK_ANSWERED) {
+        standing = rmt_q("SELECT json_object('state', 'answered', 'value', json(?1), 'answeredBy', ?2)", 2, value, by);
+    }
+    data = rmt_q("SELECT json_object('result', ?1, " RMT_SETTLED_MEMBERS("json_set(?2, '$.id', ?4)", "?3") ")", 4,
+                 rc == PIC_ASK_ANSWERED ? "answered" : rc == PIC_ASK_EXPIRED ? "expired" : "already_answered", standing ? standing : "{}",
+                 names, id);
+    line = data ? rmt_pi_response_keep(e->payload, "answer", data) : rmt_pi_response(e->payload, "answer", 0, NULL, "out of memory");
+    rmt_response(st, d, e->key, line);
+    free(line);
+done:
+    free(names);
+    free(data);
+    free(standing);
+    free(id);
+    free(value);
 }
 
 static void rmt_serve_tick(rmt_state *st) {
@@ -5276,6 +5643,8 @@ static void rmt_serve_tick(rmt_state *st) {
             rmt_doing("looking for finished requests to notify in", st->js[i]->path);
             rmt_push_check(st, st->js[i]);
             rmt_wake_tick(st, st->js[i]);
+            rmt_doing("looking for questions in", st->js[i]->path);
+            rmt_ask_check(st, st->js[i]);
         }
     }
     rmt_doing("taking the push service's answers", NULL);
@@ -5402,7 +5771,7 @@ static void rmt_restart(rmt_state *st, int mode) {
             (void)rmt_lane_flush(&st->r, &d->lane);
         }
     }
-    rmt_status_write("restarting", st->r.base, 0, 0, 0, NULL);
+    rmt_status_write("restarting", st->r.base, 0, 0, 0, NULL, 0, 0);
     rmt_log(stdout, "pic remote: %s; starting %s\n", rmt_restart_asked ? "asked to restart" : "a newer pic was installed",
             rmt_exe);
     (void)fflush(stdout);
@@ -5472,7 +5841,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             rmt_exe[0] = rmt_exe_stamp[0] = '\0';
         }
     }
-    rmt_status_write("starting", NULL, 0, 0, 0, NULL);
+    rmt_status_write("starting", NULL, 0, 0, 0, NULL, 0, 0);
     /* At the terminal the key comes from the store's source every time (a passphrase store asks).
      * Started by /rc (detached), the key is
      * the one the person at the terminal just unlocked, handed down on an inherited pipe. */
@@ -5493,12 +5862,12 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             } else {
                 rmt_log(stderr, "pic remote: %s\n", err);
             }
-            rmt_status_write("stopped", NULL, 0, 0, 0, q < 0 ? err : NULL);
+            rmt_status_write("stopped", NULL, 0, 0, 0, q < 0 ? err : NULL, 0, 0);
             return q < 0 ? 1 : 0;
         }
     } else if ((mode == RMT_DETACHED ? pic_cred_unlock(err, sizeof err) : rmt_unlock_fresh(err, sizeof err)) != 0) {
         rmt_log(stderr, "pic remote: %s\n", err);
-        rmt_status_write("stopped", NULL, 0, 0, 0, err);
+        rmt_status_write("stopped", NULL, 0, 0, 0, err, 0, 0);
         return 1;
     }
     for (;;) {
@@ -5514,7 +5883,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
         if (!waiting) { /* started at login before the first pairing: it waits for one */
             rmt_log(stdout, "pic remote: no phone is paired yet; pair one with /rc in pic (waiting)\n");
             (void)fflush(stdout);
-            rmt_status_write("waiting for a phone", NULL, 0, 0, 0, NULL);
+            rmt_status_write("waiting for a phone", NULL, 0, 0, 0, NULL, 0, 0);
             waiting = 1;
         }
         for (int t = 0; t < 10 && !rmt_stop; t++) {
@@ -5522,7 +5891,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             (void)nanosleep(&ts, NULL);
         }
         if (rmt_stop) {
-            rmt_status_write("stopped", NULL, 0, 0, 0, NULL);
+            rmt_status_write("stopped", NULL, 0, 0, 0, NULL, 0, 0);
             return 0;
         }
     }
@@ -5551,7 +5920,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
         if (!waiting) {
             rmt_log(stdout, "pic remote: no phone is paired yet; pair one with /rc in pic (waiting)\n");
             (void)fflush(stdout);
-            rmt_status_write("waiting for a phone", st.r.base, 0, 0, 0, NULL);
+            rmt_status_write("waiting for a phone", st.r.base, 0, 0, 0, NULL, 0, 0);
             waiting = 1;
         }
         {
@@ -5571,14 +5940,14 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             long long w;
             if (st.r.last_status > 0) {
                 rmt_log(stderr, "pic remote: %s\n", err);
-                rmt_status_write("stopped", st.r.base, 0, 0, 0, err);
+                rmt_status_write("stopped", st.r.base, 0, 0, 0, err, 0, 0);
                 return 1;
             }
             (void)pic_platform_get()->entropy(&j, 1);
             w = wait - wait / 5 + (long long)j * (2 * wait / 5) / 255;
             rmt_log(stderr, "pic remote: the relay %s is unreachable (%s); trying again in %lld s\n", st.r.base, err,
                     (w + 999) / 1000);
-            rmt_status_write("reconnecting", st.r.base, 0, ++tries, rmt_wall_ms() + w, err);
+            rmt_status_write("reconnecting", st.r.base, 0, ++tries, rmt_wall_ms() + w, err, 0, 0);
             for (long long t = 0; t < w && !rmt_stop; t += 100) {
                 struct timespec ts = {0, 100000000L};
                 (void)nanosleep(&ts, NULL);
@@ -5586,7 +5955,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             wait = wait * 2 > RMT_BACKOFF_MAX_MS ? RMT_BACKOFF_MAX_MS : wait * 2;
         }
         if (rmt_stop) {
-            rmt_status_write("stopped", st.r.base, 0, 0, 0, NULL);
+            rmt_status_write("stopped", st.r.base, 0, 0, 0, NULL, 0, 0);
             return 0;
         }
     }
@@ -5795,7 +6164,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             (void)rmt_lane_flush(&st.r, &d->lane);
         }
     }
-    rmt_status_write("stopped", st.r.base, 0, 0, 0, NULL);
+    rmt_status_write("stopped", st.r.base, 0, 0, 0, NULL, 0, 0);
     puts("pic remote: stopped");
     (void)fflush(stdout);
     _exit(0); /* the stream thread may be in a read; the kernel drops the lock */
@@ -6269,6 +6638,10 @@ static int rmt_status_cmd(int json) {
     char *att = st ? rmt_q("SELECT json_extract(?1, '$.attempts')", 1, st) : NULL;
     char *phones = st ? rmt_q("SELECT json_extract(?1, '$.phones')", 1, st) : NULL;
     char *updated = st ? rmt_q("SELECT json_extract(?1, '$.updatedMs')", 1, st) : NULL;
+    char *opened = st ? rmt_q("SELECT json_extract(?1, '$.streamOpenedAt')", 1, st) : NULL;
+    char *recycles = st ? rmt_q("SELECT coalesce(json_extract(?1, '$.recycles'), 0)", 1, st) : NULL;
+    /* when the stream opened, as this computer's clock reads it: HH:MM:SS */
+    char *since = opened ? rmt_q("SELECT strftime('%H:%M:%S', ?1, 'localtime')", 1, opened) : NULL;
     long long in_ms = retry && atoll(retry) > 0 ? atoll(retry) - rmt_wall_ms() : 0;
     /* Connected, its loop writes this file at least every 5 s: older than that and a stall is a
      * loop that is stuck, whatever it last said. */
@@ -6294,9 +6667,10 @@ static int rmt_status_cmd(int json) {
         (void)snprintf(ms, sizeof ms, "%lld", in_ms);
         out = rmt_q("SELECT json_object('type', 'status', 'running', json(?1), 'pid', CAST(?2 AS INTEGER), 'state', ?3,"
                     " 'relay', ?4, 'devices', CAST(?5 AS INTEGER), 'attempts', CAST(?6 AS INTEGER), 'retryInMs', CAST(?7 AS INTEGER),"
-                    " 'error', ?8, 'loginAgent', ?9, 'phones', json(coalesce(?10, '[]')), 'stale', json(?11))",
-                    11, running == 1 ? "true" : "false", pid, running == 1 ? state : "off", relay, devs, att ? att : "0", ms,
-                    why ? why : "", agent, phones, stale ? "true" : "false");
+                    " 'error', ?8, 'loginAgent', ?9, 'phones', json(coalesce(?10, '[]')), 'stale', json(?11),"
+                    " 'streamOpenedAt', ?12, 'recycles', CAST(coalesce(?13, 0) AS INTEGER))",
+                    13, running == 1 ? "true" : "false", pid, running == 1 ? state : "off", relay, devs, att ? att : "0", ms,
+                    why ? why : "", agent, phones, stale ? "true" : "false", running == 1 ? opened : NULL, running == 1 ? recycles : "0");
         puts(out ? out : "{}");
         free(out);
     } else if (running != 1) {
@@ -6310,8 +6684,13 @@ static int rmt_status_cmd(int json) {
                pid ? pid : "?", relay ? relay : "the relay", att ? att : "?", (in_ms + 999) / 1000, why && *why ? ": " : "",
                why ? why : "", devices, devices == 1 ? "" : "s");
     } else {
-        printf("pic remote is running (pid %s): %s%s%s; %d phone%s paired\n", pid ? pid : "?", state ? state : "starting",
-               relay && *relay ? " to " : "", relay ? relay : "", devices, devices == 1 ? "" : "s");
+        char stream[96] = "";
+        if (since && state && strcmp(state, "connected") == 0) {
+            long long n = recycles ? atoll(recycles) : 0;
+            (void)snprintf(stream, sizeof stream, ", stream open since %s, %lld recycle%s", since, n, n == 1 ? "" : "s");
+        }
+        printf("pic remote is running (pid %s): %s%s%s%s; %d phone%s paired\n", pid ? pid : "?", state ? state : "starting",
+               relay && *relay ? " to " : "", relay ? relay : "", stream, devices, devices == 1 ? "" : "s");
     }
     if (!json && stale) {
         puts("It runs an older pic than the one installed now: pic remote restart starts the new one.");
@@ -6330,6 +6709,9 @@ static int rmt_status_cmd(int json) {
     free(att);
     free(phones);
     free(updated);
+    free(opened);
+    free(recycles);
+    free(since);
     return 0;
 }
 
