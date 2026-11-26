@@ -101,7 +101,7 @@ byte on a pipe in the loop's `select`.
   follow passes of the phones following it, its part of the list while a phone wants the list, the
   inbox rows and admissions its commands wait on, ended requests, loops and questions to notify.
   Each second a keeping job lets a journal go for a newer pic, opens it again or updates an older
-  pic's, and a user job reads the devices, the workspace registry and `remote.notify` when the
+  pic's, and a user job reads the devices and the workspace registry when the
   database changed. A record on a channel no device has is kept until that read (a phone paired a
   moment ago).
 - **Follows.** The loop holds a device's follow only as a handle; it gives one it lets go of back
@@ -216,7 +216,8 @@ The check runs when the journal's `data_version` changes, in one read transactio
 `pic_generation` row: a command the user ran) or was imported (`import-` key) is not announced.
 "Phone-caused" is a request key `rc:...` or an inbox row from `remote:...` delivered into it.
 
-Each device with a subscription gets one push unless its notify or `remote.notify` excludes the
+Each device with a subscription gets one push unless its notify or `remote.notify` (read by the
+job that finds the request ended, so a change applies to the next one at once) excludes the
 request, its confirmed session's last `presence` was visible, a 429 asked it to wait, or its
 conversation had one in the last 30 s (per device). The plaintext is built in the loop; a pusher
 thread, started at the first push, sends it with `pic_webpush_send` on its own connection and hands
