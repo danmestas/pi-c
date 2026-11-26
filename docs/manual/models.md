@@ -118,6 +118,14 @@ models join the picker, `pic models` and RPC as `NAME/MODEL`, marked "from NAME"
 them go to the server's chat completions. A key, if the server needs one, is typed with `--key`
 (echo off, or a line of stdin) and sealed in the credential store under the endpoint's name.
 
+A server that takes only HTTP Basic, such as a front end that rejects bearer tokens, is added with
+`--basic` instead (Tab at the key line in the picker's "Add an endpoint"): pic asks for a user and
+a password, with echo off or as two lines of stdin, seals them together under the endpoint's name
+and sends `Authorization: Basic ...` with the model fetch and with every request. They are never
+written to `models.json` or printed: `pic endpoints list` and `pic auth status` show "user NAME,
+password set". When the server answers 401, the error says to run `pic endpoints add NAME URL
+--basic` again.
+
 An endpoint never replaces a provider: its name cannot be one pic already has, and adding one
 changes no other model, key or your default. Choosing one of its models is like choosing any
 other: with `rememberModel` on, new conversations start on it. A failed refresh keeps the list

@@ -241,8 +241,9 @@ typedef struct {
     /* /model's "Add an endpoint": the form's step (EP_*), the field being typed, what was typed
      * before it, and the key while the store opens */
     int ep;
-    char ep_field[1024], ep_name[40], ep_url[256], ep_key[1024], ep_err[256];
+    char ep_field[1024], ep_name[40], ep_url[256], ep_key[1024], ep_user[256], ep_err[256];
     size_t ep_len;
+    int ep_basic; /* the credential is a user (ep_user) and password (ep_key) for HTTP Basic */
     int told_remember; /* the line saying new conversations start on the model has been shown */
     int told_model;    /* the line under the banner saying why this model has been shown */
     int kp_model; /* m at the swap prompt: the model chosen next takes the refused message */
@@ -4518,7 +4519,7 @@ static void model_command(app *a, const char *arg) {
  * credential store under the endpoint's name, so a locked store is opened first, through the
  * login panel's passphrase field. Nothing here changes the model in use or the default. */
 
-enum { EP_NONE, EP_NAME, EP_URL, EP_KEY };
+enum { EP_NONE, EP_NAME, EP_URL, EP_KEY, EP_USER, EP_PASS };
 
 static void ep_clear(app *a) {
     pic_cred_wipe(a->ep_field, sizeof a->ep_field);
@@ -4528,6 +4529,8 @@ static void ep_clear(app *a) {
 static void ep_end(app *a) {
     ep_clear(a);
     pic_cred_wipe(a->ep_key, sizeof a->ep_key);
+    a->ep_user[0] = '\0';
+    a->ep_basic = 0;
     a->ep = EP_NONE;
     a->ep_err[0] = '\0';
 }
@@ -4541,10 +4544,11 @@ static void ep_begin(app *a) {
 /* Asks add_endpoint with what the form holds, then says what came of it. */
 static void ep_save(app *a) {
     char err[512] = "", *n = cl_member("name", a->ep_name), *u = cl_member("url", a->ep_url),
-         *k = a->ep_key[0] ? cl_member("key", a->ep_key) : NULL, *data, *fetch_err, *count;
+         *k = a->ep_key[0] ? cl_member(a->ep_basic ? "password" : "key", a->ep_key) : NULL, *usr = a->ep_basic ? cl_member("user", a->ep_user) : NULL,
+         *data, *fetch_err, *count;
     sqlite3_str *t = sqlite3_str_new(NULL);
     char *members;
-    sqlite3_str_appendf(t, "%s,%s%s%s", n ? n : "", u ? u : "", k ? "," : "", k ? k : "");
+    sqlite3_str_appendf(t, "%s,%s%s%s%s%s", n ? n : "", u ? u : "", usr ? "," : "", usr ? usr : "", k ? "," : "", k ? k : "");
     members = sqlite3_str_finish(t);
     data = cl_ask("add_endpoint", members ? members : "", err, sizeof err);
     if (members) {
@@ -4555,6 +4559,7 @@ static void ep_save(app *a) {
         pic_cred_wipe(k, strlen(k));
     }
     free(k);
+    free(usr);
     free(n);
     free(u);
     pic_cred_wipe(a->ep_key, sizeof a->ep_key);
@@ -4631,6 +4636,22 @@ static void ep_submit(app *a) {
         memcpy(a->ep_key, a->ep_field, a->ep_len + 1);
         ep_clear(a);
         ep_key_done(a);
+    } else if (a->ep == EP_USER) {
+        if (!a->ep_len || a->ep_len >= sizeof a->ep_user || memchr(a->ep_field, ':', a->ep_len)) {
+            (void)snprintf(a->ep_err, sizeof a->ep_err, "the user: not empty, and no ':' in it");
+            return;
+        }
+        memcpy(a->ep_user, a->ep_field, a->ep_len + 1);
+        ep_clear(a);
+        a->ep = EP_PASS;
+    } else if (a->ep == EP_PASS) {
+        if (!a->ep_len || pic_cred_check("the password", a->ep_field, err, sizeof err) != 0) {
+            (void)snprintf(a->ep_err, sizeof a->ep_err, "%s", a->ep_len ? err : "the password: not empty");
+            return;
+        }
+        memcpy(a->ep_key, a->ep_field, a->ep_len + 1);
+        ep_clear(a);
+        ep_key_done(a);
     }
 }
 
@@ -4652,6 +4673,13 @@ static void ep_key_in(app *a, const tui_key *k) {
         break;
     case TUI_KEY_ENTER:
         ep_submit(a);
+        break;
+    case TUI_KEY_TAB: /* at an empty key: sign in with a user and password instead */
+        if (a->ep == EP_KEY && a->ep_len == 0) {
+            a->ep_basic = 1;
+            a->ep = EP_USER;
+            a->ep_err[0] = '\0';
+        }
         break;
     case TUI_KEY_BACKSPACE:
         while (a->ep_len > 0 && ((unsigned char)a->ep_field[a->ep_len - 1] & 0xC0) == 0x80) {
@@ -4685,7 +4713,11 @@ static void ep_lines(app *a, tui_lines *tail) {
         (void)snprintf(line, sizeof line, "URL: %s", a->ep_url);
         add_fit(tail, DIM, line, a->cols);
     }
-    if (a->ep == EP_KEY) {
+    if (a->ep == EP_PASS) {
+        (void)snprintf(line, sizeof line, "User: %s", a->ep_user);
+        add_fit(tail, DIM, line, a->cols);
+    }
+    if (a->ep == EP_KEY || a->ep == EP_PASS) {
         char dots[3 * 48 + 1] = "";
         size_t shown = 0;
         for (size_t i = 0; i < a->ep_len && shown < 48; i++) {
@@ -4694,9 +4726,10 @@ static void ep_lines(app *a, tui_lines *tail) {
             }
         }
         dots[3 * shown] = '\0';
-        (void)snprintf(line, sizeof line, "API key (Enter for none): %s", dots);
+        (void)snprintf(line, sizeof line, a->ep == EP_PASS ? "Password: %s" : "API key (Enter for none, Tab for a user and password): %s", dots);
     } else {
-        (void)snprintf(line, sizeof line, "%s %.*s", a->ep == EP_NAME ? "Name (its models are NAME/MODEL):" : "URL:",
+        (void)snprintf(line, sizeof line, "%s %.*s",
+                       a->ep == EP_NAME ? "Name (its models are NAME/MODEL):" : a->ep == EP_USER ? "User:" : "URL:",
                        (int)a->ep_len, a->ep_field);
     }
     add_fit(tail, "", line, a->cols);
@@ -4705,6 +4738,7 @@ static void ep_lines(app *a, tui_lines *tail) {
     }
     add_fit(tail, DIM,
             a->ep == EP_NAME  ? "enter: next \xc2\xb7 esc: cancel \xc2\xb7 a-z, 0-9, - _ . ; not a provider pic has"
+            : a->ep == EP_USER ? "enter: next \xc2\xb7 esc: cancel \xc2\xb7 sent as HTTP Basic with the password; no ':' in the user"
             : a->ep == EP_URL ? "enter: next \xc2\xb7 esc: cancel \xc2\xb7 the base, such as http://127.0.0.1:8317/v1; pic fetches URL/models"
                               : "enter: save and fetch its models \xc2\xb7 esc: cancel \xc2\xb7 the key is sealed in ~/.pic/pic.sqlite",
             a->cols);

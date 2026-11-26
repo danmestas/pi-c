@@ -145,6 +145,35 @@ if [ "$FAULTS" = yes ]; then
     pic keys | grep -q 'keyed' && fail "the key outlived its endpoint"
     printf 'PASS: an endpoint'"'"'s key is sealed under its name and sent with its fetch and requests\n'
 fi
+if [ "$FAULTS" = yes ]; then
+    # --basic: a user and a password, two lines of stdin, sealed under the endpoint's name and sent
+    # as HTTP Basic with the fetch and with requests; never printed, never in models.json.
+    PW="pic-basic-sentinel-$$"
+    WANT=$(printf '%s' "alice:$PW" | base64 | tr -d '\n')
+    serve basic "status:200:$T/list1.json" "sse:$C/text.sse" "status:401:-" "status:401:-"
+    printf 'alice\n%s\n' "$PW" | PIC_TEST_PASSPHRASE=pass pic endpoints add valet "http://127.0.0.1:$port/v1" --basic > "$T/b.out" 2> "$T/b.err" ||
+        fail "add --basic: $(cat "$T/b.err")"
+    grep -q 'with its user and password, sealed' "$T/b.out" || fail "basic add said: $(cat "$T/b.out")"
+    grep -q "^Authorization: Basic $WANT\r\?$" "$T/basic/1.req" || fail "the fetch did not send Basic: $(grep -i '^authorization' "$T/basic/1.req")"
+    pic endpoints list > "$T/b.list"
+    grep -q 'user alice, password set' "$T/b.list" || fail "list: $(cat "$T/b.list")"
+    pic auth status > "$T/b.status" 2>&1 || :
+    grep -q 'valet.*user alice, password set' "$T/b.status" || fail "auth status: $(cat "$T/b.status")"
+    PIC_TEST_PASSPHRASE=pass pic --model valet/claude-y ask hi > /dev/null 2> "$T/b2.err" || fail "basic ask: $(cat "$T/b2.err")"
+    grep -q "^Authorization: Basic $WANT\r\?$" "$T/basic/2.req" || fail "the request did not send Basic"
+    head -1 "$T/basic/2.req" | grep -q '^POST /v1/chat/completions' || fail "basic request: $(head -1 "$T/basic/2.req")"
+    PIC_TEST_PASSPHRASE=pass pic endpoints refresh valet > "$T/b3.out" 2>&1 && fail "a 401 refresh succeeded"
+    grep -q "pic endpoints add valet http://127.0.0.1:$port/v1 --basic" "$T/b3.out" || fail "401 refresh hint: $(cat "$T/b3.out")"
+    PIC_TEST_PASSPHRASE=pass pic --model valet/claude-y ask hi > /dev/null 2> "$T/b4.err" && fail "a 401 ask succeeded"
+    grep -q "pic endpoints add valet http://127.0.0.1:$port/v1 --basic" "$T/b4.err" || fail "401 ask hint: $(cat "$T/b4.err")"
+    grep -c "$PW" "$T/b.out" "$T/b.err" "$T/b.list" "$T/b.status" "$T/b2.err" "$T/b3.out" "$T/b4.err" "$HOME/.pic/models.json" 2> /dev/null |
+        grep -qv ':0$' && fail "the password was printed or written to models.json"
+    printf 'alice\n\n' | PIC_TEST_PASSPHRASE=pass pic endpoints add valet2 "http://127.0.0.1:$port/v1" --basic 2> /dev/null && fail "an empty password was sealed"
+    printf 'al:ice\npw\n' | PIC_TEST_PASSPHRASE=pass pic endpoints add valet2 "http://127.0.0.1:$port/v1" --basic 2> /dev/null && fail "a user with a colon was sealed"
+    pic endpoints remove valet > /dev/null || fail "remove valet"
+    pic keys | grep -q 'valet' && fail "the password outlived its endpoint"
+    printf 'PASS: --basic seals a user and password and sends HTTP Basic; a 401 says how to fix it\n'
+fi
 # The terminal interface: /model lists the endpoint's models marked "from NAME", with rows to
 # add another endpoint (a small form) and to refresh the saved ones.
 serve tui "status:200:$T/list1.json" "status:200:$T/list2.json"
@@ -170,7 +199,7 @@ send \r
 expect URL:
 send http://127.0.0.1:$port/v1
 send \r
-expect API key (Enter for none):
+expect API key (Enter for none, Tab for a user and password):
 send \r
 expect Saved the endpoint third: 3 models, in /model as third/MODEL
 send /model\r
@@ -189,3 +218,42 @@ EOF
 pic endpoints list | grep -q "^third  *http://127.0.0.1:$port/v1  3 models" || fail "the form did not save: $(pic endpoints list)"
 [ "$(pic settings defaultModel)" = anthropic/claude-haiku-5-5 ] || fail "default after the picker: $(pic settings defaultModel)"
 printf 'PASS: /model shows an endpoint'"'"'s models as from it; its rows add an endpoint and refresh them\n'
+if [ "$FAULTS" = yes ]; then
+    # The form's Tab at the key step asks for a user and a password instead, sent as HTTP Basic.
+    TPW="pic-form-sentinel-$$"
+    cat > "$T/tui2.in" <<EOF
+expect new conversation
+send /model\r
+expect Select a model
+send endpoint
+expect Add an endpoint
+send \r
+expect Name (its models are NAME/MODEL):
+send fourth
+send \r
+expect URL:
+send http://127.0.0.1:$port/v1
+send \r
+expect API key (Enter for none, Tab for a user and password):
+send \t
+expect User:
+send bob
+send \r
+expect Password:
+send $TPW
+send \r
+expect Passphrase for pic's credential store
+send pass
+send \r
+expect Stop asking for this passphrase
+send n
+expect Saved the endpoint fourth: 3 models, in /model as fourth/MODEL
+send \x04\x04
+EOF
+    PIC_TEST_PASSPHRASE=pass "$DRIVE" "$T/tui2.tx" 140 30 "$PIC" --tui-mode regular --db "$T/j" --workspace "$T/ws" < "$T/tui2.in" ||
+        fail "basic form: $(screen "$T/tui2.tx")"
+    WANT2=$(printf '%s' "bob:$TPW" | base64 | tr -d '\n')
+    grep -l "^Authorization: Basic $WANT2" "$T"/tui/*.req > /dev/null 2>&1 || fail "the form's fetch did not send Basic"
+    pic endpoints list | grep -q 'user bob, password set' || fail "list after the form: $(pic endpoints list)"
+    printf 'PASS: the picker form takes a user and password for HTTP Basic\n'
+fi
