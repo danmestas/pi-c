@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-26
 
+- Tapping "Earlier messages" on a long conversation no longer freezes `pic remote` for every phone: the phone can ask for a page of at most 200 earlier entries at a time, posting to the relay happens off the main loop so a slow connection never stops it answering, and the processes it starts for phone requests no longer pile up as defunct.
 - A slow or busy workspace no longer holds up every phone: `pic remote` reads and writes the journals and its own database on worker threads, so it keeps answering pings and other conversations, and a command that cannot finish in a few seconds is answered "busy" instead of waiting.
 - `pic remote restart`, and the restart after you install a newer pic, no longer sometimes leave `pic remote` stopped with "one is already running for this user".
 - For programs that vendor pic's `noise.c`, such as flak: a Noise handshake of its own, `Noise_IKprekey_P256_AESGCM_SHA256` (started with `pic_noise_hs_init_prekey`), whose first message has an early tag and an optional rotating prekey, written with `pic_noise_write1_prekey` and read in two halves with `pic_noise_read1_begin` and `pic_noise_read1_finish`, so a server can check who is calling before it unseals the prekey. The existing handshake calls are unchanged.

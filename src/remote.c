@@ -51,6 +51,7 @@
 #define RMT_MSG_CAP (4u << 20)    /* an envelope message */
 #define RMT_POST_RECORDS 32
 #define RMT_POST_BYTES (256u << 10)
+#define RMT_POST_SMALL (16u << 10) /* a post this small (a pong, an answer) may go on the quick poster */
 #define RMT_CMDS 64
 #define RMT_CHOICES 32            /* conversations with a model or level chosen from a phone */
 #define RMT_EARLIER 5             /* the requests an "earlier" sync point adds */
@@ -996,6 +997,8 @@ typedef struct {
     unsigned char *q; /* records, each as ms (8), length (2), bytes */
     size_t qlen, qcap;
     long long retry_ms;
+    int inflight;   /* a post of the records at the front is with the poster: one at a time, in order */
+    unsigned epoch; /* raised when the front is taken another way: an older post's answer is not applied */
 } rmt_lane;
 
 static int rmt_lane_add(rmt_lane *l, const unsigned char *rec, size_t n) {
@@ -1036,17 +1039,13 @@ static void rmt_lane_restamp(rmt_lane *l) {
     l->retry_ms = 0;
 }
 
-/* One post of what waits (32 records, 256 KiB at most); records older than 30 s are dropped
- * unsent, which the phone sees as a gap. 0, or -1 when the post failed (kept for later). */
-static int rmt_lane_flush(rmt_relay *r, rmt_lane *l) {
+/* What waits, as one post's body (32 records, 256 KiB at most) in *BODY, and in *SENT_TO the bytes
+ * of the queue it takes; records older than 30 s are dropped unsent first, which the phone sees as
+ * a gap. The records it took, 0 when none wait, -1 out of memory. */
+static int rmt_lane_body(rmt_lane *l, rmt_buf *body, size_t *sent_to) {
     long long now = rmt_mono_ms();
-    rmt_buf body = {NULL, 0, 0};
-    size_t at = 0, sent_to = 0;
-    int nrec = 0, st;
-    char path[128], id[32], err[256];
-    if (!l->qlen || now < l->retry_ms) {
-        return 0;
-    }
+    size_t at = 0;
+    int nrec = 0;
     while (at < l->qlen) { /* the stale ones first */
         long long ms = 0;
         size_t n = ((size_t)l->q[at + 8] << 8) | l->q[at + 9];
@@ -1065,24 +1064,24 @@ static int rmt_lane_flush(rmt_relay *r, rmt_lane *l) {
     }
     while (at < l->qlen && nrec < RMT_POST_RECORDS) {
         size_t n = ((size_t)l->q[at + 8] << 8) | l->q[at + 9];
-        if (body.len + n + 2 > RMT_POST_BYTES) {
+        if (body->len + n + 2 > RMT_POST_BYTES) {
             break;
         }
-        if (rmt_buf_add(&body, l->q + at + 8, n + 2) != 0) {
-            free(body.buf);
+        if (rmt_buf_add(body, l->q + at + 8, n + 2) != 0) {
+            free(body->buf);
+            body->buf = NULL;
             return -1;
         }
         at += 10 + n;
         nrec++;
     }
-    sent_to = at;
-    if (!nrec) {
-        return 0;
-    }
-    pic_b64u_enc(l->ch, 16, id);
-    (void)snprintf(path, sizeof path, "/v1/m/%s/c/%s/down", r->mbx, id);
-    st = rmt_call(r, "POST", path, r->owner, body.buf, body.len, "application/octet-stream", NULL, err, sizeof err);
-    free(body.buf);
+    *sent_to = at;
+    return nrec;
+}
+
+/* The relay's answer ST (-1: none) to a post of the queue's first SENT_TO bytes. 0, or -1 when the
+ * post failed (kept for later, or dropped when the channel is gone). */
+static int rmt_lane_posted(rmt_lane *l, int st, size_t sent_to) {
     if (st >= 200 && st < 300) {
         memmove(l->q, l->q + sent_to, l->qlen - sent_to);
         l->qlen -= sent_to;
@@ -1093,8 +1092,184 @@ static int rmt_lane_flush(rmt_relay *r, rmt_lane *l) {
         l->qlen = 0;
         return -1;
     }
-    l->retry_ms = now + 1000;
+    l->retry_ms = rmt_mono_ms() + 1000;
     return -1;
+}
+
+/* One post of what waits, here and now: for the pairing channel and for the last words on the way
+ * out; the loop's lanes go through the poster (rmt_lane_post). 0, or -1 when the post failed. */
+static int rmt_lane_flush(rmt_relay *r, rmt_lane *l) {
+    rmt_buf body = {NULL, 0, 0};
+    size_t sent_to = 0;
+    int nrec, st;
+    char path[128], id[32], err[256];
+    if (!l->qlen || rmt_mono_ms() < l->retry_ms) {
+        return 0;
+    }
+    if (l->inflight) { /* the poster's answer is no longer this lane's; a record posted twice is a replay the phone drops */
+        l->inflight = 0;
+        l->epoch++;
+    }
+    if ((nrec = rmt_lane_body(l, &body, &sent_to)) <= 0) {
+        return nrec;
+    }
+    pic_b64u_enc(l->ch, 16, id);
+    (void)snprintf(path, sizeof path, "/v1/m/%s/c/%s/down", r->mbx, id);
+    st = rmt_call(r, "POST", path, r->owner, body.buf, body.len, "application/octet-stream", NULL, err, sizeof err);
+    free(body.buf);
+    return rmt_lane_posted(l, st, sent_to);
+}
+
+/* ---- the poster: posts to the relay off the loop ------------------------------------------- */
+
+/* One post a poster thread makes for the loop: a lane's records, or the stream's acknowledgement
+ * alone (GET), and the relay's answer. */
+typedef struct rmt_post {
+    struct rmt_post *next;
+    unsigned char ch[16];
+    unsigned epoch;
+    size_t sent_to;
+    char path[128];
+    char ack[24]; /* Pic-Ack it carries, or "" */
+    int get;
+    char *body;
+    size_t n;
+    int status;   /* the relay's, or -1 for no answer */
+    int acked;    /* it carried Pic-Ack and the relay took it */
+} rmt_post;
+
+/* Two threads, each with its own connection: one takes the oldest post, the other only small ones,
+ * so a pong or an answer never waits behind a large page on its way. A lane has one post with them
+ * at a time, so each phone's records go in order. */
+#define RMT_POSTERS 2
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    rmt_post *todo, *done;
+    int started, acking;
+    int wake;     /* a byte here when a post is done: the loop's select wakes */
+    struct rmt_poster_thread {
+        void *po;
+        int quick;
+        rmt_relay r;
+    } t[RMT_POSTERS];
+} rmt_poster;
+
+static int rmt_post_small(const rmt_post *p) { return p->n <= RMT_POST_SMALL; }
+
+static void *rmt_poster_main(void *arg) {
+    struct rmt_poster_thread *t = arg;
+    rmt_poster *po = t->po;
+    char err[256];
+    for (;;) {
+        rmt_post *p = NULL, **at;
+        int st;
+        (void)pthread_mutex_lock(&po->mu);
+        for (;;) {
+            for (at = &po->todo; *at && t->quick && !rmt_post_small(*at); at = &(*at)->next) {
+            }
+            if ((p = *at)) {
+                *at = p->next;
+                break;
+            }
+            (void)pthread_cond_wait(&po->cv, &po->mu);
+        }
+        (void)pthread_mutex_unlock(&po->mu);
+        (void)snprintf(t->r.ack, sizeof t->r.ack, "%s", p->ack);
+        t->r.acked = 0;
+        st = p->get ? rmt_call(&t->r, "GET", p->path, t->r.owner, NULL, 0, NULL, NULL, err, sizeof err)
+                    : rmt_call(&t->r, "POST", p->path, t->r.owner, p->body, p->n, "application/octet-stream", NULL, err, sizeof err);
+        p->status = st;
+        p->acked = t->r.acked;
+        free(p->body);
+        p->body = NULL;
+        (void)pthread_mutex_lock(&po->mu);
+        p->next = po->done;
+        po->done = p;
+        (void)pthread_mutex_unlock(&po->mu);
+        while (write(po->wake, "p", 1) < 0 && errno == EINTR) {
+        }
+    }
+    return NULL;
+}
+
+/* P to the poster, its threads started at the first: 0, or -1 (P freed). */
+static int rmt_poster_queue(rmt_poster *po, const rmt_relay *r, int wake, rmt_post *p) {
+    rmt_post **at;
+    if (!po->started) {
+        pthread_attr_t a;
+        if (pthread_mutex_init(&po->mu, NULL) != 0 || pthread_cond_init(&po->cv, NULL) != 0) {
+            free(p->body);
+            free(p);
+            return -1;
+        }
+        po->wake = wake;
+        (void)pthread_attr_init(&a);
+        (void)pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        for (int i = 0; i < RMT_POSTERS; i++) {
+            pthread_t th;
+            po->t[i].po = po;
+            po->t[i].quick = i > 0;
+            po->t[i].r = *r;
+            po->t[i].r.net = NULL; /* its own connection */
+            po->started += pthread_create(&th, &a, rmt_poster_main, &po->t[i]) == 0;
+        }
+        (void)pthread_attr_destroy(&a);
+        if (!po->started) {
+            free(p->body);
+            free(p);
+            return -1;
+        }
+    }
+    (void)pthread_mutex_lock(&po->mu);
+    for (at = &po->todo; *at; at = &(*at)->next) {
+    }
+    p->next = NULL;
+    *at = p;
+    (void)pthread_cond_broadcast(&po->cv);
+    (void)pthread_mutex_unlock(&po->mu);
+    return 0;
+}
+
+/* L's next post, given to the poster unless one is with it already. */
+static void rmt_lane_post(rmt_poster *po, rmt_relay *r, int wake, rmt_lane *l) {
+    rmt_buf body = {NULL, 0, 0};
+    rmt_post *p;
+    char id[32];
+    if (l->inflight || !l->qlen || rmt_mono_ms() < l->retry_ms) {
+        return;
+    }
+    if (!(p = calloc(1, sizeof *p))) {
+        return;
+    }
+    if (rmt_lane_body(l, &body, &p->sent_to) <= 0) {
+        free(body.buf);
+        free(p);
+        return;
+    }
+    memcpy(p->ch, l->ch, 16);
+    p->epoch = l->epoch;
+    p->body = body.buf;
+    p->n = body.len;
+    (void)snprintf(p->ack, sizeof p->ack, "%s", r->ack);
+    pic_b64u_enc(l->ch, 16, id);
+    (void)snprintf(p->path, sizeof p->path, "/v1/m/%s/c/%s/down", r->mbx, id);
+    if (rmt_poster_queue(po, r, wake, p) == 0) {
+        l->inflight = 1;
+    }
+}
+
+/* The posts the poster has finished, taken by the loop: the caller applies and frees each. */
+static rmt_post *rmt_poster_done(rmt_poster *po) {
+    rmt_post *d;
+    if (!po->started) {
+        return NULL;
+    }
+    (void)pthread_mutex_lock(&po->mu);
+    d = po->done;
+    po->done = NULL;
+    (void)pthread_mutex_unlock(&po->mu);
+    return d;
 }
 
 /* ---- sessions (section 3) --------------------------------------------------------------- */
@@ -1770,6 +1945,8 @@ struct rmt_state {
     int lockfd;
     long long live_rev; /* every live value this process sends has a higher one */
     rmt_pusher push;
+    rmt_poster post;
+    long long acked; /* the highest stream id a call carried in Pic-Ack and the relay took */
     rmt_choice choices[RMT_CHOICES];
     int nchoices;
     int pipe_w;         /* the streams' pipe, for an offer's stream */
@@ -1796,6 +1973,45 @@ struct rmt_state {
     rmt_stashed stash[RMT_STASH];
     int nstash;
 };
+
+/* What the poster finished: each lane's answer applied, unless the lane's front was taken another
+ * way meanwhile (its epoch moved on); the acknowledgements the relay took. */
+static void rmt_posts_apply(rmt_state *st) {
+    rmt_post *p = rmt_poster_done(&st->post), *next;
+    for (; p; p = next) {
+        next = p->next;
+        if (p->acked && atoll(p->ack) > st->acked) {
+            st->acked = atoll(p->ack);
+        }
+        if (p->get) {
+            st->post.acking = 0;
+        }
+        for (int i = 0; !p->get && i < st->ndevs; i++) {
+            rmt_lane *l = &st->devs[i].lane;
+            if (l->inflight && l->epoch == p->epoch && memcmp(l->ch, p->ch, 16) == 0) {
+                l->inflight = 0;
+                (void)rmt_lane_posted(l, p->status, p->sent_to);
+                break;
+            }
+        }
+        free(p);
+    }
+}
+
+/* The stream's acknowledgement on its own (GET /v1/m/M/c with Pic-Ack), through the poster, one at
+ * a time. */
+static void rmt_ack_post(rmt_state *st) {
+    rmt_post *p;
+    if (st->post.acking || !st->r.ack[0] || !(p = calloc(1, sizeof *p))) {
+        return;
+    }
+    p->get = 1;
+    (void)snprintf(p->ack, sizeof p->ack, "%s", st->r.ack);
+    (void)snprintf(p->path, sizeof p->path, "/v1/m/%s/c", st->r.mbx);
+    if (rmt_poster_queue(&st->post, &st->r, st->pool.wake[1], p) == 0) {
+        st->post.acking = 1;
+    }
+}
 
 static int rmt_send(rmt_state *st, rmt_dev *d, const char *json) {
     if (!json || d->sess < 0) {
@@ -3480,7 +3696,41 @@ static int rmt_cmd_find(rmt_dev *d, const char *key) {
     return -1;
 }
 
+/* Children whose command was dropped before they ended (a prompt's, once its request is admitted;
+ * any of a device unpaired): waited for each tick, so none is left defunct. The loop's alone. */
+static pid_t *rmt_orphans;
+static int rmt_norphans, rmt_caporphans;
+
+static void rmt_orphan(pid_t pid) {
+    if (pid <= 0) {
+        return;
+    }
+    if (rmt_norphans == rmt_caporphans) {
+        int cap = rmt_caporphans ? rmt_caporphans * 2 : 16;
+        pid_t *g = realloc(rmt_orphans, (size_t)cap * sizeof *g);
+        if (!g) {
+            return;
+        }
+        rmt_orphans = g;
+        rmt_caporphans = cap;
+    }
+    rmt_orphans[rmt_norphans++] = pid;
+}
+
+static void rmt_reap(void) {
+    for (int i = 0; i < rmt_norphans;) {
+        int status;
+        pid_t w = waitpid(rmt_orphans[i], &status, WNOHANG);
+        if (w == rmt_orphans[i] || (w < 0 && errno == ECHILD)) {
+            rmt_orphans[i] = rmt_orphans[--rmt_norphans];
+        } else {
+            i++;
+        }
+    }
+}
+
 static void rmt_cmd_drop(rmt_dev *d, int i) {
+    rmt_orphan(d->cmds[i].pid);
     free(d->cmds[i].line);
     free(d->cmds[i].answer);
     if (d->cmds[i].errfd >= 0) {
@@ -4512,11 +4762,16 @@ static void rmt_prompt_start(rmt_state *st, rmt_dev *d, int jx, rmt_cmdjob *c) {
         if (g < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
             _exit(1);
         }
-        if (keyfd >= 0) {
-            (void)fcntl(keyfd, F_SETFD, 0);
+        /* the request runs in a grandchild, not pic remote's child: it outlives this one, which
+         * pic remote waits for, and is reaped by init when it ends */
+        if ((g = fork()) == 0) {
+            if (keyfd >= 0) {
+                (void)fcntl(keyfd, F_SETFD, 0);
+            }
+            execve(st->o->self, (char *const *)(void *)run, env);
+            _exit(127);
         }
-        execve(st->o->self, (char *const *)(void *)run, env);
-        _exit(127);
+        _exit(g < 0 ? 1 : 0);
     }
     free(env);
     close(null);
@@ -5606,6 +5861,90 @@ static void rmt_syncjob_done(rmt_state *st, rmt_job *jb) {
     rmt_job_reply(st, jb);
 }
 
+/* fetch: a page of what came earlier, read once on the conversation's lane (section 4): the last
+ * LIMIT entries before BEFORE (RMT_PAGE at most), their events under the fetch's key, then the end,
+ * whose seq is the first entry sent and which says whether there are entries before it. */
+typedef struct {
+    char conv[64];
+    char *wsess;
+    char key[48];
+    long long before;
+    int limit;
+} rmt_fetchjob;
+
+static void rmt_fetchjob_drop(void *p) {
+    rmt_fetchjob *g = p;
+    if (g) {
+        free(g->wsess);
+    }
+    free(g);
+}
+
+static void rmt_fetchjob_run(rmt_job *jb) {
+    rmt_fetchjob *g = jb->ctx;
+    rmt_journal *j = jb->j;
+    sqlite3_stmt *q = NULL;
+    long long from = -1, first;
+    int more = 0;
+    rmt_tfollow fo;
+    char s[32];
+    if (!j->sopen || !rmt_conv_is(&j->s, g->conv)) {
+        rmt_out_error(jb, g->key[0] ? g->key : NULL, "no_session", "no such conversation");
+        return;
+    }
+    if (sqlite3_prepare_v2(j->s.db,
+                           "SELECT coalesce(min(seq), ?2) - 1 FROM (SELECT e.seq FROM pic_submission u JOIN pic_entry e ON"
+                           " e.submission_id = u.id WHERE u.session_id = ?1 AND e.seq < ?2 ORDER BY e.seq DESC LIMIT ?3)",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, g->conv, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 2, g->before);
+        sqlite3_bind_int(q, 3, g->limit);
+        from = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int64(q, 0) : -1;
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (from >= 0 && sqlite3_prepare_v2(j->s.db,
+                                        "SELECT EXISTS (SELECT 1 FROM pic_submission u JOIN pic_entry e ON e.submission_id = u.id"
+                                        " WHERE u.session_id = ?1 AND e.seq <= ?2)",
+                                        -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, g->conv, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 2, from);
+        more = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0);
+    }
+    sqlite3_finalize(q);
+    memset(&fo, 0, sizeof fo);
+    fo.wsess = g->wsess;
+    (void)snprintf(fo.skey, sizeof fo.skey, "%s", g->key);
+    /* entries are only ever added after the last: what is before BEFORE does not change */
+    if (from < 0 || pic_follow_page(&j->s, g->conv, from, g->before, rmt_emit, &fo) != 0) {
+        int rc = sqlite3_extended_errcode(j->s.db) & 0xff;
+        rmt_lines_free(&fo.out);
+        rmt_out_error(jb, g->key[0] ? g->key : NULL, rc == SQLITE_BUSY || rc == SQLITE_INTERRUPT ? "busy" : "unavailable",
+                      "cannot read the conversation");
+        return;
+    }
+    jb->out = fo.out;
+    first = from + 1 < g->before ? from + 1 : g->before;
+    if (first < g->before) { /* the first entry sent, not merely the bound */
+        if (sqlite3_prepare_v2(j->s.db,
+                               "SELECT min(e.seq) FROM pic_submission u JOIN pic_entry e ON e.submission_id = u.id"
+                               " WHERE u.session_id = ?1 AND e.seq > ?2 AND e.seq < ?3",
+                               -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, g->conv, -1, SQLITE_STATIC);
+            sqlite3_bind_int64(q, 2, from);
+            sqlite3_bind_int64(q, 3, g->before);
+            if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) != SQLITE_NULL) {
+                first = sqlite3_column_int64(q, 0);
+            }
+        }
+        sqlite3_finalize(q);
+    }
+    (void)snprintf(s, sizeof s, "%lld", first);
+    rmt_out(jb, rmt_q("SELECT json_patch('{}', json_object('type', 'fetch', 'session', ?1, 'seq', CAST(?2 AS INTEGER), 'key',"
+                      " nullif(?3, ''), 'payload', json_object('done', json('true'), 'more', json(?4))))",
+                      4, g->wsess, s, g->key, more ? "true" : "false"));
+}
+
 /* image: the bytes of a person's image, read on the conversation's lane. */
 typedef struct {
     rmt_env e;
@@ -5647,6 +5986,44 @@ static void rmt_asks_open(rmt_state *st, rmt_dev *d) {
             }
         }
     }
+}
+
+/* fetch {"before":X,"limit":N}: a job on the conversation's lane; {"after":A,"to":B} is not carried. */
+static void rmt_fetch(rmt_state *st, rmt_dev *d, const rmt_env *e) {
+    const char *key = e->key[0] ? e->key : NULL;
+    char *v = e->payload ? rmt_q("SELECT CASE WHEN json_type(?1, '$.before') = 'integer' THEN json_extract(?1, '$.before')"
+                                 " || ' ' || CASE json_type(?1, '$.limit') WHEN 'integer' THEN json_extract(?1, '$.limit') ELSE -1 END"
+                                 " WHEN json_type(?1, '$.after') IS NOT NULL THEN 'after' END",
+                                 1, e->payload)
+                         : NULL;
+    long long before = 0, limit = -1;
+    char conv[64];
+    int jx;
+    rmt_fetchjob *g;
+    rmt_job *jb;
+    if (key && !rmt_key_ok(key)) {
+        rmt_error(st, d, NULL, "bad_message", "a fetch's key is 16 to 43 characters of A-Z, a-z, 0-9, _ and -");
+    } else if (v && strcmp(v, "after") == 0) {
+        rmt_error(st, d, key, "not_available", "fetch carries before and limit, not after and to");
+    } else if (!v || sscanf(v, "%lld %lld", &before, &limit) != 2 || before <= 0) {
+        rmt_error(st, d, key, "bad_message", "a fetch names its session and payload.before, an entry's seq");
+    } else if (rmt_resolve(st, e->session, &jx, conv) != 0) {
+        rmt_error(st, d, key, "no_session", "no such conversation");
+    } else if (!(g = calloc(1, sizeof *g)) || !(g->wsess = strdup(e->session))) {
+        rmt_fetchjob_drop(g);
+        rmt_error(st, d, key, "unavailable", "out of memory");
+    } else {
+        (void)snprintf(g->conv, sizeof g->conv, "%s", conv);
+        (void)snprintf(g->key, sizeof g->key, "%s", e->key);
+        g->before = before;
+        g->limit = limit <= 0 || limit > RMT_PAGE ? RMT_PAGE : (int)limit;
+        if ((jb = rmt_job_new(st, st->js[jx], d, rmt_fetchjob_run, rmt_done_reply, rmt_fetchjob_drop, g, "reading a page of earlier entries"))) {
+            jb->budget_ms = RMT_MESSAGE_MS;
+            (void)snprintf(jb->answering, sizeof jb->answering, "fetch");
+        }
+        rmt_job_add(st, jb);
+    }
+    free(v);
 }
 
 static void rmt_message(rmt_state *st, int si, const char *json) {
@@ -5843,11 +6220,9 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
             }
         }
         return;
-    } else if (strcmp(e.type, "pair_ready") == 0 || strcmp(e.type, "fetch") == 0) {
-        /* fetch, scrolling back, is a later landing */
-        if (strcmp(e.type, "fetch") == 0) {
-            rmt_error(st, d, NULL, "not_available", "fetch is not carried yet");
-        }
+    } else if (strcmp(e.type, "fetch") == 0) {
+        rmt_fetch(st, d, &e);
+    } else if (strcmp(e.type, "pair_ready") == 0) {
     } else {
         rmt_error(st, d, NULL, "unknown_type", e.type);
     }
@@ -6125,6 +6500,8 @@ static void rmt_unpair_device(rmt_state *st, int di, int tell) {
     rmt_names_changed(st);
     rmt_unfollow(st, d);
     d->lane.qlen = 0;
+    d->lane.inflight = 0;
+    d->lane.epoch++;
 }
 
 /* ---- pairing from a paired phone (Amendments) ------------------------------------------------- */
@@ -7295,7 +7672,7 @@ static void rmt_tick_queue(rmt_state *st, int jx) {
         memcpy(fo->dev, d->d.id, 16);
         fo->gen = d->fgen;
         fo->f = d->f;
-        fo->now = d->follow_now;
+        fo->now = d->follow_now && d->lane.qlen < RMT_POST_BYTES; /* a long history's next page once this one is on its way */
         fo->fversion = d->fversion;
         fo->earlier = d->earlier;
         fo->wsess = d->wsess ? strdup(d->wsess) : NULL;
@@ -7369,11 +7746,17 @@ static void rmt_serve_tick(rmt_state *st) {
             }
         }
     }
+    rmt_doing("applying what the poster sent", NULL);
+    rmt_posts_apply(st);
     rmt_doing("applying what the workers found", NULL);
     rmt_jobs_collect(st);
     for (int i = 0; i < st->ndevs; i++) {
         rmt_dev *d = &st->devs[i];
         if (!d->alive) {
+            for (int k = 0; k < d->ncmds; k++) { /* an unpaired phone's children are waited for all the same */
+                rmt_orphan(d->cmds[k].pid);
+                d->cmds[k].pid = 0;
+            }
             continue;
         }
         if (d->sess >= 0) {
@@ -7387,13 +7770,15 @@ static void rmt_serve_tick(rmt_state *st) {
         rmt_doing("looking at the commands of", d->d.name);
         rmt_commands_poll(st, d);
         rmt_doing("posting to the relay for", d->d.name);
-        (void)rmt_lane_flush(&st->r, &d->lane);
+        rmt_lane_post(&st->post, &st->r, st->pool.wake[1], &d->lane);
     }
     for (int i = 0; i < st->njs && !st->draining; i++) {
         if (st->js[i]->open && !st->js[i]->ticking && now - st->js[i]->tick_ms >= RMT_TICK_JOB_MS) {
             rmt_tick_queue(st, i);
         }
     }
+    rmt_doing("waiting for ended children", NULL);
+    rmt_reap();
     rmt_doing("taking the push service's answers", NULL);
     rmt_push_results(st);
     rmt_doing("watching the jobs in hand", NULL);
@@ -7446,8 +7831,8 @@ static int rmt_exe_changed(void) {
  * record waiting to be posted, no message half received, no pairing open, no push on its way. */
 static int rmt_quiet(rmt_state *st) {
     int busy;
-    if (st->offer || rmt_jobs_keyed(st)) {
-        return 0;
+    if (st->offer || rmt_jobs_keyed(st) || rmt_norphans || st->post.acking) {
+        return 0; /* a child not yet waited for would be a stranger to the newer pic */
     }
     for (int i = 0; i < st->ndevs; i++) {
         if (st->devs[i].alive && (st->devs[i].ncmds > 0 || st->devs[i].lane.qlen > 0)) {
@@ -7884,16 +8269,17 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             }
             rmt_doing("serving the phones", NULL);
             rmt_serve_tick(&st);
-            if (st.r.ack[0] && !st.r.acked && now - ack_try >= 1000 &&
+            if (st.r.acked && id > st.acked) { /* a call made on the loop carried it */
+                st.acked = id;
+            }
+            if (st.r.ack[0] && st.acked < id && now - ack_try >= 1000 &&
                 (recs - ack_recs >= RMT_ACK_RECORDS || bytes - ack_bytes >= RMT_ACK_BYTES || now - ack_since >= RMT_ACK_MS)) {
-                char path[64];
                 ack_try = now;
                 rmt_doing("acknowledging the stream to the relay", NULL);
-                (void)snprintf(path, sizeof path, "/v1/m/%s/c", st.r.mbx);
-                (void)rmt_call(&st.r, "GET", path, st.r.owner, NULL, 0, NULL, NULL, err, sizeof err);
+                rmt_ack_post(&st);
             }
-            if (st.r.acked) {
-                ack_id = id;
+            if (st.acked > ack_id) {
+                ack_id = st.acked;
                 ack_recs = recs;
                 ack_bytes = bytes;
                 ack_since = 0;

@@ -43,5 +43,10 @@ pic_follow *pic_follow_new(pic_store *s, const char *session, long long from, ch
 int pic_follow_pass(pic_follow *f, int (*emit)(void *ctx, long long seq, const char *event), void *ctx, int max,
                     long long *last, int *running, int *more);
 void pic_follow_free(pic_follow *f);
+/* Once, no follow kept: the entries of SESSION after FROM and before BEFORE, as a pass sends them
+ * (pic remote's fetch, a page of what came earlier). A request that goes on at BEFORE is not ended
+ * there. 0, or -1 with the store's error. */
+int pic_follow_page(pic_store *s, const char *session, long long from, long long before,
+                    int (*emit)(void *ctx, long long seq, const char *event), void *ctx);
 
 #endif

@@ -400,7 +400,7 @@ receiver does not know are ignored; a `type` it does not know is answered with
 |---|---|---|
 | `sessions` | `payload` optional | send the list of conversations, and again when it changes; with `{"workspace":W}`, once, every conversation of that workspace |
 | `sync` | `session`, `seq`, `key` | follow this conversation from after `seq`; -1: from the start of its latest request. `key` names this follow (below) |
-| `fetch` | `session`, `payload` | `{"after":A,"to":B}`: the events in `(A, B]`; `{"before":X,"limit":N}`: the `N` entries before `X` |
+| `fetch` | `session`, `key`, `payload` | `{"before":X,"limit":N}`: the `N` entries before `X` (at most 200, the default), once; `{"after":A,"to":B}` is not carried (Amendments) |
 | `command` | `session`, `key`, `payload` | a Pi RPC command |
 | `presence` | `payload` | `{"visible":true}` or `false` |
 | `push` | `payload` | `{"subscription":{...},"notify":"all"\|"remote"}` or `{"subscription":null}` (section 5) |
@@ -415,7 +415,7 @@ receiver does not know are ignored; a `type` it does not know is answered with
 | `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","running","seq","title","preview","state"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}],"features":["images"]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}`. `title`, `preview` and `state` are optional (below) |
 | `event` | `session`, `seq`, `key`, `origin`, `payload` | a Pi event rebuilt from committed rows |
 | `sync` | `session`, `seq`, `key`, `payload` | a mark: the phone has everything through `seq`; `{"running":BOOL,"earlier":SEQ}`, `earlier` absent when the follow shows the first request |
-| `fetch` | `session`, `seq`, `payload` | the end of a `fetch`: `{"done":true}` |
+| `fetch` | `session`, `seq`, `key`, `payload` | the end of a `fetch`: `{"done":true,"more":BOOL}`, `seq` the first entry it sent |
 | `live` | `session`, `seq`, `payload` | the reply being streamed, as one value (below) |
 | `ack` | `key`, `session` for `+W`, `payload` | the command is committed: `{"state":"pending"}` |
 | `response` | `key`, `session` for `+W`, `payload` | the Pi RPC response line |
@@ -473,7 +473,9 @@ mark it received.
   last entry. A request stopped before anything after its prompt was committed ends at a `seq` a
   mark has already closed, so the phone applies an `agent_end` at its cursor, once; any other
   event at or before the cursor is dropped as applied.
-- `fetch` is for scrolling back and is answered once, without following.
+- `fetch` is for scrolling back and is answered once, without following: the events of the last
+  `limit` entries before `before`, each carrying the fetch's `key`, then the `fetch` end (Amendments,
+  "Earlier pages").
 - An event larger than 256 KiB is sent as `{"type":"elided","eventType":T,"bytes":N}` in the
   payload; `fetch` with `"full":true` returns it whole, up to the message limit.
 
@@ -1142,8 +1144,8 @@ matches these.
 - The link `/rc` shows names the conversation by its id alone, `/#s=ID&c=DEVICE` (no journal path,
   so its QR code stays small and the link reveals no path); the page opens the conversation of
   its list whose name ends `/ID`. A notification's link still carries the full name (section 5).
-- Marks carry `earlier`, and a phone scrolls back with `sync` from it rather than `fetch`, which is
-  still not carried (section 4).
+- Marks carry `earlier`, and a phone scrolls back with `sync` from it rather than `fetch`, which was
+  not carried until "Earlier pages" below (section 4).
 - `get_session_stats`, `get_available_models` and `get_available_thinking_levels` are answered,
   for the model the conversation's next request runs on. `set_model` (one of the available models)
   and `set_thinking_level` are not rows: `pic remote` holds the choice in memory, reports it in
@@ -1224,6 +1226,21 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
   - A new question is one notification (section 5) whose `B` is pic's fixed text, `T needs your
     answer` with `T` the conversation's title, never the question's own words, so nothing it says
     reaches a lock screen. A loop's OK is told this way, not as "needs you".
+- Earlier pages (2026-11-26): pic carries `fetch` `{"before":X,"limit":N}`, so a page scrolls
+  back a bounded amount at a time instead of a `sync` from `earlier`, which sends everything from
+  there to the end again and, on a long conversation, held the computer's loop for minutes. pic
+  answers with the events of the last `N` entries of the conversation before entry `X` (`N` at
+  most 200, the default when absent or larger), each an `event` carrying the fetch's `key`, then
+  `{"type":"fetch","session":S,"seq":F,"key":K,"payload":{"done":true,"more":BOOL}}`: `F` the
+  first entry sent (`X` when there was none), `more` whether the conversation has entries before
+  `F`. A request cut by `X` gets no `agent_end` there; one wholly inside the page does. The page
+  sends `before` as the first entry it holds, shows the events above what it has (they are all
+  behind its cursor and change nothing it follows), and offers "Earlier messages" again while
+  `more` is true, the next `before` being `F`. `{"after":A,"to":B}` is answered `error`
+  `not_available`. Marks still carry `earlier`, and a `sync` from it still works, for pages from
+  before. pic posts to the relay off its loop now, on two connections of its own, the second only
+  for small posts, so a pong or an answer never waits behind a large page on its way to any phone.
+  Tier: client. Clock: none. Record: none. Default: on.
 
 ### Pairing from a paired phone
 
