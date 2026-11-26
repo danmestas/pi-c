@@ -406,6 +406,9 @@ receiver does not know are ignored; a `type` it does not know is answered with
 | `presence` | `payload` | `{"visible":true}` or `false` |
 | `push` | `payload` | `{"subscription":{...},"notify":"all"\|"remote"}` or `{"subscription":null}` (section 5) |
 | `image` | `session`, `seq`, `payload` | `{"index":I}`: the bytes of image `I` of the person's message at entry `seq` (below) |
+| `upload_begin` | `session`, `payload` | `{"id","name","size","mime"}`: a file for the workspace of `session` (`W/C` or `+W`) begins (Amendments) |
+| `upload_chunk` | `payload` | `{"id","n","data"}`: chunk `n` (from 0, in order) of upload `id`, `data` its bytes in base64 |
+| `upload_end` | `payload` | `{"id","sha256"}`: the upload is whole; `sha256` in hex |
 | `repair` | `key`, `payload` | `{"workspace":W}`, from a page before 2026-11-25: update `W` now if pic can (Amendments) |
 | `ping`, `unpair`, `pair_ready` | | |
 
@@ -419,6 +422,7 @@ receiver does not know are ignored; a `type` it does not know is answered with
 | `fetch` | `session`, `seq`, `payload` | the end of a `fetch`: `{"done":true}` |
 | `live` | `session`, `seq`, `payload` | the reply being streamed, as one value (below) |
 | `ack` | `key`, `session` for `+W`, `payload` | the command is committed: `{"state":"pending"}` |
+| `uploaded` | `payload` | `{"id","path"}`: upload `id` is in the workspace at `path`, synced (Amendments) |
 | `response` | `key`, `session` for `+W`, `payload` | the Pi RPC response line |
 | `error` | `key` if it answers a command, `payload` | `{"code","message"}` |
 | `image` | `session`, `seq`, `payload` | `{"index","mimeType","data"}`, or `{"index","error"}`: `no_image`, `removed` (pruned), `too_large` |
@@ -578,7 +582,7 @@ abort, a day for a follow-up.
 |---|---|---|
 | `get_state`, `get_messages`, `get_entries`, `get_tree`, `get_session_stats`, `get_last_assistant_text`, `get_fork_messages`, `get_commands`, `get_available_models`, `get_available_thinking_levels` | answered from the journal through the narrow open; no row | 1: the first two; 2: `get_session_stats` and the two `get_available_` lists; later: the rest |
 | `steer`, `follow_up`, `abort` | the inbox | 1 |
-| `prompt` | keyed admission, or the inbox while a request runs; `images` as above | 1; with `images`, 4 |
+| `prompt` | keyed admission, or the inbox while a request runs; `images` as above; `files`, uploads it names (Amendments) | 1; with `images`, 4 |
 | `new_session` then `prompt` | `prompt` with `session` `+W`; the response names the conversation | 2 |
 | `set_model`, `set_thinking_level` | held by `pic remote` for the conversation's next request, as `pic --mode rpc` holds its own; that request records it | 2 |
 | `set_session_name` | the conversation's name, written as `pic --mode rpc` writes it | 2 |
@@ -1155,6 +1159,25 @@ matches these.
   or a sentence when it is running or open in a pic. A purged conversation is listed nowhere. An
   older pic answers a `purge_session` `error` `not_available`, and ignores `trash`. Tier: client.
   Clock: none. Record: `pic_trash`. Default: on.
+- Files from the phone (2026-11-26): a file goes up in chunks on the encrypted lanes. Up
+  `upload_begin` `{"id","name","size","mime"}` with `session` a `W/C` or `+W` (the workspace it
+  goes to), then `upload_chunk` `{"id","n","data"}` for `n` from 0 in order, each at most 512 KiB
+  of bytes in base64, then `upload_end` `{"id","sha256"}`. `id` is 16 to 43 characters of
+  `[A-Za-z0-9_-]`. pic writes the bytes as they come to a part file in the workspace's
+  `.pic/uploads` (no symbolic link is followed there), checks the size and the sha256 against what
+  is on disk, syncs the file, and gives it `name`, or `name-2.ext` and on when another file has
+  that name; the same bytes under that name are that file. Down `uploaded` `{"id","path"}`, `path`
+  relative to the workspace (`.pic/uploads/NAME`); a repeat of `upload_end` for one of the last 8
+  gets the same. Errors are `error` with `key` the upload's id: `bad_message` (a name that is not
+  one path component, has a leading dot or control characters, or is over 128 bytes; no size),
+  `too_large` (over 25 MiB), `quota` (4 uploads open at once from a device, or 256 MiB from it in a
+  day), `no_session`, `bad_upload` (a chunk out of order or not base64, the wrong size or sha256,
+  an unknown id; the upload ends and its part file goes), `failed` (the disk). An upload with no
+  chunk for 5 minutes is given up. `prompt` takes `files`, at most 16 paths of uploads of that
+  workspace (`.pic/uploads/NAME`, there now); pic appends a line `[attached: PATH]` for each to the
+  message, and the model reads them with its tools; any other is `bad_command`. An older pic
+  answers `upload_begin` `error` `unknown_type`. Tier: client. Clock: none. Record: workspace
+  files. Default: on.
 - `rename_device` (2026-11-26): up `{"type":"rename_device","payload":{"device":ID,"name":N}}`,
   from any paired phone for any paired device, since every one is the same person's. `N` follows
   the rules of a pairing's name: control characters are taken out, other characters pic will not

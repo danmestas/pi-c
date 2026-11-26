@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-26
 
+- Attach files to a message from a paired phone: they go into the workspace's `.pic/uploads` folder and the message names them.
 - A paired phone can see the conversations you deleted, restore one, or purge one for good.
 - Archive a conversation to put it away without deleting it: `a` in `/resume`, `/archived` to see them, `pic archive` and `pic unarchive` in a shell, or Archive on a paired phone. A new message brings it back.
 - A paired phone can rename any paired device, and every phone and the terminal see the new name.
