@@ -8685,8 +8685,30 @@ static void rmt_keep_done(rmt_state *st, rmt_job *jb) {
     jb->j->keeping = 0;
 }
 
+/* Nothing in hand that needs a journal open: no command waiting for its row or its child, no
+ * message half received, no answer a job owes. Records waiting to be posted, a push, the stream's
+ * acknowledgement and children no longer tied to a command do not count: a journal is let go of
+ * without them, and they are in flight at the very tick that looks, now that the poster sends them
+ * on its own time. */
+static int rmt_journals_quiet(rmt_state *st) {
+    if (rmt_jobs_keyed(st)) {
+        return 0;
+    }
+    for (int i = 0; i < st->ndevs; i++) {
+        if (st->devs[i].alive && st->devs[i].ncmds > 0) {
+            return 0;
+        }
+    }
+    for (int i = 0; i < RMT_SESSIONS; i++) {
+        if (st->sess[i].used && st->sess[i].msg.len > 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void rmt_yield_tick(rmt_state *st) {
-    int quiet = rmt_quiet(st);
+    int quiet = rmt_journals_quiet(st);
     for (int i = 0; i < st->njs && !st->draining; i++) {
         rmt_journal *j = st->js[i];
         int *q;

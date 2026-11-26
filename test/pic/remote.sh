@@ -827,7 +827,21 @@ bg $RP
 await "$RO" 'pic remote: connected'
 cur=$(q "SELECT value FROM pic_meta WHERE key='schema_version'")
 q "DROP TABLE pic_verdict; UPDATE pic_meta SET value='18' WHERE key='schema_version'"
-pic check > /dev/null 2> "$T/yield.err" || fail "yield: not migrated: $(cat "$T/yield.err")"
+# A phone pinging all along over a slow link keeps a post on its way to the relay at every tick:
+# that holds no journal, so it does not hold up the yield.
+{
+    printf 'send {"type":"ping"}\nexpect {"type":"pong"}\nmark yield-go\n'
+    k=0
+    while [ $k -lt 300 ]; do printf 'send {"type":"ping"}\nsleep 50\n'; k=$((k + 1)); done
+} > "$T/yieldping.script"
+rm -f "$T/ph1/yield-go"
+script "$T/ph1" < "$T/yieldping.script"
+YP=$PR
+i=0; until [ -e "$T/ph1/yield-go" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "yield: the phone did not start"; sleep 0.05; done
+ctl "slow?500"
+pic check > /dev/null 2> "$T/yield.err" || { ctl "slow?0"; fail "yield: not migrated: $(cat "$T/yield.err")"; }
+ctl "slow?0"
+done_ok $YP "yield: the pinging phone"
 [ "$(q "SELECT value FROM pic_meta WHERE key='schema_version'")" = "$cur" ] || fail "yield: version not $cur"
 await "$RO" "pic remote: let go of "
 await "$RO" "pic remote: serving "

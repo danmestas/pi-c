@@ -100,8 +100,9 @@ byte on a pipe in the loop's `select`.
 - **Ticks.** Each open journal gets a tick job at most every `RMT_TICK_JOB_MS` (100 ms): the
   follow passes of the phones following it, its part of the list while a phone wants the list, the
   inbox rows and admissions its commands wait on, ended requests, loops and questions to notify.
-  Each second a keeping job lets a journal go for a newer pic, opens it again or updates an older
-  pic's, and a user job reads the devices and the workspace registry when the
+  Each second a keeping job lets a journal go for a newer pic (once no command, half message or
+  owed answer is in hand, `rmt_journals_quiet`; records on their way to the relay do not hold it),
+  opens it again or updates an older pic's, and a user job reads the devices and the workspace registry when the
   database changed. A record on a channel no device has is kept until that read (a phone paired a
   moment ago).
 - **Follows.** The loop holds a device's follow only as a handle; it gives one it lets go of back
