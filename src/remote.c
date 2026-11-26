@@ -5449,9 +5449,13 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
     /* Held by someone for a moment is not held by a second pic remote: every pic remote status,
      * /rc and terminal footer tries this lock for an instant to see whether one runs, and a
      * restart's exec leaves it free while the new image starts. Waited for up to RMT_LOCK_WAIT_MS. */
-    for (int waited = 0; (lock = rmt_lock()) == -2 && waited < RMT_LOCK_WAIT_MS; waited += 50) {
-        struct timespec ts = {0, 50000000L};
-        (void)nanosleep(&ts, NULL);
+    {
+        long long until = rmt_mono_ms() + RMT_LOCK_WAIT_MS; /* polled every 1 ms: a holder that lets go for a few ms
+                                                              between turns (a stream of status probes) is not missed */
+        while ((lock = rmt_lock()) == -2 && rmt_mono_ms() < until) {
+            struct timespec ts = {0, 1000000L};
+            (void)nanosleep(&ts, NULL);
+        }
     }
     if (lock < 0) {
         rmt_log(stderr, "%s",
