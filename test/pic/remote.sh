@@ -1555,7 +1555,9 @@ kill "$spid" 2> /dev/null
 
 # Notifications: a phone's subscription, sealed in its row, gets one line when a request ends (the
 # conversation's title, the reply's first line), as its notify and remote.notify allow, and none
-# while the page is showing; a push service that says the subscription is gone ends it.
+# while the page is showing; a push service that says the subscription is gone ends it. pic
+# remote's look at the user database is slowed (2.5 s each), so remote.notify is seen as it is when
+# a request ends, never as a look made before had it.
 spid=
 serve "sse:$S/text.sse"
 pic ask 'push first' > /dev/null 2> "$T/askp.err" || fail "ask: $(cat "$T/askp.err")"
@@ -1563,7 +1565,9 @@ SIDP=$(q "SELECT id FROM pic_session")
 SESSP="$DB/$SIDP"
 kill "$RP"
 gone "$RP"
+export PIC_TEST_RC_JOB_MS="reading the paired devices and workspaces:2500"
 remote
+unset PIC_TEST_RC_JOB_MS
 mkdir "$T/plog"
 "$SERVER" "$T/pport" "$T/plog" 3600 status:201:- status:201:- status:201:- status:410:- status:201:- &
 bg $!
@@ -1585,7 +1589,10 @@ expect {"type":"pong"}
 EOS
 done_ok $PR "push: subscribe"
 "$PIC" remote devices --json | grep -qF '"name":"Phone One","pairedMs"' || fail "push: devices"
-"$PIC" remote devices --json | grep -F '"notify":"all"' > /dev/null || fail "push: notify: $("$PIC" remote devices --json)"
+i=0 # the row is written by a job of the user database, after the pong
+until "$PIC" remote devices --json | grep -F '"notify":"all"' > /dev/null; do
+    i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "push: notify: $("$PIC" remote devices --json)"; sleep 0.05
+done
 uq "SELECT sealed FROM picu_remote_device" | grep -qF 'push/ph1' && fail "push: the subscription is not sealed"
 # A request at the terminal ends: one push, its line decrypted as the phone's browser does.
 pic ask --session "$SIDP" 'from the desk' > /dev/null 2> "$T/askp2.err" || fail "ask: $(cat "$T/askp2.err")"
@@ -1652,7 +1659,10 @@ EOS
 done_ok $PR "push: gone"
 await "$T/plog/4.req" 'Content-Length'
 await "$RO" 'notifications to Phone One ended'
-"$PIC" remote devices --json | grep -qF '"notify":"' && fail "push: gone: still subscribed: $("$PIC" remote devices --json)"
+i=0 # its row rewritten by a job of the user database
+while "$PIC" remote devices --json | grep -qF '"notify":"'; do
+    i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "push: gone: still subscribed: $("$PIC" remote devices --json)"; sleep 0.05
+done
 script "$T/ph1" <<EOS
 cmd k-push-00000000006 {"type":"command","session":"$SESSP","key":"k-push-00000000006","payload":{"type":"prompt","message":"after"}}
 expect "command":"prompt","success":true
