@@ -2748,6 +2748,13 @@ static char *rmt_pi_response(const char *payload, const char *command, int succe
                  5, payload, command, success ? "true" : "false", data, error);
 }
 
+/* A successful response whose DATA keeps its null members (json_patch, above, drops them): the answer's. */
+static char *rmt_pi_response_keep(const char *payload, const char *command, const char *data) {
+    return rmt_q("SELECT json_object('id', json_extract(?1, '$.id'), 'type', 'response', 'command', ?2, 'success', json('true'),"
+                 " 'data', json(?3))",
+                 3, payload, command, data);
+}
+
 static rmt_choice *rmt_choice_find(rmt_state *st, int jx, const char *conv) {
     for (int i = 0; i < st->nchoices; i++) {
         if (st->choices[i].jx == jx && strcmp(st->choices[i].conv, conv) == 0) {
@@ -5568,7 +5575,7 @@ static void rmt_answer(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char
     data = rmt_q("SELECT json_object('result', ?1, " RMT_SETTLED_MEMBERS("json_set(?2, '$.id', ?4)", "?3") ")", 4,
                  rc == PIC_ASK_ANSWERED ? "answered" : rc == PIC_ASK_EXPIRED ? "expired" : "already_answered", standing ? standing : "{}",
                  names, id);
-    line = rmt_pi_response(e->payload, "answer", data != NULL, data, data ? NULL : "out of memory");
+    line = data ? rmt_pi_response_keep(e->payload, "answer", data) : rmt_pi_response(e->payload, "answer", 0, NULL, "out of memory");
     rmt_response(st, d, e->key, line);
     free(line);
 done:
