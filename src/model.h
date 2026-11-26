@@ -57,6 +57,7 @@ typedef struct {
     char key_env[64];   /* variable holding the key; "" means no key */
     char key_literal[256]; /* a key written into models.json, if that is how it was given */
     char headers[1024]; /* extra "Name: value" lines, '\n' separated */
+    int auth_basic;     /* the stored credential is user:password, sent as HTTP Basic (a saved endpoint's) */
     int reasoning;
     int image_input; /* Pi's input includes "image" (models.json default: text only) */
     long context_window, max_tokens;

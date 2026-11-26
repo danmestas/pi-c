@@ -585,6 +585,7 @@ static int models_resolve(const char *name, pic_model *out, char *err, size_t er
     if (endpoint_url[0]) { /* an OpenAI-compatible server; its key is the store's row under its name */
         copy(out->api, sizeof out->api, API_CHAT);
         copy(out->base_url, sizeof out->base_url, endpoint_url);
+        out->auth_basic = pic_endpoint_basic_user(out->provider, NULL, 0);
     } else if (builtin) {
         copy(out->api, sizeof out->api, builtin->api);
         copy(out->base_url, sizeof out->base_url, builtin->base_url);

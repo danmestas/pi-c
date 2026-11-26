@@ -14,6 +14,7 @@
 #include "userdb.h"
 #include "platform.h"
 #include "http.h"
+#include "image.h"
 #include "provider_http.h"
 
 #define HTTP_TRIES 4
@@ -108,6 +109,11 @@ static int refusal(pic_store *s, const pic_model *m, const pic_http_resp *r, con
     } else {
         (void)snprintf(err, errcap, "HTTP %d%s%.300s", r->status, msg[0] ? ": " : "", msg);
     }
+    if (r->status == 401 && m->auth_basic) { /* a saved endpoint's user and password */
+        size_t used = strlen(err);
+        (void)snprintf(err + used, errcap - used, " (the endpoint refused its user and password: pic endpoints add %s %s --basic sets them again)",
+                       m->provider, m->base_url);
+    }
     return h.state == PIC_KEY_TRANSIENT;
 }
 
@@ -152,6 +158,19 @@ static long backoff_ms(const pic_http_resp *r, int tryno) {
 }
 
 void pic_auth_line(pic_auth_style auth, const char *key, char *out, size_t cap) {
+    if (auth == PIC_AUTH_BASIC) {
+        size_t n = strlen(key);
+        char *b64 = n < 4096 ? malloc(4 * ((n + 2) / 3) + 1) : NULL;
+        if (!b64) {
+            out[0] = '\0';
+            return;
+        }
+        (void)pic_base64_encode((const unsigned char *)key, n, b64);
+        (void)snprintf(out, cap, "Authorization: Basic %s", b64);
+        pic_cred_wipe(b64, strlen(b64));
+        free(b64);
+        return;
+    }
     (void)snprintf(out, cap,
                    auth == PIC_AUTH_BEARER ? "Authorization: Bearer %s"
                    : auth == PIC_AUTH_X_GOOG_API_KEY ? "x-goog-api-key: %s"
@@ -215,7 +234,7 @@ static int request_headers(pic_store *s, const pic_model *m, const char *url, pi
     s->key_until_ms = 0;
     auth_line[0] = '\0';
     if (keyed == 0) {
-        pic_auth_line(auth, key, auth_line, auth_cap);
+        pic_auth_line(m->auth_basic ? PIC_AUTH_BASIC : auth, key, auth_line, auth_cap);
         headers[nheaders++] = auth_line;
     }
     pic_cred_wipe(key, sizeof key);
