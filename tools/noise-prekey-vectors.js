@@ -2,6 +2,7 @@
 // src/noise.c is not its own reference. Node's built-in crypto only. Prints JSON; the values are
 // pinned in test/pic/test_noise.c.
 //
+// Protocol name Noise_IKprekey_P256_AESGCM_SHA256 (33 bytes, so h starts as its SHA-256).
 // Message 1: e, es, s, ss, EncryptAndHash(empty), then with a prekey P: MixHash(bind),
 // MixKey(DH(e, P)), MixKey(DH(s, P)); then EncryptAndHash(payload). Message 2 is IK's.
 const crypto = require('node:crypto');
@@ -19,16 +20,20 @@ function seal(k, n, ad, pt) {
   return cat(c.update(pt), c.final(), c.getAuthTag());
 }
 class Sym {
-  constructor(name) { const b = Buffer.alloc(32); Buffer.from(name).copy(b); this.h = b; this.ck = b; this.k = null; this.n = 0; }
+  constructor(name) {
+    const b = Buffer.from(name).length > 32 ? sha(name) : Buffer.alloc(32);
+    if (Buffer.from(name).length <= 32) Buffer.from(name).copy(b);
+    this.h = b; this.ck = b; this.k = null; this.n = 0;
+  }
   mixHash(d) { this.h = sha(this.h, d); }
   mixKey(ikm) { [this.ck, this.k] = hkdf(this.ck, ikm); this.n = 0; }
   enc(pt) { const c = seal(this.k, nonce(this.n++), this.h, pt); this.mixHash(c); return c; }
 }
-const IK = 'Noise_IK_P256_AESGCM_SHA256';
+const IKP = 'Noise_IKprekey_P256_AESGCM_SHA256';
 // Message 1 as the initiator writes it. SS and SP are the ss and DH(s, P) outputs, so a forger
 // can pass its own; ie and is are the initiator's ephemeral and static private keys.
 function msg1(prologue, rsp, ie, isp, ss, prekey, bind, sp, p1) {
-  const I = new Sym(IK), iep = pub(ie);
+  const I = new Sym(IKP), iep = pub(ie);
   I.mixHash(prologue); I.mixHash(rsp);
   I.mixHash(iep); I.mixKey(dh(ie, rsp));
   const cs = I.enc(isp); I.mixKey(ss);
@@ -38,7 +43,7 @@ function msg1(prologue, rsp, ie, isp, ss, prekey, bind, sp, p1) {
 }
 // Message 2, <- e, ee, se, from the initiator's symmetric state (both sides agree on it).
 function msg2(I, re, iep, isp, p2) {
-  const R = new Sym(IK); R.h = I.h; R.ck = I.ck;
+  const R = new Sym(IKP); R.h = I.h; R.ck = I.ck;
   const rep = pub(re);
   R.mixHash(rep); R.mixKey(dh(re, iep)); R.mixKey(dh(re, isp));
   return { m2: cat(rep, R.enc(p2)), h: R.h };
@@ -66,7 +71,7 @@ const hubS = seq(0x01), devS = seq(0x21), ie = seq(0x81), re = seq(0xa1), preP =
 const hubP = pub(hubS), devP = pub(devS), preK = pub(preP), iep = pub(ie);
 const id = Buffer.from('e1e2e3e4e5e6e7e8', 'hex');
 const p1 = Buffer.from('set alpha beta'), p2 = Buffer.from('ok');
-const out = { keys: { responder_static_private: hex(hubS), initiator_static_private: hex(devS), initiator_ephemeral_private: hex(ie),
+const out = { protocol: IKP, keys: { responder_static_private: hex(hubS), initiator_static_private: hex(devS), initiator_ephemeral_private: hex(ie),
   responder_ephemeral_private: hex(re), prekey_private: hex(preP), prekey_public: hex(preK) }, payload1: p1.toString(), payload2: p2.toString() };
 {
   const prologue = cat('pic-noise-prekey/1', Buffer.from([0]));

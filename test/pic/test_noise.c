@@ -212,19 +212,19 @@ static void test_exact_capacity(void) {
     pic_noise_hs_wipe(&R);
 }
 
-/* ---- the prekey variant of IK message 1 (tools/noise-prekey-vectors.js) ------------------------ */
+/* ---- Noise_IKprekey_P256_AESGCM_SHA256 (tools/noise-prekey-vectors.js) ------------------------- */
 
 #define PK_PLAIN_PROLOGUE "7069632d6e6f6973652d7072656b65792f3100"
 #define PK_PLAIN_M1                                                                                        \
-    "04ecb6a2f86c7825ee71d022c29b9f8aa35971520ec3f9739855635765ead1bd14adad028bfba628ed75b72e3cbeb1ef192e6" \
-    "0f52b3e2021497df3afb3006550df705dc3c1d937c536021301dd7fd942b9036e335004e99e297bea2bc7cd5a22230351ad33" \
-    "dc29e5ca0f0704dceb3cd44553876357e2aae0a6b34e6b113144c8176a9c869b95efc7d715414754766dddd3eee95d90e99fb" \
-    "a26faab70974aa612a3b068985ef99b925cc2811ab16c4da310d93b9f4696fe416ccb0ffc04a93b27"
-#define PK_PLAIN_H1 "a5bf865f9019f2c810281d77507a83d3d5527f41477e85ed48b113df6c6ea01c"
+    "04ecb6a2f86c7825ee71d022c29b9f8aa35971520ec3f9739855635765ead1bd14adad028bfba628ed75b72e3cbeb1ef192e" \
+    "60f52b3e2021497df3afb3006550dfeb2cc14bfa8ef4031349c48c446feacb739f5eac6fa43601ecb553cdea4803f53223b0" \
+    "ef8b1eba367400f11e345372c7ec2df6f590a1ab099cd3935b7b10660a5cec6d13addf4767895c2016c65621979f3f7b11a4" \
+    "6b5f564e6f54090ebcb4c2ea6552bcc4140ee2ced42ea4a17edce4b9de716e00a347c3d15e02cef23f10"
+#define PK_PLAIN_H1 "e40f1fe927f88dfd9ceaac8e187c505989cd0eb3dfa664a0441b4350bcb4e50a"
 #define PK_PLAIN_M2                                                                                        \
-    "04ad137f7ef829eef8a8571bf4d307664ea8e024e05bda4e26da8f7ae884456058a88e48c9a1d9386471f13f2559758edc4bc" \
-    "1e11394eb415d63e2d33e4d38519d405aa9b8657a0e8e9e15602e93fdf21a9beb"
-#define PK_PLAIN_H2 "2ab75715d5d7592a4d5178ffcb50c9cc123b66c128468aeb621e011fded09e20"
+    "04ad137f7ef829eef8a8571bf4d307664ea8e024e05bda4e26da8f7ae884456058a88e48c9a1d9386471f13f2559758edc4b" \
+    "c1e11394eb415d63e2d33e4d38519d2657ebf4d0444ad541e955ddae772335666a"
+#define PK_PLAIN_H2 "84a23a0111d5ed63fafbcb206e5c87f80c98c1b4991e528b746bf271ac432ac4"
 #define PK_PROLOGUE "7069632d6e6f6973652d7072656b65792f3101"
 #define PK_BIND                                                                                            \
     "01e1e2e3e4e5e6e7e8043c06b1c7fc699ccd77641f46f0c0492cfd76bf784e4ed1968f13ae1d646568cbae90b48f7cf4acfde" \
@@ -233,20 +233,20 @@ static void test_exact_capacity(void) {
     "043c06b1c7fc699ccd77641f46f0c0492cfd76bf784e4ed1968f13ae1d646568cbae90b48f7cf4acfde4fc09b124c424aeba6" \
     "6f604aef18c7201be06272b905899"
 #define PK_M1                                                                                              \
-    "04ecb6a2f86c7825ee71d022c29b9f8aa35971520ec3f9739855635765ead1bd14adad028bfba628ed75b72e3cbeb1ef192e6" \
-    "0f52b3e2021497df3afb3006550df705dc3c1d937c536021301dd7fd942b9036e335004e99e297bea2bc7cd5a22230351ad33" \
-    "dc29e5ca0f0704dceb3cd44553876357e2aae0a6b34e6b113144c8176a1439264f1245806bf0dd3d24259573caf331f75b161" \
-    "b451ff2b76d0302a3e8b6e47458fe8e9f320ae2f4e2194d028a87d7f2ab7be42963243edc1674954f"
-#define PK_H1 "b4ef776ec45ca8422b4d4a0e904baadd1592cf945d174f4aef84549574430437"
+    "04ecb6a2f86c7825ee71d022c29b9f8aa35971520ec3f9739855635765ead1bd14adad028bfba628ed75b72e3cbeb1ef192e" \
+    "60f52b3e2021497df3afb3006550dfeb2cc14bfa8ef4031349c48c446feacb739f5eac6fa43601ecb553cdea4803f53223b0" \
+    "ef8b1eba367400f11e345372c7ec2df6f590a1ab099cd3935b7b10660a5ca9aea7c1d834cdb256230bc15038eff7a1cbaa7f" \
+    "27b6db5fb9c6c95ca5bc4f276c5432dd19a43c92ca644f9577e6c6f16c792c197b1349da0e652cc4c86e"
+#define PK_H1 "a4856de436a51fab75f6a681ff24c9014ee373fb6f8ccdbc64dc12052b3aab67"
 #define PK_M2                                                                                              \
-    "04ad137f7ef829eef8a8571bf4d307664ea8e024e05bda4e26da8f7ae884456058a88e48c9a1d9386471f13f2559758edc4bc" \
-    "1e11394eb415d63e2d33e4d38519d495ff331fc0f3f0ef81c6f4e8eacc40ca292"
-#define PK_H2 "ce8d99d811818e6ea54fd4c01df35119cf3780c7bb72b23ba38670c00522fa37"
+    "04ad137f7ef829eef8a8571bf4d307664ea8e024e05bda4e26da8f7ae884456058a88e48c9a1d9386471f13f2559758edc4b" \
+    "c1e11394eb415d63e2d33e4d38519d056779042a79e38f5e16945238f449266983"
+#define PK_H2 "06dffc88c8dab60efc1a2d700f0d5305d20ee7ac15e278efda0023ea19123945"
 #define PK_FORGED_M1                                                                                       \
-    "04ecb6a2f86c7825ee71d022c29b9f8aa35971520ec3f9739855635765ead1bd14adad028bfba628ed75b72e3cbeb1ef192e6" \
-    "0f52b3e2021497df3afb3006550df705dc3c1d937c536021301dd7fd942b9036e335004e99e297bea2bc7cd5a22230351ad33" \
-    "dc29e5ca0f0704dceb3cd44553876357e2aae0a6b34e6b113144c8176a1439264f1245806bf0dd3d24259573caf331f75b161" \
-    "b451ff2b76d0302a3e8b650736ce79edc041b4cb1617eb911da4aab533261782b0a2f54c368cc6bce"
+    "04ecb6a2f86c7825ee71d022c29b9f8aa35971520ec3f9739855635765ead1bd14adad028bfba628ed75b72e3cbeb1ef192e" \
+    "60f52b3e2021497df3afb3006550dfeb2cc14bfa8ef4031349c48c446feacb739f5eac6fa43601ecb553cdea4803f53223b0" \
+    "ef8b1eba367400f11e345372c7ec2df6f590a1ab099cd3935b7b10660a5ca9aea7c1d834cdb256230bc15038eff7a1cbaa7f" \
+    "27b6db5fb9c6c95ca5bc4f270a2c737beb63ce02f18dbcbd981db39e6e73348b973a1013fc0ff204b00c"
 /* DH(initiator ephemeral, this point) is all zeros: e^-1 times the point (0, y) */
 #define PK_ZERO_DH                                                                                         \
     "0499a4b3cd790b5edb682a338536928f0b3c27363ec6edeef6ad7261f8091dc7b553df73ff417210f3f83c9aa82808123ec42" \
@@ -294,11 +294,11 @@ static void pk_setup(pk_keys *k, int prekey) {
 
 static void pk_init(const pk_keys *k, pic_noise_hs *I, pic_noise_hs *R) {
     if (I) {
-        pic_noise_hs_init(I, 1, &k->dev, k->hub.pub, NULL, k->prologue, k->prologue_n);
+        pic_noise_hs_init_prekey(I, 1, &k->dev, k->hub.pub, k->prologue, k->prologue_n);
         assert(pic_noise_hs_ephemeral(I, k->ie) == 0);
     }
     if (R) {
-        pic_noise_hs_init(R, 0, &k->hub, NULL, NULL, k->prologue, k->prologue_n);
+        pic_noise_hs_init_prekey(R, 0, &k->hub, NULL, k->prologue, k->prologue_n);
         assert(pic_noise_hs_ephemeral(R, k->re) == 0);
     }
 }
@@ -354,22 +354,62 @@ static void pk_vector(int prekey) {
     pic_noise_hs_wipe(&R);
 }
 
-/* Without a prekey the new calls are IK as it is, plus the early tag: the head they write is,
- * byte for byte, what today's write1 writes for an empty payload, and read1 reads that head. */
-static void pk_ik_equivalence(void) {
+/* The prekey protocol and plain IK never read each other's message 1, with or without a prekey,
+ * and a state of one kind refuses the other kind's calls. */
+static void pk_protocols_apart(void) {
     pk_keys k;
     pic_noise_hs I, R;
-    unsigned char a[1024], b[1024], pl[64];
-    size_t an, bn, n;
-    pk_setup(&k, 0);
-    pk_init(&k, &I, NULL);
-    assert(pic_noise_write1_prekey(&I, NULL, NULL, 0, PK_PAYLOAD1, strlen(PK_PAYLOAD1), a, sizeof a, &an) == 0);
-    pk_init(&k, &I, NULL);
-    assert(pic_noise_write1(&I, NULL, 0, b, sizeof b, &bn) == 0);
-    assert(bn == PK_HEAD && an == PK_HEAD + strlen(PK_PAYLOAD1) + 16 && memcmp(a, b, bn) == 0);
+    unsigned char ik[1024], pk[1024], nopk[1024], pl[256];
+    size_t ikn, pkn, nopkn, n, used = 0;
+    pk_setup(&k, 1);
+    pkn = unhex(PK_M1, pk);
+    nopkn = unhex(PK_PLAIN_M1, nopk);
+    pic_noise_hs_init(&I, 1, &k.dev, k.hub.pub, NULL, k.prologue, k.prologue_n);
+    assert(pic_noise_hs_ephemeral(&I, k.ie) == 0);
+    assert(pic_noise_write1(&I, PK_PAYLOAD1, strlen(PK_PAYLOAD1), ik, sizeof ik, &ikn) == 0);
+    /* the name alone sets them apart: the same keys, ephemeral and prologue */
+    assert(memcmp(ik, pk, PIC_NOISE_PUB) == 0 && memcmp(ik, pk, PIC_NOISE_PUB + 32) != 0);
+    /* a plain IK responder: read1 rejects both prekey messages, begin refuses its state */
+    for (int c = 0; c < 2; c++) {
+        pic_noise_hs_init(&R, 0, &k.hub, NULL, NULL, k.prologue, k.prologue_n);
+        assert(pic_noise_read1(&R, c ? nopk : pk, c ? nopkn : pkn, pl, sizeof pl, &n) == -1);
+    }
+    pic_noise_hs_init(&R, 0, &k.hub, NULL, NULL, k.prologue, k.prologue_n);
+    assert(pic_noise_read1_begin(&R, pk, pkn, &used) == -1);
+    pic_noise_hs_init(&R, 0, &k.hub, NULL, NULL, k.prologue, k.prologue_n);
+    assert(pic_noise_read1(&R, ik, ikn, pl, sizeof pl, &n) == 0); /* and still reads IK */
+    /* a prekey responder: begin rejects the IK message, and read1 refuses its state */
     pk_init(&k, NULL, &R);
-    assert(pic_noise_read1(&R, a, PK_HEAD, pl, sizeof pl, &n) == 0 && n == 0);
-    assert(memcmp(R.rs, k.dev.pub, PIC_NOISE_PUB) == 0);
+    assert(pic_noise_read1_begin(&R, ik, ikn, &used) == -1);
+    pk_init(&k, NULL, &R);
+    assert(pic_noise_read1(&R, pk, pkn, pl, sizeof pl, &n) == -1);
+    /* and the writers: write1 refuses a prekey state, write1_prekey an IK one */
+    pk_init(&k, &I, NULL);
+    assert(pic_noise_write1(&I, "x", 1, pl, sizeof pl, &n) == -1);
+    pic_noise_hs_init(&I, 1, &k.dev, k.hub.pub, NULL, k.prologue, k.prologue_n);
+    assert(pic_noise_write1_prekey(&I, NULL, NULL, 0, "x", 1, pl, sizeof pl, &n) == -1);
+    /* The guards alone: a writer whose kind flag is flipped makes a message that matches the other
+     * kind's processing under the reader's own name, and the reader still refuses its state. */
+    pk_init(&k, &I, NULL);
+    I.prekey_mode = 0; /* IKprekey's name, IK's message 1 */
+    assert(pic_noise_write1(&I, "x", 1, ik, sizeof ik, &ikn) == 0);
+    pk_init(&k, NULL, &R);
+    assert(pic_noise_read1(&R, ik, ikn, pl, sizeof pl, &n) == -1);
+    pk_init(&k, NULL, &R);
+    R.prekey_mode = 0;
+    assert(pic_noise_read1(&R, ik, ikn, pl, sizeof pl, &n) == 0); /* the message itself is sound */
+    pic_noise_hs_init(&I, 1, &k.dev, k.hub.pub, NULL, k.prologue, k.prologue_n);
+    assert(pic_noise_hs_ephemeral(&I, k.ie) == 0);
+    I.prekey_mode = 1; /* IK's name, the prekey message 1 */
+    assert(pic_noise_write1_prekey(&I, NULL, NULL, 0, "x", 1, pk, sizeof pk, &pkn) == 0);
+    pic_noise_hs_init(&R, 0, &k.hub, NULL, NULL, k.prologue, k.prologue_n);
+    assert(pic_noise_read1_begin(&R, pk, pkn, &used) == -1);
+    pic_noise_hs_init(&R, 0, &k.hub, NULL, NULL, k.prologue, k.prologue_n);
+    R.prekey_mode = 1;
+    assert(pic_noise_read1_begin(&R, pk, pkn, &used) == 0);
+    pic_noise_hs_init(&R, 0, &k.hub, NULL, NULL, k.prologue, k.prologue_n);
+    R.step = 3; /* as if begun, on an IK state: finish refuses it */
+    assert(pic_noise_read1_finish(&R, pk + PK_HEAD, pkn - PK_HEAD, NULL, NULL, 0, pl, sizeof pl, &n) == -1);
     pic_noise_hs_wipe(&I);
     pic_noise_hs_wipe(&R);
 }
@@ -622,8 +662,8 @@ static void test_prekey(void) {
     pk_vector(0);
     pk_vector(1);
     puts("ok prekey vectors: message 1, h, message 2, with and without a prekey");
-    pk_ik_equivalence();
-    puts("ok prekey IK equivalence: the head is today's write1 of an empty payload");
+    pk_protocols_apart();
+    puts("ok prekey and IK apart: neither responder reads the other's message 1, states do not mix");
     pk_failures();
     pk_forged();
     pk_invalid_point();

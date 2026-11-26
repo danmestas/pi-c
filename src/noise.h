@@ -37,6 +37,7 @@ typedef struct {
     int fixed_e; /* e was given (the vectors); else made at the first write */
     unsigned char rs[PIC_NOISE_PUB], re[PIC_NOISE_PUB];
     unsigned char psk[32];
+    int prekey_mode; /* started by pic_noise_hs_init_prekey */
 } pic_noise_hs;
 
 /* Starts a handshake: IKpsk1 when PSK is not NULL, else IK. S is this side's static key; RS the
@@ -53,21 +54,28 @@ int pic_noise_write1(pic_noise_hs *hs, const void *payload, size_t len, unsigned
 int pic_noise_read1(pic_noise_hs *hs, const unsigned char *msg, size_t len, unsigned char *out, size_t cap, size_t *n);
 int pic_noise_write2(pic_noise_hs *hs, const void *payload, size_t len, unsigned char *out, size_t cap, size_t *n);
 int pic_noise_read2(pic_noise_hs *hs, const unsigned char *msg, size_t len, unsigned char *out, size_t cap, size_t *n);
-/* Message 1 with an early tag and an optional prekey P, IK only (flak's request, ticket 113;
- * tools/noise-prekey-vectors.js is the reference). The initiator writes e, es, s, ss,
+/* Message 1 with an early tag and an optional prekey P (flak's request, ticket 113;
+ * tools/noise-prekey-vectors.js is the reference), its own protocol: PIC_NOISE_IKPREKEY, a name
+ * longer than 32 bytes, so h starts as its SHA-256 (Noise 5.2). A state for it comes only from
+ * pic_noise_hs_init_prekey (IK's arguments, no psk), and the two kinds never mix: the calls below
+ * refuse a state from pic_noise_hs_init, and pic_noise_write1 and pic_noise_read1 refuse one from
+ * pic_noise_hs_init_prekey. The initiator writes e, es, s, ss,
  * EncryptAndHash(empty), then when PREKEY is not NULL MixHash(BIND), MixKey(DH(e, P)),
  * MixKey(DH(s, P)), then EncryptAndHash(payload). PREKEY NULL requires BIND NULL; BIND NULL
- * requires BIND_LEN 0. Without a prekey the first PIC_NOISE_PUB * 2 + 32 bytes are what
- * pic_noise_write1 writes for an empty payload. The responder reads in two halves: begin consumes
+ * requires BIND_LEN 0. The responder reads in two halves: begin consumes
  * e, es, s, ss and the tag from the start of MSG, sets *used, and leaves hs->rs authenticated (or
  * the sender holds the responder's private key); finish takes the rest of the message, mixes the
  * prekey the same way (DH(P, re), DH(P, rs)) and decrypts the payload into OUT (CAP bytes). Between
  * the halves only finish or pic_noise_hs_wipe may follow. Each returns 0, or -1 (an IKpsk1 state,
  * the wrong role or order, an invalid point or an all-zero DH output, too small a buffer, a tag that
- * does not verify); after -1 the state is wiped and refuses every call. Message 2 is unchanged.
+ * does not verify, a state not from pic_noise_hs_init_prekey); after -1 the state is wiped and
+ * refuses every call. Message 2 is unchanged.
  * Finish runs once and consumes the state, success or not: a responder holding more than one
  * prekey (during rotation) must pick the one the message names, such as by an id in the
  * cleartext header and in BIND, or copy hs before finish to try another. */
+#define PIC_NOISE_IKPREKEY "Noise_IKprekey_P256_AESGCM_SHA256"
+void pic_noise_hs_init_prekey(pic_noise_hs *hs, int initiator, const pic_noise_keypair *s, const unsigned char *rs,
+                              const unsigned char *prologue, size_t prologue_len);
 int pic_noise_write1_prekey(pic_noise_hs *hs, const unsigned char prekey[PIC_NOISE_PUB], const unsigned char *bind,
                             size_t bind_len, const void *payload, size_t len, unsigned char *out, size_t cap, size_t *n);
 int pic_noise_read1_begin(pic_noise_hs *hs, const unsigned char *msg, size_t len, size_t *used);
