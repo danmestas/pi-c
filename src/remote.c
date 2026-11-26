@@ -802,6 +802,9 @@ static int rmt_stream_body(void *ctx, const char *bytes, size_t n) {
     }
     if (atomic_load(&s->state) != RMT_CONN_CONNECTED) {
         atomic_store(&s->attempts, 0);
+        if (!atomic_load(&s->opened_ms)) { /* opened before connected: status never says one without the other */
+            atomic_store(&s->opened_ms, rmt_wall_ms());
+        }
         atomic_store(&s->state, RMT_CONN_CONNECTED);
     }
     rc = pic_sse_feed(p, bytes, n);
@@ -900,6 +903,7 @@ static void *rmt_stream_main(void *arg) {
         if (rmt_mono_ms() - t0 >= 30000) {
             wait = 1000;
         }
+        atomic_store(&s->state, RMT_CONN_CONNECTING); /* not connected first, then no opening: never connected with none */
         atomic_store(&s->opened_ms, 0);
         if (!s->ended_ms) {
             s->ended_ms = rmt_mono_ms() ? rmt_mono_ms() : 1;
@@ -1669,7 +1673,7 @@ static int rmt_tally_due(rmt_tally *t) {
 #define RMT_JOB_GRACE_MS 1000LL  /* and one running this long past its budget, by the loop */
 #define RMT_TICK_JOB_MS 100LL    /* a journal's tick job (follows, notifications, asks) at most this often */
 #define RMT_TICK_MS 5000         /* the budget of a tick job's statements */
-#define RMT_USER_BUSY_MS 1000    /* a worker's wait for the user database another process writes */
+#define RMT_USER_BUSY_MS 10000   /* a worker's wait for the user database another process writes: off the loop */
 #define RMT_BACKGROUND_MS 500LL  /* a tick or keeping job queued this long goes before the phones' commands */
 
 /* The most work one phone message may do in the journals, and for how long: past either its
@@ -1789,7 +1793,6 @@ struct rmt_state {
     int newer;     /* a newer pic waits to start */
     int draining;  /* and nothing is under way: no new tick, keeping or user jobs until the jobs in hand end */
     char *names;   /* the devices' names by id (rmt_device_names), made again when they change */
-    char notify[16]; /* the setting remote.notify, as the last user job read it */
     unsigned user_gen; /* raised at each device row this process writes: an older read of the table is stale */
     int user_job, user_force;
     long long user_ms;
@@ -4887,6 +4890,7 @@ enum { RMT_ROW_SEEN, RMT_ROW_WRITE, RMT_ROW_DELETE, RMT_ROW_ADD };
 typedef struct {
     int op, rc;
     rmt_device d;
+    int tries;      /* RMT_ROW_WRITE of a subscription: writes tried so far */
     char err[256];
     unsigned offer; /* RMT_ROW_ADD: the offer it answers (st->offer_serial) */
 } rmt_rowjob;
@@ -4962,23 +4966,33 @@ static void rmt_row_logged(rmt_state *st, rmt_job *jb) {
     }
 }
 
-/* push from the phone, once its row is written: the device's subscription in memory too. */
+/* SRC's subscription and notify, D's in memory. */
+static void rmt_push_apply(rmt_dev *d, const rmt_device *src) {
+    (void)snprintf(d->d.notify, sizeof d->d.notify, "%s", src->notify);
+    (void)snprintf(d->d.endpoint, sizeof d->d.endpoint, "%s", src->endpoint);
+    memcpy(d->d.p256dh, src->p256dh, sizeof d->d.p256dh);
+    memcpy(d->d.auth, src->auth, sizeof d->d.auth);
+    d->refused = 0;
+    d->push_hold_ms = 0;
+}
+
+/* push from the phone, its row written. Its choice is in force since the message came, and stays:
+ * a write that failed (the user database held by another process past the busy wait) is tried
+ * again, up to 5 times, unless the phone sent another choice meanwhile; never put back, which
+ * would notify a phone that asked not to be. */
 static void rmt_push_set_done(rmt_state *st, rmt_job *jb) {
     rmt_rowjob *r = jb->ctx;
     rmt_dev *d = rmt_job_dev(st, jb);
-    if (!d) {
+    rmt_job *again;
+    if (!d || r->rc == 0 || strcmp(d->d.endpoint, r->d.endpoint) != 0 || strcmp(d->d.notify, r->d.notify) != 0) {
         return;
     }
-    if (r->rc != 0) {
-        rmt_error(st, d, NULL, "failed", r->err);
+    if (r->tries >= 4 || !(again = rmt_row_job(st, d, RMT_ROW_WRITE, &d->d, rmt_push_set_done, "writing a phone's subscription"))) {
+        rmt_log(stderr, "pic remote: cannot save %s's notifications (in force until pic remote stops): %s\n", d->d.name, r->err);
         return;
     }
-    (void)snprintf(d->d.notify, sizeof d->d.notify, "%s", r->d.notify);
-    (void)snprintf(d->d.endpoint, sizeof d->d.endpoint, "%s", r->d.endpoint);
-    memcpy(d->d.p256dh, r->d.p256dh, sizeof d->d.p256dh);
-    memcpy(d->d.auth, r->d.auth, sizeof d->d.auth);
-    d->refused = 0;
-    d->push_hold_ms = 0;
+    ((rmt_rowjob *)again->ctx)->tries = r->tries + 1;
+    rmt_job_add(st, again);
 }
 
 /* ---- notifications (section 5) ------------------------------------------------------------ */
@@ -5132,12 +5146,12 @@ static unsigned long long rmt_hash(const char *s) {
 }
 
 /* A request ended in conversation CONV of J, titled CTITLE (PIC_TITLE_SQL; "" for none): one line to
- * each device that wants it (its notify, remote.notify, not looking at the page, not one for this
- * conversation in the last 30 s). */
-static void rmt_notify(rmt_state *st, rmt_journal *j, const char *conv, const char *ctitle, int phone, long long seq,
+ * each device that wants it (its notify, SETTING the remote.notify its job read, not looking at the
+ * page, not one for this conversation in the last 30 s). */
+static void rmt_notify(rmt_state *st, rmt_journal *j, const char *setting, const char *conv, const char *ctitle, int phone, long long seq,
                        const char *body) {
     char *title, *sess;
-    const char *mode = st->notify[0] ? st->notify : "all"; /* remote.notify, as the user job last read it */
+    const char *mode = setting && *setting ? setting : "all"; /* remote.notify, as the job that found it read it */
     long long now = rmt_mono_ms();
     unsigned long long h;
     size_t n;
@@ -5437,7 +5451,15 @@ static void rmt_push_set(rmt_state *st, rmt_dev *d, const char *payload) {
         return;
     }
     (void)err;
-    rmt_job_add(st, rmt_row_job(st, d, RMT_ROW_WRITE, &nd, rmt_push_set_done, "writing a phone's subscription"));
+    { /* in force now, as the phone asked: a request ending while the row is written follows it */
+        rmt_job *jb = rmt_row_job(st, d, RMT_ROW_WRITE, &nd, rmt_push_set_done, "writing a phone's subscription");
+        if (!jb) {
+            rmt_error(st, d, NULL, "failed", "out of memory");
+            return;
+        }
+        rmt_push_apply(d, &nd); /* the phone's choice holds; a failed write is tried again (rmt_push_set_done) */
+        rmt_job_add(st, jb);
+    }
 }
 
 /* ---- repair: an older page's Fix ------------------------------------------------------- */
@@ -5826,8 +5848,7 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
             self = di == s->dev;
             rmt_log(stdout, "pic remote: %s unpaired %s\n", d->d.name, st->devs[di].d.name);
             (void)fflush(stdout);
-            rmt_unpair_device(st, di, 1);
-            rmt_devices_tell(st);
+            rmt_unpair_device(st, di, 1); /* the list goes to the phones once its row is gone (rmt_unpaired_done) */
             if (self) { /* its session is gone with it */
                 rmt_env_free(&e);
                 return;
@@ -6090,8 +6111,11 @@ static void rmt_record_on(rmt_state *st, const unsigned char ch[16], const unsig
 static void rmt_offer_closing(rmt_state *st);
 static int rmt_devices_sync(rmt_state *st, int quiet);
 
+/* An unpaired device's row deleted: its channel at the relay goes, and the device list to every phone
+ * that asked for it, now that the list answers after the commit. */
 static void rmt_unpaired_done(rmt_state *st, rmt_job *jb) {
     rmt_delete_channel(&st->r, ((rmt_rowjob *)jb->ctx)->d.channel);
+    rmt_devices_tell(st);
 }
 
 static void rmt_unpair_device(rmt_state *st, int di, int tell) {
@@ -6479,7 +6503,6 @@ typedef struct {
     unsigned gen;
     char **known;
     int nknown;
-    char notify[16];
     int read;
     rmt_device *list;
     int n;
@@ -6509,11 +6532,9 @@ static void rmt_userjob_run(rmt_job *jb) {
      * compares it with what it saw last, never with another worker's */
     static _Thread_local long long seen = -1;
     rmt_userjob *u = jb->ctx;
-    char *v = pic_setting("remote.notify"), err[256];
+    char err[256];
     long long now = rmt_data_version(pic_userdb(NULL, 0));
     int bad;
-    (void)snprintf(u->notify, sizeof u->notify, "%s", v && *v ? v : "all");
-    free(v);
     if (now == seen && now >= 0 && !u->force) {
         return;
     }
@@ -6531,7 +6552,6 @@ static void rmt_userjob_run(rmt_job *jb) {
 static void rmt_userjob_done(rmt_state *st, rmt_job *jb) {
     rmt_userjob *u = jb->ctx;
     st->user_job = 0;
-    (void)snprintf(st->notify, sizeof st->notify, "%s", u->notify);
     if (!u->read) {
         rmt_stash_replay(st);
         return;
@@ -7080,6 +7100,7 @@ typedef struct {
     size_t nlh;
     long long ldv, ltc, lms;
     rmt_tnotes notes;
+    char notify[16];         /* remote.notify, read when the notes were made */
     rmt_lines asks;          /* ask and ask_settled, to every phone */
 } rmt_tick;
 
@@ -7178,6 +7199,11 @@ static void rmt_tick_run(rmt_job *jb) {
     rmt_push_check(&t->notes, j);
     rmt_wake_tick(&t->notes, j);
     rmt_ask_check(j, t->names, &t->asks, &t->notes);
+    if (t->notes.n) { /* the setting as it is now, not as a look at the user database some time ago saw it */
+        char *v = pic_setting("remote.notify");
+        (void)snprintf(t->notify, sizeof t->notify, "%s", v && *v ? v : "all");
+        free(v);
+    }
 }
 
 static void rmt_tick_done(rmt_state *st, rmt_job *jb) {
@@ -7263,7 +7289,7 @@ static void rmt_tick_done(rmt_state *st, rmt_job *jb) {
     }
     for (int i = 0; i < t->notes.n; i++) {
         rmt_tnote *n = &t->notes.v[i];
-        rmt_notify(st, j, n->conv, n->ctitle, n->phone, n->seq, n->body);
+        rmt_notify(st, j, t->notify, n->conv, n->ctitle, n->phone, n->seq, n->body);
     }
     for (int k = 0; k < t->asks.n; k++) {
         for (int i = 0; i < st->ndevs; i++) {
@@ -7726,7 +7752,6 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             return 0;
         }
     }
-    (void)snprintf(st.notify, sizeof st.notify, "all");
     rmt_user_look(&st, 1); /* the workspaces, read and opened here before the workers start */
     if (rmt_pool_start(&st) != 0) {
         rmt_log(stderr, "pic remote: cannot start the workers\n");
