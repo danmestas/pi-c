@@ -1695,14 +1695,18 @@ static char *rmt_device_names(rmt_state *st) {
     return out;
 }
 
-/* SQL: ask_settled's payload for V, an ask as pic_ask_list gives it, with MAP the device names:
- * {id, value, by: {kind: terminal|phone|attach|rpc|expired|cancelled, device: a name or null}}. */
-#define RMT_SETTLED_SQL(V, MAP)                                                                                        \
-    "json_object('id', json_extract(" V ", '$.id'), 'value', json_extract(" V ", '$.value'), 'by', json_object('kind',"   \
+/* SQL: the members of ask_settled's payload for V, an ask as pic_ask_list gives it, with MAP the
+ * device names: id, value, by: {kind: terminal|phone|attach|rpc|expired|cancelled, device: a name or
+ * null, deviceId: the pairing's remote:IDB or null}. Two phones can share a name, never an id. The
+ * value goes in as JSON (->), not json_extract's SQL value, so true is true and not 1. */
+#define RMT_SETTLED_MEMBERS(V, MAP)                                                                                    \
+    "'id', json_extract(" V ", '$.id'), 'value', json(" V " -> '$.value'), 'by', json_object('kind',"                     \
     " CASE json_extract(" V ", '$.state') WHEN 'withdrawn' THEN 'cancelled' WHEN 'expired' THEN 'expired' ELSE"          \
     " CASE WHEN json_extract(" V ", '$.answeredBy') LIKE 'remote:%' THEN 'phone' ELSE json_extract(" V ", '$.answeredBy')"\
     " END END, 'device', CASE WHEN json_extract(" V ", '$.answeredBy') LIKE 'remote:%' THEN json_extract(" MAP ", '$.\"' ||" \
-    " substr(json_extract(" V ", '$.answeredBy'), 8) || '\"') END))"
+    " substr(json_extract(" V ", '$.answeredBy'), 8) || '\"') END, 'deviceId', CASE WHEN json_extract(" V ", '$.answeredBy')" \
+    " LIKE 'remote:%' THEN json_extract(" V ", '$.answeredBy') END)"
+#define RMT_SETTLED_SQL(V, MAP) "json_object(" RMT_SETTLED_MEMBERS(V, MAP) ")"
 
 /* ---- journals and the conversation list --------------------------------------------------- */
 
@@ -5561,7 +5565,7 @@ static void rmt_answer(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char
     if (rc == PIC_ASK_ANSWERED) {
         standing = rmt_q("SELECT json_object('state', 'answered', 'value', json(?1), 'answeredBy', ?2)", 2, value, by);
     }
-    data = rmt_q("SELECT json_patch(json_object('result', ?1), " RMT_SETTLED_SQL("json_set(?2, '$.id', ?4)", "?3") ")", 4,
+    data = rmt_q("SELECT json_object('result', ?1, " RMT_SETTLED_MEMBERS("json_set(?2, '$.id', ?4)", "?3") ")", 4,
                  rc == PIC_ASK_ANSWERED ? "answered" : rc == PIC_ASK_EXPIRED ? "expired" : "already_answered", standing ? standing : "{}",
                  names, id);
     line = rmt_pi_response(e->payload, "answer", data != NULL, data, data ? NULL : "out of memory");

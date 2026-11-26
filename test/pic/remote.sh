@@ -1574,24 +1574,123 @@ expect "command":"answer","success":false,"error":"a select is answered with one
 send {"type":"command","session":"$SESSL","key":"k-ask-answer-00002","payload":{"type":"answer","id":"$AID","value":"$(printf 'z%.0s' $(seq 1 4001))"}}
 expect "code":"bad_command"
 send {"type":"command","session":"$SESSL","key":"ask-$AID","payload":{"type":"answer","id":"$AID","value":"dev"}}
-expect "command":"answer","success":true,"data":{"result":"answered","id":"$AID","value":"dev","by":{"kind":"phone","device":"Phone One"}}
+expect "command":"answer","success":true,"data":{"result":"answered","id":"$AID","value":"dev","by":{"kind":"phone","device":"Phone One","deviceId":"remote:$DEV1B"}}
 send {"type":"command","session":"$SESSL","key":"ask-$AID","payload":{"type":"answer","id":"$AID","value":"dev"}}
-expect "command":"answer","success":true,"data":{"result":"answered","id":"$AID","value":"dev","by":{"kind":"phone","device":"Phone One"}}
+expect "command":"answer","success":true,"data":{"result":"answered","id":"$AID","value":"dev","by":{"kind":"phone","device":"Phone One","deviceId":"remote:$DEV1B"}}
 send {"type":"command","session":"$SESSL","key":"k-ask-answer-00003","payload":{"type":"answer","id":"$AID","value":"main"}}
-expect "data":{"result":"already_answered","id":"$AID","value":"dev","by":{"kind":"phone","device":"Phone One"}}
-seen {"type":"ask_settled","session":"$SESSL","payload":{"id":"$AID","value":"dev","by":{"kind":"phone","device":"Phone One"}}}
+expect "data":{"result":"already_answered","id":"$AID","value":"dev","by":{"kind":"phone","device":"Phone One","deviceId":"remote:$DEV1B"}}
+seen {"type":"ask_settled","session":"$SESSL","payload":{"id":"$AID","value":"dev","by":{"kind":"phone","device":"Phone One","deviceId":"remote:$DEV1B"}}}
 EOS
 done_ok $PR "asks: phone"
 [ "$(q "SELECT state, answer, answered_by LIKE 'remote:%' FROM pic_ask WHERE id = '$AID'")" = 'answered|"dev"|1' ] || fail "asks: row: $(q "SELECT * FROM pic_ask WHERE id = '$AID'")"
 NOW=$(($(date +%s) * 1000))
 q "INSERT INTO pic_ask(id, ask_key, session_id, kind, title, created_ms, expires_ms, state, version) VALUES('askaskaskaskaskaskask2', 'test:2', '$SIDL', 'confirm', 'Soon gone?', $NOW, $NOW + 2000, 'open', (SELECT max(version) + 1 FROM pic_ask))"
 script "$T/ph1" <<EOS
-seen {"type":"ask_settled","session":"$SESSL","payload":{"id":"askaskaskaskaskaskask2","value":null,"by":{"kind":"expired","device":null}}}
+seen {"type":"ask_settled","session":"$SESSL","payload":{"id":"askaskaskaskaskaskask2","value":null,"by":{"kind":"expired","device":null,"deviceId":null}}}
 EOS
 done_ok $PR "asks: expired"
 sleep 1.5
 [ "$(ls "$T/plog2" | grep -c '\.req$')" = 4 ] || fail "asks: $(ls "$T/plog2") pushes, not 4"
 printf 'PASS: a question reaches the phone as an ask and a notification, is counted in the list and in get_state, and is answered once from the phone; every phone hears how it settled\n'
+# The asks fixture, test/pic/remote-asks.json: every ask, answer, response, ask_settled and get_state
+# part a phone sees about a question, as pic wrote them to the phone above. pic-relay copies the
+# file byte for byte, so its page is tested against pic's own records. Ids, times, the journal's
+# path, the conversation's id and the device's id are fixed in it. PIC_UPDATE_FIXTURES=1 rewrites it.
+FXD=$here/remote-asks.json
+FXN=$(($(date +%s) * 1000))
+FXC1=fxconfirmyes0000000001 FXC2=fxconfirmno00000000002 FXS=fxselect00000000000003 FXI=fxinput000000000000004
+FXD0=fxdismiss0000000000005 FXX=fxexpire00000000000006 FXW=fxcancel00000000000007
+for id in $FXC1 $FXC2 $FXS $FXI $FXD0 $FXX $FXW; do [ "${#id}" = 22 ] || fail "asks fixture: $id is not 22 characters"; done
+q "INSERT INTO pic_submission(request_key, content, status, session_id) VALUES('fx:run', '{}', 'answered', '$SIDL')"
+FXSUB=$(q "SELECT id FROM pic_submission WHERE request_key = 'fx:run'")
+fx_ask() { # ID KIND TITLE BODY SPEC EXPIRES STATE
+    q "INSERT INTO pic_ask(id, ask_key, session_id, submission_id, kind, title, body, spec, created_ms, expires_ms, state, version) VALUES('$1', 'test:fx:$1', '$SIDL', $FXSUB, '$2', '$3', $4, $5, $FXN, $6, '${7:-open}', (SELECT coalesce(max(version), 0) + 1 FROM pic_ask))"
+}
+fx_ask $FXC1 confirm 'Delete the build folder?' "'It holds 212 files from the last build.'" NULL $((FXN + 600000))
+fx_ask $FXC2 confirm 'Run the migration now?' NULL NULL $((FXN + 600000))
+fx_ask $FXS select 'notes.txt already exists' NULL "'{\"options\":[{\"label\":\"Overwrite\",\"destructive\":true},{\"label\":\"Keep both\",\"default\":true},{\"label\":\"Skip\"}]}'" $((FXN + 600000))
+fx_ask $FXI input 'Name the branch' "'Short, lower case.'" "'{\"placeholder\":\"feature/login\"}'" $((FXN + 600000))
+fx_ask $FXD0 input 'Any notes for the release?' NULL NULL $((FXN + 600000))
+fxcmd() { # NAME ID VALUE: the answer command, in a variable named FXCMD_NAME
+    eval "FXCMD_$1='{\"type\":\"command\",\"session\":\"$SESSL\",\"key\":\"fx-answer-$1-0000001\",\"payload\":{\"type\":\"answer\",\"id\":\"$2\",\"value\":$3}}'"
+}
+fxcmd yes $FXC1 true
+fxcmd no $FXC2 false
+fxcmd again $FXC2 true
+fxcmd select $FXS '"Keep both"'
+fxcmd text $FXI '"feature/login"'
+fxcmd dismiss $FXD0 null
+fxcmd late $FXX true
+script "$T/ph1" <<EOS
+seen {"type":"ask","session":"$SESSL","payload":{"id":"$FXC1",
+seen {"type":"ask","session":"$SESSL","payload":{"id":"$FXS",
+seen {"type":"ask","session":"$SESSL","payload":{"id":"$FXI",
+send {"type":"sessions"}
+expect "state":"attention","workspaceName":"$(basename "$WS")","asks":5}
+cmd fx-answer-yes-0000001 $FXCMD_yes
+expect "command":"answer","success":true,"data":{"result":"answered","id":"$FXC1"
+cmd fx-answer-no-0000001 $FXCMD_no
+expect "command":"answer","success":true,"data":{"result":"answered","id":"$FXC2"
+cmd fx-answer-again-0000001 $FXCMD_again
+expect "command":"answer","success":true,"data":{"result":"already_answered","id":"$FXC2"
+cmd fx-answer-select-0000001 $FXCMD_select
+expect "command":"answer","success":true,"data":{"result":"answered","id":"$FXS"
+mark go-fx-answered
+waitfor go-fx-flipped
+cmd fx-get-state-0000001 {"type":"command","session":"$SESSL","key":"fx-get-state-0000001","payload":{"type":"get_state"}}
+expect "command":"get_state","success":true
+EOS
+i=0; until [ -e "$T/ph1/go-fx-answered" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "asks fixture: $(cat "$T/ph1.run")"; sleep 0.05; done
+q "UPDATE pic_submission SET status = 'admitted' WHERE id = $FXSUB" # a run still waiting: settled asks are told in get_state
+: > "$T/ph1/go-fx-flipped"
+done_ok $PR "asks fixture: answers"
+cp "$T/ph1.run" "$T/fx-a.run"
+script "$T/ph1" <<EOS
+cmd fx-answer-text-0000001 $FXCMD_text
+expect "command":"answer","success":true,"data":{"result":"answered","id":"$FXI"
+cmd fx-answer-dismiss-0000001 $FXCMD_dismiss
+expect "command":"answer","success":true,"data":{"result":"answered","id":"$FXD0"
+mark go-fx-up
+waitfor go-fx-told
+seen {"type":"ask_settled","session":"$SESSL","payload":{"id":"$FXW",
+seen {"type":"ask_settled","session":"$SESSL","payload":{"id":"$FXX",
+cmd fx-answer-late-0000001 $FXCMD_late
+expect "command":"answer","success":true,"data":{"result":"expired","id":"$FXX"
+EOS
+i=0; until [ -e "$T/ph1/go-fx-up" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "asks fixture: $(cat "$T/ph1.run")"; sleep 0.05; done
+q "UPDATE pic_submission SET status = 'answered' WHERE id = $FXSUB"
+FXN2=$(($(date +%s) * 1000))
+fx_ask $FXX confirm 'Still want the old build?' NULL NULL $((FXN2 + 2000))
+fx_ask $FXW confirm 'Stop the watcher?' NULL NULL $((FXN + 600000)) withdrawn
+: > "$T/ph1/go-fx-told"
+done_ok $PR "asks fixture: settled"
+cp "$T/ph1.run" "$T/fx-b.run"
+fxpick() { # TEXT [TEXT]: the first message either run received that has both, as pic sent it
+    cat "$T/fx-a.run" "$T/fx-b.run" | grep -F -- "$1" | grep -F -- "${2:-<-}" | head -1 | sed -e 's/^<- //' -e "s/'/''/g"
+}
+fxask() { fxpick '{"type":"ask","session":"'"$SESSL"'","payload":{"id":"'"$1"'"'; }
+fxsettled() { fxpick '{"type":"ask_settled","session":"'"$SESSL"'","payload":{"id":"'"$1"'"'; }
+fxresp() { fxpick '"key":"fx-answer-'"$1"'-0000001"' '"command":"answer"'; }
+fxcmdq() { eval "printf '%s' \"\$FXCMD_$1\"" | sed "s/'/''/g"; }
+"$SQLITE3" :memory: > "$T/asks.raw" <<EOS
+SELECT json_pretty(json_object(
+  'ask', json_object('confirm', json('$(fxask $FXC1)'), 'select', json('$(fxask $FXS)'), 'input', json('$(fxask $FXI)')),
+  'answer', json_object('confirm_true', json('$(fxcmdq yes)'), 'confirm_false', json('$(fxcmdq no)'), 'select', json('$(fxcmdq select)'),
+      'input', json('$(fxcmdq text)'), 'dismiss', json('$(fxcmdq dismiss)')),
+  'response', json_object('answered', json('$(fxresp yes)'), 'already_answered', json('$(fxresp again)'), 'expired', json('$(fxresp late)')),
+  'ask_settled', json_object('answered', json('$(fxsettled $FXC1)'), 'dismissed', json('$(fxsettled $FXD0)'),
+      'expired', json('$(fxsettled $FXX)'), 'cancelled', json('$(fxsettled $FXW)')),
+  'get_state', (SELECT json_object('asks', json_extract(value, '\$.payload.data.asks'), 'settledAsks', json_extract(value, '\$.payload.data.settledAsks'))
+      FROM json_each('[' || '$(fxpick '"key":"fx-get-state-0000001"' '"command":"get_state"')' || ']')),
+  'sessions_row', (SELECT json(value) FROM json_each(json_extract('$(fxpick '"type":"sessions"' '"asks":5}')', '\$.payload.sessions'))
+      WHERE json_extract(value, '\$.session') = '$SESSL')));
+EOS
+sed -e "s|$DB|/home/me/.pic/pic.sqlite|g" -e "s|$SIDL|7c1e4a90|g" -e "s|$DEV1B|AAECAwQFBgcICQoLDA0ODw|g" \
+    -e "s|$(basename "$WS")|project|g" -e "s|$FXN|1800000000000|g" -e "s|$FXN2|1800000000000|g" -e "s|$((FXN + 600000))|1800000600000|g" \
+    -e "s|$((FXN2 + 2000))|1800000002000|g" -e 's|"/[^"]*/project"|"/home/me/project"|' -e 's|"lastMs": [0-9]*|"lastMs": 1800000000000|' "$T/asks.raw" > "$T/asks.json"
+[ -z "${PIC_UPDATE_FIXTURES:-}" ] || cp "$T/asks.json" "$FXD"
+cmp -s "$T/asks.json" "$FXD" || fail "asks fixture: pic's records differ from test/pic/remote-asks.json (PIC_UPDATE_FIXTURES=1 rewrites it): $(diff "$FXD" "$T/asks.json" 2>&1 | head -30)"
+printf 'PASS: the records a phone sees about a question are the ones in test/pic/remote-asks.json\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 

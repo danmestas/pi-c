@@ -1197,16 +1197,28 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     the original result. Two phones sending the same key send two commands: the first wins and the
     second gets `already_answered`. An answer over a limit is `error` `bad_command`. A question not
     of that conversation (`no_ask`) and a value that is not an answer to it (`bad_answer`) are the
-    response's `success: false` with `error` a sentence; `busy` as for any command.
+    response's `success: false` with `error` a sentence; `busy` as for any command. As in every
+    response, a `null` member (`value`, `device`, `deviceId`) is left out of `data` and of
+    `get_state`, and an `ask_settled` event carries it as `null`.
   - Down `ask_settled` to every phone with a confirmed session when a question closes, so every
     surface shows the outcome: `{"type":"ask_settled","session":S,"payload":{"id","value","by":
-    {"kind","device"}}}`, `kind` `terminal`, `phone`, `attach`, `rpc`, `expired` or `cancelled`
-    (its asker stopped waiting), and `device` the phone's name, or `null`.
+    {"kind","device","deviceId"}}}`, `kind` `terminal`, `phone`, `attach`, `rpc`, `expired` or
+    `cancelled` (its asker stopped waiting), `device` the answering phone's name, and `deviceId` its
+    pairing's id, `remote:` and the id `pic remote devices` lists; both are `null` unless `kind` is
+    `phone`. Two phones can share a name, never an id, so a page tells its own answer by `deviceId`.
+    A confirm's `value` is `true` or `false`, as it was answered.
   - `get_state` carries `asks`, the conversation's open questions, and `settledAsks`, those settled
     while the run waiting on them is still running (`ask_settled`'s payloads).
   - A conversation in `sessions` carries `asks`, how many questions it has open (absent for none),
     and is then `attention` whether or not it runs, so a page lists it under "Needs you" without
     fetching each conversation.
+  - `test/pic/remote-asks.json` holds every record above as pic writes it: an `ask` of each kind
+    (a confirm, a select with a destructive and a default option, an input), an `answer` command
+    for each, the responses `answered`, `already_answered` and `expired`, `ask_settled` answered,
+    dismissed, expired and cancelled, `get_state`'s `asks` and `settledAsks`, and a `sessions` row
+    with `asks`. `test/pic/remote.sh` makes it from a running `pic remote` and fails when it
+    differs (`PIC_UPDATE_FIXTURES=1` rewrites it); ids, times, paths and the device's id are fixed
+    in it. `pic-relay` copies the file byte for byte, as section 8's vectors.
   - A new question is one notification (section 5) whose `B` is pic's fixed text, `T needs your
     answer` with `T` the conversation's title, never the question's own words, so nothing it says
     reaches a lock screen. A loop's OK is told this way, not as "needs you".
