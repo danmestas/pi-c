@@ -39,6 +39,8 @@
  *         skip               leaves a counter unused (a gap)
  *         newsession         starts a new handshake, then sync from the cursor and the commands
  *         sleep MS
+ *         ping MS            sends a ping and waits up to MS for a pong that came after it: prints
+ *                            "pong N ms", or "late pong" (not a failure: the test counts them)
  *         keyed              fails if an event or mark came without its sync's key (each sync
  *                            carries a new one; one for an earlier sync is dropped, "stale")
  *         replica FILE       writes what it holds of the followed conversation, as the page would
@@ -992,6 +994,28 @@ static int run(const char *dir) {
             pump(10);
         } else if (strcmp(l, "sleep") == 0 && arg) {
             pump(atoi(arg));
+        } else if (strcmp(l, "ping") == 0 && arg) {
+            long long t0, until;
+            int from, found = 0;
+            while (!have_session) {
+                pump(100);
+            }
+            from = ninbox;
+            t0 = mono_ms();
+            until = t0 + atoll(arg);
+            send_raw("{\"type\":\"ping\"}");
+            while (!found && mono_ms() < until) {
+                pump(20);
+                for (int i = from; i < ninbox && !found; i++) {
+                    found = strcmp(inbox[i], "{\"type\":\"pong\"}") == 0;
+                }
+            }
+            if (found) {
+                printf("pong %lld ms\n", mono_ms() - t0);
+            } else {
+                puts("late pong");
+            }
+            (void)fflush(stdout);
         } else if (strcmp(l, "replica") == 0 && arg) {
             FILE *f = fopen(arg, "w");
             if (!f) {

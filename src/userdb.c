@@ -2,6 +2,7 @@
  * journal's are pic_, libfossil's fsl*) so one file could hold them all. */
 #include <errno.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,8 +15,10 @@
 
 #define USERDB_VERSION "1"
 
-static sqlite3 *conn;
-static pid_t conn_pid;
+/* One connection per thread: pic remote's workers each use their own, so one thread's transaction
+ * never takes in another's statements and a slow one holds up no other thread. */
+static _Thread_local sqlite3 *conn;
+static _Thread_local pid_t conn_pid;
 
 /* picu_credential: an API key, a subscription sign-in's tokens (oauth: a
  * JSON object, sealed whole), or a command that prints a key (command: the
@@ -502,8 +505,8 @@ int pic_model_remember(const char *model) {
     return pic_setting_set("defaultModel", model) == 0 && pic_setting_set("lastModel", model) == 0 ? 0 : -1;
 }
 
-/* This process's own setting writes: PRAGMA data_version does not count them. */
-static long long setting_writes;
+/* This process's own setting writes: PRAGMA data_version does not count them. Any thread may write. */
+static atomic_llong setting_writes;
 
 long long pic_setting_writes(void) { return setting_writes; }
 

@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-26
+
+- A slow or busy workspace no longer holds up every phone: `pic remote` reads and writes the journals and its own database on worker threads, so it keeps answering pings and other conversations, and a command that cannot finish in a few seconds is answered "busy" instead of waiting.
+
 ## 2026-11-25
 
 - `pic remote` no longer logs a reconnect each time the relay closes a stream it has kept open for a while; `pic remote status` says when the current stream opened and how many times it was renewed, and a reconnect that fails or takes more than 10 seconds is still logged.
