@@ -38,7 +38,8 @@ cursor, no session. A restart reconnects and each phone resyncs from its own cur
 `pic remote` takes no lease and writes no journal rows except inbox rows, keyed admissions and a
 conversation's name (`set_session_name`). One per user: `~/.pic/remote.lock`. It writes
 `~/.pic/remote.status` (JSON: pid, state, relay, devices, attempts, the next try, the last error,
-`exe`, `exeStamp`, `startedMs`, and `phones`, each phone in a session now with the `W/C` it follows
+`exe`, `exeStamp`, `startedMs`, `streamOpenedAt` (UTC, null while not connected), `recycles`, and
+`phones`, each phone in a session now with the `W/C` it follows
 or null and whether its page is showing; replaced by a rename) when the stream's state or the phones
 change and every 5 s; the interface's footer reads `phones` through `pic remote status --json`;
 `pic remote status` trusts it only while the lock is held, and `pic remote stop` sends SIGTERM to
@@ -75,6 +76,8 @@ interface exits.
 | `RMT_QUIET_MS` | 120000 | no record for this long while a phone is on screen (it pings each minute): reconnect |
 | `RMT_OPEN_FAILS` | 3 | records in a row that do not open on a confirmed session: it is reset |
 | `RMT_BACKOFF_MAX_MS` | 60000 | the reconnect wait doubles from 1 s to this, a fifth either way |
+| `RMT_RECYCLE_MS` | 30000 | a stream that lasted this long and the relay ended cleanly is a recycle: reopened at once, the wait reset, no line, no attempt counted, `recycles` raised (`PIC_TEST_RC_RECYCLE_MS` in dev builds) |
+| `RMT_SLOW_REOPEN_MS` | 10000 | a stream back longer than this after the last one ended is logged, with how long it took |
 | `RMT_JUMP_MS` | 10000 | a tick this late, or the wall clock this far ahead of the monotonic one: a sleep or a stop |
 | `RMT_ACK_BYTES`, `RMT_ACK_RECORDS`, `RMT_ACK_MS` | 256 KiB, 128, 5000 | read and not yet acknowledged: past any, a list request carries `Pic-Ack` on its own |
 

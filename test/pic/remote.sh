@@ -668,7 +668,8 @@ printf 'PASS: pic remote killed before or after a command'"'"'s commit: the phon
 
 # pic remote status: running, connected, the phones counted without the passphrase.
 env -u PIC_TEST_PASSPHRASE "$PIC" remote status > "$T/status.out" 2>&1 || fail "status: $(cat "$T/status.out")"
-grep -qF "pic remote is running (pid $RP): connected to $BASE; 2 phones paired" "$T/status.out" || fail "status: $(cat "$T/status.out")"
+grep -qE "pic remote is running \(pid $RP\): connected to $BASE, stream open since [0-9]{2}:[0-9]{2}:[0-9]{2}, 0 recycles; 2 phones paired" "$T/status.out" ||
+    fail "status: $(cat "$T/status.out")"
 env -u PIC_TEST_PASSPHRASE "$PIC" remote status --json > "$T/status.json"
 grep -qF '"running":true' "$T/status.json" && grep -qF '"state":"connected"' "$T/status.json" && grep -qF '"devices":2' "$T/status.json" ||
     fail "status --json: $(cat "$T/status.json")"
@@ -754,6 +755,40 @@ kill "$RP"
 gone "$RP"
 remote
 printf 'PASS: pic remote lets go of a journal a newer pic waits to migrate, and serves it again after\n'
+
+# The relay ends every stream after a while: a clean end of one that lasted (30 s; the seam makes it
+# 1 s here, and the relay ends them after 1.5 s) is a recycle, reconnected at once with no line and
+# no attempt counted, and pic remote status says when the stream opened and how many recycles. A
+# stream that comes back after more than 10 s is logged.
+kill "$RP"
+gone "$RP"
+export PIC_TEST_RC_RECYCLE_MS=1000
+remote
+unset PIC_TEST_RC_RECYCLE_MS
+ctl 'life?1500'
+i=0
+until "$PIC" remote status --json > "$T/recycle.json" && [ "$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/recycle.json'), '\$.recycles') >= 2")" = 1 ]; do
+    i=$((i + 1)); [ "$i" -lt 300 ] || fail "recycle: $(cat "$T/recycle.json")"; sleep 0.1
+done
+ctl 'life?0'
+grep -qF 'the stream ended' "$RO" && fail "recycle: logged: $(grep -F 'the stream ended' "$RO")"
+[ "$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/recycle.json'), '\$.attempts')")" = 0 ] || fail "recycle: attempts: $(cat "$T/recycle.json")"
+await "$HOME/.pic/remote.status" '"state":"connected"'
+"$PIC" remote status --json | grep -qE '"streamOpenedAt":"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"' || fail "recycle: opened: $("$PIC" remote status --json)"
+"$PIC" remote status | grep -qE 'connected to .*, stream open since [0-9]{2}:[0-9]{2}:[0-9]{2}, [0-9]+ recycles;' || fail "recycle: status: $("$PIC" remote status)"
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "session":"$SESS"
+EOS
+done_ok $PR "recycle: the phone"
+ctl 'down?11000'
+await "$RO" 'the stream reopened '
+grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}.*pic remote: the stream reopened [0-9.]+ s after it ended' "$RO" > /dev/null || fail "recycle: slow: $(grep -F 'reopened' "$RO")"
+grep -qF 'the stream ended' "$RO" || fail "recycle: the cut stream was not logged"
+kill "$RP"
+gone "$RP"
+remote
+printf 'PASS: a stream the relay ends after it lasted is reconnected quietly and counted; a slow way back is logged\n'
 
 # A workspace an older pic last used and no pic has open: pic remote updates its journal itself when
 # it starts, and serves it, with nothing for the phone to press.

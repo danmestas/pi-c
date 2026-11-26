@@ -182,8 +182,10 @@ works beside the pic that runs it, the terminal included.
   remote` is running.
 - `pic remote status [--json]`: whether `pic remote` runs, its process, whether it is connected,
   reconnecting (the attempt, the next try, the last error) or stalled, how many phones are paired,
-  whether it starts at login, and whether it runs an older pic than the one installed (`stale`). No
-  passphrase.
+  whether it starts at login, and whether it runs an older pic than the one installed (`stale`).
+  Connected, it says when the relay stream opened ("stream open since HH:MM:SS", local time;
+  `streamOpenedAt` in UTC in JSON) and how many times the relay ended a stream that had lasted and
+  `pic remote` opened it again since it started (`recycles`). No passphrase.
 - `pic remote stop`: stop the running `pic remote` (one started by `/rc` too), waiting up to 10 s.
 - `pic remote restart`: have the running `pic remote` start again as the pic installed now, once it
   has finished what it is doing, waiting up to 30 s.
