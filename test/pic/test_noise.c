@@ -146,8 +146,7 @@ static void handshake(const char *pfx, int psk_mode, pic_noise_transport *up_t, 
     assert(n == strlen(p2) && memcmp(pl, p2, n) == 0);
     same_hex("handshake hash", I.h, 32, P("handshake_hash"));
     assert(memcmp(I.h, R.h, 32) == 0);
-    pic_noise_split(&I, up, down);
-    pic_noise_split(&R, up2, down2);
+    assert(pic_noise_split(&I, up, down) == 0 && pic_noise_split(&R, up2, down2) == 0);
     assert(memcmp(up, up2, 32) == 0 && memcmp(down, down2, 32) == 0);
     same_hex("key up", up, 32, P("key_up"));
     same_hex("key down", down, 32, P("key_down"));
@@ -211,6 +210,521 @@ static void test_exact_capacity(void) {
     free(out);
     pic_noise_hs_wipe(&I);
     pic_noise_hs_wipe(&R);
+}
+
+/* ---- Noise_IKprekey_P256_AESGCM_SHA256 (tools/noise-prekey-vectors.js) ------------------------- */
+
+#define PK_PLAIN_PROLOGUE "7069632d6e6f6973652d7072656b65792f3100"
+#define PK_PLAIN_M1                                                                                        \
+    "04ecb6a2f86c7825ee71d022c29b9f8aa35971520ec3f9739855635765ead1bd14adad028bfba628ed75b72e3cbeb1ef192e" \
+    "60f52b3e2021497df3afb3006550dfeb2cc14bfa8ef4031349c48c446feacb739f5eac6fa43601ecb553cdea4803f53223b0" \
+    "ef8b1eba367400f11e345372c7ec2df6f590a1ab099cd3935b7b10660a5cec6d13addf4767895c2016c65621979f3f7b11a4" \
+    "6b5f564e6f54090ebcb4c2ea6552bcc4140ee2ced42ea4a17edce4b9de716e00a347c3d15e02cef23f10"
+#define PK_PLAIN_H1 "e40f1fe927f88dfd9ceaac8e187c505989cd0eb3dfa664a0441b4350bcb4e50a"
+#define PK_PLAIN_M2                                                                                        \
+    "04ad137f7ef829eef8a8571bf4d307664ea8e024e05bda4e26da8f7ae884456058a88e48c9a1d9386471f13f2559758edc4b" \
+    "c1e11394eb415d63e2d33e4d38519d2657ebf4d0444ad541e955ddae772335666a"
+#define PK_PLAIN_H2 "84a23a0111d5ed63fafbcb206e5c87f80c98c1b4991e528b746bf271ac432ac4"
+#define PK_PROLOGUE "7069632d6e6f6973652d7072656b65792f3101"
+#define PK_BIND                                                                                            \
+    "01e1e2e3e4e5e6e7e8043c06b1c7fc699ccd77641f46f0c0492cfd76bf784e4ed1968f13ae1d646568cbae90b48f7cf4acfde" \
+    "4fc09b124c424aeba66f604aef18c7201be06272b905899"
+#define PK_PUB                                                                                             \
+    "043c06b1c7fc699ccd77641f46f0c0492cfd76bf784e4ed1968f13ae1d646568cbae90b48f7cf4acfde4fc09b124c424aeba6" \
+    "6f604aef18c7201be06272b905899"
+#define PK_M1                                                                                              \
+    "04ecb6a2f86c7825ee71d022c29b9f8aa35971520ec3f9739855635765ead1bd14adad028bfba628ed75b72e3cbeb1ef192e" \
+    "60f52b3e2021497df3afb3006550dfeb2cc14bfa8ef4031349c48c446feacb739f5eac6fa43601ecb553cdea4803f53223b0" \
+    "ef8b1eba367400f11e345372c7ec2df6f590a1ab099cd3935b7b10660a5ca9aea7c1d834cdb256230bc15038eff7a1cbaa7f" \
+    "27b6db5fb9c6c95ca5bc4f276c5432dd19a43c92ca644f9577e6c6f16c792c197b1349da0e652cc4c86e"
+#define PK_H1 "a4856de436a51fab75f6a681ff24c9014ee373fb6f8ccdbc64dc12052b3aab67"
+#define PK_M2                                                                                              \
+    "04ad137f7ef829eef8a8571bf4d307664ea8e024e05bda4e26da8f7ae884456058a88e48c9a1d9386471f13f2559758edc4b" \
+    "c1e11394eb415d63e2d33e4d38519d056779042a79e38f5e16945238f449266983"
+#define PK_H2 "06dffc88c8dab60efc1a2d700f0d5305d20ee7ac15e278efda0023ea19123945"
+#define PK_FORGED_M1                                                                                       \
+    "04ecb6a2f86c7825ee71d022c29b9f8aa35971520ec3f9739855635765ead1bd14adad028bfba628ed75b72e3cbeb1ef192e" \
+    "60f52b3e2021497df3afb3006550dfeb2cc14bfa8ef4031349c48c446feacb739f5eac6fa43601ecb553cdea4803f53223b0" \
+    "ef8b1eba367400f11e345372c7ec2df6f590a1ab099cd3935b7b10660a5ca9aea7c1d834cdb256230bc15038eff7a1cbaa7f" \
+    "27b6db5fb9c6c95ca5bc4f270a2c737beb63ce02f18dbcbd981db39e6e73348b973a1013fc0ff204b00c"
+/* DH(initiator ephemeral, this point) is all zeros: e^-1 times the point (0, y) */
+#define PK_ZERO_DH                                                                                         \
+    "0499a4b3cd790b5edb682a338536928f0b3c27363ec6edeef6ad7261f8091dc7b553df73ff417210f3f83c9aa82808123ec42" \
+    "2b8c567c4b5635e33f2e8c129a580"
+/* IKpsk1's head without the psk: e mixed as a key, no MixKeyAndHash(psk), then the tag */
+#define PK_PSK_WITHOUT_PSK_M1                                                                              \
+    "04ecb6a2f86c7825ee71d022c29b9f8aa35971520ec3f9739855635765ead1bd14adad028bfba628ed75b72e3cbeb1ef192e" \
+    "60f52b3e2021497df3afb3006550df036d6dd4af32665bd1242644cfb11b3efb601799ecd07041d4edd4a33635b5f33b1234" \
+    "ff28a00f54f78fbf0c905d146e4d25725c00aca85cbac10f644d782478f3eb7ab356993602bd611d7f23788fdfe3a67097ff" \
+    "450870a0202f43292d370bd2644b51180f6afb01a5db8b10944c257331a6ab08ed8b8d2dbb8ce988f070"
+#define PK_PAYLOAD1 "set alpha beta"
+#define PK_PAYLOAD2 "ok"
+#define PK_HEAD (PIC_NOISE_PUB + PIC_NOISE_PUB + 16 + 16) /* e, s, the early tag */
+
+static void hex_is(const char *what, const unsigned char *b, size_t n, const char *want) {
+    char got[4096];
+    assert(2 * n < sizeof got);
+    hexs(b, n, got);
+    if (strcmp(got, want) != 0) {
+        fprintf(stderr, "%s: got %s\n    want %s\n", what, got, want);
+        exit(1);
+    }
+}
+
+typedef struct {
+    pic_noise_keypair hub, dev, pre;
+    unsigned char ie[32], re[32], prologue[32], bind[128];
+    size_t prologue_n, bind_n;
+} pk_keys;
+
+static void pk_setup(pk_keys *k, int prekey) {
+    unsigned char b[32];
+    seqkey(b, 0x01);
+    assert(pic_noise_keypair_make(&k->hub, b) == 0);
+    seqkey(b, 0x21);
+    assert(pic_noise_keypair_make(&k->dev, b) == 0);
+    seqkey(b, 0xd1);
+    assert(pic_noise_keypair_make(&k->pre, b) == 0);
+    hex_is("prekey public", k->pre.pub, PIC_NOISE_PUB, PK_PUB);
+    seqkey(k->ie, 0x81);
+    seqkey(k->re, 0xa1);
+    k->prologue_n = unhex(prekey ? PK_PROLOGUE : PK_PLAIN_PROLOGUE, k->prologue);
+    k->bind_n = unhex(PK_BIND, k->bind);
+}
+
+static void pk_init(const pk_keys *k, pic_noise_hs *I, pic_noise_hs *R) {
+    if (I) {
+        pic_noise_hs_init_prekey(I, 1, &k->dev, k->hub.pub, k->prologue, k->prologue_n);
+        assert(pic_noise_hs_ephemeral(I, k->ie) == 0);
+    }
+    if (R) {
+        pic_noise_hs_init_prekey(R, 0, &k->hub, NULL, k->prologue, k->prologue_n);
+        assert(pic_noise_hs_ephemeral(R, k->re) == 0);
+    }
+}
+
+/* The responder's two halves on MSG; 0 when both pass. */
+static int pk_read(const pk_keys *k, const unsigned char *msg, size_t mn, const pic_noise_keypair *pre,
+                   const unsigned char *bind, size_t bind_n, unsigned char *out, size_t cap, size_t *n) {
+    pic_noise_hs R;
+    size_t used = 0;
+    int rc;
+    pk_init(k, NULL, &R);
+    if (pic_noise_read1_begin(&R, msg, mn, &used) != 0) {
+        pic_noise_hs_wipe(&R);
+        return -2;
+    }
+    assert(used == PK_HEAD && memcmp(R.rs, k->dev.pub, PIC_NOISE_PUB) == 0);
+    rc = pic_noise_read1_finish(&R, msg + used, mn - used, pre, bind, bind_n, out, cap, n);
+    pic_noise_hs_wipe(&R);
+    return rc;
+}
+
+/* Both vectors, with and without a prekey: message 1, h after it, message 2 and the final h, in
+ * both roles, each side reading the vector's bytes rather than its own. */
+static void pk_vector(int prekey) {
+    pk_keys k;
+    pic_noise_hs I, R;
+    unsigned char m[1024], vec[1024], pl[256];
+    size_t mn, vn, n, used = 0;
+    const pic_noise_keypair *pre;
+    pk_setup(&k, prekey);
+    pre = prekey ? &k.pre : NULL;
+    pk_init(&k, &I, &R);
+    assert(pic_noise_write1_prekey(&I, prekey ? k.pre.pub : NULL, prekey ? k.bind : NULL, prekey ? k.bind_n : 0,
+                                   PK_PAYLOAD1, strlen(PK_PAYLOAD1), m, sizeof m, &mn) == 0);
+    hex_is("prekey message 1", m, mn, prekey ? PK_M1 : PK_PLAIN_M1);
+    hex_is("prekey h1, initiator", I.h, 32, prekey ? PK_H1 : PK_PLAIN_H1);
+    vn = unhex(prekey ? PK_M1 : PK_PLAIN_M1, vec);
+    assert(pic_noise_read1_begin(&R, vec, vn, &used) == 0 && used == PK_HEAD);
+    assert(memcmp(R.rs, k.dev.pub, PIC_NOISE_PUB) == 0);
+    assert(pic_noise_read1_finish(&R, vec + used, vn - used, pre, prekey ? k.bind : NULL, prekey ? k.bind_n : 0, pl,
+                                  sizeof pl, &n) == 0);
+    assert(n == strlen(PK_PAYLOAD1) && memcmp(pl, PK_PAYLOAD1, n) == 0);
+    hex_is("prekey h1, responder", R.h, 32, prekey ? PK_H1 : PK_PLAIN_H1);
+    /* message 2 is IK's, continuing from the mixed state */
+    assert(pic_noise_write2(&R, PK_PAYLOAD2, strlen(PK_PAYLOAD2), m, sizeof m, &mn) == 0);
+    hex_is("prekey message 2", m, mn, prekey ? PK_M2 : PK_PLAIN_M2);
+    vn = unhex(prekey ? PK_M2 : PK_PLAIN_M2, vec);
+    assert(pic_noise_read2(&I, vec, vn, pl, sizeof pl, &n) == 0);
+    assert(n == strlen(PK_PAYLOAD2) && memcmp(pl, PK_PAYLOAD2, n) == 0);
+    hex_is("prekey h2", I.h, 32, prekey ? PK_H2 : PK_PLAIN_H2);
+    assert(memcmp(I.h, R.h, 32) == 0);
+    pic_noise_hs_wipe(&I);
+    pic_noise_hs_wipe(&R);
+}
+
+/* The prekey protocol and plain IK never read each other's message 1, with or without a prekey,
+ * and a state of one kind refuses the other kind's calls. */
+static void pk_protocols_apart(void) {
+    pk_keys k;
+    pic_noise_hs I, R;
+    unsigned char ik[1024], pk[1024], nopk[1024], pl[256];
+    size_t ikn, pkn, nopkn, n, used = 0;
+    pk_setup(&k, 1);
+    pkn = unhex(PK_M1, pk);
+    nopkn = unhex(PK_PLAIN_M1, nopk);
+    pic_noise_hs_init(&I, 1, &k.dev, k.hub.pub, NULL, k.prologue, k.prologue_n);
+    assert(pic_noise_hs_ephemeral(&I, k.ie) == 0);
+    assert(pic_noise_write1(&I, PK_PAYLOAD1, strlen(PK_PAYLOAD1), ik, sizeof ik, &ikn) == 0);
+    /* the name alone sets them apart: the same keys, ephemeral and prologue */
+    assert(memcmp(ik, pk, PIC_NOISE_PUB) == 0 && memcmp(ik, pk, PIC_NOISE_PUB + 32) != 0);
+    /* a plain IK responder: read1 rejects both prekey messages, begin refuses its state */
+    for (int c = 0; c < 2; c++) {
+        pic_noise_hs_init(&R, 0, &k.hub, NULL, NULL, k.prologue, k.prologue_n);
+        assert(pic_noise_read1(&R, c ? nopk : pk, c ? nopkn : pkn, pl, sizeof pl, &n) == -1);
+    }
+    pic_noise_hs_init(&R, 0, &k.hub, NULL, NULL, k.prologue, k.prologue_n);
+    assert(pic_noise_read1_begin(&R, pk, pkn, &used) == -1);
+    pic_noise_hs_init(&R, 0, &k.hub, NULL, NULL, k.prologue, k.prologue_n);
+    assert(pic_noise_read1(&R, ik, ikn, pl, sizeof pl, &n) == 0); /* and still reads IK */
+    /* a prekey responder: begin rejects the IK message, and read1 refuses its state */
+    pk_init(&k, NULL, &R);
+    assert(pic_noise_read1_begin(&R, ik, ikn, &used) == -1);
+    pk_init(&k, NULL, &R);
+    assert(pic_noise_read1(&R, pk, pkn, pl, sizeof pl, &n) == -1);
+    /* and the writers: write1 refuses a prekey state, write1_prekey an IK one */
+    pk_init(&k, &I, NULL);
+    assert(pic_noise_write1(&I, "x", 1, pl, sizeof pl, &n) == -1);
+    pic_noise_hs_init(&I, 1, &k.dev, k.hub.pub, NULL, k.prologue, k.prologue_n);
+    assert(pic_noise_write1_prekey(&I, NULL, NULL, 0, "x", 1, pl, sizeof pl, &n) == -1);
+    /* The guards alone: a writer whose kind flag is flipped makes a message that matches the other
+     * kind's processing under the reader's own name, and the reader still refuses its state. */
+    pk_init(&k, &I, NULL);
+    I.prekey_mode = 0; /* IKprekey's name, IK's message 1 */
+    assert(pic_noise_write1(&I, "x", 1, ik, sizeof ik, &ikn) == 0);
+    pk_init(&k, NULL, &R);
+    assert(pic_noise_read1(&R, ik, ikn, pl, sizeof pl, &n) == -1);
+    pk_init(&k, NULL, &R);
+    R.prekey_mode = 0;
+    assert(pic_noise_read1(&R, ik, ikn, pl, sizeof pl, &n) == 0); /* the message itself is sound */
+    pic_noise_hs_init(&I, 1, &k.dev, k.hub.pub, NULL, k.prologue, k.prologue_n);
+    assert(pic_noise_hs_ephemeral(&I, k.ie) == 0);
+    I.prekey_mode = 1; /* IK's name, the prekey message 1 */
+    assert(pic_noise_write1_prekey(&I, NULL, NULL, 0, "x", 1, pk, sizeof pk, &pkn) == 0);
+    pic_noise_hs_init(&R, 0, &k.hub, NULL, NULL, k.prologue, k.prologue_n);
+    assert(pic_noise_read1_begin(&R, pk, pkn, &used) == -1);
+    pic_noise_hs_init(&R, 0, &k.hub, NULL, NULL, k.prologue, k.prologue_n);
+    R.prekey_mode = 1;
+    assert(pic_noise_read1_begin(&R, pk, pkn, &used) == 0);
+    pic_noise_hs_init(&R, 0, &k.hub, NULL, NULL, k.prologue, k.prologue_n);
+    R.step = 3; /* as if begun, on an IK state: finish refuses it */
+    assert(pic_noise_read1_finish(&R, pk + PK_HEAD, pkn - PK_HEAD, NULL, NULL, 0, pl, sizeof pl, &n) == -1);
+    pic_noise_hs_wipe(&I);
+    pic_noise_hs_wipe(&R);
+}
+
+/* Each failure of the reference message: it must not read. */
+static void pk_failures(void) {
+    pk_keys k;
+    pic_noise_keypair other;
+    unsigned char m[1024], pl[256], b[32], bind[128];
+    size_t mn, n;
+    pk_setup(&k, 1);
+    mn = unhex(PK_M1, m);
+    assert(pk_read(&k, m, mn, &k.pre, k.bind, k.bind_n, pl, sizeof pl, &n) == 0);
+    /* the wrong prekey */
+    seqkey(b, 0xd2);
+    assert(pic_noise_keypair_make(&other, b) == 0);
+    assert(pk_read(&k, m, mn, &other, k.bind, k.bind_n, pl, sizeof pl, &n) == -1);
+    /* no prekey at all */
+    assert(pk_read(&k, m, mn, NULL, NULL, 0, pl, sizeof pl, &n) == -1);
+    /* the wrong bind: one bit, and a byte short */
+    memcpy(bind, k.bind, k.bind_n);
+    bind[1] ^= 1;
+    assert(pk_read(&k, m, mn, &k.pre, bind, k.bind_n, pl, sizeof pl, &n) == -1);
+    assert(pk_read(&k, m, mn, &k.pre, k.bind, k.bind_n - 1, pl, sizeof pl, &n) == -1);
+    /* one bit flipped anywhere: in the head begin refuses it, after it finish does */
+    for (size_t i = 0; i < mn; i++) {
+        m[i] ^= 0x01;
+        assert(pk_read(&k, m, mn, &k.pre, k.bind, k.bind_n, pl, sizeof pl, &n) == (i < PK_HEAD ? -2 : -1));
+        m[i] ^= 0x01;
+    }
+    /* the early tag alone */
+    m[PK_HEAD - 1] ^= 0x80;
+    assert(pk_read(&k, m, mn, &k.pre, k.bind, k.bind_n, pl, sizeof pl, &n) == -2);
+    m[PK_HEAD - 1] ^= 0x80;
+    /* truncated: no room for the tag, or for the payload's */
+    assert(pk_read(&k, m, PK_HEAD - 1, &k.pre, k.bind, k.bind_n, pl, sizeof pl, &n) == -2);
+    assert(pk_read(&k, m, PK_HEAD + 15, &k.pre, k.bind, k.bind_n, pl, sizeof pl, &n) == -1);
+    assert(pk_read(&k, m, mn, &k.pre, k.bind, k.bind_n, pl, sizeof pl, &n) == 0);
+    puts("ok prekey failures: wrong prekey, wrong bind, flipped bits, the early tag, truncation");
+}
+
+/* Someone holding the responder's static private key passes the early tag for any initiator key,
+ * but without P's private key cannot make a payload that finishes. */
+static void pk_forged(void) {
+    pk_keys k;
+    pic_noise_hs R;
+    unsigned char m[1024], pl[256];
+    size_t mn, n, used = 0;
+    pk_setup(&k, 1);
+    mn = unhex(PK_FORGED_M1, m);
+    pk_init(&k, NULL, &R);
+    assert(pic_noise_read1_begin(&R, m, mn, &used) == 0 && used == PK_HEAD);
+    assert(memcmp(R.rs, k.dev.pub, PIC_NOISE_PUB) == 0);
+    memset(pl, 0x5a, sizeof pl);
+    assert(pic_noise_read1_finish(&R, m + used, mn - used, &k.pre, k.bind, k.bind_n, pl, sizeof pl, &n) == -1);
+    for (size_t i = 0; i < strlen(PK_PAYLOAD1); i++) {
+        assert(pl[i] == 0); /* nothing of a forged plaintext is left */
+    }
+    /* the state is unusable afterwards */
+    assert(pic_noise_write2(&R, PK_PAYLOAD2, 2, m, sizeof m, &mn) == -1);
+    pic_noise_hs_wipe(&R);
+    puts("ok prekey forgery with the responder's key: begin passes, finish fails");
+}
+
+static int all_zero(const void *p, size_t n) {
+    const unsigned char *c = p;
+    while (n--) {
+        if (*c++) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* A prekey that is not a usable point: refused before anything is written, the state wiped. */
+static void pk_invalid_point(void) {
+    pk_keys k;
+    pic_noise_hs I;
+    unsigned char bad[PIC_NOISE_PUB], m[1024];
+    size_t mn = 0;
+    pk_setup(&k, 1);
+    for (int c = 0; c < 5; c++) {
+        memcpy(bad, k.pre.pub, sizeof bad);
+        switch (c) {
+        case 0: bad[64] ^= 1; break;                 /* off the curve */
+        case 1: memset(bad + 1, 0, 64); break;       /* (0, 0): infinity's usual stand-in */
+        case 2: bad[0] = 0x02; break;                /* compressed form */
+        case 3: memset(bad + 1, 0xff, 64); break;    /* coordinates past p */
+        default: unhex(PK_ZERO_DH, bad); break;      /* on the curve, but DH(e, P) is all zeros */
+        }
+        assert(c == 4 || !pic_noise_pub_valid(bad));
+        pk_init(&k, &I, NULL);
+        assert(pic_noise_write1_prekey(&I, bad, k.bind, k.bind_n, PK_PAYLOAD1, strlen(PK_PAYLOAD1), m, sizeof m, &mn) ==
+               -1);
+        assert(all_zero(I.ck, 32) && all_zero(I.k, 32) && all_zero(&I.e, sizeof I.e) && all_zero(&I.s, sizeof I.s));
+        assert(pic_noise_write1(&I, PK_PAYLOAD1, 3, m, sizeof m, &mn) == -1);
+    }
+    {
+        unsigned char z[PIC_NOISE_PUB];
+        unhex(PK_ZERO_DH, z);
+        assert(pic_noise_pub_valid(z));
+    }
+    puts("ok prekey invalid points: off the curve, zero, compressed, out of range, all-zero DH");
+}
+
+/* Misuse: each wrong order returns -1 and leaves the state unusable and wiped. */
+static void pk_misuse(void) {
+    pk_keys k;
+    pic_noise_hs I, R;
+    unsigned char m[1024], pl[256];
+    size_t mn, n, used = 0;
+    pk_setup(&k, 1);
+    mn = unhex(PK_M1, m);
+    /* finish without begin */
+    pk_init(&k, NULL, &R);
+    assert(pic_noise_read1_finish(&R, m + PK_HEAD, mn - PK_HEAD, &k.pre, k.bind, k.bind_n, pl, sizeof pl, &n) == -1);
+    assert(all_zero(&R.s, sizeof R.s) && pic_noise_read1_begin(&R, m, mn, &used) == -1);
+    assert(pic_noise_read1(&R, m, mn, pl, sizeof pl, &n) == -1);
+    /* finish without begin and without a prekey: there is no key yet, so this would read the bytes
+     * as clear text if the order were not checked */
+    pk_init(&k, NULL, &R);
+    memset(pl, 0x5a, sizeof pl);
+    assert(pic_noise_read1_finish(&R, m + PK_HEAD, mn - PK_HEAD, NULL, NULL, 0, pl, sizeof pl, &n) == -1);
+    assert(pl[0] == 0x5a);
+    /* begin twice */
+    pk_init(&k, NULL, &R);
+    assert(pic_noise_read1_begin(&R, m, mn, &used) == 0);
+    assert(pic_noise_read1_begin(&R, m, mn, &used) == -1);
+    assert(all_zero(R.ck, 32) && all_zero(R.k, 32));
+    assert(pic_noise_read1_finish(&R, m + PK_HEAD, mn - PK_HEAD, &k.pre, k.bind, k.bind_n, pl, sizeof pl, &n) == -1);
+    /* finish twice */
+    pk_init(&k, NULL, &R);
+    assert(pic_noise_read1_begin(&R, m, mn, &used) == 0);
+    assert(pic_noise_read1_finish(&R, m + used, mn - used, &k.pre, k.bind, k.bind_n, pl, sizeof pl, &n) == 0);
+    assert(pic_noise_read1_finish(&R, m + used, mn - used, &k.pre, k.bind, k.bind_n, pl, sizeof pl, &n) == -1);
+    assert(pic_noise_write2(&R, PK_PAYLOAD2, 2, pl, sizeof pl, &n) == -1);
+    /* between the halves nothing else runs: not message 2, not read1 */
+    pk_init(&k, NULL, &R);
+    assert(pic_noise_read1_begin(&R, m, mn, &used) == 0);
+    assert(pic_noise_write2(&R, PK_PAYLOAD2, 2, pl, sizeof pl, &n) == -1);
+    assert(pic_noise_read1(&R, m, mn, pl, sizeof pl, &n) == -1);
+    assert(pic_noise_read1_finish(&R, m + used, mn - used, &k.pre, k.bind, k.bind_n, pl, sizeof pl, &n) == 0);
+    /* the wrong role: an initiator cannot read, a responder cannot write */
+    pk_init(&k, &I, &R);
+    assert(pic_noise_read1_begin(&I, m, mn, &used) == -1);
+    assert(pic_noise_write1_prekey(&R, k.pre.pub, k.bind, k.bind_n, "x", 1, pl, sizeof pl, &n) == -1);
+    /* write twice */
+    pk_init(&k, &I, NULL);
+    assert(pic_noise_write1_prekey(&I, k.pre.pub, k.bind, k.bind_n, "x", 1, pl, sizeof pl, &n) == 0);
+    assert(pic_noise_write1_prekey(&I, k.pre.pub, k.bind, k.bind_n, "x", 1, pl, sizeof pl, &n) == -1);
+    /* a bind without a prekey, or a length without a bind */
+    pk_init(&k, &I, &R);
+    assert(pic_noise_write1_prekey(&I, NULL, k.bind, k.bind_n, "x", 1, pl, sizeof pl, &n) == -1);
+    pk_init(&k, &I, &R);
+    assert(pic_noise_write1_prekey(&I, k.pre.pub, NULL, 3, "x", 1, pl, sizeof pl, &n) == -1);
+    assert(pic_noise_read1_begin(&R, m, mn, &used) == 0);
+    assert(pic_noise_read1_finish(&R, m + used, mn - used, NULL, k.bind, k.bind_n, pl, sizeof pl, &n) == -1);
+    pic_noise_hs_wipe(&I);
+    pic_noise_hs_wipe(&R);
+    puts("ok prekey misuse: finish without begin, begin twice, finish twice, wrong role, bind rules");
+}
+
+/* IK only: on a state started for IKpsk1 the new calls refuse, and the pairing path is unchanged. */
+static void pk_psk_refused(void) {
+    pk_keys k;
+    pic_noise_hs I, R;
+    unsigned char psk[32], m[1024], pl[256];
+    size_t mn, n, used = 0;
+    pk_setup(&k, 1);
+    seqkey(psk, 0x07);
+    pic_noise_hs_init(&I, 1, &k.dev, k.hub.pub, psk, k.prologue, k.prologue_n);
+    assert(pic_noise_write1_prekey(&I, k.pre.pub, k.bind, k.bind_n, "x", 1, m, sizeof m, &mn) == -1);
+    pic_noise_hs_init(&I, 1, &k.dev, k.hub.pub, psk, k.prologue, k.prologue_n);
+    assert(pic_noise_write1_prekey(&I, NULL, NULL, 0, "x", 1, m, sizeof m, &mn) == -1);
+    /* a pairing message 1 written as today still reads as today, and not through begin */
+    pic_noise_hs_init(&I, 1, &k.dev, k.hub.pub, psk, k.prologue, k.prologue_n);
+    assert(pic_noise_write1(&I, "x", 1, m, sizeof m, &mn) == 0);
+    pic_noise_hs_init(&R, 0, &k.hub, NULL, psk, k.prologue, k.prologue_n);
+    assert(pic_noise_read1_begin(&R, m, mn, &used) == -1);
+    pic_noise_hs_init(&R, 0, &k.hub, NULL, psk, k.prologue, k.prologue_n);
+    assert(pic_noise_read1_finish(&R, m, mn, NULL, NULL, 0, pl, sizeof pl, &n) == -1);
+    pic_noise_hs_init(&R, 0, &k.hub, NULL, psk, k.prologue, k.prologue_n);
+    assert(pic_noise_read1(&R, m, mn, pl, sizeof pl, &n) == 0 && n == 1 && pl[0] == 'x');
+    /* a message that skips the psk but otherwise matches IKpsk1's head is refused at begin, so a
+     * responder started for pairing never reads a message from someone without the psk */
+    {
+        pk_keys p;
+        pk_setup(&p, 0);
+        mn = unhex(PK_PSK_WITHOUT_PSK_M1, m);
+        pic_noise_hs_init(&R, 0, &p.hub, NULL, psk, p.prologue, p.prologue_n);
+        assert(pic_noise_read1_begin(&R, m, mn, &used) == -1);
+        assert(pic_noise_read1_finish(&R, m + PK_HEAD, mn - PK_HEAD, NULL, NULL, 0, pl, sizeof pl, &n) == -1);
+    }
+    pic_noise_hs_wipe(&I);
+    pic_noise_hs_wipe(&R);
+    puts("ok prekey refused on IKpsk1");
+}
+
+/* Buffers sized exactly, on the heap so AddressSanitizer sees one byte past them: the writer's
+ * message and the reader's plaintext; one byte less is refused. Also a payload of zero bytes. */
+static void pk_exact_capacity(void) {
+    pk_keys k;
+    pic_noise_hs I, R;
+    char p1[300];
+    size_t lens[2] = {sizeof p1, 0};
+    pk_setup(&k, 1);
+    memset(p1, 'a', sizeof p1);
+    for (int t = 0; t < 2; t++) {
+        size_t len = lens[t], want = PK_HEAD + len + 16, mn = 0, n = 0, used = 0;
+        unsigned char *m = malloc(want), *out = malloc(len ? len : 1);
+        assert(m && out);
+        pk_init(&k, &I, NULL);
+        assert(pic_noise_write1_prekey(&I, k.pre.pub, k.bind, k.bind_n, p1, len, m, want - 1, &mn) == -1);
+        pk_init(&k, &I, NULL);
+        assert(pic_noise_write1_prekey(&I, k.pre.pub, k.bind, k.bind_n, p1, len, m, want, &mn) == 0 && mn == want);
+        pk_init(&k, NULL, &R);
+        assert(pic_noise_read1_begin(&R, m, mn, &used) == 0);
+        if (len) {
+            assert(pic_noise_read1_finish(&R, m + used, mn - used, &k.pre, k.bind, k.bind_n, out, len - 1, &n) == -1);
+            pk_init(&k, NULL, &R);
+            assert(pic_noise_read1_begin(&R, m, mn, &used) == 0);
+        }
+        assert(pic_noise_read1_finish(&R, m + used, mn - used, &k.pre, k.bind, k.bind_n, out, len, &n) == 0);
+        assert(n == len && memcmp(out, p1, n) == 0);
+        /* the message holds exactly begin's bytes: no read past it */
+        {
+            unsigned char *head = malloc(PK_HEAD);
+            assert(head);
+            memcpy(head, m, PK_HEAD);
+            pk_init(&k, NULL, &R);
+            assert(pic_noise_read1_begin(&R, head, PK_HEAD, &used) == 0 && used == PK_HEAD);
+            free(head);
+        }
+        free(m);
+        free(out);
+    }
+    {
+        /* a payload length that would wrap the size check */
+        unsigned char m[256];
+        size_t mn;
+        pk_init(&k, &I, NULL);
+        assert(pic_noise_write1_prekey(&I, k.pre.pub, k.bind, k.bind_n, p1, (size_t)-8, m, sizeof m, &mn) == -1);
+    }
+    pic_noise_hs_wipe(&I);
+    pic_noise_hs_wipe(&R);
+    puts("ok prekey exact capacity");
+}
+
+static void test_prekey(void) {
+    pk_vector(0);
+    pk_vector(1);
+    puts("ok prekey vectors: message 1, h, message 2, with and without a prekey");
+    pk_protocols_apart();
+    puts("ok prekey and IK apart: neither responder reads the other's message 1, states do not mix");
+    pk_failures();
+    pk_forged();
+    pk_invalid_point();
+    pk_misuse();
+    pk_psk_refused();
+    pk_exact_capacity();
+}
+
+/* The writers' buffers sized exactly, on the heap, and one byte short; a payload length that would
+ * wrap the size check; and Split, which refuses until message 2 has passed and zeroes its keys. */
+static void test_write_capacity(void) {
+    pic_noise_keypair pic, phone;
+    pic_noise_hs I, R;
+    unsigned char picp[32], php[32], ie[32], re[32], pl[64], up[32], down[32], small[256];
+    char p1[300], p2[200];
+    size_t mn = 0, n, w1 = 2 * PIC_NOISE_PUB + 16 + sizeof p1 + 16, w2 = PIC_NOISE_PUB + sizeof p2 + 16;
+    unsigned char *m1 = malloc(w1), *m2 = malloc(w2), *out = malloc(sizeof p1);
+    assert(m1 && m2 && out);
+    seqkey(picp, 0x41);
+    seqkey(php, 0x61);
+    seqkey(ie, 0x11);
+    seqkey(re, 0x31);
+    memset(p1, 'a', sizeof p1);
+    memset(p2, 'b', sizeof p2);
+    assert(pic_noise_keypair_make(&pic, picp) == 0 && pic_noise_keypair_make(&phone, php) == 0);
+#define FRESH()                                                                                            \
+    (pic_noise_hs_init(&I, 1, &phone, pic.pub, NULL, (const unsigned char *)"w", 1),                       \
+     pic_noise_hs_init(&R, 0, &pic, NULL, NULL, (const unsigned char *)"w", 1),                            \
+     assert(pic_noise_hs_ephemeral(&I, ie) == 0 && pic_noise_hs_ephemeral(&R, re) == 0))
+    FRESH();
+    assert(pic_noise_write1(&I, p1, (size_t)-8, small, sizeof small, &mn) == -1);
+    assert(pic_noise_write1(&I, p1, sizeof p1, m1, w1 - 1, &mn) == -1);
+    memset(up, 0xaa, sizeof up);
+    memset(down, 0xaa, sizeof down);
+    assert(pic_noise_split(&I, up, down) == -1 && all_zero(up, 32) && all_zero(down, 32));
+    assert(pic_noise_write1(&I, p1, sizeof p1, m1, w1, &mn) == 0 && mn == w1);
+    assert(pic_noise_read1(&R, m1, mn, out, sizeof p1, &n) == 0 && n == sizeof p1);
+    memset(up, 0xaa, sizeof up);
+    assert(pic_noise_split(&R, up, down) == -1 && all_zero(up, 32)); /* after message 1 only */
+    assert(pic_noise_write2(&R, p2, (size_t)-8, small, sizeof small, &mn) == -1);
+    assert(pic_noise_write2(&R, p2, sizeof p2, m2, w2 - 1, &mn) == -1);
+    assert(pic_noise_write2(&R, p2, sizeof p2, m2, w2, &mn) == 0 && mn == w2);
+    assert(pic_noise_read2(&I, m2, mn, pl, sizeof pl, &n) == -1); /* a reader's OUT too small */
+    FRESH();
+    assert(pic_noise_write1(&I, p1, sizeof p1, m1, w1, &mn) == 0 && pic_noise_read1(&R, m1, mn, out, sizeof p1, &n) == 0);
+    assert(pic_noise_write2(&R, p2, sizeof p2, m2, w2, &mn) == 0 && pic_noise_read2(&I, m2, mn, out, sizeof p2, &n) == 0);
+    {
+        unsigned char up2[32], down2[32];
+        assert(pic_noise_split(&I, up, down) == 0 && pic_noise_split(&R, up2, down2) == 0);
+        assert(memcmp(up, up2, 32) == 0 && memcmp(down, down2, 32) == 0 && !all_zero(up, 32));
+    }
+    /* a state a refused prekey call wiped cannot be split */
+    pic_noise_hs_init(&R, 0, &pic, NULL, NULL, (const unsigned char *)"w", 1);
+    assert(pic_noise_read1_begin(&R, small, 1, &n) == -1 && pic_noise_split(&R, up, down) == -1);
+#undef FRESH
+    pic_noise_hs_wipe(&I);
+    pic_noise_hs_wipe(&R);
+    free(m1);
+    free(m2);
+    free(out);
+    puts("ok writers' exact capacity, wrapping lengths, Split only after message 2");
 }
 
 static void test_pairing(void) {
@@ -433,6 +947,8 @@ int main(int argc, char **argv) {
     test_pairing();
     test_session();
     test_refusals();
+    test_prekey();
+    test_write_capacity();
     test_vapid();
     test_push();
     sqlite3_close(mem);

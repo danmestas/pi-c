@@ -259,13 +259,18 @@ static long nz_decrypt_and_hash(pic_noise_hs *hs, const unsigned char *ct, size_
 
 /* ---- the handshake ------------------------------------------------------------- */
 
-void pic_noise_hs_init(pic_noise_hs *hs, int initiator, const pic_noise_keypair *s, const unsigned char *rs,
-                       const unsigned char *psk, const unsigned char *prologue, size_t prologue_len) {
-    const char *name = psk ? NZ_IKPSK1 : NZ_IK;
+static void nz_init(pic_noise_hs *hs, const char *name, int initiator, const pic_noise_keypair *s,
+                    const unsigned char *rs, const unsigned char *psk, const unsigned char *prologue,
+                    size_t prologue_len) {
+    size_t nn = strlen(name);
     memset(hs, 0, sizeof *hs);
     hs->initiator = initiator;
     hs->psk_mode = psk != NULL;
-    memcpy(hs->h, name, strlen(name)); /* both names are shorter than 32 bytes: zero-padded (5.2) */
+    if (nn <= 32) { /* zero-padded, or hashed when longer (5.2) */
+        memcpy(hs->h, name, nn);
+    } else {
+        pic_noise_sha256(hs->h, name, nn, NULL, 0);
+    }
     memcpy(hs->ck, hs->h, 32);
     hs->s = *s;
     if (psk) {
@@ -278,6 +283,17 @@ void pic_noise_hs_init(pic_noise_hs *hs, int initiator, const pic_noise_keypair 
     } else {
         nz_mix_hash(hs, hs->s.pub, PIC_NOISE_PUB);
     }
+}
+
+void pic_noise_hs_init(pic_noise_hs *hs, int initiator, const pic_noise_keypair *s, const unsigned char *rs,
+                       const unsigned char *psk, const unsigned char *prologue, size_t prologue_len) {
+    nz_init(hs, psk ? NZ_IKPSK1 : NZ_IK, initiator, s, rs, psk, prologue, prologue_len);
+}
+
+void pic_noise_hs_init_prekey(pic_noise_hs *hs, int initiator, const pic_noise_keypair *s, const unsigned char *rs,
+                              const unsigned char *prologue, size_t prologue_len) {
+    nz_init(hs, PIC_NOISE_IKPREKEY, initiator, s, rs, NULL, prologue, prologue_len);
+    hs->prekey_mode = 1;
 }
 
 int pic_noise_hs_ephemeral(pic_noise_hs *hs, const unsigned char *priv) {
@@ -320,16 +336,41 @@ static int nz_mix_dh(pic_noise_hs *hs, const unsigned char priv[32], const unsig
     return 0;
 }
 
-int pic_noise_write1(pic_noise_hs *hs, const void *payload, size_t len, unsigned char *out, size_t cap, size_t *n) {
-    size_t o = PIC_NOISE_PUB;
-    if (!hs->initiator || hs->step != 0 || cap < PIC_NOISE_PUB + PIC_NOISE_PUB + 16 + len + 16) {
-        return -1;
-    }
+/* Message 1's e, es, s, ss: NZ_M1_HEAD bytes. */
+#define NZ_M1_HEAD (PIC_NOISE_PUB + PIC_NOISE_PUB + 16)
+/* A split read between its halves, and a state a refused call wiped. */
+#define NZ_BEGUN 3
+#define NZ_DEAD (-1)
+
+static int nz_write1_head(pic_noise_hs *hs, unsigned char *out) {
     if (nz_write_e(hs, out) != 0 || nz_mix_dh(hs, hs->e.priv, hs->rs) != 0) { /* e, es */
         return -1;
     }
-    o += nz_encrypt_and_hash(hs, hs->s.pub, PIC_NOISE_PUB, out + o); /* s */
-    if (nz_mix_dh(hs, hs->s.priv, hs->rs) != 0) {                     /* ss */
+    (void)nz_encrypt_and_hash(hs, hs->s.pub, PIC_NOISE_PUB, out + PIC_NOISE_PUB); /* s */
+    return nz_mix_dh(hs, hs->s.priv, hs->rs);                                      /* ss */
+}
+
+static int nz_read1_head(pic_noise_hs *hs, const unsigned char *msg) {
+    unsigned char s[PIC_NOISE_PUB + 16];
+    if (nz_read_e(hs, msg) != 0 || nz_mix_dh(hs, hs->s.priv, hs->re) != 0) { /* e, es */
+        return -1;
+    }
+    if (nz_decrypt_and_hash(hs, msg + PIC_NOISE_PUB, PIC_NOISE_PUB + 16, s) != PIC_NOISE_PUB) { /* s */
+        return -1;
+    }
+    memcpy(hs->rs, s, PIC_NOISE_PUB);
+    if (!pic_noise_pub_valid(hs->rs) || nz_mix_dh(hs, hs->s.priv, hs->rs) != 0) { /* ss */
+        return -1;
+    }
+    return 0;
+}
+
+int pic_noise_write1(pic_noise_hs *hs, const void *payload, size_t len, unsigned char *out, size_t cap, size_t *n) {
+    size_t o = NZ_M1_HEAD;
+    if (!hs->initiator || hs->prekey_mode || hs->step != 0 || len > cap || cap - len < NZ_M1_HEAD + 16) {
+        return -1;
+    }
+    if (nz_write1_head(hs, out) != 0) {
         return -1;
     }
     if (hs->psk_mode) {
@@ -342,26 +383,18 @@ int pic_noise_write1(pic_noise_hs *hs, const void *payload, size_t len, unsigned
 }
 
 int pic_noise_read1(pic_noise_hs *hs, const unsigned char *msg, size_t len, unsigned char *out, size_t cap, size_t *n) {
-    unsigned char s[PIC_NOISE_PUB + 16];
     long pn;
-    if (hs->initiator || hs->step != 0 || len < PIC_NOISE_PUB + PIC_NOISE_PUB + 16 + 16 ||
-        cap < len - (PIC_NOISE_PUB + PIC_NOISE_PUB + 16 + 16)) {
+    if (hs->initiator || hs->prekey_mode || hs->step != 0 || len < NZ_M1_HEAD + 16 ||
+        cap < len - (NZ_M1_HEAD + 16)) {
         return -1;
     }
-    if (nz_read_e(hs, msg) != 0 || nz_mix_dh(hs, hs->s.priv, hs->re) != 0) { /* e, es */
-        return -1;
-    }
-    if (nz_decrypt_and_hash(hs, msg + PIC_NOISE_PUB, PIC_NOISE_PUB + 16, s) != PIC_NOISE_PUB) { /* s */
-        return -1;
-    }
-    memcpy(hs->rs, s, PIC_NOISE_PUB);
-    if (!pic_noise_pub_valid(hs->rs) || nz_mix_dh(hs, hs->s.priv, hs->rs) != 0) { /* ss */
+    if (nz_read1_head(hs, msg) != 0) {
         return -1;
     }
     if (hs->psk_mode) {
         nz_mix_key_and_hash(hs, hs->psk, 32);
     }
-    pn = nz_decrypt_and_hash(hs, msg + PIC_NOISE_PUB + PIC_NOISE_PUB + 16, len - (PIC_NOISE_PUB + PIC_NOISE_PUB + 16), out);
+    pn = nz_decrypt_and_hash(hs, msg + NZ_M1_HEAD, len - NZ_M1_HEAD, out);
     if (pn < 0) {
         return -1;
     }
@@ -370,9 +403,96 @@ int pic_noise_read1(pic_noise_hs *hs, const unsigned char *msg, size_t len, unsi
     return 0;
 }
 
+/* ---- message 1 with the early tag and a prekey ------------------------------------- */
+
+static int nz_refuse(pic_noise_hs *hs) {
+    nz_wipe(hs, sizeof *hs);
+    hs->step = NZ_DEAD;
+    return -1;
+}
+
+/* MixKey(DH(PRIV, PUB)), refusing an invalid point and an all-zero output. */
+static int nz_mix_dh_nonzero(pic_noise_hs *hs, const unsigned char priv[32], const unsigned char pub[PIC_NOISE_PUB]) {
+    unsigned char d[32], any = 0;
+    if (nz_dh(d, priv, pub) != 0) {
+        return -1;
+    }
+    for (size_t i = 0; i < sizeof d; i++) {
+        any |= d[i];
+    }
+    if (any) {
+        nz_mix_key(hs, d, 32);
+    }
+    nz_wipe(d, sizeof d);
+    return any ? 0 : -1;
+}
+
+/* BIND only with a prekey, and a length only with a bind. */
+static int nz_bind_ok(const void *prekey, const unsigned char *bind, size_t bind_len) {
+    return (prekey || !bind) && (bind || !bind_len);
+}
+
+int pic_noise_write1_prekey(pic_noise_hs *hs, const unsigned char prekey[PIC_NOISE_PUB], const unsigned char *bind,
+                            size_t bind_len, const void *payload, size_t len, unsigned char *out, size_t cap, size_t *n) {
+    size_t o = NZ_M1_HEAD;
+    if (!hs->initiator || !hs->prekey_mode || hs->psk_mode || hs->step != 0 || !nz_bind_ok(prekey, bind, bind_len) ||
+        len > cap || cap - len < NZ_M1_HEAD + 16 + 16 || (prekey && !pic_noise_pub_valid(prekey))) {
+        return nz_refuse(hs);
+    }
+    if (nz_write1_head(hs, out) != 0) {
+        return nz_refuse(hs);
+    }
+    o += nz_encrypt_and_hash(hs, NULL, 0, out + o); /* the early tag */
+    if (prekey) {
+        nz_mix_hash(hs, bind, bind_len);
+        if (nz_mix_dh_nonzero(hs, hs->e.priv, prekey) != 0 || nz_mix_dh_nonzero(hs, hs->s.priv, prekey) != 0) {
+            return nz_refuse(hs);
+        }
+    }
+    o += nz_encrypt_and_hash(hs, payload, len, out + o);
+    hs->step = 1;
+    *n = o;
+    return 0;
+}
+
+int pic_noise_read1_begin(pic_noise_hs *hs, const unsigned char *msg, size_t len, size_t *used) {
+    unsigned char none[1];
+    if (hs->initiator || !hs->prekey_mode || hs->psk_mode || hs->step != 0 || len < NZ_M1_HEAD + 16) {
+        return nz_refuse(hs);
+    }
+    if (nz_read1_head(hs, msg) != 0 || nz_decrypt_and_hash(hs, msg + NZ_M1_HEAD, 16, none) != 0) {
+        return nz_refuse(hs);
+    }
+    hs->step = NZ_BEGUN;
+    *used = NZ_M1_HEAD + 16;
+    return 0;
+}
+
+int pic_noise_read1_finish(pic_noise_hs *hs, const unsigned char *payload, size_t len, const pic_noise_keypair *prekey,
+                           const unsigned char *bind, size_t bind_len, unsigned char *out, size_t cap, size_t *n) {
+    long pn;
+    if (hs->initiator || !hs->prekey_mode || hs->psk_mode || hs->step != NZ_BEGUN ||
+        !nz_bind_ok(prekey, bind, bind_len) || len < 16 || cap < len - 16) {
+        return nz_refuse(hs);
+    }
+    if (prekey) {
+        nz_mix_hash(hs, bind, bind_len);
+        if (nz_mix_dh_nonzero(hs, prekey->priv, hs->re) != 0 || nz_mix_dh_nonzero(hs, prekey->priv, hs->rs) != 0) {
+            return nz_refuse(hs);
+        }
+    }
+    pn = nz_decrypt_and_hash(hs, payload, len, out);
+    if (pn < 0) {
+        return nz_refuse(hs);
+    }
+    *n = (size_t)pn;
+    hs->step = 1;
+    return 0;
+}
+
 int pic_noise_write2(pic_noise_hs *hs, const void *payload, size_t len, unsigned char *out, size_t cap, size_t *n) {
     size_t o = PIC_NOISE_PUB;
-    if (hs->initiator || hs->step != 1 || cap < PIC_NOISE_PUB + len + 16) {
+    if (hs->initiator || hs->step != 1 || len > cap || cap - len < PIC_NOISE_PUB + 16) {
         return -1;
     }
     if (nz_write_e(hs, out) != 0 || nz_mix_dh(hs, hs->e.priv, hs->re) != 0 || /* e, ee */
@@ -403,8 +523,14 @@ int pic_noise_read2(pic_noise_hs *hs, const unsigned char *msg, size_t len, unsi
     return 0;
 }
 
-void pic_noise_split(const pic_noise_hs *hs, unsigned char up[32], unsigned char down[32]) {
+int pic_noise_split(const pic_noise_hs *hs, unsigned char up[32], unsigned char down[32]) {
+    if (hs->step != 2) {
+        nz_wipe(up, 32);
+        nz_wipe(down, 32);
+        return -1;
+    }
     nz_hkdf(hs->ck, NULL, 0, up, down, NULL);
+    return 0;
 }
 
 void pic_noise_sas(const unsigned char h[32], char out[7]) {

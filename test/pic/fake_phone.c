@@ -413,7 +413,9 @@ static int pair(const char *dir, const char *url, const char *name, int wrong, i
                     die("no device id");
                 }
             }
-            pic_noise_split(&hs, up, down);
+            if (pic_noise_split(&hs, up, down) != 0) {
+                die("split before the handshake completed");
+            }
             pic_noise_transport_init(&t, 1, sid, up, down);
             pic_noise_sas(hs.h, sas);
             printf("code %.3s %.3s\n", sas, sas + 3);
@@ -694,7 +696,9 @@ static void pump(int ms) {
             if (pic_noise_read2(&hs, rec + 9, len - 9, pl, sizeof pl, &pn) != 0) {
                 continue;
             }
-            pic_noise_split(&hs, up, down);
+            if (pic_noise_split(&hs, up, down) != 0) {
+                continue;
+            }
             pic_noise_transport_init(&T, 1, sid, up, down);
             have_session = 1;
             waiting_m2 = 0;

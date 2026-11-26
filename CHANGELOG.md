@@ -6,9 +6,12 @@ here with each landing; `/changelog` shows this file.
 ## 2026-11-26
 
 - A slow or busy workspace no longer holds up every phone: `pic remote` reads and writes the journals and its own database on worker threads, so it keeps answering pings and other conversations, and a command that cannot finish in a few seconds is answered "busy" instead of waiting.
+- `pic remote restart`, and the restart after you install a newer pic, no longer sometimes leave `pic remote` stopped with "one is already running for this user".
+- For programs that vendor pic's `noise.c`, such as flak: a Noise handshake of its own, `Noise_IKprekey_P256_AESGCM_SHA256` (started with `pic_noise_hs_init_prekey`), whose first message has an early tag and an optional rotating prekey, written with `pic_noise_write1_prekey` and read in two halves with `pic_noise_read1_begin` and `pic_noise_read1_finish`, so a server can check who is calling before it unseals the prekey. The existing handshake calls are unchanged.
 
 ## 2026-11-25
 
+- A phone is told which paired device answered a question, by its id as well as its name, so two phones with the same name can be told apart, and a yes or no is sent as `true` or `false` instead of `1` or `0`.
 - `pic remote` no longer logs a reconnect each time the relay closes a stream it has kept open for a while; `pic remote status` says when the current stream opened and how many times it was renewed, and a reconnect that fails or takes more than 10 seconds is still logged.
 - A question a conversation waits on, such as a loop the model wants to start, can now be answered from anywhere, once: the terminal asks it, `pic answer` lists and answers it, `pic attach` and RPC mode show and answer it, and a paired phone gets it with a notification. The first answer counts, and a question survives pic stopping while it waits.
 - An MCP server added with `--exposure deferred` no longer costs every request its tools' schemas: the model gets a `tool_search` tool, finds the tools it needs by name or description, and they are declared from its next request on, and on every later request and fork of that conversation.

@@ -60,6 +60,7 @@
 #define RMT_QUIET_MS 120000LL     /* no record this long while a phone is on screen (it pings each minute): reconnect */
 #define RMT_OPEN_FAILS 3          /* records in a row that do not open end a session */
 #define RMT_TALLY_MS 10000LL      /* a kind of drop or reset is logged at most this often */
+#define RMT_LOCK_WAIT_MS 5000     /* how long a starting pic remote waits for its lock to come free */
 #define RMT_BUSY_MS 250           /* the longest the loop waits for a journal another pic is writing */
 #define RMT_STALL_MS 10000LL      /* a loop tick this long is a stall: logged, and status says so */
 #define RMT_PAGE 200              /* the most journal entries one follow pass sends; the rest next tick */
@@ -1285,7 +1286,7 @@ static int rmt_offer_frame(rmt_offer *o, rmt_relay *r, const rmt_keys *k, const 
     }
     if (rec[0] == PIC_NOISE_REC_M1) {
         char *payload, *pname, *pchan, *pv, idb[32], *reply;
-        unsigned char chan[32];
+        unsigned char chan[32], up[32], down[32];
         pic_noise_hs hs;
         pic_noise_hs_init(&hs, 0, &k->stat, NULL, o->psk, o->prologue, sizeof o->prologue);
         if (pic_noise_read1(&hs, rec + 9, n - 9, pl, sizeof pl - 1, &pn) != 0) {
@@ -1310,9 +1311,12 @@ static int rmt_offer_frame(rmt_offer *o, rmt_relay *r, const rmt_keys *k, const 
         free(pchan);
         pic_b64u_enc(o->d.id, 16, idb);
         reply = rmt_q("SELECT json_object('v', 1, 'device', ?1, 'name', ?2, 'vapid', ?3)", 3, idb, o->host, o->vapid);
-        if (!reply || pic_noise_write2(&hs, reply, strlen(reply), m2, sizeof m2, &mn) != 0) {
+        if (!reply || pic_noise_write2(&hs, reply, strlen(reply), m2, sizeof m2, &mn) != 0 ||
+            pic_noise_split(&hs, up, down) != 0) {
             free(reply);
             free(pname);
+            pic_cred_wipe(up, sizeof up);
+            pic_cred_wipe(down, sizeof down);
             pic_noise_hs_wipe(&hs);
             return OFFER_EV_NONE;
         }
@@ -1324,14 +1328,10 @@ static int rmt_offer_frame(rmt_offer *o, rmt_relay *r, const rmt_keys *k, const 
         memcpy(o->m1, rec, n);
         o->m1n = n;
         memcpy(o->sid, rec + 1, 8);
-        {
-            unsigned char up[32], down[32];
-            pic_noise_split(&hs, up, down);
-            pic_noise_transport_init(&o->t, 0, o->sid, up, down);
-            pic_noise_sas(hs.h, o->sas);
-            pic_cred_wipe(up, sizeof up);
-            pic_cred_wipe(down, sizeof down);
-        }
+        pic_noise_transport_init(&o->t, 0, o->sid, up, down);
+        pic_noise_sas(hs.h, o->sas);
+        pic_cred_wipe(up, sizeof up);
+        pic_cred_wipe(down, sizeof down);
         pic_noise_hs_wipe(&hs);
         o->m2n = pic_noise_head(PIC_NOISE_REC_M2, o->sid, m2, mn, o->m2rec);
         (void)rmt_lane_add(&o->lane, o->m2rec, o->m2n);
@@ -2433,14 +2433,18 @@ static void rmt_names_changed(rmt_state *st) {
     st->names = NULL;
 }
 
-/* SQL: ask_settled's payload for V, an ask as pic_ask_list gives it, with MAP the device names:
- * {id, value, by: {kind: terminal|phone|attach|rpc|expired|cancelled, device: a name or null}}. */
-#define RMT_SETTLED_SQL(V, MAP)                                                                                        \
-    "json_object('id', json_extract(" V ", '$.id'), 'value', json_extract(" V ", '$.value'), 'by', json_object('kind',"   \
+/* SQL: the members of ask_settled's payload for V, an ask as pic_ask_list gives it, with MAP the
+ * device names: id, value, by: {kind: terminal|phone|attach|rpc|expired|cancelled, device: a name or
+ * null, deviceId: the pairing's remote:IDB or null}. Two phones can share a name, never an id. The
+ * value goes in as JSON (->), not json_extract's SQL value, so true is true and not 1. */
+#define RMT_SETTLED_MEMBERS(V, MAP)                                                                                    \
+    "'id', json_extract(" V ", '$.id'), 'value', json(" V " -> '$.value'), 'by', json_object('kind',"                     \
     " CASE json_extract(" V ", '$.state') WHEN 'withdrawn' THEN 'cancelled' WHEN 'expired' THEN 'expired' ELSE"          \
     " CASE WHEN json_extract(" V ", '$.answeredBy') LIKE 'remote:%' THEN 'phone' ELSE json_extract(" V ", '$.answeredBy')"\
     " END END, 'device', CASE WHEN json_extract(" V ", '$.answeredBy') LIKE 'remote:%' THEN json_extract(" MAP ", '$.\"' ||" \
-    " substr(json_extract(" V ", '$.answeredBy'), 8) || '\"') END))"
+    " substr(json_extract(" V ", '$.answeredBy'), 8) || '\"') END, 'deviceId', CASE WHEN json_extract(" V ", '$.answeredBy')" \
+    " LIKE 'remote:%' THEN json_extract(" V ", '$.answeredBy') END)"
+#define RMT_SETTLED_SQL(V, MAP) "json_object(" RMT_SETTLED_MEMBERS(V, MAP) ")"
 
 /* ---- journals and the conversation list --------------------------------------------------- */
 
@@ -3547,6 +3551,13 @@ static char *rmt_pi_response(const char *payload, const char *command, int succe
                  5, payload, command, success ? "true" : "false", data, error);
 }
 
+/* A successful response whose DATA keeps its null members (json_patch, above, drops them): the answer's. */
+static char *rmt_pi_response_keep(const char *payload, const char *command, const char *data) {
+    return rmt_q("SELECT json_object('id', json_extract(?1, '$.id'), 'type', 'response', 'command', ?2, 'success', json('true'),"
+                 " 'data', json(?3))",
+                 3, payload, command, data);
+}
+
 static rmt_choice *rmt_choice_find(rmt_state *st, int jx, const char *conv) {
     for (int i = 0; i < st->nchoices; i++) {
         if (st->choices[i].jx == jx && strcmp(st->choices[i].conv, conv) == 0) {
@@ -4304,10 +4315,10 @@ static void rmt_answer(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     if (rc == PIC_ASK_ANSWERED) {
         standing = rmt_q("SELECT json_object('state', 'answered', 'value', json(?1), 'answeredBy', ?2)", 2, value, by);
     }
-    data = rmt_q("SELECT json_patch(json_object('result', ?1), " RMT_SETTLED_SQL("json_set(?2, '$.id', ?4)", "?3") ")", 4,
+    data = rmt_q("SELECT json_object('result', ?1, " RMT_SETTLED_MEMBERS("json_set(?2, '$.id', ?4)", "?3") ")", 4,
                  rc == PIC_ASK_ANSWERED ? "answered" : rc == PIC_ASK_EXPIRED ? "expired" : "already_answered", standing ? standing : "{}",
                  c->names ? c->names : "{}", id);
-    line = rmt_pi_response(e->payload, "answer", data != NULL, data, data ? NULL : "out of memory");
+    line = data ? rmt_pi_response_keep(e->payload, "answer", data) : rmt_pi_response(e->payload, "answer", 0, NULL, "out of memory");
     rmt_out_response(jb, e->key, line);
     free(line);
 done:
@@ -5864,7 +5875,7 @@ static int rmt_dev_for_record(rmt_state *st, const unsigned char ch[16]) { retur
 
 static void rmt_handshake(rmt_state *st, const unsigned char ch[16], const unsigned char *rec, size_t n) {
     int di = rmt_dev_for_record(st, ch), slot = -1, unconfirmed = 0;
-    unsigned char prologue[41], pl[512], m2[256], out[300];
+    unsigned char prologue[41], pl[512], m2[256], out[300], up[32], down[32];
     size_t pn, mn;
     pic_noise_hs hs;
     if (di < 0 || n < 9) {
@@ -5885,7 +5896,9 @@ static void rmt_handshake(rmt_state *st, const unsigned char ch[16], const unsig
         pic_noise_hs_wipe(&hs);
         return;
     }
-    if (pic_noise_write2(&hs, "{\"v\":1}", 7, m2, sizeof m2, &mn) != 0) {
+    if (pic_noise_write2(&hs, "{\"v\":1}", 7, m2, sizeof m2, &mn) != 0 || pic_noise_split(&hs, up, down) != 0) {
+        pic_cred_wipe(up, sizeof up);
+        pic_cred_wipe(down, sizeof down);
         pic_noise_hs_wipe(&hs);
         return;
     }
@@ -5901,18 +5914,18 @@ static void rmt_handshake(rmt_state *st, const unsigned char ch[16], const unsig
         }
     }
     if (slot < 0) {
+        pic_cred_wipe(up, sizeof up);
+        pic_cred_wipe(down, sizeof down);
         pic_noise_hs_wipe(&hs);
         return;
     }
     {
         rmt_sess *s = &st->sess[slot];
-        unsigned char up[32], down[32];
         free(s->msg.buf);
         memset(s, 0, sizeof *s);
         s->used = 1;
         s->dev = di;
         memcpy(s->ch, ch, 16);
-        pic_noise_split(&hs, up, down);
         pic_noise_transport_init(&s->t, 0, rec + 1, up, down);
         pic_cred_wipe(up, sizeof up);
         pic_cred_wipe(down, sizeof down);
@@ -7569,7 +7582,18 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
         (void)alarm((unsigned)atoi(getenv("PIC_TEST_RC_DEADLINE_S"))); /* kept across a restart's exec */
     }
 #endif
-    if ((lock = rmt_lock()) < 0) {
+    /* Held by someone for a moment is not held by a second pic remote: every pic remote status,
+     * /rc and terminal footer tries this lock for an instant to see whether one runs, and a
+     * restart's exec leaves it free while the new image starts. Waited for up to RMT_LOCK_WAIT_MS. */
+    {
+        long long until = rmt_mono_ms() + RMT_LOCK_WAIT_MS; /* polled every 1 ms: a holder that lets go for a few ms
+                                                              between turns (a stream of status probes) is not missed */
+        while ((lock = rmt_lock()) == -2 && rmt_mono_ms() < until) {
+            struct timespec ts = {0, 1000000L};
+            (void)nanosleep(&ts, NULL);
+        }
+    }
+    if (lock < 0) {
         rmt_log(stderr, "%s",
                 lock == -2 ? "pic remote: one is already running for this user\n" : "pic remote: cannot take ~/.pic/remote.lock\n");
         return lock == -2 && mode == RMT_LOGIN ? 0 : 1;
