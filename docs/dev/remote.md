@@ -55,7 +55,9 @@ taken another way (a post made on the loop, an unpair) raises its `epoch`, and a
 not applied; a record that goes twice is a replay the phone drops. The stream's acknowledgement on
 its own (`GET /v1/m/M/c`) is a poster's post too, one at a time; each post carries `Pic-Ack`, and
 `acked` is the highest id the relay took. A follow's next page waits until less than a post's
-worth waits on its lane, so a long history does not pile up past the 30 s a record may wait.
+worth waits on its lane, so a long history does not pile up past the 30 s a record may wait. When
+no poster thread will start, `pic remote` says so once and posts on the loop, as before
+(`PIC_TEST_RC_NO_POSTER` forces that in dev builds).
 
 ## Jobs
 
@@ -92,8 +94,9 @@ byte on a pipe in the loop's `select`.
   waited for: a prompt's runs the submit, then forks `pic run` and exits, so the request is a
   grandchild that init reaps; a compaction's is waited for by its command. A child whose command
   is dropped first (a prompt's once its request is admitted, any of an unpaired phone) goes on a
-  list each tick waits for (`rmt_reap`), and a restart waits until that list is empty. pic remote
-  never waits for any child but its own named ones: workers' children are their own.
+  list each tick waits for (`rmt_reap`), and a restart waits until that list is empty. It waits
+  for its own children by pid, never for any child (`waitpid(-1)`), which would take a status
+  that code on a worker waits for.
 - **Ticks.** Each open journal gets a tick job at most every `RMT_TICK_JOB_MS` (100 ms): the
   follow passes of the phones following it, its part of the list while a phone wants the list, the
   inbox rows and admissions its commands wait on, ended requests, loops and questions to notify.
@@ -255,7 +258,9 @@ after it means the retry is recognised: delivered once either way.
 ## Scrolling back
 
 A `fetch` is one job on the conversation's lane (`rmt_fetchjob`): the seq before the last `limit`
-(at most `RMT_PAGE`) entries before `before`, then one pass from there that stops before `before`
+(at most `RMT_PAGE`) entries before `before`, fewer when their bodies (a person's twice, each at
+most the 256 KiB an event is elided at) pass `RMT_FETCH_BYTES` (2 MiB), one at least, so one page
+never floods its lane; then one pass from there that stops before `before`
 (`pic_follow_page`, a follow's pass with an upper bound, kept by no one), its events under the
 fetch's key, then the end with the first entry sent and whether any is older. A request that goes
 on at `before` is left open, as a capped pass leaves it. The work is the page, whatever the
@@ -319,7 +324,8 @@ by `pic remote` itself does not change its own `data_version`, so it reads the t
   BPS bytes a second. `remote.sh` pages back a 5,000-entry conversation through it, a replay from
   `earlier` and five fetches, while a second phone pings every quarter second, each answered within
   a second; checks each page holds exactly the entries before its `before`, a limit over 200 is
-  held to 200, and the first page says there is no more; and, after phone-started requests, that
+  held to 200, entries of 200 KB go about ten a page, a fetch without a key is refused, the first
+  page says there is no more, and with no poster thread the loop posts; and, after phone-started requests, that
   `pic remote` has no defunct child.
 - `PIC_TEST_RC_JOB_MS="TEXT:MS"` sleeps MS in every job whose name has TEXT (a slow disk), and
   `PIC_TEST_RC_SLOW_PHASE` sleeps once in a job as in a loop phase. `remote.sh` queues 200

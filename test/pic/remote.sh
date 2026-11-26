@@ -1939,12 +1939,56 @@ send {"type":"fetch","session":"$LS","key":"k-long-fetch-first1","payload":{"bef
 expect {"type":"fetch","session":"$LS","seq":$LMIN,"key":"k-long-fetch-first1","payload":{"done":true,"more":false}}
 send {"type":"fetch","session":"$LS","key":"k-long-fetch-bad001","payload":{"after":3,"to":9}}
 expect {"type":"error","key":"k-long-fetch-bad001","payload":{"code":"not_available"
+send {"type":"fetch","session":"$LS","payload":{"before":$LLAST,"limit":20}}
+expect {"type":"error","payload":{"code":"bad_message"
 EOS
 done_ok $PR "long: limits"
 [ "$(grep -F '"key":"k-long-fetch-big001"' "$T/ph1.run" | grep -F '{"type":"event"' | sed -n 's/.*"seq":\([0-9]*\),.*/\1/p' | sort -u | wc -l | tr -d ' ')" = 200 ] ||
     fail "long: a limit of 1000 was not held to 200"
 grep -F '"key":"k-long-fetch-first1"' "$T/ph1.run" | grep -qF '"type":"agent_start"' || fail "long: the first request's start is not on the first page"
-printf 'PASS: paging back 5,000 entries: each earlier page at most 200 entries before the phone'"'"'s first, ended with whether more is left; another phone answered within a second throughout (slowest %s ms)\n' "$slowest"
+grep -F '"seq":' "$T/ph1.run" | grep -F '{"type":"event"' | grep -vF '"key":"' | grep -qF '"long-' &&
+    fail "long: a fetch without a key was answered with events"
+# A page is held to about 2 MiB as well: entries of 200 KB go about ten a page, the rest the next.
+"$SQLITE3" "$LONG" "BEGIN;
+  INSERT INTO pic_session(id, created_ms, updated_ms) VALUES('l0002', 1, 1);
+  INSERT INTO pic_submission(id, request_key, content, status, session_id)
+    SELECT 500 + value, 'wide-' || value, 'wide ' || value, 'answered', 'l0002' FROM generate_series(1, 3);
+  INSERT INTO pic_entry(submission_id, kind, body) SELECT 501 + (value - 1) / 10, 'assistant',
+    json_array(json_object('type', 'text', 'text', value || hex(zeroblob(100000)))) FROM generate_series(1, 30);
+  COMMIT" || fail "long: wide rows"
+LW="$LONG/l0002"
+WEND=$(($(lseq "SELECT max(seq) FROM pic_entry") + 1))
+script "$T/ph1" <<EOS
+send {"type":"fetch","session":"$LW","key":"k-long-fetch-wide01","payload":{"before":$WEND,"limit":200}}
+expect "key":"k-long-fetch-wide01","payload":{"done":true,"more":true}}
+EOS
+done_ok $PR "long: wide entries"
+wseqs=$(grep -F '"key":"k-long-fetch-wide01"' "$T/ph1.run" | grep -F '{"type":"event"' | sed -n 's/.*"seq":\([0-9]*\),.*/\1/p' | sort -un)
+wn=$(printf '%s\n' "$wseqs" | wc -l | tr -d ' ')
+wbytes=$(grep -F '"key":"k-long-fetch-wide01"' "$T/ph1.run" | wc -c | tr -d ' ')
+[ "$wn" -ge 5 ] && [ "$wn" -lt 30 ] || fail "long: a page of 200 KB entries held $wn of them"
+[ "$wbytes" -le 2621440 ] || fail "long: a page of 200 KB entries came to $wbytes bytes"
+grep -qF '{"type":"fetch","session":"'"$LW"'","seq":'"$(printf '%s\n' "$wseqs" | head -1)"',"key":"k-long-fetch-wide01"' "$T/ph1.run" ||
+    fail "long: the wide page's end does not name its first entry"
+# No poster thread would start (a dev build's seam): pic remote says so and posts on its loop.
+kill "$RP"
+gone "$RP"
+nr=$((nr + 1))
+RO="$T/remote$nr.out"
+PIC_TEST_RC_NO_POSTER=1 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+RP=$!
+bg $RP
+await "$RO" 'pic remote: connected'
+script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+send {"type":"fetch","session":"$LS","key":"k-long-fetch-nopost","payload":{"before":$LLAST,"limit":5}}
+expect "key":"k-long-fetch-nopost","payload":{"done":true,"more":true}}
+EOS
+done_ok $PR "long: no poster"
+[ "$(grep -c 'no poster thread would start; posting to the relay on the loop' "$RO")" = 1 ] ||
+    fail "long: no poster: not said once: $(cat "$RO")"
+printf 'PASS: paging back 5,000 entries: each earlier page at most 200 entries before the phone'"'"'s first, ended with whether more is left, about 2 MiB at most, never without its key; with no poster, posted on the loop; another phone answered within a second throughout (slowest %s ms)\n' "$slowest"
 
 # Every child pic remote starts is reaped: after phone-started requests and a compaction, none is
 # left defunct.

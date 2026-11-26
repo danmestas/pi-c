@@ -400,7 +400,7 @@ receiver does not know are ignored; a `type` it does not know is answered with
 |---|---|---|
 | `sessions` | `payload` optional | send the list of conversations, and again when it changes; with `{"workspace":W}`, once, every conversation of that workspace |
 | `sync` | `session`, `seq`, `key` | follow this conversation from after `seq`; -1: from the start of its latest request. `key` names this follow (below) |
-| `fetch` | `session`, `key`, `payload` | `{"before":X,"limit":N}`: the `N` entries before `X` (at most 200, the default), once; `{"after":A,"to":B}` is not carried (Amendments) |
+| `fetch` | `session`, `key`, `payload` | `{"before":X,"limit":N}`: the `N` entries before `X` (at most 200, the default, and about 2 MiB), once; `key` required; `{"after":A,"to":B}` is not carried (Amendments) |
 | `command` | `session`, `key`, `payload` | a Pi RPC command |
 | `presence` | `payload` | `{"visible":true}` or `false` |
 | `push` | `payload` | `{"subscription":{...},"notify":"all"\|"remote"}` or `{"subscription":null}` (section 5) |
@@ -1228,9 +1228,11 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     reaches a lock screen. A loop's OK is told this way, not as "needs you".
 - Earlier pages (2026-11-26): pic carries `fetch` `{"before":X,"limit":N}`, so a page scrolls
   back a bounded amount at a time instead of a `sync` from `earlier`, which sends everything from
-  there to the end again and, on a long conversation, held the computer's loop for minutes. pic
-  answers with the events of the last `N` entries of the conversation before entry `X` (`N` at
-  most 200, the default when absent or larger), each an `event` carrying the fetch's `key`, then
+  there to the end again and, on a long conversation, held the computer's loop for minutes. A
+  fetch carries a `key`, as a sync does, and one without it is `error` `bad_message`. pic answers
+  with the events of the last `N` entries of the conversation before entry `X` (`N` at most 200,
+  the default when absent or larger; fewer when their events would come to more than about 2 MiB,
+  one at least), each an `event` carrying the fetch's `key`, then
   `{"type":"fetch","session":S,"seq":F,"key":K,"payload":{"done":true,"more":BOOL}}`: `F` the
   first entry sent (`X` when there was none), `more` whether the conversation has entries before
   `F`. A request cut by `X` gets no `agent_end` there; one wholly inside the page does. The page

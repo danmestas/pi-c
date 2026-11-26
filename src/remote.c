@@ -52,6 +52,7 @@
 #define RMT_POST_RECORDS 32
 #define RMT_POST_BYTES (256u << 10)
 #define RMT_POST_SMALL (16u << 10) /* a post this small (a pong, an answer) may go on the quick poster */
+#define RMT_FETCH_BYTES (2u << 20) /* about the most a fetch's page sends; the rest is its next page */
 #define RMT_CMDS 64
 #define RMT_CHOICES 32            /* conversations with a model or level chosen from a phone */
 #define RMT_EARLIER 5             /* the requests an "earlier" sync point adds */
@@ -1147,6 +1148,7 @@ typedef struct {
     pthread_cond_t cv;
     rmt_post *todo, *done;
     int started, acking;
+    int failed;   /* no thread would start: the loop posts itself, as before the poster */
     int wake;     /* a byte here when a post is done: the loop's select wakes */
     struct rmt_poster_thread {
         void *po;
@@ -1193,9 +1195,24 @@ static void *rmt_poster_main(void *arg) {
     return NULL;
 }
 
-/* P to the poster, its threads started at the first: 0, or -1 (P freed). */
+/* The tests' seam: no poster thread starts, as when the system has none to give. */
+static int rmt_poster_refused(void) {
+#ifdef PIC_FAULTS
+    return getenv("PIC_TEST_RC_NO_POSTER") != NULL;
+#else
+    return 0;
+#endif
+}
+
+/* P to the poster, its threads started at the first: 0, or -1 (P freed; po->failed when no thread
+ * would start, said once, and the caller posts on the loop from then on). */
 static int rmt_poster_queue(rmt_poster *po, const rmt_relay *r, int wake, rmt_post *p) {
     rmt_post **at;
+    if (po->failed) {
+        free(p->body);
+        free(p);
+        return -1;
+    }
     if (!po->started) {
         pthread_attr_t a;
         if (pthread_mutex_init(&po->mu, NULL) != 0 || pthread_cond_init(&po->cv, NULL) != 0) {
@@ -1212,10 +1229,12 @@ static int rmt_poster_queue(rmt_poster *po, const rmt_relay *r, int wake, rmt_po
             po->t[i].quick = i > 0;
             po->t[i].r = *r;
             po->t[i].r.net = NULL; /* its own connection */
-            po->started += pthread_create(&th, &a, rmt_poster_main, &po->t[i]) == 0;
+            po->started += !rmt_poster_refused() && pthread_create(&th, &a, rmt_poster_main, &po->t[i]) == 0;
         }
         (void)pthread_attr_destroy(&a);
         if (!po->started) {
+            po->failed = 1;
+            rmt_log(stdout, "pic remote: no poster thread would start; posting to the relay on the loop\n");
             free(p->body);
             free(p);
             return -1;
@@ -1236,6 +1255,10 @@ static void rmt_lane_post(rmt_poster *po, rmt_relay *r, int wake, rmt_lane *l) {
     rmt_buf body = {NULL, 0, 0};
     rmt_post *p;
     char id[32];
+    if (po->failed) {
+        (void)rmt_lane_flush(r, l);
+        return;
+    }
     if (l->inflight || !l->qlen || rmt_mono_ms() < l->retry_ms) {
         return;
     }
@@ -1256,6 +1279,8 @@ static void rmt_lane_post(rmt_poster *po, rmt_relay *r, int wake, rmt_lane *l) {
     (void)snprintf(p->path, sizeof p->path, "/v1/m/%s/c/%s/down", r->mbx, id);
     if (rmt_poster_queue(po, r, wake, p) == 0) {
         l->inflight = 1;
+    } else if (po->failed) {
+        (void)rmt_lane_flush(r, l);
     }
 }
 
@@ -2010,6 +2035,10 @@ static void rmt_ack_post(rmt_state *st) {
     (void)snprintf(p->path, sizeof p->path, "/v1/m/%s/c", st->r.mbx);
     if (rmt_poster_queue(&st->post, &st->r, st->pool.wake[1], p) == 0) {
         st->post.acking = 1;
+    } else if (st->post.failed) { /* on the loop, as before the poster */
+        char path[64], err[256];
+        (void)snprintf(path, sizeof path, "/v1/m/%s/c", st->r.mbx);
+        (void)rmt_call(&st->r, "GET", path, st->r.owner, NULL, 0, NULL, NULL, err, sizeof err);
     }
 }
 
@@ -5893,12 +5922,18 @@ static void rmt_fetchjob_run(rmt_job *jb) {
         return;
     }
     if (sqlite3_prepare_v2(j->s.db,
-                           "SELECT coalesce(min(seq), ?2) - 1 FROM (SELECT e.seq FROM pic_submission u JOIN pic_entry e ON"
-                           " e.submission_id = u.id WHERE u.session_id = ?1 AND e.seq < ?2 ORDER BY e.seq DESC LIMIT ?3)",
+                           /* the newest entries before ?2 whose events come to about ?4 bytes (a person's
+                            * message goes twice, as message_start and message_end), one at least */
+                           "SELECT coalesce(min(CASE WHEN n = 1 OR total <= ?4 THEN seq END), ?2) - 1 FROM (SELECT seq,"
+                           " row_number() OVER w AS n, sum(bytes) OVER w AS total FROM (SELECT e.seq, 512 + min(length(e.body),"
+                           " 262144) * iif(e.kind = 'user', 2, 1) AS bytes FROM pic_submission u JOIN pic_entry e ON"
+                           " e.submission_id = u.id WHERE u.session_id = ?1 AND e.seq < ?2 ORDER BY e.seq DESC LIMIT ?3)"
+                           " WINDOW w AS (ORDER BY seq DESC))",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, g->conv, -1, SQLITE_STATIC);
         sqlite3_bind_int64(q, 2, g->before);
         sqlite3_bind_int(q, 3, g->limit);
+        sqlite3_bind_int64(q, 4, (sqlite3_int64)RMT_FETCH_BYTES);
         from = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int64(q, 0) : -1;
     }
     sqlite3_finalize(q);
@@ -6001,7 +6036,7 @@ static void rmt_fetch(rmt_state *st, rmt_dev *d, const rmt_env *e) {
     int jx;
     rmt_fetchjob *g;
     rmt_job *jb;
-    if (key && !rmt_key_ok(key)) {
+    if (!key || !rmt_key_ok(key)) { /* its events carry it, or they would pass for the follow's */
         rmt_error(st, d, NULL, "bad_message", "a fetch's key is 16 to 43 characters of A-Z, a-z, 0-9, _ and -");
     } else if (v && strcmp(v, "after") == 0) {
         rmt_error(st, d, key, "not_available", "fetch carries before and limit, not after and to");
