@@ -1,0 +1,37 @@
+{
+  "about": "pic's questions as they cross the relay (docs/design/remote-protocol.md, Questions), one record a line, as pic builds them. down: what a phone is sent (ask, ask_settled); up: what it sends (answer, under the key ask-ID); responses: pic's response to an answer, nulls kept; state: get_state's asks and settledAsks. Made by test/pic/remote.sh from a running pic remote.",
+  "down": [
+    {"type":"ask","session":"/Users/me/.pic/journal.db/c1a0b7e4","payload":{"id":"fxconfirmyes0000000001","kind":"confirm","title":"Delete the build folder?","createdMs":1795665600000,"expiresMs":1795669200000,"state":"open","body":"It holds 212 files from the last build."}},
+    {"type":"ask","session":"/Users/me/.pic/journal.db/c1a0b7e4","payload":{"id":"fxwakeloop000000000008","kind":"confirm","title":"Start loop L1, every 5m?","createdMs":1795665600000,"expiresMs":1795669200000,"state":"open","body":"Look again at the deploy.","wake":"L1"}},
+    {"type":"ask","session":"/Users/me/.pic/journal.db/c1a0b7e4","payload":{"id":"fxselect00000000000003","kind":"select","title":"notes.txt already exists","createdMs":1795665600000,"expiresMs":1795669200000,"state":"open","options":[{"label":"Overwrite","destructive":true},{"label":"Keep both","default":true},{"label":"Skip"}]}},
+    {"type":"ask","session":"/Users/me/.pic/journal.db/c1a0b7e4","payload":{"id":"fxinput000000000000004","kind":"input","title":"Name the branch","createdMs":1795665600000,"expiresMs":1795669200000,"state":"open","body":"Short, lower case.","placeholder":"feature/login"}},
+    {"type":"ask_settled","session":"/Users/me/.pic/journal.db/c1a0b7e4","payload":{"id":"fxconfirmyes0000000001","value":true,"by":{"kind":"phone","device":"Phone One","deviceId":"remote:AAECAwQFBgcICQoLDA0ODw"}}},
+    {"type":"ask_settled","session":"/Users/me/.pic/journal.db/c1a0b7e4","payload":{"id":"fxselect00000000000003","value":"Keep both","by":{"kind":"phone","device":"Phone One","deviceId":"remote:AAECAwQFBgcICQoLDA0ODw"}}},
+    {"type":"ask_settled","session":"/Users/me/.pic/journal.db/c1a0b7e4","payload":{"id":"fxterminal000000000009","value":"Unit","by":{"kind":"terminal","device":null,"deviceId":null}}},
+    {"type":"ask_settled","session":"/Users/me/.pic/journal.db/c1a0b7e4","payload":{"id":"fxattach00000000000010","value":"release/2.1","by":{"kind":"attach","device":null,"deviceId":null}}},
+    {"type":"ask_settled","session":"/Users/me/.pic/journal.db/c1a0b7e4","payload":{"id":"fxrpc00000000000000011","value":true,"by":{"kind":"rpc","device":null,"deviceId":null}}},
+    {"type":"ask_settled","session":"/Users/me/.pic/journal.db/c1a0b7e4","payload":{"id":"fxdismiss0000000000005","value":null,"by":{"kind":"phone","device":"Phone One","deviceId":"remote:AAECAwQFBgcICQoLDA0ODw"}}},
+    {"type":"ask_settled","session":"/Users/me/.pic/journal.db/c1a0b7e4","payload":{"id":"fxexpire00000000000006","value":null,"by":{"kind":"expired","device":null,"deviceId":null}}},
+    {"type":"ask_settled","session":"/Users/me/.pic/journal.db/c1a0b7e4","payload":{"id":"fxcancel00000000000007","value":null,"by":{"kind":"cancelled","device":null,"deviceId":null}}}
+  ],
+  "up": [
+    {"type":"answer","id":"fxconfirmyes0000000001","value":true},
+    {"type":"answer","id":"fxconfirmno00000000002","value":false},
+    {"type":"answer","id":"fxselect00000000000003","value":"Keep both"},
+    {"type":"answer","id":"fxinput000000000000004","value":"feature/login"},
+    {"type":"answer","id":"fxdismiss0000000000005","value":null},
+    {"type":"answer","id":"fxselect00000000000003","value":"Everything"},
+    {"type":"answer","id":"fxwakeloop000000000008","value":null}
+  ],
+  "responses": [
+    {"id":"fxconfirmyes0000000001","type":"response","command":"answer","success":true,"data":{"result":"answered","id":"fxconfirmyes0000000001","value":true,"by":{"kind":"phone","device":"Phone One","deviceId":"remote:AAECAwQFBgcICQoLDA0ODw"}}},
+    {"id":"fxconfirmno00000000002","type":"response","command":"answer","success":true,"data":{"result":"already_answered","id":"fxconfirmno00000000002","value":false,"by":{"kind":"phone","device":"Phone One","deviceId":"remote:AAECAwQFBgcICQoLDA0ODw"}}},
+    {"id":"fxexpire00000000000006","type":"response","command":"answer","success":true,"data":{"result":"expired","id":"fxexpire00000000000006","value":null,"by":{"kind":"expired","device":null,"deviceId":null}}},
+    {"id":"fxterminal000000000009","type":"response","command":"answer","success":true,"data":{"result":"already_answered","id":"fxterminal000000000009","value":"Unit","by":{"kind":"terminal","device":null,"deviceId":null}}},
+    {"id":"fxdismiss0000000000005","type":"response","command":"answer","success":true,"data":{"result":"answered","id":"fxdismiss0000000000005","value":null,"by":{"kind":"phone","device":"Phone One","deviceId":"remote:AAECAwQFBgcICQoLDA0ODw"}}},
+    {"id":"fxselect00000000000003","type":"response","command":"answer","success":false,"error":"a select is answered with one of its labels"},
+    {"id":"fxwakeloop000000000008","type":"response","command":"answer","success":false,"error":"a loop or goal is approved (true) or declined (false)"},
+    {"id":"fxunknown0000000000012","type":"response","command":"answer","success":false,"error":"no such question in this conversation"}
+  ],
+  "state": {"asks":[{"id":"fxinput000000000000004","kind":"input","title":"Name the branch","createdMs":1795665600000,"expiresMs":1795669200000,"state":"open","body":"Short, lower case.","placeholder":"feature/login"},{"id":"fxdismiss0000000000005","kind":"input","title":"Any notes for the release?","createdMs":1795665600000,"expiresMs":1795669200000,"state":"open"},{"id":"fxwakeloop000000000008","kind":"confirm","title":"Start loop L1, every 5m?","createdMs":1795665600000,"expiresMs":1795669200000,"state":"open","body":"Look again at the deploy.","wake":"L1"}],"settledAsks":[{"id":"fxconfirmyes0000000001","value":true,"by":{"kind":"phone","device":"Phone One","deviceId":"remote:AAECAwQFBgcICQoLDA0ODw"}},{"id":"fxconfirmno00000000002","value":false,"by":{"kind":"phone","device":"Phone One","deviceId":"remote:AAECAwQFBgcICQoLDA0ODw"}},{"id":"fxselect00000000000003","value":"Keep both","by":{"kind":"phone","device":"Phone One","deviceId":"remote:AAECAwQFBgcICQoLDA0ODw"}}]}
+}

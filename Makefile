@@ -507,8 +507,8 @@ test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-
 JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 PIC_LOGDIR := build/pic/logs
 PIC_RUN := sh test/run-logged.sh $(PIC_LOGDIR)
-PIC_DEV_ENV := ASAN_OPTIONS=detect_leaks=0 PIC_NO_AUTO_UPDATE=1 PIC="$(CURDIR)/build/pic/dev/pic" RELAY="$(CURDIR)/build/pic/fake_relay" PHONE="$(CURDIR)/build/pic/fake_phone" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" OAUTH="$(CURDIR)/build/pic/fake_oauth" MCP="$(CURDIR)/build/pic/fake_mcp"
-PIC_REL_ENV := PIC_NO_AUTO_UPDATE=1 PIC="$(CURDIR)/build/pic/release/pic" RELAY="$(CURDIR)/build/pic/fake_relay" PHONE="$(CURDIR)/build/pic/fake_phone" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" OAUTH="$(CURDIR)/build/pic/fake_oauth" MCP="$(CURDIR)/build/pic/fake_mcp"
+PIC_DEV_ENV := ASAN_OPTIONS=detect_leaks=0 SQLITE3="$(CURDIR)/build/pic/sqlite3" PIC_NO_AUTO_UPDATE=1 PIC="$(CURDIR)/build/pic/dev/pic" RELAY="$(CURDIR)/build/pic/fake_relay" PHONE="$(CURDIR)/build/pic/fake_phone" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" OAUTH="$(CURDIR)/build/pic/fake_oauth" MCP="$(CURDIR)/build/pic/fake_mcp"
+PIC_REL_ENV := SQLITE3="$(CURDIR)/build/pic/sqlite3" PIC_NO_AUTO_UPDATE=1 PIC="$(CURDIR)/build/pic/release/pic" RELAY="$(CURDIR)/build/pic/fake_relay" PHONE="$(CURDIR)/build/pic/fake_phone" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive" OAUTH="$(CURDIR)/build/pic/fake_oauth" MCP="$(CURDIR)/build/pic/fake_mcp"
 
 # name:script, with a "!" suffix on the name when the release run takes --no-faults.
 PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pic/migrate.sh holders!:test/pic/holders.sh folder!:test/pic/folder.sh \

@@ -59,6 +59,7 @@
 #define RMT_QUIET_MS 120000LL     /* no record this long while a phone is on screen (it pings each minute): reconnect */
 #define RMT_OPEN_FAILS 3          /* records in a row that do not open end a session */
 #define RMT_TALLY_MS 10000LL      /* a kind of drop or reset is logged at most this often */
+#define RMT_LOCK_WAIT_MS 5000     /* how long a starting pic remote waits for its lock to come free */
 #define RMT_BUSY_MS 250           /* the longest the loop waits for a journal another pic is writing */
 #define RMT_STALL_MS 10000LL      /* a loop tick this long is a stall: logged, and status says so */
 #define RMT_PAGE 200              /* the most journal entries one follow pass sends; the rest next tick */
@@ -1694,14 +1695,18 @@ static char *rmt_device_names(rmt_state *st) {
     return out;
 }
 
-/* SQL: ask_settled's payload for V, an ask as pic_ask_list gives it, with MAP the device names:
- * {id, value, by: {kind: terminal|phone|attach|rpc|expired|cancelled, device: a name or null}}. */
-#define RMT_SETTLED_SQL(V, MAP)                                                                                        \
-    "json_object('id', json_extract(" V ", '$.id'), 'value', json_extract(" V ", '$.value'), 'by', json_object('kind',"   \
+/* SQL: the members of ask_settled's payload for V, an ask as pic_ask_list gives it, with MAP the
+ * device names: id, value, by: {kind: terminal|phone|attach|rpc|expired|cancelled, device: a name or
+ * null, deviceId: the pairing's remote:IDB or null}. Two phones can share a name, never an id. The
+ * value goes in as JSON (->), not json_extract's SQL value, so true is true and not 1. */
+#define RMT_SETTLED_MEMBERS(V, MAP)                                                                                    \
+    "'id', json_extract(" V ", '$.id'), 'value', json(" V " -> '$.value'), 'by', json_object('kind',"                     \
     " CASE json_extract(" V ", '$.state') WHEN 'withdrawn' THEN 'cancelled' WHEN 'expired' THEN 'expired' ELSE"          \
     " CASE WHEN json_extract(" V ", '$.answeredBy') LIKE 'remote:%' THEN 'phone' ELSE json_extract(" V ", '$.answeredBy')"\
     " END END, 'device', CASE WHEN json_extract(" V ", '$.answeredBy') LIKE 'remote:%' THEN json_extract(" MAP ", '$.\"' ||" \
-    " substr(json_extract(" V ", '$.answeredBy'), 8) || '\"') END))"
+    " substr(json_extract(" V ", '$.answeredBy'), 8) || '\"') END, 'deviceId', CASE WHEN json_extract(" V ", '$.answeredBy')" \
+    " LIKE 'remote:%' THEN json_extract(" V ", '$.answeredBy') END)"
+#define RMT_SETTLED_SQL(V, MAP) "json_object(" RMT_SETTLED_MEMBERS(V, MAP) ")"
 
 /* ---- journals and the conversation list --------------------------------------------------- */
 
@@ -2741,6 +2746,13 @@ static char *rmt_pi_response(const char *payload, const char *command, int succe
     return rmt_q("SELECT json_patch('{}', json_object('id', json_extract(?1, '$.id'), 'type', 'response', 'command', ?2,"
                  " 'success', json(?3), 'data', json(?4), 'error', ?5))",
                  5, payload, command, success ? "true" : "false", data, error);
+}
+
+/* A successful response whose DATA keeps its null members (json_patch, above, drops them): the answer's. */
+static char *rmt_pi_response_keep(const char *payload, const char *command, const char *data) {
+    return rmt_q("SELECT json_object('id', json_extract(?1, '$.id'), 'type', 'response', 'command', ?2, 'success', json('true'),"
+                 " 'data', json(?3))",
+                 3, payload, command, data);
 }
 
 static rmt_choice *rmt_choice_find(rmt_state *st, int jx, const char *conv) {
@@ -5562,10 +5574,10 @@ static void rmt_answer(rmt_state *st, rmt_dev *d, rmt_env *e, int jx, const char
     if (rc == PIC_ASK_ANSWERED) {
         standing = rmt_q("SELECT json_object('state', 'answered', 'value', json(?1), 'answeredBy', ?2)", 2, value, by);
     }
-    data = rmt_q("SELECT json_patch(json_object('result', ?1), " RMT_SETTLED_SQL("json_set(?2, '$.id', ?4)", "?3") ")", 4,
+    data = rmt_q("SELECT json_object('result', ?1, " RMT_SETTLED_MEMBERS("json_set(?2, '$.id', ?4)", "?3") ")", 4,
                  rc == PIC_ASK_ANSWERED ? "answered" : rc == PIC_ASK_EXPIRED ? "expired" : "already_answered", standing ? standing : "{}",
                  names, id);
-    line = rmt_pi_response(e->payload, "answer", data != NULL, data, data ? NULL : "out of memory");
+    line = data ? rmt_pi_response_keep(e->payload, "answer", data) : rmt_pi_response(e->payload, "answer", 0, NULL, "out of memory");
     rmt_response(st, d, e->key, line);
     free(line);
 done:
@@ -5804,7 +5816,18 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
         (void)alarm((unsigned)atoi(getenv("PIC_TEST_RC_DEADLINE_S"))); /* kept across a restart's exec */
     }
 #endif
-    if ((lock = rmt_lock()) < 0) {
+    /* Held by someone for a moment is not held by a second pic remote: every pic remote status,
+     * /rc and terminal footer tries this lock for an instant to see whether one runs, and a
+     * restart's exec leaves it free while the new image starts. Waited for up to RMT_LOCK_WAIT_MS. */
+    {
+        long long until = rmt_mono_ms() + RMT_LOCK_WAIT_MS; /* polled every 1 ms: a holder that lets go for a few ms
+                                                              between turns (a stream of status probes) is not missed */
+        while ((lock = rmt_lock()) == -2 && rmt_mono_ms() < until) {
+            struct timespec ts = {0, 1000000L};
+            (void)nanosleep(&ts, NULL);
+        }
+    }
+    if (lock < 0) {
         rmt_log(stderr, "%s",
                 lock == -2 ? "pic remote: one is already running for this user\n" : "pic remote: cannot take ~/.pic/remote.lock\n");
         return lock == -2 && mode == RMT_LOGIN ? 0 : 1;
