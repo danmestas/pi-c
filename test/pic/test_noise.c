@@ -146,8 +146,7 @@ static void handshake(const char *pfx, int psk_mode, pic_noise_transport *up_t, 
     assert(n == strlen(p2) && memcmp(pl, p2, n) == 0);
     same_hex("handshake hash", I.h, 32, P("handshake_hash"));
     assert(memcmp(I.h, R.h, 32) == 0);
-    pic_noise_split(&I, up, down);
-    pic_noise_split(&R, up2, down2);
+    assert(pic_noise_split(&I, up, down) == 0 && pic_noise_split(&R, up2, down2) == 0);
     assert(memcmp(up, up2, 32) == 0 && memcmp(down, down2, 32) == 0);
     same_hex("key up", up, 32, P("key_up"));
     same_hex("key down", down, 32, P("key_down"));
@@ -633,6 +632,61 @@ static void test_prekey(void) {
     pk_exact_capacity();
 }
 
+/* The writers' buffers sized exactly, on the heap, and one byte short; a payload length that would
+ * wrap the size check; and Split, which refuses until message 2 has passed and zeroes its keys. */
+static void test_write_capacity(void) {
+    pic_noise_keypair pic, phone;
+    pic_noise_hs I, R;
+    unsigned char picp[32], php[32], ie[32], re[32], pl[64], up[32], down[32], small[256];
+    char p1[300], p2[200];
+    size_t mn = 0, n, w1 = 2 * PIC_NOISE_PUB + 16 + sizeof p1 + 16, w2 = PIC_NOISE_PUB + sizeof p2 + 16;
+    unsigned char *m1 = malloc(w1), *m2 = malloc(w2), *out = malloc(sizeof p1);
+    assert(m1 && m2 && out);
+    seqkey(picp, 0x41);
+    seqkey(php, 0x61);
+    seqkey(ie, 0x11);
+    seqkey(re, 0x31);
+    memset(p1, 'a', sizeof p1);
+    memset(p2, 'b', sizeof p2);
+    assert(pic_noise_keypair_make(&pic, picp) == 0 && pic_noise_keypair_make(&phone, php) == 0);
+#define FRESH()                                                                                            \
+    (pic_noise_hs_init(&I, 1, &phone, pic.pub, NULL, (const unsigned char *)"w", 1),                       \
+     pic_noise_hs_init(&R, 0, &pic, NULL, NULL, (const unsigned char *)"w", 1),                            \
+     assert(pic_noise_hs_ephemeral(&I, ie) == 0 && pic_noise_hs_ephemeral(&R, re) == 0))
+    FRESH();
+    assert(pic_noise_write1(&I, p1, (size_t)-8, small, sizeof small, &mn) == -1);
+    assert(pic_noise_write1(&I, p1, sizeof p1, m1, w1 - 1, &mn) == -1);
+    memset(up, 0xaa, sizeof up);
+    memset(down, 0xaa, sizeof down);
+    assert(pic_noise_split(&I, up, down) == -1 && all_zero(up, 32) && all_zero(down, 32));
+    assert(pic_noise_write1(&I, p1, sizeof p1, m1, w1, &mn) == 0 && mn == w1);
+    assert(pic_noise_read1(&R, m1, mn, out, sizeof p1, &n) == 0 && n == sizeof p1);
+    memset(up, 0xaa, sizeof up);
+    assert(pic_noise_split(&R, up, down) == -1 && all_zero(up, 32)); /* after message 1 only */
+    assert(pic_noise_write2(&R, p2, (size_t)-8, small, sizeof small, &mn) == -1);
+    assert(pic_noise_write2(&R, p2, sizeof p2, m2, w2 - 1, &mn) == -1);
+    assert(pic_noise_write2(&R, p2, sizeof p2, m2, w2, &mn) == 0 && mn == w2);
+    assert(pic_noise_read2(&I, m2, mn, pl, sizeof pl, &n) == -1); /* a reader's OUT too small */
+    FRESH();
+    assert(pic_noise_write1(&I, p1, sizeof p1, m1, w1, &mn) == 0 && pic_noise_read1(&R, m1, mn, out, sizeof p1, &n) == 0);
+    assert(pic_noise_write2(&R, p2, sizeof p2, m2, w2, &mn) == 0 && pic_noise_read2(&I, m2, mn, out, sizeof p2, &n) == 0);
+    {
+        unsigned char up2[32], down2[32];
+        assert(pic_noise_split(&I, up, down) == 0 && pic_noise_split(&R, up2, down2) == 0);
+        assert(memcmp(up, up2, 32) == 0 && memcmp(down, down2, 32) == 0 && !all_zero(up, 32));
+    }
+    /* a state a refused prekey call wiped cannot be split */
+    pic_noise_hs_init(&R, 0, &pic, NULL, NULL, (const unsigned char *)"w", 1);
+    assert(pic_noise_read1_begin(&R, small, 1, &n) == -1 && pic_noise_split(&R, up, down) == -1);
+#undef FRESH
+    pic_noise_hs_wipe(&I);
+    pic_noise_hs_wipe(&R);
+    free(m1);
+    free(m2);
+    free(out);
+    puts("ok writers' exact capacity, wrapping lengths, Split only after message 2");
+}
+
 static void test_pairing(void) {
     pic_noise_transport phone, pic;
     handshake("$.pairing", 1, &phone, &pic);
@@ -854,6 +908,7 @@ int main(int argc, char **argv) {
     test_session();
     test_refusals();
     test_prekey();
+    test_write_capacity();
     test_vapid();
     test_push();
     sqlite3_close(mem);

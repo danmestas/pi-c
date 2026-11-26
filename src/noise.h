@@ -64,14 +64,18 @@ int pic_noise_read2(pic_noise_hs *hs, const unsigned char *msg, size_t len, unsi
  * prekey the same way (DH(P, re), DH(P, rs)) and decrypts the payload into OUT (CAP bytes). Between
  * the halves only finish or pic_noise_hs_wipe may follow. Each returns 0, or -1 (an IKpsk1 state,
  * the wrong role or order, an invalid point or an all-zero DH output, too small a buffer, a tag that
- * does not verify); after -1 the state is wiped and refuses every call. Message 2 is unchanged. */
+ * does not verify); after -1 the state is wiped and refuses every call. Message 2 is unchanged.
+ * Finish runs once and consumes the state, success or not: a responder holding more than one
+ * prekey (during rotation) must pick the one the message names, such as by an id in the
+ * cleartext header and in BIND, or copy hs before finish to try another. */
 int pic_noise_write1_prekey(pic_noise_hs *hs, const unsigned char prekey[PIC_NOISE_PUB], const unsigned char *bind,
                             size_t bind_len, const void *payload, size_t len, unsigned char *out, size_t cap, size_t *n);
 int pic_noise_read1_begin(pic_noise_hs *hs, const unsigned char *msg, size_t len, size_t *used);
 int pic_noise_read1_finish(pic_noise_hs *hs, const unsigned char *payload, size_t len, const pic_noise_keypair *prekey,
                            const unsigned char *bind, size_t bind_len, unsigned char *out, size_t cap, size_t *n);
-/* After message 2: the up (initiator to responder) and down keys, Split(). */
-void pic_noise_split(const pic_noise_hs *hs, unsigned char up[32], unsigned char down[32]);
+/* After message 2: the up (initiator to responder) and down keys, Split(). 0, or -1 with UP and
+ * DOWN zeroed when the handshake has not completed. */
+int pic_noise_split(const pic_noise_hs *hs, unsigned char up[32], unsigned char down[32]);
 /* The six digits both screens show, from the handshake hash: "333054". */
 void pic_noise_sas(const unsigned char h[32], char out[7]);
 /* Wipes the handshake's secrets. */

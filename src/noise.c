@@ -351,7 +351,7 @@ static int nz_read1_head(pic_noise_hs *hs, const unsigned char *msg) {
 
 int pic_noise_write1(pic_noise_hs *hs, const void *payload, size_t len, unsigned char *out, size_t cap, size_t *n) {
     size_t o = NZ_M1_HEAD;
-    if (!hs->initiator || hs->step != 0 || cap < PIC_NOISE_PUB + PIC_NOISE_PUB + 16 + len + 16) {
+    if (!hs->initiator || hs->step != 0 || len > cap || cap - len < NZ_M1_HEAD + 16) {
         return -1;
     }
     if (nz_write1_head(hs, out) != 0) {
@@ -475,7 +475,7 @@ int pic_noise_read1_finish(pic_noise_hs *hs, const unsigned char *payload, size_
 
 int pic_noise_write2(pic_noise_hs *hs, const void *payload, size_t len, unsigned char *out, size_t cap, size_t *n) {
     size_t o = PIC_NOISE_PUB;
-    if (hs->initiator || hs->step != 1 || cap < PIC_NOISE_PUB + len + 16) {
+    if (hs->initiator || hs->step != 1 || len > cap || cap - len < PIC_NOISE_PUB + 16) {
         return -1;
     }
     if (nz_write_e(hs, out) != 0 || nz_mix_dh(hs, hs->e.priv, hs->re) != 0 || /* e, ee */
@@ -506,8 +506,14 @@ int pic_noise_read2(pic_noise_hs *hs, const unsigned char *msg, size_t len, unsi
     return 0;
 }
 
-void pic_noise_split(const pic_noise_hs *hs, unsigned char up[32], unsigned char down[32]) {
+int pic_noise_split(const pic_noise_hs *hs, unsigned char up[32], unsigned char down[32]) {
+    if (hs->step != 2) {
+        nz_wipe(up, 32);
+        nz_wipe(down, 32);
+        return -1;
+    }
     nz_hkdf(hs->ck, NULL, 0, up, down, NULL);
+    return 0;
 }
 
 void pic_noise_sas(const unsigned char h[32], char out[7]) {
