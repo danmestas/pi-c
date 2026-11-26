@@ -367,7 +367,7 @@ if [ "$FAULTS" = 1 ]; then
     nr=$((nr + 1))
     RO="$T/remote$nr.out"
     PIC_TEST_RC_QUIET_MS=1500 PIC_TEST_RC_STALL_MS=1500 PIC_TEST_RC_STALL_FILE="$T/stall" PIC_TEST_RC_PAGE=2 \
-        PIC_TEST_RC_SLOW_PHASE="Phone One's command get_wakes:4000" \
+        PIC_TEST_RC_SLOW_PHASE="answering Phone One's command get_wakes:2500" \
         "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
     RP=$!
     bg $RP
@@ -480,16 +480,74 @@ EOS
     done
     printf 'PASS: a stuck loop is logged with what it was doing, and status says stalled until it moves\n'
 
-    # A stall inside a named phase (PIC_TEST_RC_SLOW_PHASE sleeps in it) is logged with that phase,
-    # the phone and the command, and how long ago the phase began.
+    # A command that reads the journal is a job on a worker: one held 2.5 s inside it
+    # (PIC_TEST_RC_SLOW_PHASE sleeps there) is logged as slow with the phone and the command, while
+    # the loop answers a ping at once and does not stall; the command's answer comes after.
+    before=$(wc -l < "$RO")
     script "$T/ph1" <<EOS
 cmd k-wakes-000000001 {"type":"command","session":"$SESS","key":"k-wakes-000000001","payload":{"type":"get_wakes"}}
+ping 2000
 expect "command":"get_wakes"
 EOS
-    done_ok $PR "slow phase"
-    grep -q "stalled: the loop has been stuck for [0-9]* s; its last phase, named [0-9]* s ago: answering Phone One's command get_wakes" "$RO" ||
-        fail "slow phase: $(grep stalled "$RO")"
-    printf 'PASS: a stall is logged with the phase it is in, the phone and the command, and since when\n'
+    done_ok $PR "slow job"
+    grep -q '^pong [0-9]* ms$' "$T/ph1.run" || fail "slow job: no pong while the job ran: $(cat "$T/ph1.run")"
+    [ "$(grep -n 'pong\|"command":"get_wakes"' "$T/ph1.run" | head -1 | grep -c pong)" = 1 ] || fail "slow job: the answer came before the pong: $(cat "$T/ph1.run")"
+    await "$RO" "slow: answering Phone One's command get_wakes has run"
+    if tail -n +$((before + 1)) "$RO" | grep -q 'stalled: the loop has been stuck'; then fail "slow job: the loop stalled: $(tail -n +$((before + 1)) "$RO" | grep stalled)"; fi
+    printf 'PASS: a slow command is logged as a slow job with the phone and the command, and the loop goes on\n'
+    kill "$RP"
+    gone "$RP"
+
+    # Every job slow (a slow disk: PIC_TEST_RC_JOB_MS sleeps in each get_state, and in each tick of
+    # the journal) and 200 phone messages queued at once: the loop answers pings within a second
+    # throughout (a late one or two allowed on a loaded machine), every command gets one answer,
+    # and the answers of one journal come in the order sent. A command whose job runs far past its
+    # budget is answered busy by the loop while it runs.
+    nr=$((nr + 1))
+    RO="$T/remote$nr.out"
+    PIC_TEST_RC_JOB_MS="command get_state:20" PIC_TEST_RC_STALL_MS=1500 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+    RP=$!
+    bg $RP
+    await "$RO" 'pic remote: connected'
+    {
+        i=1
+        while [ $i -le 200 ]; do
+            printf 'send {"type":"command","session":"%s","key":"k-many-%010d","payload":{"type":"get_state"}}\n' "$SESS" $i
+            i=$((i + 1))
+        done
+        i=0
+        while [ $i -lt 10 ]; do printf 'ping 1000\nsleep 300\n'; i=$((i + 1)); done
+        printf 'waitcount "key":"k-many- 200\n'
+    } > "$T/many.script"
+    script "$T/ph1" < "$T/many.script"
+    done_ok $PR "many"
+    late=$(grep -c '^late pong$' "$T/ph1.run" || :)
+    [ "$late" -le 2 ] || fail "many: $late of 10 pings went unanswered for a second: $(grep pong "$T/ph1.run")"
+    for k in $(grep -o '"key":"k-many-[0-9]*"' "$T/ph1.run" | sort | uniq -d); do fail "many: two answers for $k"; done
+    got=$(grep '"type":"response"' "$T/ph1.run" | grep -o 'k-many-[0-9]*' | sed 's/k-many-0*//')
+    [ "$(printf '%s\n' "$got" | sort -n)" = "$got" ] || fail "many: answers out of order: $(printf '%s ' $got)"
+    [ "$(printf '%s\n' "$got" | wc -l | tr -d ' ')" -ge 100 ] || fail "many: only $(printf '%s\n' "$got" | wc -l) answered, the rest busy"
+    if grep -q 'stalled: the loop has been stuck' "$RO"; then fail "many: the loop stalled: $(grep stalled "$RO")"; fi
+    printf 'PASS: 200 messages queued behind slow jobs: pings answered within a second, every command once, in order\n'
+    kill "$RP"
+    gone "$RP"
+
+    nr=$((nr + 1))
+    RO="$T/remote$nr.out"
+    PIC_TEST_RC_JOB_MS="command get_session_stats:6000" PIC_TEST_RC_STALL_MS=1500 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+    RP=$!
+    bg $RP
+    await "$RO" 'pic remote: connected'
+    script "$T/ph1" <<EOS
+send {"type":"command","session":"$SESS","key":"k-overrun-00000001","payload":{"type":"get_session_stats"}}
+expect "code":"busy"
+ping 1000
+sleep 4000
+EOS
+    done_ok $PR "overrun"
+    grep -q '^pong [0-9]* ms$' "$T/ph1.run" || fail "overrun: no pong: $(cat "$T/ph1.run")"
+    [ "$(grep -c 'k-overrun-00000001' "$T/ph1.run")" = 1 ] || fail "overrun: answered twice: $(grep k-overrun "$T/ph1.run")"
+    printf 'PASS: a command whose job runs past its budget is answered busy by the loop, once\n'
     kill "$RP"
     gone "$RP"
     remote
@@ -1047,6 +1105,45 @@ done
 [ "$(grep -c "listed $BIG in " "$RO")" -ge 2 ] || fail "big: built once only, though the journal changed: $(grep -F listed "$RO")"
 printf 'PASS: a large journal written all along: each list part a bounded amount of work, built again only on a change; the loop keeps answering (%s parts, at most %s steps)\n' \
     "$(grep -c "listed $BIG in " "$RO")" "$(sed -n "s|^pic remote: listed $BIG in [0-9]* ms, \([0-9]*\) steps\$|\1|p" "$RO" | sort -n | tail -1)"
+# A phone asking get_state of 20 conversations at once (each asked twice, each 150 ms slow): the
+# second asking of a question still queued is answered with the first, and a second phone's ping
+# and get_state on the same journal are each answered within a second, its turn coming between
+# the first phone's.
+kill "$RP"
+gone "$RP"
+nr=$((nr + 1))
+RO="$T/remote$nr.out"
+PIC_TEST_RC_JOB_MS="command get_state:150" PIC_TEST_RC_MESSAGE_STEPS=1 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+RP=$!
+bg $RP
+await "$RO" 'pic remote: connected'
+{
+    printf 'send {"type":"ping"}\nexpect {"type":"pong"}\n'
+    for n in 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21; do
+        printf 'send {"type":"command","session":"%s/b00%s","key":"k-burst-a-000000%s","payload":{"type":"get_state"}}\n' "$BIG" $n $n
+        printf 'send {"type":"command","session":"%s/b00%s","key":"k-burst-b-000000%s","payload":{"type":"get_state"}}\n' "$BIG" $n $n
+    done
+    printf 'mark burst-sent\nwaitcount "key":"k-burst- 40\n'
+} > "$T/burst.script"
+script "$T/ph1" < "$T/burst.script"
+P1=$PR
+script "$T/ph4" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+waitfor $T/ph1/burst-sent
+ping 1000
+timed 1000 k-burst-other-0001 {"type":"command","session":"$BIG/b0060","key":"k-burst-other-0001","payload":{"type":"get_state"}}
+expect "key":"k-burst-other-0001"
+EOS
+P4=$PR
+done_ok $P4 "burst: the other phone"
+done_ok $P1 "burst"
+grep -q '^pong [0-9]* ms$' "$T/ph4.run" || fail "burst: the other phone's ping waited: $(grep -i pong "$T/ph4.run")"
+grep -q '^answered k-burst-other-0001 in [0-9]* ms$' "$T/ph4.run" || fail "burst: the other phone's get_state waited: $(grep -F k-burst-other "$T/ph4.run")"
+for k in $(grep -o '"key":"k-burst-[ab]-[0-9]*"' "$T/ph1.run" | sort | uniq -d); do fail "burst: two answers for $k"; done
+ran=$(grep -c '^pic remote: answered command get_state in' "$RO")
+[ "$ran" -lt 40 ] || fail "burst: every repeat ran its own job ($ran)"
+printf 'PASS: a burst of questions about 20 conversations: repeats answered together (%s jobs for 40 questions), another phone answered within a second\n' "$ran"
 # Out of time (a budget of 0 ms, a dev build's seam): the part is given up, said once, and the
 # phone is still answered at once.
 kill "$RP"

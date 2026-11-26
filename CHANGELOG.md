@@ -3,10 +3,11 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
-- For programs that vendor pic's `noise.c`, such as flak: a Noise handshake of its own, `Noise_IKprekey_P256_AESGCM_SHA256` (started with `pic_noise_hs_init_prekey`), whose first message has an early tag and an optional rotating prekey, written with `pic_noise_write1_prekey` and read in two halves with `pic_noise_read1_begin` and `pic_noise_read1_finish`, so a server can check who is calling before it unseals the prekey. The existing handshake calls are unchanged.
 ## 2026-11-26
 
+- A slow or busy workspace no longer holds up every phone: `pic remote` reads and writes the journals and its own database on worker threads, so it keeps answering pings and other conversations, and a command that cannot finish in a few seconds is answered "busy" instead of waiting.
 - `pic remote restart`, and the restart after you install a newer pic, no longer sometimes leave `pic remote` stopped with "one is already running for this user".
+- For programs that vendor pic's `noise.c`, such as flak: a Noise handshake of its own, `Noise_IKprekey_P256_AESGCM_SHA256` (started with `pic_noise_hs_init_prekey`), whose first message has an early tag and an optional rotating prekey, written with `pic_noise_write1_prekey` and read in two halves with `pic_noise_read1_begin` and `pic_noise_read1_finish`, so a server can check who is calling before it unseals the prekey. The existing handshake calls are unchanged.
 
 ## 2026-11-25
 

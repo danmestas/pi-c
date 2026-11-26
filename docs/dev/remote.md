@@ -30,10 +30,59 @@ exits. When the store has no key yet it refuses and tells the user to pair first
 
 ## Process model
 
-One loop and one stream thread. The thread reads the relay's up stream and writes whole records to
-a pipe; it never touches SQLite. The loop owns the database, the sessions and the lane posts.
-A session is confirmed by the first message that verifies. Nothing is persisted but rows: no
-cursor, no session. A restart reconnects and each phone resyncs from its own cursor.
+One loop, one stream thread and `RMT_WORKERS` (4) workers. The stream thread reads the relay's up
+stream and writes whole records to a pipe; it never touches SQLite. The loop owns the sessions,
+the devices, the lanes and the posts, and it never calls SQLite on a journal, nor on the user
+database but for one setting a phone's pairing offer reads (`remote.phonePairing`; a read WAL does
+not block): it does the stream pipe, Noise, posting, timers, presence, pings, pairing, the live file, the status
+file, forking a prompt's or a compaction's child, and the watchdog. A session is confirmed by the
+first message that verifies. Nothing is persisted but rows: no cursor, no session. A restart
+reconnects and each phone resyncs from its own cursor.
+
+## Jobs
+
+Every read or write of a journal or the user database is a job (`rmt_job`): its `run` on a
+worker, then its `done` back on the loop, which applies what it found and posts its lines. Jobs
+get copies of what they read from the loop (the conversation's model choice, the devices' names,
+the follow's key) and never touch the loop's state; results come back on a finished list and a
+byte on a pipe in the loop's `select`.
+
+- **Lanes.** A journal is a lane: one job of it at a time, in the order queued. Its connection
+  (and every follow open on it) belongs to the lane, used by whichever worker holds it. The user
+  database is one more lane; each thread has its own connection to it (`pic_userdb`). A lane is
+  let go only once the loop has applied its job, so one journal's answers go out in the order the
+  phone sent them. Jobs that call into pic's own state (models, keys, settings) also hold
+  `rmt_user_mu`, as one thread always did.
+- **Deadlines.** A command's statements stop after `RMT_MESSAGE_MS` (2 s) or 50 million steps
+  (a progress handler); the phone is told `busy` and nothing the job found is applied. The loop
+  answers `busy` itself for a command that runs `RMT_JOB_GRACE_MS` (1 s) past that (stuck outside
+  SQLite, say on a slow disk) or waits `RMT_JOB_WAIT_MS` (10 s) in its lane's queue (then it never
+  runs). A repeat of a key whose job is in hand joins it.
+- **Order of work.** Of the jobs whose lane is free, a phone's command goes first, from the device
+  after the one served last, each device's in the order it sent them: one phone's burst waits its
+  turn behind every other phone's commands. Background jobs (ticks, keeping, looks, last-seen
+  writes) go after the commands, or first once one has waited `RMT_BACKGROUND_MS` (500 ms), so
+  neither starves the other.
+- **Bursts.** A `get_state`, `get_messages` or `get_session_stats` for a conversation that the same
+  device asks again while the first is still queued is dropped, and its key gets the newer job's
+  answer. A `sync` replaces a queued `sync` of the same device unread. A device follows one
+  conversation at a time: a new `sync` closes the follow before it.
+- **Children.** A child forked while workers run may find the allocator's or SQLite's locks held,
+  so it calls only async-signal-safe functions before `exec` (`sigaction`, `setsid`, `dup2`,
+  `close`, `fork`, `waitpid`, `execve`); everything it needs is made before the fork. SQLite is
+  built `SQLITE_THREADSAFE=1`, and no connection is used by two threads at once.
+- **Ticks.** Each open journal gets a tick job at most every `RMT_TICK_JOB_MS` (100 ms): the
+  follow passes of the phones following it, its part of the list while a phone wants the list, the
+  inbox rows and admissions its commands wait on, ended requests, loops and questions to notify.
+  Each second a keeping job lets a journal go for a newer pic, opens it again or updates an older
+  pic's, and a user job reads the devices, the workspace registry and `remote.notify` when the
+  database changed. A record on a channel no device has is kept until that read (a phone paired a
+  moment ago).
+- **Follows.** The loop holds a device's follow only as a handle; it gives one it lets go of back
+  to its lane (`dead`), freed by the lane's next job, and raises the device's `fgen` so a job's
+  result for an older follow is dropped.
+- **Restart.** A newer pic waits for no job in hand, and no new tick, keeping or user job starts
+  meanwhile.
 
 `pic remote` takes no lease and writes no journal rows except inbox rows, keyed admissions and a
 conversation's name (`set_session_name`). One per user: `~/.pic/remote.lock`. It writes
@@ -94,13 +143,16 @@ one whose counter was used already (a replay or a duplicate) says nothing agains
 `RMT_OPEN_FAILS` others in a row on a confirmed session drop the session and answer a reset, as for
 a session pic does not have, so the phone makes a new one.
 
-The loop must never wait long: each journal it opens gets a busy wait of `RMT_BUSY_MS` (250 ms)
-instead of the store's 30 s, so a write another pic holds (a loop round, a running request) fails
-fast; a command that needed it is answered `busy` and a follow pass is tried again next tick. A
-follow pass reads at most `RMT_PAGE` (200) entries (`pic_follow_pass`'s `max`) and sends a mark
-after each page, the rest on the following ticks. A watchdog thread logs a tick that has not ended
-after `RMT_STALL_MS` (10 s) with the loop's last phase and how long ago it began (`rmt_doing` names each call that may block, with the journal or phone it is for: status file, stream pipe, user database, each journal's follow, list, live text, commands, notifications and loops, posts and acknowledgements to the relay, pairing, the newer-pic check); `pic remote status` says
-stalled when the status file, written at least every 5 s while connected, is 5 s older than that.
+A job never waits long: each journal it opens gets a busy wait of `RMT_BUSY_MS` (250 ms) instead
+of the store's 30 s, so a write another pic holds (a loop round, a running request) fails fast; a
+command that needed it is answered `busy` and a follow pass is tried again next tick. A follow pass
+reads at most `RMT_PAGE` (200) entries (`pic_follow_pass`'s `max`) and sends a mark after each
+page, the rest on the following ticks. A watchdog thread logs a tick that has not ended after
+`RMT_STALL_MS` (10 s) with the loop's last phase and how long ago it began (`rmt_doing` names each
+step of the loop); the loop logs a job that has run that long as `slow:` with what it is (`answering
+NAME's command TYPE`, `following and watching JOURNAL`), and once more when it ends. `pic remote
+status` says stalled when the status file, written at least every 5 s while connected, is 5 s
+older than that.
 
 Every line `pic remote` writes starts with the UTC time (`rmt_log`). The stream thread logs each
 reconnect with its reason (`why`); drops and resets are logged with a count, a kind at most once
@@ -232,3 +284,9 @@ by `pic remote` itself does not change its own `data_version`, so it reads the t
   service on loopback (`test/pic/fake_server.c`), and `PIC_TEST_RC_PUSH_GAP_MS` shortens the 30 s
   between notifications; `fake_phone pushkeys` subscribes and `fake_phone pushread` decrypts a push
   as the browser would.
+- `PIC_TEST_RC_JOB_MS="TEXT:MS"` sleeps MS in every job whose name has TEXT (a slow disk), and
+  `PIC_TEST_RC_SLOW_PHASE` sleeps once in a job as in a loop phase. `remote.sh` queues 200
+  commands behind slow jobs and checks that pings are answered within a second, each command once
+  and in order, and that a command whose job overruns is answered busy; and has one phone ask
+  `get_state` of 20 conversations at once while a second phone's ping and `get_state` are each answered within a
+  second (`fake_phone`'s `timed`).

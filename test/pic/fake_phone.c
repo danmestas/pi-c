@@ -39,6 +39,10 @@
  *         skip               leaves a counter unused (a gap)
  *         newsession         starts a new handshake, then sync from the cursor and the commands
  *         sleep MS
+ *         ping MS            sends a ping and waits up to MS for a pong that came after it: prints
+ *                            "pong N ms", or "late pong" (not a failure: the test counts them)
+ *         timed MS KEY JSON  sends JSON and waits up to MS for a message with "key":"KEY": prints
+ *                            "answered KEY in N ms", or "late KEY" (not a failure)
  *         keyed              fails if an event or mark came without its sync's key (each sync
  *                            carries a new one; one for an earlier sync is dropped, "stale")
  *         replica FILE       writes what it holds of the followed conversation, as the page would
@@ -720,6 +724,12 @@ static void pump(int ms) {
             size_t dn;
             int flag, gap;
             if (pic_noise_open_record(&T, rec, len, &flag, out, &dn, &gap) != 0) {
+                unsigned long long c = 0;
+                for (size_t k = 9; k < 17 && k < len; k++) {
+                    c = (c << 8) | rec[k];
+                }
+                printf("unopened record, counter %llu after %lld, %zu bytes\n", c, (long long)T.last, len);
+                (void)fflush(stdout);
                 continue;
             }
             if (gap) {
@@ -996,6 +1006,53 @@ static int run(const char *dir) {
             pump(10);
         } else if (strcmp(l, "sleep") == 0 && arg) {
             pump(atoi(arg));
+        } else if (strcmp(l, "timed") == 0 && arg && strchr(arg, ' ') && strchr(strchr(arg, ' ') + 1, ' ')) {
+            char *key = strchr(arg, ' ') + 1, *json = strchr(key, ' '), want[100];
+            long long t0, until;
+            int from, found = 0;
+            *json++ = '\0';
+            (void)snprintf(want, sizeof want, "\"key\":\"%s\"", key);
+            while (!have_session) {
+                pump(100);
+            }
+            from = ninbox;
+            t0 = mono_ms();
+            until = t0 + atoll(arg);
+            send_raw(subst(json));
+            while (!found && mono_ms() < until) {
+                pump(20);
+                for (int i = from; i < ninbox && !found; i++) {
+                    found = strstr(inbox[i], want) != NULL;
+                }
+            }
+            if (found) {
+                printf("answered %s in %lld ms\n", key, mono_ms() - t0);
+            } else {
+                printf("late %s\n", key);
+            }
+            (void)fflush(stdout);
+        } else if (strcmp(l, "ping") == 0 && arg) {
+            long long t0, until;
+            int from, found = 0;
+            while (!have_session) {
+                pump(100);
+            }
+            from = ninbox;
+            t0 = mono_ms();
+            until = t0 + atoll(arg);
+            send_raw("{\"type\":\"ping\"}");
+            while (!found && mono_ms() < until) {
+                pump(20);
+                for (int i = from; i < ninbox && !found; i++) {
+                    found = strcmp(inbox[i], "{\"type\":\"pong\"}") == 0;
+                }
+            }
+            if (found) {
+                printf("pong %lld ms\n", mono_ms() - t0);
+            } else {
+                puts("late pong");
+            }
+            (void)fflush(stdout);
         } else if (strcmp(l, "replica") == 0 && arg) {
             FILE *f = fopen(arg, "w");
             if (!f) {

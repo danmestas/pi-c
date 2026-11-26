@@ -9,7 +9,7 @@
 
 #include "sqlite3.h"
 
-/* The process's connection (opened on first use, schema and migration
+/* The calling thread's connection (opened on first use, schema and migration
  * done; sqlar functions registered), or NULL with err when there is no
  * home directory or the database cannot be opened. */
 sqlite3 *pic_userdb(char *err, size_t errcap);
