@@ -3,9 +3,12 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
-## 2026-11-25
+## 2026-11-26
 
 - `pic remote restart`, and the restart after you install a newer pic, no longer sometimes leave `pic remote` stopped with "one is already running for this user".
+
+## 2026-11-25
+
 - An MCP server added with `--exposure deferred` no longer costs every request its tools' schemas: the model gets a `tool_search` tool, finds the tools it needs by name or description, and they are declared from its next request on, and on every later request and fork of that conversation.
 - Codemode, off by default: turn it on with `/codemode` or `pic settings codemode true`, and the model can write a JavaScript script that calls the other tools at once and returns only what matters. Scripts run in a sandbox of their own with no files, network or timers; each call a script makes is journaled and hooked like any other, and a script cut off by a crash is never run again.
 - The phone no longer freezes `pic remote` when it opens a long conversation: its questions about one (its state, stats and messages) read only the newest part, and no phone message can hold `pic remote` for more than two seconds.
