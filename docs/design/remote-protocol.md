@@ -1157,9 +1157,13 @@ matches these.
   Clock: none. Record: `pic_trash`. Default: on.
 - `rename_device` (2026-11-26): up `{"type":"rename_device","payload":{"device":ID,"name":N}}`,
   from any paired phone for any paired device, since every one is the same person's. `N` follows
-  the rules of a pairing's name: control characters are taken out, other characters pic will not
-  show become `?`, it is trimmed, and it is 1 to 64 bytes; otherwise `error` `bad_message`, and
-  an unknown device `error` `no_device`. pic writes the device's row and sends `devices` to every
+  these steps, in order, which a page can repeat to know its own rename: (1) C0 controls (U+0000
+  to U+001F), DEL (U+007F) and C1 controls (U+0080 to U+009F) are removed; (2) the bidi controls
+  U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069, surrogates and bytes that are
+  not UTF-8 each become `?`; (3) U+0020 alone is trimmed at both ends; (4) a name left empty, or
+  over 64 bytes, is refused with `error` `bad_message`, never cut short. Nothing else changes: no
+  normalization (NFC or other), no collapsing of spaces. An unknown device is `error`
+  `no_device`. pic writes the device's row and sends `devices` to every
   phone with a session. Later `ask_settled` say the new name in `by.device`; `by.deviceId` is
   unchanged. The terminal's device list shows it too. Tier: client. Clock: none. Record: device
   table. Default: on.
