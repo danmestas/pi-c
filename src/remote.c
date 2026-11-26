@@ -3,6 +3,7 @@
  * and writes whole records to a pipe, never touching SQLite; the loop waits on that pipe and a
  * 100 ms tick, as pic attach does, and does the handshakes, the sessions and the posting; every
  * read or write of a journal or the user database is a job a worker runs (docs/dev/remote.md). */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -1573,6 +1574,24 @@ typedef struct {
     char *answer;      /* CMD_DONE: the response line a repeat of the key gets again */
 } rmt_cmd;
 
+/* A file a phone is sending (rmt_upload_msg): the part file's state, the lane's (only the upload's
+ * jobs touch it), and the loop's bookkeeping. */
+typedef struct {
+    int dirfd, fd;
+    char part[128];
+    long long written;
+    char why[160]; /* the first failure, "" for none */
+} rmt_upfile;
+
+#define RMT_UPLOADS_OPEN 4 /* files one device sends at once */
+
+typedef struct {
+    char id[48], name[129];
+    int jx;
+    long long size, next_n, last_ms;
+    rmt_upfile *f;
+} rmt_upload;
+
 /* A model or thinking level a phone chose for a conversation's next request (set_model,
  * set_thinking_level): held here, as pic --mode rpc holds its own, until a request starts with it. */
 typedef struct {
@@ -1626,6 +1645,14 @@ typedef struct {
         long long ms;
     } pushed[16];             /* the last notification per conversation */
     long long seen_wr_ms;     /* when seen_ms was last written (monotonic) */
+    /* files it is sending, its day's bytes, and the last files it finished (a repeat of upload_end) */
+    rmt_upload uploads[RMT_UPLOADS_OPEN];
+    int nuploads;
+    long long up_quota, up_since;
+    struct {
+        char id[48], path[160];
+    } upsaid[8];
+    unsigned upsaid_at;
 } rmt_dev;
 
 /* One notification on its way, and what came of it. */
@@ -3961,6 +3988,55 @@ static int rmt_prompt_images(const char *payload, char **json, char *why, size_t
     return rc;
 }
 
+static int rmt_uploads_dir(const char *workspace, char *why, size_t cap);
+static int rmt_upload_name_ok(const char *name);
+
+/* A prompt's files (payload.files, at most 16): each an upload of J's workspace,
+ * ".pic/uploads/NAME", there now. TEXT with a line "[attached: PATH]" for each appended,
+ * malloc'd (TEXT alone when there are none); NULL with WHY when one is not. On the lane. */
+static char *rmt_prompt_files(rmt_journal *j, const char *payload, const char *text, char *why, size_t cap) {
+    char *t = rmt_q("SELECT json_type(?1, '$.files')", 1, payload);
+    sqlite3_stmt *q = NULL;
+    sqlite3_str *b;
+    int dir = -1, n = 0, ok = 1;
+    if (!t || strcmp(t, "null") == 0) {
+        free(t);
+        return strdup(text);
+    }
+    if (strcmp(t, "array") != 0 || sqlite3_prepare_v2(rmt_mem(), "SELECT value, type FROM json_each(?1, '$.files')", -1, &q, NULL) != SQLITE_OK) {
+        free(t);
+        sqlite3_finalize(q);
+        (void)snprintf(why, cap, "files is an array of uploads, .pic/uploads/NAME");
+        return NULL;
+    }
+    free(t);
+    b = sqlite3_str_new(NULL);
+    sqlite3_str_appendall(b, text);
+    sqlite3_bind_text(q, 1, payload, -1, SQLITE_STATIC);
+    while (ok && sqlite3_step(q) == SQLITE_ROW) {
+        const char *v = (const char *)sqlite3_column_text(q, 0), *ty = (const char *)sqlite3_column_text(q, 1);
+        struct stat sb;
+        ok = ++n <= 16 && ty && strcmp(ty, "text") == 0 && v && strncmp(v, ".pic/uploads/", 13) == 0 && rmt_upload_name_ok(v + 13) &&
+             (dir >= 0 || (dir = rmt_uploads_dir(j->workspace, why, cap)) >= 0) &&
+             fstatat(dir, v + 13, &sb, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(sb.st_mode);
+        if (ok) {
+            sqlite3_str_appendf(b, "%s[attached: %s]", n == 1 ? "\n\n" : "\n", v);
+        }
+    }
+    sqlite3_finalize(q);
+    if (dir >= 0) {
+        close(dir);
+    }
+    {
+        char *got = sqlite3_str_finish(b), *out = got && ok ? strdup(got) : NULL;
+        sqlite3_free(got);
+        if (!ok) {
+            (void)snprintf(why, cap, "a prompt's files are files uploaded to this workspace, .pic/uploads/NAME (at most 16)");
+        }
+        return out;
+    }
+}
+
 /* A prompt to start as a keyed admission and a detached run, for the loop to fork: its model,
  * thinking level and key, and its images in a file no one else can open (gone when it closes).
  * FRESH: CONV is a new conversation's id. On the lane. */
@@ -4015,13 +4091,19 @@ static void rmt_prompt(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     rmt_env *e = &c->e;
     char *text = rmt_q("SELECT CASE json_type(?1, '$.message') WHEN 'text' THEN json_extract(?1, '$.message') END", 1, e->payload);
     char *behavior = rmt_q("SELECT json_extract(?1, '$.streamingBehavior')", 1, e->payload);
-    char *images = NULL, why[256], conv[64];
+    char *images = NULL, why[256], conv[64], *full = NULL;
     int imgs = rmt_prompt_images(e->payload, &images, why, sizeof why);
     (void)snprintf(c->row, sizeof c->row, "rc:%s:%s", jb->idb, e->key);
+    if (imgs >= 0 && text && (*text || imgs) && (full = rmt_prompt_files(j, e->payload, text, why, sizeof why))) {
+        free(text);
+        text = full;
+    }
     if (imgs < 0) {
         rmt_out_error(jb, e->key, "bad_command", why);
     } else if (!text || (!*text && !imgs)) {
         rmt_out_error(jb, e->key, "bad_command", "a prompt needs its message");
+    } else if (!full) {
+        rmt_out_error(jb, e->key, "bad_command", why);
     } else if (rmt_admitted(&j->s, c->row, conv)) { /* a second admission with the key reports the first */
         rmt_out(jb, rmt_prompt_ok(j->path, e->key, conv));
     } else if (c->known) {
@@ -4053,15 +4135,21 @@ static void rmt_fresh(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     char *text = strcmp(t, "prompt") == 0
                      ? rmt_q("SELECT CASE json_type(?1, '$.message') WHEN 'text' THEN json_extract(?1, '$.message') END", 1, e->payload)
                      : NULL;
-    char why[256], conv[64], *images = NULL;
+    char why[256], conv[64], *images = NULL, *full = NULL;
     int imgs = strcmp(t, "prompt") == 0 ? rmt_prompt_images(e->payload, &images, why, sizeof why) : 0;
     (void)snprintf(c->row, sizeof c->row, "rc:%s:%s", jb->idb, e->key);
+    if (imgs >= 0 && text && (*text || imgs) && (full = rmt_prompt_files(j, e->payload, text, why, sizeof why))) {
+        free(text);
+        text = full;
+    }
     if (strcmp(t, "prompt") != 0) {
         rmt_out_error(jb, e->key, "bad_command", "a new conversation starts with a prompt");
     } else if (imgs < 0) {
         rmt_out_error(jb, e->key, "bad_command", why);
     } else if (!text || (!*text && !imgs)) {
         rmt_out_error(jb, e->key, "bad_command", "a prompt needs its message");
+    } else if (!full) {
+        rmt_out_error(jb, e->key, "bad_command", why);
     } else if (rmt_admitted(&j->s, c->row, conv)) {
         rmt_out(jb, rmt_prompt_ok(j->path, e->key, conv));
     } else if (!c->known) {
@@ -5787,6 +5875,433 @@ static void rmt_asks_open(rmt_state *st, rmt_dev *d) {
     }
 }
 
+/* ---- files from the phone (#109) ------------------------------------------------------------ */
+
+/* A file's bytes go up in chunks to <workspace>/.pic/uploads: each step is a job on the
+ * workspace's lane, so the chunks are written in order and the loop never touches the disk. The
+ * part file is .part-DEVICE-ID beside the uploads until upload_end checks its size and sha256,
+ * fsyncs it, and links it to its name (NAME, else NAME-2 and on when another file has that name;
+ * the same bytes under that name are that file). */
+#define RMT_UPLOAD_MAX (25LL << 20)     /* a file's bytes */
+#define RMT_UPLOAD_CHUNK (512u << 10)   /* a chunk's decoded bytes */
+#define RMT_UPLOAD_QUOTA (256LL << 20)  /* a device's bytes in a day */
+#define RMT_UPLOAD_IDLE_MS 300000LL     /* an upload with no chunk this long is given up */
+#define RMT_UPLOAD_NAME 128
+
+/* <workspace>/.pic/uploads, made when missing, opened with no symbolic link at .pic or uploads:
+ * a descriptor, or -1 with WHY. */
+static int rmt_uploads_dir(const char *workspace, char *why, size_t cap) {
+    int ws = open(workspace, O_RDONLY | O_DIRECTORY | O_CLOEXEC), pic = -1, up = -1;
+    if (ws >= 0 && (mkdirat(ws, ".pic", 0700) == 0 || errno == EEXIST) &&
+        (pic = openat(ws, ".pic", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) >= 0 &&
+        (mkdirat(pic, "uploads", 0700) == 0 || errno == EEXIST)) {
+        up = openat(pic, "uploads", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    }
+    if (up < 0) {
+        (void)snprintf(why, cap, "cannot open the workspace's .pic/uploads: %s", strerror(errno));
+    }
+    if (pic >= 0) {
+        close(pic);
+    }
+    if (ws >= 0) {
+        close(ws);
+    }
+    return up;
+}
+
+/* Whether NAME may be an uploaded file's name: one path component, no leading dot, no control
+ * characters, text pic shows as it is, 1 to RMT_UPLOAD_NAME bytes. */
+static int rmt_upload_name_ok(const char *name) {
+    char clean[RMT_UPLOAD_NAME + 1];
+    size_t n = strlen(name);
+    if (n == 0 || n > RMT_UPLOAD_NAME || name[0] == '.' || strchr(name, '/') || strchr(name, '\\')) {
+        return 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if ((unsigned char)name[i] < 0x20 || name[i] == 0x7f) {
+            return 0;
+        }
+    }
+    memcpy(clean, name, n + 1);
+    rmt_name_clean(clean);
+    return strcmp(clean, name) == 0;
+}
+
+/* FD's bytes (at most RMT_UPLOAD_MAX) hashed into HEX (65 bytes). 0, or -1. */
+static int rmt_upload_sha(int fd, char hex[65]) {
+    struct stat sb;
+    unsigned char *buf, sum[32];
+    size_t at = 0;
+    if (fstat(fd, &sb) != 0 || sb.st_size > RMT_UPLOAD_MAX || !(buf = malloc((size_t)sb.st_size + 1))) {
+        return -1;
+    }
+    while (at < (size_t)sb.st_size) {
+        ssize_t r = pread(fd, buf + at, (size_t)sb.st_size - at, (off_t)at);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            free(buf);
+            return -1;
+        }
+        at += (size_t)r;
+    }
+    pic_noise_sha256(sum, buf, at, NULL, 0);
+    free(buf);
+    rmt_hex(sum, 32, hex);
+    return 0;
+}
+
+typedef struct {
+    rmt_upfile *f;
+    char id[48], name[RMT_UPLOAD_NAME + 1], sha[65];
+    long long size;
+    char *data;     /* a chunk's base64 */
+    char path[256]; /* found: the file, relative to the workspace */
+    int ok;
+} rmt_upjob;
+
+static void rmt_upjob_drop(void *p) {
+    rmt_upjob *u = p;
+    if (u) {
+        free(u->data);
+    }
+    free(u);
+}
+
+static void rmt_upfile_close(rmt_upfile *f, int unlink_part) {
+    if (f->fd >= 0) {
+        close(f->fd);
+        f->fd = -1;
+    }
+    if (unlink_part && f->dirfd >= 0 && f->part[0]) {
+        (void)unlinkat(f->dirfd, f->part, 0);
+    }
+    if (f->dirfd >= 0) {
+        close(f->dirfd);
+        f->dirfd = -1;
+    }
+}
+
+/* upload_begin, on the lane: the part file made, and part files a day old (given up when pic remote
+ * stopped) removed. */
+static void rmt_upbegin_run(rmt_job *jb) {
+    rmt_upjob *u = jb->ctx;
+    rmt_upfile *f = u->f;
+    if ((f->dirfd = rmt_uploads_dir(jb->j->workspace, f->why, sizeof f->why)) < 0) {
+        return;
+    }
+    { /* bounded: at most 256 entries looked at */
+        int again = dup(f->dirfd);
+        DIR *dir = again >= 0 ? fdopendir(again) : NULL;
+        struct dirent *de;
+        time_t old = time(NULL) - 86400;
+        for (int k = 0; dir && k < 256 && (de = readdir(dir)); k++) {
+            struct stat sb;
+            if (strncmp(de->d_name, ".part-", 6) == 0 && fstatat(f->dirfd, de->d_name, &sb, AT_SYMLINK_NOFOLLOW) == 0 &&
+                sb.st_mtime < old) {
+                (void)unlinkat(f->dirfd, de->d_name, 0);
+            }
+        }
+        if (dir) {
+            closedir(dir);
+        } else if (again >= 0) {
+            close(again);
+        }
+    }
+    (void)snprintf(f->part, sizeof f->part, ".part-%s-%s", jb->idb, u->id);
+    (void)unlinkat(f->dirfd, f->part, 0); /* the same upload begun again */
+    if ((f->fd = openat(f->dirfd, f->part, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0) { /* read back at the end */
+        (void)snprintf(f->why, sizeof f->why, "cannot make the file: %s", strerror(errno));
+        return;
+    }
+    u->ok = 1;
+}
+
+/* upload_chunk, on the lane: its bytes appended. */
+static void rmt_upchunk_run(rmt_job *jb) {
+    rmt_upjob *u = jb->ctx;
+    rmt_upfile *f = u->f;
+    size_t n = strlen(u->data), got, at = 0;
+    unsigned char *bytes;
+    if (f->why[0] || f->fd < 0) {
+        return;
+    }
+    if (!(bytes = malloc(3 * (n / 4) + 3)) || (got = pic_base64_decode(u->data, n, bytes)) == (size_t)-1 || got > RMT_UPLOAD_CHUNK ||
+        f->written + (long long)got > u->size) {
+        (void)snprintf(f->why, sizeof f->why, "a chunk is not base64 of at most %u bytes within the size", RMT_UPLOAD_CHUNK);
+        free(bytes);
+        return;
+    }
+    while (at < got) {
+        ssize_t w = write(f->fd, bytes + at, got - at);
+        if (w < 0 && errno == EINTR) {
+            continue;
+        }
+        if (w <= 0) {
+            (void)snprintf(f->why, sizeof f->why, "cannot write the file: %s", strerror(errno));
+            break;
+        }
+        at += (size_t)w;
+    }
+    f->written += (long long)at;
+    free(bytes);
+}
+
+/* NAME's form K: NAME itself, then NAME-2.EXT and on. */
+static void rmt_upload_variant(const char *name, int k, char *out, size_t cap) {
+    const char *dot = strrchr(name, '.');
+    if (k == 1) {
+        (void)snprintf(out, cap, "%s", name);
+    } else if (dot && dot != name) {
+        (void)snprintf(out, cap, "%.*s-%d%s", (int)(dot - name), name, k, dot);
+    } else {
+        (void)snprintf(out, cap, "%s-%d", name, k);
+    }
+}
+
+/* upload_end, on the lane: the size and sha256 checked against the bytes on disk, the file synced
+ * and linked to its name, the directory synced; then the part file goes. */
+static void rmt_upend_run(rmt_job *jb) {
+    rmt_upjob *u = jb->ctx;
+    rmt_upfile *f = u->f;
+    char sha[65];
+    if (!f->why[0] && f->written != u->size) {
+        (void)snprintf(f->why, sizeof f->why, "%lld bytes came, not %lld", f->written, u->size);
+    }
+    if (!f->why[0] && (f->fd < 0 || fsync(f->fd) != 0 || rmt_upload_sha(f->fd, sha) != 0)) {
+        (void)snprintf(f->why, sizeof f->why, "cannot read the file back: %s", strerror(errno));
+    }
+    if (!f->why[0] && strcmp(sha, u->sha) != 0) {
+        (void)snprintf(f->why, sizeof f->why, "the sha256 is not the file's");
+    }
+    for (int k = 1; !f->why[0] && k < 100; k++) {
+        char cand[RMT_UPLOAD_NAME + 16], other[65];
+        int ofd;
+        rmt_upload_variant(u->name, k, cand, sizeof cand);
+        if (linkat(f->dirfd, f->part, f->dirfd, cand, 0) == 0) { /* never over another file */
+            (void)fsync(f->dirfd);
+            (void)snprintf(u->path, sizeof u->path, ".pic/uploads/%s", cand);
+            break;
+        }
+        if (errno != EEXIST) {
+            (void)snprintf(f->why, sizeof f->why, "cannot name the file: %s", strerror(errno));
+            break;
+        }
+        if ((ofd = openat(f->dirfd, cand, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) >= 0) { /* the same bytes: that file */
+            int same = rmt_upload_sha(ofd, other) == 0 && strcmp(other, sha) == 0;
+            close(ofd);
+            if (same) {
+                (void)snprintf(u->path, sizeof u->path, ".pic/uploads/%s", cand);
+                break;
+            }
+        }
+    }
+    if (!f->why[0] && !u->path[0]) {
+        (void)snprintf(f->why, sizeof f->why, "too many files named %s", u->name);
+    }
+    rmt_upfile_close(f, 1);
+    u->ok = !f->why[0];
+}
+
+static void rmt_upabort_run(rmt_job *jb) { rmt_upfile_close(((rmt_upjob *)jb->ctx)->f, 1); }
+
+/* The upload ID of D, or -1. */
+static int rmt_upload_find(const rmt_dev *d, const char *id) {
+    for (int i = 0; i < d->nuploads; i++) {
+        if (strcmp(d->uploads[i].id, id) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void rmt_upfile_free_done(rmt_state *st, rmt_job *jb) {
+    rmt_upjob *u = jb->ctx;
+    (void)st;
+    free(u->f); /* its last job: nothing else holds it */
+    u->f = NULL;
+}
+
+/* D's upload I let go of: its slot freed now; with ABORT, its part file closed and removed by a
+ * job queued behind its chunks, which frees the file state. */
+static void rmt_upload_forget(rmt_state *st, rmt_dev *d, int i, int abort) {
+    rmt_upload *up = &d->uploads[i];
+    if (abort && up->f) {
+        rmt_upjob *u = calloc(1, sizeof *u);
+        if (u) {
+            u->f = up->f;
+            (void)snprintf(u->id, sizeof u->id, "%s", up->id);
+            rmt_job_add(st, rmt_job_new(st, st->js[up->jx], d, rmt_upabort_run, rmt_upfile_free_done, rmt_upjob_drop, u,
+                                        "giving up a file from a phone"));
+        }
+    }
+    d->uploads[i] = d->uploads[--d->nuploads];
+}
+
+static void rmt_upload_error(rmt_state *st, rmt_dev *d, const char *id, const char *code, const char *why) {
+    rmt_error(st, d, id, code, why);
+}
+
+static void rmt_upbegin_done(rmt_state *st, rmt_job *jb) {
+    rmt_upjob *u = jb->ctx;
+    rmt_dev *d = rmt_job_dev(st, jb);
+    int i;
+    if (u->ok || !d) {
+        return;
+    }
+    rmt_upload_error(st, d, u->id, "failed", u->f->why);
+    if ((i = rmt_upload_find(d, u->id)) >= 0 && d->uploads[i].f == u->f) {
+        rmt_upload_forget(st, d, i, 1);
+    }
+}
+
+static void rmt_upend_done(rmt_state *st, rmt_job *jb) {
+    rmt_upjob *u = jb->ctx;
+    rmt_dev *d = rmt_job_dev(st, jb);
+    if (d && u->ok) {
+        (void)snprintf(d->upsaid[d->upsaid_at % 8].id, sizeof d->upsaid[0].id, "%s", u->id);
+        (void)snprintf(d->upsaid[d->upsaid_at++ % 8].path, sizeof d->upsaid[0].path, "%s", u->path);
+        rmt_send_free(st, d, rmt_q("SELECT json_object('type', 'uploaded', 'payload', json_object('id', ?1, 'path', ?2))", 2, u->id,
+                                   u->path));
+    } else if (d) {
+        rmt_upload_error(st, d, u->id, "bad_upload", u->f->why);
+    }
+    free(u->f);
+    u->f = NULL;
+}
+
+/* upload_begin, upload_chunk and upload_end from D (TYPE), on the loop: checked, and a job queued
+ * on the workspace's lane. */
+static void rmt_upload_msg(rmt_state *st, rmt_dev *d, const rmt_env *e) {
+    const char *t = e->type;
+    char *id = e->payload ? rmt_q("SELECT CASE json_type(?1, '$.id') WHEN 'text' THEN json_extract(?1, '$.id') END", 1, e->payload) : NULL;
+    long long now = rmt_mono_ms();
+    rmt_upjob *u = NULL;
+    int i;
+    if (!id || !rmt_key_ok(id)) {
+        rmt_error(st, d, NULL, "bad_message", "an upload's id is 16 to 43 characters of A-Z, a-z, 0-9, _ and -");
+        free(id);
+        return;
+    }
+    i = rmt_upload_find(d, id);
+    if (strcmp(t, "upload_begin") == 0) {
+        char *name = rmt_q("SELECT CASE json_type(?1, '$.name') WHEN 'text' THEN json_extract(?1, '$.name') END", 1, e->payload);
+        char *size = rmt_q("SELECT CASE json_type(?1, '$.size') WHEN 'integer' THEN json_extract(?1, '$.size') END", 1, e->payload);
+        char conv[64];
+        int jx = -1;
+        long long n = size ? atoll(size) : -1;
+        if (e->session && e->session[0] == '+') {
+            for (int k = 0; k < st->njs; k++) {
+                jx = st->js[k]->open && strcmp(st->js[k]->path, e->session + 1) == 0 ? k : jx;
+            }
+        } else if (rmt_resolve(st, e->session, &jx, conv) != 0) {
+            jx = -1;
+        }
+        if (now - d->up_since > 86400000LL) { /* a day's quota, from the first upload of it */
+            d->up_since = now;
+            d->up_quota = 0;
+        }
+        if (!name || !rmt_upload_name_ok(name)) {
+            rmt_upload_error(st, d, id, "bad_message", "a file's name is one path component, no leading dot, 1 to 128 bytes of text");
+        } else if (n < 0) {
+            rmt_upload_error(st, d, id, "bad_message", "upload_begin carries the file's size");
+        } else if (n > RMT_UPLOAD_MAX) {
+            rmt_upload_error(st, d, id, "too_large", "a file from a phone is at most 25 MiB");
+        } else if (jx < 0) {
+            rmt_upload_error(st, d, id, "no_session", "no such workspace");
+        } else if (i >= 0 || d->nuploads >= RMT_UPLOADS_OPEN || d->up_quota + n > RMT_UPLOAD_QUOTA) {
+            rmt_upload_error(st, d, id, "quota", i >= 0 ? "that upload is open already" : d->nuploads >= RMT_UPLOADS_OPEN
+                                                     ? "at most 4 files go up at once from a phone"
+                                                     : "a phone sends at most 256 MiB of files a day");
+        } else if ((u = calloc(1, sizeof *u)) && (u->f = calloc(1, sizeof *u->f))) {
+            rmt_upload *up = &d->uploads[d->nuploads++];
+            rmt_job *jb;
+            memset(up, 0, sizeof *up);
+            u->f->fd = u->f->dirfd = -1;
+            (void)snprintf(up->id, sizeof up->id, "%s", id);
+            (void)snprintf(up->name, sizeof up->name, "%s", name);
+            up->jx = jx;
+            up->size = n;
+            up->last_ms = now;
+            up->f = u->f;
+            d->up_quota += n;
+            (void)snprintf(u->id, sizeof u->id, "%s", id);
+            (void)snprintf(u->name, sizeof u->name, "%s", name);
+            u->size = n;
+            jb = rmt_job_new(st, st->js[jx], d, rmt_upbegin_run, rmt_upbegin_done, rmt_upjob_drop, u, "receiving a file from a phone");
+            u = NULL;
+            rmt_job_add(st, jb);
+        }
+        if (u) {
+            free(u->f);
+            rmt_upjob_drop(u);
+        }
+        free(name);
+        free(size);
+    } else if (i < 0) {
+        int said = -1;
+        for (int k = 0; k < 8 && strcmp(t, "upload_end") == 0; k++) { /* a repeat of a finished one: the same answer */
+            said = strcmp(d->upsaid[k].id, id) == 0 ? k : said;
+        }
+        if (said >= 0) {
+            rmt_send_free(st, d, rmt_q("SELECT json_object('type', 'uploaded', 'payload', json_object('id', ?1, 'path', ?2))", 2, id,
+                                       d->upsaid[said].path));
+        } else {
+            rmt_upload_error(st, d, id, "bad_upload", "no such upload: begin it again");
+        }
+    } else if (strcmp(t, "upload_chunk") == 0) {
+        rmt_upload *up = &d->uploads[i];
+        char *n = rmt_q("SELECT CASE json_type(?1, '$.n') WHEN 'integer' THEN json_extract(?1, '$.n') END", 1, e->payload);
+        char *data = rmt_q("SELECT CASE json_type(?1, '$.data') WHEN 'text' THEN json_extract(?1, '$.data') END", 1, e->payload);
+        if (!n || !data || atoll(n) != up->next_n) { /* in order, each once: anything else ends the upload */
+            rmt_upload_error(st, d, id, "bad_upload", "chunks go in order from 0, each once, with base64 data");
+            rmt_upload_forget(st, d, i, 1);
+            free(data);
+        } else if ((u = calloc(1, sizeof *u))) {
+            up->next_n++;
+            up->last_ms = now;
+            u->f = up->f;
+            u->size = up->size;
+            u->data = data;
+            (void)snprintf(u->id, sizeof u->id, "%s", id);
+            rmt_job_add(st, rmt_job_new(st, st->js[up->jx], d, rmt_upchunk_run, NULL, rmt_upjob_drop, u, "receiving a file from a phone"));
+        } else {
+            free(data);
+        }
+        free(n);
+    } else { /* upload_end */
+        rmt_upload *up = &d->uploads[i];
+        char *sha = rmt_q("SELECT CASE json_type(?1, '$.sha256') WHEN 'text' THEN lower(json_extract(?1, '$.sha256')) END", 1, e->payload);
+        if (!sha || strlen(sha) != 64) {
+            rmt_upload_error(st, d, id, "bad_upload", "upload_end carries the file's sha256 in hex");
+            rmt_upload_forget(st, d, i, 1);
+        } else if ((u = calloc(1, sizeof *u))) {
+            int jx = up->jx;
+            u->f = up->f;
+            u->size = up->size;
+            (void)snprintf(u->id, sizeof u->id, "%s", id);
+            (void)snprintf(u->sha, sizeof u->sha, "%s", sha);
+            /* the name, kept with the slot until now */
+            (void)snprintf(u->name, sizeof u->name, "%s", up->name);
+            rmt_upload_forget(st, d, i, 0); /* no more jobs for it: the end job frees its state */
+            rmt_job_add(st, rmt_job_new(st, st->js[jx], d, rmt_upend_run, rmt_upend_done, rmt_upjob_drop, u, "receiving a file from a phone"));
+        }
+        free(sha);
+    }
+    free(id);
+}
+
+/* Each tick: uploads of D silent too long are given up. */
+static void rmt_uploads_tick(rmt_state *st, rmt_dev *d) {
+    long long now = rmt_mono_ms();
+    for (int i = 0; i < d->nuploads; i++) {
+        if (now - d->uploads[i].last_ms > RMT_UPLOAD_IDLE_MS) {
+            rmt_upload_forget(st, d, i--, 1);
+        }
+    }
+}
+
 static void rmt_message(rmt_state *st, int si, const char *json) {
     rmt_sess *s = &st->sess[si];
     rmt_dev *d = &st->devs[s->dev];
@@ -5979,6 +6494,8 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
                 return;
             }
         }
+    } else if (strcmp(e.type, "upload_begin") == 0 || strcmp(e.type, "upload_chunk") == 0 || strcmp(e.type, "upload_end") == 0) {
+        rmt_upload_msg(st, d, &e);
     } else if (strcmp(e.type, "rename_device") == 0) {
         rmt_rename(st, d, &e);
     } else if (strcmp(e.type, "unpair_all") == 0) {
@@ -6271,6 +6788,9 @@ static void rmt_unpair_device(rmt_state *st, int di, int tell) {
         }
     } else { /* deleted at the terminal already */
         rmt_delete_channel(&st->r, d->d.channel);
+    }
+    while (d->nuploads) {
+        rmt_upload_forget(st, d, 0, 1);
     }
     d->alive = 0;
     rmt_names_changed(st);
@@ -7623,6 +8143,7 @@ static void rmt_serve_tick(rmt_state *st) {
         }
         rmt_doing("looking at the commands of", d->d.name);
         rmt_commands_poll(st, d);
+        rmt_uploads_tick(st, d);
         rmt_doing("posting to the relay for", d->d.name);
         (void)rmt_lane_flush(&st->r, &d->lane);
     }

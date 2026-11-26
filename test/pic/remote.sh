@@ -1455,6 +1455,65 @@ grep "\"workspace\":\"$DB\",\"sessions\":" "$T/ph1.run" | tail -1 | grep -qF "$T
 pic check > /dev/null || fail "purge: integrity"
 printf 'PASS: a phone lists deleted conversations, restores one, and purges one for good\n'
 
+# Files from the phone (#109): upload_begin, upload_chunk and upload_end over the lanes write the
+# file under the workspace's .pic/uploads, synced, answered uploaded with its path; the same name
+# and content again is the same file, other content a new name; a name with a path, a size over the
+# cap, a wrong sha256 and a chunk out of order are refused and leave nothing; a device has at most 4
+# uploads open; a prompt names its files, which must be uploads of that workspace.
+UP="$(cd "$WS" && pwd -P)/.pic/uploads"
+D1=$(printf 'hello, ' | base64); D2=$(printf 'phone file\n' | base64); D3=$(printf 'other text\n' | base64)
+SUM=$(printf 'hello, phone file\n' | shasum -a 256 | cut -d' ' -f1)
+SUM3=$(printf 'other text\n' | shasum -a 256 | cut -d' ' -f1)
+pic submit files-1 "files turn" > /dev/null 2>&1 || fail "files: submit"
+pic cancel files-1 > /dev/null 2>&1 || fail "files: cancel"
+FID=$(q "SELECT session_id FROM pic_submission WHERE request_key = 'files-1'")
+script "$T/ph1" <<EOS
+send {"type":"upload_begin","session":"$DB/$FID","payload":{"id":"up-notes-0000000001","name":"notes.txt","size":18,"mime":"text/plain"}}
+send {"type":"upload_chunk","payload":{"id":"up-notes-0000000001","n":0,"data":"$D1"}}
+send {"type":"upload_chunk","payload":{"id":"up-notes-0000000001","n":1,"data":"$D2"}}
+send {"type":"upload_end","payload":{"id":"up-notes-0000000001","sha256":"$SUM"}}
+expect {"type":"uploaded","payload":{"id":"up-notes-0000000001","path":".pic/uploads/notes.txt"}}
+send {"type":"upload_begin","session":"$DB/$FID","payload":{"id":"up-notes-0000000002","name":"notes.txt","size":18,"mime":"text/plain"}}
+send {"type":"upload_chunk","payload":{"id":"up-notes-0000000002","n":0,"data":"$D1"}}
+send {"type":"upload_chunk","payload":{"id":"up-notes-0000000002","n":1,"data":"$D2"}}
+send {"type":"upload_end","payload":{"id":"up-notes-0000000002","sha256":"$SUM"}}
+expect {"type":"uploaded","payload":{"id":"up-notes-0000000002","path":".pic/uploads/notes.txt"}}
+send {"type":"upload_begin","session":"$DB/$FID","payload":{"id":"up-notes-0000000003","name":"notes.txt","size":11,"mime":"text/plain"}}
+send {"type":"upload_chunk","payload":{"id":"up-notes-0000000003","n":0,"data":"$D3"}}
+send {"type":"upload_end","payload":{"id":"up-notes-0000000003","sha256":"$SUM3"}}
+expect {"type":"uploaded","payload":{"id":"up-notes-0000000003","path":".pic/uploads/notes-2.txt"}}
+send {"type":"upload_begin","session":"$DB/$FID","payload":{"id":"up-bad-00000000001","name":"../escape.txt","size":3,"mime":"text/plain"}}
+expect "key":"up-bad-00000000001","payload":{"code":"bad_message"
+send {"type":"upload_begin","session":"$DB/$FID","payload":{"id":"up-bad-00000000002","name":"big.bin","size":999999999,"mime":"application/octet-stream"}}
+expect "key":"up-bad-00000000002","payload":{"code":"too_large"
+send {"type":"upload_begin","session":"$DB/$FID","payload":{"id":"up-bad-00000000003","name":"wrong.txt","size":11,"mime":"text/plain"}}
+send {"type":"upload_chunk","payload":{"id":"up-bad-00000000003","n":0,"data":"$D3"}}
+send {"type":"upload_end","payload":{"id":"up-bad-00000000003","sha256":"$SUM"}}
+expect "key":"up-bad-00000000003","payload":{"code":"bad_upload"
+send {"type":"upload_begin","session":"$DB/$FID","payload":{"id":"up-bad-00000000004","name":"order.txt","size":18,"mime":"text/plain"}}
+send {"type":"upload_chunk","payload":{"id":"up-bad-00000000004","n":1,"data":"$D2"}}
+expect "key":"up-bad-00000000004","payload":{"code":"bad_upload"
+send {"type":"upload_begin","session":"$DB/$FID","payload":{"id":"up-many-0000000001","name":"a.txt","size":1,"mime":"text/plain"}}
+send {"type":"upload_begin","session":"$DB/$FID","payload":{"id":"up-many-0000000002","name":"b.txt","size":1,"mime":"text/plain"}}
+send {"type":"upload_begin","session":"$DB/$FID","payload":{"id":"up-many-0000000003","name":"c.txt","size":1,"mime":"text/plain"}}
+send {"type":"upload_begin","session":"$DB/$FID","payload":{"id":"up-many-0000000004","name":"d.txt","size":1,"mime":"text/plain"}}
+send {"type":"upload_begin","session":"$DB/$FID","payload":{"id":"up-many-0000000005","name":"e.txt","size":1,"mime":"text/plain"}}
+expect "key":"up-many-0000000005","payload":{"code":"quota"
+cmd k-files-0000000001 {"type":"command","session":"$DB/$FID","key":"k-files-0000000001","payload":{"type":"prompt","message":"look","files":["../../etc/passwd"]}}
+expect "key":"k-files-0000000001","payload":{"code":"bad_command"
+cmd k-files-0000000002 {"type":"command","session":"$DB/$FID","key":"k-files-0000000002","payload":{"type":"prompt","message":"look at it","files":[".pic/uploads/notes.txt"]}}
+expect "command":"prompt","success":true
+EOS
+done_ok $PR "files"
+[ "$(cat "$UP/notes.txt")" = "hello, phone file" ] || fail "files: notes.txt: $(cat "$UP/notes.txt" 2>&1)"
+[ "$(cat "$UP/notes-2.txt")" = "other text" ] || fail "files: notes-2.txt"
+for f in escape.txt big.bin wrong.txt order.txt; do [ ! -e "$UP/$f" ] && [ ! -e "$UP/../$f" ] || fail "files: $f was written"; done
+[ "$(ls -A "$UP" | grep -c 'up-bad\|up-notes')" = 0 ] || fail "files: a partial file is left: $(ls -A "$UP")"
+q "SELECT content FROM pic_submission WHERE request_key = 'rc:$DEV1B:k-files-0000000002'" | grep -qF '[attached: .pic/uploads/notes.txt]' ||
+    fail "files: the prompt does not name its file: $(q "SELECT content FROM pic_submission WHERE request_key LIKE 'rc:%k-files%'")"
+i=0; until pic sessions delete "$FID" > /dev/null 2>&1; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "files: cannot delete"; sleep 0.05; done
+printf 'PASS: files from the phone: chunked, synced, de-duplicated, bounded and named by the prompt\n'
+
 # A phone renames a device (#111): the name as pairing cleans it (control characters out, trimmed),
 # the device list sent to every phone in a session, the terminal's list the same; an empty name or
 # an unknown device is refused.
