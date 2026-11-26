@@ -7,7 +7,9 @@
 #include "cred.h"
 #include "endpoints.h"
 #include "http.h"
+#include "image.h"
 #include "net.h"
+#include "provider_http.h"
 #include "sqlite3.h"
 #include "userdb.h"
 
@@ -94,7 +96,11 @@ int pic_endpoint_refresh(const char *name, int *count, char *err, size_t errcap)
     }
     auth[0] = '\0';
     if (got == 0) {
-        (void)snprintf(auth, sizeof auth, "Authorization: Bearer %s", key);
+        if (pic_endpoint_basic_user(name, NULL, 0)) {
+            pic_auth_line(PIC_AUTH_BASIC, key, auth, sizeof auth);
+        } else {
+            pic_auth_line(PIC_AUTH_BEARER, key, auth, sizeof auth);
+        }
         nh = 3;
     }
     (void)snprintf(url, sizeof url, "%s/models", base);
@@ -110,6 +116,12 @@ int pic_endpoint_refresh(const char *name, int *count, char *err, size_t errcap)
     } else if (r.status != 200) {
         ep_reason(db, b.buf, reason, sizeof reason);
         (void)snprintf(err, errcap, "%s answered HTTP %d%s", url, r.status, reason);
+        if (r.status == 401 && got == 0 && pic_endpoint_basic_user(name, NULL, 0)) {
+            size_t used = strlen(err);
+            (void)snprintf(err + used, errcap - used,
+                           " (the endpoint refused its user and password: pic endpoints add %s %s --basic sets them again)", name,
+                           base);
+        }
     } else if (b.too_big || !b.buf || !(list = ep_list(db, b.buf))) {
         (void)snprintf(err, errcap, "%s did not answer with a model list (OpenAI's {\"data\":[{\"id\":...}]})", url);
     } else if (pic_endpoint_note(name, list, NULL) != 0) {
@@ -141,16 +153,33 @@ done:
     return rc;
 }
 
-int pic_endpoint_add(const char *name, const char *url, const char *key, int *count, char *err, size_t errcap) {
-    char norm[PIC_ENDPOINT_URL_CAP];
+int pic_endpoint_add(const char *name, const char *url, const char *user, const char *key, int *count, char *err,
+                     size_t errcap) {
+    char norm[PIC_ENDPOINT_URL_CAP], joined[PIC_CRED_KEY_CAP + 1];
     *count = 0;
     if (pic_endpoint_name_check(name, err, errcap) != 0 || pic_endpoint_url_check(url, norm, sizeof norm, err, errcap) != 0) {
         return -1;
     }
-    if (key && pic_cred_login(name, key, err, errcap) != 0) {
+    if (user && (!key || pic_endpoint_basic_check(user, key, err, errcap) != 0)) {
+        if (!key) {
+            (void)snprintf(err, errcap, "the password is empty");
+        }
         return -1;
     }
+    if (user) {
+        (void)snprintf(joined, sizeof joined, "%s:%s", user, key);
+        key = joined;
+    }
+    if (key && pic_cred_login(name, key, err, errcap) != 0) {
+        pic_cred_wipe(joined, sizeof joined);
+        return -1;
+    }
+    pic_cred_wipe(joined, sizeof joined);
     if (pic_endpoint_save(name, norm, err, errcap) != 0) {
+        return -1;
+    }
+    if (key && pic_endpoint_basic_set(name, user) != 0) {
+        (void)snprintf(err, errcap, "cannot save the endpoint in ~/.pic/pic.sqlite");
         return -1;
     }
     return pic_endpoint_refresh(name, count, err, errcap) == 0 ? 0 : 1;
@@ -216,11 +245,15 @@ static int ep_counted(pic_rpc_call *c, const char *name, int count) {
 /* add_endpoint name url [key]: saved, then its list fetched. A failed fetch keeps the endpoint
  * and answers {"name", "count": 0, "error"}. */
 static int ep_add_answer(pic_rpc_call *c) {
-    char *name = pic_rpc_text(c, "$.name"), *url = pic_rpc_text(c, "$.url"), *key = pic_rpc_text(c, "$.key");
+    char *name = pic_rpc_text(c, "$.name"), *url = pic_rpc_text(c, "$.url"), *key = pic_rpc_text(c, "$.key"),
+         *user = pic_rpc_text(c, "$.user"), *pass = pic_rpc_text(c, "$.password");
     int count = 0, rc = -1, got;
     if (!name || !url) {
         (void)snprintf(c->err, sizeof c->err, "add_endpoint needs name and url");
-    } else if ((got = pic_endpoint_add(name, url, key && *key ? key : NULL, &count, c->err, sizeof c->err)) == 0) {
+    } else if (user && *user && !(pass && *pass)) {
+        (void)snprintf(c->err, sizeof c->err, "add_endpoint with a user needs its password");
+    } else if ((got = pic_endpoint_add(name, url, user && *user ? user : NULL, user && *user ? pass : key && *key ? key : NULL,
+                                       &count, c->err, sizeof c->err)) == 0) {
         rc = ep_counted(c, name, count);
     } else if (got == 1) {
         sqlite3_str *t = sqlite3_str_new(NULL);
@@ -235,9 +268,14 @@ static int ep_add_answer(pic_rpc_call *c) {
     if (key) {
         pic_cred_wipe(key, strlen(key));
     }
+    if (pass) {
+        pic_cred_wipe(pass, strlen(pass));
+    }
     free(name);
     free(url);
     free(key);
+    free(user);
+    free(pass);
     return rc;
 }
 
