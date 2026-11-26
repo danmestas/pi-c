@@ -14,7 +14,7 @@ every reader takes a missing table as no asks, and `pic_ask_open` refuses.
 
 | Column | Meaning |
 |---|---|
-| `id` | 22 characters of random base64url (16 bytes of the platform's entropy), the id every surface uses |
+| `id` | 22 characters of random base64url (16 bytes of the platform's entropy), drawn again when it would start with `-` so `pic answer` never reads it as a flag; the id every surface uses |
 | `ask_key` | the asker's key, unique: the same key is the same question, so a replay finds it |
 | `session_id` | the conversation waiting |
 | `submission_id` | the request whose run waits on it, or NULL (a loop's OK) |

@@ -375,7 +375,7 @@ r=$(send '{"id":"lg","type":"login"}'; resp lg)
 r=$(send '{"id":"lo","type":"logout","provider":"nobody"}'; resp lo)
 [ "$r" = '{"id":"lo","type":"response","command":"logout","success":true,"data":{"removed":false}}' ] || fail "logout: $r"
 r=$(send '{"type":"extension_ui_response","id":"x","value":"y"}'; await "$EV" '"command":"extension_ui_response"'; grep -F '"command":"extension_ui_response"' "$EV")
-printf '%s' "$r" | grep -q '"success":false,"error":"no such question' || fail "extension ui: $r"
+printf '%s' "$r" | grep -q '"success":false,"error":"no question x' || fail "extension ui: $r"
 send 'not json'
 await "$EV" '{"type":"response","command":"parse","success":false,"error":"Failed to parse command: '
 printf 'PASS: export_html, get_commands, idle queue, unsupported and unknown commands, parse errors\n'

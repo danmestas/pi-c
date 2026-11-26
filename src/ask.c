@@ -50,7 +50,7 @@ static int ask_fresh_id(char id[PIC_ASK_ID_LEN + 1]) {
         }
     }
     id[PIC_ASK_ID_LEN] = '\0';
-    return 0;
+    return id[0] == '-' ? ask_fresh_id(id) : 0; /* never read as a flag: pic answer ID VALUE */
 }
 
 /* A select's options, each made {"label", "destructive", "default"} with its label cut to
