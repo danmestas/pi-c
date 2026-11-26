@@ -1592,11 +1592,11 @@ done_ok $PR "asks: expired"
 sleep 1.5
 [ "$(ls "$T/plog2" | grep -c '\.req$')" = 4 ] || fail "asks: $(ls "$T/plog2") pushes, not 4"
 printf 'PASS: a question reaches the phone as an ask and a notification, is counted in the list and in get_state, and is answered once from the phone; every phone hears how it settled\n'
-# The asks fixture, test/vectors/remote-asks.json: the records a phone sees about a question, as pic
+# The asks fixture, test/pic/remote-asks.json: the records a phone sees about a question, as pic
 # wrote them to the phone above (one record a line, nothing reformatted). pic-relay copies the file
 # byte for byte, so its page is tested against pic's own records. Ids, times, the journal's path, the
 # conversation's id and the device's id are fixed in it. PIC_UPDATE_FIXTURES=1 rewrites it.
-FXD=$here/../vectors/remote-asks.json
+FXD=$here/remote-asks.json
 FXN=$(($(date +%s) * 1000))
 FXC1=fxconfirmyes0000000001 FXC2=fxconfirmno00000000002 FXS=fxselect00000000000003 FXI=fxinput000000000000004
 FXD0=fxdismiss0000000000005 FXX=fxexpire00000000000006 FXW=fxcancel00000000000007 FXK=fxwakeloop000000000008
@@ -1728,8 +1728,8 @@ fxjoin() { # sed: a comma after each line but the last
 sed -e "s|$DB|/Users/me/.pic/journal.db|g" -e "s|$SIDL|c1a0b7e4|g" -e "s|$DEV1B|AAECAwQFBgcICQoLDA0ODw|g" \
     -e "s|$FXN2|1795665600000|g" -e "s|$FXN|1795665600000|g" -e "s|$((FXN + 600000))|1795669200000|g" -e "s|$((FXN2 + 2000))|1795665602000|g" "$T/asks.raw" > "$T/asks.json"
 [ -z "${PIC_UPDATE_FIXTURES:-}" ] || { mkdir -p "$(dirname "$FXD")" && cp "$T/asks.json" "$FXD"; }
-cmp -s "$T/asks.json" "$FXD" || fail "asks fixture: pic's records differ from test/vectors/remote-asks.json (PIC_UPDATE_FIXTURES=1 rewrites it): $(diff "$FXD" "$T/asks.json" 2>&1 | head -30)"
-printf 'PASS: the records a phone sees about a question are the ones in test/vectors/remote-asks.json\n'
+cmp -s "$T/asks.json" "$FXD" || fail "asks fixture: pic's records differ from test/pic/remote-asks.json (PIC_UPDATE_FIXTURES=1 rewrites it): $(diff "$FXD" "$T/asks.json" 2>&1 | head -30)"
+printf 'PASS: the records a phone sees about a question are the ones in test/pic/remote-asks.json\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 

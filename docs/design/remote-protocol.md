@@ -1212,7 +1212,7 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
   - A conversation in `sessions` carries `asks`, how many questions it has open (absent for none),
     and is then `attention` whether or not it runs, so a page lists it under "Needs you" without
     fetching each conversation.
-  - `test/vectors/remote-asks.json` holds these records as pic writes them, one a line: `down`
+  - `test/pic/remote-asks.json` holds these records as pic writes them, one a line: `down`
     (an `ask` of each kind, a confirm with and without `wake`, a select with a destructive and a
     default option, an input; `ask_settled` by phone, terminal, attach, rpc, dismissed, expired and
     cancelled), `up` (the `answer` payloads, including two that are refused), `responses` (the
