@@ -53,6 +53,23 @@ int pic_noise_write1(pic_noise_hs *hs, const void *payload, size_t len, unsigned
 int pic_noise_read1(pic_noise_hs *hs, const unsigned char *msg, size_t len, unsigned char *out, size_t cap, size_t *n);
 int pic_noise_write2(pic_noise_hs *hs, const void *payload, size_t len, unsigned char *out, size_t cap, size_t *n);
 int pic_noise_read2(pic_noise_hs *hs, const unsigned char *msg, size_t len, unsigned char *out, size_t cap, size_t *n);
+/* Message 1 with an early tag and an optional prekey P, IK only (flak's request, ticket 113;
+ * tools/noise-prekey-vectors.js is the reference). The initiator writes e, es, s, ss,
+ * EncryptAndHash(empty), then when PREKEY is not NULL MixHash(BIND), MixKey(DH(e, P)),
+ * MixKey(DH(s, P)), then EncryptAndHash(payload). PREKEY NULL requires BIND NULL; BIND NULL
+ * requires BIND_LEN 0. Without a prekey the first PIC_NOISE_PUB * 2 + 32 bytes are what
+ * pic_noise_write1 writes for an empty payload. The responder reads in two halves: begin consumes
+ * e, es, s, ss and the tag from the start of MSG, sets *used, and leaves hs->rs authenticated (or
+ * the sender holds the responder's private key); finish takes the rest of the message, mixes the
+ * prekey the same way (DH(P, re), DH(P, rs)) and decrypts the payload into OUT (CAP bytes). Between
+ * the halves only finish or pic_noise_hs_wipe may follow. Each returns 0, or -1 (an IKpsk1 state,
+ * the wrong role or order, an invalid point or an all-zero DH output, too small a buffer, a tag that
+ * does not verify); after -1 the state is wiped and refuses every call. Message 2 is unchanged. */
+int pic_noise_write1_prekey(pic_noise_hs *hs, const unsigned char prekey[PIC_NOISE_PUB], const unsigned char *bind,
+                            size_t bind_len, const void *payload, size_t len, unsigned char *out, size_t cap, size_t *n);
+int pic_noise_read1_begin(pic_noise_hs *hs, const unsigned char *msg, size_t len, size_t *used);
+int pic_noise_read1_finish(pic_noise_hs *hs, const unsigned char *payload, size_t len, const pic_noise_keypair *prekey,
+                           const unsigned char *bind, size_t bind_len, unsigned char *out, size_t cap, size_t *n);
 /* After message 2: the up (initiator to responder) and down keys, Split(). */
 void pic_noise_split(const pic_noise_hs *hs, unsigned char up[32], unsigned char down[32]);
 /* The six digits both screens show, from the handshake hash: "333054". */

@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-26
+
+- For programs that vendor pic's `noise.c`, such as flak: a Noise IK first message with an early tag and an optional rotating prekey, written with `pic_noise_write1_prekey` and read in two halves with `pic_noise_read1_begin` and `pic_noise_read1_finish`, so a server can check who is calling before it unseals the prekey. The existing handshake calls are unchanged.
+
 ## 2026-11-25
 
 - `pic remote` no longer logs a reconnect each time the relay closes a stream it has kept open for a while; `pic remote status` says when the current stream opened and how many times it was renewed, and a reconnect that fails or takes more than 10 seconds is still logged.
