@@ -282,6 +282,9 @@ same way.
   computer's browser you can paste or drop them. The page shrinks each one to the size models work
   at before it is sent, up to eight a message. Images in the conversation, from the phone or pasted
   at the terminal, show as thumbnails; tap one to see it whole.
+- Attach files to a message: each goes into the workspace's `.pic/uploads` folder, and the message
+  names it, so the model can read it. A file is at most 25 MiB, a phone sends at most four at once
+  and 256 MiB a day, and a file with the same name and other contents gets a new name.
 - Ask for the conversation's state and messages.
 - Watch the reply as it is written, a few times a second; once it is complete the saved reply takes
   its place.

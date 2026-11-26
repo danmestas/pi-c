@@ -216,10 +216,11 @@ typedef struct {
         char q[256];
         long at;      /* the history entry shown, -1: none */
     } hs;
-    /* /resume picker, and /trash's of deleted conversations (pick_trash: enter restores) */
+    /* /resume picker, /trash's of deleted conversations (pick_trash: enter restores), and /archived's
+     * of archived ones (pick_archived: a unarchives) */
     char **pick_ids, **pick_rows;
     char *pick_mark; /* rows marked with space, deleted together by d */
-    int npick, pick_at, picking, pick_trash;
+    int npick, pick_at, picking, pick_trash, pick_archived;
     char pick_msg[320];     /* what the last d or u did, under the picker's title */
     char **pick_undo;       /* what the last d deleted, for u */
     int npick_undo;
@@ -241,8 +242,9 @@ typedef struct {
     /* /model's "Add an endpoint": the form's step (EP_*), the field being typed, what was typed
      * before it, and the key while the store opens */
     int ep;
-    char ep_field[1024], ep_name[40], ep_url[256], ep_key[1024], ep_err[256];
+    char ep_field[1024], ep_name[40], ep_url[256], ep_key[1024], ep_user[256], ep_err[256];
     size_t ep_len;
+    int ep_basic; /* the credential is a user (ep_user) and password (ep_key) for HTTP Basic */
     int told_remember; /* the line saying new conversations start on the model has been shown */
     int told_model;    /* the line under the banner saying why this model has been shown */
     int kp_model; /* m at the swap prompt: the model chosen next takes the refused message */
@@ -1260,8 +1262,9 @@ static void draw(app *a) {
         overlay_lines(a, &tail);
     } else if (a->picking) {
         add_fit(&tail, BOLD,
-                a->pick_trash ? "Deleted conversations (up/down, enter: restore, esc):"
-                              : "Resume a conversation (up/down, enter, d: delete, space: mark, esc):",
+                a->pick_trash      ? "Deleted conversations (up/down, enter: restore, esc):"
+                : a->pick_archived ? "Archived conversations (up/down, enter: resume, a: unarchive, esc):"
+                                   : "Resume a conversation (up/down, enter, d: delete, a: archive, space: mark, esc):",
                 a->cols);
         if (a->pick_msg[0]) {
             add_fit(&tail, YELLOW, a->pick_msg, a->cols);
@@ -3245,7 +3248,7 @@ static void pick_free(app *a) {
     free(a->pick_mark);
     a->pick_ids = a->pick_rows = NULL;
     a->pick_mark = NULL;
-    a->npick = a->pick_at = a->picking = a->pick_trash = 0;
+    a->npick = a->pick_at = a->picking = a->pick_trash = a->pick_archived = 0;
 }
 
 static void pick_undo_free(app *a) {
@@ -3375,10 +3378,13 @@ static void pick_tree(app *a, char **parents) {
     free(c.nrows);
 }
 
-/* The picker over the conversations (/resume), or over the deleted ones (TRASH, /trash); closed
- * with a notice when there are none. */
-static void open_list(app *a, int trash) {
-    const char *args[] = {"sessions", trash ? "trash" : "--json", trash ? "--json" : NULL, NULL};
+enum { LIST_RESUME, LIST_TRASH, LIST_ARCHIVED };
+
+/* The picker over the conversations (/resume), the deleted ones (/trash) or the archived ones
+ * (/archived), by MODE; closed with a notice when there are none. */
+static void open_list(app *a, int mode) {
+    int trash = mode == LIST_TRASH;
+    const char *args[] = {"sessions", trash ? "trash" : mode == LIST_ARCHIVED ? "archived" : "--json", mode ? "--json" : NULL, NULL};
     char *out = NULL, **parents = NULL;
     pick_free(a);
     if (run_sync(a, args, &out) == 0) {
@@ -3447,17 +3453,18 @@ static void open_list(app *a, int trash) {
         if (a->pick_msg[0]) {
             notice(a, DIM, "%s", a->pick_msg);
         }
-        notice(a, DIM, trash ? "no deleted conversations" : "no conversations yet");
+        notice(a, DIM, trash ? "no deleted conversations" : mode == LIST_ARCHIVED ? "no archived conversations" : "no conversations yet");
         pick_undo_free(a);
         a->pick_msg[0] = '\0';
         return;
     }
     a->pick_mark = calloc((size_t)a->npick, 1);
     a->pick_trash = trash;
+    a->pick_archived = mode == LIST_ARCHIVED;
     a->picking = 1;
 }
 
-static void open_picker(app *a) { open_list(a, 0); }
+static void open_picker(app *a) { open_list(a, LIST_RESUME); }
 
 /* The conversation pic deleted or restored, from its line "VERB ID  TITLE  ...": 0, or -1. */
 static int done_line(const char *line, const char *verb, char *id, size_t idcap, char *title, size_t tcap) {
@@ -3496,7 +3503,7 @@ static void deleted_current(app *a) {
 /* The picker again after a change, the cursor near where it was (on ID when it is listed). */
 static void pick_reload(app *a, const char *id) {
     int at = a->pick_at;
-    open_list(a, 0);
+    open_list(a, a->pick_archived ? LIST_ARCHIVED : LIST_RESUME);
     if (!a->picking) {
         return;
     }
@@ -3507,6 +3514,27 @@ static void pick_reload(app *a, const char *id) {
 }
 
 /* d in the picker: the marked conversations, or the selected one, deleted; u undoes it. */
+/* a in the picker: the selected conversation archived (in /resume) or unarchived (in /archived). */
+static void pick_archive(app *a) {
+    const char *args[] = {a->pick_archived ? "unarchive" : "archive", a->pick_ids[a->pick_at], NULL};
+    char *out = NULL, *err = NULL, id[64], title[200], why[256] = "";
+    char *at = a->npick > a->pick_at + 1 ? strdup(a->pick_ids[a->pick_at + 1]) : NULL;
+    (void)run_capture(a, args, &out, &err);
+    if (out && done_line(out, a->pick_archived ? "unarchived" : "archived", id, sizeof id, title, sizeof title) == 0) {
+        (void)snprintf(a->pick_msg, sizeof a->pick_msg, a->pick_archived ? "Unarchived \"%s\"." : "Archived \"%s\". /archived lists it.",
+                       *title && strcmp(title, "-") != 0 ? title : id);
+    } else {
+        if (err && *err) {
+            err_line(err, why, sizeof why);
+        }
+        (void)snprintf(a->pick_msg, sizeof a->pick_msg, "%s", why[0] ? why : "nothing changed");
+    }
+    free(out);
+    free(err);
+    pick_reload(a, at);
+    free(at);
+}
+
 static void pick_delete(app *a) {
     const char **args = calloc((size_t)a->npick + 3, sizeof *args);
     char *out = NULL, *err = NULL, id[64], title[200], why[256] = "";
@@ -4518,7 +4546,7 @@ static void model_command(app *a, const char *arg) {
  * credential store under the endpoint's name, so a locked store is opened first, through the
  * login panel's passphrase field. Nothing here changes the model in use or the default. */
 
-enum { EP_NONE, EP_NAME, EP_URL, EP_KEY };
+enum { EP_NONE, EP_NAME, EP_URL, EP_KEY, EP_USER, EP_PASS };
 
 static void ep_clear(app *a) {
     pic_cred_wipe(a->ep_field, sizeof a->ep_field);
@@ -4528,6 +4556,8 @@ static void ep_clear(app *a) {
 static void ep_end(app *a) {
     ep_clear(a);
     pic_cred_wipe(a->ep_key, sizeof a->ep_key);
+    a->ep_user[0] = '\0';
+    a->ep_basic = 0;
     a->ep = EP_NONE;
     a->ep_err[0] = '\0';
 }
@@ -4541,10 +4571,11 @@ static void ep_begin(app *a) {
 /* Asks add_endpoint with what the form holds, then says what came of it. */
 static void ep_save(app *a) {
     char err[512] = "", *n = cl_member("name", a->ep_name), *u = cl_member("url", a->ep_url),
-         *k = a->ep_key[0] ? cl_member("key", a->ep_key) : NULL, *data, *fetch_err, *count;
+         *k = a->ep_key[0] ? cl_member(a->ep_basic ? "password" : "key", a->ep_key) : NULL, *usr = a->ep_basic ? cl_member("user", a->ep_user) : NULL,
+         *data, *fetch_err, *count;
     sqlite3_str *t = sqlite3_str_new(NULL);
     char *members;
-    sqlite3_str_appendf(t, "%s,%s%s%s", n ? n : "", u ? u : "", k ? "," : "", k ? k : "");
+    sqlite3_str_appendf(t, "%s,%s%s%s%s%s", n ? n : "", u ? u : "", usr ? "," : "", usr ? usr : "", k ? "," : "", k ? k : "");
     members = sqlite3_str_finish(t);
     data = cl_ask("add_endpoint", members ? members : "", err, sizeof err);
     if (members) {
@@ -4555,6 +4586,7 @@ static void ep_save(app *a) {
         pic_cred_wipe(k, strlen(k));
     }
     free(k);
+    free(usr);
     free(n);
     free(u);
     pic_cred_wipe(a->ep_key, sizeof a->ep_key);
@@ -4631,6 +4663,22 @@ static void ep_submit(app *a) {
         memcpy(a->ep_key, a->ep_field, a->ep_len + 1);
         ep_clear(a);
         ep_key_done(a);
+    } else if (a->ep == EP_USER) {
+        if (!a->ep_len || a->ep_len >= sizeof a->ep_user || memchr(a->ep_field, ':', a->ep_len)) {
+            (void)snprintf(a->ep_err, sizeof a->ep_err, "the user: not empty, and no ':' in it");
+            return;
+        }
+        memcpy(a->ep_user, a->ep_field, a->ep_len + 1);
+        ep_clear(a);
+        a->ep = EP_PASS;
+    } else if (a->ep == EP_PASS) {
+        if (!a->ep_len || pic_cred_check("the password", a->ep_field, err, sizeof err) != 0) {
+            (void)snprintf(a->ep_err, sizeof a->ep_err, "%s", a->ep_len ? err : "the password: not empty");
+            return;
+        }
+        memcpy(a->ep_key, a->ep_field, a->ep_len + 1);
+        ep_clear(a);
+        ep_key_done(a);
     }
 }
 
@@ -4652,6 +4700,13 @@ static void ep_key_in(app *a, const tui_key *k) {
         break;
     case TUI_KEY_ENTER:
         ep_submit(a);
+        break;
+    case TUI_KEY_TAB: /* at an empty key: sign in with a user and password instead */
+        if (a->ep == EP_KEY && a->ep_len == 0) {
+            a->ep_basic = 1;
+            a->ep = EP_USER;
+            a->ep_err[0] = '\0';
+        }
         break;
     case TUI_KEY_BACKSPACE:
         while (a->ep_len > 0 && ((unsigned char)a->ep_field[a->ep_len - 1] & 0xC0) == 0x80) {
@@ -4685,7 +4740,11 @@ static void ep_lines(app *a, tui_lines *tail) {
         (void)snprintf(line, sizeof line, "URL: %s", a->ep_url);
         add_fit(tail, DIM, line, a->cols);
     }
-    if (a->ep == EP_KEY) {
+    if (a->ep == EP_PASS) {
+        (void)snprintf(line, sizeof line, "User: %s", a->ep_user);
+        add_fit(tail, DIM, line, a->cols);
+    }
+    if (a->ep == EP_KEY || a->ep == EP_PASS) {
         char dots[3 * 48 + 1] = "";
         size_t shown = 0;
         for (size_t i = 0; i < a->ep_len && shown < 48; i++) {
@@ -4694,9 +4753,10 @@ static void ep_lines(app *a, tui_lines *tail) {
             }
         }
         dots[3 * shown] = '\0';
-        (void)snprintf(line, sizeof line, "API key (Enter for none): %s", dots);
+        (void)snprintf(line, sizeof line, a->ep == EP_PASS ? "Password: %s" : "API key (Enter for none, Tab for a user and password): %s", dots);
     } else {
-        (void)snprintf(line, sizeof line, "%s %.*s", a->ep == EP_NAME ? "Name (its models are NAME/MODEL):" : "URL:",
+        (void)snprintf(line, sizeof line, "%s %.*s",
+                       a->ep == EP_NAME ? "Name (its models are NAME/MODEL):" : a->ep == EP_USER ? "User:" : "URL:",
                        (int)a->ep_len, a->ep_field);
     }
     add_fit(tail, "", line, a->cols);
@@ -4705,6 +4765,7 @@ static void ep_lines(app *a, tui_lines *tail) {
     }
     add_fit(tail, DIM,
             a->ep == EP_NAME  ? "enter: next \xc2\xb7 esc: cancel \xc2\xb7 a-z, 0-9, - _ . ; not a provider pic has"
+            : a->ep == EP_USER ? "enter: next \xc2\xb7 esc: cancel \xc2\xb7 sent as HTTP Basic with the password; no ':' in the user"
             : a->ep == EP_URL ? "enter: next \xc2\xb7 esc: cancel \xc2\xb7 the base, such as http://127.0.0.1:8317/v1; pic fetches URL/models"
                               : "enter: save and fetch its models \xc2\xb7 esc: cancel \xc2\xb7 the key is sealed in ~/.pic/pic.sqlite",
             a->cols);
@@ -7729,6 +7790,7 @@ static const struct {
     {"delete", "[ID|NAME]", "delete this conversation, or another (/restore brings it back)"},
     {"restore", "[ID|NAME]", "bring back the conversation deleted last, or that one"},
     {"trash", "", "list deleted conversations; enter restores one"},
+    {"archived", "", "list archived conversations; enter resumes one, a unarchives it"},
     {"name", "NAME", "name this conversation"},
     {"session", "", "show this conversation's info and stats"},
     {"fork", "[ENTRY]", "pick an earlier message to branch from (or give an ENTRY, see /log)"},
@@ -10295,7 +10357,9 @@ static void app_command(app *a, char *line) {
     } else if (strcmp(line, "/restore") == 0) {
         trash_restore(a, arg);
     } else if (strcmp(line, "/trash") == 0) {
-        open_list(a, 1);
+        open_list(a, LIST_TRASH);
+    } else if (strcmp(line, "/archived") == 0) {
+        open_list(a, LIST_ARCHIVED);
     } else if (strcmp(line, "/model") == 0) {
         model_command(a, arg);
     } else if (strcmp(line, "/copy") == 0) {
@@ -11390,15 +11454,18 @@ static void on_key(app *a, tui_key *k) {
             free(id);
         } else if (k->kind == TUI_KEY_ESC || k->kind == TUI_KEY_CTRL_C) {
             pick_close(a);
-        } else if (!a->pick_trash && k->kind == TUI_KEY_CHAR && strcmp(k->text, " ") == 0 && a->pick_mark) {
+        } else if (!a->pick_trash && k->kind == TUI_KEY_CHAR && strcmp(k->text, "a") == 0) {
+            pick_archive(a);
+        } else if (!a->pick_trash && !a->pick_archived && k->kind == TUI_KEY_CHAR && strcmp(k->text, " ") == 0 && a->pick_mark) {
             a->pick_mark[a->pick_at] = !a->pick_mark[a->pick_at];
             if (a->pick_at + 1 < a->npick) {
                 a->pick_at++;
             }
-        } else if (!a->pick_trash && ((k->kind == TUI_KEY_CHAR && strcmp(k->text, "d") == 0) || k->kind == TUI_KEY_DELETE ||
-                                      k->kind == TUI_KEY_BACKSPACE)) {
+        } else if (!a->pick_trash && !a->pick_archived &&
+                   ((k->kind == TUI_KEY_CHAR && strcmp(k->text, "d") == 0) || k->kind == TUI_KEY_DELETE ||
+                    k->kind == TUI_KEY_BACKSPACE)) {
             pick_delete(a);
-        } else if (!a->pick_trash && k->kind == TUI_KEY_CHAR && strcmp(k->text, "u") == 0) {
+        } else if (!a->pick_trash && !a->pick_archived && k->kind == TUI_KEY_CHAR && strcmp(k->text, "u") == 0) {
             pick_restore(a);
         }
         return;

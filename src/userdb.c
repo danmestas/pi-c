@@ -215,6 +215,25 @@ static int credential_kinds(sqlite3 *db) {
     return sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
 }
 
+/* A picu_endpoint made before HTTP Basic has no basic_user (the user name of the sealed
+ * user:password; NULL: the endpoint's key is a bearer token). */
+static int endpoint_columns(sqlite3 *db) {
+    sqlite3_stmt *q = NULL;
+    int have = 0;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info('picu_endpoint') WHERE name = 'basic_user'", -1, &q, NULL) !=
+        SQLITE_OK) {
+        return -1;
+    }
+    have = sqlite3_step(q) == SQLITE_ROW;
+    sqlite3_finalize(q);
+    /* two openers may both get here: the loser's "duplicate column" is no failure */
+    if (!have && sqlite3_exec(db, "ALTER TABLE picu_endpoint ADD COLUMN basic_user TEXT", NULL, NULL, NULL) != SQLITE_OK &&
+        sqlite3_errcode(db) != SQLITE_ERROR) {
+        return -1;
+    }
+    return 0;
+}
+
 /* A picu_credential_health made before free checks has no unit (what
  * remaining is counted in) or probed_ms (when a check last ran); one made
  * before the swap prompt ordered keys, no answered_ms (a request's reply
@@ -382,7 +401,7 @@ sqlite3 *pic_userdb(char *err, size_t errcap) {
     if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, pic_platform_get()->vfs) != SQLITE_OK ||
         pic_userdb_settings(db) != 0 || sqlite3_exec(db, "PRAGMA journal_mode=WAL", NULL, NULL, NULL) != SQLITE_OK ||
         pic_sqlar_register(db) != 0 || sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK ||
-        sqlite3_exec(db, schema_more, NULL, NULL, NULL) != SQLITE_OK || credential_kinds(db) != 0 || health_columns(db) != 0 || migrate(db) != 0) {
+        sqlite3_exec(db, schema_more, NULL, NULL, NULL) != SQLITE_OK || credential_kinds(db) != 0 || health_columns(db) != 0 || endpoint_columns(db) != 0 || migrate(db) != 0) {
         if (err) {
             (void)snprintf(err, errcap, "%s: %s", path, db ? sqlite3_errmsg(db) : "cannot open");
         }

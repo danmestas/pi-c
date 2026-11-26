@@ -491,8 +491,9 @@ char *pic_one_line(const char *text, size_t max);
 /* The first line of SESSION's last message along its path (a reply's text, else a prompt), cut to
  * MAX characters; malloc'd, NULL when it has none. */
 char *pic_session_last_line(pic_store *s, const char *session, size_t max);
-int pic_sessions(pic_store *s, FILE *out);
-int pic_sessions_json(pic_store *s, FILE *out);
+/* The conversations, most recent first: those archived (ARCHIVED), or the rest. */
+int pic_sessions(pic_store *s, int archived, FILE *out);
+int pic_sessions_json(pic_store *s, int archived, FILE *out);
 int pic_session_log_json(pic_store *s, const char *session, FILE *out);
 int pic_session_name(pic_store *s, const char *session, const char *name);
 /* A conversation id from an id, a unique prefix or "latest". */
@@ -522,6 +523,20 @@ int pic_session_log(pic_store *s, const char *session, FILE *out);
  * narrow open of a journal only older pics have opened has none: a query falls back without it. */
 #define PIC_STARTED_BY_SQL(S) "coalesce((SELECT o_o.origin FROM pic_session_origin o_o WHERE o_o.session_id = " S ".id), 'person')"
 #define PIC_LISTED_SQL(S) "NOT EXISTS (SELECT 1 FROM pic_trash t_t WHERE t_t.session_id = " S ".id)"
+/* Archived conversations (trash.c): a pic_archive row puts one out of the default lists until it is
+ * unarchived, by command or by its next request. A table of its own, so no schema version; pic_open
+ * makes it, and a narrow open finds it there or not (pic_archive_known). */
+#define PIC_ARCHIVE_TABLE_SQL "CREATE TABLE IF NOT EXISTS pic_archive(session_id TEXT PRIMARY KEY, archived_ms INTEGER NOT NULL);"
+/* In SQL: pic_session row S is archived. Only where the table is known to be there. */
+#define PIC_ARCHIVED_SQL(S) "EXISTS (SELECT 1 FROM pic_archive a_a WHERE a_a.session_id = " S ".id)"
+/* 1 when S's journal has the pic_archive table, else 0. */
+int pic_archive_known(pic_store *s);
+/* Archives (ON) or unarchives SESSION (an id, a unique prefix or a name, among the listed); its id,
+ * title (or "") and when it was archived (0: not) into ID, TITLE and *MS. A repeat is a no-op. 0 or
+ * -1. */
+int pic_archive_set(pic_store *s, const char *session, int on, char *id, size_t idcap, char *title, size_t tcap, long long *ms);
+/* In a write transaction: SESSION, given a request, is archived no more. 0 or -1. */
+int pic_archive_wake(pic_store *s, const char *session);
 /* In SQL: pic_session row S was purged (it resolves no more). */
 #define PIC_PURGED_SQL(S) "EXISTS (SELECT 1 FROM pic_trash t_t WHERE t_t.session_id = " S ".id AND t_t.purged_ms IS NOT NULL)"
 /* Deletes SESSION (an id, a unique prefix or a name); its id and title (or "") into ID and TITLE.
@@ -536,6 +551,9 @@ int pic_trash_list(pic_store *s, int json, FILE *out);
  * another process holds or with a request unfinished; how many in *count. Its own transaction,
  * under each one's lease. */
 int pic_trash_purge(pic_store *s, long long before_ms, long long *count);
+/* Purges deleted conversation SESSION (its id) alone, as pic_trash_purge does; *COUNT 0 when it is
+ * not deleted, or is running or held. 0 or -1. */
+int pic_trash_purge_one(pic_store *s, const char *session, long long *count);
 /* Asks for SESSION to be compacted before its next request (the id joined in out). */
 int pic_compact_request(pic_store *s, const char *session, const char *instructions, char *out, size_t cap);
 /* Pi's compact: SESSION compacted now, outside any request (loop.c); the

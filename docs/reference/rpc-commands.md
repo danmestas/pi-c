@@ -40,6 +40,7 @@ mode](../manual/rpc.md).
 | `get_tree` | the conversation's own path, as a tree |
 | `get_last_assistant_text` | the last reply's text |
 | `set_session_name` | name the conversation |
+| `archive_session`, `unarchive_session` | pic's: `session` (optional; the current conversation): out of the lists until unarchived or sent a message, or back; `data.session`, `data.archived`, `data.archivedMs` ([archiving](../manual/sessions.md#archiving)) |
 | `get_commands` | prompt templates and skills; pic adds a template's `argumentHint` and, given `contextWindow`, `skillsWarning`: what the skill listing's budget cuts |
 | `extension_ui_response` | `id`, and `value`, `confirmed` or `cancelled`: answers the question with that id, as `answer_ask` does ([questions](../manual/questions.md)) |
 | `login` | `provider`: its subscription sign-in in the browser; messages on stderr, the redirect completes it; a locked store is opened with `unlock` first |
@@ -54,7 +55,7 @@ mode](../manual/rpc.md).
 | `get_auth_status` | each stored credential's `provider`, `type`, `label`, `createdAt`, `lastUsedAt`; never a value |
 | `get_providers` | pic's: `data.providers`, every provider pic knows |
 | `get_endpoints` | pic's: `data.endpoints`, each saved endpoint's `name`, `url`, `hasKey`, `models` (`id`, `owned_by`), `fetchedAt` and the last failed fetch's `error` |
-| `add_endpoint` | pic's: `name`, `url` (and `key`, sealed under the name): save it and fetch its models; `data.count`, or `data.error` when the fetch failed (the endpoint is kept) |
+| `add_endpoint` | pic's: `name`, `url` (and `key`, sealed under the name, or `user` and `password`, sealed for HTTP Basic): save it and fetch its models; `data.count`, or `data.error` when the fetch failed (the endpoint is kept) |
 | `remove_endpoint` | pic's: `name`: forget it and its key; `data.removed` |
 | `refresh_endpoints` | pic's: `name` (optional: every one): fetch the lists again; `data.endpoints`, each `name`, `count` and `error` (null when it worked; a failure keeps the old list) |
 | `get_mcp_servers` | pic's: `data.servers`, each MCP server's `name`, `source` (`user`, or the project file), `transport`, `url` or `command`, `cwd`, `headers` and `env` (names only), `description`, `exposure`, `timeout`, `enabled`, `era`, `error`, `listedAt` and `tools` (`name`, `tool`, `readOnly`), as saved; nothing is connected |

@@ -129,6 +129,28 @@ EOF
 "$PIC" --db "$T/j" --workspace "$T/ws" check > /dev/null || fail "trash: integrity"
 printf 'PASS: d deletes in /resume, u undoes it; /restore and /trash bring conversations back\n'
 
+# Archiving in the picker: a archives the selected conversation (out of /resume), /archived lists
+# the archived ones, and a there unarchives one; the last one gone closes that picker.
+drive archive <<'EOF'
+expect pic fake/m
+send /resume\r
+expect a: archive
+expect   1  wait for me
+send a
+expect Archived "wait for me". /archived lists it.
+send \x1b
+send /archived\r
+expect Archived conversations (up/down, enter: resume, a: unarchive, esc):
+expect   1  wait for me
+send a
+expect Unarchived "wait for me".
+expect no archived conversations
+send \x04\x04
+EOF
+[ -z "$("$PIC" --db "$T/j" --workspace "$T/ws" sessions archived)" ] || fail "archive: still archived"
+[ "$("$PIC" --db "$T/j" --workspace "$T/ws" sessions | wc -l | tr -d ' ')" = 2 ] || fail "archive: not both listed"
+printf 'PASS: a archives in /resume; /archived lists them and a unarchives\n'
+
 # Quitting while a request is stuck: Ctrl-C twice leaves promptly, the
 # request is cancelled and the journal is whole.
 drive quit <<'EOF2'

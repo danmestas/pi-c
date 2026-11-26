@@ -19,5 +19,7 @@ if [ "$rc" = 0 ]; then
 else
     printf 'FAIL %-16s %3ss (exit %s), log %s:\n' "$name" "$secs" "$rc" "$log"
     cat "$log"
+    # The forge shows a log's end: repeat what failed there.
+    grep -E '^(FAIL|not ok)' "$log" | tail -5 | sed "s/^/$name: /"
 fi
 exit "$rc"

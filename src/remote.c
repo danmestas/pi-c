@@ -3,6 +3,7 @@
  * and writes whole records to a pipe, never touching SQLite; the loop waits on that pipe and a
  * 100 ms tick, as pic attach does, and does the handshakes, the sessions and the posting; every
  * read or write of a journal or the user database is a job a worker runs (docs/dev/remote.md). */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -1695,8 +1696,9 @@ typedef struct {
     int jx;
     char id[64];
     char *name, *title, *preview;
-    long long ms, seq;
-    int running, attention, loops, asks;
+    long long ms, seq, started; /* last activity, last entry, when it began (created_ms) */
+    long long deleted_ms;        /* when it was deleted (in the trash, not purged); 0: not */
+    int running, attention, loops, asks, archived;
 } rmt_item;
 
 typedef struct {
@@ -1772,6 +1774,24 @@ typedef struct {
     char *answer;      /* CMD_DONE: the response line a repeat of the key gets again */
 } rmt_cmd;
 
+/* A file a phone is sending (rmt_upload_msg): the part file's state, the lane's (only the upload's
+ * jobs touch it), and the loop's bookkeeping. */
+typedef struct {
+    int dirfd, fd;
+    char part[128];
+    long long written;
+    char why[160]; /* the first failure, "" for none */
+} rmt_upfile;
+
+#define RMT_UPLOADS_OPEN 4 /* files one device sends at once */
+
+typedef struct {
+    char id[48], name[129];
+    int jx;
+    long long size, next_n, last_ms;
+    rmt_upfile *f;
+} rmt_upload;
+
 /* A model or thinking level a phone chose for a conversation's next request (set_model,
  * set_thinking_level): held here, as pic --mode rpc holds its own, until a request starts with it. */
 typedef struct {
@@ -1799,6 +1819,8 @@ typedef struct {
     int follow_now;
     /* the conversation list it asked for */
     int want_list;
+    int list_archived; /* it asked for the archived conversations too */
+    int list_trash;    /* and for the deleted ones */
     long long want_list_ms;
     char *list_sent;
     int seen_job;   /* its seen_ms is being written */
@@ -1823,6 +1845,14 @@ typedef struct {
         long long ms;
     } pushed[16];             /* the last notification per conversation */
     long long seen_wr_ms;     /* when seen_ms was last written (monotonic) */
+    /* files it is sending, its day's bytes, and the last files it finished (a repeat of upload_end) */
+    rmt_upload uploads[RMT_UPLOADS_OPEN];
+    int nuploads;
+    long long up_quota, up_since;
+    struct {
+        char id[48], path[160];
+    } upsaid[8];
+    unsigned upsaid_at;
 } rmt_dev;
 
 /* One notification on its way, and what came of it. */
@@ -1880,6 +1910,7 @@ static int rmt_tally_due(rmt_tally *t) {
  * statement is interrupted and the phone is told busy. */
 #define RMT_MESSAGE_STEPS 50000000LL
 #define RMT_MESSAGE_MS 2000
+#define RMT_PURGE_MS 30000 /* a purge is one transaction under the conversation's lease: let it finish */
 
 typedef struct rmt_state rmt_state;
 typedef struct rmt_job rmt_job;
@@ -3084,9 +3115,10 @@ static int rmt_item_cmp(const void *a, const void *b) {
     return x->ms < y->ms ? 1 : x->ms > y->ms ? -1 : 0;
 }
 
-/* A journal's conversations for the list, newest first, with FILTER (SQL) on s: id, name, last
- * activity, running, last seq, title, attention, loops. */
-#define RMT_LIST_SQL(FILTER)                                                                                         \
+/* A journal's conversations for the list, newest first: id, name, last activity, running, last
+ * seq, title, attention, loops, start, archived, deleted, with ARCH (SQL) whether s is archived;
+ * then " FROM pic_session s WHERE 1", the filters, and RMT_LIST_TAIL. */
+#define RMT_LIST_HEAD(ARCH)                                                                                          \
     "SELECT s.id, coalesce(s.name, ''), s.updated_ms,"                                                               \
     " EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = s.id AND u.status = 'admitted'),"                  \
     /* its newest entry: the head the store keeps, not a walk of pic_entry */                                     \
@@ -3097,8 +3129,10 @@ static int rmt_item_cmp(const void *a, const void *b) {
     "  ORDER BY u.id DESC LIMIT 1), 0)"                                                                              \
     /* or a loop of it needs a person; and how many loops it has */                                                  \
     " OR EXISTS (SELECT 1 FROM pic_wake w WHERE w.session_id = s.id AND w.state = 'needs'),"                         \
-    " (SELECT count(*) FROM pic_wake w WHERE w.session_id = s.id AND w.state != 'ended')"                            \
-    " FROM pic_session s WHERE " PIC_LISTED_SQL("s") FILTER " ORDER BY s.updated_ms DESC LIMIT ?"
+    " (SELECT count(*) FROM pic_wake w WHERE w.session_id = s.id AND w.state != 'ended'),"                           \
+    " s.created_ms, " ARCH ", coalesce((SELECT t_t.deleted_ms FROM pic_trash t_t WHERE t_t.session_id = s.id), 0)" \
+    " FROM pic_session s WHERE 1"
+#define RMT_LIST_TAIL " ORDER BY s.updated_ms DESC LIMIT ?"
 
 static void rmt_items_free(rmt_item *items, size_t n) {
     for (size_t i = 0; i < n; i++) {
@@ -3146,37 +3180,68 @@ static int rmt_list_build(rmt_journal *j, int i, size_t most, long long budget_m
         rmt_budget_now->inner = deadline;
     }
     /* a person's alone: not an agent's, a loop's or a headless run's; a journal no pic of this
-     * build has opened says nothing of origins, and is a person's */
-    if (sqlite3_prepare_v2(j->s.db, RMT_LIST_SQL(" AND " PIC_STARTED_BY_SQL("s") " IN ('person', 'phone')"), -1, &q, NULL) !=
-            SQLITE_OK &&
-        (sqlite3_finalize(q), q = NULL, sqlite3_prepare_v2(j->s.db, RMT_LIST_SQL(""), -1, &q, NULL)) != SQLITE_OK) {
-        rc = -1;
-    }
-    if (rc == 0) {
-        sqlite3_bind_int64(q, 1, (sqlite3_int64)most);
-        while ((step = sqlite3_step(q)) == SQLITE_ROW) {
-            rmt_item *it;
-            if (*n == cap) {
-                rmt_item *grown = realloc(*items, (cap = cap ? cap * 2 : 64) * sizeof *grown);
-                if (!grown) {
-                    rc = -1;
-                    break;
-                }
-                *items = grown;
+     * build has opened says nothing of origins, and is a person's. The listed, the archived and the
+     * deleted (not purged) MOST each, so neither crowds the rest out; a journal without
+     * pic_archive has no archived ones. */
+    {
+        int arch = pic_archive_known(&j->s);
+        static const char *const passes[] = {
+            " AND " PIC_LISTED_SQL("s") " AND NOT " PIC_ARCHIVED_SQL("s"),
+            " AND " PIC_LISTED_SQL("s") " AND " PIC_ARCHIVED_SQL("s"),
+            " AND NOT " PIC_LISTED_SQL("s") " AND NOT " PIC_PURGED_SQL("s"),
+            " AND " PIC_LISTED_SQL("s"), /* without pic_archive: the first pass's */
+        };
+        for (int pass = 0; rc == 0 && pass < 3; pass++) {
+            const char *head = arch ? RMT_LIST_HEAD(PIC_ARCHIVED_SQL("s")) : RMT_LIST_HEAD("0");
+            const char *which = arch || pass == 2 ? passes[pass] : pass == 0 ? passes[3] : NULL;
+            if (!which) {
+                continue;
             }
-            it = &(*items)[(*n)++];
-            memset(it, 0, sizeof *it);
-            it->jx = i;
-            (void)snprintf(it->id, sizeof it->id, "%s", (const char *)sqlite3_column_text(q, 0));
-            it->name = strdup((const char *)sqlite3_column_text(q, 1));
-            it->ms = sqlite3_column_int64(q, 2);
-            it->running = sqlite3_column_int(q, 3);
-            it->seq = sqlite3_column_int64(q, 4);
-            it->title = sqlite3_column_type(q, 5) == SQLITE_NULL ? NULL : strdup((const char *)sqlite3_column_text(q, 5));
-            it->attention = sqlite3_column_int(q, 6);
-            it->loops = sqlite3_column_int(q, 7);
+            char *sql = sqlite3_mprintf("%s AND %s IN ('person', 'phone')%s%s", head, PIC_STARTED_BY_SQL("s"), which, RMT_LIST_TAIL);
+            if (!sql || sqlite3_prepare_v2(j->s.db, sql, -1, &q, NULL) != SQLITE_OK) {
+                sqlite3_finalize(q);
+                q = NULL;
+                sqlite3_free(sql);
+                sql = sqlite3_mprintf("%s%s%s", head, which, RMT_LIST_TAIL);
+                if (!sql || sqlite3_prepare_v2(j->s.db, sql, -1, &q, NULL) != SQLITE_OK) {
+                    rc = -1;
+                }
+            }
+            sqlite3_free(sql);
+            if (rc != 0) {
+                break;
+            }
+            sqlite3_bind_int64(q, 1, (sqlite3_int64)most);
+            while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+                rmt_item *it;
+                if (*n == cap) {
+                    rmt_item *grown = realloc(*items, (cap = cap ? cap * 2 : 64) * sizeof *grown);
+                    if (!grown) {
+                        rc = -1;
+                        break;
+                    }
+                    *items = grown;
+                }
+                it = &(*items)[(*n)++];
+                memset(it, 0, sizeof *it);
+                it->jx = i;
+                (void)snprintf(it->id, sizeof it->id, "%s", (const char *)sqlite3_column_text(q, 0));
+                it->name = strdup((const char *)sqlite3_column_text(q, 1));
+                it->ms = sqlite3_column_int64(q, 2);
+                it->running = sqlite3_column_int(q, 3);
+                it->seq = sqlite3_column_int64(q, 4);
+                it->title = sqlite3_column_type(q, 5) == SQLITE_NULL ? NULL : strdup((const char *)sqlite3_column_text(q, 5));
+                it->attention = sqlite3_column_int(q, 6);
+                it->loops = sqlite3_column_int(q, 7);
+                it->started = sqlite3_column_int64(q, 8);
+                it->deleted_ms = sqlite3_column_int64(q, 10);
+                it->archived = !it->deleted_ms && sqlite3_column_int(q, 9); /* deleted is what it is */
+            }
+            rc = rc == 0 && step == SQLITE_DONE ? 0 : -1;
+            rmt_list_steps += sqlite3_stmt_status(q, SQLITE_STMTSTATUS_VM_STEP, 0);
+            sqlite3_finalize(q);
+            q = NULL;
         }
-        rc = rc == 0 && step == SQLITE_DONE ? 0 : -1;
     }
     rmt_list_steps += q ? sqlite3_stmt_status(q, SQLITE_STMTSTATUS_VM_STEP, 0) : 0;
     sqlite3_finalize(q);
@@ -3244,8 +3309,11 @@ static int rmt_list_build(rmt_journal *j, int i, size_t most, long long budget_m
 /* The sessions message: the 50 most recently active conversations across the journals, every
  * workspace and those that cannot be read, from each journal's part (built by its tick jobs). With
  * ONLY (a journal's index), every conversation of that workspace alone, as
- * {"workspace":W,"sessions":[...]}, from OWN and OWNH, which it takes. On the loop. */
-static char *rmt_list(rmt_state *st, int only, rmt_item *own, size_t nown, rmt_helpers *ownh, size_t nownh) {
+ * {"workspace":W,"sessions":[...]}, from OWN and OWNH, which it takes. ARCHIVED: archived
+ * conversations too, each marked "archived":true; TRASH: deleted ones too, each marked "deleted":true
+ * with deletedMs; without them they are left out. On the loop. */
+static char *rmt_list(rmt_state *st, int only, rmt_item *own, size_t nown, rmt_helpers *ownh, size_t nownh, int archived,
+                      int trash) {
     rmt_item *items = NULL;
     size_t n = 0, cap = 0, most = only >= 0 ? 2000 : RMT_LIST;
     rmt_buf b = {NULL, 0, 0};
@@ -3268,16 +3336,30 @@ static char *rmt_list(rmt_state *st, int only, rmt_item *own, size_t nown, rmt_h
                 items = grown;
             }
             for (size_t k = 0; k < j->nli; k++) { /* the journal's own, borrowed: freed with its part */
+                if ((j->li[k].archived && !archived) || (j->li[k].deleted_ms && !trash)) {
+                    continue;
+                }
                 items[n] = j->li[k];
                 items[n++].jx = i;
             }
         }
     }
+    if (only >= 0) { /* one workspace's, built with its archived and deleted ones */
+        size_t k = 0;
+        for (size_t i = 0; i < n; i++) {
+            if ((!items[i].archived || archived) && (!items[i].deleted_ms || trash)) {
+                rmt_item t = items[k];
+                items[k++] = items[i];
+                items[i] = t;
+            }
+        }
+        n = k; /* the rest are still freed with OWN */
+    }
     if (n) {
         qsort(items, n, sizeof *items, rmt_item_cmp);
     }
     for (size_t i = 0; i < n && i < most; i++) {
-        char *sess = NULL, ms[32], seq[32], *one, wname[256], loops[16], nhelp[16] = "0", nasks[16];
+        char *sess = NULL, ms[32], seq[32], *one, wname[256], loops[16], nhelp[16] = "0", nasks[16], started[32], dms[32];
         rmt_journal *j = st->js[items[i].jx];
         size_t rn = strlen(j->real);
         for (int h = 0; h < st->njs; h++) { /* a helper may run in any journal */
@@ -3301,15 +3383,19 @@ static char *rmt_list(rmt_state *st, int only, rmt_item *own, size_t nown, rmt_h
         (void)snprintf(seq, sizeof seq, "%lld", items[i].seq);
         (void)snprintf(loops, sizeof loops, "%d", items[i].loops);
         (void)snprintf(nasks, sizeof nasks, "%d", items[i].asks);
+        (void)snprintf(started, sizeof started, "%lld", items[i].started);
+        (void)snprintf(dms, sizeof dms, "%lld", items[i].deleted_ms);
         /* a question waiting on the person is attention, running or not: "Needs you" */
         one = rmt_q("SELECT json_patch(json_object('session', ?1, 'name', ?2, 'workspace', ?3, 'lastMs', CAST(?4 AS INTEGER),"
-                    " 'running', json(?5), 'seq', CAST(?6 AS INTEGER)), json_object('title', ?7, 'preview', ?8, 'state', ?9,"
-                    " 'workspaceName', ?10, 'loops', nullif(CAST(?11 AS INTEGER), 0), 'helpers', nullif(CAST(?12 AS INTEGER), 0),"
-                    " 'asks', nullif(CAST(?13 AS INTEGER), 0)))",
-                    13, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq,
+                    " 'startedMs', CAST(?14 AS INTEGER), 'running', json(?5), 'seq', CAST(?6 AS INTEGER)), json_object('title', ?7,"
+                    " 'preview', ?8, 'state', ?9, 'workspaceName', ?10, 'loops', nullif(CAST(?11 AS INTEGER), 0), 'helpers',"
+                    " nullif(CAST(?12 AS INTEGER), 0), 'asks', nullif(CAST(?13 AS INTEGER), 0), 'archived', CASE WHEN ?15 = '1'"
+                    " THEN json('true') END, 'deleted', CASE WHEN ?16 != '0' THEN json('true') END, 'deletedMs',"
+                    " nullif(CAST(?16 AS INTEGER), 0)))",
+                    16, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq,
                     items[i].title, items[i].preview,
                     items[i].asks ? "attention" : items[i].running ? "running" : items[i].attention ? "attention" : "idle", wname,
-                    loops, nhelp, nasks);
+                    loops, nhelp, nasks, started, items[i].archived ? "1" : "0", dms);
         if (one) {
             if (b.len > 1) {
                 (void)rmt_buf_add(&b, ",", 1);
@@ -4181,6 +4267,55 @@ static int rmt_prompt_images(const char *payload, char **json, char *why, size_t
     return rc;
 }
 
+static int rmt_uploads_dir(const char *workspace, char *why, size_t cap);
+static int rmt_upload_name_ok(const char *name);
+
+/* A prompt's files (payload.files, at most 16): each an upload of J's workspace,
+ * ".pic/uploads/NAME", there now. TEXT with a line "[attached: PATH]" for each appended,
+ * malloc'd (TEXT alone when there are none); NULL with WHY when one is not. On the lane. */
+static char *rmt_prompt_files(rmt_journal *j, const char *payload, const char *text, char *why, size_t cap) {
+    char *t = rmt_q("SELECT json_type(?1, '$.files')", 1, payload);
+    sqlite3_stmt *q = NULL;
+    sqlite3_str *b;
+    int dir = -1, n = 0, ok = 1;
+    if (!t || strcmp(t, "null") == 0) {
+        free(t);
+        return strdup(text);
+    }
+    if (strcmp(t, "array") != 0 || sqlite3_prepare_v2(rmt_mem(), "SELECT value, type FROM json_each(?1, '$.files')", -1, &q, NULL) != SQLITE_OK) {
+        free(t);
+        sqlite3_finalize(q);
+        (void)snprintf(why, cap, "files is an array of uploads, .pic/uploads/NAME");
+        return NULL;
+    }
+    free(t);
+    b = sqlite3_str_new(NULL);
+    sqlite3_str_appendall(b, text);
+    sqlite3_bind_text(q, 1, payload, -1, SQLITE_STATIC);
+    while (ok && sqlite3_step(q) == SQLITE_ROW) {
+        const char *v = (const char *)sqlite3_column_text(q, 0), *ty = (const char *)sqlite3_column_text(q, 1);
+        struct stat sb;
+        ok = ++n <= 16 && ty && strcmp(ty, "text") == 0 && v && strncmp(v, ".pic/uploads/", 13) == 0 && rmt_upload_name_ok(v + 13) &&
+             (dir >= 0 || (dir = rmt_uploads_dir(j->workspace, why, cap)) >= 0) &&
+             fstatat(dir, v + 13, &sb, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(sb.st_mode);
+        if (ok) {
+            sqlite3_str_appendf(b, "%s[attached: %s]", n == 1 ? "\n\n" : "\n", v);
+        }
+    }
+    sqlite3_finalize(q);
+    if (dir >= 0) {
+        close(dir);
+    }
+    {
+        char *got = sqlite3_str_finish(b), *out = got && ok ? strdup(got) : NULL;
+        sqlite3_free(got);
+        if (!ok) {
+            (void)snprintf(why, cap, "a prompt's files are files uploaded to this workspace, .pic/uploads/NAME (at most 16)");
+        }
+        return out;
+    }
+}
+
 /* A prompt to start as a keyed admission and a detached run, for the loop to fork: its model,
  * thinking level and key, and its images in a file no one else can open (gone when it closes).
  * FRESH: CONV is a new conversation's id. On the lane. */
@@ -4235,13 +4370,19 @@ static void rmt_prompt(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     rmt_env *e = &c->e;
     char *text = rmt_q("SELECT CASE json_type(?1, '$.message') WHEN 'text' THEN json_extract(?1, '$.message') END", 1, e->payload);
     char *behavior = rmt_q("SELECT json_extract(?1, '$.streamingBehavior')", 1, e->payload);
-    char *images = NULL, why[256], conv[64];
+    char *images = NULL, why[256], conv[64], *full = NULL;
     int imgs = rmt_prompt_images(e->payload, &images, why, sizeof why);
     (void)snprintf(c->row, sizeof c->row, "rc:%s:%s", jb->idb, e->key);
+    if (imgs >= 0 && text && (*text || imgs) && (full = rmt_prompt_files(j, e->payload, text, why, sizeof why))) {
+        free(text);
+        text = full;
+    }
     if (imgs < 0) {
         rmt_out_error(jb, e->key, "bad_command", why);
     } else if (!text || (!*text && !imgs)) {
         rmt_out_error(jb, e->key, "bad_command", "a prompt needs its message");
+    } else if (!full) {
+        rmt_out_error(jb, e->key, "bad_command", why);
     } else if (rmt_admitted(&j->s, c->row, conv)) { /* a second admission with the key reports the first */
         rmt_out(jb, rmt_prompt_ok(j->path, e->key, conv));
     } else if (c->known) {
@@ -4273,15 +4414,21 @@ static void rmt_fresh(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     char *text = strcmp(t, "prompt") == 0
                      ? rmt_q("SELECT CASE json_type(?1, '$.message') WHEN 'text' THEN json_extract(?1, '$.message') END", 1, e->payload)
                      : NULL;
-    char why[256], conv[64], *images = NULL;
+    char why[256], conv[64], *images = NULL, *full = NULL;
     int imgs = strcmp(t, "prompt") == 0 ? rmt_prompt_images(e->payload, &images, why, sizeof why) : 0;
     (void)snprintf(c->row, sizeof c->row, "rc:%s:%s", jb->idb, e->key);
+    if (imgs >= 0 && text && (*text || imgs) && (full = rmt_prompt_files(j, e->payload, text, why, sizeof why))) {
+        free(text);
+        text = full;
+    }
     if (strcmp(t, "prompt") != 0) {
         rmt_out_error(jb, e->key, "bad_command", "a new conversation starts with a prompt");
     } else if (imgs < 0) {
         rmt_out_error(jb, e->key, "bad_command", why);
     } else if (!text || (!*text && !imgs)) {
         rmt_out_error(jb, e->key, "bad_command", "a prompt needs its message");
+    } else if (!full) {
+        rmt_out_error(jb, e->key, "bad_command", why);
     } else if (rmt_admitted(&j->s, c->row, conv)) {
         rmt_out(jb, rmt_prompt_ok(j->path, e->key, conv));
     } else if (!c->known) {
@@ -4539,6 +4686,55 @@ static void rmt_trash(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     free(line);
 }
 
+/* purge_session (pic's own): a deleted conversation emptied for good now, as pic sessions empty-trash
+ * does for each; one not deleted is refused, as is one running or held. */
+static void rmt_purge(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
+    rmt_env *e = &c->e;
+    sqlite3_stmt *q = NULL;
+    long long count = 0;
+    int deleted = 0;
+    char *line;
+    if (sqlite3_prepare_v2(j->s.db, "SELECT 1 FROM pic_trash WHERE session_id = ?1 AND purged_ms IS NULL", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, c->conv, -1, SQLITE_STATIC);
+        deleted = sqlite3_step(q) == SQLITE_ROW;
+    }
+    sqlite3_finalize(q);
+    if (!deleted) {
+        line = rmt_pi_response(e->payload, e->ptype, 0, NULL, "Delete it first");
+    } else if (pic_trash_purge_one(&j->s, c->conv, &count) != 0) {
+        rmt_out_error(jb, e->key, rmt_busy(&j->s) ? "busy" : "failed", rmt_busy(&j->s) ? RMT_BUSY_TEXT : j->s.err);
+        return;
+    } else if (count == 0) {
+        line = rmt_pi_response(e->payload, e->ptype, 0, NULL, "It is running or open in a pic. Stop it, then purge it.");
+    } else {
+        line = rmt_pi_response(e->payload, e->ptype, 1, NULL, NULL);
+    }
+    rmt_out_response(jb, e->key, line);
+    free(line);
+}
+
+/* archive_session and unarchive_session (pic's own): the conversation out of the lists until it is
+ * unarchived, or by its next request; data {session, archived, archivedMs}. A repeat answers the
+ * same. */
+static void rmt_archive(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
+    rmt_env *e = &c->e;
+    char id[64], title[160], *line, *data = NULL, ms[32];
+    long long when = 0;
+    int on = strcmp(e->ptype, "archive_session") == 0;
+    if (pic_archive_set(&j->s, c->conv, on, id, sizeof id, title, sizeof title, &when) != 0) {
+        rmt_out_error(jb, e->key, rmt_busy(&j->s) ? "busy" : "failed", rmt_busy(&j->s) ? RMT_BUSY_TEXT : j->s.err);
+        return;
+    }
+    (void)snprintf(ms, sizeof ms, "%lld", when);
+    data = rmt_q("SELECT json_object('session', ?1 || '/' || ?2, 'archived', json(iif(?3 != '0', 'true', 'false')), 'archivedMs',"
+                 " CASE WHEN ?3 != '0' THEN CAST(?3 AS INTEGER) END)",
+                 3, j->path, id, ms);
+    line = data ? rmt_pi_response_keep(e->payload, e->ptype, data) : rmt_pi_response(e->payload, e->ptype, 0, NULL, "out of memory");
+    rmt_out_response(jb, e->key, line);
+    free(line);
+    free(data);
+}
+
 /* The command answer {id, value}, sent under the key ask-ID: the ask of the conversation answered,
  * first writer wins. data {result: answered, already_answered or expired, id, value, by} with the
  * answer that stands. A repeat of the key (or of the device's own answer) gets the same result:
@@ -4648,6 +4844,10 @@ static void rmt_cmd_run(rmt_job *jb) {
         rmt_compact(jb, j, c);
     } else if (strcmp(t, "delete_session") == 0 || strcmp(t, "restore_session") == 0) {
         rmt_trash(jb, j, c);
+    } else if (strcmp(t, "archive_session") == 0 || strcmp(t, "unarchive_session") == 0) {
+        rmt_archive(jb, j, c);
+    } else if (strcmp(t, "purge_session") == 0) {
+        rmt_purge(jb, j, c);
     } else if (strcmp(t, "answer") == 0) {
         rmt_answer(jb, j, c);
     } else if (rmt_asked(t)) {
@@ -5041,7 +5241,8 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
               strcmp(t, "check_credentials") == 0 || strcmp(t, "get_profiles") == 0 || strcmp(t, "set_model") == 0 ||
               strcmp(t, "set_session_name") == 0 || strcmp(t, "set_credential") == 0 || strcmp(t, "set_thinking_level") == 0 ||
               strcmp(t, "compact") == 0 ||
-              strcmp(t, "delete_session") == 0 || strcmp(t, "restore_session") == 0 || strcmp(t, "get_wakes") == 0 ||
+              strcmp(t, "delete_session") == 0 || strcmp(t, "restore_session") == 0 || strcmp(t, "archive_session") == 0 ||
+              strcmp(t, "unarchive_session") == 0 || strcmp(t, "purge_session") == 0 || strcmp(t, "get_wakes") == 0 ||
               strcmp(t, "pause_wake") == 0 || strcmp(t, "resume_wake") == 0 || strcmp(t, "stop_wake") == 0 ||
               strcmp(t, "pause_wakes") == 0 || strcmp(t, "approve_wake") == 0 || strcmp(t, "decline_wake") == 0 ||
               strcmp(t, "answer") == 0)) {
@@ -5073,7 +5274,7 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
         return;
     }
     jb->user = user;
-    jb->budget_ms = RMT_MESSAGE_MS;
+    jb->budget_ms = strcmp(t, "purge_session") == 0 ? RMT_PURGE_MS : RMT_MESSAGE_MS;
     (void)snprintf(jb->key, sizeof jb->key, "%s", c->e.key);
     jb->line = strdup(c->e.payload);
     (void)snprintf(jb->answering, sizeof jb->answering, "command %s", t);
@@ -5785,6 +5986,7 @@ static void rmt_repair(rmt_state *st, rmt_dev *d, rmt_env *e) {
 }
 
 static void rmt_unpair_device(rmt_state *st, int di, int tell);
+static void rmt_rename(rmt_state *st, rmt_dev *d, const rmt_env *e);
 static void rmt_offer_tell(rmt_state *st);
 static void rmt_offer_ask(rmt_state *st, int di);
 static void rmt_offer_answer(rmt_state *st, int di, int yes, const char *code);
@@ -5799,6 +6001,8 @@ typedef struct {
     size_t nli;
     rmt_helpers *lh;
     size_t nlh;
+    int archived; /* the archived ones too, marked */
+    int trash;    /* the deleted ones too, marked */
 } rmt_listjob;
 
 static void rmt_listjob_drop(void *p) {
@@ -5825,7 +6029,7 @@ static void rmt_listjob_done(rmt_state *st, rmt_job *jb) {
     rmt_listjob *l = jb->ctx;
     rmt_dev *d = rmt_job_dev(st, jb);
     if (d) {
-        rmt_send_free(st, d, rmt_list(st, jb->jx, l->li, l->nli, l->lh, l->nlh)); /* takes them */
+        rmt_send_free(st, d, rmt_list(st, jb->jx, l->li, l->nli, l->lh, l->nlh, l->archived, l->trash)); /* takes them */
         l->li = NULL;
         l->lh = NULL;
         l->nli = l->nlh = 0;
@@ -6083,6 +6287,434 @@ static void rmt_fetch(rmt_state *st, rmt_dev *d, const rmt_env *e) {
     free(v);
 }
 
+
+/* ---- files from the phone (#109) ------------------------------------------------------------ */
+
+/* A file's bytes go up in chunks to <workspace>/.pic/uploads: each step is a job on the
+ * workspace's lane, so the chunks are written in order and the loop never touches the disk. The
+ * part file is .part-DEVICE-ID beside the uploads until upload_end checks its size and sha256,
+ * fsyncs it, and links it to its name (NAME, else NAME-2 and on when another file has that name;
+ * the same bytes under that name are that file). */
+#define RMT_UPLOAD_MAX (25LL << 20)     /* a file's bytes */
+#define RMT_UPLOAD_CHUNK (512u << 10)   /* a chunk's decoded bytes */
+#define RMT_UPLOAD_QUOTA (256LL << 20)  /* a device's bytes in a day */
+#define RMT_UPLOAD_IDLE_MS 300000LL     /* an upload with no chunk this long is given up */
+#define RMT_UPLOAD_NAME 128
+
+/* <workspace>/.pic/uploads, made when missing, opened with no symbolic link at .pic or uploads:
+ * a descriptor, or -1 with WHY. */
+static int rmt_uploads_dir(const char *workspace, char *why, size_t cap) {
+    int ws = open(workspace, O_RDONLY | O_DIRECTORY | O_CLOEXEC), pic = -1, up = -1;
+    if (ws >= 0 && (mkdirat(ws, ".pic", 0700) == 0 || errno == EEXIST) &&
+        (pic = openat(ws, ".pic", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) >= 0 &&
+        (mkdirat(pic, "uploads", 0700) == 0 || errno == EEXIST)) {
+        up = openat(pic, "uploads", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    }
+    if (up < 0) {
+        (void)snprintf(why, cap, "cannot open the workspace's .pic/uploads: %s", strerror(errno));
+    }
+    if (pic >= 0) {
+        close(pic);
+    }
+    if (ws >= 0) {
+        close(ws);
+    }
+    return up;
+}
+
+/* Whether NAME may be an uploaded file's name: one path component, no leading dot, no control
+ * characters, text pic shows as it is, 1 to RMT_UPLOAD_NAME bytes. */
+static int rmt_upload_name_ok(const char *name) {
+    char clean[RMT_UPLOAD_NAME + 1];
+    size_t n = strlen(name);
+    if (n == 0 || n > RMT_UPLOAD_NAME || name[0] == '.' || strchr(name, '/') || strchr(name, '\\')) {
+        return 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if ((unsigned char)name[i] < 0x20 || name[i] == 0x7f) {
+            return 0;
+        }
+    }
+    memcpy(clean, name, n + 1);
+    rmt_name_clean(clean);
+    return strcmp(clean, name) == 0;
+}
+
+/* FD's bytes (at most RMT_UPLOAD_MAX) hashed into HEX (65 bytes). 0, or -1. */
+static int rmt_upload_sha(int fd, char hex[65]) {
+    struct stat sb;
+    unsigned char *buf, sum[32];
+    size_t at = 0;
+    if (fstat(fd, &sb) != 0 || sb.st_size > RMT_UPLOAD_MAX || !(buf = malloc((size_t)sb.st_size + 1))) {
+        return -1;
+    }
+    while (at < (size_t)sb.st_size) {
+        ssize_t r = pread(fd, buf + at, (size_t)sb.st_size - at, (off_t)at);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            free(buf);
+            return -1;
+        }
+        at += (size_t)r;
+    }
+    pic_noise_sha256(sum, buf, at, NULL, 0);
+    free(buf);
+    rmt_hex(sum, 32, hex);
+    return 0;
+}
+
+typedef struct {
+    rmt_upfile *f;
+    char id[48], name[RMT_UPLOAD_NAME + 1], sha[65];
+    long long size;
+    char *data;     /* a chunk's base64 */
+    char path[256]; /* found: the file, relative to the workspace */
+    int ok;
+} rmt_upjob;
+
+static void rmt_upjob_drop(void *p) {
+    rmt_upjob *u = p;
+    if (u) {
+        free(u->data);
+    }
+    free(u);
+}
+
+static void rmt_upfile_close(rmt_upfile *f, int unlink_part) {
+    if (f->fd >= 0) {
+        close(f->fd);
+        f->fd = -1;
+    }
+    if (unlink_part && f->dirfd >= 0 && f->part[0]) {
+        (void)unlinkat(f->dirfd, f->part, 0);
+    }
+    if (f->dirfd >= 0) {
+        close(f->dirfd);
+        f->dirfd = -1;
+    }
+}
+
+/* upload_begin, on the lane: the part file made, and part files a day old (given up when pic remote
+ * stopped) removed. */
+static void rmt_upbegin_run(rmt_job *jb) {
+    rmt_upjob *u = jb->ctx;
+    rmt_upfile *f = u->f;
+    if ((f->dirfd = rmt_uploads_dir(jb->j->workspace, f->why, sizeof f->why)) < 0) {
+        return;
+    }
+    { /* bounded: at most 256 entries looked at */
+        int again = dup(f->dirfd);
+        DIR *dir = again >= 0 ? fdopendir(again) : NULL;
+        struct dirent *de;
+        time_t old = time(NULL) - 86400;
+        for (int k = 0; dir && k < 256 && (de = readdir(dir)); k++) {
+            struct stat sb;
+            if (strncmp(de->d_name, ".part-", 6) == 0 && fstatat(f->dirfd, de->d_name, &sb, AT_SYMLINK_NOFOLLOW) == 0 &&
+                sb.st_mtime < old) {
+                (void)unlinkat(f->dirfd, de->d_name, 0);
+            }
+        }
+        if (dir) {
+            closedir(dir);
+        } else if (again >= 0) {
+            close(again);
+        }
+    }
+    (void)snprintf(f->part, sizeof f->part, ".part-%s-%s", jb->idb, u->id);
+    (void)unlinkat(f->dirfd, f->part, 0); /* the same upload begun again */
+    if ((f->fd = openat(f->dirfd, f->part, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0) { /* read back at the end */
+        (void)snprintf(f->why, sizeof f->why, "cannot make the file: %s", strerror(errno));
+        return;
+    }
+    u->ok = 1;
+}
+
+/* upload_chunk, on the lane: its bytes appended. */
+static void rmt_upchunk_run(rmt_job *jb) {
+    rmt_upjob *u = jb->ctx;
+    rmt_upfile *f = u->f;
+    size_t n = strlen(u->data), got, at = 0;
+    unsigned char *bytes;
+    if (f->why[0] || f->fd < 0) {
+        return;
+    }
+    if (!(bytes = malloc(3 * (n / 4) + 3)) || (got = pic_base64_decode(u->data, n, bytes)) == (size_t)-1 || got > RMT_UPLOAD_CHUNK ||
+        f->written + (long long)got > u->size) {
+        (void)snprintf(f->why, sizeof f->why, "a chunk is not base64 of at most %u bytes within the size", RMT_UPLOAD_CHUNK);
+        free(bytes);
+        return;
+    }
+    while (at < got) {
+        ssize_t w = write(f->fd, bytes + at, got - at);
+        if (w < 0 && errno == EINTR) {
+            continue;
+        }
+        if (w <= 0) {
+            (void)snprintf(f->why, sizeof f->why, "cannot write the file: %s", strerror(errno));
+            break;
+        }
+        at += (size_t)w;
+    }
+    f->written += (long long)at;
+    free(bytes);
+}
+
+/* NAME's form K: NAME itself, then NAME-2.EXT and on. */
+static void rmt_upload_variant(const char *name, int k, char *out, size_t cap) {
+    const char *dot = strrchr(name, '.');
+    if (k == 1) {
+        (void)snprintf(out, cap, "%s", name);
+    } else if (dot && dot != name) {
+        (void)snprintf(out, cap, "%.*s-%d%s", (int)(dot - name), name, k, dot);
+    } else {
+        (void)snprintf(out, cap, "%s-%d", name, k);
+    }
+}
+
+/* upload_end, on the lane: the size and sha256 checked against the bytes on disk, the file synced
+ * and linked to its name, the directory synced; then the part file goes. */
+static void rmt_upend_run(rmt_job *jb) {
+    rmt_upjob *u = jb->ctx;
+    rmt_upfile *f = u->f;
+    char sha[65];
+    if (!f->why[0] && f->written != u->size) {
+        (void)snprintf(f->why, sizeof f->why, "%lld bytes came, not %lld", f->written, u->size);
+    }
+    if (!f->why[0] && (f->fd < 0 || fsync(f->fd) != 0 || rmt_upload_sha(f->fd, sha) != 0)) {
+        (void)snprintf(f->why, sizeof f->why, "cannot read the file back: %s", strerror(errno));
+    }
+    if (!f->why[0] && strcmp(sha, u->sha) != 0) {
+        (void)snprintf(f->why, sizeof f->why, "the sha256 is not the file's");
+    }
+    for (int k = 1; !f->why[0] && k < 100; k++) {
+        char cand[RMT_UPLOAD_NAME + 16], other[65];
+        int ofd;
+        rmt_upload_variant(u->name, k, cand, sizeof cand);
+        if (linkat(f->dirfd, f->part, f->dirfd, cand, 0) == 0) { /* never over another file */
+            (void)fsync(f->dirfd);
+            (void)snprintf(u->path, sizeof u->path, ".pic/uploads/%s", cand);
+            break;
+        }
+        if (errno != EEXIST) {
+            (void)snprintf(f->why, sizeof f->why, "cannot name the file: %s", strerror(errno));
+            break;
+        }
+        if ((ofd = openat(f->dirfd, cand, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) >= 0) { /* the same bytes: that file */
+            int same = rmt_upload_sha(ofd, other) == 0 && strcmp(other, sha) == 0;
+            close(ofd);
+            if (same) {
+                (void)snprintf(u->path, sizeof u->path, ".pic/uploads/%s", cand);
+                break;
+            }
+        }
+    }
+    if (!f->why[0] && !u->path[0]) {
+        (void)snprintf(f->why, sizeof f->why, "too many files named %s", u->name);
+    }
+    rmt_upfile_close(f, 1);
+    u->ok = !f->why[0];
+}
+
+static void rmt_upabort_run(rmt_job *jb) { rmt_upfile_close(((rmt_upjob *)jb->ctx)->f, 1); }
+
+/* The upload ID of D, or -1. */
+static int rmt_upload_find(const rmt_dev *d, const char *id) {
+    for (int i = 0; i < d->nuploads; i++) {
+        if (strcmp(d->uploads[i].id, id) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void rmt_upfile_free_done(rmt_state *st, rmt_job *jb) {
+    rmt_upjob *u = jb->ctx;
+    (void)st;
+    free(u->f); /* its last job: nothing else holds it */
+    u->f = NULL;
+}
+
+/* D's upload I let go of: its slot freed now; with ABORT, its part file closed and removed by a
+ * job queued behind its chunks, which frees the file state. */
+static void rmt_upload_forget(rmt_state *st, rmt_dev *d, int i, int abort) {
+    rmt_upload *up = &d->uploads[i];
+    if (abort && up->f) {
+        rmt_upjob *u = calloc(1, sizeof *u);
+        if (u) {
+            u->f = up->f;
+            (void)snprintf(u->id, sizeof u->id, "%s", up->id);
+            rmt_job_add(st, rmt_job_new(st, st->js[up->jx], d, rmt_upabort_run, rmt_upfile_free_done, rmt_upjob_drop, u,
+                                        "giving up a file from a phone"));
+        }
+    }
+    d->uploads[i] = d->uploads[--d->nuploads];
+}
+
+static void rmt_upload_error(rmt_state *st, rmt_dev *d, const char *id, const char *code, const char *why) {
+    rmt_error(st, d, id, code, why);
+}
+
+static void rmt_upbegin_done(rmt_state *st, rmt_job *jb) {
+    rmt_upjob *u = jb->ctx;
+    rmt_dev *d = rmt_job_dev(st, jb);
+    int i;
+    if (u->ok || !d) {
+        return;
+    }
+    rmt_upload_error(st, d, u->id, "failed", u->f->why);
+    if ((i = rmt_upload_find(d, u->id)) >= 0 && d->uploads[i].f == u->f) {
+        rmt_upload_forget(st, d, i, 1);
+    }
+}
+
+static void rmt_upend_done(rmt_state *st, rmt_job *jb) {
+    rmt_upjob *u = jb->ctx;
+    rmt_dev *d = rmt_job_dev(st, jb);
+    if (d && u->ok) {
+        (void)snprintf(d->upsaid[d->upsaid_at % 8].id, sizeof d->upsaid[0].id, "%s", u->id);
+        (void)snprintf(d->upsaid[d->upsaid_at++ % 8].path, sizeof d->upsaid[0].path, "%s", u->path);
+        rmt_send_free(st, d, rmt_q("SELECT json_object('type', 'uploaded', 'payload', json_object('id', ?1, 'path', ?2))", 2, u->id,
+                                   u->path));
+    } else if (d) {
+        rmt_upload_error(st, d, u->id, "bad_upload", u->f->why);
+    }
+    free(u->f);
+    u->f = NULL;
+}
+
+/* upload_begin, upload_chunk and upload_end from D (TYPE), on the loop: checked, and a job queued
+ * on the workspace's lane. */
+static void rmt_upload_msg(rmt_state *st, rmt_dev *d, const rmt_env *e) {
+    const char *t = e->type;
+    char *id = e->payload ? rmt_q("SELECT CASE json_type(?1, '$.id') WHEN 'text' THEN json_extract(?1, '$.id') END", 1, e->payload) : NULL;
+    long long now = rmt_mono_ms();
+    rmt_upjob *u = NULL;
+    int i;
+    if (!id || !rmt_key_ok(id)) {
+        rmt_error(st, d, NULL, "bad_message", "an upload's id is 16 to 43 characters of A-Z, a-z, 0-9, _ and -");
+        free(id);
+        return;
+    }
+    i = rmt_upload_find(d, id);
+    if (strcmp(t, "upload_begin") == 0) {
+        char *name = rmt_q("SELECT CASE json_type(?1, '$.name') WHEN 'text' THEN json_extract(?1, '$.name') END", 1, e->payload);
+        char *size = rmt_q("SELECT CASE json_type(?1, '$.size') WHEN 'integer' THEN json_extract(?1, '$.size') END", 1, e->payload);
+        char conv[64];
+        int jx = -1;
+        long long n = size ? atoll(size) : -1;
+        if (e->session && e->session[0] == '+') {
+            for (int k = 0; k < st->njs; k++) {
+                jx = st->js[k]->open && strcmp(st->js[k]->path, e->session + 1) == 0 ? k : jx;
+            }
+        } else if (rmt_resolve(st, e->session, &jx, conv) != 0) {
+            jx = -1;
+        }
+        if (now - d->up_since > 86400000LL) { /* a day's quota, from the first upload of it */
+            d->up_since = now;
+            d->up_quota = 0;
+        }
+        if (!name || !rmt_upload_name_ok(name)) {
+            rmt_upload_error(st, d, id, "bad_message", "a file's name is one path component, no leading dot, 1 to 128 bytes of text");
+        } else if (n < 0) {
+            rmt_upload_error(st, d, id, "bad_message", "upload_begin carries the file's size");
+        } else if (n > RMT_UPLOAD_MAX) {
+            rmt_upload_error(st, d, id, "too_large", "a file from a phone is at most 25 MiB");
+        } else if (jx < 0) {
+            rmt_upload_error(st, d, id, "no_session", "no such workspace");
+        } else if (i >= 0 || d->nuploads >= RMT_UPLOADS_OPEN || d->up_quota + n > RMT_UPLOAD_QUOTA) {
+            rmt_upload_error(st, d, id, "quota", i >= 0 ? "that upload is open already" : d->nuploads >= RMT_UPLOADS_OPEN
+                                                     ? "at most 4 files go up at once from a phone"
+                                                     : "a phone sends at most 256 MiB of files a day");
+        } else if ((u = calloc(1, sizeof *u)) && (u->f = calloc(1, sizeof *u->f))) {
+            rmt_upload *up = &d->uploads[d->nuploads++];
+            rmt_job *jb;
+            memset(up, 0, sizeof *up);
+            u->f->fd = u->f->dirfd = -1;
+            (void)snprintf(up->id, sizeof up->id, "%s", id);
+            (void)snprintf(up->name, sizeof up->name, "%s", name);
+            up->jx = jx;
+            up->size = n;
+            up->last_ms = now;
+            up->f = u->f;
+            d->up_quota += n;
+            (void)snprintf(u->id, sizeof u->id, "%s", id);
+            (void)snprintf(u->name, sizeof u->name, "%s", name);
+            u->size = n;
+            jb = rmt_job_new(st, st->js[jx], d, rmt_upbegin_run, rmt_upbegin_done, rmt_upjob_drop, u, "receiving a file from a phone");
+            u = NULL;
+            rmt_job_add(st, jb);
+        }
+        if (u) {
+            free(u->f);
+            rmt_upjob_drop(u);
+        }
+        free(name);
+        free(size);
+    } else if (i < 0) {
+        int said = -1;
+        for (int k = 0; k < 8 && strcmp(t, "upload_end") == 0; k++) { /* a repeat of a finished one: the same answer */
+            said = strcmp(d->upsaid[k].id, id) == 0 ? k : said;
+        }
+        if (said >= 0) {
+            rmt_send_free(st, d, rmt_q("SELECT json_object('type', 'uploaded', 'payload', json_object('id', ?1, 'path', ?2))", 2, id,
+                                       d->upsaid[said].path));
+        } else {
+            rmt_upload_error(st, d, id, "bad_upload", "no such upload: begin it again");
+        }
+    } else if (strcmp(t, "upload_chunk") == 0) {
+        rmt_upload *up = &d->uploads[i];
+        char *n = rmt_q("SELECT CASE json_type(?1, '$.n') WHEN 'integer' THEN json_extract(?1, '$.n') END", 1, e->payload);
+        char *data = rmt_q("SELECT CASE json_type(?1, '$.data') WHEN 'text' THEN json_extract(?1, '$.data') END", 1, e->payload);
+        if (!n || !data || atoll(n) != up->next_n) { /* in order, each once: anything else ends the upload */
+            rmt_upload_error(st, d, id, "bad_upload", "chunks go in order from 0, each once, with base64 data");
+            rmt_upload_forget(st, d, i, 1);
+            free(data);
+        } else if ((u = calloc(1, sizeof *u))) {
+            up->next_n++;
+            up->last_ms = now;
+            u->f = up->f;
+            u->size = up->size;
+            u->data = data;
+            (void)snprintf(u->id, sizeof u->id, "%s", id);
+            rmt_job_add(st, rmt_job_new(st, st->js[up->jx], d, rmt_upchunk_run, NULL, rmt_upjob_drop, u, "receiving a file from a phone"));
+        } else {
+            free(data);
+        }
+        free(n);
+    } else { /* upload_end */
+        rmt_upload *up = &d->uploads[i];
+        char *sha = rmt_q("SELECT CASE json_type(?1, '$.sha256') WHEN 'text' THEN lower(json_extract(?1, '$.sha256')) END", 1, e->payload);
+        if (!sha || strlen(sha) != 64) {
+            rmt_upload_error(st, d, id, "bad_upload", "upload_end carries the file's sha256 in hex");
+            rmt_upload_forget(st, d, i, 1);
+        } else if ((u = calloc(1, sizeof *u))) {
+            int jx = up->jx;
+            u->f = up->f;
+            u->size = up->size;
+            (void)snprintf(u->id, sizeof u->id, "%s", id);
+            (void)snprintf(u->sha, sizeof u->sha, "%s", sha);
+            /* the name, kept with the slot until now */
+            (void)snprintf(u->name, sizeof u->name, "%s", up->name);
+            rmt_upload_forget(st, d, i, 0); /* no more jobs for it: the end job frees its state */
+            rmt_job_add(st, rmt_job_new(st, st->js[jx], d, rmt_upend_run, rmt_upend_done, rmt_upjob_drop, u, "receiving a file from a phone"));
+        }
+        free(sha);
+    }
+    free(id);
+}
+
+/* Each tick: uploads of D silent too long are given up. */
+static void rmt_uploads_tick(rmt_state *st, rmt_dev *d) {
+    long long now = rmt_mono_ms();
+    for (int i = 0; i < d->nuploads; i++) {
+        if (now - d->uploads[i].last_ms > RMT_UPLOAD_IDLE_MS) {
+            rmt_upload_forget(st, d, i--, 1);
+        }
+    }
+}
+
 static void rmt_message(rmt_state *st, int si, const char *json) {
     rmt_sess *s = &st->sess[si];
     rmt_dev *d = &st->devs[s->dev];
@@ -6125,6 +6757,8 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
         char *w = e.payload ? rmt_q("SELECT CASE json_type(?1, '$.workspace') WHEN 'text' THEN json_extract(?1, '$.workspace') END",
                                     1, e.payload)
                             : NULL;
+        int archived = e.payload && rmt_q_bool("SELECT json_type(?1, '$.archived') = 'true'", e.payload);
+        int trash = e.payload && rmt_q_bool("SELECT json_type(?1, '$.trash') = 'true'", e.payload);
         if (w) { /* one workspace's conversations, once */
             int jx = -1;
             for (int i = 0; i < st->njs && jx < 0; i++) {
@@ -6134,9 +6768,14 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
                 rmt_error(st, d, NULL, "no_session", "no such workspace");
             } else {
                 rmt_listjob *l = calloc(1, sizeof *l);
-                rmt_job *jb = l ? rmt_job_new(st, st->js[jx], d, rmt_listjob_run, rmt_listjob_done, rmt_listjob_drop, l,
-                                              "listing a workspace's conversations")
-                                : NULL;
+                rmt_job *jb;
+                if (l) {
+                    l->archived = archived;
+                    l->trash = trash;
+                }
+                jb = l ? rmt_job_new(st, st->js[jx], d, rmt_listjob_run, rmt_listjob_done, rmt_listjob_drop, l,
+                                     "listing a workspace's conversations")
+                       : NULL;
                 if (jb) {
                     (void)snprintf(jb->answering, sizeof jb->answering, "sessions");
                 }
@@ -6145,6 +6784,8 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
             free(w);
         } else {
             d->want_list = 1;
+            d->list_archived = archived;
+            d->list_trash = trash;
             d->want_list_ms = rmt_mono_ms();
             free(d->list_sent);
             d->list_sent = NULL;
@@ -6266,6 +6907,10 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
                 return;
             }
         }
+    } else if (strcmp(e.type, "upload_begin") == 0 || strcmp(e.type, "upload_chunk") == 0 || strcmp(e.type, "upload_end") == 0) {
+        rmt_upload_msg(st, d, &e);
+    } else if (strcmp(e.type, "rename_device") == 0) {
+        rmt_rename(st, d, &e);
     } else if (strcmp(e.type, "unpair_all") == 0) {
         rmt_log(stdout, "pic remote: %s unpaired every device\n", d->d.name);
         (void)fflush(stdout);
@@ -6555,12 +7200,99 @@ static void rmt_unpair_device(rmt_state *st, int di, int tell) {
     } else { /* deleted at the terminal already */
         rmt_delete_channel(&st->r, d->d.channel);
     }
+    while (d->nuploads) {
+        rmt_upload_forget(st, d, 0, 1);
+    }
     d->alive = 0;
     rmt_names_changed(st);
     rmt_unfollow(st, d);
     d->lane.qlen = 0;
     d->lane.inflight = 0;
     d->lane.epoch++;
+}
+
+/* ---- renaming a device (#111) ---------------------------------------------------------------- */
+
+/* The device list to every phone in a session, as after a pairing. */
+static void rmt_devices_tell_all(rmt_state *st) {
+    for (int i = 0; i < st->ndevs; i++) {
+        if (st->devs[i].alive && st->devs[i].sess >= 0) {
+            rmt_send_free(st, &st->devs[i], rmt_devices_json(st, i));
+        }
+    }
+}
+
+/* The device's row, written with its new name: the name in memory too, and every phone told. */
+static void rmt_renamed(rmt_state *st, rmt_job *jb) {
+    rmt_rowjob *r = jb->ctx;
+    rmt_dev *by = rmt_job_dev(st, jb);
+    if (r->rc != 0) {
+        if (by) {
+            rmt_error(st, by, NULL, "failed", r->err);
+        }
+        return;
+    }
+    for (int i = 0; i < st->ndevs; i++) {
+        if (st->devs[i].alive && memcmp(st->devs[i].d.id, r->d.id, 16) == 0) {
+            (void)snprintf(st->devs[i].d.name, sizeof st->devs[i].d.name, "%s", r->d.name);
+        }
+    }
+    rmt_names_changed(st); /* later ask_settled says the new name in by.device */
+    rmt_devices_tell_all(st);
+}
+
+/* rename_device {"device":ID,"name":N} from D: any paired device, ID its b64u id or remote:ID; N by
+ * the rules a pairing's name follows (control characters taken out, others pic cannot show made ?,
+ * trimmed, 1 to 64 bytes). */
+static void rmt_rename(rmt_state *st, rmt_dev *d, const rmt_env *e) {
+    char *id = e->payload ? rmt_q("SELECT CASE json_type(?1, '$.device') WHEN 'text' THEN json_extract(?1, '$.device') END", 1,
+                                  e->payload)
+                          : NULL;
+    char *name = e->payload ? rmt_q("SELECT CASE json_type(?1, '$.name') WHEN 'text' THEN json_extract(?1, '$.name') END", 1,
+                                    e->payload)
+                            : NULL;
+    unsigned char raw[32];
+    const char *b = id && strncmp(id, "remote:", 7) == 0 ? id + 7 : id;
+    int di = -1;
+    if (b && pic_b64u_dec(b, strlen(b), raw, sizeof raw) == 16) {
+        for (int i = 0; i < st->ndevs && di < 0; i++) {
+            di = st->devs[i].alive && memcmp(st->devs[i].d.id, raw, 16) == 0 ? i : -1;
+        }
+    }
+    if (name) { /* control characters out (C0, DEL, C1), then pairing's cleaning, then the spaces trimmed */
+        unsigned char *in = (unsigned char *)name, *out = (unsigned char *)name;
+        size_t len;
+        while (*in) {
+            if (*in < 0x20 || *in == 0x7f) {
+                in++;
+            } else if (in[0] == 0xc2 && in[1] >= 0x80 && in[1] <= 0x9f) {
+                in += 2;
+            } else {
+                *out++ = *in++;
+            }
+        }
+        *out = '\0';
+        rmt_name_clean(name);
+        len = strlen(name);
+        while (len && name[len - 1] == ' ') {
+            name[--len] = '\0';
+        }
+        memmove(name, name + strspn(name, " "), strlen(name + strspn(name, " ")) + 1);
+    }
+    if (!name || !*name || strlen(name) > 64) {
+        rmt_error(st, d, NULL, "bad_message", "a device's name is 1 to 64 bytes of text");
+    } else if (di < 0) {
+        rmt_error(st, d, NULL, "no_device", "no such paired device");
+    } else {
+        rmt_device nd = st->devs[di].d;
+        (void)snprintf(nd.name, sizeof nd.name, "%s", name);
+        rmt_log(stdout, "pic remote: %s renamed %s to %s\n", d->d.name, st->devs[di].d.name, nd.name);
+        (void)fflush(stdout);
+        rmt_job_add(st, rmt_row_job(st, d, RMT_ROW_WRITE, &nd, rmt_renamed, "renaming a device"));
+        pic_cred_wipe(&nd, sizeof nd);
+    }
+    free(id);
+    free(name);
 }
 
 /* ---- pairing from a paired phone (Amendments) ------------------------------------------------- */
@@ -7257,7 +7989,7 @@ static void rmt_status_tick(rmt_state *st, rmt_stream *str, int force) {
 
 /* The conversation list to D when it differs from the one it has. */
 static void rmt_list_check(rmt_state *st, rmt_dev *d) {
-    char *list = rmt_list(st, -1, NULL, 0, NULL, 0);
+    char *list = rmt_list(st, -1, NULL, 0, NULL, 0, d->list_archived, d->list_trash);
     if (list && (!d->list_sent || strcmp(list, d->list_sent) != 0)) {
         (void)rmt_send(st, d, list);
         free(d->list_sent);
@@ -7830,6 +8562,7 @@ static void rmt_serve_tick(rmt_state *st) {
         }
         rmt_doing("looking at the commands of", d->d.name);
         rmt_commands_poll(st, d);
+        rmt_uploads_tick(st, d);
         rmt_doing("posting to the relay for", d->d.name);
         rmt_lane_post(&st->post, &st->r, st->pool.wake[1], &d->lane);
     }

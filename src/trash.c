@@ -184,6 +184,62 @@ int pic_trash_restore(pic_store *s, const char *session, char *id, size_t idcap,
     return 0;
 }
 
+int pic_archive_known(pic_store *s) {
+    sqlite3_stmt *q = NULL;
+    int yes = 0;
+    if (sqlite3_prepare_v2(s->db, "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'pic_archive'", -1, &q, NULL) ==
+        SQLITE_OK) {
+        yes = sqlite3_step(q) == SQLITE_ROW;
+    }
+    sqlite3_finalize(q);
+    return yes;
+}
+
+int pic_archive_set(pic_store *s, const char *session, int on, char *id, size_t idcap, char *title, size_t tcap, long long *ms) {
+    sqlite3_stmt *q = NULL;
+    char when[32];
+    *ms = 0;
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    /* made here too: a journal pic remote opened narrowly may not have it yet */
+    if (pic_exec(s, PIC_ARCHIVE_TABLE_SQL) != 0 || (tr_exact(s, session, 0, id, idcap, title, tcap) != 1 &&
+                                                     tr_resolve(s, session, 0, id, idcap, title, tcap) != 0)) {
+        pic_rollback(s);
+        return -1;
+    }
+    (void)snprintf(when, sizeof when, "%lld", tr_now());
+    if ((on ? tr_exec(s, "INSERT OR IGNORE INTO pic_archive(session_id, archived_ms) VALUES(?1, CAST(?2 AS INTEGER))", id, when)
+            : tr_exec(s, "DELETE FROM pic_archive WHERE session_id = ?1", id, NULL)) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    if (sqlite3_prepare_v2(s->db, "SELECT archived_ms FROM pic_archive WHERE session_id = ?1", -1, &q, NULL) != SQLITE_OK) {
+        pic_rollback(s);
+        return tr_fail(s);
+    }
+    sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        *ms = sqlite3_column_int64(q, 0);
+    }
+    sqlite3_finalize(q);
+    if (pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    return 0;
+}
+
+int pic_archive_wake(pic_store *s, const char *session) {
+    return pic_archive_known(s) ? tr_exec(s, "DELETE FROM pic_archive WHERE session_id = ?1", session, NULL) : 0;
+}
+
+static int tr_purge(pic_store *s, long long before_ms, const char *only, long long *count);
+
+int pic_trash_purge(pic_store *s, long long before_ms, long long *count) { return tr_purge(s, before_ms, NULL, count); }
+
+int pic_trash_purge_one(pic_store *s, const char *session, long long *count) { return tr_purge(s, LLONG_MAX, session, count); }
+
 int pic_trash_list(pic_store *s, int json, FILE *out) {
     sqlite3_stmt *q = NULL;
     if (sqlite3_prepare_v2(s->db,
@@ -261,7 +317,8 @@ static const char *const scrub_sql[] = {
     "UPDATE pic_session SET name = NULL, system_prompt = NULL, tools = NULL, compact_requested = NULL WHERE id IN " PURGED_SESSIONS,
 };
 
-int pic_trash_purge(pic_store *s, long long before_ms, long long *count) {
+/* The deleted conversations to purge: those deleted at or before BEFORE_MS, or ONLY alone. */
+static int tr_purge(pic_store *s, long long before_ms, const char *only, long long *count) {
     sqlite3_stmt *q = NULL;
     char (*ids)[64] = NULL, when[32];
     size_t n = 0, cap = 0, held = 0;
@@ -269,11 +326,15 @@ int pic_trash_purge(pic_store *s, long long before_ms, long long *count) {
     *count = 0;
     if (sqlite3_prepare_v2(s->db,
                            "SELECT t.session_id FROM pic_trash t WHERE t.purged_ms IS NULL AND t.deleted_ms <= ?1 AND NOT EXISTS"
-                           " (SELECT 1 FROM pic_submission u WHERE u.session_id = t.session_id AND u.status = 'admitted')",
+                           " (SELECT 1 FROM pic_submission u WHERE u.session_id = t.session_id AND u.status = 'admitted')"
+                           " AND (?2 IS NULL OR t.session_id = ?2)",
                            -1, &q, NULL) != SQLITE_OK) {
         return tr_fail(s);
     }
     sqlite3_bind_int64(q, 1, before_ms);
+    if (only) {
+        sqlite3_bind_text(q, 2, only, -1, SQLITE_STATIC);
+    }
     while (sqlite3_step(q) == SQLITE_ROW) {
         if (n == cap) {
             char (*grown)[64] = realloc(ids, (cap = cap ? cap * 2 : 8) * sizeof *ids);

@@ -6,6 +6,12 @@ here with each landing; `/changelog` shows this file.
 ## 2026-11-26
 
 - Tapping "Earlier messages" on a long conversation no longer freezes `pic remote` for every phone: the phone can ask for a page of at most 200 earlier entries at a time, posting to the relay happens off the main loop so a slow connection never stops it answering, and the processes it starts for phone requests no longer pile up as defunct.
+- Attach files to a message from a paired phone: they go into the workspace's `.pic/uploads` folder and the message names them.
+- A paired phone can see the conversations you deleted, restore one, or purge one for good.
+- `pic endpoints add NAME URL --basic` (and Tab at the key line in the picker's "Add an endpoint") saves a server that takes only HTTP Basic: the user and password are typed with echo off or read as two lines of stdin, sealed under the endpoint's name, sent as `Authorization: Basic` with the model fetch and every request, and shown as "user NAME, password set", never the secret.
+- Archive a conversation to put it away without deleting it: `a` in `/resume`, `/archived` to see them, `pic archive` and `pic unarchive` in a shell, or Archive on a paired phone. A new message brings it back.
+- A paired phone can rename any paired device, and every phone and the terminal see the new name.
+- A phone's conversation list says when each conversation began, so two with the same title can be told apart.
 - Turning phone notifications off, or to your phone's own requests only, applies to the next request that ends; `pic remote status` no longer briefly shows a connected stream with no start time.
 - A slow or busy workspace no longer holds up every phone: `pic remote` reads and writes the journals and its own database on worker threads, so it keeps answering pings and other conversations, and a command that cannot finish in a few seconds is answered "busy" instead of waiting.
 - `pic remote restart`, and the restart after you install a newer pic, no longer sometimes leave `pic remote` stopped with "one is already running for this user".
