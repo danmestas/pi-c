@@ -381,6 +381,17 @@ int pic_toolset_configure(const char *tools, const char *exclude, int no_tools, 
     return 0;
 }
 
+static char tr_model[160];
+
+void pic_toolset_model(const char *model) {
+    if (strcmp(tr_model, model ? model : "") != 0) {
+        (void)snprintf(tr_model, sizeof tr_model, "%s", model ? model : "");
+        tr_gen++;
+    }
+}
+
+const char *pic_toolset_current_model(void) { return tr_model; }
+
 int pic_toolset_on(const char *name) {
     tr_select();
     for (size_t i = 0; i < tr_nactive; i++) {

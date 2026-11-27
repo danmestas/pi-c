@@ -46,28 +46,40 @@ secret guard see it like any tool call, so a hook can refuse a URL ([hooks](hook
 ## Web search
 
 `web_search {query, count}` searches the web. The model sees one tool by that name; what answers it
-depends on the model:
+depends on the model.
 
-- **The provider's own search**, when the model's provider has one: Anthropic, OpenAI (with an API
-  key), xAI and OpenRouter. pic declares the provider's search tool in place of its own, the
-  provider runs the searches, and its answer carries them with their sources. The search and its
-  citations are kept in the conversation as they came, so a resumed conversation sends them back
-  and a crash never searches twice for a reply that was recorded. The transcript shows the query
-  and a list of sources, with control characters dropped. **The provider charges for each search
-  on your account there**, besides the tokens the results use: Anthropic's is $10 per 1,000
-  searches on its API (check each provider's current pricing).
+**Cost, and how to turn it off.** When the model's provider has its own search, that provider runs
+it and **charges for each search on your account there**, besides the tokens the results use
+(Anthropic's is $10 per 1,000 searches on its API; check each provider's current pricing). It is on
+by default. `pic settings webSearch brave` makes every search Brave's, which spends nothing on the
+provider's meter; `--exclude-tools web_search` (or `-web_search`, or the same in `defaultTools`)
+removes the tool altogether; `offline` refuses it.
+
+- **The provider's own search**, for Anthropic, OpenAI (with an API key), xAI and OpenRouter models.
+  pic declares the provider's search tool in place of its own, the provider runs the searches, and
+  its answer carries them with their sources. The search and its citations are kept in the
+  conversation as they came, so a resumed conversation sends them back and a crash never searches
+  twice for a reply that was recorded. The transcript shows the query and a list of sources, with
+  control characters dropped.
 - **Brave Search**, otherwise: pic's own function (below), when a Brave key is set.
 - A ChatGPT sign-in is not known to allow the provider's search, and Gemini's needs more than pic
   sends today, so both use Brave.
 
-The setting `webSearch` is `auto` (the provider's when it has one) or `brave` (always Brave, which
-spends nothing on the provider's meter). The provider's search is used only when pic can decide
-beforehand: in `ask-all` and `read-only` the call is Brave's, which [permission
-modes](permissions.md) ask about or refuse as they do `web_fetch`, since pic cannot ask before a
-call the provider makes itself. **Under those two modes search therefore needs a Brave key**; with
-none, the tool says so and the model has no search. `offline` and `--exclude-tools web_search` (or `-web_search`) turn
-both off, and the tool is offered when a Brave key exists or a provider with its own search has a
-key; `--tools +web_search` offers it regardless (without either it says how to add a key).
+The tool is offered when a Brave key exists or the model in use can search through its provider;
+`--tools +web_search` offers it regardless (without either it says how to add a key).
+
+The provider's search is used only when pic can decide beforehand: in `ask-all` and `read-only` the
+call is Brave's, which [permission modes](permissions.md) ask about or refuse as they do
+`web_fetch`, since pic cannot ask before a call the provider makes itself. **Under those two modes
+search therefore needs a Brave key**; with none, the tool says so and the model has no search. If
+the mode, the setting or `offline` changes in a conversation that already searched through its
+provider, those searches are sent back as plain text (the query and the sources).
+
+**What pic cannot see.** A search the provider runs is part of the model's reply: pic never runs it,
+so [PreToolUse hooks](hooks.md) do not see it, the secret guard cannot check its query, and a
+permission mode cannot ask about it (hence the rule above). The query is whatever the provider's
+model wrote, and it may include text from your conversation. To keep queries under pic's hooks and
+guard, set `webSearch` to `brave`: Brave's search is a call pic makes, which they see.
 
 ### Brave Search
 

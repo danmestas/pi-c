@@ -58,8 +58,12 @@ clean() {
     ! printf '%s\n' "$1" | LC_ALL=C grep -q "$(printf '\342\200[\216\217\252-\256]\|\342\201[\246-\251]')" || fail "$2: a bidi control reached the transcript"
 }
 
-# Anthropic: the server tool replaces the web_search function, in the request that asks.
+# Anthropic: the server tool replaces the web_search function, in the request that asks. With a
+# provider key present and no Brave key the session's default tool list is the usual one plus
+# web_search, and the model sees the provider's tool in its place.
 ask anthropic/test-model "sse:$N/anthropic.sse"
+NAMES=$("$(dirname "$SERVER")/sqlite3" "$DB" "SELECT group_concat(json_extract(value,'\$.name'),' ') FROM pic_session, json_each(tools)")
+[ "$NAMES" = "read bash edit write send_message web_fetch web_search" ] || fail "the default tool list is: $NAMES"
 grep -q '"type":"web_search_20250305"' "$T/log/1.req" || fail "anthropic: no server tool: $(head -c 600 "$T/log/1.req")"
 ! grep -q '"name":"web_search","description"' "$T/log/1.req" || fail "anthropic: the function was declared too"
 grep -q '"name":"read"' "$T/log/1.req" || fail "anthropic: the other tools went missing"
@@ -157,7 +161,30 @@ pic run --model openrouter/test/model --api-url "$URL/chat/completions" > /dev/n
 grep -q '"role":"assistant","content":"C is a language."' "$T/log/2.req" || fail "openrouter: the answer was not replayed as it came"
 printf 'PASS: openrouter searches natively, sources shown\n'
 
+# A search call may carry the queries it made as a list instead of one query.
+sed 's/"query":"c language"/"queries":["c language","c standard"]/g' "$N/responses.sse" > "$T/queries.sse"
+API_PATH=/responses ask openai/test-model "sse:$T/queries.sse"
+pic dump | grep -qF 'Searched the web for: c language, c standard' || fail "queries: $(pic dump | head -5 | cut -c1-200)"
+printf 'PASS: responses: a list of queries is shown\n'
+
+# The tool is offered for the model that can use it, not for any provider key: a model with no
+# search of its own and no Brave key is not offered a tool that could only fail.
+for m in groq/test-model anthropic/test-model; do
+    fresh
+    serve "sse:$(dirname "$N")/chat-streams/text.sse"
+    pic submit job 'what is C' > /dev/null
+    case $m in groq/*) P=/chat/completions ;; *) P=/messages ;; esac
+    pic run --model "$m" --api-url "$URL$P" > /dev/null 2>&1 || :
+    OFFERED=$("$(dirname "$SERVER")/sqlite3" "$DB" "SELECT group_concat(json_extract(value,'\$.name'),' ') FROM pic_session, json_each(tools)")
+    case $m in
+    groq/*) ! printf '%s' "$OFFERED" | grep -qw web_search || fail "$m with no Brave key: offered web_search" ;;
+    *) printf '%s' "$OFFERED" | grep -qw web_search || fail "$m: web_search not offered" ;;
+    esac
+done
+printf 'PASS: web_search is offered for a model that can use it\n'
+
 # Gemini and providers with no search of their own get the function, not a server tool.
+export BRAVE_API_KEY=brave-test-key # the function is offered to a model with no search of its own only with a key
 for m in google/gemini-3-flash-preview groq/test-model; do
     case $m in google/*) P=/models/x:streamGenerateContent ;; *) P=/chat/completions ;; esac
     fresh
@@ -168,6 +195,7 @@ for m in google/gemini-3-flash-preview groq/test-model; do
     ! grep -q 'googleSearch\|openrouter:web_search\|"type":"web_search' "$T/log/1.req" || fail "$m: a server tool was declared"
     grep -q '"name":"web_search"' "$T/log/1.req" || fail "$m: the function was not declared"
 done
+unset BRAVE_API_KEY
 printf 'PASS: providers with no native search get the function\n'
 
 # A crash after the reply is journaled does not search again: the search is in the journal, and the

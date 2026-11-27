@@ -8,6 +8,7 @@
 #include "model.h"
 #include "perm.h"
 #include "provider_http.h"
+#include "toolreg.h"
 #include "userdb.h"
 #include "websearch_native.h"
 
@@ -35,34 +36,41 @@ static char *wn_text(sqlite3 *db, const char *sql, const char *a) {
     return out;
 }
 
-char *pic_websearch_native(pic_store *s, int64_t submission, const pic_model *m, const char *tools, char **native) {
-    char *has, *how, *session = NULL, mode[32], *rest = NULL;
+/* The declaration of M's provider's own search, or NULL when M cannot use one: no table entry, or a
+ * ChatGPT sign-in (whether it may search is not known, so it gets the function), or the setting
+ * webSearch says brave, or offline is on. */
+static const char *wn_declaration(const pic_model *m) {
     const char *decl = NULL;
-    sqlite3_stmt *q = NULL;
-    *native = NULL;
+    char *how;
+    int off;
     for (size_t i = 0; i < sizeof wn_table / sizeof wn_table[0]; i++) {
         if (strcmp(m->provider, wn_table[i].provider) == 0 && strcmp(m->api, wn_table[i].api) == 0) {
             decl = wn_table[i].native;
         }
     }
-    if (!decl) {
+    if (!decl || (strcmp(m->provider, "openai") == 0 &&
+                  pic_cred_source_of(m->provider, m->key_env, m->key_literal) == PIC_CRED_STORED_OAUTH)) {
         return NULL;
     }
-    if (strcmp(m->provider, "openai") == 0 &&
-        pic_cred_source_of(m->provider, m->key_env, m->key_literal) == PIC_CRED_STORED_OAUTH) {
-        return NULL; /* a ChatGPT sign-in: whether it may search is not known, so it gets the function */
+    how = pic_setting("webSearch");
+    off = (how && strcmp(how, "brave") == 0) || pic_offline();
+    free(how);
+    return off ? NULL : decl;
+}
+
+char *pic_websearch_native(pic_store *s, int64_t submission, const pic_model *m, const char *tools, char **native) {
+    char *has, *session = NULL, mode[32], *rest = NULL;
+    const char *decl = wn_declaration(m);
+    sqlite3_stmt *q = NULL;
+    *native = NULL;
+    if (!decl) {
+        return NULL;
     }
     has = wn_text(s->db, "SELECT 1 FROM json_each(?1) WHERE json_extract(value,'$.name') = 'web_search'", tools);
     if (!has) {
         return NULL;
     }
     free(has);
-    how = pic_setting("webSearch");
-    if ((how && strcmp(how, "brave") == 0) || pic_offline()) {
-        free(how);
-        return NULL;
-    }
-    free(how);
     if (sqlite3_prepare_v2(s->db, "SELECT session_id FROM pic_submission WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(q, 1, submission);
         if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
@@ -105,18 +113,11 @@ char *pic_websearch_prepend(const char *tools, const char *native) {
 }
 
 int pic_websearch_native_possible(void) {
-    char *how = pic_setting("webSearch");
-    int off = how && strcmp(how, "brave") == 0;
-    free(how);
-    if (off) {
-        return 0;
-    }
-    for (size_t i = 0; i < sizeof wn_table / sizeof wn_table[0]; i++) {
-        if (pic_cred_source_of(wn_table[i].provider, wn_table[i].env, "") != PIC_CRED_NONE) {
-            return 1;
-        }
-    }
-    return 0;
+    pic_model m;
+    char err[160];
+    const char *name = pic_toolset_current_model();
+    return *name && pic_model_resolve(name, &m, err, sizeof err) == 0 && wn_declaration(&m) &&
+           pic_cred_source_of(m.provider, m.key_env, m.key_literal) != PIC_CRED_NONE;
 }
 
 /* A request that does not declare the provider's search must not carry the search of an earlier
