@@ -1154,8 +1154,10 @@ matches these.
   Default: on.
 - Deleted conversations (2026-11-26): a `sessions`, the list or a workspace's, with `"trash":true`
   includes the deleted conversations that are not purged yet, at most 50 a workspace in the list,
-  each with `"deleted":true` and `deletedMs`, when it was deleted (absent on the rest); without it
-  they are left out, as before. `restore_session` brings one back. `purge_session`, pic's own
+  each with `"deleted":true` and `deletedMs`, when it was deleted (absent on the rest), and
+  `"archived":true` too when it was archived first; without it they are left out, as before.
+  `trash` alone decides whether a deleted one is listed: `"archived":true` adds only archived ones
+  that are not deleted (#117). `restore_session` brings one back, archived if it was. `purge_session`, pic's own
   command, empties one for good now, as `pic sessions empty-trash` does: answered with a Pi
   response line, `success` `true`, or `false` with `error` `Delete it first` for one not deleted,
   or a sentence when it is running or open in a pic. A purged conversation is listed nowhere. An

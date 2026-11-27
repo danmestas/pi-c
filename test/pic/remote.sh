@@ -1469,6 +1469,51 @@ grep "\"workspace\":\"$DB\",\"sessions\":" "$T/ph1.run" | tail -1 | grep -qF "$T
 pic check > /dev/null || fail "purge: integrity"
 printf 'PASS: a phone lists deleted conversations, restores one, and purges one for good\n'
 
+# A deleted conversation that was archived first is in the lists asked with trash, global and for
+# its workspace, both flags kept; archived alone and a plain list leave it out; restored, it is
+# archived again (#117).
+pic submit throwaway-2 "archived then deleted" > /dev/null 2> "$T/askt.err" || fail "submit: $(cat "$T/askt.err")"
+pic cancel throwaway-2 > /dev/null 2>&1 || fail "cancel"
+AID=$(q "SELECT session_id FROM pic_submission WHERE request_key = 'throwaway-2'")
+ASESS="$DB/$AID"
+script "$T/ph1" <<EOS
+cmd k-arcdel-000000001 {"type":"command","session":"$ASESS","key":"k-arcdel-000000001","payload":{"type":"archive_session"}}
+expect "command":"archive_session","success":true
+cmd k-arcdel-000000002 {"type":"command","session":"$ASESS","key":"k-arcdel-000000002","payload":{"type":"delete_session"}}
+expect "command":"delete_session","success":true
+send {"type":"sessions","payload":{"workspace":"$DB","trash":true}}
+expect "workspace":"$DB","sessions":[
+send {"type":"sessions","payload":{"workspace":"$DB","archived":true}}
+expect "workspace":"$DB","sessions":[
+send {"type":"sessions","payload":{"workspace":"$DB"}}
+expect "workspace":"$DB","sessions":[
+send {"type":"sessions","payload":{"trash":true}}
+expect "type":"sessions","payload":{"sessions":[
+mark arcdel-lists
+cmd k-arcdel-000000003 {"type":"command","session":"$ASESS","key":"k-arcdel-000000003","payload":{"type":"restore_session"}}
+expect "command":"restore_session","success":true
+send {"type":"sessions","payload":{"workspace":"$DB","archived":true}}
+expect "workspace":"$DB","sessions":[
+send {"type":"sessions","payload":{"workspace":"$DB"}}
+expect "workspace":"$DB","sessions":[
+EOS
+done_ok $PR "archived then deleted"
+wl() { grep "\"workspace\":\"$DB\",\"sessions\":" "$T/ph1.run" | sed -n "$1p"; }
+row() { printf '%s\n' "$1" | grep -o "{\"session\":\"$ASESS\"[^}]*}"; }
+r=$(row "$(wl 1)")
+[ -n "$r" ] || fail "#117: a trash list of the workspace leaves out a deleted, archived conversation: $(wl 1 | head -c 400)"
+printf '%s' "$r" | grep -qF '"archived":true' && printf '%s' "$r" | grep -qF '"deleted":true' || fail "#117: flags: $r"
+[ -z "$(row "$(wl 2)")" ] || fail "#117: archived alone lists a deleted conversation"
+[ -z "$(row "$(wl 3)")" ] || fail "#117: a plain list shows a deleted conversation"
+g=$(grep '"type":"sessions","payload":{"sessions":\[' "$T/ph1.run" | grep -F "\"session\":\"$ASESS\"" | head -1)
+[ -n "$g" ] || fail "#117: no global trash list has the deleted, archived conversation"
+printf '%s' "$(row "$g")" | grep -qF '"archived":true' || fail "#117: global flags: $(row "$g")"
+r=$(row "$(wl 4)")
+[ -n "$r" ] && printf '%s' "$r" | grep -qF '"archived":true' && ! printf '%s' "$r" | grep -qF '"deleted":true' ||
+    fail "#117: restored, not archived again: $(wl 4 | head -c 400)"
+[ -z "$(row "$(wl 5)")" ] || fail "#117: restored to archived, yet in a plain list"
+printf 'PASS: a deleted conversation that was archived is in the trash lists, global and per workspace, and archived again once restored\n'
+
 # Files from the phone (#109): upload_begin, upload_chunk and upload_end over the lanes write the
 # file under the workspace's .pic/uploads, synced, answered uploaded with its path; the same name
 # and content again is the same file, other content a new name; a name with a path, a size over the
