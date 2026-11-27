@@ -28,8 +28,9 @@ int pic_json_get(const char *json, const char *path, char *out, size_t cap);
 
 /* A stream decoder for one API. begin() starts a fresh decode for one try;
  * event() takes each SSE event; finish() is called after the stream ended
- * cleanly and returns 0 only when a complete reply was decoded (else it puts
- * the reason in why); end() frees the try. On success pic_stream_post returns
+ * cleanly and returns 0 only when a complete reply was decoded (else -1 with
+ * the reason in why, or 1 when the stream's error event said "retryable":
+ * false: the failure is final and nothing is resent); end() frees the try. On success pic_stream_post returns
  * with the decoder live: the adapter takes its results, then calls end(). */
 typedef struct {
     int (*begin)(void *ctx);

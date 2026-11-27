@@ -332,12 +332,18 @@ static int message_delta(pic_anthropic *d, const char *data, size_t len) {
 }
 
 static int stream_error(pic_anthropic *d, const char *data, size_t len) {
-    char *type = NULL, *message = NULL;
+    char *type = NULL, *message = NULL, *no_retry = NULL;
     size_t n;
-    if (get(d, data, len, "$.error.type", &type) != 0 || get(d, data, len, "$.error.message", &message) != 0) {
+    if (get(d, data, len, "$.error.type", &type) != 0 || get(d, data, len, "$.error.message", &message) != 0 ||
+        an_sql_text(d, NULL, "SELECT CASE WHEN json_type(?1,'$.error.retryable')='false' THEN 'x' END", &no_retry, 1, data,
+                    len) != 0) {
         free(type);
+        free(message);
+        free(no_retry);
         return -1;
     }
+    d->msg.final_error = no_retry != NULL;
+    free(no_retry);
     n = strlen(type ? type : "error") + strlen(message ? message : "") + 3;
     d->msg.error = malloc(n);
     if (d->msg.error) {

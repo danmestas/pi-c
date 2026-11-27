@@ -270,7 +270,14 @@ static int chunk(pic_chat *c, const char *data, size_t len) {
     }
     if (error) {
         char *msg = NULL;
-        (void)oc_sql_text(c, NULL, "SELECT coalesce(json_extract(?1,'$.message'), ?1)", &msg, 1, error, strlen(error));
+        (void)oc_sql_text(c, NULL,
+                          "SELECT CASE WHEN json_type(?1,'$.retryable')='false'"
+                          " THEN coalesce(json_extract(?1,'$.type')||': ','')||coalesce(json_extract(?1,'$.message'),'error') END",
+                          &msg, 1, error, strlen(error));
+        c->final_error = msg != NULL;
+        if (!msg) {
+            (void)oc_sql_text(c, NULL, "SELECT coalesce(json_extract(?1,'$.message'), ?1)", &msg, 1, error, strlen(error));
+        }
         c->error = msg ? msg : dup_n("error", 5);
         goto done; /* finish() reports it: the stream failed */
     }

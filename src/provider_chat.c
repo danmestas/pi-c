@@ -281,7 +281,7 @@ static int pch_dec_finish(void *ctx, char *why, size_t cap) {
         return 0;
     }
     (void)snprintf(why, cap, "%s", d->dec.err);
-    return -1;
+    return d->dec.final_error ? 1 : -1;
 }
 
 static int pch_dec_event(void *ctx, const char *event, const char *data, size_t len) {

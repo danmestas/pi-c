@@ -1,0 +1,4 @@
+data: {"id":"c8","choices":[{"index":0,"delta":{"role":"assistant","content":"Part"},"finish_reason":null}]}
+
+data: {"error":{"message":"upstream may have run","type":"upstream_uncertain","retryable":false}}
+

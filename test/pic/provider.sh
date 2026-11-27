@@ -328,6 +328,24 @@ resp || fail "responses failed: run failed"
 pic dump | grep -q 'failed | stream failed: The model failed$' || fail "responses failed: message"
 printf 'PASS: responses: a failed response is retried\n'
 
+# A stream error marked "retryable": false is final on every wire: one request, no resend, the
+# message and type shown; the same error unmarked is retried.
+FINAL=$(cd "$(dirname "$0")/final-streams" && pwd)
+final_case() { # final_case NAME RUNNER FINAL.sse UNMARKED.sse
+    case_ "$1-final" "sse:$3" "sse:$CHAT/text.sse"
+    if "$2"; then fail "$1 final: succeeded"; fi
+    [ "$(status) $(failed_generations) $(requests)" = "failed 1 1" ] || fail "$1 final: $(status) $(failed_generations) $(requests)"
+    pic dump | grep -q 'failed | .*upstream_uncertain.*upstream may have run' || fail "$1 final: message and type"
+    if pic dump | grep -q 'failed | stream failed'; then fail "$1 final: recorded as a retryable stream failure"; fi
+    case_ "$1-unmarked" "sse:$4" "sse:$5"
+    "$2" || fail "$1 unmarked: run failed"
+    [ "$(status) $(failed_generations) $(requests)" = "answered 1 2" ] || fail "$1 unmarked: $(status) $(failed_generations) $(requests)"
+}
+final_case chat chat "$FINAL/chat_final.sse" "$FINAL/chat_unmarked.sse" "$CHAT/text.sse"
+final_case resp resp "$FINAL/responses_final.sse" "$FINAL/responses_unmarked.sse" "$RESP/reasoning_text.sse"
+final_case anthropic run "$FINAL/anthropic_final.sse" "$FINAL/anthropic_unmarked.sse" "$STREAMS/text.sse"
+printf 'PASS: a stream error marked not retryable is final on all three wires\n'
+
 if [ "$FAULTS" = yes ]; then
     case_ cross-a2r "sse:$STREAMS/thinking_tool.sse" "sse:$RESP/reasoning_text.sse"
     expect_crash after-result:1 run --model anthropic/model-a --api-url "$URL"

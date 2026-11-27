@@ -170,7 +170,18 @@ int pic_responses_event(void *ctx, const char *event, const char *data, size_t l
                strcmp(type, "response.failed") == 0) {
         rc = terminal(r, data, len);
     } else if (strcmp(type, "error") == 0) {
-        if (ors_sql_text(r, "SELECT coalesce(json_extract(?1,'$.message'), json_extract(?1,'$.error.message'), 'error')", &s, 1,
+        char *final = NULL;
+        if (ors_sql_text(r,
+                         "SELECT CASE WHEN json_type(?1,'$.error.retryable')='false' OR json_type(?1,'$.retryable')='false'"
+                         " THEN coalesce(json_extract(?1,'$.error.type')||': ','')||"
+                         "coalesce(json_extract(?1,'$.message'), json_extract(?1,'$.error.message'), 'error') END",
+                         &final, 1, data, len) != 0) {
+            rc = -1;
+        } else if (final) {
+            r->final_error = 1;
+            rc = keep(r, &r->error, final);
+            r->terminal = 1;
+        } else if (ors_sql_text(r, "SELECT coalesce(json_extract(?1,'$.message'), json_extract(?1,'$.error.message'), 'error')", &s, 1,
                      data, len) == 0) {
             rc = keep(r, &r->error, s);
             r->terminal = 1;

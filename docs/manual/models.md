@@ -133,6 +133,11 @@ it had and `pic endpoints list` says why. pic lists what the server says it has 
 check that each model answers; one it cannot serve fails when you send to it. `pic endpoints
 remove NAME` forgets the endpoint and its key.
 
+A server that fails after it has begun streaming is normally asked again, up to three attempts. If
+its error event says `"retryable": false`, pic does not ask again, in case the request already
+ran upstream and would be billed twice: the request ends failed, showing the error's type and
+message.
+
 ## Thinking
 
 `--thinking LEVEL` takes off, minimal, low, medium, high, xhigh or max, as the model supports them.

@@ -6,6 +6,7 @@ here with each landing; `/changelog` shows this file.
 - For programs that vendor pic's sources, such as flak: each source file now compiles on its own with `-std=c11 -pedantic` under glibc, defining the feature-test macros it needs itself.
 ## 2026-11-27
 
+- A server whose streamed error says `"retryable": false` is no longer asked again: the request ends failed with that error's type and message, so a request that may already have run upstream is not sent twice. Chat Completions, Responses and Messages streams all do this.
 - A conversation you archived and then deleted now shows in a paired phone's Recently deleted, and comes back archived when you restore it.
 
 ## 2026-11-26
