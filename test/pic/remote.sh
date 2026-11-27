@@ -1614,7 +1614,7 @@ PNG_B64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH
 GIF_B64='R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
 script "$T/ph1" <<EOS
 send {"type":"sessions"}
-expect "features":["images","asks"]
+expect "features":["images","asks","permissions"]
 send {"type":"sync","session":"$SESSI","seq":-1}
 expect "running":false
 cmd k-img-bad-00000001 {"type":"command","session":"$SESSI","key":"k-img-bad-00000001","payload":{"type":"prompt","message":"not one","images":[{"type":"image","data":"aGVsbG8=","mimeType":"image/png"}]}}
@@ -2090,6 +2090,43 @@ sed -e "s|$DB|/Users/me/.pic/journal.db|g" -e "s|$SIDL|c1a0b7e4|g" -e "s|$DEV1B|
 [ -z "${PIC_UPDATE_FIXTURES:-}" ] || { mkdir -p "$(dirname "$FXD")" && cp "$T/asks.json" "$FXD"; }
 cmp -s "$T/asks.json" "$FXD" || fail "asks fixture: pic's records differ from test/pic/remote-asks.json (PIC_UPDATE_FIXTURES=1 rewrites it): $(diff "$FXD" "$T/asks.json" 2>&1 | head -30)"
 printf 'PASS: the records a phone sees about a question are the ones in test/pic/remote-asks.json\n'
+# Permission modes (docs/manual/permissions.md): the phone sets a conversation's mode with
+# set_permission_mode, committed before the answer; the list and get_state carry permissionMode
+# (the list only when it is not allow); a mode that is not one is refused. A call waiting on the
+# mode is an ask like any other: the phone answers "Allow for this conversation" under ask-ID.
+NOW=$(($(date +%s) * 1000))
+PID1=permpermpermpermperm01
+q "INSERT INTO pic_ask(id, ask_key, session_id, kind, title, body, spec, created_ms, expires_ms, state, version) VALUES('$PID1', 'perm:999999', '$SIDL', 'select', 'Allow bash: make deploy?', 'make deploy', '{\"options\":[{\"label\":\"Allow\"},{\"label\":\"Allow for this conversation\"},{\"label\":\"Deny\"}]}', $NOW, $NOW + 600000, 'open', (SELECT coalesce(max(version), 0) + 1 FROM pic_ask))"
+script "$T/ph1" <<EOS
+cmd k-perm-set-0000001 {"type":"command","session":"$SESSL","key":"k-perm-set-0000001","payload":{"type":"set_permission_mode","mode":"ask-all"}}
+expect "command":"set_permission_mode","success":true,"data":{"permissionMode":"ask-all","allowed":[]}
+cmd k-perm-set-0000002 {"type":"command","session":"$SESSL","key":"k-perm-set-0000002","payload":{"type":"set_permission_mode","mode":"sometimes"}}
+expect "command":"set_permission_mode","success":false,"error":"a permission mode is allow, ask-edits, ask-all or read-only"
+cmd k-perm-state-00001 {"type":"command","session":"$SESSL","key":"k-perm-state-00001","payload":{"type":"get_state"}}
+expect "permissionMode":"ask-all"
+send {"type":"sessions"}
+expect "permissionMode":"ask-all"
+seen {"type":"ask","session":"$SESSL","payload":{"id":"$PID1","kind":"select","title":"Allow bash: make deploy?"
+send {"type":"command","session":"$SESSL","key":"ask-$PID1","payload":{"type":"answer","id":"$PID1","value":"Allow for this conversation"}}
+expect "command":"answer","success":true,"data":{"result":"answered","id":"$PID1","value":"Allow for this conversation"
+cmd k-perm-set-0000003 {"type":"command","session":"$SESSL","key":"k-perm-set-0000003","payload":{"type":"set_permission_mode","mode":"allow"}}
+expect "command":"set_permission_mode","success":true,"data":{"permissionMode":"allow","allowed":[]}
+EOS
+done_ok $PR "permissions: phone"
+# a resend of the first key after the mode was changed elsewhere (this journal holds the fixture's
+# made-up rows, so a full pic would refuse it: the change is written as set_permission_mode writes it)
+# gets the first answer, and changes nothing
+q "UPDATE pic_permission SET mode = 'read-only' WHERE session_id = '$SIDL'"
+script "$T/ph1" <<EOS
+cmd k-perm-set-0000001 {"type":"command","session":"$SESSL","key":"k-perm-set-0000001","payload":{"type":"set_permission_mode","mode":"ask-all"}}
+expect "command":"set_permission_mode","success":true,"data":{"permissionMode":"ask-all","allowed":[]}
+EOS
+done_ok $PR "permissions: resend"
+[ "$(q "SELECT mode FROM pic_permission WHERE session_id = '$SIDL'")" = read-only ] || fail "permissions: the resend changed it: $(q 'SELECT * FROM pic_permission')"
+q "UPDATE pic_permission SET mode = 'allow' WHERE session_id = '$SIDL'"
+[ "$(q "SELECT mode FROM pic_permission WHERE session_id = '$SIDL'")" = allow ] || fail "permissions: the row: $(q 'SELECT * FROM pic_permission')"
+[ "$(q "SELECT state, answer FROM pic_ask WHERE id = '$PID1'")" = 'answered|"Allow for this conversation"' ] || fail "permissions: the ask: $(q "SELECT * FROM pic_ask WHERE id = '$PID1'")"
+printf 'PASS: the phone sets a conversation'"'"'s permission mode, sees it in the list and get_state, and answers a call that asks\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 

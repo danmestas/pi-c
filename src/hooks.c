@@ -22,6 +22,7 @@
 #include "hooks.h"
 #include "input.h"
 #include "net.h"
+#include "perm.h"
 #include "pic.h"
 #include "platform.h"
 #include "userdb.h"
@@ -386,7 +387,7 @@ static void judge(pic_store *s, const char *event, const pic_spawn_result *p, in
                     r->updated_output = dup_str(new_output);
                 }
                 if (is(event, "PreToolUse")) {
-                    /* "ask" runs the call: pic has no permission prompts. */
+                    /* "ask" puts the call to the person in every permission mode (perm.h). */
                     if ((perm && is(perm, "deny")) || (!perm && decision && is(decision, "block"))) {
                         r->outcome = "deny";
                         r->reason = perm_reason && *perm_reason ? dup_str(perm_reason)
@@ -394,6 +395,9 @@ static void judge(pic_store *s, const char *event, const pic_spawn_result *p, in
                                                                 : dup_str("denied by a PreToolUse hook");
                     } else if (perm && (is(perm, "allow") || is(perm, "ask"))) {
                         r->outcome = is(perm, "allow") ? "allow" : "ask";
+                        if (is(perm, "ask") && perm_reason && *perm_reason) {
+                            r->reason = dup_str(perm_reason);
+                        }
                     } else if (!perm && decision && is(decision, "approve")) {
                         r->outcome = "allow";
                     }
@@ -424,13 +428,15 @@ static void judge(pic_store *s, const char *event, const pic_spawn_result *p, in
 /* The common fields, then EXTRA's members. */
 static char *input_json(pic_store *s, const pic_hook_fire *f, const char *extra) {
     sqlite3_stmt *q = NULL;
-    char *out = NULL;
-    if (sqlite3_prepare_v2(s->db,
+    char *out = NULL, mode[16];
+    if (pic_perm_get(s, f->session, mode, sizeof mode) != 0 ||
+        sqlite3_prepare_v2(s->db,
                            "SELECT json_object('session_id', ?1, 'transcript_path', ?2, 'cwd', ?3, 'hook_event_name', ?4,"
-                           " 'harness', 'pic', 'permission_mode', 'bypassPermissions')",
+                           " 'harness', 'pic', 'permission_mode', ?5)",
                            -1, &q, NULL) != SQLITE_OK) {
         return NULL;
     }
+    sqlite3_bind_text(q, 5, pic_perm_claude_name(mode), -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 1, f->session, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 2, s->hooks->userdb, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 3, s->hooks->workspace, -1, SQLITE_STATIC);

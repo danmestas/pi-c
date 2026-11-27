@@ -476,4 +476,4 @@ done:
 static int ts_default(void) { return pic_tool_has_deferred(); }
 
 const pic_tool_def pic_toolsearch_tool = {"tool_search", pic_toolsearch_schema, 1, 1, PIC_TIER_BUNDLED, 0, ts_default,
-                                          ts_run, NULL};
+                                          ts_run, NULL, 1};

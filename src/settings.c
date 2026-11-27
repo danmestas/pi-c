@@ -132,6 +132,15 @@ static const pic_setting_def pst_rows[] = {
     {"offline", "false", "offline", NULL, G_BEHAVIOUR, "Offline", PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,
      "Send nothing but requests to the model: no model catalog fetch from pi.dev, no free check of a key.",
      PIC_APPLY_NOW},
+    /* main.c bench_options: one of perm.h's modes, else pic refuses to start */
+    {"permissionMode", "allow", "permissionMode", NULL, G_BEHAVIOUR, "Permission mode", PIC_SET_CHOICE,
+     {"allow", "ask-edits", "ask-all", "read-only"}, {NULL}, 0, 0, NULL, NULL,
+     "Which tool calls a new conversation asks you about first: none, edits, all but reads, or no changes at all.",
+     PIC_APPLY_NEW_CONVERSATION},
+    /* perm.c perm_read_only, at each call: MCP tool names, or prefixes ending in * */
+    {"readOnlyTools", "", "readOnlyTools", NULL, G_BEHAVIOUR, "Read-only tools", PIC_SET_TEXT, {NULL}, {NULL}, 0, 0, T_LINE,
+     "none", "MCP tools a permission mode treats as read-only, such as mcp__docs__* (a server's word is not enough).",
+     PIC_APPLY_NEXT_REQUEST},
     /* compact.c pic_branch_settings_get: only true skips */
     {"branchSummary.skipPrompt", "false", "branchSummary", "skipPrompt", G_BEHAVIOUR, "Skip branch summary prompt",
      PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,

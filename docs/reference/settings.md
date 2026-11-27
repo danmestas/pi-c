@@ -23,6 +23,8 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `codemode` | true, false | false | offer the codemode tool, scripts that call the other tools ([codemode](../manual/codemode.md)); `/codemode` switches it for the session, `PIC_CODEMODE` for one process |
 | `toolExecution` | parallel, sequential | parallel | whether a reply's tool calls run at once or one by one, as Pi's; Tool execution in `/settings` |
 | `cacheRetention` | short, long, none | short | the prompt cache retention: long is 1 hour (OpenAI 24 hours); `PI_CACHE_RETENTION=long` too |
+| `permissionMode` | allow, ask-edits, ask-all, read-only | allow | the [permission mode](../manual/permissions.md) a new conversation starts with: which tool calls ask first, or are refused; `--permission-mode` and `/permissions` set one conversation's |
+| `readOnlyTools` | comma list | none | MCP tools a [permission mode](../manual/permissions.md) treats as read-only: full names, or whole servers as `mcp__SERVER__*`, from the next call; pic's own tools are unaffected, any other `*` names nothing, and a server's `readOnlyHint` alone does not count |
 | `offline` | true, false | false | send nothing but requests to the model: no model catalog fetch from pi.dev and no free check of a key; `PIC_MODEL_CATALOG=offline` stops only the catalog |
 | `theme` | name | system | the terminal interface's colour theme: dark, light, light/dark, system or a custom theme |
 | `notifyWhenDone` | true, false | true | ring the bell and ask for a desktop notification when a reply is ready and the window is not focused |

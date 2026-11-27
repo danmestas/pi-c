@@ -76,6 +76,10 @@ typedef struct pic_store {
      * request unfinished for the user to choose another key, model or wait
      * (the terminal's swap prompt), instead of failing it. */
     int hold_key_failures;
+    /* A conversation's permission mode (perm.h), taken when a request is admitted: permission_set
+     * becomes the conversation's (--permission-mode); else permission_default (the setting
+     * permissionMode) becomes a new conversation's. NULL: neither. */
+    const char *permission_set, *permission_default;
     /* The reply streaming now, published for followers (pic_live_begin): its file, the journal's
      * last entry when it began, and its descriptor (-1 before the first text, -2 when it cannot
      * be written). NULL: no reply is streaming. */

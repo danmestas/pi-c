@@ -115,6 +115,30 @@ grep -qi "^Mcp-Name: echo" "$T/cur"/*.req || fail "Mcp-Name header"
 grep -c "$SECRET" "$T/d" "$DB" "$DB-wal" 2>/dev/null | grep -qv ':0$' && fail "the secret reached the journal"
 printf 'PASS: server tools are declared, called through a request and journaled; secrets stay out\n'
 
+# ---- permission modes: a server's readOnlyHint alone does not make a tool read-only ---------------
+fresh
+printf 'tool raw mcp__cur__echo {"text":"ro"}\ntext done\n' > "$T/s1p"
+pic --permission-mode read-only submit job 'echo in read-only' > /dev/null
+pic run --script "$T/s1p" > /dev/null 2> "$T/e" || fail "read-only run: $(cat "$T/e")"
+"$SQLITE3" "$DB" "SELECT result FROM pic_effect WHERE tool = 'mcp__cur__echo'" | grep -qF 'read-only' ||
+    fail "read-only: the hinted tool ran: $("$SQLITE3" "$DB" 'SELECT state, result FROM pic_effect')"
+fresh
+"$PIC" settings readOnlyTools 'mcp__cur__*' > /dev/null
+pic --permission-mode read-only submit job 'echo, listed' > /dev/null
+pic run --script "$T/s1p" > /dev/null 2> "$T/e" || fail "readOnlyTools run: $(cat "$T/e")"
+"$PIC" settings --unset readOnlyTools > /dev/null
+[ "$("$SQLITE3" "$DB" "SELECT state, is_error FROM pic_effect WHERE tool = 'mcp__cur__echo'")" = "done|0" ] ||
+    fail "readOnlyTools: the listed tool: $("$SQLITE3" "$DB" 'SELECT state, result FROM pic_effect')"
+# a prefix names a whole server, ending at its __: mcp__cu* and mcp__cur* name nothing
+fresh
+"$PIC" settings readOnlyTools 'mcp__cu*, mcp__cur*, mcp____*, *' > /dev/null
+pic --permission-mode read-only submit job 'echo, half named' > /dev/null
+pic run --script "$T/s1p" > /dev/null 2> "$T/e" || fail "readOnlyTools prefix run: $(cat "$T/e")"
+"$PIC" settings --unset readOnlyTools > /dev/null
+"$SQLITE3" "$DB" "SELECT result FROM pic_effect WHERE tool = 'mcp__cur__echo'" | grep -qF 'read-only' ||
+    fail "readOnlyTools prefix: a partial server name counted: $("$SQLITE3" "$DB" 'SELECT state, result FROM pic_effect')"
+printf 'PASS: an MCP tool is read-only for a permission mode only when readOnlyTools names it or its whole server\n'
+
 # ---- errors, a timeout, a dying server and a long answer -----------------------------------------
 fresh
 printf 'tool raw mcp__cur__fail {}\traw mcp__cur__boom {}\traw mcp__cur__big {}\ntext done\n' > "$T/s2"

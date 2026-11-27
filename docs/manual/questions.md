@@ -1,7 +1,8 @@
 # Questions
 
 Sometimes a conversation cannot go on until a person answers: the model asked to start a loop or a
-goal, and it waits for your OK. pic keeps each such question in the journal until one answer
+goal, and it waits for your OK; or a tool call waits for your yes under the conversation's
+[permission mode](permissions.md). pic keeps each such question in the journal until one answer
 comes, so it survives a crash or a closed terminal, and you can answer it from wherever you are:
 the terminal, a phone, another shell, or a program on `pic --mode rpc`. The first answer is the one
 that counts; any later one is refused and told what was answered, and by whom.

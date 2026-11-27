@@ -360,6 +360,10 @@ and the list puts the conversation under the ones that need you. The first answe
 counts: when the terminal or another phone answered first, the phone says so and shows that
 answer.
 
+A tool call waiting under the conversation's [permission mode](permissions.md) is such a question,
+with Allow, Allow for this conversation and Deny. The phone also shows each conversation's mode and
+can change it.
+
 ### Unpairing
 
 `pic remote unpair ID` takes the first four or more hex characters of the id from `pic remote
