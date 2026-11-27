@@ -33,7 +33,7 @@ static const pic_tool_def *tr_deferred[TR_MAX]; /* the registered tools marked d
 static pic_defer_reach tr_reach[TR_MAX];         /* what each of them waits for */
 static size_t tr_ndeferred;
 static const pic_tool_def *tr_standers[TR_MAX]; /* tools that stand for MCP servers, and how */
-static char *(*tr_stand_fn[TR_MAX])(const char *input);
+static char *(*tr_stand_fn[TR_MAX])(const pic_tool_def *def, const char *input);
 static size_t tr_nstanders;
 
 static void tr_unstand(const pic_tool_def *d) {
@@ -47,7 +47,7 @@ static void tr_unstand(const pic_tool_def *d) {
     }
 }
 
-int pic_tool_stand_for(const pic_tool_def *def, char *(*fn)(const char *input)) {
+int pic_tool_stand_for(const pic_tool_def *def, char *(*fn)(const pic_tool_def *def, const char *input)) {
     size_t i;
     for (i = 0; i < tr_n && tr_tools[i] != def; i++) {
     }
@@ -63,7 +63,7 @@ int pic_tool_stand_for(const pic_tool_def *def, char *(*fn)(const char *input)) 
 char *pic_tool_stands_for(const pic_tool_def *def, const char *input) {
     for (size_t i = 0; def && i < tr_nstanders; i++) {
         if (tr_standers[i] == def) {
-            return tr_stand_fn[i](input ? input : "{}");
+            return tr_stand_fn[i](def, input ? input : "{}");
         }
     }
     return NULL;

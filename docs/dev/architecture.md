@@ -155,20 +155,24 @@ deferred tool is in play whatever a plain `--tools` list names unless `--exclude
 `tool_search`, and they switch it on; `PIC_DEFER_CODEMODE` tools switch codemode on (unless its
 setting or `PIC_CODEMODE` says), are never searched or revealed, and `pic_toolset_run` answers "not
 found" to a call of one that is not nested in a script. A `hidden` tool is not registered, nor is
-one whose exposure is not an exposure. A project's override is a second layer kept beside the user's
-(`proj_exposure`, `proj_tool_exposure`): `mcp_exposure_of` resolves the tool in each layer (a `null`
-entry is no opinion, any other non-exposure is `hidden`) and takes the narrower (`direct` >
-`deferred` > `codemode` > `hidden`), and the server is enabled only when both layers allow it.
-Project entries find the user's server by its normalised name (`-` as `_`), as `pic mcp add` refuses
-a second name that normalises the same. Whether a server has resources comes from the capabilities
-`server/discover` or `initialize` gives, so listing a server asks again rather than using the cached
-revision. `pic_codemode_prepare` runs after `pic_mcp_register`, so the catalog scripts get has the
-MCP tools; `--no-mcp` skips `pic_mcp_register`.
+one whose exposure is not an exposure. A project file's override is a layer kept beside the user's
+(`layer_exposure`, `layer_tool_exposure`, one per file): `mcp_exposure_by` resolves the tool in each
+layer (a `null` entry is no opinion, any other non-exposure is `hidden`, a non-object `toolExposure`
+hides the server) and takes the narrowest (`direct` > `deferred` > `codemode` > `hidden`), naming
+the file that narrowed it; the server is enabled only when every layer allows it. A project entry
+with `command`, `url` or `type` under the name of a user's server is ignored with a warning on that
+server. A project server's tools, and a resource call that reaches one, stand for `mcp-project:NAME`
+(`pic_tool_stand_for`), which no `readOnlyTools` entry matches. Project entries find the user's
+server by its normalised name (`-` as `_`), as `pic mcp add` refuses a second name that normalises
+the same. Whether a server has resources comes from the capabilities `server/discover` or
+`initialize` gives, so listing a server asks again rather than using the cached revision.
+`pic_codemode_prepare` runs after `pic_mcp_register`, so the catalog scripts get has the MCP tools;
+`--no-mcp` skips `pic_mcp_register`.
 
 The resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`) are
 registered when a reachable server's capabilities named resources at its last listing (`resources`
-in its row), with the widest exposure among those servers; they are replay-safe, not `read_only`, and
-`sequential` when one of them is a stdio server. Each stands for the servers a call reaches
+in its row), with the widest exposure among those servers; they are replay-safe, not `read_only`,
+and `sequential` when one of them is a stdio server. Each stands for the servers a call reaches
 (`pic_tool_stand_for`: `mcp__SERVER__` per server), so `perm.c` counts it read-only only when
 `readOnlyTools` names every one whole; the registry holds the function, so core never reads MCP. A
 call asks the server in the child, as a tool call does (`mcp_row_ask`).

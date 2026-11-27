@@ -9607,6 +9607,30 @@ static void mc_tool_own(app *a, const char *tool, char **own, char **server_x) {
     free(all);
 }
 
+/* Whether the selected server's TOOL is still left out of requests (its exposure, every layer's). */
+static int mc_tool_hidden(app *a, const char *tool) {
+    char *all = cl_ask("get_mcp_servers", "", NULL, 0), *x = NULL, *key;
+    sqlite3_str *k = sqlite3_str_new(NULL);
+    int hidden;
+    sqlite3_str_appendall(k, "[");
+    cl_quote_to(k, a->mc.server);
+    sqlite3_str_appendall(k, ",");
+    cl_quote_to(k, tool);
+    sqlite3_str_appendall(k, "]");
+    key = sqlite3_str_finish(k);
+    if (all && key) {
+        x = cl_sql("SELECT json_extract(t.value, '$.exposure') FROM json_each(?1, '$.servers') s,"
+                   " json_each(s.value, '$.tools') t WHERE json_extract(s.value, '$.name') = json_extract(?2, '$[0]')"
+                   " AND json_extract(t.value, '$.tool') = json_extract(?2, '$[1]')",
+                   all, key);
+    }
+    hidden = x && strcmp(x, "hidden") == 0;
+    sqlite3_free(key);
+    free(all);
+    free(x);
+    return hidden;
+}
+
 /* set_mcp_tool_exposure for the selected server's TOOL: X, or null (NULL). 0, or -1 with err. */
 static int mc_tool_set(app *a, const char *tool, const char *x, char *err, size_t errcap) {
     sqlite3_str *t = sqlite3_str_new(NULL);
@@ -9661,7 +9685,9 @@ static void mc_tool_toggle(app *a) {
                              err, sizeof err);
         }
     }
-    if (rc == 0) {
+    if (rc == 0 && strcmp(row->group, "Left out") == 0 && mc_tool_hidden(a, tool)) {
+        mc_note(a, 0, "%s: offered by you; the project's file still leaves it out.%s", tool, "");
+    } else if (rc == 0) {
         mc_note(a, 0, strcmp(row->group, "Left out") != 0 ? "%s is left out from the next request.%s"
                                                           : "%s is offered from the next request.%s",
                 tool, "");

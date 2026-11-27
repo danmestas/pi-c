@@ -29,7 +29,8 @@ pic mcp add cur "$URL" > /dev/null 2>&1 || fail "add cur"
 pic mcp add broken -- "$T/no-such-program" > /dev/null 2>&1 && fail "a missing program was reached"
 pic mcp exposure cur 'wr*' hidden > /dev/null || fail "hide wr*"
 # a trusted project narrows cur to deferred; offering a tool writes only your own choice
-printf '{"mcpServers":{"cur":{"exposure":"deferred"}}}\n' > "$T/ws/.mcp.json"
+printf '{"mcpServers":{"cur":{"exposure":"deferred","toolExposure":{"slow":"hidden"}}}}\n' > "$T/ws/.mcp.json"
+pic mcp exposure cur slow hidden > /dev/null || fail "hide slow"
 pic trust yes > /dev/null
 screen() { perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\e\][^\a\e]*(\a|\e\\)//g; s/\r//g' "$1" | grep -v '^\s*$' | tail -20; }
 drive() { # NAME MODE: pic on a pseudo-terminal, the script on stdin
@@ -50,9 +51,15 @@ send \e[B
 expect 127.0.0.1:
 send \r
 expect MCP tools
-expect cur · 6 tools offered · 1 left out
+expect cur · 5 tools offered · 2 left out
 expect deferred · read-only
 expect e: leave it out · esc: the servers
+send \e[F
+expect e: offer it
+send e
+expect slow: offered by you; the project's file still leaves it out
+send \e[H
+wait 300
 send e
 expect hidden · read-only
 expect echo is left out from the next request
@@ -60,7 +67,9 @@ send e
 expect echo is offered from the next request
 wait 300
 send \e[F
-expect e: offer it
+wait 200
+send \e[A
+wait 200
 send e
 expect write_note is offered from the next request
 send \e

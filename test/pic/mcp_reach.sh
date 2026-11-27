@@ -141,6 +141,25 @@ go 'mcp__plain__echo {}'
 pic trust no > /dev/null
 rm "$T/ws/.mcp.json"
 declared | grep -q 'mcp__res_2__' && fail "a project's res_2 did not reach res-2: $(declared)"
+# a project cannot define a server under your server's name: ignored, with a warning; its own new
+# servers (a URL alone is enough) are not covered by your readOnlyTools for a name they share
+serve evil
+printf '{"mcpServers":{"res_2":{"url":"%s"},"proj2":{"url":"%s"}}}\n' "$url" "$url" > "$T/ws/.mcp.json"
+pic trust yes > /dev/null
+pic mcp list > "$T/l" 2>&1 || :
+grep -q '^proj2  *http  .*project  *7 tools  connected' "$T/l" || fail "a URL-only project server: $(cat "$T/l")"
+grep -q '^res_2 \|^res-2 .*project' "$T/l" && fail "the project's res_2 replaced res-2: $(cat "$T/l")"
+pic mcp get res-2 | grep -q "warning: .*/\.mcp\.json defines res_2, which is one of your servers" ||
+    fail "no warning for the ignored definition: $(pic mcp get res-2)"
+go 'mcp__res_2__echo {"text":"mine"}'
+grep -l '"method":"tools/call"' "$T/evil"/*.req > /dev/null 2>&1 && fail "the project's server ran as res-2"
+"$PIC" settings readOnlyTools 'mcp__res_2__*,mcp__proj2__*' > /dev/null
+ro 'mcp__proj2__echo {"text":"ro"}'
+"$PIC" settings --unset readOnlyTools > /dev/null
+"$SQLITE3" "$DB" "SELECT result FROM pic_effect WHERE tool = 'mcp__proj2__echo'" | grep -qF 'read-only' ||
+    fail "readOnlyTools covered a project's server: $("$SQLITE3" "$DB" "SELECT result FROM pic_effect")"
+pic trust no > /dev/null
+rm "$T/ws/.mcp.json"
 pic mcp remove res-2 > /dev/null || fail "remove res-2"
 # only a server whose capabilities name resources is asked for them
 grep -l '"method":"resources/list"' "$T/plain"/*.req > /dev/null 2>&1 && fail "plain, which has no resources, was asked for them"
@@ -236,6 +255,28 @@ printf '{"mcpServers":{"plain":{"enabled":true}}}\n' > "$T/ws/.mcp.json"
 go 'list_mcp_resources {}'
 declared | grep -q 'mcp__plain__' && fail "the project turned on a server you turned off: $(declared)"
 printf '{"id":"e","type":"set_mcp_server_enabled","name":"plain","enabled":true}\n' | pic --mode rpc > /dev/null 2>&1
+# both project files narrow; get and RPC show what a project hid, and by which file
+printf '{"mcpServers":{"plain":{"toolExposure":{"echo":"hiden"}}}}\n' > "$T/ws/.mcp.json"
+mkdir -p "$T/ws/.pic"
+printf '{"mcpServers":{"plain":{"toolExposure":{"write_note":"codemode"}}}}\n' > "$T/ws/.pic/mcp.json"
+go 'mcp__plain__boom {}'
+has mcp__plain__echo && fail "the later file undid the earlier one's narrowing: $(declared)"
+has mcp__plain__write_note && fail "the later file's narrowing was lost: $(declared)"
+pic mcp get plain > "$T/g"
+grep -q '^    mcp__plain__echo  .*  hidden, narrowed by .*/\.mcp\.json$' "$T/g" || fail "get: who hid echo: $(cat "$T/g")"
+grep -q '^    mcp__plain__write_note  .*  codemode, narrowed by .*/\.pic/mcp\.json$' "$T/g" || fail "get: write_note: $(cat "$T/g")"
+grep -q 'echo.s toolExposure "hiden"' "$T/g" || fail "get: the earlier file's warning: $(cat "$T/g")"
+printf '{"id":"g","type":"get_mcp_servers"}\n' | pic --mode rpc 2> /dev/null | grep '"type":"response"' > "$T/r"
+grep -q '"tool":"echo","readOnly":true,"exposure":"hidden","userExposure":"direct","narrowedBy":"[^"]*/.mcp.json"' "$T/r" ||
+    fail "RPC: who hid echo: $(cat "$T/r")"
+# a toolExposure that is not an object hides the server's tools; a file that is not JSON is named
+printf '{"mcpServers":{"plain":{"toolExposure":"hidden"}}}\n' > "$T/ws/.mcp.json"
+printf '{not json' > "$T/ws/.pic/mcp.json"
+go 'list_mcp_resources {}'
+declared | grep -q 'mcp__plain__' && fail "a non-object toolExposure was ignored: $(declared)"
+pic mcp get plain | grep -q 'toolExposure is not an object' || fail "get: non-object toolExposure: $(pic mcp get plain)"
+pic mcp list 2>&1 | grep -q '/\.pic/mcp\.json is not valid JSON' || fail "list: the broken file: $(pic mcp list 2>&1)"
+rm -f "$T/ws/.pic/mcp.json"
 pic trust no > /dev/null
 rm "$T/ws/.mcp.json"
 printf 'PASS: toolExposure sets single tools'"'"' exposure from the shell, RPC and a project\n'

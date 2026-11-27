@@ -21,7 +21,8 @@ other `*` (`*` alone, `mcp__do*`, `mcp____*`) names nothing. The wildcard stops 
 so a server whose name contains `__` is listed by its own full `mcp__NAME__*`. The resource tools
 (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`) count as changes too:
 one is read-only only when `readOnlyTools` names, as `mcp__SERVER__*`, the server it reads, or for
-a listing of every server, each server with resources.
+a listing of every server, each server with resources. It covers your own servers only: a
+[project's server](mcp.md#a-projects-servers) counts as changing things whatever its name.
 
 ## Choosing a mode
 
