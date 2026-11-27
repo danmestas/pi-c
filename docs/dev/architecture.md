@@ -147,29 +147,31 @@ on one process kept for the rest of the request and stopped at exit (stdin close
 SIGKILL to its group); it is reported to `pic ps` as kind `mcp`.
 
 A tool whose exposure (its `toolExposure` entry, else its server's) is `deferred` or `codemode` is
-marked deferred in the registry (`pic_tool_defer`, with `PIC_DEFER_SEARCH` or
-`PIC_DEFER_CODEMODE`): it runs and is chosen by the tool flags like any tool, but
-`pic_toolset_schemas` leaves it out of the tools a session freezes, codemode's description does not
-list it (its catalog does), and a deferred tool is in play whatever a plain `--tools` list names
-unless `--exclude-tools` or an `mcp__` entry removes it. `PIC_DEFER_SEARCH` tools are what
-`pic_toolset_deferred` gives `tool_search`, and they switch it on; `PIC_DEFER_CODEMODE` tools switch
-codemode on (unless its setting or `PIC_CODEMODE` says), are never searched or revealed, and
-`pic_toolset_run` answers "not found" to a call of one that is not nested in a script. A `hidden`
-tool is not registered, nor is one whose exposure is not an exposure. A project's override is
-merged over the user's `toolExposure` (`json_patch`), and a tool the user's own exposure hides
-stays hidden (`mcp_exposure_of`). Whether a server has resources comes from the capabilities
-`server/discover` or `initialize` gives, so listing a server asks again rather than using the
-cached revision. `pic_codemode_prepare`
-runs after `pic_mcp_register`, so the catalog scripts get has the MCP tools; `--no-mcp` skips
-`pic_mcp_register`.
+marked deferred in the registry (`pic_tool_defer`, with `PIC_DEFER_SEARCH` or `PIC_DEFER_CODEMODE`):
+it runs and is chosen by the tool flags like any tool, but `pic_toolset_schemas` leaves it out of
+the tools a session freezes, codemode's description does not list it (its catalog does), and a
+deferred tool is in play whatever a plain `--tools` list names unless `--exclude-tools` or an
+`mcp__` entry removes it. `PIC_DEFER_SEARCH` tools are what `pic_toolset_deferred` gives
+`tool_search`, and they switch it on; `PIC_DEFER_CODEMODE` tools switch codemode on (unless its
+setting or `PIC_CODEMODE` says), are never searched or revealed, and `pic_toolset_run` answers "not
+found" to a call of one that is not nested in a script. A `hidden` tool is not registered, nor is
+one whose exposure is not an exposure. A project's override is a second layer kept beside the user's
+(`proj_exposure`, `proj_tool_exposure`): `mcp_exposure_of` resolves the tool in each layer (a `null`
+entry is no opinion, any other non-exposure is `hidden`) and takes the narrower (`direct` >
+`deferred` > `codemode` > `hidden`), and the server is enabled only when both layers allow it.
+Project entries find the user's server by its normalised name (`-` as `_`), as `pic mcp add` refuses
+a second name that normalises the same. Whether a server has resources comes from the capabilities
+`server/discover` or `initialize` gives, so listing a server asks again rather than using the cached
+revision. `pic_codemode_prepare` runs after `pic_mcp_register`, so the catalog scripts get has the
+MCP tools; `--no-mcp` skips `pic_mcp_register`.
 
 The resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`) are
-registered when a reachable server answered `resources/list` at its last listing (`resources` in
-its row), with the widest exposure among those servers; they are replay-safe, not `read_only`, and
+registered when a reachable server's capabilities named resources at its last listing (`resources`
+in its row), with the widest exposure among those servers; they are replay-safe, not `read_only`, and
 `sequential` when one of them is a stdio server. Each stands for the servers a call reaches
 (`pic_tool_stand_for`: `mcp__SERVER__` per server), so `perm.c` counts it read-only only when
-`readOnlyTools` names every one whole; the registry holds the function, so core never reads MCP. A call asks the server in the child, as a tool
-call does (`mcp_row_ask`).
+`readOnlyTools` names every one whole; the registry holds the function, so core never reads MCP. A
+call asks the server in the child, as a tool call does (`mcp_row_ask`).
 
 ### tool_search
 
@@ -232,19 +234,18 @@ process; the interface never links mcp.c.
   that worked, `error` the last failure's reason. The key is `picu_credential`'s row named for
   the endpoint. models.c resolves `NAME/MODEL` to the URL (`openai-completions`) only when no
   built-in or models-file provider has the name.
-- MCP servers (mcp.c): `picu_mcp_server(name, transport, url, command, cwd, header_names,
-  env_names, sealed, description, exposure, timeout, enabled, era, tools, added_ms, listed_ms,
-  error, resources, tool_exposure)` in `~/.pic/pic.sqlite`; `tool_exposure` is Pi's
-  `toolExposure`, a JSON object of tool names or patterns to exposures, and `resources` whether the
-  last listing's `resources/list` was answered. `command` is the stdio argv as a JSON array;
-  `header_names` and `env_names` are JSON arrays of names only. `sealed` is one JSON object, `{"origin", "headers":
+- MCP servers (mcp.c): `picu_mcp_server(name, transport, url, command, cwd, header_names, env_names,
+  sealed, description, exposure, timeout, enabled, era, tools, added_ms, listed_ms, error,
+  resources, tool_exposure)` in `~/.pic/pic.sqlite`; `tool_exposure` is Pi's `toolExposure`, a JSON
+  object of tool names or patterns to exposures, and `resources` whether the last listing's
+  capabilities named resources. `command` is the stdio argv as a JSON array; `header_names` and
+  `env_names` are JSON arrays of names only. `sealed` is one JSON object, `{"origin", "headers":
   [[name, value]], "env": [[name, value]]}`, sealed under the AAD `mcp-server:NAME`; `pic auth
-  rekey` reseals it and `pic auth reset` clears it. `tools` is the last `tools/list` as given,
-  `era` the revision spoken. A trusted project's servers are read from its files each time and
-  their listings kept in `picu_mcp_project(workspace, name, entry, era, tools, listed_ms, error,
-  resources)`,
-  keyed by the workspace's real path; the cached `tools` count only while `entry` (the file's
-  entry, as `json()` normalises it) is unchanged.
+  rekey` reseals it and `pic auth reset` clears it. `tools` is the last `tools/list` as given, `era`
+  the revision spoken. A trusted project's servers are read from its files each time and their
+  listings kept in `picu_mcp_project(workspace, name, entry, era, tools, listed_ms, error,
+  resources)`, keyed by the workspace's real path; the cached `tools` count only while `entry` (the
+  file's entry, as `json()` normalises it) is unchanged.
 - Skill use, for ranking the skill list under its budget: `picu_skill_use(name, path, uses,
   last_ms)` in `~/.pic/pic.sqlite`, keyed by the skill's name and the path it was discovered at.
   skills.c adds a row on `/skill:NAME` and, through the tools' read observer

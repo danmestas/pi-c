@@ -43,6 +43,32 @@ or `-web_fetch` leaves it out, and the `offline` setting refuses it, saying so.
 The call is a GET, so after a crash a call that had started runs again. PreToolUse hooks and the
 secret guard see it like any tool call, so a hook can refuse a URL ([hooks](hooks.md)).
 
+## Web search
+
+`web_search {query, count}` searches the web through [Brave Search](https://brave.com/search/api/)
+and returns a numbered list: a title, the address and a short snippet for each result. The model
+reads a page it likes with `web_fetch`. It is offered by default once a key exists (below);
+`--exclude-tools web_search` or `-web_search` leaves it out, `--tools +web_search` offers it without
+a key (it then says how to add one), and the `offline` setting refuses it, saying so.
+
+- It needs a Brave Search API key. Add it once with `pic login brave-search` (or
+  `/login brave-search`), which seals it as it does any key ([credentials](credentials.md)), or
+  set `BRAVE_API_KEY`. With neither, the tool is not offered. pic reads the key stored under its
+  default name, so a key saved only with `--as NAME` leaves the tool out. A conversation already
+  open keeps the tools it started with: a key added meanwhile counts from the next conversation.
+  The key is sent to Brave only, as a header, and is never shown to the model or written to the
+  journal.
+- `count` is how many results, 5 by default and at most 10. The query is at most 400 characters.
+  A reply over 2 MB or a search that takes over 20 seconds fails. Snippets are cut to 500 characters.
+- Markup and entities in titles and snippets become plain text and control characters are dropped,
+  because the words come from the open web.
+- A failure says which: a refused key, an exhausted quota (HTTP 429, with the wait Brave names), or
+  Brave's status.
+
+The query leaves your machine for Brave, so [permission modes](permissions.md) count the call as a
+change: `ask-all` asks, `read-only` refuses. A call that had started runs again after a crash.
+PreToolUse hooks and the secret guard see it like any tool call (the hook name is `WebSearch`).
+
 ## Search ignores nothing
 
 `grep`, `find` and the file lists behind `@` completion and file pickers (the RPC command

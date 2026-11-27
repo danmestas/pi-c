@@ -64,8 +64,8 @@ static char *wf_fmt(int *is_error, const char *fmt, ...) {
 
 /* ---- the input --------------------------------------------------------------------------- */
 
-/* The first column of SQL's first row, with ?1 bound to A, as text (malloc'd), or NULL. */
-static char *wf_json(const char *sql, const char *a) {
+/* (webfetch.h) The first column of SQL's first row, with ?1 bound to A, as text (malloc'd), or NULL. */
+char *pic_web_json(const char *sql, const char *a) {
     sqlite3 *db = NULL;
     sqlite3_stmt *q = NULL;
     char *out = NULL;
@@ -432,9 +432,9 @@ static const unsigned short wf_cp1252[32] = {
     0x20ac, 0, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017d, 0,
     0,      0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178};
 
-/* IN as valid UTF-8 without NULs or bare CRs (malloc'd, *LEN set); LATIN1: its bytes are
- * ISO-8859-1. */
-static char *wf_utf8(const char *in, size_t n, int latin1, size_t *len) {
+/* IN as valid UTF-8 (malloc'd, *LEN set), with NUL, C0 controls (but tab, newline; CR becomes
+ * newline), DEL and C1 controls dropped. LATIN1: the bytes are windows-1252. */
+char *pic_web_utf8(const char *in, size_t n, int latin1, size_t *len) {
     char *out = malloc(n * 3 + 1);
     size_t o = 0;
     if (!out) {
@@ -543,23 +543,23 @@ static char *wf_run(void *state, const char *workspace, const char *tool, const 
     if (pic_offline()) {
         return wf_fmt(is_error, "web_fetch: offline is on, so nothing was fetched (turn it off with pic settings --unset offline)");
     }
-    type = wf_json("SELECT json_valid(?1) || json_type(?1)", input);
+    type = pic_web_json("SELECT json_valid(?1) || json_type(?1)", input);
     if (!type || strcmp(type, "1object") != 0) {
         free(type);
         return wf_fmt(is_error, "web_fetch: the input is not a JSON object");
     }
     free(type);
-    type = wf_json("SELECT json_type(?1, '$.url')", input);
-    urlv = type && strcmp(type, "text") == 0 ? wf_json("SELECT json_extract(?1, '$.url')", input) : NULL;
+    type = pic_web_json("SELECT json_type(?1, '$.url')", input);
+    urlv = type && strcmp(type, "text") == 0 ? pic_web_json("SELECT json_extract(?1, '$.url')", input) : NULL;
     free(type);
     if (!urlv || !*urlv) {
         free(urlv);
         return wf_fmt(is_error, "web_fetch: url is required, a string beginning http:// or https://");
     }
-    type = wf_json("SELECT json_type(?1, '$.max_chars')", input);
+    type = pic_web_json("SELECT json_type(?1, '$.max_chars')", input);
     if (type) {
         if (strcmp(type, "integer") == 0 || strcmp(type, "real") == 0) {
-            maxv = wf_json("SELECT cast(json_extract(?1, '$.max_chars') as integer)", input);
+            maxv = pic_web_json("SELECT cast(json_extract(?1, '$.max_chars') as integer)", input);
             max_chars = maxv ? strtol(maxv, NULL, 10) : 0;
         } else {
             max_chars = 0;
@@ -682,7 +682,7 @@ static char *wf_run(void *state, const char *workspace, const char *tool, const 
             free(m);
             goto out;
         }
-        clean = wf_utf8(r.p ? r.p : "", r.len, latin1, &clen_);
+        clean = pic_web_utf8(r.p ? r.p : "", r.len, latin1, &clen_);
         if (!clean) {
             result = wf_fmt(is_error, "web_fetch: out of memory");
             goto out;

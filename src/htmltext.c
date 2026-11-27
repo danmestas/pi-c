@@ -66,6 +66,7 @@ typedef struct {
     int marker_indent;
     int cell;    /* cells already written in this table row */
     int in_pre;  /* inside <pre> */
+    int plain;   /* words only: no markdown marks, links or images */
     long budget; /* bytes left to scan for closing tags; spent, the rest of the page is dropped */
     ht_hb title;
     pic_html_resolve_fn resolve;
@@ -609,7 +610,7 @@ static size_t ht_do_anchor(ht_conv *c, const char *s, size_t n, size_t from, con
     href = ht_attr(t, "href");
     label = ht_anchor_label(s, from, inner);
     if (label && *label) {
-        if (href && *href && href[0] != '#' && strncasecmp(href, "javascript:", 11) != 0 && strncasecmp(href, "mailto:", 7) != 0 &&
+        if (!c->plain && href && *href && href[0] != '#' && strncasecmp(href, "javascript:", 11) != 0 && strncasecmp(href, "mailto:", 7) != 0 &&
             strncasecmp(href, "tel:", 4) != 0 && strncasecmp(href, "data:", 5) != 0) {
             char *abs = c->resolve ? c->resolve(c->ctx, href) : NULL;
             ht_puts_(c, "[");
@@ -631,6 +632,9 @@ static size_t ht_do_anchor(ht_conv *c, const char *s, size_t n, size_t from, con
 /* An inline ht_mark: before the next word it opens, glued to it; as a close it follows the last
  * word, and any space owed stays owed. */
 static void ht_mark(ht_conv *c, const char *m, int closing) {
+    if (c->plain) {
+        return;
+    }
     if (closing) {
         int sp = c->want_space;
         c->want_space = 0;
@@ -690,7 +694,7 @@ static void ht_text_run(ht_conv *c, const char *s, size_t n) {
     }
 }
 
-char *pic_html_to_text(const char *s, size_t n, pic_html_resolve_fn resolve_fn, void *ctx) {
+static char *ht_convert(const char *s, size_t n, pic_html_resolve_fn resolve_fn, void *ctx, int plain) {
     ht_conv c;
     size_t i = 0;
     int in_title = 0;
@@ -698,6 +702,7 @@ char *pic_html_to_text(const char *s, size_t n, pic_html_resolve_fn resolve_fn, 
     memset(&c, 0, sizeof c);
     c.resolve = resolve_fn;
     c.ctx = ctx;
+    c.plain = plain;
     c.bol = 1;
     c.budget = 16 * (long)(n < 100000000 ? n : 100000000) + 65536;
     while (i < n && !c.out.oom && !c.out.full && !c.title.oom && c.budget >= 0) {
@@ -813,7 +818,7 @@ char *pic_html_to_text(const char *s, size_t n, pic_html_resolve_fn resolve_fn, 
             ht_mark(&c, "*", t.closing);
         } else if (strcmp(t.name, "code") == 0 || strcmp(t.name, "kbd") == 0 || strcmp(t.name, "samp") == 0) {
             ht_mark(&c, "`", t.closing);
-        } else if (strcmp(t.name, "img") == 0 && !t.closing) {
+        } else if (strcmp(t.name, "img") == 0 && !t.closing && !c.plain) {
             char *alt = ht_attr(&t, "alt"), *src = ht_attr(&t, "src");
             if (alt && *alt) {
                 int link = src && *src && strncasecmp(src, "data:", 5) != 0;
@@ -873,3 +878,9 @@ char *pic_html_to_text(const char *s, size_t n, pic_html_resolve_fn resolve_fn, 
     }
     return res.p ? res.p : ht_dup_n("", 0);
 }
+
+char *pic_html_to_text(const char *s, size_t n, pic_html_resolve_fn resolve_fn, void *ctx) {
+    return ht_convert(s, n, resolve_fn, ctx, 0);
+}
+
+char *pic_html_plain(const char *s, size_t n) { return ht_convert(s, n, NULL, NULL, 1); }

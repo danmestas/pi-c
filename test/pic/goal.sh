@@ -28,7 +28,7 @@ cleanup() {
     for j in "$T"/j*.sqlite; do
         [ -e "$j" ] || continue
         for g in $("${SQLITE3:-sqlite3}" "$j" "SELECT pid FROM pic_wake WHERE pid > 0" 2> /dev/null); do
-            ps -o command= -p "$g" 2> /dev/null | grep -qF '.pid"; (eval' && kill -TERM -- "-$g" 2> /dev/null
+            ps -o command= -p "$g" 2> /dev/null | grep -qF '.pid"; (eval' && kill -TERM "-$g" 2> /dev/null
         done
     done
     rm -rf -- "$T"

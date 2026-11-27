@@ -132,6 +132,15 @@ ro 'read_mcp_resource {"server":"res-2","uri":"file:///notes.txt"}'
 pic mcp exposure res-2 mcp__res_2__echo hidden > /dev/null 2>&1 || fail "exposure by the tool's full name"
 pic mcp get res-2 | grep -q '^    mcp__res_2__echo  .*  hidden$' || fail "exposure by full name: $(pic mcp get res-2)"
 "$PIC" settings --unset readOnlyTools > /dev/null
+# names alike once normalised are one server: refused by add, matched by a project's file
+pic mcp add res_2 --url "$url" > /dev/null 2> "$T/e" && fail "res_2 was added beside res-2"
+grep -q 'too like the server res-2' "$T/e" || fail "res_2 refusal: $(cat "$T/e")"
+printf '{"mcpServers":{"res_2":{"enabled":false}}}\n' > "$T/ws/.mcp.json"
+pic trust yes > /dev/null
+go 'mcp__plain__echo {}'
+pic trust no > /dev/null
+rm "$T/ws/.mcp.json"
+declared | grep -q 'mcp__res_2__' && fail "a project's res_2 did not reach res-2: $(declared)"
 pic mcp remove res-2 > /dev/null || fail "remove res-2"
 # only a server whose capabilities name resources is asked for them
 grep -l '"method":"resources/list"' "$T/plain"/*.req > /dev/null 2>&1 && fail "plain, which has no resources, was asked for them"
@@ -211,6 +220,22 @@ has mcp__plain__fail && fail "the project un-hid fail: $(declared)"
 has mcp__plain__slow && fail "an unknown exposure counted as direct: $(declared)"
 pic mcp get plain | grep -q 'hiden' || fail "get does not warn about the unknown exposure: $(pic mcp get plain)"
 pic mcp exposure --unset plain echo > /dev/null
+# a project only narrows: it cannot declare your deferred tool, delete your entry with null, or
+# turn on a server you turned off; any value that is not an exposure, a number too, is hidden
+printf '{"mcpServers":{"plain":{"toolExposure":{"big":"direct","b*":null,"boom":1,"die":"codemode"}}}}\n' > "$T/ws/.mcp.json"
+go 'mcp__plain__echo {}'
+has mcp__plain__big && fail "the project declared your deferred tool big: $(declared)"
+has mcp__plain__boom && fail "a number counted as an exposure: $(declared)"
+has mcp__plain__die && fail "the project's codemode did not narrow die: $(declared)"
+has mcp__plain__echo || fail "the project's null or numbers hid echo: $(declared)"
+pic mcp get plain > "$T/g"
+grep -q '^    mcp__plain__big  .*  deferred$' "$T/g" || fail "the project's null deleted your b* entry: $(cat "$T/g")"
+grep -q 'boom.*is not an exposure, so the tool is left out' "$T/g" || fail "the warning for a number: $(cat "$T/g")"
+printf '{"id":"e","type":"set_mcp_server_enabled","name":"plain","enabled":false}\n' | pic --mode rpc > /dev/null 2>&1
+printf '{"mcpServers":{"plain":{"enabled":true}}}\n' > "$T/ws/.mcp.json"
+go 'list_mcp_resources {}'
+declared | grep -q 'mcp__plain__' && fail "the project turned on a server you turned off: $(declared)"
+printf '{"id":"e","type":"set_mcp_server_enabled","name":"plain","enabled":true}\n' | pic --mode rpc > /dev/null 2>&1
 pic trust no > /dev/null
 rm "$T/ws/.mcp.json"
 printf 'PASS: toolExposure sets single tools'"'"' exposure from the shell, RPC and a project\n'

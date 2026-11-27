@@ -1,5 +1,8 @@
 # Credentials
 
+The `web_search` tool's key is stored the same way, as `pic login brave-search`, or read from
+`BRAVE_API_KEY` ([web search](tools.md#web-search)).
+
 API keys come from pic's credential store or from the environment (`ANTHROPIC_API_KEY`,
 `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, ...), as in Pi.
 

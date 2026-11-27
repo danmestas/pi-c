@@ -149,18 +149,19 @@ if [ "$FAULTS" = yes ]; then
     # --basic: a user and a password, two lines of stdin, sealed under the endpoint's name and sent
     # as HTTP Basic with the fetch and with requests; never printed, never in models.json.
     PW="pic-basic-sentinel-$$"
+    CR=$(printf '\r')
     WANT=$(printf '%s' "alice:$PW" | base64 | tr -d '\n')
     serve basic "status:200:$T/list1.json" "sse:$C/text.sse" "status:401:-" "status:401:-"
     printf 'alice\n%s\n' "$PW" | PIC_TEST_PASSPHRASE=pass pic endpoints add valet "http://127.0.0.1:$port/v1" --basic > "$T/b.out" 2> "$T/b.err" ||
         fail "add --basic: $(cat "$T/b.err")"
     grep -q 'with its user and password, sealed' "$T/b.out" || fail "basic add said: $(cat "$T/b.out")"
-    grep -q "^Authorization: Basic $WANT\r\?$" "$T/basic/1.req" || fail "the fetch did not send Basic: $(grep -i '^authorization' "$T/basic/1.req")"
+    grep -q "^Authorization: Basic $WANT$CR\{0,1\}$" "$T/basic/1.req" || fail "the fetch did not send Basic: $(grep -i '^authorization' "$T/basic/1.req")"
     pic endpoints list > "$T/b.list"
     grep -q 'user alice, password set' "$T/b.list" || fail "list: $(cat "$T/b.list")"
     pic auth status > "$T/b.status" 2>&1 || :
     grep -q 'valet.*user alice, password set' "$T/b.status" || fail "auth status: $(cat "$T/b.status")"
     PIC_TEST_PASSPHRASE=pass pic --model valet/claude-y ask hi > /dev/null 2> "$T/b2.err" || fail "basic ask: $(cat "$T/b2.err")"
-    grep -q "^Authorization: Basic $WANT\r\?$" "$T/basic/2.req" || fail "the request did not send Basic"
+    grep -q "^Authorization: Basic $WANT$CR\{0,1\}$" "$T/basic/2.req" || fail "the request did not send Basic"
     head -1 "$T/basic/2.req" | grep -q '^POST /v1/chat/completions' || fail "basic request: $(head -1 "$T/basic/2.req")"
     PIC_TEST_PASSPHRASE=pass pic endpoints refresh valet > "$T/b3.out" 2>&1 && fail "a 401 refresh succeeded"
     grep -q "pic endpoints add valet http://127.0.0.1:$port/v1 --basic" "$T/b3.out" || fail "401 refresh hint: $(cat "$T/b3.out")"

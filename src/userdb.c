@@ -114,8 +114,8 @@ static const char schema_more[] =
      * its headers and environment variables, their values sealed whole under the credential
      * store's key (sealed, the AAD mcp-server:NAME, bound to the server's origin inside), and the
      * tool list its last tools/list gave (tools, a JSON array), the MCP revision it spoke (era),
-     * when (listed_ms) and why the last listing failed (error, NULL when it worked); whether it
-     * answered resources/list then (resources), and the exposure of single tools (tool_exposure,
+     * when (listed_ms) and why the last listing failed (error, NULL when it worked); whether its
+     * capabilities named resources then (resources), and the exposure of single tools (tool_exposure,
      * a JSON object of tool name or pattern to exposure, NULL: none). */
     "CREATE TABLE IF NOT EXISTS picu_mcp_server(name TEXT PRIMARY KEY, transport TEXT NOT NULL"
     " CHECK(transport IN ('http', 'stdio')), url TEXT, command TEXT, cwd TEXT, header_names TEXT NOT NULL DEFAULT '[]',"

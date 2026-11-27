@@ -92,8 +92,11 @@ pic mcp exposure gh codemode              # the whole server
 ```
 
 In a project's file the same is `"exposure"` and `"toolExposure": {"search_code": "direct",
-"delete_*": "hidden"}`; a project's entries are added to yours, and it cannot offer a tool you
-left out. A value that is not an exposure leaves the tool out, and `pic mcp get` warns about it.
+"delete_*": "hidden"}`. A project may only narrow what you set: each tool gets the narrower of
+your exposure and the project's, in the order `direct`, `deferred`, `codemode`, `hidden`. A project
+entry of `null` gives no opinion. Any other value that is not one of those words, a number
+included, leaves the tool out (for `exposure`, the server's tools), and `pic mcp get` warns about
+it.
 `pic mcp get` marks each tool whose exposure is not its server's. A tool is named by its name on
 the server or as the model sees it, `mcp__SERVER__TOOL`.
 
@@ -132,9 +135,9 @@ request pic makes on its own.
 
 ## Resources
 
-A server may offer resources: files, records or pages it shares by URI. When it is added or
-listed, pic notes whether its capabilities say it has them, and while an enabled server that is not `hidden` has some, the
-model gets three more tools, which Pi and Codex give it too:
+A server may offer resources: files, records or pages it shares by URI. When it is added or listed,
+pic notes whether its capabilities say it has them, and while an enabled server that is not `hidden`
+has some, the model gets three more tools, which Pi and Codex give it too:
 
 - `list_mcp_resources` lists resources as JSON, `{"resources": [{"server", "uri", "name", ...}]}`.
   With `server` it lists one page of that server's, and `cursor` (the page's `nextCursor`) the
@@ -155,7 +158,8 @@ In a [trusted](prompts-and-skills.md#trust) workspace pic also reads the project
 `.mcp.json` (Claude Code's file) and `.pic/mcp.json`, in the `mcpServers` shape; a server in
 `.pic/mcp.json` wins over one of the same name in `.mcp.json`, and either replaces a server of yours
 with that name. An entry with no `command`, `url` or `type` changes only your server of its name:
-`"enabled": false` turns it off in this project, and `exposure` sets how its tools are offered. pic
+`"enabled": false` turns it off in this project (it cannot turn on one you turned off), and
+`exposure` and `toolExposure` narrow how its tools are offered ([exposure](#exposure)). pic
 never writes these files, and its own commands cannot remove or turn off a project's server: change
 the file. Their headers and environment are the file's, so keep secrets out of them with `${NAME}`
 references, read when the server is called. In a workspace that is not trusted they are ignored.

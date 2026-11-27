@@ -6,7 +6,7 @@
  * connects, asks tools/call and returns the result, journaled like any tool's. A tool the server
  * marks readOnlyHint is replay-safe; every other one becomes "outcome unknown" after a crash.
  * A server's exposure, and toolExposure for single tools, say whether a tool is declared, waits
- * for tool_search or for codemode, or is left out. Servers that answer resources/list are reached
+ * for tool_search or for codemode, or is left out. Servers whose capabilities name resources are reached
  * through list_mcp_resources, list_mcp_resource_templates and read_mcp_resource.
  * pic does not sign in to servers (OAuth): a token is given as a header. */
 #ifndef PIC_MCP_H

@@ -11,8 +11,8 @@ conversation: it survives a restart, and every terminal and phone sees the same 
 | `ask-all` | every call that can change something: commands, writes, edits, messages, MCP tools | nothing | `default` |
 | `read-only` | nothing | every call that can change something | `plan` |
 
-Reading, searching and listing (`read`, `grep`, `find`, `ls` and `tool_search`) never ask. `web_fetch` counts as a change, since its request leaves the
-machine: `ask-all` asks before it and `read-only` refuses it. An MCP
+Reading, searching and listing (`read`, `grep`, `find`, `ls` and `tool_search`) never ask. `web_fetch` and `web_search` count as changes, since their requests leave the
+machine: `ask-all` asks before them and `read-only` refuses them. An MCP
 tool counts as changing things, even when its server says it only reads, unless you name it in the
 setting `readOnlyTools`: a comma list of MCP tool names, or whole servers as `mcp__SERVER__*`,
 such as `pic settings readOnlyTools 'mcp__docs__*'`. A tool named there is treated as read-only in

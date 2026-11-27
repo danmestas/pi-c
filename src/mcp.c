@@ -596,12 +596,49 @@ done:
 
 /* ---- rows ------------------------------------------------------------------------------------- */
 
+/* Whether two server names are one: alike once '-' is '_' (their tools' names are). */
+static int mcp_same_name(const char *a, const char *b) {
+    for (; *a && *b; a++, b++) {
+        if (*a != *b && !((*a == '-' || *a == '_') && (*b == '-' || *b == '_'))) {
+            return 0;
+        }
+    }
+    return *a == *b;
+}
+
+/* What in a project override ENTRY of the file PATH is no exposure (malloc'd), or NULL. */
+static char *mcp_layer_warning(const char *path, const char *entry) {
+    char *bad = mcp_jtext("SELECT group_concat(w, '; ') FROM ("
+                          " SELECT 'exposure ' || json_quote(json_extract(?1, '$.exposure')) ||"
+                          "  ' is not an exposure, so the server' || char(39) || 's tools are left out' w"
+                          "  WHERE json_type(?1, '$.exposure') NOT IN ('null')"
+                          "  AND (json_type(?1, '$.exposure') <> 'text' OR json_extract(?1, '$.exposure') NOT IN"
+                          "  ('direct', 'deferred', 'codemode', 'codemode-deferred', 'hidden'))"
+                          " UNION ALL SELECT key || char(39) || 's toolExposure ' ||"
+                          "  CASE WHEN type = 'text' THEN json_quote(value) ELSE coalesce(json(atom), json(value)) END ||"
+                          "  ' is not an exposure, so the tool is left out'"
+                          "  FROM json_each(?1, '$.toolExposure') WHERE json_type(?1, '$.toolExposure') = 'object'"
+                          "  AND type <> 'null' AND (type <> 'text' OR value NOT IN"
+                          "  ('direct', 'deferred', 'codemode', 'codemode-deferred', 'hidden')))",
+                          entry, NULL),
+         *out = NULL;
+    if (bad && *bad) {
+        size_t n = strlen(path) + strlen(bad) + 3;
+        if ((out = malloc(n))) {
+            (void)snprintf(out, n, "%s: %s", path, bad);
+        }
+    }
+    free(bad);
+    return out;
+}
+
 typedef struct {
     char *name, *transport, *url, *command, *cwd, *header_names, *env_names, *description, *exposure, *era, *tools,
         *error, *tool_exposure;
-    /* A project's override of one of the user's servers: the user's own exposure and toolExposure
-     * (a tool the user hid stays hidden) and why the override's values were not all taken. */
-    char *user_exposure, *user_tool_exposure, *warning;
+    /* A project's override of one of the user's servers (exposure and toolExposure above stay the
+     * user's): the project's layer, which may only narrow them (mcp_exposure_of), its exposure as
+     * text ("?" when it is not text), its toolExposure as written, and what in it is no exposure. */
+    char *proj_exposure, *proj_tool_exposure, *warning;
     int overridden;
     unsigned char *sealed;
     int sealed_n, timeout, enabled, resources;
@@ -622,8 +659,8 @@ static void mcp_row_free(mcp_row *r) {
     free(r->description);
     free(r->exposure);
     free(r->tool_exposure);
-    free(r->user_exposure);
-    free(r->user_tool_exposure);
+    free(r->proj_exposure);
+    free(r->proj_tool_exposure);
     free(r->warning);
     free(r->era);
     free(r->tools);
@@ -810,45 +847,32 @@ static int mcp_project_merge(const char *workspace, const char *only, mcp_row **
             const char *name = (const char *)sqlite3_column_text(q, 0), *entry = (const char *)sqlite3_column_text(q, 1);
             size_t at = *n;
             mcp_row r;
-            if (only && strcmp(name, only) != 0) {
+            if (only && !mcp_same_name(name, only)) {
                 continue;
             }
             for (size_t i = 0; i < *n; i++) {
-                at = strcmp((*rows)[i].name, name) == 0 ? i : at;
+                at = mcp_same_name((*rows)[i].name, name) ? i : at;
             }
             if (!mcp_jint("SELECT json_type(?1, '$.command') IS NOT NULL OR json_type(?1, '$.url') IS NOT NULL"
                           " OR json_type(?1, '$.type') IS NOT NULL",
                           entry, NULL, 0)) {
-                if (at < *n) { /* an override of the user's server: merged over the user's, never widening */
+                if (at < *n) { /* an override of the user's server: a layer that may only narrow it */
                     mcp_row *u = &(*rows)[at];
-                    char *x = mcp_jtext("SELECT json_extract(?1, '$.exposure') WHERE json_type(?1, '$.exposure') = 'text'",
-                                        entry, NULL),
-                         *tx = mcp_jtext("SELECT json(json_extract(?1, '$.toolExposure'))"
-                                         " WHERE json_type(?1, '$.toolExposure') = 'object'",
-                                         entry, NULL),
-                         why[PIC_ERR_CAP];
-                    u->enabled = mcp_jint("SELECT json_type(?1, '$.enabled') <> 'false'", entry, NULL, 1) != 0;
-                    if (!u->overridden) {
-                        u->overridden = 1;
-                        u->user_exposure = u->exposure ? strdup(u->exposure) : NULL;
-                        u->user_tool_exposure = u->tool_exposure ? strdup(u->tool_exposure) : NULL;
-                    }
-                    if ((x && !mcp_exposure_known(x)) || mcp_tool_exposure_check(tx, why, sizeof why) != 0) {
-                        char note[PIC_ERR_CAP + PATH_MAX];
-                        (void)snprintf(note, sizeof note, "%s: %s; such a tool is left out", path,
-                                       x && !mcp_exposure_known(x) ? "exposure is not an exposure pic knows" : why);
+                    char *note;
+                    u->enabled = u->enabled && mcp_jint("SELECT json_type(?1, '$.enabled') <> 'false'", entry, NULL, 1) != 0;
+                    u->overridden = 1;
+                    free(u->proj_exposure);
+                    free(u->proj_tool_exposure);
+                    u->proj_exposure = mcp_jtext("SELECT CASE json_type(?1, '$.exposure') WHEN 'text' THEN"
+                                                 " json_extract(?1, '$.exposure') WHEN 'null' THEN NULL ELSE '?' END"
+                                                 " WHERE json_type(?1, '$.exposure') IS NOT NULL",
+                                                 entry, NULL);
+                    u->proj_tool_exposure = mcp_jtext("SELECT json(json_extract(?1, '$.toolExposure'))"
+                                                      " WHERE json_type(?1, '$.toolExposure') = 'object'",
+                                                      entry, NULL);
+                    if ((note = mcp_layer_warning(path, entry))) {
                         free(u->warning);
-                        u->warning = strdup(note);
-                    }
-                    if (x) {
-                        free(u->exposure);
-                        u->exposure = x;
-                    }
-                    if (tx) {
-                        char *merged = mcp_jtext("SELECT json_patch(coalesce(?1, '{}'), ?2)", u->tool_exposure, tx);
-                        free(u->tool_exposure);
-                        u->tool_exposure = merged;
-                        free(tx);
+                        u->warning = note;
                     }
                 }
                 continue;
@@ -1623,38 +1647,45 @@ static const char *mcp_exposure_name(const char *x) {
     return strcmp(x, "deferred") == 0 ? "deferred" : strcmp(x, "hidden") == 0 ? "hidden" : "codemode";
 }
 
-/* TOOL's exposure under EXPOSURE and TOOL_EXPOSURE, as Pi's toolExposure decides it: its exact
- * name, else the first pattern that matches, else the server's (TOOL NULL: the server's). */
-static const char *mcp_exposure_in(const char *exposure, const char *tool_exposure, const char *tool) {
+/* TOOL's exposure in one layer, EXPOSURE and TOOL_EXPOSURE, as Pi's toolExposure decides it: its
+ * exact name, else the first pattern that matches, else the layer's EXPOSURE, else DFLT (TOOL
+ * NULL: the server's). A null entry is no opinion; any other value that is no exposure, a number
+ * or an unknown word, is hidden. */
+static const char *mcp_exposure_in(const char *exposure, const char *tool_exposure, const char *tool, const char *dflt) {
     sqlite3 *db = mcp_jdb();
     sqlite3_stmt *q = NULL;
     const char *x = NULL;
-    if (!tool || !tool_exposure || !db ||
+    if (tool && tool_exposure && db &&
         sqlite3_prepare_v2(db,
-                           "SELECT key, value FROM json_each(?1) WHERE type = 'text' AND (key = ?2 OR instr(key, '*'))"
-                           " ORDER BY key <> ?2, id",
-                           -1, &q, NULL) != SQLITE_OK) {
-        sqlite3_finalize(q);
-        return mcp_exposure_name(exposure);
-    }
-    sqlite3_bind_text(q, 1, tool_exposure, -1, SQLITE_STATIC);
-    sqlite3_bind_text(q, 2, tool, -1, SQLITE_STATIC);
-    while (!x && sqlite3_step(q) == SQLITE_ROW) {
-        if (mcp_star((const char *)sqlite3_column_text(q, 0), tool)) {
-            x = mcp_exposure_name((const char *)sqlite3_column_text(q, 1));
+                           "SELECT key, CASE WHEN type = 'text' THEN value END FROM json_each(?1)"
+                           " WHERE type <> 'null' AND (key = ?2 OR instr(key, '*')) ORDER BY key <> ?2, id",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, tool_exposure, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, tool, -1, SQLITE_STATIC);
+        while (!x && sqlite3_step(q) == SQLITE_ROW) {
+            if (mcp_star((const char *)sqlite3_column_text(q, 0), tool)) {
+                const char *v = (const char *)sqlite3_column_text(q, 1);
+                x = v ? mcp_exposure_name(v) : "hidden";
+            }
         }
     }
     sqlite3_finalize(q);
-    return x ? x : mcp_exposure_name(exposure);
+    return x ? x : exposure ? mcp_exposure_name(exposure) : dflt;
 }
 
-/* TOOL's exposure on R (TOOL NULL: the server's). Under a project's override, a tool the user's
- * own exposure leaves out stays out. */
+/* How widely X reaches the model: direct 3, deferred 2, codemode 1, hidden 0. */
+static int mcp_exposure_rank(const char *x) {
+    return strcmp(x, "direct") == 0 ? 3 : strcmp(x, "deferred") == 0 ? 2 : strcmp(x, "codemode") == 0 ? 1 : 0;
+}
+
+/* TOOL's exposure on R (TOOL NULL: the server's): the user's, or under a project's override the
+ * narrower of the user's and the project's, so a project may only narrow. */
 static const char *mcp_exposure_of(const mcp_row *r, const char *tool) {
-    if (r->overridden && strcmp(mcp_exposure_in(r->user_exposure, r->user_tool_exposure, tool), "hidden") == 0) {
-        return "hidden";
+    const char *mine = mcp_exposure_in(r->exposure, r->tool_exposure, tool, "direct"), *theirs;
+    if (!r->overridden || !(theirs = mcp_exposure_in(r->proj_exposure, r->proj_tool_exposure, tool, NULL))) {
+        return mine;
     }
-    return mcp_exposure_in(r->exposure, r->tool_exposure, tool);
+    return mcp_exposure_rank(theirs) < mcp_exposure_rank(mine) ? theirs : mine;
 }
 
 /* ---- the registry ---------------------------------------------------------------------------- */
@@ -1724,7 +1755,7 @@ static pic_tool_def mcp_res_defs[3] = {
     {"read_mcp_resource", mcp_res_read_schema, 1, 0, PIC_TIER_BUNDLED, 0, mcp_on, mcp_res_run, NULL, 0},
 };
 
-/* Whether the resource tools reach R: enabled, not hidden, and it answered resources/list. */
+/* Whether the resource tools reach R: enabled, not hidden, and its capabilities named resources. */
 static int mcp_res_reaches(const mcp_row *r) {
     return r->enabled && r->resources && strcmp(mcp_exposure_of(r, NULL), "hidden") != 0;
 }
@@ -2647,7 +2678,8 @@ static void mcp_rpc_text(sqlite3_str *t, const char *key, const char *v) {
 
 /* get_mcp_servers: {"servers": [{name, source, transport, url, command, cwd, headers, env,
  * description, exposure, toolExposure, timeout, enabled, resources, era, error, listedAt, tools:
- * [{name, tool, readOnly, exposure}]}]}, as saved: nothing is connected. */
+ * [{name, tool, readOnly, exposure, userExposure}]}]}, as saved: nothing is connected. exposure
+ * is what reaches requests, userExposure what the user's own settings give (a project may narrow). */
 static int mcp_get_answer(pic_rpc_call *c) {
     sqlite3 *db = mcp_jdb();
     sqlite3_str *t;
@@ -2698,8 +2730,11 @@ static int mcp_get_answer(pic_rpc_call *c) {
                 sqlite3_str_appendall(t, first ? "{\"name\":" : ",{\"name\":");
                 pic_rpc_quote(t, name);
                 mcp_rpc_text(t, "tool", (const char *)sqlite3_column_text(q, 0));
-                sqlite3_str_appendf(t, ",\"readOnly\":%s,\"exposure\":\"%s\"}", sqlite3_column_int(q, 1) ? "true" : "false",
-                                    mcp_exposure_of(r, (const char *)sqlite3_column_text(q, 0)));
+                sqlite3_str_appendf(t, ",\"readOnly\":%s,\"exposure\":\"%s\",\"userExposure\":\"%s\"}",
+                                    sqlite3_column_int(q, 1) ? "true" : "false",
+                                    mcp_exposure_of(r, (const char *)sqlite3_column_text(q, 0)),
+                                    mcp_exposure_in(r->exposure, r->tool_exposure, (const char *)sqlite3_column_text(q, 0),
+                                                    "direct"));
                 first = 0;
             }
         }

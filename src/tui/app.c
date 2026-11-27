@@ -2239,7 +2239,9 @@ static void blocks_flush(app *a, int force) {
         block_free(&a->blocks[n]);
         n++;
     }
-    memmove(a->blocks, a->blocks + n, (size_t)(a->nblocks - n) * sizeof *a->blocks);
+    if (a->nblocks > n) {
+        memmove(a->blocks, a->blocks + n, (size_t)(a->nblocks - n) * sizeof *a->blocks);
+    }
     a->nblocks -= n;
 }
 
@@ -8403,6 +8405,9 @@ static const char hotkeys_extra[] =
 static int login_provider(app *a, const char *provider, pic_model *m) {
     char name[128], err[256];
     (void)snprintf(name, sizeof name, "%s/x", provider);
+    if (pic_model_keyname(provider, m)) {
+        return 0;
+    }
     if (pic_model_resolve(name, m, err, sizeof err) != 0 || strcmp(m->provider, provider) != 0) {
         notice(a, RED, "unknown provider %s (/login PROVIDER; pic models --all lists them)", provider);
         return -1;
@@ -8416,7 +8421,7 @@ static void login_state(const char *provider, char *out, size_t cap) {
     char err[256], name[128];
     const char *label = pic_cred_oauth_label(provider);
     (void)snprintf(name, sizeof name, "%s/x", provider);
-    if (pic_model_resolve(name, &m, err, sizeof err) != 0) {
+    if (!pic_model_keyname(provider, &m) && pic_model_resolve(name, &m, err, sizeof err) != 0) {
         (void)snprintf(out, cap, "\xe2\x80\xa2 unknown");
         return;
     }
@@ -9577,41 +9582,94 @@ static void mc_toggle(app *a) {
     mc_build(a);
 }
 
-/* e among a server's tools: the selected one left out (hidden), or offered again by an entry of
- * its own (it may be hidden by a pattern): the server's exposure, or direct when that is hidden. */
-static void mc_tool_toggle(app *a) {
-    const tui_setting *row = tui_settings_get(&a->mc.l, a->mc.p.sel);
-    char err[PIC_ERR_CAP] = "", *data = NULL, *m, *server_x = NULL, *all;
-    sqlite3_str *t;
-    int off;
-    if (!row) {
-        return;
+/* The selected server's tool TOOL as the user's own settings give it (userExposure), and the
+ * server's own exposure as the user set it, from get_mcp_servers (malloc'd; NULL when none). */
+static void mc_tool_own(app *a, const char *tool, char **own, char **server_x) {
+    char *all = cl_ask("get_mcp_servers", "", NULL, 0), *key = NULL;
+    sqlite3_str *k = sqlite3_str_new(NULL);
+    *own = *server_x = NULL;
+    sqlite3_str_appendall(k, "[");
+    cl_quote_to(k, a->mc.server);
+    sqlite3_str_appendall(k, ",");
+    cl_quote_to(k, tool);
+    sqlite3_str_appendall(k, "]");
+    key = sqlite3_str_finish(k);
+    if (all && key) {
+        *own = cl_sql("SELECT json_extract(t.value, '$.userExposure') FROM json_each(?1, '$.servers') s,"
+                      " json_each(s.value, '$.tools') t WHERE json_extract(s.value, '$.name') = json_extract(?2, '$[0]')"
+                      " AND json_extract(t.value, '$.tool') = json_extract(?2, '$[1]')",
+                      all, key);
+        *server_x = cl_sql("SELECT json_extract(value, '$.exposure') FROM json_each(?1, '$.servers')"
+                           " WHERE json_extract(value, '$.name') = json_extract(?2, '$[0]')",
+                           all, key);
     }
-    off = strcmp(row->group, "Left out") != 0;
-    if (!off && (all = cl_ask("get_mcp_servers", "", NULL, 0))) {
-        server_x = cl_sql("SELECT json_extract(value, '$.exposure') FROM json_each(?1, '$.servers')"
-                          " WHERE json_extract(value, '$.name') = ?2",
-                          all, a->mc.server);
-        free(all);
-    }
-    t = sqlite3_str_new(NULL);
+    sqlite3_free(key);
+    free(all);
+}
+
+/* set_mcp_tool_exposure for the selected server's TOOL: X, or null (NULL). 0, or -1 with err. */
+static int mc_tool_set(app *a, const char *tool, const char *x, char *err, size_t errcap) {
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *m, *data = NULL;
     sqlite3_str_appendall(t, "\"name\":");
     cl_quote_to(t, a->mc.server);
     sqlite3_str_appendall(t, ",\"tool\":");
-    cl_quote_to(t, row->id);
+    cl_quote_to(t, tool);
     sqlite3_str_appendall(t, ",\"exposure\":");
-    cl_quote_to(t, off ? "hidden" : !server_x || strcmp(server_x, "hidden") == 0 || strcmp(server_x, "codemode-deferred") == 0
-                                        ? (server_x && strcmp(server_x, "codemode-deferred") == 0 ? "codemode" : "direct")
-                                        : server_x);
+    if (x) {
+        cl_quote_to(t, x);
+    } else {
+        sqlite3_str_appendall(t, "null");
+    }
     m = sqlite3_str_finish(t);
-    if (m && (data = cl_ask("set_mcp_tool_exposure", m, err, sizeof err))) {
-        mc_note(a, 0, off ? "%s is left out from the next request.%s" : "%s is offered from the next request.%s", row->id, "");
+    int ok;
+    data = m ? cl_ask("set_mcp_tool_exposure", m, err, errcap) : NULL;
+    ok = data != NULL;
+    sqlite3_free(m);
+    free(data);
+    return ok ? 0 : -1;
+}
+
+/* e among a server's tools: the selected one left out (an entry of the user's own, hidden), or
+ * offered again in the user's own settings: its own entry removed, and only when a pattern of the
+ * user's still leaves it out, an entry with the server's exposure (direct when that is hidden). A
+ * tool a project's file leaves out stays out: the file decides. */
+static void mc_tool_toggle(app *a) {
+    const tui_setting *row = tui_settings_get(&a->mc.l, a->mc.p.sel);
+    char err[PIC_ERR_CAP] = "", *own = NULL, *server_x = NULL, tool[200];
+    int rc;
+    if (!row) {
+        return;
+    }
+    (void)snprintf(tool, sizeof tool, "%s", row->id);
+    if (strcmp(row->group, "Left out") != 0) {
+        rc = mc_tool_set(a, tool, "hidden", err, sizeof err);
+    } else {
+        mc_tool_own(a, tool, &own, &server_x);
+        if (own && strcmp(own, "hidden") != 0) {
+            mc_note(a, 1, "%s is left out by the project's file; change it there.%s", tool, "");
+            free(own);
+            free(server_x);
+            return;
+        }
+        rc = mc_tool_set(a, tool, NULL, err, sizeof err);
+        free(own);
+        mc_tool_own(a, tool, &own, &server_x);
+        if (rc == 0 && own && strcmp(own, "hidden") == 0) {
+            int hidden_server = !server_x || strcmp(server_x, "hidden") == 0;
+            rc = mc_tool_set(a, tool, hidden_server ? "direct" : strcmp(server_x, "codemode-deferred") == 0 ? "codemode" : server_x,
+                             err, sizeof err);
+        }
+    }
+    if (rc == 0) {
+        mc_note(a, 0, strcmp(row->group, "Left out") != 0 ? "%s is left out from the next request.%s"
+                                                          : "%s is offered from the next request.%s",
+                tool, "");
     } else {
         mc_note(a, 1, "%s%s", err[0] ? err : "pic could not answer", "");
     }
-    sqlite3_free(m);
+    free(own);
     free(server_x);
-    free(data);
     mc_build(a);
 }
 

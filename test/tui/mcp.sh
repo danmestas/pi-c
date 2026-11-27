@@ -28,6 +28,9 @@ pic() { "$PIC" --db "$T/j" --workspace "$T/ws" "$@"; }
 pic mcp add cur "$URL" > /dev/null 2>&1 || fail "add cur"
 pic mcp add broken -- "$T/no-such-program" > /dev/null 2>&1 && fail "a missing program was reached"
 pic mcp exposure cur 'wr*' hidden > /dev/null || fail "hide wr*"
+# a trusted project narrows cur to deferred; offering a tool writes only your own choice
+printf '{"mcpServers":{"cur":{"exposure":"deferred"}}}\n' > "$T/ws/.mcp.json"
+pic trust yes > /dev/null
 screen() { perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\e\][^\a\e]*(\a|\e\\)//g; s/\r//g' "$1" | grep -v '^\s*$' | tail -20; }
 drive() { # NAME MODE: pic on a pseudo-terminal, the script on stdin
     "$DRIVE" "$T/$1.tx" 110 32 "$PIC" --tui-mode "$2" --db "$T/j" --workspace "$T/ws" || fail "$1: $(screen "$T/$1.tx")"
@@ -48,14 +51,13 @@ expect 127.0.0.1:
 send \r
 expect MCP tools
 expect cur · 6 tools offered · 1 left out
-expect direct · read-only
+expect deferred · read-only
 expect e: leave it out · esc: the servers
 send e
 expect hidden · read-only
 expect echo is left out from the next request
 send e
 expect echo is offered from the next request
-send e
 wait 300
 send \e[F
 expect e: offer it
@@ -73,7 +75,7 @@ wait 200
 send \x04\x04
 EOF2
 [ "$(enabled cur)" = 1 ] || fail "cur is not on again: $(enabled cur)"
-[ "$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT json_extract(tool_exposure, '\$.echo') || ' ' || json_extract(tool_exposure, '\$.write_note') FROM picu_mcp_server WHERE name = 'cur'")" = 'hidden direct' ] ||
+[ "$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT coalesce(json_extract(tool_exposure, '\$.echo'), '-') || ' ' || json_extract(tool_exposure, '\$.write_note') FROM picu_mcp_server WHERE name = 'cur'")" = '- direct' ] ||
     fail "e among the tools did not leave echo out: $("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT tool_exposure FROM picu_mcp_server")"
 printf 'PASS: /mcp lists the servers, problems first, lists and leaves out tools, and turns one off and on\n'
 
