@@ -6,6 +6,7 @@ here with each landing; `/changelog` shows this file.
 ## 2026-11-27
 
 - The model can search the web with the new `web_search` tool, offered once you add a Brave key: it asks Brave Search for up to 10 results and gets each one's title, address and a short snippet, then can read a page with `web_fetch`. Add your Brave key once with `pic login brave-search` (or `/login brave-search`, or set `BRAVE_API_KEY`); `--tools +web_search` offers it without one and it says how. `offline` or `--exclude-tools web_search` turns it off.
+- On Linux, `pic update` now shows why it failed instead of an empty message, a phone's prompt into an existing conversation starts it instead of failing with a blank session name, and `pic remote pair` takes its y or n answer without Enter.
 - Permission modes: a conversation can ask you before edits (`ask-edits`), before every command or change (`ask-all`), or refuse changes (`read-only`). Set one with `/permissions`, `--permission-mode`, the `permissionMode` setting, or from a paired phone; a call that asks waits for Allow, Allow for this conversation or Deny from the terminal, the phone or `pic answer`, even across a restart. A PreToolUse hook's `ask` now asks too. The default, `allow`, asks nothing.
 - pic builds with gcc 15 on Linux again, and no longer passes a null list to the C library's sort when a list is empty.
 - pic's full test suite now runs nightly on a Linux machine as well as on the Mac.

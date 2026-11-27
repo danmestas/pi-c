@@ -182,7 +182,8 @@ int main(void) {
             int c = accept(l, NULL, NULL);
             char b[64];
             if (c >= 0) {
-                (void)read(c, b, sizeof b);
+                if (read(c, b, sizeof b) < 0)
+                    _exit(1);
                 close(c);
             }
             _exit(0);

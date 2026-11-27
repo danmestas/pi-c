@@ -18,7 +18,7 @@ fail() {
     printf 'FAIL: %s\n' "$*" >&2
     exit 1
 }
-mode() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }
+mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 run() { # WS: pic check in the workspace; stderr in $T/err
     "$PIC" --workspace "$1" check > "$T/out" 2> "$T/err" || { cat "$T/err" >&2; fail "pic check in $1"; }
 }

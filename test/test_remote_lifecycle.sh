@@ -41,7 +41,7 @@ if [ "${BAD_OWNER:-}" = "$path" ]; then
     printf '0:0:700\n'
     exit
 fi
-mode=$(/usr/bin/stat -f '%Lp' "$path")
+mode=$(/usr/bin/stat -c %a "$path" 2>/dev/null || /usr/bin/stat -f '%Lp' "$path")
 printf '1000:1000:%s\n' "$mode"
 STAT
 chmod +x "$TEST_ROOT/bin/id" "$TEST_ROOT/bin/stat"
@@ -181,7 +181,7 @@ grep -F -- '--property=ExecStopPost=:/bin/sh -c ' \
 if sh "$TEST_ROOT/host-entry.sh" start "$nonce" noop; then exit 1; fi
 printf '%s\n' "$nonce" > "$workspace/.upload-complete"
 sh "$TEST_ROOT/host-entry.sh" work "$nonce" noop
-[ "$(/usr/bin/stat -f '%Lp' "$workspace/worker.log")" = 600 ]
+[ "$(/usr/bin/stat -c %a "$workspace/worker.log" 2>/dev/null || /usr/bin/stat -f '%Lp' "$workspace/worker.log")" = 600 ]
 printf 'line one\nline two\n' >> "$workspace/worker.log"
 sh "$TEST_ROOT/host-entry.sh" tail "$nonce" noop > "$TEST_ROOT/tail.out"
 grep -Fx 'line two' "$TEST_ROOT/tail.out"
