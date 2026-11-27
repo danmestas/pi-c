@@ -14,4 +14,8 @@ typedef char *(*pic_html_resolve_fn)(void *ctx, const char *href);
  * memory. A <title> becomes a first line "Title: ..." when there is one. */
 char *pic_html_to_text(const char *html, size_t len, pic_html_resolve_fn resolve_fn, void *ctx);
 
+/* The words of the LEN bytes of HTML (a snippet with <strong> in it, say) as plain text: markup
+ * and entities resolved, no markdown marks, links or images. Malloc'd, or NULL. */
+char *pic_html_plain(const char *html, size_t len);
+
 #endif

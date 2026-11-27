@@ -52,6 +52,7 @@
 #include "rpc.h"
 #include "search.h"
 #include "webfetch.h"
+#include "websearch.h"
 #include "settings.h"
 #include "skills.h"
 #include "platform.h"
@@ -1191,6 +1192,12 @@ static void skills_budget_warning(const char *workspace, long window) {
 /* PROVIDER resolved as a provider pic knows into m: 0, or 1 with the error printed. */
 static int known_provider(const char *provider, pic_model *m) {
     char err[256], name[128];
+    if (strcmp(provider, PIC_WEBSEARCH_KEY) == 0) { /* not a model provider: the key web_search uses */
+        memset(m, 0, sizeof *m);
+        (void)snprintf(m->provider, sizeof m->provider, "%s", provider);
+        (void)snprintf(m->key_env, sizeof m->key_env, "BRAVE_API_KEY");
+        return 0;
+    }
     (void)snprintf(name, sizeof name, "%s/x", provider);
     if (pic_model_resolve(name, m, err, sizeof err) != 0 || strcmp(m->provider, provider) != 0) {
         fprintf(stderr, "pic: unknown provider %s (pic models --all lists them)\n", provider);
@@ -4751,6 +4758,7 @@ int main(int argc, char **argv) {
     }
     (void)pic_tool_register(&pic_peer_tool);
     (void)pic_tool_register(&pic_webfetch_tool); /* a public page's text, on by default (webfetch.c) */
+    (void)pic_tool_register(&pic_websearch_tool); /* a web search through Brave, on by default (websearch.c) */
     (void)pic_tool_register(&pic_wake_tool); /* loops, monitors and goals the model starts (goal.c) */
     (void)pic_tool_register(&pic_codemode_tool); /* scripts that call the other tools, off by default (codemode.c) */
 #ifdef PIC_FAULTS

@@ -29,7 +29,7 @@ in that file are committed through its latest entry, even mid-request. The file 
 while a hook runs, so a hook can read the conversation there. `Edit` also matches as `MultiEdit`. A
 hook runs with pic's whole environment, API keys included, plus `PIC_HOOK=1`. Only configure
 commands you trust. A matcher accepts pic's tool names and Claude Code's (`Bash`, `Read`, `Edit`,
-`Write`, `Grep`, `Glob`, `LS`, `WebFetch`), and `tool_input` carries `file_path` as well as `path`.
+`Write`, `Grep`, `Glob`, `LS`, `WebFetch`, `WebSearch`), and `tool_input` carries `file_path` as well as `path`.
 
 ## What pic does with the output
 
