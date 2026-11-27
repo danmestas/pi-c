@@ -137,9 +137,9 @@ static const pic_setting_def pst_rows[] = {
      {"allow", "ask-edits", "ask-all", "read-only"}, {NULL}, 0, 0, NULL, NULL,
      "Which tool calls a new conversation asks you about first: none, edits, all but reads, or no changes at all.",
      PIC_APPLY_NEW_CONVERSATION},
-    /* main.c bench_options, perm.c perm_read_only: names, or prefixes ending in * */
+    /* perm.c perm_read_only, at each call: MCP tool names, or prefixes ending in * */
     {"readOnlyTools", "", "readOnlyTools", NULL, G_BEHAVIOUR, "Read-only tools", PIC_SET_TEXT, {NULL}, {NULL}, 0, 0, T_LINE,
-     "none", "Tools a permission mode treats as read-only besides pic's own, such as mcp__docs__* (a server's word is not enough).",
+     "none", "MCP tools a permission mode treats as read-only, such as mcp__docs__* (a server's word is not enough).",
      PIC_APPLY_NEXT_REQUEST},
     /* compact.c pic_branch_settings_get: only true skips */
     {"branchSummary.skipPrompt", "false", "branchSummary", "skipPrompt", G_BEHAVIOUR, "Skip branch summary prompt",

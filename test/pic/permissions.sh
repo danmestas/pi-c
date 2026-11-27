@@ -268,19 +268,27 @@ printf 'PASS: a call waiting when the mode becomes read-only is refused, whateve
 # A fork keeps the mode.
 pic fork "$(sid)" > "$T/fork.out" 2> "$T/err" || fail "fork: $(cat "$T/err")"
 [ "$(q "SELECT count(*) FROM pic_permission WHERE mode = 'read-only'")" = 2 ] || fail "fork: $(q 'SELECT * FROM pic_permission') $(cat "$T/fork.out")"
-printf 'PASS: a fork keeps the conversation'"'"'s permission mode\n'
+FORK=$(cat "$T/fork.out")
+"$PIC" settings permissionMode ask-edits > /dev/null
+restart "sse:$T/write.sse" "sse:$S/text.sse"
+# (a dev build's question expires in 3 s, so a fork that wrongly asks fails here instead of waiting)
+env PIC_TEST_PERM_EXPIRY_MS=3000 "$PIC" --db "$DB" --workspace "$WS" ask --session "$FORK" 'write on the fork' > /dev/null 2> "$T/err" || fail "fork: its request: $(cat "$T/err")"
+"$PIC" settings permissionMode allow > /dev/null
+[ "$(q "SELECT mode FROM pic_permission WHERE session_id = '$FORK'")" = read-only ] || fail "fork: the default replaced its mode: $(q 'SELECT * FROM pic_permission')"
+[ "$(q "SELECT count(*) FROM pic_ask")" = 1 ] || fail "fork: asked instead of refused"
+[ ! -f "$WS/notes.txt" ] || fail "fork: written"
+printf 'PASS: a fork keeps the conversation'"'"'s permission mode, at its first request too\n'
 
-# readOnlyTools (names, or prefixes ending in *) makes a tool read-only for the modes; it is how an
-# MCP tool counts as read-only, since a server's readOnlyHint alone does not.
-"$PIC" settings readOnlyTools 'mcp__docs__*, ba*' > /dev/null || fail "readOnlyTools: set"
+# readOnlyTools names MCP tools only (test/pic/mcp.sh runs one): pic's own tools keep their kind,
+# and a bare * names nothing, so it cannot open read-only to a command.
+"$PIC" settings readOnlyTools '*, bash, mcp__docs__*' > /dev/null || fail "readOnlyTools: set"
 serve "sse:$T/bash.sse" "sse:$S/text.sse"
 rm -f "$LEDGER"
-pic --permission-mode ask-all ask 'listed' > /dev/null 2> "$T/err" || fail "readOnlyTools: $(cat "$T/err")"
-[ "$(ran)" = 1 ] || fail "readOnlyTools: the command did not run"
-[ "$(q 'SELECT count(*) FROM pic_ask')" = 0 ] || fail "readOnlyTools: asked"
+pic --permission-mode read-only ask 'listed' > /dev/null 2> "$T/err" || fail "readOnlyTools: $(cat "$T/err")"
+[ "$(ran)" = 0 ] || fail "readOnlyTools: bash ran under read-only"
+q "SELECT result FROM pic_effect WHERE tool = 'bash'" | grep -qF 'read-only' || fail "readOnlyTools: $(q 'SELECT result FROM pic_effect')"
 "$PIC" settings --unset readOnlyTools > /dev/null
-rm -f "$LEDGER"
-printf 'PASS: a tool named in readOnlyTools runs without asking under ask-all\n'
+printf 'PASS: readOnlyTools does not make bash read-only, and a bare * names nothing\n'
 [ "$FAULTS" = 1 ] || { printf 'PASS: permissions (release: the fault points and the expiry seam are dev-only)\n'; exit 0; }
 
 # A tool's own calls (the test tool nest, as codemode's) go through the mode too: under ask-all the

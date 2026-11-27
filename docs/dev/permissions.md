@@ -24,7 +24,7 @@ A conversation takes its mode in the transaction that admits a request into it
 (`pic_perm_admit`): `--permission-mode` (`pic_store.permission_set`) is written over whatever it
 had; otherwise the setting `permissionMode` (`permission_default`, resolved in main.c, which
 refuses a bad value at startup) is written only when the conversation has no request yet and the
-mode is not `allow`. A conversation that has run with no row stays `allow` whatever the setting
+mode is not `allow`, and the conversation has no row (a fork has its source's). A conversation that has run with no row stays `allow` whatever the setting
 says later.
 
 ## The gate
@@ -44,8 +44,9 @@ whether one allowed with none asking. The gate decides, in order:
    `allow` never; a tool in the conversation's `allowed` runs without asking.
 
 `read_only` is set for read, grep, find, ls and tool_search. An MCP tool is never read-only by its
-server's `readOnlyHint`; the setting `readOnlyTools` (`pic_store.read_only_tools`, resolved in
-main.c: names, or prefixes ending in `*`) makes any tool count as read-only. codemode is not
+server's `readOnlyHint`; the setting `readOnlyTools`, read at each call (MCP tool names, or
+prefixes ending in `*`; `*` alone names nothing), makes an MCP tool count as read-only. It never
+changes pic's own tools. codemode is not
 read-only: it asks itself, and each call it makes goes through the gate again.
 
 The gate reads the call's input from the journal (`pic_effect.input`, or `pic_nested_effect`'s),

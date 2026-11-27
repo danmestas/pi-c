@@ -10,6 +10,7 @@
 #include "ask.h"
 #include "perm.h"
 #include "toolreg.h"
+#include "userdb.h"
 #include "wake.h"
 
 /* One row a conversation, made IF NOT EXISTS by every full open and by a set: additive, so no
@@ -123,8 +124,12 @@ int pic_perm_admit(pic_store *s, const char *session) {
     if (!s->permission_default || strcmp(s->permission_default, "allow") == 0) {
         return 0;
     }
-    if (sqlite3_prepare_v2(s->db, "SELECT NOT EXISTS (SELECT 1 FROM pic_submission WHERE session_id = ?)", -1, &q, NULL) !=
-        SQLITE_OK) {
+    /* new: no request of its own and no mode yet (a fork has its source's) */
+    if (sqlite3_prepare_v2(s->db,
+                           perm_table(s) ? "SELECT NOT EXISTS (SELECT 1 FROM pic_submission WHERE session_id = ?1)"
+                                           " AND NOT EXISTS (SELECT 1 FROM pic_permission WHERE session_id = ?1)"
+                                         : "SELECT NOT EXISTS (SELECT 1 FROM pic_submission WHERE session_id = ?1)",
+                           -1, &q, NULL) != SQLITE_OK) {
         return perm_sql_fail(s);
     }
     sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
@@ -145,6 +150,10 @@ int pic_perm_set_keyed(pic_store *s, const char *session, const char *mode, cons
     *data = NULL;
     if (!pic_perm_valid(mode)) {
         (void)snprintf(s->err, sizeof s->err, "a permission mode is %s", PIC_PERM_MODES);
+        return 1;
+    }
+    if (!session || !*session || !key || !*key) {
+        (void)snprintf(s->err, sizeof s->err, "no conversation");
         return 1;
     }
     if (pic_begin(s) != 0) {
@@ -444,14 +453,21 @@ static long long perm_expires(void) {
     return 0;
 }
 
-/* Whether TOOL counts as read-only: its registration says so (pic's own tools), or the person's
- * readOnlyTools names it (a name, or a prefix before *); never a server's word alone. */
-static int perm_read_only(const pic_store *s, const pic_tool_def *def, const char *tool) {
-    const char *p = s->read_only_tools;
+/* Whether TOOL counts as read-only: its registration says so (pic's own tools), or, for an MCP
+ * tool, the person's readOnlyTools names it (a name, or a prefix before *, never * alone), read
+ * at each call; never a server's word alone. */
+static int perm_read_only(const pic_tool_def *def, const char *tool) {
+    char *list = NULL;
+    const char *p;
+    int yes = 0;
     if (def && def->read_only) {
         return 1;
     }
-    while (p && *p) {
+    if (strncmp(tool, "mcp__", 5) != 0 || !pic_userdb(NULL, 0) || !(list = pic_setting("readOnlyTools"))) {
+        return 0;
+    }
+    p = list;
+    while (p && *p && !yes) {
         const char *end = strchr(p, ',');
         size_t n = end ? (size_t)(end - p) : strlen(p);
         while (n && *p == ' ') {
@@ -460,12 +476,15 @@ static int perm_read_only(const pic_store *s, const pic_tool_def *def, const cha
         while (n && p[n - 1] == ' ') {
             n--;
         }
-        if (n && (p[n - 1] == '*' ? strncmp(tool, p, n - 1) == 0 : strlen(tool) == n && strncmp(tool, p, n) == 0)) {
-            return 1;
+        if (n > 1 && p[n - 1] == '*') { /* a prefix; "*" alone names nothing */
+            yes = strncmp(tool, p, n - 1) == 0;
+        } else if (n && p[n - 1] != '*') {
+            yes = strlen(tool) == n && strncmp(tool, p, n) == 0;
         }
         p = end ? end + 1 : NULL;
     }
-    return 0;
+    free(list);
+    return yes;
 }
 
 /* The refusal when SESSION is read-only and TOOL is not: 1 with *REASON, 0 when it may go on, -1. */
@@ -486,7 +505,7 @@ static int perm_refused(pic_store *s, const pic_perm_call *c, int read_only, cha
 int pic_perm_gate(pic_store *s, const pic_perm_call *c, char **reason) {
     char id[PIC_ASK_ID_LEN + 1], mode[16], state[16] = "", *value = NULL;
     const pic_tool_def *def = pic_tool_named(c->tool);
-    int found, need = 0, rc, read_only = perm_read_only(s, def, c->tool);
+    int found, need = 0, rc, read_only = perm_read_only(def, c->tool);
     *reason = NULL;
     if ((found = perm_find(s, c->key, id)) < 0) {
         return -1;
