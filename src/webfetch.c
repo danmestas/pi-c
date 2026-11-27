@@ -4,8 +4,11 @@
  * address check is the transport's web mode (net.c), made on every address actually connected to,
  * so it holds for a name that resolves to a private address and for each redirect. What is
  * returned is cut to max_chars, the whole kept for read as pic:output/N. */
-#include <ctype.h>
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <netinet/in.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -623,8 +626,11 @@ static char *wf_run(void *state, const char *workspace, const char *tool, const 
         char *clean, *text = NULL, *note = NULL;
         size_t clen_, tlen, chars, at;
         int kind = r.kind, latin1 = 0;
-        const char *cs = strcasestr(r.ctype, "charset=");
-        if (cs) {
+        const char *cs = r.ctype;
+        while (*cs && strncasecmp(cs, "charset=", 8) != 0) {
+            cs++;
+        }
+        if (*cs) {
             cs += 8;
             latin1 = strncasecmp(cs, "iso-8859-1", 10) == 0 || strncasecmp(cs, "latin1", 6) == 0 ||
                      strncasecmp(cs, "windows-1252", 12) == 0;

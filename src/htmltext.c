@@ -2,6 +2,9 @@
  * from text, a handful of elements set the line structure, and everything else is its content.
  * Output is built with a pending break and a pending space, so runs of white space and of blank
  * lines collapse as a reader would see them. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
