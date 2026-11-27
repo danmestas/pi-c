@@ -361,6 +361,12 @@ static size_t ht_skip_element(const char *s, size_t n, size_t from, const char *
     return n;
 }
 
+/* An <ol start> value, clamped before it is narrowed; 1 when absent or out of range. */
+static int ht_start(const char *v) {
+    long n = v ? strtol(v, NULL, 10) : 1;
+    return n < 0 || n > 1000000 ? 1 : (int)n;
+}
+
 static void ht_list_open(ht_conv *c, char kind, int start) {
     if (start < 0 || start > 1000000) {
         start = 1;
@@ -782,7 +788,7 @@ char *pic_html_to_text(const char *s, size_t n, pic_html_resolve_fn resolve, voi
                 ht_list_close(&c);
             } else {
                 char *st = ht_attr(&t, "start");
-                ht_list_open(&c, t.name[0] == 'o' ? 'o' : 'u', st ? (int)strtol(st, NULL, 10) : 1);
+                ht_list_open(&c, t.name[0] == 'o' ? 'o' : 'u', ht_start(st));
                 free(st);
             }
         } else if (strcmp(t.name, "li") == 0) {

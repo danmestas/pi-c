@@ -197,6 +197,11 @@ has "application/pdf" binary
 serve "head:200:$T/blob.bin:Content-Type: application/octet-stream"
 fetch "http://127.0.0.1:$PORT/f"
 has "application/octet-stream" binary
+serve "head:200:$T/blob.bin:Content-Type: $(printf 'image/png\033]8;;x\007\302\233[31m')"
+fetch "http://127.0.0.1:$PORT/i.png"
+has "image/png" "type with controls"
+! LC_ALL=C grep -q "$(printf '[\001-\010\013-\037\177]')" "$T/out" || fail "a control byte of the content type reached the output"
+! LC_ALL=C grep -q "$(printf '\302[\200-\237]')" "$T/out" || fail "a C1 control of the content type reached the output"
 printf 'PASS: binary types are refused\n'
 
 # Output is bounded and the whole is kept for read.

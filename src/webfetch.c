@@ -371,7 +371,13 @@ static char *wf_binary_msg(const wf_resp *r, int sized, unsigned long long size)
 static int wf_on_head(void *ctx, const pic_http_resp *h) {
     wf_resp *r = ctx;
     r->status = h->status;
-    (void)snprintf(r->ctype, sizeof r->ctype, "%s", h->content_type);
+    for (size_t i = 0, o = 0; h->content_type[i] && o + 1 < sizeof r->ctype; i++) {
+        unsigned char c = (unsigned char)h->content_type[i];
+        if (c >= 0x20 && c < 0x7f) { /* the server's words go to the model: printable ASCII only */
+            r->ctype[o++] = (char)c;
+            r->ctype[o] = '\0';
+        }
+    }
     r->has_clen = h->has_length;
     r->clen = h->has_length ? h->remaining : 0;
     if (h->status == 301 || h->status == 302 || h->status == 303 || h->status == 307 || h->status == 308) {
