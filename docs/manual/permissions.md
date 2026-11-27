@@ -44,6 +44,10 @@ not) on that answer, without asking again.
 A hook can ask too: a PreToolUse hook that answers `"permissionDecision": "ask"` puts the call to
 you this way in every mode, `allow` included, with the hook's reason above the preview.
 
+A hook can also widen what a mode permits: a PreToolUse hook that answers `"allow"` runs the call
+without the mode asking, as in Claude Code. Only `read-only` holds against it: a change is still
+refused there. Configure only hooks you trust.
+
 ## With nobody there
 
 A run with no terminal (`-p`, `pic run`, a loop firing) still waits: answer from a phone or with

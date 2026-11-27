@@ -136,7 +136,7 @@ static const pic_setting_def pst_rows[] = {
     {"permissionMode", "allow", "permissionMode", NULL, G_BEHAVIOUR, "Permission mode", PIC_SET_CHOICE,
      {"allow", "ask-edits", "ask-all", "read-only"}, {NULL}, 0, 0, NULL, NULL,
      "Which tool calls a new conversation asks you about first: none, edits, all but reads, or no changes at all.",
-     PIC_APPLY_NEXT_REQUEST},
+     PIC_APPLY_NEW_CONVERSATION},
     /* compact.c pic_branch_settings_get: only true skips */
     {"branchSummary.skipPrompt", "false", "branchSummary", "skipPrompt", G_BEHAVIOUR, "Skip branch summary prompt",
      PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,
