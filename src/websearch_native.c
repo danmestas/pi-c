@@ -118,3 +118,35 @@ int pic_websearch_native_possible(void) {
     }
     return 0;
 }
+
+/* A request that does not declare the provider's search must not carry the search of an earlier
+ * reply as server-tool blocks: the API would see results of a tool it was not given, beside a
+ * function of the same name. Anthropic: the search and its results become two text blocks (the
+ * query, the sources) and a text block loses its citations, which pointed into the results.
+ * Responses: the search call goes, and with it the reasoning item that sits before it, which the API
+ * takes only with the item it was followed by. */
+char *pic_websearch_demote(sqlite3 *db, int anthropic, const char *json) {
+    static const char anth[] =
+        "SELECT json_group_array(json(m)) FROM (SELECT CASE WHEN json_extract(a.value,'$.role') = 'assistant'"
+        " AND json_type(a.value,'$.content') = 'array' THEN json_set(a.value,'$.content',json((SELECT json_group_array(json(b)) FROM"
+        "  (SELECT CASE json_extract(c.value,'$.type')"
+        "   WHEN 'server_tool_use' THEN CASE WHEN json_extract(c.value,'$.name') = 'web_search' THEN json_object('type','text',"
+        "     'text','Searched the web for: ' || coalesce(json_extract(c.value,'$.input.query'),'')) ELSE json(c.value) END"
+        "   WHEN 'web_search_tool_result' THEN json_object('type','text','text',CASE json_type(c.value,'$.content')"
+        "     WHEN 'array' THEN 'Sources:' || coalesce((SELECT group_concat(char(10) || (r.key + 1) || '. ' ||"
+        "       coalesce(json_extract(r.value,'$.title'),'') || char(10) || '   ' || coalesce(json_extract(r.value,'$.url'),''), '')"
+        "       FROM json_each(c.value,'$.content') r), '')"
+        "     ELSE 'The search failed: ' || coalesce(json_extract(c.value,'$.content.error_code'),'an error') END)"
+        "   WHEN 'text' THEN json_remove(c.value,'$.citations')"
+        "   ELSE json(c.value) END AS b FROM json_each(a.value,'$.content') c ORDER BY c.key))))"
+        "  ELSE json(a.value) END AS m FROM json_each(?1) a ORDER BY a.key)";
+    static const char resp[] =
+        "SELECT coalesce(json_group_array(json(v)),'[]') FROM (SELECT v FROM (SELECT value AS v, key AS k,"
+        " json_extract(value,'$.type') AS t, lead(json_extract(value,'$.type')) OVER (ORDER BY key) AS nt FROM json_each(?1))"
+        " WHERE t IS NOT 'web_search_call' AND NOT (t IS 'reasoning' AND nt IS 'web_search_call') ORDER BY k)";
+    if (anthropic ? !strstr(json, "\"web_search_tool_result\"") && !strstr(json, "\"server_tool_use\"")
+                  : !strstr(json, "\"web_search_call\"")) {
+        return NULL;
+    }
+    return wn_text(db, anthropic ? anth : resp, json);
+}

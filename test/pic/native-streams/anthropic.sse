@@ -14,7 +14,7 @@ event: content_block_stop
 data: {"type":"content_block_stop","index":0}
 
 event: content_block_start
-data: {"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_01","content":[{"type":"web_search_result","url":"https://example.org/c","title":"The C Language\u001b]8;;http://evil\u0007 book","encrypted_content":"ENC1","page_age":"1 day"},{"type":"web_search_result","url":"https://example.net/iso","title":"ISO C\u009b[31m","encrypted_content":"ENC2"}]}}
+data: {"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_01","content":[{"type":"web_search_result","url":"https://example.org/c","title":"The C Language\u001b]8;;http://evil\u0007 book","encrypted_content":"ENC1","page_age":"1 day"},{"type":"web_search_result","url":"https://example.net/iso","title":"ISO C\u009b[31m\r\b\f\u000d\u202e\u2066","encrypted_content":"ENC2"}]}}
 
 event: content_block_stop
 data: {"type":"content_block_stop","index":1}

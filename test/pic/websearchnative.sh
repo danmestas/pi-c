@@ -49,6 +49,14 @@ ask() {
     FLAGS= API_PATH=
 }
 declared() { grep -q "$1" "$T/log/1.req"; }
+# decoded: the text of every answer's blocks, JSON escapes resolved, as a screen would show it.
+decoded() { "$(dirname "$SERVER")/sqlite3" "$DB" "SELECT json_extract(j.value,'\$.text') FROM pic_entry e, json_each(e.body) j WHERE e.kind = 'answer' AND json_valid(e.body)"; }
+# clean TEXT WHAT: no control, C1 or bidi byte in TEXT (a transcript).
+clean() {
+    ! printf '%s\n' "$1" | LC_ALL=C grep -q "$(printf '[\001-\010\013-\037\177]')" || fail "$2: a control byte reached the transcript"
+    ! printf '%s\n' "$1" | LC_ALL=C grep -q "$(printf '\302[\200-\237]')" || fail "$2: a C1 control reached the transcript"
+    ! printf '%s\n' "$1" | LC_ALL=C grep -q "$(printf '\342\200[\216\217\252-\256]\|\342\201[\246-\251]')" || fail "$2: a bidi control reached the transcript"
+}
 
 # Anthropic: the server tool replaces the web_search function, in the request that asks.
 ask anthropic/test-model "sse:$N/anthropic.sse"
@@ -67,8 +75,8 @@ printf '%s\n' "$NATIVE" | grep -qF '"citations":[{"type":"web_search_result_loca
 printf '%s\n' "$D" | grep -qF 'C is a language.' || fail "anthropic: no text"
 printf '%s\n' "$D" | grep -qF 'Searched the web for: c language' || fail "anthropic: no search line in the transcript"
 printf '%s\n' "$D" | grep -qF 'https://example.org/c' || fail "anthropic: no source in the transcript"
-! printf '%s\n' "$D" | LC_ALL=C grep -q "$(printf '[\001-\010\013-\037\177]')" || fail "anthropic: a control byte reached the transcript"
-! printf '%s\n' "$D" | LC_ALL=C grep -q "$(printf '\302[\200-\237]')" || fail "anthropic: a C1 control reached the transcript"
+clean "$D" anthropic
+clean "$(decoded)" "anthropic (decoded)"
 printf 'PASS: anthropic search and citations are kept and shown\n'
 
 # The next request sends the search back verbatim, so the provider can continue from it.
@@ -108,8 +116,8 @@ FLAGS="--exclude-tools web_search" ask anthropic/test-model "sse:$N/anthropic.ss
 printf 'PASS: webSearch brave, offline and --exclude-tools turn the provider search off\n'
 
 # OpenAI and xAI (Responses): {"type":"web_search"} beside the function tools; the search call
-# and its citations are kept, shown as text, and the next request leaves the call item out (it
-# holds nothing the answer's own text does not).
+# and its citations are kept, shown as text, and the next request sends the reasoning item and the
+# search call after it back together, as the API requires.
 for model in openai/test-model xai/test-model; do
     API_PATH=/responses ask "$model" "sse:$N/responses.sse" "sse:$(dirname "$N")/responses-streams/reasoning_text.sse"
     grep -q '"tools":\[{"type":"function","name":"read"' "$T/log/1.req" || fail "$model: the function tools went missing"
@@ -119,15 +127,15 @@ for model in openai/test-model xai/test-model; do
     printf '%s\n' "$D" | grep -qF 'Searched the web for: c language' || fail "$model: no search line in the transcript"
     printf '%s\n' "$D" | grep -qF 'C is a language.' || fail "$model: no answer text"
     printf '%s\n' "$D" | grep -qF 'https://example.net/iso' || fail "$model: no source in the transcript"
-    ! printf '%s\n' "$D" | LC_ALL=C grep -q "$(printf '[\001-\010\013-\037\177]')" || fail "$model: a control byte reached the transcript"
-    ! printf '%s\n' "$D" | LC_ALL=C grep -q "$(printf '\302[\200-\237]')" || fail "$model: a C1 control reached the transcript"
+    clean "$D" "$model"
+    clean "$(decoded)" "$model (decoded)"
     NATIVE=$("$(dirname "$SERVER")/sqlite3" "$DB" "SELECT native FROM pic_entry WHERE native IS NOT NULL")
     printf '%s\n' "$NATIVE" | grep -qF '"type":"web_search_call"' || fail "$model: the search call was not kept"
     printf '%s\n' "$NATIVE" | grep -qF '"type":"url_citation"' || fail "$model: the citations were not kept"
     pic submit job2 'and more' --session latest > /dev/null
     pic run --model "$model" --api-url "$URL/responses" > /dev/null 2>&1 || fail "$model: the second request failed"
     grep -q '"text":"C is a language."' "$T/log/2.req" || fail "$model: the answer was not replayed"
-    ! grep -q '"type":"web_search_call"' "$T/log/2.req" || fail "$model: the search call was sent back"
+    grep -q '"encrypted_content":"ENC-RS-W"[^]]*"type":"web_search_call"' "$T/log/2.req" || fail "$model: the reasoning item and the search call after it were not sent back as a pair"
 done
 printf 'PASS: responses: openai and xai search natively, kept and replayed\n'
 
@@ -142,8 +150,8 @@ D=$(pic dump)
 printf '%s\n' "$D" | grep -qF 'C is a language.' || fail "openrouter: no answer text"
 printf '%s\n' "$D" | grep -qF 'Sources:' || fail "openrouter: no source list"
 printf '%s\n' "$D" | grep -qF 'https://example.net/iso' || fail "openrouter: no source in the transcript"
-! printf '%s\n' "$D" | LC_ALL=C grep -q "$(printf '[\001-\010\013-\037\177]')" || fail "openrouter: a control byte reached the transcript"
-! printf '%s\n' "$D" | LC_ALL=C grep -q "$(printf '\302[\200-\237]')" || fail "openrouter: a C1 control reached the transcript"
+clean "$D" openrouter
+clean "$(decoded)" "openrouter (decoded)"
 pic submit job2 'and more' --session latest > /dev/null
 pic run --model openrouter/test/model --api-url "$URL/chat/completions" > /dev/null 2>&1 || fail "openrouter: the second request failed"
 grep -q '"role":"assistant","content":"C is a language."' "$T/log/2.req" || fail "openrouter: the answer was not replayed as it came"
@@ -177,3 +185,41 @@ if [ "$FAULTS" = yes ]; then
     grep -q '"encrypted_content":"ENC1"' "$T/log/2.req" || fail "crash: the journaled search was not sent back"
     printf 'PASS: a crash after the reply does not search again\n'
 fi
+
+# A change mid-conversation: when the request that follows does not declare the provider's search
+# (a mode that asks or refuses, webSearch brave, offline), the search blocks of earlier replies go
+# back as plain text, not as server-tool blocks with no server tool declared beside a function of
+# the same name. Each case: a first turn with the search, a change, a second turn.
+export BRAVE_API_KEY=brave-test-key
+switch_turn() { # switch_turn MODEL PATH SPEC1 SPEC2 CHANGE: the second request is $T/log/2.req
+    model=$1 path=$2 spec1=$3 spec2=$4 change=$5
+    API_PATH=$path ask "$model" "sse:$spec1" "sse:$spec2"
+    case $change in
+    mode:*) pic --permission-mode "${change#mode:}" submit job2 'and more' --session latest > /dev/null ;;
+    *) pic submit job2 'and more' --session latest > /dev/null ;;
+    esac
+    case $change in
+    brave) "$PIC" settings webSearch brave > /dev/null ;;
+    offline) "$PIC" settings offline true > /dev/null ;;
+    esac
+    pic run --model "$model" --api-url "$URL$path" > /dev/null 2>&1 || fail "$model $change: the second request failed"
+    "$PIC" settings --unset webSearch > /dev/null
+    "$PIC" settings --unset offline > /dev/null
+}
+for change in mode:ask-all mode:read-only brave offline; do
+    switch_turn anthropic/test-model /messages "$N/anthropic.sse" "$(dirname "$N")/streams/text.sse" "$change"
+    ! grep -q 'server_tool_use\|web_search_tool_result\|encrypted_content\|"citations"' "$T/log/2.req" || fail "anthropic $change: search blocks were replayed: $(grep -o ".\{80\}server_tool_use.\{80\}" "$T/log/2.req" | head -2)"
+    grep -q 'Searched the web for: c language' "$T/log/2.req" || fail "anthropic $change: the query is not in the history"
+    grep -q 'https://example.org/c' "$T/log/2.req" || fail "anthropic $change: the sources are not in the history"
+    switch_turn openai/test-model /responses "$N/responses.sse" "$(dirname "$N")/responses-streams/reasoning_text.sse" "$change"
+    ! grep -q '"type":"web_search_call"\|ENC-RS-W' "$T/log/2.req" || fail "openai $change: the search call or its reasoning item was replayed alone"
+    grep -q '"text":"C is a language.' "$T/log/2.req" || fail "openai $change: the answer is missing"
+done
+# A switch of model: the other provider gets the neutral form, which carries the search as text.
+ask anthropic/test-model "sse:$N/anthropic.sse" "sse:$(dirname "$N")/chat-streams/text.sse"
+pic submit job2 'and more' --session latest > /dev/null
+pic run --model openrouter/test/model --api-url "$URL/chat/completions" > /dev/null 2>&1 || fail "model switch: the second request failed"
+! grep -q 'server_tool_use\|web_search_tool_result\|encrypted_content' "$T/log/2.req" || fail "model switch: search blocks were sent to another provider"
+grep -q 'Searched the web for: c language' "$T/log/2.req" || fail "model switch: the query is not in the history"
+unset BRAVE_API_KEY
+printf 'PASS: a change of mode, setting or offline sends past searches as text\n'

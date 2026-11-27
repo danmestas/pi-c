@@ -2,20 +2,26 @@ event: response.created
 data: {"type":"response.created","response":{"id":"resp_w1","status":"in_progress","output":[]}}
 
 event: response.output_item.added
-data: {"type":"response.output_item.added","output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"in_progress"}}
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_w1","summary":[]}}
 
 event: response.output_item.done
-data: {"type":"response.output_item.done","output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"c language"}}}
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_w1","summary":[{"type":"summary_text","text":"Search first."}],"encrypted_content":"ENC-RS-W"}}
 
 event: response.output_item.added
-data: {"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_w1","role":"assistant","content":[]}}
-
-event: response.output_text.delta
-data: {"type":"response.output_text.delta","output_index":1,"delta":"C is a language."}
+data: {"type":"response.output_item.added","output_index":1,"item":{"type":"web_search_call","id":"ws_1","status":"in_progress"}}
 
 event: response.output_item.done
-data: {"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_w1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"C is a language.","annotations":[{"type":"url_citation","start_index":0,"end_index":4,"url":"https://example.org/c","title":"The C Language\u001b]8;;http://evil\u0007 book"},{"type":"url_citation","start_index":5,"end_index":9,"url":"https://example.org/c","title":"The C Language"},{"type":"url_citation","start_index":5,"end_index":9,"url":"https://example.net/iso","title":"ISO C\u009b[31m"}]}]}}
+data: {"type":"response.output_item.done","output_index":1,"item":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"c language"}}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":2,"item":{"type":"message","id":"msg_w1","role":"assistant","content":[]}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","output_index":2,"delta":"C is a language."}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":2,"item":{"type":"message","id":"msg_w1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"C is a language.","annotations":[{"type":"url_citation","start_index":0,"end_index":4,"url":"https://example.org/c","title":"The C Language\u001b]8;;http://evil\u0007 book"},{"type":"url_citation","start_index":5,"end_index":9,"url":"https://example.org/c","title":"The C Language"},{"type":"url_citation","start_index":5,"end_index":9,"url":"https://example.net/iso","title":"ISO C\u009b[31m\r\b\f\u000d\u202e\u2066"}]}]}}
 
 event: response.completed
-data: {"type":"response.completed","response":{"id":"resp_w1","status":"completed","output":[{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"c language"}},{"type":"message","id":"msg_w1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"C is a language.","annotations":[{"type":"url_citation","start_index":0,"end_index":4,"url":"https://example.org/c","title":"The C Language\u001b]8;;http://evil\u0007 book"},{"type":"url_citation","start_index":5,"end_index":9,"url":"https://example.org/c","title":"The C Language"},{"type":"url_citation","start_index":5,"end_index":9,"url":"https://example.net/iso","title":"ISO C\u009b[31m"}]}]}],"usage":{"input_tokens":30,"output_tokens":20,"total_tokens":50}}}
+data: {"type":"response.completed","response":{"id":"resp_w1","status":"completed","output":[{"type":"reasoning","id":"rs_w1","summary":[{"type":"summary_text","text":"Search first."}],"encrypted_content":"ENC-RS-W"},{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"c language"}},{"type":"message","id":"msg_w1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"C is a language.","annotations":[{"type":"url_citation","start_index":0,"end_index":4,"url":"https://example.org/c","title":"The C Language\u001b]8;;http://evil\u0007 book"},{"type":"url_citation","start_index":5,"end_index":9,"url":"https://example.org/c","title":"The C Language"},{"type":"url_citation","start_index":5,"end_index":9,"url":"https://example.net/iso","title":"ISO C\u009b[31m\r\b\f\u000d\u202e\u2066"}]}]}],"usage":{"input_tokens":30,"output_tokens":20,"total_tokens":50}}}
 

@@ -65,8 +65,7 @@ static char *build_input(pic_store *s, const pre_state *st, int64_t submission, 
             "   THEN CASE WHEN instr(f.call_id,'|') > 0 THEN substr(f.call_id,1,instr(f.call_id,'|')-1) ELSE f.call_id END"
             "   ELSE pic_norm_id(f.call_id,'openai-responses',?2) END,"
             "   'output',coalesce(json(pic_content(e.seq,e.body,'responses-tool',?6,?9)),e.body))"
-            " ELSE CASE WHEN v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4 THEN (SELECT coalesce(json_group_array(json(value)),'[]') FROM json_each(e.native)"
-            "   WHERE json_extract(value,'$.type') IS NOT 'web_search_call')"
+            " ELSE CASE WHEN v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4 THEN e.native"
             "   ELSE (SELECT coalesce(json_group_array(json(y)),'[]') FROM (SELECT 0 AS o, json_object('role','assistant',"
             "       'content',(SELECT group_concat(json_extract(value,'$.text'),'') FROM json_each(e.body)"
             "       WHERE json_extract(value,'$.type')='text')) AS y"
@@ -243,7 +242,9 @@ static int responses_reply(pic_provider *p, pic_store *s, int64_t submission, in
     }
     {
         char *native = NULL, *fn = tools ? pic_websearch_native(s, submission, &st->model, tools, &native) : NULL;
-        body = input && tools ? pre_build_body(s, st, p->thinking, input, fn ? fn : tools, session, native) : NULL;
+        char *demoted = !native && input ? pic_websearch_demote(s->db, 0, input) : NULL; /* earlier searches, as text */
+        body = input && tools ? pre_build_body(s, st, p->thinking, demoted ? demoted : input, fn ? fn : tools, session, native) : NULL;
+        free(demoted);
         free(fn);
         free(native);
     }

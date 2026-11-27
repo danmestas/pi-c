@@ -161,7 +161,7 @@ static char *build_body(pic_store *s, const anth_state *st, const char *level, i
     const char *cc = retention == PIC_CACHE_NONE
                          ? NULL
                          : pic_anthropic_cache_control(retention == PIC_CACHE_LONG && st->model.compat.supports_long_cache);
-    char *body = NULL, *system_prompt = pic_session_text(s, submission, "system_prompt"),
+    char *body = NULL, *demoted = NULL, *system_prompt = pic_session_text(s, submission, "system_prompt"),
          *tools = pic_session_text(s, submission, "tools");
     if (!system_prompt || !tools) {
         free(system_prompt);
@@ -173,6 +173,11 @@ static char *build_body(pic_store *s, const anth_state *st, const char *level, i
         if (fn && native && (with = pic_websearch_prepend(fn, native))) {
             free(tools);
             tools = with;
+        } else if (!native) { /* not declared: earlier searches go back as text */
+            demoted = pic_websearch_demote(s->db, 1, messages);
+            if (demoted) {
+                messages = demoted;
+            }
         }
         free(fn);
         free(native);
@@ -194,6 +199,7 @@ static char *build_body(pic_store *s, const anth_state *st, const char *level, i
             -1, &q, NULL) != SQLITE_OK) {
         free(system_prompt);
         free(tools);
+        free(demoted);
         return NULL;
     }
     sqlite3_bind_text(q, 1, st->model.id, -1, SQLITE_STATIC);
@@ -212,6 +218,7 @@ static char *build_body(pic_store *s, const anth_state *st, const char *level, i
     sqlite3_finalize(q);
     free(system_prompt);
     free(tools);
+    free(demoted);
     return body;
 }
 
