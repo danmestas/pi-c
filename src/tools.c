@@ -671,7 +671,9 @@ static char *plan_edit(const char *path_shown, const char *orig, size_t orig_len
         }
         m[i].pos = first;
     }
-    qsort(m, a->nedits, sizeof *m, by_pos);
+    if (a->nedits > 1) { /* glibc: qsort's array may not be NULL, even empty */
+        qsort(m, a->nedits, sizeof *m, by_pos);
+    }
     for (size_t i = 1; i < a->nedits; i++) {
         if (m[i].pos < m[i - 1].pos + m[i - 1].old_len) {
             size_t x = m[i - 1].index < m[i].index ? m[i - 1].index : m[i].index;

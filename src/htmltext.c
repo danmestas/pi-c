@@ -690,13 +690,13 @@ static void ht_text_run(ht_conv *c, const char *s, size_t n) {
     }
 }
 
-char *pic_html_to_text(const char *s, size_t n, pic_html_resolve_fn resolve, void *ctx) {
+char *pic_html_to_text(const char *s, size_t n, pic_html_resolve_fn resolve_fn, void *ctx) {
     ht_conv c;
     size_t i = 0;
     int in_title = 0;
     ht_hb res = {0};
     memset(&c, 0, sizeof c);
-    c.resolve = resolve;
+    c.resolve = resolve_fn;
     c.ctx = ctx;
     c.bol = 1;
     c.budget = 16 * (long)(n < 100000000 ? n : 100000000) + 65536;

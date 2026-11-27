@@ -469,7 +469,9 @@ void pic_codemode_prepare(void) {
     cm_puts(&catalog, "]");
     /* Pi's selectCatalog: round by round, each group (tools of no namespace first, then each
      * namespace by name) places its cheapest remaining tool while it fits. */
-    qsort(ents, k, sizeof *ents, cm_by_cost);
+    if (k > 1) { /* glibc: qsort's array may not be NULL, even empty */
+        qsort(ents, k, sizeof *ents, cm_by_cost);
+    }
     for (int placed = 1; placed;) {
         placed = 0;
         for (size_t g = 0; g < k;) {

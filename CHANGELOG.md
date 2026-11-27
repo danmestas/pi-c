@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-27
 
+- pic builds with gcc 15 on Linux again, and no longer passes a null list to the C library's sort when a list is empty.
 - pic's full test suite now runs nightly on a Linux machine as well as on the Mac.
 - For programs that vendor pic's sources, such as flak: each source file now compiles on its own with `-std=c11 -pedantic` under glibc, defining the feature-test macros it needs itself.
 - The model can read a public web page with the new `web_fetch` tool, on by default: it fetches an http or https address itself, follows up to five redirects, gives up at 5 MB or 30 seconds, turns HTML into markdown (headings, links, lists, code), passes text and JSON through, and refuses images, PDFs and other binary files. It will not reach your own machine or network, and `offline` or `--exclude-tools web_fetch` turns it off.

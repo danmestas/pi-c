@@ -150,7 +150,9 @@ size_t atfile_candidates(const char *root, const char *query, int quoted, atfile
         v[i].fuzzy = sc;
         v[m++] = v[i];
     }
-    qsort(v, m, sizeof *v, cmp);
+    if (m > 1) { /* glibc: qsort's array may not be NULL, even empty */
+        qsort(v, m, sizeof *v, cmp);
+    }
     for (size_t i = 0; i < m; i++) {
         if (k < cap) {
             char path[4096];

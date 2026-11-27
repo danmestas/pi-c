@@ -409,7 +409,9 @@ static void fh_remove_dirs(pic_store *s, const fh_row *rows, size_t n) {
         sqlite3_finalize(q);
     }
     if (nd) {
-        qsort(dirs, nd, sizeof *dirs, fh_longer_first);
+        if (nd > 1) { /* glibc: qsort's array may not be NULL, even empty */
+            qsort(dirs, nd, sizeof *dirs, fh_longer_first);
+        }
     }
     for (size_t i = 0; i < nd; i++) {
         (void)ex->rmdir(ex->state, dirs[i]);
