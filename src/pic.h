@@ -80,6 +80,9 @@ typedef struct pic_store {
      * becomes the conversation's (--permission-mode); else permission_default (the setting
      * permissionMode) becomes a new conversation's. NULL: neither. */
     const char *permission_set, *permission_default;
+    /* Tools that count as read-only in a permission mode beyond pic's own (the setting
+     * readOnlyTools): a comma list of names, or prefixes ending in *; NULL: none. */
+    const char *read_only_tools;
     /* The reply streaming now, published for followers (pic_live_begin): its file, the journal's
      * last entry when it began, and its descriptor (-1 before the first text, -2 when it cannot
      * be written). NULL: no reply is streaming. */

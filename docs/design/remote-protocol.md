@@ -1302,8 +1302,9 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     committed before it is answered; the response's `data` is `{"permissionMode","allowed"}`,
     `allowed` the tools the person allowed for the conversation (names, as `["bash"]`). A mode that
     is not one is the response's `success: false` with `error` "a permission mode is allow,
-    ask-edits, ask-all or read-only"; `busy` as for any command. A resend of the key returns the
-    original result.
+    ask-edits, ask-all or read-only"; `busy` as for any command. A resend of the key from the same
+    device returns the original result and changes nothing, even after the mode was changed
+    elsewhere (pic keeps the answer under the key).
   - A call that asks is a question (above): `kind` `select`, `title` "Allow TOOL: KEY?" (the
     command, path or first text argument, cut at its first line), `body` a preview (the command;
     the path and the start of a write's content; the path and an edit's old and new lines),

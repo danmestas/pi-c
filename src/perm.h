@@ -28,6 +28,12 @@ int pic_perm_set(pic_store *s, const char *session, const char *mode);
 /* Inside the transaction that admits a request into SESSION: s->permission_set becomes its mode;
  * else, when SESSION has had no request, s->permission_default does (allow keeps no row). */
 int pic_perm_admit(pic_store *s, const char *session);
+/* Inside a transaction: conversation TO (a fork of FROM) takes FROM's mode and allowed tools. */
+int pic_perm_copy(pic_store *s, const char *from, const char *to);
+/* SESSION's mode set to MODE under KEY (a phone's rc:DEVICE:KEY), once: the first call with KEY
+ * sets it and keeps its answer, a later one changes nothing and gives the kept answer. 0 with
+ * *DATA ({"permissionMode","allowed"}, malloc'd); 1 refused (s->err); -1. */
+int pic_perm_set_keyed(pic_store *s, const char *session, const char *mode, const char *key, char **data);
 /* SESSION's mode and its allowed tools as {"permissionMode","allowed":[names]} (malloc'd), or NULL. */
 char *pic_perm_json(pic_store *s, const char *session);
 /* The mode's name in Claude Code's terms, for a hook's permission_mode. */

@@ -106,7 +106,7 @@ static char main_hook_owner[96];
 static const char *trial_opt, *max_requests_opt, *lapse_opt, *lapse_seconds_opt, *lapse_floor_opt;
 /* --permission-mode, which becomes the conversation's at its next request, and the setting
  * permissionMode, a new conversation's (perm.h): checked at startup, handed to the store. */
-static const char *permission_opt, *permission_setting;
+static const char *permission_opt, *permission_setting, *read_only_tools_setting;
 static struct {
     const char *trial;
     long max_requests, lapse_seconds, lapse_floor;
@@ -127,6 +127,7 @@ static int open_store(pic_store *s, const char *db) {
     s->hold_key_failures = hold_key_failures_opt;
     s->permission_set = permission_opt;
     s->permission_default = permission_setting;
+    s->read_only_tools = read_only_tools_setting;
     pic_lapse_configure(bench.lapse, bench.lapse_seconds, bench.lapse_floor);
     return rc;
 }
@@ -161,6 +162,9 @@ static int bench_options(void) {
     if (pic_userdb(NULL, 0) && (permission_setting = pic_setting("permissionMode")) && !pic_perm_valid(permission_setting)) {
         fprintf(stderr, "pic: the setting permissionMode is %s, not %s\n", PIC_PERM_MODES, permission_setting);
         return -1;
+    }
+    if (pic_userdb(NULL, 0)) {
+        read_only_tools_setting = pic_setting("readOnlyTools");
     }
     v = bench_value(trial_opt, "PIC_TRIAL", NULL, &owned);
     if (v) {

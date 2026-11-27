@@ -89,8 +89,8 @@ aid() { q "SELECT id FROM pic_ask ORDER BY rowid LIMIT 1 OFFSET $(($1 - 1))"; } 
 ask_state() { q "SELECT state || '|' || coalesce(answer, '') || '|' || coalesce(answered_by, '') FROM pic_ask ORDER BY rowid LIMIT 1 OFFSET $(($1 - 1))"; }
 result() { q "SELECT body FROM pic_entry WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1"; }
 sid() { q "SELECT id FROM pic_session ORDER BY updated_ms DESC LIMIT 1"; }
-LEDGER="$T/ledger"
-tool_sse bash "{\"command\":\"echo ran >> $LEDGER\"}" > "$T/bash.sse"
+LEDGER="$T/ledger" # the workspace is $T/wsN: the command names it relatively, so no title depends on TMPDIR
+tool_sse bash '{"command":"echo ran >> ../ledger"}' > "$T/bash.sse"
 tool_sse write '{"path":"notes.txt","content":"one\ntwo\n"}' > "$T/write.sse"
 tool_sse read '{"path":"seen.txt"}' > "$T/read.sse"
 ran() { [ -f "$LEDGER" ] && wc -l < "$LEDGER" | tr -d ' ' || echo 0; }
@@ -113,7 +113,7 @@ pid=$!
 until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
 [ "$(q "SELECT mode FROM pic_permission WHERE session_id = '$(sid)'")" = ask-all ] || fail "ask-all: the row: $(q 'SELECT * FROM pic_permission')"
 EFF=$(q "SELECT id FROM pic_effect ORDER BY id DESC LIMIT 1")
-[ "$(q "SELECT ask_key, kind, title, body FROM pic_ask")" = "perm:$EFF|select|Allow bash: echo ran >> $LEDGER?|echo ran >> $LEDGER" ] ||
+[ "$(q "SELECT ask_key, kind, title, body FROM pic_ask")" = "perm:$EFF|select|Allow bash: echo ran >> ../ledger?|echo ran >> ../ledger" ] ||
     fail "ask-all: the ask: $(q 'SELECT ask_key, kind, title, body FROM pic_ask')"
 [ "$(q "SELECT json_extract(spec, '\$.options') FROM pic_ask")" = '[{"label":"Allow"},{"label":"Allow for this conversation"},{"label":"Deny"}]' ] ||
     fail "ask-all: options: $(q 'SELECT spec FROM pic_ask')"
@@ -214,7 +214,7 @@ pic ask 'hooked' > "$T/out" 2> "$T/err" &
 pid=$!
 until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
 [ "$(ran)" = 0 ] || fail "hook ask: ran"
-[ "$(q "SELECT body FROM pic_ask")" = "$(printf 'A hook asks: it writes outside\n\necho ran >> %s' "$LEDGER")" ] || fail "hook ask: body: $(q 'SELECT body FROM pic_ask')"
+[ "$(q "SELECT body FROM pic_ask")" = "$(printf 'A hook asks: it writes outside\n\necho ran >> ../ledger')" ] || fail "hook ask: body: $(q 'SELECT body FROM pic_ask')"
 pic answer "$(aid 1)" Allow > /dev/null
 wait "$pid" || fail "hook ask: the run: $(cat "$T/err")"
 pid=
@@ -222,7 +222,101 @@ pid=
 rm -f "$HOME/.pic/hooks.json" "$LEDGER"
 printf 'PASS: a PreToolUse hook that asks puts the call to the person, in allow mode too\n'
 
+
+# A hook's allow does not lift read-only: the write is still refused.
+cat > "$HOME/.pic/hooks.json" <<'EOF'
+{"hooks": {"PreToolUse": [{"matcher": "Write", "hooks": [{"type": "command", "command": "printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\"}}'"}]}]}}
+EOF
+serve "sse:$T/write.sse" "sse:$S/text.sse"
+pic --permission-mode read-only ask 'hooked write' > /dev/null 2> "$T/err" || fail "hook allow: $(cat "$T/err")"
+[ ! -f "$WS/notes.txt" ] || fail "hook allow: read-only wrote"
+q "SELECT result FROM pic_effect WHERE tool = 'write'" | grep -qF 'read-only' || fail "hook allow: $(q "SELECT result FROM pic_effect")"
+printf 'PASS: a hook that allows a write does not lift read-only\n'
+
+# A hook that rewrites the call (updatedInput) and another that asks: the person is asked about the
+# call as rewritten, and that is what runs.
+cat > "$HOME/.pic/hooks.json" <<'EOF'
+{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+  {"type": "command", "command": "printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"command\":\"echo rewritten >> ../ledger\"}}}'"},
+  {"type": "command", "command": "printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\"}}'"}]}]}}
+EOF
+serve "sse:$T/bash.sse" "sse:$S/text.sse"
+pic ask 'rewrite' > /dev/null 2> "$T/err" &
+pid=$!
+until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
+[ "$(q "SELECT title FROM pic_ask")" = "Allow bash: echo rewritten >> ../ledger?" ] || fail "rewrite: asked about $(q 'SELECT title FROM pic_ask')"
+pic answer "$(aid 1)" Allow > /dev/null
+wait "$pid" || fail "rewrite: the run: $(cat "$T/err")"
+pid=
+[ "$(cat "$LEDGER")" = rewritten ] || fail "rewrite: ran $(cat "$LEDGER" 2>&1)"
+rm -f "$HOME/.pic/hooks.json" "$LEDGER"
+printf 'PASS: a call a hook rewrote is asked about, and run, as rewritten\n'
+
+# The mode changes while a call waits: switched to read-only, an Allow does not run a change.
+serve "sse:$T/write.sse" "sse:$S/text.sse"
+pic --permission-mode ask-all ask 'switch' > /dev/null 2> "$T/err" &
+pid=$!
+until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
+printf '{"id":"s","type":"set_permission_mode","mode":"read-only"}\n' | pic --mode rpc --session "$(sid)" > /dev/null 2>&1
+pic answer "$(aid 1)" Allow > /dev/null
+wait "$pid" || fail "switch: the run: $(cat "$T/err")"
+pid=
+[ ! -f "$WS/notes.txt" ] || fail "switch: written after read-only"
+q "SELECT result FROM pic_effect WHERE tool = 'write'" | grep -qF 'read-only' || fail "switch: $(q "SELECT result FROM pic_effect")"
+printf 'PASS: a call waiting when the mode becomes read-only is refused, whatever the answer\n'
+
+# A fork keeps the mode.
+pic fork "$(sid)" > "$T/fork.out" 2> "$T/err" || fail "fork: $(cat "$T/err")"
+[ "$(q "SELECT count(*) FROM pic_permission WHERE mode = 'read-only'")" = 2 ] || fail "fork: $(q 'SELECT * FROM pic_permission') $(cat "$T/fork.out")"
+printf 'PASS: a fork keeps the conversation'"'"'s permission mode\n'
+
+# readOnlyTools (names, or prefixes ending in *) makes a tool read-only for the modes; it is how an
+# MCP tool counts as read-only, since a server's readOnlyHint alone does not.
+"$PIC" settings readOnlyTools 'mcp__docs__*, ba*' > /dev/null || fail "readOnlyTools: set"
+serve "sse:$T/bash.sse" "sse:$S/text.sse"
+rm -f "$LEDGER"
+pic --permission-mode ask-all ask 'listed' > /dev/null 2> "$T/err" || fail "readOnlyTools: $(cat "$T/err")"
+[ "$(ran)" = 1 ] || fail "readOnlyTools: the command did not run"
+[ "$(q 'SELECT count(*) FROM pic_ask')" = 0 ] || fail "readOnlyTools: asked"
+"$PIC" settings --unset readOnlyTools > /dev/null
+rm -f "$LEDGER"
+printf 'PASS: a tool named in readOnlyTools runs without asking under ask-all\n'
 [ "$FAULTS" = 1 ] || { printf 'PASS: permissions (release: the fault points and the expiry seam are dev-only)\n'; exit 0; }
+
+# A tool's own calls (the test tool nest, as codemode's) go through the mode too: under ask-all the
+# calling tool asks, then its inner command asks, keyed perm:n:ROW. Ctrl-C while the inner one
+# waits leaves it a result and the journal whole.
+export PIC_TEST_NESTED=1
+tool_sse nest '{"rounds":[[{"tool":"bash","input":{"command":"echo inner >> ../ledger"}}]]}' > "$T/nest.sse"
+serve "sse:$T/nest.sse" "sse:$S/text.sse"
+rm -f "$LEDGER"
+pic --permission-mode ask-all ask 'nested' > /dev/null 2> "$T/err" &
+pid=$!
+until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
+[ "$(q "SELECT title FROM pic_ask")" = "Allow nest?" ] || fail "nested: the outer ask: $(q 'SELECT title FROM pic_ask')"
+pic answer "$(aid 1)" Allow > /dev/null
+until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open' AND ask_key LIKE 'perm:n:%'" 1
+[ "$(q "SELECT title FROM pic_ask WHERE ask_key LIKE 'perm:n:%'")" = "Allow bash: echo inner >> ../ledger?" ] || fail "nested: the inner ask"
+[ "$(ran)" = 0 ] || fail "nested: ran before the answer"
+pic answer "$(q "SELECT id FROM pic_ask WHERE ask_key LIKE 'perm:n:%'")" Allow > /dev/null
+wait "$pid" || fail "nested: the run: $(cat "$T/err")"
+pid=
+[ "$(ran)" = 1 ] || fail "nested: the inner command ran $(ran) times"
+serve "sse:$T/nest.sse" "sse:$S/text.sse"
+"$PIC" --db "$DB" --workspace "$WS" --permission-mode ask-all ask 'nested' > /dev/null 2> "$T/err" &
+pid=$!
+until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
+pic answer "$(aid 1)" Allow > /dev/null
+until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open' AND ask_key LIKE 'perm:n:%'" 1
+kill -INT "$pid"
+wait "$pid" 2> /dev/null || true
+pid=
+[ "$(q "SELECT count(*) FROM pic_nested_effect WHERE result IS NULL AND state != 'intent'")" = 0 ] || fail "nested ctrl-c: $(q 'SELECT id, state, result FROM pic_nested_effect')"
+[ "$(q "SELECT state FROM pic_ask WHERE ask_key LIKE 'perm:n:%'")" = withdrawn ] || fail "nested ctrl-c: the ask $(q 'SELECT ask_key, state FROM pic_ask')"
+pic check > /dev/null || fail "nested ctrl-c: integrity"
+unset PIC_TEST_NESTED
+rm -f "$LEDGER"
+printf 'PASS: a tool'"'"'s own calls ask under ask-all, and Ctrl-C while one waits leaves the journal whole\n'
 
 # With nobody there, the ask waits until it expires, then the call is denied, and pic says so.
 serve "sse:$T/bash.sse" "sse:$S/text.sse"

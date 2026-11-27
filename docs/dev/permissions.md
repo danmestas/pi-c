@@ -43,9 +43,15 @@ whether one allowed with none asking. The gate decides, in order:
 5. By mode: `ask-all` asks for a tool that is not `read_only`, `ask-edits` for `write` and `edit`,
    `allow` never; a tool in the conversation's `allowed` runs without asking.
 
-`read_only` is set for read, grep, find, ls and tool_search, and for an MCP tool whose server marks
-it `readOnlyHint`. codemode is not read-only: it asks itself, and each call it makes goes through
-the gate again.
+`read_only` is set for read, grep, find, ls and tool_search. An MCP tool is never read-only by its
+server's `readOnlyHint`; the setting `readOnlyTools` (`pic_store.read_only_tools`, resolved in
+main.c: names, or prefixes ending in `*`) makes any tool count as read-only. codemode is not
+read-only: it asks itself, and each call it makes goes through the gate again.
+
+The gate reads the call's input from the journal (`pic_effect.input`, or `pic_nested_effect`'s),
+so a PreToolUse rewrite (`updatedInput`) is what the person is asked about and what runs. After an
+Allow, the mode is read again: a conversation made `read-only` while the call waited refuses it. A
+call a tool made whose wait Ctrl-C cut short is skipped with a result, since its caller reads one.
 
 The ask is a `select` (a confirm carries only true or false) with the options `Allow`,
 `Allow for this conversation` and `Deny`, no default; the title "Allow TOOL: KEY?" with the
@@ -60,6 +66,14 @@ skips with "The person denied this TOOL call"; an expired ask skips with "Nobody
 line on stderr; a withdrawn one skips. Ctrl-C while waiting withdraws the ask and cancels the
 request. The call stays an `intent` effect the whole time: nothing outside the journal is touched
 before the answer.
+
+A fork (`fork_session` in loop.c: `/fork`, `/tree`, a rewind into a branch) copies the row
+(`pic_perm_copy`) in the fork's transaction.
+
+`pic_permission_key(key, session_id, answer, created_ms)`, made with the table, keeps a phone's
+`set_permission_mode` under its `rc:DEVICE:KEY`: the first command with the key sets the mode and
+keeps its answer in one transaction, and a resend gets that answer and changes nothing, even after
+the mode was changed elsewhere.
 
 ## Clients
 

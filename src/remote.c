@@ -4708,10 +4708,9 @@ static void rmt_perm(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     rmt_env *e = &c->e;
     char *mode = rmt_q("SELECT CASE json_type(?1, '$.mode') WHEN 'text' THEN json_extract(?1, '$.mode') END", 1, e->payload);
     char *data = NULL, *line, why[PIC_ERR_CAP] = "";
-    int rc = pic_perm_set(s, c->conv, mode ? mode : "");
-    if (rc == 0 && !(data = pic_perm_json(s, c->conv))) {
-        rc = -1;
-    }
+    int rc;
+    (void)snprintf(c->row, sizeof c->row, "rc:%s:%s", jb->idb, e->key);
+    rc = pic_perm_set_keyed(s, c->conv, mode ? mode : "", c->row, &data); /* a resend gets the first answer */
     if (rc != 0) {
         (void)snprintf(why, sizeof why, "%s", rc < 0 && rmt_busy(s) ? RMT_BUSY_TEXT : s->err);
     }

@@ -18,7 +18,13 @@ const char pic_perm_sql[] = "CREATE TABLE IF NOT EXISTS pic_permission("
                                "  session_id TEXT PRIMARY KEY,"
                                "  mode TEXT NOT NULL CHECK(mode IN ('allow','ask-edits','ask-all','read-only')),"
                                "  allowed TEXT NOT NULL DEFAULT '[]',"
-                               "  updated_ms INTEGER NOT NULL)";
+                               "  updated_ms INTEGER NOT NULL);"
+                               /* a phone's set_permission_mode, once per key (rc:DEVICE:KEY), and its answer */
+                               "CREATE TABLE IF NOT EXISTS pic_permission_key("
+                               "  key TEXT PRIMARY KEY,"
+                               "  session_id TEXT NOT NULL,"
+                               "  answer TEXT NOT NULL,"
+                               "  created_ms INTEGER NOT NULL)";
 
 static const char *const perm_modes[] = {"allow", "ask-edits", "ask-all", "read-only"};
 
@@ -131,6 +137,83 @@ int pic_perm_admit(pic_store *s, const char *session) {
         return perm_sql_fail(s);
     }
     return fresh ? perm_put(s, session, s->permission_default) : 0;
+}
+
+int pic_perm_set_keyed(pic_store *s, const char *session, const char *mode, const char *key, char **data) {
+    sqlite3_stmt *q = NULL;
+    int rc;
+    *data = NULL;
+    if (!pic_perm_valid(mode)) {
+        (void)snprintf(s->err, sizeof s->err, "a permission mode is %s", PIC_PERM_MODES);
+        return 1;
+    }
+    if (pic_begin(s) != 0) {
+        return -1;
+    }
+    if (pic_exec(s, pic_perm_sql) != 0 ||
+        sqlite3_prepare_v2(s->db, "SELECT answer FROM pic_permission_key WHERE key = ?1 AND session_id = ?2", -1, &q, NULL) != SQLITE_OK) {
+        rc = perm_sql_fail(s);
+        pic_rollback(s);
+        return rc;
+    }
+    sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 2, session, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        *data = strdup((const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (!*data) { /* the first time: set it, and keep the answer under the key */
+        if (perm_put(s, session, mode) != 0 || !(*data = pic_perm_json(s, session)) ||
+            sqlite3_prepare_v2(s->db, "INSERT INTO pic_permission_key(key, session_id, answer, created_ms) VALUES(?1, ?2, ?3, ?4)",
+                               -1, &q, NULL) != SQLITE_OK) {
+            rc = *data ? perm_sql_fail(s) : -1;
+            free(*data);
+            *data = NULL;
+            pic_rollback(s);
+            return rc;
+        }
+        sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, session, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 3, *data, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 4, pic_wake_now_ms());
+        rc = sqlite3_step(q);
+        sqlite3_finalize(q);
+        if (rc != SQLITE_DONE) {
+            rc = perm_sql_fail(s);
+            free(*data);
+            *data = NULL;
+            pic_rollback(s);
+            return rc;
+        }
+    }
+    if (pic_commit(s) != 0) {
+        free(*data);
+        *data = NULL;
+        pic_rollback(s);
+        return -1;
+    }
+    return 0;
+}
+
+int pic_perm_copy(pic_store *s, const char *from, const char *to) {
+    sqlite3_stmt *q = NULL;
+    int rc;
+    if (!perm_table(s)) {
+        return 0;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "INSERT OR REPLACE INTO pic_permission(session_id, mode, allowed, updated_ms)"
+                           " SELECT ?2, mode, allowed, ?3 FROM pic_permission WHERE session_id = ?1",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return perm_sql_fail(s);
+    }
+    sqlite3_bind_text(q, 1, from, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 2, to, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 3, pic_wake_now_ms());
+    rc = sqlite3_step(q);
+    sqlite3_finalize(q);
+    return rc == SQLITE_DONE ? 0 : perm_sql_fail(s);
 }
 
 char *pic_perm_json(pic_store *s, const char *session) {
@@ -361,27 +444,63 @@ static long long perm_expires(void) {
     return 0;
 }
 
+/* Whether TOOL counts as read-only: its registration says so (pic's own tools), or the person's
+ * readOnlyTools names it (a name, or a prefix before *); never a server's word alone. */
+static int perm_read_only(const pic_store *s, const pic_tool_def *def, const char *tool) {
+    const char *p = s->read_only_tools;
+    if (def && def->read_only) {
+        return 1;
+    }
+    while (p && *p) {
+        const char *end = strchr(p, ',');
+        size_t n = end ? (size_t)(end - p) : strlen(p);
+        while (n && *p == ' ') {
+            p++, n--;
+        }
+        while (n && p[n - 1] == ' ') {
+            n--;
+        }
+        if (n && (p[n - 1] == '*' ? strncmp(tool, p, n - 1) == 0 : strlen(tool) == n && strncmp(tool, p, n) == 0)) {
+            return 1;
+        }
+        p = end ? end + 1 : NULL;
+    }
+    return 0;
+}
+
+/* The refusal when SESSION is read-only and TOOL is not: 1 with *REASON, 0 when it may go on, -1. */
+static int perm_refused(pic_store *s, const pic_perm_call *c, int read_only, char **reason) {
+    char mode[16];
+    if (pic_perm_get(s, c->session, mode, sizeof mode) != 0) {
+        return -1;
+    }
+    if (strcmp(mode, "read-only") != 0 || read_only) {
+        return 0;
+    }
+    *reason = perm_say("This conversation is read-only (its permission mode): %s was not run. Read, search and list only,"
+                       " or ask the person to change the mode.",
+                       c->tool);
+    return *reason ? 1 : -1;
+}
+
 int pic_perm_gate(pic_store *s, const pic_perm_call *c, char **reason) {
     char id[PIC_ASK_ID_LEN + 1], mode[16], state[16] = "", *value = NULL;
     const pic_tool_def *def = pic_tool_named(c->tool);
-    int found, need = 0, rc;
+    int found, need = 0, rc, read_only = perm_read_only(s, def, c->tool);
     *reason = NULL;
     if ((found = perm_find(s, c->key, id)) < 0) {
         return -1;
     }
     if (!found) {
-        int read_only = def && def->read_only, edits = strcmp(c->tool, "write") == 0 || strcmp(c->tool, "edit") == 0;
+        int edits = strcmp(c->tool, "write") == 0 || strcmp(c->tool, "edit") == 0;
         if (!def || !pic_toolset_on(c->tool)) {
             return 0; /* it answers "Tool X not found" */
         }
+        if ((rc = perm_refused(s, c, read_only, reason)) != 0) {
+            return rc;
+        }
         if (pic_perm_get(s, c->session, mode, sizeof mode) != 0) {
             return -1;
-        }
-        if (strcmp(mode, "read-only") == 0 && !read_only) {
-            *reason = perm_say("This conversation is read-only (its permission mode): %s was not run. Read, search and list only,"
-                               " or ask the person to change the mode.",
-                               c->tool);
-            return *reason ? 1 : -1;
         }
         if (c->hook_ask) {
             need = 1;
@@ -423,6 +542,11 @@ int pic_perm_gate(pic_store *s, const pic_perm_call *c, char **reason) {
         return -1;
     }
     pic_fault("perm_ask");
+    if (strcmp(state, "answered") == 0 && value && strncmp(value, "\"Allow", 6) == 0 &&
+        (rc = perm_refused(s, c, read_only, reason)) != 0) { /* the mode became read-only meanwhile */
+        free(value);
+        return rc;
+    }
     rc = 1;
     if (strcmp(state, "answered") == 0 && value && strcmp(value, "\"Allow\"") == 0) {
         rc = 0;

@@ -515,7 +515,7 @@ static int fork_session(pic_store *s, const char *source, sqlite3_int64 at, char
         rc = sql_fail(s);
     }
     sqlite3_finalize(q);
-    return rc == 0 ? pic_session_stamp(s, out, NULL) : rc;
+    return rc == 0 && pic_session_stamp(s, out, NULL) == 0 ? pic_perm_copy(s, source, out) : rc ? rc : -1;
 }
 
 /* A new session that continues from entry AT of session FROM (default: its
@@ -1266,15 +1266,29 @@ static int tool_gate(pic_store *s, sqlite3_int64 submission, const gate_call *g,
         reason = strdup("error: the PreToolUse hooks were interrupted before they decided; the call was not run");
     }
     if (!reason) { /* the conversation's permission mode, and a hook's ask (perm.h) */
-        char session[64] = "", key[48];
+        char session[64] = "", key[48], *now = NULL;
+        sqlite3_stmt *q = NULL;
         int perm;
         session_id_of(s, submission, session);
         (void)snprintf(key, sizeof key, g->parent_call ? "perm:n:%lld" : "perm:%lld", (long long)g->row);
-        pic_perm_call pc = {session, submission, key, g->tool, input, asks > 0, ask_reason, allows > 0 && asks == 0};
+        /* the input as the journal holds it, after any hook's rewrite: what is asked is what runs */
+        if (sqlite3_prepare_v2(s->db, g->parent_call ? "SELECT input FROM pic_nested_effect WHERE id = ?" : "SELECT input FROM pic_effect WHERE id = ?",
+                               -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(q, 1, g->row);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                now = dup_col(q, 0);
+            }
+        }
+        sqlite3_finalize(q);
+        pic_perm_call pc = {session, submission, key, g->tool, now ? now : input, asks > 0, ask_reason, allows > 0 && asks == 0};
         perm = pic_perm_gate(s, &pc, &reason);
-        if (perm < 0 || perm == 2) {
+        free(now);
+        if (perm < 0 || (perm == 2 && !g->parent_call)) {
             free(ask_reason);
             return perm < 0 ? -1 : 1; /* Ctrl-C: pic_run cancels the request, this call with it */
+        }
+        if (perm == 2) { /* a tool's call: its caller reads the result, so it is recorded */
+            reason = strdup("interrupted: the question whether to run this call was withdrawn; it was not run");
         }
     }
     free(ask_reason);

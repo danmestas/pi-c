@@ -8,11 +8,14 @@ conversation: it survives a restart, and every terminal and phone sees the same 
 |---|---|---|---|
 | `allow` | nothing | nothing | `bypassPermissions` |
 | `ask-edits` | `write` and `edit` | nothing | none |
-| `ask-all` | every call that can change something: commands, writes, edits, messages, MCP tools not marked read-only | nothing | `default` |
+| `ask-all` | every call that can change something: commands, writes, edits, messages, MCP tools | nothing | `default` |
 | `read-only` | nothing | every call that can change something | `plan` |
 
-Reading, searching and listing (`read`, `grep`, `find`, `ls`, `tool_search`, and MCP tools their
-server marks read-only) never ask.
+Reading, searching and listing (`read`, `grep`, `find`, `ls` and `tool_search`) never ask. An MCP
+tool counts as changing things, even when its server says it only reads, unless you name it in the
+setting `readOnlyTools`: a comma list of tool names, or prefixes ending in `*`, such as
+`pic settings readOnlyTools 'mcp__docs__*'`. A tool named there is treated as read-only in every
+mode.
 
 ## Choosing a mode
 
@@ -54,7 +57,11 @@ A run with no terminal (`-p`, `pic run`, a loop firing) still waits: answer from
 `pic answer` in another shell. A question nobody answers closes after 7 days, as every question
 does; the call is then denied, pic says so on stderr, and the model is told nobody answered.
 
+A fork of a conversation, and a conversation rewound into a new branch, keep its mode and the tools
+allowed for it.
+
 ## In read-only
 
-A call that would change something is not run and not asked about; the model is told the
+A call that would change something is not run and not asked about, and a call already waiting is
+refused if the mode becomes `read-only` before it is answered; the model is told the
 conversation is read-only and to read, search and list only, or to ask you to change the mode.
