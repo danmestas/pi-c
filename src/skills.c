@@ -1,4 +1,7 @@
 /* Skills (see skills.h), matching Pi's skills.ts. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>

@@ -2,6 +2,9 @@
  * A hook's command runs outside any transaction; what it decided is then
  * journaled, with its effect where it has one, so a resumed run acts on the
  * journal and never runs a hook a second time for the same thing. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>

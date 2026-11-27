@@ -3,6 +3,9 @@
  * loopback address on a free port, and is exchanged for an ordinary,
  * user-controlled API key, which is stored as a key. OpenRouter sends no
  * state, so a random path is the redirect's secret. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

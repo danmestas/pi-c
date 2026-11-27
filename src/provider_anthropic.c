@@ -11,6 +11,7 @@
 
 #include "anthropic.h"
 #include "provider_http.h"
+#include "models.h"
 
 #define API_VERSION "2026-10-21"
 #define MAX_TOKENS 64000

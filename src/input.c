@@ -1,4 +1,7 @@
 /* Reading inputs that are files by nature (see input.h). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>

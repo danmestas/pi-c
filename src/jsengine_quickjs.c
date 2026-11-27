@@ -45,7 +45,7 @@ static JSValue qjs_host(JSContext *ctx, JSValueConst this_val, int argc, JSValue
     return out;
 }
 
-pic_js *pic_js_new(size_t heap, size_t stack, int (*interrupt)(void *ctx), pic_js_host host, void *ctx) {
+pic_js *pic_js_new(size_t heap, size_t stack, int (*interrupt)(void *ctx), pic_js_host hostfn, void *ctx) {
     pic_js *js = calloc(1, sizeof *js);
     JSValue global;
     if (!js || !(js->rt = JS_NewRuntime())) {
@@ -53,7 +53,7 @@ pic_js *pic_js_new(size_t heap, size_t stack, int (*interrupt)(void *ctx), pic_j
         return NULL;
     }
     js->interrupt = interrupt;
-    js->host = host;
+    js->host = hostfn;
     js->hctx = ctx;
     JS_SetMemoryLimit(js->rt, heap);
     JS_SetMaxStackSize(js->rt, stack);
@@ -74,7 +74,7 @@ pic_js *pic_js_new(size_t heap, size_t stack, int (*interrupt)(void *ctx), pic_j
 static char *qjs_error(JSContext *ctx) {
     JSValue e = JS_GetException(ctx), stack = JS_GetPropertyStr(ctx, e, "stack");
     const char *head = JS_ToCString(ctx, e), *frames = JS_IsString(stack) ? JS_ToCString(ctx, stack) : NULL;
-    size_t n = (head ? strlen(head) : 0) + (frames ? strlen(frames) : 0) + 2;
+    size_t n = strlen(head ? head : "Error") + (frames ? strlen(frames) : 0) + 2;
     char *out = malloc(n);
     if (out) {
         strcpy(out, head ? head : "Error");

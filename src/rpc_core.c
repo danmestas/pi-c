@@ -2,6 +2,9 @@
  * Ctrl+P's scope, the models used lately, bug reports, paired phones, whether
  * hooks are configured and process records. The terminal interface reaches core state only
  * through these and the other registered commands. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

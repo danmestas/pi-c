@@ -16,6 +16,9 @@
  *   from it:        T  the script's options, "TIMEOUT_MS MAX_OUTPUT_TOKENS" (-1: not given)
  *                   C  calls to run, at once: one "NAME\tARGS_JSON" line each; the worker waits for R
  *                   D  the end: {ok, body, images}, or {invalid} for input it refused */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "codemode.h"
 
 #include <errno.h>
@@ -415,11 +418,11 @@ void pic_codemode_prepare(void) {
     const char *names[256];
     size_t n = pic_toolset_names(names, sizeof names / sizeof names[0]), k = 0;
     sqlite3 *db = NULL;
-    cm_entry *entries = calloc(n ? n : 1, sizeof *entries);
+    cm_entry *ents = calloc(n ? n : 1, sizeof *ents);
     cm_buf desc = {NULL, 0, 0, 0}, catalog = {NULL, 0, 0, 0};
     long budget = (long)CM_INLINE_BUDGET;
-    if (!entries || sqlite3_open(":memory:", &db) != SQLITE_OK) {
-        free(entries);
+    if (!ents || sqlite3_open(":memory:", &db) != SQLITE_OK) {
+        free(ents);
         sqlite3_close(db);
         return;
     }
@@ -431,7 +434,7 @@ void pic_codemode_prepare(void) {
             continue;
         }
         cm_identifier(names[i], id, sizeof id);
-        cm_namespace(names[i], entries[k].ns, sizeof entries[k].ns);
+        cm_namespace(names[i], ents[k].ns, sizeof ents[k].ns);
         {
             sqlite3_stmt *q = NULL;
             if (sqlite3_prepare_v2(db, "SELECT json_object('name', ?1, 'jsName', ?2, 'description', ?3, 'namespace', nullif(?4, ''))",
@@ -439,7 +442,7 @@ void pic_codemode_prepare(void) {
                 sqlite3_bind_text(q, 1, names[i], -1, SQLITE_STATIC);
                 sqlite3_bind_text(q, 2, id, -1, SQLITE_STATIC);
                 sqlite3_bind_text(q, 3, sample, -1, SQLITE_STATIC);
-                sqlite3_bind_text(q, 4, entries[k].ns, -1, SQLITE_STATIC);
+                sqlite3_bind_text(q, 4, ents[k].ns, -1, SQLITE_STATIC);
                 if (sqlite3_step(q) == SQLITE_ROW) {
                     cm_puts(&catalog, k ? "," : "");
                     cm_puts(&catalog, (const char *)sqlite3_column_text(q, 0));
@@ -454,10 +457,10 @@ void pic_codemode_prepare(void) {
         }
         {
             size_t len = strlen(heading) + strlen(sample) + 1;
-            if ((entries[k].section = malloc(len))) {
-                (void)snprintf(entries[k].section, len, "%s%s", heading, sample);
-                entries[k].name = names[i];
-                entries[k].cost = (len + CM_CHARS_PER_TOKEN - 1) / CM_CHARS_PER_TOKEN;
+            if ((ents[k].section = malloc(len))) {
+                (void)snprintf(ents[k].section, len, "%s%s", heading, sample);
+                ents[k].name = names[i];
+                ents[k].cost = (len + CM_CHARS_PER_TOKEN - 1) / CM_CHARS_PER_TOKEN;
                 k++;
             }
         }
@@ -466,19 +469,19 @@ void pic_codemode_prepare(void) {
     cm_puts(&catalog, "]");
     /* Pi's selectCatalog: round by round, each group (tools of no namespace first, then each
      * namespace by name) places its cheapest remaining tool while it fits. */
-    qsort(entries, k, sizeof *entries, cm_by_cost);
+    qsort(ents, k, sizeof *ents, cm_by_cost);
     for (int placed = 1; placed;) {
         placed = 0;
         for (size_t g = 0; g < k;) {
             size_t end = g;
-            while (end < k && strcmp(entries[end].ns, entries[g].ns) == 0) {
+            while (end < k && strcmp(ents[end].ns, ents[g].ns) == 0) {
                 end++;
             }
             for (size_t i = g; i < end; i++) {
-                if (!entries[i].shown) {
-                    if ((long)entries[i].cost <= budget) {
-                        budget -= (long)entries[i].cost;
-                        entries[i].shown = 1;
+                if (!ents[i].shown) {
+                    if ((long)ents[i].cost <= budget) {
+                        budget -= (long)ents[i].cost;
+                        ents[i].shown = 1;
                         placed = 1;
                     }
                     break;
@@ -492,20 +495,20 @@ void pic_codemode_prepare(void) {
         const char *ns = NULL;
         cm_puts(&desc, "\n\nNested tools:");
         for (size_t i = 0; i < k; i++) {
-            if (entries[i].ns[0] && (!ns || strcmp(ns, entries[i].ns) != 0)) {
+            if (ents[i].ns[0] && (!ns || strcmp(ns, ents[i].ns) != 0)) {
                 size_t shown = 0, all = 0;
-                for (size_t j = i; j < k && strcmp(entries[j].ns, entries[i].ns) == 0; j++) {
-                    shown += (size_t)entries[j].shown;
+                for (size_t j = i; j < k && strcmp(ents[j].ns, ents[i].ns) == 0; j++) {
+                    shown += (size_t)ents[j].shown;
                     all++;
                 }
                 cm_puts(&desc, "\n\n## ");
-                cm_puts(&desc, entries[i].ns);
+                cm_puts(&desc, ents[i].ns);
                 cm_puts(&desc, shown == all ? "" : shown ? " (some tools not listed)" : " (tools not listed)");
             }
-            ns = entries[i].ns;
-            if (entries[i].shown) {
+            ns = ents[i].ns;
+            if (ents[i].shown) {
                 cm_puts(&desc, "\n\n");
-                cm_puts(&desc, entries[i].section);
+                cm_puts(&desc, ents[i].section);
             }
         }
     }
@@ -525,9 +528,9 @@ void pic_codemode_prepare(void) {
         }
     }
     for (size_t i = 0; i < k; i++) {
-        free(entries[i].section);
+        free(ents[i].section);
     }
-    free(entries);
+    free(ents);
     free(desc.p);
     free(catalog.p);
     sqlite3_close(db);

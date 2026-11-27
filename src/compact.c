@@ -1,6 +1,9 @@
 /* Compaction planning: Pi's algorithm (packages/coding-agent/src/core/
  * compaction), over the conversation path in the journal. The loop runs the
  * plan: the summary requests, journaled like replies, then the entry. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

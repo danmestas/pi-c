@@ -24,6 +24,9 @@
  *  - ls sorts by ASCII case-insensitive order, not ICU's localeCompare.
  *  - A missing required input says "grep needs a string input pattern", as
  *    pic's other tools do, not Pi's schema-validation text. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <regex.h>

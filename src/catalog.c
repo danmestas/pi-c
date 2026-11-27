@@ -4,6 +4,9 @@
  * a stored list counts when its Last-Modified is newer than the snapshot,
  * and its models replace the snapshot's of the same id. The stored lists
  * are rows of picu_catalog in ~/.pic/pic.sqlite (userdb.h). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdlib.h>
 #include <string.h>
 

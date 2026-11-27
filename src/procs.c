@@ -1,5 +1,8 @@
 /* `pic ps`: the processes pic started (picu_proc in ~/.pic/pic.sqlite). The
  * liveness and signalling code is the only OS-specific part and lives here. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "procs.h"
 
 #include <ctype.h>

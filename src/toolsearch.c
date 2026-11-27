@@ -3,6 +3,9 @@
  * property names, with the tool's name weighed three times a term's IDF, and a query that is a
  * tool's own name ranking it first. Differences: words are split at ASCII boundaries (text
  * outside ASCII stays whole), and schema `$ref`s and server descriptions are not read. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <ctype.h>
 #include <math.h>
 #include <stdarg.h>

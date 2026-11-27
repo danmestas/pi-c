@@ -3,6 +3,9 @@
  * and writes whole records to a pipe, never touching SQLite; the loop waits on that pipe and a
  * 100 ms tick, as pic attach does, and does the handshakes, the sessions and the posting; every
  * read or write of a journal or the user database is a job a worker runs (docs/dev/remote.md). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -37,6 +40,8 @@
 #include "userdb.h"
 #include "wake.h"
 #include "webpush.h"
+
+extern char **environ;
 
 #define RMT_PAIR_TTL 600          /* an offer's lifetime, seconds */
 #define RMT_PAIR_FAILS 5          /* first messages that fail to verify before an offer ends */
@@ -2427,7 +2432,7 @@ static int rmt_pool_start(rmt_state *st) {
 }
 
 /* A job for D (index DI; NULL: none) on lane J (NULL: the user database), or NULL (CTX dropped). */
-static rmt_job *rmt_job_new(rmt_state *st, rmt_journal *j, rmt_dev *d, void (*run)(rmt_job *),
+static rmt_job *rmt_job_new(rmt_state *st, rmt_journal *j, rmt_dev *d, void (*runfn)(rmt_job *),
                             void (*done)(rmt_state *, rmt_job *), void (*drop)(void *), void *ctx, const char *what) {
     rmt_job *jb = calloc(1, sizeof *jb);
     if (!jb) {
@@ -2441,7 +2446,7 @@ static rmt_job *rmt_job_new(rmt_state *st, rmt_journal *j, rmt_dev *d, void (*ru
     for (int i = 0; j && i < st->njs; i++) {
         jb->jx = st->js[i] == j ? i : jb->jx;
     }
-    jb->run = run;
+    jb->run = runfn;
     jb->done = done;
     jb->drop = drop;
     jb->ctx = ctx;
@@ -4873,7 +4878,6 @@ static void rmt_child_signals(void) {
  * a PIC_KEY_FD of its own; KEYENV holds the new one. Everything the child needs is made before
  * the fork: another thread may hold the allocator's lock at that moment. */
 static char **rmt_child_env(int keyfd, char *keyenv, size_t cap) {
-    extern char **environ;
     size_t ne = 0, k = 0;
     char **env;
     while (environ[ne]) {

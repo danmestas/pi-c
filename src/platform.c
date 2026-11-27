@@ -1,4 +1,7 @@
 /* The host platform (see platform.h). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <pwd.h>
@@ -1375,7 +1378,7 @@ fail:
 
 /* platform.h run_program: its own process group, so a timeout takes the whole build with it. */
 static int host_run_program(const char *const *argv, const char *dir, const char *out, int append, int seconds, int *status) {
-    uint64_t deadline = seconds > 0 ? host_mono_ns() + (uint64_t)seconds * 1000000000ull : 0;
+    uint64_t deadline = seconds > 0 ? host_mono_ns() + (uint64_t)seconds * UINT64_C(1000000000) : 0;
     int st = 0, timed_out = 0;
     pid_t pid = fork();
     if (pid < 0) {

@@ -27,6 +27,10 @@ suite), then a 30-second fuzz pass per target when the runner has an LLVM clang.
 separately on hetzner-hel (`tools/remote/run.sh … pic`). Results show on each check-in's page at
 zeitforge; trunk's required check, `test`, makes landings wait for a pass.
 
+`ci/linux-nightly.yml` runs the same `make test-pic` on Linux (gcc and glibc) each night at 03:17
+UTC and on demand (`workflow_dispatch`). It is reported, not required, and names no host: Quarry
+routes it to the Linux runner. A run takes two to three hours there.
+
 ### The runner
 
 One zeitforge runner on the Mac mini (macOS arm64), reached as `mac-mini` over SSH. It runs as

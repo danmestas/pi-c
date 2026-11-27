@@ -8,6 +8,9 @@
  * steering and queries are answered at once, a compact or a session change
  * aborts the request (journaled as Ctrl-C's cancel) and runs once it has
  * stopped, and anything else waits its turn. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <signal.h>

@@ -2,6 +2,9 @@
  * native module and, on Linux, wl-paste and xclip (utils/clipboard-image.ts,
  * clipboard.ts); pic uses what the OS ships: JavaScript for Automation on
  * macOS, wl-paste, xclip and xsel on Linux. Everything is read in memory. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "tui/clipboard.h"
 
 #include "image.h"

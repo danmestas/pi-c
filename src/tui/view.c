@@ -1,4 +1,7 @@
 /* The look of tool blocks and the footer; see view.h. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

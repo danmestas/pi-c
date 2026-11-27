@@ -1,12 +1,18 @@
 /* Wakes: see wake.h and docs/design/wakes.md. Core: the record, the fire and the due check. No
  * timer: a caller asks what is due, and the clock is the platform's wall clock. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "ask.h"
+#include "hooks.h"
 #include "inbox.h"
+#include "net.h"
 #include "platform.h"
+#include "policy.h"
 #include "wake.h"
 
 /* SQL: wake W.id has a fire not yet taken up: its inbox row pending, or delivered as a follow-up

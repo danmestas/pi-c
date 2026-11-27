@@ -20,6 +20,9 @@
  * prompts; text that arrives during a reply or its tool calls goes after the
  * batch's results, never between a call and its result. The replies are marked as from an unknown model, so they are
  * always rebuilt from the neutral form. Nothing is logged of the content. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>

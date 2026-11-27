@@ -133,6 +133,11 @@ test-amal: amalgam-names $(PIC_AMAL_RUNS:%=run-amal-%)
 amalgam-names: src/changelog.inc src/manual.inc
 	@$(PIC_RUN) amal-names sh test/pic/amalgam.sh $(PIC_SRC)
 
+# Each source compiles alone with -std=c11 -pedantic and none of PIC_WARN's feature-test macros, as a
+# project that vendors it builds it (docs/dev/amalgamation.md).
+test-standalone: src/changelog.inc src/manual.inc
+	@$(PIC_RUN) standalone sh test/pic/standalone.sh
+
 PIC_VENDOR := vendor/libfossil
 # Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
 # links only libc, libm and pthread. No iconv, no -ldl, no system zlib.
@@ -547,7 +552,7 @@ test-smoke:
 	@rm -rf $(PIC_LOGDIR) && mkdir -p $(PIC_LOGDIR)
 	$(MAKE) -k test-smoke-run
 test-smoke-run: test-docs run-folder-rel run-chat-rel run-print-rel
-.PHONY: test-smoke test-smoke-run
+.PHONY: test-smoke test-smoke-run test-standalone
 test-release:
 	@rm -rf $(PIC_LOGDIR) && mkdir -p $(PIC_LOGDIR)
 	$(MAKE) -k test-release-run
@@ -568,7 +573,7 @@ test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a build/pic/release/
 run-engines: build/pic/release/pic build/pic/inproc/pic build/pic/sqlite3
 	@$(PIC_RUN) engines $(PIC_REL_ENV) PIC_INPROC="$(CURDIR)/build/pic/inproc/pic" sh test/pic/codemode_engines.sh
 
-test-pic-run: run-engines test-docs test-amal test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
+test-pic-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)

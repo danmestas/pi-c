@@ -1,6 +1,9 @@
 /* The streaming POST every adapter uses, and the table of registered
  * adapters a model's API is looked up in. See provider_http.h for the retry
  * rules and the seam. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>

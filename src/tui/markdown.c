@@ -7,6 +7,9 @@
  * re-emits "reset + base style + active styles" at every change, so a base
  * style (a heading's, a quote's, the user-message background) survives them.
  * The spacing rules, markers and table layout follow Pi's markdown.ts. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "tui/markdown.h"
 #include "tui/theme.h"
 #include "tui/highlight.h"

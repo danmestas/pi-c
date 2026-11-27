@@ -4,6 +4,9 @@
  * both. This file decides which files and what they go back to, and when to
  * refuse; core journals the restore and finishes it after a crash
  * (filelog.c). Changes made by bash or outside pic are not tracked. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

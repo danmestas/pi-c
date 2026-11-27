@@ -1,4 +1,10 @@
 /* Refreshing the model catalog from pi.dev (see catalog.h). */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1 /* strptime under glibc */
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>

@@ -1,5 +1,8 @@
 /* What a provider's refusal means for the key that sent it, and how pic says
  * so. See keyhealth.h. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -1,4 +1,7 @@
 /* pic command line: ask for work, run it durably, inspect the journal. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -25,6 +28,7 @@
 #include "endpoints.h"
 #include "mcp.h"
 #include "mcp_stdio.h"
+#include "models.h"
 #include "keyhealth.h"
 #include "keyprobe.h"
 #include "help.h"

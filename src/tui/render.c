@@ -4,6 +4,9 @@
  * at_row is the row the terminal cursor is on (column unknown, so every
  * cursor placement starts with "\r"). Each call builds its whole output in
  * memory and writes it once, wrapped in synchronized output. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "tui/render.h"
 
 #include "tui/term.h"

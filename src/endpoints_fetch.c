@@ -1,5 +1,8 @@
 /* Saved model endpoints: fetching a list from GET {URL}/models (the OpenAI shape: data[].id and
  * owned_by), adding one, and the RPC commands (endpoints.h). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

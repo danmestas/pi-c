@@ -2,6 +2,9 @@
  * under a wrapper shell that writes its own pid to SPOOL.pid first and the command's exit status
  * to SPOOL.exit last, so a pic that comes later can adopt it, or tell how it ended, with no parent
  * to ask. It holds none of its starter's descriptors: a lease is never inherited. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>

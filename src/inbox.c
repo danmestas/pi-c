@@ -1,5 +1,8 @@
 /* The inbox: accepting a message (the sender) and delivering it (the
  * conversation's worker). See inbox.h and docs/design/grapevine.md. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>

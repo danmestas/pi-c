@@ -1,6 +1,9 @@
 /* Outgoing connections over TCP and BearSSL, adapted from suit's tls.c and
  * anchors.c. TLS 1.2 only, ECDHE key exchange, AEAD ciphers only. BearSSL is
  * built to make no system call: this file gives it entropy and the date. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
