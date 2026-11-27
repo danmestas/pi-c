@@ -159,8 +159,10 @@ runs after `pic_mcp_register`, so the catalog scripts get has the MCP tools; `--
 
 The resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`) are
 registered when a reachable server answered `resources/list` at its last listing (`resources` in
-its row), with the widest exposure among those servers; they are `read_only` and replay-safe, and
-`sequential` when one of them is a stdio server. A call asks the server in the child, as a tool
+its row), with the widest exposure among those servers; they are replay-safe, not `read_only`, and
+`sequential` when one of them is a stdio server. Each stands for the servers a call reaches
+(`pic_tool_stand_for`: `mcp__SERVER__` per server), so `perm.c` counts it read-only only when
+`readOnlyTools` names every one whole; the registry holds the function, so core never reads MCP. A call asks the server in the child, as a tool
 call does (`mcp_row_ask`).
 
 ### tool_search

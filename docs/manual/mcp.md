@@ -139,9 +139,10 @@ model gets three more tools, which Pi and Codex give it too:
 - `read_mcp_resource` reads one by `server` and `uri`. Text reaches the model as text and an
   image as an image; other binary content is named with its type and size, not shown.
 
-They take the widest exposure among those servers: `direct`, else `deferred`, else `codemode`.
-They change nothing, so they are read-only for a [permission mode](permissions.md) and run again
-after a crash. A server's apps (`ui://` resources) are left out, since pic does not show them.
+They take the widest exposure among those servers: `direct`, else `deferred`, else `codemode`, and
+run again after a crash. A [permission mode](permissions.md) counts them as changes, as any MCP
+call, unless `readOnlyTools` names each server the call reaches. A server's apps (`ui://`
+resources) are left out, since pic does not show them.
 
 ## A project's servers
 

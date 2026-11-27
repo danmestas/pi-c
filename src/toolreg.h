@@ -64,6 +64,14 @@ int pic_tool_defer(const pic_tool_def *def, pic_defer_reach reach);
 int pic_tool_deferred(const pic_tool_def *def);
 int pic_tool_has_deferred(pic_defer_reach reach);
 size_t pic_toolset_deferred(const pic_tool_def **out, size_t cap);
+/* For a tool that reaches MCP servers on the person's behalf (the resource tools): FN gives the
+ * names a call with INPUT stands for in readOnlyTools, "mcp__SERVER__" for each server it reaches,
+ * one per line (malloc'd; "" for none, NULL out of memory), so a permission mode treats the call
+ * as read-only only when every one is named. 0, or -1 when DEF is not registered. Registering the
+ * tool again (or unregistering it) clears it. */
+int pic_tool_stand_for(const pic_tool_def *def, char *(*fn)(const char *input));
+/* What a call to DEF with INPUT stands for (malloc'd), or NULL when DEF has no such function. */
+char *pic_tool_stands_for(const pic_tool_def *def, const char *input);
 /* Removes the tool called NAME; 0, or -1 when there is none. */
 int pic_tool_unregister(const char *name);
 /* The tool registered as NAME, in play or not; NULL when none. */

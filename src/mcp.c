@@ -1672,9 +1672,9 @@ static const char mcp_res_read_schema[] =
 static char *mcp_res_run(void *state, const char *workspace, const char *tool, const pic_tool_args *args,
                          const pic_tool_hooks *h, int *is_error);
 static pic_tool_def mcp_res_defs[3] = {
-    {"list_mcp_resources", mcp_res_list_schema, 1, 0, PIC_TIER_BUNDLED, 0, mcp_on, mcp_res_run, NULL, 1},
-    {"list_mcp_resource_templates", mcp_res_templates_schema, 1, 0, PIC_TIER_BUNDLED, 0, mcp_on, mcp_res_run, NULL, 1},
-    {"read_mcp_resource", mcp_res_read_schema, 1, 0, PIC_TIER_BUNDLED, 0, mcp_on, mcp_res_run, NULL, 1},
+    {"list_mcp_resources", mcp_res_list_schema, 1, 0, PIC_TIER_BUNDLED, 0, mcp_on, mcp_res_run, NULL, 0},
+    {"list_mcp_resource_templates", mcp_res_templates_schema, 1, 0, PIC_TIER_BUNDLED, 0, mcp_on, mcp_res_run, NULL, 0},
+    {"read_mcp_resource", mcp_res_read_schema, 1, 0, PIC_TIER_BUNDLED, 0, mcp_on, mcp_res_run, NULL, 0},
 };
 
 /* Whether the resource tools reach R: enabled, not hidden, and it answered resources/list. */
@@ -1958,6 +1958,29 @@ static char *mcp_res_run(void *state, const char *workspace, const char *tool, c
     return out;
 }
 
+/* What a resource call with INPUT stands for in readOnlyTools: "mcp__SERVER__" for its server,
+ * or for every server a listing without one reaches (pic_tool_stand_for). */
+static char *mcp_res_stands_for(const char *input) {
+    char *server = mcp_jtext("SELECT trim(json_extract(?1, '$.server')) WHERE json_type(?1, '$.server') = 'text'"
+                             " AND trim(json_extract(?1, '$.server')) <> ''",
+                             input, NULL),
+         *res, *out;
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    if (server) {
+        sqlite3_str_appendf(t, "mcp__%s__", server);
+    }
+    for (size_t i = 0; !server && i < mcp_reg_nrows; i++) {
+        if (mcp_res_reaches(&mcp_reg_rows[i])) {
+            sqlite3_str_appendf(t, "%smcp__%s__", sqlite3_str_length(t) ? "\n" : "", mcp_reg_rows[i].name);
+        }
+    }
+    res = sqlite3_str_finish(t);
+    out = strdup(res ? res : "");
+    sqlite3_free(res);
+    free(server);
+    return out;
+}
+
 /* Registers the resource tools when a server they reach has resources, with the widest exposure
  * among those servers (Pi): direct, else deferred, else codemode. */
 static void mcp_res_register(void) {
@@ -1990,7 +2013,11 @@ static void mcp_res_register(void) {
                    mcp_res_list_params);
     for (size_t i = 0; i < 3; i++) {
         mcp_res_defs[i].sequential = sequential;
-        if (pic_tool_register(&mcp_res_defs[i]) == 0 && rank < 3) {
+        if (pic_tool_register(&mcp_res_defs[i]) != 0) {
+            continue;
+        }
+        (void)pic_tool_stand_for(&mcp_res_defs[i], mcp_res_stands_for); /* a permission mode's view */
+        if (rank < 3) {
             (void)pic_tool_defer(&mcp_res_defs[i], rank == 2 ? PIC_DEFER_SEARCH : PIC_DEFER_CODEMODE);
         }
     }

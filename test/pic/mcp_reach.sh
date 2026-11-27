@@ -99,12 +99,36 @@ result read_mcp_resource 4 | grep -q 'MCP server "plain" has no resources. Serve
 [ "$(iserr read_mcp_resource 5)" = 1 ] || fail "no server: $(result read_mcp_resource 5)"
 [ "$("$SQLITE3" "$DB" "SELECT group_concat(DISTINCT replay_safe) FROM pic_effect WHERE tool LIKE '%mcp_resource%'")" = 1 ] ||
     fail "resource tools are not replay-safe"
-# read-only: a permission mode does not stop them
-fresh
-printf 'tool raw read_mcp_resource {"server":"res","uri":"file:///notes.txt"}\ntext done\n' > "$T/script"
-pic --permission-mode read-only submit job 'read' > /dev/null
-pic run --script "$T/script" > /dev/null 2> "$T/e" || fail "read-only run: $(cat "$T/e")"
-[ "$(result read_mcp_resource)" = "hello from a resource" ] || fail "read-only: $(result read_mcp_resource)"
+# read-only: a server cannot vouch for itself, so the resource tools are changes unless
+# readOnlyTools names every server a call reaches
+ro() { # LABEL CALL...: a read-only conversation making those calls
+    fresh
+    sep='tool '
+    for c in "$@"; do printf '%sraw %s' "$sep" "$c"; sep=$(printf '\t'); done > "$T/script"
+    printf '\ntext done\n' >> "$T/script"
+    pic --permission-mode read-only submit job 'read' > /dev/null
+    pic run --script "$T/script" > /dev/null 2> "$T/e" || fail "read-only run: $(cat "$T/e")"
+}
+READ='read_mcp_resource {"server":"res","uri":"file:///notes.txt"}'
+ro "$READ"
+result read_mcp_resource | grep -qF 'read-only' || fail "read-only: an unnamed server's resource was read: $(result read_mcp_resource)"
+"$PIC" settings readOnlyTools 'mcp__res__*' > /dev/null
+ro "$READ"
+[ "$(result read_mcp_resource)" = "hello from a resource" ] || fail "read-only, res named: $(result read_mcp_resource)"
+"$PIC" settings readOnlyTools 'mcp__res__read_mcp_resource, mcp__plain__*' > /dev/null
+ro "$READ"
+result read_mcp_resource | grep -qF 'read-only' || fail "read-only: a tool-like name or another server counted: $(result read_mcp_resource)"
+serve res2 resources
+pic mcp add res2 --url "$url" > /dev/null 2>&1 || fail "add res2"
+"$PIC" settings readOnlyTools 'mcp__res__*' > /dev/null
+ro 'list_mcp_resources {}' 'list_mcp_resources {"server":"res"}'
+result list_mcp_resources 0 | grep -qF 'read-only' || fail "read-only: a list over an unnamed server ran: $(result list_mcp_resources 0)"
+result list_mcp_resources 1 | grep -q '^{"server":"res"' || fail "read-only: res's own list: $(result list_mcp_resources 1)"
+"$PIC" settings readOnlyTools 'mcp__res__*,mcp__res2__*' > /dev/null
+ro 'list_mcp_resources {}'
+result list_mcp_resources | grep -q '"server":"res2"' || fail "read-only, both named: $(result list_mcp_resources)"
+"$PIC" settings --unset readOnlyTools > /dev/null
+pic mcp remove res2 > /dev/null || fail "remove res2"
 # RPC names the server's resources; pic mcp list and a turned-off server take them away
 printf '{"id":"g","type":"get_mcp_servers"}\n' | pic --mode rpc 2> /dev/null | grep '"type":"response"' > "$T/r"
 grep -q '"name":"res",.*"resources":true' "$T/r" || fail "get_mcp_servers resources: $(cat "$T/r")"
@@ -112,7 +136,7 @@ printf '{"id":"e","type":"set_mcp_server_enabled","name":"res","enabled":false}\
 go 'mcp__plain__echo {}'
 has list_mcp_resources && fail "resource tools with the only resource server off: $(declared)"
 printf '{"id":"e","type":"set_mcp_server_enabled","name":"res","enabled":true}\n' | pic --mode rpc > /dev/null 2>&1
-printf 'PASS: resources are listed, paged and read, read-only, while a server offers them\n'
+printf 'PASS: resources are listed, paged and read while a server offers them; read-only needs their servers named\n'
 
 # ---- per-tool exposure ---------------------------------------------------------------------------
 pic mcp add plain --url "http://127.0.0.1:$(cat "$T/plain.port")/mcp" --tool-exposure fail=hidden \

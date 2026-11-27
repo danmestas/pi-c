@@ -32,6 +32,42 @@ static unsigned long tr_gen = 1; /* bumped by every change to the registry or th
 static const pic_tool_def *tr_deferred[TR_MAX]; /* the registered tools marked deferred */
 static pic_defer_reach tr_reach[TR_MAX];         /* what each of them waits for */
 static size_t tr_ndeferred;
+static const pic_tool_def *tr_standers[TR_MAX]; /* tools that stand for MCP servers, and how */
+static char *(*tr_stand_fn[TR_MAX])(const char *input);
+static size_t tr_nstanders;
+
+static void tr_unstand(const pic_tool_def *d) {
+    for (size_t i = 0; i < tr_nstanders; i++) {
+        if (tr_standers[i] == d) {
+            memmove(tr_standers + i, tr_standers + i + 1, (tr_nstanders - i - 1) * sizeof tr_standers[0]);
+            memmove(tr_stand_fn + i, tr_stand_fn + i + 1, (tr_nstanders - i - 1) * sizeof tr_stand_fn[0]);
+            tr_nstanders--;
+            return;
+        }
+    }
+}
+
+int pic_tool_stand_for(const pic_tool_def *def, char *(*fn)(const char *input)) {
+    size_t i;
+    for (i = 0; i < tr_n && tr_tools[i] != def; i++) {
+    }
+    if (i == tr_n || !fn || tr_nstanders == TR_MAX) {
+        return -1;
+    }
+    tr_unstand(def);
+    tr_standers[tr_nstanders] = def;
+    tr_stand_fn[tr_nstanders++] = fn;
+    return 0;
+}
+
+char *pic_tool_stands_for(const pic_tool_def *def, const char *input) {
+    for (size_t i = 0; def && i < tr_nstanders; i++) {
+        if (tr_standers[i] == def) {
+            return tr_stand_fn[i](input ? input : "{}");
+        }
+    }
+    return NULL;
+}
 
 static int tr_is_deferred(const pic_tool_def *d) {
     for (size_t i = 0; i < tr_ndeferred; i++) {
@@ -60,6 +96,7 @@ int pic_tool_register(const pic_tool_def *def) {
     for (size_t i = 0; i < tr_n; i++) {
         if (strcmp(tr_tools[i]->name, def->name) == 0) {
             tr_undefer(tr_tools[i]);
+            tr_unstand(tr_tools[i]);
             tr_tools[i] = def;
             tr_gen++;
             return 0;
@@ -77,6 +114,7 @@ int pic_tool_unregister(const char *name) {
     for (size_t i = 0; name && i < tr_n; i++) {
         if (strcmp(tr_tools[i]->name, name) == 0) {
             tr_undefer(tr_tools[i]);
+            tr_unstand(tr_tools[i]);
             memmove(tr_tools + i, tr_tools + i + 1, (tr_n - i - 1) * sizeof tr_tools[0]);
             tr_n--;
             tr_gen++;
