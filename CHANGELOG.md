@@ -3,9 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+- For programs that vendor pic's sources, such as flak: each source file now compiles on its own with `-std=c11 -pedantic` under glibc, defining the feature-test macros it needs itself.
 ## 2026-11-27
 
-- For programs that vendor pic's sources, such as flak: each source file now compiles on its own with `-std=c11 -pedantic` under glibc, defining the feature-test macros it needs itself.
+- A conversation you archived and then deleted now shows in a paired phone's Recently deleted, and comes back archived when you restore it.
 
 ## 2026-11-26
 

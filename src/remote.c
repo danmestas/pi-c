@@ -3240,7 +3240,7 @@ static int rmt_list_build(rmt_journal *j, int i, size_t most, long long budget_m
                 it->loops = sqlite3_column_int(q, 7);
                 it->started = sqlite3_column_int64(q, 8);
                 it->deleted_ms = sqlite3_column_int64(q, 10);
-                it->archived = !it->deleted_ms && sqlite3_column_int(q, 9); /* deleted is what it is */
+                it->archived = sqlite3_column_int(q, 9); /* kept when deleted: a restore brings it back archived */
             }
             rc = rc == 0 && step == SQLITE_DONE ? 0 : -1;
             rmt_list_steps += sqlite3_stmt_status(q, SQLITE_STMTSTATUS_VM_STEP, 0);
@@ -3341,7 +3341,7 @@ static char *rmt_list(rmt_state *st, int only, rmt_item *own, size_t nown, rmt_h
                 items = grown;
             }
             for (size_t k = 0; k < j->nli; k++) { /* the journal's own, borrowed: freed with its part */
-                if ((j->li[k].archived && !archived) || (j->li[k].deleted_ms && !trash)) {
+                if (j->li[k].deleted_ms ? !trash : j->li[k].archived && !archived) { /* trash alone decides a deleted one */
                     continue;
                 }
                 items[n] = j->li[k];
@@ -3352,7 +3352,7 @@ static char *rmt_list(rmt_state *st, int only, rmt_item *own, size_t nown, rmt_h
     if (only >= 0) { /* one workspace's, built with its archived and deleted ones */
         size_t k = 0;
         for (size_t i = 0; i < n; i++) {
-            if ((!items[i].archived || archived) && (!items[i].deleted_ms || trash)) {
+            if (items[i].deleted_ms ? trash : !items[i].archived || archived) {
                 rmt_item t = items[k];
                 items[k++] = items[i];
                 items[i] = t;
