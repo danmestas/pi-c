@@ -71,4 +71,12 @@ request with function tools only from Gemini 3 with `includeServerSideToolInvoca
 server-side tool parts must be passed back, which the decoder does not keep) and the ChatGPT
 sign-in (unknown whether its token may search; it gets the function).
 
+Anthropic's tool version: the docs list `web_search_20250305` (basic), `web_search_20260209` (adds
+dynamic filtering through code execution, Claude 4.6 and later, and its `allowed_callers` defaults to
+code execution) and `web_search_20260318` (adds `response_inclusion`). pic declares the basic one:
+it works on every model and on the cloud hosts that offer only it, and the later ones change the
+shape of a turn (code-execution blocks, callers on tool calls) that the decoder and replay have not
+been checked against. Moving to `web_search_20260318` with `allowed_callers` `["direct"]` for models
+that support it is one string in `websearch_native.c` once it can be tried against the real API.
+
 It is not a registered read-only tool (`read_only` 0): the query leaves the machine.

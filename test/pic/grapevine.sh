@@ -359,8 +359,9 @@ pic check > /dev/null || fail "attach: integrity"
 printf 'PASS: two attaches follow a run from committed rows, catch up from a seq, hold no lease and write nothing\n'
 
 # A reader that stops reading never pins the journal: attach writes outside
-# its read transactions, so a checkpoint still truncates the WAL.
-big=$(awk 'BEGIN { for (i = 0; i < 4000; i++) printf "padding line %d of a long message. ", i }')
+# its read transactions, so a checkpoint still truncates the WAL. Linux caps one argument at
+# 128 KB, so the message stays under that.
+big=$(awk 'BEGIN { for (i = 0; i < 3000; i++) printf "padding line %d of a long message. ", i }')
 pic submit kbig "$big" > /dev/null
 pic submit kbig2 "$big" --session "$(q "SELECT session_id FROM pic_submission WHERE request_key = 'kbig'")" > /dev/null 2>&1 || :
 rm -f "$T/stall"

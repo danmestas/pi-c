@@ -30,7 +30,7 @@ cleanup() {
     for j in "$T"/j*.sqlite; do
         [ -e "$j" ] || continue
         for g in $("${SQLITE3:-sqlite3}" "$j" "SELECT pid FROM pic_wake WHERE pid > 0" 2> /dev/null); do
-            ps -o command= -p "$g" 2> /dev/null | grep -qF '.pid"; (eval' && kill -TERM -- "-$g" 2> /dev/null
+            ps -o command= -p "$g" 2> /dev/null | grep -qF '.pid"; (eval' && kill -TERM "-$g" 2> /dev/null
         done
     done
     rm -rf -- "$T"
@@ -203,7 +203,7 @@ pic monitor --session "$SID" --restart "echo again >> '$T/ledger2'; exec sleep 6
 i=0; until [ -s "$T/ledger" ] && [ -s "$T/ledger2" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "gone: not started"; sleep 0.05; done
 P1=$(mpid 1)
 P2=$(mpid 2)
-kill -9 -- "-$P1" "-$P2"
+kill -9 "-$P1" "-$P2"
 waitgone "$P1"
 waitgone "$P2"
 pic loop fire > /dev/null || fail "gone: fire"

@@ -551,8 +551,9 @@ EOF2
 grep -q '^BETA$' "$T/ws2/e.txt" && grep -q '^beta two$' "$T/ws2/e.txt" || fail "edit: file not edited"
 perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/edit.tx" | grep -q 'ctrl+o to expand' && fail "edit: a short diff was collapsed"
 # Pi's toolDiffRemoved and toolDiffAdded (the red and green of its dark theme), in 256 colours or truecolor by COLORTERM
-grep -aqE $'\e\\[38;(5;174|2;234;127;129)m-2 beta' "$T/edit.tx" || fail "edit: removed line not Pi's toolDiffRemoved"
-grep -aqE $'\e\\[38;(5;72|2;104;183;141)m[+]2 BETA' "$T/edit.tx" || fail "edit: added line not Pi's toolDiffAdded"
+ESC=$(printf '\033')
+grep -aqE "${ESC}\\[38;(5;174|2;234;127;129)m-2 beta" "$T/edit.tx" || fail "edit: removed line not Pi's toolDiffRemoved"
+grep -aqE "${ESC}\\[38;(5;72|2;104;183;141)m[+]2 BETA" "$T/edit.tx" || fail "edit: added line not Pi's toolDiffAdded"
 printf 'PASS: an edit shows as a coloured diff with its duration; the footer shows branch, name and tokens\n'
 
 # Long output is collapsed with a hint; Ctrl+O expands the block while it is
@@ -593,7 +594,7 @@ send \x04\x04
 EOF2
 [ -z "$(pic2 settings hideThinking)" ] || [ "$(pic2 settings hideThinking)" = false ] || fail "thinking: Ctrl+T did not save the setting"
 # Pi's thinking text: the thinkingText colour (256 or truecolor by COLORTERM), then italic
-grep -a 'pondering the answer carefully' "$T/thinking.tx" | grep -aqE $'\e\\[38;(5;[0-9]+|2;[0-9]+;[0-9]+;[0-9]+)m\e\\[3m' || fail "thinking: not thinkingText italic"
+grep -a 'pondering the answer carefully' "$T/thinking.tx" | grep -aqE "${ESC}\\[38;(5;[0-9]+|2;[0-9]+;[0-9]+;[0-9]+)m${ESC}\\[3m" || fail "thinking: not thinkingText italic"
 printf 'PASS: thinking is kept dim italic in the transcript; Ctrl+T hides it behind a marker and saves hideThinking\n'
 
 # A reply cut at the length limit says so; a failed attempt shows the retry

@@ -2109,7 +2109,8 @@ static void test_links(void)
     }
     pass("links: on unless the terminal is known not to draw them; tmux 3.4+");
     (void)snprintf(path, sizeof path, "rm -rf '%s'", dir);
-    (void)system(path);
+    if (system(path) != 0)
+        fprintf(stderr, "test_tui: cleanup of %s failed\n", dir);
 }
 
 static void test_border(void)

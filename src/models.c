@@ -328,9 +328,11 @@ static void read_rates(sqlite3 *db, const char *obj, const char *prefix, pic_rat
 /* Replaces the model's price with OBJ's "cost" object, if it has one. */
 static void apply_price(sqlite3 *db, const char *obj, pic_price *p) {
     sqlite3_stmt *q = NULL;
-    if (!obj || !sql_text(db, "SELECT 1 WHERE json_type(?1, '$.cost') = 'object'", obj, NULL, NULL)) {
+    char *has_cost = obj ? sql_text(db, "SELECT 1 WHERE json_type(?1, '$.cost') = 'object'", obj, NULL, NULL) : NULL;
+    if (!has_cost) {
         return;
     }
+    free(has_cost);
     memset(p, 0, sizeof *p);
     read_rates(db, obj, "$.cost", &p->base);
     if (sqlite3_prepare_v2(db, "SELECT key FROM json_each(?1, '$.cost.tiers') WHERE json_valid(?1)", -1, &q, NULL) != SQLITE_OK) {

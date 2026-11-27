@@ -4389,7 +4389,9 @@ static void rmt_start(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c, const char *co
         rmt_out_error(jb, c->e.key, "failed", "out of memory");
         return;
     }
-    (void)snprintf(c->conv, sizeof c->conv, "%s", conv);
+    if (conv != c->conv) { /* a known conversation passes its own buffer: snprintf cannot copy onto itself */
+        (void)snprintf(c->conv, sizeof c->conv, "%s", conv);
+    }
     c->fresh = fresh;
     c->start = 1;
 }
@@ -9270,21 +9272,48 @@ static void rmt_pair_last_word(rmt_relay *r, rmt_lane *lane, int fd, int said) {
 }
 
 /* A yes or no from the terminal: one key, y pairs and anything else does not. --pipe reads a line. */
-static int rmt_pair_answer(int pipe_mode) {
-    char line[64];
-    struct termios was, raw;
-    int tty = !pipe_mode && isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &was) == 0;
-    ssize_t n;
-    if (tty) {
-        raw = was;
+/* The terminal as the question found it, while it takes one key without Enter or echo: select
+ * on a terminal in line mode is not ready for a key alone on Linux, so the mode is changed when
+ * the question is asked, not when a key has come. */
+static struct termios rmt_pair_was;
+static int rmt_pair_keyed;
+
+static void rmt_pair_keys_on(void) {
+    struct termios raw;
+    if (!rmt_pair_keyed && isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &rmt_pair_was) == 0) {
+        raw = rmt_pair_was;
         raw.c_lflag &= (tcflag_t) ~(ICANON | ECHO);
         raw.c_cc[VMIN] = 1;
         raw.c_cc[VTIME] = 0;
         (void)tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+        rmt_pair_keyed = 1;
     }
-    n = read(STDIN_FILENO, line, tty ? 1 : sizeof line - 1);
+}
+
+static void rmt_pair_keys_off(void) {
+    if (rmt_pair_keyed) {
+        (void)tcsetattr(STDIN_FILENO, TCSANOW, &rmt_pair_was);
+        rmt_pair_keyed = 0;
+    }
+}
+
+/* A hangup or quit while the terminal takes single keys: it is put back, then the signal has its
+ * way. tcsetattr and sigaction are async-signal-safe. */
+static void rmt_pair_fatal(int sig) {
+    struct sigaction dfl;
+    rmt_pair_keys_off();
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    (void)sigaction(sig, &dfl, NULL);
+    (void)raise(sig);
+}
+
+static int rmt_pair_answer(int pipe_mode) {
+    char line[64];
+    int tty = !pipe_mode && rmt_pair_keyed;
+    ssize_t n = read(STDIN_FILENO, line, tty ? 1 : sizeof line - 1);
     if (tty) {
-        (void)tcsetattr(STDIN_FILENO, TCSANOW, &was);
+        rmt_pair_keys_off();
         printf("%c\n", n > 0 && (line[0] == 'y' || line[0] == 'Y') ? 'y' : 'n');
     }
     return n > 0 && (line[0] == 'y' || line[0] == 'Y');
@@ -9310,7 +9339,11 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
         sigemptyset(&sa.sa_mask);
         (void)sigaction(SIGINT, &sa, NULL);
         (void)sigaction(SIGTERM, &sa, NULL);
+        sa.sa_handler = rmt_pair_fatal;
+        (void)sigaction(SIGHUP, &sa, NULL);
+        (void)sigaction(SIGQUIT, &sa, NULL);
     }
+    (void)atexit(rmt_pair_keys_off);
     (void)signal(SIGPIPE, SIG_IGN);
     rmt_relay_init(&r, &k);
     if (rmt_put_mailbox(&r, err, sizeof err) != 0) {
@@ -9430,6 +9463,7 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
                     rmt_say(pipe_mode, "code", "name", of.d.name, "code", shown);
                     if (!pipe_mode) {
                         if (isatty(STDIN_FILENO)) { /* a key pressed before the question is not its answer */
+                            rmt_pair_keys_on();
                             (void)tcflush(STDIN_FILENO, TCIFLUSH);
                         }
                         printf("Pair \"%s\"? It should show %s. y pairs, any other key does not. ", of.d.name, shown);
@@ -9440,6 +9474,7 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
         }
         (void)rmt_lane_flush(&r, &of.lane);
     }
+    rmt_pair_keys_off();
     if (rmt_stop && !over) {
         rmt_say(pipe_mode, "cancelled", NULL, NULL, NULL, NULL);
     }
