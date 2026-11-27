@@ -23,7 +23,7 @@ mkdir -p "$T/ws/src" "$T/ws/docs/design" "$T/home" "$T/bin"
 : > "$T/ws/docs/design/flak.md"
 export HOME="$T/home" ANTHROPIC_API_KEY=pic-links-test-key PIC_MODEL_CATALOG=offline PIC_NO_NATIVE_CLIPBOARD=1
 export TERM=xterm-256color TERM_PROGRAM=ghostty
-unset TMUX STY TERM_PROGRAM_VERSION PIC_TEST_BROWSER COLORFGBG
+unset SSH_CONNECTION SSH_CLIENT SSH_TTY TMUX STY TERM_PROGRAM_VERSION PIC_TEST_BROWSER COLORFGBG
 WS=$(printf "%s" "$T/ws" | sed "s#//*#/#g") # as pic writes it: a path, not resolved through symlinks
 
 # serve NAME SPEC...: a fake server whose models file is $T/NAME.json

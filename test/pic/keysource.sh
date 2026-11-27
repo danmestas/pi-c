@@ -54,7 +54,7 @@ screen() { perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$1" | grep -v '^\s*$' 
 requests() { ls "$T/log" | wc -l | tr -d ' '; }
 sent_key() { sed -n 's/^x-api-key: //p' "$T/log/$1.req" | tr -d '\r'; }
 source_of() { "$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT source || ' ' || kdf FROM picu_credential_key"; }
-mode_of() { if stat -f %Lp "$1" > /dev/null 2>&1; then stat -f %Lp "$1"; else stat -c %a "$1"; fi; }
+mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 home() { # NAME: a fresh private HOME, and a fresh fake keychain beside it
     export HOME="$T/$1" FAKE_KEYCHAIN_DIR="$T/$1-keychain"
     mkdir -p "$HOME" "$FAKE_KEYCHAIN_DIR"

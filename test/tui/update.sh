@@ -65,7 +65,7 @@ when() { # FILE PATTERN COMMAND...: run COMMAND once PATTERN is in FILE (gives u
 install_new() { # a newer pic: a program that notes how it was started, then is pic
     printf '#!/bin/sh\necho "$@" >> "%s/started.log"\nexec "%s" "$@"\n' "$T" "$PIC" > "$T/bin1/new"
     chmod +x "$T/bin1/new"
-    cp "$T/bin1/new" "$T/bin1/pic" # over the running file, in place
+    mv -f "$T/bin1/new" "$T/bin1/pic" # renamed over the running file, as make install-pic does
 }
 
 # ---- an installed update shows in the footer, and /restart goes on in the same conversation ------
