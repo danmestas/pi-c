@@ -21,6 +21,28 @@ either changes it (Pi queues only edits and writes to one file; pic also keeps a
 in its place). `pic settings toolExecution sequential` (or Tool execution in `/settings`) runs the
 calls one by one instead. A [codemode](codemode.md) script's calls run the same way.
 
+## Web fetch
+
+`web_fetch {url, max_chars}` reads a public web page: pic does the request itself (its own HTTP and
+TLS, nothing to install), and the model gets text. It is on by default; `--exclude-tools web_fetch`
+or `-web_fetch` leaves it out, and the `offline` setting refuses it, saying so.
+
+- HTML becomes markdown: headings, links (made absolute), lists, code blocks, quotes and tables
+  stay; scripts, styles and navigation go. Plain text and JSON come back as they are. Images, PDFs
+  and other binary types are refused with their type and size.
+- It follows up to five redirects, gives up at 5 MB or after 30 seconds, and takes `http://` and
+  `https://` only. A page behind a login is not reachable: there are no cookies or credentials.
+- It will not fetch from your own machine or network: addresses that are private (10.x, 192.168.x,
+  172.16-31.x), loopback, link-local, carrier-grade NAT, multicast or reserved, and cloud metadata
+  addresses such as 169.254.169.254, are refused. The check is made on the address pic connects to,
+  so a name that resolves to one is refused too, and so is a redirect to one. To read something on
+  your network, use `bash` and `curl`.
+- The text is cut to `max_chars` (default 20000, at most 50000), and the notice says where the whole
+  page is kept: read it with `read` and an offset and limit, as with a long command's output.
+
+The call is a GET, so after a crash a call that had started runs again. PreToolUse hooks and the
+secret guard see it like any tool call, so a hook can refuse a URL ([hooks](hooks.md)).
+
 ## Search ignores nothing
 
 `grep`, `find` and the file lists behind `@` completion and file pickers (the RPC command

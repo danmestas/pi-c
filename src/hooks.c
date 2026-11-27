@@ -896,7 +896,7 @@ int pic_hooks_end_owned(pic_store *s, const char *reason) {
 }
 
 static const char *const cc_names[][2] = {{"bash", "Bash"}, {"read", "Read"}, {"edit", "Edit"}, {"write", "Write"},
-                                          {"grep", "Grep"}, {"find", "Glob"},  {"ls", "LS"}};
+                                          {"grep", "Grep"}, {"find", "Glob"},  {"ls", "LS"},   {"web_fetch", "WebFetch"}};
 
 void pic_hooks_tool_names(const char *tool, const char *names[4]) {
     size_t n = 0;

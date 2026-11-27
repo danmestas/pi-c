@@ -47,6 +47,8 @@ src/help.c	bundled	rpc-command	taste	pic help over the compiled-in manual; get_h
 src/help.h	bundled	-	taste	help interface
 src/hooks.c	core	-	pi	the component host: journaled hook runs with safe defaults
 src/hooks.h	core	-	pi	hook host interface
+src/htmltext.c	bundled	tool	taste	HTML to markdown-ish text for web_fetch: one forgiving pass, entities decoded, links made absolute
+src/htmltext.h	bundled	tool	taste	HTML to text interface
 src/http.c	core	-	os	HTTP over the transport
 src/http.h	core	-	os	HTTP interface
 src/ignore.c	bundled	-	taste	ignore-file matching and the ignore-aware walk, for discovery, search and @file
@@ -190,6 +192,8 @@ src/verify.c	bundled	-	taste	the workspace's verify command: reads .pic/verify.j
 src/verify.h	bundled	-	taste	verify command interface
 src/wake.c	core	-	durability	loops, monitors and goals: the pic_wake record, the fire through the inbox in one transaction, the due check
 src/wake.h	core	-	durability	wake interface: the record, the fire, the due check and its RPC commands
+src/webfetch.c	bundled	tool	taste	the web_fetch tool: a GET of a public URL with redirects, size and time caps and binary refusal; the address check is net.c's web mode
+src/webfetch.h	bundled	tool	taste	web_fetch registration
 src/webpush.c	bundled	-	vendor	Web Push to a phone: the VAPID token and the request on noise.c's cryptography, and its outcome (pic remote)
 src/webpush.h	bundled	-	vendor	Web Push interface
 src/xfer.c	core	-	os	transfer of the store between machines

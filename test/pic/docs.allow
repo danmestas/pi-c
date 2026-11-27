@@ -77,3 +77,5 @@ PIC_TEST_PERM_EXPIRY_MS test seam: a permission ask expires after this many mill
 PIC_TEST_ASK test seam: registers "ask_person", a replay-safe tool that asks the person and waits for the answer, for the ask tests (dev builds only)
 PIC_TEST_RC_RECYCLE_MS test seam: how long a stream must last before a clean end by the relay is a quiet recycle, shortened from 30 s for the recycle test (dev builds only)
 PIC_TEST_RC_NO_POSTER test seam: no poster thread starts, so pic remote posts to the relay on its loop (dev builds only)
+PIC_TEST_WEB_LOOPBACK test seam: the one loopback port web_fetch may reach, so its tests can use the fake server (dev builds only)
+PIC_TEST_WEB_DEADLINE test seam: seconds web_fetch's whole call may take instead of 30 (dev builds only)

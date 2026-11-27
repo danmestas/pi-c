@@ -48,6 +48,9 @@ here.
 
 ## Tools
 
+- `web_fetch` is pic's, not Pi's: it reads a public http or https page and returns its text, with
+  HTML turned into markdown. It is on by default beside Pi's four and `send_message`;
+  `--exclude-tools web_fetch` or `offline` leaves it out ([tools](tools.md#web-fetch)).
 - `write` replaces a file unconditionally in Pi. In pic it is refused once, with the file's current
   text, when another conversation running in the same project changed the file after this one last
   saw it; writing again replaces it ([tools](tools.md#a-file-another-conversation-changed)). It

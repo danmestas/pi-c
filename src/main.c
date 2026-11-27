@@ -51,6 +51,7 @@
 #include "rewind.h"
 #include "rpc.h"
 #include "search.h"
+#include "webfetch.h"
 #include "settings.h"
 #include "skills.h"
 #include "platform.h"
@@ -4749,6 +4750,7 @@ int main(int argc, char **argv) {
         (void)pic_tool_register(&pic_search_tools[t]);
     }
     (void)pic_tool_register(&pic_peer_tool);
+    (void)pic_tool_register(&pic_webfetch_tool); /* a public page's text, on by default (webfetch.c) */
     (void)pic_tool_register(&pic_wake_tool); /* loops, monitors and goals the model starts (goal.c) */
     (void)pic_tool_register(&pic_codemode_tool); /* scripts that call the other tools, off by default (codemode.c) */
 #ifdef PIC_FAULTS

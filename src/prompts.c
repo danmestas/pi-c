@@ -471,7 +471,9 @@ static int prm_load_dir(pic_prompts *p, const char *dir, int project) {
     if (l.oom) {
         rc = -1;
     }
-    qsort(l.names, l.n, sizeof *l.names, prm_by_name);
+    if (l.n > 1) { /* glibc: qsort's array may not be NULL, even empty */
+        qsort(l.names, l.n, sizeof *l.names, prm_by_name);
+    }
     for (size_t i = 0; i < l.n && rc == 0; i++) {
         rc = add_prompt(p, dir, l.names[i], project);
     }

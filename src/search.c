@@ -595,7 +595,9 @@ static int walk_dir(walker *w, const char *absdir, const char *rel, int depth, v
     if (w->ex->list(w->ex->state, absdir, collect, &list) != 0 && list.n == 0) {
         return 0;
     }
-    qsort(list.v, list.n, sizeof *list.v, sr_by_name);
+    if (list.n > 1) { /* glibc: qsort's array may not be NULL, even empty */
+        qsort(list.v, list.n, sizeof *list.v, sr_by_name);
+    }
     load_picignore(w, absdir, rel);
     for (size_t i = 0; i < list.n && rc == 0; i++) {
         char child_rel[4096], child_abs[4096];
@@ -680,7 +682,9 @@ static char *tool_ls(const char *workspace, const pic_tool_args *a, int *is_erro
         free(list.v);
         return res;
     }
-    qsort(list.v, list.n, sizeof *list.v, ci_name_cmp);
+    if (list.n > 1) { /* glibc: qsort's array may not be NULL, even empty */
+        qsort(list.v, list.n, sizeof *list.v, ci_name_cmp);
+    }
     for (size_t i = 0; i < list.n; i++) {
         char child[4096];
         pic_file_stat cs;

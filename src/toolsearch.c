@@ -285,7 +285,9 @@ static size_t ts_rank(const char *query, const ts_doc *docs, size_t n, size_t li
         }
         all[found++] = (ts_match){i, score, covered, ts_exact(exactq, docs[i].def->name)};
     }
-    qsort(all, found, sizeof *all, ts_by_rank);
+    if (found > 1) { /* glibc: qsort's array may not be NULL, even empty */
+        qsort(all, found, sizeof *all, ts_by_rank);
+    }
     if (found > limit) {
         found = limit;
     }

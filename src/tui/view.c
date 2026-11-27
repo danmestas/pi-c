@@ -667,7 +667,9 @@ int tui_loaded_section(const char *name, const char *const *items, size_t n, int
     }
     memcpy((void *)v, items, n * sizeof *v);
     if (sort) {
-        qsort((void *)v, n, sizeof *v, cmp_name);
+        if (n > 1) { /* glibc: qsort's array may not be NULL, even empty */
+            qsort((void *)v, n, sizeof *v, cmp_name);
+        }
     }
     rc |= str_add(&line, "  ", 2);
     for (size_t i = 0; i < n; i++) {

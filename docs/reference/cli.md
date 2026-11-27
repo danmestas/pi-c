@@ -12,7 +12,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--model` | MODEL | any command | the model, as `provider/id` |
 | `--thinking` | LEVEL | any command | off, minimal, low, medium, high, xhigh, max; the model's supported ones |
 | `--exec-timeout` | SECONDS | any command | the bash tool's default timeout (600) |
-| `--tools`, `-t` | LIST | any command | only these tools, or `+name`/`-name` entries that change the default set (Pi's four and send_message) |
+| `--tools`, `-t` | LIST | any command | only these tools, or `+name`/`-name` entries that change the default set (Pi's four, send_message, wake and web_fetch) |
 | `--exclude-tools`, `-xt` | LIST | any command | leave these tools out |
 | `--no-tools`, `-nt` | | any command | no tools |
 | `--no-builtin-tools`, `-nbt` | | any command | no built-in tools |
@@ -367,9 +367,10 @@ Used by the terminal interface, the tests and scripts; not meant to be typed.
 
 ### Options in detail
 
-- `--tools`, `-t LIST`: a comma list of read, bash, edit, write, grep, find, ls, send_message: only
-  these; `*` patterns work. A list of only `+name`/`-name` entries changes the default set instead:
-  Pi's four and [peers](../manual/peers.md)' send_message (`-send_message` leaves it out). The
+- `--tools`, `-t LIST`: a comma list of read, bash, edit, write, grep, find, ls, send_message,
+  web_fetch: only these; `*` patterns work. A list of only `+name`/`-name` entries changes the
+  default set instead: Pi's four, [peers](../manual/peers.md)' send_message (`-send_message` leaves
+  it out) and [web_fetch](../manual/tools.md#web-fetch) (`-web_fetch` leaves it out). The
   `defaultTools` setting takes the same entries (default read,bash,edit,write,send_message; without
   send_message when `grapevine.sendMessage` is false).
 - `--thinking LEVEL`: the model's supported levels only. Default: the setting
