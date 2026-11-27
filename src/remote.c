@@ -9252,6 +9252,17 @@ static void rmt_pair_keys_off(void) {
     }
 }
 
+/* A hangup or quit while the terminal takes single keys: it is put back, then the signal has its
+ * way. tcsetattr and sigaction are async-signal-safe. */
+static void rmt_pair_fatal(int sig) {
+    struct sigaction dfl;
+    rmt_pair_keys_off();
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    (void)sigaction(sig, &dfl, NULL);
+    (void)raise(sig);
+}
+
 static int rmt_pair_answer(int pipe_mode) {
     char line[64];
     int tty = !pipe_mode && rmt_pair_keyed;
@@ -9283,7 +9294,11 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
         sigemptyset(&sa.sa_mask);
         (void)sigaction(SIGINT, &sa, NULL);
         (void)sigaction(SIGTERM, &sa, NULL);
+        sa.sa_handler = rmt_pair_fatal;
+        (void)sigaction(SIGHUP, &sa, NULL);
+        (void)sigaction(SIGQUIT, &sa, NULL);
     }
+    (void)atexit(rmt_pair_keys_off);
     (void)signal(SIGPIPE, SIG_IGN);
     rmt_relay_init(&r, &k);
     if (rmt_put_mailbox(&r, err, sizeof err) != 0) {
