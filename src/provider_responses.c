@@ -11,6 +11,7 @@
 #include "openai_responses.h"
 #include "provider_http.h"
 #include "models.h"
+#include "websearch_native.h"
 
 
 typedef struct {
@@ -64,7 +65,8 @@ static char *build_input(pic_store *s, const pre_state *st, int64_t submission, 
             "   THEN CASE WHEN instr(f.call_id,'|') > 0 THEN substr(f.call_id,1,instr(f.call_id,'|')-1) ELSE f.call_id END"
             "   ELSE pic_norm_id(f.call_id,'openai-responses',?2) END,"
             "   'output',coalesce(json(pic_content(e.seq,e.body,'responses-tool',?6,?9)),e.body))"
-            " ELSE CASE WHEN v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4 THEN e.native"
+            " ELSE CASE WHEN v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4 THEN (SELECT coalesce(json_group_array(json(value)),'[]') FROM json_each(e.native)"
+            "   WHERE json_extract(value,'$.type') IS NOT 'web_search_call')"
             "   ELSE (SELECT coalesce(json_group_array(json(y)),'[]') FROM (SELECT 0 AS o, json_object('role','assistant',"
             "       'content',(SELECT group_concat(json_extract(value,'$.text'),'') FROM json_each(e.body)"
             "       WHERE json_extract(value,'$.type')='text')) AS y"
@@ -128,7 +130,7 @@ static char *build_input(pic_store *s, const pre_state *st, int64_t submission, 
 }
 
 static char *pre_build_body(pic_store *s, const pre_state *st, const char *level, const char *input, const char *tools,
-                        const char *session) {
+                        const char *session, const char *native) {
     sqlite3_stmt *q = NULL;
     pic_cache retention = pic_cache_retention();
     int key = retention != PIC_CACHE_NONE && session,
@@ -140,10 +142,11 @@ static char *pre_build_body(pic_store *s, const pre_state *st, const char *level
     int on = strcmp(level, "off") != 0, off_state = pic_model_thinking_map(&st->model, "off", &off_value);
     if (sqlite3_prepare_v2(
             s->db,
-            "SELECT CASE WHEN json_array_length(?3) = 0 THEN json_remove(b,'$.tools') ELSE b END FROM (SELECT json_patch(json_object('model',?1,'input',json(?2),'stream',json('true'),'store',json('false'),"
-            "  'tools',json((SELECT json_group_array(json_object('type','function','name',json_extract(value,'$.name'),"
-            "    'description',json_extract(value,'$.description'),'parameters',json(json_extract(value,'$.input_schema'))))"
-            "    FROM json_each(?3)))),"
+            "SELECT CASE WHEN json_array_length(?3) = 0 AND ?13 IS NULL THEN json_remove(b,'$.tools') ELSE b END FROM (SELECT json_patch(json_object('model',?1,'input',json(?2),'stream',json('true'),'store',json('false'),"
+            "  'tools',json((SELECT CASE WHEN ?13 IS NULL THEN a ELSE json_insert(a,'$[#]',json(?13)) END FROM"
+            "    (SELECT json_group_array(json_object('type','function','name',json_extract(value,'$.name'),"
+            "    'description',json_extract(value,'$.description'),'parameters',json(json_extract(value,'$.input_schema')))) AS a"
+            "    FROM json_each(?3))))),"
             " json_object('prompt_cache_key',CASE WHEN ?10 THEN substr(?11,1,64) END,"
             "  'prompt_cache_retention',CASE WHEN ?12 THEN '24h' END,"
             "  'include',CASE WHEN ?4 AND (?6 OR ?9 = 'xai') THEN json_array('reasoning.encrypted_content') END,"
@@ -168,6 +171,9 @@ static char *pre_build_body(pic_store *s, const pre_state *st, const char *level
         sqlite3_bind_text(q, 8, off_value, -1, SQLITE_STATIC);
     }
     sqlite3_bind_text(q, 9, st->model.provider, -1, SQLITE_STATIC);
+    if (native) {
+        sqlite3_bind_text(q, 13, native, -1, SQLITE_STATIC);
+    }
     if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
         body = pic_strdup((const char *)sqlite3_column_text(q, 0));
     }
@@ -235,7 +241,12 @@ static int responses_reply(pic_provider *p, pic_store *s, int64_t submission, in
     if (system_prompt) {
         input = build_input(s, st, submission, system_prompt, err, errcap);
     }
-    body = input && tools ? pre_build_body(s, st, p->thinking, input, tools, session) : NULL;
+    {
+        char *native = NULL, *fn = tools ? pic_websearch_native(s, submission, &st->model, tools, &native) : NULL;
+        body = input && tools ? pre_build_body(s, st, p->thinking, input, fn ? fn : tools, session, native) : NULL;
+        free(fn);
+        free(native);
+    }
     sqlite3_free(input);
     free(session);
     free(system_prompt);

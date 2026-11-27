@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "openai_responses.h"
+#include "websearch_native.h"
 
 static int ors_fail(pic_responses *r, const char *fmt, ...) {
     va_list ap;
@@ -254,8 +255,14 @@ char *pic_responses_neutral(pic_responses *r) {
         "   (SELECT group_concat(json_extract(s.value,'$.text'), char(10,10)) FROM json_each(o.value,'$.summary') s),"
         "   (SELECT group_concat(json_extract(c.value,'$.text'), char(10,10)) FROM json_each(o.value,'$.content') c), ''),"
         "   'signature', o.value || '')"
+        " WHEN 'web_search_call' THEN json_object('type','text','text','Searched the web'"
+        "   || coalesce(' for: ' || json_extract(o.value,'$.action.query'), ''))"
         " WHEN 'message' THEN json_object('type','text','text',coalesce((SELECT group_concat(coalesce("
-        "   json_extract(c.value,'$.text'), json_extract(c.value,'$.refusal')), '') FROM json_each(o.value,'$.content') c),''))"
+        "   json_extract(c.value,'$.text'), json_extract(c.value,'$.refusal')), '') FROM json_each(o.value,'$.content') c),'')"
+        "   || coalesce((SELECT char(10,10) || 'Sources:' || group_concat(char(10) || '- ' || t || ' (' || u || ')', '') FROM"
+        "     (SELECT json_extract(a.value,'$.url') AS u, min(coalesce(json_extract(a.value,'$.title'),'')) AS t"
+        "      FROM json_each(o.value,'$.content') c, json_each(c.value,'$.annotations') a"
+        "      WHERE json_extract(a.value,'$.type') = 'url_citation' GROUP BY u ORDER BY min(a.id))), ''))"
         " WHEN 'function_call' THEN json_object('type','toolCall','id',"
         "   coalesce(json_extract(o.value,'$.call_id'),'') || '|' || coalesce(json_extract(o.value,'$.id'),''),"
         "   'name',coalesce(json_extract(o.value,'$.name'),''),'arguments',"
@@ -265,6 +272,9 @@ char *pic_responses_neutral(pic_responses *r) {
         "   ELSE json_object('pic_invalid_input', json_extract(o.value,'$.arguments')) END)"
         " END AS x FROM json_each(?1) o ORDER BY o.key) WHERE x IS NOT NULL",
         &out, 1, native, strlen(native));
+    if (out && (strstr(native, "\"url_citation\"") || strstr(native, "\"web_search_call\""))) {
+        pic_json_strip_controls(out); /* titles come from the open web */
+    }
     free(native);
     return out;
 }

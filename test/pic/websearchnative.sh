@@ -33,7 +33,8 @@ serve() { # serve SPEC...: a fresh fake server; URL is its address
     URL="http://127.0.0.1:$(cat "$T/port")/v1"
 }
 # ask MODEL SPEC...: a conversation of one question to MODEL against a fake serving SPEC; the
-# requests are in $T/log. Flags before the question go in $FLAGS, settings through the journal.
+# requests are in $T/log. Flags go in $FLAGS and the request path in $API_PATH; sh keeps a variable
+# set in front of a function call, so every ask resets them.
 ask() {
     model=$1
     shift
@@ -43,6 +44,7 @@ ask() {
     pic ${FLAGS:-} submit job 'what is C' > /dev/null
     # shellcheck disable=SC2086
     pic ${FLAGS:-} run --model "$model" --api-url "$URL${API_PATH:-/messages}" > "$T/out" 2> "$T/err" || { cat "$T/err" >&2; fail "$model: run failed"; }
+    FLAGS= API_PATH=
 }
 declared() { grep -q "$1" "$T/log/1.req"; }
 
@@ -102,3 +104,28 @@ ask anthropic/test-model "sse:$N/anthropic.sse"
 FLAGS="--exclude-tools web_search" ask anthropic/test-model "sse:$N/anthropic.sse"
 ! declared 'web_search' || fail "--exclude-tools: still declared"
 printf 'PASS: webSearch brave, offline and --exclude-tools turn the provider search off\n'
+
+# OpenAI and xAI (Responses): {"type":"web_search"} beside the function tools; the search call
+# and its citations are kept, shown as text, and the next request leaves the call item out (it
+# holds nothing the answer's own text does not).
+for model in openai/test-model xai/test-model; do
+    API_PATH=/responses ask "$model" "sse:$N/responses.sse" "sse:$(dirname "$N")/responses-streams/reasoning_text.sse"
+    grep -q '"tools":\[{"type":"function","name":"read"' "$T/log/1.req" || fail "$model: the function tools went missing"
+    grep -q '{"type":"web_search"}' "$T/log/1.req" || fail "$model: no server tool: $(grep -o "\"tools\".\{0,200\}" "$T/log/1.req" | head -c 600)"
+    ! grep -q '"name":"web_search"' "$T/log/1.req" || fail "$model: the function was declared too"
+    D=$(pic dump)
+    printf '%s\n' "$D" | grep -qF 'Searched the web for: c language' || fail "$model: no search line in the transcript"
+    printf '%s\n' "$D" | grep -qF 'C is a language.' || fail "$model: no answer text"
+    printf '%s\n' "$D" | grep -qF 'https://example.net/iso' || fail "$model: no source in the transcript"
+    ! printf '%s\n' "$D" | LC_ALL=C grep -q "$(printf '[\001-\010\013-\037\177]')" || fail "$model: a control byte reached the transcript"
+    ! printf '%s\n' "$D" | LC_ALL=C grep -q "$(printf '\302[\200-\237]')" || fail "$model: a C1 control reached the transcript"
+    NATIVE=$("$(dirname "$SERVER")/sqlite3" "$DB" "SELECT native FROM pic_entry WHERE native IS NOT NULL")
+    printf '%s\n' "$NATIVE" | grep -qF '"type":"web_search_call"' || fail "$model: the search call was not kept"
+    printf '%s\n' "$NATIVE" | grep -qF '"type":"url_citation"' || fail "$model: the citations were not kept"
+    pic submit job2 'and more' --session latest > /dev/null
+    pic run --model "$model" --api-url "$URL/responses" > /dev/null 2>&1 || fail "$model: the second request failed"
+    grep -q '"text":"C is a language."' "$T/log/2.req" || fail "$model: the answer was not replayed"
+    ! grep -q '"type":"web_search_call"' "$T/log/2.req" || fail "$model: the search call was sent back"
+done
+printf 'PASS: responses: openai and xai search natively, kept and replayed\n'
+
