@@ -3361,7 +3361,9 @@ static char *rmt_list(rmt_state *st, int only, rmt_item *own, size_t nown, rmt_h
         n = k; /* the rest are still freed with OWN */
     }
     if (n) {
-        qsort(items, n, sizeof *items, rmt_item_cmp);
+        if (n > 1) { /* glibc: qsort's array may not be NULL, even empty */
+            qsort(items, n, sizeof *items, rmt_item_cmp);
+        }
     }
     for (size_t i = 0; i < n && i < most; i++) {
         char *sess = NULL, ms[32], seq[32], *one, wname[256], loops[16], nhelp[16] = "0", nasks[16], started[32], dms[32];

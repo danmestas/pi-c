@@ -225,7 +225,9 @@ static int sk_load_dir(pic_skills *s, const char *dir, const char *rel, pic_igno
             free(txt);
         }
     }
-    qsort(l.names, l.n, sizeof *l.names, sk_by_name);
+    if (l.n > 1) { /* glibc: qsort's array may not be NULL, even empty */
+        qsort(l.names, l.n, sizeof *l.names, sk_by_name);
+    }
     for (size_t i = 0; i < l.n && rc == 0; i++) {
         if (strcmp(l.names[i], "SKILL.md") == 0 && snprintf(path, sizeof path, "%s/SKILL.md", dir) < (int)sizeof path &&
             snprintf(relp, sizeof relp, "%s%sSKILL.md", rel, *rel ? "/" : "") < (int)sizeof relp &&
@@ -575,7 +577,9 @@ char *pic_skills_prompt(const pic_skills *s, long window, char **warning) {
             for (size_t r = 0; r < nr; r++) {
                 order[r].score = sk_use_score(db, &s->v[order[r].skill], now);
             }
-            qsort(order, nr, sizeof *order, sk_by_rank);
+            if (nr > 1) { /* glibc: qsort's array may not be NULL, even empty */
+                qsort(order, nr, sizeof *order, sk_by_rank);
+            }
             total += sizeof SK_LIST_NOTE - 1;
             for (size_t r = nr; r > 0 && total > budget; r--) {
                 size_t i = order[r - 1].skill;

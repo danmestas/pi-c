@@ -96,7 +96,9 @@ static int load_dir(tui_themeset *s, const char *dir, thm_sbuf *w, size_t *cap)
         free(l.v);
         return 0; /* no such directory */
     }
-    qsort(l.v, l.n, sizeof *l.v, by_str);
+    if (l.n > 1) { /* glibc: qsort's array may not be NULL, even empty */
+        qsort(l.v, l.n, sizeof *l.v, by_str);
+    }
     for (size_t i = 0; i < l.n && rc == 0; i++) {
         char path[1024], err[2048];
         char *text;
@@ -162,7 +164,9 @@ int tui_themeset_load(tui_themeset *s, const char *home, const char *workspace, 
         if (snprintf(dir, sizeof dir, "%s/.pic/themes", workspace) < (int)sizeof dir)
             rc = load_dir(s, dir, warnings ? &w : NULL, &cap);
     }
-    qsort(s->t, s->n, sizeof *s->t, by_name);
+    if (s->n > 1) { /* glibc: qsort's array may not be NULL, even empty */
+        qsort(s->t, s->n, sizeof *s->t, by_name);
+    }
     if (warnings)
         *warnings = w.p ? w.p : strdup("");
     else

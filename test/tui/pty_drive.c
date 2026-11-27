@@ -336,7 +336,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(line, "answer off") == 0) {
             answering = 0;
         } else if (strncmp(line, "bg ", 3) == 0) {
-            (void)snprintf(bg_spec, sizeof bg_spec, "%s", line + 3);
+            (void)snprintf(bg_spec, sizeof bg_spec, "%.*s", (int)sizeof bg_spec - 1, line + 3);
         } else if (strncmp(line, "signal ", 7) == 0) {
             sig = atoi(line + 7);
             (void)kill(pid, sig);

@@ -223,7 +223,9 @@ size_t tui_fuzzy_filter(const char *query, const char *const *texts, size_t n, s
         if (all)
             res[nres].idx = i, res[nres++].score = total;
     }
-    qsort(res, nres, sizeof *res, by_score);
+    if (nres > 1) { /* glibc: qsort's array may not be NULL, even empty */
+        qsort(res, nres, sizeof *res, by_score);
+    }
     for (size_t i = 0; i < nres; i++)
         order[i] = res[i].idx;
     free(q);
