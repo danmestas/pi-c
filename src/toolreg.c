@@ -20,11 +20,11 @@ static char *tr_core_run(void *state, const char *workspace, const char *tool, c
 
 /* Core's own: write's bytes come from its input and edit journals its plan, so both replay;
  * bash's command may do anything, so it does not. */
-static const pic_tool_def tr_read = {"read", pic_tool_schema_read, 1, 0, PIC_TIER_CORE, 1, tr_always, tr_core_run, NULL};
-static const pic_tool_def tr_bash = {"bash", pic_tool_schema_bash, 0, 0, PIC_TIER_CORE, 1, tr_always, tr_core_run, NULL};
-static const pic_tool_def tr_edit = {"edit", pic_tool_schema_edit, 1, 0, PIC_TIER_CORE, 1, tr_always, tr_core_run, NULL};
+static const pic_tool_def tr_read = {"read", pic_tool_schema_read, 1, 0, PIC_TIER_CORE, 1, tr_always, tr_core_run, NULL, 1};
+static const pic_tool_def tr_bash = {"bash", pic_tool_schema_bash, 0, 0, PIC_TIER_CORE, 1, tr_always, tr_core_run, NULL, 0};
+static const pic_tool_def tr_edit = {"edit", pic_tool_schema_edit, 1, 0, PIC_TIER_CORE, 1, tr_always, tr_core_run, NULL, 0};
 static const pic_tool_def tr_write = {"write", pic_tool_schema_write, 1, 0, PIC_TIER_CORE, 1, tr_always, tr_core_run,
-                                      NULL};
+                                      NULL, 0};
 
 static const pic_tool_def *tr_tools[TR_MAX] = {&tr_read, &tr_bash, &tr_edit, &tr_write};
 static size_t tr_n = 4;

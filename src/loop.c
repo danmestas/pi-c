@@ -21,6 +21,7 @@
 #include "inbox.h"
 #include "libfossil.h"
 #include "net.h"
+#include "perm.h"
 #include "pic.h"
 #include "procs.h"
 #include "platform.h"
@@ -371,6 +372,8 @@ int pic_submit_hooked(pic_store *s, const char *request_key, const char *content
         pic_lease(s, chosen, 0) != 0 ||
         /* a new message brings an archived conversation back to the lists */
         pic_archive_wake(s, chosen) != 0 ||
+        /* the conversation's permission mode: the flag's, or a new one's default */
+        pic_perm_admit(s, chosen) != 0 ||
         run_stmt(s,
                  "INSERT INTO pic_submission(request_key,content,status,session_id,trial,max_requests,model,thinking)"
                  " VALUES(?,?,'admitted',?,?,nullif(?,0),?,?)",
@@ -1197,8 +1200,8 @@ static int pre_tool_gate(pic_store *s, sqlite3_int64 submission, const loop_pend
 }
 
 static int tool_gate(pic_store *s, sqlite3_int64 submission, const gate_call *g, const char *input) {
-    sqlite3_int64 rows = 0, interrupted = 0, ref = g->parent_call ? -g->row : g->row;
-    char *reason = NULL;
+    sqlite3_int64 rows = 0, interrupted = 0, asks = 0, allows = 0, ref = g->parent_call ? -g->row : g->row;
+    char *reason = NULL, *ask_reason = NULL;
     int rc = 0, rewritten = 0;
     if (query_int(s, "SELECT count(*) FROM pic_hook_run WHERE event = 'PreToolUse' AND ref = ?", ref, &rows) != 0) {
         return -1;
@@ -1241,7 +1244,9 @@ static int tool_gate(pic_store *s, sqlite3_int64 submission, const gate_call *g,
         sqlite3_stmt *q = NULL;
         if (sqlite3_prepare_v2(s->db,
                                "SELECT count(*) FILTER (WHERE state != 'done') + (count(*) > 0 AND count(*) FILTER"
-                               " (WHERE command IS NULL) = 0), group_concat(CASE WHEN outcome = 'deny' THEN reason END, char(10))"
+                               " (WHERE command IS NULL) = 0), group_concat(CASE WHEN outcome = 'deny' THEN reason END, char(10)),"
+                               " count(*) FILTER (WHERE outcome = 'ask'), count(*) FILTER (WHERE outcome = 'allow'),"
+                               " group_concat(CASE WHEN outcome = 'ask' THEN reason END, char(10))"
                                " FROM (SELECT * FROM pic_hook_run WHERE event = 'PreToolUse' AND ref = ? ORDER BY id)",
                                -1, &q, NULL) != SQLITE_OK) {
             return sql_fail(s);
@@ -1250,6 +1255,9 @@ static int tool_gate(pic_store *s, sqlite3_int64 submission, const gate_call *g,
         if (sqlite3_step(q) == SQLITE_ROW) {
             interrupted = sqlite3_column_int64(q, 0);
             reason = dup_col(q, 1);
+            asks = sqlite3_column_int64(q, 2);
+            allows = sqlite3_column_int64(q, 3);
+            ask_reason = dup_col(q, 4);
         }
         sqlite3_finalize(q);
     }
@@ -1257,6 +1265,19 @@ static int tool_gate(pic_store *s, sqlite3_int64 submission, const gate_call *g,
         free(reason);
         reason = strdup("error: the PreToolUse hooks were interrupted before they decided; the call was not run");
     }
+    if (!reason) { /* the conversation's permission mode, and a hook's ask (perm.h) */
+        char session[64] = "", key[48];
+        int perm;
+        session_id_of(s, submission, session);
+        (void)snprintf(key, sizeof key, g->parent_call ? "perm:n:%lld" : "perm:%lld", (long long)g->row);
+        pic_perm_call pc = {session, submission, key, g->tool, input, asks > 0, ask_reason, allows > 0 && asks == 0};
+        perm = pic_perm_gate(s, &pc, &reason);
+        if (perm < 0 || perm == 2) {
+            free(ask_reason);
+            return perm < 0 ? -1 : 1; /* Ctrl-C: pic_run cancels the request, this call with it */
+        }
+    }
+    free(ask_reason);
     if (reason) {
         if (pic_begin(s) != 0 ||
             run_stmt(s,

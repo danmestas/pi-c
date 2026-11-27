@@ -210,4 +210,4 @@ static char *goal_run(void *state, const char *workspace, const char *tool, cons
 }
 
 /* Not replay-safe: a call cut off by a crash may have started its monitor, so it is never run again. */
-const pic_tool_def pic_wake_tool = {"wake", goal_schema, 0, 0, PIC_TIER_BUNDLED, 1, goal_default, goal_run, NULL};
+const pic_tool_def pic_wake_tool = {"wake", goal_schema, 0, 0, PIC_TIER_BUNDLED, 1, goal_default, goal_run, NULL, 0};

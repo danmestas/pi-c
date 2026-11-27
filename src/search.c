@@ -1213,7 +1213,7 @@ static char *sr_run(void *state, const char *workspace, const char *tool, const 
 
 /* Pi's optional tools: off unless chosen, and they only read, so a replay is safe. */
 const pic_tool_def pic_search_tools[PIC_SEARCH_NTOOLS] = {
-    {"grep", schema_grep, 1, 0, PIC_TIER_BUNDLED, 1, NULL, sr_run, NULL},
-    {"find", schema_find, 1, 0, PIC_TIER_BUNDLED, 1, NULL, sr_run, NULL},
-    {"ls", schema_ls, 1, 0, PIC_TIER_BUNDLED, 1, NULL, sr_run, NULL},
+    {"grep", schema_grep, 1, 0, PIC_TIER_BUNDLED, 1, NULL, sr_run, NULL, 1},
+    {"find", schema_find, 1, 0, PIC_TIER_BUNDLED, 1, NULL, sr_run, NULL, 1},
+    {"ls", schema_ls, 1, 0, PIC_TIER_BUNDLED, 1, NULL, sr_run, NULL, 1},
 };

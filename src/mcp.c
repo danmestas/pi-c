@@ -1564,6 +1564,7 @@ int pic_mcp_register(const char *workspace) {
             t->schema = mcp_jtext3(NULL, "SELECT json_object('name', ?1, 'description', ?2, 'input_schema', json(?3))", plain,
                                  (const char *)sqlite3_column_text(q, 1), (const char *)sqlite3_column_text(q, 2));
             t->def.replay_safe = sqlite3_column_int(q, 3);
+            t->def.read_only = t->def.replay_safe; /* readOnlyHint */
             t->server = i;
             if (!t->tool || !t->name || !t->schema) {
                 free(t->tool);
