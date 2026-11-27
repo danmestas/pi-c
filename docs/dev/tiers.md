@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 61 |
-| bundled | 88 |
+| bundled | 90 |
 | client | 40 |
 | root | 1 |
 | data | 6 |
@@ -265,6 +265,8 @@ Generated; do not edit between the markers.
 | `src/wake.h` | core | - | durability | wake interface: the record, the fire, the due check and its RPC commands |
 | `src/webfetch.c` | bundled | tool | taste | the web_fetch tool: a GET of a public URL with redirects, size and time caps and binary refusal; the address check is net.c's web mode |
 | `src/webfetch.h` | bundled | tool | taste | web_fetch registration |
+| `src/websearch_native.c` | bundled | tool | vendor | the provider's own web search: when a request declares its server tool in place of web_search, and the control-character filter for what comes back |
+| `src/websearch_native.h` | bundled | tool | vendor | provider-native search interface |
 | `src/websearch.c` | bundled | tool | vendor | the web_search tool: Brave's Search API as title, URL and snippet text, the key from the credential store, reply and time caps |
 | `src/websearch.h` | bundled | tool | vendor | web_search registration |
 | `src/webpush.c` | bundled | - | vendor | Web Push to a phone: the VAPID token and the request on noise.c's cryptography, and its outcome (pic remote) |

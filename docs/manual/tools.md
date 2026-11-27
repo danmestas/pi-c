@@ -45,16 +45,38 @@ secret guard see it like any tool call, so a hook can refuse a URL ([hooks](hook
 
 ## Web search
 
-`web_search {query, count}` searches the web through [Brave Search](https://brave.com/search/api/)
-and returns a numbered list: a title, the address and a short snippet for each result. The model
-reads a page it likes with `web_fetch`. It is offered by default once a key exists (below);
-`--exclude-tools web_search` or `-web_search` leaves it out, `--tools +web_search` offers it without
-a key (it then says how to add one), and the `offline` setting refuses it, saying so.
+`web_search {query, count}` searches the web. The model sees one tool by that name; what answers it
+depends on the model:
+
+- **The provider's own search**, when the model's provider has one: Anthropic, OpenAI (with an API
+  key), xAI and OpenRouter. pic declares the provider's search tool in place of its own, the
+  provider runs the searches, and its answer carries them with their sources. The search and its
+  citations are kept in the conversation as they came, so a resumed conversation sends them back
+  and a crash never searches twice for a reply that was recorded. The transcript shows the query
+  and a list of sources, with control characters dropped. **The provider charges for each search
+  on your account there** (Anthropic and OpenAI bill per search; check the provider's pricing).
+- **Brave Search**, otherwise: pic's own function (below), when a Brave key is set.
+- A ChatGPT sign-in is not known to allow the provider's search, and Gemini's needs more than pic
+  sends today, so both use Brave.
+
+The setting `webSearch` is `auto` (the provider's when it has one) or `brave` (always Brave, which
+spends nothing on the provider's meter). The provider's search is used only when pic can decide
+beforehand: in `ask-all` and `read-only` the call is Brave's, which [permission
+modes](permissions.md) ask about or refuse as they do `web_fetch`, since pic cannot ask before a
+call the provider makes itself. `offline` and `--exclude-tools web_search` (or `-web_search`) turn
+both off, and the tool is offered when a Brave key exists or a provider with its own search has a
+key; `--tools +web_search` offers it regardless (without either it says how to add a key).
+
+### Brave Search
+
+pic's own `web_search` asks [Brave Search](https://brave.com/search/api/) and returns a numbered
+list: a title, the address and a short snippet for each result. The model reads a page it likes with
+`web_fetch`.
 
 - It needs a Brave Search API key (the free plan is enough). Add it once with `pic login
   brave-search` (or `/login brave-search`), which seals it as it does any key
-  ([credentials](credentials.md)), or set `BRAVE_API_KEY`. With neither, the tool is not offered; the key is sent to Brave
-  only, as a header, and is never shown to the model or written to the journal.
+  ([credentials](credentials.md)), or set `BRAVE_API_KEY`. The key is sent to Brave only, as a
+  header, and is never shown to the model or written to the journal.
 - `count` is how many results, 5 by default and at most 10. The query is at most 400 characters.
   A reply over 2 MB or a search that takes over 20 seconds fails. Snippets are cut to 500 characters.
 - Markup and entities in titles and snippets become plain text and control characters are dropped,
@@ -64,7 +86,8 @@ a key (it then says how to add one), and the `offline` setting refuses it, sayin
 
 The query leaves your machine for Brave, so [permission modes](permissions.md) count the call as a
 change: `ask-all` asks, `read-only` refuses. A call that had started runs again after a crash.
-PreToolUse hooks and the secret guard see it like any tool call (the hook name is `WebSearch`).
+PreToolUse hooks and the secret guard see it like any tool call (the hook name is `WebSearch`; the
+provider's own searches are not calls pic runs, so hooks do not see them).
 
 ## Search ignores nothing
 

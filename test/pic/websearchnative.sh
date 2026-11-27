@@ -4,6 +4,8 @@
 # for replay and shown as text without control characters, and the conversation's permission
 # mode, the webSearch setting, offline and --exclude-tools decide whether it is declared at all.
 set -eu
+FAULTS=yes
+[ "${1:-}" = --no-faults ] && FAULTS=no
 PIC=${PIC:?set PIC to the pic binary}
 SERVER=${SERVER:?set SERVER to the fake_server binary}
 N=$(cd "$(dirname "$0")/native-streams" && pwd)
@@ -16,7 +18,7 @@ for v in $(env | sed -nE 's/^([A-Za-z0-9_]*_(API_KEY|TOKEN))=.*/\1/p'); do unset
 mkdir "$T/home"
 export HOME="$T/home" PIC_PI_EXPORT=0 PIC_MODEL_CATALOG=offline
 KEY="native-test-key-$$"
-export ANTHROPIC_API_KEY=$KEY OPENAI_API_KEY=$KEY XAI_API_KEY=$KEY OPENROUTER_API_KEY=$KEY GEMINI_API_KEY=$KEY
+export GROQ_API_KEY=$KEY ANTHROPIC_API_KEY=$KEY OPENAI_API_KEY=$KEY XAI_API_KEY=$KEY OPENROUTER_API_KEY=$KEY GEMINI_API_KEY=$KEY
 "$PIC" settings loops.tool false > /dev/null
 
 n=0
@@ -146,3 +148,32 @@ pic submit job2 'and more' --session latest > /dev/null
 pic run --model openrouter/test/model --api-url "$URL/chat/completions" > /dev/null 2>&1 || fail "openrouter: the second request failed"
 grep -q '"role":"assistant","content":"C is a language."' "$T/log/2.req" || fail "openrouter: the answer was not replayed as it came"
 printf 'PASS: openrouter searches natively, sources shown\n'
+
+# Gemini and providers with no search of their own get the function, not a server tool.
+for m in google/gemini-3-flash-preview groq/test-model; do
+    case $m in google/*) P=/models/x:streamGenerateContent ;; *) P=/chat/completions ;; esac
+    fresh
+    serve "sse:$(dirname "$N")/chat-streams/text.sse"
+    pic submit job 'what is C' > /dev/null
+    pic run --model "$m" --api-url "$URL$P" > /dev/null 2>&1 || :
+    [ -e "$T/log/1.req" ] || fail "$m: no request was made"
+    ! grep -q 'googleSearch\|openrouter:web_search\|"type":"web_search' "$T/log/1.req" || fail "$m: a server tool was declared"
+    grep -q '"name":"web_search"' "$T/log/1.req" || fail "$m: the function was not declared"
+done
+printf 'PASS: providers with no native search get the function\n'
+
+# A crash after the reply is journaled does not search again: the search is in the journal, and the
+# request that resumes the conversation carries it, one request and not two for the same question.
+if [ "$FAULTS" = yes ]; then
+    fresh
+    serve "sse:$N/anthropic_tool.sse" "sse:$(dirname "$N")/streams/text.sse"
+    pic submit job 'what is C' > /dev/null
+    rc=0
+    env PIC_CRASH_AT=after-result:1 "$PIC" --db "$DB" --workspace "$WS" run --model anthropic/test-model --api-url "$URL/messages" > /dev/null 2>&1 || rc=$?
+    [ "$rc" = 77 ] || fail "crash: expected the crash hook, got exit $rc"
+    [ "$(ls "$T/log" | wc -l | tr -d ' ')" = 1 ] || fail "crash: more than one request before the crash"
+    pic run --model anthropic/test-model --api-url "$URL/messages" > /dev/null 2>&1 || fail "crash: recovery failed"
+    [ "$(ls "$T/log" | wc -l | tr -d ' ')" = 2 ] || fail "crash: $(ls "$T/log" | wc -l) requests, wanted 2 (the search was asked again)"
+    grep -q '"encrypted_content":"ENC1"' "$T/log/2.req" || fail "crash: the journaled search was not sent back"
+    printf 'PASS: a crash after the reply does not search again\n'
+fi

@@ -19,7 +19,6 @@ static const struct {
     {"openai", "openai-responses", "OPENAI_API_KEY", "{\"type\":\"web_search\"}"},
     {"xai", "openai-responses", "XAI_API_KEY", "{\"type\":\"web_search\"}"},
     {"openrouter", "openai-completions", "OPENROUTER_API_KEY", "{\"type\":\"openrouter:web_search\"}"},
-    {"google", "google-generative-ai", "GEMINI_API_KEY", "{\"googleSearch\":{}}"},
 };
 
 static char *wn_text(sqlite3 *db, const char *sql, const char *a) {
@@ -48,9 +47,6 @@ char *pic_websearch_native(pic_store *s, int64_t submission, const pic_model *m,
     }
     if (!decl) {
         return NULL;
-    }
-    if (strcmp(m->provider, "google") == 0 && strncmp(m->id, "gemini-3", 8) != 0) {
-        return NULL; /* before Gemini 3, search cannot be combined with function declarations */
     }
     if (strcmp(m->provider, "openai") == 0 &&
         pic_cred_source_of(m->provider, m->key_env, m->key_literal) == PIC_CRED_STORED_OAUTH) {

@@ -51,4 +51,24 @@ SQLite's JSON functions, so a reply that is not JSON, or has no `web.results`, i
 a crash; each field goes through `pic_web_utf8` (controls dropped) and `pic_html_plain` (Brave puts
 `<strong>` and entities in snippets). Caps: 10 results, 400 query characters, 2 MB, 20 seconds.
 `PIC_TEST_WEB_SEARCH_URL` (dev builds only) replaces the endpoint, so the tests use the fake server.
+### The provider's own search
+
+`websearch_native.c` (bundled, clock vendor) decides, per request, whether an adapter declares the
+provider's server tool in place of the web_search function: `pic_websearch_native` takes the
+session's tools and returns them without the function plus the declaration in the wire shape, and
+each adapter puts it in its tools array (Anthropic and OpenRouter first, so the cache mark on the last
+tool stays on a function; Responses last). It applies only when the function is in the tools, the
+setting `webSearch` is auto, offline is off, the conversation's permission mode is allow or
+ask-edits (pic cannot gate a server-side call, so the gating modes get the function), and the
+provider and sign-in are known to search. The reply keeps what came back: Anthropic's
+`server_tool_use` and `web_search_tool_result` blocks and a text block's `citations` (decoded from
+`citations_delta`), Responses' `web_search_call` items and `url_citation` annotations (the call
+item is left out of the replayed input), and OpenRouter's `delta.annotations` (shown, not replayed:
+the assistant message goes back as it came). The neutral content, which the transcript and other
+models see, gets a "Searched the web for" line and a "Sources" list, passed through
+`pic_json_strip_controls`; the native form stays verbatim. Not built: Gemini (search shares a
+request with function tools only from Gemini 3 with `includeServerSideToolInvocations`, and the
+server-side tool parts must be passed back, which the decoder does not keep) and the ChatGPT
+sign-in (unknown whether its token may search; it gets the function).
+
 It is not a registered read-only tool (`read_only` 0): the query leaves the machine.
