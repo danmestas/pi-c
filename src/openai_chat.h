@@ -32,6 +32,7 @@ typedef struct {
     char *finish_reason;        /* the provider's, verbatim */
     pic_chat_buf text, reasoning;
     char reasoning_field[24];   /* reasoning_content, reasoning or reasoning_text */
+    pic_chat_buf annotations;   /* url_citation annotations (a server-side search's sources), comma-joined JSON */
     pic_chat_buf details;       /* OpenRouter reasoning_details items, comma-joined JSON */
     pic_chat_call calls[PIC_CHAT_CALLS];
     int ncalls;

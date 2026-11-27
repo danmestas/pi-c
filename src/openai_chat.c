@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "openai_chat.h"
+#include "websearch_native.h"
 
 static int oc_fail(pic_chat *c, const char *fmt, ...) {
     va_list ap;
@@ -104,7 +105,9 @@ static const char fields_sql[] =
     "   THEN json_extract(?1,'$.choices[0].delta.tool_calls') END,"
     " CASE WHEN v AND json_type(?1,'$.choices[0].delta.reasoning_details')='array'"
     "   THEN json_extract(?1,'$.choices[0].delta.reasoning_details') END,"
-    " CASE WHEN v THEN json_extract(?1,'$.choices[0].finish_reason') END"
+    " CASE WHEN v THEN json_extract(?1,'$.choices[0].finish_reason') END,"
+    " CASE WHEN v AND json_type(?1,'$.choices[0].delta.annotations')='array'"
+    "   THEN json_extract(?1,'$.choices[0].delta.annotations') END"
     " FROM (SELECT json_valid(?1) AND json_type(?1)='object' AS v)";
 
 /* Copies a text column (or NULL) of the cached statement. */
@@ -142,6 +145,7 @@ void pic_chat_free(pic_chat *c) {
     free(c->text.buf);
     free(c->reasoning.buf);
     free(c->details.buf);
+    free(c->annotations.buf);
     for (int i = 0; i < c->ncalls; i++) {
         free(c->calls[i].id);
         free(c->calls[i].name);
@@ -228,10 +232,14 @@ static int detail(pic_chat *c, const char *item, size_t n) {
     return (c->details.len ? add(c, &c->details, ",", 1) : 0) || add(c, &c->details, item, n);
 }
 
+static int annotation(pic_chat *c, const char *item, size_t n) {
+    return (c->annotations.len ? add(c, &c->annotations, ",", 1) : 0) || add(c, &c->annotations, item, n);
+}
+
 static int chunk(pic_chat *c, const char *data, size_t len) {
     static const char *const names[] = {"reasoning_content", "reasoning", "reasoning_text"};
     sqlite3_stmt *q = c->fields;
-    char *error = NULL, *usage = NULL, *text = NULL, *calls = NULL, *details = NULL, *finish = NULL;
+    char *error = NULL, *usage = NULL, *text = NULL, *calls = NULL, *details = NULL, *finish = NULL, *notes = NULL;
     int rc = 0;
     sqlite3_bind_text(q, 1, data, (int)len, SQLITE_STATIC);
     if (sqlite3_step(q) != SQLITE_ROW) {
@@ -262,6 +270,7 @@ static int chunk(pic_chat *c, const char *data, size_t len) {
     calls = col(c, q, 7);
     details = col(c, q, 8);
     finish = col(c, q, 9);
+    notes = col(c, q, 10);
     (void)sqlite3_reset(q);
     (void)sqlite3_clear_bindings(q);
     if (rc != 0 || c->failed) {
@@ -289,6 +298,9 @@ static int chunk(pic_chat *c, const char *data, size_t len) {
     if (details && (rc = each(c, details, detail)) != 0) {
         goto done;
     }
+    if (notes && (rc = each(c, notes, annotation)) != 0) {
+        goto done;
+    }
     if (text && c->on_delta) {
         c->on_delta(c->delta_ctx, 0, text, strlen(text));
     }
@@ -310,6 +322,7 @@ done:
     free(calls);
     free(details);
     free(finish);
+    free(notes);
     return rc;
 }
 
@@ -436,7 +449,7 @@ char *pic_chat_native(pic_chat *c) {
 }
 
 char *pic_chat_neutral(pic_chat *c) {
-    char *calls = calls_json(c, 1), *out = NULL, *signature = NULL;
+    char *calls = calls_json(c, 1), *out = NULL, *signature = NULL, *text_owned = NULL;
     const char *text = c->text.buf ? c->text.buf : "", *reasoning = c->reasoning.buf ? c->reasoning.buf : "";
     if (!calls) {
         return NULL;
@@ -451,6 +464,28 @@ char *pic_chat_neutral(pic_chat *c) {
     } else {
         signature = dup_n(c->reasoning_field, strlen(c->reasoning_field));
     }
+    if (c->annotations.len) { /* a server-side search's sources follow the text, as a list */
+        char *list = NULL, *arr = malloc(c->annotations.len + 3);
+        if (arr) {
+            (void)snprintf(arr, c->annotations.len + 3, "[%s]", c->annotations.buf);
+            (void)oc_sql_text(c, NULL,
+                              "SELECT char(10,10) || 'Sources:' || group_concat(char(10) || '- ' || t || ' (' || u || ')', '') FROM"
+                              " (SELECT json_extract(a.value,'$.url_citation.url') AS u,"
+                              "  min(coalesce(json_extract(a.value,'$.url_citation.title'),'')) AS t FROM json_each(?1) a"
+                              "  WHERE json_extract(a.value,'$.type') = 'url_citation' AND u IS NOT NULL GROUP BY u ORDER BY min(a.id))",
+                              &list, 1, arr, strlen(arr));
+            free(arr);
+        }
+        if (list) {
+            char *joined = malloc(strlen(text) + strlen(list) + 1);
+            if (joined) {
+                (void)snprintf(joined, strlen(text) + strlen(list) + 1, "%s%s", text, list);
+                text_owned = joined;
+                text = joined;
+            }
+            free(list);
+        }
+    }
     (void)oc_sql_text(c, NULL,
                    "SELECT json_group_array(json(x)) FROM ("
                    " SELECT 1 AS o, json_object('type','thinking','thinking',?1,'signature',?2) AS x"
@@ -459,6 +494,10 @@ char *pic_chat_neutral(pic_chat *c) {
                    " UNION ALL SELECT 3 + key, value FROM json_each(?5) ORDER BY o)",
                    &out, 5, reasoning, strlen(reasoning), signature ? signature : "", signature ? strlen(signature) : (size_t)0,
                    c->details.len ? "1" : "0", (size_t)1, text, strlen(text), calls, strlen(calls));
+    if (out && c->annotations.len) {
+        pic_json_strip_controls(out); /* titles come from the open web */
+    }
+    free(text_owned);
     free(calls);
     free(signature);
     return out;

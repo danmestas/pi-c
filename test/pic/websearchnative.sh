@@ -129,3 +129,20 @@ for model in openai/test-model xai/test-model; do
 done
 printf 'PASS: responses: openai and xai search natively, kept and replayed\n'
 
+
+# OpenRouter (Chat Completions): its server tool in the tools array, and the citations the stream
+# brings are shown as a source list. The assistant message goes back as it came (no annotations).
+API_PATH=/chat/completions ask openrouter/test/model "sse:$N/openrouter.sse" "sse:$(dirname "$N")/chat-streams/text.sse"
+grep -q '{"type":"openrouter:web_search"}' "$T/log/1.req" || fail "openrouter: no server tool: $(grep -o '"tools".\{0,200\}' "$T/log/1.req" | head -c 500)"
+grep -q '"tools":\[{"type":"openrouter:web_search"},{"type":"function"' "$T/log/1.req" || fail "openrouter: the server tool is not first"
+! grep -q '"name":"web_search"' "$T/log/1.req" || fail "openrouter: the function was declared too"
+D=$(pic dump)
+printf '%s\n' "$D" | grep -qF 'C is a language.' || fail "openrouter: no answer text"
+printf '%s\n' "$D" | grep -qF 'Sources:' || fail "openrouter: no source list"
+printf '%s\n' "$D" | grep -qF 'https://example.net/iso' || fail "openrouter: no source in the transcript"
+! printf '%s\n' "$D" | LC_ALL=C grep -q "$(printf '[\001-\010\013-\037\177]')" || fail "openrouter: a control byte reached the transcript"
+! printf '%s\n' "$D" | LC_ALL=C grep -q "$(printf '\302[\200-\237]')" || fail "openrouter: a C1 control reached the transcript"
+pic submit job2 'and more' --session latest > /dev/null
+pic run --model openrouter/test/model --api-url "$URL/chat/completions" > /dev/null 2>&1 || fail "openrouter: the second request failed"
+grep -q '"role":"assistant","content":"C is a language."' "$T/log/2.req" || fail "openrouter: the answer was not replayed as it came"
+printf 'PASS: openrouter searches natively, sources shown\n'
