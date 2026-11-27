@@ -1,0 +1,16 @@
+# pic verified on Linux (gcc and glibc): the full suite nightly and on demand, reported but not
+# required; the Mac's ci/test.yml stays the landing check. It names no host: Quarry's routing picks
+# the Linux runner. The musl build joins it with #10.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch: {}
+jobs:
+  test:
+    timeout-minutes: 240
+    steps:
+      - name: environment
+        run: |
+          uname -a; cc --version | head -1; ldd --version 2>&1 | head -1; nproc; ulimit -a
+      - name: suite (sanitizer and release builds; each source compiled alone)
+        run: make test-pic
