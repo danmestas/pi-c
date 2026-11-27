@@ -22,6 +22,7 @@ typedef struct {
     char *usage;       /* JSON object: message_start usage patched by message_delta */
     char *content;     /* JSON array of content blocks, verbatim for replay */
     char *error;       /* stream error event, "type: message" */
+    int final_error;   /* that event says "retryable": false */
 } pic_message;
 
 typedef struct {

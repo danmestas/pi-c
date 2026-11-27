@@ -1,0 +1,6 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_6","status":"in_progress","output":[]}}
+
+event: error
+data: {"type":"error","error":{"message":"upstream may have run","type":"upstream_uncertain"}}
+

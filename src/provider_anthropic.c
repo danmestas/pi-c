@@ -242,7 +242,7 @@ static int pan_dec_finish(void *ctx, char *why, size_t cap) {
         return 0;
     }
     (void)snprintf(why, cap, "%s", d->dec.msg.error ? d->dec.msg.error : d->dec.err);
-    return -1;
+    return d->dec.msg.error && d->dec.msg.final_error ? 1 : -1;
 }
 
 static int pan_dec_event(void *ctx, const char *event, const char *data, size_t len) {

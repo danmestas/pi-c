@@ -212,7 +212,7 @@ static int dec_finish(void *ctx, char *why, size_t cap) {
         return 0;
     }
     (void)snprintf(why, cap, "%s", d->dec.err);
-    return -1;
+    return d->dec.final_error ? 1 : -1;
 }
 
 static void dec_end(void *ctx) { pic_responses_free(&((decoding *)ctx)->dec); }

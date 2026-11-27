@@ -23,6 +23,7 @@ typedef struct {
     char *usage;
     char *response_id;
     char *error;
+    int final_error; /* the error event says "retryable": false: err is final */
     int terminal; /* saw completed, incomplete or failed */
     size_t total;
     int failed;

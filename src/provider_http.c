@@ -328,8 +328,9 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
         pic_fault("after-response");
         if (resp.status == 200) {
             char why[320] = "";
+            int fin = -1;
             int complete = post == 0 && !k.stream_failed && pic_sse_pending(&sse) == 0 &&
-                           dec->finish(dec->ctx, why, sizeof why) == 0;
+                           (fin = dec->finish(dec->ctx, why, sizeof why)) == 0;
             pic_sse_free(&sse);
             if (complete) {
                 key_answered(s);
@@ -344,6 +345,10 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
                 (void)snprintf(why, sizeof why, "%s", post != 0 ? err : "incomplete stream");
             }
             dec->end(dec->ctx);
+            if (fin == 1) { /* the server said the error is final: no resend anywhere */
+                (void)snprintf(err, errcap, "%.300s", why);
+                break;
+            }
             *retryable = 1;
             (void)snprintf(err, errcap, "stream failed: %.300s", why);
             break;

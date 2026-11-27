@@ -37,6 +37,7 @@ typedef struct {
     int ncalls;
     char *usage;                /* the usage object, verbatim */
     char *error;                /* an in-stream error object's message */
+    int final_error;            /* that error says "retryable": false: "type: message" is final */
     size_t total;
     /* Optional: each text or reasoning delta as it arrives (set after init). */
     void (*on_delta)(void *ctx, int thinking, const char *text, size_t len);
@@ -50,7 +51,8 @@ void pic_chat_free(pic_chat *c);
 /* Fits pic_sse_event_fn with ctx = the decoder. 0, or -1 with c->err set. */
 int pic_chat_event(void *ctx, const char *event, const char *data, size_t len);
 /* End of stream. 0 when a complete message arrived (a finish_reason was
- * seen and no error), else -1 with c->err saying why. */
+ * seen and no error), else -1 with c->err saying why; c->final_error is set
+ * when the error said "retryable": false. */
 int pic_chat_finish(pic_chat *c);
 /* After a successful finish (malloc'd, or NULL on failure):
  * the assistant message as Chat Completions takes it back, verbatim; */
