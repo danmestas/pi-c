@@ -30,6 +30,7 @@ static const pic_tool_def *tr_tools[TR_MAX] = {&tr_read, &tr_bash, &tr_edit, &tr
 static size_t tr_n = 4;
 static unsigned long tr_gen = 1; /* bumped by every change to the registry or the selection */
 static const pic_tool_def *tr_deferred[TR_MAX]; /* the registered tools marked deferred */
+static pic_defer_reach tr_reach[TR_MAX];         /* what each of them waits for */
 static size_t tr_ndeferred;
 
 static int tr_is_deferred(const pic_tool_def *d) {
@@ -45,6 +46,7 @@ static void tr_undefer(const pic_tool_def *d) {
     for (size_t i = 0; i < tr_ndeferred; i++) {
         if (tr_deferred[i] == d) {
             memmove(tr_deferred + i, tr_deferred + i + 1, (tr_ndeferred - i - 1) * sizeof tr_deferred[0]);
+            memmove(tr_reach + i, tr_reach + i + 1, (tr_ndeferred - i - 1) * sizeof tr_reach[0]);
             tr_ndeferred--;
             return;
         }
@@ -84,21 +86,30 @@ int pic_tool_unregister(const char *name) {
     return -1;
 }
 
-int pic_tool_defer(const pic_tool_def *def) {
+int pic_tool_defer(const pic_tool_def *def, pic_defer_reach reach) {
     size_t i;
     for (i = 0; i < tr_n && tr_tools[i] != def; i++) {
     }
     if (i == tr_n || tr_ndeferred == TR_MAX) {
         return -1;
     }
-    if (!tr_is_deferred(def)) {
-        tr_deferred[tr_ndeferred++] = def;
-        tr_gen++;
-    }
+    tr_undefer(def);
+    tr_reach[tr_ndeferred] = reach;
+    tr_deferred[tr_ndeferred++] = def;
+    tr_gen++;
     return 0;
 }
 
-int pic_tool_has_deferred(void) { return tr_ndeferred > 0; }
+int pic_tool_deferred(const pic_tool_def *def) { return tr_is_deferred(def); }
+
+int pic_tool_has_deferred(pic_defer_reach reach) {
+    for (size_t i = 0; i < tr_ndeferred; i++) {
+        if (tr_reach[i] == reach) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static int tr_index(const char *name) {
     for (size_t i = 0; name && i < tr_n; i++) {

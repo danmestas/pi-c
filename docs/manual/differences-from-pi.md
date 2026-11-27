@@ -99,11 +99,11 @@ here.
   read-only tool runs again after a crash and any other becomes "outcome unknown". A stdio server
   runs for one request, not for the session. A trusted project's `.mcp.json` and `.pic/mcp.json`
   are read in place of Pi's `.pi/mcp.json`; a project server's tools are offered once it has been
-  listed. Not yet: sign-in (OAuth), resources, exposure `codemode` and `codemode-deferred` (their
-  tools are declared, as Pi's `direct`), per-tool `toolExposure` and `--no-mcp` ([MCP
-  servers](mcp.md)). Exposure `deferred` works with Pi's `tool_search`, which ranks as Pi does but
-  splits words at ASCII boundaries only and does not search a server's description
-  ([deferred tools](mcp.md#deferred-tools)).
+  listed. A server's exposure is `direct` unless you set one, where Pi's default is `codemode`.
+  A resource's binary content other than an image is named, not saved to a file for the model.
+  Not yet: sign-in (OAuth) ([MCP servers](mcp.md)). Exposure `deferred` works with Pi's
+  `tool_search`, which ranks as Pi does but splits words at ASCII boundaries only and does not
+  search a server's description ([deferred tools](mcp.md#deferred-tools)).
 - Codemode's input is `{"script": ...}` JSON, where Pi takes the raw source. It is off until the
   setting `codemode` or `/codemode` turns it on, where Pi adds it to `defaultTools`. Each call a
   script makes is journaled and hooked as a call nested in the script's, and a script interrupted

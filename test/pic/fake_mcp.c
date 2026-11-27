@@ -19,7 +19,14 @@
  *   boom        a JSON-RPC error -32000 "boom"
  *   slow        answers after 30 seconds
  *   die         appends to the ledger, then the server exits without answering
- *   big         30000 bytes of text, 'a' then 'z' */
+ *   big         30000 bytes of text, 'a' then 'z'
+ * With FAKE_MCP_RESOURCES set it offers resources too (resources/list in two pages, an MCP App
+ * among them; resources/templates/list; resources/read):
+ *   file:///notes.txt   text "hello from a resource"
+ *   img://dot.png       a 1x1 PNG
+ *   bin://blob          5 bytes of application/octet-stream
+ *   ui://app            an MCP App (text/html;profile=mcp-app)
+ *   anything else       error -32002 "Resource not found" */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -33,7 +40,7 @@
 #include <unistd.h>
 
 static time_t deadline;
-static int modern, use_sse, stdio_mode;
+static int modern, use_sse, stdio_mode, resources;
 static const char *log_dir;
 
 static void die(const char *what) {
@@ -191,21 +198,57 @@ static char *answer(const char *body, const char *version_header, const char *se
     if (strcmp(method, "server/discover") == 0 && modern) {
         (void)snprintf(out, 65536,
                        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"supportedVersions\":[\"2026-07-28\"],"
-                       "\"capabilities\":{\"tools\":{}},\"instructions\":\"A fake server for tests.\","
+                       "\"capabilities\":{\"tools\":{}%s},\"instructions\":\"A fake server for tests.\","
                        "\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}}",
-                       id, rt);
+                       id, rt, resources ? ",\"resources\":{}" : "");
     } else if (strcmp(method, "initialize") == 0 && !modern) {
         (void)snprintf(out, 65536,
                        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-11-25\","
-                       "\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"},"
+                       "\"capabilities\":{\"tools\":{}%s},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"},"
                        "\"instructions\":\"A fake server for tests.\"}}",
-                       id);
+                       id, resources ? ",\"resources\":{}" : "");
         *session = 1;
     } else if (strcmp(method, "tools/list") == 0) {
         char cursor[64] = "";
         int second = field(body, "cursor", cursor, sizeof cursor) == 0 && strcmp(cursor, "p2") == 0;
         (void)snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"tools\":[%s]%s}}", id, rt,
                        second ? page2 : page1, second ? "" : ",\"nextCursor\":\"p2\"");
+    } else if (resources && strcmp(method, "resources/list") == 0) {
+        char cursor[64] = "";
+        int second = field(body, "cursor", cursor, sizeof cursor) == 0 && strcmp(cursor, "r2") == 0;
+        (void)snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"resources\":[%s]%s}}", id, rt,
+                       second ? "{\"uri\":\"img://dot.png\",\"name\":\"dot\",\"mimeType\":\"image/png\"},"
+                                "{\"uri\":\"ui://app\",\"name\":\"app\",\"mimeType\":\"text/html;profile=mcp-app\"}"
+                              : "{\"uri\":\"file:///notes.txt\",\"name\":\"notes\",\"mimeType\":\"text/plain\"},"
+                                "{\"uri\":\"bin://blob\",\"name\":\"blob\"}",
+                       second ? "" : ",\"nextCursor\":\"r2\"");
+    } else if (resources && strcmp(method, "resources/templates/list") == 0) {
+        (void)snprintf(out, 65536,
+                       "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"resourceTemplates\":[{\"uriTemplate\":\"file:///{path}\","
+                       "\"name\":\"files\"}]}}",
+                       id, rt);
+    } else if (resources && strcmp(method, "resources/read") == 0) {
+        char uri[256] = "";
+        (void)field(body, "uri", uri, sizeof uri);
+        if (strcmp(uri, "file:///notes.txt") == 0) {
+            (void)snprintf(out, 65536,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"contents\":[{\"uri\":\"%s\",\"mimeType\":"
+                           "\"text/plain\",\"text\":\"hello from a resource\"}]}}",
+                           id, rt, uri);
+        } else if (strcmp(uri, "img://dot.png") == 0) {
+            (void)snprintf(out, 65536,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"contents\":[{\"uri\":\"%s\",\"mimeType\":"
+                           "\"image/png\",\"blob\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==\"}]}}",
+                           id, rt, uri);
+        } else if (strcmp(uri, "bin://blob") == 0) {
+            (void)snprintf(out, 65536,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"contents\":[{\"uri\":\"%s\",\"mimeType\":"
+                           "\"application/octet-stream\",\"blob\":\"AAECAwQ=\"}]}}",
+                           id, rt, uri);
+        } else {
+            (void)snprintf(out, 65536,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32002,\"message\":\"Resource not found\"}}", id);
+        }
     } else if (strcmp(method, "tools/call") == 0) {
         char *q;
         (void)field(body, "name", name, sizeof name);
@@ -394,6 +437,7 @@ int main(int argc, char **argv) {
     socklen_t alen = sizeof addr;
     int lfd, one = 1;
     FILE *pf;
+    resources = getenv("FAKE_MCP_RESOURCES") != NULL;
     if (argc >= 5 && strcmp(argv[1], "--stdio") == 0) {
         stdio_mode = 1;
         log_dir = argv[2];

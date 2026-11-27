@@ -16,6 +16,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--exclude-tools`, `-xt` | LIST | any command | leave these tools out |
 | `--no-tools`, `-nt` | | any command | no tools |
 | `--no-builtin-tools`, `-nbt` | | any command | no built-in tools |
+| `--no-mcp` | | any command | no [MCP server](../manual/mcp.md)'s tools or resources this run |
 | `--tui-mode` | MODE | `tui` | fullscreen (the default) or regular; setting `tuiMode` |
 | `--theme`, `--use-theme` | NAME | `tui` | the colour theme for this run; setting `theme` |
 | `--json` | | `ask`, `run`, `bash`, `rewind`, listings | Pi's JSON events on stdout, or JSON output for a listing |

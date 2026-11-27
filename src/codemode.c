@@ -405,7 +405,7 @@ typedef struct {
     char ns[128];
     char *section;
     size_t cost;
-    int shown;
+    int shown, deferred; /* deferred: callable and found by searchTools, never listed (Pi) */
 } cm_entry;
 
 static int cm_by_cost(const void *a, const void *b) {
@@ -461,6 +461,7 @@ void pic_codemode_prepare(void) {
                 (void)snprintf(ents[k].section, len, "%s%s", heading, sample);
                 ents[k].name = names[i];
                 ents[k].cost = (len + CM_CHARS_PER_TOKEN - 1) / CM_CHARS_PER_TOKEN;
+                ents[k].deferred = pic_tool_deferred(d);
                 k++;
             }
         }
@@ -480,7 +481,7 @@ void pic_codemode_prepare(void) {
                 end++;
             }
             for (size_t i = g; i < end; i++) {
-                if (!ents[i].shown) {
+                if (!ents[i].shown && !ents[i].deferred) {
                     if ((long)ents[i].cost <= budget) {
                         budget -= (long)ents[i].cost;
                         ents[i].shown = 1;
@@ -881,6 +882,8 @@ static char *cm_ended(const char *why, long long started_ms, int *is_error) {
     return out;
 }
 
+/* PIC_CODEMODE, else the setting, else (Pi) on when tools wait for codemode: an MCP server's
+ * of the codemode exposure. */
 static int cm_on(void) {
     const char *env = getenv("PIC_CODEMODE");
     char *v;
@@ -889,7 +892,7 @@ static int cm_on(void) {
         return strcmp(env, "on") == 0 || strcmp(env, "true") == 0;
     }
     v = pic_setting("codemode");
-    on = v && strcmp(v, "true") == 0;
+    on = v ? strcmp(v, "true") == 0 : pic_tool_has_deferred(PIC_DEFER_CODEMODE);
     free(v);
     return on;
 }

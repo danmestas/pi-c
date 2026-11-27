@@ -51,13 +51,18 @@ typedef struct pic_tool_def pic_tool_def;
  * reaches only sessions that start after it. 0, or -1 when the table is full or DEF has no name,
  * schema or run. */
 int pic_tool_register(const pic_tool_def *def);
+/* What a deferred tool waits for (Pi's exposures): tool_search (deferred), or a codemode script
+ * (codemode). Either one reaches either kind; the kind says which of them it switches on. */
+typedef enum { PIC_DEFER_SEARCH, PIC_DEFER_CODEMODE } pic_defer_reach;
 /* Marks the registered tool DEF as deferred: it is runnable and chosen by the tool flags as any
  * tool, but its schema is left out of the tools a session declares until a tool_search call
- * returns it (src/toolsearch.c). 0, or -1 when DEF is not registered. Registering the tool again
- * (or unregistering it) clears the mark. */
-int pic_tool_defer(const pic_tool_def *def);
-/* Whether any registered tool is deferred, and the deferred tools in play, in declaration order. */
-int pic_tool_has_deferred(void);
+ * returns it (src/toolsearch.c), and codemode's description does not list it. 0, or -1 when DEF
+ * is not registered. Registering the tool again (or unregistering it) clears the mark. */
+int pic_tool_defer(const pic_tool_def *def, pic_defer_reach reach);
+/* Whether DEF is marked deferred; whether any registered tool is, waiting for REACH; and the
+ * deferred tools in play (both kinds), in declaration order. */
+int pic_tool_deferred(const pic_tool_def *def);
+int pic_tool_has_deferred(pic_defer_reach reach);
 size_t pic_toolset_deferred(const pic_tool_def **out, size_t cap);
 /* Removes the tool called NAME; 0, or -1 when there is none. */
 int pic_tool_unregister(const char *name);

@@ -59,10 +59,39 @@ Each server's tools are offered as `mcp__SERVER__TOOL`, as Pi and Claude Code na
 written for Claude Code and `--tools 'mcp__docs__*'` match them. Characters other than letters,
 digits and `_` become `_`, and a name that would be longer than 64 characters, or that two of a
 server's tools would share, ends in a short hash. They are on by default and the tool flags and
-`defaultTools` choose among them as among any tools; `--exposure hidden` leaves a server's tools
-out, and `--exposure deferred` keeps them out of requests until the model asks for them
-([deferred tools](#deferred-tools)). pic uses the tool list the server gave when it was added or
-last listed, so starting a request connects to nothing; a call connects to its server.
+`defaultTools` choose among them as among any tools. pic uses the tool list the server gave when it
+was added or last listed, so starting a request connects to nothing; a call connects to its server.
+`--no-mcp` leaves every server out of one run: no MCP tools and no resources.
+
+### Exposure
+
+A server's exposure says how the model reaches its tools:
+
+| Exposure | Its tools |
+|---|---|
+| `direct` (the default) | declared in every request, like pic's own tools |
+| `deferred` | kept out of requests until `tool_search` finds them ([deferred tools](#deferred-tools)) |
+| `codemode` | called from [codemode](codemode.md) scripts only: not declared, and not listed in codemode's description; scripts find them with `searchTools()` or `ALL_TOOLS` |
+| `hidden` | left out |
+
+`codemode-deferred` is another name for `codemode`. A server with `codemode` tools turns codemode
+on, unless the `codemode` setting or `PIC_CODEMODE` says off; one with `deferred` tools turns
+`tool_search` on. Either way codemode scripts can call both kinds, and `tool_search` can find both.
+
+Set it with `--exposure` when adding a server, or later; one tool takes its own with
+`--tool-exposure TOOL=EXPOSURE` (as often as needed) or `pic mcp exposure`, and `--unset` gives it
+back the server's. A tool may be a pattern where `*` is any characters; its exact name wins over a
+pattern, and among patterns the first one given wins:
+
+```sh
+pic mcp add gh https://example.com/mcp --exposure deferred --tool-exposure search_code=direct
+pic mcp exposure gh 'delete_*' hidden     # leave these tools out
+pic mcp exposure --unset gh 'delete_*'    # back to the server's exposure
+pic mcp exposure gh codemode              # the whole server
+```
+
+In a project's file the same is `"exposure"` and `"toolExposure": {"search_code": "direct",
+"delete_*": "hidden"}`. `pic mcp get` marks each tool whose exposure is not its server's.
 
 A call is journaled like any tool call, and PreToolUse and PostToolUse hooks, required ones
 included, run on it ([hooks](hooks.md)). A tool the server marks read-only runs again if pic
@@ -97,6 +126,23 @@ finished is not.
 Under the `offline` setting MCP servers are still called: a server is something you added, not a
 request pic makes on its own.
 
+## Resources
+
+A server may offer resources: files, records or pages it shares by URI. pic asks each server for
+them when it is added or listed, and while an enabled server that is not `hidden` has some, the
+model gets three more tools, which Pi and Codex give it too:
+
+- `list_mcp_resources` lists resources as JSON, `{"resources": [{"server", "uri", "name", ...}]}`.
+  With `server` it lists one page of that server's, and `cursor` (the page's `nextCursor`) the
+  next; without, every page of every server, with `errors` naming a server that could not answer.
+- `list_mcp_resource_templates` lists the URI templates for resources a server does not list.
+- `read_mcp_resource` reads one by `server` and `uri`. Text reaches the model as text and an
+  image as an image; other binary content is named with its type and size, not shown.
+
+They take the widest exposure among those servers: `direct`, else `deferred`, else `codemode`.
+They change nothing, so they are read-only for a [permission mode](permissions.md) and run again
+after a crash. A server's apps (`ui://` resources) are left out, since pic does not show them.
+
 ## A project's servers
 
 In a [trusted](prompts-and-skills.md#trust) workspace pic also reads the project's own servers from
@@ -116,17 +162,21 @@ A project's server is listed, and its tools saved for that workspace, by `pic mc
 `/mcp` in the terminal interface shows the servers in the settings panel's frame: those that need
 attention first, then the connected ones with their tool count and MCP revision, then those turned
 off. Opening it connects to each server again in the background, and the rows change as they
-answer. Enter lists the selected server's tools, `r` reconnects every server, `e` turns one off or
-on (its tools leave or join requests from the next one), `d` removes one after `y`, and `a` (or the
-last row) puts `/mcp add ` in the editor: `/mcp add` takes the same arguments as `pic mcp add` and
-waits while it connects.
+answer. Enter lists the selected server's tools with their exposure, where `e` leaves one out or
+offers it again and Esc goes back; `r` reconnects every server, `e` turns one off or on (its tools
+leave or join requests from the next one), `d` removes one after `y`, and `a` (or the last row) puts
+`/mcp add ` in the editor: `/mcp add` takes the same arguments as `pic mcp add` and waits while it
+connects.
 
 ## Commands
 
 - `pic mcp list` connects to each server, lists its tools again and prints its state; it exits 1
   when a server is not connected.
-- `pic mcp get NAME` shows a server: its address, the names of its sealed headers, its revision and
-  its tools, with what happens to each after a crash.
+- `pic mcp get NAME` shows a server: its address, the names of its sealed headers, its revision,
+  whether it has resources, and its tools, with what happens to each after a crash and any
+  exposure of its own.
+- `pic mcp exposure SERVER [TOOL] EXPOSURE` sets a server's exposure or one tool's, and `pic mcp
+  exposure --unset SERVER [TOOL]` takes it back; a project's server is set in its file.
 - `pic mcp remove NAME` forgets a server and its sealed values.
 - `pic mcp call SERVER TOOL '{"arg":...}'` calls a tool directly and prints its result, to try a
   server out. It is not journaled.

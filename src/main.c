@@ -3754,11 +3754,12 @@ usage_err:
     return -1;
 }
 
-/* Pi's tool selection options: --no-tools (-nt) 1, --no-builtin-tools (-nbt) 2 take no value;
- * --tools (-t) 1 and --exclude-tools (-xt) 2 take a comma list. */
+/* Pi's tool selection options: --no-tools (-nt) 1, --no-builtin-tools (-nbt) 2 and --no-mcp 3
+ * take no value; --tools (-t) 1 and --exclude-tools (-xt) 2 take a comma list. */
 static int tool_switch(const char *a) {
     return strcmp(a, "--no-tools") == 0 || strcmp(a, "-nt") == 0 ? 1
            : strcmp(a, "--no-builtin-tools") == 0 || strcmp(a, "-nbt") == 0 ? 2
+           : strcmp(a, "--no-mcp") == 0                                     ? 3
                                                                              : 0;
 }
 
@@ -4448,6 +4449,7 @@ static const pic_rpc_command *const rpc_commands[] = {
     &pic_proc_start_rpc,  &pic_proc_end_rpc,    &pic_get_endpoints_rpc, &pic_add_endpoint_rpc, &pic_remove_endpoint_rpc,
     &pic_refresh_endpoints_rpc, &pic_get_mcp_servers_rpc, &pic_add_mcp_server_rpc,
     &pic_remove_mcp_server_rpc, &pic_refresh_mcp_servers_rpc, &pic_set_mcp_server_enabled_rpc,
+    &pic_set_mcp_tool_exposure_rpc,
     &pic_get_wakes_rpc, &pic_create_wake_rpc, &pic_pause_wake_rpc, &pic_resume_wake_rpc,
     &pic_stop_wake_rpc, &pic_pause_wakes_rpc, &pic_approve_wake_rpc, &pic_decline_wake_rpc, &pic_set_codemode_rpc,
     &pic_get_asks_rpc, &pic_answer_ask_rpc, &pic_get_permission_mode_rpc, &pic_set_permission_mode_rpc};
@@ -4703,7 +4705,7 @@ int main(int argc, char **argv) {
     size_t system_nappend = 0;
     char *print_argv[] = {"ask", NULL};
     const char *tools_opt = NULL, *exclude_opt = NULL;
-    int no_tools_opt = 0, no_builtin_opt = 0;
+    int no_tools_opt = 0, no_builtin_opt = 0, no_mcp_opt = 0;
     /* A codemode script's worker: no environment, no journal, descriptor 3 its socket (codemode.c). */
     if (argc == 2 && strcmp(argv[1], "__codemode-worker") == 0) {
         return pic_codemode_worker();
@@ -4780,10 +4782,8 @@ int main(int argc, char **argv) {
             hold_key_failures_opt = 1;
         } else if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 || strcmp(argv[i], "--commands") == 0) {
             *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &main_commands) = 1;
-        } else if (tool_switch(argv[i]) == 1) {
-            no_tools_opt = 1;
         } else {
-            no_builtin_opt = 1;
+            *(tool_switch(argv[i]) == 1 ? &no_tools_opt : tool_switch(argv[i]) == 2 ? &no_builtin_opt : &no_mcp_opt) = 1;
         }
         i++;
     }
@@ -4833,7 +4833,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (tool_switch(argv[i])) {
-            *(tool_switch(argv[i]) == 1 ? &no_tools_opt : &no_builtin_opt) = 1;
+            *(tool_switch(argv[i]) == 1 ? &no_tools_opt : tool_switch(argv[i]) == 2 ? &no_builtin_opt : &no_mcp_opt) = 1;
             i++;
             continue;
         }
@@ -5020,7 +5020,6 @@ int main(int argc, char **argv) {
             fprintf(stderr, "pic: %s\n", err);
             return 2;
         }
-        pic_codemode_prepare(); /* its description lists the tools now in play */
     }
     if (main_commands && (!json_events || i >= argc || (strcmp(argv[i], "ask") != 0 && strcmp(argv[i], "run") != 0))) {
         fputs("pic: --commands takes Pi's command lines on stdin for ask or run, with --json\n", stderr);
@@ -5183,8 +5182,11 @@ int main(int argc, char **argv) {
         }
         workspace = cwd;
     }
-    (void)pic_mcp_register(workspace); /* the MCP servers' tools, from their saved lists (mcp.c) */
+    if (!no_mcp_opt) {
+        (void)pic_mcp_register(workspace); /* the MCP servers' tools, from their saved lists (mcp.c) */
+    }
     (void)pic_tool_register(&pic_toolsearch_tool); /* on when some of those are deferred (toolsearch.c) */
+    pic_codemode_prepare(); /* its description and catalog: the tools now in play, MCP's included */
     pic_inbox_starter(pic_peer_wake, workspace); /* a prompt sent as a run let go gets the next run */
     /* A missing workspace would otherwise be recorded as a permanent tool error. */
     if (stat(workspace, &st) != 0 || !S_ISDIR(st.st_mode)) {
@@ -5325,6 +5327,7 @@ int main(int argc, char **argv) {
         t.exclude_tools = exclude_opt;
         t.no_tools = no_tools_opt;
         t.no_builtin_tools = no_builtin_opt;
+        t.no_mcp = no_mcp_opt;
         t.permission_mode = permission_opt;
         t.key = key_opt;
         t.model_named = model_flag != NULL;
