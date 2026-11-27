@@ -7,6 +7,7 @@
 
 #include <stddef.h>
 #include <signal.h>
+#include <sys/socket.h>
 
 /* Set by pic's SIGINT handler (Ctrl-C): network waits give up with
  * "interrupted" and a running command is aborted. */
@@ -44,6 +45,18 @@ int pic_net_write(pic_net *n, const void *bytes, size_t len);
 /* > 0 bytes read, 0 at a clean end of stream, -1 on error. */
 long pic_net_read(pic_net *n, void *bytes, size_t cap);
 void pic_net_close(pic_net *n);
+
+/* Web mode, for a fetch of a URL the model names: plain http is allowed to any host, and a
+ * connection is made only to a public address, the one checked being the one connected to (so a
+ * name that resolves to a private address, or to one after a redirect, is refused). Off by
+ * default. LOOPBACK_PORT, when above 0, is the one loopback port a test may reach. */
+void pic_net_web(pic_net *n, int on, int loopback_port);
+/* Whether SA (an IPv4 or IPv6 address) is a public one: not private, loopback, link-local,
+ * carrier-grade NAT, multicast, documentation or reserved, nor an IPv6 form of one (mapped,
+ * NAT64, 6to4). */
+int pic_net_addr_public(const struct sockaddr *sa);
+/* The last connect was refused for its address, not for a failure of the network. */
+int pic_net_refused(const pic_net *n);
 
 /* What failed, for a message. */
 const char *pic_net_error(const pic_net *n);

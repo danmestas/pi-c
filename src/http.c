@@ -302,7 +302,8 @@ static void wipe(char *p, size_t n) {
     }
 }
 
-/* Splits https://host[:port]/path. 0 or -1. */
+/* Splits https://host[:port]/path (host may be a bracketed IPv6 address, kept without the
+ * brackets). 0 or -1. */
 static int parse_url(const char *url, int *tls, char *host, size_t hcap, int *port, const char **path) {
     const char *h, *end, *colon;
     size_t hn;
@@ -317,8 +318,18 @@ static int parse_url(const char *url, int *tls, char *host, size_t hcap, int *po
     if (!end) {
         return -1;
     }
-    colon = memchr(h, ':', (size_t)(end - h));
-    hn = (size_t)((colon ? colon : end) - h);
+    if (*h == '[') {
+        const char *close = memchr(h, ']', (size_t)(end - h));
+        if (!close || (close[1] != ':' && close + 1 != end)) {
+            return -1;
+        }
+        colon = close[1] == ':' ? close + 1 : NULL;
+        hn = (size_t)(close - h - 1);
+        h++;
+    } else {
+        colon = memchr(h, ':', (size_t)(end - h));
+        hn = (size_t)((colon ? colon : end) - h);
+    }
     if (hn == 0 || hn >= hcap) {
         return -1;
     }
@@ -339,13 +350,19 @@ static int parse_url(const char *url, int *tls, char *host, size_t hcap, int *po
 static int request(pic_net *net, const char *method, const char *url, const char *const *headers, size_t nheaders,
                    const char *body_bytes, size_t body_len, pic_http_resp *r, int idle_seconds, int deadline_seconds,
                    char *err, size_t errcap) {
-    char host[256], *req, buf[16384];
+    char host[256], hostline[300], *req, buf[16384];
     const char *path;
     int tls, port, rc = -1, typed = 0;
     size_t cap = 512 + strlen(url), len;
     if (parse_url(url, &tls, host, sizeof host, &port, &path) != 0) {
         (void)snprintf(err, errcap, "unsupported URL");
         return -1;
+    }
+    /* The Host header: the name as the URL had it, with the port when it is not the scheme's own. */
+    (void)snprintf(hostline, sizeof hostline, strchr(host, ':') ? "[%s]" : "%s", host);
+    if (port != (tls ? 443 : 80)) {
+        size_t hl = strlen(hostline);
+        (void)snprintf(hostline + hl, sizeof hostline - hl, ":%d", port);
     }
     for (size_t i = 0; i < nheaders; i++) {
         cap += strlen(headers[i]) + 2;
@@ -361,10 +378,10 @@ static int request(pic_net *net, const char *method, const char *url, const char
     len = body_bytes ? (size_t)snprintf(req, cap,
                                         "%s %s HTTP/1.1\r\nHost: %s\r\n%s"
                                         "Content-Length: %zu\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-                                        method, path, host, typed ? "" : "Content-Type: application/json\r\n", body_len)
+                                        method, path, hostline, typed ? "" : "Content-Type: application/json\r\n", body_len)
                      : (size_t)snprintf(req, cap,
                                         "%s %s HTTP/1.1\r\nHost: %s\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-                                        method, path, host);
+                                        method, path, hostline);
     for (size_t i = 0; i < nheaders; i++) {
         size_t hl = strlen(headers[i]);
         memcpy(req + len, headers[i], hl);
