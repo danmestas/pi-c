@@ -1,6 +1,7 @@
 # pic verified on Linux (gcc and glibc): the full suite nightly and on demand, reported but not
-# required; the Mac's ci/test.yml stays the landing check. It names no host: Quarry's routing picks
-# the Linux runner. The musl build joins it with #10.
+# required; the Mac's ci/test.yml stays the landing check. quarry_pool sends it to the Linux runner
+# only. The musl build joins it with #10.
+quarry_pool: linux
 on:
   schedule:
     - cron: "17 3 * * *"
