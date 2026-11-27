@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-27
+
+- A conversation you archived and then deleted now shows in a paired phone's Recently deleted, and comes back archived when you restore it.
+
 ## 2026-11-26
 
 - Tapping "Earlier messages" on a long conversation no longer freezes `pic remote` for every phone: the phone can ask for a page of at most 200 earlier entries at a time, posting to the relay happens off the main loop so a slow connection never stops it answering, and the processes it starts for phone requests no longer pile up as defunct.
