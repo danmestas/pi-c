@@ -6918,18 +6918,17 @@ static void ask_tick(app *a) {
         return;
     }
     a->ask_at = now_ms();
-    if ((data = cl_ask("get_permission_mode", NULL, NULL, 0))) { /* for the footer; a phone may change it */
-        char *mode = jget(a, data, "$.permissionMode");
-        (void)snprintf(a->perm, sizeof a->perm, "%s", mode ? mode : "");
-        (void)snprintf(a->perm_conv, sizeof a->perm_conv, "%s", a->conversation);
-        free(mode);
-        free(data);
-    }
     m = cl_member("session", a->conversation);
     data = m ? cl_ask("get_asks", m, NULL, 0) : NULL;
     free(m);
     if (!data) {
         return;
+    }
+    { /* the conversation's permission mode comes with its asks, for the footer; a phone may change it */
+        char *mode = jget(a, data, "$.permissionMode");
+        (void)snprintf(a->perm, sizeof a->perm, "%s", mode ? mode : "");
+        (void)snprintf(a->perm_conv, sizeof a->perm_conv, "%s", a->conversation);
+        free(mode);
     }
     for (int i = 0; i < 100; i++) {
         char *id, *kind, *title, *wake, *body;

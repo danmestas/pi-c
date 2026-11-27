@@ -212,8 +212,10 @@ int pic_perm_copy(pic_store *s, const char *from, const char *to) {
         return 0;
     }
     if (sqlite3_prepare_v2(s->db,
+                           /* the source's mode as it reads: allow when it has no row */
                            "INSERT OR REPLACE INTO pic_permission(session_id, mode, allowed, updated_ms)"
-                           " SELECT ?2, mode, allowed, ?3 FROM pic_permission WHERE session_id = ?1",
+                           " SELECT ?2, coalesce((SELECT mode FROM pic_permission WHERE session_id = ?1), 'allow'),"
+                           " coalesce((SELECT allowed FROM pic_permission WHERE session_id = ?1), '[]'), ?3",
                            -1, &q, NULL) != SQLITE_OK) {
         return perm_sql_fail(s);
     }
@@ -476,8 +478,9 @@ static int perm_read_only(const pic_tool_def *def, const char *tool) {
         while (n && p[n - 1] == ' ') {
             n--;
         }
-        if (n > 1 && p[n - 1] == '*') { /* a prefix; "*" alone names nothing */
-            yes = strncmp(tool, p, n - 1) == 0;
+        if (n > 1 && p[n - 1] == '*') { /* a whole server: mcp__NAME__*, which names no other server's tools */
+            yes = n >= 3 && strncmp(p + n - 3, "__", 2) == 0 && n - 1 > 5 && strncmp(tool, p, n - 1) == 0 &&
+                  !strstr(tool + n - 1, "__");
         } else if (n && p[n - 1] != '*') {
             yes = strlen(tool) == n && strncmp(tool, p, n) == 0;
         }
@@ -505,7 +508,7 @@ static int perm_refused(pic_store *s, const pic_perm_call *c, int read_only, cha
 int pic_perm_gate(pic_store *s, const pic_perm_call *c, char **reason) {
     char id[PIC_ASK_ID_LEN + 1], mode[16], state[16] = "", *value = NULL;
     const pic_tool_def *def = pic_tool_named(c->tool);
-    int found, need = 0, rc, read_only = perm_read_only(def, c->tool);
+    int found, need = 0, rc, read_only = 0;
     *reason = NULL;
     if ((found = perm_find(s, c->key, id)) < 0) {
         return -1;
@@ -515,6 +518,7 @@ int pic_perm_gate(pic_store *s, const pic_perm_call *c, char **reason) {
         if (!def || !pic_toolset_on(c->tool)) {
             return 0; /* it answers "Tool X not found" */
         }
+        read_only = perm_read_only(def, c->tool);
         if ((rc = perm_refused(s, c, read_only, reason)) != 0) {
             return rc;
         }
@@ -561,6 +565,9 @@ int pic_perm_gate(pic_store *s, const pic_perm_call *c, char **reason) {
         return -1;
     }
     pic_fault("perm_ask");
+    if (found) { /* a replay: the tool's kind was not read above */
+        read_only = perm_read_only(def, c->tool);
+    }
     if (strcmp(state, "answered") == 0 && value && strncmp(value, "\"Allow", 6) == 0 &&
         (rc = perm_refused(s, c, read_only, reason)) != 0) { /* the mode became read-only meanwhile */
         free(value);

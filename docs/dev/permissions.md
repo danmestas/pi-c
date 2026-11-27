@@ -44,8 +44,9 @@ whether one allowed with none asking. The gate decides, in order:
    `allow` never; a tool in the conversation's `allowed` runs without asking.
 
 `read_only` is set for read, grep, find, ls and tool_search. An MCP tool is never read-only by its
-server's `readOnlyHint`; the setting `readOnlyTools`, read at each call (MCP tool names, or
-prefixes ending in `*`; `*` alone names nothing), makes an MCP tool count as read-only. It never
+server's `readOnlyHint`; the setting `readOnlyTools`, read at each call, makes an MCP tool count as
+read-only: an entry is a tool's full name or a whole server, `mcp__NAME__*`, which matches only
+that server's tools (the rest of the name has no `__`); any other `*` names nothing. It never
 changes pic's own tools. codemode is not
 read-only: it asks itself, and each call it makes goes through the gate again.
 
@@ -68,8 +69,9 @@ line on stderr; a withdrawn one skips. Ctrl-C while waiting withdraws the ask an
 request. The call stays an `intent` effect the whole time: nothing outside the journal is touched
 before the answer.
 
-A fork (`fork_session` in loop.c: `/fork`, `/tree`, a rewind into a branch) copies the row
-(`pic_perm_copy`) in the fork's transaction.
+A fork (`fork_session` in loop.c: `/fork`, `/tree`, a rewind into a branch) writes the source's
+mode as it reads, `allow` when it has no row, and its allowed tools (`pic_perm_copy`) in the fork's
+transaction, so the setting's default never applies to a fork.
 
 `pic_permission_key(key, session_id, answer, created_ms)`, made with the table, keeps a phone's
 `set_permission_mode` under its `rc:DEVICE:KEY`: the first command with the key sets the mode and
@@ -80,7 +82,7 @@ the mode was changed elsewhere.
 
 | Client | Shows | Changes |
 |---|---|---|
-| terminal | the footer's mode (read with the asks, every 2 s); the call's ask as `OV_ASK` | `/permissions MODE`; before a conversation exists, the next request's `--permission-mode` |
+| terminal | the footer's mode (`permissionMode` in the `get_asks` reply it polls every 2 s, one call); the call's ask as `OV_ASK` | `/permissions MODE`; before a conversation exists, the next request's `--permission-mode` |
 | RPC | `get_permission_mode` | `set_permission_mode` |
 | `pic remote` | `permissionMode` in `get_state`, and in a `sessions` row when not `allow`; `permissions` in `features` | `set_permission_mode`, a job on the conversation's lane |
 | hooks | `permission_mode` in Claude Code's names (`bypassPermissions`, `default`, `plan`) | |

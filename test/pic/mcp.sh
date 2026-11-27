@@ -129,7 +129,15 @@ pic run --script "$T/s1p" > /dev/null 2> "$T/e" || fail "readOnlyTools run: $(ca
 "$PIC" settings --unset readOnlyTools > /dev/null
 [ "$("$SQLITE3" "$DB" "SELECT state, is_error FROM pic_effect WHERE tool = 'mcp__cur__echo'")" = "done|0" ] ||
     fail "readOnlyTools: the listed tool: $("$SQLITE3" "$DB" 'SELECT state, result FROM pic_effect')"
-printf 'PASS: an MCP tool is read-only for a permission mode only when readOnlyTools names it\n'
+# a prefix names a whole server, ending at its __: mcp__cu* and mcp__cur* name nothing
+fresh
+"$PIC" settings readOnlyTools 'mcp__cu*, mcp__cur*, *' > /dev/null
+pic --permission-mode read-only submit job 'echo, half named' > /dev/null
+pic run --script "$T/s1p" > /dev/null 2> "$T/e" || fail "readOnlyTools prefix run: $(cat "$T/e")"
+"$PIC" settings --unset readOnlyTools > /dev/null
+"$SQLITE3" "$DB" "SELECT result FROM pic_effect WHERE tool = 'mcp__cur__echo'" | grep -qF 'read-only' ||
+    fail "readOnlyTools prefix: a partial server name counted: $("$SQLITE3" "$DB" 'SELECT state, result FROM pic_effect')"
+printf 'PASS: an MCP tool is read-only for a permission mode only when readOnlyTools names it or its whole server\n'
 
 # ---- errors, a timeout, a dying server and a long answer -----------------------------------------
 fresh

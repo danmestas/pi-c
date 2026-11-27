@@ -24,7 +24,7 @@ pid=
 pids= # every pic this script starts in the background, killed on the way out
 cleanup() {
     [ -n "$spid" ] && kill "$spid" 2>/dev/null
-    for p in $pids; do kill -9 "$p" 2>/dev/null; done
+    for p in $pids; do kill -9 "$p" 2>/dev/null || :; done
     rm -rf -- "$T"
 }
 trap cleanup EXIT HUP INT TERM ALRM
@@ -109,8 +109,20 @@ pic ask 'go' > /dev/null 2> "$T/err" || fail "allow: $(cat "$T/err")"
 [ "$(q 'SELECT count(*) FROM pic_permission')" = 0 ] || fail "allow: a row: $(q 'SELECT * FROM pic_permission')"
 printf '{"id":"g","type":"get_permission_mode"}\n' | pic --mode rpc --session "$(sid)" > "$T/rpc.out" 2> "$T/err" || fail "allow: rpc: $(cat "$T/err")"
 grep -qF '"data":{"permissionMode":"allow","allowed":[]}' "$T/rpc.out" || fail "allow: get_permission_mode: $(cat "$T/rpc.out")"
+printf '{"id":"a","type":"get_asks"}\n' | pic --mode rpc --session "$(sid)" > "$T/rpc.out" 2> "$T/err" || fail "allow: get_asks: $(cat "$T/err")"
+grep -qF '"data":{"asks":[],"permissionMode":"allow"}' "$T/rpc.out" || fail "allow: get_asks carries no mode: $(cat "$T/rpc.out")"
+# a fork of a conversation with no row is allow too, not the setting's default
+SRC=$(sid)
+"$PIC" settings permissionMode read-only > /dev/null
+FORK0=$(pic fork "$SRC")
+restart "sse:$T/bash.sse" "sse:$S/text.sse"
+env PIC_TEST_PERM_EXPIRY_MS=3000 "$PIC" --db "$DB" --workspace "$WS" ask --session "$FORK0" 'on the fork' > /dev/null 2> "$T/err" || fail "allow fork: $(cat "$T/err")"
+"$PIC" settings permissionMode allow > /dev/null
+[ "$(q "SELECT mode FROM pic_permission WHERE session_id = '$FORK0'")" = allow ] || fail "allow fork: its mode: $(q 'SELECT * FROM pic_permission')"
+[ "$(ran)" = 2 ] || fail "allow fork: the command did not run"
+q "DELETE FROM pic_permission"
 rm -f "$LEDGER"
-printf 'PASS: allow asks nothing and keeps no row\n'
+printf 'PASS: allow asks nothing and keeps no row; a fork of it is allow whatever the setting says\n'
 
 # ask-all: the call asks, a select keyed by its effect; Allow runs it once.
 serve "sse:$T/bash.sse" "sse:$S/text.sse"

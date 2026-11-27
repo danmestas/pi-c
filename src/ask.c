@@ -9,6 +9,7 @@
 
 #include "ask.h"
 #include "net.h"
+#include "perm.h"
 #include "platform.h"
 #include "wake.h"
 
@@ -519,16 +520,24 @@ static int rpc_get_asks(pic_rpc_call *c) {
             return -1;
         }
         c->err[0] = '\0';
-        c->data = strdup("{\"asks\":[]}");
+        c->data = strdup(every ? "{\"asks\":[]}" : "{\"asks\":[],\"permissionMode\":\"allow\"}");
         return c->data ? 0 : -1;
     }
     list = pic_ask_list(&s, every ? NULL : which, -1, 100);
     if (!list) {
         (void)snprintf(c->err, sizeof c->err, "%s", s.err);
-    } else {
-        size_t n = strlen(list) + 16;
+    } else { /* one conversation's: its permission mode too, so a client polls once (perm.h) */
+        char mode[16] = "";
+        size_t n = strlen(list) + 64;
+        if (!every && pic_perm_get(&s, which, mode, sizeof mode) != 0) {
+            mode[0] = '\0';
+        }
         if ((c->data = malloc(n))) {
-            (void)snprintf(c->data, n, "{\"asks\":%s}", list);
+            if (mode[0]) {
+                (void)snprintf(c->data, n, "{\"asks\":%s,\"permissionMode\":\"%s\"}", list, mode);
+            } else {
+                (void)snprintf(c->data, n, "{\"asks\":%s}", list);
+            }
         }
     }
     free(list);

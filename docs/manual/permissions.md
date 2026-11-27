@@ -13,10 +13,10 @@ conversation: it survives a restart, and every terminal and phone sees the same 
 
 Reading, searching and listing (`read`, `grep`, `find`, `ls` and `tool_search`) never ask. An MCP
 tool counts as changing things, even when its server says it only reads, unless you name it in the
-setting `readOnlyTools`: a comma list of MCP tool names, or prefixes ending in `*`, such as
-`pic settings readOnlyTools 'mcp__docs__*'`. A tool named there is treated as read-only in every
-mode from its next call. It names MCP tools only: pic's own tools keep their kind, and `*` alone
-names nothing.
+setting `readOnlyTools`: a comma list of MCP tool names, or whole servers as `mcp__SERVER__*`,
+such as `pic settings readOnlyTools 'mcp__docs__*'`. A tool named there is treated as read-only in
+every mode from its next call. It names MCP tools only: pic's own tools keep their kind, and any
+other `*` (`*` alone, `mcp__do*`) names nothing.
 
 ## Choosing a mode
 
