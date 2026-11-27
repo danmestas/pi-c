@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-26
 
+- Tapping "Earlier messages" on a long conversation no longer freezes `pic remote` for every phone: the phone can ask for a page of at most 200 earlier entries at a time, posting to the relay happens off the main loop so a slow connection never stops it answering, and the processes it starts for phone requests no longer pile up as defunct.
 - Attach files to a message from a paired phone: they go into the workspace's `.pic/uploads` folder and the message names them.
 - A paired phone can see the conversations you deleted, restore one, or purge one for good.
 - `pic endpoints add NAME URL --basic` (and Tab at the key line in the picker's "Add an endpoint") saves a server that takes only HTTP Basic: the user and password are typed with echo off or read as two lines of stdin, sealed under the endpoint's name, sent as `Authorization: Basic` with the model fetch and every request, and shown as "user NAME, password set", never the secret.

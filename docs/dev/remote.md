@@ -30,14 +30,34 @@ exits. When the store has no key yet it refuses and tells the user to pair first
 
 ## Process model
 
-One loop, one stream thread and `RMT_WORKERS` (4) workers. The stream thread reads the relay's up
-stream and writes whole records to a pipe; it never touches SQLite. The loop owns the sessions,
+One loop, one stream thread, `RMT_WORKERS` (4) workers and `RMT_POSTERS` (2) posters. The stream
+thread reads the relay's up stream and writes whole records to a pipe; it never touches SQLite. The
+loop owns the sessions,
 the devices, the lanes and the posts, and it never calls SQLite on a journal, nor on the user
 database but for one setting a phone's pairing offer reads (`remote.phonePairing`; a read WAL does
-not block): it does the stream pipe, Noise, posting, timers, presence, pings, pairing, the live file, the status
-file, forking a prompt's or a compaction's child, and the watchdog. A session is confirmed by the
+not block): it does the stream pipe, Noise, the lanes, timers, presence, pings, pairing, the live file, the status
+file, forking a prompt's or a compaction's child, and the watchdog. It makes no call to the relay
+but pairing's and unpairing's few (a channel made or deleted, a last word to a phone). A session is confirmed by the
 first message that verifies. Nothing is persisted but rows: no cursor, no session. A restart
 reconnects and each phone resyncs from its own cursor.
+
+## Posting
+
+Records are sealed on the loop, in the order its messages go, onto the device's lane; the posters
+send them (`rmt_lane_post`, `rmt_poster`). A lane has at most one post with them at a time
+(`inflight`), its first 32 records or 256 KiB, kept at the front of the queue until the answer
+comes back on the loop (`rmt_posts_apply`): a 2xx takes them off, a 404 or 401 drops the lane, any
+other answer or none tries again a second later. So one phone's records reach the relay in order,
+and records the loop added meanwhile go in the next post. Each poster has its own connection; the
+first takes the oldest post, the second only posts of 16 KiB or less (`RMT_POST_SMALL`), so a pong
+or an answer to one phone never waits behind another phone's large page. A lane whose front is
+taken another way (a post made on the loop, an unpair) raises its `epoch`, and an older answer is
+not applied; a record that goes twice is a replay the phone drops. The stream's acknowledgement on
+its own (`GET /v1/m/M/c`) is a poster's post too, one at a time; each post carries `Pic-Ack`, and
+`acked` is the highest id the relay took. A follow's next page waits until less than a post's
+worth waits on its lane, so a long history does not pile up past the 30 s a record may wait. When
+no poster thread will start, `pic remote` says so once and posts on the loop, as before
+(`PIC_TEST_RC_NO_POSTER` forces that in dev builds).
 
 ## Jobs
 
@@ -70,12 +90,19 @@ byte on a pipe in the loop's `select`.
 - **Children.** A child forked while workers run may find the allocator's or SQLite's locks held,
   so it calls only async-signal-safe functions before `exec` (`sigaction`, `setsid`, `dup2`,
   `close`, `fork`, `waitpid`, `execve`); everything it needs is made before the fork. SQLite is
-  built `SQLITE_THREADSAFE=1`, and no connection is used by two threads at once.
+  built `SQLITE_THREADSAFE=1`, and no connection is used by two threads at once. Every child is
+  waited for: a prompt's runs the submit, then forks `pic run` and exits, so the request is a
+  grandchild that init reaps; a compaction's is waited for by its command. A child whose command
+  is dropped first (a prompt's once its request is admitted, any of an unpaired phone) goes on a
+  list each tick waits for (`rmt_reap`), and a restart waits until that list is empty. It waits
+  for its own children by pid, never for any child (`waitpid(-1)`), which would take a status
+  that code on a worker waits for.
 - **Ticks.** Each open journal gets a tick job at most every `RMT_TICK_JOB_MS` (100 ms): the
   follow passes of the phones following it, its part of the list while a phone wants the list, the
   inbox rows and admissions its commands wait on, ended requests, loops and questions to notify.
-  Each second a keeping job lets a journal go for a newer pic, opens it again or updates an older
-  pic's, and a user job reads the devices and the workspace registry when the
+  Each second a keeping job lets a journal go for a newer pic (once no command, half message or
+  owed answer is in hand, `rmt_journals_quiet`; records on their way to the relay do not hold it),
+  opens it again or updates an older pic's, and a user job reads the devices and the workspace registry when the
   database changed. A record on a channel no device has is kept until that read (a phone paired a
   moment ago).
 - **Follows.** The loop holds a device's follow only as a handle; it gives one it lets go of back
@@ -232,10 +259,20 @@ after it means the retry is recognised: delivered once either way.
 
 ## Scrolling back
 
-Every mark of a follow carries `earlier`: computed once at the `sync` (`rmt_earlier`), the seq
-before the first entry of the oldest of the `RMT_EARLIER` (5) requests that have an entry at or
-before where the follow starts. A sync from it shows them; the page keeps showing its old entries
-until that sync's first mark (`Replica.rewind`).
+A `fetch` is one job on the conversation's lane (`rmt_fetchjob`): the seq before the last `limit`
+(at most `RMT_PAGE`) entries before `before`, fewer when their bodies (a person's twice, each at
+most the 256 KiB an event is elided at) pass `RMT_FETCH_BYTES` (2 MiB), one at least, so one page
+never floods its lane; then one pass from there that stops before `before`
+(`pic_follow_page`, a follow's pass with an upper bound, kept by no one), its events under the
+fetch's key, then the end with the first entry sent and whether any is older. A request that goes
+on at `before` is left open, as a capped pass leaves it. The work is the page, whatever the
+conversation's length.
+
+Every mark of a follow still carries `earlier`: computed once at the `sync` (`rmt_earlier`), the
+seq before the first entry of the oldest of the `RMT_EARLIER` (5) requests that have an entry at or
+before where the follow starts. A sync from it shows them and everything after again, for pages
+from before `fetch`; the page keeps showing its old entries until that sync's first mark
+(`Replica.rewind`).
 
 ## The pairing channel
 
@@ -285,6 +322,13 @@ by `pic remote` itself does not change its own `data_version`, so it reads the t
   service on loopback (`test/pic/fake_server.c`), and `PIC_TEST_RC_PUSH_GAP_MS` shortens the 30 s
   between notifications; `fake_phone pushkeys` subscribes and `fake_phone pushread` decrypts a push
   as the browser would.
+- The test relay's `/_test/slow?BPS` takes and answers each post to a down lane as over a link of
+  BPS bytes a second. `remote.sh` pages back a 5,000-entry conversation through it, a replay from
+  `earlier` and five fetches, while a second phone pings every quarter second, each answered within
+  a second; checks each page holds exactly the entries before its `before`, a limit over 200 is
+  held to 200, entries of 200 KB go about ten a page, a fetch without a key is refused, the first
+  page says there is no more, and with no poster thread the loop posts; and, after phone-started requests, that
+  `pic remote` has no defunct child.
 - `PIC_TEST_RC_JOB_MS="TEXT:MS"` sleeps MS in every job whose name has TEXT (a slow disk), and
   `PIC_TEST_RC_SLOW_PHASE` sleeps once in a job as in a loop phase. `remote.sh` queues 200
   commands behind slow jobs and checks that pings are answered within a second, each command once

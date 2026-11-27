@@ -827,7 +827,21 @@ bg $RP
 await "$RO" 'pic remote: connected'
 cur=$(q "SELECT value FROM pic_meta WHERE key='schema_version'")
 q "DROP TABLE pic_verdict; UPDATE pic_meta SET value='18' WHERE key='schema_version'"
-pic check > /dev/null 2> "$T/yield.err" || fail "yield: not migrated: $(cat "$T/yield.err")"
+# A phone pinging all along over a slow link keeps a post on its way to the relay at every tick:
+# that holds no journal, so it does not hold up the yield.
+{
+    printf 'send {"type":"ping"}\nexpect {"type":"pong"}\nmark yield-go\n'
+    k=0
+    while [ $k -lt 300 ]; do printf 'send {"type":"ping"}\nsleep 50\n'; k=$((k + 1)); done
+} > "$T/yieldping.script"
+rm -f "$T/ph1/yield-go"
+script "$T/ph1" < "$T/yieldping.script"
+YP=$PR
+i=0; until [ -e "$T/ph1/yield-go" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "yield: the phone did not start"; sleep 0.05; done
+ctl "slow?500"
+pic check > /dev/null 2> "$T/yield.err" || { ctl "slow?0"; fail "yield: not migrated: $(cat "$T/yield.err")"; }
+ctl "slow?0"
+done_ok $YP "yield: the pinging phone"
 [ "$(q "SELECT value FROM pic_meta WHERE key='schema_version'")" = "$cur" ] || fail "yield: version not $cur"
 await "$RO" "pic remote: let go of "
 await "$RO" "pic remote: serving "
@@ -2031,6 +2045,171 @@ sed -e "s|$DB|/Users/me/.pic/journal.db|g" -e "s|$SIDL|c1a0b7e4|g" -e "s|$DEV1B|
 [ -z "${PIC_UPDATE_FIXTURES:-}" ] || { mkdir -p "$(dirname "$FXD")" && cp "$T/asks.json" "$FXD"; }
 cmp -s "$T/asks.json" "$FXD" || fail "asks fixture: pic's records differ from test/pic/remote-asks.json (PIC_UPDATE_FIXTURES=1 rewrites it): $(diff "$FXD" "$T/asks.json" 2>&1 | head -30)"
 printf 'PASS: the records a phone sees about a question are the ones in test/pic/remote-asks.json\n'
+kill "$spid" 2> /dev/null
+DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
+
+# Paging back a long thread (5,000 entries) over a slow link to the relay: an earlier page is a
+# fetch of at most 200 entries before the phone's first, ended by a fetch message that says
+# whether there is more; the old sync from earlier still replays to the end. Posting is off the
+# loop, so a second phone's ping is answered within a second throughout, its small post not
+# waiting behind the first phone's large ones.
+kill "$RP"
+gone "$RP"
+mkdir "$T/longws"
+LONG="$T/long.sqlite"
+"$PIC" --db "$LONG" --workspace "$T/longws" check > /dev/null 2>&1 || fail "long: check"
+lpad=$(head -c 2000 /dev/zero | tr '\0' y)
+"$SQLITE3" "$LONG" "BEGIN;
+  INSERT INTO pic_session(id, created_ms, updated_ms) VALUES('l0001', 1, 1);
+  INSERT INTO pic_submission(id, request_key, content, status, session_id)
+    SELECT value, 'long-' || value, 'question ' || value, 'answered', 'l0001' FROM generate_series(1, 500);
+  INSERT INTO pic_entry(submission_id, kind, body) SELECT 1 + (value - 1) / 10, iif((value - 1) % 10 = 0, 'user', 'assistant'),
+    iif((value - 1) % 10 = 0, 'asked ' || value || ' $lpad', json_array(json_object('type', 'text', 'text', 'said ' || value || ' $lpad')))
+    FROM generate_series(1, 5000);
+  COMMIT" || fail "long: rows"
+LS="$LONG/l0001"
+lseq() { "$SQLITE3" "$LONG" "$1"; }
+LMIN=$(lseq "SELECT min(seq) FROM pic_entry")
+LTOP=$(lseq "SELECT max(seq) FROM pic_entry")
+LLAST=$(lseq "SELECT min(seq) FROM pic_entry WHERE submission_id = 500")
+LMID=$(lseq "SELECT min(seq) - 1 FROM pic_entry WHERE submission_id = 481")
+[ "$((LTOP - LMIN))" = 4999 ] || fail "long: seqs $LMIN..$LTOP"
+nr=$((nr + 1))
+RO="$T/remote$nr.out"
+"$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+RP=$!
+bg $RP
+await "$RO" 'pic remote: connected'
+ctl "slow?32768"
+{
+    printf 'send {"type":"ping"}\nexpect {"type":"pong"}\nmark ping-go\n'
+    k=0
+    while [ $k -lt 80 ]; do printf 'ping 1000\nsleep 250\n'; k=$((k + 1)); done
+} > "$T/longping.script"
+rm -f "$T/ph4/ping-go"
+script "$T/ph4" < "$T/longping.script"
+P4=$PR
+i=0; until [ -e "$T/ph4/ping-go" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "long: the other phone did not start"; sleep 0.05; done
+B1=$LLAST
+{
+    printf 'send {"type":"sync","session":"%s","seq":%s}\n' "$LS" "$LMID"
+    printf 'expect {"type":"sync","session":"%s","seq":%s,\n' "$LS" "$LTOP"
+    printf 'send {"type":"sync","session":"%s","seq":-1}\n' "$LS"
+    printf 'expect {"type":"sync","session":"%s","seq":%s,\n' "$LS" "$LTOP"
+    for k in 1 2 3 4 5; do
+        printf 'send {"type":"fetch","session":"%s","key":"k-long-fetch-0000%s","payload":{"before":%s,"limit":20}}\n' "$LS" "$k" "$B1"
+        B1=$((B1 - 20))
+        printf 'expect {"type":"fetch","session":"%s","seq":%s,"key":"k-long-fetch-0000%s","payload":{"done":true,"more":true}}\n' "$LS" "$B1" "$k"
+    done
+    printf 'mark long-done\n'
+} > "$T/long.script"
+script "$T/ph1" < "$T/long.script"
+P1=$PR
+done_ok $P4 "long: the other phone"
+late=$(grep -c '^late pong$' "$T/ph4.run" || true)
+slowest=$(sed -n 's/^pong \([0-9]*\) ms$/\1/p' "$T/ph4.run" | sort -n | tail -1)
+[ "$late" = 0 ] || fail "long: $late of the other phone's 80 pings waited over a second (slowest answered $slowest ms)"
+[ "$(grep -c '^pong [0-9]* ms$' "$T/ph4.run")" = 80 ] || fail "long: pongs: $(grep -c '^pong' "$T/ph4.run")"
+done_ok $P1 "long: earlier pages"
+# Each page is the 20 entries before the last: no entry at or past its before, none twice.
+B1=$LLAST
+for k in 1 2 3 4 5; do
+    seqs=$(grep -F '"key":"k-long-fetch-0000'"$k"'"' "$T/ph1.run" | grep -F '{"type":"event"' | sed -n 's/.*"seq":\([0-9]*\),.*/\1/p' | sort -un)
+    [ "$(printf '%s\n' "$seqs" | wc -l | tr -d ' ')" = 20 ] || fail "long: page $k has $(printf '%s\n' "$seqs" | wc -l) entries"
+    [ "$(printf '%s\n' "$seqs" | head -1)" = $((B1 - 20)) ] && [ "$(printf '%s\n' "$seqs" | tail -1)" = $((B1 - 1)) ] ||
+        fail "long: page $k is $(printf '%s\n' "$seqs" | head -1)..$(printf '%s\n' "$seqs" | tail -1), not before $B1"
+    B1=$((B1 - 20))
+done
+grep -F '"key":"k-long-fetch-00001"' "$T/ph1.run" | grep -qF '"type":"agent_end"' || fail "long: a whole request's end is not on its page"
+ctl "slow?0"
+# A larger limit is held to 200 entries; a page that reaches the first entry says there is no more.
+script "$T/ph1" <<EOS
+send {"type":"fetch","session":"$LS","key":"k-long-fetch-big001","payload":{"before":$LLAST,"limit":1000}}
+expect {"type":"fetch","session":"$LS","seq":$((LLAST - 200)),"key":"k-long-fetch-big001","payload":{"done":true,"more":true}}
+send {"type":"fetch","session":"$LS","key":"k-long-fetch-first1","payload":{"before":$((LMIN + 15)),"limit":200}}
+expect {"type":"fetch","session":"$LS","seq":$LMIN,"key":"k-long-fetch-first1","payload":{"done":true,"more":false}}
+send {"type":"fetch","session":"$LS","key":"k-long-fetch-bad001","payload":{"after":3,"to":9}}
+expect {"type":"error","key":"k-long-fetch-bad001","payload":{"code":"not_available"
+send {"type":"fetch","session":"$LS","payload":{"before":$LLAST,"limit":20}}
+expect {"type":"error","payload":{"code":"bad_message"
+EOS
+done_ok $PR "long: limits"
+[ "$(grep -F '"key":"k-long-fetch-big001"' "$T/ph1.run" | grep -F '{"type":"event"' | sed -n 's/.*"seq":\([0-9]*\),.*/\1/p' | sort -u | wc -l | tr -d ' ')" = 200 ] ||
+    fail "long: a limit of 1000 was not held to 200"
+grep -F '"key":"k-long-fetch-first1"' "$T/ph1.run" | grep -qF '"type":"agent_start"' || fail "long: the first request's start is not on the first page"
+grep -F '"seq":' "$T/ph1.run" | grep -F '{"type":"event"' | grep -vF '"key":"' | grep -qF '"long-' &&
+    fail "long: a fetch without a key was answered with events"
+# A page is held to about 2 MiB as well: entries of 200 KB go about ten a page, the rest the next.
+"$SQLITE3" "$LONG" "BEGIN;
+  INSERT INTO pic_session(id, created_ms, updated_ms) VALUES('l0002', 1, 1);
+  INSERT INTO pic_submission(id, request_key, content, status, session_id)
+    SELECT 500 + value, 'wide-' || value, 'wide ' || value, 'answered', 'l0002' FROM generate_series(1, 3);
+  INSERT INTO pic_entry(submission_id, kind, body) SELECT 501 + (value - 1) / 10, 'assistant',
+    json_array(json_object('type', 'text', 'text', value || hex(zeroblob(100000)))) FROM generate_series(1, 30);
+  COMMIT" || fail "long: wide rows"
+LW="$LONG/l0002"
+WEND=$(($(lseq "SELECT max(seq) FROM pic_entry") + 1))
+script "$T/ph1" <<EOS
+send {"type":"fetch","session":"$LW","key":"k-long-fetch-wide01","payload":{"before":$WEND,"limit":200}}
+expect "key":"k-long-fetch-wide01","payload":{"done":true,"more":true}}
+EOS
+done_ok $PR "long: wide entries"
+wseqs=$(grep -F '"key":"k-long-fetch-wide01"' "$T/ph1.run" | grep -F '{"type":"event"' | sed -n 's/.*"seq":\([0-9]*\),.*/\1/p' | sort -un)
+wn=$(printf '%s\n' "$wseqs" | wc -l | tr -d ' ')
+wbytes=$(grep -F '"key":"k-long-fetch-wide01"' "$T/ph1.run" | wc -c | tr -d ' ')
+[ "$wn" -ge 5 ] && [ "$wn" -lt 30 ] || fail "long: a page of 200 KB entries held $wn of them"
+[ "$wbytes" -le 2621440 ] || fail "long: a page of 200 KB entries came to $wbytes bytes"
+grep -qF '{"type":"fetch","session":"'"$LW"'","seq":'"$(printf '%s\n' "$wseqs" | head -1)"',"key":"k-long-fetch-wide01"' "$T/ph1.run" ||
+    fail "long: the wide page's end does not name its first entry"
+# No poster thread would start (a dev build's seam): pic remote says so and posts on its loop.
+kill "$RP"
+gone "$RP"
+nr=$((nr + 1))
+RO="$T/remote$nr.out"
+PIC_TEST_RC_NO_POSTER=1 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+RP=$!
+bg $RP
+await "$RO" 'pic remote: connected'
+script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+send {"type":"fetch","session":"$LS","key":"k-long-fetch-nopost","payload":{"before":$LLAST,"limit":5}}
+expect "key":"k-long-fetch-nopost","payload":{"done":true,"more":true}}
+EOS
+done_ok $PR "long: no poster"
+[ "$(grep -c 'no poster thread would start; posting to the relay on the loop' "$RO")" = 1 ] ||
+    fail "long: no poster: not said once: $(cat "$RO")"
+printf 'PASS: paging back 5,000 entries: each earlier page at most 200 entries before the phone'"'"'s first, ended with whether more is left, about 2 MiB at most, never without its key; with no poster, posted on the loop; another phone answered within a second throughout (slowest %s ms)\n' "$slowest"
+
+# Every child pic remote starts is reaped: after phone-started requests and a compaction, none is
+# left defunct.
+spid=
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse"
+pic ask 'reap first' > /dev/null 2> "$T/askr.err" || fail "ask: $(cat "$T/askr.err")"
+SESSR="$DB/$(q "SELECT id FROM pic_session")"
+kill "$RP"
+gone "$RP"
+remote
+children() { ps -A -o ppid= -o stat= | awk -v p="$RP" '$1 == p { print $2 }'; }
+{
+    printf 'send {"type":"sync","session":"%s","seq":-1}\nexpect {"type":"sync","session":"%s"\n' "$SESSR" "$SESSR"
+    for k in 1 2 3 4; do
+        printf 'cmd k-reap-prompt-00%s {"type":"command","session":"%s","key":"k-reap-prompt-00%s","payload":{"type":"prompt","message":"reap %s"}}\n' "$k" "$SESSR" "$k" "$k"
+        printf 'seen :k-reap-prompt-00%s","status":"answered"\n' "$k"
+    done
+} > "$T/reap.script"
+script "$T/ph1" < "$T/reap.script"
+done_ok $PR "reap: prompts"
+[ "$(q "SELECT count(*) FROM pic_submission WHERE request_key LIKE 'rc:%:k-reap-prompt-%' AND status = 'answered'")" = 4 ] ||
+    fail "reap: $(q 'SELECT request_key, status FROM pic_submission')"
+i=0
+until [ -z "$(children | grep -v '^Z')" ] && [ -z "$(children | grep '^Z')" ]; do
+    i=$((i + 1))
+    [ "$i" -lt 100 ] || break
+    sleep 0.05
+done
+[ -z "$(children | grep '^Z')" ] || fail "reap: $(children | grep -c '^Z') defunct children of pic remote"
+printf 'PASS: every child pic remote starts is reaped: none defunct after phone-started requests\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 

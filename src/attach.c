@@ -5,6 +5,7 @@
  * duplicate. */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <stdio.h>
@@ -32,6 +33,7 @@ typedef struct {
     int running; /* pic_follow: a request was admitted at the pass's snapshot */
     int limit;   /* pic_follow: the most entries one pass reads (0: no bound) */
     int capped;  /* the last pass stopped at limit, with more to read */
+    long long before; /* pic_follow_page: only entries before this seq (0: no bound) */
     char sid[64];
     long long from, last;
     long long open;   /* the request whose events are open (0: none) */
@@ -482,13 +484,14 @@ static int att_entries(att_state *a) {
             "   '') END"
             " FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id LEFT JOIN pic_effect f ON f.id = e.effect_id"
             " AND e.kind = 'tool_result'"
-            " WHERE u.session_id = ?1 AND e.seq > ?2 ORDER BY e.seq LIMIT ?3",
+            " WHERE u.session_id = ?1 AND e.seq > ?2 AND e.seq < ?4 ORDER BY e.seq LIMIT ?3",
             -1, &q, NULL) != SQLITE_OK) {
         return att_sql_fail(a);
     }
     sqlite3_bind_text(q, 1, a->sid, -1, SQLITE_STATIC);
     sqlite3_bind_int64(q, 2, a->last);
     sqlite3_bind_int(q, 3, a->limit > 0 ? a->limit : -1);
+    sqlite3_bind_int64(q, 4, a->before > 0 ? a->before : LLONG_MAX);
     a->capped = 0;
     while (rc == 0 && (step = sqlite3_step(q)) == SQLITE_ROW) {
         long long seq = sqlite3_column_int64(q, 0), sub = sqlite3_column_int64(q, 2), effect = sqlite3_column_int64(q, 3);
@@ -554,6 +557,16 @@ static int att_entries(att_state *a) {
     sqlite3_finalize(q);
     if (rc == 0 && step != SQLITE_DONE && step != SQLITE_ROW) {
         return att_sql_fail(a);
+    }
+    if (rc == 0 && a->before > 0 && a->open) { /* a page that ends inside a request: it is not over */
+        if (sqlite3_prepare_v2(a->s->db, "SELECT 1 FROM pic_entry WHERE submission_id = ?1 AND seq >= ?2 LIMIT 1", -1, &q, NULL) !=
+            SQLITE_OK) {
+            return att_sql_fail(a);
+        }
+        sqlite3_bind_int64(q, 1, a->open);
+        sqlite3_bind_int64(q, 2, a->before);
+        a->capped = a->capped || sqlite3_step(q) == SQLITE_ROW;
+        sqlite3_finalize(q);
     }
     return rc;
 }
@@ -1299,6 +1312,21 @@ int pic_follow_pass(pic_follow *f, int (*emit)(void *ctx, long long seq, const c
     *last = f->a.last;
     *running = f->a.running;
     *more = f->a.capped;
+    return rc;
+}
+
+int pic_follow_page(pic_store *s, const char *session, long long from, long long before,
+                    int (*emit)(void *ctx, long long seq, const char *event), void *ctx) {
+    char err[256];
+    long long last;
+    int running, more, rc;
+    pic_follow *f = pic_follow_new(s, session, from, err, sizeof err);
+    if (!f) {
+        return -1;
+    }
+    f->a.before = before;
+    rc = pic_follow_pass(f, emit, ctx, 0, &last, &running, &more);
+    pic_follow_free(f);
     return rc;
 }
 
