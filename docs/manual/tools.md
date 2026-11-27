@@ -51,10 +51,13 @@ reads a page it likes with `web_fetch`. It is offered by default once a key exis
 `--exclude-tools web_search` or `-web_search` leaves it out, `--tools +web_search` offers it without
 a key (it then says how to add one), and the `offline` setting refuses it, saying so.
 
-- It needs a Brave Search API key (the free plan is enough). Add it once with `pic login
-  brave-search` (or `/login brave-search`), which seals it as it does any key
-  ([credentials](credentials.md)), or set `BRAVE_API_KEY`. With neither, the tool is not offered; the key is sent to Brave
-  only, as a header, and is never shown to the model or written to the journal.
+- It needs a Brave Search API key. Add it once with `pic login brave-search` (or
+  `/login brave-search`), which seals it as it does any key ([credentials](credentials.md)), or
+  set `BRAVE_API_KEY`. With neither, the tool is not offered. pic reads the key stored under its
+  default name, so a key saved only with `--as NAME` leaves the tool out. A conversation already
+  open keeps the tools it started with: a key added meanwhile counts from the next conversation.
+  The key is sent to Brave only, as a header, and is never shown to the model or written to the
+  journal.
 - `count` is how many results, 5 by default and at most 10. The query is at most 400 characters.
   A reply over 2 MB or a search that takes over 20 seconds fails. Snippets are cut to 500 characters.
 - Markup and entities in titles and snippets become plain text and control characters are dropped,
