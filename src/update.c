@@ -285,7 +285,9 @@ static int upd_cycle(upd *u, const char *self) {
     char buf[8192], tip[64], branch[64], *s;
     char built[PATH_MAX + 32], err[256];
     if (upd_source(u) != 0) {
-        upd_save(u, "failed", "%s", u->message);
+        char why[sizeof u->message]; /* upd_save writes u->message: it cannot also be read from it */
+        (void)snprintf(why, sizeof why, "%s", u->message);
+        upd_save(u, "failed", "%s", why);
         upd_say(u, "pic update: %s", u->message);
         return 1;
     }
