@@ -4366,7 +4366,9 @@ static void rmt_start(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c, const char *co
         rmt_out_error(jb, c->e.key, "failed", "out of memory");
         return;
     }
-    (void)snprintf(c->conv, sizeof c->conv, "%s", conv);
+    if (conv != c->conv) { /* a known conversation passes its own buffer: snprintf cannot copy onto itself */
+        (void)snprintf(c->conv, sizeof c->conv, "%s", conv);
+    }
     c->fresh = fresh;
     c->start = 1;
 }
