@@ -4,9 +4,11 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1
 #endif
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <poll.h>
@@ -59,6 +61,7 @@ struct pic_net {
     size_t arena_used;
     unsigned char *arena; /* anchors' names and keys; fits in the PEM's size */
     int fd, tls, eof, failed_tls, idle_ms;
+    int web, web_port, refused;
     uint64_t deadline; /* CLOCK_MONOTONIC ns */
     char err[300];
 };
@@ -521,6 +524,76 @@ static int try_addr(pic_net *n, const addr_rec *a, const char *host, int port) {
     return 0;
 }
 
+static int v4_public(const unsigned char *b) {
+    unsigned a = b[0], c = b[1];
+    if (a == 0 || a == 10 || a == 127 || a >= 224) {
+        return 0;
+    }
+    if ((a == 100 && c >= 64 && c <= 127) || (a == 169 && c == 254) || (a == 172 && c >= 16 && c <= 31) ||
+        (a == 192 && c == 168) || (a == 198 && (c == 18 || c == 19))) {
+        return 0;
+    }
+    if (a == 192 && c == 0 && b[2] <= 2) { /* 192.0.0.0/24 and 192.0.2.0/24 */
+        return 0;
+    }
+    if ((a == 192 && c == 88 && b[2] == 99) || (a == 198 && c == 51 && b[2] == 100) ||
+        (a == 203 && c == 0 && b[2] == 113)) {
+        return 0;
+    }
+    return 1;
+}
+
+int pic_net_addr_public(const struct sockaddr *sa) {
+    if (sa->sa_family == AF_INET) {
+        return v4_public((const unsigned char *)&((const struct sockaddr_in *)sa)->sin_addr);
+    }
+    if (sa->sa_family == AF_INET6) {
+        const unsigned char *b = ((const struct sockaddr_in6 *)sa)->sin6_addr.s6_addr;
+        static const unsigned char zero12[12];
+        static const unsigned char mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        static const unsigned char nat64[12] = {0, 0x64, 0xff, 0x9b};
+        if (memcmp(b, mapped, 12) == 0 || memcmp(b, nat64, 12) == 0) {
+            return v4_public(b + 12);
+        }
+        if (memcmp(b, zero12, 12) == 0) {
+            return 0; /* ::, ::1 and the old IPv4-compatible form */
+        }
+        if (b[0] == 0x20 && b[1] == 0x02) {
+            return v4_public(b + 2); /* 6to4 */
+        }
+        if ((b[0] & 0xe0) != 0x20) {
+            return 0; /* only global unicast, 2000::/3: not fc00::/7, fe80::/10, ff00::/8, 100::/64 ... */
+        }
+        if (b[0] == 0x20 && b[1] == 0x01 && (b[2] == 0 || (b[2] == 0x0d && b[3] == 0xb8))) {
+            return 0; /* Teredo 2001::/32 and documentation 2001:db8::/32 */
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int is_loopback_addr(const struct sockaddr *sa, int *port) {
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *s = (const struct sockaddr_in *)sa;
+        *port = ntohs(s->sin_port);
+        return (ntohl(s->sin_addr.s_addr) >> 24) == 127;
+    }
+    if (sa->sa_family == AF_INET6) {
+        static const unsigned char lo[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+        const struct sockaddr_in6 *s = (const struct sockaddr_in6 *)sa;
+        *port = ntohs(s->sin6_port);
+        return memcmp(s->sin6_addr.s6_addr, lo, 16) == 0;
+    }
+    return 0;
+}
+
+void pic_net_web(pic_net *n, int on, int loopback_port) {
+    n->web = on;
+    n->web_port = loopback_port;
+}
+
+int pic_net_refused(const pic_net *n) { return n->refused; }
+
 static int is_loopback(const char *host) {
     return strcmp(host, "127.0.0.1") == 0 || strcmp(host, "localhost") == 0 || strcmp(host, "::1") == 0;
 }
@@ -601,10 +674,11 @@ int pic_net_connect(pic_net *n, const char *host, int port, int tls, int idle_se
     int count;
     pic_net_close(n);
     n->eof = n->failed_tls = 0;
+    n->refused = 0;
     n->err[0] = '\0';
     n->idle_ms = idle_seconds * 1000;
     n->deadline = now_ns() + (uint64_t)deadline_seconds * 1000000000u;
-    if (!tls && !is_loopback(host)) {
+    if (!tls && !is_loopback(host) && !n->web) {
         return why(n, "refusing plain HTTP to %s: only loopback may skip TLS", host);
     }
     addrs = calloc(ADDRS_MAX, sizeof *addrs);
@@ -613,6 +687,22 @@ int pic_net_connect(pic_net *n, const char *host, int port, int tls, int idle_se
     }
     count = lookup(n, host, port, addrs);
     for (int i = 0; i < count && n->fd < 0; i++) {
+        if (n->web) {
+            const struct sockaddr *sa = (const struct sockaddr *)&addrs[i].addr;
+            int lp;
+            if (!pic_net_addr_public(sa) && !(n->web_port > 0 && is_loopback_addr(sa, &lp) && lp == n->web_port)) {
+                char shown[INET6_ADDRSTRLEN] = "?";
+                const void *raw = sa->sa_family == AF_INET ? (const void *)&((const struct sockaddr_in *)sa)->sin_addr
+                                                           : (const void *)&((const struct sockaddr_in6 *)sa)->sin6_addr;
+                (void)inet_ntop(sa->sa_family, raw, shown, sizeof shown);
+                n->refused = 1;
+                why(n, "%s%s%s%s is not a public address (private, loopback, link-local, metadata or reserved)", host,
+                    strcmp(host, shown) == 0 ? "" : " resolves to ", strcmp(host, shown) == 0 ? "" : shown,
+                    strcmp(host, shown) == 0 ? "" : ", which");
+                continue;
+            }
+        }
+        n->refused = 0;
         (void)try_addr(n, &addrs[i], host, port);
     }
     free(addrs);

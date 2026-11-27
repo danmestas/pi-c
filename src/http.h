@@ -35,7 +35,7 @@ struct pic_http_resp {
     /* One more header the caller names (NULL unless set after pic_http_resp_init; any case),
      * its value in wanted (MCP's Mcp-Session-Id). */
     const char *want;
-    char wanted[256];
+    char wanted[2048];
     void *ctx;
     char line[8192];
     size_t line_len;
