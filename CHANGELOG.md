@@ -6,6 +6,7 @@ here with each landing; `/changelog` shows this file.
 - For programs that vendor pic's sources, such as flak: each source file now compiles on its own with `-std=c11 -pedantic` under glibc, defining the feature-test macros it needs itself.
 ## 2026-11-27
 
+- Permission modes: a conversation can ask you before edits (`ask-edits`), before every command or change (`ask-all`), or refuse changes (`read-only`). Set one with `/permissions`, `--permission-mode`, the `permissionMode` setting, or from a paired phone; a call that asks waits for Allow, Allow for this conversation or Deny from the terminal, the phone or `pic answer`, even across a restart. A PreToolUse hook's `ask` now asks too. The default, `allow`, asks nothing.
 - A server whose streamed error says `"retryable": false` is no longer asked again: the request ends failed with that error's type and message, so a request that may already have run upstream is not sent twice. Chat Completions, Responses and Messages streams all do this.
 - A conversation you archived and then deleted now shows in a paired phone's Recently deleted, and comes back archived when you restore it.
 

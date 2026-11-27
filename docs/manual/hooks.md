@@ -34,7 +34,11 @@ commands you trust. A matcher accepts pic's tool names and Claude Code's (`Bash`
 ## What pic does with the output
 
 pic reads exit 2, `additionalContext`, `permissionDecision` and `decision: block` the way Claude
-Code does. A PreToolUse `ask` runs the call, because pic has no permission prompts. A PreToolUse
+Code does. A PreToolUse `ask` puts the call to you as a question before it runs, in every
+[permission mode](permissions.md), and a PreToolUse `allow` runs it without the mode asking
+(`read-only` still refuses a change). `permission_mode` in a hook's input is the conversation's
+mode in Claude Code's words: `bypassPermissions` for `allow`, `plan` for `read-only`, `default`
+otherwise. A PreToolUse
 hook that allows a call can also rewrite it with `hookSpecificOutput.updatedInput`: the object is
 merged into the call's input in the journal before the tool runs, so a resumed run executes the
 rewrite and not the original. A PostToolUse hook can replace what the model sees of a finished

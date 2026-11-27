@@ -399,6 +399,8 @@ typedef struct {
     char ask_shown[16][24];  /* the asks (get_asks) put to the person here already (OV_ASK) */
     char ask_kind[16];       /* the open OV_ASK's: confirm, select or input */
     long ask_at;             /* when the asks were read (monotonic ms) */
+    char perm[16], perm_conv[64]; /* perm_conv's permission mode (get_permission_mode), read with the asks */
+    char perm_next[16];      /* a mode the next request gives its conversation (--permission-mode, /permissions) */
     int wk_n, wk_seen;    /* wk_seen: the list has been read once, so a change is news */
     long wk_at;           /* when it was read (monotonic ms) */
     long long wk_skew;    /* the wakes' clock less this monotonic one */
@@ -455,6 +457,7 @@ static long now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000
 static void key_footer(app *a);
 static void up_restart_ask(app *a);
 static void wk_mark(const app *a, char *out, size_t cap);
+static const char *perm_shown(const app *a);
 static const char *wk_word(const char *kind);
 static const char *wk_Word(const char *kind);
 
@@ -1365,11 +1368,16 @@ static void draw(app *a) {
             }
             mark = watching;
         }
-        char wakes[160], both[300];
+        char wakes[160], both[300], all[340];
+        const char *perm = perm_shown(a);
         wk_mark(a, wakes, sizeof wakes);
         if (wakes[0]) { /* the loops, before remote control's mark */
             (void)snprintf(both, sizeof both, "%s%s%s", wakes, mark ? " \xc2\xb7 " : "", mark ? mark : "");
             mark = both;
+        }
+        if (perm) { /* the permission mode, when it asks or refuses, first */
+            (void)snprintf(all, sizeof all, "%s%s%s", perm, mark ? " \xc2\xb7 " : "", mark ? mark : "");
+            mark = all;
         }
         int room = mark && a->cols >= 60 ? (int)strlen(mark) + 3 : 0;
         int rcw = rc_show ? 4 : 0;
@@ -1972,7 +1980,7 @@ static int run_spawn(app *a, const char *const *args, int commands) {
 }
 
 static void start_request(app *a, const char *msg, const tui_attachment *images, size_t nimages) {
-    const char *args[4 + 2 * PIC_REQUEST_IMAGES + 2];
+    const char *args[6 + 2 * PIC_REQUEST_IMAGES + 2];
     char paths[PIC_REQUEST_IMAGES][24];
     int fds[PIC_REQUEST_IMAGES], n = 0, nfd = 0, bad = 0;
     if (a->ext_running && !nimages) { /* a request from elsewhere runs: this goes to it, as a steer */
@@ -1997,6 +2005,10 @@ static void start_request(app *a, const char *msg, const tui_attachment *images,
         free(line);
     }
     args[n++] = "--json";
+    if (a->perm_next[0]) { /* the conversation's mode from this request on */
+        args[n++] = "--permission-mode";
+        args[n++] = a->perm_next;
+    }
     args[n++] = "--commands";
     args[n++] = "ask";
     if (a->conversation[0]) {
@@ -2041,6 +2053,12 @@ static void start_request(app *a, const char *msg, const tui_attachment *images,
     if (n != 0) {
         notice(a, RED, "pic: could not start the request: %s", strerror(errno));
         return;
+    }
+    if (a->perm_next[0]) { /* the request gives it to the conversation; the footer reads it back */
+        (void)snprintf(a->perm, sizeof a->perm, "%s", a->perm_next);
+        a->perm_next[0] = '\0';
+        a->perm_conv[0] = '\0';
+        a->ask_at = 0;
     }
     {
         char what[PATH_MAX + 8];
@@ -2445,6 +2463,61 @@ static int nested_event(app *a, const char *ev, int start) {
     free(parent);
     free(id);
     return handled;
+}
+
+/* The footer's permission mode: the conversation's, or the one its next request gives it; NULL
+ * for allow, which says nothing. */
+static const char *perm_shown(const app *a) {
+    const char *m = a->perm_next[0] ? a->perm_next : strcmp(a->perm_conv, a->conversation) == 0 || !a->perm_conv[0] ? a->perm : "";
+    return m[0] && strcmp(m, "allow") != 0 ? m : NULL;
+}
+
+/* /permissions [MODE]: the conversation's permission mode and the tools allowed for it, or MODE
+ * set (set_permission_mode); before the first message, MODE goes with it. */
+static void permissions_command(app *a, const char *arg) {
+    static const char *const modes[] = {"allow", "ask-edits", "ask-all", "read-only"};
+    char err[PIC_ERR_CAP] = "", *data, *m;
+    int ok = !*arg;
+    for (size_t i = 0; i < 4; i++) {
+        ok |= strcmp(arg, modes[i]) == 0;
+    }
+    if (!ok) {
+        notice(a, RED, "/permissions takes allow, ask-edits, ask-all or read-only");
+        return;
+    }
+    if (*arg && !a->conversation[0]) {
+        (void)snprintf(a->perm_next, sizeof a->perm_next, "%s", arg);
+        notice(a, DIM, "permission mode %s, from this conversation's first message", arg);
+        return;
+    }
+    if (*arg) {
+        m = cl_member("mode", arg);
+        data = m ? cl_ask("set_permission_mode", m, err, sizeof err) : NULL;
+        free(m);
+    } else {
+        data = cl_ask("get_permission_mode", NULL, err, sizeof err);
+    }
+    if (!data) {
+        notice(a, RED, "permissions: %s", err);
+        return;
+    }
+    {
+        char *mode = jget(a, data, "$.permissionMode"), *allowed = jget(a, data, "$.allowed");
+        const char *what = !mode                            ? ""
+                           : strcmp(mode, "ask-edits") == 0 ? ": asks before writes and edits"
+                           : strcmp(mode, "ask-all") == 0   ? ": asks before every call that changes something"
+                           : strcmp(mode, "read-only") == 0 ? ": reads only, refuses every change"
+                                                            : ": asks nothing";
+        int some = allowed && strcmp(allowed, "[]") != 0;
+        (void)snprintf(a->perm, sizeof a->perm, "%s", mode ? mode : "");
+        (void)snprintf(a->perm_conv, sizeof a->perm_conv, "%s", a->conversation);
+        a->perm_next[0] = '\0';
+        notice(a, DIM, "permission mode %s%s%s%s%s", mode ? mode : "allow", what, some ? "; allowed for this conversation: " : "",
+               some ? allowed : "", *arg ? "" : " (/permissions MODE: allow, ask-edits, ask-all, read-only)");
+        free(mode);
+        free(allowed);
+    }
+    free(data);
 }
 
 /* /codemode [on|off]: switches the codemode tool for this session (PIC_CODEMODE for the requests
@@ -6845,6 +6918,13 @@ static void ask_tick(app *a) {
         return;
     }
     a->ask_at = now_ms();
+    if ((data = cl_ask("get_permission_mode", NULL, NULL, 0))) { /* for the footer; a phone may change it */
+        char *mode = jget(a, data, "$.permissionMode");
+        (void)snprintf(a->perm, sizeof a->perm, "%s", mode ? mode : "");
+        (void)snprintf(a->perm_conv, sizeof a->perm_conv, "%s", a->conversation);
+        free(mode);
+        free(data);
+    }
     m = cl_member("session", a->conversation);
     data = m ? cl_ask("get_asks", m, NULL, 0) : NULL;
     free(m);
@@ -7821,6 +7901,7 @@ static const struct {
     {"key", "", "the same as /auth"},
     {"mcp", "[add ARGS]", "the MCP servers, their state and tools; add takes pic mcp add's arguments"},
     {"codemode", "[on|off]", "switch the codemode tool (scripts that call the other tools) for this session"},
+    {"permissions", "[MODE]", "which tool calls ask you first: allow, ask-edits, ask-all or read-only, for this conversation"},
     {"mouse", "[on|off]", "capture the mouse in fullscreen or leave it to the terminal, for this session (alt+m)"},
     {"hotkeys", "", "show keyboard shortcuts"},
     {"help", "[TOPIC]", "keys and commands, or a topic of the manual (pic help)"},
@@ -10498,6 +10579,8 @@ static void app_command(app *a, char *line) {
         mc_command(a, arg);
     } else if (strcmp(line, "/codemode") == 0) {
         codemode_switch(a, arg);
+    } else if (strcmp(line, "/permissions") == 0) {
+        permissions_command(a, arg);
     } else if (strcmp(line, "/loop") == 0) {
         wk_command(a, arg);
     } else if (strcmp(line, "/stop") == 0) {
@@ -11988,6 +12071,9 @@ int pic_tui_main(const pic_tui_options *o) {
     int rc = 0;
     memset(&a, 0, sizeof a);
     a.o = o;
+    if (o->permission_mode) {
+        (void)snprintf(a.perm_next, sizeof a.perm_next, "%s", o->permission_mode);
+    }
     cl_app = &a;
     a.press_x = a.press_y = -1;
     pic_cred_offer_register(NULL); /* the interface makes the offer in its own panel */

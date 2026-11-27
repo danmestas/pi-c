@@ -26,6 +26,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--lapse-seconds` | N | any command | the cache lifetime lapse compaction assumes (`PIC_LAPSE_SECONDS`) |
 | `--lapse-floor` | TOKENS | any command | the context below which lapse compaction waits (`PIC_LAPSE_FLOOR`) |
 | `--now` | | `compact` | summarize the conversation now instead of before its next request (Pi's `/compact`) |
+| `--permission-mode` | MODE | `tui`, `-p`, `ask`, `--mode rpc` | the conversation's [permission mode](../manual/permissions.md) from its next message: `allow`, `ask-edits`, `ask-all` or `read-only` |
 | `--trial` | LABEL | any command | a benchmark arm kept on each request admitted (`PIC_TRIAL`) |
 | `--max-requests` | N | any command | stop a request before its (N+1)th reply request (`PIC_MAX_REQUESTS`) |
 | `--print`, `-p` | [TEXT] | | Pi's print mode: one prompt, the answer on stdout |

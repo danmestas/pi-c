@@ -73,6 +73,7 @@ PIC_NO_AUTO_UPDATE test seam: set by the Makefile's script runs; the terminal in
 PIC_TEST_UPDATE_MS test seam: how often the terminal interface looks at its own file for a newer pic, and how long a replaced file must keep still, instead of 30000 and 2000 ms (dev builds only)
 PIC_TEST_RC_SETTLE_MS test seam: how long a replaced pic must keep still before pic remote starts it instead of 2000 ms, so a test can see it stale (dev builds only)
 scopedModels the settings list's row for Ctrl+P's scope, which set_scoped_models and /scoped-models keep, not a stored setting
+PIC_TEST_PERM_EXPIRY_MS test seam: a permission ask expires after this many milliseconds instead of 7 days, for the test of a run nobody answers (dev builds only)
 PIC_TEST_ASK test seam: registers "ask_person", a replay-safe tool that asks the person and waits for the answer, for the ask tests (dev builds only)
 PIC_TEST_RC_RECYCLE_MS test seam: how long a stream must last before a clean end by the relay is a quiet recycle, shortened from 30 s for the recycle test (dev builds only)
 PIC_TEST_RC_NO_POSTER test seam: no poster thread starts, so pic remote posts to the relay on its loop (dev builds only)

@@ -1289,6 +1289,27 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
   - A new question is one notification (section 5) whose `B` is pic's fixed text, `T needs your
     answer` with `T` the conversation's title, never the question's own words, so nothing it says
     reaches a lock screen. A loop's OK is told this way, not as "needs you".
+- Permission modes (2026-11-27, [permissions](../manual/permissions.md)): a conversation has a
+  permission mode, durable in pic's journal, that says which tool calls wait for the person's yes:
+  `allow` (none, the default), `ask-edits` (write and edit), `ask-all` (every call that is not
+  read-only) or `read-only` (those are refused, not asked). Tier: core (`src/perm.c`). Clock:
+  durability. Record: `pic_permission`, a `pic_ask` per call that asks. Default: `allow`.
+  `features` in `sessions` lists `permissions`; an older pic answers the command below
+  `not_available`, and the page then shows no mode.
+  - `get_state` carries `permissionMode`, always. A conversation in `sessions` carries
+    `permissionMode` when it is not `allow` (absent for `allow`).
+  - Up: the command `{"type":"set_permission_mode","mode":M}` with `M` one of the four. It is
+    committed before it is answered; the response's `data` is `{"permissionMode","allowed"}`,
+    `allowed` the tools the person allowed for the conversation (names, as `["bash"]`). A mode that
+    is not one is the response's `success: false` with `error` "a permission mode is allow,
+    ask-edits, ask-all or read-only"; `busy` as for any command. A resend of the key returns the
+    original result.
+  - A call that asks is a question (above): `kind` `select`, `title` "Allow TOOL: KEY?" (the
+    command, path or first text argument, cut at its first line), `body` a preview (the command;
+    the path and the start of a write's content; the path and an edit's old and new lines),
+    `options` `Allow`, `Allow for this conversation` and `Deny`, none `default` or `destructive`.
+    The page answers it with `answer` like any select; the record carries no other mark, so a page
+    shows it as it shows any question.
 - Earlier pages (2026-11-26): pic carries `fetch` `{"before":X,"limit":N}`, so a page scrolls
   back a bounded amount at a time instead of a `sync` from `earlier`, which sends everything from
   there to the end again and, on a long conversation, held the computer's loop for minutes. A

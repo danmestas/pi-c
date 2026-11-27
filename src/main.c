@@ -5323,6 +5323,7 @@ int main(int argc, char **argv) {
         t.exclude_tools = exclude_opt;
         t.no_tools = no_tools_opt;
         t.no_builtin_tools = no_builtin_opt;
+        t.permission_mode = permission_opt;
         t.key = key_opt;
         t.model_named = model_flag != NULL;
         tui_host.db = db;

@@ -26,6 +26,8 @@ here.
 - A conversation has a title, its name or else its first prompt's first line, shown in the footer
   and at the right of the prompt box's top border (as Claude Code shows a session's name); Pi
   shows only a name there.
+- A conversation can have a [permission mode](permissions.md) that asks before tool calls, or
+  refuses changes; Pi has no permission prompts. The default, `allow`, runs every call as Pi does.
 - `/import` and `pic import` keep the text of a Pi session's messages, not its tool calls, images or
   other entries.
 - Deleting a conversation in the picker is `d`, Delete or Backspace with no question asked, where Pi

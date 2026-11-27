@@ -181,6 +181,7 @@ anything else, in every conversation whose lease is free; one a live pic holds i
 | an answer to an ask, not committed | the ask is still open; the run waiting on it still waits ([asks](asks.md)) |
 | an answer to an ask committed | it stands; any later answer is refused with it |
 | a run killed while it waits on an ask | the ask stays open; the request's next owner asks with the same key and finds it, answered or not |
+| a call waiting on its permission ask, the ask open or answered | the call is still an intent and has not run; its next owner finds the ask by the call's key and runs it, or skips it, on the answer, once ([permissions](permissions.md)) |
 | a goal's check started, no outcome | interrupted; never run again; the policy is asked with its status unknown, a stall |
 | a goal's policy answer journaled, its request not answered | the answer stands: the next owner acts on it as the request is answered, and asks nothing again |
 | a loop's fire committed, its inbox row pending | delivered once by the inbox; the next look starts a `pic run` for it when no pic works the conversation |
@@ -218,6 +219,8 @@ before pic gives up. The window is one row write after one HTTP reply; nothing e
 Dev builds (`make pic-dev`, `PIC_FAULTS`) have named fault points at every commit and effect
 boundary. `PIC_CRASH_AT=point:n` exits abruptly (status 77) on the nth arrival at that point.
 `ask_answer` is reached twice per answer, before and after its commit (`test/pic/ask.sh`).
+`perm_ask` is reached twice per call a permission mode asks about, once its ask is open and once
+its answer is read (`test/pic/permissions.sh`).
 `wake_fire` is reached twice per fire of a loop or a monitor, just before and just after its commit
 (`test/pic/wake.sh`, `test/pic/monitor.sh`); `monitor_started` between a monitor's command starting
 and its process being recorded.
