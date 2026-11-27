@@ -16,11 +16,18 @@
 typedef struct {
     char *p;
     size_t len, cap;
-    int oom;
+    int oom, full;
 } ht_hb;
 
+/* The most one conversion writes: nesting makes a page's text far longer than the page. */
+#define HT_OUT_MAX (8u * 1024u * 1024u)
+
 static void ht_hb_add(ht_hb *b, const char *s, size_t n) {
-    if (b->oom || n == 0) {
+    if (b->oom || b->full || n == 0) {
+        return;
+    }
+    if (b->len + n > HT_OUT_MAX) {
+        b->full = 1;
         return;
     }
     if (b->len + n + 1 > b->cap) {
@@ -59,6 +66,7 @@ typedef struct {
     int marker_indent;
     int cell;    /* cells already written in this table row */
     int in_pre;  /* inside <pre> */
+    long budget; /* bytes left to scan for closing tags; spent, the rest of the page is dropped */
     ht_hb title;
     pic_html_resolve_fn resolve;
     void *ctx;
@@ -115,6 +123,9 @@ static void ht_puts_(ht_conv *c, const char *s) { ht_put(c, s, strlen(s)); }
 /* ---- ht_entities ---------------------------------------------------------------------------- */
 
 static size_t ht_utf8_put(unsigned long cp, char *out) {
+    if ((cp < 0x20 && cp != '\t' && cp != '\n') || cp == 0x7f || (cp >= 0x80 && cp <= 0x9f)) {
+        return 0; /* a control character, which could steer the terminal it is shown on */
+    }
     if (cp == 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
         cp = 0xfffd;
     }
@@ -304,10 +315,13 @@ static const char *const ht_blocks[] = {"p",       "div",     "section", "articl
 /* Index just past the close ht_tag matching an open one of NAME at S[from], counting nesting;
  * n when there is none. For raw-text elements nesting is not counted. *INNER is where the
  * content ends (the '<' of the close ht_tag), n when there is none. */
-static size_t ht_skip_element(const char *s, size_t n, size_t from, const char *name, size_t *inner) {
+static size_t ht_skip_element(const char *s, size_t n, size_t from, const char *name, size_t *inner, long *budget) {
     size_t nl = strlen(name);
     int depth = 1, raw = ht_one_of(name, ht_raw_text);
     for (size_t i = from; i < n; i++) {
+        if (--*budget < 0) {
+            break;
+        }
         if (s[i] != '<') {
             continue;
         }
@@ -337,6 +351,7 @@ static size_t ht_skip_element(const char *s, size_t n, size_t from, const char *
                 } else if (!raw && !(e > 1 && s[i + e - 1] == '/')) {
                     depth++;
                 }
+                i += e < n - i ? e : n - i - 1; /* past the tag, so a tag cut short is not scanned again */
             }
         }
     }
@@ -347,6 +362,9 @@ static size_t ht_skip_element(const char *s, size_t n, size_t from, const char *
 }
 
 static void ht_list_open(ht_conv *c, char kind, int start) {
+    if (start < 0 || start > 1000000) {
+        start = 1;
+    }
     if (c->ndepth < HT_MAX_DEPTH) {
         c->kind[c->ndepth] = kind;
         c->count[c->ndepth] = start;
@@ -422,7 +440,7 @@ static void ht_tag_at(const char *s, size_t i, size_t e, ht_tag *t) {
 
 /* <pre>, its text as it is in a fence; the index past </pre>. */
 static size_t ht_do_pre(ht_conv *c, const char *s, size_t n, size_t from) {
-    size_t inner, end = ht_skip_element(s, n, from, "pre", &inner);
+    size_t inner, end = ht_skip_element(s, n, from, "pre", &inner, &c->budget);
     ht_hb raw = {0};
     char *lang = NULL;
     size_t skip = 0;
@@ -496,8 +514,11 @@ static char *ht_anchor_label(const char *s, size_t from, size_t stop) {
             size_t e;
             ht_tag t;
             if (i + 3 < stop && strncmp(s + i, "<!--", 4) == 0) {
-                const char *ce = strstr(s + i + 4, "-->");
-                i = ce && (size_t)(ce - s) + 3 <= stop ? (size_t)(ce - s) + 3 : stop;
+                size_t k = i + 4;
+                while (k + 3 <= stop && memcmp(s + k, "-->", 3) != 0) {
+                    k++;
+                }
+                i = k + 3 <= stop ? k + 3 : stop; /* an unclosed comment runs to the end of the label */
                 continue;
             }
             e = ht_tag_end(s + i, stop - i);
@@ -549,10 +570,32 @@ static char *ht_anchor_label(const char *s, size_t from, size_t stop) {
     return w ? w : ht_dup_n("", 0);
 }
 
+/* Where the anchor opened before FROM ends: at its </a>; the scan stops at the next <a> (anchors do
+ * not nest), so a page of unclosed anchors is read in one pass. *INNER is the
+ * end of its content, n when it is not closed. The index to go on from. */
+static size_t ht_anchor_end(const char *s, size_t n, size_t from, size_t *inner, long *budget) {
+    for (size_t i = from; i < n; i++) {
+        if (--*budget < 0) {
+            break;
+        }
+        if (s[i] == '<') {
+            int closing = i + 1 < n && s[i + 1] == '/';
+            size_t at = i + 1 + (size_t)closing;
+            if (at < n && (s[at] == 'a' || s[at] == 'A') && (at + 1 == n || !(isalnum((unsigned char)s[at + 1]) || s[at + 1] == '-'))) {
+                size_t e = ht_tag_end(s + i, n - i);
+                *inner = closing ? i : n; /* an anchor another one cuts short is dropped, its text kept */
+                return closing ? (e >= n - i ? n : i + e + 1) : n;
+            }
+        }
+    }
+    *inner = n;
+    return n;
+}
+
 /* <a>: written as one unit, [label](link). The index past </a>, or FROM when it is never closed
  * (the ht_tag is then ht_dropped and the page goes on). */
 static size_t ht_do_anchor(ht_conv *c, const char *s, size_t n, size_t from, const ht_tag *t) {
-    size_t inner, end = ht_skip_element(s, n, from, "a", &inner);
+    size_t inner, end = ht_anchor_end(s, n, from, &inner, &c->budget);
     char *href, *label;
     if (inner >= n) {
         return from;
@@ -650,7 +693,8 @@ char *pic_html_to_text(const char *s, size_t n, pic_html_resolve_fn resolve, voi
     c.resolve = resolve;
     c.ctx = ctx;
     c.bol = 1;
-    while (i < n && !c.out.oom && !c.title.oom) {
+    c.budget = 16 * (long)(n < 100000000 ? n : 100000000) + 65536;
+    while (i < n && !c.out.oom && !c.out.full && !c.title.oom && c.budget >= 0) {
         const char *lt = memchr(s + i, '<', n - i);
         size_t textn = lt ? (size_t)(lt - (s + i)) : n - i, e;
         ht_tag t;
@@ -702,7 +746,7 @@ char *pic_html_to_text(const char *s, size_t n, pic_html_resolve_fn resolve, voi
         in_title = 0;
         if (ht_one_of(t.name, ht_dropped)) {
             if (!t.closing && !t.selfclose) {
-                i = ht_skip_element(s, n, i, t.name, NULL);
+                i = ht_skip_element(s, n, i, t.name, NULL, &c.budget);
             }
             continue;
         }
@@ -738,7 +782,7 @@ char *pic_html_to_text(const char *s, size_t n, pic_html_resolve_fn resolve, voi
                 ht_list_close(&c);
             } else {
                 char *st = ht_attr(&t, "start");
-                ht_list_open(&c, t.name[0] == 'o' ? 'o' : 'u', st ? atoi(st) : 1);
+                ht_list_open(&c, t.name[0] == 'o' ? 'o' : 'u', st ? (int)strtol(st, NULL, 10) : 1);
                 free(st);
             }
         } else if (strcmp(t.name, "li") == 0) {
@@ -747,7 +791,7 @@ char *pic_html_to_text(const char *s, size_t n, pic_html_resolve_fn resolve, voi
             }
         } else if (strcmp(t.name, "blockquote") == 0) {
             ht_block(&c, 2);
-            c.quote += t.closing ? (c.quote > 0 ? -1 : 0) : 1;
+            c.quote += t.closing ? (c.quote > 0 ? -1 : 0) : (c.quote < HT_MAX_DEPTH ? 1 : 0);
         } else if (strcmp(t.name, "tr") == 0) {
             ht_block(&c, 1);
             c.cell = 0;

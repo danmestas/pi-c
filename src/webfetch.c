@@ -153,7 +153,7 @@ static int wf_parse(const char *raw, wf_url *u, const char **why) {
         }
         if (auth[0] == '[') {
             char *close = strchr(auth, ']');
-            if (!close || (close[1] != '\0' && close[1] != ':') || close - auth < 3) {
+            if (!close || (close[1] != '\0' && close[1] != ':') || close - auth < 3 || (size_t)(close - auth) + 1 >= sizeof host) {
                 *why = "the URL's host is malformed";
                 return -1;
             }
@@ -255,12 +255,13 @@ static void wf_dots(char *path) {
  * "name". Fills OUT; 0, or -1 when REF is not an http(s) URL. */
 static int wf_resolve_ref(const wf_url *base, const char *ref, wf_url *out, const char **why) {
     char tmp[WF_URL_MAX], clean[WF_URL_MAX];
-    size_t schemelen = strcspn(ref, ":/?#");
+    size_t schemelen;
     if (wf_clean_url(ref, clean, sizeof clean) != 0) {
         *why = "the redirect's address has a space or control character, or is too long";
         return -1;
     }
     ref = clean;
+    schemelen = strcspn(ref, ":/?#");
     if (ref[schemelen] == ':' && schemelen > 0) {
         return wf_parse(ref, out, why); /* has a scheme; wf_parse accepts only http and https */
     }
@@ -419,6 +420,12 @@ static int wf_on_body(void *ctx, const char *bytes, size_t n) {
 
 /* ---- text -------------------------------------------------------------------------------- */
 
+/* Windows-1252 for the bytes 0x80-0x9f (ISO-8859-1 has controls there; every page that says it is
+ * Latin-1 means this): the code point, or 0 for the five it leaves undefined. */
+static const unsigned short wf_cp1252[32] = {
+    0x20ac, 0, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017d, 0,
+    0,      0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178};
+
 /* IN as valid UTF-8 without NULs or bare CRs (malloc'd, *LEN set); LATIN1: its bytes are
  * ISO-8859-1. */
 static char *wf_utf8(const char *in, size_t n, int latin1, size_t *len) {
@@ -432,8 +439,15 @@ static char *wf_utf8(const char *in, size_t n, int latin1, size_t *len) {
         size_t need = c < 0x80 ? 1 : (c >= 0xc2 && c <= 0xdf) ? 2 : (c >= 0xe0 && c <= 0xef) ? 3 : (c >= 0xf0 && c <= 0xf4) ? 4 : 0;
         int ok = need > 0 && i + need <= n;
         if (latin1 && c >= 0x80) {
-            out[o++] = (char)(0xc0 | (c >> 6));
-            out[o++] = (char)(0x80 | (c & 0x3f));
+            unsigned cp = c >= 0xa0 ? c : wf_cp1252[c - 0x80];
+            if (cp >= 0x800) {
+                out[o++] = (char)(0xe0 | (cp >> 12));
+                out[o++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+                out[o++] = (char)(0x80 | (cp & 0x3f));
+            } else if (cp != 0) {
+                out[o++] = (char)(0xc0 | (cp >> 6));
+                out[o++] = (char)(0x80 | (cp & 0x3f));
+            }
             i++;
             continue;
         }
@@ -453,8 +467,12 @@ static char *wf_utf8(const char *in, size_t n, int latin1, size_t *len) {
             i++;
             continue;
         }
-        if (c == 0 || (c < 0x20 && c != '\n' && c != '\t' && c != '\r' && c != '\f')) {
+        if (c == 0 || (c < 0x20 && c != '\n' && c != '\t' && c != '\r') || c == 0x7f) {
             i++;
+            continue;
+        }
+        if (c == 0xc2 && (unsigned char)in[i + 1] >= 0x80 && (unsigned char)in[i + 1] <= 0x9f) {
+            i += 2; /* a C1 control: U+0080 to U+009F */
             continue;
         }
         if (c == '\r') {

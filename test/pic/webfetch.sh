@@ -239,6 +239,59 @@ pic dump | grep -q 'that site is not allowed' || fail "pre hook: no reason: $(pi
 rm -f "$HOME/.pic/hooks.json"
 printf 'PASS: hooks apply to web_fetch\n'
 
+# Hostile input must not crash the tool or run away: a very long bracketed host (in the URL, in a
+# redirect, in a link on the page), thousands of unclosed anchors and comments, a deeply nested
+# quote, a list that starts at the largest number, and escape characters written as entities or
+# bytes. A CPU limit makes a runaway fail the test instead of hanging it.
+long_host=$(head -c 290 /dev/zero | tr '\0' a)
+serve "head:200:$T/hello.txt:Content-Type: text/plain"
+fetch "http://[$long_host]/"
+has "web_fetch:" "long host in the URL"
+serve "head:302:-:Location: http://[$long_host]/x"
+fetch "http://127.0.0.1:$PORT/a"
+has "web_fetch:" "long host in a redirect"
+printf '<p>before <a href="http://[%s]/x">the link</a> after <img src="https://[%s]/i" alt="pic"></p>\n' "$long_host" "$long_host" > "$T/longhref.html"
+serve "head:200:$T/longhref.html:Content-Type: text/html"
+fetch "http://127.0.0.1:$PORT/p"
+has "the link" "long host in a link"
+has "after" "long host in a link"
+printf 'PASS: long hosts are bounded\n'
+
+limited() { ( ulimit -t 120; fetch "$@" ); n=$((n + 1)); }
+perl -e 'print "<p>start</p>", "<a href=x>link " x 150000, "<!-- open " x 150000, "<p>end</p>"' > "$T/quad.html"
+serve "head:200:$T/quad.html:Content-Type: text/html"
+limited "http://127.0.0.1:$PORT/q"
+has "start" "unclosed anchors"
+perl -e 'print "<p>start</p><a href=x>", "<!-- open " x 300000, "</a><p>end</p>"' > "$T/quad2.html"
+serve "head:200:$T/quad2.html:Content-Type: text/html"
+limited "http://127.0.0.1:$PORT/q"
+has "start" "unclosed comments in an anchor"
+printf 'PASS: unclosed tags are read in linear time\n'
+
+perl -e 'print "<blockquote>x<br>" x 300000' > "$T/quote.html"
+serve "head:200:$T/quote.html:Content-Type: text/html"
+limited "http://127.0.0.1:$PORT/q" 100
+has "x" "nested quotes"
+[ "$(pic dump | wc -c)" -lt 30000000 ] || fail "nested quotes: the output is $(pic dump | wc -c) bytes"
+printf 'PASS: nesting and output size are capped\n'
+
+printf '<p>a&#27;]8;;http://evil&#27;\\b &#155;31m c&#x7f;d &#128;e &#x9f;f &#7;g</p><ol start=2147483647><li>one<li>two</ol>\n' > "$T/esc.html"
+printf '<p>raw \302\233[31m cp \233 \200 end</p>' > "$T/c1.html"
+serve "head:200:$T/esc.html:Content-Type: text/html" "head:200:$T/c1.html:Content-Type: text/html" "head:200:$T/c1.html:Content-Type: text/html; charset=windows-1252"
+fetch "http://127.0.0.1:$PORT/e"
+has "two" "list start"
+has "a]8;;http://evil\\b 31m cd e f g" "entities"
+! LC_ALL=C grep -q "$(printf '\033')" "$T/out" || fail "escape entity: an ESC reached the output"
+! LC_ALL=C grep -q "$(printf '\302[\200-\237]')" "$T/out" || fail "C1 entity: a C1 control reached the output"
+! LC_ALL=C grep -q "$(printf '\007')" "$T/out" || fail "BEL entity reached the output"
+fetch "http://127.0.0.1:$PORT/e"
+! LC_ALL=C grep -q "$(printf '\302[\200-\237]')" "$T/out" || fail "raw C1: a C1 control reached the output"
+has "raw" "raw C1"
+fetch "http://127.0.0.1:$PORT/e"
+! LC_ALL=C grep -q "$(printf '\302[\200-\237]')" "$T/out" || fail "windows-1252: a C1 control reached the output"
+has "€" "windows-1252"
+printf 'PASS: control characters are dropped\n'
+
 # Bad input.
 for inp in '{}' '{"url":"ftp://example.com/x"}' '{"url":"file:///etc/passwd"}' '{"url":"http://user:pw@example.com/"}' \
     '{"url":"example.com"}' '{"url":"http://example.com/","max_chars":0}'; do
