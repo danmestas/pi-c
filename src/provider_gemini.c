@@ -12,6 +12,7 @@
 
 #include "gemini.h"
 #include "provider_http.h"
+#include "models.h"
 
 typedef struct {
     pic_model model;

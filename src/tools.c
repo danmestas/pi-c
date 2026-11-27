@@ -7,6 +7,9 @@
  * read, write and edit are replay-safe: write's bytes come from its input,
  * and edit computes the new file content first and journals it as the plan
  * when it commits "started", so a replay writes the same bytes. bash is not. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>

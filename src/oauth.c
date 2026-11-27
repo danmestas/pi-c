@@ -1,4 +1,7 @@
 /* The OAuth machinery the sign-in flows share; see oauth.h. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>

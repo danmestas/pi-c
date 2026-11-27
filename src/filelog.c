@@ -8,6 +8,9 @@
  * one. The file is read before that transaction begins: no write transaction
  * is held across file I/O. Which files to restore, and to what, is the
  * rewind component's decision; this file records and enforces. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>

@@ -2,6 +2,9 @@
  * follow the code that reads the setting (named on the row), and
  * docs/reference/settings.md names the same keys and defaults (make
  * test-docs compares them). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "settings.h"
 
 #include <ctype.h>

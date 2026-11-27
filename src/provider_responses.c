@@ -10,6 +10,7 @@
 #include "cred.h"
 #include "openai_responses.h"
 #include "provider_http.h"
+#include "models.h"
 
 
 typedef struct {

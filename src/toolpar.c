@@ -12,6 +12,9 @@
  *        when lost) and, for each call, is_error, its result and its image type and bytes
  * pic sends a child only those answers and 'c' (abort); a child reads EOF
  * as pic gone, and aborts too. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "toolpar.h"
 
 #include <errno.h>

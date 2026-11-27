@@ -1,4 +1,7 @@
 /* The workspace's verify command (verify.h). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <stdlib.h>

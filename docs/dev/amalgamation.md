@@ -66,6 +66,25 @@ A macro two files share belongs in a header.
 lists duplicate names and files missing from `PIC_SRC`. Compiling the merged unit under the full
 warning flags is `make pic` and `make pic-dev`.
 
+## Each file alone
+
+Every source also compiles by itself, as a project that vendors one builds it (flak vendors `net.c`
+and `noise.c`): with `-std=c11 -pedantic`, the include paths, and none of `PIC_WARN`'s feature-test
+macros. So a file includes every header it uses, rather than leaning on an earlier file of the unit,
+and one that calls what glibc hides under `-std=c11` (`strdup`, `realpath`, `clock_gettime`,
+`getaddrinfo`, `PATH_MAX`, `O_CLOEXEC`) starts, before its first include, with
+
+```c
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+```
+
+and `_GNU_SOURCE` the same way when it needs `strptime`. The value is 1, as the Makefile's `-D` and
+the unit's own defines give it, so the three agree. `test/pic/standalone.sh` checks it (`make
+test-standalone`, and `make test-pic`); macOS shows every call whatever the macros, so it is the
+Linux run that catches a missing define, and a missing include fails on either.
+
 ## Testing it
 
 `make test-amal` (the names check, then the shipped bundle) unpacks the tarball, builds it with the `cc` line from its own README, and runs

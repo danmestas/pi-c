@@ -2,6 +2,9 @@
  * bashExecution message. It runs through the same supervisor as the bash tool
  * (output limits, process group, abort on Ctrl-C), but is not a tool call: the
  * model sees it as a user message on its next request (unless excluded). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

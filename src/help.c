@@ -1,4 +1,7 @@
 /* pic help; see help.h. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "help.h"
 
 #include <stdio.h>

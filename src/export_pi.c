@@ -5,6 +5,9 @@
  * Only finished entries are written: never anything from the first entry of
  * an unfinished request on. Each export appends what is new after the
  * file's last complete entry, after dropping a torn last line. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>

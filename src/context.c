@@ -3,6 +3,9 @@
  * them: in each directory the first of AGENTS.override.md, AGENTS.md,
  * AGENTS.MD, CLAUDE.md, CLAUDE.MD, from the filesystem root down to the
  * workspace, after an optional global file ~/.pic/AGENTS.md. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>

@@ -1,4 +1,7 @@
 /* Asks: see ask.h and docs/dev/asks.md. Core: the record, the one answer, the wait. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

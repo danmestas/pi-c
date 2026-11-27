@@ -1,4 +1,7 @@
 /* Gitignore-style patterns (see ignore.h). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>

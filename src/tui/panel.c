@@ -1,4 +1,7 @@
 /* The settings panel's lines and keys; see panel.h. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "tui/panel.h"
 
 #include "tui/mjson.h"
@@ -465,7 +468,7 @@ static int pnl_value_line(tui_lines *out, const tui_panel *p, const tui_setting 
     } else if (s->nvalues) {
         for (size_t i = 0; i < s->nvalues; i++) {
             int on = strcmp(s->values[i], s->value) == 0;
-            size_t add = 3 + (on ? 2 : 0) + tui_width(s->labels[i], strlen(s->labels[i]));
+            size_t add = (on ? 5u : 3u) + tui_width(s->labels[i], strlen(s->labels[i]));
             if (lw + add > cols) {
                 break;
             }
@@ -984,7 +987,7 @@ static size_t pnl_fwd(const char *s, size_t at) {
 }
 
 /* Moves the selection by DIR rows (wrapping when WRAP), or to the first (PNL_FIRST) or last (PNL_LAST). */
-static void pnl_move(tui_panel *p, const tui_settings *l, long dir, int wrap) {
+static void pnl_move(tui_panel *p, const tui_settings *l, long dir, int wraps) {
     pnl_item *it = calloc(2 * l->n + 1, sizeof *it);
     size_t n, nrows = 0, *rows;
     long sel, at = 0;
@@ -1006,7 +1009,7 @@ static void pnl_move(tui_panel *p, const tui_settings *l, long dir, int wrap) {
         long to = at + dir;
         if (dir == PNL_FIRST || dir == PNL_LAST) {
             to = dir < 0 ? 0 : (long)nrows - 1;
-        } else if (wrap) {
+        } else if (wraps) {
             to = ((to % (long)nrows) + (long)nrows) % (long)nrows;
         } else {
             to = to < 0 ? 0 : to >= (long)nrows ? (long)nrows - 1 : to;

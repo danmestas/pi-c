@@ -1,5 +1,8 @@
 /* pic's user database: ~/.pic/pic.sqlite. Tables are prefixed picu_ (the
  * journal's are pic_, libfossil's fsl*) so one file could hold them all. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <stdatomic.h>

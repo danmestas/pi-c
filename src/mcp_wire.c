@@ -1,4 +1,7 @@
 /* The MCP protocol over streamable HTTP or a stdio pipe (mcp_wire.h). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

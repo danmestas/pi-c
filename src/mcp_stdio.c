@@ -3,6 +3,9 @@
  * is kept, the last part of it, for the error when it fails. Stopping it closes its stdin, then
  * sends SIGTERM and SIGKILL to its group, as Pi does, so a server started through npx or uvx
  * goes too. The composition root registers it; a build without processes does not. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>

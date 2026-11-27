@@ -1,6 +1,9 @@
 /* Peers: see peer.h. The tool runs outside any transaction (possibly in a parallel batch's child),
  * so it opens its own journal and the receiver's narrowly: it reads its call and inserts one inbox
  * row, and never recovers, migrates or leases either. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>

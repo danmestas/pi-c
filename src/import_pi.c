@@ -7,6 +7,9 @@
  * carried over: the messages are taken in file order as one path. The
  * answers are marked as from an unknown model, so any model is sent them
  * converted, never verbatim. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>

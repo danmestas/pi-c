@@ -6,6 +6,9 @@
  * call then runs as an effect: commit started, act, commit the result. The
  * calls of one reply run at the same time (toolpar.h) unless toolExecution
  * is "sequential"; their results reach the transcript in call order. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>

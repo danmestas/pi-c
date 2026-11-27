@@ -4,6 +4,9 @@
  * cursor. A collapsed paste is stored in the text as its marker, and in a
  * table as marker -> original text; take expands markers that match the
  * table exactly. Paste numbering restarts after each submit/clear. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "tui/editor.h"
 
 #include <ctype.h>

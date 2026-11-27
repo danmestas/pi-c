@@ -1,4 +1,7 @@
 /* The theme set; see themes.h. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "tui/themes.h"
 
 #include <stdarg.h>

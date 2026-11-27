@@ -1,6 +1,9 @@
 /* Pi's theme model: tokens, theme files, colour conversion; see theme.h. The
  * OKHSL conversion is a port of Pi's (packages/tui/src/oklab.ts), itself
  * Bjorn Ottosson's reference implementation (MIT). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "tui/theme.h"
 
 #include <ctype.h>

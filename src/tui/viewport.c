@@ -1,4 +1,7 @@
 /* The fullscreen viewport's math and line operations; see viewport.h. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "tui/viewport.h"
 
 #include <stdint.h>

@@ -3,6 +3,9 @@
  * last entries. Events carry "seq" where they come from an entry, so a
  * client that restarts with --from its last seq sees no gap and no
  * duplicate. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -20,6 +23,7 @@
 #include "inbox.h"
 #include "models.h"
 #include "pic.h"
+#include "platform.h"
 #include "sqlar.h"
 
 #define ATT_KEYS 64

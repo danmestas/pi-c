@@ -8,6 +8,7 @@
 #include "anthropic.h"
 #include "openai_chat.h"
 #include "provider_http.h"
+#include "models.h"
 
 
 typedef struct {

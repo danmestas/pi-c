@@ -1,5 +1,8 @@
 /* Listings: get_available_models and get_commands, Pi's shapes, answered
  * through the RPC command registry (listings.h). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>

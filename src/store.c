@@ -1,6 +1,9 @@
 /* Storage: one libfossil-hosted SQLite database, shared by the pic processes
  * of a workspace; each conversation is worked by one of them at a time
  * (docs/design/shared-store.md). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>

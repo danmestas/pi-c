@@ -1,6 +1,9 @@
 /* Pi's keybindings; see keymap.h. The names, defaults and descriptions are
  * those of Pi's keybindings.ts (packages/coding-agent) and tui keybindings.ts
  * on Linux and macOS (Pi's Windows and WSL variants are not reproduced). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "tui/keymap.h"
 
 #include <stdarg.h>

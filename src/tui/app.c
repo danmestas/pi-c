@@ -9,6 +9,9 @@
  * follow_up, clear_queue, abort; events on its stdout, notices on its stderr).
  * Esc sends abort; SIGINT, which pic also turns into a clean cancel, is the
  * fallback. A "!" command runs as `pic bash`, which journals it. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -6761,7 +6764,8 @@ static void wk_load(app *a, const char *data, int tell) {
                 char title[300], every[16];
                 for (int k = 0; k < 8; k++) {
                     if (!a->wk_asked[k][0] || k == 7) {
-                        (void)snprintf(a->wk_asked[k], sizeof a->wk_asked[k], "%s", w->name);
+                        _Static_assert(sizeof a->wk_asked[k] == sizeof w->name, "a wake's name fits wk_asked whole");
+                        memcpy(a->wk_asked[k], w->name, sizeof a->wk_asked[k]);
                         break;
                     }
                 }

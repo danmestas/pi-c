@@ -1,5 +1,8 @@
 /* The MCP client: servers as rows, their sealed secrets, their tools in the registry, and
  * pic mcp (mcp.h). The protocol is mcp_wire.c's. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <ctype.h>
 #include <limits.h>
 #include <stdarg.h>
