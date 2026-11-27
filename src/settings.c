@@ -130,8 +130,7 @@ static const pic_setting_def pst_rows[] = {
      PIC_APPLY_NEXT_USE},
     /* websearch_native.c: only brave turns the provider's own search off */
     {"webSearch", "auto", "webSearch", NULL, G_BEHAVIOUR, "Web search", PIC_SET_CHOICE, {"auto", "brave"}, {NULL}, 0, 0, NULL, NULL,
-     "Where the web_search tool searches: auto uses the model provider's own search when it has one (billed per search by "
-     "that provider), brave always uses Brave Search.",
+     "Where web_search searches: the model provider's own search (billed by it), or always Brave.",
      PIC_APPLY_NEXT_REQUEST},
     /* userdb.c pic_offline (catalog_fetch.c, keyprobe.c), app.c: only true is on */
     {"offline", "false", "offline", NULL, G_BEHAVIOUR, "Offline", PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,

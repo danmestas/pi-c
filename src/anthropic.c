@@ -9,7 +9,7 @@
 #include <string.h>
 
 #include "anthropic.h"
-#include "websearch_native.h"
+#include "stripctl.h"
 
 static int an_fail(pic_anthropic *d, const char *fmt, ...) {
     va_list ap;

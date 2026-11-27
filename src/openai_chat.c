@@ -11,7 +11,7 @@
 #include <string.h>
 
 #include "openai_chat.h"
-#include "websearch_native.h"
+#include "stripctl.h"
 
 static int oc_fail(pic_chat *c, const char *fmt, ...) {
     va_list ap;

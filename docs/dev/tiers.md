@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 61 |
-| bundled | 90 |
+| bundled | 91 |
 | client | 40 |
 | root | 1 |
 | data | 6 |
@@ -98,6 +98,7 @@ Generated; do not edit between the markers.
 | `src/cred.h` | core | - | os | credential store interface |
 | `src/doctor.c` | bundled | - | durability | pic doctor: names a journal's holders, stops the older pics that keep it, and migrates it |
 | `src/doctor.h` | bundled | - | durability | pic doctor interface |
+| `src/stripctl.h` | bundled | tool | vendor | control characters out of JSON text from a provider's web search, header-only so each stream decoder carries it |
 | `src/update.c` | bundled | - | os | pic update: pulls trunk, builds and tests it in a source checkout, installs it over the running pic when green |
 | `src/update.h` | bundled | - | os | pic update interface |
 | `src/endpoints.c` | bundled | model | vendor | saved model endpoints: their rows and the checks on a name and a URL; models.c resolves NAME/MODEL through them |

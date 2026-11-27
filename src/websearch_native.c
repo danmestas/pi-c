@@ -118,31 +118,3 @@ int pic_websearch_native_possible(void) {
     }
     return 0;
 }
-
-void pic_json_strip_controls(char *j) {
-    char *o = j;
-    for (const char *p = j; *p;) {
-        unsigned char c = (unsigned char)*p;
-        if (c == '\\' && p[1] == 'u' && p[2] == '0' && p[3] == '0' && isxdigit((unsigned char)p[4]) && isxdigit((unsigned char)p[5])) {
-            char hx[3] = {p[4], p[5], 0};
-            int v = (int)strtol(hx, NULL, 16);
-            if (v < 0x20 || (v >= 0x7f && v <= 0x9f)) {
-                p += 6;
-                continue;
-            }
-            memmove(o, p, 6);
-            o += 6;
-            p += 6;
-        } else if (c == '\\' && p[1]) { /* an escape: the pair stays whole, so \\u001b is a backslash and text */
-            o[0] = p[0];
-            o[1] = p[1];
-            o += 2;
-            p += 2;
-        } else if (c == 0x7f || (c == 0xc2 && (unsigned char)p[1] >= 0x80 && (unsigned char)p[1] <= 0x9f)) {
-            p += c == 0x7f ? 1 : 2;
-        } else {
-            *o++ = *p++;
-        }
-    }
-    *o = '\0';
-}

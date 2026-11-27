@@ -10,7 +10,7 @@
 #include <string.h>
 
 #include "openai_responses.h"
-#include "websearch_native.h"
+#include "stripctl.h"
 
 static int ors_fail(pic_responses *r, const char *fmt, ...) {
     va_list ap;

@@ -66,7 +66,7 @@ provider and sign-in are known to search. The reply keeps what came back: Anthro
 item is left out of the replayed input), and OpenRouter's `delta.annotations` (shown, not replayed:
 the assistant message goes back as it came). The neutral content, which the transcript and other
 models see, gets a "Searched the web for" line and a "Sources" list, passed through
-`pic_json_strip_controls`; the native form stays verbatim. Not built: Gemini (search shares a
+`pic_json_strip_controls` (`stripctl.h`); the native form stays verbatim. Not built: Gemini (search shares a
 request with function tools only from Gemini 3 with `includeServerSideToolInvocations`, and the
 server-side tool parts must be passed back, which the decoder does not keep) and the ChatGPT
 sign-in (unknown whether its token may search; it gets the function).

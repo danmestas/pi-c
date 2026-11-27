@@ -32,10 +32,4 @@ char *pic_websearch_prepend(const char *tools, const char *native);
  * even with no Brave key. */
 int pic_websearch_native_possible(void);
 
-/* Removes from the JSON text J (in place) what could steer a terminal when shown: the escapes
- * \u0000-\u001f (but not the ones for newline and tab, which have their short forms), \u007f and
- * \u0080-\u009f, and the raw bytes DEL and C1 as UTF-8. For the text a provider's search brings
- * from the open web. */
-void pic_json_strip_controls(char *j);
-
 #endif
