@@ -81,6 +81,10 @@ typedef struct pic_model_source {
 void pic_model_source_register(const pic_model_source *s);
 /* The registered source's answers; -1 ("no model source") and NULL with none. */
 int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap);
+/* A name that holds a key and serves no model (brave-search, for web_search): 1 and M's provider
+ * and key_env filled, or 0 for any other name. `pic login` and /login take it; routing rules and
+ * imports do not. */
+int pic_model_keyname(const char *provider, pic_model *m);
 char *pic_usage_priced(const pic_model *m, const char *raw_usage);
 
 /* The index of LEVEL in pic_thinking_names, or -1. */

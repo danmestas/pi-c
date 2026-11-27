@@ -54,7 +54,7 @@ static const pic_setting_def pst_rows[] = {
      NULL, "every model with a key",
      "The models Ctrl+P cycles through. Enter opens the list of patterns.", PIC_APPLY_NOW},
     /* main.c, search.c pic_toolset_configure */
-    {"defaultTools", "read,bash,edit,write,send_message,wake,web_fetch", "defaultTools", NULL, G_MODEL, "Default tools", PIC_SET_TEXT, {NULL}, {NULL},
+    {"defaultTools", "read,bash,edit,write,send_message,wake,web_fetch,web_search", "defaultTools", NULL, G_MODEL, "Default tools", PIC_SET_TEXT, {NULL}, {NULL},
      0, 0, T_TOOLS, NULL,
      "The tools a request offers, as --tools takes them: names, or +name and -name to change the default; empty is none.",
      PIC_APPLY_NEXT_REQUEST},

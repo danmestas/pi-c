@@ -37,3 +37,18 @@ body without one grows past it), 30 seconds for the whole call across all hops, 
 (`text/*`, JSON, XML, JavaScript, YAML, and a body with no type that has no NUL byte). The result
 is cut to `max_chars`; the whole converted text goes to `pic_tool_hooks.output`, kept as
 `pic:output/N` for `read`.
+
+## web_search
+
+Status: built 2026-11-27 (ticket 90, second half). Tier: bundled (`src/websearch.c`). Clock: vendor
+(Brave's API). Record: none new; a call is an effect, replay-safe. Default: on when a key exists (`ws_on`: the sealed row or the variable, no unlock needed).
+
+One GET of `https://api.search.brave.com/res/v1/web/search?q=...&count=N` with the key in
+`X-Subscription-Token`. The key is the credential `brave-search` (`pic login brave-search`, which
+`known_provider` in `main.c` accepts through `pic_model_keyname`, which the terminal's `/login` and `auth status` use too; routing rules and imports refuse it) or `BRAVE_API_KEY`, read
+through `pic_cred_get`, wiped after the call and scrubbed from any error. Results are taken with
+SQLite's JSON functions, so a reply that is not JSON, or has no `web.results`, is an answer and not
+a crash; each field goes through `pic_web_utf8` (controls dropped) and `pic_html_plain` (Brave puts
+`<strong>` and entities in snippets). Caps: 10 results, 400 query characters, 2 MB, 20 seconds.
+`PIC_TEST_WEB_SEARCH_URL` (dev builds only) replaces the endpoint, so the tests use the fake server.
+It is not a registered read-only tool (`read_only` 0): the query leaves the machine.
