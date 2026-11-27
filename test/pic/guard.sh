@@ -89,10 +89,10 @@ exit 0
 SH
 behave() { printf '%s\n' "$1" > "$T/h/behave"; rm -f "$T/h/fired"; }
 fired() { [ -e "$T/h/fired" ] && wc -l < "$T/h/fired" | tr -d ' ' || echo 0; }
-# hooks EVENT REQUIRED: one hook on Bash for EVENT, timeout 1 s.
+# hooks EVENT REQUIRED [SECONDS]: one hook on Bash for EVENT, timeout SECONDS (1 s when not given).
 hooks() {
-    printf '{"hooks": {"%s": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "sh %s/h/hook.sh", "timeout": 1%s}]}]}}\n' \
-        "$1" "$T" "${2:+, \"required\": $2}" > "$HOME/.pic/hooks.json"
+    printf '{"hooks": {"%s": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "sh %s/h/hook.sh", "timeout": %s%s}]}]}}\n' \
+        "$1" "$T" "${3:-1}" "${2:+, \"required\": $2}" > "$HOME/.pic/hooks.json"
 }
 # no_secret WHAT: no request, the journal, nor the hooks' transcript rows hold it.
 no_secret() {
@@ -194,7 +194,7 @@ if [ "$FAULTS" = yes ]; then
     # crash_case NAME POINT BEHAVIOUR WANT RUNS: the job crashes at POINT, the
     # recovery finishes it; the last request holds WANT and never the secret.
     crash_case() {
-        hooks PostToolUse true
+        hooks PostToolUse true 15 # these test crashes, not the timeout: 1 s can pass under a loaded suite
         behave "$3"
         rm -f "$DB" "$DB-wal" "$DB-shm" "$HOME/.pic/pic.sqlite"
         serve "sse:$T/leak.sse" "$text"
