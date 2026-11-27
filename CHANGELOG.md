@@ -5,7 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-27
 
-- On Linux, `pic update` now shows why it failed instead of an empty message, and a phone's prompt into an existing conversation starts it instead of failing with a blank session name.
+- On Linux, `pic update` now shows why it failed instead of an empty message, a phone's prompt into an existing conversation starts it instead of failing with a blank session name, and `pic remote pair` takes its y or n answer without Enter.
 - pic builds with gcc 15 on Linux again, and no longer passes a null list to the C library's sort when a list is empty.
 - pic's full test suite now runs nightly on a Linux machine as well as on the Mac.
 - For programs that vendor pic's sources, such as flak: each source file now compiles on its own with `-std=c11 -pedantic` under glibc, defining the feature-test macros it needs itself.
