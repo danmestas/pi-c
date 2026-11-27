@@ -202,7 +202,8 @@ static char *pch_build_body(pic_store *s, const pch_state *st, const char *level
     if (sqlite3_prepare_v2(
             s->db,
             "SELECT CASE WHEN json_array_length(?3) = 0 AND ?16 IS NULL THEN json_remove(b,'$.tools') ELSE b END FROM (SELECT json_patch(json_object('model',?1,'messages',json(?2),'stream',json('true'),"
-            "  'tools',json((SELECT CASE WHEN ?16 IS NULL THEN a ELSE '[' || json(?16) || CASE WHEN json_array_length(a) = 0 THEN '' ELSE ',' END || substr(a,2) END FROM"
+            "  'tools',json((SELECT CASE WHEN ?16 IS NULL THEN a WHEN ?17 THEN '[' || json(?16) || CASE WHEN json_array_length(a) = 0 THEN '' ELSE ',' END || substr(a,2)"
+            "      ELSE json_insert(a,'$[#]',json(?16)) END FROM"
             "    (SELECT json_group_array(json_object('type','function','function',json_object("
             "    'name',json_extract(value,'$.name'),'description',json_extract(value,'$.description'),"
             "    'parameters',json(json_extract(value,'$.input_schema'))))) AS a FROM json_each(?3))))),"
@@ -232,6 +233,7 @@ static char *pch_build_body(pic_store *s, const pch_state *st, const char *level
     if (native) {
         sqlite3_bind_text(q, 16, native, -1, SQLITE_STATIC);
     }
+    sqlite3_bind_int(q, 17, cc != NULL); /* the cache mark goes on the last tool: keep that a function */
     sqlite3_bind_text(q, 3, tools, -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 4, c->supports_usage_in_streaming);
     sqlite3_bind_int(q, 5, c->supports_store);

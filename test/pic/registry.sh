@@ -7,7 +7,7 @@
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
 SQLITE3=${SQLITE3:-sqlite3}
-unset BRAVE_API_KEY # web_search is offered when a key exists
+for v in $(env | sed -nE 's/^([A-Za-z0-9_]*_(API_KEY|TOKEN))=.*/\1/p'); do unset "$v"; done # web_search is offered when a key exists
 FAULTS=yes
 [ "${1:-}" = --no-faults ] && FAULTS=no
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-registry.XXXXXX")

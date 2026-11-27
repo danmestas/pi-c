@@ -136,7 +136,7 @@ printf 'PASS: responses: openai and xai search natively, kept and replayed\n'
 # brings are shown as a source list. The assistant message goes back as it came (no annotations).
 API_PATH=/chat/completions ask openrouter/test/model "sse:$N/openrouter.sse" "sse:$(dirname "$N")/chat-streams/text.sse"
 grep -q '{"type":"openrouter:web_search"}' "$T/log/1.req" || fail "openrouter: no server tool: $(grep -o '"tools".\{0,200\}' "$T/log/1.req" | head -c 500)"
-grep -q '"tools":\[{"type":"openrouter:web_search"},{"type":"function"' "$T/log/1.req" || fail "openrouter: the server tool is not first"
+grep -q '{"type":"openrouter:web_search"}\]' "$T/log/1.req" || fail "openrouter: the server tool is not last"
 ! grep -q '"name":"web_search"' "$T/log/1.req" || fail "openrouter: the function was declared too"
 D=$(pic dump)
 printf '%s\n' "$D" | grep -qF 'C is a language.' || fail "openrouter: no answer text"

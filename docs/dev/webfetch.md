@@ -56,8 +56,8 @@ a crash; each field goes through `pic_web_utf8` (controls dropped) and `pic_html
 `websearch_native.c` (bundled, clock vendor) decides, per request, whether an adapter declares the
 provider's server tool in place of the web_search function: `pic_websearch_native` takes the
 session's tools and returns them without the function plus the declaration in the wire shape, and
-each adapter puts it in its tools array (Anthropic and OpenRouter first, so the cache mark on the last
-tool stays on a function; Responses last). It applies only when the function is in the tools, the
+each adapter puts it in its tools array (first for Anthropic, and for a Chat Completions model that
+takes cache marks, so the mark on the last tool stays on a function; last otherwise). It applies only when the function is in the tools, the
 setting `webSearch` is auto, offline is off, the conversation's permission mode is allow or
 ask-edits (pic cannot gate a server-side call, so the gating modes get the function), and the
 provider and sign-in are known to search. The reply keeps what came back: Anthropic's
