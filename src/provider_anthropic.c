@@ -12,6 +12,7 @@
 #include "anthropic.h"
 #include "provider_http.h"
 #include "models.h"
+#include "websearch_native.h"
 
 #define API_VERSION "2026-10-21"
 #define MAX_TOKENS 64000
@@ -166,6 +167,15 @@ static char *build_body(pic_store *s, const anth_state *st, const char *level, i
         free(system_prompt);
         free(tools);
         return NULL;
+    }
+    { /* the provider's own search in place of the web_search function (websearch_native.h) */
+        char *native = NULL, *fn = pic_websearch_native(s, submission, &st->model, tools, &native), *with = NULL;
+        if (fn && native && (with = pic_websearch_prepend(fn, native))) {
+            free(tools);
+            tools = with;
+        }
+        free(fn);
+        free(native);
     }
     /* Pi's breakpoints, when ?8 (the cache_control object) is set: the system
      * prompt, the last tool, and the last block of a final user message. */

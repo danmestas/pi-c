@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "anthropic.h"
+#include "websearch_native.h"
 
 static int an_fail(pic_anthropic *d, const char *fmt, ...) {
     va_list ap;
@@ -219,6 +220,12 @@ static int block_delta(pic_anthropic *d, const char *data, size_t len) {
         want_block = "thinking", field = "$.delta.thinking", into = &d->text;
     } else if (strcmp(kind, "signature_delta") == 0) {
         want_block = "thinking", field = "$.delta.signature", into = &d->extra;
+    } else if (strcmp(kind, "citations_delta") == 0) { /* a text block's sources, kept for replay */
+        want_block = "text", field = "$.delta.citation", into = &d->extra;
+        if (d->extra.len > 0 && an_buf_add(d, &d->extra, ",", 1) != 0) {
+            free(kind);
+            return -1;
+        }
     } else if (strcmp(kind, "input_json_delta") == 0) {
         want_block = NULL, field = "$.delta.partial_json", into = &d->extra;
         d->extra_is_input = 1;
@@ -256,7 +263,9 @@ static int block_stop(pic_anthropic *d, const char *data, size_t len) {
         return -1;
     }
     if (strcmp(d->block_type, "text") == 0) {
-        rc = an_sql_text(d, NULL, "SELECT json_set(?1, '$.text', ?2)", &final, 2, b, strlen(b), t, d->text.len);
+        rc = x[0] ? an_sql_text(d, NULL, "SELECT json_set(?1, '$.text', ?2, '$.citations', json('[' || ?3 || ']'))", &final, 3, b,
+                                strlen(b), t, d->text.len, x, d->extra.len)
+                  : an_sql_text(d, NULL, "SELECT json_set(?1, '$.text', ?2)", &final, 2, b, strlen(b), t, d->text.len);
     } else if (strcmp(d->block_type, "thinking") == 0) {
         rc = an_sql_text(d, NULL, "SELECT json_set(?1, '$.thinking', ?2, '$.signature', ?3)", &final, 3, b, strlen(b), t,
                       d->text.len, x, d->extra.len);
@@ -418,11 +427,18 @@ char *pic_anthropic_neutral(sqlite3 *db, const char *native) {
             "   'signature',json_extract(value,'$.signature'))"
             " WHEN 'redacted_thinking' THEN json_object('type','thinking','thinking','','signature',"
             "   json_extract(value,'$.data'),'redacted',json('true'))"
+            " WHEN 'server_tool_use' THEN CASE WHEN json_extract(value,'$.name') = 'web_search' THEN json_object('type','text',"
+            "   'text','Searched the web for: ' || coalesce(json_extract(value,'$.input.query'),'')) END"
+            " WHEN 'web_search_tool_result' THEN json_object('type','text','text',CASE json_type(value,'$.content')"
+            "   WHEN 'array' THEN 'Sources:' || coalesce((SELECT group_concat(char(10) || (r.key + 1) || '. ' ||"
+            "     coalesce(json_extract(r.value,'$.title'),'') || char(10) || '   ' || coalesce(json_extract(r.value,'$.url'),''), '')"
+            "     FROM json_each(o.value,'$.content') r), '')"
+            "   ELSE 'The search failed: ' || coalesce(json_extract(value,'$.content.error_code'),'an error') END)"
             " WHEN 'tool_use' THEN json_object('type','toolCall','id',coalesce(json_extract(value,'$.id'),''),"
             "   'name',coalesce(json_extract(value,'$.name'),''),'arguments',"
             "   CASE json_type(value,'$.input') WHEN 'object' THEN json(json_extract(value,'$.input'))"
             "   ELSE json_object('pic_invalid_input', json_extract(value,'$.input')) END)"
-            " END AS x FROM json_each(?1) ORDER BY key) WHERE x IS NOT NULL",
+            " END AS x FROM json_each(?1) o ORDER BY o.key) WHERE x IS NOT NULL",
             -1, &q, NULL) != SQLITE_OK) {
         return NULL;
     }
@@ -432,6 +448,9 @@ char *pic_anthropic_neutral(sqlite3 *db, const char *native) {
         out = malloc(strlen(t) + 1);
         if (out) {
             memcpy(out, t, strlen(t) + 1);
+            if (strstr(native, "web_search_tool_result")) {
+                pic_json_strip_controls(out); /* titles come from the open web */
+            }
         }
     }
     sqlite3_finalize(q);

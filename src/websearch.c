@@ -17,6 +17,7 @@
 #include "userdb.h"
 #include "webfetch.h"
 #include "websearch.h"
+#include "websearch_native.h"
 
 #define WS_ENDPOINT "https://api.search.brave.com/res/v1/web/search"
 #define WS_MAX_BODY (2u * 1024u * 1024u)
@@ -355,7 +356,7 @@ out:
  * with --tools it is offered without one and explains how to add it. */
 static int ws_on(void) {
     const char *env = getenv("BRAVE_API_KEY");
-    return pic_cred_stored(PIC_WEBSEARCH_KEY) || (env && *env);
+    return pic_cred_stored(PIC_WEBSEARCH_KEY) || (env && *env) || pic_websearch_native_possible();
 }
 
 /* A GET that changes nothing here, so a replay after a crash is safe; it still sends words to a
