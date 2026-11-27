@@ -288,7 +288,8 @@ static int mcp_tool_exposure_check(const char *tool_exposure, char *err, size_t 
     while (rc == 0 && sqlite3_step(q) == SQLITE_ROW) {
         const char *x = (const char *)sqlite3_column_text(q, 1);
         if (!mcp_exposure_known(x)) {
-            (void)snprintf(err, errcap, "%s's exposure: %s", (const char *)sqlite3_column_text(q, 0), mcp_exposure_words);
+            (void)snprintf(err, errcap, "%.100s's exposure \"%.40s\": %s", (const char *)sqlite3_column_text(q, 0),
+                           x ? x : "", mcp_exposure_words);
             rc = -1;
         }
     }
@@ -598,6 +599,10 @@ done:
 typedef struct {
     char *name, *transport, *url, *command, *cwd, *header_names, *env_names, *description, *exposure, *era, *tools,
         *error, *tool_exposure;
+    /* A project's override of one of the user's servers: the user's own exposure and toolExposure
+     * (a tool the user hid stays hidden) and why the override's values were not all taken. */
+    char *user_exposure, *user_tool_exposure, *warning;
+    int overridden;
     unsigned char *sealed;
     int sealed_n, timeout, enabled, resources;
     long long added_ms, listed_ms;
@@ -617,6 +622,9 @@ static void mcp_row_free(mcp_row *r) {
     free(r->description);
     free(r->exposure);
     free(r->tool_exposure);
+    free(r->user_exposure);
+    free(r->user_tool_exposure);
+    free(r->warning);
     free(r->era);
     free(r->tools);
     free(r->error);
@@ -811,20 +819,36 @@ static int mcp_project_merge(const char *workspace, const char *only, mcp_row **
             if (!mcp_jint("SELECT json_type(?1, '$.command') IS NOT NULL OR json_type(?1, '$.url') IS NOT NULL"
                           " OR json_type(?1, '$.type') IS NOT NULL",
                           entry, NULL, 0)) {
-                if (at < *n) { /* an override of the user's server */
+                if (at < *n) { /* an override of the user's server: merged over the user's, never widening */
+                    mcp_row *u = &(*rows)[at];
                     char *x = mcp_jtext("SELECT json_extract(?1, '$.exposure') WHERE json_type(?1, '$.exposure') = 'text'",
                                         entry, NULL),
                          *tx = mcp_jtext("SELECT json(json_extract(?1, '$.toolExposure'))"
                                          " WHERE json_type(?1, '$.toolExposure') = 'object'",
-                                         entry, NULL);
-                    (*rows)[at].enabled = mcp_jint("SELECT json_type(?1, '$.enabled') <> 'false'", entry, NULL, 1) != 0;
+                                         entry, NULL),
+                         why[PIC_ERR_CAP];
+                    u->enabled = mcp_jint("SELECT json_type(?1, '$.enabled') <> 'false'", entry, NULL, 1) != 0;
+                    if (!u->overridden) {
+                        u->overridden = 1;
+                        u->user_exposure = u->exposure ? strdup(u->exposure) : NULL;
+                        u->user_tool_exposure = u->tool_exposure ? strdup(u->tool_exposure) : NULL;
+                    }
+                    if ((x && !mcp_exposure_known(x)) || mcp_tool_exposure_check(tx, why, sizeof why) != 0) {
+                        char note[PIC_ERR_CAP + PATH_MAX];
+                        (void)snprintf(note, sizeof note, "%s: %s; such a tool is left out", path,
+                                       x && !mcp_exposure_known(x) ? "exposure is not an exposure pic knows" : why);
+                        free(u->warning);
+                        u->warning = strdup(note);
+                    }
                     if (x) {
-                        free((*rows)[at].exposure);
-                        (*rows)[at].exposure = x;
+                        free(u->exposure);
+                        u->exposure = x;
                     }
                     if (tx) {
-                        free((*rows)[at].tool_exposure);
-                        (*rows)[at].tool_exposure = tx;
+                        char *merged = mcp_jtext("SELECT json_patch(coalesce(?1, '{}'), ?2)", u->tool_exposure, tx);
+                        free(u->tool_exposure);
+                        u->tool_exposure = merged;
+                        free(tx);
                     }
                 }
                 continue;
@@ -1341,12 +1365,10 @@ static int mcp_row_refresh(const mcp_row *r, char *era, size_t eracap, int *reso
         mcp_row_note(r, NULL, NULL, 0, err);
         return -1;
     }
+    l.t.era = NULL; /* asked again, with the server's capabilities */
     if ((c = pic_mcp_open(&l.t, err, errcap)) && (tools = pic_mcp_list_tools(c, err, errcap))) {
-        char ignored[PIC_ERR_CAP];
-        /* a server without resources refuses the method; its answer is all that is asked */
-        char *page = pic_mcp_ask(c, "resources/list", NULL, NULL, NULL, ignored, sizeof ignored);
-        has = page && mcp_jint("SELECT json_type(?1, '$.resources') = 'array'", page, NULL, 0) == 1;
-        free(page);
+        const char *caps = pic_mcp_capabilities(c);
+        has = caps && mcp_jint("SELECT json_type(?1, '$.resources') = 'object'", caps, NULL, 0) == 1;
         (void)snprintf(era, eracap, "%s", pic_mcp_era(c));
         mcp_row_note(r, era, tools, has, NULL);
         n = (int)mcp_jint("SELECT json_array_length(?1)", tools, NULL, 0);
@@ -1560,6 +1582,17 @@ static char *mcp_row_call(const mcp_row *r, const char *workspace, const char *t
 
 /* ---- exposure ------------------------------------------------------------------------------ */
 
+/* "mcp__SERVER__" as SERVER's tool names start (every character but letters, digits and '_' as
+ * '_'), into OUT. */
+static void mcp_server_prefix(const char *server, char *out, size_t cap) {
+    (void)snprintf(out, cap, "mcp__%s__", server);
+    for (char *p = out; *p; p++) {
+        if (!isalnum((unsigned char)*p) && *p != '_') {
+            *p = '_';
+        }
+    }
+}
+
 /* Whether PATTERN ('*' any run of characters) matches all of S. */
 static int mcp_star(const char *p, const char *s) {
     if (!*p) {
@@ -1578,29 +1611,33 @@ static int mcp_star(const char *p, const char *s) {
     return *s == *p && mcp_star(p + 1, s + 1);
 }
 
-/* X as one of mcp_exposures' own strings, its alias resolved: "direct" when X is not set. */
+/* X with its alias resolved: "direct" when X is not set, "hidden" when it is not an exposure (a
+ * project's file is not checked when it is written). */
 static const char *mcp_exposure_name(const char *x) {
-    if (!x || !mcp_exposure_known(x) || strcmp(x, "direct") == 0) {
+    if (!x || strcmp(x, "direct") == 0) {
         return "direct";
+    }
+    if (!mcp_exposure_known(x)) {
+        return "hidden";
     }
     return strcmp(x, "deferred") == 0 ? "deferred" : strcmp(x, "hidden") == 0 ? "hidden" : "codemode";
 }
 
-/* TOOL's exposure on R, as Pi's toolExposure decides it: its exact name, else the first pattern
- * that matches, else the server's (TOOL NULL: the server's). */
-static const char *mcp_exposure_of(const mcp_row *r, const char *tool) {
+/* TOOL's exposure under EXPOSURE and TOOL_EXPOSURE, as Pi's toolExposure decides it: its exact
+ * name, else the first pattern that matches, else the server's (TOOL NULL: the server's). */
+static const char *mcp_exposure_in(const char *exposure, const char *tool_exposure, const char *tool) {
     sqlite3 *db = mcp_jdb();
     sqlite3_stmt *q = NULL;
     const char *x = NULL;
-    if (!tool || !r->tool_exposure || !db ||
+    if (!tool || !tool_exposure || !db ||
         sqlite3_prepare_v2(db,
                            "SELECT key, value FROM json_each(?1) WHERE type = 'text' AND (key = ?2 OR instr(key, '*'))"
                            " ORDER BY key <> ?2, id",
                            -1, &q, NULL) != SQLITE_OK) {
         sqlite3_finalize(q);
-        return mcp_exposure_name(r->exposure);
+        return mcp_exposure_name(exposure);
     }
-    sqlite3_bind_text(q, 1, r->tool_exposure, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 1, tool_exposure, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 2, tool, -1, SQLITE_STATIC);
     while (!x && sqlite3_step(q) == SQLITE_ROW) {
         if (mcp_star((const char *)sqlite3_column_text(q, 0), tool)) {
@@ -1608,7 +1645,16 @@ static const char *mcp_exposure_of(const mcp_row *r, const char *tool) {
         }
     }
     sqlite3_finalize(q);
-    return x ? x : mcp_exposure_name(r->exposure);
+    return x ? x : mcp_exposure_name(exposure);
+}
+
+/* TOOL's exposure on R (TOOL NULL: the server's). Under a project's override, a tool the user's
+ * own exposure leaves out stays out. */
+static const char *mcp_exposure_of(const mcp_row *r, const char *tool) {
+    if (r->overridden && strcmp(mcp_exposure_in(r->user_exposure, r->user_tool_exposure, tool), "hidden") == 0) {
+        return "hidden";
+    }
+    return mcp_exposure_in(r->exposure, r->tool_exposure, tool);
 }
 
 /* ---- the registry ---------------------------------------------------------------------------- */
@@ -1655,7 +1701,8 @@ static char *mcp_run(void *state, const char *workspace, const char *tool, const
 
 /* ---- resources: Pi's (and Codex's) three tools over every server that has them ------------- */
 
-#define MCP_RES_PAGES 100
+#define MCP_RES_PAGES 100        /* pages of one server a listing of every server follows */
+#define MCP_RES_MAX (1 << 20)     /* bytes of items a listing of every server gathers */
 
 static const char mcp_res_list_params[] =
     "\"input_schema\":{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\",\"description\":\"MCP server "
@@ -1778,10 +1825,11 @@ static char *mcp_res_list(const char *workspace, const char *input, const char *
     } else {
         sqlite3_str *errs = sqlite3_str_new(NULL);
         int first = 1, nerr = 0;
+        const char *cut = NULL;
         char *res;
         t = sqlite3_str_new(NULL);
         sqlite3_str_appendf(t, "{\"%s\":[", key);
-        for (size_t i = 0; i < mcp_reg_nrows; i++) {
+        for (size_t i = 0; i < mcp_reg_nrows && !cut; i++) {
             const mcp_row *r = &mcp_reg_rows[i];
             char *at = NULL, *page, *next = NULL;
             int pages = 0;
@@ -1800,18 +1848,26 @@ static char *mcp_res_list(const char *workspace, const char *input, const char *
                     sqlite3_str_appendall(errs, "}");
                     break;
                 }
-                if (strcmp(page, "[]") != 0) { /* the array's members, without its brackets */
+                if ((size_t)sqlite3_str_length(t) + strlen(page) > (size_t)MCP_RES_MAX) {
+                    cut = "the listing stopped at 1 MB: list one server at a time, with server and cursor";
+                } else if (strcmp(page, "[]") != 0) { /* the array's members, without its brackets */
                     sqlite3_str_appendf(t, "%s%.*s", first ? "" : ",", (int)strlen(page) - 2, page + 1);
                     first = 0;
                 }
                 free(page);
-            } while (at && ++pages < MCP_RES_PAGES);
+            } while (at && !cut && ++pages < MCP_RES_PAGES);
+            if (at && !cut) {
+                cut = "a server had more than 100 pages: list it with server and cursor";
+            }
             free(at);
         }
         sqlite3_str_appendall(t, "]");
         res = sqlite3_str_finish(errs);
         if (nerr) {
             sqlite3_str_appendf(t, ",\"errors\":[%s]", res ? res : "");
+        }
+        if (cut) {
+            sqlite3_str_appendf(t, ",\"cut\":\"%s\"", cut);
         }
         sqlite3_free(res);
         sqlite3_str_appendall(t, "}");
@@ -1966,12 +2022,15 @@ static char *mcp_res_stands_for(const char *input) {
                              input, NULL),
          *res, *out;
     sqlite3_str *t = sqlite3_str_new(NULL);
+    char prefix[MCP_NAME_CAP + 16];
     if (server) {
-        sqlite3_str_appendf(t, "mcp__%s__", server);
+        mcp_server_prefix(server, prefix, sizeof prefix);
+        sqlite3_str_appendall(t, prefix);
     }
     for (size_t i = 0; !server && i < mcp_reg_nrows; i++) {
         if (mcp_res_reaches(&mcp_reg_rows[i])) {
-            sqlite3_str_appendf(t, "%smcp__%s__", sqlite3_str_length(t) ? "\n" : "", mcp_reg_rows[i].name);
+            mcp_server_prefix(mcp_reg_rows[i].name, prefix, sizeof prefix);
+            sqlite3_str_appendf(t, "%s%s", sqlite3_str_length(t) ? "\n" : "", prefix);
         }
     }
     res = sqlite3_str_finish(t);
@@ -2372,6 +2431,9 @@ static int mcp_cmd_get(int argc, char **argv) {
     if (r->error) {
         printf("  last error: %s\n", r->error);
     }
+    if (r->warning) {
+        printf("  warning: %s\n", r->warning);
+    }
     if (db && r->tools && sqlite3_prepare_v2(db,
                                              "SELECT json_extract(value, '$.name'),"
                                              " coalesce(json_extract(value, '$.annotations.readOnlyHint') = 1, 0)"
@@ -2443,7 +2505,7 @@ static int mcp_set_exposure(const char *workspace, const char *name, const char 
     sqlite3_stmt *q = NULL;
     mcp_row *rows = NULL;
     size_t n = 0;
-    char src[PATH_MAX + 32];
+    char src[PATH_MAX + 32], *real = NULL;
     int rc = -1;
     if (x && !mcp_exposure_known(x)) {
         (void)snprintf(err, errcap, "%s", mcp_exposure_words);
@@ -2461,9 +2523,26 @@ static int mcp_set_exposure(const char *workspace, const char *name, const char 
     }
     if (tool && !strchr(tool, '*') &&
         mcp_jint("SELECT count(*) FROM json_each(?1) WHERE json_extract(value, '$.name') = ?2", rows[0].tools, tool, 0) == 0) {
-        (void)snprintf(err, errcap, "%s has no tool %s (pic mcp get %s)", name, tool, name);
-        mcp_rows_free(rows, n);
-        return -1;
+        /* the tool as the model sees it, mcp__SERVER__TOOL: its name on the server */
+        sqlite3 *jdb = mcp_jdb();
+        sqlite3_stmt *t = NULL;
+        if (jdb && sqlite3_prepare_v2(jdb, "SELECT json_extract(value, '$.name') FROM json_each(?1)"
+                                           " WHERE json_type(value, '$.name') = 'text'",
+                                      -1, &t, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(t, 1, rows[0].tools, -1, SQLITE_STATIC);
+            while (!real && sqlite3_step(t) == SQLITE_ROW) {
+                char full[128];
+                mcp_tool_name(name, (const char *)sqlite3_column_text(t, 0), 0, full, sizeof full);
+                real = strcmp(full, tool) == 0 ? strdup((const char *)sqlite3_column_text(t, 0)) : NULL;
+            }
+        }
+        sqlite3_finalize(t);
+        if (!real) {
+            (void)snprintf(err, errcap, "%s has no tool %s (pic mcp get %s)", name, tool, name);
+            mcp_rows_free(rows, n);
+            return -1;
+        }
+        tool = real;
     }
     mcp_rows_free(rows, n);
     if (sqlite3_prepare_v2(db,
@@ -2478,6 +2557,7 @@ static int mcp_set_exposure(const char *workspace, const char *name, const char 
         sqlite3_bind_text(q, 3, x, -1, SQLITE_STATIC);
         rc = sqlite3_step(q) == SQLITE_DONE && sqlite3_changes(db) == 1 ? 0 : -1;
     }
+    free(real);
     sqlite3_finalize(q);
     if (rc != 0) {
         (void)snprintf(err, errcap, "cannot save the exposure in ~/.pic/pic.sqlite");
@@ -2487,7 +2567,7 @@ static int mcp_set_exposure(const char *workspace, const char *name, const char 
 
 /* pic mcp exposure [--unset] SERVER [TOOL] [EXPOSURE]. */
 static int mcp_cmd_exposure(int argc, char **argv) {
-    char err[PIC_ERR_CAP] = "", prefix[MCP_NAME_CAP + 8];
+    char err[PIC_ERR_CAP] = "";
     const char *server, *tool = NULL, *x = NULL;
     int unset = argc > 0 && strcmp(argv[0], "--unset") == 0;
     argc -= unset;
@@ -2503,17 +2583,17 @@ static int mcp_cmd_exposure(int argc, char **argv) {
         tool = argc == 3 ? argv[1] : NULL;
         x = argv[argc - 1];
     }
-    (void)snprintf(prefix, sizeof prefix, "mcp__%s__", server);
-    if (tool && strncmp(tool, prefix, strlen(prefix)) == 0) {
-        tool += strlen(prefix);
-    }
     if (mcp_set_exposure(mcp_cli_ws, server, tool, x, err, sizeof err) != 0) {
         fprintf(stderr, "pic: %s\n", err);
         return 1;
     }
     if (tool) {
         char name[128];
-        mcp_tool_name(server, tool, 0, name, sizeof name);
+        if (strncmp(tool, "mcp__", 5) == 0) {
+            (void)snprintf(name, sizeof name, "%s", tool);
+        } else {
+            mcp_tool_name(server, tool, 0, name, sizeof name);
+        }
         printf(x ? "%s is %s from the next request.\n" : "%s takes %s's exposure from the next request.\n", name,
                x ? x : server);
     } else {

@@ -26,7 +26,9 @@
  *   img://dot.png       a 1x1 PNG
  *   bin://blob          5 bytes of application/octet-stream
  *   ui://app            an MCP App (text/html;profile=mcp-app)
- *   anything else       error -32002 "Resource not found" */
+ *   anything else       error -32002 "Resource not found"
+ * With FAKE_MCP_RESOURCES=many its resources/list never ends: 400 resources a page, always with
+ * a next cursor. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -40,7 +42,7 @@
 #include <unistd.h>
 
 static time_t deadline;
-static int modern, use_sse, stdio_mode, resources;
+static int modern, use_sse, stdio_mode, resources, endless;
 static const char *log_dir;
 
 static void die(const char *what) {
@@ -213,6 +215,15 @@ static char *answer(const char *body, const char *version_header, const char *se
         int second = field(body, "cursor", cursor, sizeof cursor) == 0 && strcmp(cursor, "p2") == 0;
         (void)snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"tools\":[%s]%s}}", id, rt,
                        second ? page2 : page1, second ? "" : ",\"nextCursor\":\"p2\"");
+    } else if (endless && strcmp(method, "resources/list") == 0) {
+        char cursor[64] = "";
+        int page = field(body, "cursor", cursor, sizeof cursor) == 0 && cursor[0] == 'r' ? atoi(cursor + 1) : 0;
+        int n = snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"resources\":[", id, rt);
+        for (int k = 0; k < 400; k++) {
+            n += snprintf(out + n, 65536 - (size_t)n, "%s{\"uri\":\"file:///p%d/item-%04d.txt\",\"name\":\"item %d\"}",
+                          k ? "," : "", page, k, k);
+        }
+        (void)snprintf(out + n, 65536 - (size_t)n, "],\"nextCursor\":\"r%d\"}}", page + 1);
     } else if (resources && strcmp(method, "resources/list") == 0) {
         char cursor[64] = "";
         int second = field(body, "cursor", cursor, sizeof cursor) == 0 && strcmp(cursor, "r2") == 0;
@@ -438,6 +449,7 @@ int main(int argc, char **argv) {
     int lfd, one = 1;
     FILE *pf;
     resources = getenv("FAKE_MCP_RESOURCES") != NULL;
+    endless = resources && strcmp(getenv("FAKE_MCP_RESOURCES"), "many") == 0;
     if (argc >= 5 && strcmp(argv[1], "--stdio") == 0) {
         stdio_mode = 1;
         log_dir = argv[2];

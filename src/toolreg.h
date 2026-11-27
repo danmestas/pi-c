@@ -51,17 +51,20 @@ typedef struct pic_tool_def pic_tool_def;
  * reaches only sessions that start after it. 0, or -1 when the table is full or DEF has no name,
  * schema or run. */
 int pic_tool_register(const pic_tool_def *def);
-/* What a deferred tool waits for (Pi's exposures): tool_search (deferred), or a codemode script
- * (codemode). Either one reaches either kind; the kind says which of them it switches on. */
+/* What a deferred tool waits for (Pi's exposures): tool_search (deferred), which declares it for
+ * the requests after, or a codemode script (codemode), the only caller that may run it: tool_search
+ * never finds it and the model's own call to it is "not found". Codemode scripts call both kinds. */
 typedef enum { PIC_DEFER_SEARCH, PIC_DEFER_CODEMODE } pic_defer_reach;
 /* Marks the registered tool DEF as deferred: it is runnable and chosen by the tool flags as any
  * tool, but its schema is left out of the tools a session declares until a tool_search call
  * returns it (src/toolsearch.c), and codemode's description does not list it. 0, or -1 when DEF
  * is not registered. Registering the tool again (or unregistering it) clears the mark. */
 int pic_tool_defer(const pic_tool_def *def, pic_defer_reach reach);
-/* Whether DEF is marked deferred; whether any registered tool is, waiting for REACH; and the
- * deferred tools in play (both kinds), in declaration order. */
+/* Whether DEF is marked deferred, and waiting for codemode; whether any registered tool is, waiting
+ * for REACH; and the deferred tools in play that tool_search finds (PIC_DEFER_SEARCH), in
+ * declaration order. */
 int pic_tool_deferred(const pic_tool_def *def);
+int pic_tool_codemode_only(const pic_tool_def *def);
 int pic_tool_has_deferred(pic_defer_reach reach);
 size_t pic_toolset_deferred(const pic_tool_def **out, size_t cap);
 /* For a tool that reaches MCP servers on the person's behalf (the resource tools): FN gives the
@@ -89,7 +92,8 @@ int pic_toolset_on(const char *name);
 int pic_toolset_sequential(const char *name);
 size_t pic_toolset_names(const char **out, size_t cap); /* in declaration order */
 char *pic_toolset_schemas(void);                        /* malloc'd JSON array, deferred tools left out */
-/* Runs a call to TOOL with its registered function; a tool not in play is "Tool X not found". */
+/* Runs a call to TOOL with its registered function; a tool not in play, or one waiting for codemode
+ * called other than from a script (hooks->nested 0), is "Tool X not found". */
 char *pic_toolset_run(const char *workspace, const char *tool, const pic_tool_args *args, const pic_tool_hooks *hooks,
                       int *is_error);
 

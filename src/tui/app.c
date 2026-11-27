@@ -9577,8 +9577,8 @@ static void mc_toggle(app *a) {
     mc_build(a);
 }
 
-/* e among a server's tools: the selected one left out (hidden), or offered again: back to the
- * server's exposure, or direct when the server's is hidden. */
+/* e among a server's tools: the selected one left out (hidden), or offered again by an entry of
+ * its own (it may be hidden by a pattern): the server's exposure, or direct when that is hidden. */
 static void mc_tool_toggle(app *a) {
     const tui_setting *row = tui_settings_get(&a->mc.l, a->mc.p.sel);
     char err[PIC_ERR_CAP] = "", *data = NULL, *m, *server_x = NULL, *all;
@@ -9599,8 +9599,10 @@ static void mc_tool_toggle(app *a) {
     cl_quote_to(t, a->mc.server);
     sqlite3_str_appendall(t, ",\"tool\":");
     cl_quote_to(t, row->id);
-    sqlite3_str_appendf(t, ",\"exposure\":%s",
-                        off ? "\"hidden\"" : server_x && strcmp(server_x, "hidden") == 0 ? "\"direct\"" : "null");
+    sqlite3_str_appendall(t, ",\"exposure\":");
+    cl_quote_to(t, off ? "hidden" : !server_x || strcmp(server_x, "hidden") == 0 || strcmp(server_x, "codemode-deferred") == 0
+                                        ? (server_x && strcmp(server_x, "codemode-deferred") == 0 ? "codemode" : "direct")
+                                        : server_x);
     m = sqlite3_str_finish(t);
     if (m && (data = cl_ask("set_mcp_tool_exposure", m, err, sizeof err))) {
         mc_note(a, 0, off ? "%s is left out from the next request.%s" : "%s is offered from the next request.%s", row->id, "");

@@ -76,7 +76,8 @@ A server's exposure says how the model reaches its tools:
 
 `codemode-deferred` is another name for `codemode`. A server with `codemode` tools turns codemode
 on, unless the `codemode` setting or `PIC_CODEMODE` says off; one with `deferred` tools turns
-`tool_search` on. Either way codemode scripts can call both kinds, and `tool_search` can find both.
+`tool_search` on. Codemode scripts can call both kinds; `tool_search` finds only `deferred` tools,
+and the model cannot call a `codemode` tool itself.
 
 Set it with `--exposure` when adding a server, or later; one tool takes its own with
 `--tool-exposure TOOL=EXPOSURE` (as often as needed) or `pic mcp exposure`, and `--unset` gives it
@@ -91,7 +92,10 @@ pic mcp exposure gh codemode              # the whole server
 ```
 
 In a project's file the same is `"exposure"` and `"toolExposure": {"search_code": "direct",
-"delete_*": "hidden"}`. `pic mcp get` marks each tool whose exposure is not its server's.
+"delete_*": "hidden"}`; a project's entries are added to yours, and it cannot offer a tool you
+left out. A value that is not an exposure leaves the tool out, and `pic mcp get` warns about it.
+`pic mcp get` marks each tool whose exposure is not its server's. A tool is named by its name on
+the server or as the model sees it, `mcp__SERVER__TOOL`.
 
 A call is journaled like any tool call, and PreToolUse and PostToolUse hooks, required ones
 included, run on it ([hooks](hooks.md)). A tool the server marks read-only runs again if pic
@@ -128,13 +132,14 @@ request pic makes on its own.
 
 ## Resources
 
-A server may offer resources: files, records or pages it shares by URI. pic asks each server for
-them when it is added or listed, and while an enabled server that is not `hidden` has some, the
+A server may offer resources: files, records or pages it shares by URI. When it is added or
+listed, pic notes whether its capabilities say it has them, and while an enabled server that is not `hidden` has some, the
 model gets three more tools, which Pi and Codex give it too:
 
 - `list_mcp_resources` lists resources as JSON, `{"resources": [{"server", "uri", "name", ...}]}`.
   With `server` it lists one page of that server's, and `cursor` (the page's `nextCursor`) the
-  next; without, every page of every server, with `errors` naming a server that could not answer.
+  next; without, every page of every server, with `errors` naming a server that could not answer
+  and `cut` saying so when the listing stopped (at 1 MB, or 100 pages of one server).
 - `list_mcp_resource_templates` lists the URI templates for resources a server does not list.
 - `read_mcp_resource` reads one by `server` and `uri`. Text reaches the model as text and an
   image as an image; other binary content is named with its type and size, not shown.

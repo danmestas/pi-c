@@ -140,6 +140,15 @@ int pic_tool_defer(const pic_tool_def *def, pic_defer_reach reach) {
 
 int pic_tool_deferred(const pic_tool_def *def) { return tr_is_deferred(def); }
 
+int pic_tool_codemode_only(const pic_tool_def *def) {
+    for (size_t i = 0; i < tr_ndeferred; i++) {
+        if (tr_deferred[i] == def) {
+            return tr_reach[i] == PIC_DEFER_CODEMODE;
+        }
+    }
+    return 0;
+}
+
 int pic_tool_has_deferred(pic_defer_reach reach) {
     for (size_t i = 0; i < tr_ndeferred; i++) {
         if (tr_reach[i] == reach) {
@@ -444,7 +453,7 @@ size_t pic_toolset_deferred(const pic_tool_def **out, size_t cap) {
     size_t n = 0;
     tr_select();
     for (size_t i = 0; i < tr_nactive && n < cap; i++) {
-        if (tr_is_deferred(tr_active[i])) {
+        if (tr_is_deferred(tr_active[i]) && !pic_tool_codemode_only(tr_active[i])) {
             out[n++] = tr_active[i];
         }
     }
@@ -498,7 +507,7 @@ char *pic_toolset_run(const char *workspace, const char *tool, const pic_tool_ar
                       int *is_error) {
     const pic_tool_def *d;
     *is_error = 0;
-    if (!pic_toolset_on(tool) || !(d = pic_tool_named(tool))) {
+    if (!pic_toolset_on(tool) || !(d = pic_tool_named(tool)) || (pic_tool_codemode_only(d) && !hooks->nested)) {
         const char *fmt = "Tool %s not found";
         int n;
         char *out;

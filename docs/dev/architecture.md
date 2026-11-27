@@ -151,9 +151,15 @@ marked deferred in the registry (`pic_tool_defer`, with `PIC_DEFER_SEARCH` or
 `PIC_DEFER_CODEMODE`): it runs and is chosen by the tool flags like any tool, but
 `pic_toolset_schemas` leaves it out of the tools a session freezes, codemode's description does not
 list it (its catalog does), and a deferred tool is in play whatever a plain `--tools` list names
-unless `--exclude-tools` or an `mcp__` entry removes it. The kind only decides which tool a deferred
-tool switches on by default: `tool_search` for the first, `codemode` (unless its setting or
-`PIC_CODEMODE` says) for the second. A `hidden` tool is not registered. `pic_codemode_prepare`
+unless `--exclude-tools` or an `mcp__` entry removes it. `PIC_DEFER_SEARCH` tools are what
+`pic_toolset_deferred` gives `tool_search`, and they switch it on; `PIC_DEFER_CODEMODE` tools switch
+codemode on (unless its setting or `PIC_CODEMODE` says), are never searched or revealed, and
+`pic_toolset_run` answers "not found" to a call of one that is not nested in a script. A `hidden`
+tool is not registered, nor is one whose exposure is not an exposure. A project's override is
+merged over the user's `toolExposure` (`json_patch`), and a tool the user's own exposure hides
+stays hidden (`mcp_exposure_of`). Whether a server has resources comes from the capabilities
+`server/discover` or `initialize` gives, so listing a server asks again rather than using the
+cached revision. `pic_codemode_prepare`
 runs after `pic_mcp_register`, so the catalog scripts get has the MCP tools; `--no-mcp` skips
 `pic_mcp_register`.
 
