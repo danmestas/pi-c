@@ -41,11 +41,11 @@ is cut to `max_chars`; the whole converted text goes to `pic_tool_hooks.output`,
 ## web_search
 
 Status: built 2026-11-27 (ticket 90, second half). Tier: bundled (`src/websearch.c`). Clock: vendor
-(Brave's API). Record: none new; a call is an effect, replay-safe. Default: on.
+(Brave's API). Record: none new; a call is an effect, replay-safe. Default: on when a key exists (`ws_on`: the sealed row or the variable, no unlock needed).
 
 One GET of `https://api.search.brave.com/res/v1/web/search?q=...&count=N` with the key in
 `X-Subscription-Token`. The key is the credential `brave-search` (`pic login brave-search`, which
-`known_provider` in `main.c` accepts as a name beside the model providers) or `BRAVE_API_KEY`, read
+`known_provider` in `main.c` accepts through `pic_model_keyname`, which the terminal's `/login` and `auth status` use too; routing rules and imports refuse it) or `BRAVE_API_KEY`, read
 through `pic_cred_get`, wiped after the call and scrubbed from any error. Results are taken with
 SQLite's JSON functions, so a reply that is not JSON, or has no `web.results`, is an answer and not
 a crash; each field goes through `pic_web_utf8` (controls dropped) and `pic_html_plain` (Brave puts

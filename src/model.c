@@ -11,6 +11,16 @@ static const pic_model_source *registered;
 
 void pic_model_source_register(const pic_model_source *s) { registered = s; }
 
+int pic_model_keyname(const char *provider, pic_model *m) {
+    if (!provider || strcmp(provider, "brave-search") != 0) {
+        return 0;
+    }
+    memset(m, 0, sizeof *m);
+    (void)snprintf(m->provider, sizeof m->provider, "%s", provider);
+    (void)snprintf(m->key_env, sizeof m->key_env, "BRAVE_API_KEY");
+    return 1;
+}
+
 int pic_model_resolve(const char *name, pic_model *out, char *err, size_t errcap) {
     if (!registered || !registered->resolve) {
         memset(out, 0, sizeof *out);

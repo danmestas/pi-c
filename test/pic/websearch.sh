@@ -39,8 +39,8 @@ serve() {
 search() {
     fresh
     printf 'tool raw web_search %s\ntext done\n' "$1" > "$T/script"
-    pic submit job search > /dev/null
-    env ${SENV:-} PIC_TEST_WEB_SEARCH_URL="http://127.0.0.1:${PORT:-1}/res/v1/web/search" "$PIC" --db "$DB" --workspace "$WS" run --script "$T/script" > /dev/null 2>&1 || :
+    pic --tools +web_search submit job search > /dev/null
+    env ${SENV:-} PIC_TEST_WEB_SEARCH_URL="http://127.0.0.1:${PORT:-1}/res/v1/web/search" "$PIC" --db "$DB" --workspace "$WS" --tools +web_search run --script "$T/script" > /dev/null 2>&1 || :
     pic dump | awk '/^entry [0-9]+ [0-9]+ tool_result/ { on = 1; sub(/^[^|]*\| ?/, ""); print; next }
         /^(entry|effect|generation|submission) / { on = 0 } on { print }' > "$T/out"
 }
@@ -52,6 +52,8 @@ if [ "$FAULTS" = no ]; then
     search '{"query":"x"}'
     has "pic login brave-search" "release: no key"
     printf 'PASS: release builds explain a missing key\n'
+    ! grep -aq PIC_TEST_WEB_SEARCH_URL "$PIC" || fail "release: the endpoint seam is compiled in"
+    printf 'PASS: release builds have no endpoint seam\n'
     exit 0
 fi
 
@@ -143,6 +145,55 @@ SENV="BRAVE_API_KEY=$KEY" search '{"query":"x"}'
 [ "$(wc -c < "$T/out")" -lt 1500 ] || fail "snippet not cut: $(wc -c < "$T/out") bytes"
 printf 'PASS: snippets are cut\n'
 
+# A long query in a wide script is sent whole, with its count: 300 CJK characters encode to 2700
+# bytes, which no fixed buffer should cut.
+cjk=$(perl -CS -e 'print "\x{65e5}" x 300')
+serve "head:200:$D/brave.json:Content-Type: application/json"
+SENV="BRAVE_API_KEY=$KEY" search "{\"query\":\"$cjk\",\"count\":3}"
+grep -q '&count=3 HTTP/1.1' "$T/log/1.req" || fail "the count was cut off: $(head -1 "$T/log/1.req" | tail -c 80)"
+[ "$(head -1 "$T/log/1.req" | grep -o '%E6%97%A5' | wc -l | tr -d ' ')" = 300 ] || fail "the query was cut"
+printf 'PASS: a long encoded query is sent whole\n'
+
+# The tool is offered when a key exists, and not otherwise; named, it is still there and explains.
+fresh
+pic submit job x > /dev/null
+printf 'text done\n' > "$T/script"
+pic run --script "$T/script" > /dev/null
+SQL=$(dirname "$SERVER")/sqlite3
+names() { "$SQL" "$DB" "SELECT group_concat(json_extract(value,'\$.name'),' ') FROM pic_session, json_each(tools)"; }
+! names | grep -qw web_search || fail "offered with no key: $(names)"
+fresh
+pic --tools +web_search submit job x > /dev/null
+pic --tools +web_search run --script "$T/script" > /dev/null
+names | grep -qw web_search || fail "--tools +web_search did not offer it: $(names)"
+serve "head:200:$D/brave.json:Content-Type: application/json"
+SENV="" search '{"query":"x"}'
+has "no Brave Search API key" "named without a key"
+printf 'PASS: the tool is offered when a key exists\n'
+
+# brave-search holds a key and serves no model: it takes no routing rule and no import, and
+# auth status names it.
+export PIC_TEST_PASSPHRASE="pic-ws-passphrase-$$"
+printf '%s\n' "$KEY" | "$PIC" login brave-search > /dev/null 2>&1 || fail "login brave-search"
+"$PIC" auth status > "$T/status" 2>&1 || :
+grep -q 'brave-search.*Brave Search' "$T/status" || fail "status: $(cat "$T/status")"
+! grep -qF "unknown provider" "$T/status" || fail "status calls it unknown: $(cat "$T/status")"
+if "$PIC" auth use brave-search default --for 'x*' > "$T/use.out" 2>&1; then fail "auth use --for took brave-search"; fi
+grep -q "not a model provider" "$T/use.out" || fail "auth use: $(cat "$T/use.out")"
+if BRAVE_API_KEY=$KEY "$PIC" auth import BRAVE_API_KEY brave-search --as other > "$T/imp.out" 2>&1; then fail "auth import took brave-search"; fi
+grep -q "not a model provider" "$T/imp.out" || fail "auth import: $(cat "$T/imp.out")"
+"$PIC" auth logout brave-search > /dev/null 2>&1 || "$PIC" logout brave-search > /dev/null 2>&1 || :
+unset PIC_TEST_PASSPHRASE
+printf 'PASS: brave-search is a key and not a model provider\n'
+
+# A Retry-After with control characters is shown without them.
+printf '{"error":"x"}' > "$T/err.json"
+serve "head:429:$T/err.json:Retry-After: 5$(printf '\033]8;;x\007')s"
+SENV="BRAVE_API_KEY=$KEY" search '{"query":"x"}'
+has "HTTP 429" "retry-after"
+! LC_ALL=C grep -q "$(printf '[\001-\010\013-\037\177]')" "$T/out" || fail "a control byte of Retry-After reached the output"
+printf 'PASS: Retry-After is filtered\n'
+
 # Bad input.
 for inp in '{}' '{"query":""}' '{"query":5}' '{"query":"x","count":0}' '{"query":"x","count":"a"}'; do
     serve "head:200:$D/brave.json:Content-Type: application/json"
@@ -176,16 +227,16 @@ pic dump | grep -q 'read-only.*web_search was not run' || fail "read-only did no
 [ ! -e "$T/log/1.req" ] || fail "read-only: the server was reached"
 printf 'PASS: read-only refuses web_search\n'
 
-# On by default, replay-safe, left out by the flags.
+# Offered by default with a key, replay-safe, left out by the flags.
 SQL=$(dirname "$SERVER")/sqlite3
 fresh
 pic submit job x > /dev/null
 printf 'text done\n' > "$T/script"
-pic run --script "$T/script" > /dev/null
-"$SQL" "$DB" "SELECT group_concat(json_extract(value,'\$.name'),' ') FROM pic_session, json_each(tools)" | grep -qw web_search || fail "not declared by default"
+BRAVE_API_KEY=$KEY pic run --script "$T/script" > /dev/null
+"$SQL" "$DB" "SELECT group_concat(json_extract(value,'\$.name'),' ') FROM pic_session, json_each(tools)" | grep -qw web_search || fail "not declared by default with a key"
 fresh
 pic --exclude-tools web_search submit job x > /dev/null
-pic --exclude-tools web_search run --script "$T/script" > /dev/null
+BRAVE_API_KEY=$KEY pic --exclude-tools web_search run --script "$T/script" > /dev/null
 ! "$SQL" "$DB" "SELECT group_concat(json_extract(value,'\$.name'),' ') FROM pic_session, json_each(tools)" | grep -qw web_search || fail "--exclude-tools web_search still declared it"
 serve "head:200:$D/brave.json:Content-Type: application/json"
 SENV="BRAVE_API_KEY=$KEY" search '{"query":"x"}'

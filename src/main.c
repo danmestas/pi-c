@@ -1192,10 +1192,7 @@ static void skills_budget_warning(const char *workspace, long window) {
 /* PROVIDER resolved as a provider pic knows into m: 0, or 1 with the error printed. */
 static int known_provider(const char *provider, pic_model *m) {
     char err[256], name[128];
-    if (strcmp(provider, PIC_WEBSEARCH_KEY) == 0) { /* not a model provider: the key web_search uses */
-        memset(m, 0, sizeof *m);
-        (void)snprintf(m->provider, sizeof m->provider, "%s", provider);
-        (void)snprintf(m->key_env, sizeof m->key_env, "BRAVE_API_KEY");
+    if (pic_model_keyname(provider, m)) { /* not a model provider: the key web_search uses */
         return 0;
     }
     (void)snprintf(name, sizeof name, "%s/x", provider);
@@ -1204,6 +1201,17 @@ static int known_provider(const char *provider, pic_model *m) {
         return 1;
     }
     return 0;
+}
+
+/* known_provider for the commands about model requests (a routing rule, an import): a name that
+ * only holds a key, as web_search's does, is refused. */
+static int routable_provider(const char *provider, pic_model *m) {
+    if (pic_model_keyname(provider, m)) {
+        fprintf(stderr, "pic: %s is not a model provider: it holds the key web_search uses, with no models to route or import\n",
+                provider);
+        return 1;
+    }
+    return known_provider(provider, m);
 }
 
 /* A key typed with echo off after PROMPT on a terminal, else a line of stdin: its length, or
@@ -1624,7 +1632,7 @@ static int rule_command(const char *provider, const char *label, const char *pat
     pic_model m;
     char err[300];
     int rc;
-    if (known_provider(provider, &m) != 0) {
+    if (routable_provider(provider, &m) != 0) {
         return 1;
     }
     if ((rc = pic_cred_rule_set(provider, pattern, label, m.key_env, m.key_literal, err, sizeof err)) < 0) {
@@ -1656,7 +1664,7 @@ static int use_command(const char *provider, const char *label) {
     pic_model m;
     char err[256];
     char before[PIC_CRED_LABEL_CAP];
-    if (known_provider(provider, &m) != 0) {
+    if (routable_provider(provider, &m) != 0) {
         return 1;
     }
     active_label(&m, before, sizeof before);
@@ -1740,7 +1748,7 @@ static int import_command(int argc, char **argv) {
         }
         provider = f.provider;
     }
-    if (known_provider(provider, &m) != 0) {
+    if (routable_provider(provider, &m) != 0) {
         return 1;
     }
     /* A variable that is not the provider's own (or a variant: ANTHROPIC_API_KEY_2) is likely a mistake (PATH, a token for something else). */
@@ -1878,7 +1886,11 @@ static int status_orphan(void *ctx, const char *name, const char *kind, long lon
         return 0;
     }
     (void)snprintf(probe, sizeof probe, "%s/x", provider);
-    if (pic_model_resolve(probe, &m, err, sizeof err) != 0 || strcmp(m.provider, provider) != 0) {
+    if (pic_model_keyname(provider, &m)) {
+        printf("%-12s %-10s %-22s %s\n", provider, strchr(name, ':') ? strchr(name, ':') + 1 : "default", "API key",
+               "Brave Search (web_search)");
+        c->n++;
+    } else if (pic_model_resolve(probe, &m, err, sizeof err) != 0 || strcmp(m.provider, provider) != 0) {
         printf("%-12s %-10s %-22s %s\n", provider, strchr(name, ':') ? strchr(name, ':') + 1 : "default", "API key",
                "unknown provider");
         c->n++;
@@ -4100,6 +4112,11 @@ static int auth_provider(const char *provider, pic_model *m, char *err, size_t e
     return 0;
 }
 
+/* auth_provider, and also a name that only holds a key (web_search's): for storing one. */
+static int auth_key_provider(const char *provider, pic_model *m, char *err, size_t errcap) {
+    return provider && pic_model_keyname(provider, m) ? 0 : auth_provider(provider, m, err, errcap);
+}
+
 /* The label PROVIDER's requests use now, into out ("" when none). */
 static void active_label(const pic_model *m, char *out, size_t cap) {
     pic_cred_used u;
@@ -4116,7 +4133,7 @@ static int add_key(const char *provider, const char *label, const char *key, int
     const char *l = label && *label ? label : "default";
     int same;
     *changed = *in_use = 0;
-    if (auth_provider(provider, &m, err, errcap) != 0) {
+    if (auth_key_provider(provider, &m, err, errcap) != 0) {
         return -1;
     }
     if (strcmp(l, "default") != 0 && pic_cred_label_check(l, err, errcap) != 0) {

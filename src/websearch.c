@@ -166,11 +166,12 @@ static char *ws_encode(const char *q, const char **why) {
 static char *ws_run(void *state, const char *workspace, const char *tool, const pic_tool_args *args,
                     const pic_tool_hooks *h, int *is_error) {
     const char *input = h->input && *h->input ? h->input : "{}", *why = NULL, *endpoint = WS_ENDPOINT;
-    char *type, *qv = NULL, *cv, *enc = NULL, *result = NULL, key[PIC_CRED_KEY_CAP], err[300], neterr[256], url[1200];
+    char *type, *qv = NULL, *cv, *enc = NULL, *result = NULL, key[PIC_CRED_KEY_CAP], err[300], neterr[256], *url = NULL;
     char token[PIC_CRED_KEY_CAP + 32];
     const char *hdrs[3];
     long count = WS_DEFAULT_COUNT;
     int got, rc;
+    size_t urlcap;
     char *valid = NULL;
     pic_net *net = NULL;
     pic_http_resp hr;
@@ -242,7 +243,13 @@ static char *ws_run(void *state, const char *workspace, const char *tool, const 
         endpoint = getenv("PIC_TEST_WEB_SEARCH_URL");
     }
 #endif
-    (void)snprintf(url, sizeof url, "%s?q=%s&count=%ld", endpoint, enc, count);
+    urlcap = strlen(endpoint) + strlen(enc) + 32; /* the encoded query is as long as it is: never cut */
+    url = malloc(urlcap);
+    if (!url) {
+        result = ws_fmt(is_error, "web_search: out of memory");
+        goto out;
+    }
+    (void)snprintf(url, urlcap, "%s?q=%s&count=%ld", endpoint, enc, count);
     (void)snprintf(token, sizeof token, "X-Subscription-Token: %s", key);
     hdrs[0] = token;
     hdrs[1] = "Accept: application/json";
@@ -265,8 +272,16 @@ static char *ws_run(void *state, const char *workspace, const char *tool, const 
         result = ws_fmt(is_error, "web_search: Brave answered HTTP %d: the API key was refused; check it (pic login brave-search) and its plan",
                         hr.status);
     } else if (hr.status == 429) {
-        result = ws_fmt(is_error, "web_search: Brave answered HTTP 429: the rate limit or quota for this key is used up%s%.40s",
-                        hr.retry_after[0] ? "; try again in " : "", hr.retry_after);
+        char wait[40];
+        size_t o = 0;
+        for (const char *p = hr.retry_after; *p && o + 1 < sizeof wait; p++) {
+            if ((unsigned char)*p >= 0x20 && (unsigned char)*p < 0x7f) { /* Brave's words reach the model: printable only */
+                wait[o++] = *p;
+            }
+        }
+        wait[o] = '\0';
+        result = ws_fmt(is_error, "web_search: Brave answered HTTP 429: the rate limit or quota for this key is used up%s%s",
+                        o ? "; try again in " : "", wait);
     } else if (hr.status != 200) {
         result = ws_fmt(is_error, "web_search: Brave answered HTTP %d", hr.status);
     } else if (!(valid = b.p ? pic_web_json("SELECT json_valid(?1)", b.p) : NULL) || strcmp(valid, "1") != 0) {
@@ -323,6 +338,7 @@ static char *ws_run(void *state, const char *workspace, const char *tool, const 
         }
     }
 out:
+    free(url);
     free(valid);
     free(b.p);
     free(qv);
@@ -335,7 +351,12 @@ out:
     return result;
 }
 
-static int ws_on(void) { return 1; }
+/* Offered when a key exists (sealed, which needs no unlock to know, or in the variable); named
+ * with --tools it is offered without one and explains how to add it. */
+static int ws_on(void) {
+    const char *env = getenv("BRAVE_API_KEY");
+    return pic_cred_stored(PIC_WEBSEARCH_KEY) || (env && *env);
+}
 
 /* A GET that changes nothing here, so a replay after a crash is safe; it still sends words to a
  * third party, so a permission mode counts it as a change (read_only 0), as web_fetch is. */

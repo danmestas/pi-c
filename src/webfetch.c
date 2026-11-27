@@ -432,8 +432,8 @@ static const unsigned short wf_cp1252[32] = {
     0x20ac, 0, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017d, 0,
     0,      0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178};
 
-/* IN as valid UTF-8 without NULs or bare CRs (malloc'd, *LEN set); LATIN1: its bytes are
- * ISO-8859-1. */
+/* IN as valid UTF-8 (malloc'd, *LEN set), with NUL, C0 controls (but tab, newline; CR becomes
+ * newline), DEL and C1 controls dropped. LATIN1: the bytes are windows-1252. */
 char *pic_web_utf8(const char *in, size_t n, int latin1, size_t *len) {
     char *out = malloc(n * 3 + 1);
     size_t o = 0;

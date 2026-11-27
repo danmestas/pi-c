@@ -47,12 +47,13 @@ secret guard see it like any tool call, so a hook can refuse a URL ([hooks](hook
 
 `web_search {query, count}` searches the web through [Brave Search](https://brave.com/search/api/)
 and returns a numbered list: a title, the address and a short snippet for each result. The model
-reads a page it likes with `web_fetch`. It is on by default; `--exclude-tools web_search` or
-`-web_search` leaves it out, and the `offline` setting refuses it, saying so.
+reads a page it likes with `web_fetch`. It is offered by default once a key exists (below);
+`--exclude-tools web_search` or `-web_search` leaves it out, `--tools +web_search` offers it without
+a key (it then says how to add one), and the `offline` setting refuses it, saying so.
 
 - It needs a Brave Search API key (the free plan is enough). Add it once with `pic login
-  brave-search`, which seals it as it does any key ([credentials](credentials.md)), or set
-  `BRAVE_API_KEY`. With neither, the tool says so and how to add one; the key is sent to Brave
+  brave-search` (or `/login brave-search`), which seals it as it does any key
+  ([credentials](credentials.md)), or set `BRAVE_API_KEY`. With neither, the tool is not offered; the key is sent to Brave
   only, as a header, and is never shown to the model or written to the journal.
 - `count` is how many results, 5 by default and at most 10. The query is at most 400 characters.
   A reply over 2 MB or a search that takes over 20 seconds fails. Snippets are cut to 500 characters.

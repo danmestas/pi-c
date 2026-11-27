@@ -8400,6 +8400,9 @@ static const char hotkeys_extra[] =
 static int login_provider(app *a, const char *provider, pic_model *m) {
     char name[128], err[256];
     (void)snprintf(name, sizeof name, "%s/x", provider);
+    if (pic_model_keyname(provider, m)) {
+        return 0;
+    }
     if (pic_model_resolve(name, m, err, sizeof err) != 0 || strcmp(m->provider, provider) != 0) {
         notice(a, RED, "unknown provider %s (/login PROVIDER; pic models --all lists them)", provider);
         return -1;
@@ -8413,7 +8416,7 @@ static void login_state(const char *provider, char *out, size_t cap) {
     char err[256], name[128];
     const char *label = pic_cred_oauth_label(provider);
     (void)snprintf(name, sizeof name, "%s/x", provider);
-    if (pic_model_resolve(name, &m, err, sizeof err) != 0) {
+    if (!pic_model_keyname(provider, &m) && pic_model_resolve(name, &m, err, sizeof err) != 0) {
         (void)snprintf(out, cap, "\xe2\x80\xa2 unknown");
         return;
     }
