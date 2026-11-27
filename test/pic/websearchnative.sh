@@ -241,7 +241,7 @@ for change in mode:ask-all mode:read-only brave offline; do
     grep -q 'https://example.org/c' "$T/log/2.req" || fail "anthropic $change: the sources are not in the history"
     switch_turn openai/test-model /responses "$N/responses.sse" "$(dirname "$N")/responses-streams/reasoning_text.sse" "$change"
     ! grep -q '"type":"web_search_call"\|ENC-RS-W' "$T/log/2.req" || fail "openai $change: the search call or its reasoning item was replayed alone"
-    grep -q '"text":"C is a language.' "$T/log/2.req" || fail "openai $change: the answer is missing"
+    grep -q "C is a language\." "$T/log/2.req" || fail "openai $change: the answer is missing"
 done
 # A switch of model: the other provider gets the neutral form, which carries the search as text.
 ask anthropic/test-model "sse:$N/anthropic.sse" "sse:$(dirname "$N")/chat-streams/text.sse"
@@ -251,3 +251,35 @@ pic run --model openrouter/test/model --api-url "$URL/chat/completions" > /dev/n
 grep -q 'Searched the web for: c language' "$T/log/2.req" || fail "model switch: the query is not in the history"
 unset BRAVE_API_KEY
 printf 'PASS: a change of mode, setting or offline sends past searches as text\n'
+
+if [ "$FAULTS" = yes ]; then
+    # Reasoning, a search, then a function call, and the next request no longer declares the
+    # search: the turn goes back in the form a model switch uses (no reasoning, no item ids), with
+    # the query as text, so the function call does not lose the reasoning item it needs.
+    fresh
+    serve "sse:$N/responses_tool.sse" "sse:$(dirname "$N")/responses-streams/reasoning_text.sse"
+    pic submit job 'what is C' > /dev/null
+    rc=0
+    env PIC_CRASH_AT=after-result:1 "$PIC" --db "$DB" --workspace "$WS" run --model openai/test-model --api-url "$URL/responses" > /dev/null 2>&1 || rc=$?
+    [ "$rc" = 77 ] || fail "demote: expected the crash hook, got exit $rc"
+    "$PIC" settings webSearch brave > /dev/null
+    pic run --model openai/test-model --api-url "$URL/responses" > /dev/null 2>&1 || fail "demote: recovery failed"
+    "$PIC" settings --unset webSearch > /dev/null
+    ! grep -q 'ENC-RS-W\|"id":"fc_1"\|"id":"rs_w1"\|web_search_call' "$T/log/2.req" || fail "demote: reasoning or item ids were sent: $(grep -o 'ENC-RS-W\|"id":"fc_1"\|web_search_call' "$T/log/2.req" | head -3)"
+    CALL=$(grep -o '"type":"function_call","call_id":"[^"]*"' "$T/log/2.req" | head -1 | sed 's/.*"call_id":"//; s/"$//')
+    [ -n "$CALL" ] || fail "demote: the function call is missing"
+    grep -q "\"type\":\"function_call_output\",\"call_id\":\"$CALL\"" "$T/log/2.req" || fail "demote: the result does not carry the call's id ($CALL)"
+    grep -q 'Searched the web for: c language' "$T/log/2.req" || fail "demote: the query is not in the history"
+    printf 'PASS: a demoted Responses turn is sent as a model switch sends it\n'
+fi
+
+# The control filter is for the provider's web text: a tool call's arguments and the model's own
+# marks come back as they were sent.
+fresh
+serve "sse:$N/anthropic_crlf.sse" "sse:$(dirname "$N")/streams/text.sse"
+pic submit job 'what is C' > /dev/null
+pic run --model anthropic/test-model --api-url "$URL/messages" > /dev/null 2>&1 || fail "crlf: run failed"
+BODY=$("$(dirname "$SERVER")/sqlite3" "$DB" "SELECT group_concat(body, char(10)) FROM pic_entry WHERE body LIKE '%toolCall%'")
+printf '%s\n' "$BODY" | grep -qF 'c\r\nd' || fail "crlf: the tool call's arguments were changed: $BODY"
+printf '%s\n' "$BODY" | LC_ALL=C grep -q "$(printf '\342\200\217')" || fail "crlf: the model's own mark was removed"
+printf 'PASS: the filter leaves tool arguments and the model text alone\n'

@@ -77,15 +77,19 @@ block's `citations` (decoded from `citations_delta`); Responses' `web_search_cal
 with the reasoning item before them, which the API takes only with the item that followed it) and
 `url_citation` annotations; OpenRouter's `delta.annotations` (shown, not replayed: the assistant
 message goes back as it came). The neutral content, which the transcript and other models see, gets
-a "Searched the web for" line (the call's `query`, or its `queries` joined) and a "Sources" list,
-passed through `pic_json_strip_controls` (`stripctl.h`), which removes what a terminal could be
-steered by as the text decodes (C0 but newline and tab, DEL, C1, the bidi controls). The native
-form stays verbatim.
+a "Searched the web for" line (the call's `query`, or its `queries` joined) and a "Sources" list.
+The web text in them (titles, addresses, queries) goes through the SQL function `pic_strip`
+(`stripctl.h`, registered on the decoder's connection), which removes what a terminal could be
+steered by (C0 but newline and tab, DEL, C1, the bidi controls); nothing else is filtered, so a tool
+call's arguments and the model's own words come back as sent. The native form stays verbatim.
 
 A request that does not declare the provider's search (a mode that asks or refuses, `webSearch`
-brave, offline) sends earlier searches as text: `pic_websearch_demote` turns Anthropic's search
-blocks into the query and sources as two text blocks and drops a text block's citations, and drops
-a Responses search call with the reasoning item before it. Another provider gets the neutral form.
+brave, offline) sends earlier searches as text. Anthropic: `pic_websearch_demote` turns the search
+blocks into the query and the sources as two text blocks and drops a text block's citations.
+Responses: a turn whose native form holds a search call is rebuilt from its neutral form, as for a
+model switch (no reasoning items, no item ids; the call ids of its results follow), so a function
+call in the same turn does not lose the reasoning item it needs. Another provider gets the neutral
+form anyway.
 
 Not built: Gemini (search shares a request with function tools only from Gemini 3 with
 `includeServerSideToolInvocations`, and the server-side tool parts must be passed back, which the

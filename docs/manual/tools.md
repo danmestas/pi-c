@@ -66,14 +66,20 @@ removes the tool altogether; `offline` refuses it.
   sends today, so both use Brave.
 
 The tool is offered when a Brave key exists or the model in use can search through its provider;
-`--tools +web_search` offers it regardless (without either it says how to add a key).
+`--tools +web_search` offers it regardless (without either it says how to add a key). A conversation
+fixes its tools at its first request, so which model it started on decides this for good: switching
+model later neither adds `web_search` nor takes it away (after a switch it is whichever of the
+provider's search or Brave's function the new model can use). Before the first request, `/tools`
+and the RPC tool list do not show `web_search` for a provider's search; it appears once the first
+request has been made.
 
 The provider's search is used only when pic can decide beforehand: in `ask-all` and `read-only` the
 call is Brave's, which [permission modes](permissions.md) ask about or refuse as they do
 `web_fetch`, since pic cannot ask before a call the provider makes itself. **Under those two modes
 search therefore needs a Brave key**; with none, the tool says so and the model has no search. If
 the mode, the setting or `offline` changes in a conversation that already searched through its
-provider, those searches are sent back as plain text (the query and the sources).
+provider, those searches are sent back as plain text (the query and the sources), and a reply
+that also called a tool is sent as another model would be sent it, without its reasoning.
 
 **What pic cannot see.** A search the provider runs is part of the model's reply: pic never runs it,
 so [PreToolUse hooks](hooks.md) do not see it, the secret guard cannot check its query, and a

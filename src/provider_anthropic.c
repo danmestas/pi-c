@@ -174,7 +174,7 @@ static char *build_body(pic_store *s, const anth_state *st, const char *level, i
             free(tools);
             tools = with;
         } else if (!native) { /* not declared: earlier searches go back as text */
-            demoted = pic_websearch_demote(s->db, 1, messages);
+            demoted = pic_websearch_demote(s->db, messages);
             if (demoted) {
                 messages = demoted;
             }

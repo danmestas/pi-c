@@ -464,14 +464,15 @@ char *pic_chat_neutral(pic_chat *c) {
     } else {
         signature = dup_n(c->reasoning_field, strlen(c->reasoning_field));
     }
+    (void)pic_strip_register(c->db); /* a search's titles come from the open web */
     if (c->annotations.len) { /* a server-side search's sources follow the text, as a list */
         char *list = NULL, *arr = malloc(c->annotations.len + 3);
         if (arr) {
             (void)snprintf(arr, c->annotations.len + 3, "[%s]", c->annotations.buf);
             (void)oc_sql_text(c, NULL,
                               "SELECT char(10,10) || 'Sources:' || group_concat(char(10) || '- ' || t || ' (' || u || ')', '') FROM"
-                              " (SELECT json_extract(a.value,'$.url_citation.url') AS u,"
-                              "  min(coalesce(json_extract(a.value,'$.url_citation.title'),'')) AS t FROM json_each(?1) a"
+                              " (SELECT pic_strip(json_extract(a.value,'$.url_citation.url')) AS u,"
+                              "  min(pic_strip(coalesce(json_extract(a.value,'$.url_citation.title'),''))) AS t FROM json_each(?1) a"
                               "  WHERE json_extract(a.value,'$.type') = 'url_citation' AND u IS NOT NULL GROUP BY u ORDER BY min(a.id))",
                               &list, 1, arr, strlen(arr));
             free(arr);
@@ -494,9 +495,6 @@ char *pic_chat_neutral(pic_chat *c) {
                    " UNION ALL SELECT 3 + key, value FROM json_each(?5) ORDER BY o)",
                    &out, 5, reasoning, strlen(reasoning), signature ? signature : "", signature ? strlen(signature) : (size_t)0,
                    c->details.len ? "1" : "0", (size_t)1, text, strlen(text), calls, strlen(calls));
-    if (out && c->annotations.len) {
-        pic_json_strip_controls(out); /* titles come from the open web */
-    }
     free(text_owned);
     free(calls);
     free(signature);

@@ -419,6 +419,7 @@ int pic_anthropic_finish(pic_anthropic *d) {
 char *pic_anthropic_neutral(sqlite3 *db, const char *native) {
     sqlite3_stmt *q = NULL;
     char *out = NULL;
+    (void)pic_strip_register(db); /* a search's titles and queries come from the open web */
     if (sqlite3_prepare_v2(
             db,
             "SELECT coalesce(json_group_array(json(x)), '[]') FROM (SELECT CASE json_extract(value,'$.type')"
@@ -428,12 +429,13 @@ char *pic_anthropic_neutral(sqlite3 *db, const char *native) {
             " WHEN 'redacted_thinking' THEN json_object('type','thinking','thinking','','signature',"
             "   json_extract(value,'$.data'),'redacted',json('true'))"
             " WHEN 'server_tool_use' THEN CASE WHEN json_extract(value,'$.name') = 'web_search' THEN json_object('type','text',"
-            "   'text','Searched the web for: ' || coalesce(json_extract(value,'$.input.query'),'')) END"
+            "   'text','Searched the web for: ' || pic_strip(coalesce(json_extract(value,'$.input.query'),'')) || char(10)) END"
             " WHEN 'web_search_tool_result' THEN json_object('type','text','text',CASE json_type(value,'$.content')"
             "   WHEN 'array' THEN 'Sources:' || coalesce((SELECT group_concat(char(10) || (r.key + 1) || '. ' ||"
-            "     coalesce(json_extract(r.value,'$.title'),'') || char(10) || '   ' || coalesce(json_extract(r.value,'$.url'),''), '')"
-            "     FROM json_each(o.value,'$.content') r), '')"
-            "   ELSE 'The search failed: ' || coalesce(json_extract(value,'$.content.error_code'),'an error') END)"
+            "     pic_strip(coalesce(json_extract(r.value,'$.title'),'')) || char(10) || '   ' ||"
+            "     pic_strip(coalesce(json_extract(r.value,'$.url'),'')), '')"
+            "     FROM json_each(o.value,'$.content') r), '') || char(10,10)"
+            "   ELSE 'The search failed: ' || pic_strip(coalesce(json_extract(value,'$.content.error_code'),'an error')) END)"
             " WHEN 'tool_use' THEN json_object('type','toolCall','id',coalesce(json_extract(value,'$.id'),''),"
             "   'name',coalesce(json_extract(value,'$.name'),''),'arguments',"
             "   CASE json_type(value,'$.input') WHEN 'object' THEN json(json_extract(value,'$.input'))"
@@ -448,9 +450,6 @@ char *pic_anthropic_neutral(sqlite3 *db, const char *native) {
         out = malloc(strlen(t) + 1);
         if (out) {
             memcpy(out, t, strlen(t) + 1);
-            if (strstr(native, "web_search_tool_result")) {
-                pic_json_strip_controls(out); /* titles come from the open web */
-            }
         }
     }
     sqlite3_finalize(q);

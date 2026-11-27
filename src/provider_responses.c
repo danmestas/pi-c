@@ -42,8 +42,8 @@ static void splice_items(sqlite3_str *out, const char *array, int *first) {
  * form: an assistant message for its text and a function_call per tool call,
  * no reasoning); each tool result as a function_call_output. Rows that hold
  * several items come back as a JSON array with splice = 1. */
-static char *build_input(pic_store *s, const pre_state *st, int64_t submission, const char *system_prompt, char *err,
-                         size_t errcap) {
+static char *build_input(pic_store *s, const pre_state *st, int64_t submission, const char *system_prompt, int search_declared,
+                         char *err, size_t errcap) {
     sqlite3_stmt *q = NULL;
     sqlite3_str *out = sqlite3_str_new(s->db);
     int step, first = 1;
@@ -62,10 +62,12 @@ static char *build_input(pic_store *s, const pre_state *st, int64_t submission, 
             PIC_BRANCH_SUMMARY_SQL("e.body") ")))"
             " WHEN 'tool_result' THEN json_object('type','function_call_output','call_id',"
             "   CASE WHEN a.seq > kk.cseq AND a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4"
+            "   AND (:wsd OR instr(a.native,'\"web_search_call\"') = 0)"
             "   THEN CASE WHEN instr(f.call_id,'|') > 0 THEN substr(f.call_id,1,instr(f.call_id,'|')-1) ELSE f.call_id END"
             "   ELSE pic_norm_id(f.call_id,'openai-responses',?2) END,"
             "   'output',coalesce(json(pic_content(e.seq,e.body,'responses-tool',?6,?9)),e.body))"
-            " ELSE CASE WHEN v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4 THEN e.native"
+            " ELSE CASE WHEN v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4"
+            "   AND (:wsd OR instr(e.native,'\"web_search_call\"') = 0) THEN e.native"
             "   ELSE (SELECT coalesce(json_group_array(json(y)),'[]') FROM (SELECT 0 AS o, json_object('role','assistant',"
             "       'content',(SELECT group_concat(json_extract(value,'$.text'),'') FROM json_each(e.body)"
             "       WHERE json_extract(value,'$.type')='text')) AS y"
@@ -90,6 +92,7 @@ static char *build_input(pic_store *s, const pre_state *st, int64_t submission, 
                       SQLITE_STATIC);
     sqlite3_bind_int(q, 6, st->model.image_input);
     sqlite3_bind_int64(q, 9, pic_image_budget(s, submission));
+    sqlite3_bind_int(q, sqlite3_bind_parameter_index(q, ":wsd"), search_declared);
     sqlite3_str_appendall(out, "[");
     {
         sqlite3_stmt *sp = NULL;
@@ -237,14 +240,12 @@ static int responses_reply(pic_provider *p, pic_store *s, int64_t submission, in
     memset(&d, 0, sizeof d);
     d.db = s->db;
     d.stream = s;
-    if (system_prompt) {
-        input = build_input(s, st, submission, system_prompt, err, errcap);
-    }
     {
         char *native = NULL, *fn = tools ? pic_websearch_native(s, submission, &st->model, tools, &native) : NULL;
-        char *demoted = !native && input ? pic_websearch_demote(s->db, 0, input) : NULL; /* earlier searches, as text */
-        body = input && tools ? pre_build_body(s, st, p->thinking, demoted ? demoted : input, fn ? fn : tools, session, native) : NULL;
-        free(demoted);
+        if (system_prompt) { /* earlier searches go back verbatim only while the provider's search is declared */
+            input = build_input(s, st, submission, system_prompt, native != NULL, err, errcap);
+        }
+        body = input && tools ? pre_build_body(s, st, p->thinking, input, fn ? fn : tools, session, native) : NULL;
         free(fn);
         free(native);
     }
