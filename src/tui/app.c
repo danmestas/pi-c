@@ -2218,7 +2218,9 @@ static void blocks_flush(app *a, int force) {
         block_free(&a->blocks[n]);
         n++;
     }
-    memmove(a->blocks, a->blocks + n, (size_t)(a->nblocks - n) * sizeof *a->blocks);
+    if (a->nblocks > n) {
+        memmove(a->blocks, a->blocks + n, (size_t)(a->nblocks - n) * sizeof *a->blocks);
+    }
     a->nblocks -= n;
 }
 
