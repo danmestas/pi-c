@@ -131,7 +131,7 @@ pic run --script "$T/s1p" > /dev/null 2> "$T/e" || fail "readOnlyTools run: $(ca
     fail "readOnlyTools: the listed tool: $("$SQLITE3" "$DB" 'SELECT state, result FROM pic_effect')"
 # a prefix names a whole server, ending at its __: mcp__cu* and mcp__cur* name nothing
 fresh
-"$PIC" settings readOnlyTools 'mcp__cu*, mcp__cur*, *' > /dev/null
+"$PIC" settings readOnlyTools 'mcp__cu*, mcp__cur*, mcp____*, *' > /dev/null
 pic --permission-mode read-only submit job 'echo, half named' > /dev/null
 pic run --script "$T/s1p" > /dev/null 2> "$T/e" || fail "readOnlyTools prefix run: $(cat "$T/e")"
 "$PIC" settings --unset readOnlyTools > /dev/null

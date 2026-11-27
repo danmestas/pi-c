@@ -478,8 +478,10 @@ static int perm_read_only(const pic_tool_def *def, const char *tool) {
         while (n && p[n - 1] == ' ') {
             n--;
         }
-        if (n > 1 && p[n - 1] == '*') { /* a whole server: mcp__NAME__*, which names no other server's tools */
-            yes = n >= 3 && strncmp(p + n - 3, "__", 2) == 0 && n - 1 > 5 && strncmp(tool, p, n - 1) == 0 &&
+        if (n > 1 && p[n - 1] == '*') {
+            /* a whole server, mcp__NAME__* with NAME not empty: the wildcard stops at the first "__",
+             * so a server whose name has "__" in it is listed by its own full mcp__NAME__* */
+            yes = n >= 3 && strncmp(p + n - 3, "__", 2) == 0 && n - 1 > 7 && strncmp(tool, p, n - 1) == 0 &&
                   !strstr(tool + n - 1, "__");
         } else if (n && p[n - 1] != '*') {
             yes = strlen(tool) == n && strncmp(tool, p, n) == 0;

@@ -127,7 +127,6 @@ printf 'PASS: allow asks nothing and keeps no row; a fork of it is allow whateve
 # ask-all: the call asks, a select keyed by its effect; Allow runs it once.
 serve "sse:$T/bash.sse" "sse:$S/text.sse"
 bgpic --permission-mode ask-all ask 'go' > "$T/out" 2> "$T/err"
-
 until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
 [ "$(q "SELECT mode FROM pic_permission WHERE session_id = '$(sid)'")" = ask-all ] || fail "ask-all: the row: $(q 'SELECT * FROM pic_permission')"
 EFF=$(q "SELECT id FROM pic_effect ORDER BY id DESC LIMIT 1")
@@ -152,7 +151,6 @@ SID=$(sid)
 restart "sse:$T/bash.sse" "sse:$S/text.sse" "sse:$T/bash.sse" "sse:$S/text.sse" "sse:$T/bash.sse" "sse:$S/text.sse"
 rm -f "$LEDGER"
 bgpic ask --session "$SID" 'again' > "$T/out" 2> "$T/err"
-
 until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
 [ "$(pic answer "$(q "SELECT id FROM pic_ask WHERE state = 'open'")" Deny)" != "" ] || fail "deny: answer"
 wait "$pid" || fail "deny: the run: $(cat "$T/err")"
@@ -161,7 +159,6 @@ pid=
 [ "$(result)" = "The person denied this bash call; it was not run." ] || fail "deny: the model saw: $(result)"
 [ "$(q "SELECT is_error FROM pic_effect ORDER BY id DESC LIMIT 1")" = 1 ] || fail "deny: not an error"
 bgpic ask --session "$SID" 'and again' > "$T/out" 2> "$T/err"
-
 until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
 pic answer "$(q "SELECT id FROM pic_ask WHERE state = 'open'")" 'Allow for this conversation' > /dev/null || fail "always: answer"
 wait "$pid" || fail "always: the run: $(cat "$T/err")"
@@ -181,7 +178,6 @@ printf 'PASS: Deny tells the model and runs nothing; Allow for this conversation
 # ask-edits: a command runs, a write asks. read-only: a write is refused with no ask, a read runs.
 serve "sse:$T/bash.sse" "sse:$T/write.sse" "sse:$S/text.sse"
 bgpic --permission-mode ask-edits ask 'edit' > "$T/out" 2> "$T/err"
-
 until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
 [ "$(ran)" = 1 ] || fail "ask-edits: the command asked"
 [ "$(q "SELECT title, body FROM pic_ask")" = "$(printf 'Allow write: notes.txt?|notes.txt\n\none\ntwo')" ] || fail "ask-edits: the ask: $(q 'SELECT title, body FROM pic_ask')"
@@ -229,7 +225,6 @@ cat > "$HOME/.pic/hooks.json" <<'EOF'
 EOF
 serve "sse:$T/bash.sse" "sse:$S/text.sse"
 bgpic ask 'hooked' > "$T/out" 2> "$T/err"
-
 until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
 [ "$(ran)" = 0 ] || fail "hook ask: ran"
 [ "$(q "SELECT body FROM pic_ask")" = "$(printf 'A hook asks: it writes outside\n\necho ran >> ../ledger')" ] || fail "hook ask: body: $(q 'SELECT body FROM pic_ask')"
@@ -260,7 +255,6 @@ cat > "$HOME/.pic/hooks.json" <<'EOF'
 EOF
 serve "sse:$T/bash.sse" "sse:$S/text.sse"
 bgpic ask 'rewrite' > /dev/null 2> "$T/err"
-
 until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
 [ "$(q "SELECT title FROM pic_ask")" = "Allow bash: echo rewritten >> ../ledger?" ] || fail "rewrite: asked about $(q 'SELECT title FROM pic_ask')"
 pic answer "$(aid 1)" Allow > /dev/null
@@ -273,7 +267,6 @@ printf 'PASS: a call a hook rewrote is asked about, and run, as rewritten\n'
 # The mode changes while a call waits: switched to read-only, an Allow does not run a change.
 serve "sse:$T/write.sse" "sse:$S/text.sse"
 bgpic --permission-mode ask-all ask 'switch' > /dev/null 2> "$T/err"
-
 until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
 printf '{"id":"s","type":"set_permission_mode","mode":"read-only"}\n' | pic --mode rpc --session "$(sid)" > /dev/null 2>&1
 pic answer "$(aid 1)" Allow > /dev/null
@@ -317,7 +310,6 @@ tool_sse nest '{"rounds":[[{"tool":"bash","input":{"command":"echo inner >> ../l
 serve "sse:$T/nest.sse" "sse:$S/text.sse"
 rm -f "$LEDGER"
 bgpic --permission-mode ask-all ask 'nested' > /dev/null 2> "$T/err"
-
 until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
 [ "$(q "SELECT title FROM pic_ask")" = "Allow nest?" ] || fail "nested: the outer ask: $(q 'SELECT title FROM pic_ask')"
 pic answer "$(aid 1)" Allow > /dev/null
@@ -330,7 +322,6 @@ pid=
 [ "$(ran)" = 1 ] || fail "nested: the inner command ran $(ran) times"
 serve "sse:$T/nest.sse" "sse:$S/text.sse"
 bgpic --permission-mode ask-all ask 'nested' > /dev/null 2> "$T/err"
-
 until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
 pic answer "$(aid 1)" Allow > /dev/null
 until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open' AND ask_key LIKE 'perm:n:%'" 1
@@ -364,9 +355,9 @@ for at in 1 2; do
         [ "$(ask_state 1)" = "open||" ] || fail "crash 1: the ask: $(ask_state 1)"
         pic answer "$(aid 1)" Allow > /dev/null || fail "crash 1: answer"
     else
-        env PIC_CRASH_AT="perm_ask:2" "$PIC" --db "$DB" --workspace "$WS" --permission-mode ask-all ask 'crash' > /dev/null 2>&1 &
-        pid=$!
-        pids="$pids $pid"
+        export PIC_CRASH_AT="perm_ask:2"
+        bgpic --permission-mode ask-all ask 'crash' > /dev/null 2>&1
+        unset PIC_CRASH_AT
         until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
         pic answer "$(aid 1)" 'Allow for this conversation' > /dev/null || fail "crash 2: answer"
         rc=0
@@ -390,7 +381,6 @@ printf 'PASS: a crash around the ask leaves the call unrun, and the next owner r
 serve "sse:$T/bash.sse" "sse:$S/text.sse"
 rm -f "$LEDGER"
 bgpic --permission-mode ask-all ask 'kill' > /dev/null 2>&1
-
 until_sql "SELECT count(*) FROM pic_ask WHERE state = 'open'" 1
 kill -9 "$pid"
 wait "$pid" 2> /dev/null || true

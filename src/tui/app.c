@@ -6926,8 +6926,10 @@ static void ask_tick(app *a) {
     }
     { /* the conversation's permission mode comes with its asks, for the footer; a phone may change it */
         char *mode = jget(a, data, "$.permissionMode");
-        (void)snprintf(a->perm, sizeof a->perm, "%s", mode ? mode : "");
-        (void)snprintf(a->perm_conv, sizeof a->perm_conv, "%s", a->conversation);
+        if (mode) { /* a reply without it (an older pic's) keeps what the footer shows */
+            (void)snprintf(a->perm, sizeof a->perm, "%s", mode);
+            (void)snprintf(a->perm_conv, sizeof a->perm_conv, "%s", a->conversation);
+        }
         free(mode);
     }
     for (int i = 0; i < 100; i++) {

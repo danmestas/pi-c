@@ -16,7 +16,8 @@ tool counts as changing things, even when its server says it only reads, unless 
 setting `readOnlyTools`: a comma list of MCP tool names, or whole servers as `mcp__SERVER__*`,
 such as `pic settings readOnlyTools 'mcp__docs__*'`. A tool named there is treated as read-only in
 every mode from its next call. It names MCP tools only: pic's own tools keep their kind, and any
-other `*` (`*` alone, `mcp__do*`) names nothing.
+other `*` (`*` alone, `mcp__do*`, `mcp____*`) names nothing. The wildcard stops at the first `__`,
+so a server whose name contains `__` is listed by its own full `mcp__NAME__*`.
 
 ## Choosing a mode
 
