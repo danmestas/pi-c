@@ -1240,4 +1240,4 @@ const pic_rpc_command pic_set_codemode_rpc = {"set_codemode", "codemode on or of
 
 /* Sequential: one script at a time in a pic process, so one worker; a script's own calls run at
  * once through parallel(). */
-pic_tool_def pic_codemode_tool = {"codemode", cm_schema_bare, 0, 1, PIC_TIER_BUNDLED, 0, cm_by_default, cm_run, NULL};
+pic_tool_def pic_codemode_tool = {"codemode", cm_schema_bare, 0, 1, PIC_TIER_BUNDLED, 0, cm_by_default, cm_run, NULL, 0};

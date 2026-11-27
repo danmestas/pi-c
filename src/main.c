@@ -35,6 +35,7 @@
 #include "hooks.h"
 #include "inbox.h"
 #include "peer.h"
+#include "perm.h"
 #include "toolsearch.h"
 #include "listings.h"
 #include "input.h"
@@ -104,6 +105,9 @@ static char main_hook_owner[96];
  * above 100000 tokens; PIC_LAPSE_HOLDOUT, lapseHoldout and lapseMode are
  * only checked here (compact.c reads them). */
 static const char *trial_opt, *max_requests_opt, *lapse_opt, *lapse_seconds_opt, *lapse_floor_opt;
+/* --permission-mode, which becomes the conversation's at its next request, and the setting
+ * permissionMode, a new conversation's (perm.h): checked at startup, handed to the store. */
+static const char *permission_opt, *permission_setting;
 static struct {
     const char *trial;
     long max_requests, lapse_seconds, lapse_floor;
@@ -122,6 +126,8 @@ static int open_store(pic_store *s, const char *db) {
     s->policy = &pic_compact_policy;
     s->stop_policy = &pic_goal_policy; /* whether a goal is met when a request ends (goal.c) */
     s->hold_key_failures = hold_key_failures_opt;
+    s->permission_set = permission_opt;
+    s->permission_default = permission_setting;
     pic_lapse_configure(bench.lapse, bench.lapse_seconds, bench.lapse_floor);
     return rc;
 }
@@ -152,7 +158,12 @@ static long whole(const char *v, long min) {
 /* Resolves the benchmark options; -1 with a message for a bad value. */
 static int bench_options(void) {
     char *owned;
-    const char *v = bench_value(trial_opt, "PIC_TRIAL", NULL, &owned);
+    const char *v;
+    if (pic_userdb(NULL, 0) && (permission_setting = pic_setting("permissionMode")) && !pic_perm_valid(permission_setting)) {
+        fprintf(stderr, "pic: the setting permissionMode is %s, not %s\n", PIC_PERM_MODES, permission_setting);
+        return -1;
+    }
+    v = bench_value(trial_opt, "PIC_TRIAL", NULL, &owned);
     if (v) {
         size_t n = strlen(v);
         for (size_t k = 0; k < n; k++) {
@@ -4439,7 +4450,7 @@ static const pic_rpc_command *const rpc_commands[] = {
     &pic_remove_mcp_server_rpc, &pic_refresh_mcp_servers_rpc, &pic_set_mcp_server_enabled_rpc,
     &pic_get_wakes_rpc, &pic_create_wake_rpc, &pic_pause_wake_rpc, &pic_resume_wake_rpc,
     &pic_stop_wake_rpc, &pic_pause_wakes_rpc, &pic_approve_wake_rpc, &pic_decline_wake_rpc, &pic_set_codemode_rpc,
-    &pic_get_asks_rpc, &pic_answer_ask_rpc};
+    &pic_get_asks_rpc, &pic_answer_ask_rpc, &pic_get_permission_mode_rpc, &pic_set_permission_mode_rpc};
 
 /* The terminal interface's commands: answered here, in this process, by the registry. */
 static pic_rpc_host tui_host;
@@ -4651,14 +4662,14 @@ static void main_test_tool_register(void) {
         main_nest_tool = (pic_tool_def){"nest",
                                         "{\"name\":\"nest\",\"description\":\"Calls tools.\",\"input_schema\":"
                                         "{\"type\":\"object\",\"properties\":{}}}",
-                                        0, 0, PIC_TIER_EXTERNAL, 0, main_test_on, main_nest_run, NULL};
+                                        0, 0, PIC_TIER_EXTERNAL, 0, main_test_on, main_nest_run, NULL, 0};
         (void)pic_tool_register(&main_nest_tool);
     }
     if (getenv("PIC_TEST_ASK")) {
         main_ask_tool = (pic_tool_def){"ask_person",
                                        "{\"name\":\"ask_person\",\"description\":\"Asks the person.\",\"input_schema\":"
                                        "{\"type\":\"object\",\"properties\":{}}}",
-                                       1, 0, PIC_TIER_EXTERNAL, 0, main_test_on, main_ask_run, NULL};
+                                       1, 0, PIC_TIER_EXTERNAL, 0, main_test_on, main_ask_run, NULL, 0};
         (void)pic_tool_register(&main_ask_tool);
     }
     if (!spec || !(c1 = strchr(spec, ':')) || !(c2 = strchr(c1 + 1, ':')) || (len = (size_t)(c1 - spec)) == 0 ||
@@ -4672,7 +4683,7 @@ static void main_test_tool_register(void) {
                    "\"properties\":{}}}",
                    main_test_name);
     main_test_tool = (pic_tool_def){main_test_name, main_test_schema, strncmp(c1 + 1, "safe:", 5) == 0, 0,
-                                    PIC_TIER_EXTERNAL, 0, main_test_on, main_test_run, NULL};
+                                    PIC_TIER_EXTERNAL, 0, main_test_on, main_test_run, NULL, 0};
     (void)pic_tool_register(&main_test_tool);
 }
 #endif
@@ -4877,6 +4888,12 @@ int main(int argc, char **argv) {
             key_opt = argv[i + 1];
         } else if (strcmp(argv[i], "--trial") == 0) {
             trial_opt = argv[i + 1];
+        } else if (strcmp(argv[i], "--permission-mode") == 0) {
+            if (!pic_perm_valid(argv[i + 1])) {
+                fprintf(stderr, "pic: --permission-mode is %s, not %s\n", PIC_PERM_MODES, argv[i + 1]);
+                return 2;
+            }
+            permission_opt = argv[i + 1];
         } else if (strcmp(argv[i], "--max-requests") == 0) {
             max_requests_opt = argv[i + 1];
         } else if (strcmp(argv[i], "--lapse") == 0) {
@@ -5308,6 +5325,7 @@ int main(int argc, char **argv) {
         t.exclude_tools = exclude_opt;
         t.no_tools = no_tools_opt;
         t.no_builtin_tools = no_builtin_opt;
+        t.permission_mode = permission_opt;
         t.key = key_opt;
         t.model_named = model_flag != NULL;
         tui_host.db = db;

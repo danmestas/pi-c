@@ -55,6 +55,8 @@ static const struct {
     {"autoUpdate", PIC_APPLY_NEXT_USE},
     {"autoUpdate.source", PIC_APPLY_NEXT_USE},
     {"offline", PIC_APPLY_NOW},
+    {"permissionMode", PIC_APPLY_NEW_CONVERSATION},
+    {"readOnlyTools", PIC_APPLY_NEXT_REQUEST},
     {"branchSummary.skipPrompt", PIC_APPLY_NOW},
     {"compaction.enabled", PIC_APPLY_NEXT_REQUEST},
     {"compaction.reserveTokens", PIC_APPLY_NEXT_REQUEST},

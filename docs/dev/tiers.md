@@ -67,7 +67,7 @@ Generated; do not edit between the markers.
 <!-- tiers:begin -->
 | Tier | Files |
 |---|---|
-| core | 59 |
+| core | 61 |
 | bundled | 86 |
 | client | 40 |
 | root | 1 |
@@ -169,6 +169,8 @@ Generated; do not edit between the markers.
 | `src/openai_responses.h` | bundled | provider | vendor | responses adapter interface |
 | `src/peer.c` | bundled | tool | taste | the send_message tool, the frame a peer's message arrives in, and the wake component (grapevine stage 4) |
 | `src/peer.h` | bundled | - | taste | peer interface: the send_message tool, pic sessions --all |
+| `src/perm.c` | core | - | durability | permission modes: a conversation's mode in pic_permission, and the gate that makes a call wait on an ask for a person's yes |
+| `src/perm.h` | core | - | durability | permission mode interface: the mode, the admission's default, the gate and its commands |
 | `src/pic.h` | core | - | durability | the shared header: store, entries, generations |
 | `src/platform.c` | core | - | os | the OS seam |
 | `src/platform.h` | core | - | os | OS seam interface |

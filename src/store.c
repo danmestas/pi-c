@@ -20,6 +20,7 @@
 #include "pic.h"
 #include "platform.h"
 #include "inbox.h"
+#include "perm.h"
 #include "sqlar.h"
 #include "userdb.h"
 
@@ -1753,7 +1754,7 @@ int pic_open(pic_store *s, const char *db_path) {
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, reveal_sql) != 0 || pic_exec(s, trash_sql) != 0 || pic_exec(s, wake_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 || pic_exec(s, index_sql) != 0 || pic_exec(s, nested_sql) != 0 || pic_exec(s, ask_sql) != 0 ||
+    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, reveal_sql) != 0 || pic_exec(s, trash_sql) != 0 || pic_exec(s, wake_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 || pic_exec(s, index_sql) != 0 || pic_exec(s, nested_sql) != 0 || pic_exec(s, ask_sql) != 0 || pic_exec(s, pic_perm_sql) != 0 ||
         pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('schema_version','" PIC_SCHEMA_VERSION "')") != 0 ||
         /* the journal's identity, for a peer's sender and keys (docs/design/grapevine.md): random,
          * so a copied file is told apart only by where it is, and never changed */

@@ -31,6 +31,7 @@
 #include "inbox.h"
 #include "net.h"
 #include "noise.h"
+#include "perm.h"
 #include "pic.h"
 #include "platform.h"
 #include "remote.h"
@@ -1704,6 +1705,7 @@ typedef struct {
     long long ms, seq, started; /* last activity, last entry, when it began (created_ms) */
     long long deleted_ms;        /* when it was deleted (in the trash, not purged); 0: not */
     int running, attention, loops, asks, archived;
+    char perm[12]; /* its permission mode when not allow (perm.h); "" for allow */
 } rmt_item;
 
 typedef struct {
@@ -3298,6 +3300,19 @@ static int rmt_list_build(rmt_journal *j, int i, size_t most, long long budget_m
         }
     }
     sqlite3_finalize(q);
+    q = NULL;
+    /* each conversation's permission mode (perm.h), when not allow; a journal with none has no table */
+    if (rc == 0 && sqlite3_prepare_v2(j->s.db, "SELECT session_id, mode FROM pic_permission WHERE mode != 'allow'", -1, &q, NULL) ==
+                       SQLITE_OK) {
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            for (size_t k = 0; k < *n; k++) {
+                if (strcmp((*items)[k].id, (const char *)sqlite3_column_text(q, 0)) == 0) {
+                    (void)snprintf((*items)[k].perm, sizeof (*items)[k].perm, "%s", (const char *)sqlite3_column_text(q, 1));
+                }
+            }
+        }
+    }
+    sqlite3_finalize(q);
     if (rmt_budget_now) {
         rmt_budget_now->inner = 0;
     }
@@ -3398,11 +3413,11 @@ static char *rmt_list(rmt_state *st, int only, rmt_item *own, size_t nown, rmt_h
                     " 'preview', ?8, 'state', ?9, 'workspaceName', ?10, 'loops', nullif(CAST(?11 AS INTEGER), 0), 'helpers',"
                     " nullif(CAST(?12 AS INTEGER), 0), 'asks', nullif(CAST(?13 AS INTEGER), 0), 'archived', CASE WHEN ?15 = '1'"
                     " THEN json('true') END, 'deleted', CASE WHEN ?16 != '0' THEN json('true') END, 'deletedMs',"
-                    " nullif(CAST(?16 AS INTEGER), 0)))",
-                    16, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq,
+                    " nullif(CAST(?16 AS INTEGER), 0), 'permissionMode', nullif(?17, '')))",
+                    17, sess, items[i].name ? items[i].name : "", j->workspace, ms, items[i].running ? "true" : "false", seq,
                     items[i].title, items[i].preview,
                     items[i].asks ? "attention" : items[i].running ? "running" : items[i].attention ? "attention" : "idle", wname,
-                    loops, nhelp, nasks, started, items[i].archived ? "1" : "0", dms);
+                    loops, nhelp, nasks, started, items[i].archived ? "1" : "0", dms, items[i].perm);
         if (one) {
             if (b.len > 1) {
                 (void)rmt_buf_add(&b, ",", 1);
@@ -3477,7 +3492,7 @@ static char *rmt_list(rmt_state *st, int only, rmt_item *own, size_t nown, rmt_h
                 }
             }
             out = rmt_q("SELECT json_object('type', 'sessions', 'payload', json_object('sessions', json(?1), 'workspaces', json(?3),"
-                        " 'unavailable', json(?2), 'features', json_array('images', 'asks')))",
+                        " 'unavailable', json(?2), 'features', json_array('images', 'asks', 'permissions')))",
                         3, b.buf ? b.buf : "[]", u.buf ? u.buf : "[]", w.buf ? w.buf : "[]");
             free(w.buf);
         }
@@ -4147,6 +4162,14 @@ static void rmt_query(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
                 data = patched;
             }
         }
+        if (data) { /* its permission mode (perm.h) */
+            char mode[16], *patched;
+            patched = pic_perm_get(s, conv, mode, sizeof mode) == 0 ? rmt_q("SELECT json_set(?1, '$.permissionMode', ?2)", 2, data, mode) : NULL;
+            if (patched) {
+                free(data);
+                data = patched;
+            }
+        }
         if (data) { /* the questions it waits on a person for (ask.h) */
             char *asks = pic_ask_list(s, conv, -1, RMT_ASKS), *settled = pic_ask_settled(s, conv);
             char *patched = asks && settled && c->names
@@ -4680,6 +4703,26 @@ static void rmt_wake(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     free(id);
 }
 
+/* set_permission_mode (pic's own) {mode}: the conversation's permission mode (perm.h), committed
+ * before the answer, whose data is {permissionMode, allowed}. */
+static void rmt_perm(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
+    pic_store *s = &j->s;
+    rmt_env *e = &c->e;
+    char *mode = rmt_q("SELECT CASE json_type(?1, '$.mode') WHEN 'text' THEN json_extract(?1, '$.mode') END", 1, e->payload);
+    char *data = NULL, *line, why[PIC_ERR_CAP] = "";
+    int rc;
+    (void)snprintf(c->row, sizeof c->row, "rc:%s:%s", jb->idb, e->key);
+    rc = pic_perm_set_keyed(s, c->conv, mode ? mode : "", c->row, &data); /* a resend gets the first answer */
+    if (rc != 0) {
+        (void)snprintf(why, sizeof why, "%s", rc < 0 && rmt_busy(s) ? RMT_BUSY_TEXT : s->err);
+    }
+    line = rmt_pi_response(e->payload, e->ptype, rc == 0, data, rc == 0 ? NULL : why);
+    rmt_out_response(jb, e->key, line);
+    free(line);
+    free(data);
+    free(mode);
+}
+
 /* delete_session and restore_session (pic's own): the conversation deleted, or brought back, as pic
  * sessions delete and restore do; the list the phone gets next leaves it out, or has it again. */
 static void rmt_trash(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
@@ -4857,6 +4900,8 @@ static void rmt_cmd_run(rmt_job *jb) {
         rmt_purge(jb, j, c);
     } else if (strcmp(t, "answer") == 0) {
         rmt_answer(jb, j, c);
+    } else if (strcmp(t, "set_permission_mode") == 0) {
+        rmt_perm(jb, j, c);
     } else if (rmt_asked(t)) {
         rmt_ask(jb, j, c); /* get_credentials and the rest: names, kinds, states and numbers, never a key */
     } else {
@@ -5251,7 +5296,7 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
               strcmp(t, "unarchive_session") == 0 || strcmp(t, "purge_session") == 0 || strcmp(t, "get_wakes") == 0 ||
               strcmp(t, "pause_wake") == 0 || strcmp(t, "resume_wake") == 0 || strcmp(t, "stop_wake") == 0 ||
               strcmp(t, "pause_wakes") == 0 || strcmp(t, "approve_wake") == 0 || strcmp(t, "decline_wake") == 0 ||
-              strcmp(t, "answer") == 0)) {
+              strcmp(t, "answer") == 0 || strcmp(t, "set_permission_mode") == 0)) {
             rmt_error(st, d, e->key, "not_available", "this command is not carried by remote control yet");
             return;
         }

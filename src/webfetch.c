@@ -751,4 +751,5 @@ out:
 static int wf_on(void) { return 1; }
 
 /* A GET: the same call run again has the same effect, so a replay after a crash is safe. */
-const pic_tool_def pic_webfetch_tool = {"web_fetch", wf_schema, 1, 0, PIC_TIER_BUNDLED, 1, wf_on, wf_run, NULL};
+/* Not read-only: a request leaves the machine, so ask-all asks and read-only refuses it. */
+const pic_tool_def pic_webfetch_tool = {"web_fetch", wf_schema, 1, 0, PIC_TIER_BUNDLED, 1, wf_on, wf_run, NULL, 0};

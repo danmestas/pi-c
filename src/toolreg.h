@@ -39,6 +39,9 @@ struct pic_tool_def {
     char *(*run)(void *state, const char *workspace, const char *tool, const pic_tool_args *args,
                  const pic_tool_hooks *hooks, int *is_error);
     void *state;
+    /* 1: it changes nothing outside pic (read, grep): a permission mode never asks before it, and
+     * read-only allows it (perm.h). */
+    int read_only;
 };
 typedef struct pic_tool_def pic_tool_def;
 

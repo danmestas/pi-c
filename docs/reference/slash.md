@@ -42,6 +42,7 @@ Typed in the terminal interface's editor. `/` opens the command menu: Tab comple
 | `/logout` | [PROVIDER] | remove PROVIDER's stored sign-in or API key; without one, `/auth` |
 | `/auth` | | every key and sign-in with what pic knows of each and which the model uses; Enter fixes the selected one, `a` adds, `d` removes, `c` checks, `m` opens the models ([/auth](../manual/auth.md)) |
 | `/key` | | the same as `/auth` |
+| `/permissions` | [MODE] | the conversation's [permission mode](../manual/permissions.md) and the tools allowed for it; with MODE (`allow`, `ask-edits`, `ask-all`, `read-only`) it changes it |
 | `/codemode` | [on\|off] | switch the codemode tool for this session, the open conversation included ([codemode](../manual/codemode.md)) |
 | `/mcp` | [add ARGS] | the MCP servers, those needing attention first, with their tools and revision; Enter lists a server's tools, `r` reconnects, `e` turns one off or on, `d` removes, `a` adds; `/mcp add` takes `pic mcp add`'s arguments ([MCP servers](../manual/mcp.md)) |
 | `/hotkeys` | | show keyboard shortcuts |

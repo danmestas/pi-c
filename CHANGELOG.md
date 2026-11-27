@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-27
 
+- Permission modes: a conversation can ask you before edits (`ask-edits`), before every command or change (`ask-all`), or refuse changes (`read-only`). Set one with `/permissions`, `--permission-mode`, the `permissionMode` setting, or from a paired phone; a call that asks waits for Allow, Allow for this conversation or Deny from the terminal, the phone or `pic answer`, even across a restart. A PreToolUse hook's `ask` now asks too. The default, `allow`, asks nothing.
 - pic builds with gcc 15 on Linux again, and no longer passes a null list to the C library's sort when a list is empty.
 - pic's full test suite now runs nightly on a Linux machine as well as on the Mac.
 - For programs that vendor pic's sources, such as flak: each source file now compiles on its own with `-std=c11 -pedantic` under glibc, defining the feature-test macros it needs itself.
