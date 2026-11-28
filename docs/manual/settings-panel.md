@@ -20,7 +20,7 @@ you changed is in normal text.
 | Right, Space, Enter | the next value; Enter opens a field, or a picker | Enter saves |
 | Left | the previous value | the cursor left |
 | Ctrl+R | back to the default | puts the default in the field |
-| Letters, digits, Backspace | filter by name, then description | edit the value |
+| Letters, digits, Backspace, Ctrl+W, Ctrl+U | filter by name (fuzzy), then description | edit the value |
 | Esc, Ctrl+C | clear the filter, else close | leave the field, value unchanged |
 
 Space changes a value only while the filter is empty. Esc and Ctrl+C close the panel and never stop

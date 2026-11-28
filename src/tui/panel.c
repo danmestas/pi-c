@@ -3,6 +3,7 @@
 #define _DEFAULT_SOURCE 1
 #endif
 #include "tui/panel.h"
+#include "tui/fuzzy.h"
 
 #include "tui/mjson.h"
 #include "tui/theme.h"
@@ -216,8 +217,8 @@ static int pnl_has(const char *hay, const char *needle, int at_start) {
     return n == 0;
 }
 
-/* The filter's class for row s: 0 the name starts with it, 1 the name or id has it, 2 the description
- * does, -1 none. */
+/* The filter's class for row s: 0 the name starts with it, 1 the name or id has it, 2 the picker's
+ * fuzzy matcher takes the name or id, 3 the description has it, -1 none. */
 static int pnl_rank(const tui_setting *s, const char *f) {
     if (pnl_has(s->name, f, 1)) {
         return 0;
@@ -225,14 +226,21 @@ static int pnl_rank(const tui_setting *s, const char *f) {
     if (pnl_has(s->name, f, 0) || pnl_has(s->id, f, 0)) {
         return 1;
     }
-    return pnl_has(s->description, f, 0) ? 2 : -1;
+    if (tui_fuzzy_has(f, s->name) || tui_fuzzy_has(f, s->id)) {
+        return 2;
+    }
+    return pnl_has(s->description, f, 0) ? 3 : -1;
 }
 
 /* The list's rows into OUT (room for 2 * l->n): how many. */
 static size_t pnl_items(const tui_panel *p, const tui_settings *l, pnl_item *out) {
     size_t n = 0;
-    const char *f = p->filter;
-    f += strspn(f, " ");
+    char f[sizeof p->filter]; /* spaces round it do not count, as in the fuzzy matcher */
+    size_t fl;
+    (void)snprintf(f, sizeof f, "%s", p->filter + strspn(p->filter, " "));
+    for (fl = strlen(f); fl > 0 && f[fl - 1] == ' '; fl--) {
+        f[fl - 1] = '\0';
+    }
     if (!*f) {
         for (size_t i = 0; i < l->n; i++) {
             if (i == 0 || strcmp(l->s[i].group, l->s[i - 1].group) != 0) {
@@ -242,7 +250,7 @@ static size_t pnl_items(const tui_panel *p, const tui_settings *l, pnl_item *out
         }
         return n;
     }
-    for (int cls = 0; cls < 3; cls++) {
+    for (int cls = 0; cls < 4; cls++) {
         for (size_t i = 0; i < l->n; i++) {
             if (pnl_rank(&l->s[i], f) == cls) {
                 out[n++] = (pnl_item){0, i};
@@ -697,9 +705,30 @@ static void pnl_count(const tui_panel *p, const tui_settings *l, char *out, size
     free(it);
 }
 
+/* The hint lines the frame takes beyond its one: in the box a hint that does not fit the bottom
+ * border gets rows of its own above it, in the dock a long one wraps. The callers give the list that
+ * many rows fewer, so the panel keeps its height. */
+static size_t pnl_hint_rows(int form, const char *hints, size_t width) {
+    tui_lines h = {NULL, 0, 0};
+    size_t n = 0;
+    if (!hints || !*hints || width < 12) {
+        return 0;
+    }
+    if (form == TUI_PANEL_BOX && tui_width(hints, strlen(hints)) <= width - 6) {
+        return 0;
+    }
+    if (tui_wrap(hints, strlen(hints), form == TUI_PANEL_BOX ? width - 4 : width - 1, &h) == 0) {
+        n = h.n;
+    }
+    tui_lines_clear(&h);
+    return form == TUI_PANEL_BOX ? n : n > 1 ? n - 1 : 0;
+}
+
 int tui_panel_frame(int form, const char *title, const char *count, const tui_lines *c, size_t sep, const char *hints,
                     size_t width, tui_lines *out) {
     size_t inner = width - 2, cw = width - 4, w, tw = tui_width(title, strlen(title));
+    tui_lines hl = {NULL, 0, 0};
+    int hint_rows = pnl_hint_rows(form, hints, width) > 0;
     const char *border = tui_fg(TUI_T_BORDER);
     pnl_buf b = {{0}, 0};
     int rc = 0;
@@ -718,12 +747,16 @@ int tui_panel_frame(int form, const char *title, const char *count, const tui_li
             rc |= tui_lines_add(out, b.b, b.n);
         }
         if (hints && *hints) {
-            b.n = 0;
-            pb_str(&b, " ");
-            pb_str(&b, tui_fg(TUI_T_DIM));
-            pb_fit(&b, hints, width > 1 ? width - 1 : 1, &w);
-            pb_str(&b, PNL_RESET);
-            rc |= tui_lines_add(out, b.b, b.n);
+            rc |= tui_wrap(hints, strlen(hints), width > 1 ? width - 1 : 1, &hl);
+            for (size_t i = 0; i < hl.n; i++) {
+                b.n = 0;
+                pb_str(&b, " ");
+                pb_str(&b, tui_fg(TUI_T_DIM));
+                pb_str(&b, hl.lines[i]);
+                pb_str(&b, PNL_RESET);
+                rc |= tui_lines_add(out, b.b, b.n);
+            }
+            tui_lines_clear(&hl);
         }
         return rc ? -1 : 0;
     }
@@ -773,10 +806,28 @@ int tui_panel_frame(int form, const char *title, const char *count, const tui_li
         pb_str(&b, "\xe2\x94\x82" PNL_RESET);
         rc |= tui_lines_add(out, b.b, b.n);
     }
+    if (hint_rows) { /* too long for the border: wrapped rows of its own */
+        rc |= tui_wrap(hints, strlen(hints), cw, &hl);
+        for (size_t i = 0; i < hl.n; i++) {
+            size_t lw = tui_width(hl.lines[i], strlen(hl.lines[i]));
+            b.n = 0;
+            pb_str(&b, border);
+            pb_str(&b, "\xe2\x94\x82" PNL_RESET " ");
+            pb_str(&b, tui_fg(TUI_T_DIM));
+            pb_str(&b, hl.lines[i]);
+            pb_str(&b, PNL_RESET);
+            pb_spaces(&b, lw < cw ? cw - lw : 0);
+            pb_str(&b, " ");
+            pb_str(&b, border);
+            pb_str(&b, "\xe2\x94\x82" PNL_RESET);
+            rc |= tui_lines_add(out, b.b, b.n);
+        }
+        tui_lines_clear(&hl);
+    }
     /* bottom: └─ keys ───┘ */
     b.n = 0;
     pb_str(&b, border);
-    if (hints && *hints) {
+    if (hints && *hints && !hint_rows) {
         pb_str(&b, "\xe2\x94\x94\xe2\x94\x80 " PNL_RESET);
         pb_str(&b, tui_fg(TUI_T_DIM));
         pb_fit(&b, hints, inner > 4 ? inner - 4 : 0, &w);
@@ -799,10 +850,12 @@ static int pnl_box(tui_panel *p, const tui_settings *l, size_t width, size_t lis
     size_t base = out->n;
     int fcol = 0, vcol = -1, rc;
     char count[40], hints[1300];
+    const char *keys = pnl_hints(p, tui_settings_get(l, p->sel), hints, sizeof hints);
+    size_t extra = pnl_hint_rows(TUI_PANEL_BOX, keys, width);
+    list = list > extra ? list - extra : 1;
     rc = pnl_content(p, l, width - 4, list, &c, &fcol, &vcol);
     pnl_count(p, l, count, sizeof count);
-    rc |= tui_panel_frame(TUI_PANEL_BOX, pnl_title(p), count, &c, 1 + list,
-                          pnl_hints(p, tui_settings_get(l, p->sel), hints, sizeof hints), width, out);
+    rc |= tui_panel_frame(TUI_PANEL_BOX, pnl_title(p), count, &c, 1 + list, keys, width, out);
     if (p->field && vcol >= 0) {
         *crow = (int)(base + 1 + 1 + list + 1 + 2);
         *ccol = 2 + vcol;
@@ -820,10 +873,12 @@ static int pnl_dock(tui_panel *p, const tui_settings *l, size_t width, size_t li
     size_t base = out->n;
     int fcol = 0, vcol = -1, rc;
     char count[40], hints[1300];
+    const char *keys = pnl_hints(p, tui_settings_get(l, p->sel), hints, sizeof hints);
+    size_t extra = pnl_hint_rows(TUI_PANEL_DOCK, keys, width);
+    list = list > extra ? list - extra : 1;
     rc = pnl_content(p, l, width > 1 ? width - 1 : 1, list, &c, &fcol, &vcol);
     pnl_count(p, l, count, sizeof count);
-    rc |= tui_panel_frame(TUI_PANEL_DOCK, pnl_title(p), count, &c, 0,
-                          pnl_hints(p, tui_settings_get(l, p->sel), hints, sizeof hints), width, out);
+    rc |= tui_panel_frame(TUI_PANEL_DOCK, pnl_title(p), count, &c, 0, keys, width, out);
     if (p->field && vcol >= 0) {
         *crow = (int)(base + 1 + 1 + list + 2);
         *ccol = 1 + vcol;
@@ -1119,7 +1174,6 @@ static int pnl_field_key(tui_panel *p, const tui_setting *s, const tui_key *k, t
 
 int tui_panel_key(tui_panel *p, const tui_settings *l, const tui_key *k, tui_panel_act *act) {
     const tui_setting *s;
-    size_t len = strlen(p->filter);
     memset(act, 0, sizeof *act);
     act->what = TUI_PANEL_NONE;
     {
@@ -1191,16 +1245,12 @@ int tui_panel_key(tui_panel *p, const tui_settings *l, const tui_key *k, tui_pan
         pnl_best(p, l);
         break;
     case TUI_KEY_BACKSPACE:
-        if (len > 0) {
-            p->filter[pnl_back(p->filter, len)] = '\0';
-            if (p->filter[0]) { /* the best match; with the filter gone the setting found stays selected */
-                pnl_best(p, l);
-            }
-        }
-        break;
     case TUI_KEY_KILL_START:
     case TUI_KEY_DELETE_WORD:
-        p->filter[0] = '\0';
+        (void)tui_filter_edit(p->filter, sizeof p->filter, k); /* the keys every filter shares */
+        if (p->filter[0]) { /* the best match; with the filter gone the setting found stays selected */
+            pnl_best(p, l);
+        }
         break;
     default:
         if (pnl_ctrl(k, "r") && s) {
