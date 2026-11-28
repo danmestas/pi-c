@@ -1267,6 +1267,19 @@ static int record_expiry(const pic_model *m, const char *label, const char *when
 /* --expires WHEN on auth login and auth import, recorded once the key is stored. */
 static const char *login_expires;
 
+/* A key just saved, asked of its provider at once: a refusal is said now, with the way to forget it,
+ * instead of at the first request. The key stays saved. */
+static void check_saved(const char *provider, const char *label) {
+    char words[400];
+    int v = pic_keyprobe_saved(provider, label, words, sizeof words);
+    if (v == 1) {
+        fprintf(stderr, "pic: %s It is saved all the same; pic auth logout %s%s%s forgets it.\n", words, provider,
+                label ? ":" : "", label ? label : "");
+    } else if (v == 2) {
+        fprintf(stderr, "pic: %s It is saved.\n", words);
+    }
+}
+
 static int key_login(const char *provider, const char *label, const pic_model *mp) {
     char key[2 * PIC_CRED_KEY_CAP], err[256], prompt[160];
     pic_model m = *mp;
@@ -1322,6 +1335,8 @@ static int key_login(const char *provider, const char *label, const pic_model *m
     if (m.key_env[0] && getenv(m.key_env) && *getenv(m.key_env)) {
         printf("%s is also set; the stored key is used (pic auth use %s env picks the variable).\n", m.key_env, provider);
     }
+    (void)fflush(stdout);
+    check_saved(provider, label);
     return 0;
 }
 
@@ -1783,6 +1798,8 @@ static int import_command(int argc, char **argv) {
     }
     printf("Sealed %s as the key \"%s\" for %s in ~/.pic/pic.sqlite; the variable can go.\n", var, as ? as : "default",
            provider);
+    (void)fflush(stdout);
+    check_saved(provider, as);
     return 0;
 }
 
@@ -1957,9 +1974,14 @@ static int auth_status(int argc, char **argv) {
         } else if (strcmp(argv[i], "--expiring") == 0 && i + 1 < argc) {
             c.expiring = (int)strtol(argv[++i], NULL, 10);
         } else if (argv[i][0] != '-' && !c.only) {
+            char *colon = strchr(argv[i], ':'); /* PROVIDER:LABEL checks that one key */
+            if (colon) {
+                *colon = '\0';
+                probe.label = colon + 1;
+            }
             c.only = probe.provider = argv[i];
         } else {
-            fprintf(stderr, "pic: auth status [--check | --refresh] [--active] [PROVIDER]: unknown argument %s\n", argv[i]);
+            fprintf(stderr, "pic: auth status [--check | --refresh] [--active] [PROVIDER[:LABEL]]: unknown argument %s\n", argv[i]);
             return 2;
         }
     }

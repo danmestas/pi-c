@@ -292,8 +292,8 @@ See [remote control](../manual/remote-control.md) for the relay.
 - `pic auth reset [--yes]`: forget the store's passphrase and every key, sign-in and paired phone
   sealed under it, keeping settings, sessions and trust; asks first (with no terminal, only with
   `--yes`). See [a forgotten passphrase](../manual/credentials.md#a-forgotten-passphrase).
-  `pic auth status [--check | --refresh] [--active] [--expiring DAYS] [--json] [PROVIDER]`: every key of every
-  provider
+  `pic auth status [--check | --refresh] [--active] [--expiring DAYS] [--json] [PROVIDER[:LABEL]]`:
+  every key of every provider
   (stored, the variable, the models file's), the active one marked `*`, and what pic last learnt of
   each (`$4.12 left`, `valid, checked 2 min ago`, `out of credit since 14:02 (HTTP 402)`,
   `limited until 15:45`, `not used: a stored key wins`); never a value. `--check` first asks each

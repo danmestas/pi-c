@@ -5,6 +5,8 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
+- A key you save is checked with its provider at once: if the provider refuses it, `pic login`, `pic auth login`, `pic auth import` and `/login` say so and name the command that forgets it (the key stays saved). A pasted file path or web address is not taken for a key, and a replaced key no longer keeps the old key's verdict.
+- A message that is just an API key (`sk-...`, `gsk_...`, `xai-...`) is held when you press Enter, with a note that `/login` stores keys; Enter again sends it.
 - A key pasted with a space or line break at either end is trimmed before it is stored or checked, and one with a space or line break in the middle is refused in those words.
 - A paired phone can start a conversation in a folder pic has not run in yet: it offers the subfolders of the folders that hold your workspaces, or of the folders `pic settings remote.folders` names, and the first conversation there makes its journal.
 - A paired phone now names the providers `pic remote` has no key for and how to give it one, and `pic remote install` and `pic remote status` name each key you keep only in your shell's environment, which `pic remote` started at login cannot see, with `pic auth import VAR` to store it.

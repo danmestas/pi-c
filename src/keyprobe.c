@@ -187,6 +187,9 @@ static int kp_entry(void *ctx, const pic_cred_entry *e) {
     size_t nh = 0;
     kp_job *j;
     int got;
+    if (g->o->label && strcmp(e->label, g->o->label) != 0) {
+        return 0;
+    }
     if (g->n >= KP_MAX_JOBS || strcmp(e->kind, "oauth") == 0 || (g->o->active_only && !e->active)) {
         return 0; /* a subscription's token goes only where its sign-in was granted */
     }
@@ -314,4 +317,21 @@ int pic_keyprobe(const pic_keyprobe_opts *o) {
     free(taken);
     free(g.jobs);
     return (int)started;
+}
+
+int pic_keyprobe_saved(const char *provider, const char *label, char *words, size_t cap) {
+    const char *off = getenv("PIC_NO_KEY_CHECKS");
+    pic_keyprobe_opts o;
+    words[0] = '\0';
+    if (off && *off) { /* a test seam: no check goes out on its own */
+        return 0;
+    }
+    memset(&o, 0, sizeof o);
+    o.force = 1;
+    o.provider = provider;
+    o.label = label && *label ? label : "default";
+    if (pic_keyprobe(&o) <= 0) {
+        return 0;
+    }
+    return pic_cred_verdict(provider, label, words, cap);
 }

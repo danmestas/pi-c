@@ -13,7 +13,11 @@ pic logout anthropic         # remove it
 ```
 
 A key's leading and trailing spaces and line breaks are dropped before it is stored; one with a
-space or line break in the middle is refused.
+space or line break in the middle is refused, and so is a value that is plainly a file path or a web
+address. A saved key is checked with its provider at once, free of charge (nothing of a conversation
+is sent): a refusal is said in words with the command that forgets the key, and the key stays saved.
+`offline` turns the check off. Typing a whole API key as a message at the prompt holds it: Enter again
+sends it.
 
 `/login [PROVIDER]` and `/logout [PROVIDER]` do the same in the terminal interface. A provider with
 a subscription sign-in can use that instead of a key: see [subscription sign-in](sign-in.md).

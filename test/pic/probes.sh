@@ -36,6 +36,7 @@ KW="pic-probes-work-$$-a2"
 KO="pic-probes-openrouter-$$-b1"
 KI="pic-probes-openai-$$-c1"
 KD="pic-probes-deepseek-$$-d1"
+export PIC_NO_KEY_CHECKS= # the suites run with it on; a login here checks the key it saves
 export HOME="$T/home" PIC_MODEL_CATALOG=offline PIC_PI_EXPORT=0 PIC_MODELS_FILE="$T/models.json" PIC_TEST_PASSPHRASE="$PASS"
 export DEEPSEEK_API_KEY="$KD"
 DB="$HOME/.pic/pic.sqlite"
@@ -185,6 +186,31 @@ row hang anthropic default 'API key  *check failed (HTTP 404)'
 row hang openai default 'API key  *valid, checked just now'
 printf 'PASS: a check with no answer or a 404 learns nothing and holds nothing up\n'
 
+# ---- a key is checked as it is saved ----
+KB="pic-probes-bogus-$$-e1"
+KG="pic-probes-good-$$-e2"
+serve "at:/v1/models=status:401:$T/auth.json"
+printf '%s\n' "$KB" | "$PIC" --db "$T/j" --workspace "$T/ws" login anthropic > "$T/out/sv1.out" 2> "$T/out/sv1.err" || fail "save refused: $(cat "$T/out/sv1.err")"
+grep -q 'anthropic refused the key "default" (HTTP 401' "$T/out/sv1.err" || fail "save: a refused key was not said: $(cat "$T/out/sv1.err")"
+grep -q 'pic auth logout anthropic forgets it' "$T/out/sv1.err" || fail "save: no way to forget it: $(cat "$T/out/sv1.err")"
+grep -q '^Saved the API key' "$T/out/sv1.out" || fail "save: the key was not kept: $(cat "$T/out/sv1.out")"
+[ "$(requests)" = 1 ] || fail "save: $(requests) requests, wanted the one check"
+grep -q "^x-api-key: $KB" "$T/log"/*.req || fail "save: the new key was not the one checked"
+printf '%s\n' "$KB" | "$PIC" --db "$T/j" --workspace "$T/ws" auth login anthropic --api-key --as spare > "$T/out/sv2.out" 2> "$T/out/sv2.err" || fail "save named: $(cat "$T/out/sv2.err")"
+grep -q 'pic auth logout anthropic:spare forgets it' "$T/out/sv2.err" || fail "save named: $(cat "$T/out/sv2.err")"
+[ "$(requests)" = 2 ] || fail "save named: $(requests) requests, wanted one more, for the new key alone"
+serve "at:/v1/models=head:200:$T/models.json.body:anthropic-ratelimit-requests-remaining: 99"
+printf '%s\n' "$KG" | "$PIC" --db "$T/j" --workspace "$T/ws" login anthropic > "$T/out/sv3.out" 2> "$T/out/sv3.err" || fail "save good: $(cat "$T/out/sv3.err")"
+[ ! -s "$T/out/sv3.err" ] || fail "save: a valid key was complained of: $(cat "$T/out/sv3.err")"
+case $(state_of anthropic) in "ok|"*) ;; *) fail "save: a replaced key kept the old verdict: $(state_of anthropic)" ;; esac
+PIC_NO_KEY_CHECKS=1 sh -c 'printf "%s\n" "$1" | "$2" --db "$3" --workspace "$4" login openai > /dev/null 2>&1' sh "$KI" "$PIC" "$T/j" "$T/ws" || fail "save with checks off"
+[ "$(requests)" = 1 ] || fail "save: PIC_NO_KEY_CHECKS did not stop the check ($(requests) requests)"
+printf '%s\n' "/Users/me/.keys/anthropic" | "$PIC" --db "$T/j" --workspace "$T/ws" login anthropic > /dev/null 2> "$T/out/sv4.err" && fail "save: a file path was taken for a key"
+grep -q 'looks like a file path' "$T/out/sv4.err" || fail "save: $(cat "$T/out/sv4.err")"
+printf '%s\n' "https://example.com/key" | "$PIC" --db "$T/j" --workspace "$T/ws" login anthropic > /dev/null 2> "$T/out/sv5.err" && fail "save: a web address was taken for a key"
+grep -q 'looks like a web address' "$T/out/sv5.err" || fail "save: $(cat "$T/out/sv5.err")"
+printf 'PASS: a key is checked as it is saved (a refusal says how to forget it), a replaced key sheds its old verdict, a path or an address is not taken for a key\n'
+
 # ---- never in print, JSON or RPC mode ----
 serve "sse:$S/text.sse"
 "$SQLITE3" "$DB" "DELETE FROM picu_credential_health"
@@ -197,7 +223,8 @@ for f in "$T/log"/*.req; do head -1 "$f" | grep -q '^POST ' || fail "a non-inter
 printf 'PASS: print, JSON and RPC modes never check a key\n'
 
 # ---- no key text in any output ----
-for k in "$KA" "$KW" "$KO" "$KI" "$KD" "pic-probes-fake-$$"; do
+
+for k in "$KA" "$KW" "$KO" "$KI" "$KD" "$KB" "$KG" "pic-probes-fake-$$"; do
     grep -rl "$k" "$T/out" && fail "a key appeared in output"
 done
 printf 'PASS: no key text in any output\n'

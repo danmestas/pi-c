@@ -22,11 +22,18 @@ typedef struct {
     int active_only;     /* only the key each provider's requests use */
     int no_prompt;       /* never ask for the passphrase: a locked store's keys are left alone */
     const char *provider; /* only this provider's keys; NULL: all */
+    const char *label;    /* only the key with this label ("default" for its own row); NULL: all */
     int deadline;        /* seconds; 0: PIC_KEYPROBE_DEADLINE */
 } pic_keyprobe_opts;
 
 /* Checks the wanted keys in parallel and records each answer as it arrives.
  * How many were checked, or -1 when the credential store cannot be read. */
 int pic_keyprobe(const pic_keyprobe_opts *o);
+
+/* A key just saved, checked at once: asks its provider's free check of exactly that key, then reads
+ * what is recorded. 1 when the answer was a refusal (the words in `words`: 'anthropic refused the key
+ * "default" (HTTP 401: ...)'), 2 when it has no credit or is limited (words likewise), 0 when it is
+ * valid or the check said nothing (no answer, offline, PIC_NO_KEY_CHECKS set). */
+int pic_keyprobe_saved(const char *provider, const char *label, char *words, size_t cap);
 
 #endif

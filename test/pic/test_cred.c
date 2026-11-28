@@ -138,6 +138,27 @@ static void test_store(void) {
         assert(pic_cred_trim("sk-y", trimmed, sizeof trimmed) == 4 && strcmp(trimmed, "sk-y") == 0);
         assert(pic_cred_trim("   ", trimmed, sizeof trimmed) == 0 && !trimmed[0]);
     }
+    assert(pic_cred_keyshaped("sk-ant-api03-abcdefghijklmnopqrstuvwxyz\n"));
+    assert(pic_cred_keyshaped(" gsk_abcdefghijklmnopqrstuvwxyz0123 "));
+    assert(pic_cred_keyshaped("AIzaSyabcdefghijklmnopqrstuvwxyz012"));
+    assert(!pic_cred_keyshaped("sk-short"));                                     /* too short to be one */
+    assert(!pic_cred_keyshaped("sk-ant-api03-abcdefgh ijklmnopqrstuvwxyz"));     /* a sentence has spaces */
+    assert(!pic_cred_keyshaped("please explain the file layout in src/cred.c")); /* ordinary text */
+    assert(!pic_cred_keyshaped("skills-directory-layout-and-more-things"));      /* sk without the dash */
+    assert(!pic_cred_keyshaped(""));
+    {
+        /* A path or an address pasted by mistake is not a key; the store keeps nothing of it. */
+        assert(pic_cred_login("anthropic", "/Users/me/.keys/a", err, sizeof err) == -1 && strstr(err, "file path"));
+        assert(pic_cred_login("anthropic", "https://example.com/k", err, sizeof err) == -1 && strstr(err, "web address"));
+        /* A new value starts with no verdict: the old key's refusal is not the new key's. */
+        pic_key_health refused;
+        memset(&refused, 0, sizeof refused);
+        refused.state = PIC_KEY_INVALID;
+        refused.status = 401;
+        assert(pic_cred_health_note("anthropic", &refused) == 0);
+        assert(pic_cred_login("anthropic", "sk-replacement-1", err, sizeof err) == 0);
+        assert(pic_cred_health_of("anthropic", &refused) == 0 && refused.state == PIC_KEY_UNKNOWN);
+    }
     assert(pic_cred_login("anthropic", "sk-store-sentinel-1", err, sizeof err) == 0);
     {
         /* One limit for login and use: a key a request could not send is refused at login. */

@@ -895,13 +895,36 @@ size_t pic_cred_trim(const char *in, char *out, size_t cap) {
     if (n >= cap) {
         n = cap - 1;
     }
-    memcpy(out, in, n);
+    memmove(out, in, n);
     out[n] = '\0';
     return n;
 }
 
 int pic_cred_check(const char *what, const char *key, char *err, size_t errcap) {
     return header_safe(what, key, PIC_CRED_KEY_CAP, err, errcap);
+}
+
+int pic_cred_shape(const char *what, const char *key, char *err, size_t errcap) {
+    if (key[0] == '/' || strstr(key, "://")) {
+        (void)snprintf(err, errcap, "%s looks like %s, not an API key", what, key[0] == '/' ? "a file path" : "a web address");
+        return -1;
+    }
+    return 0;
+}
+
+int pic_cred_keyshaped(const char *text) {
+    static const char *const prefix[] = {"sk-", "sk_", "gsk_", "xai-", "AIza", "pplx-", "csk-", "fw_", "hf_", "ghp_",
+                                         "github_pat_", "nvapi-", "r8_", "tgp_"};
+    char t[PIC_CRED_KEY_CAP + 1];
+    size_t n = pic_cred_trim(text, t, sizeof t);
+    int shaped = 0;
+    if (n >= 20 && n < PIC_CRED_KEY_CAP && strpbrk(t, " \t\r\n") == NULL) {
+        for (size_t i = 0; i < sizeof prefix / sizeof *prefix && !shaped; i++) {
+            shaped = strncmp(t, prefix[i], strlen(prefix[i])) == 0;
+        }
+    }
+    pic_cred_wipe(t, sizeof t);
+    return shaped;
 }
 
 /* A row's kind as one of the static names. */
@@ -1776,7 +1799,8 @@ static int login_as_trimmed(const char *provider, const char *label, const char 
     if (label && *label && strcmp(label, "default") != 0 && pic_cred_label_check(label, err, errcap) != 0) {
         return -1;
     }
-    if (pic_cred_check("the key", key, err, errcap) != 0 || unlock(1, err, errcap) != 0) {
+    if (pic_cred_check("the key", key, err, errcap) != 0 || pic_cred_shape("the key", key, err, errcap) != 0 ||
+        unlock(1, err, errcap) != 0) {
         return -1;
     }
     if (cred_row_name(provider, label, name, sizeof name) != 0) {
@@ -1787,6 +1811,7 @@ static int login_as_trimmed(const char *provider, const char *label, const char 
         return -1;
     }
     cred_meta_forget(name); /* a new value: the old one's expiry is not this one's */
+    cred_health_forget(name); /* ... nor its verdict */
     return 0;
 }
 
@@ -1802,6 +1827,25 @@ int pic_cred_login_as(const char *provider, const char *label, const char *paste
     rc = login_as_trimmed(provider, label, key, err, errcap);
     pic_cred_wipe(key, sizeof key);
     return rc;
+}
+
+int pic_cred_verdict(const char *provider, const char *label, char *words, size_t cap) {
+    char name[PIC_CRED_NAME_CAP];
+    pic_key_health h;
+    long long now = (long long)(pic_platform_get()->wall_ns() / 1000000);
+    int def = !label || !*label || strcmp(label, "default") == 0;
+    (void)snprintf(name, sizeof name, "%s%s%s", provider, def ? "" : ":", def ? "" : label);
+    words[0] = '\0';
+    (void)pic_cred_health_of(name, &h);
+    if (h.state == PIC_KEY_INVALID) {
+        pic_cred_failure_message(provider, def ? "default" : label, &h, now, words, cap);
+        return 1;
+    }
+    if (pic_cred_key_bad(&h, now)) {
+        pic_cred_failure_message(provider, def ? "default" : label, &h, now, words, cap);
+        return 2;
+    }
+    return 0;
 }
 
 int pic_cred_login_command(const char *provider, const char *label, const char *command, char *err, size_t errcap) {
