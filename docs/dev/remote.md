@@ -248,6 +248,8 @@ interface shows as `from NAME:` using `pic remote devices --json`.
 |---|---|
 | `steer`, `follow_up`, `abort` | an inbox row, key `rc:DEVICE:KEY`, sender `remote:DEVICE` |
 | `prompt`, conversation idle | keyed admission (`pic submit KEY`), then `pic run` in a `setsid` child holding the handed-down key (`PIC_KEY_FD`), so the request outlives `pic remote`; images reach the submit as `--images -` on stdin, a temporary file unlinked before the fork |
+| `prompt` to `+W` or `+F` with a choice | `provider`/`modelId`, `thinkingLevel` and `credential` checked first (`rmt_fresh_choice`: the models a component lists, the model's levels, `pic_cred_has`), before a folder's journal is made; then the admission above with `--model`, `--thinking` and the run's `--key` |
+| `get_available_models` and the other journal-free questions to `+W` or `+F` | answered for the model a new conversation there starts on (`rmt_fresh_model`: the workspace's last request's, else the root's `initial_model`); nothing is made |
 | `prompt`, request running | the inbox, as a steer would |
 | `get_state`, `get_messages`, `get_session_stats`, `get_available_thinking_levels` | answered from the journal (the stats' context estimate by the policy the root hands over); no row |
 | `get_available_models` | the root's registry through `pic_remote_options.ask`, journal-free; no row |

@@ -4486,6 +4486,12 @@ static char *tui_ask(const char *session, const char *model, const char *line) {
 }
 
 /* pic remote's: a component's journal-free command, for a phone (no journal is opened). */
+static void remote_initial_model(char *out, size_t cap) {
+    char why[200];
+    out[0] = '\0';
+    initial_model(out, cap, why, sizeof why);
+}
+
 static char *remote_ask(const char *workspace, const char *model, const char *line) {
     pic_rpc_host h;
     memset(&h, 0, sizeof h);
@@ -5093,6 +5099,7 @@ int main(int argc, char **argv) {
         ro.self = self;
         ro.show_qr = remote_show_qr;
         ro.ask = remote_ask;
+        ro.initial_model = remote_initial_model;
         ro.policy = &pic_compact_policy;
         pic_store_role("pic remote", 1); /* it closes a journal a newer pic waits to migrate */
         pic_store_origin("phone", NULL); /* what it starts, a phone asked for */
