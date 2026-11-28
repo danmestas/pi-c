@@ -152,6 +152,64 @@ const pic_rpc_command pic_models_rpc = {"get_available_models", "the models whos
 
 /* ---- get_commands ---------------------------------------------------------- */
 
+/* The most bytes of a command's name, description or hint get_commands sends: a project's file
+ * writes them, and a phone or an RPC client shows them. */
+#define LS_TEXT_MAX 200
+
+/* IN for a listing, in OUT (LS_TEXT_MAX + 1 bytes): tab, newline and return become a space; other
+ * C0 controls, DEL, C1 controls (U+0080 to U+009F) and the bidi controls (U+061C, U+200E, U+200F,
+ * U+202A to U+202E, U+2066 to U+2069) are left out, and a byte that is not UTF-8 becomes '?'; then
+ * it is cut on a character to LS_TEXT_MAX bytes, "…" ending what was cut. */
+static const char *ls_clean(const char *in, char *out) {
+    const unsigned char *p = (const unsigned char *)(in ? in : "");
+    size_t n = 0, keep = 0; /* keep: where the text ends if the next character must make room for "…" */
+    while (*p) {
+        unsigned cp = *p;
+        size_t len = 1;
+        if (*p >= 0xC2 && *p <= 0xDF && (p[1] & 0xC0) == 0x80) {
+            cp = (unsigned)(*p & 0x1F) << 6 | (p[1] & 0x3F), len = 2;
+        } else if (*p >= 0xE0 && *p <= 0xEF && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+            cp = (unsigned)(*p & 0x0F) << 12 | (unsigned)(p[1] & 0x3F) << 6 | (p[2] & 0x3F), len = 3;
+            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                cp = '?', len = 1;
+            }
+        } else if (*p >= 0xF0 && *p <= 0xF4 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+            cp = (unsigned)(*p & 0x07) << 18 | (unsigned)(p[1] & 0x3F) << 12 | (unsigned)(p[2] & 0x3F) << 6 | (p[3] & 0x3F), len = 4;
+            if (cp < 0x10000 || cp > 0x10FFFF) {
+                cp = '?', len = 1;
+            }
+        } else if (*p >= 0x80) {
+            cp = '?'; /* not UTF-8 */
+        }
+        {
+            const unsigned char *from = p;
+            unsigned char one = (unsigned char)cp;
+            size_t w = len;
+            p += len;
+            if (cp == '\t' || cp == '\n' || cp == '\r') {
+                one = ' ', from = &one, w = 1;
+            } else if (cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F) || cp == 0x61C || cp == 0x200E || cp == 0x200F ||
+                       (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069)) {
+                continue;
+            } else if (cp == '?' && len == 1) {
+                from = &one;
+            }
+            if (n + w > LS_TEXT_MAX) { /* cut: the ellipsis after the last character that leaves room */
+                (void)memcpy(out + keep, "\xe2\x80\xa6", 3);
+                out[keep + 3] = '\0';
+                return out;
+            }
+            (void)memcpy(out + n, from, w);
+            n += w;
+            if (n + 3 <= LS_TEXT_MAX) {
+                keep = n;
+            }
+        }
+    }
+    out[n] = '\0';
+    return out;
+}
+
 /* Pi's get_commands: prompt templates and skills (pic has no extensions). */
 static int ls_commands_answer(pic_rpc_call *c) {
     pic_prompts p;
@@ -171,11 +229,12 @@ static int ls_commands_answer(pic_rpc_call *c) {
     sqlite3_str_appendall(t, "{\"commands\":[");
     if (pic_prompts_load(&p, c->workspace, trusted) == 0) {
         for (size_t i = 0; i < p.n; i++) {
+            char nm[LS_TEXT_MAX + 1], de[LS_TEXT_MAX + 1], hi[LS_TEXT_MAX + 1];
             char *o = ls_sql5(db,
                             "SELECT json_object('name', ?1, 'description', ?2, 'source', 'prompt', 'sourceInfo', json_object('path', ?3,"
                             " 'source', 'local', 'scope', ?4, 'origin', 'top-level'), 'argumentHint', ?5)",
-                            p.v[i].name, p.v[i].description ? p.v[i].description : "", p.v[i].path ? p.v[i].path : "",
-                            p.v[i].project ? "project" : "user", p.v[i].hint ? p.v[i].hint : "");
+                            ls_clean(p.v[i].name, nm), ls_clean(p.v[i].description, de), p.v[i].path ? p.v[i].path : "",
+                            p.v[i].project ? "project" : "user", ls_clean(p.v[i].hint, hi));
             if (o) {
                 sqlite3_str_appendf(t, "%s%s", first ? "" : ",", o);
                 first = 0;
@@ -192,12 +251,12 @@ static int ls_commands_answer(pic_rpc_call *c) {
             free(window);
         }
         for (size_t i = 0; i < k.n; i++) {
-            char name[320], *o;
-            (void)snprintf(name, sizeof name, "skill:%s", k.v[i].name);
+            char name[320], nm[LS_TEXT_MAX + 1], de[LS_TEXT_MAX + 1], *o;
+            (void)snprintf(name, sizeof name, "skill:%s", ls_clean(k.v[i].name, nm));
             o = ls_sql(db,
                       "SELECT json_object('name', ?1, 'description', ?2, 'source', 'skill', 'sourceInfo', json_object('path', ?3,"
                       " 'source', 'local', 'scope', ?4, 'origin', 'top-level'))",
-                      name, k.v[i].description ? k.v[i].description : "", k.v[i].path ? k.v[i].path : "",
+                      ls_clean(name, nm), ls_clean(k.v[i].description, de), k.v[i].path ? k.v[i].path : "",
                       k.v[i].project ? "project" : "user");
             if (o) {
                 sqlite3_str_appendf(t, "%s%s", first ? "" : ",", o);
