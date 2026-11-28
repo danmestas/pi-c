@@ -281,7 +281,14 @@ same way.
   last activity and the first line of its last message, marked Running, or Needs attention when
   its last request failed, and how many helpers it has running; the list is newest first, narrowed
   by workspace, and searched by what you type.
-- Start a new conversation in any workspace pic knows, or go back to any earlier one.
+- Start a new conversation in any workspace pic knows, or in a folder pic has not run in yet, or go
+  back to any earlier one. The folders offered are the subfolders of `remote.folders` (folders
+  separated by `:`, `~` for your home folder, as `pic settings remote.folders ~/projects:~/work`);
+  unset, they are the subfolders of the folders that hold your workspaces, but never of your home
+  folder itself or a temporary folder. Hidden folders are left out, and so is a link to a folder
+  elsewhere. The first conversation in such a folder makes its `.pic` folder and journal, as
+  running pic there would, and from then on it is a workspace like the others. Files go up to a
+  folder once it is a workspace, so send the first message on its own.
 - Send a prompt. When the conversation is idle this starts a request, in a process of its own, so
   it keeps running if `pic remote` stops. A prompt naming a [skill](prompts-and-skills.md) (`/skill:NAME`) or
   a prompt template (`/NAME`) is expanded as at the terminal. Steer a running request, queue a follow-up, and stop it

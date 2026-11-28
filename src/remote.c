@@ -27,6 +27,7 @@
 #include "ask.h"
 #include "attach.h"
 #include "cred.h"
+#include "folder.h"
 #include "http.h"
 #include "inbox.h"
 #include "models.h"
@@ -2039,6 +2040,7 @@ struct rmt_state {
     unsigned user_gen; /* raised at each device row this process writes: an older read of the table is stale */
     int user_job, user_force;
     long long user_ms;
+    char *folders; /* the folders a phone may start a conversation in (rmt_folders_scan), as JSON */
     rmt_stashed stash[RMT_STASH];
     int nstash;
 };
@@ -2900,6 +2902,190 @@ static void rmt_cands_free(rmt_cand *c, int n) {
     free(c);
 }
 
+/* Whether DIR is the home folder or above it, whose subfolders are not projects. */
+static int rmt_home_or_above(const char *dir) {
+    const char *home = getenv("HOME");
+    char rh[PATH_MAX];
+    size_t n = strlen(dir);
+    if (strcmp(dir, "/") == 0) {
+        return 1;
+    }
+    if (!home || !*home) {
+        return 0;
+    }
+    home = realpath(home, rh) ? rh : home;
+    return strncmp(home, dir, n) == 0 && (home[n] == '\0' || home[n] == '/');
+}
+
+/* A folder a phone may start a conversation in. */
+typedef struct {
+    char *id, *name, *root;
+    long long ms;
+} rmt_folder;
+
+static int rmt_folder_cmp(const void *a, const void *b) {
+    const rmt_folder *x = a, *y = b;
+    return x->ms < y->ms ? 1 : x->ms > y->ms ? -1 : strcmp(x->id, y->id);
+}
+
+#define RMT_FOLDER_ROOTS 32
+#define RMT_FOLDERS_MS 10000
+#define RMT_FOLDERS_MOST 500
+
+/* ROOT (a real path) as a root, unless it is under a temporary directory or already one. */
+static void rmt_root_add(char roots[][PATH_MAX], int *n, const char *root) {
+    if (*n >= RMT_FOLDER_ROOTS || rmt_temporary(root)) {
+        return;
+    }
+    for (int i = 0; i < *n; i++) {
+        if (strcmp(roots[i], root) == 0) {
+            return;
+        }
+    }
+    (void)snprintf(roots[(*n)++], PATH_MAX, "%s", root);
+}
+
+/* The folders a phone may start a conversation in, as JSON [{"id","name","root"}]: the immediate
+ * subfolders of remote.folders (folders separated by ':', ~ the home folder), or, unset, of the
+ * folders holding the workspaces the registry names, but for the home folder and above it. Real
+ * paths only: a hidden folder, one a link takes out of its root, one under a temporary directory
+ * and one the registry names already are left out; the most recently changed first. NULL when the
+ * user database cannot be read. On the user lane. */
+static char *rmt_folders_scan(void) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    char (*roots)[PATH_MAX] = calloc(RMT_FOLDER_ROOTS, PATH_MAX), real[PATH_MAX], **known = NULL, *set;
+    int nroots = 0, nknown = 0;
+    rmt_folder *fs = NULL;
+    size_t nfs = 0;
+    rmt_buf b = {NULL, 0, 0};
+    if (!db || !roots) {
+        free(roots);
+        return NULL;
+    }
+    if (sqlite3_prepare_v2(db, "SELECT path FROM picu_workspace", -1, &q, NULL) == SQLITE_OK) {
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *ws = (const char *)sqlite3_column_text(q, 0);
+            char **grown = ws ? realloc(known, (size_t)(nknown + 1) * sizeof *known) : NULL;
+            if (grown) {
+                known = grown;
+                if ((known[nknown] = strdup(ws))) {
+                    nknown++;
+                }
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    if ((set = pic_setting("remote.folders")) && *set) {
+        const char *home = getenv("HOME");
+        for (char *at = set, *end; at; at = end ? end + 1 : NULL) {
+            char one[PATH_MAX];
+            size_t n;
+            if ((end = strchr(at, ':'))) {
+                *end = '\0';
+            }
+            while (*at == ' ') {
+                at++;
+            }
+            n = strlen(at);
+            while (n && at[n - 1] == ' ') {
+                at[--n] = '\0';
+            }
+            if (at[0] == '~' && (at[1] == '\0' || at[1] == '/') && home) {
+                (void)snprintf(one, sizeof one, "%s%s", home, at + 1);
+            } else {
+                (void)snprintf(one, sizeof one, "%s", at);
+            }
+            if (one[0] == '/' && realpath(one, real)) {
+                rmt_root_add(roots, &nroots, real);
+            }
+        }
+    } else {
+        for (int i = 0; i < nknown; i++) {
+            char *slash;
+            if (!realpath(known[i], real) || !(slash = strrchr(real, '/'))) {
+                continue;
+            }
+            *(slash == real ? slash + 1 : slash) = '\0'; /* its parent */
+            if (!rmt_home_or_above(real)) {
+                rmt_root_add(roots, &nroots, real);
+            }
+        }
+    }
+    free(set);
+    for (int r = 0; r < nroots; r++) {
+        DIR *d = opendir(roots[r]);
+        struct dirent *de;
+        size_t rn = strlen(roots[r]);
+        while (d && (de = readdir(d)) != NULL) {
+            char path[PATH_MAX];
+            struct stat sb;
+            int seen = 0;
+            rmt_folder *grown;
+            if (de->d_name[0] == '.' || snprintf(path, sizeof path, "%s/%s", roots[r], de->d_name) >= (int)sizeof path ||
+                !realpath(path, real) || stat(real, &sb) != 0 || !S_ISDIR(sb.st_mode)) {
+                continue;
+            }
+            /* still in its root, one level down: a link out of it is not followed */
+            if (strncmp(real, roots[r], rn) != 0 || real[rn] != '/' || strchr(real + rn + 1, '/') || real[rn + 1] == '.' ||
+                rmt_temporary(real)) {
+                continue;
+            }
+            for (int i = 0; i < nknown && !seen; i++) {
+                seen = strcmp(known[i], real) == 0;
+            }
+            for (size_t i = 0; i < nfs && !seen; i++) {
+                seen = strcmp(fs[i].id, real) == 0;
+            }
+            if (seen || !(grown = realloc(fs, (nfs + 1) * sizeof *fs))) {
+                continue;
+            }
+            fs = grown;
+            fs[nfs].id = strdup(real);
+            fs[nfs].name = strdup(real + rn + 1);
+            fs[nfs].root = strdup(roots[r]);
+            fs[nfs].ms = (long long)sb.st_mtime * 1000;
+            if (!fs[nfs].id || !fs[nfs].name || !fs[nfs].root) {
+                free(fs[nfs].id);
+                free(fs[nfs].name);
+                free(fs[nfs].root);
+                continue;
+            }
+            nfs++;
+        }
+        if (d) {
+            closedir(d);
+        }
+    }
+    if (nfs > 1) {
+        qsort(fs, nfs, sizeof *fs, rmt_folder_cmp);
+    }
+    (void)rmt_buf_add(&b, "[", 1);
+    for (size_t i = 0; i < nfs; i++) {
+        char *one = i < RMT_FOLDERS_MOST ? rmt_q("SELECT json_object('id', ?1, 'name', ?2, 'root', ?3)", 3, fs[i].id, fs[i].name,
+                                                fs[i].root)
+                                         : NULL;
+        if (one) {
+            if (b.len > 1) {
+                (void)rmt_buf_add(&b, ",", 1);
+            }
+            (void)rmt_buf_add(&b, one, strlen(one));
+        }
+        free(one);
+        free(fs[i].id);
+        free(fs[i].name);
+        free(fs[i].root);
+    }
+    free(fs);
+    (void)rmt_buf_add(&b, "]", 1);
+    for (int i = 0; i < nknown; i++) {
+        free(known[i]);
+    }
+    free(known);
+    free(roots);
+    return b.buf;
+}
+
 /* Every picu_workspace row whose path still holds a journal not among KNOWN (paths and workspaces)
  * nor already in *OUT. A row whose directory or journal is gone is forgotten, so the registry heals
  * as it is read; one that names the user database is mended or forgotten. On the user lane. */
@@ -2996,8 +3182,8 @@ static void rmt_open_run(rmt_job *jb) {
     (void)rmt_update(j); /* an older pic's, at start and on an install's restart */
 }
 
-/* A journal the registry names, served from now on (opened by a job of its own). */
-static void rmt_journal_add(rmt_state *st, const rmt_cand *c) {
+/* A journal the registry names, held from now on, hidden until it is opened; NULL out of memory. */
+static rmt_journal *rmt_journal_hold(rmt_state *st, const rmt_cand *c) {
     rmt_journal **grown, *j = NULL;
     for (int i = 0; i < st->njs && !j; i++) { /* one that was no journal, named again */
         j = st->js[i]->hidden && strcmp(st->js[i]->path, c->path) == 0 ? st->js[i] : NULL;
@@ -3007,7 +3193,7 @@ static void rmt_journal_add(rmt_state *st, const rmt_cand *c) {
             if (grown) {
                 st->js = grown;
             }
-            return;
+            return NULL;
         }
         st->js = grown;
         if (!(j->path = strdup(c->path)) || !(j->workspace = strdup(c->ws)) || !(j->real = strdup(c->real))) {
@@ -3015,14 +3201,22 @@ static void rmt_journal_add(rmt_state *st, const rmt_cand *c) {
             free(j->workspace);
             free(j->real);
             free(j);
-            return;
+            return NULL;
         }
         j->list_dv = -1;
         j->policy = st->o->policy;
         j->hidden = 1; /* until its open says */
         st->js[st->njs++] = j;
     }
-    rmt_job_add(st, rmt_job_new(st, j, NULL, rmt_open_run, NULL, NULL, NULL, "opening a journal"));
+    return j;
+}
+
+/* A journal the registry names, served from now on (opened by a job of its own). */
+static void rmt_journal_add(rmt_state *st, const rmt_cand *c) {
+    rmt_journal *j = rmt_journal_hold(st, c);
+    if (j) {
+        rmt_job_add(st, rmt_job_new(st, j, NULL, rmt_open_run, NULL, NULL, NULL, "opening a journal"));
+    }
 }
 
 /* What a job of J changed in whether it is served, applied on the loop while it still holds J's
@@ -3494,9 +3688,28 @@ static char *rmt_list(rmt_state *st, int only, rmt_item *own, size_t nown, rmt_h
                     w.buf = sorted;
                 }
             }
-            out = rmt_q("SELECT json_object('type', 'sessions', 'payload', json_object('sessions', json(?1), 'workspaces', json(?3),"
-                        " 'unavailable', json(?2), 'features', json_array('images', 'asks', 'permissions')))",
-                        3, b.buf ? b.buf : "[]", u.buf ? u.buf : "[]", w.buf ? w.buf : "[]");
+            { /* the folders to start one in, but for those that are workspaces now */
+                rmt_buf held = {NULL, 0, 0};
+                (void)rmt_buf_add(&held, "[", 1);
+                for (int i = 0; i < st->njs; i++) {
+                    char *one = rmt_q("SELECT json_quote(?1)", 1, st->js[i]->workspace);
+                    if (one) {
+                        if (held.len > 1) {
+                            (void)rmt_buf_add(&held, ",", 1);
+                        }
+                        (void)rmt_buf_add(&held, one, strlen(one));
+                    }
+                    free(one);
+                }
+                (void)rmt_buf_add(&held, "]", 1);
+                out = rmt_q("SELECT json_object('type', 'sessions', 'payload', json_object('sessions', json(?1), 'workspaces', json(?3),"
+                            " 'unavailable', json(?2), 'folders', json((SELECT json_group_array(json(value)) FROM json_each(?4)"
+                            " WHERE json_extract(value, '$.id') NOT IN (SELECT value FROM json_each(?5)))), 'features',"
+                            " json_array('images', 'asks', 'permissions')))",
+                            5, b.buf ? b.buf : "[]", u.buf ? u.buf : "[]", w.buf ? w.buf : "[]", st->folders ? st->folders : "[]",
+                            held.buf ? held.buf : "[]");
+                free(held.buf);
+            }
             free(w.buf);
         }
         free(u.buf);
@@ -4062,6 +4275,7 @@ typedef struct {
     int jx;
     char conv[64];
     int fresh;       /* +W: a prompt that starts a new conversation */
+    int create;      /* +F: in a folder of remote.folders, whose journal it makes when it has none */
     int known;       /* the key is a command the device has in hand (a prompt starting) */
     rmt_choice ch;   /* the conversation's choice when the job ran; ch.conv "" for none */
     char *names;     /* the devices' names by id */
@@ -4561,8 +4775,15 @@ static int rmt_missing_one(void *ctx, const char *provider) {
         !m.key_env[0]) {
         return 0;
     }
-    sqlite3_str_appendf(o, "%s{\"provider\":\"%w\",\"env\":\"%w\",\"fix\":[\"pic auth import %w\",\"pic auth login %w --api-key\"]}",
-                        sqlite3_str_length(o) > 1 ? "," : "", provider, m.key_env, m.key_env, provider);
+    {
+        char *one = rmt_q("SELECT json_object('provider', ?1, 'env', ?2, 'fix', json_array('pic auth import ' || ?2,"
+                          " 'pic auth login ' || ?1 || ' --api-key'))",
+                          2, provider, m.key_env);
+        if (one) {
+            sqlite3_str_appendf(o, "%s%s", sqlite3_str_length(o) > 1 ? "," : "", one);
+        }
+        free(one);
+    }
     return 0;
 }
 
@@ -4947,6 +5168,45 @@ static int rmt_asked(const char *t) {
            strcmp(t, "get_profiles") == 0;
 }
 
+/* J, a folder's journal, made as running pic in the folder makes it (its .pic ignoring itself, and
+ * named in a fossil or zit checkout's ignore rules), unless it has one, and opened to be served.
+ * The folder must still be the real path it was offered as. 0, or -1 with the error sent. On J's
+ * lane. */
+static int rmt_folder_open(rmt_job *jb, rmt_journal *j) {
+    rmt_cmdjob *c = jb->ctx;
+    char real[PATH_MAX], dir[PATH_MAX], say[1024], why[PIC_ERR_CAP];
+    struct stat sb;
+    pic_store m;
+    if (!realpath(j->workspace, real) || strcmp(real, j->workspace) != 0 || stat(real, &sb) != 0 || !S_ISDIR(sb.st_mode) ||
+        snprintf(dir, sizeof dir, "%s/.pic", real) >= (int)sizeof dir) {
+        rmt_out_error(jb, c->e.key, "no_session", "no such workspace");
+        return -1;
+    }
+    if ((mkdir(dir, 0700) != 0 && errno != EEXIST) || lstat(dir, &sb) != 0 || !S_ISDIR(sb.st_mode)) {
+        (void)snprintf(why, sizeof why, "cannot make %s: %s", dir, errno ? strerror(errno) : "not a folder");
+        rmt_out_error(jb, c->e.key, "failed", why);
+        return -1;
+    }
+    if (pic_folder_vcs(dir, pic_folder_seal(dir), say, sizeof say)) {
+        rmt_log(stdout, "pic remote: %s\n", say);
+        (void)fflush(stdout);
+    }
+    if (pic_open(&m, j->path) != 0) {
+        (void)snprintf(why, sizeof why, "cannot start a journal in %s: %s", real, m.err);
+        pic_close(&m);
+        rmt_out_error(jb, c->e.key, "failed", why);
+        return -1;
+    }
+    pic_close(&m);
+    j->notjournal = 0;
+    if (rmt_serve_open(j, 0) != 0) {
+        (void)snprintf(why, sizeof why, "cannot open the journal in %s", real);
+        rmt_out_error(jb, c->e.key, "failed", why);
+        return -1;
+    }
+    return 0;
+}
+
 /* A command's work on its journal's lane. */
 static void rmt_cmd_run(rmt_job *jb) {
     rmt_cmdjob *c = jb->ctx;
@@ -4954,6 +5214,9 @@ static void rmt_cmd_run(rmt_job *jb) {
     const char *t = c->e.ptype;
     if (!c->fresh) {
         rmt_choice_copy(c->st, c->jx, c->conv, &c->ch);
+    }
+    if (!j->sopen && c->create && rmt_folder_open(jb, j) != 0) {
+        return; /* said */
     }
     if (!j->sopen) {
         rmt_out_error(jb, c->e.key, "no_session", c->fresh ? "no such workspace" : "no such conversation");
@@ -5321,10 +5584,47 @@ static int rmt_slash(const char *payload) {
     return slash;
 }
 
+/* F, a folder a phone may start a conversation in (as the list offers it, a real path), as a journal
+ * held hidden until a job opens it: the one its workspace has, or the one it is to have. Its index,
+ * or -1 when F is not one. On the loop. */
+static int rmt_folder_hold(rmt_state *st, const char *f) {
+    char *offered = st->folders && *f == '/' ? rmt_q("SELECT 1 FROM json_each(?1) WHERE json_extract(value, '$.id') = ?2", 2,
+                                                     st->folders, f)
+                                             : NULL;
+    char jp[PATH_MAX];
+    rmt_cand c;
+    rmt_journal *j;
+    int ok = offered != NULL;
+    free(offered);
+    if (*f != '/' || snprintf(jp, sizeof jp, "%s/.pic/journal.sqlite", f) >= (int)sizeof jp) {
+        return -1;
+    }
+    for (int i = 0; i < st->njs; i++) { /* one made already: a repeat of the command that made it */
+        if (st->js[i]->open && strcmp(st->js[i]->path, jp) == 0 && strcmp(st->js[i]->workspace, f) == 0) {
+            return i;
+        }
+    }
+    if (!ok) {
+        return -1;
+    }
+    c.path = jp;
+    c.ws = (char *)(uintptr_t)f;
+    c.real = jp;
+    if (!(j = rmt_journal_hold(st, &c))) {
+        return -1;
+    }
+    for (int i = 0; i < st->njs; i++) {
+        if (st->js[i] == j) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 /* A command from D, on the loop: what needs no journal is answered here; the rest is a job on its
  * journal's lane, one per key at a time (a repeat while it is in hand joins it). */
 static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
-    int jx = -1, user;
+    int jx = -1, user, create = 0;
     char conv[64] = "", what[160];
     const char *t = e->ptype;
     rmt_cmdjob *c;
@@ -5342,6 +5642,9 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
             if (st->js[i]->open && strcmp(st->js[i]->path, e->session + 1) == 0) {
                 jx = i;
             }
+        }
+        if (jx < 0 && (jx = rmt_folder_hold(st, e->session + 1)) >= 0) {
+            create = 1;
         }
         if (jx < 0) {
             rmt_error(st, d, e->key, "no_session", "no such workspace");
@@ -5401,6 +5704,7 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
     c->e = *e; /* takes its strings */
     e->session = e->payload = NULL;
     c->fresh = c->e.session[0] == '+';
+    c->create = create;
     (void)snprintf(c->conv, sizeof c->conv, "%s", conv);
     c->known = rmt_cmd_find(d, c->e.key) >= 0;
     c->o = st->o;
@@ -7796,6 +8100,7 @@ typedef struct {
     int n;
     rmt_cand *cands;
     int ncands;
+    char *folders; /* read again: on a change, and every RMT_FOLDERS_MS for folders made meanwhile */
 } rmt_userjob;
 
 static void rmt_userjob_drop(void *p) {
@@ -7812,18 +8117,23 @@ static void rmt_userjob_drop(void *p) {
     }
     free(u->list);
     rmt_cands_free(u->cands, u->ncands);
+    free(u->folders);
     free(u);
 }
 
 static void rmt_userjob_run(rmt_job *jb) {
     /* data_version counts other connections' commits on this thread's own connection: a worker
      * compares it with what it saw last, never with another worker's */
-    static _Thread_local long long seen = -1;
+    static _Thread_local long long seen = -1, folders_ms = -RMT_FOLDERS_MS;
     rmt_userjob *u = jb->ctx;
     char err[256];
-    long long now = rmt_data_version(pic_userdb(NULL, 0));
-    int bad;
-    if (now == seen && now >= 0 && !u->force) {
+    long long now = rmt_data_version(pic_userdb(NULL, 0)), mono = rmt_mono_ms();
+    int bad, same = now == seen && now >= 0 && !u->force;
+    if (!same || mono - folders_ms >= RMT_FOLDERS_MS) {
+        u->folders = rmt_folders_scan();
+        folders_ms = mono;
+    }
+    if (same) {
         return;
     }
     seen = now;
@@ -7840,6 +8150,11 @@ static void rmt_userjob_run(rmt_job *jb) {
 static void rmt_userjob_done(rmt_state *st, rmt_job *jb) {
     rmt_userjob *u = jb->ctx;
     st->user_job = 0;
+    if (u->folders) {
+        free(st->folders);
+        st->folders = u->folders;
+        u->folders = NULL;
+    }
     if (!u->read) {
         rmt_stash_replay(st);
         return;

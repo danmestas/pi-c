@@ -1032,6 +1032,88 @@ kill "$spid" 2> /dev/null
 DB=$W2_DB WS=$W2_WS LOG=$W2_LOG PIC_MODELS_FILE=$W2_MODELS spid=$W2_SPID
 printf 'PASS: a phone prompt naming a skill or a template reaches the model expanded, in a conversation and a new one\n'
 
+# A phone starts a conversation in a folder pic has not run in yet, among the immediate subfolders
+# of remote.folders (unset: the folders holding the workspaces pic knows, never the home folder or
+# above it, nor a temporary one), and its journal is made then, as running pic there makes it. A
+# hidden folder, a link out of the folder, a path through .. and anything else are never offered
+# and never made; a folder that becomes a workspace is listed as one.
+W5_DB=$DB W5_WS=$WS W5_LOG=$LOG W5_MODELS=$PIC_MODELS_FILE W5_SPID=$spid
+spid=
+serve "sse:$S/text.sse"
+cp "$T/models1.json" "$T/models1.keep" # the file pic remote's runs read: this server, for now
+cp "$PIC_MODELS_FILE" "$T/models1.json"
+RT=$(cd "$T" && pwd -P)
+mkdir -p "$T/proj/alpha" "$T/proj/beta" "$T/proj/.hidden" "$T/outside" "$T/other/gamma"
+ln -s "$T/outside" "$T/proj/away"
+ln -s "$T/proj/beta" "$T/proj/beta-too"
+"$PIC" --workspace "$T/proj/alpha" check > /dev/null 2>&1 || fail "folders: check in alpha"
+"$PIC" settings defaultModel fake/m > /dev/null # a new journal's first request: no conversation to take a model from
+sleep 1.5 # pic remote reads the registry again within a second of a change
+folders() { # NAME: the folders of the last sessions the phone got, one id a line, in NAME.ids
+    grep -F '"folders":[' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/$1.json"
+    "$SQLITE3" :memory: "SELECT json_extract(value, '\$.id') || ' ' || json_extract(value, '\$.name') || ' ' ||
+        json_extract(value, '\$.root') FROM json_each(json(readfile('$T/$1.json')), '\$.payload.folders')" > "$T/$1.ids"
+}
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "folders":[
+EOS
+done_ok $PR "folders"
+folders fl1
+grep -qxF "$RT/proj/beta beta $RT/proj" "$T/fl1.ids" || fail "folders: beta not offered: $(cat "$T/fl1.ids")"
+[ "$(grep -c "^$RT/proj/" "$T/fl1.ids")" = 1 ] || fail "folders: more than beta under proj: $(cat "$T/fl1.ids")"
+grep -qF "$RT/outside" "$T/fl1.ids" && fail "folders: a link out offered: $(cat "$T/fl1.ids")"
+grep -q "^$RT/[^/ ]* " "$T/fl1.ids" && fail "folders: the home folder's own folder offered: $(cat "$T/fl1.ids")"
+script "$T/ph1" <<EOS
+send {"type":"command","session":"+$RT/proj/../outside","key":"k-folder-00000001","payload":{"type":"prompt","message":"x"}}
+expect {"type":"error","key":"k-folder-00000001","payload":{"code":"no_session"
+send {"type":"command","session":"+$RT/outside","key":"k-folder-00000002","payload":{"type":"prompt","message":"x"}}
+expect {"type":"error","key":"k-folder-00000002","payload":{"code":"no_session"
+send {"type":"command","session":"+$RT/proj/away","key":"k-folder-00000003","payload":{"type":"prompt","message":"x"}}
+expect {"type":"error","key":"k-folder-00000003","payload":{"code":"no_session"
+send {"type":"command","session":"+$RT/proj/.hidden","key":"k-folder-00000004","payload":{"type":"prompt","message":"x"}}
+expect {"type":"error","key":"k-folder-00000004","payload":{"code":"no_session"
+cmd k-folder-00000005 {"type":"command","session":"+$RT/proj/beta","key":"k-folder-00000005","payload":{"type":"prompt","message":"in a new folder"}}
+expect "key":"k-folder-00000005","session":"$RT/proj/beta/.pic/journal.sqlite/
+EOS
+done_ok $PR "a new folder"
+BJ="$RT/proj/beta/.pic/journal.sqlite"
+for d in "$RT/outside" "$RT/proj/away" "$RT/proj/.hidden"; do [ -e "$d/.pic" ] && fail "folders: made $d/.pic"; done
+i=0
+until [ "$("$SQLITE3" -cmd ".timeout 10000" "$BJ" "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-folder-00000005'" 2> /dev/null)" = answered ]; do
+    i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "folders: the request in beta: $("$SQLITE3" "$BJ" 'SELECT status, error FROM pic_submission' 2>&1)"; sleep 0.05
+done
+[ "$(cat "$RT/proj/beta/.pic/.gitignore")" = '*' ] || fail "folders: beta's .pic does not ignore itself"
+[ "$(uq "SELECT count(*) FROM picu_workspace WHERE path = '$RT/proj/beta'")" = 1 ] || fail "folders: beta is not registered"
+sleep 1.5
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "folders":[
+send {"type":"command","session":"+$RT/proj/beta","key":"k-folder-00000005","payload":{"type":"prompt","message":"in a new folder"}}
+expect "key":"k-folder-00000005","session":"$RT/proj/beta/.pic/journal.sqlite/
+EOS
+done_ok $PR "folders again"
+[ "$("$SQLITE3" -cmd ".timeout 10000" "$BJ" "SELECT count(*) FROM pic_submission")" = 1 ] || fail "folders: the key again started another request"
+grep -F '"folders":[' "$T/ph1.run" | tail -1 | grep -qF "\"id\":\"$BJ\",\"workspace\":\"$RT/proj/beta\"" ||
+    fail "folders: beta is not a workspace now: $(grep -F '"folders":[' "$T/ph1.run" | tail -1)"
+folders fl2
+grep -qF "$RT/proj/beta" "$T/fl2.ids" && fail "folders: beta is still a folder: $(cat "$T/fl2.ids")"
+"$PIC" settings remote.folders "$T/other" > /dev/null || fail "folders: the setting"
+sleep 1.5
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "folders":[
+EOS
+done_ok $PR "the setting"
+folders fl3
+[ "$(cat "$T/fl3.ids")" = "$RT/other/gamma gamma $RT/other" ] || fail "folders: remote.folders: $(cat "$T/fl3.ids")"
+"$PIC" settings --unset remote.folders > /dev/null || fail "folders: unset"
+"$PIC" settings --unset defaultModel > /dev/null
+mv -f "$T/models1.keep" "$T/models1.json"
+kill "$spid" 2> /dev/null
+DB=$W5_DB WS=$W5_WS LOG=$W5_LOG PIC_MODELS_FILE=$W5_MODELS spid=$W5_SPID
+printf 'PASS: a phone starts a conversation in a subfolder of remote.folders, its journal made then; nothing outside is offered or made\n'
+
 # The phone's workspace list: a workspace whose directory is gone is not listed and its row is
 # forgotten; a row naming the user database is mended to the workspace's own journal, or not
 # listed; a file that is no journal is not listed; a journal at an older schema is updated and

@@ -1336,6 +1336,31 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
   a terminal has in `VAR`, the second a key the person pastes. An empty list is `[]`; an older pic sends no `missing`, and a page then shows nothing
   for it. A page shows the list below the models and the keys, as "No key for pic remote", with
   the commands. Tier: client. Clock: none. Record: none. Default: on.
+- Folders (2026-11-28): a phone may start a conversation in a folder pic has not run in yet.
+  Down `sessions` (the list, not a workspace's) carries `folders`, `[{"id":F,"name":N,"root":R}]`:
+  each immediate subfolder of a root that is no workspace yet, the most recently changed first, at
+  most 500. `F` is the folder's real path (every link resolved), `N` its last part, and `R` its
+  root's real path, for a page to group them by. The roots are the setting `remote.folders`
+  (folders separated by `:`, `~` the home folder), or, unset, the folders holding the workspaces
+  pic knows, but never the home folder or a folder above it. A folder whose name starts with `.`,
+  one a link takes out of its root, one under a temporary directory and one that is a workspace
+  already (that is in `workspaces` or `unavailable`) is not listed. pic reads them again when its
+  registry or settings change and every 10 seconds. An empty list is `[]`; an older pic sends no
+  `folders`, and a page then offers only `workspaces`.
+  - `+F`, with `F` exactly an `id` of the last `folders` pic made, starts a conversation there as
+    `+W` does (`prompt` only). pic makes the folder's `.pic` (which ignores itself, and is named in
+    a fossil or zit checkout's ignore rules) and its journal `F/.pic/journal.sqlite` unless it has
+    one; the `ack` and `response` carry `session` `F/.pic/journal.sqlite/C`, and the next
+    `sessions` lists the folder in `workspaces` with that `id`, and no longer in `folders`.
+  - Anything else is `error` `no_session` "no such workspace", and nothing is made: a path that is
+    not one of `folders` (another spelling of it, a `..`, a link, a hidden folder, a folder
+    elsewhere). A folder that is gone or is no longer that real path when the command runs is the
+    same error; a `.pic` that cannot be made, or a journal that cannot be started, is `error`
+    `failed` with the reason in `message`.
+  - `upload_begin` takes `+W` only, not `+F`: a page sends files to a folder once it is a
+    workspace. `features` is unchanged.
+  - Tier: client. Clock: none. Record: the folder's new journal, its row in pic's workspace
+    registry, the setting `remote.folders`. Default: on.
 
 ### Pairing from a paired phone
 
