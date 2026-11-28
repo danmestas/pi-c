@@ -521,6 +521,28 @@ int pic_model_usable(const char *model, const char *label, char *why, size_t cap
 int pic_session_choice(pic_store *s, const char *session, char *model, size_t mcap, char *thinking, size_t tcap,
                        char *label, size_t lcap);
 int pic_session_log(pic_store *s, const char *session, FILE *out);
+/* SQL: the entry session SID (SQL text, as "?1") goes on from when it shares its start with the one
+ * it was forked from: its first own entry's parent, or, while it has none, its head; NULL for a
+ * conversation of its own from the first. Fixed from its first own entry on; before that it moves
+ * only with its head. Its own entries are read once. */
+#define PIC_FORK_POINT_SQL(SID)                                                                                    \
+    "(SELECT CASE WHEN f_f.m IS NULL THEN (SELECT head_seq FROM pic_session WHERE id = " SID ")"                    \
+    " ELSE (SELECT y.parent_seq FROM pic_entry y WHERE y.seq = f_f.m) END FROM (SELECT min(x.seq) AS m"            \
+    " FROM pic_submission w JOIN pic_entry x ON x.submission_id = w.id WHERE w.session_id = " SID ") f_f)"
+/* SQL: the seqs of the entries session SID reads as its own, as pic log walks them (its path), with
+ * LOW < seq < HIGH: the shared entries, from its fork point back along the parents (the walk stops
+ * at the first at or below LOW), then the entries of its own requests. A subquery, for IN. */
+#define PIC_PATH_SEQS_SQL(SID, LOW, HIGH)                                                                          \
+    "(WITH RECURSIVE h_h(seq) AS (SELECT p FROM (SELECT " PIC_FORK_POINT_SQL(SID) " AS p) WHERE p IS NOT NULL"      \
+    " UNION ALL SELECT e_e.parent_seq FROM pic_entry e_e JOIN h_h ON e_e.seq = h_h.seq WHERE h_h.seq > " LOW        \
+    " AND e_e.parent_seq IS NOT NULL)"                                                                              \
+    " SELECT seq FROM h_h WHERE seq > " LOW " AND seq < " HIGH                                                     \
+    " UNION ALL SELECT x_x.seq FROM pic_submission w_w JOIN pic_entry x_x ON x_x.submission_id = w_w.id"           \
+    " WHERE w_w.session_id = " SID " AND x_x.seq > " LOW " AND x_x.seq < " HIGH ")"
+/* SQL: session SID's latest request: its own newest, else the one its fork point is of. */
+#define PIC_LATEST_REQUEST_SQL(SID)                                                                                \
+    "coalesce((SELECT max(id) FROM pic_submission WHERE session_id = " SID "), (SELECT submission_id FROM pic_entry" \
+    " WHERE seq = " PIC_FORK_POINT_SQL(SID) "))"
 /* Deleted conversations (trash.c, docs/design/session-delete.md). A pic_trash row hides one from
  * every list and from "latest"; removing it restores it. A purge empties the text of what it
  * deleted (prompts, replies, tool input and output, its name) and keeps the rows the journal's
